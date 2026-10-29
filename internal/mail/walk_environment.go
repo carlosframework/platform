@@ -15,7 +15,6 @@ package mail
 
 import (
 	"context"
-	"crypto/ecdh"
 	"errors"
 	"fmt"
 	"time"
@@ -34,7 +33,7 @@ var ErrEnvironmentNotOwned = errors.New("mail: environment is not owned by a tea
 // bundle. Idempotent the way Enable is: a healthy delivered environment
 // (its record names a key and the five variables carry it) is a no-op,
 // and anything less reaps and re-mints.
-func claimUnserializedEnableEnvironment(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.PublicKey,
+func claimUnserializedEnableEnvironment(ctx context.Context, s release.Store, p Provisioner, seal appconfig.Sealer,
 	d Deployment, acct, app, env string, now time.Time) (*Record, error) {
 
 	if !appconfig.ValidEnvironmentName(env) {
@@ -114,7 +113,7 @@ func claimUnserializedEnableEnvironment(ctx context.Context, s release.Store, p 
 	if err := enforceKeyActive(ctx, p, user, keyID, active); err != nil {
 		return nil, err
 	}
-	if err := writeSMTPEnvIn(ctx, s, sealPub, acct, app, env, rec.Declared.EnvPrefix,
+	if err := writeSMTPEnvIn(ctx, s, seal, acct, app, env, rec.Declared.EnvPrefix,
 		d.Region, keyID, secret, rec.Declared.From); err != nil {
 		return nil, err
 	}
@@ -195,10 +194,10 @@ func unsetSMTPEnvIn(ctx context.Context, s release.Store, acct, app, env, prefix
 	return nil
 }
 
-func EnableEnvironment(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.PublicKey,
+func EnableEnvironment(ctx context.Context, s release.Store, p Provisioner, seal appconfig.Sealer,
 	d Deployment, acct, app, env string, now time.Time) (*Record, error) {
 	if _, enabled := s.(ClaimMailStore); !enabled {
-		return claimUnserializedEnableEnvironment(ctx, s, p, sealPub, d, acct, app, env, now)
+		return claimUnserializedEnableEnvironment(ctx, s, p, seal, d, acct, app, env, now)
 	}
 	var claimResult0 *Record
 	claimErr := WithClaimMailResource(ctx, s, func(ctx context.Context) error {
@@ -207,7 +206,7 @@ func EnableEnvironment(ctx context.Context, s release.Store, p Provisioner, seal
 				p = claimMarkedProvisioner{raw: p}
 			}
 			var err error
-			claimResult0, err = claimUnserializedEnableEnvironment(ctx, s, p, sealPub, d, acct, app, env, now)
+			claimResult0, err = claimUnserializedEnableEnvironment(ctx, s, p, seal, d, acct, app, env, now)
 			return err
 		})
 	})

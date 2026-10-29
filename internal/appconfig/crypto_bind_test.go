@@ -136,7 +136,7 @@ func TestSyncRefusesAnEnvelopeSealedForAnotherAccount(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := SetSecret(ctx, s, "bbb", "blog", map[string]string{"TOKEN": env}); err != nil {
+			if err := SetSecret(ctx, s, "bbb", "blog", map[string]Var{"TOKEN": {Kind: "secret", Envelope: env}}); err != nil {
 				t.Fatal(err)
 			}
 			if err := reg.Upsert(registry.Route{
@@ -198,5 +198,22 @@ func TestSealWritesV1UntilBoundSealingIsOn(t *testing.T) {
 	}
 	if _, err := Open(priv, Binding{Account: "bbb", App: "blog"}, env); err == nil {
 		t.Fatal("v2 envelope from Seal opened under another account")
+	}
+}
+
+// EnvelopeBound reads the version off the prefix: v2 from SealBound, v1
+// from SealUnbound, and false for anything that is not base64.
+func TestEnvelopeBound(t *testing.T) {
+	_, pub := bindKeys(t)
+	v2, err := SealBound(pub, Binding{Account: "bab", App: "shop"}, []byte("x"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1, err := SealUnbound(pub, []byte("x"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !EnvelopeBound(v2) || EnvelopeBound(v1) || EnvelopeBound("not base64!") {
+		t.Fatalf("EnvelopeBound(v2, v1, junk) = %v, %v, %v; want true, false, false", EnvelopeBound(v2), EnvelopeBound(v1), EnvelopeBound("not base64!"))
 	}
 }

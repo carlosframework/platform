@@ -32,6 +32,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -648,9 +649,44 @@ func updatesReason(u *apiUpdatesJoin, settingsDefault bool) string {
 	return r
 }
 
-// reasonCell is the REASON column: a rollout reason first (a failure hold
-// outranks a preference), else the settings reason.
+// configRefusalReason is the REASON cell for a box's config refusal of the
+// instance (fleet secrets key spec §5.7), or "" when there is none. A refusal
+// is why the instance is not running, so it leads. The reason word is the
+// box's, from a closed set; one that is not a plain word (a box a tenant runs
+// can write anything into its snapshot) prints as "unknown" rather than put
+// its bytes on a terminal.
+func configRefusalReason(r apiInstanceRecord) string {
+	if c := r.ConfigRefusal; c != nil {
+		switch c.Reason {
+		case "no_key":
+			return "config refused: the box has no secrets key. add the fleet's private key to the box's host.env as CARLOS_SECRETS_KEY, then run systemctl restart carlos-edge"
+		case "cannot_open":
+			return "config refused: the box cannot open this app's secrets. run carlos secrets fingerprint on the box and compare it with carlos fleets ls. if they differ, fix CARLOS_SECRETS_KEY in host.env and run systemctl restart carlos-edge. if they match, run carlos secrets set for the listed values and rotate any credential the console minted"
+		case "key_unparseable":
+			return "config refused: the box's CARLOS_SECRETS_KEY is not a valid secrets key. put the fleet's private key in host.env and run systemctl restart carlos-edge"
+		}
+		word := c.Reason
+		if !plainReasonWord.MatchString(word) {
+			word = "unknown"
+		}
+		return fmt.Sprintf("config refused: %s. run journalctl -u carlos-edge and check for config guard lines", word)
+	}
+	if r.RefusalsCapped {
+		return "this box refused more instances than it reports. run journalctl -u carlos-edge and check for config guard lines"
+	}
+	return ""
+}
+
+// plainReasonWord is what a config refusal's reason word may look like.
+var plainReasonWord = regexp.MustCompile(`^[a-z0-9_]{1,40}$`)
+
+// reasonCell is the REASON column: a config refusal first (it is why the
+// instance is not running), then a rollout reason (a failure hold outranks a
+// preference), else the settings reason.
 func reasonCell(r apiInstanceRecord) string {
+	if s := configRefusalReason(r); s != "" {
+		return s
+	}
 	if s := rolloutReason(r.Rollout); s != "" {
 		return s
 	}

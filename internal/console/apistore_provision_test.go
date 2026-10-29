@@ -272,17 +272,22 @@ func TestAPIStoreAdminServiceDeclarationKeepsServiceAttribution(t *testing.T) {
 	}
 }
 
+// waitStoreProvisionQueued waits until the second provision is queued
+// behind the first. It queues on the account lock, which the door takes
+// before the store walk lock from its seal key's choice through the grant
+// (fleet secrets key spec §5.2.1), so the first holds both and the second
+// waits on the account lock with the walk lock untaken.
 func waitStoreProvisionQueued(t *testing.T, fx *consoleFixture) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
 	for {
-		fx.srv.storeWalks.mu.Lock()
-		e := fx.srv.storeWalks.m[storeWalkKey(fx.sqid, "titogo", "")]
+		fx.srv.acctLocks.mu.Lock()
+		e := fx.srv.acctLocks.m[fx.sqid]
 		refs := 0
 		if e != nil {
 			refs = e.refs
 		}
-		fx.srv.storeWalks.mu.Unlock()
+		fx.srv.acctLocks.mu.Unlock()
 		if refs == 2 {
 			return
 		}

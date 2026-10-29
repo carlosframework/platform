@@ -625,6 +625,40 @@ func TestFromPanicAbortsTheSeedAndSparesTheConsole(t *testing.T) {
 	f.requireClean(t)
 }
 
+// A panic in the seed's store provisioning, which runs under the account
+// lock (fleet secrets key spec §5.2.1), aborts the seed and releases the
+// lock: the next account-locked operation on the account goes ahead.
+func TestFromProvisioningPanicReleasesTheAccountLock(t *testing.T) {
+	f := newFromFixture(t, 3)
+	enableInstances(t, f.fx, fromApp, fromManifest(true))
+	real := f.fx.srv.cfg.StoreProvisioner
+	f.fx.srv.cfg.StoreProvisioner = panickingProvisioner{real}
+	requireAborted(t, f.copy(t, fromBody), fromAbortedReason)
+	f.requireClean(t)
+
+	locked := make(chan struct{})
+	go func() {
+		f.fx.srv.lockAccount(f.fx.sqid)()
+		close(locked)
+	}()
+	select {
+	case <-locked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the account lock was still held 5 s after the copy's panic")
+	}
+	// And the door's own next copy, which takes the same lock, runs to ready.
+	f.fx.srv.cfg.StoreProvisioner = real
+	requireReady(t, f.copy(t, `{"host":"c2.shop.example.com","from":{"host":"main.shop.example.com"}}`))
+	f.requireClean(t)
+}
+
+// panickingProvisioner panics where the grant walk first reaches the backend.
+type panickingProvisioner struct{ objstore.Provisioner }
+
+func (panickingProvisioner) EnsureBucket(context.Context, string) (string, error) {
+	panic("a provisioner fault")
+}
+
 func TestFromUploadFailureAborts(t *testing.T) {
 	f := newFromFixture(t, 3)
 	f.fx.srv.cfg.SeedData = failingPuts{f.data}

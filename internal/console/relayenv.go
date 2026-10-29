@@ -41,14 +41,12 @@ func (s *Server) ownedEnvironmentNames(ctx context.Context, acct, app string) ([
 // relayApplyConfigIn is relayApplyConfig for one owned environment: its
 // own incarnation (drawn once, kept across re-applies so a rotation or a
 // region change does not move it), the record's regions, written into
-// env's bundle. It mutates rec.Environments[env]; the caller writes the
-// record.
-func (s *Server) relayApplyConfigIn(ctx context.Context, acct, app string, rec *relay.Record, env string) error {
+// env's bundle, sealed with the app's own sealer (relaySealKey: an owned
+// environment's boxes are the app's). It mutates rec.Environments[env]; the
+// caller writes the record.
+func (s *Server) relayApplyConfigIn(ctx context.Context, sealer appconfig.Sealer, acct, app string, rec *relay.Record, env string) error {
 	if err := s.requireRelayLease(); err != nil {
 		return err
-	}
-	if s.cfg.SecretsPub == "" {
-		return errRelayNoSealKey
 	}
 	if rec.Environments == nil {
 		rec.Environments = map[string]*relay.EnvironmentIssue{}
@@ -66,11 +64,7 @@ func (s *Server) relayApplyConfigIn(ctx context.Context, acct, app string, rec *
 	if err != nil {
 		return err
 	}
-	pub, err := appconfig.ParsePublicKey(s.cfg.SecretsPub, "CARLOS_SECRETS_PUBKEY")
-	if err != nil {
-		return err
-	}
-	envelope, err := appconfig.Seal(pub, appconfig.Binding{Account: acct, App: app}, []byte(value))
+	v, err := sealer.Seal(appconfig.Binding{Account: acct, App: app}, []byte(value))
 	if err != nil {
 		return err
 	}
@@ -78,11 +72,11 @@ func (s *Server) relayApplyConfigIn(ctx context.Context, acct, app string, rec *
 		return err
 	}
 	if _, err := appconfig.ApplyEnvironment(ctx, s.cfg.Releases, acct, app, env,
-		map[string]appconfig.Var{relayVar: {Kind: "secret", Envelope: envelope}}, nil); err != nil {
+		map[string]appconfig.Var{relayVar: v}, nil); err != nil {
 		return err
 	}
 	issue.IssuedSuffixes = suffixes
-	issue.IssuedDigest = relayEnvelopeDigest(envelope)
+	issue.IssuedDigest = relayEnvelopeDigest(v.Envelope)
 	return nil
 }
 
@@ -108,9 +102,9 @@ func (s *Server) relayUnsetConfigIn(ctx context.Context, acct, app, env string) 
 }
 
 // relayEnvironmentCurrent reports whether env's bundle holds exactly what
-// the record says was issued to it, given the masters in force:
-// relayConvergeWalk's test, per environment.
-func (s *Server) relayEnvironmentCurrent(ctx context.Context, acct, app string, rec *relay.Record, env string) (bool, error) {
+// the record says was issued to it, given the masters in force, sealed to
+// the app's key now: relayConvergeWalk's test, per environment.
+func (s *Server) relayEnvironmentCurrent(ctx context.Context, sealer appconfig.Sealer, acct, app string, rec *relay.Record, env string) (bool, error) {
 	issue := rec.Environments[env]
 	if issue == nil {
 		return false, nil
@@ -130,7 +124,8 @@ func (s *Server) relayEnvironmentCurrent(ctx context.Context, acct, app string, 
 	v, present := m.Vars[relayVar]
 	return present && v.Kind == "secret" && v.Envelope != "" &&
 		maps.Equal(issue.IssuedSuffixes, want) &&
-		issue.IssuedDigest != "" && relayEnvelopeDigest(v.Envelope) == issue.IssuedDigest, nil
+		issue.IssuedDigest != "" && relayEnvelopeDigest(v.Envelope) == issue.IssuedDigest &&
+		s.relaySealedToCurrent(v, sealer), nil
 }
 
 // relayConvergeEnvironments brings the record's environment identities
@@ -138,8 +133,9 @@ func (s *Server) relayEnvironmentCurrent(ctx context.Context, acct, app string, 
 // a current identity (issued if not), and every identity whose environment
 // is no longer owned is withdrawn (its variable unset, its entry dropped,
 // so the next aggregate stops carrying it). It reports whether anything
-// moved; the caller writes the record and publishes.
-func (s *Server) relayConvergeEnvironments(ctx context.Context, acct, app string, rec *relay.Record) (bool, error) {
+// moved; the caller writes the record and publishes. sealer is the app's
+// (relaySealKey), chosen by the caller before its first write.
+func (s *Server) relayConvergeEnvironments(ctx context.Context, sealer appconfig.Sealer, acct, app string, rec *relay.Record) (bool, error) {
 	owned, err := s.ownedEnvironmentNames(ctx, acct, app)
 	if err != nil {
 		return false, err
@@ -148,14 +144,14 @@ func (s *Server) relayConvergeEnvironments(ctx context.Context, acct, app string
 	changed := false
 	for _, env := range owned {
 		isOwned[env] = true
-		current, err := s.relayEnvironmentCurrent(ctx, acct, app, rec, env)
+		current, err := s.relayEnvironmentCurrent(ctx, sealer, acct, app, rec, env)
 		if err != nil {
 			return changed, err
 		}
 		if current {
 			continue
 		}
-		if err := s.relayApplyConfigIn(ctx, acct, app, rec, env); err != nil {
+		if err := s.relayApplyConfigIn(ctx, sealer, acct, app, rec, env); err != nil {
 			return changed, err
 		}
 		changed = true
@@ -193,6 +189,14 @@ func (s *Server) relayWithdrawEnvironments(ctx context.Context, acct, app string
 // (teamcreds.go): with the relay enabled for the app, converge the
 // environment set and publish; otherwise nothing. Under the app's lock
 // and permit like every relay operation.
+//
+// The app's key (relaySealKey) is chosen after relayReady and before the
+// first write; an app with none gets nothing, and its callers log why. It
+// takes no account lock: its callers hold it (the config PUT for a team
+// write, the environment adopt door), or take it themselves first (the
+// environment fork door, Task 7). The release paths call it unlocked; a
+// release seals nothing unless an owned environment is also missing its
+// identity.
 func (s *Server) relayEnvironmentHook(ctx context.Context, acct, app string) error {
 	if s.cfg.Releases == nil {
 		return nil
@@ -210,6 +214,10 @@ func (s *Server) relayEnvironmentHook(ctx context.Context, acct, app string) err
 		}
 		return err
 	}
+	sealer, err := s.relaySealKey(ctx, acct, app)
+	if err != nil {
+		return err
+	}
 	mu := s.relayAppLock(acct, app)
 	mu.Lock()
 	defer mu.Unlock()
@@ -221,7 +229,7 @@ func (s *Server) relayEnvironmentHook(ctx context.Context, acct, app string) err
 		if err != nil || rec == nil || !rec.Enabled {
 			return err
 		}
-		changed, err := s.relayConvergeEnvironments(ctx, acct, app, rec)
+		changed, err := s.relayConvergeEnvironments(ctx, sealer, acct, app, rec)
 		if err != nil {
 			return err
 		}

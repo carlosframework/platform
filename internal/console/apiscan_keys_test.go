@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -80,11 +79,7 @@ func TestRotateWebhookKeySkipsUnchangedApps(t *testing.T) {
 
 	counter := &callbackPutCounter{Store: fx.rel}
 	fx.srv.cfg.Releases = counter
-	pub, err := appconfig.ParsePublicKey(fx.srv.cfg.SecretsPub, "test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	remaining, changed, err := fx.srv.rotateWebhookBudget(context.Background(), pub)
+	remaining, changed, err := fx.srv.rotateWebhookBudget(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,8 +95,7 @@ func TestRotateWebhookKeyDoesNotDropPrevious(t *testing.T) {
 	enableDeploymentScanning(t, fx)
 	grantScanning(t, fx, token, "titogo")
 	fx.srv.cfg.CallbackSigner = callbackTestSigner(t, "new-master", testWebhookMaster)
-	pub, _ := appconfig.ParsePublicKey(fx.srv.cfg.SecretsPub, "test")
-	if _, _, err := fx.srv.rotateWebhookBudget(context.Background(), pub); err != nil {
+	if _, _, err := fx.srv.rotateWebhookBudget(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if fx.srv.cfg.CallbackSigner.previous == nil || fx.srv.cfg.CallbackSigner.previous.id == "" {
@@ -163,11 +157,10 @@ func TestRotateIsBudgetedAndResumable(t *testing.T) {
 	}
 	grantScanning(t, fx, token, "second")
 	fx.srv.cfg.CallbackSigner = callbackTestSigner(t, "replacement-master", testWebhookMaster)
-	pub, _ := appconfig.ParsePublicKey(fx.srv.cfg.SecretsPub, "test")
 	ctx, cancel := context.WithCancel(context.Background())
 	counter := &callbackPutCounter{Store: fx.rel, cancel: cancel}
 	fx.srv.cfg.Releases = counter
-	remaining, changed, err := fx.srv.rotateWebhookBudget(ctx, pub)
+	remaining, changed, err := fx.srv.rotateWebhookBudget(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +168,7 @@ func TestRotateIsBudgetedAndResumable(t *testing.T) {
 		t.Fatalf("bounded rotation = changed %d remaining %d, want 1/1", changed, remaining)
 	}
 	counter.cancel = nil
-	remaining, changed, err = fx.srv.rotateWebhookBudget(context.Background(), pub)
+	remaining, changed, err = fx.srv.rotateWebhookBudget(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}

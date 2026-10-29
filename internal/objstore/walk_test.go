@@ -34,6 +34,13 @@ func testSealKeypair(t *testing.T) (*ecdh.PrivateKey, *ecdh.PublicKey) {
 	return priv, pub
 }
 
+// storeTestSealer is the sealer the walks now take (fleet secrets key, Task
+// 6): pub for acct/app, bound or not as the deployment switch says, which is
+// what appconfig.Seal chose before the walks took a sealer.
+func storeTestSealer(pub *ecdh.PublicKey, acct, app string) appconfig.Sealer {
+	return appconfig.NewSealer(pub, appconfig.Binding{Account: acct, App: app}, appconfig.BoundSealing())
+}
+
 // failingStore fails the FIRST Put to failKeyOnce, then behaves normally —
 // the crash between mint and delivery the walk has to repair.
 type failingStore struct {
@@ -76,7 +83,7 @@ func TestGrantUndeclaredRefused(t *testing.T) {
 	s := release.NewDirStore(t.TempDir())
 	_, pub := testSealKeypair(t)
 	p := NewMemProvisioner("eu-west-1")
-	if _, err := Grant(ctx, s, p, testDeployment(), pub, "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC()); !errors.Is(err, ErrNotDeclared) {
+	if _, err := Grant(ctx, s, p, testDeployment(), storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC()); !errors.Is(err, ErrNotDeclared) {
 		t.Fatalf("Grant on undeclared app: %v, want ErrNotDeclared", err)
 	}
 	if len(p.Buckets) != 0 || len(p.Users) != 0 {
@@ -92,7 +99,7 @@ func TestGrantMintsAndDelivers(t *testing.T) {
 	declare(t, s, "bab", "titogo", "TITO_S3")
 
 	now := time.Now().UTC()
-	rec, err := Grant(ctx, s, p, testDeployment(), pub, "bab", "titogo", "op@example.com", GrantSourceOperator, "", now)
+	rec, err := Grant(ctx, s, p, testDeployment(), storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", "op@example.com", GrantSourceOperator, "", now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +171,7 @@ func TestGrantDeliversEndpointWhenSet(t *testing.T) {
 
 	d := testDeployment()
 	d.Endpoint = "https://s3.example.net"
-	rec, err := Grant(ctx, s, p, d, pub, "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC())
+	rec, err := Grant(ctx, s, p, d, storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +191,7 @@ func TestGrantAdoptsExistingBucket(t *testing.T) {
 	p := NewMemProvisioner("eu-west-1")
 	declare(t, s, "bab", "titogo", "TITO_S3")
 
-	rec, err := Grant(ctx, s, p, testDeployment(), pub, "bab", "titogo", "op", GrantSourceOperator, "titogo-uploads", time.Now().UTC())
+	rec, err := Grant(ctx, s, p, testDeployment(), storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", "op", GrantSourceOperator, "titogo-uploads", time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -209,7 +216,7 @@ func TestGrantResumesAfterEachStepFailure(t *testing.T) {
 			declare(t, s, "bab", "titogo", "TITO_S3")
 
 			p.FailNext[method] = errors.New("injected: " + method + " failed")
-			if _, err := Grant(ctx, s, p, testDeployment(), pub, "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC()); err == nil {
+			if _, err := Grant(ctx, s, p, testDeployment(), storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC()); err == nil {
 				t.Fatalf("%s failure: Grant returned no error", method)
 			}
 			// The grant block is written before any backend call, so a
@@ -219,7 +226,7 @@ func TestGrantResumesAfterEachStepFailure(t *testing.T) {
 				t.Fatalf("record after %s failure = %+v, %v", method, half, err)
 			}
 
-			rec, err := Grant(ctx, s, p, testDeployment(), pub, "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC())
+			rec, err := Grant(ctx, s, p, testDeployment(), storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC())
 			if err != nil {
 				t.Fatalf("resume after %s failure: %v", method, err)
 			}
@@ -251,7 +258,7 @@ func TestGrantResumesAfterEachStepFailure(t *testing.T) {
 		p := NewMemProvisioner("eu-west-1")
 		declare(t, s, "bab", "titogo", "TITO_S3")
 
-		if _, err := Grant(ctx, s, p, testDeployment(), pub, "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC()); err == nil {
+		if _, err := Grant(ctx, s, p, testDeployment(), storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC()); err == nil {
 			t.Fatal("delivery failure: Grant returned no error")
 		}
 		// The record must NOT claim provisioned: the secret never landed.
@@ -259,7 +266,7 @@ func TestGrantResumesAfterEachStepFailure(t *testing.T) {
 			t.Fatalf("record after failed delivery = %+v, %v", rec, err)
 		}
 
-		rec, err := Grant(ctx, s, p, testDeployment(), pub, "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC())
+		rec, err := Grant(ctx, s, p, testDeployment(), storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC())
 		if err != nil {
 			t.Fatalf("resume after delivery failure: %v", err)
 		}
@@ -289,14 +296,14 @@ func TestGrantRerunKeepsBucketChoice(t *testing.T) {
 	p := NewMemProvisioner("eu-west-1")
 	declare(t, s, "bab", "titogo", "TITO_S3")
 
-	if _, err := Grant(ctx, s, p, testDeployment(), pub, "bab", "titogo", "op", GrantSourceOperator, "titogo-uploads", time.Now().UTC()); err != nil {
+	if _, err := Grant(ctx, s, p, testDeployment(), storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", "op", GrantSourceOperator, "titogo-uploads", time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
 	// Wipe delivery so the re-run walks the whole sequence again.
 	if _, err := appconfig.Apply(ctx, s, "bab", "titogo", nil, []string{"TITO_S3_BUCKET"}); err != nil {
 		t.Fatal(err)
 	}
-	rec, err := Grant(ctx, s, p, testDeployment(), pub, "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC())
+	rec, err := Grant(ctx, s, p, testDeployment(), storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -318,13 +325,13 @@ func TestGrantIdempotentWhenHealthy(t *testing.T) {
 	p := NewMemProvisioner("eu-west-1")
 	declare(t, s, "bab", "titogo", "TITO_S3")
 
-	first, err := Grant(ctx, s, p, testDeployment(), pub, "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC())
+	first, err := Grant(ctx, s, p, testDeployment(), storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}
 	before := mustVars(t, s, "bab", "titogo")
 
-	second, err := Grant(ctx, s, p, testDeployment(), pub, "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC().Add(time.Hour))
+	second, err := Grant(ctx, s, p, testDeployment(), storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC().Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -355,7 +362,7 @@ func TestGrantRepairsWrongKindVar(t *testing.T) {
 	p := NewMemProvisioner("eu-west-1")
 	declare(t, s, "bab", "titogo", "TITO_S3")
 
-	if _, err := Grant(ctx, s, p, testDeployment(), pub, "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC()); err != nil {
+	if _, err := Grant(ctx, s, p, testDeployment(), storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
 	// Clobber the secret half with a plaintext env var of the same name.
@@ -380,7 +387,7 @@ func TestGrantRepairsWrongKindVar(t *testing.T) {
 		t.Fatalf("wrong-kind coordinate: missing = %v, %v", missing, err)
 	}
 
-	rec, err := Grant(ctx, s, p, testDeployment(), pub, "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC())
+	rec, err := Grant(ctx, s, p, testDeployment(), storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -440,7 +447,7 @@ func TestGrantRefusesInvalidBucketName(t *testing.T) {
 	p := NewMemProvisioner("eu-west-1")
 	declare(t, s, "bab", "titogo", "TITO_S3")
 
-	_, err := Grant(ctx, s, p, testDeployment(), pub, "bab", "titogo", "op", GrantSourceOperator, "Other-Bucket/*", time.Now().UTC())
+	_, err := Grant(ctx, s, p, testDeployment(), storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", "op", GrantSourceOperator, "Other-Bucket/*", time.Now().UTC())
 	if err == nil || !strings.Contains(err.Error(), "invalid bucket name") {
 		t.Fatalf("adopt of an invalid name: %v", err)
 	}
@@ -454,7 +461,7 @@ func TestGrantRefusesInvalidBucketName(t *testing.T) {
 	// A deployment whose prefix mints an illegal name is refused the same way.
 	d := testDeployment()
 	d.BucketPrefix = "Carlos_Store-"
-	if _, err := Grant(ctx, s, p, d, pub, "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC()); err == nil ||
+	if _, err := Grant(ctx, s, p, d, storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC()); err == nil ||
 		!strings.Contains(err.Error(), "invalid bucket name") {
 		t.Fatalf("minted invalid name: %v", err)
 	}
@@ -471,7 +478,7 @@ func TestGrantRefusesUnrenderableSecret(t *testing.T) {
 	p.MintSecret = "bad\"secret\nwith\\newline"
 	declare(t, s, "bab", "titogo", "TITO_S3")
 
-	_, err := Grant(ctx, s, p, testDeployment(), pub, "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC())
+	_, err := Grant(ctx, s, p, testDeployment(), storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC())
 	if err == nil {
 		t.Fatal("unrenderable secret was delivered")
 	}
@@ -489,7 +496,7 @@ func TestGrantRefusesUnrenderableSecret(t *testing.T) {
 	}
 	// The wasted key is collected by the next walk's reap.
 	p.MintSecret = ""
-	rec, err := Grant(ctx, s, p, testDeployment(), pub, "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC())
+	rec, err := Grant(ctx, s, p, testDeployment(), storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -509,7 +516,7 @@ func TestGrantUnsetsStaleEndpoint(t *testing.T) {
 
 	withEndpoint := testDeployment()
 	withEndpoint.Endpoint = "https://s3.example.net"
-	if _, err := Grant(ctx, s, p, withEndpoint, pub, "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC()); err != nil {
+	if _, err := Grant(ctx, s, p, withEndpoint, storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := mustVars(t, s, "bab", "titogo")["TITO_S3_ENDPOINT"]; !ok {
@@ -517,7 +524,7 @@ func TestGrantUnsetsStaleEndpoint(t *testing.T) {
 	}
 	// Same app, deployment no longer has an endpoint: the record's endpoint no
 	// longer matches, so the walk must run rather than short-circuit.
-	rec, err := Grant(ctx, s, p, testDeployment(), pub, "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC())
+	rec, err := Grant(ctx, s, p, testDeployment(), storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -548,7 +555,7 @@ func TestEnvDeliveredReportsMissing(t *testing.T) {
 	}
 
 	declare(t, s, "bab", "titogo", "TITO_S3")
-	if _, err := Grant(ctx, s, p, testDeployment(), pub, "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC()); err != nil {
+	if _, err := Grant(ctx, s, p, testDeployment(), storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
 	if missing, err = EnvDelivered(ctx, s, "bab", "titogo", "TITO_S3", false); err != nil || len(missing) != 0 {
@@ -573,7 +580,7 @@ func TestEnvDeliveredReportsMissing(t *testing.T) {
 func rotateFixture(t *testing.T, s release.Store, pub *ecdh.PublicKey, p *MemProvisioner) *Record {
 	t.Helper()
 	declare(t, s, "bab", "titogo", "TITO_S3")
-	rec, err := Grant(context.Background(), s, p, testDeployment(), pub, "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC())
+	rec, err := Grant(context.Background(), s, p, testDeployment(), storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -607,7 +614,7 @@ func TestRotateKeepsOldKeyActive(t *testing.T) {
 	oldID := granted.Provisioned.KeyID
 
 	now := time.Now().UTC().Add(time.Hour)
-	rec, err := Rotate(ctx, s, p, pub, "bab", "titogo", now)
+	rec, err := Rotate(ctx, s, p, storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -669,7 +676,7 @@ func TestRotateTwiceReapsPending(t *testing.T) {
 	first := rotateFixture(t, s, pub, p).Provisioned.KeyID
 	user := "carlos-store-bab-titogo"
 
-	second, err := Rotate(ctx, s, p, pub, "bab", "titogo", time.Now().UTC())
+	second, err := Rotate(ctx, s, p, storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -677,7 +684,7 @@ func TestRotateTwiceReapsPending(t *testing.T) {
 		t.Fatalf("keys after first rotate = %v", p.Users[user].Keys)
 	}
 
-	third, err := Rotate(ctx, s, p, pub, "bab", "titogo", time.Now().UTC())
+	third, err := Rotate(ctx, s, p, storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -715,7 +722,7 @@ func TestRotateResumesAfterResealFailure(t *testing.T) {
 	user := "carlos-store-bab-titogo"
 
 	s.failKeyOnce = appconfig.Key("bab", "titogo")
-	if _, err := Rotate(ctx, s, p, pub, "bab", "titogo", time.Now().UTC()); err == nil {
+	if _, err := Rotate(ctx, s, p, storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", time.Now().UTC()); err == nil {
 		t.Fatal("reseal failure: Rotate returned no error")
 	}
 	// The record must still name the key the app is holding — the new one was
@@ -732,7 +739,7 @@ func TestRotateResumesAfterResealFailure(t *testing.T) {
 		t.Fatalf("failed rotate moved the app's key to %q, want %q", got, oldID)
 	}
 
-	rec, err := Rotate(ctx, s, p, pub, "bab", "titogo", time.Now().UTC())
+	rec, err := Rotate(ctx, s, p, storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", time.Now().UTC())
 	if err != nil {
 		t.Fatalf("resume after reseal failure: %v", err)
 	}
@@ -765,7 +772,7 @@ func TestRotateFinishDeletesPrev(t *testing.T) {
 	oldID := rotateFixture(t, s, pub, p).Provisioned.KeyID
 	user := "carlos-store-bab-titogo"
 
-	rotated, err := Rotate(ctx, s, p, pub, "bab", "titogo", time.Now().UTC())
+	rotated, err := Rotate(ctx, s, p, storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -827,14 +834,14 @@ func TestRotateUnprovisionedRefused(t *testing.T) {
 	p := NewMemProvisioner("eu-west-1")
 	declare(t, s, "bab", "titogo", "TITO_S3")
 
-	if _, err := Rotate(ctx, s, p, pub, "bab", "titogo", time.Now().UTC()); !errors.Is(err, ErrNotProvisioned) {
+	if _, err := Rotate(ctx, s, p, storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", time.Now().UTC()); !errors.Is(err, ErrNotProvisioned) {
 		t.Fatalf("Rotate on a declared-only store: %v, want ErrNotProvisioned", err)
 	}
 	if _, err := RotateFinish(ctx, s, p, "bab", "titogo"); !errors.Is(err, ErrNotProvisioned) {
 		t.Fatalf("RotateFinish on a declared-only store: %v, want ErrNotProvisioned", err)
 	}
 	// and on an app with no record at all
-	if _, err := Rotate(ctx, s, p, pub, "bab", "nostore", time.Now().UTC()); !errors.Is(err, ErrNotProvisioned) {
+	if _, err := Rotate(ctx, s, p, storeTestSealer(pub, "bab", "nostore"), "bab", "nostore", time.Now().UTC()); !errors.Is(err, ErrNotProvisioned) {
 		t.Fatalf("Rotate on a store-less app: %v, want ErrNotProvisioned", err)
 	}
 	if _, err := RotateFinish(ctx, s, p, "bab", "nostore"); !errors.Is(err, ErrNotProvisioned) {
@@ -862,7 +869,7 @@ func TestRotateKeepsRecordedCoordinates(t *testing.T) {
 
 	d := testDeployment()
 	d.Endpoint = "https://s3.example.net"
-	granted, err := Grant(ctx, s, p, d, pub, "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC())
+	granted, err := Grant(ctx, s, p, d, storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -872,7 +879,7 @@ func TestRotateKeepsRecordedCoordinates(t *testing.T) {
 
 	// Rotate takes no Deployment: the only source for these values is the
 	// record, so this is the assertion that it reads them from there.
-	rec, err := Rotate(ctx, s, p, pub, "bab", "titogo", time.Now().UTC())
+	rec, err := Rotate(ctx, s, p, storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -942,7 +949,7 @@ func TestRotateRetriesLostCAS(t *testing.T) {
 		}
 	}
 
-	rec, err := Rotate(ctx, s, p, pub, "bab", "titogo", time.Now().UTC())
+	rec, err := Rotate(ctx, s, p, storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", time.Now().UTC())
 	if err != nil {
 		t.Fatalf("rotate lost its CAS and gave up: %v", err)
 	}
@@ -987,7 +994,7 @@ func TestRotateRefusesRetryAgainstAnotherRotation(t *testing.T) {
 		}
 	}
 
-	if _, err := Rotate(ctx, s, p, pub, "bab", "titogo", time.Now().UTC()); !errors.Is(err, release.ErrCASConflict) {
+	if _, err := Rotate(ctx, s, p, storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", time.Now().UTC()); !errors.Is(err, release.ErrCASConflict) {
 		t.Fatalf("rotate over a concurrent rotation: %v, want ErrCASConflict", err)
 	}
 	stored, _, err := Get(ctx, s, "bab", "titogo")
@@ -1001,7 +1008,7 @@ func TestRotateRefusesRetryAgainstAnotherRotation(t *testing.T) {
 func teardownFixture(t *testing.T, s release.Store, pub *ecdh.PublicKey, p *MemProvisioner) *Record {
 	t.Helper()
 	declare(t, s, "bab", "titogo", "TITO_S3")
-	rec, err := Grant(context.Background(), s, p, testDeployment(), pub, "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC())
+	rec, err := Grant(context.Background(), s, p, testDeployment(), storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1419,7 +1426,7 @@ func TestGrantRecordsItsSource(t *testing.T) {
 	p := NewMemProvisioner("eu-west-1")
 	declare(t, s, "bab", "titogo", "TITO_S3")
 
-	rec, err := Grant(ctx, s, p, testDeployment(), pub, "bab", "titogo",
+	rec, err := Grant(ctx, s, p, testDeployment(), storeTestSealer(pub, "bab", "titogo"), "bab", "titogo",
 		"op@example.com", GrantSourceAccountApproval, "", time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
@@ -1446,12 +1453,12 @@ func TestGrantDoesNotRestateSourceOnRerun(t *testing.T) {
 	p := NewMemProvisioner("eu-west-1")
 	declare(t, s, "bab", "titogo", "TITO_S3")
 
-	if _, err := Grant(ctx, s, p, testDeployment(), pub, "bab", "titogo",
+	if _, err := Grant(ctx, s, p, testDeployment(), storeTestSealer(pub, "bab", "titogo"), "bab", "titogo",
 		"op@example.com", GrantSourceOperator, "", time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
 	// Re-run claiming a different authority; the first one must stand.
-	rec, err := Grant(ctx, s, p, testDeployment(), pub, "bab", "titogo",
+	rec, err := Grant(ctx, s, p, testDeployment(), storeTestSealer(pub, "bab", "titogo"), "bab", "titogo",
 		"someone@example.com", GrantSourceAccountApproval, "", time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
@@ -1514,7 +1521,7 @@ func TestGrantRetriesLostCAS(t *testing.T) {
 		}
 	}
 
-	rec, err := Grant(ctx, s, p, testDeployment(), pub, "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC())
+	rec, err := Grant(ctx, s, p, testDeployment(), storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC())
 	if err != nil {
 		t.Fatalf("grant lost its CAS and gave up: %v", err)
 	}
@@ -1564,7 +1571,7 @@ func TestGrantRefusesRetryAgainstAnotherProvision(t *testing.T) {
 		}
 	}
 
-	if _, err := Grant(ctx, s, p, testDeployment(), pub, "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC()); !errors.Is(err, release.ErrCASConflict) {
+	if _, err := Grant(ctx, s, p, testDeployment(), storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC()); !errors.Is(err, release.ErrCASConflict) {
 		t.Fatalf("grant over a concurrent grant: %v, want ErrCASConflict", err)
 	}
 	stored, _, err := Get(ctx, s, "bab", "titogo")

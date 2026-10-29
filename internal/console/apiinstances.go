@@ -237,6 +237,18 @@ type instanceListRecord struct {
 	// staleness and tenant rules as Rollout. It is named update_report
 	// because the embedded record already owns "updates" (its own setting).
 	UpdateReport *updatesJoinView `json:"update_report,omitempty"`
+	// ConfigRefusal is the config guard's refusal of this host as a box
+	// reports it (status.BoxMetrics.ConfigRefusals; fleet secrets key spec
+	// §5.7): why a box will not take the instance. A refusal names only a
+	// host, so it is set only here, on the caller's own row, matched by host
+	// (plan ruling R-3), and never from a box of a fleet the caller does not
+	// own. Absent when no fresh box reports one.
+	ConfigRefusal *configRefusalView `json:"config_refusal,omitempty"`
+	// RefusalsCapped is true when a box of the caller's own fleet reported
+	// more refused hosts than its snapshot lists, this host is not among
+	// those listed and the box does not have it awake: the refusal, if there
+	// is one, is out of sight (refusalFor). Never set from a platform box.
+	RefusalsCapped bool `json:"refusals_capped,omitempty"`
 	// SettingsDefault says the record and the app's policy together ask for
 	// today's behaviour (provision.EffectiveUpdates(...).Default()), so the
 	// CLI can tell an instance on a box that ignores settings from one that
@@ -532,6 +544,85 @@ type boxJoin struct {
 	egress    map[string]status.HostEgress
 	rollouts  map[string]rolloutView
 	updates   map[string]updatesJoinView
+	// refusals is each host's config refusal as the freshest box reporting
+	// one gave it. capped is the customer fleet boxes (cappedKey) whose refusal list
+	// was shorter than their total (status.BoxMetrics.ConfigRefusalsTotal),
+	// and cappedFleets the fleets of the account that have such a box.
+	// Platform boxes are never in either.
+	refusals     map[string]status.ConfigRefusal
+	capped       map[string]bool
+	cappedFleets map[string]bool
+}
+
+// configRefusalView is one host's config refusal as a member sees it: the
+// box's closed reason word, when the stretch began and how many wakes or
+// admissions it refused. The box's Last and Host stay out: the host is the
+// row's own.
+type configRefusalView struct {
+	Reason string    `json:"reason"`
+	Since  time.Time `json:"since"`
+	Count  int       `json:"count"`
+}
+
+// foldRefusals adds box b's config refusals to the join. fleet names the
+// customer fleet b belongs to, "" for a platform box. A host two boxes both
+// refuse keeps the most recent refusal.
+func (j *boxJoin) foldRefusals(b status.Box, fleet string) {
+	m := b.Metrics
+	if j.refusals == nil {
+		j.refusals = map[string]status.ConfigRefusal{}
+	}
+	for _, r := range m.ConfigRefusals {
+		if had, ok := j.refusals[r.Host]; ok && had.Last.After(r.Last) {
+			continue
+		}
+		j.refusals[r.Host] = r
+	}
+	// Only a customer fleet's box makes a capped report: its owner can read
+	// its journal. A platform box carries many tenants, so its capped list is
+	// mostly other accounts' refusals and says nothing a customer may see.
+	if fleet != "" && m.ConfigRefusalsTotal > len(m.ConfigRefusals) {
+		if j.capped == nil {
+			j.capped = map[string]bool{}
+			j.cappedFleets = map[string]bool{}
+		}
+		j.capped[cappedKey(fleet, b.Label)] = true
+		j.cappedFleets[fleet] = true
+	}
+}
+
+// cappedKey is the key of a capped fleet box in boxJoin.capped.
+func cappedKey(fleet, label string) string { return fleet + "/" + label }
+
+// refusalFor is the join's config refusal for the caller's own row, matched
+// by host and by nothing else (R-3): a refusal names only a host, so a host
+// the caller has no row for is never shown. When the row has none listed,
+// capped says a box of the caller's own fleet reported a longer list than it
+// published and this row may be one of the unlisted (FSK-C55). That needs
+// all of: the box is a customer fleet box of a fleet the caller owns (a
+// platform box never says it); it is the row's box, meaning it reports the
+// host or, for a row no box reports and placed on that fleet, it is a box of
+// the fleet (a refused instance is the one a box does not report); and the
+// box does not have the row awake, since a serving instance is not refused.
+// ro is the row's tenant-checked rollout view.
+func (j boxJoin) refusalFor(rec provision.Record, ro *rolloutView) (v *configRefusalView, capped bool) {
+	if r, ok := j.refusals[rec.Host]; ok {
+		return &configRefusalView{Reason: r.Reason, Since: r.Since, Count: r.Count}, false
+	}
+	if len(j.capped) == 0 {
+		return nil, false
+	}
+	for f := range recordFleets([]provision.Record{rec}) {
+		switch {
+		case ro == nil:
+			if j.cappedFleets[f] {
+				return nil, true
+			}
+		case !ro.Awake && !ro.refused && j.capped[cappedKey(f, ro.Box)]:
+			return nil, true
+		}
+	}
+	return nil, false
 }
 
 // updatesJoinView is one host's update report as a member sees it. account
@@ -802,7 +893,7 @@ func (s *Server) loadRolloutJoin(ctx context.Context, acct string, now time.Time
 			continue
 		}
 		complete = complete && (fleetComplete || !counts(f.Name))
-		j.joinFleetRollouts(boxes, now)
+		j.joinFleet(f.Name, boxes, now)
 	}
 	return j, complete
 }
@@ -879,6 +970,7 @@ func joinBoxes(boxes []status.Box, now time.Time) boxJoin {
 		}
 		j.foldRollout(b, true)
 		j.foldUpdates(b, true)
+		j.foldRefusals(b, "")
 	}
 	return j
 }
@@ -990,12 +1082,22 @@ func (j *boxJoin) foldRollout(b status.Box, override bool) {
 // columns are the platform join's, as before. Staleness is the platform's
 // rule (status.BoxStale).
 func (j *boxJoin) joinFleetRollouts(boxes []status.Box, now time.Time) {
+	j.joinFleet("", boxes, now)
+}
+
+// joinFleet is joinFleetRollouts for the boxes of the named customer fleet,
+// which is what lets a capped refusal list be pinned to its fleet. The
+// refusals are the fleet box's own word about hosts, folded by host, and
+// shown only on the rows of the account that owns the fleet (loadRolloutJoin
+// reads no other).
+func (j *boxJoin) joinFleet(fleet string, boxes []status.Box, now time.Time) {
 	for _, b := range boxes {
 		if b.Metrics == nil || status.BoxStale(b, now, status.SnapshotPeriod) {
 			continue
 		}
 		j.foldRollout(b, false)
 		j.foldUpdates(b, false)
+		j.foldRefusals(b, fleet)
 	}
 }
 
@@ -1106,10 +1208,13 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 		if q.Health != "" && h != q.Health {
 			continue
 		}
+		ro := join.rollout(rec.Host, acct.Sqid, app)
+		refusal, refusalsCapped := join.refusalFor(rec, ro)
 		matched = append(matched, instanceListRecord{Record: rec,
+			ConfigRefusal: refusal, RefusalsCapped: refusalsCapped,
 			StagedVersion: join.versions[rec.Host], Health: h, Upstreams: join.upstreams[rec.Host],
 			ServedBy: served[rec.Host], Gated: rec.Gate != "", DBBytes: join.dbSize(rec.Host),
-			Rollout:         join.rollout(rec.Host, acct.Sqid, app),
+			Rollout:         ro,
 			UpdateReport:    join.update(rec.Host, acct.Sqid, app),
 			SettingsDefault: provision.EffectiveUpdates(rec, policy).Default(),
 			RegionName:      regionlabel.ForRecord(rec, home, names).Text,

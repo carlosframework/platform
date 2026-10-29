@@ -52,7 +52,7 @@ func TestGrantInDeliversToTheEnvironmentBundle(t *testing.T) {
 	p.MintSecret = "beta-minted-secret"
 	declareIn(t, s, "bab", "titogo", "beta", "TITO_S3")
 
-	rec, err := GrantIn(ctx, s, p, testDeployment(), pub, "bab", "titogo", "beta", "op", GrantSourceOperator, "", time.Now().UTC())
+	rec, err := GrantIn(ctx, s, p, testDeployment(), storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", "beta", "op", GrantSourceOperator, "", time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +96,7 @@ func TestGrantInDeliversToTheEnvironmentBundle(t *testing.T) {
 	// idempotence short-circuit reads the DEFAULT bundle: every name would
 	// read as missing, and every walk would reap and mint a fresh key.
 	keyID := rec.Provisioned.KeyID
-	again, err := GrantIn(ctx, s, p, testDeployment(), pub, "bab", "titogo", "beta", "op", GrantSourceOperator, "", time.Now().UTC())
+	again, err := GrantIn(ctx, s, p, testDeployment(), storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", "beta", "op", GrantSourceOperator, "", time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,12 +116,12 @@ func TestEnvironmentStoreAndAppStoreAreSeparateEstates(t *testing.T) {
 	d := testDeployment()
 
 	declare(t, s, "bab", "titogo", "TITO_S3")
-	appRec, err := Grant(ctx, s, p, d, pub, "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC())
+	appRec, err := Grant(ctx, s, p, d, storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}
 	declareIn(t, s, "bab", "titogo", "beta", "TITO_S3")
-	envRec, err := GrantIn(ctx, s, p, d, pub, "bab", "titogo", "beta", "op", GrantSourceOperator, "", time.Now().UTC())
+	envRec, err := GrantIn(ctx, s, p, d, storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", "beta", "op", GrantSourceOperator, "", time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -189,7 +189,7 @@ func TestGrantInRefusesAnUnnameablePrincipal(t *testing.T) {
 	if got := len(MintedBucketIn(d, "bab", app, env)); got != 63 {
 		t.Fatalf("fixture drift: bucket name is %d characters, want 63 (legal)", got)
 	}
-	_, err := GrantIn(ctx, s, p, d, pub, "bab", app, env, "op", GrantSourceOperator, "", time.Now().UTC())
+	_, err := GrantIn(ctx, s, p, d, storeTestSealer(pub, "bab", app), "bab", app, env, "op", GrantSourceOperator, "", time.Now().UTC())
 	if err == nil || !strings.Contains(err.Error(), "over AWS's 64") {
 		t.Fatalf("GrantIn with an unnameable principal = %v, want the length refusal", err)
 	}
@@ -217,12 +217,12 @@ func TestTeardownInLeavesTheAppStoreStanding(t *testing.T) {
 	d := testDeployment()
 
 	declare(t, s, "bab", "titogo", "TITO_S3")
-	appRec, err := Grant(ctx, s, p, d, pub, "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC())
+	appRec, err := Grant(ctx, s, p, d, storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", "op", GrantSourceOperator, "", time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}
 	declareIn(t, s, "bab", "titogo", "beta", "TITO_S3")
-	envRec, err := GrantIn(ctx, s, p, d, pub, "bab", "titogo", "beta", "op", GrantSourceOperator, "", time.Now().UTC())
+	envRec, err := GrantIn(ctx, s, p, d, storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", "beta", "op", GrantSourceOperator, "", time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,7 +286,7 @@ func TestPurgeGuardSeesAnEnvironmentStore(t *testing.T) {
 	}
 	// No app store at all — only an environment one.
 	declareIn(t, s, "bab", "titogo", "beta", "TITO_S3")
-	if _, err := GrantIn(ctx, s, p, testDeployment(), pub, "bab", "titogo", "beta", "op", GrantSourceOperator, "", time.Now().UTC()); err != nil {
+	if _, err := GrantIn(ctx, s, p, testDeployment(), storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", "beta", "op", GrantSourceOperator, "", time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
 
@@ -319,7 +319,7 @@ func TestGrantInPreservesAnOwnedEnvironment(t *testing.T) {
 		t.Fatal(err)
 	}
 	declareIn(t, s, "bab", "titogo", "team", "TITO_S3")
-	if _, err := GrantIn(ctx, s, p, testDeployment(), pub, "bab", "titogo", "team", "op", GrantSourceOperator, "", time.Now().UTC()); err != nil {
+	if _, err := GrantIn(ctx, s, p, testDeployment(), storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", "team", "op", GrantSourceOperator, "", time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
 	m, _, found, err := appconfig.GetEnvironment(ctx, s, "bab", "titogo", "team")

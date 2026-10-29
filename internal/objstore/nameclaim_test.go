@@ -34,7 +34,7 @@ func forgetNameClaims(t *testing.T, s release.Store) {
 func grantStore(t *testing.T, s release.Store, p *MemProvisioner, acct, app, env, adopt string) (*Record, error) {
 	t.Helper()
 	_, pub := testSealKeypair(t)
-	return GrantIn(context.Background(), s, p, testDeployment(), pub, acct, app, env, "op", GrantSourceOperator, adopt, time.Now().UTC())
+	return GrantIn(context.Background(), s, p, testDeployment(), storeTestSealer(pub, acct, app), acct, app, env, "op", GrantSourceOperator, adopt, time.Now().UTC())
 }
 
 func TestCollidingStoresResolveToTheSameNames(t *testing.T) {

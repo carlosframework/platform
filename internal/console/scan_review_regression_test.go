@@ -74,12 +74,8 @@ func TestClaimScanCallbackContentionAndSettlement(t *testing.T) {
 func TestClaimScanMasterRotationSkipsBusyApp(t *testing.T) {
 	w := newScanClaimWorld(t)
 	w.cx.srv.cfg.CallbackSigner = callbackTestSigner(t, "review-new-master", "claim-fixture-webhook-master")
-	pub, err := appconfig.ParsePublicKey(w.cx.srv.cfg.SecretsPub, "test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = w.cx.srv.claimAppMutation(context.Background(), &Account{Sqid: "bab"}, "titogo", "busy-before-rotation", func(context.Context) error {
-		remaining, changed, err := w.cx.srv.rotateWebhookBudget(context.Background(), pub)
+	err := w.cx.srv.claimAppMutation(context.Background(), &Account{Sqid: "bab"}, "titogo", "busy-before-rotation", func(context.Context) error {
+		remaining, changed, err := w.cx.srv.rotateWebhookBudget(context.Background())
 		if err != nil || remaining != 1 || changed != 0 {
 			t.Errorf("busy rotation remaining=%d changed=%d err=%v", remaining, changed, err)
 		}
@@ -88,7 +84,7 @@ func TestClaimScanMasterRotationSkipsBusyApp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	remaining, changed, err := w.cx.srv.rotateWebhookBudget(context.Background(), pub)
+	remaining, changed, err := w.cx.srv.rotateWebhookBudget(context.Background())
 	if err != nil || remaining != 0 || changed != 1 {
 		t.Fatalf("resumed rotation remaining=%d changed=%d err=%v", remaining, changed, err)
 	}
@@ -105,15 +101,11 @@ func TestScanMasterRotationLeavesTrashedConfigAlone(t *testing.T) {
 	if err := release.TrashApp(context.Background(), fx.rel, fx.sqid, "titogo", "test", time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	pub, err := appconfig.ParsePublicKey(fx.srv.cfg.SecretsPub, "test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	remaining, changed, err := fx.srv.rotateWebhookBudget(context.Background(), pub)
+	remaining, changed, err := fx.srv.rotateWebhookBudget(context.Background())
 	if err != nil || remaining != 0 || changed != 0 {
 		t.Errorf("trashed rotation remaining=%d changed=%d err=%v", remaining, changed, err)
 	}
-	_, _, err = fx.srv.convergeCallbackKey(context.Background(), pub, &Account{Sqid: fx.sqid}, "titogo")
+	_, _, err = fx.srv.convergeCallbackKey(context.Background(), &Account{Sqid: fx.sqid}, "titogo")
 	if !errors.Is(err, objstore.ErrQueueNotPermitted) {
 		t.Errorf("direct trashed convergence err=%v", err)
 	}
@@ -155,11 +147,7 @@ func TestScanMasterRotationRechecksTrashUnderPermit(t *testing.T) {
 		}
 	}}
 	fx.srv.cfg.Releases = runner
-	pub, err := appconfig.ParsePublicKey(fx.srv.cfg.SecretsPub, "test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	remaining, changed, err := fx.srv.rotateWebhookBudget(context.Background(), pub)
+	remaining, changed, err := fx.srv.rotateWebhookBudget(context.Background())
 	if err != nil || remaining != 0 || changed != 0 || !runner.raced.Load() || runner.puts.Load() != 0 {
 		t.Errorf("trash race remaining=%d changed=%d raced=%v puts=%d err=%v", remaining, changed, runner.raced.Load(), runner.puts.Load(), err)
 	}

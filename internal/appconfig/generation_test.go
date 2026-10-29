@@ -146,7 +146,7 @@ func TestWritesBumpGeneration(t *testing.T) {
 			return SetEnv(ctx, s, "bab", "keymail", map[string]string{"LOG_LEVEL": "debug"})
 		}},
 		{"SetSecret", func() error {
-			return SetSecret(ctx, s, "bab", "keymail", map[string]string{"SES_SECRET": envelope})
+			return SetSecret(ctx, s, "bab", "keymail", map[string]Var{"SES_SECRET": {Kind: "secret", Envelope: envelope}})
 		}},
 		{"Unset", func() error {
 			_, err := Unset(ctx, s, "bab", "keymail", []string{"LOG_LEVEL"})

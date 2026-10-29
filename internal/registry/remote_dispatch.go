@@ -33,6 +33,9 @@ type remoteRequest struct {
 	Label          string
 	TokenHash      string
 	Tags           string
+	Pub            string
+	KeyFP          string
+	By             string
 	IdValue        int64
 	Sqid           string
 	TValue         Route
@@ -185,6 +188,8 @@ func (r *Registry) dispatchRemote(ctx context.Context, q remoteRequest, callback
 		out.Fleet, err = r.GetFleet(q.Name)
 	case "ListFleets":
 		out.Fleets, err = r.ListFleets()
+	case "SetFleetSecretsKey":
+		err = r.SetFleetSecretsKey(q.Name, q.Pub, q.KeyFP, q.By, q.At)
 	case "AddFleetBox":
 		err = r.AddFleetBox(q.B)
 	case "SetFleetBoxToken":

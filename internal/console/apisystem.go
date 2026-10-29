@@ -21,7 +21,6 @@ package console
 
 import (
 	"context"
-	"crypto/ecdh"
 	"errors"
 	"log"
 	"net/http"
@@ -70,17 +69,16 @@ func (s *Server) handleAPISystemWebhookRotate(w http.ResponseWriter, r *http.Req
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
 		return
 	}
-	pub, ok := s.storeSealKey(w)
-	if !ok {
-		return
-	}
+	// No seal key here: each app's comes from sealKeyFor inside the pass,
+	// under that app's account lock, and an app whose key cannot be chosen
+	// is skipped and stays in remaining.
 	if s.cfg.CallbackSigner == nil {
 		scanUnavailable(w, http.StatusServiceUnavailable, "callbacks_not_configured", "scan callbacks are not configured for this deployment (CARLOS_SCAN_WEBHOOK_KEY)")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), scanSweepTimeout)
 	defer cancel()
-	remaining, changed, err := s.rotateWebhookBudget(ctx, pub)
+	remaining, changed, err := s.rotateWebhookBudget(ctx)
 	if err != nil {
 		log.Printf("console: rotate scan webhook key: %v", err)
 		jsonError(w, http.StatusBadGateway, "callback-key rotation stopped — re-run to resume")
@@ -89,7 +87,13 @@ func (s *Server) handleAPISystemWebhookRotate(w http.ResponseWriter, r *http.Req
 	writeJSON(w, http.StatusOK, map[string]int{"rotated": changed, "remaining": remaining})
 }
 
-func (s *Server) rotateWebhookBudget(ctx context.Context, pub *ecdh.PublicKey) (remaining, changed int, err error) {
+// rotateWebhookBudget delivers the current master's derived secret to every
+// scanning-enabled app that lacks it, each sealed to that app's own key
+// (sealKeyFor via convergeCallbackKey), each under its account's lock (fleet
+// secrets key spec §5.2.1; the caller holds none). An app whose key cannot
+// be chosen, such as one on a keyless fleet, is logged and skipped: it is
+// left in remaining and the next run tries it again.
+func (s *Server) rotateWebhookBudget(ctx context.Context) (remaining, changed int, err error) {
 	accounts, err := s.cfg.Releases.ListDirs(ctx, "apps/")
 	if err != nil {
 		return 0, 0, err
@@ -133,15 +137,22 @@ func (s *Server) rotateWebhookBudget(ctx context.Context, pub *ecdh.PublicKey) (
 		}
 		account := &Account{Sqid: target.acct}
 		var delivered bool
+		unlock := s.lockAccount(target.acct)
 		err := s.appMutation(ctx, account, target.app, "scan-webhook-rotate", func(ctx context.Context) error {
 			var err error
-			delivered, _, err = s.convergeCallbackKey(ctx, pub, account, target.app)
+			delivered, _, err = s.convergeCallbackKey(ctx, account, target.app)
 			if errors.Is(err, objstore.ErrQueueNotPermitted) {
 				delivered = false
 				return nil
 			}
 			return err
 		})
+		unlock()
+		var keyErr errCallbackSealKey
+		if errors.As(err, &keyErr) {
+			log.Printf("console: rotate scan webhook key %s/%s: skipped, tried again next run: %v", target.acct, target.app, keyErr.err)
+			continue
+		}
 		if err != nil {
 			if !delivered && errors.Is(err, hostops.ErrPending) {
 				continue

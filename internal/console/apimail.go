@@ -49,7 +49,6 @@ package console
 
 import (
 	"context"
-	"crypto/ecdh"
 	"errors"
 	"fmt"
 	"log"
@@ -147,21 +146,18 @@ func (s *Server) mailWriteGates(w http.ResponseWriter, addr string) bool {
 // the system (see storeSealKey's own doc comment for why). Enable and
 // Rotate need it; CreateStandalone does not, because a standalone
 // credential is displayed, never sealed into config (mail.StandaloneCreds'
-// doc comment).
-func (s *Server) mailSealKey(w http.ResponseWriter) (*ecdh.PublicKey, bool) {
-	if s.cfg.SecretsPub == "" {
-		jsonError(w, http.StatusServiceUnavailable,
-			"this console has no secrets key (CARLOS_SECRETS_PUBKEY) — it cannot deliver an email credential, so it will not enable sending")
-		return nil, false
+// doc comment). The key is the app's own (sealKeyFor); an app on a keyless
+// fleet is refused, never sealed to the deployment key.
+func (s *Server) mailSealKey(w http.ResponseWriter, ctx context.Context, acct *Account, app string) (appconfig.Sealer, bool) {
+	sealer, err := s.sealKeyFor(ctx, acct.Sqid, app)
+	var keyless errFleetNoSecretsKey
+	if errors.As(err, &keyless) {
+		jsonError(w, http.StatusConflict, fmt.Sprintf("%s has no secrets key, so the console cannot deliver an email credential to %s and will not enable sending. run carlos fleets secrets-key %s <pubkey>", keyless.Fleet, app, keyless.Fleet))
+		return appconfig.Sealer{}, false
 	}
-	pub, err := appconfig.ParsePublicKey(s.cfg.SecretsPub, "CARLOS_SECRETS_PUBKEY")
-	if err != nil {
-		log.Printf("console: api email seal key: %v", err)
-		jsonError(w, http.StatusServiceUnavailable,
-			"this console's secrets key (CARLOS_SECRETS_PUBKEY) cannot be read — it cannot deliver an email credential, so it will not enable sending")
-		return nil, false
-	}
-	return pub, true
+	return sealer, sealKeyAnswered(w, "email", acct, app, err,
+		"this console has no secrets key (CARLOS_SECRETS_PUBKEY) — it cannot deliver an email credential, so it will not enable sending",
+		"this console's secrets key (CARLOS_SECRETS_PUBKEY) cannot be read — it cannot deliver an email credential, so it will not enable sending")
 }
 
 // mailOperator reports whether addr may drive the pause/cap door — a
@@ -1275,7 +1271,10 @@ func (s *Server) handleAPIEmailEnable(w http.ResponseWriter, r *http.Request) {
 	if !s.mailWriteGates(w, addr) {
 		return
 	}
-	pub, ok := s.mailSealKey(w)
+	// The account lock from the key choice through the delivery (fleet
+	// secrets key spec §5.2.1), before any app lock.
+	defer s.lockAccount(acct.Sqid)()
+	sealer, ok := s.mailSealKey(w, r.Context(), acct, app)
 	if !ok {
 		return
 	}
@@ -1304,7 +1303,7 @@ func (s *Server) handleAPIEmailEnable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rec, err := mail.Enable(ctx, s.claimMailStore(), s.cfg.MailProvisioner, pub, s.cfg.MailDeployment, acct.Sqid, app, time.Now())
+	rec, err := mail.Enable(ctx, s.claimMailStore(), s.cfg.MailProvisioner, sealer, s.cfg.MailDeployment, acct.Sqid, app, time.Now())
 	switch {
 	case errors.Is(err, mail.ErrNotDeclared):
 		jsonError(w, http.StatusConflict, "no email is declared for this app — declare it first")
@@ -1376,13 +1375,16 @@ func (s *Server) handleAPIEmailRotate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pub, ok := s.mailSealKey(w)
+	// The account lock from the key choice through the delivery (fleet
+	// secrets key spec §5.2.1), before any app lock.
+	defer s.lockAccount(acct.Sqid)()
+	sealer, ok := s.mailSealKey(w, r.Context(), acct, app)
 	if !ok {
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), mailRotateTimeout)
 	defer cancel()
-	rec, err := mail.Rotate(ctx, s.claimMailStore(), s.cfg.MailProvisioner, pub, s.cfg.MailDeployment, acct.Sqid, app, time.Now())
+	rec, err := mail.Rotate(ctx, s.claimMailStore(), s.cfg.MailProvisioner, sealer, s.cfg.MailDeployment, acct.Sqid, app, time.Now())
 	switch {
 	case errors.Is(err, mail.ErrNotDeclared):
 		jsonError(w, http.StatusConflict, "no email is declared for this app — declare it first")

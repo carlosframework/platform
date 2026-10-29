@@ -32,7 +32,7 @@ func TestFirstGrantClearsAnotherSeedsMark(t *testing.T) {
 			if _, err := PutIn(ctx, s, "bab", "shop", "canary", &Record{Declared: decl}, ""); err != nil {
 				t.Fatal(err)
 			}
-			rec, err := GrantInFor(ctx, s, NewMemProvisioner("eu-west-1"), testDeployment(), pub,
+			rec, err := GrantInFor(ctx, s, NewMemProvisioner("eu-west-1"), testDeployment(), storeTestSealer(pub, "bab", "shop"),
 				"bab", "shop", "canary", "op", GrantSourceOperator, "", c.grantFor, time.Now().UTC())
 			if err != nil {
 				t.Fatal(err)
@@ -74,11 +74,11 @@ func TestGrantRerunClearsAMarkThatIsNotItsOwn(t *testing.T) {
 			if _, err := PutIn(ctx, s, "bab", "shop", "canary", &Record{Declared: decl}, ""); err != nil {
 				t.Fatal(err)
 			}
-			first, err := GrantInFor(ctx, s, p, testDeployment(), pub, "bab", "shop", "canary", "op", GrantSourceOperator, "", seedB, time.Now().UTC())
+			first, err := GrantInFor(ctx, s, p, testDeployment(), storeTestSealer(pub, "bab", "shop"), "bab", "shop", "canary", "op", GrantSourceOperator, "", seedB, time.Now().UTC())
 			if err != nil {
 				t.Fatal(err)
 			}
-			rec, err := GrantInFor(ctx, s, p, testDeployment(), pub, "bab", "shop", "canary", "op", GrantSourceOperator, "", c.rerunFor, time.Now().UTC())
+			rec, err := GrantInFor(ctx, s, p, testDeployment(), storeTestSealer(pub, "bab", "shop"), "bab", "shop", "canary", "op", GrantSourceOperator, "", c.rerunFor, time.Now().UTC())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -109,7 +109,7 @@ func TestGrantLeavesAnUnmarkedDeclarationAsItWas(t *testing.T) {
 		t.Fatal(err)
 	}
 	before, _ := json.Marshal(decl)
-	if _, err := GrantIn(ctx, s, NewMemProvisioner("eu-west-1"), testDeployment(), pub, "bab", "shop", "canary", "op", GrantSourceOperator, "", time.Now().UTC()); err != nil {
+	if _, err := GrantIn(ctx, s, NewMemProvisioner("eu-west-1"), testDeployment(), storeTestSealer(pub, "bab", "shop"), "bab", "shop", "canary", "op", GrantSourceOperator, "", time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
 	raw, _, err := s.Get(ctx, KeyIn("bab", "shop", "canary"))

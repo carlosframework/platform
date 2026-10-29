@@ -17,17 +17,21 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"os"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 
+	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
-const fleetsUsage = `usage: carlos fleets <create|add-box|rotate-token|tag-box|detach-box|ls> [flags]
+const fleetsUsage = `usage: carlos fleets <create|add-box|rotate-token|tag-box|detach-box|secrets-key|ls> [flags]
 
   create --bucket <bucket> [--account <sqid|name>] <name>
                   mint an account-owned fleet: a named group of remote boxes
@@ -72,9 +76,18 @@ const fleetsUsage = `usage: carlos fleets <create|add-box|rotate-token|tag-box|d
                   channel it already holds. This is what a compromised box
                   needs.
 
+  secrets-key [--account <sqid|name>] [--file <path>] <fleet> [<pubkey>]
+                  register the public half of the fleet's secrets key. every secret
+                  and credential for an app placed on the fleet is sealed to it.
+                  keep the private half in each box's host.env as CARLOS_SECRETS_KEY
+                  and nowhere else. make a pair with "carlos secrets genkey". only an
+                  account owner can run this. --file reads a CARLOS_SECRETS_PUBKEY=
+                  line or a bare key.
+
   ls [--account <sqid|name>]
-                  list every fleet the account owns, with each box's label,
-                  status and tags.
+                  list every fleet the account owns, with its secrets key fingerprint and each box's label,
+                  status and tags. STALE counts the sealed values its boxes cannot
+                  open yet.
 
   --account <sqid|name>  account the fleet belongs to (default: your only
                         account, or the configured/chosen one) —
@@ -106,6 +119,8 @@ func RunFleets(args []string) {
 		runFleetsTagBox(args[1:])
 	case "detach-box":
 		runFleetsDetachBox(args[1:])
+	case "secrets-key":
+		runFleetsSecretsKey(args[1:])
 	case "ls":
 		runFleetsList(args[1:])
 	default:
@@ -370,10 +385,17 @@ func runFleetsList(args []string) {
 		return
 	}
 	w := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "FLEET\tBUCKET\tBOX\tSTATUS\tTAGS")
+	fmt.Fprintln(w, "FLEET\tBUCKET\tSECRETS KEY\tSTALE\tBOX\tSTATUS\tTAGS")
 	for _, f := range fleets {
+		key, stale := "-", "-"
+		if hex := strings.TrimPrefix(f.SecretsKeyFP, "sha256:"); hex != "" {
+			key = hex[:min(len(hex), 12)]
+		}
+		if f.StaleSecrets > 0 {
+			stale = strconv.Itoa(f.StaleSecrets)
+		}
 		if len(f.Boxes) == 0 {
-			fmt.Fprintf(w, "%s\t%s\t-\t-\t-\n", f.Name, f.Bucket)
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t-\t-\t-\n", f.Name, f.Bucket, key, stale)
 			continue
 		}
 		for _, b := range f.Boxes {
@@ -381,8 +403,135 @@ func runFleetsList(args []string) {
 			if tags == "" {
 				tags = "-"
 			}
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", f.Name, f.Bucket, b.Label, b.Status, tags)
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", f.Name, f.Bucket, key, stale, b.Label, b.Status, tags)
 		}
 	}
 	w.Flush()
+}
+
+// fleetPubKeyEnvName is the line `carlos secrets genkey` prints for the public
+// half, and the one `fleets secrets-key --file` looks for.
+const fleetPubKeyEnvName = "CARLOS_SECRETS_PUBKEY"
+
+// envFileValue is the value of the first NAME=value line of a host.env-style
+// file: blank lines and # comments skipped, an `export ` prefix and one pair
+// of surrounding quotes dropped. ok is false when no line sets NAME.
+func envFileValue(raw []byte, name string) (value string, ok bool) {
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		line = strings.TrimSpace(strings.TrimPrefix(line, "export "))
+		v, found := strings.CutPrefix(line, name+"=")
+		if !found {
+			continue
+		}
+		v = strings.TrimSpace(v)
+		if len(v) >= 2 && (v[0] == '"' || v[0] == '\'') && v[len(v)-1] == v[0] {
+			v = v[1 : len(v)-1]
+		}
+		return v, true
+	}
+	return "", false
+}
+
+// readFleetPubKeyFile is the base64 public key in path: its
+// CARLOS_SECRETS_PUBKEY= line, or, when the file has no such line and holds
+// exactly one non-blank, non-comment line, that line as a bare key. The
+// caller parses what comes back; an empty string is a file with no key in it.
+func readFleetPubKeyFile(path string) (string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("cannot read %s. check the path, or pass the key as <pubkey>", path)
+	}
+	if v, ok := envFileValue(raw, fleetPubKeyEnvName); ok {
+		return v, nil
+	}
+	var lines []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		if line = strings.TrimSpace(line); line != "" && !strings.HasPrefix(line, "#") {
+			lines = append(lines, line)
+		}
+	}
+	if len(lines) != 1 {
+		return "", nil
+	}
+	return lines[0], nil
+}
+
+// runFleetsSecretsKey is `carlos fleets secrets-key`: register the public
+// half of a fleet's secrets key. The key is parsed here first, so a key the
+// console is certain to refuse costs no request; the fingerprint printed is
+// the console's own, computed from the key it parsed.
+func runFleetsSecretsKey(args []string) {
+	fs := flag.NewFlagSet("fleets secrets-key", flag.ExitOnError)
+	acctRaw := fs.String("account", "", "account (sqid or name) the fleet belongs to (default: your only account, or the configured/chosen one)")
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
+	consoleFlag := consoleOption(fs, "console to register through (default: the only logged-in one)")
+	file := fs.String("file", "", "read the public key from this file")
+	const keyUsage = "usage: carlos fleets secrets-key [--account <sqid|name>] [--file <path>] <fleet> [<pubkey>]"
+	fs.Usage = flagUsage(fs, keyUsage)
+	fs.Parse(args)
+	if fs.NArg() < 1 || fs.NArg() > 2 || (*file != "" && fs.NArg() != 1) {
+		log.Fatal(keyUsage)
+	}
+	fleet := strings.TrimSpace(fs.Arg(0))
+	if err := validFleetName(fleet); err != nil {
+		log.Fatalf("fleets secrets-key: %v", err)
+	}
+	raw := ""
+	switch {
+	case *file != "":
+		var err error
+		if raw, err = readFleetPubKeyFile(*file); err != nil {
+			log.Fatal(err)
+		}
+	case fs.NArg() == 2:
+		raw = fs.Arg(1)
+	default:
+		log.Fatal("pass the public key as <pubkey> or with --file <path>")
+	}
+	key, err := appconfig.ParsePublicKey(raw, fleetPubKeyEnvName)
+	if err != nil {
+		log.Fatal("that is not a public secrets key. use the CARLOS_SECRETS_PUBKEY value that carlos secrets genkey prints")
+	}
+
+	sess := fleetsSignedInSession(*consoleFlag)
+	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	ans, err := sess.setFleetSecretsKey(context.Background(), acct, fleet, base64.StdEncoding.EncodeToString(key.Bytes()))
+	if errors.Is(err, errFleetKeyNoFleet) {
+		log.Fatalf("no fleet called %s in this account. run carlos fleets ls to see yours", fleet)
+	}
+	if err != nil {
+		log.Fatalf("fleets secrets-key: %v", err)
+	}
+	if ans.Changed {
+		fmt.Fprintf(stdout, "registered the secrets key for %s. fingerprint %s\n", fleet, ans.Fingerprint)
+	} else {
+		fmt.Fprintln(stdout, fmt.Sprintf("%s already has this secrets key. fingerprint %s. nothing changed", fleet, ans.Fingerprint))
+	}
+	printFleetKeyStale(fleet, ans.Stale)
+}
+
+// printFleetKeyStale prints the key door's stale list: each app's values the
+// fleet's boxes cannot open yet, the ones the console minted on their own
+// line, then how to fix both. Nothing is printed for an empty list, and
+// nothing for an absent one: the console says it could not list them, and the
+// deck has no sentence for that.
+func printFleetKeyStale(fleet string, stale []fleetKeyStale) {
+	if len(stale) == 0 {
+		return
+	}
+	fmt.Fprintln(stdout, fmt.Sprintf("these apps on %s hold values its boxes cannot open yet:", fleet))
+	for _, a := range stale {
+		if len(a.Vars) > 0 {
+			fmt.Fprintln(stdout, fmt.Sprintf("%s: %s", a.App, strings.Join(a.Vars, ", ")))
+		}
+		if len(a.Minted) > 0 {
+			fmt.Fprintln(stdout, fmt.Sprintf("%s: %s (minted by the console)", a.App, strings.Join(a.Minted, ", ")))
+		}
+	}
+	fmt.Fprintln(stdout, "set each secret again with carlos secrets set --app <app> <var>=<value>. for a credential the console minted, run carlos store rotate --app <app> or carlos email rotate --app <app>")
 }

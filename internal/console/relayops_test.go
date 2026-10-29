@@ -275,6 +275,11 @@ func TestRelayPublishAggregateIsEtagFirst(t *testing.T) {
 	fx, _ := relayFixture(t, "code-relay-etag")
 	ctx := context.Background()
 	acct := fx.account(t)
+	// meet is a live app: the relay seals each app's key to the key its
+	// own row chooses (sealKeyFor), and an app with no row has none.
+	if _, err := fx.st.CreateAppIn(OpsAccountID, "meet", "alice@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
 
 	if _, err := fx.srv.relayEnable(ctx, acct, "titogo", nil, "alice@keymail.dev"); err != nil {
 		t.Fatal(err)
@@ -427,7 +432,12 @@ func TestRelayReconcileRepairsDeletionWithoutRecord(t *testing.T) {
 // deletion walk sweeps the record; publishing right after is what makes the
 // app's credentials stop verifying while the operator is still watching.
 func TestRelayPurgeRepublishesTheAggregate(t *testing.T) {
-	fx, c, csrf := trashPageFixture(t)
+	// trashPageFixture's steps, with the relay enabled while kass is still
+	// live: an app in the Trash has no seal key (sealKeyFor reads live
+	// rows), so the enable comes first, as it would in life.
+	fx := newConsoleFixture(t)
+	c := newBrowser(t)
+	signUp(t, fx, c, "code-trash")
 	armRelay(t, fx)
 	ctx := context.Background()
 
@@ -437,6 +447,8 @@ func TestRelayPurgeRepublishesTheAggregate(t *testing.T) {
 	if _, ok := relayAuthority(t, fx).Lookup(fx.sqid, "kass"); !ok {
 		t.Fatal("the enable did not publish")
 	}
+	trashKass(t, fx, "paul@keymail.dev", time.Now())
+	csrf := sessionToken(t, fx, c)
 
 	status, _, body := postGated(t, fx, c, fx.u("/trash/delete"),
 		url.Values{"csrf": {csrf}, "app": {"kass"}, "confirm": {"kass"}})

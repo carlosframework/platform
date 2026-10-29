@@ -164,6 +164,9 @@ var closedDoors = []string{
 	"POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/rotate",
 	"POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/detach",
 	"POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/tags",
+	// Setting a fleet's secrets key decides who can read the fleet's future
+	// secrets. Same cut, and owner-gated inside.
+	"PUT /api/cli/fleets/{account}/{fleet}/secrets-key",
 	// Minting, rotating and revoking a SERVICE credential is the same cut
 	// seen from the other side: these are the doors that hand out authority,
 	// so a credential must never reach them — not even the admin one, and
@@ -1131,8 +1134,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 72 {
-		t.Errorf("walked %d closed doors, want all %d (and 72 today: three environment ownership doors, instance-token, three door-key doors, the routes door, the regional placements write, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, the forwarded db read, six fleets, four services, two email credentials, email pause, the build probe, the swap policy, two app policy doors, two app region doors, the live tenancy read, the layout read, the activation-cancel door, ten system doors, three deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the hostname history status, the channel resign, two release authorize doors, four store-entitlement doors, two account plan doors, two billing problem doors, and the billing house door)",
+	if seen != len(closedDoors) || seen != 73 {
+		t.Errorf("walked %d closed doors, want all %d (and 73 today: three environment ownership doors, instance-token, three door-key doors, the routes door, the regional placements write, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, the forwarded db read, six fleets, the fleet secrets key door, four services, two email credentials, email pause, the build probe, the swap policy, two app policy doors, two app region doors, the live tenancy read, the layout read, the activation-cancel door, ten system doors, three deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the hostname history status, the channel resign, two release authorize doors, four store-entitlement doors, two account plan doors, two billing problem doors, and the billing house door)",
 			seen, len(closedDoors))
 	}
 }

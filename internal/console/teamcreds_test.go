@@ -68,7 +68,7 @@ func newPlatformWorld(t *testing.T, code string) *platformWorld {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mail.Enable(ctx, fx.rel, p, pub, fx.srv.cfg.MailDeployment, "bab", "titogo", now); err != nil {
+	if _, err := mail.Enable(ctx, fx.rel, p, consoleTestSealer(pub, "bab", "titogo"), fx.srv.cfg.MailDeployment, "bab", "titogo", now); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := fx.srv.relayEnable(ctx, fx.account(t), "titogo", nil, "paul@keymail.dev"); err != nil {
@@ -194,7 +194,7 @@ func TestScanAndMailEventsDeliverNothingToAnOwnedEnvironment(t *testing.T) {
 		t.Fatal(err)
 	}
 	srec, _, _ := objstore.Get(ctx, w.fx.rel, "bab", "titogo")
-	if _, err := w.fx.srv.deliverCallbackRevision(ctx, pub, "bab", "titogo", srec, 1); err != nil {
+	if _, err := w.fx.srv.deliverCallbackRevision(ctx, consoleTestSealer(pub, "bab", "titogo"), "bab", "titogo", srec, 1); err != nil {
 		t.Fatal(err)
 	}
 	// Mail events: the verifying key, through the door.
@@ -206,7 +206,7 @@ func TestScanAndMailEventsDeliverNothingToAnOwnedEnvironment(t *testing.T) {
 	if _, err := objstore.PutIn(ctx, w.fx.rel, "bab", "titogo", "team", &objstore.Record{Declared: &objstore.Declared{EnvPrefix: "TEAM_S3", At: time.Now(), By: "m"}}, ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := objstore.GrantIn(ctx, w.fx.rel, objstore.NewMemProvisioner("eu-west-1"), objstore.Deployment{Backend: "aws", Region: "eu-west-1", BucketPrefix: "carlos-store-tito-"}, pub, "bab", "titogo", "team", "op", objstore.GrantSourceOperator, "", time.Now()); err != nil {
+	if _, err := objstore.GrantIn(ctx, w.fx.rel, objstore.NewMemProvisioner("eu-west-1"), objstore.Deployment{Backend: "aws", Region: "eu-west-1", BucketPrefix: "carlos-store-tito-"}, consoleTestSealer(pub, "bab", "titogo"), "bab", "titogo", "team", "op", objstore.GrantSourceOperator, "", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	def, env := w.vars(t, ""), w.vars(t, "team")

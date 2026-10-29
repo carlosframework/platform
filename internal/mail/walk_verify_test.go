@@ -196,7 +196,7 @@ func TestVerifyDomainUnbindsWhenTheDeploymentHasNoTopic(t *testing.T) {
 func TestVerifyDomainRefreshesPoliciesWhenItRebinds(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
 	d := testDeployment()
-	if _, err := Enable(ctx, s, p, pub, d, "bag", "harbourmail", now); err != nil {
+	if _, err := Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), d, "bag", "harbourmail", now); err != nil {
 		t.Fatalf("Enable: %v", err)
 	}
 	// Strip the config-set ARN back out of the policy, as it would be on an

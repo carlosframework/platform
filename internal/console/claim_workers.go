@@ -45,10 +45,10 @@ func (s *Server) registerClaimWorkers() {
 // publishMovesConsoleWorker is PublishMovesConsole as a recorded worker. The
 // method logs its own failure (it is best-effort and the console serves
 // regardless), so the worker drops the returned error. It is a no-op with the
-// moves switch off, and then records no run, so the job drops off the
-// operator pages' list (RunClaimWorker).
+// moves switch off and no secrets key, and then records no run, so the job
+// drops off the operator pages' list (RunClaimWorker).
 func (s *Server) publishMovesConsoleWorker(ctx context.Context) {
-	if !s.cfg.MovesEnabled || s.cfg.Releases == nil {
+	if !s.publishesConsoleRecord() {
 		return
 	}
 	_ = s.jobs.Run(ctx, "PublishMovesConsole", s.PublishMovesConsole)

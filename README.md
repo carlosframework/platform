@@ -624,6 +624,14 @@ The keypair is the mirror image of the release signing pair:
 exactly two places, your secret manager and every host's
 `/etc/carlos/host.env`.
 
+An app on a fleet cannot hold a secret until the fleet has its own secrets key. The key is a pair. The private half stays on your fleet's boxes and the platform never sees it. The public half goes to the console, which seals every secret and credential for the fleet's apps to it.
+
+Make the pair with `carlos secrets genkey`. Put the private half in `/etc/carlos/host.env` on every box as `CARLOS_SECRETS_KEY`, then restart the agent with `systemctl restart carlos-edge`. Register the public half with `carlos fleets secrets-key <name> <pubkey>`. Only an account owner can do that.
+
+Register it with `carlos fleets secrets-key home <pubkey>`, or pass `--file` with a file that holds a `CARLOS_SECRETS_PUBKEY=` line or the bare key. The command prints the key's fingerprint.
+
+`carlos secrets fingerprint` prints the fingerprint of the `CARLOS_SECRETS_KEY` in `/etc/carlos/host.env`, or in the file you name with `--file`. It runs on your machine, calls no console and never prints the key.
+
 Hosts converge during the hourly root `carlos adopt` pass: with
 `CARLOS_SECRETS_KEY` set, each pass materializes the manifest into
 `/etc/carlos/apps/<route.Host>.env` (the file `carlos-app@.service`

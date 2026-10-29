@@ -131,7 +131,7 @@ func TestConfiguredKeyReadsTheBucketNow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := appconfig.SetSecret(ctx, s, "acct", "shop", map[string]string{"SEALED": envelope}); err != nil {
+	if err := appconfig.SetSecret(ctx, s, "acct", "shop", map[string]appconfig.Var{"SEALED": {Kind: "secret", Envelope: envelope}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := configuredKey(func(string) string { return "" }, open)(ctx, rt); err == nil {

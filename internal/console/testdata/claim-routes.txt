@@ -325,6 +325,7 @@ route PUT /api/cli/apps/{account}/{app}/swap
 route PUT /api/cli/apps/{account}/{app}/telemetry
 route PUT /api/cli/apps/{account}/{app}/updates
 route PUT /api/cli/apps/{account}/{app}/version-target
+route PUT /api/cli/fleets/{account}/{fleet}/secrets-key
 route PUT /api/cli/system/geoip
 route PUT /api/cli/system/upload
 worker LogPlacementDiscrepancies

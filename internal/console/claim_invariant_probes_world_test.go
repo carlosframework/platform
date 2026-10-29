@@ -58,6 +58,23 @@ func (cx *claimCase) fleetBox(t *testing.T, fleet, label string) (registry.Fleet
 	return registry.FleetBox{}, false
 }
 
+// fleetRow reads one fleet's registry row.
+func (cx *claimCase) fleetRow(t *testing.T, name string) (registry.Fleet, bool) {
+	t.Helper()
+	reg, err := registry.Open(cx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := reg.GetFleet(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f == nil {
+		return registry.Fleet{}, false
+	}
+	return *f, true
+}
+
 // fleetNamed reports whether the registry holds a fleet of that name.
 func (cx *claimCase) fleetNamed(t *testing.T, name string) bool {
 	t.Helper()

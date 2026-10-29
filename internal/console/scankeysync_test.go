@@ -47,26 +47,42 @@ func TestCallbackKeyConvergesAcrossConcurrentRotationsWithoutClaims(t *testing.T
 			name = "interrupted delivery resumes despite current key ID"
 		}
 		t.Run(name, func(t *testing.T) {
-			fx, token, private := rotationRaceFixture(t, "key-sync-race")
+			fx, _, private := rotationRaceFixture(t, "key-sync-race")
 			if fx.srv.cfg.HostClaim {
 				t.Fatal("this regression must exercise independent writers without claims")
 			}
 			fx.srv.cfg.CallbackSigner = callbackTestSigner(t, "new-sync-master", testWebhookMaster)
 			store := &callbackConfigRaceStore{Store: fx.rel, key: appconfig.Key(fx.sqid, "titogo"), loseReply: loseReply}
+			// The concurrent app rotation is the door's body, as a writer
+			// that does not share this console's account lock runs it: the
+			// door itself now waits on the lock the pass holds per app (fleet
+			// secrets key spec §5.2.1), so in-process it can no longer land
+			// inside the pass.
 			store.before = func() {
-				status, body := postJSON(t, scanURL(fx, "titogo")+"/callback-key/rotate", map[string]any{}, token)
-				if status != http.StatusOK {
-					t.Fatalf("concurrent app rotation = %d %v", status, body)
+				gen, err := randomWebhookGeneration()
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx := context.Background()
+				if _, err := fx.srv.writeScanRecord(ctx, &Account{Sqid: fx.sqid}, "titogo", func(rec *objstore.Record) error {
+					rec.Scanning.WebhookGen = gen
+					rec.Scanning.WebhookKeyID = ""
+					rec.Scanning.WebhookConfigHash = ""
+					return nil
+				}); err != nil {
+					t.Fatalf("concurrent app rotation: %v", err)
+				}
+				if _, _, err := fx.srv.convergeCallbackKey(ctx, &Account{Sqid: fx.sqid}, "titogo"); err != nil {
+					t.Fatalf("concurrent app rotation: %v", err)
 				}
 			}
 			fx.srv.cfg.Releases = store
-			pub, _ := appconfig.ParsePublicKey(fx.srv.cfg.SecretsPub, "test")
-			remaining, _, err := fx.srv.rotateWebhookBudget(context.Background(), pub)
+			remaining, _, err := fx.srv.rotateWebhookBudget(context.Background())
 			if loseReply {
 				if !errors.Is(err, errCallbackReplyLost) || !store.replyLost.Load() {
 					t.Fatalf("interrupted delivery = %v, want lost-response error", err)
 				}
-				remaining, _, err = fx.srv.rotateWebhookBudget(context.Background(), pub)
+				remaining, _, err = fx.srv.rotateWebhookBudget(context.Background())
 			}
 			if err != nil || remaining != 0 || !store.raced.Load() {
 				t.Fatalf("rotation remaining=%d err=%v raced=%v", remaining, err, store.raced.Load())
@@ -81,18 +97,17 @@ func TestCallbackKeyConvergesAcrossConcurrentRotationsWithoutClaims(t *testing.T
 }
 
 func TestCallbackKeyConvergenceHonorsRevokeDuringDelivery(t *testing.T) {
-	fx, token, _ := rotationRaceFixture(t, "key-sync-revoke")
+	fx, _, _ := rotationRaceFixture(t, "key-sync-revoke")
 	fx.srv.cfg.CallbackSigner = callbackTestSigner(t, "new-sync-master", testWebhookMaster)
 	store := &callbackConfigRaceStore{Store: fx.rel, key: appconfig.Key(fx.sqid, "titogo")}
+	// The concurrent revoke is behind the door, as a writer that does not
+	// share this console's account lock makes it: the door itself now waits
+	// on the lock the pass holds per app (fleet secrets key spec §5.2.1).
 	store.before = func() {
-		status, body := postJSON(t, scanURL(fx, "titogo")+"/revoke", map[string]any{}, token)
-		if status != http.StatusOK {
-			t.Fatalf("concurrent revoke = %d %v", status, body)
-		}
+		revokeBehindTheDoor(t, fx)
 	}
 	fx.srv.cfg.Releases = store
-	pub, _ := appconfig.ParsePublicKey(fx.srv.cfg.SecretsPub, "test")
-	remaining, changed, err := fx.srv.rotateWebhookBudget(context.Background(), pub)
+	remaining, changed, err := fx.srv.rotateWebhookBudget(context.Background())
 	if err != nil || remaining != 0 || changed != 0 || !store.raced.Load() {
 		t.Fatalf("rotation after revoke remaining=%d changed=%d err=%v", remaining, changed, err)
 	}

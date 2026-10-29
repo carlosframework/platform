@@ -49,7 +49,7 @@ func enableFixture(t *testing.T) (context.Context, release.Store, *MemProvisione
 // reads arrive, with the right values, and the app changes nothing.
 func TestEnableDeliversHarbourmailsEnv(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	rec, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
+	rec, err := Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now)
 	if err != nil {
 		t.Fatalf("Enable: %v", err)
 	}
@@ -109,7 +109,7 @@ func TestEnableDeliversTheDerivedPasswordNotTheSecret(t *testing.T) {
 		t.Fatalf("ParsePublicKey: %v", err)
 	}
 
-	rec, err := Enable(ctx, s, p, ownPub, testDeployment(), "bag", "harbourmail", now)
+	rec, err := Enable(ctx, s, p, mailTestSealer(ownPub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now)
 	if err != nil {
 		t.Fatalf("Enable: %v", err)
 	}
@@ -188,7 +188,7 @@ func TestEnsureDomainRefreshesPoliciesWhenItBindsAConfigSet(t *testing.T) {
 	if _, err := VerifyDomain(ctx, s, p, testDeployment(), "bag", "seapointish.bag.oncarlos.com", "eu-west-1", now); err != nil {
 		t.Fatalf("VerifyDomain: %v", err)
 	}
-	if _, err := Enable(ctx, s, p, pub, noSNS, "bag", "seapointish", now); err != nil {
+	if _, err := Enable(ctx, s, p, mailTestSealer(pub, "bag", "seapointish"), noSNS, "bag", "seapointish", now); err != nil {
 		t.Fatalf("Enable: %v", err)
 	}
 	if _, err := CreateStandalone(ctx, s, p, noSNS, "bag", "seapointish", "smoke", "paul@rslw.com", now); err != nil {
@@ -238,7 +238,7 @@ func TestEnsureDomainRefreshesPoliciesWhenItBindsAConfigSet(t *testing.T) {
 // cannot pass vacuously the day EnsureDomain stops binding a set.
 func TestEnableGrantsTheConfigSetToTheDeliveredUser(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now); err != nil {
+	if _, err := Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now); err != nil {
 		t.Fatalf("Enable: %v", err)
 	}
 	dom, _, err := GetDomain(ctx, s, "bag", "harbourmail.bag.oncarlos.com")
@@ -263,7 +263,7 @@ func TestEnableGrantsTheConfigSetToTheDeliveredUser(t *testing.T) {
 // regress independently of the delivered one.
 func TestCreateStandaloneGrantsTheConfigSetToo(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now); err != nil {
+	if _, err := Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now); err != nil {
 		t.Fatalf("Enable: %v", err)
 	}
 	if _, err := CreateStandalone(ctx, s, p, testDeployment(), "bag", "harbourmail", "smoke", "owner@example.test", now); err != nil {
@@ -287,11 +287,11 @@ func TestCreateStandaloneGrantsTheConfigSetToo(t *testing.T) {
 
 func TestEnableIsIdempotent(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	first, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
+	first, err := Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now)
 	if err != nil {
 		t.Fatalf("first Enable: %v", err)
 	}
-	second, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
+	second, err := Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now)
 	if err != nil {
 		t.Fatalf("second Enable: %v", err)
 	}
@@ -312,7 +312,7 @@ func TestEnableRefusesWithoutAVerifiedDomain(t *testing.T) {
 	Declare(ctx, s, "bag", "harbourmail", "HARBOURMAIL_SMTP", "n@x.com", "owner@example.test", now)
 	EnsureDomain(ctx, s, p, dnsrec.NewMemWriter(), testDeployment(),
 		"bag", "harbourmail", "harbourmail.bag.oncarlos.com", now) // left pending
-	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now); err == nil {
+	if _, err := Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now); err == nil {
 		t.Fatal("Enable succeeded with only a pending domain")
 	}
 }
@@ -323,7 +323,7 @@ func TestEnableRefusesAnUndeclaredApp(t *testing.T) {
 	now := time.Now().UTC()
 	_, pubB64, _ := appconfig.GenerateKey()
 	pub, _ := appconfig.ParsePublicKey(pubB64, "test")
-	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now); err != ErrNotDeclared {
+	if _, err := Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now); err != ErrNotDeclared {
 		t.Fatalf("Enable on an undeclared app = %v, want ErrNotDeclared", err)
 	}
 }
@@ -342,7 +342,7 @@ func TestDeclareAcceptsAnyFromButEnableRefusesAnUngrantedOne(t *testing.T) {
 		t.Fatalf("Declare itself may accept any From: %v", err)
 	}
 	// but Enable, which knows the granted domains, must refuse it
-	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now); err == nil {
+	if _, err := Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now); err == nil {
 		t.Fatal("Enable accepted a From address outside every granted domain")
 	}
 }
@@ -355,7 +355,7 @@ func TestDeclareAcceptsAnyFromButEnableRefusesAnUngrantedOne(t *testing.T) {
 // silently the next time delivery needed repair.
 func TestEnableCarriesAPausedActiveForwardThroughARewalk(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now); err != nil {
+	if _, err := Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now); err != nil {
 		t.Fatalf("first Enable: %v", err)
 	}
 
@@ -377,7 +377,7 @@ func TestEnableCarriesAPausedActiveForwardThroughARewalk(t *testing.T) {
 		t.Fatalf("Unset: %v", err)
 	}
 
-	second, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
+	second, err := Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now)
 	if err != nil {
 		t.Fatalf("re-walk Enable: %v", err)
 	}
@@ -398,7 +398,7 @@ func TestEnableCarriesAPausedActiveForwardThroughARewalk(t *testing.T) {
 // disagreement that would otherwise be permanent.
 func TestEnvDeliveredAndEnableCatchAStaleRecordedKeyID(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	first, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
+	first, err := Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now)
 	if err != nil {
 		t.Fatalf("first Enable: %v", err)
 	}
@@ -421,7 +421,7 @@ func TestEnvDeliveredAndEnableCatchAStaleRecordedKeyID(t *testing.T) {
 		t.Fatalf("missing = %v, want HARBOURMAIL_SMTP_USER reported", missing)
 	}
 
-	second, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
+	second, err := Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now)
 	if err != nil {
 		t.Fatalf("second Enable: %v", err)
 	}
@@ -441,7 +441,7 @@ func TestEnvDeliveredAndEnableCatchAStaleRecordedKeyID(t *testing.T) {
 // the policy without rotating a credential."
 func TestEnableRewritesThePolicyWhenASecondDomainIsAdded(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	first, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
+	first, err := Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now)
 	if err != nil {
 		t.Fatalf("first Enable: %v", err)
 	}
@@ -457,7 +457,7 @@ func TestEnableRewritesThePolicyWhenASecondDomainIsAdded(t *testing.T) {
 		t.Fatalf("VerifyDomain second: %v", err)
 	}
 
-	rewalked, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
+	rewalked, err := Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now)
 	if err != nil {
 		t.Fatalf("re-enable: %v", err)
 	}
@@ -491,7 +491,7 @@ func TestEnableRewritesThePolicyWhenADomainStopsVerifying(t *testing.T) {
 		t.Fatalf("VerifyDomain second: %v", err)
 	}
 
-	first, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
+	first, err := Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now)
 	if err != nil {
 		t.Fatalf("first Enable: %v", err)
 	}
@@ -506,7 +506,7 @@ func TestEnableRewritesThePolicyWhenADomainStopsVerifying(t *testing.T) {
 		t.Fatalf("VerifyDomain regression: %v", err)
 	}
 
-	rewalked, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
+	rewalked, err := Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now)
 	if err != nil {
 		t.Fatalf("re-enable after regression: %v", err)
 	}
@@ -530,7 +530,7 @@ func TestEnableRewritesThePolicyWhenADomainStopsVerifying(t *testing.T) {
 // forever because nothing ever compared _FROM's VALUE.
 func TestEnableRedeliversAChangedFromAddress(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	first, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
+	first, err := Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now)
 	if err != nil {
 		t.Fatalf("first Enable: %v", err)
 	}
@@ -548,7 +548,7 @@ func TestEnableRedeliversAChangedFromAddress(t *testing.T) {
 		t.Fatalf("missing = %v, want HARBOURMAIL_SMTP_FROM reported after a re-declare changed it", missing)
 	}
 
-	second, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
+	second, err := Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now)
 	if err != nil {
 		t.Fatalf("re-enable: %v", err)
 	}

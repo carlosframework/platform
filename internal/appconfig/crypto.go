@@ -230,6 +230,19 @@ func splitVersion(raw []byte) (bool, []byte) {
 	return false, raw
 }
 
+// EnvelopeBound reports whether envelopeB64 is a v2 (bound) envelope, read
+// off its prefix without any key. Bad base64 reads as false. The console's
+// config door uses it to refuse a v1 envelope for an app on a fleet, whose
+// envelopes are always v2.
+func EnvelopeBound(envelopeB64 string) bool {
+	raw, err := base64.StdEncoding.DecodeString(envelopeB64)
+	if err != nil {
+		return false
+	}
+	bound, _ := splitVersion(raw)
+	return bound
+}
+
 // Open decrypts an envelope with priv, for the config named by b. A v2
 // envelope opens only if it was sealed for b. A v1 envelope opens regardless
 // of b: those were written before the binding existed and are most of every

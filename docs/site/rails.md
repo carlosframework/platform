@@ -175,6 +175,8 @@ carlos promote --app shop v1
 carlos instances create --app shop --host shop.k3x.example.com
 ```
 
+A fleet needs its own secrets key before an app on it can hold a secret. `carlos store create` needs it too, because the console seals the store's credential to that key. If the fleet has none, register it with `carlos fleets secrets-key <fleet> <pubkey>`. [carlos fleets](/docs/cli#carlos-fleets) shows how.
+
 Ship before you create the instance. An app's first release makes it a rootfs app, and an instance takes that, and whether it hibernates, from the release when it is created.
 
 The first start runs release, which migrates the empty database, then starts web, then the worker once web answers. carlos instances list shows the instance's runtime and its workers, and carlos logs shows all three processes.
@@ -183,6 +185,8 @@ The first start runs release, which migrates the empty database, then starts web
 carlos instances list --app shop
 carlos logs --app shop -f
 ```
+
+If `carlos secrets set` or `carlos store create` says the fleet has no secrets key, register it with `carlos fleets secrets-key <fleet> <pubkey>` and run the command again. If `carlos instances list` shows a config refusal, its REASON column says what to do.
 
 carlos run does not reach rootfs instances yet.
 

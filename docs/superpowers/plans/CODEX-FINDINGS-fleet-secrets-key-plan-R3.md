@@ -1,0 +1,8 @@
+- R2 #1: partly — deployment-key readiness is removed, but rotation and reconciliation need explicit per-app sealer wiring.
+- R2 #2: resolved — typed composite literals are checked, with a negative fixture for another constructor.
+- R2 #3: resolved — registration uses the authenticated `apiSession` receiver.
+- R2 #4: resolved — `pending` matches the reused parser.
+
+1. **P2 — Task 6. Invariant: per-app key selection and interface completeness.** [Plan:178](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/design-fleet-secrets-key/docs/superpowers/plans/2026-10-29-fleet-secrets-key.md:178) places `sealKeyFor(ctx, sqid, app)` immediately after rotation’s `relayReady()`. However, [`relayRotate`](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/design-fleet-secrets-key/internal/console/relayops.go:1345) receives only context and region; account/app become available in its record loop. Reconciliation also reaches the newly parameterized helpers without passing through `relayReady()` ([relayops.go:1610](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/design-fleet-secrets-key/internal/console/relayops.go:1610), [relayenv.go:158](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/design-fleet-secrets-key/internal/console/relayenv.go:158)). **Fix:** specify selection per app in `relayReissue` and the enabled reconciliation path, before their app mutations; thread that sealer through the walks and environment delivery. Include rotation and reconciliation witnesses using different apps’ keys.
+
+READY AFTER FIXES (no P1)

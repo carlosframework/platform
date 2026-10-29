@@ -78,9 +78,8 @@ func TestDeploymentRotateDeliversTheGenerationHeldUnderThePermit(t *testing.T) {
 		editRecord(t, fx, func(rec *objstore.Record) { rec.Scanning.WebhookGen++ })
 	}}
 	fx.srv.cfg.Releases = runner
-	pub, _ := appconfig.ParsePublicKey(fx.srv.cfg.SecretsPub, "test")
 
-	remaining, changed, err := fx.srv.rotateWebhookBudget(context.Background(), pub)
+	remaining, changed, err := fx.srv.rotateWebhookBudget(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +104,7 @@ func TestDeploymentRotateSkipsWorkFinishedBeforeThePermit(t *testing.T) {
 	runner = &racingRunner{Store: fx.rel, action: "scan-webhook-rotate", race: func(ctx context.Context) {
 		cur := storedRecord(t, fx, "titogo")
 		gen := cur.Scanning.WebhookGen + 1
-		if err := fx.srv.deliverCallbackSecret(ctx, pub, fx.sqid, "titogo", cur, gen); err != nil {
+		if err := fx.srv.deliverCallbackSecret(ctx, consoleTestSealer(pub, fx.sqid, "titogo"), fx.sqid, "titogo", cur, gen); err != nil {
 			t.Fatal(err)
 		}
 		manifest, err := appconfig.Get(ctx, fx.rel, fx.sqid, "titogo")
@@ -121,7 +120,7 @@ func TestDeploymentRotateSkipsWorkFinishedBeforeThePermit(t *testing.T) {
 	}}
 	fx.srv.cfg.Releases = runner
 
-	remaining, changed, err := fx.srv.rotateWebhookBudget(context.Background(), pub)
+	remaining, changed, err := fx.srv.rotateWebhookBudget(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,9 +142,8 @@ func TestDeploymentRotateLeavesARevokedAppAlone(t *testing.T) {
 		revokeBehindTheDoor(t, fx)
 	}}
 	fx.srv.cfg.Releases = runner
-	pub, _ := appconfig.ParsePublicKey(fx.srv.cfg.SecretsPub, "test")
 
-	remaining, changed, err := fx.srv.rotateWebhookBudget(context.Background(), pub)
+	remaining, changed, err := fx.srv.rotateWebhookBudget(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}

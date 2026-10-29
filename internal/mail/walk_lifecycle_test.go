@@ -19,13 +19,13 @@ import (
 // for minutes after delivery. Killing it at rotation time is an outage.
 func TestRotateKeepsTheOldKeyLive(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	first, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
+	first, err := Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now)
 	if err != nil {
 		t.Fatalf("Enable: %v", err)
 	}
 	old := first.Provisioned.KeyID
 
-	rec, err := Rotate(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
+	rec, err := Rotate(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now)
 	if err != nil {
 		t.Fatalf("Rotate: %v", err)
 	}
@@ -52,14 +52,14 @@ func TestRotateKeepsTheOldKeyLive(t *testing.T) {
 // pause.
 func TestRotateDoesNotLiftAPauseAtIAM(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now); err != nil {
+	if _, err := Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now); err != nil {
 		t.Fatalf("Enable: %v", err)
 	}
 	if _, err := SetPaused(ctx, s, p, "bag", "harbourmail", true, "", now); err != nil {
 		t.Fatalf("SetPaused(true): %v", err)
 	}
 
-	rec, err := Rotate(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
+	rec, err := Rotate(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now)
 	if err != nil {
 		t.Fatalf("Rotate: %v", err)
 	}
@@ -80,8 +80,8 @@ func TestRotateDoesNotLiftAPauseAtIAM(t *testing.T) {
 // using, so it is explicit and separate.
 func TestRotateFinishClosesTheWindow(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
-	rec, _ := Rotate(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
+	Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now)
+	rec, _ := Rotate(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now)
 	old := rec.Provisioned.PrevKeyID
 
 	done, err := RotateFinish(ctx, s, p, "bag", "harbourmail")
@@ -102,7 +102,7 @@ func TestRotateFinishClosesTheWindow(t *testing.T) {
 // one, and MintKey always hands back a live key.
 func TestEnableRepairDoesNotLiftAPauseAtIAM(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now); err != nil {
+	if _, err := Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now); err != nil {
 		t.Fatalf("first Enable: %v", err)
 	}
 	if _, err := SetPaused(ctx, s, p, "bag", "harbourmail", true, "", now); err != nil {
@@ -115,7 +115,7 @@ func TestEnableRepairDoesNotLiftAPauseAtIAM(t *testing.T) {
 		t.Fatalf("Unset: %v", err)
 	}
 
-	rec, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
+	rec, err := Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now)
 	if err != nil {
 		t.Fatalf("repair Enable: %v", err)
 	}
@@ -137,7 +137,7 @@ func TestEnableRepairDoesNotLiftAPauseAtIAM(t *testing.T) {
 // and could half-fail into a broken grant.
 func TestPauseAndResumeToggleTheKeyNotThePolicy(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	rec, _ := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
+	rec, _ := Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now)
 	user := UserName("bag", "harbourmail")
 	policyBefore := p.Users[user].Policy
 
@@ -168,8 +168,8 @@ func TestPauseAndResumeToggleTheKeyNotThePolicy(t *testing.T) {
 // previous credential, so pausing only the current one leaves it sending.
 func TestPauseTogglesBothKeysDuringARotationOverlap(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
-	rec, err := Rotate(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
+	Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now)
+	rec, err := Rotate(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now)
 	if err != nil {
 		t.Fatalf("Rotate: %v", err)
 	}
@@ -201,7 +201,7 @@ func TestPauseTogglesBothKeysDuringARotationOverlap(t *testing.T) {
 // laptop credential on the very domain the pause was meant to protect.
 func TestPauseReachesStandaloneCredentials(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
+	Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now)
 	if _, err := CreateStandalone(ctx, s, p, testDeployment(), "bag", "harbourmail",
 		"laptop", "owner@example.test", now); err != nil {
 		t.Fatalf("CreateStandalone: %v", err)
@@ -261,7 +261,7 @@ func TestPauseReachesStandaloneCredentials(t *testing.T) {
 // did not cover.
 func TestCreateStandaloneDoesNotBypassAPause(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now); err != nil {
+	if _, err := Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now); err != nil {
 		t.Fatalf("Enable: %v", err)
 	}
 	if _, err := SetPaused(ctx, s, p, "bag", "harbourmail", true, "", now); err != nil {
@@ -292,7 +292,7 @@ func TestCreateStandaloneDoesNotBypassAPause(t *testing.T) {
 // paused.
 func TestCreateStandaloneReMintWhilePausedStaysInactiveAndResumeReactivates(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now); err != nil {
+	if _, err := Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now); err != nil {
 		t.Fatalf("Enable: %v", err)
 	}
 	if _, err := SetPaused(ctx, s, p, "bag", "harbourmail", true, "", now); err != nil {
@@ -342,7 +342,7 @@ func TestCreateStandaloneReMintWhilePausedStaysInactiveAndResumeReactivates(t *t
 // overlap. Sharing would work until the first rotation and then break it.
 func TestStandaloneGetsItsOwnUserAndDoesNotDisturbDelivery(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	rec, _ := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
+	rec, _ := Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now)
 	delivered := rec.Provisioned.KeyID
 
 	creds, err := CreateStandalone(ctx, s, p, testDeployment(), "bag", "harbourmail", "laptop", "owner@example.test", now)
@@ -390,7 +390,7 @@ func TestCreateStandaloneRefusesAnInvalidName(t *testing.T) {
 // Otherwise one app's teardown revokes a sibling's verified domain.
 func TestTeardownKeepsASharedDomainAlive(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
+	Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now)
 	// A sibling app joins the same domain.
 	if _, _, err := EnsureDomain(ctx, s, p, memWriterForTest(), testDeployment(),
 		"bag", "marketing", "harbourmail.bag.oncarlos.com", now); err != nil {
@@ -431,7 +431,7 @@ func TestTeardownKeepsASharedDomainAlive(t *testing.T) {
 // destroyed out from under it.
 func TestTeardownDestroyDecisionSeesASiblingThatJoinsBetweenListAndDecision(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
+	Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now)
 
 	domain := "harbourmail.bag.oncarlos.com"
 	rs := &raceGetStore{
@@ -497,7 +497,7 @@ func (r *raceGetStore) Get(ctx context.Context, key string) ([]byte, string, err
 // referrer.
 func TestTeardownRemovesTheIdentityWhenTheLastAppGoes(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
+	Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now)
 	if _, err := CreateStandalone(ctx, s, p, testDeployment(), "bag", "harbourmail",
 		"laptop", "owner@example.test", now); err != nil {
 		t.Fatalf("CreateStandalone: %v", err)
@@ -553,7 +553,7 @@ func TestTeardownRemovesTheIdentityWhenTheLastAppGoes(t *testing.T) {
 // DeleteIdentity and finishes when nothing is really associated.
 func TestTeardownReachesDeleteIdentityDespiteAFailedDisassociate(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now); err != nil {
+	if _, err := Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now); err != nil {
 		t.Fatalf("Enable: %v", err)
 	}
 	w := dnsrec.NewMemWriter()
@@ -587,7 +587,7 @@ func TestTeardownReachesDeleteIdentityDespiteAFailedDisassociate(t *testing.T) {
 // failure instead of the disassociate call.
 func TestTeardownStillRefusesADeleteWhileReallyAssociated(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now); err != nil {
+	if _, err := Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now); err != nil {
 		t.Fatalf("Enable: %v", err)
 	}
 	w := dnsrec.NewMemWriter()
@@ -658,7 +658,7 @@ func TestTeardownDeletesTheLegacyRecordToo(t *testing.T) {
 // UTC day roll the credential every instance still holds.
 func TestPerInstanceModeRefusesAResume(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now); err != nil {
+	if _, err := Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := SetPaused(ctx, s, p, "bag", "harbourmail", true, PauseKindCap, now); err != nil {

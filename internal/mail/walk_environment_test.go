@@ -42,17 +42,17 @@ func TestEnvironmentUserNameAndCallerParsing(t *testing.T) {
 
 func TestEnableEnvironmentMintsADistinctCredentialIntoTheOwnedBundle(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	rec, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
+	rec, err := Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := EnableEnvironment(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", "team", now); err != ErrEnvironmentNotOwned {
+	if _, err := EnableEnvironment(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", "team", now); err != ErrEnvironmentNotOwned {
 		t.Fatalf("EnableEnvironment of a missing environment = %v, want ErrEnvironmentNotOwned", err)
 	}
 	if err := saveUnownedEnvironment(ctx, s, "bag", "harbourmail", "plain"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := EnableEnvironment(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", "plain", now); err != ErrEnvironmentNotOwned {
+	if _, err := EnableEnvironment(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", "plain", now); err != ErrEnvironmentNotOwned {
 		t.Fatalf("EnableEnvironment of an unowned environment = %v, want ErrEnvironmentNotOwned", err)
 	}
 	if _, err := appconfig.ApplyEnvironmentOwned(ctx, s, "bag", "harbourmail", "team", "alta",
@@ -60,7 +60,7 @@ func TestEnableEnvironmentMintsADistinctCredentialIntoTheOwnedBundle(t *testing.
 		t.Fatal(err)
 	}
 	before, _ := appconfig.Get(ctx, s, "bag", "harbourmail")
-	rec, err = EnableEnvironment(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", "team", now)
+	rec, err = EnableEnvironment(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", "team", now)
 	if err != nil {
 		t.Fatalf("EnableEnvironment: %v", err)
 	}
@@ -100,7 +100,7 @@ func TestEnableEnvironmentMintsADistinctCredentialIntoTheOwnedBundle(t *testing.
 		}
 	}
 	// Idempotent: a healthy delivery mints nothing.
-	again, err := EnableEnvironment(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", "team", now)
+	again, err := EnableEnvironment(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", "team", now)
 	if err != nil || again.Environments["team"].KeyID != ep.KeyID {
 		t.Fatalf("second EnableEnvironment = %+v, %v; want the same key", again.Environments["team"], err)
 	}
@@ -112,7 +112,7 @@ func TestEnableEnvironmentMintsADistinctCredentialIntoTheOwnedBundle(t *testing.
 		map[string]appconfig.Var{"X": {Kind: "env", Value: "1"}}, nil); err != nil {
 		t.Fatal(err)
 	}
-	rec, err = EnableEnvironment(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", "team-2", now)
+	rec, err = EnableEnvironment(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", "team-2", now)
 	if err != nil || rec.Environments["team-2"] == nil || rec.Environments["team-2"].KeyID == ep.KeyID {
 		t.Fatalf("second environment = %+v, %v", rec.Environments, err)
 	}
@@ -120,19 +120,19 @@ func TestEnableEnvironmentMintsADistinctCredentialIntoTheOwnedBundle(t *testing.
 
 func TestEnvironmentCredentialRotatesPausesAndTearsDownWithTheApp(t *testing.T) {
 	ctx, s, p, pub, now := enableFixture(t)
-	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now); err != nil {
+	if _, err := Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := appconfig.ApplyEnvironmentOwned(ctx, s, "bag", "harbourmail", "team", "alta",
 		map[string]appconfig.Var{"TEAM_ONLY": {Kind: "env", Value: "1"}}, nil); err != nil {
 		t.Fatal(err)
 	}
-	rec, err := EnableEnvironment(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", "team", now)
+	rec, err := EnableEnvironment(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", "team", now)
 	if err != nil {
 		t.Fatal(err)
 	}
 	first := rec.Environments["team"].KeyID
-	rec, err = Rotate(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now)
+	rec, err = Rotate(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -178,7 +178,7 @@ func TestEnvironmentCredentialRotatesPausesAndTearsDownWithTheApp(t *testing.T) 
 		t.Fatalf("a second reap: %v", err)
 	}
 	// Teardown deletes an environment's user with the app's.
-	rec, err = EnableEnvironment(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", "team", now)
+	rec, err = EnableEnvironment(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", "team", now)
 	if err != nil {
 		t.Fatal(err)
 	}

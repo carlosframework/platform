@@ -104,7 +104,7 @@ func TestUnsetOfAnAbsentKeyOnAnExistingBundleIsANoopSuccess(t *testing.T) {
 func TestSetSecretStoresEnvelopeOnly(t *testing.T) {
 	s := release.NewDirStore(t.TempDir())
 	ctx := context.Background()
-	if err := SetSecret(ctx, s, "bab", "keymail", map[string]string{"SES_SECRET": "opaque-envelope-bytes"}); err != nil {
+	if err := SetSecret(ctx, s, "bab", "keymail", map[string]Var{"SES_SECRET": {Kind: "secret", Envelope: "opaque-envelope-bytes"}}); err != nil {
 		t.Fatalf("SetSecret: %v", err)
 	}
 	m, err := Get(ctx, s, "bab", "keymail")

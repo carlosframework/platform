@@ -14,6 +14,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"modernc.org/sqlite"
 )
 
 // ErrFleetBoxActive is AddFleetBox's signal that the RowsAffected guard
@@ -25,12 +27,26 @@ import (
 // return could not do without brittle string matching.
 var ErrFleetBoxActive = errors.New("registry: fleet already has an active box under that label")
 
+// ErrFleetKeyInUse is returned by SetFleetSecretsKey when another fleet holds,
+// or ever registered, a key with that fingerprint (the fleets_secrets_key_fp
+// unique index and the fleet_secrets_key_fps reservation table).
+var ErrFleetKeyInUse = errors.New("registry: another fleet already holds that secrets key")
+
 // Fleet is one account-owned collection of remote boxes.
 type Fleet struct {
 	Name      string // ValidTunnelName
 	Account   string // owning account identity, same domain as Route.Account
 	Bucket    string // customer data bucket name
 	CreatedAt int64
+
+	// The fleet's secrets key: the public half (age recipient string), its
+	// fingerprint (unique across fleets), when it was set and by whom. All
+	// empty or zero until SetFleetSecretsKey runs; UpsertFleet and CreateFleet
+	// never write them.
+	SecretsPub      string
+	SecretsKeyFP    string
+	SecretsKeySetAt int64
+	SecretsKeySetBy string
 }
 
 // FleetBox is one box registered to a Fleet. (Fleet, Label) is the channel
@@ -127,7 +143,41 @@ CREATE TABLE IF NOT EXISTS fleet_boxes (
 	if _, err := r.sql.Exec(`ALTER TABLE fleet_boxes ADD COLUMN tags TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 		return err
 	}
-	return nil
+	// The fleet's secrets key (fleet-secrets-key design). Pre-change rows read
+	// as '' and 0: no key set.
+	for _, col := range []string{
+		`secrets_pubkey TEXT NOT NULL DEFAULT ''`,
+		`secrets_key_fp TEXT NOT NULL DEFAULT ''`,
+		`secrets_key_set_at INTEGER NOT NULL DEFAULT 0`,
+		`secrets_key_set_by TEXT NOT NULL DEFAULT ''`,
+	} {
+		if _, err := r.sql.Exec(`ALTER TABLE fleets ADD COLUMN ` + col); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			return err
+		}
+	}
+	// PARTIAL unique index: fleets with no key all carry '' and must not collide.
+	if _, err := r.sql.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS fleets_secrets_key_fp ON fleets (secrets_key_fp) WHERE secrets_key_fp != ''`); err != nil {
+		return err
+	}
+	// Every fingerprint a fleet ever registered, reserved to that fleet for
+	// good (spec §2.1 I1): a replaced or cleared key is still held by the
+	// fleet's boxes, so no other fleet may take it. Nothing deletes a row.
+	// The backfill reserves the keys fleets already hold when the table first
+	// appears; it is idempotent, so every later open repeats it harmlessly.
+	if _, err := r.sql.Exec(`
+CREATE TABLE IF NOT EXISTS fleet_secrets_key_fps (
+  fp      TEXT PRIMARY KEY,
+  fleet   TEXT NOT NULL,
+  account TEXT NOT NULL,
+  at      INTEGER NOT NULL
+);`); err != nil {
+		return err
+	}
+	_, err := r.sql.Exec(`
+INSERT INTO fleet_secrets_key_fps (fp, fleet, account, at)
+SELECT secrets_key_fp, name, account, secrets_key_set_at FROM fleets WHERE secrets_key_fp != ''
+ON CONFLICT(fp) DO NOTHING`)
+	return err
 }
 
 // freshFleetsConn opens a NEW connection over the same file — the List /
@@ -214,9 +264,9 @@ func (r *Registry) GetFleet(name string) (*Fleet, error) {
 		return out.Fleet, err
 	}
 
-	row := r.sql.QueryRow(`SELECT name, account, bucket, created_at FROM fleets WHERE name = ?`, name)
+	row := r.sql.QueryRow(`SELECT name, account, bucket, created_at, secrets_pubkey, secrets_key_fp, secrets_key_set_at, secrets_key_set_by FROM fleets WHERE name = ?`, name)
 	var f Fleet
-	err := row.Scan(&f.Name, &f.Account, &f.Bucket, &f.CreatedAt)
+	err := row.Scan(&f.Name, &f.Account, &f.Bucket, &f.CreatedAt, &f.SecretsPub, &f.SecretsKeyFP, &f.SecretsKeySetAt, &f.SecretsKeySetBy)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -238,7 +288,7 @@ func (r *Registry) ListFleets() ([]Fleet, error) {
 		return nil, err
 	}
 	defer db.Close()
-	rows, err := db.Query(`SELECT name, account, bucket, created_at FROM fleets ORDER BY name`)
+	rows, err := db.Query(`SELECT name, account, bucket, created_at, secrets_pubkey, secrets_key_fp, secrets_key_set_at, secrets_key_set_by FROM fleets ORDER BY name`)
 	if err != nil {
 		return nil, err
 	}
@@ -246,13 +296,84 @@ func (r *Registry) ListFleets() ([]Fleet, error) {
 	var out []Fleet
 	for rows.Next() {
 		var f Fleet
-		if err := rows.Scan(&f.Name, &f.Account, &f.Bucket, &f.CreatedAt); err != nil {
+		if err := rows.Scan(&f.Name, &f.Account, &f.Bucket, &f.CreatedAt, &f.SecretsPub, &f.SecretsKeyFP, &f.SecretsKeySetAt, &f.SecretsKeySetBy); err != nil {
 			return nil, err
 		}
 		out = append(out, f)
 	}
 	return out, rows.Err()
 }
+
+// SetFleetSecretsKey records fleet name's secrets key: the public half, its
+// fingerprint, who set it and when. Re-setting the same fingerprint on the same
+// fleet succeeds. A fingerprint another fleet holds now, or ever registered
+// (the fleet_secrets_key_fps reservation, spec §2.1 I1: a replaced key's
+// private half is still on that fleet's boxes), returns ErrFleetKeyInUse and
+// changes nothing; a fleet may take back a key it registered before. A
+// missing fleet is an error. The key and its fingerprint travel together: one
+// without the other is refused before anything is written (both empty clears
+// the key, and keeps its reservation).
+//
+// The reservation and the fleets row commit in one transaction. The
+// reservation insert comes first, so the transaction holds the write lock
+// before it reads who the fingerprint is reserved to.
+func (r *Registry) SetFleetSecretsKey(name, pub, fp, by string, at int64) error {
+	if (pub == "") != (fp == "") {
+		return fmt.Errorf("fleet %q: a secrets key and its fingerprint are set together", name)
+	}
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetFleetSecretsKey", Name: name, Pub: pub, KeyFP: fp, By: by, At: at}, nil)
+		return err
+	}
+
+	if !ValidTunnelName(name) {
+		return fmt.Errorf("invalid fleet name %q", name)
+	}
+	tx, err := r.sql.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if fp != "" {
+		if _, err := tx.Exec(`
+INSERT INTO fleet_secrets_key_fps (fp, fleet, account, at)
+SELECT ?, name, account, ? FROM fleets WHERE name = ?
+ON CONFLICT(fp) DO NOTHING`, fp, at, name); err != nil {
+			return err
+		}
+		var holder string
+		err := tx.QueryRow(`SELECT fleet FROM fleet_secrets_key_fps WHERE fp = ?`, fp).Scan(&holder)
+		if err != nil && err != sql.ErrNoRows {
+			return err
+		}
+		// No row: no such fleet, which the UPDATE below reports.
+		if err == nil && holder != name {
+			return ErrFleetKeyInUse
+		}
+	}
+	res, err := tx.Exec(`
+UPDATE fleets SET secrets_pubkey = ?, secrets_key_fp = ?, secrets_key_set_at = ?, secrets_key_set_by = ?, rev = rev + 1
+WHERE name = ?`, pub, fp, at, by, name)
+	if err != nil {
+		var se *sqlite.Error
+		if errors.As(err, &se) && se.Code() == sqliteConstraintUnique {
+			return ErrFleetKeyInUse
+		}
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("no fleet %q", name)
+	}
+	return tx.Commit()
+}
+
+// sqliteConstraintUnique is SQLITE_CONSTRAINT_UNIQUE, the extended result code
+// of a unique index violation.
+const sqliteConstraintUnique = 2067
 
 // AddFleetBox registers a box to a fleet. It errors if the fleet does not
 // exist, if TokenHash or Status fail their shape checks, and if

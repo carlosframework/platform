@@ -2,7 +2,6 @@ package console
 
 import (
 	"context"
-	"crypto/ecdh"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -17,6 +16,9 @@ func scanSecretHash(v appconfig.Var) string {
 	if v.Kind != "secret" || v.Envelope == "" {
 		return ""
 	}
+	// SealedTo says which key sealed the value, not what was delivered: left
+	// out, a Var without it hashes as it did before the field existed.
+	v.SealedTo = ""
 	raw, _ := json.Marshal(v)
 	digest := sha256.Sum256(raw)
 	return hex.EncodeToString(digest[:])
@@ -34,25 +36,42 @@ func (s *Server) callbackKeyCurrent(ctx context.Context, acct, app string, rec *
 	return scanSecretHash(manifest.Vars[rec.Declared.EnvPrefix+"_SCAN_CALLBACK_SECRET"]) == rec.Scanning.WebhookConfigHash, nil
 }
 
-func (s *Server) deliverCallbackRevision(ctx context.Context, pub *ecdh.PublicKey, acct, app string, rec *objstore.Record, gen int) (string, error) {
+// deliverCallbackRevision seals app's callback secret for generation gen
+// with sealer, the app's own (sealKeyFor), and delivers it.
+func (s *Server) deliverCallbackRevision(ctx context.Context, sealer appconfig.Sealer, acct, app string, rec *objstore.Record, gen int) (string, error) {
 	if s.cfg.CallbackSigner == nil || rec.Declared == nil {
 		return "", ErrNoCallbackKey
 	}
-	envelope, err := appconfig.Seal(pub, appconfig.Binding{Account: acct, App: app}, s.cfg.CallbackSigner.DerivedKey(acct, app, gen))
+	v, err := sealer.Seal(appconfig.Binding{Account: acct, App: app}, s.cfg.CallbackSigner.DerivedKey(acct, app, gen))
 	if err != nil {
 		return "", err
 	}
-	v := appconfig.Var{Kind: "secret", Envelope: envelope}
 	_, err = appconfig.Apply(ctx, s.cfg.Releases, acct, app, map[string]appconfig.Var{
 		rec.Declared.EnvPrefix + "_SCAN_CALLBACK_SECRET": v,
 	}, nil)
 	return scanSecretHash(v), err
 }
 
+// errCallbackSealKey is convergeCallbackKey's failure to choose the app's
+// seal key (sealKeyFor), before it wrote anything: a keyless fleet, no
+// deployment key, a registry read. The rotation pass skips such an app and
+// tries it again on its next run.
+type errCallbackSealKey struct{ err error }
+
+func (e errCallbackSealKey) Error() string { return "choose the seal key: " + e.err.Error() }
+func (e errCallbackSealKey) Unwrap() error { return e.err }
+
 // The completion record names the exact sealed value. A concurrent console
 // can overwrite config after a successful rotation, even when the master ID
 // is unchanged; the next pass must detect and repair that incomplete state.
-func (s *Server) convergeCallbackKey(ctx context.Context, pub *ecdh.PublicKey, acct *Account, app string) (changed bool, result *objstore.Record, err error) {
+//
+// The secret is sealed to the app's own key (sealKeyFor, read from acct's
+// sqid alone, so a hand-built &Account{Sqid: ...} is enough). It is chosen
+// only once a delivery is due, so an app whose key is current costs no
+// registry read. The caller holds the account lock (spec §5.2.1).
+func (s *Server) convergeCallbackKey(ctx context.Context, acct *Account, app string) (changed bool, result *objstore.Record, err error) {
+	var sealer appconfig.Sealer
+	chosen := false
 	for attempt := 0; attempt < 4; attempt++ {
 		tomb, err := release.ReadAppTombstone(ctx, s.cfg.Releases, acct.Sqid, app)
 		if err != nil {
@@ -71,8 +90,14 @@ func (s *Server) convergeCallbackKey(ctx context.Context, pub *ecdh.PublicKey, a
 		if current, err := s.callbackKeyCurrent(ctx, acct.Sqid, app, rec); err != nil || current {
 			return changed, rec, err
 		}
+		if !chosen {
+			if sealer, err = s.sealKeyFor(ctx, acct.Sqid, app); err != nil {
+				return changed, rec, errCallbackSealKey{err}
+			}
+			chosen = true
+		}
 		gen, prefix := rec.Scanning.WebhookGen, rec.Declared.EnvPrefix
-		hash, err := s.deliverCallbackRevision(ctx, pub, acct.Sqid, app, rec, gen)
+		hash, err := s.deliverCallbackRevision(ctx, sealer, acct.Sqid, app, rec, gen)
 		if errors.Is(err, release.ErrCASConflict) {
 			continue
 		}

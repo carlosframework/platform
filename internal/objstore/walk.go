@@ -6,7 +6,6 @@ package objstore
 
 import (
 	"context"
-	"crypto/ecdh"
 	"errors"
 	"fmt"
 	"regexp"
@@ -131,6 +130,24 @@ func EnvDelivered(ctx context.Context, s release.Store, acct, app, prefix string
 	return EnvDeliveredIn(ctx, s, acct, app, "", prefix, wantEndpoint)
 }
 
+// GrantHealthy is the grant walk's idempotence short-circuit, asked from
+// outside: whether a grant of rec (acct/app's store in env) run now stops
+// after rewriting the policy, minting and sealing nothing. That is the case
+// when rec is provisioned with d's endpoint and every delivered var is
+// present (EnvDeliveredIn). A caller that only needs the policy rewritten
+// (the console's scan revoke and enforce doors) needs a key to seal to only
+// when this is false.
+func GrantHealthy(ctx context.Context, s release.Store, d Deployment, rec *Record, acct, app, env string) (bool, error) {
+	if rec == nil || rec.Declared == nil || rec.Provisioned == nil || rec.Provisioned.Endpoint != d.Endpoint {
+		return false, nil
+	}
+	missing, err := EnvDeliveredIn(ctx, s, acct, app, env, rec.Declared.EnvPrefix, d.Endpoint != "")
+	if err != nil {
+		return false, err
+	}
+	return len(missing) == 0, nil
+}
+
 // EnvDeliveredIn is EnvDelivered against the bundle a store actually delivers
 // into: the app's default bundle for the app's own store, and the named
 // environment's bundle for an environment store. Reading the default bundle
@@ -189,8 +206,8 @@ func ValidBucketName(name string) bool { return bucketNameRe.MatchString(name) }
 // whose authority was already established and must not restate it, exactly as
 // it must not re-choose the bucket.
 func claimRawGrant(ctx context.Context, s release.Store, p Provisioner, d Deployment,
-	sealPub *ecdh.PublicKey, acct, app, actor, source, adoptBucket string, now time.Time) (*Record, error) {
-	return GrantIn(ctx, s, p, d, sealPub, acct, app, "", actor, source, adoptBucket, now)
+	seal appconfig.Sealer, acct, app, actor, source, adoptBucket string, now time.Time) (*Record, error) {
+	return GrantIn(ctx, s, p, d, seal, acct, app, "", actor, source, adoptBucket, now)
 }
 
 // GrantIn is Grant for one store of an app: the app's own when env is "",
@@ -209,7 +226,7 @@ func claimRawGrant(ctx context.Context, s release.Store, p Provisioner, d Deploy
 // therefore survives only while its own seed is the only one granting.
 // A record with no mark is written exactly as before.
 func claimRawGrantIn(ctx context.Context, s release.Store, p Provisioner, d Deployment,
-	sealPub *ecdh.PublicKey, acct, app, env, actor, source, adoptBucket, seed string, now time.Time) (*Record, error) {
+	seal appconfig.Sealer, acct, app, env, actor, source, adoptBucket, seed string, now time.Time) (*Record, error) {
 	// 1. resolve + write the grant block
 	rec, etag, err := GetIn(ctx, s, acct, app, env)
 	if err != nil {
@@ -305,14 +322,10 @@ func claimRawGrantIn(ctx context.Context, s release.Store, p Provisioner, d Depl
 	// deployment has since changed or dropped means it is reaching for the
 	// wrong one, which only a re-walk (which rewrites the set, and unsets
 	// _ENDPOINT when there is no longer an endpoint) can put right.
-	if rec.Provisioned != nil && rec.Provisioned.Endpoint == d.Endpoint {
-		missing, err := EnvDeliveredIn(ctx, s, acct, app, env, rec.Declared.EnvPrefix, d.Endpoint != "")
-		if err != nil {
-			return nil, err
-		}
-		if len(missing) == 0 {
-			return rec, nil
-		}
+	if healthy, err := GrantHealthy(ctx, s, d, rec, acct, app, env); err != nil {
+		return nil, err
+	} else if healthy {
+		return rec, nil
 	}
 	// 3. the bucket
 	region, err := p.EnsureBucket(ctx, bucket)
@@ -336,7 +349,7 @@ func claimRawGrantIn(ctx context.Context, s release.Store, p Provisioner, d Depl
 		return nil, fmt.Errorf("objstore: mint key for %s: %w", user, err)
 	}
 	// 5. deliver — the secret's ONLY landing place (§7)
-	if err := writeEnv(ctx, s, sealPub, acct, app, env, rec.Declared.EnvPrefix, bucket, region, d.Endpoint, id, secret); err != nil {
+	if err := writeEnv(ctx, s, seal, acct, app, env, rec.Declared.EnvPrefix, bucket, region, d.Endpoint, id, secret); err != nil {
 		return nil, err
 	}
 	// 6. record success — after the secret is recorded, never before (§5).
@@ -432,15 +445,15 @@ func claimRawGrantIn(ctx context.Context, s release.Store, p Provisioner, d Depl
 // names the key this walk started from, i.e. no other rotation landed in
 // between. A blind retry would clobber a concurrent rotate and strand ITS
 // delivered key, which is the exact failure the retry exists to prevent.
-func claimRawRotate(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.PublicKey,
+func claimRawRotate(ctx context.Context, s release.Store, p Provisioner, seal appconfig.Sealer,
 	acct, app string, now time.Time) (*Record, error) {
-	return RotateIn(ctx, s, p, sealPub, acct, app, "", now)
+	return RotateIn(ctx, s, p, seal, acct, app, "", now)
 }
 
 // RotateIn is Rotate for one store of an app. Coordinates come from that
 // store's own record, so a rotation of an environment store never reaches for
 // the app store's bucket, principal or bundle.
-func claimRawRotateIn(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.PublicKey,
+func claimRawRotateIn(ctx context.Context, s release.Store, p Provisioner, seal appconfig.Sealer,
 	acct, app, env string, now time.Time) (*Record, error) {
 	rec, etag, err := GetIn(ctx, s, acct, app, env)
 	if err != nil {
@@ -473,7 +486,7 @@ func claimRawRotateIn(ctx context.Context, s release.Store, p Provisioner, sealP
 	}
 	// 4. deliver — same names, same single CAS write, same validation of the
 	// credential halves before sealing (writeEnv owns that rail).
-	if err := writeEnv(ctx, s, sealPub, acct, app, env, rec.Declared.EnvPrefix,
+	if err := writeEnv(ctx, s, seal, acct, app, env, rec.Declared.EnvPrefix,
 		pr.Bucket, pr.Region, pr.Endpoint, id, secret); err != nil {
 		return nil, err
 	}
@@ -856,8 +869,9 @@ func deleteRecordIfUnchanged(ctx context.Context, s release.Store, acct, app, en
 
 // writeEnv delivers the whole coordinate set in ONE appconfig.Apply — one CAS
 // write, so an app never reads a bucket name paired with the previous key.
-// Both key halves are sealed for the deployment's secrets key; the plaintext
-// secret exists nowhere else, in no other object and no log line.
+// Both key halves are sealed by seal, the app's own sealer (the console's
+// sealKeyFor); the plaintext secret exists nowhere else, in no other object
+// and no log line.
 //
 // A deployment with no endpoint UNSETS the endpoint variable rather than
 // leaving whatever is there: dropping an endpoint override is a real change
@@ -865,7 +879,7 @@ func deleteRecordIfUnchanged(ctx context.Context, s release.Store, acct, app, en
 // _ENDPOINT would keep pointing every host at an address the deployment no
 // longer uses. The set half is always non-empty, so this never trips
 // applyAt's refusal to create a bundle on an unset-only call.
-func writeEnv(ctx context.Context, s release.Store, sealPub *ecdh.PublicKey,
+func writeEnv(ctx context.Context, s release.Store, seal appconfig.Sealer,
 	acct, app, env, prefix, bucket, region, endpoint, keyID, secret string) error {
 	bucketName, regionName, endpointName, accessKeyName, secretKeyName := EnvNames(prefix)
 	sets := map[string]appconfig.Var{
@@ -891,11 +905,11 @@ func writeEnv(ctx context.Context, s release.Store, sealPub *ecdh.PublicKey,
 		if err := appconfig.ValidVarValue(half.plain); err != nil {
 			return fmt.Errorf("objstore: minted credential for %s is not EnvironmentFile-safe: %w", half.name, err)
 		}
-		env, err := appconfig.Seal(sealPub, appconfig.Binding{Account: acct, App: app}, []byte(half.plain))
+		v, err := seal.Seal(appconfig.Binding{Account: acct, App: app}, []byte(half.plain))
 		if err != nil {
 			return fmt.Errorf("objstore: seal %s: %w", half.name, err)
 		}
-		sets[half.name] = appconfig.Var{Kind: "secret", Envelope: env}
+		sets[half.name] = v
 	}
 	// The bundle the store belongs to, which is the bundle the instances
 	// bound to it already read. ApplyEnvironment is the same one-write
@@ -913,29 +927,29 @@ func writeEnv(ctx context.Context, s release.Store, sealPub *ecdh.PublicKey,
 	}
 	return nil
 }
-func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment, sealPub *ecdh.PublicKey, acct, app, actor, source, adoptBucket string, now time.Time) (claimResult0 *Record, claimResult1 error) {
+func Grant(ctx context.Context, s release.Store, p Provisioner, d Deployment, seal appconfig.Sealer, acct, app, actor, source, adoptBucket string, now time.Time) (claimResult0 *Record, claimResult1 error) {
 	claimResult1 = release.WithAppMutation(ctx, s, acct, app, "objstore.Grant", func(claimContext context.Context) error {
-		claimResult0, claimResult1 = claimRawGrant(claimContext, s, p, d, sealPub, acct, app, actor, source, adoptBucket, now)
+		claimResult0, claimResult1 = claimRawGrant(claimContext, s, p, d, seal, acct, app, actor, source, adoptBucket, now)
 		return claimResult1
 	})
 	return
 }
-func GrantIn(ctx context.Context, s release.Store, p Provisioner, d Deployment, sealPub *ecdh.PublicKey, acct, app, env, actor, source, adoptBucket string, now time.Time) (claimResult0 *Record, claimResult1 error) {
-	return GrantInFor(ctx, s, p, d, sealPub, acct, app, env, actor, source, adoptBucket, "", now)
+func GrantIn(ctx context.Context, s release.Store, p Provisioner, d Deployment, seal appconfig.Sealer, acct, app, env, actor, source, adoptBucket string, now time.Time) (claimResult0 *Record, claimResult1 error) {
+	return GrantInFor(ctx, s, p, d, seal, acct, app, env, actor, source, adoptBucket, "", now)
 }
 
 // GrantInFor is GrantIn for a seeded create's store: seed is the seed id
 // whose mark the grant keeps. Every other grant is GrantIn, seed "".
-func GrantInFor(ctx context.Context, s release.Store, p Provisioner, d Deployment, sealPub *ecdh.PublicKey, acct, app, env, actor, source, adoptBucket, seed string, now time.Time) (claimResult0 *Record, claimResult1 error) {
+func GrantInFor(ctx context.Context, s release.Store, p Provisioner, d Deployment, seal appconfig.Sealer, acct, app, env, actor, source, adoptBucket, seed string, now time.Time) (claimResult0 *Record, claimResult1 error) {
 	claimResult1 = release.WithAppMutation(ctx, s, acct, app, "objstore.GrantIn", func(claimContext context.Context) error {
-		claimResult0, claimResult1 = claimRawGrantIn(claimContext, s, p, d, sealPub, acct, app, env, actor, source, adoptBucket, seed, now)
+		claimResult0, claimResult1 = claimRawGrantIn(claimContext, s, p, d, seal, acct, app, env, actor, source, adoptBucket, seed, now)
 		return claimResult1
 	})
 	return
 }
-func Rotate(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.PublicKey, acct, app string, now time.Time) (claimResult0 *Record, claimResult1 error) {
+func Rotate(ctx context.Context, s release.Store, p Provisioner, seal appconfig.Sealer, acct, app string, now time.Time) (claimResult0 *Record, claimResult1 error) {
 	claimResult1 = release.WithAppMutation(ctx, s, acct, app, "objstore.Rotate", func(claimContext context.Context) error {
-		claimResult0, claimResult1 = claimRawRotate(claimContext, s, p, sealPub, acct, app, now)
+		claimResult0, claimResult1 = claimRawRotate(claimContext, s, p, seal, acct, app, now)
 		return claimResult1
 	})
 	return
@@ -954,9 +968,9 @@ func RotateFinishIn(ctx context.Context, s release.Store, p Provisioner, acct, a
 	})
 	return
 }
-func RotateIn(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.PublicKey, acct, app, env string, now time.Time) (claimResult0 *Record, claimResult1 error) {
+func RotateIn(ctx context.Context, s release.Store, p Provisioner, seal appconfig.Sealer, acct, app, env string, now time.Time) (claimResult0 *Record, claimResult1 error) {
 	claimResult1 = release.WithAppMutation(ctx, s, acct, app, "objstore.RotateIn", func(claimContext context.Context) error {
-		claimResult0, claimResult1 = claimRawRotateIn(claimContext, s, p, sealPub, acct, app, env, now)
+		claimResult0, claimResult1 = claimRawRotateIn(claimContext, s, p, seal, acct, app, env, now)
 		return claimResult1
 	})
 	return

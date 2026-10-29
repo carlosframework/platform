@@ -4134,9 +4134,9 @@ func TestSecretsPubKeyAPINamesTheBundleBeingWritten(t *testing.T) {
 	}))
 	defer ts.Close()
 	s := newTestSession(ts.URL)
-	pub, sealAcct := secretsPubKeyAPI(s, apiAcct{Seg: "bab"}, "docs", "team")
-	if pub == nil || sealAcct != "bab" {
-		t.Fatalf("secretsPubKeyAPI = %v, %q", pub, sealAcct)
+	pub, sealAcct, fp := secretsPubKeyAPI(s, apiAcct{Seg: "bab"}, "docs", "team")
+	if pub == nil || sealAcct != "bab" || fp != appconfig.KeyFingerprint(pub) {
+		t.Fatalf("secretsPubKeyAPI = %v, %q, %q", pub, sealAcct, fp)
 	}
 	if len(gotPaths) != 1 || gotPaths[0] != "/api/cli/apps/bab/docs/config?environment=team" {
 		t.Fatalf("GET paths = %v, want the environment's own config GET", gotPaths)

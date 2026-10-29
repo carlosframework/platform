@@ -46,7 +46,7 @@ func TestSyncWritesFileAndRestartsOnChange(t *testing.T) {
 	if err := SetEnv(ctx, s, "bab", "keymail", map[string]string{"LOG_LEVEL": "debug"}); err != nil {
 		t.Fatalf("SetEnv: %v", err)
 	}
-	if err := SetSecret(ctx, s, "bab", "keymail", map[string]string{"SES_SECRET": envelope}); err != nil {
+	if err := SetSecret(ctx, s, "bab", "keymail", map[string]Var{"SES_SECRET": {Kind: "secret", Envelope: envelope}}); err != nil {
 		t.Fatalf("SetSecret: %v", err)
 	}
 	if err := reg.Upsert(registry.Route{

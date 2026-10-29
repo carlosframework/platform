@@ -16,6 +16,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
@@ -178,7 +179,12 @@ func (s *Server) handleAPIEnvironmentAdopt(w http.ResponseWriter, r *http.Reques
 		Detail: fmt.Sprintf("adopted environment %s into team scope %s, platform-managed keys left out: %s (cli)", env, req.Scope, noneOr(stripped)),
 	})
 	s.bumpSerial(ctx)
+	// The mint seals to the key sealKeyFor chooses, under the account lock
+	// (fleet secrets key spec §5.2.1). Taken here, after the app lock above
+	// was released, so the lock order holds.
+	unlockAcct := s.lockAccount(acct.Sqid)
 	s.mintOwnedEnvironment(ctx, acct, app, env)
+	unlockAcct()
 	writeJSON(w, http.StatusOK, map[string]any{"environment": env, "scope": req.Scope, "stripped": stripped})
 }
 
@@ -296,6 +302,14 @@ func (s *Server) handleAPIEnvironmentFork(w http.ResponseWriter, r *http.Request
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), configStoreTimeout)
 	defer cancel()
+	// The mint below seals to the key sealKeyFor chooses, so the fork holds
+	// the account lock a key replacement holds (fleet secrets key spec
+	// §5.2.1), from before the app lock to the end of the mint: account
+	// first, then app. Released once, on every path, so the answer is
+	// written without it.
+	unlockAcct := s.lockAccount(acct.Sqid)
+	var releaseAcct sync.Once
+	defer releaseAcct.Do(unlockAcct)
 	var stripped []string
 	err := func() error {
 		defer s.lockApp(acct.Sqid, app)()
@@ -351,6 +365,7 @@ func (s *Server) handleAPIEnvironmentFork(w http.ResponseWriter, r *http.Request
 	})
 	s.bumpSerial(ctx)
 	s.mintOwnedEnvironment(ctx, acct, app, to)
+	releaseAcct.Do(unlockAcct)
 	writeJSON(w, http.StatusOK, map[string]any{"from": from, "to": to, "scope": req.Scope, "stripped": stripped})
 }
 

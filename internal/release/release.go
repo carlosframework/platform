@@ -182,6 +182,13 @@ type FleetOwner struct {
 	Fleet     string `json:"fleet"`
 	Account   string `json:"account"`
 	CreatedAt int64  `json:"created_at,omitempty"`
+	// SecretsKeyFPs is every secrets key fingerprint ever registered for the
+	// fleet (fleet secrets key spec §5.1, plan ruling R-4), oldest first. It
+	// is append-only: the console writes a key's fingerprint here before the
+	// registry row commits, and nothing ever removes one, so a replacement
+	// that fails in the registry still leaves the registered key listed.
+	// Direct-bucket mode reads it; nothing on a box does.
+	SecretsKeyFPs []string `json:"secrets_key_fps,omitempty"`
 }
 
 // ChannelPointer says which version a channel currently serves. This is the

@@ -659,10 +659,16 @@ func serve() {
 	// Started after ConfigureClaimRuntime, which swaps cfg.Releases for its
 	// boundary, so the goroutine never races that swap. Bounded, and it
 	// never holds up serving; a no-op with no store or registry.
+	//
+	// Then the app placement backfill (fleet secrets key plan ruling R-1):
+	// the placement column from routes, for apps placed before the column
+	// existed. Not before the first seal: sealKeyFor reads the same routes
+	// until it lands.
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
 		srv.RunFleetOwnerBackfill(ctx)
+		srv.RunAppPlacementBackfill(ctx)
 	}()
 	// The alert watcher polls alerts/boxes/*.json every minute and keymails
 	// operators on each fire/clear (internal/console/alertwatch.go). Started
@@ -672,8 +678,8 @@ func serve() {
 	go srv.RunClaimWorker(context.Background(), "StartAlertWatcher")
 	// The geoip orphan sweep and D1 expiry, at startup and daily.
 	go srv.RunClaimWorker(context.Background(), "StartGeoipJobs")
-	// The moves console record (moves Task 13): only with the switch on,
-	// best-effort, logged by the method itself.
+	// The moves console record (moves Task 13): with the switch on or a
+	// secrets key, best-effort, logged by the method itself.
 	go srv.RunClaimWorker(context.Background(), "PublishMovesConsole")
 	// The economics pass writes the daily usage/census/storage/statement
 	// objects and pulls the AWS bill (internal/console/economicspass.go).

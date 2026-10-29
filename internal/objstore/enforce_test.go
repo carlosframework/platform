@@ -175,7 +175,7 @@ func TestGrantWritesDenyOnHealthyStore(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := Grant(ctx, s, p, testDeployment(), pub,
+	if _, err := Grant(ctx, s, p, testDeployment(), storeTestSealer(pub, "bab", "titogo"),
 		"bab", "titogo", "op@example.com", GrantSourceOperator, "", time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
@@ -207,7 +207,7 @@ func TestGrantClearsDenyWhenEnforceIsCleared(t *testing.T) {
 	if _, err := Put(ctx, s, "bab", "titogo", stored, etag); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Grant(ctx, s, p, testDeployment(), pub,
+	if _, err := Grant(ctx, s, p, testDeployment(), storeTestSealer(pub, "bab", "titogo"),
 		"bab", "titogo", "op@example.com", GrantSourceOperator, "", time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
@@ -223,7 +223,7 @@ func TestGrantClearsDenyWhenEnforceIsCleared(t *testing.T) {
 	if _, err := Put(ctx, s, "bab", "titogo", stored, etag); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Grant(ctx, s, p, testDeployment(), pub,
+	if _, err := Grant(ctx, s, p, testDeployment(), storeTestSealer(pub, "bab", "titogo"),
 		"bab", "titogo", "op@example.com", GrantSourceOperator, "", time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}

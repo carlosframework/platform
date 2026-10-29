@@ -49,7 +49,7 @@ func sealRelayConfig(t *testing.T, ctx context.Context, s release.Store, pub *ec
 	if err != nil {
 		t.Fatalf("Seal: %v", err)
 	}
-	if err := SetSecret(ctx, s, acct, app, map[string]string{"CARLOS_RELAY": envelope}); err != nil {
+	if err := SetSecret(ctx, s, acct, app, map[string]Var{"CARLOS_RELAY": {Kind: "secret", Envelope: envelope}}); err != nil {
 		t.Fatalf("SetSecret: %v", err)
 	}
 	return suffixes

@@ -470,10 +470,12 @@ func (s *Server) relayURLs(region string) []string {
 	}
 }
 
-// relayReady is the three configuration facts every operation needs before it
-// touches anything: a bucket to write, a region to issue for, and a key to
-// seal with. Checked together, and BEFORE the first write, for storeSealKey's
-// reason: a key minted without delivery is worse than no key at all.
+// relayReady is the two deployment facts every operation needs before it
+// touches anything: a bucket to write and a region to issue for. The third,
+// a key to seal with, is the app's own (relaySealKey), so each operation
+// asks for it per app, right after this and BEFORE the first write, for
+// storeSealKey's reason: a key minted without delivery is worse than no key
+// at all.
 func (s *Server) relayReady() error {
 	if s.cfg.Releases == nil {
 		return errRelayNoBucket
@@ -481,10 +483,73 @@ func (s *Server) relayReady() error {
 	if len(s.relayRegions()) == 0 {
 		return errRelayNoRegions
 	}
-	if s.cfg.SecretsPub == "" {
-		return errRelayNoSealKey
-	}
 	return nil
+}
+
+// errRelayKeylessFleet is the relay's answer for an app placed on a fleet
+// with no secrets key (FSK-C46): the door's 409.
+type errRelayKeylessFleet struct{ Fleet, App string }
+
+func (e errRelayKeylessFleet) Error() string {
+	return fmt.Sprintf("%s has no secrets key, so the console cannot deliver a relay key to %s and will not issue one. run carlos fleets secrets-key %s <pubkey>", e.Fleet, e.App, e.Fleet)
+}
+
+// errRelaySealKey is relaySealKey's refusal for an app whose key is absent
+// by design (sealKeyAbsent): nothing was sealed or written for it. The
+// reconcile reads it as "skip this app until its key is right", not as a
+// failed pass. Any other failure to choose the key comes back unwrapped and
+// fails the pass. It says what the error it carries says.
+type errRelaySealKey struct{ err error }
+
+func (e errRelaySealKey) Error() string { return e.err.Error() }
+func (e errRelaySealKey) Unwrap() error { return e.err }
+
+// relaySealKey is sealKeyFor for the relay: the sealer for acct/app's relay
+// credentials, the app's and every owned environment's. sealKeyFor's two
+// configuration refusals become the relay's own answers: errRelayNoSealKey
+// for an app placed nowhere on a console with no CARLOS_SECRETS_PUBKEY, and
+// errRelayKeylessFleet for an app on a fleet with no key. Those, and an app
+// with no live row, come back as errRelaySealKey; every other error (a read
+// that failed, a placement naming a fleet not the account's) as it is.
+//
+// It takes no lock (sealKeyFor's rule). Its callers hold the account lock
+// from here through their write: relayEnable, relayReissue and
+// relayConverge take it; relayEnvironmentHook runs under its caller's.
+func (s *Server) relaySealKey(ctx context.Context, acct, app string) (appconfig.Sealer, error) {
+	sealer, err := s.sealKeyFor(ctx, acct, app)
+	if err == nil {
+		return sealer, nil
+	}
+	if !sealKeyAbsent(err) {
+		return appconfig.Sealer{}, err
+	}
+	var keyless errFleetNoSecretsKey
+	switch {
+	case errors.Is(err, errNoDeploymentKey):
+		err = errRelayNoSealKey
+	case errors.As(err, &keyless):
+		err = errRelayKeylessFleet{Fleet: keyless.Fleet, App: app}
+	}
+	return appconfig.Sealer{}, errRelaySealKey{err}
+}
+
+// relaySealedToCurrent is whether v was sealed to sealer's key, the half of
+// "current" the suffixes and the digest cannot see: an envelope the relay
+// wrote before the app's key changed (a fleet app's, sealed to the
+// deployment key before its fleet had one) matches both and opens on none of
+// the app's boxes. A value written before sealed_to existed names no key;
+// the relay sealed every such value to the deployment key, so that is the
+// key it is read as, and a platform app's legacy envelope stays current.
+func (s *Server) relaySealedToCurrent(v appconfig.Var, sealer appconfig.Sealer) bool {
+	to := v.SealedTo
+	if to == "" {
+		pub, err := s.deploymentSealKey()
+		if err != nil {
+			return false
+		}
+		to = appconfig.KeyFingerprint(pub)
+	}
+	return to == sealer.Fingerprint()
 }
 
 // relayResolveRegions turns an app's request into the region list its record
@@ -570,25 +635,19 @@ func (s *Server) relayConfigVar(ctx context.Context, acct, app string) (appconfi
 	return v, ok, nil
 }
 
-// relayApplyConfig derives the app's key, seals it and writes it into the
-// DEFAULT config bundle, recording on the record which identities it just
-// issued. It mutates rec.IssuedSuffixes; the caller writes the record.
-func (s *Server) relayApplyConfig(ctx context.Context, acct, app string, rec *relay.Record) error {
+// relayApplyConfig derives the app's key, seals it with the app's own sealer
+// (relaySealKey) and writes it into the DEFAULT config bundle, recording on
+// the record which identities it just issued. It mutates rec.IssuedSuffixes;
+// the caller writes the record.
+func (s *Server) relayApplyConfig(ctx context.Context, sealer appconfig.Sealer, acct, app string, rec *relay.Record) error {
 	if err := s.requireRelayLease(); err != nil {
 		return err
-	}
-	if s.cfg.SecretsPub == "" {
-		return errRelayNoSealKey
 	}
 	value, suffixes, err := s.relayConfigValue(ctx, acct, app, rec)
 	if err != nil {
 		return err
 	}
-	pub, err := appconfig.ParsePublicKey(s.cfg.SecretsPub, "CARLOS_SECRETS_PUBKEY")
-	if err != nil {
-		return err
-	}
-	env, err := appconfig.Seal(pub, appconfig.Binding{Account: acct, App: app}, []byte(value))
+	v, err := sealer.Seal(appconfig.Binding{Account: acct, App: app}, []byte(value))
 	if err != nil {
 		return err
 	}
@@ -596,11 +655,11 @@ func (s *Server) relayApplyConfig(ctx context.Context, acct, app string, rec *re
 		return err
 	}
 	if _, err := appconfig.Apply(ctx, s.cfg.Releases, acct, app,
-		map[string]appconfig.Var{relayVar: {Kind: "secret", Envelope: env}}, nil); err != nil {
+		map[string]appconfig.Var{relayVar: v}, nil); err != nil {
 		return err
 	}
 	rec.IssuedSuffixes = suffixes
-	rec.IssuedDigest = relayEnvelopeDigest(env)
+	rec.IssuedDigest = relayEnvelopeDigest(v.Envelope)
 	return nil
 }
 
@@ -983,13 +1042,21 @@ func (s *Server) relayEnable(ctx context.Context, acct *Account, app string, reg
 	if err != nil {
 		return nil, err
 	}
+	// The account lock from the key choice through the last write (fleet
+	// secrets key spec §5.2.1), before the relay's app lock. The only caller
+	// is the enable door, which holds no lock.
+	defer s.lockAccount(acct.Sqid)()
+	sealer, err := s.relaySealKey(ctx, acct.Sqid, app)
+	if err != nil {
+		return nil, err
+	}
 	mu := s.relayAppLock(acct.Sqid, app)
 	mu.Lock()
 	defer mu.Unlock()
 	var out *relay.Record
 	err = s.relayAppMutation(ctx, acct.Sqid, app, "relay-enable", func(ctx context.Context) error {
 		var err error
-		out, err = s.relayEnableWalk(ctx, acct, app, want, by)
+		out, err = s.relayEnableWalk(ctx, sealer, acct, app, want, by)
 		return err
 	})
 	if err != nil {
@@ -999,7 +1066,7 @@ func (s *Server) relayEnable(ctx context.Context, acct *Account, app string, reg
 }
 
 // relayEnableWalk is relayEnable's body under the app's lock and permit.
-func (s *Server) relayEnableWalk(ctx context.Context, acct *Account, app string, want []string, by string) (*relay.Record, error) {
+func (s *Server) relayEnableWalk(ctx context.Context, sealer appconfig.Sealer, acct *Account, app string, want []string, by string) (*relay.Record, error) {
 	if err := s.requireRelayLease(); err != nil {
 		return nil, err
 	}
@@ -1041,12 +1108,12 @@ func (s *Server) relayEnableWalk(ctx context.Context, acct *Account, app string,
 	if etag, err = s.relayPutRecord(ctx, acct.Sqid, app, rec, etag); err != nil {
 		return nil, err
 	}
-	if err := s.relayApplyConfig(ctx, acct.Sqid, app, rec); err != nil {
+	if err := s.relayApplyConfig(ctx, sealer, acct.Sqid, app, rec); err != nil {
 		return nil, err
 	}
 	// Every owned environment gets its own identity beside the app's
 	// (relayenv.go, team-scoped credentials §3a).
-	if _, err := s.relayConvergeEnvironments(ctx, acct.Sqid, app, rec); err != nil {
+	if _, err := s.relayConvergeEnvironments(ctx, sealer, acct.Sqid, app, rec); err != nil {
 		return nil, err
 	}
 	rec.Phase = relayPhaseAggregate
@@ -1442,17 +1509,26 @@ func (s *Server) relayRotate(ctx context.Context, region string) (relayRotateRes
 // aggregate does not CHANGE on a rotation (the incarnation is untouched), but
 // it is published anyway because the phase walk is what makes the operation
 // resumable, and a publish is cheap next to a half-recorded rotation.
+//
+// Each app's own key (relaySealKey), chosen under the account lock, which is
+// held through the app's last write (fleet secrets key spec §5.2.1). The
+// rotation holds no lock between apps.
 func (s *Server) relayReissue(ctx context.Context, r relayAppRecord) error {
+	defer s.lockAccount(r.Account)()
+	sealer, err := s.relaySealKey(ctx, r.Account, r.App)
+	if err != nil {
+		return err
+	}
 	mu := s.relayAppLock(r.Account, r.App)
 	mu.Lock()
 	defer mu.Unlock()
 	return s.relayAppMutation(ctx, r.Account, r.App, "relay-reissue", func(ctx context.Context) error {
-		return s.relayReissueWalk(ctx, r)
+		return s.relayReissueWalk(ctx, sealer, r)
 	})
 }
 
 // relayReissueWalk is relayReissue's body under the app's lock and permit.
-func (s *Server) relayReissueWalk(ctx context.Context, r relayAppRecord) error {
+func (s *Server) relayReissueWalk(ctx context.Context, sealer appconfig.Sealer, r relayAppRecord) error {
 	if err := s.requireRelayLease(); err != nil {
 		return err
 	}
@@ -1468,12 +1544,12 @@ func (s *Server) relayReissueWalk(ctx context.Context, r relayAppRecord) error {
 	if etag, err = s.relayPutRecord(ctx, r.Account, r.App, rec, etag); err != nil {
 		return err
 	}
-	if err := s.relayApplyConfig(ctx, r.Account, r.App, rec); err != nil {
+	if err := s.relayApplyConfig(ctx, sealer, r.Account, r.App, rec); err != nil {
 		return err
 	}
 	// The environments' identities re-issue from the master in force now
 	// as the app's does.
-	if _, err := s.relayConvergeEnvironments(ctx, r.Account, r.App, rec); err != nil {
+	if _, err := s.relayConvergeEnvironments(ctx, sealer, r.Account, r.App, rec); err != nil {
 		return err
 	}
 	rec.Phase = relayPhaseAggregate
@@ -1523,6 +1599,15 @@ func (s *Server) relayReconcile(ctx context.Context) error {
 	var advanced []pending
 	for _, r := range recs {
 		etag, changed, err := s.relayConverge(ctx, r)
+		var noKey errRelaySealKey
+		if errors.As(err, &noKey) {
+			// The app's key is absent by design (a keyless fleet, say):
+			// nothing was written for it, and the next pass tries again.
+			// The app's state, not a failure of the pass. Any other
+			// failure to choose the key falls through to the failure path.
+			log.Printf("console: relay reconcile %s/%s: skipped, no key to seal to: %v", r.Account, r.App, noKey.err)
+			continue
+		}
 		if err != nil {
 			log.Printf("console: relay reconcile %s/%s: %v", r.Account, r.App, err)
 			jobFailed(ctx, fmt.Errorf("relay reconcile %s/%s: %w", r.Account, r.App, err))
@@ -1547,7 +1632,12 @@ func (s *Server) relayReconcile(ctx context.Context) error {
 // relayConverge brings ONE record's config into agreement with it, returning
 // the etag it left the record at and whether the record still needs marking
 // done after the publish.
+//
+// Under the account lock (fleet secrets key spec §5.2.1), taken here per
+// app before the relay's app lock: the reconcile holds no lock between
+// apps, and the walk chooses the app's key under it.
 func (s *Server) relayConverge(ctx context.Context, r relayAppRecord) (string, bool, error) {
+	defer s.lockAccount(r.Account)()
 	mu := s.relayAppLock(r.Account, r.App)
 	mu.Lock()
 	defer mu.Unlock()
@@ -1578,6 +1668,14 @@ func (s *Server) relayConvergeWalk(ctx context.Context, r relayAppRecord) (strin
 		return "", false, err
 	}
 	if rec.Enabled {
+		// The app's own key, chosen before anything is written for it. An
+		// app whose key is absent by design (errRelaySealKey) is skipped by
+		// the reconcile and tried again on the next pass; any other failure
+		// fails the pass.
+		sealer, err := s.relaySealKey(ctx, r.Account, r.App)
+		if err != nil {
+			return "", false, err
+		}
 		want, err := s.relayExpectedSuffixes(ctx, r.Account, r.App, rec)
 		if err != nil {
 			return "", false, err
@@ -1592,14 +1690,18 @@ func (s *Server) relayConvergeWalk(ctx context.Context, r relayAppRecord) (strin
 		// the exact envelope this console last wrote (a straggler write from
 		// a superseded console, or a member setting CARLOS_RELAY themselves,
 		// moves that). A record from before IssuedDigest existed has none, so
-		// it re-applies once and then carries one.
+		// it re-applies once and then carries one. And the envelope is sealed
+		// to the key the app's boxes hold now (relaySealedToCurrent): one
+		// sealed before the app's fleet had a key is re-sealed, same value,
+		// once the key is registered.
 		current := present && v.Kind == "secret" && v.Envelope != "" &&
 			maps.Equal(rec.IssuedSuffixes, want) &&
-			rec.IssuedDigest != "" && relayEnvelopeDigest(v.Envelope) == rec.IssuedDigest
+			rec.IssuedDigest != "" && relayEnvelopeDigest(v.Envelope) == rec.IssuedDigest &&
+			s.relaySealedToCurrent(v, sealer)
 		// The environment set converges with the app's own config
 		// (relayenv.go): an owned environment with no current identity
 		// gets one, a released one loses its own.
-		envChanged, err := s.relayConvergeEnvironments(ctx, r.Account, r.App, rec)
+		envChanged, err := s.relayConvergeEnvironments(ctx, sealer, r.Account, r.App, rec)
 		if err != nil {
 			return "", false, err
 		}
@@ -1607,7 +1709,7 @@ func (s *Server) relayConvergeWalk(ctx context.Context, r relayAppRecord) (strin
 			return etag, false, nil
 		}
 		if !current {
-			if err := s.relayApplyConfig(ctx, r.Account, r.App, rec); err != nil {
+			if err := s.relayApplyConfig(ctx, sealer, r.Account, r.App, rec); err != nil {
 				return "", false, err
 			}
 		}

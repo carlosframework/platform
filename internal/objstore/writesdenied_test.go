@@ -65,7 +65,7 @@ func TestGrantWritesTheWriteDeny(t *testing.T) {
 	if _, err := SetWritesDenied(ctx, s, "bab", "titogo", "", &WritesDenied{Reason: "plan storage", At: time.Now().UTC()}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Grant(ctx, s, p, testDeployment(), pub, "bab", "titogo", "op@example.com", GrantSourceOperator, "", time.Now().UTC()); err != nil {
+	if _, err := Grant(ctx, s, p, testDeployment(), storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", "op@example.com", GrantSourceOperator, "", time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
 	if writeDenyOf(t, p.PolicyFor(user)) == nil {
@@ -74,7 +74,7 @@ func TestGrantWritesTheWriteDeny(t *testing.T) {
 	if _, err := SetWritesDenied(ctx, s, "bab", "titogo", "", nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Grant(ctx, s, p, testDeployment(), pub, "bab", "titogo", "op@example.com", GrantSourceOperator, "", time.Now().UTC()); err != nil {
+	if _, err := Grant(ctx, s, p, testDeployment(), storeTestSealer(pub, "bab", "titogo"), "bab", "titogo", "op@example.com", GrantSourceOperator, "", time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
 	if writeDenyOf(t, p.PolicyFor(user)) != nil {

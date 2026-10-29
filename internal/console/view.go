@@ -532,6 +532,7 @@ type consoleRegistry interface {
 	CreateFleet(registry.Fleet) (bool, error)
 	GetFleet(string) (*registry.Fleet, error)
 	ListFleets() ([]registry.Fleet, error)
+	SetFleetSecretsKey(name, pub, fp, by string, at int64) error
 	AddFleetBox(registry.FleetBox) error
 	ListFleetBoxes(string) ([]registry.FleetBox, error)
 	SetFleetBoxToken(string, string, string) error

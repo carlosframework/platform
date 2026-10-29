@@ -5,7 +5,6 @@ package mail
 
 import (
 	"context"
-	"crypto/ecdh"
 	"errors"
 	"fmt"
 	"log"
@@ -759,7 +758,7 @@ func EnvDeliveredIn(ctx context.Context, s release.Store, acct, app, env, prefix
 // checked; anything less and the rest of the walk runs too, because a
 // missing or stale variable means the app cannot send what the record
 // promises.
-func claimUnserializedEnable(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.PublicKey,
+func claimUnserializedEnable(ctx context.Context, s release.Store, p Provisioner, seal appconfig.Sealer,
 	d Deployment, acct, app string, now time.Time) (*Record, error) {
 
 	rec, etag, err := Get(ctx, s, acct, app)
@@ -878,7 +877,7 @@ func claimUnserializedEnable(ctx context.Context, s release.Store, p Provisioner
 		return nil, err
 	}
 
-	if err := writeSMTPEnv(ctx, s, sealPub, acct, app, rec.Declared.EnvPrefix,
+	if err := writeSMTPEnv(ctx, s, seal, acct, app, rec.Declared.EnvPrefix,
 		d.Region, keyID, secret, rec.Declared.From); err != nil {
 		return nil, err
 	}
@@ -945,16 +944,16 @@ func claimUnserializedApplyGrant(ctx context.Context, s release.Store, acct, app
 // mint+deliver leaves the app running on a key no record names, the pause
 // aimed at a dead key, and the next rotation hitting IAM's two-key ceiling.
 // _PASS remains sealed — it IS the secret.
-func writeSMTPEnv(ctx context.Context, s release.Store, sealPub *ecdh.PublicKey,
+func writeSMTPEnv(ctx context.Context, s release.Store, seal appconfig.Sealer,
 	acct, app, prefix, region, keyID, secret, from string) error {
-	return writeSMTPEnvIn(ctx, s, sealPub, acct, app, "", prefix, region, keyID, secret, from)
+	return writeSMTPEnvIn(ctx, s, seal, acct, app, "", prefix, region, keyID, secret, from)
 }
 
 // writeSMTPEnvIn is writeSMTPEnv into one bundle: the app's default bundle
 // (env == "") or an owned environment's own (team-scoped credentials §3a).
 // ApplyEnvironment goes through the same applyAt as Apply and keeps the
 // bundle's owner mark and schema.
-func writeSMTPEnvIn(ctx context.Context, s release.Store, sealPub *ecdh.PublicKey,
+func writeSMTPEnvIn(ctx context.Context, s release.Store, seal appconfig.Sealer,
 	acct, app, env, prefix, region, keyID, secret, from string) error {
 
 	hostName, portName, userName, passName, fromName := EnvNames(prefix)
@@ -972,7 +971,7 @@ func writeSMTPEnvIn(ctx context.Context, s release.Store, sealPub *ecdh.PublicKe
 	if err := appconfig.ValidVarValue(password); err != nil {
 		return fmt.Errorf("mail: minted credential for %s is not EnvironmentFile-safe: %w", passName, err)
 	}
-	envelope, err := appconfig.Seal(sealPub, appconfig.Binding{Account: acct, App: app}, []byte(password))
+	sealed, err := seal.Seal(appconfig.Binding{Account: acct, App: app}, []byte(password))
 	if err != nil {
 		return fmt.Errorf("mail: seal %s: %w", passName, err)
 	}
@@ -982,7 +981,7 @@ func writeSMTPEnvIn(ctx context.Context, s release.Store, sealPub *ecdh.PublicKe
 		portName: {Kind: "env", Value: SMTPPort},
 		fromName: {Kind: "env", Value: from},
 		userName: {Kind: "env", Value: keyID},
-		passName: {Kind: "secret", Envelope: envelope},
+		passName: sealed,
 	}
 	if env != "" {
 		if _, err := appconfig.ApplyEnvironment(ctx, s, acct, app, env, sets, nil); err != nil {
@@ -1029,7 +1028,7 @@ func enforceKeyActive(ctx context.Context, p Provisioner, user, keyID string, ac
 //
 // The overlap consumes IAM's ceiling of two access keys per user, which is
 // exactly why standalone credentials get their own principal.
-func claimUnserializedRotate(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.PublicKey,
+func claimUnserializedRotate(ctx context.Context, s release.Store, p Provisioner, seal appconfig.Sealer,
 	d Deployment, acct, app string, now time.Time) (*Record, error) {
 
 	rec, etag, err := Get(ctx, s, acct, app)
@@ -1067,7 +1066,7 @@ func claimUnserializedRotate(ctx context.Context, s release.Store, p Provisioner
 	if err := enforceKeyActive(ctx, p, user, keyID, rec.Provisioned.Active); err != nil {
 		return nil, err
 	}
-	if err := writeSMTPEnv(ctx, s, sealPub, acct, app, rec.Declared.EnvPrefix,
+	if err := writeSMTPEnv(ctx, s, seal, acct, app, rec.Declared.EnvPrefix,
 		d.Region, keyID, secret, rec.Declared.From); err != nil {
 		return nil, err
 	}
@@ -1093,7 +1092,7 @@ func claimUnserializedRotate(ctx context.Context, s release.Store, p Provisioner
 		if err := enforceKeyActive(ctx, p, ep.IAMUser, envKey, ep.Active); err != nil {
 			return nil, err
 		}
-		if err := writeSMTPEnvIn(ctx, s, sealPub, acct, app, env, rec.Declared.EnvPrefix,
+		if err := writeSMTPEnvIn(ctx, s, seal, acct, app, env, rec.Declared.EnvPrefix,
 			d.Region, envKey, envSecret, rec.Declared.From); err != nil {
 			return nil, err
 		}
@@ -2028,10 +2027,10 @@ func Declare(ctx context.Context, s release.Store, acct, app, envPrefix, from, a
 	return claimResult0, claimErr
 }
 
-func Enable(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.PublicKey,
+func Enable(ctx context.Context, s release.Store, p Provisioner, seal appconfig.Sealer,
 	d Deployment, acct, app string, now time.Time) (*Record, error) {
 	if _, enabled := s.(ClaimMailStore); !enabled {
-		return claimUnserializedEnable(ctx, s, p, sealPub, d, acct, app, now)
+		return claimUnserializedEnable(ctx, s, p, seal, d, acct, app, now)
 	}
 	var claimResult0 *Record
 	claimErr := WithClaimMailResource(ctx, s, func(ctx context.Context) error {
@@ -2040,7 +2039,7 @@ func Enable(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.P
 				p = claimMarkedProvisioner{raw: p}
 			}
 			var err error
-			claimResult0, err = claimUnserializedEnable(ctx, s, p, sealPub, d, acct, app, now)
+			claimResult0, err = claimUnserializedEnable(ctx, s, p, seal, d, acct, app, now)
 			return err
 		})
 	})
@@ -2063,10 +2062,10 @@ func ApplyGrant(ctx context.Context, s release.Store, acct, app string,
 	return claimResult0, claimErr
 }
 
-func Rotate(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.PublicKey,
+func Rotate(ctx context.Context, s release.Store, p Provisioner, seal appconfig.Sealer,
 	d Deployment, acct, app string, now time.Time) (*Record, error) {
 	if _, enabled := s.(ClaimMailStore); !enabled {
-		return claimUnserializedRotate(ctx, s, p, sealPub, d, acct, app, now)
+		return claimUnserializedRotate(ctx, s, p, seal, d, acct, app, now)
 	}
 	var claimResult0 *Record
 	claimErr := WithClaimMailResource(ctx, s, func(ctx context.Context) error {
@@ -2075,7 +2074,7 @@ func Rotate(ctx context.Context, s release.Store, p Provisioner, sealPub *ecdh.P
 				p = claimMarkedProvisioner{raw: p}
 			}
 			var err error
-			claimResult0, err = claimUnserializedRotate(ctx, s, p, sealPub, d, acct, app, now)
+			claimResult0, err = claimUnserializedRotate(ctx, s, p, seal, d, acct, app, now)
 			return err
 		})
 	})

@@ -2888,8 +2888,12 @@ type apiConfig struct {
 	// for; "" from a console that predates bound envelopes (see
 	// handleAPIConfigGet).
 	SecretsAccount string
-	Environments   []string
-	Vars           []apiConfigVar
+	// SecretsKeylessFleet names the fleet the app is placed on when that
+	// fleet has no secrets key, and the console therefore serves none; ""
+	// otherwise, and from an older console.
+	SecretsKeylessFleet string
+	Environments        []string
+	Vars                []apiConfigVar
 }
 
 // configGet reads one app's config bundle through the console — the default
@@ -2924,6 +2928,7 @@ func (s *apiSession) configGet(ctx context.Context, a apiAcct, app, environment 
 		ExecDelivery   string   `json:"exec_delivery"`
 		SecretsPubkey  string   `json:"secrets_pubkey"`
 		SecretsAccount string   `json:"secrets_account"`
+		KeylessFleet   string   `json:"secrets_keyless_fleet"`
 		Environments   []string `json:"environments"`
 		Vars           []struct {
 			Key   string `json:"key"`
@@ -2935,12 +2940,13 @@ func (s *apiSession) configGet(ctx context.Context, a apiAcct, app, environment 
 		return apiConfig{}, fmt.Errorf("config: unreadable response: %w", err)
 	}
 	out := apiConfig{
-		Bundle:         res.Bundle,
-		ExecDelivery:   res.ExecDelivery,
-		SecretsPubkey:  res.SecretsPubkey,
-		SecretsAccount: res.SecretsAccount,
-		Environments:   res.Environments,
-		Vars:           make([]apiConfigVar, len(res.Vars)),
+		Bundle:              res.Bundle,
+		ExecDelivery:        res.ExecDelivery,
+		SecretsPubkey:       res.SecretsPubkey,
+		SecretsAccount:      res.SecretsAccount,
+		SecretsKeylessFleet: res.KeylessFleet,
+		Environments:        res.Environments,
+		Vars:                make([]apiConfigVar, len(res.Vars)),
 	}
 	for i, v := range res.Vars {
 		out.Vars[i] = apiConfigVar{Key: v.Key, Kind: v.Kind, Value: v.Value}
@@ -2951,7 +2957,7 @@ func (s *apiSession) configGet(ctx context.Context, a apiAcct, app, environment 
 // apiConfigApply is one config write through the console's config door,
 // mirroring PUT /api/cli/apps/{account}/{app}/config's body exactly. Set's
 // values marshal through appconfig.Var's OWN json tags
-// (`{"kind","value","envelope"}`, value/envelope omitempty) — the wire
+// (`{"kind","value","envelope","sealed_to"}`, the last three omitempty) — the wire
 // shape the spec pins for both env and secret vars, so no separate wire
 // struct is needed here. ExecDelivery is a pointer because "absent" (no
 // change requested) and "" are different requests on the wire, but the CLI
@@ -3440,6 +3446,19 @@ type apiInstanceRecord struct {
 	// older console and for a host no fresh box reports: the EGRESS column
 	// prints a dash.
 	Egress *apiEgress `json:"egress,omitempty"`
+	// ConfigRefusal is the box's config guard refusal of this host, and
+	// RefusalsCapped says a box this instance is on refused more hosts than
+	// it lists (the console's config_refusal and refusals_capped). Both are
+	// absent from an older console and for an instance no box refuses.
+	ConfigRefusal  *apiConfigRefusal `json:"config_refusal,omitempty"`
+	RefusalsCapped bool              `json:"refusals_capped,omitempty"`
+}
+
+// apiConfigRefusal mirrors the console's configRefusalView
+// (internal/console/apiinstances.go).
+type apiConfigRefusal struct {
+	Reason string `json:"reason"`
+	Count  int    `json:"count"`
 }
 
 // apiUpdatesJoin mirrors the console's updatesJoinView
@@ -5035,6 +5054,61 @@ type apiFleetView struct {
 	Name   string        `json:"name"`
 	Bucket string        `json:"bucket"`
 	Boxes  []apiFleetBox `json:"boxes"`
+	// SecretsKeyFP is the fleet's registered secrets key fingerprint and
+	// StaleSecrets the count of its apps' sealed values that key cannot
+	// open; both are absent from the wire for a fleet with no key, and the
+	// count when nothing is stale.
+	SecretsKeyFP string `json:"secrets_key_fp,omitempty"`
+	StaleSecrets int    `json:"stale_secrets,omitempty"`
+}
+
+// fleetKeyStale is one app's line of the secrets key door's stale report:
+// the sealed vars the fleet's key cannot open, Minted being the ones the
+// console minted (internal/console's staleApp).
+type fleetKeyStale struct {
+	App    string   `json:"app"`
+	Vars   []string `json:"vars"`
+	Minted []string `json:"minted"`
+}
+
+// fleetKeyAnswer is the secrets key door's answer. Changed is false for the
+// same key registered again. Stale is nil when the console could not list it
+// after a registration that did commit (the key is registered; running the
+// verb again reports it).
+type fleetKeyAnswer struct {
+	Fleet       string          `json:"fleet"`
+	Fingerprint string          `json:"fingerprint"`
+	Changed     bool            `json:"changed"`
+	Stale       []fleetKeyStale `json:"stale"`
+}
+
+// errFleetKeyNoFleet is setFleetSecretsKey's answer to the door's bare 404:
+// the fleet is not one of this account's.
+var errFleetKeyNoFleet = errors.New("no such fleet")
+
+// setFleetSecretsKey registers pub (base64, already parsed by the caller) as
+// fleet's secrets key — `carlos fleets secrets-key`. The console computes the
+// fingerprint itself and the answer carries it.
+func (s *apiSession) setFleetSecretsKey(ctx context.Context, a apiAcct, fleet, pub string) (fleetKeyAnswer, error) {
+	in := struct {
+		Pubkey string `json:"pubkey"`
+	}{pub}
+	status, body, err := s.putJSON(ctx, fleetPath(a, "/"+url.PathEscape(fleet)+"/secrets-key"), in)
+	if err != nil {
+		return fleetKeyAnswer{}, err
+	}
+	if status != http.StatusOK {
+		err := apiErrorFromBody(status, body)
+		if errors.Is(err, errMembershipNotFound) {
+			return fleetKeyAnswer{}, errFleetKeyNoFleet
+		}
+		return fleetKeyAnswer{}, err
+	}
+	var res fleetKeyAnswer
+	if err := json.Unmarshal(body, &res); err != nil {
+		return fleetKeyAnswer{}, fmt.Errorf("fleets secrets-key: unreadable response: %w", err)
+	}
+	return res, nil
 }
 
 // createFleet mints one account-owned fleet record — `carlos fleets create`.

@@ -27,6 +27,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"net/url"
@@ -60,6 +61,13 @@ type fleetView struct {
 	Name   string         `json:"name"`
 	Bucket string         `json:"bucket"`
 	Boxes  []fleetBoxView `json:"boxes"`
+	// SecretsKeyFP is the fleet's registered secrets key fingerprint, and
+	// StaleSecrets how many sealed values of its apps are not sealed to it
+	// (fleetStaleValues). Both are omitted for a fleet with no key, and the
+	// count when nothing is stale, so a fleet listed before keys existed
+	// reads as it always did.
+	SecretsKeyFP string `json:"secrets_key_fp,omitempty"`
+	StaleSecrets int    `json:"stale_secrets,omitempty"`
 }
 
 // apiFleet resolves and authorizes one {account}/{fleet} CLI API request:
@@ -74,24 +82,36 @@ func (s *Server) apiFleet(w http.ResponseWriter, r *http.Request) (addr string, 
 	if !ok {
 		return "", nil, nil, nil, false
 	}
+	fleet, reg, ok = s.apiFleetOf(w, r, acct)
+	if !ok {
+		return "", nil, nil, nil, false
+	}
+	return addr, acct, fleet, reg, true
+}
+
+// apiFleetOf is apiFleet's fleet half for a door that has already resolved
+// the account its own way (the secrets key door's owner gate): the
+// {fleet} segment read from the registry, with an unknown fleet and one
+// owned by another account answering the same 404.
+func (s *Server) apiFleetOf(w http.ResponseWriter, r *http.Request, acct *Account) (*registry.Fleet, consoleRegistry, bool) {
 	reg, err := openRegistry(s.cfg.Registry)
 	if err != nil {
 		log.Printf("console: api fleet: open registry: %v", err)
 		jsonError(w, http.StatusInternalServerError, "could not reach the fleet registry")
-		return "", nil, nil, nil, false
+		return nil, nil, false
 	}
 	name := r.PathValue("fleet")
 	f, err := reg.GetFleet(name)
 	if err != nil {
 		log.Printf("console: api fleet %s/%s: %v", acct.Sqid, name, err)
 		jsonError(w, http.StatusInternalServerError, "could not read the fleet")
-		return "", nil, nil, nil, false
+		return nil, nil, false
 	}
 	if f == nil || f.Account != acct.Sqid {
 		http.NotFound(w, r)
-		return "", nil, nil, nil, false
+		return nil, nil, false
 	}
-	return addr, acct, f, reg, true
+	return f, reg, true
 }
 
 // findFleetBox looks up one box by label within a fleet already proven to
@@ -303,7 +323,20 @@ func (s *Server) handleAPIFleetList(w http.ResponseWriter, r *http.Request) {
 			jsonError(w, http.StatusInternalServerError, "could not list fleets")
 			return
 		}
-		out = append(out, fleetView{Name: f.Name, Bucket: f.Bucket, Boxes: fleetBoxViews(boxes)})
+		view := fleetView{Name: f.Name, Bucket: f.Bucket, Boxes: fleetBoxViews(boxes), SecretsKeyFP: f.SecretsKeyFP}
+		if f.SecretsKeyFP != "" {
+			// The stale count repeats the key door's report until it is
+			// zero (spec §5.1 B2). A bucket that cannot be read costs the
+			// count, not the list.
+			stale, err := s.fleetStaleValues(r.Context(), acct, f.Name, f.SecretsKeyFP)
+			if err != nil {
+				log.Printf("console: fleet list %s: stale values of %s: %v", acct.Sqid, f.Name, err)
+			}
+			for _, a := range stale {
+				view.StaleSecrets += len(a.Vars) + len(a.Minted)
+			}
+		}
+		out = append(out, view)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"fleets": out})
 }
@@ -557,6 +590,16 @@ func (s *Server) appPlacement(reg consoleRegistry, acct *Account, app string) (s
 	return fleetFromRoutes(routes, acct.Sqid, app), nil
 }
 
+// staleSealedRefusal is FSK-C47: a move refused because the app has sealed
+// values its new boxes cannot open. vars is non-empty and sorted. The one
+// sentence serves carlos apps place (placeAppTarget) and carlos apps create
+// --place onto an existing app's name (claimAppWith). Nothing in it asks for
+// a relay step: the relay reconcile re-seals a fleet app's relay credential
+// by itself.
+func staleSealedRefusal(app string, vars []string) string {
+	return fmt.Sprintf("%[1]s has sealed values that its new boxes cannot open: %[2]s. unset each with carlos secrets unset --app %[1]s <var>, run this command again, then set each again. afterwards run carlos store rotate --app %[1]s or carlos email rotate --app %[1]s for any credential the console minted", app, strings.Join(vars, ", "))
+}
+
 // placeInstancesFailed is placeAppTarget's answer when it cannot read the
 // app's instance records.
 const placeInstancesFailed = "could not update this app's instances — try again"
@@ -689,6 +732,12 @@ func (s *Server) placeAppTarget(ctx context.Context, acct *Account, app, target 
 	// put a record under it. SetRecordRegion and registry.SetPlacement refuse
 	// a runtime row again in the write itself, and SetRecordRegion an HA
 	// record under its CAS (final review F3).
+	//
+	// The account lock comes first (applocks.go: account, then app). The
+	// sealed-values check below reads the app's bundles for the target's key
+	// and the write that follows must not land between a seal to the old key
+	// and this move (§5.2.1, §5.5). None of this function's callers holds it.
+	defer s.lockAccount(acct.Sqid)()
 	defer s.lockApp(acct.Sqid, app)()
 	switch kind, err := release.EstablishedKind(ctx, s.cfg.Releases, acct.Sqid, app); {
 	case err != nil:
@@ -715,6 +764,17 @@ func (s *Server) placeAppTarget(ctx context.Context, acct *Account, app, target 
 	}
 	if ha := placeHABlock(recs); ha != nil {
 		return http.StatusConflict, haMoveSentence(s.offlineName(ha.Region))
+	}
+	// A move never re-seals (spec §5.5): an app with a sealed value its new
+	// boxes cannot open is refused, before anything is written, with the
+	// names and the order that works.
+	stale, err := s.staleForTarget(ctx, acct, app, target)
+	if err != nil {
+		log.Printf("console: place %s/%s: sealed values for %q: %v", acct.Sqid, app, target, err)
+		return http.StatusBadGateway, placeSeedReadFailed
+	}
+	if len(stale) > 0 {
+		return http.StatusConflict, staleSealedRefusal(app, stale)
 	}
 
 	// The store-of-record write (2026-08-06 ruling): appPlacement consults

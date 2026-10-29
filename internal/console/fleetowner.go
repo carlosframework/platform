@@ -7,8 +7,10 @@ package console
 // the row's account. The console writes it from the fleet row: at create
 // (handleAPIFleetNew), on the retry that repairs a failed create, and once
 // per console start for every fleet (backfillFleetOwners). It is only ever
-// created, never replaced: hostops' fleet-owner family admits nothing else.
-// Removing it belongs to the fleet removal change, which does not exist yet.
+// created, and then only ever gains fleet secrets key fingerprints
+// (recordFleetKeyFP, plan ruling R-4): hostops' fleet-owner family admits a
+// create and that append, nothing else. Removing it belongs to the fleet
+// removal change, which does not exist yet.
 
 import (
 	"context"
@@ -17,6 +19,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
@@ -25,6 +28,10 @@ import (
 
 // fleetOwnerWriteTimeout bounds one record write: the read, and the Put.
 const fleetOwnerWriteTimeout = 10 * time.Second
+
+// fleetKeyRecordAttempts bounds recordFleetKeyFP's read-append-Put loop
+// against concurrent writers of the same record.
+const fleetKeyRecordAttempts = 3
 
 // errFleetOwnerConflict is a record at the key that does not name this
 // fleet and account. It is never overwritten.
@@ -99,6 +106,64 @@ func fleetOwnerRecorded(ctx context.Context, st release.Store, key string, f reg
 		return false, fmt.Errorf("%s: %w", key, errFleetOwnerConflict)
 	}
 	return true, nil
+}
+
+// recordFleetKeyFP lists fp on f's bucket owner record: it creates the
+// record, naming f and listing fp, when there is none, and otherwise appends
+// fp (when it is not already listed) with If-Match on the etag it read.
+// Nothing here ever removes a fingerprint, and a record naming another
+// fleet or account is never written over (errFleetOwnerConflict).
+func (s *Server) recordFleetKeyFP(ctx context.Context, f registry.Fleet, fp string) error {
+	st := s.cfg.Releases
+	if st == nil {
+		return errors.New("fleet owner record: no deployment store")
+	}
+	if !release.ValidAccount(f.Account) || !registry.ValidTunnelName(f.Name) {
+		return fmt.Errorf("fleet owner record: fleet %q of account %q is not a valid key", f.Name, f.Account)
+	}
+	ctx, cancel := context.WithTimeout(ctx, fleetOwnerWriteTimeout)
+	defer cancel()
+	key := release.FleetOwnerKey(f.Account, f.Name)
+	for range fleetKeyRecordAttempts {
+		body, etag, err := st.Get(ctx, key)
+		var rec release.FleetOwner
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			createdAt := f.CreatedAt
+			if createdAt == 0 {
+				createdAt = time.Now().Unix()
+			}
+			rec, etag = release.FleetOwner{Fleet: f.Name, Account: f.Account, CreatedAt: createdAt}, ""
+		case err != nil:
+			return fmt.Errorf("read %s: %w", key, err)
+		default:
+			if err := json.Unmarshal(body, &rec); err != nil {
+				return fmt.Errorf("read %s: %w", key, err)
+			}
+			if rec.Fleet != f.Name || rec.Account != f.Account {
+				return fmt.Errorf("%s: %w", key, errFleetOwnerConflict)
+			}
+			if slices.Contains(rec.SecretsKeyFPs, fp) {
+				return nil
+			}
+		}
+		rec.SecretsKeyFPs = append(rec.SecretsKeyFPs, fp)
+		next, err := json.Marshal(rec)
+		if err != nil {
+			return err
+		}
+		_, err = st.Put(ctx, key, next, etag)
+		if errors.Is(err, release.ErrCASConflict) {
+			// Another writer moved the record between the read and the
+			// Put: read it again and judge what it wrote.
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("fleet owner record %s: %w", key, err)
+		}
+		return nil
+	}
+	return fmt.Errorf("fleet owner record %s: still changing after %d attempts: %w", key, fleetKeyRecordAttempts, release.ErrCASConflict)
 }
 
 // backfillFleetOwners writes the record for every fleet ListFleets returns.

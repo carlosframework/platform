@@ -34,7 +34,9 @@ CARLOS_REGION=fleet/&lt;name&gt;
 CARLOS_RELEASE_PUBKEY=&lt;this deployment's release public key&gt;
 CARLOS_TUNNEL_URL=&lt;this deployment's tunnel address&gt;
 CARLOS_TUNNEL_TOKEN=&lt;from carlos fleets add-box &lt;name&gt; &lt;label&gt; — shown once&gt;
-CARLOS_TUNNEL_NAME=&lt;name&gt;/&lt;label&gt;</code></pre>
+CARLOS_TUNNEL_NAME=&lt;name&gt;/&lt;label&gt;
+CARLOS_SECRETS_KEY=&lt;private key from carlos secrets genkey, on your boxes only&gt;</code></pre>
+<p class="small">CARLOS_SECRETS_KEY is the private half of your fleet's secrets key. Make the pair with carlos secrets genkey, put the private half on every box and nowhere else, then run systemctl restart carlos-edge. Register the public half with carlos fleets secrets-key &lt;name&gt; &lt;pubkey&gt;. Until you do, apps on this fleet cannot hold secrets.</p>
 <p class="small">Release pointers are Ed25519-signed; without <code>CARLOS_RELEASE_PUBKEY</code> the
 box has no key to verify against and refuses to adopt anything.</p>
 <p class="small"><code>CARLOS_FLEET_BOX</code> is optional and defaults from

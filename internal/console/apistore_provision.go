@@ -33,7 +33,11 @@ func (s *Server) handleAPIStoreProvision(w http.ResponseWriter, r *http.Request)
 	if !s.storeWalkGates(w, p) {
 		return
 	}
-	pub, ok := s.storeSealKey(w)
+	// The account lock from the key choice through the delivery (fleet
+	// secrets key spec §5.2.1): a key replacement or a move cannot land
+	// between them. Taken before the store walk lock and any app lock.
+	defer s.lockAccount(acct.Sqid)()
+	sealer, ok := s.storeSealKey(w, preCtx, acct, app)
 	if !ok {
 		return
 	}
@@ -60,7 +64,7 @@ func (s *Server) handleAPIStoreProvision(w http.ResponseWriter, r *http.Request)
 	}
 	rec, err := claimAppCall(s, ctx, acct, app, "store-provision", func(ctx context.Context) (*objstore.Record, error) {
 		return objstore.GrantIn(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, s.cfg.StoreDeployment,
-			pub, acct.Sqid, app, env, e.Decision.By, objstore.GrantSourceAccountApproval, "", time.Now())
+			sealer, acct.Sqid, app, env, e.Decision.By, objstore.GrantSourceAccountApproval, "", time.Now())
 	})
 	switch {
 	case errors.Is(err, objstore.ErrNotDeclared):

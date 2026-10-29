@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/billing"
 	"github.com/carlosframework/platform/internal/billing/billingtest"
 	"github.com/carlosframework/platform/internal/economics"
@@ -667,6 +668,39 @@ var claimNonAppProbes = map[string]claimProbe{
 		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
 			if b, ok := cx.fleetBox(t, "pi", "pi-1"); !ok || b.Tags != "office,free" {
 				return "the box is not tagged office,free"
+			}
+			return ""
+		},
+	},
+	"route PUT /api/cli/fleets/{account}/{fleet}/secrets-key": {
+		setup: func(t *testing.T, cx *claimCase) {
+			cx.fleet(t)
+			_, pub, err := appconfig.GenerateKey()
+			if err != nil {
+				t.Fatal(err)
+			}
+			fp, err := appconfig.PublicFingerprint(pub)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cx.vars["fleetpub"], cx.vars["fleetfp"] = pub, fp
+		},
+		do: func(t *testing.T, cx *claimCase) claimReply {
+			return cx.apiReply(t, http.MethodPut, "/api/cli/fleets/bab/pi/secrets-key", `{"pubkey":"`+cx.vars["fleetpub"]+`"}`)
+		},
+		body: []string{`"fingerprint"`, `"pi"`},
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			f, ok := cx.fleetRow(t, "pi")
+			if !ok || f.SecretsKeyFP != cx.vars["fleetfp"] {
+				return "the registry row of fleet pi has no secrets key"
+			}
+			body, _, err := cx.rel.Get(context.Background(), release.FleetOwnerKey(f.Account, "pi"))
+			if err != nil {
+				return "fleet pi has no owner record: " + err.Error()
+			}
+			var rec release.FleetOwner
+			if json.Unmarshal(body, &rec) != nil || len(rec.SecretsKeyFPs) != 1 || rec.SecretsKeyFPs[0] != cx.vars["fleetfp"] {
+				return "fleet pi's owner record does not list the key"
 			}
 			return ""
 		},

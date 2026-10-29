@@ -157,10 +157,13 @@ func ValidSwapConcurrency(n int) bool { return n >= 0 }
 // Var is one config var or secret. Kind selects which of Value/Envelope is
 // populated: "env" vars are plaintext (Value); "secret" vars are sealed
 // client-side before upload (Envelope, base64 — see crypto.go's Seal).
+// SealedTo is the KeyFingerprint of the key a secret was sealed to; empty for
+// env vars and for secrets sealed before the field existed.
 type Var struct {
 	Kind     string `json:"kind"`
 	Value    string `json:"value,omitempty"`
 	Envelope string `json:"envelope,omitempty"`
+	SealedTo string `json:"sealed_to,omitempty"`
 }
 
 // Key is the bucket key of app's config manifest, account-scoped by

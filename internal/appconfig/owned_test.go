@@ -40,7 +40,7 @@ func ownedWorld(t *testing.T) (context.Context, release.Store, string) {
 	if err := SetEnv(ctx, s, "bab", "docs", map[string]string{"OWNER_CANARY": "owner-env-canary", "SHARED": "default"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := SetSecret(ctx, s, "bab", "docs", map[string]string{"OWNER_SECRET": env}); err != nil {
+	if err := SetSecret(ctx, s, "bab", "docs", map[string]Var{"OWNER_SECRET": {Kind: "secret", Envelope: env}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := ApplyEnvironmentOwned(ctx, s, "bab", "docs", "team", "alta",

@@ -6,16 +6,20 @@ package main
 import (
 	"context"
 	"crypto/ecdh"
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -318,16 +322,12 @@ func saveEnvVars(ctx context.Context, s release.Store, acct, app, environment st
 	return appconfig.SaveEnvironment(ctx, s, acct, app, environment, sets, nil)
 }
 
-// saveSecrets writes already-sealed secrets to the default bundle when
-// environment=="", or to the named environment's own bundle otherwise —
-// mirrors saveEnvVars; see its comment.
-func saveSecrets(ctx context.Context, s release.Store, acct, app, environment string, sealed map[string]string) error {
+// saveSecrets writes already-sealed secrets (each Var carries SealedTo) to
+// the default bundle when environment=="", or to the named environment's own
+// bundle otherwise, mirroring saveEnvVars (see its comment).
+func saveSecrets(ctx context.Context, s release.Store, acct, app, environment string, sets map[string]appconfig.Var) error {
 	if environment == "" {
-		return appconfig.SetSecret(ctx, s, acct, app, sealed)
-	}
-	sets := make(map[string]appconfig.Var, len(sealed))
-	for k, v := range sealed {
-		sets[k] = appconfig.Var{Kind: "secret", Envelope: v}
+		return appconfig.SetSecret(ctx, s, acct, app, sets)
 	}
 	return appconfig.SaveEnvironment(ctx, s, acct, app, environment, sets, nil)
 }
@@ -796,6 +796,7 @@ commands:
   unset  --app <a> [--environment <name>] KEY [KEY2 ...]                remove secrets
   list   --app <a> [--environment <name>]                               list a secret's key names only — never values
   genkey                                                              mint a CARLOS_SECRETS_KEY/PUBKEY pair
+  fingerprint [--file <path>]   print the fingerprint of the key in a host.env, never the key
 
 --environment names a bundle at apps/<acct>/<app>/environments/<name>.json —
 see "carlos env" for the full explanation; the same bundle backs both env
@@ -809,8 +810,10 @@ configured; the store env vars win outright when set (direct-bucket mode,
 unchanged). In that mode "secrets set" seals with CARLOS_SECRETS_PUBKEY if
 it's set in this terminal's own environment, otherwise the console's own
 served public key (Config.SecretsPub) if it has one — CARLOS_SECRETS_KEY
-(the PRIVATE half) never leaves the box holding it either way. genkey is
-always local, in both modes.
+(the PRIVATE half) never leaves the box holding it either way.
+genkey and fingerprint are always local, in both modes.
+for an app placed on a fleet the console serves the fleet's own key, so leave
+CARLOS_SECRETS_PUBKEY unset. register that key with "carlos fleets secrets-key".
 `
 
 // RunSecrets is the `carlos secrets` verb.
@@ -828,6 +831,8 @@ func RunSecrets(args []string) {
 		runSecretsList(args[1:])
 	case "genkey":
 		runSecretsGenkey(args[1:])
+	case "fingerprint":
+		runSecretsFingerprint(args[1:])
 	default:
 		fmt.Fprint(os.Stderr, secretsUsage)
 		os.Exit(1)
@@ -844,27 +849,32 @@ func secretsPubKey() *ecdh.PublicKey {
 	return k
 }
 
-// secretsPubKeyAPI resolves the sealing key for API-mode `secrets set`:
-// CARLOS_SECRETS_PUBKEY in THIS terminal's own environment wins — matching
+// secretsPubKeyAPI resolves the sealing key for API-mode `secrets set`.
+// CARLOS_SECRETS_PUBKEY in THIS terminal's own environment wins, matching
 // secretsPubKey's direct-mode rule exactly, so the same env var works
-// whichever mode a script happens to run in — otherwise the console's own
-// served public key (Config.SecretsPub, GET config's "secrets_pubkey"
-// field). That fallback is what makes `carlos auth login` alone sufficient
-// for `secrets set` (spec decision 2): public material by design, it only
-// encrypts. Neither present: a fatal naming both fixes — CARLOS_SECRETS_KEY
-// (the PRIVATE half) never leaves the box holding it, so there is no third
-// way to get a key here.
+// whichever mode a script happens to run in. Otherwise it is the console's
+// served public key (GET config's "secrets_pubkey" field): the fleet's own
+// key for an app placed on a fleet, the deployment's otherwise. That
+// fallback is what makes `carlos auth login` alone sufficient for `secrets
+// set` (spec decision 2): public material by design, it only encrypts.
+// Neither present: a fatal naming the fixes (secretsKeyFromConfig).
+// CARLOS_SECRETS_KEY (the PRIVATE half) never leaves the box holding it, so
+// there is no third way to get a key here.
 //
 // It also returns the account sqid to bind the envelopes to, which only the
 // console can supply (the flag may be a name), so the GET is made even when
 // the key comes from the environment. "" means the console does not write
-// bound envelopes (switched off, or too old); the caller seals v1 then.
+// bound envelopes (switched off, or too old); the caller seals v1 then. And
+// it returns the key's fingerprint, which the caller sends as each var's
+// sealed_to, so the console can refuse a value sealed to a key the app's
+// boxes do not hold (fleet secrets key spec §5.3), the terminal's override
+// included.
 //
 // The GET names the bundle being written (environment), not the default
 // bundle (team-scoped credentials §5): a team credential reaches only the
 // environments its scope owns, and the default-bundle GET answers it 404;
 // an owned environment's GET carries secrets_pubkey like any other.
-func secretsPubKeyAPI(sess *apiSession, account apiAcct, app, environment string) (*ecdh.PublicKey, string) {
+func secretsPubKeyAPI(sess *apiSession, account apiAcct, app, environment string) (*ecdh.PublicKey, string, string) {
 	cfg, err := sess.configGet(context.Background(), account, app, environment)
 	if err != nil {
 		log.Fatal(err)
@@ -874,17 +884,28 @@ func secretsPubKeyAPI(sess *apiSession, account apiAcct, app, environment string
 		if err != nil {
 			log.Fatal(err)
 		}
-		return k, cfg.SecretsAccount
+		return k, cfg.SecretsAccount, appconfig.KeyFingerprint(k)
 	}
-	if cfg.SecretsPubkey == "" {
-		log.Fatal("no CARLOS_SECRETS_PUBKEY in env and this console does not serve one — " +
-			"set the env var, or set CARLOS_SECRETS_PUBKEY in the console's environment")
-	}
-	k, err := appconfig.ParsePublicKey(cfg.SecretsPubkey, "console secrets_pubkey")
+	k, err := secretsKeyFromConfig(cfg, app)
 	if err != nil {
 		log.Fatal(err)
 	}
-	return k, cfg.SecretsAccount
+	return k, cfg.SecretsAccount, appconfig.KeyFingerprint(k)
+}
+
+// secretsKeyFromConfig is the console's served key out of a config GET, or
+// the refusal when it serves none. A console that knows the app is on a
+// keyless fleet names it (secrets_keyless_fleet); otherwise the fleet stays
+// a placeholder for the caller to fill.
+func secretsKeyFromConfig(cfg apiConfig, app string) (*ecdh.PublicKey, error) {
+	if cfg.SecretsPubkey == "" {
+		fleet := cfg.SecretsKeylessFleet
+		if fleet == "" {
+			fleet = "<fleet>"
+		}
+		return nil, fmt.Errorf("the console serves no secrets key for %s. if %s is placed on a fleet, run carlos fleets secrets-key %s <pubkey>. otherwise set CARLOS_SECRETS_PUBKEY in your terminal", app, app, fleet)
+	}
+	return appconfig.ParsePublicKey(cfg.SecretsPubkey, "console secrets_pubkey")
 }
 
 // secretsEnvelopeV2Env reads CONSOLE_SECRETS_ENVELOPE_V2 for direct-bucket
@@ -975,14 +996,14 @@ func runSecretsSet(args []string) {
 		// only symptom is a render failure in the hourly adopt log.
 		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
 		app2 := resolvedApp(sess, acct, *app, usage)
-		pub, sealAcct := secretsPubKeyAPI(sess, acct, app2, *environment)
+		pub, sealAcct, sealedTo := secretsPubKeyAPI(sess, acct, app2, *environment)
 		set := make(map[string]appconfig.Var, len(kv))
 		for k, v := range kv {
 			env, err := sealSecretAPI(pub, sealAcct, app2, []byte(v))
 			if err != nil {
 				log.Fatalf("seal %s: %v", k, err)
 			}
-			set[k] = appconfig.Var{Kind: "secret", Envelope: env}
+			set[k] = appconfig.Var{Kind: "secret", Envelope: env, SealedTo: sealedTo}
 		}
 		res, err := sess.configApply(context.Background(), acct, app2,
 			apiConfigApply{Environment: *environment, Set: set})
@@ -999,24 +1020,120 @@ func runSecretsSet(args []string) {
 	}
 	pub := secretsPubKey()
 	acct := acctOf()
+	store := openStore()
+	// Direct mode cannot ask a console which key the app needs, so it
+	// refuses wherever its key could be a fleet's (spec §5.3, I1) before
+	// anything is sealed.
+	if err := directSealRefusal(context.Background(), store, acct, pub); err != nil {
+		log.Fatal(strings.ReplaceAll(err.Error(), "<app>", *app))
+	}
 	// Direct-bucket mode has no console to ask, so the deployment's switch
 	// comes from the operator's environment under the console's own name.
-	appconfig.SetBoundSealing(secretsEnvelopeV2Env())
-	sealed := make(map[string]string, len(kv))
+	sealer := appconfig.NewSealer(pub, appconfig.Binding{Account: acct, App: *app}, secretsEnvelopeV2Env())
+	sealed := make(map[string]appconfig.Var, len(kv))
 	for k, v := range kv {
-		env, err := appconfig.Seal(pub, appconfig.Binding{Account: acct, App: *app}, []byte(v))
+		sv, err := sealer.Seal(appconfig.Binding{Account: acct, App: *app}, []byte(v))
 		if err != nil {
 			log.Fatalf("seal %s: %v", k, err)
 		}
-		sealed[k] = env
+		sealed[k] = sv
 	}
-	store := openStore()
 	if err := saveSecrets(context.Background(), store, acct, *app, *environment, sealed); err != nil {
 		log.Fatal(err)
 	}
 	fmt.Printf("%s %d secret(s) for %s (%s)\n", colorFor(os.Stdout).ok("set"), len(kv), *app, bundleLabel(*environment))
 	printRestartNotice(os.Stdout, *app, localRestartAnswer(context.Background(), store, *regPath, acctOf(), *app, *environment, mapKeys(kv)))
 }
+
+// directSealRefusal is direct-bucket `secrets set`'s check that sealing to
+// pub for acct is safe (spec §5.3, I1). Nothing in this mode can say which
+// fleet's key an app needs, so it refuses when acct owns a fleet at all, and
+// refuses when pub is any key any fleet in the bucket has ever registered
+// (the owner record's secrets_key_fps is append-only), whoever owns it. It
+// refuses too when it cannot list the bucket or read a record: a check that
+// did not run is not a pass. The refusal for an owning account carries the
+// literal "<app>", which the caller fills in.
+//
+// Those two look for a fleet key, and a fleet can register pub after they
+// read (branch review R1). So the check that decides is positive (Paul's
+// ruling, 2026-10-29): pub must be the deployment's own secrets key, as the
+// console publishes it at moves.ConsoleKey on every start, and fleet
+// registration refuses that key. With no such record there is no console to
+// name the key, so pub passes only while the bucket holds no fleet owner
+// record at all; a console never wrote one.
+func directSealRefusal(ctx context.Context, st release.Store, acct string, pub *ecdh.PublicKey) error {
+	deploymentFP, err := directDeploymentFP(ctx, st)
+	if err != nil {
+		return errors.New(directRefuseNoCheck)
+	}
+	keys, err := st.List(ctx, "accounts/")
+	if err != nil {
+		return errors.New(directRefuseNoCheck)
+	}
+	var records []string
+	for _, key := range keys {
+		p := strings.Split(key, "/")
+		if len(p) != 4 || p[0] != "accounts" || p[2] != "fleets" || p[1] == "" || !strings.HasSuffix(p[3], ".json") {
+			continue
+		}
+		if p[1] == acct {
+			return errors.New(directRefuseOwnsFleet)
+		}
+		records = append(records, key)
+	}
+	fp := appconfig.KeyFingerprint(pub)
+	for _, key := range records {
+		body, _, err := st.Get(ctx, key)
+		if err != nil {
+			return errors.New(directRefuseNoCheck)
+		}
+		var rec release.FleetOwner
+		if err := json.Unmarshal(body, &rec); err != nil {
+			return errors.New(directRefuseNoCheck)
+		}
+		if slices.Contains(rec.SecretsKeyFPs, fp) {
+			return errors.New(directRefuseFleetKey)
+		}
+	}
+	switch {
+	case deploymentFP != "":
+		if fp != deploymentFP {
+			return errors.New(directRefuseNotDeploymentKey)
+		}
+	case len(records) > 0:
+		return errors.New(directRefuseNoPublishedKey)
+	}
+	return nil
+}
+
+// directDeploymentFP reads the deployment key's fingerprint from the record
+// the console publishes at each start. An absent record, or one naming no
+// key, is "" with no error; a record that cannot be read or parsed is an
+// error.
+func directDeploymentFP(ctx context.Context, st release.Store) (string, error) {
+	body, _, err := st.Get(ctx, moves.ConsoleKey)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	var rec moves.ConsoleRecord
+	if err := json.Unmarshal(body, &rec); err != nil {
+		return "", err
+	}
+	return rec.SecretsKeyFP, nil
+}
+
+// Fleet secrets key copy rows FSK-C48 to FSK-C50, FSK-C71 and FSK-C72.
+const (
+	directRefuseOwnsFleet = "this account owns a fleet, and a direct write cannot tell which key <app> needs. unset CARLOS_DEPLOYMENT_BUCKET and CARLOS_DEPLOYMENT_DIR in your terminal and run carlos secrets set through a signed-in console"
+	directRefuseFleetKey  = "the CARLOS_SECRETS_PUBKEY in your terminal is a fleet's key, and a direct write must not seal to one. set it to the deployment's public key and run the command again"
+	directRefuseNoCheck   = "cannot check this bucket for fleet keys, so nothing was set. check your access to the bucket and run the command again"
+
+	directRefuseNotDeploymentKey = "the CARLOS_SECRETS_PUBKEY in your terminal is not this deployment's secrets key, so nothing was set. set it to the deployment's public key and run carlos secrets set again, or unset CARLOS_DEPLOYMENT_BUCKET and CARLOS_DEPLOYMENT_DIR and run carlos secrets set through a signed-in console"
+	directRefuseNoPublishedKey   = "this deployment has fleets, but its console has not published its secrets key yet, so nothing was set. run systemctl restart console.service, then run carlos secrets set again, or unset CARLOS_DEPLOYMENT_BUCKET and CARLOS_DEPLOYMENT_DIR and run carlos secrets set through a signed-in console"
+)
 
 func runSecretsUnset(args []string) {
 	fs := flag.NewFlagSet("secrets unset", flag.ExitOnError)
@@ -1137,6 +1254,48 @@ func runSecretsGenkey(args []string) {
 	fmt.Fprintln(os.Stderr, "note: config sync reaches unit-backed routes (carlos-app@) via the root adopt pass, "+
 		"and exec-backed instance routes via the agent's in-process loop (materialized to /data/<host>.config.env; "+
 		"the instance's own /data/<host>.env always wins conflicts)")
+}
+
+// hostEnvPath is where a box keeps its environment file, and so the default
+// file `carlos secrets fingerprint` reads.
+const hostEnvPath = "/etc/carlos/host.env"
+
+// secretsKeyFingerprint is the fingerprint of the public half of the
+// CARLOS_SECRETS_KEY set in the host.env-style file at path. The errors are
+// the user-facing sentences: none of them carries any of the file's content.
+func secretsKeyFingerprint(path string) (string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("cannot read %s. run this as a user who can read it, or name another file with --file <path>", path)
+	}
+	val, ok := envFileValue(raw, "CARLOS_SECRETS_KEY")
+	if !ok || val == "" {
+		return "", fmt.Errorf("%s has no CARLOS_SECRETS_KEY. add the fleet's private key there as CARLOS_SECRETS_KEY=<key> and run carlos secrets fingerprint again", path)
+	}
+	priv, err := appconfig.ParsePrivateKey(val, "CARLOS_SECRETS_KEY")
+	if err != nil {
+		return "", fmt.Errorf("the CARLOS_SECRETS_KEY in %s is not a valid secrets key. make a new pair with carlos secrets genkey", path)
+	}
+	return appconfig.KeyFingerprint(priv.PublicKey()), nil
+}
+
+// runSecretsFingerprint is `carlos secrets fingerprint`: local in both modes,
+// no console call. It prints the fingerprint of the key a box holds, never
+// the key, so an owner can check it against what the fleet has registered.
+func runSecretsFingerprint(args []string) {
+	fs := flag.NewFlagSet("secrets fingerprint", flag.ExitOnError)
+	file := fs.String("file", hostEnvPath, "the host.env-style file holding CARLOS_SECRETS_KEY")
+	fs.Usage = flagUsage(fs, "usage: carlos secrets fingerprint [--file <path>]")
+	fs.Parse(args)
+	if fs.NArg() != 0 {
+		log.Fatal("usage: carlos secrets fingerprint [--file <path>]")
+	}
+	fp, err := secretsKeyFingerprint(*file)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Fprintf(stdout, "the secrets key in %s has fingerprint %s\n", *file, fp)
+	fmt.Fprintln(stdout, "carlos fleets ls shows the first 12 characters after sha256:")
 }
 
 // runEnvAdopt is `carlos env adopt` (team-scoped credentials §5): an

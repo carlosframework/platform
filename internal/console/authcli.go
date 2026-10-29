@@ -949,6 +949,10 @@ func (s *Server) registerCLIRoutes() {
 	s.cliRoute("POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/rotate", svcrole.Set{}, s.handleAPIFleetRotateBox)
 	s.cliRoute("POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/detach", svcrole.Set{}, s.handleAPIFleetDetachBox)
 	s.cliRoute("POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/tags", svcrole.Set{}, s.handleAPIFleetTagBox)
+	// The fleet's secrets key (fleetsecretskey.go): whoever sets it decides
+	// who can read the fleet's future secrets, so the zero Set here too, and
+	// an owner check inside.
+	s.cliRoute("PUT /api/cli/fleets/{account}/{fleet}/secrets-key", svcrole.Set{}, s.handleAPIFleetSecretsKey)
 	// The service-credential API (apiservices.go, issue #220) — the
 	// principal that is not an address. Every door here takes the ZERO role
 	// set: a credential may never mint, rotate or revoke a credential,

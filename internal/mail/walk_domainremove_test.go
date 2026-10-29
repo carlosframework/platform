@@ -354,7 +354,7 @@ func TestRemoveDomainShrinksTheDepartingAppsPolicy(t *testing.T) {
 	if _, err := VerifyDomain(ctx, s, p, testDeployment(), "bag", extra, "eu-west-1", now); err != nil {
 		t.Fatalf("VerifyDomain: %v", err)
 	}
-	if _, err := Enable(ctx, s, p, pub, testDeployment(), "bag", "harbourmail", now); err != nil {
+	if _, err := Enable(ctx, s, p, mailTestSealer(pub, "bag", "harbourmail"), testDeployment(), "bag", "harbourmail", now); err != nil {
 		t.Fatalf("Enable: %v", err)
 	}
 	user := p.Users[UserName("bag", "harbourmail")]

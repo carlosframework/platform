@@ -235,12 +235,14 @@ func claimRawSetEnv(ctx context.Context, s release.Store, acct, app string, kv m
 }
 
 // SetSecret writes one or more secrets. sealed values must already be
-// Seal-produced envelopes — this function stores them opaquely and never
-// sees plaintext.
-func claimRawSetSecret(ctx context.Context, s release.Store, acct, app string, sealed map[string]string) error {
+// Seal-produced envelopes (Sealer.Seal's Vars, or a Var built around an
+// envelope sealed elsewhere) — this function stores them opaquely and never
+// sees plaintext. Kind is forced to "secret".
+func claimRawSetSecret(ctx context.Context, s release.Store, acct, app string, sealed map[string]Var) error {
 	sets := make(map[string]Var, len(sealed))
 	for k, v := range sealed {
-		sets[k] = Var{Kind: "secret", Envelope: v}
+		v.Kind = "secret"
+		sets[k] = v
 	}
 	_, err := apply(ctx, s, acct, app, DefaultBundle, sets, nil)
 	return err
@@ -342,7 +344,7 @@ func SetExecDeliveryAt(ctx context.Context, s release.Store, acct, app, envName,
 	})
 	return
 }
-func SetSecret(ctx context.Context, s release.Store, acct, app string, sealed map[string]string) (claimResult0 error) {
+func SetSecret(ctx context.Context, s release.Store, acct, app string, sealed map[string]Var) (claimResult0 error) {
 	claimResult0 = release.WithAppMutation(ctx, s, acct, app, "appconfig.SetSecret", func(claimContext context.Context) error {
 		claimResult0 = claimRawSetSecret(claimContext, s, acct, app, sealed)
 		return claimResult0

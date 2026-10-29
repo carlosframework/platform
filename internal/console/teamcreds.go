@@ -14,7 +14,6 @@ package console
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -43,6 +42,11 @@ func (s *Server) mintOwnedEnvironmentCredentials(ctx context.Context, acct *Acco
 // mintOwnedEnvironmentMail is the mail half: nothing when the app has no
 // provisioned mail (a later `carlos email enable` mints every owned
 // environment's then), and the walk when it has.
+//
+// The password is sealed to the app's own key (sealKeyFor); an app on a
+// keyless fleet gets no credential and the error says why. It takes no
+// lock: its callers hold the account lock (the config PUT for a team
+// write, the email enable door, the environment adopt and fork doors).
 func (s *Server) mintOwnedEnvironmentMail(ctx context.Context, acct *Account, app, env string) error {
 	if s.cfg.Releases == nil || s.cfg.MailProvisioner == nil {
 		return nil
@@ -54,14 +58,11 @@ func (s *Server) mintOwnedEnvironmentMail(ctx context.Context, acct *Account, ap
 	if rec == nil || rec.Provisioned == nil {
 		return nil
 	}
-	if s.cfg.SecretsPub == "" {
-		return errors.New("no secrets key (CARLOS_SECRETS_PUBKEY), so no credential can be delivered")
-	}
-	pub, err := appconfig.ParsePublicKey(s.cfg.SecretsPub, "CARLOS_SECRETS_PUBKEY")
+	sealer, err := s.sealKeyFor(ctx, acct.Sqid, app)
 	if err != nil {
-		return err
+		return fmt.Errorf("no key to seal the credential to, so none was delivered: %w", err)
 	}
-	_, err = mail.EnableEnvironment(ctx, s.claimMailStore(), s.cfg.MailProvisioner, pub, s.cfg.MailDeployment, acct.Sqid, app, env, time.Now())
+	_, err = mail.EnableEnvironment(ctx, s.claimMailStore(), s.cfg.MailProvisioner, sealer, s.cfg.MailDeployment, acct.Sqid, app, env, time.Now())
 	return err
 }
 

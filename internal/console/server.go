@@ -2027,13 +2027,16 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 // PublishMovesConsole writes control/moves-console.json: the moves
 // protocol this console speaks and the fingerprint of its
 // CARLOS_SECRETS_PUBKEY (empty when unset), so a box can check the console
-// it is moving for (moves Task 13). Only with the moves switch on (index
-// D13: off publishes nothing). Called once per start, by the console's
-// main, never by NewServer, so constructing a Server in a test writes
-// nothing. A later start replaces the record. Best-effort: a failure is
-// logged and returned, and the console serves regardless.
+// it is moving for (moves Task 13). With the moves switch on, or with a
+// secrets key: direct-mode `carlos secrets set` seals only to the key this
+// record names (fleet secrets key, branch review R1), so a console with a
+// key publishes it whatever the switch says (index D13 still holds for a
+// keyless console: off publishes nothing). Called once per start, by the
+// console's main, never by NewServer, so constructing a Server in a test
+// writes nothing. A later start replaces the record. Best-effort: a
+// failure is logged and returned, and the console serves regardless.
 func (s *Server) PublishMovesConsole(ctx context.Context) error {
-	if !s.cfg.MovesEnabled || s.cfg.Releases == nil {
+	if !s.publishesConsoleRecord() {
 		return nil
 	}
 	fp, _ := appconfig.PublicFingerprint(s.cfg.SecretsPub)
@@ -2046,6 +2049,12 @@ func (s *Server) PublishMovesConsole(ctx context.Context) error {
 		return err
 	}
 	return nil
+}
+
+// publishesConsoleRecord is whether PublishMovesConsole writes anything: a
+// bucket, and the moves switch or a secrets key.
+func (s *Server) publishesConsoleRecord() bool {
+	return s.cfg.Releases != nil && (s.cfg.MovesEnabled || s.cfg.SecretsPub != "")
 }
 
 // StartGeoipJobs runs the orphan sweep and D1 expiry at startup and then
@@ -4917,6 +4926,7 @@ const (
 	claimTemporaryReserved                // a tmp- name at a permanent door (temporary static sites spec ruling 7)
 	claimPolicyClearFailed                // an earlier app's policy at the name's key could not be cleared (#328, #329)
 	claimPolicyWriterRefused              // the create could not take the policy writer holding (another console holds it)
+	claimStaleSealed                      // adopting an existing app onto a fleet whose boxes cannot open its sealed values (fleet secrets key spec §5.5); placed carries the message
 )
 
 // Create door copy (collected for review in plan Task 15): the create-time
@@ -5051,6 +5061,12 @@ func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placem
 // for that outcome alone the second value is the refusal's message, not a
 // placement. A name with no policy object takes no holding at all.
 //
+// An owner adopting an existing app onto a placement (adoptingExistingApp
+// with a non-empty placement) is a move of its sealed values: the check
+// carlos apps place makes runs before createClaimAppRow, and a value the
+// target's boxes cannot open is claimStaleSealed, whose second value is
+// likewise the refusal's message (spec §5.5).
+//
 // A zero expiresAt is the permanent claim every existing door makes, and it
 // refuses a tmp- name: nothing permanent may be created in that namespace
 // (spec ruling 7). A non-zero one is /new-temporary's claim: it refuses any
@@ -5160,6 +5176,22 @@ func (s *Server) claimAppWith(ctx context.Context, acct *Account, name, addr, pl
 			continue
 		}
 		return claimTaken, "", nil
+	}
+	// Adopting an app whose objects already exist onto a placement is a move
+	// of its sealed values (spec §5.5): refused before the row is written,
+	// the same check carlos apps place makes. A create with no objects has
+	// nothing sealed to move. The door holds the account lock from here to
+	// the end of the create (handleAPICreateApp: planLock, or the lock it
+	// takes itself for a placement), so it is not taken again.
+	if adoptingExistingApp && placement != "" {
+		stale, err := s.staleForTarget(ctx, acct, name, placement)
+		if err != nil {
+			log.Printf("console: claim %s/%s: sealed values for %q: %v", acct.Sqid, name, placement, err)
+			return claimStoreFailed, "", nil
+		}
+		if len(stale) > 0 {
+			return claimStaleSealed, staleSealedRefusal(name, stale), nil
+		}
 	}
 	region, source := s.resolveNewAppRegion(ctx, rq, adoptingExistingApp)
 	if s.beforeClaimInsert != nil {

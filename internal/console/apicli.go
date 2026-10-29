@@ -494,7 +494,15 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 	// account role, and handing a CI credential the power to adopt release
 	// history is exactly the widening svcrole exists to prevent.
 	ownerClaim := p.Kind == PrincipalUser && acct.Role == RoleOwner
-	defer s.planLock(acct)()
+	unlock := s.planLock(acct)
+	if place != "" && s.cfg.PlanCatalog == nil {
+		// A placed create may adopt an app's existing objects onto a fleet
+		// (claimAppWith's sealed-values check, §5.5), and that read belongs
+		// under the account lock a place holds. With plans on planLock took
+		// it; with plans off nothing did, so take it here, once.
+		unlock = s.lockAccount(acct.Sqid)
+	}
+	defer unlock()
 	if err := s.checkCreateApp(r.Context(), acct, name); err != nil {
 		if isPlanCap(err) {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": "cap"})
@@ -533,6 +541,9 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 	case claimPolicyWriterRefused:
 		// placed is the lease refusal's message for this outcome.
 		jsonError(w, http.StatusServiceUnavailable, placed)
+	case claimStaleSealed:
+		// placed is the refusal's message for this outcome (FSK-C47).
+		jsonError(w, http.StatusConflict, placed)
 	case claimOK:
 		s.audit(acct, name, addr, "create", "created app "+name+" (cli)")
 		// Stamped in the SAME call that claims the name, after the claim has

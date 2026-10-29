@@ -97,7 +97,12 @@ func relayNoBucket(w http.ResponseWriter) {
 // re-running the runbook, not this console failing, so they are matched by
 // their own stable wording rather than left to read as a 502.
 func relayDoorError(w http.ResponseWriter, verb string, err error) {
+	var keyless errRelayKeylessFleet
 	switch {
+	case errors.As(err, &keyless):
+		// The app's fleet has no secrets key (FSK-C46): the owner's to fix,
+		// and nothing was written.
+		jsonError(w, http.StatusConflict, keyless.Error())
 	case errors.Is(err, errRelayNoRegions), errors.Is(err, errRelayNoSealKey),
 		errors.Is(err, errRelayNotHeld), errors.Is(err, errRelayNoBucket):
 		jsonError(w, http.StatusServiceUnavailable, err.Error())

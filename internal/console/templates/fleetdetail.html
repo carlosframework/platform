@@ -71,6 +71,13 @@
 not evict a channel it already holds; a compromised box needs Detach instead.</p>
 {{else}}<p class="small">No boxes registered to this fleet yet — add one with <code>carlos fleets add-box</code>.</p>{{end}}
 
+<h2>Secrets key</h2>
+{{if .FleetDetail.SecretsKeyFP}}
+<p class="small">Secrets for apps on this fleet are sealed to <code>{{.FleetDetail.SecretsKeyFP}}</code>. Every box needs the matching private key as CARLOS_SECRETS_KEY in its host.env.</p>
+{{else}}
+<p class="small">No secrets key yet. Apps on this fleet cannot hold secrets until you run carlos fleets secrets-key {{.FleetDetail.Name}} &lt;pubkey&gt; from a terminal signed in to this console.</p>
+{{end}}
+
 <h2>Placed apps</h2>
 {{if .FleetApps}}
 <div class="tablewrap">

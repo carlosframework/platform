@@ -22,7 +22,6 @@ package console
 
 import (
 	"context"
-	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -327,10 +326,13 @@ func (s *Server) handleAPIScanGrant(w http.ResponseWriter, r *http.Request) {
 		scanNoEngine(w)
 		return
 	}
-	var pub *ecdh.PublicKey
+	var sealer appconfig.Sealer
 	if s.cfg.CallbackSigner != nil {
+		// The account lock from the key choice through the delivery (fleet
+		// secrets key spec §5.2.1), before any app lock.
+		defer s.lockAccount(acct.Sqid)()
 		var ok bool
-		pub, ok = s.storeSealKey(w)
+		sealer, ok = s.storeSealKey(w, r.Context(), acct, app)
 		if !ok {
 			return
 		}
@@ -419,11 +421,11 @@ func (s *Server) handleAPIScanGrant(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.cfg.CallbackSigner != nil {
 		err = s.appMutation(ctx, acct, app, "scan-regrant", func(ctx context.Context) error {
-			if err := s.regrantForScanning(ctx, pub, acct, app, addr); err != nil {
+			if err := s.regrantForScanning(ctx, sealer, acct, app, addr); err != nil {
 				return err
 			}
 			var syncErr error
-			_, rec, syncErr = s.convergeCallbackKey(ctx, pub, acct, app)
+			_, rec, syncErr = s.convergeCallbackKey(ctx, acct, app)
 			return syncErr
 		})
 		if err != nil {
@@ -458,7 +460,11 @@ func (s *Server) handleAPIScanRevoke(w http.ResponseWriter, r *http.Request) {
 	if !s.storeWalkGates(w, p) {
 		return
 	}
-	pub, ok := s.storeSealKey(w)
+	// The account lock from the key choice through the delivery (fleet
+	// secrets key spec §5.2.1), before any app lock. The key is needed only
+	// if the regrant below would mint (scanRegrantSealer).
+	defer s.lockAccount(acct.Sqid)()
+	sealer, ok := s.scanRegrantSealer(w, r.Context(), acct, app)
 	if !ok {
 		return
 	}
@@ -502,7 +508,7 @@ func (s *Server) handleAPIScanRevoke(w http.ResponseWriter, r *http.Request) {
 	// this the record would say enforcement is off while the live policy still
 	// denied reads — the exact drift the whole enforcement design exists to
 	// avoid.
-	if err := s.regrantForScanning(ctx, pub, acct, app, addr); err != nil {
+	if err := s.regrantForScanning(ctx, sealer, acct, app, addr); err != nil {
 		log.Printf("console: api scan revoke %s/%s: regrant: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway,
 			"the record was cleared but the store policy was not rewritten — re-run `carlos store grant` to converge it")
@@ -549,7 +555,11 @@ func (s *Server) handleAPIScanEnforce(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, "say which: `carlos store scan enforce on` or `... off`")
 		return
 	}
-	pub, ok := s.storeSealKey(w)
+	// The account lock from the key choice through the delivery (fleet
+	// secrets key spec §5.2.1), before any app lock. The key is needed only
+	// if the regrant below would mint (scanRegrantSealer).
+	defer s.lockAccount(acct.Sqid)()
+	sealer, ok := s.scanRegrantSealer(w, r.Context(), acct, app)
 	if !ok {
 		return
 	}
@@ -603,7 +613,7 @@ func (s *Server) handleAPIScanEnforce(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.regrantForScanning(ctx, pub, acct, app, addr); err != nil {
+	if err := s.regrantForScanning(ctx, sealer, acct, app, addr); err != nil {
 		log.Printf("console: api scan enforce %s/%s: regrant: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway,
 			"the record was updated but the store policy was not rewritten — re-run `carlos store grant` to converge it")
@@ -622,13 +632,45 @@ var (
 	errEnforceOnEncrypted   = errors.New("console: enforcement on a client-encrypted store")
 )
 
+// scanRegrantSealer is the sealer for a scan door whose only store write is
+// regrantForScanning (revoke and enforce): the app's own key when one can be
+// chosen (storeSealKey). When the app has none (a keyless fleet, or a
+// platform app on a console without a usable deployment key), a regrant of
+// a healthy store, or of no provisioned store, mints and seals nothing
+// (objstore.GrantHealthy), so the door goes on with the zero Sealer, which
+// refuses every binding and seals nothing. Only a regrant that would mint is
+// refused, with storeSealKey's answer, before the door writes anything. So
+// an operator can always take scanning, or its Deny, off a healthy store,
+// whatever the app's key (ledger ruling, plan Task 6b). Any other failure
+// to choose the key is refused as storeSealKey refuses it. It takes no lock;
+// the door holds the account lock.
+func (s *Server) scanRegrantSealer(w http.ResponseWriter, ctx context.Context, acct *Account, app string) (appconfig.Sealer, bool) {
+	_, err := s.sealKeyFor(ctx, acct.Sqid, app)
+	var keyless errFleetNoSecretsKey
+	if errors.As(err, &keyless) || errors.Is(err, errNoDeploymentKey) || errors.Is(err, errDeploymentKeyUnreadable) {
+		rec, _, rerr := objstore.Get(ctx, s.cfg.Releases, acct.Sqid, app)
+		nothing := rerr == nil && (rec == nil || rec.Provisioned == nil)
+		healthy := false
+		if rerr == nil && !nothing {
+			healthy, rerr = objstore.GrantHealthy(ctx, s.cfg.Releases, s.cfg.StoreDeployment, rec, acct.Sqid, app, "")
+		}
+		if rerr != nil {
+			log.Printf("console: api scan %s/%s: reading the store to see whether a regrant mints: %v", acct.Sqid, app, rerr)
+		}
+		if nothing || healthy {
+			return appconfig.Sealer{}, true
+		}
+	}
+	return s.storeSealKey(w, ctx, acct, app)
+}
+
 // regrantForScanning re-runs the store walk so the app's inline policy catches
 // up with the record. Grant is the only writer of that policy, and it is
 // idempotent on a healthy store: everything but the policy short-circuits.
 //
 // A store that was never granted has no policy to converge, so this is a
 // no-op for it rather than an error.
-func (s *Server) regrantForScanning(ctx context.Context, pub *ecdh.PublicKey, acct *Account, app, addr string) error {
+func (s *Server) regrantForScanning(ctx context.Context, sealer appconfig.Sealer, acct *Account, app, addr string) error {
 	rec, _, err := objstore.Get(ctx, s.cfg.Releases, acct.Sqid, app)
 	if err != nil {
 		return err
@@ -649,13 +691,13 @@ func (s *Server) regrantForScanning(ctx context.Context, pub *ecdh.PublicKey, ac
 	}
 	_, err = claimAppCall(s, ctx, acct, app, "scan-regrant", func(ctx context.Context) (*objstore.Record, error) {
 		return objstore.Grant(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, s.cfg.StoreDeployment,
-			pub, acct.Sqid, app, addr, source, "", time.Now())
+			sealer, acct.Sqid, app, addr, source, "", time.Now())
 	})
 	return err
 }
 
-func (s *Server) deliverCallbackSecret(ctx context.Context, pub *ecdh.PublicKey, acct, app string, rec *objstore.Record, gen int) error {
-	_, err := s.deliverCallbackRevision(ctx, pub, acct, app, rec, gen)
+func (s *Server) deliverCallbackSecret(ctx context.Context, sealer appconfig.Sealer, acct, app string, rec *objstore.Record, gen int) error {
+	_, err := s.deliverCallbackRevision(ctx, sealer, acct, app, rec, gen)
 	return err
 }
 
@@ -689,8 +731,12 @@ func (s *Server) handleAPIScanCallbackRotate(w http.ResponseWriter, r *http.Requ
 	if !s.storeWalkGates(w, p) {
 		return
 	}
-	pub, ok := s.storeSealKey(w)
-	if !ok {
+	// The account lock from the key choice through the delivery (fleet
+	// secrets key spec §5.2.1), before any app lock. The gate refuses an
+	// app with no key to seal to before anything is written; the delivery
+	// (convergeCallbackKey) chooses the same key again, under this lock.
+	defer s.lockAccount(acct.Sqid)()
+	if _, ok := s.storeSealKey(w, r.Context(), acct, app); !ok {
 		return
 	}
 	if s.cfg.CallbackSigner == nil {
@@ -739,7 +785,7 @@ func (s *Server) handleAPIScanCallbackRotate(w http.ResponseWriter, r *http.Requ
 		if err != nil {
 			return err
 		}
-		_, rec, err = s.convergeCallbackKey(ctx, pub, acct, app)
+		_, rec, err = s.convergeCallbackKey(ctx, acct, app)
 		return err
 	})
 	switch {

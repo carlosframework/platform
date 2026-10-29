@@ -20,7 +20,6 @@ package console
 
 import (
 	"context"
-	"crypto/ecdh"
 	"errors"
 	"fmt"
 	"log"
@@ -207,7 +206,16 @@ var errSeedStoreTaken = errors.New("console: the environment's store is not this
 // rolled back under the lock: deleted if this call created the record,
 // else restored to its previous bytes.
 func (s *Server) instanceStoreProvisionFor(ctx context.Context, w http.ResponseWriter, acct *Account, app, env, actor, seedID string) (*objstore.Record, bool, error) {
-	pub, ok := s.instanceStorePreflight(ctx, w, acct, app)
+	// The seal key is chosen here and used by the grant below without the
+	// account lock being taken in between by this function: the lock is not
+	// reentrant, and every caller is an entry point that decides it. The
+	// plain, seeded and imported creates hold it through planLock only when
+	// plans are on; with plans off this seal runs unlocked, an accepted I2
+	// gap (fleet secrets key spec §2.1): a key replacement landing between
+	// the choice and the grant leaves a value the boxes refuse and
+	// `instances list` shows, never one sealed to a key outside the
+	// account. The detached seed copy (runFrom) holds it itself.
+	sealer, ok := s.instanceStorePreflight(ctx, w, acct, app)
 	if !ok {
 		return nil, false, nil
 	}
@@ -312,7 +320,7 @@ func (s *Server) instanceStoreProvisionFor(ctx context.Context, w http.ResponseW
 		}
 	}
 	out, err := objstore.GrantInFor(walkCtx, effectStore, effectProvisioner, s.cfg.StoreDeployment,
-		pub, acct.Sqid, app, env, e.Decision.By, objstore.GrantSourceAccountApproval, "", seedID, time.Now())
+		sealer, acct.Sqid, app, env, e.Decision.By, objstore.GrantSourceAccountApproval, "", seedID, time.Now())
 	if err != nil && seedID != "" && redeclare {
 		// A seed's declaration must not outlive a grant that wrote nothing:
 		// another path could grant that record later and keep the mark, and
@@ -368,9 +376,9 @@ func (s *Server) instanceStoreProvisionFor(ctx context.Context, w http.ResponseW
 // sealing key. It answers w itself on a refusal. instanceStoreProvisionFor
 // runs it first; a seed door runs it before reserving its record, so these
 // refusals never leave an aborted record behind.
-func (s *Server) instanceStorePreflight(ctx context.Context, w http.ResponseWriter, acct *Account, app string) (*ecdh.PublicKey, bool) {
+func (s *Server) instanceStorePreflight(ctx context.Context, w http.ResponseWriter, acct *Account, app string) (appconfig.Sealer, bool) {
 	if s.refuseTemporary(w, acct, app, "give it object storage") {
-		return nil, false
+		return appconfig.Sealer{}, false
 	}
 	if s.cfg.StoreProvisioner == nil {
 		// The manifest carries a policy this deployment cannot honour. The
@@ -379,14 +387,14 @@ func (s *Server) instanceStorePreflight(ctx context.Context, w http.ResponseWrit
 		// fact, named as one.
 		jsonError(w, http.StatusServiceUnavailable,
 			"object storage is not configured for this deployment (CARLOS_STORE_BACKEND), and "+app+" gives every instance its own storage — no instance can be created until one is wired or the policy is turned off (carlos instances enable --private-storage=false)")
-		return nil, false
+		return appconfig.Sealer{}, false
 	}
 	preCtx, preCancel := context.WithTimeout(ctx, storeTimeout)
 	defer preCancel()
 	if _, ok := s.storeProvisionApproval(preCtx, w, acct); !ok {
-		return nil, false
+		return appconfig.Sealer{}, false
 	}
-	return s.storeSealKey(w)
+	return s.storeSealKey(w, preCtx, acct, app)
 }
 
 // seedOwnsStore reports whether a seeded create may use rec (spec §4

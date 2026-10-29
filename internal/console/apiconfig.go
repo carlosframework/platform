@@ -257,22 +257,55 @@ func (s *Server) handleAPIConfigGet(w http.ResponseWriter, r *http.Request) {
 	if m.ExecDelivery != "" {
 		out["exec_delivery"] = m.ExecDelivery
 	}
-	// Public material by design — it only encrypts. Serving it is what makes
-	// `carlos auth login` sufficient for `carlos secrets set`; omitted when
-	// this deployment configured none, so the CLI can tell "no key here"
-	// from "empty key" and fall back to its own env var.
-	if s.cfg.SecretsPub != "" {
-		out["secrets_pubkey"] = s.cfg.SecretsPub
-	}
-	// The account a secret for this app is bound to (appconfig.Binding), as
-	// the sqid this console resolved the request to — the CLI may only know
-	// the account by name. Present ONLY while this deployment writes bound
-	// (v2) envelopes (CONSOLE_SECRETS_ENVELOPE_V2): its presence is how the
-	// CLI learns to seal v2, and absent — this console with the switch off,
-	// or an older console — it seals v1, which every box can open
-	// (discussion #220).
-	if appconfig.BoundSealing() {
-		out["secrets_account"] = acct.Sqid
+	// The key a client seals this app's secrets with, from sealKeyFor (fleet
+	// secrets key spec §5.2): the fleet's own key for an app placed on a
+	// fleet, the deployment's for one placed nowhere. Public material by
+	// design, it only encrypts; serving it is what makes `carlos auth login`
+	// sufficient for `carlos secrets set`. Omitted when there is none, so the
+	// CLI can tell "no key here" from "empty key".
+	//
+	// secrets_account is the account a secret for this app is bound to
+	// (appconfig.Binding), as the sqid this console resolved the request to;
+	// the CLI may only know the account by name. Its presence is how the CLI
+	// learns to seal v2. For a fleet app it is always present, because a
+	// fleet's envelopes are always v2. For a platform app it follows the
+	// deployment switch (CONSOLE_SECRETS_ENVELOPE_V2): absent, the CLI seals
+	// v1, which every box can open (discussion #220).
+	//
+	// On a keyless fleet both are omitted and secrets_keyless_fleet names the
+	// caller's own fleet, so the CLI can name the fix (B8). Not a refusal:
+	// the same GET serves `env list` and `secrets list`, and the PUT refuses
+	// the seal itself.
+	sealer, err := s.sealKeyFor(ctx, acct.Sqid, app)
+	var keyless errFleetNoSecretsKey
+	var unknown errUnknownApp
+	switch {
+	case errors.As(err, &unknown):
+		// The gate saw the app a moment ago; it went since. The gate's own
+		// answer.
+		http.NotFound(w, r)
+		return
+	case err == nil:
+		out["secrets_pubkey"] = sealer.PublicKeyB64()
+		if sealer.Bound() {
+			out["secrets_account"] = acct.Sqid
+		}
+	case errors.As(err, &keyless):
+		out["secrets_keyless_fleet"] = keyless.Fleet
+	case errors.Is(err, errNoDeploymentKey), errors.Is(err, errDeploymentKeyUnreadable):
+		// A platform app on a console without a usable key: the terminal's
+		// own CARLOS_SECRETS_PUBKEY is the only key, as before, and the
+		// account still follows the switch.
+		if errors.Is(err, errDeploymentKeyUnreadable) {
+			log.Printf("console: api config get %s/%s: %v", acct.Sqid, app, err)
+		}
+		if appconfig.BoundSealing() {
+			out["secrets_account"] = acct.Sqid
+		}
+	default:
+		log.Printf("console: api config get %s/%s: seal key: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not read the config — try again")
+		return
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -317,6 +350,9 @@ func (s *Server) handleAPIConfigPut(w http.ResponseWriter, r *http.Request) {
 			Kind     string `json:"kind"`
 			Value    string `json:"value"`
 			Envelope string `json:"envelope"`
+			// SealedTo is the fingerprint of the key the client sealed
+			// with; absent from an older CLI (fleet secrets key §5.3).
+			SealedTo string `json:"sealed_to"`
 		} `json:"set"`
 		Unset []string `json:"unset"`
 		// A POINTER, so an absent field ("leave it alone") is
@@ -404,7 +440,9 @@ func (s *Server) handleAPIConfigPut(w http.ResponseWriter, r *http.Request) {
 					fmt.Sprintf(`var %s is kind "secret" but carries a plaintext value — seal it client-side and send only the envelope`, k))
 				return
 			}
-			sets[k] = appconfig.Var{Kind: "secret", Envelope: v.Envelope}
+			// SealedTo is checked against the app's key below, under the
+			// account lock, before anything is written.
+			sets[k] = appconfig.Var{Kind: "secret", Envelope: v.Envelope, SealedTo: v.SealedTo}
 		default:
 			jsonError(w, http.StatusBadRequest,
 				fmt.Sprintf(`var %s: invalid kind %q — want "env" or "secret"`, k, v.Kind))
@@ -463,6 +501,33 @@ func (s *Server) handleAPIConfigPut(w http.ResponseWriter, r *http.Request) {
 	bundle := configBundleName(envName)
 	removed := 0
 	audit := ""
+	// A request carrying a sealed value holds the account lock from the
+	// key check through the write (fleet secrets key spec §5.2.1), so a key
+	// replacement cannot land between them: the key door takes the same
+	// lock and then sees this value. Taken here, at the door, before any
+	// app lock (teamApplyEnvironment's comes after: account, then app).
+	// Nothing below takes the account lock again: planLock is only on the
+	// create doors. A team write into an environment holds it too, sealed
+	// value or not: one that brings the environment into being mints its
+	// platform credentials (mintOwnedEnvironment) under it, sealed to the
+	// key chosen there (Task 6). Any other plain env write takes no lock.
+	unlockAcct := func() {}
+	if configSetsSecret(sets) || (team && envName != "") {
+		unlock := s.lockAccount(acct.Sqid)
+		held := true
+		unlockAcct = func() {
+			if held {
+				held = false
+				unlock()
+			}
+		}
+		defer unlockAcct()
+	}
+	if configSetsSecret(sets) {
+		if !s.configCheckSealedTo(w, r, ctx, acct, app, keys, sets) {
+			return
+		}
+	}
 	if team {
 		managed, err := s.platformManagedKeys(ctx, acct.Sqid, app, envName)
 		if err != nil {
@@ -481,6 +546,9 @@ func (s *Server) handleAPIConfigPut(w http.ResponseWriter, r *http.Request) {
 	// unset-only refusal (applyAt), and asking to set a flag is not asking
 	// to remove anything.
 	if len(sets) > 0 || len(req.Unset) > 0 {
+		if configPutBeforeApply != nil {
+			configPutBeforeApply()
+		}
 		var err error
 		switch {
 		case envName == "":
@@ -498,6 +566,7 @@ func (s *Server) handleAPIConfigPut(w http.ResponseWriter, r *http.Request) {
 			s.configStoreError(w, fmt.Sprintf("api config apply %s/%s (%s)", acct.Sqid, app, bundle), err)
 			return
 		}
+		unlockAcct()
 		// Counts and the bundle, never keys and never values — an audit trail
 		// that recorded a secret's envelope would be a copy of the secret
 		// store in a database with different reach. The unset count is what
@@ -544,6 +613,85 @@ func (s *Server) handleAPIConfigPut(w http.ResponseWriter, r *http.Request) {
 		out["restart"] = s.configRestartNotice(ctx, acct.Sqid, app, envName, writtenKeys(sets, req.Unset))
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// configPutBeforeApply runs inside the PUT's account lock, after its key
+// check and before its write. Test-only (TestConfigPutRacesReplacement);
+// nil in production.
+var configPutBeforeApply func()
+
+// configSetsSecret reports whether a PUT's sets carry a sealed value.
+func configSetsSecret(sets map[string]appconfig.Var) bool {
+	for _, v := range sets {
+		if v.Kind == "secret" {
+			return true
+		}
+	}
+	return false
+}
+
+// configCheckSealedTo checks each sealed var of a PUT against the key the
+// app's boxes hold (fleet secrets key spec §5.3), answering the refusal
+// itself and reporting whether the PUT may go on. keys is the sorted var
+// names, so a request with several defects always refuses on the same one.
+// The caller holds the account lock.
+//
+// For an app on a fleet, each value must say it is sealed to the fleet's key
+// (an older CLI says nothing and is told to upgrade) and be v2. For an app
+// placed nowhere, an absent sealed_to is today's behaviour and accepted; a
+// present one must be the deployment key. A console without a usable
+// deployment key has nothing to compare, and accepts as it always has.
+//
+// It reads chooseSealKey, not sealKeyFor: the PUT never seals, and it needs
+// the fleet's name for its refusals. sealKeyFor is chooseSealKey plus the
+// sealer, so the key checked here is the key the GET served.
+func (s *Server) configCheckSealedTo(w http.ResponseWriter, r *http.Request, ctx context.Context, acct *Account, app string, keys []string, sets map[string]appconfig.Var) bool {
+	c, err := s.chooseSealKey(ctx, acct.Sqid, app)
+	var keyless errFleetNoSecretsKey
+	var unknown errUnknownApp
+	switch {
+	case err == nil:
+	case errors.As(err, &keyless):
+		jsonError(w, http.StatusConflict, keyless.Error())
+		return false
+	case errors.Is(err, errNoDeploymentKey), errors.Is(err, errDeploymentKeyUnreadable):
+		return true
+	case errors.As(err, &unknown):
+		// The gate saw the app a moment ago; it went since. The gate's own
+		// answer.
+		http.NotFound(w, r)
+		return false
+	default:
+		log.Printf("console: api config apply %s/%s: seal key: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not read the config — try again")
+		return false
+	}
+	fp := appconfig.KeyFingerprint(c.pub)
+	for _, k := range keys {
+		v, ok := sets[k]
+		if !ok || v.Kind != "secret" {
+			continue
+		}
+		if c.fleet == "" {
+			if v.SealedTo != "" && v.SealedTo != fp {
+				jsonError(w, http.StatusBadRequest, fmt.Sprintf("%s was sealed to a key that this app's boxes do not hold. unset CARLOS_SECRETS_PUBKEY in your terminal and set %s again", k, k))
+				return false
+			}
+			continue
+		}
+		switch {
+		case v.SealedTo == "":
+			jsonError(w, http.StatusBadRequest, fmt.Sprintf("%s cannot be checked, because the carlos CLI that sealed it did not say which key it used, and %s is placed on %s. upgrade the carlos CLI and set %s again", k, app, c.fleet, k))
+			return false
+		case v.SealedTo != fp:
+			jsonError(w, http.StatusBadRequest, fmt.Sprintf("%s was sealed to a key that %s's boxes do not hold. unset CARLOS_SECRETS_PUBKEY in your terminal and set %s again", k, c.fleet, k))
+			return false
+		case !appconfig.EnvelopeBound(v.Envelope):
+			jsonError(w, http.StatusBadRequest, fmt.Sprintf("%s was sealed in an older format that %s's boxes do not accept. upgrade the carlos CLI and set %s again", k, c.fleet, k))
+			return false
+		}
+	}
+	return true
 }
 
 // apiConfigRestart is the config door's answer to "did that reach

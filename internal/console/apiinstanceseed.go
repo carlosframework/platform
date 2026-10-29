@@ -441,9 +441,26 @@ func (s *Server) runFrom(j *fromCopy) {
 
 	if c.m.PrivateStorage {
 		// Its refusals are written to a held answer nobody reads but this:
-		// the sentence becomes the seed's reason.
+		// the sentence becomes the seed's reason. A seal key sealKeyFor
+		// cannot give (a keyless fleet, no deployment key) is one of them,
+		// refused before the backend is touched, its sentence the store
+		// door's.
 		held := &heldResponse{header: http.Header{}}
-		storeRec, ok, err := s.instanceStoreProvisionFor(ctx, held, acct, app, c.rec.Environment, c.principal, j.id)
+		// The account lock from the seal key's choice through the grant
+		// (fleet secrets key spec §5.2.1). This goroutine is an entry point:
+		// the door that started it, which may hold the lock through
+		// planLock, answered before it ran and holds nothing it waits on.
+		// Released by a defer, so a panic in the provisioning, which the
+		// recover above turns into an abort, does not keep it.
+		var (
+			storeRec *objstore.Record
+			ok       bool
+			err      error
+		)
+		func() {
+			defer s.lockAccount(acct.Sqid)()
+			storeRec, ok, err = s.instanceStoreProvisionFor(ctx, held, acct, app, c.rec.Environment, c.principal, j.id)
+		}()
 		if !ok {
 			reason := held.message(failed)
 			switch {

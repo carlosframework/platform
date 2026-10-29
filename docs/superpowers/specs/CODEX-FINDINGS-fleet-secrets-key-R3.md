@@ -1,0 +1,26 @@
+- R1/A1 (P1): **Resolved by the §2.1 cut** — deployment-key fallback is an accepted I2 miss.
+- R1/A2 (P1): **Resolved** — `sealKeyFor` resolves the canonical account and requires an app row.
+- R1/A3 (P1): **Resolved** — an atomic unique index prevents simultaneous registration of the same fingerprint on different fleets.
+- R1/A4 (P1): **Resolved by the §2.1 cut** — serialization serves best-effort I2.
+- R1/A5 (P2): **Resolved** — the route includes `{account}` and explicitly requires owner authority.
+- R1/A6 (P2): **Resolved** — rollout includes the updated CLI, key installation and agent restart.
+- R2/#1 (P1): **Resolved by the §2.1 cut** — missing owner records can permit the accepted deployment-key fallback.
+- R2/#2 (P1): **Resolved** — `env fork` holds the account lock from source read through destination commit; remaining copy races are accepted under §2.1.
+- R2/#3 (P2): **Resolved** — the remedy includes fingerprint comparison, correcting the installed key and restarting the agent.
+
+1. **P1 — §5.3: direct mode can seal to another account’s fleet key.**  
+   **Invariant: I1 — recipient keys belong to the target account or the platform.** The assertion that a direct-mode miss seals to the deployment key is unsupported: `secretsPubKey()` accepts any parseable `CARLOS_SECRETS_PUBKEY`. An operator with account B’s fleet public key left in the environment can write account A’s secret directly when A has no fleet owner records. The write succeeds, and B’s private key opens the envelope using A’s binding. This crosses the account boundary; it is not the accepted I2 deployment-key fallback.  
+   **Evidence:** [design:311](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/design-fleet-secrets-key/docs/superpowers/specs/2026-10-29-fleet-secrets-key-design.md:311), [appconfig_cli.go:827](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/design-fleet-secrets-key/appconfig_cli.go:827), [appconfig_cli.go:988](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/design-fleet-secrets-key/appconfig_cli.go:988), [crypto.go:245](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/design-fleet-secrets-key/internal/appconfig/crypto.go:245).  
+   **Fix:** require authoritative evidence that the selected key is the deployment key or belongs to A; refuse direct sealing when that evidence is unavailable. Add a witness with B’s key in the environment and A as the write target.
+
+2. **P2 — §5.2: the guard test does not enforce the claimed sealing boundary.**  
+   **Invariant: I1 — every seal uses authorized key selection.** The specified test detects reads of `cfg.SecretsPub` outside one exempt file. A new seal site using a fleet key or a public-key argument reads no such field and passes. A bypass added inside the exempt file also passes. Existing sealing already occurs through public-key arguments and outside `internal/console`.  
+   **Evidence:** [design:239](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/design-fleet-secrets-key/docs/superpowers/specs/2026-10-29-fleet-secrets-key-design.md:239), [design:251](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/design-fleet-secrets-key/docs/superpowers/specs/2026-10-29-fleet-secrets-key-design.md:251), [scankeysync.go:37](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/design-fleet-secrets-key/internal/console/scankeysync.go:37).  
+   **Fix:** specify a guard over sealing calls and sealer construction, with function-level exceptions and coverage of delegated package sealers. Require negative fixtures for an arbitrary fleet-key argument, a new seal site in the helper’s file, and a sealer used for another account.
+
+3. **P2 — §5.7: the proposed join cannot show every accepted I2 miss.**  
+   **Invariant: I2 recovery — a missed mismatch produces visible diagnostic guidance.** Platform-box joins are optional, although accepted copy/import paths can leave fleet-key envelopes on platform instances. Fleet reports also contain at most 100 refusal entries: with more refusals, joining only the listed hosts leaves some refused instances without a REASON. The total count exposes truncation, but the design specifies no handling for it.  
+   **Evidence:** [design:86](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/design-fleet-secrets-key/docs/superpowers/specs/2026-10-29-fleet-secrets-key-design.md:86), [design:375](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/design-fleet-secrets-key/docs/superpowers/specs/2026-10-29-fleet-secrets-key-design.md:375), [configguard.go:50](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/design-fleet-secrets-key/internal/host/configguard.go:50), [configguard.go:335](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/design-fleet-secrets-key/internal/host/configguard.go:335).  
+   **Fix:** require platform joins and explicit handling of truncated reports. A missing entry in an incomplete report must produce an incomplete-diagnostics REASON with recovery guidance, rather than imply success. Include platform mismatch and more-than-100-refusal witnesses.
+
+NOT READY

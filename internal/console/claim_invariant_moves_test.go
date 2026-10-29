@@ -11,7 +11,8 @@ package console
 //     a refused fixture, not a probe: only an exact status and message from
 //     claimUnsupported may stand for a route that does not work yet.
 //   - one worker, PublishMovesConsole (control/moves-console.json), registered
-//     in every console and a no-op with the switch off. Its probe is in
+//     in every console and a no-op with the switch off unless the console has
+//     a secrets key (fleet secrets key, branch review R1). Its probe is in
 //     claim_invariant_probes_worker_test.go, with the switch turned on.
 
 import (
@@ -21,6 +22,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/moves"
 )
 
@@ -115,10 +117,35 @@ func TestClaimMovesEntriesAreCovered(t *testing.T) {
 	}
 }
 
-// With the switch off the worker publishes nothing: the entry is registered in
-// every console, and only the switch makes it write.
-func TestClaimPublishMovesConsoleIsInertWithTheSwitchOff(t *testing.T) {
+// TestConsolePublishesTheDeploymentKeyOnStart (fleet secrets key, branch
+// review R1): with the moves switch off, a console with a secrets key still
+// publishes the record at each start, naming the deployment key's
+// fingerprint. It is what direct-mode `carlos secrets set` seals against.
+func TestConsolePublishesTheDeploymentKeyOnStart(t *testing.T) {
 	cx := newClaimCase(t)
+	if cx.srv.cfg.MovesEnabled {
+		t.Fatal("the base console has the moves switch on")
+	}
+	want, err := appconfig.PublicFingerprint(cx.srv.cfg.SecretsPub)
+	if err != nil || want == "" {
+		t.Fatalf("the base console has no secrets key: %q %v", want, err)
+	}
+	claimWorkerReply("PublishMovesConsole")(t, cx)
+	cx.quiesce()
+	var rec moves.ConsoleRecord
+	if !cx.bucketJSON(moves.ConsoleKey, &rec) {
+		t.Fatalf("no %s published with the moves switch off and a secrets key", moves.ConsoleKey)
+	}
+	if rec.SecretsKeyFP != want || rec.V != 1 || rec.At.IsZero() {
+		t.Fatalf("record = %+v, want the deployment key's %s", rec, want)
+	}
+}
+
+// With the switch off and no secrets key the worker publishes nothing: the
+// entry is registered in every console, and only the switch or a key makes it
+// write.
+func TestClaimPublishMovesConsoleIsInertWithTheSwitchOff(t *testing.T) {
+	cx := newClaimCaseWith(t, func(c *Config) { c.SecretsPub = "" })
 	if cx.srv.cfg.MovesEnabled {
 		t.Fatal("the base console has the moves switch on")
 	}
@@ -126,10 +153,10 @@ func TestClaimPublishMovesConsoleIsInertWithTheSwitchOff(t *testing.T) {
 	claimWorkerReply("PublishMovesConsole")(t, cx)
 	cx.quiesce()
 	if cx.bucketHas(moves.ConsoleKey) {
-		t.Fatalf("%s published with the moves switch off", moves.ConsoleKey)
+		t.Fatalf("%s published with the moves switch off and no secrets key", moves.ConsoleKey)
 	}
 	if events := cx.rec.since(m); len(events) != 0 {
-		t.Fatalf("the worker wrote with the moves switch off: %v", events)
+		t.Fatalf("the worker wrote with the moves switch off and no secrets key: %v", events)
 	}
 }
 

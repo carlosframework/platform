@@ -291,7 +291,7 @@ func TestClaimMailEnableAndStandalonePreflightTransitiveMembers(t *testing.T) {
 	}
 	run := map[string]func(f *claimDomainFixture) error{
 		"enable": func(f *claimDomainFixture) error {
-			_, err := Enable(f.ctx, f.marked, f.prov, pub, testDeployment(), claimTestAccount, "alpha", f.now)
+			_, err := Enable(f.ctx, f.marked, f.prov, mailTestSealer(pub, claimTestAccount, "alpha"), testDeployment(), claimTestAccount, "alpha", f.now)
 			return err
 		},
 		"standalone": func(f *claimDomainFixture) error {

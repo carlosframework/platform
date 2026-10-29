@@ -34,7 +34,6 @@ package console
 
 import (
 	"context"
-	"crypto/ecdh"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -684,23 +683,53 @@ func (s *Server) storeWalkGates(w http.ResponseWriter, p Principal) bool {
 // backend, it is billable, its secret died in this process, and only a reap
 // finds it again. So grant and rotate refuse before the first backend call
 // rather than after. Finish does not call this at all: it seals nothing.
-func (s *Server) storeSealKey(w http.ResponseWriter) (*ecdh.PublicKey, bool) {
-	if s.cfg.SecretsPub == "" {
-		jsonError(w, http.StatusServiceUnavailable,
-			"this console has no secrets key (CARLOS_SECRETS_PUBKEY) — it cannot deliver a store credential, so it will not mint one")
-		return nil, false
+//
+// The key is the app's own (sealKeyFor): its fleet's key for an app placed
+// on a fleet, the deployment key for an app placed nowhere. An app on a
+// fleet with no key is refused here, never sealed to the deployment key,
+// which its boxes do not hold. It takes no lock: the door holds the account
+// lock from this call through its write (fleet secrets key spec §5.2.1).
+func (s *Server) storeSealKey(w http.ResponseWriter, ctx context.Context, acct *Account, app string) (appconfig.Sealer, bool) {
+	sealer, err := s.sealKeyFor(ctx, acct.Sqid, app)
+	var keyless errFleetNoSecretsKey
+	if errors.As(err, &keyless) {
+		jsonError(w, http.StatusConflict, fmt.Sprintf("%s has no secrets key, so the console cannot deliver a store credential to %s and will not mint one. run carlos fleets secrets-key %s <pubkey>", keyless.Fleet, app, keyless.Fleet))
+		return appconfig.Sealer{}, false
 	}
-	pub, err := appconfig.ParsePublicKey(s.cfg.SecretsPub, "CARLOS_SECRETS_PUBKEY")
-	if err != nil {
-		// Logged with the parse detail, answered without it: the caller cannot
-		// fix this console's configuration and the sentence they get is the one
-		// that tells the operator where to look.
-		log.Printf("console: api store seal key: %v", err)
-		jsonError(w, http.StatusServiceUnavailable,
-			"this console's secrets key (CARLOS_SECRETS_PUBKEY) cannot be read — it cannot deliver a store credential, so it will not mint one")
-		return nil, false
+	return sealer, sealKeyAnswered(w, "store", acct, app, err,
+		"this console has no secrets key (CARLOS_SECRETS_PUBKEY) — it cannot deliver a store credential, so it will not mint one",
+		"this console's secrets key (CARLOS_SECRETS_PUBKEY) cannot be read — it cannot deliver a store credential, so it will not mint one")
+}
+
+// sealKeyAnswered answers every sealKeyFor outcome but a keyless fleet,
+// which each door words for its own credential, and reports whether the
+// door may go on (err nil). noKey and badKey are the door's sentences for
+// a platform app on a console without a usable deployment key, the
+// refusals these doors have always made. An app that went since the
+// door's gate saw it gets the gate's own 404, as the config door does; any
+// other failure (a registry read, a placement naming another account's
+// fleet) is logged and refused with the config door's retry sentence:
+// nothing was minted, and the detail is not the caller's.
+func sealKeyAnswered(w http.ResponseWriter, door string, acct *Account, app string, err error, noKey, badKey string) bool {
+	var unknown errUnknownApp
+	switch {
+	case err == nil:
+		return true
+	case errors.Is(err, errNoDeploymentKey):
+		jsonError(w, http.StatusServiceUnavailable, noKey)
+	case errors.Is(err, errDeploymentKeyUnreadable):
+		// Logged with the parse detail, answered without it: the caller
+		// cannot fix this console's configuration and the sentence they get
+		// is the one that tells the operator where to look.
+		log.Printf("console: api %s seal key: %v", door, err)
+		jsonError(w, http.StatusServiceUnavailable, badKey)
+	case errors.As(err, &unknown):
+		http.NotFound(w, nil)
+	default:
+		log.Printf("console: api %s seal key %s/%s: %v", door, acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not read the config — try again")
 	}
-	return pub, true
+	return false
 }
 
 // storeBucketName is the bucket a record names, for an audit line: what was
@@ -789,7 +818,11 @@ func (s *Server) handleAPIStoreGrant(w http.ResponseWriter, r *http.Request) {
 	if !s.storeWalkGates(w, p) {
 		return
 	}
-	pub, ok := s.storeSealKey(w)
+	// The account lock from the key choice through the delivery (fleet
+	// secrets key spec §5.2.1): a key replacement or a move cannot land
+	// between them. Taken before the store walk lock and any app lock.
+	defer s.lockAccount(acct.Sqid)()
+	sealer, ok := s.storeSealKey(w, r.Context(), acct, app)
 	if !ok {
 		return
 	}
@@ -816,7 +849,7 @@ func (s *Server) handleAPIStoreGrant(w http.ResponseWriter, r *http.Request) {
 	defer s.storeWalks.lock(acct.Sqid, app, env)()
 	rec, err := claimAppCall(s, ctx, acct, app, "store-grant", func(ctx context.Context) (*objstore.Record, error) {
 		return objstore.GrantIn(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, s.cfg.StoreDeployment,
-			pub, acct.Sqid, app, env, addr, objstore.GrantSourceOperator, bucket, time.Now())
+			sealer, acct.Sqid, app, env, addr, objstore.GrantSourceOperator, bucket, time.Now())
 	})
 	switch {
 	case errors.Is(err, objstore.ErrNotDeclared):
@@ -875,7 +908,11 @@ func (s *Server) handleAPIStoreRotate(w http.ResponseWriter, r *http.Request) {
 	if !s.storeWalkGates(w, p) {
 		return
 	}
-	pub, ok := s.storeSealKey(w)
+	// The account lock from the key choice through the delivery (fleet
+	// secrets key spec §5.2.1): a key replacement or a move cannot land
+	// between them. Taken before the store walk lock and any app lock.
+	defer s.lockAccount(acct.Sqid)()
+	sealer, ok := s.storeSealKey(w, r.Context(), acct, app)
 	if !ok {
 		return
 	}
@@ -890,7 +927,7 @@ func (s *Server) handleAPIStoreRotate(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	defer s.storeWalks.lock(acct.Sqid, app, env)()
 	rec, err := claimAppCall(s, ctx, acct, app, "store-rotate", func(ctx context.Context) (*objstore.Record, error) {
-		return objstore.RotateIn(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, pub, acct.Sqid, app, env, time.Now())
+		return objstore.RotateIn(ctx, s.cfg.Releases, s.cfg.StoreProvisioner, sealer, acct.Sqid, app, env, time.Now())
 	})
 	switch {
 	case errors.Is(err, objstore.ErrNotProvisioned), errors.Is(err, objstore.ErrNotDeclared):

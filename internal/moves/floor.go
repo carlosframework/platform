@@ -19,9 +19,10 @@ const ProtocolVersion = 1
 // release bucket.
 const FloorKey = "control/moves-protocol.json"
 
-// ConsoleKey is where a console with the moves switch on publishes the
-// protocol it speaks and the fingerprint of its secrets public key, once at
-// each start (replacing the last start's record).
+// ConsoleKey is where a console with the moves switch on, or with a secrets
+// key, publishes the protocol it speaks and the fingerprint of its secrets
+// public key, once at each start (replacing the last start's record).
+// Direct-mode `carlos secrets set` seals only to the key it names.
 const ConsoleKey = "control/moves-console.json"
 
 // ConsoleRecord is the body at ConsoleKey.
