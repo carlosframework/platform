@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/carlosframework/platform/internal/applog"
 	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -27,6 +28,31 @@ type EventSink interface {
 	App(acct, app, host, line string)
 	// Event records one platform event with member-safe text.
 	Event(acct, app, host, level, msg string)
+}
+
+// processSink is an EventSink that can name the process an app line came
+// from (applog.Sink.AppProcess). It is asked for by assertion, not added to
+// EventSink, so the package's EventSink fakes stay as they are; the
+// assertion below keeps the real sink holding it.
+type processSink interface {
+	AppProcess(acct, app, host, process, line string)
+}
+
+var _ processSink = (*applog.Sink)(nil)
+
+// appLineEmitter is the emit function for rt's app output, or nil when
+// sink is nil. A non-empty process (a rootfs instance's web, release or
+// worker name) is passed to a sink that can name it; otherwise the line
+// goes through App as before.
+func appLineEmitter(sink EventSink, rt registry.Route, process string) func(string) {
+	if sink == nil {
+		return nil
+	}
+	acct, app, host := release.RouteAccount(rt), rt.App, rt.Host
+	if ps, ok := sink.(processSink); ok && process != "" {
+		return func(line string) { ps.AppProcess(acct, app, host, process, line) }
+	}
+	return func(line string) { sink.App(acct, app, host, line) }
 }
 
 // emitEvent publishes one platform event for rt's app, tolerating a nil

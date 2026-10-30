@@ -476,6 +476,44 @@ func (s *Server) instanceHealth(ctx context.Context, recs []provision.Record) ma
 	return out
 }
 
+// fleetHealth fills in, from join, the health of each record placed on a
+// customer fleet that instanceHealth left unknown: the platform's boxes do
+// not report fleet-placed hosts, but the fleet's own boxes' rollout reports
+// do, and join (loadRolloutJoin) reads them for the caller's own fleets
+// only. join.rollout keeps its tenant rule: a report is used only when it
+// names this account and app. A view whose box could not arm its scheduler
+// (Unavailable, which also covers a refused view with no tenant to check)
+// or whose host is starting or stopping (Transient) says nothing about the
+// host's state, and the word stays unknown, as it does for a view whose
+// box generated its snapshot no later than the record was created: that
+// report may be about an earlier lifetime of the same host, account and
+// app (appFacts.host's rule for a platform-remote record). Otherwise the
+// word is the platform-remote one (instanceHealth): awake is Running, a
+// host held down after a failed hold-mode build is Failed.
+func fleetHealth(health map[string]string, recs []provision.Record, join boxJoin, acct, app string) {
+	for _, rec := range recs {
+		if health[rec.Host] != healthUnknown {
+			continue
+		}
+		if _, fleetPlaced := registry.FleetPlacement(rec.Region); !fleetPlaced {
+			continue
+		}
+		v := join.rollout(rec.Host, acct, app)
+		if v == nil || v.Unavailable != "" || v.Transient || !v.at.After(rec.CreatedAt) {
+			continue
+		}
+		kind := rec.Kind
+		if kind == "" {
+			kind = "instance"
+		}
+		st := "ready"
+		if v.Attempt == status.AttemptDown {
+			st = "failed"
+		}
+		health[rec.Host] = healthWord(kind, st, rec.HibernateOrDefault(), v.Awake, true)
+	}
+}
+
 // healthByHost is the metrics half of a health answer, shared by
 // instanceHealth (records joined to routes) and handleAPIRoutes (routes
 // directly, issue #64) so the two — and the Running tab, which uses the
@@ -716,6 +754,11 @@ type rolloutView struct {
 	// refused marks a view built from an Unavailable box, which has no
 	// account or app to check (hosts are unique; the caller filtered by app).
 	refused bool
+	// at is when the reporting box generated its snapshot (status.Box's
+	// GeneratedAt). Not shown: fleetHealth uses a view only when it is
+	// later than the record's creation, so a report about an earlier
+	// lifetime of the same host never describes this one.
+	at time.Time
 }
 
 // workerView is one worker of a rootfs instance as a member sees it
@@ -1044,12 +1087,12 @@ func (j *boxJoin) foldRollout(b status.Box, override bool) {
 			if _, held := ro.Hosts[host]; held {
 				continue
 			}
-			put(host, rolloutView{Box: b.Label, Installed: v, Unavailable: ro.Unavailable, refused: true})
+			put(host, rolloutView{Box: b.Label, Installed: v, Unavailable: ro.Unavailable, refused: true, at: b.GeneratedAt})
 		}
 		for host, hr := range ro.Hosts {
 			put(host, rolloutView{Box: b.Label, Installed: hr.Installed, Good: hr.Good, Attempt: hr.Attempt, AttemptBuild: hr.AttemptBuild,
 				HeldBy: hr.HeldBy, Reason: hr.Reason, Unavailable: ro.Unavailable, Workers: workerViews(hr.Workers),
-				account: hr.Account, app: hr.App, heldEpoch: hr.HeldEpoch, heldBook: hr.HeldBook, retryV: hr.RetryV})
+				account: hr.Account, app: hr.App, heldEpoch: hr.HeldEpoch, heldBook: hr.HeldBook, retryV: hr.RetryV, at: b.GeneratedAt})
 		}
 		return
 	}
@@ -1072,6 +1115,7 @@ func (j *boxJoin) foldRollout(b status.Box, override bool) {
 			ConfigPending: hr.ConfigPending, Transient: hr.Transient, SchedulerIdle: a.Queued == 0 && a.Running == 0 && a.Settling == 0,
 			Workers: workerViews(hr.Workers),
 			account: hr.Account, app: hr.App, heldEpoch: hr.HeldEpoch, heldBook: hr.HeldBook, retryV: hr.RetryV,
+			at: b.GeneratedAt,
 		})
 	}
 }
@@ -1193,6 +1237,7 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	health := s.instanceHealth(ctx, recs)
+	fleetHealth(health, recs, join, acct.Sqid, app)
 	counts := map[string]int{}
 	matched := make([]instanceListRecord, 0, len(recs))
 	home, names := s.regionHome(), s.regionNames()

@@ -348,14 +348,10 @@ func releaseLeaseGone(held leaseWatch) bool {
 }
 
 // releaseAppLog is the writer a release's output goes through to the app
-// log, a line a Write (StartRelease's line writer feeds it whole lines);
-// nil Logs discards.
+// log, a line a Write (StartRelease's line writer feeds it whole lines),
+// each naming the release process; nil Logs discards.
 func (a *Service) releaseAppLog(rt registry.Route) io.Writer {
-	if a.Logs == nil {
-		return lineEmitter(nil)
-	}
-	sink := a.Logs
-	return lineEmitter(func(line string) { sink.App(release.RouteAccount(rt), rt.App, rt.Host, line) })
+	return lineEmitter(appLineEmitter(a.Logs, rt, release.ProcessRelease))
 }
 
 // runRelease runs id's release process for rt, if one is due, under held

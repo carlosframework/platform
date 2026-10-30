@@ -23,6 +23,11 @@ const (
 	StreamRelease  = "release"  // ship/promote history join (stage 3)
 )
 
+// FieldProcess is the field an app line carries naming the process that
+// wrote it, when the platform knows (Sink.AppProcess): a rootfs instance's
+// web, release or worker. `carlos logs --field process=web` filters on it.
+const FieldProcess = "process"
+
 // ValidStream reports whether s names a known stream — the CLI/API's
 // vocabulary check, kept here so there is exactly one list.
 func ValidStream(s string) bool {

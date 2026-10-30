@@ -35,3 +35,4 @@ plan14-root-reads-named-unit-delivery-114.tsv	d92c9d40eb2a9e66c859e2fe6df3af10a1
 plan14-root-reads-fleet-secrets-key.tsv	9df7f5aca9a502966c9643b7062829c1c25bfbd86fa20e92d764d66f676d2cd6
 plan14-root-reads-static-headers.tsv	94b8ccf921f64be24a4773f72d55a8e24ceba3acfb40eefe3b56af6f5b008138
 plan14-root-reads-rootfs-check-volumes.tsv	042684bf5af6f61ce8b87f10b68a42b08d131ba4cb5bcab16320c7b032a724e6
+plan14-root-reads-rootfs-fleet-followups.tsv	78b7e7e30ad3ada44388a4ee16f3950ef888ae03e552477dcbfbb07c51ffb83e

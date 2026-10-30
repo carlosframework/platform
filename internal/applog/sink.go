@@ -129,7 +129,22 @@ func (s *Sink) Known() []AppKey {
 // JSON lines at the door (ParseAppLine) so the bucket holds fields and
 // honored levels rather than opaque text. Subject to both budgets.
 func (s *Sink) App(acct, app, host, line string) {
+	s.AppProcess(acct, app, host, "", line)
+}
+
+// AppProcess is App for a line the platform knows the process of (a rootfs
+// instance's web, release or a named worker): a non-empty process is set
+// as Fields["process"] after parsing, over any "process" key in the app's
+// own JSON, so the name a member filters on is always the platform's. The
+// stream stays StreamApp; StreamRelease is the ship/promote history.
+func (s *Sink) AppProcess(acct, app, host, process, line string) {
 	msg, level, fields := ParseAppLine(line)
+	if process != "" {
+		if fields == nil {
+			fields = make(map[string]string, 1)
+		}
+		fields[FieldProcess] = process
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	b := s.buf(AppKey{acct, app})

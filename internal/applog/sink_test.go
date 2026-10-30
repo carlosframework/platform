@@ -162,3 +162,29 @@ func TestIsDropNotice(t *testing.T) {
 		}
 	}
 }
+
+// AppProcess is App with the platform naming the process that wrote the
+// line (a rootfs instance's web, release or a worker): the name rides in
+// Fields["process"], on a plain line and on a structured one alike, and
+// the platform's value wins over a "process" key in the app's own JSON.
+// The stream stays app: "release" is the ship/promote history's stream.
+func TestSinkAppProcessNamesTheProcess(t *testing.T) {
+	now, _ := testClock(time.Date(2026, 10, 30, 12, 0, 0, 0, time.UTC))
+	sk := NewSink("box1", now)
+	sk.AppProcess("bab", "shop", "shop.bab.oncarlos.com", "web", "listening")
+	sk.AppProcess("bab", "shop", "shop.bab.oncarlos.com", "jobs", `{"msg":"tick","process":"web","n":3}`)
+	sk.AppProcess("bab", "shop", "shop.bab.oncarlos.com", "release", "migrated")
+	sk.App("bab", "shop", "shop.bab.oncarlos.com", `{"msg":"own","process":"mine"}`)
+	recs := sk.Drain()[AppKey{"bab", "shop"}]
+	if len(recs) != 4 {
+		t.Fatalf("records: %d, want 4", len(recs))
+	}
+	for i, want := range []struct{ msg, process, n string }{
+		{"listening", "web", ""}, {"tick", "jobs", "3"}, {"migrated", "release", ""}, {"own", "mine", ""},
+	} {
+		r := recs[i]
+		if r.Stream != StreamApp || r.Msg != want.msg || r.Fields["process"] != want.process || r.Fields["n"] != want.n {
+			t.Errorf("record %d = %+v, want app stream, msg %q, process %q, n %q", i, r, want.msg, want.process, want.n)
+		}
+	}
+}

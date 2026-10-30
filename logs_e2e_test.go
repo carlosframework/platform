@@ -20,65 +20,7 @@ import (
 )
 
 func TestE2ELogsThroughConsole(t *testing.T) {
-	useTempCredentials(t)
-	clearDeploymentEnv(t)
-	checkNoRegistry := requireNoRegistryTouch(t)
-
-	tmp := t.TempDir()
-	relStore := release.NewDirStore(filepath.Join(tmp, "store"))
-	seed, pubB64, err := release.GenerateKey()
-	if err != nil {
-		t.Fatal(err)
-	}
-	priv, err := release.ParseSigningKey(seed, "e2e")
-	if err != nil {
-		t.Fatal(err)
-	}
-	pub, err := release.ParsePublicKey(pubB64, "e2e")
-	if err != nil {
-		t.Fatal(err)
-	}
-	cst, err := console.Open(filepath.Join(tmp, "console.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { cst.Close() })
-
-	var srv *console.Server
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		srv.ServeHTTP(w, r)
-	}))
-	t.Cleanup(ts.Close)
-	srv, err = console.NewServer(console.Config{
-		Origin:     ts.URL,
-		Keymail:    "http://keymail.invalid", // never dialled — see e2eDeviceLogin
-		Registry:   filepath.Join(tmp, "registry.db"),
-		Releases:   relStore,
-		ReleasePub: pub,
-		Key:        priv,
-		AppScheme:  "http",
-		AppsDomain: "oncarlos.test",
-	}, cst)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	const addr = "paul@keymail.dev"
-	if err := cst.AddMember(console.OpsAccountID, addr, console.RoleOwner, time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := cst.CreateAppIn(console.OpsAccountID, "titogo", addr, time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	token, expiresAt := e2eDeviceLogin(t, ts.URL, cst, addr, "e2e@laptop")
-	credFile, err := loadCredentials()
-	if err != nil {
-		t.Fatal(err)
-	}
-	credFile.put(credential{Console: ts.URL, Address: addr, Token: token, ExpiresAt: expiresAt})
-	if err := credFile.save(); err != nil {
-		t.Fatal(err)
-	}
+	checkNoRegistry, relStore := startLogsE2E(t)
 
 	// A box shipped two chunks: routine output, then a wake failure — the
 	// #131 case, as the shipping loop would have written it.
@@ -158,5 +100,124 @@ func TestE2ELogsThroughConsole(t *testing.T) {
 
 	// The whole flow ran through the console: nothing here may have touched
 	// a local registry.
+	checkNoRegistry()
+}
+
+// startLogsE2E is a real console.Server over a DirStore, an ops app
+// titogo and a device-flow login for its owner. It returns the
+// no-registry check and the store boxes ship chunks into.
+func startLogsE2E(t *testing.T) (checkNoRegistry func(), relStore *release.DirStore) {
+	t.Helper()
+	useTempCredentials(t)
+	clearDeploymentEnv(t)
+	checkNoRegistry = requireNoRegistryTouch(t)
+
+	tmp := t.TempDir()
+	relStore = release.NewDirStore(filepath.Join(tmp, "store"))
+	seed, pubB64, err := release.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv, err := release.ParseSigningKey(seed, "e2e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := release.ParsePublicKey(pubB64, "e2e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cst, err := console.Open(filepath.Join(tmp, "console.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cst.Close() })
+
+	var srv *console.Server
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.Close)
+	srv, err = console.NewServer(console.Config{
+		Origin:     ts.URL,
+		Keymail:    "http://keymail.invalid", // never dialled — see e2eDeviceLogin
+		Registry:   filepath.Join(tmp, "registry.db"),
+		Releases:   relStore,
+		ReleasePub: pub,
+		Key:        priv,
+		AppScheme:  "http",
+		AppsDomain: "oncarlos.test",
+	}, cst)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const addr = "paul@keymail.dev"
+	if err := cst.AddMember(console.OpsAccountID, addr, console.RoleOwner, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cst.CreateAppIn(console.OpsAccountID, "titogo", addr, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	token, expiresAt := e2eDeviceLogin(t, ts.URL, cst, addr, "e2e@laptop")
+	credFile, err := loadCredentials()
+	if err != nil {
+		t.Fatal(err)
+	}
+	credFile.put(credential{Console: ts.URL, Address: addr, Token: token, ExpiresAt: expiresAt})
+	if err := credFile.save(); err != nil {
+		t.Fatal(err)
+	}
+
+	return checkNoRegistry, relStore
+}
+
+// A rootfs instance's lines name their process end to end (#366 Task 11
+// follow-up): a real applog.Sink tags them as the activator's capture
+// sites do, the drain is shipped as the agent's logshipFlush writes a
+// chunk, and the member reads them through the console with the real
+// runLogs. --field process=<name> narrows to one process; every line stays
+// on the app stream, never "release" (the ship/promote history's).
+func TestE2ELogsNameTheProcess(t *testing.T) {
+	checkNoRegistry, relStore := startLogsE2E(t)
+
+	const host = "titogo.bab.oncarlos.test"
+	sink := applog.NewSink("box1", time.Now)
+	sink.AppProcess(release.OpsAccount, "titogo", host, release.ProcessWeb, `{"msg":"web says hi","process":"spoof"}`)
+	sink.AppProcess(release.OpsAccount, "titogo", host, "jobs", "worker tick")
+	sink.AppProcess(release.OpsAccount, "titogo", host, release.ProcessRelease, "migrations ran")
+	for k, recs := range sink.Drain() {
+		body, err := applog.EncodeChunk(recs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		key, err := applog.ChunkKey(k.Acct, k.App, recs[0].Box, applog.HourOf(recs[0].TS), recs[0].Seq, len(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := relStore.Put(context.Background(), key, body, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	buf := captureStdout(t)
+	runLogs([]string{"-app", "titogo", "-account", "ops"})
+	out := buf.String()
+	for _, want := range []string{"web says hi process=web", "worker tick process=jobs", "migrations ran process=release"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("logs stdout missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "spoof") || strings.Contains(out, "[release]") || strings.Count(out, "[app]") != 3 {
+		t.Errorf("want three [app] lines and the platform's process names only:\n%s", out)
+	}
+
+	for _, c := range []struct{ process, want string }{{"web", "web says hi"}, {"jobs", "worker tick"}, {"release", "migrations ran"}} {
+		buf.Reset()
+		runLogs([]string{"-app", "titogo", "-account", "ops", "-field", "process=" + c.process})
+		out := buf.String()
+		if !strings.Contains(out, c.want) || strings.Count(out, "[app]") != 1 {
+			t.Errorf("--field process=%s: want %q alone:\n%s", c.process, c.want, out)
+		}
+	}
 	checkNoRegistry()
 }

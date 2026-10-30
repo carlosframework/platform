@@ -179,7 +179,13 @@ func (b *ExecBackend) prepareKeyedAt(rt registry.Route, role instancectl.Role, s
 	var logs *logListener
 	if role != instancectl.RoleCmd {
 		var err error
-		logs, err = listenLogs(b.logSocketFor(rt.Host, role, gen), b.logEmitter(rt))
+		// A rootfs row's run role is its web process; a binary row's
+		// lines name no process.
+		process := ""
+		if rt.Rootfs() && role == instancectl.RoleRun {
+			process = release.ProcessWeb
+		}
+		logs, err = listenLogs(b.logSocketFor(rt.Host, role, gen), b.logEmitter(rt, process))
 		if err != nil {
 			if ctl != nil {
 				ctl.Close()
@@ -222,7 +228,7 @@ func (b *ExecBackend) prepareWorker(rt registry.Route, name string) (instancePat
 			}
 		}
 	}
-	logs, err := listenLogs(sock, b.logEmitter(rt))
+	logs, err := listenLogs(sock, b.logEmitter(rt, name))
 	if err != nil {
 		return p, nil, fmt.Errorf("log listener for %s worker %s: %w", rt.Host, name, err)
 	}
@@ -314,11 +320,10 @@ func (b *ExecBackend) logSocketNamed(host, name string) string {
 }
 
 // logEmitter is the same sink teeStd feeds, or nil when Logs is unset.
-func (b *ExecBackend) logEmitter(rt registry.Route) func(string) {
-	if b.Logs == nil {
-		return nil
-	}
-	return func(line string) { b.Logs.App(release.RouteAccount(rt), rt.App, rt.Host, line) }
+// process names the process the lines come from ("" for none):
+// appLineEmitter.
+func (b *ExecBackend) logEmitter(rt registry.Route, process string) func(string) {
+	return appLineEmitter(b.Logs, rt, process)
 }
 
 // writeLaunch is writeLaunchFor for the original templates.
