@@ -1268,6 +1268,10 @@ type Service struct {
 	// codepath was touched at all. Single-box v1 drops the field; it re-enters
 	// with the mesh port.
 
+	// holders is the region HA holder cache (hacache.go): for a born-HA
+	// host held by another box, which one, so the edge forwards there.
+	holders holderCache
+
 	// lifeCtx is cancelled by Shutdown: the seam that lets an in-flight worker
 	// spawn be TORN DOWN rather than waited out. See Shutdown for why waiting
 	// is the wrong trade there.
@@ -2542,6 +2546,10 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 	w.steps.mark(a.now(), "checks")
 	*w.stopOutcome = stopObservation{}
 	lease, err := a.backend.Acquire(ctx, rt)
+	if err == nil {
+		// This box holds the host now: no holder elsewhere to forward to.
+		a.holders.drop(host)
+	}
 	// A row with a runtime that meets a held lease or refused config is
 	// refused, never failed (markOwnershipRefusal); a binary row's answer
 	// is main's.
@@ -5967,6 +5975,7 @@ func (a *Service) serve(w http.ResponseWriter, r *http.Request, rt registry.Rout
 	fenced := a.fences[rt.Host] != 0
 	a.mu.Unlock()
 	if fenced {
+		a.answerForwarded(w, r, rt, ErrFenced)
 		maintenanceResponse(w, r)
 		return true
 	}
@@ -5996,6 +6005,8 @@ func (a *Service) serve(w http.ResponseWriter, r *http.Request, rt registry.Rout
 		// could spoof.
 		r.Header.Del(SidecarHeader)
 		if err := a.BeginSidecarRequest(r.Context(), rt); err != nil {
+			// A forwarded request's answer says none (haforward.go).
+			noteNoHolder(w, r, rt, err)
 			if errors.Is(err, ErrFenced) {
 				maintenanceResponse(w, r)
 				return true
@@ -6014,11 +6025,8 @@ func (a *Service) serve(w http.ResponseWriter, r *http.Request, rt registry.Rout
 		return true
 	}
 
-	// mesh seam: Eleven proxied a member request for a host with no live
-	// local entry and an HRW owner on another live box to that peer here (one
-	// hop max, guarded by a forwarded marker); a host with ANY live local
-	// entry stayed local — placement converges at the next sleep boundary,
-	// since its state is already in S3. Single-box v1 always wakes locally.
+	// A born-HA host held by another box was forwarded there by the edge
+	// before this, on the activator's word (haforward.go).
 
 	release, err := a.begin(r.Context(), rt, stamp, r)
 	if err != nil {
@@ -6030,6 +6038,10 @@ func (a *Service) serve(w http.ResponseWriter, r *http.Request, rt registry.Rout
 }
 
 func (a *Service) serveWakeError(w http.ResponseWriter, r *http.Request, rt registry.Route, err error) bool {
+	// A forwarded request's answer names the holder (haforward.go).
+	if a.answerForwarded(w, r, rt, err) {
+		return true
+	}
 	var held *errLeaseHeld
 	var refused *errConfigRefused
 	var backoff *errResidentBackoff

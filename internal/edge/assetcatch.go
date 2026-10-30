@@ -1275,6 +1275,9 @@ type assetInformationalScrub struct{ http.ResponseWriter }
 func (s assetInformationalScrub) WriteHeader(code int) {
 	if code < 200 {
 		stripAssetResponseHeaders(s.Header())
+		// Nor an app's holder diagnostic (responseModifier's rule): the
+		// platform never sends one on a 1xx.
+		s.Header().Del(holderHeader)
 	}
 	s.ResponseWriter.WriteHeader(code)
 }

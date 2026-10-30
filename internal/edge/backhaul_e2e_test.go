@@ -510,13 +510,13 @@ type backhaulScene struct {
 }
 
 // backhaulSceneExtra is what a scene adds to the standard two edges: more
-// route rows on either edge, the home edge's activator, more certificates in
+// route rows on either edge, either edge's activator, more certificates in
 // the bucket, and more entries in the home edge's and the sending edge's
 // edges files (host → the JSON of its entry, edgesHostView's shape). The zero
 // value is the standard scene.
 type backhaulSceneExtra struct {
 	homeRoutes, farRoutes   []registry.Route
-	homeAct                 Activator
+	homeAct, farAct         Activator
 	certs                   []string
 	homeEntries, farEntries map[string]string
 }
@@ -554,7 +554,7 @@ func newBackhaulSceneWith(t *testing.T, x backhaulSceneExtra) *backhaulScene {
 	s.a = newBackhaulEdgeWith(t, bucket, "annie", s.ca, from, x.homeAct, append([]registry.Route{{
 		Host: e2eHomedHost, Kind: "service", Addr: e2eApp(t, e2eHomeMarker).Listener.Addr().String(), Status: "ready",
 	}}, x.homeRoutes...))
-	s.b = newBackhaulEdgeWith(t, bucket, "betty", s.ca, from, nil, append([]registry.Route{{
+	s.b = newBackhaulEdgeWith(t, bucket, "betty", s.ca, from, x.farAct, append([]registry.Route{{
 		Host: e2eSenderHost, Kind: "service", Addr: e2eApp(t, e2eSenderMarker).Listener.Addr().String(), Status: "ready",
 	}}, x.farRoutes...))
 

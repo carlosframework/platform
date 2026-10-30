@@ -307,6 +307,10 @@ type Edge struct {
 	// backhaul target, and keying per host would let a stranger's stream of
 	// invented hostnames grow this map without limit.
 	backhaulTransports sync.Map
+	// forwardTransports is the same for region HA forwards (forwardha.go),
+	// keyed by the holder's dial address: their own cache, with their own
+	// 2 s connect bound, so backhaulTo's transports never change.
+	forwardTransports sync.Map
 	// backhaulInflight counts the hops currently in flight toward each home
 	// box — the containment half of the egress ruling (backhaulAcquire).
 	// Keyed by BOX for the same reason backhaulTransports is keyed by EIP: a
@@ -1768,6 +1772,17 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		e.unknownHost(w, r)
+		return
+	}
+
+	// Region HA forwarding (forwardha.go): a visitor's request for a born-HA
+	// host whose lease another box in this region holds goes to that box
+	// HERE, before any per-request step below runs on this box, so the
+	// holder runs each of them once. After the lookup and its !ok branch,
+	// which a forward never needs, and before the login POST reads the body
+	// (the hop proxies it). A verified hop, a door call and a tunnel
+	// delivery are never forwarded; nor is a regional name.
+	if e.frontForwardHA(w, r, host, up, hopped, isDoor) {
 		return
 	}
 
@@ -3413,11 +3428,26 @@ func (e *Edge) backhaulTo(w http.ResponseWriter, r *http.Request, host, eip, box
 		e.logThrottled("backhaul-no-mesh-key", fmt.Sprintf("%s is homed on %s but no mesh key is mirrored — not dialling (the request gets the unknown-host answer until the key lands)", host, box))
 		return false
 	}
+	e.hopTo(w, r, host, eip, box, key, "backhaul", e.backhaulTransport(eip), nil, nil)
+	return true
+}
+
+// hopTo is the sign-admit-proxy core backhaulTo and a region HA forward
+// (forwardHA) share: admit the hop toward box, sign it for host with key, and
+// proxy r to eip over tr. It reports whether the hop was admitted; a refusal
+// has been answered on w.
+//
+// onError, when non-nil, replaces backhaulProxy's error answer (the 502),
+// and onResponse, when non-nil, sees each upstream response before
+// backhaulProxy's own scrub. event is the regionalObserve test hook's name
+// for the dial.
+func (e *Edge) hopTo(w http.ResponseWriter, r *http.Request, host, eip, box string, key []byte, event string, tr http.RoundTripper,
+	onError func(http.ResponseWriter, *http.Request, error), onResponse func(*http.Response)) bool {
 	// Containment (the egress ruling, 2026-08-24), between the last guard and
 	// the dial: backhaulAdmit answers a refused hop itself.
 	releaseSlot, ok := e.backhaulAdmit(w, r, eip, box)
 	if !ok {
-		return true
+		return false
 	}
 	// Held until the hop's ServeHTTP returns, which for a stream or an
 	// upgraded connection is the life of the stream (backhaulAcquire).
@@ -3433,11 +3463,22 @@ func (e *Edge) backhaulTo(w http.ResponseWriter, r *http.Request, host, eip, box
 	if _, ok := doorCallerFrom(r.Context()); ok {
 		doorAuth = signHopDoor(key, host, now)
 	}
+	p := backhaulProxy(host, eip, box, auth, doorAuth, false, tr, e.logThrottled)
+	if onError != nil {
+		p.ErrorHandler = onError
+	}
+	if onResponse != nil {
+		scrub := p.ModifyResponse
+		p.ModifyResponse = func(resp *http.Response) error {
+			onResponse(resp)
+			return scrub(resp)
+		}
+	}
 	// The client boundary for informational responses: a 1xx from the home
 	// reaches w through the proxy's trace hook, past ModifyResponse, so the
 	// asset vocabulary comes off it here (assetInformationalScrub).
-	observeRegional("backhaul", host)
-	backhaulProxy(host, eip, box, auth, doorAuth, false, e.backhaulTransport(eip), e.logThrottled).ServeHTTP(assetInformationalScrub{w}, r)
+	observeRegional(event, host)
+	p.ServeHTTP(assetInformationalScrub{w}, r)
 	return true
 }
 

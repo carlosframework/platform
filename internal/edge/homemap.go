@@ -143,6 +143,13 @@ type edgesFileView struct {
 	PrivateCIDR string `json:"private_cidr"`
 	Region      string `json:"region"`
 	Placement   string `json:"placement"`
+	// DataBucket and SecretsKeyFP are what the holder view reads
+	// (holderview.go): the box's data bucket and the fingerprint of its
+	// secrets key. The writer's names (internal/edgesfile snapshot.go);
+	// absent from an older writer, and a file without a bucket is then
+	// never in view.
+	DataBucket   string `json:"data_bucket"`
+	SecretsKeyFP string `json:"secrets_key_fp"`
 }
 
 // dialPoint is f's dial fields, as edgesfile reads them.
@@ -1219,6 +1226,11 @@ func hopVerified(ctx context.Context) bool {
 	v, _ := ctx.Value(hopVerifiedKey{}).(bool)
 	return v
 }
+
+// HopVerified is hopVerified for the activator, which holds the request and
+// not the edge's context plumbing: a request that arrived as a proven hop
+// from another edge in this deployment's mesh.
+func HopVerified(r *http.Request) bool { return hopVerified(r.Context()) }
 
 // hopDoorKey marks a verified hop whose sender vouched, with
 // X-Carlos-Hop-Door, that the request came through its door. It never stands

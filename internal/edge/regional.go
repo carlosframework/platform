@@ -34,7 +34,8 @@ const (
 )
 
 // regionalObserve is a test hook: nil in production, an atomic load per call.
-// Events: "backhaul" (backhaulTo, before dialling), "asset-fill"
+// Events: "backhaul" (backhaulTo, before dialling), "forward" (a region HA
+// forward, forwardHA, before dialling), "asset-fill"
 // (serveAssetFar, when the far catch takes a request, before any fill or
 // forward), "home" and "exact-home" (Home and ExactHome returning a dial
 // target).

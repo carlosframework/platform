@@ -37,3 +37,4 @@ plan14-root-reads-static-headers.tsv	94b8ccf921f64be24a4773f72d55a8e24ceba3acfb4
 plan14-root-reads-rootfs-check-volumes.tsv	042684bf5af6f61ce8b87f10b68a42b08d131ba4cb5bcab16320c7b032a724e6
 plan14-root-reads-rootfs-fleet-followups.tsv	78b7e7e30ad3ada44388a4ee16f3950ef888ae03e552477dcbfbb07c51ffb83e
 plan14-root-reads-rootfs-worker-exit.tsv	7ebc3871ee3c93ff168bfa62d23d6be5a970786c67a9b8aa813e8cc4e39b3d74
+plan14-root-reads-region-ha-p1b2.tsv	5b559ba7a42084908cb0fec08083bb2b9b3c9d960036fd10418f81e56304bb64

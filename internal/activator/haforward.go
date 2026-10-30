@@ -1,0 +1,220 @@
+package activator
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net/http"
+	"sync/atomic"
+	"time"
+
+	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/hafresh"
+	"github.com/carlosframework/platform/internal/lease"
+	"github.com/carlosframework/platform/internal/registry"
+)
+
+// Region HA forwarding, the activator's half (region HA P1b-2; spec
+// 2026-10-26 §6.2, §6.6). The edge asks ForwardTarget, for a visitor's
+// request for a born-HA host, which box to send it to, and tells
+// NoteForward how the forward went. The answer comes from the holder cache
+// (hacache.go), or on a miss from one read of the host's lock.json. A
+// forwarded request this box cannot serve is answered with
+// X-Carlos-Holder, so the forwarding box can follow the lease
+// (answerForwarded).
+//
+// Nothing here can keep a host from being served for long. A named box
+// that is out of view, unreachable, answers "none", or answers 503 without
+// naming anyone is dropped at once, and the request is served here or
+// retried against a fresh read; a box that stops holding the host without
+// any of those answers it itself, as a verified hop it can wake for. The
+// hour's lifetime bounds the rest.
+
+var _ edge.HAForwarder = (*Service)(nil)
+
+// holderHeader is edge's: the holder's diagnostic on an answer to a
+// forwarded request, the box that holds the lease or "none".
+const holderHeader = "X-Carlos-Holder"
+
+// holderNone is the header's value for a refusal that names no holder.
+const holderNone = "none"
+
+// forwardedHop is edge.HopVerified: whether r arrived as a proven hop from
+// another box. A var only so a test can make a request one.
+var forwardedHop = edge.HopVerified
+
+// readHolderLock is lease.ReadLock, the miss's one lock read. A var only so
+// a test can hold the read open.
+var readHolderLock = lease.ReadLock
+
+// holderLockReader is the backend's half of a miss: where rt's lock is,
+// and who this box is. The exec backend has it; a backend without it
+// forwards nothing.
+type holderLockReader interface {
+	readHolderView(ctx context.Context, rt registry.Route) (hafresh.View, error)
+	self() hafresh.Self
+}
+
+func (b *ExecBackend) readHolderView(ctx context.Context, rt registry.Route) (hafresh.View, error) {
+	return readHolderLock(ctx, b.Cfg.Bucket, b.Cfg.hibernatePrefix(rt.Host), b.Cfg.Region)
+}
+
+// holderReaderFor is the backend that reads rt's holder, nil for none. The
+// agent's backend is a SplitBackend (host/agent.go): rt goes to the half
+// that serves it, as every other call does, and the unit half (which never
+// wakes a born-HA host) reads nothing.
+func holderReaderFor(b Backend, rt registry.Route) holderLockReader {
+	switch b := b.(type) {
+	case *SplitBackend:
+		return holderReaderFor(b.pick(rt), rt)
+	case holderLockReader:
+		return b
+	}
+	return nil
+}
+
+// boxSelfRef is this box's reference as its HA leases name it: the exec
+// backend's identity, through a SplitBackend too. ok is false for a
+// backend that takes no HA lease.
+func boxSelfRef(b Backend) (string, bool) {
+	switch b := b.(type) {
+	case *SplitBackend:
+		return boxSelfRef(b.Exec)
+	case holderLockReader:
+		return b.self().Ref, true
+	}
+	return "", false
+}
+
+// holderReadTimeout bounds holder discovery's one lock read, headers and
+// body: a store that takes the connection and stalls holds no request, nor
+// any request queued on the read, past it. The read then answers "serve
+// here" and caches nothing.
+const holderReadTimeout = 2 * time.Second
+
+// holderReadErrLogged is when a failed lock read was last logged (unix
+// nanos): at most one line a minute for the box, since every request of
+// a host whose read fails reads again.
+var holderReadErrLogged atomic.Int64
+
+// ForwardTarget names the box rt's request should be forwarded to, or ""
+// to serve it here: always "" for a host that is not born HA, or that is
+// awake or waking here (begin's own first look, a live entry). Otherwise
+// the cache answers; a miss reads the lock once, however many requests
+// miss together, and an unexpired HA lease of another box sets the entry,
+// anything else the negative one. A read that fails caches nothing.
+func (a *Service) ForwardTarget(ctx context.Context, rt registry.Route) string {
+	if !rt.HA {
+		return ""
+	}
+	r := holderReaderFor(a.backend, rt)
+	if r == nil {
+		return ""
+	}
+	a.mu.Lock()
+	here := a.entries[rt.Host] != nil
+	a.mu.Unlock()
+	if here {
+		return ""
+	}
+	if ref, positive, found := a.holders.get(rt.Host); found {
+		if positive {
+			return ref
+		}
+		return ""
+	}
+	return a.holders.resolve(ctx, rt.Host, func() (string, bool) {
+		// The read is every queued caller's, not only this one's: detached
+		// from this request's cancellation, so one visitor hanging up does
+		// not fail the rest, and bounded on its own.
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), holderReadTimeout)
+		defer cancel()
+		v, err := r.readHolderView(rctx, rt)
+		if err != nil {
+			now := time.Now()
+			if last := holderReadErrLogged.Load(); now.UnixNano()-last >= int64(time.Minute) && holderReadErrLogged.CompareAndSwap(last, now.UnixNano()) {
+				log.Printf("activator: %s: reading the holder: %v; serving here", rt.Host, err)
+			}
+			return "", false
+		}
+		self, _ := boxSelfRef(a.backend)
+		return otherHolder(v, self, a.holders.clock()), true
+	})
+}
+
+// otherHolder is the box v names as holding the host, when that is an
+// unexpired HA lease of a box other than self: "" for an absent lock, a
+// release marker, an expired lease, a lock that is not in the HA box
+// format, or this box's own.
+func otherHolder(v hafresh.View, self string, now time.Time) string {
+	if v.Absent || v.Lock.Release != nil || !now.Before(v.Lock.ExpiresAt) {
+		return ""
+	}
+	o, ok := hafresh.ParseOwner(v.Lock.Owner)
+	if !ok || !o.HA || o.Ref == "" || o.Ref == self {
+		return ""
+	}
+	return o.Ref
+}
+
+// NoteForward follows a forward's outcome for host: a named box out of
+// view or unreachable, an answer of "none", and a 503 that names nobody
+// drop the entry; an answer naming a box sets it, unless the box is this
+// one, which drops it (this box is never forwarded to).
+func (a *Service) NoteForward(host string, res edge.ForwardResult) {
+	switch {
+	case res.Outcome == edge.ForwardNotInView, res.Outcome == edge.ForwardUnreachable:
+		a.holders.drop(host)
+	case res.Holder == holderNone:
+		a.holders.drop(host)
+	case res.Holder != "":
+		if self, ok := boxSelfRef(a.backend); ok && res.Holder == self {
+			a.holders.drop(host)
+			return
+		}
+		a.holders.set(host, res.Holder)
+	case res.Status == http.StatusServiceUnavailable:
+		a.holders.drop(host)
+	}
+}
+
+// answerForwarded is the holder diagnostic on the refusal err of a
+// forwarded request (a verified hop) on an HA route; it reports whether it
+// wrote the whole answer. A held lease is 503, Retry-After: 1 and the
+// holder's ref, whoever holds it (this box's own previous process
+// included), so the forwarding box follows the lease. Any other refusal
+// gets X-Carlos-Holder: none, so the forwarding box stops forwarding, and
+// the caller writes today's answer under it. A cancelled request, a legacy
+// route and a request that was not forwarded are left as they are.
+func (a *Service) answerForwarded(w http.ResponseWriter, r *http.Request, rt registry.Route, err error) bool {
+	if !forwardedHA(r, rt, err) {
+		return false
+	}
+	var held *errLeaseHeld
+	if errors.As(err, &held) {
+		if o, ok := hafresh.ParseOwner(held.holder); ok && o.Ref != "" {
+			w.Header().Set("Retry-After", "1")
+			w.Header().Set(holderHeader, o.Ref)
+			edge.MarkAnswered(r)
+			http.Error(w, "instance is waking elsewhere; retry shortly", http.StatusServiceUnavailable)
+			return true
+		}
+	}
+	w.Header().Set(holderHeader, holderNone)
+	return false
+}
+
+// noteNoHolder is answerForwarded for a refusal that never names a holder
+// (a sidecar request's: asleep, or fenced): X-Carlos-Holder: none on a
+// forwarded HA request, and the caller's answer as today.
+func noteNoHolder(w http.ResponseWriter, r *http.Request, rt registry.Route, err error) {
+	if forwardedHA(r, rt, err) {
+		w.Header().Set(holderHeader, holderNone)
+	}
+}
+
+// forwardedHA is whether the refusal err of r is owed the holder
+// diagnostic: r is a verified hop for an HA route, and was not cancelled.
+func forwardedHA(r *http.Request, rt registry.Route, err error) bool {
+	return rt.HA && forwardedHop(r) && !errors.Is(err, context.Canceled)
+}

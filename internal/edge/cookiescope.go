@@ -74,8 +74,14 @@ func appsDomainFromEnv() string {
 // proxy: the Carlos-Purge channel (purgeModifier), the removal of any asset
 // cache header or trailer the app set (stripAssetResponseHeaders,
 // stripAssetTrailers: the edge's own are set after this, never inherited
-// from the app) and the cookie scoping above, in that order. None depends on
-// another.
+// from the app), the removal of any X-Carlos-Holder the app set, as a
+// header or a trailer (stripAppHolder), and the
+// cookie scoping above, in that order. None depends on another.
+//
+// X-Carlos-Holder names the box holding an HA host's lease (forwardha.go),
+// and a forwarding box's holder cache follows it, so only the platform may
+// say it: the activator's and the edge's own refusals, which are written to
+// the client directly and never pass through this hook.
 func (e *Edge) responseModifier(rt registry.Route) func(*http.Response) error {
 	purge := e.purgeModifier(rt)
 	return func(resp *http.Response) error {
@@ -84,6 +90,7 @@ func (e *Edge) responseModifier(rt registry.Route) func(*http.Response) error {
 		}
 		stripAssetResponseHeaders(resp.Header)
 		stripAssetTrailers(resp)
+		stripAppHolder(resp)
 		e.scopeCookies(rt, resp)
 		return nil
 	}
