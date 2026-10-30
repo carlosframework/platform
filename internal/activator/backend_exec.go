@@ -192,6 +192,10 @@ type ExecBackend struct {
 	// UnitState answers `systemctl show` for the observer (design §6.5).
 	// Nil: systemctlUnitState, the real systemctl binary.
 	UnitState UnitState
+	// UnitMainExit answers how systemd recorded a unit's main process's
+	// end, for an exit record that carries no code (unitMainExitOf). Nil:
+	// systemctlUnitMainExit, the real systemctl binary.
+	UnitMainExit UnitMainExit
 	// CgroupEvents reads a unit's cgroup.events for the observer and for a
 	// seed's cgroup-empty wait. Nil: cgroupEventsUnder("/sys/fs/cgroup"),
 	// or CgroupRoot when set.

@@ -76,6 +76,7 @@
     {"id": "zdd.list.header", "file": "instances_cli.go", "text": "HOST\\tREGION\\tCHANNEL\\tPOOL\\tINSTALLED\\tSERVING\\tHEALTH\\tUPSTREAMS\\tDB\\tEGRESS\\tCREATED\\tBY\\tREASON"},
     {"id": "zdd.list.retry-hint", "file": "instances_cli.go", "text": "a build that failed is tried again on every box with carlos promote --app %s --retry <version> <channel>, or on one instance with carlos instances retry --app %s <host>"},
     {"id": "zdd.state.held", "file": "internal/rolloutwords/words.go", "text": "held: build %s failed on this box"},
+    {"id": "zdd.state.held-because", "file": "internal/rolloutwords/words.go", "text": "held: build %s failed on this box, because %s", "approved_on": "2026-10-30"},
     {"id": "zdd.state.rolling-out", "file": "internal/rolloutwords/words.go", "text": "rolling out"},
     {"id": "zdd.state.asleep", "file": "internal/rolloutwords/words.go", "text": "starts %s on its next request"},
     {"id": "zdd.state.config-pending", "file": "internal/rolloutwords/words.go", "text": "config delivered, not active"},

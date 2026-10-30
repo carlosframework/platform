@@ -8,6 +8,8 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -467,6 +469,9 @@ func (b *ExecBackend) observe(p *unitProc) {
 			if !exists || !populated {
 				if terminal {
 					rec, ok := p.readRecord()
+					if ok && rec.Code == "" {
+						rec = b.unitMainExitOf(p, rec)
+					}
 					if p.worker != "" {
 						// A worker's end is the supervisor's to tell (W1b):
 						// the record is kept for it, never worded here.
@@ -499,6 +504,102 @@ func (b *ExecBackend) observe(p *unitProc) {
 		}
 		time.Sleep(poll)
 	}
+}
+
+// unitMainExitOf fills rec, an exit record with no code, from how systemd
+// recorded the end of p's main process, when that is p's own invocation.
+// On systemd 257 with PrivatePIDs a SIGKILLed unit's main process is killed
+// before systemd records its exit, so ExecStopPost runs with no EXIT_CODE
+// or EXIT_STATUS and SERVICE_RESULT "success" (Task 11, #366), while
+// ExecMainCode and ExecMainStatus still hold it. A read that fails, names
+// another invocation or recorded no exit leaves rec as it is.
+func (b *ExecBackend) unitMainExitOf(p *unitProc, rec instancectl.ExitRecord) instancectl.ExitRecord {
+	read := b.UnitMainExit
+	if read == nil {
+		read = systemctlUnitMainExit
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	m, err := read(ctx, p.unit)
+	if err != nil {
+		log.Printf("activator: %s: main exit of %s: %v", p.rt.Host, p.unit, err)
+		return rec
+	}
+	if m.Invocation == "" || m.Invocation != p.invocation {
+		return rec
+	}
+	return withMainExit(rec, m)
+}
+
+// withMainExit is rec with systemd's ExecMainCode and ExecMainStatus as its
+// code and status, the words systemd gives ExecStopPost: 1 (CLD_EXITED) is
+// exited with the exit code; 2 (CLD_KILLED) and 3 (CLD_DUMPED) are killed
+// and dumped with the signal's name where workerSignals knows it, its
+// number otherwise. A result of "success" (or none) stays "success" for an
+// end systemd counts clean (cleanMainExit) and becomes systemd's own word
+// for any other: exit-code, signal or core-dump, so SIGKILL's 137 is a
+// failure. Any other code recorded no exit, and rec is returned as it is.
+func withMainExit(rec instancectl.ExitRecord, m MainExit) instancectl.ExitRecord {
+	code, status := m.Code, m.Status
+	n, err := strconv.Atoi(status)
+	if err != nil || n < 0 {
+		return rec
+	}
+	var result string
+	switch code {
+	case "1", "exited":
+		rec.Code, rec.Status, result = "exited", status, "exit-code"
+	case "2", "3", "killed", "dumped":
+		rec.Code, rec.Status, result = "killed", status, "signal"
+		if code == "3" || code == "dumped" {
+			rec.Code, result = "dumped", "core-dump"
+		}
+		for name, num := range workerSignals {
+			if num == n {
+				rec.Status = name
+			}
+		}
+	default:
+		return rec
+	}
+	if cleanMainExit(rec.Code, n, m.SuccessExitStatus) {
+		result = "success"
+	}
+	if rec.Result == "" || rec.Result == "success" {
+		rec.Result = result
+	}
+	return rec
+}
+
+// cleanMainExit is systemd's is_clean_exit for a service's main process
+// (EXIT_CLEAN_DAEMON) under the unit's own SuccessExitStatus=, as
+// `systemctl show` prints it (exit codes, then signal names): an exit is
+// clean at 0 or at a code the policy lists; a death by signal is clean for
+// HUP, INT, PIPE and TERM, systemd's own clean signals, or for a signal the
+// policy names; a core dump never is. The policy is the unit's as systemd
+// loaded it from the template the platform ships (internal/host/units), so
+// the trampoline's 129, 130, 141 and 143 stay clean without a second list
+// here.
+func cleanMainExit(code string, n int, policy string) bool {
+	for _, f := range strings.Fields(policy) {
+		switch code {
+		case "exited":
+			if v, err := strconv.Atoi(f); err == nil && v == n {
+				return true
+			}
+		case "killed":
+			if num, ok := workerSignals[strings.TrimPrefix(strings.ToUpper(f), "SIG")]; ok && num == n {
+				return true
+			}
+		}
+	}
+	switch code {
+	case "exited":
+		return n == 0
+	case "killed":
+		return n == workerSignals["HUP"] || n == workerSignals["INT"] || n == workerSignals["PIPE"] || n == workerSignals["TERM"]
+	}
+	return false
 }
 
 // exitLine words the event line from the advisory record observe already

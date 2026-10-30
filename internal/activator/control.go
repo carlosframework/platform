@@ -116,6 +116,44 @@ func systemctlUnitState(ctx context.Context, unit string) (string, string, error
 	return active, inv, nil
 }
 
+// UnitMainExit answers `systemctl show -p
+// InvocationID,ExecMainCode,ExecMainStatus,SuccessExitStatus <unit>`, which
+// needs no privilege: how systemd recorded the end of the unit's main
+// process, the invocation it belongs to, and the unit's own clean-exit
+// policy as systemd loaded it from the template the platform ships.
+type UnitMainExit func(ctx context.Context, unit string) (MainExit, error)
+
+// MainExit is one `systemctl show` of a unit's main process's end. Code is
+// a number (0 none recorded, 1 exited, 2 killed, 3 dumped), Status the exit
+// code or the signal's number, SuccessExitStatus the unit's
+// SuccessExitStatus= as systemctl prints it: exit codes, then signal names.
+type MainExit struct {
+	Invocation, Code, Status, SuccessExitStatus string
+}
+
+func systemctlUnitMainExit(ctx context.Context, unit string) (MainExit, error) {
+	out, err := exec.CommandContext(ctx, "systemctl", "show", "-p", "InvocationID,ExecMainCode,ExecMainStatus,SuccessExitStatus", unit).Output()
+	if err != nil {
+		return MainExit{}, err
+	}
+	var m MainExit
+	for _, line := range strings.Split(string(out), "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok {
+			switch v = strings.TrimSpace(v); k {
+			case "InvocationID":
+				m.Invocation = v
+			case "ExecMainCode":
+				m.Code = v
+			case "ExecMainStatus":
+				m.Status = v
+			case "SuccessExitStatus":
+				m.SuccessExitStatus = v
+			}
+		}
+	}
+	return m, nil
+}
+
 // CgroupEvents reads the unit's cgroup.events under the host slice. cgroup
 // v2 files are world-readable, so the agent reads them as carlos, as the
 // sampler does. An absent directory is the unit's cgroup already removed.

@@ -33,6 +33,9 @@ type workerUnits struct {
 	m           map[string]workerUnitState
 	read        []string // every unit whose cgroup was read
 	stopEmpties bool
+	// main is a unit's ExecMainCode and ExecMainStatus, with the
+	// invocation they belong to (setMain); a unit not set has none.
+	main map[string][3]string
 }
 
 type workerUnitState struct {
@@ -58,6 +61,55 @@ func (u *workerUnits) state(_ context.Context, unit string) (string, string, err
 		return "inactive", "", nil
 	}
 	return s.active, s.inv, nil
+}
+
+// setMain sets what systemd holds of unit's main process: the invocation,
+// ExecMainCode and ExecMainStatus.
+func (u *workerUnits) setMain(unit, inv, code, status string) {
+	u.mu.Lock()
+	if u.main == nil {
+		u.main = map[string][3]string{}
+	}
+	u.main[unit] = [3]string{inv, code, status}
+	u.mu.Unlock()
+}
+
+// mainExit is the fake UnitMainExit: an unset unit answers as systemd
+// does for one that never ran, code and status 0. The clean-exit policy is
+// the one the unit's template ships (shippedSuccessExitStatus), as systemd
+// would load it.
+func (u *workerUnits) mainExit(_ context.Context, unit string) (MainExit, error) {
+	policy, err := shippedSuccessExitStatus(unit)
+	if err != nil {
+		return MainExit{}, err
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	m, ok := u.main[unit]
+	if !ok {
+		return MainExit{Code: "0", Status: "0", SuccessExitStatus: policy}, nil
+	}
+	return MainExit{Invocation: m[0], Code: m[1], Status: m[2], SuccessExitStatus: policy}, nil
+}
+
+// shippedSuccessExitStatus is the SuccessExitStatus= of the template unit
+// is an instance of, read from the unit files the platform ships
+// (internal/host/units); "" when the template declares none.
+func shippedSuccessExitStatus(unit string) (string, error) {
+	at := strings.Index(unit, "@")
+	if at < 0 {
+		return "", fmt.Errorf("%s is not a template's instance", unit)
+	}
+	raw, err := os.ReadFile(filepath.Join("..", "host", "units", unit[:at+1]+".service"))
+	if err != nil {
+		return "", err
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if v, ok := strings.CutPrefix(line, "SuccessExitStatus="); ok {
+			return strings.TrimSpace(v), nil
+		}
+	}
+	return "", nil
 }
 
 func (u *workerUnits) events(_ string, unit string) (bool, bool, error) {
@@ -96,7 +148,7 @@ func newWorkerBackend(t *testing.T) (*ExecBackend, *fakeControl, registry.Route,
 	b, ctl := newRootfsBackend(t)
 	b.GenContainment = true
 	units := newWorkerUnits()
-	b.UnitState, b.CgroupEvents = units.state, units.events
+	b.UnitState, b.CgroupEvents, b.UnitMainExit = units.state, units.events, units.mainExit
 	ctl.stopHook = units.stopped
 	return b, ctl, rootfsRoute(b), units
 }
@@ -584,6 +636,176 @@ func TestRootfsWorkerExitIsSilentToMembers(t *testing.T) {
 		}
 		ctl.mustHaveCallPrefix(t, "stop-rootfs "+rt.Host+" role=worker gen=0 worker=jobs kill=false")
 	})
+}
+
+// Task 11 end-to-end (#366): on systemd 257 with PrivatePIDs a SIGKILLed
+// unit's ExecStopPost gets no EXIT_CODE or EXIT_STATUS, so its record says
+// "success" with no code, while systemd still holds the main process's
+// end (ExecMainCode=1, ExecMainStatus=137). An empty code is read from
+// systemd, for the same invocation only, for a worker and for web alike.
+func TestAnExitRecordWithNoCodeReadsSystemd(t *testing.T) {
+	t.Parallel()
+	noCode := instancectl.ExitRecord{Invocation: "inv1", Result: "success"}
+	worker := func(t *testing.T, mainInv, code, status string) (instancectl.ExitRecord, bool) {
+		t.Helper()
+		b, ctl, rt, units := newWorkerBackend(t)
+		sink := &rootfsSink{}
+		b.Logs = sink
+		web, g := startWorkerWeb(t, b, ctl, rt, units, "")
+		unit := instancectl.WorkerUnitName(rt.Host, "jobs")
+		units.set(unit, "active", "inv1", true)
+		wp, err := b.LaunchRootfsWorker(context.Background(), rt, "jobs", g, web)
+		if err != nil {
+			t.Fatal(err)
+		}
+		up := wp.(*unitProc)
+		raw, err := json.Marshal(noCode)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(up.runDir, instancectl.WorkerExitRecordName("jobs", "inv1")), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		units.setMain(unit, mainInv, code, status)
+		units.set(unit, "inactive", "inv1", false)
+		waitFor(t, "the worker to exit", wp.Exited)
+		if msgs := sink.msgs(); len(msgs) != 0 {
+			t.Errorf("a worker's exit told the member %q", msgs)
+		}
+		return up.WorkerExit()
+	}
+	for _, tc := range []struct {
+		name, code, status string
+		want               instancectl.ExitRecord
+		status137          bool
+	}{
+		{"killed under PrivatePIDs: exited 137", "1", "137", instancectl.ExitRecord{Invocation: "inv1", Result: "exit-code", Code: "exited", Status: "137"}, true},
+		{"killed by KILL", "2", "9", instancectl.ExitRecord{Invocation: "inv1", Result: "signal", Code: "killed", Status: "KILL"}, true},
+		{"dumped by SEGV", "3", "11", instancectl.ExitRecord{Invocation: "inv1", Result: "core-dump", Code: "dumped", Status: "SEGV"}, false},
+		{"a clean exit stays a success", "1", "0", instancectl.ExitRecord{Invocation: "inv1", Result: "success", Code: "exited", Status: "0"}, false},
+		// Astra R1 P2: a stop's SIGTERM reaches the app through the
+		// trampoline, which exits 143, a status the template counts clean.
+		{"stopped by TERM through the trampoline: a success", "1", "143", instancectl.ExitRecord{Invocation: "inv1", Result: "success", Code: "exited", Status: "143"}, false},
+		{"killed by TERM: a success", "2", "15", instancectl.ExitRecord{Invocation: "inv1", Result: "success", Code: "killed", Status: "TERM"}, false},
+		{"no exit recorded", "0", "0", noCode, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, ok := worker(t, "inv1", tc.code, tc.status)
+			if !ok || got != tc.want {
+				t.Fatalf("WorkerExit = %+v, %v; want %+v", got, ok, tc.want)
+			}
+			p := &fakeWorkerProc{}
+			p.exit(got.Code, got.Status)
+			if n, ok := workerExitStatus(p); tc.status137 && (!ok || n != 137) {
+				t.Errorf("workerExitStatus = %d, %v; want 137", n, ok)
+			}
+		})
+	}
+	t.Run("another invocation's end is not ours", func(t *testing.T) {
+		t.Parallel()
+		got, ok := worker(t, "inv2", "1", "137")
+		if !ok || got != noCode {
+			t.Fatalf("WorkerExit = %+v, %v; want the record as written", got, ok)
+		}
+	})
+	for _, tc := range []struct{ status, line, level string }{
+		{"137", "instance exited: exit 137 (exit-code)", "warn"},
+		{"143", "instance exited (exit 0)", "info"},
+	} {
+		t.Run("web exits "+tc.status, func(t *testing.T) {
+			t.Parallel()
+			webExit(t, noCode, tc.status, tc.line, tc.level)
+		})
+	}
+}
+
+// webExit ends rootfs web generation 7 with rec as its record and systemd's
+// main exit 1/status, and checks the member's one line and its level.
+func webExit(t *testing.T, rec instancectl.ExitRecord, status, line, level string) {
+	t.Helper()
+	{
+		b, ctl, rt, units := newWorkerBackend(t)
+		sink := &rootfsSink{}
+		b.Logs = sink
+		web, _ := startWorkerWeb(t, b, ctl, rt, units, "")
+		raw, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(web.runDir, instancectl.GenExitRecordName(7, "inv1")), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		unit := instancectl.RootfsGenUnitName(rt.Host, 7)
+		units.setMain(unit, "inv1", "1", status)
+		units.set(unit, "inactive", "inv1", false)
+		waitFor(t, "web to exit", web.Exited)
+		if msgs := sink.msgs(); !slices.Equal(msgs, []string{line}) {
+			t.Errorf("web's exit %s told the member %q, want %q", status, msgs, line)
+		}
+		sink.mu.Lock()
+		defer sink.mu.Unlock()
+		if len(sink.events) == 1 && sink.events[0].level != level {
+			t.Errorf("web's exit %s at %q, want %s", status, sink.events[0].level, level)
+		}
+	}
+}
+
+// Astra R1 P2: an end rebuilt from systemd keeps the unit's own clean-exit
+// policy, the SuccessExitStatus= of the template each record-reading unit
+// is an instance of, and systemd's clean signals for a main process (HUP,
+// INT, PIPE, TERM). SIGKILL's 137 and every other end stay failures.
+func TestMainExitKeepsEachUnitsCleanExits(t *testing.T) {
+	const host = "shop.example.com"
+	noCode := instancectl.ExitRecord{Invocation: "inv1", Result: "success"}
+	units := map[string]string{
+		"run":         instancectl.UnitName(instancectl.RoleRun, host),
+		"generation":  instancectl.GenUnitName(host, 7),
+		"sidecar":     instancectl.UnitName(instancectl.RoleSidecar, host),
+		"rootfs run":  instancectl.RootfsUnitName(instancectl.RoleRun, host),
+		"rootfs gen":  instancectl.RootfsGenUnitName(host, 7),
+		"rootfs work": instancectl.WorkerUnitName(host, "jobs"),
+	}
+	for kind, unit := range units {
+		policy, err := shippedSuccessExitStatus(unit)
+		if err != nil {
+			t.Fatalf("%s: %v", kind, err)
+		}
+		statuses := strings.Fields(policy)
+		if len(statuses) == 0 {
+			t.Fatalf("%s: %s's template declares no SuccessExitStatus=", kind, unit)
+		}
+		check := func(m MainExit, want instancectl.ExitRecord) {
+			t.Helper()
+			m.SuccessExitStatus = policy
+			want.Invocation = "inv1"
+			if got := withMainExit(noCode, m); got != want {
+				t.Errorf("%s (%s) %s/%s = %+v, want %+v", kind, policy, m.Code, m.Status, got, want)
+			}
+		}
+		for _, s := range statuses {
+			check(MainExit{Code: "1", Status: s}, instancectl.ExitRecord{Result: "success", Code: "exited", Status: s})
+		}
+		for name, n := range map[string]string{"HUP": "1", "INT": "2", "PIPE": "13", "TERM": "15"} {
+			check(MainExit{Code: "2", Status: n}, instancectl.ExitRecord{Result: "success", Code: "killed", Status: name})
+		}
+		check(MainExit{Code: "1", Status: "0"}, instancectl.ExitRecord{Result: "success", Code: "exited", Status: "0"})
+		check(MainExit{Code: "1", Status: "137"}, instancectl.ExitRecord{Result: "exit-code", Code: "exited", Status: "137"})
+		check(MainExit{Code: "1", Status: "1"}, instancectl.ExitRecord{Result: "exit-code", Code: "exited", Status: "1"})
+		check(MainExit{Code: "2", Status: "9"}, instancectl.ExitRecord{Result: "signal", Code: "killed", Status: "KILL"})
+		check(MainExit{Code: "3", Status: "15"}, instancectl.ExitRecord{Result: "core-dump", Code: "dumped", Status: "TERM"})
+	}
+	// The policy is what makes a status clean: none declared, 143 fails;
+	// a signal the policy names by name is clean.
+	if got := withMainExit(noCode, MainExit{Code: "1", Status: "143"}); got.Result != "exit-code" {
+		t.Errorf("143 with no policy = %+v, want exit-code", got)
+	}
+	if got := withMainExit(noCode, MainExit{Code: "2", Status: "14", SuccessExitStatus: "129 SIGALRM"}); got.Result != "success" {
+		t.Errorf("ALRM named by the policy = %+v, want success", got)
+	}
+	if got := withMainExit(noCode, MainExit{Code: "2", Status: "14", SuccessExitStatus: "129 130"}); got.Result != "signal" {
+		t.Errorf("ALRM not named by the policy = %+v, want signal", got)
+	}
 }
 
 func TestRootfsWorkerRefusalsStartNothing(t *testing.T) {

@@ -588,7 +588,8 @@ func servingCell(r apiInstanceRecord) string {
 }
 
 // rolloutReason is the REASON cell (spec §9.1): why the serving build is not
-// the installed one, or that new config waits for a process (§8.1). A box that
+// the installed one, or that new config waits for a process (§8.1). A held
+// build says why it failed when the box reports a reason word. A box that
 // cannot arm its scheduler says why first: its other fields are meaningless.
 // An asleep instance serves nothing (plan 5 reports Serving "" for it), so its
 // installed build is compared with Good, the build it last ran.
@@ -598,6 +599,8 @@ func rolloutReason(r *apiRollout) string {
 		return ""
 	case r.Unavailable != "":
 		return rolloutwords.Unavailable(r.Unavailable)
+	case r.HeldBy != "" && r.Reason != "":
+		return fmt.Sprintf(rolloutwords.StateHeldBecause, r.HeldBy, rolloutwords.Reason(r.Reason))
 	case r.HeldBy != "":
 		return fmt.Sprintf(rolloutwords.StateHeld, r.HeldBy)
 	case !r.Awake && r.Installed != r.Good:

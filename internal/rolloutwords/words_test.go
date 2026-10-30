@@ -20,6 +20,7 @@ func allWords() map[string]string {
 		"EventReleaseStarted": EventReleaseStarted, "EventReleaseDone": EventReleaseDone,
 		"EventReleaseFailed": EventReleaseFailed, "EventReleaseSignal": EventReleaseSignal,
 		"EventReleaseTimedOut": EventReleaseTimedOut, "EventReleaseLeaseLost": EventReleaseLeaseLost,
+		"EventWorkerExitedUnknown": EventWorkerExitedUnknown, "StateHeldBecause": StateHeldBecause,
 	}
 	for k, v := range causes {
 		out["cause "+k] = v
@@ -56,7 +57,8 @@ func TestVerbsAreWhereTheCallersPutThem(t *testing.T) {
 		"StateHeld": 1, "StateRollingOut": 0, "StateAsleep": 1, "StateConfigPending": 0, "reasonUnknown": 1,
 		"unavailableUnknown": 1, "EventRootfsRefused": 1, "RootfsRefusedUnarmed": 0,
 		"EventReleaseStarted": 1, "EventReleaseDone": 2, "EventReleaseFailed": 1, "EventReleaseSignal": 2,
-		"EventReleaseTimedOut": 2, "EventReleaseLeaseLost": 1,
+		"EventReleaseTimedOut": 2, "EventReleaseLeaseLost": 1, "EventWorkerExitedUnknown": 2,
+		"StateHeldBecause": 2,
 	} {
 		s := words[name]
 		d := digits[name]

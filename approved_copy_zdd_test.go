@@ -6,7 +6,8 @@ import (
 )
 
 // zddCopyIDs is the zero-downtime plan 6 copy inventory, pinned as a literal:
-// the 149 strings Paul approved on 2026-10-11. The record must name every one,
+// the 149 strings Paul approved on 2026-10-11, and zdd.state.held-because,
+// approved on 2026-10-30 (its entry says so). The record must name every one,
 // once, and nothing else. A record that loses an entry fails here even though
 // every entry left in it is applied.
 var zddCopyIDs = []string{
@@ -32,7 +33,7 @@ var zddCopyIDs = []string{
 	"zdd.ship.bad-swap", "zdd.ship.hold-note", "zdd.ship.no-echo", "zdd.deploy.usage-flag",
 	"zdd.deploy.held-until", "zdd.instances-retry.usage-line", "zdd.instances-retry.usage-para",
 	"zdd.instances-retry.done", "zdd.instances-retry.old-console", "zdd.list.header",
-	"zdd.list.retry-hint", "zdd.state.held", "zdd.state.rolling-out", "zdd.state.asleep",
+	"zdd.list.retry-hint", "zdd.state.held", "zdd.state.held-because", "zdd.state.rolling-out", "zdd.state.asleep",
 	"zdd.state.config-pending", "zdd.cause.release", "zdd.cause.install", "zdd.cause.retry",
 	"zdd.cause.restart", "zdd.cause.config", "zdd.reason.health", "zdd.reason.settle",
 	"zdd.reason.exit", "zdd.reason.staging", "zdd.reason.reused", "zdd.reason.unknown",

@@ -44,6 +44,11 @@ func TestRolloutReason(t *testing.T) {
 		// Plan 5 reports no serving build for an asleep instance: its last
 		// good build is what it ran.
 		{&apiRollout{Installed: "v2", Good: "v1", HeldBy: "v2"}, fmt.Sprintf(rolloutwords.StateHeld, "v2")},
+		// The box says why the build failed (rolloutwords.Reason, read after
+		// "because"); a word this binary does not know still reads.
+		{&apiRollout{Installed: "v2", Serving: "v1", Awake: true, HeldBy: "v2", Reason: "release"}, "held: build v2 failed on this box, because its release command failed"},
+		{&apiRollout{Installed: "v2", Good: "v1", HeldBy: "v2", Reason: "health"}, fmt.Sprintf(rolloutwords.StateHeldBecause, "v2", rolloutwords.Reason("health"))},
+		{&apiRollout{Installed: "v2", Serving: "v1", Awake: true, HeldBy: "v2", Reason: "newer-word"}, fmt.Sprintf(rolloutwords.StateHeldBecause, "v2", rolloutwords.Reason("newer-word"))},
 		{&apiRollout{Installed: "v2", Good: "v1"}, fmt.Sprintf(rolloutwords.StateAsleep, "v2")},
 		{&apiRollout{Installed: "v2", Good: "v2"}, ""},
 		{&apiRollout{Installed: "v2", Serving: "v1", Awake: true}, rolloutwords.StateRollingOut},

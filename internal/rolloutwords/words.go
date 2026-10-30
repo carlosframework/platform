@@ -104,16 +104,21 @@ const (
 // approved in the same deck: a worker the build declares beside web,
 // filled with the worker's name first. C09's status is the exit code, or
 // 128 plus the signal's number for a signal's end; its delay is the wait
-// before the restart, formatted as C11's is.
+// before the restart, formatted as C11's is. C35 (approved 2026-10-30,
+// Task 11 end-to-end) is C09 for an exit with no status to tell.
 const (
-	EventWorkerStarted   = "worker %s started"                                          // RFS-3-C08
-	EventWorkerExited    = "worker %s exited with status %d. starting it again in %s"   // RFS-3-C09
-	EventWorkerCrashLoop = "worker %s keeps exiting. it is started again once a minute" // RFS-3-C10
+	EventWorkerStarted       = "worker %s started"                                          // RFS-3-C08
+	EventWorkerExited        = "worker %s exited with status %d. starting it again in %s"   // RFS-3-C09
+	EventWorkerCrashLoop     = "worker %s keeps exiting. it is started again once a minute" // RFS-3-C10
+	EventWorkerExitedUnknown = "worker %s exited. starting it again in %s"                  // RFS-3-C35
 )
 
 // States: the REASON column of `carlos instances list` (spec §9.1).
+// StateHeldBecause is StateHeld when the box says why, filled with
+// Reason's phrase (zdd.state.held-because, approved 2026-10-30).
 const (
 	StateHeld          = "held: build %s failed on this box"
+	StateHeldBecause   = "held: build %s failed on this box, because %s"
 	StateRollingOut    = "rolling out"
 	StateAsleep        = "starts %s on its next request"
 	StateConfigPending = "config delivered, not active"

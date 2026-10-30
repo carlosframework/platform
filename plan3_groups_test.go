@@ -34,7 +34,8 @@ import (
 
 // The copy sets, pinned. RFS-3-C13 is struck (pre-flight 3.1) and
 // in no set; so is RFS-3-C25 (Paul's Task 15 round 3 ruling), whose place
-// RFS-3-C30 to C34 take.
+// RFS-3-C30 to C34 take. RFS-3-C35 (approved 2026-10-30 after the Task 11
+// end-to-end run) is a worker event, so it is Group W's.
 //
 // plan3CopyRuns is Task 12's carlos run rows (--version and rootfs runs),
 // cut by Paul 2026-10-26, for a later rootfs-runs task (#431). It is a
@@ -43,7 +44,7 @@ import (
 var (
 	plan3CopyA    = plan3IDs(11, 12, 14, 15, 16, 23, 24, 30, 31, 32, 33, 34)
 	plan3CopyR    = plan3IDs(1, 2, 3, 4, 5, 6, 7, 29)
-	plan3CopyW    = plan3IDs(8, 9, 10)
+	plan3CopyW    = plan3IDs(8, 9, 10, 35)
 	plan3CopyRuns = plan3IDs(17, 18, 19, 20, 21, 22, 26, 27, 28)
 )
 

@@ -68,6 +68,8 @@ var rootfsCopyIDs = []string{
 	"RFS-3-C25", "RFS-3-C26", "RFS-3-C27", "RFS-3-C28",
 	"RFS-3-C29", "RFS-3-C30", "RFS-3-C31", "RFS-3-C32",
 	"RFS-3-C33", "RFS-3-C34",
+	// Task 11 end-to-end (approved 2026-10-30): a worker exit with no status
+	"RFS-3-C35",
 	// Plan 4
 	"RFS-4-C01", "RFS-4-C02", "RFS-4-C03", "RFS-4-C04",
 	"RFS-4-C05", "RFS-4-C06", "RFS-4-C07", "RFS-4-C08",
@@ -211,6 +213,9 @@ var rootfsCopyBuilt = []string{
 	// Plan 3 Group W, W1b: the worker events
 	// (internal/rolloutwords/words.go)
 	"RFS-3-C08", "RFS-3-C09", "RFS-3-C10",
+	// Task 11 end-to-end: a worker exit with no status to tell
+	// (internal/rolloutwords/words.go)
+	"RFS-3-C35",
 	// Plan 4 Task 2: what the creating release says, and where a rootfs row
 	// may run (internal/console/rootfs.go)
 	"RFS-4-C01", "RFS-4-C02", "RFS-4-C05", "RFS-4-C06", "RFS-4-C07", "RFS-4-C08",

@@ -615,8 +615,10 @@ type workerReleaser interface {
 // run of sidecarHealthyRun), the restart count, and the member's event:
 // RFS-3-C10 once on entering the crash loop, RFS-3-C09 with the delay
 // otherwise (at most once a minute in the loop). An exit with no status to
-// tell gives an operator line instead of C09 [pf W1.16]. The caller holds
-// a.mu.
+// tell [pf W1.16] gives an operator line, and for a worker that ended
+// RFS-3-C35 in C09's place, paced the same way (Task 11 end-to-end, #366);
+// a failed start never ran, so it gets the operator line alone
+// (platform-39). The caller holds a.mu.
 func (a *Service) noteWorkerExitLocked(e *actEntry, wk *rootfsWorker, now time.Time) {
 	if !wk.started.IsZero() && now.Sub(wk.started) >= sidecarHealthyRun {
 		wk.backoff, wk.crashLoop = 0, false
@@ -637,12 +639,19 @@ func (a *Service) noteWorkerExitLocked(e *actEntry, wk *rootfsWorker, now time.T
 		status, ok = workerExitStatus(wk.proc)
 	}
 	wait := time.Duration(retryAfterSeconds(wk.backoff)) * time.Second
+	if !ok && !entered {
+		log.Printf("activator: %s: worker %s ended with no exit status to tell (a failed start, no exit record, or an unknown signal); starting it again in %s", e.host, wk.name, wait)
+	}
 	switch {
 	case entered:
 		emitEvent(a.Logs, e.route, "error", fmt.Sprintf(rolloutwords.EventWorkerCrashLoop, wk.name))
-	case !ok:
-		log.Printf("activator: %s: worker %s ended with no exit status to tell (a failed start, no exit record, or an unknown signal); starting it again in %s", e.host, wk.name, wait)
+	case wk.startFailed:
+		// A launch that never ran did not exit (platform-39): the
+		// operator line alone, as before RFS-3-C35.
 	case wk.crashLoop && !wk.lastExitEvent.IsZero() && now.Sub(wk.lastExitEvent) < time.Minute:
+	case !ok:
+		wk.lastExitEvent = now
+		emitEvent(a.Logs, e.route, "warn", fmt.Sprintf(rolloutwords.EventWorkerExitedUnknown, wk.name, wait.String()))
 	default:
 		wk.lastExitEvent = now
 		emitEvent(a.Logs, e.route, "warn", fmt.Sprintf(rolloutwords.EventWorkerExited, wk.name, status, wait.String()))

@@ -587,8 +587,18 @@ func TestRootfsWorkersStartAfterWebHealthy(t *testing.T) {
 }
 
 // crashLoop makes jobs exit ten times with code and status and checks the
-// restarts' delays, web untouched, and the member's events.
+// restarts' delays, web untouched, and the member's events: RFS-3-C09
+// naming want.
 func crashLoop(t *testing.T, code, status string, want int) {
+	t.Helper()
+	crashLoopTelling(t, code, status, func(wait string) string {
+		return fmt.Sprintf(rolloutwords.EventWorkerExited, "jobs", want, wait)
+	})
+}
+
+// crashLoopTelling is crashLoop with the member's exit line given: line
+// words one exit from its restart's delay.
+func crashLoopTelling(t *testing.T, code, status string, line func(wait string) string) {
 	t.Helper()
 	r := newWorkerRig(t, workerHost(), "jobs")
 	r.wake(t)
@@ -625,11 +635,11 @@ func crashLoop(t *testing.T, code, status string, want int) {
 	}
 	exited := r.sink.with("worker jobs exited")
 	if len(exited) != 9 {
-		t.Fatalf("RFS-3-C09 emitted %d times, want 9 (every exit but the one that entered the loop): %+v", len(exited), exited)
+		t.Fatalf("the exit line emitted %d times, want 9 (every exit but the one that entered the loop): %+v", len(exited), exited)
 	}
 	for i, wait := range []string{"2s", "4s", "8s", "16s", "32s", "1m0s", "1m0s", "1m0s", "1m0s"} {
-		if w := fmt.Sprintf(rolloutwords.EventWorkerExited, "jobs", want, wait); exited[i].msg != w {
-			t.Errorf("C09 %d = %q, want %q", i+1, exited[i].msg, w)
+		if w := line(wait); exited[i].msg != w || exited[i].level != "warn" {
+			t.Errorf("exit line %d = %q at %q, want %q at warn", i+1, exited[i].msg, exited[i].level, w)
 		}
 	}
 	loop := r.sink.with(fmt.Sprintf(rolloutwords.EventWorkerCrashLoop, "jobs"))[0].at
@@ -650,6 +660,77 @@ func TestRootfsWorkerCrashNeverStopsWeb(t *testing.T) { crashLoop(t, "exited", "
 
 // Review Focus 3: a clean exit is a crash too: restarted, never parked.
 func TestCleanExitingWorkerIsRestartedNotParked(t *testing.T) { crashLoop(t, "exited", "0", 0) }
+
+// Task 11 end-to-end (#366): an exit with no status to tell (no record, or
+// an unknown signal) still tells the member, with RFS-3-C35 in C09's place,
+// paced the same way.
+func TestWorkerExitWithNoStatusTellsTheMember(t *testing.T) {
+	for _, c := range []struct{ code, status string }{{"", ""}, {"killed", "WINCH"}} {
+		crashLoopTelling(t, c.code, c.status, func(wait string) string {
+			return fmt.Sprintf(rolloutwords.EventWorkerExitedUnknown, "jobs", wait)
+		})
+	}
+}
+
+// In the crash loop RFS-3-C35 is paced as C09 is: at most once a minute,
+// with the operator line kept for every exit.
+func TestWorkerExitWithNoStatusIsPacedInTheLoop(t *testing.T) {
+	sink := &rootfsSink{}
+	a := &Service{Logs: sink}
+	e := &actEntry{host: "shop.example.com", route: rootfsGateRoute("shop.example.com")}
+	now := time.Date(2026, 10, 30, 12, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		since time.Duration
+		tells bool
+	}{{10 * time.Second, false}, {61 * time.Second, true}} {
+		p := &fakeWorkerProc{}
+		p.exit("", "")
+		wk := &rootfsWorker{name: "jobs", proc: p, backoff: sidecarRestartMax, crashLoop: true, lastExitEvent: now.Add(-c.since)}
+		n := len(sink.msgs())
+		a.mu.Lock()
+		a.noteWorkerExitLocked(e, wk, now)
+		a.mu.Unlock()
+		want := fmt.Sprintf(rolloutwords.EventWorkerExitedUnknown, "jobs", "1m0s")
+		if got := sink.msgs()[n:]; c.tells != slices.Equal(got, []string{want}) || (!c.tells && len(got) != 0) {
+			t.Errorf("%s after the last exit line: told %q, want it told %v", c.since, got, c.tells)
+		}
+	}
+}
+
+// A launch that never ran did not exit (platform-39): a failed start tells
+// the member nothing outside the crash loop's C10, as before RFS-3-C35,
+// while an ended worker with no status gets C35.
+func TestAFailedWorkerStartIsNoExitToTheMember(t *testing.T) {
+	sink := &rootfsSink{}
+	a := &Service{Logs: sink}
+	e := &actEntry{host: "shop.example.com", route: rootfsGateRoute("shop.example.com")}
+	now := time.Date(2026, 10, 30, 12, 0, 0, 0, time.UTC)
+	note := func(wk *rootfsWorker) []string {
+		n := len(sink.msgs())
+		a.mu.Lock()
+		a.noteWorkerExitLocked(e, wk, now)
+		a.mu.Unlock()
+		return sink.msgs()[n:]
+	}
+	failed := &rootfsWorker{name: "jobs", startFailed: true}
+	if got := note(failed); len(got) != 0 {
+		t.Errorf("a failed start told the member %q, want nothing", got)
+	}
+	if !failed.lastExitEvent.IsZero() {
+		t.Error("a failed start paced the exit line")
+	}
+	// Into the crash loop, a failed start still tells C10 once.
+	looping := &rootfsWorker{name: "jobs", startFailed: true, backoff: sidecarRestartMax / 2}
+	if got := note(looping); !slices.Equal(got, []string{fmt.Sprintf(rolloutwords.EventWorkerCrashLoop, "jobs")}) {
+		t.Errorf("a failed start entering the loop told %q, want C10", got)
+	}
+	p := &fakeWorkerProc{}
+	p.exit("", "")
+	ended := &rootfsWorker{name: "jobs", proc: p}
+	if got := note(ended); !slices.Equal(got, []string{fmt.Sprintf(rolloutwords.EventWorkerExitedUnknown, "jobs", "2s")}) {
+		t.Errorf("an ended worker with no record told %q, want C35", got)
+	}
+}
 
 // [pf W1.16] C09's status: an exit code, 128 plus a known signal's number;
 // no record or an unknown signal tells none.

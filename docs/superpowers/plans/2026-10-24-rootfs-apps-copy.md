@@ -202,8 +202,9 @@ From the plan: Every row goes to the deck in Task 1 and reaches code only once a
 | RFS-3-C32 | internal/release/layoutintent.go (RootfsFloorOverrideUsage, the --allow-below-rootfs-floor help on carlos system update, rollback and apply) | allow a release below v0.29.0 where v0.29.0 or later runs now. boxes may have rootfs instances that release cannot run | approved |
 | RFS-3-C33 | internal/host/systemapply.go (systemApplyRootfsFloorRefusal, a hand-run carlos system apply refused on a box on the rootfs floor: the installed release, the floor, the candidate) | this box runs %s, so carlos system apply installs only %s or later here, the releases that run rootfs instances. %s is not one. to install it anyway, pass --allow-below-rootfs-floor | approved |
 | RFS-3-C34 | internal/host/systemapply.go (systemApplyRootfsFloorOverride, the hand-run apply's log warning when the override lets a release below the floor through: the candidate, the floor, the candidate) | installing %s below %s with --allow-below-rootfs-floor: this box may have rootfs instances that %s cannot run | approved |
+| RFS-3-C35 | internal/rolloutwords/words.go (EventWorkerExitedUnknown, RFS-3-C09 for a worker exit with no status to tell: the worker, the delay; approved by Paul 2026-10-30 after the Task 11 end-to-end run) | worker %s exited. starting it again in %s | approved |
 
-From the plan: Count: 29 rows, 28 live, 1 struck (RFS-3-C13). Since then (Task 15 rounds 3 and 4, 2026-10-26/27): 34 rows, 32 live, 2 struck (RFS-3-C13, RFS-3-C25); RFS-3-C30 to C34 were approved by Paul in the copy pass of 2026-10-27, which also revised RFS-4-C01, C05 and C06. The floor moved to the console in round 4, so C30 and C31 are the console's and C33 and C34 the hand-run apply's. (RFS-3-C28 is live until Plan 6 Task 16 marks it struck when runs reach fleet boxes, R7.)
+From the plan: Count: 29 rows, 28 live, 1 struck (RFS-3-C13). Since then (Task 15 rounds 3 and 4, 2026-10-26/27): 34 rows, 32 live, 2 struck (RFS-3-C13, RFS-3-C25); RFS-3-C30 to C34 were approved by Paul in the copy pass of 2026-10-27, which also revised RFS-4-C01, C05 and C06. The floor moved to the console in round 4, so C30 and C31 are the console's and C33 and C34 the hand-run apply's. (RFS-3-C28 is live until Plan 6 Task 16 marks it struck when runs reach fleet boxes, R7.) RFS-3-C35 was approved by Paul on 2026-10-30, after the Task 11 end-to-end run: the member's line for a worker exit with no status to tell, where only an operator line was written before. 35 rows, 33 live, 2 struck.
 
 Plan 3's file cells were set on 2026-10-26 (Plan 3 pre-flight, row 8.3) to the one file that holds each literal, with the old where-it-appears text kept as the note, so the gate's applied-text check can read them. C05 to C07 also format through `ReleaseError.Error`, named in the note. RFS-3-C13 was struck the same day (pre-flight row 3.1): host lifecycle claims are shelved, and Plan 3 adds no reader of the claim switch. The texts are unchanged.
 
@@ -561,8 +562,8 @@ strike them (Astra R2 finding 5).
 
 - Plan 1: 85 live, 0 struck, 85 rows
 - Plan 2: 12 live, 0 struck, 12 rows
-- Plan 3: 32 live, 2 struck, 34 rows
+- Plan 3: 33 live, 2 struck, 35 rows
 - Plan 4: 138 live, 0 struck, 138 rows
 - Plan 5: 44 live, 0 struck, 44 rows
 - Plan 6: 64 live, 0 struck, 64 rows
-- Total: 375 live, 2 struck, 377 rows
+- Total: 376 live, 2 struck, 378 rows
