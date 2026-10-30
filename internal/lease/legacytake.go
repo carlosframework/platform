@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -41,7 +42,9 @@ const takeRounds = 3
 // leniently and would take an expired one):
 //
 //   - an HA-format lock: *HALockError, nothing written;
-//   - unexpired (leaseFree is false): *HeldError, nothing written;
+//   - unexpired, written by this box under an earlier kernel boot
+//     (hafresh.PreviousBoot): taken at once, as an expired one is (#451);
+//   - unexpired otherwise (leaseFree is false): *HeldError, nothing written;
 //   - expired, or gone again since createLease: the next generation under
 //     this leaser's owner, conditional on the exact ETag classified
 //     (If-None-Match: * when it was gone).
@@ -60,6 +63,11 @@ func takeLegacy(ctx context.Context, client lss3.S3API, l *lss3.Leaser) (*litest
 			return &HALockError{View: v}
 		}
 		if !leaseFree(v.Lock.ExpiresAt, time.Now()) {
+			if o, ok := hafresh.ParseOwner(v.Lock.Owner); ok && hafresh.PreviousBoot(o, CurrentSelf()) {
+				log.Printf("lease: taking %s from this box's previous boot (%s -> %s); the lock would have expired at %s",
+					key, o.Boot, CurrentSelf().Boot, v.Lock.ExpiresAt.UTC().Format(time.RFC3339))
+				return nil
+			}
 			return &HeldError{Owner: v.Lock.Owner, ExpiresAt: v.Lock.ExpiresAt}
 		}
 		return nil

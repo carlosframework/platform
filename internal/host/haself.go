@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -25,7 +26,22 @@ var haIMDSClient = &http.Client{Timeout: haIdentityRead}
 // label is its resolved group reference.
 func haSelfNow(getenv func(string) string, client *http.Client) hafresh.Self {
 	iid, account, region, _ := readIdentity(client, imdsBase)
-	return hafresh.Self{Ref: metricsBoxLabel(getenv, readMachineID()), IID: iid, Account: account, Region: region}
+	return hafresh.Self{Ref: metricsBoxLabel(getenv, readMachineID()), IID: iid, Account: account, Region: region, Boot: readBootID(bootIDPath)}
+}
+
+// bootIDPath is where the kernel publishes this boot's id; a test points
+// it elsewhere.
+var bootIDPath = "/proc/sys/kernel/random/boot_id"
+
+// readBootID is the kernel boot id at path, trimmed, "" when it can't be
+// read (off Linux, say). A legacy lock names it, so the next boot can tell
+// its own earlier boot's lock from a live one (#451).
+func readBootID(path string) string {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
 }
 
 // startHASelfRetry is RunAgent's rule for the retry: a startup identity
