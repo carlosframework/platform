@@ -36,6 +36,9 @@ type analyticsResponse struct {
 	Events         map[string]int64       `json:"events"`
 	Countries      map[string]int64       `json:"countries"`
 	GeoSources     map[string]int64       `json:"geo_sources"`
+	BotNames       map[string]int64       `json:"bot_names,omitempty"`
+	Browsers       map[string]int64       `json:"browsers,omitempty"`
+	Devices        map[string]int64       `json:"devices,omitempty"`
 	PagesApprox    bool                   `json:"pages_approx"`
 	ReferersApprox bool                   `json:"referers_approx"`
 	EventsApprox   bool                   `json:"events_approx"`
@@ -78,6 +81,7 @@ func (s *Server) handleAPIAnalytics(w http.ResponseWriter, r *http.Request) {
 		PagesApprox: sum.PagesApprox, ReferersApprox: sum.ReferersApprox, EventsApprox: sum.EventsApprox,
 		Dropped:   sum.Dropped,
 		Countries: topWithOther(sum.Countries, 10), GeoSources: sum.GeoSources,
+		BotNames: sum.BotNames, Browsers: sum.Browsers, Devices: sum.Devices,
 	}
 	// "Nothing counted" is an empty object, not null — the same shape
 	// errorsResponse gives its groups, so a caller may index the answer

@@ -108,10 +108,11 @@ type Meter struct {
 	seq              int64
 	saltDay          string
 	salt             []byte
-	saltFailDay      string          // date DaySalt last failed for, "" once it next succeeds
-	saltFailAt       time.Time       // when it failed; not retried until saltRetryDelay has passed
-	started          string          // date the process started; "" once the wall clock has moved past it (see Drain)
-	restartedFlagged map[AppKey]bool // apps whose start-day delta has already carried Restarted
+	saltFailDay      string                 // date DaySalt last failed for, "" once it next succeeds
+	saltFailAt       time.Time              // when it failed; not retried until saltRetryDelay has passed
+	started          string                 // date the process started; "" once the wall clock has moved past it (see Drain)
+	restartedFlagged map[AppKey]bool        // apps whose start-day delta has already carried Restarted
+	paces            map[paceKey]*paceState // the pace check's visitors (pace.go)
 }
 
 // NewMeter returns a meter whose salts live in saltDir (the box data dir).
@@ -156,7 +157,8 @@ func (m *Meter) delta(k AppKey, date string) *Delta {
 		restarted := date == m.started && !m.restartedFlagged[k]
 		d = &Delta{Date: date, Box: m.box, Hours: map[string]HourRow{}, Visitors: &HLL{},
 			Pages: NewTopK(), Referers: NewTopK(), Events: NewTopK(), Restarted: restarted,
-			Countries: map[string]int64{}, GeoSources: map[string]int64{}}
+			Countries: map[string]int64{}, GeoSources: map[string]int64{},
+			BotNames: map[string]int64{}, Browsers: map[string]int64{}, Devices: map[string]int64{}}
 		days[date] = d
 		if restarted {
 			m.restartedFlagged[k] = true // this app's start-day note is spent; a later drain's fresh delta for the same day must not repeat it
@@ -173,17 +175,38 @@ func (m *Meter) Observe(o Obs) {
 	path := apperr.SanitizePath(o.Path)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	d := m.delta(AppKey{Acct: o.Acct, App: o.App}, date)
+	k := AppKey{Acct: o.Acct, App: o.App}
+	d := m.delta(k, date)
 	row := d.Hours[hour]
 	row.Bytes += o.Bytes
+	botName := ""
+	if bot {
+		botName = BotName(o.UA)
+	}
+	var visitor uint64
+	salt := []byte(nil)
+	if pv {
+		salt = m.saltFor(date)
+	}
+	if salt != nil {
+		visitor = VisitorHash(salt, o.Host, o.ClientIP, o.UA)
+		// A browser that reads faster than a person is a crawler: its view
+		// is a bot's, not a page view (pace.go).
+		if m.tooFast(k, visitor, o.When) {
+			pv, bot, botName = false, true, BotByPace
+		}
+	}
 	if bot {
 		row.Bots++
+		boundedAdd(d.BotNames, botName, 1, maxBotNameKeys, nil)
 	}
 	if pv {
 		row.PV++
-		if salt := m.saltFor(date); salt != nil {
-			d.Visitors.Add(VisitorHash(salt, o.Host, o.ClientIP, o.UA))
+		if salt != nil {
+			d.Visitors.Add(visitor)
 		}
+		boundedAdd(d.Browsers, BrowserFamily(o.UA), 1, maxBrowserKeys, nil)
+		boundedAdd(d.Devices, DeviceClass(o.UA), 1, maxDeviceKeys, nil)
 		d.Pages.Add(path, 1)
 		ref := o.RefererHost
 		if ref == "" {
@@ -218,6 +241,7 @@ func (m *Meter) Track(acct, app, name string, when time.Time) {
 func (m *Meter) Drain() map[AppKey][]Delta {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.prunePaces(m.now())
 	out := map[AppKey][]Delta{}
 	for k, ds := range m.pending {
 		out[k] = append(out[k], ds...)

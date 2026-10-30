@@ -37,13 +37,14 @@ When analytics is on, the edge counts HTML page views and daily visitors. No Jav
 {{/* The numbers part of the tab: what a reload would show, and what the
      live door (analyticslive.go) answers to the page's minute refresh. */}}
 {{define "analyticsnav"}}<nav class="an-range" aria-label="Period">
-  <a href="?range=today"{{if eq .Query.Range "today"}} aria-current="page"{{end}}>Today</a>
-  <a href="?range=7d"{{if eq .Query.Range "7d"}} aria-current="page"{{end}}>7 days</a>
-  <a href="?range=30d"{{if eq .Query.Range "30d"}} aria-current="page"{{end}}>30 days</a>
+  {{/* The view is kept as literal text: a value spliced into a query
+       string is escaped as data, which would turn the & into %26. */}}{{$p := eq .Query.Show "pages"}}<a href="?range=today{{if $p}}&show=pages{{end}}"{{if eq .Query.Range "today"}} aria-current="page"{{end}}>Today</a>
+  <a href="?range=7d{{if $p}}&show=pages{{end}}"{{if eq .Query.Range "7d"}} aria-current="page"{{end}}>7 days</a>
+  <a href="?range=30d{{if $p}}&show=pages{{end}}"{{if eq .Query.Range "30d"}} aria-current="page"{{end}}>30 days</a>
   {{with .Win}}{{if .Span}}<span class="an-span">{{.Span}}</span>{{end}}
   {{if eq .Range "day"}}<span class="an-daynav">
-    {{if .Prev}}<a href="?date={{.Prev}}">Previous day</a>{{end}}
-    {{if eq .Next "today"}}<a href="?range=today">Next day</a>{{else if .Next}}<a href="?date={{.Next}}">Next day</a>{{end}}
+    {{if .Prev}}<a href="?date={{.Prev}}{{if $p}}&show=pages{{end}}">Previous day</a>{{end}}
+    {{if eq .Next "today"}}<a href="?range=today{{if $p}}&show=pages{{end}}">Next day</a>{{else if .Next}}<a href="?date={{.Next}}{{if $p}}&show=pages{{end}}">Next day</a>{{end}}
   </span>{{end}}{{end}}
 </nav>{{end}}
 
@@ -56,15 +57,18 @@ When analytics is on, the edge counts HTML page views and daily visitors. No Jav
 <p class="an-empty">No page views in this period.</p>
 {{end}}
 {{template "trafficquality" .}}
+{{if eq $.Query.Show "pages"}}{{template "analyticspages" $}}{{else}}
 <div class="an-breakdowns">
   <section class="an-card" aria-labelledby="an-pages">
     <h3 id="an-pages">Top pages</h3>
     {{template "sharelist" .Pages}}
+    {{if .PagesMore}}<p class="an-more"><a href="{{$.Query.PagesLink}}">See all {{count .PagesTotal}} pages</a></p>{{end}}
     {{if .Sum.PagesApprox}}<p class="small">Approximate: more than 500 different pages were viewed.</p>{{end}}
   </section>
   <section class="an-card" aria-labelledby="an-referers">
     <h3 id="an-referers">Referrers</h3>
     {{template "sharelist" .Referers}}
+    {{if .ReferersMore}}<p class="small">{{count .ReferersMore}} more referrer{{if ne .ReferersMore 1}}s{{end}} not shown.</p>{{end}}
     {{if .Sum.ReferersApprox}}<p class="small">Approximate: more than 500 referrers were seen.</p>{{end}}
   </section>
   <section class="an-card" aria-labelledby="an-countries">
@@ -72,15 +76,54 @@ When analytics is on, the edge counts HTML page views and daily visitors. No Jav
     {{if .Countries}}{{template "sharelist" .Countries}}{{else}}<p class="small">No country data for this period.</p>{{end}}
     {{range geoAttributions .Sum.GeoSources}}<p class="small"><a href="{{.URL}}">{{.Text}}</a></p>{{end}}
   </section>
-  <section class="an-card" aria-labelledby="an-events">
-    <h3 id="an-events">Named events</h3>
-    {{template "sharelist" .Events}}
-    {{if .Sum.EventsApprox}}<p class="small">Approximate: more than 500 event names were seen.</p>{{end}}
+  {{/* Browsers, devices and bots come from edges that count them; on an
+       older edge's days there are none, and the cards stay away. */}}
+  {{if or .Browsers .Devices}}
+  <section class="an-card" aria-labelledby="an-browsers">
+    <h3 id="an-browsers">Browsers</h3>
+    {{template "sharelist" .Browsers}}
+    <h3 class="an-subhead">Devices</h3>
+    {{template "sharelist" .Devices}}
   </section>
-</div>
+  {{end}}
+  {{if .Bots}}
+  <section class="an-card" aria-labelledby="an-bots">
+    <h3 id="an-bots">Bots</h3>
+    {{template "sharelist" .Bots}}
+    <p class="small">Requests from bots and crawlers. They are not counted as page views or visitors. An unnamed crawler sent a normal browser user agent but read 20 or more pages within a minute.</p>
+  </section>
+  {{end}}
+</div>{{end}}
 {{end}}
 <p class="small">Updated {{.Updated}}. Times are UTC.{{if ne .Query.Range "day"}} The same view from a terminal: <code>carlos analytics --app {{.AppName}} --range {{.Query.Range}}</code>.{{end}}</p>
 {{end}}
+
+{{/* Every page of the period, grouped by top folder, each with its share
+     and, over several days, a line of its days. A filter box narrows the
+     list in place (analyticsscript). */}}
+{{define "analyticspages"}}{{with .Win}}
+<section class="an-pages" aria-labelledby="an-allpages">
+  <div class="an-pages-head">
+    <h3 id="an-allpages">All pages</h3>
+    <a href="{{$.Query.TabLink}}">Back to the summary</a>
+  </div>
+  {{if .Sections}}
+  <input type="search" class="an-filter" placeholder="Filter pages" aria-label="Filter pages" data-filter>
+  {{range .Sections}}
+  <details class="an-section" data-section="{{.Name}}"{{if .Open}} open{{end}}>
+    <summary><span class="an-key">{{.Label}}</span><span class="an-val">{{count .Views}}</span><span class="an-pct">{{.Share}}</span><span class="an-count">{{count .Count}} page{{if ne .Count 1}}s{{end}}</span></summary>
+    <ol class="an-share an-pagelist">{{range .Pages}}<li data-path="{{.Path}}"{{if .Muted}} class="an-muted"{{end}}>
+      <span class="an-key" title="{{.Path}}">{{.Label}}</span>
+      {{if .Spark}}<svg class="an-spark" viewBox="0 0 60 16" aria-hidden="true"><polyline points="{{.Spark}}"/></svg>{{else}}<span></span>{{end}}
+      <span class="an-val">{{count .Views}}</span>
+      <span class="an-pct">{{.Share}}</span>
+    </li>{{end}}</ol>
+  </details>
+  {{end}}
+  {{if .Sum.PagesApprox}}<p class="small">Approximate: more than 500 different pages were viewed.</p>{{end}}
+  {{else}}<p class="small">Nothing yet.</p>{{end}}
+</section>
+{{end}}{{end}}
 
 {{/* The Overview's traffic card body, refreshed the same way. */}}
 {{define "trafficcard"}}
@@ -179,7 +222,29 @@ When analytics is on, the edge counts HTML page views and daily visitors. No Jav
       });
     });
   }
+  // The pages view's filter: rows whose path does not contain the text are
+  // hidden, groups with none left are hidden, groups with a match open.
+  function initFilter(root) {
+    var f = root.querySelector("[data-filter]");
+    if (!f) return;
+    function apply() {
+      var q = f.value.trim().toLowerCase();
+      root.querySelectorAll(".an-section").forEach(function (sec) {
+        var shown = 0;
+        sec.querySelectorAll("li[data-path]").forEach(function (li) {
+          var hit = !q || li.getAttribute("data-path").toLowerCase().indexOf(q) >= 0;
+          li.hidden = !hit;
+          if (hit) shown++;
+        });
+        sec.hidden = shown === 0;
+        if (q && shown) sec.open = true;
+      });
+    }
+    f.addEventListener("input", apply);
+    apply();
+  }
   initCharts(document);
+  initFilter(document);
   if (window.anLive || !window.fetch) return;
   window.anLive = true;
   var lastInput = Date.now(), lastRun = Date.now();
@@ -197,8 +262,19 @@ When analytics is on, the edge counts HTML page views and daily visitors. No Jav
         .then(function (r) { return r.ok && r.headers.get("X-Carlos-Live") === "1" ? r.text() : null; })
         .then(function (html) {
           if (html === null || busy(el)) return;
+          // Keep what the reader set: the filter text and which groups are open.
+          var f = el.querySelector("[data-filter]"), q = f ? f.value : "";
+          var open = {};
+          el.querySelectorAll(".an-section").forEach(function (s) { open[s.getAttribute("data-section")] = s.open; });
           el.innerHTML = html;
+          el.querySelectorAll(".an-section").forEach(function (s) {
+            var k = s.getAttribute("data-section");
+            if (k in open) s.open = open[k];
+          });
+          var nf = el.querySelector("[data-filter]");
+          if (nf) nf.value = q;
           initCharts(el);
+          initFilter(el);
         })
         .catch(function () {});
     });

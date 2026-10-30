@@ -24,6 +24,10 @@ type DaySummary struct {
 	Visitors  int64     `json:"visitors"`
 	Hours     [24]int64 `json:"hours"`
 	Restarted bool      `json:"restarted"`
+	// Pages is the day's page views by page, merged across boxes and
+	// folded as the window's own Pages is. The console's pages view draws
+	// each page's days from it; the API leaves it out.
+	Pages map[string]int64 `json:"-"`
 }
 
 // Summary is what the tab and the API render: per-day rows plus totals.
@@ -40,6 +44,9 @@ type Summary struct {
 	Events         map[string]int64
 	Countries      map[string]int64
 	GeoSources     map[string]int64
+	BotNames       map[string]int64
+	Browsers       map[string]int64
+	Devices        map[string]int64
 	PagesApprox    bool
 	ReferersApprox bool
 	EventsApprox   bool
@@ -76,9 +83,11 @@ func ReadRange(ctx context.Context, s release.Store, sqid, app string, from, to 
 	sort.Strings(sum.Boxes)
 	pages, refs, events := NewTopK(), NewTopK(), NewTopK()
 	countries, sources := map[string]int64{}, map[string]int64{}
+	botNames, browsers, devices := map[string]int64{}, map[string]int64{}, map[string]int64{}
 	for _, date := range Dates(from, to) {
 		ds := DaySummary{Date: date}
 		vis := &HLL{}
+		dayPages := NewTopK()
 		for _, box := range sum.Boxes {
 			key, err := DayKey(sqid, app, box, date)
 			if err != nil {
@@ -107,10 +116,14 @@ func ReadRange(ctx context.Context, s release.Store, sqid, app string, from, to 
 				vis.Merge(v)
 			}
 			pages.Merge(TopKFrom(day.Pages))
+			dayPages.Merge(TopKFrom(day.Pages))
 			refs.Merge(TopKFrom(day.Referers))
 			events.Merge(TopKFrom(day.Events))
 			mergeCounts(countries, day.Countries, maxCountryKeys, nil)
 			mergeCounts(sources, day.GeoSources, maxGeoSourceKeys, attributed)
+			mergeCounts(botNames, day.BotNames, maxBotNameKeys, nil)
+			mergeCounts(browsers, day.Browsers, maxBrowserKeys, nil)
+			mergeCounts(devices, day.Devices, maxDeviceKeys, nil)
 			sum.Dropped.E = addDrops(sum.Dropped.E, day.Dropped.E)
 			sum.Dropped.A = addDrops(sum.Dropped.A, day.Dropped.A)
 			sum.Dropped.Flush += day.Dropped.Flush
@@ -119,6 +132,7 @@ func ReadRange(ctx context.Context, s release.Store, sqid, app string, from, to 
 		if !vis.Empty() {
 			ds.Visitors = int64(math.Round(vis.Count()))
 		}
+		ds.Pages = dayPages.Fold()
 		sum.Days = append(sum.Days, ds)
 		sum.PV += ds.PV
 		sum.Bots += ds.Bots
@@ -129,6 +143,7 @@ func ReadRange(ctx context.Context, s release.Store, sqid, app string, from, to 
 	sum.Referers, sum.ReferersApprox = refs.Fold(), refs.Approximate()
 	sum.Events, sum.EventsApprox = events.Fold(), events.Approximate()
 	sum.Countries, sum.GeoSources = countries, sources
+	sum.BotNames, sum.Browsers, sum.Devices = botNames, browsers, devices
 	return sum, nil
 }
 

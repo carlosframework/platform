@@ -28,5 +28,13 @@ func IsBot(ua string) bool {
 			return true
 		}
 	}
+	// A bot BotName names is a bot, even when no generic marker matches
+	// it (ChatGPT-User, Claude-User, Google-InspectionTool): naming and
+	// counting must agree.
+	for _, b := range botNames {
+		if strings.Contains(l, b.marker) {
+			return true
+		}
+	}
 	return false
 }

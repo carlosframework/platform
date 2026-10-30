@@ -51,6 +51,13 @@ type Day struct {
 	// spec §9): the provenance the attribution on the analytics page needs.
 	GeoSources map[string]int64 `json:"geo_sources,omitempty"`
 	Restarted  bool             `json:"restarted,omitempty"`
+	// BotNames counts bot requests by who sent them (agents.go: a name
+	// from a fixed list, never the user agent itself); Browsers and Devices
+	// count page views by browser family and device class. Absent from a
+	// day written by an edge before them.
+	BotNames map[string]int64 `json:"bot_names,omitempty"`
+	Browsers map[string]int64 `json:"browsers,omitempty"`
+	Devices  map[string]int64 `json:"devices,omitempty"`
 }
 
 // Delta is one flush batch from one box for one app-day.
@@ -69,6 +76,10 @@ type Delta struct {
 	// spec §9), bounded by boundedAdd.
 	Countries  map[string]int64
 	GeoSources map[string]int64
+	// BotNames, Browsers and Devices: see Day.
+	BotNames map[string]int64
+	Browsers map[string]int64
+	Devices  map[string]int64
 
 	// requeued marks a delta that has already been through one failed
 	// flush (internal/analytics.Meter.Requeue). Not serialised: it never
@@ -144,6 +155,9 @@ func (d *Day) Merge(x Delta) (bool, error) {
 	d.Restarted = d.Restarted || x.Restarted
 	d.Countries = mergeCounts(d.Countries, x.Countries, maxCountryKeys, nil)
 	d.GeoSources = mergeCounts(d.GeoSources, x.GeoSources, maxGeoSourceKeys, attributed)
+	d.BotNames = mergeCounts(d.BotNames, x.BotNames, maxBotNameKeys, nil)
+	d.Browsers = mergeCounts(d.Browsers, x.Browsers, maxBrowserKeys, nil)
+	d.Devices = mergeCounts(d.Devices, x.Devices, maxDeviceKeys, nil)
 	d.Seq[x.Box] = x.Seq
 	return true, nil
 }
@@ -204,6 +218,11 @@ func UpsertDay(ctx context.Context, s release.Store, sqid, app string, x Delta) 
 const (
 	maxCountryKeys   = 300
 	maxGeoSourceKeys = 8
+	// The agent names come from fixed lists, so these only bound a day
+	// written by something else.
+	maxBotNameKeys = 100
+	maxBrowserKeys = 20
+	maxDeviceKeys  = 8
 )
 
 // attributed reports whether a database type carries an attribution the

@@ -243,7 +243,6 @@ type analyticsWindow struct {
 	Insights []string
 	Pages    []shareRow
 	Referers []shareRow
-	Events   []shareRow
 	// Countries is the top 10 plus the rest (geoip spec §9).
 	Countries []shareRow
 	// Restarts is restartNote's sentence, "" when no edge restarted.
@@ -251,6 +250,14 @@ type analyticsWindow struct {
 	// Date is the day a day view shows (Range "day"), with the days either
 	// side that can be opened (dayNeighbours).
 	Date, Prev, Next string
+	// PagesMore and ReferersMore are the rows past the tab's first 25,
+	// shown in full by the pages view (Sections) or counted.
+	PagesMore, ReferersMore int
+	PagesTotal              int64 // pages counted, not the overflow row
+	// Browsers and Devices are page views by browser family and device
+	// class; Bots is bot requests by name (internal/analytics agents.go).
+	Browsers, Devices, Bots []shareRow
+	Sections                []pageSection
 }
 
 // HasData reports whether the window holds anything counted. With analytics
@@ -463,14 +470,23 @@ func (s *Server) readAnalyticsFor(ctx context.Context, sqid, app string, q analy
 		return out, nil
 	}
 	from, to := analyticsQuerySpan(q, now)
-	key := sqid + "/" + app + "/" + rng + "/" + q.Date + "/" + now.UTC().Format("2006-01-02")
+	key := sqid + "/" + app + "/" + rng + "/" + q.Date + "/" + q.Show + "/" + now.UTC().Format("2006-01-02")
+	read := func() (analytics.Summary, error) {
+		sum, err := s.readAnalyticsRange(ctx, sqid, app, from, to, now)
+		// Each day's page counts are for the pages view's trends only: up
+		// to 500 pages a day is not worth holding for any other view.
+		if q.Show != showPages {
+			for i := range sum.Days {
+				sum.Days[i].Pages = nil
+			}
+		}
+		return sum, err
+	}
 	var sum analytics.Summary
 	if memo == nil {
-		sum, err = s.readAnalyticsRange(ctx, sqid, app, from, to, now)
+		sum, err = read()
 	} else {
-		sum, err = memo.load(ctx, key, now, func() (analytics.Summary, error) {
-			return s.readAnalyticsRange(ctx, sqid, app, from, to, now)
-		})
+		sum, err = memo.load(ctx, key, now, read)
 	}
 	if err != nil {
 		return out, err
@@ -486,10 +502,20 @@ func (s *Server) readAnalyticsFor(ctx context.Context, sqid, app string, q analy
 	}
 	out.Chart = buildTrafficChart(shape, sum, now)
 	out.Insights = analyticsInsights(shape, sum, now)
-	out.Pages = shareRows(sum.Pages, pageLabel)
-	out.Referers = shareRows(sum.Referers, refererLabel)
-	out.Events = shareRows(sum.Events, pageLabel)
+	out.Pages, out.PagesMore = capRows(shareRows(sum.Pages, pageLabel), topRows)
+	out.Referers, out.ReferersMore = capRows(shareRows(sum.Referers, refererLabel), topRows)
+	for k := range sum.Pages {
+		if k != analytics.OtherKey {
+			out.PagesTotal++
+		}
+	}
+	if q.Show == showPages {
+		out.Sections = buildPageSections(sum, rng == range7d || rng == range30d)
+	}
 	out.Countries = shareRows(geoCountries(sum.Countries), countryLabel)
+	out.Browsers = shareRows(sum.Browsers, nil)
+	out.Devices = shareRows(sum.Devices, nil)
+	out.Bots = shareRows(sum.BotNames, botLabel)
 	out.Restarts = restartNote(sum.Days, now)
 	return out, nil
 }

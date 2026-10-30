@@ -170,7 +170,7 @@ func TestAppAnalyticsPage(t *testing.T) {
 		t.Fatalf("%d %s", status, body)
 	}
 	// Off: the switch and the reading, and the numbers that exist already.
-	for _, want := range []string{"Analytics is off for this app", "No JavaScript, no cookie", "/pricing", "news.ycombinator.com", "signup", `class="an-chart an-chart-hour"`} {
+	for _, want := range []string{"Analytics is off for this app", "No JavaScript, no cookie", "/pricing", "news.ycombinator.com", `class="an-chart an-chart-hour"`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("page missing %q", want)
 		}

@@ -36,13 +36,26 @@ const analyticsDays = 30
 type analyticsQuery struct {
 	Range string // today | 7d | 30d | day
 	Date  string // YYYY-MM-DD when Range is day
+	Show  string // "pages" for every page in the period; "" for the tab
 }
+
+// showPages is the Show of the pages view.
+const showPages = "pages"
 
 // parseAnalyticsQuery reads ?date and ?range. A date in the last 30 UTC days
 // is that day; today's date is the today range; anything else falls back to
 // the range, and an unknown range to today. A page never 400s over its own
 // query string.
 func parseAnalyticsQuery(q url.Values, now time.Time) analyticsQuery {
+	out := parsePeriod(q, now)
+	if q.Get("show") == showPages {
+		out.Show = showPages
+	}
+	return out
+}
+
+// parsePeriod is the period half of parseAnalyticsQuery.
+func parsePeriod(q url.Values, now time.Time) analyticsQuery {
 	if d := q.Get("date"); d != "" {
 		if t, err := time.Parse("2006-01-02", d); err == nil && t.Format("2006-01-02") == d {
 			today := now.UTC().Truncate(24 * time.Hour)
@@ -62,10 +75,26 @@ func parseAnalyticsQuery(q url.Values, now time.Time) analyticsQuery {
 
 // values is the query as URL parameters, for the live door's address.
 func (q analyticsQuery) values() url.Values {
+	v := url.Values{"range": {q.Range}}
 	if q.Range == rangeDay {
-		return url.Values{"date": {q.Date}}
+		v = url.Values{"date": {q.Date}}
 	}
-	return url.Values{"range": {q.Range}}
+	if q.Show != "" {
+		v.Set("show", q.Show)
+	}
+	return v
+}
+
+// PagesLink and TabLink are the query strings of this period's pages view
+// and of its tab, for the "See all" and "Back" links.
+func (q analyticsQuery) PagesLink() string {
+	q.Show = showPages
+	return "?" + q.values().Encode()
+}
+
+func (q analyticsQuery) TabLink() string {
+	q.Show = ""
+	return "?" + q.values().Encode()
 }
 
 // dayNeighbours are the days either side of date that can be opened: ""

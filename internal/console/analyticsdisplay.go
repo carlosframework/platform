@@ -15,6 +15,7 @@ package console
 import (
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -312,6 +313,11 @@ func refererLabel(k string) (string, string, bool) {
 	return k, "", false
 }
 
+// botLabel mutes the bots no list names: they are the ones to look into.
+func botLabel(k string) (string, string, bool) {
+	return k, "", k == analytics.BotOther || k == analytics.BotNoUserAgent
+}
+
 // countryLabel is a Countries row: the country's name and its flag, the
 // two reserved buckets in words.
 func countryLabel(k string) (string, string, bool) {
@@ -465,4 +471,163 @@ func restartNote(days []analytics.DaySummary, now time.Time) string {
 	default:
 		return fmt.Sprintf("The edge restarted on %d of these days. Counts it had not saved yet may be missing for each of them. Those days are marked under the chart.", n)
 	}
+}
+
+// topRows is how many rows the tab's Top pages and Referrers show; the
+// pages view shows every page.
+const topRows = 25
+
+// capRows keeps the first n rows that are pages, referrers or countries,
+// and counts the rest (the overflow row included). The overflow row is the
+// last row sortedKV gives, so a cut list never shows "Everything else" for
+// a remainder it is not.
+func capRows(rows []shareRow, n int) ([]shareRow, int) {
+	if len(rows) <= n {
+		return rows, 0
+	}
+	return rows[:n], len(rows) - n
+}
+
+// pageSection is one group of the pages view: the pages under one top
+// folder, "/" for the pages at the top level.
+type pageSection struct {
+	Name  string // "/blog/", or "/" for the top level
+	Label string // what the heading says
+	Views int64
+	Share string
+	Bar   float64
+	Pages []pageRow
+	Count int64 // len(Pages), for the heading
+	Open  bool  // shown open: small groups, and the biggest
+}
+
+// pageRow is one page of a section, with its views on each day of the
+// window as Spark, the points of a small line ("" for a one-day view).
+type pageRow struct {
+	Path  string
+	Label string
+	Views int64
+	Share string
+	Spark string
+	Muted bool
+}
+
+// sectionOf is the group a page belongs to: its first folder ("/blog/",
+// "/blog/post/" and "/blog/post.html" are all in "/blog/"), else the top
+// level ("/", "/ai.html"). buildPageSections folds a folder that holds only
+// its own index ("/faq/" alone) back into the top level. The overflow row
+// is a group of its own, last.
+func sectionOf(p string) string {
+	if p == analytics.OtherKey {
+		return analytics.OtherKey
+	}
+	rest := strings.TrimPrefix(p, "/")
+	i := strings.IndexByte(rest, '/')
+	if i < 0 {
+		return "/"
+	}
+	return "/" + rest[:i+1]
+}
+
+// buildPageSections groups every page of the window by sectionOf, biggest
+// group first, pages biggest first within a group. daily draws each page's
+// line from its days (a multi-day window); a one-day view has none.
+func buildPageSections(sum analytics.Summary, daily bool) []pageSection {
+	var total int64
+	for _, v := range sum.Pages {
+		total += v
+	}
+	if total == 0 {
+		return nil
+	}
+	bySection := map[string]*pageSection{}
+	var order []string
+	for _, kv := range sortedKV(sum.Pages) {
+		name := sectionOf(kv.Key)
+		sec, ok := bySection[name]
+		if !ok {
+			sec = &pageSection{Name: name, Label: name}
+			switch name {
+			case "/":
+				sec.Label = "Top level"
+			case analytics.OtherKey:
+				sec.Label = "Everything else"
+			}
+			bySection[name] = sec
+			order = append(order, name)
+		}
+		label, _, muted := pageLabel(kv.Key)
+		row := pageRow{Path: kv.Key, Label: label, Views: kv.Value, Share: sharePct(kv.Value, total), Muted: muted}
+		if daily && kv.Key != analytics.OtherKey {
+			row.Spark = pageSpark(kv.Key, sum.Days)
+		}
+		sec.Pages = append(sec.Pages, row)
+		sec.Views += kv.Value
+	}
+	out := make([]pageSection, 0, len(order))
+	var top *pageSection
+	for _, name := range order {
+		sec := bySection[name]
+		if name != "/" && name != analytics.OtherKey && len(sec.Pages) == 1 && sec.Pages[0].Path == name {
+			// A folder of one, its own index: a top-level page.
+			if top = bySection["/"]; top == nil {
+				top = &pageSection{Name: "/", Label: "Top level"}
+				bySection["/"] = top
+				order = append(order, "/")
+			}
+			top.Pages = append(top.Pages, sec.Pages[0])
+			top.Views += sec.Views
+			delete(bySection, name)
+		}
+	}
+	for _, name := range order {
+		if sec, ok := bySection[name]; ok {
+			sort.SliceStable(sec.Pages, func(i, j int) bool { return sec.Pages[i].Views > sec.Pages[j].Views })
+			out = append(out, *sec)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if a, b := out[i].Name == analytics.OtherKey, out[j].Name == analytics.OtherKey; a != b {
+			return b
+		}
+		return out[i].Views > out[j].Views
+	})
+	most := out[0].Views
+	for i := range out {
+		out[i].Count = int64(len(out[i].Pages))
+		out[i].Share = sharePct(out[i].Views, total)
+		out[i].Bar = round2(float64(out[i].Views) / float64(most) * 100)
+		out[i].Open = i == 0 || len(out[i].Pages) <= 10
+	}
+	return out
+}
+
+// pageSpark is a page's views on each day of days as polyline points on a
+// 60 x 16 box, scaled to its own busiest day. A page seen on one day only
+// still draws a line, flat but for that day.
+func pageSpark(p string, days []analytics.DaySummary) string {
+	if len(days) < 2 {
+		return ""
+	}
+	var peak int64
+	for _, d := range days {
+		if v := d.Pages[p]; v > peak {
+			peak = v
+		}
+	}
+	if peak == 0 {
+		return ""
+	}
+	var b strings.Builder
+	step := 60.0 / float64(len(days)-1)
+	for i, d := range days {
+		if i > 0 {
+			b.WriteByte(' ')
+		}
+		y := 15 - float64(d.Pages[p])/float64(peak)*14
+		b.WriteString(strconv.FormatFloat(round2(float64(i)*step), 'f', -1, 64))
+		b.WriteByte(',')
+		b.WriteString(strconv.FormatFloat(round2(y), 'f', -1, 64))
+	}
+	return b.String()
 }
