@@ -260,7 +260,14 @@ func testPersonalSub(id, customer, sqid, status string, packs map[string]int64) 
 // account bound to customer cus_1.
 func newBillingFixture(t *testing.T) *billingFixture {
 	t.Helper()
-	fx := newConsoleFixture(t)
+	return newBillingFixtureWith(t, consoleFixtureOptions{WithKey: true})
+}
+
+// newBillingFixtureWith is newBillingFixture over the console fixture o
+// describes.
+func newBillingFixtureWith(t *testing.T, o consoleFixtureOptions) *billingFixture {
+	t.Helper()
+	fx := newConsoleFixtureWith(t, o)
 	fake := enableBilling(t, fx.srv)
 	acct := planAccount(t, fx, 501)
 	if err := fx.st.SetBillingCustomer(acct.ID, "cus_1", billingNow); err != nil {

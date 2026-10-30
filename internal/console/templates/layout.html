@@ -653,8 +653,9 @@
   .plan-card:has(input:checked) .plan-incl { border-top-color: var(--accent-soft); }
   /* Packs: one row each, the name and what one adds, a quantity, a price.
      The quantity box is wide enough for its maximum and steps by one. */
-  .buy h3 { margin: 0 0 0.2rem; }
-  .buy h3 + .small { margin: 0 0 0.75rem; }
+  .buy h3 { margin: 0; }
+  .buy .packs-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0.2rem 1rem; margin: 0 0 0.2rem; }
+  .buy .packs-head + .small { margin: 0 0 0.75rem; }
   table.packs { margin: 0; }
   .packs tr:first-child td { border-top: 1px solid var(--rule); }
   .packs td { padding: 0.75rem 1.25rem 0.75rem 0; vertical-align: middle; }
@@ -673,6 +674,30 @@
   }
   .packs input[type=number]:hover { border-color: var(--ink); }
   .packs input[type=number]:focus-visible { border-color: var(--accent); outline: 2px solid var(--accent); outline-offset: 1px; }
+  /* Usage beside a limit (billingusage.go), as the plan-limits pass last
+     measured it: quiet figures in the muted ink. From 80% of the limit the
+     figure takes the ink and a warn dot; past it, the bad ink and a bad
+     dot. The weight and the dot carry it as well as the colour. */
+  .use { font-variant-numeric: tabular-nums; }
+  .use-warn, .use-over { font-weight: 600; }
+  .use-warn { color: var(--ink); }
+  .use-over { color: var(--bad); }
+  .use-warn::before, .use-over::before {
+    content: ""; display: inline-block; width: 0.45rem; height: 0.45rem; margin: 0 0.4rem 0.1em 0;
+    border-radius: 50%; background: var(--warn); vertical-align: middle;
+  }
+  .use-over::before { background: var(--bad); }
+  .packs td:first-child .use { margin-top: 0.15rem; }
+  .plan-incl .use { margin-left: auto; padding-left: 0.5rem; white-space: nowrap; }
+  .usage-asof { margin: 0; }
+  .packs-head .usage-asof { font-size: 0.82rem; }
+  /* The summary's usage, when no pack row carries it: a row of figures
+     under the plan, its as-of line beneath. */
+  .billing-usage { flex: 1 1 100%; padding: 0.9rem 0 0; border-top: 1px solid var(--rule); }
+  .billing-usage dl { display: flex; flex-wrap: wrap; gap: 0.6rem 2.75rem; margin: 0 0 0.6rem; }
+  .billing-usage dt { font-size: 0.82rem; color: var(--muted); }
+  .billing-usage dd { margin: 0; font-size: 0.95rem; }
+  .billing-usage .usage-asof { font-size: 0.82rem; }
 
   /* Analytics (app_analytics.html, and the Overview's traffic card). The
      chart is the page's one loud element; everything around it stays in

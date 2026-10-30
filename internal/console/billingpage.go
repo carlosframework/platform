@@ -50,6 +50,9 @@ type billingPageInput struct {
 	Problems               []string   // open problem reasons
 	Retiring, Ready, Owner bool
 	Now                    time.Time
+	// Caps is the plan-limits pass's rows for the account (plan_cap_state),
+	// the usage the page shows (billingusage.go).
+	Caps []capState
 }
 
 // billingPageState is the page's decision: a billingCopy notice key ("" for
@@ -200,9 +203,12 @@ type billingView struct {
 	// it gives the account today.
 	Plan     string
 	Facts    []string
-	Includes []string
+	Includes []billingInclude
 	limits   *plans.Limits // the limits Includes lists, nil for none
 	Offers   billingOffers
+	// Usage is the account's use as the plan-limits pass last measured it,
+	// nil when it has measured nothing this period (addUsage).
+	Usage *billingUsageView
 	// Success is the screen that replaces the page after a completed
 	// purchase, nil for none (billingSuccessFor).
 	Success   *billingSuccess
@@ -262,7 +268,15 @@ type billingPlanOption struct {
 	Prices, Totals []billingPrice
 	// Includes is a few of the plan's limits for this account today
 	// (planIncludes).
-	Includes []string
+	Includes []billingInclude
+}
+
+// billingInclude is one limit a plan card or the summary lists, and on a
+// plan card's apps and instances the account's use beside it (addUsage).
+type billingInclude struct {
+	Text    string
+	Use     *billingUse
+	running bool // the apps and instances line
 }
 
 type billingPackInput struct {
@@ -270,6 +284,7 @@ type billingPackInput struct {
 	Label, Adds string         // the pack as the page names it, and what one adds
 	Prices      []billingPrice // the purchase form's, one per currency it can submit
 	Max, Value  int
+	Use         *billingUse // the account's use of the limit the pack raises (addUsage)
 }
 
 type billingCurrencyOption struct {
@@ -306,6 +321,9 @@ func (s *Server) billingPageInputFor(acct *Account, role string, now time.Time) 
 		return in, err
 	}
 	if in.Retiring, err = s.store.BillingRetiring(acct.ID, now); err != nil {
+		return in, err
+	}
+	if in.Caps, err = s.store.CapStates(acct.ID); err != nil {
 		return in, err
 	}
 	return in, nil
@@ -448,6 +466,7 @@ func (s *Server) billingViewFor(r *http.Request, in billingPageInput, st billing
 	if v.Offers.Change && b != nil {
 		v.Change = billingChange(cat, book, plan, packs, b.Currency)
 	}
+	addUsage(v, cat, in.Caps, members, in.Now)
 	if v.Offers.StartOver && in.Intent != nil {
 		ci := in.Intent
 		v.StartOver = []billingField{{"plan", ci.Plan}, {"currency", ci.Currency}}
@@ -702,22 +721,23 @@ func billingDate(t time.Time) string { return t.UTC().Format("2 January 2006") }
 // words `carlos accounts plan` uses: apps and instances, sleeps after,
 // disk per app, custom domains, and the member cap of a plan that has one
 // (maxMembers, 0 for none). A limit of 0 is left out.
-func planIncludes(l plans.Limits, maxMembers int) []string {
-	var out []string
+func planIncludes(l plans.Limits, maxMembers int) []billingInclude {
+	var out []billingInclude
+	add := func(text string) { out = append(out, billingInclude{Text: text}) }
 	if l.RunningThings > 0 {
-		out = append(out, fmt.Sprintf(billingCopy["limit.running"], billingCount(int64(l.RunningThings))))
+		out = append(out, billingInclude{Text: fmt.Sprintf(billingCopy["limit.running"], billingCount(int64(l.RunningThings))), running: true})
 	}
 	if l.IdleSeconds > 0 {
-		out = append(out, fmt.Sprintf(billingCopy["limit.idle"], billingDuration(l.IdleSeconds)))
+		add(fmt.Sprintf(billingCopy["limit.idle"], billingDuration(l.IdleSeconds)))
 	}
 	if l.DiskBytes > 0 {
-		out = append(out, fmt.Sprintf(billingCopy["limit.disk"], billingBytes(l.DiskBytes)))
+		add(fmt.Sprintf(billingCopy["limit.disk"], billingBytes(l.DiskBytes)))
 	}
 	if l.CustomDomains {
-		out = append(out, billingCopy["limit.domains"])
+		add(billingCopy["limit.domains"])
 	}
 	if maxMembers > 0 {
-		out = append(out, fmt.Sprintf(billingCopy["limit.members"], maxMembers))
+		add(fmt.Sprintf(billingCopy["limit.members"], maxMembers))
 	}
 	return out
 }

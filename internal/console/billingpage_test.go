@@ -137,7 +137,14 @@ type billingPageFixture struct {
 
 func newBillingPageFixture(t *testing.T) *billingPageFixture {
 	t.Helper()
-	bf := newBillingFixture(t)
+	return newBillingPageFixtureWith(t, consoleFixtureOptions{WithKey: true})
+}
+
+// newBillingPageFixtureWith is newBillingPageFixture over the console
+// fixture o describes.
+func newBillingPageFixtureWith(t *testing.T, o consoleFixtureOptions) *billingPageFixture {
+	t.Helper()
+	bf := newBillingFixtureWith(t, o)
 	bf.srv.billing.ready.Store(true)
 	bf.setUser("owner" + bf.acct.Sqid + "@example.com")
 	c := newBrowser(t)

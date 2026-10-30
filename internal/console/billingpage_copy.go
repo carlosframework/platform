@@ -163,4 +163,18 @@ var billingCopy = map[string]string{
 	"done.packs.title":   "Your packs are ready",
 	"done.packs.lede":    "Your packs are ready to use on %s.",
 	"done.packs.flash":   "Your packs are ready to use.",
+
+	// The account's usage beside the packs and plan cards, from the
+	// plan-limits pass (2026-10-29). copy approved by Paul 2026-10-30.
+	"usage.of":              "%s of %s used",
+	"usage.of_today":        "%s of %s used today",
+	"usage.of_month":        "%s of %s used this month",
+	"usage.unknown":         "Usage not known yet",
+	"usage.disk":            "Up to %s per app",
+	"usage.you_use":         "You use %s",
+	"usage.as_of":           "Usage as of %s",
+	"usage.label.running":   "Apps and instances",
+	"usage.label.storage":   "Object storage",
+	"usage.label.email":     "Email",
+	"usage.label.bandwidth": "Bandwidth",
 }

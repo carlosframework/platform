@@ -19,9 +19,17 @@
     </ul>{{end}}
   </div>
   {{if .Includes}}<ul class="billing-includes">
-    {{range .Includes}}<li>{{icon "check"}}<span>{{.}}</span></li>
+    {{range .Includes}}<li>{{icon "check"}}<span>{{.Text}}</span></li>
     {{end}}
   </ul>{{end}}
+  {{/* The usage, here only when no pack row carries it (billingusage.go). */}}
+  {{with .Usage}}{{if .Rows}}<div class="billing-usage">
+    <dl>
+      {{range .Rows}}<div><dt>{{.Label}}</dt><dd class="use{{if .Use.Level}} use-{{.Use.Level}}{{end}}">{{.Use.Text}}</dd></div>
+      {{end}}
+    </dl>
+    <p class="small usage-asof">{{.AsOf}}</p>
+  </div>{{end}}{{end}}
 </section>
 {{/* The offered actions, in decideBillingPage's order. */}}
 {{range .Actions}}
@@ -76,17 +84,20 @@
       {{end}}</span>
     </p>
     {{if .Includes}}<ul class="plan-incl" id="plan-{{.Name}}-incl">
-      {{range .Includes}}<li>{{icon "check"}}<span>{{.}}</span></li>
+      {{range .Includes}}<li>{{icon "check"}}<span>{{.Text}}</span>{{with .Use}}<span class="small use{{if .Level}} use-{{.Level}}{{end}}">{{.Text}}</span>{{end}}</li>
       {{end}}
     </ul>{{end}}
   </div>
   {{end}}</fieldset>
-  {{if .Packs}}<h3 id="packs-title">{{billingText "packs.title"}}</h3>
+  {{if .Packs}}<div class="packs-head">
+    <h3 id="packs-title">{{billingText "packs.title"}}</h3>
+    {{with $.Billing.Usage}}{{if not .Rows}}<p class="small usage-asof">{{.AsOf}}</p>{{end}}{{end}}
+  </div>
   <p class="small">{{billingText "packs.lede"}}</p>
   <div class="tablewrap">
   <table class="packs" aria-labelledby="packs-title">
     {{range .Packs}}<tr data-pack="{{.Name}}">
-      <td><label for="pack-{{.Name}}">{{.Label}}</label>{{if .Adds}}<span class="small" id="pack-{{.Name}}-adds">{{.Adds}}</span>{{end}}</td>
+      <td><label for="pack-{{.Name}}">{{.Label}}</label>{{if .Adds}}<span class="small" id="pack-{{.Name}}-adds">{{.Adds}}</span>{{end}}{{with .Use}}<span class="small use{{if .Level}} use-{{.Level}}{{end}}">{{.Text}}</span>{{end}}</td>
       <td><input type="number" id="pack-{{.Name}}" name="pack_{{.Name}}" min="0" max="{{.Max}}" step="1" value="{{.Value}}" inputmode="numeric" data-select{{if .Adds}} aria-describedby="pack-{{.Name}}-adds"{{end}}></td>
       <td>{{range .Prices}}<span class="small price price-{{.Code}}" data-currency="{{.Code}}">{{.Text}}</span>
       {{end}}</td>
@@ -100,11 +111,14 @@
 </form>
 {{end}}{{end}}
 {{if eq . "change"}}{{with $.Billing.Change}}
-{{if .Packs}}<h2 id="packs-title">{{billingText "packs.title"}}</h2>
+{{if .Packs}}<div class="sectionhead packs-head">
+  <h2 id="packs-title">{{billingText "packs.title"}}</h2>
+  {{with $.Billing.Usage}}{{if not .Rows}}<p class="small usage-asof">{{.AsOf}}</p>{{end}}{{end}}
+</div>
 <div class="tablewrap">
 <table class="packs packs-change" aria-labelledby="packs-title">
-  {{range .Packs}}<tr>
-    <td><label for="change-{{.Name}}">{{.Label}}</label>{{if .Adds}}<span class="small" id="change-{{.Name}}-adds">{{.Adds}}</span>{{end}}</td>
+  {{range .Packs}}<tr data-pack="{{.Name}}">
+    <td><label for="change-{{.Name}}">{{.Label}}</label>{{if .Adds}}<span class="small" id="change-{{.Name}}-adds">{{.Adds}}</span>{{end}}{{with .Use}}<span class="small use{{if .Level}} use-{{.Level}}{{end}}">{{.Text}}</span>{{end}}</td>
     <td class="small">{{.Price}}</td>
     <td><form method="post" action="{{$.Base}}/billing/change">
       <input type="hidden" name="csrf" value="{{$.CSRF}}">
