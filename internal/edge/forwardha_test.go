@@ -16,6 +16,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -59,9 +60,12 @@ var fwBigBody = strings.Repeat("<p>forwarded and compressible</p>\n", 2048)
 var fwHosts = []string{fwHost, fwGatedHost, fwAssetHost, fwRateHost, fwLegacyHost}
 
 // fwAct is a box's activator: it wakes nothing (the route's TCP upstream
-// answers) and, as an HAForwarder, names target and keeps every note.
+// answers) and, as an HAForwarder, names target (or refuses, when refuse is
+// set) and keeps every note.
 type fwAct struct {
 	target string
+	refuse bool
+	gen    uint64
 	asked  atomic.Int64
 	mu     sync.Mutex
 	notes  []fwNote
@@ -87,10 +91,11 @@ func (a *fwAct) ServeHTTP(w http.ResponseWriter, r *http.Request, _ registry.Rou
 	return false
 }
 func (a *fwAct) RetireExcept(map[string]bool) {}
-func (a *fwAct) ForwardTarget(_ context.Context, _ registry.Route) string {
+func (a *fwAct) ForwardTarget(_ context.Context, _ registry.Route) ForwardDecision {
 	a.asked.Add(1)
-	return a.target
+	return ForwardDecision{Ref: a.target, Refuse: a.refuse, Gen: a.gen}
 }
+
 func (a *fwAct) NoteForward(host string, res ForwardResult) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -469,7 +474,7 @@ func TestFrontForwardReachesTheHolder(t *testing.T) {
 	if got := x.bAct.asked.Load(); got != 0 {
 		t.Fatalf("betty asked its activator %d times for a hop, want 0", got)
 	}
-	x.wantNote(t, fwNote{fwHost, ForwardResult{Outcome: ForwardDone, Status: http.StatusOK}})
+	x.wantNote(t, fwNote{fwHost, ForwardResult{Outcome: ForwardDone, Ref: "betty", Status: http.StatusOK}})
 }
 
 func TestFrontForwardRunsNoLocalStep(t *testing.T) {
@@ -603,6 +608,319 @@ func TestFrontForwardRunsNoLocalStep(t *testing.T) {
 	})
 }
 
+// The activator's refusal (a suspect holder, which did not answer a forward
+// moments ago) is answered at the front door as an unreachable forward is:
+// 503, Retry-After: 10, the same body, and nothing else. No dial, no note,
+// no request to either box's app, and no per-request step on either box:
+// not the gate, the asset cache, the guards, the rate limit, usage,
+// analytics or request records.
+func TestFrontForwardSuspectRefusalRunsNoLocalStep(t *testing.T) {
+	x := newFwScene(t, fwOpts{})
+	x.aAct.refuse = true
+	var dials atomic.Int64
+	old := forwardDial
+	forwardDial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dials.Add(1)
+		return old(ctx, network, addr)
+	}
+	t.Cleanup(func() { forwardDial = old })
+	cookie := gate.CookieName + "=" + gate.Mint(fwGatedHost, x.hash, time.Now().Add(time.Hour))
+	calls := x.b.calls.Load()
+	cases := []struct {
+		name, host, path string
+		hdr              []string
+	}{
+		{"plain", fwHost, "/", nil},
+		{"gated without the cookie", fwGatedHost, "/in", nil},
+		{"gated with the cookie", fwGatedHost, "/in", []string{"Cookie", cookie}},
+		{"asset", fwAssetHost, "/assets/app.js", nil},
+		{"watched path", fwHost, "/.env", nil},
+		{"rate 1", fwRateHost, "/", nil},
+		{"rate 2", fwRateHost, "/", nil},
+	}
+	for _, c := range cases {
+		resp, body := x.fetch(t, c.host, c.path, c.hdr...)
+		if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") != "10" ||
+			body != "instance is waking elsewhere; retry shortly\n" {
+			t.Fatalf("%s = %d Retry-After %q %q, want the front door's 503", c.name, resp.StatusCode, resp.Header.Get("Retry-After"), body)
+		}
+		if v := resp.Header.Values(holderHeader); len(v) != 0 {
+			t.Fatalf("%s: %s = %q, want none", c.name, holderHeader, v)
+		}
+		annie, betty := x.take(t, c.host)
+		wantNothing(t, c.name, annie)
+		wantNothing(t, c.name, betty)
+	}
+	if n := dials.Load(); n != 0 {
+		t.Fatalf("%d dials, want none", n)
+	}
+	if n := x.b.calls.Load() - calls; n != 0 {
+		t.Fatalf("betty saw %d requests, want none", n)
+	}
+	if notes := x.aAct.noted(); len(notes) != 0 {
+		t.Fatalf("notes = %+v, want none: nothing was forwarded", notes)
+	}
+	if got := x.aAct.asked.Load(); got != int64(len(cases)) {
+		t.Fatalf("annie asked its activator %d times, want %d", got, len(cases))
+	}
+	if n, m := x.aApp.n.Load(), x.bApp.n.Load(); n != 0 || m != 0 {
+		t.Fatalf("the apps saw %d and %d requests, want none", n, m)
+	}
+	if s := x.aStore.Stats(); s.Entries != 0 || s.Reserved != 0 {
+		t.Fatalf("annie's asset store holds %+v", s)
+	}
+}
+
+// The decision's Gen comes back in the forward's note.
+func TestForwardHANoteCarriesTheGen(t *testing.T) {
+	x := newFwScene(t, fwOpts{})
+	x.aAct.gen = 7
+	if resp, _ := x.fetch(t, fwHost, "/"); resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET = %d", resp.StatusCode)
+	}
+	x.wantNote(t, fwNote{fwHost, ForwardResult{Outcome: ForwardDone, Ref: "betty", Gen: 7, Status: http.StatusOK}})
+}
+
+// The forward transport's dial gate: one dial in flight per holder address.
+// Dials that arrive meanwhile wait for it; a failure answers them, and every
+// dial until its forwardDialTimeout runs out, with no dial of their own; a
+// success lets each dial its own.
+func TestForwardDialGate(t *testing.T) {
+	ctx := context.Background()
+	t.Run("a failure answers its waiters and what follows", func(t *testing.T) {
+		g := &forwardDialGate{}
+		var dials atomic.Int64
+		release := make(chan struct{})
+		refused := errors.New("connection refused")
+		connect := func(context.Context) (net.Conn, error) {
+			if dials.Add(1) == 1 {
+				<-release
+			}
+			return nil, refused
+		}
+		errs := make(chan error, 20)
+		for range 20 {
+			go func() { _, err := g.dial(ctx, connect); errs <- err }()
+		}
+		laWaitFor(t, "the first dial", func() bool { return dials.Load() == 1 })
+		time.Sleep(50 * time.Millisecond)
+		if n := dials.Load(); n != 1 {
+			t.Fatalf("%d dials in flight, want 1", n)
+		}
+		close(release)
+		for range 20 {
+			if err := <-errs; !errors.Is(err, refused) {
+				t.Fatalf("a waiter got %v, want the dial's error", err)
+			}
+		}
+		if _, err := g.dial(ctx, connect); !errors.Is(err, refused) || dials.Load() != 1 {
+			t.Fatalf("a dial right after the failure: %v with %d dials, want the failure and 1", err, dials.Load())
+		}
+		g.mu.Lock()
+		g.last.until = time.Now() // the failure's time is up
+		g.mu.Unlock()
+		g.dial(ctx, connect)
+		if n := dials.Load(); n != 2 {
+			t.Fatalf("after the failure's time: %d dials, want 2", n)
+		}
+	})
+	t.Run("a waiter out of time behind a dial never reports it unreachable", func(t *testing.T) {
+		g := &forwardDialGate{}
+		var dials atomic.Int64
+		release := make(chan struct{})
+		connect := func(context.Context) (net.Conn, error) {
+			dials.Add(1)
+			<-release
+			a, b := net.Pipe()
+			b.Close()
+			return a, nil
+		}
+		first := make(chan error, 1)
+		go func() {
+			conn, err := g.dial(ctx, connect)
+			if conn != nil {
+				conn.Close()
+			}
+			first <- err
+		}()
+		laWaitFor(t, "the first dial", func() bool { return dials.Load() == 1 })
+		short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		defer cancel()
+		_, err := g.dial(short, connect)
+		if !errors.Is(err, errForwardDialQueued) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("a waiter out of time got %v, want errForwardDialQueued wrapping the deadline", err)
+		}
+		var connectErr *forwardConnectError
+		if errors.As(err, &connectErr) {
+			t.Fatalf("the queued waiter's error %v is a connect failure", err)
+		}
+		close(release)
+		if err := <-first; err != nil {
+			t.Fatalf("the first dial: %v", err)
+		}
+		if n := dials.Load(); n != 1 {
+			t.Fatalf("%d dials, want 1: the waiter must not dial", n)
+		}
+	})
+	// countingConnect is a connect that records the most dials in flight at
+	// once; each dial n waits on hold(n), then answers with fail(n).
+	countingConnect := func(hold func(n int64), fail func(n int64) error) (func(context.Context) (net.Conn, error), *atomic.Int64, *atomic.Int64) {
+		var dials, inFlight, most atomic.Int64
+		return func(context.Context) (net.Conn, error) {
+			n := inFlight.Add(1)
+			defer inFlight.Add(-1)
+			for m := most.Load(); n > m && !most.CompareAndSwap(m, n); m = most.Load() {
+			}
+			d := dials.Add(1)
+			hold(d)
+			if err := fail(d); err != nil {
+				return nil, err
+			}
+			a, b := net.Pipe()
+			b.Close()
+			return a, nil
+		}, &dials, &most
+	}
+	t.Run("after a success the next waiter takes the gate", func(t *testing.T) {
+		g := &forwardDialGate{}
+		release := []chan struct{}{make(chan struct{}), make(chan struct{})}
+		gone := errors.New("connection refused")
+		connect, dials, most := countingConnect(
+			func(n int64) {
+				if n <= 2 {
+					<-release[n-1]
+				}
+			},
+			func(n int64) error {
+				if n == 2 {
+					return gone
+				}
+				return nil
+			})
+		type result struct {
+			conn net.Conn
+			err  error
+		}
+		results := make(chan result, 5)
+		for range 5 {
+			go func() {
+				conn, err := g.dial(ctx, connect)
+				if conn != nil {
+					conn.Close()
+				}
+				results <- result{conn, err}
+			}()
+		}
+		laWaitFor(t, "the first dial", func() bool { return dials.Load() == 1 })
+		time.Sleep(50 * time.Millisecond)
+		if most.Load() != 1 || dials.Load() != 1 {
+			t.Fatalf("before the first connected: %d dials, %d at once; want 1 and 1", dials.Load(), most.Load())
+		}
+		close(release[0]) // the first connects
+		if r := <-results; r.err != nil {
+			t.Fatalf("the first dial: %v", r.err)
+		}
+		// The next waiter takes the gate; the rest keep waiting.
+		laWaitFor(t, "the second dial", func() bool { return dials.Load() == 2 })
+		time.Sleep(50 * time.Millisecond)
+		if most.Load() != 1 || dials.Load() != 2 {
+			t.Fatalf("after the first connected: %d dials, %d at once; want 2 and 1", dials.Load(), most.Load())
+		}
+		select {
+		case r := <-results:
+			t.Fatalf("a waiter returned %v while the second dial was held", r.err)
+		default:
+		}
+		close(release[1]) // the second fails: the holder is gone
+		for i := range 4 {
+			if r := <-results; !errors.Is(r.err, gone) {
+				t.Fatalf("waiter %d after the second dial failed: %v, want its error", i, r.err)
+			}
+		}
+		if dials.Load() != 2 || most.Load() != 1 {
+			t.Fatalf("%d dials, %d at once; want 2 and 1", dials.Load(), most.Load())
+		}
+	})
+	t.Run("a healthy burst dials one at a time", func(t *testing.T) {
+		g := &forwardDialGate{}
+		connect, dials, most := countingConnect(func(int64) { time.Sleep(5 * time.Millisecond) }, func(int64) error { return nil })
+		errs := make(chan error, 10)
+		for range 10 {
+			go func() {
+				conn, err := g.dial(ctx, connect)
+				if conn != nil {
+					conn.Close()
+				}
+				errs <- err
+			}()
+		}
+		for range 10 {
+			if err := <-errs; err != nil {
+				t.Fatalf("a dial to a healthy holder: %v", err)
+			}
+		}
+		if dials.Load() != 10 || most.Load() != 1 {
+			t.Fatalf("%d dials, %d at once; want one each, one at a time", dials.Load(), most.Load())
+		}
+	})
+	t.Run("a waiter's deadline bounds its queueing", func(t *testing.T) {
+		g := &forwardDialGate{}
+		release := make(chan struct{})
+		defer close(release)
+		go g.dial(ctx, func(context.Context) (net.Conn, error) {
+			<-release
+			a, b := net.Pipe()
+			b.Close()
+			return a, nil
+		})
+		laWaitFor(t, "the first dial", func() bool { g.mu.Lock(); defer g.mu.Unlock(); return g.last != nil })
+		wctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		_, err := g.dial(wctx, func(dctx context.Context) (net.Conn, error) { <-dctx.Done(); return nil, dctx.Err() })
+		if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > time.Second {
+			t.Fatalf("a queued waiter past its deadline: %v after %v", err, time.Since(start))
+		}
+	})
+	t.Run("a waiter's own deadline", func(t *testing.T) {
+		g := &forwardDialGate{}
+		release := make(chan struct{})
+		defer close(release)
+		go g.dial(ctx, func(context.Context) (net.Conn, error) { <-release; return nil, errors.New("late") })
+		laWaitFor(t, "the first dial", func() bool { g.mu.Lock(); defer g.mu.Unlock(); return g.last != nil })
+		wctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		defer cancel()
+		if _, err := g.dial(wctx, func(context.Context) (net.Conn, error) { t.Error("the waiter dialled"); return nil, nil }); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("a waiter past its deadline: %v", err)
+		}
+	})
+	t.Run("the dial outlives its caller's hang-up", func(t *testing.T) {
+		g := &forwardDialGate{}
+		cctx, cancel := context.WithCancel(ctx)
+		started := make(chan struct{})
+		var sawCancel atomic.Bool
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			g.dial(cctx, func(dctx context.Context) (net.Conn, error) {
+				close(started)
+				select {
+				case <-dctx.Done():
+					sawCancel.Store(true)
+				case <-time.After(100 * time.Millisecond):
+				}
+				return nil, errors.New("refused")
+			})
+		}()
+		<-started
+		cancel()
+		<-done
+		if sawCancel.Load() {
+			t.Fatal("the caller hanging up cancelled the dial its waiters share")
+		}
+	})
+}
+
 func TestForwardHAHolderLostHost(t *testing.T) {
 	x := newFwScene(t, fwOpts{bettyLacks: true})
 	resp, body := x.fetch(t, fwHost, "/")
@@ -612,7 +930,7 @@ func TestForwardHAHolderLostHost(t *testing.T) {
 	if v := resp.Header.Values(holderHeader); len(v) != 0 {
 		t.Fatalf("%s = %q, want none", holderHeader, v)
 	}
-	x.wantNote(t, fwNote{fwHost, ForwardResult{Outcome: ForwardDone, Status: http.StatusServiceUnavailable}})
+	x.wantNote(t, fwNote{fwHost, ForwardResult{Outcome: ForwardDone, Ref: "betty", Status: http.StatusServiceUnavailable}})
 	if n := x.aApp.n.Load(); n != 0 {
 		t.Fatalf("annie's app saw %d requests", n)
 	}
@@ -751,7 +1069,7 @@ func TestForwardHANotInView(t *testing.T) {
 	if n := x.b.calls.Load() - calls; n != 0 {
 		t.Fatalf("betty saw %d requests", n)
 	}
-	x.wantNote(t, fwNote{fwHost, ForwardResult{Outcome: ForwardNotInView}})
+	x.wantNote(t, fwNote{fwHost, ForwardResult{Outcome: ForwardNotInView, Ref: "carol"}})
 	// Served here, it is recorded here.
 	annie, _ := x.take(t, fwHost)
 	if annie.use.Requests != 1 || annie.use.HopRequests != 0 {
@@ -782,7 +1100,7 @@ func TestForwardHADialFailureIs503RetryTen(t *testing.T) {
 			t.Fatalf("the unreachable answer took %v, want about %v", took, forwardDialTimeout)
 		}
 		notes := x.aAct.noted()
-		if len(notes) == 0 || notes[len(notes)-1] != (fwNote{fwHost, ForwardResult{Outcome: ForwardUnreachable}}) {
+		if len(notes) == 0 || notes[len(notes)-1] != (fwNote{fwHost, ForwardResult{Outcome: ForwardUnreachable, Ref: "betty"}}) {
 			t.Fatalf("notes = %+v, want ForwardUnreachable last", notes)
 		}
 		if n := x.bApp.n.Load(); n != 0 {
@@ -838,6 +1156,32 @@ func TestForwardHADialFailureIs503RetryTen(t *testing.T) {
 	})
 }
 
+// TestForwardHAQueuedPastTheDeadlineIsNotUnreachable: a request that waited
+// out its deadline behind another request's dial gets the unreachable answer,
+// but the forward is not reported unreachable, so a healthy holder whose dials
+// are slow under a burst is never marked suspect by requests that never
+// dialled it.
+func TestForwardHAQueuedPastTheDeadlineIsNotUnreachable(t *testing.T) {
+	x := newFwScene(t, fwOpts{})
+	old := forwardDial
+	forwardDial = func(context.Context, string, string) (net.Conn, error) {
+		return nil, fmt.Errorf("%w: %w", errForwardDialQueued, context.DeadlineExceeded)
+	}
+	t.Cleanup(func() { forwardDial = old })
+	resp, body := x.fetch(t, fwHost, "/")
+	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") != "10" ||
+		body != "instance is waking elsewhere; retry shortly\n" {
+		t.Fatalf("GET = %d Retry-After %q %q, want the unreachable 503", resp.StatusCode, resp.Header.Get("Retry-After"), body)
+	}
+	notes := x.aAct.noted()
+	if len(notes) == 0 || notes[len(notes)-1] != (fwNote{fwHost, ForwardResult{Outcome: ForwardDone, Ref: "betty"}}) {
+		t.Fatalf("notes = %+v, want ForwardDone with no status last (not ForwardUnreachable)", notes)
+	}
+	if n := x.bApp.n.Load(); n != 0 {
+		t.Fatalf("betty's app saw %d requests", n)
+	}
+}
+
 func TestForwardHAReadsHolderHeader(t *testing.T) {
 	x := newFwScene(t, fwOpts{})
 	n := 0
@@ -856,7 +1200,7 @@ func TestForwardHAReadsHolderHeader(t *testing.T) {
 		if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get(holderHeader) != ref {
 			t.Fatalf("platform refusal = %d %s %q, want betty's 503 naming %s", resp.StatusCode, holderHeader, resp.Header.Get(holderHeader), ref)
 		}
-		note(t, ForwardResult{Outcome: ForwardDone, Status: http.StatusServiceUnavailable, Holder: ref})
+		note(t, ForwardResult{Outcome: ForwardDone, Ref: "betty", Status: http.StatusServiceUnavailable, Holder: ref})
 	}
 	// An app's own X-Carlos-Holder never leaves the holder: not to the
 	// client, not into the note.
@@ -871,7 +1215,7 @@ func TestForwardHAReadsHolderHeader(t *testing.T) {
 		if v := resp.Header.Values(holderHeader); len(v) != 0 {
 			t.Fatalf("app %s: the client received %s %q", tc.query, holderHeader, v)
 		}
-		note(t, ForwardResult{Outcome: ForwardDone, Status: tc.status})
+		note(t, ForwardResult{Outcome: ForwardDone, Ref: "betty", Status: tc.status})
 	}
 }
 
@@ -899,7 +1243,7 @@ func TestForwardHAAppHolderTrailerNeverReachesTheClient(t *testing.T) {
 			t.Fatalf("announced=%s: X-Kept trailer = %q, want 1 (trailers %v): trailers must still cross", announced, got, resp.Trailer)
 		}
 		notes := x.aAct.noted()
-		if len(notes) != i+1 || notes[i] != (fwNote{fwHost, ForwardResult{Outcome: ForwardDone, Status: http.StatusOK}}) {
+		if len(notes) != i+1 || notes[i] != (fwNote{fwHost, ForwardResult{Outcome: ForwardDone, Ref: "betty", Status: http.StatusOK}}) {
 			t.Fatalf("notes = %+v, want ForwardDone 200 with no holder", notes)
 		}
 	}
@@ -958,5 +1302,5 @@ func TestForwardHAUpgradeSwitchesProtocols(t *testing.T) {
 	}
 	c.Close()
 	laWaitFor(t, "the forward's note", func() bool { return len(x.aAct.noted()) == 1 })
-	x.wantNote(t, fwNote{fwHost, ForwardResult{Outcome: ForwardDone, Status: http.StatusSwitchingProtocols}})
+	x.wantNote(t, fwNote{fwHost, ForwardResult{Outcome: ForwardDone, Ref: "betty", Status: http.StatusSwitchingProtocols}})
 }

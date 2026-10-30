@@ -39,3 +39,4 @@ plan14-root-reads-rootfs-fleet-followups.tsv	78b7e7e30ad3ada44388a4ee16f3950ef88
 plan14-root-reads-rootfs-worker-exit.tsv	7ebc3871ee3c93ff168bfa62d23d6be5a970786c67a9b8aa813e8cc4e39b3d74
 plan14-root-reads-region-ha-p1b2.tsv	5b559ba7a42084908cb0fec08083bb2b9b3c9d960036fd10418f81e56304bb64
 plan14-root-reads-analytics-agents.tsv	5b559ba7a42084908cb0fec08083bb2b9b3c9d960036fd10418f81e56304bb64
+plan14-root-reads-region-ha-dead-holder-backoff.tsv	8f6a1865b0abcea9d4fb68232cc2a25263a106ec87f73bd4b3f2fb388971ebe5

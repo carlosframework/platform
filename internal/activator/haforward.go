@@ -24,11 +24,12 @@ import (
 // (answerForwarded).
 //
 // Nothing here can keep a host from being served for long. A named box
-// that is out of view, unreachable, answers "none", or answers 503 without
-// naming anyone is dropped at once, and the request is served here or
-// retried against a fresh read; a box that stops holding the host without
-// any of those answers it itself, as a verified hop it can wake for. The
-// hour's lifetime bounds the rest.
+// that is out of view, answers "none", or answers 503 without naming
+// anyone is dropped at once, and the request is served here or retried
+// against a fresh read; one that is unreachable is suspect for 10 s, and
+// the request after that reads afresh; a box that stops holding the host
+// without any of those answers it itself, as a verified hop it can wake
+// for. The hour's lifetime bounds the rest.
 
 var _ edge.HAForwarder = (*Service)(nil)
 
@@ -97,33 +98,28 @@ const holderReadTimeout = 2 * time.Second
 // a host whose read fails reads again.
 var holderReadErrLogged atomic.Int64
 
-// ForwardTarget names the box rt's request should be forwarded to, or ""
-// to serve it here: always "" for a host that is not born HA, or that is
-// awake or waking here (begin's own first look, a live entry). Otherwise
-// the cache answers; a miss reads the lock once, however many requests
-// miss together, and an unexpired HA lease of another box sets the entry,
+// ForwardTarget says what to do with rt's request: forward it to the box
+// that holds the host, refuse it while that box is suspect, or serve it
+// here. Always here for a host that is not born HA, or that is awake or
+// waking here (begin's own first look, a live entry). Otherwise the cache
+// answers; a miss reads the lock once, however many requests miss
+// together, and an unexpired HA lease of another box sets the entry,
 // anything else the negative one. A read that fails caches nothing.
-func (a *Service) ForwardTarget(ctx context.Context, rt registry.Route) string {
+func (a *Service) ForwardTarget(ctx context.Context, rt registry.Route) edge.ForwardDecision {
 	if !rt.HA {
-		return ""
+		return edge.ForwardDecision{}
 	}
 	r := holderReaderFor(a.backend, rt)
 	if r == nil {
-		return ""
+		return edge.ForwardDecision{}
 	}
 	a.mu.Lock()
 	here := a.entries[rt.Host] != nil
 	a.mu.Unlock()
 	if here {
-		return ""
+		return edge.ForwardDecision{}
 	}
-	if ref, positive, found := a.holders.get(rt.Host); found {
-		if positive {
-			return ref
-		}
-		return ""
-	}
-	return a.holders.resolve(ctx, rt.Host, func() (string, bool) {
+	ref, refuse, gen := a.holders.resolve(ctx, rt.Host, func() (string, bool) {
 		// The read is every queued caller's, not only this one's: detached
 		// from this request's cancellation, so one visitor hanging up does
 		// not fail the rest, and bounded on its own.
@@ -140,6 +136,7 @@ func (a *Service) ForwardTarget(ctx context.Context, rt registry.Route) string {
 		self, _ := boxSelfRef(a.backend)
 		return otherHolder(v, self, a.holders.clock()), true
 	})
+	return edge.ForwardDecision{Ref: ref, Refuse: refuse, Gen: gen}
 }
 
 // otherHolder is the box v names as holding the host, when that is an
@@ -158,13 +155,18 @@ func otherHolder(v hafresh.View, self string, now time.Time) string {
 }
 
 // NoteForward follows a forward's outcome for host: a named box out of
-// view or unreachable, an answer of "none", and a 503 that names nobody
-// drop the entry; an answer naming a box sets it, unless the box is this
-// one, which drops it (this box is never forwarded to).
+// view, an answer of "none", and a 503 that names nobody drop the entry; an
+// answer naming a box sets it, unless the box is this one, which drops it
+// (this box is never forwarded to). A box that could not be connected to
+// is suspect for holderSuspectTTL, unless the forward's generation is
+// older than the entry's; any other answer from a box clears a suspect
+// entry: that box is the holder.
 func (a *Service) NoteForward(host string, res edge.ForwardResult) {
 	switch {
-	case res.Outcome == edge.ForwardNotInView, res.Outcome == edge.ForwardUnreachable:
+	case res.Outcome == edge.ForwardNotInView:
 		a.holders.drop(host)
+	case res.Outcome == edge.ForwardUnreachable:
+		a.holders.unreachable(host, res.Gen)
 	case res.Holder == holderNone:
 		a.holders.drop(host)
 	case res.Holder != "":
@@ -175,6 +177,8 @@ func (a *Service) NoteForward(host string, res edge.ForwardResult) {
 		a.holders.set(host, res.Holder)
 	case res.Status == http.StatusServiceUnavailable:
 		a.holders.drop(host)
+	case res.Status != 0:
+		a.holders.answered(host, res.Ref)
 	}
 }
 

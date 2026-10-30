@@ -243,6 +243,8 @@ type backhaulEdge struct {
 	local autocert.Cache
 
 	tlsAddr, plainAddr string
+	// door is the 443 server at tlsAddr.
+	door *httptest.Server
 	// calls counts requests that reached this box's 443 door, refusals
 	// included: "exactly one dial" and "never dialled at all" are both this
 	// number moving, or not, on the OTHER box.
@@ -385,6 +387,7 @@ func newBackhaulEdgeWith(t *testing.T, bucketDir, box string, ca *e2eCA, from *n
 	https.StartTLS()
 	t.Cleanup(https.Close)
 	be.tlsAddr = https.Listener.Addr().String()
+	be.door = https
 
 	// :80, the live boot's composed chain (boot).
 	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

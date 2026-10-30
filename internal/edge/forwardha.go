@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
@@ -31,13 +32,28 @@ import (
 // it with a type assertion on its Activator; an activator without it, or no
 // activator, forwards nothing.
 //
-// ForwardTarget names the box a request for rt should go to, or "" to serve
-// it here. NoteForward reports how the forward went, so the activator's
-// holder cache can follow it. host is rt.Host, the route's own host, never an
-// alias the request named.
+// ForwardTarget says what to do with a request for rt: forward it to a box,
+// refuse it at the front door, or serve it here. NoteForward reports how a
+// forward went, with the decision's Gen, so the activator's holder cache can
+// follow it and ignore an outcome older than what it has learned since. host
+// is rt.Host, the route's own host, never an alias the request named.
 type HAForwarder interface {
-	ForwardTarget(ctx context.Context, rt registry.Route) string
+	ForwardTarget(ctx context.Context, rt registry.Route) ForwardDecision
 	NoteForward(host string, res ForwardResult)
+}
+
+// ForwardDecision is ForwardTarget's answer. The zero value serves the request
+// here.
+type ForwardDecision struct {
+	// Ref is the box to forward the request to.
+	Ref string
+	// Refuse answers the request at the front door as an unreachable forward
+	// is answered (503, Retry-After: 10), without forwarding it or running
+	// anything else: the host's holder did not answer a forward moments ago.
+	Refuse bool
+	// Gen is the activator's token for this forward, handed back in
+	// ForwardResult.
+	Gen uint64
 }
 
 // ForwardOutcome is how one forward ended.
@@ -48,18 +64,24 @@ const (
 	// key is mirrored. Nothing was written; the request is served here.
 	ForwardNotInView ForwardOutcome = iota
 	// ForwardUnreachable: the named box could not be connected to within
-	// forwardDialTimeout. This box answered 503, Retry-After: 10.
+	// forwardDialTimeout. This box answered 503, Retry-After: 10
+	// (answerHolderUnreachable).
 	ForwardUnreachable
 	// ForwardDone: the request went to the named box and its answer, whatever
-	// it was, was relayed, or this box refused the hop itself (Status 0).
+	// it was, was relayed, or this box refused the hop itself (Status 0), or
+	// the request waited out its deadline behind another dial (Status 0,
+	// errForwardDialQueued: it says nothing about the holder).
 	ForwardDone
 )
 
-// ForwardResult is what NoteForward is told. Status is the upstream's status,
-// 0 when no answer came back from it (a hop this box refused, or a failure
-// after connecting). Holder is the upstream's X-Carlos-Holder, "" when absent.
+// ForwardResult is what NoteForward is told. Ref and Gen are the decision's:
+// the box the request was sent to and the activator's token. Status is the upstream's status, 0 when no
+// answer came back from it (a hop this box refused, or a failure after
+// connecting). Holder is the upstream's X-Carlos-Holder, "" when absent.
 type ForwardResult struct {
 	Outcome ForwardOutcome
+	Ref     string
+	Gen     uint64
 	Status  int
 	Holder  string
 }
@@ -107,13 +129,21 @@ type forwardConnectError struct{ err error }
 func (e *forwardConnectError) Error() string { return "connect: " + e.err.Error() }
 func (e *forwardConnectError) Unwrap() error { return e.err }
 
+// errForwardDialQueued is a request whose deadline passed while it waited
+// behind another request's dial to the holder. It never dialled, so it says
+// nothing about whether the holder is reachable: the visitor gets the
+// unreachable answer, but the forward is not reported unreachable (the dial
+// it waited on reports its own outcome).
+var errForwardDialQueued = errors.New("waited out the deadline behind another dial to the holder")
+
 // frontForwardHA is the front-door decision, called in ServeHTTP right after
 // route lookup. It reports whether it answered. False, serve here, unless the
 // request has a local route (the caller's ok), is not a verified hop, a door
 // call or a tunnel delivery, its route is born HA, activator-managed and not
-// reached through a regional name, and the activator names a box. Then the
-// request is forwarded, the activator is told how it went, and it is answered
-// unless the box was not in view.
+// reached through a regional name, and the activator names a box or refuses.
+// A refusal is answered here as an unreachable forward is, and nothing is
+// dialled or noted. Otherwise the request is forwarded, the activator is told
+// how it went, and it is answered unless the box was not in view.
 func (e *Edge) frontForwardHA(w http.ResponseWriter, r *http.Request, host string, up upstream, hopped, isDoor bool) bool {
 	if hopped || isDoor || hopVerified(r.Context()) || fromTunnel(r.Context()) {
 		return false
@@ -125,46 +155,56 @@ func (e *Edge) frontForwardHA(w http.ResponseWriter, r *http.Request, host strin
 	if !ok {
 		return false
 	}
-	ref := fw.ForwardTarget(r.Context(), up.route)
-	if ref == "" {
+	d := fw.ForwardTarget(r.Context(), up.route)
+	if d.Refuse {
+		answerHolderUnreachable(w, r)
+		return true
+	}
+	if d.Ref == "" {
 		return false
 	}
-	res := e.forwardHA(w, r, host, ref)
+	res := e.forwardHA(w, r, host, d)
 	fw.NoteForward(up.route.Host, res)
 	return res.Outcome != ForwardNotInView
 }
 
-// forwardHA sends r to the box labelled ref over a signed hop for host. A box
-// out of view, or no mesh key, writes nothing and answers ForwardNotInView.
-// Otherwise the hop is admitted and signed as backhaulTo's is, over this
-// edge's forward transport to ref. A failure to connect is answered 503,
-// Retry-After: 10; every other answer is the holder's, relayed as is.
+// forwardHA sends r to the box labelled d.Ref over a signed hop for host. A
+// box out of view, or no mesh key, writes nothing and answers
+// ForwardNotInView. Otherwise the hop is admitted and signed as backhaulTo's
+// is, over this edge's forward transport to the box. A failure to connect is
+// answered 503, Retry-After: 10; every other answer is the holder's, relayed
+// as is.
 //
 // It repeats the arrived-hop guard: a verified hop is never forwarded, so a
 // forwarding loop needs this line and frontForwardHA's to be wrong at once.
-func (e *Edge) forwardHA(w http.ResponseWriter, r *http.Request, host, ref string) ForwardResult {
+func (e *Edge) forwardHA(w http.ResponseWriter, r *http.Request, host string, d ForwardDecision) ForwardResult {
+	ref := d.Ref
+	res := ForwardResult{Outcome: ForwardNotInView, Ref: ref, Gen: d.Gen}
 	m := e.homes.Load()
 	if m == nil || hopVerified(r.Context()) {
-		return ForwardResult{Outcome: ForwardNotInView}
+		return res
 	}
 	dial, ok := m.boxInView(ref, time.Now())
 	if !ok {
-		return ForwardResult{Outcome: ForwardNotInView}
+		return res
 	}
 	key := signingKey(m.meshKeys())
 	if len(key) == 0 {
 		e.logThrottled("forward-no-mesh-key", fmt.Sprintf("%s is held on %s but no mesh key is mirrored; serving here", host, ref))
-		return ForwardResult{Outcome: ForwardNotInView}
+		return res
 	}
-	res := ForwardResult{Outcome: ForwardDone}
+	res.Outcome = ForwardDone
 	onError := func(w http.ResponseWriter, r *http.Request, err error) {
 		var connect *forwardConnectError
+		if errors.Is(err, errForwardDialQueued) && r.Context().Err() == nil {
+			e.logThrottled("forward-queued "+ref, fmt.Sprintf("forward %s → %s (%s): %v; answering 503 + Retry-After: 10", host, ref, dial, err))
+			answerHolderUnreachable(w, r)
+			return
+		}
 		if errors.As(err, &connect) && r.Context().Err() == nil {
 			e.logThrottled("forward-unreachable "+ref, fmt.Sprintf("forward %s → %s (%s): %v; answering 503 + Retry-After: 10", host, ref, dial, err))
 			res.Outcome = ForwardUnreachable
-			w.Header().Set("Retry-After", "10")
-			MarkAnswered(r)
-			http.Error(w, "instance is waking elsewhere; retry shortly", http.StatusServiceUnavailable)
+			answerHolderUnreachable(w, r)
 			return
 		}
 		// After connecting, or the client left: backhaul's bad gateway.
@@ -179,11 +219,23 @@ func (e *Edge) forwardHA(w http.ResponseWriter, r *http.Request, host, ref strin
 	return res
 }
 
+// answerHolderUnreachable is the answer to a request whose holder could not
+// be connected to, now or moments ago: 503, Retry-After: 10.
+func answerHolderUnreachable(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Retry-After", "10")
+	MarkAnswered(r)
+	http.Error(w, "instance is waking elsewhere; retry shortly", http.StatusServiceUnavailable)
+}
+
 // forwardTransport is the cached transport to the holder at dial, as
 // backhaulTransport is per EIP and for the same reasons, with one difference:
 // connecting (TCP and TLS) has forwardDialTimeout in all, and a failure there
 // is a forwardConnectError. A separate cache, so backhaulTo's 5 s transports
 // to the same address are never this one.
+//
+// Its TCP dials go through one forwardDialGate, the transport being one per
+// holder address: at most one dial to a holder is in flight, however many
+// requests need a connection and whatever the holder cache believes.
 //
 // It does the TLS itself (DialTLSContext) so that the deadline and the error
 // mark cover the handshake too. Verification is backhaulTransport's: the
@@ -194,6 +246,7 @@ func (e *Edge) forwardTransport(dial string) *http.Transport {
 	if tr, ok := e.forwardTransports.Load(dial); ok {
 		return tr.(*http.Transport)
 	}
+	gate := &forwardDialGate{}
 	tr := &http.Transport{
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			name, _, err := net.SplitHostPort(addr)
@@ -202,7 +255,9 @@ func (e *Edge) forwardTransport(dial string) *http.Transport {
 			}
 			ctx, cancel := context.WithTimeout(ctx, forwardDialTimeout)
 			defer cancel()
-			raw, err := forwardDial(ctx, network, net.JoinHostPort(dial, backhaulPort))
+			raw, err := gate.dial(ctx, func(ctx context.Context) (net.Conn, error) {
+				return forwardDial(ctx, network, net.JoinHostPort(dial, backhaulPort))
+			})
 			if err != nil {
 				return nil, &forwardConnectError{err}
 			}
@@ -227,4 +282,72 @@ func (e *Edge) forwardTransport(dial string) *http.Transport {
 		return existing.(*http.Transport)
 	}
 	return tr
+}
+
+// forwardDialGate serializes one holder address's TCP dials: at most one is
+// in flight, always. A dial that arrives while one is in flight waits for
+// its outcome. A failure answers every waiter at once with its error, and
+// every dial that arrives until the failed one's forwardDialTimeout has run
+// out: a box that refuses at once costs no more dials than one that does
+// not answer. A success lets the next waiter take the gate and dial, while
+// the rest wait on that one; a burst toward a healthy holder dials one at a
+// time, which a same-region, millisecond dial affords. Each caller's own
+// deadline (forwardTransport's forwardDialTimeout) bounds its whole wait,
+// queueing and dial together. The dial in flight is detached from its
+// caller's cancellation, not from its deadline, so a visitor hanging up
+// does not fail the others.
+type forwardDialGate struct {
+	mu   sync.Mutex
+	last *forwardDialCall
+}
+
+type forwardDialCall struct {
+	done  chan struct{}
+	err   error
+	until time.Time // a failure answers later dials until then
+}
+
+func (g *forwardDialGate) dial(ctx context.Context, connect func(context.Context) (net.Conn, error)) (net.Conn, error) {
+	for {
+		g.mu.Lock()
+		c := g.last
+		if c == nil {
+			break // g.mu held: take the gate
+		}
+		select {
+		case <-c.done:
+			if c.err != nil && time.Now().Before(c.until) {
+				g.mu.Unlock()
+				return nil, c.err
+			}
+		default:
+			g.mu.Unlock()
+			select {
+			case <-c.done:
+			case <-ctx.Done():
+				return nil, fmt.Errorf("%w: %w", errForwardDialQueued, ctx.Err())
+			}
+			if c.err != nil {
+				return nil, c.err // the dial waited on failed: so do its waiters
+			}
+			continue // it connected: take the gate, or wait on whoever did
+		}
+		break // settled and not a standing failure: take the gate
+	}
+	c := &forwardDialCall{done: make(chan struct{})}
+	g.last = c
+	g.mu.Unlock()
+	start := time.Now()
+	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), forwardDialTimeout)
+	if d, ok := ctx.Deadline(); ok {
+		cancel()
+		dctx, cancel = context.WithDeadline(context.WithoutCancel(ctx), d)
+	}
+	defer cancel()
+	conn, err := connect(dctx)
+	g.mu.Lock()
+	c.err, c.until = err, start.Add(forwardDialTimeout)
+	close(c.done)
+	g.mu.Unlock()
+	return conn, err
 }
