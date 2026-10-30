@@ -64,6 +64,15 @@ func (o *opsFixture) wantFlash(t *testing.T, r billingReply, kind, text string) 
 	}
 }
 
+// wantDone is a redirect to the billing page's success screen for marker
+// (packs or upgrade), with the plain flash text as its fallback.
+func (o *opsFixture) wantDone(t *testing.T, r billingReply, marker, text string) {
+	t.Helper()
+	if r.Status != http.StatusSeeOther || r.Loc != o.billingBase()+"?done="+marker || r.Flash != "ok" || r.FlashMsg != text {
+		t.Fatalf("reply = %d %q flash %s:%q, want ?done=%s and ok:%q", r.Status, r.Loc, r.Flash, r.FlashMsg, marker, text)
+	}
+}
+
 // wantQuote is the confirm page for a charge, showing line.
 func wantQuote(t *testing.T, r billingReply, line string) {
 	t.Helper()
@@ -204,7 +213,7 @@ func TestPackRaiseCharges(t *testing.T) {
 	o.stepUp(t)
 	o.reset()
 	r = o.change(t, "pack", "apps", "quantity", "3", "confirmed", "1")
-	o.wantFlash(t, r, "ok", billingCopy["change.done"])
+	o.wantDone(t, r, "packs", billingCopy["done.packs.flash"])
 	wantCounts(t, o.counts(), map[string]int{"Subscription": 2, "Send": 1})
 	op := o.lastOp(t)
 	if op.Kind != opPack || op.State != opApplied || op.StartQuantity == nil || *op.StartQuantity != 1 ||
@@ -245,7 +254,7 @@ func TestPackReduceAndBuyBack(t *testing.T) {
 	// step-up, one write.
 	o.reset()
 	r = o.change(t, "pack", "apps", "quantity", "3")
-	o.wantFlash(t, r, "ok", billingCopy["change.done"])
+	o.wantDone(t, r, "packs", billingCopy["done.packs.flash"])
 	wantCounts(t, o.counts(), map[string]int{"Subscription": 2, "Send": 1})
 	op = o.lastOp(t)
 	if body := changeBodyOf(t, op.Prepared); op.Kind != opRestore || op.State != opApplied || body.Proration != billing.ProrateNone ||
@@ -287,7 +296,7 @@ func TestDeletedPackRestoreThenCharge(t *testing.T) {
 	// answer names up to 4. S + (1) + (1) + S.
 	o.stepUp(t)
 	o.reset()
-	o.wantFlash(t, o.change(t, "pack", "apps", "quantity", "4", "confirmed", "1"), "ok", billingCopy["change.done"])
+	o.wantDone(t, o.change(t, "pack", "apps", "quantity", "4", "confirmed", "1"), "packs", billingCopy["done.packs.flash"])
 	wantCounts(t, o.counts(), map[string]int{"Subscription": 2, "Send": 2})
 	all := o.ops(t)
 	if len(all) != 3 {
@@ -396,7 +405,7 @@ func TestRestoreIgnoresConsoleClock(t *testing.T) {
 		t.Fatal(err)
 	}
 	o.reset()
-	o.wantFlash(t, o.change(t, "pack", "apps", "quantity", "2"), "ok", billingCopy["change.done"])
+	o.wantDone(t, o.change(t, "pack", "apps", "quantity", "2"), "packs", billingCopy["done.packs.flash"])
 	if op := o.lastOp(t); op.Kind != opRestore || op.State != opApplied {
 		t.Fatalf("restore = %+v", op)
 	}
@@ -485,7 +494,7 @@ func TestRetryAfterDeclineIsRefusedUntilSettled(t *testing.T) {
 		t.Fatal(err)
 	}
 	o.reset()
-	o.wantFlash(t, o.change(t, "pack", "apps", "quantity", "2", "confirmed", "1"), "ok", billingCopy["change.done"])
+	o.wantDone(t, o.change(t, "pack", "apps", "quantity", "2", "confirmed", "1"), "packs", billingCopy["done.packs.flash"])
 	wantCounts(t, o.counts(), map[string]int{"Subscription": 3, "Send": 1})
 	if got := o.op(t, first.ID); got.State != opAbandoned {
 		t.Fatalf("first op = %+v, want abandoned", got)
@@ -501,14 +510,14 @@ func TestRetryAfterDeclineIsRefusedUntilSettled(t *testing.T) {
 		t.Fatalf("declined op = %+v", op)
 	}
 	o.reset()
-	o.wantFlash(t, o.change(t, "pack", "apps", "quantity", "3", "confirmed", "1"), "ok", billingCopy["change.done"])
+	o.wantDone(t, o.change(t, "pack", "apps", "quantity", "3", "confirmed", "1"), "packs", billingCopy["done.packs.flash"])
 	wantCounts(t, o.counts(), map[string]int{"Subscription": 2, "Send": 1})
 }
 
 func TestChangeTwiceChargesOnce(t *testing.T) {
 	o := newChangeFixture(t, map[string]int64{"apps": 1})
 	o.stepUp(t)
-	o.wantFlash(t, o.change(t, "pack", "apps", "quantity", "3", "confirmed", "1"), "ok", billingCopy["change.done"])
+	o.wantDone(t, o.change(t, "pack", "apps", "quantity", "3", "confirmed", "1"), "packs", billingCopy["done.packs.flash"])
 	// The double submit: the fresh read shows 3, so there is no step.
 	o.reset()
 	o.wantFlash(t, o.change(t, "pack", "apps", "quantity", "3", "confirmed", "1"), "err", billingCopy["change.none"])
@@ -535,7 +544,7 @@ func TestChangeComputesFromTheFreshRead(t *testing.T) {
 	o.stepUp(t)
 	// The provider moved the quantity since the console last read it.
 	o.setQuantity("sub_1", appsPrice(), 3)
-	o.wantFlash(t, o.change(t, "pack", "apps", "quantity", "4", "confirmed", "1"), "ok", billingCopy["change.done"])
+	o.wantDone(t, o.change(t, "pack", "apps", "quantity", "4", "confirmed", "1"), "packs", billingCopy["done.packs.flash"])
 	op := o.lastOp(t)
 	if body := changeBodyOf(t, op.Prepared); op.Kind != opPack || *op.StartQuantity != 3 || body.Proration != billing.ProrateNow || body.Items[0].Quantity != 4 {
 		t.Fatalf("charge = %+v body %+v", op, body)
@@ -564,7 +573,7 @@ func TestChangeAfterDelayedRenewal(t *testing.T) {
 	wantQuote(t, o.change(t, "pack", "apps", "quantity", "3"), quoteLine("usd", prorateEstimate(1200, 2, o.providerClock(), periodEnd.AddDate(1, 0, 0))))
 	wantCounts(t, o.counts(), map[string]int{"Subscription": 1})
 	o.reset()
-	o.wantFlash(t, o.change(t, "pack", "apps", "quantity", "3", "confirmed", "1"), "ok", billingCopy["change.done"])
+	o.wantDone(t, o.change(t, "pack", "apps", "quantity", "3", "confirmed", "1"), "packs", billingCopy["done.packs.flash"])
 	wantCounts(t, o.counts(), map[string]int{"Subscription": 2, "Send": 1})
 	op := o.lastOp(t)
 	if op.Kind != opPack || *op.StartQuantity != 1 || !op.PeriodEnd.Equal(periodEnd.AddDate(1, 0, 0)) || changeBodyOf(t, op.Prepared).Proration != billing.ProrateNow {
@@ -593,7 +602,7 @@ func TestChangeAfterReplacementSubscription(t *testing.T) {
 	o.stepUp(t)
 	o.reset()
 	// The old subscription's paid 3 does not carry: a charge on sub_2.
-	o.wantFlash(t, o.change(t, "pack", "apps", "quantity", "3", "confirmed", "1"), "ok", billingCopy["change.done"])
+	o.wantDone(t, o.change(t, "pack", "apps", "quantity", "3", "confirmed", "1"), "packs", billingCopy["done.packs.flash"])
 	wantCounts(t, o.counts(), map[string]int{"Subscription": 2, "Send": 1})
 	op := o.lastOp(t)
 	if op.Subscription != "sub_2" || op.Kind != opPack || *op.StartQuantity != 1 || changeBodyOf(t, op.Prepared).Subscription != "sub_2" {
@@ -609,7 +618,7 @@ func TestChangeUnresolvedFinishedOnNextRequest(t *testing.T) {
 		o.unresolved(t, op)
 		o.setQuantity("sub_1", appsPrice(), 2)
 		o.reset()
-		o.wantFlash(t, o.change(t, "pack", "apps", "quantity", "3", "confirmed", "1"), "ok", billingCopy["change.done"])
+		o.wantDone(t, o.change(t, "pack", "apps", "quantity", "3", "confirmed", "1"), "packs", billingCopy["done.packs.flash"])
 		// F (one read, no resend), then S + (1) + S.
 		wantCounts(t, o.counts(), map[string]int{"Subscription": 3, "Send": 1})
 		if got := o.op(t, "op_prior"); got.State != opApplied {
@@ -625,7 +634,7 @@ func TestChangeUnresolvedFinishedOnNextRequest(t *testing.T) {
 		op := o.packOp(t, "op_prior", "sub_1", "apps", 2, billing.ProrateNow, opPack)
 		o.unresolved(t, op)
 		o.reset()
-		o.wantFlash(t, o.change(t, "pack", "apps", "quantity", "3", "confirmed", "1"), "ok", billingCopy["change.done"])
+		o.wantDone(t, o.change(t, "pack", "apps", "quantity", "3", "confirmed", "1"), "packs", billingCopy["done.packs.flash"])
 		wantCounts(t, o.counts(), map[string]int{"Subscription": 3, "Send": 2})
 		sent := o.sent()
 		if sent[0].Key != op.Prepared.Key || string(sent[0].Body) != string(op.Prepared.Body) {
@@ -659,7 +668,7 @@ func TestPlanUpgrade(t *testing.T) {
 
 	o.stepUp(t)
 	o.reset()
-	o.wantFlash(t, o.change(t, "plan", "community", "confirmed", "1"), "ok", billingCopy["change.done"])
+	o.wantDone(t, o.change(t, "plan", "community", "confirmed", "1"), "upgrade", fmt.Sprintf(billingCopy["done.upgrade.flash"], "Community"))
 	wantCounts(t, o.counts(), map[string]int{"Subscription": 2, "Send": 1})
 	op := o.lastOp(t)
 	body := changeBodyOf(t, op.Prepared)
@@ -696,7 +705,7 @@ func TestUpgradeRefusedWhenPackNotOffered(t *testing.T) {
 		t.Fatal("a refused upgrade wrote")
 	}
 	// A plan that offers it is fine.
-	o.wantFlash(t, o.change(t, "plan", "community", "confirmed", "1"), "ok", billingCopy["change.done"])
+	o.wantDone(t, o.change(t, "plan", "community", "confirmed", "1"), "upgrade", fmt.Sprintf(billingCopy["done.upgrade.flash"], "Community"))
 
 	// A pack reduced to 0 is still paid for until renewal, so it is still
 	// held: the upgrade is refused with nothing sent.
@@ -767,7 +776,7 @@ func TestChangeUsesTheSubscriptionsBook(t *testing.T) {
 
 	// The earlier book's amounts are not known here: no estimate.
 	wantQuote(t, o.change(t, "pack", "apps", "quantity", "2"), billingCopy["change.no_estimate"])
-	o.wantFlash(t, o.change(t, "pack", "apps", "quantity", "2", "confirmed", "1"), "ok", billingCopy["change.done"])
+	o.wantDone(t, o.change(t, "pack", "apps", "quantity", "2", "confirmed", "1"), "packs", billingCopy["done.packs.flash"])
 	if op := o.lastOp(t); op.Target.Quantities[testPriceID("example-v0/pack/apps/usd")] != 2 {
 		t.Fatalf("pack change = %+v", op)
 	}
@@ -776,7 +785,7 @@ func TestChangeUsesTheSubscriptionsBook(t *testing.T) {
 	o.wantFlash(t, o.change(t, "pack", "email", "quantity", "1", "confirmed", "1"), "err", billingCopy["change.book"])
 	wantCounts(t, o.counts(), map[string]int{"Subscription": 1})
 	// An upgrade is priced from the subscription's book.
-	o.wantFlash(t, o.change(t, "plan", "community", "confirmed", "1"), "ok", billingCopy["change.done"])
+	o.wantDone(t, o.change(t, "plan", "community", "confirmed", "1"), "upgrade", fmt.Sprintf(billingCopy["done.upgrade.flash"], "Community"))
 	if body := changeBodyOf(t, o.lastOp(t).Prepared); body.Items[0].PriceID != testPriceID("example-v0/community/usd") {
 		t.Fatalf("upgrade = %+v", body)
 	}
@@ -1010,6 +1019,87 @@ func TestChangeAndRenewalReturnUnderTimeout(t *testing.T) {
 			if waited != 7*time.Second {
 				t.Fatalf("backoff = %v, want 7s", waited)
 			}
+		})
+	}
+}
+
+// ---- the success screen after a change ---------------------------------------
+
+// TestChangeSuccessScreen: a pack raise or an upgrade the provider applied
+// redirects to the success screen for it (?done=packs, ?done=upgrade), which
+// replaces the billing page; a reduction and a renewal change keep their
+// flashes on the billing page, with no marker.
+func TestChangeSuccessScreen(t *testing.T) {
+	o := newChangeFixture(t, map[string]int64{"apps": 1})
+	o.stepUp(t)
+	follow := func(r billingReply) string {
+		t.Helper()
+		page := o.request(t, http.MethodGet, r.Loc, nil)
+		if page.Status != http.StatusOK {
+			t.Fatalf("GET %s = %d", r.Loc, page.Status)
+		}
+		return page.Body
+	}
+
+	// A charged pack raise.
+	r := o.change(t, "pack", "apps", "quantity", "3", "confirmed", "1")
+	o.wantDone(t, r, "packs", billingCopy["done.packs.flash"])
+	if screen := successScreen(follow(r)); !strings.Contains(screen, esc(billingCopy["done.packs.title"])) {
+		t.Fatalf("after a pack raise: no packs screen:\n%s", screen)
+	}
+
+	// A reduction: change.done on the billing page.
+	r = o.change(t, "pack", "apps", "quantity", "1")
+	o.wantFlash(t, r, "ok", billingCopy["change.done"])
+	if body := follow(r); successScreen(body) != "" {
+		t.Fatal("a reduction showed the success screen")
+	}
+
+	// Buying back what is already paid for is a raise too: the packs screen.
+	o.wantDone(t, o.change(t, "pack", "apps", "quantity", "2"), "packs", billingCopy["done.packs.flash"])
+
+	// An upgrade: the upgrade screen, naming the new plan.
+	r = o.change(t, "plan", "community", "confirmed", "1")
+	o.wantDone(t, r, "upgrade", fmt.Sprintf(billingCopy["done.upgrade.flash"], "Community"))
+	if screen := successScreen(follow(r)); !strings.Contains(screen, esc(fmt.Sprintf(billingCopy["done.upgrade.title"], "Community"))) {
+		t.Fatalf("after an upgrade: no upgrade screen:\n%s", screen)
+	}
+
+	// Renewal: its own flashes, no marker.
+	o.wantFlash(t, o.renewal(t, "stop"), "ok", fmt.Sprintf(billingCopy["renewal.stopped"], billingDate(periodEnd)))
+	o.wantFlash(t, o.renewal(t, "resume"), "ok", billingCopy["renewal.resumed"])
+}
+
+// TestChangeSuccessNeedsTheSubscription: an upgrade or a pack raise the
+// provider applied, whose refresh then finds no subscription (a missing
+// subscription is recorded as a problem, not an error), gets the generic
+// flash and no success marker: nothing confirmed the purchase's limits.
+func TestChangeSuccessNeedsTheSubscription(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		kv   []string
+	}{
+		{"packs", []string{"pack", "apps", "quantity", "3", "confirmed", "1"}},
+		{"upgrade", []string{"plan", "community", "confirmed", "1"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			o := newChangeFixture(t, map[string]int64{"apps": 1})
+			o.stepUp(t)
+			reads := 0
+			o.fake.BeforeSubscription = func(string) error {
+				// The change's own read succeeds; the refresh after the
+				// send finds nothing.
+				if reads++; reads > 1 {
+					return billing.ErrNotFound
+				}
+				return nil
+			}
+			r := o.change(t, c.kv...)
+			o.fake.BeforeSubscription = nil
+			if op := o.lastOp(t); op.State != opApplied {
+				t.Fatalf("op = %+v, want applied", op)
+			}
+			o.wantFlash(t, r, "ok", billingCopy["change.done"])
 		})
 	}
 }

@@ -67,9 +67,12 @@ type changeQuote struct {
 }
 
 // changeReply is a change's answer: a flash (kind and text), or a quote for
-// the confirm page.
+// the confirm page. Done is the success marker (donePacks, doneUpgrade) the
+// billing page is reached with after a raise or an upgrade the provider
+// applied, "" for none; the flash is then the screen's fallback.
 type changeReply struct {
 	Kind, Text string
+	Done       string
 	Quote      *changeQuote
 }
 
@@ -178,6 +181,9 @@ func (s *Server) handleBillingChange(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.setFlash(w, reply.Kind, reply.Text)
+	if reply.Done != "" {
+		back += "?done=" + reply.Done
+	}
 	http.Redirect(w, r, back, http.StatusSeeOther)
 }
 
@@ -385,7 +391,7 @@ func (s *Server) packChangeLocked(h billingHold, ctx context.Context, acct *Acco
 			return changeReply{}, err
 		}
 		if chargeTo == 0 {
-			return s.settleChangeLocked(h, ctx, acct, out, now), nil
+			return s.settleSuccessLocked(h, ctx, acct, out, now, packsDone()), nil
 		}
 		// The charge is computed only from a definite restore applied in the
 		// same period, on the item its answer names.
@@ -412,7 +418,7 @@ func (s *Server) packChangeLocked(h billingHold, ctx context.Context, acct *Acco
 	if err != nil {
 		return changeReply{}, err
 	}
-	return s.settleChangeLocked(h, ctx, acct, out, now), nil
+	return s.settleSuccessLocked(h, ctx, acct, out, now, packsDone()), nil
 }
 
 // upgradeLocked is a plan upgrade (Call 4) on the fresh allowance read: one
@@ -471,7 +477,8 @@ func (s *Server) upgradeLocked(h billingHold, ctx context.Context, acct *Account
 	if err != nil {
 		return changeReply{}, err
 	}
-	return s.settleChangeLocked(h, ctx, acct, out, now), nil
+	return s.settleSuccessLocked(h, ctx, acct, out, now, changeReply{Kind: "ok", Done: doneUpgrade,
+		Text: fmt.Sprintf(billingCopy["done.upgrade.flash"], planLabel(ask.Plan))}), nil
 }
 
 // configuredPrice is a yearly price from the configured book, known only when
@@ -524,11 +531,42 @@ func (s *Server) sendChangeLocked(h billingHold, ctx context.Context, acct *Acco
 // the page shows what the provider holds, and answers the outcome's flash. A
 // failed refresh only defers that to the next read: the outcome is recorded.
 func (s *Server) settleChangeLocked(h billingHold, ctx context.Context, acct *Account, out opOutcome, now time.Time) changeReply {
-	if _, _, err := s.refreshLocked(h, ctx, acct, now); err != nil {
+	reply, _ := s.settleRefreshLocked(h, ctx, acct, out, now)
+	return reply
+}
+
+// settleSuccessLocked is settleChangeLocked for a raise or an upgrade:
+// applied, with the refresh read, it answers done, the success screen's
+// marker and fallback flash. Anything else (pending, declined, uncertain)
+// keeps its flash. So does an applied change whose refresh failed or found
+// no subscription: the page would show the plan as it was before, and the
+// screen would name it.
+func (s *Server) settleSuccessLocked(h billingHold, ctx context.Context, acct *Account, out opOutcome, now time.Time, done changeReply) changeReply {
+	reply, refreshed := s.settleRefreshLocked(h, ctx, acct, out, now)
+	if out.State == opApplied && refreshed {
+		return done
+	}
+	return reply
+}
+
+// settleRefreshLocked is the refresh and outcome flash both settle
+// helpers share, and whether the refresh read the subscription: no error
+// and a subscription read. A provider with no subscription is no error
+// (refreshLocked records it as a problem and returns no read), and it
+// confirms nothing.
+func (s *Server) settleRefreshLocked(h billingHold, ctx context.Context, acct *Account, out opOutcome, now time.Time) (changeReply, bool) {
+	_, sub, err := s.refreshLocked(h, ctx, acct, now)
+	if err != nil {
 		log.Printf("console: billing change %s: refresh after the change: %v", acct.Sqid, err)
 	}
 	kind, key := outcomeCopy(out)
-	return changeFlash(kind, key)
+	return changeFlash(kind, key), err == nil && sub != nil
+}
+
+// packsDone is the answer to a pack raise the provider applied: the packs
+// success screen, with its flash as the fallback.
+func packsDone() changeReply {
+	return changeReply{Kind: "ok", Text: billingCopy["done.packs.flash"], Done: donePacks}
 }
 
 // ---- renewal --------------------------------------------------------------

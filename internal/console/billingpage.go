@@ -201,10 +201,11 @@ type billingView struct {
 	Plan     string
 	Facts    []string
 	Includes []string
+	limits   *plans.Limits // the limits Includes lists, nil for none
 	Offers   billingOffers
-	// Welcome is the thank-you panel after a completed purchase, nil for
-	// none (billingWelcomeFor).
-	Welcome   *billingWelcome
+	// Success is the screen that replaces the page after a completed
+	// purchase, nil for none (billingSuccessFor).
+	Success   *billingSuccess
 	Buy       *billingBuyView
 	Change    *billingChangeView
 	StartOver []billingField // the open intent's own request, for Start over
@@ -218,13 +219,21 @@ type billingOffers struct {
 
 type billingField struct{ Name, Value string }
 
-// billingWelcome is the thank-you panel: the line naming the account and
-// its plan, the room the plan gives ("" when the page names none), and
-// whether the page has packs to add and a plan to upgrade to, so each link
-// lands on a section that is there.
-type billingWelcome struct {
-	Lede, Room     string
-	Packs, Upgrade bool
+// The success markers a completed purchase redirects to the billing page
+// with (?done=): a Checkout, an upgrade, a pack raise.
+const (
+	doneCheckout = "checkout"
+	doneUpgrade  = "upgrade"
+	donePacks    = "packs"
+)
+
+// billingSuccess is the success screen: the heading and line for the
+// purchase the marker names, the room the plan gives ("" when the screen
+// names none), and its links. PacksURL and UpgradeURL go to the billing
+// page's own sections, "" when the page has none to land on.
+type billingSuccess struct {
+	Title, Lede, Room             string
+	PacksURL, UpgradeURL, AppsURL string
 }
 
 // billingBuyView is the first purchase: the paid plans, a quantity per
@@ -304,7 +313,9 @@ func (s *Server) billingPageInputFor(acct *Account, role string, now time.Time) 
 
 // handleBilling is GET /a/{sqid}/billing. Billing off answers the unrouted
 // 404; the account gate answers a non-member with the same 404. Members
-// see the facts and notices, owners also the forms.
+// see the facts and notices, owners also the forms. An owner back from a
+// completed purchase (?done=) gets the success screen in its place
+// (billingSuccessFor).
 func (s *Server) handleBilling(w http.ResponseWriter, r *http.Request) {
 	if s.billing == nil {
 		http.NotFound(w, r)
@@ -332,13 +343,12 @@ func (s *Server) handleBilling(w http.ResponseWriter, r *http.Request) {
 	}
 	st := decideBillingPage(in)
 	view := s.billingViewFor(r, in, st, members)
+	if view.Success = billingSuccessFor(r.URL.Query().Get("done"), acct, in, st, view); view.Success != nil {
+		s.renderBillingSuccess(w, r, view)
+		return
+	}
 	view.Eyebrow = fmt.Sprintf(billingCopy["page.eyebrow"], acct.Name)
 	p := s.accountPage(w, r, addr, raw, acct, role)
-	if view.Welcome != nil {
-		// The panel says what the return's plain flash said, and more.
-		view.Welcome.Lede = fmt.Sprintf(billingCopy["welcome.lede"], acct.Name, view.Plan)
-		p.Flash = ""
-	}
 	p.Title = billingCopy["page.title"]
 	p.ActiveNav = "billing"
 	p.Billing = view
@@ -392,7 +402,6 @@ func (s *Server) billingViewFor(r *http.Request, in billingPageInput, st billing
 		plan, packs, sponsored, seats = in.Row.Plan, in.Row.Packs, in.Row.Sponsored, in.Row.Seats
 	}
 	v.Plan = planLabel(plan)
-	var limits *plans.Limits
 	if p, ok := cat.Plans[plan]; ok {
 		held := map[string]int{}
 		for _, name := range heldPacks(packs) {
@@ -403,7 +412,7 @@ func (s *Server) billingViewFor(r *http.Request, in billingPageInput, st billing
 		limitedAt, _ := teamMembers(cat, plan, seats, func() (int, error) { return members, nil })
 		if l, err := cat.Effective(plan, held, sponsored, limitedAt); err == nil {
 			v.Includes = planIncludes(l, p.MaxMembers)
-			limits = &l
+			v.limits = &l
 		}
 	}
 	// A line per pack held: "4 Apps packs".
@@ -415,7 +424,11 @@ func (s *Server) billingViewFor(r *http.Request, in billingPageInput, st billing
 		v.Facts = append(v.Facts, fmt.Sprintf(billingCopy[key], packs[name], planLabel(name)))
 	}
 	if p, ok := cat.Plans[plan]; ok && p.Team != nil && b != nil {
-		v.Facts = append(v.Facts, fmt.Sprintf(billingCopy["team.members"], members, b.PaidSeats))
+		key := "team.members_many"
+		if members == 1 {
+			key = "team.members_one"
+		}
+		v.Facts = append(v.Facts, fmt.Sprintf(billingCopy[key], members, b.PaidSeats))
 	}
 	if b != nil && b.Currency != "" {
 		v.Facts = append(v.Facts, fmt.Sprintf(billingCopy["fact.currency"], strings.ToUpper(b.Currency)))
@@ -435,9 +448,6 @@ func (s *Server) billingViewFor(r *http.Request, in billingPageInput, st billing
 	if v.Offers.Change && b != nil {
 		v.Change = billingChange(cat, book, plan, packs, b.Currency)
 	}
-	if r.URL.Query().Get("welcome") == "1" {
-		v.Welcome = billingWelcomeFor(in, st, v, limits)
-	}
 	if v.Offers.StartOver && in.Intent != nil {
 		ci := in.Intent
 		v.StartOver = []billingField{{"plan", ci.Plan}, {"currency", ci.Currency}}
@@ -449,29 +459,58 @@ func (s *Server) billingViewFor(r *http.Request, in billingPageInput, st billing
 	return v
 }
 
-// billingWelcomeFor is the thank-you panel for a page load carrying the
-// completed return's marker (?welcome=1), or nil. The marker proves
-// nothing on its own, so a stale or hand-typed one shows nothing extra:
-// the panel needs an owner whose account, on this load, holds a live,
-// paid subscription the billing doors manage with nothing for the page to
-// say about it (no notice, so not settling, collecting or ending), which
-// is when the page offers the change forms the panel's links jump to.
-func billingWelcomeFor(in billingPageInput, st billingPageState, v *billingView, limits *plans.Limits) *billingWelcome {
+// billingSuccessFor is the success screen for a page load carrying a
+// completed purchase's marker (?done=checkout, upgrade or packs), or nil.
+// The marker proves nothing on its own, so a stale, unknown or hand-typed
+// one shows the billing page: the screen needs an owner whose account, on
+// this load, holds a live, paid subscription the billing doors manage with
+// nothing for the page to say about it (no notice, so not settling,
+// collecting, waiting for payment or ending), which is when the page
+// offers the change forms the screen's links go back to.
+func billingSuccessFor(marker string, acct *Account, in billingPageInput, st billingPageState, v *billingView) *billingSuccess {
+	if marker != doneCheckout && marker != doneUpgrade && marker != donePacks {
+		return nil
+	}
 	b := in.Billing
 	if !in.Owner || st.Notice != "" || v.Change == nil || b == nil || !b.Live || b.State != billing.StatePaid ||
 		in.Row == nil || in.Row.Source != PlanSourceBilling {
 		return nil
 	}
-	w := &billingWelcome{Packs: len(v.Change.Packs) > 0, Upgrade: len(v.Change.Upgrades) > 0}
-	if l := limits; l != nil && l.RunningThings > 0 && l.DiskBytes > 0 {
+	page := billingPagePath(acct.Sqid)
+	ok := &billingSuccess{AppsURL: "/a/" + url.PathEscape(acct.Sqid) + "/"}
+	switch marker {
+	case doneCheckout:
+		ok.Title, ok.Lede = billingCopy["welcome.title"], fmt.Sprintf(billingCopy["welcome.lede"], acct.Name, v.Plan)
+	case doneUpgrade:
+		ok.Title, ok.Lede = fmt.Sprintf(billingCopy["done.upgrade.title"], v.Plan), fmt.Sprintf(billingCopy["done.upgrade.lede"], acct.Name)
+	case donePacks:
+		ok.Title, ok.Lede = billingCopy["done.packs.title"], fmt.Sprintf(billingCopy["done.packs.lede"], acct.Name)
+	}
+	if len(v.Change.Packs) > 0 {
+		ok.PacksURL = page + "#packs-title"
+	}
+	if len(v.Change.Upgrades) > 0 {
+		ok.UpgradeURL = page + "#upgrade"
+	}
+	if l := v.limits; l != nil && l.RunningThings > 0 && l.DiskBytes > 0 {
 		key := "welcome.room"
 		if l.CustomDomains {
 			key = "welcome.room_domains"
 		}
 		running := fmt.Sprintf(billingCopy["limit.running"], billingCount(int64(l.RunningThings)))
-		w.Room = fmt.Sprintf(billingCopy[key], running, billingBytes(l.DiskBytes))
+		ok.Room = fmt.Sprintf(billingCopy[key], running, billingBytes(l.DiskBytes))
 	}
-	return w
+	return ok
+}
+
+// renderBillingSuccess answers the success screen in place of the billing
+// page: the message and its links, and none of the page's sections or the
+// account's chrome (no nav, switcher or plan banners), only the console's
+// name linking home. The flash the purchase left is taken unshown: the
+// screen says what it said, and more.
+func (s *Server) renderBillingSuccess(w http.ResponseWriter, r *http.Request, view *billingView) {
+	s.takeFlash(w, r)
+	s.render(w, http.StatusOK, "billing_done", page{Title: view.Success.Title, Billing: view})
 }
 
 // billingBuy is the purchase form. The currency: an account's fixed one

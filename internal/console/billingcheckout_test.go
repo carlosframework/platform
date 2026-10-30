@@ -895,15 +895,15 @@ func TestCheckoutDoneSyncs(t *testing.T) {
 	}
 	wantCounts(t, o.counts(), map[string]int{})
 	r := o.request(t, http.MethodGet, o.billingBase()+"/done?session="+ci.Session, nil)
-	// A completed, paid return: the billing page with the thank-you marker,
+	// A completed, paid return: the billing page with the success marker,
 	// and the plain flash as its fallback.
-	if r.Status != http.StatusSeeOther || r.Loc != o.billingBase()+"?welcome=1" || r.Flash != "ok" || r.FlashMsg != fmt.Sprintf(billingCopy["checkout.done"], "Personal") {
+	if r.Status != http.StatusSeeOther || r.Loc != o.billingBase()+"?done=checkout" || r.Flash != "ok" || r.FlashMsg != fmt.Sprintf(billingCopy["checkout.done"], "Personal") {
 		t.Fatalf("done = %+v", r)
 	}
-	// Following it shows the panel in the flash's place.
+	// Following it shows the success screen in the flash's place.
 	page := o.request(t, http.MethodGet, r.Loc, nil)
-	if page.Status != http.StatusOK || welcomePanel(page.Body) == "" {
-		t.Fatalf("the page after the return has no thank-you panel:\n%s", page.Body)
+	if page.Status != http.StatusOK || successScreen(page.Body) == "" {
+		t.Fatalf("the page after the return has no success screen:\n%s", page.Body)
 	}
 	// 1 session read + S.
 	wantCounts(t, o.counts(), map[string]int{"Checkout": 1, "Subscription": 1})
@@ -1309,7 +1309,7 @@ func TestCheckoutDoneResyncsAfterFailedSync(t *testing.T) {
 	}
 	o.reset()
 	r := o.request(t, http.MethodGet, o.billingBase()+"/done?session="+ci.Session, nil)
-	if r.Loc != o.billingBase()+"?welcome=1" || r.Flash != "ok" || r.FlashMsg != fmt.Sprintf(billingCopy["checkout.done"], "Personal") {
+	if r.Loc != o.billingBase()+"?done=checkout" || r.Flash != "ok" || r.FlashMsg != fmt.Sprintf(billingCopy["checkout.done"], "Personal") {
 		t.Fatalf("done = %+v", r)
 	}
 	wantCounts(t, o.counts(), map[string]int{"Checkout": 1, "Subscription": 1})
@@ -1341,7 +1341,7 @@ func TestCheckoutDonePendingThenPaid(t *testing.T) {
 	o.fake.Unlock()
 	o.reset()
 	r := o.request(t, http.MethodGet, o.billingBase()+"/done?session="+ci.Session, nil)
-	if r.Loc != o.billingBase()+"?welcome=1" || r.Flash != "ok" || r.FlashMsg != fmt.Sprintf(billingCopy["checkout.done"], "Personal") {
+	if r.Loc != o.billingBase()+"?done=checkout" || r.Flash != "ok" || r.FlashMsg != fmt.Sprintf(billingCopy["checkout.done"], "Personal") {
 		t.Fatalf("done = %+v", r)
 	}
 	wantCounts(t, o.counts(), map[string]int{"Checkout": 1, "Subscription": 1})

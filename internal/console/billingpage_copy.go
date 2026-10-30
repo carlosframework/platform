@@ -9,7 +9,7 @@ package console
 // here. The change.* keys below are the plan's drafts for Task 10, declared
 // here because Confirm now and the refusals of this task use them.
 var billingCopy = map[string]string{
-	"change.done":      "Done. Your new limits apply now.",
+	"change.done":      "Your billing change is saved.",
 	"change.pending":   "Your card didn't go through, so nothing changed. Pay from Payment and invoices to finish.",
 	"change.declined":  "Your card was declined, so nothing changed.",
 	"change.uncertain": "We couldn't confirm this payment yet. Check again in a few minutes.",
@@ -86,7 +86,8 @@ var billingCopy = map[string]string{
 	"buy.title":                "Choose a plan",
 	"buy.button":               "Continue to payment",
 	"team.price":               "%s per member a year, for at least %d members",
-	"team.members":             "%d members, paid for %d",
+	"team.members_one":         "%d member, %d seats paid for",
+	"team.members_many":        "%d members, %d seats paid for",
 	"renews":                   "Renews on %s",
 	"button.confirm":           "Confirm now",
 	"button.continue":          "Continue to payment",
@@ -141,10 +142,10 @@ var billingCopy = map[string]string{
 	"duration.hour":    "%d hour",
 	"duration.hours":   "%d hours",
 
-	// The thank-you panel after a completed purchase (2026-10-28): the
-	// heading, a line naming the account and its plan, the room the plan
-	// gives (with or without custom domains), and its three links. DRAFTS
-	// for copy review.
+	// The success screen after a completed Checkout (2026-10-28, approved):
+	// the heading, a line naming the account and its plan, the room the
+	// plan gives (with or without custom domains), and the three links
+	// every success screen carries.
 	"welcome.title":        "Thank you for subscribing",
 	"welcome.lede":         "%s is now on %s. Your new limits are ready to use.",
 	"welcome.room":         "You have room for %s, with %s of disk each.",
@@ -152,4 +153,14 @@ var billingCopy = map[string]string{
 	"welcome.packs":        "Add packs",
 	"welcome.upgrade":      "Upgrade",
 	"welcome.apps":         "Go to your apps",
+
+	// The success screen after an upgrade or a pack raise the provider
+	// applied (2026-10-29): its heading and line, and the flash the change
+	// leaves in case the page can't show the screen. copy approved by Paul 2026-10-29.
+	"done.upgrade.title": "You're now on %s",
+	"done.upgrade.lede":  "The new limits for %s are ready to use.",
+	"done.upgrade.flash": "You're now on %s.",
+	"done.packs.title":   "Your packs are ready",
+	"done.packs.lede":    "Your packs are ready to use on %s.",
+	"done.packs.flash":   "Your packs are ready to use.",
 }

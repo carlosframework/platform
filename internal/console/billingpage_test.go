@@ -110,7 +110,7 @@ func TestDecideBillingPage(t *testing.T) {
 		"notice.unresolved", "notice.operator_plan", "notice.confirming", "notice.settling", "notice.pending_payment",
 		"notice.checkout_open", "notice.collecting", "notice.ending", "notice.seat_drift", "notice.owners_only",
 		"currency.refused", "currency.refused_unshown", "currency.fixed", "buy.title", "buy.button", "team.price",
-		"team.members", "renews", "button.confirm", "button.continue", "button.start_over", "button.match_seats",
+		"team.members_one", "team.members_many", "renews", "button.confirm", "button.continue", "button.start_over", "button.match_seats",
 		"button.portal", "upgrade.not_owner_title", "upgrade.not_owner", "pick.title",
 		// Task 8's own labels and messages (no wording outside the map).
 		"page.eyebrow", "page.read_failed", "upgrade.read_failed", "error.title", "upgrade.new_account"} {
@@ -444,7 +444,7 @@ func TestBillingPagePaidFacts(t *testing.T) {
 	_, body := pf.page(t, "")
 	base := `action="/a/` + pf.acct.Sqid + `/billing/`
 	for _, want := range []string{
-		esc(fmt.Sprintf(billingCopy["team.members"], 1, 12)),
+		esc(fmt.Sprintf(billingCopy["team.members_one"], 1, 12)),
 		esc(fmt.Sprintf(billingCopy["renews"], periodEnd.UTC().Format("2 January 2006"))),
 		esc(fmt.Sprintf(billingCopy["fact.currency"], "GBP")),
 		base + `change"`, base + `renewal"`, base + `portal"`,
@@ -960,7 +960,7 @@ func TestBillingPageActionsInOrder(t *testing.T) {
 	}
 }
 
-// ---- the thank-you panel ----------------------------------------------------
+// ---- the success screen ---------------------------------------------------
 
 // payFor makes the fixture's account a live, paid subscriber to plan with
 // packs, in usd; mod adjusts the billing state first.
@@ -983,10 +983,10 @@ func (pf *billingPageFixture) payFor(t *testing.T, plan string, packs map[string
 	}
 }
 
-// welcomePanel is the thank-you panel's markup in body, "" when it is not
-// there.
-func welcomePanel(body string) string {
-	i := strings.Index(body, `<section class="welcome"`)
+// successScreen is the success screen's markup in body, "" when the page is
+// not the success screen.
+func successScreen(body string) string {
+	i := strings.Index(body, `<section class="done"`)
 	if i < 0 {
 		return ""
 	}
@@ -994,75 +994,140 @@ func welcomePanel(body string) string {
 	return s[:strings.Index(s, "</section>")+len("</section>")]
 }
 
-// TestBillingPageWelcome: ?welcome=1 (the completed return's marker) shows
-// the thank-you panel above the summary, naming the account, the plan and
-// the room it gives, with Add packs and Upgrade jumping to sections that
-// exist on the page and Go to your apps. The marker alone proves nothing:
-// the panel shows only to an owner whose account is live and paid on that
-// page load.
-func TestBillingPageWelcome(t *testing.T) {
+// billingPageParts are markers of the billing page's own sections and the
+// account chrome around it, none of which the success screen carries.
+var billingPageParts = []string{
+	`class="tile billing-now"`, `id="packs-title"`, `id="upgrade"`, `class="banner`, `class="pagehead"`,
+	`<form`, `<nav`, `class="switcher"`, `/billing/change"`, `/billing/portal"`,
+}
+
+// TestBillingPageSuccessScreen: ?done=checkout, ?done=upgrade and
+// ?done=packs (the markers a completed purchase redirects with) replace
+// the billing page with a screen of its own: the message for that
+// purchase, the room the plan gives, and Add packs, Upgrade and Go to your
+// apps, with nothing else of the billing page or the account's chrome.
+// Add packs and Upgrade go back to the billing page's own sections.
+func TestBillingPageSuccessScreen(t *testing.T) {
 	pf := newBillingPageFixture(t)
 	sqid := pf.acct.Sqid
-
-	// A free account: a hand-typed marker shows nothing extra.
-	if _, body := pf.page(t, "welcome=1"); welcomePanel(body) != "" || strings.Contains(body, esc(billingCopy["welcome.title"])) {
-		t.Fatalf("free account showed the panel:\n%s", body)
-	}
-
-	pf.payFor(t, "personal", map[string]int{}, nil)
-	// Without the marker, a paid account's page is as before.
-	if _, body := pf.page(t, ""); welcomePanel(body) != "" {
-		t.Fatalf("no marker, yet the panel shows:\n%s", body)
-	}
-	_, body := pf.page(t, "welcome=1")
-	panel := welcomePanel(body)
-	if panel == "" {
-		t.Fatalf("paid account with the marker: no panel:\n%s", body)
-	}
-	l, err := pf.srv.cfg.PlanCatalog.Effective("personal", nil, nil, 1)
+	pf.payFor(t, "personal", map[string]int{"apps": 2}, nil)
+	l, err := pf.srv.cfg.PlanCatalog.Effective("personal", map[string]int{"apps": 2}, nil, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	room := fmt.Sprintf(billingCopy["welcome.room_domains"],
 		fmt.Sprintf(billingCopy["limit.running"], billingCount(int64(l.RunningThings))), billingBytes(l.DiskBytes))
-	for _, want := range []string{
-		esc(billingCopy["welcome.title"]),
-		esc(fmt.Sprintf(billingCopy["welcome.lede"], pf.acct.Name, "Personal")),
-		esc(room),
-		`href="#packs-title"`, esc(billingCopy["welcome.packs"]),
-		`href="#upgrade"`, esc(billingCopy["welcome.upgrade"]),
-		`href="/a/` + sqid + `/"`, esc(billingCopy["welcome.apps"]),
+
+	_, plain := pf.page(t, "")
+	for _, c := range []struct {
+		marker      string
+		title, lede string
+	}{
+		{"checkout", billingCopy["welcome.title"], fmt.Sprintf(billingCopy["welcome.lede"], pf.acct.Name, "Personal")},
+		{"upgrade", fmt.Sprintf(billingCopy["done.upgrade.title"], "Personal"), fmt.Sprintf(billingCopy["done.upgrade.lede"], pf.acct.Name)},
+		{"packs", billingCopy["done.packs.title"], fmt.Sprintf(billingCopy["done.packs.lede"], pf.acct.Name)},
 	} {
-		if !strings.Contains(panel, want) {
-			t.Errorf("panel is missing %q:\n%s", want, panel)
+		t.Run(c.marker, func(t *testing.T) {
+			status, body := pf.page(t, "done="+c.marker)
+			screen := successScreen(body)
+			if status != http.StatusOK || screen == "" {
+				t.Fatalf("paid account with ?done=%s: %d, no success screen:\n%s", c.marker, status, body)
+			}
+			for _, want := range []string{
+				`<h1 id="done-title">` + esc(c.title) + `</h1>`,
+				esc(c.lede), esc(room),
+				`href="/a/` + sqid + `/billing#packs-title"`, esc(billingCopy["welcome.packs"]),
+				`href="/a/` + sqid + `/billing#upgrade"`, esc(billingCopy["welcome.upgrade"]),
+				`href="/a/` + sqid + `/"`, esc(billingCopy["welcome.apps"]),
+			} {
+				if !strings.Contains(screen, want) {
+					t.Errorf("the screen is missing %q:\n%s", want, screen)
+				}
+			}
+			if !strings.Contains(body, "<title>"+esc(c.title)+" · ") {
+				t.Errorf("the document title is not the screen's:\n%s", body[:strings.Index(body, "</title>")+8])
+			}
+			// Nothing of the billing page, and none of the account's
+			// chrome: no nav, no switcher, no forms at all.
+			for _, part := range billingPageParts {
+				if strings.Contains(body, part) {
+					t.Errorf("the success screen carries %q", part)
+				}
+			}
+			// Each link lands on an id the billing page itself has, without
+			// the marker (which would show this screen again).
+			for _, m := range regexp.MustCompile(`href="/a/[^"/]+/billing([^"]*)"`).FindAllStringSubmatch(screen, -1) {
+				frag, ok := strings.CutPrefix(m[1], "#")
+				if !ok || frag == "" {
+					t.Errorf("a link to the billing page carries %q, want only a fragment", m[1])
+					continue
+				}
+				if !strings.Contains(plain, `id="`+frag+`"`) {
+					t.Errorf("the screen links #%s, which the billing page has no id for", frag)
+				}
+			}
+		})
+	}
+
+	// An unknown marker, or the old one, is the billing page.
+	for _, q := range []string{"done=1", "done=refund", "welcome=1", "done="} {
+		if _, body := pf.page(t, q); successScreen(body) != "" || !strings.Contains(body, `class="tile billing-now"`) {
+			t.Errorf("?%s: want the billing page, no success screen", q)
 		}
 	}
-	// Every anchor the panel links lands on an id the page has.
-	for _, m := range regexp.MustCompile(`href="#([^"]+)"`).FindAllStringSubmatch(panel, -1) {
-		if !strings.Contains(body, `id="`+m[1]+`"`) {
-			t.Errorf("the panel links #%s, which the page has no id for", m[1])
-		}
-	}
-	// The panel leads: above the summary tile.
-	if i, j := strings.Index(body, `<section class="welcome"`), strings.Index(body, `class="tile billing-now"`); i > j {
-		t.Error("the panel renders below the summary")
-	}
-	// It carries no form, so it adds nothing a CSRF check would have to cover.
-	if strings.Contains(panel, "<form") {
-		t.Errorf("the panel has a form:\n%s", panel)
+
+	// Without a marker, a paid account's page is the billing page.
+	if successScreen(plain) != "" || !strings.Contains(plain, `class="tile billing-now"`) {
+		t.Fatalf("no marker, yet the success screen shows:\n%s", plain)
 	}
 
 	// The top plan: nothing higher, so no Upgrade.
 	pf.payFor(t, "business", map[string]int{}, nil)
-	_, body = pf.page(t, "welcome=1")
-	if panel := welcomePanel(body); panel == "" || strings.Contains(panel, `href="#upgrade"`) || strings.Contains(panel, esc(billingCopy["welcome.upgrade"])) {
-		t.Errorf("top plan: want the panel without Upgrade:\n%s", panel)
-	}
-	if strings.Contains(body, `id="upgrade"`) {
-		t.Error("top plan: an upgrades section with nothing in it")
+	_, body := pf.page(t, "done=upgrade")
+	if screen := successScreen(body); screen == "" || strings.Contains(screen, `#upgrade"`) || strings.Contains(screen, esc(billingCopy["welcome.upgrade"])) {
+		t.Errorf("top plan: want the screen without Upgrade:\n%s", screen)
 	}
 
-	// Settling or collecting: the marker shows nothing extra, and the page
+	// A plan with no packs: no Add packs.
+	cat := pf.srv.cfg.PlanCatalog
+	business := cat.Plans["business"]
+	business.Packs = nil
+	cat.Plans["business"] = business
+	_, body = pf.page(t, "done=checkout")
+	if screen := successScreen(body); screen == "" || strings.Contains(screen, `#packs-title"`) || strings.Contains(screen, esc(billingCopy["welcome.packs"])) {
+		t.Errorf("no packs: want the screen without Add packs:\n%s", screen)
+	}
+
+	// The marker's flash steps aside: the screen says more.
+	pf.payFor(t, "personal", map[string]int{}, nil)
+	u, _ := url.Parse(pf.ts.URL)
+	done := fmt.Sprintf(billingCopy["checkout.done"], "Personal")
+	pf.owner.Jar.SetCookies(u, []*http.Cookie{{Name: flashCookie, Value: url.QueryEscape("ok|" + done), Path: "/"}})
+	_, body = pf.page(t, "done=checkout")
+	if successScreen(body) == "" || strings.Contains(body, esc(done)) {
+		t.Errorf("with the return's flash: want the screen and no flash:\n%s", body)
+	}
+	// ... and is taken, so it doesn't turn up on the next page either.
+	if _, body = pf.page(t, ""); strings.Contains(body, esc(done)) {
+		t.Error("the flash the screen replaced showed on the next page")
+	}
+}
+
+// TestBillingPageSuccessScreenRefused: the marker proves nothing on its own.
+// A free, settling, collecting or ending account, and a member, get the
+// billing page with no success screen, whatever the marker says.
+func TestBillingPageSuccessScreenRefused(t *testing.T) {
+	pf := newBillingPageFixture(t)
+	markers := []string{"checkout", "upgrade", "packs"}
+
+	// A free account: a hand-typed marker shows nothing extra.
+	for _, m := range markers {
+		if _, body := pf.page(t, "done="+m); successScreen(body) != "" || !strings.Contains(body, `class="tile billing-now"`) {
+			t.Errorf("free account, ?done=%s: want the billing page:\n%s", m, body)
+		}
+	}
+
+	// Settling, collecting, ending, or a plan an operator set: the page
 	// keeps its notice.
 	for _, c := range []struct {
 		name, notice string
@@ -1070,31 +1135,59 @@ func TestBillingPageWelcome(t *testing.T) {
 	}{
 		{"settling", "notice.settling", func(b *billingAccount) { b.State = billing.StatePending }},
 		{"collecting", "notice.collecting", func(b *billingAccount) { b.Collecting = true }},
+		{"unpaid", "notice.pending_payment", func(b *billingAccount) { b.PendingUpdate = true }},
 	} {
 		pf.payFor(t, "personal", map[string]int{}, c.mod)
-		_, body := pf.page(t, "welcome=1")
-		if welcomePanel(body) != "" || !strings.Contains(body, esc(billingCopy[c.notice])) {
-			t.Errorf("%s: want its notice and no panel:\n%s", c.name, body)
+		for _, m := range markers {
+			_, body := pf.page(t, "done="+m)
+			if successScreen(body) != "" || !strings.Contains(body, esc(billingCopy[c.notice])) {
+				t.Errorf("%s, ?done=%s: want its notice and no screen:\n%s", c.name, m, body)
+			}
 		}
 	}
+	pf.payFor(t, "personal", map[string]int{}, func(b *billingAccount) { b.CancelAtPeriodEnd = true })
+	if _, body := pf.page(t, "done=upgrade"); successScreen(body) != "" || !strings.Contains(body, `class="tile billing-now"`) {
+		t.Errorf("renewal stopped, ?done=upgrade: want the billing page:\n%s", body)
+	}
 
-	// A member never sees a purchase thank-you.
+	// A member never sees a purchase's success screen.
 	pf.payFor(t, "personal", map[string]int{}, nil)
 	if err := pf.st.AddMember(pf.acct.ID, "member@example.com", RoleMember, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	member, _ := signInAs(t, pf.consoleFixture, "member@example.com", "code-billing-welcome-member")
-	if _, _, body := get(t, member, pf.ts.URL+pf.billingPath("welcome=1")); welcomePanel(body) != "" {
-		t.Errorf("a member saw the panel:\n%s", body)
+	member, _ := signInAs(t, pf.consoleFixture, "member@example.com", "code-billing-done-member")
+	for _, m := range markers {
+		if _, _, body := get(t, member, pf.ts.URL+pf.billingPath("done="+m)); successScreen(body) != "" || !strings.Contains(body, `class="tile billing-now"`) {
+			t.Errorf("a member, ?done=%s: want the billing page:\n%s", m, body)
+		}
 	}
+}
 
-	// The return's plain flash steps aside for the panel.
-	u, _ := url.Parse(pf.ts.URL)
-	done := fmt.Sprintf(billingCopy["checkout.done"], "Personal")
-	pf.owner.Jar.SetCookies(u, []*http.Cookie{{Name: flashCookie, Value: url.QueryEscape("ok|" + done), Path: "/"}})
-	_, body = pf.page(t, "welcome=1")
-	if welcomePanel(body) == "" || strings.Contains(body, esc(done)) {
-		t.Errorf("with the return's flash: want the panel and no flash:\n%s", body)
+// TestBillingPageMembersPlural: the summary counts a team's members as
+// "1 member" and "2 members".
+func TestBillingPageMembersPlural(t *testing.T) {
+	pf := newBillingPageFixture(t)
+	pf.payFor(t, "community", map[string]int{}, nil)
+	summary := func() string {
+		_, body := pf.page(t, "")
+		i := strings.Index(body, `class="tile billing-now"`)
+		if i < 0 {
+			t.Fatalf("no summary:\n%s", body)
+		}
+		s := body[i:]
+		return s[:strings.Index(s, "</section>")]
+	}
+	seats := pf.srv.cfg.PlanCatalog.Plans["community"].Team.MinMembers
+	one := fmt.Sprintf(billingCopy["team.members_one"], 1, seats)
+	if s := summary(); !strings.Contains(s, esc(one)) || !strings.HasPrefix(one, "1 member,") {
+		t.Errorf("one member: want %q:\n%s", one, s)
+	}
+	if err := pf.st.AddMember(pf.acct.ID, "second@example.com", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	two := fmt.Sprintf(billingCopy["team.members_many"], 2, seats)
+	if s := summary(); !strings.Contains(s, esc(two)) || !strings.HasPrefix(two, "2 members,") {
+		t.Errorf("two members: want %q:\n%s", two, s)
 	}
 }
 

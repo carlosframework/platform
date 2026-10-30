@@ -6,18 +6,6 @@
   <h1>{{billingText "page.title"}}</h1>
 </div>
 {{with .Billing}}
-{{with .Welcome}}<section class="welcome" aria-labelledby="welcome-title">
-  <span class="welcome-mark">{{icon "check"}}</span>
-  <div>
-    <h2 id="welcome-title">{{billingText "welcome.title"}}</h2>
-    <p>{{.Lede}}{{if .Room}} {{.Room}}{{end}}</p>
-    <p class="welcome-actions">
-      {{if .Packs}}<a class="btn btn-secondary" href="#packs-title">{{billingText "welcome.packs"}}</a>
-      {{end}}{{if .Upgrade}}<a class="btn btn-secondary" href="#upgrade">{{billingText "welcome.upgrade"}}</a>
-      {{end}}<a class="btn" href="{{$.Base}}/">{{billingText "welcome.apps"}}</a>
-    </p>
-  </div>
-</section>{{end}}
 {{if .Notice}}<p class="banner">{{.Notice}}</p>{{end}}
 {{if .OwnersOnly}}<p class="banner">{{.OwnersOnly}}</p>{{end}}
 {{if .CurrencyNotice}}<p class="banner error">{{.CurrencyNotice}}</p>{{end}}

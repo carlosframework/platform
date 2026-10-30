@@ -785,44 +785,41 @@
   .buy-foot { margin: 1.75rem 0 0; }
   .buy-foot button { padding: 0.7rem 1.5rem; }
   .billing-upgrades { margin-top: 1.25rem; }
-  /* The thank-you panel after a completed purchase: the one moment on
-     this page that gets a flourish. A check that draws itself once in an
-     accent disc, a heading with room to breathe, the plan's room in a
-     sentence, and three links (Add packs and Upgrade jump down the page).
-     It sits on the page's own background inside an accent edge, so it
-     reads apart from the tinted summary tile beneath it. */
-  .welcome {
-    display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0 1.1rem;
-    margin: 0 0 1.5rem; padding: 1.4rem 1.5rem 1.5rem;
-    border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--rule));
-    border-radius: 0.75rem; background: var(--bg);
+  /* The success screen after a completed purchase (billing_done.html):
+     it replaces the billing page, so it stands alone in the middle of an
+     otherwise empty page. A check that draws itself once in an accent
+     disc, the heading, the plan's room in a sentence, and its links:
+     Add packs and Upgrade go back to the billing page's sections, Go to
+     your apps is the way on. */
+  .done { max-width: 36rem; margin: clamp(1rem, 9vh, 5.5rem) auto 0; text-align: center; }
+  .done-mark {
+    display: inline-grid; place-items: center; width: 3.25rem; height: 3.25rem; border-radius: 50%;
+    margin: 0 0 1.4rem; background: var(--accent); color: var(--bg);
   }
-  .welcome-mark {
-    display: grid; place-items: center; width: 2.6rem; height: 2.6rem; border-radius: 50%;
-    background: var(--accent); color: var(--bg);
-  }
-  .welcome-mark .icon { width: 1.35rem; height: 1.35rem; stroke-width: 2.6; }
-  .welcome h2 { margin: 0.35rem 0 0.4rem; font-size: 1.45rem; line-height: 1.25; letter-spacing: -0.01em; text-wrap: balance; }
-  .welcome p { margin: 0; max-width: 62ch; text-wrap: pretty; overflow-wrap: anywhere; }
-  .welcome .welcome-actions { display: flex; flex-wrap: wrap; gap: 0.6rem; margin: 1.15rem 0 0; max-width: none; }
-  .welcome-actions .btn { padding: 0.55rem 1.1rem; }
-  .welcome-actions .btn:not(.btn-secondary) { border: 1px solid transparent; }
-  /* The links land on headings, a little clear of the window's top. */
+  .done-mark .icon { width: 1.6rem; height: 1.6rem; stroke-width: 2.6; }
+  .done h1 { margin: 0 0 0.8rem; font-size: clamp(1.65rem, 1.2rem + 1.6vw, 2.15rem); line-height: 1.15; letter-spacing: -0.015em; text-wrap: balance; overflow-wrap: anywhere; }
+  .done-lede, .done-room { margin: 0 auto; max-width: 32rem; text-wrap: pretty; overflow-wrap: anywhere; }
+  .done-lede { font-size: 1.05rem; }
+  .done-room { margin-top: 0.5rem; color: var(--muted); }
+  .done-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 0.6rem; margin: 2rem 0 0; }
+  .done-actions .btn { padding: 0.6rem 1.25rem; }
+  .done-actions .btn:not(.btn-secondary) { border: 1px solid transparent; }
+  .done-actions .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  /* Its links land on these headings, a little clear of the window's top. */
   #packs-title, #upgrade { scroll-margin-top: 1.5rem; }
   @media (prefers-reduced-motion: no-preference) {
-    .welcome-mark { animation: welcome-pop 520ms cubic-bezier(0.16, 1, 0.3, 1) both; }
-    .welcome-mark path { stroke-dasharray: 24; animation: welcome-draw 480ms 200ms cubic-bezier(0.16, 1, 0.3, 1) both; }
+    .done-mark { animation: done-pop 520ms cubic-bezier(0.16, 1, 0.3, 1) both; }
+    .done-mark path { stroke-dasharray: 24; animation: done-draw 480ms 200ms cubic-bezier(0.16, 1, 0.3, 1) both; }
   }
-  @keyframes welcome-pop { from { transform: scale(0.7); } }
-  @keyframes welcome-draw { from { stroke-dashoffset: 24; } to { stroke-dashoffset: 0; } }
+  @keyframes done-pop { from { transform: scale(0.7); } }
+  @keyframes done-draw { from { stroke-dashoffset: 24; } to { stroke-dashoffset: 0; } }
   @media (min-width: 46rem) {
     .billing-includes { grid-template-columns: repeat(2, auto); }
   }
   @media (max-width: 40rem) {
     .billing-now { padding: 1rem 1.1rem 1.1rem; }
-    .welcome { grid-template-columns: minmax(0, 1fr); padding: 1.2rem 1.15rem 1.25rem; }
-    .welcome h2 { margin-top: 0.8rem; font-size: 1.3rem; }
-    .welcome-actions .btn { flex: 1 1 8rem; text-align: center; }
+    .done-actions { flex-direction: column; align-items: stretch; margin-top: 1.75rem; }
+    .done-actions .btn { text-align: center; }
     .packs tr {
       display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center;
       gap: 0.6rem 1rem; padding: 0.8rem 0; border-bottom: 1px solid var(--rule);

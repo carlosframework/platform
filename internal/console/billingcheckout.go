@@ -1078,9 +1078,9 @@ func (s *Server) continueLocked(h billingHold, ctx context.Context, acct *Accoun
 // handleBillingDone is GET /a/{sqid}/billing/done?session=: the owner back
 // from the payment page. The intent the session names is marked returned and
 // observed (a completed session syncs its subscription), then the billing
-// page. A completed, paid return carries the thank-you marker (?welcome=1,
+// page. A completed, paid return carries the success marker (?done=checkout,
 // which the page checks against the account's state again) and a flash
-// naming the plan, which the panel replaces.
+// naming the plan, which the success screen replaces.
 func (s *Server) handleBillingDone(w http.ResponseWriter, r *http.Request) {
 	if s.billing == nil {
 		http.NotFound(w, r)
@@ -1107,7 +1107,7 @@ func (s *Server) handleBillingDone(w http.ResponseWriter, r *http.Request) {
 		s.setFlash(w, kind, text)
 	}
 	if kind == "ok" {
-		back += "?welcome=1"
+		back += "?done=" + doneCheckout
 	}
 	http.Redirect(w, r, back, http.StatusSeeOther)
 }

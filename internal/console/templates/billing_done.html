@@ -1,0 +1,17 @@
+{{define "billing_done"}}{{template "top" .}}
+{{/* The success screen after a completed purchase: it replaces the billing
+     page, so it carries the message and its links and nothing else. The
+     page is rendered without the account's chrome (renderBillingSuccess):
+     the header holds only the console's name. */}}
+{{with .Billing.Success}}<section class="done" aria-labelledby="done-title">
+  <span class="done-mark">{{icon "check"}}</span>
+  <h1 id="done-title">{{.Title}}</h1>
+  <p class="done-lede">{{.Lede}}</p>
+  {{if .Room}}<p class="done-room">{{.Room}}</p>
+  {{end}}<p class="done-actions">
+    {{if .PacksURL}}<a class="btn btn-secondary" href="{{.PacksURL}}">{{billingText "welcome.packs"}}</a>
+    {{end}}{{if .UpgradeURL}}<a class="btn btn-secondary" href="{{.UpgradeURL}}">{{billingText "welcome.upgrade"}}</a>
+    {{end}}<a class="btn" href="{{.AppsURL}}">{{billingText "welcome.apps"}}</a>
+  </p>
+</section>{{end}}
+{{template "bottom" .}}{{end}}
