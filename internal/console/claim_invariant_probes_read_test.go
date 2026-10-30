@@ -143,6 +143,7 @@ var claimReadProbes = map[string]claimProbe{
 	"route GET /a/{sqid}/apps/{app}/account-review":   claimPageRead(nil, "/a/bab/apps/kass/account-review", "kass"),
 	"route GET /a/{sqid}/apps/{app}/activity":         claimPageRead(nil, "/a/bab/apps/kass/activity", "kass"),
 	"route GET /a/{sqid}/apps/{app}/analytics":        claimPageRead(nil, "/a/bab/apps/titogo/analytics", "titogo"),
+	"route GET /a/{sqid}/apps/{app}/analytics/live":   claimPageRead(nil, "/a/bab/apps/titogo/analytics/live?view=tab", "titogo"),
 	"route GET /a/{sqid}/apps/{app}/availability":     claimPageRead(nil, "/a/bab/apps/titogo/availability", "titogo"),
 	"route GET /a/{sqid}/apps/{app}/deployments":      claimRedirectRead("/a/bab/apps/kass/deployments", http.StatusSeeOther, "/a/bab/apps/kass/releases"),
 	"route GET /a/{sqid}/apps/{app}/errors":           claimPageRead(nil, "/a/bab/apps/titogo/errors", "titogo"),

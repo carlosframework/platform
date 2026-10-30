@@ -798,6 +798,7 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /a/{sqid}/apps/{app}/account-review":                 claimRead("renders the route-account review card"),
 	"route GET /a/{sqid}/apps/{app}/activity":                       claimRead("renders the app's audit trail"),
 	"route GET /a/{sqid}/apps/{app}/analytics":                      claimRead("renders analytics read from the bucket"),
+	"route GET /a/{sqid}/apps/{app}/analytics/live":                 claimRead("renders the Analytics tab's or Overview card's numbers part, read from the bucket through the traffic memo; writes nothing"),
 	"route GET /a/{sqid}/apps/{app}/availability":                   claimRead("renders edge availability counts"),
 	"route GET /a/{sqid}/apps/{app}/deployments":                    claimRead("redirects to the releases page"),
 	"route GET /a/{sqid}/apps/{app}/errors":                         claimRead("renders grouped app errors"),

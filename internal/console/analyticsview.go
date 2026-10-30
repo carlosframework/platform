@@ -248,6 +248,9 @@ type analyticsWindow struct {
 	Countries []shareRow
 	// Restarts is restartNote's sentence, "" when no edge restarted.
 	Restarts string
+	// Date is the day a day view shows (Range "day"), with the days either
+	// side that can be opened (dayNeighbours).
+	Date, Prev, Next string
 }
 
 // HasData reports whether the window holds anything counted. With analytics
@@ -275,8 +278,56 @@ const (
 // it; someone looking at analytics gets the bucket as it is. A held
 // Summary is shared between views and must not be changed.
 type analyticsMemo struct {
-	mu sync.Mutex
-	m  map[string]analyticsMemoEntry
+	mu       sync.Mutex
+	m        map[string]analyticsMemoEntry
+	inflight map[string]*analyticsMemoCall
+}
+
+// analyticsMemoCall is one read in progress, which every caller asking for
+// the same key while it runs waits on rather than starting its own.
+type analyticsMemoCall struct {
+	done chan struct{}
+	sum  analytics.Summary
+	err  error
+}
+
+// load is key's counts: from the memo when held, else from the one read
+// in progress for key, else from read, which this caller runs and keeps.
+// Concurrent misses on one key (two tabs refreshing in the same second)
+// make one read, so the budget is one read a minute per app and view
+// however many pages ask. A waiter gives up with its own context; a failed
+// read is not kept, and the next caller reads again.
+func (c *analyticsMemo) load(ctx context.Context, key string, now time.Time, read func() (analytics.Summary, error)) (analytics.Summary, error) {
+	if sum, ok := c.get(key, now); ok {
+		return sum, nil
+	}
+	c.mu.Lock()
+	if call, ok := c.inflight[key]; ok {
+		c.mu.Unlock()
+		select {
+		case <-call.done:
+			return call.sum, call.err
+		case <-ctx.Done():
+			return analytics.Summary{}, ctx.Err()
+		}
+	}
+	if c.inflight == nil {
+		c.inflight = map[string]*analyticsMemoCall{}
+	}
+	call := &analyticsMemoCall{done: make(chan struct{})}
+	c.inflight[key] = call
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		delete(c.inflight, key)
+		c.mu.Unlock()
+		close(call.done)
+	}()
+	call.sum, call.err = read()
+	if call.err == nil {
+		c.put(key, call.sum, now)
+	}
+	return call.sum, call.err
 }
 
 type analyticsMemoEntry struct {
@@ -371,20 +422,35 @@ func analyticsSpan(rng string, now time.Time) (from, to time.Time) {
 	}
 }
 
+// analyticsQuerySpan is analyticsSpan for a query: a day view covers that
+// whole UTC day, which is over (parseAnalyticsQuery makes today a range).
+func analyticsQuerySpan(q analyticsQuery, now time.Time) (from, to time.Time) {
+	if q.Range == rangeDay {
+		if d, err := time.Parse("2006-01-02", q.Date); err == nil {
+			return d, d.Add(24*time.Hour - time.Nanosecond)
+		}
+	}
+	return analyticsSpan(q.Range, now)
+}
+
 // readAnalytics assembles the window. It resolves the setting first and then
 // reads whichever way that came out: numbers already collected are still
 // shown after an owner turns counting off, because they were collected while
 // it was on and hiding them would read as data loss.
 func (s *Server) readAnalytics(ctx context.Context, sqid, app, rng string, now time.Time) (analyticsWindow, error) {
-	return s.readAnalyticsVia(ctx, sqid, app, rng, now, nil)
+	return s.readAnalyticsFor(ctx, sqid, app, analyticsQuery{Range: rng}, now, nil)
 }
 
-// readAnalyticsVia is readAnalytics, with the counts taken from memo when
-// it holds them for this window (the Overview's traffic card). The setting
-// is read every time either way: an owner who turns analytics on sees it
-// on at once.
-func (s *Server) readAnalyticsVia(ctx context.Context, sqid, app, rng string, now time.Time, memo *analyticsMemo) (analyticsWindow, error) {
-	out := analyticsWindow{Range: rng}
+// readAnalyticsFor is readAnalytics for any query, a day included, with the
+// counts taken from memo when it holds them for this window (the Overview's
+// traffic card and the live door). The setting is read every time either
+// way: an owner who turns analytics on sees it on at once.
+func (s *Server) readAnalyticsFor(ctx context.Context, sqid, app string, q analyticsQuery, now time.Time, memo *analyticsMemo) (analyticsWindow, error) {
+	rng := q.Range
+	out := analyticsWindow{Range: rng, Date: q.Date}
+	if rng == rangeDay {
+		out.Prev, out.Next = dayNeighbours(q.Date, now)
+	}
 	res, err := telemetry.Resolve(ctx, s.cfg.Releases, sqid, app)
 	if err != nil {
 		return out, err
@@ -396,25 +462,35 @@ func (s *Server) readAnalyticsVia(ctx context.Context, sqid, app, rng string, no
 	if s.cfg.Releases == nil {
 		return out, nil
 	}
-	from, to := analyticsSpan(rng, now)
-	key := sqid + "/" + app + "/" + rng + "/" + to.Format("2006-01-02")
-	sum, hit := memo.get(key, now)
-	if !hit {
+	from, to := analyticsQuerySpan(q, now)
+	key := sqid + "/" + app + "/" + rng + "/" + q.Date + "/" + now.UTC().Format("2006-01-02")
+	var sum analytics.Summary
+	if memo == nil {
 		sum, err = s.readAnalyticsRange(ctx, sqid, app, from, to, now)
-		if err != nil {
-			return out, err
-		}
-		memo.put(key, sum, now)
+	} else {
+		sum, err = memo.load(ctx, key, now, func() (analytics.Summary, error) {
+			return s.readAnalyticsRange(ctx, sqid, app, from, to, now)
+		})
+	}
+	if err != nil {
+		return out, err
 	}
 	out.Sum = sum
-	out.Span = analyticsSpanText(rng, now)
-	out.Chart = buildTrafficChart(rng, sum, now)
-	out.Insights = analyticsInsights(rng, sum, now)
+	// A day is drawn as today is: its hours.
+	shape := rng
+	if rng == rangeDay {
+		shape = rangeToday
+		out.Span = fmtDate(q.Date, "Mon 2 Jan 2006") + " UTC"
+	} else {
+		out.Span = analyticsSpanText(rng, now)
+	}
+	out.Chart = buildTrafficChart(shape, sum, now)
+	out.Insights = analyticsInsights(shape, sum, now)
 	out.Pages = shareRows(sum.Pages, pageLabel)
 	out.Referers = shareRows(sum.Referers, refererLabel)
 	out.Events = shareRows(sum.Events, pageLabel)
 	out.Countries = shareRows(geoCountries(sum.Countries), countryLabel)
-	out.Restarts = restartNote(sum.Days)
+	out.Restarts = restartNote(sum.Days, now)
 	return out, nil
 }
 
@@ -479,14 +555,13 @@ func (s *Server) handleAppAnalytics(w http.ResponseWriter, r *http.Request) {
 	}
 	// A page never 400s over its own query string: an unknown range falls
 	// back to today, the way the Errors tab falls back to its default window
-	// rather than refusing a URL someone mistyped.
-	p.AnalyticsRange = r.URL.Query().Get("range")
-	if !validRange(p.AnalyticsRange) {
-		p.AnalyticsRange = rangeToday
-	}
+	// rather than refusing a URL someone mistyped (parseAnalyticsQuery).
+	now := time.Now()
+	q := parseAnalyticsQuery(r.URL.Query(), now)
+	p.AnalyticsRange = q.Range
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
-	win, err := s.readAnalytics(ctx, acct.Sqid, p.AppName, p.AnalyticsRange, time.Now())
+	win, err := s.readAnalyticsFor(ctx, acct.Sqid, p.AppName, q, now, nil)
 	if err != nil {
 		log.Printf("console: app analytics %s/%s: %v", acct.Sqid, p.AppName, err)
 		p.AnalyticsErr = "The analytics could not be read just now — try again in a moment."
@@ -494,9 +569,10 @@ func (s *Server) handleAppAnalytics(w http.ResponseWriter, r *http.Request) {
 		// then say counting is off "from the " with nothing after it. The
 		// defaults are what a nil store resolves to, so ask for them rather
 		// than restating them here.
-		win.Setting, _ = telemetry.Resolve(ctx, nil, acct.Sqid, p.AppName)
+		win.Setting = resolveDefaults(ctx, acct.Sqid, p.AppName)
 	}
 	p.AnalyticsWin = win
+	p.AnalyticsLive = newAnalyticsLive(&p.AnalyticsWin, false, p.AppName, p.Nav, q, now)
 	s.render(w, http.StatusOK, "app_analytics", p)
 }
 

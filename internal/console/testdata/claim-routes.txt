@@ -18,6 +18,7 @@ route GET /a/{sqid}/apps/{app}
 route GET /a/{sqid}/apps/{app}/account-review
 route GET /a/{sqid}/apps/{app}/activity
 route GET /a/{sqid}/apps/{app}/analytics
+route GET /a/{sqid}/apps/{app}/analytics/live
 route GET /a/{sqid}/apps/{app}/availability
 route GET /a/{sqid}/apps/{app}/deployments
 route GET /a/{sqid}/apps/{app}/errors

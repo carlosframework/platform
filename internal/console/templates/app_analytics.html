@@ -26,14 +26,28 @@ When analytics is on, the edge counts HTML page views and daily visitors. No Jav
 {{/* The range picker always shows: numbers counted while analytics was on
      stay reachable after it is switched off. Three links rather than a
      select and a button: one click, and every view is a URL. */}}
-<nav class="an-range" aria-label="Period">
-  <a href="?range=today"{{if eq .AnalyticsRange "today"}} aria-current="page"{{end}}>Today</a>
-  <a href="?range=7d"{{if eq .AnalyticsRange "7d"}} aria-current="page"{{end}}>7 days</a>
-  <a href="?range=30d"{{if eq .AnalyticsRange "30d"}} aria-current="page"{{end}}>30 days</a>
-  {{if .AnalyticsWin.Span}}<span class="an-span">{{.AnalyticsWin.Span}}</span>{{end}}
-</nav>
-{{if or .AnalyticsWin.On .AnalyticsWin.HasData}}
-{{with .AnalyticsWin}}
+{{/* The period row is part of what refreshes: a page left open across
+     midnight must name the day its numbers are for. */}}
+{{with .AnalyticsLive}}{{if and .Win (or .Win.On .Win.HasData)}}
+<div class="an-live" data-live="{{.Src}}">{{template "analyticsdata" .}}</div>
+{{template "analyticsscript"}}
+{{else}}{{template "analyticsnav" .}}{{end}}{{end}}
+{{template "bottom" .}}{{end}}
+
+{{/* The numbers part of the tab: what a reload would show, and what the
+     live door (analyticslive.go) answers to the page's minute refresh. */}}
+{{define "analyticsnav"}}<nav class="an-range" aria-label="Period">
+  <a href="?range=today"{{if eq .Query.Range "today"}} aria-current="page"{{end}}>Today</a>
+  <a href="?range=7d"{{if eq .Query.Range "7d"}} aria-current="page"{{end}}>7 days</a>
+  <a href="?range=30d"{{if eq .Query.Range "30d"}} aria-current="page"{{end}}>30 days</a>
+  {{with .Win}}{{if .Span}}<span class="an-span">{{.Span}}</span>{{end}}
+  {{if eq .Range "day"}}<span class="an-daynav">
+    {{if .Prev}}<a href="?date={{.Prev}}">Previous day</a>{{end}}
+    {{if eq .Next "today"}}<a href="?range=today">Next day</a>{{else if .Next}}<a href="?date={{.Next}}">Next day</a>{{end}}
+  </span>{{end}}{{end}}
+</nav>{{end}}
+
+{{define "analyticsdata"}}{{if not .Card}}{{template "analyticsnav" .}}{{end}}{{with .Win}}
 {{template "trafficfigures" .}}
 {{if .Chart}}
 {{template "trafficchart" .Chart}}
@@ -65,9 +79,25 @@ When analytics is on, the edge counts HTML page views and daily visitors. No Jav
   </section>
 </div>
 {{end}}
-<p class="small">Times are UTC. The same view from a terminal: <code>carlos analytics --app {{.AppName}} --range {{.AnalyticsRange}}</code>.</p>
+<p class="small">Updated {{.Updated}}. Times are UTC.{{if ne .Query.Range "day"}} The same view from a terminal: <code>carlos analytics --app {{.AppName}} --range {{.Query.Range}}</code>.{{end}}</p>
 {{end}}
-{{template "bottom" .}}{{end}}
+
+{{/* The Overview's traffic card body, refreshed the same way. */}}
+{{define "trafficcard"}}
+{{if .Slow}}
+<p class="small">Traffic is still loading. Reload this page, or check the <a href="{{.Nav}}/apps/{{.AppName}}/analytics?range=7d">Analytics</a> tab.</p>
+{{else}}{{with .Win}}
+{{if or .On .HasData}}
+{{template "trafficfigures" .}}
+{{if .Chart}}{{template "trafficchart" .Chart}}{{else}}<p class="an-empty">No page views in the last 7 days.</p>{{end}}
+{{if not .On}}<p class="small">Analytics is off for this app. These are the numbers counted while it was on.</p>{{end}}
+{{else}}
+<p class="small">Analytics is off for this app. Turn it on from the <a href="{{$.Nav}}/apps/{{$.AppName}}/analytics">Analytics</a> tab to see page views and visitors here.</p>
+{{end}}
+{{else}}
+<p class="small">Traffic could not be read just now. Check the <a href="{{.Nav}}/apps/{{.AppName}}/analytics?range=7d">Analytics</a> tab.</p>
+{{end}}{{end}}
+{{end}}
 
 {{/* The three numbers a reader came for, then the chart. Visitors are
      estimated per day, so a multi-day total is a sum of days and says so. */}}
@@ -80,7 +110,7 @@ When analytics is on, the edge counts HTML page views and daily visitors. No Jav
   <div>
     <dt>Visitors</dt>
     <dd>{{count .Sum.Visitors}}</dd>
-    <dd class="an-note">{{if eq .Range "today"}}Estimated.{{else}}Daily visitors are added up. One person seen on two days counts twice.{{end}}</dd>
+    <dd class="an-note">{{if eq .Range "today" "day"}}Estimated.{{else}}Daily visitors are added up. One person seen on two days counts twice.{{end}}</dd>
   </div>
   <div>
     <dt>Data served</dt>
@@ -109,41 +139,76 @@ When analytics is on, the edge counts HTML page views and daily visitors. No Jav
   <div class="an-plot">
     <div class="an-grid" aria-hidden="true">{{range .Ticks}}<span style="bottom: {{.Pct}}%"><i>{{.Label}}</i></span>{{end}}</div>
     <div class="an-cols" role="group" aria-label="Page views per {{.Unit}}">
-      {{range .Cols}}{{if .Future}}<span class="an-col an-future" aria-hidden="true"></span>{{else}}<button type="button" class="an-col{{if .Partial}} an-partial{{end}}{{if .Gap}} an-gap{{end}}{{if .Edge}} an-edge-{{.Edge}}{{end}}" aria-label="{{.Label}}"><span class="an-bar" style="height: {{.HPct}}%"><span class="an-tip" aria-hidden="true"><b>{{index .Lines 0}}</b>{{range $i, $l := .Lines}}{{if $i}}<span>{{$l}}</span>{{end}}{{end}}<span class="an-when">{{.When}}</span></span></span></button>{{end}}{{end}}
+      {{range .Cols}}{{if .Future}}<span class="an-col an-future" aria-hidden="true"></span>{{else if .Href}}<a class="an-col{{if .Partial}} an-partial{{end}}{{if .Gap}} an-gap{{end}}{{if .Edge}} an-edge-{{.Edge}}{{end}}" href="{{.Href}}" aria-label="{{.Label}}">{{template "chartbar" .}}</a>{{else}}<button type="button" class="an-col{{if .Partial}} an-partial{{end}}{{if .Gap}} an-gap{{end}}{{if .Edge}} an-edge-{{.Edge}}{{end}}" aria-label="{{.Label}}">{{template "chartbar" .}}</button>{{end}}{{end}}
     </div>
   </div>
   <div class="an-xaxis" aria-hidden="true">{{range .XLabels}}<span style="grid-column: {{.Col}}">{{.Label}}</span>{{end}}</div>
 </figure>
-<script>
+{{end}}
+
+{{define "chartbar"}}<span class="an-bar" style="height: {{.HPct}}%"><span class="an-tip" aria-hidden="true"><b>{{index .Lines 0}}</b>{{range $i, $l := .Lines}}{{if $i}}<span>{{$l}}</span>{{end}}{{end}}<span class="an-when">{{.When}}</span></span></span>{{end}}
+
+{{/* One script per page, after its charts: arrow keys between a chart's
+     columns, and the minute refresh of every [data-live] part. A refresh
+     waits while a pointer is over the part or focus is in it, pauses while
+     the page is hidden, and stops after 30 minutes with no input, until
+     the next one. A refreshed part is used only if the live door answered
+     it (X-Carlos-Live), so a lapsed session never pastes a sign-in page in. */}}
+{{define "analyticsscript"}}<script>
 (function () {
-  // Arrow keys move between columns, Home and End jump, Escape closes. The
-  // group is one Tab stop: the focused column is the only one with
-  // tabindex 0. Pointer hover and tap need nothing here; CSS shows the tip.
-  var groups = document.querySelectorAll(".an-cols:not([data-an])");
-  groups.forEach(function (g) {
-    g.setAttribute("data-an", "");
-    var cols = Array.prototype.slice.call(g.querySelectorAll("button.an-col"));
-    if (!cols.length) return;
-    cols.forEach(function (c, i) { c.tabIndex = i === cols.length - 1 ? 0 : -1; });
-    g.addEventListener("keydown", function (e) {
-      var i = cols.indexOf(document.activeElement);
-      if (i < 0) return;
-      var j = i;
-      if (e.key === "ArrowRight") j = Math.min(cols.length - 1, i + 1);
-      else if (e.key === "ArrowLeft") j = Math.max(0, i - 1);
-      else if (e.key === "Home") j = 0;
-      else if (e.key === "End") j = cols.length - 1;
-      else if (e.key === "Escape") { cols[i].blur(); return; }
-      else return;
-      e.preventDefault();
-      cols[i].tabIndex = -1;
-      cols[j].tabIndex = 0;
-      cols[j].focus();
+  function initCharts(root) {
+    root.querySelectorAll(".an-cols:not([data-an])").forEach(function (g) {
+      g.setAttribute("data-an", "");
+      var cols = Array.prototype.slice.call(g.querySelectorAll(".an-col:not(.an-future)"));
+      if (!cols.length) return;
+      cols.forEach(function (c, i) { c.tabIndex = i === cols.length - 1 ? 0 : -1; });
+      g.addEventListener("keydown", function (e) {
+        var i = cols.indexOf(document.activeElement);
+        if (i < 0) return;
+        var j = i;
+        if (e.key === "ArrowRight") j = Math.min(cols.length - 1, i + 1);
+        else if (e.key === "ArrowLeft") j = Math.max(0, i - 1);
+        else if (e.key === "Home") j = 0;
+        else if (e.key === "End") j = cols.length - 1;
+        else if (e.key === "Escape") { cols[i].blur(); return; }
+        else return;
+        e.preventDefault();
+        cols[i].tabIndex = -1;
+        cols[j].tabIndex = 0;
+        cols[j].focus();
+      });
     });
+  }
+  initCharts(document);
+  if (window.anLive || !window.fetch) return;
+  window.anLive = true;
+  var lastInput = Date.now(), lastRun = Date.now();
+  ["pointermove", "keydown", "scroll", "touchstart"].forEach(function (ev) {
+    window.addEventListener(ev, function () { lastInput = Date.now(); }, { passive: true });
+  });
+  function busy(el) { return el.matches(":hover") || el.contains(document.activeElement); }
+  function refresh() {
+    if (document.visibilityState !== "visible" || Date.now() - lastInput > 30 * 60 * 1000) return;
+    if (Date.now() - lastRun < 55000) return; // never closer than a minute, whatever asked
+    lastRun = Date.now();
+    document.querySelectorAll("[data-live]").forEach(function (el) {
+      if (busy(el)) return;
+      fetch(el.getAttribute("data-live"), { credentials: "same-origin", redirect: "manual" })
+        .then(function (r) { return r.ok && r.headers.get("X-Carlos-Live") === "1" ? r.text() : null; })
+        .then(function (html) {
+          if (html === null || busy(el)) return;
+          el.innerHTML = html;
+          initCharts(el);
+        })
+        .catch(function () {});
+    });
+  }
+  setInterval(refresh, 60000);
+  document.addEventListener("visibilitychange", function () {
+    if (document.visibilityState === "visible") refresh();
   });
 })();
-</script>
-{{end}}
+</script>{{end}}
 
 {{define "sharelist"}}{{if .}}<ol class="an-share">{{range .}}<li{{if .Muted}} class="an-muted"{{end}}>
   <span class="an-key" title="{{.Key}}">{{if .Flag}}<span class="an-flag" aria-hidden="true">{{.Flag}}</span>{{end}}{{.Label}}</span>

@@ -687,6 +687,8 @@
   .an-range a[aria-current="page"] { color: var(--ink); background: var(--accent-soft); font-weight: 600; }
   .an-range a:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
   .an-span { margin-left: 0.75rem; color: var(--muted); font-size: 0.85rem; }
+  .an-daynav { display: inline-flex; gap: 0.25rem; margin-left: 0.5rem; }
+  .an-daynav a { font-size: 0.85rem; }
   .an-figures { display: flex; flex-wrap: wrap; gap: 1rem 3.5rem; margin: 0 0 1.5rem; }
   .an-figures dt { color: var(--muted); font-size: 0.9rem; }
   .an-figures dd { margin: 0; font-size: 2.25rem; font-weight: 600; line-height: 1.15; letter-spacing: -0.01em; }
@@ -716,13 +718,16 @@
     height: 100%; padding: 0 1px; margin: 0; border: 0; border-radius: 0.25rem;
     background: transparent; color: inherit; font: inherit; cursor: default;
   }
-  button.an-col:hover, button.an-col:focus-visible { background: var(--accent-soft); }
-  button.an-col:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .an-col:not(.an-future):hover, .an-col:not(.an-future):focus-visible { background: var(--accent-soft); }
+  .an-col:not(.an-future):focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  /* A day on a daily chart is a link to that day; it reads as the column,
+     not as underlined text. */
+  a.an-col { text-decoration: none; cursor: pointer; }
   .an-bar {
     position: relative; display: block; width: 100%; max-width: 24px; min-height: 0;
     background: var(--accent); border-radius: 4px 4px 0 0;
   }
-  button.an-col:hover .an-bar, button.an-col:focus-visible .an-bar { background: var(--accent-strong); }
+  .an-col:hover .an-bar, .an-col:focus-visible .an-bar { background: var(--accent-strong); }
   /* The hour or day still being counted: the same hue, hatched, because the
      bar will still grow. (No percentages in this sheet's own rules: the
      metrics boundary tests read every "NN%" on an app page as a reading.) */
@@ -743,7 +748,10 @@
   .an-tip .an-when { opacity: 0.75; margin-top: 0.15rem; }
   .an-edge-start .an-tip { left: 0; transform: none; }
   .an-edge-end .an-tip { left: auto; right: 0; transform: none; }
-  button.an-col:hover .an-tip, button.an-col:focus .an-tip { display: block; }
+  .an-col:hover .an-tip, .an-col:focus .an-tip { display: block; }
+  /* One tooltip at a time: while the pointer is over the chart, only the
+     column under it speaks, not one left focused by an earlier click. */
+  .an-cols:hover .an-col:focus:not(:hover) .an-tip { display: none; }
   /* The tip is the bar's child, so it opens just above the bar's top,
      where the eye already is, and never covers the bar it describes. */
   .an-future { cursor: default; }

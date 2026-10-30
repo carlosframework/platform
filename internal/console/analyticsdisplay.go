@@ -38,6 +38,8 @@ func (c *trafficChart) N() int { return len(c.Cols) }
 // plot, scaled to the axis top (the rounded-up peak), not to the peak
 // itself, so the gridlines mean what their labels say.
 type chartCol struct {
+	Date    string   // the column's UTC day, on a daily chart
+	Href    string   // where clicking the column goes (linkChartDays), "" for none
 	When    string   // "14:00 to 15:00 UTC" or "Tue 27 Oct": the tooltip's first line
 	Lines   []string // the tooltip's readings, value first
 	Label   string   // the whole tooltip as one sentence, for aria-label
@@ -94,7 +96,7 @@ func buildTrafficChart(rng string, sum analytics.Summary, now time.Time) *traffi
 		c.Unit = "day"
 		today := now.Format("2006-01-02")
 		for _, d := range sum.Days {
-			col := chartCol{Value: d.PV, Partial: d.Date == today, Gap: d.Restarted}
+			col := chartCol{Date: d.Date, Value: d.PV, Partial: d.Date == today, Gap: d.Restarted}
 			col.When = longDay(d.Date)
 			pv := plural(d.PV, "page view", "page views")
 			if col.Partial {
@@ -444,7 +446,7 @@ func analyticsSpanText(rng string, now time.Time) string {
 // had not yet saved were lost, so those days may read low. No bound is
 // given: a flush runs every five minutes, but a failed flush is held for
 // the next one, so a restart can lose more than one window. Up to three days are named; more are counted.
-func restartNote(days []analytics.DaySummary) string {
+func restartNote(days []analytics.DaySummary, now time.Time) string {
 	var hit []string
 	for _, d := range days {
 		if d.Restarted {
@@ -454,7 +456,7 @@ func restartNote(days []analytics.DaySummary) string {
 	switch n := len(hit); {
 	case n == 0:
 		return ""
-	case n == 1 && len(days) == 1:
+	case n == 1 && len(days) == 1 && days[0].Date == now.UTC().Format("2006-01-02"):
 		return "The edge restarted today. Counts it had not saved yet may be missing."
 	case n == 1:
 		return "The edge restarted on " + hit[0] + ". Counts it had not saved yet may be missing for that day."

@@ -149,18 +149,26 @@ func TestAnalyticsInsights(t *testing.T) {
 
 func TestRestartNote(t *testing.T) {
 	day := func(date string, r bool) analytics.DaySummary { return analytics.DaySummary{Date: date, Restarted: r} }
-	if got := restartNote([]analytics.DaySummary{day("2026-10-27", false)}); got != "" {
+	now := time.Date(2026, 10, 29, 10, 0, 0, 0, time.UTC)
+	if got := restartNote([]analytics.DaySummary{day("2026-10-27", false)}, now); got != "" {
 		t.Errorf("no restarts = %q", got)
 	}
-	if got := restartNote([]analytics.DaySummary{day("2026-10-26", true), day("2026-10-27", true)}); !strings.Contains(got, "Mon 26 Oct and Tue 27 Oct") {
+	if got := restartNote([]analytics.DaySummary{day("2026-10-26", true), day("2026-10-27", true)}, now); !strings.Contains(got, "Mon 26 Oct and Tue 27 Oct") {
 		t.Errorf("two restarts = %q", got)
 	}
 	var many []analytics.DaySummary
 	for i := 1; i <= 5; i++ {
 		many = append(many, day("2026-10-0"+string(rune('0'+i)), true))
 	}
-	if got := restartNote(many); !strings.Contains(got, "on 5 of these days") {
+	if got := restartNote(many, now); !strings.Contains(got, "on 5 of these days") {
 		t.Errorf("five restarts = %q", got)
+	}
+	// One day: "today" only when it is today; a past day is named.
+	if got := restartNote([]analytics.DaySummary{day("2026-10-29", true)}, now); !strings.Contains(got, "restarted today") {
+		t.Errorf("today's restart = %q", got)
+	}
+	if got := restartNote([]analytics.DaySummary{day("2026-10-27", true)}, now); strings.Contains(got, "today") || !strings.Contains(got, "Tue 27 Oct") {
+		t.Errorf("a past day's restart = %q, want it named", got)
 	}
 }
 

@@ -518,6 +518,12 @@ func perfTargets(fx *consoleFixture) map[string][]perfTarget {
 		"instances", "logs", "logs/data", "settings"} {
 		m["GET /a/{sqid}/apps/{app}/"+tab] = ok(app + "/" + tab)
 	}
+	// The live door (analyticslive.go): the tab's numbers part and the
+	// Overview card's, each read through the traffic memo.
+	m["GET /a/{sqid}/apps/{app}/analytics/live"] = []perfTarget{
+		{Path: app + "/analytics/live?view=tab&range=7d", Expect: http.StatusOK},
+		{Path: app + "/analytics/live?view=card", Expect: http.StatusOK},
+	}
 	// /deployments is a 303 to Releases; the fixture's page 2 of Versions is
 	// the empty-page state, which still runs the listing.
 	m["GET /a/{sqid}/apps/{app}/deployments"] = []perfTarget{{Path: app + "/deployments", Expect: http.StatusSeeOther}}

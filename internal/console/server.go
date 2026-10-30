@@ -1856,6 +1856,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// gate the errors level does at both levels, and bumps the serial where
 	// the errors level does not: a box acts on whether the edge counts.
 	s.registerRoute("GET /a/{sqid}/apps/{app}/analytics", s.handleAppAnalytics)
+	s.registerRoute("GET /a/{sqid}/apps/{app}/analytics/live", s.handleAnalyticsLive)
 	s.registerRoute("POST /a/{sqid}/apps/{app}/analytics/setting", s.handleAppAnalyticsSetting)
 	s.registerRoute("GET /a/{sqid}/apps/{app}/activity", s.handleAppActivity)
 	s.registerRoute("GET /a/{sqid}/apps/{app}/settings", s.handleAppSettings)
@@ -2542,6 +2543,10 @@ type page struct {
 	// had not finished when the rest of the page was ready.
 	Traffic     *analyticsWindow
 	TrafficSlow bool
+	// AnalyticsLive and TrafficLive are the refreshable parts of the
+	// Analytics tab and the Overview card (analyticslive.go).
+	AnalyticsLive *analyticsLive
+	TrafficLive   *analyticsLive
 
 	// Action confirm interstitial (confirm.go): what is about to happen,
 	// carried fields and all. Nil everywhere except the confirm page.
@@ -4224,7 +4229,7 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		ctx, cancel := context.WithTimeout(r.Context(), overviewTrafficTimeout)
 		defer cancel()
-		win, err := s.readAnalyticsVia(ctx, acct.Sqid, app, range7d, time.Now(), &s.trafficMemo)
+		win, err := s.readAnalyticsFor(ctx, acct.Sqid, app, analyticsQuery{Range: range7d}, time.Now(), &s.trafficMemo)
 		if err != nil {
 			log.Printf("console: overview traffic %s/%s: %v", acct.Sqid, app, err)
 			traffic <- nil
@@ -4287,6 +4292,7 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	}
 	wait.Stop()
 	end()
+	p.TrafficLive = trafficCardLive(p.Traffic, p.TrafficSlow, p.AppName, p.Nav, time.Now())
 	s.render(w, http.StatusOK, "app_overview", p)
 }
 
