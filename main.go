@@ -45,6 +45,10 @@ func main() {
 	if cmd == "__rootfs-check-probe" {
 		os.Exit(runRootfsCheckProbe(args))
 	}
+	// And the container that makes the check's data volume its user's.
+	if cmd == "__rootfs-check-prepare" {
+		os.Exit(runRootfsCheckPrepare(args))
+	}
 	switch cmd {
 	// Asking for help is not an error: it prints on stdout and exits 0, so
 	// `carlos help | less` works. A bare `carlos` still fails (stderr, 2).

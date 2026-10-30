@@ -27,7 +27,9 @@ import (
 // objects the check made, which must end empty.
 
 // checkName is the shape of every name the check gives the runtime.
-var checkName = regexp.MustCompile(`^carlos-check-[0-9a-f]{8}(-[a-z][a-z0-9-]*|:latest)$`)
+// A process's container is <prefix>-<process>; the check's own helper is
+// <prefix>_<helper>, a form no process name can take.
+var checkName = regexp.MustCompile(`^carlos-check-[0-9a-f]{8}(-[a-z][a-z0-9-]*|_[a-z]+|:latest)$`)
 
 type fakeCheck struct {
 	t     *testing.T
@@ -39,8 +41,9 @@ type fakeCheck struct {
 	cleaning   bool
 
 	arch     string
-	waitOut  string
-	waitHang bool
+	waitOut  string            // every wait's answer, unless waitBy has the process
+	waitBy   map[string]string // wait's answer, by process
+	waitHang string            // the process whose wait never returns
 	probeOut string
 	probeErr error
 	runErr   map[string]error  // by process
@@ -60,6 +63,7 @@ func newFakeCheck(t *testing.T) *fakeCheck {
 		t: t, made: map[string]bool{}, live: map[string]bool{},
 		arch: "aarch64", waitOut: "0\n", probeOut: `{"status":200,"after_ms":42}` + "\n",
 		runErr: map[string]error{}, state: map[string]string{}, logs: map[string]string{},
+		waitBy: map[string]string{},
 		failAt: -1, cancelAt: -1, out: &bytes.Buffer{},
 		removeErr: map[string]error{},
 	}
@@ -67,9 +71,10 @@ func newFakeCheck(t *testing.T) *fakeCheck {
 
 func (f *fakeCheck) rt() containerRuntime { return containerRuntime{name: "docker", run: f.run} }
 
-// procOf is the process a container is named for.
+// procOf is the process a container is named for, or "_" and the helper's
+// name for one of the check's own (<prefix>_prepare is "_prepare").
 func procOf(ctr string) string {
-	return strings.TrimPrefix(ctr, ctr[:len("carlos-check-")+9])
+	return strings.TrimPrefix(ctr[len("carlos-check-")+8:], "-")
 }
 
 func flagValue(args []string, flag string) string {
@@ -129,8 +134,13 @@ func (f *fakeCheck) run(ctx context.Context, stdin io.Reader, args ...string) ([
 		makes = "container:" + ctr
 	}
 	if makes != "" {
-		if name := makes[strings.IndexByte(makes, ':')+1:]; !checkName.MatchString(name) {
+		name := makes[strings.IndexByte(makes, ':')+1:]
+		if !checkName.MatchString(name) {
 			f.t.Errorf("%v names %q", args, name)
+		}
+		// Docker and Podman refuse a second container by a name in use.
+		if args[0] == "run" && f.made[makes] {
+			return nil, fmt.Errorf(`Error: creating container storage: the container name %q is already in use`, name)
 		}
 		f.made[makes] = true
 	}
@@ -160,9 +170,13 @@ func (f *fakeCheck) run(ctx context.Context, stdin io.Reader, args ...string) ([
 	case "run":
 		return []byte("0123abcd\n"), f.runErr[procOf(flagValue(args, "--name"))]
 	case "wait":
-		if f.waitHang {
+		proc := procOf(last)
+		if f.waitHang == proc {
 			<-ctx.Done()
 			return nil, ctx.Err()
+		}
+		if out, ok := f.waitBy[proc]; ok {
+			return []byte(out), nil
 		}
 		return []byte(f.waitOut), nil
 	case "exec":
@@ -295,8 +309,9 @@ func TestRootfsCheckHappyPath(t *testing.T) {
 
 	want := []string{
 		"info", "import", "volume create data", "volume create run",
+		"run _prepare", "wait _prepare",
 		"run release", "wait release", "run web", "exec web", "run jobs", "inspect jobs",
-		"rm -f release", "rm -f web", "rm -f jobs", "volume rm data", "volume rm run", "rmi",
+		"rm -f _prepare", "rm -f release", "rm -f web", "rm -f jobs", "volume rm data", "volume rm run", "rmi",
 	}
 	if got := f.summary(); !slices.Equal(got, want) {
 		t.Errorf("calls:\n got %q\nwant %q", got, want)
@@ -401,8 +416,8 @@ func TestRootfsCheckRunArgs(t *testing.T) {
 		}
 	}
 	wantMounts := []string{
-		prefix + "-data:/data/instances/check",
-		prefix + "-run:/run/carlos/instances/check",
+		prefix + "-data:/data/instances/check:nocopy",
+		prefix + "-run:/run/carlos/instances/check:nocopy",
 		"/probe/carlos:/opt/carlos/carlos:ro",
 	}
 	if !slices.Equal(mounts, wantMounts) {
@@ -457,12 +472,30 @@ func TestRootfsCheckRunArgs(t *testing.T) {
 	if want := []string{"exec", name, "/opt/carlos/carlos", "__rootfs-check-probe", "--socket", "/run/carlos/instances/check/app.sock", "--timeout", "120s"}; !slices.Equal(exec, want) {
 		t.Errorf("exec = %q, want %q", exec, want)
 	}
-	// Volumes are tmpfs, owned by the check's user.
-	if want := []string{"volume", "create", "--label", "carlos-check=" + id, "--driver", "local", "--opt", "type=tmpfs", "--opt", "device=tmpfs", "--opt", "o=uid=65534,gid=65534,mode=0700", prefix + "-data"}; !slices.Equal(f.calls[2], want) {
-		t.Errorf("volume create = %q, want %q", f.calls[2], want)
+	// The data volume is a plain local volume, so what release writes is
+	// still there for web, as on a box's disk: a tmpfs volume is emptied
+	// whenever no container holds it. The run volume, the socket's, is
+	// tmpfs, owned by the check's user.
+	creates := map[string][]string{}
+	for _, c := range f.calls {
+		if c[0] == "volume" && c[1] == "create" {
+			creates[procOf(c[len(c)-1])] = c
+		}
 	}
-	if want := []string{"inspect", "--format", "{{json .State}}", prefix + "-jobs"}; !slices.Equal(f.calls[9], want) {
-		t.Errorf("inspect = %q, want %q", f.calls[9], want)
+	if want := []string{"volume", "create", "--label", "carlos-check=" + id, "--driver", "local", prefix + "-data"}; !slices.Equal(creates["data"], want) {
+		t.Errorf("data volume create = %q, want %q", creates["data"], want)
+	}
+	if want := []string{"volume", "create", "--label", "carlos-check=" + id, "--driver", "local", "--opt", "type=tmpfs", "--opt", "device=tmpfs", "--opt", "o=uid=65534,gid=65534,mode=0700", prefix + "-run"}; !slices.Equal(creates["run"], want) {
+		t.Errorf("run volume create = %q, want %q", creates["run"], want)
+	}
+	var inspect []string
+	for _, c := range f.calls {
+		if c[0] == "inspect" {
+			inspect = c
+		}
+	}
+	if want := []string{"inspect", "--format", "{{json .State}}", prefix + "-jobs"}; !slices.Equal(inspect, want) {
+		t.Errorf("inspect = %q, want %q", inspect, want)
 	}
 }
 
@@ -535,7 +568,7 @@ func TestRootfsCheckReleaseFailureStopsTheCheck(t *testing.T) {
 	noSettle(t)
 	t.Run("an exit", func(t *testing.T) {
 		f := newFakeCheck(t)
-		f.waitOut = "3\n"
+		f.waitBy["release"] = "3\n"
 		f.logs["release"] = "migrating\nno such table: orders\n"
 		r := runRootfsCheck(context.Background(), f.rt(), shopBuild(t, shopProcs()), "/probe/carlos", f.out)
 		want := []string{"release exited with status 3. its last lines:", "  migrating", "  no such table: orders", checkC75}
@@ -549,7 +582,7 @@ func TestRootfsCheckReleaseFailureStopsTheCheck(t *testing.T) {
 	})
 	t.Run("a timeout", func(t *testing.T) {
 		f := newFakeCheck(t)
-		f.waitHang = true
+		f.waitHang = release.ProcessRelease
 		procs := shopProcs()
 		procs[release.ProcessRelease] = release.Process{Command: []string{"/srv/migrate"}, TimeoutSec: 1}
 		r := runRootfsCheck(context.Background(), f.rt(), shopBuild(t, procs), "/probe/carlos", f.out)
@@ -562,6 +595,175 @@ func TestRootfsCheckReleaseFailureStopsTheCheck(t *testing.T) {
 		}
 		f.checkLeftNothing(t)
 	})
+}
+
+// The data volume is a new local volume, so root's: before any process
+// runs, one container of its own makes it the check user's, mode 0700, as
+// root with CAP_CHOWN alone, no network, and only that volume and the
+// probe binary mounted.
+func TestRootfsCheckPreparesTheDataVolume(t *testing.T) {
+	noSettle(t)
+	for _, c := range []struct {
+		name  string
+		procs map[string]release.Process
+		first string // the first process after prepare
+	}{
+		{"with release", shopProcs(), "run release"},
+		{"web alone", map[string]release.Process{release.ProcessWeb: shopProcs()[release.ProcessWeb]}, "run web"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFakeCheck(t)
+			r := runRootfsCheck(context.Background(), f.rt(), shopBuild(t, c.procs), "/probe/carlos", f.out)
+			if r.failed {
+				t.Fatalf("report = %q", r.lines)
+			}
+			sum := f.summary()
+			at := slices.Index(sum, "run _prepare")
+			if at < 0 || at+2 >= len(sum) || sum[at+1] != "wait _prepare" || sum[at+2] != c.first {
+				t.Fatalf("calls %q: want run _prepare, wait _prepare, then %s", sum, c.first)
+			}
+			if create := slices.Index(sum, "volume create data"); create < 0 || create > at {
+				t.Errorf("calls %q: prepare before the data volume exists", sum)
+			}
+			prep := f.runOf("_prepare")
+			name := flagValue(prep, "--name")
+			prefix := strings.TrimSuffix(name, "_prepare")
+			id := strings.TrimPrefix(prefix, "carlos-check-")
+			want := []string{"run", "-d", "--name", name,
+				"--read-only", "--network", "none",
+				"--cap-drop", "ALL", "--cap-add", "CHOWN", "--security-opt", "no-new-privileges",
+				"--platform", "linux/arm64", "--user", "0:0",
+				"-v", prefix + "-data:/data/instances/check:nocopy",
+				"-v", "/probe/carlos:/opt/carlos/carlos:ro",
+				"--entrypoint", "/opt/carlos/carlos",
+				"--label", "carlos-check=" + id,
+				prefix + ":latest",
+				"__rootfs-check-prepare", "--dir", "/data/instances/check", "--uid", "65534",
+			}
+			if !slices.Equal(prep, want) {
+				t.Errorf("prepare's argv\n got %q\nwant %q", prep, want)
+			}
+			var caps []string
+			for i, a := range prep {
+				if a == "--cap-add" {
+					caps = append(caps, prep[i+1])
+				}
+			}
+			if !slices.Equal(caps, []string{"CHOWN"}) {
+				t.Errorf("prepare adds %q, want CHOWN alone", caps)
+			}
+			if !slices.Contains(sum, "rm -f _prepare") {
+				t.Errorf("calls %q: the prepare container is never removed", sum)
+			}
+			f.checkLeftNothing(t)
+		})
+	}
+}
+
+// The helper's container is named outside the process names' grammar, so a
+// release may declare a worker named prepare, and it runs as any worker.
+func TestRootfsCheckWorkerNamedLikeTheHelper(t *testing.T) {
+	noSettle(t)
+	if !release.ValidWorkerName("prepare") {
+		t.Fatal("prepare is no longer a valid worker name; pick another of the helper's names")
+	}
+	f := newFakeCheck(t)
+	procs := shopProcs()
+	procs["prepare"] = release.Process{Command: []string{"/srv/jobs", "prepare"}}
+	r := runRootfsCheck(context.Background(), f.rt(), shopBuild(t, procs), "/probe/carlos", f.out)
+	if r.failed {
+		t.Fatalf("report = %q", r.lines)
+	}
+	if !slices.Contains(r.lines, "prepare is still running after 5.0 s") {
+		t.Errorf("report = %q, want the prepare worker running", r.lines)
+	}
+	if w := f.runOf("prepare"); w == nil || flagValue(w, "--entrypoint") != "/srv/jobs" {
+		t.Errorf("the prepare worker ran as %q", w)
+	}
+	if h := f.runOf("_prepare"); h == nil || flagValue(h, "--entrypoint") != "/opt/carlos/carlos" {
+		t.Errorf("the helper ran as %q", h)
+	}
+	f.checkLeftNothing(t)
+}
+
+// Docker and Podman fill an empty named volume from the image's directory
+// at the mount point each time a container starts, owner and mode
+// included. The data volume stays empty after prepare, so an image with an
+// empty /data/instances/check would hand it back to root at release's or
+// web's start; the run volume, tmpfs, is empty at every start. So every
+// mount of either volume, in every container the check runs, says nocopy.
+func TestRootfsCheckVolumesNeverCopyUp(t *testing.T) {
+	noSettle(t)
+	f := newFakeCheck(t)
+	if r := runRootfsCheck(context.Background(), f.rt(), shopBuild(t, shopProcs()), "/probe/carlos", f.out); r.failed {
+		t.Fatalf("report = %q", r.lines)
+	}
+	runs := 0
+	for _, c := range f.calls {
+		if c[0] != "run" {
+			continue
+		}
+		runs++
+		name := flagValue(c, "--name")
+		prefix := name[:len("carlos-check-")+8]
+		var vols []string
+		for i, a := range c {
+			if a == "-v" && strings.HasPrefix(c[i+1], prefix+"-") {
+				vols = append(vols, c[i+1])
+			}
+		}
+		want := []string{prefix + "-data:/data/instances/check:nocopy", prefix + "-run:/run/carlos/instances/check:nocopy"}
+		if procOf(name) == "_prepare" {
+			want = want[:1]
+		}
+		if !slices.Equal(vols, want) {
+			t.Errorf("%s mounts %q, want %q", procOf(name), vols, want)
+		}
+	}
+	if runs != 4 {
+		t.Errorf("%d runs, want prepare, release, web and jobs", runs)
+	}
+}
+
+// A prepare that does not exit 0 fails the check before any process runs,
+// and the check still removes everything it made.
+func TestRootfsCheckPrepareFailureStopsTheCheck(t *testing.T) {
+	noSettle(t)
+	for _, c := range []struct {
+		name  string
+		setup func(f *fakeCheck)
+		want  []string
+	}{
+		{"an exit", func(f *fakeCheck) {
+			f.waitBy["_prepare"] = "1\n"
+			f.logs["_prepare"] = "chown /data/instances/check: operation not permitted\n"
+		}, []string{"docker run: __rootfs-check-prepare exited with status 1", "  chown /data/instances/check: operation not permitted", checkC75}},
+		{"an amd64 probe", func(f *fakeCheck) {
+			f.waitBy["_prepare"] = "255\n"
+			f.logs["_prepare"] = `exec /opt/carlos/carlos: exec format error` + "\n"
+		}, []string{checkNoEmulation, checkC75}},
+		{"not an exit status", func(f *fakeCheck) {
+			f.waitBy["_prepare"] = "gone\n"
+		}, []string{`docker wait: "gone" is not an exit status`, checkC75}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFakeCheck(t)
+			c.setup(f)
+			r := runRootfsCheck(context.Background(), f.rt(), shopBuild(t, shopProcs()), "/probe/carlos", f.out)
+			if !r.failed || !slices.Equal(r.lines[1:], c.want) {
+				t.Errorf("report = %q (failed %v), want C60 then %q", r.lines, r.failed, c.want)
+			}
+			for _, s := range f.summary() {
+				if s == "run release" || s == "run web" || s == "run jobs" {
+					t.Errorf("%q after prepare failed", s)
+				}
+			}
+			if !slices.Contains(f.summary(), "rm -f _prepare") {
+				t.Errorf("calls %q: the prepare container is never removed", f.summary())
+			}
+			f.checkLeftNothing(t)
+		})
+	}
 }
 
 func TestRootfsCheckWorkerThatExits(t *testing.T) {
@@ -787,6 +989,7 @@ run) env | LC_ALL=C sort > "$work/env-run"
      done
      find "$TMPDIR" -name '*.env' >> "$log" ;;
 exec) echo "$FAKE_PROBE"; exit "$FAKE_PROBE_EXIT" ;;
+wait) echo 0 ;;
 inspect) echo '{"Running":true}' ;;
 esac
 exit 0
@@ -833,7 +1036,8 @@ exit 0
 	}
 	log, _ := os.ReadFile(logPath)
 	for _, want := range []string{"rm -f carlos-check-", "volume rm carlos-check-", "rmi carlos-check-",
-		" -e HTTP_PROXY=http://proxy.example.com:3128 ", " -e docker_host=tcp://example.com:2375 "} {
+		" -e HTTP_PROXY=http://proxy.example.com:3128 ", " -e docker_host=tcp://example.com:2375 ",
+		" --cap-add CHOWN ", " __rootfs-check-prepare --dir /data/instances/check --uid 65534\n"} {
 		if !strings.Contains(string(log), want) {
 			t.Errorf("the runtime never saw %q:\n%s", want, log)
 		}
@@ -947,8 +1151,8 @@ func TestShipCheckWithoutEnvUnchanged(t *testing.T) {
 			"--memory", "1073741824", "--memory-swap", "1073741824",
 			"--cap-drop", "ALL", "--security-opt", "no-new-privileges",
 			"--platform", "linux/arm64", "--user", "65534:65534",
-			"-v", prefix + "-data:/data/instances/check",
-			"-v", prefix + "-run:/run/carlos/instances/check",
+			"-v", prefix + "-data:/data/instances/check:nocopy",
+			"-v", prefix + "-run:/run/carlos/instances/check:nocopy",
 			"-v", "/probe/carlos:/opt/carlos/carlos:ro",
 			"-e", "A_FIRST=1",
 			"-e", "CARLOS_DB=/data/instances/check/shop.example.com.db",
@@ -1148,6 +1352,7 @@ run) env | LC_ALL=C sort > "$work/env-run"
        prev=$a
      done ;;
 exec) echo '{"status":200,"after_ms":7}' ;;
+wait) echo 0 ;;
 inspect) echo '{"Running":true}' ;;
 esac
 exit 0

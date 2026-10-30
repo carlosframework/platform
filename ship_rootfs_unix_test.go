@@ -111,6 +111,7 @@ func TestShipRootfsCheckCleansUpOnInterrupt(t *testing.T) {
 case "$1" in
 info) echo aarch64 ;;
 import) cat > /dev/null ;;
+wait) echo 0 ;;
 exec) : > "$FAKE_READY"; exec sleep 60 ;;
 esac
 exit 0

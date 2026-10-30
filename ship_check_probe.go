@@ -100,6 +100,53 @@ func runRootfsCheckProbe(args []string) int {
 	}
 }
 
+// runRootfsCheckPrepare is __rootfs-check-prepare, run in the check's
+// prepare container as root with CAP_CHOWN alone: it makes the directory at
+// --dir mode 0700 and owned by --uid, as user and group (prepareCheckDir).
+// Exit 0 when done, 1 when refused or failed (the reason on stderr, which
+// the check shows as the container's last lines), 2 on a flag error.
+func runRootfsCheckPrepare(args []string) int {
+	fs := flag.NewFlagSet("__rootfs-check-prepare", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	dir := fs.String("dir", "", "the directory to prepare")
+	uid := fs.Int("uid", -1, "its owner, as user and group")
+	if err := fs.Parse(args); err != nil || *dir == "" || *uid < 0 || fs.NArg() > 0 {
+		return 2
+	}
+	if err := prepareCheckDir(*dir, *uid, *uid); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return 0
+}
+
+// checkChmod and checkLchown are prepareCheckDir's two changes. Vars so a
+// test can pin their order and arguments: CI has no root to give a
+// directory away. Production never changes them.
+var (
+	checkChmod  = os.Chmod
+	checkLchown = os.Lchown
+)
+
+// prepareCheckDir makes dir mode 0700 and owned by uid:gid: dir alone,
+// never what is in it, and never through a symlink, which Lstat refuses
+// with anything else that is not a directory. The mode goes first: once
+// the directory is another user's, root without CAP_FOWNER could no longer
+// change it.
+func prepareCheckDir(dir string, uid, gid int) error {
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("%s is not a directory", dir)
+	}
+	if err := checkChmod(dir, 0o700); err != nil {
+		return err
+	}
+	return checkLchown(dir, uid, gid)
+}
+
 // checkProbeGet asks GET / once, for the check's host, and answers the
 // status.
 func checkProbeGet(ctx context.Context, client *http.Client) (int, error) {

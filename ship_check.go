@@ -29,6 +29,9 @@ const (
 	checkHost       = "shop.example.com"
 	workerSettle    = 5 * time.Second
 	checkLogLines   = 20
+	// checkPrepareTimeout bounds the prepare container, which changes one
+	// directory's owner and mode, even under emulation.
+	checkPrepareTimeout = 60 * time.Second
 )
 
 // The instance's paths in every check container, as a box lays them out.
@@ -95,8 +98,8 @@ type checkProbeResult struct {
 	Ports   []int `json:"ports"`
 }
 
-// runRootfsCheck runs b's image with rt: release, if declared, to its end;
-// then web, probed with the binary at probe; then each worker, after a
+// runRootfsCheck runs b's image with rt: a container that makes the data
+// volume the check user's; release, if declared, to its end; then web, probed with the binary at probe; then each worker, after a
 // healthy web. console is never started (spec §5.10). It writes each line
 // of its report to out as it goes. Every container, volume and image it
 // made is removed before it returns, on every path, and a removal that
@@ -137,7 +140,7 @@ func (c *rootfsCheck) check(ctx context.Context) {
 			c.say(fmt.Sprintf("the %s process runs %s, which needs a JIT, and this release does not declare one. it passes here but stops at start on a box. ship it with --jit", name, prog))
 		}
 	}
-	if !c.checkArch(ctx) || !c.makeImageAndVolumes(ctx) {
+	if !c.checkArch(ctx) || !c.makeImageAndVolumes(ctx) || !c.prepareData(ctx) {
 		return
 	}
 	if _, ok := c.b.procs[release.ProcessRelease]; ok && !c.runRelease(ctx) {
@@ -166,23 +169,90 @@ func (c *rootfsCheck) checkArch(ctx context.Context) bool {
 }
 
 // makeImageAndVolumes imports the tree and makes the instance's two
-// directories, each a tmpfs volume owned by the check's user. Each name is
-// recorded before the runtime is asked, so a call cut short is cleaned up.
+// directories as volumes. The data volume is a plain local volume, so what
+// release writes there (a migrated CARLOS_DB) is still there for web and
+// the workers, as on a box's disk: Docker and Podman unmount a tmpfs
+// volume, and so empty it, whenever no container holds it. It starts out
+// root's; prepareData gives it to the check's user. The run volume holds
+// only the socket, which web makes afresh, so it stays a tmpfs volume
+// owned by the check's user. Each name is recorded before the runtime is
+// asked, so a call cut short is cleaned up.
 func (c *rootfsCheck) makeImageAndVolumes(ctx context.Context) bool {
 	c.image = c.prefix + ":latest"
 	if err := c.rt.importTree(ctx, c.b.tree, c.image); err != nil {
 		return c.runtimeFailed(ctx, "import", err)
 	}
-	for _, v := range []string{c.prefix + "-data", c.prefix + "-run"} {
-		c.volumes = append(c.volumes, v)
-		_, err := c.rt.run(ctx, nil, "volume", "create", "--label", "carlos-check="+c.id, "--driver", "local",
-			"--opt", "type=tmpfs", "--opt", "device=tmpfs",
-			"--opt", fmt.Sprintf("o=uid=%d,gid=%d,mode=0700", checkUID, checkUID), v)
-		if err != nil {
+	for _, v := range []struct {
+		name string
+		opts []string
+	}{
+		{c.prefix + "-data", nil},
+		{c.prefix + "-run", []string{"--opt", "type=tmpfs", "--opt", "device=tmpfs",
+			"--opt", fmt.Sprintf("o=uid=%d,gid=%d,mode=0700", checkUID, checkUID)}},
+	} {
+		c.volumes = append(c.volumes, v.name)
+		args := append([]string{"volume", "create", "--label", "carlos-check=" + c.id, "--driver", "local"}, v.opts...)
+		if _, err := c.rt.run(ctx, nil, append(args, v.name)...); err != nil {
 			return c.runtimeFailed(ctx, "volume create", err)
 		}
 	}
 	return true
+}
+
+// prepareData makes the data volume's root the check user's, mode 0700, as
+// a box makes an instance's directory, before any process runs. A
+// container of its own runs the probe binary's __rootfs-check-prepare as
+// root with CAP_CHOWN alone, no new privileges, no network, a read-only
+// root, and nothing mounted but the data volume and the probe; the check
+// waits for it to exit 0. It is recorded like every container, so the
+// cleanup removes it.
+func (c *rootfsCheck) prepareData(ctx context.Context) bool {
+	// A process's container is <prefix>-<name>, and a worker may be named
+	// prepare (release.ValidWorkerName). The helper's "_" is outside that
+	// grammar, and inside the runtimes' container names
+	// ([a-zA-Z0-9][a-zA-Z0-9_.-]*), so the two never meet. Volumes and the
+	// image are named in namespaces of their own.
+	ctr := c.prefix + "_prepare"
+	args := []string{"run", "-d", "--name", ctr,
+		"--read-only", "--network", "none",
+		"--cap-drop", "ALL", "--cap-add", "CHOWN", "--security-opt", "no-new-privileges",
+		"--platform", "linux/arm64", "--user", "0:0",
+		"-v", c.volumeMount(0, checkDataDir),
+		"-v", c.probe + ":" + checkProbeMount + ":ro",
+		"--entrypoint", checkProbeMount,
+		"--label", "carlos-check=" + c.id,
+		c.image,
+		"__rootfs-check-prepare", "--dir", checkDataDir, "--uid", strconv.Itoa(checkUID),
+	}
+	if !c.launch(ctx, ctr, args) {
+		return false
+	}
+	code, _, err := c.waitExit(ctx, ctr, checkPrepareTimeout)
+	if err != nil {
+		return c.runtimeFailed(ctx, "wait", err)
+	}
+	if code == 0 {
+		return true
+	}
+	logs := c.logs(ctx, ctr)
+	if execFormatError(logs...) {
+		return c.fail(checkNoEmulation)
+	}
+	c.runtimeFailed(ctx, "run", fmt.Errorf("__rootfs-check-prepare exited with status %d", code))
+	c.sayLogs(logs)
+	return false
+}
+
+// volumeMount is the -v value that mounts the check's volume i at path,
+// with nocopy, which Docker and Podman both take for a named volume.
+// Without it both fill an empty volume from the image's directory at path
+// each time a container starts, the directory's owner and mode included:
+// an image holding an empty /data/instances/check would hand the prepared
+// data volume back to root when release or web started, and the run
+// volume, a tmpfs volume emptied whenever no container holds it, would be
+// re-owned the same way at every start. Every mount of either says nocopy.
+func (c *rootfsCheck) volumeMount(i int, path string) string {
+	return c.volumes[i] + ":" + path + ":nocopy"
 }
 
 // processVars is process name's environment in the check: its own env,
@@ -225,8 +295,8 @@ func (c *rootfsCheck) runArgs(ctr, name string) []string {
 		"--memory", mem, "--memory-swap", mem,
 		"--cap-drop", "ALL", "--security-opt", "no-new-privileges",
 		"--platform", "linux/arm64", "--user", user,
-		"-v", c.volumes[0] + ":" + checkDataDir,
-		"-v", c.volumes[1] + ":" + checkRunDir,
+		"-v", c.volumeMount(0, checkDataDir),
+		"-v", c.volumeMount(1, checkRunDir),
 		"-v", c.probe + ":" + checkProbeMount + ":ro",
 	}
 	vars := c.processVars(name)
@@ -242,19 +312,41 @@ func (c *rootfsCheck) runArgs(ctr, name string) []string {
 	return append(args, p.Command[1:]...)
 }
 
-// start runs process name detached and answers its container. A run the
-// runtime refused is reported: an arm64 program this machine cannot run is
-// RFS-1-C62.
+// start runs process name detached and answers its container.
 func (c *rootfsCheck) start(ctx context.Context, name string) (string, bool) {
 	ctr := c.prefix + "-" + name
+	return ctr, c.launch(ctx, ctr, c.runArgs(ctr, name))
+}
+
+// launch records container ctr, then asks the runtime to run args, which
+// name it. A run the runtime refused is reported: an arm64 program this
+// machine cannot run is RFS-1-C62.
+func (c *rootfsCheck) launch(ctx context.Context, ctr string, args []string) bool {
 	c.containers = append(c.containers, ctr)
-	if _, err := c.rt.run(ctx, nil, c.runArgs(ctr, name)...); err != nil {
+	if _, err := c.rt.run(ctx, nil, args...); err != nil {
 		if ctx.Err() == nil && execFormatError(err.Error()) {
-			return ctr, c.fail(checkNoEmulation)
+			return c.fail(checkNoEmulation)
 		}
-		return ctr, c.runtimeFailed(ctx, "run", err)
+		return c.runtimeFailed(ctx, "run", err)
 	}
-	return ctr, true
+	return true
+}
+
+// waitExit waits up to timeout for ctr to exit and answers its status.
+// timedOut says the wait ran out of time rather than ctx ending.
+func (c *rootfsCheck) waitExit(ctx context.Context, ctr string, timeout time.Duration) (code int, timedOut bool, err error) {
+	wctx, cancel := context.WithTimeout(ctx, timeout)
+	out, err := c.rt.run(wctx, nil, "wait", ctr)
+	timedOut = wctx.Err() != nil && ctx.Err() == nil
+	cancel()
+	if err != nil {
+		return 0, timedOut, err
+	}
+	code, err = strconv.Atoi(lastLine(string(out)))
+	if err != nil {
+		return 0, false, fmt.Errorf("%q is not an exit status", strings.TrimSpace(string(out)))
+	}
+	return code, false, nil
 }
 
 // runRelease runs release to its end, under its timeout. A failure stops
@@ -269,19 +361,12 @@ func (c *rootfsCheck) runRelease(ctx context.Context) bool {
 	if s := c.b.procs[release.ProcessRelease].TimeoutSec; s > 0 {
 		timeout = time.Duration(s) * time.Second
 	}
-	wctx, cancel := context.WithTimeout(ctx, timeout)
-	out, err := c.rt.run(wctx, nil, "wait", ctr)
-	timedOut := wctx.Err() != nil
-	cancel()
+	code, timedOut, err := c.waitExit(ctx, ctr, timeout)
 	if err != nil {
-		if ctx.Err() == nil && timedOut {
+		if timedOut {
 			return c.fail(fmt.Sprintf("release did not finish within %s", checkDuration(timeout)))
 		}
 		return c.runtimeFailed(ctx, "wait", err)
-	}
-	code, err := strconv.Atoi(lastLine(string(out)))
-	if err != nil {
-		return c.runtimeFailed(ctx, "wait", fmt.Errorf("%q is not an exit status", strings.TrimSpace(string(out))))
 	}
 	if code == 0 {
 		c.say(fmt.Sprintf("release finished in %s", checkDuration(time.Since(began))))
