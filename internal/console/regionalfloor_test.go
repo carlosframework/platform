@@ -70,10 +70,10 @@ func TestRegionalFloorRefusesBeforeReservation(t *testing.T) {
 		t.Fatalf("promote below the floor with the rootfs override = %v\nwant %q", err, want)
 	}
 	noActivations(t, d)
-	if _, err := s.rollbackHostUpdate(t.Context(), "router", "stable", "operator", false, false); !errors.Is(err, errRegionalFloorPromotion) || err.Error() != want {
+	if _, err := s.rollbackHostUpdate(t.Context(), "router", "stable", "operator", false, false, false); !errors.Is(err, errRegionalFloorPromotion) || err.Error() != want {
 		t.Fatalf("rollback below the floor = %v\nwant %q", err, want)
 	}
-	if _, err := s.rollbackHostUpdate(t.Context(), "router", "stable", "operator", true, false); !errors.Is(err, errRegionalFloorPromotion) || err.Error() != want {
+	if _, err := s.rollbackHostUpdate(t.Context(), "router", "stable", "operator", true, false, false); !errors.Is(err, errRegionalFloorPromotion) || err.Error() != want {
 		t.Fatalf("rollback below the floor with the rootfs override = %v\nwant %q", err, want)
 	}
 	noActivations(t, d)
@@ -83,13 +83,13 @@ func TestRegionalFloorRefusesBeforeReservation(t *testing.T) {
 	// An unparseable target meets the rootfs floor first; with its override
 	// the regional floor refuses it too.
 	for target, refused := range map[string]bool{"4f3c2a1": true, "": true, "v0.30.99": true, "v0.31.0": false, "v0.32.1": false} {
-		_, err := s.systemFloorGate(t.Context(), "router", "stable", target, true, false)
+		_, err := s.systemFloorGate(t.Context(), "router", "stable", target, true, false, false)
 		if errors.Is(err, errRegionalFloorPromotion) != refused {
 			t.Errorf("systemFloorGate(%q) = %v, refused want %v", target, err, refused)
 		}
 	}
 	// A channel with no pointer yet has nothing to protect.
-	if _, err := s.systemFloorGate(t.Context(), "router", "canary", "v0.30.2", false, false); err != nil {
+	if _, err := s.systemFloorGate(t.Context(), "router", "canary", "v0.30.2", false, false, false); err != nil {
 		t.Errorf("a channel with no pointer = %v", err)
 	}
 
@@ -122,7 +122,7 @@ func TestRegionalFloorLeavesAChannelAloneWithoutRegionalClaims(t *testing.T) {
 				var p *release.SystemPointer
 				var err error
 				if mode == "rollback" {
-					p, err = s.rollbackHostUpdate(t.Context(), "router", "stable", "operator", false, false)
+					p, err = s.rollbackHostUpdate(t.Context(), "router", "stable", "operator", false, false, false)
 				} else {
 					p, err = s.promoteHostUpdate(t.Context(), target, "router", "stable", release.SystemPromoteOptions{})
 				}
@@ -165,7 +165,7 @@ func TestRegionalFloorOverrideIsPartOfTheRequest(t *testing.T) {
 				putRegionalClaim(t, d.Store, rdFloorClaimHost, "acct", "shop", rdHomeHost, false, false)
 				move := func(s *Server, allow bool) (*release.SystemPointer, error) {
 					if mode == "rollback" {
-						return s.rollbackHostUpdate(t.Context(), "router", "stable", "operator", false, allow)
+						return s.rollbackHostUpdate(t.Context(), "router", "stable", "operator", false, allow, false)
 					}
 					return s.promoteHostUpdate(t.Context(), target, "router", "stable", release.SystemPromoteOptions{AllowBelowRegionalFloor: allow})
 				}
@@ -232,7 +232,7 @@ func TestRegionalFloorBindsTheJudgedPointer(t *testing.T) {
 				}}
 				var err error
 				if mode == "rollback" {
-					_, err = s.rollbackHostUpdate(t.Context(), "router", "stable", "operator", false, false)
+					_, err = s.rollbackHostUpdate(t.Context(), "router", "stable", "operator", false, false, false)
 				} else {
 					_, err = s.promoteHostUpdate(t.Context(), target, "router", "stable", release.SystemPromoteOptions{})
 				}
@@ -257,7 +257,7 @@ func TestRegionalFloorUnreservedRollbackKeepsTheOverride(t *testing.T) {
 	s, d, _ := activationFixtureAt(t, "v0.31.0", "v0.30.2", "v0.28.0")
 	putRegionalClaim(t, d.Store, rdFloorClaimHost, "acct", "shop", rdHomeHost, false, false)
 	unreserved(t, d)
-	p, err := s.rollbackHostUpdate(t.Context(), "router", "stable", "operator", false, true)
+	p, err := s.rollbackHostUpdate(t.Context(), "router", "stable", "operator", false, true, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,7 +282,7 @@ func TestRegionalFloorCountsAnUnreadClaim(t *testing.T) {
 	if _, err := s.promoteHostUpdate(t.Context(), target, "router", "stable", release.SystemPromoteOptions{}); !errors.Is(err, errRegionalFloorPromotion) || err.Error() != want {
 		t.Fatalf("promote with an unread claim = %v\nwant %q", err, want)
 	}
-	if _, err := s.rollbackHostUpdate(t.Context(), "router", "stable", "operator", false, false); !errors.Is(err, errRegionalFloorPromotion) || err.Error() != want {
+	if _, err := s.rollbackHostUpdate(t.Context(), "router", "stable", "operator", false, false, false); !errors.Is(err, errRegionalFloorPromotion) || err.Error() != want {
 		t.Fatalf("rollback with an unread claim = %v\nwant %q", err, want)
 	}
 	noActivations(t, d)
@@ -292,7 +292,7 @@ func TestRegionalFloorCountsAnUnreadClaim(t *testing.T) {
 		if _, err := s.promoteHostUpdate(t.Context(), target, "router", "stable", release.SystemPromoteOptions{AllowBelowRegionalFloor: allow}); err == nil || errors.Is(err, errRegionalFloorPromotion) {
 			t.Fatalf("promote (override %v) over a failed claims listing = %v, want the listing's error", allow, err)
 		}
-		if _, err := s.rollbackHostUpdate(t.Context(), "router", "stable", "operator", false, allow); err == nil || errors.Is(err, errRegionalFloorPromotion) {
+		if _, err := s.rollbackHostUpdate(t.Context(), "router", "stable", "operator", false, allow, false); err == nil || errors.Is(err, errRegionalFloorPromotion) {
 			t.Fatalf("rollback (override %v) over a failed claims listing = %v, want the listing's error", allow, err)
 		}
 	}
@@ -333,7 +333,7 @@ func TestRegionalFloorReadsNoClaimsWhenNotCrossing(t *testing.T) {
 				allow := c.regional
 				var err error
 				if mode == "rollback" {
-					_, err = s.rollbackHostUpdate(t.Context(), "router", "stable", "operator", false, allow)
+					_, err = s.rollbackHostUpdate(t.Context(), "router", "stable", "operator", false, allow, false)
 				} else {
 					_, err = s.promoteHostUpdate(t.Context(), target, "router", "stable", release.SystemPromoteOptions{AllowBelowRegionalFloor: allow})
 				}
@@ -376,7 +376,7 @@ func TestRegionalFloorJudgesAgainAtPublication(t *testing.T) {
 				}
 				var err error
 				if mode == "rollback" {
-					_, err = s.rollbackHostUpdate(t.Context(), "router", "stable", "operator", false, false)
+					_, err = s.rollbackHostUpdate(t.Context(), "router", "stable", "operator", false, false, false)
 				} else {
 					_, err = s.promoteHostUpdate(t.Context(), target, "router", "stable", release.SystemPromoteOptions{})
 				}
@@ -410,7 +410,7 @@ func TestRegionalFloorJudgesAHeldRollbackAgain(t *testing.T) {
 				s, d, target := activationFixtureAt(t, "v0.31.0", "v0.30.2", "v0.28.0")
 				move := func(s *Server) (*release.SystemPointer, error) {
 					if mode == "rollback" {
-						return s.rollbackHostUpdate(t.Context(), "router", "stable", "operator", false, false)
+						return s.rollbackHostUpdate(t.Context(), "router", "stable", "operator", false, false, false)
 					}
 					return s.promoteHostUpdate(t.Context(), target, "router", "stable", release.SystemPromoteOptions{})
 				}
@@ -488,7 +488,7 @@ func TestRegionalFloorPublicationHoldsRegionalMu(t *testing.T) {
 		case <-time.After(time.Second):
 		}
 	}
-	p, err := w.fx.srv.rollbackHostUpdate(t.Context(), "router", "stable", "operator", false, false)
+	p, err := w.fx.srv.rollbackHostUpdate(t.Context(), "router", "stable", "operator", false, false, false)
 	if err != nil || p.Current.Version != "v0.30.2" {
 		t.Fatalf("the rollback = %+v, %v; want v0.30.2 (no regional claim when it was judged)", p, err)
 	}

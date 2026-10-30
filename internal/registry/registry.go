@@ -181,8 +181,8 @@ type Route struct {
 	// route ("" = no binding) — distinct from Region, which carries the
 	// placement TARGET (see FleetPlacement/PlacementTarget, fleets.go); a
 	// route can want "fleet/pi" and not yet have a box assigned. Written only
-	// by SetFleetBox; Upsert preserves non-empty values — see Environment's
-	// comment for why.
+	// by SetFleetBoxIf (forward.go); Upsert preserves non-empty values — see
+	// Environment's comment for why.
 	FleetBox string
 
 	// Caps is the OPERATOR-granted capability tokens for this route ON THIS
@@ -1205,15 +1205,23 @@ func (r *Registry) Get(host string) (*Route, error) {
 }
 
 // Delete removes a route by host (data-safe: it stops routing the host but
-// never touches its DB).
+// never touches its DB). A forward row is the forward phase's (DeleteForward):
+// it is not deleted, and the answer is ErrForwardRow. No row at all is no
+// error, as before.
 func (r *Registry) Delete(host string) error {
 	if r.remote != nil {
 		_, err := r.remote.call(nil, remoteRequest{Method: "Delete", Host: host}, nil)
 		return err
 	}
 
-	_, err := r.sql.Exec(`DELETE FROM routes WHERE host = ?`, host)
-	return err
+	res, err := r.sql.Exec(`DELETE FROM routes WHERE host = ? AND kind <> 'forward'`, host)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 0 {
+		return err
+	}
+	return forwardAt(r.sql, host)
 }
 
 // Upsert inserts or updates a route by host. On conflict it NEVER changes
@@ -1296,8 +1304,9 @@ func (r *Registry) Delete(host string) error {
 // SetEnvironment (`carlos route -environment -`), SetCaps (`carlos route
 // -revoke`), SetTunnel (`carlos route -tunnel -`), SetUnit (`carlos route
 // -unit -`), SetReplication (`carlos route -replication -`), SetSeed,
-// SetFleetBox, SetArgs, SetWorkerLimits, SetUpdateSettings, SetBuildState, and for
-// `provisioned` the row's own deletion.
+// SetArgs, SetWorkerLimits, SetUpdateSettings, SetBuildState, and for
+// `provisioned` the row's own deletion. `fleet_box` has no clearing door:
+// SetFleetBoxIf only stamps it.
 //
 // `replication` is the one column with a SECOND clearing door, and it is not
 // an operator's: SetHibernate clears it when a route stops hibernating,
@@ -1417,7 +1426,14 @@ func effectiveAccountSQL(col string) string {
 var tenantChangedSQL = effectiveAccountSQL("routes.account") + ` != ` + effectiveAccountSQL("excluded.account") +
 	` OR routes.app != excluded.app`
 
+// A forward row is never written here (fleet public routes spec §4.2): an
+// incoming row of kind forward, and a stored forward row at the host, are
+// both refused with ErrForwardRow and nothing is written. PutForward is the
+// forward row's only writer.
 func (r *Registry) Upsert(t Route) error {
+	if t.IsForward() {
+		return ErrForwardRow
+	}
 	if r.remote != nil {
 		_, err := r.remote.call(nil, remoteRequest{Method: "Upsert", TValue: t}, nil)
 		return err
@@ -1433,6 +1449,9 @@ func (r *Registry) Upsert(t Route) error {
 // missing host is inserted as Upsert inserts it. Ordinary Upsert, and its
 // re-tenancy rule, is unchanged.
 func (r *Registry) UpsertUnlessRootfs(t Route) error {
+	if t.IsForward() {
+		return ErrForwardRow
+	}
 	if r.remote != nil {
 		_, err := r.remote.call(nil, remoteRequest{Method: "UpsertUnlessRootfs", TValue: t}, nil)
 		return err
@@ -1489,7 +1508,12 @@ func (r *Registry) upsert(t Route, guard string) error {
 
 // upsertRoute is Upsert's statement, on the database or inside a
 // transaction. guard, when not "", is ANDed onto the conflict arm's WHERE.
+// The conflict arm never matches a stored forward row; a conflict it
+// refuses for that reason answers ErrForwardRow, any other ErrClaimOwnership.
 func upsertRoute(db txer, t Route, guard string) error {
+	if t.IsForward() {
+		return ErrForwardRow
+	}
 	res, err := db.Exec(`
 INSERT INTO routes (`+routeCols+`)
 VALUES (`+placeholders(routeColCount)+`)
@@ -1544,13 +1568,17 @@ ON CONFLICT(host) DO UPDATE SET
     WHEN excluded.policy_expires_at = '' THEN routes.policy_expires_at ELSE excluded.policy_expires_at END,
   ha=MAX(routes.ha, excluded.ha)
 WHERE routes.claim_incarnation=excluded.claim_incarnation AND routes.claim_stamp=excluded.claim_stamp
-AND routes.claim_owner=excluded.claim_owner AND routes.claim_row_id=excluded.claim_row_id`+guard,
+AND routes.claim_owner=excluded.claim_owner AND routes.claim_row_id=excluded.claim_row_id
+AND routes.kind <> 'forward'`+guard,
 		routeArgs(normalizeRoute(t))...)
 	if err != nil {
 		return err
 	}
 	n, err := res.RowsAffected()
 	if err == nil && n != 1 {
+		if err := forwardAt(db, t.Host); err != nil {
+			return err
+		}
 		return ErrClaimOwnership
 	}
 	return err
@@ -1618,7 +1646,7 @@ func (r *Registry) SetSeedSource(host, v string) error {
 	if r.remote != nil {
 		return errRemoteMethod
 	}
-	res, err := r.sql.Exec(`UPDATE routes SET seed_source = ? WHERE host = ?`, v, host)
+	res, err := r.sql.Exec(`UPDATE routes SET seed_source = ? WHERE host = ? AND kind <> 'forward'`, v, host)
 	if err != nil {
 		return err
 	}
@@ -1627,7 +1655,7 @@ func (r *Registry) SetSeedSource(host, v string) error {
 		return err
 	}
 	if n == 0 {
-		return fmt.Errorf("no route for host %q", host)
+		return noRoute(r.sql, host)
 	}
 	return nil
 }
@@ -1655,7 +1683,7 @@ func (r *Registry) SetHold(host, status, op string) error {
 	if !IsHold(status) || op == "" {
 		return fmt.Errorf("registry: %q with op %q is not a hold", status, op)
 	}
-	res, err := r.sql.Exec(`UPDATE routes SET status = ?, hold_op = ? WHERE host = ?`, status, op, host)
+	res, err := r.sql.Exec(`UPDATE routes SET status = ?, hold_op = ? WHERE host = ? AND kind <> 'forward'`, status, op, host)
 	if err != nil {
 		return err
 	}
@@ -1664,7 +1692,7 @@ func (r *Registry) SetHold(host, status, op string) error {
 		return err
 	}
 	if n == 0 {
-		return fmt.Errorf("no route for host %q", host)
+		return noRoute(r.sql, host)
 	}
 	return nil
 }
@@ -1693,7 +1721,7 @@ func (r *Registry) SetHoldIf(host, status, op, expectOp string) (bool, error) {
 	if expectOp != "" && expectOp != op {
 		return false, fmt.Errorf("registry: hold %s by %q expecting %q: another op's hold is released by that op, not taken over", host, op, expectOp)
 	}
-	res, err := r.sql.Exec(`UPDATE routes SET status = ?, hold_op = ? WHERE host = ? AND hold_op = ?`, status, op, host, expectOp)
+	res, err := r.sql.Exec(`UPDATE routes SET status = ?, hold_op = ? WHERE host = ? AND kind <> 'forward' AND hold_op = ?`, status, op, host, expectOp)
 	if err != nil {
 		return false, err
 	}
@@ -1722,7 +1750,7 @@ func (r *Registry) HandHold(host, status, toOp, fromOp string) (bool, error) {
 	if !IsHold(status) || toOp == "" || fromOp == "" || toOp == fromOp {
 		return false, fmt.Errorf("registry: hand %s from %q to %q as %q is not a hand-over between two ops' holds", host, fromOp, toOp, status)
 	}
-	res, err := r.sql.Exec(`UPDATE routes SET status = ?, hold_op = ? WHERE host = ? AND hold_op = ?`, status, toOp, host, fromOp)
+	res, err := r.sql.Exec(`UPDATE routes SET status = ?, hold_op = ? WHERE host = ? AND kind <> 'forward' AND hold_op = ?`, status, toOp, host, fromOp)
 	if err != nil {
 		return false, err
 	}
@@ -1742,7 +1770,7 @@ func (r *Registry) ReleaseHold(host, op string) (bool, error) {
 	if op == "" {
 		return false, nil
 	}
-	res, err := r.sql.Exec(`UPDATE routes SET status = 'ready', hold_op = '' WHERE host = ? AND hold_op = ?`, host, op)
+	res, err := r.sql.Exec(`UPDATE routes SET status = 'ready', hold_op = '' WHERE host = ? AND kind <> 'forward' AND hold_op = ?`, host, op)
 	if err != nil {
 		return false, err
 	}
@@ -1762,7 +1790,7 @@ func (r *Registry) DeleteIfHold(host, op string) (bool, error) {
 	if op == "" {
 		return false, nil
 	}
-	res, err := r.sql.Exec(`DELETE FROM routes WHERE host = ? AND hold_op = ?`, host, op)
+	res, err := r.sql.Exec(`DELETE FROM routes WHERE host = ? AND kind <> 'forward' AND hold_op = ?`, host, op)
 	if err != nil {
 		return false, err
 	}
@@ -1789,7 +1817,7 @@ func (r *Registry) DeleteIfHoldWithTimers(host, op string) (bool, error) {
 		return false, err
 	}
 	defer tx.Rollback()
-	res, err := tx.Exec(`DELETE FROM routes WHERE host = ? AND hold_op = ?`, host, op)
+	res, err := tx.Exec(`DELETE FROM routes WHERE host = ? AND kind <> 'forward' AND hold_op = ?`, host, op)
 	if err != nil {
 		return false, err
 	}
@@ -1836,7 +1864,7 @@ func (r *Registry) SetHoldIfSeq(host, status, op, expectOp string, pair Pair) (b
 	if expectOp != "" && expectOp != op {
 		return false, fmt.Errorf("registry: hold %s by %q expecting %q: another op's hold is released by that op, not taken over", host, op, expectOp)
 	}
-	res, err := r.sql.Exec(`UPDATE routes SET status = ?, hold_op = ?, incarnation = ?, serving_seq = ? WHERE host = ? AND hold_op = ? AND incarnation <= ?`,
+	res, err := r.sql.Exec(`UPDATE routes SET status = ?, hold_op = ?, incarnation = ?, serving_seq = ? WHERE host = ? AND kind <> 'forward' AND hold_op = ? AND incarnation <= ?`,
 		status, op, pair.Incarnation, pair.ServingSeq, host, expectOp, pair.Incarnation)
 	if err != nil {
 		return false, err
@@ -1861,7 +1889,7 @@ func (r *Registry) ReleaseHoldSeq(host, op string, pair Pair) (bool, error) {
 	if op == "" {
 		return false, nil
 	}
-	res, err := r.sql.Exec(`UPDATE routes SET status = 'ready', hold_op = '', incarnation = ?, serving_seq = ? WHERE host = ? AND hold_op = ? AND (incarnation = ? OR incarnation = 0)`,
+	res, err := r.sql.Exec(`UPDATE routes SET status = 'ready', hold_op = '', incarnation = ?, serving_seq = ? WHERE host = ? AND kind <> 'forward' AND hold_op = ? AND (incarnation = ? OR incarnation = 0)`,
 		pair.Incarnation, pair.ServingSeq, host, op, pair.Incarnation)
 	if err != nil {
 		return false, err
@@ -1882,7 +1910,7 @@ func (r *Registry) InstallLifetimeIf(host string, expect, next Pair) (bool, erro
 		return out.Changed, err
 	}
 
-	res, err := r.sql.Exec(`UPDATE routes SET incarnation = ?, serving_seq = ? WHERE host = ? AND incarnation = ? AND serving_seq = ? AND hold_op = ''`,
+	res, err := r.sql.Exec(`UPDATE routes SET incarnation = ?, serving_seq = ? WHERE host = ? AND kind <> 'forward' AND incarnation = ? AND serving_seq = ? AND hold_op = ''`,
 		next.Incarnation, next.ServingSeq, host, expect.Incarnation, expect.ServingSeq)
 	if err != nil {
 		return false, err
@@ -1980,7 +2008,7 @@ func (r *Registry) SetAccount(host, account string) error {
 		return err
 	}
 
-	_, err := r.sql.Exec(`UPDATE routes SET account = ? WHERE host = ?`, account, host)
+	_, err := r.sql.Exec(`UPDATE routes SET account = ? WHERE host = ? AND kind <> 'forward'`, account, host)
 	return err
 }
 
@@ -1996,7 +2024,7 @@ func (r *Registry) SetChannel(host, channel string) error {
 		return err
 	}
 
-	res, err := r.sql.Exec(`UPDATE routes SET channel = ? WHERE host = ?`, channel, host)
+	res, err := r.sql.Exec(`UPDATE routes SET channel = ? WHERE host = ? AND kind <> 'forward'`, channel, host)
 	if err != nil {
 		return err
 	}
@@ -2005,7 +2033,7 @@ func (r *Registry) SetChannel(host, channel string) error {
 		return err
 	}
 	if n == 0 {
-		return fmt.Errorf("no route for host %q", host)
+		return noRoute(r.sql, host)
 	}
 	return nil
 }
@@ -2022,7 +2050,7 @@ func (r *Registry) SetStatus(host, status string) error {
 		return err
 	}
 
-	res, err := r.sql.Exec(`UPDATE routes SET status = ? WHERE host = ?`, status, host)
+	res, err := r.sql.Exec(`UPDATE routes SET status = ? WHERE host = ? AND kind <> 'forward'`, status, host)
 	if err != nil {
 		return err
 	}
@@ -2031,7 +2059,7 @@ func (r *Registry) SetStatus(host, status string) error {
 		return err
 	}
 	if n == 0 {
-		return fmt.Errorf("no route for host %q", host)
+		return noRoute(r.sql, host)
 	}
 	return nil
 }
@@ -2063,7 +2091,7 @@ func (r *Registry) SetCaps(host, from, to string) error {
 		return err
 	}
 
-	res, err := r.sql.Exec(`UPDATE routes SET caps = ? WHERE host = ? AND caps = ?`, to, host, from)
+	res, err := r.sql.Exec(`UPDATE routes SET caps = ? WHERE host = ? AND kind <> 'forward' AND caps = ?`, to, host, from)
 	if err != nil {
 		return err
 	}
@@ -2072,6 +2100,9 @@ func (r *Registry) SetCaps(host, from, to string) error {
 		return err
 	}
 	if n == 0 {
+		if err := forwardAt(r.sql, host); err != nil {
+			return err
+		}
 		var cur string
 		serr := r.sql.QueryRow(`SELECT caps FROM routes WHERE host = ?`, host).Scan(&cur)
 		if serr == sql.ErrNoRows {
@@ -2119,7 +2150,7 @@ func (r *Registry) SetDBPath(host, from, to string) error {
 		return err
 	}
 
-	res, err := r.sql.Exec(`UPDATE routes SET db_path = ? WHERE host = ? AND db_path = ?`, to, host, from)
+	res, err := r.sql.Exec(`UPDATE routes SET db_path = ? WHERE host = ? AND kind <> 'forward' AND db_path = ?`, to, host, from)
 	if err != nil {
 		return err
 	}
@@ -2128,6 +2159,9 @@ func (r *Registry) SetDBPath(host, from, to string) error {
 		return err
 	}
 	if n == 0 {
+		if err := forwardAt(r.sql, host); err != nil {
+			return err
+		}
 		var cur string
 		serr := r.sql.QueryRow(`SELECT db_path FROM routes WHERE host = ?`, host).Scan(&cur)
 		if serr == sql.ErrNoRows {
@@ -2163,7 +2197,7 @@ func (r *Registry) SetInstancePaths(host, fromDB, fromSock, toDB, toSock string)
 	}
 
 	return r.inImmediateTx(func(tx txer) error {
-		res, err := tx.Exec(`UPDATE routes SET db_path = ?, socket = ? WHERE host = ? AND db_path = ? AND socket = ?`, toDB, toSock, host, fromDB, fromSock)
+		res, err := tx.Exec(`UPDATE routes SET db_path = ?, socket = ? WHERE host = ? AND kind <> 'forward' AND db_path = ? AND socket = ?`, toDB, toSock, host, fromDB, fromSock)
 		if err != nil {
 			return err
 		}
@@ -2172,6 +2206,9 @@ func (r *Registry) SetInstancePaths(host, fromDB, fromSock, toDB, toSock string)
 			return err
 		}
 		if n == 0 {
+			if err := forwardAt(tx, host); err != nil {
+				return err
+			}
 			var curDB, curSock string
 			serr := tx.QueryRow(`SELECT db_path, socket FROM routes WHERE host = ?`, host).Scan(&curDB, &curSock)
 			if serr == sql.ErrNoRows {
@@ -2214,7 +2251,7 @@ func (r *Registry) SetBacking(host, backing string) error {
 		return err
 	}
 
-	res, err := r.sql.Exec(`UPDATE routes SET backing = ? WHERE host = ?`, backing, host)
+	res, err := r.sql.Exec(`UPDATE routes SET backing = ? WHERE host = ? AND kind <> 'forward'`, backing, host)
 	if err != nil {
 		return err
 	}
@@ -2223,7 +2260,7 @@ func (r *Registry) SetBacking(host, backing string) error {
 		return err
 	}
 	if n == 0 {
-		return fmt.Errorf("no route for host %q", host)
+		return noRoute(r.sql, host)
 	}
 	return nil
 }
@@ -2262,7 +2299,7 @@ func (r *Registry) SetUnit(host, unit string) error {
 	if !ValidUnitName(unit) {
 		return fmt.Errorf("unit %q: want a systemd service unit name (e.g. console.service) or \"\" to clear", unit)
 	}
-	res, err := r.sql.Exec(`UPDATE routes SET unit = ? WHERE host = ?`, unit, host)
+	res, err := r.sql.Exec(`UPDATE routes SET unit = ? WHERE host = ? AND kind <> 'forward'`, unit, host)
 	if err != nil {
 		return err
 	}
@@ -2271,7 +2308,7 @@ func (r *Registry) SetUnit(host, unit string) error {
 		return err
 	}
 	if n == 0 {
-		return fmt.Errorf("no route for host %q", host)
+		return noRoute(r.sql, host)
 	}
 	return nil
 }
@@ -2300,7 +2337,7 @@ func (r *Registry) SetReplication(host, class string) error {
 	if !ValidReplication(class) {
 		return fmt.Errorf("replication %q: want one of %s, or \"\" for the default", class, strings.Join(ReplicationClasses(), ", "))
 	}
-	res, err := r.sql.Exec(`UPDATE routes SET replication = ? WHERE host = ?`, class, host)
+	res, err := r.sql.Exec(`UPDATE routes SET replication = ? WHERE host = ? AND kind <> 'forward'`, class, host)
 	if err != nil {
 		return err
 	}
@@ -2309,7 +2346,7 @@ func (r *Registry) SetReplication(host, class string) error {
 		return err
 	}
 	if n == 0 {
-		return fmt.Errorf("no route for host %q", host)
+		return noRoute(r.sql, host)
 	}
 	return nil
 }
@@ -2353,7 +2390,7 @@ func (r *Registry) SetUpstreams(host, addr, addrs, health string) error {
 		return err
 	}
 
-	res, err := r.sql.Exec(`UPDATE routes SET addr = ?, addrs = ?, health = ? WHERE host = ?`,
+	res, err := r.sql.Exec(`UPDATE routes SET addr = ?, addrs = ?, health = ? WHERE host = ? AND kind <> 'forward'`,
 		addr, addrs, health, host)
 	if err != nil {
 		return err
@@ -2363,7 +2400,7 @@ func (r *Registry) SetUpstreams(host, addr, addrs, health string) error {
 		return err
 	}
 	if n == 0 {
-		return fmt.Errorf("no route for host %q", host)
+		return noRoute(r.sql, host)
 	}
 	return nil
 }
@@ -2391,7 +2428,7 @@ func (r *Registry) SetSteering(host, steering string) error {
 		return err
 	}
 
-	res, err := r.sql.Exec(`UPDATE routes SET steering = ? WHERE host = ?`, steering, host)
+	res, err := r.sql.Exec(`UPDATE routes SET steering = ? WHERE host = ? AND kind <> 'forward'`, steering, host)
 	if err != nil {
 		return err
 	}
@@ -2400,7 +2437,7 @@ func (r *Registry) SetSteering(host, steering string) error {
 		return err
 	}
 	if n == 0 {
-		return fmt.Errorf("no route for host %q", host)
+		return noRoute(r.sql, host)
 	}
 	return nil
 }
@@ -2417,7 +2454,7 @@ func (r *Registry) SetAssets(host string, off bool, gen string) error {
 		return err
 	}
 
-	res, err := r.sql.Exec(`UPDATE routes SET assets_off = ?, asset_gen = ? WHERE host = ?`, b2iDB(off), gen, host)
+	res, err := r.sql.Exec(`UPDATE routes SET assets_off = ?, asset_gen = ? WHERE host = ? AND kind <> 'forward'`, b2iDB(off), gen, host)
 	if err != nil {
 		return err
 	}
@@ -2426,7 +2463,7 @@ func (r *Registry) SetAssets(host string, off bool, gen string) error {
 		return err
 	}
 	if n == 0 {
-		return fmt.Errorf("no route for host %q", host)
+		return noRoute(r.sql, host)
 	}
 	return nil
 }
@@ -2441,7 +2478,7 @@ func (r *Registry) SetUpdateSettings(host, col string) error {
 		return err
 	}
 
-	res, err := r.sql.Exec(`UPDATE routes SET update_settings = ? WHERE host = ?`, col, host)
+	res, err := r.sql.Exec(`UPDATE routes SET update_settings = ? WHERE host = ? AND kind <> 'forward'`, col, host)
 	if err != nil {
 		return err
 	}
@@ -2450,7 +2487,7 @@ func (r *Registry) SetUpdateSettings(host, col string) error {
 		return err
 	}
 	if n == 0 {
-		return fmt.Errorf("no route for host %q", host)
+		return noRoute(r.sql, host)
 	}
 	return nil
 }
@@ -2466,7 +2503,7 @@ func (r *Registry) SetPolicy(host, egressAllow, size, expiresAt string) error {
 		return err
 	}
 
-	res, err := r.sql.Exec(`UPDATE routes SET egress_allow = ?, size = ?, policy_expires_at = ? WHERE host = ?`,
+	res, err := r.sql.Exec(`UPDATE routes SET egress_allow = ?, size = ?, policy_expires_at = ? WHERE host = ? AND kind <> 'forward'`,
 		egressAllow, size, expiresAt, host)
 	if err != nil {
 		return err
@@ -2476,7 +2513,7 @@ func (r *Registry) SetPolicy(host, egressAllow, size, expiresAt string) error {
 		return err
 	}
 	if n == 0 {
-		return fmt.Errorf("no route for host %q", host)
+		return noRoute(r.sql, host)
 	}
 	return nil
 }
@@ -2490,7 +2527,7 @@ func (r *Registry) SetBuildState(host, col string) error {
 		return err
 	}
 
-	res, err := r.sql.Exec(`UPDATE routes SET build_state = ? WHERE host = ?`, col, host)
+	res, err := r.sql.Exec(`UPDATE routes SET build_state = ? WHERE host = ? AND kind <> 'forward'`, col, host)
 	if err != nil {
 		return err
 	}
@@ -2499,7 +2536,7 @@ func (r *Registry) SetBuildState(host, col string) error {
 		return err
 	}
 	if n == 0 {
-		return fmt.Errorf("no route for host %q", host)
+		return noRoute(r.sql, host)
 	}
 	return nil
 }
@@ -2520,7 +2557,7 @@ func (r *Registry) SetReplicas(host, replicas string) error {
 		return err
 	}
 
-	res, err := r.sql.Exec(`UPDATE routes SET replicas = ? WHERE host = ?`, replicas, host)
+	res, err := r.sql.Exec(`UPDATE routes SET replicas = ? WHERE host = ? AND kind <> 'forward'`, replicas, host)
 	if err != nil {
 		return err
 	}
@@ -2529,7 +2566,7 @@ func (r *Registry) SetReplicas(host, replicas string) error {
 		return err
 	}
 	if n == 0 {
-		return fmt.Errorf("no route for host %q", host)
+		return noRoute(r.sql, host)
 	}
 	return nil
 }
@@ -2548,7 +2585,7 @@ func (r *Registry) SetReplica(host string, replica bool) error {
 		return err
 	}
 
-	res, err := r.sql.Exec(`UPDATE routes SET replica = ? WHERE host = ?`, b2iDB(replica), host)
+	res, err := r.sql.Exec(`UPDATE routes SET replica = ? WHERE host = ? AND kind <> 'forward'`, b2iDB(replica), host)
 	if err != nil {
 		return err
 	}
@@ -2557,7 +2594,7 @@ func (r *Registry) SetReplica(host string, replica bool) error {
 		return err
 	}
 	if n == 0 {
-		return fmt.Errorf("no route for host %q", host)
+		return noRoute(r.sql, host)
 	}
 	return nil
 }
@@ -2570,7 +2607,7 @@ func (r *Registry) SetHA(host string) error {
 		_, err := r.remote.call(nil, remoteRequest{Method: "SetHA", Host: host}, nil)
 		return err
 	}
-	res, err := r.sql.Exec(`UPDATE routes SET ha = 1 WHERE host = ?`, host)
+	res, err := r.sql.Exec(`UPDATE routes SET ha = 1 WHERE host = ? AND kind <> 'forward'`, host)
 	if err != nil {
 		return err
 	}
@@ -2579,7 +2616,7 @@ func (r *Registry) SetHA(host string) error {
 		return err
 	}
 	if n == 0 {
-		return fmt.Errorf("no route for host %q", host)
+		return noRoute(r.sql, host)
 	}
 	return nil
 }
@@ -2603,7 +2640,7 @@ func (r *Registry) SetGate(host, hash string) error {
 		return err
 	}
 
-	res, err := r.sql.Exec(`UPDATE routes SET gate = ? WHERE host = ?`, hash, host)
+	res, err := r.sql.Exec(`UPDATE routes SET gate = ? WHERE host = ? AND kind <> 'forward'`, hash, host)
 	if err != nil {
 		return err
 	}
@@ -2612,7 +2649,7 @@ func (r *Registry) SetGate(host, hash string) error {
 		return err
 	}
 	if n == 0 {
-		return fmt.Errorf("no route for host %q", host)
+		return noRoute(r.sql, host)
 	}
 	return nil
 }
@@ -2628,7 +2665,7 @@ func (r *Registry) SetRateLimit(host, canonical string) error {
 		return err
 	}
 
-	res, err := r.sql.Exec(`UPDATE routes SET rate_limit = ? WHERE host = ?`, canonical, host)
+	res, err := r.sql.Exec(`UPDATE routes SET rate_limit = ? WHERE host = ? AND kind <> 'forward'`, canonical, host)
 	if err != nil {
 		return err
 	}
@@ -2637,7 +2674,7 @@ func (r *Registry) SetRateLimit(host, canonical string) error {
 		return err
 	}
 	if n == 0 {
-		return fmt.Errorf("no route for host %q", host)
+		return noRoute(r.sql, host)
 	}
 	return nil
 }
@@ -2665,7 +2702,15 @@ func (r *Registry) SetChannels(hosts []string, channel string) error {
 	if err != nil {
 		return err
 	}
-	stmt, err := tx.Prepare(`UPDATE routes SET channel = ? WHERE host = ?`)
+	// Every host is checked before the first UPDATE (fleet public routes
+	// spec §4.2): a batch naming a forward row writes nothing at all.
+	for _, h := range hosts {
+		if err := forwardAt(tx, h); err != nil {
+			tx.Rollback()
+			return err
+		}
+	}
+	stmt, err := tx.Prepare(`UPDATE routes SET channel = ? WHERE host = ? AND kind <> 'forward'`)
 	if err != nil {
 		tx.Rollback()
 		return err
@@ -2686,7 +2731,7 @@ func (r *Registry) SetChannels(hosts []string, channel string) error {
 		if n == 0 {
 			stmt.Close()
 			tx.Rollback()
-			return fmt.Errorf("no route for host %q", h)
+			return noRoute(r.sql, h)
 		}
 	}
 	stmt.Close()
@@ -2706,7 +2751,7 @@ func (r *Registry) SetEnvironment(host, env string) error {
 		return err
 	}
 
-	res, err := r.sql.Exec(`UPDATE routes SET environment = ? WHERE host = ?`, env, host)
+	res, err := r.sql.Exec(`UPDATE routes SET environment = ? WHERE host = ? AND kind <> 'forward'`, env, host)
 	if err != nil {
 		return err
 	}
@@ -2715,7 +2760,7 @@ func (r *Registry) SetEnvironment(host, env string) error {
 		return err
 	}
 	if n == 0 {
-		return fmt.Errorf("no route for host %q", host)
+		return noRoute(r.sql, host)
 	}
 	return nil
 }
@@ -2733,7 +2778,7 @@ func (r *Registry) SetTunnel(host, tunnel string) error {
 		return err
 	}
 
-	res, err := r.sql.Exec(`UPDATE routes SET tunnel = ? WHERE host = ?`, tunnel, host)
+	res, err := r.sql.Exec(`UPDATE routes SET tunnel = ? WHERE host = ? AND kind <> 'forward'`, tunnel, host)
 	if err != nil {
 		return err
 	}
@@ -2742,32 +2787,7 @@ func (r *Registry) SetTunnel(host, tunnel string) error {
 		return err
 	}
 	if n == 0 {
-		return fmt.Errorf("no route for host %q", host)
-	}
-	return nil
-}
-
-// SetFleetBox stamps the label of the fleet box CURRENTLY serving this
-// route as a narrow UPDATE — same rationale and same "error on an unmatched
-// host" contract as SetTunnel. label == "" clears the binding; this is a
-// placement pass's door, distinct from SetPlacement (which writes the
-// placement TARGET, not the box currently fulfilling it).
-func (r *Registry) SetFleetBox(host, label string) error {
-	if r.remote != nil {
-		_, err := r.remote.call(nil, remoteRequest{Method: "SetFleetBox", Host: host, Label: label}, nil)
-		return err
-	}
-
-	res, err := r.sql.Exec(`UPDATE routes SET fleet_box = ? WHERE host = ?`, label, host)
-	if err != nil {
-		return err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if n == 0 {
-		return fmt.Errorf("no route for host %q", host)
+		return noRoute(r.sql, host)
 	}
 	return nil
 }
@@ -2782,7 +2802,7 @@ func (r *Registry) SetFleetBox(host, label string) error {
 // FleetPlacement to tell the two apart; it simply answers ("", false) for a
 // bare code, same as for anything else this setter refuses).
 //
-// Same "error on an unmatched host" contract as SetTunnel/SetFleetBox: a
+// Same "error on an unmatched host" contract as SetTunnel: a
 // human or a placement pass typing a hostname here should get a refusal on a
 // typo, not a silent no-op.
 func (r *Registry) SetPlacement(host, target string) error {
@@ -2799,7 +2819,7 @@ func (r *Registry) SetPlacement(host, target string) error {
 	// A row with a runtime never moves (rootfs apps Plan 3 Task 13): the
 	// statement itself leaves it as it is unless the target is already its
 	// region, so the refusal holds whoever else writes the row meanwhile.
-	res, err := r.sql.Exec(`UPDATE routes SET region = ? WHERE host = ? AND (runtime = '' OR region = ?)`, target, host, target)
+	res, err := r.sql.Exec(`UPDATE routes SET region = ? WHERE host = ? AND kind <> 'forward' AND (runtime = '' OR region = ?)`, target, host, target)
 	if err != nil {
 		return err
 	}
@@ -2811,6 +2831,9 @@ func (r *Registry) SetPlacement(host, target string) error {
 		rt, err := r.Get(host)
 		if err != nil {
 			return err
+		}
+		if rt != nil && rt.IsForward() {
+			return ErrForwardRow
 		}
 		if rt != nil && rt.Runtime != "" {
 			return ErrRuntimePlacement
@@ -2839,7 +2862,15 @@ func (r *Registry) SetEnvironments(hosts []string, env string) error {
 	if err != nil {
 		return err
 	}
-	stmt, err := tx.Prepare(`UPDATE routes SET environment = ? WHERE host = ?`)
+	// Every host is checked before the first UPDATE (fleet public routes
+	// spec §4.2): a batch naming a forward row writes nothing at all.
+	for _, h := range hosts {
+		if err := forwardAt(tx, h); err != nil {
+			tx.Rollback()
+			return err
+		}
+	}
+	stmt, err := tx.Prepare(`UPDATE routes SET environment = ? WHERE host = ? AND kind <> 'forward'`)
 	if err != nil {
 		tx.Rollback()
 		return err
@@ -2860,7 +2891,7 @@ func (r *Registry) SetEnvironments(hosts []string, env string) error {
 		if n == 0 {
 			stmt.Close()
 			tx.Rollback()
-			return fmt.Errorf("no route for host %q", h)
+			return noRoute(r.sql, h)
 		}
 	}
 	stmt.Close()
@@ -2888,7 +2919,15 @@ func (r *Registry) SetChannelsAndEnvironments(hosts []string, channel, env strin
 	if err != nil {
 		return err
 	}
-	stmt, err := tx.Prepare(`UPDATE routes SET channel = ?, environment = ? WHERE host = ?`)
+	// Every host is checked before the first UPDATE (fleet public routes
+	// spec §4.2): a batch naming a forward row writes nothing at all.
+	for _, h := range hosts {
+		if err := forwardAt(tx, h); err != nil {
+			tx.Rollback()
+			return err
+		}
+	}
+	stmt, err := tx.Prepare(`UPDATE routes SET channel = ?, environment = ? WHERE host = ? AND kind <> 'forward'`)
 	if err != nil {
 		tx.Rollback()
 		return err
@@ -2909,7 +2948,7 @@ func (r *Registry) SetChannelsAndEnvironments(hosts []string, channel, env strin
 		if n == 0 {
 			stmt.Close()
 			tx.Rollback()
-			return fmt.Errorf("no route for host %q", h)
+			return noRoute(r.sql, h)
 		}
 	}
 	stmt.Close()
@@ -2949,7 +2988,7 @@ func (r *Registry) SetVersions(host, ver, prev string) error {
 		return err
 	}
 
-	_, err := r.sql.Exec(`UPDATE routes SET version = ?, prev_version = ? WHERE host = ?`, ver, prev, host)
+	_, err := r.sql.Exec(`UPDATE routes SET version = ?, prev_version = ? WHERE host = ? AND kind <> 'forward'`, ver, prev, host)
 	return err
 }
 
@@ -2976,7 +3015,7 @@ func (r *Registry) SetGoodBuild(host string, expect, next GoodBuild) error {
 	}
 
 	res, err := r.sql.Exec(`UPDATE routes SET good_version = ?, good_digest = ?, good_demand = ?
-WHERE host = ? AND good_version = ? AND good_digest = ? AND good_demand = ?`,
+WHERE host = ? AND kind <> 'forward' AND good_version = ? AND good_digest = ? AND good_demand = ?`,
 		next.Version, next.Digest, next.Demand, host, expect.Version, expect.Digest, expect.Demand)
 	if err != nil {
 		return err
@@ -2987,6 +3026,9 @@ WHERE host = ? AND good_version = ? AND good_digest = ? AND good_demand = ?`,
 	}
 	if n == 1 {
 		return nil
+	}
+	if err := forwardAt(r.sql, host); err != nil {
+		return err
 	}
 	var cur GoodBuild
 	serr := r.sql.QueryRow(`SELECT good_version, good_digest, good_demand FROM routes WHERE host = ?`, host).
@@ -3008,7 +3050,7 @@ func (r *Registry) SetServingVersion(host, ver string) error {
 		return err
 	}
 
-	_, err := r.sql.Exec(`UPDATE routes SET serving_version = ? WHERE host = ?`, ver, host)
+	_, err := r.sql.Exec(`UPDATE routes SET serving_version = ? WHERE host = ? AND kind <> 'forward'`, ver, host)
 	return err
 }
 
@@ -3052,9 +3094,9 @@ func (r *Registry) SetHibernate(host string, on bool) error {
 	var res sql.Result
 	var err error
 	if !on {
-		res, err = r.sql.Exec(`UPDATE routes SET hibernate = 0, replication = '' WHERE host = ? AND runtime = ''`, host)
+		res, err = r.sql.Exec(`UPDATE routes SET hibernate = 0, replication = '' WHERE host = ? AND kind <> 'forward' AND runtime = ''`, host)
 	} else {
-		res, err = r.sql.Exec(`UPDATE routes SET hibernate = 1 WHERE host = ? AND runtime = ''`, host)
+		res, err = r.sql.Exec(`UPDATE routes SET hibernate = 1 WHERE host = ? AND kind <> 'forward' AND runtime = ''`, host)
 	}
 	if err != nil {
 		return err
@@ -3066,6 +3108,9 @@ func (r *Registry) SetHibernate(host string, on bool) error {
 	rt, err := r.Get(host)
 	if err != nil {
 		return err
+	}
+	if rt != nil && rt.IsForward() {
+		return ErrForwardRow
 	}
 	if rt != nil && rt.Runtime != "" {
 		return ErrRuntimeFixed
@@ -3081,7 +3126,7 @@ func (r *Registry) SetNextDue(host string, due int64) error {
 		return err
 	}
 
-	_, err := r.sql.Exec(`UPDATE routes SET next_due = ? WHERE host = ?`, due, host)
+	_, err := r.sql.Exec(`UPDATE routes SET next_due = ? WHERE host = ? AND kind <> 'forward'`, due, host)
 	return err
 }
 
@@ -3110,7 +3155,7 @@ func (r *Registry) ClearNextDueIf(host string, due int64) error {
 		return err
 	}
 
-	_, err := r.sql.Exec(`UPDATE routes SET next_due = 0 WHERE host = ? AND next_due = ?`, host, due)
+	_, err := r.sql.Exec(`UPDATE routes SET next_due = 0 WHERE host = ? AND kind <> 'forward' AND next_due = ?`, host, due)
 	return err
 }
 
@@ -3187,7 +3232,7 @@ func (r *Registry) SetSeed(host, seed string) error {
 		return err
 	}
 
-	res, err := r.sql.Exec(`UPDATE routes SET seed = ? WHERE host = ?`, seed, host)
+	res, err := r.sql.Exec(`UPDATE routes SET seed = ? WHERE host = ? AND kind <> 'forward'`, seed, host)
 	if err != nil {
 		return err
 	}
@@ -3196,7 +3241,7 @@ func (r *Registry) SetSeed(host, seed string) error {
 		return err
 	}
 	if n == 0 {
-		return fmt.Errorf("no route for host %q", host)
+		return noRoute(r.sql, host)
 	}
 	return nil
 }
@@ -3209,7 +3254,7 @@ func (r *Registry) SetArgs(host, args string) error {
 		return err
 	}
 
-	_, err := r.sql.Exec(`UPDATE routes SET args = ? WHERE host = ?`, args, host)
+	_, err := r.sql.Exec(`UPDATE routes SET args = ? WHERE host = ? AND kind <> 'forward'`, args, host)
 	return err
 }
 
@@ -3224,7 +3269,7 @@ func (r *Registry) SetWorkerLimits(host string, idle, maxRun int) error {
 	}
 
 	_, err := r.sql.Exec(
-		`UPDATE routes SET idle_seconds = ?, max_run_seconds = ? WHERE host = ?`,
+		`UPDATE routes SET idle_seconds = ?, max_run_seconds = ? WHERE host = ? AND kind <> 'forward'`,
 		idle, maxRun, host)
 	return err
 }
@@ -3250,7 +3295,7 @@ func (r *Registry) SetProvisioned(host string, on bool) error {
 	if on {
 		v = 1
 	}
-	res, err := r.sql.Exec(`UPDATE routes SET provisioned = ? WHERE host = ?`, v, host)
+	res, err := r.sql.Exec(`UPDATE routes SET provisioned = ? WHERE host = ? AND kind <> 'forward'`, v, host)
 	if err != nil {
 		return err
 	}
@@ -3259,7 +3304,7 @@ func (r *Registry) SetProvisioned(host string, on bool) error {
 		return err
 	}
 	if n == 0 {
-		return fmt.Errorf("no route for host %q", host)
+		return noRoute(r.sql, host)
 	}
 	return nil
 }
@@ -3280,7 +3325,7 @@ func (r *Registry) SetStatusNamed(host string, on bool) error {
 	if on {
 		v = 1
 	}
-	res, err := r.sql.Exec(`UPDATE routes SET status_named = ? WHERE host = ?`, v, host)
+	res, err := r.sql.Exec(`UPDATE routes SET status_named = ? WHERE host = ? AND kind <> 'forward'`, v, host)
 	if err != nil {
 		return err
 	}
@@ -3289,7 +3334,7 @@ func (r *Registry) SetStatusNamed(host string, on bool) error {
 		return err
 	}
 	if n == 0 {
-		return fmt.Errorf("no route for host %q", host)
+		return noRoute(r.sql, host)
 	}
 	return nil
 }
@@ -3685,6 +3730,22 @@ func (r *Registry) DeletePath(host, prefix string) error {
 // database must reach a running edge, or the activator keeps waking the host
 // on the stale cached path.
 //
+// A row's identity is hashed too (fleet public routes, whole-branch review
+// round 1): host, kind, account and app on every row, platform when set, and
+// for a forward row whether every ForwardForbidden column is zero
+// (fingerprintForwardInert). Rows are keyed by rowid, and a rowid is not a
+// route: a delete and an insert of another hostname can reuse it, and
+// PutForward's conflict update rewrites account and app in place. These are
+// what fleet admission reads (FleetArmVerdict: kind, status, region, tunnel,
+// account, a forward row's inertness, the platform-alias fold's platform,
+// app and socket, all by host) beside the fleets table below, so each of
+// their changes reloads the edge. They change only on a real routing or
+// ownership write, so they add no reload and no edges-file publication on
+// any cadence. Adding them changed every digest once; no digest is
+// persisted (Watch and the edges-file loop keep theirs in memory and start
+// afresh with the process), so that costs nothing past the restart the new
+// binary brings.
+//
 // `addrs` and `health` are hashed too (issue #152, multi-upstream routing): a
 // SetUpstreams call that resizes or reshuffles a route's upstream set, or
 // changes its probe config, is exactly as reload-relevant as an addr rewrite
@@ -3693,7 +3754,7 @@ func (r *Registry) DeletePath(host, prefix string) error {
 //
 // `region` and `fleet_box` are hashed for the customer-fleets placement path,
 // and the two-box e2e (internal/edge/fleet_e2e_test.go) is what proved they
-// have to be: a failover restamp (ReconcileFleetBindings -> SetFleetBox,
+// have to be: a failover restamp (ReconcileFleetBindings -> SetFleetBoxIf,
 // box-a -> box-b) left the old aggregate byte-identical and the edge kept
 // dispatching to the box that had died — rule 1 pointing at a corpse the
 // moment it re-dialed, with no operator around to SIGHUP, because a restamp
@@ -3769,7 +3830,9 @@ func (r *Registry) Fingerprint() (string, error) {
 SELECT rowid, status, socket, addr, version, hibernate, channel, backing, tunnel,
        db_path, region, fleet_box, addrs, health, gate, hold_op, import_gate, rate_limit,
        claim_incarnation, claim_stamp, claim_owner, claim_row_id,
-       assets_off, asset_gen, incarnation, serving_seq
+       assets_off, asset_gen, incarnation, serving_seq,
+       host, kind, account, app, platform,
+       ` + fingerprintForwardInert + `
 FROM routes ORDER BY rowid`)
 	if err != nil {
 		return "", err
@@ -3778,20 +3841,40 @@ FROM routes ORDER BY rowid`)
 	h := sha256.New()
 	n := 0
 	for rows.Next() {
-		var rowid, hibernate, assetsOff int64
+		var rowid, hibernate, assetsOff, platform, forwardInert int64
 		var pair Pair
 		var claim ClaimOwnership
 		var assetGen string
 		var status, socket, addr, version, channel, backing, tunnel, dbPath, region, fleetBox, addrs, health, gate, holdOp, importGate, rateLimit string
+		var host, kind, account, app string
 		if err := rows.Scan(&rowid, &status, &socket, &addr, &version, &hibernate,
 			&channel, &backing, &tunnel, &dbPath, &region, &fleetBox, &addrs, &health, &gate, &holdOp, &importGate, &rateLimit,
 			&claim.ClaimIncarnation, &claim.ClaimStamp, &claim.ClaimOwner, &claim.ClaimRowID,
-			&assetsOff, &assetGen, &pair.Incarnation, &pair.ServingSeq); err != nil {
+			&assetsOff, &assetGen, &pair.Incarnation, &pair.ServingSeq,
+			&host, &kind, &account, &app, &platform, &forwardInert); err != nil {
 			return "", err
 		}
 		fmt.Fprintf(h, "%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s",
 			rowid, status, socket, addr, version, hibernate, channel, backing, tunnel,
 			dbPath, region, fleetBox, addrs, health, gate)
+		// The row's identity, always: a rowid is not a route. A delete and an
+		// insert of another hostname can reuse it, and PutForward's conflict
+		// update rewrites account and app in place, so without these the
+		// digest of a replaced or re-owned row matches the old one and the
+		// edge keeps serving its old map. Each is tagged and quoted.
+		fmt.Fprintf(h, "\x1fhost=%q\x1fkind=%q\x1faccount=%q\x1fapp=%q", host, kind, account, app)
+		// The platform mark decides the platform-alias fold (PlatformAliasFold),
+		// and a refused source refuses its alias with it; folded only when set.
+		if platform != 0 {
+			fmt.Fprint(h, "\x1fplatform=1")
+		}
+		// A forward row's admission reads every ForwardForbidden column
+		// (InertForward), most of which no other term hashes: one bit says
+		// whether they are all zero, so a stray value refuses the row on the
+		// next poll. Only a forward row that is not inert carries it.
+		if forwardInert == 0 {
+			fmt.Fprint(h, "\x1fforward_inert=0")
+		}
 		// Only a held row carries the extra field: an unheld registry's digest
 		// is byte-identical to the pre-hold_op encoding (switch-off contract),
 		// while a hold handed to another op with the status unchanged still

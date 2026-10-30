@@ -1,0 +1,440 @@
+package registry
+
+import (
+	"errors"
+	"reflect"
+	"sort"
+	"strings"
+	"testing"
+)
+
+// forwardFields is every persisted field of Route, the embedded
+// ClaimOwnership's included, by name: the fields a forward row's shape must
+// class (spec §4.2). A field tagged json:"-" is not persisted.
+func forwardFields(t *testing.T) []string {
+	t.Helper()
+	var out []string
+	var walk func(rt reflect.Type)
+	walk = func(rt reflect.Type) {
+		for i := 0; i < rt.NumField(); i++ {
+			f := rt.Field(i)
+			if f.Anonymous {
+				walk(f.Type)
+				continue
+			}
+			if f.Tag.Get("json") == "-" {
+				continue
+			}
+			out = append(out, f.Name)
+		}
+	}
+	walk(reflect.TypeOf(Route{}))
+	return out
+}
+
+// setNonZero sets the named field of rt to a non-zero value of its type.
+func setNonZero(t *testing.T, rt *Route, field string) {
+	t.Helper()
+	v := reflect.ValueOf(rt).Elem().FieldByName(field)
+	if !v.IsValid() {
+		t.Fatalf("Route has no field %s", field)
+	}
+	switch v.Kind() {
+	case reflect.String:
+		v.SetString("x")
+	case reflect.Bool:
+		v.SetBool(true)
+	case reflect.Int, reflect.Int64:
+		v.SetInt(1)
+	case reflect.Uint64:
+		v.SetUint(1)
+	default:
+		t.Fatalf("field %s: no non-zero value for kind %s", field, v.Kind())
+	}
+}
+
+// validForward is a forward row as the forward phase would declare it.
+func validForward(host, fleet string) Route {
+	return Route{
+		Host:        host,
+		Kind:        KindForward,
+		Slug:        "shop",
+		App:         "shop",
+		Account:     "bah",
+		Region:      PlacementTarget(fleet),
+		Channel:     "beta",
+		RateLimit:   `{"rps":5}`,
+		Status:      "ready",
+		Provisioned: true,
+	}
+}
+
+// TestForwardShapeClassesEveryField: every persisted field of Route is in
+// exactly one class, and every class entry is a field (spec §8 test 1).
+func TestForwardShapeClassesEveryField(t *testing.T) {
+	fields := forwardFields(t)
+	seen := map[string]bool{}
+	for _, f := range fields {
+		seen[f] = true
+		class, ok := forwardShape[f]
+		if !ok {
+			t.Errorf("Route field %s is in no forward-row class (forwardShape)", f)
+			continue
+		}
+		switch class {
+		case "declared", "binding", "observational", "forbidden":
+		default:
+			t.Errorf("forwardShape[%s] = %q, not a class", f, class)
+		}
+	}
+	for f := range forwardShape {
+		if !seen[f] {
+			t.Errorf("forwardShape names %s, which is not a persisted Route field", f)
+		}
+	}
+	if _, ok := forwardShape["WakeIncarnation"]; ok {
+		t.Error("forwardShape lists WakeIncarnation, which is not persisted")
+	}
+}
+
+// forwardKeptColumns is the SQL column of every field that is not
+// forbidden. With ForwardForbidden it must name every column of routes once.
+var forwardKeptColumns = map[string]string{
+	"Host": "host", "Kind": "kind", "Slug": "slug", "App": "app",
+	"Account": "account", "Region": "region", "Channel": "channel",
+	"RateLimit": "rate_limit", "Status": "status", "Provisioned": "provisioned",
+	"CreatedAt": "created_at", "FleetBox": "fleet_box", "DNSStatus": "dns_status",
+	"DNSCheckedAt": "dns_checked_at", "CertExpiresAt": "cert_expires_at",
+}
+
+// TestForwardForbiddenMatchesTheTable: ForwardForbidden is the forbidden
+// class exactly, each field once, and each entry's Column and Type are the
+// routes table's own (PRAGMA table_info). With the kept columns it covers
+// every column of routes, the ClaimOwnership ones included, so a column a
+// migration adds later fails here until it is classed.
+func TestForwardForbiddenMatchesTheTable(t *testing.T) {
+	reg := openTestRegistry(t)
+	rows, err := reg.sql.Query(`SELECT name, type FROM pragma_table_info('routes')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	table := map[string]string{}
+	for rows.Next() {
+		var name, typ string
+		if err := rows.Scan(&name, &typ); err != nil {
+			t.Fatal(err)
+		}
+		table[name] = typ
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	rows.Close()
+	for _, c := range []string{"claim_incarnation", "claim_stamp", "claim_owner", "claim_row_id"} {
+		if _, ok := table[c]; !ok {
+			t.Fatalf("routes has no %s column: the ClaimOwnership columns are not where this test expects", c)
+		}
+	}
+
+	var forbidden []string
+	for f, class := range forwardShape {
+		if class == "forbidden" {
+			forbidden = append(forbidden, f)
+		}
+	}
+	sort.Strings(forbidden)
+	var listed []string
+	byField := map[string]int{}
+	columns := map[string]string{}
+	for _, c := range ForwardForbidden {
+		listed = append(listed, c.Field)
+		byField[c.Field]++
+		if prev, ok := columns[c.Column]; ok {
+			t.Errorf("column %s is listed for both %s and %s", c.Column, prev, c.Field)
+		}
+		columns[c.Column] = c.Field
+		typ, ok := table[c.Column]
+		if !ok {
+			t.Errorf("ForwardForbidden %s: routes has no column %s", c.Field, c.Column)
+			continue
+		}
+		if typ != c.Type {
+			t.Errorf("ForwardForbidden %s: column %s is %s in routes, listed %s", c.Field, c.Column, typ, c.Type)
+		}
+		if forwardShape[c.Field] != "forbidden" {
+			t.Errorf("ForwardForbidden lists %s, whose class is %q", c.Field, forwardShape[c.Field])
+		}
+	}
+	for f, n := range byField {
+		if n != 1 {
+			t.Errorf("ForwardForbidden lists %s %d times", f, n)
+		}
+	}
+	sort.Strings(listed)
+	if !reflect.DeepEqual(listed, forbidden) {
+		t.Errorf("ForwardForbidden fields = %v\nforbidden class      = %v", listed, forbidden)
+	}
+
+	for f, col := range forwardKeptColumns {
+		if forwardShape[f] == "forbidden" || forwardShape[f] == "" {
+			t.Errorf("kept column %s: field %s has class %q", col, f, forwardShape[f])
+		}
+		if prev, ok := columns[col]; ok {
+			t.Errorf("column %s is both kept (%s) and forbidden (%s)", col, f, prev)
+		}
+		columns[col] = f
+	}
+	for f, class := range forwardShape {
+		if _, ok := forwardKeptColumns[f]; class != "forbidden" && !ok {
+			t.Errorf("field %s (%s) has no column in this test's kept list", f, class)
+		}
+	}
+	for col := range table {
+		if _, ok := columns[col]; !ok {
+			t.Errorf("routes column %s is classed by no field: class it in forwardShape and ForwardForbidden", col)
+		}
+	}
+	for col, f := range columns {
+		if _, ok := table[col]; !ok {
+			t.Errorf("field %s names column %s, which routes does not have", f, col)
+		}
+	}
+}
+
+// TestInertForwardChecksEachForbiddenField: one forbidden field set, and
+// only that one, makes a forward row not inert.
+func TestInertForwardChecksEachForbiddenField(t *testing.T) {
+	ok := validForward("shop.example.com", "home")
+	ok.FleetBox, ok.DNSStatus, ok.DNSCheckedAt, ok.CertExpiresAt, ok.CreatedAt = "box-1", "pointing", 7, 9, 11
+	if !ok.InertForward() {
+		t.Fatalf("a valid forward row is not inert: %+v", ok)
+	}
+	n := 0
+	for f, class := range forwardShape {
+		if class != "forbidden" {
+			continue
+		}
+		n++
+		rt := ok
+		setNonZero(t, &rt, f)
+		if rt.InertForward() {
+			t.Errorf("InertForward() true with %s set", f)
+		}
+	}
+	if n != len(ForwardForbidden) || n == 0 {
+		t.Fatalf("checked %d forbidden fields, ForwardForbidden has %d", n, len(ForwardForbidden))
+	}
+	hand := ok
+	hand.Kind = "instance"
+	if hand.IsForward() || hand.InertForward() {
+		t.Error("an instance row reads as a forward row")
+	}
+}
+
+// TestPutForwardWritesTheExactShape: declared columns come from the call,
+// observational ones and CreatedAt are kept, FleetBox is kept while Region is
+// unchanged and cleared when it changes, and every forbidden column is zero
+// whatever the stored row or the call carried.
+func TestPutForwardWritesTheExactShape(t *testing.T) {
+	reg := openTestRegistry(t)
+	const host = "shop.example.com"
+	if err := reg.PutForward(validForward(host, "home")); err != nil {
+		t.Fatal(err)
+	}
+	first, err := reg.Get(host)
+	if err != nil || first == nil {
+		t.Fatalf("Get = %v, %v", first, err)
+	}
+	if first.CreatedAt == 0 {
+		t.Fatal("a minted forward row has no CreatedAt")
+	}
+	if _, err := reg.sql.Exec(`UPDATE routes SET tunnel = 't1', caps = 'x', unit = 'u.service', seed = 's',
+dns_status = 'pointing', cert_expires_at = 5, fleet_box = 'box-1', created_at = 1000 WHERE host = ?`, host); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := reg.Get(host)
+	if err != nil || stored.Tunnel != "t1" || stored.Caps != "x" || stored.Unit != "u.service" || stored.Seed != "s" ||
+		stored.DNSStatus != "pointing" || stored.CertExpiresAt != 5 || stored.FleetBox != "box-1" || stored.CreatedAt != 1000 {
+		t.Fatalf("raw SQL did not persist: %+v, %v", stored, err)
+	}
+
+	// The call carries every forbidden field, a binding, observations, a
+	// status and a provisioned mark of its own: none of them is written.
+	in := validForward(host, "home")
+	in.Status, in.Provisioned = "failed", false
+	in.Channel, in.RateLimit, in.Slug = "stable", `{"rps":9}`, "shop2"
+	in.FleetBox, in.DNSStatus, in.DNSCheckedAt, in.CertExpiresAt, in.CreatedAt = "box-9", "elsewhere", 99, 99, 99
+	for _, c := range ForwardForbidden {
+		setNonZero(t, &in, c.Field)
+	}
+	if err := reg.PutForward(in); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Get(host)
+	if err != nil || got == nil {
+		t.Fatalf("Get = %v, %v", got, err)
+	}
+	want := Route{
+		Host: host, Kind: KindForward, Slug: "shop2", App: "shop", Account: "bah",
+		Region: PlacementTarget("home"), Channel: "stable", RateLimit: `{"rps":9}`,
+		Status: "ready", Provisioned: true, CreatedAt: 1000,
+		FleetBox: "box-1", DNSStatus: "pointing", CertExpiresAt: 5,
+	}
+	if *got != want {
+		t.Fatalf("after PutForward:\n got %+v\nwant %+v", *got, want)
+	}
+	if !got.InertForward() {
+		t.Fatalf("PutForward left a row that is not inert: %+v", *got)
+	}
+
+	moved := validForward(host, "away")
+	if err := reg.PutForward(moved); err != nil {
+		t.Fatal(err)
+	}
+	got, err = reg.Get(host)
+	if err != nil || got == nil {
+		t.Fatalf("Get = %v, %v", got, err)
+	}
+	if got.FleetBox != "" {
+		t.Fatalf("FleetBox = %q after Region moved home -> away, want empty", got.FleetBox)
+	}
+	if got.Region != PlacementTarget("away") || got.DNSStatus != "pointing" || got.CertExpiresAt != 5 || got.CreatedAt != 1000 {
+		t.Fatalf("after the move: %+v", *got)
+	}
+}
+
+// TestPutForwardSanitisesEachForbiddenColumn: each forbidden column, set on
+// a stored forward row by raw SQL, reads back zero after PutForward. This
+// also proves each entry's Column is its Field's column. Each column gets a
+// row of its own, so one miss does not leak into the next.
+func TestPutForwardSanitisesEachForbiddenColumn(t *testing.T) {
+	reg := openTestRegistry(t)
+	for _, c := range ForwardForbidden {
+		host := strings.ReplaceAll(c.Column, "_", "-") + ".example.com"
+		if err := reg.PutForward(validForward(host, "home")); err != nil {
+			t.Fatalf("%s: %v", c.Field, err)
+		}
+		var v any = "x"
+		if c.Type == "INTEGER" {
+			v = 1
+		}
+		if _, err := reg.sql.Exec(`UPDATE routes SET `+c.Column+` = ? WHERE host = ?`, v, host); err != nil {
+			t.Fatalf("%s: %v", c.Column, err)
+		}
+		before, err := reg.Get(host)
+		if err != nil || before == nil {
+			t.Fatalf("%s: Get = %v, %v", c.Column, before, err)
+		}
+		if reflect.ValueOf(*before).FieldByName(c.Field).IsZero() {
+			t.Fatalf("column %s set by raw SQL, but field %s reads zero: the entry pairs the wrong column", c.Column, c.Field)
+		}
+		if before.InertForward() {
+			t.Fatalf("%s set: the row still reads inert", c.Field)
+		}
+		if err := reg.PutForward(validForward(host, "home")); err != nil {
+			t.Fatalf("%s: PutForward: %v", c.Field, err)
+		}
+		after, err := reg.Get(host)
+		if err != nil || after == nil {
+			t.Fatalf("%s: Get = %v, %v", c.Column, after, err)
+		}
+		if !reflect.ValueOf(*after).FieldByName(c.Field).IsZero() {
+			t.Errorf("PutForward kept forbidden %s (%s) = %v", c.Field, c.Column, reflect.ValueOf(*after).FieldByName(c.Field))
+		}
+		if !after.InertForward() {
+			t.Errorf("%s: row not inert after PutForward: %+v", c.Field, *after)
+		}
+	}
+}
+
+// TestPutForwardRefusesAHeldHost: a non-forward row at the host is another
+// writer's; PutForward returns ErrHostHeld and changes nothing. A call that
+// is not a forward row is refused and writes nothing.
+func TestPutForwardRefusesAHeldHost(t *testing.T) {
+	reg := openTestRegistry(t)
+	const host = "shop.example.com"
+	if err := reg.Upsert(Route{Host: host, Kind: "instance", Status: "ready", App: "shop", Account: "bah",
+		Socket: "/run/carlos/instances/shop.example.com/app.sock", Region: PlacementTarget("home")}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := reg.Get(host)
+	if err != nil || before == nil {
+		t.Fatalf("Get = %v, %v", before, err)
+	}
+	err = reg.PutForward(validForward(host, "home"))
+	if !errors.Is(err, ErrHostHeld) {
+		t.Fatalf("PutForward over an instance row = %v, want ErrHostHeld", err)
+	}
+	after, err := reg.Get(host)
+	if err != nil || after == nil || *after != *before {
+		t.Fatalf("the instance row changed:\nbefore %+v\nafter  %+v (%v)", *before, after, err)
+	}
+
+	notForward := validForward("other.example.com", "home")
+	notForward.Kind = "instance"
+	if err := reg.PutForward(notForward); err == nil {
+		t.Fatal("PutForward accepted an instance row")
+	}
+	if got, err := reg.Get("other.example.com"); err != nil || got != nil {
+		t.Fatalf("a refused PutForward wrote a row: %+v, %v", got, err)
+	}
+}
+
+// TestDeleteForwardLeavesOtherRows: DeleteForward deletes a forward row and
+// nothing else.
+func TestDeleteForwardLeavesOtherRows(t *testing.T) {
+	reg := openTestRegistry(t)
+	const hand, fwd = "hand.example.com", "shop.example.com"
+	if err := reg.Upsert(Route{Host: hand, Kind: "instance", Status: "ready", Region: PlacementTarget("home")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.PutForward(validForward(fwd, "home")); err != nil {
+		t.Fatal(err)
+	}
+	deleted, err := reg.DeleteForward(hand)
+	if err != nil || deleted {
+		t.Fatalf("DeleteForward(hand row) = %v, %v; want false, nil", deleted, err)
+	}
+	if got, err := reg.Get(hand); err != nil || got == nil {
+		t.Fatalf("the hand row is gone: %v, %v", got, err)
+	}
+	deleted, err = reg.DeleteForward(fwd)
+	if err != nil || !deleted {
+		t.Fatalf("DeleteForward(forward row) = %v, %v; want true, nil", deleted, err)
+	}
+	if got, err := reg.Get(fwd); err != nil || got != nil {
+		t.Fatalf("the forward row is still there: %v, %v", got, err)
+	}
+	if deleted, err := reg.DeleteForward("none.example.com"); err != nil || deleted {
+		t.Fatalf("DeleteForward(unknown) = %v, %v; want false, nil", deleted, err)
+	}
+}
+
+// TestForwardCallsOverRemote: both writers cross the remote transport, and
+// ErrHostHeld survives it.
+func TestForwardCallsOverRemote(t *testing.T) {
+	reg, _ := remoteTestRegistry(t)
+	const host, held = "shop.example.com", "held.example.com"
+	if err := reg.PutForward(validForward(host, "home")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Get(host)
+	if err != nil || got == nil || !got.InertForward() || got.Region != PlacementTarget("home") {
+		t.Fatalf("remote PutForward: %+v, %v", got, err)
+	}
+	if err := reg.Upsert(Route{Host: held, Kind: "instance", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.PutForward(validForward(held, "home")); !errors.Is(err, ErrHostHeld) {
+		t.Fatalf("remote PutForward over an instance row = %v, want ErrHostHeld", err)
+	}
+	if deleted, err := reg.DeleteForward(held); err != nil || deleted {
+		t.Fatalf("remote DeleteForward(instance row) = %v, %v", deleted, err)
+	}
+	if deleted, err := reg.DeleteForward(host); err != nil || !deleted {
+		t.Fatalf("remote DeleteForward(forward row) = %v, %v", deleted, err)
+	}
+	if got, err := reg.Get(host); err != nil || got != nil {
+		t.Fatalf("remote DeleteForward left %+v, %v", got, err)
+	}
+}

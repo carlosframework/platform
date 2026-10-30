@@ -12,12 +12,16 @@ import (
 // RebindClaimRows transfers an exact stopped installation's registry rows.
 // The caller holds hostguard and proves the source cut and successor admission.
 // A transaction preserves row contents and refuses any concurrent replacement.
+// A forward row is never rebound (fleet public routes spec §4.2): old or next
+// of kind forward is ErrForwardRow before anything, and a forward row at the
+// host is ErrForwardRow inside the transaction before its first write,
+// recovery_rows' creation included.
 func (r *Registry) RebindClaimRows(ctx context.Context, old, next ColdRows) error {
+	if old.Route.IsForward() || next.Route.IsForward() {
+		return ErrForwardRow
+	}
 	if r.remote != nil {
 		_, err := r.remote.call(ctx, remoteRequest{Method: "RebindClaimRows", Old: old, NextValue: next}, nil)
-		return err
-	}
-	if _, err := r.sql.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS recovery_rows(id TEXT PRIMARY KEY,body BLOB NOT NULL)`); err != nil {
 		return err
 	}
 	tx, err := r.beginClaimTransaction(ctx, true)
@@ -25,6 +29,17 @@ func (r *Registry) RebindClaimRows(ctx context.Context, old, next ColdRows) erro
 		return err
 	}
 	defer tx.Rollback()
+	if err := forwardAt(tx, old.Route.Host); err != nil {
+		return err
+	}
+	if err := forwardAt(tx, next.Route.Host); err != nil {
+		return err
+	}
+	// Created inside the transaction, after the forward check, so a refusal
+	// leaves no trace.
+	if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS recovery_rows(id TEXT PRIMARY KEY,body BLOB NOT NULL)`); err != nil {
+		return err
+	}
 	id := fmt.Sprintf("%s/%s/%d", next.Route.Host, next.Route.ClaimIncarnation, next.Route.ClaimStamp)
 	var saved []byte
 	err = tx.QueryRowContext(ctx, `SELECT body FROM recovery_rows WHERE id=?`, id).Scan(&saved)
@@ -110,7 +125,7 @@ func (r *Registry) RebindClaimRows(ctx context.Context, old, next ColdRows) erro
 		return nil
 	}
 	o := next.Route.ClaimOwnership
-	if _, err = tx.ExecContext(ctx, `UPDATE routes SET claim_incarnation=?,claim_stamp=?,claim_owner=?,claim_row_id=? WHERE host=?`, o.ClaimIncarnation, o.ClaimStamp, o.ClaimOwner, o.ClaimRowID, next.Route.Host); err != nil {
+	if _, err = tx.ExecContext(ctx, `UPDATE routes SET claim_incarnation=?,claim_stamp=?,claim_owner=?,claim_row_id=? WHERE host=? AND kind <> 'forward'`, o.ClaimIncarnation, o.ClaimStamp, o.ClaimOwner, o.ClaimRowID, next.Route.Host); err != nil {
 		return err
 	}
 	for _, t := range next.Timers {

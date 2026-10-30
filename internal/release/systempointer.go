@@ -44,6 +44,16 @@ type SystemPointer struct {
 	// override can be compared with a retry's, never read by boxes, and
 	// absent from every later write.
 	AllowBelowRegionalFloor bool `json:"allow_below_regional_floor,omitempty"`
+	// AllowBelowFleetForwardFloor records that THIS write moved the channel
+	// below FleetForwardFloor, or published its first release below it,
+	// while a fleet existed, on the operator's override (`carlos system
+	// update` or `rollback` --allow-below-fleet-forward-floor; fleet public
+	// routes spec §9), the same way again: judged by the console
+	// (console/fleetfloor.go), signed so a held activation's override can be
+	// compared with a retry's, never read by boxes, and absent from every
+	// later write. omitempty keeps a pointer without it byte-identical to
+	// one written before the field existed.
+	AllowBelowFleetForwardFloor bool `json:"allow_below_fleet_forward_floor,omitempty"`
 }
 
 // SystemRelease is everything a box needs to install one version. It travels
@@ -272,6 +282,10 @@ type SystemPromoteOptions struct {
 	// AllowBelowRegionalFloor is the operator's regional floor override,
 	// carried the same way (SystemPointer.AllowBelowRegionalFloor).
 	AllowBelowRegionalFloor bool
+	// AllowBelowFleetForwardFloor is the operator's fleet forward floor
+	// override, carried the same way
+	// (SystemPointer.AllowBelowFleetForwardFloor).
+	AllowBelowFleetForwardFloor bool
 }
 
 // PromoteSystem writes the pointer for one channel, CAS-guarded. The
@@ -316,7 +330,8 @@ func PrepareSystemPromotion(ctx context.Context, s Store, sg Signer, component, 
 		old = nil
 	}
 	next := &SystemPointer{ActivationID: id, Component: component, Channel: channel, Current: rel, Spread: o.Spread.String(),
-		AllowBelowRootfsFloor: o.AllowBelowRootfsFloor, AllowBelowRegionalFloor: o.AllowBelowRegionalFloor}
+		AllowBelowRootfsFloor: o.AllowBelowRootfsFloor, AllowBelowRegionalFloor: o.AllowBelowRegionalFloor,
+		AllowBelowFleetForwardFloor: o.AllowBelowFleetForwardFloor}
 	if rel.ReleasedAt.IsZero() {
 		next.Current.ReleasedAt = time.Now().UTC().Truncate(time.Second)
 	}
@@ -354,8 +369,8 @@ func RollbackSystem(ctx context.Context, s Store, sg Signer, component, channel 
 	return PublishSystemPublication(ctx, s, sg.verifyPub(), prepared)
 }
 
-// PrepareSystemRollback takes the actor and the rootfs and regional floor
-// overrides from o; the rollback keeps the old pointer's spread.
+// PrepareSystemRollback takes the actor and the rootfs, regional and fleet
+// forward floor overrides from o; the rollback keeps the old pointer's spread.
 func PrepareSystemRollback(ctx context.Context, s Store, sg Signer, component, channel string, o SystemPromoteOptions, id string, expectedETag ...string) (SystemPublication, error) {
 	key := SystemPointerKey(component, channel)
 	body, etag, err := s.Get(ctx, key)
@@ -375,9 +390,10 @@ func PrepareSystemRollback(ctx context.Context, s Store, sg Signer, component, c
 	next := &SystemPointer{ActivationID: id,
 		Component: component, Channel: channel,
 		Current: old.History[0], History: old.History[1:], Spread: old.Spread,
-		Audit:                   prependCapped(Promotion{Version: old.History[0].Version, From: old.Current.Version, To: channel, Actor: o.Actor, At: time.Now().UTC()}, old.Audit, auditMax),
-		AllowBelowRootfsFloor:   o.AllowBelowRootfsFloor,
-		AllowBelowRegionalFloor: o.AllowBelowRegionalFloor,
+		Audit:                       prependCapped(Promotion{Version: old.History[0].Version, From: old.Current.Version, To: channel, Actor: o.Actor, At: time.Now().UTC()}, old.Audit, auditMax),
+		AllowBelowRootfsFloor:       o.AllowBelowRootfsFloor,
+		AllowBelowRegionalFloor:     o.AllowBelowRegionalFloor,
+		AllowBelowFleetForwardFloor: o.AllowBelowFleetForwardFloor,
 	}
 	wrapper, err := signSystemPointer(sg, next)
 	if err != nil {

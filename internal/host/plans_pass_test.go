@@ -233,3 +233,28 @@ func TestPlansPassesDoNotRestoreDisabledLimits(t *testing.T) {
 		t.Fatal("a stalled pass restored limits after plans were disabled")
 	}
 }
+
+// Fleet public routes (spec §4.8): a forward row's account is throttled at
+// the hub like an instance's. The account is "bah" (domains.Sqid(7)), a real
+// non-ops sqid; a route of another kind stays unthrottled.
+func TestPlanThrottleForAdmitsForwardRows(t *testing.T) {
+	t.Cleanup(func() { planLimits.Store(nil) })
+	planLimits.Store(&planLimitsSnapshot{byAccount: map[string]plans.Limits{}, throttle: map[string]plans.Throttle{
+		"bah": {Bandwidth: true, Awake: true, Until: time.Now().Add(time.Hour)},
+	}})
+	fwd := registry.Route{Host: "shop.example.com", Kind: registry.KindForward, Slug: "shop", App: "shop",
+		Account: "bah", Region: registry.PlacementTarget("home")}
+	if th, ok := planThrottleFor(fwd); !ok || !th.Awake {
+		t.Fatalf("forward row of a throttled account: %+v, %v, want its awake throttle", th, ok)
+	}
+	inst := fwd
+	inst.Kind = "instance"
+	if _, ok := planThrottleFor(inst); !ok {
+		t.Fatal("control: the same account's instance row is not throttled")
+	}
+	other := fwd
+	other.Kind = "worker"
+	if _, ok := planThrottleFor(other); ok {
+		t.Fatal("a worker row is throttled; only instance and forward rows are")
+	}
+}

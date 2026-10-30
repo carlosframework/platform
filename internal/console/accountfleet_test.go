@@ -12,14 +12,17 @@ package console
 // apps run on the shared one.
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
 	"net/http"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/status"
 )
@@ -174,17 +177,44 @@ func TestAccountFleetSharedCardFromFleetJSON(t *testing.T) {
 // fleet, false once every one of them is placed on a fleet of its own. An
 // account told "your apps run here" when they do not is the failure this
 // test exists to prevent.
+//
+// apps place stamps the record and no row (fleet public routes spec §4.7);
+// the console box's instance pass converges the row, as the hub's would.
+// From the platform onto a fleet takes it two passes (spec §4.6, preflight
+// 1.13): the first leaves the instance row at the host to the forward phase
+// (held, logged once) and retires it as its record left the pass's scope;
+// the second mints the forward row the card counts as placed.
 func TestAccountFleetActiveFlipsWithPlacement(t *testing.T) {
 	fx, token := fleetFixture(t, "code-acctfleet-active")
+	ctx := context.Background()
+	if err := provision.CreateRecord(ctx, fx.rel, provision.Record{Schema: 1, Host: "kass.example.dev",
+		Slug: "kass", App: "kass", Account: fx.sqid, Channel: "stable", CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
 	reg := openTestReg(t, fx)
+	t.Cleanup(func() { reg.Close() })
 	if err := reg.Upsert(registry.Route{
-		Host: "kass.example.dev", Kind: "instance", App: "kass", Account: fx.sqid,
+		Host: "kass.example.dev", Slug: "kass", Kind: "instance", App: "kass", Account: fx.sqid,
+		Channel: "stable", Status: "ready", Provisioned: true,
 	}); err != nil {
 		t.Fatal(err)
 	}
+	cfg := provision.ReconcileConfig{DataDir: t.TempDir(),
+		FleetOwners: func() (map[string]string, error) { return map[string]string{"acme": fx.sqid}, nil }}
+	pass := func(n string) {
+		t.Helper()
+		if err := provision.Reconcile(ctx, fx.rel, reg, cfg); err != nil {
+			t.Fatalf("%s: %v", n, err)
+		}
+	}
+	// The record's own row, kept by its pass.
+	pass("pass before the place")
+	if rt, err := reg.Get("kass.example.dev"); err != nil || rt == nil || rt.Kind != "instance" || !rt.Provisioned {
+		t.Fatalf("before the place: row = %+v %v, want the record's instance row", rt, err)
+	}
 
 	acct := fixtureAccount(fx)
-	card, _, _, _ := fx.srv.assembleAccountFleet(context.Background(), acct)
+	card, _, _, _ := fx.srv.assembleAccountFleet(ctx, acct)
 	if !card.Active || card.PlatformApps != 1 {
 		t.Fatalf("unplaced route: Active=%v PlatformApps=%d, want true/1", card.Active, card.PlatformApps)
 	}
@@ -197,7 +227,24 @@ func TestAccountFleetActiveFlipsWithPlacement(t *testing.T) {
 		t.Fatalf("place = %d %v, want 200", st, body)
 	}
 
-	card, own, _, _ := fx.srv.assembleAccountFleet(context.Background(), acct)
+	var logs bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(prev) })
+	pass("pass 1")
+	log.SetOutput(prev)
+	if rt, err := reg.Get("kass.example.dev"); err != nil || rt != nil {
+		t.Fatalf("after pass 1: row = %+v %v, want none (instance row retired, forward row not yet minted)", rt, err)
+	}
+	if n := strings.Count(logs.String(), "provision: forward kass.example.dev: not minted: another row holds the host"); n != 1 {
+		t.Errorf("pass 1: held host logged %d times, want once", n)
+	}
+	pass("pass 2")
+	if rt, err := reg.Get("kass.example.dev"); err != nil || rt == nil || !rt.IsForward() || rt.Region != "fleet/acme" {
+		t.Fatalf("after pass 2: row = %+v %v, want the forward row on fleet/acme", rt, err)
+	}
+
+	card, own, _, _ := fx.srv.assembleAccountFleet(ctx, acct)
 	if card.Active || card.PlatformApps != 0 {
 		t.Fatalf("every route placed: Active=%v PlatformApps=%d, want false/0", card.Active, card.PlatformApps)
 	}

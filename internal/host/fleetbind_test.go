@@ -3,6 +3,8 @@ package host
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"log"
@@ -10,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -248,13 +251,48 @@ func TestWriteFleetBindingSkipsWhenStoredIsLogicallyNewer(t *testing.T) {
 
 // --- ReconcileFleetBindings ---------------------------------------------------
 
+// fleetBoxToken is the bearer token seedFleetRoute registers for a box, so a
+// door fixture can dial as that box.
+func fleetBoxToken(fleet, label string) string { return fleet + "-" + label + "-token" }
+
+// seedFleetRoute is the one fixture builder for binding tests in this package
+// (fleet public routes, Task 1; Astra plan R3 P1-1). A binding applies only
+// to a row placed on the binding's own fleet whose label is an active box of
+// that fleet (SetFleetBoxIf), so the builder seeds all three: the fleet,
+// owned by account; each label as an active box with fleetBoxToken's token;
+// and, when host is not "", an instance row placed fleet/<fleet>. A label
+// already active is kept, so one fleet can be seeded for several rows.
+//
+// It does not stamp the row: the pass under test is the stamp. Every test
+// that uses it asserts the pass's first SetFleetBoxIf changed the row (or,
+// where the row is stamped directly, that the write answered true) before
+// any refusal or preservation assertion, so a refusal can never pass
+// against a fixture in which nothing could bind.
+func seedFleetRoute(t *testing.T, reg *registry.Registry, host, fleet, account string, labels ...string) {
+	t.Helper()
+	if err := reg.UpsertFleet(registry.Fleet{Name: fleet, Account: account, Bucket: fleet + "-data"}); err != nil {
+		t.Fatalf("UpsertFleet(%s): %v", fleet, err)
+	}
+	for _, label := range labels {
+		sum := sha256.Sum256([]byte(fleetBoxToken(fleet, label)))
+		err := reg.AddFleetBox(registry.FleetBox{Fleet: fleet, Label: label, TokenHash: hex.EncodeToString(sum[:]), Status: "active"})
+		if err != nil && !errors.Is(err, registry.ErrFleetBoxActive) {
+			t.Fatalf("AddFleetBox(%s/%s): %v", fleet, label, err)
+		}
+	}
+	if host == "" {
+		return
+	}
+	if err := reg.Upsert(registry.Route{Host: host, Kind: "instance", Region: registry.PlacementTarget(fleet)}); err != nil {
+		t.Fatalf("upsert %s: %v", host, err)
+	}
+}
+
 func TestReconcileFleetBindingsStampsMatchingRoute(t *testing.T) {
 	ctx := context.Background()
 	s := release.NewDirStore(t.TempDir())
 	reg := testRegistry(t)
-	if err := reg.Upsert(registry.Route{Host: "one.example.com", Kind: "instance", Region: "fleet/pi"}); err != nil {
-		t.Fatalf("upsert: %v", err)
-	}
+	seedFleetRoute(t, reg, "one.example.com", "pi", domains.Sqid(7), "amber-gliding")
 	if err := WriteFleetBinding(ctx, s, FleetBinding{
 		Host: "one.example.com", Fleet: "pi", Box: "amber-gliding", BoundAt: 1000,
 	}, true); err != nil {
@@ -276,7 +314,7 @@ func TestReconcileFleetBindingsStampsMatchingRoute(t *testing.T) {
 
 // A route with no published binding at all — a non-fleet route, or a fleet
 // route this platform box hasn't heard from yet — must be left completely
-// alone: ReconcileFleetBindings only ever calls SetFleetBox for a host it
+// alone: ReconcileFleetBindings only ever calls SetFleetBoxIf for a host it
 // found a MATCHING binding for.
 func TestReconcileFleetBindingsLeavesNonFleetRoutesAlone(t *testing.T) {
 	ctx := context.Background()
@@ -341,9 +379,7 @@ func TestReconcileFleetBindingsAppliesMatchingFleetPlacement(t *testing.T) {
 	ctx := context.Background()
 	s := release.NewDirStore(t.TempDir())
 	reg := testRegistry(t)
-	if err := reg.Upsert(registry.Route{Host: "shared.example.com", Kind: "instance", Region: "fleet/pi"}); err != nil {
-		t.Fatalf("upsert: %v", err)
-	}
+	seedFleetRoute(t, reg, "shared.example.com", "pi", domains.Sqid(7), "pi-box")
 	if err := WriteFleetBinding(ctx, s, FleetBinding{
 		Host: "shared.example.com", Fleet: "pi", Box: "pi-box", BoundAt: 1000,
 	}, true); err != nil {
@@ -370,12 +406,8 @@ func TestReconcileFleetBindingsSkipsCorruptJSON(t *testing.T) {
 	ctx := context.Background()
 	s := release.NewDirStore(t.TempDir())
 	reg := testRegistry(t)
-	if err := reg.Upsert(registry.Route{Host: "good.example.com", Kind: "instance", Region: "fleet/pi"}); err != nil {
-		t.Fatalf("upsert good: %v", err)
-	}
-	if err := reg.Upsert(registry.Route{Host: "bad.example.com", Kind: "instance", Region: "fleet/pi"}); err != nil {
-		t.Fatalf("upsert bad: %v", err)
-	}
+	seedFleetRoute(t, reg, "good.example.com", "pi", domains.Sqid(7), "amber-gliding")
+	seedFleetRoute(t, reg, "bad.example.com", "pi", domains.Sqid(7), "amber-gliding")
 	if _, err := s.Put(ctx, "fleets/pi/bindings/bad.example.com.json", []byte("{ not json"), ""); err != nil {
 		t.Fatalf("seed corrupt object: %v", err)
 	}
@@ -405,16 +437,14 @@ func TestReconcileFleetBindingsSkipsCorruptJSON(t *testing.T) {
 	}
 }
 
-// Already-stamped, matching FleetBox must not trigger a needless SetFleetBox
-// call — proven indirectly by asserting the value survives a second
-// reconcile pass unchanged.
+// Already-stamped, matching FleetBox must not trigger a needless SetFleetBoxIf
+// call — proven indirectly by asserting the value the first pass stamped
+// survives a second reconcile pass unchanged.
 func TestReconcileFleetBindingsIdempotent(t *testing.T) {
 	ctx := context.Background()
 	s := release.NewDirStore(t.TempDir())
 	reg := testRegistry(t)
-	if err := reg.Upsert(registry.Route{Host: "one.example.com", Kind: "instance", Region: "fleet/pi"}); err != nil {
-		t.Fatalf("upsert: %v", err)
-	}
+	seedFleetRoute(t, reg, "one.example.com", "pi", domains.Sqid(7), "amber-gliding")
 	if err := WriteFleetBinding(ctx, s, FleetBinding{
 		Host: "one.example.com", Fleet: "pi", Box: "amber-gliding", BoundAt: 1000,
 	}, true); err != nil {
@@ -424,13 +454,13 @@ func TestReconcileFleetBindingsIdempotent(t *testing.T) {
 		if err := ReconcileFleetBindings(ctx, s, reg); err != nil {
 			t.Fatalf("ReconcileFleetBindings pass %d: %v", i, err)
 		}
-	}
-	rt, err := reg.Get("one.example.com")
-	if err != nil {
-		t.Fatalf("Get: %v", err)
-	}
-	if rt.FleetBox != "amber-gliding" {
-		t.Fatalf("FleetBox = %q, want amber-gliding", rt.FleetBox)
+		rt, err := reg.Get("one.example.com")
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if rt.FleetBox != "amber-gliding" {
+			t.Fatalf("after pass %d: FleetBox = %q, want amber-gliding", i, rt.FleetBox)
+		}
 	}
 }
 
@@ -595,7 +625,7 @@ func TestFleetBindingHookTakesOverFromAnotherBox(t *testing.T) {
 // TestSidecarBindingIsNeverPublished: a fleet binding says "this box serves
 // this host". Nothing routes to a sidecar, so publishing one would be a lie
 // the platform-side reconciler then acts on — ReconcileFleetBindings stamps
-// SetFleetBox from it, and a fleet-placed route is exactly what the edge's
+// SetFleetBoxIf from it, and a fleet-placed route is exactly what the edge's
 // fleet dispatch arm binds. The filter therefore lives in the publisher's own
 // host selection, not in the reconciler that reads it back.
 func TestSidecarBindingIsNeverPublished(t *testing.T) {
@@ -667,7 +697,7 @@ func TestFleetBindingHookNeverPublishesSidecar(t *testing.T) {
 // binding is an untrusted claim written by another machine that upgrades on
 // its own schedule: through a mixed-version roll, a fleet box still on an
 // older binary keeps publishing sidecar bindings, and this platform box is
-// what acts on them. SetFleetBox is the act that hands a fleet-placed route to
+// what acts on them. SetFleetBoxIf is the act that hands a fleet-placed route to
 // the edge's fleet dispatch arm, so it must refuse on kind independently of
 // whoever wrote the object.
 //
@@ -679,9 +709,7 @@ func TestReconcileFleetBindingsNeverStampsSidecar(t *testing.T) {
 	s := release.NewDirStore(t.TempDir())
 	reg := testRegistry(t)
 	const sidecarHost = "bot.eleven.bdm.sidecar.internal"
-	if err := reg.Upsert(registry.Route{Host: "app.example.com", Kind: "instance", Region: "fleet/pi"}); err != nil {
-		t.Fatalf("upsert instance: %v", err)
-	}
+	seedFleetRoute(t, reg, "app.example.com", "pi", domains.Sqid(7), "box1")
 	if err := reg.Upsert(registry.Route{Host: sidecarHost, Kind: "sidecar", Region: "fleet/pi"}); err != nil {
 		t.Fatalf("upsert sidecar: %v", err)
 	}

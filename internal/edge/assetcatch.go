@@ -263,8 +263,11 @@ func (e *Edge) localAssetCatch(r *http.Request, host string, up upstream) (HostA
 	}
 	// The policy refuses these routes outright; the route snapshot is
 	// checked too, so a policy that lags a gate or an import never serves a
-	// stored body past it.
-	if up.route.Kind == "status" || up.route.Gate != "" || up.route.ImportGate != "" {
+	// stored body past it. A forward row is refused too (fleet public routes
+	// spec §4.8): its gate is on the fleet edge, out of this box's sight, so
+	// nothing here may answer for it from storage. The hop fill
+	// (serveAssetFillForHop) goes through this check as well.
+	if up.route.Kind == "status" || up.route.Gate != "" || up.route.ImportGate != "" || up.route.IsForward() {
 		return HostAssets{}, false
 	}
 	a, ok := st.local.For(host)

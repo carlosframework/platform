@@ -3,6 +3,7 @@ package release
 import (
 	"context"
 	"crypto/ed25519"
+	"log"
 	"os"
 	"time"
 
@@ -38,6 +39,20 @@ func (r *RootUpdateInputs) routes(ctx context.Context, rows []registry.Route) ([
 	r.selected = map[string]RootUpdateInput{}
 	out := make([]registry.Route, 0, len(rows))
 	for _, hint := range rows {
+		// A forward row (fleet public routes spec §4.15) is the hub's name
+		// for an app a fleet box runs: nothing of it is installed here, so
+		// it is never resolved, and its absence from the result keeps it
+		// out of every later step of the pass. Leaving it out is what
+		// deleting the row would do, which the agent that writes this list
+		// can already do. A forward row that is not inert is not refused:
+		// that would stop every resident's updates over one row no
+		// adoption predicate admits. It is logged and left out the same.
+		if hint.IsForward() {
+			if !hint.InertForward() {
+				log.Printf("adopt: %s is a forward row that is not inert; root leaves it out of the pass", hint.Host)
+			}
+			continue
+		}
 		in, err := r.Resolve(ctx, hint.Host)
 		if err != nil {
 			return nil, err

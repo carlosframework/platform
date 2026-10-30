@@ -397,13 +397,15 @@ func TestAppPlacementFallsBackToRouteWhenStoreEmpty(t *testing.T) {
 	}
 }
 
-// TestPlaceStampsRoutesAndInstances is the tripwire test the brief calls out
-// by name: placing an app stamps BOTH its routes' Region (walked from the
-// registry, SetPlacement per host) AND its already-provisioned instance
-// records' Region (provision.SetRecordRegion) — the second half is what
-// makes placement real for instances that already exist, not only future
-// ones. Clearing (target "") repoints both back to "".
-func TestPlaceStampsRoutesAndInstances(t *testing.T) {
+// TestPlaceStampsInstancesNotRoutes is the tripwire test: placing an app
+// stamps its already-provisioned instance records' Region
+// (provision.SetRecordRegion), which is what makes placement real for
+// instances that already exist, not only future ones. It stamps no registry
+// row (fleet public routes spec §4.7, ruling Q5): the passes converge the
+// rows from the records. The app's routes keep their Region, another app's
+// route is untouched, and clearing (target "") repoints the record back to
+// "" and leaves the routes as they were.
+func TestPlaceStampsInstancesNotRoutes(t *testing.T) {
 	fx, token := fleetFixture(t, "code-place-tripwire")
 	now := time.Now()
 	if _, err := fx.st.CreateAppIn(OpsAccountID, "titogo", "paul@keymail.dev", now); err != nil {
@@ -448,8 +450,8 @@ func TestPlaceStampsRoutesAndInstances(t *testing.T) {
 		if err != nil || rt == nil {
 			t.Fatalf("route %s: %v", host, err)
 		}
-		if rt.Region != "fleet/pi" {
-			t.Errorf("route %s Region = %q, want fleet/pi", host, rt.Region)
+		if rt.Region != "" {
+			t.Errorf("route %s Region = %q, want \"\": apps place stamps no row", host, rt.Region)
 		}
 	}
 	other, err := reg.Get("other.go.tito.io")
@@ -465,14 +467,14 @@ func TestPlaceStampsRoutesAndInstances(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got.Region != "fleet/pi" {
-		t.Fatalf("instance record Region = %q, want fleet/pi — the tripwire: routes-only stamping is not enough", got.Region)
+		t.Fatalf("instance record Region = %q, want fleet/pi: the tripwire", got.Region)
 	}
 	// Nothing else about the record moved.
 	if got.Channel != "stable" || got.Slug != "acme" {
 		t.Fatalf("place touched more than Region: %+v", got)
 	}
 
-	// Clearing repoints both back to "".
+	// Clearing repoints the record back to "", and the route stays as it was.
 	if status, body := postJSON(t, placeURL(fx, "titogo"), map[string]string{"target": ""}, token); status != http.StatusOK {
 		t.Fatalf("clear place = %d %v, want 200", status, body)
 	}
@@ -1199,7 +1201,7 @@ func placeFixture(t *testing.T, code string) (*consoleFixture, string) {
 	}
 	// Region "" throughout: the app starts genuinely unplaced, so "nothing
 	// moved" and "moved back to the shared fleet" are the same assertion —
-	// assertPlacement can check one value across all three stores. (The API
+	// assertPlacement can check one value across both stores. (The API
 	// door's own tripwire test covers stamping OVER a pre-existing region.)
 	rec := provision.Record{Schema: 1, Host: "acme.go.tito.io", Slug: "acme", App: "titogo",
 		Account: fx.sqid, Channel: "stable", CreatedAt: now.UTC()}
@@ -1213,24 +1215,15 @@ func placeFixture(t *testing.T, code string) (*consoleFixture, string) {
 	return fx, token
 }
 
-// assertPlacement is the whole tripwire in one call: the store of record, the
-// app's routes, and its already-provisioned instance record all agree on
-// where the app runs. Anything less is the routes-only half-move the API
-// door's own tests (TestPlaceStampsRoutesAndInstances) exist to refuse.
+// assertPlacement is the whole tripwire in one call: the store of record and
+// the app's already-provisioned instance record agree on where the app runs.
+// The routes are not placeAppTarget's to stamp (fleet public routes spec
+// §4.7): the passes converge them from the records, and
+// TestPlaceStampsInstancesNotRoutes pins that the place leaves them alone.
 func assertPlacement(t *testing.T, fx *consoleFixture, want string) {
 	t.Helper()
 	if got, err := fx.st.AppPlacement(OpsAccountID, "titogo"); err != nil || got != want {
 		t.Fatalf("store placement = %q %v, want %q", got, err, want)
-	}
-	reg := openTestReg(t, fx)
-	for _, host := range []string{"acme.go.tito.io", "beta.go.tito.io"} {
-		rt, err := reg.Get(host)
-		if err != nil || rt == nil {
-			t.Fatalf("route %s: %v", host, err)
-		}
-		if rt.Region != want {
-			t.Fatalf("route %s Region = %q, want %q", host, rt.Region, want)
-		}
 	}
 	got, err := provision.GetRecord(context.Background(), fx.rel, fx.sqid, "titogo", "acme.go.tito.io")
 	if err != nil {
@@ -1242,7 +1235,7 @@ func assertPlacement(t *testing.T, fx *consoleFixture, want string) {
 }
 
 // TestAppPlacePageMovesAndClears: the owner's Placement form in the app's
-// Settings stamps routes AND records (placeAppTarget's whole job) and comes
+// Settings stamps the records (placeAppTarget's whole job) and comes
 // back to the Placement section with a flash saying what happened — then
 // clears the same way, which is a MOVE BACK to the shared fleet, not a no-op.
 func TestAppPlacePageMovesAndClears(t *testing.T) {
@@ -1475,8 +1468,23 @@ func TestFleetPagePlaceFormPlacesApp(t *testing.T) {
 	if !strings.Contains(body, "placed on fleet/pi") {
 		t.Fatalf("no placed flash on the fleet page:\n%s", body)
 	}
-	// The app is now among the placed apps, so it is no longer offered as
-	// something to place HERE.
+	// The placed-apps list reads the rows, which the place no longer writes
+	// (fleet public routes spec §4.7): the hub's passes retire the app's
+	// instance row and mint its forward row (TestAccountFleetActiveFlipsWithPlacement
+	// runs them). Once that row is here, the app is among the placed apps
+	// and no longer offered as something to place HERE.
+	reg := openTestReg(t, fx)
+	defer reg.Close()
+	for _, host := range []string{"acme.go.tito.io", "beta.go.tito.io"} {
+		if err := reg.Delete(host); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := reg.PutForward(registry.Route{Host: "acme.go.tito.io", Kind: registry.KindForward, Slug: "acme",
+		App: "titogo", Account: fx.sqid, Region: "fleet/pi", Channel: "stable"}); err != nil {
+		t.Fatal(err)
+	}
+	_, _, body = get(t, c, fx.u("/fleets/pi"))
 	if strings.Contains(body, `<option value="titogo">titogo</option>`) {
 		t.Fatalf("an app already placed on this fleet is still offered as placeable:\n%s", body)
 	}

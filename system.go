@@ -297,6 +297,7 @@ func runSystemUpdate(args []string) {
 	yes := fs.Bool("yes", false, "do not ask")
 	allowBelowRootfsFloor := fs.Bool(release.RootfsFloorOverrideFlag, false, release.RootfsFloorOverrideUsage)
 	allowBelowRegionalFloor := fs.Bool(release.RegionalFloorOverrideFlag, false, release.RegionalFloorOverrideUsage)
+	allowBelowFleetForwardFloor := fs.Bool(release.FleetForwardFloorOverrideFlag, false, release.FleetForwardFloorOverrideUsage)
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if *file != "" && *version == "" {
@@ -353,6 +354,9 @@ func runSystemUpdate(args []string) {
 	}
 	if *allowBelowRegionalFloor {
 		in["allow_below_regional_floor"] = true
+	}
+	if *allowBelowFleetForwardFloor {
+		in["allow_below_fleet_forward_floor"] = true
 	}
 	if *version != "" {
 		in["version"] = *version
@@ -582,6 +586,7 @@ func runSystemRollback(args []string) {
 	yes := fs.Bool("yes", false, "do not ask")
 	allowBelowRootfsFloor := fs.Bool(release.RootfsFloorOverrideFlag, false, release.RootfsFloorOverrideUsage)
 	allowBelowRegionalFloor := fs.Bool(release.RegionalFloorOverrideFlag, false, release.RegionalFloorOverrideUsage)
+	allowBelowFleetForwardFloor := fs.Bool(release.FleetForwardFloorOverrideFlag, false, release.FleetForwardFloorOverrideUsage)
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if *channel == "" {
@@ -602,6 +607,9 @@ func runSystemRollback(args []string) {
 	}
 	if *allowBelowRegionalFloor {
 		in["allow_below_regional_floor"] = true
+	}
+	if *allowBelowFleetForwardFloor {
+		in["allow_below_fleet_forward_floor"] = true
 	}
 	st, body, err := sess.postJSON(context.Background(), "/api/cli/system/rollback", in)
 	if err != nil {

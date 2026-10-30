@@ -2,6 +2,7 @@ package release
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"os"
@@ -308,6 +309,77 @@ func TestSystemPointerCarriesTheRegionalFloorOverrideForOneWrite(t *testing.T) {
 		t.Fatalf("the rollback with the override = %+v, %v", p, err)
 	}
 	if got, _, err := GetSystemPointer(ctx, s, pub, SystemComponentRouter, "stable"); err != nil || !got.AllowBelowRegionalFloor {
+		t.Fatalf("the signed rollback lost the override: %+v, %v", got, err)
+	}
+}
+
+// The fleet forward floor override (fleet public routes spec §9) rides one
+// pointer write as the other two do: both Prepare functions sign it from the
+// options, it verifies, and the next write without it drops it. A pointer
+// written without it carries no key for it at all (omitempty), so it is
+// byte-identical to one written before the field existed, and verifies.
+func TestPrepareCarriesTheFleetFloorOverride(t *testing.T) {
+	priv, pub := testKeys(t)
+	s := NewDirStore(t.TempDir())
+	ctx := context.Background()
+	sg := RootSigner(priv)
+	key := SystemPointerKey(SystemComponentRouter, "stable")
+	payloadOf := func() string {
+		t.Helper()
+		raw, _, err := s.Get(ctx, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sw signedWrapper
+		if err := json.Unmarshal(raw, &sw); err != nil {
+			t.Fatal(err)
+		}
+		payload, err := base64.StdEncoding.DecodeString(sw.Payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(payload)
+	}
+	publish := func(p SystemPublication, err error) *SystemPointer {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := PublishSystemPublication(ctx, s, pub, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	for _, v := range []string{"v0.31.0", "v0.32.0"} {
+		publish(PrepareSystemPromotion(ctx, s, sg, SystemComponentRouter, "stable", testSystemRelease(v), SystemPromoteOptions{}, ""))
+		if strings.Contains(payloadOf(), "allow_below_fleet_forward_floor") {
+			t.Fatalf("a pointer written without the override names it: %s", payloadOf())
+		}
+		if got, _, err := GetSystemPointer(ctx, s, pub, SystemComponentRouter, "stable"); err != nil || got.AllowBelowFleetForwardFloor {
+			t.Fatalf("a pointer without the override = %+v, %v", got, err)
+		}
+	}
+
+	publish(PrepareSystemPromotion(ctx, s, sg, SystemComponentRouter, "stable", testSystemRelease("v0.31.5"), SystemPromoteOptions{AllowBelowFleetForwardFloor: true}, "id-1"))
+	got, _, err := GetSystemPointer(ctx, s, pub, SystemComponentRouter, "stable")
+	if err != nil || !got.AllowBelowFleetForwardFloor || got.AllowBelowRegionalFloor || got.AllowBelowRootfsFloor {
+		t.Fatalf("the promotion's verified pointer = %+v, %v; want the fleet override alone", got, err)
+	}
+	var signed map[string]any
+	if err := json.Unmarshal([]byte(payloadOf()), &signed); err != nil || signed["allow_below_fleet_forward_floor"] != true {
+		t.Fatalf("the signed payload lacks the override: %s", payloadOf())
+	}
+
+	publish(PrepareSystemRollback(ctx, s, sg, SystemComponentRouter, "stable", SystemPromoteOptions{Actor: "paul"}, "id-2"))
+	if got, _, err := GetSystemPointer(ctx, s, pub, SystemComponentRouter, "stable"); err != nil || got.AllowBelowFleetForwardFloor || got.Current.Version != "v0.32.0" {
+		t.Fatalf("a rollback without the override = %+v, %v", got, err)
+	}
+	p := publish(PrepareSystemRollback(ctx, s, sg, SystemComponentRouter, "stable", SystemPromoteOptions{Actor: "paul", AllowBelowFleetForwardFloor: true}, "id-3"))
+	if p.Current.Version != "v0.31.0" || !p.AllowBelowFleetForwardFloor {
+		t.Fatalf("the rollback with the override = %+v", p)
+	}
+	if got, _, err := GetSystemPointer(ctx, s, pub, SystemComponentRouter, "stable"); err != nil || !got.AllowBelowFleetForwardFloor {
 		t.Fatalf("the signed rollback lost the override: %+v, %v", got, err)
 	}
 }

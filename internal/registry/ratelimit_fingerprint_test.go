@@ -7,6 +7,10 @@ import "testing"
 // The digests are hard-coded from the encoding before the column was added,
 // for a fixed fixture; they must never be re-pinned to follow a change to the
 // rate_limit term.
+// Fingerprint's golden was re-pinned once, when every row's identity (host,
+// kind, account, app) joined its encoding (fleet public routes review R1,
+// finding 1); rate_limit still adds nothing while unset. SnapshotFingerprint's is
+// as produced.
 func TestFingerprintsUnchangedWithoutRateLimit(t *testing.T) {
 	reg := openTestRegistry(t)
 	for _, rt := range []Route{
@@ -27,7 +31,7 @@ func TestFingerprintsUnchangedWithoutRateLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const wantFP, wantSnap = "3:d5ce261390a371e30d5096af5f99d0f8db77ac9ea6b8a7a8ff779585b9a20051", "3:b0eafec28c73c277183b73cd69ec5fe9d443781ebde4ce3c795ce51ec5ddc79d"
+	const wantFP, wantSnap = "3:eb320047f70557ed38dca3e3d8737eedd9dde9eaeab6d06b3087c35a254a7d5b", "3:b0eafec28c73c277183b73cd69ec5fe9d443781ebde4ce3c795ce51ec5ddc79d"
 	if fp != wantFP {
 		t.Errorf("Fingerprint = %s, want %s", fp, wantFP)
 	}

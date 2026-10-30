@@ -680,14 +680,24 @@ func configRefusalReason(r apiInstanceRecord) string {
 	return ""
 }
 
+// routeHeldMaxBytes bounds the held-host sentence the CLI will print: FPR-C08
+// with the longest fleet name fits several times over.
+const routeHeldMaxBytes = 512
+
 // plainReasonWord is what a config refusal's reason word may look like.
 var plainReasonWord = regexp.MustCompile(`^[a-z0-9_]{1,40}$`)
 
 // reasonCell is the REASON column: a config refusal first (it is why the
-// instance is not running), then a rollout reason (a failure hold outranks a
-// preference), else the settings reason.
+// instance is not running), then a held host (another route on the hub holds
+// the instance's name, so requests do not reach its fleet; the console's
+// FPR-C08 sentence, printed only when cleanConsoleText finds it fit for a
+// terminal), then a rollout reason (a failure hold outranks a preference),
+// else the settings reason.
 func reasonCell(r apiInstanceRecord) string {
 	if s := configRefusalReason(r); s != "" {
+		return s
+	}
+	if s := cleanConsoleText(r.RouteHeld, routeHeldMaxBytes); s != "" {
 		return s
 	}
 	if s := rolloutReason(r.Rollout); s != "" {

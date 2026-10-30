@@ -36,31 +36,36 @@ type rootfsFloorError struct{ msg string }
 func (e rootfsFloorError) Error() string { return e.msg }
 func (e rootfsFloorError) Unwrap() error { return errRootfsFloorPromotion }
 
-// systemFloorGate refuses moving component/channel to target where either
+// systemFloorGate refuses moving component/channel to target where any
 // floor refuses it: the rootfs floor (rootfsFloorJudge, allowRootfs its
-// override) and the regional floor (regionalFloorJudge, allowRegional),
-// both judged on the ONE pointer read, so the ETag it returns covers
-// exactly the state both decided on. A channel with no pointer yet has
-// nothing to protect. A pointer that cannot be read refuses: the promotion
-// cannot tell what it would replace.
+// override), the regional floor (regionalFloorJudge, allowRegional) and
+// the fleet forward floor (fleetForwardFloorJudge, allowFleet), all judged
+// on the ONE pointer read, so the ETag it returns covers exactly the state
+// they decided on. A channel with no pointer yet has nothing for the
+// rootfs and regional floors to protect; the fleet forward floor judges
+// its first publication all the same (fleetfloor.go). A pointer that
+// cannot be read refuses: the promotion cannot tell what it would replace.
 //
 // It returns the ETag of the pointer snapshot it judged ("" for none). A
 // caller that goes on to publish passes it as the preparation's expected
 // ETag, so the decision covers exactly the state the publication replaces:
 // a channel that moved in between (say to the floor) fails the CAS, never
 // takes a release nobody checked against it (whole-branch review P1-3).
-func (s *Server) systemFloorGate(ctx context.Context, component, channel, target string, allowRootfs, allowRegional bool) (string, error) {
-	_, etag, err := s.systemFloorSnapshot(ctx, component, channel, target, allowRootfs, allowRegional)
+func (s *Server) systemFloorGate(ctx context.Context, component, channel, target string, allowRootfs, allowRegional, allowFleet bool) (string, error) {
+	_, etag, err := s.systemFloorSnapshot(ctx, component, channel, target, allowRootfs, allowRegional, allowFleet)
 	return etag, err
 }
 
 // systemFloorSnapshot is systemFloorGate returning the judged pointer too
-// (nil for none): promoteHostUpdate judges the regional floor on it again
-// under regionalMu just before it publishes (regionalFloorPublish).
-func (s *Server) systemFloorSnapshot(ctx context.Context, component, channel, target string, allowRootfs, allowRegional bool) (*release.SystemPointer, string, error) {
+// (nil for none): promoteHostUpdate judges the fleet forward and regional
+// floors on it again under fleetFloorMu and regionalMu just before it
+// publishes (fleetFloorPublish, regionalFloorPublish).
+func (s *Server) systemFloorSnapshot(ctx context.Context, component, channel, target string, allowRootfs, allowRegional, allowFleet bool) (*release.SystemPointer, string, error) {
 	cur, etag, err := release.GetSystemPointer(ctx, s.cfg.Releases, release.RootSigner(s.cfg.Key).RootPublicKey(), component, channel)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, etag, nil
+		// A first publication: the rootfs and regional floors have nothing
+		// to protect, the fleet forward floor still judges it (spec §9).
+		return nil, etag, s.fleetForwardFloorJudge(ctx, channel, nil, target, allowFleet)
 	}
 	if err != nil {
 		return nil, "", err
@@ -68,7 +73,10 @@ func (s *Server) systemFloorSnapshot(ctx context.Context, component, channel, ta
 	if err := rootfsFloorJudge(channel, cur, target, allowRootfs); err != nil {
 		return cur, etag, err
 	}
-	return cur, etag, s.regionalFloorJudge(ctx, channel, cur, target, allowRegional)
+	if err := s.regionalFloorJudge(ctx, channel, cur, target, allowRegional); err != nil {
+		return cur, etag, err
+	}
+	return cur, etag, s.fleetForwardFloorJudge(ctx, channel, cur, target, allowFleet)
 }
 
 // rootfsFloorJudge is the rootfs half of systemFloorGate's decision, on a

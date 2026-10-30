@@ -13,11 +13,18 @@ package registry
 // A plain Delete would remove that row, and the operator grants it
 // carries. Here the check and the delete are one statement, so a row that
 // changed identity is never removed on the strength of the old one.
+//
+// A forward row is the forward phase's to retire (DeleteForward): a listed
+// forward row is refused with ErrForwardRow, and the statement never matches
+// one (fleet public routes spec §4.2).
 func (r *Registry) DeleteIfUnchanged(listed Route) (bool, error) {
+	if listed.IsForward() {
+		return false, ErrForwardRow
+	}
 	if r.remote != nil {
 		return false, errRemoteMethod
 	}
-	res, err := r.sql.Exec(`DELETE FROM routes WHERE host = ? AND kind = ? AND account = ? AND app = ?
+	res, err := r.sql.Exec(`DELETE FROM routes WHERE host = ? AND kind = ? AND kind <> 'forward' AND account = ? AND app = ?
   AND provisioned = ? AND import_gate = ? AND seed_source = ? AND created_at = ?`,
 		listed.Host, listed.Kind, listed.Account, listed.App, b2iDB(listed.Provisioned),
 		listed.ImportGate, listed.SeedSource, listed.CreatedAt)

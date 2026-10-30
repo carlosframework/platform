@@ -223,6 +223,14 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		}
 		keptLive := routes[:0]
 		for _, rt := range routes {
+			// A forward row is retired by the hub's forward phase alone,
+			// under its whole-scan, fresh-store and production rules (fleet
+			// public routes spec §4.3); DeleteIfUnchanged would refuse it
+			// anyway.
+			if rt.IsForward() {
+				keptLive = append(keptLive, rt)
+				continue
+			}
 			if rt.App != "" && trashed[appKey{release.RouteAccount(rt), rt.App}] != nil {
 				if jerr != nil || journaled[rt.Host] {
 					if jerr == nil {

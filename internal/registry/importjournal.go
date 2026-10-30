@@ -244,8 +244,12 @@ func getRouteTx(tx txer, host string) (*Route, error) {
 	return &t, nil
 }
 
-// insertRouteTx inserts t exactly as given (no Upsert defaults).
+// insertRouteTx inserts t exactly as given (no Upsert defaults). It never
+// inserts a forward row (fleet public routes spec §4.2): ErrForwardRow.
 func insertRouteTx(tx txer, t Route) error {
+	if t.IsForward() {
+		return ErrForwardRow
+	}
 	_, err := tx.Exec(`INSERT INTO routes (`+routeCols+`) VALUES (`+placeholders(routeColCount)+`)`, routeArgs(t)...)
 	return err
 }
@@ -288,7 +292,15 @@ func seedColumnID(col string) string {
 // spec §3.4), not held by an operation, not itself gated, and unchanged by
 // its JSON round trip. j.EnvBefore is stored as given: one of the EnvBefore
 // values, or "" when the caller could not say.
+//
+// An import never replaces or becomes a forward row (fleet public routes spec
+// §4.2): next or the original of kind forward is ErrForwardRow before
+// anything, and a forward row at the host is ErrForwardRow before the journal
+// row is written.
 func (r *Registry) SwapForImport(j ImportJournal, next Route) error {
+	if next.IsForward() || j.Original.IsForward() {
+		return ErrForwardRow
+	}
 	if j.Host == "" || j.SeedID == "" || j.RecordKey == "" || j.Original.Host != j.Host || !IsImportRow(normalizeRoute(next), j) {
 		return fmt.Errorf("%w: the swap for %s is not well formed", ErrImportJournal, j.Host)
 	}
@@ -314,6 +326,9 @@ func (r *Registry) SwapForImport(j ImportJournal, next Route) error {
 		} else if cur != nil {
 			return fmt.Errorf("%w: %s already has a journal row for seed %s", ErrImportJournal, j.Host, cur.SeedID)
 		}
+		if err := forwardAt(tx, j.Host); err != nil {
+			return err
+		}
 		stored, err := getRouteTx(tx, j.Host)
 		if err != nil {
 			return err
@@ -321,7 +336,7 @@ func (r *Registry) SwapForImport(j ImportJournal, next Route) error {
 		if stored == nil || !reflect.DeepEqual(*stored, j.Original) {
 			return fmt.Errorf("%w: the route at %s changed since it was checked", ErrImportJournal, j.Host)
 		}
-		if _, err := tx.Exec(`DELETE FROM routes WHERE host = ?`, j.Host); err != nil {
+		if _, err := tx.Exec(`DELETE FROM routes WHERE host = ? AND kind <> 'forward'`, j.Host); err != nil {
 			return err
 		}
 		if err := insertRouteTx(tx, normalizeRoute(next)); err != nil {
@@ -352,11 +367,15 @@ func journalFor(tx txer, host, seedID string, states ...string) (*ImportJournal,
 }
 
 // importRowTx is host's row when it is j's import row, nil when the host
-// has no row, and ErrImportJournal when the row there is anyone else's.
+// has no row, ErrForwardRow when it is a forward row (fleet public routes
+// spec §4.2), and ErrImportJournal when the row there is anyone else's.
 func importRowTx(tx txer, j *ImportJournal) (*Route, error) {
 	cur, err := getRouteTx(tx, j.Host)
 	if err != nil {
 		return nil, err
+	}
+	if cur != nil && cur.IsForward() {
+		return nil, ErrForwardRow
 	}
 	if cur != nil && !IsImportRow(*cur, *j) {
 		return nil, fmt.Errorf("%w: the route at %s is not import %s's", ErrImportJournal, j.Host, j.SeedID)
@@ -388,7 +407,7 @@ func (r *Registry) CloseImportGate(host, seedID string, fenceGen uint64) error {
 				return err
 			}
 		}
-		_, err = tx.Exec(`UPDATE routes SET import_gate = ? WHERE host = ?`, ImportGateClosed, host)
+		_, err = tx.Exec(`UPDATE routes SET import_gate = ? WHERE host = ? AND kind <> 'forward'`, ImportGateClosed, host)
 		return err
 	})
 }
@@ -409,12 +428,17 @@ func (r *Registry) RestoreImportRoute(host, seedID string) error {
 		if err != nil {
 			return err
 		}
+		// The original goes back exactly as stored, and a forward row is
+		// never put back (fleet public routes spec §4.2).
+		if j.Original.IsForward() {
+			return ErrForwardRow
+		}
 		cur, err := importRowTx(tx, j)
 		if err != nil {
 			return err
 		}
 		if cur != nil {
-			if _, err := tx.Exec(`DELETE FROM routes WHERE host = ?`, host); err != nil {
+			if _, err := tx.Exec(`DELETE FROM routes WHERE host = ? AND kind <> 'forward'`, host); err != nil {
 				return err
 			}
 			if err := insertRouteTx(tx, j.Original); err != nil {
@@ -427,13 +451,17 @@ func (r *Registry) RestoreImportRoute(host, seedID string) error {
 }
 
 // CommitImport clears the gate and retires the journal in one transaction
-// (spec §5.4 "Commit").
+// (spec §5.4 "Commit"). A forward row at the host is ErrForwardRow, and the
+// journal stays (fleet public routes spec §4.2).
 func (r *Registry) CommitImport(host, seedID string) error {
 	return r.inTx(func(tx txer) error {
 		if _, err := journalFor(tx, host, seedID, JournalSwapped); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`UPDATE routes SET import_gate = '' WHERE host = ?`, host); err != nil {
+		if err := forwardAt(tx, host); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE routes SET import_gate = '' WHERE host = ? AND kind <> 'forward'`, host); err != nil {
 			return err
 		}
 		_, err := tx.Exec(`DELETE FROM import_journal WHERE host = ?`, host)

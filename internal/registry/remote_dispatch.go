@@ -290,8 +290,12 @@ func (r *Registry) dispatchRemote(ctx context.Context, q remoteRequest, callback
 		err = r.SetEnvironment(q.Host, q.Env)
 	case "SetTunnel":
 		err = r.SetTunnel(q.Host, q.Tunnel)
-	case "SetFleetBox":
-		err = r.SetFleetBox(q.Host, q.Label)
+	case "SetFleetBoxIf":
+		out.Changed, err = r.SetFleetBoxIf(q.Host, q.Fleet, q.Label)
+	case "PutForward":
+		err = r.PutForward(q.TValue)
+	case "DeleteForward":
+		out.Changed, err = r.DeleteForward(q.Host)
 	case "SetPlacement":
 		err = r.SetPlacement(q.Host, q.Target)
 	case "SetEnvironments":

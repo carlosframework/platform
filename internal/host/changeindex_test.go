@@ -754,7 +754,7 @@ func TestBackstopEveryIsJitteredAroundTheBackstop(t *testing.T) {
 // delivered. Nothing under cafe's prefix, nothing for cafe's build state,
 // and nothing box-wide (edges files, domain claims, the app policy
 // backstop's listing of control/app-policy/) is read. The passes share the
-// process's policy cache as boxProvisionConfig hands it, and the scoped
+// process's policy cache as BoxProvisionConfig hands it, and the scoped
 // pass runs after the policy backstop fell due (#328, #329): the listing
 // waits for the next full pass.
 func TestScopedPassTouchesOnlyMovedApp(t *testing.T) {

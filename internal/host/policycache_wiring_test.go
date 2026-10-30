@@ -28,12 +28,14 @@ func TestProvisioningLoopsShareThePolicyCache(t *testing.T) {
 	if built == nil {
 		t.Fatal("armPolicyCache built no cache")
 	}
-	a, b := boxProvisionConfig(nil, nil), boxProvisionConfig(nil, nil)
+	reg := testRegistry(t)
+	noEnv := func(string) string { return "" }
+	a, b := BoxProvisionConfig(reg, noEnv, nil, nil), BoxProvisionConfig(reg, noEnv, nil, nil)
 	if a.Policies != built || b.Policies != built {
 		t.Fatalf("pass configs carry caches %p and %p, want the armed %p in both", a.Policies, b.Policies, built)
 	}
 
-	// Both loops build their pass config through boxProvisionConfig, and
+	// Both loops build their pass config through BoxProvisionConfig, and
 	// RunAgent arms the cache after the change index (syntactic: a loop
 	// that builds its config another way fails here).
 	src, err := os.ReadFile("agent.go")
@@ -42,10 +44,10 @@ func TestProvisioningLoopsShareThePolicyCache(t *testing.T) {
 	}
 	text := string(src)
 	if n := strings.Count(text, "configuredClaimProvision(provisionTickConfig("); n != 1 {
-		t.Fatalf("agent.go builds a pass config outside boxProvisionConfig (%d sites, want 1)", n)
+		t.Fatalf("agent.go builds a pass config outside BoxProvisionConfig (%d sites, want 1)", n)
 	}
-	if n := strings.Count(text, "boxProvisionConfig(judge, configure)"); n != 2 {
-		t.Fatalf("agent.go has %d boxProvisionConfig(judge, configure) calls, want 2 (fastConvergeLoop and instancesLoop)", n)
+	if n := strings.Count(text, "BoxProvisionConfig(reg, os.Getenv, judge, configure)"); n != 2 {
+		t.Fatalf("agent.go has %d BoxProvisionConfig(reg, os.Getenv, judge, configure) calls, want 2 (fastConvergeLoop and instancesLoop)", n)
 	}
 	for _, loop := range []string{"func fastConvergeLoop(", "func instancesLoop("} {
 		i := strings.Index(text, loop)
@@ -56,8 +58,8 @@ func TestProvisioningLoopsShareThePolicyCache(t *testing.T) {
 		if j := strings.Index(body[1:], "\nfunc "); j >= 0 {
 			body = body[:j+1]
 		}
-		if !strings.Contains(body, "boxProvisionConfig(judge, configure)") {
-			t.Fatalf("%s...) does not build its pass config with boxProvisionConfig", loop)
+		if !strings.Contains(body, "BoxProvisionConfig(reg, os.Getenv, judge, configure)") {
+			t.Fatalf("%s...) does not build its pass config with BoxProvisionConfig", loop)
 		}
 	}
 	arm, cache := strings.Index(text, "armChangeIndex(agentCtx"), strings.Index(text, "\t\tarmPolicyCache()")

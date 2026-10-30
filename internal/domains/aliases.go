@@ -302,6 +302,16 @@ type AliasReport struct {
 	// regional claim (#447) derives its regional_domains rows for this
 	// region's placement.
 	Region string
+	// FleetRefused is an INPUT, set by the caller before the pass: the
+	// hosts the edge's fleet arm refuses in a registry listing (fleet public
+	// routes spec §4.4, edge.FleetArmVerdict, the decision Reload serves by;
+	// this package cannot import the edge, so the agent passes it in). The
+	// pass calls it once, on the routes it read. A Wildcard claim whose
+	// primary is refused derives no wildcard_domains row, and a row an
+	// earlier pass wrote for it goes with the pass's ordinary removal: a
+	// refused route must not drive a certificate order anywhere, and this
+	// table is the box's own wildcard manager's source. Nil refuses nothing.
+	FleetRefused func(routes []registry.Route) map[string]string
 }
 
 // relevantDropped returns the hosts of the listed-but-unread claims that the
@@ -395,6 +405,11 @@ func ReconcileAliasesReport(ctx context.Context, s release.Store, reg *registry.
 	byHost := make(map[string]registry.Route, len(routes))
 	for _, rt := range routes {
 		byHost[rt.Host] = rt
+	}
+	// The edge's fleet-arm refusals over this listing (AliasReport.FleetRefused).
+	var fleetRefused map[string]string
+	if rep != nil && rep.FleetRefused != nil {
+		fleetRefused = rep.FleetRefused(routes)
 	}
 	existing, err := reg.ListAliases()
 	if err != nil {
@@ -678,13 +693,20 @@ func ReconcileAliasesReport(ctx context.Context, s release.Store, reg *registry.
 				c.Host, primaryHost, release.RouteAccount(rt), rt.App, c.Account, c.App)
 			continue
 		}
-		if wildCount >= maxWildcardDomains {
-			log.Printf("domains: wildcard %s dropped: per-box cap %d reached", c.Host, maxWildcardDomains)
-			continue
-		}
-		wildCount++
-		desiredWild[c.Host] = registry.WildcardDomain{
-			Host: c.Host, Account: c.Account, App: c.App, CreatedAt: now().Unix(),
+		// A primary the edge refuses (fleet public routes §4.4) derives no
+		// parent: not desired, so an earlier row is removed below like any
+		// other. The catch-all alias is derived as before; the edge folds
+		// nothing onto a refused primary and the edges file publishes none
+		// of it.
+		if _, refused := fleetRefused[rt.Host]; !refused {
+			if wildCount >= maxWildcardDomains {
+				log.Printf("domains: wildcard %s dropped: per-box cap %d reached", c.Host, maxWildcardDomains)
+				continue
+			}
+			wildCount++
+			desiredWild[c.Host] = registry.WildcardDomain{
+				Host: c.Host, Account: c.Account, App: c.App, CreatedAt: now().Unix(),
+			}
 		}
 		if c.Catchall {
 			star := "*." + c.Host

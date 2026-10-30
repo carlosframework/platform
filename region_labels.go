@@ -13,11 +13,15 @@ import (
 // move phrase fit many times over.
 const placeMaxBytes = 128
 
-// cleanPlace is a label the console sent, fit to print: valid UTF-8, at most
-// placeMaxBytes, every rune printable (no control characters, escapes or
+// cleanPlace is a label the console sent, fit to print: cleanConsoleText
+// at placeMaxBytes.
+func cleanPlace(s string) string { return cleanConsoleText(s, placeMaxBytes) }
+
+// cleanConsoleText is text the console sent, fit to print: valid UTF-8, at
+// most max bytes, every rune printable (no control characters, escapes or
 // bidi overrides). Anything else is "", and the caller prints its fallback.
-func cleanPlace(s string) string {
-	if s == "" || len(s) > placeMaxBytes || !utf8.ValidString(s) {
+func cleanConsoleText(s string, max int) string {
+	if s == "" || len(s) > max || !utf8.ValidString(s) {
 		return ""
 	}
 	for _, r := range s {

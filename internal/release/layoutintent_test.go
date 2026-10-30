@@ -255,3 +255,47 @@ func TestRegionalDomainsFloorIsPinned(t *testing.T) {
 		t.Errorf("RegionalFloorOverrideUsage %q does not name v%s", RegionalFloorOverrideUsage, RegionalDomainsFloor)
 	}
 }
+
+// TestFleetForwardFloorIsPinned pins the first release whose hub retires a
+// forward row (fleet public routes spec §9), numbered at the cut, and the
+// override's flag name and help text, which writes the floor in.
+func TestFleetForwardFloorIsPinned(t *testing.T) {
+	if FleetForwardFloor != (SemVer{Major: 0, Minor: 32, Patch: 0}) {
+		t.Fatalf("FleetForwardFloor = %+v, want v0.32.0 (the first release carrying forward rows)", FleetForwardFloor)
+	}
+	if FleetForwardFloor.Compare(RegionalDomainsFloor) <= 0 {
+		t.Fatal("FleetForwardFloor is not above RegionalDomainsFloor")
+	}
+	for v, below := range map[string]bool{"v0.31.0": true, "v0.31.9": true, "v0.32.0": false, "v0.32.1": false, "v1.0.0": false, "dev": false} {
+		if got := BelowFloor(v, FleetForwardFloor); got != below {
+			t.Errorf("BelowFloor(%q, FleetForwardFloor) = %v, want %v", v, got, below)
+		}
+	}
+	if FleetForwardFloorOverrideFlag != "allow-below-fleet-forward-floor" {
+		t.Errorf("FleetForwardFloorOverrideFlag = %q", FleetForwardFloorOverrideFlag)
+	}
+	// FPR-C05 with its %s filled by the floor: the const cannot format.
+	want := strings.ReplaceAll("allow a release below %s while customer fleets exist. a hub on that release keeps serving fleet apps it can no longer retire", "%s", "v"+FleetForwardFloor.String())
+	if FleetForwardFloorOverrideUsage != want {
+		t.Errorf("FleetForwardFloorOverrideUsage = %q\nwant %q", FleetForwardFloorOverrideUsage, want)
+	}
+}
+
+func TestFleetForwardFloorAllows(t *testing.T) {
+	for _, c := range []struct {
+		installed, candidate string
+		want                 bool
+	}{
+		// Below the floor, or unparseable: anything goes.
+		{"v0.31.0", "v0.30.0", true}, {"v0.31.0", "v0.32.1", true}, {"v0.31.0", "junk", true}, {"v0.31.0", "", true},
+		{"dev", "v0.20.0", true}, {"", "v0.20.0", true},
+		// At or above it: only to a parseable release at or above it.
+		{"v0.32.0", "v0.32.0", true}, {"v0.32.0", "v0.32.1", true}, {"v0.33.0", "v0.32.0", true},
+		{"v0.32.0", "v0.31.9", false}, {"v0.32.0", "v0.31.0", false}, {"v1.0.0", "v0.31.0", false},
+		{"v0.32.0", "junk", false}, {"v0.32.0", "", false}, {"v0.32.0", "v0.32", false},
+	} {
+		if got := FleetForwardFloorAllows(c.installed, c.candidate); got != c.want {
+			t.Errorf("FleetForwardFloorAllows(%q, %q) = %v, want %v", c.installed, c.candidate, got, c.want)
+		}
+	}
+}

@@ -140,7 +140,7 @@ type ReconcileConfig struct {
 	// (control/app-policy/, #328, #329; apppolicy_cache.go), which keeps the
 	// policy reads inside spec §3a's budget: no read per pass when nothing
 	// changed. Production builds one per process and hands the same pointer
-	// to every pass (the host's boxProvisionConfig). Nil (tests, tools)
+	// to every pass (the host's BoxProvisionConfig). Nil (tests, tools)
 	// never lists control/app-policy/: the backstop listing belongs to the
 	// agent's one cache, so a pass with none reads each of its apps' policy
 	// with one GET instead, every pass: correct, never cheap.
@@ -195,6 +195,17 @@ type ReconcileConfig struct {
 	// listing proves nothing about a host it did not see). A dry run
 	// leaves it alone. Nil: no index is kept.
 	Lifetimes *LifetimeIndex
+	// FleetOwners makes this pass the hub's (fleet public routes spec §4.3):
+	// it answers, once per pass, each fleet in the hub's fleets table with
+	// its owning account, read from the box's own registry. The pass then
+	// keeps the fleet-placed records its scan skips at the fleet boundary,
+	// reads their apps' trash markers (the marker alone), and runs the
+	// forward phase (forward.go) before it mints: a forward row for each
+	// record of a fleet's owner, never over a row of another kind. An error
+	// stops the forward phase for the pass: nothing minted, nothing
+	// retired. Nil: not a hub, and the forward phase only retires, on a
+	// whole pass, every forward row this box holds.
+	FleetOwners func() (map[string]string, error)
 
 	// beforeHoldWrite is the tests' pause under the host's hold lock, just
 	// before holdExisting's conditional write (TestReconcileHoldWrite...).
@@ -1040,6 +1051,16 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		// removal phase reads both for the scan it judges.
 		known map[string]bool
 		stale map[string]bool
+		// fleet, hosts and unreadHosts are the forward phase's, kept only on
+		// the hub (FleetOwners set): fleet the fleet-placed records the scan
+		// skips only at the fleet boundary, by host; hosts the number of
+		// usable records naming each host, in scope or not; unreadHosts the
+		// hosts (from the key) of listed records whose GET failed. A host
+		// two records name, or one an unreadable record names, is disputed
+		// (forwardView).
+		fleet       map[string]Record
+		hosts       map[string]int
+		unreadHosts map[string]bool
 	}
 	scan := func(st release.Store) (recordScan, error) {
 		known, failedAccts, err := knownAccountsNaming(ctx, st)
@@ -1081,6 +1102,12 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		// protected: to this pass it is gone. The removal phase observes a
 		// row's own key afresh before it acts on that.
 		stale := map[string]bool{}
+		var fleet map[string]Record
+		var hosts map[string]int
+		var unreadHosts map[string]bool
+		if cfg.FleetOwners != nil {
+			fleet, hosts, unreadHosts = map[string]Record{}, map[string]int{}, map[string]bool{}
+		}
 		for _, part := range chunks(recordKeys) {
 			bodies := getEach(ctx, st, part)
 			// One sequence per key: the prefetched read, then the judge's
@@ -1125,6 +1152,12 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 					// staleness.
 					readFailed = true
 					unread[acct+"/"+app] = true
+					// The record may name a host another account's readable
+					// record names too: the forward phase gives that host
+					// nothing this pass.
+					if unreadHosts != nil {
+						unreadHosts[host] = true
+					}
 					continue
 				}
 				if obs.Verdict == LifetimeCorrupt {
@@ -1214,7 +1247,22 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				// other box skips it exactly like any other out-of-scope record;
 				// the replica's own box sees Region == cfg.Region through the
 				// ordinary test above.
+				if hosts != nil {
+					hosts[rec.Host]++
+				}
 				if !cfg.inScope(rec.Region, rec.Pool, everywhereClass(rec)) {
+					// On the hub, a fleet-placed record skipped only at the
+					// fleet boundary is the forward phase's (spec §4.3 step
+					// 1): judged and validated above exactly as an in-scope
+					// record, kept here for its decision. Pool records are
+					// kept too, so the phase refuses them out loud.
+					if fleet != nil {
+						if _, onFleet := registry.FleetPlacement(rec.Region); onFleet && rec.Region != cfg.Region {
+							if _, dup := fleet[rec.Host]; !dup {
+								fleet[rec.Host] = rec
+							}
+						}
+					}
 					continue // another agent's jurisdiction, not this pass's business
 				}
 				// Two accounts writing the same host is a collision this pass
@@ -1233,7 +1281,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			}
 		}
 		return recordScan{recs: recs, protect: protect, readFailed: readFailed, known: known, stale: stale,
-			unread: unread, failedAccts: failedAccts, partial: partial}, nil
+			unread: unread, failedAccts: failedAccts, partial: partial, fleet: fleet, hosts: hosts, unreadHosts: unreadHosts}, nil
 	}
 	sc, err := scan(s)
 	if err != nil {
@@ -1310,6 +1358,26 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		}
 		prefetchMu.Lock()
 		manifests[k] = r
+		prefetchMu.Unlock()
+	})
+	// The forward phase's apps (fleet public routes spec §4.3 step 1, R2-4):
+	// a second, trash-only prefetch over the kept records' apps not already
+	// read above, into the same tombs map trashFor answers from. The marker
+	// alone: a forward app's manifest, seed and policy are never read.
+	var fleetApps []string
+	for _, rec := range sc.fleet {
+		id := rec.Account + "/" + rec.App
+		if _, seen := appOf[id]; !seen {
+			appOf[id] = acctApp{rec.Account, rec.App}
+			fleetApps = append(fleetApps, id)
+		}
+	}
+	slices.Sort(fleetApps)
+	forEach(fleetApps, func(id string) {
+		k := appOf[id]
+		tomb, terr := release.ReadAppTombstone(ctx, s, k.acct, k.app)
+		prefetchMu.Lock()
+		tombs[k] = tombRead{tomb, terr}
 		prefetchMu.Unlock()
 	})
 	// The apps' signed operator policies (#328, #329), for the apps this
@@ -1505,6 +1573,58 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	trashFor := trashOver(s, tombs)
 	trashedFor := func(acct, app string) bool { return trashFor(acct, app).declineMint }
 
+	// --- the forward phase (fleet public routes spec §4.3) --------------------
+	// Before the instance phase lists and mints, so a record that moved from
+	// a fleet into this box's region finds its forward row gone (on a whole
+	// pass) before the instance phase looks for a row at its host. It
+	// retires only when the scan was whole and nothing failed to read, and
+	// over a record view snapshot only what the bucket's own walk confirms.
+	//
+	// Armed (FleetOwners set), a host both an in-scope record and a kept
+	// fleet record name is a collision (spec §4.3): given neither. The
+	// forward phase mints no forward row there, and the instance loop below
+	// mints and converges no instance row there; the in-scope record stays
+	// in recs, so an instance row already at the host is not retired by the
+	// removal phase (its record is present), only left as it is. Dormant,
+	// fleet is nil and nothing collides: the instance pass is today's.
+	collides := func(sc recordScan) map[string]bool {
+		out := map[string]bool{}
+		for h := range sc.fleet {
+			if _, here := sc.recs[h]; here {
+				out[h] = true
+			}
+		}
+		return out
+	}
+	collide := collides(sc)
+	fwdView := func(sc recordScan, trashFor func(acct, app string) trashState) forwardView {
+		disputed := map[string]bool{}
+		for h := range sc.protect {
+			disputed[h] = true
+		}
+		for h := range sc.unreadHosts {
+			disputed[h] = true
+		}
+		for h, n := range sc.hosts {
+			if n > 1 {
+				disputed[h] = true
+			}
+		}
+		return forwardView{fleet: sc.fleet, disputed: disputed, collide: collides(sc), trashFor: trashFor}
+	}
+	fp := &forwardPhase{cfg: cfg, reg: reg, view: fwdView(sc, trashFor), whole: !sc.readFailed && !sc.partial}
+	if onSnapshot(s) {
+		fp.confirm = func() (forwardView, bool) {
+			live := freshStore(s)
+			lsc, err := scan(live)
+			if err != nil || lsc.readFailed || lsc.partial {
+				return forwardView{}, false
+			}
+			return fwdView(lsc, trashOver(live, nil)), true
+		}
+	}
+	fp.run()
+
 	// --- mint / converge / conflict -------------------------------------------
 	routes, err := reg.List()
 	if err != nil {
@@ -1520,7 +1640,9 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	// is skipped by the loop below, and every journaled host by the removal
 	// phase: the journal owns the row until its row is gone. An unreadable
 	// journal could hide any host, so the removal phase does not run.
-	journalHandled, journaled, journalOK := journalPass(ctx, s, reg, cfg, recs, readFailed, protect)
+	// A colliding host's journal waits too (given neither): its row is the
+	// instance pass's to leave exactly as it is, the import's included.
+	journalHandled, journaled, journalOK := journalPass(ctx, s, reg, cfg, recs, readFailed, protect, collide)
 	if !journalOK {
 		readFailed = true
 		pr.whole = true // an unread journal could be holding any host's import gate
@@ -1530,18 +1652,31 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		if journalHandled[rec.Host] {
 			continue
 		}
+		if collide[rec.Host] {
+			log.Printf("provision: %s: a fleet record names this host too; neither an instance row nor a forward row is minted on this hub", rec.Host)
+			continue
+		}
 		if trashedFor(rec.Account, rec.App) {
 			continue
 		}
 		if cfg.RunSeen != nil && rec.ActiveRun != nil {
 			cfg.RunSeen(rec)
 		}
+		existing, ok := byHost[rec.Host]
+		// A forward row at the host is the forward phase's (fleet public
+		// routes spec §4.3): the record moved here from a fleet, and the
+		// phase retires the row on a whole pass, after which this loop
+		// mints. Until then nothing here writes over it, and the record is
+		// not applied.
+		if ok && existing.IsForward() {
+			log.Printf("provision: %s: a forward row holds the host; the forward phase retires it on a whole pass", rec.Host)
+			continue
+		}
 		// A mint-only fallback ("", the record-already-written-is-truth
 		// case) is fine here even when the manifest is unreadable this
 		// pass — there is no existing seed value a brand new route could
 		// clobber, and a later pass converges it once the manifest reads.
 		seed, seedIsKnown := seedFor(rec.Account, rec.App)
-		existing, ok := byHost[rec.Host]
 		if !ok && strippedRootfs(rec) {
 			continue
 		}
@@ -2041,7 +2176,10 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		// in the logs that reads as a failure. ReconcileSidecars carries
 		// the mirror of this guard; both directions are asserted
 		// (TestInstanceReconcileNeverRemovesSidecarRows).
-		return rt.Kind != SidecarKind && rt.Provisioned && cfg.inScope(rt.Region, rt.Pool, everywhereRoute(rt))
+		// A forward row is the forward phase's alone, the same rule
+		// (fleet public routes spec §4.3): it is Provisioned, and on a box
+		// whose region is its fleet it is in scope.
+		return rt.Kind != SidecarKind && !rt.IsForward() && rt.Provisioned && cfg.inScope(rt.Region, rt.Pool, everywhereRoute(rt))
 	}
 	retiredWhy := func(recs map[string]Record, trashFor func(acct, app string) trashState, rt registry.Route) (string, bool) {
 		if !retirable(rt) {
@@ -2067,6 +2205,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	}
 	retire := func(sc recordScan, trashFor func(acct, app string) trashState, remove bool) (wouldRemove bool, removed map[string]bool) {
 		recs, protect, known, stale := sc.recs, sc.protect, sc.known, sc.stale
+		neither := collides(sc)
 		removed = map[string]bool{}
 		for _, rt := range routes {
 			// gone is the judge's evidence that the row's OWN record is
@@ -2154,6 +2293,15 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				pr.fail(rt.Account, rt.App)
 				continue
 			}
+			// Armed, a host an in-scope record and a fleet record both name
+			// is given neither (fleet public routes spec §4.3): the row
+			// there stays exactly as it is, a trash marker or a gone own
+			// record included, until the collision is gone.
+			if neither[rt.Host] {
+				log.Printf("provision: not removing %s (%s): a fleet record names this host too", rt.Host, why)
+				pr.fail(rt.Account, rt.App)
+				continue
+			}
 			// A participant of a running operation keeps its row whatever
 			// the record's region says (moves spec §9.6, claim spec §8): a
 			// move's source after the flip, its target during a rollback.
@@ -2213,7 +2361,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		keep(recs, nil) // no removal this pass
 		return pr.fill(cfg.Report, recs)
 	}
-	cur := recordScan{recs: recs, protect: protect, known: sc.known, stale: sc.stale}
+	cur := recordScan{recs: recs, protect: protect, known: sc.known, stale: sc.stale, fleet: sc.fleet}
 	if !onSnapshot(s) {
 		retire(cur, trashFor, true)
 		return pr.fill(cfg.Report, recs)

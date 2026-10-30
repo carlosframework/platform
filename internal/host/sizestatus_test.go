@@ -239,7 +239,7 @@ func TestSizeCommittedSumsAwakeEffectiveSizes(t *testing.T) {
 }
 
 // TestPolicyChangedNotesTheSize pins the hook both provisioning loops get
-// through boxProvisionConfig: a converge that moved a row's policy columns
+// through BoxProvisionConfig: a converge that moved a row's policy columns
 // tells the armed activator, and before the activator is armed the hook
 // does nothing. RunAgent arms the source where it builds the Service. Not
 // parallel: it swaps the armed source.
@@ -248,15 +248,16 @@ func TestPolicyChangedNotesTheSize(t *testing.T) {
 	t.Cleanup(func() { armedSizeSource.Store(prev) })
 
 	armedSizeSource.Store(nil)
-	cfg := boxProvisionConfig(nil, nil)
+	reg, noEnv := testRegistry(t), func(string) string { return "" }
+	cfg := BoxProvisionConfig(reg, noEnv, nil, nil)
 	if cfg.PolicyChanged == nil {
-		t.Fatal("boxProvisionConfig sets no PolicyChanged")
+		t.Fatal("BoxProvisionConfig sets no PolicyChanged")
 	}
 	cfg.PolicyChanged("shop-a.example.com") // nothing armed: no panic, nothing to tell
 
 	svc := &fakeSizeStater{}
 	armedSizeSource.Store(&sizeSource{svc: svc, cgroupRoot: t.TempDir()})
-	boxProvisionConfig(nil, nil).PolicyChanged("shop-a.example.com")
+	BoxProvisionConfig(reg, noEnv, nil, nil).PolicyChanged("shop-a.example.com")
 	if got := svc.notes(); !reflect.DeepEqual(got, []string{"shop-a.example.com"}) {
 		t.Fatalf("NoteSize calls = %v, want [shop-a.example.com]", got)
 	}

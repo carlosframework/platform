@@ -50,7 +50,15 @@ func coldRowsWithoutBuildStateCopy(c ColdRows) ColdRows {
 	return c
 }
 
+// RestoreClaimRows puts a retired cold installation's rows back under its
+// successor's ownership. A forward row is never restored (fleet public routes
+// spec §4.2): old or next of kind forward is ErrForwardRow before anything,
+// and a forward row at the host is ErrForwardRow inside the transaction
+// before its first write, cold_handovers' creation included.
 func (r *Registry) RestoreClaimRows(ctx context.Context, id, retirement string, old ColdRows, next ColdRows) error {
+	if old.Route.IsForward() || next.Route.IsForward() {
+		return ErrForwardRow
+	}
 	if r.remote != nil {
 		_, err := r.remote.call(ctx, remoteRequest{Method: "RestoreClaimRows", Id: id, Retirement: retirement, Old: old, NextValue: next}, nil)
 		return err
@@ -73,14 +81,19 @@ func (r *Registry) RestoreClaimRows(ctx context.Context, id, retirement string, 
 			return ErrClaimOwnership
 		}
 	}
-	if _, err := r.sql.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS cold_handovers(id TEXT PRIMARY KEY,body BLOB NOT NULL)`); err != nil {
-		return err
-	}
 	tx, err := r.beginClaimTransaction(ctx, true)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if err := forwardAt(tx, next.Route.Host); err != nil {
+		return err
+	}
+	// Created inside the transaction, after the forward check, so a refusal
+	// leaves no trace.
+	if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS cold_handovers(id TEXT PRIMARY KEY,body BLOB NOT NULL)`); err != nil {
+		return err
+	}
 	encoded, err := json.Marshal(next)
 	if err != nil {
 		return err

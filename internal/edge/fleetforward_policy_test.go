@@ -1,0 +1,259 @@
+package edge
+
+// Fleet public routes, Task 5 (spec §4.8, §8 test 7): a forward row's rate
+// limit, plan throttle and upgrade tracking apply once, at the hub, and the
+// fleet edge keeps exempting what arrives over the tunnel.
+//
+// Both edges come from forwardHubAndBox. The box is a real Edge whose own
+// row for the host carries a LOWER rate limit (burst 1) than the hub's
+// forward row (burst 2), so a box that also enforced would refuse the second
+// tunneled request: only the hub enforces (preflight T5). Both limiters run
+// on a frozen clock, so the buckets never refill during a test.
+// CARLOS_RATE_LIMIT is set before forwardHubAndBox, because New reads it once.
+
+import (
+	"bufio"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/carlosframework/platform/internal/plans"
+	"github.com/carlosframework/platform/internal/ratelimit"
+	"github.com/carlosframework/platform/internal/registry"
+)
+
+const (
+	polHost    = "shop.example.com"
+	polHubRate = `{"rate":1,"burst":2}` // the hub's forward row: two requests, then 429
+	polBoxRate = `{"rate":1,"burst":1}` // the box's own row: one, if it ever judged
+)
+
+// polBackend is the app behind the fleet edge. It counts what reaches it,
+// answers a GET with "ok", and answers an upgrade with a 101 and then echoes
+// lines on the hijacked connection until the client or the hub goes away.
+type polBackend struct {
+	mu       sync.Mutex
+	gets     int
+	upgrades int
+	closed   chan struct{} // one send per upgraded connection that ends
+}
+
+func (b *polBackend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !isUpgradeRequest(r) {
+		b.mu.Lock()
+		b.gets++
+		b.mu.Unlock()
+		io.WriteString(w, "ok")
+		return
+	}
+	b.mu.Lock()
+	b.upgrades++
+	b.mu.Unlock()
+	conn, buf, err := w.(http.Hijacker).Hijack()
+	if err != nil {
+		return
+	}
+	defer func() {
+		conn.Close()
+		b.closed <- struct{}{}
+	}()
+	buf.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+	buf.Flush()
+	for {
+		line, err := buf.ReadString('\n')
+		if err != nil {
+			return
+		}
+		buf.WriteString("echo:" + line)
+		buf.Flush()
+	}
+}
+
+func (b *polBackend) counts() (gets, upgrades int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.gets, b.upgrades
+}
+
+// policyScene is forwardHubAndBox in enforce mode: the hub's forward row for
+// polHost carries polHubRate, the box's own row polBoxRate, and both edges'
+// limiters are on a frozen clock.
+func policyScene(t *testing.T) (hubURL string, hub, box *Edge, app *polBackend) {
+	t.Helper()
+	t.Setenv("CARLOS_RATE_LIMIT", "enforce")
+	app = &polBackend{closed: make(chan struct{}, 8)}
+	appAddr := startPolBackend(t, app)
+	fwd := forwardRow(polHost, "home", fwdOwner)
+	fwd.RateLimit = polHubRate
+	hubURL, hub, box = forwardHubAndBox(t, []registry.Route{fwd},
+		[]registry.Route{{Host: polHost, Kind: "instance", Status: "ready", Addr: appAddr, Account: fwdOwner, App: "shop", RateLimit: polBoxRate}},
+		nil)
+	for name, e := range map[string]*Edge{"hub": hub, "box": box} {
+		if e.rateMode != RateEnforce {
+			t.Fatalf("the %s's rate mode is %v, want enforce", name, e.rateMode)
+		}
+	}
+	if got := hub.current()[polHost].rate; got.Burst != 2 {
+		t.Fatalf("the hub's forward row parsed to %+v, want burst 2 (the row's RateLimit)", got)
+	}
+	if got := box.current()[polHost].rate; got.Burst != 1 {
+		t.Fatalf("the box's row parsed to %+v, want burst 1", got)
+	}
+	frozen := time.Date(2026, 10, 30, 12, 0, 0, 0, time.UTC)
+	hub.rateLimiter = ratelimit.NewLimiter(func() time.Time { return frozen }, 1000)
+	box.rateLimiter = ratelimit.NewLimiter(func() time.Time { return frozen }, 1000)
+	return hubURL, hub, box, app
+}
+
+func startPolBackend(t *testing.T, h http.Handler) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: h}
+	go srv.Serve(ln)
+	t.Cleanup(func() { srv.Close() })
+	return ln.Addr().String()
+}
+
+// polUpgrade sends one WebSocket handshake for polHost to the hub on a raw
+// connection and returns the connection, its reader and the answer.
+func polUpgrade(t *testing.T, hubURL string) (net.Conn, *bufio.Reader, *http.Response, string) {
+	t.Helper()
+	c, err := net.Dial("tcp", strings.TrimPrefix(hubURL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	c.SetDeadline(time.Now().Add(10 * time.Second))
+	fmt.Fprintf(c, "GET /socket HTTP/1.1\r\nHost: %s\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n", polHost)
+	br := bufio.NewReader(c)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatalf("handshake: %v", err)
+	}
+	body := ""
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		b, _ := io.ReadAll(resp.Body)
+		body = string(b)
+	}
+	return c, br, resp, body
+}
+
+// wantHubRefusal checks a refusal is the edge's 429, written at the hub.
+func wantHubRefusal(t *testing.T, resp *http.Response, body, what string) {
+	t.Helper()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("%s: status %d %q, want 429", what, resp.StatusCode, body)
+	}
+	if resp.Header.Get("Retry-After") == "" || resp.Header.Get("Cache-Control") != "no-store" || body != rateLimitBody {
+		t.Fatalf("%s: %v %q, want the edge's whole refusal (Retry-After, no-store, its body)", what, resp.Header, body)
+	}
+}
+
+func TestForwardRateLimitAtTheHubOnly(t *testing.T) {
+	hubURL, _, _, app := policyScene(t)
+	for i := 1; i <= 2; i++ {
+		resp, body := fwdDo(t, hubURL, "GET", polHost, "/", "", nil)
+		if resp.StatusCode != http.StatusOK || string(body) != "ok" {
+			t.Fatalf("GET %d: %d %q, want the app's 200: within the hub's burst of 2, and the box, whose own row allows 1, must not judge a tunneled request", i, resp.StatusCode, body)
+		}
+	}
+	resp, body := fwdDo(t, hubURL, "GET", polHost, "/", "", nil)
+	wantHubRefusal(t, resp, string(body), "GET 3, past the forward row's burst")
+	if gets, _ := app.counts(); gets != 2 {
+		t.Fatalf("the app saw %d requests, want 2: the third is refused at the hub and never crosses the tunnel", gets)
+	}
+}
+
+// Upgrades do not cross the fleet tunnel today: the hub's tunnel transport is
+// an HTTP/2 client, which refuses a request with an Upgrade header ("http2:
+// invalid Upgrade request header"), so an admitted handshake for any
+// fleet-placed row is answered 502 by the hub and never reaches the box. What
+// the hub's admission decides is still visible: an admitted handshake gets
+// the transport's answer, a refused one the edge's 429.
+func TestForwardUpgradeIsLimitedAtTheHub(t *testing.T) {
+	hubURL, _, _, app := policyScene(t)
+	for i := 1; i <= 2; i++ {
+		_, _, resp, body := polUpgrade(t, hubURL)
+		if resp.StatusCode != http.StatusSwitchingProtocols && resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("handshake %d: %d %q, want it admitted at the hub (its burst is 2) and handed to the tunnel", i, resp.StatusCode, body)
+		}
+	}
+	_, _, resp, body := polUpgrade(t, hubURL)
+	wantHubRefusal(t, resp, body, "handshake 3, past the forward row's burst")
+	if got := resp.Header.Get("Retry-After"); got != "1" {
+		t.Fatalf("handshake 3: Retry-After %q, want the rate limit's 1", got)
+	}
+	if _, ups := app.counts(); ups > 2 {
+		t.Fatalf("the app saw %d upgrades, want at most 2", ups)
+	}
+}
+
+// The plan throttle and upgrade tracking key on the forward row's account at
+// the hub. Since no upgrade stays open across the tunnel (above), "an open
+// upgrade is closed" is shown at the moment the hub asks the throttle about
+// it: trackUpgrade registers the request first (Astra plans-4c finding 2), so
+// a CloseAccountUpgrades from inside the throttle hook finds it and cancels
+// it. That is the window the host's pass relies on.
+func TestForwardPlanThrottleAndUpgradeClose(t *testing.T) {
+	hubURL, hub, _, app := policyScene(t)
+	var mu sync.Mutex
+	throttled, closeInHook := true, false
+	closedInHook := -1
+	hub.SetPlanThrottleFor(func(rt registry.Route) (plans.Throttle, bool) {
+		if rt.Account != fwdOwner {
+			return plans.Throttle{}, false
+		}
+		mu.Lock()
+		on, closeNow := throttled, closeInHook
+		closeInHook = false
+		mu.Unlock()
+		if closeNow {
+			n := hub.CloseAccountUpgrades(fwdOwner)
+			mu.Lock()
+			closedInHook = n
+			mu.Unlock()
+		}
+		if !on {
+			return plans.Throttle{}, false
+		}
+		return plans.Throttle{Bandwidth: true, Awake: true, Until: time.Now().Add(time.Hour)}, true
+	})
+
+	// Awake-throttled: the hub refuses the upgrade with the plan throttle's
+	// 429 (Retry-After 60, not the rate limit's 1).
+	_, _, resp, body := polUpgrade(t, hubURL)
+	wantHubRefusal(t, resp, body, "a handshake while the account is awake-throttled")
+	if got := resp.Header.Get("Retry-After"); got != "60" {
+		t.Fatalf("Retry-After %q, want the plan throttle's 60", got)
+	}
+	if _, ups := app.counts(); ups != 0 {
+		t.Fatalf("the app saw %d upgrades, want 0", ups)
+	}
+
+	// Plans govern bah and the throttle is lifted: the handshake is tracked
+	// under bah while it is in flight, and closable.
+	hub.SetPlanGovernedFor(func(rt registry.Route) bool { return rt.Account == fwdOwner })
+	mu.Lock()
+	throttled, closeInHook = false, true
+	mu.Unlock()
+	if _, _, resp, body := polUpgrade(t, hubURL); resp.StatusCode == http.StatusTooManyRequests {
+		t.Fatalf("an unthrottled handshake: 429 %q", body)
+	}
+	mu.Lock()
+	n := closedInHook
+	mu.Unlock()
+	if n != 1 {
+		t.Fatalf("CloseAccountUpgrades(%q) during the forward row's handshake closed %d, want 1: the hub tracks a forward row's upgrade under its account", fwdOwner, n)
+	}
+	if n := hub.CloseAccountUpgrades(fwdOwner); n != 0 {
+		t.Fatalf("CloseAccountUpgrades after the handshake ended closed %d, want 0", n)
+	}
+}

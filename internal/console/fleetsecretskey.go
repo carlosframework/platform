@@ -331,7 +331,7 @@ func (s *Server) fleetPlacedApps(acct *Account, fleet string) ([]string, error) 
 				}
 				listed = true
 			}
-			placed = fleetFromRoutes(routes, acct.Sqid, app)
+			placed = legacyFleetFromRoutes(routes, acct.Sqid, app)
 		}
 		if placed == target {
 			out = append(out, app)

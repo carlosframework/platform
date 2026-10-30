@@ -43,7 +43,7 @@ func TestRootfsFloorRefusesBeforeReservation(t *testing.T) {
 		t.Fatalf("promote below the floor = %v\nwant %q", err, want)
 	}
 	noActivations(t, d)
-	if _, err := s.rollbackHostUpdate(t.Context(), "router", "stable", "operator", false, false); !errors.Is(err, errRootfsFloorPromotion) || err.Error() != want {
+	if _, err := s.rollbackHostUpdate(t.Context(), "router", "stable", "operator", false, false, false); !errors.Is(err, errRootfsFloorPromotion) || err.Error() != want {
 		t.Fatalf("rollback below the floor = %v\nwant %q", err, want)
 	}
 	noActivations(t, d)
@@ -51,13 +51,13 @@ func TestRootfsFloorRefusesBeforeReservation(t *testing.T) {
 		t.Fatalf("the pointer moved to %s", v)
 	}
 	for target, refused := range map[string]bool{"4f3c2a1": true, "": true, "v0.28.99": true, "v0.29.0": false, "v0.30.1": false} {
-		_, err := s.systemFloorGate(t.Context(), "router", "stable", target, false, false)
+		_, err := s.systemFloorGate(t.Context(), "router", "stable", target, false, false, false)
 		if errors.Is(err, errRootfsFloorPromotion) != refused {
 			t.Errorf("systemFloorGate(%q) = %v, refused want %v", target, err, refused)
 		}
 	}
 	// A channel with no pointer yet has nothing to protect.
-	if _, err := s.systemFloorGate(t.Context(), "router", "canary", "v0.28.25", false, false); err != nil {
+	if _, err := s.systemFloorGate(t.Context(), "router", "canary", "v0.28.25", false, false, false); err != nil {
 		t.Errorf("a channel with no pointer = %v", err)
 	}
 
@@ -93,7 +93,7 @@ func TestRootfsFloorOverrideIsPartOfTheRequest(t *testing.T) {
 				s, d, target := activationFixtureAt(t, "v0.28.20", "v0.28.25", "v0.28.0")
 				move := func(s *Server, allow bool) (*release.SystemPointer, error) {
 					if mode == "rollback" {
-						return s.rollbackHostUpdate(t.Context(), "router", "stable", "operator", allow, false)
+						return s.rollbackHostUpdate(t.Context(), "router", "stable", "operator", allow, false, false)
 					}
 					return s.promoteHostUpdate(t.Context(), target, "router", "stable", release.SystemPromoteOptions{AllowBelowRootfsFloor: allow})
 				}
@@ -189,7 +189,7 @@ func TestRootfsFloorBindsTheJudgedPointer(t *testing.T) {
 				}}
 				var err error
 				if mode == "rollback" {
-					_, err = s.rollbackHostUpdate(t.Context(), "router", "stable", "operator", false, false)
+					_, err = s.rollbackHostUpdate(t.Context(), "router", "stable", "operator", false, false, false)
 				} else {
 					_, err = s.promoteHostUpdate(t.Context(), target, "router", "stable", release.SystemPromoteOptions{})
 				}
@@ -213,7 +213,7 @@ func TestRootfsFloorBindsTheJudgedPointer(t *testing.T) {
 func TestRootfsFloorUnreservedRollbackKeepsTheOverride(t *testing.T) {
 	s, d, _ := activationFixtureAt(t, "v0.29.0", "v0.28.25", "v0.28.0")
 	unreserved(t, d)
-	p, err := s.rollbackHostUpdate(t.Context(), "router", "stable", "operator", true, false)
+	p, err := s.rollbackHostUpdate(t.Context(), "router", "stable", "operator", true, false, false)
 	if err != nil {
 		t.Fatal(err)
 	}

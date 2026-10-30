@@ -107,6 +107,26 @@ func (f appRegionFacts) SourceSentence() string {
 	return ""
 }
 
+// legacyFleetFromRoutes is the placement an app placed by an older build
+// carries only in its rows: fleetFromRoutes over the rows that can carry
+// one. A forward row is skipped (fleet public routes, controller ruling 1):
+// the hub mints it from a record already placed, and retires it only on its
+// next pass after the record leaves the fleet, so it is never a legacy
+// placement, and reading it after an unplace would hand the app its old
+// fleet back. appPlacement, the startup backfill and fleetPlacedApps read
+// this; the display readers keep fleetFromRoutes.
+func legacyFleetFromRoutes(routes []registry.Route, sqid, app string) string {
+	for _, rt := range routes {
+		if rt.IsForward() || rt.Account != sqid || rt.App != app {
+			continue
+		}
+		if _, ok := registry.FleetPlacement(rt.Region); ok {
+			return rt.Region
+		}
+	}
+	return ""
+}
+
 // fleetFromRoutes is appPlacement's legacy fallback over rows already
 // listed: the first fleet placement among sqid/app's rows, compared on the
 // raw account column exactly as appPlacement always has (fleets.go).

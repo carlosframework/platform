@@ -449,6 +449,11 @@ type upstream struct {
 	// captured here would be a stale copy of the target's entry the moment
 	// the target's route changed within the same map build.
 	paths map[string]string
+	// refusedUnder, on a one-label catch-all entry ("*.<parent>") only, names
+	// the hosts directly under parent that Reload refused (refusedHosts):
+	// lookupIn never resolves one of them through this catch-all. Nil on
+	// every other entry, and on a catch-all with no refused host under it.
+	refusedUnder map[string]bool
 	// genManaged marks an activator-managed instance proxied through
 	// appSocketProxy (generations on). Its cacheable responses are stored
 	// only when tagged with the generation that served them (cache.go).
@@ -735,6 +740,59 @@ func (e *Edge) Reload() error {
 	// absent from it have their probers stopped, exactly as RetireExcept
 	// retires activator children for hosts absent from `managed`.
 	probeSpecs := make(map[string]probeSpec)
+	// Fleet channel auth and the fleets table, read BEFORE the routes loop
+	// (fleet public routes spec §4.4): the loop's fleet arm asks
+	// FleetServeEligible, which needs each fleet's owning account. Both are
+	// registry-backed, so they refresh on the SAME poll that rebuilds routes:
+	// Task 1's Fingerprint moves on every fleet mutation (including token
+	// rotation), and the edge's existing 2s Watch->Reload loop (below, Watch)
+	// is the whole convergence bound for a rotated or detached box. No hub
+	// configured (e.tunnels == nil, the vast majority of boxes today) means no
+	// fleet channels either: same nil-means-disabled convention as
+	// act/cache/staticStore. Errors here abort the WHOLE reload (routes
+	// included), matching e.reg.List() above: a transient registry read
+	// failure must leave both tables exactly as they were, not blank out
+	// fleet auth while routes move on. Both are applied after the loop and
+	// the folds, at the point they always were.
+	//
+	// The store door's tenancy map comes from the SAME pass: a box's
+	// credentials and the account its reads are scoped to must never come
+	// from two different reads of the registry. ListFleets goes over a fresh
+	// connection (like FleetChannelAuth), so a fleet the console created
+	// moments ago is visible here rather than stuck behind a stale WAL
+	// snapshot on the long-lived handle. The same map is the owners map the
+	// eligibility rule reads.
+	//
+	// hub is the one hub test (HubArmed, shared with the agent's bindings
+	// pass and the edges-file writer) on a box whose tunnels are enabled.
+	var fleetAuth map[string]string
+	var owners map[string]string
+	hub := false
+	// verdict is FleetArmVerdict over this listing, the one decision the
+	// edges-file writer and the alias pass also make: every host the fleet
+	// arm refuses (an ineligible forward row, a forward row that is not
+	// ready, a fleet-placed row FleetServeEligible refused, a platform alias
+	// of a refused source). A refusal is not just a missing entry: the loop
+	// builds none, the alias fold folds nothing onto one, and after every
+	// fold refusedHosts takes each name out of the map and out of its
+	// catch-all, so no attached hostname, regional row or "*.<parent>"
+	// fallback of another route serves the refused name.
+	if e.tunnels != nil {
+		fleetAuth, err = e.reg.FleetChannelAuth()
+		if err != nil {
+			return err
+		}
+		fleets, err := e.reg.ListFleets()
+		if err != nil {
+			return err
+		}
+		owners = make(map[string]string, len(fleets))
+		for _, f := range fleets {
+			owners[f.Name] = f.Account
+		}
+		hub = HubArmed(os.Getenv)
+	}
+	verdict := FleetArmVerdict(routes, owners, hub, e.tunnels != nil)
 	for _, t := range routes {
 		// A sidecar is a member that serves nothing: it binds no socket, and
 		// nothing — inside the box or outside it — may ever dial it. Refused
@@ -760,6 +818,10 @@ func (e *Edge) Reload() error {
 		if t.Status != "ready" {
 			continue
 		}
+		if why, refused := verdict.Refused[t.Host]; refused {
+			e.logThrottled("fleet-refused "+t.Host, fmt.Sprintf("route %s is not served: %s", t.Host, why))
+			continue
+		}
 		var proxy http.Handler
 		// viaTunnel: this host's bytes leave the box over a reverse channel,
 		// which is what disqualifies it from hibernation below.
@@ -767,8 +829,31 @@ func (e *Edge) Reload() error {
 		// genManaged: an activator-managed instance reached through its
 		// current generation (appSocketProxy), generations on only.
 		genManaged := false
-		fleet, isFleetPlaced := registry.FleetPlacement(t.Region)
-		switch {
+		// served is the fleet arm's answer for this row (FleetArmVerdict's
+		// Arm): both fleet cases below take their fleet from it, and nothing
+		// else reaches a fleet's tunnel. The arm itself is DispatchArm, the
+		// one statement of this switch's order, which FleetArmVerdict also
+		// asks to know which rows have an entry before the platform-alias
+		// fold below (its Served, the destination after that fold, is what
+		// the console's held-host reason FPR-C08 reads).
+		served, viaFleet := verdict.Arm[t.Host]
+		switch DispatchArm(t, viaFleet, e.tunnels != nil) {
+		// A forward row (fleet public routes spec §4.2) is the hub's row for
+		// an app placed on a fleet: it runs nothing here, and the only way it
+		// is ever served is through its fleet's tunnel. FIRST, ahead of the
+		// Tunnel, socket and addr arms, so a forward row that carries a stray
+		// backend column can never reach one of them: an eligible row takes
+		// fleetProxy, an ineligible one was refused above (verdict) and gets
+		// no map entry (so Allowed is false and no certificate is ordered for
+		// it) and never falls through. Eligibility is FleetServeEligible, the
+		// one rule: the hub only, inert, on a fleet in this box's fleets
+		// table, its raw account the fleet's owner. An admitted forward row
+		// is always in Arm; one that is not is ArmNone, never another arm.
+		case ArmForward:
+			p := fleetProxy(served.Fleet, t.FleetBox, e.tunnels)
+			p.ModifyResponse = e.responseModifier(t)
+			proxy = p
+			viaTunnel = true
 		// Both reverse proxies get the Carlos-Purge response hook
 		// (purge_header.go): the app declares its own cache invalidations on
 		// the response it is already returning, and the edge applies them and
@@ -806,7 +891,7 @@ func (e *Edge) Reload() error {
 		// though t.Addr may hold a perfectly working backend. Deliberate: once
 		// a hub exists, a `-tunnel` binding is the newest operator intent and
 		// wins outright rather than silently falling back to a stale Addr.
-		case t.Tunnel != "" && e.tunnels != nil:
+		case ArmTunnel:
 			p := tunnelProxy(t.Tunnel, e.tunnels)
 			p.ModifyResponse = e.responseModifier(t)
 			proxy = p
@@ -821,12 +906,25 @@ func (e *Edge) Reload() error {
 		// config gap that isn't its fault. viaTunnel is shared with the Tunnel
 		// case on purpose — a fleet-served instance is exactly as un-wakeable
 		// locally as a `-tunnel`-bound one; see the hibernation comment below.
-		case isFleetPlaced && e.tunnels != nil:
-			p := fleetProxy(fleet, t.FleetBox, e.tunnels)
+		//
+		// The tenancy rule is FleetServeEligible's: a row whose raw account is
+		// not the fleet's owner (or is not a valid account) is refused, no map
+		// entry, rather than degraded to its socket, because the hub is where
+		// its traffic would go. An accountless row is the pre-account
+		// compatibility case: served, and logged.
+		//
+		// Arm holds exactly the fleet-placed rows with no Tunnel, ready and
+		// not refused, on an edge whose tunnels are on: the rows this case
+		// has always taken.
+		case ArmFleet:
+			if why, noted := verdict.Noted[t.Host]; noted {
+				e.logThrottled("fleet-accountless "+t.Host, fmt.Sprintf("route %s: %s", t.Host, why))
+			}
+			p := fleetProxy(served.Fleet, t.FleetBox, e.tunnels)
 			p.ModifyResponse = e.responseModifier(t)
 			proxy = p
 			viaTunnel = true
-		case t.Socket != "":
+		case ArmSocket:
 			// An activator-managed instance's process binds a generation
 			// socket, not t.Socket, once generations are on (spec §7.1):
 			// every new connection asks the activator for the current one.
@@ -863,7 +961,7 @@ func (e *Edge) Reload() error {
 		// nothing is checking. It is a config gap, not a serving failure —
 		// mint always writes both columns together (provision), so this is
 		// only reachable via a hand-written row.
-		case len(t.AddrList()) > 0:
+		case ArmAddrs:
 			addrs := t.AddrList()
 			var p *httputil.ReverseProxy
 			switch {
@@ -892,9 +990,9 @@ func (e *Edge) Reload() error {
 			}
 			p.ModifyResponse = e.responseModifier(t)
 			proxy = p
-		case t.Kind == "static":
+		case ArmStatic:
 			proxy = e.staticHandlerFor(t)
-		case t.Kind == "status":
+		case ArmStatus:
 			proxy = e.statusHandlerFor(t)
 		default:
 			continue // no backend to reach
@@ -1028,6 +1126,13 @@ func (e *Edge) Reload() error {
 			// should not have produced this row; nothing to attach it to.
 			continue
 		}
+		// A forward host has no path map here (spec §4.4): every path of it
+		// is the forward row's, and the fleet edge, which holds the app's
+		// own paths, routes inside it. The gate's login POST relies on this
+		// (§4.8): it is never re-resolved at the hub.
+		if up.route.IsForward() {
+			continue
+		}
 		if up.paths == nil {
 			up.paths = make(map[string]string)
 		}
@@ -1046,27 +1151,16 @@ func (e *Edge) Reload() error {
 	// app's target through the alias (Astra r2 P1). A refused alias, or one
 	// whose instance has no entry here, is not served: never a direct proxy
 	// around the instance.
-	sources, refused := PlatformAliasFold(routes)
-	for host := range refused {
-		if _, ok := m[host]; ok {
-			delete(m, host)
-			e.logThrottled("platform-alias-refused "+host, fmt.Sprintf(
-				"platform alias %s is not served: its socket is not one ready route of its own account and app", host))
-		}
-	}
-	for host, src := range sources {
-		own, ok := m[host]
-		if !ok {
-			continue
-		}
-		up, srcOK := m[src]
-		if !srcOK {
-			delete(m, host)
-			continue
-		}
+	//
+	// The fold is foldPlatformAliases, the same one FleetArmVerdict applies
+	// to its destinations, so its Served names where these entries go.
+	for _, host := range foldPlatformAliases(m, routes, func(own, up upstream) upstream {
 		up.paths = own.paths
 		up.alias, up.platformAlias = true, true
-		m[host] = up
+		return up
+	}) {
+		e.logThrottled("platform-alias-refused "+host, fmt.Sprintf(
+			"platform alias %s is not served: its socket is not one ready route of its own account and app", host))
 	}
 	// Attached hostnames (#151): each alias resolves to the primary's OWN
 	// entry — same proxy value, same route (so activator keying, version
@@ -1082,6 +1176,13 @@ func (e *Edge) Reload() error {
 	for _, a := range aliases {
 		if _, taken := m[a.Alias]; taken {
 			log.Printf("edge: alias %s shadowed by a real route — skipped", a.Alias)
+			continue
+		}
+		// An alias of a refused row is not served, even where the refused
+		// name is itself attached to another route earlier in this loop: m
+		// holds that alias by now, and resolving through it would serve the
+		// refused row's own attached names with another row's entry.
+		if _, refused := verdict.Refused[a.Host]; refused {
 			continue
 		}
 		up, ok := m[a.Host]
@@ -1103,38 +1204,13 @@ func (e *Edge) Reload() error {
 		return err
 	}
 	e.foldRegional(m, routes, regionalRows)
-	// Fleet channel auth: registry-backed, so this refreshes on the SAME poll
-	// that rebuilds routes — Task 1's Fingerprint moves on every fleet
-	// mutation (including token rotation), and the edge's existing 2s
-	// Watch->Reload loop (below, Watch) is the whole convergence bound for a
-	// rotated or detached box. No hub configured (e.tunnels == nil, the vast
-	// majority of boxes today) means no fleet channels either — same
-	// nil-means-disabled convention as act/cache/staticStore. Errors here
-	// abort the WHOLE reload (routes included), matching e.reg.List() above:
-	// a transient registry read failure must leave both tables exactly as
-	// they were, not blank out fleet auth while routes move on.
+	// Refusals hold through every fold above: last, so nothing re-adds them.
+	refusedHosts(m, verdict.Refused)
+	// Fleet channel auth and the door's tenancy map, read before the routes
+	// loop (above), applied here as they always were.
 	if e.tunnels != nil {
-		auth, err := e.reg.FleetChannelAuth()
-		if err != nil {
-			return err
-		}
-		e.tunnels.SetDynamicAuth(auth)
-		// The store door's tenancy map, from the SAME pass: a box's
-		// credentials and the account its reads are scoped to must never come
-		// from two different reads of the registry. ListFleets goes over a
-		// fresh connection (like FleetChannelAuth above), so a fleet the
-		// console created moments ago is visible here rather than stuck
-		// behind a stale WAL snapshot on the long-lived handle. Same
-		// all-or-nothing error contract as everything else in Reload.
-		fleets, err := e.reg.ListFleets()
-		if err != nil {
-			return err
-		}
-		accounts := make(map[string]string, len(fleets))
-		for _, f := range fleets {
-			accounts[f.Name] = f.Account
-		}
-		e.fleetAccounts.Store(&accounts)
+		e.tunnels.SetDynamicAuth(fleetAuth)
+		e.fleetAccounts.Store(&owners)
 	}
 	// Probers BEFORE the map swap — the opposite order to RetireExcept below,
 	// and deliberately so. multiProxy answers 503 + Retry-After when the
@@ -1389,11 +1465,43 @@ func lookupIn(m map[string]upstream, host string) (upstream, bool) {
 		return up, true
 	}
 	if i := strings.IndexByte(host, '.'); i > 0 {
-		if up, ok := m["*"+host[i:]]; ok {
+		if up, ok := m["*"+host[i:]]; ok && !up.refusedUnder[host] {
 			return up, true
 		}
 	}
 	return upstream{}, false
+}
+
+// refusedHosts makes each refused host resolve to nothing in m (fleet public
+// routes spec §4.4: a refused row is in no map, so Allowed is false and no
+// request reaches a tunnel or the cache under its name). Called once, after
+// every fold: the alias fold checks only m for a collision, and the regional
+// fold writes its own keys, so a host the routes loop left out could
+// otherwise come back as another route's attached hostname or regional
+// entry. Each refused host is deleted, and is named in refusedUnder on its
+// one-label catch-all ("*.<parent>"), which lookupIn consults, so the
+// catch-all keeps serving every other name under parent. The catch-all's
+// entry is a copy (map values), so marking it touches no other key.
+func refusedHosts(m map[string]upstream, refused map[string]string) {
+	for h := range refused {
+		delete(m, h)
+		i := strings.IndexByte(h, '.')
+		if i <= 0 {
+			continue
+		}
+		wk := "*" + h[i:]
+		w, ok := m[wk]
+		if !ok {
+			continue
+		}
+		under := make(map[string]bool, len(w.refusedUnder)+1)
+		for k := range w.refusedUnder {
+			under[k] = true
+		}
+		under[h] = true
+		w.refusedUnder = under
+		m[wk] = w
+	}
 }
 
 // lookupUpstream resolves a hostname alone. Kept as the primitive because not
@@ -1810,7 +1918,16 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// answered 413 here and never reaches Admit, so it spends no limiter
 	// token and no bcrypt comparison. Refusing junk must not cost a real
 	// visitor their attempts.
-	loginPost := r.Method == http.MethodPost && r.URL.Path == gate.LoginPath
+	//
+	// A forward host is never a login POST here (fleet public routes spec
+	// §4.8): the hub does no gate work for it. Its row has no gate; the fleet
+	// edge holds the app's gate on its own row, renders the form and judges
+	// the password. So the body is not bounded, parsed or drained, the
+	// upstream is not re-resolved by `next` (a forward host has no path map
+	// here anyway), and the ungated-route 404 below does not fire: the POST
+	// reaches the fleet edge with its body and Content-Length intact.
+	loginPost := r.Method == http.MethodPost && r.URL.Path == gate.LoginPath &&
+		!up.route.IsForward()
 	if loginPost {
 		r.Body = http.MaxBytesReader(w, r.Body, gate.MaxFormBody)
 		if err := r.ParseForm(); err != nil {
@@ -2095,8 +2212,13 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !e.planThrottleAdmit(w, r, up) {
 		return
 	}
+	// A forward row is never cached here (fleet public routes spec §4.8): the
+	// hub cannot see the fleet edge's gate, so a gated page stored here would
+	// be served without the cookie, and an app's Carlos-Purge stops at its
+	// own box.
 	cacheable := e.cache != nil && (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
-		up.route.Kind != "status" && up.route.Kind != "static" && up.route.ImportGate == ""
+		up.route.Kind != "status" && up.route.Kind != "static" && up.route.ImportGate == "" &&
+		!up.route.IsForward()
 	var key CacheKey
 	if cacheable {
 		key = CacheKey{Host: host, Method: r.Method, Path: r.URL.Path, RawQuery: r.URL.RawQuery}
@@ -4105,10 +4227,10 @@ func enableStaticFromEnv(e *Edge, dataDir string) error {
 // channel names are validated separately, at the registry writer
 // (AddFleetBox) — they are never parsed from this env var.
 func enableTunnelsFromEnv(e *Edge) error {
-	host := os.Getenv("CARLOS_TUNNEL_HOST")
-	if host == "" {
+	if !TunnelsArmed(os.Getenv) {
 		return nil
 	}
+	host := os.Getenv("CARLOS_TUNNEL_HOST")
 	clients, err := parseTunnelClients(os.Getenv("CARLOS_TUNNEL_CLIENTS"))
 	if err != nil {
 		return err

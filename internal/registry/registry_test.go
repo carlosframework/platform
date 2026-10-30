@@ -2061,43 +2061,41 @@ func TestSetStatusNamed(t *testing.T) {
 	}
 }
 
-// TestSetFleetBoxRoundTrips mirrors TestSetTunnel's shape: SetFleetBox is a
-// narrow UPDATE on the new fleet_box column, which records which fleet box
-// is CURRENTLY serving a placed route (distinct from Region/placement
-// target, which says where the route WANTS to run).
-func TestSetFleetBoxRoundTrips(t *testing.T) {
+// TestSetFleetBoxIfRoundTrips: SetFleetBoxIf is a narrow conditional UPDATE
+// on the fleet_box column, which records which fleet box is CURRENTLY
+// serving a placed route (distinct from Region/placement target, which says
+// where the route WANTS to run). The fixture stamps it and reads it back;
+// a second stamp to another active box of the same fleet moves it. Clearing
+// is not this door's (fleet public routes, Task 1): no production caller
+// ever cleared a hand row's binding.
+func TestSetFleetBoxIfRoundTrips(t *testing.T) {
 	reg := openTestRegistry(t)
-	if err := reg.Upsert(Route{Host: "demo.example", Kind: "instance", Status: "ready"}); err != nil {
+	fleetBoundRow(t, reg, "demo.example", "home", "box-1", "box-2")
+	changed, err := reg.SetFleetBoxIf("demo.example", "home", "box-2")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.SetFleetBox("demo.example", "pi-1"); err != nil {
-		t.Fatal(err)
+	if !changed {
+		t.Fatal("SetFleetBoxIf to another active box of the row's fleet changed nothing")
 	}
 	got, err := reg.Get("demo.example")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.FleetBox != "pi-1" {
-		t.Fatalf("FleetBox = %q, want pi-1", got.FleetBox)
-	}
-	if err := reg.SetFleetBox("demo.example", ""); err != nil {
-		t.Fatal(err)
-	}
-	got, err = reg.Get("demo.example")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.FleetBox != "" {
-		t.Fatalf("SetFleetBox clear failed: %q", got.FleetBox)
+	if got.FleetBox != "box-2" {
+		t.Fatalf("FleetBox = %q, want box-2", got.FleetBox)
 	}
 }
 
-// Same contract as TestSetTunnelUnknownHostErrors: a human/reconciler typo'd
-// host must get a refusal, not a silent no-op.
-func TestSetFleetBoxUnknownHostErrors(t *testing.T) {
+// A binding whose row is gone simply no longer applies (spec §4.5): an
+// unknown host is no change, not an error. This retires SetFleetBox's
+// "error on an unmatched host" contract, which only a typing human needed,
+// and no human types this one.
+func TestSetFleetBoxIfUnknownHostIsNoChange(t *testing.T) {
 	reg := openTestRegistry(t)
-	if err := reg.SetFleetBox("nope.example.com", "pi-1"); err == nil {
-		t.Fatal("SetFleetBox on an unknown host: got nil error, want one")
+	changed, err := reg.SetFleetBoxIf("nope.example.com", "home", "box-1")
+	if err != nil || changed {
+		t.Fatalf("SetFleetBoxIf on an unknown host = %v, %v; want false, nil", changed, err)
 	}
 }
 
@@ -2106,14 +2104,9 @@ func TestSetFleetBoxUnknownHostErrors(t *testing.T) {
 // pass stamped.
 func TestUpsertPreservesFleetBox(t *testing.T) {
 	reg := openTestRegistry(t)
-	base := Route{Host: "demo.example", Kind: "instance", Status: "ready"}
-	if err := reg.Upsert(base); err != nil {
-		t.Fatal(err)
-	}
-	if err := reg.SetFleetBox("demo.example", "pi-1"); err != nil {
-		t.Fatal(err)
-	}
+	base := fleetBoundRow(t, reg, "demo.example", "home", "box-1")
 	// A full-row re-Upsert with zero-value FleetBox must not unbind.
+	base.FleetBox = ""
 	if err := reg.Upsert(base); err != nil {
 		t.Fatal(err)
 	}
@@ -2121,11 +2114,11 @@ func TestUpsertPreservesFleetBox(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.FleetBox != "pi-1" {
+	if got.FleetBox != "box-1" {
 		t.Fatalf("Upsert clobbered FleetBox: %q", got.FleetBox)
 	}
 	// An explicit non-empty value still wins.
-	base.FleetBox = "pi-2"
+	base.FleetBox = "box-2"
 	if err := reg.Upsert(base); err != nil {
 		t.Fatal(err)
 	}
@@ -2133,19 +2126,8 @@ func TestUpsertPreservesFleetBox(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.FleetBox != "pi-2" {
+	if got.FleetBox != "box-2" {
 		t.Fatalf("FleetBox = %q, want an explicit Upsert value to win", got.FleetBox)
-	}
-	// Clearing has exactly one door: SetFleetBox(host, "").
-	if err := reg.SetFleetBox("demo.example", ""); err != nil {
-		t.Fatal(err)
-	}
-	got, err = reg.Get("demo.example")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.FleetBox != "" {
-		t.Fatalf("SetFleetBox clear failed: %q", got.FleetBox)
 	}
 }
 

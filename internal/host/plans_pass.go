@@ -203,10 +203,11 @@ func planRateCeilingFor(rt registry.Route) ratelimit.Ceiling {
 const planAwakeCeiling = 15 * time.Minute
 
 // planThrottleFor is the route's account's plan throttle when one is in
-// force: an instance route, plans on, a record with a throttle, before its
-// Until. Anything else is (zero, false).
+// force: an instance or forward route (fleet public routes §4.8: the hub
+// throttles a forward row's account), plans on, a record with a throttle,
+// before its Until. Anything else is (zero, false).
 func planThrottleFor(rt registry.Route) (plans.Throttle, bool) {
-	if rt.Kind != "instance" {
+	if rt.Kind != "instance" && !rt.IsForward() {
 		return plans.Throttle{}, false
 	}
 	snap := planLimits.Load()

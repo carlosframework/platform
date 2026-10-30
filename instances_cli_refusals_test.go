@@ -55,3 +55,60 @@ func TestInstancesListPrintsTheRefusalReason(t *testing.T) {
 		t.Fatalf("the list lacks the refusal:\n%s", out.String())
 	}
 }
+
+// The REASON cell of a held host (fleet public routes spec §4.3 step 4;
+// FPR-C08): the console's route_held sentence shows after a config refusal
+// and before a rollout reason, and reaches the table.
+func TestReasonCellNamesTheHeldHost(t *testing.T) {
+	const held = "another route on the router holds this name, so requests do not reach fleet home. the deployment's operator can remove that route"
+	for _, c := range []struct {
+		name, body, want string
+	}{
+		{"held", `{"host":"shop.example.com","route_held":"` + held + `"}`, held},
+		{"a config refusal outranks it", `{"host":"shop.example.com","route_held":"` + held + `","config_refusal":{"reason":"store_error"}}`,
+			"config refused: store_error. run journalctl -u carlos-edge and check for config guard lines"},
+		{"it outranks a rollout reason", `{"host":"shop.example.com","route_held":"` + held + `","rollout":{"installed":"v2","serving":"v1","awake":true,"held_by":"v2"}}`, held},
+		{"an older console", `{"host":"shop.example.com"}`, ""},
+	} {
+		var r apiInstanceRecord
+		if err := json.Unmarshal([]byte(c.body), &r); err != nil {
+			t.Fatalf("%s: decode %s: %v", c.name, c.body, err)
+		}
+		if got := reasonCell(r); got != c.want {
+			t.Errorf("%s: reasonCell = %q, want %q", c.name, got, c.want)
+		}
+	}
+	var r apiInstanceRecord
+	if err := json.Unmarshal([]byte(`{"host":"shop.example.com","route_held":"`+held+`"}`), &r); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	printInstancesList(&out, []apiInstanceRecord{r})
+	if !strings.Contains(out.String(), held) {
+		t.Fatalf("the table has no held-host reason:\n%s", out.String())
+	}
+}
+
+// Controller ruling 3: route_held is console text, printed only when it is
+// fit for a terminal (cleanConsoleText, cleanPlace's rule): one with a
+// control character or an escape is not printed, and the cell falls
+// through to what it would say without it.
+func TestReasonCellCleansTheHeldHost(t *testing.T) {
+	for _, c := range []struct {
+		name, body, want string
+	}{
+		{"an escape", "{\"host\":\"shop.example.com\",\"route_held\":\"held \\u001b[31mred\"}", ""},
+		{"a newline", "{\"host\":\"shop.example.com\",\"route_held\":\"held\\nforged line\"}", ""},
+		{"a bidi override", "{\"host\":\"shop.example.com\",\"route_held\":\"held \\u202e\"}", ""},
+		{"falls through to the rollout reason", "{\"host\":\"shop.example.com\",\"route_held\":\"\\u0007\",\"rollout\":{\"installed\":\"v2\",\"serving\":\"v1\",\"awake\":true,\"held_by\":\"v2\"}}",
+			"held: build v2 failed on this box"},
+	} {
+		var r apiInstanceRecord
+		if err := json.Unmarshal([]byte(c.body), &r); err != nil {
+			t.Fatalf("%s: decode %s: %v", c.name, c.body, err)
+		}
+		if got := reasonCell(r); got != c.want {
+			t.Errorf("%s: reasonCell = %q, want %q", c.name, got, c.want)
+		}
+	}
+}

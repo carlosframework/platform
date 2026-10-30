@@ -3452,6 +3452,11 @@ type apiInstanceRecord struct {
 	// absent from an older console and for an instance no box refuses.
 	ConfigRefusal  *apiConfigRefusal `json:"config_refusal,omitempty"`
 	RefusalsCapped bool              `json:"refusals_capped,omitempty"`
+	// RouteHeld is the console's held-host sentence (FPR-C08): the record
+	// is placed on a fleet and another route on the hub holds its host, so
+	// requests do not reach the fleet. Absent from an older console and for
+	// every other instance.
+	RouteHeld string `json:"route_held,omitempty"`
 }
 
 // apiConfigRefusal mirrors the console's configRefusalView

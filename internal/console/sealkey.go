@@ -198,7 +198,7 @@ func (s *Server) deploymentSealKey() (*ecdh.PublicKey, error) {
 
 // backfillAppPlacements writes the placement column from routes for every
 // live app whose column is empty and whose routes say fleet/<f>
-// (fleetFromRoutes), so the column becomes the one authority (spec §5.2 step
+// (legacyFleetFromRoutes, which skips forward rows), so the column becomes the one authority (spec §5.2 step
 // 2). It does not change any answer appPlacement gives: appPlacement already
 // falls back to the same routes for those apps. That is why it need not
 // finish before the first seal (plan ruling R-1).
@@ -241,7 +241,7 @@ func (s *Server) backfillAppPlacements(ctx context.Context) error {
 				errs = append(errs, fmt.Errorf("%s/%s: %w", acct.Sqid, app, err))
 				continue
 			}
-			if placed != "" || fleetFromRoutes(routes, acct.Sqid, app) == "" {
+			if placed != "" || legacyFleetFromRoutes(routes, acct.Sqid, app) == "" {
 				continue
 			}
 			if backfillPlacementBeforeWrite != nil {
@@ -277,7 +277,7 @@ func (s *Server) backfillApp(ctx context.Context, reg consoleRegistry, acct Acco
 	if err != nil {
 		return "", err
 	}
-	target := fleetFromRoutes(routes, acct.Sqid, app)
+	target := legacyFleetFromRoutes(routes, acct.Sqid, app)
 	if target == "" {
 		return "", nil
 	}

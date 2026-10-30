@@ -165,13 +165,16 @@ func seedAction(rec Record, row *registry.Route, cfg ReconcileConfig, nested fun
 // is gone, with the same authority: a Provisioned row of this pass's own
 // kind and scope, not a running operation's participant, through
 // claimRetire (reg.Delete, which the activator follows by stopping it). It
-// also requires the row to be this record's (account and app). A row it
-// may not remove is left alone, logged, and the seed stays aborted.
+// also requires the row to be this record's (account and app), and never
+// removes a forward row, which is the forward phase's alone (fleet public
+// routes spec §4.3; reg.Delete refuses one too, but a ClaimRetire hook
+// would not). A row it may not remove is left alone, logged, and the seed
+// stays aborted.
 //
 // Only --from seeds: an import's row is the instance the import replaces,
 // which its rollback restores (Plan 7) and never removes.
 func retireAbortedSeedRow(ctx context.Context, reg *registry.Registry, cfg ReconcileConfig, rec Record, rt registry.Route) {
-	if rt.Kind == SidecarKind || !rt.Provisioned || !cfg.inScope(rt.Region, rt.Pool, everywhereRoute(rt)) ||
+	if rt.Kind == SidecarKind || rt.IsForward() || !rt.Provisioned || !cfg.inScope(rt.Region, rt.Pool, everywhereRoute(rt)) ||
 		rt.Account != rec.Account || rt.App != rec.App {
 		log.Printf("provision: %s: aborted seed %s has a row this pass may not remove; leaving the seed aborted", rec.Host, rec.Seed.ID)
 		return
@@ -339,8 +342,15 @@ func purgeAbortedFromLocal(ctx context.Context, reg *registry.Registry, cfg Reco
 // journal's: when another record won the host, or the journal's record is
 // out of scope, the host stays handled, so no other record touches the
 // row. Every other case leaves the host alone this pass, logged.
+//
+// neither holds the hosts the pass gives neither row (fleet public routes
+// spec §4.3: armed, an in-scope record and a fleet record both name the
+// host). Their journals are not resolved at all, neither finished nor
+// rolled back: the host stays handled and journaled, so its row and its
+// journal row stay exactly as they are until a pass on which the collision
+// is gone. Nil (dormant): none.
 func journalPass(ctx context.Context, s release.Store, reg *registry.Registry, cfg ReconcileConfig,
-	recs map[string]Record, readFailed bool, protect map[string]bool) (handled, journaled map[string]bool, ok bool) {
+	recs map[string]Record, readFailed bool, protect, neither map[string]bool) (handled, journaled map[string]bool, ok bool) {
 	handled, journaled = map[string]bool{}, map[string]bool{}
 	rows, err := reg.ImportJournals()
 	if err != nil {
@@ -350,6 +360,10 @@ func journalPass(ctx context.Context, s release.Store, reg *registry.Registry, c
 	for _, j := range rows {
 		journaled[j.Host] = true
 		handled[j.Host] = true // cleared below for the two cases the loop converges
+		if neither[j.Host] {
+			log.Printf("provision: %s: import %s left alone this pass: a fleet record names this host too; its journal waits until only one record does", j.Host, j.SeedID)
+			continue
+		}
 		if cfg.Seeds == nil {
 			log.Printf("provision: %s: import %s is journaled, but this box cannot act on imports; its row is left alone", j.Host, j.SeedID)
 			continue

@@ -228,11 +228,36 @@ func (s *Server) handleAPIFleetNew(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusInternalServerError, "could not reach the fleet registry")
 		return
 	}
-	created, err := reg.CreateFleet(registry.Fleet{Name: name, Account: acct.Sqid, Bucket: bucket})
+	// The fleet forward floor's barrier (fleetfloor.go): no fleet is created
+	// while a system channel pointer is below the floor, judged under
+	// fleetFloorMu through the write. A name that already has a row creates
+	// no fleet, so it skips the barrier and goes to the existing-row answer
+	// below (another account's: 409; the caller's own: the owner record
+	// repair, Task 9 R1 P2). This read only routes the request: for a name
+	// with no row, CreateFleet's atomic insert still decides who wins, and
+	// a loser (a row that appeared since this read) takes the same
+	// existing-row answer.
+	existing, err := reg.GetFleet(name)
 	if err != nil {
-		log.Printf("console: fleet new %s/%s: %v", acct.Sqid, name, err)
+		log.Printf("console: fleet new %s/%s: read existing: %v", acct.Sqid, name, err)
 		jsonError(w, http.StatusInternalServerError, "could not create the fleet — try again")
 		return
+	}
+	created := false
+	if existing == nil {
+		var refused *doorRefusal
+		created, refused, err = s.createFleetAboveTheFloor(r.Context(), func() (bool, error) {
+			return reg.CreateFleet(registry.Fleet{Name: name, Account: acct.Sqid, Bucket: bucket})
+		})
+		if refused != nil {
+			jsonError(w, refused.Status, refused.Msg)
+			return
+		}
+		if err != nil {
+			log.Printf("console: fleet new %s/%s: %v", acct.Sqid, name, err)
+			jsonError(w, http.StatusInternalServerError, "could not create the fleet — try again")
+			return
+		}
 	}
 	view := fleetView{Name: name, Bucket: bucket, Boxes: []fleetBoxView{}}
 	if created {
@@ -587,7 +612,7 @@ func (s *Server) appPlacement(reg consoleRegistry, acct *Account, app string) (s
 	if err != nil {
 		return "", err
 	}
-	return fleetFromRoutes(routes, acct.Sqid, app), nil
+	return legacyFleetFromRoutes(routes, acct.Sqid, app), nil
 }
 
 // staleSealedRefusal is FSK-C47: a move refused because the app has sealed
@@ -605,8 +630,8 @@ func staleSealedRefusal(app string, vars []string) string {
 const placeInstancesFailed = "could not update this app's instances — try again"
 
 // placeAppTarget is placement's whole mechanism, and the ONLY place it
-// lives: repoints where an app's routes (and its already-provisioned
-// instances) should run. target "" clears placement back to
+// lives: repoints where an app's already-provisioned instances (and every
+// instance created after) should run. target "" clears placement back to
 // platform-served/unconstrained; any other value must parse as
 // "fleet/<name>" (registry.FleetPlacement) naming a fleet acct ITSELF owns —
 // placing onto another account's fleet is refused with the same
@@ -630,39 +655,35 @@ const placeInstancesFailed = "could not update this app's instances — try agai
 // error there would turn this door into an oracle for which fleet names exist
 // in someone else's account.
 //
-// THE TRIPWIRE this function exists to close: placement is stored in
-// Route.Region (SetPlacement) AND, separately, in every one of the app's
-// already-provisioned instance records' Region field
-// (provision.SetRecordRegion) — both are read by provision.Reconcile's
-// filter (rec.Region != cfg.Region) on a fleet box running
-// CARLOS_REGION=fleet/<name>. Stamping routes here does NOT, by itself,
-// repoint where a NEW instance provisions — instance-create validates its
-// Region from the REQUEST BODY (handleAPIInstanceCreate, apiinstances.go),
-// and provision.ValidRegion's shape (no "/") would refuse a "fleet/<name>"
-// value outright if it somehow arrived that way. A new instance inheriting
-// placement is a SEPARATE mechanism (appPlacement, above, consulted by
-// handleAPIInstanceCreate directly) — spec's "one flag on the app, all its
+// THE TRIPWIRE this function exists to close: placement is stored in every
+// one of the app's already-provisioned instance records' Region field
+// (provision.SetRecordRegion), which provision.Reconcile's filter
+// (rec.Region != cfg.Region) reads on every box, a fleet box running
+// CARLOS_REGION=fleet/<name> included. A NEW instance inheriting placement
+// is a SEPARATE mechanism (appPlacement, above, consulted by
+// handleAPIInstanceCreate directly): spec's "one flag on the app, all its
 // instances follow". What THIS function's record write closes is the gap
 // that inheritance cannot: every instance that ALREADY EXISTS at the moment
 // placement changes. Inheritance only ever applies going forward, at
 // create time, so without the write below an already-provisioned record
-// would stay filed under its old region forever — silently exempt from a
+// would stay filed under its old region forever, silently exempt from a
 // placement change the caller was just told succeeded.
 //
-// ORDER MATTERS: routes are stamped BEFORE records, never the reverse.
-// provision.Reconcile's adoption pass (reconcile.go:265) retires a route
-// whose Region no longer matches what it minted the route from; a
-// records-first ordering would open a window in which a reconcile pass —
-// running concurrently, on either the OLD or the NEW fleet's box — could
-// see a record already repointed to the new target while the route still
-// names the old one, and read that route as no longer wanted, deleting a
-// route that is still live. Stamping routes first means the route is
-// always ahead of (or equal to) any record a concurrent reconcile pass
-// would compare it against, never behind.
+// A place onto a fleet writes no registry row (fleet public routes spec
+// §4.7, ruling Q5). The rows follow the records: each box's instance pass
+// retires the row of a record that left its scope and mints the row of one
+// that entered it, and on the console's box (the hub) the forward phase
+// mints the app's forward row once the instance row is gone. A row this
+// function stamped would be a placed row that no pass minted and none
+// retires, so it stamps none, and a row at the host that is not a forward
+// row is left as it is and named on the instance list (FPR-C08,
+// forwardHeldReason). An unplace writes one thing to rows: it clears a
+// legacy fleet placement from the app's non-forward rows
+// (clearLegacyPlacement), before the records, so the empty column it
+// writes cannot be read back as the old fleet from those rows.
 //
 // A console with no deployment bucket configured (cfg.Releases == nil)
-// refuses the whole request rather than silently doing the routes-only
-// half.
+// refuses the whole request: it has no records to stamp.
 func (s *Server) placeAppTarget(ctx context.Context, acct *Account, app, target string) (status int, errMsg string) {
 	// apps place is cut once the hostname history is active or invalidated
 	// (nearest-region never-reuse spec §5): S3, before the temporary-app
@@ -729,9 +750,8 @@ func (s *Server) placeAppTarget(ctx context.Context, acct *Account, app, target 
 	// from these reads through the last write: every console create of an
 	// instance record takes it (createRecordWithLifetime,
 	// createRecordMarked), so a first ship that lands during the place cannot
-	// put a record under it. SetRecordRegion and registry.SetPlacement refuse
-	// a runtime row again in the write itself, and SetRecordRegion an HA
-	// record under its CAS (final review F3).
+	// put a record under it. SetRecordRegion refuses a runtime record again
+	// in the write itself, and an HA record under its CAS (final review F3).
 	//
 	// The account lock comes first (applocks.go: account, then app). The
 	// sealed-values check below reads the app's bundles for the target's key
@@ -778,12 +798,9 @@ func (s *Server) placeAppTarget(ctx context.Context, acct *Account, app, target 
 	}
 
 	// The store-of-record write (2026-08-06 ruling): appPlacement consults
-	// THIS before it ever walks a route. It has to land before routes/records
-	// are stamped below, not after — the same "never observe an app in a
-	// getting-placed state that some OTHER path already trusts" reasoning
-	// the ORDER MATTERS paragraph above applies to routes-before-records, one
-	// step earlier: a concurrent instance-create must never inherit a target
-	// this request has not actually committed to.
+	// THIS before it ever walks a route. It has to land before the records
+	// are stamped below, not after: a concurrent instance-create must never
+	// inherit a target this request has not actually committed to.
 	if s.cfg.HostClaim {
 		if s.cfg.ClaimPlacement == nil {
 			return http.StatusServiceUnavailable, claimResponseUnavailable
@@ -816,22 +833,9 @@ func (s *Server) placeAppTarget(ctx context.Context, acct *Account, app, target 
 		log.Printf("console: place %s/%s: set placement: %v", acct.Sqid, app, err)
 		return http.StatusInternalServerError, "could not record placement — try again"
 	}
-
-	routes, err := reg.List()
-	if err != nil {
-		log.Printf("console: place %s/%s: list routes: %v", acct.Sqid, app, err)
-		return http.StatusBadGateway, "could not read the app's routes — try again"
-	}
-	for _, rt := range routes {
-		if rt.Account != acct.Sqid || rt.App != app {
-			continue
-		}
-		if err := reg.SetPlacement(rt.Host, target); err != nil {
-			if errors.Is(err, registry.ErrRuntimePlacement) {
-				return http.StatusConflict, rootfsPlaceWords
-			}
-			log.Printf("console: place %s/%s: set placement on %s: %v", acct.Sqid, app, rt.Host, err)
-			return http.StatusBadGateway, "could not update every route — try again"
+	if target == "" {
+		if status, msg := clearLegacyPlacement(reg, acct.Sqid, app); status != 0 {
+			return status, msg
 		}
 	}
 
@@ -874,6 +878,41 @@ func (s *Server) placeAppTarget(ctx context.Context, acct *Account, app, target 
 			}
 			log.Printf("console: place %s/%s: stamp instance %s: %v", acct.Sqid, app, host, err)
 			return http.StatusBadGateway, "could not update every instance — try again"
+		}
+	}
+	return 0, ""
+}
+
+// clearLegacyPlacement is an unplace's one row write (controller ruling 1):
+// every non-forward row of sqid/app on the console's box whose Region names
+// a fleet loses it (registry.SetPlacement(host, ""), whose statement skips a
+// forward row). The column an unplace writes is "", which appPlacement and
+// the startup backfill read as "never placed" and then fall back to the
+// rows (legacyFleetFromRoutes), so a legacy placed row left as it was would
+// hand the app its old fleet back. A place onto a fleet writes no row, and
+// neither does this for a row that is not fleet-placed or is a forward row,
+// which the hub's pass retires. A row that became a forward row after the
+// listing is left to the hub (ErrForwardRow).
+func clearLegacyPlacement(reg consoleRegistry, sqid, app string) (int, string) {
+	routes, err := reg.List()
+	if err != nil {
+		log.Printf("console: place %s/%s: list routes: %v", sqid, app, err)
+		return http.StatusBadGateway, "could not read the app's routes — try again"
+	}
+	for _, rt := range routes {
+		if rt.IsForward() || rt.Account != sqid || rt.App != app {
+			continue
+		}
+		if _, placed := registry.FleetPlacement(rt.Region); !placed {
+			continue
+		}
+		switch err := reg.SetPlacement(rt.Host, ""); {
+		case err == nil, errors.Is(err, registry.ErrForwardRow):
+		case errors.Is(err, registry.ErrRuntimePlacement):
+			return http.StatusConflict, rootfsPlaceWords
+		default:
+			log.Printf("console: place %s/%s: clear the placement of %s: %v", sqid, app, rt.Host, err)
+			return http.StatusBadGateway, "could not update every route — try again"
 		}
 	}
 	return 0, ""

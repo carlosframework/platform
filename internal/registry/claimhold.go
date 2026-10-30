@@ -19,7 +19,11 @@ func (r *Registry) SetClaimHold(ctx context.Context, host string, owner ClaimOwn
 		return err
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, `UPDATE routes SET hold_op=? WHERE host=? AND claim_incarnation=? AND claim_stamp=? AND claim_owner=? AND claim_row_id=? AND hold_op=?`, next, host, owner.ClaimIncarnation, owner.ClaimStamp, owner.ClaimOwner, owner.ClaimRowID, expected)
+	// A forward row is never claim-held (fleet public routes spec §4.2).
+	if err := forwardAt(tx, host); err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE routes SET hold_op=? WHERE host=? AND kind <> 'forward' AND claim_incarnation=? AND claim_stamp=? AND claim_owner=? AND claim_row_id=? AND hold_op=?`, next, host, owner.ClaimIncarnation, owner.ClaimStamp, owner.ClaimOwner, owner.ClaimRowID, expected)
 	if err != nil {
 		return err
 	}

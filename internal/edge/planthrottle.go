@@ -49,10 +49,12 @@ func (e *Edge) notePlanThrottled(rt registry.Route, what string) {
 }
 
 // planThrottleOf is the route's throttle when one applies to this request.
+// An instance or a forward row (fleet public routes §4.8: the hub throttles
+// a forward row's account; the fleet edge sees it only over the tunnel).
 // Door, hop-door and tunnel callers are exempt, as from the rate limit.
 func (e *Edge) planThrottleOf(r *http.Request, up upstream) (plans.Throttle, bool) {
 	f := e.planThrottle.Load()
-	if f == nil || up.route.Kind != "instance" {
+	if f == nil || (up.route.Kind != "instance" && !up.route.IsForward()) {
 		return plans.Throttle{}, false
 	}
 	if _, door := doorCallerFrom(r.Context()); door || hopDoorFrom(r.Context()) || fromTunnel(r.Context()) {
@@ -95,10 +97,11 @@ func (e *Edge) planUpgradeAdmit(w http.ResponseWriter, r *http.Request, up upstr
 // account without plans keeps its request exactly as it was. The caller
 // registers BEFORE asking the throttle (Astra plans-4c finding 2): the host
 // publishes a throttle and then closes, so either this request sees the
-// throttle, or it is registered when the close comes.
+// throttle, or it is registered when the close comes. An instance or a
+// forward row, tracked at the hub (fleet public routes §4.8).
 func (e *Edge) trackUpgrade(r *http.Request, up upstream) (*http.Request, func()) {
 	g := e.planGoverned.Load()
-	if g == nil || up.route.Kind != "instance" || !(*g)(up.route) {
+	if g == nil || (up.route.Kind != "instance" && !up.route.IsForward()) || !(*g)(up.route) {
 		return r, func() {}
 	}
 	acct := release.RouteAccount(up.route)

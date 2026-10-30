@@ -303,8 +303,19 @@ func TestBackfillWithoutAStoreOrRegistryDoesNothing(t *testing.T) {
 }
 
 // Astra R1 finding 13: the retry the 500 asks for repairs the record.
+//
+// The repair creates no fleet, so the fleet-create barrier (fleetfloor.go)
+// does not stand in its way (fleet public routes Task 9 R1 P2): with a
+// system channel below the fleet forward floor, or a pointer that cannot
+// be read, the retry still repairs.
 func TestFleetCreateRetryRepairsAFailedOwnerRecord(t *testing.T) {
-	fx, token, spy := fleetOwnerFixture(t, "code-owner-retry")
+	for _, barrier := range []string{"none", "below-the-floor", "unreadable-pointer"} {
+		t.Run(barrier, func(t *testing.T) { fleetCreateRetryRepairs(t, barrier) })
+	}
+}
+
+func fleetCreateRetryRepairs(t *testing.T, barrier string) {
+	fx, token, spy := fleetOwnerFixture(t, "code-owner-retry-"+barrier)
 	key := release.FleetOwnerKey(fx.sqid, "home")
 	spy.failPuts = 1
 	u := fleetsURL(fx, fx.sqid) + "/new"
@@ -312,6 +323,20 @@ func TestFleetCreateRetryRepairsAFailedOwnerRecord(t *testing.T) {
 	status, body := postJSON(t, u, req, token)
 	if status != http.StatusInternalServerError || body["error"] != "could not create the fleet — try again" {
 		t.Fatalf("create with a failing record write = %d %v, want 500 with the failed-create sentence", status, body)
+	}
+	// After the row is written, a condition that refuses a new fleet.
+	switch barrier {
+	case "below-the-floor":
+		fcPublish(t, fx, "stable", "v0.31.0")
+	case "unreadable-pointer":
+		if _, err := fx.rel.Put(t.Context(), release.SystemPointerKey("router", "stable"), []byte("not a pointer"), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if barrier != "none" {
+		if st, _, err := fcCreate(fx, token, "away"); err != nil || st == http.StatusOK {
+			t.Fatalf("a new fleet under barrier %s = %d, %v; want it refused", barrier, st, err)
+		}
 	}
 	reg, err := openRegistry(fx.regPath)
 	if err != nil {
@@ -364,6 +389,32 @@ func TestFleetCreateRetryRepairsAFailedOwnerRecord(t *testing.T) {
 	spy.mu.Unlock()
 	if before != 2 || after != before {
 		t.Fatalf("owner puts = %d then %d, want 2 (the failed one and the repair) and no more", before, after)
+	}
+}
+
+// A name with no row when the door reads it, taken by another account
+// before the door's insert (in the barrier's createBeforeLock seam): the
+// door's read only routes the request, CreateFleet's atomic insert
+// decides, and the loser gets "that name is taken" with no owner record
+// written for it (fleet public routes Task 9 R1 P2).
+func TestFleetCreateLosesANameTakenAfterItsRead(t *testing.T) {
+	fx, token, _ := fleetOwnerFixture(t, "code-owner-race")
+	fx.srv.fleetFloorHooks.createBeforeLock = func() {
+		reg, err := openRegistry(fx.regPath)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		if ok, err := reg.CreateFleet(registry.Fleet{Name: "home", Account: "k3x", Bucket: "home-data"}); !ok || err != nil {
+			t.Errorf("the rival create = %v, %v", ok, err)
+		}
+	}
+	status, body := postJSON(t, fleetsURL(fx, fx.sqid)+"/new", map[string]string{"name": "home", "bucket": "home-data"}, token)
+	if status != http.StatusConflict || body["error"] != "that name is taken" {
+		t.Fatalf("create that lost the name = %d %v, want 409 that name is taken", status, body)
+	}
+	if _, err := readFleetOwner(t, fx.rel, fx.sqid, "home"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("owner record for the loser: %v, want none", err)
 	}
 }
 

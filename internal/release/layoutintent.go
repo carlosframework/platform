@@ -311,6 +311,47 @@ func RegionalFloorAllows(installed, candidate string) bool {
 	return ok && c.Compare(RegionalDomainsFloor) >= 0
 }
 
+// FleetForwardFloor is the first release whose hub retires a forward row
+// (fleet public routes spec §9). An older hub serves a forward row (its
+// fleet arm keys on placement) and never retires it, so a hub rolled back
+// below this floor would keep sending a deleted or reassigned host to the
+// old fleet. While any fleet exists the console does not move a system
+// channel below it, or publish a channel's first release below it, without
+// the override (console/fleetfloor.go). Numbered at the cut: the latest
+// tag at the time of writing is v0.31.1, so this names the next minor, and
+// the first release cut from a main that carries forward rows MUST be
+// v0.32.0 (re-pinned here if the cut differs). TestFleetForwardFloorIsPinned
+// pins it.
+var FleetForwardFloor = SemVer{Major: 0, Minor: 32, Patch: 0}
+
+// FleetForwardFloorOverrideFlag is the fleet forward floor override's flag
+// name, on `carlos system update` and `carlos system rollback`. Boxes have
+// no counterpart: the floor binds the console's promotion alone.
+const FleetForwardFloorOverrideFlag = "allow-below-fleet-forward-floor"
+
+// FleetForwardFloorOverrideUsage (FPR-C05) is the override flag's help
+// text, shared by the two commands. A const cannot format, so the floor is
+// written into the text (the deck's row keeps its %s), as RD-32 writes
+// v0.31.0 above; TestFleetForwardFloorIsPinned and the copy gate hold it
+// to "v"+FleetForwardFloor.String().
+const FleetForwardFloorOverrideUsage = "allow a release below v0.32.0 while customer fleets exist. a hub on that release keeps serving fleet apps it can no longer retire"
+
+// FleetForwardFloorAllows is RegionalFloorAllows against FleetForwardFloor:
+// a channel running installed may move to candidate without the override
+// when installed is below the floor or does not parse, and when it is at
+// or above it only to a candidate whose version parses at or above it.
+// The console asks it first and lists the fleets only when it says no:
+// the floor binds only while a fleet exists. A channel with no pointer at
+// all is not installed anywhere; the console judges that case itself.
+func FleetForwardFloorAllows(installed, candidate string) bool {
+	in, ok := ParseReleaseVersion(installed)
+	if !ok || in.Compare(FleetForwardFloor) < 0 {
+		return true
+	}
+	c, ok := ParseReleaseVersion(candidate)
+	return ok && c.Compare(FleetForwardFloor) >= 0
+}
+
 // ParseReleaseVersion parses a release tag with or without its leading v.
 func ParseReleaseVersion(version string) (SemVer, bool) {
 	return ParseSemVer(strings.TrimPrefix(version, "v"))

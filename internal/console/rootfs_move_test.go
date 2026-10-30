@@ -274,8 +274,9 @@ func TestPlaceWaitsForACreateInFlight(t *testing.T) {
 
 // Round 1 finding 1, the place first: a console create of a rootfs record
 // that starts after the place's check waits for the app lock, so the place
-// lands whole (placement, route, binary record) and the new record is
-// created afterwards where it asked to be, not re-homed.
+// lands whole (placement, binary record; the route is the passes' to
+// converge, fleet public routes spec §4.7) and the new record is created
+// afterwards where it asked to be, not re-homed.
 func TestACreateWaitsForAPlaceInFlight(t *testing.T) {
 	fx, token, reg := placeRootfsWorld(t, "code-place-rootfs-place-first")
 	created := make(chan error, 1)
@@ -305,8 +306,8 @@ func TestACreateWaitsForAPlaceInFlight(t *testing.T) {
 		t.Fatal(err)
 	}
 	after := readPlaceState(t, fx, reg)
-	if after.placement != "fleet/pi" || after.routes["plain.example.com"] != "fleet/pi" {
-		t.Fatalf("the place did not land: %+v", after)
+	if after.placement != "fleet/pi" || after.routes["plain.example.com"] != "" {
+		t.Fatalf("the place did not land, or stamped the route: %+v", after)
 	}
 	for host, want := range map[string]string{"plain.example.com": "fleet/pi", rootfsMoveHost: "ie"} {
 		got, err := provision.GetRecord(context.Background(), fx.rel, fx.sqid, "shop", host)
@@ -489,13 +490,18 @@ func TestPlaceRefusesARootfsKindApp(t *testing.T) {
 	}
 	unchanged("marker read fails", fx, reg, before)
 
-	// A binary app places as before.
+	// A binary app places as before: the store and the record move, and the
+	// route is the passes' to converge (fleet public routes spec §4.7), so
+	// the place leaves it as it was.
 	fx, token, reg = placeRootfsWorld(t, "code-place-kind-binary")
 	putKindMarker(t, fx, "binary")
+	before = readPlaceState(t, fx, reg)
 	if code, msg := place(fx, token); code != http.StatusOK {
 		t.Fatalf("binary app: place = %d %s", code, msg)
 	}
-	if after := readPlaceState(t, fx, reg); after.placement != "fleet/pi" || after.routes["plain.example.com"] != "fleet/pi" {
-		t.Fatalf("binary app did not place: %+v", after)
+	after := readPlaceState(t, fx, reg)
+	if after.placement != "fleet/pi" || !maps.Equal(after.routes, before.routes) ||
+		!strings.Contains(after.records[provision.RecordKey(fx.sqid, "shop", "plain.example.com")], `"region":"fleet/pi"`) {
+		t.Fatalf("binary app did not place: before %+v\nafter %+v", before, after)
 	}
 }

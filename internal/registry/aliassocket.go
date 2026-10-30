@@ -74,8 +74,14 @@ func sameTenant(a, b Route) bool {
 }
 
 // carryAliasesTx points every platform row of src's tenant that names one
-// of olds at src's socket. It runs inside the transaction that moved src.
+// of olds at src's socket. It runs inside the transaction that moved src. A
+// forward row neither carries aliases nor is carried as one (fleet public
+// routes spec §4.2): a forward src is ErrForwardRow, and the statement never
+// matches a forward row.
 func carryAliasesTx(tx txer, src Route, olds ...string) error {
+	if src.IsForward() {
+		return ErrForwardRow
+	}
 	if !carriesAliases(src) {
 		return nil
 	}
@@ -84,7 +90,7 @@ func carryAliasesTx(tx txer, src Route, olds ...string) error {
 		if old == "" || old == src.Socket {
 			continue
 		}
-		res, err := tx.Exec(`UPDATE routes SET socket = ? WHERE platform = 1 AND host != ? AND app = ? AND `+
+		res, err := tx.Exec(`UPDATE routes SET socket = ? WHERE platform = 1 AND kind <> 'forward' AND host != ? AND app = ? AND `+
 			effectiveAccountSQL("account")+` = ? AND socket = ?`, src.Socket, src.Host, src.App, acct, old)
 		if err != nil {
 			return err
@@ -125,7 +131,8 @@ func (r *Registry) inImmediateTx(fn func(tx txer) error) error {
 // source's socket, or anything else, is no change. A refusal is an error.
 // Whether either socket exists is the caller's question: the registry does
 // not look at the filesystem. The agent's own handle only, like the import
-// journal's doors: root never repairs.
+// journal's doors: root never repairs. Either row being a forward row is
+// ErrForwardRow (fleet public routes spec §4.2).
 func (r *Registry) RepointPlatformSocket(alias, source string) (bool, error) {
 	changed := false
 	err := r.inImmediateTx(func(tx txer) error {
@@ -140,6 +147,8 @@ func (r *Registry) RepointPlatformSocket(alias, source string) (bool, error) {
 		switch {
 		case a == nil || s == nil:
 			return fmt.Errorf("registry: repoint %s onto %s: no such route", alias, source)
+		case a.IsForward() || s.IsForward():
+			return ErrForwardRow
 		case !a.Platform:
 			return fmt.Errorf("registry: repoint %s: not a platform alias", alias)
 		case !carriesAliases(*s):
@@ -149,7 +158,7 @@ func (r *Registry) RepointPlatformSocket(alias, source string) (bool, error) {
 		case a.Socket == s.Socket || a.Socket != LayoutSibling(s.Host, s.Socket):
 			return nil
 		}
-		res, err := tx.Exec(`UPDATE routes SET socket = ? WHERE host = ? AND platform = 1 AND socket = ?`, s.Socket, a.Host, a.Socket)
+		res, err := tx.Exec(`UPDATE routes SET socket = ? WHERE host = ? AND kind <> 'forward' AND platform = 1 AND socket = ?`, s.Socket, a.Host, a.Socket)
 		if err != nil {
 			return err
 		}

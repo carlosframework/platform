@@ -1385,6 +1385,16 @@ type Server struct {
 	// regionalFloorHooks are test seams around regionalFloorPublish's
 	// critical section; nil in production.
 	regionalFloorHooks regionalFloorHooks
+	// fleetFloorMu is the fleet forward floor's mutex (fleet public routes
+	// spec §9): every system pointer publication holds it from its last
+	// fleet floor judgment to its pointer write (fleetFloorPublish). It is
+	// taken before regionalMu, and nothing that holds regionalMu takes it.
+	// The fleet-create door holds it from its barrier to its registry
+	// write (createFleetAboveTheFloor). The zero value is ready.
+	fleetFloorMu sync.Mutex
+	// fleetFloorHooks are test seams around fleetFloorPublish's and the
+	// fleet-create door's critical sections; nil in production.
+	fleetFloorHooks fleetFloorHooks
 	// The trash sweep's clock (lifetimes_purge.go) and the box floor
 	// watch's memory (lifetimes_floor.go).
 	trashSweepState

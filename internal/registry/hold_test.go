@@ -415,6 +415,10 @@ func TestFingerprintSeesHoldOpChangeAndIgnoresUnheld(t *testing.T) {
 // Switch-off contract: an unheld registry hashes byte-for-byte as it did
 // before hold_op existed. The goldens were produced by the same two rows on
 // the parent commit's registry.go (8437004c^).
+// Fingerprint's golden was re-pinned once, when every row's identity (host,
+// kind, account, app) joined its encoding (fleet public routes review R1,
+// finding 1); hold_op still adds nothing while unset. SnapshotFingerprint's is
+// as produced.
 func TestFingerprintsUnchangedForUnheldRows(t *testing.T) {
 	u := openTestRegistry(t)
 	if err := u.Upsert(Route{Host: "u", Kind: "instance", Socket: "/s", App: "a", CreatedAt: 1700000000}); err != nil {
@@ -423,7 +427,7 @@ func TestFingerprintsUnchangedForUnheldRows(t *testing.T) {
 	if err := u.Upsert(Route{Host: "v", Kind: "static", Status: "starting", Hibernate: true, CreatedAt: 1700000001}); err != nil {
 		t.Fatal(err)
 	}
-	const wantF = "2:f1013971d496e9401cd6a9928a1f4e18669deda40089d2c2a8b84263b32f34c6"
+	const wantF = "2:ffab25437b4e089489344a477b12149c3b7b10d4fd8ae82b3a2e5cd53975878f"
 	const wantS = "2:149e8f668771c7493bdb7d4245fdabe03e957b0909c4daa1d037484b11064b80"
 	if got, _ := u.Fingerprint(); got != wantF {
 		t.Fatalf("Fingerprint = %s, want %s", got, wantF)

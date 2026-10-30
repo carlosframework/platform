@@ -1,0 +1,9 @@
+# Review brief: fleet public routes whole branch and census, round 2 of 3
+
+Same branch, authorities, fixed items and "what to check" as docs/superpowers/reviews/CODEX-REVIEW-BRIEF-fleet-public-routes-branch.md (read it). Round 1 findings: docs/superpowers/reviews/CODEX-FINDINGS-fleet-public-routes-branch-R1.md (P1 edge reload fingerprint misses route identity; P2 C08 a partial copy of the fleet-dispatch decision). The fix wave is e9d74dac..<this brief's parent>: c5bd0b6a (fingerprint covers host, kind, account, app, platform and a forward-row-inert bit; regressions through the production writers and the real watcher), 9f468a3c (FleetArmVerdict returns Served; Reload's fleet cases and C08 use it; the console has no eligibility rule of its own), efdab297 (census re-proposed; seal now 5f70d8e1). Fix report: .superpowers/sdd/2026-10-30-fleet-public-routes/final-fix-report.md (read its four concerns and judge them).
+
+First give one line per R1 P1/P2: resolved, partly, or not. Then check the fix wave for new breakage (in particular: does Reload's dispatch through Served stay equivalent to before for every non-forward fleet row and every platform row; is the fingerprint now complete for every input that can change admission or dispatch, and is its cost unchanged; are the re-pinned fingerprint goldens legitimate). Then census verdicts for the changed units and envelopes (Registry.Fingerprint, var fingerprintForwardInert, FleetArmVerdict, Edge.Reload, envelopes internal/edge and internal/registry, the record-write re-pin of Server.handleAPIInstanceList); the round 1 verdicts stand for the unchanged units.
+
+Severity and output as in round 1. End with exactly one verdict: READY, READY AFTER FIXES, or NOT READY.
+
+Do not edit files. Do not spawn Anthropic-model reviewers or subagents of your own. Do not run the full test suites.

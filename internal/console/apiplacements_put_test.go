@@ -881,7 +881,7 @@ func TestPlacementsRefusesBelowAPublishedChannel(t *testing.T) {
 	floor := rdFloor()
 	t.Run("a downgrade published, boxes still at the floor", func(t *testing.T) {
 		w := regionalWorldOnStable(t, "code-rdput-chan-down")
-		if p, err := w.fx.srv.rollbackHostUpdate(t.Context(), "router", "stable", "operator", false, false); err != nil || p.Current.Version != "v0.30.2" {
+		if p, err := w.fx.srv.rollbackHostUpdate(t.Context(), "router", "stable", "operator", false, false, false); err != nil || p.Current.Version != "v0.30.2" {
 			t.Fatalf("the downgrade = %+v, %v", p, err)
 		}
 		st := w.wrap()

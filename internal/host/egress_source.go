@@ -49,12 +49,15 @@ import (
 //     foreign or conflict: the activator spawns it as the agent's user);
 //   - backed by a named systemd unit (Route.Unit) that unitAsAgent says
 //     runs as the agent's user, or whose user it cannot read; or
+//   - a forward row that is not InertForward (fleet public routes spec
+//     §4.15); or
 //   - a kind or backing this code does not know (fail closed, ruling C14).
 //
 // Rows with no local process of the agent's user do not count: carlos-app@
 // unit tenants (DynamicUser), tunnel-served, addr-only, unflagged socket
-// rows run by another supervisor, static rows, and service rows (each
-// still subject to the named-unit check). A rootfs app's row is an
+// rows run by another supervisor, static rows, service rows (each still
+// subject to the named-unit check), and an inert forward row, which the hub
+// serves only over a fleet tunnel. A forward row skips only itself. A rootfs app's row is an
 // ordinary managed nested row; this check never reads Route.Runtime.
 func boxWhollyNested(rows []registry.Route, dataDir string, unitAsAgent func(unit string) (bool, error)) (ok bool, reason string) {
 	in := activator.LayoutInputs{
@@ -87,6 +90,15 @@ func boxWhollyNested(rows []registry.Route, dataDir string, unitAsAgent func(uni
 			return false, fmt.Sprintf("%s has backing %q, which this check does not know", rt.Host, rt.Backing)
 		case rt.Kind == "static" || rt.Kind == "service":
 			continue
+		case rt.Kind == registry.KindForward:
+			// A forward row (fleet public routes spec §4.15) runs nothing on
+			// this box: the hub forwards it over a fleet tunnel. An inert one
+			// skips only itself. One with any column a local process would
+			// need is refused, never skipped.
+			if rt.InertForward() {
+				continue
+			}
+			return false, rt.Host + " is a forward row with a local backend"
 		case rt.Kind != "instance":
 			return false, fmt.Sprintf("%s is a %q row, which this check does not know", rt.Host, rt.Kind)
 		case activator.ActivatorManaged(rt):

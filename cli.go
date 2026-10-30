@@ -100,6 +100,77 @@ func addWrite(r *registry.Registry, host string, route registry.Route) error {
 	return err
 }
 
+// forwardRouteRefusal is FPR-C01 for a forward row (fleet public routes spec
+// §4.2): the hub's forward phase owns it, so `carlos add`, `route` and
+// `remove` name the app and its fleet and send the operator to the record.
+func forwardRouteRefusal(rt registry.Route) string {
+	fleet, _ := registry.FleetPlacement(rt.Region)
+	return fmt.Sprintf("%s is app %s on fleet %s. its route follows the app's instance record, so change the app instead: carlos apps place or carlos instances delete", rt.Host, rt.App, fleet)
+}
+
+// refuseForwardRoute prints FPR-C01 and exits 1 when rt is a forward row.
+func refuseForwardRoute(rt *registry.Route) {
+	if rt != nil && rt.IsForward() {
+		fmt.Fprintln(os.Stderr, forwardRouteRefusal(*rt))
+		os.Exit(1)
+	}
+}
+
+// refuseForwardWrite is the answer to a write the registry refused with
+// ErrForwardRow: a forward row took the host after this verb read it. The row
+// is read again for FPR-C01's app and fleet; any other error is returned.
+func refuseForwardWrite(r *registry.Registry, host string, err error) error {
+	if !errors.Is(err, registry.ErrForwardRow) {
+		return err
+	}
+	if rt, gerr := r.Get(host); gerr == nil {
+		refuseForwardRoute(rt)
+	}
+	return err
+}
+
+// refuseForwardTargets refuses a carlos route invocation whose target is a
+// forward row, before any other check: the --host row, or, for an --app
+// batch, every row the batch selects (app and account filter), FPR-C01 for
+// each forward one and the whole batch refused.
+func refuseForwardTargets(r *registry.Registry, host, app string, account func() string) {
+	if host != "" {
+		rt, err := r.Get(host)
+		if err != nil {
+			log.Fatal(err)
+		}
+		refuseForwardRoute(rt)
+		return
+	}
+	routes, err := r.List()
+	if err != nil {
+		log.Fatal(err)
+	}
+	want := account()
+	refused := false
+	for _, rt := range routes {
+		if rt.App != app || !rt.IsForward() || (want != "" && release.RouteAccount(rt) != want) {
+			continue
+		}
+		fmt.Fprintln(os.Stderr, forwardRouteRefusal(rt))
+		refused = true
+	}
+	if refused {
+		os.Exit(1)
+	}
+}
+
+// refuseForwardBatch is refuseForwardWrite for a batch write: the registry
+// refused it whole, so FPR-C01 names whichever host is now a forward row.
+func refuseForwardBatch(r *registry.Registry, hosts []string, err error) {
+	if !errors.Is(err, registry.ErrForwardRow) {
+		return
+	}
+	for _, h := range hosts {
+		_ = refuseForwardWrite(r, h, err)
+	}
+}
+
 // addBeforeWrite is a test seam: when set, runAdd calls it between its read
 // of the row and its write. Nil outside tests.
 var addBeforeWrite func(host string)
@@ -216,6 +287,19 @@ func runAdd(args []string) {
 		log.Fatal("usage: carlos add [flags] <host>")
 	}
 	host := fs.Arg(0)
+	// A forward row is refused before every other check (fleet public routes
+	// spec §4.2): FPR-C01 takes precedence on a forward target. The row read
+	// here is also the one the checks below validate the resulting row
+	// against.
+	r, err := registry.Open(*reg)
+	if err != nil {
+		log.Fatal(err)
+	}
+	existing, err := r.Get(host)
+	if err != nil {
+		log.Fatal(err)
+	}
+	refuseForwardRoute(existing)
 	if err := addRail(host, *kind); err != nil {
 		log.Fatalf("add %s: %v", host, err)
 	}
@@ -259,20 +343,13 @@ func runAdd(args []string) {
 		log.Fatalf("add %s: --backing unit with --unit %s: a unit-backed route's process is the carlos-app@%s unit the platform derives and already restarts, "+
 			"so a second unit name here would be two answers to one question — drop one of the two flags", host, *unit, host)
 	}
-	// Opened here, before the default-socket and flag-combination guards
-	// below, so both validate the ROW THAT WOULD RESULT rather than the raw
-	// flags on this invocation: a bare re-add of an existing stamped route
-	// (e.g. `carlos add -app relay -channel edge relay.example.com`, no
-	// --unit) still names a unit via the existing row, and must not slip
-	// past the guards that exist to keep a stamped row in StampShape.
-	r, err := registry.Open(*reg)
-	if err != nil {
-		log.Fatal(err)
-	}
-	existing, err := r.Get(host)
-	if err != nil {
-		log.Fatal(err)
-	}
+	// The row read at the top (existing), before the default-socket and
+	// flag-combination guards below, so both validate the ROW THAT WOULD
+	// RESULT rather than the raw flags on this invocation: a bare re-add of
+	// an existing stamped route (e.g. `carlos add -app relay -channel edge
+	// relay.example.com`, no --unit) still names a unit via the existing row,
+	// and must not slip past the guards that exist to keep a stamped row in
+	// StampShape.
 	effectiveUnit := *unit
 	if effectiveUnit == "" && existing != nil {
 		effectiveUnit = existing.Unit
@@ -459,7 +536,7 @@ func runAdd(args []string) {
 		addBeforeWrite(host)
 	}
 	if err := addWrite(r, host, route); err != nil {
-		log.Fatal(err)
+		log.Fatal(refuseForwardWrite(r, host, err))
 	}
 	if existing != nil {
 		fmt.Printf("%s %s (existing route)\n", colorFor(os.Stdout).ok("updated"), host)
@@ -480,9 +557,16 @@ func runRemove(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
+	// A forward row is the hub's forward phase's (fleet public routes spec
+	// §4.2): FPR-C01, before the delete.
+	existing, err := r.Get(fs.Arg(0))
+	if err != nil {
+		log.Fatal(err)
+	}
+	refuseForwardRoute(existing)
 	// Data-safe by contract: stops routing the host, never touches its DB.
 	if err := r.Delete(fs.Arg(0)); err != nil {
-		log.Fatal(err)
+		log.Fatal(refuseForwardWrite(r, fs.Arg(0), err))
 	}
 	fmt.Printf("%s %s\n", colorFor(os.Stdout).ok("removed"), fs.Arg(0))
 }
@@ -783,6 +867,28 @@ func runRoute(args []string) {
 	if *host != "" && *app != "" {
 		log.Fatal("route: --host and --app are mutually exclusive — name the one route, or the app whose routes to move\n\n" + usage)
 	}
+	r, err := registry.Open(*regPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer r.Close()
+	// --account-id supersedes --account here as everywhere, including over
+	// the "all" escape hatch: someone who names one account by its sqid
+	// means that account, not every account, whatever --account happens to
+	// still hold from a script's defaults.
+	appAccount := func() string {
+		if strings.TrimSpace(*acctIDFilter) != "" {
+			return resolveAccount(*regPath, "", *acctIDFilter)
+		}
+		if !strings.EqualFold(*acctFilter, "all") {
+			return resolveAccount(*regPath, *acctFilter, "")
+		}
+		return ""
+	}
+	// A forward target is refused before every other check, as soon as the
+	// selector resolves (fleet public routes spec §4.2): the --host row, or
+	// every row an --app batch selects, the whole batch refused.
+	refuseForwardTargets(r, *host, *app, appAccount)
 	// The three single-route axes. Each is ITS OWN operation: a grant change
 	// is not a repoint, and combining two would put two unrelated writes
 	// behind two unrelated rails in one command. --channel and --environment
@@ -947,12 +1053,6 @@ func runRoute(args []string) {
 		resolvedTunnel = ""
 	}
 
-	r, err := registry.Open(*regPath)
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer r.Close()
-
 	// The single-route axes short-circuit here, before the channel/environment
 	// machinery below: they write one column of one row, through one narrow
 	// setter, and share none of that batch's all-or-nothing plumbing.
@@ -964,6 +1064,8 @@ func runRoute(args []string) {
 		if rt == nil {
 			log.Fatalf("route: no route for host %q", *host)
 		}
+		// First of every rail (fleet public routes spec §4.2): FPR-C01.
+		refuseForwardRoute(rt)
 		if err := suffixRail(*rt); err != nil {
 			log.Fatalf("route: %v", err)
 		}
@@ -991,6 +1093,8 @@ func runRoute(args []string) {
 		if rt == nil {
 			log.Fatalf("route: no route for host %q", *host)
 		}
+		// First of every rail (fleet public routes spec §4.2): FPR-C01.
+		refuseForwardRoute(rt)
 		if err := suffixRail(*rt); err != nil {
 			log.Fatalf("route: %v", err)
 		}
@@ -1000,21 +1104,17 @@ func runRoute(args []string) {
 		if err != nil {
 			log.Fatal(err)
 		}
-		// --account-id supersedes --account here as everywhere, including
-		// over the "all" escape hatch: someone who names one account by
-		// its sqid means that account, not every account, whatever --account
-		// happens to still hold from a script's defaults.
-		var wantAcct string
-		if strings.TrimSpace(*acctIDFilter) != "" {
-			wantAcct = resolveAccount(*regPath, "", *acctIDFilter)
-		} else if !strings.EqualFold(*acctFilter, "all") {
-			wantAcct = resolveAccount(*regPath, *acctFilter, "")
-		}
+		wantAcct := appAccount()
+		var forward []registry.Route
 		for _, rt := range routes {
 			if rt.App != *app {
 				continue
 			}
 			if wantAcct != "" && release.RouteAccount(rt) != wantAcct {
+				continue
+			}
+			if rt.IsForward() {
+				forward = append(forward, rt)
 				continue
 			}
 			if rt.Platform {
@@ -1039,6 +1139,14 @@ func runRoute(args []string) {
 				continue
 			}
 			candidates = append(candidates, rt)
+		}
+		// A batch naming a forward row is refused whole, before any rail
+		// and any write (fleet public routes spec §4.2): FPR-C01 for each.
+		if len(forward) > 0 {
+			for _, rt := range forward {
+				fmt.Fprintln(os.Stderr, forwardRouteRefusal(rt))
+			}
+			os.Exit(1)
 		}
 		if len(candidates) == 0 {
 			log.Fatalf("route: no non-platform routes for app %q (with the given --account filter, if any)", *app)
@@ -1323,18 +1431,21 @@ func runRoute(args []string) {
 				hosts[i] = rt.Host
 			}
 			if err := r.SetChannelsAndEnvironments(hosts, *channel, resolvedEnv); err != nil {
+				refuseForwardBatch(r, hosts, err)
 				log.Fatalf("route: write: %v — nothing written; the batch is one transaction", err)
 			}
 		}
 	case *channel != "":
 		if len(toWrite) > 0 && !*dryRun {
 			if err := r.SetChannels(toWrite, *channel); err != nil {
+				refuseForwardBatch(r, toWrite, err)
 				log.Fatalf("route: write: %v — nothing written; the batch is one transaction", err)
 			}
 		}
 	case *environment != "":
 		if len(envToWrite) > 0 && !*dryRun {
 			if err := r.SetEnvironments(envToWrite, resolvedEnv); err != nil {
+				refuseForwardBatch(r, envToWrite, err)
 				log.Fatalf("route: write: %v — nothing written; the batch is one transaction", err)
 			}
 		}
@@ -1345,7 +1456,7 @@ func runRoute(args []string) {
 	// is nothing for it to be atomic WITH.
 	if tunnelWillWrite && !*dryRun {
 		if err := r.SetTunnel(candidates[0].Host, resolvedTunnel); err != nil {
-			log.Fatalf("route: write: %v", err)
+			log.Fatalf("route: write: %v", refuseForwardWrite(r, candidates[0].Host, err))
 		}
 	}
 
@@ -1482,7 +1593,7 @@ func runRouteGrant(r *registry.Registry, rt registry.Route, grantTok, revokeTok 
 		// losing a race against another operator's grant/revoke refuses with
 		// the current value rather than merging a stale read over it.
 		if err := r.SetCaps(rt.Host, rt.Caps, next); err != nil {
-			log.Fatalf("route: write: %v", err)
+			log.Fatalf("route: write: %v", refuseForwardWrite(r, rt.Host, err))
 		}
 	}
 	verb := "granted"
@@ -1711,7 +1822,7 @@ func runRouteHibernate(r *registry.Registry, rt registry.Route, on, dryRun bool)
 	}
 	if !dryRun {
 		if err := r.SetHibernate(rt.Host, on); err != nil {
-			log.Fatalf("route: write: %v", err)
+			log.Fatalf("route: write: %v", refuseForwardWrite(r, rt.Host, err))
 		}
 	}
 	fmt.Printf("%s%s: hibernate %v -> %v\n", prefix, rt.Host, rt.Hibernate, on)
@@ -1773,7 +1884,7 @@ func runRouteBacking(r *registry.Registry, rt registry.Route, backing string, dr
 	}
 	if !dryRun {
 		if err := r.SetBacking(rt.Host, backing); err != nil {
-			log.Fatalf("route: write: %v", err)
+			log.Fatalf("route: write: %v", refuseForwardWrite(r, rt.Host, err))
 		}
 	}
 	fmt.Printf("%s%s: backing %s -> %s\n", prefix, rt.Host, backingWord(rt.Backing), backingWord(backing))
@@ -1864,7 +1975,7 @@ func runRouteUnit(r *registry.Registry, rt registry.Route, unit string, dryRun b
 	}
 	if !dryRun {
 		if err := r.SetUnit(rt.Host, unit); err != nil {
-			log.Fatalf("route: write: %v", err)
+			log.Fatalf("route: write: %v", refuseForwardWrite(r, rt.Host, err))
 		}
 	}
 	fmt.Printf("%s%s: unit %s -> %s\n", prefix, rt.Host, unitWord(rt.Unit), unitWord(unit))
@@ -1970,7 +2081,7 @@ func runRouteReplication(r *registry.Registry, rt registry.Route, class string, 
 	}
 	if !dryRun {
 		if err := r.SetReplication(rt.Host, class); err != nil {
-			log.Fatalf("route: write: %v", err)
+			log.Fatalf("route: write: %v", refuseForwardWrite(r, rt.Host, err))
 		}
 	}
 	fmt.Printf("%s%s: replication %s -> %s\n", prefix, rt.Host, replicationWord(rt.Replication), replicationWord(class))

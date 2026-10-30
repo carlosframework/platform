@@ -80,13 +80,17 @@ func TestPolicyColumns(t *testing.T) {
 // the three columns existed, so upgrading does not force a snapshot on every
 // box. The goldens were produced by this fixture on d3757ae7, the parent of
 // the commit that added the columns.
+// Fingerprint's golden was re-pinned once, when every row's identity (host,
+// kind, account, app) joined its encoding (fleet public routes review R1,
+// finding 1); the three columns still add nothing while unset.
+// SnapshotFingerprint's is as produced.
 func TestPolicyColumnsUnsetDigestsAsBefore(t *testing.T) {
 	reg := openTestRegistry(t)
 	if err := reg.Upsert(Route{Host: policyHost, Kind: "instance", Socket: "/s", Account: "abc", App: "shop", CreatedAt: 1700000000}); err != nil {
 		t.Fatal(err)
 	}
 	wantPolicy(t, policyRow(t, reg), "", "", "")
-	const wantF = "1:a38d2c4eaed5e64549201160a19193bcfabd1bc370b46a24eca47e51d9733b01"
+	const wantF = "1:2d07eed81f95d5b97b3b8f0acf2bdd96039d99dc1bbfd4339028b8701de6768a"
 	const wantS = "1:8246d576d9fbce7acc7e07ee2ecb17e59e828a0e0313cb467b515038e5f71a87"
 	f, s := claimFingerprints(t, reg)
 	if f != wantF {

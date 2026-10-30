@@ -361,6 +361,10 @@ type systemUpdateRequest struct {
 	// --allow-below-regional-floor`: the regional floor's override
 	// (regionalfloor.go, #447 W7), part of the request's identity too.
 	AllowBelowRegionalFloor bool `json:"allow_below_regional_floor"`
+	// AllowBelowFleetForwardFloor is `carlos system update
+	// --allow-below-fleet-forward-floor`: the fleet forward floor's override
+	// (fleetfloor.go), part of the request's identity too.
+	AllowBelowFleetForwardFloor bool `json:"allow_below_fleet_forward_floor"`
 }
 
 // handleAPISystemUpdate starts the promote and answers with a job id. The
@@ -421,11 +425,12 @@ func (s *Server) handleAPISystemUpdate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// The rootfs and regional floors, the same way, for a named release:
-	// the job asks again before it reserves or writes (promoteHostUpdate),
-	// which also covers the latest release and an upload.
+	// The rootfs, regional and fleet forward floors, the same way, for a
+	// named release: the job asks again before it reserves or writes
+	// (promoteHostUpdate), which also covers the latest release and an
+	// upload.
 	if in.Version != "" {
-		if _, err := s.systemFloorGate(r.Context(), in.Component, in.Channel, in.Version, in.AllowBelowRootfsFloor, in.AllowBelowRegionalFloor); errors.Is(err, errRootfsFloorPromotion) || errors.Is(err, errRegionalFloorPromotion) {
+		if _, err := s.systemFloorGate(r.Context(), in.Component, in.Channel, in.Version, in.AllowBelowRootfsFloor, in.AllowBelowRegionalFloor, in.AllowBelowFleetForwardFloor); errors.Is(err, errRootfsFloorPromotion) || errors.Is(err, errRegionalFloorPromotion) || errors.Is(err, errFleetFloorPromotion) {
 			jsonError(w, http.StatusConflict, err.Error())
 			return
 		}
@@ -556,7 +561,8 @@ func (s *Server) runSystemUpdate(ctx context.Context, id string, job *systemJob,
 			}
 		}
 		p, err := s.promoteHostUpdate(ctx, rel, in.Component, in.Channel,
-			release.SystemPromoteOptions{Actor: actor, Spread: spread, AllowBelowRootfsFloor: in.AllowBelowRootfsFloor, AllowBelowRegionalFloor: in.AllowBelowRegionalFloor})
+			release.SystemPromoteOptions{Actor: actor, Spread: spread, AllowBelowRootfsFloor: in.AllowBelowRootfsFloor, AllowBelowRegionalFloor: in.AllowBelowRegionalFloor,
+				AllowBelowFleetForwardFloor: in.AllowBelowFleetForwardFloor})
 		if err != nil {
 			return err
 		}
@@ -921,6 +927,9 @@ func (s *Server) handleAPISystemRollback(w http.ResponseWriter, r *http.Request)
 		// AllowBelowRegionalFloor is `carlos system rollback
 		// --allow-below-regional-floor` (regionalfloor.go).
 		AllowBelowRegionalFloor bool `json:"allow_below_regional_floor"`
+		// AllowBelowFleetForwardFloor is `carlos system rollback
+		// --allow-below-fleet-forward-floor` (fleetfloor.go).
+		AllowBelowFleetForwardFloor bool `json:"allow_below_fleet_forward_floor"`
 	}
 	if !readJSONStrictLimit(w, r, &in, 1<<10) {
 		return
@@ -950,10 +959,10 @@ func (s *Server) handleAPISystemRollback(w http.ResponseWriter, r *http.Request)
 			return
 		}
 	}
-	p, err := s.rollbackHostUpdate(r.Context(), in.Component, in.Channel, addr, in.AllowBelowRootfsFloor, in.AllowBelowRegionalFloor)
+	p, err := s.rollbackHostUpdate(r.Context(), in.Component, in.Channel, addr, in.AllowBelowRootfsFloor, in.AllowBelowRegionalFloor, in.AllowBelowFleetForwardFloor)
 	var held activationHeldError
 	switch {
-	case errors.Is(err, errRootfsFloorPromotion), errors.Is(err, errRegionalFloorPromotion):
+	case errors.Is(err, errRootfsFloorPromotion), errors.Is(err, errRegionalFloorPromotion), errors.Is(err, errFleetFloorPromotion):
 		jsonError(w, http.StatusConflict, err.Error())
 		return
 	case errors.Is(err, release.ErrCASConflict):

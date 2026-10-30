@@ -55,8 +55,14 @@ func (r *Registry) migrateClaimOwnership() error {
 }
 
 // AdoptClaimRoute is called only by the complete-census backfill coordinator.
-// The full observed row is compared inside the write transaction.
+// The full observed row is compared inside the write transaction. A forward
+// row is never claim-owned (its claim columns are forbidden, fleet public
+// routes spec §4.2): an observed forward row, or a forward row at the host,
+// is ErrForwardRow.
 func (r *Registry) AdoptClaimRoute(ctx context.Context, observed Route, owner ClaimOwnership) error {
+	if observed.IsForward() {
+		return ErrForwardRow
+	}
 	if r.remote != nil {
 		_, err := r.remote.call(ctx, remoteRequest{Method: "AdoptClaimRoute", Observed: observed, Owner: owner}, nil)
 		return err
@@ -74,12 +80,15 @@ func (r *Registry) AdoptClaimRoute(ctx context.Context, observed Route, owner Cl
 	if err != nil {
 		return err
 	}
+	if current.IsForward() {
+		return ErrForwardRow
+	}
 	a, _ := json.Marshal(current)
 	b, _ := json.Marshal(observed)
 	if !bytes.Equal(a, b) {
 		return ErrClaimOwnership
 	}
-	res, err := tx.ExecContext(ctx, `UPDATE routes SET claim_incarnation=?,claim_stamp=?,claim_owner=?,claim_row_id=? WHERE host=? AND claim_owner='' AND claim_stamp=0 AND claim_incarnation='' AND claim_row_id=''`, owner.ClaimIncarnation, owner.ClaimStamp, owner.ClaimOwner, owner.ClaimRowID, observed.Host)
+	res, err := tx.ExecContext(ctx, `UPDATE routes SET claim_incarnation=?,claim_stamp=?,claim_owner=?,claim_row_id=? WHERE host=? AND kind <> 'forward' AND claim_owner='' AND claim_stamp=0 AND claim_incarnation='' AND claim_row_id=''`, owner.ClaimIncarnation, owner.ClaimStamp, owner.ClaimOwner, owner.ClaimRowID, observed.Host)
 	if err != nil {
 		return err
 	}
@@ -96,6 +105,10 @@ func (r *Registry) AdoptClaimRoute(ctx context.Context, observed Route, owner Cl
 // RetireClaimRows archives the exact transaction snapshot before deletion.
 // A missing or replacement row is successful only when this journal's committed
 // archive proves the predecessor was already removed by an earlier attempt.
+// A route target whose host is a forward row is ErrForwardRow, answered
+// before archive is called and before claim_row_retirements is written,
+// replays of a saved retirement included (fleet public routes spec §4.2);
+// the routes DELETE never matches one either.
 func (r *Registry) RetireClaimRows(ctx context.Context, journal string, targets []ClaimRow, archive func([]ClaimRowArchive) error) error {
 	if archive == nil {
 		return ErrClaimOwnership
@@ -128,6 +141,14 @@ func (r *Registry) RetireClaimRows(ctx context.Context, journal string, targets 
 			return ErrClaimOwnership
 		}
 		seen[key] = true
+		// Before the saved-retirement shortcut below: a replay of this
+		// journal over a host a forward row now holds refuses too, before
+		// archive is called.
+		if t.Kind == "route" {
+			if err := forwardAt(tx, t.Host); err != nil {
+				return err
+			}
+		}
 		var saved []byte
 		err = tx.QueryRowContext(ctx, `SELECT archive FROM claim_row_retirements WHERE journal=? AND kind=? AND host=? AND name=? AND row_id=?`, journal, t.Kind, t.Host, t.Name, t.Ownership.ClaimRowID).Scan(&saved)
 		if err == nil {
@@ -190,7 +211,7 @@ func (r *Registry) RetireClaimRows(ctx context.Context, journal string, targets 
 			return err
 		}
 		table := "routes"
-		q := ""
+		q := " AND kind <> 'forward'"
 		args := []any{t.Host, t.Ownership.ClaimIncarnation, t.Ownership.ClaimStamp, t.Ownership.ClaimOwner, t.Ownership.ClaimRowID}
 		if t.Kind == "timer" {
 			table = "timers"

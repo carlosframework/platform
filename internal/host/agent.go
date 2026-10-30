@@ -1180,7 +1180,17 @@ func aliasPassReporting(ctx context.Context, store release.Store, reg *registry.
 	defer auth.passEnd()
 	deploymentRoutes, routesWhole := edgesfile.DeploymentRoutesComplete(ctx, store, time.Now())
 	rep := domains.AliasReport{DeploymentRoutesPartial: deploymentRoutes != nil && !routesWhole, Region: region}
-	err := domains.ReconcileAliasesReport(ctx, store, reg, time.Now, deploymentRoutes, cache, &rep)
+	// The edge's fleet-arm refusal (fleet public routes §4.4): a Wildcard
+	// claim on a primary the edge refuses derives no wildcard parent. When
+	// the fleets table cannot be read the pass does not run (incomplete),
+	// so no row is written or retired on a guess.
+	refused, err := fleetRefusedFor(reg, os.Getenv)
+	if err != nil {
+		auth.aliasPass(start, rep)
+		return fmt.Errorf("alias pass: %w", err)
+	}
+	rep.FleetRefused = refused
+	err = domains.ReconcileAliasesReport(ctx, store, reg, time.Now, deploymentRoutes, cache, &rep)
 	auth.aliasPass(start, rep)
 	return err
 }
@@ -3258,7 +3268,7 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	legs := &passLegs{store: store, reg: reg, pub: pub, optDir: optDir, restart: restart, opts: opts,
 		priv: priv, dd: dd, svc: svc, writes: writes, bs: bs,
 		cfg: func() provision.ReconcileConfig {
-			return boxProvisionConfig(judge, configure)
+			return BoxProvisionConfig(reg, os.Getenv, judge, configure)
 		}}
 	d.fullPass = legs.full
 	// The change index (S3 change-index design §4.5): an index-only change
@@ -3358,7 +3368,9 @@ func countExpiredCanaries(ctx context.Context, routes []registry.Route, store re
 	cache := map[key]*release.ChannelPointer{}
 	n := 0
 	for _, rt := range routes {
-		if rt.Platform || !isCanaryRoute(rt) {
+		// A forward row keeps Channel for display only; the fleet box runs
+		// the canary and counts it (fleet public routes spec §4.15).
+		if rt.Platform || rt.IsForward() || !isCanaryRoute(rt) {
 			continue
 		}
 		if store == nil || len(pub) != ed25519.PublicKeySize {
@@ -3542,15 +3554,21 @@ func provisionTickConfig(getenv func(string) string) provision.ReconcileConfig {
 	return cfg
 }
 
-// boxProvisionConfig is one reconcile pass's Config on this box, from
-// either provisioning loop (fastConvergeLoop's full pass, instancesLoop):
-// provisionTickConfig from the environment, the claim configuration, the
-// box's lifetime judge (newBoxJudge; nil with host claims on), the
-// process's one app policy cache (armPolicyCache) and the size nudge
-// (noteSizeChanged). Pinned by TestProvisioningLoopsShareThePolicyCache
-// and TestPolicyChangedNotesTheSize.
-func boxProvisionConfig(judge *provision.LifetimeJudge, configure []func(*provision.ReconcileConfig)) provision.ReconcileConfig {
-	cfg := configuredClaimProvision(provisionTickConfig(os.Getenv), configure)
+// BoxProvisionConfig is one reconcile pass's Config on this box, from
+// either provisioning loop (fastConvergeLoop's full pass, instancesLoop),
+// which both call it with os.Getenv: provisionTickConfig from getenv, the
+// claim configuration, the box's lifetime judge (newBoxJudge; nil with host
+// claims on), the process's one app policy cache (armPolicyCache) and the
+// size nudge (noteSizeChanged). On the hub (hubArmed) it arms the forward
+// phase with the owners of reg's fleets table (hubFleetOwners, fleet public
+// routes spec §4.3); on every other box FleetOwners stays nil and the phase
+// only retires any forward row the box holds. Exported for the root
+// package's end-to-end witness, which builds a hub's and a fleet box's pass
+// config in one process. Pinned by TestProvisioningLoopsShareThePolicyCache,
+// TestPolicyChangedNotesTheSize and
+// TestBoxProvisionConfigArmsForwardingOnTheHubOnly.
+func BoxProvisionConfig(reg *registry.Registry, getenv func(string) string, judge *provision.LifetimeJudge, configure []func(*provision.ReconcileConfig)) provision.ReconcileConfig {
+	cfg := configuredClaimProvision(provisionTickConfig(getenv), configure)
 	cfg.Judge = judge
 	cfg.Policies = armedPolicyCache.Load()
 	// A converge that moved a row's policy columns tells the activator, so
@@ -3560,6 +3578,9 @@ func boxProvisionConfig(judge *provision.LifetimeJudge, configure []func(*provis
 	// The process's one lifetime index, which the activator reads before
 	// every wake of a provisioned instance (region HA P1a).
 	cfg.Lifetimes = boxLifetimes
+	if hubArmed(getenv) {
+		cfg.FleetOwners = hubFleetOwners(reg)
+	}
 	return cfg
 }
 
@@ -3838,7 +3859,7 @@ func domainsDuty(pass func(context.Context) error) housekeeperDuty {
 // the loop lives on.
 //
 // Also runs ReconcileFleetBindings (customer-fleets plan, Task 6) on the same
-// cadence, platform boxes only: turns every fleet's published
+// cadence, on the hub only (hubArmed): turns every fleet's published
 // fleets/*/bindings/*.json object into this platform box's own
 // registry.Route.FleetBox — see fleetbind.go's doc comment for the
 // fleet-placement/corrupt-object contract. Deliberately homed HERE rather
@@ -3854,17 +3875,15 @@ func instancesLoop(reg *registry.Registry, writes hostwrite.Config, bs *buildSta
 		log.Printf("agent: instances loop disabled: %v", err)
 		return
 	}
-	cfg := boxProvisionConfig(judge, configure)
+	cfg := BoxProvisionConfig(reg, os.Getenv, judge, configure)
 	backfill := newClaimBackfill(writes, store, cfg.ReleasePub, os.Getenv("CARLOS_DEPLOYMENT_BUCKET"))
 	log.Printf("agent: instances loop armed (5min + jitter), region %q pools %v", cfg.Region, cfg.Pools)
-	// Platform-only: a fleet box (CARLOS_FLEET set) never reads other
-	// fleets' bindings — it only ever WRITES its own (fleetbind.go's
-	// fleetBindingHook/publishResidentFleetBindings, wired in RunAgent).
-	// Reusing shouldSkipPublisherElection rather than re-testing the env var
-	// here: both questions are exactly "is this box a fleet box", so one
-	// predicate, already covered by TestShouldSkipPublisherElection, answers
-	// both.
-	isFleetBox := shouldSkipPublisherElection(os.Getenv)
+	// Hub only (fleet public routes spec §4.5 step 4): a fleet box
+	// (CARLOS_FLEET set) never reads other fleets' bindings — it only ever
+	// WRITES its own (fleetbind.go's fleetBindingHook/
+	// publishResidentFleetBindings, wired in RunAgent) — and a platform box
+	// that is not the hub holds no row the edge's fleet arm serves.
+	hub := hubArmed(os.Getenv)
 	// An offline move's participants keep their reports current between the
 	// passes below (finding 7); idle, it reads nothing.
 	go offlineReassertLoop(ctx, store)
@@ -3891,7 +3910,7 @@ func instancesLoop(reg *registry.Registry, writes hostwrite.Config, bs *buildSta
 		if err := aliasPassReporting(ctx, store, reg, &aliasClaimCache, boxAssetAuthority, cfg.Region); err != nil {
 			log.Printf("agent: instances alias pass: %v", err)
 		}
-		if !isFleetBox {
+		if hub {
 			if err := ReconcileFleetBindings(ctx, store, reg); err != nil {
 				log.Printf("agent: fleet bindings reconcile: %v", err)
 			}

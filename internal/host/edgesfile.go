@@ -520,6 +520,16 @@ var errBoxAddressesUnknown = errors.New("edges file: the box's addresses could n
 //
 // localAddrs is read on every pass for Addrs (boxAddrs); the loop passes
 // instancectl.LocalAddresses, and tests their own.
+//
+// Fleet public routes (spec §4.4): a row edge.FleetServeEligible refuses, as
+// Reload asks it, is not published, nor is any alias or instance catch-all
+// served with it, nor its name under another row's alias, nor either half of
+// a wildcard entry its claims derive (directly or through a platform alias
+// dropped with it). Aliases resolve as Reload's alias fold does. The
+// hub test and the tunnels switch are read from the environment inside each
+// write (edge.HubArmed, edge.TunnelsArmed), and the fleet owners from this
+// box's fleets table. A forward row and every name served with it publish no
+// assets block.
 func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Registry, ident edgesFile, eip string, last *[]byte, refresh bool, addrs AddressSource, lifetimes bool, assets *assetPolicy, localAddrs func() ([]netip.Prefix, error)) error {
 	// A policy whose box has not opened its asset store publishes nothing.
 	assets = assets.active()
@@ -539,11 +549,27 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 	// A platform alias the edge refuses to serve (edge.PlatformAliasFold:
 	// another tenant's socket, or an owner that is not ready) is not
 	// advertised either, nor anything attached to it (#338 follow-up).
-	_, refusedAliases := edge.PlatformAliasFold(routes)
+	platformSources, refusedAliases := edge.PlatformAliasFold(routes)
+	// Fleet public routes (spec §4.4): the file names exactly what the edge
+	// serves, so the refusals are edge.FleetArmVerdict's over this listing,
+	// the decision Reload serves by. Its inputs besides the listing are read
+	// inside each write (fleetArmInputs: the environment the edge reads, no
+	// parameter, since the writer has some thirty callers; this box's fleets
+	// table where Reload reads it). withheld is the refused set: none of it
+	// is published, and after every fold below each name is taken out
+	// again, so no alias, instance catch-all or catch-all of another row
+	// names it, and no claim on it publishes a certificate entry.
+	fleetOwners, hub, tunnels, err := fleetArmInputs(reg, os.Getenv)
+	if err != nil {
+		return fmt.Errorf("edges: %w", err)
+	}
+	verdict := edge.FleetArmVerdict(routes, fleetOwners, hub, tunnels)
+	withheld := make(map[string]bool, len(verdict.Refused))
+	for host := range verdict.Refused {
+		withheld[host] = true
+	}
+	forwards := map[string]bool{}
 	for _, r := range routes {
-		if refusedAliases[r.Host] {
-			continue
-		}
 		// edge.Reload (internal/edge/edge.go) is the deployment's own
 		// definition of "serves": it skips any row whose Status != "ready"
 		// because a pending/creating/failed row has no working backend and
@@ -551,7 +577,8 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 		// here means this file never claims role:"home" for a host nothing
 		// actually serves. Hibernating routes stay Status "ready" (that is
 		// what makes wake-on-request possible), so nothing reachable is
-		// excluded by this filter.
+		// excluded by this filter. (A forward row that is not ready is in
+		// withheld as well, so its name stays out under every alias.)
 		if r.Status != "ready" {
 			continue
 		}
@@ -576,6 +603,15 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 		if r.IsSidecar() {
 			continue
 		}
+		if withheld[r.Host] {
+			continue
+		}
+		if refusedAliases[r.Host] {
+			continue
+		}
+		if r.IsForward() {
+			forwards[r.Host] = true
+		}
 		// Keys are registry row Host values verbatim, INCLUDING *.parent
 		// catch-all wildcard rows (Task 3's reconcile pass derives these
 		// from a claim's catch-all row, same as edge.go's upstream map) —
@@ -597,6 +633,14 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 		}
 		hosts[r.Host] = h
 	}
+	// A platform alias is served with its source's own entry, so one whose
+	// source is not served is not served either (Reload drops it when the
+	// source has no entry; one of a refused source is in withheld already).
+	for host, src := range platformSources {
+		if _, served := hosts[src]; !served {
+			delete(hosts, host)
+		}
+	}
 	// Owners (#175 P7): computed over the served rows alone, before any alias
 	// or catch-all joins the map, so an alias can only ever inherit a route's.
 	paths, err := reg.ListPaths()
@@ -606,7 +650,18 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 	if assets != nil && assets.betweenReads != nil {
 		assets.betweenReads()
 	}
-	owners := servedOwners(routes, hosts, paths)
+	// A forward host has no path map at the edge (spec §4.4): its paths are
+	// the fleet edge's business, so none of them counts toward its owner.
+	ownerPaths := paths
+	if len(forwards) > 0 {
+		ownerPaths = make([]registry.RoutePath, 0, len(paths))
+		for _, p := range paths {
+			if !forwards[p.Host] {
+				ownerPaths = append(ownerPaths, p)
+			}
+		}
+	}
+	owners := servedOwners(routes, hosts, ownerPaths)
 	for host, h := range hosts {
 		h.Account, h.App = owners[host].owner()
 		hosts[host] = h
@@ -638,11 +693,33 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 	if err != nil {
 		return fmt.Errorf("edges: list aliases: %w", err)
 	}
+	// resolve is Reload's alias fold, replayed: each name maps to the served
+	// row the edge serves it with. Seeded with the served rows, then every
+	// alias in the same order Reload reads them (by name), each resolving
+	// through the map as it grows, so an alias of an alias the edge serves
+	// is resolved as the edge resolves it. As in Reload, a name already
+	// held is not replaced, and an alias of a refused row is not folded
+	// (it would serve the refused row's attached names through an alias
+	// carrying the refused name). Every value is a served row, so owners
+	// holds it.
+	resolve := make(map[string]string, len(hosts)+len(aliases))
+	for host := range hosts {
+		resolve[host] = host
+	}
+	for _, a := range aliases {
+		if _, taken := resolve[a.Alias]; taken || a.Alias == "" || withheld[a.Host] {
+			continue
+		}
+		if p, ok := resolve[a.Host]; ok {
+			resolve[a.Alias] = p
+		}
+	}
 	for _, a := range aliases {
 		if a.Alias == "" || strings.HasPrefix(a.Alias, "*.") {
 			continue
 		}
-		if _, served := hosts[a.Host]; !served {
+		primary, served := resolve[a.Alias]
+		if !served {
 			continue
 		}
 		if a.DNSStatus != "pointing" {
@@ -662,7 +739,7 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 		// The edge serves an alias with its primary's own entry, prefix map
 		// included, so the alias's owner is the primary's, never the alias
 		// row's own columns.
-		acct, app := owners[a.Host].owner()
+		acct, app := owners[primary].owner()
 		// The alias is served by its primary's installation, so it carries
 		// the primary's stamp (region HA HA4): an unstamped alias would tie
 		// with a dead predecessor's and the edge would keep the first box
@@ -670,9 +747,9 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 		// So it carries the primary's lifetime pair too (none with lifetimes
 		// off), and names the primary as its target: the edge compares two
 		// aliases' pairs only for one target.
-		p := hosts[a.Host]
+		p := hosts[primary]
 		hosts[a.Alias] = edgeHost{Role: "home", Alias: true, Account: acct, App: app, Stamp: p.Stamp,
-			Incarnation: p.Incarnation, ServingSeq: p.ServingSeq, TargetHost: a.Host}
+			Incarnation: p.Incarnation, ServingSeq: p.ServingSeq, TargetHost: primary}
 	}
 
 	// Replica placements (#162): a row minted from a role=replica record —
@@ -709,11 +786,26 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 	// catchallServed maps each served parent to the primary its "*.<parent>"
 	// alias row points at, the route the edge serves the catch-all with.
 	catchallServed := map[string]string{}
+	// parentRefused names each parent whose claim's primary is refused
+	// (withheld): the primary its "*.<parent>" catch-all alias names, the
+	// one its plain alias (the parent itself, for a claim with a Route)
+	// names, or the parent's own row (a claim that is its own primary).
+	// Neither half of its wildcard entry is published, so no reader loads or
+	// orders a certificate for a claim the edge refuses; a parent with none
+	// of these refused (a certificate-only or regional parent) is unchanged.
+	parentRefused := map[string]bool{}
+	for _, wd := range wds {
+		parentRefused[wd.Host] = withheld[wd.Host]
+	}
 	for _, a := range aliases {
-		if parent, ok := strings.CutPrefix(a.Alias, "*."); ok {
-			if _, served := owners[a.Host]; served {
-				catchallServed[parent] = a.Host
+		parent, star := strings.CutPrefix(a.Alias, "*.")
+		if star {
+			if p, ok := resolve[a.Alias]; ok && !strings.HasPrefix(p, "*.") {
+				catchallServed[parent] = p
 			}
+		}
+		if _, ok := parentRefused[parent]; ok && withheld[a.Host] {
+			parentRefused[parent] = true
 		}
 	}
 	for _, wd := range wds {
@@ -729,6 +821,9 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 			// not about which row got there first.
 			prev.Wildcard = true
 			hosts[key] = prev
+			continue
+		}
+		if _, served := catchallServed[wd.Host]; !served && parentRefused[wd.Host] {
 			continue
 		}
 		// Marked alias whenever the DIAL half is on, and the mark is
@@ -765,6 +860,14 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 		hosts[key] = edgeHost{Role: role, Wildcard: true, Alias: alias, Account: acct, App: app, Stamp: stamp,
 			Incarnation: inc, ServingSeq: seq, TargetHost: target}
 	}
+	// Refusals hold through every fold above (Reload's refusedHosts): a
+	// withheld name is published under no alias of another row, and a remote
+	// reader dialing it through another row's "*.<parent>" reaches this box,
+	// whose edge refuses it under that catch-all; KnownHost is exact, so no
+	// issuer orders for it.
+	for host := range withheld {
+		delete(hosts, host)
+	}
 
 	// Asset-cache blocks (edge asset cache design §3.3, §4.1), last, over the
 	// finished map: an alias not yet pointing and
@@ -783,6 +886,14 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 		settled = assets.auth.settled(clocks)
 		in := newAssetInputs(routes, hosts, paths, aliases, owners)
 		for host, h := range hosts {
+			// A forward row publishes no assets block, nor does any name
+			// served with it (spec §4.4): the fleet edge serves its assets.
+			// Checked before an unsettled pass's republish (assets.withheld)
+			// too, which would otherwise hand on the block that a row the
+			// forward row replaced at the same host last wrote.
+			if forwards[host] || forwards[h.TargetHost] {
+				continue
+			}
 			if !settled {
 				if b, ok := assets.withheld(host, h); ok {
 					h.Assets = b

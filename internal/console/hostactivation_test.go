@@ -159,7 +159,7 @@ func TestHostRollbackResumesWithoutPoppingAgain(t *testing.T) {
 	s, d, _ := activationFixture(t)
 	broken := &activationFaultStore{Store: d.Store, fail: true}
 	s.cfg.Releases = broken
-	if _, err := s.rollbackHostUpdate(t.Context(), "router", "stable", "operator", false, false); err == nil {
+	if _, err := s.rollbackHostUpdate(t.Context(), "router", "stable", "operator", false, false, false); err == nil {
 		t.Fatal("missing injected failure")
 	}
 	before, err := d.Read(t.Context())
@@ -170,11 +170,11 @@ func TestHostRollbackResumesWithoutPoppingAgain(t *testing.T) {
 	for id = range before.Roster.Activations {
 	}
 	s.cfg.Releases = d.Store
-	first, err := s.rollbackHostUpdate(t.Context(), "router", "stable", "operator", false, false)
+	first, err := s.rollbackHostUpdate(t.Context(), "router", "stable", "operator", false, false, false)
 	if err != nil || first.ActivationID != id || first.Current.Version != "v1.1.0" {
 		t.Fatal(first, err)
 	}
-	second, err := s.rollbackHostUpdate(t.Context(), "router", "stable", "operator", false, false)
+	second, err := s.rollbackHostUpdate(t.Context(), "router", "stable", "operator", false, false, false)
 	if err != nil || second.ActivationID != id || len(second.History) != len(first.History) {
 		t.Fatal(second, err)
 	}

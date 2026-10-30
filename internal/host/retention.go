@@ -48,7 +48,10 @@ func retentionPass(ctx context.Context, store release.Store, reports *boxReports
 	type appKey struct{ acct, app string }
 	pins := map[appKey]map[string]bool{}
 	for _, rt := range routes {
-		if rt.App == "" {
+		// A forward row (fleet public routes spec §4.15) is the hub's name
+		// for an app a fleet box runs. The fleet box's versions are in no
+		// report this pass reads, so the row brings its app into no pass.
+		if rt.App == "" || rt.IsForward() {
 			continue
 		}
 		k := appKey{release.RouteAccount(rt), rt.App}

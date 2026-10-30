@@ -1,0 +1,302 @@
+package edge
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
+)
+
+// HubArmed reports whether this box is the hub (fleet public routes spec
+// §4.4, the plan's Global Constraints): CARLOS_TUNNEL_HOST set, trimmed, and
+// CARLOS_FLEET unset. The one definition of "hub": the edge's Reload, the
+// agent's bindings pass (internal/host hubArmed) and the edges-file writer
+// all read it here, so serving and publishing cannot disagree about which box
+// holds the forward rows.
+func HubArmed(getenv func(string) string) bool {
+	return strings.TrimSpace(getenv("CARLOS_TUNNEL_HOST")) != "" && getenv("CARLOS_FLEET") == ""
+}
+
+// TunnelsArmed reports whether this box's edge enables its tunnel hub
+// (enableTunnelsFromEnv): CARLOS_TUNNEL_HOST set, read as it stands. It is
+// the edge's dispatch, not the hub test: on every box where it holds, Reload
+// sends a fleet-placed row with no Tunnel through the fleet arm, and
+// FleetArmVerdict judges it there. HubArmed is narrower (trimmed, and CARLOS_FLEET unset) and gates
+// forward rows.
+func TunnelsArmed(getenv func(string) string) bool {
+	return getenv("CARLOS_TUNNEL_HOST") != ""
+}
+
+// FleetServeEligible decides whether rt may take the fleet arm: be served
+// through a fleet's tunnel (spec §4.4, with the controller's ruling on
+// invalid accounts). It is the one place the rule is written; it is asked
+// only through FleetArmVerdict, which applies it in Reload's order for
+// Reload, the edges-file writer and the alias pass alike. owners maps a fleet's
+// name to its owning account, from this box's own fleets table; hub is
+// HubArmed on a box whose tunnels are enabled. why is a log fragment: the
+// reason for a refusal, or the note that an accountless row was served.
+//
+//   - A forward row is eligible only on the hub, only inert (every
+//     ForwardForbidden field zero), only fleet-placed on a fleet in owners,
+//     and only when its raw Account is non-empty and equals the owner.
+//   - Any other row that is fleet-placed and has no Tunnel (a Tunnel binding
+//     takes its own arm first and is not this rule's business): an empty raw
+//     Account is the approved pre-account compatibility case, served and
+//     logged; a non-empty raw Account that fails release.ValidAccount is
+//     refused, never mapped to OpsAccount by release.RouteAccount and passed
+//     on the ops account's own fleet; otherwise RouteAccount must equal the
+//     fleet's owner, and a fleet missing from owners is refused. hub does not
+//     enter: whether such a row reaches the fleet arm is the caller's
+//     dispatch (Reload: tunnels enabled), and wherever it does, the account
+//     rule holds.
+//   - Any other row is not this rule's business: eligible, nothing to log.
+//
+// The raw Account is read before RouteAccount, which turns an empty or
+// invalid account into OpsAccount.
+func FleetServeEligible(rt registry.Route, hub bool, owners map[string]string) (ok bool, why string) {
+	fleet, placed := registry.FleetPlacement(rt.Region)
+	if rt.IsForward() {
+		if !hub {
+			return false, "forward row on a box that is not the hub"
+		}
+		if !rt.InertForward() {
+			return false, "forward row carries a forbidden column"
+		}
+		if !placed {
+			return false, fmt.Sprintf("forward row is not fleet-placed (region %q)", rt.Region)
+		}
+		owner, known := owners[fleet]
+		switch {
+		case !known:
+			return false, fmt.Sprintf("fleet %q is not in this hub's fleets table", fleet)
+		case rt.Account == "":
+			return false, "forward row has no account"
+		case rt.Account != owner:
+			return false, fmt.Sprintf("account %q does not own fleet %q", rt.Account, fleet)
+		}
+		return true, ""
+	}
+	if !placed || rt.Tunnel != "" {
+		return true, ""
+	}
+	if rt.Account == "" {
+		return true, fmt.Sprintf("fleet-placed row has no account; served on fleet %q as before accounts", fleet)
+	}
+	if !release.ValidAccount(rt.Account) {
+		return false, fmt.Sprintf("fleet-placed row's account %q is not a valid account", rt.Account)
+	}
+	owner, known := owners[fleet]
+	switch {
+	case !known:
+		return false, fmt.Sprintf("fleet %q is not in this box's fleets table", fleet)
+	case release.RouteAccount(rt) != owner:
+		return false, fmt.Sprintf("account %q does not own fleet %q", rt.Account, fleet)
+	}
+	return true, ""
+}
+
+// FleetVerdict is the fleet arm's judgment of one registry listing.
+type FleetVerdict struct {
+	// Refused maps every host the fleet arm refuses to the reason, a log
+	// fragment. A refused host is in no routing map and is held out
+	// through every fold: no alias of it is folded, no attached hostname
+	// or regional row serves its name, and no "*.<parent>" catch-all
+	// answers it.
+	Refused map[string]string
+	// Noted maps a served fleet-placed host to a log fragment: the
+	// accountless compatibility case.
+	Noted map[string]string
+	// Arm maps every row the fleet arm takes, by its host, to that row's
+	// own fleet (FleetServed): which dispatch arm, before any fold.
+	// Reload's two fleet cases (DispatchArm's ArmForward and ArmFleet) take
+	// the fleet from it and nothing else reaches a fleet's tunnel.
+	Arm map[string]FleetServed
+	// Served maps every host Reload's map sends through a fleet's tunnel
+	// to where it goes: Arm after the platform-alias fold
+	// (foldPlatformAliases, the same fold Reload applies to its map), so a
+	// platform alias goes where its source goes, whatever its own row
+	// says. The console's held-host reason (FPR-C08) reads it.
+	Served map[string]FleetServed
+}
+
+// Arm is the dispatch arm Reload's switch sends a row down (DispatchArm).
+type Arm int
+
+// The dispatch arms, in Reload's order.
+const (
+	ArmNone    Arm = iota // no backend: not served
+	ArmForward            // an admitted forward row, through its fleet
+	ArmTunnel             // the row's own Tunnel binding
+	ArmFleet              // a fleet-placed row with no Tunnel, through its fleet
+	ArmSocket             // a unix socket
+	ArmAddrs              // TCP upstreams (AddrList)
+	ArmStatic             // the edge's static handler
+	ArmStatus             // the edge's status handler
+)
+
+// DispatchArm is the one statement of Reload's dispatch order for a row it
+// serves at all (not a sidecar, ready, not refused): a forward row only
+// through the fleet arm, and only when fleetArm (FleetVerdict.Arm holds
+// it); then the row's own Tunnel where tunnels are on; then the fleet arm;
+// then socket, TCP upstreams, static and status. Reload switches on it,
+// and FleetArmVerdict asks it which rows have an entry before the
+// platform-alias fold.
+func DispatchArm(rt registry.Route, fleetArm, tunnels bool) Arm {
+	switch {
+	case rt.IsForward():
+		if fleetArm {
+			return ArmForward
+		}
+		return ArmNone
+	case rt.Tunnel != "" && tunnels:
+		return ArmTunnel
+	case fleetArm:
+		return ArmFleet
+	case rt.Socket != "":
+		return ArmSocket
+	case len(rt.AddrList()) > 0:
+		return ArmAddrs
+	case rt.Kind == "static":
+		return ArmStatic
+	case rt.Kind == "status":
+		return ArmStatus
+	}
+	return ArmNone
+}
+
+// foldPlatformAliases is the platform-alias fold (#338 follow-up,
+// PlatformAliasFold) over a map of entries by host, written once for
+// Reload's routing map and FleetArmVerdict's destinations: every alias
+// PlatformAliasFold refuses leaves the map (returned, for the caller's
+// log); every alias it resolves that has an entry takes take(own, its
+// source's entry), or leaves the map when its source has none. A source is
+// never itself a platform alias, so the order of the folds does not
+// matter.
+func foldPlatformAliases[V any](m map[string]V, routes []registry.Route, take func(own, src V) V) (refused []string) {
+	sources, refusedSet := PlatformAliasFold(routes)
+	for host := range refusedSet {
+		if _, ok := m[host]; ok {
+			delete(m, host)
+			refused = append(refused, host)
+		}
+	}
+	for host, src := range sources {
+		own, ok := m[host]
+		if !ok {
+			continue
+		}
+		up, srcOK := m[src]
+		if !srcOK {
+			delete(m, host)
+			continue
+		}
+		m[host] = take(own, up)
+	}
+	return refused
+}
+
+// FleetServed is where the fleet arm sends a served row: its fleet, the
+// row's app, and the account it is served for, the fleet's owner in the
+// owners map (FleetServeEligible has matched the row's own account to it,
+// and an accountless row, the compatibility case, is served on the owner's
+// fleet; "" when the fleet is not in the map, which only an accountless row
+// reaches).
+type FleetServed struct{ Fleet, App, Account string }
+
+// FleetArmVerdict decides, over one registry listing, which hosts the fleet
+// arm refuses (fleet public routes spec §4.4). It is the one place the
+// decision is made: Reload serves by it, the edges-file writer publishes by
+// it, and the alias pass derives wildcard parents by it, each from the
+// listing it read. owners is the box's fleets table (fleet name to owning
+// account); hub is HubArmed on a box whose tunnels are on; tunnels is
+// whether the edge enables its tunnel hub (TunnelsArmed), which is what
+// sends a fleet-placed row through the fleet arm at all.
+//
+// In Reload's order, row by row:
+//   - a sidecar serves nothing and is not judged;
+//   - a row that is not ready is not served and not judged, except a
+//     forward row, which is refused (a forward row is only ever served
+//     through the fleet arm);
+//   - a forward row is judged by FleetServeEligible always; any other row
+//     only where tunnels are on (FleetServeEligible passes a row that is
+//     not fleet-placed or carries its own Tunnel);
+//
+// then over the listing: a platform alias whose source is refused is
+// refused with it (it is served with its source's own entry,
+// PlatformAliasFold), so whatever is attached to or claimed on it goes too.
+//
+// A row judged and not refused is in Arm when Reload's switch sends it
+// through the fleet arm: a forward row (its case comes first), or a
+// fleet-placed row with no Tunnel (a Tunnel takes the tunnel arm ahead of
+// the fleet arm). A host the alias step refuses is not in Arm. Served is
+// then every row Reload gives an entry (DispatchArm, over the rows it does
+// not skip), with its fleet when its arm is a fleet's, after
+// foldPlatformAliases, keeping the hosts whose entry goes to a fleet.
+func FleetArmVerdict(routes []registry.Route, owners map[string]string, hub, tunnels bool) FleetVerdict {
+	v := FleetVerdict{Refused: map[string]string{}, Noted: map[string]string{}, Arm: map[string]FleetServed{}, Served: map[string]FleetServed{}}
+	for _, rt := range routes {
+		if rt.IsSidecar() {
+			continue
+		}
+		if rt.Status != "ready" {
+			if rt.IsForward() {
+				v.Refused[rt.Host] = "forward row is not ready"
+			}
+			continue
+		}
+		if !rt.IsForward() && !tunnels {
+			continue
+		}
+		ok, why := FleetServeEligible(rt, hub, owners)
+		if !ok {
+			v.Refused[rt.Host] = why
+			continue
+		}
+		if why != "" {
+			v.Noted[rt.Host] = why
+		}
+		if fleet, placed := registry.FleetPlacement(rt.Region); placed && (rt.IsForward() || rt.Tunnel == "") {
+			v.Arm[rt.Host] = FleetServed{Fleet: fleet, App: rt.App, Account: owners[fleet]}
+		}
+	}
+	sources, _ := PlatformAliasFold(routes)
+	for host, src := range sources {
+		if _, refused := v.Refused[src]; refused {
+			if _, own := v.Refused[host]; !own {
+				v.Refused[host] = fmt.Sprintf("platform alias of %s, which is refused", src)
+			}
+			delete(v.Arm, host)
+		}
+	}
+	// The entries Reload's loop builds, each with its fleet when it goes
+	// to one, folded as Reload folds its map.
+	type entry struct {
+		at    FleetServed
+		fleet bool
+	}
+	entries := map[string]entry{}
+	for _, rt := range routes {
+		if rt.IsSidecar() || rt.Status != "ready" {
+			continue
+		}
+		if _, refused := v.Refused[rt.Host]; refused {
+			continue
+		}
+		at, fleetArm := v.Arm[rt.Host]
+		switch DispatchArm(rt, fleetArm, tunnels) {
+		case ArmNone:
+		case ArmForward, ArmFleet:
+			entries[rt.Host] = entry{at: at, fleet: true}
+		default:
+			entries[rt.Host] = entry{}
+		}
+	}
+	foldPlatformAliases(entries, routes, func(_, src entry) entry { return src })
+	for host, e := range entries {
+		if e.fleet {
+			v.Served[host] = e.at
+		}
+	}
+	return v
+}

@@ -510,7 +510,7 @@ func TestBoxJudgeIsSharedAndGated(t *testing.T) {
 		t.Fatalf("the moves worker's judge %p, its view's %p, want %p", w.cfg.Judge, w.cfg.Offline.judge, j)
 	}
 	// The reconcile pass's config.
-	if cfg := boxProvisionConfig(j, nil); cfg.Judge != j {
+	if cfg := BoxProvisionConfig(testRegistry(t), func(string) string { return "" }, j, nil); cfg.Judge != j {
 		t.Fatal("the reconcile config does not carry the box's judge")
 	}
 	// The proof binding source sets its own from the same switch.

@@ -175,18 +175,39 @@ func WriteFleetBinding(ctx context.Context, s release.Store, b FleetBinding, tak
 	return nil
 }
 
-// ReconcileFleetBindings is the platform-side half of fleet routing: for
-// every fleets/<fleet>/bindings/<host>.json object published under any
-// fleet, if the route registered for that host is actually PLACED on that
-// SAME fleet (registry.FleetPlacement(rt.Region) == the binding's own
-// Fleet) and its FleetBox doesn't already match, stamp it via SetFleetBox.
+// bindingsAfterChecks is a test seam, nil in production: when set,
+// ReconcileFleetBindings calls it with the binding's host after the pass's
+// pre-checks and before SetFleetBoxIf, so a test can move the row in between
+// and prove the write, not the checks, decides.
+var bindingsAfterChecks func(host string)
+
+// ReconcileFleetBindings is the hub-side half of fleet routing: for every
+// fleets/<fleet>/bindings/<host>.json object published under any fleet, if
+// the object's key is fleetBindingKey(b.Fleet, b.Host) for its own body, the
+// route registered for that host is actually PLACED on that SAME fleet
+// (registry.FleetPlacement(rt.Region) == the binding's own Fleet) and its
+// FleetBox doesn't already match, stamp it via SetFleetBoxIf.
 //
-// The fleet-placement check is a v1 trust-boundary requirement, not a
+// The key check comes first because the key is the only part of a binding
+// the hub can attribute to a fleet: a fleet box writes through the store
+// door, which lets it write anything under fleets/<own>/, so the body's
+// Fleet and Host are whatever the box chose to say. A body naming another
+// fleet or host than its key is skipped and logged (fleet public routes
+// spec §4.5 step 1).
+//
+// The pre-checks below (route exists, not a sidecar, placed on the
+// binding's fleet, FleetBox differs) are a cheap filter and decide nothing:
+// SetFleetBoxIf is one conditional write that judges placement, kind and
+// membership (the label must be an ACTIVE box of the binding's fleet) at
+// the instant of the write, so a row that moves to another fleet between
+// the checks and the write is not stamped by the old fleet's box (R2-3).
+//
+// The fleet-placement condition is a trust-boundary requirement, not a
 // nicety: fleet boxes are outbound-only, but nothing at the bucket layer
 // stops fleet A's box from publishing a binding that names a host actually
 // placed on fleet B (a same-named host collision, or a stale/rewritten
-// object) — without this check that binding could silently override fleet
-// B's own routing for a host fleet A's box has no business serving. There
+// object) — without it that binding could silently override fleet B's own
+// routing for a host fleet A's box has no business serving. There
 // is deliberately no "newest wins" tie-break for a cross-fleet collision:
 // two bindings for the exact same (fleet, host) pair cannot exist (the key
 // IS fleet+host), and a binding whose fleet doesn't match the route's own
@@ -199,14 +220,15 @@ func WriteFleetBinding(ctx context.Context, s release.Store, b FleetBinding, tak
 //
 // s must be an UNPREFIXED store handle (see fleetBindingKey) — this walks
 // the same absolute "fleets/" keys WriteFleetBinding writes, and is only
-// ever called on platform boxes, which never set CARLOS_STATUS_PREFIX in
-// the first place.
+// ever called on the hub (hubArmed), which never sets CARLOS_STATUS_PREFIX
+// in the first place.
 //
 // Corrupt objects and per-key read failures are logged and skipped, never
 // fatal — the loadBoxes precedent (internal/status/fleet.go:197-216): one
 // bad binding must not blank out routing for every other fleet host. A
 // missing route, or one not placed on the binding's own fleet, is silently
-// skipped too — neither is this binding's to stamp.
+// skipped too — neither is this binding's to stamp. A write that changes no
+// row is logged: the binding no longer applies.
 func ReconcileFleetBindings(ctx context.Context, s release.Store, reg *registry.Registry) error {
 	fleetDirs, err := s.ListDirs(ctx, "fleets/")
 	if err != nil {
@@ -229,6 +251,10 @@ func ReconcileFleetBindings(ctx context.Context, s release.Store, reg *registry.
 				log.Printf("host: fleet bindings: skipping %s: corrupt binding: %v", key, err)
 				continue
 			}
+			if key != fleetBindingKey(b.Fleet, b.Host) {
+				log.Printf("host: fleet bindings: skipping %s: body names fleet %q host %q, not its key", key, b.Fleet, b.Host)
+				continue
+			}
 			rt, err := reg.Get(b.Host)
 			if err != nil {
 				log.Printf("host: fleet bindings: read route %s: %v", b.Host, err)
@@ -237,7 +263,7 @@ func ReconcileFleetBindings(ctx context.Context, s release.Store, reg *registry.
 			if rt == nil {
 				continue // no matching route on this platform box
 			}
-			// Never stamp a sidecar. SetFleetBox on a fleet-placed route is
+			// Never stamp a sidecar. SetFleetBoxIf on a fleet-placed route is
 			// precisely what turns the edge's fleet dispatch arm into a live
 			// proxy, so this reader is the last gate on the chain and it
 			// refuses on kind rather than trusting its input.
@@ -261,8 +287,16 @@ func ReconcileFleetBindings(ctx context.Context, s release.Store, reg *registry.
 			if rt.FleetBox == b.Box {
 				continue
 			}
-			if err := reg.SetFleetBox(b.Host, b.Box); err != nil {
+			if bindingsAfterChecks != nil {
+				bindingsAfterChecks(b.Host)
+			}
+			changed, err := reg.SetFleetBoxIf(b.Host, b.Fleet, b.Box)
+			if err != nil {
 				log.Printf("host: fleet bindings: stamp %s -> %s: %v", b.Host, b.Box, err)
+				continue
+			}
+			if !changed {
+				log.Printf("host: fleet bindings: %s -> %s/%s no longer applies (row moved, or not an active box of the fleet)", b.Host, b.Fleet, b.Box)
 			}
 		}
 	}
@@ -356,7 +390,7 @@ func publishResidentFleetBindings(store release.Store, fleet, box string, reg *r
 //
 // Sidecar routes (Kind "sidecar") are excluded. Nothing routes to a sidecar,
 // so a binding claiming a box serves it is a lie the platform side then acts
-// on: ReconcileFleetBindings stamps SetFleetBox from it, and a fleet-placed
+// on: ReconcileFleetBindings stamps SetFleetBoxIf from it, and a fleet-placed
 // route is exactly what the edge's fleet dispatch arm turns into a live
 // internet-facing proxy. Filtered at the publisher rather than at the
 // reconciler because this is the only place that decides what a box CLAIMS —

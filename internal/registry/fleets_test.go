@@ -387,7 +387,7 @@ func TestFingerprintChangesOnTokenRotation(t *testing.T) {
 
 // TestFingerprintChangesOnFleetBoxRestamp is the Task 10 regression pin —
 // the defect the two-box e2e (internal/edge/fleet_e2e_test.go) surfaced. A
-// failover restamps routes.fleet_box (ReconcileFleetBindings -> SetFleetBox)
+// failover restamps routes.fleet_box (ReconcileFleetBindings -> SetFleetBoxIf)
 // between two labels of the SAME length, which is the common case for fleet
 // box labels ("box-a"/"box-b", "pi-1"/"pi-2"). Before the fleet-placement
 // projection was added to Fingerprint, that write changed nothing the
@@ -398,15 +398,17 @@ func TestFingerprintChangesOnTokenRotation(t *testing.T) {
 // there to SIGHUP.
 func TestFingerprintChangesOnFleetBoxRestamp(t *testing.T) {
 	reg := openTestRegistry(t)
-	if err := reg.Upsert(Route{Host: "app.example", Kind: "instance", Region: PlacementTarget("pi"), FleetBox: "box-a"}); err != nil {
-		t.Fatal(err)
-	}
+	fleetBoundRow(t, reg, "app.example", "pi", "box-a", "box-b")
 	before, err := reg.Fingerprint()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.SetFleetBox("app.example", "box-b"); err != nil {
+	changed, err := reg.SetFleetBoxIf("app.example", "pi", "box-b")
+	if err != nil {
 		t.Fatal(err)
+	}
+	if !changed {
+		t.Fatal("SetFleetBoxIf restamp to box-b changed no row")
 	}
 	after, err := reg.Fingerprint()
 	if err != nil {

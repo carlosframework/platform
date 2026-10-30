@@ -30,6 +30,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -39,6 +40,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/gate"
 	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/metrics"
@@ -259,6 +261,53 @@ type instanceListRecord struct {
 	// (memberEgressView). Absent when no fresh box reports one, which is
 	// most hosts: a host with no allow and nothing to say is not reported.
 	Egress *memberEgress `json:"egress,omitempty"`
+	// RouteHeld is FPR-C08 naming the record's fleet when the record is
+	// placed on a fleet and a row at its host on the console's box, the hub,
+	// is not served toward that fleet for the record's app and account
+	// (forwardHeldReason; fleet public routes spec §4.3 step 4, plan ruling
+	// P-3). The CLI's REASON cell shows it.
+	// It is set only on the caller's own record and says nothing of the
+	// row that holds the host. Absent otherwise.
+	RouteHeld string `json:"route_held,omitempty"`
+}
+
+// hubRouting is the console box's registry as its edge routes it: the rows
+// by host, and the fleet arm's Served answer (edge.FleetArmVerdict: where
+// each host's entry goes after the platform-alias fold, so a platform alias
+// goes where its source goes) over the same listing and the same registry's
+// fleets table. The console's box is
+// the hub (plan ruling P-3), so the verdict is the one that box's Reload
+// makes: hub and tunnels both on.
+type hubRouting struct {
+	rows   map[string]registry.Route
+	served map[string]edge.FleetServed
+}
+
+// forwardHeldReason is FPR-C08 for rec, or "": rec is placed on a fleet, a
+// row holds its host on the console's box, the hub, and the edge's own
+// decision (hubRouting.served, edge.FleetArmVerdict) does not send that row
+// toward rec's fleet for rec's app and account. The hub's forward phase
+// leaves a row it did not mint as it is and mints nothing there (spec §4.3
+// step 4, §4.7), so requests for the host do not reach the fleet. No row is
+// not held, and neither is a row served toward rec's fleet for its app and
+// account: rec's own forward row, or a legacy row of the app on that fleet
+// that the edge admits (accountless, or the fleet owner's). Anything else
+// is held: a row the edge sends down its own Tunnel, refuses, does not
+// serve (not ready, a sidecar, not on a fleet), or serves toward another
+// fleet, app or account. This function decides nothing about eligibility.
+// held nil (the registry could not be read) says nothing.
+func forwardHeldReason(held *hubRouting, rec provision.Record) string {
+	fleet, placed := registry.FleetPlacement(rec.Region)
+	if !placed || held == nil {
+		return ""
+	}
+	if _, ok := held.rows[rec.Host]; !ok {
+		return ""
+	}
+	if held.served[rec.Host] == (edge.FleetServed{Fleet: fleet, App: rec.App, Account: rec.Account}) {
+		return ""
+	}
+	return fmt.Sprintf("another route on the router holds this name, so requests do not reach fleet %s. the deployment's operator can remove that route", fleet)
 }
 
 // memberEgress is a host's egress read-back as a member sees it on the
@@ -333,7 +382,16 @@ func memberEgressView(h status.HostEgress, ok bool) *memberEgress {
 // twice over: OwnerAppMetrics' allowlist is exactly the hosts and stamped
 // units it is handed, so a foreign unit name reaching unitByHost would widen
 // the metrics view past the caller's own app.
-func (s *Server) instanceHealth(ctx context.Context, recs []provision.Record) map[string]string {
+//
+// A forward row (fleet public routes spec §4.2) is not local: the hub only
+// passes the host's requests to the fleet, so a fleet-placed record with a
+// forward row here takes its word as a record with no row here does, from
+// the boxes that report it and then fleetHealth.
+//
+// held is the registry listing by host and the fleet arm's answer over it,
+// for the held-host reason (forwardHeldReason); nil when the routes or the
+// fleets table could not be read.
+func (s *Server) instanceHealth(ctx context.Context, recs []provision.Record) (health map[string]string, held *hubRouting) {
 	out := make(map[string]string, len(recs))
 	for _, rec := range recs {
 		out[rec.Host] = "Setting up"
@@ -342,21 +400,30 @@ func (s *Server) instanceHealth(ctx context.Context, recs []provision.Record) ma
 		// A console with no registry configured cannot know any route's
 		// state; opening "" would hand sqlite a throwaway temp DB and answer
 		// the same "Setting up" a page later, having created a file for it.
-		return out
+		return out, nil
 	}
 	reg, err := openRegistry(s.cfg.Registry)
 	if err != nil {
 		log.Printf("console: api instances health: registry %s: %v", s.cfg.Registry, err)
-		return out
+		return out, nil
 	}
 	routes, err := reg.List()
 	if err != nil {
 		log.Printf("console: api instances health: registry list: %v", err)
-		return out
+		return out, nil
 	}
 	byHost := make(map[string]registry.Route, len(routes))
 	for _, rt := range routes {
 		byHost[rt.Host] = rt
+	}
+	if fleets, err := reg.ListFleets(); err != nil {
+		log.Printf("console: api instances health: registry fleets: %v", err)
+	} else {
+		owners := make(map[string]string, len(fleets))
+		for _, f := range fleets {
+			owners[f.Name] = f.Account
+		}
+		held = &hubRouting{rows: byHost, served: edge.FleetArmVerdict(routes, owners, true, true).Served}
 	}
 	// routeFor is the join reduced to the routes that ANSWER for these
 	// records, built once and used by both loops so the two can never drift.
@@ -367,6 +434,9 @@ func (s *Server) instanceHealth(ctx context.Context, recs []provision.Record) ma
 		rt, ok := byHost[rec.Host]
 		if !ok {
 			continue // no route minted yet: the record stays "Setting up"
+		}
+		if rt.IsForward() {
+			continue // not local: the remote join below answers for it
 		}
 		// A row stamped to another app or account is not this record's route.
 		// The box's own reconcile pass says so — it refuses to converge such
@@ -408,7 +478,7 @@ func (s *Server) instanceHealth(ctx context.Context, recs []provision.Record) ma
 		}
 		var pending []remoteWord
 		for _, rec := range recs {
-			if _, local := byHost[rec.Host]; local {
+			if rt, local := byHost[rec.Host]; local && !rt.IsForward() {
 				continue
 			}
 			if !loaded {
@@ -473,7 +543,7 @@ func (s *Server) instanceHealth(ctx context.Context, recs []provision.Record) ma
 	for h, word := range s.healthByHost(ctx, routeFor, sinceByHost) {
 		out[h] = word
 	}
-	return out
+	return out, held
 }
 
 // fleetHealth fills in, from join, the health of each record placed on a
@@ -1236,7 +1306,7 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 			limit = n
 		}
 	}
-	health := s.instanceHealth(ctx, recs)
+	health, held := s.instanceHealth(ctx, recs)
 	fleetHealth(health, recs, join, acct.Sqid, app)
 	counts := map[string]int{}
 	matched := make([]instanceListRecord, 0, len(recs))
@@ -1264,7 +1334,8 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 			SettingsDefault: provision.EffectiveUpdates(rec, policy).Default(),
 			RegionName:      regionlabel.ForRecord(rec, home, names).Text,
 			MovePhrase:      regionlabel.MovePhrase(rec, home, names),
-			Egress:          join.egressFor(rec.Host, acct.Sqid, app)})
+			Egress:          join.egressFor(rec.Host, acct.Sqid, app),
+			RouteHeld:       forwardHeldReason(held, rec)})
 	}
 	total := len(matched)
 	// provision.ListRecords returns records host-sorted and nothing above

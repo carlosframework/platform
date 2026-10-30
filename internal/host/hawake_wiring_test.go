@@ -17,7 +17,8 @@ import (
 
 // Every reconcile pass fills the one lifetime index the activator reads.
 func TestBoxProvisionConfigCarriesTheLifetimeIndex(t *testing.T) {
-	if a, b := boxProvisionConfig(nil, nil), boxProvisionConfig(nil, nil); a.Lifetimes == nil || a.Lifetimes != boxLifetimes || b.Lifetimes != boxLifetimes {
+	reg, noEnv := testRegistry(t), func(string) string { return "" }
+	if a, b := BoxProvisionConfig(reg, noEnv, nil, nil), BoxProvisionConfig(reg, noEnv, nil, nil); a.Lifetimes == nil || a.Lifetimes != boxLifetimes || b.Lifetimes != boxLifetimes {
 		t.Fatalf("pass configs carry %p and %p, want the box's %p", a.Lifetimes, b.Lifetimes, boxLifetimes)
 	}
 }
