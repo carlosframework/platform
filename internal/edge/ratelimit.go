@@ -117,12 +117,12 @@ func (e *Edge) parseRateSettings(rt registry.Route) ratelimit.Settings {
 //
 // Not judged: anything but an instance or a forward row (fleet public
 // routes §4.8: the hub judges a forward row once, with the app's own
-// settings from the row's rate_limit column), a door caller (the box itself, on
-// this box or on the box that backhauled it, hopDoorFrom), and a request
-// that arrived over a fleet tunnel. On the fleet side of a tunnel every
-// request comes from the hub, so keying on it would put every client in one
-// bucket; the hub has the route row and the real client, and limits there
-// (its route is viaTunnel).
+// settings from the row's rate_limit column), a door caller (the box
+// itself, on this box or on the box that backhauled it, hopDoorFrom), and a
+// request that arrived over a fleet tunnel. On the fleet side of a tunnel
+// every request comes from the hub, so keying on it would put every client
+// in one bucket; the hub has the route row and the real client, and limits
+// there (its route is viaTunnel).
 func (e *Edge) rateAdmit(w http.ResponseWriter, r *http.Request, up upstream) (release func(), ok bool) {
 	if e.rateMode == RateOff || (up.route.Kind != "instance" && !up.route.IsForward()) {
 		return nil, true

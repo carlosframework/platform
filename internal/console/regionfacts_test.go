@@ -91,6 +91,28 @@ func TestFleetFromRoutesIsAppPlacementsFallback(t *testing.T) {
 	}
 }
 
+// TestFleetFromRoutesSplitOnForwardRows pins the one difference between the
+// two folds over listed rows (fleet public routes, controller ruling 1): the
+// display fold, fleetFromRoutes, reads a forward row's placement like any
+// row's; appPlacement's legacy fold, legacyFleetFromRoutes, skips it, since
+// a forward row is never a legacy placement. Both read only sqid/app's rows.
+func TestFleetFromRoutesSplitOnForwardRows(t *testing.T) {
+	routes := []registry.Route{
+		{Host: "other.example.com", Kind: "instance", App: "shop", Account: "baj", Region: "fleet/theirs"},
+		{Host: "shop.example.com", Kind: registry.KindForward, App: "shop", Account: "bah", Region: "fleet/home"},
+	}
+	if got := fleetFromRoutes(routes, "bah", "shop"); got != "fleet/home" {
+		t.Errorf("fleetFromRoutes = %q, want fleet/home from the forward row", got)
+	}
+	if got := legacyFleetFromRoutes(routes, "bah", "shop"); got != "" {
+		t.Errorf("legacyFleetFromRoutes = %q, want empty: a forward row is not a legacy placement", got)
+	}
+	routes = append(routes, registry.Route{Host: "legacy.example.com", Kind: "instance", App: "shop", Account: "bah", Region: "fleet/private"})
+	if got := legacyFleetFromRoutes(routes, "bah", "shop"); got != "fleet/private" {
+		t.Errorf("legacyFleetFromRoutes = %q, want fleet/private from the instance row", got)
+	}
+}
+
 func TestRegistryRoutesSeamAndFailure(t *testing.T) {
 	fx := newConsoleFixture(t)
 	fx.srv.listRoutes = func() ([]registry.Route, error) { return nil, errors.New("registry unreadable") }

@@ -111,6 +111,38 @@ func TestSetFleetBoxIfBindsPlacementKindAndMembership(t *testing.T) {
 	}
 }
 
+// TestSetFleetBoxIfMembershipIsTheRowsOwnFleet isolates the membership
+// subquery's fleet condition (deferred minor, Task 1). The label box-2 is
+// detached on the row's own fleet and active on another fleet, and the call
+// names the row's own fleet, so placement and kind both match: only the
+// subquery's `fleet = ?` stands between the call and a binding. Without it,
+// another fleet's active box would vouch for a label this fleet detached.
+func TestSetFleetBoxIfMembershipIsTheRowsOwnFleet(t *testing.T) {
+	reg := openTestRegistry(t)
+	const host = "shop.example.com"
+	fleetBoundRow(t, reg, host, "home", "box-1")
+	if err := reg.AddFleetBox(FleetBox{Fleet: "home", Label: "box-2", TokenHash: tokenHashB, Status: "detached"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.UpsertFleet(Fleet{Name: "away", Account: "baj", Bucket: "away-data"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.AddFleetBox(FleetBox{Fleet: "away", Label: "box-2", TokenHash: tokenHashC, Status: "active"}); err != nil {
+		t.Fatal(err)
+	}
+
+	changed, err := reg.SetFleetBoxIf(host, "home", "box-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed {
+		t.Error("SetFleetBoxIf(home, box-2) bound the row: box-2 is detached on home and active only on away")
+	}
+	if got, err := reg.Get(host); err != nil || got.FleetBox != "box-1" {
+		t.Errorf("FleetBox = %q (err %v), want box-1 kept", got.FleetBox, err)
+	}
+}
+
 // TestSetFleetBoxIfOverRemote: the remote case answers the same as the local
 // statement, the bool included, so an agent on the remote registry sees the
 // same refusal.

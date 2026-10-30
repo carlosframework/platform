@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"sync"
@@ -698,5 +699,32 @@ CREATE TABLE fleet_boxes (
 	}
 	if len(boxes) != 1 || boxes[0].Tags != "" {
 		t.Fatalf("pre-tags row should default tags=\"\": %+v", boxes)
+	}
+}
+
+// TestFleetOwnersMapsEachFleetToItsAccount: FleetOwners is ListFleets folded
+// to fleet name -> owning account, the one map the edge's Reload and the
+// hub's forward phase both judge forward rows by. Locally and over the
+// remote transport; an empty table is an empty map, not nil.
+func TestFleetOwnersMapsEachFleetToItsAccount(t *testing.T) {
+	local := openTestRegistry(t)
+	remote, _ := remoteTestRegistry(t)
+	for name, reg := range map[string]*Registry{"local": local, "remote": remote} {
+		got, err := reg.FleetOwners()
+		if err != nil || got == nil || len(got) != 0 {
+			t.Fatalf("%s: FleetOwners on no fleets = %v, %v; want an empty map", name, got, err)
+		}
+		for _, f := range []Fleet{{Name: "home", Account: "bah", Bucket: "home-data"}, {Name: "away", Account: "baj", Bucket: "away-data"}} {
+			if err := reg.UpsertFleet(f); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got, err = reg.FleetOwners()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := map[string]string{"home": "bah", "away": "baj"}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: FleetOwners = %v, want %v", name, got, want)
+		}
 	}
 }

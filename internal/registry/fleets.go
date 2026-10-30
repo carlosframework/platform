@@ -276,6 +276,24 @@ func (r *Registry) GetFleet(name string) (*Fleet, error) {
 	return &f, nil
 }
 
+// FleetOwners is ListFleets folded to each fleet's name and its owning
+// account: the owners map the edge's Reload (FleetArmVerdict) and the hub's
+// forward phase judge a forward row by (fleet public routes spec §4.3,
+// §4.4). One fold, so the two read the table the same way; they still read
+// it separately, and converge on their next reads. Never nil when err is
+// nil.
+func (r *Registry) FleetOwners() (map[string]string, error) {
+	fleets, err := r.ListFleets()
+	if err != nil {
+		return nil, err
+	}
+	owners := make(map[string]string, len(fleets))
+	for _, f := range fleets {
+		owners[f.Name] = f.Account
+	}
+	return owners, nil
+}
+
 // ListFleets returns every fleet, ordered by name, over a fresh connection.
 func (r *Registry) ListFleets() ([]Fleet, error) {
 	if r.remote != nil {

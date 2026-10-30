@@ -757,11 +757,12 @@ func (e *Edge) Reload() error {
 	//
 	// The store door's tenancy map comes from the SAME pass: a box's
 	// credentials and the account its reads are scoped to must never come
-	// from two different reads of the registry. ListFleets goes over a fresh
-	// connection (like FleetChannelAuth), so a fleet the console created
-	// moments ago is visible here rather than stuck behind a stale WAL
-	// snapshot on the long-lived handle. The same map is the owners map the
-	// eligibility rule reads.
+	// from two different reads of the registry. FleetOwners (ListFleets)
+	// goes over a fresh connection (like FleetChannelAuth), so a fleet the
+	// console created moments ago is visible here rather than stuck behind a
+	// stale WAL snapshot on the long-lived handle. The same map is the
+	// owners map the eligibility rule reads, folded as the hub's forward
+	// phase folds it.
 	//
 	// hub is the one hub test (HubArmed, shared with the agent's bindings
 	// pass and the edges-file writer) on a box whose tunnels are enabled.
@@ -782,13 +783,9 @@ func (e *Edge) Reload() error {
 		if err != nil {
 			return err
 		}
-		fleets, err := e.reg.ListFleets()
+		owners, err = e.reg.FleetOwners()
 		if err != nil {
 			return err
-		}
-		owners = make(map[string]string, len(fleets))
-		for _, f := range fleets {
-			owners[f.Name] = f.Account
 		}
 		hub = HubArmed(os.Getenv)
 	}

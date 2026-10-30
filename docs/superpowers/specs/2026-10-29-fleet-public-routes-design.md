@@ -277,11 +277,18 @@ published by nobody and skipped by nothing that would skip an inert one
 The registry enforces the shape where rows are written, so a stray value
 cannot get there in the first place (R1-7, R2-6):
 
-- `PutForward(rt)`: one transaction. If a row exists at the host and is
-  not a forward row, it returns `ErrHostHeld` and writes nothing.
+- `PutForward(rt)`: one transaction. An `rt` that is not a forward row,
+  has no `Host`, or whose `Region` is not a fleet placement
+  (`FleetPlacement`) is refused with `ErrNotForward` before anything is
+  read or written (follow-up to the deferred minors, defence in depth:
+  §4.4 already refuses to serve such a row). If a row exists at the host
+  and is not a forward row, it returns `ErrHostHeld` and writes nothing.
   Otherwise it writes the declared columns from `rt`, keeps the
   observational ones and (by the rule above) `FleetBox`, and writes zero
-  to every forbidden column. Never `Upsert`, which keeps non-empty
+  to every forbidden column. The conflict arm is built from one
+  production list of the kept columns (`forwardKept`) and
+  `ForwardForbidden`, which a test checks together against
+  `PRAGMA table_info(routes)`. Never `Upsert`, which keeps non-empty
   existing values (`registry.go:1512`).
 - `DeleteForward(host)`: deletes the row only if it is still a forward
   row, in the same statement.
@@ -868,9 +875,18 @@ retention, build states, bindings, edges file, the status tick's
 reconciliation, `aliasPassReporting` with the box's judge in the context)
 run over identical records and registry twice, once without and once
 with a fleet-placed app on a `canary/*` channel and its forward row, with
-a counting store keyed by object prefix; the difference must equal the
+a counting store keyed by object prefix. The baseline is not a bucket
+without the app: both runs hold the fleet app's records, and they differ
+only in the forward phase, dormant in the baseline (today's hub, which
+skips a fleet-placed record at the fleet boundary) and armed in the
+other, which mints the row. The difference must equal the
 table's `A = 1, C = 1` row by row, with zero manifest, policy, seed and
-channel-pointer reads for the forward app. Two more cases **(R3-2)**: the
+channel-pointer reads for the forward app, and the edges file must gain
+one PUT on the pass the row appears and one on the pass it goes (the
+app's records deleted). The counts are those of the counting store,
+which hides the store's optional interfaces, so every reader takes its
+fallback path on both runs alike, as the telemetry rows are those of the
+index off. Two more cases **(R3-2)**: the
 forward app with an instance catch-all claim attached (the difference
 gains exactly one instance-prefix `List` per alias pass, `K = 1`), and
 the same with two of its instances sharing a label (it gains the two
@@ -1353,8 +1369,13 @@ Units, by file (N = new, R = removed, otherwise a changed body or sites):
   `+whole:Fleet` x2): the hub's `ReconcileConfig.FleetOwners`, the
   fleets table read on each call. Those are the reads Task 6 listed under
   `fleetArmInputs`, which now takes its owners from `hubFleetOwners` so
-  the forward phase and the edge's fleet arm judge by one map;
-  `fleetArmInputs` keeps no read site and leaves the card.
+  the forward phase, the edges file and the alias pass read the table
+  the same way. The edge's Reload reads it itself (since the follow-ups,
+  through the same `Registry.FleetOwners`), so the phase and the edge
+  can disagree for one pass after a fleet is created, deleted or changes
+  owner; they converge on their next reads, and the disagreement fails
+  closed, since the edge serves a forward row only on its own read of the
+  owner. `fleetArmInputs` keeps no read site and leaves the card.
   `BoxProvisionConfig` replaces `boxProvisionConfig`, which was never on
   the card: it reads its environment through its `getenv` parameter
   (`hubArmed(getenv)`, `provisionTickConfig(getenv)`) and the owner map

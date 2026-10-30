@@ -198,10 +198,11 @@ func (s *Server) deploymentSealKey() (*ecdh.PublicKey, error) {
 
 // backfillAppPlacements writes the placement column from routes for every
 // live app whose column is empty and whose routes say fleet/<f>
-// (legacyFleetFromRoutes, which skips forward rows), so the column becomes the one authority (spec §5.2 step
-// 2). It does not change any answer appPlacement gives: appPlacement already
-// falls back to the same routes for those apps. That is why it need not
-// finish before the first seal (plan ruling R-1).
+// (legacyFleetFromRoutes, which skips forward rows), so the column becomes
+// the one authority (spec §5.2 step 2). It does not change any answer
+// appPlacement gives: appPlacement already falls back to the same routes
+// for those apps. That is why it need not finish before the first seal
+// (plan ruling R-1).
 //
 // One route listing picks the candidates. Each candidate is then decided
 // again under the account lock and its app lock, the lock placeAppTarget

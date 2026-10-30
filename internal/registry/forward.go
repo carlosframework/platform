@@ -64,6 +64,11 @@ func (t Route) IsForward() bool { return t.Kind == KindForward }
 // §4.2, the writer rule). One of remoteErrors.
 var ErrForwardRow = errors.New("registry: the host is a forward row")
 
+// ErrNotForward is PutForward's answer when the row it is handed is not a
+// forward row it may write: another kind, no host, or a Region that is not
+// a fleet placement. Nothing is read or written. One of remoteErrors.
+var ErrNotForward = errors.New("registry: not a forward row")
+
 // ErrHostHeld is PutForward's answer when a row that is not a forward row
 // already holds the host: that row is another writer's, and PutForward
 // writes nothing. One of remoteErrors.
@@ -252,23 +257,50 @@ var fingerprintForwardInert = func() string {
 	return "CASE WHEN kind <> 'forward' OR (" + strings.Join(zero, " AND ") + ") THEN 1 ELSE 0 END"
 }()
 
+// forwardKeptColumn is one routes column of a forward row that is not
+// ForwardForbidden: its Route field, its column, and the value PutForward's
+// conflict arm writes to it (empty for host, the conflict target).
+type forwardKeptColumn struct{ Field, Column, OnConflict string }
+
+// forwardKept is every routes column that is not ForwardForbidden, with the
+// value PutForward's conflict arm gives it when a forward row is already
+// stored: declared columns from the call (excluded.*), CreatedAt and the
+// observational ones kept (routes.*), FleetBox kept only while the region is
+// unchanged. putForwardSQL is built from this list and ForwardForbidden, and
+// TestForwardForbiddenMatchesTheTable checks the two together against
+// PRAGMA table_info(routes), so a column a migration adds is either classed
+// here or fails that test.
+var forwardKept = []forwardKeptColumn{
+	{"Host", "host", ""},
+	{"Kind", "kind", "excluded.kind"},
+	{"Slug", "slug", "excluded.slug"},
+	{"App", "app", "excluded.app"},
+	{"Account", "account", "excluded.account"},
+	{"Region", "region", "excluded.region"},
+	{"Channel", "channel", "excluded.channel"},
+	{"RateLimit", "rate_limit", "excluded.rate_limit"},
+	{"Status", "status", "excluded.status"},
+	{"Provisioned", "provisioned", "excluded.provisioned"},
+	{"CreatedAt", "created_at", "routes.created_at"},
+	{"FleetBox", "fleet_box", "CASE WHEN routes.region = excluded.region THEN routes.fleet_box ELSE '' END"},
+	{"DNSStatus", "dns_status", "routes.dns_status"},
+	{"DNSCheckedAt", "dns_checked_at", "routes.dns_checked_at"},
+	{"CertExpiresAt", "cert_expires_at", "routes.cert_expires_at"},
+}
+
 // putForwardSQL is PutForward's one statement. The INSERT binds every column
-// through routeArgs (the forbidden ones zero). The conflict arm names every
-// column too: declared ones from the call, CreatedAt and the observational
-// ones kept, FleetBox kept only while the region is unchanged, and every
-// ForwardForbidden column set to zero, so a stray value on a stored forward
+// through routeArgs (the forbidden ones zero). The conflict arm assigns
+// every column but host: each forwardKept column its OnConflict value, and
+// every ForwardForbidden column zero, so a stray value on a stored forward
 // row does not survive a put. Its WHERE matches only a forward row: a row of
 // another kind is never overwritten, even if the transaction's own check
 // were bypassed.
 var putForwardSQL = func() string {
-	set := []string{
-		"slug = excluded.slug", "kind = excluded.kind", "app = excluded.app",
-		"account = excluded.account", "region = excluded.region", "channel = excluded.channel",
-		"rate_limit = excluded.rate_limit", "status = excluded.status",
-		"provisioned = excluded.provisioned", "created_at = routes.created_at",
-		"fleet_box = CASE WHEN routes.region = excluded.region THEN routes.fleet_box ELSE '' END",
-		"dns_status = routes.dns_status", "dns_checked_at = routes.dns_checked_at",
-		"cert_expires_at = routes.cert_expires_at",
+	set := make([]string, 0, len(forwardKept)+len(ForwardForbidden))
+	for _, k := range forwardKept {
+		if k.OnConflict != "" {
+			set = append(set, k.Column+" = "+k.OnConflict)
+		}
 	}
 	for _, c := range ForwardForbidden {
 		zero := "''"
@@ -285,7 +317,9 @@ WHERE routes.kind = 'forward'`
 }()
 
 // PutForward writes rt as a forward row (spec §4.2), in one transaction. It
-// refuses an rt that is not a forward row. A row at the host that is not a
+// refuses, with ErrNotForward and before any read, an rt that is not a
+// forward row, has no Host, or whose Region is not a fleet placement
+// (FleetPlacement). A row at the host that is not a
 // forward row is another writer's: ErrHostHeld, nothing written. Otherwise
 // it writes the declared columns from rt (Host, Kind, Slug, App, Account,
 // Region, Channel, RateLimit; Status "ready" and Provisioned true whatever rt
@@ -295,8 +329,13 @@ WHERE routes.kind = 'forward'`
 // or the stored row carries. Never Upsert, which keeps non-empty stored
 // values.
 func (r *Registry) PutForward(rt Route) error {
-	if !rt.IsForward() {
-		return fmt.Errorf("registry: PutForward(%q): kind %q is not %q", rt.Host, rt.Kind, KindForward)
+	switch _, placed := FleetPlacement(rt.Region); {
+	case !rt.IsForward():
+		return fmt.Errorf("%w: PutForward(%q): kind %q is not %q", ErrNotForward, rt.Host, rt.Kind, KindForward)
+	case rt.Host == "":
+		return fmt.Errorf("%w: PutForward: no host", ErrNotForward)
+	case !placed:
+		return fmt.Errorf("%w: PutForward(%q): region %q is not a fleet placement", ErrNotForward, rt.Host, rt.Region)
 	}
 	if r.remote != nil {
 		_, err := r.remote.call(nil, remoteRequest{Method: "PutForward", TValue: rt}, nil)

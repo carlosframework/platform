@@ -42,8 +42,8 @@ type AppView struct {
 	// as the console shows it — see ProductionView.
 	Production ProductionView
 	// routeFleet is the first fleet placement among this app's rows in the
-	// console box's registry (fleetFromRoutes): appPlacement's legacy
-	// fallback, folded from the listing Assemble already made.
+	// console box's registry (fleetFromRoutes, the display fold, forward
+	// rows included), folded from the listing Assemble already made.
 	routeFleet string
 	// RouteAccount is the account the app's ROUTES say it belongs to, when
 	// that disagrees with the account whose page this is; "" when they agree

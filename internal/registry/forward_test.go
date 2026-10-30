@@ -97,21 +97,12 @@ func TestForwardShapeClassesEveryField(t *testing.T) {
 	}
 }
 
-// forwardKeptColumns is the SQL column of every field that is not
-// forbidden. With ForwardForbidden it must name every column of routes once.
-var forwardKeptColumns = map[string]string{
-	"Host": "host", "Kind": "kind", "Slug": "slug", "App": "app",
-	"Account": "account", "Region": "region", "Channel": "channel",
-	"RateLimit": "rate_limit", "Status": "status", "Provisioned": "provisioned",
-	"CreatedAt": "created_at", "FleetBox": "fleet_box", "DNSStatus": "dns_status",
-	"DNSCheckedAt": "dns_checked_at", "CertExpiresAt": "cert_expires_at",
-}
-
 // TestForwardForbiddenMatchesTheTable: ForwardForbidden is the forbidden
 // class exactly, each field once, and each entry's Column and Type are the
-// routes table's own (PRAGMA table_info). With the kept columns it covers
-// every column of routes, the ClaimOwnership ones included, so a column a
-// migration adds later fails here until it is classed.
+// routes table's own (PRAGMA table_info). With the kept columns
+// (forwardKept, the production list PutForward's conflict arm is built from)
+// it covers every column of routes, the ClaimOwnership ones included, so a
+// column a migration adds later fails here until it is classed.
 func TestForwardForbiddenMatchesTheTable(t *testing.T) {
 	reg := openTestRegistry(t)
 	rows, err := reg.sql.Query(`SELECT name, type FROM pragma_table_info('routes')`)
@@ -175,18 +166,24 @@ func TestForwardForbiddenMatchesTheTable(t *testing.T) {
 		t.Errorf("ForwardForbidden fields = %v\nforbidden class      = %v", listed, forbidden)
 	}
 
-	for f, col := range forwardKeptColumns {
+	kept := map[string]bool{}
+	for _, k := range forwardKept {
+		f, col := k.Field, k.Column
+		if kept[f] {
+			t.Errorf("forwardKept lists %s twice", f)
+		}
+		kept[f] = true
 		if forwardShape[f] == "forbidden" || forwardShape[f] == "" {
 			t.Errorf("kept column %s: field %s has class %q", col, f, forwardShape[f])
 		}
 		if prev, ok := columns[col]; ok {
-			t.Errorf("column %s is both kept (%s) and forbidden (%s)", col, f, prev)
+			t.Errorf("column %s is both kept (%s) and forbidden or kept again (%s)", col, f, prev)
 		}
 		columns[col] = f
 	}
 	for f, class := range forwardShape {
-		if _, ok := forwardKeptColumns[f]; class != "forbidden" && !ok {
-			t.Errorf("field %s (%s) has no column in this test's kept list", f, class)
+		if class != "forbidden" && !kept[f] {
+			t.Errorf("field %s (%s) has no entry in forwardKept", f, class)
 		}
 	}
 	for col := range table {
@@ -198,6 +195,154 @@ func TestForwardForbiddenMatchesTheTable(t *testing.T) {
 		if _, ok := table[col]; !ok {
 			t.Errorf("field %s names column %s, which routes does not have", f, col)
 		}
+	}
+}
+
+// TestPutForwardSetsEveryColumnButHost reads putForwardSQL's conflict arm
+// back against PRAGMA table_info(routes) (deferred minor, Task 2): it
+// assigns every column except host (the conflict target) exactly once, so
+// a column the arm forgets cannot keep a stale value through a put. Each
+// kept column's value follows its class: declared ones from the call
+// (excluded.*) except created_at, observational ones and created_at from
+// the stored row (routes.*), fleet_box cleared when the region moves.
+func TestPutForwardSetsEveryColumnButHost(t *testing.T) {
+	reg := openTestRegistry(t)
+	rows, err := reg.sql.Query(`SELECT name FROM pragma_table_info('routes')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var table []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatal(err)
+		}
+		if name != "host" {
+			table = append(table, name)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	rows.Close()
+	sort.Strings(table)
+
+	_, arm, ok := strings.Cut(putForwardSQL, "DO UPDATE SET")
+	if !ok {
+		t.Fatalf("putForwardSQL has no conflict arm:\n%s", putForwardSQL)
+	}
+	arm, _, ok = strings.Cut(arm, "\nWHERE ")
+	if !ok {
+		t.Fatalf("putForwardSQL's conflict arm has no WHERE:\n%s", putForwardSQL)
+	}
+	set := map[string]string{}
+	var assigned []string
+	for _, a := range strings.Split(arm, ",\n") {
+		col, val, ok := strings.Cut(strings.TrimSpace(a), " = ")
+		if !ok {
+			t.Fatalf("conflict-arm assignment %q has no ' = '", a)
+		}
+		if _, dup := set[col]; dup {
+			t.Errorf("the conflict arm assigns %s twice", col)
+		}
+		set[col] = val
+		assigned = append(assigned, col)
+	}
+	sort.Strings(assigned)
+	if !reflect.DeepEqual(assigned, table) {
+		t.Errorf("conflict arm assigns %v\nroutes columns but host %v", assigned, table)
+	}
+
+	for _, k := range forwardKept {
+		want := ""
+		switch {
+		case k.Column == "host":
+			if _, ok := set["host"]; ok {
+				t.Error("the conflict arm assigns host, the conflict target")
+			}
+			continue
+		case k.Column == "created_at", forwardShape[k.Field] == "observational":
+			want = "routes." + k.Column
+		case forwardShape[k.Field] == "declared":
+			want = "excluded." + k.Column
+		case k.Column == "fleet_box":
+			want = "CASE WHEN routes.region = excluded.region THEN routes.fleet_box ELSE '' END"
+		}
+		if set[k.Column] != want {
+			t.Errorf("conflict arm sets %s = %q, want %q (class %s)", k.Column, set[k.Column], want, forwardShape[k.Field])
+		}
+	}
+	for _, c := range ForwardForbidden {
+		want := "''"
+		if c.Type == "INTEGER" {
+			want = "0"
+		}
+		if set[c.Column] != want {
+			t.Errorf("conflict arm sets forbidden %s = %q, want %s", c.Column, set[c.Column], want)
+		}
+	}
+}
+
+// TestPutForwardRefusesWhatIsNotAForwardRow: a call that is not a forward
+// row, has no host, or is not placed on a fleet is ErrNotForward and writes
+// nothing (deferred minor, Task 2; spec §4.4 refuses serving such a row, so
+// this is defence in depth). Locally, through the remote client, and as a
+// raw request on the remote transport (Astra followups R1 P2-1): the
+// client refuses before it calls, so only the raw request reaches the
+// worker's own refusal and shows the sentinel survives the transport
+// (remoteErrors).
+func TestPutForwardRefusesWhatIsNotAForwardRow(t *testing.T) {
+	local := openTestRegistry(t)
+	remote, _ := remoteTestRegistry(t)
+	if remote.remote == nil {
+		t.Fatal("remoteTestRegistry has no remote client")
+	}
+	calls := []struct {
+		name string
+		reg  *Registry
+		put  func(Route) error
+	}{
+		{"local", local, local.PutForward},
+		{"remote client", remote, remote.PutForward},
+		{"raw remote request", remote, func(rt Route) error {
+			_, err := remote.remote.call(nil, remoteRequest{Method: "PutForward", TValue: rt}, nil)
+			return err
+		}},
+	}
+	for _, call := range calls {
+		for _, c := range []struct {
+			why  string
+			edit func(*Route)
+		}{
+			{"an instance row", func(rt *Route) { rt.Kind = "instance" }},
+			{"no host", func(rt *Route) { rt.Host = "" }},
+			{"no placement", func(rt *Route) { rt.Region = "" }},
+			{"a residency code", func(rt *Route) { rt.Region = "eu" }},
+			{"an empty fleet name", func(rt *Route) { rt.Region = "fleet/" }},
+			{"a fleet name ValidTunnelName refuses", func(rt *Route) { rt.Region = "fleet/Not A Fleet" }},
+		} {
+			rt := validForward("shop.example.com", "home")
+			c.edit(&rt)
+			if err := call.put(rt); !errors.Is(err, ErrNotForward) {
+				t.Errorf("%s: PutForward(%s) = %v, want ErrNotForward", call.name, c.why, err)
+			}
+			all, err := call.reg.List()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(all) != 0 {
+				t.Fatalf("%s: PutForward(%s) wrote %+v", call.name, c.why, all)
+			}
+		}
+	}
+	// The raw request is not refused for its shape alone: a valid forward
+	// row sent the same way is written, so the refusals above are the
+	// worker's judgment of each argument.
+	if _, err := remote.remote.call(nil, remoteRequest{Method: "PutForward", TValue: validForward("shop.example.com", "home")}, nil); err != nil {
+		t.Fatalf("raw remote PutForward of a valid forward row: %v", err)
+	}
+	if got, err := remote.Get("shop.example.com"); err != nil || got == nil || !got.InertForward() {
+		t.Fatalf("raw remote PutForward of a valid row wrote %+v (%v)", got, err)
 	}
 }
 
@@ -249,12 +394,12 @@ func TestPutForwardWritesTheExactShape(t *testing.T) {
 		t.Fatal("a minted forward row has no CreatedAt")
 	}
 	if _, err := reg.sql.Exec(`UPDATE routes SET tunnel = 't1', caps = 'x', unit = 'u.service', seed = 's',
-dns_status = 'pointing', cert_expires_at = 5, fleet_box = 'box-1', created_at = 1000 WHERE host = ?`, host); err != nil {
+dns_status = 'pointing', dns_checked_at = 7, cert_expires_at = 5, fleet_box = 'box-1', created_at = 1000 WHERE host = ?`, host); err != nil {
 		t.Fatal(err)
 	}
 	stored, err := reg.Get(host)
 	if err != nil || stored.Tunnel != "t1" || stored.Caps != "x" || stored.Unit != "u.service" || stored.Seed != "s" ||
-		stored.DNSStatus != "pointing" || stored.CertExpiresAt != 5 || stored.FleetBox != "box-1" || stored.CreatedAt != 1000 {
+		stored.DNSStatus != "pointing" || stored.DNSCheckedAt != 7 || stored.CertExpiresAt != 5 || stored.FleetBox != "box-1" || stored.CreatedAt != 1000 {
 		t.Fatalf("raw SQL did not persist: %+v, %v", stored, err)
 	}
 
@@ -278,7 +423,7 @@ dns_status = 'pointing', cert_expires_at = 5, fleet_box = 'box-1', created_at = 
 		Host: host, Kind: KindForward, Slug: "shop2", App: "shop", Account: "bah",
 		Region: PlacementTarget("home"), Channel: "stable", RateLimit: `{"rps":9}`,
 		Status: "ready", Provisioned: true, CreatedAt: 1000,
-		FleetBox: "box-1", DNSStatus: "pointing", CertExpiresAt: 5,
+		FleetBox: "box-1", DNSStatus: "pointing", DNSCheckedAt: 7, CertExpiresAt: 5,
 	}
 	if *got != want {
 		t.Fatalf("after PutForward:\n got %+v\nwant %+v", *got, want)
@@ -298,7 +443,7 @@ dns_status = 'pointing', cert_expires_at = 5, fleet_box = 'box-1', created_at = 
 	if got.FleetBox != "" {
 		t.Fatalf("FleetBox = %q after Region moved home -> away, want empty", got.FleetBox)
 	}
-	if got.Region != PlacementTarget("away") || got.DNSStatus != "pointing" || got.CertExpiresAt != 5 || got.CreatedAt != 1000 {
+	if got.Region != PlacementTarget("away") || got.DNSStatus != "pointing" || got.DNSCheckedAt != 7 || got.CertExpiresAt != 5 || got.CreatedAt != 1000 {
 		t.Fatalf("after the move: %+v", *got)
 	}
 }
@@ -372,8 +517,8 @@ func TestPutForwardRefusesAHeldHost(t *testing.T) {
 
 	notForward := validForward("other.example.com", "home")
 	notForward.Kind = "instance"
-	if err := reg.PutForward(notForward); err == nil {
-		t.Fatal("PutForward accepted an instance row")
+	if err := reg.PutForward(notForward); !errors.Is(err, ErrNotForward) {
+		t.Fatalf("PutForward(instance row) = %v, want ErrNotForward", err)
 	}
 	if got, err := reg.Get("other.example.com"); err != nil || got != nil {
 		t.Fatalf("a refused PutForward wrote a row: %+v, %v", got, err)

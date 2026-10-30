@@ -39,18 +39,21 @@ func fleetArmInputs(reg *registry.Registry, getenv func(string) string) (owners 
 // routes spec §4.3): each fleet in this box's own fleets table with its
 // owning account, read afresh on each call, so a loop that builds its config
 // once still sees every fleet created or deleted since. It is also where
-// fleetArmInputs reads the owners the edge's fleet arm, the edges file and
-// the alias pass judge by, so the forward phase and the edge cannot disagree
-// about who owns a fleet.
+// fleetArmInputs reads the owners the edges file and the alias pass judge
+// by, so the forward phase and those two read the same table the same way.
+//
+// The edge's Reload reads the table itself (the same FleetOwners), so for
+// one pass after a fleet is created, deleted or changes owner the phase and
+// the edge can disagree. They converge on their next reads, and the
+// disagreement fails closed: the edge serves a forward row only when its own read names
+// the row's account as the fleet's owner, so a row the phase minted first
+// is refused until the edge reads the same, and a row the phase has not yet
+// retired is refused once the edge's read stops naming that owner.
 func hubFleetOwners(reg *registry.Registry) func() (map[string]string, error) {
 	return func() (map[string]string, error) {
-		fleets, err := reg.ListFleets()
+		owners, err := reg.FleetOwners()
 		if err != nil {
 			return nil, fmt.Errorf("list fleets: %w", err)
-		}
-		owners := make(map[string]string, len(fleets))
-		for _, f := range fleets {
-			owners[f.Name] = f.Account
 		}
 		return owners, nil
 	}
