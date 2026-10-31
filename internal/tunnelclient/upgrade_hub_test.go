@@ -40,11 +40,12 @@ func upgradeRequest(tok string) *http.Request {
 	return req
 }
 
-// boxEnd is one box handler's view of the test: what it saw and when it
-// returned.
+// boxEnd is one box handler's view of the test: what it saw, when its
+// Hijack returned the conn, and when it returned.
 type boxEnd struct {
-	req  chan *http.Request
-	done chan struct{}
+	req      chan *http.Request
+	hijacked chan struct{}
+	done     chan struct{}
 }
 
 // hijackingBox is the box's edge as the shim sees it: it hijacks the
@@ -65,13 +66,14 @@ func hijackingBox(t *testing.T, ends <-chan *boxEnd, play func(r *http.Request, 
 			t.Errorf("hijack: %v", err)
 			return
 		}
+		close(e.hijacked)
 		defer conn.Close()
 		play(r, conn, brw)
 	}))
 }
 
 func newBoxEnd(ends chan<- *boxEnd) *boxEnd {
-	e := &boxEnd{req: make(chan *http.Request, 1), done: make(chan struct{})}
+	e := &boxEnd{req: make(chan *http.Request, 1), hijacked: make(chan struct{}), done: make(chan struct{})}
 	ends <- e
 	return e
 }
@@ -542,6 +544,18 @@ func TestRoundTripUpgradeEndsWithItsContext(t *testing.T) {
 		case <-waiting: // the marked 200 is in; the hub is reading for the 101
 		case err := <-errc:
 			t.Fatalf("RoundTripUpgrade returned before the handshake read: %v", err)
+		}
+		// And the box's Hijack has returned. The hub having the 200 does
+		// not mean the box's flush has: x/net queues the reply to the
+		// flush before the 200 goes out, but if the handler goroutine has
+		// not taken it when the hub's reset lands, its select may see the
+		// stream closed instead and Hijack fails ("http2: stream closed").
+		// That is the box learning of the reset early, not a missing
+		// reset; waiting here makes the conn's Read the one place it shows.
+		select {
+		case <-e.hijacked:
+		case <-e.done:
+			t.Fatal("the box handler returned without hijacking")
 		}
 		cancel()
 		select {
