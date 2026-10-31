@@ -9,6 +9,11 @@ Approved 2026-10-30 by Paul in copy review (copy-review skill), all 38 rows
 unchanged from the draft. The text below is the approved text, verbatim.
 There are no rows C07 to C09: Paul's ruling cut those strings.
 
+PT-C50..C57 approved 2026-10-31 by Paul in copy review, unchanged from the
+draft. They are the singular headlines ("1 request" where a count is exactly
+1), the operator page's empty state, and the Period label of the tab's range
+links.
+
 The rules (the same as the analytics on-ramp deck,
 `2026-10-26-analytics-onramp-copy.md`):
 
@@ -38,7 +43,7 @@ The rules (the same as the analytics on-ramp deck,
 | PT-C03 | templates/app_protection.html (blocking headline) | (new) | In the last {days} days, protection blocked {blocked} requests to this app. | TestProtectionTabBlockingHeadline | approved |
 | PT-C04 | templates/app_protection.html (mixed headline) | (new) | In the last {days} days, protection blocked {blocked} requests to this app and recorded {watched} more. | TestProtectionTabMixedHeadline | approved |
 | PT-C05 | templates/app_protection.html (share) | (new) | That's {pct} of the {checked} requests protection checked. | TestProtectionTabRendersHeadline | approved |
-| PT-C06 | templates/app_protection.html (nothing caught) | (new) | Nothing in the last {days} days looked like an attack. | TestProtectionTabNothingCaught | approved |
+| PT-C06 | templates/app_protection.html and templates/fleet_protection.html (nothing caught) | (new) | Nothing in the last {days} days looked like an attack. | TestProtectionTabNothingCaught | approved |
 | PT-C10 | templates/app_protection.html (no counts yet) | (new) | No protection counts yet for this app. Counting starts once the servers that run it take the release that adds it, and only while protection is on. | gate | approved |
 | PT-C11 | templates/app_protection.html (bars heading) | (new) | Day by day | gate | approved |
 | PT-C12 | templates/app_protection.html (legend) | (new) | blocked | gate | approved |
@@ -71,3 +76,11 @@ The rules (the same as the analytics on-ramp deck,
 | PT-C41 | templates/fleet_protection.html (headline) | (new) | In the last {days} days, {caught} requests across {apps} apps looked like attacks. | TestFleetProtectionListsApps | approved |
 | PT-C42 | templates/fleet_protection.html (table headings) | (new) | Account · App · Caught · Blocked · Share | TestFleetProtectionListsApps | approved |
 | PT-C43 | templates/fleet_protection.html (unreadable fleets) | (new) | These fleets' counts could not be read and are left out: {fleets}. | TestFleetProtectionNamesUnreadableFleet | approved |
+| PT-C50 | templates/app_protection.html (watching headline, exactly 1 caught) | (new) | In the last {days} days, 1 request to this app looked like an attack. Protection recorded it and let it through while we check it never stops a real visitor. | TestProtectionTabSingularWatchHeadline | approved |
+| PT-C51 | templates/app_protection.html (blocking headline, exactly 1 blocked) | (new) | In the last {days} days, protection blocked 1 request to this app. | TestProtectionTabSingularBlockHeadline | approved |
+| PT-C52 | templates/app_protection.html (mixed headline, exactly 1 blocked) | (new) | In the last {days} days, protection blocked 1 request to this app and recorded {watched} more. | TestProtectionTabSingularMixedHeadline | approved |
+| PT-C53 | templates/app_protection.html and templates/fleet_protection.html (share, 1 request checked and caught) | (new) | That's all of the 1 request protection checked. | TestProtectionTabSingularShare | approved |
+| PT-C54 | templates/fleet_protection.html (headline, exactly 1 caught in total) | (new) | In the last {days} days, 1 request looked like an attack, to 1 app. | TestFleetProtectionSingularHeadlines | approved |
+| PT-C55 | templates/fleet_protection.html (headline, more than 1 caught, all to one app) | (new) | In the last {days} days, {caught} requests to 1 app looked like attacks. | TestFleetProtectionSingularHeadlines | approved |
+| PT-C56 | templates/fleet_protection.html (no counts yet, replaces the headline) | (new) | No protection counts yet. Counting starts once the servers take the release that adds it, and only while protection is on. | gate | approved |
+| PT-C57 | templates/app_protection.html (aria-label of the range links) | (new) | Period | gate | approved |

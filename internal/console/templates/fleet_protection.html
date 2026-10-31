@@ -10,10 +10,11 @@
 {{/* A failed read stands alone: no headline, no table and no zeros. */}}
 {{if .Err}}<div rst-callout rst-tone="negative"><span rst-callout-ic aria-hidden="true">{{icon "triangle-alert"}}</span><div rst-callout-body><p>{{.Err}}</p></div></div>
 {{else}}
-{{/* Nothing checked across the platform says no headline: a count of
-     nothing caught would claim requests nobody counted. */}}
-{{if .Sum.Checked}}<p><strong>In the last {{.Days}} days, {{count .Caught}} requests across {{len .Rows}} apps looked like attacks.</strong></p>
-{{if .Caught}}<p co-note>That's {{.Share}} of the {{count .Sum.Checked}} requests protection checked.</p>{{end}}{{end}}
+{{/* Nothing checked across the platform says so and gives no headline: a
+     count of nothing caught would claim requests nobody counted. */}}
+{{if .Sum.Checked}}<p><strong>{{if not .Caught}}Nothing in the last {{.Days}} days looked like an attack.{{else if eq .Caught 1}}In the last {{.Days}} days, 1 request looked like an attack, to 1 app.{{else if and (gt .Caught 1) (eq (len .Rows) 1)}}In the last {{.Days}} days, {{count .Caught}} requests to 1 app looked like attacks.{{else}}In the last {{.Days}} days, {{count .Caught}} requests across {{len .Rows}} apps looked like attacks.{{end}}</strong></p>
+{{if .Caught}}<p co-note>{{if eq .Sum.Checked 1}}That's all of the 1 request protection checked.{{else}}That's {{.Share}} of the {{count .Sum.Checked}} requests protection checked.{{end}}</p>{{end}}
+{{else}}<p>No protection counts yet. Counting starts once the servers take the release that adds it, and only while protection is on.</p>{{end}}
 {{if .Unread}}<div rst-callout rst-tone="negative"><span rst-callout-ic aria-hidden="true">{{icon "triangle-alert"}}</span><div rst-callout-body><p>These fleets' counts could not be read and are left out: {{.Unread}}.</p></div></div>{{end}}
 <div rst-card class="co-table-wrap">
 <table co-table>

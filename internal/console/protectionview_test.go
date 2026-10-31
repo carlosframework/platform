@@ -374,6 +374,32 @@ func TestLogsProtectionFilterBeforeCap(t *testing.T) {
 	}
 }
 
+// The same, with the match and the ordinary records on ONE box. The cap is
+// per box, so a filter applied after it (but before the boxes merge) would
+// pass the two-box test above and still lose the match here: its chunk comes
+// first, and the cap's trim takes the box's oldest record.
+func TestLogsProtectionFilterBeforeCapOneBox(t *testing.T) {
+	if testing.Short() {
+		t.Skip("writes a full collect cap of records")
+	}
+	fx, c := ptFixture(t)
+	start := time.Now().UTC().Add(-30 * time.Minute)
+	ptLogRecords(t, fx, "box-a", []applog.Record{ptEdgeRecord(start, 1, "block", "hard.secrets.env", "/.env")})
+	bulk := make([]applog.Record, logsCollectCap+1)
+	for i := range bulk {
+		bulk[i] = ptEdgeRecord(start.Add(time.Second+time.Duration(i)*time.Millisecond), uint64(10+i), "", "", fmt.Sprintf("/p%d", i))
+	}
+	ptLogRecords(t, fx, "box-a", bulk)
+
+	if got := ptMsgs(ptLogsData(t, fx, c, "stream=edge&protection=1&since=1h").Lines); len(got) != 1 || !strings.Contains(got[0], "hard.secrets.env") {
+		t.Errorf("data door = %q, want the one match", got)
+	}
+	before := applog.EncodeCursor(applog.Record{TS: start.Add(-time.Minute), Box: "box-a", Seq: 0})
+	if got := ptMsgs(ptLogsData(t, fx, c, "stream=edge&protection=1&since=1h&cursor="+url.QueryEscape(before)).Lines); len(got) != 1 || !strings.Contains(got[0], "hard.secrets.env") {
+		t.Errorf("follow = %q, want the one match", got)
+	}
+}
+
 func TestProtectionLogsLinkStart(t *testing.T) {
 	now := time.Date(2026, 11, 5, 13, 0, 0, 0, time.UTC)
 	for days, want := range map[int]string{7: "2026-10-30T00:00:00Z", 30: "2026-10-29T13:00:00Z"} {
@@ -512,8 +538,8 @@ func TestFleetProtectionListsApps(t *testing.T) {
 	ptWant(t, page, ptCopy(t, "PT-C41", map[string]string{"days": "7", "caught": "10", "apps": "2"}))
 }
 
-// Checked traffic with nothing caught still reads as a clean window, and
-// has no rows. Nothing checked anywhere says no headline at all.
+// Checked traffic with nothing caught reads as a clean window (PT-C06, never
+// a count of zero requests), and has no rows. Nothing checked anywhere says no headline at all.
 func TestFleetProtectionNothingCaught(t *testing.T) {
 	fx := newConsoleFixture(t)
 	c := signInOperator(t, fx)
@@ -521,10 +547,10 @@ func TestFleetProtectionNothingCaught(t *testing.T) {
 	ptRefuse(t, page, ptHeadlineLead, "That's", "<td>")
 	ptWant(t, page, "<th scope=\"col\">Account</th>")
 
-	fpGuard(t, fx.rel, "box-a", ptHost, "bab", "shop", 100, 0, 0)
+	fpGuard(t, fx.rel, "box-a", ptHost, "bab", "shop", 50, 0, 0)
 	page = fpPage(t, fx, c, "")
-	ptWant(t, page, ptCopy(t, "PT-C41", map[string]string{"days": "7", "caught": "0", "apps": "0"}))
-	ptRefuse(t, page, "That's", "<td>")
+	ptWant(t, page, ptCopy(t, "PT-C06", map[string]string{"days": "7"}))
+	ptRefuse(t, page, "That's", "<td>", "0 requests", ptCopy(t, "PT-C56", nil))
 }
 
 func TestFleetProtectionData(t *testing.T) {
@@ -655,4 +681,157 @@ func TestFleetProtectionShowsDaysAndGroups(t *testing.T) {
 	// Both apps tally under probe/php: 6 + 4 caught there, named as the tab
 	// names it.
 	ptWant(t, page, "<th scope=\"row\">"+protectionGroupName("probe/php")+"</th> <td>10</td>")
+}
+
+// The singular headlines: the row that names "1 request" is chosen when the
+// count it names is exactly 1, and its plural neighbour for 2.
+func TestProtectionTabSingularWatchHeadline(t *testing.T) {
+	for _, tc := range []struct {
+		watch  int64
+		id     string
+		fill   map[string]string
+		refuse string
+	}{
+		{1, "PT-C50", map[string]string{"days": "7"}, "looked like attacks"},
+		{2, "PT-C02", map[string]string{"days": "7", "caught": "2"}, "looked like an attack."},
+	} {
+		fx, c := ptFixture(t)
+		ptSeed(t, fx, 150, tc.watch, 0, map[string]int64{"probe/php": tc.watch})
+		page := ptPage(t, fx, c, "")
+		ptWant(t, page, ptCopy(t, tc.id, tc.fill))
+		ptRefuse(t, page, tc.refuse)
+	}
+}
+
+func TestProtectionTabSingularBlockHeadline(t *testing.T) {
+	for _, tc := range []struct {
+		block int64
+		id    string
+		fill  map[string]string
+	}{
+		{1, "PT-C51", map[string]string{"days": "7"}},
+		{2, "PT-C03", map[string]string{"days": "7", "blocked": "2"}},
+	} {
+		fx, c := ptFixture(t)
+		ptSeed(t, fx, 150, 0, tc.block, map[string]int64{"hard/secrets": tc.block})
+		page := ptPage(t, fx, c, "")
+		ptWant(t, page, ptCopy(t, tc.id, tc.fill))
+		if tc.block == 1 {
+			ptRefuse(t, page, "1 requests")
+		}
+	}
+}
+
+func TestProtectionTabSingularMixedHeadline(t *testing.T) {
+	for _, tc := range []struct {
+		block, watch int64
+		id           string
+		fill         map[string]string
+	}{
+		{1, 5, "PT-C52", map[string]string{"days": "7", "watched": "5"}},
+		{1, 1, "PT-C52", map[string]string{"days": "7", "watched": "1"}},
+		{2, 5, "PT-C04", map[string]string{"days": "7", "blocked": "2", "watched": "5"}},
+		{2, 1, "PT-C04", map[string]string{"days": "7", "blocked": "2", "watched": "1"}},
+	} {
+		fx, c := ptFixture(t)
+		ptSeed(t, fx, 150, tc.watch, tc.block, map[string]int64{"hard/secrets": tc.block, "probe/php": tc.watch})
+		page := ptPage(t, fx, c, "")
+		ptWant(t, page, ptCopy(t, tc.id, tc.fill))
+		if tc.block == 1 {
+			ptRefuse(t, page, "blocked 1 requests")
+		}
+	}
+}
+
+// One request checked and caught is "all of the 1 request", never "100% of
+// the 1 requests"; two checked and one caught keeps the percentage.
+func TestProtectionTabSingularShare(t *testing.T) {
+	for _, tc := range []struct {
+		checked, watch int64
+		want, refuse   string
+	}{
+		{1, 1, ptCopy(t, "PT-C53", nil), "That's 100%"},
+		{2, 1, ptCopy(t, "PT-C05", map[string]string{"pct": "50%", "checked": "2"}), "all of the"},
+		{2, 2, ptCopy(t, "PT-C05", map[string]string{"pct": "100%", "checked": "2"}), "all of the"},
+	} {
+		fx, c := ptFixture(t)
+		ptSeed(t, fx, tc.checked, tc.watch, 0, map[string]int64{"probe/php": tc.watch})
+		page := ptPage(t, fx, c, "")
+		ptWant(t, page, tc.want)
+		ptRefuse(t, page, tc.refuse)
+	}
+}
+
+// The range links are a nav named as the Analytics tab names its own.
+func TestProtectionTabRangeNavLabel(t *testing.T) {
+	fx, c := ptFixture(t)
+	ptSeed(t, fx, 40, 0, 0, nil)
+	page := ptPage(t, fx, c, "")
+	ptWant(t, page, `<nav class="an-range" aria-label="`+ptCopy(t, "PT-C57", nil)+`">`)
+}
+
+// fpOneApp is an operator console with the single app shop counted.
+func fpOneApp(t *testing.T, checked, watch, block int64) (*consoleFixture, *http.Client) {
+	t.Helper()
+	fx := newConsoleFixture(t)
+	c := signInOperator(t, fx)
+	fpGuard(t, fx.rel, "box-a", ptHost, "bab", "shop", checked, watch, block)
+	return fx, c
+}
+
+// The operator headline: exactly 1 caught is PT-C54, more than 1 all to one
+// app is PT-C55, and the plural across apps stays PT-C41.
+func TestFleetProtectionSingularHeadlines(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		watch, block int64
+		twoApps      bool
+		id           string
+		fill         map[string]string
+	}{
+		{"one request, watched", 1, 0, false, "PT-C54", map[string]string{"days": "7"}},
+		{"one request, blocked", 0, 1, false, "PT-C54", map[string]string{"days": "7"}},
+		{"two requests, one app", 2, 0, false, "PT-C55", map[string]string{"days": "7", "caught": "2"}},
+		{"mixed, one app", 3, 2, false, "PT-C55", map[string]string{"days": "7", "caught": "5"}},
+		{"one request in each of two apps", 1, 0, true, "PT-C41", map[string]string{"days": "7", "caught": "2", "apps": "2"}},
+	} {
+		fx, c := fpOneApp(t, 100, tc.watch, tc.block)
+		if tc.twoApps {
+			fpGuard(t, fx.rel, "box-a", "blog.example.com", "bab", "blog", 100, 1, 0)
+		}
+		page := fpPage(t, fx, c, "")
+		ptWant(t, page, ptCopy(t, tc.id, tc.fill))
+		if tc.id != "PT-C41" {
+			ptRefuse(t, page, "across")
+		}
+		if tc.id == "PT-C54" {
+			ptRefuse(t, page, "1 requests")
+		}
+	}
+	// 30 days says 30.
+	fx, c := fpOneApp(t, 100, 1, 0)
+	ptWant(t, fpPage(t, fx, c, "?range=30d"), ptCopy(t, "PT-C54", map[string]string{"days": "30"}))
+}
+
+// One request checked and caught across the platform is "all of the 1
+// request" on the operator page too.
+func TestFleetProtectionSingularShare(t *testing.T) {
+	fx, c := fpOneApp(t, 1, 1, 0)
+	page := fpPage(t, fx, c, "")
+	ptWant(t, page, ptCopy(t, "PT-C53", nil))
+	ptRefuse(t, page, "That's 100%")
+}
+
+// Nothing checked anywhere is PT-C56 in place of the headline, with no
+// headline, share or zeros beside it; the first counted request ends it.
+func TestFleetProtectionNoCountsYet(t *testing.T) {
+	fx := newConsoleFixture(t)
+	c := signInOperator(t, fx)
+	page := fpPage(t, fx, c, "")
+	ptWant(t, page, ptCopy(t, "PT-C56", nil))
+	ptRefuse(t, page, ptHeadlineLead, "That's", "<td>")
+
+	fpGuard(t, fx.rel, "box-a", ptHost, "bab", "shop", 100, 0, 0)
+	page = fpPage(t, fx, c, "")
+	ptRefuse(t, page, ptCopy(t, "PT-C56", nil))
 }

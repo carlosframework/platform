@@ -9,6 +9,8 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/usage"
@@ -73,7 +75,7 @@ func (s *Server) readEdgeDays(ctx context.Context, st release.Store, dates []str
 			if acct != "" || ctx.Err() != nil {
 				return nil, nil, fmt.Errorf("fleet %s: %w", f.name, err)
 			}
-			log.Printf("console: edge days: fleet %s left out: %v", f.name, err)
+			s.logUnreadFleet(f.name, err)
 			unread = append(unread, f.name)
 			continue
 		}
@@ -82,6 +84,38 @@ func (s *Server) readEdgeDays(ctx context.Context, st release.Store, dates []str
 		}
 	}
 	return out, unread, nil
+}
+
+// edgeDayLogEvery is how often one fleet's unreadable day is logged: the
+// operator's page reads every fleet on every view, so a fleet that stays
+// unreadable would otherwise log on each one.
+const edgeDayLogEvery = time.Hour
+
+// edgeDayLogState is the log's memory, kept on the Server: when each fleet's
+// unreadable day was last logged.
+type edgeDayLogState struct {
+	edgeLogMu    sync.Mutex
+	edgeLoggedAt map[string]time.Time
+}
+
+// logUnreadFleet logs that fleet was left out of an operator read, at most
+// once per fleet per edgeDayLogEvery. The page names the fleet on every read
+// whether or not this logs.
+func (s *Server) logUnreadFleet(fleet string, err error) {
+	now := s.now()
+	s.edgeLogMu.Lock()
+	if s.edgeLoggedAt == nil {
+		s.edgeLoggedAt = map[string]time.Time{}
+	}
+	last, logged := s.edgeLoggedAt[fleet]
+	due := !logged || now.Sub(last) >= edgeDayLogEvery
+	if due {
+		s.edgeLoggedAt[fleet] = now
+	}
+	s.edgeLogMu.Unlock()
+	if due {
+		log.Printf("console: edge days: fleet %s left out: %v", fleet, err)
+	}
 }
 
 // edgeDayFleet is a fleet readEdgeDays reads: its name and its owner.

@@ -1399,6 +1399,9 @@ type Server struct {
 	// watch's memory (lifetimes_floor.go).
 	trashSweepState
 	lifetimesFloorState
+	// edgeDayLogState throttles the operator edge-day read's per-fleet log
+	// line (edgedays.go).
+	edgeDayLogState
 	// relayNow is the relay paths' clock seam: nil means time.Now. Tests
 	// drive lease expiry with it; nothing in production sets it.
 	relayNow func() time.Time

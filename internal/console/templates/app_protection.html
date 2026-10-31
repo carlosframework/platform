@@ -7,7 +7,7 @@
 {{with .Protection}}
 {{/* Two links rather than a select and a button, as the Analytics tab:
      one click, and every view is a URL. */}}
-<nav class="an-range">
+<nav class="an-range" aria-label="Period">
   <a href="?range=7d"{{if eq .Range "7d"}} aria-current="page"{{end}}>7 days</a>
   <a href="?range=30d"{{if eq .Range "30d"}} aria-current="page"{{end}}>30 days</a>
 </nav>
@@ -17,12 +17,12 @@
 {{if .Err}}<p class="banner error">{{.Err}}</p>
 {{else if not .Sum.Checked}}<p class="an-empty">No protection counts yet for this app. Counting starts once the servers that run it take the release that adds it, and only while protection is on.</p>
 {{else}}
-<p class="an-insights"><strong>{{if and .Sum.Watch (not .Sum.Block)}}In the last {{.Days}} days, {{count .Sum.Watch}} requests to this app looked like attacks. Protection is recording them and letting them through while we check it never stops a real visitor.
-{{- else if and .Sum.Block (not .Sum.Watch)}}In the last {{.Days}} days, protection blocked {{count .Sum.Block}} requests to this app.
-{{- else if .Caught}}In the last {{.Days}} days, protection blocked {{count .Sum.Block}} requests to this app and recorded {{count .Sum.Watch}} more.
+<p class="an-insights"><strong>{{if and .Sum.Watch (not .Sum.Block)}}{{if eq .Sum.Watch 1}}In the last {{.Days}} days, 1 request to this app looked like an attack. Protection recorded it and let it through while we check it never stops a real visitor.{{else}}In the last {{.Days}} days, {{count .Sum.Watch}} requests to this app looked like attacks. Protection is recording them and letting them through while we check it never stops a real visitor.{{end}}
+{{- else if and .Sum.Block (not .Sum.Watch)}}{{if eq .Sum.Block 1}}In the last {{.Days}} days, protection blocked 1 request to this app.{{else}}In the last {{.Days}} days, protection blocked {{count .Sum.Block}} requests to this app.{{end}}
+{{- else if .Caught}}{{if eq .Sum.Block 1}}In the last {{.Days}} days, protection blocked 1 request to this app and recorded {{count .Sum.Watch}} more.{{else}}In the last {{.Days}} days, protection blocked {{count .Sum.Block}} requests to this app and recorded {{count .Sum.Watch}} more.{{end}}
 {{- else}}Nothing in the last {{.Days}} days looked like an attack.{{end}}</strong></p>
 {{if .Caught}}
-<p class="an-quality small">That's {{.Share}} of the {{count .Sum.Checked}} requests protection checked.</p>
+<p class="an-quality small">{{if eq .Sum.Checked 1}}That's all of the 1 request protection checked.{{else}}That's {{.Share}} of the {{count .Sum.Checked}} requests protection checked.{{end}}</p>
 {{with .Chart}}
 <h3 id="pt-days">Day by day</h3>
 {{/* The Analytics chart's markup: a column per day, its bar what was

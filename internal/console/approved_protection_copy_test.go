@@ -29,6 +29,9 @@ var protectionCopyBuilt = map[string]bool{
 	"PT-C34": true, "PT-C35": true, "PT-C36": true, "PT-C37": true,
 	// Task 7: the operator page.
 	"PT-C40": true, "PT-C41": true, "PT-C42": true, "PT-C43": true,
+	// The singular headlines, the operator empty state and the range label.
+	"PT-C50": true, "PT-C51": true, "PT-C52": true, "PT-C53": true,
+	"PT-C54": true, "PT-C55": true, "PT-C56": true, "PT-C57": true,
 }
 
 func parseProtectionCopyDeck(t *testing.T) []navCopyRow {

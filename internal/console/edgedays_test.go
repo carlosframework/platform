@@ -1,9 +1,11 @@
 package console
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"reflect"
 	"strings"
@@ -263,6 +265,39 @@ func TestReadEdgeDaysOperatorSkipsBadFleet(t *testing.T) {
 	}
 	if !reflect.DeepEqual(unread, []string{"f2"}) {
 		t.Errorf("unreadable fleets = %v, want [f2]", unread)
+	}
+}
+
+// The operator page reads every fleet on every view, so an unreadable
+// fleet's log line is throttled: once per fleet per hour. The answer does not
+// change with it.
+func TestReadEdgeDaysUnreadableFleetLogsOncePerHour(t *testing.T) {
+	fx := edForeignFixture(t)
+	clock := time.Date(2026, 11, 2, 10, 0, 0, 0, time.UTC)
+	fx.srv.opNow = func() time.Time { return clock }
+	var logs bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(prev) })
+	read := func() {
+		t.Helper()
+		_, unread, err := fx.srv.readEdgeDays(context.Background(), fx.rel, []string{edDate}, "")
+		if err != nil || !reflect.DeepEqual(unread, []string{"f2"}) {
+			t.Fatalf("operator read = %v, %v, want f2 unread", unread, err)
+		}
+	}
+	logged := func() int { return strings.Count(logs.String(), "edge days: fleet f2 left out") }
+
+	read()
+	clock = clock.Add(59 * time.Minute)
+	read()
+	if n := logged(); n != 1 {
+		t.Errorf("two reads inside the hour logged %d times, want once", n)
+	}
+	clock = clock.Add(time.Minute)
+	read()
+	if n := logged(); n != 2 {
+		t.Errorf("a read after the hour: %d log lines in all, want 2", n)
 	}
 }
 
