@@ -2932,6 +2932,33 @@ FROM audit WHERE account_id = ? AND app = ? ORDER BY id DESC LIMIT ?`, accountID
 // AppRef names one app by its account's sqid, as the bucket keys it.
 type AppRef struct{ Sqid, App string }
 
+// AppsPlacedOn lists every app whose stored placement is placement
+// ("fleet/<name>"), by its account's sqid, ordered. Trashed apps and apps of
+// a retired account are listed too: their records stay in the bucket, and
+// the fleet inventory that reads this (fleetbox.go) must see every record
+// that could run on the fleet. Apps placed only through their routes, by a
+// build older than the placement column, are not here (appPlacement's
+// fallback); the inventory adds those from the registry. A plain read.
+func (s *Store) AppsPlacedOn(ctx context.Context, placement string) ([]AppRef, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT accounts.sqid, apps.app
+FROM apps JOIN accounts ON accounts.id = apps.account_id
+WHERE apps.placement = ?
+ORDER BY accounts.sqid, apps.app`, placement)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AppRef
+	for rows.Next() {
+		var r AppRef
+		if err := rows.Scan(&r.Sqid, &r.App); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 // AppsWithActionSince answers, once each, every (account, app) with an audit
 // row of action stamped at or after since. The run sweep's orphan
 // housekeeping lists runs/ only for apps with a recent run-start (S3

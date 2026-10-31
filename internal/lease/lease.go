@@ -182,6 +182,17 @@ func Acquire(ctx context.Context, bucket, prefix, region string) (*Held, error) 
 // proportionally often and lapses proportionally fast, which is what
 // makes "the holder went dark" observable.
 func AcquireTTL(ctx context.Context, bucket, prefix, region string, ttl time.Duration) (*Held, error) {
+	return AcquireAs(ctx, bucket, prefix, region, ttl, nil)
+}
+
+// AcquireAs is AcquireTTL with the box the lock names given, instead of the
+// process's own (SetSelf). nil is the process's own, exactly AcquireTTL:
+// the owner currentOwner writes, and the previous-boot take judged against
+// CurrentSelf. Production passes nil everywhere. A non-nil self is for a
+// process that stands in for more than one box (the two-box fleet test),
+// where the process-global identity cannot say which box is taking the
+// lock: the lock names self, and only self's earlier boot is taken early.
+func AcquireAs(ctx context.Context, bucket, prefix, region string, ttl time.Duration, self *hafresh.Self) (*Held, error) {
 	// The leaser wants a ready-made S3 client (unlike the replica client,
 	// which builds its own). Default AWS credential chain, and the
 	// CARLOS_S3_ENDPOINT override applied — see endpoint.go for why the lock
@@ -201,6 +212,10 @@ func AcquireTTL(ctx context.Context, bucket, prefix, region string, ttl time.Dur
 	leaser.Path = prefix // lock lives at <prefix>/lock.json, colocated with the replica
 	leaser.TTL = ttl
 	leaser.Owner = currentOwner(false) // the box, once agentEntry named it (self.go)
+	judgeAs := CurrentSelf()
+	if self != nil {
+		leaser.Owner, judgeAs = hafresh.OwnerFor(*self, os.Getpid(), false), *self
+	}
 
 	started := time.Now()
 	lease, err := createLease(ctx, client, leaser)
@@ -209,7 +224,7 @@ func AcquireTTL(ctx context.Context, bucket, prefix, region string, ttl time.Dur
 		// does (legacytake.go): an HA-format lock is *HALockError and a
 		// live one *HeldError, both with nothing written; an expired one
 		// is taken conditional on the ETag it was read at.
-		lease, err = takeLegacy(ctx, client, leaser)
+		lease, err = takeLegacy(ctx, client, leaser, judgeAs)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("acquire lease: %w", err)

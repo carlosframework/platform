@@ -280,6 +280,16 @@ func (a *Service) wakeAllowed(host string) bool {
 	return a.fences[host] == 0
 }
 
+// wakeGoesOn is wakeAllowed for one wake: no fence for its host, and the
+// entry not retired while it was waking (RetireExcept). doWake asks it at
+// each of its checks up to the spawn; after the spawn a retired wake
+// finishes and RetireExcept stops it.
+func (a *Service) wakeGoesOn(e *actEntry) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.fences[e.host] == 0 && !e.retired
+}
+
 // Fenced reports whether a maintenance fence is installed for host right
 // now. It is the layout pass's own affirmative read of the same map
 // wakeAllowed checks, so a pass deciding whether it is safe to install its

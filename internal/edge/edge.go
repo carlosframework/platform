@@ -924,7 +924,8 @@ func (e *Edge) Reload() error {
 		// table, its raw account the fleet's owner. An admitted forward row
 		// is always in Arm; one that is not is ArmNone, never another arm.
 		case ArmForward:
-			p := fleetProxy(served.Fleet, t.FleetBox, e.tunnels)
+			box, authoritative := fleetBoxOf(t)
+			p := fleetProxy(served.Fleet, box, authoritative, e.tunnels)
 			p.ModifyResponse = e.responseModifier(t)
 			proxy = p
 			viaTunnel = true
@@ -996,7 +997,8 @@ func (e *Edge) Reload() error {
 			if why, noted := verdict.Noted[t.Host]; noted {
 				e.logThrottled("fleet-accountless "+t.Host, fmt.Sprintf("route %s: %s", t.Host, why))
 			}
-			p := fleetProxy(served.Fleet, t.FleetBox, e.tunnels)
+			box, authoritative := fleetBoxOf(t)
+			p := fleetProxy(served.Fleet, box, authoritative, e.tunnels)
 			p.ModifyResponse = e.responseModifier(t)
 			proxy = p
 			viaTunnel = true
@@ -3448,8 +3450,10 @@ func scrubTunnelMarkers(pr *httputil.ProxyRequest) {
 
 // errFleetDark is the sentinel fleetProxy's Transport returns when fleet has
 // no connected channel at all — neither the route's bound box nor any
-// fallback. fleetProxy's ErrorHandler recognizes it and answers a clean 503
-// with Retry-After: 2 instead of the ReverseProxy default (a 502 with a
+// fallback — or, for a labelled forward row, when its labelled box is not
+// connected (fleetChannelFor's authoritative case). fleetProxy's
+// ErrorHandler recognizes it and answers a clean 503 with Retry-After: 2
+// instead of the ReverseProxy default (a 502 with a
 // "context deadline exceeded"-flavored body that reads like a broken backend
 // rather than "no box is home right now, try again shortly").
 var errFleetDark = errors.New("edge: fleet has no connected channel")
@@ -3467,16 +3471,36 @@ var errFleetDark = errors.New("edge: fleet has no connected channel")
 //
 // boxLabel may be "" (a route that wants a fleet but has no box assigned
 // yet), which just skips straight to the fallback step.
-func fleetChannelFor(fleet, boxLabel string, hub *TunnelHub) string {
+//
+// authoritative (managed fleets 1b, rule 3: a forward row whose FleetLabel
+// is set) drops step 2: the labelled box is the only one that runs the
+// instance, so another box's channel would start a second copy. Its channel
+// or "", and "" answers 503 with Retry-After (errFleetDark) until the box
+// reconnects or the console relabels the record.
+func fleetChannelFor(fleet, boxLabel string, authoritative bool, hub *TunnelHub) string {
 	if boxLabel != "" {
 		if bound := fleet + "/" + boxLabel; hub.State(bound) == "connected" {
 			return bound
 		}
 	}
+	if authoritative {
+		return ""
+	}
 	if names := hub.ConnectedOfFleet(fleet); len(names) > 0 {
 		return names[0]
 	}
 	return ""
+}
+
+// fleetBoxOf is the box fleetProxy dials for t first, and whether that box
+// is authoritative: a labelled forward row's FleetLabel (managed fleets 1b,
+// rule 3), which no fallback replaces, else its FleetBox binding, which the
+// fallback may.
+func fleetBoxOf(t registry.Route) (string, bool) {
+	if t.FleetLabel != "" {
+		return t.FleetLabel, true
+	}
+	return t.FleetBox, false
 }
 
 // fleetProxy reverse-proxies a fleet-placed route (Region == "fleet/<fleet>",
@@ -3487,7 +3511,9 @@ func fleetChannelFor(fleet, boxLabel string, hub *TunnelHub) string {
 // and purge-header discipline as tunnelProxy; the only difference is the
 // no-channel-at-all case, which answers 503 + Retry-After via ErrorHandler
 // instead of falling into ReverseProxy's default 502 (see errFleetDark).
-func fleetProxy(fleet, boxLabel string, hub *TunnelHub) *httputil.ReverseProxy {
+// authoritative is fleetChannelFor's: the route's FleetLabel is set, and
+// boxLabel is that label (fleetBoxOf).
+func fleetProxy(fleet, boxLabel string, authoritative bool, hub *TunnelHub) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			setForwarded(pr)
@@ -3499,7 +3525,7 @@ func fleetProxy(fleet, boxLabel string, hub *TunnelHub) *httputil.ReverseProxy {
 			scrubTunnelMarkers(pr)
 		},
 		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
-			name := fleetChannelFor(fleet, boxLabel, hub)
+			name := fleetChannelFor(fleet, boxLabel, authoritative, hub)
 			if name == "" {
 				return nil, errFleetDark
 			}

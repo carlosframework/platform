@@ -25,6 +25,7 @@ import (
 	"github.com/carlosframework/platform/internal/applog"
 	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/hafresh"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/instancekey"
 	"github.com/carlosframework/platform/internal/instanceupdates"
@@ -74,6 +75,16 @@ const quarantineSuffix = ".corrupt"
 // `<DataDir>/<host>.env` EnvironmentFile.
 type ExecBackend struct {
 	Cfg Config
+	// LeaseIdentity and LeaseTTL are the instance lease's owner and term
+	// for a process that stands in for more than one box (the two-box
+	// fleet test, internal/host): the lock names LeaseIdentity rather than
+	// the process-global identity (lease.SetSelf), and lasts LeaseTTL. Nil
+	// and 0, as the agent leaves them, are lease.Acquire exactly: the
+	// process's own identity and lease.LeaseTTL
+	// (TestAgentLeavesTheLeaseIdentityToTheProcess). An HA acquire is not
+	// affected.
+	LeaseIdentity *hafresh.Self
+	LeaseTTL      time.Duration
 	// OptDir is the on-box install root: the version store and the
 	// per-instance "live" symlinks live under it (/opt/carlos in production;
 	// a struct field, never hardcoded, so tests point it at a temp dir).
@@ -876,11 +887,25 @@ func (b *ExecBackend) restorePlain(ctx context.Context, rt registry.Route) (bool
 	if err := b.settleSeedObligation(ctx, rt, dbPath); err != nil {
 		return false, err
 	}
+	// The start rule (startrule.go, managed fleets 1b rule 6): a labelled
+	// row's local copy that is not kept under its current assignment is
+	// set aside, never deleted, before it can count as a warm cache or be
+	// purged by the seed marker check below. An unlabelled row is not
+	// touched.
+	if err := b.reconcileAssignment(rt, dbPath); err != nil {
+		return false, err
+	}
 	if err := reconcileSeedMarker(rt, dbPath); err != nil {
 		return false, err
 	}
 	if _, err := os.Stat(dbPath); err == nil {
-		return false, nil // warm cache — see doWake
+		// Warm cache — see doWake. On a labelled row it is a copy kept
+		// under the current assignment, or reconcileAssignment would have
+		// set it aside.
+		if err := b.startAllowed(rt, true, false); err != nil {
+			return false, err
+		}
+		return false, nil
 	} else if !os.IsNotExist(err) {
 		return false, err
 	}
@@ -959,11 +984,27 @@ func (b *ExecBackend) restorePlain(ctx context.Context, rt registry.Route) (bool
 		if len(promoted) > 0 {
 			b.dropStagedReplica(ctx, promoted)
 		}
+		if err := b.startAllowed(rt, false, true); err != nil {
+			return false, err
+		}
+		if err := b.establishAssignment(rt, dbPath); err != nil {
+			return false, err
+		}
 	} else {
 		// Never replicated: a brand-new instance boots fresh and creates its
 		// own DB — the register-only create path (provisioning as a metadata
 		// write) landing on its first wake. This — DB absent AND no replica —
 		// is the ONLY fresh boot, and the one moment the route's seed runs.
+		// On a fleet box the start rule decides it first: a labelled row
+		// whose record has moved, or of which a copy was set aside here,
+		// refuses (ErrNothingToRestore) rather than boot empty.
+		if err := b.startAllowed(rt, false, false); err != nil {
+			log.Printf("activator: no replica for %s in s3://%s/%s — NOT booting fresh: %v", host, b.Cfg.Bucket, b.Cfg.hibernatePrefix(host), err)
+			return false, err
+		}
+		if err := b.establishAssignment(rt, dbPath); err != nil {
+			return false, err
+		}
 		log.Printf("activator: no replica for %s in s3://%s/%s — booting fresh", host, b.Cfg.Bucket, b.Cfg.hibernatePrefix(host))
 	}
 	return !restored, nil

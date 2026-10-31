@@ -770,6 +770,11 @@ func serve() {
 	// Spec §5.7: after any roll, list possible placement discrepancies for
 	// operator review. Read-only; never blocks startup.
 	go srv.RunClaimWorker(context.Background(), "LogPlacementDiscrepancies")
+	// Managed fleets 1b (rules 2, 4, 5, 8): every 5 minutes, label existing
+	// fleet records to the box their binding names, move records off lost
+	// and draining boxes, and pause with an alert while a fleet box is below
+	// the label floor. Off on a host-claim console.
+	go srv.RunClaimWorker(context.Background(), "FleetRelabel")
 	addr := envOr("CONSOLE_ADDR", "127.0.0.1:8090")
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {

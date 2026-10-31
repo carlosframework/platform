@@ -553,6 +553,51 @@ func TestOutOfScopeValidRecordFollowsTodaysRemoval(t *testing.T) {
 	}
 }
 
+// Managed fleets 1b, rule 9: a fleet box's row whose record is now labelled
+// for another box is removed, as a record moved to another region is, with
+// the lifetime judge on and off. The judge's observation finds the record
+// valid and in this box's region: the label alone must decide. A record left
+// on this box, or unlabelled, keeps its row; a running operation's
+// participant keeps it too, today's rule for an out-of-scope record.
+func TestRelabelledRowIsRemovedNotKept(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		label string
+		keep  bool
+		kept  bool
+	}{
+		{name: "relabelled to another box", label: "pi-2"},
+		{name: "relabelled to another box, kept by the view", label: "pi-2", keep: true, kept: true},
+		{name: "still this box's", label: "pi-1", kept: true},
+		{name: "unlabelled", label: "", kept: true},
+	} {
+		for _, judged := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, judged %v", c.name, judged), func(t *testing.T) {
+				x := newLifeScene(t)
+				x.cfg.Region, x.cfg.FleetBox = "fleet/pi", "pi-1"
+				rec := x.record("shop", 1)
+				rec.Region, rec.FleetBox, rec.FleetBoxAt = "fleet/pi", "pi-1", "2026-10-30T09:00:00Z"
+				x.putRecord(t, rec)
+				x.putSlot(t, "shop", 1, SlotLive)
+				x.minted(t, "shop")
+				rec.FleetBox, rec.FleetBoxAt = c.label, "2026-10-30T10:00:00Z"
+				rec.FleetBoxMoved = c.label == "pi-2"
+				x.putRecord(t, rec)
+				if !judged {
+					x.cfg.Judge = nil
+				}
+				if c.keep {
+					x.cfg.KeepParticipant = func(string) bool { return true }
+				}
+				x.pass(t)
+				if got := x.row(t) != nil; got != c.kept {
+					t.Fatalf("row kept = %v, want %v", got, c.kept)
+				}
+			})
+		}
+	}
+}
+
 // A record under a retired account is never in the pass's set (the listing
 // trusts only known accounts), so its row has always been removed as record
 // gone. A judge observing the row's own key must not bring it back.

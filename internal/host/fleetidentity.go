@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // FleetIdentity is a fleet box's resolved identity: which fleet it belongs
@@ -92,4 +94,35 @@ func resolveFleetIdentity(getenv func(string) string) (FleetIdentity, error) {
 			label, fleet)
 	}
 	return FleetIdentity{Fleet: fleet, Label: label}, nil
+}
+
+// fleetWakeFor is runAgent's choice of the activator's fleet state
+// (activator.FleetWake) from the identity it resolved once (identity,
+// identErr from resolveFleetIdentity) and the deployment store it opened
+// for the fleet loops (managed fleets 1b; branch review R2, Paul's ruling:
+// refuse up front):
+//
+//   - identity resolved: FleetWakeCheck, each labelled wake checked
+//     against its record in store (a nil store refuses them all);
+//   - CARLOS_FLEET set but the identity invalid, or CARLOS_FLEET unset
+//     while CARLOS_REGION is a fleet placement: FleetWakeUnknown, every
+//     labelled wake refused, naming the identity error;
+//   - neither: FleetWakeNone, a box not on a fleet, which skips the check.
+func fleetWakeFor(getenv func(string) string, identity FleetIdentity, identErr error, store release.Store) activator.FleetWake {
+	if identErr == nil {
+		w := activator.FleetWakeChecked(identity.Label, store)
+		w.Fleet = identity.Fleet
+		return w
+	}
+	region := strings.TrimSpace(getenv("CARLOS_REGION"))
+	if errors.Is(identErr, errNotFleetBox) {
+		fleet, ok := registry.FleetPlacement(region)
+		if !ok {
+			return activator.FleetWake{}
+		}
+		return activator.FleetWakeIdentityUnknown(fleet,
+			fmt.Errorf("CARLOS_REGION=%q places this box on fleet %q, but CARLOS_FLEET is not set", region, fleet))
+	}
+	fleet := strings.TrimSpace(getenv("CARLOS_FLEET"))
+	return activator.FleetWakeIdentityUnknown(fleet, identErr)
 }

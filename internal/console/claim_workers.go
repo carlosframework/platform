@@ -30,6 +30,7 @@ func (s *Server) registerClaimWorkers() {
 		"ReportApexSquats":              s.ReportApexSquats,
 		"LogPlacementDiscrepancies":     s.LogPlacementDiscrepancies,
 		"PublishMovesConsole":           s.publishMovesConsoleWorker,
+		"FleetRelabel":                  s.StartFleetRelabel,
 	} {
 		s.jobs.declare(name)
 		e := claimEntry{Kind: "worker", Pattern: name, Handler: claimHandlerName(h)}

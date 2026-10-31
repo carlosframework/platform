@@ -60,6 +60,18 @@ type FleetBox struct {
 	Status    string // "active" | "detached"
 	AddedAt   int64
 	Tags      string // comma-separated, ValidBoxTags grammar; "" = untagged
+
+	// DrainingSince is when `carlos fleets drain` began on this box (unix
+	// nanoseconds), 0 when it is not draining (managed fleets 1b, rule 5).
+	// A draining box stays "active": it keeps its fleet access, so it can
+	// see its records leave and release their leases, and it takes no new
+	// assignment. LabelledAt is when the console first named this box on an
+	// instance record (unix nanoseconds), 0 when it never has: such a box
+	// may hold leases for labelled records, so it is detached only once its
+	// drain is done. Both columns are NULL in the table when unset, and a
+	// detached label added again starts with both unset.
+	DrainingSince int64
+	LabelledAt    int64
 }
 
 // tokenHashRe: exactly 64 lowercase hex characters — a sha256 digest,
@@ -142,6 +154,14 @@ CREATE TABLE IF NOT EXISTS fleet_boxes (
 	// read as '' — untagged.
 	if _, err := r.sql.Exec(`ALTER TABLE fleet_boxes ADD COLUMN tags TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 		return err
+	}
+	// The drain (managed fleets 1b, rule 5): NULL until a drain begins, and
+	// until the console first names the box on a record. Additive, so every
+	// row written before reads as not draining and never labelled.
+	for _, col := range []string{`draining_since INTEGER`, `labelled_at INTEGER`} {
+		if _, err := r.sql.Exec(`ALTER TABLE fleet_boxes ADD COLUMN ` + col); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			return err
+		}
 	}
 	// The fleet's secrets key (fleet-secrets-key design). Pre-change rows read
 	// as '' and 0: no key set.
@@ -461,6 +481,7 @@ INSERT INTO fleet_boxes (fleet, label, token_hash, status, added_at, rev)
 VALUES (?, ?, ?, ?, ?, 1)
 ON CONFLICT(fleet, label) DO UPDATE SET
   token_hash = excluded.token_hash, status = excluded.status, added_at = excluded.added_at,
+  draining_since = NULL, labelled_at = NULL,
   rev = fleet_boxes.rev + 1
 WHERE fleet_boxes.status <> 'active'`,
 		b.Fleet, b.Label, b.TokenHash, b.Status, b.AddedAt)
@@ -579,6 +600,75 @@ func (r *Registry) SetFleetBoxStatus(fleet, label, status string) error {
 	return nil
 }
 
+// SetFleetBoxDraining marks an active box as draining from since (unix
+// nanoseconds) and answers the start it carries: a box already draining
+// keeps its first start: the drain is marked once. The box stays active,
+// so FleetChannelAuth still
+// lists it. An unknown or detached box is an error. Bumps rev only when the
+// column is written.
+func (r *Registry) SetFleetBoxDraining(fleet, label string, since int64) (int64, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "SetFleetBoxDraining", Fleet: fleet, Label: label, At: since}, nil)
+		return out.Number64, err
+	}
+
+	if !ValidTunnelName(fleet) {
+		return 0, fmt.Errorf("invalid fleet name %q", fleet)
+	}
+	if !ValidTunnelName(label) {
+		return 0, fmt.Errorf("invalid box label %q", label)
+	}
+	if since <= 0 {
+		return 0, fmt.Errorf("box %q/%q: a drain needs a start time", fleet, label)
+	}
+	if _, err := r.sql.Exec(`UPDATE fleet_boxes SET draining_since = ?, rev = rev + 1
+WHERE fleet = ? AND label = ? AND status = 'active' AND draining_since IS NULL`, since, fleet, label); err != nil {
+		return 0, err
+	}
+	var got sql.NullInt64
+	err := r.sql.QueryRow(`SELECT draining_since FROM fleet_boxes WHERE fleet = ? AND label = ? AND status = 'active'`, fleet, label).Scan(&got)
+	if err == sql.ErrNoRows {
+		return 0, fmt.Errorf("no active box %q/%q", fleet, label)
+	}
+	if err != nil {
+		return 0, err
+	}
+	return got.Int64, nil
+}
+
+// MarkFleetBoxLabelled records that the console names an active box on an
+// instance record, at (unix nanoseconds). The console calls it before the
+// record write, so a box that holds a labelled record is always marked. The
+// first mark stays: a box already marked is not written again, so the
+// edge's auth table does not reload for every label. An unknown or
+// detached box is an error.
+func (r *Registry) MarkFleetBoxLabelled(fleet, label string, at int64) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "MarkFleetBoxLabelled", Fleet: fleet, Label: label, At: at}, nil)
+		return err
+	}
+
+	if !ValidTunnelName(fleet) {
+		return fmt.Errorf("invalid fleet name %q", fleet)
+	}
+	if !ValidTunnelName(label) {
+		return fmt.Errorf("invalid box label %q", label)
+	}
+	if at <= 0 {
+		return fmt.Errorf("box %q/%q: a label mark needs a time", fleet, label)
+	}
+	if _, err := r.sql.Exec(`UPDATE fleet_boxes SET labelled_at = ?, rev = rev + 1
+WHERE fleet = ? AND label = ? AND status = 'active' AND labelled_at IS NULL`, at, fleet, label); err != nil {
+		return err
+	}
+	var one int
+	err := r.sql.QueryRow(`SELECT 1 FROM fleet_boxes WHERE fleet = ? AND label = ? AND status = 'active' AND labelled_at IS NOT NULL`, fleet, label).Scan(&one)
+	if err == sql.ErrNoRows {
+		return fmt.Errorf("no active box %q/%q", fleet, label)
+	}
+	return err
+}
+
 // ListFleetBoxes returns every box registered to fleet, ordered by label,
 // over a fresh connection (same rationale as ListFleets).
 func (r *Registry) ListFleetBoxes(fleet string) ([]FleetBox, error) {
@@ -592,7 +682,9 @@ func (r *Registry) ListFleetBoxes(fleet string) ([]FleetBox, error) {
 		return nil, err
 	}
 	defer db.Close()
-	rows, err := db.Query(`SELECT fleet, label, token_hash, status, added_at, tags FROM fleet_boxes WHERE fleet = ? ORDER BY label`, fleet)
+	rows, err := db.Query(`SELECT fleet, label, token_hash, status, added_at, tags,
+  COALESCE(draining_since, 0), COALESCE(labelled_at, 0)
+FROM fleet_boxes WHERE fleet = ? ORDER BY label`, fleet)
 	if err != nil {
 		return nil, err
 	}
@@ -600,7 +692,7 @@ func (r *Registry) ListFleetBoxes(fleet string) ([]FleetBox, error) {
 	var out []FleetBox
 	for rows.Next() {
 		var b FleetBox
-		if err := rows.Scan(&b.Fleet, &b.Label, &b.TokenHash, &b.Status, &b.AddedAt, &b.Tags); err != nil {
+		if err := rows.Scan(&b.Fleet, &b.Label, &b.TokenHash, &b.Status, &b.AddedAt, &b.Tags, &b.DrainingSince, &b.LabelledAt); err != nil {
 			return nil, err
 		}
 		out = append(out, b)

@@ -3,11 +3,13 @@ package provision
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -101,8 +103,11 @@ func wantForward(t *testing.T, reg *registry.Registry, rec Record) registry.Rout
 	}
 	got := *rt
 	got.CreatedAt = 0
-	got.FleetBox = ""
-	if want := forwardRowFor(rec); !reflect.DeepEqual(got, want) {
+	want := forwardRowFor(rec)
+	if want.FleetLabel == "" {
+		got.FleetBox = "" // the binding's, not the record's
+	}
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("forward row at %s:\n got %+v\nwant %+v", rec.Host, got, want)
 	}
 	return *rt
@@ -870,5 +875,136 @@ func TestForwardCollisionKeepsTheRowOfATrashedApp(t *testing.T) {
 				t.Errorf("dormant: the trashed app's row was not retired: %+v", got)
 			}
 		})
+	}
+}
+
+// TestForwardRowCarriesTheLabel (managed fleets 1b, rule 3): a labelled
+// record's forward row carries its box as FleetLabel and as FleetBox from
+// the first mint, so the first request goes to the right box; a relabel
+// rewrites the row on the next pass. An unlabelled record's row carries
+// neither.
+func TestForwardRowCarriesTheLabel(t *testing.T) {
+	plain := fwdRecord("bah", "shop", "shop.example.com", "fleet/pi")
+	if rt := forwardRowFor(plain); rt.FleetLabel != "" || rt.FleetBox != "" {
+		t.Fatalf("unlabelled record: label %q box %q, want both empty", rt.FleetLabel, rt.FleetBox)
+	}
+	labelled := plain
+	labelled.FleetBox = "pi-2"
+	if rt := forwardRowFor(labelled); rt.FleetLabel != "pi-2" || rt.FleetBox != "pi-2" {
+		t.Fatalf("labelled record: label %q box %q, want pi-2 pi-2", rt.FleetLabel, rt.FleetBox)
+	}
+
+	s := dirStore(t)
+	bah, _ := fwdSetup(t, s)
+	rec := fwdRecord(bah, "shop", "shop.example.com", "fleet/pi")
+	rec.FleetBox, rec.FleetBoxAt = "pi-2", "2026-10-30T09:00:00Z"
+	mustCreate(t, s, rec)
+	reg := regWith(t)
+	cfg := hubCfg(map[string]string{"pi": bah})
+	mustPass(t, s, reg, cfg)
+	if got := wantForward(t, reg, rec); got.FleetLabel != "pi-2" || got.FleetBox != "pi-2" {
+		t.Fatalf("minted: label %q box %q, want pi-2 pi-2", got.FleetLabel, got.FleetBox)
+	}
+
+	cur, err := GetRecord(ctx, s, bah, rec.App, rec.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SetRecordFleetBox(ctx, s, bah, rec.App, rec.Host,
+		FleetBoxExpect{Region: "fleet/pi", Label: "pi-2", CreatedAt: cur.CreatedAt}, "pi-1", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	mustPass(t, s, reg, cfg)
+	if got := getRow(t, reg, rec.Host); got == nil || got.FleetLabel != "pi-1" || got.FleetBox != "pi-1" {
+		t.Fatalf("after the relabel: %+v, want label and box pi-1", got)
+	}
+}
+
+// TestQuietPassWritesNothingForABoundUnlabelledRow: a forward row a binding
+// has bound, its record unlabelled, is current as it is: the binding is not
+// the record's to undo, so the next passes write nothing. A labelled row is
+// as quiet once minted. The witness is a trigger counting every insert and
+// update on routes, over three passes.
+func TestQuietPassWritesNothingForABoundUnlabelledRow(t *testing.T) {
+	s := dirStore(t)
+	bah, _ := fwdSetup(t, s)
+	plain := fwdRecord(bah, "shop", "shop.example.com", "fleet/pi")
+	labelled := fwdRecord(bah, "shop2", "shop2.example.com", "fleet/pi")
+	labelled.FleetBox, labelled.FleetBoxAt = "pi-2", "2026-10-30T09:00:00Z"
+	mustCreate(t, s, plain, labelled)
+
+	path := filepath.Join(t.TempDir(), "registry.db")
+	reg, err := registry.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.UpsertFleet(registry.Fleet{Name: "pi", Account: bah, Bucket: "pi-data"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, label := range []string{"pi-1", "pi-2"} {
+		if err := reg.AddFleetBox(registry.FleetBox{Fleet: "pi", Label: label, TokenHash: strings.Repeat("a", 64), Status: "active"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, stmt := range []string{
+		`CREATE TABLE t5_writes (host TEXT)`,
+		`CREATE TRIGGER t5_i AFTER INSERT ON routes BEGIN INSERT INTO t5_writes VALUES (new.host); END`,
+		`CREATE TRIGGER t5_u AFTER UPDATE ON routes BEGIN INSERT INTO t5_writes VALUES (new.host); END`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writes := func() map[string]int {
+		t.Helper()
+		rows, err := db.Query(`SELECT host, COUNT(*) FROM t5_writes GROUP BY host`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		out := map[string]int{}
+		for rows.Next() {
+			var h string
+			var n int
+			if err := rows.Scan(&h, &n); err != nil {
+				t.Fatal(err)
+			}
+			out[h] = n
+		}
+		if _, err := db.Exec(`DELETE FROM t5_writes`); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	cfg := hubCfg(map[string]string{"pi": bah})
+	for pass := 1; pass <= 3; pass++ {
+		mustPass(t, s, reg, cfg)
+		got := writes()
+		if pass == 1 {
+			if got[plain.Host] != 1 || got[labelled.Host] != 1 {
+				t.Fatalf("pass 1 writes %v, want one mint each", got)
+			}
+			// The binding the plain row's box publishes after a wake.
+			if changed, err := reg.SetFleetBoxIf(plain.Host, "pi", "pi-1"); err != nil || !changed {
+				t.Fatalf("SetFleetBoxIf = %v, %v; want the unlabelled row bound", changed, err)
+			}
+			writes()
+			continue
+		}
+		if len(got) != 0 {
+			t.Errorf("pass %d wrote %v, want nothing", pass, got)
+		}
+		if rt := getRow(t, reg, plain.Host); rt == nil || rt.FleetBox != "pi-1" || rt.FleetLabel != "" {
+			t.Errorf("pass %d: the bound unlabelled row is %+v, want box pi-1 kept, no label", pass, rt)
+		}
+		if rt := getRow(t, reg, labelled.Host); rt == nil || rt.FleetBox != "pi-2" || rt.FleetLabel != "pi-2" {
+			t.Errorf("pass %d: the labelled row is %+v, want box and label pi-2", pass, rt)
+		}
 	}
 }

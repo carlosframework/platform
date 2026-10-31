@@ -50,7 +50,10 @@ const takeRounds = 3
 //     (If-None-Match: * when it was gone).
 //
 // A lost condition re-reads and reclassifies, at most takeRounds times.
-func takeLegacy(ctx context.Context, client lss3.S3API, l *lss3.Leaser) (*litestream.Lease, error) {
+//
+// self is the box the take is for (AcquireAs; CurrentSelf in production):
+// only a lock it wrote under an earlier boot is taken before its expiry.
+func takeLegacy(ctx context.Context, client lss3.S3API, l *lss3.Leaser, self hafresh.Self) (*litestream.Lease, error) {
 	key := lss3.DefaultLeasePath
 	if l.Path != "" {
 		key = l.Path + "/" + lss3.DefaultLeasePath
@@ -63,9 +66,9 @@ func takeLegacy(ctx context.Context, client lss3.S3API, l *lss3.Leaser) (*litest
 			return &HALockError{View: v}
 		}
 		if !leaseFree(v.Lock.ExpiresAt, time.Now()) {
-			if o, ok := hafresh.ParseOwner(v.Lock.Owner); ok && hafresh.PreviousBoot(o, CurrentSelf()) {
+			if o, ok := hafresh.ParseOwner(v.Lock.Owner); ok && hafresh.PreviousBoot(o, self) {
 				log.Printf("lease: taking %s from this box's previous boot (%s -> %s); the lock would have expired at %s",
-					key, o.Boot, CurrentSelf().Boot, v.Lock.ExpiresAt.UTC().Format(time.RFC3339))
+					key, o.Boot, self.Boot, v.Lock.ExpiresAt.UTC().Format(time.RFC3339))
 				return nil
 			}
 			return &HeldError{Owner: v.Lock.Owner, ExpiresAt: v.Lock.ExpiresAt}

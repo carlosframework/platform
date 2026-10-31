@@ -111,6 +111,83 @@ func TestSetFleetBoxIfBindsPlacementKindAndMembership(t *testing.T) {
 	}
 }
 
+// labelFleet seeds fleet pi with active boxes pi-1 and pi-2 and puts host's
+// forward row on it with label ("" for an unlabelled row).
+func labelFleet(t *testing.T, reg *Registry, host, label string) {
+	t.Helper()
+	if err := reg.UpsertFleet(Fleet{Name: "pi", Account: "bah", Bucket: "pi-data"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range []FleetBox{
+		{Fleet: "pi", Label: "pi-1", TokenHash: tokenHashA, Status: "active"},
+		{Fleet: "pi", Label: "pi-2", TokenHash: tokenHashB, Status: "active"},
+	} {
+		if err := reg.AddFleetBox(b); err != nil && !errors.Is(err, ErrFleetBoxActive) {
+			t.Fatal(err)
+		}
+	}
+	rt := Route{Host: host, Kind: KindForward, Slug: "shop", App: "shop", Account: "bah",
+		Region: PlacementTarget("pi"), Channel: "stable", FleetLabel: label}
+	if err := reg.PutForward(rt); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestBindingDoesNotOverrideALabel (managed fleets 1b, rule 3): on a forward
+// row the record labelled, the label is the box. A binding from another
+// active box of the same fleet, or from the labelled box itself, changes
+// nothing.
+func TestBindingDoesNotOverrideALabel(t *testing.T) {
+	reg := openTestRegistry(t)
+	const host = "shop.example.com"
+	labelFleet(t, reg, host, "pi-2")
+	for _, label := range []string{"pi-1", "pi-2"} {
+		changed, err := reg.SetFleetBoxIf(host, "pi", label)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if changed {
+			t.Errorf("SetFleetBoxIf(%s) changed a labelled row", label)
+		}
+		got, err := reg.Get(host)
+		if err != nil || got == nil {
+			t.Fatal(got, err)
+		}
+		if got.FleetBox != "pi-2" || got.FleetLabel != "pi-2" {
+			t.Errorf("after SetFleetBoxIf(%s): box %q label %q, want pi-2 pi-2", label, got.FleetBox, got.FleetLabel)
+		}
+	}
+}
+
+// TestBindingStillBindsUnlabelledRows: an unlabelled forward row, and an
+// instance row (which never carries a label), are bound as today, and a row
+// whose label was dropped is bound again.
+func TestBindingStillBindsUnlabelledRows(t *testing.T) {
+	reg := openTestRegistry(t)
+	const host, inst, dropped = "shop.example.com", "inst.example.com", "dropped.example.com"
+	labelFleet(t, reg, host, "")
+	for _, label := range []string{"pi-1", "pi-2"} {
+		changed, err := reg.SetFleetBoxIf(host, "pi", label)
+		if err != nil || !changed {
+			t.Fatalf("SetFleetBoxIf(%s) on an unlabelled row = %v, %v; want true, nil", label, changed, err)
+		}
+		if got, err := reg.Get(host); err != nil || got.FleetBox != label {
+			t.Fatalf("after SetFleetBoxIf(%s): %+v, %v", label, got, err)
+		}
+	}
+	fleetBoundRow(t, reg, inst, "pi", "pi-1")
+
+	labelFleet(t, reg, dropped, "pi-2")
+	labelFleet(t, reg, dropped, "")
+	changed, err := reg.SetFleetBoxIf(dropped, "pi", "pi-1")
+	if err != nil || !changed {
+		t.Fatalf("SetFleetBoxIf on a row whose label was dropped = %v, %v; want true, nil", changed, err)
+	}
+	if got, err := reg.Get(dropped); err != nil || got.FleetBox != "pi-1" {
+		t.Fatalf("dropped-label row after binding: %+v, %v", got, err)
+	}
+}
+
 // TestSetFleetBoxIfMembershipIsTheRowsOwnFleet isolates the membership
 // subquery's fleet condition (deferred minor, Task 1). The label box-2 is
 // detached on the row's own fleet and active on another fleet, and the call
@@ -162,5 +239,39 @@ func TestSetFleetBoxIfOverRemote(t *testing.T) {
 	}
 	if changed {
 		t.Error("remote SetFleetBoxIf bound a row to another fleet's box")
+	}
+}
+
+// TestFingerprintSeesALabel: a label set over a binding that already named
+// the same box changes no other hashed column, yet it makes that box
+// authoritative at the edge (no fallback), so it must move the digest the
+// edge reloads on.
+func TestFingerprintSeesALabel(t *testing.T) {
+	reg := openTestRegistry(t)
+	const host = "shop.example.com"
+	labelFleet(t, reg, host, "")
+	if changed, err := reg.SetFleetBoxIf(host, "pi", "pi-2"); err != nil || !changed {
+		t.Fatalf("SetFleetBoxIf = %v, %v", changed, err)
+	}
+	before, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// PutForward alone: labelFleet would rewrite the fleet too, which moves
+	// the digest by itself.
+	rt := Route{Host: host, Kind: KindForward, Slug: "shop", App: "shop", Account: "bah",
+		Region: PlacementTarget("pi"), Channel: "stable", FleetLabel: "pi-2"}
+	if err := reg.PutForward(rt); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := reg.Get(host); err != nil || got.FleetBox != "pi-2" || got.FleetLabel != "pi-2" {
+		t.Fatalf("labelled row: %+v, %v", got, err)
+	}
+	after, err := reg.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before == after {
+		t.Fatal("labelling a row bound to the same box did not move Fingerprint: the edge would keep falling back")
 	}
 }

@@ -95,6 +95,15 @@ func TestForwardShapeClassesEveryField(t *testing.T) {
 	if _, ok := forwardShape["WakeIncarnation"]; ok {
 		t.Error("forwardShape lists WakeIncarnation, which is not persisted")
 	}
+	// Managed fleets 1b, rule 3: the label is the record's, declared by
+	// PutForward; FleetBox stays the binding class (the label's copy on a
+	// labelled row, SetFleetBoxIf's on an unlabelled one).
+	if c := forwardShape["FleetLabel"]; c != "declared" {
+		t.Errorf("forwardShape[FleetLabel] = %q, want declared", c)
+	}
+	if c := forwardShape["FleetBox"]; c != "binding" {
+		t.Errorf("forwardShape[FleetBox] = %q, want binding", c)
+	}
 }
 
 // TestForwardForbiddenMatchesTheTable: ForwardForbidden is the forbidden
@@ -266,7 +275,10 @@ func TestPutForwardSetsEveryColumnButHost(t *testing.T) {
 		case forwardShape[k.Field] == "declared":
 			want = "excluded." + k.Column
 		case k.Column == "fleet_box":
-			want = "CASE WHEN routes.region = excluded.region THEN routes.fleet_box ELSE '' END"
+			// Managed fleets 1b rule 3: the call's label, else kept while
+			// the region is unchanged.
+			want = "CASE WHEN excluded.fleet_label <> '' THEN excluded.fleet_label" +
+				" WHEN routes.region = excluded.region THEN routes.fleet_box ELSE '' END"
 		}
 		if set[k.Column] != want {
 			t.Errorf("conflict arm sets %s = %q, want %q (class %s)", k.Column, set[k.Column], want, forwardShape[k.Field])
@@ -445,6 +457,68 @@ dns_status = 'pointing', dns_checked_at = 7, cert_expires_at = 5, fleet_box = 'b
 	}
 	if got.Region != PlacementTarget("away") || got.DNSStatus != "pointing" || got.DNSCheckedAt != 7 || got.CertExpiresAt != 5 || got.CreatedAt != 1000 {
 		t.Fatalf("after the move: %+v", *got)
+	}
+}
+
+// TestPutForwardWritesTheLabelAsFleetBox (managed fleets 1b, rule 3): a
+// labelled forward row stores its label and carries it as FleetBox, whatever
+// the call's FleetBox or the stored binding says; a relabel, a move to
+// another fleet and a stray fleet_box are all put right by the next put. A
+// put that drops the label goes back to today's rule: FleetBox kept while
+// the region is unchanged.
+func TestPutForwardWritesTheLabelAsFleetBox(t *testing.T) {
+	reg := openTestRegistry(t)
+	const host = "shop.example.com"
+	read := func(why string) Route {
+		t.Helper()
+		got, err := reg.Get(host)
+		if err != nil || got == nil {
+			t.Fatalf("%s: Get = %v, %v", why, got, err)
+		}
+		if !got.InertForward() {
+			t.Fatalf("%s: not inert: %+v", why, *got)
+		}
+		return *got
+	}
+	put := func(fleet, label, box string) {
+		t.Helper()
+		in := validForward(host, fleet)
+		in.FleetLabel, in.FleetBox = label, box
+		if err := reg.PutForward(in); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	put("pi", "pi-2", "pi-9") // the call's own FleetBox is never written
+	if got := read("minted"); got.FleetLabel != "pi-2" || got.FleetBox != "pi-2" {
+		t.Fatalf("minted labelled row: label %q box %q, want pi-2 pi-2", got.FleetLabel, got.FleetBox)
+	}
+
+	if _, err := reg.sql.Exec(`UPDATE routes SET fleet_box = 'pi-1' WHERE host = ?`, host); err != nil {
+		t.Fatal(err)
+	}
+	put("pi", "pi-2", "")
+	if got := read("stray box"); got.FleetLabel != "pi-2" || got.FleetBox != "pi-2" {
+		t.Fatalf("after a stray fleet_box: label %q box %q, want pi-2 pi-2", got.FleetLabel, got.FleetBox)
+	}
+
+	put("pi", "pi-1", "")
+	if got := read("relabelled"); got.FleetLabel != "pi-1" || got.FleetBox != "pi-1" {
+		t.Fatalf("relabelled: label %q box %q, want pi-1 pi-1", got.FleetLabel, got.FleetBox)
+	}
+
+	put("away", "away-1", "")
+	if got := read("moved"); got.Region != PlacementTarget("away") || got.FleetLabel != "away-1" || got.FleetBox != "away-1" {
+		t.Fatalf("moved to another fleet: region %q label %q box %q", got.Region, got.FleetLabel, got.FleetBox)
+	}
+
+	put("away", "", "")
+	if got := read("unlabelled"); got.FleetLabel != "" || got.FleetBox != "away-1" {
+		t.Fatalf("label dropped, region unchanged: label %q box %q, want \"\" away-1 (kept, today's rule)", got.FleetLabel, got.FleetBox)
+	}
+	put("pi", "", "")
+	if got := read("unlabelled move"); got.FleetLabel != "" || got.FleetBox != "" {
+		t.Fatalf("unlabelled move: label %q box %q, want both empty", got.FleetLabel, got.FleetBox)
 	}
 }
 

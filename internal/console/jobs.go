@@ -322,6 +322,7 @@ var jobLabels = map[string]string{
 	"StartLifetimeRecoveryPass":     "Lifetime recovery",
 	"StartIncarnationMigrationPass": "Incarnation migration",
 	"StartEgressReport":             "Outbound transfer report",
+	"FleetRelabel":                  "Fleet box placement",
 }
 
 // The job status words (OPS-80 to OPS-82).

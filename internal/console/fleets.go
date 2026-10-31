@@ -44,23 +44,26 @@ import (
 	"github.com/carlosframework/platform/internal/status"
 )
 
-// fleetBoxView and fleetView are the wire shapes for GET .../fleets and the
+// fleetBoxWire and fleetWire are the wire shapes for GET .../fleets and the
 // "fleet" field POST .../new returns — deliberately NOT registry.Fleet /
 // registry.FleetBox: those carry TokenHash, which this door must never echo
 // back (the plaintext is shown once, at mint/rotate, and nowhere else).
-type fleetBoxView struct {
+type fleetBoxWire struct {
 	Label  string `json:"label"`
 	Status string `json:"status"`
 	// Tags is additive (2026-08-10, Task 2): omitted entirely for an
 	// untagged box, never a bare "" — existing callers parsing this shape
 	// before tags existed see nothing new unless a box actually carries some.
 	Tags string `json:"tags,omitempty"`
+	// Draining is additive (managed fleets 1b, Task 6): present only for a
+	// box `carlos fleets drain` has begun draining.
+	Draining bool `json:"draining,omitempty"`
 }
 
-type fleetView struct {
+type fleetWire struct {
 	Name   string         `json:"name"`
 	Bucket string         `json:"bucket"`
-	Boxes  []fleetBoxView `json:"boxes"`
+	Boxes  []fleetBoxWire `json:"boxes"`
 	// SecretsKeyFP is the fleet's registered secrets key fingerprint, and
 	// StaleSecrets how many sealed values of its apps are not sealed to it
 	// (fleetStaleValues). Both are omitted for a fleet with no key, and the
@@ -68,6 +71,12 @@ type fleetView struct {
 	// reads as it always did.
 	SecretsKeyFP string `json:"secrets_key_fp,omitempty"`
 	StaleSecrets int    `json:"stale_secrets,omitempty"`
+	// LabelsPaused is additive (managed fleets 1b, rule 8): "paused" while
+	// a box of a fleet with labels reports a release below the label floor,
+	// so the console has stopped moving its instances; "unknown" when some
+	// box's report could not be read and none that was read pauses it;
+	// absent otherwise (labelsPausedFor).
+	LabelsPaused string `json:"labels_paused,omitempty"`
 }
 
 // apiFleet resolves and authorizes one {account}/{fleet} CLI API request:
@@ -259,7 +268,7 @@ func (s *Server) handleAPIFleetNew(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	view := fleetView{Name: name, Bucket: bucket, Boxes: []fleetBoxView{}}
+	view := fleetWire{Name: name, Bucket: bucket, Boxes: []fleetBoxWire{}}
 	if created {
 		// The fleet owner record (rootfs apps Plan 4 D7): written before the
 		// door answers. A failed write leaves the row and answers the
@@ -302,7 +311,7 @@ func (s *Server) handleAPIFleetNew(w http.ResponseWriter, r *http.Request) {
 			jsonError(w, http.StatusInternalServerError, "could not create the fleet — try again")
 			return
 		}
-		view = fleetView{Name: row.Name, Bucket: row.Bucket, Boxes: fleetBoxViews(boxes)}
+		view = fleetWire{Name: row.Name, Bucket: row.Bucket, Boxes: fleetBoxViews(boxes)}
 	}
 	s.audit(acct, name, addr, "fleet-create", "created fleet "+name+" (cli)")
 	writeJSON(w, http.StatusOK, map[string]any{"fleet": view})
@@ -310,10 +319,11 @@ func (s *Server) handleAPIFleetNew(w http.ResponseWriter, r *http.Request) {
 
 // fleetBoxViews is the wire shape of a fleet's boxes: label, status and
 // tags, never a token hash. Always a non-nil slice.
-func fleetBoxViews(boxes []registry.FleetBox) []fleetBoxView {
-	bv := make([]fleetBoxView, 0, len(boxes))
+func fleetBoxViews(boxes []registry.FleetBox) []fleetBoxWire {
+	bv := make([]fleetBoxWire, 0, len(boxes))
 	for _, b := range boxes {
-		bv = append(bv, fleetBoxView{Label: b.Label, Status: b.Status, Tags: b.Tags})
+		bv = append(bv, fleetBoxWire{Label: b.Label, Status: b.Status, Tags: b.Tags,
+			Draining: b.Status == "active" && b.DrainingSince != 0})
 	}
 	return bv
 }
@@ -337,7 +347,7 @@ func (s *Server) handleAPIFleetList(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusInternalServerError, "could not list fleets")
 		return
 	}
-	out := make([]fleetView, 0)
+	out := make([]fleetWire, 0)
 	for _, f := range all {
 		if f.Account != acct.Sqid {
 			continue
@@ -348,7 +358,14 @@ func (s *Server) handleAPIFleetList(w http.ResponseWriter, r *http.Request) {
 			jsonError(w, http.StatusInternalServerError, "could not list fleets")
 			return
 		}
-		view := fleetView{Name: f.Name, Bucket: f.Bucket, Boxes: fleetBoxViews(boxes), SecretsKeyFP: f.SecretsKeyFP}
+		view := fleetWire{Name: f.Name, Bucket: f.Bucket, Boxes: fleetBoxViews(boxes), SecretsKeyFP: f.SecretsKeyFP}
+		// A heartbeat listing that cannot be read costs the column, not the
+		// list: the column then says unknown, never not paused.
+		paused, err := s.labelsPausedFor(r.Context(), f.Name, boxes)
+		if err != nil {
+			log.Printf("console: fleet list %s: labels paused of %s: %v", acct.Sqid, f.Name, err)
+		}
+		view.LabelsPaused = paused
 		if f.SecretsKeyFP != "" {
 			// The stale count repeats the key door's report until it is
 			// zero (spec §5.1 B2). A bucket that cannot be read costs the
@@ -551,11 +568,25 @@ func (s *Server) handleAPIFleetDetachBox(w http.ResponseWriter, r *http.Request)
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
 		return
 	}
-	var req struct{}
+	var req struct {
+		// Terminated confirms the box's machine is gone (managed fleets
+		// 1b, rule 5): a box the console ever placed instances on is
+		// detached only with it (detachHeld).
+		Terminated bool `json:"terminated"`
+	}
 	if !readJSON(w, r, &req) {
 		return
 	}
 	label := r.PathValue("label")
+	// The removal rule (managed fleets 1b, rule 5): the box is read, judged
+	// and detached under the fleet's lock, the lock every writer of a label
+	// holds, so the box row the check reads is the one the write acts on
+	// and nothing names the box between them.
+	if s.detachBeforeLock != nil {
+		s.detachBeforeLock(fleet.Name, label)
+	}
+	unlock := s.lockFleet(fleet.Name)
+	defer unlock()
 	box, err := findFleetBox(reg, fleet.Name, label)
 	if err != nil {
 		log.Printf("console: fleet detach %s/%s/%s: %v", acct.Sqid, fleet.Name, label, err)
@@ -566,12 +597,77 @@ func (s *Server) handleAPIFleetDetachBox(w http.ResponseWriter, r *http.Request)
 		jsonError(w, http.StatusNotFound, "no such box")
 		return
 	}
+	if detachHeld(*box, req.Terminated) {
+		jsonError(w, http.StatusConflict, msgDetachNotDrained(fleet.Name, label))
+		return
+	}
 	if err := reg.SetFleetBoxStatus(fleet.Name, label, "detached"); err != nil {
 		log.Printf("console: fleet detach %s/%s/%s: %v", acct.Sqid, fleet.Name, label, err)
 		jsonError(w, http.StatusInternalServerError, "could not detach the box — try again")
 		return
 	}
 	s.audit(acct, fleet.Name, addr, "fleet-detach-box", "detached "+fleet.Name+"/"+label+" (cli)")
+	writeJSON(w, http.StatusOK, map[string]any{})
+}
+
+// handleAPIFleetDrainBox answers `carlos fleets drain`: the first of the two
+// steps that take a box out of a fleet whose instances it runs (managed
+// fleets 1b, rule 5). It moves every instance of the box to another box,
+// or refuses naming the apps that have nowhere to go, changing nothing,
+// and marks the box draining: it keeps its fleet access and gets no new
+// instances. Detach (handleAPIFleetDetachBox) is the second step, once the
+// box's machine is terminated (detachHeld).
+func (s *Server) handleAPIFleetDrainBox(w http.ResponseWriter, r *http.Request) {
+	addr, acct, fleet, reg, ok := s.apiFleet(w, r)
+	if !ok {
+		return
+	}
+	p, _ := principalFrom(r.Context())
+	if !s.allowWrite(p, time.Now()) {
+		jsonError(w, http.StatusTooManyRequests, "too many requests. wait a minute and try again")
+		return
+	}
+	var req struct{}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	label := r.PathValue("label")
+	box, err := findFleetBox(reg, fleet.Name, label)
+	if err != nil {
+		log.Printf("console: fleet drain %s/%s/%s: %v", acct.Sqid, fleet.Name, label, err)
+		jsonError(w, http.StatusInternalServerError, "could not read the box")
+		return
+	}
+	if box == nil {
+		jsonError(w, http.StatusNotFound, "no such box")
+		return
+	}
+	stuck, err := s.drainBox(r.Context(), fleet.Name, label)
+	var paused *fleetPausedError
+	switch {
+	case errors.Is(err, errFleetDrainHostClaim):
+		jsonError(w, http.StatusConflict, claimFleetDrainUnsupportedMsg)
+		return
+	case errors.Is(err, errFleetBoxNotActive):
+		jsonError(w, http.StatusConflict, msgDrainBoxNotActive(fleet.Name, label))
+		return
+	case errors.As(err, &paused):
+		jsonError(w, http.StatusConflict, paused.Error())
+		return
+	case len(stuck) > 0:
+		jsonError(w, http.StatusConflict, msgDrainStrandsApps(fleet.Name, label, stuck))
+		return
+	case err != nil && !errors.Is(err, errFleetDrainIncomplete):
+		// The box may already be draining: the worker finishes the moves.
+		log.Printf("console: fleet drain %s/%s/%s: %v", acct.Sqid, fleet.Name, label, err)
+		jsonError(w, http.StatusServiceUnavailable, "could not drain the box. try again")
+		return
+	case err != nil:
+		log.Printf("console: fleet drain %s/%s/%s: %v", acct.Sqid, fleet.Name, label, err)
+		jsonError(w, http.StatusServiceUnavailable, "could not read the whole fleet. nothing changed. try again")
+		return
+	}
+	s.audit(acct, fleet.Name, addr, "fleet-drain-box", "began draining "+fleet.Name+"/"+label+" (cli)")
 	writeJSON(w, http.StatusOK, map[string]any{})
 }
 
@@ -1466,6 +1562,16 @@ func (s *Server) handleFleetDetachBoxPage(w http.ResponseWriter, r *http.Request
 		http.Redirect(w, r, fleetPageURL(acct.Sqid, fleet.Name), http.StatusSeeOther)
 	}
 	label := strings.TrimSpace(r.FormValue("label"))
+	// The form's "terminated" field is the API's (detachHeld): the owner
+	// confirms the box's machine is gone.
+	terminated := r.FormValue("terminated") == "true"
+	// The removal rule, read, judged and written under the fleet's lock, as
+	// handleAPIFleetDetachBox does.
+	if s.detachBeforeLock != nil {
+		s.detachBeforeLock(fleet.Name, label)
+	}
+	unlock := s.lockFleet(fleet.Name)
+	defer unlock()
 	box, err := findFleetBox(reg, fleet.Name, label)
 	if err != nil {
 		log.Printf("console: fleet detach %s/%s/%s: %v", acct.Sqid, fleet.Name, label, err)
@@ -1474,6 +1580,10 @@ func (s *Server) handleFleetDetachBoxPage(w http.ResponseWriter, r *http.Request
 	}
 	if box == nil {
 		back("err", "No such box.")
+		return
+	}
+	if detachHeld(*box, terminated) {
+		back("err", msgDetachNotDrainedPage(fleet.Name, label))
 		return
 	}
 	if err := reg.SetFleetBoxStatus(fleet.Name, label, "detached"); err != nil {

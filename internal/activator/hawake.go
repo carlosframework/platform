@@ -236,12 +236,32 @@ func (b *ExecBackend) restoredReplication(rt registry.Route) (string, bool) {
 	return b.haWakes.class(rt.Host)
 }
 
-// self is this box's lease identity: Config.Self, else lease's own.
+// self is this box's lease identity: Config.Self, else the backend's
+// LeaseIdentity, else lease's own.
 func (b *ExecBackend) self() hafresh.Self {
 	if b.Cfg.Self != nil {
 		return b.Cfg.Self()
 	}
+	if b.LeaseIdentity != nil {
+		return *b.LeaseIdentity
+	}
 	return lease.CurrentSelf()
+}
+
+// acquireLegacy is the legacy acquire of the lock under prefix. With
+// neither LeaseIdentity nor LeaseTTL set (production) it is
+// acquireLegacyLease exactly, lease.Acquire: the process's own identity and
+// lease.LeaseTTL. Either set, the lock names LeaseIdentity (nil: the
+// process's own) and lasts LeaseTTL (0: lease.LeaseTTL).
+func (b *ExecBackend) acquireLegacy(ctx context.Context, prefix string) (*lease.Held, error) {
+	if b.LeaseIdentity == nil && b.LeaseTTL == 0 {
+		return acquireLegacyLease(ctx, b.Cfg.Bucket, prefix, b.Cfg.Region)
+	}
+	ttl := b.LeaseTTL
+	if ttl == 0 {
+		ttl = lease.LeaseTTL
+	}
+	return lease.AcquireAs(ctx, b.Cfg.Bucket, prefix, b.Cfg.Region, ttl, b.LeaseIdentity)
 }
 
 // leaseError maps a lease package error onto the activator's: a held lease
@@ -280,7 +300,7 @@ func (b *ExecBackend) acquireClassified(ctx context.Context, rt registry.Route) 
 	prefix := b.Cfg.hibernatePrefix(host)
 	b.haWakes.forget(host)
 	if haLegacyRoute(rt) {
-		held, err := acquireLegacyLease(ctx, b.Cfg.Bucket, prefix, b.Cfg.Region)
+		held, err := b.acquireLegacy(ctx, prefix)
 		if err != nil {
 			var hl *lease.HALockError
 			if errors.As(err, &hl) {
@@ -296,7 +316,7 @@ func (b *ExecBackend) acquireClassified(ctx context.Context, rt registry.Route) 
 		return nil, fmt.Errorf("refusing to wake: %w", err)
 	}
 	if !ha {
-		held, err := acquireLegacyLease(ctx, b.Cfg.Bucket, prefix, b.Cfg.Region)
+		held, err := b.acquireLegacy(ctx, prefix)
 		if err == nil {
 			b.haWakes.set(host, haWake{entry: entry})
 			return &execLease{held: held, defaultDB: b.pathsFor(rt).dbPath}, nil

@@ -180,6 +180,12 @@ func (b *ExecBackend) seededRestore(ctx context.Context, rt registry.Route, src 
 	if err := b.settleSeedObligation(ctx, rt, paths.dbPath); err != nil {
 		return fail(err)
 	}
+	// The start rule (startrule.go): on a labelled row, a local copy not
+	// kept under the current assignment is set aside, never deleted,
+	// before it can be kept as this seed's or purged below.
+	if err := b.reconcileAssignment(rt, paths.dbPath); err != nil {
+		return fail(err)
+	}
 
 	// This seed, placed by an interrupted first wake: keep it. Replication
 	// starts in doWake, as generation one of the host's own lineage.
@@ -188,8 +194,32 @@ func (b *ExecBackend) seededRestore(ctx context.Context, rt registry.Route, src 
 		return fail(seedPlaceFailed(host, err))
 	}
 	if placed {
+		if err := b.startAllowed(rt, true, false); err != nil {
+			return fail(err)
+		}
 		log.Printf("activator: %s: keeping seed %s placed by an earlier wake", host, src.ID)
 		return false, nil
+	}
+	// Placing the snapshot is a start from something other than the
+	// host's own copy: on a labelled row, the start rule decides it as it
+	// decides an empty start. Anything still at the path is a copy kept
+	// under the current assignment, which the purge below would delete,
+	// so it is set aside first (and the rule then refuses).
+	if rt.Assigned != "" {
+		present, data, err := localCopyNames(dir, base)
+		if err != nil {
+			return fail(seedPlaceFailed(host, err))
+		}
+		if data {
+			entry, err := b.supersede(host, dir, present)
+			if err != nil {
+				return fail(fmt.Errorf("%s: refusing to start: setting aside the local copy at %s before a seed placement: %w", host, paths.dbPath, err))
+			}
+			log.Printf("activator: %s: SET ASIDE the local copy at %s before placing seed %s: moved to %s, nothing deleted", host, paths.dbPath, src.ID, entry)
+		}
+	}
+	if err := b.startAllowed(rt, false, false); err != nil {
+		return fail(err)
 	}
 	if b.Seeds == nil {
 		return fail(seedUnread(host, errors.New("no seed reader on this box")))
@@ -201,6 +231,10 @@ func (b *ExecBackend) seededRestore(ctx context.Context, rt registry.Route, src 
 		return fail(seedPlaceFailed(host, err))
 	}
 	if err := b.placeSeed(ctx, host, src, dir, base); err != nil {
+		return fail(err)
+	}
+	// The placed snapshot is this assignment's copy now (startrule.go).
+	if err := b.establishAssignment(rt, paths.dbPath); err != nil {
 		return fail(err)
 	}
 	log.Printf("activator: %s: placed seed %s (%d bytes)", host, src.ID, src.Bytes)

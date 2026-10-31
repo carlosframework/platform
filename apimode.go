@@ -5059,6 +5059,9 @@ type apiFleetBox struct {
 	Label  string `json:"label"`
 	Status string `json:"status"`
 	Tags   string `json:"tags,omitempty"`
+	// Draining is present for a box `carlos fleets drain` has begun
+	// draining (managed fleets 1b).
+	Draining bool `json:"draining,omitempty"`
 }
 
 type apiFleetView struct {
@@ -5071,6 +5074,11 @@ type apiFleetView struct {
 	// count when nothing is stale.
 	SecretsKeyFP string `json:"secrets_key_fp,omitempty"`
 	StaleSecrets int    `json:"stale_secrets,omitempty"`
+	// LabelsPaused is "paused" while the console has stopped moving the
+	// fleet's instances between boxes because a box runs a release below
+	// the floor (managed fleets 1b, rule 8), "unknown" when the console
+	// could not read every box's report, and absent otherwise.
+	LabelsPaused string `json:"labels_paused,omitempty"`
 }
 
 // fleetKeyStale is one app's line of the secrets key door's stale report:
@@ -5229,10 +5237,30 @@ func (s *apiSession) tagFleetBox(ctx context.Context, a apiAcct, fleet, label, t
 
 // detachFleetBox flips a box to "detached" — the hard revocation rotation is
 // not: the edge closes an already-connected channel too
-// (handleAPIFleetDetachBox). `carlos fleets detach-box`.
-func (s *apiSession) detachFleetBox(ctx context.Context, a apiAcct, fleet, label string) error {
+// (handleAPIFleetDetachBox). `carlos fleets detach-box`. terminated confirms
+// the box's machine is gone, which a box that has run instances needs
+// (managed fleets 1b, rule 5).
+func (s *apiSession) detachFleetBox(ctx context.Context, a apiAcct, fleet, label string, terminated bool) error {
+	in := struct {
+		Terminated bool `json:"terminated,omitempty"`
+	}{terminated}
 	status, body, err := s.postJSON(ctx,
-		fleetPath(a, "/"+url.PathEscape(fleet)+"/boxes/"+url.PathEscape(label)+"/detach"), struct{}{})
+		fleetPath(a, "/"+url.PathEscape(fleet)+"/boxes/"+url.PathEscape(label)+"/detach"), in)
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK {
+		return apiErrorFromBody(status, body)
+	}
+	return nil
+}
+
+// drainFleetBox asks the console to move every instance off a box and give
+// it no new ones: `carlos fleets drain`. A refusal names the apps whose
+// instances have nowhere to go (handleAPIFleetDrainBox).
+func (s *apiSession) drainFleetBox(ctx context.Context, a apiAcct, fleet, label string) error {
+	status, body, err := s.postJSON(ctx,
+		fleetPath(a, "/"+url.PathEscape(fleet)+"/boxes/"+url.PathEscape(label)+"/drain"), struct{}{})
 	if err != nil {
 		return err
 	}

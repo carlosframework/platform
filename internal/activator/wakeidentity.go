@@ -1,9 +1,13 @@
 package activator
 
 import (
+	"context"
+	"errors"
 	"fmt"
 
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/seeds"
 )
 
@@ -83,4 +87,162 @@ func rowSeedID(col string) string {
 		return ""
 	}
 	return rs.ID
+}
+
+// errRouteChangedUnderLease is a wake refused because its row changed while
+// it waited for the instance lease (leaseRouteChanged). Members read it as
+// the fence: the next wake reads the current row.
+var errRouteChangedUnderLease = errors.New("the route changed while the wake waited for its lease")
+
+// leaseRouteChanged is doWake's check, under the lease, of the row as it is
+// now against the row the wake began from (managed fleets 1b, branch review
+// R1 P1-1). now nil is a row that is gone. Beyond wakeRouteChanged's
+// identity, the fleet assignment (Assigned, Moved) and the placement
+// (Region) must be the same: the start rule judges the local copy by them,
+// and a change means the record was moved, so another box may have
+// written since. nil means the wake goes on.
+func leaseRouteChanged(began registry.Route, now *registry.Route, worker bool) error {
+	if now == nil {
+		return fmt.Errorf("%s: refusing to wake: %w: it is gone", began.Host, errRouteChangedUnderLease)
+	}
+	if err := wakeRouteChanged(began, *now, worker); err != nil {
+		return fmt.Errorf("%w: %w", errRouteChangedUnderLease, err)
+	}
+	switch {
+	case began.Assigned != now.Assigned || began.Moved != now.Moved:
+		return fmt.Errorf("%s: refusing to wake: %w: its fleet assignment is %q (moved %v) now, not %q (moved %v)",
+			began.Host, errRouteChangedUnderLease, now.Assigned, now.Moved, began.Assigned, began.Moved)
+	case began.Region != now.Region:
+		return fmt.Errorf("%s: refusing to wake: %w: its placement is %q now, not %q", began.Host, errRouteChangedUnderLease, now.Region, began.Region)
+	}
+	return nil
+}
+
+// errRecordUnreadUnderLease is a labelled wake refused because its
+// instance record could not be read under the lease. Members read it as
+// the fence, like errRouteChangedUnderLease.
+var errRecordUnreadUnderLease = errors.New("the instance record could not be read under the lease")
+
+// errFleetIdentityUnknown is a labelled wake refused on a box that is on a
+// fleet but whose fleet identity is invalid (FleetWakeIdentityUnknown):
+// without its own label the box cannot check the record. Members read it
+// as the fence.
+var errFleetIdentityUnknown = errors.New("this box is on a fleet but its fleet identity is invalid, so a labelled instance cannot be checked against its record")
+
+// FleetWakeMode is how a box treats a labelled wake under the lease.
+type FleetWakeMode int
+
+const (
+	// FleetWakeNone: the box is not on a fleet. No record is read and no
+	// labelled wake is refused for it.
+	FleetWakeNone FleetWakeMode = iota
+	// FleetWakeCheck: the box is on a fleet and knows its label. A labelled
+	// wake reads its record once, which must name the box at rt.Assigned.
+	FleetWakeCheck
+	// FleetWakeUnknown: the box is on a fleet (CARLOS_FLEET set, or its
+	// region is a fleet placement) but its fleet identity is invalid. Every
+	// labelled wake is refused, naming the identity error.
+	FleetWakeUnknown
+)
+
+// FleetWake is Service.Fleet: the box's fleet state for the wake's check
+// under the lease. The zero value is FleetWakeNone.
+type FleetWake struct {
+	Mode FleetWakeMode
+	// Fleet is the fleet the box is on (FleetWakeCheck, FleetWakeUnknown).
+	Fleet string
+	// Label is the box's own label (FleetWakeCheck).
+	Label string
+	// Record reads a labelled route's instance record (FleetWakeCheck;
+	// FleetRecordFrom). Nil refuses, as an unreadable record does.
+	Record func(ctx context.Context, rt registry.Route) (*provision.Record, error)
+	// Err is why the identity is invalid (FleetWakeUnknown).
+	Err error
+}
+
+// FleetWakeChecked is a fleet box that knows its label: its labelled wakes
+// are checked against their records in store (FleetRecordFrom).
+func FleetWakeChecked(label string, store release.Store) FleetWake {
+	return FleetWake{Mode: FleetWakeCheck, Label: label, Record: FleetRecordFrom(store)}
+}
+
+// FleetWakeIdentityUnknown is a box on fleet whose identity did not
+// resolve (err): its labelled wakes are refused.
+func FleetWakeIdentityUnknown(fleet string, err error) FleetWake {
+	if err == nil {
+		err = errors.New("no reason given")
+	}
+	return FleetWake{Mode: FleetWakeUnknown, Fleet: fleet, Err: err}
+}
+
+// routeCurrentUnderLease is the one decision, under the instance lease, of
+// whether rt is still this box's route and current (managed fleets 1b). It
+// asks, cheapest first:
+//
+//   - the box's registry (a.Routes): the row as it is now must be the row
+//     the wake began from (leaseRouteChanged);
+//   - for a labelled row (rt.Assigned set), the box's fleet state
+//     (a.Fleet): not on a fleet, nothing more; on a fleet with a known
+//     label, one GET of the instance record, which must name the box at
+//     rt.Assigned (the registry can lag a move the record already shows;
+//     a record that cannot be read refuses); on a fleet whose identity is
+//     invalid, a refusal naming the identity error (branch review R2,
+//     Paul's ruling: refuse up front). Any other mode refuses too.
+//
+// nil means the wake goes on; the start rule then decides which copy may
+// start.
+func (a *Service) routeCurrentUnderLease(ctx context.Context, rt registry.Route, worker bool) error {
+	if a.Routes != nil {
+		now, err := a.Routes.Get(rt.Host)
+		if err != nil {
+			return fmt.Errorf("%s: route lookup under the lease: %w", rt.Host, err)
+		}
+		if err := leaseRouteChanged(rt, now, worker); err != nil {
+			return err
+		}
+	}
+	if rt.Assigned == "" {
+		return nil
+	}
+	f := a.Fleet
+	switch f.Mode {
+	case FleetWakeNone:
+		return nil
+	case FleetWakeCheck:
+	case FleetWakeUnknown:
+		return fmt.Errorf("%s: refusing to wake: %w (fleet %q: %v). fix the box's fleet identity (CARLOS_FLEET_BOX, or CARLOS_TUNNEL_NAME=<fleet>/<label>) and restart the agent",
+			rt.Host, errFleetIdentityUnknown, f.Fleet, f.Err)
+	default:
+		return fmt.Errorf("%s: refusing to wake: %w (unknown fleet state %d)", rt.Host, errFleetIdentityUnknown, f.Mode)
+	}
+	if f.Record == nil {
+		return fmt.Errorf("%s: refusing to wake: %w: %v", rt.Host, errRecordUnreadUnderLease, errNoRecordStore)
+	}
+	rec, err := f.Record(ctx, rt)
+	if err != nil {
+		return fmt.Errorf("%s: refusing to wake: %w: %v", rt.Host, errRecordUnreadUnderLease, err)
+	}
+	if rec.FleetBox != f.Label || rec.FleetBoxAt != rt.Assigned {
+		return fmt.Errorf("%s: refusing to wake: %w: its record names box %q assigned %q, not this box %q at %q",
+			rt.Host, errRouteChangedUnderLease, rec.FleetBox, rec.FleetBoxAt, f.Label, rt.Assigned)
+	}
+	return nil
+}
+
+// errNoRecordStore is FleetRecordFrom's answer when the box has no
+// deployment store: a labelled wake cannot be checked, so it is refused.
+var errNoRecordStore = errors.New("no deployment store to read the instance record from")
+
+// FleetRecordFrom is Service.FleetRecord over the deployment store s: one
+// GET of rt's instance record (provision.GetRecord, which refuses a record
+// that disagrees with its path or is retired). A nil s answers an error for
+// every route, so a fleet box whose store did not open refuses its labelled
+// wakes rather than starting them unchecked.
+func FleetRecordFrom(s release.Store) func(ctx context.Context, rt registry.Route) (*provision.Record, error) {
+	return func(ctx context.Context, rt registry.Route) (*provision.Record, error) {
+		if s == nil {
+			return nil, errNoRecordStore
+		}
+		return provision.GetRecord(ctx, s, rt.Account, rt.App, rt.Host)
+	}
 }

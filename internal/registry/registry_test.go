@@ -96,6 +96,8 @@ func TestUpsertRoundTripsAllColumns(t *testing.T) {
 		Size:            "large",
 		PolicyExpiresAt: "1900000000",
 		HA:              true,
+		Assigned:        "2026-10-30T09:00:00.000000001Z",
+		Moved:           true,
 	}
 	if err := reg.Upsert(want); err != nil {
 		t.Fatal(err)

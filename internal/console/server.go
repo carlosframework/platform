@@ -987,6 +987,17 @@ type Server struct {
 	// lapse turns off (plans 4d, Astra finding 1): a plan change, the grace
 	// pass's convergence and a keep save. Account id to *sync.Mutex.
 	lapseLocks sync.Map
+	// fleetLocks holds one mutex per fleet name (lockFleet, fleetbox.go),
+	// and fleetInventories each fleet's record inventory cache
+	// (*fleetInventory), both made on first use.
+	fleetLocks       sync.Map
+	fleetInventories sync.Map
+	// detachBeforeLock, when set, runs in both detach doors just before
+	// they take the fleet's lock (tests only: an interleaving seam).
+	detachBeforeLock func(fleet, label string)
+	// consoleBuild, when set, is the release this console reports to the
+	// fleet label gate instead of version.Build (tests only).
+	consoleBuild string
 	// planExemptSettled is set once settlePlanExempt has cleared what plans
 	// left on the exempt account in this process (planexempt.go).
 	planExemptSettled atomic.Bool

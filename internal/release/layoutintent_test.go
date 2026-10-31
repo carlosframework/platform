@@ -151,6 +151,16 @@ func TestRootfsLifecycleFloorIsPinned(t *testing.T) {
 	}
 }
 
+// TestFleetBoxLabelFloorIsPinned pins the first release whose fleet boxes
+// honour a record's box label (managed fleets 1b, rule 8). Moving the
+// constant means re-checking the tags, not editing this test to match.
+func TestFleetBoxLabelFloorIsPinned(t *testing.T) {
+	v, ok := ParseReleaseVersion(FleetBoxLabelFloor)
+	if !ok || v != (SemVer{Major: 0, Minor: 33, Patch: 0}) {
+		t.Fatalf("FleetBoxLabelFloor = %q, want v0.33.0", FleetBoxLabelFloor)
+	}
+}
+
 // RootfsFloorAllows is the box-side rule by version alone (Task 15 round
 // 3): a box below the floor, or whose own version does not parse, installs
 // anything; one at or above it only a parseable candidate at or above it.

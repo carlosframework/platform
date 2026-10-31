@@ -106,6 +106,10 @@ type remoteRequest struct {
 	EgressAllow     string
 	Size            string
 	PolicyExpiresAt string
+
+	// SetFleetAssignment's two columns (managed fleets 1b).
+	Assigned string
+	Moved    bool
 }
 
 type remoteResponse struct {
@@ -198,6 +202,10 @@ func (r *Registry) dispatchRemote(ctx context.Context, q remoteRequest, callback
 		err = r.SetFleetBoxTags(q.Fleet, q.Label, q.Tags)
 	case "SetFleetBoxStatus":
 		err = r.SetFleetBoxStatus(q.Fleet, q.Label, q.Status)
+	case "SetFleetBoxDraining":
+		out.Number64, err = r.SetFleetBoxDraining(q.Fleet, q.Label, q.At)
+	case "MarkFleetBoxLabelled":
+		err = r.MarkFleetBoxLabelled(q.Fleet, q.Label, q.At)
 	case "ListFleetBoxes":
 		out.FleetBoxes, err = r.ListFleetBoxes(q.Fleet)
 	case "FleetChannelAuth":
@@ -280,6 +288,8 @@ func (r *Registry) dispatchRemote(ctx context.Context, q remoteRequest, callback
 		err = r.SetReplica(q.Host, q.Replica)
 	case "SetHA":
 		err = r.SetHA(q.Host)
+	case "SetFleetAssignment":
+		err = r.SetFleetAssignment(q.Host, q.Assigned, q.Moved)
 	case "SetGate":
 		err = r.SetGate(q.Host, q.Hash)
 	case "SetRateLimit":

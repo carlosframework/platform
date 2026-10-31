@@ -296,6 +296,7 @@ route POST /api/cli/billing/problems/{id}/close
 route POST /api/cli/fleets/{account}/new
 route POST /api/cli/fleets/{account}/{fleet}/boxes
 route POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/detach
+route POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/drain
 route POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/rotate
 route POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/tags
 route POST /api/cli/ops/hosts/{host}/resolve
@@ -347,6 +348,7 @@ route PUT /api/cli/apps/{account}/{app}/version-target
 route PUT /api/cli/fleets/{account}/{fleet}/secrets-key
 route PUT /api/cli/system/geoip
 route PUT /api/cli/system/upload
+worker FleetRelabel
 worker LogPlacementDiscrepancies
 worker PublishMovesConsole
 worker PublishPlansMarker

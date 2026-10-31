@@ -1396,6 +1396,15 @@ var claimFixtures = map[string]claimFixture{
 	"route POST /api/cli/fleets/{account}/new":                          claimNonApp("creates a customer fleet in the registry"),
 	"route POST /api/cli/fleets/{account}/{fleet}/boxes":                claimNonApp("enrolls a fleet box"),
 	"route POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/detach": claimNonApp("detaches a fleet box"),
+	// The drain relabels instance records (managed fleets 1b, rule 5), and
+	// no claim operation gates that: a host-claim console refuses it.
+	"route POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/drain": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		setup:  func(t *testing.T, cx *claimCase) { cx.fleetBoxWorld(t) },
+		do:     claimRefusedAPI(http.MethodPost, "/api/cli/fleets/bab/pi/boxes/pi-1/drain", `{}`),
+		status: http.StatusConflict,
+		msg:    claimFleetDrainUnsupportedMsg,
+	}},
 	"route POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/rotate": claimNonApp("rotates a fleet box's credential"),
 	"route POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/tags":   claimNonApp("tags a fleet box"),
 	"route PUT /api/cli/fleets/{account}/{fleet}/secrets-key":           claimNonApp("registers a fleet's secrets key: the registry row and an append to the fleet owner record; names no app"),
@@ -2189,6 +2198,7 @@ var claimFixtures = map[string]claimFixture{
 
 	// ---- workers ----
 	"worker LogPlacementDiscrepancies":     claimRead("logs region drift between the registry and instance records; writes nothing"),
+	"worker FleetRelabel":                  claimRead("off on a host-claim console, where no claim operation gates a relabel: it logs that and writes nothing"),
 	"worker PublishMovesConsole":           claimNonApp("the moves console record (control/moves-console.json): the platform's moves protocol and key fingerprint; no app, and nothing with the moves switch off and no secrets key"),
 	"worker ReportApexSquats":              claimRead("logs apex squats found in the registry; writes nothing"),
 	"worker StartRunSweep":                 claimRead("off on a host-claim console, where every run route refuses: it logs that and writes nothing"),

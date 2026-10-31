@@ -11,8 +11,12 @@ import (
 // SetFleetBoxIf stamps label as the fleet box CURRENTLY serving host, in one
 // conditional statement (fleet public routes spec §4.5 step 2): the row
 // changes only while it is placed on fleet ("fleet/<fleet>" in its Region
-// column), is not a sidecar, and label is an ACTIVE box of that same fleet.
-// It answers whether a row changed.
+// column), is not a sidecar, carries no fleet label, and label is an ACTIVE
+// box of that same fleet. It answers whether a row changed.
+//
+// A labelled row (Route.FleetLabel, managed fleets 1b rule 3) is never
+// changed: its box is the record's, written by PutForward, and a binding,
+// a box's own claim, cannot override it.
 //
 // A binding is a claim another machine wrote, so the check and the write
 // cannot be two statements: a row validated for one fleet could move to
@@ -22,8 +26,9 @@ import (
 //
 // No row affected is not an error: an unknown host, a row placed elsewhere,
 // a sidecar and a label that is not an active box of the fleet all mean the
-// binding does not apply. This is the only door that writes fleet_box; no
-// door clears a hand row's (Upsert keeps a non-empty value). It is distinct
+// binding does not apply. This is the only door that writes fleet_box
+// besides PutForward's copy of a label; no door clears a hand row's (Upsert
+// keeps a non-empty value). It is distinct
 // from SetPlacement, which writes the placement TARGET, not the box
 // currently fulfilling it.
 func (r *Registry) SetFleetBoxIf(host, fleet, label string) (bool, error) {
@@ -37,6 +42,7 @@ UPDATE routes SET fleet_box = ?
  WHERE host = ?
    AND region = 'fleet/' || ?
    AND kind <> 'sidecar'
+   AND fleet_label = ''
    AND EXISTS (SELECT 1 FROM fleet_boxes
                 WHERE fleet = ? AND label = ? AND status = 'active')`,
 		label, host, fleet, fleet, label)
@@ -81,8 +87,11 @@ var ErrHostHeld = errors.New("registry: another row holds the host")
 //   - declared: written only by PutForward, from its argument (Status and
 //     Provisioned are fixed, "ready" and true; CreatedAt is kept from the
 //     existing row, else now);
-//   - binding: FleetBox, written only by SetFleetBoxIf; PutForward keeps it
-//     while Region is unchanged and clears it when Region changes;
+//   - binding: FleetBox. On a labelled row (FleetLabel set, managed fleets
+//     1b rule 3) PutForward writes it equal to the label and SetFleetBoxIf
+//     never changes it. On an unlabelled row it is written only by
+//     SetFleetBoxIf; PutForward keeps it while Region is unchanged and
+//     clears it when Region changes;
 //   - observational: written by the domains health pass, kept by PutForward,
 //     read by no dispatch, publication or eligibility decision;
 //   - forbidden: zero on every forward row (ForwardForbidden, InertForward).
@@ -93,7 +102,7 @@ var forwardShape = map[string]string{
 	"Host": "declared", "Kind": "declared", "Slug": "declared", "App": "declared",
 	"Account": "declared", "Region": "declared", "Channel": "declared",
 	"RateLimit": "declared", "Status": "declared", "Provisioned": "declared",
-	"CreatedAt": "declared",
+	"CreatedAt": "declared", "FleetLabel": "declared",
 
 	"FleetBox": "binding",
 
@@ -115,7 +124,7 @@ var forwardShape = map[string]string{
 	"EgressAllow": "forbidden", "Size": "forbidden", "PolicyExpiresAt": "forbidden",
 	"BuildState": "forbidden", "Replicas": "forbidden", "Replica": "forbidden",
 	"ClaimIncarnation": "forbidden", "ClaimStamp": "forbidden", "ClaimOwner": "forbidden",
-	"ClaimRowID": "forbidden",
+	"ClaimRowID": "forbidden", "Assigned": "forbidden", "Moved": "forbidden",
 }
 
 // ForwardColumn is one forbidden field of a forward row: the Route field, its
@@ -181,6 +190,8 @@ var ForwardForbidden = []ForwardColumn{
 	{"ClaimStamp", "claim_stamp", "INTEGER"},
 	{"ClaimOwner", "claim_owner", "TEXT"},
 	{"ClaimRowID", "claim_row_id", "TEXT"},
+	{"Assigned", "fleet_assigned", "TEXT"},
+	{"Moved", "fleet_moved", "INTEGER"},
 }
 
 // InertForward reports whether t is a forward row with every forbidden field
@@ -238,7 +249,9 @@ func (t Route) InertForward() bool {
 		t.ClaimIncarnation == "" &&
 		t.ClaimStamp == 0 &&
 		t.ClaimOwner == "" &&
-		t.ClaimRowID == ""
+		t.ClaimRowID == "" &&
+		t.Assigned == "" &&
+		!t.Moved
 }
 
 // fingerprintForwardInert is InertForward as a column of Fingerprint's
@@ -264,9 +277,10 @@ type forwardKeptColumn struct{ Field, Column, OnConflict string }
 
 // forwardKept is every routes column that is not ForwardForbidden, with the
 // value PutForward's conflict arm gives it when a forward row is already
-// stored: declared columns from the call (excluded.*), CreatedAt and the
-// observational ones kept (routes.*), FleetBox kept only while the region is
-// unchanged. putForwardSQL is built from this list and ForwardForbidden, and
+// stored: declared columns from the call (excluded.*, FleetLabel included),
+// CreatedAt and the observational ones kept (routes.*), FleetBox the call's
+// label when it carries one (managed fleets 1b rule 3) and otherwise kept
+// only while the region is unchanged. putForwardSQL is built from this list and ForwardForbidden, and
 // TestForwardForbiddenMatchesTheTable checks the two together against
 // PRAGMA table_info(routes), so a column a migration adds is either classed
 // here or fails that test.
@@ -282,7 +296,9 @@ var forwardKept = []forwardKeptColumn{
 	{"Status", "status", "excluded.status"},
 	{"Provisioned", "provisioned", "excluded.provisioned"},
 	{"CreatedAt", "created_at", "routes.created_at"},
-	{"FleetBox", "fleet_box", "CASE WHEN routes.region = excluded.region THEN routes.fleet_box ELSE '' END"},
+	{"FleetLabel", "fleet_label", "excluded.fleet_label"},
+	{"FleetBox", "fleet_box", "CASE WHEN excluded.fleet_label <> '' THEN excluded.fleet_label" +
+		" WHEN routes.region = excluded.region THEN routes.fleet_box ELSE '' END"},
 	{"DNSStatus", "dns_status", "routes.dns_status"},
 	{"DNSCheckedAt", "dns_checked_at", "routes.dns_checked_at"},
 	{"CertExpiresAt", "cert_expires_at", "routes.cert_expires_at"},
@@ -290,7 +306,8 @@ var forwardKept = []forwardKeptColumn{
 
 // putForwardSQL is PutForward's one statement. The INSERT binds every column
 // through routeArgs (the forbidden ones zero). The conflict arm assigns
-// every column but host: each forwardKept column its OnConflict value, and
+// every column but host: each forwardKept column its OnConflict value (the
+// label included; FleetBox the label when the call carries one), and
 // every ForwardForbidden column zero, so a stray value on a stored forward
 // row does not survive a put. Its WHERE matches only a forward row: a row of
 // another kind is never overwritten, even if the transaction's own check
@@ -322,12 +339,14 @@ WHERE routes.kind = 'forward'`
 // (FleetPlacement). A row at the host that is not a
 // forward row is another writer's: ErrHostHeld, nothing written. Otherwise
 // it writes the declared columns from rt (Host, Kind, Slug, App, Account,
-// Region, Channel, RateLimit; Status "ready" and Provisioned true whatever rt
-// says), keeps CreatedAt (now on a new row) and the observational columns
-// (zero on a new row), keeps FleetBox only while Region is unchanged (empty
-// on a new row), and writes zero to every ForwardForbidden column whatever rt
-// or the stored row carries. Never Upsert, which keeps non-empty stored
-// values.
+// Region, Channel, RateLimit, FleetLabel; Status "ready" and Provisioned
+// true whatever rt says), keeps CreatedAt (now on a new row) and the
+// observational columns (zero on a new row), and writes zero to every
+// ForwardForbidden column whatever rt or the stored row carries. FleetBox is
+// never rt's: with a label it is the label (managed fleets 1b, rule 3: the
+// record's box is authoritative), without one it is kept only while Region
+// is unchanged (empty on a new row). Never Upsert, which keeps non-empty
+// stored values.
 func (r *Registry) PutForward(rt Route) error {
 	switch _, placed := FleetPlacement(rt.Region); {
 	case !rt.IsForward():
@@ -354,6 +373,8 @@ func (r *Registry) PutForward(rt Route) error {
 		Status:      "ready",
 		Provisioned: true,
 		CreatedAt:   time.Now().Unix(),
+		FleetLabel:  rt.FleetLabel,
+		FleetBox:    rt.FleetLabel,
 	}
 	return r.inImmediateTx(func(tx txer) error {
 		var kind string

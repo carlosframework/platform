@@ -2170,7 +2170,39 @@ will only refuse the label. Put it straight into the box's credential store.
 Rotation is not revocation. A fresh token refuses the box's next dial-in with
 the old one, but it does not evict a channel the box is already holding. If a
 credential may be compromised, `detach-box` is the command that actually
-stops it.
+stops it. A box that has ever run an instance is detached only after its
+instances have moved and its machine is terminated, as the next section says.
+
+On a fleet with two or more boxes, the console picks the box each instance
+runs on. To take a box out, drain it, terminate its machine, then detach it:
+
+```sh
+carlos fleets drain acme pi-1
+# once its instances have moved, terminate the machine
+carlos fleets detach-box --terminated acme pi-1
+```
+
+`drain` moves every instance assigned to the box to the fleet's other boxes
+and gives the box no new ones. If any instance has nowhere to go, nothing
+changes and the command names the affected apps. This happens when no other box
+is ready for it, when the platform does not manage its process, or when the
+console has not placed it on a box yet. The box keeps its access while its
+instances leave, so it can stop them and upload their final writes.
+
+`--terminated` tells the console that the box's machine is gone. The console
+cannot check for itself that a box has uploaded everything, so it detaches a
+box that has run instances only with this flag. Without it the command refuses
+and says to drain first. Drain before you terminate the machine: writes the
+box never uploaded are lost with it. A box that has gone silent is detached the
+same way once you know its machine is gone. Its instances move to other boxes
+on their own. A box that has never run an instance detaches at once, without
+the flag. On the fleet page, tick Machine terminated before you press Detach.
+
+In `carlos fleets ls`, a draining box shows `draining` in STATUS. LABELS
+PAUSED reads `yes` while a box of the fleet runs a release too old for the
+console to move instances between boxes. The console stops moving them and
+logs an alert until that box is updated. It reads `unknown` when the console
+could not read every box's report, and `-` otherwise.
 
 An app on a fleet cannot hold a secret until the fleet has its own secrets key. The key is a pair. The private half stays on your fleet's boxes and the platform never sees it. The public half goes to the console, which seals every secret and credential for the fleet's apps to it.
 
@@ -2184,7 +2216,7 @@ If apps on the fleet already hold sealed values, the command lists them. They we
 
 To check that a box holds the registered key, run `carlos secrets fingerprint` on the box. Its answer should start with the characters in the SECRETS KEY column of `carlos fleets ls`, which shows the first 12 after `sha256:`.
 
-You can replace a fleet's key only while none of its apps holds a sealed value. Unset those apps' secrets, register the new key, set the secrets again and rotate the credentials the console minted. If a key may have leaked, first run `carlos fleets detach-box <fleet> <label>`. A detached box stops reading the platform's store.
+You can replace a fleet's key only while none of its apps holds a sealed value. Unset those apps' secrets, register the new key, set the secrets again and rotate the credentials the console minted. If a key may have leaked, take the box off the fleet first. A box that has never run an instance can be detached at once with `carlos fleets detach-box <fleet> <label>`. Otherwise drain it with `carlos fleets drain <fleet> <label>`, terminate its machine once its instances have moved, then detach it with `carlos fleets detach-box --terminated <fleet> <label>`. Rotate the credentials after detaching. The drain needs the box's current token: rotating first would cut the box off before it sees its instances leave. A detached box stops reading the platform's store.
 
 ### carlos services
 

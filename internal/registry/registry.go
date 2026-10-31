@@ -181,9 +181,31 @@ type Route struct {
 	// route ("" = no binding) — distinct from Region, which carries the
 	// placement TARGET (see FleetPlacement/PlacementTarget, fleets.go); a
 	// route can want "fleet/pi" and not yet have a box assigned. Written only
-	// by SetFleetBoxIf (forward.go); Upsert preserves non-empty values — see
+	// by SetFleetBoxIf (forward.go) and, on a labelled forward row, by
+	// PutForward from FleetLabel; Upsert preserves non-empty values — see
 	// Environment's comment for why.
 	FleetBox string
+	// FleetLabel is the fleet box the instance record is assigned to
+	// (managed fleets 1b, rule 3: the record's FleetBox), on a forward row
+	// only: PutForward writes it from the record, and writes FleetBox equal
+	// to it when it is set. A labelled row's box is authoritative: no
+	// binding overrides it (SetFleetBoxIf) and the edge never falls back to
+	// another box for it. "" = unlabelled, today's bindings and fallback.
+	// Upsert never writes one (normalizeRoute clears it).
+	FleetLabel string
+	// Assigned and Moved are this box's copy of its instance record's
+	// fleet assignment (managed fleets 1b, rule 6): Assigned is the
+	// record's FleetBoxAt, the time it was assigned to its box (RFC 3339
+	// nanoseconds, UTC; "" = never assigned), and Moved its FleetBoxMoved,
+	// set by the first relabel from one box to another. Minted from the
+	// record and converged both ways by the provision pass, through
+	// SetFleetAssignment, only when either differs. The activator's start
+	// rule reads them; nothing serves by them, so they are not in
+	// Fingerprint. Upsert keeps a stored value against a writer that
+	// carries none (the gate idiom), except on a re-tenanted host. Never on
+	// a forward row (ForwardForbidden).
+	Assigned string
+	Moved    bool
 
 	// Caps is the OPERATOR-granted capability tokens for this route ON THIS
 	// BOX: comma-separated and canonically sorted, so "port:25,host-role"
@@ -713,6 +735,13 @@ var routeAddedColumns = []addedColumn{
 	{Name: "policy_expires_at", Type: "TEXT", Default: "''"},
 	// Region HA P1a: the born-HA mark (Route.HA), sticky.
 	{Name: "ha", Type: "INTEGER", Default: "0"},
+	// Managed fleets 1b: the record's fleet assignment (Route.Assigned,
+	// Route.Moved).
+	{Name: "fleet_assigned", Type: "TEXT", Default: "''"},
+	{Name: "fleet_moved", Type: "INTEGER", Default: "0"},
+	// Managed fleets 1b, rule 3: a forward row's record label
+	// (Route.FleetLabel).
+	{Name: "fleet_label", Type: "TEXT", Default: "''"},
 	// Host claims' ownership (migrateClaimOwnership, routes and timers).
 	{Name: "claim_incarnation", Type: "TEXT", Default: "''", Claim: true},
 	{Name: "claim_stamp", Type: "INTEGER", Default: "0", Claim: true},
@@ -1055,10 +1084,10 @@ provisioned, seed, unit, fleet_box, addrs, health, steering, gate, created_at,
 args, idle_seconds, max_run_seconds, replicas, replica, claim_incarnation, claim_stamp, claim_owner, claim_row_id, hold_op,
 good_version, good_digest, good_demand, serving_version, update_settings, build_state,
 seed_source, import_gate, runtime, rate_limit, assets_off, asset_gen, incarnation, serving_seq,
-egress_allow, size, policy_expires_at, ha`
+egress_allow, size, policy_expires_at, ha, fleet_assigned, fleet_moved, fleet_label`
 
 // routeColCount is the number of names in routeCols.
-const routeColCount = 65
+const routeColCount = 68
 
 // placeholders is n comma-joined bind parameters.
 func placeholders(n int) string {
@@ -1067,7 +1096,7 @@ func placeholders(n int) string {
 
 func scanRoute(scan func(...any) error) (Route, error) {
 	var t Route
-	var hib, can, sn, plat, prov, rep, assetsOff, ha int
+	var hib, can, sn, plat, prov, rep, assetsOff, ha, moved int
 	err := scan(&t.Host, &t.Slug, &t.Kind, &t.Socket, &t.Addr, &t.Status,
 		&t.LastError, &t.DBPath, &t.Version, &t.PrevVersion, &t.App, &t.Pool,
 		&t.Region, &t.Channel, &hib, &can, &t.Replication, &t.NextDue, &t.Backing,
@@ -1077,8 +1106,9 @@ func scanRoute(scan func(...any) error) (Route, error) {
 		&t.Args, &t.IdleSeconds, &t.MaxRunSeconds, &t.Replicas, &rep, &t.ClaimIncarnation, &t.ClaimStamp, &t.ClaimOwner, &t.ClaimRowID, &t.HoldOp,
 		&t.GoodVersion, &t.GoodDigest, &t.GoodDemand, &t.ServingVersion, &t.UpdateSettings, &t.BuildState,
 		&t.SeedSource, &t.ImportGate, &t.Runtime, &t.RateLimit, &assetsOff, &t.AssetGen, &t.Incarnation, &t.ServingSeq,
-		&t.EgressAllow, &t.Size, &t.PolicyExpiresAt, &ha)
+		&t.EgressAllow, &t.Size, &t.PolicyExpiresAt, &ha, &t.Assigned, &moved, &t.FleetLabel)
 	t.HA = ha != 0
+	t.Moved = moved != 0
 	t.AssetsOff = assetsOff != 0
 	t.Hibernate = hib != 0
 	t.Canary = can != 0
@@ -1566,7 +1596,11 @@ ON CONFLICT(host) DO UPDATE SET
     WHEN excluded.size = '' THEN routes.size ELSE excluded.size END,
   policy_expires_at=CASE WHEN `+tenantChangedSQL+` THEN excluded.policy_expires_at
     WHEN excluded.policy_expires_at = '' THEN routes.policy_expires_at ELSE excluded.policy_expires_at END,
-  ha=MAX(routes.ha, excluded.ha)
+  ha=MAX(routes.ha, excluded.ha),
+  fleet_assigned=CASE WHEN `+tenantChangedSQL+` THEN excluded.fleet_assigned
+    WHEN excluded.fleet_assigned = '' THEN routes.fleet_assigned ELSE excluded.fleet_assigned END,
+  fleet_moved=CASE WHEN `+tenantChangedSQL+` THEN excluded.fleet_moved
+    ELSE MAX(routes.fleet_moved, excluded.fleet_moved) END
 WHERE routes.claim_incarnation=excluded.claim_incarnation AND routes.claim_stamp=excluded.claim_stamp
 AND routes.claim_owner=excluded.claim_owner AND routes.claim_row_id=excluded.claim_row_id
 AND routes.kind <> 'forward'`+guard,
@@ -1620,6 +1654,9 @@ func normalizeRoute(t Route) Route {
 	if t.Replica {
 		t.Replicas = ""
 	}
+	// A fleet label is a forward row's alone (PutForward, managed fleets
+	// 1b rule 3); no row this function normalizes is one.
+	t.FleetLabel = ""
 	return t
 }
 
@@ -1637,7 +1674,7 @@ func routeArgs(t Route) []any {
 		t.Replicas, b2iDB(t.Replica), t.ClaimIncarnation, t.ClaimStamp, t.ClaimOwner, t.ClaimRowID, t.HoldOp,
 		t.GoodVersion, t.GoodDigest, t.GoodDemand, t.ServingVersion, t.UpdateSettings, t.BuildState,
 		t.SeedSource, t.ImportGate, t.Runtime, t.RateLimit, b2iDB(t.AssetsOff), t.AssetGen, t.Incarnation, t.ServingSeq,
-		t.EgressAllow, t.Size, t.PolicyExpiresAt, b2iDB(t.HA),
+		t.EgressAllow, t.Size, t.PolicyExpiresAt, b2iDB(t.HA), t.Assigned, b2iDB(t.Moved), t.FleetLabel,
 	}
 }
 
@@ -2608,6 +2645,32 @@ func (r *Registry) SetHA(host string) error {
 		return err
 	}
 	res, err := r.sql.Exec(`UPDATE routes SET ha = 1 WHERE host = ? AND kind <> 'forward'`, host)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return noRoute(r.sql, host)
+	}
+	return nil
+}
+
+// SetFleetAssignment converges a row's fleet assignment (Route.Assigned,
+// Route.Moved) from its instance record, both columns in one narrow UPDATE
+// and both ways, including back to "" and false: the record decides, and
+// Upsert, which keeps a stored value, could not clear one. The provision
+// pass calls it only when either column differs, so an unchanged pass
+// writes nothing. Errors on an unmatched host, SetGate's contract; a
+// forward row is never written (ErrForwardRow).
+func (r *Registry) SetFleetAssignment(host, assigned string, moved bool) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetFleetAssignment", Host: host, Assigned: assigned, Moved: moved}, nil)
+		return err
+	}
+	res, err := r.sql.Exec(`UPDATE routes SET fleet_assigned = ?, fleet_moved = ? WHERE host = ? AND kind <> 'forward'`, assigned, b2iDB(moved), host)
 	if err != nil {
 		return err
 	}
@@ -3831,7 +3894,7 @@ SELECT rowid, status, socket, addr, version, hibernate, channel, backing, tunnel
        db_path, region, fleet_box, addrs, health, gate, hold_op, import_gate, rate_limit,
        claim_incarnation, claim_stamp, claim_owner, claim_row_id,
        assets_off, asset_gen, incarnation, serving_seq,
-       host, kind, account, app, platform,
+       host, kind, account, app, platform, fleet_label,
        ` + fingerprintForwardInert + `
 FROM routes ORDER BY rowid`)
 	if err != nil {
@@ -3846,12 +3909,12 @@ FROM routes ORDER BY rowid`)
 		var claim ClaimOwnership
 		var assetGen string
 		var status, socket, addr, version, channel, backing, tunnel, dbPath, region, fleetBox, addrs, health, gate, holdOp, importGate, rateLimit string
-		var host, kind, account, app string
+		var host, kind, account, app, fleetLabel string
 		if err := rows.Scan(&rowid, &status, &socket, &addr, &version, &hibernate,
 			&channel, &backing, &tunnel, &dbPath, &region, &fleetBox, &addrs, &health, &gate, &holdOp, &importGate, &rateLimit,
 			&claim.ClaimIncarnation, &claim.ClaimStamp, &claim.ClaimOwner, &claim.ClaimRowID,
 			&assetsOff, &assetGen, &pair.Incarnation, &pair.ServingSeq,
-			&host, &kind, &account, &app, &platform, &forwardInert); err != nil {
+			&host, &kind, &account, &app, &platform, &fleetLabel, &forwardInert); err != nil {
 			return "", err
 		}
 		fmt.Fprintf(h, "%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s",
@@ -3874,6 +3937,13 @@ FROM routes ORDER BY rowid`)
 		// next poll. Only a forward row that is not inert carries it.
 		if forwardInert == 0 {
 			fmt.Fprint(h, "\x1fforward_inert=0")
+		}
+		// A forward row's label makes its box authoritative at the edge
+		// (managed fleets 1b, rule 3: no fallback); a label set over a
+		// binding that already named the same box changes nothing else, so
+		// it is hashed itself. Folded only when set.
+		if fleetLabel != "" {
+			fmt.Fprintf(h, "\x1ffleet_label=%q", fleetLabel)
 		}
 		// Only a held row carries the extra field: an unheld registry's digest
 		// is byte-identical to the pre-hold_op encoding (switch-off contract),
@@ -4155,6 +4225,8 @@ var snapshotWhenSetCols = map[string]bool{
 	"egress_allow":      true,
 	"size":              true,
 	"policy_expires_at": true,
+	"fleet_assigned":    true,
+	"fleet_label":       true,
 }
 
 // snapshotPairCols are the lifetime pair's columns (self-serve moves plan 1
@@ -4237,10 +4309,11 @@ func (r *Registry) SnapshotFingerprint() (string, error) {
 				}
 				continue
 			}
-			// ha too (region HA P1a): only a born-HA row hashes it.
-			if cols[i] == "ha" {
+			// ha too (region HA P1a): only a born-HA row hashes it. And
+			// fleet_moved (managed fleets 1b): only a moved row's.
+			if cols[i] == "ha" || cols[i] == "fleet_moved" {
 				if v.Valid && v.String != "" && v.String != "0" {
-					fmt.Fprintf(h, "ha=%s\x1f", v.String)
+					fmt.Fprintf(h, "%s=%s\x1f", cols[i], v.String)
 				}
 				continue
 			}

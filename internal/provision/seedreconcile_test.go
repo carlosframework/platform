@@ -490,3 +490,69 @@ func TestReconcileAbortedFromSeedDecidesItsLocalDataFromTheMarker(t *testing.T) 
 		})
 	}
 }
+
+// Managed fleets 1b, rule 2: a seeded record labelled for another fleet box
+// is not this box's. A ready --from seed is not minted here, and an aborted
+// one is not finished here: its snapshot is not deleted and its record is not
+// rolled back, which only the box it names may do. Labelled for this box,
+// the ready seed mints as on main.
+func TestRelabelledSeedIsNotAdopted(t *testing.T) {
+	fleetSeed := func(t *testing.T, s release.Store, sqid, state, box string) Record {
+		t.Helper()
+		rec := acmeRecord(sqid)
+		rec.Region, rec.FleetBox, rec.FleetBoxAt = "fleet/pi", box, "2026-10-30T09:00:00Z"
+		id, _ := seeds.NewID()
+		rec.Seed = &SeedSource{ID: id, Kind: seeds.KindReplica, State: state, SHA256: "a", Bytes: 1, By: "t", At: time.Now()}
+		if err := CreateRecord(ctx, s, rec); err != nil {
+			t.Fatal(err)
+		}
+		return rec
+	}
+	pi1 := func(data release.Store) ReconcileConfig {
+		cfg := nestedSeedCfg(data)
+		cfg.Region, cfg.FleetBox = "fleet/pi", "pi-1"
+		return cfg
+	}
+	t.Run("ready, another box's", func(t *testing.T) {
+		s, sqid := setup(t)
+		rec := fleetSeed(t, s, sqid, seeds.StateReady, "pi-2")
+		reg := regWith(t)
+		if err := Reconcile(ctx, s, reg, pi1(dirStore(t))); err != nil {
+			t.Fatal(err)
+		}
+		if rt, _ := reg.Get(rec.Host); rt != nil {
+			t.Fatalf("minted another box's seeded record: %+v", rt)
+		}
+	})
+	t.Run("ready, this box's", func(t *testing.T) {
+		s, sqid := setup(t)
+		rec := fleetSeed(t, s, sqid, seeds.StateReady, "pi-1")
+		reg := regWith(t)
+		if err := Reconcile(ctx, s, reg, pi1(dirStore(t))); err != nil {
+			t.Fatal(err)
+		}
+		if got := mustGet(t, reg, rec.Host); got.SeedSource != SeedColumn(rec) {
+			t.Fatalf("row seed source %q, want %q", got.SeedSource, SeedColumn(rec))
+		}
+	})
+	t.Run("aborted, another box's", func(t *testing.T) {
+		s, sqid := setup(t)
+		data := dirStore(t)
+		rec := fleetSeed(t, s, sqid, seeds.StateAborted, "pi-2")
+		snap := seeds.SnapshotKey(rec.Host, rec.Seed.ID)
+		if _, err := data.Put(ctx, snap, []byte("db"), ""); err != nil {
+			t.Fatal(err)
+		}
+		reg := regWith(t)
+		if err := Reconcile(ctx, s, reg, pi1(data)); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := data.Get(ctx, snap); err != nil {
+			t.Fatalf("another box's aborted seed lost its snapshot: %v", err)
+		}
+		got, err := GetRecord(ctx, s, rec.Account, rec.App, rec.Host)
+		if err != nil || got.Seed.State != seeds.StateAborted {
+			t.Fatalf("record = %+v, %v; want still aborted", got.Seed, err)
+		}
+	})
+}

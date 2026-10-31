@@ -20,8 +20,11 @@ import (
 
 // forwardRowFor is the forward row a fleet-placed record describes: the
 // declared columns of spec §4.2 and nothing else. CreatedAt is PutForward's
-// (kept from the existing row, else now), FleetBox the bindings pass's, and
-// every forbidden column is zero, so the row is InertForward by construction.
+// (kept from the existing row, else now), and every forbidden column is
+// zero, so the row is InertForward by construction. FleetLabel is the
+// record's box label (managed fleets 1b, rule 3), and a labelled row's
+// FleetBox is that label, which is what PutForward stores; an unlabelled
+// row's FleetBox is the bindings pass's.
 func forwardRowFor(rec Record) registry.Route {
 	return registry.Route{
 		Host:        rec.Host,
@@ -34,12 +37,17 @@ func forwardRowFor(rec Record) registry.Route {
 		RateLimit:   rec.RateLimitColumn(),
 		Status:      "ready",
 		Provisioned: true,
+		FleetLabel:  rec.FleetBox,
+		FleetBox:    rec.FleetBox,
 	}
 }
 
 // forwardCurrent reports whether existing already is want: an inert forward
-// row with want's declared columns. Such a row is not written again, so a
-// pass with nothing changing writes nothing (and wakes no registry watcher).
+// row with want's declared columns, its label included. FleetBox counts only
+// when want is labelled (it must then be the label); on an unlabelled row it
+// is the binding's, which this pass does not undo. Such a row is not written
+// again, so a pass with nothing changing writes nothing (and wakes no
+// registry watcher).
 func forwardCurrent(existing, want registry.Route) bool {
 	return existing.InertForward() &&
 		existing.Status == want.Status &&
@@ -49,7 +57,9 @@ func forwardCurrent(existing, want registry.Route) bool {
 		existing.Account == want.Account &&
 		existing.Region == want.Region &&
 		existing.Channel == want.Channel &&
-		existing.RateLimit == want.RateLimit
+		existing.RateLimit == want.RateLimit &&
+		existing.FleetLabel == want.FleetLabel &&
+		(want.FleetLabel == "" || existing.FleetBox == want.FleetBox)
 }
 
 // forwardDecision is step 3's answer for one fleet-placed record.

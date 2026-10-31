@@ -11,6 +11,14 @@ Every row is `approved`: by delegation, a Luna copy pass (2026-10-29, `luna-1.md
 writes a row that is not `approved`, and each adds its ids to
 `fleetSecretsCopyBuilt` in the commit that writes them.
 
+FSK-C12 and FSK-C62 are struck (2026-10-31, managed fleets 1b Task 6): the
+usage line now names `drain`, and the leaked-key advice drains a box that
+holds instances before it is detached. Their new text is in the managed
+fleets 1b copy pass (plan `2026-10-30-managed-fleets-1b-box-per-instance.md`,
+Task 8).
+Their new text was approved in the managed fleets 1b Luna pass (2026-10-31,
+`~/.cache/mf1b-copy/luna.md` items D6 and D7).
+
 The rules:
 
 - The file cell is the exact repo-relative file the owning task writes the
@@ -67,7 +75,7 @@ console-minted names on their own line.
 
 | id | file | text | status |
 |---|---|---|---|
-| FSK-C12 | fleets.go (a fragment of fleetsUsage, the first line; Task 4) | usage: carlos fleets <create\|add-box\|rotate-token\|tag-box\|detach-box\|secrets-key\|ls> [flags] | approved |
+| FSK-C12 | fleets.go (a fragment of fleetsUsage, the first line; Task 4) | usage: carlos fleets <create\|add-box\|rotate-token\|tag-box\|detach-box\|secrets-key\|ls> [flags] | struck |
 | FSK-C13 | fleets.go (a fragment of fleetsUsage, the secrets-key entry; Task 4) | secrets-key [--account <sqid\|name>] [--file <path>] <fleet> [<pubkey>]\n                  register the public half of the fleet's secrets key. every secret\n                  and credential for an app placed on the fleet is sealed to it.\n                  keep the private half in each box's host.env as CARLOS_SECRETS_KEY\n                  and nowhere else. make a pair with "carlos secrets genkey". only an\n                  account owner can run this. --file reads a CARLOS_SECRETS_PUBKEY=\n                  line or a bare key. | approved |
 | FSK-C14 | fleets.go (a fragment of fleetsUsage, the ls entry; Task 4) | list every fleet the account owns, with its secrets key fingerprint and each box's label,\n                  status and tags. STALE counts the sealed values its boxes cannot\n                  open yet. | approved |
 | FSK-C15 | fleets.go (Task 4) | registered the secrets key for <fleet>. fingerprint <fp> | approved |
@@ -151,7 +159,7 @@ The fleets page of the plan is the `carlos fleets` section of `docs/site/cli.md`
 | FSK-C59 | docs/site/cli.md (carlos fleets; Task 10) | A key belongs to one fleet only, and it cannot be the platform's own. Registering the same key on the same fleet again changes nothing. | approved |
 | FSK-C60 | docs/site/cli.md (carlos fleets; Task 10) | If apps on the fleet already hold sealed values, the command lists them. They were sealed to another key, so the fleet's boxes cannot open them. Set each secret again with `carlos secrets set`, and run `carlos store rotate` or `carlos email rotate` for a credential the console minted. The STALE column of `carlos fleets ls` counts what is left. | approved |
 | FSK-C61 | docs/site/cli.md (carlos fleets; Task 10) | To check that a box holds the registered key, run `carlos secrets fingerprint` on the box. Its answer should start with the characters in the SECRETS KEY column of `carlos fleets ls`, which shows the first 12 after `sha256:`. | approved |
-| FSK-C62 | docs/site/cli.md (carlos fleets; Task 10) | You can replace a fleet's key only while none of its apps holds a sealed value. Unset those apps' secrets, register the new key, set the secrets again and rotate the credentials the console minted. If a key may have leaked, first run `carlos fleets detach-box <fleet> <label>`. A detached box stops reading the platform's store. | approved |
+| FSK-C62 | docs/site/cli.md (carlos fleets; Task 10) | You can replace a fleet's key only while none of its apps holds a sealed value. Unset those apps' secrets, register the new key, set the secrets again and rotate the credentials the console minted. If a key may have leaked, first run `carlos fleets detach-box <fleet> <label>`. A detached box stops reading the platform's store. | struck |
 | FSK-C63 | docs/site/cli.md (carlos apps; Task 10) | `carlos apps place` refuses an app whose sealed values were sealed to a different key from the target's, and `carlos apps create --place` does the same for an app that already has config. The message lists the values. Unset them, place the app, then set them again and rotate any credential the console minted. | approved |
 | FSK-C64 | docs/site/cli.md (carlos secrets; Task 10) | An app placed on a fleet is sealed to the fleet's key, which `carlos secrets set` takes from the console. Leave `CARLOS_SECRETS_PUBKEY` unset in your terminal for it, and use a `carlos` CLI that knows about fleet keys, because the console refuses a secret from an older one. | approved |
 | FSK-C65 | docs/site/cli.md (carlos secrets; Task 10) | In direct-bucket mode, `carlos secrets set` refuses for any account that owns a fleet, because it cannot tell which key an app needs. Unset `CARLOS_DEPLOYMENT_BUCKET` and `CARLOS_DEPLOYMENT_DIR`, sign in with `carlos auth login`, and run `carlos secrets set` through the console. | approved |

@@ -538,6 +538,8 @@ type consoleRegistry interface {
 	SetFleetBoxToken(string, string, string) error
 	SetFleetBoxTags(string, string, string) error
 	SetFleetBoxStatus(string, string, string) error
+	SetFleetBoxDraining(fleet, label string, since int64) (int64, error)
+	MarkFleetBoxLabelled(fleet, label string, at int64) error
 }
 
 var (

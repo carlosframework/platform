@@ -27,9 +27,16 @@ func TestEveryRegisteredClaimWorkerIsStarted(t *testing.T) {
 	for _, m := range regexp.MustCompile(`RunClaimWorker\(context\.Background\(\), "([A-Za-z]+)"\)`).FindAllSubmatch(main, -1) {
 		started[string(m[1])] = true
 	}
+	names := map[string]bool{}
 	for _, m := range registered {
-		if name := string(m[1]); !started[name] {
+		name := string(m[1])
+		names[name] = true
+		if !started[name] {
 			t.Errorf("claim worker %s is registered but serve never starts it", name)
 		}
+	}
+	// Managed fleets 1b, Task 6: the relabel worker is one of them.
+	if !names["FleetRelabel"] || !started["FleetRelabel"] {
+		t.Error("the FleetRelabel worker is not registered and started")
 	}
 }

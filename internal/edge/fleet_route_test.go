@@ -296,3 +296,120 @@ func TestConnectedOfFleetSortedAndFiltered(t *testing.T) {
 		t.Fatalf("ConnectedOfFleet(acme) = %v, want %v", got, want)
 	}
 }
+
+// forwardFleetEdge is the hub for managed fleets 1b's rule 3: fleet pi
+// (owned by fwdOwner) with active boxes pi-1 and pi-2, and one forward row
+// for shop.example.com written by PutForward with label ("" = unlabelled),
+// then bound to bind by SetFleetBoxIf when bind is not "". The process
+// environment says this box is the hub, as forwardHubAndBox arranges.
+func forwardFleetEdge(t *testing.T, label, bind string) (string, *TunnelHub) {
+	t.Helper()
+	reg := openReg(t)
+	if err := reg.UpsertFleet(registry.Fleet{Name: "pi", Account: fwdOwner, Bucket: "pi-data"}); err != nil {
+		t.Fatal(err)
+	}
+	for box, token := range map[string]string{"pi-1": "tok1", "pi-2": "tok2"} {
+		if err := reg.AddFleetBox(registry.FleetBox{Fleet: "pi", Label: box, TokenHash: sha256Hex(token), Status: "active"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rt := forwardRow("shop.example.com", "pi", fwdOwner)
+	rt.FleetLabel = label
+	if err := reg.PutForward(rt); err != nil {
+		t.Fatal(err)
+	}
+	if bind != "" {
+		if changed, err := reg.SetFleetBoxIf(rt.Host, "pi", bind); err != nil || !changed {
+			t.Fatalf("SetFleetBoxIf(%s) = %v, %v; want the row bound", bind, changed, err)
+		}
+	}
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(e.probers.Stop)
+	srv := httptest.NewServer(e)
+	t.Cleanup(srv.Close)
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CARLOS_TUNNEL_HOST", u.Hostname())
+	t.Setenv("CARLOS_FLEET", "")
+	hub := NewTunnelHub(u.Hostname(), nil)
+	e.EnableTunnels(hub)
+	if err := e.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	if !e.Allowed("shop.example.com") {
+		t.Fatal("fixture: the hub does not serve the forward row")
+	}
+	return srv.URL, hub
+}
+
+// TestLabelledForwardDoesNotFallBack (managed fleets 1b, rule 3): a forward
+// row labelled pi-2 goes only to pi-2. With only pi-1 connected the hub
+// answers 503 with Retry-After, never pi-1: pi-1 does not run the instance,
+// and a fallback there would start a second copy.
+func TestLabelledForwardDoesNotFallBack(t *testing.T) {
+	edgeURL, hub := forwardFleetEdge(t, "pi-2", "")
+	stop1 := startFakeRemoteHost(t, edgeURL, "pi/pi-1", "tok1", namedHandler("pi-1"))
+	defer stop1()
+	waitForTunnelState(t, hub, "pi/pi-1", "connected", e2eReconnectBound)
+	if hub.State("pi/pi-2") == "connected" {
+		t.Fatal("test setup: pi-2 must not be connected")
+	}
+	resp := getHostFull(t, edgeURL, "shop.example.com")
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("got %d, want 503 (no fallback to pi-1 for a labelled row)", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Retry-After"); got != "2" {
+		t.Fatalf("Retry-After = %q, want %q", got, "2")
+	}
+
+	stop2 := startFakeRemoteHost(t, edgeURL, "pi/pi-2", "tok2", namedHandler("pi-2"))
+	defer stop2()
+	waitForTunnelState(t, hub, "pi/pi-2", "connected", e2eReconnectBound)
+	if code, body := getHost(t, edgeURL, "shop.example.com"); code != http.StatusOK || body != "pi-2" {
+		t.Fatalf("with pi-2 connected: got %d %q, want 200 pi-2", code, body)
+	}
+}
+
+// TestUnlabelledForwardStillFallsBack: an unlabelled forward row keeps
+// today's rule. Bound to pi-2 by a binding, with only pi-1 connected, the
+// hub falls back to pi-1.
+func TestUnlabelledForwardStillFallsBack(t *testing.T) {
+	edgeURL, hub := forwardFleetEdge(t, "", "pi-2")
+	stop1 := startFakeRemoteHost(t, edgeURL, "pi/pi-1", "tok1", namedHandler("pi-1"))
+	defer stop1()
+	waitForTunnelState(t, hub, "pi/pi-1", "connected", e2eReconnectBound)
+	if code, body := getHost(t, edgeURL, "shop.example.com"); code != http.StatusOK || body != "pi-1" {
+		t.Fatalf("got %d %q, want 200 pi-1 (fallback for an unlabelled row)", code, body)
+	}
+}
+
+// TestFleetChannelForAuthoritative: the pick itself. Authoritative names
+// only the label's channel; not authoritative keeps the bound-then-first
+// fallback.
+func TestFleetChannelForAuthoritative(t *testing.T) {
+	edgeURL, hub := forwardFleetEdge(t, "", "")
+	stop1 := startFakeRemoteHost(t, edgeURL, "pi/pi-1", "tok1", namedHandler("pi-1"))
+	defer stop1()
+	waitForTunnelState(t, hub, "pi/pi-1", "connected", e2eReconnectBound)
+	for _, c := range []struct {
+		box  string
+		auth bool
+		want string
+	}{
+		{"pi-2", true, ""},
+		{"pi-1", true, "pi/pi-1"},
+		{"pi-2", false, "pi/pi-1"},
+		{"", false, "pi/pi-1"},
+		{"", true, ""},
+	} {
+		if got := fleetChannelFor("pi", c.box, c.auth, hub); got != c.want {
+			t.Errorf("fleetChannelFor(pi, %q, %v) = %q, want %q", c.box, c.auth, got, c.want)
+		}
+	}
+}

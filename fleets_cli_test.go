@@ -23,11 +23,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -197,7 +199,7 @@ func TestAPISessionFleetAddBoxRotateDetach(t *testing.T) {
 	}
 
 	step = "detach"
-	if err := s.detachFleetBox(context.Background(), acct, "acme", "pi-1"); err != nil {
+	if err := s.detachFleetBox(context.Background(), acct, "acme", "pi-1", false); err != nil {
 		t.Fatalf("detachFleetBox: %v", err)
 	}
 	if gotPath != "/api/cli/fleets/bab/acme/boxes/pi-1/detach" {
@@ -222,7 +224,7 @@ func TestAPISessionFleetDoorsSurfaceServerErrors(t *testing.T) {
 	if _, err := s.rotateFleetBoxToken(context.Background(), acct, "ghost", "x"); err == nil {
 		t.Fatal("rotateFleetBoxToken against a 404 must error")
 	}
-	if err := s.detachFleetBox(context.Background(), acct, "ghost", "x"); err == nil {
+	if err := s.detachFleetBox(context.Background(), acct, "ghost", "x", false); err == nil {
 		t.Fatal("detachFleetBox against a 404 must error")
 	}
 	if err := s.tagFleetBox(context.Background(), acct, "ghost", "x", "office"); err == nil {
@@ -337,6 +339,8 @@ type fakeFleetsConsole struct {
 	lastCreatePlace  atomic.Value // string
 	lastPlaceTarget  atomic.Value // string
 	lastDetachPath   atomic.Value // string
+	lastDetachBody   atomic.Value // string
+	lastDrainPath    atomic.Value // string
 	lastTagPath      atomic.Value // string
 	lastTagBody      atomic.Value // string
 }
@@ -361,6 +365,12 @@ func newFakeFleetsConsole(t *testing.T) *fakeFleetsConsole {
 					{"label": "pi-1", "status": "active", "tags": "office,free"},
 					{"label": "pi-2", "status": "detached"},
 				}},
+				{"name": "pi", "bucket": "pi-data", "labels_paused": "paused", "boxes": []map[string]any{
+					{"label": "pi-3", "status": "active", "draining": true},
+				}},
+				{"name": "lab", "bucket": "lab-data", "labels_paused": "unknown", "boxes": []map[string]any{
+					{"label": "lab-1", "status": "active"},
+				}},
 			},
 		})
 	})
@@ -378,6 +388,12 @@ func newFakeFleetsConsole(t *testing.T) *fakeFleetsConsole {
 	})
 	mux.HandleFunc("POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/detach", func(w http.ResponseWriter, r *http.Request) {
 		fc.lastDetachPath.Store(r.URL.Path)
+		body, _ := io.ReadAll(r.Body)
+		fc.lastDetachBody.Store(strings.TrimSpace(string(body)))
+		json.NewEncoder(w).Encode(map[string]any{})
+	})
+	mux.HandleFunc("POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/drain", func(w http.ResponseWriter, r *http.Request) {
+		fc.lastDrainPath.Store(r.URL.Path)
 		json.NewEncoder(w).Encode(map[string]any{})
 	})
 	mux.HandleFunc("POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/tags", func(w http.ResponseWriter, r *http.Request) {
@@ -539,6 +555,72 @@ func TestRunFleetsDetachBoxHitsRightPath(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), "detached acme/pi-1") {
 		t.Fatalf("stdout = %q, want it to confirm the detach", buf.String())
+	}
+	if got := fc.lastDetachBody.Load(); got != "{}" {
+		t.Fatalf("detach body without --terminated = %v, want {}", got)
+	}
+}
+
+// TestRunFleetsDetachBoxTerminated: --terminated sends the confirmation the
+// console needs to detach a box that has run instances (managed fleets 1b,
+// rule 5).
+func TestRunFleetsDetachBoxTerminated(t *testing.T) {
+	fc := fleetsCLIFixture(t)
+	captureStdout(t)
+
+	RunFleets([]string{"detach-box", "--terminated", "-account", "bab", "acme", "pi-1"})
+
+	if got := fc.lastDetachBody.Load(); got != `{"terminated":true}` {
+		t.Fatalf("detach body with --terminated = %v, want {\"terminated\":true}", got)
+	}
+}
+
+// TestRunFleetsDrainHitsRightPath: `carlos fleets drain` reaches the drain
+// door and says what comes next (managed fleets 1b, rule 5).
+func TestRunFleetsDrainHitsRightPath(t *testing.T) {
+	fc := fleetsCLIFixture(t)
+	buf := captureStdout(t)
+
+	RunFleets([]string{"drain", "-account", "bab", "acme", "pi-1"})
+
+	if got := fc.lastDrainPath.Load(); got != "/api/cli/fleets/bab/acme/boxes/pi-1/drain" {
+		t.Fatalf("drain path = %v, want the labelled drain door", got)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "draining acme/pi-1") || !strings.Contains(out, "carlos fleets detach-box --terminated acme pi-1") {
+		t.Fatalf("stdout = %q, want the drain confirmed and the detach step named", out)
+	}
+}
+
+// TestRunFleetsListShowsLabelsPausedAndDraining: the LABELS PAUSED column
+// reads yes for a paused fleet and - otherwise, and a draining box's status
+// reads draining.
+func TestRunFleetsListShowsLabelsPausedAndDraining(t *testing.T) {
+	fleetsCLIFixture(t)
+	buf := captureStdout(t)
+
+	RunFleets([]string{"ls", "-account", "bab"})
+
+	out := buf.String()
+	if !strings.Contains(out, "LABELS PAUSED") {
+		t.Fatalf("fleets ls has no LABELS PAUSED column:\n%s", out)
+	}
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Fields(line)
+		switch {
+		case strings.Contains(line, "pi-3"):
+			if !slices.Contains(f, "yes") || !slices.Contains(f, "draining") {
+				t.Fatalf("pi-3 row = %q, want labels paused yes and status draining", line)
+			}
+		case strings.Contains(line, "pi-1"):
+			if slices.Contains(f, "yes") {
+				t.Fatalf("pi-1 row = %q, want labels not paused", line)
+			}
+		case strings.Contains(line, "lab-1"):
+			if !slices.Contains(f, "unknown") {
+				t.Fatalf("lab-1 row = %q, want labels paused unknown", line)
+			}
+		}
 	}
 }
 

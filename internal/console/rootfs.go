@@ -306,7 +306,12 @@ func boxAtRootfsFloor(b status.Box) bool {
 // chooser picks a box without asking about rootfs readiness, but a box with
 // claim control armed publishes rootfs_ready false, so C05 or C06 refuses
 // the create here first.
-func (s *Server) rootfsCreateRefusal(ctx context.Context, reg consoleRegistry, acct *Account, app, placed, region, pool, role string, seeded bool) *doorRefusal {
+//
+// fleetActive is the placed fleet's view when the label gate is open
+// (managed fleets 1b, rule 7): then the box the create will be labelled to
+// decides readiness (rootfsChosenBoxRefusal), not the fleet's other boxes.
+// nil asks as before.
+func (s *Server) rootfsCreateRefusal(ctx context.Context, reg consoleRegistry, acct *Account, app, placed, region, pool, role string, seeded bool, fleetActive *fleetView) *doorRefusal {
 	switch {
 	case seeded:
 		return &doorRefusal{http.StatusUnprocessableEntity, fmt.Sprintf(rootfsSeededMsg, app)}
@@ -316,7 +321,25 @@ func (s *Server) rootfsCreateRefusal(ctx context.Context, reg consoleRegistry, a
 	if ref := s.rootfsPlacementRefusal(reg, acct, app, placed, pool); ref != nil {
 		return ref
 	}
+	if fleetActive != nil {
+		return rootfsChosenBoxRefusal(placed, *fleetActive)
+	}
 	return s.rootfsReadyRefusal(ctx, reg, placed, region)
+}
+
+// rootfsChosenBoxRefusal is rule 7 of managed fleets 1b: on a fleet the
+// console labels, a rootfs placement is admitted when the box the record
+// will be labelled to is rootfs-ready at the rootfs floor (chooseDestination
+// asks both), which replaces "one fresh box ready and every box on the
+// floor". The gate already holds every box of the deployment at the label
+// floor, which is above the rootfs floor. No such box is today's refusal
+// for a fleet with none ready, C05.
+func rootfsChosenBoxRefusal(placed string, v fleetView) *doorRefusal {
+	if v.chooseDestination(true, "") != "" {
+		return nil
+	}
+	fleet, _ := registry.FleetPlacement(placed)
+	return &doorRefusal{http.StatusConflict, fmt.Sprintf(rootfsFleetNotReadyMsg, fleet)}
 }
 
 // The first-kind boundary (Astra R2 finding 2; Plan 4 row 3.2). The create

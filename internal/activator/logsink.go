@@ -141,6 +141,14 @@ func memberSafeWakeReason(err error) string {
 		// member gets the maintenance fence's existing text.
 		err = ErrFenced
 	}
+	if errors.Is(err, errRouteChangedUnderLease) || errors.Is(err, errRecordUnreadUnderLease) || errors.Is(err, errFleetIdentityUnknown) {
+		// A wake whose row changed while it waited for its lease, or whose
+		// record says it moved or could not be read, or whose box cannot
+		// check it because its fleet identity is invalid (managed fleets
+		// 1b): the platform holds it until the row or the box is right. The fence's existing text; the detail is
+		// the operator's (the wake logs it).
+		err = ErrFenced
+	}
 	if errors.Is(err, errHostUnproven) {
 		// A flag-off wake refused because its host cgroup holds processes
 		// not proven gone (Task 8 fix round 1, finding 4): the platform holds

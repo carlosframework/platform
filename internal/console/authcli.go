@@ -948,6 +948,7 @@ func (s *Server) registerCLIRoutes() {
 	s.cliRoute("POST /api/cli/fleets/{account}/{fleet}/boxes", svcrole.Set{}, s.handleAPIFleetAddBox)
 	s.cliRoute("POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/rotate", svcrole.Set{}, s.handleAPIFleetRotateBox)
 	s.cliRoute("POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/detach", svcrole.Set{}, s.handleAPIFleetDetachBox)
+	s.cliRoute("POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/drain", svcrole.Set{}, s.handleAPIFleetDrainBox)
 	s.cliRoute("POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/tags", svcrole.Set{}, s.handleAPIFleetTagBox)
 	// The fleet's secrets key (fleetsecretskey.go): whoever sets it decides
 	// who can read the fleet's future secrets, so the zero Set here too, and

@@ -31,7 +31,7 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 )
 
-const fleetsUsage = `usage: carlos fleets <create|add-box|rotate-token|tag-box|detach-box|secrets-key|ls> [flags]
+const fleetsUsage = `usage: carlos fleets <create|add-box|rotate-token|tag-box|drain|detach-box|secrets-key|ls> [flags]
 
   create --bucket <bucket> [--account <sqid|name>] <name>
                   mint an account-owned fleet: a named group of remote boxes
@@ -70,11 +70,23 @@ const fleetsUsage = `usage: carlos fleets <create|add-box|rotate-token|tag-box|d
                   --tags "" clears every tag. This is a full replace, not a
                   merge — the tags sent are exactly the tags that land.
 
-  detach-box [--account <sqid|name>] <fleet> <label>
+  drain [--account <sqid|name>] <fleet> <label>
+                  move every instance on the box to the fleet's other boxes
+                  and give it no new ones. if any instance has nowhere to go,
+                  nothing changes and the apps are named. the box keeps its
+                  access while its instances leave. once they have moved,
+                  terminate its machine and detach it with
+                  detach-box --terminated.
+
+  detach-box [--terminated] [--account <sqid|name>] <fleet> <label>
                   the hard revocation rotate-token is not: flips the box to
                   "detached", which refuses its next dial-in AND closes any
-                  channel it already holds. This is what a compromised box
-                  needs.
+                  channel it already holds. a box that has ever run an
+                  instance placed on it by the console is detached only with
+                  --terminated, which confirms its machine is gone. drain it
+                  before you terminate the machine. writes the box never
+                  uploaded are lost if its machine is terminated before its
+                  instances have moved.
 
   secrets-key [--account <sqid|name>] [--file <path>] <fleet> [<pubkey>]
                   register the public half of the fleet's secrets key. every secret
@@ -87,7 +99,9 @@ const fleetsUsage = `usage: carlos fleets <create|add-box|rotate-token|tag-box|d
   ls [--account <sqid|name>]
                   list every fleet the account owns, with its secrets key fingerprint and each box's label,
                   status and tags. STALE counts the sealed values its boxes cannot
-                  open yet.
+                  open yet. LABELS PAUSED is yes while a box runs a release too old
+                  for the console to move instances between boxes, unknown when the
+                  console could not read every box's report, and - otherwise.
 
   --account <sqid|name>  account the fleet belongs to (default: your only
                         account, or the configured/chosen one) —
@@ -117,6 +131,8 @@ func RunFleets(args []string) {
 		runFleetsRotateToken(args[1:])
 	case "tag-box":
 		runFleetsTagBox(args[1:])
+	case "drain":
+		runFleetsDrain(args[1:])
 	case "detach-box":
 		runFleetsDetachBox(args[1:])
 	case "secrets-key":
@@ -337,15 +353,49 @@ func runFleetsTagBox(args []string) {
 	}
 }
 
+// runFleetsDrain is `carlos fleets drain`, the first of the two steps that
+// take a box out of a fleet (managed fleets 1b, rule 5): the console moves
+// every instance on the box to another box, or refuses naming the apps
+// with nowhere to go. detach-box is the second step.
+func runFleetsDrain(args []string) {
+	fs := flag.NewFlagSet("fleets drain", flag.ExitOnError)
+	acctRaw := fs.String("account", "", "account (sqid or name) the fleet belongs to (default: your only account, or the configured/chosen one)")
+	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid only. supersedes --account")
+	consoleFlag := consoleOption(fs, "console to drain through (default: the only logged-in one)")
+	const drainUsage = "usage: carlos fleets drain [--account <sqid|name>] [--account-id <sqid>] [--console <origin>] <fleet> <label>"
+	fs.Usage = flagUsage(fs, drainUsage)
+	fs.Parse(args)
+	if fs.NArg() != 2 {
+		log.Fatal(drainUsage)
+	}
+	fleet, label := strings.TrimSpace(fs.Arg(0)), strings.TrimSpace(fs.Arg(1))
+	if err := validFleetName(fleet); err != nil {
+		log.Fatalf("fleets drain: %v", err)
+	}
+	if err := validBoxLabel(label); err != nil {
+		log.Fatalf("fleets drain: %v", err)
+	}
+
+	sess := fleetsSignedInSession(*consoleFlag)
+	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
+	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+	if err := sess.drainFleetBox(context.Background(), acct, fleet, label); err != nil {
+		log.Fatalf("fleets drain: %v", err)
+	}
+	fmt.Fprintf(stdout, "draining %s/%s. its instances are moving to the fleet's other boxes\n", fleet, label)
+	fmt.Fprintf(stdout, "  once they have moved, terminate its machine and detach it: carlos fleets detach-box --terminated %s %s\n", fleet, label)
+}
+
 func runFleetsDetachBox(args []string) {
 	fs := flag.NewFlagSet("fleets detach-box", flag.ExitOnError)
 	acctRaw := fs.String("account", "", "account (sqid or name) the fleet belongs to (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
 	consoleFlag := consoleOption(fs, "console to detach through (default: the only logged-in one)")
+	terminated := fs.Bool("terminated", false, "confirm that the box's machine is terminated. a box that has ever run an instance is detached only with this flag")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
 	if fs.NArg() != 2 {
-		log.Fatal("usage: carlos fleets detach-box [--account <sqid|name>] [--account-id <sqid>] " +
+		log.Fatal("usage: carlos fleets detach-box [--terminated] [--account <sqid|name>] [--account-id <sqid>] " +
 			"[--console <origin>] <fleet> <label>")
 	}
 	fleet, label := strings.TrimSpace(fs.Arg(0)), strings.TrimSpace(fs.Arg(1))
@@ -359,7 +409,7 @@ func runFleetsDetachBox(args []string) {
 	sess := fleetsSignedInSession(*consoleFlag)
 	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
-	if err := sess.detachFleetBox(context.Background(), acct, fleet, label); err != nil {
+	if err := sess.detachFleetBox(context.Background(), acct, fleet, label, *terminated); err != nil {
 		log.Fatalf("fleets detach-box: %v", err)
 	}
 	fmt.Fprintf(stdout, "detached %s/%s — its next dial-in is refused and any live channel is closed\n", fleet, label)
@@ -385,17 +435,25 @@ func runFleetsList(args []string) {
 		return
 	}
 	w := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "FLEET\tBUCKET\tSECRETS KEY\tSTALE\tBOX\tSTATUS\tTAGS")
+	fmt.Fprintln(w, "FLEET\tBUCKET\tSECRETS KEY\tSTALE\tLABELS PAUSED\tBOX\tSTATUS\tTAGS")
 	for _, f := range fleets {
-		key, stale := "-", "-"
+		key, stale, paused := "-", "-", "-"
 		if hex := strings.TrimPrefix(f.SecretsKeyFP, "sha256:"); hex != "" {
 			key = hex[:min(len(hex), 12)]
 		}
 		if f.StaleSecrets > 0 {
 			stale = strconv.Itoa(f.StaleSecrets)
 		}
+		switch f.LabelsPaused {
+		case "paused":
+			paused = "yes"
+		case "":
+		default:
+			// "unknown", or a state this CLI does not know: never "-".
+			paused = "unknown"
+		}
 		if len(f.Boxes) == 0 {
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t-\t-\t-\n", f.Name, f.Bucket, key, stale)
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t-\t-\t-\n", f.Name, f.Bucket, key, stale, paused)
 			continue
 		}
 		for _, b := range f.Boxes {
@@ -403,7 +461,11 @@ func runFleetsList(args []string) {
 			if tags == "" {
 				tags = "-"
 			}
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", f.Name, f.Bucket, key, stale, b.Label, b.Status, tags)
+			st := b.Status
+			if b.Draining && st == "active" {
+				st = "draining"
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", f.Name, f.Bucket, key, stale, paused, b.Label, st, tags)
 		}
 	}
 	w.Flush()

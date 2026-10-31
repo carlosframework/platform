@@ -131,14 +131,139 @@ is to establish what a multi-box fleet does today. If it already
 spreads instances with one writer each, 1b is a test. If it doesn't, 1b
 is a small placement rule, owned by the console and recorded on the
 instance (my guess: least-loaded ready box at create, fixed after).
-This is the largest unknown in the design.
+This is the largest unknown in the design. Settled by the 1b addendum
+below.
 
-**1c. A reboot doesn't cost 15 minutes (#451).** After a rootfs box
-reboots, the agent can't recognise the lease its own previous boot
-held, because the lease owner names the pid but not the boot id, so the
-instance waits out the lease. Fix #451: a lease is recognisable as this
-box's earlier boot and released at start. Verify by rebooting a dev
-fleet box under load.
+**1b addendum (2026-10-30, APPROVED by Paul 2026-10-30).** What main does
+today (read at d3908d93):
+
+- Every box of a fleet mints every record of the fleet (`inScope`,
+  `internal/provision/reconcile.go:487-499`; a record has no box field),
+  stages every record's build (`internal/release/adopt.go:1233-1263`)
+  and tries to start every always-on rootfs resident
+  (`internal/activator/rootfs_service.go:723-743`). The per-host
+  Litestream lease picks the one that runs it; the losers answer 503
+  until the lease expires (15 min).
+- The winner writes `fleets/<f>/bindings/<host>.json`
+  (`internal/host/fleetbind.go`), the hub copies it into the route's
+  `FleetBox` every 5-6 minutes, and `fleetChannelFor` falls back to the
+  first connected box in sorted order when nothing is bound. So nothing
+  spreads instances: new traffic lands on the alphabetically first box.
+- A box that wins a lease reuses its own local database without
+  checking for newer writes (`internal/activator/backend_exec.go:882-883`;
+  the comment at `activator.go:2583-2589` says this holds only with one
+  box). On a fleet of two or more that boots stale data: #470.
+- A dead box's instances already come back on a survivor once its lease
+  lapses (about 15 minutes), through the hub's fallback.
+
+The rule (my calls, approved by Paul 2026-10-30):
+
+1. **The record names its box.** A fleet-placed instance record gets
+   the label of the box that runs it. The console sets it at create:
+   the fleet's active, fresh and ready box (rootfs-ready and on the
+   version floor for a rootfs app) holding the fewest assigned records,
+   ties broken by label. Records count, not live load: it is
+   deterministic and needs no new metric.
+2. **Only that box mints and runs it.** A fleet box's reconcile admits a
+   record with a box label only when the label is its own. A record
+   with no label (every record on main today) keeps today's behaviour,
+   so single-box fleets change nothing. When a fleet has two or more
+   active boxes, a console pass labels its unlabelled records once, by
+   rule 1. Staging and resident starts follow minting, so a box stages
+   and starts only its own.
+3. **The hub knows the box from the start.** 1a's forward row carries
+   the record's box label as `FleetBox`, so the first request goes to the
+   right box without waiting for a binding. Bindings still update after
+   each wake. This is a change to the 1a code once it merges, not to the
+   1a spec's trust rules.
+4. **A lost box's instances move.** The console relabels a box's
+   records to survivors (rule 1's choice) when the box is detached or
+   removed, or when its heartbeat has been absent for longer than the
+   lease (15 minutes) plus a margin. The lease still guarantees one
+   writer: a box that was only partitioned keeps its lease until it
+   lapses, and the new box waits for it. When the old box returns, its
+   reconcile no longer admits those records and it drops them.
+5. **Removal: drain moves, detach needs the machine gone (Paul,
+   2026-10-31, after branch review R1 and stopping rule 2).**
+   `carlos fleets drain <fleet> <box>` marks the box draining (no new
+   assignments; it keeps its fleet access) and relabels all its records
+   to other ready boxes, or refuses, naming the apps, when any record has
+   nowhere to go. The old box drops the rows, stops the instances and
+   releases their leases; the new box wakes them from the fleet bucket.
+   A box that has ever held labelled records is detached only with an
+   operator's confirmation that its machine is terminated
+   (`detach-box --terminated`); in phase 2 the console confirms it from
+   the cloud itself. A box that never held labelled records detaches as
+   before. This replaces the heartbeat-evidence drain rule, whose
+   evidence kept producing new failure cases across three reviews. The
+   accepted cost: an unreplicated tail on a box terminated without a
+   clean drain is lost.
+6. **No stale local copy (#470), by assignment time (Paul, 2026-10-30,
+   option 1).** The record carries the time it was assigned to its box,
+   beside the label. A box notes that time next to its local copy. When
+   it wakes a labelled record whose assignment time differs from its
+   note (or has no note), it sets the local copy aside, never deleting
+   it, and restores from the fleet bucket, then records the new time. If
+   there is nothing to restore from, it refuses to start the instance
+   and says where the set-aside copy is, rather than booting empty. When
+   existing records are first labelled, each is labelled to the box
+   its binding names, so nothing moves; that box's copy is set aside
+   once and the same data restored. An existing record whose serving box
+   is not established by a binding is not labelled; it keeps today's
+   behaviour until it wakes and binds (plan review R3).
+   **The start rule (Paul, 2026-10-30, after plan review R2 and stopping
+   rule 2), enforced in one place on the box:** an instance on a fleet
+   starts only from (a) a local copy kept under its current assignment,
+   (b) a replica restored from the fleet bucket, or (c) empty, and only
+   when its record has never moved between boxes and no set-aside copy
+   of it exists on this box. The record carries a "moved" flag, set by
+   the first relabel from one box to another and never cleared. A
+   set-aside copy stays on disk as the standing reason to refuse, so a
+   second wake or an agent restart refuses again. After A, then
+   B, then A, box A sees a newer assignment and restores. The check is
+   local: no lock change, no extra bucket request, and ordinary wakes on
+   an unchanged assignment keep their warm copy. (This replaces the
+   draft's "last lock holder" rule: a legacy release deletes the lock,
+   so there is usually no previous holder to compare; code map,
+   `internal/lease/lease.go:299-319`.) Unlabelled records keep today's
+   behaviour until rule 2's labelling pass reaches them.
+7. **Rootfs admission follows the box.** A rootfs placement is admitted
+   when the chosen box is rootfs-ready, replacing "one fresh box ready
+   and every box on the floor" (`internal/console/rootfs.go:160-212`).
+8. **Mixed versions: gate and alert (Paul, 2026-10-30).** A box binary
+   that predates the label ignores it and mints every fleet record. So
+   the console starts labelling a fleet only when every box in the
+   deployment (platform and fleet, the hub included) and the console run
+   the release that carries this rule or later; until then the fleet
+   keeps today's behaviour, unlabelled. If a box below that release later
+   appears in a labelled fleet (a rollback, a hand-built box), the
+   console stops relabelling that fleet and raises an alert. The lease
+   still prevents two writers; the risk accepted is that the old box can
+   serve its own stale copy until an operator acts.
+9. **The removal phase checks the label too (my call).** A row whose
+   record now names another box is removed, not kept on region alone
+   (`internal/provision/reconcile.go` scan and removal phase).
+11. **Only processes the platform runs can be labelled (after plan
+   review R3).** A record served from an address the platform does not
+   manage (`Addr`/`Addrs`), or a binary instance that never hibernates,
+   cannot be stopped on one box and started on another by relabelling.
+   A fleet holding any such record is not labelled, and a drain refuses
+   them, naming the apps.
+10. **Sidecars stay on single-box fleets for now (my call, after plan
+   review R1).** Sidecar records are a separate type with their own
+   lifecycle. A fleet with sidecars is not labelled, and creating a
+   sidecar on a fleet with two or more active boxes is refused.
+
+Tests that prove it: a real two-box fleet test (activator, lease and
+restore, not the modelled lease of `TestTwoBoxFleetEndToEnd`) covering
+spread at create, one writer, failover after a lost box, the return of
+the old box, and no stale read after A, then B, then A serve the same
+instance. The 1b plan waits for 1a to merge (stopping rule 4).
+
+**1c. A reboot doesn't cost 15 minutes (#451).** MERGED as 4029ac5
+(2026-10-30). A box takes an unexpired legacy lock at once when its
+owner is this same instance under a different kernel boot. Remaining:
+the dev reboot drill.
 
 ### Phase 2: managed fleets, no billing
 

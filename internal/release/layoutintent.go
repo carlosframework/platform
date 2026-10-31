@@ -264,6 +264,18 @@ var TeamEnvironmentFloor = SemVer{Major: 0, Minor: 30, Patch: 0}
 // later. TestRegionalDomainsFloorIsPinned pins it.
 var RegionalDomainsFloor = SemVer{Major: 0, Minor: 31, Patch: 0}
 
+// FleetBoxLabelFloor is the first platform release whose fleet boxes honour
+// an instance record's box label (managed fleets 1b, rule 8): a box below it
+// ignores the label and mints every record of its fleet. So the console
+// labels a fleet only while every box of the deployment, platform and
+// fleet, and the console itself report a release at or above it
+// (console/fleetbox.go). The latest tag at the time of writing is v0.31.1,
+// so this names a minor bump with room: the first release cut from a main
+// that contains the label rule MUST be v0.33.0 or later, and no release
+// without it may be numbered v0.33.0 or later. A release that is missing
+// or does not parse counts as below. TestFleetBoxLabelFloorIsPinned pins it.
+const FleetBoxLabelFloor = "v0.33.0"
+
 // RootfsFloorOverrideFlag is the override's flag name, on `carlos system
 // update`, `carlos system rollback` and `carlos system apply`.
 const RootfsFloorOverrideFlag = "allow-below-rootfs-floor"

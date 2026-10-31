@@ -2012,6 +2012,25 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		jsonError(w, ref.Status, ref.Msg)
 		return
 	}
+	// Managed fleets 1b (rules 1, 7, 8): on a fleet the console labels, the
+	// record names the box that runs it. The fleet's lock is held from this
+	// read until the record is written, so concurrent creates count each
+	// other's records and spread. fleetActive is nil unless the activation
+	// gate is open; a view that cannot be read leaves the record unlabelled,
+	// as on main, and the rootfs admission below asks as it always did. A
+	// one-box fleet reads nothing beyond its registry rows.
+	var fleetActive *fleetView
+	unlockFleet := func() {}
+	defer func() { unlockFleet() }()
+	if fleet, ok := registry.FleetPlacement(placed); ok {
+		unlockFleet = s.lockFleet(fleet)
+		switch v, err := s.loadFleetView(ctx, fleet); {
+		case err != nil:
+			log.Printf("console: api instances create %s/%s: fleet %s view: %v", acct.Sqid, app, fleet, err)
+		case v.labelActive():
+			fleetActive = &v
+		}
+	}
 	// Rootfs apps (rootfs spec §5.0, §5.6, §5.7; Plan 4 Task 3). Only a
 	// socket-backed instance is a process the platform starts, so only its
 	// create asks what the creating release is: a static or addr-backed
@@ -2034,7 +2053,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 			ctx = withUnfixedFirstKind(ctx, acct.Sqid, app)
 		}
 		if head.Rootfs {
-			if ref := s.rootfsCreateRefusal(ctx, reg, acct, app, placed, region, m.Pool, probeRec.Role, seeded); ref != nil {
+			if ref := s.rootfsCreateRefusal(ctx, reg, acct, app, placed, region, m.Pool, probeRec.Role, seeded, fleetActive); ref != nil {
 				jsonError(w, ref.Status, ref.Msg)
 				return
 			}
@@ -2264,7 +2283,15 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	// Every ordinary check has passed: a seed door takes over from here, and
-	// writes its own record (apiinstanceseed.go).
+	// writes its own record (apiinstanceseed.go). A seeded or imported record
+	// is not labelled, and the fleet's lock is let go first, so a long copy
+	// never holds up the fleet's other creates: the record is created
+	// unlabelled, as on main, and the relabel pass labels it by its binding
+	// once it has run (Task 6).
+	if req.From != nil || req.Import != nil {
+		unlockFleet()
+		unlockFleet = func() {}
+	}
 	if req.From != nil {
 		s.createFrom(w, r, seedCreate{acct: acct, app: app, principal: principal, message: message, m: m,
 			rec: rec, placed: placed, regionFrom: regionFrom, siblingLabel: siblingLabel, lifetime: lifetime}, *req.From)
@@ -2278,6 +2305,31 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// Born HA (region HA P1a): only here, after the seed doors above have
 	// taken their records, so a seed or an import is never stamped.
 	rec.HA = s.shouldStampHA(rec)
+	// The fleet box (managed fleets 1b, rule 1): on a fleet the gate admits,
+	// the ready box holding the fewest records, stamped with the time it was
+	// assigned, before the claim, lifetime and plain writers below all write
+	// this rec. A static record, served by every box from the bucket, and a
+	// record the platform cannot move (rule 11) are left unlabelled. No box
+	// to choose leaves it unlabelled too; a rootfs create never gets here
+	// without one (rootfsChosenBoxRefusal).
+	//
+	// The box is marked labelled in the registry first (Task 6): from then
+	// on its detach needs the machine's termination confirmed (rule 5,
+	// detachHeld). A mark that fails leaves the
+	// record unlabelled, as on main.
+	if fleetActive != nil && fleetLabelsRecord(rec) && movable(rec) {
+		if box := fleetActive.chooseDestination(rec.Runtime == provision.RuntimeRootfsV1, ""); box != "" {
+			fleet, _ := registry.FleetPlacement(placed)
+			now := time.Now()
+			if err := reg.MarkFleetBoxLabelled(fleet, box, now.UnixNano()); err != nil {
+				log.Printf("console: api instances create %s/%s/%s: mark %s/%s labelled: %v; created unlabelled", acct.Sqid, app, host, fleet, box, err)
+			} else {
+				rec.FleetBox, rec.FleetBoxAt = box, now.UTC().Format(time.RFC3339Nano)
+			}
+		} else {
+			log.Printf("console: api instances create %s/%s/%s: fleet %s has no box to label it to; created unlabelled", acct.Sqid, app, host, placed)
+		}
+	}
 	// A fresh budget for the write and its rollback: validation and the
 	// rail's listings may have spent most of the original one.
 	cancel()

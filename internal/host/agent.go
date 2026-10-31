@@ -575,6 +575,14 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// (design §6.8). The registry satisfies RouteLookup with its own
 		// Get, exactly as DueStore above.
 		svc.Routes = reg
+		// The box's fleet state for a labelled wake's check under the lease
+		// (managed fleets 1b, fleetWakeFor): a fleet box checks the record,
+		// a box on a fleet with an invalid identity refuses every labelled
+		// wake, and only a box not on a fleet skips the check.
+		svc.Fleet = fleetWakeFor(os.Getenv, identity, identErr, fleetStore)
+		if svc.Fleet.Mode == activator.FleetWakeUnknown {
+			log.Printf("agent: ERROR this box is on fleet %q but its fleet identity is invalid: %v. every instance assigned to a fleet box is refused until it is fixed and the agent restarted", svc.Fleet.Fleet, svc.Fleet.Err)
+		}
 		// Plans 2: an account's plan can shorten its entries' idle window. With
 		// plans off (no marker, CARLOS_PLAN_LIMITS=off, or no record) the hook
 		// answers 0 and every window is the box's own.
@@ -3530,6 +3538,15 @@ func provisionTickConfig(getenv func(string) string) provision.ReconcileConfig {
 		// The armed config guard, asked before a mint (amadan #213). Nil
 		// when none is armed (every test that does not arm one).
 		ConfigGate: configGate(),
+	}
+	// This box's own label in its fleet (managed fleets 1b, rule 2), from
+	// the one identity every fleet loop resolves, and only when that
+	// identity's fleet is the one this box's region places it on. An
+	// identity that does not resolve, or names another fleet, leaves it
+	// empty: a fleet box that cannot say which box it is admits only
+	// unlabelled records, never another box's.
+	if identity, err := resolveFleetIdentity(getenv); err == nil && region == registry.PlacementTarget(identity.Fleet) {
+		cfg.FleetBox = identity.Label
 	}
 	// The root release public key, same source and same parser as adoptLoop's
 	// and domainsTickConfig's. It guards ONE decision in this pass: whether a

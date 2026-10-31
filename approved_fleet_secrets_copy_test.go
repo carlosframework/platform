@@ -57,10 +57,12 @@ var fleetSecretsCopyStatuses = []string{"pending", "approved", "struck"}
 // row is approved. Task 3 built the door, BYO page and fleet page rows; Task 4 the CLI rows;
 // Task 5 sealKeyFor's refusals and the config door's; Task 6a the store and
 // email doors' keyless-fleet refusals; Task 6b the relay's; Task 7 the move refusal; Task 9 the REASON cells; Task 10 the docs.
+// FSK-C12 and FSK-C62 are struck and no longer built (managed fleets 1b
+// Task 6: the drain verb and drain-first leak advice replaced them).
 var fleetSecretsCopyBuilt = []string{
 	"FSK-C01", "FSK-C02", "FSK-C03", "FSK-C04",
 	"FSK-C05", "FSK-C06", "FSK-C07", "FSK-C08",
-	"FSK-C09", "FSK-C10", "FSK-C11", "FSK-C12",
+	"FSK-C09", "FSK-C10", "FSK-C11",
 	"FSK-C13", "FSK-C14", "FSK-C15", "FSK-C16",
 	"FSK-C17", "FSK-C18", "FSK-C19", "FSK-C20",
 	"FSK-C21", "FSK-C22", "FSK-C23", "FSK-C24",
@@ -72,7 +74,7 @@ var fleetSecretsCopyBuilt = []string{
 	"FSK-C45", "FSK-C46", "FSK-C47", "FSK-C48", "FSK-C49", "FSK-C50",
 	"FSK-C51", "FSK-C52", "FSK-C53", "FSK-C54", "FSK-C55",
 	"FSK-C56", "FSK-C57", "FSK-C58", "FSK-C59", "FSK-C60",
-	"FSK-C61", "FSK-C62", "FSK-C63", "FSK-C64", "FSK-C65",
+	"FSK-C61", "FSK-C63", "FSK-C64", "FSK-C65",
 	"FSK-C66", "FSK-C67", "FSK-C68", "FSK-C69", "FSK-C70",
 	"FSK-C71", "FSK-C72",
 }

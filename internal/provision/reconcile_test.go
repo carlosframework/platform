@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -3800,5 +3801,137 @@ func TestRouteForBornHAIsAlwaysNested(t *testing.T) {
 	lt := RouteFor(legacy, "/data", "", false, nil)
 	if lt.DBPath != DefaultDBPath("/data", legacy.Host) || lt.Socket != DefaultSocket(legacy.Host) {
 		t.Fatalf("legacy row on a box not yet nested minted at db %q socket %q; want flat", lt.DBPath, lt.Socket)
+	}
+}
+
+// fleetRecord is a shop record placed on fleet pi, labelled for box ("" for
+// an unlabelled record, today's every record).
+func fleetRecord(sqid, host, box string) Record {
+	rec := shopRecord(sqid)
+	rec.Host, rec.Slug, rec.Region, rec.FleetBox = host, strings.SplitN(host, ".", 2)[0], "fleet/pi", box
+	if box != "" {
+		rec.FleetBoxAt = "2026-10-30T09:00:00.000000001Z"
+	}
+	return rec
+}
+
+// Managed fleets 1b, rule 2: a fleet box admits a labelled record only when
+// the label is its own. An unlabelled record is every box's, as on main; a
+// box whose own label is unknown admits only unlabelled records; and off a
+// fleet the label decides nothing (a platform box's scope is its region).
+func TestFleetBoxMintsOnlyItsOwnRecords(t *testing.T) {
+	s, sqid := shopSetup(t)
+	for _, rec := range []Record{
+		fleetRecord(sqid, "a.shop.example.com", ""),
+		fleetRecord(sqid, "b.shop.example.com", "pi-1"),
+		fleetRecord(sqid, "c.shop.example.com", "pi-2"),
+	} {
+		if err := CreateRecord(ctx, s, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A record in a platform region carrying a label (a bucket write no
+	// console door makes: SetRecordRegion clears it) is still its region's.
+	stale := shopRecord(sqid)
+	stale.Host, stale.Slug, stale.FleetBox = "d.shop.example.com", "d", "pi-2"
+	if err := CreateRecord(ctx, s, stale); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name, region, box string
+		want              []string
+	}{
+		{"box pi-1", "fleet/pi", "pi-1", []string{"a.shop.example.com", "b.shop.example.com"}},
+		{"box pi-2", "fleet/pi", "pi-2", []string{"a.shop.example.com", "c.shop.example.com"}},
+		{"a fleet box with no label", "fleet/pi", "", []string{"a.shop.example.com"}},
+		{"a platform box", "ie", "", []string{"d.shop.example.com"}},
+		{"a platform box given a label", "ie", "pi-1", []string{"d.shop.example.com"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			reg := regWith(t)
+			if err := Reconcile(ctx, s, reg, ReconcileConfig{Region: c.region, FleetBox: c.box, DataDir: "/data"}); err != nil {
+				t.Fatal(err)
+			}
+			rows, err := reg.List()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, rt := range rows {
+				got = append(got, rt.Host)
+			}
+			if !reflect.DeepEqual(got, c.want) {
+				t.Fatalf("minted %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+// Managed fleets 1b, rules 2 and 6: the box's own row carries its record's
+// assignment time and moved flag from the mint, is rewritten when either
+// changes, and is not written at all on a pass where neither did.
+func TestMintedRowCarriesTheAssignment(t *testing.T) {
+	s, sqid := shopSetup(t)
+	rec := fleetRecord(sqid, "a.shop.example.com", "pi-1")
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "registry.db")
+	reg, err := registry.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := ReconcileConfig{Region: "fleet/pi", FleetBox: "pi-1", DataDir: "/data"}
+	pass := func() *registry.Route {
+		t.Helper()
+		if err := Reconcile(ctx, s, reg, cfg); err != nil {
+			t.Fatal(err)
+		}
+		return mustGet(t, reg, rec.Host)
+	}
+	if rt := pass(); rt.Assigned != rec.FleetBoxAt || rt.Moved {
+		t.Fatalf("minted row assigned %q moved %v, want %q false", rt.Assigned, rt.Moved, rec.FleetBoxAt)
+	}
+
+	// A relabel away and back before this box's next pass: a newer
+	// assignment, moved.
+	got, err := GetRecord(ctx, s, sqid, rec.App, rec.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t1 := time.Date(2026, 10, 30, 10, 0, 0, 0, time.UTC)
+	if err := SetRecordFleetBox(ctx, s, sqid, rec.App, rec.Host, FleetBoxExpect{Region: "fleet/pi", Label: "pi-1", CreatedAt: got.CreatedAt}, "pi-2", t1); err != nil {
+		t.Fatal(err)
+	}
+	t2 := t1.Add(time.Minute)
+	if err := SetRecordFleetBox(ctx, s, sqid, rec.App, rec.Host, FleetBoxExpect{Region: "fleet/pi", Label: "pi-2", CreatedAt: got.CreatedAt}, "pi-1", t2); err != nil {
+		t.Fatal(err)
+	}
+	want := t2.Format(time.RFC3339Nano)
+	if rt := pass(); rt.Assigned != want || !rt.Moved {
+		t.Fatalf("converged row assigned %q moved %v, want %q true", rt.Assigned, rt.Moved, want)
+	}
+
+	// Nothing changed: no write reaches the row.
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, stmt := range []string{
+		`CREATE TABLE t3_writes (host TEXT)`,
+		`CREATE TRIGGER t3_u AFTER UPDATE ON routes BEGIN INSERT INTO t3_writes VALUES (new.host); END`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pass()
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM t3_writes`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("an unchanged pass wrote the row %d times", n)
 	}
 }

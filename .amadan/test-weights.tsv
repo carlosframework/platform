@@ -158,6 +158,8 @@ github.com/carlosframework/platform/internal/console	TestPlacementFleetButtonSay
 github.com/carlosframework/platform/internal/console	TestLivePlacesNamedAndFleetAppRegions	0.29
 github.com/carlosframework/platform/internal/console	TestMoveViewsCarryLabels	0.26
 github.com/carlosframework/platform/internal/host	TestClaimAckRefreshProductionClient	20.09
+github.com/carlosframework/platform/internal/host	TestTwoBoxFleetEndToEnd_Real	6.27
+github.com/carlosframework/platform/internal/host	TestTwoBoxFleetEndToEnd_RealLostBox	6.12
 github.com/carlosframework/platform/internal/host	TestStalledIndexGetKeepsReconcileWalking	5.03
 github.com/carlosframework/platform/internal/host	TestPlan14Fix5MainEquivalence	4.37
 github.com/carlosframework/platform/internal/host	TestPlan9D3ProbeReadinessRefusesOutsideTheContract	3.60

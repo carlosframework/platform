@@ -955,6 +955,32 @@ func TestProvisionTickConfig(t *testing.T) {
 // CARLOS_POOLS already use — a legal "no constraint" state, never a
 // "feature not configured" one — so it must read back as "" (today's
 // behaviour, byte for byte), and only an explicit "none" changes Config.
+// Managed fleets 1b, rule 2: the pass knows this box's own fleet label, by
+// the identity every other fleet loop resolves (resolveFleetIdentity), and
+// only on the fleet its region names. Off a fleet, or with an identity that
+// does not resolve or names another fleet, it carries none, and a fleet box
+// with none admits only unlabelled records.
+func TestProvisionTickConfigCarriesTheFleetBox(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name string
+		env  map[string]string
+		want string
+	}{
+		{"CARLOS_FLEET_BOX", map[string]string{"CARLOS_REGION": "fleet/pi", "CARLOS_FLEET": "pi", "CARLOS_FLEET_BOX": "pi-1"}, "pi-1"},
+		{"the tunnel name's label", map[string]string{"CARLOS_REGION": "fleet/pi", "CARLOS_FLEET": "pi", "CARLOS_TUNNEL_NAME": "pi/pi-2"}, "pi-2"},
+		{"a platform box", map[string]string{"CARLOS_REGION": "ie"}, ""},
+		{"a fleet region with no fleet identity", map[string]string{"CARLOS_REGION": "fleet/pi"}, ""},
+		{"an identity that does not resolve", map[string]string{"CARLOS_REGION": "fleet/pi", "CARLOS_FLEET": "pi", "CARLOS_TUNNEL_NAME": "pi-1"}, ""},
+		{"another fleet's identity", map[string]string{"CARLOS_REGION": "fleet/pi", "CARLOS_FLEET": "other", "CARLOS_FLEET_BOX": "pi-1"}, ""},
+	} {
+		env := c.env
+		if got := provisionTickConfig(func(k string) string { return env[k] }).FleetBox; got != c.want {
+			t.Errorf("%s: FleetBox = %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
 func TestProvisionTickConfigReadsInbound(t *testing.T) {
 	env := func(m map[string]string) func(string) string {
 		return func(k string) string { return m[k] }

@@ -532,6 +532,11 @@ type actEntry struct {
 	stopped     chan struct{} // stopping: closed when the stop completes
 	wakeCancel  context.CancelFunc
 	stopOutcome *stopObservation
+	// retired is set by RetireExcept on a waking entry whose host left the
+	// managed set (managed fleets 1b, branch review R1 P1-1): the wake must
+	// not go on past its next check (wakeGoesOn), whatever its lease says.
+	// Under a.mu.
+	retired bool
 
 	// stopWhy is why this entry is stopping (beginStopLocked), written under
 	// a.mu; finishStop hands it to a run it interrupts (run spec §5.3).
@@ -1254,6 +1259,13 @@ type Service struct {
 	// test that doesn't wire it, and any caller that doesn't set it) keeps
 	// today's behaviour: the wake runs on the route it was handed.
 	Routes RouteLookup
+	// Fleet is whether this box is on a fleet, and what a labelled wake is
+	// checked against under the lease (routeCurrentUnderLease; managed
+	// fleets 1b): not on a fleet (the zero value: no check, no read), on a
+	// fleet with a resolved identity (one record read, which must name the
+	// box at the route's Assigned), or on a fleet whose identity is invalid
+	// (every labelled wake refused). Set before Start, like Routes.
+	Fleet FleetWake
 
 	// Logs, when non-nil, receives member-visible platform events (wake
 	// outcomes, restart bounces) for `carlos logs` — set before Start, like
@@ -1977,7 +1989,7 @@ func (a *Service) wake(e *actEntry) {
 	// A wake that starts after Shutdown began is cancelled before its
 	// lease, whatever CARLOS_SWAP says (#292): with swaps off it used to run
 	// on, and take a lease the exiting agent never gave back.
-	if a.fences[e.host] != 0 || a.shuttingDown {
+	if a.fences[e.host] != 0 || a.shuttingDown || e.retired {
 		cancel()
 	}
 	// A route a lapse turned off is refused like a fence (plans 4d); a
@@ -2344,7 +2356,7 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 	w := &wokenInstance{stopOutcome: &stopObservation{}}
 	w.stopOutcome.notStarted()
 	w.steps.begin(a.now())
-	if ctx.Err() != nil || !a.wakeAllowed(host) {
+	if ctx.Err() != nil || !a.wakeGoesOn(e) {
 		return w, ErrFenced
 	}
 
@@ -2568,9 +2580,24 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 	}
 	w.steps.mark(a.now(), "lease")
 
-	if ctx.Err() != nil || !a.wakeAllowed(host) {
+	if ctx.Err() != nil || !a.wakeGoesOn(e) {
 		w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
 		return w, ErrFenced
+	}
+	// 1.1. The route under the lease (managed fleets 1b, branch review R1
+	// P1-1 and the controller's ruling after it). The row was read before
+	// the lease, and the wait for it can outlast a move: the record goes to
+	// another box, that box takes the lease, writes and releases it, and
+	// only then does this acquisition succeed. This box's registry can lag
+	// the move too. The start rule (startrule.go) judges the local copy by
+	// the row it is handed, so the row must be this box's and current:
+	// routeCurrentUnderLease re-reads it, and for a labelled row on a fleet
+	// box reads the instance record once. Otherwise the lease goes back and
+	// nothing starts; the next wake reads the current row.
+	if err := a.routeCurrentUnderLease(ctx, rt, e.worker); err != nil {
+		log.Printf("activator: %v; giving the lease back", err)
+		w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
+		return w, err
 	}
 	// 1.5. Flag off, the host cgroup is proven empty under the lease before
 	// anything is restored or started (Task 8 fix round 1, finding 4). The
@@ -2624,7 +2651,7 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 			a.mu.Unlock()
 		}
 	}
-	if ctx.Err() != nil || !a.wakeAllowed(host) {
+	if ctx.Err() != nil || !a.wakeGoesOn(e) {
 		w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
 		return w, ErrFenced
 	}
@@ -2655,7 +2682,7 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 		placed = true
 		log.Printf("activator: %s: first boot: placed an empty database before the start", host)
 		w.steps.mark(a.now(), "placeholder")
-		if ctx.Err() != nil || !a.wakeAllowed(host) {
+		if ctx.Err() != nil || !a.wakeGoesOn(e) {
 			w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
 			return w, ErrFenced
 		}
@@ -2776,7 +2803,7 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 		spawnVer string
 		token    string
 	)
-	if ctx.Err() != nil || !a.wakeAllowed(host) {
+	if ctx.Err() != nil || !a.wakeGoesOn(e) {
 		w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
 		return w, ErrFenced
 	}
@@ -5657,7 +5684,14 @@ func (a *Service) RetireExcept(keep map[string]bool) {
 			a.beginStopLocked(e, StopRetired)
 		case actWaking:
 			// A wake can't be stopped mid-flight; finish the retire once it
-			// resolves (below, off-lock).
+			// resolves (below, off-lock). It is fenced from here on
+			// (managed fleets 1b, branch review R1 P1-1): a wake still
+			// waiting for its lease, or anywhere before its spawn, gives
+			// the lease back and starts nothing (wakeGoesOn, at doWake's
+			// checks up to the spawn), so a retired host's pending wake
+			// never boots the copy it kept. One past its spawn finishes and
+			// is stopped below, as before.
+			e.retired = true
 			waking = append(waking, e)
 		case actStopping:
 			// Already on its way out.

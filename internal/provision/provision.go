@@ -56,6 +56,16 @@ type Record struct {
 	CreatedAt   time.Time             `json:"created_at"`
 	CreatedBy   string                `json:"created_by,omitempty"`
 
+	// FleetBox is the label of the fleet box this instance is assigned to,
+	// FleetBoxAt when it was assigned (RFC 3339 nanoseconds, UTC), and
+	// FleetBoxMoved whether a relabel ever took it from one box to another.
+	// Written only through SetRecordFleetBox (fleetbox.go) and cleared, the
+	// first two, by a region change in SetRecordRegion. Additive and
+	// omitempty: every record written before them reads as unassigned.
+	FleetBox      string `json:"fleet_box,omitempty"`
+	FleetBoxAt    string `json:"fleet_box_at,omitempty"`
+	FleetBoxMoved bool   `json:"fleet_box_moved,omitempty"`
+
 	// HA marks a host born high-availability (region HA P1a): the console's
 	// create door stamps it when the record's region is one of
 	// CONSOLE_HA_REGIONS. Every box honours it, whatever its own
@@ -1032,6 +1042,9 @@ func SetRecordRegion(ctx context.Context, s release.Store, acct, app, host, regi
 			if rec.HA {
 				return &HAMoveError{Region: rec.Region}
 			}
+			// A box is a place inside a region: another region, no box.
+			// FleetBoxMoved stays as it is.
+			rec.FleetBox, rec.FleetBoxAt = "", ""
 		}
 		rec.Region = region
 		return nil

@@ -52,6 +52,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/regionlabel"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -278,6 +279,30 @@ func (s *Server) handleAPISidecarCreate(w http.ResponseWriter, r *http.Request) 
 	// The allow-list then reads the normalized code, as the instance door's
 	// does.
 	region := s.homeRegionIn(strings.TrimSpace(req.Region))
+	// Sidecars stay on one-box fleets for now (managed fleets 1b, rule 10):
+	// a fleet with sidecars is never labelled, so a sidecar is refused on a
+	// fleet with two or more active boxes. The fleet's lock is held through
+	// the write, taken before the plan lock as the instance door takes it,
+	// so a sidecar and a labelled create never both pass on the same counts.
+	if fleet, ok := registry.FleetPlacement(placed); ok {
+		defer s.lockFleet(fleet)()
+		boxes, err := reg.ListFleetBoxes(fleet)
+		if err != nil {
+			log.Printf("console: api sidecars create %s/%s: list fleet %s's boxes: %v", acct.Sqid, app, fleet, err)
+			jsonError(w, http.StatusBadGateway, "could not check this app's placement")
+			return
+		}
+		active := 0
+		for _, b := range boxes {
+			if b.Status == "active" {
+				active++
+			}
+		}
+		if active >= 2 {
+			jsonError(w, http.StatusConflict, msgSidecarNeedsSingleBoxFleet(fleet))
+			return
+		}
+	}
 	if placed != "" {
 		region = placed
 	} else if !provision.ValidRegion(region) || !instanceRegionAllowed(m.Regions, region) {

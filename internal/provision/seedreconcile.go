@@ -173,9 +173,13 @@ func seedAction(rec Record, row *registry.Route, cfg ReconcileConfig, nested fun
 //
 // Only --from seeds: an import's row is the instance the import replaces,
 // which its rollback restores (Plan 7) and never removes.
+//
+// The record must be this box's too (ownsRecord, managed fleets 1b): the
+// scan admits no other, and a seed another fleet box owns is that box's to
+// abort; this box's row of it goes through the removal phase, as record gone.
 func retireAbortedSeedRow(ctx context.Context, reg *registry.Registry, cfg ReconcileConfig, rec Record, rt registry.Route) {
 	if rt.Kind == SidecarKind || rt.IsForward() || !rt.Provisioned || !cfg.inScope(rt.Region, rt.Pool, everywhereRoute(rt)) ||
-		rt.Account != rec.Account || rt.App != rec.App {
+		!cfg.ownsRecord(rec) || rt.Account != rec.Account || rt.App != rec.App {
 		log.Printf("provision: %s: aborted seed %s has a row this pass may not remove; leaving the seed aborted", rec.Host, rec.Seed.ID)
 		return
 	}

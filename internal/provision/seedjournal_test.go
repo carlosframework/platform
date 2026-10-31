@@ -853,3 +853,47 @@ func TestJournalPassMovesForwardWithClaimControlOff(t *testing.T) {
 		t.Fatalf("gate = %q, want it cleared", got.ImportGate)
 	}
 }
+
+// Managed fleets 1b: a committed import's record relabelled to another
+// fleet box leaves the old box the normal way. The journal commits it on
+// the first pass (read by its key, as for an out-of-scope record), and the
+// next pass, with no journal row left, removes the row as record gone.
+func TestCommittedImportRelabelRemovesTheOldBoxRow(t *testing.T) {
+	s, sqid := shopSetup(t)
+	rec := newImport(sqid)
+	rec.Seed.State = seeds.StateCommitted
+	rec.Region, rec.FleetBox, rec.FleetBoxAt = "fleet/pi", "pi-1", "2026-10-30T09:00:00Z"
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t, addrRow(rec, sqid))
+	original := mustGet(t, reg, rec.Host)
+	if err := reg.SwapForImport(registry.ImportJournal{Host: rec.Host, SeedID: rec.Seed.ID, Original: *original,
+		RecordKey: RecordKey(rec.Account, rec.App, rec.Host), At: 1}, importRow(rec, "/data", nil)); err != nil {
+		t.Fatal(err)
+	}
+	cfg := importCfg(t, nil)
+	cfg.Region, cfg.FleetBox = "fleet/pi", "pi-1"
+	got, err := GetRecord(ctx, s, rec.Account, rec.App, rec.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SetRecordFleetBox(ctx, s, rec.Account, rec.App, rec.Host, FleetBoxExpect{Region: "fleet/pi", Label: "pi-1", CreatedAt: got.CreatedAt}, "pi-2", time.Now()); err != nil {
+		t.Fatalf("relabel of a committed import: %v", err)
+	}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if j, _ := reg.ImportJournal(rec.Host); j != nil {
+		t.Fatalf("journal = %+v, want it dropped by the commit", j)
+	}
+	if rt := mustGet(t, reg, rec.Host); rt.ImportGate != "" {
+		t.Fatalf("gate = %q, want it cleared", rt.ImportGate)
+	}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if rt, _ := reg.Get(rec.Host); rt != nil {
+		t.Fatalf("the old box kept the relabelled import's row: %+v", rt)
+	}
+}

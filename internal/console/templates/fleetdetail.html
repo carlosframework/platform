@@ -53,6 +53,7 @@
       <form method="post" action="{{$.Base}}/fleets/{{$.FleetDetail.Name}}/detach">
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
         <input type="hidden" name="label" value="{{.Label}}">
+        <label class="small"><input type="checkbox" name="terminated" value="true"> Machine terminated</label>
         <button type="submit" class="linkish danger">Detach</button>
       </form>
       <form method="post" action="{{$.Base}}/fleets/{{$.FleetDetail.Name}}/tags">

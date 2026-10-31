@@ -249,7 +249,7 @@ func TestFleetsLsShowsSecretsKey(t *testing.T) {
 	}
 
 	out := ls()
-	if h := strings.Fields(out[strings.Index(out, "FLEET"):strings.Index(out, "\n"+row(out, "home")[0])]); strings.Join(h, " ") != "FLEET BUCKET SECRETS KEY STALE BOX STATUS TAGS" {
+	if h := strings.Fields(out[strings.Index(out, "FLEET"):strings.Index(out, "\n"+row(out, "home")[0])]); strings.Join(h, " ") != "FLEET BUCKET SECRETS KEY STALE LABELS PAUSED BOX STATUS TAGS" {
 		t.Fatalf("header = %q", h)
 	}
 	// No key: both columns read "-".

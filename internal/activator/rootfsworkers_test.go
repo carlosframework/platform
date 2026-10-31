@@ -808,6 +808,25 @@ func TestRootfsWorkersStopFirstAndProven(t *testing.T) {
 	}
 }
 
+// Managed fleets 1b, rule 9: a row the provision pass removed (its record
+// now names another fleet box) is retired by the edge reload's
+// RetireExcept. A rootfs instance's workers stop with it, proven gone before
+// web stops and the lease is released, as on any other stop.
+func TestRetiredRowStopsItsWorkers(t *testing.T) {
+	r := newWorkerRig(t, workerHost(), "jobs")
+	r.wake(t)
+	r.a.RetireExcept(map[string]bool{})
+	waitFor(t, "the retirement's stop", func() bool { return !r.a.hasEntry(r.host) })
+	ev := r.b.events()
+	gone, web, closed := index(ev, "gone jobs", 0), index(ev, "stop:instance", 0), index(ev, "close", 0)
+	if gone < 0 || web < gone || closed < web {
+		t.Fatalf("order %v: want the worker proven gone, then web stopped, then the lease released", ev)
+	}
+	if r.b.releaseCount() == 0 {
+		t.Fatal("the retired instance's lease was not released")
+	}
+}
+
 // [pf 2.4] The Service half: a worker stop root answers unproven, or a
 // 502, leaves a stray that keeps the stop; the next proof forgets it.
 func TestRootfsWorkerStopAnswersInTheService(t *testing.T) {

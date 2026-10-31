@@ -42,6 +42,14 @@ type ReconcileConfig struct {
 	// a box that hasn't been told its place serves only region-less
 	// records, never someone else's residency promise.
 	Region string
+	// FleetBox is this box's own label in its fleet (managed fleets 1b,
+	// rule 2): the label resolveFleetIdentity names, set only on a box whose
+	// Region is that fleet's placement. On a fleet, a record labelled for
+	// another box is not this pass's (ownsRecord): it is not minted, and a
+	// row of it is removed. "" on a fleet box is a box that does not know
+	// its label: it admits only unlabelled records. Off a fleet it decides
+	// nothing.
+	FleetBox string
 	// Pools are the pools this box serves. Empty means the shared "" pool
 	// only — NOT "every pool" (poolServed below).
 	Pools []string
@@ -510,6 +518,23 @@ func (cfg ReconcileConfig) inScope(region, pool string, everywhere bool) bool {
 	return !recordOnFleet && !boxOnFleet
 }
 
+// ownsRecord answers managed fleets 1b's rule 2 for a record inScope has
+// admitted: on a fleet box, a record labelled for a box is this box's only
+// when the label is cfg.FleetBox. An unlabelled record is every box's, as
+// on main, so a fleet the console never labels behaves exactly as before.
+// Off a fleet (the box's Region is no fleet placement) the label decides
+// nothing: a platform box's scope is its region and pool alone.
+//
+// The record scan and the removal phase both ask it after inScope, so a
+// record this box no longer owns is never minted here and its row is
+// removed, not kept on region alone (rule 9).
+func (cfg ReconcileConfig) ownsRecord(rec Record) bool {
+	if _, onFleet := registry.FleetPlacement(cfg.Region); !onFleet {
+		return true
+	}
+	return rec.FleetBox == "" || rec.FleetBox == cfg.FleetBox
+}
+
 // RouteFor is the one answer to "what route does this record describe". The
 // mint path builds from it and the adoption match test (design §4.2)
 // compares against it — one function, so a shape the reconciler would mint
@@ -559,6 +584,10 @@ func RouteFor(rec Record, dataDir, seed string, nested bool, policy *UpdatePolic
 		Runtime:     rec.Runtime,
 		// Born HA (region HA P1a): sticky on the row (registry.Route.HA).
 		HA: rec.HA,
+		// The fleet assignment (managed fleets 1b, rule 6), converged by
+		// convergeOwned when either changes.
+		Assigned: rec.FleetBoxAt,
+		Moved:    rec.FleetBoxMoved,
 	}
 	if rec.DerivesPaths() {
 		rt.Socket = DefaultSocket(rec.Host)
@@ -963,6 +992,21 @@ func convergeOwned(reg *registry.Registry, existing registry.Route, rec Record, 
 			log.Printf("provision: marked %s high availability", rec.Host)
 		}
 	}
+	// The fleet assignment (managed fleets 1b, rule 6) converges both ways,
+	// both columns in one UPDATE, and only when either differs: the start
+	// rule reads them, and an unchanged pass writes nothing.
+	if existing.Assigned != rec.FleetBoxAt || existing.Moved != rec.FleetBoxMoved {
+		if dryRun {
+			log.Printf("provision: dry-run: would converge %s fleet assignment %q moved %v -> %q moved %v",
+				rec.Host, existing.Assigned, existing.Moved, rec.FleetBoxAt, rec.FleetBoxMoved)
+		} else if err := reg.SetFleetAssignment(rec.Host, rec.FleetBoxAt, rec.FleetBoxMoved); err != nil {
+			log.Printf("provision: converge fleet assignment on %s: %v", rec.Host, err)
+			errs = append(errs, fmt.Errorf("converge fleet assignment on %s: %w", rec.Host, err))
+		} else {
+			log.Printf("provision: converged %s fleet assignment %q moved %v -> %q moved %v",
+				rec.Host, existing.Assigned, existing.Moved, rec.FleetBoxAt, rec.FleetBoxMoved)
+		}
+	}
 	// Update settings (settings spec §4): the record over the app policy,
 	// both directions, including back to "". Left alone when the policy
 	// could not be read this pass.
@@ -1264,6 +1308,15 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 						}
 					}
 					continue // another agent's jurisdiction, not this pass's business
+				}
+				// On a fleet box, a record labelled for another box is that
+				// box's alone (managed fleets 1b, rule 2): skipped exactly as an
+				// out-of-scope record is, so it is never minted, staged or
+				// started here, and the removal phase removes this box's row of
+				// it as record gone. Not kept for the forward phase: the
+				// record's region is this box's own.
+				if !cfg.ownsRecord(rec) {
+					continue
 				}
 				// Two accounts writing the same host is a collision this pass
 				// cannot arbitrate silently: whichever record this listing reaches
@@ -2260,7 +2313,10 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 						pr.fail(rt.Account, rt.App)
 						continue
 					case obs.Present && obs.Verdict == LifetimeValid && !obs.Rec.Retired:
-						if cfg.inScope(obs.Rec.Region, obs.Rec.Pool, everywhereClass(*obs.Rec)) {
+						// A record labelled for another fleet box is out of
+						// this box's scope (managed fleets 1b, rule 9): its
+						// region alone does not keep the row.
+						if cfg.inScope(obs.Rec.Region, obs.Rec.Pool, everywhereClass(*obs.Rec)) && cfg.ownsRecord(*obs.Rec) {
 							// A valid record in this pass's scope defeats the
 							// record-gone reason only: the row still meets the
 							// app-trash rule and every exemption below. A row
@@ -2274,7 +2330,8 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 							why = "app in the trash"
 						}
 						// Out of scope (another region after a flip, another
-						// pool): today's rules exactly, the keep view included.
+						// pool, another fleet box's label): today's rules
+						// exactly, the keep view included.
 					default:
 						gone = true
 						if stale[rt.Host] || obs.Present {
