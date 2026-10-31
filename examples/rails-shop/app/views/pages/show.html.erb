@@ -1,6 +1,6 @@
 <h1>shop</h1>
 
-<p>Jobs done: <%= @done %> of <%= @total %></p>
+<p>Jobs done: <span id="done"><%= @done %></span> of <span id="total"><%= @total %></span></p>
 <p>Heartbeats in the last hour: <%= @heartbeats %></p>
 <p>This page was cached at <%= @cached_at %>.</p>
 <p>Tables in its database: <%= @tables.join(", ") %>. Cable messages: <%= @cable_messages %>.</p>
@@ -17,3 +17,52 @@
     <li><%= link_to upload.file.filename, upload_path(upload) %></li>
   <% end %>
 </ul>
+
+<script>
+  (function () {
+    // Reconnect after a close or an error: wait 1 s, doubling to at most
+    // 30 s, and start again at 1 s once the server says welcome.
+    var delay = 1000;
+
+    function connect() {
+      var socket = new WebSocket((location.protocol == "https:" ? "wss://" : "ws://") + location.host + "/cable", "actioncable-v1-json");
+      var retrying = false;
+
+      function retry() {
+        if (retrying) return;
+        retrying = true;
+        setTimeout(connect, delay);
+        delay = Math.min(delay * 2, 30000);
+      }
+
+      socket.onclose = retry;
+      socket.onerror = function () {
+        retry();
+        socket.close();
+      };
+      socket.onmessage = function (event) {
+        var data = JSON.parse(event.data);
+        if (data.type == "welcome") {
+          delay = 1000;
+          socket.send(JSON.stringify({ command: "subscribe", identifier: JSON.stringify({ channel: "PingsChannel" }) }));
+          return;
+        }
+        var message = data.message;
+        if (message && typeof message == "object" && "done" in message && "total" in message) {
+          document.getElementById("done").textContent = message.done;
+          document.getElementById("total").textContent = message.total;
+        }
+      };
+    }
+
+    connect();
+
+    document.querySelectorAll("form").forEach(function (form) {
+      if (!/\/pings$/.test(form.action)) return;
+      form.addEventListener("submit", function (event) {
+        event.preventDefault();
+        fetch(form.action, { method: "POST", body: new FormData(form), credentials: "same-origin", redirect: "manual" });
+      });
+    });
+  })();
+</script>

@@ -20,6 +20,7 @@ import (
 	"github.com/carlosframework/platform/internal/cliflag"
 
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/tls"
@@ -64,6 +65,7 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/reqrec"
+	"github.com/carlosframework/platform/internal/tunnelclient"
 )
 
 // Default cache sizing for EnableCache: 4096 entries is comfortably above a
@@ -359,6 +361,42 @@ type Edge struct {
 	planLimiter  *ratelimit.Limiter
 	upgradesMu   sync.Mutex
 	upgrades     map[string]map[*int]context.CancelFunc
+	// open is the hub's registry of upgraded streams over its tunnels
+	// (upgrades.go, #471): reservations by host and counts per channel
+	// connection. Its lock is never held with upgradesMu.
+	open openUpgrades
+	// reloadMu makes Reloads run one at a time (#471 spec §4.6.1): Reload
+	// takes it first and holds it to return, through its registry reads,
+	// the build, SetDynamicAuth, the swap and the sweep of open upgrades.
+	// So maps are published in the order their registry reads were made.
+	// It is the outermost lock: request serving and upgrade admission never
+	// take it, and nothing holding openUpgrades.mu or TunnelHub.mu waits
+	// for it.
+	reloadMu sync.Mutex
+	// hooks, reloadSeq and watchTick are test seams, nil and unused in
+	// production: Reload's and Watch's hooks at fixed points (reloadHooks),
+	// the counter that numbers each Reload for them, and a tick channel
+	// that stands in for Watch's 2 s ticker.
+	hooks     *reloadHooks
+	reloadSeq atomic.Uint64
+	watchTick <-chan time.Time
+}
+
+// reloadHooks are Reload's and Watch's test hooks (#471 spec §8.2 case
+// 18). Edge.hooks is nil in production, so none runs. Each Reload numbers
+// itself and passes its id. enter runs before Reload takes reloadMu;
+// afterRead after its last registry read, and an error from it is returned
+// as the Reload's, before anything is applied; beforePublish just before
+// the swap, and an error from it is returned before the swap; afterPublish
+// after the swap and afterSweep after the sweep. Errors from enter,
+// afterPublish and afterSweep are ignored: nothing may come between a
+// swap and its sweep. Watch calls beforeRecord and afterRecord around
+// recording a fingerprint as handled.
+//
+// The type shares its name with Edge's OnReload field; they are unrelated.
+type reloadHooks struct {
+	enter, afterRead, beforePublish, afterPublish, afterSweep func(id uint64) error
+	beforeRecord, afterRecord                                 func(fp string)
 }
 
 // RunOption configures the Edge that Run/RunWithActivator* builds, before it
@@ -469,6 +507,12 @@ type upstream struct {
 	// key the gate logs under.
 	regional    regionalMode
 	regionalKey string
+	// tenancy is what this host is served under when it goes through a
+	// tunnel (upgrades.go): set by Reload for ArmForward, ArmFleet and
+	// ArmTunnel, zero for every other arm, copied by the alias folds with
+	// the rest of the entry. An open upgrade stays only while the current
+	// map still serves its host with the tenancy it was admitted under.
+	tenancy tenancy
 }
 
 // New builds an Edge over reg and performs the startup reload. act may be nil
@@ -540,8 +584,14 @@ func (e *Edge) EnableCache(cache *Cache) {
 // itself (registration) and routes with Tunnel set proxy over their named
 // channel. Call before Reload, same contract as EnableStatic — without a
 // Reload afterwards, tunnel routes stay skipped from the last table build.
+// It also gives the hub this edge (hub.edge), whose registry of open
+// upgrades the hub's transport reserves in (#471 spec §4.6.2): a hub never
+// passed to EnableTunnels refuses every upgrade.
 func (e *Edge) EnableTunnels(hub *TunnelHub) {
 	e.tunnels = hub
+	if hub != nil {
+		hub.edge = e
+	}
 	e.armStoreDoor()
 }
 
@@ -726,7 +776,23 @@ func (e *Edge) statusHandlerFor(rt registry.Route) http.Handler {
 
 // Reload rebuilds the host→backend map from the registry and swaps it in
 // atomically. Safe to call while serving.
+//
+// Reloads run one at a time, under e.reloadMu (#471 spec §4.6.1), so each
+// reads the registry after the previous one published and maps are
+// published in the order they were read. Every caller (New, EnableStatic,
+// enableTunnelsFromEnv, Watch, SIGHUP, the agent's layout pass) takes the
+// lock by calling Reload. Right after the swap, sweepUpgrades closes every
+// open upgrade the new map no longer serves for its tenancy.
 func (e *Edge) Reload() error {
+	var id uint64
+	if h := e.hooks; h != nil {
+		id = e.reloadSeq.Add(1)
+		if h.enter != nil {
+			_ = h.enter(id)
+		}
+	}
+	e.reloadMu.Lock()
+	defer e.reloadMu.Unlock()
 	routes, err := e.reg.List()
 	if err != nil {
 		return err
@@ -826,6 +892,9 @@ func (e *Edge) Reload() error {
 		// genManaged: an activator-managed instance reached through its
 		// current generation (appSocketProxy), generations on only.
 		genManaged := false
+		// ten: the tenancy of a host served through a tunnel (upgrades.go),
+		// from the same value that picks the arm's destination below.
+		var ten tenancy
 		// served is the fleet arm's answer for this row (FleetArmVerdict's
 		// Arm): both fleet cases below take their fleet from it, and nothing
 		// else reaches a fleet's tunnel. The arm itself is DispatchArm, the
@@ -851,6 +920,7 @@ func (e *Edge) Reload() error {
 			p.ModifyResponse = e.responseModifier(t)
 			proxy = p
 			viaTunnel = true
+			ten = tenancy{Arm: ArmForward, Account: served.Account, App: served.App, Fleet: served.Fleet}
 		// Both reverse proxies get the Carlos-Purge response hook
 		// (purge_header.go): the app declares its own cache invalidations on
 		// the response it is already returning, and the edge applies them and
@@ -893,6 +963,7 @@ func (e *Edge) Reload() error {
 			p.ModifyResponse = e.responseModifier(t)
 			proxy = p
 			viaTunnel = true
+			ten = tenancy{Arm: ArmTunnel, Account: t.Account, App: t.App, Tunnel: t.Tunnel}
 		// Fleet placement (Region == "fleet/<name>", registry.FleetPlacement) is
 		// a customer-fleet route: its bytes leave the box over the SAME reverse
 		// channel a `-tunnel` binding uses, just resolved dynamically per
@@ -921,6 +992,7 @@ func (e *Edge) Reload() error {
 			p.ModifyResponse = e.responseModifier(t)
 			proxy = p
 			viaTunnel = true
+			ten = tenancy{Arm: ArmFleet, Account: served.Account, App: served.App, Fleet: served.Fleet}
 		case ArmSocket:
 			// An activator-managed instance's process binds a generation
 			// socket, not t.Socket, once generations are on (spec §7.1):
@@ -1100,7 +1172,7 @@ func (e *Edge) Reload() error {
 				t.Host, t.Socket))
 		}
 		m[t.Host] = upstream{proxy: proxy, route: t, hibernating: hib, viaTunnel: viaTunnel, genManaged: genManaged,
-			rate: e.parseRateSettings(t)}
+			rate: e.parseRateSettings(t), tenancy: ten}
 	}
 	// Path routes, folded BEFORE aliases so an alias of a prefix-routed
 	// hostname inherits its map along with everything else it copies — an
@@ -1200,6 +1272,12 @@ func (e *Edge) Reload() error {
 	if err != nil {
 		return err
 	}
+	// The last registry read: nothing has been applied yet.
+	if h := e.hooks; h != nil && h.afterRead != nil {
+		if err := h.afterRead(id); err != nil {
+			return err
+		}
+	}
 	e.foldRegional(m, routes, regionalRows)
 	// Refusals hold through every fold above: last, so nothing re-adds them.
 	refusedHosts(m, verdict.Refused)
@@ -1228,7 +1306,22 @@ func (e *Edge) Reload() error {
 	// host being deleted is a moment early, a 503 for a host being added is
 	// simply wrong.
 	e.probers.Sync(probeSpecs)
+	if h := e.hooks; h != nil && h.beforePublish != nil {
+		if err := h.beforePublish(id); err != nil {
+			return err
+		}
+	}
+	// The one publication of the map (guarded by TestReloadIsTheOnlyPublisher),
+	// then at once the sweep: every open upgrade is judged against the map
+	// just published, under reloadMu, so no older map can replace it first.
 	e.upstreams.Store(&m)
+	if h := e.hooks; h != nil && h.afterPublish != nil {
+		_ = h.afterPublish(id)
+	}
+	e.sweepUpgrades()
+	if h := e.hooks; h != nil && h.afterSweep != nil {
+		_ = h.afterSweep(id)
+	}
 	// Reconcile the activator with the new route set: a host un-flagged (or
 	// removed) since the last reload may still have a live child holding its
 	// socket and lease — retire it so a systemd unit can take over cleanly.
@@ -1788,6 +1881,10 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !hopped {
 		r.Header.Del(assetFillHeader)
 	}
+	// The tunnel's upgrade marker (tunnelclient.UpgradeHeader, #471 §4.4)
+	// is this hub's to send, and only on a stream its upgrade branch
+	// admitted: never a client's, on any arm.
+	r.Header.Del(tunnelclient.UpgradeHeader)
 	// GeoIP steps 3-4 (geoip spec §8.1, §8.2): decide once, keep it on the
 	// context for setGeo and analytics, and expose the app-visible headers on
 	// r.Header so the cache's Vary matching sees exactly what the app will
@@ -1923,10 +2020,52 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// upstream is not re-resolved by `next` (a forward host has no path map
 	// here anyway), and the ungated-route 404 below does not fire: the POST
 	// reaches the fleet edge with its body and Content-Length intact.
+	//
+	// An UNGATED static -tunnel row is different (#471 spec §4.5): its gate,
+	// if it has one, is its box's, so a login for that row goes down the
+	// tunnel. But such a row keeps its prefix map here, and a prefix may
+	// select another app, whose gate rendered the form. So the login is
+	// resolved by `next` first, like any other, and passed down the tunnel
+	// only when `next` selects the -tunnel row itself (loginPassesThrough):
+	// a login reaches the route whose gate rendered its form. Its bounded
+	// body is kept for that, and handed on intact.
 	loginPost := r.Method == http.MethodPost && r.URL.Path == gate.LoginPath &&
 		!up.route.IsForward()
 	if loginPost {
-		r.Body = http.MaxBytesReader(w, r.Body, gate.MaxFormBody)
+		front := up
+		var kept []byte
+		if front.tenancy.Arm == ArmTunnel && front.route.Gate == "" {
+			// The read is bounded in time as well as size
+			// (loginBodyTimeout), and the deadline is cleared once the body
+			// is in, so a login passed on is not cut off while the box
+			// answers. A writer that cannot set deadlines (ErrNotSupported)
+			// reads as before: every listener this edge serves on is a
+			// net/http server, whose HTTP/1 and HTTP/2 writers both support
+			// it, and the wrappers in front of ServeHTTP (the ACME fallback,
+			// the door) hand that writer on; what is left is a writer with
+			// neither SetReadDeadline nor Unwrap, such as a test's
+			// httptest.ResponseRecorder.
+			//
+			// On a failed read the deadline is left in the past: net/http
+			// tries to drain an unread body before it writes the answer,
+			// and that drain must fail at once rather than wait on the
+			// client again. The connection is closed after the answer.
+			rc := http.NewResponseController(w)
+			bounded := rc.SetReadDeadline(time.Now().Add(loginBodyReadTimeout)) == nil
+			b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, gate.MaxFormBody))
+			if err != nil {
+				w.Header().Set("Connection", "close")
+				http.Error(w, http.StatusText(http.StatusRequestEntityTooLarge), http.StatusRequestEntityTooLarge)
+				return
+			}
+			if bounded {
+				rc.SetReadDeadline(time.Time{})
+			}
+			kept = b
+			r.Body = io.NopCloser(bytes.NewReader(b))
+		} else {
+			r.Body = http.MaxBytesReader(w, r.Body, gate.MaxFormBody)
+		}
 		if err := r.ParseForm(); err != nil {
 			http.Error(w, http.StatusText(http.StatusRequestEntityTooLarge), http.StatusRequestEntityTooLarge)
 			return
@@ -1953,6 +2092,12 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if target, hit := e.lookupUpstreamPath(host, lookupPath); hit {
 			up = target
+		}
+		if kept != nil && loginPassesThrough(front, up) {
+			loginPost = false
+			r.Body = io.NopCloser(bytes.NewReader(kept))
+			r.ContentLength = int64(len(kept))
+			r.Form, r.PostForm = nil, nil
 		}
 	}
 
@@ -2132,6 +2277,13 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if release != nil {
 			defer release()
 			w = &slotWriter{ResponseWriter: w, release: release}
+		}
+		// The admission (#471 spec §4.4): a tunnel arm's upgrade carries
+		// what this branch admitted it under, and the hub's transport sends
+		// an upgrade down a channel only with it, re-checked against the map
+		// when it reserves. Every other arm gets nothing.
+		if up.tenancy.Arm != ArmNone {
+			r = r.WithContext(withUpgradeAdmission(r.Context(), upgradeAdmission{Host: host, Path: r.URL.Path, Tenancy: up.tenancy}))
 		}
 		if up.hibernating {
 			if e.act.ServeHTTP(w, r, up.route, up.proxy) {
@@ -2825,13 +2977,17 @@ func (e *Edge) Watch(stop <-chan struct{}) {
 	var last string
 	errs := 0
 	reloadErrs := 0
-	tick := time.NewTicker(2 * time.Second)
-	defer tick.Stop()
+	tickC := e.watchTick // a test's ticks; nil in production
+	if tickC == nil {
+		tick := time.NewTicker(2 * time.Second)
+		defer tick.Stop()
+		tickC = tick.C
+	}
 	for {
 		select {
 		case <-stop:
 			return
-		case <-tick.C:
+		case <-tickC:
 		}
 		fp, err := e.reg.Fingerprint()
 		if err != nil {
@@ -2867,7 +3023,16 @@ func (e *Edge) Watch(stop <-chan struct{}) {
 			continue
 		}
 		reloadErrs = 0
+		// Reload returned nil, so it has swapped and swept (it holds
+		// reloadMu to return), and fp was read before it took the lock: the
+		// state fp names is never newer than the map it published.
+		if h := e.hooks; h != nil && h.beforeRecord != nil {
+			h.beforeRecord(fp)
+		}
 		last = fp
+		if h := e.hooks; h != nil && h.afterRecord != nil {
+			h.afterRecord(fp)
+		}
 		log.Printf("edge: registry changed — reloaded (%d route(s))", len(e.current()))
 	}
 }
@@ -3190,10 +3355,82 @@ func tunnelProxy(name string, hub *TunnelHub) *httputil.ReverseProxy {
 			pr.Out.URL.Host = pr.In.Host // h2 :authority = the real hostname
 			pr.Out.Host = pr.In.Host
 			scrubInboundPurgeHeader(pr)
+			scrubTunnelMarkers(pr)
 		},
-		Transport:    hub.transportFor(name),
-		ErrorHandler: defaultProxyError(tunnelCause),
+		Transport: hub.transportFor(name),
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			if tunnelUpgradeError(w, r, err, hub) {
+				return
+			}
+			defaultProxyError(tunnelCause)(w, r, err)
+		},
 	}
+}
+
+// loginBodyTimeout bounds how long the hub waits for the body of a login
+// POST it keeps to pass down a -tunnel row (#471, Task 6 fix round 3). The
+// read comes before any rate admission and the production listeners set
+// only ReadHeaderTimeout, so without it a client that sends the headers and
+// holds the body back would hold a handler for as long as it liked. The
+// gate has no body timeout of its own to reuse. loginBodyReadTimeout is
+// the value in force; a test shortens it.
+const loginBodyTimeout = 10 * time.Second
+
+var loginBodyReadTimeout = loginBodyTimeout
+
+// loginPassesThrough reports whether a login POST that arrived on front, an
+// ungated static -tunnel row, and whose `next` selected target, goes down
+// front's tunnel to the box that holds the gate (#471 spec §4.5): only when
+// target is front itself, the same row under the same tenancy, still
+// ungated here. A prefix target (another app, gated or not) is never
+// passed: its gate at the hub judges it, or it answers 404. The arm is
+// the tenancy Reload gave the entry, the one shared decision.
+func loginPassesThrough(front, target upstream) bool {
+	return front.tenancy.Arm == ArmTunnel && front.route.Gate == "" &&
+		target.route.Host == front.route.Host && target.tenancy == front.tenancy && target.route.Gate == ""
+}
+
+// tunnelUpgradeError answers the tunnel transport's upgrade refusals for
+// tunnelProxy and fleetProxy (#471 spec §4.8, §4.9), and reports whether
+// err was one:
+//
+//   - the channel at its cap: 503, Retry-After 5, cause tunnel_busy, the
+//     TWS-C03 body;
+//   - a box without the upgrade capability: 502, cause
+//     tunnel_upgrade_unsupported, logged through logThrottled per channel;
+//   - a stale tenancy or no admission: 502, cause tunnel.
+func tunnelUpgradeError(w http.ResponseWriter, r *http.Request, err error, hub *TunnelHub) bool {
+	switch {
+	case errors.Is(err, errTunnelBusy):
+		noteCause(r, apperr.CauseTunnelBusy)
+		w.Header().Set("Retry-After", "5")
+		http.Error(w, tunnelBusyBody, http.StatusServiceUnavailable)
+	case errors.Is(err, errTunnelNoUpgrade):
+		noteCause(r, apperr.CauseTunnelUpgradeUnsupported)
+		var cr *channelRefusal
+		if e := hub.edge; e != nil && errors.As(err, &cr) {
+			e.logThrottled("tunnel-upgrade-unsupported "+cr.channel, fmt.Sprintf(
+				"channel %s registered without %s: an upgrade to it answers 502", cr.channel, tunnelclient.CapUpgrade))
+		}
+		w.WriteHeader(http.StatusBadGateway)
+	case errors.Is(err, errTenancyStale), errors.Is(err, errNoAdmission):
+		noteCause(r, apperr.CauseTunnel)
+		log.Printf("edge: tunnel upgrade refused: %v", err)
+		w.WriteHeader(http.StatusBadGateway)
+	default:
+		return false
+	}
+	return true
+}
+
+// scrubTunnelMarkers deletes both of the tunnel's upgrade markers from a
+// request bound for a tunnel (#471 spec §4.4): a stream carries
+// Carlos-Tunnel-Upgrade only when the hub's upgrade branch admitted it, and
+// the transport sets it after this Rewrite; Carlos-Tunnel-Upgraded is the
+// box's answer, never part of a request.
+func scrubTunnelMarkers(pr *httputil.ProxyRequest) {
+	pr.Out.Header.Del(tunnelclient.UpgradeHeader)
+	pr.Out.Header.Del(tunnelclient.UpgradedHeader)
 }
 
 // errFleetDark is the sentinel fleetProxy's Transport returns when fleet has
@@ -3246,6 +3483,7 @@ func fleetProxy(fleet, boxLabel string, hub *TunnelHub) *httputil.ReverseProxy {
 			pr.Out.URL.Host = pr.In.Host // h2 :authority = the real hostname
 			pr.Out.Host = pr.In.Host
 			scrubInboundPurgeHeader(pr)
+			scrubTunnelMarkers(pr)
 		},
 		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 			name := fleetChannelFor(fleet, boxLabel, hub)
@@ -3259,6 +3497,9 @@ func fleetProxy(fleet, boxLabel string, hub *TunnelHub) *httputil.ReverseProxy {
 				noteCause(r, apperr.CauseFleetDark)
 				w.Header().Set("Retry-After", "2")
 				http.Error(w, "fleet unreachable: no connected box", http.StatusServiceUnavailable)
+				return
+			}
+			if tunnelUpgradeError(w, r, err, hub) {
 				return
 			}
 			// Any other transport failure (e.g. the picked channel died between

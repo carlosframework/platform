@@ -14,6 +14,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -24,6 +25,8 @@ import (
 
 	"golang.org/x/net/http/httpguts"
 	"golang.org/x/net/http2"
+
+	"github.com/carlosframework/platform/internal/tunnelclient"
 )
 
 const (
@@ -76,6 +79,10 @@ type tunnelConn struct {
 	// (fleet) credential source rather than the static env map — the one fact
 	// ServeHTTP knows and pingLoop needs for pingCadence.
 	dynamic bool
+	// caps is the box's Carlos-Tunnel-Caps from its registration, as sent
+	// ("" from a box that predates it). The hub sends an upgrade only to a
+	// connection whose caps are tunnelclient.CapUpgrade (spec §4.9).
+	caps string
 }
 
 type TunnelHub struct {
@@ -91,10 +98,24 @@ type TunnelHub struct {
 	// is always true for a dynamic name — ValidTunnelName-checked static
 	// names never contain "/".
 	dynamicAuth map[string]string
+	// upgradeCap is the most upgraded streams one channel connection may
+	// carry at once: tunnelUpgradeCap, set by NewTunnelHub, so a test can
+	// lower it on its own hub.
+	upgradeCap int
+	// afterAuth is a test seam, nil in production: ServeHTTP calls it with
+	// the channel name after the registration has authenticated and the
+	// tunnel's h2 connection is built, just before it publishes the
+	// connection.
+	afterAuth func(name string)
+	// edge is the Edge this hub serves for, set by Edge.EnableTunnels: its
+	// registry of open upgrades is where transportFor reserves (#471 spec
+	// §4.6.2). nil on a hub used without EnableTunnels, which then refuses
+	// every upgrade (errNoAdmission).
+	edge *Edge
 }
 
 func NewTunnelHub(host string, clients map[string]string) *TunnelHub {
-	return &TunnelHub{host: host, clients: clients, conns: make(map[string]*tunnelConn)}
+	return &TunnelHub{host: host, clients: clients, conns: make(map[string]*tunnelConn), upgradeCap: tunnelUpgradeCap}
 }
 
 func (h *TunnelHub) Host() string { return h.host }
@@ -206,11 +227,33 @@ func (h *TunnelHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		conn.Close()
 		return
 	}
+	if h.afterAuth != nil {
+		h.afterAuth(name)
+	}
 	h.mu.Lock()
+	// A dynamic channel's credential is checked again here, under h.mu, at
+	// the moment the connection is published. The check above ran before
+	// the hijack and the h2 setup, and a Reload may have replaced the set
+	// since (SetDynamicAuth, under the same lock): a detach or a rotation.
+	// Publishing on the old answer would leave a revoked box with a live,
+	// selectable channel that nothing closes, because a detach does not
+	// change the tenancy of the routes it serves. Under the lock, publish
+	// and replacement exclude each other: a connection published before a
+	// replacement is closed by SetDynamicAuth's detach pass (or kept on a
+	// rotation, as an already-live channel is), and one after it is
+	// refused here. The refused connection is closed outside the lock.
+	if viaDynamic {
+		if _, still := h.verifyDynamicLocked(name, token); !still {
+			h.mu.Unlock()
+			log.Printf("edge: tunnel %s: credential revoked during registration — closing", name)
+			conn.Close()
+			return
+		}
+	}
 	if old := h.conns[name]; old != nil {
 		old.raw.Close() // a re-register replaces the previous channel
 	}
-	h.conns[name] = &tunnelConn{cc: cc, raw: conn, dynamic: viaDynamic}
+	h.conns[name] = &tunnelConn{cc: cc, raw: conn, dynamic: viaDynamic, caps: r.Header.Get(tunnelclient.CapsHeader)}
 	h.mu.Unlock()
 	log.Printf("edge: tunnel %s: connected from %s", name, conn.RemoteAddr())
 	go h.pingLoop(name, cc, conn, viaDynamic)
@@ -264,13 +307,20 @@ func (h *TunnelHub) pingLoop(name string, cc *http2.ClientConn, raw net.Conn, dy
 // bearer token, and the compare is constant-time so a wrong token leaks no
 // prefix information by timing.
 func (h *TunnelHub) VerifyDynamic(name, token string) (fleet string, ok bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.verifyDynamicLocked(name, token)
+}
+
+// verifyDynamicLocked is VerifyDynamic's answer against the current
+// dynamicAuth. h.mu must be held: ServeHTTP calls it again, under the lock,
+// as it publishes a dynamic channel's connection.
+func (h *TunnelHub) verifyDynamicLocked(name, token string) (fleet string, ok bool) {
 	fleet, _, hasSlash := strings.Cut(name, "/")
 	if !hasSlash || fleet == "" {
 		return "", false
 	}
-	h.mu.Lock()
 	wantHash, known := h.dynamicAuth[name]
-	h.mu.Unlock()
 	if !known || wantHash == "" {
 		return "", false
 	}
@@ -289,7 +339,9 @@ func (h *TunnelHub) VerifyDynamic(name, token string) (fleet string, ok bool) {
 // rotation and detach: the next ServeHTTP call either hashes the presented
 // token against a DIFFERENT stored hash (rotation: the name is still
 // present, just under a new hash) or misses the map entirely (detach: the
-// name is gone). Either way, a new dial with the old token fails now.
+// name is gone). Either way, a new dial with the old token fails now. So
+// does a dial that authenticated before this call and publishes after it:
+// ServeHTTP checks the credential again under h.mu as it publishes.
 //
 // ROTATE and DETACH are deliberately asymmetric on an ALREADY-LIVE session,
 // and that asymmetry is load-bearing, not an oversight:
@@ -345,20 +397,21 @@ func (h *TunnelHub) CloseChannel(name string) {
 	h.mu.Unlock()
 }
 
-func (h *TunnelHub) conn(name string) *http2.ClientConn {
+// channel is name's live connection, nil when it has none. The connection,
+// not just its HTTP/2 client, so that what the hub checks about a channel
+// (its caps, its count of open upgrades) is about the connection it then
+// streams on.
+func (h *TunnelHub) channel(name string) *tunnelConn {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if c := h.conns[name]; c != nil {
-		return c.cc
-	}
-	return nil
+	return h.conns[name]
 }
 
 // State reports "connected" or "". The heartbeat's tunnel-state field comes
 // from the host-side dial loop, not from here; today this is test-consumed
 // only — no production caller reads it.
 func (h *TunnelHub) State(name string) string {
-	if h.conn(name) != nil {
+	if h.channel(name) != nil {
 		return "connected"
 	}
 	return ""
@@ -388,14 +441,105 @@ type roundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+// tunnelBusyBody is TWS-C03, the body of the 503 a visitor gets when the
+// box's channel already carries its maximum of open upgrades (spec §4.8).
+const tunnelBusyBody = "Too many open connections to this app's box. Try again shortly."
+
+// channelRefusal is an upgrade refusal that names its channel, so the
+// proxies' error handlers can say which box it was about: fleetProxy picks
+// the channel inside its transport, out of their sight.
+type channelRefusal struct {
+	channel string
+	err     error
+}
+
+func (c *channelRefusal) Error() string { return fmt.Sprintf("tunnel %q: %v", c.channel, c.err) }
+func (c *channelRefusal) Unwrap() error { return c.err }
+
 // transportFor resolves the channel PER REQUEST, so a proxy built before a
-// reconnect uses the fresh channel afterwards with no reload needed.
+// reconnect uses the fresh channel afterwards with no reload needed. An
+// upgrade request goes down the channel only through roundTripUpgrade.
 func (h *TunnelHub) transportFor(name string) http.RoundTripper {
 	return roundTripperFunc(func(req *http.Request) (*http.Response, error) {
-		cc := h.conn(name)
-		if cc == nil {
+		if isUpgradeRequest(req) {
+			return h.roundTripUpgrade(name, req)
+		}
+		tc := h.channel(name)
+		if tc == nil {
 			return nil, fmt.Errorf("tunnel %q not connected", name)
 		}
-		return cc.RoundTrip(req)
+		return tc.cc.RoundTrip(req)
 	})
+}
+
+// roundTripUpgrade sends an upgrade down channel name (spec §4.3, §4.6.2).
+// Holding nothing, it refuses an upgrade the hub's upgrade branch did not
+// admit (or that reached a hub with no edge), one for a channel whose box
+// did not advertise the capability, and one whose Upgrade token is not one
+// valid token. Otherwise it reserves, which refuses a stale tenancy or a
+// channel at its cap, and sends the request with tunnelclient's
+// RoundTripUpgrade under the reservation's stream context.
+//
+// The reservation is released here on a transport error, by the returned
+// body's Close (the upgraded connection on a 101, the plain body on any
+// other answer), or by its backstop when the request ends.
+func (h *TunnelHub) roundTripUpgrade(name string, req *http.Request) (*http.Response, error) {
+	adm, admitted := upgradeAdmissionFrom(req.Context())
+	e := h.edge
+	if !admitted || e == nil {
+		return nil, errNoAdmission
+	}
+	tc := h.channel(name)
+	if tc == nil {
+		return nil, fmt.Errorf("tunnel %q not connected", name)
+	}
+	if tc.caps != tunnelclient.CapUpgrade {
+		return nil, &channelRefusal{channel: name, err: errTunnelNoUpgrade}
+	}
+	if !tunnelclient.ValidUpgradeToken(req.Header.Get("Upgrade")) {
+		return nil, fmt.Errorf("tunnel %q: the Upgrade token is not one token of at most %d bytes", name, tunnelclient.MaxUpgradeTokenLen)
+	}
+	r, streamCtx, err := e.reserveUpgrade(req.Context(), adm, tc, h.upgradeCap)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := tunnelclient.RoundTripUpgrade(streamCtx, tc.cc, req)
+	if err != nil {
+		r.release(relTransport)
+		return nil, err
+	}
+	if uc, ok := resp.Body.(*tunnelclient.UpgradeConn); ok && resp.StatusCode == http.StatusSwitchingProtocols {
+		r.attach(nil, uc)
+		resp.Body = &reservedConn{UpgradeConn: uc, r: r}
+		return resp, nil
+	}
+	r.attach(nil, resp.Body)
+	resp.Body = &reservedBody{ReadCloser: resp.Body, r: r}
+	return resp, nil
+}
+
+// reservedConn is a 101's upgraded connection whose Close releases its
+// reservation, which closes the connection. Read, Write and CloseWrite are
+// the connection's own, so the reverse proxy splices and half-closes it as
+// it would any backend connection.
+type reservedConn struct {
+	*tunnelclient.UpgradeConn
+	r *upgradeReservation
+}
+
+func (c *reservedConn) Close() error {
+	c.r.release(relBody)
+	return nil
+}
+
+// reservedBody is any other answer's body, whose Close releases its
+// reservation, which closes the body.
+type reservedBody struct {
+	io.ReadCloser
+	r *upgradeReservation
+}
+
+func (b *reservedBody) Close() error {
+	b.r.release(relBody)
+	return nil
 }

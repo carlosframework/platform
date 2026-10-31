@@ -26,8 +26,6 @@ import (
 	"net/http"
 	"net/url"
 	"time"
-
-	"golang.org/x/net/http2"
 )
 
 // The two states Loop reports through Config.OnState. "" (never reported
@@ -76,6 +74,10 @@ type Config struct {
 	// Logf defaults to log.Printf. The agent passes one that prefixes
 	// "agent: " so the journal lines stay exactly what operators grep for.
 	Logf func(format string, args ...any)
+	// Limits sets the HTTP/2 server's stream count and receive windows on
+	// the tunnel conn; nil means DefaultLimits. Tests pass small ones to
+	// reach the limits without production-sized traffic.
+	Limits *Limits
 }
 
 // Loop dials cfg.URL and serves cfg.Handler over the inverted conn, forever,
@@ -93,6 +95,10 @@ func Loop(ctx context.Context, cfg Config) {
 		if cfg.OnState != nil {
 			cfg.OnState(s)
 		}
+	}
+	limits := DefaultLimits
+	if cfg.Limits != nil {
+		limits = *cfg.Limits
 	}
 	backoff := BackoffFloor
 	for ctx.Err() == nil {
@@ -117,7 +123,7 @@ func Loop(ctx context.Context, cfg Config) {
 		setState(StateConnected)
 		logf("tunnel connected as %q", cfg.Name)
 		connectedAt := time.Now()
-		serveUntilDead(ctx, conn, Mark(cfg.Handler)) // blocks until the conn dies
+		serveUntilDead(ctx, conn, Mark(cfg.Handler), limits) // blocks until the conn dies
 		setState(StateReconnecting)
 		logf("tunnel lost — re-dialing")
 		// A connection that stayed up a while earns a fast retry (the
@@ -152,10 +158,10 @@ func wait(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-// serveUntilDead is Serve plus cancellation: http2.Server.ServeConn blocks
+// serveUntilDead is ServeWith plus cancellation: http2.Server.ServeConn blocks
 // until the conn dies and has no other stop signal, so closing the conn is
 // how a cancelled ctx gets Loop back.
-func serveUntilDead(ctx context.Context, conn net.Conn, handler http.Handler) {
+func serveUntilDead(ctx context.Context, conn net.Conn, handler http.Handler, l Limits) {
 	done := make(chan struct{})
 	go func() {
 		select {
@@ -165,7 +171,7 @@ func serveUntilDead(ctx context.Context, conn net.Conn, handler http.Handler) {
 		}
 	}()
 	defer close(done)
-	Serve(conn, handler)
+	ServeWith(conn, handler, l)
 }
 
 // bufferedConn replays bytes the handshake's bufio.Reader over-read (the h2
@@ -232,6 +238,7 @@ func Dial(ctx context.Context, rawURL, name, token string) (net.Conn, error) {
 		Header: http.Header{
 			"Authorization":      {"Bearer " + token},
 			"Carlos-Tunnel-Name": {name},
+			CapsHeader:           {CapUpgrade},
 			"Connection":         {"Upgrade"},
 			"Upgrade":            {"carlos-tunnel/1"},
 		},
@@ -279,15 +286,18 @@ func FromTunnel(ctx context.Context) bool {
 type markedHandler struct{ h http.Handler }
 
 func (m markedHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	m.h.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), tunnelKey{}, true)))
+	upgradeShim{m.h}.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), tunnelKey{}, true)))
 }
 
-// Mark wraps h so every request it serves carries the tunnel mark. Loop
-// applies it; a caller using Serve directly applies it itself if it wants
-// the mark.
+// Mark wraps h so every request it serves carries the tunnel mark, through
+// the upgrade shim (upgrade.go): a request the hub marked with
+// UpgradeHeader reaches h as an HTTP/1.1-shaped upgrade with a hijackable
+// writer; any other request reaches h unchanged. Loop applies it; a caller
+// using Serve directly applies it itself if it wants the mark. The shim
+// lives here, on the tunnel's serving path only: on the box's public
+// listener the marker is an ordinary header.
 func Mark(h http.Handler) http.Handler { return markedHandler{h} }
 
-// Serve serves handler over the inverted conn until it dies.
-func Serve(conn net.Conn, handler http.Handler) {
-	(&http2.Server{}).ServeConn(conn, &http2.ServeConnOpts{Handler: handler})
-}
+// Serve serves handler over the inverted conn until it dies, with
+// DefaultLimits.
+func Serve(conn net.Conn, handler http.Handler) { ServeWith(conn, handler, DefaultLimits) }

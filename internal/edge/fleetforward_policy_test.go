@@ -191,18 +191,15 @@ func TestForwardRateLimitAtTheHubOnly(t *testing.T) {
 	}
 }
 
-// Upgrades do not cross the fleet tunnel today: the hub's tunnel transport is
-// an HTTP/2 client, which refuses a request with an Upgrade header ("http2:
-// invalid Upgrade request header"), so an admitted handshake for any
-// fleet-placed row is answered 502 by the hub and never reaches the box. What
-// the hub's admission decides is still visible: an admitted handshake gets
-// the transport's answer, a refused one the edge's 429.
+// An upgrade to a forward row crosses the fleet tunnel (#471): an admitted
+// handshake gets the app's 101 through the hub and the box, and one past the
+// hub's burst gets the edge's 429 and never reaches the box.
 func TestForwardUpgradeIsLimitedAtTheHub(t *testing.T) {
 	hubURL, _, _, app := policyScene(t)
 	for i := 1; i <= 2; i++ {
 		_, _, resp, body := polUpgrade(t, hubURL)
-		if resp.StatusCode != http.StatusSwitchingProtocols && resp.StatusCode != http.StatusBadGateway {
-			t.Fatalf("handshake %d: %d %q, want it admitted at the hub (its burst is 2) and handed to the tunnel", i, resp.StatusCode, body)
+		if resp.StatusCode != http.StatusSwitchingProtocols {
+			t.Fatalf("handshake %d: %d %q, want the app's 101: admitted at the hub (its burst is 2) and carried by the tunnel", i, resp.StatusCode, body)
 		}
 	}
 	_, _, resp, body := polUpgrade(t, hubURL)
@@ -210,17 +207,18 @@ func TestForwardUpgradeIsLimitedAtTheHub(t *testing.T) {
 	if got := resp.Header.Get("Retry-After"); got != "1" {
 		t.Fatalf("handshake 3: Retry-After %q, want the rate limit's 1", got)
 	}
-	if _, ups := app.counts(); ups > 2 {
-		t.Fatalf("the app saw %d upgrades, want at most 2", ups)
+	if _, ups := app.counts(); ups != 2 {
+		t.Fatalf("the app saw %d upgrades, want 2", ups)
 	}
 }
 
 // The plan throttle and upgrade tracking key on the forward row's account at
-// the hub. Since no upgrade stays open across the tunnel (above), "an open
-// upgrade is closed" is shown at the moment the hub asks the throttle about
-// it: trackUpgrade registers the request first (Astra plans-4c finding 2), so
-// a CloseAccountUpgrades from inside the throttle hook finds it and cancels
-// it. That is the window the host's pass relies on.
+// the hub. "An open upgrade is closed" is shown twice: at the moment the hub
+// asks the throttle about a handshake (trackUpgrade registers the request
+// first, Astra plans-4c finding 2, so a CloseAccountUpgrades from inside the
+// throttle hook finds it and cancels it: the window the host's pass relies
+// on), and on a socket held open across the tunnel, whose close reaches the
+// app behind the box (#471 spec §4.6).
 func TestForwardPlanThrottleAndUpgradeClose(t *testing.T) {
 	hubURL, hub, _, app := policyScene(t)
 	var mu sync.Mutex
@@ -274,6 +272,37 @@ func TestForwardPlanThrottleAndUpgradeClose(t *testing.T) {
 	}
 	if n := hub.CloseAccountUpgrades(fwdOwner); n != 0 {
 		t.Fatalf("CloseAccountUpgrades after the handshake ended closed %d, want 0", n)
+	}
+
+	// A socket held open across the tunnel: it echoes, then one
+	// CloseAccountUpgrades at the hub closes it, and the app's end of it
+	// closes within 2 s.
+	c, br, resp, body := polUpgrade(t, hubURL)
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("the held socket's handshake: %d %q, want 101", resp.StatusCode, body)
+	}
+	io.WriteString(c, "ping\n")
+	if line, err := br.ReadString('\n'); err != nil || line != "echo:ping\n" {
+		t.Fatalf("the held socket: read %q, %v; want the app's echo", line, err)
+	}
+	if n := hub.CloseAccountUpgrades(fwdOwner); n != 1 {
+		t.Fatalf("CloseAccountUpgrades(%q) with a socket open closed %d, want 1", fwdOwner, n)
+	}
+	// Every upgrade the app saw must close, the held socket among them. The
+	// in-hook handshake above was cancelled before it reached the
+	// transport; should its stream still have reached the app before its
+	// reset, its close is counted too, rather than standing in for the
+	// held socket's.
+	deadline := time.After(2 * time.Second)
+	for closes := 0; ; closes++ {
+		if _, ups := app.counts(); closes >= ups {
+			break
+		}
+		select {
+		case <-app.closed:
+		case <-deadline:
+			t.Fatal("2 s after CloseAccountUpgrades the app's end of the socket is still open")
+		}
 	}
 }
 
@@ -335,8 +364,7 @@ func TestForwardPlanThrottleExemptsTheTunnelAtTheBox(t *testing.T) {
 // TestForwardUpgradeCloseCancelsTheRequest (deferred minor, Task 5):
 // CloseAccountUpgrades does not only count a forward row's tracked upgrade,
 // it cancels the context of the request it tracked, which is what ends the
-// proxied connection. Driven directly, since no upgrade stays open across the
-// tunnel (#471).
+// proxied connection. Driven directly.
 func TestForwardUpgradeCloseCancelsTheRequest(t *testing.T) {
 	_, hub, _, _ := policyScene(t)
 	hub.SetPlanGovernedFor(func(rt registry.Route) bool { return rt.Account == fwdOwner })

@@ -50,3 +50,20 @@ func TestAsAvailabilityRegroupsHistory(t *testing.T) {
 		t.Fatalf("an unknown cause renders as itself, got %q", got)
 	}
 }
+
+// TestAvailabilityNamesTheTunnelCauses: the two causes tunnel WebSockets
+// adds (#471 spec §7) render with their approved descriptions, TWS-C01 and
+// TWS-C02, not as their raw values.
+func TestAvailabilityNamesTheTunnelCauses(t *testing.T) {
+	for _, c := range []struct {
+		status      int
+		cause, want string
+	}{
+		{503, "tunnel_busy", "503 · the fleet box has too many open connections"},
+		{502, "tunnel_upgrade_unsupported", "502 · the fleet box runs a release that cannot carry WebSockets"},
+	} {
+		if got := AvailabilityName(c.status, c.cause); got != c.want {
+			t.Errorf("AvailabilityName(%d, %q) = %q, want %q", c.status, c.cause, got, c.want)
+		}
+	}
+}

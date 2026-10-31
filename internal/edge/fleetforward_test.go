@@ -77,15 +77,6 @@ func forwardHubAndBox(t *testing.T, hubRows, boxRows []registry.Route, boxHandle
 			t.Fatalf("AddFleetBox(%s/%s): %v", b.Fleet, b.Label, err)
 		}
 	}
-	for _, rt := range hubRows {
-		put := hubReg.Upsert
-		if rt.IsForward() {
-			put = hubReg.PutForward
-		}
-		if err := put(rt); err != nil {
-			t.Fatalf("hub row %s: %v", rt.Host, err)
-		}
-	}
 	hub, err := New(hubReg, nil)
 	if err != nil {
 		t.Fatalf("New(hub): %v", err)
@@ -100,6 +91,19 @@ func forwardHubAndBox(t *testing.T, hubRows, boxRows []registry.Route, boxHandle
 	t.Setenv("CARLOS_TUNNEL_HOST", u.Hostname())
 	t.Setenv("CARLOS_FLEET", "")
 	hub.EnableTunnels(NewTunnelHub(u.Hostname(), map[string]string{"t1": fwdT1Tok}))
+	// The rows go in once the hub is armed, so the first Reload to see them
+	// is the one below. New's startup Reload runs before EnableTunnels, on
+	// an edge that cannot be the hub yet; had the rows been there, it would
+	// have logged a refusal for every forward row.
+	for _, rt := range hubRows {
+		put := hubReg.Upsert
+		if rt.IsForward() {
+			put = hubReg.PutForward
+		}
+		if err := put(rt); err != nil {
+			t.Fatalf("hub row %s: %v", rt.Host, err)
+		}
+	}
 	if err := hub.Reload(); err != nil {
 		t.Fatalf("Reload(hub): %v", err)
 	}

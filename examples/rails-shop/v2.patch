@@ -29,7 +29,7 @@ index 85757f5..df836d9 100644
 @@ -1,6 +1,7 @@
  <h1>shop</h1>
  
- <p>Jobs done: <%= @done %> of <%= @total %></p>
+ <p>Jobs done: <span id="done"><%= @done %></span> of <span id="total"><%= @total %></span></p>
 +<p>Latest note: <%= @note %></p>
  <p>Heartbeats in the last hour: <%= @heartbeats %></p>
  <p>This page was cached at <%= @cached_at %>.</p>

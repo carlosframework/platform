@@ -35,6 +35,13 @@ const (
 	CauseUpstream   = "upstream"    // the app itself answered 502/503/504
 )
 
+// The causes tunnel WebSockets adds (#471 spec §7): an upgrade the hub
+// would not send down a fleet box's channel.
+const (
+	CauseTunnelBusy               = "tunnel_busy"                // the box's channel carries its maximum of open upgrades (§4.8)
+	CauseTunnelUpgradeUnsupported = "tunnel_upgrade_unsupported" // the box registered without the upgrade capability (§4.9)
+)
+
 var causeText = map[string]string{
 	CauseRefused:    "the instance refused the connection",
 	CauseReset:      "the instance closed the connection mid-request",
@@ -47,6 +54,9 @@ var causeText = map[string]string{
 	CauseProxy:      "the proxy could not complete the request",
 	CauseUpstream:   "the app answered it itself",
 	"":              "cause not recorded",
+
+	CauseTunnelBusy:               "the fleet box has too many open connections",
+	CauseTunnelUpgradeUnsupported: "the fleet box runs a release that cannot carry WebSockets",
 }
 
 // UnavailableStatus reports whether an edge-observed status belongs under
