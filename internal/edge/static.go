@@ -287,12 +287,48 @@ func (s *staticSite) served() servedTree {
 	return servedTree{dir: s.dir(s.name), version: s.version, redirects: s.redirects, headers: s.headers}
 }
 
+// readRuleFile reads a _headers or _redirects file, never more than its
+// parser's limit plus one byte, so an oversized file costs a bounded read
+// whatever its size on disk (a devbox folder link comes straight from a
+// local user, with no ship check in between). A file over the limit is an
+// error, which the loaders log before serving without its rules, as they do
+// for any file they cannot read.
+func readRuleFile(name string, limit int) ([]byte, error) {
+	f, err := os.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, int64(limit)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > limit {
+		return nil, fmt.Errorf("over the %d byte limit", limit)
+	}
+	return data, nil
+}
+
+// RuleFileLimit reports the most bytes the edge reads of the rule file a
+// tree holds at its root path name (_headers or _redirects), and false for
+// any other name. The devbox registrar refuses an upload whose rule file
+// is larger.
+func RuleFileLimit(name string) (int64, bool) {
+	switch name {
+	case headersFile:
+		return headersMaxBytes, true
+	case redirectsFile:
+		return redirectsMaxBytes, true
+	}
+	return 0, false
+}
+
 // loadRedirects parses the _redirects at the root of an extracted tree, once
 // per version swap. A tree without one has no rules. A line that does not
 // parse is logged and skipped: ship refuses such a tree (PackDir), so only a
 // tree packed some other way gets here, and its remaining rules still apply.
 func (s *staticSite) loadRedirects(dir, version string) *redirectRules {
-	data, err := os.ReadFile(filepath.Join(dir, redirectsFile))
+	data, err := readRuleFile(filepath.Join(dir, redirectsFile), redirectsMaxBytes)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
@@ -311,7 +347,7 @@ func (s *staticSite) loadRedirects(dir, version string) *redirectRules {
 // version swap, as loadRedirects does _redirects: no file is no rules, and a
 // line that does not parse is logged and skipped (ship refuses such a tree).
 func (s *staticSite) loadHeaders(dir, version string) *headerRules {
-	data, err := os.ReadFile(filepath.Join(dir, headersFile))
+	data, err := readRuleFile(filepath.Join(dir, headersFile), headersMaxBytes)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
@@ -422,6 +458,11 @@ func (s *staticSite) pointCurrent(name string) error {
 	}
 	return nil
 }
+
+// ExtractSite is extractSiteTar for callers outside this package: the devbox
+// registrar (localstatic.go) fills its local tree with it, under the same
+// refusals.
+func ExtractSite(data []byte, dst string) error { return extractSiteTar(data, dst) }
 
 // extractSiteTar unpacks a verified site tar into dst, rejecting anything
 // that would write outside it: absolute names, ".." traversal, and non-file

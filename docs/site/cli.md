@@ -585,6 +585,19 @@ lease; there is no pointer to delete.
 One thing this is not: traffic splitting. A canary is a URL, not a
 percentage of production traffic on the app's own hostname.
 
+### carlos devbox
+
+Publish a dev server or a folder as an HTTPS link on a shared devbox, for people on eg a tailnet. A live link follows your dev server on 127.0.0.1, so edits show up as you save. A folder link serves a copy of the folder, and sharing it again replaces the copy.
+
+```sh
+carlos devbox share --port 5173 shop
+carlos devbox share --dir ./dist docs
+carlos devbox unshare shop
+carlos devbox list
+```
+
+If you work through an AI agent, run both the dev server and carlos devbox share outside the agent's sandbox. A dev server started inside the sandbox listens where the devbox cannot reach it, and the sandbox also stops the command from reaching the devbox service.
+
 ### carlos restart
 
 Cycles running processes with no new version and no config change. This is

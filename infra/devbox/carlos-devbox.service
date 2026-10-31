@@ -1,0 +1,67 @@
+# Devbox mode (#474): `carlos devbox serve` = the edge, on the tailnet
+# address only and with the DNS-01 wildcard as its only certificate, plus the
+# registrar that hands out link names on a Unix socket every local account
+# can reach. Runs as its own unprivileged user; nothing here runs as root
+# after the one-time install in infra/devbox/README.md.
+[Unit]
+Description=carlos devbox (named HTTPS links on the tailnet, and the registrar that hands them out)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# CARLOS_DEVBOX_LISTEN, CARLOS_DEVBOX_DOMAIN, CARLOS_WILDCARD_DOMAINS,
+# CARLOS_DATA_DIR, CARLOS_DNS_PROVIDER and the DNS credential. Mode 0600.
+EnvironmentFile=/etc/carlos-devbox/env
+ExecStart=/usr/local/bin/carlos devbox serve
+# The listen address is the tailnet's: if the tailnet is not up yet the bind
+# fails, and the unit tries again.
+Restart=always
+RestartSec=5
+
+User=carlos-devbox
+Group=carlos-devbox
+# /run/carlos-devbox holds the registrar socket (devbox.sock, mode 0666: the
+# registrar knows each caller by its SO_PEERCRED uid, not by who may open
+# the file). 0755 so every account can reach the socket.
+RuntimeDirectory=carlos-devbox
+RuntimeDirectoryMode=0755
+# /var/lib/carlos-devbox is CARLOS_DATA_DIR: registry.db, links.json, certs/
+# and spool/. Private to the service user.
+StateDirectory=carlos-devbox
+StateDirectoryMode=0700
+
+# --- hardening (from internal/host/units/carlos-edge.service, where it
+# applies; the devbox has no instances, mounts, cgroup delegation or slice) ---
+# Binding :443 on the tailnet address, and nothing else privileged.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+# Present here: the edge unit leaves it out only for Delegate=, which the
+# devbox does not use.
+ProtectControlGroups=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+# Present here: the edge unit leaves it out because systemd refuses openat2
+# under it, and the devbox makes no openat2 call.
+RestrictSUIDSGID=yes
+LockPersonality=yes
+# Pure Go: the binary never maps writable+executable memory.
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+TasksMax=1024
+
+[Install]
+WantedBy=multi-user.target

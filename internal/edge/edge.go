@@ -164,6 +164,9 @@ type Edge struct {
 	staticStore    release.Store
 	staticPub      ed25519.PublicKey
 	staticCacheDir string
+	// localStaticRoot, when set (WithLocalStatic), is the directory static
+	// routes are served from instead of staticStore. See localstatic.go.
+	localStaticRoot string
 	// staticLock is this process's shared hold on the static cache
 	// (sweepStaticCache): a starting edge sweeps only when it is alone.
 	staticLock    *os.File
@@ -748,6 +751,11 @@ func (e *Edge) SetStaticRecheck(d time.Duration) { e.staticRecheck = d }
 // class when EnableStatic has configured it, else the pre-config 404 (the
 // route exists — and its cert can be minted — before the bytes can flow).
 func (e *Edge) staticHandlerFor(rt registry.Route) http.Handler {
+	// Devbox mode (localstatic.go): a local spool answers every static route,
+	// with no store, key or cache directory involved.
+	if e.localStaticRoot != "" {
+		return newLocalStaticHandler(rt, e.localStaticRoot)
+	}
 	if e.staticStore == nil || len(e.staticPub) == 0 || rt.App == "" {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "static serving not configured", http.StatusNotFound)
