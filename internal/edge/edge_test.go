@@ -2254,7 +2254,7 @@ func TestServeHTTPMetersRequestsAndBytesExcludingStatus(t *testing.T) {
 		t.Fatalf("status route: %d, want 200", code)
 	}
 
-	rows := meter.Drain()
+	rows := meter.Drain().Rows
 	row := rows["metered.example.com"]
 	wantBytes := int64(2 * len(body))
 	if row.Requests != 2 || row.BytesOut != wantBytes {

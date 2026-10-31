@@ -991,7 +991,7 @@ func TestHopServedRequestMetersOnceWithHopCounters(t *testing.T) {
 		t.Fatalf("marker = %q, want the home edge's app", seen.marker)
 	}
 
-	rows := home.Drain()
+	rows := home.Drain().Rows
 	row, ok := rows[e2eHomedHost]
 	if !ok {
 		t.Fatalf("the home edge metered nothing for %s: %+v", e2eHomedHost, rows)
@@ -1012,7 +1012,7 @@ func TestHopServedRequestMetersOnceWithHopCounters(t *testing.T) {
 	// The sending edge is meterless for this host BY DESIGN: no route row, no
 	// identity, so anything it wrote would be unattributed — and a second
 	// Record for one exchange is the double count this arrangement refuses.
-	if got, ok := sender.Drain()[e2eHomedHost]; ok {
+	if got, ok := sender.Drain().Rows[e2eHomedHost]; ok {
 		t.Fatalf("the sending edge metered %+v for a host it has no route for", got)
 	}
 }

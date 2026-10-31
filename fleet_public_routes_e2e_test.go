@@ -578,7 +578,7 @@ func TestFleetAppServesThroughTheHub(t *testing.T) {
 	if !isLoginForm(resp, page) {
 		t.Fatalf("GET /up = %d %q, want the fleet edge's login form", resp.StatusCode, page)
 	}
-	if h, b := hubMeter.Drain()[shopHost], boxMeter.Drain()[shopHost]; h.Requests != 1 || b.Requests != 1 {
+	if h, b := hubMeter.Drain().Rows[shopHost], boxMeter.Drain().Rows[shopHost]; h.Requests != 1 || b.Requests != 1 {
 		t.Fatalf("the login form's request was metered %d times on the hub and %d on the box, want once on each: the box draws the form", h.Requests, b.Requests)
 	}
 	resp, body := hubURL.login(shopHost, page, "not the password")
@@ -636,7 +636,7 @@ func TestFleetAppServesThroughTheHub(t *testing.T) {
 	if got := fprCount(t, upAddr); got != oks {
 		t.Fatalf("the app saw %d requests for /limited, want the %d admitted: the refused one never crossed the tunnel", got, oks)
 	}
-	if h, b := hubMeter.Drain()[shopHost], boxMeter.Drain()[shopHost]; h.RateCeiling != 1 || b.RateCeiling != 0 {
+	if h, b := hubMeter.Drain().Rows[shopHost], boxMeter.Drain().Rows[shopHost]; h.RateCeiling != 1 || b.RateCeiling != 0 {
 		t.Fatalf("refusals counted: hub %d, box %d; want the hub's 1 and none on the box", h.RateCeiling, b.RateCeiling)
 	}
 

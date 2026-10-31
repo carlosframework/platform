@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"sync"
 
+	"github.com/carlosframework/platform/internal/edgeguard"
 	"github.com/carlosframework/platform/internal/ratelimit"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -17,14 +18,24 @@ import (
 // Record sits on the serving path: one mutex'd map update per request —
 // no allocation, no I/O. Drain swaps the map out for the usage flush loop
 // (internal/host), so a slow bucket write never blocks serving.
+//
+// It also keeps the edge-protection counts (RecordGuard) per host-owner,
+// apart from the traffic rows: a row restarts its refusal counters when its
+// owner changes, while each owner keeps its own protection counts.
 type UsageMeter struct {
-	mu sync.Mutex
-	m  map[string]usage.EdgeRow
+	mu    sync.Mutex
+	m     map[string]usage.EdgeRow
+	guard map[guardOwner]usage.GuardDelta
 }
+
+// guardOwner keys a protection delta between flushes. A struct rather than
+// usage.GuardKey's string, so counting a check on the serving path builds no
+// string; Drain makes the keys once per flush.
+type guardOwner struct{ host, account, app string }
 
 // NewUsageMeter returns an empty meter.
 func NewUsageMeter() *UsageMeter {
-	return &UsageMeter{m: map[string]usage.EdgeRow{}}
+	return &UsageMeter{m: map[string]usage.EdgeRow{}, guard: map[guardOwner]usage.GuardDelta{}}
 }
 
 // Record adds one served exchange for rt. hopped says the request arrived
@@ -79,13 +90,50 @@ func (u *UsageMeter) RecordPlanThrottled(rt registry.Route) {
 	u.mu.Unlock()
 }
 
-// Drain returns the accumulated rows and resets the meter.
-func (u *UsageMeter) Drain() map[string]usage.EdgeRow {
+// RecordGuard counts one request the hard and probe checks looked at on
+// this box, against rt's host and current owner. rule is the rule that
+// matched it, nil when none did, and blocked says the block page answered
+// it. A match on a burst rule is checked but not caught: an admin page is a
+// normal thing to visit once, so counting it would show a site's own
+// visitors as bad traffic. The host's traffic row is not touched; the
+// request itself is counted by Record like any other answer.
+func (u *UsageMeter) RecordGuard(rt registry.Route, rule *edgeguard.Rule, blocked bool) {
+	k := guardOwner{host: rt.Host, account: release.RouteAccount(rt), app: rt.App}
 	u.mu.Lock()
-	out := u.m
-	u.m = map[string]usage.EdgeRow{}
+	d := u.guard[k]
+	d.Host, d.Account, d.App = k.host, k.account, k.app
+	d.Checked++
+	if rule != nil && rule.Mode != edgeguard.ModeBurst {
+		if blocked {
+			d.Block++
+		} else {
+			d.Watch++
+		}
+		if d.Groups == nil {
+			d.Groups = map[string]int64{}
+		}
+		usage.AddGroup(d.Groups, rule.Tier.String()+"/"+rule.Group, 1)
+	}
+	u.guard[k] = d
 	u.mu.Unlock()
-	return out
+}
+
+// Drain returns the accumulated rows and protection counts and resets the
+// meter.
+func (u *UsageMeter) Drain() usage.EdgeFlush {
+	u.mu.Lock()
+	rows, guard := u.m, u.guard
+	u.m = map[string]usage.EdgeRow{}
+	u.guard = map[guardOwner]usage.GuardDelta{}
+	u.mu.Unlock()
+	f := usage.EdgeFlush{Rows: rows}
+	if len(guard) > 0 {
+		f.Guard = make(map[string]usage.GuardDelta, len(guard))
+		for k, d := range guard {
+			f.Guard[usage.GuardKey(k.host, k.account, k.app)] = d
+		}
+	}
+	return f
 }
 
 // countingWriter counts response body bytes and OBSERVES the final status

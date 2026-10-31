@@ -165,7 +165,7 @@ func (s *farScene) key(path string) assetcache.Key {
 }
 
 func (s *farScene) row() (requests, bytes int64, ok bool) {
-	row, ok := s.meter.Drain()[laHost]
+	row, ok := s.meter.Drain().Rows[laHost]
 	return row.Requests, row.BytesOut, ok
 }
 
@@ -259,7 +259,7 @@ func TestFarAcknowledgedFillIsMeteredOnceAtTheFarEdge(t *testing.T) {
 	s := newFarScene(t, assetOK(laBody))
 	wantCache(t, s.get(t, "/assets/app.js"), "miss")
 	wantCache(t, s.get(t, "/assets/app.js"), "hit")
-	row := s.meter.Drain()[laHost]
+	row := s.meter.Drain().Rows[laHost]
 	if row.Requests != 2 || row.BytesOut != int64(2*len(laBody)) {
 		t.Fatalf("row = %+v, want the fill and the hit metered once each (%d bytes each)", row, len(laBody))
 	}
@@ -851,7 +851,7 @@ func TestFarHitsPassThePlanThrottle(t *testing.T) {
 	if refused != 1 {
 		t.Fatalf("%d far hits refused past the throttle's burst, want 1", refused)
 	}
-	row := s.meter.Drain()[laHost]
+	row := s.meter.Drain().Rows[laHost]
 	if row.PlanThrottled != 1 || row.Requests != int64(plans.ThrottleRule.Burst+1) {
 		t.Fatalf("row = %+v, want one plan-throttle refusal and every answer metered", row)
 	}
@@ -1068,7 +1068,7 @@ func TestFarBufferedReforwardIsBilledOnce(t *testing.T) {
 	if req, _, ok := s.row(); ok && req != 0 {
 		t.Fatalf("the far edge billed %d request(s), want none: the home billed the delivery", req)
 	}
-	row := homeMeter.Drain()[laHost]
+	row := homeMeter.Drain().Rows[laHost]
 	if row.Requests != 1 || row.BytesOut != int64(rec.Body.Len()) || row.HopRequests != 1 {
 		t.Fatalf("home row = %+v, want one hop of %d delivered bytes", row, rec.Body.Len())
 	}
@@ -1201,7 +1201,7 @@ func TestFarHitsMeetTheGuard(t *testing.T) {
 					t.Fatalf("the warm entry for %s went", p)
 				}
 			}
-			if row := s.meter.Drain()[laHost]; row.Requests != int64(len(rules)+3) {
+			if row := s.meter.Drain().Rows[laHost]; row.Requests != int64(len(rules)+3) {
 				t.Fatalf("row = %+v, want the %d watched hits and the 3 block pages metered", row, len(rules))
 			}
 			if len(rec.resp) != 0 {

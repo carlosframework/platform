@@ -592,7 +592,7 @@ func TestRateObserveCountsButServes(t *testing.T) {
 	if n := hits.Load(); n != 2 {
 		t.Fatalf("upstream hits = %d, want 2", n)
 	}
-	row := m.Drain()[rlHost]
+	row := m.Drain().Rows[rlHost]
 	if row.Requests != 2 || row.RateCeiling != 1 || row.RateShed != 0 {
 		t.Fatalf("row = %+v, want 2 requests and rate_ceiling 1", row)
 	}
@@ -622,7 +622,7 @@ func TestRateOffDoesNothing(t *testing.T) {
 	for i, ch := range chans {
 		wantOK(t, waitResult(t, ch, fmt.Sprint(i)), fmt.Sprintf("request %d", i))
 	}
-	if row := m.Drain()[rlHost]; row.RateShed != 0 || row.RateCeiling != 0 {
+	if row := m.Drain().Rows[rlHost]; row.RateShed != 0 || row.RateCeiling != 0 {
 		t.Fatalf("row = %+v, want no rate counts in off mode", row)
 	}
 }
@@ -829,10 +829,10 @@ func TestRateTunnelSides(t *testing.T) {
 	wantOK(t, viaHub(), "first request via the hub")
 	wantOK(t, viaHub(), "second request via the hub")
 	want429(t, viaHub(), "1", "third request: the hub's burst of 2 is spent")
-	if row := hubMeter.Drain()[rlHost]; row.RateCeiling != 1 {
+	if row := hubMeter.Drain().Rows[rlHost]; row.RateCeiling != 1 {
 		t.Fatalf("hub row = %+v, want rate_ceiling 1", row)
 	}
-	if row := remoteMeter.Drain()[rlHost]; row.RateCeiling != 0 || row.RateShed != 0 || row.Requests != 2 {
+	if row := remoteMeter.Drain().Rows[rlHost]; row.RateCeiling != 0 || row.RateShed != 0 || row.Requests != 2 {
 		t.Fatalf("fleet row = %+v, want 2 requests and no rate counts", row)
 	}
 

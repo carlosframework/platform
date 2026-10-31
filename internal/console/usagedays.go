@@ -98,8 +98,8 @@ type usageDayCache struct {
 }
 
 // usageDayDate is the date a usage day object's key names, for the five
-// families the economics sweep reads: metrics.DayKey under the platform
-// root or a fleet's prefix, usage.EdgeDayKey, usage.StorageDayKey and
+// families the economics sweep reads: metrics.DayKey and usage.EdgeDayKey
+// under the platform root or a fleet's prefix, usage.StorageDayKey and
 // usage.CensusDayKey. Any other key is not a day object (ok false), and is
 // read through untouched.
 func usageDayDate(key string) (date string, ok bool) {
@@ -124,9 +124,17 @@ func usageDayDate(key string) (date string, ok bool) {
 		if j <= 0 {
 			return "", false
 		}
-		fleet := fleetRest[:j]
-		box, ok := daysDirBox(fleetRest[j+1:], "metrics/boxes/")
-		return date, ok && key == "fleets/"+fleet+"/"+metrics.DayKey(box, date)
+		fleet, inner := fleetRest[:j], fleetRest[j+1:]
+		if !keySegment(fleet) {
+			return "", false
+		}
+		if box, ok := daysDirBox(inner, "metrics/boxes/"); ok {
+			return date, key == "fleets/"+fleet+"/"+metrics.DayKey(box, date)
+		}
+		// A fleet box's edge day, which readEdgeDays reads beside the root
+		// boxes' (edgedays.go).
+		box, ok := daysDirBox(inner, usage.EdgeBoxesPrefix)
+		return date, ok && key == "fleets/"+fleet+"/"+usage.EdgeDayKey(box, date)
 	}
 	if box, ok := daysDirBox(dir, "metrics/boxes/"); ok {
 		return date, key == metrics.DayKey(box, date)
@@ -151,7 +159,14 @@ func daysDirBox(dir, prefix string) (string, bool) {
 		return "", false
 	}
 	box, ok := strings.CutSuffix(rest, "/days")
-	return box, ok && box != "" && !strings.Contains(box, "/")
+	return box, ok && keySegment(box)
+}
+
+// keySegment reports whether s is one plain key segment: not empty, no
+// slash, and not "." or "..", which a path-cleaning store would resolve to
+// another directory than the key names.
+func keySegment(s string) bool {
+	return s != "" && s != "." && s != ".." && !strings.Contains(s, "/")
 }
 
 // usageDaySettled reports whether date's objects have stopped changing by

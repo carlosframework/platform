@@ -821,6 +821,13 @@
   .an-overview .an-figures { gap: 0.75rem 2.5rem; margin-bottom: 1rem; }
   .an-overview .an-figures dd:not(.an-note) { font-size: 1.6rem; }
   .an-overview .an-empty { padding: 1.5rem 0; }
+  /* The Protection tab draws two series on the Analytics chart: the bar is
+     what was caught that day, its foot what was blocked, in ink so the two
+     read apart in either scheme. The legend keys use the same fills. */
+  .pt-blocked { position: absolute; left: 0; right: 0; bottom: 0; background: var(--ink); border-radius: inherit; }
+  .pt-key { display: inline-block; width: 0.7rem; height: 0.7rem; margin: 0 0.35rem 0 0; border-radius: 2px; background: var(--accent); vertical-align: -0.05rem; }
+  .pt-key + .pt-key { margin-left: 0.75rem; }
+  .pt-key-blocked { background: var(--ink); }
   @media (max-width: 40rem) {
     .an-figures { gap: 1rem 2rem; }
     .an-figures dd:not(.an-note) { font-size: 1.75rem; }
@@ -829,6 +836,8 @@
   }
   @media (forced-colors: active) {
     .an-bar, .an-track span { background: CanvasText; }
+    .pt-key { background: CanvasText; }
+    .pt-blocked, .pt-key-blocked { background: Highlight; }
     .an-tip { border: 1px solid CanvasText; }
   }
   .buy-foot { margin: 1.75rem 0 0; }

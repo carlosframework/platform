@@ -9,6 +9,7 @@ package edge
 
 import (
 	"bufio"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -96,13 +97,16 @@ func TestRegistrationRacingARevocationIsNotPublished(t *testing.T) {
 			if err := req.Write(conn); err != nil {
 				t.Fatal(err)
 			}
-			resp, err := http.ReadResponse(bufio.NewReader(conn), req)
+			br := bufio.NewReader(conn)
+			resp, err := http.ReadResponse(br, req)
 			if err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
 				t.Fatalf("registration = %v, %v; want 101", resp, err)
 			}
 			served := make(chan struct{})
 			go func() {
-				tunnelclient.ServeWith(conn, namedHandler("box-2"), tunnelclient.DefaultLimits)
+				// The hub writes the h2 preface straight after the 101, so br may
+				// already hold it: the box serves what br over-read first.
+				tunnelclient.ServeWith(&readerConn{Conn: conn, r: io.MultiReader(br, conn)}, namedHandler("box-2"), tunnelclient.DefaultLimits)
 				close(served)
 			}()
 			select {

@@ -378,7 +378,7 @@ func TestGatedRefusalIsMeteredToTheRoute(t *testing.T) {
 	// 2 KiB, so the headers reach the client before the handler returns and
 	// the meter's deferred Record has run.
 	io.ReadAll(resp.Body)
-	row, ok := m.Drain()["gated.example.com"]
+	row, ok := m.Drain().Rows["gated.example.com"]
 	if !ok {
 		t.Fatal("no usage row for the gated route — the refusal was not metered")
 	}

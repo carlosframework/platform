@@ -258,7 +258,7 @@ func TestPlanThrottleRefusalCounted(t *testing.T) {
 	for i := 0; i <= plans.ThrottleRule.Burst; i++ {
 		s.get(t, "203.0.113.1", ptHost, "/")
 	}
-	row := m.Drain()[ptHost]
+	row := m.Drain().Rows[ptHost]
 	if row.PlanThrottled != 1 || row.RateShed != 0 || row.RateCeiling != 0 {
 		t.Fatalf("row = %+v, want one plan-throttle refusal and no #358 counts", row)
 	}

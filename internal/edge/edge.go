@@ -2181,6 +2181,11 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			e.observeAnalytics(up.route, r, ob, bytes)
 			e.observeRecords(up.route, up.viaTunnel, r, ob, out)
+			// Protection counts follow the records: one per request the
+			// guard ran for, beside the call that files its Match. Not
+			// under !out.unbilled: an acknowledged home fill is checked
+			// and recorded here, so it is counted here too.
+			e.observeGuardCount(up.route, out)
 		}()
 	}
 

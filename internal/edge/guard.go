@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/carlosframework/platform/internal/edgeguard"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/reqrec"
 )
 
@@ -93,6 +94,26 @@ func (e *Edge) newGuardState() *guardState {
 		mint = e.mintRef
 	}
 	return &guardState{mode: e.guard, mint: mint}
+}
+
+// observeGuardCount counts one request the guard ran for into the usage
+// meter, with its verdict's rule and block, or with no rule when nothing
+// matched. It is called once per guard state, from the same place, and under
+// the same "this box answered it" condition, as the observeRecords call that
+// may file the request's Match, so the counts follow the records: the
+// observer defer in ServeHTTP and serveAssetFar's defer. Unlike the records
+// it does not depend on a recorder being enabled.
+func (e *Edge) observeGuardCount(rt registry.Route, out *outcome) {
+	m := e.usageMeter.Load()
+	if m == nil || out == nil || out.guard == nil {
+		return
+	}
+	var rule *edgeguard.Rule
+	var blocked bool
+	if v := out.guard.verdict; v != nil {
+		rule, blocked = v.rule, v.block
+	}
+	m.RecordGuard(rt, rule, blocked)
 }
 
 // guardDecide notes hit as r's verdict and, when the mode blocks the rule,

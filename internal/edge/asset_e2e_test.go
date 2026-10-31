@@ -431,7 +431,7 @@ type usageRowView struct {
 }
 
 func rowOf(m *UsageMeter) usageRowView {
-	r := m.Drain()[laHost]
+	r := m.Drain().Rows[laHost]
 	return usageRowView{r.Requests, r.BytesOut, r.HopRequests, r.HopBytesOut}
 }
 

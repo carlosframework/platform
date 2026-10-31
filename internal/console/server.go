@@ -1752,6 +1752,10 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.registerRoute("POST /a/{sqid}/store/apply", s.handleStoreApplyPage)
 	s.registerRoute("GET /fleet/metrics", s.handleFleetMetrics)
 	s.registerRoute("GET /fleet/economics", s.handleEconomics)
+	// The operator's Protection page (protectionview.go) and its JSON door:
+	// what the edge guard did across every app. Operators only, as Economics.
+	s.registerRoute("GET /fleet/protection", s.handleFleetProtection)
+	s.registerRoute("GET /fleet/protection/data", s.handleFleetProtectionData)
 	// The deployment's map (archpage.go), same operatorOnly gate. BOTH are
 	// registered WITHOUT a method prefix, for the reason spelled out below
 	// the economics doors: a "GET /path" pattern answers a POST with 405 +
@@ -1868,6 +1872,11 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.registerRoute("GET /a/{sqid}/apps/{app}/analytics", s.handleAppAnalytics)
 	s.registerRoute("GET /a/{sqid}/apps/{app}/analytics/live", s.handleAnalyticsLive)
 	s.registerRoute("POST /a/{sqid}/apps/{app}/analytics/setting", s.handleAppAnalyticsSetting)
+	// The Protection tab (protectionview.go) and its JSON door: what the
+	// edge guard checked, recorded and blocked for the app. Member-readable
+	// like the Analytics tab, through the same gate.
+	s.registerRoute("GET /a/{sqid}/apps/{app}/protection", s.handleAppProtection)
+	s.registerRoute("GET /a/{sqid}/apps/{app}/protection/data", s.handleAppProtectionData)
 	s.registerRoute("GET /a/{sqid}/apps/{app}/activity", s.handleAppActivity)
 	s.registerRoute("GET /a/{sqid}/apps/{app}/settings", s.handleAppSettings)
 	s.registerRoute("GET /a/{sqid}/apps/{app}/settings/{section}", s.handleAppSettings)
@@ -2496,6 +2505,9 @@ type page struct {
 	LogGrep       string
 	LogLegacyGrep string
 	LogFollow     bool
+	// LogProtection: protection=1, the Protection tab's link. The form
+	// carries it on, so Update and the live follow keep the filter.
+	LogProtection bool
 	LogHosts      []string
 	LogCopy       appLogsCopy
 	LogWidenURL   string
@@ -2557,6 +2569,11 @@ type page struct {
 	// Analytics tab and the Overview card (analyticslive.go).
 	AnalyticsLive *analyticsLive
 	TrafficLive   *analyticsLive
+	// Protection is the Protection tab (protectionview.go): the window's
+	// counts and how the page draws them, or the read error alone.
+	Protection *protectionView
+	// FleetProtection is the operator's page of the same name.
+	FleetProtection *fleetProtectionView
 
 	// Action confirm interstitial (confirm.go): what is about to happen,
 	// carried fields and all. Nil everywhere except the confirm page.
@@ -4504,6 +4521,7 @@ func (s *Server) handleAppLogs(w http.ResponseWriter, r *http.Request) {
 	p.LogGrep = q.Get("text")
 	p.LogLegacyGrep = q.Get("grep")
 	p.LogFollow = q.Get("follow") == "1"
+	p.LogProtection = q.Get("protection") == "1"
 	widen, _ := url.ParseQuery(q.Encode())
 	widen.Set("since", "24h")
 	widen.Del("cursor")

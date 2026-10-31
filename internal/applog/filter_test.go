@@ -34,6 +34,8 @@ func TestFilterMatch(t *testing.T) {
 		{"field match", Filter{Fields: map[string]string{"request_id": "r1"}}, true},
 		{"field mismatch", Filter{Fields: map[string]string{"request_id": "r2"}}, false},
 		{"field absent", Filter{Fields: map[string]string{"user": "u"}}, false},
+		{"keep admits", Filter{Keep: func(r Record) bool { return r.Fields["request_id"] == "r1" }}, true},
+		{"keep refuses", Filter{Keep: func(Record) bool { return false }}, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

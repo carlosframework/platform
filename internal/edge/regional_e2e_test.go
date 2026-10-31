@@ -531,7 +531,7 @@ func TestRegionalNameNeverLeavesItsRegion(t *testing.T) {
 		s.a.edge.EnableUsage(meter)
 		before = now()
 		resp, _ = rgDo(t, s.a, http.MethodPost, "https://"+rgApex+gate.LoginPath, nil, url.Values{"next": {"/api/x"}, "password": {"x"}})
-		rows := meter.Drain()
+		rows := meter.Drain().Rows
 		if resp.StatusCode != http.StatusNotFound {
 			t.Errorf("login POST = %d, want the ungated stray 404 of the regional entry", resp.StatusCode)
 		}

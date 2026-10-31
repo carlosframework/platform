@@ -451,10 +451,10 @@ func TestRegistrationRecordsCaps(t *testing.T) {
 	if err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
 		t.Fatalf("registration = %v, %v; want 101", resp, err)
 	}
-	if br.Buffered() != 0 {
-		t.Fatalf("%d bytes after the 101", br.Buffered())
-	}
-	go tunnelclient.ServeWith(conn, namedHandler("old"), tunnelclient.DefaultLimits)
+	// No check that br is empty here: the hub writes the h2 preface straight
+	// after the 101, so the read above may already hold it, depending only on
+	// timing. The box serves what br over-read first, as tunnelclient.Dial does.
+	go tunnelclient.ServeWith(&readerConn{Conn: conn, r: io.MultiReader(br, conn)}, namedHandler("old"), tunnelclient.DefaultLimits)
 	waitForTunnelState(t, hub.tunnels, "t1", "connected", e2eReconnectBound)
 	tc := hub.tunnels.channel("t1")
 	if tc == nil || tc.caps != "" {

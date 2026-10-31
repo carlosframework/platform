@@ -55,6 +55,20 @@ func TestCatalogueRuleHashesUnique(t *testing.T) {
 	}
 }
 
+func TestRuleByID(t *testing.T) {
+	for _, r := range Rules() {
+		got, ok := RuleByID(r.ID)
+		if !ok || got.ID != r.ID || got.Mode != r.Mode {
+			t.Errorf("RuleByID(%q) = %v, %v", r.ID, got, ok)
+		}
+	}
+	for _, id := range []string{"", "hard.secrets", "hard.secrets.nosuch", "HARD.SECRETS.ENV"} {
+		if got, ok := RuleByID(id); ok {
+			t.Errorf("RuleByID(%q) = %v, want no rule", id, got)
+		}
+	}
+}
+
 func TestCatalogueAdminIsBurst(t *testing.T) {
 	admin := 0
 	for _, r := range Rules() {

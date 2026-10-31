@@ -45,11 +45,11 @@ func appTabLabels(t *testing.T, body string) (labels []string, current string) {
 func TestAppTabBarIsOneLevel(t *testing.T) {
 	fx := newConsoleFixture(t)
 	c := signInPaul(t, fx)
-	want := []string{"Overview", "Running", "Releases", "Logs", "Errors", "Availability", "Analytics", "Activity", "Settings"}
+	want := []string{"Overview", "Running", "Releases", "Logs", "Errors", "Availability", "Analytics", "Protection", "Activity", "Settings"}
 	for path, current := range map[string]string{
 		"/apps/kass": "Overview", "/apps/kass/instances": "Running", "/apps/kass/releases": "Releases",
 		"/apps/kass/logs": "Logs", "/apps/kass/errors": "Errors", "/apps/kass/availability": "Availability",
-		"/apps/kass/analytics": "Analytics", "/apps/kass/activity": "Activity",
+		"/apps/kass/analytics": "Analytics", "/apps/kass/protection": "Protection", "/apps/kass/activity": "Activity",
 		"/apps/kass/settings": "Settings", "/apps/kass/settings/domains": "Settings",
 	} {
 		status, _, body := get(t, c, fx.u(path))

@@ -201,7 +201,7 @@ type rlRateLimitView struct {
 
 func rlUpsert(t *testing.T, fx *consoleFixture, box string, at time.Time, host string, row usage.EdgeRow) {
 	t.Helper()
-	if err := usage.UpsertEdgeDay(context.Background(), fx.rel, box, at, map[string]usage.EdgeRow{host: row}); err != nil {
+	if err := usage.UpsertEdgeDay(context.Background(), fx.rel, box, at, usage.EdgeFlush{Rows: map[string]usage.EdgeRow{host: row}}); err != nil {
 		t.Fatal(err)
 	}
 }

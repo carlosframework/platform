@@ -140,6 +140,17 @@ func RuleByHash(h uint32) (*Rule, bool) {
 	return &rules[i], true
 }
 
+// RuleByID finds the rule called id, as a request record's "rule" field
+// names it. IDs are unique because their hashes are (buildIndex refuses a
+// catalogue where two share one), so the hash index answers this too.
+func RuleByID(id string) (*Rule, bool) {
+	r, ok := RuleByHash(reqrec.RuleHash(id))
+	if !ok || r.ID != id {
+		return nil, false
+	}
+	return r, true
+}
+
 // parseCatalogue reads the catalogue format: one rule per line with the
 // columns "tier group name kind pattern mode", "#" comments, blank lines, and
 // a "# version N" comment. It returns the rules in file order and the version.

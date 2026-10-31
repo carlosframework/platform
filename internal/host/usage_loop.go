@@ -13,16 +13,16 @@ import (
 	"github.com/carlosframework/platform/internal/usage"
 )
 
-// usageFlush drains the edge meter and CAS-merges the deltas into the box's
-// usage/edge day object, then (when am is non-nil) drains the analytics
-// meter's deltas into their app-day objects (spec §3.3: the same tick, a
-// second CAS write per app). Usage writes go to s (rebased under
+// usageFlush drains the edge meter (traffic rows and protection counts) and
+// CAS-merges the deltas into the box's usage/edge day object, then (when am
+// is non-nil) drains the analytics meter's deltas into their app-day objects
+// (spec §3.3: the same tick, a second CAS write per app). Usage writes go to s (rebased under
 // CARLOS_STATUS_PREFIX on a fleet box); analytics writes go to raw — a day
 // file lives under apps/<sqid>/<app>/analytics/, the app's own data, and
 // must NOT be rebased (same reasoning as log shipping — logship.go:54-61).
 // A failed analytics batch is re-queued for the next tick; a failed usage
 // write is returned but does not block the analytics flush.
-func usageFlush(ctx context.Context, s, raw release.Store, box string, drain func() map[string]usage.EdgeRow, am *analytics.Meter, now time.Time) error {
+func usageFlush(ctx context.Context, s, raw release.Store, box string, drain func() usage.EdgeFlush, am *analytics.Meter, now time.Time) error {
 	err := usage.UpsertEdgeDay(ctx, s, box, now, drain())
 	if am == nil {
 		return err
@@ -56,7 +56,7 @@ func usageFlush(ctx context.Context, s, raw release.Store, box string, drain fun
 // never fatal (the drained window is lost, the next one is not; modelling
 // grade tolerates the gap). am is the analytics meter (nil disables the
 // analytics half of the flush); its deltas are folded in on the same tick.
-func usageLoop(drain func() map[string]usage.EdgeRow, am *analytics.Meter) {
+func usageLoop(drain func() usage.EdgeFlush, am *analytics.Meter) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("agent: usage loop panic, edge metering stopped for this process: %v", r)

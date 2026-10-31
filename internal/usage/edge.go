@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"time"
 
 	"github.com/carlosframework/platform/internal/release"
@@ -46,13 +47,82 @@ type EdgeRow struct {
 	PlanThrottled int64 `json:"plan_throttled,omitempty"`
 }
 
+// GuardHour is one hour's edge-protection counts for one host and owner:
+// the requests the guard looked at, and those it only noted (watch) or
+// refused (block). Additive and omitempty, like the counters on EdgeRow.
+type GuardHour struct {
+	Checked int64 `json:"checked,omitempty"`
+	Watch   int64 `json:"watch,omitempty"`
+	Block   int64 `json:"block,omitempty"`
+}
+
+// GuardTally is one host-owner's protection counts for the day: hourly
+// counts, and a tally of which rule groups fired. It is keyed by GuardKey,
+// and the owner is part of the key on purpose: when a host changes hands
+// mid-hour both owners keep their own counts, where EdgeRow restarts its
+// counters (SetOwner) and so would otherwise show one account the other's
+// bad traffic.
+type GuardTally struct {
+	Host    string               `json:"host,omitempty"`
+	Account string               `json:"account,omitempty"`
+	App     string               `json:"app,omitempty"`
+	Hours   map[string]GuardHour `json:"hours,omitempty"`
+	Groups  map[string]int64     `json:"groups,omitempty"`
+}
+
+// GuardDelta is what the edge meter accumulates for one host-owner between
+// flushes, before AddFlush folds it into the day.
+type GuardDelta struct {
+	Host, Account, App string
+	Checked, Watch     int64
+	Block              int64
+	Groups             map[string]int64
+}
+
+// GuardKey is the key of a host-owner's tally on the day, and of its delta
+// in a flush.
+func GuardKey(host, account, app string) string {
+	return host + "|" + account + "|" + app
+}
+
+// GuardGroupCap bounds how many group names one tally holds, "other"
+// included, so a scanner that invents a new rule group per request cannot
+// grow the day object without limit. GuardGroupOther takes the overflow.
+const (
+	GuardGroupCap   = 32
+	GuardGroupOther = "other"
+)
+
+// AddGroup adds n to a group's count. A group already in the map always
+// sums; a new one is admitted only while fewer than GuardGroupCap-1 named
+// groups exist, so there is always room for "other", which takes the rest.
+func AddGroup(groups map[string]int64, group string, n int64) {
+	if _, ok := groups[group]; !ok && group != GuardGroupOther {
+		named := len(groups)
+		if _, ok := groups[GuardGroupOther]; ok {
+			named--
+		}
+		if named >= GuardGroupCap-1 {
+			group = GuardGroupOther
+		}
+	}
+	groups[group] += n
+}
+
+// EdgeFlush is what one meter drain hands to UpsertEdgeDay: the traffic
+// rows by host, and the protection counts by GuardKey.
+type EdgeFlush struct {
+	Rows  map[string]EdgeRow
+	Guard map[string]GuardDelta
+}
+
 // SetOwner labels the row with the route's current account and app. When
 // that changes who owns a row, the rate-limit refusal counters start again
 // from zero first: the owner reads them back (the console's rate-limit GET
 // filters rows by account and app), and the previous owner's refusals are
 // not the new owner's to see. Requests, BytesOut and the hop subset carry on
 // summing under the new label as they always have (modelling grade, see
-// AddDeltas).
+// AddFlush).
 func (r *EdgeRow) SetOwner(account, app string) {
 	if r.Account != account || r.App != app {
 		r.RateShed, r.RateCeiling, r.PlanThrottled = 0, 0, 0
@@ -70,6 +140,10 @@ type EdgeDay struct {
 	Box   string                        `json:"box"`
 	Date  string                        `json:"date"`
 	Hours map[string]map[string]EdgeRow `json:"hours"` // "09" -> host -> row
+	// Guard is the day's edge-protection tally per host-owner, keyed by
+	// GuardKey. Additive and omitempty: a day written before it parses with
+	// it nil, and a box that catches nothing writes the object it always did.
+	Guard map[string]GuardTally `json:"guard,omitempty"`
 }
 
 // EdgeDayKey is the bucket key for a box's day object.
@@ -83,12 +157,13 @@ func EdgeDaysPrefix(box string) string { return "usage/edge/" + box + "/days/" }
 // EdgeBoxesPrefix is the ListDirs prefix that discovers metering boxes.
 const EdgeBoxesPrefix = "usage/edge/"
 
-// AddDeltas folds drained per-host deltas into the day's hour bucket,
-// summing counters and refreshing the route identity (a host re-pointed to
-// a new app mid-hour lands on the later identity — modelling grade). The
-// rate-limit counters are the exception: a new identity starts them afresh
-// (SetOwner).
-func (d *EdgeDay) AddDeltas(hour string, deltas map[string]EdgeRow) {
+// AddFlush folds a drained flush into the day's hour bucket. Rows sum
+// counters and refresh the route identity (a host re-pointed to a new app
+// mid-hour lands on the later identity — modelling grade); the rate-limit
+// counters are the exception: a new identity starts them afresh (SetOwner).
+// Each guard delta sums into the tally for its host-owner, whose key carries
+// the owner, so a host that changes hands keeps both owners' counts apart.
+func (d *EdgeDay) AddFlush(hour string, f EdgeFlush) {
 	if d.Hours == nil {
 		d.Hours = map[string]map[string]EdgeRow{}
 	}
@@ -97,7 +172,8 @@ func (d *EdgeDay) AddDeltas(hour string, deltas map[string]EdgeRow) {
 		rows = map[string]EdgeRow{}
 		d.Hours[hour] = rows
 	}
-	for host, delta := range deltas {
+	d.addGuard(hour, f.Guard)
+	for host, delta := range f.Rows {
 		row := rows[host]
 		row.SetOwner(delta.Account, delta.App)
 		row.Requests += delta.Requests
@@ -111,11 +187,49 @@ func (d *EdgeDay) AddDeltas(hour string, deltas map[string]EdgeRow) {
 	}
 }
 
-// UpsertEdgeDay CAS-merges deltas into the box's day object for now's UTC
-// day and hour: read (etag), add, conditional put; on ErrCASConflict re-read
-// and retry, three attempts. Empty deltas write nothing.
-func UpsertEdgeDay(ctx context.Context, s release.Store, box string, now time.Time, deltas map[string]EdgeRow) error {
+// addGuard sums each delta into its host-owner's tally for the hour. Group
+// names go in sorted order, so when a tally is at its cap the same flush
+// always overflows the same names into "other".
+func (d *EdgeDay) addGuard(hour string, deltas map[string]GuardDelta) {
 	if len(deltas) == 0 {
+		return
+	}
+	if d.Guard == nil {
+		d.Guard = map[string]GuardTally{}
+	}
+	for key, delta := range deltas {
+		t := d.Guard[key]
+		t.Host, t.Account, t.App = delta.Host, delta.Account, delta.App
+		if t.Hours == nil {
+			t.Hours = map[string]GuardHour{}
+		}
+		h := t.Hours[hour]
+		h.Checked += delta.Checked
+		h.Watch += delta.Watch
+		h.Block += delta.Block
+		t.Hours[hour] = h
+		if len(delta.Groups) > 0 {
+			if t.Groups == nil {
+				t.Groups = map[string]int64{}
+			}
+			names := make([]string, 0, len(delta.Groups))
+			for g := range delta.Groups {
+				names = append(names, g)
+			}
+			sort.Strings(names)
+			for _, g := range names {
+				AddGroup(t.Groups, g, delta.Groups[g])
+			}
+		}
+		d.Guard[key] = t
+	}
+}
+
+// UpsertEdgeDay CAS-merges a flush into the box's day object for now's UTC
+// day and hour: read (etag), add, conditional put; on ErrCASConflict re-read
+// and retry, three attempts. An empty flush writes nothing.
+func UpsertEdgeDay(ctx context.Context, s release.Store, box string, now time.Time, f EdgeFlush) error {
+	if len(f.Rows) == 0 && len(f.Guard) == 0 {
 		return nil
 	}
 	date, hour := DayOf(now), HourLabel(now)
@@ -133,7 +247,7 @@ func UpsertEdgeDay(ctx context.Context, s release.Store, box string, now time.Ti
 		default:
 			return err
 		}
-		day.AddDeltas(hour, deltas)
+		day.AddFlush(hour, f)
 		out, err := json.Marshal(day)
 		if err != nil {
 			return err

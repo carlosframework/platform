@@ -399,7 +399,7 @@ func (x *fwScene) take(t *testing.T, host string) (annie, betty fwBox) {
 	})
 	box := func(m *UsageMeter, obs *memAnalytics, rec *lockedRecorder) fwBox {
 		var b fwBox
-		b.use = m.Drain()[host]
+		b.use = m.Drain().Rows[host]
 		all := obs.snap()
 		b.obs = all[x.obs[obs]:]
 		x.obs[obs] = len(all)

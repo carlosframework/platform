@@ -515,7 +515,7 @@ func perfTargets(fx *consoleFixture) map[string][]perfTarget {
 	// GET /upgrade has no parameter but is gated the same way (billingpage.go).
 	m["GET /upgrade"] = []perfTarget{{Path: "/upgrade", Expect: http.StatusNotFound}}
 	for _, tab := range []string{"account-review", "activity", "analytics", "availability", "errors",
-		"instances", "logs", "logs/data", "settings"} {
+		"instances", "logs", "logs/data", "protection", "protection/data", "settings"} {
 		m["GET /a/{sqid}/apps/{app}/"+tab] = ok(app + "/" + tab)
 	}
 	// The live door (analyticslive.go): the tab's numbers part and the

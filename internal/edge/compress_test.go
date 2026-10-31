@@ -487,7 +487,7 @@ func TestEdgeMetersCompressedBytes(t *testing.T) {
 	rec := httptest.NewRecorder()
 	e.ServeHTTP(rec, gzipReq("GET", "http://app.test/tokens.css"))
 
-	row, ok := m.Drain()["app.test"]
+	row, ok := m.Drain().Rows["app.test"]
 	if !ok {
 		t.Fatal("no usage row for app.test")
 	}

@@ -384,7 +384,7 @@ func TestPathRoutedRequestMetersAgainstTheTarget(t *testing.T) {
 		t.Fatalf("flipped request = %d %q, want 200 %q", code, got, body)
 	}
 
-	rows := meter.Drain()
+	rows := meter.Drain().Rows
 	row, ok := rows["go.tito.io"]
 	if !ok {
 		t.Fatalf("usage rows = %+v, want the TARGET route metered", rows)

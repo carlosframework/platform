@@ -35,6 +35,7 @@ var opRail = []opRailItem{
 	{Key: "metrics", Href: "/fleet/metrics", Label: "Metrics"},
 	{Key: "store", Href: "/fleet/store", Label: "Storage requests", StoreOnly: true},
 	{Key: "economics", Href: "/fleet/economics", Label: "Economics"},
+	{Key: "protection", Href: "/fleet/protection", Label: "Protection"},
 	{Key: "architecture", Href: "/fleet/architecture", Label: "Architecture"},
 }
 

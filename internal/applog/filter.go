@@ -23,6 +23,11 @@ type Filter struct {
 	Level  string
 	Grep   *regexp.Regexp    // matched against Msg
 	Fields map[string]string // every listed key must be present and equal
+	// Keep, when set, is one more test a record must pass: a predicate the
+	// fields above cannot say (the console's protection matches). Match
+	// runs it, so ReadWindow applies it inside the read, before any cap
+	// trims the window. It must be safe for concurrent use.
+	Keep func(Record) bool
 }
 
 // Match reports whether r survives f.
@@ -53,6 +58,9 @@ func (f Filter) Match(r Record) bool {
 		if r.Fields[k] != v {
 			return false
 		}
+	}
+	if f.Keep != nil && !f.Keep(r) {
+		return false
 	}
 	return true
 }

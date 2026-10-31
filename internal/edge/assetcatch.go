@@ -1082,9 +1082,14 @@ func (e *Edge) serveAssetFar(w http.ResponseWriter, r *http.Request, host string
 		// any answer written without reaching the home (a backhaul refusal,
 		// the no-key 503, a failed dial's 502). A request a hop delivered
 		// to the home is the home's to judge and record, as for any
-		// backhauled request (ordinary-backhaul parity).
-		if out != nil && out.guard != nil && out.guard.verdict != nil && (billed || !reached.Load()) {
-			e.observeRecords(rt, false, r, cw, out)
+		// backhauled request (ordinary-backhaul parity). The protection count
+		// follows the same rule, matched or not: one for every request this
+		// edge answered itself, none for one the home has to count.
+		if out != nil && out.guard != nil && (billed || !reached.Load()) {
+			if out.guard.verdict != nil {
+				e.observeRecords(rt, false, r, cw, out)
+			}
+			e.observeGuardCount(rt, out)
 		}
 	}()
 	// The hard and probe checks, as ServeHTTP runs them for a request this

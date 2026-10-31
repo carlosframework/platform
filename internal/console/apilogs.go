@@ -141,6 +141,13 @@ func logsFilterFromQuery(r *http.Request, now time.Time) (f applog.Filter, limit
 		}
 		f.Fields[k] = v
 	}
+	// protection=1 keeps the edge's protection matches only: the requests
+	// the Protection tab counts as caught (protectionLogRecord). It runs
+	// inside the read, so the collect cap and the limit apply to matches,
+	// never to the traffic around them.
+	if q.Get("protection") == "1" {
+		f.Keep = protectionLogRecord
+	}
 	limit = logsDefaultLimit
 	if v := q.Get("limit"); v != "" {
 		n, err := strconv.Atoi(v)

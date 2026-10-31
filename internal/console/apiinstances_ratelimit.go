@@ -2,7 +2,6 @@ package console
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -15,7 +14,6 @@ import (
 
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/ratelimit"
-	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/usage"
 )
 
@@ -167,68 +165,47 @@ func (s *Server) handleAPIInstanceRateLimitGet(w http.ResponseWriter, r *http.Re
 }
 
 // rateLimitCounts sums host's refusal counters over every box's edge day
-// objects for the 24 hours before now. The boxes are found the way the
-// usage sweep finds them (sweepUsage). Edge rows are hour buckets, so an
-// hour counts whole when any of it falls in the window: the counts can
-// reach up to an hour further back than Since, never less far.
+// objects for the 24 hours before now: the root boxes, and the boxes of the
+// fleets acct owns (readEdgeDays, read as acct's view, so another account's
+// fleet is never read). Edge rows are hour buckets, so an hour counts whole
+// when any of it falls in the window: the counts can reach up to an hour
+// further back than Since, never less far.
 //
-// A row counts only under this instance's own account and app. A host can
-// change hands, and the last owner's traffic is not the new owner's to see.
-// A row is labelled with its latest owner, and both accumulation stages (the
-// edge's UsageMeter and usage.EdgeDay.AddDeltas) reset its two refusal
+// A row counts only under this instance's own account and app, and a fleet
+// box's row only when acct owns that fleet (rowCounts). A host can change
+// hands, and the last owner's traffic is not the new owner's to see. A row
+// is labelled with its latest owner, and both accumulation stages (the
+// edge's UsageMeter and usage.EdgeDay.AddFlush) reset its two refusal
 // counters when that label changes (usage.EdgeRow.SetOwner), so a host
 // re-owned inside one hour shows the new owner only its own refusals.
 //
 // A missing day object is a box that served nothing that day. One that
-// does not decode is an error, never a zero.
+// does not decode is an error, never a zero: skipping it would report a
+// short total, which reads as fewer refusals.
 func (s *Server) rateLimitCounts(ctx context.Context, acct *Account, app, host string, now time.Time) (rateLimitCountsView, error) {
 	now = now.UTC()
 	since := now.Add(-24 * time.Hour)
 	out := rateLimitCountsView{Since: since.Format(time.RFC3339)}
-	boxes, err := s.cfg.Releases.ListDirs(ctx, usage.EdgeBoxesPrefix)
-	if err != nil {
-		return out, err
-	}
 	days := []string{usage.DayOf(since)}
 	if d := usage.DayOf(now); d != days[0] {
 		days = append(days, d)
 	}
-	for _, boxPrefix := range boxes {
-		box := strings.TrimSuffix(strings.TrimPrefix(boxPrefix, usage.EdgeBoxesPrefix), "/")
-		for _, date := range days {
-			key := usage.EdgeDayKey(box, date)
-			raw, _, err := s.cfg.Releases.Get(ctx, key)
-			if errors.Is(err, os.ErrNotExist) {
-				continue // the box served nothing that day
+	srcs, _, err := s.readEdgeDays(ctx, s.cfg.Releases, days, acct.Sqid)
+	if err != nil {
+		return out, err
+	}
+	for _, src := range srcs {
+		for hour, rows := range src.Day.Hours {
+			row, ok := rows[host]
+			if !ok || !rowCounts(src, row, acct.Sqid, app) {
+				continue
 			}
-			if err != nil {
-				return out, err
+			start, err := time.Parse("2006-01-02 15", src.Day.Date+" "+hour)
+			if err != nil || !start.Add(time.Hour).After(since) || start.After(now) {
+				continue
 			}
-			var ed usage.EdgeDay
-			// A day that cannot be read fails the whole answer: skipping it
-			// would report a short total, which reads as fewer refusals.
-			if err := json.Unmarshal(raw, &ed); err != nil {
-				return out, fmt.Errorf("parse %s: %w", key, err)
-			}
-			for hour, rows := range ed.Hours {
-				row, ok := rows[host]
-				if !ok {
-					continue
-				}
-				rowAcct := row.Account
-				if rowAcct == "" {
-					rowAcct = release.OpsAccount
-				}
-				if rowAcct != acct.Sqid || row.App != app {
-					continue
-				}
-				start, err := time.Parse("2006-01-02 15", date+" "+hour)
-				if err != nil || !start.Add(time.Hour).After(since) || start.After(now) {
-					continue
-				}
-				out.Shed += row.RateShed
-				out.Ceiling += row.RateCeiling
-			}
+			out.Shed += row.RateShed
+			out.Ceiling += row.RateCeiling
 		}
 	}
 	return out, nil

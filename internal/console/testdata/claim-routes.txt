@@ -27,6 +27,8 @@ route GET /a/{sqid}/apps/{app}/instances/{host}
 route GET /a/{sqid}/apps/{app}/logs
 route GET /a/{sqid}/apps/{app}/logs/data
 route GET /a/{sqid}/apps/{app}/pipeline
+route GET /a/{sqid}/apps/{app}/protection
+route GET /a/{sqid}/apps/{app}/protection/data
 route GET /a/{sqid}/apps/{app}/releases
 route GET /a/{sqid}/apps/{app}/settings
 route GET /a/{sqid}/apps/{app}/settings/{section}
@@ -125,6 +127,8 @@ route GET /fleet/index
 route GET /fleet/metrics
 route GET /fleet/people
 route GET /fleet/people/{address}
+route GET /fleet/protection
+route GET /fleet/protection/data
 route GET /fleet/store
 route GET /healthz
 route GET /invite/{token}

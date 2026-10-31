@@ -17,8 +17,13 @@
       <option value=""{{if eq .LogStream ""}} selected{{end}}>everything</option>
       <option value="app"{{if eq .LogStream "app"}} selected{{end}}>app output</option>
       <option value="platform"{{if eq .LogStream "platform"}} selected{{end}}>platform events</option>
+      {{/* A stream the list does not offer (the Protection tab links to
+           edge) stays selected, as since does below. With protection=1 it
+           is the protection matches. */}}
+      {{if and (ne .LogStream "") (ne .LogStream "app") (ne .LogStream "platform")}}<option value="{{.LogStream}}" selected>{{if and .LogProtection (eq .LogStream "edge")}}protection matches{{else}}{{.LogStream}}{{end}}</option>{{end}}
     </select>
   </label>
+  {{if .LogProtection}}<input type="hidden" name="protection" value="1">{{end}}
   <label>from the last
     <select name="since">
       {{if and (ne .LogSince "15m") (ne .LogSince "1h") (ne .LogSince "6h") (ne .LogSince "24h") (ne .LogSince "168h")}}<option value="{{.LogSince}}" selected>{{.LogSince}}</option>{{end}}
@@ -78,6 +83,14 @@ site served from files alone has no app output.</p>
   var following = false;
   var generation = 0;
   var dirty = false;
+  // The protection filter goes with the edge stream: choosing another
+  // stream drops it, choosing edge again brings it back.
+  var protection = form.querySelector('input[name="protection"]');
+  if (protection && form.elements.stream) {
+    form.elements.stream.addEventListener("change", function () {
+      protection.disabled = form.elements.stream.value !== "edge";
+    });
+  }
   var activeQuery = new URLSearchParams(new FormData(form));
 
   function setFollowing(on) {

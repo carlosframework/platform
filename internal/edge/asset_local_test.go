@@ -877,7 +877,7 @@ func TestHomeFillAcknowledgesAndSkipsTheMeter(t *testing.T) {
 	if hitExp != exp || hit.Body.String() != laBody || s.b.n.Load() != 1 {
 		t.Fatalf("home hit = %q expiry %d, backend saw %d", hit.Body.String(), hitExp, s.b.n.Load())
 	}
-	if row, ok := m.Drain()[laHost]; ok && (row.Requests != 0 || row.BytesOut != 0) {
+	if row, ok := m.Drain().Rows[laHost]; ok && (row.Requests != 0 || row.BytesOut != 0) {
 		t.Fatalf("the home metered an acknowledged fill: %+v", row)
 	}
 	if n := s.lruLen(); n != 0 {
@@ -887,7 +887,7 @@ func TestHomeFillAcknowledgesAndSkipsTheMeter(t *testing.T) {
 
 func wantMeteredHop(t *testing.T, m *UsageMeter) {
 	t.Helper()
-	row := m.Drain()[laHost]
+	row := m.Drain().Rows[laHost]
 	if row.Requests != 1 || row.HopRequests != 1 {
 		t.Fatalf("row = %+v, want one metered hop", row)
 	}
@@ -933,7 +933,7 @@ func TestHomeFillUncacheableIsAcknowledgedWithZeroExpiry(t *testing.T) {
 	if st := s.store.Stats(); st.Entries != 0 {
 		t.Fatalf("stored %+v", st)
 	}
-	if row, ok := m.Drain()[laHost]; ok && row.Requests != 0 {
+	if row, ok := m.Drain().Rows[laHost]; ok && row.Requests != 0 {
 		t.Fatalf("the home metered an acknowledged fill: %+v", row)
 	}
 }
@@ -1014,7 +1014,7 @@ func TestAssetHitsPassThePlanThrottle(t *testing.T) {
 	if refused != 1 {
 		t.Fatalf("%d hits refused past the throttle's burst, want 1", refused)
 	}
-	if row := m.Drain()[laHost]; row.PlanThrottled != 1 {
+	if row := m.Drain().Rows[laHost]; row.PlanThrottled != 1 {
 		t.Fatalf("row = %+v, want one plan-throttle refusal metered", row)
 	}
 }
@@ -1100,7 +1100,7 @@ func TestHomeFillWaiterRefusedByTheRateLimitIsAcknowledged(t *testing.T) {
 		t.Fatalf("the refused waiter's 429 carries expiry %q ack %q, want an acknowledgement with expiry 0",
 			exp, rec.Header().Get(assetAckHeader))
 	}
-	if row, ok := m.Drain()[laHost]; ok && row.Requests != 0 {
+	if row, ok := m.Drain().Rows[laHost]; ok && row.Requests != 0 {
 		t.Fatalf("the home billed an acknowledged fill: %+v", row)
 	}
 }
@@ -1220,7 +1220,7 @@ func TestHomeFillMeetsThePlanThrottle(t *testing.T) {
 	if refused != 1 {
 		t.Fatalf("%d fill hops refused past the throttle's burst, want 1", refused)
 	}
-	if row := m.Drain()[laHost]; row.PlanThrottled != 1 || row.Requests != 1 || row.HopRequests != 1 {
+	if row := m.Drain().Rows[laHost]; row.PlanThrottled != 1 || row.Requests != 1 || row.HopRequests != 1 {
 		t.Fatalf("row = %+v, want the one refusal metered as a hop with its plan-throttle count", row)
 	}
 	if n := s.b.n.Load(); n != 1 {

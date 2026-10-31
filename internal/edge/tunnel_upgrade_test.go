@@ -246,7 +246,9 @@ func TestOldBoxKeepsThe502(t *testing.T) {
 	if err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
 		t.Fatalf("registration = %v, %v; want 101", resp, err)
 	}
-	go tunnelclient.ServeWith(conn, box, tunnelclient.DefaultLimits)
+	// The hub writes the h2 preface straight after the 101, so br may
+	// already hold it: the box serves what br over-read first.
+	go tunnelclient.ServeWith(&readerConn{Conn: conn, r: io.MultiReader(br, conn)}, box, tunnelclient.DefaultLimits)
 	waitForTunnelState(t, hub.tunnels, "away/box-2", "connected", e2eReconnectBound)
 	if tc := hub.tunnels.channel("away/box-2"); tc == nil || tc.caps != "" {
 		t.Fatalf("away/box-2 = %+v, want a channel with no caps", tc)

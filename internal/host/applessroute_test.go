@@ -187,7 +187,7 @@ func TestLogshipAndAnalyticsDropAppLessRecords(t *testing.T) {
 	am := analytics.NewMeter(t.TempDir(), "box1", func() time.Time { return now })
 	am.Observe(analytics.Obs{Acct: "bab", App: "", Host: "proof.example.com", Method: "GET", Status: 502, Path: "/", When: now})
 	am.Observe(analytics.Obs{Acct: "bab", App: "web", Host: "web.example.com", Method: "GET", Status: 200, ContentType: "text/html", Path: "/", UA: "Mozilla/5.0 Safari", ClientIP: "1.2.3.4", Bytes: 10, When: now})
-	none := func() map[string]usage.EdgeRow { return nil }
+	none := func() usage.EdgeFlush { return usage.EdgeFlush{} }
 	for i := 0; i < 2; i++ { // a second flush proves the bad delta was not re-queued
 		if err := usageFlush(ctx, s, s, "box1", none, am, now); err != nil {
 			t.Fatal(err)

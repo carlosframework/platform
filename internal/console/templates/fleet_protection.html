@@ -1,0 +1,60 @@
+{{/* /fleet/protection: what the edge guard did across every app, for the
+     last 7 or 30 whole UTC days. The words are the Protection copy deck's
+     (PT-C40 to PT-C43, and the per-app tab's for what is shown alike). The
+     operator shell carries none of the customer console's Analytics
+     styles, so the page is the shell's own parts: tabs, callouts, a table. */}}
+{{define "fleet_protection"}}{{template "op_top" .}}
+{{template "op_page_header" (opHeader "Protection" "")}}
+{{with .FleetProtection}}
+{{template "op_seg_tabs" .Tabs}}
+{{/* A failed read stands alone: no headline, no table and no zeros. */}}
+{{if .Err}}<div rst-callout rst-tone="negative"><span rst-callout-ic aria-hidden="true">{{icon "triangle-alert"}}</span><div rst-callout-body><p>{{.Err}}</p></div></div>
+{{else}}
+{{/* Nothing checked across the platform says no headline: a count of
+     nothing caught would claim requests nobody counted. */}}
+{{if .Sum.Checked}}<p><strong>In the last {{.Days}} days, {{count .Caught}} requests across {{len .Rows}} apps looked like attacks.</strong></p>
+{{if .Caught}}<p co-note>That's {{.Share}} of the {{count .Sum.Checked}} requests protection checked.</p>{{end}}{{end}}
+{{if .Unread}}<div rst-callout rst-tone="negative"><span rst-callout-ic aria-hidden="true">{{icon "triangle-alert"}}</span><div rst-callout-body><p>These fleets' counts could not be read and are left out: {{.Unread}}.</p></div></div>{{end}}
+<div rst-card class="co-table-wrap">
+<table co-table>
+  <tr><th scope="col">Account</th><th scope="col">App</th><th scope="col">Caught</th><th scope="col">Blocked</th><th scope="col">Share</th></tr>
+  {{range .Rows}}
+  <tr>
+    <td>{{.Account}}</td>
+    <td>{{.App}}</td>
+    <td>{{count .Caught}}</td>
+    <td>{{count .Block}}</td>
+    <td>{{.Share}}</td>
+  </tr>
+  {{end}}
+</table>
+</div>
+{{if .Caught}}
+<div rst-box-head><h2 id="pt-days">Day by day</h2></div>
+<div rst-card class="co-table-wrap">
+<table co-table aria-labelledby="pt-days">
+  <tr><th scope="col"></th><th scope="col">blocked</th><th scope="col">recorded</th></tr>
+  {{range .DayRows}}
+  <tr>
+    <th scope="row">{{.Date}}</th>
+    <td>{{count .Block}}</td>
+    <td>{{count .Watch}}</td>
+  </tr>
+  {{end}}
+</table>
+</div>
+<div rst-box-head><h2 id="pt-groups">What they were after</h2></div>
+<div rst-card class="co-table-wrap">
+<table co-table aria-labelledby="pt-groups">
+  {{range .Groups}}
+  <tr>
+    <th scope="row">{{.Label}}</th>
+    <td>{{count .Value}}</td>
+  </tr>
+  {{end}}
+</table>
+</div>
+{{end}}
+{{end}}
+{{end}}
+{{template "op_bottom" .}}{{end}}
