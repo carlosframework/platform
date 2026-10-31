@@ -41,8 +41,9 @@ func (p *Provider) PrepareCustomer(accountSqid, key string) (billing.Prepared, e
 
 // PrepareCheckout encodes a Checkout Session create: subscription mode in
 // the request's currency, its line items by price id, Adaptive Pricing
-// off, the billing address required and saved on the customer, automatic
-// tax, the provider-time expiry, the success and cancel URLs, the purchase
+// off, the billing address required and saved on the customer, the
+// customer's name saved and an optional tax id collected (so Stripe Tax can
+// reverse charge an EU business), automatic tax, the provider-time expiry, the success and cancel URLs, the purchase
 // metadata on the session and on the subscription it makes, and either the
 // resolved coupon (req.Coupon) or promotion codes.
 func (p *Provider) PrepareCheckout(req billing.CheckoutRequest) (billing.Prepared, error) {
@@ -68,6 +69,15 @@ func (p *Provider) PrepareCheckout(req billing.CheckoutRequest) (billing.Prepare
 	}
 	form.Set("billing_address_collection", "required")
 	form.Set("customer_update[address]", "auto")
+	// Optional VAT number: Stripe Tax applies reverse charge when an EU
+	// business that gives one is eligible for it (never for a domestic sale,
+	// which keeps VAT). tax_id_collection[required] stays unset (it
+	// defaults to never). Stripe requires customer_update[name]=auto beside
+	// tax_id_collection when the session has a customer, as ours always
+	// does. These ride only on a newly prepared request: Send resends a
+	// stored Prepared's bytes as they are.
+	form.Set("customer_update[name]", "auto")
+	form.Set("tax_id_collection[enabled]", "true")
 	form.Set("expires_at", strconv.FormatInt(req.ExpiresAt.Unix(), 10))
 	return prepared(billing.PreparedCheckout, "/v1/checkout/sessions", form, req.IdempotencyKey)
 }

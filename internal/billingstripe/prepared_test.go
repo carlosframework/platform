@@ -259,7 +259,8 @@ func TestPrepareCheckoutCarriesResolvedCoupon(t *testing.T) {
 		"line_items[0][price]": {"price_p"}, "line_items[0][quantity]": {"1"},
 		"line_items[1][price]": {"price_a"}, "line_items[1][quantity]": {"2"},
 		"adaptive_pricing[enabled]": {"false"}, "billing_address_collection": {"required"},
-		"customer_update[address]": {"auto"}, "automatic_tax[enabled]": {"true"},
+		"customer_update[address]": {"auto"}, "customer_update[name]": {"auto"},
+		"tax_id_collection[enabled]": {"true"}, "automatic_tax[enabled]": {"true"},
 		"expires_at":  {strconv.FormatInt(providerDate.Add(time.Hour).Unix(), 10)},
 		"success_url": {req.SuccessURL}, "cancel_url": {req.CancelURL},
 		"allow_promotion_codes":  {"true"},
@@ -289,6 +290,65 @@ func TestPrepareCheckoutCarriesResolvedCoupon(t *testing.T) {
 	again, _ := other.PrepareCheckout(req)
 	if string(again.Body) != string(house.Body) {
 		t.Errorf("the provider's configured coupon changed the prepared bytes")
+	}
+}
+
+// A Checkout create prepared before tax_id_collection existed is stored
+// with its bytes and resent as they are: Send never re-encodes a Prepared,
+// so the new fields reach only newly prepared requests.
+func TestSendStoredCheckoutWithoutTaxIDFieldsIsUnchanged(t *testing.T) {
+	var c capture
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got := c.add(r)
+		fmt.Fprint(w, okBody(got.path))
+	}))
+	defer srv.Close()
+	p := prepProvider(t, srv.URL, nil)
+
+	// The body PrepareCheckout produced before this change, frozen.
+	stored := billing.Prepared{
+		Kind: billing.PreparedCheckout, Method: http.MethodPost, Path: "/v1/checkout/sessions", Key: "key-checkout-1",
+		Body: []byte("adaptive_pricing%5Benabled%5D=false&allow_promotion_codes=true&automatic_tax%5Benabled%5D=true" +
+			"&billing_address_collection=required&cancel_url=https%3A%2F%2Fconsole.example.com%2Fbilling" +
+			"&currency=usd&customer=cus_1&customer_update%5Baddress%5D=auto&expires_at=1792933200" +
+			"&line_items%5B0%5D%5Bprice%5D=price_p&line_items%5B0%5D%5Bquantity%5D=1" +
+			"&line_items%5B1%5D%5Bprice%5D=price_a&line_items%5B1%5D%5Bquantity%5D=2" +
+			"&metadata%5Baccount_sqid%5D=bab&metadata%5Bcheckout_intent%5D=ci_1&metadata%5Bcurrency%5D=usd" +
+			"&metadata%5Bprice_book%5D=example-v1&mode=subscription" +
+			"&subscription_data%5Bmetadata%5D%5Baccount_sqid%5D=bab&subscription_data%5Bmetadata%5D%5Bcheckout_intent%5D=ci_1" +
+			"&subscription_data%5Bmetadata%5D%5Bcurrency%5D=usd&subscription_data%5Bmetadata%5D%5Bprice_book%5D=example-v1" +
+			"&success_url=https%3A%2F%2Fconsole.example.com%2Fbilling%3Fdone%3D1"),
+	}
+	want := string(stored.Body)
+	if _, err := p.Send(context.Background(), stored); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.last(); string(got.body) != want || got.key != "key-checkout-1" {
+		t.Errorf("stored create was altered:\n got %q\nwant %q", got.body, want)
+	}
+	if string(stored.Body) != want {
+		t.Errorf("Send changed the stored body")
+	}
+
+	// A newly prepared request carries the new fields, and differs from the
+	// stored one by exactly those two.
+	fresh, err := p.PrepareCheckout(checkoutRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fv, _ := url.ParseQuery(string(fresh.Body))
+	sv, _ := url.ParseQuery(want)
+	for _, k := range []string{"customer_update[name]", "tax_id_collection[enabled]"} {
+		if fv.Get(k) == "" || sv.Has(k) {
+			t.Errorf("%s: fresh %q, stored %q", k, fv.Get(k), sv.Get(k))
+		}
+		fv.Del(k)
+	}
+	if fv.Encode() != sv.Encode() {
+		t.Errorf("fresh and stored differ by more than the new fields:\n %s\n %s", fv.Encode(), sv.Encode())
+	}
+	if fv.Has("tax_id_collection[required]") {
+		t.Errorf("tax id collection must stay optional")
 	}
 }
 
