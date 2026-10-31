@@ -74,6 +74,8 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	"fmtTime": func(t time.Time) string { return t.UTC().Format("2006-01-02 15:04 UTC") },
 	// billingText is a billing page string (billingpage_copy.go).
 	"billingText": func(key string) string { return billingCopy[key] },
+	// alertText is an Alerts page or alert door string (alertpages.go).
+	"alertText": alertText,
 	// until renders a future horizon the way the cards speak: "~4h", never a
 	// timestamp — the safety-delay strip's "goes live ~4h" and Task 6's
 	// summary strip both read it this way.
@@ -608,6 +610,15 @@ type Config struct {
 	// crash never leaves an upload behind for good. "" = the OS temp dir,
 	// not cleared (tests).
 	GeoipStagingDir string
+	// AlertSealKeyPath is the connector seal's key file (alertseal.go,
+	// fleet alerts spec §5.1): beside console.db, never inside it, so a
+	// replica or backup of the database alone cannot open a Slack URL.
+	AlertSealKeyPath string
+	// AlertEngineBeatPath is the beat file the alert engine replaces after
+	// each pass (alertwatch.go), which the console box's agent watches as
+	// CARLOS_ALERT_ENGINE_BEAT (fleet alerts spec §8). "" writes none
+	// (tests).
+	AlertEngineBeatPath string
 	// The GeoIP feed (geoip spec §10.1): CONSOLE_GEOIP_FEED and, for
 	// GeoLite2, the MaxMind account and key. BoxLabel is this console's
 	// box, named in feed.json so only that box's mirror alerts on feed
@@ -995,8 +1006,25 @@ type Server struct {
 	// jobs is what each claim worker's runs last did (jobs.go), for the
 	// operator pages. Made before registerClaimWorkers declares the workers.
 	jobs *jobRegistry
-	// alertsNow is what the alert watcher last read as firing (alertnow.go).
+	// alertsNow is what the alert engine last saw firing (alertnow.go).
 	alertsNow *alertNow
+	// alertEngine is the alert engine's state between passes
+	// (alertwatch.go). Only the engine's worker touches it, one pass at a
+	// time.
+	alertEngine alertEngineState
+	// The alert senders (alertnotify.go). alertHTTP is built once, on first
+	// use, as newAlertHTTPClient(refusedAddr); a test sets it first.
+	// alertSeal opens connector targets once the engine has read its key;
+	// nil until then, and every sealed target is unusable meanwhile.
+	// alertTests is each connector's test sends in the last hour.
+	// alertClock is time.Now outside tests, and alertPassBudget 0 (one
+	// drain pass's alertPassBudget) outside tests.
+	alertHTTP       *http.Client
+	alertHTTPOnce   sync.Once
+	alertSeal       atomic.Pointer[connectorSeal]
+	alertTests      alertTestWindow
+	alertClock      func() time.Time
+	alertPassBudget time.Duration
 	// perf records every request but /healthz; handler is the mux wrapped
 	// in its middleware, and is what serveAdmitted serves (NewServer).
 	perf    *perf.Recorder
@@ -1135,9 +1163,10 @@ type Server struct {
 	policyBeforeLock func(sqid, app string)
 	policyListedN    uint64
 	policyDiscovered map[[2]string]bool
-	// sendApp is how the alert watcher (alertwatch.go) delivers keymail:
-	// km.SendApp in production, a capture in tests. A field rather than a
-	// direct call so an alertPass assertion needs no keymail server.
+	// sendApp is how the per-operator notices (claim_runtime.go,
+	// storenotify.go) deliver keymail: km.SendApp in production, a capture
+	// in tests. A field rather than a direct call so a test needs no
+	// keymail server.
 	sendApp func(ctx context.Context, token, to, subject, body string) (string, error)
 	// Invite delivery (handleInvite): Keymail federation first, then the
 	// console's own email. Fields so tests can substitute and shrink them.
@@ -1731,7 +1760,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		s.sendApp = s.km.SendApp
 		s.sendFederated = s.km.SendFederated
 	}
-	// No goroutine is started here: StartAlertWatcher is serve()'s job, so a
+	// No goroutine is started here: StartAlertEngine is serve()'s job, so a
 	// test that constructs a Server gets a Server and nothing else.
 	s.registerRoute("GET /{$}", s.handleHome)
 	s.registerRoute("GET /static/{hash}/{file...}", s.handleStatic)
@@ -1757,6 +1786,27 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.registerRoute("POST /fleet/store/{account}/{decision}", s.handleStoreDecisionPage)
 	s.registerRoute("POST /a/{sqid}/store/apply", s.handleStoreApplyPage)
 	s.registerRoute("GET /fleet/metrics", s.handleFleetMetrics)
+	// Fleet alerts (alertpages.go): the operator pages, same gate. Their
+	// writes are registered without a method, as the economics doors below
+	// are and for the same reason: a wrong method answers the unknown
+	// route's 404, never a 405 that says the door is there.
+	s.registerRoute("GET /fleet/alerts", s.handleFleetAlerts)
+	s.registerRoute("GET /fleet/alerts/history", s.handleFleetAlertHistory)
+	s.registerRoute("/fleet/alerts/connectors", s.handleAlertConnectorAdd)
+	s.registerRoute("/fleet/alerts/connectors/{id}/test", s.handleAlertConnectorTest)
+	s.registerRoute("/fleet/alerts/connectors/{id}/confirm-link", s.handleAlertConnectorConfirmLink)
+	s.registerRoute("/fleet/alerts/connectors/{id}/delete", s.handleAlertConnectorDelete)
+	s.registerRoute("/fleet/alerts/rules/{rule}", s.handleAlertRuleSave)
+	// The links alert messages carry, public: the token is the credential.
+	// Each GET shows a page and acts on nothing; only the POST acts, so a
+	// scanner that opens every link in a mail changes nothing.
+	s.registerRoute("GET /alerts/confirm/{token}", s.handleAlertConfirmPage)
+	s.registerRoute("POST /alerts/confirm/{token}", s.handleAlertConfirm)
+	s.registerRoute("GET /alerts/unsubscribe/{token}", s.handleAlertUnsubscribePage)
+	s.registerRoute("POST /alerts/unsubscribe/{token}", s.handleAlertUnsubscribe)
+	s.registerRoute("GET /alerts/snooze/{token}", s.handleAlertSnoozePage)
+	s.registerRoute("POST /alerts/snooze/{token}", s.handleAlertSnooze)
+	s.registerRoute("GET /alerts/signing-key", s.handleAlertSigningKey)
 	s.registerRoute("GET /fleet/economics", s.handleEconomics)
 	// The operator's Protection page (protectionview.go) and its JSON door:
 	// what the edge guard did across every app. Operators only, as Economics.
@@ -2430,6 +2480,11 @@ type page struct {
 	// alerts are the normal, healthy, empty state, not an error.
 	Metrics      []BoxMetricsView
 	MetricAlerts []AlertRow
+
+	// The Alerts pages and the alert token doors (alertpages.go).
+	Alerts       *alertsView
+	AlertHistory *alertHistoryView
+	AlertDoor    *alertDoorView
 
 	// The Console speed tables on /fleet/metrics (perfspeed.go): pages
 	// (GET and HEAD) and changes (every other method). Then the S3

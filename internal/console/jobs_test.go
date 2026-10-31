@@ -31,10 +31,12 @@ import (
 // unchanged). Not listed: deliver, which returns every failure it logs
 // (its fallback lines are not failures); audit and auditActivity, which take
 // no ctx and are called from some 180 sites; domainHostPolicy's account
-// lookup, which fails closed and takes no ctx.
+// lookup, which fails closed and takes no ctx; openAlertSeal, whose unusable
+// key is a job note rather than a failure (ruling R-21).
 var jobPassFuncs = map[string][]string{
-	"StartHostReports":       {"localHostReport", "putHostReport"},
-	"StartAlertWatcher":      {"alertPass", "alertRule", "alertDueFor", "alertDue", "recordAlertSeenFor", "recordAlertSeen"},
+	"StartHostReports": {"localHostReport", "putHostReport"},
+	"StartAlertEngine": {"alertEnginePass", "alertEngineStep", "boxAlertSignals", "heartbeatSignals", "alertReadFailed",
+		"alertSnoozed", "alertEmitRows", "noteUnreachableOperators", "writeAlertEngineBeat"},
 	"StartGeoipJobs":         {"geoipPass"},
 	"PublishMovesConsole":    {"PublishMovesConsole"},
 	"StartClaimRecoveryPass": {"RunClaimRecoveryPass", "runClaimRecoveryPassBody"},
@@ -172,7 +174,7 @@ func TestPanickingPassIsRecordedAndTheJobRunsAgain(t *testing.T) {
 	fx := newConsoleFixture(t)
 	errc := make(chan error, 1)
 	go func() {
-		errc <- fx.srv.jobs.Run(context.Background(), "StartAlertWatcher", func(context.Context) error {
+		errc <- fx.srv.jobs.Run(context.Background(), "StartAlertEngine", func(context.Context) error {
 			var m map[string]int
 			m["boom"]++ // a nil map write: a runtime panic
 			return nil
@@ -181,14 +183,14 @@ func TestPanickingPassIsRecordedAndTheJobRunsAgain(t *testing.T) {
 	if err := <-errc; err == nil || !strings.HasPrefix(err.Error(), "panic: ") {
 		t.Fatalf("Run returned %v, want the panic as an error", err)
 	}
-	st, _ := jobStatusOf(fx.srv, "StartAlertWatcher")
+	st, _ := jobStatusOf(fx.srv, "StartAlertEngine")
 	if st.State != JobFailed || !strings.HasPrefix(st.Err, "panic: ") || st.LastRan.IsZero() {
 		t.Fatalf("after a panicking run: %+v, want Failed with the panic and a finish time", st)
 	}
-	if err := fx.srv.jobs.Run(context.Background(), "StartAlertWatcher", fx.srv.alertPass); err != nil {
+	if err := fx.srv.jobs.Run(context.Background(), "StartAlertEngine", fx.srv.alertEnginePass); err != nil {
 		t.Fatal(err)
 	}
-	if st, _ := jobStatusOf(fx.srv, "StartAlertWatcher"); st.State != JobOK {
+	if st, _ := jobStatusOf(fx.srv, "StartAlertEngine"); st.State != JobOK {
 		t.Fatalf("the run after the panic = %+v, want OK", st)
 	}
 }
@@ -330,7 +332,7 @@ func TestSwallowedFailureInASharedHelperFailsTheRun(t *testing.T) {
 func TestJobNoteIsTheFirstLineCappedAndEscaped(t *testing.T) {
 	ran := time.Date(2026, 10, 26, 9, 30, 0, 0, time.UTC)
 	rows := opJobRows([]JobStatus{
-		{Name: "StartAlertWatcher", State: JobFailed, LastRan: ran, Err: "<b>disk</b> full\nsecond line"},
+		{Name: "StartAlertEngine", State: JobFailed, LastRan: ran, Err: "<b>disk</b> full\nsecond line"},
 		{Name: "StartInfraPass", State: JobFailed, LastRan: ran, Err: "  " + strings.Repeat("é", 500) + "  "},
 		{Name: "StartHostReports", State: JobOK, LastRan: ran},
 		{Name: "StartScanPass", State: JobNotRun},
@@ -657,18 +659,18 @@ func TestSwallowedAlertFailureShowsAsFailed(t *testing.T) {
 	if _, err := fx.rel.Put(context.Background(), "alerts/boxes/box-1.json", []byte("{not json"), ""); err != nil {
 		t.Fatal(err)
 	}
-	st := runWorkerUntilRan(t, fx, "StartAlertWatcher")
+	st := runWorkerUntilRan(t, fx, "StartAlertEngine")
 	if st.State != JobFailed {
-		t.Fatalf("alert checks = %+v, want Failed", st)
+		t.Fatalf("alert engine = %+v, want Failed", st)
 	}
 	if !strings.Contains(st.Err, "alerts/boxes/box-1.json") {
-		t.Errorf("alert checks error %q does not name the unparsable key", st.Err)
+		t.Errorf("alert engine error %q does not name the unparsable key", st.Err)
 	}
 
 	// The second half (Task 9): the dashboard lists the failed job, with
 	// its link to Boxes' jobs table, and its jobs table shows it Failed.
 	c := signInOperator(t, fx)
-	label := jobLabels["StartAlertWatcher"]
+	label := jobLabels["StartAlertEngine"]
 	body := dashGet(t, fx, c)
 	item := `<code>` + label + `</code> failed on its last run. <a href="/fleet/boxes#jobs">Background jobs</a>`
 	if !strings.Contains(strings.Join(dashItems(t, body), "\n"), item) {
@@ -685,12 +687,12 @@ func TestSwallowedAlertFailureShowsAsFailed(t *testing.T) {
 // deployment drops out.
 func TestWorkerRunsReachTheRegistry(t *testing.T) {
 	fx := newConsoleFixture(t)
-	if st, ok := jobStatusOf(fx.srv, "StartAlertWatcher"); !ok || st.State != JobNotRun {
+	if st, ok := jobStatusOf(fx.srv, "StartAlertEngine"); !ok || st.State != JobNotRun {
 		t.Fatalf("before the worker starts: %+v (present %v), want Not run yet", st, ok)
 	}
-	st := runWorkerUntilRan(t, fx, "StartAlertWatcher")
+	st := runWorkerUntilRan(t, fx, "StartAlertEngine")
 	if st.State != JobOK && st.State != JobFailed {
-		t.Fatalf("alert checks = %+v after a run", st)
+		t.Fatalf("alert engine = %+v after a run", st)
 	}
 	if st.LastRan.IsZero() {
 		t.Error("a recorded run has no finish time")
@@ -733,9 +735,7 @@ func TestJobRegistryNilIsUsable(t *testing.T) {
 	}
 
 	var a *alertNow
-	a.setBox("box", nil, time.Now())
-	a.keepOnly(nil)
-	a.markKnown()
+	a.set([]FiringAlert{{Box: "box", Rule: "disk", Since: time.Now()}})
 	if alerts, known := a.Firing(); alerts != nil || known {
 		t.Fatalf("nil alertNow Firing = %v, %v; want nothing known", alerts, known)
 	}

@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -105,7 +106,8 @@ type pagePayload struct {
 }
 
 // Page sends one page to every configured sink: the webhook gets
-// {"kind":"page","level","subject","body"}, SNS the subject (made to fit
+// {"kind":"page","level","subject","body"} (or SlackBody when it is a Slack
+// incoming webhook, IsSlackWebhook), SNS the subject (made to fit
 // SNS's rules) and the body, with the level as a message attribute so a
 // subscription can filter on it. The caller's subject and body are the
 // whole message: no URL, ARN or credential is added here, and the caller
@@ -121,7 +123,13 @@ func (s *Sinks) Page(ctx context.Context, level, subject, body string) error {
 	}
 	var errs []error
 	if s.HasWebhook() {
-		b, err := json.Marshal(pagePayload{Kind: "page", Level: level, Subject: subject, Body: body})
+		var b []byte
+		var err error
+		if IsSlackWebhook(s.WebhookURL) {
+			b = SlackBody(subject, body)
+		} else {
+			b, err = json.Marshal(pagePayload{Kind: "page", Level: level, Subject: subject, Body: body})
+		}
 		if err == nil {
 			err = s.PostWebhook(b)
 		}
@@ -219,13 +227,50 @@ func FromEnv(ctx context.Context, getenv func(string) string, newClient func(con
 	return s
 }
 
+// IsSlackWebhook is whether u is a Slack incoming webhook: https on
+// hooks.slack.com. Slack rejects any body but its own, so a box or console
+// pointed at one sends SlackBody instead of its own JSON (fleet alerts spec
+// §8). A look-alike host or a plain-http URL is not one.
+func IsSlackWebhook(u string) bool {
+	p, err := url.Parse(strings.TrimSpace(u))
+	return err == nil && p.Scheme == "https" && strings.EqualFold(p.Hostname(), "hooks.slack.com")
+}
+
+// slackEscaper escapes the three characters Slack reads as markup in text,
+// as Slack documents: without it a "<channel>" in a message vanishes and a
+// "<!channel>" pings everyone in the channel.
+var slackEscaper = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+
+// SlackBody is a Slack incoming-webhook body: {"text":"*<subject>*\n<body>"},
+// the subject in bold over the body.
+func SlackBody(subject, body string) []byte {
+	b, _ := json.Marshal(struct {
+		Text string `json:"text"`
+	}{"*" + slackEscaper.Replace(subject) + "*\n" + slackEscaper.Replace(body)})
+	return b
+}
+
 // PostJSON is the production webhook post: a 5 second POST with a JSON
-// content type. Any non-2xx status is an error.
-func PostJSON(url string, body []byte) error {
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Post(url, "application/json", bytes.NewReader(body))
+// content type. Any non-2xx status is an error. It follows no redirect: the
+// 3xx is the answer, and an error, so a body meant for one URL is never
+// re-sent somewhere the operator did not configure.
+//
+// Its errors never carry the URL. A Slack incoming-webhook path is the
+// secret that lets anyone post to the channel, and callers log these
+// errors, so the *url.Error the client returns (whose text is the method,
+// the whole URL and the cause) is cut down to its cause.
+func PostJSON(endpoint string, body []byte) error {
+	client := &http.Client{
+		Timeout:       5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	resp, err := client.Post(endpoint, "application/json", bytes.NewReader(body))
 	if err != nil {
-		return err
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			return fmt.Errorf("webhook: post: %w", ue.Err)
+		}
+		return fmt.Errorf("webhook: post failed")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {

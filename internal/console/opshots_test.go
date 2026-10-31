@@ -32,6 +32,8 @@ var opShotPages = []struct{ name, path string }{
 	{"accounts", "/fleet/people?show=accounts"},
 	{"activity", "/fleet/activity"},
 	{"metrics", "/fleet/metrics"},
+	{"alerts", "/fleet/alerts"},
+	{"alerts-history", "/fleet/alerts/history"},
 	{"economics", "/fleet/economics"},
 	{"economics-accounts", "/fleet/economics/accounts"},
 	{"architecture", "/fleet/architecture"},

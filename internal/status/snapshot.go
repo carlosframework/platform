@@ -73,6 +73,9 @@ type Probes struct {
 	// "never asked / couldn't tell", and like every other nil here it must
 	// publish as null: a box that can't answer is not a box that is fine.
 	AdoptRunning *bool
+	// DiskFullETAHours is the disk forecast's hours to full while growing,
+	// nil otherwise (BoxMetrics.DiskFullETAHours).
+	DiskFullETAHours *float64
 	// ConfigPathRunning is whether this box's config-sync trigger unit
 	// (carlos-adopt.path) is ACTIVE — the issue #44 sibling of AdoptRunning,
 	// with the identical failure mode behind it: enabled writes a symlink,
@@ -548,6 +551,11 @@ type BoxMetrics struct {
 	Platform      string       `json:"platform,omitempty"`       // runtime.GOOS-runtime.GOARCH
 	SystemChannel string       `json:"system_channel,omitempty"` // CARLOS_SYSTEM_CHANNEL
 	System        *SystemState `json:"system,omitempty"`         // last self-update outcome
+	// DiskFullETAHours is the box's own forecast of hours until the data
+	// volume is full, present only while the fitted trend is growing (fleet
+	// alerts spec §7.2). Absent means no forecast or no growth, never "far
+	// off": the console reads absence as "nothing is filling".
+	DiskFullETAHours *float64 `json:"disk_full_eta_hours,omitempty"`
 	// Alerts is where this box's own alert rules (metrics.Evaluate) can send
 	// a fire or clear, and how many sends have failed since the agent
 	// started. nil means the box did not say (a snapshot from before the
@@ -765,10 +773,26 @@ type AlertDelivery struct {
 	SNSUnavailable  bool  `json:"sns_unavailable,omitempty"`
 	WebhookFailures int64 `json:"webhook_failures,omitempty"`
 	SNSFailures     int64 `json:"sns_failures,omitempty"`
+	// EngineBeat is the engine_silent backstop on a console box (fleet
+	// alerts spec §8): "on" when the agent watches the engine's beat, "off"
+	// when CARLOS_ALERT_ENGINE_BEAT is set but the agent will not watch it,
+	// with EngineBeatWhy saying why (a root-run agent refuses, Paul
+	// 2026-10-31). Empty on a box where it is not configured.
+	EngineBeat    string `json:"engine_beat,omitempty"`
+	EngineBeatWhy string `json:"engine_beat_why,omitempty"`
 }
 
 // Delivered is whether at least one sink is configured.
 func (a AlertDelivery) Delivered() bool { return a.Webhook || a.SNS }
+
+// NotDelivered is whether a box that answered has no sink at all: nothing
+// configured, and no topic whose client merely failed to build (that is
+// unavailable, a different problem). A nil answer is a box that did not
+// say, never "not delivered". The live listing and the console read this
+// one test.
+func (a *AlertDelivery) NotDelivered() bool {
+	return a != nil && !a.Webhook && !a.SNS && !a.SNSUnavailable
+}
 
 // RouteCounts is aggregate-only: no host, no socket path, just how many.
 // Awake/Asleep stay null together whenever the socket table can't be read in
@@ -1129,7 +1153,7 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 	// exception is AliasesRead (#447): a successful read of no alias rows IS
 	// something to say, so it attaches the block on its own.
 	if p.MemTotalBytes != nil || p.MemAvailBytes != nil || p.Load1 != nil ||
-		p.DiskFreeBytes != nil || p.Release != "" || p.Tunnel != "" ||
+		p.DiskFreeBytes != nil || p.DiskFullETAHours != nil || p.Release != "" || p.Tunnel != "" ||
 		p.InstanceID != "" || p.Platform != "" || p.SystemChannel != "" || p.System != nil ||
 		len(routeVersions) > 0 || len(routeServing) > 0 || len(aliasReadings) > 0 || p.AliasesRead || len(p.Upstreams) > 0 ||
 		len(routeDBBytes) > 0 || p.Layout != nil || len(p.ConfigRefusals) > 0 || len(p.ReleaseRefusals) > 0 || len(p.ProofWaits) > 0 || p.Rollout != nil || p.ConfigGuard != "" ||
@@ -1151,7 +1175,7 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 			RetirementReceiptSHA256: p.RetirementReceiptSHA256,
 
 			MemTotalBytes: p.MemTotalBytes, MemAvailBytes: p.MemAvailBytes,
-			Load1: p.Load1, DiskFreeBytes: p.DiskFreeBytes,
+			Load1: p.Load1, DiskFreeBytes: p.DiskFreeBytes, DiskFullETAHours: p.DiskFullETAHours,
 			Release: p.Release, Tunnel: p.Tunnel, GeoIP: p.GeoIP,
 			Platform: p.Platform, SystemChannel: p.SystemChannel, System: p.System,
 			InstanceID:    p.InstanceID,

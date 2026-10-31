@@ -40,7 +40,9 @@ const (
 )
 
 // JobStatus is one job as the registry last saw it. LastRan is when the
-// last run finished; Err is that run's error, "" when it succeeded.
+// last run finished; Err is that run's error, "" when it succeeded. Note is
+// what a run that succeeded still had to say (jobNoteOn): a condition the
+// job works around rather than a failure of it.
 //
 // Runs is how many runs have finished since the console started. Calls is
 // every outbound request the job's runs made since then, by span name
@@ -52,6 +54,7 @@ type JobStatus struct {
 	State    JobState
 	LastRan  time.Time
 	Err      string
+	Note     string
 	Runs     int64
 	Calls    map[string]int64
 	RunCalls map[string]int64
@@ -129,8 +132,9 @@ func (j *jobRegistry) exited(name string) {
 // pass may fan out (the mail push sends per app in parallel), hence the
 // lock.
 type jobRun struct {
-	mu  sync.Mutex
-	err error
+	mu   sync.Mutex
+	err  error
+	note []string
 
 	reg  *jobRegistry
 	name string
@@ -198,6 +202,7 @@ func (j *jobRegistry) Run(ctx context.Context, name string, pass func(context.Co
 	}
 	run.finished = true
 	calls := run.calls
+	note := strings.Join(run.note, "; ")
 	run.mu.Unlock()
 	j.mu.Lock()
 	e = j.entry(name)
@@ -211,6 +216,7 @@ func (j *jobRegistry) Run(ctx context.Context, name string, pass func(context.Co
 		e.status.RunCalls[k] += n
 	}
 	e.status.LastRan = j.now()
+	e.status.Note = note
 	if recorded != nil {
 		e.status.State = JobFailed
 		e.status.Err = recorded.Error()
@@ -251,6 +257,23 @@ func jobFailed(ctx context.Context, err error) {
 	run.mu.Unlock()
 }
 
+// jobNoteOn adds note to the run ctx carries: shown with a run that
+// succeeded, for a condition the pass works around and reports elsewhere
+// (the alert engine's unusable seal key, which seal_key alerts on). A no-op
+// with no run on ctx.
+func jobNoteOn(ctx context.Context, note string) {
+	if note == "" || ctx == nil {
+		return
+	}
+	run, ok := ctx.Value(jobRunKey{}).(*jobRun)
+	if !ok || run == nil {
+		return
+	}
+	run.mu.Lock()
+	run.note = append(run.note, note)
+	run.mu.Unlock()
+}
+
 // Snapshot is every configured job, sorted by name.
 // A nil registry has none.
 func (j *jobRegistry) Snapshot() []JobStatus {
@@ -275,7 +298,7 @@ func (j *jobRegistry) Snapshot() []JobStatus {
 // OPS-102 and OPS-149 to OPS-153), keyed by its claim worker name.
 var jobLabels = map[string]string{
 	"StartHostReports":              "Host reports",
-	"StartAlertWatcher":             "Alert checks",
+	"StartAlertEngine":              "Alert checks",
 	"StartGeoipJobs":                "Location data",
 	"PublishMovesConsole":           "Move records",
 	"StartClaimRecoveryPass":        "Claim recovery",
@@ -314,7 +337,7 @@ const jobNoteRunes = 160
 
 // opJobRow is op_jobs's data: one job's label, status pill, last finish,
 // its S3 requests since the console started and per finished run, and the
-// first line of its last error.
+// first line of its last error, or of a successful run's note.
 type opJobRow struct {
 	Label   string
 	Status  opPill
@@ -343,6 +366,7 @@ func opJobRows(snap []JobStatus) []opJobRow {
 		switch st.State {
 		case JobOK:
 			row.Status = opPill{Label: jobWordOK, Tone: "positive"}
+			row.Note = jobNote(st.Note)
 		case JobFailed:
 			row.Status = opPill{Label: jobWordFailed, Tone: "negative"}
 			row.Note = jobNote(st.Err)

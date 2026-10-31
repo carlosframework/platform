@@ -992,7 +992,7 @@ func (s *Server) ownerAppMetricsFrom(ctx context.Context, hosts []string, unitBy
 // sweepAlerts reads every alerts/boxes/*.json and returns one AlertRow per
 // currently-firing rule. Unreadable-but-present keys fail the sweep (so it
 // is never cached half-done); an unparsable object is skipped, matching
-// alertPass's posture on the same prefix.
+// the alert engine's posture on the same prefix.
 func (s *Server) sweepAlerts(ctx context.Context) ([]AlertRow, error) {
 	keys, err := s.cfg.Releases.List(ctx, alertPrefix)
 	if err != nil {
@@ -1016,7 +1016,7 @@ func (s *Server) sweepAlerts(ctx context.Context) ([]AlertRow, error) {
 		}
 		box := st.Box
 		if box == "" {
-			// Trust the key over an empty body field, same as alertPass.
+			// Trust the key over an empty body field, same as the alert engine.
 			box = strings.TrimSuffix(strings.TrimPrefix(key, alertPrefix), ".json")
 		}
 		names := make([]string, 0, len(st.Rules))

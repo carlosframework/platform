@@ -178,6 +178,44 @@ func TestBoxMetricsCarryAlertDelivery(t *testing.T) {
 	}
 }
 
+// TestAlertDeliveryNotDelivered: NotDelivered is the live listing's
+// "not-delivered" test, so the console and the CLI read one answer. A box
+// that did not say (nil) is not "not delivered"; a configured topic whose
+// client failed is unavailable, not absent.
+func TestAlertDeliveryNotDelivered(t *testing.T) {
+	cases := []struct {
+		name string
+		a    *AlertDelivery
+		want bool
+	}{
+		{"did not say", nil, false},
+		{"nothing configured", &AlertDelivery{}, true},
+		{"failures but no sink", &AlertDelivery{WebhookFailures: 3}, true},
+		{"webhook", &AlertDelivery{Webhook: true}, false},
+		{"sns", &AlertDelivery{SNS: true}, false},
+		{"sns unavailable", &AlertDelivery{SNSUnavailable: true}, false},
+		{"engine beat alone is not a sink", &AlertDelivery{EngineBeat: "on"}, true},
+	}
+	for _, c := range cases {
+		if got := c.a.NotDelivered(); got != c.want {
+			t.Errorf("%s: NotDelivered() = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// The engine-beat answer rides the private alerts block and is absent on a
+// box where the backstop is not configured.
+func TestAlertDeliveryCarriesEngineBeat(t *testing.T) {
+	out, _ := json.Marshal(AlertDelivery{EngineBeat: "off", EngineBeatWhy: "agent runs as root"})
+	if !strings.Contains(string(out), `"engine_beat":"off","engine_beat_why":"agent runs as root"`) {
+		t.Errorf("json lacks the engine beat: %s", out)
+	}
+	out, _ = json.Marshal(AlertDelivery{})
+	if strings.Contains(string(out), "engine_beat") {
+		t.Errorf("an unconfigured box carries an engine beat key: %s", out)
+	}
+}
+
 func TestCollectBoxCarriesGeoIP(t *testing.T) {
 	box := CollectBox(nil, Probes{GeoIP: &GeoIPState{Mode: "mirror", SHA256: "abc", Type: "DBIP-City-Lite"}}, time.Now())
 	if box.Metrics == nil || box.Metrics.GeoIP == nil || box.Metrics.GeoIP.SHA256 != "abc" {

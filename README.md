@@ -794,7 +794,7 @@ A route added this way is described by no bucket record, so nothing converges
 it: its channel and environment are box-local until an instance record adopts
 it. A provisioned route's channel is repointed through the record, not here.
 
-**Config surface** — every env var this feature reads, gathered here since
+**Config surface**: every env var this feature reads, gathered here since
 no single reader owns the whole contract:
 
 - `CARLOS_STATUS_BUCKET` / `CARLOS_STATUS_PREFIX` / `CARLOS_STATUS_REGION`
@@ -912,50 +912,246 @@ for the full design.
 
 **Bucket layout:**
 
-- `metrics/boxes/<box>/raw/<YYYY-MM-DD-HH>.json` — 60-second host + per-unit
+- `metrics/boxes/<box>/raw/<YYYY-MM-DD-HH>.json`: 60-second host + per-unit
   samples, one object per UTC hour, retained 48 hours.
-- `metrics/boxes/<box>/days/<YYYY-MM-DD>.json` — hourly min/avg/max rollups,
+- `metrics/boxes/<box>/days/<YYYY-MM-DD>.json`: hourly min/avg/max rollups,
   kept forever (the capacity/trend history).
-- `alerts/boxes/<box>.json` — on-box alert state (fire/clear, hysteresis).
+- `alerts/boxes/<box>.json`: on-box alert state (fire/clear, hysteresis),
+  written only when a rule changes. The console's alert engine reads it
+  every minute (see [Fleet alerts](#fleet-alerts)).
 
-**Config surface** — read by the box agent from `/etc/carlos/host.env`:
+**Rules sent by the box.** The box's own sinks, the webhook and SNS topic
+below, carry only the incident-level rules the console cannot deliver when it
+is down: `disk` (the disk is full now) and `engine_silent` (the console's
+alert engine has stopped). Every other rule, including the disk forecast,
+memory, CPU, mail relay lag and location database, still goes into
+`alerts/boxes/<box>.json` on every fire and clear. The console's alert engine
+groups those rules and sends them to operators. The box's sinks are a
+backstop, not the main channel. When the console is up, `disk` and
+`engine_silent` reach people through both the box's sinks and the alert
+engine.
 
-- `CARLOS_ALERT_WEBHOOK` — optional; the agent POSTs the alert JSON here on
-  fire and on clear. Unset simply skips the webhook channel (keymail
-  delivery and the console UI channel are unaffected).
-- `CARLOS_ALERT_SNS_TOPIC_ARN` — optional; the agent publishes each fire and
-  clear to this SNS topic as a plain-text email-sized message, signed with
-  the box's instance role (which needs `sns:Publish` on the topic). The
-  region is read from the ARN, not from `AWS_REGION`. Set it to the box's
-  own region's alerts topic and anyone subscribed to that topic gets the
-  email. Either sink works alone and both may be set. A failed send is
-  logged and counted, never fatal. The SDK tries a retryable failure up to
-  three times within ten seconds. After that, a later tick does not send
-  that alert again, unless the same tick's bucket write also failed, which
-  repeats the whole transition on the next tick. A value that is not an SNS
-  topic ARN (a subscription ARN, for example) is logged and the sink stays
-  off. So does a client that cannot be built, which `carlos status --live`
-  shows as `alerts=sns-unavailable`.
+**Config surface**, read by the box agent from `/etc/carlos/host.env`:
+
+- `CARLOS_ALERT_WEBHOOK`: optional. The agent POSTs here when `disk` or
+  `engine_silent` fires or clears. A Slack incoming-webhook URL (https on
+  `hooks.slack.com`) gets Slack's own `{"text": ...}` body, carrying the
+  same words as the email, because Slack refuses any other body. Set this
+  variable to send those alerts to a Slack channel. Any other URL receives
+  the alert event as JSON. Redirects are not followed. Unset skips the
+  webhook channel.
+- `CARLOS_ALERT_SNS_TOPIC_ARN`: optional. The agent publishes each `disk`
+  and `engine_silent` fire and clear to this SNS topic as a plain-text
+  email-sized message, signed with the box's instance role (which needs
+  `sns:Publish` on the topic). The region is read from the ARN, not from
+  `AWS_REGION`. Set it to the box's own region's alerts topic and anyone
+  subscribed to that topic gets those two rules by email; every other rule
+  reaches people through the console's alert engine instead. Either sink
+  works alone and both may be set. A failed send is logged and counted,
+  never fatal. The SDK tries a retryable failure up to three times within
+  ten seconds. After that, a later tick does not send that alert again,
+  unless the same tick's bucket write also failed, which repeats the whole
+  transition on the next tick. A value that is not an SNS topic ARN (a
+  subscription ARN, for example) is logged and the sink stays off. So does a
+  client that cannot be built, which `carlos status --live` shows as
+  `alerts=sns-unavailable`.
 - With neither sink set, the box says so: the agent logs `NO SINK
   CONFIGURED` at start, and the box's private status snapshot carries
   `metrics.alerts` with both sinks false, which `carlos status --live` prints
-  as `alerts=not-delivered`.
-- `CARLOS_ALERT_DISK_PCT` / `CARLOS_ALERT_MEM_PCT` / `CARLOS_ALERT_CPU_PCT` —
+  as `alerts=not-delivered`. The console's alert engine raises the
+  `alert_delivery_broken` warning for such a box.
+- `CARLOS_ALERT_DISK_PCT` / `CARLOS_ALERT_MEM_PCT` / `CARLOS_ALERT_CPU_PCT`:
   optional threshold overrides for the built-in disk / memory / host-CPU
   rules, as percent integers 0-100 (e.g. `95`). Anything else is ignored
   with a log line, and that rule keeps its built-in default.
+- `CARLOS_ALERT_DISK_ETA_HOURS`: optional, the disk forecast's threshold in
+  hours (default 72). The agent keeps one disk reading a minute for 6 hours
+  and takes the trend as the median of the slopes between every pair of
+  readings, so a single burst of writes does not read as a trend. The
+  `disk_eta` rule fires when the disk is on course to fill within this many
+  hours and has stayed so for 2 hours. It clears when the course passes 1.5
+  times the threshold, or when the disk stops growing, so deleting files
+  clears it. The forecast needs 2 hours of readings, so it says nothing for
+  2 hours after the agent starts. Any positive number of hours is accepted;
+  anything else keeps 72. While the disk is growing, the box's heartbeat
+  carries the forecast as `disk_full_eta_hours`. The variable is read when
+  the agent starts.
+- `CARLOS_ALERT_ENGINE_BEAT`: set it only on the box that runs the console,
+  to the beat file the console's alert engine rewrites after every pass
+  that commits: `alert-engine.beat` beside console.db, so
+  `/data/console/alert-engine.beat` by default. When that file is more than
+  10 minutes old, or has not appeared within 10 minutes of the agent
+  starting, the agent fires `engine_silent` through its own sinks. That is
+  the one alert that still reaches someone when the console has stopped.
+  The agent checks the file with lstat and never follows a symlink; a
+  symlink, a directory or a time in the future counts as no beat. An agent
+  running as root does not check it at all, because the file is the
+  console's to write, and `carlos status --live` says `engine-beat=off
+  (agent runs as root, so the backstop is off)`. A watching agent shows
+  `engine-beat=on`. A relative path is refused too. When it is unset, the
+  other boxes show no `engine-beat` field.
 
 **Console surfaces:**
 
-- `GET /fleet/metrics` — operator-only dashboard: per-box needles and
+- `GET /fleet/metrics`: operator-only dashboard, with per-box needles and
   48-hour sparklines, a per-box per-unit table (ordered by CPU, busiest
   first), and active alerts at the top.
-- A "Resources" section on each app's own page — owner-facing, scoped to
+- `GET /fleet/alerts` and `/fleet/alerts/history`: operator-only pages for
+  current and past fleet alerts (see [Fleet alerts](#fleet-alerts)).
+- A "Resources" section on each app's own page: owner-facing, scoped to
   that app's own instances only (current CPU and memory plus 48-hour
   sparklines); never host-level totals or other tenants' units.
 
 The `days/` rollups are written from the first flush onward but nothing
 renders them yet — they are the history a later trend view will read.
+
+## Fleet alerts
+
+The console runs an alert engine. Once a minute it reads every box's alert
+state and heartbeat, groups what is firing into incidents, and sends each
+incident to the connectors operators have set up on `/fleet/alerts`. The
+engine replaces the old watcher, which mailed each box alert to each
+operator separately. The design is
+`docs/superpowers/specs/2026-10-30-fleet-alerts-and-traffic-design.md`.
+
+**One console runs it.** The engine runs on one console per deployment. It
+starts only on a console without host claims, which is every console today. A
+host-claim console logs why it did not start. The operator dashboard lists it
+as the "Alert checks" job. A connector key it cannot read and an operator
+with no usable connector appear as notes on that job, not as failures.
+
+**Rules.** Each rule is one thing to watch across the fleet:
+
+| Rule | Evaluated on | Level | Default |
+|---|---|---|---|
+| `disk_eta`, disk full forecast | box | warning | full within 72 hours, held 2 hours (`CARLOS_ALERT_DISK_ETA_HOURS`) |
+| `disk`, disk full now | box | incident | 90 percent (`CARLOS_ALERT_DISK_PCT`) |
+| `mem`, `cpu` | box | warning | 90 and 95 percent (`CARLOS_ALERT_MEM_PCT`, `CARLOS_ALERT_CPU_PCT`) |
+| `lag`, mail relay lag | box | warning | 900 seconds, fixed |
+| `geoip`, location database | box | warning | fixed |
+| `engine_silent` | the console box's agent | incident | no beat for 10 minutes, fixed (`CARLOS_ALERT_ENGINE_BEAT`) |
+| `box_silent` | console | incident | no heartbeat for 15 minutes, editable from 5 to 1440 |
+| `service_down` | console | incident | a platform service the fleet summary reports down |
+| `cert_expiring` | console | warning | a served host's certificate expires within 14 days, editable from 1 to 60 |
+| `alert_delivery_broken` | console | warning | a box with no sink of its own (`alerts=not-delivered`) |
+| `seal_key` | console | incident | the connector key cannot be used, or a connector needs its URL again |
+
+Box rules keep their thresholds in each box's `host.env`; the page shows
+them read-only with the variable's name. Each rule is on or off. A rule
+that is off still records incidents in History but sends nothing. Each
+enabled rule sends to every confirmed connector unless the operator selects
+a subset. The page shows how often it fired in the last 30 days and how
+often it cleared within 10 minutes, which helps identify noisy rules.
+
+If a source stops reporting, such as a box silent for over a day or a service
+gone from the fleet summary, it leaves its open incidents. When an incident
+has nothing left in it, it closes as "no further reports" rather than
+"cleared".
+
+**Connectors** are where alerts go. Each connector is verified before it
+receives anything beyond its confirmation:
+
+- **Slack**: an incoming-webhook URL on `https://hooks.slack.com/`. The
+  console posts a test message carrying a confirm link. Opening the link
+  and pressing Confirm turns the connector on, which proves someone in the
+  channel saw it.
+- **Email**: an address. The console sends a confirm link, valid for 7
+  days, and nothing else goes to the address until it is used. Email goes
+  through Keymail first and then SES, like the console's other mail.
+- **Webhook**: an https URL on port 443. The console sends a signed test
+  when it is added, and the connector is on once a test gets a 2xx answer.
+
+Every email and Slack alert carries an unsubscribe link that turns that
+connector off, and nothing else.
+
+Confirmation messages are limited to 5 per hour and 20 per day. Test sends
+are limited to 10 per hour for each connector. The first time the engine sees
+an operator, it creates an already-confirmed email connector for that
+operator's sign-in address. A deleted connector stays deleted. Revoking an
+operator removes the connector and stops anything queued for it. Granting the
+role again creates a new connector.
+
+Slack and webhook URLs are secrets. The console seals them at rest and
+never shows them again: the page shows the host and the last four
+characters. Every send checks the URL again: https on port 443, Slack only
+on `hooks.slack.com`, and the address actually dialled may not be loopback,
+private, link-local, CGNAT (Tailscale's `100.64.0.0/10` among them) or a
+cloud metadata address. No proxy is used, redirects are not followed, at
+most 1 KiB of the answer is read, and a send gives up after 5 seconds. A
+failed send is recorded as a category (timeout, refused, TLS, status 500
+and so on), never with its URL.
+
+A connector that fails is retried after 1 minute, then at doubling intervals
+up to 12 hours. A connector that has failed for 24 hours is suspended, and
+the operators are told once. A successful test reactivates a suspended
+connector. A connector its recipient unsubscribed stays off until the
+recipient opens a confirm link sent after the unsubscribe: a Slack
+connector's test carries one, and an email connector gets one from "Send a
+new confirm link".
+
+**Messages.** Every message says what is wrong, how much time there is to
+act, and what to do. It links to the incident and to a snooze page for that
+rule on that box, service or host. Snooze periods are 1 hour, 1 day or 1
+week. The noise rules:
+
+- The first message waits until the incident is 5 minutes old and lists
+  everything affected so far, so one rule firing on several boxes is one
+  message. An incident that fires and clears inside those 5 minutes sends
+  nothing.
+- A box (or service, or host) joining an open incident sends nothing until
+  the incident is 30 minutes old, then at most one "now also" message an
+  hour.
+- Nothing repeats while a condition holds, except one reminder a day for an
+  incident open over 24 hours. A clear sends one message.
+- A rule that fires 3 times in an hour on one box becomes one open incident
+  marked as flapping. It stays marked as flapping until an hour passes with
+  no firing.
+
+The links in messages go to `/alerts/confirm/<token>`,
+`/alerts/unsubscribe/<token>` and `/alerts/snooze/<token>`. The token is the
+only credential: 32 random bytes, stored hashed, good for one action on one
+connector or incident. Opening a link only shows a page with a button, and
+only pressing it acts, so a mail scanner that opens every link changes
+nothing. Snooze links last 30 days.
+
+**Webhook body.** JSON with `"v":1`: `delivery_id`, `scope`, `rule`,
+`level`, `kind` (fire, clear, update, reminder or verify), `subject`,
+`members`, `what`, `how_long`, `what_to_do`, `at`, `incident_url` and
+`snooze_url`. Each request carries the header
+`Carlos-Signature: t=<unix seconds>,ed25519=<base64>`, an Ed25519 signature
+over `carlos-alert`, a newline, `t`, a newline and the body. The
+`carlos-alert` label prevents a mail event from passing as an alert. The
+public key is on `/fleet/alerts` and served as bare base64 text at
+`GET /alerts/signing-key`, so receivers outside CARLOS can check it.
+
+**Delivery is at least once.** Each incident change and the messages it
+queues are committed in one SQLite transaction, so a console that dies
+mid-pass loses nothing. A console that dies after a send but before
+recording it sends that one message again when it comes back. Webhook
+receivers drop repeats by `delivery_id`. Slack and email do not deduplicate
+them, so a rare duplicate can occur.
+
+**The connector key and restores.** The seal key is a 32-byte AES-256-GCM
+key in its own 0600 file beside console.db, `alert-connectors.key`
+(`/data/console/alert-connectors.key` by default). It is kept out of the
+database on purpose: console.db is replicated to the bucket, and a replica
+or backup alone must not reveal a Slack URL. Back up the key file
+separately. The console creates it on its first pass, and only when the
+path does not exist at all. After a restore from the replica alone, the
+console makes a fresh key, every Slack and webhook connector shows "Enter
+the URL again" and is skipped, and `seal_key` fires. Email connectors keep
+working, because addresses are not sealed. A key file that exists but
+cannot be read, or is the wrong size, is never replaced: Slack and webhook
+connectors are held, `seal_key` fires, and the "Alert checks" job says so
+on every pass.
+
+**When the engine took over** it read what the old watcher had already
+mailed, so a rule that was already firing was not announced a second time.
+
+**Current scope.** The engine sends no SMS, account alerts or app alerts. It
+covers operator fleet alerts only. The console's one-off pages (moves
+recovery, egress conflict, lifetimes, claim loss) still go through
+`alerting.Page`, which is armed only on host-claim consoles, as before.
 
 ## App capabilities
 

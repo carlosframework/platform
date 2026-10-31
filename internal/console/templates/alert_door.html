@@ -1,0 +1,21 @@
+{{/* An alert link's page (/alerts/confirm, /alerts/unsubscribe,
+     /alerts/snooze; alertpages.go), for whoever holds the link: no
+     operator chrome. Before anything is done it is a heading and a button
+     that POSTs back to the same link; after, what was done; or why the link
+     was refused. */}}
+{{define "alert_door"}}{{template "top" .}}
+{{with .AlertDoor}}
+{{if .Error}}<h1>{{alertText "door.title"}}</h1>
+<p>{{.Error}}</p>
+{{else if .Done}}<h1>{{alertText "door.title"}}</h1>
+<p>{{.Done}}</p>
+{{else}}<p class="small">{{alertText "door.title"}}</p>
+<h1>{{.Heading}}</h1>
+<p>{{.Body}}</p>
+{{with .Note}}<p>{{.}}</p>
+{{end}}<form method="post" action="{{.Action}}">
+{{range .Buttons}}<button type="submit"{{with .For}} name="for" value="{{.}}"{{end}}>{{.Label}}</button>
+{{end}}</form>
+<p class="small">{{alertText "door.scanner"}}</p>
+{{end}}{{end}}
+{{template "bottom" .}}{{end}}

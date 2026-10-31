@@ -6,7 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/service/sns"
@@ -237,5 +241,163 @@ func TestFromEnvBuildsTheConsoleSinks(t *testing.T) {
 	s = FromEnv(context.Background(), env(nil), client)
 	if s == nil || s.HasWebhook() || s.HasSNS() {
 		t.Fatalf("nothing set: %+v", s)
+	}
+}
+
+// slackText decodes a Slack incoming-webhook body and returns its text,
+// failing when the body has any other key: Slack rejects a body it does not
+// know, so nothing else may ride along.
+func slackText(t *testing.T, body []byte) string {
+	t.Helper()
+	var got map[string]any
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("slack body %s: %v", body, err)
+	}
+	text, ok := got["text"].(string)
+	if !ok || len(got) != 1 {
+		t.Fatalf("slack body %s, want only a text string", body)
+	}
+	return text
+}
+
+// A page to a Slack incoming webhook goes as Slack's {"text"} body, the
+// subject in bold over the body (fleet alerts spec §8). SNS is unchanged.
+func TestPageSlackBody(t *testing.T) {
+	var posts []posted
+	pub := &fakeSNS{}
+	url := "https://hooks.slack.com/services/T000/B000/XXXX"
+	s := &Sinks{WebhookURL: url, Post: poster(&posts, nil), TopicARN: testTopicARN, Pub: pub}
+	if err := s.Page(context.Background(), LevelIncident, "carlos move stuck: shop.example", "the body.\nsecond line."); err != nil {
+		t.Fatal(err)
+	}
+	if len(posts) != 1 || posts[0].url != url {
+		t.Fatalf("webhook posts: %+v", posts)
+	}
+	if got, want := slackText(t, posts[0].body), "*carlos move stuck: shop.example*\nthe body.\nsecond line."; got != want {
+		t.Fatalf("slack text %q, want %q", got, want)
+	}
+	if len(pub.in) != 1 || *pub.in[0].Message != "the body.\nsecond line." {
+		t.Fatalf("sns publish changed: %+v", pub.in)
+	}
+}
+
+// Anything that is not an https URL on hooks.slack.com keeps today's
+// {"kind":"page"} body, including look-alikes.
+func TestPageNonSlackUnchanged(t *testing.T) {
+	for _, url := range []string{
+		"http://example.test/hook",
+		"http://hooks.slack.com/services/T000/B000/XXXX",
+		"https://hooks.slack.com.example.test/services/T000",
+		"https://example.test/hooks.slack.com/services/T000",
+		"https://example.test/?u=https://hooks.slack.com/",
+		"not a url",
+	} {
+		var posts []posted
+		s := &Sinks{WebhookURL: url, Post: poster(&posts, nil)}
+		if err := s.Page(context.Background(), LevelWarning, "subj", "body"); err != nil {
+			t.Fatal(err)
+		}
+		var got map[string]string
+		if len(posts) != 1 || json.Unmarshal(posts[0].body, &got) != nil {
+			t.Fatalf("%s: posts %+v", url, posts)
+		}
+		if got["kind"] != "page" || got["level"] != "warning" || got["subject"] != "subj" || got["body"] != "body" {
+			t.Errorf("%s: payload %s, want the page body", url, posts[0].body)
+		}
+	}
+}
+
+func TestIsSlackWebhook(t *testing.T) {
+	for url, want := range map[string]bool{
+		"https://hooks.slack.com/services/T000/B000/XXXX": true,
+		"https://HOOKS.slack.com/services/T000":           true,
+		" https://hooks.slack.com/services/T000 ":         true,
+		"http://hooks.slack.com/services/T000":            false,
+		"https://hooks.slack.com.example.test/services":   false,
+		"https://example.test/hooks.slack.com":            false,
+		"https://user@example.test/":                      false,
+		"":                                                false,
+	} {
+		if got := IsSlackWebhook(url); got != want {
+			t.Errorf("IsSlackWebhook(%q) = %v, want %v", url, got, want)
+		}
+	}
+}
+
+// Slack reads &, < and > as markup (a <!channel> would ping everyone), so
+// they are escaped the way Slack documents.
+func TestSlackBodyEscapes(t *testing.T) {
+	got := slackText(t, SlackBody("a <b> & c", "run carlos promote --retry v1 <channel>"))
+	if want := "*a &lt;b&gt; &amp; c*\nrun carlos promote --retry v1 &lt;channel&gt;"; got != want {
+		t.Fatalf("slack text %q, want %q", got, want)
+	}
+}
+
+// PostJSON follows no redirect: a 3xx is the answer, and a non-2xx one is an
+// error. The redirect's target is never contacted (fleet alerts constraints,
+// outbound HTTP).
+func TestPostJSONRefusesRedirect(t *testing.T) {
+	var reached atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached.Add(1)
+	}))
+	defer target.Close()
+	for _, code := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL+"/elsewhere", code)
+		}))
+		err := PostJSON(hook.URL, []byte(`{}`))
+		hook.Close()
+		if err == nil {
+			t.Errorf("%d: PostJSON returned nil, want a non-2xx error", code)
+		}
+	}
+	if n := reached.Load(); n != 0 {
+		t.Fatalf("the redirect target was reached %d times", n)
+	}
+}
+
+// refusedURL is a URL on 127.0.0.1 whose port nothing listens on, with the
+// secret-looking path a Slack incoming webhook has.
+func refusedURL(t *testing.T, path string) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+	return "http://" + addr + path
+}
+
+// Fix round 1 (R-9 #1): a webhook URL is a secret (a Slack path lets anyone
+// post to the channel), and PostJSON's errors are logged, so none of them
+// carries it: not a refused connection, not a non-2xx status, not a URL
+// that does not parse. Page returns the same error.
+func TestPostJSONErrorsCarryNoURL(t *testing.T) {
+	const secret = "sekrit-XYZ"
+	refused := refusedURL(t, "/services/T000/B000/"+secret)
+	err := PostJSON(refused, []byte(`{}`))
+	if err == nil || strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), refused) {
+		t.Fatalf("refused connection: %v", err)
+	}
+	if !strings.Contains(err.Error(), "refused") {
+		t.Errorf("refused connection lost its cause: %v", err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "no", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	if err := PostJSON(srv.URL+"/services/"+secret, []byte(`{}`)); err == nil || strings.Contains(err.Error(), secret) {
+		t.Fatalf("non-2xx: %v", err)
+	}
+	if err := PostJSON("http://bad host/"+secret, []byte(`{}`)); err == nil || strings.Contains(err.Error(), secret) {
+		t.Fatalf("bad url: %v", err)
+	}
+
+	s := &Sinks{WebhookURL: refused, Post: PostJSON}
+	if err := s.Page(context.Background(), LevelIncident, "subj", "body"); err == nil || strings.Contains(err.Error(), secret) {
+		t.Fatalf("page: %v", err)
 	}
 }

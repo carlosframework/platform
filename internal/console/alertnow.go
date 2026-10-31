@@ -4,20 +4,16 @@ import (
 	"sort"
 	"sync"
 	"time"
-
-	"github.com/carlosframework/platform/internal/metrics"
 )
 
-// What is firing now, as the alert watcher last read it from
-// alerts/boxes/*.json (alertPass). The operator pages read this rather than
-// alert_seen, which is per-recipient delivery history: a row there says who
-// was told what, and stays "firing" for an operator who lost their grant
-// before the clear was mailed. The projection is rebuilt from the objects
-// on every pass, so it reads nothing the watcher does not already read.
+// What is firing now: the box rules of the alert engine's open incidents,
+// their firing members only (alertwatch.go, feedAlertsNow). The operator
+// pages read this rather than the incidents or the outbox, which say who
+// was told what. A quiet flapping incident shows nothing.
 //
-// A box whose object cannot be read or parsed keeps its last entries (the
-// run is marked Failed); a box whose object is gone drops out. Until the
-// first pass whose listing succeeds, the projection is unknown.
+// A box whose object cannot be read or parsed keeps its entries, since its
+// incidents keep their members; a box whose object is gone drops out as its
+// members leave. Until the first pass that commits, the view is unknown.
 
 // FiringAlert is one rule firing on one box, since when.
 type FiringAlert struct {
@@ -25,9 +21,9 @@ type FiringAlert struct {
 	Since     time.Time
 }
 
-// A nil *alertNow is usable: its setters do nothing and Firing reports
-// nothing known, so a Server built as a bare &Server{...} (older tests) runs
-// the alert pass as it did before alertsNow existed.
+// A nil *alertNow is usable: set does nothing and Firing reports nothing
+// known, so a Server built as a bare &Server{...} (older tests) runs the
+// alert pass as it did before alertsNow existed.
 type alertNow struct {
 	mu    sync.Mutex
 	known bool
@@ -36,62 +32,21 @@ type alertNow struct {
 
 func newAlertNow() *alertNow { return &alertNow{boxes: map[string]map[string]time.Time{}} }
 
-// setBox replaces box's entries with its rules that are firing. Since is the
-// rule's FiredAt, or, without one, the since it already had while firing,
-// else now.
-func (a *alertNow) setBox(box string, rules map[string]metrics.RuleState, now time.Time) {
+// set replaces every entry with firing and marks the view known: the alert
+// engine rebuilds it from the open incidents on each pass that commits.
+func (a *alertNow) set(firing []FiringAlert) {
 	if a == nil {
 		return
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	prev := a.boxes[box]
-	next := map[string]time.Time{}
-	for rule, rs := range rules {
-		if !rs.Firing {
-			continue
+	a.boxes = map[string]map[string]time.Time{}
+	for _, f := range firing {
+		if a.boxes[f.Box] == nil {
+			a.boxes[f.Box] = map[string]time.Time{}
 		}
-		since := rs.FiredAt
-		if since.IsZero() {
-			if p, ok := prev[rule]; ok {
-				since = p
-			} else {
-				since = now
-			}
-		}
-		next[rule] = since
+		a.boxes[f.Box][f.Rule] = f.Since
 	}
-	if len(next) == 0 {
-		delete(a.boxes, box)
-		return
-	}
-	if a.boxes == nil {
-		a.boxes = map[string]map[string]time.Time{}
-	}
-	a.boxes[box] = next
-}
-
-// keepOnly drops the boxes not in boxes: their object is gone.
-func (a *alertNow) keepOnly(boxes map[string]bool) {
-	if a == nil {
-		return
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	for box := range a.boxes {
-		if !boxes[box] {
-			delete(a.boxes, box)
-		}
-	}
-}
-
-// markKnown records that a pass has listed the alert objects.
-func (a *alertNow) markKnown() {
-	if a == nil {
-		return
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
 	a.known = true
 }
 

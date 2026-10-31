@@ -1,5 +1,10 @@
 route /api/economics/backhaul
 route /api/economics/bill
+route /fleet/alerts/connectors
+route /fleet/alerts/connectors/{id}/confirm-link
+route /fleet/alerts/connectors/{id}/delete
+route /fleet/alerts/connectors/{id}/test
+route /fleet/alerts/rules/{rule}
 route /fleet/architecture
 route /fleet/architecture/refresh
 route /fleet/economics/bill
@@ -44,6 +49,10 @@ route GET /a/{sqid}/team
 route GET /a/{sqid}/trash
 route GET /a/{sqid}/{$}
 route GET /accounts/new
+route GET /alerts/confirm/{token}
+route GET /alerts/signing-key
+route GET /alerts/snooze/{token}
+route GET /alerts/unsubscribe/{token}
 route GET /api/cli/accounts/{account}/plan
 route GET /api/cli/apps
 route GET /api/cli/apps/{account}/list
@@ -120,6 +129,8 @@ route GET /auth/signin
 route GET /auth/stepup/callback
 route GET /fleet
 route GET /fleet/activity
+route GET /fleet/alerts
+route GET /fleet/alerts/history
 route GET /fleet/boxes
 route GET /fleet/economics
 route GET /fleet/economics/accounts
@@ -194,6 +205,9 @@ route POST /a/{sqid}/store/apply
 route POST /a/{sqid}/trash/delete
 route POST /a/{sqid}/trash/restore
 route POST /accounts/new
+route POST /alerts/confirm/{token}
+route POST /alerts/snooze/{token}
+route POST /alerts/unsubscribe/{token}
 route POST /api/cli/accounts/{account}/plan
 route POST /api/cli/accounts/{account}/store/apply
 route POST /api/cli/accounts/{account}/store/approve
@@ -337,7 +351,7 @@ worker LogPlacementDiscrepancies
 worker PublishMovesConsole
 worker PublishPlansMarker
 worker ReportApexSquats
-worker StartAlertWatcher
+worker StartAlertEngine
 worker StartBillingSyncPass
 worker StartClaimRecoveryPass
 worker StartDoorKeyResign

@@ -1,8 +1,12 @@
 package host
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"log"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -241,10 +245,10 @@ func TestAlertTickDeliversThroughSinks(t *testing.T) {
 
 	disk := 0.95
 	latest := metrics.Sample{At: sinkTestAt, Host: metrics.HostSample{DiskFrac: &disk}}
-	if err := alertTick(ctx, store, box, rules, st, latest, statePath, sinks); err != nil {
+	if err := alertTick(ctx, store, box, rules, st, latest, statePath, sinks, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := alertTick(ctx, store, box, rules, st, latest, statePath, sinks); err != nil {
+	if err := alertTick(ctx, store, box, rules, st, latest, statePath, sinks, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(pub.in) != 1 {
@@ -257,7 +261,7 @@ func TestAlertTickDeliversThroughSinks(t *testing.T) {
 	// Clearing is a transition too.
 	low := 0.30
 	cleared := metrics.Sample{At: sinkTestAt.Add(time.Minute), Host: metrics.HostSample{DiskFrac: &low}}
-	if err := alertTick(ctx, store, box, rules, st, cleared, statePath, sinks); err != nil {
+	if err := alertTick(ctx, store, box, rules, st, cleared, statePath, sinks, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(pub.in) != 2 || !strings.Contains(deref(pub.in[1].Subject), "cleared") {
@@ -307,12 +311,12 @@ func TestAlertDeliveryProbe(t *testing.T) {
 	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
 
 	counts := &alertCounters{}
-	got := alertDeliveryProbe(env(nil), counts)
+	got := alertDeliveryProbe(env(nil), counts, 1000)
 	if got.Webhook || got.SNS || got.Delivered() {
 		t.Errorf("nothing set: %+v, want nothing delivered", got)
 	}
 
-	got = alertDeliveryProbe(env(map[string]string{"CARLOS_ALERT_WEBHOOK": "http://x"}), counts)
+	got = alertDeliveryProbe(env(map[string]string{"CARLOS_ALERT_WEBHOOK": "http://x"}), counts, 1000)
 	if !got.Webhook || got.SNS || !got.Delivered() {
 		t.Errorf("webhook only: %+v", got)
 	}
@@ -320,29 +324,133 @@ func TestAlertDeliveryProbe(t *testing.T) {
 	// A valid ARN alone is not a sink until buildAlertSinks has built the
 	// client: before that (a stalled build, or a metrics loop that exited
 	// first) the box must not claim sns.
-	got = alertDeliveryProbe(env(map[string]string{"CARLOS_ALERT_SNS_TOPIC_ARN": testTopicARN}), counts)
+	got = alertDeliveryProbe(env(map[string]string{"CARLOS_ALERT_SNS_TOPIC_ARN": testTopicARN}), counts, 1000)
 	if got.SNS || got.SNSUnavailable || got.Delivered() {
 		t.Errorf("sink not yet built must not read as sns: %+v", got)
 	}
 
 	counts.snsInit.Store(snsInitOK)
-	got = alertDeliveryProbe(env(map[string]string{"CARLOS_ALERT_SNS_TOPIC_ARN": testTopicARN}), counts)
+	got = alertDeliveryProbe(env(map[string]string{"CARLOS_ALERT_SNS_TOPIC_ARN": testTopicARN}), counts, 1000)
 	if got.Webhook || !got.SNS || !got.Delivered() {
 		t.Errorf("sns only: %+v", got)
 	}
 
 	// A malformed ARN is not a sink: the box has nowhere to deliver, and
 	// the snapshot must say so rather than claim an sns sink it cannot use.
-	got = alertDeliveryProbe(env(map[string]string{"CARLOS_ALERT_SNS_TOPIC_ARN": "nonsense"}), counts)
+	got = alertDeliveryProbe(env(map[string]string{"CARLOS_ALERT_SNS_TOPIC_ARN": "nonsense"}), counts, 1000)
 	if got.SNS || got.Delivered() {
 		t.Errorf("bad arn counted as a sink: %+v", got)
 	}
 
 	counts.sns.Add(3)
 	counts.webhook.Add(2)
-	got = alertDeliveryProbe(env(map[string]string{"CARLOS_ALERT_SNS_TOPIC_ARN": testTopicARN}), counts)
+	got = alertDeliveryProbe(env(map[string]string{"CARLOS_ALERT_SNS_TOPIC_ARN": testTopicARN}), counts, 1000)
 	if got.SNSFailures != 3 || got.WebhookFailures != 2 {
 		t.Errorf("failure counts not carried: %+v", got)
+	}
+}
+
+// The engine-beat answer rides the alerts block: absent with the env unset,
+// on for a non-root agent with a usable path, and off with the reason for a
+// root-run one (Paul's ruling, 2026-10-31).
+func TestAlertDeliveryProbeEngineBeat(t *testing.T) {
+	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+	beat := map[string]string{"CARLOS_ALERT_ENGINE_BEAT": "/data/console/alert-engine.beat"}
+	cases := []struct {
+		name    string
+		env     map[string]string
+		euid    int
+		want    string
+		wantWhy string
+	}{
+		{"unset", nil, 1000, "", ""},
+		{"unset as root", nil, 0, "", ""},
+		{"armed", beat, 1000, "on", ""},
+		{"root", beat, 0, "off", "agent runs as root, so the backstop is off"},
+		{"relative path", map[string]string{"CARLOS_ALERT_ENGINE_BEAT": "alert-engine.beat"}, 1000, "off", "CARLOS_ALERT_ENGINE_BEAT is not an absolute path"},
+	}
+	for _, c := range cases {
+		got := alertDeliveryProbe(env(c.env), &alertCounters{}, c.euid)
+		if got.EngineBeat != c.want || got.EngineBeatWhy != c.wantWhy {
+			t.Errorf("%s: engine beat %q (%q), want %q (%q)", c.name, got.EngineBeat, got.EngineBeatWhy, c.want, c.wantWhy)
+		}
+	}
+}
+
+// TestBoxDeliverSlackBody: with a Slack incoming-webhook URL the box posts
+// Slack's {"text"} body (the email's subject in bold over its body), not the
+// raw event Slack would reject (fleet alerts spec §8). Release refusals take
+// the same shape. Any other URL keeps the event JSON.
+func TestBoxDeliverSlackBody(t *testing.T) {
+	var bodies [][]byte
+	post := func(_ string, body []byte) error { bodies = append(bodies, body); return nil }
+	s := newAlertSinks("https://hooks.slack.com/services/T000/B000/XXXX", post, "", nil, &alertCounters{})
+	ev := metrics.Event{Rule: "disk", Firing: true, Value: 0.95, Box: "box-a"}
+	s.deliver(context.Background(), metrics.DefaultRules(), sinkTestAt, ev)
+	if len(bodies) != 1 {
+		t.Fatalf("posts = %d, want 1", len(bodies))
+	}
+	var got map[string]any
+	if err := json.Unmarshal(bodies[0], &got); err != nil || len(got) != 1 {
+		t.Fatalf("slack body %s: %v, want only text", bodies[0], err)
+	}
+	subject, message := formatAlert(metrics.DefaultRules(), sinkTestAt, ev)
+	if want := "*" + subject + "*\n" + message; got["text"] != want {
+		t.Fatalf("slack text %q, want %q", got["text"], want)
+	}
+
+	s.deliverRelease(context.Background(), release.Refusal{Host: "shop.example", Version: "v2", RestoredVersion: "v1", Recovered: true, RefusedAt: sinkTestAt, Reason: "did not start"})
+	got = nil
+	if len(bodies) != 2 || json.Unmarshal(bodies[1], &got) != nil || len(got) != 1 {
+		t.Fatalf("release refusal slack body: %s", bodies[len(bodies)-1])
+	}
+	if text, _ := got["text"].(string); !strings.HasPrefix(text, "*shop.example: v2 did not start, rolled back to v1*\n") {
+		t.Fatalf("release refusal slack text %q", text)
+	}
+
+	bodies = nil
+	webhookSinks("https://example.test/hook", post).deliver(context.Background(), metrics.DefaultRules(), sinkTestAt, ev)
+	var raw metrics.Event
+	if len(bodies) != 1 || json.Unmarshal(bodies[0], &raw) != nil || raw != ev {
+		t.Fatalf("non-slack body %s, want the event", bodies)
+	}
+}
+
+// Fix round 1 (R-9 #1): a failed post through the production webhook post
+// logs no part of the webhook URL. A Slack incoming-webhook path is a
+// secret, and the journal is not.
+func TestBoxDeliverLogsNoWebhookURL(t *testing.T) {
+	const secret = "sekrit-XYZ"
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := "http://" + l.Addr().String() + "/services/T000/B000/" + secret
+	l.Close()
+
+	var buf bytes.Buffer
+	prev, flags := log.Writer(), log.Flags()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(prev); log.SetFlags(flags) })
+
+	counts := &alertCounters{}
+	s := newAlertSinks(refused, httpPostWebhook, "", nil, counts)
+	s.deliver(context.Background(), metrics.DefaultRules(), sinkTestAt,
+		metrics.Event{Rule: "disk", Firing: true, Value: 0.95, Box: "box-a"})
+	s.deliverRelease(context.Background(), release.Refusal{Host: "shop.example", Version: "v2", RefusedAt: sinkTestAt})
+	err = s.PageOperator(context.Background(), "incident", "subj", "body")
+
+	if counts.webhook.Load() != 3 {
+		t.Fatalf("webhook failures = %d, want 3 (the posts must have failed)", counts.webhook.Load())
+	}
+	if !strings.Contains(buf.String(), "alert webhook post") {
+		t.Fatalf("no failure was logged: %q", buf.String())
+	}
+	if strings.Contains(buf.String(), secret) {
+		t.Fatalf("the journal carries the webhook URL: %q", buf.String())
+	}
+	if err == nil || strings.Contains(err.Error(), secret) {
+		t.Fatalf("page error: %v", err)
 	}
 }
 
@@ -375,7 +483,7 @@ func TestBuildAlertSinksInitialisedSNS(t *testing.T) {
 	if len(f.pub.in) != 1 {
 		t.Fatalf("publishes = %d, want 1", len(f.pub.in))
 	}
-	got := alertDeliveryProbe(env(map[string]string{"CARLOS_ALERT_SNS_TOPIC_ARN": testTopicARN}), counts)
+	got := alertDeliveryProbe(env(map[string]string{"CARLOS_ALERT_SNS_TOPIC_ARN": testTopicARN}), counts, 1000)
 	if !got.SNS || got.SNSUnavailable || got.SNSFailures != 0 {
 		t.Errorf("a working sink must read as sns: %+v", got)
 	}
@@ -395,7 +503,7 @@ func TestBuildAlertSinksClientFailureIsVisible(t *testing.T) {
 	sinks.deliver(context.Background(), metrics.DefaultRules(), sinkTestAt,
 		metrics.Event{Rule: "disk", Firing: true, Value: 0.95, Box: "box-a"})
 
-	got := alertDeliveryProbe(env, counts)
+	got := alertDeliveryProbe(env, counts, 1000)
 	if got.SNS || !got.SNSUnavailable || got.Delivered() {
 		t.Errorf("failed init must read as unavailable and not delivered: %+v", got)
 	}
@@ -405,7 +513,7 @@ func TestBuildAlertSinksClientFailureIsVisible(t *testing.T) {
 
 	// With a webhook as well, the box still delivers, and says what is wrong.
 	envMap["CARLOS_ALERT_WEBHOOK"] = "http://example.test/hook"
-	got = alertDeliveryProbe(env, counts)
+	got = alertDeliveryProbe(env, counts, 1000)
 	if !got.Webhook || got.SNS || !got.SNSUnavailable || !got.Delivered() {
 		t.Errorf("webhook alone must still deliver: %+v", got)
 	}
@@ -424,7 +532,7 @@ func TestBuildAlertSinksBadARNIsNotASinkAndBuildsNoClient(t *testing.T) {
 	if len(f.regions) != 0 {
 		t.Errorf("a subscription ARN must not build a client: %v", f.regions)
 	}
-	got := alertDeliveryProbe(env, counts)
+	got := alertDeliveryProbe(env, counts, 1000)
 	if got.SNS || got.Delivered() {
 		t.Errorf("subscription ARN counted as a sink: %+v", got)
 	}
@@ -437,7 +545,7 @@ func TestBuildAlertSinksNothingConfigured(t *testing.T) {
 	if len(f.regions) != 0 {
 		t.Errorf("no ARN set, yet a client was built: %v", f.regions)
 	}
-	got := alertDeliveryProbe(func(string) string { return "" }, counts)
+	got := alertDeliveryProbe(func(string) string { return "" }, counts, 1000)
 	if got.Delivered() || got.SNSUnavailable {
 		t.Errorf("nothing configured: %+v", got)
 	}
@@ -448,4 +556,72 @@ func deref(s *string) string {
 		return ""
 	}
 	return *s
+}
+
+// The box's own text is the approved copy (fleet alerts copy review, ruling
+// R-31): the rule is named by its display name, a fire carries the rule's
+// "how long you have" and "what to do" lines, and no line names a channel.
+func TestFormatAlertApprovedCopy(t *testing.T) {
+	rules := metrics.DefaultRules()
+	fire := func(rule string, v float64) (string, string) {
+		return formatAlert(rules, sinkTestAt, metrics.Event{Rule: rule, Firing: true, Value: v, Box: "box-a"})
+	}
+	clear := func(rule string) (string, string) {
+		return formatAlert(rules, sinkTestAt, metrics.Event{Rule: rule, Firing: false, Value: 0.3, Box: "box-a"})
+	}
+
+	subject, body := fire("disk_eta", 52)
+	if want := "carlos alert: the disk on box-a is filling up"; subject != want {
+		t.Errorf("disk_eta subject = %q, want %q", subject, want)
+	}
+	for _, want := range []string{
+		"Reading: 52 hours to full.\n",
+		"How long you have: The last reading gives the time to full.\n",
+		"What to do: Free space on it, or give it a bigger disk before it is full.\n",
+		"it will be reported again when it clears.\n",
+		"\nrule: Disk full forecast\nbox: box-a\n",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("disk_eta body lacks %q:\n%s", want, body)
+		}
+	}
+	subject, body = fire("engine_silent", 0)
+	if want := "carlos alert: the alert engine on box-a has gone quiet"; subject != want {
+		t.Errorf("engine_silent subject = %q, want %q", subject, want)
+	}
+	for _, want := range []string{
+		"How long you have: Until it runs again, the console sends no alerts. Each box still sends its own.\n",
+		"What to do: Check the console service on that box and restart it if it is stuck.\n",
+		"\nrule: Alert engine silent\nbox: box-a\n",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("engine_silent body lacks %q:\n%s", want, body)
+		}
+	}
+	if subject, _ = clear("disk_eta"); subject != "carlos alert cleared: the disk on box-a is no longer filling up" {
+		t.Errorf("disk_eta clear subject = %q", subject)
+	}
+	if subject, _ = clear("engine_silent"); subject != "carlos alert cleared: the alert engine on box-a is running again" {
+		t.Errorf("engine_silent clear subject = %q", subject)
+	}
+	// A rule this agent has no name for keeps its ID, and has no lines.
+	if subject, body = fire("newrule", 0.5); subject != "carlos alert: newrule is firing on box-a" || strings.Contains(body, "How long") {
+		t.Errorf("unknown rule: %q\n%s", subject, body)
+	}
+
+	for _, rule := range []string{"disk", "mem", "cpu", "lag", "geoip", "disk_eta", "engine_silent", "newrule"} {
+		for _, firing := range []bool{true, false} {
+			for _, v := range []float64{0, 1, 2, 3, 4, 5, 6, 0.5} {
+				subject, body := formatAlert(rules, sinkTestAt, metrics.Event{Rule: rule, Firing: firing, Value: v, Box: "box-a"})
+				for _, s := range []string{subject, body} {
+					if strings.Contains(s, "%!") || strings.Contains(strings.ToLower(s), "email") || strings.Contains(strings.ToLower(s), "slack") {
+						t.Errorf("%s firing=%v value=%v: debris, or a channel promised: %q", rule, firing, v, s)
+					}
+					if rule != "newrule" && strings.Contains(s, "rule: "+rule+"\n") {
+						t.Errorf("%s: the footer names the raw rule ID: %q", rule, s)
+					}
+				}
+			}
+		}
+	}
 }

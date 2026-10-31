@@ -25,6 +25,11 @@ const (
 	wrongCodesPerAddrDay = 10  // wrong codes per address
 	wrongCodesPerIPHour  = 30  // wrong codes per IP
 
+	// Alert confirmations (fleet alerts spec §5.3): every verify row that
+	// carries a confirm link, per alert scope.
+	alertConfirmsPerScopeHour = 5
+	alertConfirmsPerScopeDay  = 20
+
 	emailResendGap = 60 * time.Second
 
 	// A key untouched for this long holds nothing that matters to any window.
@@ -135,6 +140,8 @@ type emailLimits struct {
 	addrWrong  keyedWindow // wrong codes, by address
 	ipWrong    keyedWindow // wrong codes, by IP
 
+	alertConfirms keyedWindow // alert confirmation sends, by alert scope
+
 	sweepNext int // index into sweepWindows() where the next sweep starts
 }
 
@@ -163,7 +170,7 @@ func (l *emailLimits) submit(ip string) bool {
 }
 
 func (l *emailLimits) sweepWindows() []*keyedWindow {
-	return []*keyedWindow{&l.submits, &l.addrSends, &l.ipSends, &l.stepUps, &l.addrWrong, &l.ipWrong}
+	return []*keyedWindow{&l.submits, &l.addrSends, &l.ipSends, &l.stepUps, &l.addrWrong, &l.ipWrong, &l.alertConfirms}
 }
 
 // sweep is one bounded step of cleanup: it inspects at most limitSweepBudget
@@ -223,6 +230,25 @@ func (l *emailLimits) signinSend(addr, ip string) bool {
 	l.addrSends.add(addr, now)
 	l.ipSends.add(ip, now)
 	l.globalSend = append(l.globalSend, now)
+	return true
+}
+
+// alertConfirmSend reports whether one more alert confirmation (an email
+// connector's confirm link, or a Slack test carrying one) may be queued for
+// scope, at most 5 an hour and 20 a day, and records it if so. All or
+// nothing, as signinSend: a refusal charges neither window. It runs the
+// same bounded cleanup as submit.
+func (l *emailLimits) alertConfirmSend(scope string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.clock()
+	l.sweep(now)
+	l.alertConfirms.trim(scope, now)
+	if l.alertConfirms.count(scope, now.Add(-time.Hour)) >= alertConfirmsPerScopeHour ||
+		l.alertConfirms.count(scope, now.Add(-24*time.Hour)) >= alertConfirmsPerScopeDay {
+		return false
+	}
+	l.alertConfirms.add(scope, now)
 	return true
 }
 

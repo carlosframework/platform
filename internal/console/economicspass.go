@@ -35,8 +35,8 @@ const economicsPassInterval = time.Hour
 
 // StartEconomicsPass runs economicsPass immediately and then hourly until
 // ctx is done. Started from cmd/console's serve(), deliberately NOT from
-// NewServer — the StartAlertWatcher rule: test servers never grow
-// goroutines (alertwatch.go:44).
+// NewServer — the StartAlertEngine rule: test servers never grow
+// goroutines (alertwatch.go).
 func (s *Server) StartEconomicsPass(ctx context.Context) {
 	t := time.NewTicker(economicsPassInterval)
 	defer t.Stop()

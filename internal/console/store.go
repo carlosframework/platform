@@ -8,6 +8,7 @@ package console
 import (
 	"context"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
@@ -658,7 +659,11 @@ func (s *Store) migrate() error {
 		return err
 	}
 	// The operator pages' column and indexes (opstore.go), for the same reason.
-	return s.migrateOperatorPages()
+	if err := s.migrateOperatorPages(); err != nil {
+		return err
+	}
+	// The alert engine's tables (alertstore.go), for the same reason.
+	return s.migrateAlerts()
 }
 
 // migratePlanSeats adds account_plans.seats (plans 6b): the paid seat count
@@ -2993,6 +2998,60 @@ func (s *Store) SigningKey() (*ecdsa.PrivateKey, error) {
 	// on the row that stuck.
 	if _, err := s.db.Exec(`INSERT OR IGNORE INTO keys (name, pkcs8, created_at) VALUES ('keymail-sign', ?, ?)`,
 		base64.StdEncoding.EncodeToString(der), time.Now().Unix()); err != nil {
+		return nil, err
+	}
+	return load()
+}
+
+// AlertSigningKey returns the Ed25519 key webhook alerts are signed with
+// (spec §5.1), generating and persisting it on first use. It is its own key,
+// not MailEventsSigningKey's, for the reason that one is not SigningKey's: a
+// key that signs two kinds of thing is one whose signatures can be carried
+// from one to the other.
+func (s *Store) AlertSigningKey() (ed25519.PrivateKey, error) {
+	return s.ed25519Key("alert-sign")
+}
+
+// ed25519Key returns the Ed25519 key kept in the keys row name, generating
+// and persisting it on first use. Each caller names its own row: one key,
+// one kind of thing signed.
+func (s *Store) ed25519Key(name string) (ed25519.PrivateKey, error) {
+	load := func() (ed25519.PrivateKey, error) {
+		var b64 string
+		if err := s.db.QueryRow(`SELECT pkcs8 FROM keys WHERE name = ?`, name).Scan(&b64); err != nil {
+			return nil, err
+		}
+		der, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			return nil, fmt.Errorf("console: stored %s key: %v", name, err)
+		}
+		key, err := x509.ParsePKCS8PrivateKey(der)
+		if err != nil {
+			return nil, fmt.Errorf("console: stored %s key: %v", name, err)
+		}
+		ed, ok := key.(ed25519.PrivateKey)
+		if !ok {
+			return nil, fmt.Errorf("console: stored %s key is not Ed25519", name)
+		}
+		return ed, nil
+	}
+	if k, err := load(); err == nil {
+		return k, nil
+	} else if err != sql.ErrNoRows {
+		return nil, err
+	}
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		return nil, err
+	}
+	// INSERT OR IGNORE + re-load, as SigningKey: a racing opener's row wins
+	// and everyone converges on it.
+	if _, err := s.db.Exec(`INSERT OR IGNORE INTO keys (name, pkcs8, created_at) VALUES (?, ?, ?)`,
+		name, base64.StdEncoding.EncodeToString(der), time.Now().Unix()); err != nil {
 		return nil, err
 	}
 	return load()

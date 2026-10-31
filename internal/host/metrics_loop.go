@@ -32,7 +32,10 @@ type sampleProbes struct {
 	loadavg  func() (l1, l5, l15 *float64)
 	memFrac  func() *float64
 	diskFrac func() *float64
-	units    func() map[string]unitRaw
+	// diskBytes is the disk in bytes (used, total, ok) for the forecast,
+	// read beside diskFrac. nil adds no forecast point.
+	diskBytes func() (used, total uint64, ok bool)
+	units     func() map[string]unitRaw
 	// owners is the box's word on whose processes each exec cgroup holds
 	// (metricsOwners), read before and after units so a reading is tagged
 	// only when nothing changed during it. nil tags nothing.
@@ -488,6 +491,13 @@ func pruneStaleRaw(ctx context.Context, s release.Store, box string, now time.Ti
 // once *st already says "firing", every later tick just confirms it's
 // still firing with no new event and nothing left to retry.
 //
+// trend is the box's disk ring (disktrend.go); its verdict at the tick time
+// feeds the disk_eta forecast rule. nil leaves that rule alone. beat is the
+// engine_silent backstop's watch (enginebeat.go); nil is the unarmed rule,
+// which reads nothing and never appears in the state. Only boxSinkRule's
+// incident rules reach the sinks; every transition still reaches the
+// published and local state.
+//
 // Delivery to the sinks is still attempted this tick regardless of whether
 // publish succeeded — it's independently fire-and-forget, logged and counted
 // on failure, never returned; it does not gate whether *st advances. Local persistence to statePath is also unconditionally
@@ -512,7 +522,7 @@ func pruneStaleRaw(ctx context.Context, s release.Store, box string, now time.Ti
 // their very first over-threshold tick instead of a sustain deadline.
 func alertTick(ctx context.Context, s release.Store, box string, rules metrics.Rules,
 	st *metrics.AlertState, latest metrics.Sample, statePath string,
-	sinks *alertSinks) error {
+	sinks *alertSinks, trend *diskTrend, beat *engineBeatWatch) error {
 
 	obs := metrics.Observation{
 		At:       latest.At,
@@ -521,6 +531,20 @@ func alertTick(ctx context.Context, s release.Store, box string, rules metrics.R
 		DiskFrac: latest.Host.DiskFrac,
 		LagSecs:  nil, // v1: no lag reading feeds the agent loop yet
 		GeoIP:    geoIPAlertReading(latest.At),
+	}
+	if trend != nil {
+		v, eta := trend.verdict(latest.At)
+		obs.DiskTrend, obs.DiskETAHours = &v, eta
+	}
+	if beat != nil {
+		obs.EngineSilent = beat.silent(latest.At)
+		if obs.EngineSilent == nil {
+			// Armed, but no evidence either way yet (inside the grace): hold
+			// the committed state. nil would tell Evaluate the rule is
+			// unarmed and clear a fire restored after a restart.
+			held := st.Rules["engine_silent"].Firing
+			obs.EngineSilent = &held
+		}
 	}
 	newState, events := metrics.Evaluate(rules, *st, obs)
 
@@ -536,7 +560,13 @@ func alertTick(ctx context.Context, s release.Store, box string, rules metrics.R
 
 	// Fire-and-forget, independent of publish's outcome: an event still
 	// deserves a delivery attempt even if the store write for it failed.
+	// Only incidents page from the box; the rest reach people through the
+	// console's alert engine (boxSinkRule). The state file and the published
+	// state above carry every transition either way.
 	for _, ev := range events {
+		if !boxSinkRule(ev.Rule) {
+			continue
+		}
 		sinks.deliver(ctx, rules, latest.At, ev)
 	}
 
@@ -646,10 +676,11 @@ type unitSources struct {
 
 func realSampleProbes(execRoot string, src unitSources, owners func() map[string]metrics.Vouch) sampleProbes {
 	return sampleProbes{
-		procStat: readProcStat,
-		loadavg:  readLoadAvg,
-		memFrac:  readMemFrac,
-		diskFrac: readDiskFrac,
+		procStat:  readProcStat,
+		loadavg:   readLoadAvg,
+		memFrac:   readMemFrac,
+		diskFrac:  readDiskFrac,
+		diskBytes: readDiskBytes,
 		units: func() map[string]unitRaw {
 			var stamped, nested []string
 			if src.stamped != nil {
@@ -849,6 +880,17 @@ func metricsLoop(execRoot string, src unitSources, owners func() map[string]metr
 
 	log.Printf("agent: metrics loop armed (60s ticks, 5min flush), publishing to %s", target)
 
+	// The engine_silent backstop, armed from the agent's start (its grace
+	// runs from here). A root-run agent refuses it before the path is
+	// looked at, and says so here and in the heartbeat (alertDeliveryProbe).
+	euid := os.Geteuid()
+	if path, armed, why := engineBeatArmed(os.Getenv, euid); armed {
+		log.Printf("agent: engine beat: watching %s", path)
+	} else if why != "" {
+		log.Printf("agent: engine beat: off (%s)", why)
+	}
+	beat := newEngineBeatWatch(os.Getenv, euid, time.Now())
+
 	sm := &sampler{}
 	probes := realSampleProbes(execRoot, src, owners)
 	tick := 0
@@ -865,7 +907,8 @@ func metricsLoop(execRoot string, src unitSources, owners func() map[string]metr
 
 		sm.tick(probes)
 		latest := sm.buf[len(sm.buf)-1]
-		if err := alertTick(ctx, s, box, rules, &st, latest, statePath, sinks); err != nil {
+		recordDiskPoint(&processDiskTrend, probes.diskBytes, latest.At)
+		if err := alertTick(ctx, s, box, rules, &st, latest, statePath, sinks, &processDiskTrend, beat); err != nil {
 			log.Printf("agent: alert tick: %v", err)
 		}
 

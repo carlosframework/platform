@@ -473,7 +473,13 @@ func serve() {
 		// --from restores and import spools, next to CONSOLE_DB on disk;
 		// NewServer clears the pool's own leftovers from it.
 		SeedScratchDir: filepath.Join(filepath.Dir(envOr("CONSOLE_DB", "/data/console/console.db")), "scratch", "seeds"),
-		SeedData:       seedData,
+		// The alert connector seal's key, next to CONSOLE_DB and outside it
+		// (fleet alerts spec §5.1).
+		AlertSealKeyPath: filepath.Join(filepath.Dir(envOr("CONSOLE_DB", "/data/console/console.db")), "alert-connectors.key"),
+		// The alert engine's beat, beside it: the console box's agent reads
+		// it as CARLOS_ALERT_ENGINE_BEAT (fleet alerts spec §8).
+		AlertEngineBeatPath: filepath.Join(filepath.Dir(envOr("CONSOLE_DB", "/data/console/console.db")), "alert-engine.beat"),
+		SeedData:            seedData,
 		// The feed (geoip spec §10.1). The key goes nowhere but MaxMind.
 		GeoipFeed:           os.Getenv("CONSOLE_GEOIP_FEED"),
 		GeoipMaxMindAccount: strings.TrimSpace(os.Getenv("CONSOLE_GEOIP_MAXMIND_ACCOUNT")),
@@ -670,12 +676,14 @@ func serve() {
 		srv.RunFleetOwnerBackfill(ctx)
 		srv.RunAppPlacementBackfill(ctx)
 	}()
-	// The alert watcher polls alerts/boxes/*.json every minute and keymails
-	// operators on each fire/clear (internal/console/alertwatch.go). Started
-	// here rather than in NewServer so constructing a Server — which every
-	// console test does — never starts a goroutine or sends mail.
+	// The alert engine reads the alert signals every minute, steps the
+	// incidents and sends what they owe (internal/console/alertwatch.go).
+	// It refuses on a host-claim console and says so in its job status.
+	// Started here rather than in NewServer so constructing a Server —
+	// which every console test does — never starts a goroutine or sends
+	// anything.
 	go srv.RunClaimWorker(context.Background(), "StartHostReports")
-	go srv.RunClaimWorker(context.Background(), "StartAlertWatcher")
+	go srv.RunClaimWorker(context.Background(), "StartAlertEngine")
 	// The geoip orphan sweep and D1 expiry, at startup and daily.
 	go srv.RunClaimWorker(context.Background(), "StartGeoipJobs")
 	// The moves console record (moves Task 13): with the switch on or a
@@ -683,7 +691,7 @@ func serve() {
 	go srv.RunClaimWorker(context.Background(), "PublishMovesConsole")
 	// The economics pass writes the daily usage/census/storage/statement
 	// objects and pulls the AWS bill (internal/console/economicspass.go).
-	// Same placement rule as the alert watcher: started here, never in
+	// Same placement rule as the alert engine: started here, never in
 	// NewServer, so constructing a Server stays goroutine-free.
 	go srv.RunClaimWorker(context.Background(), "StartClaimRecoveryPass")
 	go srv.RunClaimWorker(context.Background(), "StartEconomicsPass")

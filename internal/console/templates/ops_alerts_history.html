@@ -1,0 +1,29 @@
+{{/* Alert history (/fleet/alerts/history, alertpages.go): the fleet's last
+     200 incidents, newest first. Each row is #incident-<id>, which a
+     message's incident link opens. */}}
+{{define "ops_alerts_history"}}{{template "op_top" .}}
+{{template "op_page_header" (opHeader .Title (alertText "hist.intro"))}}
+<p><a href="/fleet/alerts">{{alertText "hist.back"}}</a></p>
+{{with .AlertHistory}}
+{{if .Rows}}
+<div rst-card class="co-table-wrap">
+<table co-table>
+  <tr>
+    <th>{{alertText "hist.col.rule"}}</th><th>{{alertText "hist.col.affected"}}</th><th>{{alertText "hist.col.level"}}</th>
+    <th>{{alertText "hist.col.opened"}}</th><th>{{alertText "hist.col.state"}}</th>
+  </tr>
+  {{range .Rows}}
+  <tr id="incident-{{.ID}}">
+    <td>{{.Rule}}</td>
+    <td>{{emptyOrDash .Affected}}</td>
+    <td>{{.Level}}</td>
+    <td>{{.Opened}}</td>
+    <td>{{.State}}</td>
+  </tr>
+  {{end}}
+</table>
+</div>
+{{if .Full}}<p co-note>{{alertText "hist.limit"}}</p>{{end}}
+{{else}}{{template "op_empty" (opEmpty "" (alertText "hist.empty"))}}{{end}}
+{{end}}
+{{template "op_bottom" .}}{{end}}

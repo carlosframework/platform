@@ -114,6 +114,8 @@ func TestPrintLiveBoxesSaysWhetherAlertsAreDelivered(t *testing.T) {
 		{GeneratedAt: now, Label: "d-old", Metrics: &status.BoxMetrics{Tunnel: "connected"}},
 		{GeneratedAt: now, Label: "e-unavail", Metrics: &status.BoxMetrics{Alerts: &status.AlertDelivery{SNSUnavailable: true, SNSFailures: 1}}},
 		{GeneratedAt: now, Label: "f-hook-unavail", Metrics: &status.BoxMetrics{Alerts: &status.AlertDelivery{Webhook: true, SNSUnavailable: true}}},
+		{GeneratedAt: now, Label: "g-beat-root", Metrics: &status.BoxMetrics{Alerts: &status.AlertDelivery{SNS: true, EngineBeat: "off", EngineBeatWhy: "agent runs as root, so the backstop is off"}}},
+		{GeneratedAt: now, Label: "h-beat-on", Metrics: &status.BoxMetrics{Alerts: &status.AlertDelivery{Webhook: true, EngineBeat: "on"}}},
 	}, now)
 	want := map[string]string{
 		"a-none":         "alerts=not-delivered",
@@ -122,6 +124,10 @@ func TestPrintLiveBoxesSaysWhetherAlertsAreDelivered(t *testing.T) {
 		"d-old":          "alerts=-",
 		"e-unavail":      "alerts=sns-unavailable (sns failed 1)",
 		"f-hook-unavail": "alerts=webhook (sns-unavailable)",
+		// The engine-silent backstop (fleet alerts spec §8) beside it, only
+		// on a box where it is configured; b-sns above shows none.
+		"g-beat-root": "alerts=sns engine-beat=off (agent runs as root, so the backstop is off)\n",
+		"h-beat-on":   "alerts=webhook engine-beat=on\n",
 	}
 	lines := strings.Split(strings.TrimRight(buf.String(), "\n"), "\n")
 	if len(lines) != len(want) {

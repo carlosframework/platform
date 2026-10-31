@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"math"
 	"strconv"
 	"time"
 )
@@ -19,6 +20,13 @@ type Rules struct {
 	// GeoIPSustain is how long a geoip reason must hold before the rule
 	// fires (geoip spec §10.4); it clears on the first reading of 0.
 	GeoIPSustain time.Duration // default 30 * time.Minute
+	// DiskETAHours is the disk forecast threshold: fire when the disk is
+	// projected full within this many hours (fleet alerts spec §7.2). It
+	// clears at 1.5x this, or when the trend shows no growth.
+	DiskETAHours float64
+	// DiskETAHold is how long the projection must stay under DiskETAHours
+	// before the rule fires.
+	DiskETAHold time.Duration // default 2 * time.Hour
 }
 
 // DefaultRules are the thresholds shipped with the platform.
@@ -33,11 +41,15 @@ func DefaultRules() Rules {
 		ClearBy:    0.05,
 		// GeoIPSustain: geoip spec §10.4.
 		GeoIPSustain: 30 * time.Minute,
+		// Disk forecast: fleet alerts spec §7.2.
+		DiskETAHours: 72,
+		DiskETAHold:  2 * time.Hour,
 	}
 }
 
 // RulesFromEnv applies percent-integer overrides on top of DefaultRules:
-// CARLOS_ALERT_DISK_PCT, CARLOS_ALERT_MEM_PCT, CARLOS_ALERT_CPU_PCT. An
+// CARLOS_ALERT_DISK_PCT, CARLOS_ALERT_MEM_PCT, CARLOS_ALERT_CPU_PCT, plus
+// CARLOS_ALERT_DISK_ETA_HOURS (a positive number of hours). An
 // unset, unparsable, or out-of-range (0..100) value keeps the default —
 // deliberately pure (no logging); a caller that wants to log a rejected
 // override asks PctFrac the same question this does, since this package
@@ -52,6 +64,9 @@ func RulesFromEnv(getenv func(string) string) Rules {
 	}
 	if v, ok := PctFrac(getenv("CARLOS_ALERT_CPU_PCT")); ok {
 		r.CPUFrac = v
+	}
+	if v, err := strconv.ParseFloat(getenv("CARLOS_ALERT_DISK_ETA_HOURS"), 64); err == nil && v > 0 && !math.IsInf(v, 0) {
+		r.DiskETAHours = v
 	}
 	return r
 }
@@ -86,6 +101,18 @@ type Observation struct {
 	// 1 stale, 2 expiring, 3 expired, 4 not loaded, 5 feed failing. nil on
 	// a box whose edge has not published one.
 	GeoIP *float64
+	// DiskTrend is the box's disk forecast verdict (fleet alerts spec
+	// §7.2), with DiskETAHours the hours to full when it is TrendGrowing.
+	// nil on a tick with no forecast; TrendUnknown (too little history)
+	// is treated the same: the rule's state is left alone.
+	DiskTrend    *TrendVerdict
+	DiskETAHours float64
+	// EngineSilent is the engine_silent backstop on a console box (fleet
+	// alerts spec §8): true when the console's alert engine has gone
+	// silent, false when it has not. nil when the rule is unarmed. The
+	// agent has already applied the 10 minute grace and staleness, so the
+	// rule has no sustain here.
+	EngineSilent *bool
 }
 
 // RuleState is one rule's sustain/hysteresis bookkeeping. Since and FiredAt
@@ -112,7 +139,7 @@ type AlertState struct {
 	V         int                  `json:"v"` // 1
 	Box       string               `json:"box"`
 	UpdatedAt time.Time            `json:"updated_at"`
-	Rules     map[string]RuleState `json:"rules"` // "disk","mem","cpu","lag"
+	Rules     map[string]RuleState `json:"rules"` // "disk","mem","cpu","lag","geoip","disk_eta","engine_silent"
 }
 
 // Event is emitted on a firing or clearing transition — never on every
@@ -140,7 +167,8 @@ func AlertKey(box string) string {
 // feeds diffs Rules[...].Firing on exactly that assumption — see two
 // independent maps, never the same one mutated in place.
 //
-// Semantics, per rule ("disk", "mem", "cpu", "lag"):
+// Semantics, per rule ("disk", "mem", "cpu", "lag"; disk_eta follows its
+// own verdict-based variant, see evalETA below):
 //   - nil reading: that rule's state is left exactly as-is. No data never
 //     fires and never clears — clearing needs evidence.
 //   - Not firing, reading > threshold: Since is set if it was zero; the
@@ -255,6 +283,57 @@ func Evaluate(r Rules, st AlertState, obs Observation) (AlertState, []Event) {
 		}
 	}
 
+	// evalETA is the forecast rule: it fires when the projected hours to
+	// full are at or under threshold and have stayed so for hold, and
+	// clears when the projection passes 1.5x threshold or the trend shows
+	// no growth (a deletion clears it). A nil or unknown verdict leaves the
+	// state untouched, like a nil reading. Value is the ETA in hours, 0 on a
+	// no-growth clear: an infinite ETA is never stored, it would not
+	// serialize. Spec §7.2.
+	evalETA := func(name string, verdict *TrendVerdict, eta float64, threshold float64, hold time.Duration) {
+		if verdict == nil || *verdict == TrendUnknown {
+			return
+		}
+		cur := out.Rules[name]
+		noGrowth := *verdict == TrendNoGrowth
+		if noGrowth {
+			eta = 0
+		}
+
+		if cur.Firing {
+			if noGrowth || eta > threshold*1.5 {
+				cur.Firing = false
+				cur.Since = time.Time{}
+				cur.FiredAt = time.Time{}
+				cur.Value = eta
+				out.Rules[name] = cur
+				emit(name, false, eta)
+			}
+			return
+		}
+
+		if !noGrowth && eta <= threshold {
+			if cur.Since.IsZero() {
+				cur.Since = obs.At
+			}
+			if obs.At.Sub(cur.Since) >= hold {
+				cur.Firing = true
+				cur.FiredAt = obs.At
+				cur.Value = eta
+				out.Rules[name] = cur
+				emit(name, true, eta)
+				return
+			}
+			out.Rules[name] = cur
+			return
+		}
+
+		if !cur.Since.IsZero() {
+			cur.Since = time.Time{}
+			out.Rules[name] = cur
+		}
+	}
+
 	evalFrac("disk", obs.DiskFrac, r.DiskFrac, 0)
 	evalFrac("mem", obs.MemFrac, r.MemFrac, r.MemSustain)
 	evalFrac("cpu", obs.CPUFrac, r.CPUFrac, r.CPUSustain)
@@ -272,6 +351,29 @@ func Evaluate(r Rules, st AlertState, obs Observation) (AlertState, []Event) {
 			out.Rules["geoip"] = cur
 			emit("geoip", true, *obs.GeoIP)
 		}
+	}
+
+	evalETA("disk_eta", obs.DiskTrend, obs.DiskETAHours, r.DiskETAHours, r.DiskETAHold)
+
+	// engine_silent fires on the first silent reading and clears on the
+	// first fresh one. Value is 1 firing, 0 clear. Like every rule, only a
+	// transition writes the key, so an unarmed box (nil every tick) never
+	// has one. Unlike the others, nil is not "no data": it is a rule that is
+	// no longer armed (the env was removed, or the agent now runs as root),
+	// so a fire left over from when it was armed clears once and its key
+	// goes. Otherwise nothing would ever clear it.
+	if obs.EngineSilent == nil {
+		if cur, ok := out.Rules["engine_silent"]; ok && cur.Firing {
+			delete(out.Rules, "engine_silent")
+			emit("engine_silent", false, 0)
+		}
+	} else if cur := out.Rules["engine_silent"]; cur.Firing != *obs.EngineSilent {
+		if *obs.EngineSilent {
+			out.Rules["engine_silent"] = RuleState{Firing: true, Since: obs.At, FiredAt: obs.At, Value: 1}
+		} else {
+			out.Rules["engine_silent"] = RuleState{Value: 0}
+		}
+		emit("engine_silent", *obs.EngineSilent, out.Rules["engine_silent"].Value)
 	}
 
 	return out, events

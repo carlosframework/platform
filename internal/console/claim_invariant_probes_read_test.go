@@ -118,6 +118,47 @@ func claimWorldGeoip(t *testing.T, cx *claimCase) {
 	}
 }
 
+// claimWorldAlertLinks is an unconfirmed fleet email connector, census, and
+// one alert link of each kind for it (the snooze for disk on box-1), their
+// tokens and its id in vars.
+func claimWorldAlertLinks(t *testing.T, cx *claimCase) {
+	t.Helper()
+	id, err := cx.st.AddAlertConnector(alertConnector{Scope: alertScopeFleet, Kind: alertConnectorEmail, Name: "census",
+		TargetHint: "census@example.com"}, nil, "census@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cx.vars["alertconn"] = itoa(id)
+	for v, tok := range map[string]alertToken{
+		"alertconfirm": {Action: alertTokenConfirm, Scope: alertScopeFleet, ConnectorID: id, ExpiresAt: time.Now().Add(alertConfirmLinkTTL)},
+		"alertunsub":   {Action: alertTokenUnsubscribe, Scope: alertScopeFleet, ConnectorID: id},
+		"alertsnooze":  {Action: alertTokenSnooze, Scope: alertScopeFleet, Rule: "disk", Subject: "box-1", ExpiresAt: time.Now().Add(alertSnoozeLinkTTL)},
+	} {
+		raw, err := cx.st.NewAlertToken(tok)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cx.vars[v] = raw
+	}
+}
+
+// claimAlertDoorRead is an alert link's page, opened by a browser with no
+// session: the token in the path is the only credential.
+func claimAlertDoorRead(path string, want ...string) claimProbe {
+	return claimProbe{setup: claimWorldAlertLinks, body: want,
+		do: func(t *testing.T, cx *claimCase) claimReply { return cx.pageReplyAs(t, newBrowser(t), path) }}
+}
+
+// claimWorldAlertIncident is one closed fleet incident, disk on box-1.
+func claimWorldAlertIncident(t *testing.T, cx *claimCase) {
+	t.Helper()
+	now := time.Now()
+	if err := cx.st.CommitAlertStep([]alertIncident{{Scope: alertScopeFleet, Rule: "disk", Level: "incident",
+		OpenedAt: now.Add(-time.Hour), NotifyAt: now, ClosedAt: now, CloseReason: alertCloseCleared, Members: []string{"box-1"}}}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func claimInvitePageProbe() claimProbe {
 	return claimProbe{
 		setup: claimInviteWorld,
@@ -174,6 +215,7 @@ var claimReadProbes = map[string]claimProbe{
 	"route GET /invite/{token}":           claimInvitePageProbe(),
 	"route GET /fleet":                    claimPageRead(nil, "/fleet", "<h1>Dashboard</h1>"),
 	"route GET /fleet/activity":           claimPageRead(nil, "/fleet/activity", "<h1>Activity</h1>"),
+	"route GET /fleet/alerts/history":     claimPageRead(claimWorldAlertIncident, "/fleet/alerts/history", "<h1>History</h1>", `id="incident-1"`, "box-1"),
 	"route GET /fleet/boxes":              claimPageRead(nil, "/fleet/boxes", "<h1>Boxes</h1>"),
 	"route GET /fleet/economics":          claimPageRead(nil, "/fleet/economics", "<h1>Economics</h1>"),
 	"route GET /fleet/economics/accounts": claimPageRead(nil, "/fleet/economics/accounts", "<h1>Economics</h1>"),
@@ -186,6 +228,11 @@ var claimReadProbes = map[string]claimProbe{
 	"route GET /fleet/store":              claimPageRead(claimWorldApply, "/fleet/store", "<h1>Storage requests</h1>"),
 	"route GET /healthz":                  claimPageRead(nil, "/healthz", "ok"),
 	"route GET /static/{hash}/{file...}":  claimPageRead(nil, assetURL("rastrillo/tokens.css"), "--rst-"),
+
+	// ---- alert links: each GET is a page with a button ----
+	"route GET /alerts/confirm/{token}":     claimAlertDoorRead("/alerts/confirm/<alertconfirm>", "Confirm alerts to census"),
+	"route GET /alerts/unsubscribe/{token}": claimAlertDoorRead("/alerts/unsubscribe/<alertunsub>", "Stop alerts to census"),
+	"route GET /alerts/snooze/{token}":      claimAlertDoorRead("/alerts/snooze/<alertsnooze>", "Snooze disk nearly full on box-1"),
 
 	// ---- redirects ----
 	"route GET /apps":            claimRedirectRead("/apps", http.StatusFound, "/a/"),

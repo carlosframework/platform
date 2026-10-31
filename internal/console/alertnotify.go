@@ -1,0 +1,1010 @@
+package console
+
+// Alert messages and the outbox drain (fleet alerts spec §5.1, §5.3, §6).
+// The engine writes what a message says into alert_outbox (an alertNote
+// with no links, ruling R-2); this file turns each due row into a Slack
+// post, a signed webhook or an email, adding its links as it goes, and
+// records how the send went.
+//
+// Before each send the connector is read again, because a queued row can
+// outlive the reason it was queued: the connector may have been deleted,
+// suspended or left needing re-entry, its owner may no longer be an
+// operator, or it may never have been confirmed. Only a verify row (the
+// email confirm link, the Slack test with its link, the signed webhook
+// test) reaches an unconfirmed connector (R2 #7).
+//
+// Links are minted per delivery, so a token exists only for a message that
+// is actually sent: a snooze bound to the incident's (scope, rule,
+// subject) for 30 days, an unsubscribe bound to the connector with no
+// expiry, and on a verify row a confirm link for 7 days instead.
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/carlosframework/platform/internal/alerting"
+)
+
+const (
+	// alertDrainBatch is the most sends one drain pass makes, and the rows
+	// it reads at a time.
+	alertDrainBatch = 50
+	// An email send's whole budget, and Keymail's share of it (deliver).
+	alertEmailTimeout   = 20 * time.Second
+	alertKeymailShare   = 12 * time.Second
+	alertSnoozeLinkTTL  = 30 * 24 * time.Hour
+	alertConfirmLinkTTL = 7 * 24 * time.Hour
+	// alertPassBudget bounds one drain pass. A send in flight finishes.
+	alertPassBudget = 60 * time.Second
+	// alertHoldRecheck is how long a held row waits before it is looked at
+	// again (ruling R-14).
+	alertHoldRecheck = 5 * time.Minute
+	// alertTestsPerHour is each connector's test sends in an hour (spec
+	// §5.3).
+	alertTestsPerHour = 10
+)
+
+// alertNote is one message: what the engine stores as body_json, plus the
+// links and delivery id the sender adds. ConfirmURL is set only on a verify
+// row to an unconfirmed connector, in place of the snooze and unsubscribe
+// links.
+type alertNote struct {
+	Scope          string    `json:"scope"`
+	Rule           string    `json:"rule"`
+	Level          string    `json:"level"`
+	Kind           string    `json:"kind"`
+	Subject        string    `json:"subject"`
+	What           string    `json:"what"`
+	HowLong        string    `json:"how_long"`
+	WhatToDo       string    `json:"what_to_do"`
+	IncidentURL    string    `json:"incident_url,omitempty"`
+	SnoozeURL      string    `json:"snooze_url,omitempty"`
+	UnsubscribeURL string    `json:"unsubscribe_url,omitempty"`
+	ConfirmURL     string    `json:"confirm_url,omitempty"`
+	Members        []string  `json:"members"`
+	At             time.Time `json:"at"`
+	DeliveryID     string    `json:"delivery_id,omitempty"`
+}
+
+// alertCopy is every word the senders put around a note's own text. These
+// are the approved words of the copy review (docs/superpowers/notes/
+// copy-fleet-alerts-1.md, applied in Task 9): change them there first.
+// Headlines take the rule's display name, then the subject. Every string is
+// rendered with exactly its own arguments (see alertEmitNote), so a verb
+// added to or removed from one is a change to its caller.
+var alertCopy = map[string]string{
+	"head.fire":      "%[1]s on %[2]s",
+	"head.clear":     "Cleared: %[1]s on %[2]s",
+	"head.update":    "More affected: %[1]s on %[2]s",
+	"head.reminder":  "Still open: %[1]s on %[2]s",
+	"head.suspended": "Alerts to %[2]s have stopped",
+	"head.verify":    "Check alerts reach %[2]s",
+
+	// The same headlines when every member is snoozed and none is left to
+	// name: the approved line without its subject clause (ruling R-31).
+	"head.fire.none":     "%[1]s",
+	"head.clear.none":    "Cleared: %[1]s",
+	"head.update.none":   "More affected: %[1]s",
+	"head.reminder.none": "Still open: %[1]s",
+
+	"email.subject": "[carlos] %s",
+
+	"label.what":       "What is wrong",
+	"label.how_long":   alerting.LabelHowLong,
+	"label.what_to_do": alerting.LabelWhatToDo,
+	"label.members":    "Affected",
+
+	"link.incident":    "See the incident",
+	"link.snooze":      "Snooze this alert",
+	"link.confirm":     "Confirm alerts here",
+	"link.unsubscribe": "Stop all alerts to this connector",
+	// A Slack connector is a channel, so its footer says so.
+	"footer.unsubscribe.slack": "Stop alerts to this channel",
+
+	"suspended.what":       "Sending to %s has failed for 24 hours, so alerts no longer go there.",
+	"suspended.how_long":   "Until it is fixed, every alert meant for it is missed.",
+	"suspended.what_to_do": "Check it on the Alerts page, then send a test. A test that gets through turns it back on.",
+
+	"test.what":               "This is a test alert from %s.",
+	"test.how_long":           "Nothing is wrong. There is no rush.",
+	"test.how_long.confirm":   "The confirm link works for 7 days.",
+	"test.what_to_do":         "Nothing. Real alerts will arrive here like this one.",
+	"test.what_to_do.confirm": "Open the confirm link. Until then, no alerts come here.",
+	"test.what_to_do.webhook": "Answer with any 2xx status. The first one confirms this webhook.",
+
+	// The engine's messages (alertwatch.go, alertEmitNote). Each rule's
+	// what takes the subject; "what.value" follows it when the pass has a
+	// reading. A rule with no entry of its own uses rule.default. A
+	// ".none" what is the same line for a message with no subject left to
+	// name (ruling R-31); subject.none stays as the webhook's subject field.
+	"subject.none":    "the fleet",
+	"what.value":      alerting.ReadingFormat,
+	"update.what":     "Now also affected: %s.",
+	"reminder.what":   "This has been open for %s.",
+	"clear.what":      "%[1]s has cleared on %[2]s.",
+	"clear.what.gone": "No further reports of %[1]s on %[2]s.",
+
+	"clear.what.none":      "%[1]s has cleared.",
+	"clear.what.gone.none": "No further reports of %[1]s.",
+
+	"clear.how_long":        "Nothing is wrong now.",
+	"clear.how_long.gone":   "No new change has been reported. The incident may have stopped, or what reported it may have gone.",
+	"clear.what_to_do":      "Nothing.",
+	"clear.what_to_do.gone": "Check why the report stopped, including whether the box or service was replaced.",
+
+	"rule.default.what":       "%s needs attention.",
+	"rule.default.what.none":  "Something needs attention.",
+	"rule.default.how_long":   "There is no time estimate.",
+	"rule.default.what_to_do": "Open the Alerts page and check it.",
+
+	"rule.disk_eta.title":      alerting.BoxRuleText["disk_eta"].Title,
+	"rule.disk_eta.what":       "The disk on %s is filling up.",
+	"rule.disk_eta.what.none":  "The disk is filling up.",
+	"rule.disk_eta.how_long":   alerting.BoxRuleText["disk_eta"].HowLong,
+	"rule.disk_eta.what_to_do": alerting.BoxRuleText["disk_eta"].WhatToDo,
+
+	"rule.disk.title":      alerting.BoxRuleText["disk"].Title,
+	"rule.disk.what":       "The disk on %s is nearly full.",
+	"rule.disk.what.none":  "The disk is nearly full.",
+	"rule.disk.how_long":   alerting.BoxRuleText["disk"].HowLong,
+	"rule.disk.what_to_do": alerting.BoxRuleText["disk"].WhatToDo,
+
+	"rule.mem.title":      alerting.BoxRuleText["mem"].Title,
+	"rule.mem.what":       "Memory on %s is running high.",
+	"rule.mem.what.none":  "Memory is running high.",
+	"rule.mem.how_long":   alerting.BoxRuleText["mem"].HowLong,
+	"rule.mem.what_to_do": alerting.BoxRuleText["mem"].WhatToDo,
+
+	"rule.cpu.title":      alerting.BoxRuleText["cpu"].Title,
+	"rule.cpu.what":       "The processor on %s has been busy for a while.",
+	"rule.cpu.what.none":  "The processor has been busy for a while.",
+	"rule.cpu.how_long":   alerting.BoxRuleText["cpu"].HowLong,
+	"rule.cpu.what_to_do": alerting.BoxRuleText["cpu"].WhatToDo,
+
+	"rule.lag.title":      alerting.BoxRuleText["lag"].Title,
+	"rule.lag.what":       "Mail relay on %s is falling behind.",
+	"rule.lag.what.none":  "Mail relay is falling behind.",
+	"rule.lag.how_long":   alerting.BoxRuleText["lag"].HowLong,
+	"rule.lag.what_to_do": alerting.BoxRuleText["lag"].WhatToDo,
+
+	"rule.geoip.title":      alerting.BoxRuleText["geoip"].Title,
+	"rule.geoip.what":       "The location database on %s needs attention.",
+	"rule.geoip.what.none":  "The location database needs attention.",
+	"rule.geoip.how_long":   alerting.BoxRuleText["geoip"].HowLong,
+	"rule.geoip.what_to_do": alerting.BoxRuleText["geoip"].WhatToDo,
+
+	"rule.engine_silent.title":      alerting.BoxRuleText["engine_silent"].Title,
+	"rule.engine_silent.what":       "The alert engine on %s has gone quiet.",
+	"rule.engine_silent.what.none":  "The alert engine has gone quiet.",
+	"rule.engine_silent.how_long":   alerting.BoxRuleText["engine_silent"].HowLong,
+	"rule.engine_silent.what_to_do": alerting.BoxRuleText["engine_silent"].WhatToDo,
+
+	"rule.box_silent.title":      "Box silent",
+	"rule.box_silent.what":       "%s has stopped reporting.",
+	"rule.box_silent.what.none":  "A box has stopped reporting.",
+	"rule.box_silent.how_long":   "If it is down, every app on it is down too.",
+	"rule.box_silent.what_to_do": "Check that the box is running and can reach the bucket.",
+
+	"rule.service_down.title":      "Service down",
+	"rule.service_down.what":       "The %s service is down.",
+	"rule.service_down.what.none":  "A service is down.",
+	"rule.service_down.how_long":   "What relies on it fails until it is back.",
+	"rule.service_down.what_to_do": "Open the fleet page, find the service and read its status.",
+
+	"rule.cert_expiring.title":      "Certificate expiring",
+	"rule.cert_expiring.what":       "The certificate for %s expires soon.",
+	"rule.cert_expiring.what.none":  "A certificate expires soon.",
+	"rule.cert_expiring.how_long":   "Visitors see a browser warning once it expires. The days left are in the last reading.",
+	"rule.cert_expiring.what_to_do": "Find out why it has not renewed. Start with the box that serves the host.",
+
+	"rule.alert_delivery_broken.title":      "Alert delivery broken",
+	"rule.alert_delivery_broken.what":       "%s has nowhere to send its own alerts.",
+	"rule.alert_delivery_broken.what.none":  "A box has nowhere to send its own alerts.",
+	"rule.alert_delivery_broken.how_long":   "That box's own alerts reach nobody. If the console stops as well, nobody hears about it.",
+	"rule.alert_delivery_broken.what_to_do": "Set CARLOS_ALERT_WEBHOOK or CARLOS_ALERT_SNS_TOPIC_ARN in its host.env, then restart the agent.",
+
+	"rule.seal_key.title":      "Connector key",
+	"rule.seal_key.what":       "Slack and webhook connectors cannot send because the %s cannot open the key that protects their addresses.",
+	"rule.seal_key.what.none":  "Slack and webhook connectors cannot send because the key that protects their addresses cannot be opened.",
+	"rule.seal_key.how_long":   "Slack and webhook alerts are not sent until it is fixed. Email still works.",
+	"rule.seal_key.what_to_do": "Put alert-connectors.key back beside console.db and restart the console. If it is lost, enter each Slack and webhook connector again on the Alerts page.",
+
+	// The job-status note while the seal key cannot be used. The key's own
+	// error is a diagnostic and stays in the journal (ruling R-31).
+	"jobnote.seal": "Slack and webhook connectors are held.",
+
+	// A failed test send: the sentence, then why in the reason's words.
+	"test.failed":             "The test did not get through: %s.",
+	"errAlertTestUnconfirmed": "This email address is not confirmed yet. Open the confirm link before testing it.",
+	"errAlertTestLimit":       "At most 10 tests per hour for one connector. Try again later.",
+	"errAlertTestReentry":     "Enter this connector's URL again before testing it.",
+
+	"sendErr.refused": "The address resolves to a private or reserved network.",
+	"sendErr.timeout": "The address did not respond in time.",
+	"sendErr.connect": "The connection could not be made.",
+	"sendErr.tls":     "The secure connection failed.",
+	"sendErr.status":  "The address returned HTTP status %d.",
+	"sendErr.invalid": "The stored URL is no longer valid.",
+	"sendErr.email":   "Email delivery failed.",
+
+	"hold.needs_reentry": "The connector needs its URL entered again.",
+	"hold.suspended":     "The connector is suspended.",
+	"hold.unconfirmed":   "The connector is not confirmed.",
+	"hold.no_seal_key":   "The connector key is missing.",
+	"hold.seal":          "The connector key could not open the stored address.",
+
+	"url.kind":     "Connector kind %q has no URL.",
+	"url.parse":    "The URL does not parse.",
+	"url.scheme":   "The URL must start with https://.",
+	"url.userinfo": "The URL must not include a user name or password.",
+	"url.port":     "The URL must use port 443.",
+	"url.host":     "The URL has no host.",
+	"url.ip":       "The URL must name a host, not an IP address.",
+	"url.slack":    "A Slack URL must be on hooks.slack.com.",
+}
+
+// alertRuleTitle is rule's display name. A rule this console has no name for
+// (a newer box's) keeps its ID, which is honest and never empty.
+func alertRuleTitle(rule string) string {
+	if t, ok := alertCopy["rule."+rule+".title"]; ok {
+		return t
+	}
+	return rule
+}
+
+// alertHeadline is n's one line. A message with no member to name uses the
+// ".none" variant of its headline, which takes the rule alone; every other
+// headline takes the rule and the subject.
+func alertHeadline(n alertNote) string {
+	key := "head." + n.Kind
+	if _, ok := alertCopy[key]; !ok {
+		key = "head.fire"
+	}
+	if none, ok := alertCopy[key+".none"]; ok && len(n.Members) == 0 {
+		return fmt.Sprintf(none, alertRuleTitle(n.Rule))
+	}
+	return fmt.Sprintf(alertCopy[key], alertRuleTitle(n.Rule), n.Subject)
+}
+
+// alertSlackEscaper escapes what Slack reads as markup: without it a
+// subject holding "<!channel>" would ping the whole channel.
+var alertSlackEscaper = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+
+// renderSlack is n as an incoming-webhook body: blocks, with the headline
+// as the plain text fallback (spec §5.1).
+func renderSlack(n alertNote) []byte {
+	esc := alertSlackEscaper.Replace
+	head := esc(alertHeadline(n))
+	var lines []string
+	line := func(label, v string) {
+		if v != "" {
+			lines = append(lines, "*"+esc(alertCopy[label])+":* "+esc(v))
+		}
+	}
+	line("label.what", n.What)
+	line("label.how_long", n.HowLong)
+	line("label.what_to_do", n.WhatToDo)
+	if len(n.Members) > 1 {
+		line("label.members", strings.Join(n.Members, ", "))
+	}
+	var links []string
+	for _, l := range alertNoteLinks(n) {
+		label := l.label
+		if label == "link.unsubscribe" {
+			label = "footer.unsubscribe.slack"
+		}
+		links = append(links, "<"+l.url+"|"+esc(alertCopy[label])+">")
+	}
+	type text struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	type block struct {
+		Type     string `json:"type"`
+		Text     *text  `json:"text,omitempty"`
+		Elements []text `json:"elements,omitempty"`
+	}
+	blocks := []block{{Type: "section", Text: &text{"mrkdwn", "*" + head + "*"}}}
+	if len(lines) > 0 {
+		blocks = append(blocks, block{Type: "section", Text: &text{"mrkdwn", strings.Join(lines, "\n")}})
+	}
+	if len(links) > 0 {
+		blocks = append(blocks, block{Type: "context", Elements: []text{{"mrkdwn", strings.Join(links, "  ·  ")}}})
+	}
+	b, _ := json.Marshal(struct {
+		Text   string  `json:"text"`
+		Blocks []block `json:"blocks"`
+	}{head, blocks})
+	return b
+}
+
+type alertLink struct{ label, url string }
+
+// alertNoteLinks is n's links in the order a message shows them, the
+// unsubscribe link last.
+func alertNoteLinks(n alertNote) []alertLink {
+	var out []alertLink
+	for _, l := range []alertLink{{"link.confirm", n.ConfirmURL}, {"link.incident", n.IncidentURL},
+		{"link.snooze", n.SnoozeURL}, {"link.unsubscribe", n.UnsubscribeURL}} {
+		if l.url != "" {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// renderWebhook is n as the versioned webhook body (spec §5.1, R2 #8). The
+// receiver drops a repeat by delivery_id (spec §6.1).
+func renderWebhook(n alertNote) []byte {
+	members := n.Members
+	if members == nil {
+		members = []string{}
+	}
+	b, _ := json.Marshal(struct {
+		V           int      `json:"v"`
+		DeliveryID  string   `json:"delivery_id"`
+		Scope       string   `json:"scope"`
+		Rule        string   `json:"rule"`
+		Level       string   `json:"level"`
+		Kind        string   `json:"kind"`
+		Subject     string   `json:"subject"`
+		Members     []string `json:"members"`
+		What        string   `json:"what"`
+		HowLong     string   `json:"how_long"`
+		WhatToDo    string   `json:"what_to_do"`
+		At          string   `json:"at"`
+		IncidentURL string   `json:"incident_url"`
+		SnoozeURL   string   `json:"snooze_url"`
+	}{1, n.DeliveryID, n.Scope, n.Rule, n.Level, n.Kind, n.Subject, members, n.What, n.HowLong, n.WhatToDo,
+		n.At.UTC().Format(time.RFC3339), n.IncidentURL, n.SnoozeURL})
+	return b
+}
+
+// alertHeaderLine keeps a subject to one line, whatever a rule or subject
+// name holds.
+var alertHeaderLine = strings.NewReplacer("\r", " ", "\n", " ")
+
+// renderEmail is n as an email. Every alert's body ends with its
+// unsubscribe link (spec §5.1); a confirmation, which has none, ends with
+// its confirm link.
+func renderEmail(n alertNote) (subject, body string) {
+	subject = alertHeaderLine.Replace(fmt.Sprintf(alertCopy["email.subject"], alertHeadline(n)))
+	var b strings.Builder
+	line := func(label, v string) {
+		if v != "" {
+			b.WriteString(alertCopy[label] + ": " + v + "\n")
+		}
+	}
+	line("label.what", n.What)
+	line("label.how_long", n.HowLong)
+	line("label.what_to_do", n.WhatToDo)
+	if len(n.Members) > 1 {
+		b.WriteString("\n")
+		line("label.members", strings.Join(n.Members, ", "))
+	}
+	if links := alertNoteLinks(n); len(links) > 0 {
+		b.WriteString("\n")
+		for _, l := range links {
+			if l.label == "link.unsubscribe" {
+				b.WriteString("\n")
+			}
+			line(l.label, l.url)
+		}
+	}
+	return subject, b.String()
+}
+
+// ---- the drain ---------------------------------------------------------------
+
+func (s *Server) alertClockNow() time.Time {
+	if s.alertClock != nil {
+		return s.alertClock()
+	}
+	return time.Now()
+}
+
+// alertClient is the guarded client (alertdial.go), built on first use.
+func (s *Server) alertClient() *http.Client {
+	s.alertHTTPOnce.Do(func() {
+		if s.alertHTTP == nil {
+			s.alertHTTP = newAlertHTTPClient(refusedAddr)
+		}
+	})
+	return s.alertHTTP
+}
+
+// alertDrainOutbox sends what is due, at most alertDrainBatch sends a pass
+// and for at most alertPassBudget, reading the outbox alertDrainBatch rows
+// at a time. Every row it reads leaves the due set (sent, backed off, held,
+// deferred or dropped), so rows that cannot go never fill the head of the
+// queue in front of one that can.
+//
+// One failed send per connector a pass: the connector's other due rows are
+// deferred to the failed row's retry time unsent, so a dead endpoint costs
+// one timeout a pass, not one per row. When ctx ends (the console shutting
+// down) the drain stops and returns ctx's error, leaving the row in hand
+// due and its connector's health untouched: shutdown is not a connector
+// failing. When the budget runs out it stops and leaves the rest due.
+func (s *Server) alertDrainOutbox(ctx context.Context) error {
+	start := time.Now()
+	budget := s.alertPassBudget
+	if budget == 0 {
+		budget = alertPassBudget
+	}
+	failed := map[int64]bool{}
+	seen := map[int64]bool{}
+	sends := 0
+	for {
+		rows, err := s.store.DueOutbox(s.alertClockNow(), alertDrainBatch)
+		if err != nil {
+			return err
+		}
+		fresh := false
+		for _, r := range rows {
+			if seen[r.ID] {
+				continue
+			}
+			fresh, seen[r.ID] = true, true
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if sends >= alertDrainBatch || time.Since(start) >= budget {
+				return nil
+			}
+			if failed[r.ConnectorID] {
+				continue // deferred with the failure
+			}
+			out, err := s.drainAlertRow(ctx, r)
+			if err != nil {
+				return err
+			}
+			switch out {
+			case alertRowFailed:
+				failed[r.ConnectorID] = true
+				sends++
+			case alertRowSent:
+				sends++
+			}
+		}
+		// A short read had everything that was due; a read with nothing new
+		// is a row that did not leave the due set, which must not spin.
+		if len(rows) < alertDrainBatch || !fresh {
+			return nil
+		}
+	}
+}
+
+// alertIncidentKinds are the outbox kinds an incident's rule governs: a rule
+// that is off sends none of them (ruling R-42).
+var alertIncidentKinds = map[string]bool{alertKindFire: true, alertKindClear: true, alertKindUpdate: true, alertKindReminder: true}
+
+// alertRowOutcome is what drainAlertRow did with a row.
+type alertRowOutcome int
+
+const (
+	alertRowSkipped alertRowOutcome = iota // held, dropped, or not tried
+	alertRowSent
+	alertRowFailed
+)
+
+func (s *Server) drainAlertRow(ctx context.Context, r alertOutboxRow) (alertRowOutcome, error) {
+	now := s.alertClockNow()
+	c, err := s.store.AlertConnector(r.ConnectorID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return alertRowSkipped, s.store.DropOutbox(r.ID) // nothing is owed to a deleted connector
+	}
+	if err != nil {
+		return alertRowSkipped, err
+	}
+	if revoked, err := s.alertOwnerRevoked(c); err != nil || revoked {
+		return alertRowSkipped, err // deleted with its rows
+	}
+	if alertIncidentKinds[r.Kind] && r.IncidentID != 0 {
+		// The rule is read again here, not trusted from when the row was
+		// queued (ruling R-42): one switched off since sends nothing.
+		off, err := s.store.AlertIncidentRuleOff(r.IncidentID)
+		if err != nil {
+			return alertRowSkipped, err
+		}
+		if off {
+			return alertRowSkipped, s.store.DropOutbox(r.ID)
+		}
+	}
+	if hold := alertWithheld(c, r.Kind); hold != "" {
+		return alertRowSkipped, s.holdAlertRows(c, hold, now)
+	}
+	var n alertNote
+	if err := json.Unmarshal(r.Body, &n); err != nil {
+		log.Printf("console: alert outbox row %d does not decode, dropping it: %v", r.ID, err)
+		return alertRowSkipped, s.store.DropOutbox(r.ID)
+	}
+	// One scope's alert never reaches another scope's connector, whatever
+	// queued it.
+	if n.Scope != "" && n.Scope != c.Scope {
+		log.Printf("console: alert outbox row %d is for scope %s but connector %d is in %s, dropping it", r.ID, n.Scope, c.ID, c.Scope)
+		return alertRowSkipped, s.store.DropOutbox(r.ID)
+	}
+	n.Kind, n.DeliveryID = r.Kind, r.DeliveryID
+	if n.At.IsZero() {
+		n.At = now
+	}
+	target, hold, err := s.alertTarget(c)
+	if errors.Is(err, sql.ErrNoRows) {
+		return alertRowSkipped, s.store.DropOutbox(r.ID) // deleted since it was read
+	}
+	if err != nil {
+		return alertRowSkipped, err
+	}
+	if hold != "" {
+		return alertRowSkipped, s.holdAlertRows(c, hold, now)
+	}
+	if err := s.addAlertLinks(c, r.IncidentID, &n, now); err != nil {
+		return alertRowSkipped, err
+	}
+	cat, err := s.sendAlertNote(ctx, c, target, n, now)
+	if err != nil {
+		return alertRowSkipped, err
+	}
+	sent := cat == ""
+	// A send cut short by shutdown is not the connector's failure. One that
+	// completed is recorded, even if ctx ended just after.
+	if !sent && ctx.Err() != nil {
+		return alertRowSkipped, ctx.Err()
+	}
+	if !sent {
+		log.Printf("console: alert %s to %s connector %d not sent: %s", r.Kind, c.Kind, c.ID, cat)
+	}
+	if err := s.store.FinishOutbox(r.ID, string(cat), sent, now); err != nil {
+		return alertRowSkipped, err
+	}
+	if !sent {
+		if err := s.store.DeferConnectorOutbox(c.ID, r.ID); err != nil {
+			return alertRowFailed, err
+		}
+	}
+	if sent && r.Kind == "verify" && c.Kind == alertConnectorWebhook && !c.Confirmed {
+		if err := s.store.ConfirmAlertConnector(c.ID); err != nil {
+			return alertRowSent, err
+		}
+	}
+	out := alertRowSent
+	if !sent {
+		out = alertRowFailed
+	}
+	// Health is a confirmed connector's: a connector that never worked is
+	// not suspended for failing its confirmation.
+	if !c.Confirmed {
+		return out, nil
+	}
+	suspendedNow, err := s.store.SetConnectorHealth(c.ID, sent, now)
+	if err != nil {
+		return out, err
+	}
+	if suspendedNow {
+		if err := s.tellAlertSuspended(ctx, c, now); err != nil {
+			log.Printf("console: alert connector %d suspended, and telling its owners failed: %v", c.ID, err)
+		}
+	}
+	return out, nil
+}
+
+// holdAlertRows puts c's due rows that hold applies to aside for
+// alertHoldRecheck (ruling R-14): not an attempt, nothing against the
+// connector's health. An unconfirmed connector's verify rows are not held,
+// nor an unsubscribed one's: its confirm link is its way back (ruling
+// R-37).
+func (s *Server) holdAlertRows(c alertConnector, hold string, now time.Time) error {
+	verifyToo := hold != "unconfirmed" && !(hold == "suspended" && c.Unsubscribed)
+	return s.store.HoldConnectorOutbox(c.ID, hold, verifyToo, now.Add(alertHoldRecheck))
+}
+
+// alertOwnerRevoked reports whether c is an operator's seeded connector
+// whose owner is no longer an operator, deleting it and its queued rows
+// when so (Review Focus 4). Their seeded marker goes with it (ruling
+// R-26), so an operator granted again is seeded again.
+func (s *Server) alertOwnerRevoked(c alertConnector) (bool, error) {
+	if c.OwnerAddress == "" {
+		return false, nil
+	}
+	op, err := s.store.IsOperator(c.OwnerAddress)
+	if err != nil || op {
+		return false, err
+	}
+	log.Printf("console: %s is no longer an operator, so their alert connector %d is deleted", c.OwnerAddress, c.ID)
+	if err := s.store.DeleteRevokedOperatorConnector(c.Scope, c.ID, c.OwnerAddress); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	return true, nil
+}
+
+// alertWithheld is why a row of kind may not go to c now, "" when it may.
+// A withheld row is held (holdAlertRows), never counted as an attempt. A
+// connector its recipient unsubscribed is unconfirmed and suspended, and
+// takes only a verify row: the confirm link that can turn it back on
+// (ruling R-37).
+func alertWithheld(c alertConnector, kind string) string {
+	switch {
+	case c.NeedsReentry:
+		return "needs re-entry"
+	case c.Unsubscribed && !c.Confirmed && kind == "verify":
+		return ""
+	case c.Suspended:
+		return "suspended"
+	case !c.Confirmed && kind != "verify":
+		return "unconfirmed"
+	}
+	return ""
+}
+
+// alertTarget is where c sends: its address, or its opened URL. hold says
+// why there is none to use (no seal key yet, or one that cannot open it).
+// A target the key in use cannot open is marked as needing re-entry there
+// and then (ruling R-38): held in silence, it would read as On and fire
+// nothing.
+func (s *Server) alertTarget(c alertConnector) (target, hold string, err error) {
+	sealed, plain, err := s.store.AlertConnectorTarget(c.ID)
+	if err != nil {
+		return "", "", err
+	}
+	if c.Kind == alertConnectorEmail {
+		return plain, "", nil
+	}
+	seal := s.alertSeal.Load()
+	if seal == nil {
+		return "", "no seal key", nil
+	}
+	p, err := seal.Open(sealed)
+	if err != nil {
+		if _, err := s.store.MarkConnectorNeedsReentry(c.ID); err != nil {
+			return "", "", err
+		}
+		log.Printf("console: alert connector %d: the seal key cannot open its URL; it needs re-entering", c.ID)
+		return "", "seal", nil
+	}
+	return string(p), "", nil
+}
+
+// addAlertLinks mints n's links for this delivery to c. A verify note to an
+// unconfirmed connector gets a confirm link and nothing else; a webhook
+// gets no unsubscribe link, having nowhere to show it.
+func (s *Server) addAlertLinks(c alertConnector, incidentID int64, n *alertNote, now time.Time) error {
+	if n.Scope == "" {
+		n.Scope = c.Scope
+	}
+	origin := s.cfg.Origin
+	if n.Kind == "verify" && !c.Confirmed {
+		if c.Kind == alertConnectorWebhook {
+			return nil // a 2xx confirms it
+		}
+		raw, err := s.store.NewAlertToken(alertToken{Action: alertTokenConfirm, Scope: c.Scope, ConnectorID: c.ID,
+			ExpiresAt: now.Add(alertConfirmLinkTTL)})
+		if err != nil {
+			return err
+		}
+		n.ConfirmURL = origin + "/alerts/confirm/" + url.PathEscape(raw)
+		return nil
+	}
+	if n.Rule != "" && n.Kind != "verify" {
+		raw, err := s.store.NewAlertToken(alertToken{Action: alertTokenSnooze, Scope: n.Scope, Rule: n.Rule,
+			Subject: n.Subject, ExpiresAt: now.Add(alertSnoozeLinkTTL)})
+		if err != nil {
+			return err
+		}
+		n.SnoozeURL = origin + "/alerts/snooze/" + url.PathEscape(raw)
+	}
+	if c.Kind != alertConnectorWebhook {
+		raw, err := s.store.NewAlertToken(alertToken{Action: alertTokenUnsubscribe, Scope: c.Scope, ConnectorID: c.ID})
+		if err != nil {
+			return err
+		}
+		n.UnsubscribeURL = origin + "/alerts/unsubscribe/" + url.PathEscape(raw)
+	}
+	if incidentID != 0 {
+		n.IncidentURL = fmt.Sprintf("%s/fleet/alerts/history#incident-%d", origin, incidentID)
+	}
+	return nil
+}
+
+// sendAlertNote renders n for c's kind and sends it to target. The sendErr
+// is the outcome ("" sent); err is a failure of the console's own, such as
+// reading the signing key, which says nothing about the connector.
+func (s *Server) sendAlertNote(ctx context.Context, c alertConnector, target string, n alertNote, now time.Time) (sendErr, error) {
+	switch c.Kind {
+	case alertConnectorEmail:
+		subject, body := renderEmail(n)
+		ectx, cancel := context.WithTimeout(ctx, alertEmailTimeout)
+		defer cancel()
+		if _, err := s.deliver(ectx, target, subject, body, alertKeymailShare); err != nil {
+			return "email", nil // deliver logged why
+		}
+		return "", nil
+	case alertConnectorSlack:
+		return postAlert(ctx, s.alertClient(), c.Kind, target, renderSlack(n), nil), nil
+	case alertConnectorWebhook:
+		key, err := s.store.AlertSigningKey()
+		if err != nil {
+			return "", err
+		}
+		body := renderWebhook(n)
+		return postAlert(ctx, s.alertClient(), c.Kind, target, body,
+			map[string]string{"Carlos-Signature": signAlert(key, now, body)}), nil
+	}
+	return "invalid", nil
+}
+
+func alertConnectorLabel(c alertConnector) string {
+	label := c.Name
+	if label == "" {
+		label = c.Kind
+	}
+	if c.TargetHint != "" {
+		label += " (" + c.TargetHint + ")"
+	}
+	return label
+}
+
+// tellAlertSuspended tells c's scope, once, that c was suspended (spec
+// §5.3): one suspended row to each of the scope's other connectors that can
+// take it, or, when there are none, an email straight to the scope's
+// owners.
+func (s *Server) tellAlertSuspended(ctx context.Context, c alertConnector, now time.Time) error {
+	label := alertConnectorLabel(c)
+	n := alertNote{Scope: c.Scope, Level: alerting.LevelWarning, Kind: "suspended", Subject: label,
+		What:     fmt.Sprintf(alertCopy["suspended.what"], label),
+		HowLong:  alertCopy["suspended.how_long"],
+		WhatToDo: alertCopy["suspended.what_to_do"],
+		At:       now}
+	body, err := json.Marshal(n)
+	if err != nil {
+		return err
+	}
+	others, err := s.store.AlertConnectors(c.Scope)
+	if err != nil {
+		return err
+	}
+	var rows []alertOutboxRow
+	for _, o := range others {
+		if o.ID != c.ID && alertWithheld(o, n.Kind) == "" {
+			rows = append(rows, alertOutboxRow{ConnectorID: o.ID, Kind: n.Kind, Body: body, NextAt: now})
+		}
+	}
+	if len(rows) > 0 {
+		return s.store.CommitAlertStep(nil, nil, rows)
+	}
+	owners, err := s.alertScopeOwners(c.Scope)
+	if err != nil {
+		return err
+	}
+	if len(owners) == 0 {
+		log.Printf("console: alert connector %d in %s suspended, and there is no other connector and no owner to tell", c.ID, c.Scope)
+	}
+	subject, text := renderEmail(n)
+	for _, addr := range owners {
+		ectx, cancel := context.WithTimeout(ctx, alertEmailTimeout)
+		_, err := s.deliver(ectx, addr, subject, text, alertKeymailShare)
+		cancel()
+		if err != nil {
+			log.Printf("console: alert connector %d suspended; telling %s failed", c.ID, addr)
+		}
+	}
+	return nil
+}
+
+// alertScopeOwners is who owns scope: the operators for the fleet, the
+// owners of the account otherwise.
+func (s *Server) alertScopeOwners(scope string) ([]string, error) {
+	if scope == "fleet" {
+		return s.store.Operators()
+	}
+	sqid, ok := strings.CutPrefix(scope, "account:")
+	if !ok {
+		return nil, fmt.Errorf("alert scope %q has no owners", scope)
+	}
+	acct, err := s.store.AccountBySqid(sqid)
+	if err != nil || acct == nil {
+		return nil, err
+	}
+	members, err := s.store.Members(acct.ID)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, m := range members {
+		if m.Role == RoleOwner {
+			out = append(out, m.Name) // Members puts the address in Name
+		}
+	}
+	return out, nil
+}
+
+// ---- test sends --------------------------------------------------------------
+
+var (
+	errAlertTestUnconfirmed = errors.New(alertCopy["errAlertTestUnconfirmed"])
+	errAlertTestLimit       = errors.New(alertCopy["errAlertTestLimit"])
+	errAlertTestReentry     = errors.New(alertCopy["errAlertTestReentry"])
+)
+
+// alertTestFailed is the error of a test that did not get through. why is a
+// send category (sendErr) or a hold reason (alertWithheld, alertTarget); the
+// stored values stay short codes, and the words are made here.
+func alertTestFailed(why string) error { return alertTestFailure{why} }
+
+// alertTestFailure is a test that did not get through, keeping why so a
+// page can put the reason in a sentence of its own.
+type alertTestFailure struct{ why string }
+
+func (f alertTestFailure) Error() string { return fmt.Sprintf(alertCopy["test.failed"], f.Reason()) }
+
+// Reason is why in the approved words, as it reads after a colon or inside
+// brackets: lower case first, no full stop (ruling R-33).
+func (f alertTestFailure) Reason() string {
+	r := strings.TrimSuffix(alertWhyText(f.why), ".")
+	if r == "" {
+		return r
+	}
+	c, size := utf8.DecodeRuneInString(r)
+	return string(unicode.ToLower(c)) + r[size:]
+}
+
+// alertHoldKeys maps a hold reason (alertWithheld, alertTarget) to its copy.
+var alertHoldKeys = map[string]string{
+	"needs re-entry": "hold.needs_reentry",
+	"suspended":      "hold.suspended",
+	"unconfirmed":    "hold.unconfirmed",
+	"no seal key":    "hold.no_seal_key",
+	"seal":           "hold.seal",
+}
+
+// alertWhyText is the approved words for a send category or hold reason. A
+// code with none (a sender the deck has no row for) is shown as it is.
+func alertWhyText(code string) string {
+	if status, ok := strings.CutPrefix(code, "status "); ok {
+		if n, err := strconv.Atoi(status); err == nil {
+			return fmt.Sprintf(alertCopy["sendErr.status"], n)
+		}
+	}
+	if key, ok := alertHoldKeys[code]; ok {
+		return alertCopy[key]
+	}
+	if s, ok := alertCopy["sendErr."+code]; ok {
+		return s
+	}
+	return code
+}
+
+// sendTestAlert sends connector id in scope a test now, outside the
+// outbox. An unconfirmed email is refused: its confirmation is its only
+// message (spec §5.3). An unconfirmed Slack's test carries a one-use
+// confirm link; an unconfirmed webhook is confirmed by a 2xx answer. A test
+// that gets through also lifts a suspension for failing (ruling R-11), but
+// never an unsubscribe (ruling R-37): an unsubscribed connector is
+// unconfirmed, so an email is refused, and a Slack channel's test carries
+// the confirm link that alone turns it back on. sql.ErrNoRows: no such
+// connector in scope.
+func (s *Server) sendTestAlert(ctx context.Context, scope string, id int64) error {
+	now := s.alertClockNow()
+	c, err := s.store.AlertConnector(id)
+	if err != nil {
+		return err
+	}
+	// Scope first: a request from another scope must not get as far as
+	// deleting anything.
+	if c.Scope != scope {
+		return sql.ErrNoRows
+	}
+	if revoked, err := s.alertOwnerRevoked(c); err != nil {
+		return err
+	} else if revoked {
+		return sql.ErrNoRows
+	}
+	if c.Kind == alertConnectorEmail && !c.Confirmed {
+		return errAlertTestUnconfirmed
+	}
+	if c.NeedsReentry {
+		return errAlertTestReentry
+	}
+	if !s.alertTests.take(c.ID, now) {
+		return errAlertTestLimit
+	}
+	target, hold, err := s.alertTarget(c)
+	if err != nil {
+		return err
+	}
+	if hold != "" {
+		return alertTestFailed(hold)
+	}
+	n := alertTestNote(c, s.consoleName(), now)
+	if n.DeliveryID, err = newAlertDeliveryID(); err != nil {
+		return err
+	}
+	if err := s.addAlertLinks(c, 0, &n, now); err != nil {
+		return err
+	}
+	cat, err := s.sendAlertNote(ctx, c, target, n, now)
+	if err != nil {
+		return err
+	}
+	if cat != "" {
+		return alertTestFailed(string(cat))
+	}
+	if c.Kind == alertConnectorWebhook && !c.Confirmed {
+		if err := s.store.ConfirmAlertConnector(c.ID); err != nil {
+			return err
+		}
+	}
+	return s.store.ResumeAlertConnector(c.ID)
+}
+
+// alertTestNote is the test message for c. Like every message it says what
+// is wrong (nothing), how long you have and what to do.
+func alertTestNote(c alertConnector, console string, now time.Time) alertNote {
+	n := alertNote{Scope: c.Scope, Level: alerting.LevelWarning, Kind: "verify", Subject: alertConnectorLabel(c),
+		What:     fmt.Sprintf(alertCopy["test.what"], console),
+		HowLong:  alertCopy["test.how_long"],
+		WhatToDo: alertCopy["test.what_to_do"],
+		At:       now}
+	switch {
+	case c.Confirmed:
+	case c.Kind == alertConnectorWebhook:
+		n.WhatToDo = alertCopy["test.what_to_do.webhook"]
+	default:
+		n.HowLong, n.WhatToDo = alertCopy["test.how_long.confirm"], alertCopy["test.what_to_do.confirm"]
+	}
+	return n
+}
+
+// newAlertDeliveryID is a fresh delivery id, as insertAlertOutbox mints.
+func newAlertDeliveryID() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+// alertTestWindow is each connector's test sends in the last hour. In
+// memory, like the other send limits (emailsignin_limits.go): a restart
+// forgets it.
+type alertTestWindow struct {
+	mu   sync.Mutex
+	sent map[int64][]time.Time
+}
+
+// take records a test for connector id at now and reports true, or reports
+// false without recording when id already has alertTestsPerHour in the hour
+// before now.
+func (w *alertTestWindow) take(id int64, now time.Time) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	cutoff := now.Add(-time.Hour)
+	kept := w.sent[id][:0]
+	for _, t := range w.sent[id] {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) >= alertTestsPerHour {
+		w.sent[id] = kept
+		return false
+	}
+	if w.sent == nil {
+		w.sent = map[int64][]time.Time{}
+	}
+	w.sent[id] = append(kept, now)
+	return true
+}

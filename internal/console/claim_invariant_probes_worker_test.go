@@ -9,8 +9,10 @@ package console
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -101,10 +103,13 @@ var claimWorkerProbes = map[string]claimProbe{
 			return ""
 		},
 	},
-	"worker StartAlertWatcher": {
+	"worker StartAlertEngine": {
+		// The world is a host-claim console, so the engine is off (R2 #2,
+		// R-23). One box with a disk alert firing: an engine that ran would
+		// read it and write alert_* rows. Successful incident creation is
+		// pinned off host-claim in alertengine_pass_test.go.
+		serial: "captures the process-wide log output (captureLogTo): another case's log lines would land in its answer",
 		setup: func(t *testing.T, cx *claimCase) {
-			// One box with a disk alert firing; the owner holds a Keymail grant
-			// (they signed in), so the watcher can mail them and must record it.
 			now := time.Now().UTC()
 			state := metrics.AlertState{V: 1, Box: "box1", UpdatedAt: now,
 				Rules: map[string]metrics.RuleState{"disk": {Firing: true, FiredAt: now, Value: 91}}}
@@ -116,10 +121,30 @@ var claimWorkerProbes = map[string]claimProbe{
 				t.Fatal(err)
 			}
 		},
-		do: claimWorkerReply("StartAlertWatcher"),
+		// The reply is what the worker logged and its count of store calls,
+		// through a counting store swapped in for the run (after quiesce, so
+		// nothing else is reading cfg.Releases).
+		do: func(t *testing.T, cx *claimCase) claimReply {
+			claimMustRunAlone(t, "worker StartAlertEngine")
+			counting := &claimCountingStore{Store: cx.srv.cfg.Releases}
+			cx.srv.cfg.Releases = counting
+			var logs strings.Builder
+			restore := captureLogTo(&logs)
+			reply := claimWorkerReply("StartAlertEngine")(t, cx)
+			restore()
+			cx.srv.cfg.Releases = counting.Store
+			reply.Body = fmt.Sprintf("%s; store calls %d", logs.String(), counting.calls.Load())
+			return reply
+		},
+		body: []string{"alert engine: off on a host-claim console", "; store calls 0"},
 		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
-			if cx.sqlCount(t, `SELECT COUNT(*) FROM alert_seen`) == 0 {
-				return "no operator was told about the firing alert (alert_seen is empty)"
+			if st, ok := jobStatusOf(cx.srv, "StartAlertEngine"); ok {
+				return fmt.Sprintf("the job is still listed (%+v): an off worker drops off the list", st)
+			}
+			for _, table := range []string{"alert_connectors", "alert_incidents", "alert_fires", "alert_outbox", "alert_meta"} {
+				if n := cx.sqlCount(t, "SELECT COUNT(*) FROM "+table); n != 0 {
+					return fmt.Sprintf("the engine wrote %d %s rows", n, table)
+				}
 			}
 			return ""
 		},
@@ -264,4 +289,33 @@ var claimWorkerProbes = map[string]claimProbe{
 			return ""
 		},
 	},
+}
+
+// claimCountingStore counts every call through the release.Store methods.
+// It implements none of the optional extensions, so a reader that would use
+// one falls back to List or Get, which are counted.
+type claimCountingStore struct {
+	release.Store
+	calls atomic.Int64
+}
+
+func (c *claimCountingStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	c.calls.Add(1)
+	return c.Store.Get(ctx, key)
+}
+func (c *claimCountingStore) List(ctx context.Context, prefix string) ([]string, error) {
+	c.calls.Add(1)
+	return c.Store.List(ctx, prefix)
+}
+func (c *claimCountingStore) ListDirs(ctx context.Context, prefix string) ([]string, error) {
+	c.calls.Add(1)
+	return c.Store.ListDirs(ctx, prefix)
+}
+func (c *claimCountingStore) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
+	c.calls.Add(1)
+	return c.Store.Put(ctx, key, body, ifMatch)
+}
+func (c *claimCountingStore) Delete(ctx context.Context, key string) error {
+	c.calls.Add(1)
+	return c.Store.Delete(ctx, key)
 }

@@ -53,8 +53,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
-	"crypto/rand"
-	"crypto/x509"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
@@ -138,45 +136,7 @@ var mailPushedTypes = map[string]bool{
 // that signs two kinds of thing is one whose signatures can be carried from
 // one to the other.
 func (s *Store) MailEventsSigningKey() (ed25519.PrivateKey, error) {
-	load := func() (ed25519.PrivateKey, error) {
-		var b64 string
-		if err := s.db.QueryRow(`SELECT pkcs8 FROM keys WHERE name = 'mail-events-sign'`).Scan(&b64); err != nil {
-			return nil, err
-		}
-		der, err := base64.StdEncoding.DecodeString(b64)
-		if err != nil {
-			return nil, fmt.Errorf("console: stored mail events key: %v", err)
-		}
-		key, err := x509.ParsePKCS8PrivateKey(der)
-		if err != nil {
-			return nil, fmt.Errorf("console: stored mail events key: %v", err)
-		}
-		ed, ok := key.(ed25519.PrivateKey)
-		if !ok {
-			return nil, fmt.Errorf("console: stored mail events key is not Ed25519")
-		}
-		return ed, nil
-	}
-	if k, err := load(); err == nil {
-		return k, nil
-	} else if err != sql.ErrNoRows {
-		return nil, err
-	}
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		return nil, err
-	}
-	der, err := x509.MarshalPKCS8PrivateKey(priv)
-	if err != nil {
-		return nil, err
-	}
-	// INSERT OR IGNORE + re-load, as SigningKey: a racing opener's row wins
-	// and everyone converges on it.
-	if _, err := s.db.Exec(`INSERT OR IGNORE INTO keys (name, pkcs8, created_at) VALUES ('mail-events-sign', ?, ?)`,
-		base64.StdEncoding.EncodeToString(der), time.Now().Unix()); err != nil {
-		return nil, err
-	}
-	return load()
+	return s.ed25519Key("mail-events-sign")
 }
 
 // mailEventsPublicKey is the verifying half, as delivered to an app: the 32
@@ -187,14 +147,27 @@ func mailEventsPublicKey(priv ed25519.PrivateKey) string {
 
 // signMailEvent is the Carlos-Signature header value for body at t.
 func signMailEvent(priv ed25519.PrivateKey, t time.Time, body []byte) string {
-	ts := strconv.FormatInt(t.Unix(), 10)
-	sig := ed25519.Sign(priv, mailEventSignedBytes(ts, body))
-	return "t=" + ts + ",ed25519=" + base64.StdEncoding.EncodeToString(sig)
+	return signLabelled(mailEventSignatureLabel, priv, t, body)
 }
 
 func mailEventSignedBytes(ts string, body []byte) []byte {
-	msg := make([]byte, 0, len(mailEventSignatureLabel)+len(ts)+len(body)+2)
-	msg = append(msg, mailEventSignatureLabel...)
+	return labelledBytes(mailEventSignatureLabel, ts, body)
+}
+
+// signLabelled is a Carlos-Signature header value, t=<unix>,ed25519=<std
+// base64>, over labelledBytes. Mail events and alerts share the scheme and
+// differ only in the label (and the key).
+func signLabelled(label string, priv ed25519.PrivateKey, t time.Time, body []byte) string {
+	ts := strconv.FormatInt(t.Unix(), 10)
+	sig := ed25519.Sign(priv, labelledBytes(label, ts, body))
+	return "t=" + ts + ",ed25519=" + base64.StdEncoding.EncodeToString(sig)
+}
+
+// labelledBytes is what a Carlos-Signature signs: label, "\n", ts, "\n",
+// body.
+func labelledBytes(label, ts string, body []byte) []byte {
+	msg := make([]byte, 0, len(label)+len(ts)+len(body)+2)
+	msg = append(msg, label...)
 	msg = append(msg, '\n')
 	msg = append(msg, ts...)
 	msg = append(msg, '\n')

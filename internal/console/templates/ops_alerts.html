@@ -1,0 +1,108 @@
+{{/* Alerts (/fleet/alerts, alertpages.go): the fleet's connectors, how to
+     add one, the webhook signing key, and the rules, on Rastrillo's
+     components as Boxes is. Every word is alertPageCopy's. A connector's
+     URL is never on this page: only the host and its last four
+     characters. */}}
+{{define "ops_alerts"}}{{template "op_top" .}}
+{{template "op_page_header" (opHeader .Title (alertText "page.intro"))}}
+{{template "op_flash" .}}
+<p><a href="/fleet/alerts/history">{{alertText "page.history"}}</a></p>
+{{with .Alerts}}
+<div rst-box-head id="connectors"><h2>{{alertText "conn.heading"}}</h2></div>
+<p co-note>{{alertText "conn.help"}}</p>
+{{if .Connectors}}
+<div rst-card class="co-table-wrap">
+<table co-table>
+  <tr>
+    <th>{{alertText "conn.col.name"}}</th><th>{{alertText "conn.col.kind"}}</th>
+    <th>{{alertText "conn.col.target"}}</th><th>{{alertText "conn.col.status"}}</th><th></th>
+  </tr>
+  {{range .Connectors}}
+  <tr id="connector-{{.ID}}">
+    <td>{{.Name}}{{with .Owner}} <span co-note>{{.}}</span>{{end}}</td>
+    <td>{{.Kind}}</td>
+    <td>{{emptyOrDash .Target}}</td>
+    <td>{{template "op_status" (opPill .Status .Tone)}}</td>
+    <td><div co-actions>
+      <form method="post" action="/fleet/alerts/connectors/{{.ID}}/test">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        <button rst-btn type="submit">{{alertText "conn.btn.test"}}</button>
+      </form>
+      {{if .ConfirmLink}}
+      <form method="post" action="/fleet/alerts/connectors/{{.ID}}/confirm-link">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        <button rst-btn type="submit">{{alertText "conn.btn.confirmlink"}}</button>
+      </form>
+      {{end}}
+      <details>
+        <summary rst-btn="danger">{{alertText "conn.btn.delete"}}</summary>
+        <form method="post" action="/fleet/alerts/connectors/{{.ID}}/delete">
+          <input type="hidden" name="csrf" value="{{$.CSRF}}">
+          <p>{{.DeleteAsk}}</p>
+          <button rst-btn="danger" type="submit">{{alertText "conn.btn.delete"}}</button>
+        </form>
+      </details>
+    </div></td>
+  </tr>
+  {{end}}
+</table>
+</div>
+{{else}}{{template "op_empty" (opEmpty "" (alertText "conn.empty"))}}{{end}}
+
+<div rst-box-head id="add"><h2>{{alertText "conn.add.heading"}}</h2></div>
+{{range .Kinds}}
+<section rst-card co-pad>
+<h3>{{.Heading}}</h3>
+<div co-actions>
+<form method="post" action="/fleet/alerts/connectors">
+  <input type="hidden" name="csrf" value="{{$.CSRF}}">
+  <input type="hidden" name="kind" value="{{.Kind}}">
+  <label>{{alertText "conn.add.name"}} <input rst-input type="text" name="name" required></label>
+  <label>{{.Label}} <input rst-input type="{{.InputType}}" name="target" required autocomplete="off"></label>
+  <button rst-btn="primary" type="submit">{{alertText "conn.btn.add"}}</button>
+</form>
+</div>
+<p co-note>{{alertText "conn.add.name.help"}}</p>
+<p co-note>{{.Help}}</p>
+</section>
+{{end}}
+
+<div rst-box-head id="signing-key"><h2>{{alertText "conn.key.heading"}}</h2></div>
+<div rst-card co-pad>
+<p>{{.KeyHelp}}</p>
+<p co-note>{{alertText "conn.key.label"}}</p>
+<pre><code>{{.PublicKey}}</code></pre>
+</div>
+
+<div rst-box-head id="rules"><h2>{{alertText "rules.heading"}}</h2></div>
+<p co-note>{{alertText "rules.help"}}</p>
+<p co-note>{{alertText "rules.level.help"}} {{alertText "rules.state.offhelp"}}</p>
+{{range .Rules}}
+<section rst-card co-pad id="rule-{{.Rule}}">
+<h3>{{.Title}}</h3>
+<dl>
+  <dt>{{alertText "rules.col.level"}}</dt><dd>{{.Level}}</dd>
+  <dt>{{alertText "rules.col.when"}}</dt><dd>{{.When}}</dd>
+  <dt>{{alertText "rules.col.threshold"}}</dt>
+  <dd>{{if .Editable}}{{.ThresholdValue}}{{else}}{{.Threshold}}{{if .BoxEnv}} <span co-note>{{alertText "rules.th.readonly"}}</span>{{end}}{{end}}</dd>
+  <dt>{{alertText "rules.col.sendto"}}</dt><dd>{{.SendTo}}</dd>
+  <dt>{{alertText "rules.col.noise"}}</dt><dd>{{.Noise}}</dd>
+  <dt>{{alertText "rules.col.state"}}</dt><dd>{{if .Enabled}}{{alertText "rules.state.on"}}{{else}}{{alertText "rules.state.off"}}{{end}}</dd>
+</dl>
+<div co-actions>
+<form method="post" action="/fleet/alerts/rules/{{.Rule}}">
+  <input type="hidden" name="csrf" value="{{$.CSRF}}">
+  {{if .Editable}}<label>{{.ThresholdLabel}} <input rst-input type="number" name="threshold" min="{{.ThresholdMin}}" max="{{.ThresholdMax}}" step="1" value="{{.ThresholdValue}}"></label>{{end}}
+  <label><span><input type="checkbox" name="enabled" value="on"{{if .Enabled}} checked{{end}}> {{alertText "rules.state.on"}}</span></label>
+  {{if .Connectors}}<fieldset>
+    <legend>{{alertText "rules.col.sendto"}}</legend>
+    {{range .Connectors}}<label><span><input type="checkbox" name="connector" value="{{.ID}}"{{if .Checked}} checked{{end}}> {{.Label}}</span></label>
+    {{end}}<p co-note>{{alertText "rules.sendto.help"}}</p>
+  </fieldset>{{end}}
+  <button rst-btn type="submit">{{alertText "rules.th.save"}}</button>
+</form>
+</div>
+</section>
+{{end}}
+{{end}}
+{{template "op_bottom" .}}{{end}}

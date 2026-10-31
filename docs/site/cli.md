@@ -2476,6 +2476,12 @@ sink configured. `alerts=sns-unavailable` means a topic is set but the box
 could not build its SNS client, so nothing is delivered through it. A dash
 means the box runs an older binary and did not say.
 
+For the console box, if `CARLOS_ALERT_ENGINE_BEAT` is set in its `host.env`,
+the column also shows ` engine-beat=on` while the agent watches the console's
+alert engine, or ` engine-beat=off (...)` with the reason. For example,
+`engine-beat=off (agent runs as root, so the backstop is off)`. Boxes without
+the setting show no additional field.
+
 ```sh
 carlos status --live
 ```

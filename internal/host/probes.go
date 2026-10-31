@@ -215,6 +215,18 @@ func readDiskFrac() *float64 {
 	return &frac
 }
 
+// readDiskBytes is readDiskFrac's byte form, for the disk forecast: bytes
+// used (total minus available, the same measure the fraction uses) and the
+// filesystem size of dataDir(). ok is false on a statfs failure or a
+// zero-size filesystem, so a caller never divides by nothing.
+func readDiskBytes() (used, total uint64, ok bool) {
+	total, avail, err := diskBytes(dataDir())
+	if err != nil || total == 0 || avail > total {
+		return 0, 0, false
+	}
+	return total - avail, total, true
+}
+
 // listeningProbe reads /proc/net/unix — the kernel's own table of bound
 // unix-domain sockets — rather than dialing sock. Dialing would itself be a
 // connection attempt on a hibernating tenant's socket, which is exactly the

@@ -139,12 +139,8 @@ func seedOperatorWorld(t *testing.T, fx *consoleFixture) operatorWorld {
 
 	seedHostBoxesAt(t, fx, now)
 
-	if err := fx.st.SetGrantToken("paul@keymail.dev", "grant-p", now); err != nil {
-		t.Fatal(err)
-	}
-	fx.srv.sendApp = func(context.Context, string, string, string, string) (string, error) { return "msg-1", nil }
 	publishAlert(t, fx.rel, boxAlert("box-1", "disk", metrics.RuleState{Firing: true, Value: 0.95, FiredAt: alertNowFiredAt}))
-	if err := fx.srv.alertPass(ctx); err != nil {
+	if err := fx.srv.alertEnginePass(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if err := fx.st.SetAlertSeen("box-2", "mem", "paul@keymail.dev", true); err != nil {
@@ -261,7 +257,7 @@ func TestAttentionItemsEachCondition(t *testing.T) {
 		{"three storage requests", attentionInput{Fleet: fresh, Now: now, StorePending: &three},
 			[]attentionItem{{Lead: "3 storage requests are waiting for approval.", Href: "/fleet/store", Link: "Storage requests"}}, "warning", "1 thing needs attention"},
 		{"no storage count", attentionInput{Fleet: fresh, Now: now}, nil, "positive", "Everything is running."},
-		{"a failed job", attentionInput{Fleet: fresh, Now: now, Jobs: []JobStatus{{Name: "StartEconomicsPass", State: JobFailed, Err: "x"}, {Name: "StartAlertWatcher", State: JobOK}}},
+		{"a failed job", attentionInput{Fleet: fresh, Now: now, Jobs: []JobStatus{{Name: "StartEconomicsPass", State: JobFailed, Err: "x"}, {Name: "StartAlertEngine", State: JobOK}}},
 			[]attentionItem{{Code: "Economics", Tail: " failed on its last run.", Href: "/fleet/boxes#jobs", Link: "Background jobs"}}, "warning", "1 thing needs attention"},
 		{"no fleet.json yet", attentionInput{Now: now}, nil, "positive", "Everything is running."},
 		{"two things", attentionInput{Fleet: down, Boxes: []dashBox{silent}, Now: now},

@@ -397,21 +397,21 @@ func TestSigninSendSweepIsBounded(t *testing.T) {
 func TestSigninSendSweepCleansStaleAcrossCalls(t *testing.T) {
 	c := newLimitClock()
 	l := newTestLimits(c)
-	// 50 stale keys in each of the six windows: 300 in all, well over one
-	// call's budget, including stepUps.
+	// 50 stale keys in each of the seven windows: 350 in all, well over one
+	// call's budget, including stepUps and the alert confirmations.
 	for i := 0; i < 50; i++ {
 		for _, w := range l.sweepWindows() {
 			w.add(fmt.Sprintf("old%d", i), c.now())
 		}
 	}
-	if got := limitKeyCount(l); got != 300 {
+	if got := limitKeyCount(l); got != 350 {
 		t.Fatalf("setup: %d keys", got)
 	}
 	c.advance(25 * time.Hour)
 	l.submit("11.0.0.1")
 	left := limitKeyCount(l)
-	if left == 0 || left < 300+1-limitSweepBudget {
-		t.Fatalf("one submit left %d of 301 keys; want a bounded step (dropped at most %d)", left, limitSweepBudget)
+	if left == 0 || left < 350+1-limitSweepBudget {
+		t.Fatalf("one submit left %d of 351 keys; want a bounded step (dropped at most %d)", left, limitSweepBudget)
 	}
 	for i := 0; i < 20 && limitKeyCount(l) > 1; i++ {
 		l.submit("11.0.0.1")
@@ -420,7 +420,7 @@ func TestSigninSendSweepCleansStaleAcrossCalls(t *testing.T) {
 	if got := limitKeyCount(l); got != 1 {
 		t.Fatalf("%d keys left after repeated submits, want 1", got)
 	}
-	if len(l.stepUps.hits) != 0 {
-		t.Fatal("stepUps not swept")
+	if len(l.stepUps.hits) != 0 || len(l.alertConfirms.hits) != 0 {
+		t.Fatal("stepUps or alertConfirms not swept")
 	}
 }

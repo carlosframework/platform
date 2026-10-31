@@ -738,6 +738,14 @@ var claimFixtures = map[string]claimFixture{
 	"route /fleet/economics/bill":       claimNonApp("operator bill form, stored under economics/"),
 	"route /fleet/economics/scenarios":  claimNonApp("operator pricing scenarios, stored under economics/"),
 	"route /fleet/economics/tier":       claimNonApp("an account's economics tier: an account record, not an app"),
+	"route /fleet/alerts/connectors": claimNonApp("operator adds a fleet alert connector: its alert_connectors row, " +
+		"and a confirmation outbox row or a signed test; names no app"),
+	"route /fleet/alerts/connectors/{id}/confirm-link": claimNonApp("operator queues an unconfirmed fleet email connector " +
+		"a new confirm link: one verify outbox row"),
+	"route /fleet/alerts/connectors/{id}/delete": claimNonApp("operator deletes a fleet alert connector with its queued rows and links"),
+	"route /fleet/alerts/connectors/{id}/test": claimNonApp("operator sends a fleet alert connector a test; one that gets through " +
+		"confirms a webhook and lifts a suspension (alert_connectors)"),
+	"route /fleet/alerts/rules/{rule}": claimNonApp("operator sets a fleet alert rule: alert_rules and alert_subscriptions rows"),
 
 	// ---- DELETE ----
 	// Alias-only detach is intentionally unsupported (claimUnsupported); the
@@ -900,6 +908,10 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /fleet/boxes":                                 claimRead("operator boxes view: fleet.json, box snapshots, the storage queue"),
 	"route GET /fleet/economics":                             claimRead("operator economics view"),
 	"route GET /fleet/activity":                              claimRead("operator activity feed; SQLite only"),
+	"route GET /fleet/alerts/history":                        claimRead("operator alert incidents; SQLite only, writes nothing"),
+	"route GET /alerts/confirm/{token}":                      claimRead("an alert confirm link's page: reads the token and its connector; confirming is the POST"),
+	"route GET /alerts/unsubscribe/{token}":                  claimRead("an alert unsubscribe link's page: reads the token and its connector; turning off is the POST"),
+	"route GET /alerts/snooze/{token}":                       claimRead("an alert snooze link's page: reads the token; snoozing is the POST"),
 	"route GET /fleet/economics/accounts":                    claimRead("operator per-account economics table"),
 	"route GET /fleet/index":                                 claimRead("operator section index; reads nothing remote"),
 	"route GET /fleet/metrics":                               claimRead("operator box metrics"),
@@ -914,6 +926,12 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /static/{hash}/{file...}":                     claimRead("public design-system file from the binary; reads nothing"),
 	"route GET /upgrade":                                     claimRead("the pricing page's upgrade entry (plans 6b): redirects to the billing page of the account the caller owns, or the front door; writes nothing"),
 	"route GET /{$}":                                         claimRead("the front door: redirects or renders sign-in"),
+
+	// The page and the plain-text key both make the webhook signing key on
+	// first use (a keys row, as the first webhook send would): deployment
+	// state, no app's.
+	"route GET /fleet/alerts":       claimNonApp("operator alerts page: SQLite reads, and the alert signing key made on first use"),
+	"route GET /alerts/signing-key": claimNonApp("the alert signing key's public half, the key made on first use"),
 
 	// GET that writes: a replica file download streams versioned objects (reads
 	// only) but audits every successful GET as an activity row of the app
@@ -1438,6 +1456,9 @@ var claimFixtures = map[string]claimFixture{
 	"route POST /auth/signout":                               claimNonApp("ends the session"),
 	"route POST /fleet/store/{account}/{decision}":           claimNonApp("operator entitlement decision for an account"),
 	"route POST /invite/{token}":                             claimNonApp("accepts an invitation: membership"),
+	"route POST /alerts/confirm/{token}":                     claimNonApp("redeems an alert confirm link: the token spent and its fleet connector confirmed"),
+	"route POST /alerts/unsubscribe/{token}":                 claimNonApp("redeems an alert unsubscribe link: its fleet connector turned off"),
+	"route POST /alerts/snooze/{token}":                      claimNonApp("redeems an alert snooze link: an alert_snoozes row for its rule and subject"),
 	"route POST /api/cli/apps/{account}/{app}/regions/guess": claimRead("answers a region guess from the caller's hints; writes nothing"),
 
 	// Re-issues every relay-enabled app's key: app config and relay records.
@@ -2175,7 +2196,7 @@ var claimFixtures = map[string]claimFixture{
 	"worker StartLifetimesCutoverWatch":    claimRead("off on a host-claim console, where lifetimes are not for it: it logs that and reads nothing"),
 	"worker StartLifetimeRecoveryPass":     claimRead("off on a host-claim console, where lifetimes are not for it: it logs that and reads nothing"),
 	"worker StartIncarnationMigrationPass": claimRead("off on a host-claim console, where lifetimes are not for it: it logs that and reads nothing"),
-	"worker StartAlertWatcher":             claimNonApp("box alert state under alerts/boxes and operator mail"),
+	"worker StartAlertEngine":              claimRead("off on a host-claim console, one console per deployment runs it (fleet alerts spec §5.2): it logs that and reads and writes nothing"),
 	"worker StartEconomicsPass":            claimNonApp("daily usage census, statements and bills: deployment and account economics"),
 	"worker StartGeoipJobs":                claimNonApp("GeoIP orphan sweep, D1 expiry and feed status under control/geoip/: the platform database, no app"),
 	"worker StartHostReports":              claimNonApp("this console's census report (status/consoles) and roster activation release"),

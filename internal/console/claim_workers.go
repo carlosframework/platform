@@ -6,7 +6,7 @@ func (s *Server) registerClaimWorkers() {
 	s.claimWorkers = map[string]func(context.Context){}
 	for name, h := range map[string]func(context.Context){
 		"StartHostReports":              s.StartHostReports,
-		"StartAlertWatcher":             s.StartAlertWatcher,
+		"StartAlertEngine":              s.StartAlertEngine,
 		"StartGeoipJobs":                s.StartGeoipJobs,
 		"StartClaimRecoveryPass":        s.StartClaimRecoveryPass,
 		"StartEconomicsPass":            s.StartEconomicsPass,

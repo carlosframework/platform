@@ -7,12 +7,14 @@ package console
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/carlosframework/platform/internal/hostactors"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -264,7 +266,168 @@ func claimAcceptInviteProbe() claimProbe {
 	}
 }
 
+// claimAlertDoorPost is a POST to an alert link's door from a browser with
+// no session, as a person pressing the page's button sends it.
+func claimAlertDoorPost(path string, kv ...string) func(*testing.T, *claimCase) claimReply {
+	return func(t *testing.T, cx *claimCase) claimReply {
+		t.Helper()
+		c := newBrowser(t)
+		v := url.Values{}
+		for i := 0; i+1 < len(kv); i += 2 {
+			v.Add(kv[i], kv[i+1])
+		}
+		status, loc, body := postForm(t, c, cx.ts.URL+cx.expand(path), v)
+		return cx.browserReply(c, status, loc, body)
+	}
+}
+
+// claimAlertConnector reads fleet alert connector <alertconn>.
+func (cx *claimCase) claimAlertConnector(t *testing.T) (alertConnector, error) {
+	t.Helper()
+	id, err := strconv.ParseInt(cx.vars["alertconn"], 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cx.st.AlertConnector(id)
+}
+
+// claimAlertSigningKeyMade is the signing key's effect witness: its keys row.
+func claimAlertSigningKeyMade(t *testing.T, cx *claimCase, _ claimReply) string {
+	if cx.sqlCount(t, `SELECT COUNT(*) FROM keys WHERE name = 'alert-sign'`) != 1 {
+		return "no alert signing key in keys"
+	}
+	return ""
+}
+
 var claimNonAppProbes = map[string]claimProbe{
+	// ---- fleet alerts (alertpages.go) ----
+	"route GET /fleet/alerts": {do: claimPageReply("/fleet/alerts"), body: []string{"<h1>Alerts</h1>", "Public key (Ed25519, base64)"},
+		effect: claimAlertSigningKeyMade},
+	"route GET /alerts/signing-key": {
+		do: func(t *testing.T, cx *claimCase) claimReply {
+			return cx.pageReplyAs(t, newBrowser(t), "/alerts/signing-key")
+		},
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			if msg := claimAlertSigningKeyMade(t, cx, r); msg != "" {
+				return msg
+			}
+			key, err := cx.st.AlertSigningKey()
+			if err != nil || r.Body != alertPublicKey(key)+"\n" {
+				return fmt.Sprintf("served %q, not the signing key's public half (%v)", r.Body, err)
+			}
+			return ""
+		},
+	},
+	"route /fleet/alerts/connectors": {
+		do:     claimFormReply("/fleet/alerts/connectors", "kind", "email", "name", "census", "target", "census@example.com"),
+		status: http.StatusSeeOther, loc: "/fleet/alerts",
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			if cx.sqlCount(t, `SELECT COUNT(*) FROM alert_connectors WHERE scope = 'fleet' AND kind = 'email' AND target_plain = 'census@example.com' AND confirmed_at = 0`) != 1 {
+				return "no unconfirmed census@example.com connector"
+			}
+			if cx.sqlCount(t, `SELECT COUNT(*) FROM alert_outbox WHERE kind = 'verify' AND sent_at IS NULL`) != 1 {
+				return "no confirmation queued"
+			}
+			return ""
+		},
+	},
+	"route /fleet/alerts/connectors/{id}/test": {
+		// A confirmed email connector, suspended: a test that gets through
+		// (to a mailer standing in for Keymail) turns it back on.
+		setup: func(t *testing.T, cx *claimCase) {
+			claimWorldAlertLinks(t, cx)
+			cx.srv.consoleMail, cx.srv.sendFederated = &fakeConsoleMail{ready: true}, nil
+			if _, err := cx.st.db.Exec(`UPDATE alert_connectors SET confirmed_at = 1, suspended_at = 1 WHERE id = ?`, cx.vars["alertconn"]); err != nil {
+				t.Fatal(err)
+			}
+		},
+		do:     claimFormReply("/fleet/alerts/connectors/<alertconn>/test"),
+		status: http.StatusSeeOther, loc: "/fleet/alerts",
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			if c, err := cx.claimAlertConnector(t); err != nil || c.Suspended {
+				return fmt.Sprintf("the connector is still suspended (%v)", err)
+			}
+			if n := len(cx.srv.consoleMail.(*fakeConsoleMail).sentCopy()); n != 1 {
+				return fmt.Sprintf("%d test emails sent, want 1", n)
+			}
+			return ""
+		},
+	},
+	"route /fleet/alerts/connectors/{id}/confirm-link": {
+		// The census connector is an unconfirmed email: a new confirm link
+		// is one verify row queued for the drain.
+		setup:  claimWorldAlertLinks,
+		do:     claimFormReply("/fleet/alerts/connectors/<alertconn>/confirm-link"),
+		status: http.StatusSeeOther, loc: "/fleet/alerts",
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			if cx.sqlCount(t, `SELECT COUNT(*) FROM alert_outbox WHERE connector_id = ? AND kind = 'verify' AND sent_at IS NULL`,
+				cx.vars["alertconn"]) != 1 {
+				return "no confirm link queued"
+			}
+			return ""
+		},
+	},
+	"route /fleet/alerts/connectors/{id}/delete": {
+		setup:  claimWorldAlertLinks,
+		do:     claimFormReply("/fleet/alerts/connectors/<alertconn>/delete"),
+		status: http.StatusSeeOther, loc: "/fleet/alerts",
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			if _, err := cx.claimAlertConnector(t); !errors.Is(err, sql.ErrNoRows) {
+				return fmt.Sprintf("the connector is still there (%v)", err)
+			}
+			if cx.sqlCount(t, `SELECT COUNT(*) FROM alert_tokens WHERE connector_id = ?`, cx.vars["alertconn"]) != 0 {
+				return "its links outlived it"
+			}
+			return ""
+		},
+	},
+	"route /fleet/alerts/rules/{rule}": {
+		do:     claimFormReply("/fleet/alerts/rules/box_silent", "enabled", "on", "threshold", "30"),
+		status: http.StatusSeeOther, loc: "/fleet/alerts",
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			if cx.sqlCount(t, `SELECT COUNT(*) FROM alert_rules WHERE scope = 'fleet' AND rule = 'box_silent' AND enabled = 1 AND threshold = 30`) != 1 {
+				return "box_silent is not on at 30 minutes"
+			}
+			return ""
+		},
+	},
+	"route POST /alerts/confirm/{token}": {
+		setup: claimWorldAlertLinks,
+		do:    claimAlertDoorPost("/alerts/confirm/<alertconfirm>"),
+		body:  []string{"Confirmed. Alerts now go to census."},
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			if c, err := cx.claimAlertConnector(t); err != nil || !c.Confirmed {
+				return fmt.Sprintf("the connector is not confirmed (%v)", err)
+			}
+			if cx.sqlCount(t, `SELECT COUNT(*) FROM alert_tokens WHERE action = 'confirm' AND used_at IS NOT NULL`) != 1 {
+				return "the confirm link was not spent"
+			}
+			return ""
+		},
+	},
+	"route POST /alerts/unsubscribe/{token}": {
+		setup: claimWorldAlertLinks,
+		do:    claimAlertDoorPost("/alerts/unsubscribe/<alertunsub>"),
+		body:  []string{"Stopped. Nothing more will be sent to census."},
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			if c, err := cx.claimAlertConnector(t); err != nil || !c.Suspended {
+				return fmt.Sprintf("the connector is not turned off (%v)", err)
+			}
+			return ""
+		},
+	},
+	"route POST /alerts/snooze/{token}": {
+		setup: claimWorldAlertLinks,
+		do:    claimAlertDoorPost("/alerts/snooze/<alertsnooze>", "for", "1h"),
+		body:  []string{"Snoozed until "},
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			if on, err := cx.st.Snoozed(alertScopeFleet, "disk", "box-1", time.Now()); err != nil || !on {
+				return fmt.Sprintf("disk on box-1 is not snoozed (%v)", err)
+			}
+			return ""
+		},
+	},
+
 	// ---- operator economics ----
 	"route /api/economics/bill": {
 		do:   claimAPIReply(http.MethodPost, "/api/economics/bill", `{"month":"`+claimBillMonth+`","total_usd":123.45,"services":{"AmazonEC2":55}}`),

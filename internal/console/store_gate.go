@@ -247,6 +247,18 @@ var claimSQLTables = map[string]claimSQLTable{
 	"billing_retirements":      {NonApp: "accounts whose deletion is in progress, keyed by account; names no app"},
 	"billing_restore_checks":   {NonApp: "an account's late-restore verification obligations; names no app"},
 	"billing_operations":       {NonApp: "an account's billing operations, each one prepared provider request and its outcome, keyed by subscription; names no app"},
+
+	// The alert engine's tables (alertstore.go). A scope is "fleet" or an
+	// account; subjects name boxes, services and apps as message text only.
+	"alert_connectors":    {NonApp: "alert destinations, keyed by id and owned by a scope (fleet or an account); names no app"},
+	"alert_rules":         {NonApp: "alert rule settings per scope and rule; names no app"},
+	"alert_subscriptions": {NonApp: "which connectors a scope's rule notifies; names no app"},
+	"alert_incidents":     {NonApp: "alert incidents per scope and rule, with member subjects as text; no app state or lifecycle authority"},
+	"alert_fires":         {NonApp: "an hour of alert fire times per scope, rule and subject, for flap detection; no app state"},
+	"alert_outbox":        {NonApp: "queued alert messages, keyed by id and bound to a connector and incident; names no app"},
+	"alert_tokens":        {NonApp: "alert confirm, unsubscribe and snooze links, keyed by token hash; names no app"},
+	"alert_snoozes":       {NonApp: "alert snoozes per scope, rule and subject; no app state"},
+	"alert_meta":          {NonApp: "the alert engine's one-shot markers"},
 }
 
 // claimSQLReservedName is the TEMP permit table. A main-schema table by that

@@ -21,7 +21,8 @@ import (
 //
 // Two sinks, either, both, or neither:
 //
-//	CARLOS_ALERT_WEBHOOK        the event as JSON, POSTed (httpPostWebhook)
+//	CARLOS_ALERT_WEBHOOK        the event as JSON, POSTed (httpPostWebhook),
+//	                            or Slack's text body for a Slack URL
 //	CARLOS_ALERT_SNS_TOPIC_ARN  a plain-text subject and message, published
 //	                            to that SNS topic with the box's instance role
 //
@@ -95,7 +96,16 @@ func (a *alertSinks) deliver(ctx context.Context, rules metrics.Rules, at time.T
 		return
 	}
 	if a.sinks.HasWebhook() {
-		evBody, err := json.Marshal(ev)
+		var evBody []byte
+		var err error
+		if alerting.IsSlackWebhook(a.sinks.WebhookURL) {
+			// Slack rejects the raw event; it gets the email's words
+			// (fleet alerts spec §8).
+			subject, message := formatAlert(rules, at, ev)
+			evBody = alerting.SlackBody(subject, message)
+		} else {
+			evBody, err = json.Marshal(ev)
+		}
 		if err != nil {
 			log.Printf("host: alert event %s: marshal: %v", ev.Rule, err)
 		} else if err := a.sinks.PostWebhook(evBody); err != nil {
@@ -154,13 +164,19 @@ func (a *alertSinks) deliverRelease(ctx context.Context, r release.Refusal) {
 		return
 	}
 	if a.sinks.HasWebhook() {
-		body, err := json.Marshal(struct {
-			Kind string `json:"kind"`
-			// The record's own Kind is shadowed by the envelope's "kind"
-			// above, so it travels as refusal_kind.
-			RefusalKind string `json:"refusal_kind,omitempty"`
-			release.Refusal
-		}{"release_refused", r.Kind, r})
+		var body []byte
+		var err error
+		if alerting.IsSlackWebhook(a.sinks.WebhookURL) {
+			body = alerting.SlackBody(formatReleaseAlert(r))
+		} else {
+			body, err = json.Marshal(struct {
+				Kind string `json:"kind"`
+				// The record's own Kind is shadowed by the envelope's "kind"
+				// above, so it travels as refusal_kind.
+				RefusalKind string `json:"refusal_kind,omitempty"`
+				release.Refusal
+			}{"release_refused", r.Kind, r})
+		}
 		if err == nil {
 			if err := a.sinks.PostWebhook(body); err != nil {
 				log.Printf("host: alert webhook post (release refusal %s): %v", r.Host, err)
@@ -242,7 +258,12 @@ func parseAlertTopicARN(s string) (region string, err error) { return alerting.P
 // counts, which buildAlertSinks fills in. So the snapshot reports the sink the
 // agent really holds: a topic ARN that does not parse is not a sink, and one
 // whose client failed to build reads SNS=false, SNSUnavailable=true.
-func alertDeliveryProbe(getenv func(string) string, counts *alertCounters) *status.AlertDelivery {
+//
+// It also carries the engine_silent backstop's state, from the same
+// engineBeatArmed the metrics loop arms on (euid is the agent's): "on", or
+// "off" with the reason, so a root-run agent's refusal is visible in
+// carlos status --live and not only in the journal.
+func alertDeliveryProbe(getenv func(string) string, counts *alertCounters, euid int) *status.AlertDelivery {
 	if counts == nil {
 		counts = &processAlertCounters
 	}
@@ -250,6 +271,11 @@ func alertDeliveryProbe(getenv func(string) string, counts *alertCounters) *stat
 		Webhook:         strings.TrimSpace(getenv("CARLOS_ALERT_WEBHOOK")) != "",
 		WebhookFailures: counts.webhook.Load(),
 		SNSFailures:     counts.sns.Load(),
+	}
+	if _, armed, why := engineBeatArmed(getenv, euid); armed {
+		out.EngineBeat = "on"
+	} else if why != "" {
+		out.EngineBeat, out.EngineBeatWhy = "off", why
 	}
 	if _, err := parseAlertTopicARN(getenv("CARLOS_ALERT_SNS_TOPIC_ARN")); err == nil {
 		// Only an initialised client is a sink. snsInitUnknown (not built
@@ -320,6 +346,12 @@ func buildAlertSinks(ctx context.Context, getenv func(string) string, counts *al
 // time, and nothing else, so no URL, ARN or credential can reach the
 // message. The subject is ASCII with no newline and under 100 characters,
 // which is what SNS accepts.
+//
+// The same text goes to Slack when the webhook is a Slack URL, so it names
+// no channel. A fire carries the rule's "how long you have" and "what to do"
+// lines, the console's own (alerting.BoxRuleText), and the footer names the
+// rule by its display name, not its ID (fleet alerts copy review, ruling
+// R-31).
 func formatAlert(rules metrics.Rules, at time.Time, ev metrics.Event) (subject, body string) {
 	subjectLine := alertSubject(ev)
 	var b strings.Builder
@@ -336,12 +368,29 @@ func formatAlert(rules metrics.Rules, at time.Time, ev metrics.Event) (subject, 
 			fmt.Fprintf(&b, "it stayed above that level for %d minutes before this alert was raised.\n", int(d.Minutes()))
 		}
 	}
+	if ev.Firing && ev.Rule == "disk_eta" {
+		// How long you have is "the last reading", so the message has to
+		// carry it.
+		fmt.Fprintf(&b, alerting.ReadingFormat+"\n", fmt.Sprintf("%.0f hours to full", ev.Value))
+	}
 	fmt.Fprintf(&b, "this was reported at %s.\n", at.UTC().Format("2006-01-02 15:04 MST"))
 	if ev.Firing {
-		b.WriteString("you will get another email when it clears.\n")
+		if t, ok := alerting.BoxRuleText[ev.Rule]; ok {
+			fmt.Fprintf(&b, "%s: %s\n%s: %s\n", alerting.LabelHowLong, t.HowLong, alerting.LabelWhatToDo, t.WhatToDo)
+		}
+		b.WriteString("it will be reported again when it clears.\n")
 	}
-	fmt.Fprintf(&b, "\nrule: %s\nbox: %s\n", ev.Rule, ev.Box)
+	fmt.Fprintf(&b, "\nrule: %s\nbox: %s\n", alertRuleName(ev.Rule), ev.Box)
 	return subjectLine, b.String()
+}
+
+// alertRuleName is a rule's display name, or its ID for a rule this agent
+// has no name for.
+func alertRuleName(rule string) string {
+	if t, ok := alerting.BoxRuleText[rule]; ok {
+		return t.Title
+	}
+	return rule
 }
 
 func alertSubject(ev metrics.Event) string {
@@ -365,8 +414,12 @@ func alertSentence(ev metrics.Event) string {
 		return fmt.Sprintf("mail relay lag is %d seconds on %s", int64(ev.Value), ev.Box)
 	case "geoip":
 		return geoipAlertSentence(ev)
+	case "disk_eta":
+		return fmt.Sprintf("the disk on %s is filling up", ev.Box)
+	case "engine_silent":
+		return fmt.Sprintf("the alert engine on %s has gone quiet", ev.Box)
 	default:
-		return fmt.Sprintf("%s is firing on %s", ev.Rule, ev.Box)
+		return fmt.Sprintf("%s is firing on %s", alertRuleName(ev.Rule), ev.Box)
 	}
 }
 
@@ -381,9 +434,13 @@ func alertClearSentence(ev metrics.Event) string {
 	case "lag":
 		return fmt.Sprintf("mail relay lag is back to %d seconds on %s", int64(ev.Value), ev.Box)
 	case "geoip":
-		return fmt.Sprintf("geoip on %s is back to normal", ev.Box)
+		return fmt.Sprintf("location database on %s is back to normal", ev.Box)
+	case "disk_eta":
+		return fmt.Sprintf("the disk on %s is no longer filling up", ev.Box)
+	case "engine_silent":
+		return fmt.Sprintf("the alert engine on %s is running again", ev.Box)
 	default:
-		return fmt.Sprintf("%s has cleared on %s", ev.Rule, ev.Box)
+		return fmt.Sprintf("%s has cleared on %s", alertRuleName(ev.Rule), ev.Box)
 	}
 }
 
@@ -415,17 +472,17 @@ func alertSustain(r metrics.Rules, rule string) time.Duration {
 func geoipAlertSentence(ev metrics.Event) string {
 	switch int(ev.Value) {
 	case 1:
-		return fmt.Sprintf("the geoip database on %s is more than 45 days old", ev.Box)
+		return fmt.Sprintf("the location database on %s is more than 45 days old", ev.Box)
 	case 2:
-		return fmt.Sprintf("the GeoLite2 database on %s expires within 9 days", ev.Box)
+		return fmt.Sprintf("the location database on %s expires within 9 days", ev.Box)
 	case 3:
-		return fmt.Sprintf("the geoip database on %s has expired and was removed", ev.Box)
+		return fmt.Sprintf("the location database on %s has expired and was removed", ev.Box)
 	case 4:
-		return fmt.Sprintf("%s has not loaded the published geoip database for over an hour", ev.Box)
+		return fmt.Sprintf("%s has not loaded the published location database for over an hour", ev.Box)
 	case 5:
-		return fmt.Sprintf("the geoip feed has failed 7 times in a row (seen from %s)", ev.Box)
+		return fmt.Sprintf("the location data feed has failed 7 times in a row (seen from %s)", ev.Box)
 	}
-	return fmt.Sprintf("geoip needs attention on %s", ev.Box)
+	return fmt.Sprintf("the location database needs attention on %s", ev.Box)
 }
 
 // pct renders a 0..1 fraction as a whole percent.

@@ -143,7 +143,7 @@ func TestMetricsLoopStoreHonorsFleetPrefix(t *testing.T) {
 	firing := 0.95
 	latest := metrics.Sample{At: at, Host: metrics.HostSample{DiskFrac: &firing}}
 	statePath := filepath.Join(t.TempDir(), "monitor", "alerts.json")
-	if err := alertTick(ctx, s, box, rules, st, latest, statePath, nil); err != nil {
+	if err := alertTick(ctx, s, box, rules, st, latest, statePath, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := under.Get(ctx, "fleets/pi/"+metrics.AlertKey(box)); err != nil {
@@ -222,7 +222,7 @@ func TestAlertTickPersistsPublishesAndPosts(t *testing.T) {
 		return nil
 	}
 
-	if err := alertTick(ctx, store, box, rules, st, latest, statePath, webhookSinks("http://example.test/webhook", post)); err != nil {
+	if err := alertTick(ctx, store, box, rules, st, latest, statePath, webhookSinks("http://example.test/webhook", post), nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -248,7 +248,7 @@ func TestAlertTickPersistsPublishesAndPosts(t *testing.T) {
 	}
 
 	// Second, identical tick: already firing, no new transition -> no post.
-	if err := alertTick(ctx, store, box, rules, st, latest, statePath, webhookSinks("http://example.test/webhook", post)); err != nil {
+	if err := alertTick(ctx, store, box, rules, st, latest, statePath, webhookSinks("http://example.test/webhook", post), nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(posts) != 1 {
@@ -274,7 +274,7 @@ func TestAlertTickWebhookFailureDoesNotBlock(t *testing.T) {
 	}
 	post := func(url string, body []byte) error { return errors.New("webhook unreachable") }
 
-	if err := alertTick(ctx, store, box, rules, st, latest, statePath, webhookSinks("http://example.test/webhook", post)); err != nil {
+	if err := alertTick(ctx, store, box, rules, st, latest, statePath, webhookSinks("http://example.test/webhook", post), nil, nil); err != nil {
 		t.Fatalf("alertTick must not fail on a webhook error: %v", err)
 	}
 	if _, err := os.Stat(statePath); err != nil {
@@ -316,7 +316,7 @@ func TestAlertTickPersistFailureDoesNotSuppressPublish(t *testing.T) {
 		return nil
 	}
 
-	if err := alertTick(ctx, store, box, rules, st, latest, statePath, webhookSinks("http://example.test/webhook", post)); err != nil {
+	if err := alertTick(ctx, store, box, rules, st, latest, statePath, webhookSinks("http://example.test/webhook", post), nil, nil); err != nil {
 		t.Fatalf("alertTick must not fail just because the local state write failed: %v", err)
 	}
 	if !posted {
@@ -550,7 +550,7 @@ func TestAlertTickRetriesTransitionAfterPublishFailure(t *testing.T) {
 	}
 
 	failStore := &failingPutStore{Store: release.NewDirStore(t.TempDir())}
-	if err := alertTick(ctx, failStore, box, rules, st, latest, statePath, webhookSinks("http://example.test/webhook", post)); err == nil {
+	if err := alertTick(ctx, failStore, box, rules, st, latest, statePath, webhookSinks("http://example.test/webhook", post), nil, nil); err == nil {
 		t.Fatal("expected alertTick to return the publish error against a Put-always-fails store")
 	}
 	if st.Rules["disk"].Firing {
@@ -563,7 +563,7 @@ func TestAlertTickRetriesTransitionAfterPublishFailure(t *testing.T) {
 	// Retry with the SAME observation against a working store: the pending
 	// transition must reproduce, publish, and post again.
 	workingStore := release.NewDirStore(t.TempDir())
-	if err := alertTick(ctx, workingStore, box, rules, st, latest, statePath, webhookSinks("http://example.test/webhook", post)); err != nil {
+	if err := alertTick(ctx, workingStore, box, rules, st, latest, statePath, webhookSinks("http://example.test/webhook", post), nil, nil); err != nil {
 		t.Fatalf("retry against a working store: %v", err)
 	}
 	if !st.Rules["disk"].Firing {
@@ -922,4 +922,216 @@ func TestMetricsBoxLabelUsesFleetIdentity(t *testing.T) {
 // nothing else.
 func webhookSinks(url string, post func(url string, body []byte) error) *alertSinks {
 	return newAlertSinks(url, post, "", nil, &alertCounters{})
+}
+
+// forecastRig drives alertTick one simulated minute at a time with a disk
+// reading fed to the trend, the way metricsLoop does, and reports each
+// disk_eta transition from the committed state.
+type forecastRig struct {
+	t         *testing.T
+	store     release.Store
+	statePath string
+	st        *metrics.AlertState
+	trend     *diskTrend
+	rules     metrics.Rules
+	sinks     *alertSinks
+	at        time.Time
+	box       string
+}
+
+func newForecastRig(t *testing.T, sinks *alertSinks) *forecastRig {
+	t.Helper()
+	box := "box-a"
+	return &forecastRig{
+		t:         t,
+		store:     release.NewDirStore(t.TempDir()),
+		statePath: filepath.Join(t.TempDir(), "monitor", "alerts.json"),
+		st:        &metrics.AlertState{V: 1, Box: box, Rules: map[string]metrics.RuleState{}},
+		trend:     &diskTrend{},
+		rules:     metrics.DefaultRules(),
+		sinks:     sinks,
+		at:        time.Date(2026, 10, 31, 0, 0, 0, 0, time.UTC),
+		box:       box,
+	}
+}
+
+// tick moves one minute on, records used bytes of a 100 GiB disk, runs
+// alertTick, and says whether disk_eta fired or cleared on it.
+func (r *forecastRig) tick(used uint64) (fired, cleared bool) {
+	r.t.Helper()
+	r.at = r.at.Add(time.Minute)
+	r.trend.add(metrics.DiskPoint{At: r.at, UsedBytes: used, TotalBytes: 100 * gib})
+	was := r.st.Rules["disk_eta"].Firing
+	latest := metrics.Sample{At: r.at}
+	if err := alertTick(context.Background(), r.store, r.box, r.rules, r.st, latest, r.statePath, r.sinks, r.trend, nil); err != nil {
+		r.t.Fatal(err)
+	}
+	now := r.st.Rules["disk_eta"].Firing
+	return !was && now, was && !now
+}
+
+// TestAlertTickSinksIncidentOnly: a disk_eta fire is published to the store
+// and the state file but not to the box's sinks; a disk fire reaches both.
+func TestAlertTickSinksIncidentOnly(t *testing.T) {
+	var posted []metrics.Event
+	post := func(url string, body []byte) error {
+		var ev metrics.Event
+		if err := json.Unmarshal(body, &ev); err != nil {
+			t.Errorf("sink body is not an event: %v", err)
+		}
+		posted = append(posted, ev)
+		return nil
+	}
+	r := newForecastRig(t, webhookSinks("http://example.test/webhook", post))
+	r.rules.DiskETAHold = 0 // fire on the first tick that forecasts
+	fillTrend(r.trend, r.at, 360, 46*gib, gib/60)
+
+	if fired, _ := r.tick(46*gib + 6*gib); !fired {
+		t.Fatal("disk_eta did not fire on a steady 1 GiB/h series from 46 GiB")
+	}
+	if len(posted) != 0 {
+		t.Fatalf("the sink got %+v for a disk_eta fire, want nothing", posted)
+	}
+	for name, path := range map[string]string{"state file": r.statePath} {
+		body, err := os.ReadFile(path)
+		if err != nil || !strings.Contains(string(body), `"disk_eta"`) {
+			t.Errorf("%s lacks disk_eta: %v %s", name, err, body)
+		}
+	}
+	pub, _, err := r.store.Get(context.Background(), metrics.AlertKey(r.box))
+	if err != nil || !strings.Contains(string(pub), `"disk_eta"`) {
+		t.Errorf("published state lacks disk_eta: %v %s", err, pub)
+	}
+
+	r.at = r.at.Add(time.Minute)
+	full := 0.95
+	latest := metrics.Sample{At: r.at, Host: metrics.HostSample{DiskFrac: &full}}
+	if err := alertTick(context.Background(), r.store, r.box, r.rules, r.st, latest, r.statePath, r.sinks, r.trend, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(posted) != 1 || posted[0].Rule != "disk" || !posted[0].Firing {
+		t.Fatalf("sink events = %+v, want exactly the disk fire", posted)
+	}
+	if !r.st.Rules["disk"].Firing {
+		t.Error("disk is not firing in the committed state")
+	}
+}
+
+// TestAlertTickDeletionClearsForecast (plan R3 #1): after the forecast fires,
+// deleting 4 GiB and growing no more clears it within two hours. The fit is
+// the median of pairwise slopes, so the clear comes once most pairs straddle
+// the drop.
+func TestAlertTickDeletionClearsForecast(t *testing.T) {
+	r := newForecastRig(t, nil)
+	perMinute := gib / 60
+
+	used := 46 * gib
+	fired := false
+	for i := 0; i < 12*60 && !fired; i++ {
+		used += perMinute
+		fired, _ = r.tick(used)
+	}
+	if !fired {
+		t.Fatal("the forecast never fired on 1 GiB/h from 46 GiB of 100")
+	}
+
+	used -= 4 * gib
+	clears := 0
+	for i := 0; i < 120; i++ {
+		f, c := r.tick(used)
+		if f {
+			t.Fatalf("minute %d after the deletion: fired again", i+1)
+		}
+		if c {
+			clears++
+			t.Logf("cleared %d minutes after the deletion", i+1)
+		}
+	}
+	if clears != 1 {
+		t.Fatalf("clears within 2 h of deleting 4 GiB = %d, want 1", clears)
+	}
+}
+
+// TestAlertTickSustainedFlatClears: usage that stops growing without a
+// deletion clears only once the fit stops seeing growth, which is by the time
+// the 6 h window holds nothing but the flat part, and not before.
+func TestAlertTickSustainedFlatClears(t *testing.T) {
+	r := newForecastRig(t, nil)
+	perMinute := gib / 60
+
+	used := 46 * gib
+	fired := false
+	for i := 0; i < 12*60 && !fired; i++ {
+		used += perMinute
+		fired, _ = r.tick(used)
+	}
+	if !fired {
+		t.Fatal("the forecast never fired")
+	}
+
+	clearedAt := 0
+	for i := 1; i <= 360 && clearedAt == 0; i++ {
+		_, c := r.tick(used)
+		v, eta := r.trend.verdict(r.at)
+		if c {
+			clearedAt = i
+			t.Logf("cleared %d minutes after usage went flat", i)
+			if v == metrics.TrendGrowing && eta <= r.rules.DiskETAHours*1.5 {
+				t.Fatalf("cleared at minute %d while the fit still forecasts %.1f h", i, eta)
+			}
+			continue
+		}
+		if v != metrics.TrendGrowing {
+			t.Fatalf("minute %d: verdict %v but no clear", i, v)
+		}
+		if eta > r.rules.DiskETAHours*1.5 {
+			t.Fatalf("minute %d: eta %.1f h is past the clear line but no clear", i, eta)
+		}
+	}
+	if clearedAt == 0 {
+		t.Fatal("no clear in the 6 h after usage went flat")
+	}
+	for i := 0; i < 30; i++ {
+		if f, c := r.tick(used); f || c {
+			t.Fatalf("flapped %d minutes after the clear (fired=%v cleared=%v)", i+1, f, c)
+		}
+	}
+}
+
+// TestSnapshotCarriesDiskETA: the heartbeat carries the forecast's hours to
+// full while it is growing, and no key at all otherwise.
+func TestSnapshotCarriesDiskETA(t *testing.T) {
+	end := time.Date(2026, 10, 31, 12, 0, 0, 0, time.UTC)
+
+	var growing diskTrend
+	fillTrend(&growing, end, 360, 46*gib, gib/60)
+	eta := diskETAProbe(&growing, end)
+	if eta == nil || *eta <= 0 || *eta > 100 {
+		t.Fatalf("growing series: probe = %v, want a positive ETA", eta)
+	}
+	box := status.CollectBox(nil, status.Probes{DiskFullETAHours: eta}, end)
+	raw, _ := json.Marshal(box)
+	if !strings.Contains(string(raw), `"disk_full_eta_hours":`) {
+		t.Errorf("heartbeat lacks disk_full_eta_hours: %s", raw)
+	}
+	if box.Metrics == nil || box.Metrics.DiskFullETAHours == nil || *box.Metrics.DiskFullETAHours != *eta {
+		t.Errorf("metrics = %+v, want the probe's ETA", box.Metrics)
+	}
+
+	var flat diskTrend
+	fillTrend(&flat, end, 360, 46*gib, 0)
+	if got := diskETAProbe(&flat, end); got != nil {
+		t.Errorf("flat series: probe = %v, want nil", *got)
+	}
+	var none diskTrend
+	if got := diskETAProbe(&none, end); got != nil {
+		t.Errorf("empty ring: probe = %v, want nil", *got)
+	}
+	if got := diskETAProbe(nil, end); got != nil {
+		t.Errorf("nil trend: probe = %v, want nil", *got)
+	}
+	raw, _ = json.Marshal(status.CollectBox(nil, status.Probes{DiskFullETAHours: diskETAProbe(&flat, end), Release: "v1"}, end))
+	if strings.Contains(string(raw), "disk_full_eta_hours") {
+		t.Errorf("a non-growing disk must publish no ETA key: %s", raw)
+	}
 }

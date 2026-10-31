@@ -4114,10 +4114,10 @@ func printLiveBoxesWith(w io.Writer, boxes []status.Box, now time.Time, places l
 			fmt.Fprintf(w, "%-24s %-12s ok (no metrics block — pre-upgrade host)\n", b.Label, orDash(liveRegion(b, places)))
 			continue
 		}
-		fmt.Fprintf(w, "%-24s %-12s release=%s tunnel=%s mem=%s/%s load=%s disk-free=%s alerts=%s\n",
+		fmt.Fprintf(w, "%-24s %-12s release=%s tunnel=%s mem=%s/%s load=%s disk-free=%s alerts=%s%s\n",
 			b.Label, orDash(liveRegion(b, places)), orDash(m.Release), orDash(m.Tunnel),
 			humanBytes(m.MemAvailBytes), humanBytes(m.MemTotalBytes),
-			humanFloat(m.Load1), humanBytes(m.DiskFreeBytes), alertsWord(m.Alerts))
+			humanFloat(m.Load1), humanBytes(m.DiskFreeBytes), alertsWord(m.Alerts), engineBeatWord(m.Alerts))
 		for _, r := range m.ReleaseRefusals {
 			if r.Kind == release.RefusalWrongProgram {
 				fmt.Fprintf(w, "  refused %s %s since %s: wrong program (%s)\n", r.Host, r.Version, r.RefusedAt.UTC().Format(time.RFC3339), strings.TrimPrefix(r.Reason, "wrong program: "))
@@ -4164,15 +4164,15 @@ func alertsWord(a *status.AlertDelivery) string {
 	if a == nil {
 		return "-"
 	}
+	if a.NotDelivered() {
+		return "not-delivered"
+	}
 	var sinks []string
 	if a.Webhook {
 		sinks = append(sinks, "webhook")
 	}
 	if a.SNS {
 		sinks = append(sinks, "sns")
-	}
-	if len(sinks) == 0 && !a.SNSUnavailable {
-		return "not-delivered"
 	}
 	out := strings.Join(sinks, "+")
 	if a.SNSUnavailable {
@@ -4189,6 +4189,21 @@ func alertsWord(a *status.AlertDelivery) string {
 	}
 	if a.SNSFailures > 0 {
 		out += fmt.Sprintf(" (sns failed %d)", a.SNSFailures)
+	}
+	return out
+}
+
+// engineBeatWord is the engine_silent backstop's state beside alerts=, with
+// its leading space, or nothing on a box where it is not configured. "off"
+// carries its reason: a root-run agent refuses to watch the beat (fleet
+// alerts spec §8).
+func engineBeatWord(a *status.AlertDelivery) string {
+	if a == nil || a.EngineBeat == "" {
+		return ""
+	}
+	out := " engine-beat=" + a.EngineBeat
+	if a.EngineBeatWhy != "" {
+		out += " (" + a.EngineBeatWhy + ")"
 	}
 	return out
 }

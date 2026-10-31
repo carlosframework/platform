@@ -1651,6 +1651,13 @@ func aliasReadings(ctx context.Context, s release.Store, now time.Time) map[stri
 		log.Printf("console: api domains: could not load status boxes for hostname readings: %v", err)
 		return nil
 	}
+	return aliasReadingsFrom(boxes, now)
+}
+
+// aliasReadingsFrom is aliasReadings over boxes already loaded, so the alert
+// engine judges certificates from the heartbeats it has just read
+// (alertsignals.go) rather than reading them again.
+func aliasReadingsFrom(boxes []status.Box, now time.Time) map[string]status.AliasReading {
 	readings := map[string]status.AliasReading{}
 	for _, b := range boxes {
 		if b.Metrics == nil || status.BoxStale(b, now, status.SnapshotPeriod) {

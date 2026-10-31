@@ -4345,8 +4345,9 @@ func statusLoop(reg *registry.Registry, svc *activator.Service, buildStates func
 			RestartPathRunning: restartPathActive(),
 			// Whether this box's own alert rules have anywhere to deliver,
 			// read from the env the metrics loop's sinks are built from
-			// (discussion #192: an unset webhook was silent for weeks).
-			Alerts: alertDeliveryProbe(os.Getenv, nil),
+			// (discussion #192: an unset webhook was silent for weeks),
+			// and whether the engine_silent backstop is on.
+			Alerts: alertDeliveryProbe(os.Getenv, nil, os.Geteuid()),
 			// ExpiredCanaries answers spec §5 for this box's own routes; see
 			// countExpiredCanaries and the canaryStore/canaryPub comment above.
 			ExpiredCanaries: countExpiredCanaries(ctx, routes, canaryStore, canaryPub, time.Now()),
@@ -4365,6 +4366,8 @@ func statusLoop(reg *registry.Registry, svc *activator.Service, buildStates func
 			DiskFreeBytes: readDiskFreeBytes(),
 			Release:       version.Build,
 			Platform:      runtime.GOOS + "-" + runtime.GOARCH,
+			// The metrics loop's disk forecast, nil unless it is growing.
+			DiskFullETAHours: diskETAProbe(&processDiskTrend, time.Now()),
 			// The invalid-value line is newSystemLeg's to say, once at
 			// arming; this tick publishes the channel the box actually
 			// follows, five-minutely, and has nowhere to say it again.

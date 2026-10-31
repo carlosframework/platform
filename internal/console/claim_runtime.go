@@ -353,7 +353,7 @@ func (s *Server) alertSQLDatabaseReplaced(ctx context.Context, account, app, eff
 		if !s.alertDue(ctx, sqlReceiptAlertBox, rule, op.address, true) {
 			continue
 		}
-		// Only when there is something to deliver, as in alertPass.
+		// Only when there is something to deliver.
 		run.noteMissing()
 		_, err := s.sendApp(ctx, op.token, op.address, subject, body)
 		if err != nil {
