@@ -141,18 +141,21 @@ func TestAuditWhatOfOtherRows(t *testing.T) {
 
 // TestOperatorFeedsShowWhat: on Activity, the dashboard and a person page,
 // a JSON row is its summary over the escaped, indented data in a native
-// <details>, and long text is one line with its whole in title.
+// <details>, and long text is one line with its whole in title. The
+// dashboard shows each person's latest row alone, so ben's latest is the
+// JSON row and ann's the long one.
 func TestOperatorFeedsShowWhat(t *testing.T) {
 	fx := newConsoleFixture(t)
 	w := seedOperatorWorld(t, fx)
 	long := strings.Repeat("Changed a long setting ", 4)
-	for _, r := range []Activity{
-		{Action: "store-apply", Detail: `{"note":"<script>alert(1)</script>"}`},
-		{Action: "env-set", Detail: long},
-	} {
+	jsonRow := Activity{Action: "store-apply", Detail: `{"note":"<script>alert(1)</script>"}`}
+	for _, r := range []Activity{jsonRow, {Action: "env-set", Detail: long}} {
 		if err := fx.st.RecordActivity(w.shop.ID, "shop", "ann@example.com", r, w.now); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := fx.st.RecordActivity(w.notes.ID, "notes", "ben@example.com", jsonRow, w.now); err != nil {
+		t.Fatal(err)
 	}
 	for path, body := range map[string]string{
 		"/fleet/activity":               peopleGet(t, fx, w.c, "/fleet/activity"),

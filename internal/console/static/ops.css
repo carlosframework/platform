@@ -23,7 +23,7 @@
 /* List grids: Rastrillo's [rst-lrow] lays each row out from --rst-cols,
    which a list card names once. One template per operator list. */
 [co-cols="people"]   { --rst-cols: minmax(12rem, 2fr) minmax(8rem, 1fr) 7rem 7rem; }
-[co-cols="activity"] { --rst-cols: 6rem minmax(10rem, 1.2fr) minmax(12rem, 2fr) minmax(7rem, 1fr); }
+[co-cols="activity"] { --rst-cols: 6rem minmax(10rem, 1.2fr) 6rem minmax(12rem, 2fr) minmax(7rem, 1fr); }
 [co-cols="boxes"]    { --rst-cols: minmax(8rem, 1fr) 7rem 6rem minmax(9rem, 1.4fr) 8rem; }
 [co-cols="jobs"]     { --rst-cols: minmax(10rem, 1.5fr) 9rem 8rem 7rem 6rem minmax(10rem, 2fr); }
 [co-cols="persons"]  { --rst-cols: minmax(12rem, 2fr) 7rem 7rem 6rem; }
@@ -37,17 +37,21 @@
    kebab, so each keeps two cells on two columns and hides the others,
    head row included: one row per line, never a cell wrapped below. The
    activity lists lead with When at the desktop's fixed width, so "0m ago"
-   and "21h47m ago" rows keep What in one column. */
+   and "21h47m ago" rows keep What in one column. The dashboard's latest
+   activity is one row per person, so it keeps Who beside Last active.
+   Activity's folded bursts (co-fold) lay out like its rows. */
 @media (max-width: 800px) {
   [co-cols] > [rst-lrow] { grid-template-columns: minmax(0, 1fr) auto; }
   [co-cols="activity"] > [rst-lrow],
   [co-cols="feed"] > [rst-lrow],
+  [co-cols="feed"] > [co-fold] > [rst-lrow],
   [co-cols="personfeed"] > [rst-lrow] { grid-template-columns: 6rem minmax(0, 1fr); }
   [co-cols="people"] > [rst-lrow] > :is(:nth-child(2), :nth-child(4)),
   [co-cols="persons"] > [rst-lrow] > :is(:nth-child(2), :nth-child(4)),
   [co-cols="accounts"] > [rst-lrow] > :is(:nth-child(2), :nth-child(n+4)),
-  [co-cols="activity"] > [rst-lrow] > :is(:nth-child(2), :nth-child(4)),
+  [co-cols="activity"] > [rst-lrow] > :nth-child(n+3),
   [co-cols="feed"] > [rst-lrow] > :is(:nth-child(2), :nth-child(3), :nth-child(5)),
+  [co-cols="feed"] > [co-fold] > [rst-lrow] > :is(:nth-child(2), :nth-child(3), :nth-child(5)),
   [co-cols="personfeed"] > [rst-lrow] > :is(:nth-child(2), :nth-child(4)),
   [co-cols="personaccts"] > [rst-lrow] > :nth-child(n+3),
   [co-cols="boxes"] > [rst-lrow] > :nth-child(n+3),
@@ -83,6 +87,18 @@
    dashboard's latest activity and a person's page: the accent, not the
    browser's default blue. */
 [co-cols="feed"] a, [co-cols="activity"] a, [co-cols="personfeed"] a { color: var(--rst-accent); }
+
+/* A burst on Activity (co-fold): one row, the details' summary, that
+   opens onto the burst's rows, tinted so they read as its own. The rows
+   keep the list's lines between them, and the card's last line has none
+   whether the burst is open or not. */
+[co-fold] > summary { cursor: pointer; list-style: none; }
+[co-fold] > summary::-webkit-details-marker { display: none; }
+[co-fold] > summary [rst-caret] { display: inline-flex; margin-inline-start: 0.3rem; vertical-align: middle; }
+[co-fold][open] > summary [rst-caret] { transform: rotate(180deg); }
+[co-fold] > div[rst-lrow] { background: var(--rst-surface-2); }
+[co-fold]:not(:last-child) > [rst-lrow]:last-child { border-bottom: 1px solid var(--rst-line); }
+[co-fold]:last-child:not([open]) > summary { border-bottom: 0; }
 
 /* An audit row's What (op_what): one line, cut with an ellipsis, its
    whole text in the cell's title. A row that stored data opens onto it,

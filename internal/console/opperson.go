@@ -78,7 +78,7 @@ func opAgo(t time.Time) string { return humanAge(time.Since(t)) + " ago" }
 type personView struct {
 	Person      *PersonDetail
 	Stats       []opStat
-	Feed        []FeedRow
+	Feed        []activityRow
 	ActivityRef string
 }
 
@@ -128,7 +128,7 @@ func (s *Server) handlePerson(w http.ResponseWriter, r *http.Request) {
 	p.Person = &personView{
 		Person:      person,
 		Stats:       personStats(person),
-		Feed:        feed,
+		Feed:        mergeShipPromote(feed),
 		ActivityRef: feedQuery{Who: person.Address}.href(),
 	}
 	s.render(w, http.StatusOK, "ops_person", p)

@@ -138,8 +138,10 @@ type feedView struct {
 	AccountName    string
 	AccountDeleted bool
 	Who, WhoHref   string
-	Rows           []FeedRow
-	Pager          opPager
+	// Entries is the page's rows as lines: ship and promote merged, then
+	// bursts folded (opactivity_group.go), in the rows' order.
+	Entries []activityEntry
+	Pager   opPager
 }
 
 // feedDropdown is the kind filter: the current kind as its label, each
@@ -155,7 +157,8 @@ func feedDropdown(q feedQuery) opDropdown {
 
 // handleActivity serves Activity, for signed-in operators only, behind
 // operatorOnly's 404-to-everyone gate. It reads one row past the page to
-// know whether Older exists. The account filter is resolved whatever the
+// know whether Older exists. The filters narrow the rows read; the page's
+// rows are then merged and folded for display (opactivity_group.go). The account filter is resolved whatever the
 // account's deleted_at (OperatorAccountBySqid), so a deleted account's
 // history stays reachable from its links; a sqid with no row shows nothing.
 // The person filter is resolved as the person page resolves its address
@@ -214,7 +217,9 @@ func (s *Server) handleActivity(w http.ResponseWriter, r *http.Request) {
 	if older {
 		rows = rows[:feedPageSize]
 	}
-	v.Rows = rows
+	// Merging and folding work within the page; the cursor below is the
+	// last stored row read, so paging is the same whatever they fold.
+	v.Entries = foldBursts(mergeShipPromote(rows))
 	if q.Before > 0 {
 		v.Pager.Items = append(v.Pager.Items, opPageItem{Label: "Newest", Href: q.first().href()})
 	}

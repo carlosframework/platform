@@ -1,8 +1,10 @@
 {{/* Activity (/fleet/activity, opactivity.go): one card of audit rows,
      newest first, under a toolbar holding the kind filter and, when an
      account or a person filter is on, the line naming each with its clear
-     link; Newest and Older below. Everything computed in Go arrives in
-     .Feed. */}}
+     link; Newest and Older below. A burst by one person on one app is one
+     line that opens onto its rows (a details, no script), and a ship
+     merged with its promote is one row (opactivity_group.go). Everything
+     computed in Go arrives in .Feed. */}}
 {{define "ops_activity"}}{{template "op_top" .}}
 {{template "op_page_header" (opHeader .Title "All activity across every account, newest first.")}}
 {{with .Feed}}
@@ -16,10 +18,18 @@
     <p co-filter>Showing only {{if .WhoHref}}<a href="{{.WhoHref}}">{{.Who}}</a>{{else}}{{.Who}}{{end}}. <a href="{{.Query.ClearWhoHref}}">Show all people</a></p>
     {{- end}}
   </div>
-  {{- if .Rows}}
+  {{- if .Entries}}
   <div rst-lrow="head"><span>When</span><span>Who</span><span>Account</span><span>What</span><span>App</span></div>
+  {{- range .Entries}}
+  {{- if .Folded}}
+  <details co-fold><summary rst-lrow><span class="rst-cell-mut" title="{{fmtTime .At}}">{{ago .At}}</span>{{template "op_who" .Address}}{{if .AccountSqid}}<a href="{{$.Feed.Query.AccountHref .AccountSqid}}">{{.AccountName}}</a>{{else}}<span class="rst-cell-mut">none</span>{{end}}<span co-clip>{{.FoldText}}<span rst-caret aria-hidden="true">{{icon "chevron-down"}}</span></span>{{if .App}}<span>{{.App}}</span>{{else}}<span class="rst-cell-mut">none</span>{{end}}</summary>
   {{- range .Rows}}
   <div rst-lrow><span class="rst-cell-mut" title="{{fmtTime .At}}">{{ago .At}}</span>{{template "op_who" .Address}}{{if .AccountSqid}}<a href="{{$.Feed.Query.AccountHref .AccountSqid}}">{{.AccountName}}</a>{{else}}<span class="rst-cell-mut">none</span>{{end}}{{template "op_what" .}}{{if .App}}<span>{{.App}}</span>{{else}}<span class="rst-cell-mut">none</span>{{end}}</div>
+  {{- end}}
+  </details>
+  {{- else}}
+  <div rst-lrow><span class="rst-cell-mut" title="{{fmtTime .At}}">{{ago .At}}</span>{{template "op_who" .Address}}{{if .AccountSqid}}<a href="{{$.Feed.Query.AccountHref .AccountSqid}}">{{.AccountName}}</a>{{else}}<span class="rst-cell-mut">none</span>{{end}}{{template "op_what" .}}{{if .App}}<span>{{.App}}</span>{{else}}<span class="rst-cell-mut">none</span>{{end}}</div>
+  {{- end}}
   {{- end}}
   {{- else}}
   {{template "op_empty" (opEmpty "" "No activity matches these filters.")}}

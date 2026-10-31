@@ -143,9 +143,9 @@ The bar and rail on every operator page.
 | OPS-57 | templates/ops_dashboard.html | No one has signed up yet. | approved |
 | OPS-58 | templates/ops_dashboard.html | Latest activity | approved |
 | OPS-59 | templates/ops_dashboard.html | All activity | approved |
-| OPS-60 | templates/ops_dashboard.html (Activity reuses it) | When | approved |
+| OPS-60 | templates/ops_activity.html (the dashboard's Latest activity used it until fleet-activity-grouping) | When | approved |
 | OPS-61 | templates/ops_dashboard.html (Activity reuses it) | Who | approved |
-| OPS-62 | templates/ops_dashboard.html (Activity reuses it) | What | approved |
+| OPS-62 | templates/ops_activity.html (the dashboard's Latest activity used it until fleet-activity-grouping) | What | approved |
 | OPS-63 | templates/ops_dashboard.html (Activity reuses it) | App | approved |
 | OPS-64 | templates/ops_dashboard.html | Nothing has happened yet. | approved |
 | OPS-65 | templates/ops_dashboard.html | All boxes | approved |

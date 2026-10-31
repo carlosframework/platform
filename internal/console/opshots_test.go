@@ -88,6 +88,18 @@ func TestOperatorScreenshots(t *testing.T) {
 	fx := newConsoleFixture(t)
 	w := seedOperatorWorld(t, fx)
 	seedOperatorShotExtras(t, fx)
+	// A deploy burst of ann's on shop, so Activity shows a fold and the
+	// dashboard her merged ship and promote.
+	for i, r := range []Activity{
+		{Action: "env-set", Detail: "Set API_URL"},
+		{Action: "env-set", Detail: "Set FEATURE_FLAGS"},
+		{Action: "ship", Detail: "shipped v42 (cli)"},
+		{Action: "promote", Detail: "promoted v42 to canary/eu (cli)"},
+	} {
+		if err := fx.st.RecordActivity(w.shop.ID, "shop", "ann@example.com", r, w.now.Add(time.Duration(i)*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+	}
 	target, err := url.Parse(fx.ts.URL)
 	if err != nil {
 		t.Fatal(err)

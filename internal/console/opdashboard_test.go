@@ -587,13 +587,13 @@ func TestDashboardBoxStatuses(t *testing.T) {
 	}
 }
 
-// TestDashboardLatestActivityAndNewestPeople: the newest ten activity rows,
-// newest first, and the newest five people with their first account.
+// TestDashboardLatestActivityAndNewestPeople: Latest activity is one row
+// per person, newest first, with their count, latest action and apps; and
+// the newest five people with their first account.
 func TestDashboardLatestActivityAndNewestPeople(t *testing.T) {
 	fx := newConsoleFixture(t)
 	w := seedOperatorWorld(t, fx)
-	// More rows than the dashboard shows: the newest ten are these six and
-	// four of the seeded ones.
+	// Six more of ann's: with the world's promote and invite, eight.
 	for i := 0; i < 6; i++ {
 		if err := fx.st.RecordActivity(w.shop.ID, "shop", "ann@example.com", Activity{Action: "rename", Detail: fmt.Sprintf("Change %d", i)}, time.Now()); err != nil {
 			t.Fatal(err)
@@ -601,40 +601,22 @@ func TestDashboardLatestActivityAndNewestPeople(t *testing.T) {
 	}
 	body := dashGet(t, fx, w.c)
 
-	feed, err := fx.st.ActivityFeed(ActivityFilter{}, 0, 10)
-	if err != nil {
-		t.Fatal(err)
+	head, rows := dashActorRows(t, body)
+	if want := "<span>Last active</span><span>Who</span><span>Actions</span><span>Latest</span><span>Apps</span>"; !strings.Contains(head, want) {
+		t.Errorf("activity head: %s", head)
 	}
-	rows := dashRows(dashSection(t, body, "Latest activity"))
-	if len(rows) != len(feed)+1 || len(feed) != 10 {
-		t.Fatalf("%d activity rows for a feed of %d (want 10):\n%s", len(rows)-1, len(feed), dashSection(t, body, "Latest activity"))
+	none := `<span class="rst-cell-mut">none</span>`
+	actors := []dashActorCells{
+		{Who: "ann@example.com", Actions: groupActions(t, fx, "ann@example.com"), Latest: "Change 5", Apps: "<span>shop</span>"},
+		{Who: "cat@example.com", Actions: "1 action", Latest: "Signed in", Apps: none},
+		{Who: "ben@example.com", Actions: groupActions(t, fx, "ben@example.com"), Latest: "Made v1 live", Apps: "<span>notes</span>"},
+		{Who: "paul@keymail.dev", Actions: "1 action", Latest: "Signed in for the first time", Apps: none},
 	}
-	if !strings.Contains(rows[0], "<span>When</span><span>Who</span><span>What</span><span>App</span>") {
-		t.Errorf("activity head: %s", rows[0])
+	if actors[0].Actions != "9 actions" {
+		t.Errorf("ann has %s, want these six and the world's three", actors[0].Actions)
 	}
-	for i, f := range feed {
-		r := rows[i+1]
-		if !strings.Contains(r, `<a href="/fleet/people/`+f.Address+`">`+f.Address+"</a>") || !strings.Contains(r, "<span co-clip>"+f.Detail+"</span>") {
-			t.Errorf("activity row %d is not feed row %d (%s %s): %s", i+1, f.ID, f.Address, f.Detail, r)
-		}
-	}
-	if !strings.Contains(rows[1], "Change 5") {
-		t.Errorf("the newest row is not the last written: %s", rows[1])
-	}
-	var signin, promotes string
-	for _, r := range rows[1:] {
-		if strings.Contains(r, "<span co-clip>Signed in</span>") {
-			signin = r
-		}
-		if strings.Contains(r, " live</span>") {
-			promotes += r
-		}
-	}
-	if !strings.Contains(signin, "cat@example.com") || !strings.Contains(signin, `<span class="rst-cell-mut">none</span>`) {
-		t.Errorf("the sign-in row has no none for its app: %q", signin)
-	}
-	if !strings.Contains(promotes, "<span>notes</span>") || !strings.Contains(promotes, "<span>shop</span>") {
-		t.Errorf("the promote rows do not name their apps: %s", promotes)
+	if !slices.Equal(rows, actors) {
+		t.Errorf("Latest activity =\n%+v\nwant\n%+v", rows, actors)
 	}
 
 	people := dashRows(dashSection(t, body, "Newest people"))

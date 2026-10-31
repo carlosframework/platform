@@ -22,6 +22,17 @@ import (
 // boxes: three missed snapshot periods, the boxes' own staleness rule.
 const dashSummaryOld = 3 * status.SnapshotPeriod
 
+// Latest activity is one row per person (dashActors) among the newest
+// dashActivityWindow audit rows, up to dashActivityPeople of them. A
+// window of rows rather than of time: one indexed read of a bounded size
+// however busy the platform is, and never empty while anything has
+// happened; at twenty times the people shown, one person's burst (a
+// deploy is about ten rows) cannot crowd out the rest.
+const (
+	dashActivityWindow = 200
+	dashActivityPeople = 10
+)
+
 // The words the dashboard computes (copy record OPS-21 to OPS-76).
 const (
 	dashAllClear   = "Everything is running."
@@ -307,15 +318,19 @@ type dashView struct {
 	Stats     []opStat
 	Bars      []dashBar
 	Newest    []PersonRow
-	Activity  []FeedRow
-	Boxes     []dashBox
-	HasFleet  bool
+	// Actors is Latest activity: one row per person (dashActors).
+	Actors   []dashActor
+	Boxes    []dashBox
+	HasFleet bool
 	// HostsUnread is OPS-154 when the box reports could not be listed,
 	// shown in place of the Boxes rows, or when some could not be read,
 	// shown above the rows that were; "" otherwise.
 	HostsUnread string
 	Jobs        []opJobRow
 }
+
+// ActorsHead is Latest activity's head row.
+func (d *dashView) ActorsHead() []string { return activityDashHead }
 
 // Title is the callout's heading.
 func (d *dashView) Title() string {
@@ -371,10 +386,10 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	} else {
 		d.Newest = people
 	}
-	if feed, err := s.store.ActivityFeed(ActivityFilter{}, 0, 10); err != nil {
+	if feed, err := s.store.ActivityFeed(ActivityFilter{}, 0, dashActivityWindow); err != nil {
 		log.Printf("console: dashboard activity: %v", err)
 	} else {
-		d.Activity = feed
+		d.Actors = dashActors(feed, dashActivityPeople)
 	}
 
 	// The dashboard's three bucket reads are independent and run at once:

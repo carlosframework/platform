@@ -104,12 +104,14 @@ func feedFilterLine(body string) string {
 }
 
 // feedSeedMore records n more rows on shop's app, each with its own detail,
-// a second apart after the world's.
+// written after the world's but timed eleven minutes apart from a day
+// before it, so that no two of them fold into one burst (foldBursts).
 func feedSeedMore(t *testing.T, fx *consoleFixture, w operatorWorld, n int) {
 	t.Helper()
 	for i := 0; i < n; i++ {
+		at := w.now.Add(-24*time.Hour + time.Duration(i)*(activityBurstGap+time.Minute))
 		if err := fx.st.RecordActivity(w.shop.ID, "shop", "ann@example.com",
-			Activity{Action: "env-set", Detail: fmt.Sprintf("Set variable %03d", i)}, w.now.Add(time.Duration(i)*time.Second)); err != nil {
+			Activity{Action: "env-set", Detail: fmt.Sprintf("Set variable %03d", i)}, at); err != nil {
 			t.Fatal(err)
 		}
 	}

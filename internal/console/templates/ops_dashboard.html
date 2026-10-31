@@ -1,6 +1,7 @@
 {{/* The dashboard (/fleet, opdashboard.go): the approved mockup top to
      bottom. The callout, the headline band, the new-people chart, newest
-     people, latest activity, boxes and background jobs. Every number and
+     people, latest activity (one row per person), boxes and background
+     jobs. Every number and
      word computed in Go arrives in .Dash. */}}
 {{define "ops_dashboard"}}{{template "op_top" .}}
 {{template "op_page_header" (opHeader .Title (printf "Who uses %s, what they do, and whether everything is running." .Brand))}}
@@ -53,11 +54,11 @@
 {{else}}{{template "op_empty" (opEmpty "" "No one has signed up yet.")}}{{end}}
 
 <div rst-box-head><h2>Latest activity</h2><a rst-btn="ghost" href="/fleet/activity">All activity</a></div>
-{{if .Activity}}
+{{if .Actors}}
 <div rst-card co-cols="activity">
-  <div rst-lrow="head"><span>When</span><span>Who</span><span>What</span><span>App</span></div>
-  {{- range .Activity}}
-  <div rst-lrow><span class="rst-cell-mut" title="{{fmtTime .At}}">{{ago .At}}</span>{{template "op_who" .Address}}{{template "op_what" .}}{{if .App}}<span>{{.App}}</span>{{else}}<span class="rst-cell-mut">none</span>{{end}}</div>
+  <div rst-lrow="head">{{range .ActorsHead}}<span>{{.}}</span>{{end}}</div>
+  {{- range .Actors}}
+  <div rst-lrow><span class="rst-cell-mut" title="{{fmtTime .At}}">{{ago .At}}</span>{{template "op_who" .Address}}<span>{{.ActionsText}}</span>{{template "op_what" .Latest}}{{if .Apps}}<span>{{.Apps}}</span>{{else}}<span class="rst-cell-mut">none</span>{{end}}</div>
   {{- end}}
 </div>
 {{else}}{{template "op_empty" (opEmpty "" "Nothing has happened yet.")}}{{end}}
