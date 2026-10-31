@@ -159,9 +159,15 @@ func runDeploy(args []string) {
 	swap := fs.String("swap", "", shipSwapFlagHelp)
 	var assets assetPathsFlag
 	fs.Var(&assets, "assets", shipAssetsFlagHelp)
+	var envValues deployEnvFlag
+	fs.Var(&envValues, "env", deployEnvFlagHelp)
 	noAssets := fs.Bool("no-assets", false, deployNoAssetsFlagHelp)
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
+	envSet, envErr := parseDeployEnv(envValues)
+	if envErr != nil {
+		log.Fatalf("deploy: %v", envErr)
+	}
 	usage := "usage: carlos deploy --app <a> [--version <sha>] [--kind binary|static] [--target linux-arm64] " +
 		"[--account <sqid-or-name>] [--account-id <sqid>] [--console <origin> | -d <destination>] [--capabilities <file.json>] " +
 		"[--channel <ch>] [--host <host>] [--region <code>] [--label <text>] [--notes <text>] [--swap hold] [--assets <folder>]... [--no-assets] [--temporary] [--ttl 7d] [--timeout 120s] <files-or-site-dir>\n" + // C11.23
@@ -258,14 +264,6 @@ func runDeploy(args []string) {
 			log.Fatal(aerr)
 		default:
 			log.Fatal(usage)
-		}
-	}
-	// --region on an app that already exists is checked against the app's
-	// stored region before anything is read or shipped (spec §11).
-	if r := strings.TrimSpace(*regionFlag); r != "" && !createdNow {
-		res, err := sess.appRegions(ctx, acct, *app)
-		if err := deployRegionPreflight(res, err, *app, r); err != nil {
-			log.Fatalf("deploy: %v", err)
 		}
 	}
 	if capsSet == nil {
@@ -371,9 +369,59 @@ func runDeploy(args []string) {
 			"save these as this project's deploy defaults")
 	}
 
-	recs, _, _, err := sess.instanceList(ctx, acct, *app, "", "")
+	message, merr := resolveMutationMessage(fs, messageFlags)
+	if merr != nil {
+		log.Fatalf("deploy: %v", merr)
+	}
+	if err := deployArtifactPreflight(fs.Args(), *kind, *target); err != nil {
+		log.Fatalf("deploy: %v", err)
+	}
+	recs, truncated, total, err := sess.instanceList(ctx, acct, *app, "", "")
+	var missing *apiInstancesMissing
+	if errors.As(err, &missing) && !createdNow {
+		var createErr error
+		createdNow, createErr = ensureDeployApp(ctx, sess, acct, *app, strings.TrimSpace(*regionFlag))
+		if createErr != nil {
+			log.Fatalf("deploy: %v", createErr)
+		}
+		if createdNow {
+			recs, truncated, total, err = sess.instanceList(ctx, acct, *app, "", "")
+		}
+	}
 	if err != nil {
 		log.Fatalf("deploy: list instances: %v", err)
+	}
+	// --region on an app that already exists is checked against the app's
+	// stored region before anything is read or shipped (spec §11).
+	if r := strings.TrimSpace(*regionFlag); r != "" && !createdNow {
+		res, err := sess.appRegions(ctx, acct, *app)
+		if err := deployRegionPreflight(res, err, *app, r); err != nil {
+			log.Fatalf("deploy: %v", err)
+		}
+	}
+	if *kind == "binary" && len(recs) == 0 && !truncated && total == 0 {
+		channels, channelsErr := sess.channels(ctx, acct, *app)
+		if channelsErr != nil && createdNow {
+			log.Fatalf("deploy: %v", channelsErr)
+		}
+		// A new app has its pipeline but no promoted channel yet. Legacy
+		// and previously deployed apps keep their existing no-route behavior.
+		if channelsErr == nil && channels.PipelineEntry != "" && len(channels.Channels) == 0 {
+			firstChannel := *channelFlag
+			if firstChannel == "" {
+				firstChannel = channels.PipelineEntry
+			}
+			rec, createErr := createDeployInstance(ctx, sess, acct, *app, firstChannel, *hostFlag, message)
+			var denied *enableError
+			if !createdNow && errors.As(createErr, &denied) && denied.status == http.StatusForbidden {
+				// A deploy credential can publish to an existing app without
+				// permission to enable instances. Keep that no-instance path.
+			} else if createErr != nil {
+				log.Fatalf("deploy: %v", createErr)
+			} else {
+				recs = []apiInstanceRecord{rec}
+			}
+		}
 	}
 	channel, hosts, staticDeploy, err := deployTargets(recs, *kind, *channelFlag, *hostFlag,
 		func() (apiChannelsResult, error) { return sess.channels(ctx, acct, *app) })
@@ -389,12 +437,6 @@ func runDeploy(args []string) {
 	}
 	if err != nil && !errors.Is(err, errNoStaticHost) {
 		log.Fatalf("deploy: %v", err)
-	}
-	// Resolve once, before any route, release or channel write. Both halves
-	// of deploy carry the same context and neither asks a second question.
-	message, merr := resolveMutationMessage(fs, messageFlags)
-	if merr != nil {
-		log.Fatalf("deploy: %v", merr)
 	}
 	// A static app with nothing serving it yet: mint its platform host
 	// rather than refusing (#186's static half). Typed, never text-matched,
@@ -412,6 +454,7 @@ func runDeploy(args []string) {
 		switch {
 		case mintErr == nil:
 			hosts, err = []string{host}, nil
+			recs = append(recs, apiInstanceRecord{Host: host, Channel: channel, Kind: "static"})
 		case enableUnavailable(mintErr):
 			// This deployment has no platform host to give — no apps domain,
 			// or an operator-pinned instance domain. The original refusal is
@@ -430,6 +473,28 @@ func runDeploy(args []string) {
 	}
 	if staticDeploy && *hostFlag != "" {
 		attachUnclaimedHost(ctx, sess, acct, *app, *hostFlag, *kind, channel, recs, message)
+	}
+	if len(envSet) > 0 {
+		if staticDeploy && *hostFlag != "" {
+			recs, truncated, total, err = sess.instanceList(ctx, acct, *app, "", "")
+			if err != nil {
+				log.Fatalf("deploy: list instances: %v", err)
+			}
+		}
+		if truncated {
+			log.Fatal(fillDeployCopy(deployFirstEnvHostMissing, "host", *app))
+		}
+		bundle, bundleErr := deployEnvBundle(recs, hosts)
+		if bundleErr != nil {
+			log.Fatalf("deploy: %v", bundleErr)
+		}
+		res, configErr := sess.configApply(ctx, acct, *app,
+			apiConfigApply{Environment: bundle, Set: envSet, Message: message})
+		if configErr != nil {
+			log.Fatalf("deploy: %v", configErr)
+		}
+		fmt.Fprintf(stdout, "%s %d env var(s) for %s (%s)\n", colorFor(stdout).ok("set"), len(envSet), *app, bundleLabel(bundle))
+		printRestartNotice(stdout, *app, restartFromAPI(res.Restart))
 	}
 	// printBanner=false: the "using ..." line already printed above, before
 	// the instance list — so a listing failure still names the console —

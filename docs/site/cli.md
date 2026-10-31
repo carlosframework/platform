@@ -331,6 +331,12 @@ A host behind a password gate ([carlos gate](/docs/cli#carlos-gate)) is watched 
 carlos deploy --app hello ./hello
 ```
 
+`carlos deploy --app hello --env PORT=8080 ./hello` creates the app and its first instance if they are missing, then deploys your built binary and waits for it to serve. Existing instances stay unchanged. Use `--region` to choose a new app’s region; for an existing app, it checks the region.
+
+Repeat `--env KEY=value` to set ordinary variables before shipping. They go into the environment bundle shared by the selected instances. If those instances use different bundles, select one with `--host`. Values are not printed, but remain in shell history; use `carlos secrets set` for secrets.
+
+The console must support instances and provide a platform domain. Trashed apps are not restored. If setup fails partway through, the app, instance or variables already created remain. Fix the reported error and retry.
+
 Signed-in only. With saved project defaults you can run `carlos deploy` with
 no arguments and no questions. A first run at a terminal fills the blanks by
 asking. If your account owns no apps yet, it offers to claim one named after

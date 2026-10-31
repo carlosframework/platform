@@ -3854,6 +3854,8 @@ func (s *apiSession) instanceSetRateLimit(ctx context.Context, a apiAcct, app, h
 // predates Task 9 sends no "total" field at all, which decodes as 0 — the
 // CLI printer treats that as "unknown" rather than "zero matches", since a
 // non-empty recs slice from the same response proves it isn't really zero.
+type apiInstancesMissing struct{ error }
+
 func (s *apiSession) instanceList(ctx context.Context, a apiAcct, app, match, health string) ([]apiInstanceRecord, bool, int, error) {
 	tail := "/instances"
 	v := url.Values{}
@@ -3871,7 +3873,11 @@ func (s *apiSession) instanceList(ctx context.Context, a apiAcct, app, match, he
 		return nil, false, 0, err
 	}
 	if status != http.StatusOK {
-		return nil, false, 0, apiErrorFromBody(status, body)
+		err := apiErrorFromBody(status, body)
+		if status == http.StatusNotFound {
+			err = &apiInstancesMissing{err}
+		}
+		return nil, false, 0, err
 	}
 	var res struct {
 		Instances []apiInstanceRecord `json:"instances"`
