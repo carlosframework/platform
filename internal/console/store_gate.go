@@ -259,6 +259,9 @@ var claimSQLTables = map[string]claimSQLTable{
 	"alert_tokens":        {NonApp: "alert confirm, unsubscribe and snooze links, keyed by token hash; names no app"},
 	"alert_snoozes":       {NonApp: "alert snoozes per scope, rule and subject; no app state"},
 	"alert_meta":          {NonApp: "the alert engine's one-shot markers"},
+
+	// The launch sponsorship rule (plansponsor.go).
+	"plan_launch_sponsorship": {NonApp: "the launch sponsorship rule the console started with (cutoff, plan, sponsored limits); one row, names no app"},
 }
 
 // claimSQLReservedName is the TEMP permit table. A main-schema table by that

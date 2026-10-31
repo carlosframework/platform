@@ -1,10 +1,12 @@
 package plans
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 const examplePath = "testdata/example-catalog.json"
@@ -214,5 +216,65 @@ func TestEffectiveRefusesOverflow(t *testing.T) {
 	got, err := c.Effective("personal", map[string]int{"storage": 2}, nil, 1)
 	if !errors.Is(err, ErrPackQuantity) {
 		t.Fatalf("err %v (limits %+v), want ErrPackQuantity", err, got)
+	}
+}
+
+// sponsor_accounts_before (Paul, 2026-10-31): optional, RFC 3339, and a
+// catalog without it keeps the ID it had.
+func TestCatalogSponsorAccountsBefore(t *testing.T) {
+	base := exampleBytes(t)
+	plain, err := ParseCatalog([]byte(base))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !plain.SponsorCutoff().IsZero() {
+		t.Fatalf("unset cutoff = %v", plain.SponsorCutoff())
+	}
+	// The ID of a catalog without the field is the one it had before the
+	// field existed, so turning this code on republishes nothing.
+	canon, err := json.Marshal(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(canon), "sponsor") {
+		t.Fatalf("the canonical form of a catalog without the field names it: %s", canon)
+	}
+	withField := strings.Replace(base, `"default_plan": "free",`, `"default_plan": "free", "sponsor_accounts_before": "2026-11-01T09:00:00Z",`, 1)
+	c, err := ParseCatalog([]byte(withField))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.SponsorCutoff(); !got.Equal(time.Date(2026, 11, 1, 9, 0, 0, 0, time.UTC)) {
+		t.Fatalf("cutoff = %v", got)
+	}
+	if c.ID() == plain.ID() {
+		t.Fatal("adding the cutoff did not change the catalog ID")
+	}
+	offset, err := ParseCatalog([]byte(strings.Replace(base, `"default_plan": "free",`, `"default_plan": "free", "sponsor_accounts_before": "2026-11-01T10:00:00+01:00",`, 1)))
+	if err != nil || !offset.SponsorCutoff().Equal(c.SponsorCutoff()) {
+		t.Fatalf("an offset cutoff = %v, %v", offset, err)
+	}
+	for name, v := range map[string]string{
+		"not a time": `"tomorrow"`,
+		"no zone":    `"2026-11-01T09:00:00"`,
+		"date only":  `"2026-11-01"`,
+		"a number":   `1793523600`,
+		// Accounts store their creation to the second; a fraction would
+		// compare against a truncated cutoff (Astra R1 finding 4).
+		"fractional second": `"2026-11-01T09:00:00.5Z"`,
+		// Go's parser drops digits past the ninth, so this parses with zero
+		// nanoseconds; the syntax itself is refused (Astra R2 finding 2).
+		"a fraction past nine digits": `"2026-11-01T09:00:00.0000000001Z"`,
+		"a zero fraction":             `"2026-11-01T09:00:00.000Z"`,
+		// Go's RFC 3339 parser takes a comma fraction too (Astra R3).
+		"a comma fraction":           `"2026-11-01T09:00:00,5Z"`,
+		"a comma fraction past nine": `"2026-11-01T09:00:00,0000000001Z"`,
+		"a lower-case t":             `"2026-11-01t09:00:00Z"`,
+		"an offset without a colon":  `"2026-11-01T09:00:00+0100"`,
+	} {
+		body := strings.Replace(base, `"default_plan": "free",`, `"default_plan": "free", "sponsor_accounts_before": `+v+`,`, 1)
+		if _, err := ParseCatalog([]byte(body)); err == nil {
+			t.Errorf("%s: ParseCatalog accepted %s", name, v)
+		}
 	}
 }

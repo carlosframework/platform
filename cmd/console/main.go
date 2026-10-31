@@ -370,9 +370,20 @@ func serve() {
 		// A broken catalog must never quietly mean "no limits".
 		log.Fatalf("console: CARLOS_PLAN_CATALOG: %v", err)
 	}
+	// The launch sponsorship (internal/console/plansponsor.go), settled
+	// HERE: before NewServer materializes the bucket's accounts, and before
+	// any worker or the listener. It records the rule every account insert
+	// applies from then on. One that does not settle runs this start with
+	// plans and billing off, never with plans on and the rule unrecorded.
+	// An old rule that could not be removed stops the start: systemd
+	// restarts the console, and no stale rule outlives a start.
+	catalog, plansOff, err := sponsorAtStart(st, catalog, time.Now())
+	if err != nil {
+		log.Fatalf("console: launch sponsorship: %v", err)
+	}
 	// Billing (plans 6a): dormant unless CARLOS_BILLING is test or live.
 	// Every failure names the variable, never its value.
-	billingCfg, err := billingConfig(os.Getenv, catalog)
+	billingCfg, err := billingConfigFor(os.Getenv, catalog, plansOff)
 	if err != nil {
 		log.Fatal(err)
 	}

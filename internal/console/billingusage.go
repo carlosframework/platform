@@ -123,6 +123,10 @@ func useOfLimit(used map[capID]int64, c capID, limit int64) *billingUse {
 	case capBandwidth:
 		key = "usage.of_month"
 	}
+	if limit == sponsorMost {
+		// No limit to be "of": the launch sponsorship's figure.
+		return &billingUse{Text: fmt.Sprintf(billingCopy["usage.you_use"], capAmount(c, n))}
+	}
 	return &billingUse{Text: fmt.Sprintf(billingCopy[key], capAmount(c, n), capAmount(c, limit)), Level: useLevel(c, n, limit)}
 }
 

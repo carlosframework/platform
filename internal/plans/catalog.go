@@ -16,7 +16,9 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"regexp"
 	"slices"
+	"time"
 
 	"github.com/carlosframework/platform/internal/ratelimit"
 )
@@ -90,8 +92,16 @@ type Catalog struct {
 	Plans                 map[string]Plan `json:"plans"`
 	Packs                 map[string]Pack `json:"packs"`
 	Ceilings              Limits          `json:"ceilings"`
+	// SponsorAccountsBefore, when set, is an RFC 3339 time in whole
+	// seconds: every account created before it that has no plan of its own
+	// is sponsored with no limits when plans go on (Paul, 2026-10-31). The
+	// console does it at start, before it serves
+	// (internal/console/plansponsor.go). Empty is unset, and is left out of
+	// the ID's canonical form, so a catalog without it keeps the ID it had.
+	SponsorAccountsBefore string `json:"sponsor_accounts_before,omitempty"`
 
-	id string
+	id            string
+	sponsorCutoff time.Time
 }
 
 var (
@@ -140,6 +150,16 @@ func ParseCatalog(b []byte) (*Catalog, error) {
 // can never claim a version whose content it does not carry.
 func (c *Catalog) ID() string { return c.id }
 
+// sponsorCutoffShape is the only shape sponsor_accounts_before may take:
+// RFC 3339 in whole seconds, upper-case T, Z or a +hh:mm/-hh:mm offset.
+var sponsorCutoffShape = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(Z|[+-]\d{2}:\d{2})$`)
+
+var errSponsorCutoffShape = errors.New("not whole seconds")
+
+// SponsorCutoff is SponsorAccountsBefore as a time, or the zero time when
+// it is unset.
+func (c *Catalog) SponsorCutoff() time.Time { return c.sponsorCutoff }
+
 func (c *Catalog) validate() error {
 	if c.Version == "" {
 		return errors.New("version is required")
@@ -152,6 +172,22 @@ func (c *Catalog) validate() error {
 	}
 	if c.FreeAccountsPerPerson < 0 {
 		return errors.New("free_accounts_per_person is negative")
+	}
+	if c.SponsorAccountsBefore != "" {
+		// Whole seconds only, checked on the raw string against one strict
+		// shape before parsing: accounts record their creation to the
+		// second, so any fraction would be compared truncated, and Go's
+		// parser takes '.' and ',' fractions and drops digits past the
+		// ninth. Anything the pattern lets through is a whole second.
+		var t time.Time
+		err := errSponsorCutoffShape
+		if sponsorCutoffShape.MatchString(c.SponsorAccountsBefore) {
+			t, err = time.Parse(time.RFC3339, c.SponsorAccountsBefore)
+		}
+		if err != nil {
+			return fmt.Errorf("sponsor_accounts_before %q is not an RFC 3339 time in whole seconds, like 2026-11-01T09:00:00Z", c.SponsorAccountsBefore)
+		}
+		c.sponsorCutoff = t
 	}
 	if err := c.Ceilings.nonNegative(); err != nil {
 		return fmt.Errorf("ceilings: %w", err)

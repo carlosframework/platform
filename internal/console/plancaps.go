@@ -16,7 +16,9 @@ import (
 	"github.com/carlosframework/platform/internal/schedule"
 )
 
-// Creation caps (plans-caps-packs spec §5.1, §8.1, §8.4; plans 3a). Every
+// Creation caps (plans-caps-packs spec §5.1, §8.1, §8.4; plans 3a). The
+// daemon and always-on refusals on shared boxes (plans 3b) pass a
+// sponsored account (planSponsored; Paul, 2026-10-31). Every
 // check passes when plans are off (EffectiveLimits nil), so a deployment
 // without a catalog sees no change. A refusal is a *planCapError carrying
 // approved copy; JSON doors answer it 409 {"code":"cap"} and browser doors
@@ -319,6 +321,9 @@ func (s *Server) checkDaemon(acct *Account, app string) error {
 	if err != nil || l == nil {
 		return err
 	}
+	if sp, err := s.planSponsored(acct); err != nil || sp {
+		return err
+	}
 	if own, err := s.onOwnBoxes(acct, app); err != nil || own {
 		return err
 	}
@@ -344,6 +349,9 @@ func (s *Server) checkDaemonRelease(acct *Account, app string, m *release.Manife
 func (s *Server) checkDaemonVersion(ctx context.Context, acct *Account, app, version string) error {
 	l, err := s.EffectiveLimits(acct)
 	if err != nil || l == nil {
+		return err
+	}
+	if sp, err := s.planSponsored(acct); err != nil || sp {
 		return err
 	}
 	if own, err := s.onOwnBoxes(acct, app); err != nil || own {
@@ -378,6 +386,9 @@ func (e *planGuardError) Unwrap() error { return e.err }
 func (s *Server) rollbackDaemonGuard(ctx context.Context, acct *Account, app, channel string) (func(*release.Pipeline) error, error) {
 	l, err := s.EffectiveLimits(acct)
 	if err != nil || l == nil {
+		return nil, err
+	}
+	if sp, err := s.planSponsored(acct); err != nil || sp {
 		return nil, err
 	}
 	if own, err := s.onOwnBoxes(acct, app); err != nil || own {
@@ -426,6 +437,9 @@ func (s *Server) checkAlwaysOnCreate(acct *Account, app string) error {
 	if err != nil || l == nil {
 		return err
 	}
+	if sp, err := s.planSponsored(acct); err != nil || sp {
+		return err
+	}
 	if own, err := s.onOwnBoxes(acct, app); err != nil || own {
 		return err
 	}
@@ -447,6 +461,9 @@ func (s *Server) checkAlwaysOn(ctx context.Context, acct *Account, app string) e
 		l, _ := s.EffectiveLimits(acct)
 		if l == nil {
 			return nil
+		}
+		if sp, err := s.planSponsored(acct); err != nil || sp {
+			return err
 		}
 		recs, err := provision.ListSidecarRecordsStrict(ctx, s.cfg.Releases, acct.Sqid, app)
 		if err != nil {

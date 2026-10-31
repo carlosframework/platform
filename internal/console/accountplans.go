@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -253,6 +254,86 @@ func (s *Store) EnsureDefaultPlans(defaultPlan string, now time.Time) (int, erro
 	}
 	n, err := res.RowsAffected()
 	return int(n), err
+}
+
+// StartLaunchSponsorship records the launch sponsorship rule
+// (plansponsor.go) and applies it to every account already in the
+// database, in one transaction: cat's default plan, source sponsored, with
+// sponsored, reason and by, for every live account created before cutoff
+// with no plan row, the exempt account aside. Insert-only. Each row is
+// priced first, at the account's member count, as the operator door
+// prices one; an account the catalog cannot price fails the whole
+// transaction, and nothing is written, the rule included. It reports how
+// many rows it wrote.
+//
+// It runs before the console serves, so nothing else writes plans then.
+// Of the plan transition (transitionAccountPlan) nothing is owed: an
+// account with no row has no lapse to start, no throttle or cap rows to
+// reset, and nothing published; the first limits pass publishes the rows
+// (revision 1, published 0) and the first grace pass measures them.
+func (s *Store) StartLaunchSponsorship(cat *plans.Catalog, cutoff time.Time, sponsored plans.Limits, reason, by string, now time.Time) (int, error) {
+	if cutoff.IsZero() {
+		return 0, errors.New("console: launch sponsorship with no cutoff")
+	}
+	sj, err := json.Marshal(sponsored)
+	if err != nil {
+		return 0, err
+	}
+	rule := &launchRule{cutoff: cutoff.Unix(), plan: cat.DefaultPlan, sponsored: string(sj), reason: reason, by: by}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`INSERT INTO plan_launch_sponsorship (id, cutoff, plan, sponsored, reason, updated_by, updated_at)
+ VALUES (1, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET cutoff = excluded.cutoff, plan = excluded.plan,
+ sponsored = excluded.sponsored, reason = excluded.reason, updated_by = excluded.updated_by, updated_at = excluded.updated_at`,
+		rule.cutoff, rule.plan, rule.sponsored, rule.reason, rule.by, now.Unix()); err != nil {
+		return 0, err
+	}
+	type candidate struct{ id, created int64 }
+	rows, err := tx.Query(`SELECT id, created_at FROM accounts
+ WHERE deleted_at = 0 AND id NOT IN (SELECT account_id FROM account_plans) ORDER BY id`)
+	if err != nil {
+		return 0, err
+	}
+	var all []candidate
+	for rows.Next() {
+		var c candidate
+		if err := rows.Scan(&c.id, &c.created); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		all = append(all, c)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, c := range all {
+		if c.id == s.planExemptID || c.created >= rule.cutoff {
+			continue
+		}
+		members, err := teamMembers(cat, cat.DefaultPlan, 0, func() (int, error) { return memberCountOn(tx, c.id) })
+		if err != nil {
+			return 0, err
+		}
+		if _, err := cat.Effective(cat.DefaultPlan, nil, &sponsored, members); err != nil {
+			return 0, fmt.Errorf("account %d: %w", c.id, err)
+		}
+		wrote, err := rule.apply(tx, s.planExemptID, c.id, c.created, now)
+		if err != nil {
+			return 0, fmt.Errorf("account %d: %w", c.id, err)
+		}
+		if wrote {
+			n++
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 // PlansToPublish lists live accounts whose bucket record is behind their

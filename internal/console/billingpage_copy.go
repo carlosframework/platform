@@ -136,6 +136,7 @@ var billingCopy = map[string]string{
 	"limit.bandwidth":  "%s bandwidth a month",
 	"limit.domains":    "Custom domains",
 	"limit.members":    "Up to %d members",
+	"limit.unlimited":  "Unlimited", // in place of a number at the launch sponsorship's figure (plansponsor.go); DRAFT 2026-10-31
 	"duration.second":  "%d second",
 	"duration.seconds": "%d seconds",
 	"duration.minute":  "%d minute",

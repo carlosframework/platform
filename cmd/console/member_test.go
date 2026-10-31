@@ -2,6 +2,7 @@ package main_test
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/console"
 	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/plans"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -391,5 +393,57 @@ func TestCLIMembershipTransition(t *testing.T) {
 	}
 	if n, err := st.MemberCount(42); err != nil || n != 13 {
 		t.Fatalf("members = %d, %v; want 13", n, err)
+	}
+}
+
+// `console member` loads no catalog and takes no lock, yet it materializes
+// accounts. A manifest a CLI mint published after the console's start,
+// created before the launch sponsorship's cutoff, still arrives with its
+// sponsored row: the rule is in the database (internal/console
+// plansponsor.go), and the verb's insert applies it (Astra R2 finding 1).
+func TestMemberVerbMaterializesALateAccountSponsored(t *testing.T) {
+	bin := buildConsole(t)
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "console.db")
+	bucket := filepath.Join(tmp, "bucket")
+	run := runner(t, bin, "CONSOLE_DB="+dbPath, "CARLOS_DEPLOYMENT_DIR="+bucket, "CARLOS_PLAN_CATALOG=")
+
+	// The console's start: the catalog's rule recorded on the database.
+	cutoff := time.Now().Add(-time.Hour).Truncate(time.Second)
+	b, err := os.ReadFile("../../internal/plans/testdata/example-catalog.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat, err := plans.ParseCatalog([]byte(strings.Replace(string(b), `"default_plan": "free",`,
+		`"default_plan": "free", "sponsor_accounts_before": "`+cutoff.UTC().Format(time.RFC3339)+`",`, 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := console.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := console.SettleLaunchSponsorship(st, cat, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+
+	// Then a manifest created before the cutoff lands in the bucket.
+	const id = int64(42)
+	sqid := domains.Sqid(id)
+	if err := console.WriteAccountManifest(t.Context(), release.NewDirStore(bucket), id, sqid, "Late", cutoff.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := run("member", "-add", "paul@keymail.dev", sqid, "-role", "owner"); err != nil {
+		t.Fatalf("member -add: %v\n%s", err, out)
+	}
+	st, err = console.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	row, err := st.AccountPlan(id)
+	if err != nil || row == nil || row.Source != console.PlanSourceSponsored || row.Sponsored == nil {
+		t.Fatalf("the late account's plan row = %+v, %v; want the launch sponsorship", row, err)
 	}
 }

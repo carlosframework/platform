@@ -424,6 +424,18 @@ func (s *Store) migrate() error {
   updated_by         TEXT NOT NULL,
   updated_at         INTEGER NOT NULL
 );`,
+		// The launch sponsorship rule (plansponsor.go): one row while the
+		// console runs plans with sponsor_accounts_before, none otherwise.
+		// Every account insert reads it in its own transaction.
+		`CREATE TABLE IF NOT EXISTS plan_launch_sponsorship (
+  id         INTEGER PRIMARY KEY CHECK (id = 1),
+  cutoff     INTEGER NOT NULL,
+  plan       TEXT NOT NULL,
+  sponsored  TEXT NOT NULL,
+  reason     TEXT NOT NULL,
+  updated_by TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);`,
 		// Pending lifetimes (lifetimes_store.go): the console's intents on a
 		// claims-off host's incarnation slot, written before the bucket step
 		// they describe so a restart can finish or cancel each one. account
@@ -901,9 +913,19 @@ func (s *Store) BackfillOpsMemberships(now time.Time) ([]GrantHolder, error) {
 		return nil, err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`INSERT OR IGNORE INTO accounts (id, sqid, name, created_at)
-VALUES (?, ?, 'ops', ?)`, OpsAccountID, opsSqid, now.Unix()); err != nil {
+	res, err := tx.Exec(`INSERT OR IGNORE INTO accounts (id, sqid, name, created_at)
+VALUES (?, ?, 'ops', ?)`, OpsAccountID, opsSqid, now.Unix())
+	if err != nil {
 		return nil, err
+	}
+	if added, err := res.RowsAffected(); err != nil {
+		return nil, err
+	} else if added > 0 {
+		// The launch sponsorship's rule, as at every account insert
+		// (plansponsor.go); ops is exempt, so it writes nothing.
+		if err := s.sponsorOnInsertTx(tx, OpsAccountID, now); err != nil {
+			return nil, err
+		}
 	}
 	// OR IGNORE, never OR REPLACE or UPDATE: an address that is already a
 	// member keeps whatever role it has. This is the only membership write in
@@ -1110,6 +1132,10 @@ func (s *Store) CreateAccount(id int64, sqid, name, ownerAddress string, now tim
 		id, ownerAddress, RoleOwner, now.Unix()); err != nil {
 		return err
 	}
+	// The launch sponsorship's rule, in the same commit (plansponsor.go).
+	if err := s.sponsorOnInsertTx(tx, id, now); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -1132,14 +1158,30 @@ func (s *Store) CreateAccount(id int64, sqid, name, ownerAddress string, now tim
 //
 // INSERT OR IGNORE, never REPLACE: an account the console already knows must
 // keep its id, its name and its members.
+//
+// A new row gets the launch sponsorship's rule in the same commit
+// (plansponsor.go): an account materialized from a manifest, whenever and
+// by whichever process, is never visible without the sponsored row it is
+// owed.
 func (s *Store) EnsureAccount(id int64, sqid, name string, created time.Time) (added bool, err error) {
-	res, err := s.db.Exec(`INSERT OR IGNORE INTO accounts (id, sqid, name, created_at) VALUES (?, ?, ?, ?)`,
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`INSERT OR IGNORE INTO accounts (id, sqid, name, created_at) VALUES (?, ?, ?, ?)`,
 		id, sqid, name, created.Unix())
 	if err != nil {
 		return false, err
 	}
 	n, err := res.RowsAffected()
-	return n > 0, err
+	if err != nil || n == 0 {
+		return false, err
+	}
+	if err := s.sponsorOnInsertTx(tx, id, created); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
 }
 
 // AdoptManifestOwner turns an account manifest's `owner` field into the owner

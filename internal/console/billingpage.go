@@ -439,7 +439,11 @@ func (s *Server) billingViewFor(r *http.Request, in billingPageInput, st billing
 		// when billing wrote some, as enforcement counts them (teamMembers).
 		limitedAt, _ := teamMembers(cat, plan, seats, func() (int, error) { return members, nil })
 		if l, err := cat.Effective(plan, held, sponsored, limitedAt); err == nil {
-			v.Includes = planIncludes(l, p.MaxMembers)
+			maxMembers := p.MaxMembers
+			if in.Row != nil && planRowSponsored(in.Row) {
+				maxMembers = 0 // checkMemberCap passes a sponsored row
+			}
+			v.Includes = planIncludes(l, maxMembers)
 			v.limits = &l
 		}
 	}
@@ -730,14 +734,17 @@ func billingDate(t time.Time) string { return t.UTC().Format("2 January 2006") }
 // planIncludes is a few of l's limits as a plan card lists them, in the
 // words `carlos accounts plan` uses: apps and instances, sleeps after,
 // disk per app, custom domains, and the member cap of a plan that has one
-// (maxMembers, 0 for none). A limit of 0 is left out.
+// (maxMembers, 0 for none). A limit of 0 is left out, and so is an idle
+// window at the launch sponsorship's figure: the plan then sets none, and
+// apps sleep when the deployment's own idle window says. A count or size
+// at that figure reads "Unlimited" (billingCount, billingBytes).
 func planIncludes(l plans.Limits, maxMembers int) []billingInclude {
 	var out []billingInclude
 	add := func(text string) { out = append(out, billingInclude{Text: text}) }
 	if l.RunningThings > 0 {
 		out = append(out, billingInclude{Text: fmt.Sprintf(billingCopy["limit.running"], billingCount(int64(l.RunningThings))), running: true})
 	}
-	if l.IdleSeconds > 0 {
+	if l.IdleSeconds > 0 && l.IdleSeconds != sponsorUnlimitedIdle {
 		add(fmt.Sprintf(billingCopy["limit.idle"], billingDuration(l.IdleSeconds)))
 	}
 	if l.DiskBytes > 0 {
@@ -781,6 +788,9 @@ func packAdds(a plans.Limits) string {
 // the catalog's numbers are written in (as accounts_plan.go's planBytes).
 func billingBytes(b int64) string {
 	const mb, gb = 1 << 20, 1 << 30
+	if b == sponsorMost {
+		return billingCopy["limit.unlimited"]
+	}
 	if b >= gb {
 		if b%gb == 0 {
 			return billingCount(b/gb) + " GB"
@@ -792,6 +802,9 @@ func billingBytes(b int64) string {
 
 // billingCount is n with its thousands grouped: 1000 is "1,000".
 func billingCount(n int64) string {
+	if n == sponsorMost {
+		return billingCopy["limit.unlimited"]
+	}
 	if n < 0 {
 		return "-" + billingCount(-n)
 	}
