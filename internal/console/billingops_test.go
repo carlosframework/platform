@@ -181,7 +181,13 @@ func (o *opsFixture) unresolved(t *testing.T, op billingOp) {
 	}
 }
 
-func (o *opsFixture) hold() (billingHold, func()) { return o.srv.holdBilling(o.acct.Sqid) }
+func (o *opsFixture) hold() (billingHold, func()) {
+	h, release, err := o.srv.holdBilling(o.acct)
+	if err != nil {
+		panic(err)
+	}
+	return h, release
+}
 
 func (o *opsFixture) send(t *testing.T, op billingOp) (opOutcome, *billing.Subscription, error) {
 	t.Helper()

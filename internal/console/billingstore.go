@@ -493,13 +493,19 @@ func scanBillingProblem(sc interface{ Scan(...any) error }) (*billingProblem, er
 // OpenBillingProblem opens a problem unless one is already open for the
 // same account, subscription and reason, and reports whether it opened one.
 func (s *Store) OpenBillingProblem(accountID int64, subscription, reason, detail string, now time.Time) (bool, error) {
-	return openBillingProblemTx(s.db, accountID, subscription, reason, detail, now)
+	return s.openBillingProblemTx(s.db, accountID, subscription, reason, detail, now)
 }
 
 // openBillingProblemTx is OpenBillingProblem's statement on a store handle or
 // a transaction, so a problem opens in the same transaction as the state it
-// reports (a flagged restore check, plans 6b).
-func openBillingProblemTx(e sqlExecer, accountID int64, subscription, reason, detail string, now time.Time) (bool, error) {
+// reports (a flagged restore check, plans 6b). It is the one place a billing
+// problem opens, so the one place the exempt ops account (planExempt) is
+// refused one: for it nothing opens and the answer is (false, nil), from a
+// webhook path outside the billing hold as from anywhere else.
+func (s *Store) openBillingProblemTx(e sqlExecer, accountID int64, subscription, reason, detail string, now time.Time) (bool, error) {
+	if s.planExempt(accountID) {
+		return false, nil
+	}
 	res, err := e.Exec(`INSERT INTO billing_problems (account_id, subscription, reason, detail, opened_at)
  VALUES (?, ?, ?, ?, ?) ON CONFLICT(account_id, subscription, reason) WHERE closed_at = 0 DO NOTHING`,
 		accountID, subscription, reason, detail, now.Unix())

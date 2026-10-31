@@ -13,6 +13,7 @@ import (
 func overRow(t *testing.T, fx *consoleFixture) *Account {
 	t.Helper()
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	governOps(fx) // the fixture account is ops
 	acct, _ := fx.st.AccountBySqid(fx.sqid)
 	// The real clock: page views and CLI requests record notice at
 	// time.Now(), which must not fall before the first over.
@@ -93,6 +94,7 @@ func TestBannerNoticeOnlyWhenRendered(t *testing.T) {
 func TestBannerSaysEmailPaused(t *testing.T) {
 	fx := newConsoleFixture(t)
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	governOps(fx) // the fixture account is ops
 	acct, _ := fx.st.AccountBySqid(fx.sqid)
 	st := evaluateCap(nil, capEmail, 100, 50, time.Now()) // free: 50 a day, paused at 100
 	st.AccountID = acct.ID
@@ -108,6 +110,7 @@ func TestBannerSaysEmailPaused(t *testing.T) {
 func TestBannerSaysStorageWritesDenied(t *testing.T) {
 	fx := newConsoleFixture(t)
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	governOps(fx) // the fixture account is ops
 	acct, _ := fx.st.AccountBySqid(fx.sqid)
 	st := evaluateCap(nil, capStorage, 3_000_000_000, 1_000_000_000, time.Now().Add(-time.Hour)) // 3x: the hard ceiling
 	st.AccountID = acct.ID
@@ -123,6 +126,7 @@ func TestBannerSaysStorageWritesDenied(t *testing.T) {
 func TestBannerSaysBandwidthThrottled(t *testing.T) {
 	fx := newConsoleFixture(t)
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	governOps(fx) // the fixture account is ops
 	acct, _ := fx.st.AccountBySqid(fx.sqid)
 	st := evaluateCap(nil, capBandwidth, 25_000_000_000, 10_737_418_240, time.Now()) // free: 10 GiB a month, 2x and over
 	st.AccountID = acct.ID
@@ -140,6 +144,7 @@ func TestBannerSaysBandwidthThrottled(t *testing.T) {
 func lapsedOps(t *testing.T, fx *consoleFixture) (*Account, capState) {
 	t.Helper()
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	governOps(fx) // the fixture account is ops
 	acct, _ := fx.st.AccountBySqid(fx.sqid)
 	if _, err := fx.st.SetAccountPlan(acct.ID, "free", nil, 0, PlanSourceOperator, nil, "r", "ops@example.com", time.Now()); err != nil {
 		t.Fatal(err)

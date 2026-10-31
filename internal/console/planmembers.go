@@ -150,10 +150,11 @@ func (s *Store) MembershipTransition(accountID int64, cat *plans.Catalog, old *A
 // (transitionAccountPlan), so a change that moves a team's limits
 // re-converges the account and publishes its record at once (the limits
 // pass retries a failed publication). Callers hold the account's member
-// lock. Without a catalog it is just the membership write.
+// lock. Without a catalog, or for the exempt account (planExempt), it is
+// just the membership write.
 func (s *Server) membershipTransition(ctx context.Context, acct *Account, now time.Time, write func(tx *sql.Tx) error) error {
 	cat := s.cfg.PlanCatalog
-	if cat == nil {
+	if cat == nil || s.store.planExempt(acct.ID) {
 		_, err := s.store.MembershipTransition(acct.ID, nil, nil, write, now)
 		return err
 	}
@@ -164,11 +165,11 @@ func (s *Server) membershipTransition(ctx context.Context, acct *Account, now ti
 
 // checkMemberCap refuses adding more people to an account whose plan caps
 // its members (max_members, Call 14) when they would pass the cap. Team
-// plans, sponsored rows, plans with no cap and consoles with no catalog
-// pass. Callers hold the account's member lock.
+// plans, sponsored rows, plans with no cap, the exempt account and consoles
+// with no catalog pass. Callers hold the account's member lock.
 func (s *Server) checkMemberCap(acct *Account, adding int) error {
 	cat := s.cfg.PlanCatalog
-	if cat == nil {
+	if cat == nil || s.store.planExempt(acct.ID) {
 		return nil
 	}
 	row, err := s.store.AccountPlan(acct.ID)

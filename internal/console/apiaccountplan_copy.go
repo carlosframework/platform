@@ -11,4 +11,7 @@ const (
 	planCopyPackNotOffered = "the %s plan does not offer the %s pack"
 	planCopyPackQuantity   = "the %s pack can be bought 1 to %d times"
 	planCopySaveFailed     = "could not save the plan. try again"
+	// Draft (2026-10-28), awaiting copy review: the plan door's answer for
+	// the exempt ops account.
+	planCopyExempt = "the ops account is exempt from plans. it has no limits, caps or billing"
 )

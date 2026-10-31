@@ -148,11 +148,7 @@ func (s *Server) parseCheckoutForm(r *http.Request) (checkoutAsk, string) {
 // a member the owner gate's 404, no CSRF 403. Success is a redirect to the
 // payment page; anything else goes back to the billing page with a flash.
 func (s *Server) handleBillingCheckout(w http.ResponseWriter, r *http.Request) {
-	if s.billing == nil {
-		http.NotFound(w, r)
-		return
-	}
-	_, raw, acct, ok := s.owner(w, r)
+	_, raw, acct, ok := s.billingOwner(w, r)
 	if !ok {
 		return
 	}
@@ -174,7 +170,11 @@ func (s *Server) handleBillingCheckout(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := s.billingClock(r.Context())
 	now := time.Now()
-	h, release := s.holdBilling(acct.Sqid)
+	h, release, err := s.holdBilling(acct)
+	if err != nil {
+		s.holdRefused(w, r, acct, err)
+		return
+	}
 	to, err := s.checkoutLocked(h, ctx, acct, ask, now)
 	release()
 	if err != nil {
@@ -1012,11 +1012,7 @@ func (s *Server) confirmCheckoutLocked(h billingHold, ctx context.Context, acct 
 // only while open with more than continueMargin left in the read's provider
 // time. Otherwise a flash and back to the billing page.
 func (s *Server) handleBillingContinue(w http.ResponseWriter, r *http.Request) {
-	if s.billing == nil {
-		http.NotFound(w, r)
-		return
-	}
-	_, _, acct, ok := s.owner(w, r)
+	_, _, acct, ok := s.billingOwner(w, r)
 	if !ok {
 		return
 	}
@@ -1028,7 +1024,11 @@ func (s *Server) handleBillingContinue(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := s.billingClock(r.Context())
 	now := time.Now()
-	h, release := s.holdBilling(acct.Sqid)
+	h, release, err := s.holdBilling(acct)
+	if err != nil {
+		s.holdRefused(w, r, acct, err)
+		return
+	}
 	to, key, err := s.continueLocked(h, ctx, acct, now)
 	release()
 	if err != nil {
@@ -1082,11 +1082,7 @@ func (s *Server) continueLocked(h billingHold, ctx context.Context, acct *Accoun
 // which the page checks against the account's state again) and a flash
 // naming the plan, which the success screen replaces.
 func (s *Server) handleBillingDone(w http.ResponseWriter, r *http.Request) {
-	if s.billing == nil {
-		http.NotFound(w, r)
-		return
-	}
-	_, _, acct, ok := s.owner(w, r)
+	_, _, acct, ok := s.billingOwner(w, r)
 	if !ok {
 		return
 	}
@@ -1097,7 +1093,11 @@ func (s *Server) handleBillingDone(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := s.billingClock(r.Context())
 	now := time.Now()
-	h, release := s.holdBilling(acct.Sqid)
+	h, release, err := s.holdBilling(acct)
+	if err != nil {
+		s.holdRefused(w, r, acct, err)
+		return
+	}
 	kind, text, err := s.doneLocked(h, ctx, acct, r.URL.Query().Get("session"), now)
 	release()
 	if err != nil {
@@ -1183,7 +1183,10 @@ func (s *Server) observeCheckoutEvent(ctx context.Context, session string, now t
 	if err != nil || acct == nil {
 		return false, err
 	}
-	h, release := s.holdBilling(acct.Sqid)
+	h, release, err := s.holdBilling(acct)
+	if err != nil {
+		return true, nil // the exempt account: billing ignores it
+	}
 	defer release()
 	cur, err := s.store.CheckoutIntent(acct.ID)
 	if err != nil || cur == nil || cur.ID != ci.ID || intentTerminal(cur) {

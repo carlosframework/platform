@@ -156,7 +156,7 @@ func (s *Store) FlagRestoreCheck(opID, detail string, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	if _, err := openBillingProblemTx(tx, accountID, subscription, problemRestoreAfterRenewal, detail, now); err != nil {
+	if _, err := s.openBillingProblemTx(tx, accountID, subscription, problemRestoreAfterRenewal, detail, now); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -187,7 +187,7 @@ func (s *Store) StallRestoreCheck(opID string, providerNow, now time.Time) error
 	}
 	detail := fmt.Sprintf("restore %s has not been verified %s after the renewal of %s", opID,
 		restoreStallAfter.String(), time.Unix(periodEnd, 0).UTC().Format(time.RFC3339))
-	if _, err := openBillingProblemTx(tx, accountID, subscription, problemRestoreCheckStalled, detail, now); err != nil {
+	if _, err := s.openBillingProblemTx(tx, accountID, subscription, problemRestoreCheckStalled, detail, now); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -321,7 +321,10 @@ func (s *Server) restoreStallsForMissing(ctx context.Context, subscription strin
 	if err != nil || acct == nil {
 		return err
 	}
-	h, release := s.holdBilling(acct.Sqid)
+	h, release, err := s.holdBilling(acct)
+	if err != nil {
+		return nil // the exempt account: billing ignores it
+	}
 	defer release()
 	return s.restoreStallsForMissingLocked(h, ctx, subscription, now)
 }

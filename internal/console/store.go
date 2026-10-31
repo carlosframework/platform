@@ -56,6 +56,11 @@ type Store struct {
 	gate  *claimGate
 	bound *claimBinding
 
+	// planExemptID is the account plans never govern: always OpsAccountID
+	// (planexempt.go). A field only so a test whose fixture account is ops
+	// can put that account under a plan.
+	planExemptID int64
+
 	// mailEventsPruned is when mail_events was last trimmed to its
 	// retention window, as unix seconds (mailevents.go). Zero means not yet
 	// this process, which is what makes the first event after a restart
@@ -85,7 +90,8 @@ func newStore(db *sql.DB) *Store {
 	_, _ = rand.Read(key)
 	ep := make([]byte, 8)
 	_, _ = rand.Read(ep)
-	return &Store{codeEpoch: hex.EncodeToString(ep), db: db, rawPool: db, rawBoot: db, mailEventsPruned: new(atomic.Int64), mailPushPruned: new(atomic.Int64), codeKey: key, names: &appNameLocks{}}
+	return &Store{codeEpoch: hex.EncodeToString(ep), db: db, rawPool: db, rawBoot: db, mailEventsPruned: new(atomic.Int64), mailPushPruned: new(atomic.Int64), codeKey: key, names: &appNameLocks{},
+		planExemptID: OpsAccountID}
 }
 
 // Open opens (creating if needed) the console DB at path.

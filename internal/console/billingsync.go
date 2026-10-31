@@ -209,7 +209,11 @@ func (s *Server) syncSubscription(ctx context.Context, subscriptionID string, no
 		log.Printf("console: billing: subscription %s belongs to deleted account %d; nothing changed", subscriptionID, bound.AccountID)
 		return nil
 	}
-	h, release := s.holdBilling(acct.Sqid)
+	h, release, err := s.holdBilling(acct)
+	if err != nil {
+		log.Printf("console: billing: subscription %s belongs to %s, which billing never governs; nothing changed", subscriptionID, acct.Sqid)
+		return nil
+	}
 	defer release()
 	return s.syncSubscriptionLocked(h, ctx, acct, subscriptionID, now)
 }

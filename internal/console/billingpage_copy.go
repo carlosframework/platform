@@ -72,6 +72,7 @@ var billingCopy = map[string]string{
 	"notice.seats_unpaid":      "This account has more members than it pays for. Remove members, or ask an operator.",
 	"notice.unresolved":        "We couldn't confirm a recent change, and someone is checking it. Nothing more will be charged.",
 	"notice.operator_plan":     "An operator set this account's plan, so there's nothing to buy here.",
+	"notice.exempt":            "This is the deployment's own account. It has no plan, so there's nothing to buy here.", // draft 2026-10-28, awaiting copy review
 	"notice.confirming":        "We're confirming a recent change. Nothing more will be charged.",
 	"notice.settling":          "We're confirming your payment. This page shows your new plan once it's done.",
 	"notice.pending_payment":   "A change is waiting for payment. Pay it from Payment and invoices, or it will be dropped after a day.",

@@ -49,6 +49,7 @@ func (s *Server) planLimitsPass(ctx context.Context, now time.Time) {
 		jobFailed(ctx, fmt.Errorf("plan limits: default plans: %w", err))
 		return
 	}
+	s.settlePlanExempt(ctx, now)
 	// Page by account id: a row that cannot be published (an orphaned
 	// assignment) stays due, but never holds a later account back.
 	var after int64
@@ -79,10 +80,15 @@ func (s *Server) planLimitsPass(ctx context.Context, now time.Time) {
 // record. An assignment the catalog cannot price (a plan or pack it no
 // longer has) writes nothing, so boxes keep the last good record. A record
 // already at this revision or newer, under this catalog, is left alone.
+// The exempt account's row writes nothing and is not marked: it has no
+// record, which boxes read as no limits.
 func (s *Server) publishAccountLimits(ctx context.Context, row AccountPlanRow, now time.Time) error {
 	cat := s.cfg.PlanCatalog
 	if cat == nil {
 		return errors.New("no plan catalog")
+	}
+	if s.store.planExempt(row.AccountID) {
+		return nil
 	}
 	members, err := s.planMembers(&row, row.AccountID)
 	if err != nil {
@@ -124,11 +130,12 @@ func (s *Server) publishAccountLimits(ctx context.Context, row AccountPlanRow, n
 }
 
 // EffectiveLimits is acct's limits under the configured catalog, or nil
-// when plans are off. An account with no row is on the default plan. A
-// team plan is limited at planMembers' count.
+// when plans are off or the account is exempt (planExempt). An account
+// with no row is on the default plan. A team plan is limited at
+// planMembers' count.
 func (s *Server) EffectiveLimits(acct *Account) (*plans.Limits, error) {
 	cat := s.cfg.PlanCatalog
-	if cat == nil {
+	if cat == nil || s.store.planExempt(acct.ID) {
 		return nil, nil
 	}
 	row, err := s.store.AccountPlan(acct.ID)

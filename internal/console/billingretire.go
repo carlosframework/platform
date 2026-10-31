@@ -225,7 +225,11 @@ func (s *Server) retireForDeletion(w http.ResponseWriter, r *http.Request, addr,
 	ctx := s.billingClock(r.Context())
 	fresh := s.store.FreshStepUp(raw, addr, time.Now(), StepUpWindow)
 	now := time.Now()
-	h, release := s.holdBilling(acct.Sqid)
+	h, release, err := s.holdBilling(acct)
+	if err != nil {
+		refuse(err)
+		return nil, false
+	}
 	// A replay needs the mark its first run set, whatever its proof's age:
 	// checked under the hold before anything else, so a replay whose proof
 	// expired on the way never marks the account again or asks for another
@@ -264,15 +268,19 @@ func (s *Server) retireForDeletion(w http.ResponseWriter, r *http.Request, addr,
 	if !fresh {
 		if !suspended {
 			// Nothing is pending: the account must not stay retiring.
-			h, release = s.holdBilling(acct.Sqid)
-			s.endRetirement(acct)
-			release()
+			if _, rel, err := s.holdBilling(acct); err == nil {
+				s.endRetirement(acct)
+				rel()
+			}
 		}
 		return nil, false
 	}
 	// A proof that became fresh meanwhile: the mark this request set must
 	// still hold, as for a replay.
-	h, release = s.holdBilling(acct.Sqid)
+	if h, release, err = s.holdBilling(acct); err != nil {
+		refuse(err)
+		return nil, false
+	}
 	if err := s.retireLocked(h, ctx, acct, addr, true, time.Now()); err != nil {
 		release()
 		refuse(err)

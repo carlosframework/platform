@@ -48,7 +48,14 @@ func (o *opsFixture) heldRestore(t *testing.T, id, subID string) billingOp {
 	o.observe()
 	op := o.restoreOp(t, id, subID)
 	o.fake.ApplyAfterRenewal(op.Prepared.Key)
-	h, release := o.srv.holdBilling(o.sqidOf(t, subID))
+	acct, err := o.st.AccountBySqid(o.sqidOf(t, subID))
+	if err != nil || acct == nil {
+		t.Fatalf("account of %s: %v", subID, err)
+	}
+	h, release, err := o.srv.holdBilling(acct)
+	if err != nil {
+		t.Fatal(err)
+	}
 	out, _, err := o.srv.sendOpLocked(h, o.ctx, op, billingNow)
 	release()
 	if err != nil || out.State != opUnresolved {

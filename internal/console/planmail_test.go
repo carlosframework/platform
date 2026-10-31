@@ -42,6 +42,7 @@ func planMailFixture(t *testing.T) *consoleFixture {
 	fx := newConsoleFixture(t)
 	fx.srv.cfg.MailProvisioner = mail.NewMemProvisioner("1")
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	governOps(fx) // the fixture account is ops
 	addMailApp(t, fx, "blog")
 	addMailApp(t, fx, "shop")
 	return fx

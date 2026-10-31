@@ -103,6 +103,7 @@ func TestCLIWarningOnAppScopedDoors(t *testing.T) {
 func TestCLIWarningSaysStorageWritesDenied(t *testing.T) {
 	fx := newConsoleFixture(t)
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	governOps(fx) // the fixture account is ops
 	acct, _ := fx.st.AccountBySqid(fx.sqid)
 	st := evaluateCap(nil, capStorage, 3_000_000_000, 1_000_000_000, time.Now().Add(-time.Hour))
 	st.AccountID = acct.ID

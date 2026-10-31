@@ -3,6 +3,7 @@ package console
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/carlosframework/platform/internal/billing"
@@ -67,13 +68,51 @@ type billingRefusal struct{ Key string }
 func (r billingRefusal) Error() string { return "billing: refused: " + r.Key }
 
 // holdBilling takes the account's billing lock and returns the hold and its
-// release. It is the only place the billing lock is taken.
+// release. It is the only place the billing lock is taken, and so the one
+// place the exempt ops account (planExempt) is refused billing: for it the
+// answer is errBillingExempt, no lock and a release that does nothing, so
+// no billing work (a door, a pass, a webhook sync, an invite's seat) can
+// act on it. Every function that acts on billing state takes the hold
+// (TestBillingLockedHelpersNeverLock, TestBillingHoldMintedOnlyByHoldBilling).
 //
-//	h, release := s.holdBilling(acct.Sqid)
+//	h, release, err := s.holdBilling(acct)
+//	if err != nil { ... }
 //	defer release()
-func (s *Server) holdBilling(sqid string) (billingHold, func()) {
-	release := s.billing.locks.lock(sqid)
-	return billingHold{sqid: sqid}, release
+func (s *Server) holdBilling(acct *Account) (billingHold, func(), error) {
+	if s.store.planExempt(acct.ID) {
+		return billingHold{}, func() {}, errBillingExempt
+	}
+	release := s.billing.locks.lock(acct.Sqid)
+	return billingHold{sqid: acct.Sqid}, release, nil
+}
+
+// billingOwner is every billing door's entry (the routes under
+// /a/{sqid}/billing/, TestBillingDoorsEnterThroughBillingOwner): billing
+// off answers 404, then the owner gate, then the exempt ops account
+// (planExempt) goes back to its billing page with notice.exempt, before
+// any billing state is read or any form is looked at.
+func (s *Server) billingOwner(w http.ResponseWriter, r *http.Request) (addr, raw string, acct *Account, ok bool) {
+	if s.billing == nil {
+		http.NotFound(w, r)
+		return "", "", nil, false
+	}
+	addr, raw, acct, ok = s.owner(w, r)
+	if !ok {
+		return "", "", nil, false
+	}
+	if s.store.planExempt(acct.ID) {
+		s.setFlash(w, "err", billingCopy[errBillingExempt.Key])
+		http.Redirect(w, r, billingPagePath(acct.Sqid), http.StatusSeeOther)
+		return "", "", nil, false
+	}
+	return addr, raw, acct, true
+}
+
+// holdRefused answers a door whose billing hold was refused: back to the
+// billing page with the refusal's copy.
+func (s *Server) holdRefused(w http.ResponseWriter, r *http.Request, acct *Account, err error) {
+	s.setFlash(w, "err", changeText(acct.Sqid, err))
+	http.Redirect(w, r, billingPagePath(acct.Sqid), http.StatusSeeOther)
 }
 
 // billingClock is ctx with a provider-time recorder for one request or one

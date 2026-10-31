@@ -142,6 +142,7 @@ func TestAppSettingsRateLimitKeepsPaths(t *testing.T) {
 
 	// Under a plan the lines show what the edge applies: clamped.
 	fx.srv.cfg.PlanCatalog = rlCatalog(t)
+	governOps(fx) // the fixture account is ops
 	_, _, body = get(t, c, fx.u("/apps/shop/settings/domains"))
 	if want := "<li>/api/  8 in flight per address when busy, backstop 77 a second, bursts of 1000</li>"; !strings.Contains(body, want) {
 		t.Fatalf("page lacks the clamped line %q: %s", want, body)
@@ -173,6 +174,7 @@ func TestAppSettingsRateLimitKeepsPaths(t *testing.T) {
 func TestAppSettingsRateLimitOverCeiling(t *testing.T) {
 	fx, c, csrf := rlSettingsFixture(t, "code-settings-rl-ceiling")
 	fx.srv.cfg.PlanCatalog = rlCatalog(t)
+	governOps(fx) // the fixture account is ops
 
 	status, loc, _ := postForm(t, c, fx.u("/apps/shop/ratelimit"),
 		rlForm(csrf, "set", "busy_at", "", "client_share", "", "rate", "500", "burst", ""))

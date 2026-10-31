@@ -140,6 +140,7 @@ func TestPatchRateLimitOverPlanCeiling(t *testing.T) {
 	// Installed after the create: the catalog's running_things cap is not
 	// what this test is about.
 	fx.srv.cfg.PlanCatalog = rlCatalog(t)
+	governOps(fx) // the fixture account is ops
 
 	refused := []struct{ body, want string }{
 		{`{"rate":500}`, "The backstop rate can be at most 400 on this account's plan."},
@@ -244,6 +245,7 @@ func TestRateLimitGet(t *testing.T) {
 	}
 
 	fx.srv.cfg.PlanCatalog = rlCatalog(t)
+	governOps(fx) // the fixture account is ops
 	status, _, out = rawReq(t, http.MethodGet, gu, token, "")
 	if status != http.StatusOK {
 		t.Fatalf("GET = %d %s", status, out)

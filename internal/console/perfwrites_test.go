@@ -69,6 +69,7 @@ func newPerfWritesFx(t *testing.T) perfWritesFx {
 	if err != nil || acct == nil {
 		t.Fatalf("account %s: %v", fx.sqid, err)
 	}
+	governOps(fx) // the fixture account is ops, which plans exempt
 	applyPlan(t, fx, acct, "free", nil, &plans.Limits{RunningThings: 10000, SidecarsPerApp: 10}, now)
 	codes := []string{"ie", "uk", "us"}
 	for i := perfFlagshipInstances; i < perfWritesInstances; i++ {

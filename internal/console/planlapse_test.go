@@ -126,6 +126,8 @@ func TestApplyAccountPlanSponsoredIsNoLapse(t *testing.T) {
 }
 
 func TestLapseEligible(t *testing.T) {
+	st := &Store{planExemptID: OpsAccountID}
+	lapseEligible := st.lapseEligible
 	marked := &AccountPlanRow{Plan: "free", Source: PlanSourceOperator, LapseSince: planNow}
 	if !lapseEligible(marked) {
 		t.Fatal("a marked operator row is not eligible")

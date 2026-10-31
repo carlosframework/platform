@@ -36,7 +36,7 @@ func (s *Server) planKeepOffered(acct *Account) bool {
 		return false
 	}
 	row, err := s.store.AccountPlan(acct.ID)
-	if err != nil || !lapseEligible(row) {
+	if err != nil || !s.store.lapseEligible(row) {
 		return false
 	}
 	states, err := s.store.CapStates(acct.ID)
@@ -72,7 +72,7 @@ func (s *Server) handlePlanKeep(w http.ResponseWriter, r *http.Request) {
 	view := &planKeepView{Title: planKeepCopy["keep.title"], Save: planKeepCopy["keep.save"]}
 	p.PlanKeep = view
 	row, err := s.store.AccountPlan(acct.ID)
-	if err != nil || !lapseEligible(row) {
+	if err != nil || !s.store.lapseEligible(row) {
 		if err != nil {
 			log.Printf("console: plan keep %s: %v", acct.Sqid, err)
 		}
@@ -186,7 +186,7 @@ func (s *Server) handlePlanKeepSave(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, back, http.StatusSeeOther)
 	}
 	row, err := s.store.AccountPlan(acct.ID)
-	if err != nil || !lapseEligible(row) {
+	if err != nil || !s.store.lapseEligible(row) {
 		fail(planKeepCopy["keep.nothing"])
 		return
 	}

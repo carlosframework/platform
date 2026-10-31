@@ -107,7 +107,8 @@ func (s *Server) StartBillingSyncPass(ctx context.Context) {
 // stops the others. The round shares one provider-time recorder: an
 // observation at most observationMaxAge old serves every decision in the
 // round, and a decision reached after it expires probes again. The pass
-// never writes to the provider (Invariant 5).
+// never writes to the provider (Invariant 5). Every part of it skips the
+// exempt account (planExempt), which billing never governs.
 func (s *Server) billingSyncPass(ctx context.Context, now time.Time) {
 	if s.billing == nil || !s.billing.ready.Load() {
 		return
@@ -124,6 +125,9 @@ func (s *Server) billingSyncPass(ctx context.Context, now time.Time) {
 		}
 		for _, b := range page {
 			after = b.AccountID
+			if s.store.planExempt(b.AccountID) {
+				continue
+			}
 			if err := s.syncSubscription(ctx, b.Subscription, now); err != nil {
 				log.Printf("console: billing sync pass: account %d: %v", b.AccountID, err)
 				jobFailed(ctx, fmt.Errorf("billing sync pass: account %d: %w", b.AccountID, err))
@@ -172,6 +176,9 @@ func (s *Server) billingIntentPass(ctx context.Context, now time.Time) {
 }
 
 func (s *Server) observeIntent(ctx context.Context, ci checkoutIntent, now time.Time) {
+	if s.store.planExempt(ci.AccountID) {
+		return
+	}
 	acct, err := s.store.AccountByID(ci.AccountID)
 	if err != nil || acct == nil {
 		log.Printf("console: billing intent pass: intent %s: account %d: %v", ci.ID, ci.AccountID, err)
@@ -187,7 +194,10 @@ func (s *Server) observeIntent(ctx context.Context, ci checkoutIntent, now time.
 			return
 		}
 	}
-	h, release := s.holdBilling(acct.Sqid)
+	h, release, err := s.holdBilling(acct)
+	if err != nil {
+		return
+	}
 	defer release()
 	cur, err := s.store.CheckoutIntent(acct.ID)
 	if err != nil || cur == nil || cur.ID != ci.ID || intentTerminal(cur) {
@@ -225,12 +235,18 @@ func (s *Server) billingOpsPass(ctx context.Context, now time.Time, synced map[s
 }
 
 func (s *Server) observeOp(ctx context.Context, op billingOp, now time.Time, synced map[string]bool) {
+	if s.store.planExempt(op.AccountID) {
+		return
+	}
 	acct, err := s.store.AccountByID(op.AccountID)
 	if err != nil || acct == nil {
 		log.Printf("console: billing ops pass: operation %s: account %d: %v", op.ID, op.AccountID, err)
 		return
 	}
-	h, release := s.holdBilling(acct.Sqid)
+	h, release, err := s.holdBilling(acct)
+	if err != nil {
+		return
+	}
 	defer release()
 	if !synced[op.Subscription] {
 		if err := s.syncSubscriptionLocked(h, ctx, acct, op.Subscription, now); err != nil {
@@ -277,7 +293,7 @@ func (s *Server) billingRestorePass(ctx context.Context, now time.Time, synced m
 		}
 		for _, c := range page {
 			afterCreated, afterID = c.CreatedAt, c.OpID
-			if synced[c.Subscription] {
+			if synced[c.Subscription] || s.store.planExempt(c.AccountID) {
 				continue
 			}
 			acct, err := s.store.AccountByID(c.AccountID)
@@ -285,7 +301,10 @@ func (s *Server) billingRestorePass(ctx context.Context, now time.Time, synced m
 				log.Printf("console: billing restore pass: obligation %s: account %d: %v", c.OpID, c.AccountID, err)
 				continue
 			}
-			h, release := s.holdBilling(acct.Sqid)
+			h, release, err := s.holdBilling(acct)
+			if err != nil {
+				continue
+			}
 			err = s.syncSubscriptionLocked(h, ctx, acct, c.Subscription, now)
 			release()
 			if err != nil {
@@ -318,7 +337,9 @@ func (s *Server) billingDiscoveryPass(ctx context.Context, now time.Time) {
 		}
 		for _, b := range page {
 			after = b.AccountID
-			s.discoverCustomer(ctx, b, now)
+			if !s.store.planExempt(b.AccountID) {
+				s.discoverCustomer(ctx, b, now)
+			}
 		}
 		if len(page) < billingSyncBatch {
 			return

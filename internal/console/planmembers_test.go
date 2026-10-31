@@ -149,6 +149,7 @@ func TestMembershipRiseReconvergesAndPublishes(t *testing.T) {
 	sam := newBrowser(t)
 	signUp(t, fx, sam, "code-sam")
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	governOps(fx) // the fixture account is ops
 	acct := opsAccount(t, fx)
 	fillMembers(t, fx, acct.ID, 10)
 	applyPlan(t, fx, acct, "community", nil, nil, planNow)
@@ -299,6 +300,7 @@ func TestConcurrentInvitesRespectCap(t *testing.T) {
 	owner := newBrowser(t)
 	signUp(t, fx, owner, "code-owner")
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	governOps(fx) // the fixture account is ops
 	acct := opsAccount(t, fx)
 	fillMembers(t, fx, acct.ID, 2)
 	applyPlan(t, fx, acct, "personal", nil, nil, planNow)
@@ -348,6 +350,7 @@ func TestConcurrentAcceptsRespectCap(t *testing.T) {
 	fx := newConsoleFixture(t)
 	browsers, tokens := acceptInvitees(t, fx, "kim@keymail.dev", "lee@keymail.dev")
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	governOps(fx) // the fixture account is ops
 	acct := opsAccount(t, fx)
 	fillMembers(t, fx, acct.ID, 2)
 	applyPlan(t, fx, acct, "personal", nil, nil, planNow)
@@ -426,6 +429,7 @@ func TestMemberCapAtInvite(t *testing.T) {
 	owner := newBrowser(t)
 	signUp(t, fx, owner, "code-owner")
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	governOps(fx) // the fixture account is ops
 	acct := opsAccount(t, fx)
 	fillMembers(t, fx, acct.ID, 2)
 	if _, err := fx.st.CreateInvite(acct.ID, "waiting@keymail.dev", "paul@keymail.dev", time.Now()); err != nil {
@@ -505,6 +509,7 @@ func TestMembershipRemoveDoorUnderLock(t *testing.T) {
 	owner := newBrowser(t)
 	signUp(t, fx, owner, "code-owner")
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	governOps(fx) // the fixture account is ops
 	acct := opsAccount(t, fx)
 	fillMembers(t, fx, acct.ID, 11)
 	applyPlan(t, fx, acct, "community", nil, nil, planNow)

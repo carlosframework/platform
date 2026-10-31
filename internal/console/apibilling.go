@@ -171,7 +171,10 @@ func (s *Server) closeBillingProblem(ctx context.Context, p *billingProblem, add
 			return http.StatusInternalServerError, billingCopyFailed
 		}
 		if acct != nil {
-			h, release := s.holdBilling(acct.Sqid)
+			h, release, err := s.holdBilling(acct)
+			if err != nil {
+				return http.StatusConflict, planCopyExempt
+			}
 			defer release()
 			return s.closeBillingProblemLocked(h, ctx, p, addr, note, now)
 		}

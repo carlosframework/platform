@@ -98,7 +98,7 @@ func (s *Server) planGraceAccountLocked(ctx context.Context, acct *Account, now 
 	measures, errs := s.measureCaps(ctx, acct, l, now)
 	// Plans 4d: an eligible account's leftovers. An inventory that cannot
 	// be read keeps both leftover rows and changes nothing turned off.
-	eligible := lapseEligible(row)
+	eligible := s.store.lapseEligible(row)
 	var inv *lapseInventory
 	if eligible {
 		var invErr error
@@ -345,7 +345,7 @@ func humanGB(b int64) string {
 // the page is written (Astra plans-4a finding 3). A store error shows no
 // banner and never fails the page.
 func (s *Server) planBanner(acct *Account, role string, now time.Time) ([]string, []capState) {
-	if s.cfg.PlanCatalog == nil {
+	if s.cfg.PlanCatalog == nil || s.store.planExempt(acct.ID) {
 		return nil, nil
 	}
 	states, err := s.store.CapStates(acct.ID)
@@ -397,7 +397,7 @@ const (
 // header, and must earn no notice. A person who owns the account receiving
 // a cap that is over is notice received (spec §6); a service is not.
 func (s *Server) writePlanWarnings(w http.ResponseWriter, r *http.Request, p Principal, acct *Account) {
-	if s.cfg.PlanCatalog == nil || r.Header.Get(planWarningsAccept) != "1" {
+	if s.cfg.PlanCatalog == nil || s.store.planExempt(acct.ID) || r.Header.Get(planWarningsAccept) != "1" {
 		return
 	}
 	states, err := s.store.CapStates(acct.ID)

@@ -44,6 +44,10 @@ carlos accounts plan --account bac --set personal --reason "upgraded"
 
 The console writes each account's limits to `accounts/<sqid>/limits.json` in the deployment bucket, and the boxes read them from there. A change reaches the bucket straight away, or within a minute if the bucket was unavailable.
 
+## The ops account
+
+The deployment's built-in ops account (`bab`) is exempt from plans. It has no limits, caps or billing, and owning it doesn't count toward anyone's free account. `carlos accounts plan --account bab` says so and changes nothing. If it was under a plan before, the console removes the limits and warnings that plan left.
+
 ## Sponsored accounts
 
 A sponsored account keeps its plan but gets limits of its own where those are more generous, for example the usage it already had when plans were turned on:

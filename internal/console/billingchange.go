@@ -146,11 +146,7 @@ func (s *Server) parseChangeForm(r *http.Request) (changeAsk, bool) {
 // (Call 6), before the hold. An unconfirmed charge answers the confirm page;
 // everything else goes back to the billing page with a flash.
 func (s *Server) handleBillingChange(w http.ResponseWriter, r *http.Request) {
-	if s.billing == nil {
-		http.NotFound(w, r)
-		return
-	}
-	addr, raw, acct, ok := s.owner(w, r)
+	addr, raw, acct, ok := s.billingOwner(w, r)
 	if !ok {
 		return
 	}
@@ -170,7 +166,11 @@ func (s *Server) handleBillingChange(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := s.billingClock(r.Context())
 	now := time.Now()
-	h, release := s.holdBilling(acct.Sqid)
+	h, release, err := s.holdBilling(acct)
+	if err != nil {
+		s.holdRefused(w, r, acct, err)
+		return
+	}
 	reply, err := s.changeLocked(h, ctx, acct, ask, now)
 	release()
 	if err != nil {
@@ -576,11 +576,7 @@ func packsDone() changeReply {
 // it charges nothing (Call 6). Billing off answers 404, a member 404, no CSRF
 // 403.
 func (s *Server) handleBillingRenewal(w http.ResponseWriter, r *http.Request) {
-	if s.billing == nil {
-		http.NotFound(w, r)
-		return
-	}
-	_, raw, acct, ok := s.owner(w, r)
+	_, raw, acct, ok := s.billingOwner(w, r)
 	if !ok {
 		return
 	}
@@ -597,7 +593,11 @@ func (s *Server) handleBillingRenewal(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := s.billingClock(r.Context())
 	now := time.Now()
-	h, release := s.holdBilling(acct.Sqid)
+	h, release, err := s.holdBilling(acct)
+	if err != nil {
+		s.holdRefused(w, r, acct, err)
+		return
+	}
 	reply, err := s.renewalLocked(h, ctx, acct, v == "resume", now)
 	release()
 	if err != nil {

@@ -15,7 +15,8 @@ import (
 // The account plan door (plans-caps-packs spec §4, §8.7, §9.4): a fleet
 // operator reads or sets an account's plan, packs and sponsored limits.
 // Everyone else gets 404, the store-approval doors' convention. With no
-// catalog configured it answers 409: plans are off.
+// catalog configured it answers 409: plans are off. The exempt ops account
+// (planExempt) answers 409 too, to a read as to a change: it has no plan.
 
 type accountPlanReply struct {
 	Account           string         `json:"account"`
@@ -68,6 +69,10 @@ func (s *Server) accountPlanDoor(w http.ResponseWriter, r *http.Request) (string
 	}
 	if s.cfg.PlanCatalog == nil {
 		jsonError(w, http.StatusConflict, planCopyNoCatalog)
+		return "", nil, false
+	}
+	if s.store.planExempt(acct.ID) {
+		jsonError(w, http.StatusConflict, planCopyExempt)
 		return "", nil, false
 	}
 	return addr, acct, true

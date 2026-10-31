@@ -49,7 +49,9 @@ type billingPageInput struct {
 	Op                     *billingOp // the outstanding operation, nil for none
 	Problems               []string   // open problem reasons
 	Retiring, Ready, Owner bool
-	Now                    time.Time
+	// Exempt is the ops account, which has no plan (planExempt).
+	Exempt bool
+	Now    time.Time
 	// Caps is the plan-limits pass's rows for the account (plan_cap_state),
 	// the usage the page shows (billingusage.go).
 	Caps []capState
@@ -93,6 +95,8 @@ func decideBillingOwner(in billingPageInput) (string, []string) {
 		op = nil
 	}
 	switch {
+	case in.Exempt:
+		return "notice.exempt", nil
 	case !in.Ready:
 		return "notice.not_ready", nil
 	case in.Retiring:
@@ -301,7 +305,10 @@ type billingChangeView struct {
 
 // billingPageInputFor reads the stored facts the page decides from.
 func (s *Server) billingPageInputFor(acct *Account, role string, now time.Time) (billingPageInput, error) {
-	in := billingPageInput{Owner: role == RoleOwner, Ready: s.billing.ready.Load(), Now: now}
+	in := billingPageInput{Owner: role == RoleOwner, Ready: s.billing.ready.Load(), Exempt: s.store.planExempt(acct.ID), Now: now}
+	if in.Exempt {
+		return in, nil // nothing else decides its page
+	}
 	var err error
 	if in.Row, err = s.store.AccountPlan(acct.ID); err != nil {
 		return in, err
@@ -388,6 +395,9 @@ func (s *Server) billingViewFor(r *http.Request, in billingPageInput, st billing
 	}
 	if st.OwnersOnly {
 		v.OwnersOnly = billingCopy["notice.owners_only"]
+	}
+	if in.Exempt {
+		return v // no plan, so no facts about one
 	}
 	for _, k := range st.Offered {
 		switch k {
@@ -869,7 +879,8 @@ func (s *Server) handleUpgrade(w http.ResponseWriter, r *http.Request) {
 	}
 	var owned []Account
 	for _, a := range accts {
-		if a.Role == RoleOwner {
+		// The exempt account has nothing to buy (planExempt).
+		if a.Role == RoleOwner && !s.store.planExempt(a.ID) {
 			owned = append(owned, a)
 		}
 	}

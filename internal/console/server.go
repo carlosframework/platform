@@ -975,7 +975,10 @@ type Server struct {
 	// lapseLocks serialises, per account, everything that changes what a
 	// lapse turns off (plans 4d, Astra finding 1): a plan change, the grace
 	// pass's convergence and a keep save. Account id to *sync.Mutex.
-	lapseLocks        sync.Map
+	lapseLocks sync.Map
+	// planExemptSettled is set once settlePlanExempt has cleared what plans
+	// left on the exempt account in this process (planexempt.go).
+	planExemptSettled atomic.Bool
 	claimLossPageMu   sync.Mutex
 	claimLossPageDone chan struct{}
 
@@ -3225,7 +3228,11 @@ func (s *Server) createInviteLocked(ctx context.Context, acct *Account, addr, to
 	}
 	var auth *seatAuthorisation
 	if team != nil {
-		h, release := s.holdBilling(acct.Sqid)
+		h, release, err := s.holdBilling(acct)
+		if err != nil {
+			back("err", changeText(acct.Sqid, err))
+			return "", nil, false
+		}
 		defer release()
 		q, a, err := s.inviteSeatLocked(h, s.billingClock(ctx), acct, n, to, addr, confirmed, time.Now())
 		if err != nil {
@@ -3360,8 +3367,14 @@ func (s *Server) handleRevokeInvite(w http.ResponseWriter, r *http.Request) {
 	// With billing configured, under the billing hold too (Invariant 7): an
 	// invite whose seat operation is outstanding (sending, unresolved or
 	// pending) is not revoked until that settles.
-	if s.billing != nil {
-		_, release := s.holdBilling(acct.Sqid)
+	// The exempt ops account gets no hold and has no seat operations to
+	// wait for.
+	if s.billing != nil && !s.store.planExempt(acct.ID) {
+		_, release, herr := s.holdBilling(acct)
+		if herr != nil {
+			s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read the invitations.")
+			return
+		}
 		defer release()
 		op, err := s.store.LatestOpForInvite(tok)
 		if err != nil {

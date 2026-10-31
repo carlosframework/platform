@@ -133,10 +133,10 @@ func (s *Store) PutSeatObservation(accountID int64, driftAt time.Time, driftMemb
 
 // billingTeam is the account's team block when billing is configured and the
 // account's plan row is a team plan billing owns, else nil: only such an
-// account's membership is billed.
+// account's membership is billed. The exempt account's never is.
 func (s *Server) billingTeam(acct *Account) (*plans.Team, error) {
 	cat := s.cfg.PlanCatalog
-	if s.billing == nil || cat == nil {
+	if s.billing == nil || cat == nil || s.store.planExempt(acct.ID) {
 		return nil, nil
 	}
 	row, err := s.store.AccountPlan(acct.ID)
@@ -240,7 +240,10 @@ func (s *Server) admitMember(ctx context.Context, acct *Account, token, addr str
 		return admitJoined, nil
 	}
 	ctx = s.billingClock(ctx)
-	h, release := s.holdBilling(acct.Sqid)
+	h, release, err := s.holdBilling(acct)
+	if err != nil {
+		return admitRefused, err
+	}
 	defer release()
 	return s.admitSeatLocked(h, ctx, acct, token, now, join)
 }
@@ -594,7 +597,10 @@ func (s *Server) observeSeats(accountID int64, now time.Time) {
 	if err != nil || acct == nil {
 		return
 	}
-	h, release := s.holdBilling(acct.Sqid)
+	h, release, err := s.holdBilling(acct)
+	if err != nil {
+		return // the exempt account: billing ignores it
+	}
 	defer release()
 	members, err := s.store.MemberCount(acct.ID)
 	if err == nil {
@@ -702,11 +708,7 @@ func (s *Server) renderInviteConfirm(w http.ResponseWriter, r *http.Request, add
 // the member lock and the hold, the plan item is reduced to the members
 // billed (reconcileSeatsLocked); the flash is the reduction's outcome.
 func (s *Server) handleBillingSeats(w http.ResponseWriter, r *http.Request) {
-	if s.billing == nil {
-		http.NotFound(w, r)
-		return
-	}
-	_, raw, acct, ok := s.owner(w, r)
+	_, raw, acct, ok := s.billingOwner(w, r)
 	if !ok {
 		return
 	}
@@ -723,7 +725,12 @@ func (s *Server) handleBillingSeats(w http.ResponseWriter, r *http.Request) {
 	ctx := s.billingClock(r.Context())
 	now := time.Now()
 	unlock := s.lockMembers(acct.Sqid)
-	h, release := s.holdBilling(acct.Sqid)
+	h, release, err := s.holdBilling(acct)
+	if err != nil {
+		unlock()
+		s.holdRefused(w, r, acct, err)
+		return
+	}
 	members, err := s.store.MemberCount(acct.ID)
 	var out opOutcome
 	if err == nil {

@@ -21,6 +21,7 @@ func deniedStoreFixture(t *testing.T, code string) (*consoleFixture, *objstore.M
 	fx, fake, token, _ := storeArmed(t, code)
 	grantStore(t, fx, token)
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	governOps(fx) // the fixture account is ops
 	acct, _ := fx.st.AccountBySqid(fx.sqid)
 	return fx, fake, acct
 }

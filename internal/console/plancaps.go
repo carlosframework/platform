@@ -161,6 +161,7 @@ func (s *Server) checkSidecars(ctx context.Context, acct *Account, app string) e
 
 // checkNewFreeAccount refuses a person a further account on a free plan once
 // they own the catalog's allowance of them (spec §8.1; creation only).
+// Owning the exempt account (planExempt) is not owning a free one.
 func (s *Server) checkNewFreeAccount(addr string) error {
 	cat := s.cfg.PlanCatalog
 	if cat == nil || cat.FreeAccountsPerPerson <= 0 {
@@ -175,7 +176,7 @@ func (s *Server) checkNewFreeAccount(addr string) error {
 	}
 	free := 0
 	for _, a := range accts {
-		if a.Role != RoleOwner {
+		if a.Role != RoleOwner || s.store.planExempt(a.ID) {
 			continue
 		}
 		plan := cat.DefaultPlan

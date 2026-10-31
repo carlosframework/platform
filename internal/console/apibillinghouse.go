@@ -14,8 +14,8 @@ import (
 
 // handleAPIBillingHouse is POST /api/cli/billing/house, body
 // {"account":"<sqid>","on":true,"note":"..."}. It goes through billingDoor
-// (signed in, operator, billing configured). An empty note is 400 and an
-// unknown account 404. It writes an audit line. Clearing an account that is
+// (signed in, operator, billing configured). An empty note is 400, an
+// unknown account 404, and the exempt ops account 409 (planExempt). It writes an audit line. Clearing an account that is
 // not marked is not an error.
 func (s *Server) handleAPIBillingHouse(w http.ResponseWriter, r *http.Request) {
 	addr, ok := s.billingDoor(w, r)
@@ -43,6 +43,10 @@ func (s *Server) handleAPIBillingHouse(w http.ResponseWriter, r *http.Request) {
 	}
 	if acct == nil {
 		http.NotFound(w, r)
+		return
+	}
+	if s.store.planExempt(acct.ID) {
+		jsonError(w, http.StatusConflict, planCopyExempt)
 		return
 	}
 	if err := s.store.SetBillingHouse(acct.ID, req.On, addr, note, time.Now()); err != nil {

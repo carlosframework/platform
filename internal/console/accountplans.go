@@ -240,13 +240,14 @@ func billingSetPlan(tx *sql.Tx, accountID int64, plan string, packs map[string]i
 }
 
 // EnsureDefaultPlans gives every live account without a plan row the
-// default plan, and reports how many rows it inserted.
+// default plan, and reports how many rows it inserted. The exempt account
+// (planExempt) gets none.
 func (s *Store) EnsureDefaultPlans(defaultPlan string, now time.Time) (int, error) {
 	res, err := s.db.Exec(`INSERT INTO account_plans
  (account_id, plan, packs, source, revision, updated_by, updated_at)
  SELECT id, ?, '{}', ?, 1, ?, ? FROM accounts
- WHERE deleted_at = 0 AND id NOT IN (SELECT account_id FROM account_plans)`,
-		defaultPlan, PlanSourceDefault, planDefaultActor, now.Unix())
+ WHERE deleted_at = 0 AND id != ? AND id NOT IN (SELECT account_id FROM account_plans)`,
+		defaultPlan, PlanSourceDefault, planDefaultActor, now.Unix(), s.planExemptID)
 	if err != nil {
 		return 0, err
 	}

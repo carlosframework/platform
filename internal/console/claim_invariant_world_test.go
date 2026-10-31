@@ -608,6 +608,9 @@ func newClaimCaseWith(t *testing.T, opts ...func(*Config)) *claimCase {
 		secretsPriv: secretsPriv, vars: map[string]string{}, appIDs: map[claimAppRef]string{},
 		hits: hits,
 	}
+	// The world's account is ops, which plans exempt; its plan and billing
+	// probes need it governed.
+	governOps(cx.consoleFixture)
 	cx.enroll(t, release.OpsAccount, "kass")
 	cx.enroll(t, release.OpsAccount, "titogo")
 	cx.browser = newBrowser(t)

@@ -732,11 +732,7 @@ func (s *Server) confirmBillingLocked(h billingHold, ctx context.Context, acct *
 // the account's outstanding work finished under the hold, then a redirect
 // to the billing page with what happened.
 func (s *Server) handleBillingConfirm(w http.ResponseWriter, r *http.Request) {
-	if s.billing == nil {
-		http.NotFound(w, r)
-		return
-	}
-	_, raw, acct, ok := s.owner(w, r)
+	_, raw, acct, ok := s.billingOwner(w, r)
 	if !ok {
 		return
 	}
@@ -752,7 +748,11 @@ func (s *Server) handleBillingConfirm(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := s.billingClock(r.Context())
 	now := time.Now()
-	h, release := s.holdBilling(acct.Sqid)
+	h, release, err := s.holdBilling(acct)
+	if err != nil {
+		s.holdRefused(w, r, acct, err)
+		return
+	}
 	kind, key, err := s.confirmBillingLocked(h, ctx, acct, now)
 	release()
 	if err != nil {

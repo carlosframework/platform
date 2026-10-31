@@ -31,11 +31,7 @@ func newPortalNonce() string {
 // proof is required (the step-up redirect when stale) and the owner is sent
 // to the provider's page, which returns to the billing page.
 func (s *Server) handleBillingPortal(w http.ResponseWriter, r *http.Request) {
-	if s.billing == nil {
-		http.NotFound(w, r)
-		return
-	}
-	addr, raw, acct, ok := s.owner(w, r)
+	addr, raw, acct, ok := s.billingOwner(w, r)
 	if !ok {
 		return
 	}

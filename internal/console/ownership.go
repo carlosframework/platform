@@ -82,7 +82,10 @@ func (s *Server) removalSeats(ctx context.Context, acct *Account, now time.Time)
 		return
 	}
 	ctx = s.billingClock(ctx)
-	h, release := s.holdBilling(acct.Sqid)
+	h, release, err := s.holdBilling(acct)
+	if err != nil {
+		return
+	}
 	defer release()
 	members, err := s.store.MemberCount(acct.ID)
 	if err == nil {

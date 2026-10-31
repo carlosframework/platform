@@ -25,6 +25,7 @@ import (
 func atRunningCap(t *testing.T, fx *consoleFixture, capN int) *Account {
 	t.Helper()
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	governOps(fx) // the fixture account is ops
 	acct, err := fx.st.AccountBySqid(fx.sqid)
 	if err != nil || acct == nil {
 		t.Fatalf("ops account: %v", err)
@@ -205,6 +206,7 @@ func TestSidecarCreateRefusedAtTheSidecarCap(t *testing.T) {
 	fx, token := instanceFixture(t, "code-cap-sidecar")
 	enableSidecars(t, fx, "titogo", titoSidecarManifest())
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	governOps(fx) // the fixture account is ops
 	acct, _ := fx.st.AccountBySqid("bab")
 	capsSidecar(t, fx, acct, "titogo", "first")
 	status, _, out := rawReq(t, http.MethodPost, sidecarsURL(fx, "bab", "titogo"), token, `{"name":"bot","region":"ie"}`)
@@ -242,9 +244,15 @@ func accountCount(t *testing.T, fx *consoleFixture) int {
 func TestNewAccountRefusedForASecondFreeAccount(t *testing.T) {
 	fx := newConsoleFixture(t)
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
-	before := accountCount(t, fx)
 	token := cliToken(t, fx, "paul@keymail.dev", "code-cap-acct")
-	status, out := postJSON(t, fx.ts.URL+"/auth/cli/accounts", map[string]string{"name": "second"}, token)
+	// Paul owns ops, which is exempt from plans (2026-10-28): his first
+	// free account is allowed beside it.
+	status, out := postJSON(t, fx.ts.URL+"/auth/cli/accounts", map[string]string{"name": "first"}, token)
+	if status != http.StatusOK {
+		t.Fatalf("CLI first free account beside ops = %d %v, want 200", status, out)
+	}
+	before := accountCount(t, fx)
+	status, out = postJSON(t, fx.ts.URL+"/auth/cli/accounts", map[string]string{"name": "second"}, token)
 	if status != http.StatusConflict || out["code"] != "cap" {
 		t.Fatalf("CLI second free account = %d %v, want 409 cap", status, out)
 	}
@@ -271,6 +279,7 @@ func TestFirstAccountIsNeverRefused(t *testing.T) {
 func TestNewAccountAllowedWhenTheOtherIsPaid(t *testing.T) {
 	fx := newConsoleFixture(t)
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	governOps(fx) // the fixture account is ops
 	ops, _ := fx.st.AccountBySqid(fx.sqid)
 	if _, err := fx.st.SetAccountPlan(ops.ID, "personal", nil, 0, PlanSourceOperator, nil, "r", "ops@example.com", planNow); err != nil {
 		t.Fatal(err)
@@ -294,6 +303,7 @@ func TestNewAccountWithoutACatalogUnchanged(t *testing.T) {
 func TestFleetCreateRefusedOnAPlanWithoutFleets(t *testing.T) {
 	fx, token := fleetFixture(t, "code-cap-fleet")
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	governOps(fx) // the fixture account is ops
 	status, out := postJSON(t, fleetsURL(fx, fx.sqid)+"/new", map[string]string{"name": "acme", "bucket": "bkt-1"}, token)
 	if status != http.StatusConflict || out["code"] != "cap" {
 		t.Fatalf("fleet create on free = %d %v, want 409 cap", status, out)
@@ -305,6 +315,7 @@ func TestCustomDomainRefusedOnAFreePlan(t *testing.T) {
 	shipVersion(t, fx, "titogo", "v1")
 	seedChannel(t, fx, "titogo", "canary/live", "v1")
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	governOps(fx) // the fixture account is ops
 	for name, body := range map[string]string{
 		"alias":       `{"host":"tickets.example.com","route":"go.tito.io"}`,
 		"first route": `{"host":"fresh.example.com","kind":"static"}`,
@@ -401,6 +412,7 @@ func daemonFixture(t *testing.T, code string) (*consoleFixture, string) {
 func TestShipRefusesDaemonUnderAPlan(t *testing.T) {
 	fx, token := daemonFixture(t, "code-cap-daemon")
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	governOps(fx) // the fixture account is ops
 	status, out := shipDaemon(t, fx, token, "dmn00001")
 	if status != http.StatusConflict || out["code"] != "cap" {
 		t.Fatalf("daemon ship under a plan = %d %v, want 409 cap", status, out)
@@ -416,6 +428,7 @@ func TestShipRefusesDaemonEvenOnReship(t *testing.T) {
 		t.Fatalf("setup ship with no catalog = %d %v", status, out)
 	}
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	governOps(fx) // the fixture account is ops
 	if status, out := shipDaemon(t, fx, token, "dmn00002"); status != http.StatusConflict || out["code"] != "cap" {
 		t.Fatalf("identical daemon re-ship under a plan = %d %v, want 409 cap", status, out)
 	}
@@ -451,6 +464,7 @@ func TestSidecarEnableRefusesHibernateFalseUnderAPlan(t *testing.T) {
 	fx, token := instanceFixture(t, "code-cap-alwayson")
 	enableSidecars(t, fx, "titogo", titoSidecarManifest())
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	governOps(fx) // the fixture account is ops
 	status, _, out := rawReq(t, http.MethodPut, sidecarEnableURL(fx, "bab", "titogo"), token, `{"hibernate":false}`)
 	if status != http.StatusConflict || !strings.Contains(out, `"code":"cap"`) {
 		t.Fatalf("hibernate:false under a plan = %d %s, want 409 cap", status, out)
@@ -492,6 +506,7 @@ func setSchedule(t *testing.T, fx *consoleFixture, token, body string) int {
 func TestScheduleRefusedBelowThePlanMinimum(t *testing.T) {
 	fx, token := scheduleFixture(t, "code-cap-schedule")
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	governOps(fx) // the fixture account is ops
 	for _, body := range []string{
 		`{"name":"often","every":"5m","path":"/jobs/x"}`,
 		`{"name":"often","cron":"*/1 * * * *","path":"/jobs/x"}`,
@@ -570,6 +585,7 @@ func placeOnNamedFleet(t *testing.T, fx *consoleFixture, app, name string) {
 func TestOwnBoxesNeedsAFleetTheAccountOwns(t *testing.T) {
 	fx := newConsoleFixture(t)
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	governOps(fx) // the fixture account is ops
 	acct, _ := fx.st.AccountBySqid(fx.sqid)
 	addFleet(t, fx, "mine", fx.sqid)
 	addFleet(t, fx, "theirs", "zzz")
@@ -634,6 +650,7 @@ func TestSidecarCreateRefusedUnderAnAlwaysOnManifest(t *testing.T) {
 	m.Hibernate = &off
 	enableSidecars(t, fx, "titogo", m)
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	governOps(fx) // the fixture account is ops
 	status, _, out := rawReq(t, http.MethodPost, sidecarsURL(fx, "bab", "titogo"), token, `{"name":"bot","region":"ie"}`)
 	if status != http.StatusConflict || !strings.Contains(out, `"code":"cap"`) {
 		t.Fatalf("new worker under an always-on manifest on shared boxes = %d %s, want 409 cap", status, out)
@@ -649,6 +666,7 @@ func TestAlwaysOnRefusedWhileSidecarsRemainOnSharedBoxes(t *testing.T) {
 		t.Fatalf("setup sidecar on shared boxes = %d %s", status, out)
 	}
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	governOps(fx) // the fixture account is ops
 	placeOnFleet(t, fx, "titogo")
 	status, _, out := rawReq(t, http.MethodPut, sidecarEnableURL(fx, "bab", "titogo"), token, `{"hibernate":false}`)
 	if status != http.StatusConflict || !strings.Contains(out, `"code":"cap"`) {
@@ -664,6 +682,7 @@ func TestPromoteRefusesADaemonReleaseUnderAPlan(t *testing.T) {
 		t.Fatalf("setup daemon ship with no catalog = %d %v", status, out)
 	}
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	governOps(fx) // the fixture account is ops
 	status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/relayapp/promote",
 		map[string]string{"version": "dmn00020", "channel": "canary/x"}, token)
 	if status != http.StatusConflict || out["code"] != "cap" {
@@ -696,6 +715,7 @@ func TestBrowserPromoteAndCanaryRefuseADaemonReleaseUnderAPlan(t *testing.T) {
 	fx := newConsoleFixture(t)
 	shipDaemonVersion(t, fx, "kass", "dmn1")
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	governOps(fx) // the fixture account is ops
 	c := signInPaul(t, fx)
 	csrf := sessionToken(t, fx, c)
 
@@ -735,6 +755,7 @@ func TestPendingPromoteOfADaemonReleaseRefusedUnderAPlan(t *testing.T) {
 		t.Fatalf("pending = %v, %v, want exactly one", pending, err)
 	}
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	governOps(fx) // the fixture account is ops
 
 	kim := newBrowser(t)
 	fx.setUser("kim@keymail.dev")
@@ -755,6 +776,7 @@ func TestAlwaysOnRefusedPastAnUnreadableSidecarRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	governOps(fx) // the fixture account is ops
 	placeOnFleet(t, fx, "titogo")
 	status, _, out := rawReq(t, http.MethodPut, sidecarEnableURL(fx, "bab", "titogo"), token, `{"hibernate":false}`)
 	if status == http.StatusOK || status == http.StatusNoContent {
@@ -783,6 +805,7 @@ func TestRollbackToADaemonReleaseRefusedUnderAPlan(t *testing.T) {
 	fx := newConsoleFixture(t)
 	daemonInHistory(t, fx, "kass")
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	governOps(fx) // the fixture account is ops
 	token := cliToken(t, fx, "paul@keymail.dev", "code-cap-daemon-rollback")
 
 	status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/kass/rollback", map[string]string{"channel": "canary/x"}, token)
@@ -814,6 +837,7 @@ func TestRollbackDaemonGuardReadsThePointerAtWriteTime(t *testing.T) {
 		t.Fatalf("guard with plans off = %v, %v, want none", guard != nil, err)
 	}
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	governOps(fx) // the fixture account is ops
 	guard, err := fx.srv.rollbackDaemonGuard(ctx, acct, "kass", "canary/x")
 	if err != nil || guard == nil {
 		t.Fatalf("guard under a plan = %v, %v, want one", guard != nil, err)
@@ -847,6 +871,7 @@ func TestPendingRollbackToADaemonReleaseRefusedUnderAPlan(t *testing.T) {
 		t.Fatalf("pending = %v, %v, want exactly one", pending, err)
 	}
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	governOps(fx) // the fixture account is ops
 	kim := newBrowser(t)
 	fx.setUser("kim@keymail.dev")
 	signUp(t, fx, kim, "code-kim-daemon-rollback")
@@ -888,6 +913,7 @@ func TestRollbackGuardReadFailureIsAPlanCheckFailure(t *testing.T) {
 	seedChannel(t, fx, "kass", "canary/x", "old1")
 	seedChannel(t, fx, "kass", "canary/x", "new2")
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
+	governOps(fx) // the fixture account is ops
 	if err := fx.rel.Delete(context.Background(), release.ManifestKey(release.OpsAccount, "kass", "old1")); err != nil {
 		t.Fatal(err)
 	}

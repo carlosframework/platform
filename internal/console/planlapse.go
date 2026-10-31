@@ -12,9 +12,9 @@ import (
 
 // lapseEligible reports whether an account is on the lapse path (plans 4d):
 // its limits fell from a paid assignment and it is not sponsored. Sponsored
-// accounts never are (spec §9.2).
-func lapseEligible(row *AccountPlanRow) bool {
-	return row != nil && !row.LapseSince.IsZero() && !planRowSponsored(row)
+// accounts never are (spec §9.2), and nor is the exempt account.
+func (s *Store) lapseEligible(row *AccountPlanRow) bool {
+	return row != nil && !s.planExempt(row.AccountID) && !row.LapseSince.IsZero() && !planRowSponsored(row)
 }
 
 func planRowSponsored(row *AccountPlanRow) bool {
@@ -176,6 +176,9 @@ func (s *Server) applyBillingPlan(ctx context.Context, acct *Account, next *bill
 // once and the limits record is published best-effort.
 func (s *Server) transitionAccountPlan(ctx context.Context, acct *Account, now time.Time,
 	write func(old *AccountPlanRow) (bool, error)) error {
+	if s.store.planExempt(acct.ID) {
+		return errPlanExempt // no plan change, operator's or billing's, reaches it
+	}
 	defer s.lapseLock(acct.ID)()
 	old, err := s.store.AccountPlan(acct.ID)
 	if err != nil {
@@ -384,7 +387,7 @@ func lapseCapOf(kind string) capID {
 func (s *Server) lapseStages(acct *Account) func(capState) string {
 	none := func(capState) string { return "" }
 	row, err := s.store.AccountPlan(acct.ID)
-	if err != nil || !lapseEligible(row) {
+	if err != nil || !s.store.lapseEligible(row) {
 		return none
 	}
 	items, err := s.store.LapseItems(acct.ID)
