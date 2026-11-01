@@ -130,6 +130,8 @@ func main() {
 		runExplain(args)
 	case "analytics":
 		runAnalytics(args)
+	case "protection":
+		runProtection(args)
 	case "channels":
 		// Two sub-verbs, resign and digests (#253); bare `carlos channels`
 		// still lists, the `carlos releases retention` precedent.
@@ -306,6 +308,7 @@ Your apps — ship and run software on a CARLOS deployment
                    grouped by cause, plus failed wakes and exits
   analytics       an app's page views and visitors from a terminal, counted at
                    the edge as it serves your app
+  protection      show or set whether protection only records on this app
   geo             what the platform's GeoIP database says about an address
   explain         what a reference code from a page the edge answered says
   ledger          open ledgers: append | head | list | publish | blob | verify

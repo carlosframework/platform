@@ -1544,6 +1544,16 @@ narrows to one instance.
 
 `carlos explain <code> --app <a>` reads a reference code from a page the platform's edge protection answered. It says which rule fired and when, and shows the request while a record of it is kept, for 7 days.
 
+### carlos protection
+
+```sh
+carlos protection [--account a] [--app x] [--record-only on|off]
+```
+
+Show or set whether protection only records on this app. When this is on,
+protection records what it would have blocked on this app and blocks nothing.
+Use it if protection is stopping something real while you fix it.
+
 ### carlos errors
 
 One row per distinct error, newest first, with how many times it happened

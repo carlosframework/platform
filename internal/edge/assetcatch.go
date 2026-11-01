@@ -12,6 +12,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -375,6 +376,10 @@ func (e *Edge) serveAssetFillForHop(w http.ResponseWriter, r *http.Request, host
 		return true
 	}
 	markUnbilled(r)
+	// Acknowledged from here on, so the far edge counts it (noteBurst).
+	if o := outcomeFrom(r); o != nil {
+		o.assetFill = true
+	}
 	ack := func(h http.Header, expires int64) {
 		h.Del(assetAckHeader)
 		h.Del(assetExpiresHeader)
@@ -569,12 +574,13 @@ func (e *Edge) leadAssetFill(w http.ResponseWriter, r *http.Request, release fun
 }
 
 // fillFromApp fills k from the app (§5.2, §5.3). It sends the allow-listed
-// request (Host, User-Agent, Accept, Accept-Encoding: identity; GET even for
-// a HEAD; no cookie, no credentials, no visitor geo) through the activator
-// for a hibernating route or up.proxy otherwise, and judges the response with
-// assetAdmit when its headers arrive (declared by the build that answered:
-// the generation's X-Carlos-Version on a generation-managed route, the
-// route's Version otherwise, asked of the policy with the request hostname).
+// request (Host, User-Agent, Accept, Sec-Fetch-Mode, Accept-Encoding:
+// identity; GET even for a HEAD; no cookie, no credentials, no visitor geo)
+// through the activator for a hibernating route or up.proxy otherwise, and
+// judges the response with assetAdmit when its headers arrive (declared by
+// the build that answered: the generation's X-Carlos-Version on a
+// generation-managed route, the route's Version otherwise, asked of the
+// policy with the request hostname).
 // The rest is runAssetFill.
 func (e *Edge) fillFromApp(ctx context.Context, w http.ResponseWriter, r *http.Request, up upstream, k assetcache.Key, onHeader func(v assetVerdict, h http.Header)) (*assetcache.Entry, error) {
 	st := e.assets.Load()
@@ -661,7 +667,11 @@ func assetFillRequest(ctx context.Context, r *http.Request) *http.Request {
 		RequestURI: u.RequestURI(),
 		TLS:        r.TLS,
 	}
-	for _, name := range []string{"User-Agent", "Accept"} {
+	// Sec-Fetch-Mode is the browser signal the probe-burst limit reads
+	// (noteBurst): carried so a home that serves this fill as an ordinary
+	// hop, because the assertion no longer verifies there, judges it as the
+	// far edge would. It names how the browser fetches, not who asks.
+	for _, name := range []string{"User-Agent", "Accept", "Sec-Fetch-Mode"} {
 		if vs := r.Header.Values(name); len(vs) > 0 {
 			req.Header[name] = append([]string(nil), vs...)
 		}
@@ -1020,6 +1030,48 @@ func (e *Edge) farAssetCatch(r *http.Request, host string) (a HostAssets, eip, b
 	return a, eip, box, key, true
 }
 
+// AssetOwners is the (account, app) of every host this edge's far asset
+// catch can serve: the published asset blocks in the home map, one route per
+// app (its first host), carrying Host, Account, App and Kind "instance" as
+// the catch's synthetic route does. The home map holds only other boxes'
+// hosts, so these are apps this edge serves without a local route. The
+// host's telemetry pass resolves their settings beside its routes', so an
+// edge serving only an app's declared assets knows its record-only switch.
+// Nil while the cache is not armed, when the catch serves nothing.
+//
+// Freshness is not checked: a block that is stale now may be fresh again
+// after the next publish, and the switch should already be there when it is.
+func (e *Edge) AssetOwners() []registry.Route {
+	if st := e.assets.Load(); st == nil || st.store == nil {
+		return nil
+	}
+	m := e.homes.Load()
+	if m == nil || m.self == "" {
+		return nil
+	}
+	snap := m.snapshot()
+	hosts := make([]string, 0, len(snap.hosts))
+	for h := range snap.hosts {
+		hosts = append(hosts, h)
+	}
+	slices.Sort(hosts)
+	var out []registry.Route
+	seen := map[string]bool{}
+	for _, host := range hosts {
+		h := snap.hosts[host]
+		if !h.dial || h.account == "" || h.app == "" || h.assets == nil || h.assets.Gen == "" || len(h.assets.Paths) == 0 {
+			continue
+		}
+		key := h.account + "/" + h.app
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, registry.Route{Host: host, Account: h.account, App: h.app, Kind: "instance"})
+	}
+	return out
+}
+
 // serveAssetFar is the far catch (§5.1, §5.3): called on both forwarding
 // paths, the exact-remote precedence branch and the lookup-miss branch, just
 // before the backhaul each would make. It reports whether it answered; false
@@ -1070,6 +1122,11 @@ func (e *Edge) serveAssetFar(w http.ResponseWriter, r *http.Request, host string
 	// to judge and record. Set from the transport (httptrace), which may run
 	// on another goroutine.
 	var reached atomic.Bool
+	// hopped is set once an ordinary hop for this request (a forward, not a
+	// fill) has written its headers to the home. That hop carries the
+	// visitor's own headers, so the home counts the request toward the
+	// probe-burst limit, and this edge does not.
+	var hopped atomic.Bool
 	defer func() {
 		if billed || (acked && !reforwarded) {
 			if m := e.usageMeter.Load(); m != nil {
@@ -1091,6 +1148,18 @@ func (e *Edge) serveAssetFar(w http.ResponseWriter, r *http.Request, host string
 			}
 			e.observeGuardCount(rt, out)
 		}
+		// The probe-burst count has its own owner rule, which follows the
+		// acknowledgement as metering does. This edge counts every request
+		// it guarded that reached the home only as an acknowledged fill, or
+		// not at all: the home skips exactly the fills it acknowledges, and
+		// a fill rebuilt the headers it would judge. A fill the home did not
+		// acknowledge (an assertion that no longer verifies there, say after
+		// a generation change) went on as an ordinary hop the home counted,
+		// and so did any ordinary hop. Each visitor response counts once.
+		// Counting never refuses here.
+		if out != nil && out.guard != nil && !hopped.Load() && (!reached.Load() || acked) {
+			e.noteBurst(rt, r, cw.status, out)
+		}
 	}()
 	// The hard and probe checks, as ServeHTTP runs them for a request this
 	// box is the first to see, before anything is answered from the store or
@@ -1099,7 +1168,9 @@ func (e *Edge) serveAssetFar(w http.ResponseWriter, r *http.Request, host string
 	// block is billed and recorded like any answer.
 	if e.guard != guardOff && !fromTunnel(r.Context()) {
 		r, out = withOutcome(r)
-		out.guard = e.newGuardState()
+		// The owner's record-only switch reaches this edge through
+		// AssetOwners, since it has no route for the app.
+		out.guard = e.newGuardState(rt)
 		if hit, matched := edgeguard.Check(r.URL.Path, r.URL.RawQuery); matched && guardDecide(cw, r, hit) {
 			billed = true
 			return true
@@ -1113,7 +1184,15 @@ func (e *Edge) serveAssetFar(w http.ResponseWriter, r *http.Request, host string
 	// From here on a forward writes through cw, so a refusal it writes
 	// itself is recorded with its status; it bills nothing (billed is not
 	// set on a forward).
-	forward = func() { e.farForward(cw, r, host, eip, box) }
+	forward = func() {
+		fr := r
+		if out != nil && out.guard != nil {
+			fr = r.WithContext(httptrace.WithClientTrace(r.Context(), &httptrace.ClientTrace{
+				WroteHeaders: func() { hopped.Store(true) },
+			}))
+		}
+		e.farForward(cw, fr, host, eip, box)
+	}
 	var judged, admitted bool
 	throttle := func() bool {
 		if !judged {

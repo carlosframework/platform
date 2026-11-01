@@ -176,7 +176,8 @@ func (n *countedNudge) Egress(ctx context.Context, host string) error {
 //   - the snapshot, written by WriteBox, is main's byte for byte (no
 //     "egress" key), with main's store requests;
 //   - the edges file is main's byte for byte but for the documented
-//     "addrs" field (Task 8), at its place, with main's store requests:
+//     "addrs" field (Task 8) and "burst_notices" (probe-burst notices),
+//     each at its place, with main's store requests:
 //     a write on the first pass and none on an unchanged second.
 //
 // Its socket needs a short TMPDIR (/tmp/g).
@@ -383,8 +384,10 @@ func TestEgressNoPolicyBoxPublishesAsMain(t *testing.T) {
 			}
 			mainBody := fmt.Sprintf(mainNoPolicyEdges, probeGen.Generation)
 			const addrsField = `"addrs":["10.0.1.5","fe80::1"],`
-			if wantBody := strings.Replace(mainBody, `"generation":`, addrsField+`"generation":`, 1); string(body) != wantBody {
-				t.Fatalf("the edges file is not main's plus addrs:\n%s\nwant:\n%s", body, wantBody)
+			wantBody := strings.Replace(mainBody, `"generation":`, addrsField+`"generation":`, 1)
+			wantBody = strings.Replace(wantBody, `"moves_protocol":`, `"burst_notices":true,"moves_protocol":`, 1)
+			if string(body) != wantBody {
+				t.Fatalf("the edges file is not main's plus addrs and burst_notices:\n%s\nwant:\n%s", body, wantBody)
 			}
 		})
 	}

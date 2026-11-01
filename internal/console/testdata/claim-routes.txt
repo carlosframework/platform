@@ -110,6 +110,7 @@ route GET /api/cli/apps/{account}/{app}/store/scan
 route GET /api/cli/apps/{account}/{app}/store/scan/object
 route GET /api/cli/apps/{account}/{app}/tags
 route GET /api/cli/apps/{account}/{app}/tags/{version}
+route GET /api/cli/apps/{account}/{app}/telemetry
 route GET /api/cli/apps/{account}/{app}/version-target
 route GET /api/cli/billing/problems
 route GET /api/cli/fleets/{account}
@@ -181,6 +182,7 @@ route POST /a/{sqid}/apps/{app}/pipeline
 route POST /a/{sqid}/apps/{app}/place
 route POST /a/{sqid}/apps/{app}/production
 route POST /a/{sqid}/apps/{app}/promote
+route POST /a/{sqid}/apps/{app}/protection/setting
 route POST /a/{sqid}/apps/{app}/ratelimit
 route POST /a/{sqid}/apps/{app}/region
 route POST /a/{sqid}/apps/{app}/rename

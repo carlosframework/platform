@@ -578,6 +578,16 @@ func (s *staticSite) serveTree(tree servedTree, w http.ResponseWriter, r *http.R
 			// below, once its target is known.
 			if guard && !found && !tree.redirects.names(requestHost(r.Host), p) {
 				probe, _ = edgeguard.CheckTier(r.URL.Path, r.URL.RawQuery, reqrec.TierProbe)
+				// The probe-burst cool-down refuses a catalogue path, hard
+				// tier or probe, only where the site is not known to have
+				// it, which is this point; ServeHTTP leaves it here for
+				// both. The hard tier's own verdict on the request path was
+				// decided there and stands, for a file that is here too.
+				// The rewrite branch below still checks what a rewrite
+				// would send after a burst verdict that does not block.
+				if staticBurstHit(r, probe) && staticBurstDecide(w, r) {
+					return
+				}
 			}
 			act, ok := tree.redirects.resolve(requestHost(r.Host), p, r.URL.Path, r.URL.RawQuery, found)
 			if ok && act.location == "" {
@@ -654,13 +664,34 @@ func (s *staticSite) serveTree(tree servedTree, w http.ResponseWriter, r *http.R
 	}
 }
 
-// staticGuardPending reports whether the guard runs for r and has not yet
-// decided it. Otherwise serveTree checks nothing, the matcher and the
-// _redirects lookup included, so a request is decided once however many
-// places could check it.
+// staticGuardPending reports whether the guard runs for r and a check here
+// could still change its verdict: there is none yet, or the one there does
+// not block, which a block found here replaces (decideVerdict). A burst
+// watch on the request path must not spare a rewrite onto a hard-tier file.
+// Otherwise serveTree checks nothing, the matcher and the _redirects lookup
+// included.
 func staticGuardPending(r *http.Request) bool {
 	out := outcomeFrom(r)
-	return out != nil && out.guard != nil && out.guard.verdict == nil
+	return out != nil && out.guard != nil && (out.guard.verdict == nil || !out.guard.verdict.block)
+}
+
+// staticBurstHit reports whether r's path is in the catalogue: probe is the
+// probe tier's hit, and the hard tier is asked only when that missed.
+func staticBurstHit(r *http.Request, probe edgeguard.Hit) bool {
+	if probe.Rule != nil {
+		return true
+	}
+	_, hard := edgeguard.CheckTier(r.URL.Path, r.URL.RawQuery, reqrec.TierHard)
+	return hard
+}
+
+// staticBurstDecide offers the burst rule for a catalogue path the site does
+// not have, when r's client is cooling. A static route this box serves is
+// never a fleet's.
+func staticBurstDecide(w http.ResponseWriter, r *http.Request) bool {
+	st := outcomeFrom(r).guard
+	until, from, ok := st.cooling(r)
+	return ok && burstDecide(w, r, until, from, false)
 }
 
 // serveFile sends the tree file at fp, whose tree path is p (for logs). A 200

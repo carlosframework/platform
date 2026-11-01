@@ -325,6 +325,13 @@ type edgesFile struct {
 	// (edgesFileEligibility), never a second reading of the environment.
 	ServesSharedPool bool `json:"serves_shared_pool"`
 	AcceptsInbound   bool `json:"accepts_inbound"`
+	// BurstNotices says this box's edge answers probe-burst notices itself
+	// (internal/edge burst_notice.go), so the other edges may send them
+	// here. Set by every pass of this build (edgesFileWriteClaims), never
+	// from config: the edge that answers them is in the same binary.
+	// Absent is an older build, which would hand the notice path to a
+	// tenant's app, so senders skip it.
+	BurstNotices bool `json:"burst_notices,omitempty"`
 
 	// SecretsKeyFP is the fingerprint of this box's CARLOS_SECRETS_KEY's
 	// public half (appconfig.KeyFingerprint), NEVER the key. Additive and
@@ -938,6 +945,7 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 
 	f := ident
 	f.V, f.EIP, f.Hosts, f.Generation = 1, eip, hosts, ""
+	f.BurstNotices = true
 	f.PrivateIP, f.PrivateCIDR = private.Private, private.PrivateCIDR
 	// Before the gate copy, so an address change is a reason to write.
 	f.Addrs = boxAddrs(localAddrs)

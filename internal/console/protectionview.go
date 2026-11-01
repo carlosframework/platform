@@ -45,6 +45,10 @@ type protectionView struct {
 	Groups []shareRow
 	// LogsURL opens Logs filtered to the same requests the counts cover.
 	LogsURL string
+	// RecordOnly is the app's record-only switch (probe-burst spec §5a),
+	// and RecordOnlyKnown whether it could be read: the notice and the
+	// owner's control show only when it was.
+	RecordOnly, RecordOnlyKnown bool
 }
 
 // protectionRange reads the tab's range: 30d, or 7d for anything else. A
@@ -82,6 +86,7 @@ func (s *Server) handleAppProtection(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	rng, days := protectionRange(r.URL.Query())
 	v := &protectionView{Range: rng, Days: days}
+	v.RecordOnly, v.RecordOnlyKnown = s.readRecordOnly(r.Context(), acct.Sqid, p.AppName)
 	dates := protectionDates(days, now)
 	sum, err := s.readProtection(r.Context(), acct.Sqid, p.AppName, dates, now)
 	if err != nil {
@@ -179,8 +184,11 @@ func protectionLogsURL(nav, app string, dates []string, now time.Time) string {
 
 // protectionLogRecord reports whether rec is one of the requests the tab
 // counts as caught: an edge record of a watch or block match on a catalogue
-// rule that acts on a single request. Burst rules (admin pages) are checked
-// but never caught, so their records are not the tab's. Only the edge
+// rule that acts on a single request. Burst-mode rules (admin pages) are
+// checked but never caught, so their records are not the tab's. The
+// probe-burst rule is a watch or block like any other, so its refusals (and
+// record-only would-be refusals) are kept; its trip records are kind "trip",
+// not a request caught, and stay out. Only the edge
 // stream counts: an app's own output can carry any fields it likes.
 func protectionLogRecord(rec applog.Record) bool {
 	if rec.Stream != applog.StreamEdge {

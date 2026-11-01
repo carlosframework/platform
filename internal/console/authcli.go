@@ -747,6 +747,9 @@ func (s *Server) registerCLIRoutes() {
 	// app's owner, and a credential the app itself holds must not be able to
 	// widen or narrow what its owner is shown.
 	s.cliRoute("PUT /api/cli/apps/{account}/{app}/telemetry", svcrole.Allow(svcrole.Operate), s.handleAPITelemetryPut)
+	// Its read (`carlos protection` with no flag): the stored settings under
+	// the PUT's own gate, since they are the settings that PUT writes.
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/telemetry", svcrole.Allow(svcrole.Operate), s.handleAPITelemetryGet)
 	s.cliScopedRoute("POST /api/cli/apps/{account}/{app}/instances", svcrole.Allow(svcrole.Instance), scopeCreateBody, s.handleAPIInstanceCreate)
 	s.cliScopedRoute("GET /api/cli/apps/{account}/{app}/instances/{host}", svcrole.Allow(svcrole.Instance), scopeHost, s.handleAPIInstanceGet)
 	// PATCH is the multi-upstream repoint (issue #152): the two fields of a

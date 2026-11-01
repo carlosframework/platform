@@ -423,10 +423,16 @@ func TestGuardSkipsDoorCalls(t *testing.T) {
 func TestGuardStateAllocs(t *testing.T) {
 	g := guardEdge(t, false, false, http.StatusOK, "app")
 	var keep *guardState
-	if n := testing.AllocsPerRun(100, func() { keep = g.e.newGuardState() }); n != 1 {
+	// A switch map is set and the route is in it, so the lookup is paid for.
+	rt := registry.Route{Host: "shop.example.com", Account: "bdk", App: "shop", Kind: "instance"}
+	g.e.SetProtectionRecordOnly(map[string]bool{"bdk/shop": true})
+	if n := testing.AllocsPerRun(100, func() { keep = g.e.newGuardState(rt) }); n != 1 {
 		t.Fatalf("newGuardState allocates %v times, want 1 (the struct)", n)
 	}
 	if keep.mint == nil {
 		t.Fatal("no mint function bound")
+	}
+	if !keep.recordOnly {
+		t.Fatal("the app's record-only switch did not reach its guard state")
 	}
 }

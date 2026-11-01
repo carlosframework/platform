@@ -111,6 +111,16 @@ var (
 	idx   index
 )
 
+// BurstRule is the verdict the edge gives a catalogue request from a client
+// in a probe-burst cool-down. It is not a catalogue rule: no path matches
+// it, because the cool-down is about the client, and the edge decides it
+// beside Check rather than through it. It is here so a record or a
+// reference code that names it is explained like any other rule (RuleByID,
+// RuleByHash). Its mode is watch until blocking is approved.
+var BurstRule = &Rule{ID: reqrec.BurstRuleID, Group: "probe-burst", Tier: reqrec.TierBurst, Mode: ModeWatch}
+
+var burstRuleHash = reqrec.RuleHash(BurstRule.ID)
+
 func init() {
 	rs, v, err := parseCatalogue(catalogueData)
 	if err != nil {
@@ -122,6 +132,10 @@ func init() {
 	ix, err := buildIndex(rs)
 	if err != nil {
 		panic(err)
+	}
+	// A code carries only the rule's hash, so the burst rule's must be its own.
+	if i, ok := ix.byHash[burstRuleHash]; ok {
+		panic(fmt.Sprintf("edgeguard catalogue: rule %s has the burst rule's hash", rs[i].ID))
 	}
 	rules, idx = rs, ix
 }
@@ -135,6 +149,9 @@ func Rules() []Rule { return slices.Clone(rules) }
 func RuleByHash(h uint32) (*Rule, bool) {
 	i, ok := idx.byHash[h]
 	if !ok {
+		if h == burstRuleHash {
+			return BurstRule, true
+		}
 		return nil, false
 	}
 	return &rules[i], true

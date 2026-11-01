@@ -1094,6 +1094,11 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		am := analytics.NewMeter(dataDir(), status.Label(readMachineID()), time.Now)
 		e.EnableAnalytics(am)
 		setAnalyticsSink(e.SetAnalyticsOn)
+		// The record-only switch rides the same pass (probe-burst spec §5a):
+		// the apps this box routes, and the apps its far asset catch serves
+		// without a route.
+		setProtectionSink(e.SetProtectionRecordOnly)
+		setAssetOwnersSource(e.AssetOwners)
 		go usageLoop(m.Drain, am)
 		// Edge request records (spec 2026-10-24-edge-request-protection-design):
 		// sampled 404 and rule-match records plus per-minute counts, filed
