@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Devbox mode on macOS (#488): the LaunchDaemon for `carlos devbox serve`.
+  launchd, as root, binds the tailnet address on port 443 (Sockets) and
+  starts the service as _carlos-devbox, which takes that socket
+  (CARLOS_DEVBOX_LAUNCHD_SOCKET names the entry). Nothing of ours runs as
+  root. Install: infra/devbox/README.md, "Install on macOS".
+
+  Every account can read this file, so it holds no secret. The settings
+  and the DNS credential are in the env file, mode 0600, which the service
+  reads itself (its env-file flag, below).
+
+  Replace 100.64.0.10 with this Mac's tailnet address, the same one as
+  CARLOS_DEVBOX_LISTEN in the env file: the service refuses a socket on any
+  other address.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.carlosframework.devbox</string>
+
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/bin/carlos</string>
+		<string>devbox</string>
+		<string>serve</string>
+		<string>--env-file</string>
+		<string>/usr/local/etc/carlos-devbox/env</string>
+	</array>
+
+	<key>UserName</key>
+	<string>_carlos-devbox</string>
+	<key>GroupName</key>
+	<string>_carlos-devbox</string>
+
+	<key>Sockets</key>
+	<dict>
+		<key>Listeners</key>
+		<dict>
+			<key>SockNodeName</key>
+			<string>100.64.0.10</string>
+			<key>SockServiceName</key>
+			<string>443</string>
+			<key>SockType</key>
+			<string>stream</string>
+			<key>SockFamily</key>
+			<string>IPv4</string>
+		</dict>
+	</dict>
+
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>CARLOS_DEVBOX_LAUNCHD_SOCKET</key>
+		<string>Listeners</string>
+	</dict>
+
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+
+	<key>StandardOutPath</key>
+	<string>/usr/local/var/log/carlos-devbox.log</string>
+	<key>StandardErrorPath</key>
+	<string>/usr/local/var/log/carlos-devbox.log</string>
+</dict>
+</plist>

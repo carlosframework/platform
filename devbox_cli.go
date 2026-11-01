@@ -26,6 +26,7 @@ import (
 	"os/signal"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -35,6 +36,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/devbox"
 	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/launchd"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
@@ -62,6 +64,51 @@ const (
 	devboxNotUnderstood = "the devbox service answered with something this carlos does not understand. update carlos and try again"                               // DBX-C35
 	devboxInternal      = "the devbox service could not finish that. try again, or tell whoever runs this devbox"                                                 // DBX-C54
 )
+
+// serve's rows (macOS plan #488).
+const (
+	devboxUsageServe  = "usage: carlos devbox serve [--env-file <env file>]"                                                                                                                                                                                                                                                     // DBX-C58
+	devboxHelpServe   = "serve runs the devbox service. its systemd unit or launchd daemon starts it, and nobody else needs to"                                                                                                                                                                                                  // DBX-C59
+	devboxHelpEnvFile = "a file of KEY=VALUE lines to read before serving. blank lines and lines starting with # are skipped, and values are taken as written, with no quotes. a setting in the file replaces one already in the environment. the file must belong to this account, and only this account may read or change it" // DBX-C60
+)
+
+func devboxEnvUnreadable(file string) string {
+	return fmt.Sprintf("could not read the environment file %s. check that it exists and that this account can read it", file) // DBX-C61
+}
+func devboxEnvOpen(file string) string {
+	return fmt.Sprintf("other accounts can read or change the environment file %s. make it private with: chmod 600 %s", file, file) // DBX-C62
+}
+func devboxEnvOwner(file string) string {
+	return fmt.Sprintf("the environment file %s belongs to another account. it must belong to the account the service runs as", file) // DBX-C63
+}
+func devboxEnvACL(file string) string {
+	return fmt.Sprintf("the environment file %s has an access control list, which can let other accounts read or change it. remove it with: chmod -N %s", file, file) // DBX-C93
+}
+func devboxEnvBadLine(line int, file string) string {
+	return fmt.Sprintf("line %d of %s is not KEY=VALUE, where KEY is letters, digits and underscores and does not start with a digit. each line must be a setting, a comment starting with #, or blank", line, file) // DBX-C64
+}
+func devboxEnvDuplicate(key, file string, first, second int) string {
+	return fmt.Sprintf("%s is set twice in %s, on lines %d and %d. keep one", key, file, first, second) // DBX-C65
+}
+
+// The launchd socket's rows.
+const (
+	devboxLaunchdNotManaged  = "CARLOS_DEVBOX_LAUNCHD_SOCKET is set, but launchd did not start this process, so there is no socket to take. start the service with launchctl, or unset CARLOS_DEVBOX_LAUNCHD_SOCKET to run it by hand" // DBX-C66
+	devboxLaunchdUnsupported = "CARLOS_DEVBOX_LAUNCHD_SOCKET is set, but only macOS hands over sockets this way. unset it, and the service binds CARLOS_DEVBOX_LISTEN itself"                                                          // DBX-C69
+)
+
+func devboxLaunchdNoSocket(name string) string {
+	return fmt.Sprintf("launchd has no socket called %s for this service. the Sockets entry in the plist and CARLOS_DEVBOX_LAUNCHD_SOCKET must use the same name", name) // DBX-C67
+}
+func devboxLaunchdTooMany(count int, name string) string {
+	return fmt.Sprintf("launchd handed over %d sockets called %s, and the service serves on exactly one. set SockFamily to IPv4 in the plist", count, name) // DBX-C68
+}
+func devboxLaunchdEveryInterface(addr string) string {
+	return fmt.Sprintf("launchd's socket listens on every interface, %s. set SockNodeName in the plist to the tailnet address in CARLOS_DEVBOX_LISTEN", addr) // DBX-C70
+}
+func devboxLaunchdWrongAddr(addr, want string) string {
+	return fmt.Sprintf("launchd's socket listens on %s, but CARLOS_DEVBOX_LISTEN is %s. make SockNodeName and SockServiceName in the plist match it", addr, want) // DBX-C71
+}
 
 // The rows with placeholders, one format each.
 func devboxPrinted(url string) string { return url }                            // DBX-C11
@@ -104,8 +151,24 @@ func devboxInUse(name string) string {
 	return fmt.Sprintf("%s is already in use on this devbox. pick another name", name) // DBX-C53
 }
 
-// devboxDefaultSocket is where the unit's RuntimeDirectory puts the socket.
-const devboxDefaultSocket = "/run/carlos-devbox/devbox.sock"
+// devboxDefaultSocket is where the service puts the registrar socket: the
+// systemd unit's RuntimeDirectory on Linux, and on macOS the folder the
+// runbook creates, since /var/run there is root's alone.
+func devboxDefaultSocket(goos string) string {
+	if goos == "darwin" {
+		return "/usr/local/var/run/carlos-devbox/devbox.sock"
+	}
+	return "/run/carlos-devbox/devbox.sock"
+}
+
+// devboxSocketPath is the registrar socket: CARLOS_DEVBOX_SOCKET, or this
+// OS's default.
+func devboxSocketPath() string {
+	if sock := strings.TrimSpace(os.Getenv("CARLOS_DEVBOX_SOCKET")); sock != "" {
+		return sock
+	}
+	return devboxDefaultSocket(runtime.GOOS)
+}
 
 // devboxSpoolCap is the total the folder spool may hold.
 const devboxSpoolCap = 5 << 30
@@ -124,16 +187,12 @@ type devboxCLI struct {
 }
 
 func newDevboxCLI(stdout, stderr io.Writer) *devboxCLI {
-	sock := strings.TrimSpace(os.Getenv("CARLOS_DEVBOX_SOCKET"))
-	if sock == "" {
-		sock = devboxDefaultSocket
-	}
-	return &devboxCLI{stdout: stdout, stderr: stderr, socket: sock, branch: gitCurrentBranch, now: time.Now}
+	return &devboxCLI{stdout: stdout, stderr: stderr, socket: devboxSocketPath(), branch: gitCurrentBranch, now: time.Now}
 }
 
 func runDevbox(args []string) {
 	if len(args) > 0 && args[0] == "serve" {
-		if err := runDevboxServe(args[1:]); err != nil {
+		if err := runDevboxServe(args[1:]); err != nil && !errors.Is(err, flag.ErrHelp) {
 			log.Fatal(err)
 		}
 		return
@@ -528,8 +587,21 @@ func (c *devboxCLI) call(method, path, contentType string, body []byte, rc refus
 // link record under CARLOS_DATA_DIR, and serves the edge and the registrar
 // until SIGTERM or SIGINT, or until either fails.
 func runDevboxServe(args []string) error {
-	if len(args) > 0 {
-		return fmt.Errorf("devbox serve: takes no arguments, got %q", args)
+	fs := flag.NewFlagSet("devbox serve", flag.ContinueOnError)
+	fs.Usage = flagUsage(fs, devboxUsageServe+"\n"+devboxHelpServe)
+	envFile := fs.String("env-file", "", devboxHelpEnvFile)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("devbox serve: takes no arguments, got %q", fs.Args())
+	}
+	// The file first, so that everything below reads the environment the
+	// service is meant to have.
+	if *envFile != "" {
+		if err := loadDevboxEnvFile(*envFile, os.Geteuid()); err != nil {
+			return err
+		}
 	}
 	listen := strings.TrimSpace(os.Getenv("CARLOS_DEVBOX_LISTEN"))
 	domain := strings.ToLower(strings.TrimSpace(os.Getenv("CARLOS_DEVBOX_DOMAIN")))
@@ -548,6 +620,24 @@ func runDevboxServe(args []string) error {
 		return strings.ToLower(strings.TrimSpace(d)) == domain
 	}) {
 		return fmt.Errorf("devbox serve: CARLOS_DEVBOX_DOMAIN %s is not in CARLOS_WILDCARD_DOMAINS", domain)
+	}
+	// On macOS launchd binds port 443 and hands the socket over; the plist
+	// names its Sockets entry here. It is held to CARLOS_DEVBOX_LISTEN
+	// before anything else starts.
+	var given net.Listener
+	if name := strings.TrimSpace(os.Getenv("CARLOS_DEVBOX_LAUNCHD_SOCKET")); name != "" {
+		ln, err := devboxLaunchdListener(name, launchd.Listeners)
+		if err != nil {
+			return err
+		}
+		if err := edge.CheckDevboxListener(ln, listen); err != nil {
+			ln.Close()
+			return devboxListenerRefusal(err)
+		}
+		// ServeDevbox closes it once it has it; this is for a failure on
+		// the way there.
+		defer ln.Close()
+		given = ln
 	}
 	// The unit's StateDirectory makes it; this is for a run outside one.
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
@@ -571,15 +661,53 @@ func runDevboxServe(args []string) error {
 		SpoolCap:   devboxSpoolCap,
 		LookupUser: lookupUsername,
 	}
-	cfg := edge.DevboxConfig{Registry: reg, ListenAddr: listen, CertDir: filepath.Join(dataDir, "certs"), SpoolRoot: spool}
+	cfg := edge.DevboxConfig{Registry: reg, ListenAddr: listen, Listener: given, CertDir: filepath.Join(dataDir, "certs"), SpoolRoot: spool}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
-	sock := strings.TrimSpace(os.Getenv("CARLOS_DEVBOX_SOCKET"))
-	if sock == "" {
-		sock = devboxDefaultSocket
+	return serveDevboxParts(ctx, devboxSocketPath(), r, func(ctx context.Context) error {
+		return devboxListenerRefusal(edge.ServeDevbox(ctx, cfg))
+	})
+}
+
+// devboxLaunchdListener takes the one listening socket launchd opened for
+// the plist's Sockets entry called name, refusing in the deck's words what
+// it cannot serve on. take is launchd.Listeners (a test replaces it).
+func devboxLaunchdListener(name string, take func(string) ([]net.Listener, error)) (net.Listener, error) {
+	lns, err := take(name)
+	switch {
+	case errors.Is(err, errors.ErrUnsupported):
+		return nil, errors.New(devboxLaunchdUnsupported)
+	case errors.Is(err, launchd.ErrNotManaged):
+		return nil, errors.New(devboxLaunchdNotManaged)
+	case errors.Is(err, launchd.ErrNoSocket):
+		return nil, errors.New(devboxLaunchdNoSocket(name))
+	case err != nil:
+		return nil, fmt.Errorf("devbox serve: %w", err)
 	}
-	return serveDevboxParts(ctx, sock, r, func(ctx context.Context) error { return edge.ServeDevbox(ctx, cfg) })
+	switch len(lns) {
+	case 0:
+		return nil, errors.New(devboxLaunchdNoSocket(name))
+	case 1:
+		return lns[0], nil
+	}
+	for _, ln := range lns {
+		ln.Close()
+	}
+	return nil, errors.New(devboxLaunchdTooMany(len(lns), name))
+}
+
+// devboxListenerRefusal words the edge's refusal of launchd's socket for a
+// person; any other error is returned as it is.
+func devboxListenerRefusal(err error) error {
+	var le *edge.DevboxListenerError
+	if !errors.As(err, &le) {
+		return err
+	}
+	if le.Unspecified {
+		return errors.New(devboxLaunchdEveryInterface(le.Addr))
+	}
+	return errors.New(devboxLaunchdWrongAddr(le.Addr, le.Want))
 }
 
 // lookupUsername is the account name for uid, or "" when this machine has

@@ -40,6 +40,57 @@ type DevboxConfig struct {
 	ListenAddr string // host:port; host must be a specific IP
 	CertDir    string // autocert.DirCache for the wildcard + ACME account key
 	SpoolRoot  string // passed to WithLocalStatic
+	// Listener, when set, is served on instead of binding ListenAddr: on
+	// macOS launchd binds port 443 and hands the socket over (#488). It
+	// must be on ListenAddr exactly (CheckDevboxListener). ServeDevbox
+	// owns it from the call on and closes it before returning.
+	Listener net.Listener
+}
+
+// DevboxListenerError is a listener handed to ServeDevbox that is not on
+// ListenAddr: Addr is where it listens and Want is ListenAddr. Unspecified
+// says it listens on every interface (0.0.0.0 or ::), which is never
+// served. The caller words it for a person.
+type DevboxListenerError struct {
+	Addr, Want  string
+	Unspecified bool
+}
+
+func (e *DevboxListenerError) Error() string {
+	if e.Unspecified {
+		return fmt.Sprintf("edge: devbox: the given listener is on %s, which is every interface; want %s", e.Addr, e.Want)
+	}
+	return fmt.Sprintf("edge: devbox: the given listener is on %s, not on the listen address %s", e.Addr, e.Want)
+}
+
+// CheckDevboxListener refuses, with a *DevboxListenerError, a listener that
+// is not a TCP listener on exactly listenAddr (the same IP and port), or
+// that listens on every interface. A listenAddr ServeDevbox would refuse
+// is refused first, with that error.
+func CheckDevboxListener(ln net.Listener, listenAddr string) error {
+	if err := checkDevboxListenAddr(listenAddr); err != nil {
+		return err
+	}
+	addr := ln.Addr()
+	refused := &DevboxListenerError{Addr: addr.String(), Want: listenAddr}
+	tcp, ok := addr.(*net.TCPAddr)
+	if !ok {
+		return refused
+	}
+	got, ok := netip.AddrFromSlice(tcp.IP)
+	if !ok {
+		return refused
+	}
+	got = got.Unmap()
+	if got.IsUnspecified() {
+		refused.Unspecified = true
+		return refused
+	}
+	want, err := netip.ParseAddrPort(listenAddr)
+	if err != nil || want.Addr().Unmap() != got || int(want.Port()) != tcp.Port {
+		return refused
+	}
+	return nil
 }
 
 // ServeDevbox serves the registry's routes over HTTPS on cfg.ListenAddr with
@@ -69,11 +120,22 @@ type devboxSeams struct {
 }
 
 func serveDevbox(ctx context.Context, cfg DevboxConfig, seams devboxSeams) error {
+	// A given listener is ours to close whatever happens. Once the server
+	// has it, Shutdown or Close closes it first, and this Close is a no-op.
+	if cfg.Listener != nil {
+		defer cfg.Listener.Close()
+	}
 	// The address first, before anything is built: a devbox is reachable
 	// only on its tailnet address, and an empty or wildcard host would put
-	// every route on the office LAN too.
+	// every route on the office LAN too. A given listener is held to the
+	// same address.
 	if err := checkDevboxListenAddr(cfg.ListenAddr); err != nil {
 		return err
+	}
+	if cfg.Listener != nil {
+		if err := CheckDevboxListener(cfg.Listener, cfg.ListenAddr); err != nil {
+			return err
+		}
 	}
 	if cfg.Registry == nil {
 		return errors.New("edge: devbox: no registry")
@@ -122,9 +184,12 @@ func serveDevbox(ctx context.Context, cfg DevboxConfig, seams devboxSeams) error
 	// behind. The address is never empty here, so listen's default never
 	// applies; it is the address again rather than ":https", which would be
 	// every interface.
-	ln, err := listen("https", cfg.ListenAddr, cfg.ListenAddr)
-	if err != nil {
-		return err
+	ln := cfg.Listener
+	if ln == nil {
+		ln, err = listen("https", cfg.ListenAddr, cfg.ListenAddr)
+		if err != nil {
+			return err
+		}
 	}
 	if seams.bound != nil {
 		seams.bound(ln.Addr())

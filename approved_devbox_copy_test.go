@@ -13,7 +13,7 @@ import (
 // checked with its helpers, so "applied" means the same thing in every gate:
 //
 //   - TestDevboxCopyRecordIsComplete: the deck names exactly DBX-C1 to
-//     DBX-C52;
+//     DBX-C93;
 //   - TestDevboxBuiltCopyIsApproved: an id in devboxCopyBuilt is an approved
 //     row (a string reaches code only after Paul has approved it);
 //   - TestDevboxBuiltCopyIsApplied: a built row's text is in the file it
@@ -23,10 +23,10 @@ const devboxCopyRecordPath = "docs/superpowers/plans/2026-10-30-devbox-mode-copy
 
 var devboxCopyIDPattern = regexp.MustCompile(`^DBX-C[1-9][0-9]*$`)
 
-// devboxCopyIDs is the deck's inventory: DBX-C1 to DBX-C57, pinned.
+// devboxCopyIDs is the deck's inventory: DBX-C1 to DBX-C93, pinned.
 var devboxCopyIDs = func() []string {
-	ids := make([]string, 0, 57)
-	for i := 1; i <= 57; i++ {
+	ids := make([]string, 0, 93)
+	for i := 1; i <= 93; i++ {
 		ids = append(ids, "DBX-C"+strconv.Itoa(i))
 	}
 	return ids
@@ -36,6 +36,8 @@ var devboxCopyIDs = func() []string {
 // The task that writes a row's text adds its id here in the same commit.
 var devboxCopyBuilt = []string{
 	"DBX-C1", "DBX-C2", "DBX-C3", "DBX-C4", "DBX-C5", "DBX-C6", "DBX-C7", "DBX-C8", "DBX-C9", "DBX-C10", "DBX-C11", "DBX-C12", "DBX-C13", "DBX-C14", "DBX-C15", "DBX-C16", "DBX-C17", "DBX-C18", "DBX-C19", "DBX-C20", "DBX-C21", "DBX-C22", "DBX-C23", "DBX-C24", "DBX-C25", "DBX-C26", "DBX-C27", "DBX-C28", "DBX-C29", "DBX-C30", "DBX-C31", "DBX-C32", "DBX-C33", "DBX-C34", "DBX-C35", "DBX-C36", "DBX-C37", "DBX-C38", "DBX-C39", "DBX-C40", "DBX-C41", "DBX-C42", "DBX-C43", "DBX-C44", "DBX-C45", "DBX-C46", "DBX-C47", "DBX-C48", "DBX-C49", "DBX-C50", "DBX-C51", "DBX-C52", "DBX-C53", "DBX-C54", "DBX-C55", "DBX-C56", "DBX-C57",
+	// macOS (#488)
+	"DBX-C58", "DBX-C59", "DBX-C60", "DBX-C61", "DBX-C62", "DBX-C63", "DBX-C64", "DBX-C65", "DBX-C66", "DBX-C67", "DBX-C68", "DBX-C69", "DBX-C70", "DBX-C71", "DBX-C72", "DBX-C73", "DBX-C74", "DBX-C75", "DBX-C76", "DBX-C77", "DBX-C78", "DBX-C79", "DBX-C80", "DBX-C81", "DBX-C82", "DBX-C83", "DBX-C84", "DBX-C85", "DBX-C86", "DBX-C87", "DBX-C88", "DBX-C89", "DBX-C90", "DBX-C91", "DBX-C92", "DBX-C93",
 }
 
 func mustParseDevboxRecord(t *testing.T) []copyRow {

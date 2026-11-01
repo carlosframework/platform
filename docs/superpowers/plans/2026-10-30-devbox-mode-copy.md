@@ -123,3 +123,55 @@ sit in code blocks under these sentences and are not copy.
 | DBX-C55 | docs/site/cli.md | Publish a dev server or a folder as an HTTPS link on a shared devbox, for people on eg a tailnet. A live link follows your dev server on 127.0.0.1, so edits show up as you save. A folder link serves a copy of the folder, and sharing it again replaces the copy. | approved |
 | DBX-C56 | docs/site/cli.md | If you work through an AI agent, run both the dev server and carlos devbox share outside the agent's sandbox. A dev server started inside the sandbox listens where the devbox cannot reach it, and the sandbox also stops the command from reaching the devbox service. | approved |
 | DBX-C57 | infra/devbox/README.md | If you work through an AI agent, run both the dev server and carlos devbox share outside the agent's sandbox. A dev server started inside the sandbox listens where the devbox cannot reach it, and the sandbox also stops the command from reaching the devbox service. | approved |
+
+## macOS (#488): serve's environment file, the launchd socket and the runbook's macOS section
+
+Drafted 2026-10-31 for docs/superpowers/plans/2026-10-31-devbox-macos.md.
+`carlos devbox serve` prints these when it stops. The runbook rows are one
+sentence or heading each; commands, paths and the plist sit in code blocks
+under them and are not copy.
+
+More placeholders: `<env file>` the environment file's path as given to
+`--env-file`; `<line>` a line number in that file; `<key>` a variable's
+name, such as `CARLOS_DATA_DIR`; `<socket name>` the name of a socket in the
+plist's `Sockets` entry, such as `Listeners`; `<count>` a number;
+`<address>` an IP address and port, such as `100.64.0.10:443`.
+
+| id | file | text | status |
+|---|---|---|---|
+| DBX-C58 | devbox_cli.go | usage: carlos devbox serve [--env-file <env file>] | approved |
+| DBX-C59 | devbox_cli.go | serve runs the devbox service. its systemd unit or launchd daemon starts it, and nobody else needs to | approved |
+| DBX-C60 | devbox_cli.go | a file of KEY=VALUE lines to read before serving. blank lines and lines starting with # are skipped, and values are taken as written, with no quotes. a setting in the file replaces one already in the environment. the file must belong to this account, and only this account may read or change it | approved |
+| DBX-C61 | devbox_cli.go | could not read the environment file <env file>. check that it exists and that this account can read it | approved |
+| DBX-C62 | devbox_cli.go | other accounts can read or change the environment file <env file>. make it private with: chmod 600 <env file> | approved |
+| DBX-C63 | devbox_cli.go | the environment file <env file> belongs to another account. it must belong to the account the service runs as | approved |
+| DBX-C64 | devbox_cli.go | line <line> of <env file> is not KEY=VALUE, where KEY is letters, digits and underscores and does not start with a digit. each line must be a setting, a comment starting with #, or blank | approved |
+| DBX-C65 | devbox_cli.go | <key> is set twice in <env file>, on lines <line> and <line>. keep one | approved |
+| DBX-C66 | devbox_cli.go | CARLOS_DEVBOX_LAUNCHD_SOCKET is set, but launchd did not start this process, so there is no socket to take. start the service with launchctl, or unset CARLOS_DEVBOX_LAUNCHD_SOCKET to run it by hand | approved |
+| DBX-C67 | devbox_cli.go | launchd has no socket called <socket name> for this service. the Sockets entry in the plist and CARLOS_DEVBOX_LAUNCHD_SOCKET must use the same name | approved |
+| DBX-C68 | devbox_cli.go | launchd handed over <count> sockets called <socket name>, and the service serves on exactly one. set SockFamily to IPv4 in the plist | approved |
+| DBX-C69 | devbox_cli.go | CARLOS_DEVBOX_LAUNCHD_SOCKET is set, but only macOS hands over sockets this way. unset it, and the service binds CARLOS_DEVBOX_LISTEN itself | approved |
+| DBX-C70 | devbox_cli.go | launchd's socket listens on every interface, <address>. set SockNodeName in the plist to the tailnet address in CARLOS_DEVBOX_LISTEN | approved |
+| DBX-C71 | devbox_cli.go | launchd's socket listens on <address>, but CARLOS_DEVBOX_LISTEN is <address>. make SockNodeName and SockServiceName in the plist match it | approved |
+| DBX-C72 | infra/devbox/README.md | ## Install on macOS, once, as root | approved |
+| DBX-C73 | infra/devbox/README.md | On a Mac, launchd binds port 443 on the tailnet address as root and hands the open socket to the service. | approved |
+| DBX-C74 | infra/devbox/README.md | The service runs as its own user, so no carlos process runs as root. | approved |
+| DBX-C75 | infra/devbox/README.md | Follow these steps instead of the Linux ones above. | approved |
+| DBX-C76 | infra/devbox/README.md | Create the service user and its group, both called _carlos-devbox. | approved |
+| DBX-C77 | infra/devbox/README.md | It is a hidden account with no login and no home folder. | approved |
+| DBX-C78 | infra/devbox/README.md | Give both the same ID, a number below 500 that no user or group has yet. | approved |
+| DBX-C79 | infra/devbox/README.md | The commands below use 451. | approved |
+| DBX-C80 | infra/devbox/README.md | Create the service's folders: one for its data, private to the service user, and one for the registrar socket, which every account can reach. | approved |
+| DBX-C81 | infra/devbox/README.md | Create the log file as well, owned by the service user. | approved |
+| DBX-C82 | infra/devbox/README.md | Write the environment file, private to the service user. | approved |
+| DBX-C83 | infra/devbox/README.md | It holds this Mac's tailnet address, the devbox domain, the data folder and the AWS key for the certificate challenge record. | approved |
+| DBX-C84 | infra/devbox/README.md | The service reads this file itself, because every account can read a plist. | approved |
+| DBX-C85 | infra/devbox/README.md | Install the carlos binary and the plist. | approved |
+| DBX-C86 | infra/devbox/README.md | In the plist, replace 100.64.0.10 with this Mac's tailnet address, the same one as in CARLOS_DEVBOX_LISTEN. | approved |
+| DBX-C87 | infra/devbox/README.md | The service refuses to start if launchd hands it a socket on any other address. | approved |
+| DBX-C88 | infra/devbox/README.md | Create the IAM user, key and policy as in the Linux steps above, then load the service. | approved |
+| DBX-C89 | infra/devbox/README.md | If the tailnet is not up when launchd loads the service, launchd cannot bind the address. | approved |
+| DBX-C90 | infra/devbox/README.md | Once the tailnet is up, start the service again. | approved |
+| DBX-C91 | infra/devbox/README.md | Then add the DNS record and run the checks below. | approved |
+| DBX-C92 | infra/devbox/README.md | On a Mac, use lsof instead of ss to see what is listening, and read the log file instead of journalctl. | approved |
+| DBX-C93 | devbox_cli.go | the environment file <env file> has an access control list, which can let other accounts read or change it. remove it with: chmod -N <env file> | approved |

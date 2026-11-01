@@ -252,6 +252,14 @@ type devboxRun struct {
 // slow.<parent> to heldAddr when it is set, and serves on 127.0.0.1:0.
 func startDevbox(t *testing.T, heldAddr string, drainTimeout time.Duration) *devboxRun {
 	t.Helper()
+	return startDevboxOn(t, heldAddr, drainTimeout, nil)
+}
+
+// startDevboxOn is startDevbox serving on ln, a listener handed in as
+// launchd hands one over, when ln is not nil; ListenAddr is then ln's
+// address.
+func startDevboxOn(t *testing.T, heldAddr string, drainTimeout time.Duration, ln net.Listener) *devboxRun {
+	t.Helper()
 	certDir := t.TempDir()
 	cert, key := selfSignedWildcard(t, devboxParent, time.Now().Add(60*24*time.Hour))
 	raw, err := encodeWildcardPEM(cert, key)
@@ -274,6 +282,9 @@ func startDevbox(t *testing.T, heldAddr string, drainTimeout time.Duration) *dev
 	boundAddr := make(chan string, 1)
 	done := make(chan error, 1)
 	cfg := DevboxConfig{Registry: reg, ListenAddr: "127.0.0.1:0", CertDir: certDir, SpoolRoot: t.TempDir()}
+	if ln != nil {
+		cfg.ListenAddr, cfg.Listener = ln.Addr().String(), ln
+	}
 	seams := devboxSeams{
 		bound:        func(a net.Addr) { boundAddr <- a.String() },
 		errorLog:     log.New(errLog, "", 0),
@@ -484,5 +495,97 @@ func TestDevboxBindFailureIsAnError(t *testing.T) {
 	err = ServeDevbox(ctx, DevboxConfig{Registry: openReg(t), ListenAddr: held.Addr().String(), CertDir: t.TempDir(), SpoolRoot: t.TempDir()})
 	if err == nil || ctx.Err() != nil {
 		t.Fatalf("ServeDevbox on a held port = %v (ctx %v), want an immediate bind error", err, ctx.Err())
+	}
+}
+
+// A listener handed in (launchd's, on macOS) is served on as it is: the
+// devbox does not bind ListenAddr itself, which would fail here because the
+// listener holds that very address. Cancelling closes it.
+func TestDevboxUsesGivenListener(t *testing.T) {
+	ca, requests := countingCA(t)
+	devboxEnv(t, ca.URL)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	run := startDevboxOn(t, "", 0, ln)
+	if run.addr != ln.Addr().String() {
+		t.Fatalf("served on %s, want the given listener's %s", run.addr, ln.Addr())
+	}
+	run.cancel()
+	select {
+	case err := <-run.done:
+		if err != nil {
+			t.Fatalf("ServeDevbox after cancel = %v", err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("ServeDevbox did not return")
+	}
+	if _, err := ln.Accept(); err == nil {
+		t.Fatal("the given listener is still open after ServeDevbox returned")
+	}
+	if n := requests.Load(); n != 0 {
+		t.Fatalf("the CA saw %d request(s), want 0", n)
+	}
+}
+
+// fakeListener is a listener on any address, without binding it: binding
+// every interface in a test would put a port on the LAN.
+type fakeListener struct {
+	addr   net.Addr
+	closed atomic.Bool
+}
+
+func (f *fakeListener) Accept() (net.Conn, error) { return nil, net.ErrClosed }
+func (f *fakeListener) Close() error              { f.closed.Store(true); return nil }
+func (f *fakeListener) Addr() net.Addr            { return f.addr }
+
+// A listener on any address but ListenAddr is refused before anything is
+// served or ordered, with a DevboxListenerError naming both addresses, and
+// closed. One on every interface is refused the same way, and says so.
+func TestDevboxRefusesListenerOnOtherAddr(t *testing.T) {
+	ca, requests := countingCA(t)
+	devboxEnv(t, ca.URL)
+	tcp := func(ip string, port int) net.Addr { return &net.TCPAddr{IP: net.ParseIP(ip), Port: port} }
+	for _, c := range []struct {
+		name        string
+		ln          net.Addr
+		listen      string
+		unspecified bool
+	}{
+		{"other port", tcp("127.0.0.1", 8443), "127.0.0.1:443", false},
+		{"other ip", tcp("127.0.0.2", 443), "127.0.0.1:443", false},
+		{"ipv6 for ipv4", tcp("::1", 443), "127.0.0.1:443", false},
+		{"every interface", tcp("0.0.0.0", 443), "100.64.0.10:443", true},
+		{"every interface, ipv6", tcp("::", 443), "100.64.0.10:443", true},
+		{"not tcp", &net.UnixAddr{Name: "/tmp/x.sock", Net: "unix"}, "100.64.0.10:443", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ln := &fakeListener{addr: c.ln}
+			cfg := DevboxConfig{Registry: openReg(t), ListenAddr: c.listen, Listener: ln, CertDir: t.TempDir(), SpoolRoot: t.TempDir()}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			err := ServeDevbox(ctx, cfg)
+			var le *DevboxListenerError
+			if !errors.As(err, &le) || ctx.Err() != nil {
+				t.Fatalf("ServeDevbox = %v (ctx %v), want an immediate DevboxListenerError", err, ctx.Err())
+			}
+			if le.Addr != c.ln.String() || le.Want != c.listen || le.Unspecified != c.unspecified {
+				t.Fatalf("error = %+v, want Addr %s, Want %s, Unspecified %v", *le, c.ln, c.listen, c.unspecified)
+			}
+			if err := CheckDevboxListener(ln, c.listen); !errors.As(err, &le) {
+				t.Fatalf("CheckDevboxListener = %v, want the same refusal", err)
+			}
+			if !ln.closed.Load() {
+				t.Fatal("the refused listener was not closed")
+			}
+		})
+	}
+	if err := CheckDevboxListener(&fakeListener{addr: tcp("100.64.0.10", 443)}, "100.64.0.10:443"); err != nil {
+		t.Fatalf("CheckDevboxListener on the right address = %v", err)
+	}
+	if n := requests.Load(); n != 0 {
+		t.Fatalf("the CA saw %d request(s), want 0", n)
 	}
 }

@@ -12,18 +12,23 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/carlosframework/platform/internal/devbox"
+	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/launchd"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
@@ -487,5 +492,331 @@ func TestDevboxServeStopsBothOnError(t *testing.T) {
 	case <-edgeStopped:
 	default:
 		t.Fatal("the edge was not stopped")
+	}
+}
+
+// ---- serve --env-file (macOS plan #488 Task 2) ------------------------------
+
+// writeDevboxEnvFile writes body to a fresh file with mode perm.
+func writeDevboxEnvFile(t *testing.T, body string, perm os.FileMode) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "env")
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// WriteFile's mode is cut by the umask; Chmod is not.
+	if err := os.Chmod(p, perm); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// A 0600 file owned by this user sets its variables, over any already in
+// the environment, before serve reads its config.
+func TestDevboxServeEnvFileLoads(t *testing.T) {
+	for _, k := range []string{"DBX_TEST_A", "DBX_TEST_B", "DBX_TEST_C"} {
+		t.Setenv(k, "") // restored after the test
+	}
+	t.Setenv("DBX_TEST_B", "from the environment")
+	p := writeDevboxEnvFile(t, "# a comment\n\nDBX_TEST_A=one\n  DBX_TEST_B=two=2 # not a comment\r\n\t# indented comment\nDBX_TEST_C=\n", 0o600)
+	if err := loadDevboxEnvFile(p, os.Geteuid()); err != nil {
+		t.Fatalf("load = %v", err)
+	}
+	for k, want := range map[string]string{"DBX_TEST_A": "one", "DBX_TEST_B": "two=2 # not a comment", "DBX_TEST_C": ""} {
+		if got := os.Getenv(k); got != want {
+			t.Errorf("%s = %q, want %q", k, got, want)
+		}
+	}
+
+	// Through serve itself: the file's domain is what serve checks against
+	// CARLOS_WILDCARD_DOMAINS, so the file was read before the config.
+	for _, k := range []string{"CARLOS_DEVBOX_LISTEN", "CARLOS_DEVBOX_DOMAIN", "CARLOS_DATA_DIR", "CARLOS_WILDCARD_DOMAINS", "CARLOS_DEVBOX_LAUNCHD_SOCKET"} {
+		t.Setenv(k, "")
+	}
+	t.Setenv("CARLOS_WILDCARD_DOMAINS", "other.example.com")
+	data := filepath.Join(t.TempDir(), "data")
+	p = writeDevboxEnvFile(t, "CARLOS_DEVBOX_LISTEN=127.0.0.1:8443\nCARLOS_DEVBOX_DOMAIN=from-file.example.com\nCARLOS_DATA_DIR="+data+"\n", 0o600)
+	err := runDevboxServe([]string{"--env-file", p})
+	if err == nil || !strings.Contains(err.Error(), "from-file.example.com is not in CARLOS_WILDCARD_DOMAINS") {
+		t.Fatalf("serve = %v, want the file's domain refused", err)
+	}
+	if _, err := os.Stat(data); err == nil {
+		t.Fatal("serve made the data dir before refusing its config")
+	}
+}
+
+// Values are kept exactly as written after the first '=': trailing spaces
+// and whitespace-only values survive. Only a CRLF file's \r is dropped, and
+// blank and comment lines are told apart by their first non-space byte.
+func TestDevboxServeEnvFileKeepsValues(t *testing.T) {
+	for _, k := range []string{"DBX_TEST_A", "DBX_TEST_B", "DBX_TEST_C", "DBX_TEST_D", "DBX_TEST_E"} {
+		t.Setenv(k, "")
+	}
+	body := "DBX_TEST_A=abc  \n" + // trailing spaces
+		"DBX_TEST_B=   \n" + // whitespace only
+		"DBX_TEST_C= lead\ttab\t\r\n" + // CRLF; the tab before it stays
+		"   \t\r\n" + // a blank line, CRLF
+		"  # a comment = with an equals sign\r\n" +
+		"\tDBX_TEST_D=x # y\n" +
+		"DBX_TEST_E=no newline at the end "
+	p := writeDevboxEnvFile(t, body, 0o600)
+	if err := loadDevboxEnvFile(p, os.Geteuid()); err != nil {
+		t.Fatalf("load = %v", err)
+	}
+	for k, want := range map[string]string{
+		"DBX_TEST_A": "abc  ",
+		"DBX_TEST_B": "   ",
+		"DBX_TEST_C": " lead\ttab\t",
+		"DBX_TEST_D": "x # y",
+		"DBX_TEST_E": "no newline at the end ",
+	} {
+		if got := os.Getenv(k); got != want {
+			t.Errorf("%s = %q, want %q", k, got, want)
+		}
+	}
+}
+
+// A FIFO, named directly or through a symlink, is refused at once: the
+// open does not wait for a writer that never comes.
+func TestDevboxServeEnvFileRefusesFIFO(t *testing.T) {
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(fifo, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{fifo, link} {
+		done := make(chan error, 1)
+		go func() { done <- loadDevboxEnvFile(p, os.Geteuid()) }()
+		select {
+		case err := <-done:
+			want := "could not read the environment file " + p + ". check that it exists and that this account can read it\n"
+			if err == nil || !strings.HasPrefix(err.Error(), want) {
+				t.Errorf("%s: load = %v, want %q then the system's words", p, err, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: load is still waiting on the FIFO", p)
+		}
+	}
+}
+
+// A symlink to a proper env file is followed: the checks are on the file
+// it names.
+func TestDevboxServeEnvFileFollowsSymlink(t *testing.T) {
+	p := writeDevboxEnvFile(t, "DBX_TEST_A=one\n", 0o600)
+	link := filepath.Join(t.TempDir(), "env")
+	if err := os.Symlink(p, link); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DBX_TEST_A", "")
+	if err := loadDevboxEnvFile(link, os.Geteuid()); err != nil || os.Getenv("DBX_TEST_A") != "one" {
+		t.Fatalf("load via symlink = %v (DBX_TEST_A %q)", err, os.Getenv("DBX_TEST_A"))
+	}
+}
+
+func TestDevboxServeEnvFileRefusesOpenMode(t *testing.T) {
+	for _, perm := range []os.FileMode{0o640, 0o604, 0o620, 0o602, 0o601, 0o660} {
+		p := writeDevboxEnvFile(t, "DBX_TEST_A=one\n", perm)
+		t.Setenv("DBX_TEST_A", "")
+		err := loadDevboxEnvFile(p, os.Geteuid())
+		want := "other accounts can read or change the environment file " + p + ". make it private with: chmod 600 " + p
+		if err == nil || err.Error() != want {
+			t.Errorf("mode %o: load = %v, want %q", perm, err, want)
+		}
+		if os.Getenv("DBX_TEST_A") != "" {
+			t.Errorf("mode %o: a refused file set its variables", perm)
+		}
+	}
+	// 0400 is private too.
+	if err := loadDevboxEnvFile(writeDevboxEnvFile(t, "DBX_TEST_A=one\n", 0o400), os.Geteuid()); err != nil {
+		t.Errorf("mode 0400: load = %v", err)
+	}
+}
+
+func TestDevboxServeEnvFileRefusesOtherOwner(t *testing.T) {
+	p := writeDevboxEnvFile(t, "DBX_TEST_A=one\n", 0o600)
+	t.Setenv("DBX_TEST_A", "")
+	err := loadDevboxEnvFile(p, os.Geteuid()+1)
+	want := "the environment file " + p + " belongs to another account. it must belong to the account the service runs as"
+	if err == nil || err.Error() != want {
+		t.Fatalf("load = %v, want %q", err, want)
+	}
+	if os.Getenv("DBX_TEST_A") != "" {
+		t.Fatal("a refused file set its variables")
+	}
+}
+
+func TestDevboxServeEnvFileRefusesUnreadable(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "missing")
+	err := loadDevboxEnvFile(p, os.Geteuid())
+	want := "could not read the environment file " + p + ". check that it exists and that this account can read it"
+	if err == nil || !strings.HasPrefix(err.Error(), want+"\n") || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("load = %v, want %q then the system's words", err, want)
+	}
+}
+
+func TestDevboxServeEnvFileRefusesBadLine(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		line int
+	}{
+		{"DBX_TEST_A=one\nAKIASECRETWITHNOEQUALS\n", 2},
+		{"=value\n", 1},
+		{"# ok\nexport DBX_TEST_A=one\n", 2},
+		{"DBX_TEST_A =one\n", 1},
+		{"1DBX=one\n", 1},
+		{"DBX-TEST=one\n", 1},
+	} {
+		p := writeDevboxEnvFile(t, tc.body, 0o600)
+		t.Setenv("DBX_TEST_A", "")
+		err := loadDevboxEnvFile(p, os.Geteuid())
+		want := fmt.Sprintf("line %d of %s is not KEY=VALUE, where KEY is letters, digits and underscores and does not start with a digit. each line must be a setting, a comment starting with #, or blank", tc.line, p)
+		if err == nil || err.Error() != want {
+			t.Errorf("%q: load = %v, want %q", tc.body, err, want)
+		}
+		if strings.Contains(fmt.Sprint(err), "AKIA") || strings.Contains(fmt.Sprint(err), "value") {
+			t.Errorf("%q: the refusal repeats the file's contents: %v", tc.body, err)
+		}
+		if os.Getenv("DBX_TEST_A") != "" {
+			t.Errorf("%q: a refused file set its variables", tc.body)
+		}
+	}
+}
+
+func TestDevboxServeEnvFileRefusesDuplicate(t *testing.T) {
+	p := writeDevboxEnvFile(t, "DBX_TEST_A=one\n# x\nDBX_TEST_B=b\nDBX_TEST_A=two\n", 0o600)
+	t.Setenv("DBX_TEST_A", "")
+	t.Setenv("DBX_TEST_B", "")
+	err := loadDevboxEnvFile(p, os.Geteuid())
+	want := "DBX_TEST_A is set twice in " + p + ", on lines 1 and 4. keep one"
+	if err == nil || err.Error() != want {
+		t.Fatalf("load = %v, want %q", err, want)
+	}
+	if os.Getenv("DBX_TEST_A") != "" || os.Getenv("DBX_TEST_B") != "" {
+		t.Fatal("a refused file set its variables")
+	}
+}
+
+func TestDevboxDefaultSocketPath(t *testing.T) {
+	if got := devboxDefaultSocket("darwin"); got != "/usr/local/var/run/carlos-devbox/devbox.sock" {
+		t.Errorf("darwin = %q", got)
+	}
+	if got := devboxDefaultSocket("linux"); got != "/run/carlos-devbox/devbox.sock" {
+		t.Errorf("linux = %q", got)
+	}
+	t.Setenv("CARLOS_DEVBOX_SOCKET", "")
+	if got := devboxSocketPath(); got != devboxDefaultSocket(runtime.GOOS) {
+		t.Errorf("unset = %q", got)
+	}
+	t.Setenv("CARLOS_DEVBOX_SOCKET", " /tmp/x.sock ")
+	if got := devboxSocketPath(); got != "/tmp/x.sock" {
+		t.Errorf("override = %q", got)
+	}
+}
+
+// ---- serve on launchd's socket (macOS plan #488 Task 3) ---------------------
+
+// closeCounter is a listener that counts its Close calls.
+type closeCounter struct {
+	net.Listener
+	closed int
+}
+
+func (c *closeCounter) Close() error { c.closed++; return nil }
+
+func TestDevboxServeLaunchdRefusals(t *testing.T) {
+	refused := func(err error) func(string) ([]net.Listener, error) {
+		return func(string) ([]net.Listener, error) { return nil, err }
+	}
+	for _, c := range []struct {
+		name string
+		take func(string) ([]net.Listener, error)
+		want string
+	}{
+		{"not macOS", refused(errors.ErrUnsupported),
+			"CARLOS_DEVBOX_LAUNCHD_SOCKET is set, but only macOS hands over sockets this way. unset it, and the service binds CARLOS_DEVBOX_LISTEN itself"},
+		{"not started by launchd", refused(fmt.Errorf("%w (%w)", launchd.ErrNotManaged, syscall.ESRCH)),
+			"CARLOS_DEVBOX_LAUNCHD_SOCKET is set, but launchd did not start this process, so there is no socket to take. start the service with launchctl, or unset CARLOS_DEVBOX_LAUNCHD_SOCKET to run it by hand"},
+		{"no such socket", refused(fmt.Errorf("%w: x", launchd.ErrNoSocket)),
+			"launchd has no socket called Listeners for this service. the Sockets entry in the plist and CARLOS_DEVBOX_LAUNCHD_SOCKET must use the same name"},
+		{"none handed over", refused(nil),
+			"launchd has no socket called Listeners for this service. the Sockets entry in the plist and CARLOS_DEVBOX_LAUNCHD_SOCKET must use the same name"},
+	} {
+		ln, err := devboxLaunchdListener("Listeners", c.take)
+		if ln != nil || err == nil || err.Error() != c.want {
+			t.Errorf("%s: = %v, %v, want %q", c.name, ln, err, c.want)
+		}
+	}
+
+	// Two sockets (an IPv4 and an IPv6 one): refused, and both closed.
+	a, b := &closeCounter{}, &closeCounter{}
+	ln, err := devboxLaunchdListener("Listeners", func(string) ([]net.Listener, error) { return []net.Listener{a, b}, nil })
+	want := "launchd handed over 2 sockets called Listeners, and the service serves on exactly one. set SockFamily to IPv4 in the plist"
+	if ln != nil || err == nil || err.Error() != want {
+		t.Errorf("two sockets: = %v, %v, want %q", ln, err, want)
+	}
+	if a.closed != 1 || b.closed != 1 {
+		t.Errorf("two sockets: closed %d and %d times, want once each", a.closed, b.closed)
+	}
+
+	// One socket is the listener.
+	one := &closeCounter{}
+	ln, err = devboxLaunchdListener("Listeners", func(name string) ([]net.Listener, error) {
+		if name != "Listeners" {
+			t.Errorf("asked launchd for %q", name)
+		}
+		return []net.Listener{one}, nil
+	})
+	if err != nil || ln != one || one.closed != 0 {
+		t.Errorf("one socket: = %v, %v (closed %d)", ln, err, one.closed)
+	}
+
+	// The real thing, on Linux.
+	if _, err := devboxLaunchdListener("Listeners", launchd.Listeners); err == nil || !strings.HasPrefix(err.Error(), "CARLOS_DEVBOX_LAUNCHD_SOCKET is set, but only macOS") {
+		t.Errorf("launchd.Listeners on linux: %v", err)
+	}
+}
+
+func TestDevboxServeListenerRefusals(t *testing.T) {
+	for _, c := range []struct {
+		err  error
+		want string
+	}{
+		{&edge.DevboxListenerError{Addr: "0.0.0.0:443", Want: "100.64.0.10:443", Unspecified: true},
+			"launchd's socket listens on every interface, 0.0.0.0:443. set SockNodeName in the plist to the tailnet address in CARLOS_DEVBOX_LISTEN"},
+		{fmt.Errorf("wrapped: %w", &edge.DevboxListenerError{Addr: "100.64.0.11:443", Want: "100.64.0.10:443"}),
+			"launchd's socket listens on 100.64.0.11:443, but CARLOS_DEVBOX_LISTEN is 100.64.0.10:443. make SockNodeName and SockServiceName in the plist match it"},
+	} {
+		if got := devboxListenerRefusal(c.err); got == nil || got.Error() != c.want {
+			t.Errorf("%v: = %v, want %q", c.err, got, c.want)
+		}
+	}
+	other := errors.New("edge broke")
+	if got := devboxListenerRefusal(other); got != other {
+		t.Errorf("another error = %v, want it unchanged", got)
+	}
+	if devboxListenerRefusal(nil) != nil {
+		t.Error("nil became an error")
+	}
+}
+
+// serve with CARLOS_DEVBOX_LAUNCHD_SOCKET set on Linux stops with the deck's
+// words, before it makes anything.
+func TestDevboxServeLaunchdSocketOnLinux(t *testing.T) {
+	data := filepath.Join(t.TempDir(), "data")
+	t.Setenv("CARLOS_DEVBOX_LISTEN", "127.0.0.1:8443")
+	t.Setenv("CARLOS_DEVBOX_DOMAIN", "devbox.example.com")
+	t.Setenv("CARLOS_WILDCARD_DOMAINS", "devbox.example.com")
+	t.Setenv("CARLOS_DATA_DIR", data)
+	t.Setenv("CARLOS_DEVBOX_LAUNCHD_SOCKET", "Listeners")
+	err := runDevboxServe(nil)
+	if err == nil || !strings.HasPrefix(err.Error(), "CARLOS_DEVBOX_LAUNCHD_SOCKET is set, but only macOS") {
+		t.Fatalf("serve = %v", err)
+	}
+	if _, err := os.Stat(data); err == nil {
+		t.Fatal("serve made the data dir before refusing")
 	}
 }
