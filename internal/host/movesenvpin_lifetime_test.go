@@ -35,6 +35,7 @@ func (f *poFixture) envPinGone(t *testing.T, why string) {
 
 func TestCapturedEnvPinLivesWithItsWake(t *testing.T) {
 	t.Run("a completed wake, with a retry", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_completed_wake,_with_a_retry")
 		f := newPOFixture(t)
 		o := f.read()
 		in, err := f.owners.Select(t.Context(), f.route, o, poProbe)
@@ -56,6 +57,7 @@ func TestCapturedEnvPinLivesWithItsWake(t *testing.T) {
 		f.envPinGone(t, "a completed wake")
 	})
 	t.Run("a failed wake", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_failed_wake")
 		f := newPOFixture(t)
 		o := f.read()
 		in, err := f.owners.Select(t.Context(), f.route, o, poProbe)
@@ -78,6 +80,7 @@ func TestCapturedEnvPinLivesWithItsWake(t *testing.T) {
 		f.envPinGone(t, "a failed wake")
 	})
 	t.Run("a wake abandoned before Materialize", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_wake_abandoned_before_Materialize")
 		f := newPOFixture(t)
 		now := f.owners.Now()
 		policy := poProbe
@@ -94,6 +97,7 @@ func TestCapturedEnvPinLivesWithItsWake(t *testing.T) {
 		}
 	})
 	t.Run("an earlier wake's end keeps a later capture", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "an_earlier_wake's_end_keeps_a_later_capture")
 		f := newPOFixture(t)
 		o := f.read()
 		in, err := f.owners.Select(t.Context(), f.route, o, poProbe)

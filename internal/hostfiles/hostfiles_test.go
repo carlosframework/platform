@@ -528,6 +528,9 @@ func TestALostCommitResponseIsNotASupersede(t *testing.T) {
 	if _, err := p.Commit(ctx); err == nil || errors.Is(err, ErrSuperseded) {
 		t.Fatalf("first commit err = %v, want the transport error", err)
 	}
+	if err := p.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
 	seq, err := p.Commit(ctx)
 	if err != nil || seq != 1 {
 		t.Fatalf("second commit = %d, %v", seq, err)
@@ -606,11 +609,18 @@ func TestAFailedReReadAfterALostResponseIsNotASupersede(t *testing.T) {
 		t.Fatal("first commit should fail")
 	}
 	s.getFail = true
-	if _, err := p.Commit(ctx); err == nil || errors.Is(err, ErrSuperseded) {
-		t.Fatalf("second commit err = %v, want the read error, not ErrSuperseded", err)
+	if err := p.Refresh(ctx); err == nil || errors.Is(err, ErrSuperseded) {
+		t.Fatalf("refresh: %v", err)
+	}
+	var stale *RefreshRequiredError
+	if _, err := p.Commit(ctx); !errors.As(err, &stale) {
+		t.Fatalf("failed refresh cleared refusal: %v", err)
+	}
+	if err := p.Refresh(ctx); err != nil {
+		t.Fatal(err)
 	}
 	if seq, err := p.Commit(ctx); err != nil || seq != 1 {
-		t.Fatalf("third commit = %d, %v", seq, err)
+		t.Fatalf("refreshed commit = %d, %v", seq, err)
 	}
 }
 
@@ -631,8 +641,7 @@ func TestThreeDeepOverlapKeepsTheNewestEntry(t *testing.T) {
 	}
 }
 
-// A Stage between a commit whose response was lost and its retry changes
-// the body; the retry must still recognise the stored manifest as its own.
+// A lost reply refuses new stages until the applied manifest is re-read.
 func TestALostCommitResponseFollowedByAStageIsNotASupersede(t *testing.T) {
 	ctx := context.Background()
 	s := &lostResponseStore{Store: release.NewDirStore(t.TempDir())}
@@ -641,6 +650,13 @@ func TestALostCommitResponseFollowedByAStageIsNotASupersede(t *testing.T) {
 	s.armed = true
 	if _, err := p.Commit(ctx); err == nil || errors.Is(err, ErrSuperseded) {
 		t.Fatalf("first commit err = %v, want the transport error", err)
+	}
+	var stale *RefreshRequiredError
+	if err := p.Stage(ctx, "y", []byte("2"), 0o600, false); !errors.As(err, &stale) {
+		t.Fatalf("stage before refresh: %v", err)
+	}
+	if err := p.Refresh(ctx); err != nil {
+		t.Fatal(err)
 	}
 	stage(t, p, "y", "2")
 	seq, err := p.Commit(ctx)
@@ -660,8 +676,7 @@ func TestALostCommitResponseFollowedByAStageIsNotASupersede(t *testing.T) {
 	}
 }
 
-// Two failed attempts against the same stale etag: only one can have been
-// applied, and whichever it was, the publisher recognises it.
+// Every uncertain attempt requires a read and restaging, applied or not.
 func TestTwoFailedCommitsThenAStageRecognisesTheAppliedOne(t *testing.T) {
 	ctx := context.Background()
 	s := &lostResponseStore{Store: release.NewDirStore(t.TempDir())}
@@ -671,11 +686,18 @@ func TestTwoFailedCommitsThenAStageRecognisesTheAppliedOne(t *testing.T) {
 	if _, err := p.Commit(ctx); err == nil {
 		t.Fatal("first commit should fail")
 	}
+	if err := p.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
 	stage(t, p, "y", "2")
 	s.putFail = true // the second attempt never reaches the store
 	if _, err := p.Commit(ctx); err == nil || errors.Is(err, ErrSuperseded) {
 		t.Fatalf("second commit err = %v, want the transport error", err)
 	}
+	if err := p.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	stage(t, p, "y", "2") // the failed write did not land
 	stage(t, p, "z", "3")
 	if seq, err := p.Commit(ctx); err != nil || seq != 3 {
 		t.Fatalf("third commit = %d, %v; want 3, nil", seq, err)
@@ -905,5 +927,60 @@ func TestOpenBaselineContinuesWithoutARead(t *testing.T) {
 	raw, etag, gerr := s.Get(ctx, ManifestKey(pfx))
 	if err != nil || gerr != nil || !rb.Found || string(rb.Body) != string(raw) || rb.ETag != etag {
 		t.Fatalf("restore baseline %+v: %v %v", rb.Found, err, gerr)
+	}
+}
+
+// A shadowed live entry is neither fetched nor written: its object may be
+// gone and the restore still succeeds, reporting it in Shadowed. The
+// manifest and the baseline answered are the ones read, the shadowed
+// entry still in them; tombstones are removed as ever.
+func TestRestoreRootBaselineShadowedFetchesNothingShadowed(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	p := open(t, s)
+	stage(t, p, "a.txt", "app")
+	stage(t, p, "secret", "raw")
+	stage(t, p, "gone.txt", "x")
+	commit(t, p)
+	if err := p.StageDelete("gone.txt"); err != nil {
+		t.Fatal(err)
+	}
+	commit(t, p)
+	m, _, err := Load(ctx, s, pfx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Delete(ctx, m.Entries["secret"].Object); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "gone.txt"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	asked := map[string]bool{}
+	got, st, base, err := RestoreRootBaselineShadowed(ctx, s, pfx, root, nil, func(m Manifest, path string) bool {
+		asked[path] = true
+		return path == "secret"
+	})
+	if err != nil {
+		t.Fatalf("a restore with a shadowed entry's object gone: %v", err)
+	}
+	if !reflect.DeepEqual(st.Shadowed, []string{"secret"}) || st.Written != 1 || st.Removed != 1 || asked["gone.txt"] {
+		t.Fatalf("stats %+v, asked %v", st, asked)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "secret")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a shadowed entry was written: %v", err)
+	}
+	if body, err := os.ReadFile(filepath.Join(dir, "a.txt")); err != nil || string(body) != "app" {
+		t.Fatalf("a.txt %q, %v", body, err)
+	}
+	raw, etag, err := s.Get(ctx, ManifestKey(pfx))
+	if err != nil || !base.Found || string(base.Body) != string(raw) || base.ETag != etag || got.Entries["secret"].Object == "" {
+		t.Fatalf("the baseline or manifest is not the one read: %v", err)
 	}
 }

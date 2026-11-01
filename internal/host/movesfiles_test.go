@@ -319,7 +319,8 @@ func sha(b []byte) string { s := sha256.Sum256(b); return hex.EncodeToString(s[:
 // The prepared manifest (spec §7.6, R19-1; claim rev 6.30 R18-1): one
 // create-only manifest at sequence 0 under files/g-<P>/ in the location,
 // every content object create-only at sequence 0 under the same prefix,
-// the env file and the wake state as platform items, and the binding
+// the wake state as a platform item (never the env file: durability 3a
+// Task 5), and the binding
 // {location, P, op, stamp} returned for the op journal. A different build
 // of the same generation is refused and leaves the manifest as it was.
 func TestPreparedManifestIsCreateOnlySequenceZeroAndBound(t *testing.T) {
@@ -337,9 +338,8 @@ func TestPreparedManifestIsCreateOnlySequenceZeroAndBound(t *testing.T) {
 	if err := os.Symlink("a.txt", filepath.Join(dir, "link")); err != nil {
 		t.Fatal(err)
 	}
-	x.writeEnv("K=1\n")
 	wake := hostfiles.WakeState{V: 1, Host: filesHost, Timers: []hostfiles.WakeTimer{{Name: "tick", Kind: "cron", Spec: "* * * * *", NextAt: 5}}, NextDue: 5, Replication: "hot"}
-	pm, err := x.f.BuildPrepared(ctx, filesLoc, "mv1", "mv1", 7, dir, x.envPath(), true, wake)
+	pm, err := x.f.BuildPrepared(ctx, filesLoc, "mv1", "mv1", 7, dir, x.envPath(), false, wake)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -366,8 +366,8 @@ func TestPreparedManifestIsCreateOnlySequenceZeroAndBound(t *testing.T) {
 			t.Fatalf("entry object: %+v", e)
 		}
 	}
-	if e := m.Platform[hostfiles.EnvItem]; e.SHA256 != sha([]byte("K=1\n")) || e.Seq != 0 {
-		t.Fatalf("env item: %+v", e)
+	if e, has := m.Platform[hostfiles.EnvItem]; has {
+		t.Fatalf("a prepared manifest carries an env item: %+v", e)
 	}
 	ws, found, err := hostfiles.LoadWake(ctx, x.files, prefix, m, nil)
 	if err != nil || !found || len(ws.Timers) != 1 || ws.NextDue != 5 || ws.Replication != "hot" {
@@ -377,7 +377,7 @@ func TestPreparedManifestIsCreateOnlySequenceZeroAndBound(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("changed"), 0o640); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := x.f.BuildPrepared(ctx, filesLoc, "mv1", "mv1", 7, dir, x.envPath(), true, wake); !errors.Is(err, hostfiles.ErrManifestExists) {
+	if _, err := x.f.BuildPrepared(ctx, filesLoc, "mv1", "mv1", 7, dir, x.envPath(), false, wake); !errors.Is(err, hostfiles.ErrManifestExists) {
 		t.Fatalf("second build: %v", err)
 	}
 	if again, _ := x.bucket.Current("data", pm.Key); sha(again) != pm.SHA256 {
@@ -472,7 +472,6 @@ func TestPreparedBuildBoundsEveryRead(t *testing.T) {
 	if err := os.Truncate(big, hostfiles.MaxFileBytes+1); err != nil {
 		t.Fatal(err)
 	}
-	x.writeEnv("K=1\n")
 	reads := 0
 	orig := readFileBounded
 	readFileBounded = func(root *os.Root, rel string, limit int64) ([]byte, bool, error) {
@@ -482,7 +481,7 @@ func TestPreparedBuildBoundsEveryRead(t *testing.T) {
 		return orig(root, rel, limit)
 	}
 	defer func() { readFileBounded = orig }()
-	if _, err := x.f.BuildPrepared(ctx, filesLoc, "g1", "g1", 7, dir, x.envPath(), true, hostfiles.WakeState{V: 1, Host: filesHost, Timers: []hostfiles.WakeTimer{}}); err != nil {
+	if _, err := x.f.BuildPrepared(ctx, filesLoc, "g1", "g1", 7, dir, x.envPath(), false, hostfiles.WakeState{V: 1, Host: filesHost, Timers: []hostfiles.WakeTimer{}}); err != nil {
 		t.Fatal(err)
 	}
 	m, _ := x.manifest("g1")
@@ -530,13 +529,12 @@ func TestPreparedManifestReplayReusesObjects(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("A"), 0o640); err != nil {
 		t.Fatal(err)
 	}
-	x.writeEnv("K=1\n")
 	wake := hostfiles.WakeState{V: 1, Host: filesHost, Timers: []hostfiles.WakeTimer{}}
-	first, err := x.f.BuildPrepared(ctx, filesLoc, "mv1", "mv1", 7, dir, x.envPath(), true, wake)
+	first, err := x.f.BuildPrepared(ctx, filesLoc, "mv1", "mv1", 7, dir, x.envPath(), false, wake)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := x.f.BuildPrepared(ctx, filesLoc, "mv1", "mv1", 7, dir, x.envPath(), true, wake)
+	second, err := x.f.BuildPrepared(ctx, filesLoc, "mv1", "mv1", 7, dir, x.envPath(), false, wake)
 	if err != nil {
 		t.Fatalf("replay: %v", err)
 	}
@@ -547,7 +545,7 @@ func TestPreparedManifestReplayReusesObjects(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(vs) != 4 { // three objects (a.txt, env, wake) and the manifest, one version each
+	if len(vs) != 3 { // two objects (a.txt, wake) and the manifest, one version each
 		t.Fatalf("%d versions under the prepared prefix after a replay: %+v", len(vs), vs)
 	}
 }
@@ -561,7 +559,6 @@ func TestPreparedManifestReplayReusesObjects(t *testing.T) {
 func TestEstablishCopiesTheNewestValidManifestByExactVersion(t *testing.T) {
 	x := newFilesFixture(t)
 	ctx := context.Background()
-	x.writeEnv("K=1\n")
 	x.publish("g1", func(p *hostfiles.Publisher) {
 		if err := p.Stage(ctx, "old.txt", []byte("old"), 0o600, false); err != nil {
 			t.Fatal(err)
@@ -571,7 +568,7 @@ func TestEstablishCopiesTheNewestValidManifestByExactVersion(t *testing.T) {
 		if err := p.Stage(ctx, "a.txt", []byte("A"), 0o600, false); err != nil {
 			t.Fatal(err)
 		}
-		if err := p.StagePlatform(ctx, hostfiles.EnvItem, []byte("K=1\n")); err != nil {
+		if err := p.StagePlatform(ctx, instancekey.AdoptionItem, []byte("K=1\n")); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -582,8 +579,9 @@ func TestEstablishCopiesTheNewestValidManifestByExactVersion(t *testing.T) {
 	if err := x.f.Establish(ctx, o, launchInputs("g3"), x); err != nil {
 		t.Fatal(err)
 	}
-	// One fence for the manifest's write (the unchanged env file takes no
-	// new object) and the local effect.
+	// One fence for the manifest's write and the local effect. With no env
+	// file on disk, the adoption item g1 carries is
+	// dropped, at the next sequence (durability 3a Task 5).
 	if x.workRan != 2 {
 		t.Fatalf("work ran %d times", x.workRan)
 	}
@@ -591,11 +589,11 @@ func TestEstablishCopiesTheNewestValidManifestByExactVersion(t *testing.T) {
 	if !found {
 		t.Fatal("no manifest under g3")
 	}
-	if m.Seq != 3 || len(m.Entries) != 2 || m.Entries["a.txt"].Object != g1.Entries["a.txt"].Object || m.Entries["old.txt"].Object != g1.Entries["old.txt"].Object {
+	if m.Seq != 4 || len(m.Entries) != 2 || m.Entries["a.txt"].Object != g1.Entries["a.txt"].Object || m.Entries["old.txt"].Object != g1.Entries["old.txt"].Object {
 		t.Fatalf("copied manifest: %+v", m)
 	}
-	if e := m.Platform[hostfiles.EnvItem]; e.Object != g1.Platform[hostfiles.EnvItem].Object {
-		t.Fatalf("the unchanged env file took a new object: %+v", e)
+	if e, has := m.Platform[hostfiles.EnvItem]; has {
+		t.Fatalf("the baseline's raw env item was carried forward: %+v", e)
 	}
 	want := hostfiles.ManifestKey(movesFilesPrefix(filesLoc, "g1")) + "@" + x.bucket.LatestID("data", hostfiles.ManifestKey(movesFilesPrefix(filesLoc, "g1")))
 	found = false
@@ -612,7 +610,7 @@ func TestEstablishCopiesTheNewestValidManifestByExactVersion(t *testing.T) {
 	if err := x.f.Establish(ctx, o, launchInputs("g3"), x); err != nil {
 		t.Fatalf("repeat: %v", err)
 	}
-	if again, _ := x.manifest("g3"); again.Seq != 3 {
+	if again, _ := x.manifest("g3"); again.Seq != 4 {
 		t.Fatalf("the repeat replaced the manifest: seq %d", again.Seq)
 	}
 }
@@ -630,12 +628,11 @@ func TestEstablishCopiesTheNewestValidManifestByExactVersion(t *testing.T) {
 func TestEstablishKeepsOriginsPastAdmissionPruning(t *testing.T) {
 	x := newFilesFixture(t)
 	ctx := context.Background()
-	x.writeEnv("K=1\n")
 	prev := x.publish("g1", func(p *hostfiles.Publisher) {
 		if err := p.Stage(ctx, "a.txt", []byte("A"), 0o600, false); err != nil {
 			t.Fatal(err)
 		}
-		if err := p.StagePlatform(ctx, hostfiles.EnvItem, []byte("K=1\n")); err != nil {
+		if err := p.StagePlatform(ctx, instancekey.AdoptionItem, []byte("K=1\n")); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -730,27 +727,46 @@ func (s *replacingStore) Get(ctx context.Context, key string) ([]byte, string, e
 	return body, etag, err
 }
 
-// preparedFixture builds a prepared manifest for mv1 with its binding
-// journalled, the env file carrying the minted key, and the probe's
-// observation and inputs.
-func preparedFixture(t *testing.T) (*filesFixture, preparedManifest, hostclaim.Observed, ClaimLaunchInputs) {
+// preparedFixture builds a prepared manifest for mv1 as a build before
+// durability 3a wrote it (a.txt, the wake state and a raw env item), with
+// its binding journalled, no env file on disk (Establish refuses a present
+// one), and the probe's observation and inputs. The establishment drops the
+// adoption item at sequence 1, so it writes, and a replay is held to that.
+func preparedFixture(t *testing.T, rawItems ...string) (*filesFixture, preparedManifest, hostclaim.Observed, ClaimLaunchInputs) {
 	t.Helper()
 	x := newFilesFixture(t)
 	ctx := context.Background()
-	dir := filepath.Join(x.dir, filesHost)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("A"), 0o640); err != nil {
-		t.Fatal(err)
-	}
-	x.writeEnv("K=1\n")
-	pm, err := x.f.BuildPrepared(ctx, filesLoc, "mv1", "mv1", 7, dir, x.envPath(), true, hostfiles.WakeState{V: 1, Host: filesHost, Timers: []hostfiles.WakeTimer{}})
+	prefix := movesFilesPrefix(filesLoc, "mv1")
+	p, err := hostfiles.NewPrepared(createOnlyStore{data: x.bucket, bucket: "data"}, prefix)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := p.Stage(ctx, "a.txt", []byte("A"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.StagePlatform(ctx, instancekey.AdoptionItem, []byte(`{"v":2}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.StagePlatform(ctx, hostfiles.WakeItem, mustJSON(t, hostfiles.WakeState{V: 1, Host: filesHost, Timers: []hostfiles.WakeTimer{}})); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range rawItems {
+		var err error
+		if name == hostfiles.EnvItem {
+			err = p.StagePlatform(ctx, name, []byte("historical"))
+		} else {
+			err = p.Stage(ctx, name, []byte("historical"), 0600)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, raw, version, err := p.Commit(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pm := preparedManifest{Key: hostfiles.ManifestKey(prefix), SHA256: sha(raw), Version: version, Op: "mv1", Stamp: 7}
 	x.journal("mv1", pm)
-	x.writeEnv("K=1\nCARLOS_INSTANCE_KEY=abc\n")
 	o := servingObserved("mv1", "cur:ie:@root:ie", "mv1:uk:cur:ie")
 	o.Claim.Op = hostclaim.Op{Kind: hostclaim.KindLanding, ID: "mv1", Phase: "probing", Exec: "uk-box", Participants: []string{"ie-box", "uk-box"}, Intent: map[string]string{"to": "uk", "source": "ie-box", "target": "uk-box"}}
 	o = x.observe(o, "mv1")
@@ -784,30 +800,21 @@ func TestEstablishPublishesOnlyOverTheBytesItChecked(t *testing.T) {
 }
 
 // A prepared replay is accepted only as exactly what this establishment
-// would have written (fix round 2 finding 6, fix round 3): from the
-// prepared baseline and the establishment's own operations, the env
-// object at the sequence after the prepared one, the manifest at that
-// sequence, the carried set the admitted one, the entries and other
-// platform items unchanged, the adoption item gone; and the env object
-// present at its key with the env's digest. Nothing is taken from the
-// replay's own numbers. With correct Origins, an env entry under another
-// location or generation, of the wrong size, torn, or at a fabricated
-// sequence (99, or 2 where the establishment writes 1) whose object does
-// not exist, is refused and left as it is. The genuine replay is accepted
-// and writes nothing.
+// would have written (fix round 2 finding 6, fix round 3; durability 3a
+// Task 5): from the prepared baseline and the establishment's own
+// operations, the prepared adoption item dropped at the
+// sequence after the prepared one, the manifest at that sequence, the
+// carried set the admitted one, the entries and other platform items
+// unchanged, no adoption item. Nothing is taken from the replay's own
+// numbers. A replay that still carries an env entry (anywhere, of any
+// shape), or sits at a fabricated sequence (99, or 2 where the
+// establishment writes 1), is refused and left as it is. The genuine
+// replay is accepted and writes nothing.
 func TestEstablishRefusesAForeignEnvEntryOnPreparedReplay(t *testing.T) {
 	x, pm, o, in := preparedFixture(t)
 	ctx := context.Background()
 	envBytes := []byte("K=1\nCARLOS_INSTANCE_KEY=abc\n")
 	envSHA := sha(envBytes)
-	raw, err := x.bucket.GetVersion(ctx, "data", pm.Key, pm.Version)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var prepared hostfiles.Manifest
-	if err := json.Unmarshal(raw, &prepared); err != nil {
-		t.Fatal(err)
-	}
 	// The genuine establishment first: what this box writes, and the set it
 	// carries, are the shape every replay is held to.
 	if err := x.f.Establish(ctx, o, in, x); err != nil {
@@ -815,26 +822,28 @@ func TestEstablishRefusesAForeignEnvEntryOnPreparedReplay(t *testing.T) {
 	}
 	genuine, _ := x.manifest("mv1")
 	genuineRaw, _ := x.bucket.Current("data", pm.Key)
-	if genuine.Seq != 1 || genuine.Platform[hostfiles.EnvItem].Seq != 1 || len(genuine.Origins) == 0 {
+	if _, has := genuine.Platform[hostfiles.EnvItem]; genuine.Seq != 1 || has || len(genuine.Origins) == 0 {
 		t.Fatalf("the genuine establishment: %+v", genuine)
 	}
 	under := func(prefix string, seq int64) string { return fmt.Sprintf("%sobjects/%016d-%s", prefix, seq, envSHA) }
 	for name, tc := range map[string]struct {
 		seq   int64
-		entry hostfiles.Entry
+		entry *hostfiles.Entry
 	}{
-		"another location":         {1, hostfiles.Entry{Object: under("instances/other/files/g-mv1/", 1), SHA256: envSHA, Size: int64(len(envBytes)), Mode: 0o600, Seq: 1}},
-		"another generation":       {1, hostfiles.Entry{Object: under(movesFilesPrefix(filesLoc, "cur"), 1), SHA256: envSHA, Size: int64(len(envBytes)), Mode: 0o600, Seq: 1}},
-		"the wrong size":           {1, hostfiles.Entry{Object: under(movesFilesPrefix(filesLoc, "mv1"), 1), SHA256: envSHA, Size: 3, Mode: 0o600, Seq: 1}},
-		"torn":                     {1, hostfiles.Entry{Object: under(movesFilesPrefix(filesLoc, "mv1"), 1), SHA256: envSHA, Size: int64(len(envBytes)), Mode: 0o600, Seq: 1, Torn: true}},
-		"a fabricated sequence 99": {99, hostfiles.Entry{Object: under(movesFilesPrefix(filesLoc, "mv1"), 99), SHA256: envSHA, Size: int64(len(envBytes)), Mode: 0o600, Seq: 99}},
-		"a fabricated sequence 2":  {2, hostfiles.Entry{Object: under(movesFilesPrefix(filesLoc, "mv1"), 2), SHA256: envSHA, Size: int64(len(envBytes)), Mode: 0o600, Seq: 2}},
+		"an env entry under the generation":   {1, &hostfiles.Entry{Object: under(movesFilesPrefix(filesLoc, "mv1"), 1), SHA256: envSHA, Size: int64(len(envBytes)), Mode: 0o600, Seq: 1}},
+		"an env entry under another location": {1, &hostfiles.Entry{Object: under("instances/other/files/g-mv1/", 1), SHA256: envSHA, Size: int64(len(envBytes)), Mode: 0o600, Seq: 1}},
+		"an env entry of another generation":  {1, &hostfiles.Entry{Object: under(movesFilesPrefix(filesLoc, "cur"), 1), SHA256: envSHA, Size: int64(len(envBytes)), Mode: 0o600, Seq: 1}},
+		"a torn env entry":                    {1, &hostfiles.Entry{Object: under(movesFilesPrefix(filesLoc, "mv1"), 1), SHA256: envSHA, Size: int64(len(envBytes)), Mode: 0o600, Seq: 1, Torn: true}},
+		"a fabricated sequence 99":            {99, nil},
+		"a fabricated sequence 2":             {2, nil},
 	} {
-		bumped := hostfiles.Manifest{V: hostfiles.ManifestVersion, Seq: tc.seq, Entries: prepared.Entries, Platform: map[string]hostfiles.Entry{}, Origins: genuine.Origins}
-		for k, v := range prepared.Platform {
+		bumped := hostfiles.Manifest{V: hostfiles.ManifestVersion, Seq: tc.seq, Entries: genuine.Entries, Platform: map[string]hostfiles.Entry{}, Origins: genuine.Origins}
+		for k, v := range genuine.Platform {
 			bumped.Platform[k] = v
 		}
-		bumped.Platform[hostfiles.EnvItem] = tc.entry
+		if tc.entry != nil {
+			bumped.Platform[hostfiles.EnvItem] = *tc.entry
+		}
 		body := mustJSON(t, bumped)
 		x.bucket.Put("data", pm.Key, body)
 		if err := x.f.Establish(ctx, o, in, x); err == nil {
@@ -844,20 +853,6 @@ func TestEstablishRefusesAForeignEnvEntryOnPreparedReplay(t *testing.T) {
 			t.Fatalf("%s: the manifest was replaced: %s", name, cur)
 		}
 	}
-	// The genuine bytes with their env object gone, or corrupt at its key
-	// (other bytes, the entry's digest and size no longer its own): refused
-	// too. The object is read and verified before a replay is accepted.
-	envObject := genuine.Platform[hostfiles.EnvItem].Object
-	x.bucket.Put("data", pm.Key, genuineRaw)
-	x.bucket.BareDelete("data", envObject)
-	if err := x.f.Establish(ctx, o, in, x); err == nil {
-		t.Fatal("accepted a replay whose env object is gone")
-	}
-	x.bucket.Put("data", envObject, []byte("K=corrupt\nCARLOS_INSTANCE_KEY=abc"))
-	if err := x.f.Establish(ctx, o, in, x); err == nil {
-		t.Fatal("accepted a replay whose env object is corrupt")
-	}
-	x.bucket.Put("data", envObject, envBytes)
 	// The genuine replay is accepted and writes nothing.
 	x.bucket.Put("data", pm.Key, genuineRaw)
 	seq1 := x.bucket.LatestID("data", pm.Key)
@@ -898,7 +893,6 @@ func (s *stallingStore) Put(ctx context.Context, key string, body []byte, ifMatc
 func TestEstablishPublishesOutsideTheStartsWork(t *testing.T) {
 	x := newFilesFixture(t)
 	ctx := context.Background()
-	x.writeEnv("K=1\n")
 	x.publish("g1", func(p *hostfiles.Publisher) {
 		if err := p.Stage(ctx, "a.txt", []byte("A"), 0o600, false); err != nil {
 			t.Fatal(err)
@@ -938,12 +932,11 @@ func TestEstablishPublishesOutsideTheStartsWork(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the establishment never completed")
 	}
-	if m, found := x.manifest("g2"); !found || m.Seq != 2 { // g1's one entry, then the env object
+	if m, found := x.manifest("g2"); !found || m.Seq != 1 { // g1's one entry; no env file (durability 3a)
 		t.Fatalf("g2: %+v %v", m, found)
 	}
-	// Two fences (the env object, the manifest), the probe above and the
-	// local effect.
-	if x.workRan != 4 {
+	// One fence (the manifest), the probe above and the local effect.
+	if x.workRan != 3 {
 		t.Fatalf("work ran %d times", x.workRan)
 	}
 }
@@ -958,7 +951,6 @@ func TestEstablishPublishesOutsideTheStartsWork(t *testing.T) {
 func TestEstablishRefusesANeverAdmittedOrigin(t *testing.T) {
 	x := newFilesFixture(t)
 	ctx := context.Background()
-	x.writeEnv("K=1\n")
 	g1 := x.publish("g1", func(p *hostfiles.Publisher) {
 		if err := p.Stage(ctx, "a.txt", []byte("A"), 0o600, false); err != nil {
 			t.Fatal(err)
@@ -1015,8 +1007,8 @@ func TestEstablishRefusesANeverAdmittedOrigin(t *testing.T) {
 		t.Fatalf("carried only: %v", err)
 	}
 	m3, _ := x.manifest("g3")
-	if want := []string{movesFilesPrefix(filesLoc, "g1"), movesFilesPrefix(filesLoc, "g2"), movesFilesPrefix(filesLoc, "g3")}; !reflect.DeepEqual(m3.Origins, want) {
-		t.Fatalf("g3 origins %v, want %v (the env object under g2 is referenced; the hint is not)", m3.Origins, want)
+	if want := []string{movesFilesPrefix(filesLoc, "g1"), movesFilesPrefix(filesLoc, "g3")}; !reflect.DeepEqual(m3.Origins, want) {
+		t.Fatalf("g3 origins %v, want %v (no entry references g2; the hint is not carried)", m3.Origins, want)
 	}
 }
 
@@ -1028,7 +1020,6 @@ func TestEstablishRefusesANeverAdmittedOrigin(t *testing.T) {
 func TestEstablishSeedsALegacyLocationsOriginSet(t *testing.T) {
 	x := newFilesFixture(t)
 	ctx := context.Background()
-	x.writeEnv("K=1\n")
 	legacy := "instances/" + filesHost
 	loc := func(gen string) string { return movesFilesPrefix(legacy, gen) }
 	p, err := hostfiles.Open(ctx, x.files, loc("g1"))
@@ -1105,7 +1096,6 @@ func TestEstablishProvesEveryOriginThroughTheProof(t *testing.T) {
 	} {
 		t.Run("a chain prefix, "+name, func(t *testing.T) {
 			x := newFilesFixture(t)
-			x.writeEnv("K=1\n")
 			x.publish("g1", func(p *hostfiles.Publisher) {
 				if err := p.Stage(ctx, "a.txt", []byte("A"), 0o600, false); err != nil {
 					t.Fatal(err)
@@ -1162,7 +1152,6 @@ func TestEstablishProvesEveryOriginThroughTheProof(t *testing.T) {
 func TestClaimProofRefusesAFreeStandingGeneration(t *testing.T) {
 	ctx := context.Background()
 	x := newFilesFixture(t)
-	x.writeEnv("K=1\n")
 	x.publish("g1", func(p *hostfiles.Publisher) {
 		if err := p.Stage(ctx, "a.txt", []byte("A"), 0o600, false); err != nil {
 			t.Fatal(err)
@@ -1217,7 +1206,6 @@ func (c *countingProof) Proven(_ context.Context, _ hostclaim.Observed, _ hostcl
 func TestEstablishProvesAndCarriesOnlyReferencedOrigins(t *testing.T) {
 	x := newFilesFixture(t)
 	ctx := context.Background()
-	x.writeEnv("K=1\n")
 	// g5's object, referenced by the live manifest at g1 through a carried
 	// entry; g7 is a hint nothing references and nothing can prove.
 	g5obj := movesFilesPrefix(filesLoc, "g5") + "objects/0000000000000001-" + sha([]byte("F"))
@@ -1315,7 +1303,6 @@ func TestRecoveryEstablishesFromTheRecordedSourceGeneration(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			x := newFilesFixture(t)
-			x.writeEnv("K=1\n")
 			src := x.publish("src", func(p *hostfiles.Publisher) {
 				if err := p.Stage(ctx, "a.txt", []byte("A"), 0o600, false); err != nil {
 					t.Fatal(err)
@@ -1333,7 +1320,6 @@ func TestRecoveryEstablishesFromTheRecordedSourceGeneration(t *testing.T) {
 			}
 			// The proof has the final say over src_gen.
 			y := newFilesFixture(t)
-			y.writeEnv("K=1\n")
 			y.publish("src", func(p *hostfiles.Publisher) {
 				if err := p.Stage(ctx, "a.txt", []byte("A"), 0o600, false); err != nil {
 					t.Fatal(err)
@@ -1348,7 +1334,6 @@ func TestRecoveryEstablishesFromTheRecordedSourceGeneration(t *testing.T) {
 	// A legacy source: src_gen "" names no files generation; nothing to
 	// establish from, and never a bootstrap.
 	x := newFilesFixture(t)
-	x.writeEnv("K=1\n")
 	if err := x.f.Establish(ctx, recoveryObserved(hostclaim.KindRestoring, "", "mv1", "r1"), launchInputs("r1"), x); !errors.Is(err, hostfiles.ErrNoEvidence) {
 		t.Fatalf("a legacy source: %v", err)
 	}
@@ -1392,7 +1377,6 @@ func TestRecoveryRestartTakesTheNewestRecoveryManifest(t *testing.T) {
 		for name, withSource := range map[string]bool{"source present": true, "source absent": false} {
 			t.Run(name, func(t *testing.T) {
 				x := newFilesFixture(t)
-				x.writeEnv("K=1\n")
 				if withSource {
 					publish(x, "src", "A")
 				}
@@ -1411,7 +1395,6 @@ func TestRecoveryRestartTakesTheNewestRecoveryManifest(t *testing.T) {
 	for name, kind := range map[string]string{"a clean return": hostclaim.KindRestoring, "a revert": hostclaim.KindReverting} {
 		t.Run(name+" after a newer recovery publication", func(t *testing.T) {
 			x := newFilesFixture(t)
-			x.writeEnv("K=1\n")
 			publish(x, "src", "A")
 			newer := publish(x, "r1", "C") // the earlier recovery admission's publication
 			o := x.observe(recoveryRestartObserved(kind, "r1", "r2"), "r1", "r2")
@@ -1428,7 +1411,6 @@ func TestRecoveryRestartTakesTheNewestRecoveryManifest(t *testing.T) {
 		// The second cold admission restores from the rollback generation,
 		// the third from its certified descendant (the second's publication).
 		x := newFilesFixture(t)
-		x.writeEnv("K=1\n")
 		publish(x, "src", "A")
 		rb := publish(x, "rb1", "B")
 		o := recoveryRestartObserved(hostclaim.KindRestoring, "rb1", "r2")
@@ -1456,7 +1438,6 @@ func TestRecoveryRestartTakesTheNewestRecoveryManifest(t *testing.T) {
 		// source: with no manifest in its lineage it refuses rather than
 		// publishing the source's older files.
 		x := newFilesFixture(t)
-		x.writeEnv("K=1\n")
 		publish(x, "src", "A")
 		o := recoveryRestartObserved(hostclaim.KindRestoring, "rb1", "r2")
 		o.Claim.Op.Journal[moves.JournalReturnSeal] = "sealed"
@@ -1470,7 +1451,6 @@ func TestRecoveryRestartTakesTheNewestRecoveryManifest(t *testing.T) {
 	})
 	t.Run("a first admission with no recovery manifest bridges from src_gen", func(t *testing.T) {
 		x := newFilesFixture(t)
-		x.writeEnv("K=1\n")
 		src := publish(x, "src", "A")
 		o := x.observe(recoveryObserved(hostclaim.KindRestoring, "src", "mv1", "r1"), "src", "r1")
 		if err := x.f.Establish(ctx, o, launchInputs("r1"), x); err != nil {
@@ -1493,28 +1473,26 @@ func TestRecoveryRestartTakesTheNewestRecoveryManifest(t *testing.T) {
 func TestPreparedReplayOrdersOriginsLikeTheCarriedSet(t *testing.T) {
 	x := newFilesFixture(t)
 	ctx := context.Background()
-	x.writeEnv("K=1\n")
 	oldObj := movesFilesPrefix(filesLoc, "mv1-old") + "objects/0000000000000001-" + sha([]byte("O"))
 	x.bucket.Put("data", oldObj, []byte("O"))
 	newObj := movesFilesPrefix(filesLoc, "mv1") + "objects/0000000000000000-" + sha([]byte("A"))
 	x.bucket.Put("data", newObj, []byte("A"))
-	envObj := movesFilesPrefix(filesLoc, "mv1") + "objects/0000000000000000-" + sha([]byte("K=1\n"))
-	x.bucket.Put("data", envObj, []byte("K=1\n"))
+	adoptionObj := movesFilesPrefix(filesLoc, "mv1") + "objects/0000000000000000-" + sha([]byte("K=1\n"))
+	x.bucket.Put("data", adoptionObj, []byte("K=1\n"))
 	prepared := hostfiles.Manifest{V: hostfiles.ManifestVersion, Seq: 0,
 		Entries:  map[string]hostfiles.Entry{"a.txt": {Object: newObj, SHA256: sha([]byte("A")), Size: 1, Mode: 0o600, Seq: 0}, "old.txt": {Object: oldObj, SHA256: sha([]byte("O")), Size: 1, Mode: 0o600, Seq: 1}},
-		Platform: map[string]hostfiles.Entry{hostfiles.EnvItem: {Object: envObj, SHA256: sha([]byte("K=1\n")), Size: 4, Mode: 0o600, Seq: 0}},
+		Platform: map[string]hostfiles.Entry{instancekey.AdoptionItem: {Object: adoptionObj, SHA256: sha([]byte("K=1\n")), Size: 4, Mode: 0o600, Seq: 0}},
 		Origins:  []string{movesFilesPrefix(filesLoc, "mv1-old"), movesFilesPrefix(filesLoc, "mv1")}}
 	raw := mustJSON(t, prepared)
 	key := hostfiles.ManifestKey(movesFilesPrefix(filesLoc, "mv1"))
 	version := x.bucket.Put("data", key, raw)
 	x.journal("mv1", preparedManifest{Key: key, SHA256: sha(raw), Version: version, Op: "mv1", Stamp: 7})
-	x.writeEnv("K=1\nCARLOS_INSTANCE_KEY=abc\n")
 	o := servingObserved("mv1", "cur:ie:@root:ie", "mv1:uk:cur:ie")
 	o.Claim.Op = hostclaim.Op{Kind: hostclaim.KindLanding, ID: "mv1", Phase: "probing", Exec: "uk-box", Participants: []string{"ie-box", "uk-box"}, Intent: map[string]string{"to": "uk", "source": "ie-box", "target": "uk-box"}}
 	o = x.observe(o, "mv1", "mv1-old")
 	in := launchInputs("mv1")
 	in.Prepared = true
-	x.workErr, x.workErrAt = errors.New("crash before the local effect"), 3
+	x.workErr, x.workErrAt = errors.New("crash before the local effect"), 2 // the manifest's fence, then the local effect
 	if err := x.f.Establish(ctx, o, in, x); err == nil {
 		t.Fatal("the crash was not reported")
 	}
@@ -1532,23 +1510,20 @@ func TestPreparedReplayOrdersOriginsLikeTheCarriedSet(t *testing.T) {
 	}
 }
 
-// The instance key rule (O1'): the manifest Establish leaves carries the
-// env file with exactly the bytes on disk when it runs, staged and
-// committed before it returns, and no adoption item; the local adoption
-// record is removed under the start's work. Establish never writes the
-// env file. A work that refuses leaves everything as it was.
-func TestEstablishCarriesTheEnvBytesAndDropsTheAdoptionItem(t *testing.T) {
+// The instance key rule (O1'), as durability 3a Task 5 leaves it: with no
+// env file on disk, the manifest Establish leaves carries neither the raw
+// env item nor the adoption item its clean baseline held, and the local
+// adoption record is removed under the start's work. Establish never
+// writes the env file. A work that refuses leaves everything as it was.
+// (A present env file refuses: TestEstablishRefusesAPresentEnvBeforeAnyWrite.)
+func TestEstablishDropsTheAdoptionItemFromCleanBaseline(t *testing.T) {
 	x := newFilesFixture(t)
 	ctx := context.Background()
 	x.publish("g1", func(p *hostfiles.Publisher) {
-		if err := p.StagePlatform(ctx, hostfiles.EnvItem, []byte("K=old\n")); err != nil {
-			t.Fatal(err)
-		}
 		if err := p.StagePlatform(ctx, instancekey.AdoptionItem, []byte(`{"v":2}`)); err != nil {
 			t.Fatal(err)
 		}
 	})
-	x.writeEnv("K=new\nCARLOS_INSTANCE_KEY=abc\n")
 	adoption := filepath.Join(x.dir, filesHost+instancekey.AdoptionSuffix)
 	if err := os.WriteFile(adoption, []byte(`{"v":2}`), 0o600); err != nil {
 		t.Fatal(err)
@@ -1572,13 +1547,8 @@ func TestEstablishCarriesTheEnvBytesAndDropsTheAdoptionItem(t *testing.T) {
 	if !found {
 		t.Fatal("no manifest under g2")
 	}
-	e := m.Platform[hostfiles.EnvItem]
-	if e.SHA256 != sha([]byte("K=new\nCARLOS_INSTANCE_KEY=abc\n")) || !strings.HasPrefix(e.Object, movesFilesPrefix(filesLoc, "g2")+"objects/") {
-		t.Fatalf("env item: %+v", e)
-	}
-	got, err := hostfiles.ReadPlatform(ctx, x.files, movesFilesPrefix(filesLoc, "g2"), m, hostfiles.EnvItem, nil)
-	if err != nil || string(got) != "K=new\nCARLOS_INSTANCE_KEY=abc\n" {
-		t.Fatalf("env bytes: %q %v", got, err)
+	if e, has := m.Platform[hostfiles.EnvItem]; has {
+		t.Fatalf("the baseline's raw env item was carried forward: %+v", e)
 	}
 	if _, has := m.Platform[instancekey.AdoptionItem]; has {
 		t.Fatal("the adoption item was carried into the new generation")
@@ -1586,19 +1556,8 @@ func TestEstablishCarriesTheEnvBytesAndDropsTheAdoptionItem(t *testing.T) {
 	if _, err := os.Stat(adoption); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("the local adoption record remains: %v", err)
 	}
-	if disk, _ := os.ReadFile(x.envPath()); string(disk) != "K=new\nCARLOS_INSTANCE_KEY=abc\n" {
-		t.Fatalf("Establish wrote the env file: %q", disk)
-	}
-	// Without an env file on disk there is nothing to carry: an error, and
-	// no manifest.
-	if err := os.Remove(x.envPath()); err != nil {
-		t.Fatal(err)
-	}
-	if err := x.f.Establish(ctx, servingObserved("g3", "g1:uk:@root:uk", "g2:uk:g1:uk", "g3:uk:g2:uk"), launchInputs("g3"), x); err == nil {
-		t.Fatal("established without an env file")
-	}
-	if _, found := x.manifest("g3"); found {
-		t.Fatal("a manifest was written without the env file")
+	if _, err := os.Lstat(x.envPath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Establish wrote the env file: %v", err)
 	}
 }
 
@@ -1611,7 +1570,6 @@ func TestEstablishCarriesTheEnvBytesAndDropsTheAdoptionItem(t *testing.T) {
 func TestEstablishNeverBootstrapsEmpty(t *testing.T) {
 	x := newFilesFixture(t)
 	ctx := context.Background()
-	x.writeEnv("K=1\n")
 	o := servingObserved("g3", "g1:uk:@root:uk", "g2:uk:g1:uk", "g3:uk:g2:uk")
 	// No manifest anywhere, no evidence.
 	if err := x.f.Establish(ctx, o, launchInputs("g3"), x); !errors.Is(err, hostfiles.ErrNoEvidence) {
@@ -1661,12 +1619,12 @@ func TestEstablishNeverBootstrapsEmpty(t *testing.T) {
 // The one empty start besides the claim's own bootstrap (in.Empty after
 // EmptyAuthority): the pin evidences a host that never published files
 // (region HA stage B's rule, hostfiles.PinnedFiles). Then the generation
-// starts from no manifest, carrying only the env file. The claim's empty
+// starts from no manifest, carrying nothing (no env file: durability 3a
+// Task 5 refuses a present one). The claim's empty
 // bootstrap reads no chain at all.
 func TestEstablishHostThatNeverPublishedFiles(t *testing.T) {
 	x := newFilesFixture(t)
 	ctx := context.Background()
-	x.writeEnv("K=1\n")
 	x.f.Evidence = func(context.Context, hostclaim.Observed) (hostfiles.PinnedFiles, bool, error) {
 		return hostfiles.PinnedFiles{}, true, nil
 	}
@@ -1675,7 +1633,7 @@ func TestEstablishHostThatNeverPublishedFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	m, found := x.manifest("g3")
-	if !found || m.Seq != 1 || len(m.Entries) != 0 || len(m.Platform) != 1 || m.Platform[hostfiles.EnvItem].SHA256 != sha([]byte("K=1\n")) {
+	if !found || m.Seq != 0 || len(m.Entries) != 0 || len(m.Platform) != 0 {
 		t.Fatalf("never-published bootstrap: %+v %v", m, found)
 	}
 	// The claim's own empty bootstrap: a created incarnation before its
@@ -1687,7 +1645,7 @@ func TestEstablishHostThatNeverPublishedFiles(t *testing.T) {
 	if err := x.f.Establish(ctx, empty, in, x); err != nil {
 		t.Fatal(err)
 	}
-	if m, found := x.manifest("g1"); !found || m.Seq != 1 || len(m.Entries) != 0 || len(x.data.reads) != 0 {
+	if m, found := x.manifest("g1"); !found || m.Seq != 0 || len(m.Entries) != 0 || len(x.data.reads) != 0 {
 		t.Fatalf("empty bootstrap: %+v %v reads %v", m, found, x.data.reads)
 	}
 }
@@ -1723,39 +1681,21 @@ func (x *filesFixture) journalRaw(generation, value string) {
 //
 // A crash after the commit and before the local effect leaves the key at
 // sequence 1: the retry recognises its own establishment (the same
-// entries, the env bytes on disk, no adoption item) and writes nothing. A
+// entries, the older build's raw env item dropped, no adoption item) and
+// writes nothing. A
 // binding whose digest is not the exact version's, a current manifest that
 // is neither the prepared one nor this box's establishment of it, a
 // missing binding and a missing manifest all refuse before any write.
 func TestEstablishOnThePreparedGenerationContinuesFromSequenceZero(t *testing.T) {
-	x := newFilesFixture(t)
+	x, pm, o, in := preparedFixture(t)
 	ctx := context.Background()
-	dir := filepath.Join(x.dir, filesHost)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("A"), 0o640); err != nil {
-		t.Fatal(err)
-	}
-	x.writeEnv("K=1\n")
-	pm, err := x.f.BuildPrepared(ctx, filesLoc, "mv1", "mv1", 7, dir, x.envPath(), true, hostfiles.WakeState{V: 1, Host: filesHost, Timers: []hostfiles.WakeTimer{}})
-	if err != nil {
-		t.Fatal(err)
-	}
 	if pm.Version == "" || pm.Version != x.bucket.LatestID("data", pm.Key) {
 		t.Fatalf("the binding's version %q is not the manifest's exact version %q", pm.Version, x.bucket.LatestID("data", pm.Key))
 	}
-	x.journal("mv1", pm)
-	x.writeEnv("K=1\nCARLOS_INSTANCE_KEY=abc\n")
-	o := servingObserved("mv1", "cur:ie:@root:ie", "mv1:uk:cur:ie")
-	o.Claim.Op = hostclaim.Op{Kind: hostclaim.KindLanding, ID: "mv1", Phase: "probing", Exec: "uk-box", Participants: []string{"ie-box", "uk-box"}, Intent: map[string]string{"to": "uk", "source": "ie-box", "target": "uk-box"}}
-	o = x.observe(o, "mv1")
-	in := launchInputs("mv1")
-	in.Prepared = true
 	// The first attempt crashes after the commit, before the local effect:
-	// the env object and the manifest are each fenced by one With, the
-	// local effect is the third, which refuses.
-	x.workErr, x.workErrAt = errors.New("crash after the commit"), 3
+	// the manifest (which drops the prepared adoption item) is fenced
+	// by one With, the local effect is the second, which refuses.
+	x.workErr, x.workErrAt = errors.New("crash after the commit"), 2
 	if err := x.f.Establish(ctx, o, in, x); err == nil {
 		t.Fatal("the crash was not reported")
 	}
@@ -1770,7 +1710,7 @@ func TestEstablishOnThePreparedGenerationContinuesFromSequenceZero(t *testing.T)
 		t.Fatalf("retry: %v", err)
 	}
 	m, found = x.manifest("mv1")
-	if !found || m.Seq != 1 || m.Entries["a.txt"].Seq != 0 || m.Platform[hostfiles.EnvItem].SHA256 != sha([]byte("K=1\nCARLOS_INSTANCE_KEY=abc\n")) {
+	if _, has := m.Platform[hostfiles.EnvItem]; !found || m.Seq != 1 || m.Entries["a.txt"].Seq != 0 || has {
 		t.Fatalf("after the probe's establishment: %+v %v", m, found)
 	}
 	if x.bucket.LatestID("data", pm.Key) != seq1 {

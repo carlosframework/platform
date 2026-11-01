@@ -85,10 +85,11 @@ func TestValidateJudgesTheJournalsExtraNames(t *testing.T) {
 
 // UnattributedEntries names what no host on the box owns and the
 // platform did not make: the shared directories a flat app with cwd /
-// wrote, which no move can take.
+// wrote, which no move can take. The escrow ledgers (.escrow) are the
+// platform's own.
 func TestUnattributedEntriesSkipsHostsAndPlatformNames(t *testing.T) {
 	dd := t.TempDir()
-	for _, name := range []string{"blobs", "registry.db", "layout", ".instances", "instances", ".offline-moves", host, host + "-blobs", "cache.tmp"} {
+	for _, name := range []string{"blobs", "registry.db", "layout", ".instances", "instances", ".offline-moves", ".escrow", host, host + "-blobs", "cache.tmp"} {
 		if err := os.MkdirAll(filepath.Join(dd, name), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -167,28 +168,5 @@ func TestScanExtrasLeavesAnotherHostsPlatformFilesAlone(t *testing.T) {
 	}
 	if j := strings.Join(logged, "\n"); !strings.Contains(j, host+".au.env ("+host+".au's)") || strings.Contains(j, host+".au.env ("+host+".au's, which") {
 		t.Errorf("a host with a row is reported wrongly:\n%s", j)
-	}
-}
-
-func TestFixedShapeHostReadsEveryPlatformShape(t *testing.T) {
-	for name, want := range map[string]string{
-		"a.example.com.env":                      "a.example.com",
-		"a.example.com.db":                       "a.example.com",
-		"a.example.com.db-wal":                   "a.example.com",
-		"a.example.com.db-shm":                   "a.example.com",
-		"a.example.com.config.env":               "a.example.com",
-		"a.example.com-sidecar.env":              "a.example.com",
-		"a.example.com.db.corrupt":               "a.example.com",
-		".activator-a.example.com.db-litestream": "a.example.com",
-		"a.example.com":                          "",
-		"a.example.com-blobs":                    "",
-		"litestream.env":                         "",
-		"registry.db":                            "",
-		".env":                                   "",
-	} {
-		got, ok := fixedShapeHost(name)
-		if got != want || ok != (want != "") {
-			t.Errorf("fixedShapeHost(%q) = %q %v, want %q", name, got, ok, want)
-		}
 	}
 }

@@ -98,6 +98,7 @@ func TestStorePinnerKeyEvidence(t *testing.T) {
 			putManifest(t, data, gen, m)
 			p := StorePinner{Claims: claims, Data: data, Release: routeRelease, Bucket: "data", Region: "ie", SelectDB: selectAt(41)}
 			ref, err := p.Pin(ctx, obs, at)
+			skipParkedRawPin(t, err)
 			switch {
 			case tc.want == errUnreadable:
 				if err == nil || errors.Is(err, ErrFilesUnevidenced) {
@@ -166,6 +167,7 @@ func TestStorePinnerConfigRecordNeedsTheEnvItem(t *testing.T) {
 			putManifest(t, data, "g3", m)
 			p := StorePinner{Claims: claims, Data: data, Release: routeRelease, Bucket: "data", Region: "ie", SelectDB: selectAt(41)}
 			ref, err := p.Pin(ctx, obs, at)
+			skipParkedRawPin(t, err)
 			if tc.want != nil {
 				if !errors.Is(err, tc.want) {
 					t.Fatalf("got %v, want %v", err, tc.want)

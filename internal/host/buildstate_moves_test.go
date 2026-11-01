@@ -253,6 +253,7 @@ func TestTheLandingPlacesTheBuildStateBeforeTheProbe(t *testing.T) {
 		t.Fatal("the build state is at the location before the landing")
 	}
 	h.land(t)
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h.installed(t)
 	if got := h.f.buckets["data-uk"][dst].body; got != p1StateBody("v6") {
 		t.Fatalf("after the install the location holds %q, want the moved state", got)
@@ -296,6 +297,7 @@ func TestTheLandingPlacesTheSealedVersionNotALaterOne(t *testing.T) {
 		t.Fatal("the late write made no new version")
 	}
 	h.land(t)
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h.installed(t)
 	if got := h.f.buckets["data-uk"][cutRoot+"/build-state.json"].body; got != p1StateBody("v6") {
 		t.Fatalf("the location holds %q, want the sealed v6", got)
@@ -315,6 +317,7 @@ func TestALandingWithNoBuildStatePlacesNone(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.land(t)
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h.installed(t)
 	if _, ok := h.f.buckets["data-uk"][cutRoot+"/build-state.json"]; ok {
 		t.Fatal("a build state appeared at the location")
@@ -335,6 +338,7 @@ func TestALandingWithNoBuildStateRemovesALeftoverOne(t *testing.T) {
 		t.Fatalf("seal state %+v, want none", st)
 	}
 	h.land(t)
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h.installed(t)
 	if o, ok := h.f.buckets["data-uk"][key]; ok {
 		t.Fatalf("an earlier stay's build state %q is still beside the lease", o.body)
@@ -352,6 +356,7 @@ func TestTheSourceLocationParkAcknowledgesWithABuildState(t *testing.T) {
 	t.Parallel()
 	lh := newLandingHarness(t)
 	storeState(lh.phase1Harness, "data-ie", cutRoot+"/build-state.json", "v6")
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h := newFinalHarnessFrom(t, lh)
 	// One admission on the holder: with none the engine names no parked
 	// generations at all, and the build state is never classified.
@@ -393,6 +398,7 @@ func TestTheReturnLaneCarriesTheBuildState(t *testing.T) {
 	storeState(h.phase1Harness, "data-ie", cutRoot+"/build-state.json", "v6")
 	h.flip(t)
 	h.land(t)
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h.installed(t)
 	h.step(t, provision.LandRestored, provision.LandProbing)
 	h.tpos = h.n
@@ -442,7 +448,7 @@ func TestAReturnBeforeTheInstallCarriesTheSealedState(t *testing.T) {
 // source's location lease, as the landing does.
 func TestTheReturnInstallPlacesTheBuildState(t *testing.T) {
 	t.Parallel()
-	h := newReturnHarness(t, true)
+	h := newReturnHarness(t, true, sourceEnvAbsent())
 	h.f.keepHistory = true
 	key := moves.BuildStateKey(p1Host, p1RB)
 	ver, err := h.vs.PutIfAbsent(context.Background(), "data-ie", key, []byte(p1StateBody("v8")))

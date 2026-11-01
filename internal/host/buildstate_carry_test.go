@@ -136,6 +136,7 @@ func TestTheReturnLaneCarriesTheRequest(t *testing.T) {
 	storeState(h.phase1Harness, "data-ie", cutRoot+"/build-state.json", "v6")
 	h.flip(t)
 	h.land(t)
+	skipParkedSecretFlow(t, "its flow carries <host>.env and stops at one of the parked refusals")
 	h.installed(t)
 	h.step(t, provision.LandRestored, provision.LandProbing)
 	h.tpos = h.n

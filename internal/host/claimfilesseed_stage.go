@@ -14,6 +14,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostfiles"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/instancefs"
+	"github.com/carlosframework/platform/internal/layout/pubclass"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -134,11 +135,21 @@ func (s *filesSeedOperation) stage(ctx context.Context, o hostclaim.Observed, in
 	if err != nil {
 		return err
 	}
-	before, err := root.Stat()
+	// The descriptor opened under work.With is fixed for both the refusal
+	// and the seed; the closure's output is not reused as a mutable root.
+	dir := root
+	before, err := dir.Stat()
 	if err != nil {
 		return err
 	}
-	s.stats, err = hostfiles.Seed(ctx, p, root, wake, nil)
+	// Durability 3a (Task 5): the tree Seed reads, judged whole first
+	// through the descriptor it reads from. Any path the classifier does
+	// not call App (the trio at the files directory's root) refuses the
+	// seed before its first write: this parked path does not seal.
+	if err := hostfiles.RefuseSecretsAt(ctx, dir, pubclass.Nested, o.Host); err != nil {
+		return fmt.Errorf("files seed of %s: %w", o.Host, err)
+	}
+	s.stats, err = hostfiles.Seed(ctx, p, dir, wake, pubclass.FilesDirSkip(pubclass.Nested, o.Host))
 	if err != nil {
 		return err
 	}

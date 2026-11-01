@@ -396,10 +396,19 @@ type phase1Harness struct {
 	// srcEnvFile is the source's own <host>.env, the instance layer the
 	// archive carries: "APP_MODE=prod\n" by default (sourceEnvFile).
 	srcEnvFile string
+	// noSrcEnv: the source has no <host>.env (sourceEnvAbsent), so the
+	// archive carries none and the landing's prepared manifest is built
+	// (durability 3a Task 5 refuses one that would carry the env).
+	noSrcEnv bool
 }
 
 // sourceEnvFile sets the source's own <host>.env.
 func sourceEnvFile(body string) p1Option { return func(h *phase1Harness) { h.srcEnvFile = body } }
+
+// sourceEnvAbsent gives the source no <host>.env: a flow that installs a
+// prepared manifest then runs past durability 3a Task 5's refusal of a
+// placed env file, so its other checks run.
+func sourceEnvAbsent() p1Option { return func(h *phase1Harness) { h.noSrcEnv = true } }
 
 // realLaunchEnv composes both boxes' environments through the production
 // composer instead of the h.env fixture (home part 2, Task 2b): the source
@@ -589,8 +598,10 @@ func newPhase1Harness(t *testing.T, opts ...p1Option) *phase1Harness {
 	if err := os.WriteFile(filepath.Join(files, "upload.txt"), []byte("hello"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(h.cfg.DataDir, p1Host+".env"), []byte(h.srcEnvFile), 0o600); err != nil {
-		t.Fatal(err)
+	if !h.noSrcEnv {
+		if err := os.WriteFile(filepath.Join(h.cfg.DataDir, p1Host+".env"), []byte(h.srcEnvFile), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	pointLiveForTest(t, h.optDir, p1Host, "v7")
 	loc := "instances/" + p1Host + "/" + inc + "/"

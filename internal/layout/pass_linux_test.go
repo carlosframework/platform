@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
+	"github.com/carlosframework/platform/internal/layout/pubclass"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 )
@@ -94,7 +95,7 @@ func seedFlat(t *testing.T, dd, h string) {
 		db:                          "db " + h,
 		db + "-wal":                 "wal",
 		filepath.Join(dd, h+".env"): "CARLOS_ADMIN_TOKEN=t\n",
-		filepath.Join(dd, shadowName(h), "generation"): "g",
+		filepath.Join(dd, pubclass.ShadowName(h), "generation"): "g",
 	}
 	if h == host {
 		files[db+".corrupt"] = "quarantined"
@@ -211,7 +212,7 @@ func TestConvergeNestedMovesFilesFlipsTheRowAndRemovesTheJournal(t *testing.T) {
 			t.Fatalf("%s row = %+v, want %+v", h, got, want)
 		}
 		raw := rawInstanceDir(p.DataDir, h)
-		for _, name := range []string{h + ".db", h + ".db-wal", h + ".env", filepath.Join(shadowName(h), "generation")} {
+		for _, name := range []string{h + ".db", h + ".db-wal", h + ".env", filepath.Join(pubclass.ShadowName(h), "generation")} {
 			if _, err := os.Stat(filepath.Join(raw, name)); err != nil {
 				t.Errorf("%s not at the raw destination: %v", name, err)
 			}
@@ -250,7 +251,7 @@ func TestConvergeNestedMovesFilesFlipsTheRowAndRemovesTheJournal(t *testing.T) {
 			t.Fatalf("revert %s = %+v", h, res[h])
 		}
 		assertFlatUntouched(t, p, h)
-		if _, err := os.Stat(filepath.Join(p.DataDir, shadowName(h), "generation")); err != nil {
+		if _, err := os.Stat(filepath.Join(p.DataDir, pubclass.ShadowName(h), "generation")); err != nil {
 			t.Errorf("%s shadow not back: %v", h, err)
 		}
 	}
@@ -1103,7 +1104,7 @@ func TestRecoverDoesNotReleaseANestedHostFlatOverAForgedRevert(t *testing.T) {
 	if res := byHost(t, p.Converge(context.Background(), ModeNested)); res[host].Outcome != "migrated" {
 		t.Fatalf("setup: %+v", res)
 	}
-	shadow := filepath.Join(rawInstanceDir(p.DataDir, host), shadowName(host))
+	shadow := filepath.Join(rawInstanceDir(p.DataDir, host), pubclass.ShadowName(host))
 	if _, err := os.Stat(shadow); err != nil {
 		t.Fatalf("setup: %v", err)
 	}

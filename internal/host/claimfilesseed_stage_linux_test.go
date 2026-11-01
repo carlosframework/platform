@@ -75,9 +75,9 @@ func TestFilesSeedMaterializeUsesRealAdmittedPrefix(t *testing.T) {
 	if err != nil || !found || ws.NextDue != 777 {
 		t.Fatal(ws, err)
 	}
-	env, err := hostfiles.ReadPlatform(t.Context(), f.files.Files, prefix, m, hostfiles.EnvItem, m.Origins)
-	if err != nil || string(env) != "KEY=value\n" {
-		t.Fatal(string(env), err)
+	// No env item: the seed never carries <host>.env (durability 3a Task 5).
+	if e, has := m.Platform[hostfiles.EnvItem]; has {
+		t.Fatal("the seed carries an env item", e)
 	}
 	version := f.data.LatestID("data", prefix+"manifest.json")
 	if err := private.Establish(t.Context(), f.observed, in, work); !errors.Is(err, hostfiles.ErrManifestExists) {

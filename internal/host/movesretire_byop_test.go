@@ -57,6 +57,7 @@ func retirementsByOp(t *testing.T, dataDir, incarnation, host, op string) (found
 // move by op with one rule.
 func TestMoveLocalRetirementsAreFindableByOp(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h := newFinalHarness(t)
 	dd := h.cfg.DataDir
 	for _, d := range []string{"hostguard", ".parked"} {

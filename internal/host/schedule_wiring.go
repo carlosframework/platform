@@ -187,16 +187,17 @@ func scheduleToken(dd string, svc *activator.Service, reg *registry.Registry) fu
 	paths := envPathFor(dd, reg)
 	read := schedule.TokenFromEnvPaths(paths)
 	prepare := func(host string) (string, error) {
-		// An HA host's token is minted only at its launch, behind the mint
-		// gate, and its env may be one a restore is about to replace: the
-		// tick only reads, "" when there is none, and the activator fills
-		// the token from the restored env after the wake
-		// (ServeScheduled).
-		ha, err := scheduleHostHA(svc, reg, host)
+		// An escrowed host's token (an HA host's, or one eligible for
+		// escrow, on a box ready or not) is minted only at its launch,
+		// behind the mint gate, and its env may be one a restore is about
+		// to bring back: the tick only reads, "" when there is none, and
+		// the activator fills the token from the restored env after the
+		// wake (ServeScheduled).
+		escrowed, err := scheduleHostEscrowed(svc, reg, host)
 		if err != nil {
 			return "", errors.New(activator.RedactPaths(err.Error()))
 		}
-		if ha {
+		if escrowed {
 			tok, err := read(host)
 			if err != nil {
 				return "", nil
@@ -222,9 +223,10 @@ func scheduleToken(dd string, svc *activator.Service, reg *registry.Registry) fu
 	}
 }
 
-// scheduleHostHA is the box's HA classification of host's row
-// (Service.IsHA), false for a host with no row or no registry.
-func scheduleHostHA(svc *activator.Service, reg *registry.Registry, host string) (bool, error) {
+// scheduleHostEscrowed reports whether host's secrets are escrowed
+// (Service.SecretsEscrowed: HA, or eligible for escrow), false for a host
+// with no row or no registry.
+func scheduleHostEscrowed(svc *activator.Service, reg *registry.Registry, host string) (bool, error) {
 	if reg == nil {
 		return false, nil
 	}
@@ -237,7 +239,7 @@ func scheduleHostHA(svc *activator.Service, reg *registry.Registry, host string)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	return svc.IsHA(ctx, *rt)
+	return svc.SecretsEscrowed(ctx, *rt)
 }
 
 // envPathFor is scheduleToken's route to an instance's own env file: flat by

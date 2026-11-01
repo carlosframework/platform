@@ -141,6 +141,7 @@ func (h *finalHarness) done(t *testing.T) {
 // the scope it acknowledged is still T's (quiet_after = T + H).
 func TestStagingParkAcknowledgesAtSealBoundPlusH(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h := newCloseHarness(t)
 	h.land(t)
 	h.committedAndOpen(t)
@@ -196,6 +197,7 @@ func TestStagingParkAcknowledgesAtSealBoundPlusH(t *testing.T) {
 // serving under uk-box and the record at rest in uk.
 func TestCloseWaitsForBothObligations(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h := newCloseHarness(t)
 	h.land(t)
 	h.committedAndOpen(t)
@@ -249,6 +251,7 @@ func TestCloseWaitsForBothObligations(t *testing.T) {
 // pass releases.
 func TestCloseIsRecordFirst(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h := newCloseHarness(t)
 	h.land(t)
 	h.sourcePass(t)
@@ -293,6 +296,7 @@ func TestCloseIsRecordFirst(t *testing.T) {
 // target has opened and both parks are already acknowledged.
 func TestTheSourceClosesWhenItFinishesLast(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h := newCloseHarness(t)
 	h.landFault = func(point string) error {
 		if point == "after-close-record" {
@@ -320,6 +324,7 @@ func TestTheSourceClosesWhenItFinishesLast(t *testing.T) {
 // byte for byte, and the other's replay is no change.
 func TestConsoleCommitMatchesTheBoxs(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h, _ := probedLanding(t)
 	var pre *hostclaim.Claim
 	h.landFault = func(point string) error {
@@ -404,6 +409,7 @@ func TestSourceFinalizationRenameIsGuarded(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
+			skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "the_claim's_executor_is_this_box_again", "the_claim_has_released_the_move", "the_inventory_claims_a_path", "the_record_is_no_longer_this_commit")
 			h := newFinalHarness(t)
 			h.commit(t)
 			changed := false

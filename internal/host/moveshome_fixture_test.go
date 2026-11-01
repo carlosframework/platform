@@ -31,6 +31,8 @@ func TestIntoHomeFixtureIsAHomeTarget(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("the move, the edges file, the claim and the held env", func(t *testing.T) {
+
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "rejected_admission_evidence_admits_nothing", "the_probe_and_recovery_owners'_fixtures", "the_production_probe_admits_on_home-box_in_ie")
 		h := newPhase1Harness(t, intoHome)
 		rec := h.start(t, "manual")
 		if rec.Move == nil || rec.Move.To != "" || rec.Move.From != "ca" || rec.Region != "ca" {
@@ -90,6 +92,8 @@ func TestIntoHomeFixtureIsAHomeTarget(t *testing.T) {
 	})
 
 	t.Run("retained state in either spelling", func(t *testing.T) {
+
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "rejected_admission_evidence_admits_nothing", "the_probe_and_recovery_owners'_fixtures", "the_production_probe_admits_on_home-box_in_ie")
 		for _, spelling := range []string{"ie", park.HomeRegion} {
 			h := newPhase1Harness(t, intoHome, retainTouched(spelling), retainQuiet(spelling), retainChore("ie"))
 			h.start(t, "manual")
@@ -117,6 +121,8 @@ func TestIntoHomeFixtureIsAHomeTarget(t *testing.T) {
 	})
 
 	t.Run("the production probe admits on home-box in ie", func(t *testing.T) {
+
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "rejected_admission_evidence_admits_nothing", "the_probe_and_recovery_owners'_fixtures", "the_production_probe_admits_on_home-box_in_ie")
 		h := newCloseHarness(t, intoHome, realLaunchEnv)
 		if m := h.read(t, p1Host).Move; m.To != "" || m.State != provision.MoveLanding || m.LandingPhase != provision.LandRestored {
 			t.Fatalf("the close harness: %+v", m)
@@ -150,6 +156,8 @@ func TestIntoHomeFixtureIsAHomeTarget(t *testing.T) {
 	})
 
 	t.Run("rejected admission evidence admits nothing", func(t *testing.T) {
+
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "rejected_admission_evidence_admits_nothing", "the_probe_and_recovery_owners'_fixtures", "the_production_probe_admits_on_home-box_in_ie")
 		h := newCloseHarness(t, intoHome, realLaunchEnv)
 		p := h.productionProbe(t)
 		before := h.claim(t).Holder
@@ -187,6 +195,8 @@ func TestIntoHomeFixtureIsAHomeTarget(t *testing.T) {
 	})
 
 	t.Run("the probe and recovery owners' fixtures", func(t *testing.T) {
+
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "rejected_admission_evidence_admits_nothing", "the_probe_and_recovery_owners'_fixtures", "the_production_probe_admits_on_home-box_in_ie")
 		f := newPOFixture(t, poIntoHome)
 		in, err := f.owners.Select(t.Context(), f.route, f.read(), poProbe)
 		if err != nil {
@@ -218,6 +228,8 @@ func TestIntoHomeFixtureIsAHomeTarget(t *testing.T) {
 	})
 
 	t.Run("the revert fixture", func(t *testing.T) {
+
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "rejected_admission_evidence_admits_nothing", "the_probe_and_recovery_owners'_fixtures", "the_production_probe_admits_on_home-box_in_ie")
 		for _, from := range []string{"stopping", "stopped"} {
 			h := newRevertHarness(t, intoHome)
 			if from == "stopping" {

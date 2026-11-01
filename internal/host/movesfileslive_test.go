@@ -169,6 +169,7 @@ func TestLandingResidueParkKeepsTheFilesLiveSet(t *testing.T) {
 			h.flip(t)
 			h.residue(t)
 			h.land(t)
+			skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "named_false", "named_true")
 			h.installed(t)
 			// The probe's admission: g-<move id> live in uk, its marker
 			// published, a files manifest that names an object under the
@@ -494,6 +495,7 @@ func admitTarget(t *testing.T, h *landingHarness) {
 func TestSourceCleanupKeepsTheFilesLiveSetUntilTheCommit(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h := newFinalHarness(t)
 	h.advanceToProbed(t)
 	admitTarget(t, h.landingHarness)
@@ -553,6 +555,7 @@ func TestSourceCleanupKeepsTheFilesLiveSetUntilTheCommit(t *testing.T) {
 func TestRollbackReturnCleanupKeepsTheFilesLiveSet(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
+	skipParkedSecretFlow(t, "its flow carries <host>.env and stops at one of the parked refusals")
 	h := newRollbackHarness(t)
 	admitTarget(t, h.landingHarness)
 	location := strings.TrimSuffix(h.claim(t).Holder.Location, "/")
@@ -627,7 +630,7 @@ func returnPreMove(t *testing.T, h *returnHarness, location string) map[string]s
 // location, and the return moves on.
 func TestReturnResidueParkRunsThroughTheInstall(t *testing.T) {
 	t.Parallel()
-	h := newReturnHarness(t, false)
+	h := newReturnHarness(t, false, sourceEnvAbsent())
 	location := strings.TrimSuffix(h.claim(t).Holder.Location, "/")
 	pre := returnPreMove(t, h, location)
 	h.rcfg.ParkView = movesParkView(MovesRecordsFrom(h.s), h.vs, "data-ie", "ie")
@@ -659,7 +662,7 @@ func TestReturnResidueParkRunsThroughTheInstall(t *testing.T) {
 // and no residue park is queued.
 func TestDirtyReturnWithoutAdmissionKeepsThePreMoveGeneration(t *testing.T) {
 	t.Parallel()
-	h := newReturnHarnessWith(t, false, false)
+	h := newReturnHarnessWith(t, false, false, sourceEnvAbsent())
 	location := strings.TrimSuffix(h.claim(t).Holder.Location, "/")
 	pre := returnPreMove(t, h, location)
 	h.rcfg.ParkView = movesParkView(MovesRecordsFrom(h.s), h.vs, "data-ie", "ie")
@@ -694,7 +697,7 @@ func TestDirtyReturnWithoutAdmissionKeepsThePreMoveGeneration(t *testing.T) {
 // no no-op line, and parks once the view answers.
 func TestReturnResidueParkWaitsOnATransientRefusal(t *testing.T) {
 	t.Parallel()
-	h := newReturnHarness(t, false)
+	h := newReturnHarness(t, false, sourceEnvAbsent())
 	location := strings.TrimSuffix(h.claim(t).Holder.Location, "/")
 	pre := returnPreMove(t, h, location)
 	real := movesParkView(MovesRecordsFrom(h.s), h.vs, "data-ie", "ie")
@@ -738,7 +741,7 @@ func TestReturnResidueParkWaitsOnATransientRefusal(t *testing.T) {
 // the pre-move generation and completes.
 func TestDirtyReturnAtProbingWithoutAdmissionKeepsTheResidue(t *testing.T) {
 	t.Parallel()
-	h := newReturnHarnessWith(t, false, false)
+	h := newReturnHarnessWith(t, false, false, sourceEnvAbsent())
 	if _, err := provision.SetRecordMove(context.Background(), h.s, "bab", "app", p1Host, func(rec *provision.Record) error {
 		rec.Move.LandingPhase = provision.LandProbing
 		return nil

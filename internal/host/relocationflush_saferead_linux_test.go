@@ -18,6 +18,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostfiles"
 	"github.com/carlosframework/platform/internal/instancefs"
 	"github.com/carlosframework/platform/internal/instancekey"
+	"github.com/carlosframework/platform/internal/layout/pubclass"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -189,9 +190,8 @@ func newFlushFixture(t *testing.T) *flushFixture {
 		envPath: filepath.Join(inst, host+".env"), recPath: filepath.Join(inst, host+instancekey.AdoptionSuffix),
 		prefix: "instances/" + host + "/inc/files/g-g6/",
 	}
-	if err := os.WriteFile(x.envPath, x.env, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	// No env file: a present one refuses the flush (durability 3a Task 5),
+	// so the fixture leaves it absent and a test that plants one writes it.
 	if err := os.WriteFile(x.recPath, x.record, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -227,10 +227,25 @@ func (x *flushFixture) refused(t *testing.T, err, want error) {
 	}
 }
 
-// The release flush reads <host>.env and the adoption record through main's
-// safe read: a symlink (at the name or a parent), a FIFO or an oversized
-// file planted at either refuses the flush, nothing is committed, and the
-// flush never blocks.
+// refusedSecret is refused for a present env file: pubclass.ErrSecretPath,
+// and nothing committed.
+func (x *flushFixture) refusedSecret(t *testing.T, err error) {
+	t.Helper()
+	if !errors.Is(err, pubclass.ErrSecretPath) {
+		t.Fatalf("flush: %v; want ErrSecretPath", err)
+	}
+	if _, ok, err := hostfiles.Load(context.Background(), x.data, x.prefix); ok || err != nil {
+		t.Fatalf("a refused flush committed a manifest: %v %v", ok, err)
+	}
+}
+
+// The release flush looks at <host>.env and reads the adoption record
+// through main's safe ground: a symlink (at the name or a parent), a FIFO
+// or an oversized file planted at either refuses the flush, nothing is
+// committed, and the flush never blocks. At the env name, anything that is
+// there refuses (durability 3a Task 5): a link, a linked parent or a FIFO
+// with the safe ground's own error, and a regular file of any size as a
+// present env file (pubclass.ErrSecretPath).
 func TestReleaseFlushRefusesWhatTheTenantPlantsAtTheEnvAndAdoptionRecord(t *testing.T) {
 	t.Parallel()
 	for _, target := range []string{"env", "adoption"} {
@@ -244,9 +259,22 @@ func TestReleaseFlushRefusesWhatTheTenantPlantsAtTheEnvAndAdoptionRecord(t *test
 				if target == "adoption" {
 					path, body, limit, pad = x.recPath, x.record, instancekey.AdoptionReadLimit, ' '
 				}
+				want := p.want
+				if target == "env" {
+					if err := os.WriteFile(path, body, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if p.name == "an oversized file" {
+						want = pubclass.ErrSecretPath
+					}
+				}
 				plantAt(t, p, path, body, limit, pad)
 				_, err := x.flush(t)
-				x.refused(t, err, p.want)
+				if errors.Is(want, pubclass.ErrSecretPath) {
+					x.refusedSecret(t, err)
+					return
+				}
+				x.refused(t, err, want)
 			})
 		}
 	}
@@ -303,10 +331,8 @@ func TestReleaseFlushRefusesALinkedFilesDirectory(t *testing.T) {
 func TestReleaseFlushReadsAbsenceOnlyFromADirectoryThatOpened(t *testing.T) {
 	t.Parallel()
 	x := newFlushFixture(t)
-	for _, p := range []string{x.envPath, x.recPath} {
-		if err := os.Remove(p); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.Remove(x.recPath); err != nil { // the fixture places no env file
+		t.Fatal(err)
 	}
 	seq, err := x.flush(t)
 	if err != nil {

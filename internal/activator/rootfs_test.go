@@ -37,7 +37,10 @@ const (
 // newRootfsBackend is nestedBackend with a rootfs image staged for
 // shop.example.com (acme/shop v1, with a rootfs manifest sibling) and its
 // live link pointed at it, both rootfs gates passing, and a fake unit that
-// goes inactive and empty once either stop verb is called.
+// goes inactive and empty once either stop verb is called. It has no files
+// store, so the row's secrets are not escrowed (durability 3a's pre-3a
+// path): these tests launch without a lease, and escrow_test.go covers
+// the escrow.
 func newRootfsBackend(t *testing.T) (*ExecBackend, *fakeControl) {
 	t.Helper()
 	ctl := &fakeControl{inv: "inv1"}

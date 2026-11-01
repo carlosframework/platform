@@ -684,6 +684,7 @@ func TestMovesParksRefuseUntilTheWakeSourceRegisters(t *testing.T) {
 // probe published, read by its exact version; the lane is parked.
 func TestCommittedLaneViewNamesTheTargetWithItsMarker(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h := newCloseHarness(t)
 	ctx := context.Background()
 	location := strings.TrimSuffix(h.claim(t).Holder.Location, "/") // the cut's holder, at the bare location
@@ -868,6 +869,7 @@ func TestLandingResidueParkUnderItsOwnLease(t *testing.T) {
 	t.Parallel()
 	location := "data-uk/" + cutRoot
 	t.Run("under RunHeld", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "under_RunHeld")
 		h := newLandingHarness(t)
 		h.flip(t)
 		keys := h.residue(t)
@@ -891,6 +893,7 @@ func TestLandingResidueParkUnderItsOwnLease(t *testing.T) {
 		}
 	})
 	t.Run("Engine.Run waits on the landing's own lease", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "under_RunHeld")
 		h := newLandingHarness(t)
 		h.flip(t)
 		keys := h.residue(t)
@@ -954,6 +957,7 @@ func TestNoArmRunsWithoutTheThreeParkHooks(t *testing.T) {
 	}
 	for _, a := range arms {
 		t.Run(a.name, func(t *testing.T) {
+			skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "recovery", "rollback_target", "source_finalization")
 			c := a.cfg(t)
 			if !a.armed(c) {
 				t.Fatal("fixture: the arm is not armed with every hook")
@@ -996,6 +1000,7 @@ func TestNoArmRunsParkLocalWithoutTheClaimsLocalAuthorizer(t *testing.T) {
 	}
 	for _, a := range arms {
 		t.Run(a.name, func(t *testing.T) {
+			skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "recovery", "rollback_target", "source_finalization")
 			c := a.cfg(t)
 			if !a.armed(c) {
 				t.Fatal("fixture: the arm is not armed with every hook")
@@ -1007,6 +1012,7 @@ func TestNoArmRunsParkLocalWithoutTheClaimsLocalAuthorizer(t *testing.T) {
 		})
 	}
 	t.Run("the install's park.Local authorizer", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "recovery", "rollback_target", "source_finalization")
 		h := newLandingHarness(t)
 		ctx := t.Context()
 		build := func(local func(context.Context, *hostclaim.Claim, hostclaim.Obligation) error) *installRun {

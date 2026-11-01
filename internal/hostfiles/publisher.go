@@ -21,6 +21,20 @@ import (
 // publishers were started for one host.
 var ErrSuperseded = errors.New("hostfiles: another writer published this manifest")
 
+// CommitRecoveryReadError identifies a failed manifest read after a CAS
+// conflict. Callers must distinguish this from an unsuccessful write.
+type CommitRecoveryReadError struct{ Err error }
+
+func (e *CommitRecoveryReadError) Error() string { return e.Err.Error() }
+func (e *CommitRecoveryReadError) Unwrap() error { return e.Err }
+
+// RefreshRequiredError means a manifest PUT may have applied. No further
+// staging or commit is admitted until Refresh or a new Open reads storage.
+type RefreshRequiredError struct{ Err error }
+
+func (e *RefreshRequiredError) Error() string { return "hostfiles: refresh required: " + e.Err.Error() }
+func (e *RefreshRequiredError) Unwrap() error { return e.Err }
+
 // Publisher stages changes and commits them as one manifest revision. It
 // is safe for concurrent use.
 type Publisher struct {
@@ -32,11 +46,8 @@ type Publisher struct {
 	etag  string
 	next  int64 // the last sequence number handed out; man.Seq is the last committed
 	dirty bool
-	// inflight holds, by sha256, every manifest body a failed Put may have
-	// applied since the last successful commit, with the sequence number it
-	// carried. Every one of those Puts named the same etag, so at most one
-	// of them can be in storage.
-	inflight map[string]int64
+	// stale refuses mutations until Refresh has read the bucket again.
+	stale *RefreshRequiredError
 	// committed is the sha256 of the manifest body last committed, or read
 	// at Open: the body behind man.Seq. "" while there is none.
 	// committedBody is that body itself, nil while there is none.
@@ -64,6 +75,31 @@ func Open(ctx context.Context, s release.Store, prefix string) (*Publisher, erro
 		p.committed, p.committedBody = sum(raw), raw
 	}
 	return p, nil
+}
+
+// Refresh discards staged changes and replaces the baseline with the bucket's
+// current manifest. A failed read leaves the publisher stale. Callers must
+// validate and stage their candidates again after this succeeds.
+func (p *Publisher) Refresh(ctx context.Context) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	fresh, err := Open(ctx, p.s, p.prefix)
+	if err != nil {
+		return err
+	}
+	p.man, p.etag, p.next, p.dirty = fresh.man, fresh.etag, fresh.next, false
+	p.committed, p.committedBody, p.stale = fresh.committed, fresh.committedBody, nil
+	return nil
+}
+
+// RefreshRequired reports whether a commit left the bucket outcome unknown.
+func (p *Publisher) RefreshRequired() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.stale != nil {
+		return p.stale
+	}
+	return nil
 }
 
 // RestorableWithinCap is the check a caller makes before it starts work
@@ -195,6 +231,9 @@ func (p *Publisher) Stage(ctx context.Context, path string, body []byte, mode ui
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.stale != nil {
+		return p.stale
+	}
 	if cur, ok := p.man.Entries[clean]; ok && !cur.Deleted && cur.Skipped == "" &&
 		cur.SHA256 == sum(body) && cur.Mode == mode&0o777 && cur.Torn == torn {
 		return nil
@@ -218,6 +257,9 @@ func (p *Publisher) StageSkipped(path, why string) error {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.stale != nil {
+		return p.stale
+	}
 	if cur, ok := p.man.Entries[clean]; ok && cur.Skipped == why {
 		return nil
 	}
@@ -238,6 +280,9 @@ func (p *Publisher) StageDelete(path string) error {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.stale != nil {
+		return p.stale
+	}
 	if cur, ok := p.man.Entries[clean]; !ok || cur.Deleted {
 		return nil
 	}
@@ -255,6 +300,9 @@ func (p *Publisher) StagePlatform(ctx context.Context, name string, body []byte)
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.stale != nil {
+		return p.stale
+	}
 	if cur, ok := p.man.Platform[name]; ok && cur.SHA256 == sum(body) {
 		return nil
 	}
@@ -267,12 +315,15 @@ func (p *Publisher) StagePlatform(ctx context.Context, name string, body []byte)
 }
 
 // Commit publishes everything staged as one manifest revision and returns
-// its sequence number. With nothing staged it returns the current one. A
-// failed commit leaves the staged changes in place, so the caller retries;
-// ErrSuperseded is final.
+// its sequence number. With nothing staged it returns the current one. An
+// uncertain commit requires Refresh and restaging against the re-read baseline;
+// ErrSuperseded means another writer won.
 func (p *Publisher) Commit(ctx context.Context) (int64, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.stale != nil {
+		return 0, p.stale
+	}
 	if !p.dirty {
 		return p.man.Seq, nil
 	}
@@ -290,40 +341,26 @@ func (p *Publisher) Commit(ctx context.Context) (int64, error) {
 	}
 	etag, err := p.s.Put(ctx, ManifestKey(p.prefix), body, p.etag)
 	if errors.Is(err, release.ErrCASConflict) {
-		// A lost response looks like this: the store applied an earlier Put,
-		// the reply never arrived, and this retry's etag is now stale. If
-		// the manifest holds exactly the bytes this Commit is writing, or
-		// the bytes an earlier failed Commit wrote, it is ours.
+		// Only the exact body this attempt wrote can acknowledge this commit.
+		// Earlier uncertain writes require Refresh and caller validation instead
+		// of adopting an inflight body and publishing new candidates over it.
 		cur, curEtag, gerr := p.s.Get(ctx, ManifestKey(p.prefix))
-		if gerr != nil {
-			// Not knowing is not the same as being superseded: leave the
-			// staged state and etag alone so the next Commit repeats the check.
-			return 0, gerr
-		}
-		if bytes.Equal(cur, body) {
+		switch {
+		case gerr != nil:
+			err = &CommitRecoveryReadError{Err: gerr}
+		case bytes.Equal(cur, body):
 			err, etag = nil, curEtag
-		} else if seq, ok := p.inflight[sum(cur)]; ok {
-			// An earlier attempt landed and later stages changed the body.
-			// Adopt it, then write the current body once on top of it.
-			p.man.Seq, p.etag, p.inflight, p.committed, p.committedBody = seq, curEtag, nil, sum(cur), cur
-			etag, err = p.s.Put(ctx, ManifestKey(p.prefix), body, p.etag)
-			if errors.Is(err, release.ErrCASConflict) {
-				return 0, fmt.Errorf("%w: %s", ErrSuperseded, p.prefix)
-			}
-		} else {
+		default:
+			// This PUT did not apply, and a different body won. Preserve the
+			// terminal ownership refusal; it must not trigger automatic refresh.
 			return 0, fmt.Errorf("%w: %s", ErrSuperseded, p.prefix)
 		}
 	}
 	if err != nil {
-		if !errors.Is(err, release.ErrCASConflict) {
-			if p.inflight == nil {
-				p.inflight = map[string]int64{}
-			}
-			p.inflight[sum(body)] = out.Seq
-		}
-		return 0, err
+		p.stale = &RefreshRequiredError{Err: err}
+		return 0, p.stale
 	}
-	p.man.Seq, p.etag, p.dirty, p.inflight = out.Seq, etag, false, nil
+	p.man.Seq, p.etag, p.dirty = out.Seq, etag, false
 	p.committed, p.committedBody = sum(body), body
 	return out.Seq, nil
 }

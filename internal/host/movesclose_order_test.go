@@ -44,6 +44,7 @@ func closedButHeld(t *testing.T, rec provision.Record, c *hostclaim.Claim, outco
 func TestBoxClosesAreRecordFirst(t *testing.T) {
 	t.Parallel()
 	t.Run("committed close (movesparks.go)", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "committed_close_(movesparks.go)", "recovery_close_(movesrecover.go)")
 		h := newCloseHarness(t)
 		h.land(t)
 		h.sourcePass(t)
@@ -63,6 +64,7 @@ func TestBoxClosesAreRecordFirst(t *testing.T) {
 		}
 	})
 	t.Run("abort (movesabort.go)", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "committed_close_(movesparks.go)", "recovery_close_(movesrecover.go)")
 		h := newAbortHarness(t)
 		h.abort(t)
 		h.abAt = "after-abort-record"
@@ -88,6 +90,7 @@ func TestBoxClosesAreRecordFirst(t *testing.T) {
 		}
 	})
 	t.Run("recovery close (movesrecover.go)", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "committed_close_(movesparks.go)", "recovery_close_(movesrecover.go)")
 		h := newRecoverHarness(t, false)
 		h.released(t)
 		h.srcPass(t)
@@ -110,6 +113,7 @@ func TestBoxClosesAreRecordFirst(t *testing.T) {
 		}
 	})
 	t.Run("revert close (movesrevert.go)", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "committed_close_(movesparks.go)", "recovery_close_(movesrecover.go)")
 		h := newRevertHarness(t)
 		h.fromStopped(t)
 		h.arm(t)

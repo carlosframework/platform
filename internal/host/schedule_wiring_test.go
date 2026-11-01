@@ -2,16 +2,23 @@ package host
 
 import (
 	"context"
+	"crypto/ecdh"
+	"crypto/rand"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
+	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/hostfiles"
+	"github.com/carlosframework/platform/internal/layout/pubclass"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // A tick's outcome is read from the handler's own answer, so the mapping from
@@ -235,5 +242,101 @@ func TestScheduleTokenErrorCarriesNoAbsolutePath(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), dd) || strings.Contains(err.Error(), "/") {
 		t.Fatalf("error leaks a path: %q", err)
+	}
+}
+
+// escrowedTickBox is the activator this box runs for an escrowed host (an
+// eligible exec instance, not HA, on the nested layout): the production
+// ExecBackend behind the SplitBackend, with a files store and, when ready,
+// a CARLOS_SECRETS_KEY.
+func escrowedTickBox(t *testing.T, dd string, reg *registry.Registry, store release.Store, key *ecdh.PrivateKey) *activator.Service {
+	t.Helper()
+	cfg := activator.Config{Bucket: "hib", Idle: time.Hour}
+	eb := &activator.ExecBackend{Cfg: cfg, OptDir: t.TempDir(), DataDir: dd, FilesStore: store, EscrowKey: key, Registry: reg}
+	return activator.New(cfg, &activator.SplitBackend{Exec: eb, Unit: &activator.UnitBackend{OptDir: t.TempDir()}}, reg)
+}
+
+// A scheduled tick never mints for an escrowed host, ready or not: with an
+// escrow in the bucket and no local env, the runner's token is "" and no
+// env file is created (the wake restores it, and the activator fills the
+// tick's token after the wake).
+func TestScheduledTickNeverMintsForAnEscrowedHost(t *testing.T) {
+	const host = "shop.example.com"
+	ctx := context.Background()
+	dd := t.TempDir()
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "r.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { reg.Close() })
+	rt := registry.Route{Host: host, Kind: "instance", Account: "bab", App: "shop", Status: "ready", Hibernate: true,
+		DBPath: provision.NestedDBPath(dd, host), Socket: provision.NestedSocket(host)}
+	if err := reg.Upsert(rt); err != nil {
+		t.Fatal(err)
+	}
+	nested := filepath.Join(provision.InstanceDir(dd, host), host+".env")
+	if err := os.MkdirAll(filepath.Dir(nested), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nested, []byte("CARLOS_ADMIN_TOKEN=escrowed\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	key, err := ecdh.P256().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := release.NewDirStore(t.TempDir())
+	// The escrow another box (the host's last lease holder) left: its env,
+	// sealed to the deployment's key.
+	prefix := activator.HibernatePrefix("", host) + "/files/0/"
+	pub, err := hostfiles.Open(ctx, store, prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seal, err := hostfiles.NewItemSealer(key, appconfig.Binding{Account: release.RouteAccount(rt), App: rt.App}, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, _ := pubclass.SealedPath(pubclass.Nested, host, host+".env")
+	if err := pub.StageSealed(ctx, r, []byte("CARLOS_ADMIN_TOKEN=escrowed\n"), seal); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pub.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(nested); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		key  *ecdh.PrivateKey
+	}{{"ready", key}, {"not ready", nil}} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := escrowedTickBox(t, dd, reg, store, tc.key)
+			if ok, err := svc.SecretsEscrowed(ctx, rt); !ok || err != nil {
+				t.Fatalf("SecretsEscrowed %v, %v", ok, err)
+			}
+			tok, err := scheduleToken(dd, svc, reg)(host)
+			if err != nil || tok != "" {
+				t.Fatalf("token %q, err %v", tok, err)
+			}
+			if exists(nested) || exists(filepath.Join(dd, host+".env")) {
+				t.Fatal("the tick minted an env file")
+			}
+		})
+	}
+}
+
+// The agent runs the escrow sweep beside the config sync, on the agent's
+// own context, over the same registry and Service.
+func TestAgentStartsTheEscrowLoop(t *testing.T) {
+	src, err := os.ReadFile("agent.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(src)
+	loop, sync := strings.Index(body, "go escrowLoop(agentCtx, reg, svc)"), strings.Index(body, "go configSyncLoop(reg, svc, dd, claims.Writes)")
+	if loop < 0 || sync < 0 || loop < sync {
+		t.Fatal("the agent does not start escrowLoop beside configSyncLoop")
 	}
 }

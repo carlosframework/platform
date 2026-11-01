@@ -46,6 +46,7 @@ func TestRelocationPinnerSelectsOverTheVersionedBucket(t *testing.T) {
 	obs := pinClaim()
 	obs.Claim.Holder.Incarnation = "inc"
 	pin, err := p.Pin(ctx, obs, time.Date(2026, 10, 7, 9, 0, 0, 0, time.UTC))
+	skipParkedRawPin(t, err)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/carlosframework/platform/internal/instancefs"
+	"github.com/carlosframework/platform/internal/layout/pubclass"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/seeds"
@@ -27,7 +28,8 @@ type SeedObjects interface {
 
 // SeedMarkerSuffix names the installation evidence beside a placed
 // database: <db>.seed holds the seed's id (spec §3.4 step 3, codex R2-1).
-const SeedMarkerSuffix = ".seed"
+// The name is pubclass's, which classifies it as a platform name.
+const SeedMarkerSuffix = pubclass.SeedMarkerSuffix
 
 // seedMarkerMax bounds the marker read: it holds a 29-byte id and a newline,
 // and it sits in tenant-writable ground.

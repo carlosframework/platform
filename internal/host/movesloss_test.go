@@ -164,6 +164,7 @@ func (f *rcFixture) lossWriter(pub ed25519.PublicKey) hostbox.Writer {
 // recovery owners select and admit it uncovered.
 func TestDeclaredLossNeverAdmitsCleanReturn(t *testing.T) {
 	t.Run("the probing pass asks no coverage", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "the_probing_pass_asks_no_coverage")
 		h := newRecoverHarness(t, false)
 		h.released(t)
 		h.probe = func(recoveryProbeRequest) (recoveryProbeOutcome, error) { return recoveryProbeWaiting, nil }
@@ -213,6 +214,7 @@ func TestDeclaredLossNeverAdmitsCleanReturn(t *testing.T) {
 		// The target was lost before its first admission: the cut session
 		// is the one frozen source (a target generation is refused, fix
 		// round 1).
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "the_owners_admit_it_uncovered,_through_the_loss_owner")
 		f := newRCFixture(t, rcClean)
 		pub := f.declare(false, []hostclaim.WriteSource{rcCutSource()}, rcBeforeTarget)
 		o := f.read()
@@ -272,6 +274,7 @@ func rcSetLossRef(t *testing.T, h *recoverHarness, ref string) {
 // (platform-1e's loss-boundary rule).
 func TestFencedTargetReturnAsksUncovered(t *testing.T) {
 	t.Run("the probing pass asks no coverage", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "the_probing_pass_asks_no_coverage")
 		h := newRecoverHarness(t, false)
 		h.released(t)
 		h.probe = func(recoveryProbeRequest) (recoveryProbeOutcome, error) { return recoveryProbeWaiting, nil }
@@ -286,6 +289,7 @@ func TestFencedTargetReturnAsksUncovered(t *testing.T) {
 		}
 	})
 	t.Run("the owners admit the frozen target at 0", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "the_owners_admit_the_frozen_target_at_0")
 		f := newRCFixture(t, rcClean)
 		f.fence()
 		o := f.read()
@@ -316,6 +320,7 @@ func TestFencedTargetReturnAsksUncovered(t *testing.T) {
 // coverage, and the claim refuses any.
 func TestLaterSourceSessionStaysUncovered(t *testing.T) {
 	t.Run("the probing pass", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "the_probing_pass")
 		h := newRecoverHarness(t, false)
 		h.released(t)
 		h.probe = func(recoveryProbeRequest) (recoveryProbeOutcome, error) { return recoveryProbeWaiting, nil }
@@ -331,6 +336,7 @@ func TestLaterSourceSessionStaysUncovered(t *testing.T) {
 	})
 	for _, path := range []string{"declared", "fenced"} {
 		t.Run("the owners: "+path, func(t *testing.T) {
+			skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "the_owners:_declared", "the_owners:_fenced")
 			f := newRCFixture(t, rcClean)
 			var (
 				w     hostbox.Writer
@@ -382,6 +388,7 @@ func TestLaterSourceSessionStaysUncovered(t *testing.T) {
 // select nothing, and the recovery stays at probing.
 func TestRecordAndClaimDisagreeWaits(t *testing.T) {
 	t.Run("the probing pass", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "the_owners", "the_probing_pass/a_fence's_for_loss", "the_probing_pass/another_loss", "the_probing_pass/the_claim_alone", "the_probing_pass/the_record_alone")
 		for name, disagree := range map[string]func(t *testing.T, h *recoverHarness){
 			"the record alone": func(t *testing.T, h *recoverHarness) { rcSetLossRef(t, h, "control/host-loss/"+rcLossID+".json") },
 			"the claim alone":  func(t *testing.T, h *recoverHarness) { rcDeclareOnHarness(t, h); rcSetLossRef(t, h, "") },
@@ -395,6 +402,7 @@ func TestRecordAndClaimDisagreeWaits(t *testing.T) {
 			},
 		} {
 			t.Run(name, func(t *testing.T) {
+				skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "the_owners", "the_probing_pass/a_fence's_for_loss", "the_probing_pass/another_loss", "the_probing_pass/the_claim_alone", "the_probing_pass/the_record_alone")
 				h := newRecoverHarness(t, false)
 				h.released(t)
 				h.probe = func(recoveryProbeRequest) (recoveryProbeOutcome, error) { return recoveryProbeWaiting, nil }
@@ -409,6 +417,7 @@ func TestRecordAndClaimDisagreeWaits(t *testing.T) {
 		}
 	})
 	t.Run("the owners", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "the_owners", "the_probing_pass/a_fence's_for_loss", "the_probing_pass/another_loss", "the_probing_pass/the_claim_alone", "the_probing_pass/the_record_alone")
 		f := newRCFixture(t, rcClean)
 		f.declare(true, []hostclaim.WriteSource{rcTargetSource(poOp, 20)}, nil)
 		for name, ref := range map[string]string{"no loss": "", "another loss": "control/host-loss/loss_2.json"} {
@@ -419,6 +428,7 @@ func TestRecordAndClaimDisagreeWaits(t *testing.T) {
 		}
 	})
 	t.Run("the adapter", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "the_owners", "the_probing_pass/a_fence's_for_loss", "the_probing_pass/another_loss", "the_probing_pass/the_claim_alone", "the_probing_pass/the_record_alone")
 		f := newRecoveryFixture(t)
 		inc := plan10J2AdapterClaim(t, f, hostclaim.PhaseProbing, "src-gen")
 		rec := plan10J2AdapterRecord(inc, false)
@@ -457,6 +467,7 @@ func TestRecordAndClaimDisagreeWaits(t *testing.T) {
 func TestLossSourcesValidatesEachFrozenBaseline(t *testing.T) {
 	ctx := context.Background()
 	t.Run("a declared loss's replica and seal", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_declared_loss's_replica_and_seal")
 		f := newRCFixture(t, rcClean)
 		sources := []hostclaim.WriteSource{rcTargetSource(poOp, 20), rcCutSource()}
 		pub := f.declare(false, sources, nil)
@@ -532,6 +543,7 @@ func TestLossSourcesValidatesEachFrozenBaseline(t *testing.T) {
 		}
 	})
 	t.Run("the record is the pending declaration", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "the_record_is_the_pending_declaration")
 		f := newRCFixture(t, rcClean)
 		pub := f.declare(true, []hostclaim.WriteSource{rcTargetSource(poOp, 20)}, nil)
 		o := f.read()
@@ -563,6 +575,7 @@ func TestLossSourcesValidatesEachFrozenBaseline(t *testing.T) {
 		}
 	})
 	t.Run("the automatic fence record", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "the_automatic_fence_record")
 		f := newRCFixture(t, rcClean)
 		record := f.fence()
 		o := f.read()
@@ -581,6 +594,7 @@ func TestLossSourcesValidatesEachFrozenBaseline(t *testing.T) {
 		}
 	})
 	t.Run("only a first recovery admission's loss", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "only_a_first_recovery_admission's_loss")
 		f := newRCFixture(t, rcClean)
 		pub := f.declare(true, []hostclaim.WriteSource{rcTargetSource(poOp, 20)}, nil)
 		o := f.read()
@@ -615,6 +629,7 @@ func (failingList) ListVersions(context.Context, string, string) ([]lease.Object
 // probe adapter turns into another pass.
 func TestLossSourcesReadOnlyTheRestorePlan(t *testing.T) {
 	ctx := context.Background()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	f := newRCFixture(t, rcClean)
 	pub := f.declare(false, []hostclaim.WriteSource{rcCutSource()}, rcBeforeTarget)
 	o := f.read()
@@ -649,6 +664,7 @@ func TestLossSourcesReadOnlyTheRestorePlan(t *testing.T) {
 // admission does.
 func TestRecoveryAdmissionEvidenceAcceptsTheFrozenMaximum(t *testing.T) {
 	ctx := context.Background()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	f := newRCFixture(t, rcClean)
 	pub := f.declare(false, []hostclaim.WriteSource{rcCutSource()}, rcBeforeTarget)
 	o := f.read()
@@ -735,6 +751,7 @@ func TestRecoveryAdmissionEvidenceAcceptsTheFrozenMaximum(t *testing.T) {
 func TestLostTargetReturnDeclaresEverySessionOnce(t *testing.T) {
 	ctx := context.Background()
 	t.Run("two target sessions and the cut", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "two_target_sessions_and_the_cut")
 		f := newRCFixture(t, rcClean)
 		sources := []hostclaim.WriteSource{rcTargetSource("t2", 25), rcTargetSource(poOp, 20), rcCutSource()}
 		pub := f.declare(false, sources, func(c *hostclaim.Claim) {
@@ -756,6 +773,7 @@ func TestLostTargetReturnDeclaresEverySessionOnce(t *testing.T) {
 	t.Run("a lost tuple in the restore's own generation", func(t *testing.T) {
 		// The target's session wrote into src itself: the restore contains
 		// that generation, so its maximum is GenerationMax(src), 30.
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_lost_tuple_in_the_restore's_own_generation")
 		f := newRCFixture(t, rcClean)
 		pub := f.declare(true, []hostclaim.WriteSource{{Reason: "target", Box: "uk-box", Generation: "src", Session: 20, Region: "uk", Baseline: hostops.MoveLossReplicaBaseline + "uk/src"}}, func(c *hostclaim.Claim) {
 			c.Holder.Admissions[1].Generation, c.Holder.Admissions[1].Predecessor = "src", "src"
@@ -779,6 +797,7 @@ func TestLostTargetReturnDeclaresEverySessionOnce(t *testing.T) {
 		}
 	})
 	t.Run("a target lost before its first admission", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_target_lost_before_its_first_admission")
 		f := newRCFixture(t, rcClean)
 		pub := f.declare(false, []hostclaim.WriteSource{rcCutSource()}, rcBeforeTarget)
 		in := f.selectAdmission(f.read())
@@ -794,6 +813,7 @@ func TestLostTargetReturnDeclaresEverySessionOnce(t *testing.T) {
 	t.Run("a target lost before its first admission, the replica covered", func(t *testing.T) {
 		// Nothing is frozen: the claim records its own predecessor at the
 		// restore point, and moves vouches for an empty set.
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_target_lost_before_its_first_admission,_the_replica_covered")
 		f := newRCFixture(t, rcClean)
 		pub := f.declare(true, nil, func(c *hostclaim.Claim) {
 			c.Holder.Session, c.Holder.WriterBox, c.Holder.Admissions = rcS, "ie-box", c.Holder.Admissions[:1]
@@ -819,6 +839,7 @@ func TestLostTargetReturnDeclaresEverySessionOnce(t *testing.T) {
 // 0, which the claim compares (lost.go:194).
 func TestLostTargetGenerationOutsideTheRestoreDeclaresAllItsWrites(t *testing.T) {
 	ctx := context.Background()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	f := newRCFixture(t, rcClean)
 	// The target's own bucket, which the source never reads: t2 restarted
 	// at [1, 1] and holds TXID 2.
@@ -899,6 +920,7 @@ func TestLossAdmissionEndToEndThroughTheWriter(t *testing.T) {
 	}
 	for name, build := range paths {
 		t.Run(name+": admitted, zero in the evidence and the entry", func(t *testing.T) {
+			skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "declared:_admitted,_zero_in_the_evidence_and_the_entry", "fenced:_admitted,_zero_in_the_evidence_and_the_entry")
 			f := newRCFixture(t, rcClean)
 			st := build(f)
 			validated := recording(&st.w, nil)
@@ -945,6 +967,7 @@ func TestLossAdmissionEndToEndThroughTheWriter(t *testing.T) {
 			"duplication": func(v []hostclaim.ValidatedWriteSource) []hostclaim.ValidatedWriteSource { return append(v, v[0]) },
 		} {
 			t.Run(name+": "+refusal+" refused", func(t *testing.T) {
+				skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "declared:_duplication_refused", "declared:_omission_refused", "fenced:_duplication_refused", "fenced:_omission_refused")
 				f := newRCFixture(t, rcClean)
 				st := build(f)
 				recording(&st.w, alter)

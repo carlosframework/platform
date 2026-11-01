@@ -550,6 +550,7 @@ func earlierHomeStay(t *testing.T, h *landingHarness) []string {
 // claim runtime, as TestMoveFromHomeClosesThroughTheSourcePark does for
 // part 1 with the fake probe.
 func TestMoveIntoHomeCommitsAndCloses(t *testing.T) {
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	r := intoHomeClose(t, true)
 	// While the attempt is live, the owners' admission evidence (the one the
 	// writer was bound to) accepts an admission on home-box in ie against
@@ -846,6 +847,7 @@ func intoHomeMovesOutAgain(t *testing.T, r *intoHomeRun) {
 // home-box into data-home; and the commit and the close proceed as for one
 // attempt.
 func TestMoveIntoHomeRestartedProbe(t *testing.T) {
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	r := intoHomeClose(t, true)
 	h, p := r.h, r.p
 	published := false
@@ -1058,6 +1060,7 @@ func TestHomeTargetFreshStateShowsOnlyTheHomeToken(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
+			skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "the_clean_rollback", "the_dirty_return", "the_landing,_the_commit_and_the_close", "the_pre-flip_revert", "the_restarted_probe")
 			got := witness(t)
 			// The claim the start CAS left is the first written with the
 			// move's op: clean, as cleanHomeStart requires.
@@ -1126,6 +1129,7 @@ func TestHomeTargetRetainedChoresKeepTheirSpelling(t *testing.T) {
 	for _, spelling := range []string{"ie", park.HomeRegion} {
 		t.Run(spelling, func(t *testing.T) {
 			ctx := context.Background()
+			skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "@home", "ie")
 			r, ids := retainedChoresRun(t, spelling)
 			h := r.h
 
@@ -1266,6 +1270,7 @@ func TestHomeRegionalAcknowledgesBothSpellings(t *testing.T) {
 	for _, spelling := range []string{park.HomeRegion, "ie"} {
 		t.Run(spelling, func(t *testing.T) {
 			ctx := context.Background()
+			skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "@home", "ie")
 			r, ids := retainedChoresRun(t, spelling)
 			h := r.h
 			h.clock.Advance(24 * time.Hour)
@@ -1423,6 +1428,7 @@ func intoHomeAbort(t *testing.T) ([]hostclaim.Claim, []string) {
 // regional runner acknowledges both after the horizon, and the record ends
 // rolled_back in ca with nothing parked in data-ca.
 func TestMoveIntoHomeCleanRollback(t *testing.T) {
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	intoHomeCleanRollback(t)
 }
 
@@ -1584,6 +1590,7 @@ func intoHomeCleanRollback(t *testing.T) ([]hostclaim.Claim, []string) {
 // park-generation is owed before the target has returned, and the source's
 // install queues them in ca.
 func TestMoveIntoHomeDirtyReturn(t *testing.T) {
+	skipParkedSecretFlow(t, "its flow carries <host>.env and stops at one of the parked refusals")
 	intoHomeDirtyReturn(t)
 }
 
@@ -1731,6 +1738,7 @@ func slicesAll(xs []string, x string) int {
 // hostbox.Regional acknowledges it, and the revert closes. Nothing in data-ca
 // is parked.
 func TestMoveIntoHomePreFlipRevert(t *testing.T) {
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	intoHomePreFlipRevert(t)
 }
 

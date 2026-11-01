@@ -101,6 +101,7 @@ func TestInstalledDatabaseIsRegisteredAfterTheInstall(t *testing.T) {
 	h := &rollbackHarness{landingHarness: newLandingHarness(t)}
 	h.flip(t)
 	h.landAt = "after-db-rename"
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h.crashLand(t)
 	if m := h.read(t, p1Host).Move; m.LandingPhase != provision.LandConfigured || (m.Landing != nil && m.Landing.InstalledDBSHA256 != "") {
 		t.Fatalf("fixture: %+v", m)
@@ -149,7 +150,7 @@ func TestFailedRenderAckIsParkedByCleaning(t *testing.T) {
 		{"another file at the path", []byte("SOMEONE=else\n"), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h := &rollbackHarness{landingHarness: newLandingHarness(t)}
+			h := &rollbackHarness{landingHarness: newLandingHarness(t, sourceEnvAbsent())}
 			h.flip(t)
 			path := filepath.Join(h.tdir, p1Host+".config.env")
 			rendered := []byte("SECRET=landing\n")
@@ -204,6 +205,7 @@ func TestFailedRenderAckIsParkedByCleaning(t *testing.T) {
 // removed a retry runs the release again.
 func TestReleaseTimeArchiveRefusalGoesStuck(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "its flow carries <host>.env and stops at one of the parked refusals")
 	h := newRollbackHarness(t)
 	h.rollBack(t)
 	link := filepath.Join(h.tdir, p1Host, "link")
@@ -259,7 +261,7 @@ func TestRenderCrashBeforeItsRecordIsParkedByCleaning(t *testing.T) {
 		{"other content at the path", []byte("SOMEONE=else\n"), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h := &rollbackHarness{landingHarness: newLandingHarness(t)}
+			h := &rollbackHarness{landingHarness: newLandingHarness(t, sourceEnvAbsent())}
 			h.flip(t)
 			path := filepath.Join(h.tdir, p1Host+".config.env")
 			rendered := []byte("SECRET=landing\n")
@@ -313,7 +315,7 @@ func TestRenderCrashBeforeItsRecordIsParkedByCleaning(t *testing.T) {
 // still parks the file.
 func TestRenderReplayKeepsEveryIntendedHash(t *testing.T) {
 	t.Parallel()
-	h := &rollbackHarness{landingHarness: newLandingHarness(t)}
+	h := &rollbackHarness{landingHarness: newLandingHarness(t, sourceEnvAbsent())}
 	h.flip(t)
 	path := filepath.Join(h.tdir, p1Host+".config.env")
 	a, b := []byte("SECRET=a\n"), []byte("SECRET=b\n")
@@ -386,7 +388,7 @@ func renderAttempt(path string, body []byte, write, done bool, held appconfig.He
 // still names, so the cleaning parks it.
 func TestRenderCrashAfterThePrunedJournal(t *testing.T) {
 	t.Parallel()
-	h := &rollbackHarness{landingHarness: newLandingHarness(t)}
+	h := &rollbackHarness{landingHarness: newLandingHarness(t, sourceEnvAbsent())}
 	h.flip(t)
 	path := filepath.Join(h.tdir, p1Host+".config.env")
 	a, b, c := []byte("SECRET=a\n"), []byte("SECRET=b\n"), []byte("SECRET=c\n")
@@ -423,7 +425,7 @@ func TestRenderCrashAfterThePrunedJournal(t *testing.T) {
 // config, still named.
 func TestReturnRenderRetriesStayBounded(t *testing.T) {
 	t.Parallel()
-	h := newReturnHarness(t, false)
+	h := newReturnHarness(t, false, sourceEnvAbsent())
 	path := filepath.Join(h.sdir, p1Host+".config.env")
 	for i := 0; i < 40; i++ {
 		h.renderHook = renderAttempt(path, []byte(fmt.Sprintf("SECRET=%d\n", i)), i%2 == 0, false, appconfig.HeldRender{})
@@ -468,7 +470,7 @@ func TestRenderTempIsRemovedByCleaning(t *testing.T) {
 	t.Parallel()
 	for _, earlier := range [][]byte{nil, []byte("EARLIER=1\n")} {
 		t.Run(fmt.Sprintf("earlier %v", earlier != nil), func(t *testing.T) {
-			h := &rollbackHarness{landingHarness: newLandingHarness(t)}
+			h := &rollbackHarness{landingHarness: newLandingHarness(t, sourceEnvAbsent())}
 			h.flip(t)
 			path := filepath.Join(h.tdir, p1Host+".config.env")
 			if earlier != nil {

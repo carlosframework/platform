@@ -48,9 +48,8 @@ func TestReleaseFlushPublishesOnlyTheReleasingWritersAdoption(t *testing.T) {
 				t.Fatal(err)
 			}
 			dir, envDir := t.TempDir(), t.TempDir()
-			if err := os.WriteFile(filepath.Join(envDir, host+".env"), []byte("CARLOS_INSTANCE_KEY=k1\n"), 0o600); err != nil {
-				t.Fatal(err)
-			}
+			// No env file: a present one refuses the flush (durability 3a
+			// Task 5); the adoption record is judged on its own.
 			if tc.record != nil {
 				if err := os.WriteFile(filepath.Join(envDir, host+instancekey.AdoptionSuffix), tc.record, 0o600); err != nil {
 					t.Fatal(err)

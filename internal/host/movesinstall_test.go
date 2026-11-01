@@ -55,9 +55,9 @@ type returnHarness struct {
 // newReturnHarness builds the fixture. registered lists the source's four
 // flat paths in the claim's inventory at S and queues its park-local, as
 // Task 5's claimed does when the inventory lists them (J13).
-func newReturnHarness(t *testing.T, registered bool) *returnHarness {
+func newReturnHarness(t *testing.T, registered bool, opts ...p1Option) *returnHarness {
 	t.Helper()
-	return newReturnHarnessWith(t, registered, true)
+	return newReturnHarnessWith(t, registered, true, opts...)
 }
 
 // returnJournal is the return's own op journal on the source.
@@ -74,10 +74,10 @@ func (h *returnHarness) returnJournal(t *testing.T) *moves.Journal {
 // recorded or not (fix round 3): admitted, the claim holds the target's
 // probe admission of the move's prepared generation, the evidence a dirty
 // return needs before it parks the pre-move generations.
-func newReturnHarnessWith(t *testing.T, registered, admitted bool) *returnHarness {
+func newReturnHarnessWith(t *testing.T, registered, admitted bool, opts ...p1Option) *returnHarness {
 	t.Helper()
 	ctx := context.Background()
-	h := &returnHarness{landingHarness: newLandingHarness(t)}
+	h := &returnHarness{landingHarness: newLandingHarness(t, opts...)}
 	h.flip(t)
 	if admitted {
 		admitTarget(t, h.landingHarness)
@@ -428,7 +428,7 @@ func (h *returnHarness) installedReturn(t *testing.T, pinned *provision.MoveInpu
 // installation extracted and registered at S.
 func TestDirtyReturnInstallsUnderTheSourceStamp(t *testing.T) {
 	t.Parallel()
-	h := newReturnHarness(t, true)
+	h := newReturnHarness(t, true, sourceEnvAbsent())
 	pinned := h.read(t, p1Host).Move.Inputs
 	if refused, err := h.install(t); err != nil || refused != "" {
 		t.Fatalf("install: %q %v", refused, err)
@@ -481,6 +481,7 @@ func TestDirtyReturnParksAnUnregisteredSource(t *testing.T) {
 	t.Parallel()
 	h := newReturnHarness(t, false)
 	pinned := h.read(t, p1Host).Move.Inputs
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	if refused, err := h.install(t); err != nil || refused != "" {
 		t.Fatalf("install: %q %v", refused, err)
 	}
@@ -505,7 +506,7 @@ func TestDirtyReturnReplaysFromTheJournal(t *testing.T) {
 	t.Parallel()
 	for _, point := range []string{"after-retired", "after-" + installStepPreMove + "-plan", "after-" + installStepPreMove, "after-staged", "after-files-rename", "after-record-local", "after-db-rename", "after-record-restored"} {
 		t.Run(point, func(t *testing.T) {
-			h := newReturnHarness(t, false)
+			h := newReturnHarness(t, false, sourceEnvAbsent())
 			pinned := h.read(t, p1Host).Move.Inputs
 			h.landAt = point
 			if _, err := h.install(t); !errors.Is(err, errCrash) {
@@ -532,7 +533,7 @@ func TestDirtyReturnReplaysFromTheJournal(t *testing.T) {
 func TestDirtyReturnNeverInstallsOverWhatItDidNotPark(t *testing.T) {
 	t.Parallel()
 	t.Run("files", func(t *testing.T) {
-		h := newReturnHarness(t, false)
+		h := newReturnHarness(t, false, sourceEnvAbsent())
 		sentinel := filepath.Join(h.sdir, p1Host, "sentinel.txt")
 		h.landFault = func(p string) error {
 			if p == "after-"+landStepRetired {
@@ -563,7 +564,7 @@ func TestDirtyReturnNeverInstallsOverWhatItDidNotPark(t *testing.T) {
 		}
 	})
 	t.Run("marker", func(t *testing.T) {
-		h := newReturnHarness(t, true)
+		h := newReturnHarness(t, true, sourceEnvAbsent())
 		gen := provision.DefaultDBPath(h.sdir, p1Host) + ".gen"
 		h.landFault = func(p string) error {
 			if p == "after-"+landStepRetired {
@@ -590,7 +591,7 @@ func TestDirtyReturnNeverInstallsOverWhatItDidNotPark(t *testing.T) {
 // stuck, with nothing installed.
 func TestDirtyReturnCorruptBuildIsStuck(t *testing.T) {
 	t.Parallel()
-	h := newReturnHarness(t, true)
+	h := newReturnHarness(t, true, sourceEnvAbsent())
 	h.landFault = func(point string) error {
 		if point == "before-db-verify" {
 			f, err := os.OpenFile(filepath.Join(h.sdir, ".moves", p1Host, p1RB, "build", p1Host+".db"), os.O_APPEND|os.O_WRONLY, 0o600)
@@ -761,7 +762,7 @@ func TestDirtyReturnRetirementIsGuarded(t *testing.T) {
 // it to move.
 func TestDirtyReturnRetiresRetiredStampLeftovers(t *testing.T) {
 	t.Parallel()
-	h := newReturnHarness(t, true)
+	h := newReturnHarness(t, true, sourceEnvAbsent())
 	wal, shadow := p1Host+".db-wal", ".activator-"+p1Host+".db-litestream"
 	rewriteP1Claim(t, h.s, func(c *hostclaim.Claim) {
 		inv := c.Inventory["ie-box"]
@@ -801,7 +802,7 @@ func TestDirtyReturnUnknownStampIsStuckUntilRetried(t *testing.T) {
 	t.Parallel()
 	for name, stamp := range map[string]uint64{"unknown": 9, "the live session": 0} {
 		t.Run(name, func(t *testing.T) {
-			h := newReturnHarness(t, true)
+			h := newReturnHarness(t, true, sourceEnvAbsent())
 			wal := p1Host + ".db-wal"
 			rewriteP1Claim(t, h.s, func(c *hostclaim.Claim) {
 				s := stamp

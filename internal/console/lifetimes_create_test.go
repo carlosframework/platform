@@ -733,46 +733,39 @@ func TestCreateRefusesWhenTheAccountIsUnknown(t *testing.T) {
 
 func TestTwoAppsCreatingOneHostnameSerialise(t *testing.T) {
 	l := newLtOn(t)
-	if _, err := l.fx.st.CreateAppIn(OpsAccountID, "shop2", "paul@keymail.dev", time.Now()); err != nil {
+	if err := l.fx.st.CreateAccount(42, "cdef", "widgets", "bob@keymail.dev", time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	enableInstances(t, l.fx, "shop2", provision.Manifest{Schema: 1, App: "shop2", Domain: "shop.example.com", Channel: "stable"})
+	bob := cliToken(t, l.fx, "bob@keymail.dev", "code-host-lock-bob")
+	if _, err := l.fx.st.CreateAppIn(42, "shop2", "bob@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := provision.PutManifest(context.Background(), l.fx.rel, "cdef", "shop2", provision.Manifest{Schema: 1, App: "shop2", Domain: "shop.example.com", Channel: "stable"}); err != nil {
+		t.Fatal(err)
+	}
 	gate, hook := pauseNth(t, "put", provision.HostIncarnationKey(ltOne), 1)
 	l.bucket.setHook(hook)
-	var waiting atomic.Int32
-	h := func(kind, key, event string) {
-		if kind == "host" && key == ltOne && event == lockWaiting {
-			waiting.Add(1)
-		}
-	}
-	lifetimeLockHook.Store(&h)
-	t.Cleanup(func() { lifetimeLockHook.Store(nil) })
 
 	first := make(chan int, 1)
 	go func() { code, _ := l.create(t, ltOne); first <- code }()
 	waitForSignal(t, gate.entered, "shop's slot write")
 	second := make(chan string, 1)
 	go func() {
-		code, _, body := rawReq(t, http.MethodPost, instancesURL(l.fx, "bab", "shop2"), l.member, `{"host":"`+ltOne+`"}`)
+		code, _, body := rawReq(t, http.MethodPost, instancesURL(l.fx, "cdef", "shop2"), bob, `{"host":"`+ltOne+`"}`)
 		second <- fmt.Sprintf("%d %s", code, ltErr(body))
 	}()
-	deadline := time.Now().Add(10 * time.Second)
-	for waiting.Load() < 2 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if waiting.Load() < 2 {
-		t.Fatal("shop2's create never waited on the hostname")
-	}
+	// Different accounts reach the shared hostname lock independently.
+	waitForWaiter(t, &l.fx.srv.hostLocks, ltOne)
 	select {
 	case got := <-second:
-		t.Fatalf("shop2's create answered %s while shop held the hostname", got)
-	case <-time.After(50 * time.Millisecond):
+		t.Fatalf("shop2's create answered %s while shop held the hostname lock", got)
+	default:
 	}
 	gate.open()
 	if code := <-first; code != http.StatusCreated {
 		t.Fatalf("shop's create = %d", code)
 	}
-	if got, want := <-second, fmt.Sprintf("%d %s", http.StatusConflict, hostHeldSentence(ltOne, &apexHold{Holder: ltApp})); got != want {
+	if got, want := <-second, fmt.Sprintf("%d %s", http.StatusConflict, hostHeldSentence(ltOne, &apexHold{Holder: ltApp, OtherAccount: l.fx.sqid})); got != want {
 		t.Fatalf("shop2's create = %q, want %q", got, want)
 	}
 	if rows := allocRows(t, l.fx.st, ltOne); len(rows) != 1 || rows[0].App != ltApp {

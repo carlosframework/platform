@@ -31,17 +31,23 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/objstore"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // fleetSecretsKeyTimeout bounds the door's bucket work: the sealed-value
 // reads of every app on the fleet, and the owner record write.
 const fleetSecretsKeyTimeout = 30 * time.Second
+
+// fleetKeyHook is called at after-membership-check with the account lock held.
+var fleetKeyHook atomic.Pointer[func(stage string)]
 
 // staleApp is one app's line of the key door's stale report: the sealed
 // vars, across every bundle, not sealed to the fleet's key. Minted holds the
@@ -131,6 +137,19 @@ func (s *Server) handleAPIFleetSecretsKey(w http.ResponseWriter, r *http.Request
 				jsonError(w, http.StatusConflict, fmt.Sprintf("%s already has a different secrets key, and these apps hold sealed values: %s. replacing the key would leave them unreadable. unset each app's secrets with carlos secrets unset --app <app> <var>, then run this again", row.Name, strings.Join(apps, ", ")))
 				return
 			}
+			apps, err = s.fleetHasInstances(ctx, acct, row.Name)
+			if err != nil {
+				log.Printf("console: fleet secrets key %s/%s: instances: %v", acct.Sqid, row.Name, err)
+				notRecorded(http.StatusBadGateway)
+				return
+			}
+			if len(apps) > 0 {
+				jsonError(w, http.StatusConflict, fmt.Sprintf("%s already has a different secrets key, and these apps still have instances on it: %s. their sealed copies open only with the current key, so replacing it would make them unreadable. keep the current key, or delete those instances first. an app in the trash counts until it is purged, so restore it to delete its instances, or purge it", row.Name, strings.Join(apps, ", ")))
+				return
+			}
+		}
+		if h := fleetKeyHook.Load(); h != nil {
+			(*h)("after-membership-check")
 		}
 		if err := s.recordFleetKeyFP(ctx, *row, fp); err != nil {
 			log.Printf("console: fleet secrets key %s/%s: owner record: %v", acct.Sqid, row.Name, err)
@@ -163,11 +182,44 @@ func (s *Server) handleAPIFleetSecretsKey(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, answer)
 }
 
+// fleetHasInstances lists, sorted, the fleet's placed apps that have any
+// instance key, including one whose body cannot be read: their instances'
+// escrows are sealed to the current key. Conservative: it does not look
+// for the escrows themselves. Includes trash until purged. Called under
+// the account lock; lists at most one key per app when the store supports it.
+func (s *Server) fleetHasInstances(ctx context.Context, acct *Account, fleet string) ([]string, error) {
+	apps, err := s.fleetPlacedAppsIn(acct, fleet, true)
+	if err != nil {
+		return nil, err
+	}
+	if s.cfg.Releases == nil {
+		return nil, errors.New("fleet instances: no deployment store")
+	}
+	var out []string
+	for _, app := range apps {
+		prefix := provision.RecordsPrefix(acct.Sqid, app)
+		var keys []string
+		if pages, ok := s.cfg.Releases.(release.PageLister); ok {
+			keys, err = pages.ListPage(ctx, prefix, "", 1)
+		} else {
+			keys, err = s.cfg.Releases.List(ctx, prefix)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if len(keys) > 0 {
+			out = append(out, app)
+		}
+	}
+	return out, nil
+}
+
 // fleetHasSealedValues lists, sorted, the apps placed on fleet that hold any
 // sealed var in any bundle, whatever key it says it is sealed to (§5.6: a
-// value with no sealed_to may still be sealed to the current key).
+// value with no sealed_to may still be sealed to the current key). Includes
+// trash until purged, since restore retains those same sealed values.
 func (s *Server) fleetHasSealedValues(ctx context.Context, acct *Account, fleet string) ([]string, error) {
-	apps, err := s.fleetPlacedApps(acct, fleet)
+	apps, err := s.fleetPlacedAppsIn(acct, fleet, true)
 	if err != nil {
 		return nil, err
 	}
@@ -307,7 +359,17 @@ func (s *Server) staleForTarget(ctx context.Context, acct *Account, app, target 
 // routes for an app placed before the column existed (one route listing for
 // all of them).
 func (s *Server) fleetPlacedApps(acct *Account, fleet string) ([]string, error) {
-	apps, err := s.store.AppsIn(acct.ID)
+	return s.fleetPlacedAppsIn(acct, fleet, false)
+}
+
+func (s *Server) fleetPlacedAppsIn(acct *Account, fleet string, includeTrash bool) ([]string, error) {
+	var apps []string
+	var err error
+	if includeTrash {
+		apps, err = s.store.AppsIncludingTrashIn(acct.ID)
+	} else {
+		apps, err = s.store.AppsIn(acct.ID)
+	}
 	if err != nil {
 		return nil, err
 	}

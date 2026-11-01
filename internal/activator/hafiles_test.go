@@ -1,18 +1,108 @@
 package activator
 
 import (
+	"bytes"
 	"context"
+	"crypto/ecdh"
+	"crypto/rand"
 	"os"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/carlosframework/platform/internal/hostfiles"
+	"github.com/carlosframework/platform/internal/registry"
 )
 
-// The trio and the wake state publish within about a second; the app's
-// files wait for the snapshot interval.
+// testEscrowKey is a CARLOS_SECRETS_KEY for a test box.
+func testEscrowKey(t *testing.T) *ecdh.PrivateKey {
+	t.Helper()
+	k, err := ecdh.P256().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+// sealerOf is the sealer b publishes and restores rt's secrets with.
+func sealerOf(t *testing.T, b *ExecBackend, rt registry.Route) *hostfiles.ItemSealer {
+	t.Helper()
+	s, err := b.sealerFor(rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func loadManifest(t *testing.T, b *ExecBackend, rt registry.Route) hostfiles.Manifest {
+	t.Helper()
+	m, _, err := hostfiles.Load(context.Background(), b.FilesStore, b.filesPrefix(rt.Host))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+// prefixObjects is every object under rt's files prefix, by key.
+func prefixObjects(t *testing.T, b *ExecBackend, rt registry.Route) map[string][]byte {
+	t.Helper()
+	ctx := context.Background()
+	keys, err := b.FilesStore.List(ctx, b.filesPrefix(rt.Host))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string][]byte{}
+	for _, k := range keys {
+		body, _, err := b.FilesStore.Get(ctx, k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out[k] = body
+	}
+	return out
+}
+
+// liveEntries is the manifest's live file entries.
+func liveEntries(m hostfiles.Manifest) []string {
+	var out []string
+	for p, e := range m.Entries {
+		if !e.Deleted {
+			out = append(out, p)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// seedRawManifest publishes the shape a box before 3a wrote: the env as
+// the raw EnvItem and the trio as raw file entries.
+func seedRawManifest(t *testing.T, b *ExecBackend, rt registry.Route, env string, files map[string]string) hostfiles.Manifest {
+	t.Helper()
+	ctx := context.Background()
+	p, err := hostfiles.Open(ctx, b.FilesStore, b.filesPrefix(rt.Host))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range files {
+		if err := p.Stage(ctx, name, []byte(body), 0o600, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := p.StagePlatform(ctx, hostfiles.EnvItem, []byte(env)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return loadManifest(t, b, rt)
+}
+
+// The trio and the wake state publish within about a second, sealed: the
+// env and the instance key as sealed platform items, no raw entry, and no
+// object under the prefix holding a secret's bytes. The app's files wait
+// for the snapshot interval.
 func TestTrioPublishedWithinOneSecond(t *testing.T) {
 	b, rt := haBackend(t, "shop.example.com")
 	f, err := b.openHostFiles(context.Background(), rt)
@@ -24,26 +114,27 @@ func TestTrioPublishedWithinOneSecond(t *testing.T) {
 	defer cancel()
 	go f.Run(ctx)
 	p := b.pathsFor(rt)
-	writeFiles(t, b, rt, map[string]string{"a.txt": "app", "instance.key": "k1"})
-	if err := os.WriteFile(p.envFile, []byte("CARLOS_INSTANCE_KEY=k1\n"), 0o600); err != nil {
+	const env = "CARLOS_ADMIN_TOKEN=tok-5f2e9c\nCARLOS_INSTANCE_KEY=k1\n"
+	writeFiles(t, b, rt, map[string]string{"a.txt": "app", "instance.key": "key-8b41d7"})
+	if err := os.WriteFile(p.envFile, []byte(env), 0o600); err != nil {
 		t.Fatal(err)
-	}
-	load := func() hostfiles.Manifest {
-		m, _, err := hostfiles.Load(context.Background(), b.FilesStore, b.filesPrefix(rt.Host))
-		if err != nil {
-			t.Fatal(err)
-		}
-		return m
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		m := load()
-		_, env := m.Platform[hostfiles.EnvItem]
+		m := loadManifest(t, b, rt)
+		_, senv := m.Platform[hostfiles.SealedEnvItem]
+		_, skey := m.Platform["instance.key.sealed"]
 		_, wake := m.Platform[hostfiles.WakeItem]
-		if env && wake && m.Entries["instance.key"].Object != "" {
-			body, err := hostfiles.ReadPlatform(context.Background(), b.FilesStore, b.filesPrefix(rt.Host), m, hostfiles.EnvItem, nil)
-			if err != nil || string(body) != "CARLOS_INSTANCE_KEY=k1\n" {
-				t.Fatalf("env item %q, %v", body, err)
+		if senv && skey && wake {
+			if _, ok := m.Entries["instance.key"]; ok {
+				t.Fatal("the instance key was published as a raw entry")
+			}
+			if _, ok := m.Platform[hostfiles.EnvItem]; ok {
+				t.Fatal("the env was published as the raw env item")
+			}
+			body, err := hostfiles.ReadSealed(context.Background(), b.FilesStore, b.filesPrefix(rt.Host), m, hostfiles.SealedEnvItem, nil, sealerOf(t, b, rt))
+			if err != nil || string(body) != env {
+				t.Fatalf("sealed env item %q, %v", body, err)
 			}
 			if _, ok := m.Entries["a.txt"]; ok {
 				t.Fatal("an app file published on the trio's cadence")
@@ -51,9 +142,14 @@ func TestTrioPublishedWithinOneSecond(t *testing.T) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("the trio and wake state were not published within the deadline: %+v", m)
+			t.Fatalf("the sealed trio and wake state were not published within the deadline: %+v", m)
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+	for k, body := range prefixObjects(t, b, rt) {
+		if bytes.Contains(body, []byte("tok-5f2e9c")) || bytes.Contains(body, []byte("key-8b41d7")) {
+			t.Fatalf("object %s holds a secret's plaintext", k)
+		}
 	}
 
 	// The snapshot cadence publishes the app's files.
@@ -66,7 +162,66 @@ func TestTrioPublishedWithinOneSecond(t *testing.T) {
 	ctx2, cancel2 := context.WithCancel(context.Background())
 	defer cancel2()
 	go f2.Run(ctx2)
-	waitFor(t, "the snapshot of a.txt", func() bool { return load().Entries["a.txt"].Object != "" })
+	waitFor(t, "the snapshot of a.txt", func() bool { return loadManifest(t, b, rt).Entries["a.txt"].Object != "" })
+}
+
+// #477: the release's final publish carries the trio sealed, never raw.
+// A directory at a trio name is not published either (the classifier
+// judges by name).
+func TestFinalNeverPublishesTheTrioRaw(t *testing.T) {
+	b, rt := haBackend(t, "shop.example.com")
+	writeFiles(t, b, rt, map[string]string{"a.txt": "app", "instance.key": "k1", "report.token": "r1"})
+	f, err := b.openHostFiles(context.Background(), rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, complete, err := f.Final(context.Background()); err != nil || !complete {
+		t.Fatalf("final: complete %v, %v", complete, err)
+	}
+	m := loadManifest(t, b, rt)
+	if got := liveEntries(m); len(got) != 1 || got[0] != "a.txt" {
+		t.Fatalf("live entries %v, want [a.txt]", got)
+	}
+	for _, item := range []string{"instance.key.sealed", "report.token.sealed"} {
+		if _, ok := m.Platform[item]; !ok {
+			t.Fatalf("%s not published", item)
+		}
+	}
+}
+
+// A publisher over a manifest an older box wrote drops the raw secrets in
+// its first commit, in the manifest only: both old objects are still there.
+func TestFirstSealedCommitDropsRawSecretsAndDeletesNothing(t *testing.T) {
+	ctx := context.Background()
+	b, rt := haBackend(t, "shop.example.com")
+	const env = "CARLOS_ADMIN_TOKEN=t1\n"
+	old := seedRawManifest(t, b, rt, env, map[string]string{"instance.key": "k1"})
+	writeEnv(t, b, rt, env)
+	writeFiles(t, b, rt, map[string]string{"instance.key": "k1"})
+	f, err := b.openHostFiles(ctx, rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.PublishPlatformNow(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m := loadManifest(t, b, rt)
+	if _, ok := m.Platform[hostfiles.EnvItem]; ok {
+		t.Fatal("the raw env item survived the first sealed commit")
+	}
+	if !m.Entries["instance.key"].Deleted {
+		t.Fatalf("the raw instance key entry is %+v, want a tombstone", m.Entries["instance.key"])
+	}
+	for _, item := range []string{hostfiles.SealedEnvItem, "instance.key.sealed", hostfiles.CutoverItem} {
+		if _, ok := m.Platform[item]; !ok {
+			t.Fatalf("%s not in the first sealed commit", item)
+		}
+	}
+	for _, key := range []string{old.Platform[hostfiles.EnvItem].Object, old.Entries["instance.key"].Object} {
+		if _, _, err := b.FilesStore.Get(ctx, key); err != nil {
+			t.Fatalf("old object %s: %v (3a deletes no object)", key, err)
+		}
+	}
 }
 
 // A snapshot that was not complete records no digest: the next one runs
@@ -115,7 +270,7 @@ func TestPlatformPublishesDuringASnapshot(t *testing.T) {
 	var once sync.Once
 	prev := syncFilesAt
 	syncFilesAt = func(ctx context.Context, p *hostfiles.Publisher, dir *os.File, skip func(string, bool) bool) (hostfiles.SyncStats, error) {
-		if skip != nil && !skip("a.txt", false) { // the snapshot's read, not the trio's
+		if skip != nil && !skip("a.txt", false) { // the snapshot's read (the platform pass syncs no tree)
 			once.Do(func() { close(blocked) })
 			<-unblock
 		}
@@ -137,8 +292,8 @@ func TestPlatformPublishesDuringASnapshot(t *testing.T) {
 	for {
 		m, _, err := hostfiles.Load(context.Background(), b.FilesStore, b.filesPrefix(rt.Host))
 		if err == nil {
-			if _, ok := m.Platform[hostfiles.EnvItem]; ok {
-				body, err := hostfiles.ReadPlatform(context.Background(), b.FilesStore, b.filesPrefix(rt.Host), m, hostfiles.EnvItem, nil)
+			if _, ok := m.Platform[hostfiles.SealedEnvItem]; ok {
+				body, err := hostfiles.ReadSealed(context.Background(), b.FilesStore, b.filesPrefix(rt.Host), m, hostfiles.SealedEnvItem, nil, sealerOf(t, b, rt))
 				if err == nil && string(body) == "CARLOS_INSTANCE_KEY=k2\n" {
 					break
 				}

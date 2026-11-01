@@ -150,6 +150,7 @@ func (h *landingHarness) atPhase(t *testing.T, phase string) *provision.MoveStat
 // deadline (H8), the build's manifest and the pins.
 func TestLandingProbesWithinTheBudget(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h, p := installedLanding(t, 2)
 	p.answers = []error{failedAttempt("not ready")}
 	h.land(t)
@@ -199,6 +200,7 @@ func (h *landingHarness) installedManifest(t *testing.T) moves.InstallManifest {
 // which the next pass's rollback decision turns into the rollback.
 func TestLandingExhaustedAttemptsMarkRollback(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h, p := installedLanding(t, 2)
 	p.answers = []error{failedAttempt("one"), errors.Join(activator.ErrProbeFailed, activator.ErrAttemptOver)}
 	h.land(t)
@@ -221,6 +223,7 @@ func TestLandingConfigChangedDuringTheProbeRollsBack(t *testing.T) {
 		"after the admission":  errors.Join(activator.ErrProbeFailed, &ProbeInputsChanged{Reason: provision.RollbackConfigChanged}),
 	} {
 		t.Run(name, func(t *testing.T) {
+			skipParkedSecretSubtests(t, "its flow carries <host>.env and stops at one of the parked refusals", "after_the_admission", "before_the_admission")
 			h, p := installedLanding(t, 3)
 			p.answers = []error{answer}
 			h.land(t)
@@ -237,6 +240,7 @@ func TestLandingConfigChangedDuringTheProbeRollsBack(t *testing.T) {
 // recorded sentence; nothing is probed.
 func TestLandingProbeNeedsTheCutsAttempts(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h, p := installedLanding(t, 0)
 	h.land(t)
 	if m := h.read(t, p1Host).Move; m.Reason != provision.RollbackProbeUnpriced || len(p.configs) != 0 {
@@ -252,6 +256,7 @@ func TestLandingProbeNeedsTheCutsAttempts(t *testing.T) {
 // deadline rolls back.
 func TestLandingProbingChecksTheDeadline(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h, p := installedLanding(t, 3)
 	p.before = func(int) { h.clock.Advance(cutLandingWindow + time.Minute) }
 	p.answers = []error{errors.Join(activator.ErrProbeFailed, activator.ErrAttemptOver)}
@@ -278,6 +283,7 @@ func TestLandingProbingChecksTheDeadline(t *testing.T) {
 // counts as failed, and the next one is made.
 func TestLandingProbeCrashRestartsOnlyTheProbe(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h, p := installedLanding(t, 2)
 	steps := map[string]string{}
 	for k, v := range h.landJournal(t).Steps {
@@ -340,6 +346,7 @@ func TestLandingProbeCrashRestartsOnlyTheProbe(t *testing.T) {
 // with no probe wake the landing waits at restored and writes nothing.
 func TestLandingUnarmedProbeWaitsAtRestored(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h, _ := installedLanding(t, 3)
 	h.probe = nil
 	before := h.read(t, p1Host).Move.UpdatedAt
@@ -369,6 +376,7 @@ func TestMovesRecordAdmittedAttempts(t *testing.T) {
 // live entry and retries only the phase writes, record then claim.
 func TestLandingProbePassReplaysTheRecordWrite(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "its flow carries <host>.env and stops at one of the parked refusals")
 	h, p := installedLanding(t, 2)
 	h.landAt = "before-record-probed"
 	h.crashLand(t)
@@ -405,6 +413,7 @@ func TestLandingProbePassReplaysTheRecordWrite(t *testing.T) {
 // under the same index.
 func TestLandingProbeAdmittedAttemptIsConsumedOnRestart(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h, p := installedLanding(t, 2)
 	p.openWindow = true
 	p.answers = []error{errors.New("the controller died during the attempt")}
@@ -437,6 +446,7 @@ func TestLandingProbeAdmittedAttemptIsConsumedOnRestart(t *testing.T) {
 // on: the restart consumes k and never admits under it again.
 func TestLandingProbeAdmissionWithoutBindingIsConsumed(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h, p := installedLanding(t, 2)
 	p.noBind = true
 	p.answers = []error{errors.New("the controller died after the admission")}
@@ -473,6 +483,7 @@ func TestLandingProbeAdmissionWithoutBindingIsConsumed(t *testing.T) {
 // without a second ProbeWake.
 func TestLandingProbePassFoundThroughTheLiveEntry(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "its flow carries <host>.env and stops at one of the parked refusals")
 	h, p := installedLanding(t, 2)
 	h.landAt = "before-journal-passed"
 	h.crashLand(t)

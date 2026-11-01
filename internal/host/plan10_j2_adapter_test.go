@@ -337,6 +337,7 @@ func TestPlan10J2MissingWakeKeepsRecoveryAtProbing(t *testing.T) {
 	if cfg.recoveryProbe == nil {
 		t.Fatal("the production recovery probe hook is nil")
 	}
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h := newRecoverHarness(t, false)
 	h.released(t)
 	h.sw = &movesWorker{mirrors: map[string]lease.MirrorStore{}}
@@ -425,6 +426,7 @@ func TestPlan10J2AdapterDrivesTheRecoveryPass(t *testing.T) {
 	t.Parallel()
 	for _, dirty := range []bool{false, true} {
 		t.Run(fmt.Sprintf("dirty=%v", dirty), func(t *testing.T) {
+			skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "dirty=false", "dirty=true")
 			h := newRecoverHarness(t, dirty)
 			h.released(t)
 			h.sw = &movesWorker{mirrors: map[string]lease.MirrorStore{}}

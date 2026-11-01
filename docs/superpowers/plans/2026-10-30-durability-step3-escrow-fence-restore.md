@@ -740,7 +740,7 @@ Per-task Opus review.
   ```
   A non-empty answer refuses the replacement with 409 before any write. The text (user-facing, Task 8 copy list): `"%s already has a different secrets key, and these apps have instances on it: %s. their sealed copies open only with the current key, so it cannot be replaced while they exist. keep the current key, or delete those instances first"`. An error answers `notRecorded(http.StatusBadGateway)`. A first key (`row.SecretsKeyFP == ""`) is unaffected.
 
-**A box that changes key** (an owner who installs a new key on a box despite the console): an escrow sealed to the old key no longer opens. Restore and mint fail closed (Task 4); a box with the local files reseals them under the new key on its next sweep, because the keyed digest no longer matches.
+**A box that changes key** (an owner who installs a new key on a box despite the console): an escrow sealed to the old key no longer opens. Restore and mint fail closed (Task 4); even with the local files present, it never reseals them under the new key, and the operator must put the old key back and remove any trio conflict marker at `<data>/.escrow/<host>.conflict` (`TestABoxThatChangesKeyFailsClosed`; controller ruling, 2026-11-01).
 
 - [ ] **Step 1: Write the failing tests**
 

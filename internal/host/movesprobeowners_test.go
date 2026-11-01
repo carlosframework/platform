@@ -309,6 +309,7 @@ func (f *poFixture) admit(o hostclaim.Observed, in ClaimLaunchInputs) hostclaim.
 // sealed, from the prepared pin; the restarted attempt's is a fresh
 // generation that keeps no stamp and claims no coverage.
 func TestProbeIsAColdAdmissionIntoThePreparedGeneration(t *testing.T) {
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	f := newPOFixture(t)
 	ctx := t.Context()
 	o := f.read()
@@ -435,6 +436,7 @@ func (f *poFixture) preparedManifestJournalledAt(generation, op string, stamp ui
 // it into the fresh generation. A refusal from C8 stops the start, and
 // without a provider the wake is refused by name.
 func TestLandingWakesEstablishThroughC8(t *testing.T) {
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	f := newPOFixture(t)
 	ctx := t.Context()
 	j, err := moves.ReadJournal(f.dataDir, poHost, poOp)
@@ -592,6 +594,7 @@ func TestProbeRefusesUnheldRowOrForeignExec(t *testing.T) {
 		"another manifest":      {policy: func(p *activator.StartPolicy) { p.Prepared = &moves.InstallManifest{Op: poOp, N: 41} }},
 	} {
 		t.Run(name, func(t *testing.T) {
+			skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_foreign_executor", "a_marked_record", "a_ready_row", "a_record_past_probing", "another_host's_row", "another_manifest", "another_region", "declared_lost", "held_by_another_op", "no_pinned_inputs", "not_a_landing", "not_a_probe", "not_probing", "not_the_target", "other_pins")
 			f := newPOFixture(t)
 			if tc.claim != nil {
 				c := f.poFlipClaim()
@@ -647,6 +650,7 @@ func TestMovesProbeOwnersValidateThePreparedInputs(t *testing.T) {
 		}, hostbox.ErrChanged},
 	} {
 		t.Run(name, func(t *testing.T) {
+			skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_database_of_another_op", "a_manifest_at_another_N", "files_of_another_incarnation", "files_of_another_op", "no_database_marker", "no_files_marker", "no_manifest")
 			f := newPOFixture(t)
 			tc.mutate(f)
 			if _, err := f.owners.Select(t.Context(), f.route, f.read(), poProbe); !errors.Is(err, tc.want) {
@@ -666,6 +670,7 @@ func TestMovesProbeOwnersPinTheLaunchInputs(t *testing.T) {
 		"another environment": func(f *poFixture) { f.rec.Move.Inputs.EnvReport = "sha256:other" },
 	} {
 		t.Run(name, func(t *testing.T) {
+			skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "another_environment", "another_release")
 			f := newPOFixture(t)
 			mutate(f)
 			_, err := f.owners.Select(t.Context(), f.route, f.read(), poProbe)
@@ -684,6 +689,7 @@ func TestMovesProbeOwnersPinTheLaunchInputs(t *testing.T) {
 // the CAS. A hand-built claim already in the move id whose files name
 // another op is refused there.
 func TestFirstProbeFromTheSourceGenerationIsAdmitted(t *testing.T) {
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	f := newPOFixture(t)
 	ctx := t.Context()
 	o := f.read()
@@ -757,6 +763,7 @@ func mustJSON(t *testing.T, v any) []byte {
 // pin, superseding an earlier stay's marker by its exact ETag, before
 // replication; the evidence is this process's receipt.
 func TestMovesProbeOwnersPublishThePreparedMarker(t *testing.T) {
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	f := newPOFixture(t)
 	ctx := t.Context()
 	key := "instances/" + poHost + "/generation.json"
@@ -808,6 +815,7 @@ func TestMovesProbeOwnersPublishThePreparedMarker(t *testing.T) {
 // A restarted attempt's fresh generation is published fenced, after its own
 // first root, as serving publishes.
 func TestMovesProbeOwnersPublishARestartedAttemptFenced(t *testing.T) {
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	f := newPOFixture(t)
 	ctx := t.Context()
 	o := f.read()

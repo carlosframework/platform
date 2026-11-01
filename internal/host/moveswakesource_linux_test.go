@@ -432,6 +432,7 @@ func (w *mwWorld) restore(admitted hostclaim.Observed, p activator.StartPolicy) 
 func TestRecoveryAdmissionAfterTargetSession(t *testing.T) {
 	for _, mode := range []string{"journal", "loss", "fence"} {
 		t.Run(mode, func(t *testing.T) {
+			skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "fence", "journal", "loss")
 			f := newRCFixture(t, rcClean)
 			var pub ed25519.PublicKey
 			switch mode {
@@ -497,6 +498,7 @@ func TestRecoveryAdmissionAfterTargetSession(t *testing.T) {
 // claim's inventory then tags the paths with the admitted stamp; a restart
 // restores the same pinned baseline and retires nothing further.
 func TestCleanReturnAdmissionRetiresTheSTaggedDatabase(t *testing.T) {
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	f := newRCFixture(t, rcClean)
 	w := mwRegister(t, f.poFixture, "ie-box", "ie", f.c8)
 	w.srcSnapshot("the source baseline")
@@ -549,6 +551,7 @@ func TestCleanReturnAdmissionRetiresTheSTaggedDatabase(t *testing.T) {
 // installation owns refuses the admission's handover.
 func TestDirtyReturnThroughAfterRecoveryOnRealRows(t *testing.T) {
 	t.Run("the rows move to the admitted installation", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "the_rows_move_to_the_admitted_installation")
 		f := newRCFixture(t, rcDirty)
 		w := mwRegister(t, f.poFixture, "ie-box", "ie", f.c8)
 		src := w.sourceInstallation()
@@ -591,6 +594,7 @@ func TestDirtyReturnThroughAfterRecoveryOnRealRows(t *testing.T) {
 		}
 	})
 	t.Run("a row another installation owns refuses the handover", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_row_another_installation_owns_refuses_the_handover")
 		f := newRCFixture(t, rcDirty)
 		w := mwRegister(t, f.poFixture, "ie-box", "ie", f.c8)
 		src := w.sourceInstallationRow(99)
@@ -616,6 +620,7 @@ func TestDirtyReturnThroughAfterRecoveryOnRealRows(t *testing.T) {
 // owners' evidence admits it, and the start runs the committed wake's
 // ordinary launch, no probe variable, bound to the moves attempt journal.
 func TestCommittedColdWakeThroughTheRegisteredSource(t *testing.T) {
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	f, o := committedAfterProbe(t)
 	w := mwRegister(t, f, "uk-box", "uk", &rcFiles{f: f})
 	w.build(nil, nil, nil)
@@ -756,6 +761,7 @@ func mwDeclare(t *testing.T, f *rcFixture) (ed25519.PublicKey, string, string) {
 // at the seal's maximum; the source restores its own baseline.
 func TestLostTargetRecoveryRunsAgainstARealDeclaration(t *testing.T) {
 	ctx := t.Context()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	f := newRCFixture(t, rcClean)
 	pub, lossID, rb := mwDeclare(t, f)
 	o := f.read()

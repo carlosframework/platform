@@ -13,9 +13,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/hafresh"
 	"github.com/carlosframework/platform/internal/hostfiles"
+	"github.com/carlosframework/platform/internal/layout/pubclass"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/lease/locktest"
 	"github.com/carlosframework/platform/internal/provision"
@@ -59,9 +61,10 @@ func haRecord(host string, ha bool) provision.Record {
 // haBackendEmptyIndex is a production-shaped ExecBackend for a provisioned
 // instance on the nested layout: the real lease against the lock fixture
 // (this box is Self{a, i-a}, an obligation store set), NestedOK nil with a
-// control channel, StartupSwept true, a files store, a registry holding
-// the route, the restoreReplica seam counting calls, and a record in the
-// deployment store saying the host is HA. Its lifetime index is empty.
+// control channel, StartupSwept true, a files store and an escrow key
+// (EscrowKey), a registry holding the route, the restoreReplica seam
+// counting calls, and a record in the deployment store saying the host is
+// HA. Its lifetime index is empty.
 func haBackendEmptyIndex(t *testing.T, host string) (*ExecBackend, registry.Route) {
 	t.Helper()
 	fx := locktest.NewLockFixture(t)
@@ -82,6 +85,7 @@ func haBackendEmptyIndex(t *testing.T, host string) (*ExecBackend, registry.Rout
 	b.Control = ctl
 	b.StartupSwept = func() bool { return true }
 	b.FilesStore = release.NewDirStore(t.TempDir())
+	b.EscrowKey = testEscrowKey(t)
 	b.Lifetimes = &provision.LifetimeIndex{}
 	if err := os.MkdirAll(b.DataDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -437,6 +441,284 @@ func TestRestoreHAFilesIntoCleanTree(t *testing.T) {
 	}
 	if exists(filesDirOf(b, rt) + restoreSuffix) {
 		t.Fatal("the restore directory was left behind")
+	}
+}
+
+// clearLocal removes the host's files directory and env file, as setAside
+// moves them away before a restore.
+func clearLocal(t *testing.T, b *ExecBackend, rt registry.Route) {
+	t.Helper()
+	if err := os.RemoveAll(filesDirOf(b, rt)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(b.pathsFor(rt).envFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+}
+
+// restoredSecret is a restored file's bytes, failing unless it is a
+// regular file of mode 0600.
+func restoredSecret(t *testing.T, path string) string {
+	t.Helper()
+	st, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.Mode().IsRegular() || st.Mode().Perm() != 0o600 {
+		t.Fatalf("%s: mode %v, want a regular file of 0600", path, st.Mode())
+	}
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(body)
+}
+
+// An HA wake restores the sealed env and trio as plaintext, mode 0600.
+func TestRestoreFromASealedManifest(t *testing.T) {
+	ctx := context.Background()
+	b, rt := haBackend(t, "shop.example.com")
+	const env = "CARLOS_ADMIN_TOKEN=t1\nCARLOS_INSTANCE_KEY=k1\n"
+	writeEnv(t, b, rt, env)
+	writeFiles(t, b, rt, map[string]string{"a.txt": "app", "instance.key": "k1", "report.token": "r1"})
+	f, err := b.openHostFiles(ctx, rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.Final(ctx); err != nil {
+		t.Fatal(err)
+	}
+	clearLocal(t, b, rt)
+	if err := b.restoreFilesClean(ctx, rt); err != nil {
+		t.Fatal(err)
+	}
+	dir := filesDirOf(b, rt)
+	if got := restoredSecret(t, b.pathsFor(rt).envFile); got != env {
+		t.Fatalf("env %q, want %q", got, env)
+	}
+	if got := restoredSecret(t, filepath.Join(dir, "instance.key")); got != "k1" {
+		t.Fatalf("instance.key %q", got)
+	}
+	if got := restoredSecret(t, filepath.Join(dir, "report.token")); got != "r1" {
+		t.Fatalf("report.token %q", got)
+	}
+	if readFile(t, b, rt, "a.txt") != "app" || exists(dir+restoreSuffix) {
+		t.Fatal("the app's files were not restored cleanly")
+	}
+}
+
+// A manifest an older box wrote (the raw env item and raw trio entries)
+// restores both, as before.
+func TestRestoreFromAnOlderRawManifest(t *testing.T) {
+	ctx := context.Background()
+	b, rt := haBackend(t, "shop.example.com")
+	const env = "CARLOS_ADMIN_TOKEN=t1\n"
+	seedRawManifest(t, b, rt, env, map[string]string{"a.txt": "app", "instance.key": "k1", "report.token": "r1"})
+	if err := os.MkdirAll(b.pathsFor(rt).dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.restoreFilesClean(ctx, rt); err != nil {
+		t.Fatal(err)
+	}
+	if got := restoredSecret(t, b.pathsFor(rt).envFile); got != env {
+		t.Fatalf("env %q", got)
+	}
+	if readFile(t, b, rt, "instance.key") != "k1" || readFile(t, b, rt, "report.token") != "r1" || readFile(t, b, rt, "a.txt") != "app" {
+		t.Fatal("the raw manifest's files were not restored")
+	}
+}
+
+// A sealed commit tombstoned the raw instance key; the key is then removed
+// and its sealed item deleted. A restore writes no instance.key: the raw
+// entry an older box wrote is never resurrected.
+func TestDeletedSealedTrioDoesNotResurrectTheRawEntry(t *testing.T) {
+	ctx := context.Background()
+	b, rt := haBackend(t, "shop.example.com")
+	const env = "CARLOS_ADMIN_TOKEN=t1\n"
+	seedRawManifest(t, b, rt, env, map[string]string{"instance.key": "k1"})
+	writeEnv(t, b, rt, env)
+	writeFiles(t, b, rt, map[string]string{"instance.key": "k1"})
+	f, err := b.openHostFiles(ctx, rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.PublishPlatformNow(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// The starting state: the first commit holds the key sealed, its
+	// plaintext readable, and the raw entry tombstoned.
+	first := loadManifest(t, b, rt)
+	if body, err := hostfiles.ReadSealed(ctx, b.FilesStore, b.filesPrefix(rt.Host), first, "instance.key.sealed", nil, sealerOf(t, b, rt)); err != nil || string(body) != "k1" {
+		t.Fatalf("the first sealed commit's instance key: %q, %v", body, err)
+	}
+	if e, ok := first.Entries["instance.key"]; !ok || !e.Deleted {
+		t.Fatalf("the raw instance key after the first sealed commit: %+v (present %v), want a tombstone", e, ok)
+	}
+	if err := os.Remove(filepath.Join(filesDirOf(b, rt), "instance.key")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.PublishPlatformNow(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := loadManifest(t, b, rt).Platform["instance.key.sealed"]; ok {
+		t.Fatal("the sealed instance key outlived the file")
+	}
+	clearLocal(t, b, rt)
+	if err := b.restoreFilesClean(ctx, rt); err != nil {
+		t.Fatal(err)
+	}
+	if exists(filepath.Join(filesDirOf(b, rt), "instance.key")) {
+		t.Fatal("a deleted instance key was restored from the raw entry")
+	}
+	if got := restoredSecret(t, b.pathsFor(rt).envFile); got != env {
+		t.Fatalf("env %q", got)
+	}
+}
+
+// seedMixedManifest publishes what a mixed fleet can leave: the raw env
+// item and raw trio entries an older box wrote, beside the same secrets
+// sealed by sealer as sealHost's (rt.Host's own, or another host's, whose
+// digest is not this host's).
+func seedMixedManifest(t *testing.T, b *ExecBackend, rt registry.Route, sealer *hostfiles.ItemSealer, sealHost string, rawEnv, sealedEnv string, rawTrio, sealedTrio map[string]string) hostfiles.Manifest {
+	t.Helper()
+	ctx := context.Background()
+	p, err := hostfiles.Open(ctx, b.FilesStore, b.filesPrefix(rt.Host))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range rawTrio {
+		if err := p.Stage(ctx, name, []byte(body), 0o600, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := p.StagePlatform(ctx, hostfiles.EnvItem, []byte(rawEnv)); err != nil {
+		t.Fatal(err)
+	}
+	stage := func(rel, plain string) {
+		r, ok := pubclass.SealedPath(pubclass.Nested, sealHost, rel)
+		if !ok {
+			t.Fatalf("%s is not a sealed path", rel)
+		}
+		if err := p.StageSealed(ctx, r, []byte(plain), sealer); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stage(sealHost+".env", sealedEnv)
+	for name, body := range sealedTrio {
+		stage(sealHost+"/"+name, body)
+	}
+	if _, err := p.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return loadManifest(t, b, rt)
+}
+
+// A sealed item shadows the raw entry of its name: a manifest holding both
+// (an older box published raw after a sealed commit) restores from the
+// sealed copy, and never fetches the raw object, so one that is missing or
+// corrupt does not fail the wake.
+func TestRestorePrefersTheSealedCopyOverAnUnreadableRaw(t *testing.T) {
+	for _, damage := range []string{"missing", "corrupt"} {
+		t.Run(damage, func(t *testing.T) {
+			ctx := context.Background()
+			b, rt := haBackend(t, "shop.example.com")
+			const env = "CARLOS_ADMIN_TOKEN=sealed\n"
+			m := seedMixedManifest(t, b, rt, sealerOf(t, b, rt), rt.Host, "CARLOS_ADMIN_TOKEN=raw\n", env,
+				map[string]string{"instance.key": "raw-key", "report.token": "raw-token", "a.txt": "app"},
+				map[string]string{"instance.key": "sealed-key", "report.token": "sealed-token"})
+			for _, key := range []string{m.Entries["instance.key"].Object, m.Entries["report.token"].Object, m.Platform[hostfiles.EnvItem].Object} {
+				switch damage {
+				case "missing":
+					if err := b.FilesStore.Delete(ctx, key); err != nil {
+						t.Fatal(err)
+					}
+				case "corrupt":
+					_, etag, err := b.FilesStore.Get(ctx, key)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := b.FilesStore.Put(ctx, key, []byte("not the bytes the manifest names"), etag); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if err := os.MkdirAll(b.pathsFor(rt).dataDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.restoreFilesClean(ctx, rt); err != nil {
+				t.Fatalf("a restore with the raw objects %s: %v", damage, err)
+			}
+			dir := filesDirOf(b, rt)
+			if got := restoredSecret(t, filepath.Join(dir, "instance.key")); got != "sealed-key" {
+				t.Fatalf("instance.key %q, want the sealed copy", got)
+			}
+			if got := restoredSecret(t, filepath.Join(dir, "report.token")); got != "sealed-token" {
+				t.Fatalf("report.token %q, want the sealed copy", got)
+			}
+			if got := restoredSecret(t, b.pathsFor(rt).envFile); got != env {
+				t.Fatalf("env %q, want the sealed copy", got)
+			}
+			if readFile(t, b, rt, "a.txt") != "app" {
+				t.Fatal("the app's file was not restored")
+			}
+			// The publisher continues from the manifest as it was read.
+			f, ok := b.wakeFiles(rt.Host)
+			if !ok || f.pub.Gen() == "" || f.pub.Seq() != m.Seq {
+				t.Fatalf("the wake's publisher is not on the manifest read (staged %v)", ok)
+			}
+		})
+	}
+}
+
+// A sealed item this box cannot open (another deployment's key; a digest
+// that is not this host's) fails the restoring wake through the service:
+// the readable raw alternative beside it is never used, no secret is
+// minted, and nothing launches.
+func TestRestoreRefusesAnUnopenableSealedItem(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		seal func(t *testing.T, s *haSvc) (*hostfiles.ItemSealer, string)
+	}{
+		{"wrong key", func(t *testing.T, s *haSvc) (*hostfiles.ItemSealer, string) {
+			other, err := hostfiles.NewItemSealer(testEscrowKey(t), appconfig.Binding{Account: release.RouteAccount(s.rt), App: s.rt.App}, s.rt.Host)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return other, s.rt.Host
+		}},
+		{"digest mismatch", func(t *testing.T, s *haSvc) (*hostfiles.ItemSealer, string) {
+			// This box's key and binding, so the envelope opens; the
+			// digest names another host.
+			const elsewhere = "other.example.com"
+			other, err := hostfiles.NewItemSealer(s.b.EscrowKey, appconfig.Binding{Account: release.RouteAccount(s.rt), App: s.rt.App}, elsewhere)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return other, elsewhere
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			s := haService(t, "shop.example.com")
+			sealer, sealHost := tc.seal(t, s)
+			seedMixedManifest(t, s.b, s.rt, sealer, sealHost, "CARLOS_ADMIN_TOKEN=raw\n"+InstanceKeyVar+"=k1\n", "CARLOS_ADMIN_TOKEN=sealed\n"+InstanceKeyVar+"=k1\n",
+				map[string]string{"instance.key": "raw-key"}, map[string]string{"instance.key": "sealed-key"})
+			putLockFor(t, s.b, s.rt, markerBody(t, "b", "i-b", haFixOf(s.b).lifetime, 6, true))
+			_, err := s.wakeForTest(ctx)
+			if err == nil || !strings.Contains(err.Error(), `sealed item "instance.key.sealed"`) {
+				t.Fatalf("the wake past a sealed item this box cannot open: %v, want the sealed item's refusal", err)
+			}
+			t.Logf("refused: %v", err)
+			if n := spawns(s.b); n != 0 {
+				t.Fatalf("%d launch(es) after a refused restore", n)
+			}
+			if envFileHas(t, s.b, s.rt, "CARLOS_ADMIN_TOKEN") || envFileHas(t, s.b, s.rt, InstanceKeyVar) {
+				t.Fatal("a secret was written or minted after a refused restore")
+			}
+			if exists(filepath.Join(filesDirOf(s.b, s.rt), "instance.key")) {
+				t.Fatal("the raw instance key was restored in place of the sealed one")
+			}
+		})
 	}
 }
 

@@ -90,8 +90,8 @@ func envValues(t *testing.T, b *ExecBackend, rt registry.Route, names ...string)
 	return out
 }
 
-// platformEnv is the env item of the host's files manifest as stored now,
-// "" when there is none.
+// platformEnv is the sealed env item of the host's files manifest as
+// stored now, opened, "" when there is none.
 func platformEnv(t *testing.T, b *ExecBackend, rt registry.Route) string {
 	t.Helper()
 	ctx := context.Background()
@@ -103,14 +103,28 @@ func platformEnv(t *testing.T, b *ExecBackend, rt registry.Route) string {
 	if !found {
 		return ""
 	}
-	if _, ok := m.Platform[hostfiles.EnvItem]; !ok {
+	if _, ok := m.Platform[hostfiles.SealedEnvItem]; !ok {
 		return ""
 	}
-	env, err := hostfiles.ReadPlatform(ctx, b.FilesStore, prefix, m, hostfiles.EnvItem, nil)
+	env, err := hostfiles.ReadSealed(ctx, b.FilesStore, prefix, m, hostfiles.SealedEnvItem, nil, sealerOf(t, b, rt))
 	if err != nil {
 		t.Fatal(err)
 	}
 	return string(env)
+}
+
+// publishSealedEnv publishes env as the host's sealed env item, through the
+// host's own publisher, as a launch before this one did.
+func publishSealedEnv(t *testing.T, b *ExecBackend, rt registry.Route, env string) {
+	t.Helper()
+	writeEnv(t, b, rt, env)
+	f, err := b.openHostFiles(context.Background(), rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.PublishPlatformNow(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // failingCommits is a files store whose next n manifest writes fail.
@@ -193,11 +207,34 @@ func TestHALaunchRetryPublishesPendingSecretFirst(t *testing.T) {
 func TestHALaunchAcknowledgedEnvWritesNothing(t *testing.T) {
 	b, rt := haLaunchBackend(t, "shop.example.com")
 	env := "CARLOS_ADMIN_TOKEN=t1\n" + InstanceKeyVar + "=k1\n"
-	publishManifest(t, b, rt, nil, env)
-	writeEnv(t, b, rt, env)
+	publishSealedEnv(t, b, rt, env)
 	failFilesCommitOnce(t, b) // a write would fail the launch
 	if err := b.launchForTest(rt); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A box whose CARLOS_SECRETS_KEY did not parse publishes nothing: its
+// publisher does not open, a launch's publish fails, and nothing is
+// written under the prefix.
+func TestHAPublicationRefusesWithoutAKey(t *testing.T) {
+	ctx := context.Background()
+	b, rt := haLaunchBackend(t, "shop.example.com")
+	b.EscrowKey = nil
+	writeEnv(t, b, rt, "CARLOS_ADMIN_TOKEN=t1\n")
+	writeFiles(t, b, rt, map[string]string{"instance.key": "k1"})
+	if _, err := b.openHostFiles(ctx, rt); err == nil {
+		t.Fatal("a publisher opened with no escrow key")
+	}
+	if err := b.haSecretsReady(ctx, rt, []byte("CARLOS_ADMIN_TOKEN=t1\n")); err == nil {
+		t.Fatal("a launch's secrets were acknowledged with no escrow key")
+	}
+	b.stageWakeFiles(rt, hostfiles.Baseline{})
+	if _, ok := b.wakeFiles(rt.Host); ok {
+		t.Fatal("a wake publisher was staged with no escrow key")
+	}
+	if objs := prefixObjects(t, b, rt); len(objs) != 0 {
+		t.Fatalf("written under the prefix with no escrow key: %d object(s)", len(objs))
 	}
 }
 
@@ -210,7 +247,10 @@ func TestHALaunchUsesTheEntryPublisher(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	entry := b.newHostFiles(rt, pub)
+	entry, err := b.newHostFiles(rt, pub)
+	if err != nil {
+		t.Fatal(err)
+	}
 	asked := 0
 	b.useEntryFiles(func(host string) *hostFiles { asked++; return entry })
 	if err := b.launchForTest(rt); err != nil {
@@ -220,13 +260,15 @@ func TestHALaunchUsesTheEntryPublisher(t *testing.T) {
 		t.Fatalf("asked %d; published %q", asked, platformEnv(t, b, rt))
 	}
 	// The entry's publisher is still the manifest's writer: it commits on.
-	writeEnv(t, b, rt, "CARLOS_ADMIN_TOKEN=t2\n"+InstanceKeyVar+"=k2\n")
+	writeEnv(t, b, rt, envFileBytes(t, b, rt)+"SHOP_MODE=b\n")
 	if err := entry.PublishPlatformNow(ctx); err != nil {
 		t.Fatalf("the entry's publisher was superseded: %v", err)
 	}
 }
 
-// Not HA: no gate, no publish, nothing read from the files store.
+// Neither HA nor escrowed (a row with no app a sealer could bind): no
+// gate, no publish, nothing read from the files store. A host that is not
+// HA but is eligible is escrowed instead (escrow_test.go).
 func TestLegacyLaunchPublishesNothing(t *testing.T) {
 	b, rt := haLaunchBackend(t, "shop.example.com")
 	h := haFixOf(b)
@@ -234,19 +276,24 @@ func TestLegacyLaunchPublishesNothing(t *testing.T) {
 	h.records[rt.Host] = haRecord(rt.Host, false)
 	h.mu.Unlock()
 	b.Lifetimes = nil
+	rt.App = ""
+	if b.escrowEligible(rt) {
+		t.Fatal("fixture: the row is eligible for escrow")
+	}
 	publishManifest(t, b, rt, nil, "CARLOS_INSTANCE_KEY=k1\n")
 	writeEnv(t, b, rt, "CARLOS_INSTANCE_KEY=k1\n")
 	if err := b.launchForTest(rt); err != nil || !envFileHas(t, b, rt, "CARLOS_ADMIN_TOKEN") {
 		t.Fatalf("launch: %v", err)
 	}
+	rt.App = "shop"
 	if strings.Contains(platformEnv(t, b, rt), "CARLOS_ADMIN_TOKEN") {
 		t.Fatal("a legacy host's env was published")
 	}
 }
 
-// G7: a tick for an HA host carries the token of the env its wake
-// restored, whatever the runner read before the wake; any other host's
-// tick is left alone.
+// G7: a tick for an HA or an escrowed host carries the token of the env
+// its wake restored, whatever the runner read before the wake; any other
+// host's tick is left alone.
 func TestFillScheduledToken(t *testing.T) {
 	b, rt := haLaunchBackend(t, "shop.example.com")
 	a := New(Config{Bucket: b.Cfg.Bucket, Idle: time.Hour}, b, b.Registry)
@@ -260,11 +307,18 @@ func TestFillScheduledToken(t *testing.T) {
 	if err := a.fillScheduledToken(r, rt); err == nil {
 		t.Fatal("no token after the wake should fail the tick")
 	}
+	// Not HA but escrowed: the token is filled the same way.
 	h := haFixOf(b)
 	h.mu.Lock()
 	h.records[rt.Host] = haRecord(rt.Host, false)
 	h.mu.Unlock()
 	b.Lifetimes = nil
+	writeEnv(t, b, rt, "CARLOS_ADMIN_TOKEN=escrowed\n")
+	if err := a.fillScheduledToken(r, rt); err != nil || r.Header.Get("Authorization") != "Bearer escrowed" {
+		t.Fatalf("escrowed: %v, header %q", err, r.Header.Get("Authorization"))
+	}
+	// Neither: the runner's token is left alone.
+	rt.App = ""
 	r.Header.Set("Authorization", "Bearer runner")
 	if err := a.fillScheduledToken(r, rt); err != nil || r.Header.Get("Authorization") != "Bearer runner" {
 		t.Fatalf("legacy: %v, header %q", err, r.Header.Get("Authorization"))

@@ -47,9 +47,6 @@ func TestClaimServingAssemblyWithoutMoves(t *testing.T) {
 			if err := os.MkdirAll(dir, 0700); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(dir, filesHost+".env"), []byte("K=1\n"), 0600); err != nil {
-				t.Fatal(err)
-			}
 			source := &movesFilesSource{DataDir: resources.DataDir, Routes: testClaimRoutes{rows: map[string]registry.Route{filesHost: rt}}, newFiles: func(context.Context, string, string) (release.Store, error) {
 				return casBucketStore{b: data, bucket: actor.Bucket}, nil
 			}}

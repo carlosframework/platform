@@ -35,6 +35,7 @@ func TestALandingOntoALocationHoldingABuildStateCompletes(t *testing.T) {
 	for i := 0; i < 4 && h.read(t, p1Host).Move.LandingPhase != provision.LandRestored; i++ {
 		h.land(t)
 	}
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h.installed(t)
 	if got := h.f.buckets["data-uk"][dst].body; got != p1StateBody("v6") {
 		t.Fatalf("the location holds %q, want the moved v6", got)
@@ -56,7 +57,7 @@ func TestALandingOntoALocationHoldingABuildStateCompletes(t *testing.T) {
 // the returned state is placed over the pre-move one.
 func TestADirtyReturnOverAPreMoveBuildStateClassifies(t *testing.T) {
 	t.Parallel()
-	h := newReturnHarness(t, true)
+	h := newReturnHarness(t, true, sourceEnvAbsent())
 	ctx := context.Background()
 	if _, err := h.vs.PutIfAbsent(ctx, "data-ie", cutRoot+"/build-state.json", []byte(p1StateBody("v5"))); err != nil {
 		t.Fatal(err)
@@ -245,6 +246,7 @@ func TestAReturnPastProbingTakesTheTargetsStateWithoutTheInstallStep(t *testing.
 	storeState(h.phase1Harness, "data-ie", cutRoot+"/build-state.json", "v6")
 	h.flip(t)
 	h.land(t)
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h.installed(t)
 	h.step(t, provision.LandRestored, provision.LandProbing)
 	h.tpos = h.n

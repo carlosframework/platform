@@ -264,8 +264,9 @@ func (b *ExecBackend) ensureInstanceKeyFor(ctx context.Context, rt registry.Rout
 // The agent's backfill names the host when it logs the error, so the
 // refusal does not.
 func (b *ExecBackend) BackfillInstanceKey(ctx context.Context, rt registry.Route) (InstanceKeyOutcome, error) {
-	// An HA host's key is minted only before its manifest exists
-	// (haMintGuard, inside ensureInstanceKeyAt); the agent's backfill
+	// An HA host's key is minted only before its manifest exists, and an
+	// escrowed host's only while its escrow in the bucket lacks one
+	// (mintGuardFor, inside ensureInstanceKeyAt); the agent's backfill
 	// skips HA hosts before this.
 	return b.ensureInstanceKeyAt(ctx, rt, b.pathsFor(rt), false, "backfilled")
 }
@@ -274,8 +275,9 @@ func (b *ExecBackend) BackfillInstanceKey(ctx context.Context, rt registry.Route
 // never minted; a fenced or conflicting row is refused on p, the paths the
 // mint would use, with verb naming which caller refused ("not minted",
 // "not backfilled"); every other row is ensureInstanceKey on p's layout,
-// with the bucket reader for rt and, for an HA host, its mint decision
-// (haMintGuard).
+// with the bucket reader for rt and the host's mint decision
+// (mintGuardWith: an HA host's, or an escrowed host's, which for the
+// backfill reads the bucket afresh).
 func (b *ExecBackend) ensureInstanceKeyAt(ctx context.Context, rt registry.Route, p instancePaths, create bool, verb string) (InstanceKeyOutcome, error) {
 	if rt.Replica {
 		return InstanceKeyReplica, nil
@@ -284,7 +286,9 @@ func (b *ExecBackend) ensureInstanceKeyAt(ctx context.Context, rt registry.Route
 	case LayoutFenced, LayoutConflict:
 		return InstanceKeyFailed, fmt.Errorf("not %s: %s", verb, p.reason)
 	}
-	guard, err := b.haMintGuard(ctx, rt)
+	// A launch's ensure (create) shares its preparation's read of the
+	// escrow; the backfill's reads the bucket itself.
+	guard, err := b.mintGuardWith(ctx, rt, !create)
 	if err != nil {
 		return InstanceKeyFailed, err
 	}
@@ -434,8 +438,8 @@ type bucketVerdict struct {
 // fail-closed and defer-on-unknown hold on every path.
 //
 // guard, when not nil, is asked once the locked read finds no key and the
-// bucket allows a mint, before anything is minted (an HA host's
-// haMintGuard): its refusal is returned and nothing is written.
+// bucket allows a mint, before anything is minted (mintGuardFor), with
+// InstanceKeyVar: its refusal is returned and nothing is written.
 func ensureInstanceKey(ctx context.Context, dir, name string, beneath, create bool, configured configuredKeyReader, guard mintGuard) (InstanceKeyOutcome, error) {
 	path := filepath.Join(dir, name)
 	// Phase one, outside the lock. Nothing delivered here sets a key. The
@@ -515,11 +519,11 @@ func ensureInstanceKey(ctx context.Context, dir, name string, beneath, create bo
 			return InstanceKeyFailed, pre.deferral
 		}
 	}
-	// No key on this read, the one the mint decides from: an HA host's
+	// No key on this read, the one the mint decides from: the host's
 	// mint decision is asked here, never on an earlier read (final review
 	// F2).
 	if guard != nil {
-		if err := guard(); err != nil {
+		if err := guard(InstanceKeyVar); err != nil {
 			return InstanceKeyFailed, err
 		}
 	}

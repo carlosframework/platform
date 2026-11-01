@@ -14,18 +14,26 @@ import (
 	"github.com/carlosframework/platform/internal/hostfiles"
 	"github.com/carlosframework/platform/internal/instancefs"
 	"github.com/carlosframework/platform/internal/instancekey"
+	"github.com/carlosframework/platform/internal/layout/pubclass"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
 
 // ReleaseFlushFiles is release step 3 (§5.8, §5.6 "Release flush"): one
-// complete publish of the host's files directory, its wake state (timer
-// rows, NextDue, Replication) and its env file into the session's
-// generation, as one manifest revision, whatever the app's
-// files_durability. hostfiles.Publish leaves platform items out, so this
-// is the Open, StagePlatform, SyncDir, Commit sequence the contracts note
-// §2 names. It runs after StopWriters, so nothing changes under it.
+// complete publish of the host's files directory and its wake state (timer
+// rows, NextDue, Replication) into the session's generation, as one
+// manifest revision, whatever the app's files_durability. hostfiles.Publish
+// leaves platform items out, so this is the Open, StagePlatform, SyncDir,
+// Commit sequence the contracts note §2 names. It runs after StopWriters,
+// so nothing changes under it.
+//
+// Durability 3a (Task 5): this is a parked path (host claims), and it
+// never carries a secret raw. A present env file, and a files directory
+// holding any path the classifier does not call App (the trio at its
+// root), refuse the flush before its first write, with an error wrapping
+// pubclass.ErrSecretPath. A raw-bearing baseline is refused by OpenForSeed
+// before wake state or files can be staged.
 type ReleaseFlushFiles struct {
 	Data     release.Store
 	Registry *registry.Registry
@@ -36,12 +44,12 @@ type ReleaseFlushFiles struct {
 	Skip func(rel string, isDir bool) bool
 }
 
-// Flush publishes and returns the committed manifest sequence. The env
-// file is staged when it exists; when it does not, its deletion is staged
-// (StagePlatformDelete), so a host whose env file was removed after an
-// earlier flush publishes none rather than the old bytes. "Does not
-// exist" is positive evidence only (readInstanceFile): a file that cannot
-// be read safely, or a directory that cannot be opened, refuses. A
+// Flush publishes and returns the committed manifest sequence. A present
+// env file refuses the flush (it is never staged); when there is none, the
+// env item's deletion is staged (StagePlatformDelete), so a manifest an
+// earlier flush wrote carries no env forward. "Does not exist" is positive
+// evidence only (instancefs.OpenBeneathOrAbsent): a file that cannot be
+// looked at safely, or a directory that cannot be opened, refuses. A
 // manifest revision is committed even when nothing changed (Commit
 // returns the current sequence), so the release's manifest_seq is always
 // the sequence that holds this box's final state.
@@ -59,7 +67,19 @@ func (f ReleaseFlushFiles) Flush(ctx context.Context, obs hostclaim.Observed) (i
 	if envPath == "" || filesDir == "" {
 		return 0, fmt.Errorf("%w: no files directory or env file for %s", ErrClaimStopUnavailable, obs.Host)
 	}
-	p, err := hostfiles.Open(ctx, f.Data, moves.GenerationFilesPrefix(h.Location, h.Generation))
+	// The env file lives in the instance directory, which the tenant can
+	// write: its presence is decided beneath it, and its bytes are never
+	// read. Present, it refuses before anything is read from the bucket.
+	envDir, envName := filepath.Dir(envPath), filepath.Base(envPath)
+	ef, envAbsent, err := instancefs.OpenBeneathOrAbsent(envDir, envName)
+	if err != nil {
+		return 0, fmt.Errorf("%w: release flush of %s: %w", ErrClaimStopUnavailable, obs.Host, err)
+	}
+	if !envAbsent {
+		ef.Close()
+		return 0, fmt.Errorf("%w: the release flush of %s would carry its env file %s raw; the claim path does not seal", pubclass.ErrSecretPath, obs.Host, envPath)
+	}
+	p, err := hostfiles.OpenForSeed(ctx, f.Data, moves.GenerationFilesPrefix(h.Location, h.Generation))
 	if err != nil {
 		return 0, err
 	}
@@ -73,7 +93,12 @@ func (f ReleaseFlushFiles) Flush(ctx context.Context, obs hostclaim.Observed) (i
 	}
 	defer root.Close()
 	tenantRootSeam("opened")
-	st, err := hostfiles.Seed(ctx, p, root, ws, f.Skip)
+	// The tree Seed reads, judged whole first, through the very descriptor
+	// it reads from: any path the classifier does not call App refuses.
+	if err := hostfiles.RefuseSecretsAt(ctx, root, pubclass.Nested, obs.Host); err != nil {
+		return 0, fmt.Errorf("release flush of %s: %w", obs.Host, err)
+	}
+	st, err := hostfiles.Seed(ctx, p, root, ws, pubclass.FilesDirSkip(pubclass.Nested, obs.Host, f.Skip))
 	if err != nil {
 		if len(st.Unreadable) > 0 || len(st.Retry) > 0 || len(st.Torn) > 0 {
 			return 0, fmt.Errorf("hostfiles: release flush of %s: unreadable %q replaced %q torn %q", obs.Host, st.Unreadable, st.Retry, st.Torn)
@@ -81,25 +106,15 @@ func (f ReleaseFlushFiles) Flush(ctx context.Context, obs hostclaim.Observed) (i
 		return 0, err
 	}
 
-	// The env file and the adoption record live in the instance directory,
-	// which the tenant can write: both are read through main's one safe
-	// read for that ground (readInstanceFile), never os.ReadFile.
-	envDir, envName := filepath.Dir(envPath), filepath.Base(envPath)
-	env, absent, err := readInstanceFile(envDir, envName, instancekey.EnvReadLimit)
-	switch {
-	case err != nil:
-		return 0, fmt.Errorf("%w: release flush of %s: %w", ErrClaimStopUnavailable, obs.Host, err)
-	case absent:
-		// The env file is gone: the release's final state has none, so a
-		// previously published one is deleted, never carried forward.
-		if err := p.StagePlatformDelete(hostfiles.EnvItem); err != nil {
-			return 0, err
-		}
-	default:
-		if err := p.StagePlatform(ctx, hostfiles.EnvItem, env); err != nil {
-			return 0, err
-		}
+	// The env file is absent (checked above): the release's final state
+	// has none, so a previously published one is deleted, never carried
+	// forward.
+	if err := p.StagePlatformDelete(hostfiles.EnvItem); err != nil {
+		return 0, err
 	}
+	// The adoption record lives in the instance directory, which the
+	// tenant can write: it is read through main's one safe read for that
+	// ground (readInstanceFile), never os.ReadFile.
 	// O5 (instance-key plan rev 3): the adoption record beside the env
 	// file is staged in the same commit when it binds exactly the
 	// releasing writer. A record of another writer (an earlier session or

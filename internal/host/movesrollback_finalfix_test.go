@@ -148,6 +148,7 @@ func TestRollbackCleaningKeepsWhatTheLandingRefused(t *testing.T) {
 func TestRollbackCleaningParksWhatTheOpCreated(t *testing.T) {
 	t.Parallel()
 	t.Run("placed, not registered", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_config_the_render_did_not_write", "installed_and_rendered")
 		h := &rollbackHarness{landingHarness: newLandingHarness(t)}
 		h.flip(t)
 		db := provision.DefaultDBPath(h.tdir, p1Host)
@@ -183,6 +184,7 @@ func TestRollbackCleaningParksWhatTheOpCreated(t *testing.T) {
 		}
 	})
 	t.Run("installed and rendered", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_config_the_render_did_not_write", "installed_and_rendered")
 		h := newRollbackHarness(t)
 		db := provision.DefaultDBPath(h.tdir, p1Host)
 		config := filepath.Join(h.tdir, p1Host+".config.env")
@@ -211,6 +213,7 @@ func TestRollbackCleaningParksWhatTheOpCreated(t *testing.T) {
 		}
 	})
 	t.Run("a config the render did not write", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_config_the_render_did_not_write", "installed_and_rendered")
 		h := newRollbackHarness(t)
 		config := filepath.Join(h.tdir, p1Host+".config.env")
 		if err := os.WriteFile(config, []byte("ANOTHER=1\n"), 0o600); err != nil {
@@ -409,7 +412,7 @@ func (p *policyProbe) want(t *testing.T, cells ...string) {
 // closing CAS writes restored.
 func TestDirtyReturnWritesPassThePolicy(t *testing.T) {
 	t.Parallel()
-	h := newReturnHarness(t, true)
+	h := newReturnHarness(t, true, sourceEnvAbsent())
 	p := &policyProbe{t: t, s: h.s, dataDir: h.sdir, box: "ie-box", region: "ie", hold: func() string { return h.srcRoute.HoldOp },
 		phase: func(rec *provision.Record) string { return rec.Move.Rollback.SourcePhase }}
 	p.wrap(&h.rcfg)
@@ -426,7 +429,7 @@ func TestDirtyReturnWritesPassThePolicy(t *testing.T) {
 // hostbox.Policy.Check under MovesClaimPolicy with the row held by the move.
 func TestLandingWritesPassThePolicy(t *testing.T) {
 	t.Parallel()
-	h := newLandingHarness(t)
+	h := newLandingHarness(t, sourceEnvAbsent())
 	h.flip(t)
 	p := &policyProbe{t: t, s: h.s, dataDir: h.tdir, box: "uk-box", region: "uk", hold: func() string { return h.route.HoldOp },
 		phase: func(rec *provision.Record) string { return rec.Move.LandingPhase }}
@@ -477,6 +480,7 @@ func TestRollbackCleaningOwnsDatabaseSiblingsOnlyWhenRecordedAbsent(t *testing.T
 		foreign := plantSiblings(t, h.tdir, "not the landing's")
 		before := treeSnapshot(t, h.tdir, foreign...)
 		h.land(t)
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "present_before_the_install")
 		h.installed(t)
 		h.step(t, provision.LandRestored, provision.LandProbing)
 		h.tpos = h.n
@@ -487,6 +491,7 @@ func TestRollbackCleaningOwnsDatabaseSiblingsOnlyWhenRecordedAbsent(t *testing.T
 		}
 	})
 	t.Run("made after the install", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "made_after_the_install")
 		h := newRollbackHarness(t)
 		made := plantSiblings(t, h.tdir, "the landing's instance")
 		h.rollBack(t)
@@ -502,6 +507,7 @@ func TestRollbackCleaningOwnsDatabaseSiblingsOnlyWhenRecordedAbsent(t *testing.T
 		}
 	})
 	t.Run("no record of their absence", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "no_record_of_their_absence")
 		h := newRollbackHarness(t)
 		j := h.landJournal(t)
 		if _, ok := j.Steps[landStepPreInstall]; !ok {
@@ -529,6 +535,7 @@ func TestPreInstallReplayLooksAgain(t *testing.T) {
 	h := &rollbackHarness{landingHarness: newLandingHarness(t)}
 	h.flip(t)
 	h.landAt = "after-" + landStepPreInstall
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h.crashLand(t)
 	foreign := plantSiblings(t, h.tdir, "appeared after the first look")
 	before := treeSnapshot(t, h.tdir, foreign...)

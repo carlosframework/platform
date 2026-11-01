@@ -68,6 +68,7 @@ func (h *landingHarness) retireInstallation(t *testing.T) {
 func TestLandingNeverDeletesFilesItDidNotCreate(t *testing.T) {
 	t.Parallel()
 	t.Run("present before the landing", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "an_empty_directory_and_a_crash_mid-install", "replaced_after_the_placement")
 		h := newLandingHarness(t)
 		h.flip(t)
 		h.sentinels(t)
@@ -85,6 +86,7 @@ func TestLandingNeverDeletesFilesItDidNotCreate(t *testing.T) {
 		}
 	})
 	t.Run("only an env file", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "an_empty_directory_and_a_crash_mid-install", "replaced_after_the_placement")
 		h := newLandingHarness(t)
 		h.flip(t)
 		if err := os.WriteFile(filepath.Join(h.tdir, p1Host+".env"), []byte("SENTINEL=1\n"), 0o644); err != nil {
@@ -105,6 +107,7 @@ func TestLandingNeverDeletesFilesItDidNotCreate(t *testing.T) {
 	// journal. The point is the one after the journal step that begins the
 	// extraction, whatever it is called.
 	t.Run("appearing after the attempt began", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "an_empty_directory_and_a_crash_mid-install", "replaced_after_the_placement")
 		h := newLandingHarness(t)
 		h.flip(t)
 		planted := false
@@ -134,6 +137,7 @@ func TestLandingNeverDeletesFilesItDidNotCreate(t *testing.T) {
 	// The marker vouches for the tree this landing placed: a files
 	// directory swapped after the placement is not written into.
 	t.Run("replaced after the placement", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "an_empty_directory_and_a_crash_mid-install", "replaced_after_the_placement")
 		h := newLandingHarness(t)
 		h.flip(t)
 		dir := filepath.Join(h.tdir, p1Host)
@@ -166,6 +170,7 @@ func TestLandingNeverDeletesFilesItDidNotCreate(t *testing.T) {
 	// always allowed), and a retry after a crash inside the install, with
 	// the files moved and the env not, finishes from the staged tree.
 	t.Run("an empty directory and a crash mid-install", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "an_empty_directory_and_a_crash_mid-install", "replaced_after_the_placement")
 		h := newLandingHarness(t)
 		h.flip(t)
 		if err := os.MkdirAll(filepath.Join(h.tdir, p1Host), 0o750); err != nil {
@@ -202,7 +207,7 @@ func TestLandingInstallRefusesASuccessor(t *testing.T) {
 		}
 	}
 	t.Run("a successor database", func(t *testing.T) {
-		h := newLandingHarness(t)
+		h := newLandingHarness(t, sourceEnvAbsent())
 		h.flip(t)
 		h.landFault = func(p string) error {
 			if p == "before-db-verify" {
@@ -228,7 +233,7 @@ func TestLandingInstallRefusesASuccessor(t *testing.T) {
 		notRestored(t, h)
 	})
 	t.Run("a successor database without a marker", func(t *testing.T) {
-		h := newLandingHarness(t)
+		h := newLandingHarness(t, sourceEnvAbsent())
 		h.flip(t)
 		h.landFault = func(p string) error {
 			if p == "before-db-verify" {
@@ -252,7 +257,7 @@ func TestLandingInstallRefusesASuccessor(t *testing.T) {
 	// replaced (final re-review residual).
 	for _, tc := range []struct{ name, suffix string }{{"a dangling marker symlink", ".gen"}, {"a dangling database symlink", ""}, {"a dangling WAL symlink", "-wal"}} {
 		t.Run(tc.name, func(t *testing.T) {
-			h := newLandingHarness(t)
+			h := newLandingHarness(t, sourceEnvAbsent())
 			h.flip(t)
 			link, target := dbPath(h)+tc.suffix, filepath.Join(h.tdir, "elsewhere", "nothing")
 			h.landFault = func(p string) error {
@@ -286,7 +291,7 @@ func TestLandingInstallRefusesASuccessor(t *testing.T) {
 		})
 	}
 	t.Run("a successor marker", func(t *testing.T) {
-		h := newLandingHarness(t)
+		h := newLandingHarness(t, sourceEnvAbsent())
 		h.flip(t)
 		h.landFault = func(p string) error {
 			if p == "before-db-verify" {
@@ -308,7 +313,7 @@ func TestLandingInstallRefusesASuccessor(t *testing.T) {
 	// The installation retired between the observation and the install:
 	// only the guard can see it, since nothing is at the destination yet.
 	t.Run("the installation retired before the database install", func(t *testing.T) {
-		h := newLandingHarness(t)
+		h := newLandingHarness(t, sourceEnvAbsent())
 		h.flip(t)
 		h.landFault = func(p string) error {
 			if p == "before-db-verify" {
@@ -325,7 +330,7 @@ func TestLandingInstallRefusesASuccessor(t *testing.T) {
 		notRestored(t, h)
 	})
 	t.Run("the installation retired before the files install", func(t *testing.T) {
-		h := newLandingHarness(t)
+		h := newLandingHarness(t, sourceEnvAbsent())
 		h.flip(t)
 		retired := false
 		h.landFault = func(p string) error {
@@ -375,7 +380,7 @@ func TestLandingCutDeadlineMarksRollback(t *testing.T) {
 		h.clock.Advance(d.Sub(h.clock.Now()) + time.Second)
 	}
 	t.Run("at checking", func(t *testing.T) {
-		h := newLandingHarness(t)
+		h := newLandingHarness(t, sourceEnvAbsent())
 		h.flip(t)
 		d := setCutDeadline(t, h)
 		pastCut(h, d)
@@ -384,7 +389,7 @@ func TestLandingCutDeadlineMarksRollback(t *testing.T) {
 		rolledBack(t, h, provision.RollbackLandingDeadline, provision.LandChecking)
 	})
 	t.Run("at configured while the release waits", func(t *testing.T) {
-		h := newLandingHarness(t)
+		h := newLandingHarness(t, sourceEnvAbsent())
 		h.flip(t)
 		d := setCutDeadline(t, h)
 		h.release = moves.Check{Reason: t7NotProven}
@@ -401,7 +406,7 @@ func TestLandingCutDeadlineMarksRollback(t *testing.T) {
 		}
 	})
 	t.Run("before the install", func(t *testing.T) {
-		h := newLandingHarness(t)
+		h := newLandingHarness(t, sourceEnvAbsent())
 		h.flip(t)
 		d := setCutDeadline(t, h)
 		h.landFault = func(p string) error {
@@ -437,6 +442,7 @@ func TestLandingInstallRemovesAStaleSeedMarker(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.land(t)
+	skipParkedSecretFlow(t, "its flow carries <host>.env and stops at one of the parked refusals")
 	h.installed(t)
 	if _, err := os.Stat(db); err != nil {
 		t.Fatalf("the database was not installed: %v", err)

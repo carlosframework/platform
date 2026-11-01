@@ -307,6 +307,9 @@ func (s *haSvc) peer(t *testing.T) *haSvc {
 	b.Cfg = old.Cfg
 	b.OptDir, b.DataDir, b.RunDirOverride = old.OptDir, old.DataDir, old.RunDirOverride
 	b.StartupSwept, b.FilesStore, b.Lifetimes, b.Registry = old.StartupSwept, old.FilesStore, old.Lifetimes, old.Registry
+	// The same deployment's CARLOS_SECRETS_KEY: every box of it seals to
+	// and opens with the one key (plan 3a choice 2).
+	b.EscrowKey = old.EscrowKey
 	haFixtures.Store(b, haFixOf(old))
 	t.Cleanup(func() { haFixtures.Delete(b) })
 	s2 := &haSvc{t: t, b: b, rt: s.rt, fx: s.fx, ctl: s.ctl, unit: s.unit, owedDir: s.owedDir}
@@ -628,8 +631,11 @@ func TestCleanReleaseRecordMatchesMarkerAndKeeps(t *testing.T) {
 		t.Fatalf("the record %+v does not match the marker %+v (%v)", now.Record.Marker, v.Lock.Release, err)
 	}
 	m, found := s.manifest(t)
-	if !found || !strings.HasPrefix(v.Lock.Release.FilesGen, strconv.FormatInt(m.Seq, 10)+":") || m.Entries["a.txt"].Object == "" || m.Entries["instance.key"].Object == "" {
+	if !found || !strings.HasPrefix(v.Lock.Release.FilesGen, strconv.FormatInt(m.Seq, 10)+":") || m.Entries["a.txt"].Object == "" || m.Platform["instance.key.sealed"].Object == "" {
 		t.Fatalf("files gen %q, manifest %+v", v.Lock.Release.FilesGen, m)
+	}
+	if _, raw := m.Entries["instance.key"]; raw {
+		t.Fatal("the release published the instance key raw")
 	}
 	e, err = s.wakeForTest(context.Background())
 	if err != nil {
@@ -841,11 +847,13 @@ func TestHAWakeRequestCounts(t *testing.T) {
 	}
 	e, reqs := wake()
 	// A first wake: the lock's three, then the launch's publish of its
-	// minted secrets (Task 11): the env and wake state objects and the
-	// first manifest, a create, with no read of it.
-	if want := []string{"GET " + lock, "LIST " + s.b.Cfg.hibernatePrefix(s.rt.Host) + "/", "PUT " + lock}; len(reqs) != 6 || strings.Join(reqs[:3], ",") != strings.Join(want, ",") ||
-		!strings.HasPrefix(reqs[3], "PUT "+s.b.filesPrefix(s.rt.Host)+"objects/") || !strings.HasPrefix(reqs[4], "PUT "+s.b.filesPrefix(s.rt.Host)+"objects/") || reqs[5] != "PUT "+manifest {
-		t.Fatalf("a first wake made %v, want %v, two objects and the manifest", reqs, want)
+	// minted secrets (Task 11): the sealed env, the sealed cutover marker
+	// (durability 3a) and the wake state objects, and the first manifest,
+	// a create, with no read of it.
+	objects := "PUT " + s.b.filesPrefix(s.rt.Host) + "objects/"
+	if want := []string{"GET " + lock, "LIST " + s.b.Cfg.hibernatePrefix(s.rt.Host) + "/", "PUT " + lock}; len(reqs) != 7 || strings.Join(reqs[:3], ",") != strings.Join(want, ",") ||
+		!strings.HasPrefix(reqs[3], objects) || !strings.HasPrefix(reqs[4], objects) || !strings.HasPrefix(reqs[5], objects) || reqs[6] != "PUT "+manifest {
+		t.Fatalf("a first wake made %v, want %v, three objects and the manifest", reqs, want)
 	}
 	writeFiles(t, s.b, s.rt, map[string]string{"a.txt": "app"})
 	s.stopForTest(e)

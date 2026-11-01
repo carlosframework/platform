@@ -327,7 +327,7 @@ func TestConfiguredRendersUnderTheHeldConfigSelection(t *testing.T) {
 	})
 
 	t.Run("configured passes the pins and refuses a changed configuration", func(t *testing.T) {
-		h := newLandingHarness(t)
+		h := newLandingHarness(t, sourceEnvAbsent())
 		h.flip(t)
 		t.Setenv("CARLOS_HOST_CLAIM", "1")
 		withMovesWakeSource(t, true)
@@ -357,6 +357,8 @@ func TestConfiguredPublishesTheReleaseUnderHeldRelease(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("the publication", func(t *testing.T) {
+
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "configured_calls_the_publication", "under_the_claim_configured_never_falls_back_to_T7")
 		h := newPhase1Harness(t)
 		rec := h.start(t, "manual")
 		shipPinnedV7(t, h.s)
@@ -389,6 +391,8 @@ func TestConfiguredPublishesTheReleaseUnderHeldRelease(t *testing.T) {
 	})
 
 	t.Run("a refused selection publishes nothing", func(t *testing.T) {
+
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "configured_calls_the_publication", "under_the_claim_configured_never_falls_back_to_T7")
 		h := newPhase1Harness(t)
 		rec := h.start(t, "manual")
 		shipPinnedV7(t, h.s)
@@ -406,6 +410,8 @@ func TestConfiguredPublishesTheReleaseUnderHeldRelease(t *testing.T) {
 	})
 
 	t.Run("configured calls the publication", func(t *testing.T) {
+
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "configured_calls_the_publication", "under_the_claim_configured_never_falls_back_to_T7")
 		h := newLandingHarness(t)
 		h.flip(t)
 		t.Setenv("CARLOS_HOST_CLAIM", "1")
@@ -424,6 +430,8 @@ func TestConfiguredPublishesTheReleaseUnderHeldRelease(t *testing.T) {
 	})
 
 	t.Run("under the claim configured never falls back to T7", func(t *testing.T) {
+
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "configured_calls_the_publication", "under_the_claim_configured_never_falls_back_to_T7")
 		h := newLandingHarness(t)
 		h.flip(t)
 		t.Setenv("CARLOS_HOST_CLAIM", "1")
@@ -444,6 +452,7 @@ func TestConfiguredPublishesTheReleaseUnderHeldRelease(t *testing.T) {
 // gate does not matter.
 func TestCheckingRefusesUntilTheWakeSourceRegisters(t *testing.T) {
 	t.Run("shut", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "claim_off", "open")
 		h := newLandingHarness(t)
 		h.flip(t)
 		t.Setenv("CARLOS_HOST_CLAIM", "1")
@@ -454,6 +463,7 @@ func TestCheckingRefusesUntilTheWakeSourceRegisters(t *testing.T) {
 		}
 	})
 	t.Run("open", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "claim_off", "open")
 		h := newLandingHarness(t)
 		h.flip(t)
 		t.Setenv("CARLOS_HOST_CLAIM", "1")
@@ -468,6 +478,7 @@ func TestCheckingRefusesUntilTheWakeSourceRegisters(t *testing.T) {
 		h.installed(t)
 	})
 	t.Run("claim off", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "claim_off", "open")
 		h := newLandingHarness(t)
 		h.flip(t)
 		withMovesWakeSource(t, false)

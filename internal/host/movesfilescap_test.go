@@ -455,7 +455,6 @@ func TestCutPreflightAndRecoveryAgreeOnTheCap(t *testing.T) {
 		for rname, shape := range recoveries {
 			t.Run(name+", "+rname, func(t *testing.T) {
 				x := newFilesFixture(t)
-				x.writeEnv("K=1\n")
 				m := c.manifest(filesLoc, "src")
 				raw, err := json.Marshal(m)
 				if err != nil {
@@ -501,7 +500,6 @@ func TestCutPreflightAndRecoveryAgreeOnTheCap(t *testing.T) {
 func TestEstablishRefusesPastTheCapBeforeTheProof(t *testing.T) {
 	ctx := context.Background()
 	x := newFilesFixture(t)
-	x.writeEnv("K=1\n")
 	m := capCases["a live entry past it"].manifest(filesLoc, "src")
 	if err := movesFilesRestorable(m); !errors.Is(err, hostfiles.ErrTooDeep) {
 		t.Fatalf("movesFilesRestorable: %v", err)

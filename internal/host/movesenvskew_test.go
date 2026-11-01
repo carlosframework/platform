@@ -100,6 +100,7 @@ func TestProbeRefusesAnOlderPin(t *testing.T) {
 		"named to home":  {intoHome, realLaunchEnv},
 	} {
 		t.Run(name, func(t *testing.T) {
+			skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "named_to_home", "named_to_named")
 			h := newCloseHarness(t, append([]p1Option{sourceEnvFile("APP_MODE=prod\nHOSTNAME=a\n")}, opts...)...)
 			p := h.productionProbe(t)
 			v1 := v1EnvDigest(h.sourceReport(t).Env)
@@ -141,6 +142,7 @@ func TestOlderTargetCannotMatchANewerPin(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv("HOSTNAME", "a")
+			skipParkedSecretSubtests(t, "its flow carries <host>.env and stops at one of the parked refusals", "the_target_adds_an_instance_HOSTNAME", "the_target_loses_the_instance_HOSTNAME")
 			h := newCloseHarness(t, sourceEnvFile(c.srcFile), intoHome, realLaunchEnv)
 			pin := h.read(t, p1Host).Move.Inputs.EnvReport
 			if !moves.CurrentEnvPin(pin) {

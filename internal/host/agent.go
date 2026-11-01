@@ -177,6 +177,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/agentsock"
+	"github.com/carlosframework/platform/internal/alerting"
 	"github.com/carlosframework/platform/internal/analytics"
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/apperr"
@@ -485,6 +486,12 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		} else {
 			eb.FilesStore = fs
 		}
+		// Durability 3a: an HA host's secrets publish sealed to this
+		// box's own key, and nothing publishes without one.
+		eb.EscrowKey = haEscrowKey(os.Getenv("CARLOS_SECRETS_KEY"))
+		// Durability 3a, the detector: a raw secret item a box on an older
+		// release published after a host was sealed pages an operator.
+		wireRawSecretPages(eb, PageOperator, metricsBoxLabel(os.Getenv, readMachineID()))
 		if err := lease.SetObligationDir(filepath.Join(dd, ".ha-owed")); err != nil {
 			log.Printf("agent: region HA: obligation store: %v (every HA wake on this box refuses until it opens)", err)
 		}
@@ -966,6 +973,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 			nestedAtStart: nestedAtStart,
 		}, owners, alerts)
 		go configSyncLoop(reg, svc, dd, claims.Writes)
+		go escrowLoop(agentCtx, reg, svc)
 		go configGenLoop(reg, svc, dd, claims.Writes)
 		go socketAdvisoryLoop(reg, svc)
 
@@ -3619,6 +3627,46 @@ func BoxProvisionConfig(reg *registry.Registry, getenv func(string) string, judg
 // boxLifetimes is the box's lifetime index (provision.LifetimeIndex): every
 // reconcile pass fills it, the activator's HA classification reads it.
 var boxLifetimes = &provision.LifetimeIndex{}
+
+// haEscrowKey is CARLOS_SECRETS_KEY parsed, as the moves pass parses it,
+// for region HA's sealed publication (ExecBackend.EscrowKey). A key that
+// is unset or does not parse is logged and nil: HA publication and escrow
+// refuse on this box.
+func haEscrowKey(raw string) *ecdh.PrivateKey {
+	priv, err := appconfig.ParsePrivateKey(strings.TrimSpace(raw), "CARLOS_SECRETS_KEY")
+	if err != nil {
+		log.Printf("agent: escrow: CARLOS_SECRETS_KEY does not parse; HA publication and escrow refuse on this box")
+		return nil
+	}
+	return priv
+}
+
+// rawSecretPageTimeout bounds one detector page: the sinks' own publish
+// timeout, twice over for the webhook and SNS legs.
+const rawSecretPageTimeout = 20 * time.Second
+
+// wireRawSecretPages sets eb.OnRawSecret to page an operator through page
+// (alerting.Page in production, through PageOperator) at the incident
+// level, the most severe the sinks have. The page is sent on its own
+// goroutine, bounded by rawSecretPageTimeout, so a detector call on a wake
+// path never waits on a sink; a page that fails is logged. The subject and
+// body are diagnostics, out of copy scope.
+func wireRawSecretPages(eb *activator.ExecBackend, page func(ctx context.Context, level, subject, body string) error, box string) {
+	eb.OnRawSecret = func(host string, seq int64, items []string) {
+		subject := "raw secret published after sealing: " + host
+		body := fmt.Sprintf("%s: the files manifest at revision %d holds raw secret item(s) %s, written after the host's secrets were sealed. "+
+			"A box on a release before durability 3a published them. Seen by %s. "+
+			"Find the box and upgrade it; the next sealed commit drops the items from the manifest, and the objects stay in the bucket.",
+			host, seq, strings.Join(items, ", "), box)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), rawSecretPageTimeout)
+			defer cancel()
+			if err := page(ctx, alerting.LevelIncident, subject, body); err != nil {
+				log.Printf("agent: %s: the raw secret page failed: %v", host, err)
+			}
+		}()
+	}
+}
 
 // haRecordFacts is activator.Config.Record on this box: the host's record
 // read from the deployment store under the box's judge (judgedRecord, under

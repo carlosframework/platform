@@ -6,6 +6,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/controlname"
 	"github.com/carlosframework/platform/internal/instancectl"
+	"github.com/carlosframework/platform/internal/layout/pubclass"
 	"github.com/carlosframework/platform/internal/provision"
 )
 
@@ -132,7 +133,7 @@ func listingHostLike(x string) bool { return strings.Contains(x, ".") && control
 func flatNameHosts(name string) (hosts []string, malformed bool) {
 	name = strings.TrimPrefix(name, ".activator-")
 	stem, fixed := name, false
-	for _, suffix := range fixedSuffixes {
+	for _, suffix := range pubclass.FixedSuffixes {
 		if x, ok := strings.CutSuffix(name, suffix); ok && x != "" {
 			if strings.Contains(x, ".") && !listingHostLike(x) {
 				return nil, true

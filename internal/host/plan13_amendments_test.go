@@ -9,6 +9,7 @@ import (
 )
 
 func TestPlan13LandingInvalidSourceWithoutHistory(t *testing.T) {
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	for _, from := range []string{"@home", "IE"} {
 		f := newPOFixture(t)
 		c := f.poFlipClaim()

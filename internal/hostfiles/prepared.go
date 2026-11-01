@@ -225,8 +225,8 @@ func (p *Prepared) Commit(ctx context.Context) (Manifest, []byte, string, error)
 // create-only, so a repeat reads its own bytes back and another manifest
 // at the prefix is ErrSuperseded, never replaced. It is CopyManifest with
 // the caller's own changes in the same revision: a cold admission's
-// establishment stages the env file and drops the adoption item before it
-// commits (claim §6.2a P6-D3; instance key O1').
+// establishment drops the adoption item before it commits (claim §6.2a
+// P6-D3; instance key O1'). A raw-secret-bearing base is ErrRawSecretBaseline.
 //
 // origins are the prefixes base's entries may reference (nil or empty:
 // prefix alone). base is validated before anything is written.
@@ -245,6 +245,9 @@ func NewFromCopy(s release.Store, prefix string, base Manifest, origins []string
 		return nil, fmt.Errorf("hostfiles: manifest is version %d; this binary reads %d", base.V, ManifestVersion)
 	}
 	if err := checkManifest(base, origins); err != nil {
+		return nil, err
+	}
+	if err := RefuseRawSecretBaseline(prefix, base); err != nil {
 		return nil, err
 	}
 	man := Manifest{V: ManifestVersion, Seq: base.Seq, Entries: map[string]Entry{}, Platform: map[string]Entry{}, Origins: append([]string(nil), base.Origins...)}

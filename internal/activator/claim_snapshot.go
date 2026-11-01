@@ -105,7 +105,7 @@ func (b *ExecBackend) EnsureClaimAdminToken(ctx context.Context, rt registry.Rou
 		return hostwrite.ErrUnavailable
 	}
 	// An HA host's mint decision is inside both producers below
-	// (haMintGuard, hasecrets.go).
+	// (mintGuardFor, hasecrets.go).
 	paths := b.pathsFor(rt)
 	return authorize(ctx, func() error {
 		// Only a missing token is minted: one the rendered configuration

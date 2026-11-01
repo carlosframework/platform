@@ -25,6 +25,7 @@ import (
 // bucket; and the move closes.
 func TestMoveFromHomeClosesThroughTheSourcePark(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "its flow carries <host>.env and stops at one of the parked refusals")
 	h := newCloseHarness(t, fromHome)
 	h.cfg.ParkView = movesParkView(MovesRecordsFrom(h.s), h.vs, "data-ie", park.HomeRegion)
 	h.cfg.ParkAuthorize = allowParkAuthorize

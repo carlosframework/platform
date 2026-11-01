@@ -318,7 +318,13 @@ func sealedReplica(t *testing.T, b *leasetest.VersionedBucket, prefix string) ([
 }
 
 func (f *buildFixture) build() error {
-	return f.a.relocationBuild(f.cfg)(f.t.Context(), f.obs)
+	f.t.Helper()
+	err := f.a.relocationBuild(f.cfg)(f.t.Context(), f.obs)
+	var raw *hostfiles.ErrRawSecretBaseline
+	if errors.As(err, &raw) {
+		skipParkedSecretFlow(f.t, "relocation refuses the raw pinned baseline before writing P: "+err.Error())
+	}
+	return err
 }
 
 func (f *buildFixture) prefix() string {

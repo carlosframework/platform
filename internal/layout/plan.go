@@ -10,13 +10,9 @@ package layout
 import (
 	"fmt"
 	"path/filepath"
-	"strconv"
-	"strings"
 
-	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/controlname"
-	"github.com/carlosframework/platform/internal/instancectl"
-	"github.com/carlosframework/platform/internal/instancekey"
+	"github.com/carlosframework/platform/internal/layout/pubclass"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -118,124 +114,46 @@ func rawRunDir(socketDir, host string) string {
 	return filepath.Join(socketDir, ".instances", provision.InstanceID(host))
 }
 
-// shadowName is the litestream shadow directory's file name for host,
-// derived exactly as internal/lease/lease.go's newStore does for a
-// database path whose base name is "<host>.db". That derivation is on an
-// unexported helper in internal/lease, so it is repeated here rather than
-// imported: this package has no other reason to depend on litestream's
-// setup, and a two-line string format is cheaper to keep in step by hand
-// than a new cross-package dependency is to justify.
-func shadowName(host string) string {
-	return ".activator-" + host + ".db-litestream"
-}
-
 // flatFiles and nestedFiles are the nine artifact paths under each layout,
-// in artifactNames order. The nested set is expressed through the raw
-// directories, except for the socket, which the pass never renames and so
-// is expressed through the mount-visible ("instances", not ".instances")
-// path the row itself will carry.
+// in artifactNames order, built from pubclass.FileBases. The nested set is
+// expressed through the raw directories, except for the socket, which the
+// pass never renames and so is expressed through the mount-visible
+// ("instances", not ".instances") path the row itself will carry.
 func flatFiles(dataDir, socketDir, host string) []string {
-	db := provision.DefaultDBPath(dataDir, host)
-	return []string{
-		db,
-		db + "-wal",
-		db + "-shm",
-		filepath.Join(dataDir, host+".env"),
-		filepath.Join(dataDir, host+"-sidecar.env"),
-		filepath.Join(dataDir, host+".config.env"),
-		filepath.Join(socketDir, host+".sock"),
-		filepath.Join(dataDir, shadowName(host)),
-		db + ".corrupt",
-	}
+	return artifactPaths(dataDir, filepath.Join(socketDir, host+".sock"), host)
 }
 
 func nestedFiles(dataDir, socketDir, host string) []string {
-	d := rawInstanceDir(dataDir, host)
-	db := filepath.Join(d, host+".db")
-	return []string{
-		db,
-		filepath.Join(d, host+".db-wal"),
-		filepath.Join(d, host+".db-shm"),
-		filepath.Join(d, host+".env"),
-		filepath.Join(d, host+"-sidecar.env"),
-		filepath.Join(d, host+".config.env"),
-		filepath.Join(socketDir, "instances", provision.InstanceID(host), "app.sock"),
-		filepath.Join(d, shadowName(host)),
-		db + ".corrupt",
-	}
+	return artifactPaths(rawInstanceDir(dataDir, host), filepath.Join(socketDir, "instances", provision.InstanceID(host), "app.sock"), host)
 }
 
-// filesMarkerName is the files directory's generation marker
-// (archive.MarkerName, hostfiles' marker), named here rather than imported:
-// the archive package depends on hostfiles and appconfig, which this
-// package has no other reason to.
-const filesMarkerName = ".files-gen"
+// artifactPaths is every artifact in artifactNames order: the socket at
+// socket, every other one at its pubclass.FileBases name under dir.
+func artifactPaths(dir, socket, host string) []string {
+	bases := pubclass.FileBases(host)
+	out := make([]string, 0, len(artifactNames))
+	for _, name := range artifactNames {
+		if name == "socket" {
+			out = append(out, socket)
+			continue
+		}
+		out = append(out, filepath.Join(dir, bases[name]))
+	}
+	return out
+}
 
-// NestedPlatformNames is every name in a nested host's instance directory
-// that is the platform's, not the app's: the names nestedFiles puts in the
-// raw instance directory (the database, its WAL, SHM and quarantine, the
-// own and sidecar env files, the rendered configuration, the activator's
-// litestream shadow; the socket is in the run directory and is not here),
-// the database's generation marker (<db>.gen), litestream's stock meta
-// directory (<db>-litestream), the files generation marker (.files-gen) and
-// the instance-key adoption record, the seed marker a seeded database
-// keeps beside it for its life (<db>.seed, activator.SeedMarkerSuffix,
-// written by ExecBackend.seededRestore in activator/seedplace.go), and the
-// unit launch descriptors written into the instance directory:
-// launch.<role>.json for every instancectl role
-// (instancectl.LaunchFileName; written by ExecBackend.writeLaunchFor in
-// activator/prepare.go, and launch.run.json also by root's role launch in
-// activator/rolelaunch_root_linux.go). A
-// generation's descriptor, launch.gen.<n>.json (instancectl.
-// GenLaunchFileName, written by writeLaunchFor), has no fixed name:
-// IsNestedPlatformName answers for it. Everything else in the directory is
-// the app's: its files directory <host> and anything it keeps beside it.
-//
+// NestedPlatformNames is pubclass.NestedPlatformNames: every name in a
+// nested host's instance directory that is the platform's, not the app's.
 // The offline move's sealer uses these to find what the app keeps beside
 // its files directory, which the move cannot carry. It archives the files
 // directory alone (archive.Build over <instance dir>/<host>), so none of
 // these is ever carried; the source's retire parks every entry of the
 // instance directory, these included.
-func NestedPlatformNames(host string) map[string]bool {
-	const dataDir, socketDir = "/data", "/run/carlos"
-	raw := rawInstanceDir(dataDir, host)
-	out := map[string]bool{}
-	for _, p := range nestedFiles(dataDir, socketDir, host) {
-		if filepath.Dir(p) == raw {
-			out[filepath.Base(p)] = true
-		}
-	}
-	db := host + ".db"
-	out[db+".gen"] = true
-	out[db+"-litestream"] = true
-	out[db+activator.SeedMarkerSuffix] = true
-	out[filesMarkerName] = true
-	out[host+instancekey.AdoptionSuffix] = true
-	for _, role := range []instancectl.Role{instancectl.RoleRun, instancectl.RoleSeed, instancectl.RoleSidecar, instancectl.RoleCmd, instancectl.RoleTTY} {
-		out[instancectl.LaunchFileName(role)] = true
-	}
-	return out
-}
+func NestedPlatformNames(host string) map[string]bool { return pubclass.NestedPlatformNames(host) }
 
-// IsNestedPlatformName reports whether name, an entry of host's instance
-// directory, is the platform's: one of NestedPlatformNames, or a
-// generation's launch descriptor, exactly launch.gen.<n>.json with n a
-// decimal number as instancectl.GenLaunchFileName writes it.
-func IsNestedPlatformName(host, name string) bool {
-	if NestedPlatformNames(host)[name] {
-		return true
-	}
-	n, ok := strings.CutPrefix(name, "launch.gen.")
-	if !ok {
-		return false
-	}
-	n, ok = strings.CutSuffix(n, ".json")
-	if !ok || n == "" {
-		return false
-	}
-	gen, err := strconv.ParseUint(n, 10, 64)
-	return err == nil && instancectl.GenLaunchFileName(gen) == name
-}
+// IsNestedPlatformName is pubclass.IsNestedPlatformName: one of
+// NestedPlatformNames, or a generation's launch descriptor.
+func IsNestedPlatformName(host, name string) bool { return pubclass.IsNestedPlatformName(host, name) }
 
 // PlanFor derives the plan for host in the given direction from the host
 // name alone (design §8.2 step 3). The endpoints are the row values the

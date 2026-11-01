@@ -273,6 +273,9 @@ func (p StorePinner) filesPin(ctx context.Context, writer func() (instancekey.Bi
 		if err := json.Unmarshal(raw, &m); err != nil || m.V != hostfiles.ManifestVersion {
 			return FilesPin{}, nil, nil, errors.Join(fmt.Errorf("%w: files manifest %s", ErrRefused, prefix), err)
 		}
+		if err := hostfiles.RefuseRawSecretBaseline(prefix, m); err != nil {
+			return FilesPin{}, nil, nil, err
+		}
 		if origins, err = referencedOrigins(h.Location, origins, m); err != nil {
 			return FilesPin{}, nil, nil, err
 		}
@@ -445,6 +448,9 @@ func CopyPinnedManifest(ctx context.Context, claims, data release.Store, pin Fil
 	// prefix (location, P) and the claim's prepared_authority (op, stamp,
 	// this manifest's digest).
 	pinned.Seq = 0
+	if err := hostfiles.RefuseRawSecretBaseline(toPrefix, pinned); err != nil {
+		return hostfiles.Manifest{}, err
+	}
 	body, err := json.Marshal(pinned)
 	if err != nil {
 		return hostfiles.Manifest{}, err

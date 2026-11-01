@@ -17,12 +17,14 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/carlosframework/platform/internal/controlname"
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostfiles"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/instancefs"
 	"github.com/carlosframework/platform/internal/instancekey"
+	"github.com/carlosframework/platform/internal/layout/pubclass"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/regionname"
@@ -41,8 +43,9 @@ import (
 //   - Establish, the reader a cold admission establishes its files manifest
 //     with: the newest valid manifest of the admitted predecessor chain,
 //     read by exact version, copied create-only into the admitted
-//     generation with the env file's bytes on disk staged and the adoption
-//     item dropped (hostfiles.NewFromCopy; instance key O1').
+//     generation with the adoption item dropped (hostfiles.NewFromCopy;
+//     instance key O1'). A raw-bearing baseline or a present env file
+//     refuses it (durability 3a: this parked path does not seal).
 //
 // The session-bound publisher (sequence 1 onwards under a session) stays
 // region HA's; moves does not need it, the cut archive is the transfer.
@@ -206,18 +209,22 @@ func buildPreparedManifest(ctx context.Context, data lease.VersionedStore, bucke
 // g-<rollback id>, never holder.generation: R19-1) under location: every
 // regular file under dir as a create-only object at sequence 0 (a file
 // over hostfiles.MaxFileBytes is recorded as skipped; anything not a
-// regular file is left out, as SyncDir leaves it), the env file at envPath
-// as the EnvItem, the wake state as the WakeItem, then the one create-only
-// sequence-0 manifest. It returns the binding for the op journal: the key,
+// regular file is left out, as SyncDir leaves it), the wake state as the
+// WakeItem, then the one create-only sequence-0 manifest.
+//
+// Durability 3a (Task 5): this is a parked path (CARLOS_MOVES_PHASE1),
+// and it never carries a secret raw. An install that placed an env file
+// (wantEnv: <host>.env is Sealed class) is refused, and so is a tree that
+// holds any path the classifier does not call App (the trio at the files
+// directory's root), both before the first write and with an error
+// wrapping pubclass.ErrSecretPath. The env file is never staged. It returns the binding for the op journal: the key,
 // the manifest's digest and exact version, op and stamp. A replay reuses
 // every object by digest and reads the manifest back by key; a different
 // manifest at the key is hostfiles.ErrManifestExists.
 //
 // Missing inputs are never an empty image (fix round 1, finding 4): dir
-// must exist (the install placed it), and the env file must exist exactly
-// when wantEnv says the install placed one (the archive's evidence, the
-// install receipt's Env identity). A vanished tree, a vanished env file,
-// or an env file nobody placed, refuses before any write.
+// must exist (the install placed it), and an env file nobody placed
+// refuses before any write.
 //
 // The caller runs it as op.exec in a phase that permits installation,
 // after the install's own claim sync and stamp capture (local_).
@@ -232,23 +239,28 @@ func buildPrepared(ctx context.Context, s release.Store, location, generation, o
 	if ctx == nil || location == "" || !movesFilesGeneration(generation) || op == "" || stamp == 0 || dir == "" || envPath == "" {
 		return preparedManifest{}, fmt.Errorf("%w: a prepared manifest names its location, generation, op, stamp, files directory and env path", hostwrite.ErrUnavailable)
 	}
-	// The inputs first, before any write: the placed tree and the env file
-	// as the install's evidence says.
+	// The classifier's verdicts are asked as the wake state's host: the
+	// host this manifest is for.
+	host := wake.Host
+	if !controlname.ValidHostShape(host) {
+		return preparedManifest{}, fmt.Errorf("%w: a prepared manifest's wake state names its host (%q)", hostwrite.ErrUnavailable, host)
+	}
+	// The env file is Sealed class (durability 3a): a prepared manifest
+	// never carries it, so an install that placed one is refused here,
+	// before anything is read or written.
+	if wantEnv {
+		return preparedManifest{}, fmt.Errorf("%w: the prepared manifest of %s would carry its env file %s raw; the moves path does not seal", pubclass.ErrSecretPath, host, envPath)
+	}
+	// The inputs first, before any write: the placed tree, and no env file
+	// the install did not place.
 	if st, err := os.Lstat(dir); err != nil || !st.IsDir() {
 		return preparedManifest{}, fmt.Errorf("%w: the files directory %s the install placed is not there (%v)", errLandingChanged, dir, err)
 	}
-	env, err := os.ReadFile(envPath)
+	_, err := os.Stat(envPath)
 	switch {
-	case err == nil && !wantEnv:
+	case err == nil:
 		return preparedManifest{}, fmt.Errorf("%w: an env file is at %s, which the install did not place", errLandingChanged, envPath)
-	case errors.Is(err, fs.ErrNotExist) && wantEnv:
-		return preparedManifest{}, fmt.Errorf("%w: the env file %s the install placed is not there", errLandingChanged, envPath)
-	case err != nil && !errors.Is(err, fs.ErrNotExist):
-		return preparedManifest{}, err
-	}
-	prefix := movesFilesPrefix(location, generation)
-	p, err := hostfiles.NewPrepared(s, prefix)
-	if err != nil {
+	case !errors.Is(err, fs.ErrNotExist):
 		return preparedManifest{}, err
 	}
 	// The tree is read through an os.Root over dir, every name relative to
@@ -267,12 +279,34 @@ func buildPrepared(ctx context.Context, s release.Store, location, generation, o
 		return preparedManifest{}, fmt.Errorf("%w: the files directory %s the install placed: %v", errLandingChanged, dir, err)
 	}
 	defer root.Close()
+	// The tree the walk below reads, judged whole before the first write
+	// through a descriptor derived from the root (never a pathname): any
+	// path the classifier does not call App refuses the build.
+	top, err := root.Open(".")
+	if err != nil {
+		return preparedManifest{}, fmt.Errorf("%w: the files directory %s the install placed: %v", errLandingChanged, dir, err)
+	}
+	err = hostfiles.RefuseSecretsAt(ctx, top, pubclass.Nested, host)
+	top.Close()
+	if err != nil {
+		return preparedManifest{}, fmt.Errorf("prepared manifest of %s: %w", dir, err)
+	}
+	prefix := movesFilesPrefix(location, generation)
+	p, err := hostfiles.NewPrepared(s, prefix)
+	if err != nil {
+		return preparedManifest{}, err
+	}
 	err = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if rel == "." || d.IsDir() || !d.Type().IsRegular() {
 			return nil
+		}
+		// The classifier again at each stage: a name that appeared since
+		// the refusal's walk is refused, not published.
+		if c := pubclass.Of(pubclass.Nested, host, host+"/"+rel, false); c != pubclass.App {
+			return fmt.Errorf("%w: %s/%s is %s", pubclass.ErrSecretPath, host, rel, c)
 		}
 		info, err := d.Info()
 		if err != nil {
@@ -296,11 +330,6 @@ func buildPrepared(ctx context.Context, s release.Store, location, generation, o
 	})
 	if err != nil {
 		return preparedManifest{}, fmt.Errorf("prepared manifest of %s: %w", dir, err)
-	}
-	if wantEnv {
-		if err := p.StagePlatform(ctx, hostfiles.EnvItem, env); err != nil {
-			return preparedManifest{}, err
-		}
 	}
 	body, err := json.Marshal(wake)
 	if err != nil {
@@ -669,9 +698,9 @@ func movesFilesOrigins(location, prefix string, m hostfiles.Manifest) ([]string,
 // currently hold either those bytes (the first establishment, which the
 // returned publisher replaces by compare-and-swap) or this box's own
 // establishment of them (a retry after a crash past the commit: the same
-// entries, the env bytes on disk, no adoption item, which the publisher
-// then leaves as it is). Anything else refuses before any write.
-func (f *movesFiles) openPrepared(ctx context.Context, files release.Store, o hostclaim.Observed, in hostclaim.Admission, gen, prefix string, env []byte) (*hostfiles.Publisher, error) {
+// entries, no env item, no adoption item, which the publisher then leaves
+// as it is). Anything else refuses before any write.
+func (f *movesFiles) openPrepared(ctx context.Context, files release.Store, o hostclaim.Observed, in hostclaim.Admission, gen, prefix string) (*hostfiles.Publisher, error) {
 	if f.DataDir == "" {
 		return nil, hostwrite.ErrUnavailable
 	}
@@ -718,11 +747,11 @@ func (f *movesFiles) openPrepared(ctx context.Context, files release.Store, o ho
 		if err != nil || !found {
 			return nil, fmt.Errorf("host: the files manifest %s: %v", key, err)
 		}
-		if err := establishedOver(ctx, files, h.Location, prefix, allowed, current, prepared, env); err != nil {
+		if err := establishedOver(h.Location, prefix, allowed, current, prepared); err != nil {
 			return nil, fmt.Errorf("%w: the files manifest %s is neither the prepared manifest %s nor this box's establishment of it: %v", hostbox.ErrChanged, key, pm.Version, err)
 		}
 	}
-	p, err := hostfiles.OpenAt(files, prefix, cur, token)
+	p, err := hostfiles.OpenAtForSeed(files, prefix, cur, token)
 	if err != nil {
 		return nil, err
 	}
@@ -886,16 +915,14 @@ func installationStamp(c *hostclaim.Claim) (uint64, error) {
 // this establishment would have written, derived from the prepared
 // baseline and the establishment's own operations by the publisher's
 // rules, never from the replay's own numbers. From prepared's sequence,
-// the env file's bytes take a new object at the next sequence when they
-// differ from prepared's env item; the adoption item's deletion takes the
-// sequence after when prepared carried one; the manifest's sequence is
-// the last handed out; the entries and other platform items are
-// prepared's; the carried set is the admitted one. cur must equal that
-// manifest field for field, and the env object must be at its key with
-// the env's digest. A replay whose env entry names an object elsewhere, a
-// different object under P, or a fabricated sequence whose object does
-// not exist, is not this box's establishment however its digest reads.
-func establishedOver(ctx context.Context, files release.Store, location, prefix string, allowed []string, cur, prepared hostfiles.Manifest, env []byte) error {
+// the raw env item's deletion takes the next sequence when prepared
+// carried one (durability 3a: an establishment never carries the env, so
+// one an older build prepared is dropped); the adoption item's deletion
+// takes the sequence after when prepared carried one; the manifest's
+// sequence is the last handed out; the entries and other platform items
+// are prepared's; the carried set is the admitted one. cur must equal that
+// manifest field for field.
+func establishedOver(location, prefix string, allowed []string, cur, prepared hostfiles.Manifest) error {
 	want := hostfiles.Manifest{V: hostfiles.ManifestVersion, Entries: map[string]hostfiles.Entry{}, Platform: map[string]hostfiles.Entry{}, Origins: allowed}
 	for k, v := range prepared.Entries {
 		want.Entries[k] = v
@@ -904,10 +931,9 @@ func establishedOver(ctx context.Context, files release.Store, location, prefix 
 		want.Platform[k] = v
 	}
 	next := prepared.Seq
-	envSHA := hostfilesSum(env)
-	if e, ok := prepared.Platform[hostfiles.EnvItem]; !ok || e.SHA256 != envSHA {
+	if _, has := prepared.Platform[hostfiles.EnvItem]; has {
 		next++
-		want.Platform[hostfiles.EnvItem] = hostfiles.Entry{Object: fmt.Sprintf("%sobjects/%016d-%s", prefix, next, envSHA), SHA256: envSHA, Size: int64(len(env)), Mode: 0o600, Seq: next}
+		delete(want.Platform, hostfiles.EnvItem)
 	}
 	if _, has := prepared.Platform[instancekey.AdoptionItem]; has {
 		next++
@@ -926,18 +952,7 @@ func establishedOver(ctx context.Context, files release.Store, location, prefix 
 	if _, err := movesFilesOrigins(location, prefix, cur); err != nil {
 		return err
 	}
-	if err := hostfiles.ValidateManifest(cur, allowed); err != nil {
-		return err
-	}
-	e := want.Platform[hostfiles.EnvItem]
-	body, _, err := files.Get(ctx, e.Object)
-	if err != nil {
-		return fmt.Errorf("the env object %s: %w", e.Object, err)
-	}
-	if hostfilesSum(body) != e.SHA256 || int64(len(body)) != e.Size {
-		return fmt.Errorf("the env object %s is not the env file's bytes", e.Object)
-	}
-	return nil
+	return hostfiles.ValidateManifest(cur, allowed)
 }
 
 func hostfilesSum(body []byte) string {
@@ -1019,7 +1034,7 @@ func emptyManifest() hostfiles.Manifest {
 //     probe's admission opening P for a relocation, whatever its
 //     database): P's own prepared manifest at the version its
 //     installation bound (preparedBinding, by the op's kind), read current
-//     with its etag so the env revision replaces exactly it (a new
+//     with its etag so the establishment replaces exactly it (a new
 //     version; the sequence-0 version stays), validated against the
 //     origins its entries name;
 //   - in.Empty (the claim's empty bootstrap, EmptyAuthority already run):
@@ -1028,9 +1043,12 @@ func emptyManifest() hostfiles.Manifest {
 //     version; with none, the pin's never-published evidence or an error
 //     (hostfiles.ErrNoEvidence), never an empty bootstrap.
 //
-// Then the env file's exact bytes on disk are staged as the EnvItem, the
-// adoption item is dropped and the revision is committed (create-only for
-// a new generation; compare-and-swap on P), each bucket write fenced by
+// A present env file refuses the establishment before any bucket write,
+// with an error wrapping pubclass.ErrSecretPath (durability 3a: <host>.env
+// is Sealed class, and this parked path does not seal). A raw-bearing
+// baseline also refuses before any write. With a clean baseline, the
+// adoption item is dropped and the revision committed (create-only for a
+// new generation; compare-and-swap on P), each bucket write fenced by
 // the start's selection immediately before it and bounded by the request
 // limit, never under the lock the work holds (selectionStore; fix round
 // 1, finding 7). Then, under work, the local adoption record is removed:
@@ -1052,9 +1070,15 @@ func (f *movesFiles) Establish(ctx context.Context, o hostclaim.Observed, in Cla
 	if err != nil {
 		return err
 	}
-	env, err := readClaimEnvFile(envFile)
+	// Durability 3a (Task 5): <host>.env is Sealed class and this parked
+	// path does not seal, so a present env file refuses the establishment
+	// before any bucket write. Its bytes are never read.
+	present, err := claimEnvPresent(envFile)
 	if err != nil {
-		return fmt.Errorf("host: the env file the files manifest must carry: %w", err)
+		return fmt.Errorf("host: the env file beside the files manifest: %w", err)
+	}
+	if present {
+		return fmt.Errorf("%w: the files manifest of %s would carry its env file %s raw; the claim path does not seal", pubclass.ErrSecretPath, o.Host, envFile.Path())
 	}
 	prepared, err := preparedOpening(o, in)
 	if err != nil {
@@ -1073,7 +1097,7 @@ func (f *movesFiles) Establish(ctx context.Context, o hostclaim.Observed, in Cla
 	var p *hostfiles.Publisher
 	switch {
 	case prepared:
-		p, err = f.openPrepared(ctx, files, o, in.Admission, gen, prefix, env)
+		p, err = f.openPrepared(ctx, files, o, in.Admission, gen, prefix)
 		if err != nil {
 			return err
 		}
@@ -1137,7 +1161,9 @@ func (f *movesFiles) Establish(ctx context.Context, o hostclaim.Observed, in Cla
 			return err
 		}
 	}
-	if err := p.StagePlatform(ctx, hostfiles.EnvItem, env); err != nil {
+	// Raw-bearing baselines were refused before staging. Keep the env
+	// deletion alongside adoption cleanup for an absent local env.
+	if err := p.StagePlatformDelete(hostfiles.EnvItem); err != nil {
 		return err
 	}
 	if err := p.StagePlatformDelete(instancekey.AdoptionItem); err != nil {
@@ -1156,19 +1182,27 @@ func (f *movesFiles) Establish(ctx context.Context, o hostclaim.Observed, in Cla
 	})
 }
 
-// readClaimEnvFile reads the env file's exact bytes: in a nested instance
-// directory, which the tenant can write, only beneath it (readInstanceFile:
-// no link at any component, a regular file, at most the env read limit),
-// and a missing file is an error either way.
-func readClaimEnvFile(e claimEnvFile) ([]byte, error) {
+// claimEnvPresent reports whether the env file is there, without reading
+// it: in a nested instance directory, which the tenant can write, decided
+// beneath it (instancefs.OpenBeneathOrAbsent: no link at any component);
+// a flat one by an Lstat, so a link there is present. Anything that cannot
+// be decided is an error, never absence.
+func claimEnvPresent(e claimEnvFile) (bool, error) {
 	if !e.Nested {
-		return os.ReadFile(e.Path())
+		_, err := os.Lstat(e.Path())
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		return err == nil, err
 	}
-	env, absent, err := readInstanceFile(e.Dir, e.Name, instancekey.EnvReadLimit)
-	if err == nil && absent {
-		err = fmt.Errorf("%s: %w", e.Path(), fs.ErrNotExist)
+	f, absent, err := instancefs.OpenBeneathOrAbsent(e.Dir, e.Name)
+	if err != nil {
+		return false, err
 	}
-	return env, err
+	if !absent {
+		f.Close()
+	}
+	return !absent, nil
 }
 
 // removeClaimAdoption removes the adoption record beside the env file, a

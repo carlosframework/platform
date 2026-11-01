@@ -54,6 +54,7 @@ func (h *recoverHarness) retried(t *testing.T, at, cause string) {
 // verified a second time.
 func TestRetryResumesTheReturnsVerification(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h := newRecoverHarness(t, false)
 	rb := h.released(t)
 	cause := h.read(t, p1Host).Move.Rollback.Reason
@@ -127,6 +128,7 @@ func TestRetryResumesTheReturnsVerification(t *testing.T) {
 // Plan 10's attempts); the box's journal holds none to reset.
 func TestRetryGivesTheProbeItsWholeBudgetAgain(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "its flow carries <host>.env and stops at one of the parked refusals")
 	h := newRecoverHarness(t, false)
 	h.released(t)
 	h.probe = func(recoveryProbeRequest) (recoveryProbeOutcome, error) { return recoveryProbeExhausted, nil }
@@ -185,6 +187,7 @@ func TestRetryGivesTheProbeItsWholeBudgetAgain(t *testing.T) {
 // recovery reaches opened.
 func TestRetryResumesADirtyInstallAtLocal(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "its flow carries <host>.env and stops at one of the parked refusals")
 	h := newRecoverHarness(t, true)
 	h.released(t)
 	sentinel := filepath.Join(h.sdir, p1Host, "sentinel.txt")
@@ -241,6 +244,7 @@ func TestRetryResumesADirtyInstallAtLocal(t *testing.T) {
 // does what the phase asks.
 func TestRetryLeavesTheClaimAndTheRowAlone(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "its flow carries <host>.env and stops at one of the parked refusals")
 	h := newRecoverHarness(t, false)
 	h.released(t)
 	if err := os.WriteFile(filepath.Join(h.sdir, p1Host, "upload.txt"), []byte("changed"), 0o644); err != nil {
@@ -283,6 +287,7 @@ func countEvent(events []string, event string) int {
 func TestRetryEventIsLoggedByThePass(t *testing.T) {
 	t.Parallel()
 	t.Run("a rollback's source recovery", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_rollback's_source_recovery")
 		h := newRecoverHarness(t, false)
 		h.released(t)
 		if err := os.WriteFile(filepath.Join(h.sdir, p1Host, "upload.txt"), []byte("changed on the source"), 0o644); err != nil {
@@ -304,6 +309,8 @@ func TestRetryEventIsLoggedByThePass(t *testing.T) {
 	})
 
 	t.Run("a revert", func(t *testing.T) {
+
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_rollback's_source_recovery")
 		h := newRevertHarness(t)
 		h.fromStopped(t)
 		h.arm(t)

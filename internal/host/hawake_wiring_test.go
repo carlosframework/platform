@@ -2,6 +2,9 @@ package host
 
 import (
 	"context"
+	"crypto/ecdh"
+	"crypto/rand"
+	"encoding/base64"
 	"errors"
 	"os"
 	"strings"
@@ -92,8 +95,9 @@ func TestHARecordFactsJudgesTheLifetime(t *testing.T) {
 }
 
 // RunAgent wires the HA wake before the Service starts: the record facts,
-// the identity, the index, the registry, the startup sweep's proof and the
-// obligation store (syntactic, like the policy cache's wiring test).
+// the identity, the index, the registry, the startup sweep's proof, the
+// escrow key and the obligation store (syntactic, like the policy cache's
+// wiring test).
 func TestAgentWiresTheHAWake(t *testing.T) {
 	src, err := os.ReadFile("agent.go")
 	if err != nil {
@@ -108,11 +112,31 @@ func TestAgentWiresTheHAWake(t *testing.T) {
 		"eb.Registry = reg",
 		"eb.StartupSwept = seedSweptAtStart.Load",
 		"eb.FilesStore = fs",
+		`eb.EscrowKey = haEscrowKey(os.Getenv("CARLOS_SECRETS_KEY"))`,
 		`lease.SetObligationDir(filepath.Join(dd, ".ha-owed"))`,
 	} {
 		i := strings.Index(body, want)
 		if i < 0 || start < 0 || i > start {
 			t.Errorf("%q is not wired before the Service starts", want)
+		}
+	}
+}
+
+// The escrow key is CARLOS_SECRETS_KEY parsed (surrounding space
+// trimmed); one that is unset or does not parse is nil, and HA publication
+// refuses on the box.
+func TestHAEscrowKeyParsesTheSecretsKey(t *testing.T) {
+	priv, err := ecdh.P256().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := base64.StdEncoding.EncodeToString(priv.Bytes())
+	if got := haEscrowKey(" " + raw + "\n"); got == nil || !got.Equal(priv) {
+		t.Fatalf("the escrow key is %v, want the configured one", got)
+	}
+	for _, bad := range []string{"", "not-a-key"} {
+		if got := haEscrowKey(bad); got != nil {
+			t.Fatalf("%q parsed as an escrow key", bad)
 		}
 	}
 }

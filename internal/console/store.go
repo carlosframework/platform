@@ -1898,6 +1898,25 @@ func (s *Store) AppsIn(accountID int64) ([]string, error) {
 	return out, rows.Err()
 }
 
+// AppsIncludingTrashIn lists all retained app names in an account, sorted.
+// Purge removes the row; a trashed row still owns its placement and secrets.
+func (s *Store) AppsIncludingTrashIn(accountID int64) ([]string, error) {
+	rows, err := s.db.Query(`SELECT app FROM apps WHERE account_id = ? ORDER BY app`, accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var app string
+		if err := rows.Scan(&app); err != nil {
+			return nil, err
+		}
+		out = append(out, app)
+	}
+	return out, rows.Err()
+}
+
 // HasAppIn reports whether an account already claims a LIVE app name.
 // Filtered the same way as AppsIn: a trashed name still occupies the row (see
 // CreateAppIn / the name-reservation rule) but must read as absent to a caller

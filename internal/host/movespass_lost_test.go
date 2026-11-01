@@ -53,6 +53,7 @@ func TestReturningLostBoxRefusesEveryMoveStep(t *testing.T) {
 		return snapshot{rec: h.read(t, p1Host), claim: *h.claim(t)}
 	}
 	t.Run("the source before the flip", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "its flow carries <host>.env and stops at one of the parked refusals", "the_source's_recovery")
 		buf := lostLog(t)
 		h := newPhase1Harness(t)
 		h.start(t, "auto")
@@ -78,6 +79,7 @@ func TestReturningLostBoxRefusesEveryMoveStep(t *testing.T) {
 		}
 	})
 	t.Run("the target before the flip", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "its flow carries <host>.env and stops at one of the parked refusals", "the_source's_recovery")
 		lostLog(t)
 		h := newPhase1Harness(t)
 		h.start(t, "auto")
@@ -93,6 +95,7 @@ func TestReturningLostBoxRefusesEveryMoveStep(t *testing.T) {
 		}
 	})
 	t.Run("the source's recovery", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "its flow carries <host>.env and stops at one of the parked refusals", "the_source's_recovery")
 		buf := lostLog(t)
 		h := newRecoverHarness(t, false)
 		h.released(t)

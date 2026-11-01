@@ -182,7 +182,6 @@ func TestClaimFilesReadTheBucketThroughTheRequestStore(t *testing.T) {
 	x := &filesFixture{t: t, bucket: inner.VersionedBucket, files: casBucketStore{b: inner.VersionedBucket, bucket: "data"}, dir: src.DataDir}
 	x.f = f
 	f.EnvFile = flatClaimEnvFile(x.dir)
-	x.writeEnv("K=1\n")
 	o := servingObserved("g2", "g1:uk:@root:uk", "g2:uk:g1:uk")
 	if err := f.Establish(t.Context(), o, launchInputs("g2"), x); !errors.Is(err, hostbox.ErrChanged) {
 		t.Fatalf("establish under a refused identity: %v", err)

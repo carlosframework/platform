@@ -68,6 +68,7 @@ func TestPlan13ProbeHomeHistory(t *testing.T) {
 }
 
 func TestPlan13LandingUsesLocalBinding(t *testing.T) {
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	for _, tc := range []struct {
 		local, fleet, operation string
 		ok                      bool

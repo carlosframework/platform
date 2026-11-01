@@ -2270,9 +2270,10 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		jsonError(w, ref.Status, ref.Msg)
 		return
 	}
-	// Plans 3a: an instance is a running thing. Checked once here, so plain,
-	// seeded and imported creates all meet the cap, under the account lock.
-	defer s.planLock(acct)()
+	// Plain, seeded and imported creates hold the account lock even without
+	// plans: fleet key replacement checks their records under the same lock.
+	// With plans on, the running-things count and write also share this hold.
+	defer s.lockAccount(acct.Sqid)()
 	if err := s.checkRunningThings(r.Context(), acct, 1); err != nil {
 		if isPlanCap(err) {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": "cap"})

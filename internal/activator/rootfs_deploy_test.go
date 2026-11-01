@@ -15,6 +15,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -714,7 +715,13 @@ func TestConfigAttemptHandsOverWorkers(t *testing.T) {
 	}
 	before := len(ctl.callList())
 
-	writeInstanceEnv(t, lb.eb, lb.rt, "SHOP_MODE=two\n")
+	// The configuration changes; the secrets the first launch minted (and
+	// escrowed) stay in the file, as a config sync leaves them.
+	own, err := os.ReadFile(lb.eb.pathsFor(lb.rt).envFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeInstanceEnv(t, lb.eb, lb.rt, strings.Replace(string(own), "SHOP_MODE=one\n", "SHOP_MODE=two\n", 1))
 	f.rev.Add(1)
 	config := f.attempt(ModeOverlap)
 	config.StagedPath, config.Digest = at.StagedPath, at.Digest

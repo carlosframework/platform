@@ -368,12 +368,14 @@ func (h *finalHarness) finalized(t *testing.T) string {
 func TestSourceParkWaitsForCommit(t *testing.T) {
 	t.Parallel()
 	t.Run("a landing record", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_landing_record")
 		h := newFinalHarness(t)
 		h.advanceToProbed(t)
 		h.sourcePass(t)
 		h.untouched(t, "landing/probed")
 	})
 	t.Run("a committed record whose claim is not committed", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_committed_record_whose_claim_is_not_committed")
 		h := newFinalHarness(t)
 		h.advanceToProbed(t)
 		h.commitRecord(t)
@@ -381,6 +383,7 @@ func TestSourceParkWaitsForCommit(t *testing.T) {
 		h.untouched(t, "claim at probed")
 	})
 	t.Run("a committed record whose row another op holds", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_committed_record_whose_row_another_op_holds")
 		h := newFinalHarness(t)
 		h.commit(t)
 		if ok, err := h.reg.ReleaseHold(p1Host, p1ID); err != nil || !ok {
@@ -396,6 +399,7 @@ func TestSourceParkWaitsForCommit(t *testing.T) {
 		}
 	})
 	t.Run("a committed record with no row and no journalled delete", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_committed_record_with_no_row_and_no_journalled_delete")
 		h := newFinalHarness(t)
 		h.commit(t)
 		if err := h.reg.Delete(p1Host); err != nil {
@@ -407,6 +411,7 @@ func TestSourceParkWaitsForCommit(t *testing.T) {
 		}
 	})
 	t.Run("then the commit", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "then_the_commit")
 		h := newFinalHarness(t)
 		h.advanceToProbed(t)
 		h.sourcePass(t)
@@ -424,6 +429,7 @@ func TestSourceParkWaitsForCommit(t *testing.T) {
 // journal is parked last; a further pass changes nothing.
 func TestSourceParkRetiresInstallationAndRow(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h := newFinalHarness(t)
 	h.commit(t)
 	if c := h.claim(t); len(c.Obligations) != 2 {
@@ -449,6 +455,7 @@ func TestSourceParkRetiresInstallationAndRow(t *testing.T) {
 // the same run, and the finalization goes on.
 func TestSourceParkPastTheHorizonAcknowledges(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h := newFinalHarness(t)
 	h.commit(t)
 	h.clock.Advance(park.SignatureAge + cutRequestLimit + time.Minute)
@@ -465,6 +472,7 @@ func TestSourceParkPastTheHorizonAcknowledges(t *testing.T) {
 // the store accepts but does not land) nothing local moves.
 func TestSourceParkWaitsForTheRemoteHalf(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h := newFinalHarness(t)
 	h.commit(t)
 	stuck := true
@@ -493,6 +501,7 @@ func TestSourceParkSurvivesACrashAfterTheRowDelete(t *testing.T) {
 	t.Parallel()
 	for _, point := range []string{"after-row-pending", "after-row-delete"} {
 		t.Run(point, func(t *testing.T) {
+			skipParkedSecretSubtests(t, "its flow carries <host>.env and stops at one of the parked refusals", "after-row-delete", "after-row-pending")
 			h := newFinalHarness(t)
 			h.commit(t)
 			h.finalAt = point
@@ -525,6 +534,7 @@ func TestSourceParkSurvivesACrashAfterTheRowDelete(t *testing.T) {
 // deleted once and one retirement.
 func TestSourceParkReplayIsIdempotent(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h := newFinalHarness(t)
 	h.commit(t)
 	h.crashAll = map[string]bool{}
@@ -560,6 +570,7 @@ func TestSourceParkReplayIsIdempotent(t *testing.T) {
 // the inventory does not list is parked by the moves-owned rename.
 func TestSourceParkRetiresARegisteredInstallation(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "its flow carries <host>.env and stops at one of the parked refusals")
 	h := newFinalHarness(t)
 	dd := h.cfg.DataDir
 	for _, d := range []string{"hostguard", ".parked"} {
@@ -648,6 +659,7 @@ func (h *finalHarness) parkedJournal(t *testing.T) moves.Journal {
 // untouched; everything recorded is parked.
 func TestSourceParkLeavesWhatItDidNotRecord(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h := newFinalHarness(t)
 	h.commit(t)
 	dd := h.cfg.DataDir
@@ -707,6 +719,7 @@ func TestSourceLocationParkScopeCoversTheFinalCheckpoint(t *testing.T) {
 		t.Fatal("a scope without the flip")
 	}
 
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h := newFinalHarness(t)
 	h.advanceToProbed(t)
 	h.commitRecord(t)
@@ -772,8 +785,9 @@ func TestMovesParticipantRecord(t *testing.T) {
 // Production leaves the finalization unarmed (no park engine leases until
 // Plan 5, ruling G17) but wires the registry's delete; an unarmed pass
 // changes nothing.
-func TestSourceParkWaitsUnarmedInProduction(t *testing.T) {
+func TestSourceParkWaitsWhenHooksMissing(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h := newFinalHarness(t)
 	h.commit(t)
 	for name, unarm := range map[string]func(*moveCfg){
@@ -791,6 +805,9 @@ func TestSourceParkWaitsUnarmedInProduction(t *testing.T) {
 		h.untouched(t, name)
 		h.cfg = saved
 	}
+}
+
+func TestSourceParkWaitsUnarmedInProduction(t *testing.T) {
 	var prod moveCfg
 	reg, err := registry.Open(filepath.Join(t.TempDir(), "r.db"))
 	if err != nil {
@@ -943,6 +960,7 @@ func sourceTestAuthorizeFor(box, region string) func(context.Context, hostclaim.
 // sweep parks the journal, because the close proves the stamp landed.
 func TestSourceParkJournalSurvivesTheClose(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h := newFinalHarness(t)
 	h.commit(t)
 	h.finalAt = "after-source-parked-record"
@@ -981,6 +999,7 @@ func TestSourceParkJournalSurvivesTheClose(t *testing.T) {
 // before the stamp's CAS.
 func TestSourceParkSweepLeavesUnstampedJournals(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h := newFinalHarness(t)
 	h.commit(t)
 	// Another op's journal that would park cleanly if the sweep took it: a

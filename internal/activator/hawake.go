@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"github.com/carlosframework/platform/internal/hafresh"
 	"github.com/carlosframework/platform/internal/hostfiles"
 	"github.com/carlosframework/platform/internal/instancefs"
+	"github.com/carlosframework/platform/internal/layout/pubclass"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
@@ -596,13 +598,40 @@ func (b *ExecBackend) filesPrefix(host string) string {
 // before it renames it over the files directory.
 const restoreSuffix = ".restore"
 
+// sealedShadow is the restore's precedence rule for host: a live raw trio
+// entry at the files directory's root is shadowed when the manifest holds
+// the sealed item of its name (pubclass.SealedPath), exactly the items
+// restoreFilesClean then opens and writes itself.
+func sealedShadow(host string) hostfiles.Shadowed {
+	return func(m hostfiles.Manifest, rel string) bool {
+		r, ok := pubclass.SealedPath(pubclass.Nested, host, host+"/"+rel)
+		if !ok {
+			return false
+		}
+		_, sealed := m.Platform[r.Item()]
+		return sealed
+	}
+}
+
 // restoreFilesClean restores the host's published files into a clean
 // tree: into <host>.restore/ (a leftover one removed first), which is
 // renamed into place as the files directory, never over one (setAside
 // moved the old one away; anything there now refuses). The manifest's
-// env item becomes <host>.env, and its wake state goes into the registry
-// (hostfiles.ImportWake). A host with no manifest gets an empty files
-// directory and no env file. Every failure fails the wake.
+// sealed env item, opened, becomes <host>.env (a manifest an older box
+// wrote holds the raw env item instead, restored as before), and its wake
+// state goes into the registry (hostfiles.ImportWake). A host with no
+// manifest gets an empty files directory and no env file. Every failure
+// fails the wake.
+//
+// The trio (durability 3a): each sealed trio item the manifest holds is
+// opened and written into the restore directory, mode 0600, before the
+// rename. A raw entry of that name an older box published is shadowed
+// (sealedShadow): never fetched or written, so a missing or damaged raw
+// object cannot fail the wake, and a sealed item that does not open fails
+// it rather than falling back to the raw one. A raw trio entry is
+// restored only when no sealed item of its name is there and the entry is
+// live: the first sealed commit tombstoned it (DropRawSecrets), so a key
+// deleted since is never resurrected.
 func (b *ExecBackend) restoreFilesClean(ctx context.Context, rt registry.Route) error {
 	host := rt.Host
 	if b.FilesStore == nil {
@@ -622,7 +651,10 @@ func (b *ExecBackend) restoreFilesClean(ctx context.Context, rt registry.Route) 
 		return err
 	}
 	// One read of the manifest; none is an empty one, and an empty tree.
-	rm, st, base, err := hostfiles.RestoreRootBaseline(ctx, b.FilesStore, prefix, root, nil)
+	// The detector sees the manifest as soon as it is validated, before any
+	// entry is restored, so a raw item is reported even when the restore
+	// then fails (no request added).
+	rm, st, base, err := hostfiles.RestoreRootBaselineObserved(ctx, b.FilesStore, prefix, root, nil, sealedShadow(host), func(m hostfiles.Manifest) { b.noteRawSecrets(host, m) })
 	root.Close()
 	if err != nil {
 		return err
@@ -632,14 +664,60 @@ func (b *ExecBackend) restoreFilesClean(ctx context.Context, rt registry.Route) 
 	if len(st.Skipped) > 0 {
 		log.Printf("activator: %s: %d file(s) the manifest holds as unpublished were not restored: %s", host, len(st.Skipped), strings.Join(st.Skipped, ", "))
 	}
-	if err := instancefs.RenameBetweenNoReplace(p.dataDir, tmp, p.dataDir, host); err != nil {
-		return err
+	// The sealer is made only for a manifest that holds a sealed item: one
+	// an older box wrote restores on a box without a key as before (its
+	// wake still needs one to publish).
+	var seal *hostfiles.ItemSealer
+	openSealed := func(item string) ([]byte, error) {
+		if seal == nil {
+			s, err := b.sealerFor(rt)
+			if err != nil {
+				return nil, fmt.Errorf("restore %s: %w", item, err)
+			}
+			seal = s
+		}
+		return hostfiles.ReadSealed(ctx, b.FilesStore, prefix, rm, item, nil, seal)
 	}
-	if _, ok := rm.Platform[hostfiles.EnvItem]; ok {
-		env, err := hostfiles.ReadPlatform(ctx, b.FilesStore, prefix, rm, hostfiles.EnvItem, nil)
+	sealedTrio := false
+	for _, r := range pubclass.SealedRels(pubclass.Nested, host) {
+		dir, name := path.Split(r.Rel())
+		if r.Item() == hostfiles.SealedEnvItem || dir != host+"/" {
+			continue // the env file is restored beside the directory, below
+		}
+		if _, ok := rm.Platform[r.Item()]; !ok {
+			continue
+		}
+		plain, err := openSealed(r.Item())
 		if err != nil {
 			return err
 		}
+		if err := instancefs.WriteAtomic(filepath.Join(p.dataDir, tmp), name, plain, 0o600); err != nil {
+			return fmt.Errorf("restore %s: %w", r.Rel(), err)
+		}
+		sealedTrio = true
+	}
+	if sealedTrio {
+		if err := syncDirIfThere(filepath.Join(p.dataDir, tmp)); err != nil {
+			return err
+		}
+	}
+	if err := instancefs.RenameBetweenNoReplace(p.dataDir, tmp, p.dataDir, host); err != nil {
+		return err
+	}
+	var env []byte
+	haveEnv := false
+	if _, ok := rm.Platform[hostfiles.SealedEnvItem]; ok {
+		if env, err = openSealed(hostfiles.SealedEnvItem); err != nil {
+			return err
+		}
+		haveEnv = true
+	} else if _, ok := rm.Platform[hostfiles.EnvItem]; ok {
+		if env, err = hostfiles.ReadPlatform(ctx, b.FilesStore, prefix, rm, hostfiles.EnvItem, nil); err != nil {
+			return err
+		}
+		haveEnv = true
+	}
+	if haveEnv {
 		if err := instancefs.WriteAtomic(filepath.Dir(p.envFile), filepath.Base(p.envFile), env, 0o600); err != nil {
 			return err
 		}

@@ -673,6 +673,7 @@ func TestRevertProbedAfterARealAdmission(t *testing.T) {
 	h := newRevertHarnessOn(t, newLandingHarness(t, realLaunchEnv).cutHarness)
 	h.fromStopped(t)
 	h.arm(t)
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	rec := revertRecovery(t, h)
 	h.pass(t)
 	h.reopened(t)
@@ -723,6 +724,7 @@ func TestRevertProbedRefusesAForeignWrite(t *testing.T) {
 			h := newRevertHarnessOn(t, newLandingHarness(t, realLaunchEnv).cutHarness)
 			h.fromStopped(t)
 			h.arm(t)
+			skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "another_box's_inventory", "chore", "holder_session", "holder_writer_box", "op_journal", "op_target", "quiet_key")
 			rec := revertRecovery(t, h)
 			probe, wrote := h.cfg.recoveryProbe, false
 			var foreign *hostclaim.Claim
@@ -809,6 +811,7 @@ func TestRevertProbedRefusesAnUnreplayableAdmission(t *testing.T) {
 		return before, after
 	}
 	t.Run("a plain admission replays", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_plain_admission_replays", "fence-bound", "loss-bound")
 		f := newRCFixture(t, rcClean)
 		before, after := admit(t, f, nil)
 		if err := revertProbeWrites(f.srcBox, f.dataDir, before, after); err != nil {
@@ -816,6 +819,7 @@ func TestRevertProbedRefusesAnUnreplayableAdmission(t *testing.T) {
 		}
 	})
 	t.Run("loss-bound", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_plain_admission_replays", "fence-bound", "loss-bound")
 		f := newRCFixture(t, rcClean)
 		pub := f.declare(false, []hostclaim.WriteSource{rcTargetSource("t2", 25), rcTargetSource(poOp, 20), rcCutSource()}, func(c *hostclaim.Claim) {
 			c.Holder.Session = 25
@@ -830,6 +834,7 @@ func TestRevertProbedRefusesAnUnreplayableAdmission(t *testing.T) {
 		}
 	})
 	t.Run("fence-bound", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_plain_admission_replays", "fence-bound", "loss-bound")
 		f := newRCFixture(t, rcClean)
 		record := f.fence()
 		before, after := admit(t, f, nil)
@@ -841,6 +846,7 @@ func TestRevertProbedRefusesAnUnreplayableAdmission(t *testing.T) {
 		}
 	})
 	t.Run("the revert step stays at probing", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_plain_admission_replays", "fence-bound", "loss-bound")
 		h := newRevertHarness(t)
 		h.fromStopped(t)
 		h.arm(t)

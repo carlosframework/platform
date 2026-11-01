@@ -12,13 +12,19 @@ package console
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/hostfiles"
 	"github.com/carlosframework/platform/internal/hostops"
+	"github.com/carlosframework/platform/internal/layout/pubclass"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -425,6 +431,316 @@ func TestFleetSecretsKeyReplacementRefusedWhileSealed(t *testing.T) {
 	}
 }
 
+func fskRegister(t *testing.T, fx *consoleFixture, token, pub string) {
+	t.Helper()
+	if status, body := putJSON(t, fskURL(fx, fx.sqid, "home"), map[string]string{"pubkey": pub}, token); status != http.StatusOK {
+		t.Fatalf("register key = %d %v", status, body)
+	}
+}
+
+func fskInstanceRefusal(apps string) string {
+	return fmt.Sprintf("home already has a different secrets key, and these apps still have instances on it: %s. their sealed copies open only with the current key, so replacing it would make them unreadable. keep the current key, or delete those instances first. an app in the trash counts until it is purged, so restore it to delete its instances, or purge it", apps)
+}
+
+func fskEscrow(t *testing.T, fx *consoleFixture, privateKey string) *hostfiles.ItemSealer {
+	t.Helper()
+	ctx := context.Background()
+	priv, err := appconfig.ParsePrivateKey(privateKey, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seal, err := hostfiles.NewItemSealer(priv, appconfig.Binding{Account: fx.sqid, App: "shop"}, ltOne)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix := ltOne + "/files/0/"
+	p, err := hostfiles.Open(ctx, fx.rel, prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, ok := pubclass.SealedPath(pubclass.Nested, ltOne, ltOne+"/instance.key")
+	if !ok {
+		t.Fatal("instance.key was not classified as sealed")
+	}
+	if err := p.StageSealed(ctx, rel, []byte("instance-secret"), seal); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m, found, err := hostfiles.Load(ctx, fx.rel, prefix)
+	if err != nil || !found {
+		t.Fatalf("escrow manifest: found %v, %v", found, err)
+	}
+	if plain, err := hostfiles.ReadSealed(ctx, fx.rel, prefix, m, "instance.key.sealed", nil, seal); err != nil || string(plain) != "instance-secret" {
+		t.Fatalf("escrow = %q, %v", plain, err)
+	}
+	return seal
+}
+
+func TestFleetKeyReplacementRefusedWhileAnInstanceIsPlaced(t *testing.T) {
+	for _, escrow := range []bool{true, false} {
+		t.Run(fmt.Sprintf("escrow=%v", escrow), func(t *testing.T) {
+			fx, token, spy := fskFixture(t, "code-fsk-instance")
+			fskPlaceShop(t, fx, token, "home")
+			privA, pubA, err := appconfig.GenerateKey()
+			if err != nil {
+				t.Fatal(err)
+			}
+			pubB, _ := fskKey(t)
+			fskRegister(t, fx, token, pubA)
+			legacyRecord(t, fx.rel, ltOne, "stable")
+			if escrow {
+				fskEscrow(t, fx, privA)
+			}
+			row := fskFleetRow(t, fx, "home")
+			ownerKey := release.FleetOwnerKey(fx.sqid, "home")
+			before, _, err := fx.rel.Get(context.Background(), ownerKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			spy.reset()
+			status, body := putJSON(t, fskURL(fx, fx.sqid, "home"), map[string]string{"pubkey": pubB}, token)
+			if status != http.StatusConflict || body["error"] != fskInstanceRefusal("shop") {
+				t.Errorf("replacement = %d %v, want 409 naming shop", status, body)
+			}
+			if after := fskFleetRow(t, fx, "home"); after != row {
+				t.Errorf("refusal changed fleet row: before %+v, after %+v", row, after)
+			}
+			after, _, err := fx.rel.Get(context.Background(), ownerKey)
+			if err != nil || string(after) != string(before) {
+				t.Errorf("refusal changed owner record: %s, %v", after, err)
+			}
+			if _, puts := spy.counts(); puts != 0 {
+				t.Errorf("refusal made %d owner record writes", puts)
+			}
+		})
+	}
+}
+
+func TestFleetKeyReplacementRefusedWhileATrashedAppRetainsSecrets(t *testing.T) {
+	for _, kind := range []string{"instance", "sealed values"} {
+		t.Run(kind, func(t *testing.T) {
+			fx, token, spy := fskFixture(t, "code-fsk-trash")
+			fskPlaceShop(t, fx, token, "home")
+			privA, pubA, err := appconfig.GenerateKey()
+			if err != nil {
+				t.Fatal(err)
+			}
+			pubB, _ := fskKey(t)
+			fskRegister(t, fx, token, pubA)
+			want := fskInstanceRefusal("shop")
+			var seal *hostfiles.ItemSealer
+			if kind == "instance" {
+				legacyRecord(t, fx.rel, ltOne, "stable")
+				seal = fskEscrow(t, fx, privA)
+			} else {
+				pub, err := appconfig.ParsePublicKey(pubA, "test")
+				if err != nil {
+					t.Fatal(err)
+				}
+				envelope, err := appconfig.Seal(pub, appconfig.Binding{Account: fx.sqid, App: "shop"}, []byte("value"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				fp, err := appconfig.PublicFingerprint(pubA)
+				if err != nil {
+					t.Fatal(err)
+				}
+				fskSetSecrets(t, fx, map[string]appconfig.Var{"API_KEY": {Kind: "secret", Envelope: envelope, SealedTo: fp}})
+				want = "home already has a different secrets key, and these apps hold sealed values: shop. replacing the key would leave them unreadable. unset each app's secrets with carlos secrets unset --app <app> <var>, then run this again"
+			}
+			base := fx.ts.URL + "/api/cli/apps/" + fx.sqid + "/shop"
+			if status, body := postJSON(t, base+"/delete", map[string]string{}, token); status != http.StatusOK {
+				t.Fatalf("trash = %d %v", status, body)
+			}
+			live, err := fx.st.AppsIn(OpsAccountID)
+			if err != nil || slices.Contains(live, "shop") {
+				t.Fatalf("live apps = %v, %v", live, err)
+			}
+			before := fskFleetRow(t, fx, "home")
+			ownerKey := release.FleetOwnerKey(fx.sqid, "home")
+			owner, _, err := fx.rel.Get(context.Background(), ownerKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			spy.reset()
+			status, body := putJSON(t, fskURL(fx, fx.sqid, "home"), map[string]string{"pubkey": pubB}, token)
+			if status != http.StatusConflict || body["error"] != want {
+				t.Errorf("replacement = %d %v, want 409 %q", status, body, want)
+			}
+			if row := fskFleetRow(t, fx, "home"); row != before {
+				t.Errorf("refusal changed row: %+v", row)
+			}
+			after, _, err := fx.rel.Get(context.Background(), ownerKey)
+			if err != nil || string(after) != string(owner) {
+				t.Errorf("refusal changed owner record: %s, %v", after, err)
+			}
+			if _, puts := spy.counts(); puts != 0 {
+				t.Errorf("refusal made %d owner writes", puts)
+			}
+			if status, body := postJSON(t, base+"/restore", map[string]string{}, token); status != http.StatusOK {
+				t.Fatalf("restore = %d %v", status, body)
+			}
+			if row := fskFleetRow(t, fx, "home"); row != before {
+				t.Errorf("restored app has a different fleet key: %+v", row)
+			}
+			if kind == "instance" {
+				if rec, err := provision.GetRecord(context.Background(), fx.rel, fx.sqid, "shop", ltOne); err != nil || rec == nil {
+					t.Fatalf("restored record = %+v, %v", rec, err)
+				}
+				prefix := ltOne + "/files/0/"
+				m, found, err := hostfiles.Load(context.Background(), fx.rel, prefix)
+				if err != nil || !found {
+					t.Fatalf("restored escrow manifest: %v, %v", found, err)
+				}
+				if plain, err := hostfiles.ReadSealed(context.Background(), fx.rel, prefix, m, "instance.key.sealed", nil, seal); err != nil || string(plain) != "instance-secret" {
+					t.Errorf("restored escrow with A = %q, %v", plain, err)
+				}
+			} else {
+				m, err := appconfig.Get(context.Background(), fx.rel, fx.sqid, "shop")
+				if err != nil || m == nil {
+					t.Fatalf("restored bundle = %+v, %v", m, err)
+				}
+				priv, err := appconfig.ParsePrivateKey(privA, "test")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if plain, err := appconfig.Open(priv, appconfig.Binding{Account: fx.sqid, App: "shop"}, m.Vars["API_KEY"].Envelope); err != nil || string(plain) != "value" {
+					t.Errorf("restored sealed value with A = %q, %v", plain, err)
+				}
+			}
+		})
+	}
+}
+
+func TestFleetKeyReplacementNamesEveryPlacedAppSorted(t *testing.T) {
+	fx, token, _ := fskFixture(t, "code-fsk-sorted-instances")
+	pubA, _ := fskKey(t)
+	pubB, _ := fskKey(t)
+	fskRegister(t, fx, token, pubA)
+	for _, app := range []string{"zebra", "shop", "alpha"} {
+		if _, err := fx.st.CreateAppIn(OpsAccountID, app, "paul@keymail.dev", time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if status, body := postJSON(t, placeURL(fx, app), map[string]string{"target": "fleet/home"}, token); status != http.StatusOK {
+			t.Fatalf("place %s = %d %v", app, status, body)
+		}
+		if err := provision.CreateRecord(context.Background(), fx.rel, provision.Record{Schema: 1, Account: fx.sqid, App: app, Host: "one." + app + ".example.com", Channel: "stable", CreatedAt: time.Now().UTC()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if status, body := putJSON(t, fskURL(fx, fx.sqid, "home"), map[string]string{"pubkey": pubB}, token); status != http.StatusConflict || body["error"] != fskInstanceRefusal("alpha, shop, zebra") {
+		t.Fatalf("replacement = %d %v, want sorted app names", status, body)
+	}
+}
+
+func TestFleetKeyReplacementAllowedWithNoInstances(t *testing.T) {
+	fx, token, _ := fskFixture(t, "code-fsk-no-instance")
+	fskPlaceShop(t, fx, token, "home")
+	pubA, fpA := fskKey(t)
+	pubB, fpB := fskKey(t)
+	fskRegister(t, fx, token, pubA)
+	// Other apps' records do not block this fleet's key replacement.
+	if err := provision.CreateRecord(context.Background(), fx.rel, provision.Record{Schema: 1, Account: fx.sqid, App: "kass", Host: "one.kass.example.com", Channel: "stable", CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	fskRegister(t, fx, token, pubB)
+	if row := fskFleetRow(t, fx, "home"); row.SecretsKeyFP != fpB || row.SecretsPub != pubB {
+		t.Fatalf("row = %+v, want key B", row)
+	}
+	if fps := fskOwnerFPs(t, fx); strings.Join(fps, ",") != fpA+","+fpB {
+		t.Fatalf("owner fingerprints = %v, want A then B", fps)
+	}
+}
+
+func TestFleetKeyReplacementRefusedWhenARecordCannotBeRead(t *testing.T) {
+	fx, token, _ := fskFixture(t, "code-fsk-corrupt-instance")
+	fskPlaceShop(t, fx, token, "home")
+	pubA, fpA := fskKey(t)
+	pubB, _ := fskKey(t)
+	fskRegister(t, fx, token, pubA)
+	if _, err := fx.rel.Put(context.Background(), provision.RecordKey(fx.sqid, "shop", ltOne), []byte("not a record"), ""); err != nil {
+		t.Fatal(err)
+	}
+	status, body := putJSON(t, fskURL(fx, fx.sqid, "home"), map[string]string{"pubkey": pubB}, token)
+	if status != http.StatusConflict || body["error"] != fskInstanceRefusal("shop") {
+		t.Fatalf("replacement with malformed record = %d %v, want 409 naming shop", status, body)
+	}
+	if row := fskFleetRow(t, fx, "home"); row.SecretsKeyFP != fpA {
+		t.Fatalf("refusal changed key: %+v", row)
+	}
+}
+
+type fskRecordsFailStore struct {
+	release.Store
+	prefix string
+}
+
+func (s fskRecordsFailStore) List(ctx context.Context, prefix string) ([]string, error) {
+	if prefix == s.prefix {
+		return nil, os.ErrPermission
+	}
+	return s.Store.List(ctx, prefix)
+}
+
+func TestFleetKeyReplacementFailsClosedOnRecordStoreError(t *testing.T) {
+	for _, failure := range []string{"list", "get"} {
+		t.Run(failure, func(t *testing.T) {
+			fx, token, spy := fskFixture(t, "code-fsk-instance-error")
+			fskPlaceShop(t, fx, token, "home")
+			pubA, _ := fskKey(t)
+			pubB, _ := fskKey(t)
+			fskRegister(t, fx, token, pubA)
+			legacyRecord(t, fx.rel, ltOne, "stable")
+			before := fskFleetRow(t, fx, "home")
+			if failure == "list" {
+				fx.srv.cfg.Releases = fskRecordsFailStore{Store: spy, prefix: provision.RecordsPrefix(fx.sqid, "shop")}
+			} else {
+				st := &ltStore{Store: spy}
+				st.setHook(failNth("get", provision.RecordKey(fx.sqid, "shop", ltOne), 1, true))
+				fx.srv.cfg.Releases = st
+			}
+			spy.reset()
+			status, body := putJSON(t, fskURL(fx, fx.sqid, "home"), map[string]string{"pubkey": pubB}, token)
+			wantStatus := http.StatusBadGateway
+			want := fmt.Sprintf("the key was not recorded for home and nothing was changed. run carlos fleets secrets-key home %s again", pubB)
+			if failure == "get" {
+				wantStatus, want = http.StatusConflict, fskInstanceRefusal("shop")
+				st := fx.srv.cfg.Releases.(*ltStore)
+				st.mu.Lock()
+				for _, op := range st.ops {
+					if strings.HasPrefix(op, "get "+provision.RecordsPrefix(fx.sqid, "shop")) {
+						t.Errorf("instance check fetched a body: %s", op)
+					}
+				}
+				st.mu.Unlock()
+			}
+			if status != wantStatus || body["error"] != want {
+				t.Errorf("record %s error = %d %v, want %d %q", failure, status, body, wantStatus, want)
+			}
+			if row := fskFleetRow(t, fx, "home"); row != before {
+				t.Errorf("store error changed row: %+v", row)
+			}
+			if _, puts := spy.counts(); puts != 0 {
+				t.Errorf("store error made %d owner record writes", puts)
+			}
+		})
+	}
+}
+
+func TestFleetKeyFirstRegistrationWithAnInstanceIsAllowed(t *testing.T) {
+	fx, token, _ := fskFixture(t, "code-fsk-first-instance")
+	fskPlaceShop(t, fx, token, "home")
+	legacyRecord(t, fx.rel, ltOne, "stable")
+	pub, _ := fskKey(t)
+	fskRegister(t, fx, token, pub)
+	// Re-registering the same key remains a no-op, even with instances.
+	if status, body := putJSON(t, fskURL(fx, fx.sqid, "home"), map[string]string{"pubkey": pub}, token); status != http.StatusOK || body["changed"] != false {
+		t.Fatalf("same key with an instance = %d %v", status, body)
+	}
+}
+
 func TestFleetSecretsKeyFailedReplacementKeepsTheOldFingerprintListed(t *testing.T) {
 	fx, token, _ := fskFixture(t, "code-fsk-failed-replace")
 	bob := fskAway(t, fx)
@@ -551,5 +867,45 @@ func TestFleetBYOPageNamesTheSecretsKey(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Errorf("byo page missing %q", want)
 		}
+	}
+}
+
+type fskOneKeyStore struct {
+	release.Store
+	prefix string
+	pages  int
+}
+
+func (s *fskOneKeyStore) List(ctx context.Context, prefix string) ([]string, error) {
+	if prefix == s.prefix {
+		return nil, fmt.Errorf("unbounded instance list")
+	}
+	return s.Store.List(ctx, prefix)
+}
+
+func (s *fskOneKeyStore) ListPage(ctx context.Context, prefix, after string, limit int) ([]string, error) {
+	if prefix == s.prefix {
+		s.pages++
+		if after != "" || limit != 1 {
+			return nil, fmt.Errorf("instance list after=%q limit=%d", after, limit)
+		}
+		return []string{prefix + "unreadable.json"}, nil
+	}
+	return s.Store.List(ctx, prefix)
+}
+
+func TestFleetKeyReplacementListsOnlyOneInstanceKey(t *testing.T) {
+	fx, token, spy := fskFixture(t, "code-fsk-one-key")
+	fskPlaceShop(t, fx, token, "home")
+	pubA, _ := fskKey(t)
+	pubB, _ := fskKey(t)
+	fskRegister(t, fx, token, pubA)
+	st := &fskOneKeyStore{Store: spy, prefix: provision.RecordsPrefix(fx.sqid, "shop")}
+	fx.srv.cfg.Releases = st
+	if status, body := putJSON(t, fskURL(fx, fx.sqid, "home"), map[string]string{"pubkey": pubB}, token); status != http.StatusConflict || body["error"] != fskInstanceRefusal("shop") {
+		t.Errorf("replacement = %d %v, want 409", status, body)
+	}
+	if st.pages != 1 {
+		t.Errorf("bounded instance lists = %d, want 1", st.pages)
 	}
 }

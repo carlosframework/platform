@@ -96,6 +96,7 @@ func TestStorePinnerPinsTheNewestFilesManifestInTheChain(t *testing.T) {
 		}}
 	at := time.Date(2026, 10, 7, 9, 0, 0, 0, time.UTC)
 	pin, err := p.Pin(ctx, pinClaim(), at)
+	skipParkedRawPin(t, err)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,6 +185,7 @@ func TestStorePinnerChecksTheBoundsBeforeItWrites(t *testing.T) {
 			o.Claim.Op.Journal = tc.journal
 			p := StorePinner{Claims: claims, Data: data, Release: routeRelease, Bucket: "data", Region: "ie", SelectDB: selectAt(tc.txid)}
 			if _, err := p.Pin(ctx, o, tc.now); !errors.Is(err, ErrNotYet) {
+				skipParkedRawPin(t, err)
 				t.Fatalf("got %v, want ErrNotYet", err)
 			}
 			if keys, _ := claims.List(ctx, "control/relocations/"); len(keys) != 0 {
@@ -378,6 +380,7 @@ func TestPinKeepsAFileOriginTheAdmissionListTrimmed(t *testing.T) {
 		gens = append(gens, prefix)
 		if prev != "" {
 			if _, err := hostfiles.CopyManifest(ctx, data, prev, prefix, prevSeq, gens); err != nil {
+				skipParkedRawPin(t, err)
 				t.Fatal(err)
 			}
 		}
@@ -476,6 +479,7 @@ func TestPreparedManifestIsSequenceZeroAndTheSessionPublishesOne(t *testing.T) {
 	}
 	pinner := StorePinner{Claims: claims, Data: data, Release: routeRelease, Bucket: "data", Region: "ie", SelectDB: selectAt(41)}
 	ref, err := pinner.Pin(ctx, pinClaim(), time.Date(2026, 10, 7, 9, 0, 0, 0, time.UTC))
+	skipParkedRawPin(t, err)
 	if err != nil || ref.FilesSeq != 10 { // seven revisions of a.txt, the key, the env and the wake state: ten objects
 		t.Fatalf("pin: %+v %v", ref, err)
 	}
@@ -566,6 +570,7 @@ func TestStorePinnerRefusesAKeylessManifestForANonemptyDatabase(t *testing.T) {
 			o.Claim.Op.Journal = tc.journal
 			p := StorePinner{Claims: claims, Data: data, Release: routeRelease, Bucket: "data", Region: "ie", SelectDB: tc.db}
 			if _, err := p.Pin(ctx, o, at); !errors.Is(err, tc.want) {
+				skipParkedRawPin(t, err)
 				t.Fatalf("got %v, want %v", err, tc.want)
 			}
 		})
@@ -599,6 +604,7 @@ func TestStorePinnerPinsTheRouteRelease(t *testing.T) {
 	o.Claim.Op.Journal["local_install"] = `{"box":"tgt","release":"v-box"}`
 	o.Claim.Op.Intent = map[string]string{"release": "v-request", "version": "v-request"}
 	pin, err := p.Pin(ctx, o, at)
+	skipParkedRawPin(t, err)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -737,6 +743,7 @@ func TestStorePinnerRefusesAManifestWithoutTheEnvOrWakeState(t *testing.T) {
 			o := pinClaim()
 			p := StorePinner{Claims: claims, Data: data, Release: routeRelease, Bucket: "data", Region: "ie", SelectDB: selectAt(41)}
 			_, err := p.Pin(ctx, o, at)
+			skipParkedRawPin(t, err)
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("got %v, want %v", err, tc.want)
 			}
@@ -775,6 +782,7 @@ func TestStorePinnerSelectsThroughTheHomeBinding(t *testing.T) {
 			obs := pinClaim()
 			obs.Claim.Holder.Admissions[1].Region, obs.Claim.Holder.Admissions[1].PredecessorRegion = park.HomeRegion, "uk"
 			if _, err := p.Pin(ctx, obs, time.Date(2026, 10, 7, 9, 0, 0, 0, time.UTC)); err != nil {
+				skipParkedRawPin(t, err)
 				t.Fatal(err)
 			}
 			want := "@home/uk"

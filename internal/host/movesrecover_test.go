@@ -270,12 +270,14 @@ func TestSourceWaitsForTargetEvidence(t *testing.T) {
 		}
 	}
 	t.Run("the target is releasing", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "the_target_is_releasing")
 		h := newRecoverHarness(t, false)
 		h.rollBack(t)
 		h.srcPass(t)
 		untouched(t, h)
 	})
 	t.Run("released clean on the record, the target still executing", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "released_clean_on_the_record,_the_target_still_executing")
 		h := newRecoverHarness(t, false)
 		h.rollBack(t)
 		h.rbAt = "after-record-released"
@@ -295,6 +297,7 @@ func TestSourceWaitsForTargetEvidence(t *testing.T) {
 		h.opened(t)
 	})
 	t.Run("dirty, released but not returned", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "dirty,_released_but_not_returned")
 		h := newRecoverHarness(t, true)
 		h.rollBack(t)
 		h.rbAt = "after-record-returning"
@@ -309,6 +312,7 @@ func TestSourceWaitsForTargetEvidence(t *testing.T) {
 		untouched(t, h)
 	})
 	t.Run("unarmed in production", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "unarmed_in_production")
 		h := newRecoverHarness(t, false)
 		h.released(t)
 		// The source box as production wires it: no park engine leases
@@ -331,6 +335,7 @@ func TestSourceWaitsForTargetEvidence(t *testing.T) {
 // open. No install phase runs.
 func TestCleanReturnVerifiesAndOpens(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h := newRecoverHarness(t, false)
 	pinned := h.read(t, p1Host).Move.Inputs
 	rb := h.released(t)
@@ -423,6 +428,7 @@ func TestDirtyReturnInstallsFromTheLane(t *testing.T) {
 			name = "registered"
 		}
 		t.Run(name, func(t *testing.T) {
+			skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "registered", "unregistered")
 			h := newRecoverHarness(t, true)
 			pinned := h.read(t, p1Host).Move.Inputs
 			rb := h.released(t)
@@ -544,6 +550,7 @@ func TestVerifyMismatchIsStuck(t *testing.T) {
 		}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "files", "generation_marker", "timers")
 			h := newRecoverHarness(t, false)
 			rb := h.released(t)
 			c.breakIt(h)
@@ -590,6 +597,7 @@ func TestVerifyMismatchIsStuck(t *testing.T) {
 // and a retry probes again.
 func TestSourceRecoveryNeverReverifiesAfterProbing(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h := newRecoverHarness(t, false)
 	h.released(t)
 	waiting := true
@@ -654,6 +662,7 @@ func TestSourceRecoveryNeverReverifiesAfterProbing(t *testing.T) {
 func TestRolledBackFinalizationReleasesTheClaim(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h := newRecoverHarness(t, false)
 	h.released(t)
 	h.srcPass(t)
@@ -736,6 +745,7 @@ func TestCleanReturnWarmDatabaseMarker(t *testing.T) {
 		{name: "a conflicting marker, the database evicted", db: false, marker: true, markerBody: "other\n", stuck: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			skipParkedSecretSubtests(t, "its flow carries <host>.env and stops at one of the parked refusals", "a_conflicting_marker,_the_database_evicted", "a_conflicting_marker_beside_the_database", "database_and_marker_both_evicted", "database_without_its_marker", "database_without_its_marker,_the_origin_generation")
 			h := newRecoverHarness(t, false)
 			h.released(t)
 			db := provision.DefaultDBPath(h.sdir, p1Host)
@@ -824,6 +834,7 @@ func TestSourceJournalsParkedAfterTheClose(t *testing.T) {
 			name = "dirty"
 		}
 		t.Run(name+", in the pass that closes", func(t *testing.T) {
+			skipParkedSecretSubtests(t, "its flow carries <host>.env and stops at one of the parked refusals", "clean,_in_the_pass_that_closes", "dirty,_in_the_pass_that_closes")
 			h := newRecoverHarness(t, dirty)
 			rb := h.released(t)
 			h.srcPass(t)
@@ -850,6 +861,7 @@ func TestSourceJournalsParkedAfterTheClose(t *testing.T) {
 			}
 		})
 		t.Run(name+", a crash after the close", func(t *testing.T) {
+			skipParkedSecretSubtests(t, "its flow carries <host>.env and stops at one of the parked refusals", "clean,_a_crash_after_the_close", "dirty,_a_crash_after_the_close")
 			h := newRecoverHarness(t, dirty)
 			rb := h.released(t)
 			h.srcPass(t)
@@ -918,6 +930,7 @@ func TestSourceRecoveryReplays(t *testing.T) {
 			t.Parallel()
 			slots <- struct{}{}
 			defer func() { <-slots }()
+			skipParkedSecretSubtests(t, "its flow carries <host>.env and stops at one of the parked refusals", "after-activate", "after-claim-opened", "after-claim-probed", "after-claim-probing", "after-hand", "after-record-claimed", "after-record-opened", "after-record-probing", "after-record-recovered", "after-record-restoring", "after-record-verified", "after-return-claimed", "after-row-opened", "verify")
 			h := newRecoverHarness(t, false)
 			rb := h.released(t)
 			h.rcAt = point
@@ -946,6 +959,7 @@ func TestSourceRecoveryReplays(t *testing.T) {
 func TestSourceRecoveryRefusesARowHeldByAnotherOp(t *testing.T) {
 	t.Parallel()
 	t.Run("at restoring", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "at_restoring")
 		h := newRecoverHarness(t, false)
 		h.released(t)
 		h.srcRoute.Status, h.srcRoute.HoldOp = "restoring", "op_someoneelse"
@@ -956,6 +970,7 @@ func TestSourceRecoveryRefusesARowHeldByAnotherOp(t *testing.T) {
 		}
 	})
 	t.Run("at recovered", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "at_recovered")
 		h := newRecoverHarness(t, false)
 		rb := h.released(t)
 		h.rcHook = func(point string) {

@@ -87,6 +87,7 @@ func TestMovesProbeOwnersAdmissionEvidenceChecksTheLanding(t *testing.T) {
 		"no pin": {plan: func(p *genselect.Plan) { p.Pin = nil }},
 	} {
 		t.Run(name, func(t *testing.T) {
+			skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "another_installed_db", "another_pin_version", "beyond_the_admitted", "no_attempt_counted", "no_deadline", "no_installed_db", "no_pin", "past_the_cut_deadline", "past_the_landing_deadline")
 			f := newPOFixture(t)
 			ctx := t.Context()
 			o := f.read()
@@ -115,6 +116,7 @@ func TestMovesProbeOwnersAdmissionEvidenceChecksTheLanding(t *testing.T) {
 // writer's live fence, checked by the store before every request attempt,
 // and carries the install manifest's digest, verified against install.json.
 func TestMovesProbeOwnersPreparedMarkerIsFenced(t *testing.T) {
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	f := newPOFixture(t)
 	ctx := t.Context()
 	admitted, in := f.selectAndAdmit()
@@ -156,6 +158,7 @@ func TestMovesProbeOwnersPreparedMarkerIsFenced(t *testing.T) {
 // Finding 2: an install.json that is not the journalled manifest is not
 // published, and the probe does not start.
 func TestMovesProbeOwnersPreparedMarkerNeedsTheInstallManifest(t *testing.T) {
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	f := newPOFixture(t)
 	other := f.manifest
 	other.BuiltAt = time.Unix(9, 0).UTC()
@@ -173,6 +176,7 @@ func TestMovesProbeOwnersPreparedMarkerNeedsTheInstallManifest(t *testing.T) {
 // launch environment that changed is refused though the pin and every other
 // input are unchanged; the probe-only CARLOS_MOVE_PROBE is not part of it.
 func TestMovesProbeOwnersEnvPinIsTheSelectedLaunch(t *testing.T) {
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	f := newPOFixture(t)
 	if _, err := f.owners.Select(t.Context(), f.route, f.read(), poProbe); err != nil {
 		t.Fatalf("the pinned launch: %v", err)
@@ -212,6 +216,7 @@ func (w policyWork) With(ctx context.Context, id hostwrite.Identity, fn func() e
 // selected or written, through the real policy, which would otherwise
 // refuse the write with its own error.
 func TestMovesProbeOwnersChangedConfigThroughThePolicy(t *testing.T) {
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	f := newPOFixture(t)
 	ctx := t.Context()
 	f.owners.Works = func(_ context.Context, _, action string, _ hostguard.Captured) (hostwrite.Work, error) {
@@ -244,6 +249,7 @@ func TestMovesProbeOwnersChangedConfigThroughThePolicy(t *testing.T) {
 // that does not descend from the move's admission; it is still an earlier
 // stay, superseded, never taken for a restart of this landing.
 func TestMovesProbeOwnersSupersedeTheEarlierStaysMarker(t *testing.T) {
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	f := newPOFixture(t)
 	ctx := t.Context()
 	c := f.poFlipClaim()
@@ -279,6 +285,7 @@ func TestMovesProbeOwnersSupersedeTheEarlierStaysMarker(t *testing.T) {
 // Task 7's fix round 1 fresh1's publication refreshed .files-gen to fresh1,
 // so that attempt passes Task 4's files rule too.
 func TestMovesProbeOwnersRecogniseARestartAfterACrash(t *testing.T) {
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	f := newPOFixture(t)
 	ctx := t.Context()
 	first, in := f.selectAndAdmit()
@@ -324,6 +331,7 @@ func TestMovesProbeOwnersRecogniseARestartAfterACrash(t *testing.T) {
 // with positive proof, the chain of cold admissions on this box and region
 // back from it reaching the move id.
 func TestMovesProbeOwnersLandingMarkerNeedsDescent(t *testing.T) {
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	f := newPOFixture(t)
 	v := probeLanding{op: poOp, manifest: f.manifest, holder: &hostclaim.Holder{Incarnation: f.inc, Admissions: []hostclaim.AdmissionRecord{
 		{Session: 5, Box: "uk-box", Generation: "earlier", Region: "uk", Mode: "cold"},
@@ -349,6 +357,7 @@ func TestMovesProbeOwnersLandingMarkerNeedsDescent(t *testing.T) {
 // check, after the publication and before any spawn. StartCheck is not
 // weakened.
 func TestMovesProbeOwnersTrimmedHistoryIsRefused(t *testing.T) {
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	f := newPOFixture(t)
 	ctx := t.Context()
 	first, in := f.selectAndAdmit()

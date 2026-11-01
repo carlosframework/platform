@@ -31,7 +31,7 @@ const pfx2 = "instances/shop.test/abc/files/g2/"
 func publishG1(t *testing.T, s release.Store) {
 	t.Helper()
 	p := open(t, s)
-	stage(t, p, "instance.key", "k1")
+	stage(t, p, "tenant.key", "k1")
 	stage(t, p, "uploads/a/b.txt", "hello")
 	if err := p.StagePlatform(context.Background(), "env", []byte("A=1")); err != nil {
 		t.Fatal(err)
@@ -49,7 +49,7 @@ func TestEntriesCarryTheirOriginQualifiedObjectKey(t *testing.T) {
 	if m.V != 2 {
 		t.Fatalf("manifest version = %d, want 2", m.V)
 	}
-	e := m.Entries["instance.key"]
+	e := m.Entries["tenant.key"]
 	if want := pfx + objectKey(e.Seq, e.SHA256); e.Object != want {
 		t.Fatalf("object = %q, want %q", e.Object, want)
 	}
@@ -76,7 +76,7 @@ func TestACopiedManifestRestoresTheSameBytesWithoutCopyingObjects(t *testing.T) 
 	if _, _, err := Restore(ctx, s, pfx2, dir, []string{pfx, pfx2}); err != nil {
 		t.Fatal(err)
 	}
-	if read(t, dir, "instance.key") != "k1" || read(t, dir, "uploads/a/b.txt") != "hello" {
+	if read(t, dir, "tenant.key") != "k1" || read(t, dir, "uploads/a/b.txt") != "hello" {
 		t.Fatal("restored the wrong bytes")
 	}
 	got, err := ReadPlatform(ctx, s, pfx2, m, "env", []string{pfx, pfx2})
@@ -90,20 +90,20 @@ func TestACopiedManifestRestoresTheSameBytesWithoutCopyingObjects(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	stage(t, p, "instance.key", "k1")
+	stage(t, p, "tenant.key", "k1")
 	stage(t, p, "uploads/a/b.txt", "changed")
 	if seq := commit(t, p); seq != src.Seq+1 {
 		t.Fatalf("seq = %d, want %d", seq, src.Seq+1)
 	}
 	m2, _, _ := Load(ctx, s, pfx2)
-	if !strings.HasPrefix(m2.Entries["instance.key"].Object, pfx) || !strings.HasPrefix(m2.Entries["uploads/a/b.txt"].Object, pfx2) {
+	if !strings.HasPrefix(m2.Entries["tenant.key"].Object, pfx) || !strings.HasPrefix(m2.Entries["uploads/a/b.txt"].Object, pfx2) {
 		t.Fatalf("entries = %+v", m2.Entries)
 	}
 	dir2 := t.TempDir()
 	if _, _, err := Restore(ctx, s, pfx2, dir2, []string{pfx, pfx2}); err != nil {
 		t.Fatal(err)
 	}
-	if read(t, dir2, "instance.key") != "k1" || read(t, dir2, "uploads/a/b.txt") != "changed" {
+	if read(t, dir2, "tenant.key") != "k1" || read(t, dir2, "uploads/a/b.txt") != "changed" {
 		t.Fatal("restored the wrong bytes after the second generation published")
 	}
 	// The source generation is untouched.
@@ -124,13 +124,13 @@ func TestRestoreRefusesAnEntryOutsideTheAllowedOriginsAndTouchesNothing(t *testi
 		"another generation only":   {"instances/shop.test/abc/files/g0/", pfx2},
 	} {
 		dir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(dir, "instance.key"), []byte("before"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "tenant.key"), []byte("before"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if _, _, err := Restore(ctx, s, pfx2, dir, origins); err == nil || !strings.Contains(err.Error(), "origin") {
 			t.Fatalf("%s: Restore err = %v, want an origin refusal", name, err)
 		}
-		if read(t, dir, "instance.key") != "before" {
+		if read(t, dir, "tenant.key") != "before" {
 			t.Fatalf("%s: Restore wrote before refusing", name)
 		}
 		if _, err := os.Stat(filepath.Join(dir, "uploads")); !os.IsNotExist(err) {
@@ -272,7 +272,7 @@ func TestCopyManifestRefusesAMissingOrInvalidSourceAndWritesNothing(t *testing.T
 
 func TestPublishCommitsTheDirectoryAsOneRevision(t *testing.T) {
 	ctx, s, src := context.Background(), release.NewDirStore(t.TempDir()), t.TempDir()
-	writeFile(t, src, "instance.key", "k1")
+	writeFile(t, src, "tenant.key", "k1")
 	writeFile(t, src, "uploads/a.txt", "a")
 	writeFile(t, src, "skip/me", "x")
 	skip := func(rel string, isDir bool) bool { return rel == "skip" }
@@ -288,7 +288,7 @@ func TestPublishCommitsTheDirectoryAsOneRevision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m.Seq != seq || read(t, dir, "instance.key") != "k1" || read(t, dir, "uploads/a.txt") != "a" {
+	if m.Seq != seq || read(t, dir, "tenant.key") != "k1" || read(t, dir, "uploads/a.txt") != "a" {
 		t.Fatalf("m = %+v", m)
 	}
 	if _, ok := m.Entries["skip/me"]; ok {

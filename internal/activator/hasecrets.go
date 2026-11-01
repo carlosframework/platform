@@ -2,8 +2,6 @@ package activator
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,10 +19,11 @@ import (
 
 // Region HA P1a, the instance's secrets (spec §8.2, r2.3, r3.8). An HA
 // host's CARLOS_ADMIN_TOKEN and CARLOS_INSTANCE_KEY travel in its env file,
-// which publishes as the files manifest's env item, so any box that wakes
-// the host next restores the same pair. Two rules keep them one pair:
+// which publishes as the files manifest's sealed env item (durability 3a),
+// so any box that wakes the host next restores the same pair. Two rules
+// keep them one pair:
 //
-//   - one mint decision (haMintGuard) inside every producer of either
+//   - one mint decision (mintGuardFor) inside every producer of either
 //     secret, asked in its missing-secret branch at the moment it would
 //     mint (final review F2): once the host's files manifest exists,
 //     nothing is minted, whatever an earlier read of the env saw. A
@@ -33,8 +32,8 @@ import (
 //     pair minted there would fork the instance's secrets. The launch is
 //     deferred instead (ErrInstanceKeyDeferred).
 //   - before every launch of an HA host, retries included, the launch's
-//     env is read once (captureLaunchEnv), those bytes are the env item of
-//     the manifest last committed (haSecretsReady), or are published and
+//     env is read once (captureLaunchEnv), those bytes are the sealed env
+//     item of the manifest last committed (haSecretsReady), or are published and
 //     the commit acknowledged first, and the launch is handed the env
 //     parsed from those same bytes, never a later read (launchEnvLayer).
 //     A launch whose publish fails, or whose env changed under its
@@ -70,32 +69,60 @@ func (b *ExecBackend) haHostNow(ctx context.Context, rt registry.Route) (bool, e
 }
 
 // mintGuard is a producer's last word before it mints a missing secret,
-// asked in its missing-secret branch: nil lets the mint go ahead; an error
-// refuses it, and nothing is written. A nil mintGuard always mints (a host
-// that is not HA).
-type mintGuard func() error
+// asked in its missing-secret branch with the variable it would mint
+// ("CARLOS_ADMIN_TOKEN" or InstanceKeyVar): nil lets the mint go ahead; an
+// error refuses it, and nothing is written. A nil mintGuard always mints
+// (a host that is neither HA nor escrowed).
+type mintGuard func(name string) error
 
-// haMintGuard is the one mint decision for an HA host's secrets (r2.3,
-// final review F2): nil for a host that is not HA. For an HA host, a
-// guard that refuses with ErrInstanceKeyDeferred while the host's files
-// manifest exists, and lets the mint go ahead only while it does not.
-// It never reads the env: the producer asks it only once its own read
-// found the secret missing. The manifest is read at most once per guard,
-// and only when a producer would mint (from the wake's publisher when
-// there is one, no request).
-func (b *ExecBackend) haMintGuard(ctx context.Context, rt registry.Route) (mintGuard, error) {
+// mintGuardFor is the one mint decision for rt's secrets. For an HA host
+// (r2.3, final review F2), a guard that refuses with
+// ErrInstanceKeyDeferred while the host's files manifest exists, and lets
+// the mint go ahead only while it does not, whatever the name. For an
+// eligible host (escrow.go): on a box that is ready, a guard that reads the
+// bucket's manifest when a producer would mint (never the ledger) and
+// refuses, wrapping ErrInstanceKeyDeferred, when the escrowed env holds
+// the name; on a box that is not ready, one that refuses every mint
+// (ErrEscrowNotReady). nil for any other host. No guard reads the env:
+// the producer asks it only once its own read found the secret missing.
+// The manifest is read at most once per guard, and only when a producer
+// would mint.
+func (b *ExecBackend) mintGuardFor(ctx context.Context, rt registry.Route) (mintGuard, error) {
+	return b.mintGuardWith(ctx, rt, false)
+}
+
+// mintGuardWith is mintGuardFor with the escrow's read chosen: fresh false
+// shares the read of the launch preparation in progress (escrowPrep);
+// fresh true, for a mint outside a launch (the backfill), reads the bucket
+// itself.
+func (b *ExecBackend) mintGuardWith(ctx context.Context, rt registry.Route, fresh bool) (mintGuard, error) {
 	ha, err := b.haHostNow(ctx, rt)
 	if err != nil {
 		return nil, fmt.Errorf("refusing to mint: %w", err)
 	}
-	if !ha {
-		return nil, nil
+	return b.mintGuardAs(ctx, rt, ha, fresh), nil
+}
+
+// mintGuardAs is mintGuardWith on an HA classification already made.
+func (b *ExecBackend) mintGuardAs(ctx context.Context, rt registry.Route, ha, fresh bool) mintGuard {
+	switch {
+	case ha:
+		return b.haMintGuard(ctx, rt)
+	case b.escrowEligible(rt):
+		return b.escrowMintGuard(ctx, rt, fresh)
 	}
+	return nil
+}
+
+// haMintGuard is an HA host's guard (mintGuardFor): it refuses while the
+// host's files manifest exists, read from the wake's publisher when there
+// is one (no request), and ignores the name.
+func (b *ExecBackend) haMintGuard(ctx context.Context, rt registry.Route) mintGuard {
 	var (
 		once    sync.Once
 		verdict error
 	)
-	return func() error {
+	return func(string) error {
 		once.Do(func() {
 			found, err := b.haManifestFound(ctx, rt)
 			switch {
@@ -106,17 +133,28 @@ func (b *ExecBackend) haMintGuard(ctx context.Context, rt registry.Route) (mintG
 			}
 		})
 		return verdict
-	}, nil
+	}
 }
 
 // ensureAdminTokenFor is the launch paths' admin token producer for rt on
-// p's layout, with the host's mint decision inside it (haMintGuard).
+// p's layout, with the host's mint decision inside it (mintGuardFor). For
+// an eligible host it begins the launch's preparation (escrowPrep: the one
+// bucket read the restore and both producers share) and first restores,
+// from the bucket, whichever escrowed file is missing
+// (restoreEscrowIfMissing): every launch path comes here before it reads
+// the env.
 func (b *ExecBackend) ensureAdminTokenFor(ctx context.Context, rt registry.Route, p instancePaths) error {
-	guard, err := b.haMintGuard(ctx, rt)
+	ha, err := b.haHostNow(ctx, rt)
 	if err != nil {
-		return err
+		return fmt.Errorf("refusing to mint: %w", err)
 	}
-	return ensureAdminToken(p.dataDir, rt.Host+".env", p.layout == LayoutNested, guard)
+	if !ha && b.escrowEligible(rt) {
+		b.beginPrep(rt.Host)
+		if err := b.restoreEscrowIfMissing(ctx, rt, p); err != nil {
+			return err
+		}
+	}
+	return ensureAdminToken(p.dataDir, rt.Host+".env", p.layout == LayoutNested, b.mintGuardAs(ctx, rt, ha, false))
 }
 
 // capturedEnv is a launch's env files, read once: the own file's bytes,
@@ -128,16 +166,14 @@ type capturedEnv struct {
 }
 
 // captureLaunchEnv reads rt's own env file and its rendered configuration
-// once, the way instanceEnvParts reads them (beneath on the nested
-// layout), and parses the launch's env from those bytes. An own file that
-// is absent is an error: the launch's producers have just written it.
+// once, beneath the row's data directory on either layout (no link
+// followed, no FIFO waited on, at most haEnvReadLimit), and parses the
+// launch's env from those bytes. An own file that is absent is an error:
+// the launch's producers have just written it.
 func (b *ExecBackend) captureLaunchEnv(rt registry.Route) (capturedEnv, error) {
 	p := b.pathsFor(rt)
 	read := func(path string) ([]byte, error) {
-		if p.layout == LayoutNested {
-			return instancefs.ReadBeneathLimit(filepath.Dir(path), filepath.Base(path), haEnvReadLimit)
-		}
-		return os.ReadFile(path)
+		return instancefs.ReadBeneathLimit(filepath.Dir(path), filepath.Base(path), haEnvReadLimit)
 	}
 	own, err := read(p.envFile)
 	if err != nil {
@@ -156,14 +192,18 @@ func (b *ExecBackend) captureLaunchEnv(rt registry.Route) (capturedEnv, error) {
 // (instanceEnvLayer's answer). For an HA host the env is captured once,
 // those bytes are published and acknowledged (haSecretsReady), and the
 // env parsed from them is the one returned: a replacement of the file
-// after the read is never what the launch is handed. Any other host's is
-// instanceEnvLayer, unchanged.
+// after the read is never what the launch is handed. An eligible host's
+// takes the same capture into its escrow (escrowedLaunchEnv). Any other
+// host's is instanceEnvLayer, unchanged.
 func (b *ExecBackend) launchEnvLayer(ctx context.Context, rt registry.Route) (map[string]string, instancekey.Layer, error) {
 	ha, err := b.haHostNow(ctx, rt)
 	if err != nil {
 		return nil, instancekey.LayerNone, fmt.Errorf("secrets for %s: %w", rt.Host, err)
 	}
 	if !ha {
+		if b.escrowEligible(rt) {
+			return b.escrowedLaunchEnv(ctx, rt)
+		}
 		return b.instanceEnvLayer(rt)
 	}
 	c, err := b.captureLaunchEnv(rt)
@@ -206,14 +246,16 @@ func (b *ExecBackend) haManifestFound(ctx context.Context, rt registry.Route) (b
 }
 
 // haSecretsReady is the step between an HA host's ensure calls and its
-// launch: nil once env, the bytes the launch captured, has the SHA-256 of
-// the env item of the manifest last committed. Otherwise it publishes the
-// platform items (the env, the trio and the wake state) through the wake's
-// or the entry's publisher, or a publisher of its own when there is
-// neither (one read), waits for the commit, and checks again: an env file
+// launch: nil once env, the bytes the launch captured, is the plaintext of
+// the sealed env item of the manifest last committed (its keyed digest).
+// Otherwise it publishes the platform items (the sealed trio and the wake
+// state) through the wake's or the entry's publisher, or a publisher of
+// its own when there is neither (one read), waits for the commit, and
+// checks again: an env file
 // that changed after the capture is committed as other bytes, and fails
-// the launch. Every error fails the launch. The caller has classified rt
-// HA (launchEnvLayer).
+// the launch. A box with no escrow key (EscrowKey) publishes nothing and
+// fails the launch. Every error fails the launch. The caller has
+// classified rt HA (launchEnvLayer).
 func (b *ExecBackend) haSecretsReady(ctx context.Context, rt registry.Route, env []byte) error {
 	f := b.haPublisherNow(rt.Host)
 	own := false
@@ -221,26 +263,29 @@ func (b *ExecBackend) haSecretsReady(ctx context.Context, rt registry.Route, env
 		if b.FilesStore == nil {
 			return errors.New("publish the host's secrets: no files store configured")
 		}
+		if _, err := b.sealerFor(rt); err != nil {
+			return fmt.Errorf("publish the host's secrets: %w", err)
+		}
 		pub, err := hostfiles.Open(ctx, b.FilesStore, b.filesPrefix(rt.Host))
 		if err != nil {
 			return fmt.Errorf("publish the host's secrets: %w", err)
 		}
-		f, own = b.newHostFiles(rt, pub), true
+		if f, err = b.newHostFiles(rt, pub); err != nil {
+			return fmt.Errorf("publish the host's secrets: %w", err)
+		}
+		own = true
+	}
+	// Validate all local secrets even when the env already matches: a
+	// divergent trio or a persistent conflict marker must still refuse.
+	if err := f.PublishPlatformNow(ctx); err != nil {
+		return fmt.Errorf("publish the host's secrets: %w", err)
 	}
 	ok, err := f.envAcknowledged(env)
 	if err != nil {
 		return err
 	}
 	if !ok {
-		if err := f.PublishPlatformNow(ctx); err != nil {
-			return fmt.Errorf("publish the host's secrets: %w", err)
-		}
-		if ok, err = f.envAcknowledged(env); err != nil {
-			return err
-		}
-		if !ok {
-			return errors.New("publish the host's secrets: the env file changed while it was published")
-		}
+		return errors.New("publish the host's secrets: the env file changed while it was published")
 	}
 	if own {
 		// The wake's entry continues from the manifest this read or
@@ -251,7 +296,8 @@ func (b *ExecBackend) haSecretsReady(ctx context.Context, rt registry.Route, env
 }
 
 // envAcknowledged reports whether env, the bytes a launch captured, are
-// the env item of the manifest f last committed. It reads no file.
+// the sealed env item of the manifest f last committed (its keyed digest
+// of the plaintext). It reads no file and no object.
 func (f *hostFiles) envAcknowledged(env []byte) (bool, error) {
 	base := f.pub.Baseline()
 	if !base.Found {
@@ -261,9 +307,7 @@ func (f *hostFiles) envAcknowledged(env []byte) (bool, error) {
 	if err := json.Unmarshal(base.Body, &m); err != nil {
 		return false, fmt.Errorf("the committed files manifest: %w", err)
 	}
-	item, ok := m.Platform[hostfiles.EnvItem]
-	sum := sha256.Sum256(env)
-	return ok && !item.Deleted && item.SHA256 == hex.EncodeToString(sum[:]), nil
+	return hostfiles.SealedAcknowledged(m, hostfiles.SealedEnvItem, env, f.seal), nil
 }
 
 // entryFilesUser is the Backend capability New hands the service's entry
@@ -295,19 +339,20 @@ func (a *Service) entryFilesFor(host string) *hostFiles {
 	return nil
 }
 
-// haScheduledTokener is the Backend capability ServeScheduled asks after a
-// tick's wake (ExecBackend's; SplitBackend dispatches it).
-type haScheduledTokener interface {
-	haScheduledToken(ctx context.Context, rt registry.Route) (token string, ha bool, err error)
+// escrowedScheduledTokener is the Backend capability ServeScheduled asks
+// after a tick's wake (ExecBackend's; SplitBackend dispatches it).
+type escrowedScheduledTokener interface {
+	escrowedScheduledToken(ctx context.Context, rt registry.Route) (token string, escrowed bool, err error)
 }
 
-// haScheduledToken is an HA host's CARLOS_ADMIN_TOKEN as its env file holds
-// it now, after the wake that restored it. ha is false, and nothing is
-// read, for a host that is not HA.
-func (b *ExecBackend) haScheduledToken(ctx context.Context, rt registry.Route) (string, bool, error) {
-	ha, err := b.haHostNow(ctx, rt)
-	if err != nil || !ha {
-		return "", ha, err
+// escrowedScheduledToken is the CARLOS_ADMIN_TOKEN of a host whose secrets
+// are escrowed (HA, or eligible for escrow) as its env file holds it now,
+// after the wake that restored or minted it. escrowed is false, and
+// nothing is read, for any other host.
+func (b *ExecBackend) escrowedScheduledToken(ctx context.Context, rt registry.Route) (string, bool, error) {
+	escrowed, err := b.SecretsEscrowed(ctx, rt)
+	if err != nil || !escrowed {
+		return "", escrowed, err
 	}
 	p := b.pathsFor(rt)
 	raw, err := instancefs.ReadBeneathLimit(filepath.Dir(p.envFile), filepath.Base(p.envFile), haEnvReadLimit)
@@ -321,25 +366,26 @@ func (b *ExecBackend) haScheduledToken(ctx context.Context, rt registry.Route) (
 	return tok, true, nil
 }
 
-func (b *SplitBackend) haScheduledToken(ctx context.Context, rt registry.Route) (string, bool, error) {
-	if t, ok := b.pick(rt).(haScheduledTokener); ok {
-		return t.haScheduledToken(ctx, rt)
+func (b *SplitBackend) escrowedScheduledToken(ctx context.Context, rt registry.Route) (string, bool, error) {
+	if t, ok := b.pick(rt).(escrowedScheduledTokener); ok {
+		return t.escrowedScheduledToken(ctx, rt)
 	}
 	return "", false, nil
 }
 
-// fillScheduledToken sets a scheduled tick's bearer token for an HA host
-// from the env file its wake restored: the runner's own read ran before
-// the wake and never mints for an HA host (internal/host scheduleToken),
-// so it may have found none, or a stale one. Any other host's tick is left
-// as the runner built it.
+// fillScheduledToken sets a scheduled tick's bearer token for a host whose
+// secrets are escrowed (HA, or eligible for escrow) from the env file its
+// wake restored or minted: the runner's own read ran before the wake and
+// never mints for such a host (internal/host scheduleToken), so it may
+// have found none, or a stale one. Any other host's tick is left as the
+// runner built it.
 func (a *Service) fillScheduledToken(r *http.Request, rt registry.Route) error {
-	t, ok := a.backend.(haScheduledTokener)
+	t, ok := a.backend.(escrowedScheduledTokener)
 	if !ok {
 		return nil
 	}
-	tok, ha, err := t.haScheduledToken(r.Context(), rt)
-	if err != nil || !ha {
+	tok, escrowed, err := t.escrowedScheduledToken(r.Context(), rt)
+	if err != nil || !escrowed {
 		return err
 	}
 	r.Header.Set("Authorization", "Bearer "+tok)

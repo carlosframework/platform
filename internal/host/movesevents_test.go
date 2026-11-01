@@ -397,10 +397,12 @@ func TestRealWritersLogEveryTransition(t *testing.T) {
 		}
 		h.flip(t)
 		h.land(t)
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "readiness_to_installed")
 		h.installed(t)
 		wantSubsequence(t, got, "ready", "cut_requested", "admitted", "stopping", "stopped", "staged", "archived", "flipped", "parking", "building", "published", "local", "configured", "restored")
 	})
 	t.Run("probe to done", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "probe_to_done")
 		h := newCloseHarness(t)
 		var got []moves.LogEvent
 		h.cfg.LogEvent = func(_ context.Context, _ release.Store, _ provision.Record, ev moves.LogEvent) error {

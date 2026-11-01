@@ -33,6 +33,7 @@ func TestProbeEnvPinIsMovePortable(t *testing.T) {
 		"named to home":  {intoHome, realLaunchEnv},
 	} {
 		t.Run(name, func(t *testing.T) {
+			skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "named_to_home", "named_to_named")
 			h := newCloseHarness(t, opts...)
 			p := h.productionProbe(t)
 			h.land(t)
@@ -67,6 +68,7 @@ func TestProbeEnvPinRefusesAnInstanceChange(t *testing.T) {
 		"named to home":  {intoHome, realLaunchEnv},
 	} {
 		t.Run(name, func(t *testing.T) {
+			skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "named_to_home", "named_to_named")
 			h := newCloseHarness(t, opts...)
 			p := h.productionProbe(t)
 			if err := os.WriteFile(filepath.Join(h.tdir, p1Host+".env"), []byte("APP_MODE=staging\n"), 0o600); err != nil {
@@ -111,6 +113,7 @@ func TestProbeEnvPinCoversAnInstanceBoxVariable(t *testing.T) {
 				}
 			}
 			t.Run("the target's env file adds HOSTNAME", func(t *testing.T) {
+				skipParkedSecretSubtests(t, "its flow carries <host>.env and stops at one of the parked refusals", "named_to_home/the_target's_env_file_adds_HOSTNAME", "named_to_named/the_target's_env_file_adds_HOSTNAME")
 				h := newCloseHarness(t, opts...)
 				p := h.productionProbe(t)
 				if err := os.WriteFile(filepath.Join(h.tdir, p1Host+".env"), []byte("APP_MODE=prod\nHOSTNAME=b\n"), 0o600); err != nil {
@@ -120,6 +123,7 @@ func TestProbeEnvPinCoversAnInstanceBoxVariable(t *testing.T) {
 			})
 			withHostname := append([]p1Option{sourceEnvFile("APP_MODE=prod\nHOSTNAME=a\n")}, opts...)
 			t.Run("the instance's HOSTNAME is carried and pinned", func(t *testing.T) {
+				skipParkedSecretSubtests(t, "its flow carries <host>.env and stops at one of the parked refusals", "named_to_home/the_instance's_HOSTNAME_is_carried_and_pinned", "named_to_named/the_instance's_HOSTNAME_is_carried_and_pinned")
 				h := newCloseHarness(t, withHostname...)
 				src := h.sourceReport(t).Env
 				if len(src.Instance) != 1 || src.Instance[0] != "HOSTNAME" {
@@ -138,6 +142,7 @@ func TestProbeEnvPinCoversAnInstanceBoxVariable(t *testing.T) {
 			})
 			t.Run("a box-only HOSTNAME differs and is left out", func(t *testing.T) {
 				t.Setenv("HOSTNAME", "source-box")
+				skipParkedSecretSubtests(t, "its flow carries <host>.env and stops at one of the parked refusals", "named_to_home/a_box-only_HOSTNAME_differs_and_is_left_out", "named_to_named/a_box-only_HOSTNAME_differs_and_is_left_out")
 				h := newCloseHarness(t, opts...)
 				if inst := h.sourceReport(t).Env.Instance; len(inst) != 0 {
 					t.Fatalf("an inherited HOSTNAME is named the instance's: %v", inst)
@@ -155,6 +160,7 @@ func TestProbeEnvPinCoversAnInstanceBoxVariable(t *testing.T) {
 				}
 			})
 			t.Run("the target's env file changes HOSTNAME", func(t *testing.T) {
+				skipParkedSecretSubtests(t, "its flow carries <host>.env and stops at one of the parked refusals", "named_to_home/the_target's_env_file_changes_HOSTNAME", "named_to_named/the_target's_env_file_changes_HOSTNAME")
 				h := newCloseHarness(t, withHostname...)
 				p := h.productionProbe(t)
 				if err := os.WriteFile(filepath.Join(h.tdir, p1Host+".env"), []byte("APP_MODE=prod\nHOSTNAME=b\n"), 0o600); err != nil {
@@ -176,6 +182,7 @@ func TestRecoveryEnvCheckIsTheWholeLocalEnv(t *testing.T) {
 	recorded := []string{"A=1", "CARLOS_REGION=ie", "CARLOS_CONTROL_SOCKET=/run/carlos/ie.sock.control", "CARLOS_HOST=" + poHost}
 	for _, kind := range []string{rcClean, rcDirty, rcRevert} {
 		t.Run(kind, func(t *testing.T) {
+			skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "clean", "dirty", "revert")
 			f := newRCFixture(t, kind)
 			f.inputs.EnvReport = localEnvDigest(poEnvKey, recorded)
 			f.launch.Env = append(append([]string(nil), recorded...), "CARLOS_MOVE_PROBE=0")

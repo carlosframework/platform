@@ -111,6 +111,10 @@ var sealGuardAllowed = map[string][]string{
 	sgArchiveSeal: {sgSealBound},
 	"(*" + sgHost + ".movesWorker).buildArchive":   {sgArchiveSeal},
 	"(*" + sgHost + ".movesWorker).offlineArchive": {sgArchiveSeal},
+	// An instance's escrowed secrets, sealed on the box to the box's own
+	// CARLOS_SECRETS_KEY: the deployment key on a platform box, the fleet's
+	// on a fleet box (durability §5.4, plan 3a choice 2).
+	"(*" + sgModule + "/internal/hostfiles.ItemSealer).seal": {sgSealBound},
 }
 
 // sgFinding is one use the allowlist does not admit.

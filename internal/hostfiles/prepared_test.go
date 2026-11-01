@@ -328,7 +328,7 @@ func TestNewFromCopyContinuesTheSequenceCreateOnly(t *testing.T) {
 	ctx, s := context.Background(), release.NewDirStore(t.TempDir())
 	src := open(t, s)
 	stage(t, src, "a.txt", "A")
-	if err := src.StagePlatform(ctx, EnvItem, []byte("E")); err != nil {
+	if err := src.StagePlatform(ctx, WakeItem, []byte("E")); err != nil {
 		t.Fatal(err)
 	}
 	if err := src.StagePlatform(ctx, "instance-key-adoption.json", []byte("{}")); err != nil {
@@ -347,7 +347,7 @@ func TestNewFromCopyContinuesTheSequenceCreateOnly(t *testing.T) {
 		if err != nil {
 			return 0, err
 		}
-		if err := p.StagePlatform(ctx, EnvItem, []byte("E2")); err != nil {
+		if err := p.StagePlatform(ctx, WakeItem, []byte("E2")); err != nil {
 			return 0, err
 		}
 		if err := p.StagePlatformDelete("instance-key-adoption.json"); err != nil {
@@ -360,7 +360,7 @@ func TestNewFromCopyContinuesTheSequenceCreateOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	if seq != 5 {
-		t.Fatalf("seq %d, want 5 (3 copied, the env, the delete)", seq)
+		t.Fatalf("seq %d, want 5 (3 copied, the wake item, the delete)", seq)
 	}
 	m, found, err := Load(ctx, s, to)
 	if err != nil || !found {
@@ -369,8 +369,8 @@ func TestNewFromCopyContinuesTheSequenceCreateOnly(t *testing.T) {
 	if m.Entries["a.txt"].Object != base.Entries["a.txt"].Object {
 		t.Fatalf("the copy renamed an object: %+v", m.Entries["a.txt"])
 	}
-	if e := m.Platform[EnvItem]; e.SHA256 != sum([]byte("E2")) || !strings.HasPrefix(e.Object, to+"objects/") {
-		t.Fatalf("env: %+v", e)
+	if e := m.Platform[WakeItem]; e.SHA256 != sum([]byte("E2")) || !strings.HasPrefix(e.Object, to+"objects/") {
+		t.Fatalf("wake: %+v", e)
 	}
 	if _, ok := m.Platform["instance-key-adoption.json"]; ok {
 		t.Fatal("the adoption item was carried")

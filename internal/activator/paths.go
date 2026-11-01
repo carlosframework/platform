@@ -32,6 +32,12 @@ func (b *ExecBackend) Layout(rt registry.Route) (Layout, string) {
 
 func (b *ExecBackend) pathsFor(rt registry.Route) instancePaths {
 	l, reason := Classify(rt, b.layoutInputs())
+	return b.pathsAt(rt, l, reason)
+}
+
+// pathsAt is pathsFor on a classification already made (the escrow sweep
+// classifies every row against the one list it was handed).
+func (b *ExecBackend) pathsAt(rt registry.Route, l Layout, reason string) instancePaths {
 	p := instancePaths{layout: l, reason: reason, dataDir: b.DataDir, runDir: provision.SocketDir}
 	if l == LayoutNested {
 		p.dataDir = provision.InstanceDir(b.DataDir, rt.Host)

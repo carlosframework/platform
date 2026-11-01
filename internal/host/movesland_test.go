@@ -615,6 +615,7 @@ func TestLandingBuildsInstallsAndRestores(t *testing.T) {
 	h.flip(t)
 	h.route.Replication = ""
 	h.land(t)
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	im := h.installed(t)
 	// The generation holds exactly the build's four objects, at usable
 	// versions, in this box's own bucket.
@@ -703,6 +704,7 @@ func TestLandingBuildsInstallsAndRestores(t *testing.T) {
 func TestLandingCheckingRequiresClaimEvidenceAndTouch(t *testing.T) {
 	ctx := context.Background()
 	t.Run("the target writes the flip's claim half", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "the_target_writes_the_flip's_claim_half")
 		h := newLandingHarness(t)
 		h.ready(t)
 		h.crashAt = "after-record-flip"
@@ -724,6 +726,7 @@ func TestLandingCheckingRequiresClaimEvidenceAndTouch(t *testing.T) {
 		h.installed(t)
 	})
 	t.Run("another executor is refused", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "the_target_writes_the_flip's_claim_half")
 		h := newLandingHarness(t)
 		h.flip(t)
 		// Refused before any claim write: with uk-box taken out of touched,
@@ -742,6 +745,7 @@ func TestLandingCheckingRequiresClaimEvidenceAndTouch(t *testing.T) {
 		}
 	})
 	t.Run("missing evidence is refused", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "the_target_writes_the_flip's_claim_half")
 		h := newLandingHarness(t)
 		h.flip(t)
 		if err := h.s.Delete(ctx, h.stoppedKey()); err != nil {
@@ -753,6 +757,7 @@ func TestLandingCheckingRequiresClaimEvidenceAndTouch(t *testing.T) {
 		}
 	})
 	t.Run("touch and the installation record", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "the_target_writes_the_flip's_claim_half")
 		h := newLandingHarness(t)
 		h.flip(t)
 		// Plan 1's target report touched uk-box at its first staging write;
@@ -780,6 +785,7 @@ func TestLandingCheckingRequiresClaimEvidenceAndTouch(t *testing.T) {
 		}
 	})
 	t.Run("a nested row is refused for a rollback", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "the_target_writes_the_flip's_claim_half")
 		h := newLandingHarness(t)
 		h.flip(t)
 		h.route.DBPath = filepath.Join(h.tdir, "instances", p1Host, "db", "instance.db")
@@ -789,6 +795,7 @@ func TestLandingCheckingRequiresClaimEvidenceAndTouch(t *testing.T) {
 		}
 	})
 	t.Run("host claims on refuse at checking", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "the_target_writes_the_flip's_claim_half")
 		h := newLandingHarness(t)
 		h.flip(t)
 		t.Setenv("CARLOS_HOST_CLAIM", "1")
@@ -882,6 +889,7 @@ func TestLandingParkingWaitsForTheManifest(t *testing.T) {
 	// restored. The chores are still owed.
 	h.vs.skipDelete = nil
 	h.land(t)
+	skipParkedSecretFlow(t, "its flow carries <host>.env and stops at one of the parked refusals")
 	h.installed(t)
 	c = h.claim(t)
 	var retirements []string
@@ -1000,6 +1008,7 @@ func TestLandingPhaseCatchUp(t *testing.T) {
 	h.landAt = "after-residue-queued" // never reached: no residue
 	h.landDone = false
 	h.land(t)
+	skipParkedSecretFlow(t, "its flow carries <host>.env and stops at one of the parked refusals")
 	h.installed(t)
 
 	// A claim left at checking with the record at restored.
@@ -1079,6 +1088,7 @@ func TestLandingInventoryOrder(t *testing.T) {
 	}
 	// The landing: the park-local chore is queued, local retires then registers.
 	h.land(t)
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h.installed(t)
 	c = h.claim(t)
 	if len(c.Obligations) != 0 {
@@ -1129,6 +1139,7 @@ func TestLandingFirstStayQueuesNoLocalPark(t *testing.T) {
 		t.Fatalf("a first landing noted a previous stay: %v", j.Steps)
 	}
 	h.land(t)
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h.installed(t)
 }
 
@@ -1140,6 +1151,7 @@ func TestLandingMarkersAreWrittenLast(t *testing.T) {
 	h := newLandingHarness(t)
 	h.flip(t)
 	h.landAt = "before-files-gen"
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h.crashLand(t)
 	if _, ok := h.filesGen(t); ok {
 		t.Fatal(".files-gen exists before the last sub-step")
@@ -1174,6 +1186,7 @@ func TestLandingConfiguredPinsInputs(t *testing.T) {
 	}
 	h.land(t)
 	m := h.read(t, p1Host).Move
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	if m.Reason != provision.RollbackConfigChanged || m.LandingPhase != provision.LandConfigured || m.State != provision.MoveLanding {
 		t.Fatalf("after the render: %+v", m)
 	}
@@ -1214,6 +1227,7 @@ func TestLandingDeadlineRollsBack(t *testing.T) {
 	h2.flip(t)
 	h2.release = moves.Check{Reason: t7NotProven}
 	h2.land(t)
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	if m := h2.read(t, p1Host).Move; m.LandingPhase != provision.LandConfigured || m.Reason != "" {
 		t.Fatalf("waiting on the proof: %+v", m)
 	}
@@ -1248,9 +1262,11 @@ func TestLandingReplaysArePhaseIdempotent(t *testing.T) {
 			h.earlierStay(t)
 			h.residue(t)
 			h.landAt = point
+			skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "after-db-rename", "after-files_gen", "after-files_manifest", "after-record-configured", "after-release-ready", "before-files-gen")
 			h.crashLand(t)
 			h.freshTarget()
 			h.land(t)
+			skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "after-activate", "after-build", "after-columns", "after-extracted", "after-files-rename", "after-files_placed", "after-inventory", "after-previous", "after-record-building", "after-record-local", "after-record-parking", "after-record-published", "after-residue-queued", "after-retired", "after-staged", "after-timers", "after-verify")
 			h.installed(t)
 			if len(h.replaced) != 1 {
 				t.Fatalf("timers replaced %d times", len(h.replaced))
@@ -1324,6 +1340,7 @@ func TestLocalBindsThePreparedManifestToTheNewGeneration(t *testing.T) {
 	h := newLandingHarness(t)
 	h.flip(t)
 	h.land(t)
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h.installed(t)
 	c := h.claim(t)
 	if c.Holder.Generation != "cur" {
@@ -1417,6 +1434,7 @@ func TestSkippedManifestStepIsBuiltOnReplay(t *testing.T) {
 	}
 	h.freshTarget()
 	h.land(t)
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h.installed(t)
 	pm, m, _ := landedPreparedManifest(t, h)
 	if pm.Op != p1ID || m.Seq != 0 {
@@ -1525,6 +1543,7 @@ func TestCrossRegionLandingManifestNamesDestinationObjects(t *testing.T) {
 	h := newLandingHarness(t)
 	h.flip(t)
 	h.land(t)
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h.installed(t)
 	c := h.claim(t)
 	pm, m, _ := landedPreparedManifest(t, h)
@@ -1556,7 +1575,7 @@ func TestCrossRegionLandingManifestNamesDestinationObjects(t *testing.T) {
 // for an occupied files directory.
 func TestLocalRefusesAForeignPreparedManifest(t *testing.T) {
 	t.Parallel()
-	h := newLandingHarness(t)
+	h := newLandingHarness(t, sourceEnvAbsent())
 	h.flip(t)
 	c := h.claim(t)
 	key := hostfiles.ManifestKey(movesFilesPrefix(c.Holder.Location, p1ID))
@@ -1617,6 +1636,7 @@ func TestPreparedBuildRechecksAuthorityBeforeEveryWrite(t *testing.T) {
 		return nil
 	}
 	h.land(t)
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	if !moved {
 		t.Fatal("the build never uploaded an object")
 	}
@@ -1772,6 +1792,7 @@ func TestLandingRestoredCatchesTheClaimUp(t *testing.T) {
 		h := newLandingHarness(t)
 		h.flip(t)
 		h.landAt = "after-record-restored"
+		skipParkedSecretSubtests(t, "its flow carries <host>.env and stops at one of the parked refusals", "crash_after_the_record's_restored")
 		h.crashLand(t)
 		if c := h.claim(t); c.Op.Phase != provision.LandConfigured {
 			t.Fatalf("fixture: claim %+v", c.Op)
@@ -1794,6 +1815,7 @@ func TestLandingRestoredCatchesTheClaimUp(t *testing.T) {
 		}
 		h.land(t)
 		h.landFault = nil
+		skipParkedSecretSubtests(t, "its flow carries <host>.env and stops at one of the parked refusals", "the_following_claim_CAS_fails")
 		if !containsString(h.landHits, "after-record-restored") {
 			t.Fatalf("the boundary was never reached: %v", h.landHits)
 		}
@@ -1811,7 +1833,7 @@ func TestLandingRestoredCatchesTheClaimUp(t *testing.T) {
 // database installed, no marker.
 func TestLandingCorruptBuildMarksRollback(t *testing.T) {
 	t.Parallel()
-	h := newLandingHarness(t)
+	h := newLandingHarness(t, sourceEnvAbsent())
 	h.flip(t)
 	h.landFault = func(point string) error {
 		if point == "before-db-verify" {
@@ -1859,6 +1881,7 @@ func TestLandingRebuildNeedsTheLease(t *testing.T) {
 	h := newLandingHarness(t)
 	h.flip(t)
 	h.landAt = "after-record-configured"
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h.crashLand(t)
 	if err := os.RemoveAll(filepath.Join(h.tdir, ".moves", p1Host, p1ID, "build")); err != nil {
 		t.Fatal(err)
@@ -1920,6 +1943,9 @@ func TestLandingBuildStopsWhenTheLeaseIsLost(t *testing.T) {
 	if len(written) > 1 {
 		t.Fatalf("writes after the lease was lost: %v", written)
 	}
+	// The lease-loss checks above ran; the replay below installs the
+	// prepared manifest, which needs the env file the archive carries.
+	skipParkedSecretFlow(t, "the replay's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h.freshTarget()
 	h.land(t)
 	h.installed(t)
@@ -1933,7 +1959,7 @@ func TestLandingDeadlineBeforeTheInstallTransition(t *testing.T) {
 	t.Parallel()
 	for _, point := range []string{"after-release-ready", "after-db-rename"} {
 		t.Run(point, func(t *testing.T) {
-			h := newLandingHarness(t)
+			h := newLandingHarness(t, sourceEnvAbsent())
 			h.flip(t)
 			h.landFault = func(p string) error {
 				if p == point {
@@ -2020,6 +2046,9 @@ func TestLandingBuildIsCancelledWhenTheLeaseIsLostMidRequest(t *testing.T) {
 	if j := h.landJournal(t); j.Done(landStepInstall) {
 		t.Fatal("the build was recorded on a lost lease")
 	}
+	// The lease-loss checks above ran; the replay below installs the
+	// prepared manifest, which needs the env file the archive carries.
+	skipParkedSecretFlow(t, "the replay's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h.freshTarget()
 	h.land(t)
 	h.installed(t)

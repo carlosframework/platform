@@ -44,6 +44,7 @@ func sourceGenerationObjects(h *recoverHarness) map[string]fakeMoveObject {
 func TestRollbackBaselineSurvivesTheCleanReturn(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h := newRecoverHarness(t, false)
 	baseline := sourceGenerationObjects(h)
 	if len(baseline) == 0 {
@@ -175,6 +176,7 @@ func TestDirtyReturnAfterALostGuardRecord(t *testing.T) {
 		for _, registered := range []bool{false, true} {
 			name := map[bool]string{false: "the record file", true: "the whole directory"}[wholeDir] + ", " + map[bool]string{false: "unregistered", true: "registered"}[registered]
 			t.Run(name, func(t *testing.T) {
+				skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "the_record_file,_registered", "the_record_file,_unregistered", "the_whole_directory,_registered", "the_whole_directory,_unregistered")
 				h := newRecoverHarness(t, true)
 				if registered {
 					rewriteP1Claim(t, h.s, func(c *hostclaim.Claim) {

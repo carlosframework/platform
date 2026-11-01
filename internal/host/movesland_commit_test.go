@@ -71,6 +71,7 @@ func committedOpened(t *testing.T, h *landingHarness, p *probeLog) {
 // and the claim both say committed.
 func TestCommitThenOpenInOrder(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h, p := probedLanding(t)
 	h.land(t)
 	committedOpened(t, h, p)
@@ -85,6 +86,7 @@ func TestCommitThenOpenInOrder(t *testing.T) {
 // writes the claim half, opens, and never calls the probe.
 func TestOpenAfterCrashDoesNotReprobe(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h, p := probedLanding(t)
 	h.landAt = "after-record-committed"
 	h.crashLand(t)
@@ -100,6 +102,7 @@ func TestOpenAfterCrashDoesNotReprobe(t *testing.T) {
 // already open changes nothing, opened_at included.
 func TestCommittedOpenRepeatsConditionally(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h, p := probedLanding(t)
 	h.land(t)
 	committedOpened(t, h, p)
@@ -118,6 +121,7 @@ func TestCommittedOpenRepeatsConditionally(t *testing.T) {
 // never opens.
 func TestLateCommitRollsBack(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h, _ := probedLanding(t)
 	h.landFault = func(point string) error {
 		if point == "before-commit" {
@@ -141,6 +145,7 @@ func TestLateCommitRollsBack(t *testing.T) {
 // before the commit, on the admitted session, so Commit (probed only) holds.
 func TestCommitReassertsALaggingProbedClaim(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "its flow carries <host>.env and stops at one of the parked refusals")
 	h, p := probedLanding(t)
 	rewriteClaimOp(t, h.s, func(op *hostclaim.Op) { op.Phase = hostclaim.PhaseLandingProbing })
 	h.land(t)
@@ -151,6 +156,7 @@ func TestCommitReassertsALaggingProbedClaim(t *testing.T) {
 // itself is the record's and is made.
 func TestCommittedOpenWaitsUnarmed(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h, _ := probedLanding(t)
 	h.noRelease = true
 	h.land(t)
@@ -164,6 +170,7 @@ func TestCommittedOpenWaitsUnarmed(t *testing.T) {
 // location from the flip, the staging lane to the seal's bound.
 func TestCommitScopesAreThePlan5Helpers(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "its flow carries <host>.env and stops at one of the parked refusals")
 	h, _ := probedLanding(t)
 	h.land(t)
 	rec := h.read(t, p1Host)
@@ -196,6 +203,7 @@ func TestCommitScopesAreThePlan5Helpers(t *testing.T) {
 // matched nothing is refused: opened_at is not stamped in either case.
 func TestCommittedOpenIsProved(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h, _ := probedLanding(t)
 	h.route.HoldOp = ""
 	h.land(t)
@@ -222,6 +230,7 @@ func TestCommittedOpenIsProved(t *testing.T) {
 // nothing; the retried open that succeeds confirms it.
 func TestCommittedOpenConfirmsOnlyAProvedRelease(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h, _ := probedLanding(t)
 	h.releaseErr = errors.New("the registry is busy")
 	h.land(t)

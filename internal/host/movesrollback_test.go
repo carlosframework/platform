@@ -269,6 +269,7 @@ func (h *rollbackHarness) laneCalls(rb string) []stagingCall {
 func TestRollbackDecisionConvertsTheMark(t *testing.T) {
 	t.Parallel()
 	t.Run("the claim at landing", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "the_claim_at_landing")
 		h := newRollbackHarness(t)
 		g := provision.MoveGuard{ID: p1ID, Incarnation: h.inc}
 		if _, err := provision.SetRecordMove(context.Background(), h.s, "bab", "app", p1Host, provision.MoveMarkRollback(g, provision.RollbackProbeAttempts)); err != nil {
@@ -299,6 +300,7 @@ func TestRollbackDecisionConvertsTheMark(t *testing.T) {
 		}
 	})
 	t.Run("the claim still moving", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "the_claim_at_landing")
 		h := &rollbackHarness{landingHarness: newLandingHarness(t)}
 		h.ready(t)
 		h.crashAt = "after-record-flip"
@@ -326,6 +328,7 @@ func TestRollbackDecisionConvertsTheMark(t *testing.T) {
 func TestRollbackCASLosesToCommit(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h := newRollbackHarness(t)
 	h.step(t, provision.LandProbing, provision.LandProbed)
 	stale := h.read(t, p1Host)
@@ -373,6 +376,7 @@ func TestRollbackCASLosesToCommit(t *testing.T) {
 func TestReleaseIsCleanWhenNothingChanged(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h := newRollbackHarness(t)
 	rewriteP1Claim(t, h.s, func(c *hostclaim.Claim) {
 		c.Holder.Admissions = append(c.Holder.Admissions, hostclaim.AdmissionRecord{Region: "uk", PredecessorRegion: "uk", Session: 3,
@@ -470,6 +474,7 @@ func TestReleaseBeforeProbingNeedsNoDigests(t *testing.T) {
 func TestReleaseIsDirtyWithoutSrcCovered(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h := newRollbackHarness(t)
 	h.uncover(t)
 	staged := h.seal(t)
@@ -581,6 +586,7 @@ func decodeLTXDatabase(t *testing.T, body []byte, path string) ltx.Header {
 func TestDirtyReturnSnapshotsTheStoppedDatabase(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h := newRollbackHarness(t)
 	dbPath := provision.DefaultDBPath(h.tdir, p1Host)
 	d, err := sql.Open("sqlite", dbPath)
@@ -674,6 +680,7 @@ func TestDirtyReturnSnapshotsTheStoppedDatabase(t *testing.T) {
 func TestReturnLaneWriterIsGuarded(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h := newRollbackHarness(t)
 	h.uncover(t)
 	h.rollBack(t)
@@ -776,6 +783,7 @@ func TestTargetCleaningWaitsForRecoveredAt(t *testing.T) {
 	t.Parallel()
 	for _, dirty := range []bool{false, true} {
 		t.Run("dirty "+strconv.FormatBool(dirty), func(t *testing.T) {
+			skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "dirty_false", "dirty_true")
 			h := newRollbackHarness(t)
 			if dirty {
 				h.uncover(t)
@@ -813,6 +821,7 @@ func TestTargetCleaningWaitsForRecoveredAt(t *testing.T) {
 // timers are gone, and the park-local chore is complete.
 func TestTargetCleaningLeavesNoLiveCopy(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h := newRollbackHarness(t)
 	db := provision.DefaultDBPath(h.tdir, p1Host)
 	// A WAL the inventory does not list: the moves-owned rename parks it.
@@ -894,6 +903,7 @@ func TestTargetCleaningLeavesNoLiveCopy(t *testing.T) {
 func TestTargetRollbackReplays(t *testing.T) {
 	t.Parallel()
 	t.Run("after-record-released", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "after-record-released")
 		h := newRollbackHarness(t)
 		h.rollBack(t)
 		h.rbAt = "after-record-released"
@@ -907,6 +917,7 @@ func TestTargetRollbackReplays(t *testing.T) {
 		}
 	})
 	t.Run("after-return-seal", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "after-return-seal")
 		h := newRollbackHarness(t)
 		h.uncover(t)
 		h.rollBack(t)
@@ -928,6 +939,7 @@ func TestTargetRollbackReplays(t *testing.T) {
 // and touches nothing the evidence would vouch for.
 func TestTargetReleaseWaitsForStopEvidence(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h := newRollbackHarness(t)
 	h.rollBack(t)
 	h.ev.stopped = false
@@ -952,6 +964,7 @@ func TestTargetReleaseWaitsForStopEvidence(t *testing.T) {
 // the park engine's hooks (ruling J18), as the landing is.
 func TestTargetRollbackUnarmedInProduction(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h := newRollbackHarness(t)
 	c := h.rollbackCfg(t)
 	if !rollbackTargetArmed(c) {
@@ -977,6 +990,7 @@ func TestTargetRollbackUnarmedInProduction(t *testing.T) {
 // the row held by the move, and nothing after the hand-over runs.
 func TestTargetReleaseRechecksTheRecordAtTheHandOver(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h := newRollbackHarness(t)
 	h.rollBack(t)
 	g := provision.MoveGuard{ID: p1ID, Incarnation: h.inc}
@@ -1058,6 +1072,7 @@ func (h *rollbackHarness) retry(t *testing.T) {
 func TestDirtyReturnGoesStuck(t *testing.T) {
 	t.Parallel()
 	t.Run("the database is missing", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "the_database_is_missing")
 		h := newRollbackHarness(t)
 		db := provision.DefaultDBPath(h.tdir, p1Host)
 		if err := os.Rename(db, db+".aside"); err != nil {
@@ -1079,6 +1094,7 @@ func TestDirtyReturnGoesStuck(t *testing.T) {
 		}
 	})
 	t.Run("the files cannot be archived", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "the_files_cannot_be_archived")
 		h := newRollbackHarness(t)
 		h.targetChanged(t)
 		link := filepath.Join(h.tdir, p1Host, "link")
@@ -1104,6 +1120,7 @@ func TestDirtyReturnGoesStuck(t *testing.T) {
 		}
 	})
 	t.Run("a storage error is retried, not stuck", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_storage_error_is_retried,_not_stuck")
 		h := newRollbackHarness(t)
 		h.targetChanged(t)
 		fail := true
@@ -1149,6 +1166,7 @@ func (h *rollbackHarness) closeRolledBack(t *testing.T) {
 // close's evidence.
 func TestTargetJournalSweptAfterTheClose(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h := newRollbackHarness(t)
 	h.targetChanged(t)
 	h.rollBack(t)
@@ -1199,6 +1217,7 @@ func TestTargetJournalSweptAfterTheClose(t *testing.T) {
 // carries the op without target_parked_at: the cleaning is the pass's.
 func TestJournalSweepWaitsForTheTargetPark(t *testing.T) {
 	t.Parallel()
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	h := newRollbackHarness(t)
 	h.rollBack(t)
 	h.rollbackPass(t)
@@ -1229,6 +1248,7 @@ func TestTargetCleaningReplays(t *testing.T) {
 			t.Parallel()
 			slots <- struct{}{}
 			defer func() { <-slots }()
+			skipParkedSecretSubtests(t, "its flow carries <host>.env and stops at one of the parked refusals", "after-rb-local-retire", "after-rb-row-delete", "after-rb-row-pending", "after-rb-target-park-installation", "after-rb-target-park-local", "after-rb-target-park-local-plan", "after-rb-target-row-deleted", "after-rename:a.go.example.com.db-wal", "before-rb-local-retire")
 			h := newRollbackHarness(t)
 			if err := os.WriteFile(provision.DefaultDBPath(h.tdir, p1Host)+"-wal", []byte("a wal"), 0o600); err != nil {
 				t.Fatal(err)

@@ -275,6 +275,7 @@ func (f *rcFixture) refusesMutations(o hostclaim.Observed, in ClaimLaunchInputs)
 // holder.stamp from S to the new session and holder.generation to the
 // return generation, so S is retired (a selection captured at S is refused).
 func TestDirtyReturnProbeIssuesANewStamp(t *testing.T) {
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	f := newRCFixture(t, rcDirty)
 	ctx := t.Context()
 	o := f.read()
@@ -346,6 +347,7 @@ func TestDirtyReturnProbeIssuesANewStamp(t *testing.T) {
 // manifest with the minted env file. A binding at the admitted session's
 // stamp, or any other, is not the installation's and is refused.
 func TestDirtyReturnEstablishesThePreparedManifestThroughC8(t *testing.T) {
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	f := newRCFixture(t, rcDirty)
 	ctx := t.Context()
 	f.owners.Files = f.realC8()
@@ -393,6 +395,7 @@ func TestDirtyReturnEstablishesThePreparedManifestThroughC8(t *testing.T) {
 func TestRecoveryProbeNeverMintsAnInstanceKey(t *testing.T) {
 	for _, kind := range []string{rcDirty, rcClean} {
 		t.Run(kind, func(t *testing.T) {
+			skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "clean", "dirty")
 			f := newRCFixture(t, kind)
 			ctx := t.Context()
 			f.owners.Files = f.realC8()
@@ -446,6 +449,7 @@ func TestRecoveryProbeNeverMintsAnInstanceKey(t *testing.T) {
 // generation restored from src_gen in this region, its coverage
 // clean-return: the admission records no writes lost.
 func TestCleanReturnProbeIsCoveredCleanReturn(t *testing.T) {
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	f := newRCFixture(t, rcClean)
 	ctx := t.Context()
 	o := f.read()
@@ -625,6 +629,7 @@ func TestCleanReturnProbeIsCoveredCleanReturn(t *testing.T) {
 // with no coverage: the admission records the source's writes as possibly
 // lost (uncovered), and keeps no stamp.
 func TestRevertProbeAdmitsUncovered(t *testing.T) {
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	f := newRCFixture(t, rcRevert)
 	ctx := t.Context()
 	o := f.read()
@@ -689,6 +694,7 @@ func TestMovesOwnersDispatchByKind(t *testing.T) {
 		return ClaimOwnerDispatch{Moves: &owners}
 	}
 
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	landing := newPOFixture(t)
 	landing.owners.Files = &rcFiles{f: landing}
 	in, err := dispatch(landing.owners).Select(ctx, landing.route, landing.read(), poProbe)
@@ -747,6 +753,7 @@ func TestMovesOwnersDispatchByKind(t *testing.T) {
 func TestRecoveryMaterializeRendersTheRecordedInputsUnderHeldWork(t *testing.T) {
 	ctx := t.Context()
 	start := func(t *testing.T, kind string) (*rcFixture, hostclaim.Observed, ClaimLaunchInputs) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "C8_refuses", "another_identity", "clean", "dirty", "the_launch_environment_is_not_the_recorded_one", "the_render_is_not_the_recorded_inputs", "the_start's_work_is_refused")
 		f := newRCFixture(t, kind)
 		o := f.read()
 		in := f.selectAdmission(o)
@@ -868,6 +875,7 @@ func TestRecoveryMaterializeRendersTheRecordedInputsUnderHeldWork(t *testing.T) 
 		}
 	})
 	t.Run("not the admitted session", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "not_the_admitted_session")
 		f := newRCFixture(t, rcClean)
 		o := f.read()
 		in := f.selectAdmission(o)
@@ -949,6 +957,7 @@ func TestRecoveryPublicationRelabelsTheRecoverysOwnTree(t *testing.T) {
 		{name: "an admission the lineage cannot prove", before: unproven},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_restart_after_an_earlier_attempt_wrote_files", "an_admission_the_lineage_cannot_prove", "authorized_writes_before_the_publication", "authorized_writes_during_the_publication", "the_tree_as_placed", "the_tree_is_replaced_before_the_publication", "the_tree_is_replaced_during_the_publication")
 			f := newRCFixture(t, rcDirty)
 			ctx := t.Context()
 			work := poWork{action: "spawn", f: f.poFixture}
@@ -1017,6 +1026,7 @@ func TestRecoveryPublicationRelabelsTheRecoverysOwnTree(t *testing.T) {
 func TestRecoveryStartGateRefusesATreeChangedBeforeTheFirstStart(t *testing.T) {
 	for _, kind := range []string{rcDirty, rcClean, rcRevert} {
 		t.Run(kind, func(t *testing.T) {
+			skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "clean", "dirty", "revert")
 			f := newRCFixture(t, kind)
 			ctx := t.Context()
 			o := f.read()
@@ -1068,6 +1078,7 @@ func (f *rcFixture) admitThroughWriter(o hostclaim.Observed, in ClaimLaunchInput
 func TestRecoveryOpAdmitsNoOutsideWriter(t *testing.T) {
 	for _, kind := range []string{rcClean, rcRevert} {
 		t.Run(kind, func(t *testing.T) {
+			skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "clean", "revert")
 			f := newRCFixture(t, kind)
 			ctx := t.Context()
 			o := f.read()

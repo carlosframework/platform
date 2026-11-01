@@ -146,8 +146,9 @@ func EnsureAdminTokenBeneath(dir, name string) error {
 // I/O primitives the read and the append use; everything else, the parse,
 // the mode check, the shape check, the mint, is one piece of logic so the
 // callers cannot drift. guard, when not nil, is asked once this read has
-// found no token, before anything is minted (an HA host's haMintGuard);
-// its refusal is returned and nothing is written.
+// found no token, before anything is minted (mintGuardFor: an HA or an
+// escrowed host's), with the variable it would mint; its refusal is
+// returned and nothing is written.
 func ensureAdminToken(dir, name string, beneath bool, guard mintGuard) error {
 	path := filepath.Join(dir, name)
 	adminTokenMu.Lock()
@@ -212,10 +213,10 @@ func ensureAdminToken(dir, name string, beneath bool, guard mintGuard) error {
 		return nil
 	}
 	// The token is missing on this read, the one the mint decides from:
-	// an HA host's mint decision is asked here, never on an earlier read
+	// the host's mint decision is asked here, never on an earlier read
 	// (final review F2).
 	if guard != nil {
-		if err := guard(); err != nil {
+		if err := guard("CARLOS_ADMIN_TOKEN"); err != nil {
 			return err
 		}
 	}

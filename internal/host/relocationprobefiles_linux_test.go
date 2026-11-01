@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -212,7 +211,14 @@ func (f *probeFilesFixture) probe(env string) (ClaimLaunchInputs, error) {
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	if err := os.WriteFile(f.paths().EnvPath, []byte(env), 0o600); err != nil {
+	// env "" is a launch that leaves no <host>.env (durability 3a Task 5:
+	// the establishment refuses a present one), so the probe's other
+	// checks run past it.
+	if env == "" {
+		if err := os.Remove(f.paths().EnvPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			f.t.Fatal(err)
+		}
+	} else if err := os.WriteFile(f.paths().EnvPath, []byte(env), 0o600); err != nil {
 		f.t.Fatal(err)
 	}
 	return in, f.inputs.Materialize(ctx, admitted, in, passWork{})
@@ -246,65 +252,34 @@ func (f *probeFilesFixture) established() (hostfiles.Manifest, preparedManifest)
 
 const firstProbeEnv = installEnv + "CARLOS_INSTANCE_KEY=minted-by-the-launch-source\n"
 
-// Merge round 6, findings 2 and 3: relocation's first probe of a host with
-// a database establishes its files manifest through main's real C8
-// provider. The provider reads the env file the launch source minted into
-// the nested instance directory (never a stale flat <host>.env), and
-// reads P's prepared manifest by the binding relocation's install
-// journalled (no moves op journal exists), replacing it by compare-and-
-// swap: P's entries carried, the env file's bytes on disk, the sequence-0
-// version still readable at the exact version the install bound.
-func TestRelocationFirstProbeEstablishesThroughTheC8Provider(t *testing.T) {
-	f := newProbeFilesFixture(t, buildOptions{DB: true, Files: map[string]string{"public/index.html": "<h1>shop</h1>"}, Platform: map[string]string{hostfiles.EnvItem: installEnv, hostfiles.WakeItem: installWake()}})
-	stale := filepath.Join(f.r.DataDir, buildHost+".env")
-	if err := os.WriteFile(stale, []byte("STALE=flat\n"), 0o600); err != nil {
-		t.Fatal(err)
+// A retained raw baseline from an older pin must stop the build before P
+// exists. The pinner's own pre-write refusal is witnessed in hostrelocate.
+func assertRelocationRawBaselineWritesNoPreparedManifest(t *testing.T, opts buildOptions) {
+	t.Helper()
+	f := newBuildFixtureWith(t, opts)
+	puts := 0
+	f.files.afterPut = func(string) { puts++ }
+	f.versions.afterPut = func(string) { puts++ }
+	err := f.a.relocationBuild(f.cfg)(t.Context(), f.obs)
+	var raw *hostfiles.ErrRawSecretBaseline
+	if !errors.As(err, &raw) {
+		t.Errorf("raw pinned baseline was not refused: %v", err)
 	}
-	if _, err := os.Stat(moves.JournalFile(f.r.DataDir, buildHost, "p1")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("a moves op journal exists for P: %v", err)
+	if puts != 0 {
+		t.Errorf("raw pinned baseline made %d build PUTs", puts)
 	}
-	in, err := f.probe(firstProbeEnv)
-	if err != nil {
-		t.Fatalf("the first probe: %v", err)
-	}
-	if !in.Prepared || in.Empty {
-		t.Fatalf("prepared=%v empty=%v", in.Prepared, in.Empty)
-	}
-	m, pm := f.established()
-	if m.Platform[hostfiles.EnvItem].SHA256 != hostfilesSum([]byte(firstProbeEnv)) {
-		t.Fatalf("the manifest carries env %s, not the nested env file's bytes (stale flat %s)", m.Platform[hostfiles.EnvItem].SHA256, hostfilesSum([]byte("STALE=flat\n")))
-	}
-	if _, ok := m.Entries["public/index.html"]; !ok || m.Seq == 0 {
-		t.Fatalf("P's entries were not carried into the establishment: %+v", m)
-	}
-	exact, err := f.bucket.GetVersion(t.Context(), "data", pm.Key, pm.Version)
-	if err != nil || hostfilesSum(exact) != pm.SHA256 {
-		t.Fatalf("the prepared version the install bound: %v", err)
-	}
-	// A retry of the same establishment finds its own revision.
-	if err := f.inputs.FilesManifest.Establish(t.Context(), f.read(), in, passWork{}); err != nil {
-		t.Fatalf("a retry of the establishment: %v", err)
+	prefix := movesFilesPrefix(f.obs.Claim.Holder.Location, "p1")
+	if _, _, err := f.files.Get(t.Context(), hostfiles.ManifestKey(prefix)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("P manifest was written for a raw pin: %v", err)
 	}
 }
 
-// Merge round 6, finding 4: an empty database still consumes P's files.
-// The relocation's first probe of a host whose pin evidences an empty
-// database (in.Empty) establishes from P's prepared manifest, which
-// relocation always builds, by compare-and-swap over it: no create-only
-// commit collides with it, and P's files and platform items are carried.
-func TestRelocationEmptyDatabaseProbeConsumesPsFiles(t *testing.T) {
-	f := newProbeFilesFixture(t, buildOptions{DB: false, Files: map[string]string{"uploads/a.txt": "kept"}, Platform: map[string]string{hostfiles.EnvItem: installEnv, hostfiles.WakeItem: installWake()}})
-	in, err := f.probe(firstProbeEnv)
-	if err != nil {
-		t.Fatalf("the empty database's first probe: %v", err)
-	}
-	if !in.Empty || in.Prepared {
-		t.Fatalf("prepared=%v empty=%v", in.Prepared, in.Empty)
-	}
-	m, _ := f.established()
-	if _, ok := m.Entries["uploads/a.txt"]; !ok || m.Platform[hostfiles.WakeItem].SHA256 == "" || m.Platform[hostfiles.EnvItem].SHA256 != hostfilesSum([]byte(firstProbeEnv)) {
-		t.Fatalf("P's files were not consumed: %+v", m)
-	}
+func TestRelocationBuildRefusesRawEnvBeforeFirstProbe(t *testing.T) {
+	assertRelocationRawBaselineWritesNoPreparedManifest(t, buildOptions{DB: true, Files: map[string]string{"public/index.html": "<h1>shop</h1>"}, Platform: map[string]string{hostfiles.EnvItem: installEnv, hostfiles.WakeItem: installWake()}})
+}
+
+func TestRelocationEmptyDatabaseBuildRefusesRawBaseline(t *testing.T) {
+	assertRelocationRawBaselineWritesNoPreparedManifest(t, buildOptions{DB: false, Files: map[string]string{"uploads/a.txt": "kept"}, Platform: map[string]string{hostfiles.EnvItem: installEnv, hostfiles.WakeItem: installWake()}})
 }
 
 // Merge round 6, finding 3: the reader is chosen by the claim's op kind,
@@ -324,7 +299,7 @@ func TestRelocationPreparedBindingIsRelocationsOwn(t *testing.T) {
 		if err := os.Remove(installJournal(f)); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := f.probe(firstProbeEnv); err == nil {
+		if _, err := f.probe(""); err == nil {
 			t.Fatal("a probe with no install journal established")
 		}
 		if m, _, _ := hostfiles.Load(t.Context(), f.files, movesFilesPrefix(f.read().Claim.Holder.Location, "p1")); m.Seq != 0 {
@@ -341,7 +316,7 @@ func TestRelocationPreparedBindingIsRelocationsOwn(t *testing.T) {
 		if err := os.WriteFile(path, append(raw, ' '), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := f.probe(firstProbeEnv); !errors.Is(err, hostbox.ErrChanged) {
+		if _, err := f.probe(""); !errors.Is(err, hostbox.ErrChanged) {
 			t.Fatalf("a changed install journal: %v", err)
 		}
 	})
@@ -356,7 +331,7 @@ func TestRelocationPreparedBindingIsRelocationsOwn(t *testing.T) {
 			c.Op.Journal["prepared_authority"] = string(mustJSON(t, auth))
 			return nil
 		})
-		if _, err := f.probe(firstProbeEnv); !errors.Is(err, hostbox.ErrChanged) {
+		if _, err := f.probe(""); !errors.Is(err, hostbox.ErrChanged) {
 			t.Fatalf("a binding with another digest: %v", err)
 		}
 	})
@@ -374,44 +349,16 @@ func TestRelocationPreparedBindingIsRelocationsOwn(t *testing.T) {
 		if err := j.Commit(f.r.DataDir); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := f.probe(firstProbeEnv); err != nil {
-			t.Fatalf("the relocation's own binding: %v", err)
+		var rawBaseline *hostfiles.ErrRawSecretBaseline
+		if _, err := f.probe(""); !errors.As(err, &rawBaseline) {
+			t.Fatalf("the relocation's own binding did not reach the raw-baseline refusal: %v", err)
 		}
 	})
 }
 
-// Merge round 7: a replacement target keeps P and its prepared authority
-// at P's build stamp while it installs under a new install stamp (at
-// installed, or in probing before P's first admission). Its first probe
-// establishes P's files through the real provider: P's manifest bound at
-// the build stamp, its own receipt and install journal at the new one.
-// The replacement's install journal records P's build stamp in its
-// files_manifest step and its own stamp as the journal's install stamp.
-func TestRelocationReplacementProbeEstablishesPsFiles(t *testing.T) {
-	opts := buildOptions{DB: true, Files: map[string]string{"public/index.html": "<h1>shop</h1>"}, Platform: map[string]string{hostfiles.EnvItem: installEnv, hostfiles.WakeItem: installWake()}}
-	for _, phase := range []string{hostclaim.PhaseInstalled, hostclaim.PhaseRelocatingProbing} {
-		t.Run("replaced at "+phase, func(t *testing.T) {
-			f := newReplacedProbeFilesFixture(t, opts, phase)
-			c := f.read().Claim
-			auth, _ := preparedAuthority(c)
-			if f.receipt.InstallStamp != c.Holder.Stamp || f.receipt.InstallStamp == auth.InstallStamp {
-				t.Fatalf("the replacement's receipt %+v is not at its own install stamp %d", f.receipt, c.Holder.Stamp)
-			}
-			if _, err := f.probe(firstProbeEnv); err != nil {
-				t.Fatalf("the replacement's first probe: %v", err)
-			}
-			m, pm := f.established()
-			if pm.Stamp != auth.InstallStamp || m.Platform[hostfiles.EnvItem].SHA256 != hostfilesSum([]byte(firstProbeEnv)) || m.Entries["public/index.html"].SHA256 == "" {
-				t.Fatalf("binding %+v (build stamp %d), manifest %+v", pm, auth.InstallStamp, m)
-			}
-			path, _ := relocationInstallPath(f.r.DataDir, "rel-1")
-			raw, _ := os.ReadFile(path)
-			var j relocationInstallJournal
-			if err := json.Unmarshal(raw, &j); err != nil || j.InstallStamp != c.Holder.Stamp {
-				t.Fatalf("the replacement's journal is at %d, not its install stamp %d: %v", j.InstallStamp, c.Holder.Stamp, err)
-			}
-		})
-	}
+// A raw instance key also refuses before there is a P for any target.
+func TestRelocationBuildRefusesRawInstanceKeyBeforeFirstProbe(t *testing.T) {
+	assertRelocationRawBaselineWritesNoPreparedManifest(t, buildOptions{DB: true, Files: map[string]string{"instance.key": "legacy-key"}, Platform: map[string]string{hostfiles.WakeItem: installWake()}})
 }
 
 // Merge round 7: neither stamp stands in for the other. The replaced
@@ -526,7 +473,8 @@ func TestRelocationReplacementActivationRefuses(t *testing.T) {
 	}
 	t.Run("probing after P opened", func(t *testing.T) {
 		f := newReplacedProbeFilesFixture(t, opts, hostclaim.PhaseRelocatingProbing)
-		if _, err := f.probe(firstProbeEnv); err != nil {
+		var rawBaseline *hostfiles.ErrRawSecretBaseline
+		if _, err := f.probe(""); !errors.As(err, &rawBaseline) {
 			t.Fatal(err)
 		}
 		if !hostclaim.PreparedOpened(f.read().Claim) {

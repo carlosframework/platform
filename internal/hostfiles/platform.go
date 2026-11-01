@@ -23,6 +23,9 @@ func (p *Publisher) StagePlatformDelete(name string) error {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.stale != nil {
+		return p.stale
+	}
 	if _, ok := p.man.Platform[name]; !ok {
 		return nil
 	}

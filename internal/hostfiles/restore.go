@@ -37,7 +37,16 @@ type RestoreStats struct {
 	Written, Removed int
 	Skipped          []string // paths the manifest holds as present but unpublished
 	Superseded       []string // live paths not written: a live entry above or below them is newer
+	Shadowed         []string // live paths not fetched or written: another item of the manifest replaces them
 }
+
+// Shadowed names, from the manifest a restore has read and validated, a
+// live entry that another item of the same manifest replaces (a sealed
+// platform item over the raw secret an older box published). The restore
+// neither fetches nor writes it, so a missing or damaged object behind it
+// cannot fail the restore; the caller writes the replacement itself.
+// Tombstones and the overlap rule (superseded) are not affected.
+type Shadowed func(m Manifest, path string) bool
 
 // Restore writes into dir what the manifest under prefix names and removes
 // what it tombstones: every tombstoned entry is removed, every published one
@@ -63,13 +72,13 @@ type RestoreStats struct {
 // whole manifest before anything is touched (ErrOrigin when the key is
 // well formed but its origin is not admitted).
 func Restore(ctx context.Context, s release.Store, prefix, dir string, origins []string) (Manifest, RestoreStats, error) {
-	return restore(ctx, s, prefix, origins, func() (*os.Root, func(), error) {
+	return restore(ctx, s, prefix, origins, nil, func() (*os.Root, func(), error) {
 		root, err := os.OpenRoot(dir)
 		if err != nil {
 			return nil, nil, fmt.Errorf("hostfiles: restore into %s: %w", dir, err)
 		}
 		return root, func() { root.Close() }, nil
-	}, nil)
+	}, nil, nil)
 }
 
 // RestoreRoot is Restore into a directory the caller has already opened as
@@ -88,18 +97,38 @@ func RestoreRoot(ctx context.Context, s release.Store, prefix string, root *os.R
 // when there is none), so the caller can continue publishing from it
 // (OpenBaseline) without reading it again.
 func RestoreRootBaseline(ctx context.Context, s release.Store, prefix string, root *os.Root, origins []string) (Manifest, RestoreStats, Baseline, error) {
+	return RestoreRootBaselineShadowed(ctx, s, prefix, root, origins, nil)
+}
+
+// RestoreRootBaselineShadowed is RestoreRootBaseline that leaves out every
+// live entry shadowed names (nil: none), reported in RestoreStats.Shadowed.
+// The manifest and the Baseline it answers are the ones read, unchanged:
+// a publisher continuing from it still holds the shadowed entries.
+func RestoreRootBaselineShadowed(ctx context.Context, s release.Store, prefix string, root *os.Root, origins []string, shadowed Shadowed) (Manifest, RestoreStats, Baseline, error) {
+	return RestoreRootBaselineObserved(ctx, s, prefix, root, origins, shadowed, nil)
+}
+
+// RestoreRootBaselineObserved is RestoreRootBaselineShadowed that hands
+// the manifest to checked (nil: nobody) as soon as it is read and
+// validated, before anything is removed, fetched or written: a caller
+// that must see every manifest it reads (durability 3a's detector) sees
+// one whose restore then fails. No request is added.
+func RestoreRootBaselineObserved(ctx context.Context, s release.Store, prefix string, root *os.Root, origins []string, shadowed Shadowed, checked func(Manifest)) (Manifest, RestoreStats, Baseline, error) {
 	if root == nil {
 		return Manifest{}, RestoreStats{}, Baseline{}, errors.New("hostfiles: restore into a nil root")
 	}
 	var b Baseline
-	m, st, err := restore(ctx, s, prefix, origins, func() (*os.Root, func(), error) { return root, func() {}, nil }, &b)
+	m, st, err := restore(ctx, s, prefix, origins, shadowed, func() (*os.Root, func(), error) { return root, func() {}, nil }, &b, checked)
 	return m, st, b, err
 }
 
 // restore is Restore and RestoreRoot. open is called only once the
 // manifest is validated and names something to do, so a bad manifest
-// touches no directory and an empty one needs none.
-func restore(ctx context.Context, s release.Store, prefix string, origins []string, open func() (*os.Root, func(), error), base *Baseline) (Manifest, RestoreStats, error) {
+// touches no directory and an empty one needs none. shadowed (nil: none)
+// is asked of each live entry the overlap rule keeps, before anything of
+// it is fetched. checked (nil: nobody) is handed the manifest once it is
+// validated, before anything is touched.
+func restore(ctx context.Context, s release.Store, prefix string, origins []string, shadowed Shadowed, open func() (*os.Root, func(), error), base *Baseline, checked func(Manifest)) (Manifest, RestoreStats, error) {
 	var st RestoreStats
 	if err := checkPrefix(prefix); err != nil {
 		return Manifest{}, st, err
@@ -114,6 +143,9 @@ func restore(ctx context.Context, s release.Store, prefix string, origins []stri
 	}
 	if err := checkManifest(m, origins); err != nil {
 		return Manifest{}, st, err
+	}
+	if checked != nil {
+		checked(m)
 	}
 	if base != nil && found {
 		*base = Baseline{Found: true, Body: raw, ETag: etag}
@@ -174,6 +206,10 @@ func restore(ctx context.Context, s release.Store, prefix string, origins []stri
 	}
 	for _, p := range live {
 		if loser[p] {
+			continue
+		}
+		if shadowed != nil && shadowed(m, p) {
+			st.Shadowed = append(st.Shadowed, p)
 			continue
 		}
 		e := m.Entries[p]

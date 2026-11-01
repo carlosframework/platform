@@ -14,6 +14,12 @@ func Seed(ctx context.Context, p *Publisher, root *os.File, wake WakeState, skip
 	if err := ctx.Err(); err != nil {
 		return SyncStats{}, err
 	}
+	p.mu.Lock()
+	err := RefuseRawSecretBaseline(p.prefix, p.man)
+	p.mu.Unlock()
+	if err != nil {
+		return SyncStats{}, err
+	}
 	if err := StageWake(ctx, p, wake); err != nil {
 		return SyncStats{}, err
 	}

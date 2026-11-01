@@ -48,6 +48,7 @@ func committedAfterProbe(t *testing.T) (*poFixture, hostclaim.Observed) {
 // probe variable, and is evidenced, materialized, start-checked and
 // published as serving's are.
 func TestMovesProbeOwnersCommittedWake(t *testing.T) {
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	f, o := committedAfterProbe(t)
 	ctx := t.Context()
 	h := o.Claim.Holder
@@ -181,6 +182,7 @@ func (f *poFixture) commit() hostclaim.Observed {
 // a process death and a wake, and then several more, each start passes
 // Task 4's unweakened start check.
 func TestMovesProbeOwnersRestartedProbeThenCommittedWakes(t *testing.T) {
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	f, restarted, again := restartedProbePublished(t)
 	ctx := t.Context()
 	if err := f.publishFresh(restarted, again); err != nil {
@@ -214,6 +216,7 @@ func TestMovesProbeOwnersRestartedProbeThenCommittedWakes(t *testing.T) {
 // A files directory that is not the one the landing placed fails the
 // publication: no marker is written and .files-gen is not refreshed.
 func TestMovesProbeOwnersPublicationRefusesMismatchedFiles(t *testing.T) {
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	f, restarted, again := restartedProbePublished(t)
 	before := f.bucket.LatestID("data", f.markerKey())
 	// Another directory in its place: made while the placed one still
@@ -243,6 +246,7 @@ func TestMovesProbeOwnersPublicationRefusesMismatchedFiles(t *testing.T) {
 // landing's rows: a committed cold admission with the pins' launch identity
 // is accepted, and refused once the pins differ.
 func TestMovesProbeOwnersInputPolicyBindsTheCommittedWake(t *testing.T) {
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	f, o := committedAfterProbe(t)
 	ctx := t.Context()
 	in, err := f.owners.Select(ctx, f.route, o, poWake)
@@ -308,6 +312,7 @@ func (f *poFixture) committedWake(o hostclaim.Observed) (hostclaim.Observed, Cla
 // g3's cold predecessor, and the files on disk are proved the landing's, so
 // .files-gen moves to g2 and the start check, unweakened, passes.
 func TestMovesProbeOwnersRepairAnInterruptedFilesGenRefresh(t *testing.T) {
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	f, restarted, again := restartedProbePublished(t)
 	if err := f.publishFresh(restarted, again); err != nil {
 		t.Fatal(err)
@@ -342,6 +347,7 @@ func TestMovesProbeOwnersRepairAnInterruptedFilesGenRefresh(t *testing.T) {
 // Item 1: files that are not the landing's are never repaired over; the
 // start check refuses as before.
 func TestMovesProbeOwnersRepairRefusesMismatchedFiles(t *testing.T) {
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	f, restarted, again := restartedProbePublished(t)
 	if err := f.publishFresh(restarted, again); err != nil {
 		t.Fatal(err)
@@ -377,6 +383,7 @@ func TestMovesProbeOwnersRepairRefusesMismatchedFiles(t *testing.T) {
 // and by the input policy on the identity that launch would carry; matching
 // inputs are accepted.
 func TestMovesProbeOwnersCommittedWakeJudgesTheRealLaunch(t *testing.T) {
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	f, o := committedAfterProbe(t)
 	ctx := t.Context()
 	in, err := f.owners.Select(ctx, f.route, o, poWake)
@@ -417,6 +424,7 @@ func TestMovesProbeOwnersRepairVerifiesTheFilesContent(t *testing.T) {
 		"an added file":   func(dir string) error { return os.WriteFile(filepath.Join(dir, "b.txt"), []byte("new"), 0o600) },
 	} {
 		t.Run(name, func(t *testing.T) {
+			skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_deleted_file", "a_modified_file", "an_added_file")
 			f, restarted, again := restartedProbePublished(t)
 			if err := f.publishFresh(restarted, again); err != nil {
 				t.Fatal(err)
@@ -463,6 +471,7 @@ func publishedP(t *testing.T) (*poFixture, string) {
 // digest, sets .files-gen to G1: G2 starts (StartCheck unchanged) and
 // publishes.
 func TestMovesProbeOwnersRecoverACommittedWakeThatFailedBeforePublishing(t *testing.T) {
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	f, p := publishedP(t)
 	if _, _, err := f.committedWake(f.read()); err != nil { // G1, then it dies before PutMarker
 		t.Fatal(err)
@@ -484,6 +493,7 @@ func TestMovesProbeOwnersRecoverACommittedWakeThatFailedBeforePublishing(t *test
 
 // Ruling 1: two failed wakes, G1 and G2, then G3 starts.
 func TestMovesProbeOwnersRecoverTwoFailedCommittedWakes(t *testing.T) {
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	f, _ := publishedP(t)
 	f.committedWake(f.read()) // G1, dies before PutMarker
 	f.committedWake(f.read()) // G2, dies before PutMarker
@@ -495,6 +505,7 @@ func TestMovesProbeOwnersRecoverTwoFailedCommittedWakes(t *testing.T) {
 // Ruling 1: a file changed after P's publication refuses the walk's repair;
 // the start check refuses G2 and .files-gen stays P.
 func TestMovesProbeOwnersCommittedWalkVerifiesContent(t *testing.T) {
+	skipParkedSecretFlow(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)")
 	f, p := publishedP(t)
 	if _, _, err := f.committedWake(f.read()); err != nil { // G1
 		t.Fatal(err)

@@ -8,7 +8,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/carlosframework/platform/internal/controlname"
+	"github.com/carlosframework/platform/internal/layout/pubclass"
 )
 
 // The entries an app makes for itself (discussion #256).
@@ -90,40 +90,6 @@ func fixedNames(p *Plan) map[string]bool {
 	return names
 }
 
-// fixedSuffixes are the platform's per-host file shapes under the flat
-// layout, X plus suffix (flatFiles), longest first so ".db.corrupt" is
-// read before ".db" and ".config.env" before ".env".
-var fixedSuffixes = []string{".db.corrupt", ".config.env", "-sidecar.env", ".db-wal", ".db-shm", ".db", ".env"}
-
-// fixedShapeHost reads the host X out of a name that has one of the
-// platform's fixed per-host shapes (X.db, X.env, X.config.env,
-// X-sidecar.env, X.db-wal, X.db-shm, X.db.corrupt, .activator-X.*), and
-// reports whether it has one. X must be a valid host shape with a dot in
-// it (every host the platform serves has one; registry.db and
-// litestream.env are the box's, not a host's); a name that is not
-// host-shaped under any suffix is nobody's platform file.
-func fixedShapeHost(name string) (string, bool) {
-	hostLike := func(x string) bool { return strings.Contains(x, ".") && controlname.ValidHostShape(x) }
-	if rest, ok := strings.CutPrefix(name, ".activator-"); ok {
-		if x, ok := fixedShapeHost(rest); ok {
-			return x, true
-		}
-		if i := strings.Index(rest, ".db-"); i > 0 && hostLike(rest[:i]) {
-			return rest[:i], true
-		}
-		return "", false
-	}
-	for _, suffix := range fixedSuffixes {
-		if x, ok := strings.CutSuffix(name, suffix); ok && x != "" {
-			if hostLike(x) {
-				return x, true
-			}
-			return "", false
-		}
-	}
-	return "", false
-}
-
 // knownHosts is every host an entry can belong to: the box's rows, and
 // every host the directory's own platform-named files are evidence of. A
 // host deleted from the box, or moved away, leaves X.env (its admin
@@ -142,7 +108,7 @@ func knownHosts(entries []os.DirEntry, rows []string) []string {
 		}
 	}
 	for _, e := range entries {
-		if x, ok := fixedShapeHost(e.Name()); ok && !seen[x] {
+		if x, ok := pubclass.FixedShapeHost(e.Name()); ok && !seen[x] {
 			seen[x] = true
 			hosts = append(hosts, x)
 		}
@@ -343,6 +309,9 @@ var platformNames = map[string]bool{
 	// aside, never deletes (docs/superpowers/plans/2026-10-20-offline-
 	// operator-move.md).
 	".offline-moves": true,
+	// The escrow ledgers: each host's last committed files manifest
+	// (activator escrow.go, durability 3a).
+	".escrow": true,
 }
 
 // UnattributedEntries lists the entries directly under dataDir that no

@@ -4,6 +4,7 @@ package activator
 
 import (
 	"context"
+	"crypto/ecdh"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -352,6 +354,24 @@ type ExecBackend struct {
 	// host's files are published (<hibernate prefix>/files/0/). Nil: an HA
 	// restore that needs the files fails.
 	FilesStore release.Store
+	// EscrowKey is CARLOS_SECRETS_KEY parsed: what this box seals an
+	// instance's secrets to (its public half) and opens them with. Nil: HA
+	// publication refuses, and escrow is not ready (escrow.go).
+	EscrowKey *ecdh.PrivateKey
+	// escrow is every other host's sealed escrow on this box (escrow.go):
+	// each host's publisher, sealer and file stamps, and the sweep's
+	// cursor.
+	escrow escrowBook
+	// OnRawSecret is told, once per host and manifest revision, of a
+	// manifest hostfiles.RawAfterSealed answers for: a raw secret item a
+	// box on an older release published after the host's secrets were
+	// sealed (hafiles.go, the detector). agent.go wires it to
+	// alerting.Page (critical): no S3 request is added, since only
+	// manifests this box already holds are looked at. Nil: the detector
+	// only logs.
+	OnRawSecret func(host string, seq int64, items []string)
+	// rawSeen is the detector's memory (rawSecretBook).
+	rawSeen rawSecretBook
 	// Lifetimes is the box's lifetime index (provision.LifetimeIndex),
 	// filled by the reconcile pass and read by the HA classification
 	// before every wake. Nil: every provisioned instance reads its record.
@@ -793,6 +813,11 @@ func (b *ExecBackend) Acquire(ctx context.Context, rt registry.Route) (Lease, er
 	l, err := b.acquireClassified(ctx, rt)
 	if err == nil {
 		markAcquiredHere(b, rt.Host)
+		// The escrow's authority (escrow.go): only the box holding the
+		// host's lease publishes its escrow or mints its secrets.
+		if el, ok := l.(*execLease); ok {
+			b.escrow.noteLease(rt.Host, el)
+		}
 	}
 	return l, err
 }
@@ -815,6 +840,9 @@ func (b *ExecBackend) AdmitConfig(ctx context.Context, rt registry.Route) error 
 type execLease struct {
 	held      *lease.Held
 	defaultDB string // used when the route carries no DBPath
+	// rep is the replicator the lease was handed to (Replicate), which
+	// owns it from then on: the escrow's lease check asks it (escrow.go).
+	rep atomic.Pointer[lease.Replicator]
 }
 
 func (l *execLease) Replicate(ctx context.Context, dbPath string, syncInterval time.Duration) (Rep, error) {
@@ -825,7 +853,30 @@ func (l *execLease) Replicate(ctx context.Context, dbPath string, syncInterval t
 	if err != nil {
 		return nil, err
 	}
+	l.rep.Store(rep)
 	return rep, nil
+}
+
+// heldNow reports whether this lease is held now, by whichever handle owns
+// it: the replicator once Replicate handed it over, else the held lease.
+// Neither released, lost nor past its safety deadline; no request.
+func (l *execLease) heldNow() bool {
+	var (
+		until time.Time
+		err   error
+	)
+	if r := l.rep.Load(); r != nil {
+		if err = r.Err(); err == nil {
+			until, err = r.SafeUntil()
+		}
+	} else if l.held != nil {
+		if err = l.held.Err(); err == nil {
+			until, err = l.held.SafeUntil()
+		}
+	} else {
+		return false
+	}
+	return err == nil && time.Now().Before(until)
 }
 
 // The Rep execLease.Replicate hands back is lease.Held's *lease.Replicator,

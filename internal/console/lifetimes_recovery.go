@@ -77,10 +77,14 @@ func (s *Server) recoverLifetimes(ctx context.Context) error {
 	}
 	for _, a := range allocs {
 		a := a
+		// A recovered record and a fleet key replacement share the account
+		// lock, taken before the app and hostname locks as at the create door.
+		unlock := s.lockAccount(a.Account)
 		_ = s.withAppHost(a.Account, a.App, a.Host, func() error {
 			s.recoverAllocationLocked(ctx, a)
 			return nil
 		})
+		unlock()
 	}
 	migs, err := s.store.PendingMigrations()
 	if err != nil {

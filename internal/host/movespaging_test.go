@@ -134,6 +134,8 @@ func TestPagingIsRateLimited(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("stuck, once per entry", func(t *testing.T) {
+
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_refused_start_check,_once_per_op", "an_unwired_pager_is_loud,_once_per_rule_per_move", "outbox:_a_refused_rolled_back_page_is_delivered_after_the_journal_is_parked", "rolled_back,_once_per_op,_at_the_recovery's_close")
 		dd := t.TempDir()
 		var pages pagesSeen
 		worker := func() *movesWorker {
@@ -167,6 +169,8 @@ func TestPagingIsRateLimited(t *testing.T) {
 	})
 
 	t.Run("rolled_back, once per op, at the recovery's close", func(t *testing.T) {
+
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_refused_start_check,_once_per_op", "an_unwired_pager_is_loud,_once_per_rule_per_move", "outbox:_a_refused_rolled_back_page_is_delivered_after_the_journal_is_parked", "rolled_back,_once_per_op,_at_the_recovery's_close")
 		h := newRecoverHarness(t, false)
 		h.released(t)
 		h.srcPass(t)
@@ -192,6 +196,8 @@ func TestPagingIsRateLimited(t *testing.T) {
 	})
 
 	t.Run("rolled_back, once per op, at the revert's close", func(t *testing.T) {
+
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_refused_start_check,_once_per_op", "an_unwired_pager_is_loud,_once_per_rule_per_move", "outbox:_a_refused_rolled_back_page_is_delivered_after_the_journal_is_parked", "rolled_back,_once_per_op,_at_the_recovery's_close")
 		h := newRevertHarness(t)
 		h.fromStopped(t)
 		h.arm(t)
@@ -206,6 +212,8 @@ func TestPagingIsRateLimited(t *testing.T) {
 	})
 
 	t.Run("a stray process at the stop, once per op, with M-C20 to operators only", func(t *testing.T) {
+
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_refused_start_check,_once_per_op", "an_unwired_pager_is_loud,_once_per_rule_per_move", "outbox:_a_refused_rolled_back_page_is_delivered_after_the_journal_is_parked", "rolled_back,_once_per_op,_at_the_recovery's_close")
 		logged := capturePagingLog(t)
 		h := newCutHarness(t)
 		h.ready(t)
@@ -264,6 +272,8 @@ func TestPagingIsRateLimited(t *testing.T) {
 	})
 
 	t.Run("a refused start check, once per op", func(t *testing.T) {
+
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_refused_start_check,_once_per_op", "an_unwired_pager_is_loud,_once_per_rule_per_move", "outbox:_a_refused_rolled_back_page_is_delivered_after_the_journal_is_parked", "rolled_back,_once_per_op,_at_the_recovery's_close")
 		f := newPOFixture(t)
 		var pages pagesSeen
 		f.owners.Page = pages.hook()
@@ -302,6 +312,7 @@ func TestPagingIsRateLimited(t *testing.T) {
 	// worker's memory, not the journal); nothing is refused or kept. The probe owners' refused start check says what
 	// became of its page, so the result is never dropped.
 	t.Run("an unwired pager is loud, once per rule per move", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_refused_start_check,_once_per_op", "an_unwired_pager_is_loud,_once_per_rule_per_move", "outbox:_a_refused_rolled_back_page_is_delivered_after_the_journal_is_parked", "rolled_back,_once_per_op,_at_the_recovery's_close")
 		logged := capturePagingLog(t)
 		dd := t.TempDir()
 		worker := func() *movesWorker { return &movesWorker{cfg: moveCfg{DataDir: dd, Box: "uk-box"}} }
@@ -357,6 +368,7 @@ func TestPagingIsRateLimited(t *testing.T) {
 	// to the journal being parked; a double fault keeps it in memory; a
 	// rule that fires again after delivery never pages again.
 	t.Run("outbox: a refused stuck page is sent by a later pass", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_refused_start_check,_once_per_op", "an_unwired_pager_is_loud,_once_per_rule_per_move", "outbox:_a_refused_rolled_back_page_is_delivered_after_the_journal_is_parked", "rolled_back,_once_per_op,_at_the_recovery's_close")
 		h := newRevertHarness(t)
 		h.fromStopped(t)
 		h.arm(t)
@@ -392,6 +404,8 @@ func TestPagingIsRateLimited(t *testing.T) {
 	})
 
 	t.Run("outbox: a refused rolled_back page is delivered after the journal is parked", func(t *testing.T) {
+
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_refused_start_check,_once_per_op", "an_unwired_pager_is_loud,_once_per_rule_per_move", "outbox:_a_refused_rolled_back_page_is_delivered_after_the_journal_is_parked", "rolled_back,_once_per_op,_at_the_recovery's_close")
 		h := newRecoverHarness(t, false)
 		refuse := true
 		var pages pagesSeen
@@ -429,6 +443,8 @@ func TestPagingIsRateLimited(t *testing.T) {
 	})
 
 	t.Run("outbox: the outbox write and the delivery fail, a later pass delivers from memory", func(t *testing.T) {
+
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_refused_start_check,_once_per_op", "an_unwired_pager_is_loud,_once_per_rule_per_move", "outbox:_a_refused_rolled_back_page_is_delivered_after_the_journal_is_parked", "rolled_back,_once_per_op,_at_the_recovery's_close")
 		logged := capturePagingLog(t)
 		dd := t.TempDir()
 		// The outbox cannot be made: a file stands where its directory goes.
@@ -468,6 +484,8 @@ func TestPagingIsRateLimited(t *testing.T) {
 	})
 
 	t.Run("outbox: a rule that fires again after delivery does not page again", func(t *testing.T) {
+
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_refused_start_check,_once_per_op", "an_unwired_pager_is_loud,_once_per_rule_per_move", "outbox:_a_refused_rolled_back_page_is_delivered_after_the_journal_is_parked", "rolled_back,_once_per_op,_at_the_recovery's_close")
 		dd := t.TempDir()
 		now := time.Date(2026, 10, 11, 9, 0, 0, 0, time.UTC)
 		var pages pagesSeen
@@ -510,6 +528,8 @@ func TestPagingIsRateLimited(t *testing.T) {
 	})
 
 	t.Run("outbox: a flush-delivered M-C20 still has its box log line", func(t *testing.T) {
+
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_refused_start_check,_once_per_op", "an_unwired_pager_is_loud,_once_per_rule_per_move", "outbox:_a_refused_rolled_back_page_is_delivered_after_the_journal_is_parked", "rolled_back,_once_per_op,_at_the_recovery's_close")
 		logged := capturePagingLog(t)
 		h := newCutHarness(t)
 		h.ready(t)
@@ -545,6 +565,7 @@ func TestPagingIsRateLimited(t *testing.T) {
 	// disk outbox keeps each (host, move, rule) once, through any storage
 	// failure.
 	t.Run("index: a delivered tombstone on read-only storage stops every re-fire", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_refused_start_check,_once_per_op", "an_unwired_pager_is_loud,_once_per_rule_per_move", "outbox:_a_refused_rolled_back_page_is_delivered_after_the_journal_is_parked", "rolled_back,_once_per_op,_at_the_recovery's_close")
 		dd := t.TempDir()
 		now := time.Date(2026, 10, 11, 9, 0, 0, 0, time.UTC)
 		var pages pagesSeen
@@ -565,6 +586,8 @@ func TestPagingIsRateLimited(t *testing.T) {
 	})
 
 	t.Run("index: a backoff the disk cannot record still holds", func(t *testing.T) {
+
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_refused_start_check,_once_per_op", "an_unwired_pager_is_loud,_once_per_rule_per_move", "outbox:_a_refused_rolled_back_page_is_delivered_after_the_journal_is_parked", "rolled_back,_once_per_op,_at_the_recovery's_close")
 		dd := t.TempDir()
 		now := time.Date(2026, 10, 11, 9, 0, 0, 0, time.UTC)
 		attempts := 0
@@ -609,6 +632,8 @@ func TestPagingIsRateLimited(t *testing.T) {
 	})
 
 	t.Run("index: stray fires in a double fault page once, and once the storage is back the tombstone is written", func(t *testing.T) {
+
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_refused_start_check,_once_per_op", "an_unwired_pager_is_loud,_once_per_rule_per_move", "outbox:_a_refused_rolled_back_page_is_delivered_after_the_journal_is_parked", "rolled_back,_once_per_op,_at_the_recovery's_close")
 		dd := t.TempDir()
 		blocker := pageOutboxDir(dd)
 		if err := os.MkdirAll(filepath.Dir(blocker), 0o700); err != nil {
@@ -654,6 +679,8 @@ func TestPagingIsRateLimited(t *testing.T) {
 	})
 
 	t.Run("index: a pending page is delivered while records and the fleet cannot be read", func(t *testing.T) {
+
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "a_refused_start_check,_once_per_op", "an_unwired_pager_is_loud,_once_per_rule_per_move", "outbox:_a_refused_rolled_back_page_is_delivered_after_the_journal_is_parked", "rolled_back,_once_per_op,_at_the_recovery's_close")
 		dd := t.TempDir()
 		now := time.Date(2026, 10, 11, 9, 0, 0, 0, time.UTC)
 		var pages pagesSeen

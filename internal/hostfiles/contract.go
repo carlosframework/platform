@@ -33,7 +33,8 @@ var ErrSourceMoved = errors.New("hostfiles: the source manifest is not at the ex
 // Restore (nil or empty: fromPrefix alone). A source built by earlier
 // copies references earlier generations, so its caller passes the chain
 // its pin admits. Every entry is validated before anything is written; an
-// absent source is os.ErrNotExist, never an empty copy.
+// absent source is os.ErrNotExist, never an empty copy. A raw-secret-bearing
+// source is ErrRawSecretBaseline, refused before the target is written.
 //
 // expectSeq, when not 0, is the source revision the caller admitted. A
 // source at any other Seq is ErrSourceMoved and nothing is written, on a
@@ -75,6 +76,9 @@ func CopyManifest(ctx context.Context, s release.Store, fromPrefix, toPrefix str
 	if err := checkManifest(m, origins); err != nil {
 		return Manifest{}, err
 	}
+	if err := RefuseRawSecretBaseline(fromPrefix, m); err != nil {
+		return Manifest{}, err
+	}
 	body, err := json.Marshal(m)
 	if err != nil {
 		return Manifest{}, fmt.Errorf("hostfiles: marshal manifest: %w", err)
@@ -113,14 +117,15 @@ func CopyManifest(ctx context.Context, s release.Store, fromPrefix, toPrefix str
 // again. Objects uploaded by a refused attempt are referenced by no
 // manifest.
 //
+// A raw-bearing baseline is ErrRawSecretBaseline before any staging.
 // A prefix that already has a manifest is continued, not replaced: a
 // repeat with nothing changed returns the same sequence number. Another
 // writer's manifest appearing between Open and Commit is ErrSuperseded.
 // Platform items (wake state, an env file) are not part of this call; a
-// caller that needs them in the same revision uses Open, StagePlatform,
+// caller that needs them in the same revision uses OpenForSeed, StagePlatform,
 // SyncDir and Commit itself.
 func Publish(ctx context.Context, s release.Store, prefix, dir string, skip func(rel string, isDir bool) bool) (int64, SyncStats, error) {
-	p, err := Open(ctx, s, prefix)
+	p, err := OpenForSeed(ctx, s, prefix)
 	if err != nil {
 		return 0, SyncStats{}, err
 	}

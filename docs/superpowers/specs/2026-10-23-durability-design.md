@@ -1,6 +1,6 @@
 # Durability: every byte off the box, every box rebuildable
 
-Status: rev 4.2, 2026-10-30: rulings R1-R8 recorded; ready for plans.
+Status: rev 4.3, 2026-11-01: copier readiness and fail-closed box key changes recorded; ready for plans.
 Astra round 1 was
 NOT READY (6 P1, 7 P2, `CODEX-FINDINGS-durability-R1.md`), and round 2 was
 NOT READY (P1-2, P1-6, P1-14; P2-9, P2-10, P2-15;
@@ -18,6 +18,25 @@ its state is installed and verified; restore chooses only object versions
 whose whole set verifies; the drill never claims "current"; and file
 publication refuses every platform-named path by one classification. Round
 3 is the last.
+
+**Rev 4.3 (2026-11-01).** Paul's 2026-10-31 ruling: the off-account
+copier refuses every object a files manifest version names through a raw
+secret item (`pubclass.IsRawSecretItem`), with its own test over the
+predicate's table; until the operator migration has run, every historical
+raw object is refused (§5.5; §6 step 7).
+
+Controller ruling, 2026-11-01: a box whose secrets key changes outside the
+console fails closed for escrows sealed to the old key and never reseals
+them under the new key. The operator puts the old key back and removes any
+trio conflict marker the box left at `<data>/.escrow/<host>.conflict`.
+`TestABoxThatChangesKeyFailsClosed` pins this behaviour.
+
+Hostname reuse is #199's: a recreated hostname can inherit its predecessor's
+escrow (same app and key) or refuse after a key change, as #199's database
+inheritance does today.
+
+Operator recovery: remove `<hibernate prefix>/<host>/files/0/manifest.json`
+in the region's data bucket, after which the next wake mints fresh secrets.
 
 **What rev 4 changes**
 - A recovery create carries one durable hold, the seed state
@@ -753,6 +772,8 @@ same server.
   destination. **It never copies `lock.json`** (§3.1 item 4):
   lease state belongs to the deployment that wrote it, and a restore
   installs its own (§8).
+  It never copies an object a files manifest version names through a raw
+  secret item (`pubclass.IsRawSecretItem`; Paul, 2026-10-31).
 - **Discovery is complete within the RPO.** A rotating full scan lists
   every eligible bucket (one `ListBuckets` per scan finds new store
   buckets) and every prefix, and completes every 45 minutes. Prefixes that
@@ -969,7 +990,7 @@ Each slice delivers usable behaviour with its prerequisites inside it.
 | 4 | §5.1 replication set: inventories, multi-DB routes, whole-set restore, self-running generator, Litestream on every fixed box; then the IE cutover to 0.5.15 | platform | large | **Not started.** #284 slice A must merge first |
 | 5 | §5.2 proof: drills reporting integrity, age and proved staleness, published verdicts, new alert rules, the archive check | platform | medium | **Partly done.** restore-verify armed by hand on IE and passing daily; nothing published, no new rules, lag rule still nil. Includes the embedded proof sync (R6) |
 | 6 | §5.3 widened: app files, sibling trees, box-level sets, uncovered reports | platform | medium | **Not started** beyond born-HA hosts (P1a) |
-| 7 | §5.5 `carlos ops offsite`: development may start at any time; it is **ready** to replace the interim only after step 3 (sealed `.env`, so no plaintext secret reaches the copy) and step 4 (the `boxes/<ref>/` scheme and inventories it copies). The drill host comes with it, and so do the UK, US and AU destinations: the plan picks each provider and Paul approves it (R3) | platform | large | **Not started.** The interim covers eu-west-1 (step 2a) |
+| 7 | §5.5 `carlos ops offsite`: development may start at any time; it is **ready** to replace the interim only after step 3 (sealed `.env`, so no plaintext secret reaches the copy) and step 4 (the `boxes/<ref>/` scheme and inventories it copies). Readiness also requires refusing every object that a files manifest version names through an item for which `pubclass.IsRawSecretItem` holds, with the copier's own test over that predicate's table; until the operator migration has run, every historical raw object is refused (Paul, 2026-10-31). The drill host comes with it, and so do the UK, US and AU destinations: the plan picks each provider and Paul approves it (R3) | platform | large | **Not started.** The interim covers eu-west-1 (step 2a) |
 | 8 | `restore-box` widened to the full order; the recovery hold and `recovery release` with their guard tests and simulation; the runbook; the region-loss rehearsal (§8) | platform + carloku | medium | **Not started.** README lists the hand-built state |
 | 9 | §5.7 smaller fixes | both | small | **Partly done.** Data-bucket noncurrent lifecycle done 2026-10-25 |
 

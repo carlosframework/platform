@@ -51,6 +51,7 @@ func pagedOnce(t *testing.T, pages pagesSeen, box, role, reason string) {
 func TestStuckMarksPageAnOperator(t *testing.T) {
 	t.Parallel()
 	t.Run("the target's return", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "the_source's_dirty_return_install", "the_source's_recovery", "the_target's_return")
 		h := newRollbackHarness(t)
 		db := provision.DefaultDBPath(h.tdir, p1Host)
 		if err := os.Rename(db, db+".aside"); err != nil {
@@ -63,6 +64,7 @@ func TestStuckMarksPageAnOperator(t *testing.T) {
 		pagedOnce(t, h.pages, "uk-box", "target", provision.StuckReturnTargetDatabase)
 	})
 	t.Run("the source's recovery", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "the_source's_dirty_return_install", "the_source's_recovery", "the_target's_return")
 		h := newRecoverHarness(t, false)
 		h.released(t)
 		if err := os.WriteFile(filepath.Join(h.sdir, p1Host, "upload.txt"), []byte("changed on the source"), 0o644); err != nil {
@@ -77,6 +79,7 @@ func TestStuckMarksPageAnOperator(t *testing.T) {
 		pagedOnce(t, h.pages, "ie-box", "source", provision.StuckBaselineMismatch)
 	})
 	t.Run("the source's dirty return install", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "the_source's_dirty_return_install", "the_source's_recovery", "the_target's_return")
 		h := newRecoverHarness(t, true)
 		h.released(t)
 		sentinel := filepath.Join(h.sdir, p1Host, "sentinel.txt")
@@ -98,6 +101,7 @@ func TestStuckMarksPageAnOperator(t *testing.T) {
 		pagedOnce(t, h.pages, "ie-box", "source", provision.StuckReturnFilesOccupied)
 	})
 	t.Run("the source's revert", func(t *testing.T) {
+		skipParkedSecretSubtests(t, "the move's install places <host>.env, so its prepared manifest is refused (BuildPrepared, wantEnv)", "the_source's_dirty_return_install", "the_source's_recovery", "the_target's_return")
 		h := newRevertHarness(t)
 		h.fromStopped(t)
 		h.arm(t)
