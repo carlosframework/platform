@@ -188,6 +188,7 @@ var claimAppsTerminal = map[string][]string{
 // cannot silently ship ungated. There is deliberately no exemption class:
 // audit and mail telemetry are app-scoped and are gated like the rest.
 var claimSQLTables = map[string]claimSQLTable{
+	"app_stars": {NonApp: "personal bookmarks keyed by account, address and app lifetime; grants no app authority"},
 	// ---- app-scoped: gated ----
 	"apps": {Account: "account_id", App: "app", AppID: "app_id", Terminal: claimAppsTerminal},
 	// Legacy per-app grants carry no account column, so a permit for app

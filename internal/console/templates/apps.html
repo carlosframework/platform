@@ -7,21 +7,83 @@
 {{if .Apps}}
   <h1>Apps</h1>
 </div>
-<div class="tablewrap app-list">
-<table role="table">
-  <tr class="app-head" role="row"><th role="columnheader" scope="col">App</th><th role="columnheader" scope="col">Running at</th><th role="columnheader" scope="col">{{$.RegionCopy.PickerLabel}}</th><th role="columnheader" scope="col">Health</th><th role="columnheader" scope="col">{{$.StatusCopy.ObservedLabel}}</th></tr>
-  {{range .Apps}}
-  <tr role="row" data-app-row>
-    <td role="cell" class="app-name"><a href="{{$.Nav}}/apps/{{.App}}">{{template "app_mark" .App}}<span class="app-label">{{.App}}</span></a></td>
+<form class="app-filter" method="get" action="{{.Base}}/">
+<label for="app-filter">{{.AppListCopy.Filter}}</label>
+<input id="app-filter" name="q" type="search" value="{{.AppFilter}}" placeholder="{{.AppListCopy.FilterPlaceholder}}" autocomplete="off" aria-controls="app-lists">
+<button type="submit">{{.AppListCopy.Filter}}</button></form>
+<div id="app-lists">
+{{if .StarredApps}}<section class="app-group" data-app-group><h2>{{.AppListCopy.Starred}}</h2><div class="tablewrap app-list"><table role="table">
+  <tr class="app-head" role="row"><th role="columnheader" scope="col">App</th><th role="columnheader" scope="col">Running at</th><th role="columnheader" scope="col">{{$.RegionCopy.PickerLabel}}</th><th role="columnheader" scope="col">Health</th><th role="columnheader" scope="col">{{$.StatusCopy.ObservedLabel}}</th><th role="columnheader" scope="col">{{$.AppListCopy.Expires}}</th></tr>
+{{range .StarredApps}}
+  <tr role="row" data-app-row data-app-name="{{.App}}" data-app-host="{{.URL}}">
+    <td role="cell" class="app-name"><form class="app-star" method="post" action="{{$.Base}}/apps/{{.App}}/star">
+      <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="q" value="{{$.AppFilter}}">
+      <input type="hidden" name="starred" value="{{if .Starred}}false{{else}}true{{end}}">
+      <button class="linkish" type="submit" aria-label="{{if .Starred}}{{$.AppListCopy.Unstar}}{{else}}{{$.AppListCopy.Star}}{{end}}" aria-pressed="{{.Starred}}"> {{icon "star"}}</button>
+    </form><a href="{{$.Nav}}/apps/{{.App}}">{{template "app_mark" .App}}<span class="app-label">{{.App}}</span></a></td>
     <td role="cell" class="app-host">{{if .URL}}<a href="https://{{.URL}}">{{.URL}}</a>{{else}}—{{end}}</td>
     <td role="cell" class="app-region">{{if .Region.Known}}{{.Region.Text}}{{range .Elsewhere}}<br><span class="small">{{.Line}}</span>{{end}}{{else}}—{{end}}</td>
     <td role="cell" class="app-health"><span class="chip chip-health-{{.Verdict}}">{{.VerdictLabel}}</span></td>
     <td role="cell" class="app-observed{{if not (or .Deployment.Mixed .Deployment.UniformVersion .CanaryN)}} app-empty{{end}}"><span class="app-meta-label">{{$.StatusCopy.ObservedLabel}}</span>{{if .Deployment.Mixed}}{{$.StatusCopy.Mixed}}{{else if .Deployment.UniformVersion}}<code>{{.Deployment.UniformVersion}}</code>{{else}}—{{end}}{{if .CanaryN}} <span class="chip chip-canary">{{.CanaryN}} test version{{if ne .CanaryN 1}}s{{end}}</span>{{end}}</td>
+    <td role="cell" class="app-expiry{{if .ExpiresAt.IsZero}} app-empty{{end}}"><span class="app-meta-label">{{$.AppListCopy.Expires}}</span>{{if not .ExpiresAt.IsZero}}<time datetime="{{.ExpiresAt.Format "2006-01-02T15:04:05Z07:00"}}">{{fmtTime .ExpiresAt}}</time>
+    {{else}}—{{end}}</td>
   </tr>
-  {{end}}
-</table>
+{{end}}</table></div></section>{{end}}
+{{if .RegularApps}}<section class="app-group" data-app-group><h2>{{.AppListCopy.Regular}}</h2><div class="tablewrap app-list"><table role="table">
+  <tr class="app-head" role="row"><th role="columnheader" scope="col">App</th><th role="columnheader" scope="col">Running at</th><th role="columnheader" scope="col">{{$.RegionCopy.PickerLabel}}</th><th role="columnheader" scope="col">Health</th><th role="columnheader" scope="col">{{$.StatusCopy.ObservedLabel}}</th><th role="columnheader" scope="col">{{$.AppListCopy.Expires}}</th></tr>
+{{range .RegularApps}}
+  <tr role="row" data-app-row data-app-name="{{.App}}" data-app-host="{{.URL}}">
+    <td role="cell" class="app-name"><form class="app-star" method="post" action="{{$.Base}}/apps/{{.App}}/star">
+      <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="q" value="{{$.AppFilter}}">
+      <input type="hidden" name="starred" value="{{if .Starred}}false{{else}}true{{end}}">
+      <button class="linkish" type="submit" aria-label="{{if .Starred}}{{$.AppListCopy.Unstar}}{{else}}{{$.AppListCopy.Star}}{{end}}" aria-pressed="{{.Starred}}"> {{icon "star"}}</button>
+    </form><a href="{{$.Nav}}/apps/{{.App}}">{{template "app_mark" .App}}<span class="app-label">{{.App}}</span></a></td>
+    <td role="cell" class="app-host">{{if .URL}}<a href="https://{{.URL}}">{{.URL}}</a>{{else}}—{{end}}</td>
+    <td role="cell" class="app-region">{{if .Region.Known}}{{.Region.Text}}{{range .Elsewhere}}<br><span class="small">{{.Line}}</span>{{end}}{{else}}—{{end}}</td>
+    <td role="cell" class="app-health"><span class="chip chip-health-{{.Verdict}}">{{.VerdictLabel}}</span></td>
+    <td role="cell" class="app-observed{{if not (or .Deployment.Mixed .Deployment.UniformVersion .CanaryN)}} app-empty{{end}}"><span class="app-meta-label">{{$.StatusCopy.ObservedLabel}}</span>{{if .Deployment.Mixed}}{{$.StatusCopy.Mixed}}{{else if .Deployment.UniformVersion}}<code>{{.Deployment.UniformVersion}}</code>{{else}}—{{end}}{{if .CanaryN}} <span class="chip chip-canary">{{.CanaryN}} test version{{if ne .CanaryN 1}}s{{end}}</span>{{end}}</td>
+    <td role="cell" class="app-expiry{{if .ExpiresAt.IsZero}} app-empty{{end}}"><span class="app-meta-label">{{$.AppListCopy.Expires}}</span>{{if not .ExpiresAt.IsZero}}<time datetime="{{.ExpiresAt.Format "2006-01-02T15:04:05Z07:00"}}">{{fmtTime .ExpiresAt}}</time>
+    {{else}}—{{end}}</td>
+  </tr>
+{{end}}</table></div></section>{{end}}
+{{if .TemporaryApps}}<section class="app-group" data-app-group><h2>{{.AppListCopy.Temporary}}</h2><div class="tablewrap app-list"><table role="table">
+  <tr class="app-head" role="row"><th role="columnheader" scope="col">App</th><th role="columnheader" scope="col">Running at</th><th role="columnheader" scope="col">{{$.RegionCopy.PickerLabel}}</th><th role="columnheader" scope="col">Health</th><th role="columnheader" scope="col">{{$.StatusCopy.ObservedLabel}}</th><th role="columnheader" scope="col">{{$.AppListCopy.Expires}}</th></tr>
+{{range .TemporaryApps}}
+  <tr role="row" data-app-row data-app-name="{{.App}}" data-app-host="{{.URL}}">
+    <td role="cell" class="app-name"><form class="app-star" method="post" action="{{$.Base}}/apps/{{.App}}/star">
+      <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="q" value="{{$.AppFilter}}">
+      <input type="hidden" name="starred" value="{{if .Starred}}false{{else}}true{{end}}">
+      <button class="linkish" type="submit" aria-label="{{if .Starred}}{{$.AppListCopy.Unstar}}{{else}}{{$.AppListCopy.Star}}{{end}}" aria-pressed="{{.Starred}}"> {{icon "star"}}</button>
+    </form><a href="{{$.Nav}}/apps/{{.App}}">{{template "app_mark" .App}}<span class="app-label">{{.App}}</span></a></td>
+    <td role="cell" class="app-host">{{if .URL}}<a href="https://{{.URL}}">{{.URL}}</a>{{else}}—{{end}}</td>
+    <td role="cell" class="app-region">{{if .Region.Known}}{{.Region.Text}}{{range .Elsewhere}}<br><span class="small">{{.Line}}</span>{{end}}{{else}}—{{end}}</td>
+    <td role="cell" class="app-health"><span class="chip chip-health-{{.Verdict}}">{{.VerdictLabel}}</span></td>
+    <td role="cell" class="app-observed{{if not (or .Deployment.Mixed .Deployment.UniformVersion .CanaryN)}} app-empty{{end}}"><span class="app-meta-label">{{$.StatusCopy.ObservedLabel}}</span>{{if .Deployment.Mixed}}{{$.StatusCopy.Mixed}}{{else if .Deployment.UniformVersion}}<code>{{.Deployment.UniformVersion}}</code>{{else}}—{{end}}{{if .CanaryN}} <span class="chip chip-canary">{{.CanaryN}} test version{{if ne .CanaryN 1}}s{{end}}</span>{{end}}</td>
+    <td role="cell" class="app-expiry{{if .ExpiresAt.IsZero}} app-empty{{end}}"><span class="app-meta-label">{{$.AppListCopy.Expires}}</span>{{if not .ExpiresAt.IsZero}}<time datetime="{{.ExpiresAt.Format "2006-01-02T15:04:05Z07:00"}}">{{fmtTime .ExpiresAt}}</time>
+    {{else}}—{{end}}</td>
+  </tr>
+{{end}}</table></div></section>{{end}}
+</div><p id="app-no-matches" role="status" {{if or .StarredApps .RegularApps .TemporaryApps}}hidden{{end}}>{{.AppListCopy.NoMatches}}</p>
+{{else}}
+  <h1>Welcome to {{.ConsoleName}}</h1>
 </div>
+<p>The account <strong>{{.Account.Name}}</strong> is ready. No apps live here yet — claim a name below and it's yours.</p>
+{{end}}
+{{if .TrashN}}<p class="small"><a href="{{.Nav}}/trash">Trash ({{.TrashN}})</a>: deleted apps you can still
+  restore, each until the date shown there.</p>{{end}}
+<p><a class="btn" href="{{.Nav}}/apps/new">Create app</a></p>
+
 <style>
+.app-filter { display: flex; align-items: stretch; gap: .5rem; max-width: 32rem; margin: 1rem 0; }
+.app-filter label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.app-filter input { flex: 1; min-width: 0; width: auto; max-width: none; box-sizing: border-box; min-height: 40px; font-size: 16px; }
+.app-filter button { flex-shrink: 0; width: auto; margin: 0; min-height: 40px; padding: 8px 12px; font-size: 13px; }
+.app-group { margin: 1.5rem 0; }.app-group h2 { margin: 0 0 .5rem; }
+.app-star { display: inline; margin-right: .5rem; }.app-star button { background: none; border: 0; color: var(--accent); padding: .4rem; }
+.app-star button[aria-pressed="true"] svg { fill: currentColor; }
+.app-star button:focus-visible { outline: 2px solid var(--accent); }.app-extend { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .5rem; }.app-extend select { width: auto; }.app-group time { white-space: nowrap; }
+.app-meta-label { display: none; }
+
 .app-list .app-meta-label { display: none; }
 .app-list tr[data-app-row] { position: relative; }
 .app-list .app-name a { display: inline-flex; align-items: center; gap: 0.65rem; max-width: 100%; min-height: 44px; }
@@ -39,7 +101,7 @@
 .tablewrap.app-list > table { display: block; width: 100%; margin: 0; }
 .tablewrap.app-list > table > tbody { display: block; }
 .tablewrap.app-list tr.app-head { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-.tablewrap.app-list tr[data-app-row] { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-areas: "name name" "host host" "health region" "observed observed"; gap: 4px 12px; padding: 12px 16px; border-bottom: 1px solid var(--rule); }
+.tablewrap.app-list tr[data-app-row] { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-areas: "name name" "host host" "health region" "observed observed" "expiry expiry"; gap: 4px 12px; padding: 12px 16px; border-bottom: 1px solid var(--rule); }
 .tablewrap.app-list > table > tbody > tr[data-app-row]:last-child { border-bottom: 0; }
 .tablewrap.app-list > table tr[data-app-row] > td { display: block; min-width: 0; margin: 0; padding: 0; border: 0; overflow-wrap: anywhere; white-space: normal; }
 .tablewrap.app-list > table tr[data-app-row] > td.app-name { grid-area: name; padding-left: 0; font-size: 17px; line-height: 24px; font-weight: 600; }
@@ -57,14 +119,21 @@
 .tablewrap.app-list .app-meta-label { display: inline; margin-right: 6px; font-size: 12px; color: var(--muted); }
 .tablewrap.app-list > table tr[data-app-row] > td.app-empty { display: none; }
 }
+
+.app-list .app-star, .app-list .app-extend { position: relative; z-index: 2; }
+.app-list .app-star button { min-width: 44px; min-height: 44px; }
+@media (max-width: 800px) {
+.app-group { margin: 20px 0 0; }
+.app-group h2 { font-size: 14px; line-height: 20px; margin: 0 0 4px; }
+.tablewrap.app-list > table tr[data-app-row] > td.app-name { padding-right: 48px; }
+.app-list .app-star { position: absolute; right: 8px; top: 12px; margin: 0; }
+.app-list .app-star button { display: grid; place-items: center; width: 44px; height: 44px; padding: 0; margin: 0; }
+.app-list .app-star svg { width: 18px; height: 18px; }
+.tablewrap.app-list > table tr[data-app-row] > td.app-expiry { grid-area: expiry; font-size: 13px; line-height: 20px; }
+.app-list .app-expiry time { white-space: normal; }
+.app-list .app-extend { max-width: 100%; margin-top: 6px; }
+.app-list .app-extend select, .app-list .app-extend button { min-height: 44px; font-size: 13px; padding: 0 12px; max-width: 100%; box-sizing: border-box; }
+}
 </style>
-{{else}}
-  <h1>Welcome to {{.ConsoleName}}</h1>
-</div>
-<p>The account <strong>{{.Account.Name}}</strong> is ready. No apps live here yet — claim a name below and it's yours.</p>
-{{end}}
-{{if .TrashN}}<p class="small"><a href="{{.Nav}}/trash">Trash ({{.TrashN}})</a>: deleted apps you can still
-  restore, each until the date shown there.</p>{{end}}
-<p><a class="btn" href="{{.Nav}}/apps/new">Create app</a></p>
 
 {{template "bottom" .}}{{end}}

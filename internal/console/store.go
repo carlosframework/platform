@@ -662,6 +662,10 @@ func (s *Store) migrate() error {
 	if err := s.migratePlanLapse(); err != nil {
 		return err
 	}
+	// The app list's personal stars (applist.go), for the same reason.
+	if err := s.migrateAppStars(); err != nil {
+		return err
+	}
 	// Plans 6b's seat count on the plan row (planmembers.go).
 	if err := s.migratePlanSeats(); err != nil {
 		return err
@@ -1500,6 +1504,9 @@ func removeMemberTx(tx *sql.Tx, accountID int64, address string) error {
 	if err := lastOwnerGuard(tx, accountID, address); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`DELETE FROM app_stars WHERE account_id = ? AND address = ?`, accountID, address); err != nil {
+		return err
+	}
 	_, err := tx.Exec(`DELETE FROM memberships WHERE account_id = ? AND address = ?`,
 		accountID, address)
 	return err
@@ -1742,6 +1749,7 @@ func (s *Store) ReapAccount(accountID int64, now time.Time) error {
 	}
 	defer tx.Rollback()
 	for _, stmt := range []string{
+		`DELETE FROM app_stars WHERE account_id = ?`,
 		`DELETE FROM memberships WHERE account_id = ?`,
 		`DELETE FROM invites WHERE account_id = ?`,
 		`DELETE FROM apps WHERE account_id = ?`,
@@ -2059,6 +2067,9 @@ func (s *Store) PurgeAppRow(accountID int64, app string) error {
 		return err
 	}
 	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM app_stars WHERE account_id = ? AND lifetime IN (SELECT lifetime FROM apps WHERE account_id = ? AND app = ? AND deleted_at != 0)`, accountID, accountID, app); err != nil {
+		return err
+	}
 	res, err := tx.ExecContext(ctx, `DELETE FROM apps WHERE account_id = ? AND app = ? AND deleted_at != 0`, accountID, app)
 	if err != nil {
 		return err

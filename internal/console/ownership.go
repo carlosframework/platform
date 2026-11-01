@@ -833,6 +833,7 @@ func (s *Store) DeleteAccount(accountID int64, now time.Time) error {
 		return fmt.Errorf("console: this account still holds %d app(s)", apps)
 	}
 	for _, stmt := range []string{
+		`DELETE FROM app_stars WHERE account_id = ?`,
 		`DELETE FROM memberships WHERE account_id = ?`,
 		`DELETE FROM invites WHERE account_id = ?`,
 	} {

@@ -168,6 +168,7 @@ route POST /a/{sqid}/apps/{app}/delete
 route POST /a/{sqid}/apps/{app}/domains/attach
 route POST /a/{sqid}/apps/{app}/domains/detach
 route POST /a/{sqid}/apps/{app}/errors/level
+route POST /a/{sqid}/apps/{app}/extend
 route POST /a/{sqid}/apps/{app}/fasttrack
 route POST /a/{sqid}/apps/{app}/gate
 route POST /a/{sqid}/apps/{app}/instances/{host}/restart
@@ -188,6 +189,7 @@ route POST /a/{sqid}/apps/{app}/region
 route POST /a/{sqid}/apps/{app}/rename
 route POST /a/{sqid}/apps/{app}/restart
 route POST /a/{sqid}/apps/{app}/rollback
+route POST /a/{sqid}/apps/{app}/star
 route POST /a/{sqid}/apps/{app}/store/destroy
 route POST /a/{sqid}/apps/{app}/swap
 route POST /a/{sqid}/billing/change
