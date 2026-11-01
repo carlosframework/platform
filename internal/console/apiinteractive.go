@@ -743,16 +743,19 @@ func interactiveStartDetail(sess *hubSession) string {
 	return string(raw)
 }
 
-// interactiveEndDetail is the interactive-end row's detail.
+// interactiveEndDetail is the interactive-end row's detail. Detail keeps
+// the box's own words for an interrupted end ("the instance was
+// restarted"), which the Activity sentence shows.
 func interactiveEndDetail(id string, e interactive.End) string {
 	raw, _ := json.Marshal(struct {
 		ID      string    `json:"id"`
 		Reason  string    `json:"reason"`
 		Refused string    `json:"refused,omitempty"`
+		Detail  string    `json:"detail,omitempty"`
 		Exit    int       `json:"exit"`
 		Started time.Time `json:"started,omitzero"`
 		Ended   time.Time `json:"ended"`
 		Box     string    `json:"box,omitempty"`
-	}{id, e.Reason, e.Refused, e.Exit, e.Started, e.Ended, e.Box})
+	}{id, e.Reason, e.Refused, e.Detail, e.Exit, e.Started, e.Ended, e.Box})
 	return string(raw)
 }

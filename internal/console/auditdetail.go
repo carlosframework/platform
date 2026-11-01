@@ -8,6 +8,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/carlosframework/platform/internal/interactive"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/runs"
 )
@@ -51,6 +52,27 @@ const (
 	auditRunNoExit   = "Run ended with no exit code recorded"
 )
 
+// Terminal session rows (RFS-6-C76 to C84, approved by Paul 2026-11-01),
+// beside the run rows they mirror. The end reasons are the box's words
+// for carlos logs (internal/host/interactive.go, RFS-6-C51 to C54 and
+// C69), repeated here because the console does not import the box.
+const (
+	auditSessionOpened        = "Opened a terminal running %s (%s)"
+	auditSessionOpenedBare    = "Opened a terminal running %s"
+	auditSessionExit          = "Terminal session ended with exit code %d"
+	auditSessionEndedBecause  = "Terminal session ended: %s"
+	auditSessionInterrupted   = "Terminal session was interrupted"
+	auditSessionNotOpened     = "No box opened the terminal session"
+	auditSessionCancelled     = "Terminal session was cancelled before it started"
+	auditSessionRefused       = "Terminal session was refused (%s)"
+	auditSessionEnded         = "Terminal session ended"
+	auditSessionIdleWords     = "30 minutes passed without a keystroke"
+	auditSessionLimitWords    = "it reached its 6 hour limit"
+	auditSessionHangupWords   = "the person's connection closed"
+	auditSessionLostWords     = "the box lost its connection to the console"
+	auditSessionReplacedWords = "a newer session on the same instance replaced it"
+)
+
 // The rows the formatter reads, and how it lays them out.
 const (
 	auditActionRunStart = "run-start"
@@ -83,7 +105,11 @@ func auditWhatOf(action, detail string) auditWhat {
 			w.JSON = buf.String()
 		}
 	}
-	switch text, ok := auditRunSentence(action, detail); {
+	text, ok := auditRunSentence(action, detail)
+	if !ok {
+		text, ok = auditSessionSentence(action, detail)
+	}
+	switch {
 	case ok:
 		w.Text = text
 	case w.JSON != "":
@@ -236,4 +262,99 @@ func auditRunEndSentence(outcome string, res *runs.Result, exitKnown bool) strin
 		s = fmt.Sprintf(auditRunTruncated, s)
 	}
 	return s
+}
+
+// The terminal session rows the console writes (apiinteractive.go).
+const (
+	auditActionSessionStart   = "interactive-start"
+	auditActionSessionEnd     = "interactive-end"
+	auditActionSessionRefused = "interactive-refused"
+)
+
+// auditSessionSentence is the sentence of a terminal session row whose
+// Detail reads as the JSON that row stores (interactiveStartDetail,
+// interactiveEndDetail, auditInteractiveRefused); ok is false for any
+// other row, and for one whose Detail does not read.
+func auditSessionSentence(action, detail string) (string, bool) {
+	switch action {
+	case auditActionSessionStart:
+		var d struct {
+			Argv    []string `json:"argv"`
+			Version string   `json:"version"`
+		}
+		if json.Unmarshal([]byte(detail), &d) != nil || len(d.Argv) == 0 {
+			return "", false
+		}
+		command := strings.Join(d.Argv, " ")
+		if d.Version == "" {
+			return fmt.Sprintf(auditSessionOpenedBare, command), true
+		}
+		return fmt.Sprintf(auditSessionOpened, command, d.Version), true
+	case auditActionSessionEnd:
+		var d struct {
+			Reason  string    `json:"reason"`
+			Refused string    `json:"refused"`
+			Detail  string    `json:"detail"`
+			Exit    int       `json:"exit"`
+			Started time.Time `json:"started"`
+			Ended   time.Time `json:"ended"`
+			Box     string    `json:"box"`
+		}
+		if json.Unmarshal([]byte(detail), &d) != nil || d.Reason == "" {
+			return "", false
+		}
+		return auditSessionEndSentence(d.Reason, d.Refused, d.Detail, d.Exit, d.Started, d.Ended, d.Box), true
+	case auditActionSessionRefused:
+		var d struct {
+			Detail string `json:"detail"`
+		}
+		if json.Unmarshal([]byte(detail), &d) != nil || d.Detail == "" {
+			return "", false
+		}
+		return fmt.Sprintf(auditSessionRefused, d.Detail), true
+	}
+	return "", false
+}
+
+// auditSessionEndSentence is an interactive-end row's sentence: how the
+// session ended (interactive.End's reasons), then, for a command that
+// exited, how long it ran and on which box, as a run-end row reads.
+func auditSessionEndSentence(reason, refused, words string, exit int, started, ended time.Time, box string) string {
+	because := func(w string) string { return fmt.Sprintf(auditSessionEndedBecause, w) }
+	switch reason {
+	case interactive.EndIdle:
+		return because(auditSessionIdleWords)
+	case interactive.EndLimit:
+		return because(auditSessionLimitWords)
+	case interactive.EndHangup:
+		return because(auditSessionHangupWords)
+	case interactive.EndLost:
+		return because(auditSessionLostWords)
+	case interactive.EndReplaced:
+		return because(auditSessionReplacedWords)
+	case interactive.EndInterrupted:
+		if words != "" {
+			return because(words)
+		}
+		return auditSessionInterrupted
+	case interactive.EndExpired:
+		return auditSessionNotOpened
+	case interactive.EndCancelled:
+		return auditSessionCancelled
+	case interactive.EndRefused:
+		if refused == "" {
+			return auditSessionEnded
+		}
+		return fmt.Sprintf(auditSessionRefused, refused)
+	case interactive.EndExited:
+		s := fmt.Sprintf(auditSessionExit, exit)
+		if !started.IsZero() && ended.After(started) {
+			s = fmt.Sprintf(auditRunAfter, s, ended.Sub(started).Round(time.Second))
+		}
+		if box != "" {
+			s = fmt.Sprintf(auditRunOn, s, box)
+		}
+		return s
+	}
+	return auditSessionEnded
 }

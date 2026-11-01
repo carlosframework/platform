@@ -144,6 +144,7 @@ var rootfsCopyIDs = []string{
 	// Plan 6's copy gaps, approved by Paul 2026-10-31
 	"RFS-6-C66", "RFS-6-C67", "RFS-6-C68", "RFS-6-C69",
 	"RFS-6-C70", "RFS-6-C71", "RFS-6-C72", "RFS-6-C73", "RFS-6-C74", "RFS-6-C75",
+	"RFS-6-C76", "RFS-6-C77", "RFS-6-C78", "RFS-6-C79", "RFS-6-C80", "RFS-6-C81", "RFS-6-C82", "RFS-6-C83", "RFS-6-C84",
 }
 
 // rootfsCopyStruck is every id the deck marks struck, pinned, so a row can
@@ -281,6 +282,9 @@ var rootfsCopyBuilt = []string{
 	// line (main.go), C21's three reasons, the signal line and the
 	// restore-failure line (interactive_cli.go)
 	"RFS-6-C70", "RFS-6-C71", "RFS-6-C72", "RFS-6-C73", "RFS-6-C74", "RFS-6-C75",
+	// The Activity sentences for terminal session rows (approved 2026-11-01;
+	// internal/console/auditdetail.go)
+	"RFS-6-C76", "RFS-6-C77", "RFS-6-C78", "RFS-6-C79", "RFS-6-C80", "RFS-6-C81", "RFS-6-C82", "RFS-6-C83", "RFS-6-C84",
 	// Plan 6 Task 13: carlos run -it and carlos console (run.go,
 	// interactive_cli.go, interactive_term_other.go); RFS-6-C27 is Task 10's
 	"RFS-6-C01", "RFS-6-C02", "RFS-6-C03", "RFS-6-C04", "RFS-6-C05", "RFS-6-C06", "RFS-6-C07", "RFS-6-C08",

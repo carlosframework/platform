@@ -18,6 +18,8 @@ Added 2026-10-31: RFS-6-C70 to C74, the copy gaps Plan 6 Task 13 left (Astra's P
 
 Added 2026-10-31: RFS-6-C75, the line for a terminal a session could not restore (Task 13 fix round 1, Astra's re-review). Paul approved it unchanged in his copy review on 2026-10-31. The gate's inventory and built list gained it in the same commit.
 
+Added 2026-11-01: RFS-6-C76 to C84, the Activity sentences for terminal session rows (they read "Recorded interactive-start" before), found when Paul checked the session audit rows after Plan 6's dev checklist. Paul approved all nine unchanged in his copy review on 2026-11-01.
+
 The rules:
 
 - A row is `pending` until Paul approves it in the copy review. His edits are
@@ -554,6 +556,15 @@ From the plan: Every string is human text the plan introduces. Existing approved
 | RFS-6-C73 | interactive_cli.go (sessionExit: RFS-6-C21's reason for an end code this CLI does not know, the code; added 2026-10-31, approved unchanged by Paul in his copy review 2026-10-31) | the box gave a reason this version of carlos does not know (%s) | approved |
 | RFS-6-C74 | interactive_cli.go (session: carlos got SIGTERM, SIGHUP or an outside SIGINT after the session started; the host, then the signal's name; exit 128+n; added 2026-10-31, approved unchanged by Paul in his copy review 2026-10-31) | %s: the session ended because carlos received %s | approved |
 | RFS-6-C75 | interactive_cli.go (restoreFailedMsg: printed to stderr when a session's terminal could not be restored, after the retry; the error; added 2026-10-31, approved unchanged by Paul in his copy review 2026-10-31) | carlos could not put your terminal back to normal: %v. run reset to fix it | approved |
+| RFS-6-C76 | internal/console/auditdetail.go (auditSessionSentence: interactive-start row's Activity sentence: the command, then the release; added 2026-11-01, approved unchanged by Paul in his copy review 2026-11-01) | Opened a terminal running %s (%s) | approved |
+| RFS-6-C77 | internal/console/auditdetail.go (auditSessionSentence: interactive-start row with no release recorded; added 2026-11-01, approved unchanged by Paul in his copy review 2026-11-01) | Opened a terminal running %s | approved |
+| RFS-6-C78 | internal/console/auditdetail.go (auditSessionSentence: interactive-end row for a command that exited; the run rows' after/on tails follow; added 2026-11-01, approved unchanged by Paul in his copy review 2026-11-01) | Terminal session ended with exit code %d | approved |
+| RFS-6-C79 | internal/console/auditdetail.go (auditSessionSentence: interactive-end row ended for a reason: RFS-6-C51 to C54, C69, or the box's own words; added 2026-11-01, approved unchanged by Paul in his copy review 2026-11-01) | Terminal session ended: %s | approved |
+| RFS-6-C80 | internal/console/auditdetail.go (auditSessionSentence: interactive-end row interrupted with no words recorded; added 2026-11-01, approved unchanged by Paul in his copy review 2026-11-01) | Terminal session was interrupted | approved |
+| RFS-6-C81 | internal/console/auditdetail.go (auditSessionSentence: interactive-end row no box opened; added 2026-11-01, approved unchanged by Paul in his copy review 2026-11-01) | No box opened the terminal session | approved |
+| RFS-6-C82 | internal/console/auditdetail.go (auditSessionSentence: interactive-end row cancelled before it started; added 2026-11-01, approved unchanged by Paul in his copy review 2026-11-01) | Terminal session was cancelled before it started | approved |
+| RFS-6-C83 | internal/console/auditdetail.go (auditSessionSentence: interactive-refused row (the console's sentence) and an interactive-end row the box refused (its code); added 2026-11-01, approved unchanged by Paul in his copy review 2026-11-01) | Terminal session was refused (%s) | approved |
+| RFS-6-C84 | internal/console/auditdetail.go (auditSessionSentence: interactive-end row with an end it does not know; added 2026-11-01, approved unchanged by Paul in his copy review 2026-11-01) | Terminal session ended | approved |
 
 ## Conflicts
 
