@@ -493,13 +493,13 @@
     .settings-nav a { white-space: nowrap; }
     .settings-content { padding: 1rem 1rem 0.25rem; }
     .flow-line { display: block; }
-    .flow-stage + .flow-stage { margin-top: 1.6rem; }
+    .flow-stage + .flow-stage { margin-top: 2.25rem; }
     .flow-stage + .flow-stage::before {
-      left: 1rem; top: -1.2rem; width: 0; height: 0.85rem;
+      left: 1rem; top: -1.75rem; width: 0; height: 0.85rem;
       border-top: 0; border-left: 1px dashed var(--wire);
     }
     .flow-stage + .flow-stage::after {
-      left: 1rem; top: -0.34rem; transform: translateX(-50%);
+      left: 1rem; top: -0.9rem; transform: translateX(-50%);
       border: 0.28rem solid transparent; border-bottom: 0; border-top-color: var(--wire);
       border-left-color: transparent;
     }
@@ -1044,10 +1044,30 @@
   .index-nav { display: flex; flex-direction: column; max-width: 32rem; margin: 0 0 2rem; border: 1px solid var(--rule); border-radius: var(--rst-radius); background: var(--bg); box-shadow: var(--shadow-module); overflow: hidden; }
   .index-nav a:last-child { border-bottom: 0; }
   .index-nav a {
-    display: flex; align-items: center; min-height: 2.75rem; box-sizing: border-box;
-    padding: 0.4rem 0.75rem; border-bottom: 1px solid var(--rule);
+    display: flex; align-items: center; box-sizing: border-box;
+    gap: 0.75rem; min-height: 3.75rem; padding: 0.75rem 0.875rem; border-bottom: 1px solid var(--rule);
     color: var(--ink); text-decoration: none; overflow-wrap: anywhere;
   }
+  .index-context { display: flex; align-items: center; gap: 0.875rem; max-width: 32rem; margin: 0.25rem 0 1.5rem; }
+  .index-context-copy { min-width: 0; }
+  .index-context h1 { margin: 0; }
+  .index-context .eyebrow { margin: 0 0 0.25rem; font-size: 0.7rem; overflow-wrap: anywhere; }
+  .index-meta { margin: 0.375rem 0 0; color: var(--muted); font-size: 0.8rem; overflow-wrap: anywhere; }
+  .index-meta code { font-size: 0.75rem; }
+  .app-mark { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 2rem; height: 2rem; border-radius: 0.6rem; font: 600 1rem/1 var(--mono); text-transform: uppercase; color: var(--accent-strong); background: var(--accent-soft); border: 1px solid var(--rack-edge); box-shadow: var(--shadow-raised); }
+  .app-mark .icon { width: 1rem; height: 1rem; }
+  .index-context > .app-mark { width: 2.75rem; height: 2.75rem; font-size: 1.25rem; }
+  .index-context-icon { display: flex; align-items: center; justify-content: center; flex: none; width: 2.75rem; height: 2.75rem; color: var(--accent-strong); background: var(--accent-soft); border: 1px solid var(--rack-edge); border-radius: 0.75rem; box-shadow: var(--shadow-raised); }
+  .index-context-icon .icon { width: 1.4rem; height: 1.4rem; }
+  .index-nav .index-icon { display: flex; align-items: center; justify-content: center; flex: none; width: 2rem; height: 2rem; border-radius: 0.5rem; background: light-dark(#f0e4ef, #382435); color: var(--accent-strong); box-shadow: inset 0 1px 0 var(--rst-depth-hl), 0 1px 1px var(--rst-depth-ambient); }
+  .index-nav .index-icon .icon { width: 1.125rem; height: 1.125rem; }
+  .index-label { flex: 1; min-width: 0; }
+  .index-chevron { display: flex; flex: none; color: var(--muted); opacity: 0.65; }
+  .index-chevron .icon { width: 1rem; height: 1rem; }
+  .index-nav :is(.index-key-fleet, .index-key-instances, .index-key-placement, .index-key-domains, .index-key-email) .index-icon { background: light-dark(#e4edf9, #1e3049); color: light-dark(#32629c, #9cbfee); }
+  .index-nav :is(.index-key-team, .index-key-availability, .index-key-protection, .index-key-storage) .index-icon { background: light-dark(#e1f0ed, #1b3833); color: light-dark(#28685e, #99d2c5); }
+  .index-nav :is(.index-key-settings, .index-key-general, .index-key-logs, .index-key-environments) .index-icon { background: light-dark(#ececf0, #2c2d34); color: var(--muted); }
+  .index-nav .index-key-delete .index-icon { background: light-dark(#f7e9e8, #3b2425); color: var(--bad); }
   /* The box clips to its rounded corners, so the end rows take the same
      curve (their background and focus ring follow it) and the ring sits
      3px inside, where the clip cannot reach it. */

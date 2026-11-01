@@ -10,7 +10,8 @@ import (
 )
 
 var (
-	indexLinkRE  = regexp.MustCompile(`<a id="nav-([^"]+)" href="([^"]+)"[^>]*>([^<]+)</a>`)
+	indexLinkRE  = regexp.MustCompile(`(?s)<a id="nav-([^"]+)" href="([^"]+)"[^>]*>(.*?)</a>`)
+	indexLabelRE = regexp.MustCompile(`<span class="index-label">([^<]+)</span>`)
 	mobileBackRE = regexp.MustCompile(`<div class="mobile-back"><a href="([^"]+)" rel="up">([^<]+)</a></div>`)
 	mobileHeadRE = regexp.MustCompile(`<h1 class="mobile-title">([^<]+)</h1>`)
 )
@@ -34,7 +35,11 @@ func indexRows(t *testing.T, body string) []indexRow {
 	}
 	var rows []indexRow
 	for _, m := range indexLinkRE.FindAllStringSubmatch(list, -1) {
-		rows = append(rows, indexRow{m[1], html.UnescapeString(m[2]), html.UnescapeString(m[3])})
+		label := indexLabelRE.FindStringSubmatch(m[3])
+		if len(label) != 2 {
+			t.Fatalf("index row %q has no label: %s", m[1], m[3])
+		}
+		rows = append(rows, indexRow{m[1], html.UnescapeString(m[2]), html.UnescapeString(label[1])})
 	}
 	return rows
 }
@@ -302,9 +307,9 @@ func TestPhoneViewStyle(t *testing.T) {
 	if blk := cssBlock(t, body, "body[data-view] header :is(.switcher, .brand, .account-links)"); !strings.Contains(blk, "display: none") {
 		t.Errorf("a phone account page still shows the header nav: %s", blk)
 	}
-	for _, sel := range []string{".index-nav a", ".mobile-back a"} {
-		if blk := cssBlock(t, body, sel); !strings.Contains(blk, "min-height: 2.75rem") {
-			t.Errorf("%s is under the 44px touch target: %s", sel, blk)
+	for sel, height := range map[string]string{".index-nav a": "3.75rem", ".mobile-back a": "2.75rem"} {
+		if blk := cssBlock(t, body, sel); !strings.Contains(blk, "min-height: "+height) {
+			t.Errorf("%s is missing its %s minimum touch target: %s", sel, height, blk)
 		}
 	}
 }

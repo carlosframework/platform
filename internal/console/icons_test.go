@@ -205,12 +205,13 @@ func TestVendoredIconsAreSelfContained(t *testing.T) {
 				t.Errorf("icon %q reaches outside the page (%q): %s", slug, bad, s)
 			}
 		}
-		// No width/height of their own: they size from the .icon CSS rule so
-		// one icon at a 0.9rem menu row and the same icon in body text are the
-		// same shape at two sizes, not two hand-tuned copies. (The leading
-		// space is what keeps stroke-width, a different thing entirely, out
-		// of this check.)
-		if strings.Contains(s, " width=") || strings.Contains(s, " height=") {
+		// CSS sizes the outer SVG. Shapes inside its viewBox, such as rect,
+		// need their own dimensions to draw the icon.
+		opening, _, ok := strings.Cut(s, ">")
+		if !ok {
+			t.Fatalf("icon %q has no opening SVG tag: %s", slug, s)
+		}
+		if strings.Contains(opening, " width=") || strings.Contains(opening, " height=") {
 			t.Errorf("icon %q hardcodes a size instead of sizing from the text: %s", slug, s)
 		}
 	}
