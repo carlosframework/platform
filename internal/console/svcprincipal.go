@@ -591,6 +591,22 @@ func (s *Server) allowCreate(p Principal, now time.Time) bool {
 	return s.cli.svcCreate.allow(principalKey(p), now)
 }
 
+// allowAppCreate is allowCreate for app creation, where an owner of the
+// ops account skips the person budget (#500). The budget is a ceiling on a
+// stolen token, and the platform owner's token already carries the whole
+// platform; their benchmark runs create dozens of apps a day on demo
+// accounts. Apps only: fleet names are global with no delete door, so
+// fleet creation keeps allowCreate as it is. A store error is not an
+// exemption, and an exempt create spends nothing.
+func (s *Server) allowAppCreate(p Principal, now time.Time) bool {
+	if p.Kind == PrincipalUser {
+		if role, err := s.store.Role(OpsAccountID, p.Address); err == nil && role == RoleOwner {
+			return true
+		}
+	}
+	return s.allowCreate(p, now)
+}
+
 // allowTemporaryCreate is /new-temporary's budget: one limiter for both
 // principal kinds, keyed like allowCreate (principalKey), separate from it
 // so neither kind of create spends the other's day.

@@ -16,6 +16,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -57,6 +58,25 @@ func openTestReg(t *testing.T, fx *consoleFixture) *registry.Registry {
 		t.Fatal(err)
 	}
 	return reg
+}
+
+// TestFleetCreateKeepsTheBudgetForOpsOwners: #500 lifted the app create
+// budget for ops owners, not the fleet one. Fleet names are global and
+// have no delete door, so paul (an ops owner) still stops at cliCreateBurst.
+func TestFleetCreateKeepsTheBudgetForOpsOwners(t *testing.T) {
+	fx, token := fleetFixture(t, "code-fleet-budget")
+	for i := 0; i < cliCreateBurst; i++ {
+		name := fmt.Sprintf("acme-%d", i)
+		if status, body := postJSON(t, fleetsURL(fx, fx.sqid)+"/new",
+			map[string]string{"name": name, "bucket": name + "-data"}, token); status != http.StatusOK {
+			t.Fatalf("create %s = %d %v, want 200", name, status, body)
+		}
+	}
+	status, body := postJSON(t, fleetsURL(fx, fx.sqid)+"/new",
+		map[string]string{"name": "acme-over", "bucket": "acme-over-data"}, token)
+	if status != http.StatusTooManyRequests {
+		t.Errorf("create %d+1 = %d %v, want 429", cliCreateBurst, status, body)
+	}
 }
 
 // TestFleetCreateListRoundTrip: create, then list, and the created fleet

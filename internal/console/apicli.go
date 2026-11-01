@@ -391,11 +391,12 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	addr := auditActor(p, acct)
-	// allowCreate picks the person or the service create budget from the
+	// allowAppCreate picks the person or the service create budget from the
 	// principal (svcprincipal.go) — a person keyed on the ADDRESS as before
 	// (a token-keyed counter is one the holder of several tokens resets at
-	// will), a service on its NAME, own budget from the operator's.
-	if !s.allowCreate(p, time.Now()) {
+	// will), a service on its NAME, own budget from the operator's. An
+	// ops-account owner has no limit (#500).
+	if !s.allowAppCreate(p, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests,
 			"app creation limit reached for today — use the console's New app form")
 		return

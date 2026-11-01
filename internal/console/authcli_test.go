@@ -675,6 +675,78 @@ func TestPersonBudgetsAreUnchanged(t *testing.T) {
 	}
 }
 
+// TestOpsOwnerSkipsTheCreateBudget is #500: an owner of the ops account
+// creates apps in any account of theirs past cliCreateBurst, because a
+// benchmark run signed in as the platform owner ran out of it. Owning some
+// other account is not enough: carol owns the same demo account and still
+// stops at the ordinary limit.
+func TestOpsOwnerSkipsTheCreateBudget(t *testing.T) {
+	fx := newConsoleFixture(t)
+	const demoID = 4242
+	if err := fx.st.CreateAccount(demoID, "cdef", "Demo", "paul@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	for _, addr := range []string{"paul@keymail.dev", "carol@keymail.dev"} {
+		if err := fx.st.AddMember(demoID, addr, RoleOwner, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	paul := cliToken(t, fx, "paul@keymail.dev", "code-ops-owner-budget")
+	for i := 0; i < cliCreateBurst+2; i++ {
+		name := fmt.Sprintf("bench-%d", i)
+		if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/cdef/new", map[string]string{"name": name}, paul); status != http.StatusOK {
+			t.Fatalf("ops owner create %d = %d %v, want no daily limit", i, status, out)
+		}
+	}
+	carol := cliToken(t, fx, "carol@keymail.dev", "code-demo-owner-budget")
+	for i := 0; i < cliCreateBurst; i++ {
+		name := fmt.Sprintf("carol-%d", i)
+		if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/cdef/new", map[string]string{"name": name}, carol); status != http.StatusOK {
+			t.Fatalf("demo owner create %d = %d %v", i, status, out)
+		}
+	}
+	status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/cdef/new", map[string]string{"name": "carol-over"}, carol)
+	if status != http.StatusTooManyRequests {
+		t.Errorf("demo owner create %d+1 = %d %v, want 429: only ops owners skip the limit", cliCreateBurst, status, out)
+	}
+}
+
+// TestOpsOwnerExemptionEndsWithOwnership: the exemption is read on every
+// create, so an ops owner who is removed from the ops account is back on
+// the ordinary budget at once. Exempt creates spent none of it.
+func TestOpsOwnerExemptionEndsWithOwnership(t *testing.T) {
+	fx := newConsoleFixture(t)
+	const demoID = 4242
+	if err := fx.st.CreateAccount(demoID, "cdef", "Demo", "dana@keymail.dev", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []int64{OpsAccountID, demoID} {
+		if err := fx.st.AddMember(id, "dana@keymail.dev", RoleOwner, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dana := cliToken(t, fx, "dana@keymail.dev", "code-ops-owner-removed")
+	for i := 0; i < cliCreateBurst+2; i++ {
+		name := fmt.Sprintf("exempt-%d", i)
+		if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/cdef/new", map[string]string{"name": name}, dana); status != http.StatusOK {
+			t.Fatalf("ops owner create %d = %d %v", i, status, out)
+		}
+	}
+	if err := fx.st.RemoveMember(OpsAccountID, "dana@keymail.dev"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < cliCreateBurst; i++ {
+		name := fmt.Sprintf("after-%d", i)
+		if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/cdef/new", map[string]string{"name": name}, dana); status != http.StatusOK {
+			t.Fatalf("create %d after removal = %d %v, want the whole budget left", i, status, out)
+		}
+	}
+	status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/cdef/new", map[string]string{"name": "after-over"}, dana)
+	if status != http.StatusTooManyRequests {
+		t.Errorf("create %d+1 after removal = %d %v, want 429", cliCreateBurst, status, out)
+	}
+}
+
 // TestTwoNamedServicesHaveSeparateBudgets is Minor 5 (Task 5 review): two
 // DIFFERENT named services in one account must not share a budget just
 // because they share an account — closing this alongside C32's empty-name
