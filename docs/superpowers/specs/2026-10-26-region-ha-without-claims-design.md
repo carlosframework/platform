@@ -701,6 +701,14 @@ S3 prices: LIST and PUT $0.005 per 1,000; GET $0.0004 per 1,000; DELETE free.
 | G4 | Other carloku.com regions go HA, one at a time: UK, US, AU, then IE | G3 accepted for seven days |
 | G5 | Any carloku.com region retires its old box (§13) | P4 and P5 each designed, reviewed, shipped and rehearsed on dev's N-box region (N-HA4); P6 rehearsed on dev |
 
+**Finish line and end goal (Paul, 2026-11-01).** The current finish line is G3: P1b-3, P2 and P3 built, drilled on dev (G1, G2), then the first carloku.com region goes HA. The end goal is G5: adding a bigger box to a region and draining the old one is routine, and each app sees a few seconds of held requests (§13 step 2), not an outage. A box swap, a resize, a box failure and region growth all become that one operation. Once G3 is reached, work carries on to G5. It needs, beyond this spec's plans:
+- the operator migration slice (N-HA7), so hosts that were not born HA can join;
+- P4 and P5 (N-box offline moves and seed import), designed with their owners;
+- P6, the retirement runbook, rehearsed on dev;
+- storage fencing, its own design (N-HA9). It is the precondition for any takeover faster than the dead holder's lease, after a crash as well as on a planned swap, so it is part of the end goal and is designed alongside P4 and P5.
+
+A self-hosted deployment gets the same only once it runs a current release on the nested layout.
+
 ## 20. Observability and alerts
 
 - **Infrastructure:** the load balancer's `UnHealthyHostCount > 0` for 10 minutes and `HealthyHostCount < box_count` for 25 minutes; `EligibleBoxes < box_count` for 25 minutes, missing as breaching; `GroupInServiceInstances < desired`; abandoned lifecycle hooks; the termination queue's oldest message over 10 minutes.
