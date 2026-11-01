@@ -1045,6 +1045,7 @@ var claimFixtures = map[string]claimFixture{
 		do:   claimForm("/a/bab/apps/new", "name", "claim-web-new"),
 	}},
 	"route POST /a/{sqid}/apps/new/region":       claimRead("answers a region guess as JSON; writes nothing"),
+	"route POST /a/{sqid}/apps/{app}/star":       claimNonApp("the viewer's own bookmark in app_stars, keyed by account, person and app lifetime; reads the app row, writes nothing of the app's"),
 	"route POST /a/{sqid}/delete":                claimNonApp("deletes an account only when it holds no app: AppCount is re-checked before the step-up and DeleteAccount refuses otherwise"),
 	"route POST /a/{sqid}/errors/level":          claimNonApp("the account-level error log level (telemetry account record)"),
 	"route POST /a/{sqid}/fleets/{fleet}/detach": claimNonApp("detaches a fleet box in the registry; places no app"),
@@ -1246,6 +1247,27 @@ var claimFixtures = map[string]claimFixture{
 		apps:  claimRefs("bab/tmp-claim-keep"),
 		setup: func(t *testing.T, cx *claimCase) { cx.temporary(t, "tmp-claim-keep") },
 		do:    claimForm("/a/bab/apps/tmp-claim-keep/keep"),
+	}},
+	// The app list's Extend form (applist.go): setAppTTL's lock, settle and
+	// conditional update, from the current expiry.
+	"route POST /a/{sqid}/apps/{app}/extend": {door: &claimDoor{
+		apps:  claimRefs("bab/tmp-claim-extend"),
+		setup: func(t *testing.T, cx *claimCase) { cx.temporary(t, "tmp-claim-extend") },
+		do:    claimForm("/a/bab/apps/tmp-claim-extend/extend", "days", "7"),
+		check: func(t *testing.T, cx *claimCase, open bool) string {
+			l, err := cx.st.AppLife(OpsAccountID, "tmp-claim-extend")
+			if err != nil || l == nil {
+				return fmt.Sprintf("read the row: %v", err)
+			}
+			moved := l.ExpiresAt > time.Now().Add(5*24*time.Hour).Unix()
+			switch {
+			case open && !moved:
+				return "the open extension did not move the expiry"
+			case !open && moved:
+				return "the expiry moved while the app was closed under a foreign exclusive operation"
+			}
+			return ""
+		},
 	}},
 	// Account transfer is refused for every app on an enabled console
 	// (claimUnsupported); the world is one where it would otherwise run.

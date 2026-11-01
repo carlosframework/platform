@@ -639,6 +639,24 @@ var claimNonAppProbes = map[string]claimProbe{
 			return ""
 		},
 	},
+	"route POST /a/{sqid}/apps/{app}/star": {
+		do:     claimFormReply("/a/bab/apps/kass/star", "starred", "true"),
+		status: http.StatusSeeOther, loc: "/a/bab/",
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			l, err := cx.st.AppLife(OpsAccountID, "kass")
+			if err != nil || l == nil {
+				return fmt.Sprintf("read kass: %v", err)
+			}
+			stars, err := cx.st.StarredLifetimes(OpsAccountID, claimFxOwner)
+			if err != nil {
+				return err.Error()
+			}
+			if !stars[l.Lifetime] {
+				return "kass was not starred for the owner"
+			}
+			return ""
+		},
+	},
 	"route POST /a/{sqid}/errors/level": {
 		do:     claimFormReply("/a/bab/errors/level", "level", "warn"),
 		status: http.StatusSeeOther, loc: "/a/bab/settings",

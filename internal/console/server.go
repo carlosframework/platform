@@ -2009,6 +2009,10 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.registerRoute("POST /a/{sqid}/apps/{app}/rename", s.handleAppRename)
 	s.registerRoute("POST /a/{sqid}/apps/{app}/region", s.handleAppRegionSet)
 	s.registerRoute("POST /a/{sqid}/apps/{app}/keep", s.handleAppKeep)
+	// The app list's star (any member, the viewer's own) and Extend form
+	// (owners) (applist.go).
+	s.registerRoute("POST /a/{sqid}/apps/{app}/star", s.handleAppStar)
+	s.registerRoute("POST /a/{sqid}/apps/{app}/extend", s.handleAppExtend)
 	s.registerRoute("POST /a/{sqid}/apps/{app}/delete", s.handleAppDelete)
 	s.registerRoute("POST /a/{sqid}/apps/{app}/move", s.handleAppMoveAccount)
 	// The control-plane flag's two directions, both browser-only and both
@@ -2437,7 +2441,15 @@ type page struct {
 	planAcctID int64
 	FlashErr   string // one-shot error notice
 
-	Apps          []appRow      // account home
+	Apps []appRow // account home
+	// The account home's lists (applist.go): Apps after the q filter
+	// (AppFilter), split into the viewer's starred apps, the other permanent
+	// apps and the other temporary apps. Apps stays every live app.
+	StarredApps   []appRow
+	RegularApps   []appRow
+	TemporaryApps []appRow
+	AppFilter     string
+	AppListCopy   appListCopy
 	Detail        *AppView      // /a/{sqid}/apps/{app}
 	Versions      []VersionView // app page: shipped releases, newest first
 	Tags          []release.Tag // releases tab: every tag this app has cut, changelog and all
@@ -2818,6 +2830,10 @@ type appRow struct {
 	// Elsewhere RC-15's counts of its instances in other regions.
 	Region    appRegionFacts
 	Elsewhere []regionCount
+	// Starred is the viewer's own star (applist.go). ExpiresAt is a
+	// temporary app's expiry, zero for a permanent app.
+	Starred   bool
+	ExpiresAt time.Time
 }
 
 func (s *Server) render(w http.ResponseWriter, status int, name string, p page) {
@@ -2825,6 +2841,7 @@ func (s *Server) render(w http.ResponseWriter, status int, name string, p page) 
 	p.BrowserRestartCopy = approvedBrowserRestartCopy
 	p.MismatchCopy = approvedMismatchCopy
 	p.SigninCopy = approvedSigninView
+	p.AppListCopy = approvedAppListCopy
 	s.chrome(&p)
 	if s.writeTemplate(w, status, name, p) != nil {
 		return
@@ -4058,6 +4075,12 @@ func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
 			row.Region = s.regionFactsFor(acct, v.App, v.routeFleet, true)
 			row.Elsewhere = elsewhereCounts(v.Routes, acct.Sqid, row.Region)
 			p.Apps = append(p.Apps, row)
+		}
+		// The viewer's stars, the expiries and the q filter (applist.go).
+		if err := s.fillAppLists(&p, acct, addr, r.URL.Query().Get("q")); err != nil {
+			log.Printf("console: app list %s: %v", acct.Sqid, err)
+			s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read your apps. Please try again.")
+			return
 		}
 	}
 	// The Trash link, and only when there is something in it. Best-effort: a

@@ -18,6 +18,23 @@
 </div>
 <p class="small"><a href="{{.Nav}}/apps/{{.Detail.App}}/settings/pipeline">Release pipeline</a> — the channels a
 release moves through, and what each one takes to promote onto.</p>
+{{if not .ExpiresAt.IsZero}}
+<h2>{{.AppListCopy.Expires}}</h2>
+<p><time datetime="{{.ExpiresAt.Format "2006-01-02T15:04:05Z07:00"}}">{{fmtTime .ExpiresAt}}</time></p>
+{{if .IsOwner}}
+<form method="post" action="{{.Base}}/apps/{{.Detail.App}}/extend" class="settings-row">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <label for="extend-days">{{.AppListCopy.Extend}}</label>
+  <select id="extend-days" name="days">
+    <option value="1">{{.AppListCopy.OneDay}}</option>
+    <option value="7" selected>{{.AppListCopy.SevenDays}}</option>
+    <option value="30">{{.AppListCopy.ThirtyDays}}</option>
+  </select>
+  <button type="submit" class="btn-sm">{{.AppListCopy.Extend}}</button>
+</form>
+<p class="small">{{.AppListCopy.ExtensionHelp}}</p>
+{{end}}
+{{end}}
 <h2>{{.RegionCopy.PickerLabel}}</h2>
 {{if .StoredRegion.Known}}
 <p>{{.StoredRegion.Sentence}}{{with .StoredRegion.SourceSentence}} {{.}}{{end}}</p>
