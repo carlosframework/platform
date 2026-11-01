@@ -493,6 +493,7 @@ func perfTargets(fx *consoleFixture) map[string][]perfTarget {
 		"/fleet/architecture":                       ok("/fleet/architecture"),
 		"GET /invite/{token}":                       ok("/invite/" + seeds.invite),
 		"GET /a/{sqid}/{$}":                         ok(fx.path("/")),
+		"GET /a/{sqid}/index":                       ok(fx.path("/index")),
 		"GET /a/{sqid}/apps/new":                    ok(fx.path("/apps/new")),
 		"GET /a/{sqid}/fleet":                       ok(fx.path("/fleet")),
 		"GET /a/{sqid}/fleet/byo":                   ok(fx.path("/fleet/byo")),
@@ -501,6 +502,8 @@ func perfTargets(fx *consoleFixture) map[string][]perfTarget {
 		"GET /a/{sqid}/team":                        ok(fx.path("/team")),
 		"GET /a/{sqid}/trash":                       ok(fx.path("/trash")),
 		"GET /a/{sqid}/apps/{app}":                  ok(app),
+		"GET /a/{sqid}/apps/{app}/index":            ok(app + "/index"),
+		"GET /a/{sqid}/apps/{app}/settings/index":   ok(app + "/settings/index"),
 		"GET /a/{sqid}/apps/{app}/instances/{host}": ok(app + "/instances/kass.carlosapp.dev"),
 		"GET /a/{sqid}/plan/keep":                   ok("/a/" + seeds.lapsed + "/plan/keep"),
 	}

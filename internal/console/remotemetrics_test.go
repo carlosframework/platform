@@ -93,7 +93,7 @@ func (tb *twoBoxes) noRemoteReadings(t *testing.T, bad ...string) {
 		t.Fatalf("the remote row carries a reading: %+v", m)
 	}
 	for _, path := range []string{"/apps/shop", "/apps/shop/instances", "/apps/shop/instances/" + remoteHost} {
-		body := tb.page(t, path)
+		body := stripSharedStyle(t, tb.page(t, path))
 		for _, b := range bad {
 			if strings.Contains(body, b) {
 				t.Fatalf("%s shows %q:\n%s", path, b, body)
