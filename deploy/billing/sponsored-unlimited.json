@@ -1,0 +1,19 @@
+{
+  "running_things": 2305843009213693951,
+  "sidecars_per_app": 2305843009213693951,
+  "idle_seconds": 9223372036,
+  "memory_tier": "default",
+  "awake_hours_month": 2305843009213693951,
+  "disk_bytes": 2305843009213693951,
+  "storage_bytes": 2305843009213693951,
+  "storage_self_serve": true,
+  "email_per_day": 2305843009213693951,
+  "bandwidth_bytes_month": 2305843009213693951,
+  "custom_domains": true,
+  "fleets": true,
+  "min_schedule_seconds": 1,
+  "history_days": 106751,
+  "rate_client_share": 1000000,
+  "rate_per_second": 1000000,
+  "rate_burst": 1000000
+}

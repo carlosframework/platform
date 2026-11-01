@@ -1,0 +1,23 @@
+{
+  "version": "2026-11-01-v1",
+  "status": "approved",
+  "catalog_version": "2026-10-20-v1",
+  "default_currency": "usd",
+  "currencies": ["usd", "eur", "gbp"],
+  "country_currency": {
+    "eur": ["AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR", "DE", "GR", "HU", "IE", "IT", "LV", "LT", "LU", "MT", "NL", "PL", "PT", "RO", "SK", "SI", "ES", "SE"],
+    "gbp": ["GB"]
+  },
+  "plans": {
+    "personal": {"usd": 2800, "eur": 2400, "gbp": 2200},
+    "community": {"usd": 600, "eur": 500, "gbp": 450},
+    "business": {"usd": 6000, "eur": 5000, "gbp": 4500}
+  },
+  "packs": {
+    "apps": {"usd": 1200, "eur": 1000, "gbp": 900},
+    "disk": {"usd": 3600, "eur": 3100, "gbp": 2800},
+    "storage": {"usd": 1200, "eur": 1000, "gbp": 900},
+    "email": {"usd": 2400, "eur": 2100, "gbp": 1900},
+    "bandwidth": {"usd": 4800, "eur": 4100, "gbp": 3800}
+  }
+}

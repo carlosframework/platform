@@ -73,6 +73,10 @@ func TestMain(m *testing.M) {
 	if filepath.Base(os.Args[0]) == "aws" {
 		os.Exit(fakeAWS(os.Args[1:]))
 	}
+	// The fake stripe CLI for scripts/stripe-setup.sh (stripesetup_script_test.go).
+	if filepath.Base(os.Args[0]) == "stripe" {
+		os.Exit(fakeStripe(os.Args[1:]))
+	}
 	// The GeoIP verifier verb: openGeoIP re-runs its own binary to verify
 	// the override in a child process, and under `go test` that binary is
 	// this one.
