@@ -123,7 +123,27 @@ func execRootfsLaunch(dataDir, rootLaunch string, role instancectl.Role, inst st
 	if err != nil {
 		return refused("%v", err)
 	}
-	return execFn(argv0, root.Argv, MergeRootfsEnv(root.Env, tenant.Env))
+	return execFn(argv0, root.Argv, withDefaultHome(MergeRootfsEnv(root.Env, tenant.Env)))
+}
+
+// DefaultRootfsHome is the HOME a rootfs process gets when neither the
+// image's config, the app nor the instance sets one. Docker and the OCI
+// runtimes always give a process a HOME. Without one, Ruby's Dir.home asks
+// getlogin_r, which answers ENODEV on a session's terminal because every
+// instance template hides /dev/pts, so `carlos console` on a Rails app
+// stopped at start (rootfs Plan 6 Task 15, dev). /tmp is writable by every
+// process of the instance; the image itself is read-only.
+const DefaultRootfsHome = "/tmp"
+
+// withDefaultHome is env with HOME=DefaultRootfsHome appended when no
+// entry names HOME. A HOME that is set, even to "", is kept.
+func withDefaultHome(env []string) []string {
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "HOME=") {
+			return env
+		}
+	}
+	return append(env, "HOME="+DefaultRootfsHome)
 }
 
 // ResolveRootfsCommand resolves argv0 inside the image by Plan 1's rule

@@ -45,6 +45,8 @@ Every process of the instance gets the same environment: web, the workers and re
 
 - CARLOS_HOST, CARLOS_REGION, CARLOS_CONTROL_SOCKET and CARLOS_PURGE mean what they mean for a binary instance, as [What an instance is started with](/docs/cli#what-an-instance-is-started-with) says.
 
+- HOME is /tmp unless the image or the app sets it.
+
 ## Health
 
 web must answer GET / on CARLOS_SOCKET with a status below 500 within 120 seconds of starting. Until it does, the instance does not serve and its workers do not start.

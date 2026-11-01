@@ -53,7 +53,8 @@ func rootfsApps2WriteCensusInventory() []censusEntry {
 		censusEntry{"internal/instanceexec/exit.go", "parseExitArgs", "key-site", "lit:instances", "fa4b37d7203a51f29f7783aa741cfee2210c42a32c2a664b1bb8a23afeda958e"},
 		censusEntry{"internal/instanceexec/probe.go", "ownTreesCheck", "key-site", "lit:instances", "b185ad889c0b7661b1dac7c85c7d5ff7fb5bd2596c4a44d67867c9aa64ea8b8a"},
 		censusEntry{"internal/instanceexec/probe.go", "symlinkChecks", "key-site", "lit:instances", "ae6456ea50d360fc3c6967d8e9b7bcb0523e93365674e3c4c292ff2698110ced"},
-		censusEntry{"internal/instanceexec/exec_rootfs.go", "execRootfsLaunch", "key-site", "lit:instances", "047b129f61f6e9ebd737754ace0d0d58873c66845473af13402afbd725cfb630"},
+		// Re-digested for rootfs-default-home (census-ruling-rootfs-default-home, 2026-11-01): the merged env passes through withDefaultHome (HOME=/tmp when no entry names HOME). Same single ReadBeneath of the tenant launch file under instances/<iid>; no write.
+		censusEntry{"internal/instanceexec/exec_rootfs.go", "execRootfsLaunch", "key-site", "lit:instances", "6c16958b78174f2c5f58a6ce7b3d8edbe77df4d2cdef0f7505a66546d2f414b9"},
 		censusEntry{"internal/instanceexec/probe_rootfs.go", "foreignInstance", "key-site", "lit:instances", "c4d5b15bdef79937583a9b149d8dc971af6be15b8b161c5083719c9ce6825568"},
 	)
 }

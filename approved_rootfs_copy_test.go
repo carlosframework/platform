@@ -21,7 +21,7 @@ import (
 const rootfsCopyRecordPath = "docs/superpowers/plans/2026-10-24-rootfs-apps-copy.md"
 
 // Canonical ids only: two digits from C01 to C99, three digits from C100
-// (Plan 4 runs to RFS-4-C146). No leading zero on a three-digit id, no C00.
+// (Plan 4 runs to RFS-4-C146; RFS-4-C147 is the rootfs-default-home follow-up). No leading zero on a three-digit id, no C00.
 var rootfsCopyIDPattern = regexp.MustCompile(`^RFS-[1-6]-C(0[1-9]|[1-9][0-9]{1,2})$`)
 
 // rootfsCopyIDs is the deck's inventory, pinned as a literal list in the
@@ -82,7 +82,7 @@ var rootfsCopyIDs = []string{
 	"RFS-4-C33", "RFS-4-C34", "RFS-4-C35", "RFS-4-C36",
 	"RFS-4-C37", "RFS-4-C38", "RFS-4-C39", "RFS-4-C40",
 	"RFS-4-C41", "RFS-4-C42", "RFS-4-C43", "RFS-4-C44",
-	"RFS-4-C45", "RFS-4-C46", "RFS-4-C47", "RFS-4-C48",
+	"RFS-4-C45", "RFS-4-C46", "RFS-4-C47", "RFS-4-C147", "RFS-4-C48",
 	"RFS-4-C49", "RFS-4-C50", "RFS-4-C51", "RFS-4-C52",
 	"RFS-4-C53", "RFS-4-C54", "RFS-4-C55", "RFS-4-C56",
 	"RFS-4-C57", "RFS-4-C58", "RFS-4-C59", "RFS-4-C60",
@@ -248,6 +248,8 @@ var rootfsCopyBuilt = []string{
 	// Task 8b: carlos ship --check --env (ship_rootfs.go, docs/site/cli.md);
 	// C145 is Task 9's, in rails.md
 	"RFS-4-C141", "RFS-4-C142", "RFS-4-C143", "RFS-4-C144", "RFS-4-C146",
+	// rootfs-default-home (2026-11-01): HOME is /tmp unless set (docs/site/rootfs.md)
+	"RFS-4-C147",
 	// Plan 4 Task 9: the Rails guide, the Laravel and Django notes, and the Guides nav (docs/site/rails.md, laravel-and-django.md, nav.json)
 	"RFS-4-C63", "RFS-4-C64", "RFS-4-C65", "RFS-4-C66", "RFS-4-C67", "RFS-4-C68", "RFS-4-C69", "RFS-4-C70",
 	"RFS-4-C71", "RFS-4-C72", "RFS-4-C73", "RFS-4-C74", "RFS-4-C75", "RFS-4-C76", "RFS-4-C77", "RFS-4-C78",

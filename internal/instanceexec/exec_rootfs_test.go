@@ -627,3 +627,46 @@ func TestBinaryTrampolineRefusesARootfsLaunchFileAndTheReverse(t *testing.T) {
 		t.Fatalf("the rootfs shape ran a schema-1 launch file: %v", err)
 	}
 }
+
+// A rootfs process always has a HOME, as under Docker and the OCI
+// runtimes. Without one Ruby's Dir.home asks getlogin_r, which answers
+// ENODEV on a session's terminal because /dev/pts is hidden, and
+// `carlos console` on a Rails app stopped at start (Plan 6 Task 15, dev).
+// A HOME the image's config, the app or the instance sets is kept.
+func TestRootfsLaunchGivesAProcessAHome(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		manifest   map[string]string
+		tenantHome string
+		want       string
+	}{
+		{"none set", nil, "", DefaultRootfsHome},
+		{"the manifest's", map[string]string{"HOME": "/rails"}, "", "/rails"},
+		{"the instance's", nil, "/srv/home", "/srv/home"},
+		{"set empty", map[string]string{"HOME": ""}, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRootfsExecFixture(t)
+			if tc.tenantHome != "" {
+				f.tenant.Env = append(f.tenant.Env, "HOME="+tc.tenantHome)
+				f.writeTenant(t)
+			}
+			env := map[string]string{"PATH": f.imagePath("app") + ":" + f.imagePath("usr/bin")}
+			for k, v := range tc.manifest {
+				env[k] = v
+			}
+			f.writeRoot(t, instancectl.RootfsLaunch{Schema: 1, Host: f.host, Process: "web", Argv: []string{"serve"}, Env: env, Version: "v1", Digest: f.digest})
+			var c captured
+			if err := execRootfsLaunch(f.dataDir, f.rootLaunch, instancectl.RoleRun, f.iid, c.exec); err != nil {
+				t.Fatal(err)
+			}
+			got, ok := envMap(c.env)["HOME"]
+			if !ok || got != tc.want {
+				t.Errorf("HOME = %q (set %v), want %q", got, ok, tc.want)
+			}
+			if dups := duplicateKeys(c.env); len(dups) > 0 {
+				t.Errorf("duplicate env keys %v", dups)
+			}
+		})
+	}
+}

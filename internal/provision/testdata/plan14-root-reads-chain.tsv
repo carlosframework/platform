@@ -54,3 +54,4 @@ plan14-root-reads-rootfs-apps-6.tsv	c86929d08b9b2038fa103d1c7311ab2958e7100e92dc
 plan14-root-reads-devbox-macos.tsv	67b54b219f990c3dcfe32c6ffb11a80a4ca3898aec060fe9f4450e21098af714
 plan14-root-reads-fix-set-aside-exdev.tsv	f9d3016cc6803338f9db19311f3f598e20c37c8a19e111a3dabf4741dabe1b19
 plan14-root-reads-durability-3a-escrow.tsv	03a92257beb9b8aac421559e247d191bd69f28a0b26243397a1344a90d59fc2a
+plan14-root-reads-rootfs-default-home.tsv	7a0a3da3d6fe7e3c77abb22676db000af2a276c3d13ccae0f038190f51287ed5
