@@ -598,6 +598,7 @@ func TestRootfsCreateIsNeverBornHA(t *testing.T) {
 		t.Fatalf("stored record %+v; want rootfs-v1 and not HA", rec)
 	}
 	// The control: kass, a binary app, in the same HA home.
+	haEmptyHomeData(t, fx.srv)
 	enableInstances(t, fx, "kass", provision.Manifest{Schema: 1, App: "kass", Domain: "example.com", Channel: "stable"})
 	if code, _, out := rawReq(t, http.MethodPost, instancesURL(fx, fx.sqid, "kass"), token, `{"host":"kass.example.com"}`); code != http.StatusCreated {
 		t.Fatalf("kass create = %d %s", code, out)

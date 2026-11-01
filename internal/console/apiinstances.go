@@ -2183,6 +2183,10 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		jsonError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if ref := s.haCreateShapeRefusal(rec); ref != nil {
+		jsonError(w, ref.Status, ref.Msg)
+		return
+	}
 	// Binding into an OWNED environment (team-scoped credentials §3): a
 	// person's explicit scope, and the floor barrier for everyone. After
 	// the private-storage policy has stamped the final environment, so a
@@ -2250,6 +2254,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// every validation above, and BEFORE the store walk below, so a refused
 	// create never provisions a bucket either.
 	if ref := s.leftoverReplicaRefusal(r.Context(), leftoverCreate{
+		HAData: s.shouldStampHA(rec) && !seeded && rec.DerivesPaths(),
 		logTag: "api instances create " + acct.Sqid + "/" + app,
 		host:   host, region: region, pool: rec.Pool,
 		exists: func(ctx context.Context) (bool, error) {

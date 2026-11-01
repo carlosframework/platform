@@ -749,17 +749,24 @@ func (s *Server) settingsDomains(ctx context.Context, acct *Account, app string,
 		if i, ok := have[strings.ToLower(c.Host)]; ok {
 			out[i].Claimed = true
 			out[i].State, out[i].Reason, out[i].Detail = state(c)
+			if c.Regional() && len(s.cfg.RegionIngress) > 0 {
+				out[i].Guidance, out[i].Detail = s.configuredRegionalGuidance(ctx, c)
+			}
 			if c.Pending {
-				out[i].Guidance = verifyGuidance(s.domainChallenge(c.Host, c.Account))
+				proof := verifyGuidance(s.domainChallenge(c.Host, c.Account))
+				if c.Regional() && len(s.cfg.RegionIngress) > 0 {
+					out[i].Guidance = strings.TrimSpace(proof + " " + out[i].Guidance)
+				} else {
+					out[i].Guidance = proof
+				}
 			}
 			continue
 		}
 		dv := claimDomainView(c.Host, s.dnsTargets(ctx))
-		if c.Regional() {
-			// Not the single-edge advice: see domainItem.
-			dv.Guidance = regionalDNSGuidance(c.Host)
-		}
 		dv.State, dv.Reason, dv.Detail = state(c)
+		if c.Regional() {
+			dv.Guidance, dv.Detail = s.configuredRegionalGuidance(ctx, c)
+		}
 		if c.Pending {
 			// The proof comes first: until it is published nothing else on
 			// the row can take effect (#215).

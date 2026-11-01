@@ -105,6 +105,9 @@ func (s *Server) handleAPIDomainPlacementsGet(w http.ResponseWriter, r *http.Req
 	if !s.teamClaimSnapshotInScope(w, r, ctx, c, "api domain placements") {
 		return
 	}
+	if s.refuseConfiguredPlacements(w, r.WithContext(ctx), *c) {
+		return
+	}
 	now := time.Now()
 	var (
 		snap     edgesfile.Snapshot
@@ -485,7 +488,7 @@ func (s *Server) handleAPIDomainPlacementsPut(w http.ResponseWriter, r *http.Req
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
-	set, ref := s.placementsBindings(ctx, acct, app, in.Placements)
+	set, ref := s.placementsBindings(ctx, acct, app, host, in.Placements)
 	if ref != nil {
 		jsonError(w, ref.Status, ref.Msg)
 		return
@@ -692,7 +695,7 @@ func onceProver(prove func() bool) func() bool {
 // kind), not a replica, not fleet-placed, not TCP-backed (Addr or Addrs).
 // A host that is not one answers RD-20 whatever the reason, so the door
 // says nothing of other apps' and accounts' instances. Sorted by nothing: body order is kept.
-func (s *Server) placementsBindings(ctx context.Context, acct *Account, app string, in []placementIn) ([]domains.Placement, *doorRefusal) {
+func (s *Server) placementsBindings(ctx context.Context, acct *Account, app, host string, in []placementIn) ([]domains.Placement, *doorRefusal) {
 	if len(in) == 0 || len(in) > domains.MaxPlacements {
 		return nil, &doorRefusal{http.StatusBadRequest, placementsCountMsg}
 	}
@@ -737,6 +740,14 @@ func (s *Server) placementsBindings(ctx context.Context, acct *Account, app stri
 		tcp := len(rec.AddrsOrDefault()) > 0
 		if !ok || rec.Region != b.Region || rec.KindOrDefault() != "instance" || rec.Role != "" || fleet || tcp {
 			return nil, &doorRefusal{http.StatusBadRequest, placementsNotInstanceMsg(b.Host, named[i])}
+		}
+	}
+	if len(s.cfg.RegionIngress) > 0 {
+		for _, b := range set {
+			rec := byHost[b.Host]
+			if rec.HA || s.haRegion(b.Region) {
+				return nil, &doorRefusal{http.StatusConflict, s.configuredPlacementGuidance(host)}
+			}
 		}
 	}
 	return set, nil
@@ -1023,4 +1034,86 @@ func heartbeatLists(boxes []status.Box, now time.Time, keys ...string) bool {
 		}
 	}
 	return false
+}
+
+const configuredRegionalDetail = "Regional placement details are not available in this view."
+
+func (s *Server) configuredPlacementGuidance(host string) string {
+	return fmt.Sprintf("Placement readiness for %s is unavailable here. For DNS, use the configured public ingress addresses: %s.", host, strings.Join(s.edgeIPs(context.Background()), ", "))
+}
+
+// ingressTargetRecord shares regional domain target reads within a view
+// request, including failed reads. Write validation supplies its own records.
+func (s *Server) ingressTargetRecord(ctx context.Context, acct, app, host string) (*provision.Record, error) {
+	return memoize(ctx, "ingress-target:"+acct+"/"+app+"/"+host, func() (*provision.Record, error) {
+		rec, _, err := s.readRecord(ctx, acct, app, host)
+		return rec, err
+	})
+}
+
+// configuredPlacementBlocked runs only after the claim's authorization and
+// team gates. A missing record has no immutable flag, but the active region
+// still applies. Regional claims need no record read to establish that gate.
+func (s *Server) configuredPlacementBlocked(ctx context.Context, c domains.Claim) (bool, error) {
+	if len(s.cfg.RegionIngress) == 0 {
+		return false, nil
+	}
+	if c.Regional() {
+		for _, pl := range c.Placements {
+			if s.haRegion(pl.Region) {
+				return true, nil
+			}
+		}
+		for _, pl := range c.Placements {
+			rec, err := s.ingressTargetRecord(ctx, c.Account, c.App, pl.Host)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return false, err
+			}
+			if rec != nil && (rec.HA || s.haRegion(rec.Region)) {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+	target := c.Route
+	if target == "" {
+		target = c.Host
+	}
+	rec, err := s.ingressTargetRecord(ctx, c.Account, c.App, target)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return rec != nil && (rec.HA || s.haRegion(rec.Region)), nil
+}
+
+func (s *Server) refuseConfiguredPlacements(w http.ResponseWriter, r *http.Request, c domains.Claim) bool {
+	blocked, err := s.configuredPlacementBlocked(r.Context(), c)
+	if err != nil {
+		jsonError(w, http.StatusServiceUnavailable, placementsUnreadableMsg)
+		return true
+	}
+	if blocked {
+		jsonError(w, http.StatusConflict, s.configuredPlacementGuidance(c.Host))
+		return true
+	}
+	return false
+}
+
+// configuredRegionalGuidance degrades only this row on a failed read. A
+// single-mode row must retain its DNS records without reading its target.
+func (s *Server) configuredRegionalGuidance(ctx context.Context, c domains.Claim) (string, string) {
+	if !c.Regional() {
+		return "", ""
+	}
+	blocked, err := s.configuredPlacementBlocked(ctx, c)
+	if blocked || err != nil {
+		return s.configuredPlacementGuidance(c.Host), configuredRegionalDetail
+	}
+	return regionalDNSGuidance(c.Host), regionalStateDetail
 }

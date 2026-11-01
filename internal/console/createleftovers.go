@@ -11,13 +11,15 @@
 // console's data bucket still holds an LTX file, and refuse on uncertainty
 // when the bucket cannot be read.
 //
-// The gap, stated plainly: the check only sees THIS console's region. A
+// For legacy creates the check only sees THIS console's region. A
 // record homed in another region, placed on a customer fleet, or run in a
 // pool is created unchecked, because its data lives somewhere this console's
 // role cannot read (resolveReplica's residency rules). Leftovers in this region under a
 // host created elsewhere are not seen either, and a later move of that
 // instance into this region would land on top of them. A console with no
-// data bucket configured checks nothing.
+// data bucket configured checks nothing. Plain HA data creates instead require
+// home, unpooled data with a bounded whole-prefix proof and retain the staging
+// check. Uninspectable home data fails closed; remote and pooled data is refused.
 
 package console
 
@@ -67,10 +69,15 @@ func (s *Server) leftoverCheckApplies(region, pool string) bool {
 // S3 client.) The slash litestream adds is also what keeps app.example.co
 // from seeing app.example.com's files.
 func (s *Server) hostHoldsReplicaData(ctx context.Context, host string) (bool, error) {
-	for _, prefix := range []string{
+	return s.replicaPrefixesHoldData(ctx,
 		activator.HibernatePrefix(s.cfg.HibernatePrefix, host),
 		strings.TrimSuffix(activator.MovesPrefix(host), "/"),
-	} {
+	)
+}
+
+// replicaPrefixesHoldData keeps one level walker for HA and legacy callers.
+func (s *Server) replicaPrefixesHoldData(ctx context.Context, prefixes ...string) (bool, error) {
+	for _, prefix := range prefixes {
 		rd, err := s.dbReplica(ctx, prefix)
 		if err != nil {
 			return false, fmt.Errorf("replica client for %s: %w", prefix, err)
@@ -103,6 +110,7 @@ func anyLTXFile(ctx context.Context, rd replicaReader, level int) (bool, error) 
 
 // leftoverCreate is one create as the rail needs it.
 type leftoverCreate struct {
+	HAData             bool   // prospective plain HA socket, before stamping
 	logTag             string // "api instances create <sqid>/<app>"
 	host, region, pool string
 	// exists reads the record this create would write.
@@ -134,7 +142,7 @@ type leftoverCreate struct {
 // some of. The door must likewise take a fresh budget for its write after
 // this returns.
 func (s *Server) leftoverReplicaRefusal(parent context.Context, c leftoverCreate) *doorRefusal {
-	if !s.leftoverCheckApplies(c.region, c.pool) {
+	if !c.HAData && !s.leftoverCheckApplies(c.region, c.pool) {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(parent, instanceStoreTimeout)
@@ -147,14 +155,41 @@ func (s *Server) leftoverReplicaRefusal(parent context.Context, c leftoverCreate
 	if exists {
 		return &c.duplicate
 	}
-	held, err := s.hostHoldsReplicaData(ctx, c.host)
+	unsure := c.unsure
+	taken := c.taken
+	var held bool
+	if c.HAData {
+		name := s.offlineName(c.region)
+		if s.homeRegionIn(c.region) != "" || c.pool != "" {
+			return &doorRefusal{http.StatusConflict, fmt.Sprintf("high availability data creation is not available yet in %s. use the console's home region without a pool.", name)}
+		}
+		unsure = fmt.Sprintf("could not check this instance's data in %s. nothing was created. try again. persistent failures may require an operator to check home data access.", name)
+		if s.cfg.SeedData == nil || !s.leftoverCheckApplies(c.region, c.pool) {
+			return &doorRefusal{http.StatusServiceUnavailable, unsure}
+		}
+		prefix := activator.HibernatePrefix(s.cfg.HibernatePrefix, c.host) + "/"
+		class, proofErr := firstHALeftover(ctx, s.cfg.SeedData, prefix)
+		if proofErr != nil {
+			log.Printf("console: %s: HA prefix check for %s: %v", c.logTag, c.host, proofErr)
+			return &doorRefusal{http.StatusServiceUnavailable, unsure}
+		}
+		if class != "" {
+			return &doorRefusal{http.StatusConflict, fmt.Sprintf("%s still holds %s from a deleted instance. choose another address, or ask an operator to purge it.", c.host, class)}
+		}
+		// The whole-prefix proof covered every instance level. Move staging
+		// remains a separate prefix and must still be checked at all levels.
+		held, err = s.replicaPrefixesHoldData(ctx, strings.TrimSuffix(activator.MovesPrefix(c.host), "/"))
+		taken = fmt.Sprintf("%s still holds replica from a deleted instance. choose another address, or ask an operator to purge it.", c.host)
+	} else {
+		held, err = s.hostHoldsReplicaData(ctx, c.host)
+	}
 	if err != nil {
 		log.Printf("console: %s: leftover replica check for %s: %v", c.logTag, c.host, err)
-		return &doorRefusal{http.StatusServiceUnavailable, c.unsure}
+		return &doorRefusal{http.StatusServiceUnavailable, unsure}
 	}
 	if held {
 		log.Printf("console: %s: refused: %s still holds replica data from a deleted record (#199); purge it to free the host", c.logTag, c.host)
-		return &doorRefusal{http.StatusConflict, c.taken}
+		return &doorRefusal{http.StatusConflict, taken}
 	}
 	return nil
 }

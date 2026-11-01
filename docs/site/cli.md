@@ -1012,6 +1012,10 @@ working. Use `carlos env set` for a value that is meant to be empty.
 
 ### carlos instances
 
+In an active high availability region, a non-hibernating binary socket create is refused with status 400 before the instance or its data is created. The refusal does not apply to resident rootfs instances. A binary socket import gets the same refusal before import work begins. A hibernating import keeps the existing status 409 refusal.
+
+If earlier data remains for the address, the create is refused with status 409. The message names only the fixed class of data found: lock, files, replica or other. Choose another address, or ask an operator to purge the old data. If home data cannot be checked, the create is refused with status 503 before any write. Try again. A non-home or pooled high availability data create is refused with status 409 because that data cannot be checked here. Use the console's home region without a pool.
+
 An app's instances are the places it actually runs. `carlos instances enable`
 is the app's opt-in to provisioning, and until it is set the API refuses to
 create anything. After that, `create`, `list`, `delete`, `set-upstreams`,
@@ -1445,6 +1449,14 @@ carlos domains placements --app shop --set ie=shop-ie.example.net --set uk=shop-
 A regional domain has to be new. A hostname already attached as an ordinary domain is refused, and so is one that a catch-all already covers. To make an attached hostname regional, detach it first, then set its placements again. `--wildcard` and `--catchall` are set when the domain is created and cannot be changed afterwards. To change them, detach it first, then set its placements again.
 
 Each instance stays separate, with its own data, backups and hostname. Path prefixes, static sites and fleet placements are not supported on a regional domain.
+
+When the deployment uses configured regional ingress, set `CONSOLE_REGION_INGRESS` to the complete deployment-wide set of public ingress IP addresses. Keep `PLATFORM_EDGE_IPS` aligned with that same public set. Every `PLATFORM_EDGE_IPS` entry must be a public ingress address. A platform box EIP can qualify if it is public ingress.
+
+Before rolling the console, validate the complete `CONSOLE_REGION_INGRESS` value. Verify that the agents accept the same addresses through `PLATFORM_EDGE_IPS` before setting `CONSOLE_REGION_INGRESS`. Set the console ingress before any group box publishes an edges file.
+
+With configured ingress, DNS guidance uses A records for both apexes and subdomains. `carlos domains placements` refuses configured high availability placements while regional placement readiness is unavailable. The refusal names the configured public ingress addresses and does not list member addresses.
+
+The root CLI help still says that `carlos domains placements` shows the addresses to point DNS at for each region. That help remains unchanged. The configured-ingress refusal limits that promise until regional placement readiness is available.
 
 ### carlos features
 
@@ -2919,6 +2931,8 @@ carlos system host-env seed --deployment prod --region ie --kms-key alias/carlos
 Seeding needs ssm:GetParametersByPath and ssm:PutParameter on the deployment's two parameter paths, and kms:Encrypt and kms:Decrypt on its configuration key.
 
 ### carlos move
+
+Moves into or out of an active high availability region are refused before staging, stopping or other move state is written. Imports into an active high availability region are refused before import data is written. An immutable high availability record remains refused even after the region setting is turned off. Static records are exempt only from this new regional refusal. Existing seed, runtime, shape and immutable-record refusals still apply. Operations that already started can finish or be cleaned up.
 
 Moves one instance to another region. The instance keeps serving while its
 data is copied, then goes offline for the cut. If the new region cannot start

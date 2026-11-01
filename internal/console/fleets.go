@@ -878,8 +878,19 @@ func (s *Server) placeAppTarget(ctx context.Context, acct *Account, app, target 
 	if block := placeSeedBlock(recs); block != "" {
 		return http.StatusConflict, provision.SeedMoveSentence(block)
 	}
-	if ha := placeHABlock(recs); ha != nil {
-		return http.StatusConflict, haMoveSentence(s.offlineName(ha.Region))
+	// A normalized no-op is not a transfer. Keep the proof from this strict
+	// read so the later re-list cannot exempt a newly appeared HA record.
+	noops := make(map[string]bool)
+	var changed []provision.Record
+	for _, rec := range recs {
+		if s.homeRegionIn(rec.Region) == s.homeRegionIn(target) {
+			noops[rec.Host] = true
+		} else {
+			changed = append(changed, rec)
+		}
+	}
+	if block := s.placeHABlock(changed, target); block != "" {
+		return http.StatusConflict, haMoveSentence(block)
 	}
 	// A move never re-seals (spec §5.5): an app with a sealed value its new
 	// boxes cannot open is refused, before anything is written, with the
@@ -950,6 +961,9 @@ func (s *Server) placeAppTarget(ctx context.Context, acct *Account, app, target 
 		}
 		host, ok := strings.CutSuffix(rest, ".json")
 		if !ok || host == "" {
+			continue
+		}
+		if noops[host] {
 			continue
 		}
 		if err := provision.SetRecordRegion(ctx, s.cfg.Releases, acct.Sqid, app, host, target); err != nil {

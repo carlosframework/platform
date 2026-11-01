@@ -452,6 +452,10 @@ func serve() {
 	// Before the server exists: every door that seals reads this switch.
 	appconfig.SetBoundSealing(secretsEnvelopeV2())
 	geoReader := consoleGeoReader(strings.TrimSpace(os.Getenv("CONSOLE_GEOIP_DB")))
+	regionalIngress, err := regionIngress(os.Getenv)
+	if err != nil {
+		log.Fatal(err)
+	}
 	cfg := console.Config{
 		Origin:   origin,
 		Keymail:  envOr("CONSOLE_KEYMAIL", "https://keymail.dev"),
@@ -510,6 +514,7 @@ func serve() {
 		ReleasePub:                pub,
 		Key:                       key,
 		EdgeIPs:                   edgeIPs(),
+		RegionIngress:             regionalIngress,
 		SecretsPub:                secretsPub(),
 		AppsDomain:                appsDomain(),
 		AppsDomainAliasAccounts:   strings.FieldsFunc(os.Getenv("CONSOLE_APPS_DOMAIN_ALIAS_ACCOUNTS"), func(r rune) bool { return r == ',' || r == ' ' }),
@@ -1986,4 +1991,9 @@ func planCatalog() (*plans.Catalog, error) {
 		return nil, nil
 	}
 	return plans.LoadCatalog(path)
+}
+
+// regionIngress validates the complete DNS list before NewServer or a listener.
+func regionIngress(getenv func(string) string) ([]string, error) {
+	return console.ParseRegionIngress(getenv("CONSOLE_REGION_INGRESS"))
 }

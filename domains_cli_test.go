@@ -1255,3 +1255,43 @@ func TestRunDomainsPlacementsPublishedExamples(t *testing.T) {
 		t.Fatalf("ran %d published write examples, want both", writes)
 	}
 }
+
+func TestDomainsPlacementsConfiguredIngressRefusal(t *testing.T) {
+	const msg = "Placement readiness for shop.example.com is unavailable here. For DNS, use the configured public ingress addresses: 192.0.2.90."
+	fc := newFakeDomainsConsole(t)
+	fc.putStatus, fc.putBody = http.StatusConflict, `{"error":"`+msg+`"}`
+	home := t.TempDir()
+	creds := filepath.Join(home, "credentials")
+	writeTestCredential(t, creds, fc.ts.URL)
+	// Exercise both existing client doors, including the command's fatal-error printing.
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/placements") {
+			w.WriteHeader(http.StatusConflict)
+			json.NewEncoder(w).Encode(map[string]string{"error": msg})
+			return
+		}
+		fc.ts.Config.Handler.ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+	writeTestCredential(t, creds, ts.URL)
+	bin := buildCarlos(t)
+	for _, set := range []bool{false, true} {
+		args := []string{"domains", "placements", "-app", "tito", "-account", "bab"}
+		if set {
+			args = append(args, "-set", "ie=shop-ie.example.net")
+		}
+		args = append(args, "shop.example.com")
+		cmd := exec.Command(bin, args...)
+		cmd.Env = carlosTestEnv(t, "CARLOS_CREDENTIALS="+creds, "CARLOS_DEPLOYMENT_BUCKET=", "CARLOS_DEPLOYMENT_DIR=")
+		cmd.Dir = home
+		out, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), msg) {
+			t.Fatalf("CLI = %v %s", err, out)
+		}
+		for _, bad := range []string{"DNS-ready", "203.0.113.10", "BOX", "TARGET"} {
+			if strings.Contains(string(out), bad) {
+				t.Fatalf("CLI advertised member table: %s", out)
+			}
+		}
+	}
+}

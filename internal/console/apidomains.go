@@ -1454,7 +1454,7 @@ func (s *Server) domainItem(ctx context.Context, c domains.Claim, readings map[s
 		// region's visitors to every edge. A wildcard's delegation CNAME is
 		// not a pointing record, and stays: without it the delegation check
 		// below can say "missing" with nothing to create.
-		item.Guidance = regionalDNSGuidance(c.Host)
+		item.Guidance, item.Detail = s.configuredRegionalGuidance(ctx, c)
 		item.Records = delegationRecords(c.Host, c.Wildcard, s.delegationZone)
 	case item.DNSStatus != "pointing" && item.DNSStatus != "unresolved":
 		item.Guidance = domainGuidance(c.Host, targets)

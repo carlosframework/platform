@@ -109,6 +109,7 @@ var movesCopyIDs = []string{
 	"MV-O178",
 	"MV-O179", "MV-O180", "MV-O181", "MV-O182", "MV-O183", "MV-O184", "MV-O185", "MV-O186", "MV-O187", "MV-O188", "MV-O189",
 	"MV-O190", "MV-O191", "MV-O192",
+	"MV-O193",
 }
 
 // copyRow is one row of the record. The File cell is the file the sentence is

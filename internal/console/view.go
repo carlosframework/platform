@@ -9,6 +9,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"sort"
@@ -159,19 +160,11 @@ func (d DomainView) Explain() string {
 // only on a deployment that STEERS (multi-region ingress spec, Part 4) —
 // the steering hostname a non-apex host may CNAME to instead.
 type DNSTargets struct {
-	// EdgeIPs is PLATFORM_EDGE_IPS unioned with the deployment's live fold
-	// of every box's edges file (Server.edgeIPs). nil is legal: guidance
-	// then says "this deployment's edge IP" rather than inventing an
-	// address.
-	//
-	// Once a deployment steers, this list must name EVERY armed edge's EIP,
-	// not just the local box's: the DNS check that stamps "pointing"
-	// compares a resolved address against it, and a steered name resolves
-	// to whichever edge the resolver is nearest. The fold is what makes
-	// that true without the operator re-setting an env var on every box
-	// each time a region arms — and it is the SAME fold the domains
-	// reconcile pass judges "pointing" with, so what a member is told to do
-	// and what the platform then grades them on cannot drift apart.
+	// ConfiguredIngress suppresses legacy steering and names the public union.
+	ConfiguredIngress bool
+	// EdgeIPs is the DNS-only union chosen by Server.edgeIPs: static public
+	// ingress when configured, otherwise PLATFORM_EDGE_IPS plus live boxes.
+	// nil retains the legacy generic guidance.
 	EdgeIPs []string
 	// SteeringHost is the deployment's steering hostname (edge.<apps-domain>,
 	// itself latency-routed with one record per armed edge). "" — every
@@ -180,22 +173,10 @@ type DNSTargets struct {
 	SteeringHost string
 }
 
-// domainGuidance is the point-your-DNS-here instruction a custom host that
-// is not pointing at this deployment yet gets shown — shared by domainView
-// (a routed custom host) and claimDomainView (a claim with no route yet), so
-// the two rows never drift into different wording for the same instruction.
-//
-// With steering armed the CNAME is the RECOMMENDED form for a subdomain:
-// it inherits the steering hostname's latency records and its health
-// checks, so visitors reach the nearest healthy edge and a dead edge stops
-// being handed out within ~90s. An apex cannot carry a CNAME at all (the
-// spec's honesty rule, Part 4: "apexes cannot CNAME, so apex guidance
-// remains A-records-to-all-EIPs — round-robin without latency bias,
-// documented as such in attach guidance"), so an apex is told the truth
-// about what its A records do rather than being offered an impossible
-// option. Apex-ness is decided by the public suffix list, not by counting
-// labels: "example.co.uk" is an apex and "app.example.com" is not, and both
-// have three.
+// domainGuidance is shared by routed and claim-only custom domains. Ingress
+// mode uses only the configured public A-record union; legacy steering still
+// offers a CNAME for subdomains. The public suffix list decides apexes, where
+// a CNAME cannot coexist with the zone's SOA and NS records.
 func domainGuidance(host string, t DNSTargets) string {
 	target := "this deployment's edge IP"
 	if len(t.EdgeIPs) > 0 {
@@ -203,14 +184,16 @@ func domainGuidance(host string, t DNSTargets) string {
 	}
 	aRecord := "Point an A record for " + host + " at " + target + "."
 	switch {
+	case t.ConfiguredIngress:
+		if isApexDomain(host) {
+			return fmt.Sprintf("%s is an apex domain and cannot use a CNAME. Point its A record at the configured public ingress addresses: %s. Checks run every few minutes.", host, target)
+		}
 	case t.SteeringHost == "":
 		// No steering: exactly the sentence this deployment has always shown.
 	case isApexDomain(host):
 		aRecord += " " + host + " is an apex domain and cannot carry a CNAME, so its A records round-robin across the edges without latency bias."
 	default:
-		aRecord = "Point a CNAME for " + host + " at " + t.SteeringHost +
-			" — visitors then reach the nearest healthy edge, and a failed edge is withdrawn automatically." +
-			" An A record at " + target + " works too, but round-robins without latency bias."
+		aRecord = fmt.Sprintf("Point a CNAME for %s at %s. The steering service chooses a healthy edge. An A record for %s at %s also works. It distributes requests across the listed edges without choosing by location.", host, t.SteeringHost, host, target)
 	}
 	return aRecord + " Checks run every few minutes."
 }

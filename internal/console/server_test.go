@@ -1662,13 +1662,13 @@ func TestDomainGuidanceSteering(t *testing.T) {
 		{"unsteered, no edge IPs", "kass.training", DNSTargets{},
 			"Point an A record for kass.training at this deployment's edge IP. Checks run every few minutes."},
 		{"steered subdomain is offered the CNAME", "www.kass.training", steered,
-			"Point a CNAME for www.kass.training at edge.oncarlos.com — visitors then reach the nearest healthy edge, and a failed edge is withdrawn automatically. An A record at 203.0.113.7, 198.51.100.9 works too, but round-robins without latency bias. Checks run every few minutes."},
+			"Point a CNAME for www.kass.training at edge.oncarlos.com. The steering service chooses a healthy edge. An A record for www.kass.training at 203.0.113.7, 198.51.100.9 also works. It distributes requests across the listed edges without choosing by location. Checks run every few minutes."},
 		{"steered apex keeps A records, honestly", "kass.training", steered,
 			"Point an A record for kass.training at 203.0.113.7, 198.51.100.9. kass.training is an apex domain and cannot carry a CNAME, so its A records round-robin across the edges without latency bias. Checks run every few minutes."},
 		{"multi-label public suffix is still an apex", "kass.co.uk", steered,
 			"Point an A record for kass.co.uk at 203.0.113.7, 198.51.100.9. kass.co.uk is an apex domain and cannot carry a CNAME, so its A records round-robin across the edges without latency bias. Checks run every few minutes."},
 		{"three labels under a plain TLD is a subdomain", "app.kass.co.uk", steered,
-			"Point a CNAME for app.kass.co.uk at edge.oncarlos.com — visitors then reach the nearest healthy edge, and a failed edge is withdrawn automatically. An A record at 203.0.113.7, 198.51.100.9 works too, but round-robins without latency bias. Checks run every few minutes."},
+			"Point a CNAME for app.kass.co.uk at edge.oncarlos.com. The steering service chooses a healthy edge. An A record for app.kass.co.uk at 203.0.113.7, 198.51.100.9 also works. It distributes requests across the listed edges without choosing by location. Checks run every few minutes."},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

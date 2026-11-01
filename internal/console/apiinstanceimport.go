@@ -116,7 +116,7 @@ func (s *Server) beginImport(w http.ResponseWriter, r *http.Request, c seedCreat
 		return
 	}
 	// RHA-P1a-C2: no import into an HA region, before any write.
-	if s.refuseHAImport(w, c.rec.Region) {
+	if s.refuseHAImport(w, &c.rec) {
 		return
 	}
 	if s.cfg.SeedData == nil || s.cfg.HibernateBucket == "" {
@@ -388,7 +388,7 @@ func (s *Server) handleAPIImportUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	seed := rec.Seed
-	if s.refuseHAImport(w, rec.Region) {
+	if s.refuseHAImport(w, rec) {
 		return
 	}
 	if ref := staleUploadRefusal(host, rec, seed.ID); ref != nil {
@@ -715,7 +715,7 @@ func (s *Server) handleAPIImportStopped(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	if s.refuseHAImport(w, rec.Region) {
+	if s.refuseHAImport(w, rec) {
 		return
 	}
 	if rec.Seed.State != seeds.StateUploaded {

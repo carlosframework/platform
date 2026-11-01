@@ -58,22 +58,30 @@ func haImportSentence(name string) string {
 	return fmt.Sprintf("%s has high availability turned on. imports into it are not available yet", name)
 }
 
-// refuseHAMove answers a move of a host whose record is HA with C1, on the
-// record's flag alone (not a box switch). Every move door calls it straight
-// after refuseSeedMove, before any write.
-func (s *Server) refuseHAMove(w http.ResponseWriter, rec *provision.Record) bool {
+// haTransferRegion names the first blocked boundary. The immutable flag
+// survives switch-off; static records are exempt only from regional checks.
+func (s *Server) haTransferRegion(rec *provision.Record, to string) string {
+	from := s.homeRegionIn(rec.Region)
+	to = s.homeRegionIn(to)
 	if rec.HA {
-		jsonError(w, http.StatusConflict, haMoveSentence(s.offlineName(rec.Region)))
-		return true
+		return s.offlineName(from)
 	}
-	return false
+	if from == to || rec.KindOrDefault() == "static" {
+		return ""
+	}
+	if s.haRegion(from) {
+		return s.offlineName(from)
+	}
+	if s.haRegion(to) {
+		return s.offlineName(to)
+	}
+	return ""
 }
 
-// refuseHAImport answers an import into an HA region with C2, before any
-// write. region is the record's (the target) region.
-func (s *Server) refuseHAImport(w http.ResponseWriter, region string) bool {
-	if s.haRegion(region) {
-		jsonError(w, http.StatusConflict, haImportSentence(s.offlineName(region)))
+// refuseHAImport also honours an immutable flag after region switch-off.
+func (s *Server) refuseHAImport(w http.ResponseWriter, rec *provision.Record) bool {
+	if rec.HA || s.haRegion(rec.Region) {
+		jsonError(w, http.StatusConflict, haImportSentence(s.offlineName(rec.Region)))
 		return true
 	}
 	return false
@@ -128,16 +136,14 @@ func placeSeedBlock(recs []provision.Record) string {
 	return ""
 }
 
-// placeHABlock is the place's HA rule (RHA-P1a-C1): the first record of
-// the app that is HA, nil when none is. A place re-homes it, and an HA host
-// does not move.
-func placeHABlock(recs []provision.Record) *provision.Record {
+// placeHABlock checks only records whose normalized region will change.
+func (s *Server) placeHABlock(recs []provision.Record, to string) string {
 	for i := range recs {
-		if recs[i].HA {
-			return &recs[i]
+		if region := s.haTransferRegion(&recs[i], to); region != "" {
+			return region
 		}
 	}
-	return nil
+	return ""
 }
 
 // placeRootfsBlock is the place's runtime rule: true when any record of the

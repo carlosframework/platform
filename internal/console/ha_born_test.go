@@ -63,7 +63,11 @@ func TestCreateStampsBornHA(t *testing.T) {
 		}
 		return rec
 	}
-	if rec := create("ha.shop.example.com", "ie"); !rec.HA {
+	if c, _, out := rawReq(t, http.MethodPost, u, token, `{"host":"remote.shop.example.com","region":"ie"}`); c != http.StatusConflict || errorText(out) != "high availability data creation is not available yet in ie. use the console's home region without a pool." {
+		t.Fatalf("remote HA create = %d %s", c, out)
+	}
+	haEmptyHomeData(t, fx.srv)
+	if rec := create("ha.shop.example.com", "ie"); !rec.HA || rec.Region != "" {
 		t.Fatal("a host created in an HA region is not stamped")
 	}
 	if rec := create("legacy.shop.example.com", "uk"); rec.HA {
@@ -215,13 +219,16 @@ func TestStaticRecordIsNotStampedAndDoesNotBlockAMove(t *testing.T) {
 		t.Fatalf("static record = %+v, %v; want unstamped", rec, err)
 	}
 	for _, p := range []string{"/move/offline", "/move"} {
-		c, _, out := rawReq(t, http.MethodPost, u+"/"+staticHost+p, w.token, `{"region":"uk"}`)
-		if strings.Contains(out, "high availability") {
-			t.Fatalf("%s refused a static record as HA: %d %s", p, c, out)
+		for _, dest := range []string{"uk", "ie"} {
+			c, _, out := rawReq(t, http.MethodPost, u+"/"+staticHost+p, w.token, `{"region":"`+dest+`"}`)
+			if strings.Contains(out, "high availability") {
+				t.Fatalf("%s refused a static record as HA: %d %s", p, c, out)
+			}
 		}
 	}
 	// And an instance record made in the same console is stamped, so the
 	// check above is the kind's doing.
+	haEmptyHomeData(t, w.fx.srv)
 	if c, _, out := rawReq(t, http.MethodPost, u, w.token, `{"host":"inst.shop.example.com","region":"ie"}`); c != http.StatusCreated {
 		t.Fatalf("instance create = %d %s", c, out)
 	}

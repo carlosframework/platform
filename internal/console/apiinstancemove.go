@@ -424,7 +424,7 @@ func (s *Server) legacyHandleAPIInstanceMoveRequest(w http.ResponseWriter, r *ht
 	if !ok {
 		return
 	}
-	if s.refuseSeedMove(w, rec) || s.refuseRootfsMove(w, rec) || s.refuseHAMove(w, rec) {
+	if s.refuseSeedMove(w, rec) || s.refuseRootfsMove(w, rec) {
 		return
 	}
 	// A replica is refused at the request only (G14): moveGate also fronts
@@ -444,6 +444,10 @@ func (s *Server) legacyHandleAPIInstanceMoveRequest(w http.ResponseWriter, r *ht
 	to := s.homeRegionIn(region)
 	if region == "" || !provision.ValidRegion(to) {
 		jsonError(w, http.StatusBadRequest, "invalid region")
+		return
+	}
+	if block := s.haTransferRegion(rec, to); block != "" {
+		jsonError(w, http.StatusConflict, haMoveSentence(block))
 		return
 	}
 	// A move to the HOME region ("" after normalization) has no armed-edges
@@ -580,7 +584,7 @@ func (s *Server) handleAPIInstanceMoveRequest(w http.ResponseWriter, r *http.Req
 	if !ok {
 		return
 	}
-	if s.refuseSeedMove(w, rec) || s.refuseRootfsMove(w, rec) || s.refuseHAMove(w, rec) {
+	if s.refuseSeedMove(w, rec) || s.refuseRootfsMove(w, rec) {
 		return
 	}
 	// Host-claim consoles start the move under the app's admission: the
@@ -621,6 +625,10 @@ func (s *Server) handleAPIInstanceMoveRequest(w http.ResponseWriter, r *http.Req
 	to := s.homeRegionIn(region)
 	if region == "" || !provision.ValidRegion(to) {
 		jsonError(w, http.StatusBadRequest, "invalid region")
+		return
+	}
+	if block := s.haTransferRegion(rec, to); block != "" {
+		jsonError(w, http.StatusConflict, haMoveSentence(block))
 		return
 	}
 	// Ruling R1 (home part 2): a move into the home region is admitted only

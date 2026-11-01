@@ -663,6 +663,9 @@ type Config struct {
 	// point-your-DNS-here guidance. nil is legal: guidance then says
 	// "this deployment's edge IP" instead of inventing an address.
 	EdgeIPs []string
+	// RegionIngress is the complete deployment-wide public DNS ingress set.
+	// It never grants proxy trust. Nonempty disables all live-box folding.
+	RegionIngress []string
 	// SecretsPub is the deployment's CARLOS_SECRETS_PUBKEY, served (never
 	// used) by the CLI config door so `carlos secrets set` can seal
 	// client-side with `carlos auth login` alone. Public material by
@@ -1564,20 +1567,26 @@ func (s *Server) chrome(p *page) {
 // point DNS. ctx is the caller's request: a fold refresh it waits for is
 // counted against that request (see foldedEdgeIPs).
 func (s *Server) dnsTargets(ctx context.Context) DNSTargets {
+	if len(s.cfg.RegionIngress) > 0 {
+		return DNSTargets{EdgeIPs: s.edgeIPs(ctx), ConfiguredIngress: true}
+	}
 	return DNSTargets{EdgeIPs: s.edgeIPs(ctx), SteeringHost: s.steeringHost}
 }
 
-// edgeIPs is the deployment's edge addresses as this console will tell a
-// member to point at: the operator's configured list UNIONED with the live
-// fold, configured addresses first.
-//
-// Union, not replacement, in both directions. A console whose bucket read
-// fails still offers PLATFORM_EDGE_IPS rather than none — an empty guidance
-// string is worse than a partial one. And a multi-region deployment's other
-// edges appear even though this console's env var predates them, which is
-// the whole point: the same set the domains reconcile pass now judges
-// "pointing" against, so guidance and verdict cannot disagree.
+// edgeIPs is the DNS address union. Configured ingress is deployment-wide:
+// it suppresses every box file, including non-HA regions. Agents must already
+// recognize this public set through PLATFORM_EDGE_IPS before it is enabled.
+// Unset ingress preserves the legacy fold and its shared cache.
 func (s *Server) edgeIPs(ctx context.Context) []string {
+	if len(s.cfg.RegionIngress) > 0 {
+		var out []string
+		for _, ip := range append(append([]string(nil), s.cfg.EdgeIPs...), s.cfg.RegionIngress...) {
+			if !slices.Contains(out, ip) {
+				out = append(out, ip)
+			}
+		}
+		return out
+	}
 	out := append([]string(nil), s.cfg.EdgeIPs...)
 	for _, ip := range s.foldedEdgeIPs(ctx) {
 		if ip != "" && !slices.Contains(out, ip) {

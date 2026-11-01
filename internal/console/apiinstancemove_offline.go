@@ -502,7 +502,7 @@ func (s *Server) offlineClaimEvidence(ctx context.Context, d offlineDoor) *offli
 // claims may have changed since the stage.
 func (s *Server) offlineBeginChecks(w http.ResponseWriter, r *http.Request, d offlineDoor) (string, offlineFleet, bool) {
 	rec, host := d.rec, d.host
-	if s.refuseSeedMove(w, rec) || s.refuseRootfsMove(w, rec) || s.refuseHAMove(w, rec) {
+	if s.refuseSeedMove(w, rec) || s.refuseRootfsMove(w, rec) {
 		return "", offlineFleet{}, false
 	}
 	if rec.Role != "" {
@@ -532,6 +532,10 @@ func (s *Server) offlineBeginChecks(w http.ResponseWriter, r *http.Request, d of
 	to := s.homeRegionIn(region)
 	if region == "" || !provision.ValidRegion(to) {
 		jsonError(w, http.StatusBadRequest, "invalid region")
+		return "", offlineFleet{}, false
+	}
+	if block := s.haTransferRegion(rec, to); block != "" {
+		jsonError(w, http.StatusConflict, haMoveSentence(block))
 		return "", offlineFleet{}, false
 	}
 	if to == rec.Region {
