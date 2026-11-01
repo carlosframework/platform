@@ -38,7 +38,7 @@ The rules (the same as the analytics on-ramp deck,
 
 | id | where | old | new | checked by | status |
 | --- | --- | --- | --- | --- | --- |
-| PT-C01 | templates/appnav.html (tab) | (new) | Protection | gate | approved |
+| PT-C01 | mobilenav.go (shared tab and mobile navigation label) | (new) | Protection | gate | approved |
 | PT-C02 | templates/app_protection.html (watching headline) | (new) | In the last {days} days, {caught} requests to this app looked like attacks. Protection is recording them and letting them through while we check it never stops a real visitor. | TestProtectionTabRendersHeadline | approved |
 | PT-C03 | templates/app_protection.html (blocking headline) | (new) | In the last {days} days, protection blocked {blocked} requests to this app. | TestProtectionTabBlockingHeadline | approved |
 | PT-C04 | templates/app_protection.html (mixed headline) | (new) | In the last {days} days, protection blocked {blocked} requests to this app and recorded {watched} more. | TestProtectionTabMixedHeadline | approved |

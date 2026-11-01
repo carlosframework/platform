@@ -689,6 +689,7 @@ func (s *Server) renderInviteConfirm(w http.ResponseWriter, r *http.Request, add
 	p.Title = billingCopy["confirm.title"]
 	p.AppName = acct.Name
 	p.ActiveNav = "team"
+	p.mobileParentSection("team")
 	p.Confirm = &ConfirmView{
 		Title:     billingCopy["confirm.title"],
 		Lines:     []string{line},

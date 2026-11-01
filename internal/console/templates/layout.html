@@ -5,29 +5,54 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{.Title}} · {{.Brand}}</title>
 <style>
+{{template "fiesta_day" .}}
   /* Native controls (number spinners, checkboxes, selects, scrollbars)
      follow the theme, so they stay visible on the dark background. */
   :root { color-scheme: light dark; }
   :root {
-    --bg: #ffffff; --ink: #201d29; --muted: #6f6480;
-    --accent: #5b3e96; --accent-strong: #4c3380;
-    --accent-soft: rgba(91, 62, 150, 0.09);
-    --rule: #eae7f0; --bad: #b3403a; --warn: #a6790f; --good: #2f7a4f;
+    --rst-radius: 0.6rem; --rst-radius-sm: 0.4rem;
+    --rst-bg: light-dark(#ffffff, #0c0d0f);
+    --rst-surface: light-dark(#ffffff, #141518);
+    --rst-surface-2: light-dark(#f7f7f8, #18191d);
+    --rst-line: light-dark(#e6e6ea, #26282e);
+    --rst-line-strong: light-dark(#868691, #71737c);
+    --rst-text: light-dark(#202126, #ededf0);
+    --rst-text-muted: light-dark(#60616b, #a1a1aa);
+    --rst-accent: light-dark(#6f2c65, #d7a0cd);
+    --rst-accent-strong: light-dark(#55204d, #ecc0e4);
+    --rst-accent-soft: light-dark(rgba(111, 44, 101, 0.08), rgba(215, 160, 205, 0.12));
+    --rst-accent-fill: light-dark(#6f2c65, #864078);
+    --rst-accent-fill-hover: light-dark(#5a2352, #743367);
+    --rst-accent-fill-edge: light-dark(#491b42, #52234a);
+    --rst-accent-fill-edge-hover: light-dark(#391433, #411b3a);
+    --rst-control-face: var(--rst-surface);
+    --rst-control-face-hover: light-dark(#f7f8fa, #1b1d22);
+    --rst-control-face-press: light-dark(#e6e9ee, #202329);
+    --rst-control-border: light-dark(#d0d4dc, #343843);
+    --rst-control-border-hover: light-dark(#8a8a95, #71737c);
+    --rst-depth-hl: light-dark(rgba(255, 255, 255, 0.95), rgba(255, 255, 255, 0.07));
+    --rst-depth-contact: light-dark(rgba(16, 24, 40, 0.12), rgba(0, 0, 0, 0.5));
+    --rst-depth-ambient: light-dark(rgba(16, 24, 40, 0.06), rgba(0, 0, 0, 0.35));
+    --rst-depth-face: 0.06;
+    --rack-edge: light-dark(#d9cde0, #392b43);
+    --panel-cool: light-dark(#faf7fb, #1c1823);
+    --wire: light-dark(#a4a4af, #686a76);
+    --field: light-dark(#fafafb, #101114);
+    --shadow-module: inset 1px 1px 0 var(--rst-depth-hl), 1px 2px 0 var(--rack-edge), 2px 5px 8px -3px var(--rst-depth-ambient);
+    --shadow-raised: inset 0 1px 0 var(--rst-depth-hl), 0 1px 0 var(--rack-edge), 0 2px 3px -1px var(--rst-depth-ambient);
+    --shadow-inset: inset 0 1px 2px var(--rst-depth-contact);
+    --bg: var(--rst-surface); --ink: var(--rst-text); --muted: var(--rst-text-muted);
+    --accent: var(--rst-accent); --accent-strong: var(--rst-accent-strong);
+    --accent-soft: var(--rst-accent-soft);
+    --rule: var(--rst-line); --bad: var(--rst-tone-negative-fg);
+    --warn: var(--rst-tone-warning-fg); --good: var(--rst-tone-positive-fg);
     --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     --sans: ui-sans-serif, system-ui, -apple-system, sans-serif;
-  }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #16141c; --ink: #f0eef6; --muted: #a99ebd;
-      --accent: #b394f2; --accent-strong: #c9b2f7;
-      --accent-soft: rgba(179, 148, 242, 0.12);
-      --rule: #2c2836; --bad: #e07b76; --warn: #d9a94a; --good: #5fae7f;
-    }
   }
   [hidden] { display: none !important; }
   * { margin: 0; padding: 0; box-sizing: border-box; }
   body {
-    background: var(--bg); color: var(--ink);
+    background: var(--rst-bg); color: var(--ink);
     font: 400 1rem/1.6 var(--sans);
     -webkit-font-smoothing: antialiased; padding: 0 1.25rem;
   }
@@ -47,10 +72,22 @@
      should wrap inside the box rather than force the horizontal scrollbar
      every other <pre> on this page gets for a shell command. */
   .changelog { white-space: pre-wrap; }
-  select, input[type=text], input[type=search], input[type=email] {
-    font: inherit; font-family: var(--sans); font-size: 0.9rem; color: var(--ink); background: var(--bg);
-    border: 1px solid var(--rule); border-radius: 0.4rem; padding: 0.3rem 0.5rem;
+  select, input[type=text], input[type=search], input[type=email], input[type=number] {
+    font: inherit; font-family: var(--sans); font-size: 0.9rem; color: var(--ink); background: var(--field);
+    border: 1px solid var(--rst-line-strong); border-radius: var(--rst-radius-sm); padding: 0.3rem 0.5rem;
+    box-shadow: var(--shadow-inset);
   }
+  select:disabled, input:disabled {
+    background: var(--rst-surface-2); color: var(--muted); box-shadow: none; cursor: not-allowed;
+  }
+  /* One focus ring for every control, drawn outside the raised edge. Where a
+     scrolling box would clip it, it is drawn just inside instead. */
+  :where(a, button, .btn, select, summary, input:not([type=radio]):not([type=checkbox])):focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 2px;
+  }
+  :where(input:not([type=radio]):not([type=checkbox]), select):focus-visible { outline-offset: 1px; }
+  .tablewrap :where(a, button, select, input):focus-visible,
+  .settings-nav a:focus-visible, header .switcher-menu a:focus-visible { outline-offset: -2px; }
   td form { display: flex; gap: 0.4rem; align-items: center; flex-wrap: wrap; margin: 0; }
   /* A form living inside a sentence (the bake toggle, a rung's fast-track):
      it must not break the line it is part of. */
@@ -74,16 +111,50 @@
      inherit its colour. */
   .icon { width: 1em; height: 1em; flex: none; vertical-align: -0.125em; }
   header {
-    max-width: 64rem; margin: 0 auto; padding: 1.4rem 0;
-    display: flex; align-items: baseline; gap: 1rem; flex-wrap: wrap; row-gap: 0.5rem;
-    border-bottom: 1px solid var(--rule);
+    max-width: 64rem; margin: 0 auto; padding: 1rem 0;
+    display: flex; align-items: center; gap: 1rem; flex-wrap: wrap; row-gap: 0.5rem;
+    border-top: 3px solid var(--accent); border-bottom: 1px solid var(--rule);
   }
   header .brand a { font-weight: 700; color: var(--ink); text-decoration: none; }
   header nav {
-    margin-left: auto; display: flex; align-items: baseline; gap: 0.5rem 1rem; flex-wrap: wrap;
+    margin-left: auto; display: flex; align-items: center; gap: 0.5rem 1rem; flex-wrap: wrap;
     font-size: 0.9rem;
   }
-  header .addr { color: var(--muted); max-width: 16rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* The profile menu: a <details> like the switcher, so it works with no
+     JavaScript. Its summary is the signed-in address as an icon button;
+     the menu holds the address (a link to settings) and Sign out. */
+  header .profile { position: relative; flex: none; }
+  header .profile > summary {
+    display: inline-flex; align-items: center; justify-content: center; gap: 0.25rem;
+    list-style: none; cursor: pointer; min-width: 2.75rem; min-height: 2.75rem; padding: 0 0.6rem;
+    border: 1px solid var(--rst-control-border); border-radius: var(--rst-radius-sm);
+    background-color: var(--rst-control-face); color: var(--muted); box-shadow: var(--shadow-raised);
+    font-size: 1.1rem;
+  }
+  header .profile > summary::-webkit-details-marker { display: none; }
+  header .profile > summary:hover { background-color: var(--rst-control-face-hover); color: var(--ink); }
+  header .profile[open] > summary { background-color: var(--rst-control-face-press); color: var(--ink); box-shadow: var(--shadow-inset); }
+  header .profile > summary > .icon { pointer-events: none; }
+  header .profile > summary > .icon + .icon { width: 0.7em; height: 0.7em; }
+  header .profile[open] > summary > .icon + .icon { transform: rotate(180deg); }
+  header .profile-menu {
+    position: absolute; z-index: 20; top: calc(100% + 0.5rem); right: 0;
+    width: max-content; min-width: 13rem; max-width: min(20rem, calc(100vw - 2.5rem));
+    display: flex; flex-direction: column; align-items: stretch; gap: 0.15rem;
+    background: var(--bg); border: 1px solid var(--rst-control-border); border-radius: var(--rst-radius);
+    padding: 0.35rem; font-size: 0.9rem;
+    box-shadow: var(--rst-shadow-pop), 1px 2px 0 var(--rack-edge);
+  }
+  header .profile-menu .addr, header .profile-menu button.linkish {
+    display: flex; align-items: center; min-height: 2.75rem; padding: 0.4rem 0.55rem;
+    border-radius: var(--rst-radius-sm); text-align: left; overflow-wrap: anywhere;
+  }
+  header .profile-menu .addr { color: var(--muted); }
+  header .profile-menu :is(.addr, button.linkish):hover { background: var(--accent-soft); }
+  header .profile-menu :is(.addr, button.linkish):focus-visible { outline-offset: -2px; }
+  header .profile-menu form { margin: 0; }
+  header .profile-menu button.linkish { width: 100%; }
+  header .mobile-root { display: none; }
   /* The account switcher sits where the wordmark used to: a <details>
      disclosure, so it is a real button to a screen reader, opens on
      Enter/Space, and needs no JavaScript to work at all. The inline script
@@ -94,10 +165,17 @@
   header .switcher > summary {
     display: inline-flex; align-items: baseline; gap: 0.4rem;
     list-style: none; cursor: pointer;
-    padding: 0.25rem 0.5rem; margin: -0.25rem -0.5rem; border-radius: 0.5rem;
+    padding: 0.25rem 0.6rem; border-radius: var(--rst-radius-sm);
+    background-color: var(--rst-control-face); color: var(--accent-strong);
+    border: 1px solid var(--rst-control-border); box-shadow: var(--shadow-raised);
   }
+  header .switcher > summary .small { color: inherit; }
   header .switcher > summary::-webkit-details-marker { display: none; }
-  header .switcher > summary:hover { background: var(--accent-soft); }
+  header .switcher > summary:hover { background-color: var(--rst-control-face-hover); }
+  header .switcher[open] > summary {
+    background-color: var(--accent-soft);
+    box-shadow: var(--shadow-inset);
+  }
   /* Names are free text up to 64 characters, which unbounded would shove the
      nav off the header — truncate in the trigger, wrap in the menu. */
   header .switcher .current-name {
@@ -105,18 +183,18 @@
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
   /* The caret is an icon, not a text character: centred against a
-     baseline-aligned row, muted, and flipped while the menu is open. */
-  header .switcher > summary > .icon { color: var(--muted); align-self: center; width: 0.9em; }
+     baseline-aligned row and flipped while the menu is open. */
+  header .switcher > summary > .icon { color: currentColor; align-self: center; width: 0.9em; }
   header .switcher[open] > summary > .icon { transform: rotate(180deg); }
   header .switcher-menu {
-    position: absolute; z-index: 20; top: calc(100% + 0.6rem); left: -0.5rem;
+    position: absolute; z-index: 20; top: calc(100% + 0.5rem); left: 0;
     /* max-content, not shrink-to-fit: the menu's containing block is the
        narrow trigger, so shrink-to-fit pinned it at min-width and wrapped
        any name longer than that mid-word. */
     width: max-content; min-width: 13rem; max-width: 20rem;
-    background: var(--bg); border: 1px solid var(--rule); border-radius: 0.6rem;
+    background: var(--bg); border: 1px solid var(--rst-control-border); border-radius: var(--rst-radius);
     padding: 0.35rem; font-size: 0.9rem;
-    box-shadow: 0 0.4rem 1.5rem rgba(0, 0, 0, 0.14);
+    box-shadow: var(--rst-shadow-pop), 1px 2px 0 var(--rack-edge);
   }
   /* Someone in dozens of accounts gets a list that scrolls inside the menu
      instead of running off the bottom of the screen. */
@@ -148,7 +226,7 @@
   header .switcher-menu hr { border: 0; border-top: 1px solid var(--rule); margin: 0.35rem 0.2rem; }
   header .switcher-menu .new a { color: var(--accent); }
   main { max-width: 64rem; margin: 0 auto; padding: 2.5rem 0 3rem; min-height: 55vh; }
-  h1 { font-size: 1.9rem; line-height: 1.15; margin: 0 0 1rem; }
+  h1 { overflow-wrap: anywhere; font-size: 1.9rem; line-height: 1.15; margin: 0 0 1rem; color: var(--accent-strong); }
   h2 { font-size: 1.25rem; margin: 2rem 0 0.75rem; }
   h3 { font-size: 1rem; margin: 1.5rem 0 0.5rem; }
   /* Settings: an input-and-button row, and the deletion section's heading
@@ -167,7 +245,11 @@
   .settings-nav a[aria-current="page"] {
     color: var(--ink); background: var(--accent-soft); font-weight: 600;
   }
-  .settings-content { min-width: 0; }
+  .settings-content {
+    min-width: 0; padding: 1.25rem 1.5rem 0.5rem; background-color: var(--bg);
+    border: 1px solid var(--rule); border-radius: var(--rst-radius); box-shadow: var(--shadow-module);
+  }
+  .settings-content :is(.tile, .tablewrap, .rung) { background-color: var(--rst-surface-2); box-shadow: none; }
   .settings-content > h2:first-child { margin-top: 0; }
   .danger-head { color: var(--bad); }
   p { max-width: 40rem; margin: 0 0 1rem; }
@@ -184,7 +266,16 @@
     background: var(--accent-soft); border-radius: 0.5rem;
     padding: 0.6rem 0.9rem; margin: 0 0 1.5rem; max-width: 40rem;
   }
-  .tablewrap { overflow-x: auto; }
+  :where(main) :where(ul:not([class]), ol:not([class]), ul.small, ol.small) { padding-left: 1.25rem; margin: 0 0 1rem; }
+  .tablewrap {
+    overflow-x: auto; margin: 0 0 1rem; background-color: var(--bg);
+    border: 1px solid var(--rule); border-radius: var(--rst-radius); box-shadow: var(--shadow-module);
+  }
+  .tablewrap > table:not(.packs) { margin: 0; }
+  .tablewrap > table:not(.packs) :is(th, td):first-child { padding-left: 0.9rem; }
+  .tablewrap > table:not(.packs) > :last-child > tr:last-child > :is(th, td) { border-bottom: 0; }
+  .tablewrap > table:not(.packs) tr:not(.instance-group) > th { background-color: var(--panel-cool); }
+  .tablewrap:has(> table.packs) { background: none; border: 0; border-radius: 0; box-shadow: none; margin: 0; }
   .instances .instance-address { white-space: nowrap; }
   .instances td:nth-child(2) { white-space: nowrap; }
   .instance-open { display: inline-flex; padding: .25rem; }
@@ -232,7 +323,10 @@
   .tl-error .tl-m { color: var(--bad); font-weight: 600; }
   table { border-collapse: collapse; width: 100%; margin: 0 0 1rem; font-size: 0.95rem; }
   .tiles { display: flex; flex-wrap: wrap; gap: 1rem; margin: 0 0 1.5rem; }
-  .tile { flex: 1 1 10rem; background: var(--accent-soft); border-radius: 0.6rem; padding: 1rem 1.1rem; }
+  .tile {
+    flex: 1 1 10rem; background-color: var(--bg); border: 1px solid var(--rule);
+    border-radius: var(--rst-radius); padding: 1rem 1.1rem; box-shadow: var(--shadow-module);
+  }
   /* A tile that is also a link (the Overview dashboard): the tile itself is
      the affordance, so no underline and no accent ink — hover carries it. */
   a.tile { color: var(--ink); text-decoration: none; }
@@ -242,7 +336,7 @@
   .stat-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr)); }
   .tile h2 {
     margin: 0 0 0.35rem; font-family: var(--mono); font-size: 0.78rem; text-transform: uppercase;
-    letter-spacing: 0.05em; color: var(--muted); font-weight: 600;
+    letter-spacing: 0.05em; color: var(--accent-strong); font-weight: 600;
   }
   .tile-value { font-size: 1.6rem; font-weight: 600; margin: 0; }
   .tile-detail { color: var(--muted); font-size: 0.8rem; margin: 0.25rem 0 0; }
@@ -274,6 +368,18 @@
   .chip-health-attention { background: var(--warn, #a6790f); color: var(--bg); }
   .chip-health-notdeployed { border: 1px solid var(--rule); color: var(--muted); }
   .chip-health-unknown { border: 1px solid var(--warn, #a6790f); color: var(--warn, #a6790f); }
+  /* A small lamp ahead of each verdict. The word carries the status; the
+     lamp is a second cue in a different shape: ok lit and round, attention a
+     solid diamond, unknown a hollow ring, not deployed an unlit dot. */
+  .chip-health-ok::before, .chip-health-attention::before,
+  .chip-health-notdeployed::before, .chip-health-unknown::before {
+    content: ""; display: inline-block; width: 0.55em; height: 0.55em;
+    margin: 0 0.4em 0.1em 0; border-radius: 50%; vertical-align: middle;
+  }
+  .chip-health-ok::before { background: var(--good); box-shadow: 0 0 0.4em color-mix(in srgb, var(--good) 55%, transparent); }
+  .chip-health-attention::before { background: var(--bg); border-radius: 1px; transform: rotate(45deg); }
+  .chip-health-unknown::before { box-shadow: inset 0 0 0 2px var(--warn, #a6790f); }
+  .chip-health-notdeployed::before { background: var(--muted); opacity: 0.45; }
   /* /fleet/economics/accounts (Task 14): FreeTierPos chips. "inside" (all
      usage covered by the free tier, zero revenue) is the pure-cost-sink
      case worth a second look, so it gets the same bordered warn tone as
@@ -304,7 +410,7 @@
   .chip-tier-fleet { border: 1px solid var(--accent); color: var(--accent); }
   .chip-tier-dedicated { border: 1px solid var(--warn, #a6790f); color: var(--warn, #a6790f); }
   .chip .icon { vertical-align: -0.1em; margin-right: 0.2em; }
-  .chip-up { background: var(--accent-soft); color: #2f7a4f; }
+  .chip-up { background: var(--accent-soft); color: var(--good); }
   .chip-down { background: var(--accent-soft); color: var(--bad); }
   .chips { display: flex; flex-wrap: wrap; margin: 0 0 1rem; }
   /* /fleet/economics (Task 13): a box's utilization as a filled bar, CSS
@@ -330,31 +436,37 @@
      than colour, hence solid vs dashed. */
   .flow { margin: 0 0 1.75rem; }
   .flow-line {
-    --flow-y: 0.52rem;
+    --flow-y: 1.25rem;
     display: flex; flex-wrap: wrap; gap: 1.1rem 2.6rem;
     list-style: none; margin: 0; padding: 0;
   }
-  .flow-stage { position: relative; flex: 1 1 10rem; min-width: 9rem; }
+  .flow-stage {
+    position: relative; flex: 1 1 10rem; min-width: 9rem; padding: 0.7rem 0.85rem 0.8rem;
+    background-color: var(--bg); border: 1px solid var(--rule); border-radius: var(--rst-radius);
+    box-shadow: var(--shadow-module);
+  }
   .flow-stage + .flow-stage::before, .flow-stage + .flow-stage::after {
     content: ""; position: absolute; pointer-events: none;
   }
   .flow-stage + .flow-stage::before {
-    left: -2.05rem; top: var(--flow-y); width: 1.3rem; border-top: 1px dashed var(--rule);
+    left: -2.05rem; top: var(--flow-y); width: 1.3rem; border-top: 1px dashed var(--wire);
   }
   .flow-stage + .flow-stage::after {
     left: -0.82rem; top: var(--flow-y); transform: translateY(-50%);
-    border: 0.28rem solid transparent; border-right: 0; border-left-color: var(--rule);
+    border: 0.28rem solid transparent; border-right: 0; border-left-color: var(--wire);
   }
   .flow-stage.is-carried::before { border-top-style: solid; border-top-color: var(--accent); }
   .flow-stage.is-carried::after { border-left-color: var(--accent); }
   .flow-label {
     margin: 0; font-family: var(--mono); font-size: 0.74rem; text-transform: uppercase;
-    letter-spacing: 0.05em; color: var(--muted); font-weight: 600;
+    letter-spacing: 0.05em; color: var(--muted); font-weight: 600; overflow-wrap: anywhere;
   }
-  .flow-version { margin: 0.3rem 0 0; font-size: 0.95rem; }
-  /* An empty box states its emptiness in words, so it needs no fill of its
-     own — the missing version chip is the signal. */
+  .flow-version { margin: 0.3rem 0 0; font-size: 0.95rem; overflow-wrap: anywhere; }
+  /* Empty stages keep the same raised edge, with a neutral face. */
+  .flow-stage:not(.is-held) { background-color: var(--rst-surface-2); }
   .flow-stage:not(.is-held) .flow-version { color: var(--muted); }
+  .flow-stage.is-held { background-color: var(--panel-cool); }
+  .flow-stage.is-held .flow-label { color: var(--accent-strong); }
   .flow-note { margin: 0.25rem 0 0; font-size: 0.78rem; color: var(--muted); }
   .flow-addrs {
     list-style: none; margin: 0.6rem 0 0; padding: 0 0 0 0.7rem;
@@ -379,15 +491,16 @@
       padding-bottom: 0.25rem;
     }
     .settings-nav a { white-space: nowrap; }
+    .settings-content { padding: 1rem 1rem 0.25rem; }
     .flow-line { display: block; }
     .flow-stage + .flow-stage { margin-top: 1.6rem; }
     .flow-stage + .flow-stage::before {
-      left: 0.55rem; top: -1.2rem; width: 0; height: 0.85rem;
-      border-top: 0; border-left: 1px dashed var(--rule);
+      left: 1rem; top: -1.2rem; width: 0; height: 0.85rem;
+      border-top: 0; border-left: 1px dashed var(--wire);
     }
     .flow-stage + .flow-stage::after {
-      left: 0.55rem; top: -0.34rem; transform: translateX(-50%);
-      border: 0.28rem solid transparent; border-bottom: 0; border-top-color: var(--rule);
+      left: 1rem; top: -0.34rem; transform: translateX(-50%);
+      border: 0.28rem solid transparent; border-bottom: 0; border-top-color: var(--wire);
       border-left-color: transparent;
     }
     .flow-stage.is-carried::before { border-left-color: var(--accent); }
@@ -399,7 +512,8 @@
      because the rung's own name is its marker. */
   .ladder { list-style: none; margin: 0 0 1rem; padding: 0; max-width: 40rem; }
   .rung {
-    border: 1px solid var(--rule); border-radius: 0.6rem; padding: 0.8rem 1rem;
+    border: 1px solid var(--rule); border-radius: var(--rst-radius); padding: 0.8rem 1rem;
+    background-color: var(--bg); box-shadow: var(--shadow-module);
   }
   .rung + .rung { margin-top: 0.4rem; }
   .rung-name {
@@ -429,17 +543,37 @@
   form.signin { display: flex; gap: 0.6rem; flex-wrap: wrap; margin: 0 0 1rem; }
   form.signin input[type=text], form.signin input[type=email] { padding: 0.55rem 0.8rem; min-width: 16rem; }
   form.signin label { flex-basis: 100%; font-weight: 600; }
+  /* A button is a small raised module: a fill, a hairline edge in its own
+     darker tone, a short lip under it that it sinks into when pressed. The
+     variants below only swap the --btn-* tones, so hover, press and busy
+     stay one set of rules. */
   button, .btn {
-    font-size: 0.95rem; font-weight: 600; background: var(--accent);
-    color: var(--bg); border: 0; border-radius: 0.4rem;
-    padding: 0.6rem 1.2rem; cursor: pointer;
+    --btn-fill: var(--rst-accent-fill); --btn-fill-hover: var(--rst-accent-fill-hover);
+    --btn-edge: var(--rst-accent-fill-edge); --btn-edge-hover: var(--rst-accent-fill-edge-hover);
+    --btn-lip: var(--btn-edge); --btn-ink: var(--rst-on-accent-fill);
+    --btn-hl: color-mix(in srgb, var(--rst-depth-hl) 30%, transparent);
+    font-size: 0.95rem; font-weight: 600; background-color: var(--btn-fill);
+    background-image: linear-gradient(rgb(255 255 255 / var(--rst-depth-face)), rgb(0 0 0 / var(--rst-depth-face)));
+    color: var(--btn-ink); border: 1px solid var(--btn-edge); border-radius: var(--rst-radius-sm);
+    padding: calc(0.6rem - 1px) calc(1.2rem - 1px); cursor: pointer;
     text-decoration: none; display: inline-block;
+    box-shadow: inset 0 1px 0 var(--btn-hl), 0 2px 0 var(--btn-lip), 0 3px 4px -2px var(--rst-depth-contact);
+    transition: background-color 120ms ease-out, border-color 120ms ease-out, box-shadow 120ms ease-out, translate 80ms ease-out;
   }
   button.linkish {
-    background: none; color: var(--accent); font-weight: 400; padding: 0;
+    background: none; color: var(--accent); font-weight: 400; padding: 0; border: 0; box-shadow: none;
     border-radius: 0; text-decoration: underline; font-size: 0.9rem; cursor: pointer;
   }
-  button:not(.linkish):hover, .btn:hover { background: var(--accent-strong); }
+  button:not(.linkish, .an-col):not(:disabled):hover, .btn:not([aria-disabled="true"]):hover {
+    background-color: var(--btn-fill-hover); border-color: var(--btn-edge-hover);
+  }
+  button:not(.linkish, .an-col):not(:disabled):not([aria-busy="true"]):active, .btn:not([aria-disabled="true"]):active {
+    translate: 0 var(--rst-press-drop);
+    box-shadow: inset 0 1px 2px var(--rst-depth-contact), 0 1px 0 var(--btn-lip);
+  }
+  button:disabled:not([aria-busy="true"]), .btn[aria-disabled="true"] {
+    opacity: 0.55; cursor: not-allowed; box-shadow: none;
+  }
   button.linkish.danger { color: var(--bad); }
   /* A button marked data-busy shows a spinner once pressed (the script at
      the end of the page); the label stays for screen readers. */
@@ -447,11 +581,12 @@
   button[aria-busy="true"]::after {
     content: ""; position: absolute; inset: 0; margin: auto;
     width: 1.1em; height: 1.1em; border-radius: 50%;
-    border: 2px solid var(--bg); border-right-color: transparent;
+    border: 2px solid var(--btn-ink, var(--bg)); border-right-color: transparent;
     animation: busy-spin 0.7s linear infinite;
   }
   @keyframes busy-spin { to { transform: rotate(360deg); } }
   @media (prefers-reduced-motion: reduce) {
+    button, .btn { transition: none; }
     button[aria-busy="true"]::after { animation-duration: 2.4s; }
   }
   /* Actions that change what serves are BUTTONS, not links — small enough to
@@ -459,14 +594,18 @@
      same. Danger is filled red: rollbacks and retirements should not dress
      like promotions. */
   .btn-sm, button.btn-sm {
-    font-size: 0.85rem; padding: 0.35rem 0.8rem; border-radius: 0.4rem;
+    font-size: 0.85rem; padding: calc(0.35rem - 1px) calc(0.8rem - 1px); border-radius: var(--rst-radius-sm);
   }
   .btn-secondary, button.btn-secondary {
-    background: transparent; color: var(--accent); border: 1px solid var(--rule);
+    --btn-fill: var(--rst-control-face); --btn-fill-hover: var(--rst-control-face-hover);
+    --btn-edge: var(--rst-control-border); --btn-edge-hover: var(--rst-control-border-hover);
+    --btn-lip: var(--rack-edge); --btn-hl: var(--rst-depth-hl); --btn-ink: var(--accent);
   }
-  .btn-secondary:hover, button.btn-secondary:hover:not(.linkish) { background: var(--accent-soft); }
-  button.btn-danger, .btn-danger { background: var(--bad); color: var(--bg); }
-  button.btn-danger:hover, .btn-danger:hover { background: var(--bad); filter: brightness(0.9); }
+  button.btn-danger, .btn-danger {
+    --btn-fill: var(--rst-danger-fill); --btn-fill-hover: var(--rst-danger-fill-hover);
+    --btn-edge: var(--rst-danger-fill-edge); --btn-edge-hover: var(--rst-danger-fill-edge-hover);
+    --btn-ink: var(--rst-on-danger-fill);
+  }
   /* The Instances table's in-cell readings: number first, then the 48h
      shape beside it, low-contrast so the number stays the headline. */
   td .cell-value { display: inline-block; min-width: 3.5rem; font-weight: 600; }
@@ -479,8 +618,9 @@
   /* The confirm interstitial: one card saying exactly what is about to
      happen, one button that does it, one link that does not. */
   .confirm-card {
-    border: 1px solid var(--rule); border-radius: 0.6rem;
+    border: 1px solid var(--rule); border-radius: var(--rst-radius);
     padding: 1.25rem 1.4rem; max-width: 40rem; margin: 0 0 1rem;
+    background-color: var(--bg); box-shadow: var(--shadow-module);
   }
   .confirm-card .actions { display: flex; gap: 0.9rem; align-items: center; margin-top: 1rem; }
   .confirm-card .confirm-note { margin: 0.8rem 0 0; }
@@ -530,8 +670,9 @@
      column, and a 44rem card left the column edge stepping in and out down
      the page (discussion #9). */
   .archbox {
-    border: 1px solid var(--rule); border-radius: 0.6rem;
+    border: 1px solid var(--rule); border-radius: var(--rst-radius);
     padding: 0.9rem 1.1rem; margin: 0 0 0.6rem; max-width: 64rem;
+    background-color: var(--bg); box-shadow: var(--shadow-module);
   }
   .archbox h3 { margin: 0 0 0.3rem; }
   .archbox p { margin: 0 0 0.2rem; }
@@ -554,6 +695,9 @@
   }
   .pagehead h1 { margin: 0 0 0.35rem; }
   .pagehead .lede { margin: 0; font-size: 1.05rem; }
+  .version-list { display: flex; flex-wrap: wrap; gap: 0.4rem; list-style: none; padding: 0; margin: 0.5rem 0 1rem; }
+  .version-list code { display: inline-block; overflow-wrap: anywhere; }
+  .version-list li { min-width: 0; max-width: 100%; }
   /* Progressive-reveal sections: a page leads with the summary strip, and
      the deeper tables/ladder sit behind an opt-in disclosure. */
   .reveal > summary { font-size: 1.1rem; font-weight: 600; cursor: pointer; }
@@ -561,19 +705,21 @@
   /* App tab bar (Heroku-style), and the account nav's active marker.
      aria-current carries the state; the accent underline draws it. */
   .tabs {
-    display: flex; flex-wrap: wrap; gap: 1.25rem; margin: 0 0 2rem;
+    display: flex; flex-wrap: wrap; gap: 1.25rem 0.25rem; margin: 0 0 2rem;
     border-bottom: 1px solid var(--rule);
     font-family: var(--mono); font-size: 0.85rem;
   }
   .tabs a {
     color: var(--muted); text-decoration: none;
-    padding: 0 0 0.55rem; border-bottom: 2px solid transparent; margin-bottom: -1px;
+    padding: 0.3rem 0.5rem 0.55rem; border-bottom: 2px solid transparent; margin-bottom: -1px;
   }
   .tabs a:hover { color: var(--ink); }
-  .tabs a[aria-current] { color: var(--ink); border-bottom-color: var(--accent); }
+  .tabs a[aria-current] {
+    color: var(--ink); border-bottom-color: var(--accent);
+    background: var(--accent-soft); border-radius: 0.35rem 0.35rem 0 0;
+  }
   header nav a[aria-current] { color: var(--ink); font-weight: 600; text-decoration: none; }
   header nav a.addr { color: var(--muted); text-decoration: none; }
-  header nav a.addr:hover { text-decoration: underline; }
   /* The billing page (billing.html). Its price elements carry fixed class
      lists that billing.html's own currency rules and their guard test
      (TestBillingPagePricesFollowShownCurrency) read, so they are styled
@@ -602,7 +748,7 @@
      arrows and its required check, and the label carries the look. */
   .seg {
     display: inline-flex; gap: 2px; padding: 2px; border-radius: 0.5rem;
-    background: var(--accent-soft);
+    background: var(--accent-soft); box-shadow: var(--shadow-inset);
   }
   .seg label { position: relative; display: block; }
   .seg input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
@@ -615,7 +761,7 @@
   .seg label:hover > span { color: var(--ink); }
   .seg label:has(input:checked) > span, .seg-fixed {
     background: var(--bg); color: var(--ink);
-    box-shadow: 0 1px 2px rgba(32, 29, 41, 0.12), 0 1px 4px rgba(32, 29, 41, 0.08);
+    box-shadow: var(--shadow-raised);
   }
   .seg label:has(input:focus-visible) > span { outline: 2px solid var(--accent); outline-offset: 1px; }
   /* Plan cards. The label's ::after stretches over its card, so the whole
@@ -625,14 +771,14 @@
     gap: 1rem; margin: 0 0 2.25rem;
   }
   .plan-card {
-    position: relative; border: 1px solid var(--rule); border-radius: 0.6rem;
-    padding: 1.1rem 1.25rem 1.25rem;
+    position: relative; border: 1px solid var(--rule); border-radius: var(--rst-radius);
+    padding: 1.1rem 1.25rem 1.25rem; background-color: var(--bg); box-shadow: var(--shadow-module);
     transition: border-color 150ms ease-out, background-color 150ms ease-out, box-shadow 150ms ease-out;
   }
   .plan-card:hover { border-color: var(--muted); }
   .plan-card:has(input:checked) {
-    border-color: var(--accent); background: var(--accent-soft);
-    box-shadow: inset 0 0 0 1px var(--accent);
+    border-color: var(--accent); background-image: linear-gradient(var(--accent-soft), var(--accent-soft));
+    box-shadow: var(--shadow-module), inset 0 0 0 1px var(--accent);
   }
   .plan-card:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 3px; }
   .plan-card p { margin: 0; max-width: none; }
@@ -669,8 +815,8 @@
   .packs input[type=number] {
     width: 4.75rem; padding: 0.4rem 0.5rem; text-align: center;
     font: inherit; font-size: 1rem; font-variant-numeric: tabular-nums;
-    color: var(--ink); background: var(--bg); accent-color: var(--accent);
-    border: 1px solid var(--muted); border-radius: 0.4rem;
+    color: var(--ink); background: var(--field); accent-color: var(--accent);
+    border: 1px solid var(--muted); border-radius: var(--rst-radius-sm); box-shadow: var(--shadow-inset);
   }
   .packs input[type=number]:hover { border-color: var(--ink); }
   .packs input[type=number]:focus-visible { border-color: var(--accent); outline: 2px solid var(--accent); outline-offset: 1px; }
@@ -741,7 +887,7 @@
   button.an-col, .an-col {
     position: relative; display: flex; align-items: flex-end; justify-content: center;
     height: 100%; padding: 0 1px; margin: 0; border: 0; border-radius: 0.25rem;
-    background: transparent; color: inherit; font: inherit; cursor: default;
+    background: transparent; color: inherit; font: inherit; cursor: default; box-shadow: none;
   }
   .an-col:not(.an-future):hover, .an-col:not(.an-future):focus-visible { background: var(--accent-soft); }
   .an-col:not(.an-future):focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
@@ -815,7 +961,7 @@
   .an-pagelist li { grid-template-columns: minmax(0, 1fr) 60px auto 3rem; }
   .an-spark { width: 60px; height: 16px; align-self: center; }
   .an-spark polyline { fill: none; stroke: var(--accent); stroke-width: 1.5; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
-  .an-overview { margin: 0 0 2rem; padding: 1.25rem 1.4rem 1.4rem; border: 1px solid var(--rule); border-radius: 0.6rem; }
+  .an-overview { margin: 0 0 2rem; padding: 1.25rem 1.4rem 1.4rem; border: 1px solid var(--rule); border-radius: var(--rst-radius); background-color: var(--bg); box-shadow: var(--shadow-module); }
   .an-overview-head { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; margin: 0 0 1rem; }
   .an-overview-head h2 { font-size: 1rem; margin: 0; }
   .an-overview .an-figures { gap: 0.75rem 2.5rem; margin-bottom: 1rem; }
@@ -861,7 +1007,6 @@
   .done-room { margin-top: 0.5rem; color: var(--muted); }
   .done-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 0.6rem; margin: 2rem 0 0; }
   .done-actions .btn { padding: 0.6rem 1.25rem; }
-  .done-actions .btn:not(.btn-secondary) { border: 1px solid transparent; }
   .done-actions .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   /* Its links land on these headings, a little clear of the window's top. */
   #packs-title, #upgrade { scroll-margin-top: 1.5rem; }
@@ -888,9 +1033,62 @@
     .packs td:last-child { text-align: right; }
     .buy-foot button { width: 100%; }
   }
+  /* Phones (800px and narrower) see an account page as Fiesta's console
+     does: an index of sections, or a page with one back link up to the
+     index it sits under (mobilenav.go). Account switching has its own
+     index on phones; the app tabs and the
+     settings sections give way to their own indexes. Wider screens never
+     see the back strip, and an index still reads as a list of links. */
+  .mobile-back, .pagehead > .mobile-title { display: none; }
+  header .account-links { display: contents; }
+  .index-nav { display: flex; flex-direction: column; max-width: 32rem; margin: 0 0 2rem; border: 1px solid var(--rule); border-radius: var(--rst-radius); background: var(--bg); box-shadow: var(--shadow-module); overflow: hidden; }
+  .index-nav a:last-child { border-bottom: 0; }
+  .index-nav a {
+    display: flex; align-items: center; min-height: 2.75rem; box-sizing: border-box;
+    padding: 0.4rem 0.75rem; border-bottom: 1px solid var(--rule);
+    color: var(--ink); text-decoration: none; overflow-wrap: anywhere;
+  }
+  /* The box clips to its rounded corners, so the end rows take the same
+     curve (their background and focus ring follow it) and the ring sits
+     3px inside, where the clip cannot reach it. */
+  .index-nav a:first-child { border-top-left-radius: calc(var(--rst-radius) - 1px); border-top-right-radius: calc(var(--rst-radius) - 1px); }
+  .index-nav a:last-child { border-bottom-left-radius: calc(var(--rst-radius) - 1px); border-bottom-right-radius: calc(var(--rst-radius) - 1px); }
+  .index-nav a:hover, .index-nav a:target { background: var(--accent-soft); }
+  .index-nav a:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }
+  @media (forced-colors: active) { .index-nav a:focus-visible { outline-color: Highlight; } }
+  @media (max-width: 800px) {
+    body[data-view] header :is(.switcher, .brand, .account-links) { display: none; }
+    body[data-view] header {
+      position: sticky; top: 0; z-index: 30; flex-wrap: nowrap; gap: 0.75rem;
+      max-width: none; margin: 0 -1.25rem; padding: 0.375rem 0.5rem; border-top: 0;
+      background: var(--rst-bg);
+    }
+    body[data-view] header nav { flex: none; margin-left: auto; flex-wrap: nowrap; gap: 0; }
+    body[data-view] header .mobile-back, body[data-view] header .mobile-root { display: flex; align-items: center; flex: 1; min-width: 0; }
+    body[data-view] header .mobile-root { font-weight: 500; min-height: 2.75rem; padding: 0.35rem 0.75rem; }
+    body[data-view="page"] .tabs, body[data-view="page"] .settings-nav { display: none; }
+    body[data-view] { border-top: 3px solid var(--accent); }
+    body[data-view] .pagehead > .eyebrow { display: none; }
+    body[data-view] main { padding-top: 1.25rem; }
+    .mobile-back a {
+      display: inline-flex; align-items: center; gap: 0.5rem; min-height: 2.75rem; min-width: 2.75rem;
+      box-sizing: border-box; padding: 0.35rem 0.75rem; font-weight: 500; text-decoration: none;
+      overflow-wrap: anywhere;
+    }
+    .mobile-back a::before {
+      content: ""; flex: none; width: 0.55rem; height: 0.55rem;
+      border-left: 2px solid currentColor; border-top: 2px solid currentColor; transform: rotate(-45deg);
+    }
+    .mobile-back a:focus-visible { outline-offset: -2px; }
+    :root:has(body[data-view]) { scroll-padding-top: calc(3.5rem + 1px); }
+    .pagehead > h1:has(+ .mobile-title) { display: none; }
+    .pagehead > .mobile-title { display: block; overflow-wrap: anywhere; }
+    .index-nav { max-width: none; }
+
+  }
 </style>
 </head>
-<body>
+<body{{with .MobileView}} data-view="{{.}}"{{end}}>
 <header>
   {{if .Account}}
   <details class="switcher" id="switcher">
@@ -917,19 +1115,21 @@
   {{else}}
   <div class="brand"><a href="/">{{.Brand}}</a></div>
   {{end}}
-  {{if .Address}}<nav>
-    {{if .Account}}
-    <a href="{{.Nav}}/"{{if eq .ActiveNav "apps"}} aria-current="page"{{end}}>Apps</a>
-    <a href="{{.Nav}}/fleet"{{if eq .ActiveNav "fleet"}} aria-current="page"{{end}}>Fleet</a>
-    <a href="{{.Nav}}/team"{{if eq .ActiveNav "team"}} aria-current="page"{{end}}>Team</a>
-    {{if .BillingNav}}<a href="{{.Nav}}/billing"{{if eq .ActiveNav "billing"}} aria-current="page"{{end}}>{{billingText "page.title"}}</a>{{end}}
-    <a href="{{.Nav}}/settings"{{if eq .ActiveNav "settings"}} aria-current="page"{{end}}>Settings</a>
-    {{end}}
-    <a class="addr" href="/settings" title="{{.Address}}">{{.Address}}</a>
-    <form method="post" action="/auth/signout">
-      <input type="hidden" name="csrf" value="{{.CSRF}}">
-      <button class="linkish" type="submit">Sign out</button>
-    </form>
+  {{with .MobileBack}}<div class="mobile-back"><a href="{{.Href}}" rel="up">{{.Label}}</a></div>
+  {{end}}{{if eq .IndexOf "accounts"}}<span class="mobile-root" aria-hidden="true">Accounts</span>
+  {{end}}{{if .Address}}<nav>
+    <span class="account-links">{{range .AccountLinks}}<a href="{{.Href}}"{{if .Current}} aria-current="page"{{end}}>{{.Label}}</a>
+    {{end}}</span>
+    <details class="profile" id="profile">
+      <summary aria-label="{{.Address}}">{{icon "user-round"}}{{icon "chevron-down"}}</summary>
+      <div class="profile-menu">
+        <a class="addr" href="/settings">{{.Address}}</a>
+        <form method="post" action="/auth/signout">
+          <input type="hidden" name="csrf" value="{{.CSRF}}">
+          <button class="linkish" type="submit">Sign out</button>
+        </form>
+      </div>
+    </details>
   </nav>{{end}}
 </header>
 <main>
@@ -939,7 +1139,6 @@
 
 {{define "bottom"}}
 </main>
-<footer>🤖 Console text written by an LLM, per <a href="https://11factor.org/#x">factor X</a>.</footer>
 <script>
 // Enhancement only: a submit button marked data-busy can't be pressed twice
 // and shows a spinner for at least 650 ms before its form goes, so a fast
@@ -1045,6 +1244,20 @@
     // Type straight away with a keyboard; a phone does not get its
     // on-screen keyboard thrown up just for opening the menu.
     if (find && window.matchMedia("(pointer: fine)").matches) find.focus();
+  });
+})();
+</script>
+<script data-profile-menu>
+// Enhancement only: Escape closes the profile menu and returns focus to its
+// button; a click elsewhere closes it. With JS off the <details> still works.
+(function () {
+  var d = document.getElementById("profile");
+  if (!d) return;
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape" && d.open) { d.open = false; d.firstElementChild.focus(); }
+  });
+  document.addEventListener("click", function (e) {
+    if (d.open && !d.contains(e.target)) d.open = false;
   });
 })();
 </script>

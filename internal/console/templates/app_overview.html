@@ -15,7 +15,7 @@
   <p>{{$.StatusCopy.NoVersion}}</p>
   {{else}}
   <p>{{.Deployment.ReportingText}}</p>
-  <ul>{{range .Deployment.Versions}}<li><code>{{.Version}}</code></li>{{end}}</ul>
+  <ul class="version-list" role="list">{{range .Deployment.Versions}}<li><code>{{.Version}}</code></li>{{end}}</ul>
   {{if .Deployment.UnknownCount}}<p>{{$.StatusCopy.Partial}}</p>{{end}}
   {{end}}
 </section>

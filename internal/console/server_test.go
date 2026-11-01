@@ -2210,13 +2210,17 @@ func TestAppPageOwnerMetricsBoundary(t *testing.T) {
 		t.Fatalf("unmetered.example.com's own row did not read No readings / no data:\n%s", row)
 	}
 	// The boundary: nothing about the other tenant, the host, or the box.
+	// Scoped past stripSharedStyle, not the raw page: the shared layout's
+	// inline CSS legitimately carries "55%" of its own (a box-shadow
+	// color-mix), which would otherwise read as this leaking.
+	delivered := stripSharedStyle(t, body)
 	for _, forbidden := range []string{
 		"other-tenant", "box-secret-a", // other tenant's unit, the box's name
 		"55%", "4.0 KB", // the other tenant's readings
 		"77.7", "78%", "89%", "44%", // host CPU/mem/disk totals
 	} {
-		if strings.Contains(body, forbidden) {
-			t.Fatalf("app page leaked %q in:\n%s", forbidden, body)
+		if strings.Contains(delivered, forbidden) {
+			t.Fatalf("app page leaked %q in:\n%s", forbidden, delivered)
 		}
 	}
 }
@@ -2317,6 +2321,30 @@ func TestAppPageOwnerMetricsCrossAccountAppName(t *testing.T) {
 	}
 }
 
+// stripSharedStyle returns page with its one <style>...</style> block (the
+// shared layout's inline CSS, which also carries the vendored Fiesta CSS
+// via its own "fiesta_day" sub-template) removed. Everything else is kept
+// intact — the rest of <head> (the dynamic Title), the whole body, its
+// attributes and scripts — so a leak anywhere else in the response still
+// fails. Metrics-leak checks scope to this because that one block
+// legitimately spells out plain percentages (box-shadow and color-mix
+// values) that would otherwise collide with a forbidden tenant reading. A
+// page missing either delimiter fails the test rather than silently
+// checking the whole thing.
+func stripSharedStyle(t *testing.T, page string) string {
+	t.Helper()
+	i := strings.Index(page, "<style>")
+	if i < 0 {
+		t.Fatalf("no <style> in page:\n%s", page)
+	}
+	j := strings.Index(page[i:], "</style>")
+	if j < 0 {
+		t.Fatalf("<style> never closed in page:\n%s", page)
+	}
+	j += i + len("</style>")
+	return page[:i] + page[j:]
+}
+
 // resourcesSection returns just the app page's Resources block.
 // resourcesSection used to cut out a dedicated "Resources" section; CPU/Mem
 // readings now live as columns on the Instances table itself, so this cuts
@@ -2398,10 +2426,14 @@ func TestAppPageOwnerMetricsStaleBoxIsNotCurrent(t *testing.T) {
 	if !strings.Contains(row, "Not responding") || !strings.Contains(row, "no data") {
 		t.Fatalf("stale box did not render as not responding with no data:\n%s", row)
 	}
+	// Scoped past stripSharedStyle, not the raw page: the vendored Fiesta
+	// CSS it carries legitimately has "23%" of its own (a rim color-mix),
+	// which would otherwise read as this reading having stayed current.
+	delivered := stripSharedStyle(t, body)
 	for _, forbidden := range []string{"23%", "2.0 KB"} {
-		if strings.Contains(body, forbidden) {
+		if strings.Contains(delivered, forbidden) {
 			t.Fatalf("app page rendered a %v-old reading as current (%q):\n%s",
-				time.Since(at).Truncate(time.Hour), forbidden, resourcesSection(t, body))
+				time.Since(at).Truncate(time.Hour), forbidden, resourcesSection(t, delivered))
 		}
 	}
 }

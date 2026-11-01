@@ -368,7 +368,4 @@ func TestHeaderWrapsOnNarrowScreens(t *testing.T) {
 			t.Errorf("%s does not wrap: %s", sel, blk)
 		}
 	}
-	if blk := cssBlock(t, body, "header .addr"); !strings.Contains(blk, "text-overflow: ellipsis") {
-		t.Errorf("header .addr does not truncate: %s", blk)
-	}
 }

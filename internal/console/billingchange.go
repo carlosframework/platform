@@ -210,6 +210,7 @@ func (s *Server) renderChangeConfirm(w http.ResponseWriter, r *http.Request, add
 	p.Title = billingCopy["confirm.title"]
 	p.AppName = acct.Name
 	p.ActiveNav = "billing"
+	p.mobileParentSection("billing")
 	p.Confirm = &ConfirmView{
 		Title:     billingCopy["confirm.title"],
 		Lines:     []string{line},

@@ -101,6 +101,9 @@ const (
 	// The operator pages' narrow-screen rail toggle (Lucide: menu).
 	iconMenu template.HTML = iconOpen + `<path d="M4 12h16"/><path d="M4 6h16"/><path d="M4 18h16"/></svg>`
 
+	// The profile menu's button (Lucide: user-round).
+	iconUserRound template.HTML = iconOpen + `<circle cx="12" cy="8" r="5"/><path d="M20 21a8 8 0 0 0-16 0"/></svg>`
+
 	// A healthy status word's mark (Lucide: circle-check).
 	iconCircleCheck template.HTML = iconOpen + `<circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></svg>`
 
@@ -143,6 +146,7 @@ var icons = map[string]template.HTML{
 	"layers":         iconLayers,
 	"hourglass":      iconHourglass,
 	"menu":           iconMenu,
+	"user-round":     iconUserRound,
 	"circle-check":   iconCircleCheck,
 	"circle-x":       iconCircleX,
 	"info":           iconInfo,

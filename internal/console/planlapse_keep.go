@@ -69,6 +69,7 @@ func (s *Server) handlePlanKeep(w http.ResponseWriter, r *http.Request) {
 	p := s.accountPage(w, r, addr, raw, acct, RoleOwner)
 	p.Title = planKeepCopy["keep.title"]
 	p.ActiveNav = "settings"
+	p.mobileParentSection("settings")
 	view := &planKeepView{Title: planKeepCopy["keep.title"], Save: planKeepCopy["keep.save"]}
 	p.PlanKeep = view
 	row, err := s.store.AccountPlan(acct.ID)

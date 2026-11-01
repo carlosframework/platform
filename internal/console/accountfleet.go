@@ -255,5 +255,6 @@ func (s *Server) handleFleetBYO(w http.ResponseWriter, r *http.Request) {
 	p := s.accountPage(w, r, addr, raw, acct, role)
 	p.Title = "Bring your own fleet"
 	p.ActiveNav = "fleet"
+	p.mobileParentSection("fleet")
 	s.render(w, http.StatusOK, "fleet_byo", p)
 }

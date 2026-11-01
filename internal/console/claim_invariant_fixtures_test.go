@@ -730,6 +730,7 @@ func (cx *claimCase) crashedRestore(t *testing.T) {
 // ---- the table ----------------------------------------------------------------
 
 var claimFixtures = map[string]claimFixture{
+	"route GET /accounts": claimRead("renders only the signed-in person’s account memberships"),
 	// ---- methodless routes (the handler checks r.Method itself) ----
 	"route /api/economics/backhaul":     claimRead("operator backhaul report (GET only) computed from the economics view; writes nothing"),
 	"route /api/economics/bill":         claimNonApp("operator bill import, stored under economics/; names no app"),
@@ -810,6 +811,7 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /a/{sqid}/apps/{app}/availability":                   claimRead("renders edge availability counts"),
 	"route GET /a/{sqid}/apps/{app}/deployments":                    claimRead("redirects to the releases page"),
 	"route GET /a/{sqid}/apps/{app}/errors":                         claimRead("renders grouped app errors"),
+	"route GET /a/{sqid}/apps/{app}/index":                          claimRead("renders the app's sections as a phone index; reads only the gate"),
 	"route GET /a/{sqid}/apps/{app}/instances":                      claimRead("renders the app's instance records"),
 	"route GET /a/{sqid}/apps/{app}/instances/{host}":               claimRead("renders one instance and polls its report over HTTP"),
 	"route GET /a/{sqid}/apps/{app}/logs":                           claimRead("renders the logs page"),
@@ -820,10 +822,12 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /a/{sqid}/apps/{app}/releases":                       claimRead("renders releases"),
 	"route GET /a/{sqid}/apps/{app}/settings":                       claimRead("renders app settings"),
 	"route GET /a/{sqid}/apps/{app}/settings/{section}":             claimRead("renders one app settings section"),
+	"route GET /a/{sqid}/apps/{app}/settings/index":                 claimRead("renders the app's settings sections as a phone index; reads only the gate"),
 	"route GET /a/{sqid}/billing":                                   claimRead("renders the billing page (plans 6b) from stored billing facts, the plan row and the member count; no provider request; names no app"),
 	"route GET /a/{sqid}/fleet":                                     claimRead("renders the account's fleet tab"),
 	"route GET /a/{sqid}/fleet/byo":                                 claimRead("renders bring-your-own-box instructions"),
 	"route GET /a/{sqid}/fleets/{fleet}":                            claimRead("renders one fleet's boxes and placements"),
+	"route GET /a/{sqid}/index":                                     claimRead("renders the account's sections as a phone index"),
 	"route GET /a/{sqid}/settings":                                  claimRead("renders account settings"),
 	"route GET /a/{sqid}/plan/keep":                                 claimRead("renders the keep page (plans 4d) from the plan row, lapse items and an inventory read; writes nothing"),
 	"route GET /a/{sqid}/team":                                      claimRead("renders members and invites"),

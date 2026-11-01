@@ -1,0 +1,10 @@
+{
+  "version": "1.1.0",
+  "upstream": "amadan.net/rastrillo/fiesta",
+  "commit": "4ee76b5e651ff4fb5a4bae12d7508f55a2531eff",
+  "source": "css/themes/day.css",
+  "source_sha256": "2deaa9f663d9929cfa9238d60ed0e532dc552313d5838b8e0d076f9991b4907f",
+  "release_sha256": "2a14664966b0dd9d92313cf891a2e79abc492a96afaeea035745dd427ba74283",
+  "template_sha256": "ac320e5392bd93bd24b5b5adcec419edca94359c8e30d49c9c15552172fa2308",
+  "license_sha256": "3f3d9e0024b1921b067d6f7f88deb4a60cbe7a78e76c64e3f1d7fc3b779b9d04"
+}
