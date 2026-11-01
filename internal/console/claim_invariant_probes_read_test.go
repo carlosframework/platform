@@ -18,6 +18,7 @@ import (
 	"github.com/carlosframework/platform/internal/geoip"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/reqrec"
+	"github.com/carlosframework/platform/internal/telemetry"
 )
 
 // claimPageRead is a browser GET of a page, the owner signed in.
@@ -324,6 +325,14 @@ var claimReadProbes = map[string]claimProbe{
 	}, "/api/cli/apps/bab/titogo/store/scan/object?key=claim-fixture.txt", `"state":"clean"`),
 	"route GET /api/cli/apps/{account}/{app}/tags":           claimAPIRead(claimWorldTag, "/api/cli/apps/bab/kass/tags", `"version":"0.1.0"`),
 	"route GET /api/cli/apps/{account}/{app}/tags/{version}": claimAPIRead(claimWorldTag, "/api/cli/apps/bab/kass/tags/0.1.0", `"version":"0.1.0"`, `"changelog":"census"`),
+	"route GET /api/cli/apps/{account}/{app}/telemetry": claimAPIRead(func(t *testing.T, cx *claimCase) {
+		t.Helper()
+		if err := telemetry.Update(context.Background(), cx.rel, telemetry.AppKey("bab", "kass"), func(st *telemetry.Settings) {
+			st.Protection = &telemetry.Protection{Mode: telemetry.ProtectRecordOnly}
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}, "/api/cli/apps/bab/kass/telemetry", `"protection":{"mode":"record"}`),
 	"route GET /api/cli/apps/{account}/{app}/version-target": claimAPIRead(nil, "/api/cli/apps/bab/titogo/version-target", `"target"`),
 	"route GET /api/cli/fleets/{account}":                    claimAPIRead(claimWorldFleet, "/api/cli/fleets/bab", `"pi"`, `"pi-fleet-data"`),
 	"route GET /api/cli/services/{account}": claimAPIRead(func(t *testing.T, cx *claimCase) { cx.service(t) },

@@ -48,6 +48,13 @@ type outcome struct {
 	// guard is off for it: a door caller, a request a tunnel delivered (the
 	// hub checked it), or CARLOS_EDGE_PROTECT=off.
 	guard *guardState
+	// assetFill is set on a far edge's asset fill this box handles as one
+	// (serveAssetFillForHop: its assertion verified, so it is acknowledged).
+	// The fill rebuilt the visitor's headers, so the far edge, which saw
+	// them and sees the acknowledgement, counts the request toward the
+	// probe-burst limit, and this box does not. A fill header that does not
+	// verify buys nothing: an older far edge may pass on a visitor's own.
+	assetFill bool
 }
 
 // causeClientGone is the cause noted when a proxy fails because the CLIENT

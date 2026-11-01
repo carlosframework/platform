@@ -10,12 +10,14 @@ import (
 )
 
 // RequestRecorder is where the edge files request records: one Response per
-// response the observer defer sees, and one Match per request a protection
-// rule blocked or watched. reqrec.Recorder satisfies it; the interface keeps
-// the edge's dependency on the contract, as AnalyticsMeter does.
+// response the observer defer sees, one Match per request a protection rule
+// blocked or watched, and one Trip per client that trips the probe-burst
+// limit. reqrec.Recorder satisfies it; the interface keeps the edge's
+// dependency on the contract, as AnalyticsMeter does.
 type RequestRecorder interface {
 	Response(reqrec.Response)
 	Match(reqrec.Match)
+	Trip(reqrec.Trip)
 }
 
 type requestRecorderRef struct{ RequestRecorder }
@@ -85,7 +87,8 @@ func (e *Edge) observeRecords(rt registry.Route, viaTunnel bool, r *http.Request
 			// it woke is known exactly as for a plain response.
 			x.WokeKnown, x.Woke = !viaTunnel, out.woke
 		}
-		ref.Match(reqrec.Match{Response: x, Kind: kind, Tier: v.rule.Tier, RuleID: v.rule.ID, Fragment: v.frag, Ref: v.ref})
+		ref.Match(reqrec.Match{Response: x, Kind: kind, Tier: v.rule.Tier, RuleID: v.rule.ID, Fragment: v.frag, Ref: v.ref,
+			CooldownFrom: v.from, CooldownUntil: v.until})
 		return
 	}
 	x.WokeKnown = !viaTunnel

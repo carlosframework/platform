@@ -880,6 +880,7 @@ var claimFixtures = map[string]claimFixture{
 		"reads one object's verdict from its tags or a fallback result; parks on an in-process channel, writes nothing"),
 	"route GET /api/cli/apps/{account}/{app}/tags":           claimRead("lists release tags"),
 	"route GET /api/cli/apps/{account}/{app}/tags/{version}": claimRead("reads one tag"),
+	"route GET /api/cli/apps/{account}/{app}/telemetry":      claimRead("reads the app's stored telemetry settings from the bucket; writes nothing"),
 	"route GET /api/cli/apps/{account}/{app}/version-target": claimRead("reads the version target"),
 	"route GET /api/cli/fleets/{account}":                    claimRead("lists an account's fleets"),
 	"route GET /api/cli/services/{account}":                  claimRead("lists service credentials"),
@@ -1281,6 +1282,12 @@ var claimFixtures = map[string]claimFixture{
 	}},
 	// Rename is refused for every app on an enabled console
 	// (claimUnsupported), recordless titogo included.
+	// The record-only switch writes the app's telemetry.json, as the
+	// analytics setting does.
+	"route POST /a/{sqid}/apps/{app}/protection/setting": {door: &claimDoor{
+		apps: claimRefs("bab/kass"),
+		do:   claimForm("/a/bab/apps/kass/protection/setting", "mode", "record"),
+	}},
 	"route POST /a/{sqid}/apps/{app}/ratelimit": {door: &claimDoor{
 		apps: claimRefs("bab/titogo"),
 		setup: func(t *testing.T, cx *claimCase) {

@@ -29,6 +29,9 @@ const (
 	KindBlock    Kind = "block"
 	KindWatch    Kind = "watch"
 	KindMinute   Kind = "minute"
+	// KindTrip is the record of a client tripping the probe-burst limit,
+	// filed beside the record of the request that tripped it.
+	KindTrip Kind = "trip"
 )
 
 // Per app and minute, at most this many records of each class are written. The
@@ -40,6 +43,7 @@ const (
 	NotFoundPerMin = 60
 	BlockPerMin    = 300
 	WatchPerMin    = 300
+	TripPerMin     = 10
 )
 
 // methods are the request methods a record names. Anything else is stored as
@@ -113,6 +117,26 @@ type Match struct {
 	// Fragment arrives already passed through Fragment by the caller.
 	Fragment string
 	Ref      string
+	// CooldownFrom and CooldownUntil describe the probe-burst cool-down
+	// behind a match of tier burst: where it started (CooldownFromThisApp or
+	// CooldownFromOtherApp, never the other app's name) and when it ends.
+	// They are written only for that tier.
+	CooldownFrom  string
+	CooldownUntil time.Time
+}
+
+// Where a probe-burst cool-down started, as a burst match says it.
+const (
+	CooldownFromThisApp  = "this app"
+	CooldownFromOtherApp = "another app on the platform"
+)
+
+// Trip is a client tripping the probe-burst limit on the request in
+// Response. Until is when its cool-down ends; Ref is the trip's own code.
+type Trip struct {
+	Response
+	Until time.Time
+	Ref   string
 }
 
 type minuteKey struct {
@@ -126,6 +150,7 @@ type minuteCounts struct {
 	block, watch                                int
 	methods                                     [len(methodCounters)]int
 	notFoundRecs, blockRecs, watchRecs          int
+	tripRecs                                    int
 	droppedNotFound, droppedBlock, droppedWatch int
 }
 
@@ -329,6 +354,12 @@ func (r *Recorder) Match(m Match) {
 	// controls; escaping again here keeps that true at the record boundary
 	// whatever a caller did, and costs nothing on text that has none.
 	set(f, "frag", truncate(escapeControls(strings.ToValidUTF8(m.Fragment, "\ufffd")), MaxFragment))
+	if m.Tier == TierBurst {
+		set(f, "cooldown_from", m.CooldownFrom)
+		if !m.CooldownUntil.IsZero() {
+			f["cooldown_until"] = m.CooldownUntil.UTC().Format(time.RFC3339)
+		}
+	}
 	level := "info"
 	if m.Kind == KindBlock {
 		level = "warn"
@@ -336,6 +367,39 @@ func (r *Recorder) Match(m Match) {
 	r.sink.Edge(m.Acct, m.App, m.Host, level,
 		string(m.Kind)+" "+m.Tier.String()+" "+m.RuleID+" "+f["method"]+" "+f["path"], f)
 }
+
+// Trip writes the record of a probe-burst trip, at most TripPerMin per app
+// and minute. The request that tripped has its own record already (a Match
+// or a not-found), so a trip counts toward no status or method: it is an
+// event about the client, not a second response.
+func (r *Recorder) Trip(t Trip) {
+	if r == nil {
+		return
+	}
+	r.stamp(&t.Response)
+	r.mu.Lock()
+	c := r.counts(t.Response)
+	emit := c.tripRecs < TripPerMin
+	if emit {
+		c.tripRecs++
+	}
+	r.mu.Unlock()
+	if !emit {
+		return
+	}
+	f := r.fields(t.Response, KindTrip)
+	f["tier"] = TierBurst.String()
+	f["rule"] = BurstRuleID
+	set(f, "ref", t.Ref)
+	until := t.Until.UTC().Format(time.RFC3339)
+	f["cooldown_until"] = until
+	r.sink.Edge(t.Acct, t.App, t.Host, "warn", "trip burst "+f["client"]+" until "+until, f)
+}
+
+// BurstRuleID is the probe-burst cool-down rule's ID (edgeguard.BurstRule,
+// which imports this package), so a trip record names the rule a burst
+// match names.
+const BurstRuleID = "burst.probe-burst.cooldown"
 
 // fields builds the redacted record body shared by not-found and match records.
 // Empty values are left out. Every request-derived string is bounded and has

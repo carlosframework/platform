@@ -482,3 +482,73 @@ func TestRecorderFragmentControlsEscaped(t *testing.T) {
 		t.Fatalf("frag %q path %q msg %q", f["frag"], f["path"], s.msgs[0])
 	}
 }
+
+// A trip is one record of its own, beside the request's own record: kind
+// trip, tier burst, the burst rule, the trip's code and when the cool-down
+// ends. At most TripPerMin are written per app and minute. A trip is not a
+// response, so it changes no status or method count.
+func TestTripRecordAndCap(t *testing.T) {
+	now := time.Date(2026, 10, 31, 9, 4, 0, 0, time.UTC)
+	until := now.Add(10 * time.Minute)
+	s := &memSink{}
+	r := NewRecorder(s, nil, func() time.Time { return now })
+	for i := 0; i < 25; i++ {
+		r.Trip(Trip{Response: Response{Acct: "bdk", App: "shop", Host: "shop.example.com", Method: "GET",
+			Path: "/wp-login.php", UA: "curl/8.7.1", ClientIP: "203.0.113.7", Status: 404}, Until: until, Ref: fmt.Sprintf("REF%d", i)})
+	}
+	if len(s.recs) != TripPerMin || TripPerMin != 10 {
+		t.Fatalf("%d trip records, want %d (TripPerMin = %d, want 10)", len(s.recs), 10, TripPerMin)
+	}
+	f := s.recs[0]
+	want := map[string]string{"kind": "trip", "tier": "burst", "rule": "burst.probe-burst.cooldown", "ref": "REF0",
+		"cooldown_until": until.Format(time.RFC3339), "client": "203.0.113.0/24", "path": "/wp-login.php", "status": "404"}
+	for k, v := range want {
+		if f[k] != v {
+			t.Fatalf("field %s = %q, want %q (%v)", k, f[k], v, f)
+		}
+	}
+	if s.msgs[0] != "trip burst 203.0.113.0/24 until "+until.Format(time.RFC3339) {
+		t.Fatalf("msg %q", s.msgs[0])
+	}
+	// The next minute has its own allowance.
+	later := now.Add(time.Minute)
+	r.Trip(Trip{Response: Response{Acct: "bdk", App: "shop", ClientIP: "203.0.113.7", Status: 404, When: later}, Until: until, Ref: "NEXT"})
+	if len(s.recs) != TripPerMin+1 {
+		t.Fatalf("%d records, want the next minute's trip too", len(s.recs))
+	}
+	// No status or method was counted for the trips.
+	r.Flush(later.Add(2 * time.Minute))
+	for _, f := range s.recs {
+		if f["kind"] == "minute" && (f["s404"] != "0" || f["m_get"] != "0") {
+			t.Fatalf("a trip was counted as a response: %v", f)
+		}
+	}
+}
+
+// A burst match says where its cool-down came from and when it ends; no
+// other tier carries those fields.
+func TestBurstMatchCooldownFields(t *testing.T) {
+	now := time.Date(2026, 10, 31, 9, 4, 0, 0, time.UTC)
+	until := now.Add(7 * time.Minute)
+	s := &memSink{}
+	r := NewRecorder(s, nil, func() time.Time { return now })
+	base := Response{Acct: "bdk", App: "shop", Method: "GET", Path: "/wp-login.php", ClientIP: "203.0.113.7", Status: 429}
+	r.Match(Match{Response: base, Kind: KindBlock, Tier: TierBurst, RuleID: "burst.probe-burst.cooldown", Ref: "R1",
+		CooldownFrom: CooldownFromOtherApp, CooldownUntil: until})
+	r.Match(Match{Response: base, Kind: KindWatch, Tier: TierBurst, RuleID: "burst.probe-burst.cooldown",
+		CooldownFrom: CooldownFromThisApp, CooldownUntil: until})
+	r.Match(Match{Response: base, Kind: KindWatch, Tier: TierProbe, RuleID: "probe.wordpress.wp-login",
+		CooldownFrom: CooldownFromThisApp, CooldownUntil: until})
+	if len(s.recs) != 3 {
+		t.Fatalf("%d records", len(s.recs))
+	}
+	if f := s.recs[0]; f["cooldown_from"] != "another app on the platform" || f["cooldown_until"] != until.Format(time.RFC3339) || f["tier"] != "burst" {
+		t.Fatalf("block: %v", f)
+	}
+	if f := s.recs[1]; f["cooldown_from"] != "this app" || f["cooldown_until"] != until.Format(time.RFC3339) {
+		t.Fatalf("watch: %v", f)
+	}
+	if f := s.recs[2]; f["cooldown_from"] != "" || f["cooldown_until"] != "" {
+		t.Fatalf("a probe match carried cool-down fields: %v", f)
+	}
+}

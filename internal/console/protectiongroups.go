@@ -5,7 +5,7 @@ package console
 // "<tier>/<group>" (internal/edge/usagemeter.go), so a group that sits in
 // both tiers (dumps) has a name per tier. Every catalogue group has a name
 // here; TestEveryCatalogueGroupHasAName holds that true as the catalogue
-// grows. The text is the approved copy deck's (PT-C20 to PT-C35).
+// grows. The text is the approved copy deck's (PT-C20 to PT-C35); the burst group's is PB-C02.
 var protectionGroupNames = map[string]string{
 	"hard/traversal":     "Paths that try to climb out of the site's folder",
 	"hard/secrets":       "Secret files such as .env and .git",
@@ -23,6 +23,7 @@ var protectionGroupNames = map[string]string{
 	"probe/php":          "PHP scripts",
 	"probe/status":       "Server status pages",
 	"probe/wordpress":    "WordPress logins and admin pages",
+	"burst/probe-burst":  "Bursts of probes from one address",
 }
 
 // protectionOtherGroup is the name of every group the table has no name

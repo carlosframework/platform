@@ -150,6 +150,10 @@ type edgesFileView struct {
 	// never in view.
 	DataBucket   string `json:"data_bucket"`
 	SecretsKeyFP string `json:"secrets_key_fp"`
+	// BurstNotices says the box answers probe-burst notices itself
+	// (burst_notice.go). A box sends notices only to a file that says so:
+	// on an older box the notice path would reach a tenant's app.
+	BurstNotices bool `json:"burst_notices"`
 }
 
 // dialPoint is f's dial fields, as edgesfile reads them.

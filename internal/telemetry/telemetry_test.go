@@ -51,3 +51,46 @@ func TestResolveAppThenAccountThenDefault(t *testing.T) {
 		t.Fatalf("read back = %+v", got)
 	}
 }
+
+// The record-only switch is per app (probe-burst plan Task 5): the app's own
+// setting turns it on, and a protection block at the account level is never
+// read, so it can never turn every app of an account to record only.
+func TestResolveRecordOnly(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	if r, err := Resolve(ctx, s, "bab", "shop"); err != nil || r.RecordOnly {
+		t.Fatalf("default = %+v %v, want record-only off", r, err)
+	}
+	if err := Update(ctx, s, AccountKey("bab"), func(st *Settings) { st.Protection = &Protection{Mode: ProtectRecordOnly} }); err != nil {
+		t.Fatal(err)
+	}
+	if r, _ := Resolve(ctx, s, "bab", "shop"); r.RecordOnly {
+		t.Fatal("an account-level protection mode turned an app to record only")
+	}
+	if err := Update(ctx, s, AppKey("bab", "shop"), func(st *Settings) { st.Protection = &Protection{Mode: ProtectRecordOnly} }); err != nil {
+		t.Fatal(err)
+	}
+	if r, _ := Resolve(ctx, s, "bab", "shop"); !r.RecordOnly {
+		t.Fatal("the app's own record-only setting did not resolve")
+	}
+	if r, _ := Resolve(ctx, s, "bab", "blog"); r.RecordOnly {
+		t.Fatal("one app's switch reached a sibling")
+	}
+	// Any other mode is not record only: a value no box knows never stops
+	// protection.
+	if r := Fold(Settings{}, Settings{Protection: &Protection{Mode: "nonsense"}}); r.RecordOnly {
+		t.Fatal("an unknown mode resolved to record only")
+	}
+	// Turning it off leaves no protection block behind, and the other halves
+	// stand.
+	if err := Update(ctx, s, AppKey("bab", "shop"), func(st *Settings) {
+		st.Analytics = &Analytics{Count: CountEdge}
+		st.Protection = nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	raw, _, err := s.Get(ctx, AppKey("bab", "shop"))
+	if err != nil || string(raw) != `{"analytics":{"count":"edge"}}` {
+		t.Fatalf("stored %s %v", raw, err)
+	}
+}

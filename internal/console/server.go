@@ -1962,6 +1962,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// like the Analytics tab, through the same gate.
 	s.registerRoute("GET /a/{sqid}/apps/{app}/protection", s.handleAppProtection)
 	s.registerRoute("GET /a/{sqid}/apps/{app}/protection/data", s.handleAppProtectionData)
+	s.registerRoute("POST /a/{sqid}/apps/{app}/protection/setting", s.handleAppProtectionSetting)
 	s.registerRoute("GET /a/{sqid}/apps/{app}/activity", s.handleAppActivity)
 	s.registerRoute("GET /a/{sqid}/apps/{app}/settings", s.handleAppSettings)
 	s.registerRoute("GET /a/{sqid}/apps/{app}/settings/{section}", s.handleAppSettings)

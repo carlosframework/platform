@@ -23,6 +23,9 @@ const (
 	CountOff      = "off"
 	DoorOn        = "on"
 	DoorOff       = "off"
+	// ProtectRecordOnly is the protection mode in which the edge records
+	// what it would have refused on the app and refuses nothing.
+	ProtectRecordOnly = "record"
 )
 
 // Analytics is the analytics half. Empty strings mean "not set here".
@@ -36,11 +39,19 @@ type Errors struct {
 	LogLevel string `json:"log_level,omitempty"`
 }
 
+// Protection is the edge protection switch (probe-burst spec §5a). Mode
+// ProtectRecordOnly turns refusals off for the app; empty is the default,
+// protection refusing as its mode says.
+type Protection struct {
+	Mode string `json:"mode,omitempty"`
+}
+
 // Settings is the wire shape at either level. Additive: unknown keys are
-// ignored, absent halves inherit.
+// ignored, absent halves inherit. Protection is read at the app level only.
 type Settings struct {
-	Analytics *Analytics `json:"analytics,omitempty"`
-	Errors    *Errors    `json:"errors,omitempty"`
+	Analytics  *Analytics  `json:"analytics,omitempty"`
+	Errors     *Errors     `json:"errors,omitempty"`
+	Protection *Protection `json:"protection,omitempty"`
 }
 
 // AccountKey is the account-level object, beside account.json (which stays
@@ -97,11 +108,13 @@ func Update(ctx context.Context, s release.Store, key string, fn func(*Settings)
 }
 
 // Resolved is what a reader acts on, with each value's provenance so a
-// settings page can say "inherited from the account".
+// settings page can say "inherited from the account". RecordOnly has none:
+// it is the app's own switch, and an account cannot set it for every app.
 type Resolved struct {
 	LogLevel, LogLevelFrom string
 	Count, CountFrom       string
 	Door, DoorFrom         string
+	RecordOnly             bool
 }
 
 // Resolve reads both levels and folds them over the defaults. A store
@@ -148,5 +161,16 @@ func Fold(acct, appSt Settings) Resolved {
 			}
 		}
 	}
+	// The record-only switch is per app (the plan's call): an account-level
+	// protection block is never read, so no one setting can stop protection
+	// refusing on every app of an account.
+	r.RecordOnly = RecordOnly(appSt)
 	return r
+}
+
+// RecordOnly reports whether the app-level settings st turn the app's
+// protection to record only. Any mode other than ProtectRecordOnly is not:
+// a value no box knows never stops protection.
+func RecordOnly(st Settings) bool {
+	return st.Protection != nil && st.Protection.Mode == ProtectRecordOnly
 }

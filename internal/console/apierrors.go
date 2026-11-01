@@ -98,20 +98,49 @@ func (s *Server) handleAPIAvailability(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// handleAPITelemetryPut sets the app-level telemetry object: the errors log
-// level, the analytics keys, or both in one call. Operate only — an app's
-// own token must not widen what its owner sees.
-func (s *Server) handleAPITelemetryPut(w http.ResponseWriter, r *http.Request) {
+// telemetryGate is the instance gate plus the owner rule both telemetry
+// doors keep: the browser forms for these settings are owner-only, so the
+// person path here is too. A SERVICE holds no account role (AccountByID does
+// not populate Role), which is why this reads the kind first.
+func (s *Server) telemetryGate(w http.ResponseWriter, r *http.Request) (string, *Account, string, bool) {
 	principal, acct, app, ok := s.instanceGate(w, r)
+	if !ok {
+		return "", nil, "", false
+	}
+	p, _ := principalFrom(r.Context())
+	if p.Kind == PrincipalUser && acct.Role != RoleOwner {
+		jsonError(w, http.StatusForbidden, "only an account owner can read or change an app's telemetry settings")
+		return "", nil, "", false
+	}
+	return principal, acct, app, true
+}
+
+// handleAPITelemetryGet answers the app-level telemetry object as stored
+// (absent halves absent, so the caller sees what is set on the app itself,
+// not what it inherits). The PUT's gate: it is that door's read.
+func (s *Server) handleAPITelemetryGet(w http.ResponseWriter, r *http.Request) {
+	_, acct, app, ok := s.telemetryGate(w, r)
 	if !ok {
 		return
 	}
-	// The browser form for this setting is owner-only, so the person path
-	// here is too. A SERVICE holds no account role (AccountByID does not
-	// populate Role), which is why this reads the kind first.
-	p, _ := principalFrom(r.Context())
-	if p.Kind == PrincipalUser && acct.Role != RoleOwner {
-		jsonError(w, http.StatusForbidden, "only an account owner can change an app's telemetry settings")
+	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
+	defer cancel()
+	st, _, err := telemetry.Read(ctx, s.cfg.Releases, telemetry.AppKey(acct.Sqid, app))
+	if err != nil {
+		log.Printf("console: api telemetry read %s/%s: %v", acct.Sqid, app, err)
+		jsonError(w, http.StatusBadGateway, "could not read the settings")
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+// handleAPITelemetryPut sets the app-level telemetry object: the errors log
+// level, the analytics keys, the protection mode, or any of them in one
+// call. Operate only — an app's own token must not widen what its owner
+// sees.
+func (s *Server) handleAPITelemetryPut(w http.ResponseWriter, r *http.Request) {
+	principal, acct, app, ok := s.telemetryGate(w, r)
+	if !ok {
 		return
 	}
 	var body telemetry.Settings
@@ -122,8 +151,12 @@ func (s *Server) handleAPITelemetryPut(w http.ResponseWriter, r *http.Request) {
 	// Either half may be absent — a caller setting the log level must not
 	// have to restate the analytics keys, and vice versa — but a body that
 	// sets nothing is a mistake worth naming rather than a silent no-op.
-	if body.Errors == nil && body.Analytics == nil {
-		jsonError(w, http.StatusBadRequest, "nothing to set: want errors, analytics or both")
+	if body.Errors == nil && body.Analytics == nil && body.Protection == nil {
+		jsonError(w, http.StatusBadRequest, "nothing to set: want errors, analytics, protection or more than one")
+		return
+	}
+	if body.Protection != nil && !validProtectionMode(body.Protection.Mode) {
+		jsonError(w, http.StatusBadRequest, "protection.mode: want record or empty")
 		return
 	}
 	if body.Errors != nil && !telemetry.ValidLogLevel(body.Errors.LogLevel) {
@@ -156,6 +189,9 @@ func (s *Server) handleAPITelemetryPut(w http.ResponseWriter, r *http.Request) {
 		if body.Analytics != nil {
 			mergeAnalytics(st, body.Analytics.Count, body.Analytics.Door)
 		}
+		if body.Protection != nil {
+			setProtectionMode(st, body.Protection.Mode)
+		}
 	}); err != nil {
 		log.Printf("console: api telemetry %s/%s: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway, "could not write the setting")
@@ -164,18 +200,14 @@ func (s *Server) handleAPITelemetryPut(w http.ResponseWriter, r *http.Request) {
 	// The audit row names what THIS call changed: a PUT that moved the log
 	// level and a PUT that turned counting on must not read alike in the
 	// activity feed, and a half nobody sent must not be claimed as set.
-	resp, action, changed := map[string]string{}, "", []string(nil)
+	resp, actions, changed := map[string]string{}, []string(nil), []string(nil)
 	if body.Errors != nil {
-		action = "errors-level"
+		actions = append(actions, "errors-level")
 		resp["log_level"] = body.Errors.LogLevel
 		changed = append(changed, "the Errors log level to "+body.Errors.LogLevel)
 	}
 	if body.Analytics != nil {
-		if action == "" {
-			action = "analytics-setting"
-		} else {
-			action = "telemetry" // both halves in one call
-		}
+		actions = append(actions, "analytics-setting")
 		if c := body.Analytics.Count; c != "" {
 			resp["count"] = c
 			changed = append(changed, "analytics counting to "+c)
@@ -185,11 +217,25 @@ func (s *Server) handleAPITelemetryPut(w http.ResponseWriter, r *http.Request) {
 			changed = append(changed, "the analytics browser door to "+d)
 		}
 	}
+	if body.Protection != nil {
+		actions = append(actions, "protection-setting")
+		resp["protection_mode"] = body.Protection.Mode
+		if body.Protection.Mode == telemetry.ProtectRecordOnly {
+			changed = append(changed, "protection to record only")
+		} else {
+			changed = append(changed, "protection to block again")
+		}
+	}
+	action := actions[0]
+	if len(actions) > 1 {
+		action = "telemetry" // more than one half in one call
+	}
 	s.audit(acct, app, principal, action, "set "+strings.Join(changed, " and "))
-	if body.Analytics != nil {
-		// The analytics switch is BOX-consumed: the edge counts or does not,
-		// so every box has to hear about the change rather than wait for the
-		// hourly floor. The errors level is console-read and needs no bump.
+	if body.Analytics != nil || body.Protection != nil {
+		// The analytics and protection switches are BOX-consumed: the edge
+		// counts or does not, refuses or only records, so every box has to
+		// hear about the change rather than wait for the hourly floor. The
+		// errors level is console-read and needs no bump.
 		s.bumpSerial(ctx)
 	}
 	writeJSON(w, http.StatusOK, resp)

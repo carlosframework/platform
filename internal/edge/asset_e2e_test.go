@@ -1424,6 +1424,7 @@ type lockedRecorder struct {
 	mu    sync.Mutex
 	resp  []reqrec.Response
 	match []reqrec.Match
+	trips []reqrec.Trip
 }
 
 func (l *lockedRecorder) Response(x reqrec.Response) {

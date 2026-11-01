@@ -44,6 +44,7 @@ import (
 	"github.com/carlosframework/platform/internal/ratelimit"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/schedule"
+	"github.com/carlosframework/platform/internal/telemetry"
 	"github.com/carlosframework/platform/internal/updatewords"
 )
 
@@ -4144,6 +4145,23 @@ func (s *apiSession) telemetryPut(ctx context.Context, a apiAcct, app string, bo
 		return apiErrorFromBody(status, resp)
 	}
 	return nil
+}
+
+// telemetryGet reads an app's stored telemetry settings, as set on the app
+// itself (nothing inherited) — GET /api/cli/apps/{account}/{app}/telemetry.
+func (s *apiSession) telemetryGet(ctx context.Context, a apiAcct, app string) (telemetry.Settings, error) {
+	var st telemetry.Settings
+	status, body, err := s.getJSON(ctx, apiPath(a, app, "/telemetry"))
+	if err != nil {
+		return st, err
+	}
+	if status != http.StatusOK {
+		return st, apiErrorFromBody(status, body)
+	}
+	if err := json.Unmarshal(body, &st); err != nil {
+		return st, fmt.Errorf("telemetry: unreadable response: %w", err)
+	}
+	return st, nil
 }
 
 // instanceDelete retires one instance record. Idempotent server-side (the

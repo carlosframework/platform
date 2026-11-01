@@ -13,6 +13,7 @@ import (
 type memRecorder struct {
 	resp  []reqrec.Response
 	match []reqrec.Match
+	trips []reqrec.Trip
 }
 
 func (m *memRecorder) Response(x reqrec.Response) { m.resp = append(m.resp, x) }

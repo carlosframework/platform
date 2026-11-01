@@ -242,11 +242,23 @@ func TestEveryCatalogueGroupHasAName(t *testing.T) {
 	if got := protectionGroupName("probe/nosuch"); got != other {
 		t.Errorf("unknown group = %q, want %q", got, other)
 	}
-	for _, r := range edgeguard.Rules() {
+	// The burst rule sits outside Rules(), but its refusals are tallied
+	// under its group too.
+	for _, r := range append(edgeguard.Rules(), *edgeguard.BurstRule) {
 		key := r.Tier.String() + "/" + r.Group
 		if protectionGroupName(key) == other {
 			t.Errorf("catalogue group %s has no name", key)
 		}
+	}
+}
+
+func TestBurstGroupNamed(t *testing.T) {
+	key := edgeguard.BurstRule.Tier.String() + "/" + edgeguard.BurstRule.Group
+	if key != "burst/probe-burst" {
+		t.Fatalf("burst rule group key = %q", key)
+	}
+	if got, want := protectionGroupName(key), pbCopy(t, "PB-C02"); got != want {
+		t.Errorf("burst group name = %q, want %q", got, want)
 	}
 }
 
@@ -336,6 +348,26 @@ func TestLogsProtectionFilter(t *testing.T) {
 	}
 	if got := ptLogsData(t, fx, c, "stream=edge").Lines; len(got) != 4 {
 		t.Errorf("without the filter = %d edge lines, want 4", len(got))
+	}
+}
+
+// A refusal (or would-be refusal, in record-only) is a catalogue match and
+// is kept. The trip record is the client being put on cool-down, not a
+// request caught, so it stays out; it shows in Logs under the edge stream.
+func TestLogsProtectionFilterKeepsBurst(t *testing.T) {
+	fx, c := ptFixture(t)
+	now := time.Now().UTC().Add(-10 * time.Minute)
+	ptLogRecords(t, fx, "box-a", []applog.Record{
+		ptEdgeRecord(now, 100, "block", edgeguard.BurstRule.ID, "/wp-login.php"),
+		ptEdgeRecord(now.Add(time.Second), 101, "watch", edgeguard.BurstRule.ID, "/wp-login.php"),
+		ptEdgeRecord(now.Add(2*time.Second), 102, "trip", edgeguard.BurstRule.ID, "/wp-login.php"),
+	})
+	got := ptMsgs(ptLogsData(t, fx, c, "stream=edge&protection=1").Lines)
+	if len(got) != 2 || !strings.Contains(got[0], "block") || !strings.Contains(got[1], "watch") {
+		t.Errorf("protection=1 lines = %q, want the burst block and the burst watch", got)
+	}
+	if all := ptLogsData(t, fx, c, "stream=edge").Lines; len(all) != 3 {
+		t.Errorf("edge stream = %d lines, want 3 with the trip", len(all))
 	}
 }
 

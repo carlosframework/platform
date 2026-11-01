@@ -149,3 +149,34 @@ func TestParseAccepts(t *testing.T) {
 		t.Fatalf("got version %d, rules %+v", v, rs)
 	}
 }
+
+// The probe-burst cool-down rule is the edge's, not the catalogue's: a
+// reference code or a record naming it finds it like any rule, but no path
+// ever matches it, because a cool-down is about the client, not the request.
+func TestBurstRuleLookups(t *testing.T) {
+	r := BurstRule
+	if r.ID != "burst.probe-burst.cooldown" || r.Group != "probe-burst" || r.Tier != reqrec.TierBurst || r.Mode != ModeWatch {
+		t.Fatalf("BurstRule = %+v", *r)
+	}
+	if got, ok := RuleByID(r.ID); !ok || got != r {
+		t.Fatalf("RuleByID(%q) = %v, %v; want BurstRule", r.ID, got, ok)
+	}
+	if got, ok := RuleByHash(reqrec.RuleHash(r.ID)); !ok || got != r {
+		t.Fatalf("RuleByHash = %v, %v; want BurstRule", got, ok)
+	}
+	for _, rule := range Rules() {
+		if rule.ID == r.ID || rule.Tier == reqrec.TierBurst {
+			t.Fatalf("the catalogue holds %+v; the burst rule is not a catalogue rule", rule)
+		}
+	}
+	for _, p := range []string{"/", "/burst", "/probe-burst/cooldown", "/burst.probe-burst.cooldown", "/.env", "/wp-login.php", "/admin"} {
+		if h, ok := Check(p, "q=burst.probe-burst.cooldown"); ok && h.Rule == r {
+			t.Fatalf("Check(%q) returned the burst rule", p)
+		}
+		for _, tier := range []reqrec.Tier{reqrec.TierHard, reqrec.TierProbe, reqrec.TierBurst} {
+			if h, ok := CheckTier(p, "", tier); ok && h.Rule == r {
+				t.Fatalf("CheckTier(%q, %v) returned the burst rule", p, tier)
+			}
+		}
+	}
+}

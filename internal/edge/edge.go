@@ -193,6 +193,10 @@ type Edge struct {
 	// every app nobody has switched on.
 	analyticsMeter atomic.Pointer[analyticsMeterRef]
 	analyticsOn    atomic.Pointer[map[string]bool]
+	// protectRecordOnly is the record-only switch map (guard.go), keyed as
+	// analyticsOn is and replaced by the same pass. Nil = no app is record
+	// only, which is every box until the pass first runs.
+	protectRecordOnly atomic.Pointer[map[string]bool]
 	// requestRecords, when set, receives every response the observer defer
 	// sees and every protection-rule match (reqrecords.go). Atomic like
 	// analyticsMeter, so it can be wired after construction while serving
@@ -279,6 +283,13 @@ type Edge struct {
 	// request would allocate for every guarded request, and most never
 	// mint a code.
 	guardMint func(reqrec.Tier, string) string
+	// burst is the probe-burst limiter (burst.go): not-founds counted per
+	// app and client in the observer defer, and the box-wide cool-downs the
+	// guard checks catalogue requests against.
+	burst *burstLimiter
+	// notices carries this box's trips to the other platform edges and
+	// applies theirs here (burst_notice.go). Created in New.
+	notices *burstNotices
 	// issuer, when set, gates certificate ISSUANCE on this box holding the
 	// deployment's housekeeper lease (certsync.go). It arrives through
 	// WithIssuerGate because internal/host imports this package and never the
@@ -529,7 +540,7 @@ func New(reg *registry.Registry, act Activator) (*Edge, error) {
 func newEdge(reg *registry.Registry, act Activator, hold localHold) (*Edge, error) {
 	e := &Edge{reg: reg, act: act, hold: hold, gate: gate.New(), probers: newProberSet(hold), gzipOn: gzipEnabled(), guard: guardModeFromEnv(os.Getenv), steeringHost: steeringProbeHostFromEnv(), appsDomain: appsDomainFromEnv(),
 		lbHealth: lbHealthFromEnv(os.Getenv, act), rateMode: rateModeFromEnv(), rateLimiter: ratelimit.NewLimiter(time.Now, 100_000),
-		planLimiter: ratelimit.NewLimiter(time.Now, 100_000)}
+		planLimiter: ratelimit.NewLimiter(time.Now, 100_000), burst: newBurstLimiter(time.Now), notices: newBurstNotices()}
 	e.geo = geo.NewSwappable()
 	e.geoLookup = e.geo.Lookup
 	e.guardMint = e.mintRef
@@ -1880,6 +1891,14 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// On a request carrying no X-Carlos-Hop this is one Header.Get and
 	// nothing else.
 	r, hopped := e.acceptHop(r, host)
+	// A probe-burst notice from another edge (burst_notice.go) is answered
+	// here, ahead of every route, so it never reaches a tenant's app. Only a
+	// POST to its path carrying its header is one: anything else, that path
+	// included, goes on as before. A door caller is an app on this box, not
+	// an edge, and is never one.
+	if !isDoor && e.serveBurstNotice(w, r) {
+		return
+	}
 	// The asset cache's fill vocabulary (assetcatch.go, design §5.3) is this
 	// edge's to send, never a client's: a far edge's assertion is honoured
 	// only on a verified hop, where the home's fill hook consumes it, and no
@@ -2177,7 +2196,8 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// checked, and is recorded, by the hub that forwarded it, so
 		// checking it again here would answer or count it twice.
 		if e.guard != guardOff && !isDoor && !hopDoorFrom(r.Context()) && !fromTunnel(r.Context()) {
-			out.guard = e.newGuardState()
+			out.guard = e.newGuardState(up.route)
+			out.guard.acct, out.guard.app = release.RouteAccount(up.route), up.route.App
 		}
 		defer func() {
 			// An acknowledged home fill is billed by the far edge that
@@ -2196,6 +2216,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// under !out.unbilled: an acknowledged home fill is checked
 			// and recorded here, so it is counted here too.
 			e.observeGuardCount(up.route, out)
+			e.noteBurst(up.route, r, ob.status, out)
 		}()
 	}
 
@@ -2212,16 +2233,34 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// A static route this box serves itself checks only the hard tier here:
 	// whether a probe-tier path is a probe depends on what the site holds,
 	// which only the static handler knows, so it decides that tier itself.
+	//
+	// A catalogue request from a client in a probe-burst cool-down is
+	// offered the burst rule first: refused in place of the block page when
+	// the mode blocks it, and otherwise a verdict that any block below still
+	// replaces (decideVerdict). A fleet app's request, whether a forward row
+	// or another box's tunnel, is only ever recorded. A static site this box
+	// serves is offered it by the static handler, hard tier included, once
+	// the tree has said whether the path exists: the cool-down never refuses
+	// a file the site has.
 	if out != nil && out.guard != nil {
 		var hit edgeguard.Hit
 		var matched bool
-		if up.route.Kind == "static" && !up.viaTunnel {
+		staticHere := up.route.Kind == "static" && !up.viaTunnel
+		if staticHere {
 			hit, matched = edgeguard.CheckTier(r.URL.Path, r.URL.RawQuery, reqrec.TierHard)
 		} else {
 			hit, matched = edgeguard.Check(r.URL.Path, r.URL.RawQuery)
 		}
-		if matched && guardDecide(w, r, hit) {
-			return
+		if matched {
+			if !staticHere {
+				fleet := up.viaTunnel || up.route.IsForward()
+				if until, from, cooling := out.guard.cooling(r); cooling && burstDecide(w, r, until, from, fleet) {
+					return
+				}
+			}
+			if guardDecide(w, r, hit) {
+				return
+			}
 		}
 	}
 

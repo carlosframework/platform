@@ -266,6 +266,62 @@ func verifyHopDoorEitherKey(current, next []byte, host, header string, now time.
 	return len(current) > 0 && verifyHopMAC(current, hopDoorDomain, host, header, now)
 }
 
+// burstNoticeDomain separates a probe-burst notice's MAC (burst_notice.go)
+// from the hop's and the door mark's, by the NUL argument hopDoorDomain
+// makes: a request host never holds a NUL, so no hop or door MAC input can
+// begin with this prefix, and neither verifies as a notice or the reverse.
+const burstNoticeDomain = "carlos-burst-notice\x00"
+
+// signBurstNotice produces the value of the X-Carlos-Burst-Auth header: the
+// timestamp, then the hex HMAC over the domain, the receiving box's name,
+// the timestamp and the body. The receiver is bound in so a notice sent to
+// one box cannot be replayed at another, and the body so nothing in it can
+// be changed on the way.
+func signBurstNotice(key []byte, receiver string, now time.Time, body []byte) string {
+	ts := strconv.FormatInt(now.Unix(), 10)
+	return ts + ":" + hex.EncodeToString(burstNoticeMAC(key, receiver, ts, body))
+}
+
+// verifyBurstNoticeEitherKey checks a notice's header for this receiver
+// under either mirrored key, as verifyHopEitherKey does for hops: the
+// timestamp within ±hopSkew of now, the MAC compared in constant time.
+func verifyBurstNoticeEitherKey(current, next []byte, receiver, header string, body []byte, now time.Time) bool {
+	ts, sig, ok := strings.Cut(header, ":")
+	if !ok || ts == "" || sig == "" {
+		return false
+	}
+	sec, err := strconv.ParseInt(ts, 10, 64)
+	if err != nil {
+		return false
+	}
+	skew := now.Sub(time.Unix(sec, 0))
+	if skew < 0 {
+		skew = -skew
+	}
+	if skew > hopSkew {
+		return false
+	}
+	got, err := hex.DecodeString(sig)
+	if err != nil {
+		return false
+	}
+	if len(next) > 0 && hmac.Equal(got, burstNoticeMAC(next, receiver, ts, body)) {
+		return true
+	}
+	return len(current) > 0 && hmac.Equal(got, burstNoticeMAC(current, receiver, ts, body))
+}
+
+func burstNoticeMAC(key []byte, receiver, ts string, body []byte) []byte {
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(burstNoticeDomain))
+	mac.Write([]byte(receiver))
+	mac.Write([]byte("\n"))
+	mac.Write([]byte(ts))
+	mac.Write([]byte("\n"))
+	mac.Write(body)
+	return mac.Sum(nil)
+}
+
 // hopMAC is the MAC signHop and verifyHop both compute — one place so the
 // two can never drift out of sync on what bytes are actually signed, and
 // the one choke point that canonicalizes host before it enters the MAC.

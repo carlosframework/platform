@@ -1,0 +1,303 @@
+package console
+
+// The record-only switch (probe-burst plan Task 5, spec §5a): the Protection
+// tab's control and notice, its owner-only form door, and the CLI's telemetry
+// PUT and GET carrying the protection half. Every word checked here is the
+// approved burst copy deck's.
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/svcrole"
+	"github.com/carlosframework/platform/internal/telemetry"
+)
+
+// pbCopy is a burst deck row's approved text with its placeholders filled.
+func pbCopy(t *testing.T, id string) string {
+	t.Helper()
+	for _, r := range parseBurstCopyDeck(t) {
+		if r.ID == id {
+			return r.New
+		}
+	}
+	t.Fatalf("no deck row %s", id)
+	return ""
+}
+
+// psSerial is the deployment serial boxes converge on.
+func psSerial(t *testing.T, fx *consoleFixture) int64 {
+	t.Helper()
+	doc, _, err := release.ReadSerial(context.Background(), fx.rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return doc.Serial
+}
+
+// psStored is shop's stored app-level telemetry settings.
+func psStored(t *testing.T, fx *consoleFixture) telemetry.Settings {
+	t.Helper()
+	st, _, err := telemetry.Read(context.Background(), fx.rel, telemetry.AppKey(fx.sqid, "shop"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+// psAudits is the account's protection-setting audit rows, newest first.
+func psAudits(t *testing.T, fx *consoleFixture) []FeedRow {
+	t.Helper()
+	rows, err := fx.st.ActivityFeed(ActivityFilter{AccountID: OpsAccountID, Actions: []string{"protection-setting"}}, 0, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rows
+}
+
+// psPost sends the tab's form as c, with c's own CSRF token unless csrf is
+// given.
+func psPost(t *testing.T, fx *consoleFixture, c *http.Client, mode string, csrf ...string) (int, string) {
+	t.Helper()
+	tok := sessionToken(t, fx, c)
+	if len(csrf) > 0 {
+		tok = csrf[0]
+	}
+	status, loc, _ := postForm(t, c, fx.u("/apps/shop/protection/setting"), url.Values{"csrf": {tok}, "mode": {mode}})
+	return status, loc
+}
+
+// psMember adds kim to the ops account as a member and signs her in.
+func psMember(t *testing.T, fx *consoleFixture) *http.Client {
+	t.Helper()
+	if err := fx.st.AddMember(OpsAccountID, "kim@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	c, _ := signInAs(t, fx, "kim@keymail.dev", "code-ps-kim")
+	return c
+}
+
+// The form door is the analytics setting's: CSRF first, then the bare 404
+// for anyone who is not an owner, and nothing written either way.
+func TestProtectionSettingOwnerOnly(t *testing.T) {
+	fx, paul := ptFixture(t)
+	kim := psMember(t, fx)
+	serial := psSerial(t, fx)
+
+	if status, loc := psPost(t, fx, kim, telemetry.ProtectRecordOnly); status != http.StatusNotFound || loc != "" {
+		t.Fatalf("member = %d -> %q, want the owner gate's 404", status, loc)
+	}
+	if status, _ := psPost(t, fx, paul, telemetry.ProtectRecordOnly, "not-the-token"); status != http.StatusForbidden {
+		t.Fatalf("owner without the CSRF token = %d, want 403", status)
+	}
+	if st := psStored(t, fx); st.Protection != nil {
+		t.Fatalf("a refused post wrote %+v", st.Protection)
+	}
+	if got := psSerial(t, fx); got != serial {
+		t.Fatalf("a refused post moved the serial %d -> %d", serial, got)
+	}
+	if rows := psAudits(t, fx); len(rows) != 0 {
+		t.Fatalf("a refused post was audited: %+v", rows)
+	}
+	// A non-member gets the 404 every app page gives.
+	fx.setUser("bob@keymail.dev")
+	bob := newBrowser(t)
+	signUp(t, fx, bob, "code-ps-bob")
+	if status, _ := psPost(t, fx, bob, telemetry.ProtectRecordOnly); status != http.StatusNotFound {
+		t.Fatalf("non-member = %d, want 404", status)
+	}
+}
+
+// On and off each write the app's own telemetry.json (leaving its other
+// halves alone), audit, move the serial so boxes converge within seconds,
+// and come back to the tab with the deck's flash.
+func TestProtectionSettingWritesAndBumps(t *testing.T) {
+	fx, paul := ptFixture(t)
+	ctx := context.Background()
+	if err := telemetry.Update(ctx, fx.rel, telemetry.AppKey(fx.sqid, "shop"), func(st *telemetry.Settings) {
+		st.Analytics = &telemetry.Analytics{Count: telemetry.CountEdge}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for i, c := range []struct {
+		mode, flash string
+		on          bool
+	}{
+		{telemetry.ProtectRecordOnly, "PB-C08", true},
+		{"", "PB-C09", false},
+	} {
+		serial := psSerial(t, fx)
+		status, loc := psPost(t, fx, paul, c.mode)
+		if want := fx.path("/apps/shop/protection"); status != http.StatusSeeOther || loc != want {
+			t.Fatalf("mode %q = %d -> %q, want 303 to %q", c.mode, status, loc, want)
+		}
+		st := psStored(t, fx)
+		if telemetry.RecordOnly(st) != c.on || st.Analytics == nil || st.Analytics.Count != telemetry.CountEdge {
+			t.Fatalf("mode %q stored %+v", c.mode, st)
+		}
+		if !c.on && st.Protection != nil {
+			t.Fatalf("off left a protection block behind: %+v", st.Protection)
+		}
+		if got := psSerial(t, fx); got <= serial {
+			t.Fatalf("mode %q did not move the serial (%d -> %d)", c.mode, serial, got)
+		}
+		rows := psAudits(t, fx)
+		if len(rows) != i+1 || rows[0].App != "shop" || rows[0].Address != "paul@keymail.dev" {
+			t.Fatalf("mode %q audit rows %+v", c.mode, rows)
+		}
+		if _, _, body := get(t, paul, fx.ts.URL+loc); !strings.Contains(body, pbCopy(t, c.flash)) {
+			t.Fatalf("mode %q: the tab does not show %s", c.mode, c.flash)
+		}
+	}
+	// A mode no box knows is refused and writes nothing.
+	serial := psSerial(t, fx)
+	if status, _ := psPost(t, fx, paul, "block"); status != http.StatusBadRequest {
+		t.Fatalf("an unknown mode = %d, want 400", status)
+	}
+	if st := psStored(t, fx); st.Protection != nil || psSerial(t, fx) != serial {
+		t.Fatalf("an unknown mode wrote %+v", st.Protection)
+	}
+}
+
+// The tab says when the switch is on, to everyone who can see the tab, and
+// shows the control to owners only, its button naming what it will do.
+func TestProtectionTabShowsRecordOnly(t *testing.T) {
+	fx, paul := ptFixture(t)
+	kim := psMember(t, fx)
+	heading, explain, on, off, notice := pbCopy(t, "PB-C03"), pbCopy(t, "PB-C04"), pbCopy(t, "PB-C05"), pbCopy(t, "PB-C06"), pbCopy(t, "PB-C07")
+
+	page := ptPage(t, fx, paul, "")
+	ptWant(t, page, heading, explain, on, `action="`+fx.path("/apps/shop/protection/setting")+`"`, `name="mode" value="record"`)
+	ptRefuse(t, page, off, notice)
+	ptRefuse(t, ptPage(t, fx, kim, ""), heading, explain, on, off, notice, "/protection/setting")
+
+	if status, _ := psPost(t, fx, paul, telemetry.ProtectRecordOnly); status != http.StatusSeeOther {
+		t.Fatalf("turn on = %d", status)
+	}
+	page = ptPage(t, fx, paul, "")
+	ptWant(t, page, heading, explain, off, notice, `name="mode" value=""`)
+	ptRefuse(t, page, on)
+	page = ptPage(t, fx, kim, "")
+	ptWant(t, page, notice)
+	ptRefuse(t, page, heading, explain, on, off, "/protection/setting")
+
+	// The notice stands above counts too.
+	ptSeed(t, fx, 10, 2, 0, map[string]int64{"hard/secrets": 2})
+	ptWant(t, ptPage(t, fx, paul, ""), notice)
+}
+
+// The CLI's telemetry PUT takes the protection half on its own: an owner's
+// on and off each write, audit and move the serial exactly as an analytics
+// write does, and answer what was set.
+func TestAPITelemetryProtectionOnlyBumps(t *testing.T) {
+	fx, _ := ptFixture(t)
+	putURL := fx.ts.URL + "/api/cli/apps/" + fx.sqid + "/shop/telemetry"
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-ps-owner")
+	for i, c := range []struct {
+		body, mode string
+	}{
+		{`{"protection":{"mode":"record"}}`, "record"},
+		{`{"protection":{"mode":""}}`, ""},
+	} {
+		serial := psSerial(t, fx)
+		status, _, body := rawReq(t, http.MethodPut, putURL, owner, c.body)
+		if status != http.StatusOK {
+			t.Fatalf("%s = %d %s", c.body, status, body)
+		}
+		var resp map[string]string
+		if err := json.Unmarshal([]byte(body), &resp); err != nil || resp["protection_mode"] != c.mode {
+			t.Fatalf("%s answered %s (%v)", c.body, body, err)
+		}
+		if got := telemetry.RecordOnly(psStored(t, fx)); got != (c.mode == "record") {
+			t.Fatalf("%s stored record-only %v", c.body, got)
+		}
+		if got := psSerial(t, fx); got <= serial {
+			t.Fatalf("%s did not move the serial (%d -> %d)", c.body, serial, got)
+		}
+		if rows := psAudits(t, fx); len(rows) != i+1 || rows[0].App != "shop" {
+			t.Fatalf("%s audit rows %+v", c.body, rows)
+		}
+	}
+	if status, _, body := rawReq(t, http.MethodPut, putURL, owner, `{"protection":{"mode":"block"}}`); status != http.StatusBadRequest {
+		t.Fatalf("an unknown mode = %d %s, want 400", status, body)
+	}
+	// A member may not, as for every half of this PUT.
+	if err := fx.st.AddMember(OpsAccountID, "kim@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	member := cliToken(t, fx, "kim@keymail.dev", "code-ps-member")
+	if status, _, body := rawReq(t, http.MethodPut, putURL, member, `{"protection":{"mode":"record"}}`); status != http.StatusForbidden {
+		t.Fatalf("member PUT = %d %s, want 403", status, body)
+	}
+	if telemetry.RecordOnly(psStored(t, fx)) {
+		t.Fatal("a refused PUT wrote")
+	}
+}
+
+// The Activity line a protection-only PUT writes (deck PB-C15 and PB-C16): an
+// on and then an off each leave one row, and the row names what that call set.
+func TestAPITelemetryProtectionAuditLine(t *testing.T) {
+	fx, _ := ptFixture(t)
+	putURL := fx.ts.URL + "/api/cli/apps/" + fx.sqid + "/shop/telemetry"
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-ps-audit")
+	for _, body := range []string{`{"protection":{"mode":"record"}}`, `{"protection":{"mode":""}}`} {
+		if status, _, resp := rawReq(t, http.MethodPut, putURL, owner, body); status != http.StatusOK {
+			t.Fatalf("%s = %d %s", body, status, resp)
+		}
+	}
+	// The feed is newest first: the off, then the on.
+	rows := psAudits(t, fx)
+	if len(rows) != 2 {
+		t.Fatalf("audit rows %+v, want 2", rows)
+	}
+	if rows[0].Detail != "set protection to block again" {
+		t.Fatalf("off row detail %q", rows[0].Detail)
+	}
+	if rows[1].Detail != "set protection to record only" {
+		t.Fatalf("on row detail %q", rows[1].Detail)
+	}
+}
+
+// The read beside the PUT: the app's stored settings as stored, under the
+// PUT's gate (Operate, and a person must own the account).
+func TestAPITelemetryGet(t *testing.T) {
+	fx, _ := ptFixture(t)
+	getURL := fx.ts.URL + "/api/cli/apps/" + fx.sqid + "/shop/telemetry"
+	op := serviceToken(t, fx.st, OpsAccountID, "ops", "shop", svcrole.Operate)
+	status, _, body := rawReq(t, http.MethodGet, getURL, op, "")
+	if status != http.StatusOK || strings.TrimSpace(body) != "{}" {
+		t.Fatalf("nothing stored = %d %s, want {}", status, body)
+	}
+	if err := telemetry.Update(context.Background(), fx.rel, telemetry.AppKey(fx.sqid, "shop"), func(st *telemetry.Settings) {
+		st.Protection = &telemetry.Protection{Mode: telemetry.ProtectRecordOnly}
+		st.Errors = &telemetry.Errors{LogLevel: telemetry.LogLevelWarn}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	owner := cliToken(t, fx, "paul@keymail.dev", "code-ps-get-owner")
+	for _, tok := range []string{op, owner} {
+		status, _, body := rawReq(t, http.MethodGet, getURL, tok, "")
+		var st telemetry.Settings
+		if status != http.StatusOK || json.Unmarshal([]byte(body), &st) != nil || !telemetry.RecordOnly(st) ||
+			st.Errors == nil || st.Errors.LogLevel != telemetry.LogLevelWarn {
+			t.Fatalf("GET = %d %s", status, body)
+		}
+	}
+	inst := serviceToken(t, fx.st, OpsAccountID, "router", "shop", svcrole.Instance)
+	if status, _, body := rawReq(t, http.MethodGet, getURL, inst, ""); status != http.StatusForbidden && status != http.StatusNotFound {
+		t.Fatalf("instance token GET = %d %s", status, body)
+	}
+	if err := fx.st.AddMember(OpsAccountID, "kim@keymail.dev", RoleMember, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	member := cliToken(t, fx, "kim@keymail.dev", "code-ps-get-member")
+	if status, _, body := rawReq(t, http.MethodGet, getURL, member, ""); status != http.StatusForbidden {
+		t.Fatalf("member GET = %d %s, want 403", status, body)
+	}
+}
