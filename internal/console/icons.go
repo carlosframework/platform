@@ -129,11 +129,67 @@ const (
 	iconFastForward template.HTML = iconOpen +
 		`<polygon points="13 19 22 12 13 5 13 19"/>` +
 		`<polygon points="2 19 11 12 2 5 2 19"/></svg>`
+	// Lucide: activity.
+	iconActivity template.HTML = iconOpen + `<path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2" /></svg>`
+
+	// Lucide: chart-no-axes-combined.
+	iconChartNoAxesCombined template.HTML = iconOpen + `<path d="M12 16v5" /> <path d="M16 14.639V21" /> <path d="M20 10.656V21" /> <path d="m22 3-8.646 8.646a.5.5 0 0 1-.708 0L9.354 8.354a.5.5 0 0 0-.707 0L2 15" /> <path d="M4 18.463V21" /> <path d="M8 14.656V21" /></svg>`
+
+	// Lucide: chevron-right.
+	iconChevronRight template.HTML = iconOpen + `<path d="m9 18 6-6-6-6" /></svg>`
+
+	// Lucide: credit-card.
+	iconCreditCard template.HTML = iconOpen + `<rect width="20" height="14" x="2" y="5" rx="2" /> <line x1="2" x2="22" y1="10" y2="10" /> <path d="M6 14h2" /></svg>`
+
+	// Lucide: database.
+	iconDatabase template.HTML = iconOpen + `<ellipse cx="12" cy="5" rx="9" ry="3" /> <path d="M3 5V19A9 3 0 0 0 21 19V5" /> <path d="M3 12A9 3 0 0 0 21 12" /></svg>`
+
+	// Lucide: flag.
+	iconFlag template.HTML = iconOpen + `<path d="M4 22V4a1 1 0 0 1 .4-.8A6 6 0 0 1 8 2c3 0 5 2 7.333 2q2 0 3.067-.8A1 1 0 0 1 20 4v10a1 1 0 0 1-.4.8A6 6 0 0 1 16 16c-3 0-5-2-8-2a6 6 0 0 0-4 1.528" /></svg>`
+
+	// Lucide: globe.
+	iconGlobe template.HTML = iconOpen + `<circle cx="12" cy="12" r="10" /> <path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20" /> <path d="M2 12h20" /></svg>`
+
+	// Lucide: layout-grid.
+	iconLayoutGrid template.HTML = iconOpen + `<rect width="7" height="7" x="3" y="3" rx="1" /> <rect width="7" height="7" x="14" y="3" rx="1" /> <rect width="7" height="7" x="14" y="14" rx="1" /> <rect width="7" height="7" x="3" y="14" rx="1" /></svg>`
+
+	// Lucide: mail.
+	iconMail template.HTML = iconOpen + `<path d="m22 7-8.991 5.727a2 2 0 0 1-2.009 0L2 7" /> <rect x="2" y="4" width="20" height="16" rx="2" /></svg>`
+
+	// Lucide: server.
+	iconServer template.HTML = iconOpen + `<rect width="20" height="8" x="2" y="2" rx="2" ry="2" /> <rect width="20" height="8" x="2" y="14" rx="2" ry="2" /> <line x1="6" x2="6.01" y1="6" y2="6" /> <line x1="6" x2="6.01" y1="18" y2="18" /></svg>`
+
+	// Lucide: shield.
+	iconShield template.HTML = iconOpen + `<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" /></svg>`
+
+	// Lucide: sliders-horizontal.
+	iconSlidersHorizontal template.HTML = iconOpen + `<path d="M10 5H3" /> <path d="M12 19H3" /> <path d="M14 3v4" /> <path d="M16 17v4" /> <path d="M21 12h-9" /> <path d="M21 19h-5" /> <path d="M21 5h-7" /> <path d="M8 10v4" /> <path d="M8 12H3" /></svg>`
+
+	// Lucide: trash.
+	iconTrash template.HTML = iconOpen + `<path d="M10 11v6" /> <path d="M14 11v6" /> <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" /> <path d="M3 6h18" /> <path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" /></svg>`
+
+	// Lucide: users.
+	iconUsers template.HTML = iconOpen + `<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /> <path d="M16 3.128a4 4 0 0 1 0 7.744" /> <path d="M22 21v-2a4 4 0 0 0-3-3.87" /> <circle cx="9" cy="7" r="4" /></svg>`
 )
 
 // icons maps each Lucide slug to its vendored markup. Slugs are the Lucide
 // names so the mapping back to lucide.dev stays obvious.
 var icons = map[string]template.HTML{
+	"activity":               iconActivity,
+	"chart-no-axes-combined": iconChartNoAxesCombined,
+	"chevron-right":          iconChevronRight,
+	"credit-card":            iconCreditCard,
+	"database":               iconDatabase,
+	"flag":                   iconFlag,
+	"globe":                  iconGlobe,
+	"layout-grid":            iconLayoutGrid,
+	"mail":                   iconMail,
+	"server":                 iconServer,
+	"shield":                 iconShield,
+	"sliders-horizontal":     iconSlidersHorizontal,
+	"trash":                  iconTrash,
+	"users":                  iconUsers,
+
 	"external-link":  iconExternalLink,
 	"chevron-down":   iconChevronDown,
 	"check":          iconCheck,

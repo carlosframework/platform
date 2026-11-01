@@ -1,17 +1,32 @@
+{{define "index_icon"}}{{if eq .Key "apps"}}{{icon "layout-grid"}}{{else if eq .Key "fleet"}}{{icon "server"}}{{else if eq .Key "team"}}{{icon "users"}}{{else if eq .Key "settings"}}{{icon "sliders-horizontal"}}{{else if eq .Key "billing"}}{{icon "credit-card"}}{{else if eq .Key "overview"}}{{icon "layout-grid"}}{{else if eq .Key "instances"}}{{icon "server"}}{{else if eq .Key "releases"}}{{icon "layers"}}{{else if eq .Key "logs"}}{{icon "menu"}}{{else if eq .Key "errors"}}{{icon "triangle-alert"}}{{else if eq .Key "availability"}}{{icon "activity"}}{{else if eq .Key "analytics"}}{{icon "chart-no-axes-combined"}}{{else if eq .Key "protection"}}{{icon "shield"}}{{else if eq .Key "activity"}}{{icon "activity"}}{{else if eq .Key "general"}}{{icon "sliders-horizontal"}}{{else if eq .Key "domains"}}{{icon "globe"}}{{else if eq .Key "placement"}}{{icon "server"}}{{else if eq .Key "pipeline"}}{{icon "layers"}}{{else if eq .Key "environments"}}{{icon "layers"}}{{else if eq .Key "storage"}}{{icon "database"}}{{else if eq .Key "email"}}{{icon "mail"}}{{else if eq .Key "features"}}{{icon "flag"}}{{else if eq .Key "errors-analytics"}}{{icon "activity"}}{{else if eq .Key "delete"}}{{icon "trash"}}{{else if eq .Key "new"}}{{icon "plus"}}{{else}}{{icon "layers"}}{{end}}{{end}}
 {{define "nav_index"}}{{template "top" .}}
 {{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
 {{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
-{{if or (eq .IndexOf "account") (eq .IndexOf "accounts")}}
-<h1 id="index-title">{{if eq .IndexOf "accounts"}}Accounts{{else}}{{.Account.Name}}{{end}}</h1>
-<nav class="index-nav" aria-labelledby="index-title">
-{{else}}
-<div class="pagehead">
-  <p class="eyebrow">App · {{.Account.Name}}</p>
-  <h1>{{if eq .IndexOf "settings"}}Settings{{else}}{{.AppName}}{{end}}</h1>
+<div class="index-context">
+  <span class="index-context-icon" aria-hidden="true">{{if eq .IndexOf "accounts"}}{{icon "user-round"}}{{else if eq .IndexOf "account"}}{{icon "layers"}}{{else}}{{icon "layout-grid"}}{{end}}</span>
+  <div class="index-context-copy">
+    {{if eq .IndexOf "accounts"}}
+    <h1 id="index-title">Accounts</h1>
+    <p class="index-meta">{{.Address}}</p>
+    {{else if eq .IndexOf "account"}}
+    <p class="eyebrow">Account</p>
+    <h1 id="index-title">{{.Account.Name}}</h1>
+    <p class="index-meta"><code>{{.Account.Sqid}}</code><span aria-hidden="true"> · </span>{{.Role}}</p>
+    {{else if eq .IndexOf "settings"}}
+    <p class="eyebrow">{{.Account.Name}} · {{.AppName}}</p>
+    <h1 id="index-title">Settings</h1>
+    {{else}}
+    <p class="eyebrow">App · {{.Account.Name}}</p>
+    <h1 id="index-title">{{.AppName}}</h1>
+    {{end}}
+  </div>
 </div>
-<nav class="index-nav" aria-label="{{if eq .IndexOf "settings"}}Settings sections{{else}}App sections{{end}}">
-{{end}}
-  {{range .IndexLinks}}<a id="nav-{{.Key}}" href="{{.Href}}">{{.Label}}</a>
+<nav class="index-nav" {{if or (eq .IndexOf "accounts") (eq .IndexOf "account")}}aria-labelledby="index-title"{{else}}aria-label="{{if eq .IndexOf "settings"}}Settings sections{{else}}App sections{{end}}"{{end}}>
+  {{range .IndexLinks}}<a id="nav-{{.Key}}" href="{{.Href}}" class="index-row index-key-{{.Key}}">
+    <span class="index-icon" aria-hidden="true">{{template "index_icon" .}}</span>
+    <span class="index-label">{{.Label}}</span>
+    <span class="index-chevron" aria-hidden="true">{{icon "chevron-right"}}</span>
+  </a>
   {{end}}
 </nav>
 {{template "bottom" .}}{{end}}
