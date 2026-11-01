@@ -31,6 +31,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/analytics"
 	"github.com/carlosframework/platform/internal/assetcache"
+	"github.com/carlosframework/platform/internal/boxchoice"
 	"github.com/carlosframework/platform/internal/gate"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/reqrec"
@@ -63,12 +64,14 @@ var fwHosts = []string{fwHost, fwGatedHost, fwAssetHost, fwRateHost, fwLegacyHos
 // answers) and, as an HAForwarder, names target (or refuses, when refuse is
 // set) and keeps every note.
 type fwAct struct {
-	target string
-	refuse bool
-	gen    uint64
-	asked  atomic.Int64
-	mu     sync.Mutex
-	notes  []fwNote
+	target      string
+	kind        ForwardKind
+	unavailable bool
+	refuse      bool
+	gen         uint64
+	asked       atomic.Int64
+	mu          sync.Mutex
+	notes       []fwNote
 }
 
 type fwNote struct {
@@ -91,9 +94,9 @@ func (a *fwAct) ServeHTTP(w http.ResponseWriter, r *http.Request, _ registry.Rou
 	return false
 }
 func (a *fwAct) RetireExcept(map[string]bool) {}
-func (a *fwAct) ForwardTarget(_ context.Context, _ registry.Route) ForwardDecision {
+func (a *fwAct) ForwardTarget(_ context.Context, _ registry.Route, _ func() boxchoice.WakeSnapshot) ForwardDecision {
 	a.asked.Add(1)
-	return ForwardDecision{Ref: a.target, Refuse: a.refuse, Gen: a.gen}
+	return ForwardDecision{Ref: a.target, Refuse: a.refuse, Gen: a.gen, Kind: a.kind, Unavailable: a.unavailable}
 }
 
 func (a *fwAct) NoteForward(host string, res ForwardResult) {
@@ -1303,4 +1306,70 @@ func TestForwardHAUpgradeSwitchesProtocols(t *testing.T) {
 	c.Close()
 	laWaitFor(t, "the forward's note", func() bool { return len(x.aAct.noted()) == 1 })
 	x.wantNote(t, fwNote{fwHost, ForwardResult{Outcome: ForwardDone, Ref: "betty", Status: http.StatusSwitchingProtocols}})
+}
+
+// fwRoundTripFunc keeps error timing deterministic at the signed hop boundary.
+type fwRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f fwRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestForwardHAClientCanceledOutcome(t *testing.T) {
+	x := newFwScene(t, fwOpts{})
+	dial, ok := x.a.homes.boxInView("betty", time.Now())
+	if !ok {
+		t.Fatal("betty out of view")
+	}
+	for _, kind := range []ForwardKind{Placement, Recovery, Holder} {
+		for _, mode := range []string{"cancel", "deadline", "queued", "queued client deadline", "connect failure", "target hang"} {
+			t.Run(fmt.Sprintf("kind=%d/%s", kind, mode), func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				var deadlineCancel context.CancelFunc
+				if strings.Contains(mode, "deadline") {
+					ctx, deadlineCancel = context.WithTimeout(ctx, 10*time.Millisecond)
+					defer deadlineCancel()
+				}
+				tr := &http.Transport{}
+				tr.RegisterProtocol("https", fwRoundTripFunc(func(*http.Request) (*http.Response, error) {
+					switch mode {
+					case "cancel":
+						cancel()
+						return nil, context.Canceled
+					case "deadline", "queued client deadline":
+						<-ctx.Done()
+						if mode == "queued client deadline" {
+							return nil, &forwardConnectError{fmt.Errorf("%w: %w", errForwardDialQueued, ctx.Err())}
+						}
+						return nil, ctx.Err()
+					case "queued":
+						return nil, &forwardConnectError{fmt.Errorf("%w: %w", errForwardDialQueued, context.DeadlineExceeded)}
+					case "connect failure":
+						return nil, &forwardConnectError{context.DeadlineExceeded}
+					default:
+						return nil, errors.New("target hung after connecting")
+					}
+				}))
+				x.a.edge.forwardTransports.Store(dial, tr)
+				r := httptest.NewRequest(http.MethodGet, "https://"+fwHost+"/", nil).WithContext(ctx)
+				rec := httptest.NewRecorder()
+				d := ForwardDecision{Ref: "betty", Kind: kind, Gen: 7, PeerGen: 11}
+				got := x.a.edge.forwardHA(rec, r, fwHost, d)
+				want := ForwardDone
+				wantStatus := http.StatusBadGateway
+				if mode == "connect failure" {
+					want, wantStatus = ForwardUnreachable, http.StatusServiceUnavailable
+				} else if mode != "target hang" {
+					if kind != Holder {
+						want = ForwardCanceled
+					}
+					if mode == "queued" {
+						wantStatus = http.StatusServiceUnavailable
+					}
+				}
+				if got != (ForwardResult{Outcome: want, Ref: d.Ref, Kind: kind, Gen: d.Gen, PeerGen: d.PeerGen}) || rec.Code != wantStatus {
+					t.Fatalf("result=%+v status=%d, want outcome=%d status=%d", got, rec.Code, want, wantStatus)
+				}
+			})
+		}
+	}
 }

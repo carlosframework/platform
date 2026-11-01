@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/carlosframework/platform/internal/boxchoice"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/hafresh"
 	"github.com/carlosframework/platform/internal/lease"
@@ -23,7 +24,7 @@ import (
 // X-Carlos-Holder, so the forwarding box can follow the lease
 // (answerForwarded).
 //
-// Nothing here can keep a host from being served for long. A named box
+// True holder entries retain P1b-2 behavior. A named box
 // that is out of view, answers "none", or answers 503 without naming
 // anyone is dropped at once, and the request is served here or retried
 // against a fresh read; one that is unreachable is suspect for 10 s, and
@@ -105,7 +106,7 @@ var holderReadErrLogged atomic.Int64
 // answers; a miss reads the lock once, however many requests miss
 // together, and an unexpired HA lease of another box sets the entry,
 // anything else the negative one. A read that fails caches nothing.
-func (a *Service) ForwardTarget(ctx context.Context, rt registry.Route) edge.ForwardDecision {
+func (a *Service) ForwardTarget(ctx context.Context, rt registry.Route, snapshot func() boxchoice.WakeSnapshot) edge.ForwardDecision {
 	if !rt.HA {
 		return edge.ForwardDecision{}
 	}
@@ -119,7 +120,7 @@ func (a *Service) ForwardTarget(ctx context.Context, rt registry.Route) edge.For
 	if here {
 		return edge.ForwardDecision{}
 	}
-	ref, refuse, gen := a.holders.resolve(ctx, rt.Host, func() (string, bool) {
+	resolved := a.holders.resolve(ctx, rt.Host, func() holderRead {
 		// The read is every queued caller's, not only this one's: detached
 		// from this request's cancellation, so one visitor hanging up does
 		// not fail the rest, and bounded on its own.
@@ -131,24 +132,66 @@ func (a *Service) ForwardTarget(ctx context.Context, rt registry.Route) edge.For
 			if last := holderReadErrLogged.Load(); now.UnixNano()-last >= int64(time.Minute) && holderReadErrLogged.CompareAndSwap(last, now.UnixNano()) {
 				log.Printf("activator: %s: reading the holder: %v; serving here", rt.Host, err)
 			}
-			return "", false
+			return holderRead{Err: err}
 		}
-		self, _ := boxSelfRef(a.backend)
-		return otherHolder(v, self, a.holders.clock()), true
+		return holderRead{Ref: otherHolder(v, r.self(), a.holders.clock()), View: &v}
 	})
-	return edge.ForwardDecision{Ref: ref, Refuse: refuse, Gen: gen}
+	if resolved.Refuse {
+		return edge.ForwardDecision{Refuse: true}
+	}
+	if resolved.Ref != "" {
+		token, _ := a.peers.holderToken(resolved.Ref, a.holders.clock())
+		return edge.ForwardDecision{Ref: resolved.Ref, Gen: resolved.Gen, PeerGen: token}
+	}
+	var s boxchoice.WakeSnapshot
+	if snapshot != nil {
+		s = snapshot()
+	}
+	now := a.holders.clock()
+	// Decide and reserve against the same peer state. A concurrent failure
+	// cannot turn a selected peer suspect between the rule and admission.
+	a.peers.mu.Lock()
+	pv := a.peers.snapshotForLocked(now, s.Serving)
+	d := DecidePlacement(rt, r.self(), resolved.View, s, pv, now)
+	var token uint64
+	if (d.Kind == Recovery || d.Kind == Place) && d.Ref != s.Self {
+		token, _ = a.peers.beginLocked(d.Ref, now)
+	}
+	a.peers.mu.Unlock()
+	if d.Kind == Refuse {
+		a.observePlacement(rt.Host, d, s, resolved.View, now)
+		return edge.ForwardDecision{Unavailable: true}
+	}
+	if d.Kind == Base || d.Ref == s.Self {
+		a.observePlacement(rt.Host, d, s, resolved.View, now)
+		return edge.ForwardDecision{}
+	}
+	kind := edge.Placement
+	if d.Kind == Recovery {
+		kind = edge.Recovery
+	}
+	gen := a.holders.placement(rt.Host, d.Ref, kind, resolved.Gen)
+	if gen == 0 {
+		// A concurrent observation or acquire won. This loser may return
+		// 503 when local service is denied; log that final rule decision.
+		fallback := DecidePlacement(rt, r.self(), nil, s, pv, now)
+		a.observePlacement(rt.Host, fallback, s, nil, now)
+		return edge.ForwardDecision{Unavailable: fallback.Kind == Refuse}
+	}
+	a.observePlacement(rt.Host, d, s, resolved.View, now)
+	return edge.ForwardDecision{Ref: d.Ref, Kind: kind, Gen: gen, PeerGen: token}
 }
 
 // otherHolder is the box v names as holding the host, when that is an
 // unexpired HA lease of a box other than self: "" for an absent lock, a
 // release marker, an expired lease, a lock that is not in the HA box
 // format, or this box's own.
-func otherHolder(v hafresh.View, self string, now time.Time) string {
-	if v.Absent || v.Lock.Release != nil || !now.Before(v.Lock.ExpiresAt) {
+func otherHolder(v hafresh.View, self hafresh.Self, now time.Time) string {
+	if v.Absent || v.Lock.Release != nil || now.After(v.Lock.ExpiresAt) {
 		return ""
 	}
 	o, ok := hafresh.ParseOwner(v.Lock.Owner)
-	if !ok || !o.HA || o.Ref == "" || o.Ref == self {
+	if !ok || !o.HA || o.Ref == "" || o.Ref == self.Ref || (self.IID != "" && o.IID == self.IID) {
 		return ""
 	}
 	return o.Ref
@@ -162,24 +205,20 @@ func otherHolder(v hafresh.View, self string, now time.Time) string {
 // older than the entry's; any other answer from a box clears a suspect
 // entry: that box is the holder.
 func (a *Service) NoteForward(host string, res edge.ForwardResult) {
-	switch {
-	case res.Outcome == edge.ForwardNotInView:
-		a.holders.drop(host)
-	case res.Outcome == edge.ForwardUnreachable:
-		a.holders.unreachable(host, res.Gen)
-	case res.Holder == holderNone:
-		a.holders.drop(host)
-	case res.Holder != "":
-		if self, ok := boxSelfRef(a.backend); ok && res.Holder == self {
-			a.holders.drop(host)
-			return
+	self, _ := boxSelfRef(a.backend)
+	note := func() { a.peers.note(res, a.holders.clock()) }
+	if res.Kind != edge.Holder {
+		// Local ownership supersedes routing advice, even after its cache
+		// entry was dropped. Keep this check and the note under the service
+		// mutex so a new wake cannot enter between them.
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if a.entries[host] == nil {
+			a.holders.hintResult(host, self, res, note)
 		}
-		a.holders.set(host, res.Holder)
-	case res.Status == http.StatusServiceUnavailable:
-		a.holders.drop(host)
-	case res.Status != 0:
-		a.holders.answered(host, res.Ref)
+		return
 	}
+	a.holders.holderResult(host, self, res, note)
 }
 
 // answerForwarded is the holder diagnostic on the refusal err of a

@@ -56,3 +56,4 @@ plan14-root-reads-fix-set-aside-exdev.tsv	f9d3016cc6803338f9db19311f3f598e20c37c
 plan14-root-reads-durability-3a-escrow.tsv	03a92257beb9b8aac421559e247d191bd69f28a0b26243397a1344a90d59fc2a
 plan14-root-reads-rootfs-default-home.tsv	7a0a3da3d6fe7e3c77abb22676db000af2a276c3d13ccae0f038190f51287ed5
 plan14-root-reads-probe-burst-limit.tsv	5f805400717bad7726bd9d62744b8103a40eb5f5823b0ab7c960a5c0965cb3bc
+plan14-root-reads-region-ha-p1b3a.tsv	5d20b3777026e43906bfba301186bce0ae58daa9d8ad5019879b7833f14dc6ff

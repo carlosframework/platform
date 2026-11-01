@@ -154,6 +154,16 @@ type edgesFileView struct {
 	// (burst_notice.go). A box sends notices only to a file that says so:
 	// on an older box the notice path would reach a tenant's app.
 	BurstNotices bool `json:"burst_notices"`
+
+	// Placement additions are decoded separately so an invalid addition
+	// cannot remove a holder target from the existing fold.
+	Generation            json.RawMessage `json:"generation"`
+	Capabilities          json.RawMessage `json:"capabilities"`
+	HibernationConfigured json.RawMessage `json:"hibernation_configured"`
+	Draining              json.RawMessage `json:"draining"`
+	Role                  json.RawMessage `json:"role"`
+	Drained               json.RawMessage `json:"drained"`
+	Headroom              json.RawMessage `json:"headroom"`
 }
 
 // dialPoint is f's dial fields, as edgesfile reads them.
@@ -171,7 +181,8 @@ func regionHAFromEnv(getenv func(string) string) bool {
 // edgesHostView is the per-host object. An object rather than a bare string is
 // what makes the role field addable without a wire break — see edgeRoleHome.
 type edgesHostView struct {
-	Role string `json:"role"`
+	Role    string          `json:"role"`
+	Replica json.RawMessage `json:"replica,omitempty"`
 	// Platform is the publisher's class mark (internal/host edgesfile.go):
 	// a platform-minted row. Absent on files written before the mark
 	// existed, which reads as "not platform" — fail closed for the one

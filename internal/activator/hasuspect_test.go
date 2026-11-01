@@ -28,7 +28,7 @@ import (
 // TestForwardHADialFailureIs503RetryTen), or "here" (served on this box).
 func (s *haSvc) frontDoor(t *testing.T, forwards *int) string {
 	t.Helper()
-	d := s.a.ForwardTarget(context.Background(), s.rt)
+	d := s.a.ForwardTarget(context.Background(), s.rt, nil)
 	switch {
 	case d.Refuse:
 		if d.Ref != "" {
@@ -45,7 +45,7 @@ func (s *haSvc) frontDoor(t *testing.T, forwards *int) string {
 
 // decide is one ForwardTarget for s's route.
 func (s *haSvc) decide() edge.ForwardDecision {
-	return s.a.ForwardTarget(context.Background(), s.rt)
+	return s.a.ForwardTarget(context.Background(), s.rt, nil)
 }
 
 // note is NoteForward for s's host of a forward decided as d.
@@ -275,12 +275,19 @@ func TestSuccessDuringRevalidationWins(t *testing.T) {
 		return func() bool { return reads.Load() == 1 }, func() { close(gate) }
 	}
 	t.Run("success", func(t *testing.T) {
-		s, clk := suspectB(t)
+		s := haHeldByB(t)
+		clk := &fakeClock{t: time.Now()}
+		s.a.holders.now = clk.now
+		d := s.decide()
+		if d.Gen == 0 {
+			t.Fatal("production forward must have a generation")
+		}
+		s.note(d, edge.ForwardResult{Outcome: edge.ForwardUnreachable})
 		clk.advance(holderSuspectTTL + time.Millisecond)
 		started, release := holdRead(t)
 		got := s.concurrently(1)
 		waitFor(t, "the revalidation read", started)
-		s.a.NoteForward(s.rt.Host, edge.ForwardResult{Outcome: edge.ForwardDone, Ref: "b", Status: http.StatusOK})
+		s.note(d, edge.ForwardResult{Outcome: edge.ForwardDone, Status: http.StatusOK})
 		release()
 		if d := recv(t, got); d.Refuse || d.Ref != "b" {
 			t.Fatalf("the revalidating request after b answered and the read failed: %+v, want a forward to b", d)
@@ -295,7 +302,8 @@ func TestSuccessDuringRevalidationWins(t *testing.T) {
 		clk := &fakeClock{t: time.Now()}
 		s.a.holders.now = clk.now
 		s.a.holders.set(s.rt.Host, "b")
-		s.note(s.decide(), edge.ForwardResult{Outcome: edge.ForwardUnreachable})
+		d := s.decide()
+		s.note(d, edge.ForwardResult{Outcome: edge.ForwardUnreachable})
 		clk.advance(holderSuspectTTL + time.Millisecond)
 		started, release := holdRead(t)
 		got := s.concurrently(1)
@@ -303,7 +311,7 @@ func TestSuccessDuringRevalidationWins(t *testing.T) {
 		if _, err := s.wakeForTest(context.Background()); err != nil {
 			t.Fatalf("wake: %v", err)
 		}
-		s.a.NoteForward(s.rt.Host, edge.ForwardResult{Outcome: edge.ForwardDone, Ref: "b", Status: http.StatusOK})
+		s.note(d, edge.ForwardResult{Outcome: edge.ForwardDone, Status: http.StatusOK})
 		release()
 		recv(t, got)
 		if _, _, found := s.a.holders.get(s.rt.Host); found {
@@ -380,7 +388,7 @@ func TestSuspectClearedByTakingTheLease(t *testing.T) {
 	if _, _, found := s.a.holders.get(s.rt.Host); found {
 		t.Fatal("the suspect entry survived this box taking the lease")
 	}
-	if d := s.a.ForwardTarget(context.Background(), s.rt); d != (edge.ForwardDecision{}) {
+	if d := s.a.ForwardTarget(context.Background(), s.rt, nil); d != (edge.ForwardDecision{}) {
 		t.Fatalf("awake here: %+v, want served here", d)
 	}
 }
@@ -414,7 +422,7 @@ func TestSuspectClearedByASuccessfulForward(t *testing.T) {
 	// A forward that came back with no answer (Status 0) proves nothing.
 	s, _ := suspectB(t)
 	s.a.NoteForward(s.rt.Host, edge.ForwardResult{Outcome: edge.ForwardDone, Ref: "b"})
-	if d := s.a.ForwardTarget(context.Background(), s.rt); !d.Refuse {
+	if d := s.a.ForwardTarget(context.Background(), s.rt, nil); !d.Refuse {
 		t.Fatalf("after a forward with no answer: %+v, want still refused", d)
 	}
 }
@@ -430,7 +438,7 @@ func TestUnreachableKeepsNewerNews(t *testing.T) {
 	}
 	s.a.holders.setNegative(s.rt.Host)
 	s.a.NoteForward(s.rt.Host, edge.ForwardResult{Outcome: edge.ForwardUnreachable, Ref: "b"})
-	if d := s.a.ForwardTarget(context.Background(), s.rt); d != (edge.ForwardDecision{}) {
+	if d := s.a.ForwardTarget(context.Background(), s.rt, nil); d != (edge.ForwardDecision{}) {
 		t.Fatalf("an old forward to b failed after a read found no holder: %+v, want served here", d)
 	}
 }
@@ -475,7 +483,7 @@ func TestSuspectThenExpiredLeaseTakesOver(t *testing.T) {
 	if o, ok := hafresh.ParseOwner(v.Lock.Owner); !ok || !o.HA || o.Ref != "a" {
 		t.Fatalf("the lock is %+v, want this box's HA lease", v.Lock)
 	}
-	if d := s.a.ForwardTarget(context.Background(), s.rt); d != (edge.ForwardDecision{}) {
+	if d := s.a.ForwardTarget(context.Background(), s.rt, nil); d != (edge.ForwardDecision{}) {
 		t.Fatalf("awake here after the takeover: %+v, want served here", d)
 	}
 }

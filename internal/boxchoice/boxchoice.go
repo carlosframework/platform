@@ -25,11 +25,12 @@ const Capability = "region-ha-1"
 // the totals the free figures are fractions of. A total of 0 is a writer
 // that predates it, or a reading that failed.
 type Headroom struct {
-	MemFreeMiB   int64 `json:"mem_free_mib"`
-	DiskFreeMiB  int64 `json:"disk_free_mib"`
-	MemTotalMiB  int64 `json:"mem_total_mib"`
-	DiskTotalMiB int64 `json:"disk_total_mib"`
-	Awake        int   `json:"awake"`
+	MemFreeMiB   int64          `json:"mem_free_mib"`
+	DiskFreeMiB  int64          `json:"disk_free_mib"`
+	MemTotalMiB  int64          `json:"mem_total_mib"`
+	DiskTotalMiB int64          `json:"disk_total_mib"`
+	Awake        int            `json:"awake"`
+	Apps         map[string]int `json:"apps,omitempty"`
 }
 
 // Box is one box's edges file (control/edges/<box>.json, written by

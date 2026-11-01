@@ -1,11 +1,19 @@
 package regionha
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"fmt"
+
+	"github.com/carlosframework/platform/internal/edge"
 	"math/rand"
 	"os"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/carlosframework/platform/internal/activator"
+	"github.com/carlosframework/platform/internal/boxchoice"
 
 	"github.com/carlosframework/platform/internal/hafresh"
 )
@@ -32,6 +40,17 @@ type witness struct {
 }
 
 var witnesses = []witness{
+	{"placement-ignores-expired-owner", "placement-ignores-expired-owner", "I5", "cold-wake request path", wPlacementExpiredOwner},
+	{"placement-ignores-switch", "placement-ignores-switch", "I5", "cold-wake request path", wPlacementSwitch},
+	{"placement-ignores-suspect-box", "placement-ignores-suspect-box", "I5", "cold-wake request path", wPlacementSuspect},
+	{"placement-refusal-clears-suspect", "placement-refusal-clears-suspect", "I5", "cold-wake request path", wPlacementRefusal},
+	{"placement-requires-published-self-host", "placement-requires-published-self-host", "I5", "cold-wake request path", wPlacementNewHost},
+	{"placement-drops-negative-on-refusal", "placement-drops-negative-on-refusal", "budget", "cold-wake request path", wPlacementBudget},
+	{"placement-ignores-releaser", "placement-ignores-releaser", "H4", "cold-wake request path", wPlacementReleaser},
+	{"placement-ignores-room", "placement-ignores-room", "H4", "cold-wake request path", wPlacementRoom},
+	{"placement-local-fallback", "placement-local-fallback", "hop", "cold-wake request path", wPlacementLost},
+	{"placement-onward-hop", "placement-onward-hop", "hop", "cold-wake request path", wPlacementHop},
+
 	{"expiry-authorizes", "expiry-authorizes", "I1",
 		"plan: a hang past the TTL, then another box's wake, is refused; taken on expiry, the new box runs beside the hung one", wHangPastTTL},
 	{"keep-without-marker", "keep-without-marker", "I2",
@@ -597,5 +616,329 @@ func TestKnownGapReusedHostnameLegacyWake(t *testing.T) {
 	B.StaleNeg[sh] = true
 	if r := w.req(B, wakeOpts{}); r != "served" || !w.view(sh).HAOn() {
 		t.Fatalf("never-reuse: B's wake: %s, lock %s", r, w.lockString(sh))
+	}
+}
+
+func placementWitness(w *world) (*box, *box) {
+	A, B, C := w.abc()
+	C.Placement.Published = false
+	A.Placement.Free = 300
+	B.Placement.Free = 800
+	return A, B
+}
+func wPlacementExpiredOwner(t *testing.T, w *world) {
+	A, B := placementWitness(w)
+	w.serve(t, A)
+	w.crash(A)
+	w.restart(A, true)
+	w.advance(ttlTicks + 1)
+	w.requestPlaced(B, sh, false)
+	w.requirePlaced(A, sh)
+}
+func wPlacementSwitch(t *testing.T, w *world) {
+	A, _ := placementWitness(w)
+	A.Placement.Enabled = false
+	A.Placement.Published = false
+	w.requestPlaced(A, sh, false)
+	w.requirePlaced(A, sh)
+}
+func wPlacementSuspect(t *testing.T, w *world) {
+	placementFailureWitness(t, w, []string{"dial"})
+}
+func wPlacementRefusal(t *testing.T, w *world) {
+	placementFailureWitness(t, w, []string{"none", "refuse", "hang", "zero", "out-of-view"})
+}
+func placementFailureWitness(t *testing.T, w *world, modes []string) {
+	for _, clean := range []bool{false, true} {
+		for _, mode := range modes {
+			x := newWitness()
+			A, B := placementWitness(x)
+			if clean {
+				x.serve(t, B)
+				x.sleepNow(B, sleepOpts{})
+			}
+			x.peerWakeFault(B.Self.Ref, mode)
+			x.requestPlaced(A, sh, false)
+			if x.holds(sh) {
+				x.fail("I5", "failed choice began a wake")
+			}
+			attempts := A.Placement.Attempts[B.Self.Ref]
+			x.requestPlaced(A, sh, false)
+			x.requirePlaced(A, sh)
+			x.addPlacedHost("other")
+			x.requestPlaced(A, "other", false)
+			x.requirePlaced(A, "other")
+			if A.Placement.Attempts[B.Self.Ref] != attempts {
+				x.fail("I5", "suspect reference redialled before ten seconds")
+			}
+			w.violations = append(w.violations, x.violations...)
+			w.trace = append(w.trace, x.trace...)
+		}
+	}
+}
+func wPlacementNewHost(t *testing.T, w *world) {
+	A, B := placementWitness(w)
+	A.Placement.Hosts[sh] = false
+	B.Placement.Hosts[sh] = false
+	w.requestPlaced(A, sh, false)
+	w.requirePlaced(A, sh)
+}
+func wPlacementBudget(t *testing.T, w *world) {
+	A, B := placementWitness(w)
+	// Ingress observes a free lock; receiver sees an unconfirmed expired owner.
+	A.Placement.BeforeForward = func() {
+		w.s3[sh].Lock = w.leaseBody(1, hafresh.OwnerFor(w.boxes[2].Self, 1, true), w.now().Add(-tick))
+		w.s3[sh].ETag = w.newETag()
+	}
+	w.requestPlaced(A, sh, false)
+	if A.Placement.FrontReads != 1 || B.Placement.AcquireReads != 1 {
+		w.fail("budget", "first refusal reads %d/%d", A.Placement.FrontReads, B.Placement.AcquireReads)
+	}
+	w.requestPlaced(A, sh, false)
+	w.requestPlaced(A, sh, false)
+	if A.Placement.FrontReads != 1 || A.Placement.AcquireReads != 2 {
+		w.fail("budget", "negative observation lost on refusal: front=%d acquire=%d", A.Placement.FrontReads, A.Placement.AcquireReads)
+	}
+	w.requestOffset += 10 * time.Second
+	w.requestPlaced(A, sh, false)
+	if A.Placement.FrontReads != 2 {
+		w.fail("budget", "original observation deadline moved")
+	}
+}
+func wPlacementReleaser(t *testing.T, w *world) {
+	A, B := placementWitness(w)
+	w.serve(t, A)
+	w.sleepNow(A, sleepOpts{})
+	w.requestPlaced(B, sh, false)
+	if A.Entries[sh] == nil {
+		w.fail("H4", "eligible releaser lost to roomier peer")
+	}
+}
+func wPlacementRoom(t *testing.T, w *world) {
+	A, B := placementWitness(w)
+	w.requestPlaced(A, sh, false)
+	if B.Entries[sh] == nil {
+		w.fail("H4", "free memory did not precede hash")
+	}
+}
+func wPlacementLost(t *testing.T, w *world) {
+	A, B := placementWitness(w)
+	w.peerWakeFault(B.Self.Ref, "out-of-view")
+	w.requestPlaced(A, sh, false)
+	if A.Placement.Begins != 0 || w.holds(sh) {
+		w.fail("hop", "lost placement fell back locally")
+	}
+}
+func wPlacementHop(t *testing.T, w *world) {
+	A, _ := placementWitness(w)
+	w.requestPlaced(A, sh, true)
+	if A.Placement.Hops != 0 || A.Entries[sh] == nil {
+		w.fail("hop", "verified receiver forwarded onward")
+	}
+}
+func TestPlacementPublicOrdering(t *testing.T) {
+	w := newWitness()
+	A, B := placementWitness(w)
+	rt := placedRoute(sh)
+	s := w.coldSnapshot(A, sh)
+	v := hafresh.View{Absent: true}
+	s.Running[B.Self.Ref] = boxchoice.Load{Apps: map[string]int{"bab/shop": 1}}
+	d := activator.DecidePlacement(rt, A.Self, &v, s, activator.PlacementPeerView{}, w.now())
+	if d.Ref != A.Self.Ref {
+		t.Fatal("app spread must precede free memory", d)
+	}
+	s.Running = nil
+	s.Serving[0].MemFreeMiB = 149
+	d = activator.DecidePlacement(rt, A.Self, &v, s, activator.PlacementPeerView{}, w.now())
+	if d.Ref != B.Self.Ref {
+		t.Fatal("ineligible memory candidate chosen", d)
+	}
+}
+
+func TestPlacementPublicBoundaries(t *testing.T) {
+	w := newWitness()
+	A, B := placementWitness(w)
+	s := w.coldSnapshot(A, sh)
+	v := hafresh.View{Absent: true}
+	decide := func(s boxchoice.WakeSnapshot) activator.PlacementDecision {
+		return activator.DecidePlacement(placedRoute(sh), A.Self, &v, s, activator.PlacementPeerView{}, w.now())
+	}
+	for _, boundary := range []struct {
+		age    time.Duration
+		usable bool
+	}{{15 * time.Minute, true}, {15*time.Minute + time.Second, false}, {-time.Minute, true}, {-time.Minute - time.Second, false}} {
+		s.Serving[1].Generation = w.now().Add(-boundary.age).Format(time.RFC3339)
+		d := decide(s)
+		if (d.Ref == B.Self.Ref) != boundary.usable {
+			t.Fatalf("age %v: %+v", boundary.age, d)
+		}
+	}
+	s = w.coldSnapshot(A, sh)
+	s.Serving[0].MemFreeMiB, s.Serving[1].MemFreeMiB = 150, 149
+	if d := decide(s); d.Ref != A.Self.Ref {
+		t.Fatal("15 percent boundary", d)
+	}
+	s.Serving[0].DiskFreeMiB = 99
+	if d := decide(s); !d.OverCapacity {
+		t.Fatal("10 percent disk refusal must page the fallback", d)
+	}
+	s.Serving[0].DiskFreeMiB = 100
+	if d := decide(s); d.Ref != A.Self.Ref || d.OverCapacity {
+		t.Fatal("10 percent disk boundary", d)
+	}
+	s = w.coldSnapshot(A, sh)
+	s.Serving[0].MemFreeMiB = s.Serving[1].MemFreeMiB
+	ah, bh := sha256.Sum256([]byte(sh+"\x00"+A.Self.Ref)), sha256.Sum256([]byte(sh+"\x00"+B.Self.Ref))
+	want := A.Self.Ref
+	if bytes.Compare(ah[:], bh[:]) < 0 {
+		want = B.Self.Ref
+	}
+	if d := decide(s); d.Ref != want {
+		t.Fatal("greatest SHA-256 must break the memory tie", d, want)
+	}
+	s.Serving[0], s.Serving[1] = s.Serving[1], s.Serving[0]
+	if d := decide(s); d.Ref != want {
+		t.Fatal("input order changed choice", d)
+	}
+}
+func TestPlacementEvidenceDeclinesToAcquire(t *testing.T) {
+	for _, mode := range []string{"stale-own", "no-own", "no-key", "read-error", "local-route"} {
+		t.Run(mode, func(t *testing.T) {
+			w := newWitness()
+			A, B := placementWitness(w)
+			switch mode {
+			case "stale-own":
+				A.Placement.Generation = w.now().Add(-16 * time.Minute)
+			case "no-own":
+				A.Placement.Published = false
+			case "no-key":
+				A.Placement.Key = false
+			case "read-error":
+				A.Placement.ProbeError = true
+			case "local-route":
+				A.Placement.Hosts[sh] = false
+				B.Placement.Hosts[sh] = false
+			}
+			w.requestPlaced(A, sh, false)
+			w.requirePlaced(A, sh)
+			if len(w.violations) > 0 {
+				t.Fatal(w.violations)
+			}
+			if A.Placement.Attempts[B.Self.Ref] != 0 {
+				t.Fatal("unusable peer was attempted")
+			}
+		})
+	}
+}
+func TestPlacementAnswerEpochs(t *testing.T) {
+	for _, named := range []bool{false, true} {
+		w := newWitness()
+		A, B := placementWitness(w)
+		p := A.Placement
+		p.Observations[sh] = placementObservation{view: hafresh.View{Absent: true}, until: w.now().Add(10 * time.Second), generation: 1}
+		p.Peers[B.Self.Ref] = placementPeer{epoch: 2, until: w.now().Add(10 * time.Second)}
+		p.Sequence = 2
+		answer := edge.ForwardResult{Ref: B.Self.Ref, Kind: edge.Placement, Outcome: edge.ForwardDone, Status: 204}
+		if named {
+			answer.Holder = B.Self.Ref
+			answer.Status = 503
+		}
+		w.notePlaced(A, sh, answer, 1, 2)
+		if w.now().Before(p.Peers[B.Self.Ref].until) {
+			t.Fatal("successful/holder-naming answer did not clear suspicion")
+		}
+		failure := edge.ForwardResult{Ref: B.Self.Ref, Kind: edge.Placement, Outcome: edge.ForwardUnreachable, Status: 503}
+		w.notePlaced(A, sh, failure, 1, 2)
+		if w.now().Before(p.Peers[B.Self.Ref].until) {
+			t.Fatal("old failure re-poisoned newer answer")
+		}
+	}
+	// A late failure survives observation expiry, but not local ownership or a known holder.
+	for _, newer := range []string{"expired", "awake", "waking", "holder"} {
+		w := newWitness()
+		A, B := placementWitness(w)
+		A.Placement.Peers[B.Self.Ref] = placementPeer{epoch: 1}
+		A.Placement.Sequence = 1
+		if newer == "awake" {
+			w.serve(t, A)
+		}
+		if newer == "waking" {
+			A.Pending[sh] = &pending{}
+		}
+		if newer == "holder" {
+			A.Placement.Observations[sh] = placementObservation{holder: A.Self.Ref, generation: 2}
+		}
+		w.notePlaced(A, sh, edge.ForwardResult{Ref: B.Self.Ref, Kind: edge.Placement, Outcome: edge.ForwardUnreachable, Status: 503}, 1, 1)
+		suspect := w.now().Before(A.Placement.Peers[B.Self.Ref].until)
+		if suspect != (newer == "expired") {
+			t.Fatalf("%s: suspect=%v", newer, suspect)
+		}
+	}
+}
+func TestPlacementExpiredOwnerRequests(t *testing.T) {
+	for _, proof := range []bool{true, false} {
+		for _, ingress := range []int{0, 1} {
+			w := newWitness()
+			A, B := placementWitness(w)
+			w.serve(t, A)
+			w.crash(A)
+			w.restart(A, proof)
+			w.advance(ttlTicks) // equality is still held
+			w.requestPlaced(w.boxes[ingress], sh, false)
+			if w.holds(sh) {
+				t.Fatal("equality authorized recovery")
+			}
+			w.advance(1)
+			w.requestOffset += 11 * time.Second
+			w.requestPlaced(w.boxes[ingress], sh, false)
+			if (A.Entries[sh] != nil) != proof || B.Entries[sh] != nil {
+				t.Fatalf("proof=%v ingress=%d: %s", proof, ingress, w.boxesState())
+			}
+		}
+	}
+	w := newWitness()
+	A, B := placementWitness(w)
+	w.serve(t, A)
+	w.terminate(A)
+	w.advance(ttlTicks + 1)
+	w.requestPlaced(B, sh, false) // Recovery hint fails against fresh publication.
+	if w.holds(sh) {
+		t.Fatal("failed recovery request fell back in the same request")
+	}
+	w.requestPlaced(B, sh, false)
+	w.requirePlaced(B, sh)
+	if len(w.violations) > 0 {
+		t.Fatal(w.violations)
+	}
+}
+func TestPlacementCompetingFoldCAS(t *testing.T) {
+	w := newWitness()
+	A, B := placementWitness(w)
+	w.foldPlacement(A)
+	w.foldPlacement(B)
+	own := A.Placement.Fold[A.Self.Ref]
+	own.Free = 900
+	A.Placement.Fold[A.Self.Ref] = own
+	av, bv := w.view(sh), w.view(sh)
+	da := activator.DecidePlacement(placedRoute(sh), A.Self, &av, w.coldSnapshot(A, sh), activator.PlacementPeerView{}, w.now())
+	db := activator.DecidePlacement(placedRoute(sh), B.Self, &bv, w.coldSnapshot(B, sh), activator.PlacementPeerView{}, w.now())
+	if da.Ref != A.Self.Ref || db.Ref != B.Self.Ref {
+		t.Fatal("setup needs divergent preferences", da, db)
+	}
+	if why := w.classify(A, sh, av); why != "" {
+		t.Fatal(why)
+	}
+	if why := w.classify(B, sh, bv); why != "" {
+		t.Fatal(why)
+	}
+	if r := w.wake(A, sh, wakeOpts{}, &pending{View: av}); r != "served" {
+		t.Fatal(r)
+	}
+	if r := w.wake(B, sh, wakeOpts{}, &pending{View: bv}); !strings.HasPrefix(r, "refused: held") {
+		t.Fatal("CAS loser failed to reclassify", r)
+	}
+	w.check()
+	if len(w.violations) > 0 {
+		t.Fatal(w.violations)
 	}
 }

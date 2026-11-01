@@ -132,3 +132,9 @@ func (w *world) checkLiveness() {
 		}
 	}
 }
+
+func (w *world) requirePlaced(b *box, h string) {
+	if b.Entries[h] == nil || b.Placement.Begins == 0 {
+		w.fail("I5", "%s did not recover through an actual request on %s before the suspect deadline", h, b.Self.Ref)
+	}
+}

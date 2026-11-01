@@ -25,6 +25,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/carlosframework/platform/internal/boxchoice"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
@@ -38,13 +39,24 @@ import (
 // follow it and ignore an outcome older than what it has learned since. host
 // is rt.Host, the route's own host, never an alias the request named.
 type HAForwarder interface {
-	ForwardTarget(ctx context.Context, rt registry.Route) ForwardDecision
+	ForwardTarget(ctx context.Context, rt registry.Route, snapshot func() boxchoice.WakeSnapshot) ForwardDecision
 	NoteForward(host string, res ForwardResult)
 }
 
-// ForwardDecision is ForwardTarget's answer. The zero value serves the request
-// here.
+// ForwardKind distinguishes lease holders from short-lived routing advice.
+type ForwardKind uint8
+
+const (
+	Holder ForwardKind = iota
+	Recovery
+	Placement
+)
+
+// ForwardDecision is ForwardTarget's answer. The zero value serves locally.
 type ForwardDecision struct {
+	Kind        ForwardKind
+	PeerGen     uint64
+	Unavailable bool
 	// Ref is the box to forward the request to.
 	Ref string
 	// Refuse answers the request at the front door as an unreachable forward
@@ -69,9 +81,12 @@ const (
 	ForwardUnreachable
 	// ForwardDone: the request went to the named box and its answer, whatever
 	// it was, was relayed, or this box refused the hop itself (Status 0), or
-	// the request waited out its deadline behind another dial (Status 0,
-	// errForwardDialQueued: it says nothing about the holder).
+	// a Holder request was cancelled or waited out its dial queue (Status 0).
 	ForwardDone
+	// ForwardCanceled: a Placement or Recovery request's client left, or its
+	// dial timed out in the queue without reaching the target. Neither is
+	// evidence of target reachability. Holder keeps P1b-2's ForwardDone.
+	ForwardCanceled
 )
 
 // ForwardResult is what NoteForward is told. Ref and Gen are the decision's:
@@ -79,6 +94,8 @@ const (
 // answer came back from it (a hop this box refused, or a failure after
 // connecting). Holder is the upstream's X-Carlos-Holder, "" when absent.
 type ForwardResult struct {
+	Kind    ForwardKind
+	PeerGen uint64
 	Outcome ForwardOutcome
 	Ref     string
 	Gen     uint64
@@ -155,7 +172,19 @@ func (e *Edge) frontForwardHA(w http.ResponseWriter, r *http.Request, host strin
 	if !ok {
 		return false
 	}
-	d := fw.ForwardTarget(r.Context(), up.route)
+	d := fw.ForwardTarget(r.Context(), up.route, func() boxchoice.WakeSnapshot {
+		m := e.homes.Load()
+		if m == nil {
+			return boxchoice.WakeSnapshot{}
+		}
+		return m.wakeSnapshot(up.route, time.Now())
+	})
+	if d.Unavailable {
+		w.Header().Set("Retry-After", "10")
+		MarkAnswered(r)
+		http.Error(w, "This instance cannot wake right now. Please try again shortly.", http.StatusServiceUnavailable)
+		return true
+	}
 	if d.Refuse {
 		answerHolderUnreachable(w, r)
 		return true
@@ -165,6 +194,10 @@ func (e *Edge) frontForwardHA(w http.ResponseWriter, r *http.Request, host strin
 	}
 	res := e.forwardHA(w, r, host, d)
 	fw.NoteForward(up.route.Host, res)
+	if res.Outcome == ForwardNotInView && d.Kind == Placement {
+		answerHolderUnreachable(w, r)
+		return true
+	}
 	return res.Outcome != ForwardNotInView
 }
 
@@ -179,7 +212,7 @@ func (e *Edge) frontForwardHA(w http.ResponseWriter, r *http.Request, host strin
 // forwarding loop needs this line and frontForwardHA's to be wrong at once.
 func (e *Edge) forwardHA(w http.ResponseWriter, r *http.Request, host string, d ForwardDecision) ForwardResult {
 	ref := d.Ref
-	res := ForwardResult{Outcome: ForwardNotInView, Ref: ref, Gen: d.Gen}
+	res := ForwardResult{Outcome: ForwardNotInView, Ref: ref, Gen: d.Gen, Kind: d.Kind, PeerGen: d.PeerGen}
 	m := e.homes.Load()
 	if m == nil || hopVerified(r.Context()) {
 		return res
@@ -195,6 +228,9 @@ func (e *Edge) forwardHA(w http.ResponseWriter, r *http.Request, host string, d 
 	}
 	res.Outcome = ForwardDone
 	onError := func(w http.ResponseWriter, r *http.Request, err error) {
+		if res.Kind != Holder && (r.Context().Err() != nil || errors.Is(err, errForwardDialQueued)) {
+			res.Outcome = ForwardCanceled
+		}
 		var connect *forwardConnectError
 		if errors.Is(err, errForwardDialQueued) && r.Context().Err() == nil {
 			e.logThrottled("forward-queued "+ref, fmt.Sprintf("forward %s → %s (%s): %v; answering 503 + Retry-After: 10", host, ref, dial, err))

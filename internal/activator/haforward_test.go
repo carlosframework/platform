@@ -50,14 +50,14 @@ func haHeldByB(t *testing.T) *haSvc {
 
 func TestForwardTargetNamesTheHolder(t *testing.T) {
 	s := haHeldByB(t)
-	d := s.a.ForwardTarget(context.Background(), s.rt)
+	d := s.a.ForwardTarget(context.Background(), s.rt, nil)
 	if d.Ref != "b" {
 		t.Fatalf("ForwardTarget = %+v, want b", d)
 	}
 	if n := lockGets(s.b, s.rt); n != 1 {
 		t.Fatalf("%d lock reads on a miss, want 1", n)
 	}
-	if got := s.a.ForwardTarget(context.Background(), s.rt).Ref; got != "b" {
+	if got := s.a.ForwardTarget(context.Background(), s.rt, nil).Ref; got != "b" {
 		t.Fatalf("ForwardTarget on a hit = %q, want b", got)
 	}
 	if n := lockGets(s.b, s.rt); n != 1 {
@@ -70,7 +70,7 @@ func TestForwardTargetServesHere(t *testing.T) {
 		s, _ := haServiceEntry(t, "shop.example.com")
 		s.rt.HA = true
 		before := lockGets(s.b, s.rt)
-		if got := s.a.ForwardTarget(context.Background(), s.rt).Ref; got != "" {
+		if got := s.a.ForwardTarget(context.Background(), s.rt, nil).Ref; got != "" {
 			t.Fatalf("ForwardTarget for a host awake here = %q", got)
 		}
 		if n := lockGets(s.b, s.rt) - before; n != 0 {
@@ -83,18 +83,18 @@ func TestForwardTargetServesHere(t *testing.T) {
 		clk := &fakeClock{t: time.Now()}
 		s.a.holders.now = clk.now
 		putLockFor(t, s.b, s.rt, markerBody(t, "b", "i-b", haFixOf(s.b).lifetime, 5, true))
-		if got := s.a.ForwardTarget(context.Background(), s.rt).Ref; got != "" {
+		if got := s.a.ForwardTarget(context.Background(), s.rt, nil).Ref; got != "" {
 			t.Fatalf("ForwardTarget over a release marker = %q", got)
 		}
 		if _, positive, found := s.a.holders.get(s.rt.Host); !found || positive {
 			t.Fatalf("no negative entry: found %v, positive %v", found, positive)
 		}
 		clk.advance(9 * time.Second)
-		if got := s.a.ForwardTarget(context.Background(), s.rt).Ref; got != "" || lockGets(s.b, s.rt) != 1 {
+		if got := s.a.ForwardTarget(context.Background(), s.rt, nil).Ref; got != "" || lockGets(s.b, s.rt) != 1 {
 			t.Fatalf("within 10 s: %q, %d reads, want \"\" and 1", got, lockGets(s.b, s.rt))
 		}
 		clk.advance(2 * time.Second)
-		if got := s.a.ForwardTarget(context.Background(), s.rt).Ref; got != "" || lockGets(s.b, s.rt) != 2 {
+		if got := s.a.ForwardTarget(context.Background(), s.rt, nil).Ref; got != "" || lockGets(s.b, s.rt) != 2 {
 			t.Fatalf("at 11 s: %q, %d reads, want \"\" and 2", got, lockGets(s.b, s.rt))
 		}
 	})
@@ -102,7 +102,7 @@ func TestForwardTargetServesHere(t *testing.T) {
 		s := haService(t, "shop.example.com")
 		s.rt.HA = true
 		putLockFor(t, s.b, s.rt, leaseBody(t, "box/v1;ref=a;iid=i-a;pid=99;ha=1", time.Now().Add(10*time.Minute)))
-		if got := s.a.ForwardTarget(context.Background(), s.rt).Ref; got != "" {
+		if got := s.a.ForwardTarget(context.Background(), s.rt, nil).Ref; got != "" {
 			t.Fatalf("ForwardTarget over this box's own lease = %q", got)
 		}
 	})
@@ -110,21 +110,21 @@ func TestForwardTargetServesHere(t *testing.T) {
 		s := haService(t, "shop.example.com")
 		s.rt.HA = true
 		putLockFor(t, s.b, s.rt, leaseBody(t, heldByB, time.Now().Add(-time.Minute)))
-		if got := s.a.ForwardTarget(context.Background(), s.rt).Ref; got != "" {
+		if got := s.a.ForwardTarget(context.Background(), s.rt, nil).Ref; got != "" {
 			t.Fatalf("ForwardTarget over an expired lease = %q", got)
 		}
 	})
 	t.Run("legacy route", func(t *testing.T) {
 		s := haHeldByB(t)
 		s.rt.HA = false
-		if got := s.a.ForwardTarget(context.Background(), s.rt).Ref; got != "" || lockGets(s.b, s.rt) != 0 {
+		if got := s.a.ForwardTarget(context.Background(), s.rt, nil).Ref; got != "" || lockGets(s.b, s.rt) != 0 {
 			t.Fatalf("legacy route: %q, %d reads", got, lockGets(s.b, s.rt))
 		}
 	})
 	t.Run("read error", func(t *testing.T) {
 		s := haHeldByB(t)
 		s.fx.FailNext("GET", http.StatusForbidden)
-		if got := s.a.ForwardTarget(context.Background(), s.rt).Ref; got != "" {
+		if got := s.a.ForwardTarget(context.Background(), s.rt, nil).Ref; got != "" {
 			t.Fatalf("a failed read = %q", got)
 		}
 		if _, _, found := s.a.holders.get(s.rt.Host); found {
@@ -165,7 +165,7 @@ func TestForwardTargetSingleFlight(t *testing.T) {
 // hasuspect_test.go.)
 func TestHolderCacheDroppedOutOfView(t *testing.T) {
 	s := haHeldByB(t)
-	if got := s.a.ForwardTarget(context.Background(), s.rt).Ref; got != "b" {
+	if got := s.a.ForwardTarget(context.Background(), s.rt, nil).Ref; got != "b" {
 		t.Fatalf("ForwardTarget = %q, want b", got)
 	}
 	s.a.NoteForward(s.rt.Host, edge.ForwardResult{Outcome: edge.ForwardNotInView, Ref: "b"})
@@ -182,7 +182,7 @@ func TestHolderCacheFollowsHolderHeader(t *testing.T) {
 	if ref, positive, _ := s.a.holders.get(host); ref != "c" || !positive {
 		t.Fatalf("after X-Carlos-Holder: c the entry is %q", ref)
 	}
-	if got := s.a.ForwardTarget(context.Background(), s.rt).Ref; got != "c" || lockGets(s.b, s.rt) != 0 {
+	if got := s.a.ForwardTarget(context.Background(), s.rt, nil).Ref; got != "c" || lockGets(s.b, s.rt) != 0 {
 		t.Fatalf("ForwardTarget = %q with %d reads, want c and none", got, lockGets(s.b, s.rt))
 	}
 	s.a.NoteForward(host, edge.ForwardResult{Outcome: edge.ForwardDone, Status: 503, Holder: "none"})
@@ -394,14 +394,14 @@ func TestScheduledTickNeverForwards(t *testing.T) {
 func TestForwardTargetThroughSplitBackend(t *testing.T) {
 	s := haHeldByB(t)
 	a := New(Config{Bucket: s.b.Cfg.Bucket, Idle: time.Hour}, &SplitBackend{Exec: s.b, Unit: &UnitBackend{}}, s.b.Registry)
-	d := a.ForwardTarget(context.Background(), s.rt)
+	d := a.ForwardTarget(context.Background(), s.rt, nil)
 	if d.Ref != "b" {
 		t.Fatalf("ForwardTarget through the split backend = %+v, want b", d)
 	}
 	if n := lockGets(s.b, s.rt); n != 1 {
 		t.Fatalf("%d lock reads on a miss, want 1", n)
 	}
-	if got := a.ForwardTarget(context.Background(), s.rt).Ref; got != "b" || lockGets(s.b, s.rt) != 1 {
+	if got := a.ForwardTarget(context.Background(), s.rt, nil).Ref; got != "b" || lockGets(s.b, s.rt) != 1 {
 		t.Fatalf("a hit: %q with %d reads, want b and 1", got, lockGets(s.b, s.rt))
 	}
 	// This box's identity is the exec half's: an answer naming it drops.
@@ -411,7 +411,7 @@ func TestForwardTargetThroughSplitBackend(t *testing.T) {
 	}
 	unit := s.rt
 	unit.Host, unit.Backing = "unit.example.com", registry.BackingUnit
-	if got := a.ForwardTarget(context.Background(), unit).Ref; got != "" {
+	if got := a.ForwardTarget(context.Background(), unit, nil).Ref; got != "" {
 		t.Fatalf("a unit-backed row = %q", got)
 	}
 }
@@ -482,7 +482,7 @@ func TestForwardTargetStalledReadIsBounded(t *testing.T) {
 	start := time.Now()
 	got := make(chan string, 10)
 	for range cap(got) {
-		go func() { got <- s.a.ForwardTarget(context.Background(), s.rt).Ref }()
+		go func() { got <- s.a.ForwardTarget(context.Background(), s.rt, nil).Ref }()
 	}
 	bound := time.After(holderReadTimeout + 2*time.Second)
 	for range cap(got) {
@@ -505,7 +505,7 @@ func TestForwardTargetStalledReadIsBounded(t *testing.T) {
 		t.Fatalf("%d flights left after the stalled read", flights)
 	}
 	t.Setenv("CARLOS_S3_ENDPOINT", s.fx.URL)
-	if ref := s.a.ForwardTarget(context.Background(), s.rt).Ref; ref != "b" || lockGets(s.b, s.rt) != 1 {
+	if ref := s.a.ForwardTarget(context.Background(), s.rt, nil).Ref; ref != "b" || lockGets(s.b, s.rt) != 1 {
 		t.Fatalf("the lookup after the stall: %q with %d reads, want b and 1", ref, lockGets(s.b, s.rt))
 	}
 }

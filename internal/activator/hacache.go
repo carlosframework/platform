@@ -3,6 +3,8 @@ package activator
 import (
 	"container/list"
 	"context"
+	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/hafresh"
 	"sync"
 	"time"
 )
@@ -56,7 +58,10 @@ type holderEntry struct {
 	expires time.Time
 	// gen is the entry's generation, new with every put and every answer
 	// from ref: a forward's failure counts only under it.
-	gen uint64
+	gen     uint64
+	view    *hafresh.View
+	attempt string
+	kind    edge.ForwardKind
 }
 
 // holderFlight is one lock read in flight for a host. stale is set when
@@ -68,6 +73,7 @@ type holderEntry struct {
 type holderFlight struct {
 	done    chan struct{}
 	ref     string
+	view    *hafresh.View
 	suspect string
 	refuse  bool
 	cached  bool
@@ -190,6 +196,8 @@ func (c *holderCache) putLocked(host, ref string, suspect bool, ttl time.Duratio
 	if el := c.holders[host]; el != nil {
 		e := el.Value.(*holderEntry)
 		e.ref, e.suspect, e.expires, e.gen = ref, suspect, expires, c.seq
+		e.view, e.attempt = nil, ""
+		e.kind = edge.Holder
 		c.order.MoveToBack(el)
 		return
 	}
@@ -214,23 +222,35 @@ func (c *holderCache) removeLocked(el *list.Element) {
 // the box suspect for another window and refuses its callers; a read
 // overtaken by news sends its callers to look again, within twice the
 // read's timeout in all.
-func (c *holderCache) resolve(ctx context.Context, host string, read func() (ref string, ok bool)) (string, bool, uint64) {
+type holderRead struct {
+	Ref  string
+	View *hafresh.View
+	Err  error
+}
+type holderResolution struct {
+	Ref    string
+	Refuse bool
+	Gen    uint64
+	View   *hafresh.View
+}
+
+func (c *holderCache) resolve(ctx context.Context, host string, read func() holderRead) holderResolution {
 	deadline := time.Now().Add(2 * holderReadTimeout)
 	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return holderResolution{}
+		}
 		c.mu.Lock()
 		suspect := ""
 		if el := c.holders[host]; el != nil {
 			e := el.Value.(*holderEntry)
 			if c.clock().Before(e.expires) {
-				ref, refuse, gen := e.ref, e.suspect, e.gen
+				r := holderResolution{Ref: e.ref, Refuse: e.suspect, Gen: e.gen, View: e.view}
 				c.mu.Unlock()
-				if refuse {
-					return "", true, 0
+				if r.Refuse {
+					return holderResolution{Refuse: true}
 				}
-				if ref == "" {
-					return "", false, 0
-				}
-				return ref, false, gen
+				return r
 			}
 			if e.suspect {
 				suspect = e.ref
@@ -238,59 +258,174 @@ func (c *holderCache) resolve(ctx context.Context, host string, read func() (ref
 			c.removeLocked(el)
 		}
 		f := c.flights[host]
-		if f != nil {
-			c.mu.Unlock()
-			select {
-			case <-f.done:
-			case <-ctx.Done():
-				return "", false, 0
+		if f == nil {
+			// Bound detached reads as well as completed observations.
+			if len(c.flights) >= holderCacheMax {
+				c.mu.Unlock()
+				return holderResolution{}
 			}
-		} else {
 			f = &holderFlight{done: make(chan struct{}), suspect: suspect}
 			if c.flights == nil {
 				c.flights = map[string]*holderFlight{}
 			}
 			c.flights[host] = f
-			c.mu.Unlock()
-			c.runRead(host, f, read)
+			go c.runRead(host, f, read)
 		}
-		switch {
-		case f.refuse:
-			return "", true, 0
-		case f.cached, f.stale:
+		c.mu.Unlock()
+		select {
+		case <-f.done:
+		case <-ctx.Done():
+			return holderResolution{}
+		}
+		if f.refuse {
+			return holderResolution{Refuse: true}
+		}
+		if f.cached || f.stale {
 			continue
 		}
-		return f.ref, false, 0
+		return holderResolution{Ref: f.ref, View: f.view}
 	}
-	return "", false, 0
+	return holderResolution{}
 }
 
-// runRead runs f's read for host and settles f: its answer cached, unless
-// news arrived while it ran (stale), or kept from caching when it could not
-// tell.
-func (c *holderCache) runRead(host string, f *holderFlight, read func() (string, bool)) {
-	ref, ok := "", false
-	defer func() {
-		c.mu.Lock()
-		// Out of the map first, so the puts below do not mark f stale.
-		delete(c.flights, host)
-		switch {
-		case f.stale:
-		case ok && ref != "":
-			c.putLocked(host, ref, false, holderPositiveTTL)
-			f.cached = true
-		case ok:
-			c.putLocked(host, "", false, holderNegativeTTL)
-			f.cached = true
-		case f.suspect != "":
-			// A failed read proves no holder gone: the box that did not
-			// answer stays suspect for another window.
-			c.putLocked(host, f.suspect, true, holderSuspectTTL)
-			f.refuse = true
+func (c *holderCache) runRead(host string, f *holderFlight, read func() holderRead) {
+	r := read()
+	c.mu.Lock()
+	delete(c.flights, host)
+	switch {
+	case f.stale:
+	case r.Err == nil && r.View != nil:
+		ttl := holderNegativeTTL
+		if r.Ref != "" {
+			ttl = holderPositiveTTL
 		}
-		f.ref = ref
-		c.mu.Unlock()
-		close(f.done)
-	}()
-	ref, ok = read()
+		c.putLocked(host, r.Ref, false, ttl)
+		c.holders[host].Value.(*holderEntry).view = r.View
+		f.cached = true
+	case f.suspect != "":
+		c.putLocked(host, f.suspect, true, holderSuspectTTL)
+		f.refuse = true
+	}
+	f.ref, f.view = r.Ref, r.View
+	c.mu.Unlock()
+	close(f.done)
+}
+
+// placement correlates a hint without changing the observation's deadline.
+// A subsequent request always decides again, regardless of this attempt tag.
+func (c *holderCache) placement(host, ref string, kind edge.ForwardKind, gen uint64) uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	el := c.holders[host]
+	if el == nil {
+		return 0
+	}
+	e := el.Value.(*holderEntry)
+	if e.ref != "" || (e.gen != gen && (e.attempt != ref || e.kind != kind)) || !c.clock().Before(e.expires) {
+		return 0
+	}
+	if e.attempt != ref || e.kind != kind {
+		c.seq++
+		e.gen = c.seq
+	}
+	e.attempt, e.kind = ref, kind
+	return e.gen
+}
+
+// hintResult records reachability under the peer epoch, independently of the
+// negative observation's lifetime. Holder-cache changes still require the
+// original host generation; a newer positive holder supersedes the hint.
+func (c *holderCache) hintResult(host, self string, res edge.ForwardResult, accepted func()) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	el := c.holders[host]
+	if el != nil && el.Value.(*holderEntry).ref != "" {
+		return false
+	}
+	accepted()
+	if el == nil {
+		return false
+	}
+	e := el.Value.(*holderEntry)
+	if res.Gen == 0 || e.gen != res.Gen || e.ref != "" || e.attempt != res.Ref || e.kind != res.Kind || !c.clock().Before(e.expires) {
+		return false
+	}
+	if res.Holder != "" && res.Holder != holderNone {
+		if res.Holder == self {
+			c.removeLocked(el)
+		} else {
+			c.putLocked(host, res.Holder, false, holderPositiveTTL)
+		}
+	} else if res.Outcome == edge.ForwardDone && (res.Status == 101 || res.Status >= 200 && res.Status < 400) && res.Holder != holderNone {
+		c.seq++
+		e.gen = c.seq
+	}
+	return true
+}
+
+// holderResult retains P1b-2 outcomes while rejecting superseded generations.
+func (c *holderCache) holderResult(host, self string, res edge.ForwardResult, accepted func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	el := c.holders[host]
+	if res.Gen != 0 && (el == nil || el.Value.(*holderEntry).gen != res.Gen) {
+		// P1b-2 lets a still-outstanding answer clear this same true holder's
+		// suspicion. A newer holder, negative observation or acquire stands.
+		if el == nil {
+			// An answer from the true holder also wins while its expired
+			// suspect entry is absent during revalidation. A local acquire
+			// marks that flight stale and must still win over this answer.
+			f := c.flights[host]
+			if f == nil || f.suspect != res.Ref || f.stale || res.Outcome != edge.ForwardDone || (res.Holder == "" && res.Status == 0) {
+				return
+			}
+		} else {
+			e := el.Value.(*holderEntry)
+			if !e.suspect || e.ref != res.Ref || res.Outcome != edge.ForwardDone || (res.Holder == "" && res.Status == 0) {
+				return
+			}
+		}
+	}
+	accepted()
+	drop := func() {
+		if el := c.holders[host]; el != nil {
+			c.removeLocked(el)
+		}
+		if f := c.flights[host]; f != nil {
+			f.stale = true
+		}
+	}
+	switch {
+	case res.Outcome == edge.ForwardNotInView:
+		drop()
+	case res.Outcome == edge.ForwardUnreachable:
+		if el != nil && res.Gen != 0 {
+			e := el.Value.(*holderEntry)
+			if e.ref != "" && !e.suspect {
+				c.putLocked(host, e.ref, true, holderSuspectTTL)
+			}
+		}
+	case res.Holder == holderNone:
+		drop()
+	case res.Holder != "":
+		if res.Holder == self {
+			drop()
+		} else {
+			c.putLocked(host, res.Holder, false, holderPositiveTTL)
+		}
+	case res.Status == 503:
+		drop()
+	case res.Status != 0 && res.Ref != "":
+		if el != nil {
+			e := el.Value.(*holderEntry)
+			if e.suspect {
+				c.putLocked(host, res.Ref, false, holderPositiveTTL)
+			} else if e.ref == res.Ref {
+				c.seq++
+				e.gen = c.seq
+			}
+		} else if f := c.flights[host]; f != nil && f.suspect == res.Ref && !f.stale {
+			c.putLocked(host, res.Ref, false, holderPositiveTTL)
+		}
+	}
 }

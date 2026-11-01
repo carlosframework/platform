@@ -1309,7 +1309,10 @@ type Service struct {
 
 	// holders is the region HA holder cache (hacache.go): for a born-HA
 	// host held by another box, which one, so the edge forwards there.
-	holders holderCache
+	holders          holderCache
+	peers            placementPeers
+	placementLog     placementDiagnostics
+	OnHAOverCapacity func(region, host, ref string)
 
 	// lifeCtx is cancelled by Shutdown: the seam that lets an in-flight worker
 	// spawn be TORN DOWN rather than waited out. See Shutdown for why waiting

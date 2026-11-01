@@ -8,7 +8,9 @@ import (
 	"sort"
 	"time"
 
+	"github.com/carlosframework/platform/internal/boxchoice"
 	"github.com/carlosframework/platform/internal/hafresh"
+	"github.com/carlosframework/platform/internal/registry"
 )
 
 // The model of region HA P1a for born-HA hosts (spec
@@ -192,6 +194,7 @@ func (a agentState) String() string {
 // host legacy. Owed is the obligation store in memory, Disk what of it is
 // on disk.
 type box struct {
+	Placement    *placementState
 	ID           int
 	Self         hafresh.Self
 	PID          int
@@ -210,17 +213,19 @@ type box struct {
 }
 
 type world struct {
-	seed       int64
-	rng        *rand.Rand
-	boxes      []*box
-	hosts      []string
-	s3         map[string]*prefix
-	step       int
-	trace      []string
-	violations []string
-	stats      map[string]int // actions selected, by name
-	done       map[string]int // actions whose transition completed, by name
-	events     map[string]int // protocol outcomes, by name
+	requestOffset time.Duration
+	peerFaults    map[string]string
+	seed          int64
+	rng           *rand.Rand
+	boxes         []*box
+	hosts         []string
+	s3            map[string]*prefix
+	step          int
+	trace         []string
+	violations    []string
+	stats         map[string]int // actions selected, by name
+	done          map[string]int // actions whose transition completed, by name
+	events        map[string]int // protocol outcomes, by name
 
 	// owed is the oracle's record of every marker whose PUT failed, by
 	// host and the ETag it was conditioned on: if the lock still carries
@@ -297,15 +302,16 @@ func newWorld(seed int64, verbose bool) *world {
 
 func newWorldN(seed int64, rng *rand.Rand, n int, hosts []string) *world {
 	w := &world{
-		seed:    seed,
-		rng:     rng,
-		hosts:   hosts,
-		s3:      map[string]*prefix{},
-		stats:   map[string]int{},
-		done:    map[string]int{},
-		events:  map[string]int{},
-		owed:    map[string]map[string]bool{},
-		nextPID: 100,
+		seed:       seed,
+		peerFaults: map[string]string{},
+		rng:        rng,
+		hosts:      hosts,
+		s3:         map[string]*prefix{},
+		stats:      map[string]int{},
+		done:       map[string]int{},
+		events:     map[string]int{},
+		owed:       map[string]map[string]bool{},
+		nextPID:    100,
 
 		terminated: map[string]int{},
 		visibleAt:  map[string]int{},
@@ -317,6 +323,7 @@ func newWorldN(seed int64, rng *rand.Rand, n int, hosts []string) *world {
 	for i := 0; i < n; i++ {
 		w.boxes = append(w.boxes, &box{
 			ID:           i,
+			Placement:    newPlacementState(hosts),
 			Self:         hafresh.Self{Ref: fmt.Sprintf("box%d", i), IID: fmt.Sprintf("i-%04d", i)},
 			PID:          w.newPID(),
 			Swept:        true,
@@ -345,7 +352,7 @@ func (w *world) staleString() string {
 	return fmt.Sprint(out)
 }
 
-func (w *world) now() time.Time { return epoch.Add(time.Duration(w.step) * tick) }
+func (w *world) now() time.Time { return epoch.Add(time.Duration(w.step) * tick).Add(w.requestOffset) }
 
 func (w *world) newPID() int              { w.nextPID++; return int(w.nextPID) }
 func (w *world) newETag() string          { w.nextETag++; return fmt.Sprintf("\"e%d\"", w.nextETag) }
@@ -630,6 +637,7 @@ func (w *world) pick() *action {
 // and the liveness oracle (I5).
 func (w *world) final() {
 	w.faultsOff = true
+	w.peerFaults = map[string]string{}
 	for _, b := range w.boxes {
 		if w.isTerminated(b) {
 			continue
@@ -650,6 +658,7 @@ func (w *world) final() {
 			}
 		}
 	}
+	w.finalPlacedRequests()
 	w.finalTakeovers()
 	w.checkLiveness()
 	w.logf("final: %d steps, %d violations", w.step, len(w.violations))
@@ -704,4 +713,152 @@ func runSeed(seed int64, verbose bool) *world {
 	}
 	w.final()
 	return w
+}
+
+type placementObservation struct {
+	view         hafresh.View
+	until        time.Time
+	generation   uint64
+	suspectUntil time.Time
+	holder       string
+}
+type placementPeer struct {
+	epoch uint64
+	until time.Time
+}
+type placementState struct {
+	Fold                                            map[string]placementPublication
+	ProbeError                                      bool
+	Enabled, Published, Key, Denied                 bool
+	Generation                                      time.Time
+	Hosts, Routes                                   map[string]bool
+	Free                                            int64
+	Apps                                            map[string]int
+	Observations                                    map[string]placementObservation
+	Peers                                           map[string]placementPeer
+	Sequence                                        uint64
+	FrontReads, AcquireReads, Begins, Hops, MaxHops int
+	Attempts                                        map[string]int
+	BeforeForward                                   func()
+}
+
+func newPlacementState(hosts []string) *placementState {
+	p := &placementState{Enabled: true, Published: true, Key: true, Free: 500, Hosts: map[string]bool{}, Routes: map[string]bool{}, Apps: map[string]int{}, Observations: map[string]placementObservation{}, Peers: map[string]placementPeer{}, Attempts: map[string]int{}}
+	for _, h := range hosts {
+		p.Hosts[h] = true
+		p.Routes[h] = true
+	}
+	return p
+}
+func placedRoute(h string) registry.Route {
+	return registry.Route{Host: h, Account: "bab", App: "shop", HA: true, Provisioned: true, Hibernate: true, Kind: "instance"}
+}
+func (w *world) addPlacedHost(h string) {
+	w.hosts = append(w.hosts, h)
+	w.s3[h] = &prefix{}
+	w.owed[h] = map[string]bool{}
+	for _, b := range w.boxes {
+		b.Placement.Hosts[h] = true
+		b.Placement.Routes[h] = true
+	}
+}
+
+type placementPublication struct {
+	Published, Denied bool
+	Generation        time.Time
+	Hosts             map[string]bool
+	Free              int64
+	Apps              map[string]int
+}
+
+func (w *world) foldPlacement(b *box) {
+	b.Placement.Fold = map[string]placementPublication{}
+	for _, peer := range w.boxes {
+		p := peer.Placement
+		hosts, apps := map[string]bool{}, map[string]int{}
+		for h, v := range p.Hosts {
+			hosts[h] = v
+		}
+		for app, n := range p.Apps {
+			apps[app] = n
+		}
+		at := p.Generation
+		if at.IsZero() {
+			at = w.now()
+		}
+		b.Placement.Fold[peer.Self.Ref] = placementPublication{Published: p.Published, Denied: p.Denied, Generation: at, Hosts: hosts, Free: p.Free, Apps: apps}
+	}
+}
+func (w *world) coldSnapshot(b *box, h string) boxchoice.WakeSnapshot {
+	p := b.Placement
+	s := boxchoice.WakeSnapshot{Enabled: p.Enabled, Self: b.Self.Ref, Region: "ie", Running: map[string]boxchoice.Load{}}
+	fold := p.Fold
+	if fold == nil {
+		w.foldPlacement(b)
+		fold = p.Fold
+		p.Fold = nil
+	}
+	own := fold[b.Self.Ref]
+	s.LocalDenied = own.Denied
+	s.Usable = own.Published && boxchoice.HeadroomFresh(own.Generation.Format(time.RFC3339), w.now())
+	if !s.Usable {
+		return s
+	}
+	for _, peer := range w.boxes {
+		q := fold[peer.Self.Ref]
+		gen := q.Generation.Format(time.RFC3339)
+		if !q.Published || q.Denied || !boxchoice.HeadroomFresh(gen, w.now()) {
+			continue
+		}
+		if peer != b && (!p.Key || !q.Hosts[h]) {
+			continue
+		}
+		if peer == b && !p.Routes[h] {
+			continue
+		}
+		s.Serving = append(s.Serving, boxchoice.Candidate{BoxID: peer.Self.Ref, Generation: gen, MemFreeMiB: q.Free, MemTotalMiB: 1000, DiskFreeMiB: 500, DiskTotalMiB: 1000})
+		apps := map[string]int{}
+		for app, n := range q.Apps {
+			if n > 0 {
+				apps[app] = n
+			}
+		}
+		s.Running[peer.Self.Ref] = boxchoice.Load{Apps: apps}
+	}
+	return s
+}
+
+func (w *world) finalPlacedRequests() {
+	for _, h := range w.hosts {
+		if w.holds(h) || len(w.survivors()) == 0 {
+			continue
+		}
+		v := w.view(h)
+		eligible := v.Absent && w.s3[h].empty() || v.Lock.Release != nil
+		if !v.Absent && v.Lock.Release == nil && w.now().After(v.Lock.ExpiresAt) {
+			if o, valid := hafresh.ParseOwner(v.Lock.Owner); valid && o.HA {
+				owner := w.boxRef(o.Ref)
+				if owner != nil {
+					eligible = w.isTerminated(owner) || w.sameBoxEmpty(owner, h)
+				}
+			}
+		}
+		if !eligible {
+			continue
+		}
+		for attempt := 0; attempt < 3 && !w.holds(h); attempt++ {
+			for _, b := range w.survivors() {
+				w.requestPlaced(b, h, false)
+				if w.holds(h) {
+					break
+				}
+			}
+			if !w.holds(h) && attempt == 1 {
+				w.requestOffset += 11 * time.Second
+			}
+		}
+		if !w.holds(h) {
+			w.fail("I5", "%s stranded through placement requests before finalTakeovers", h)
+		}
+	}
 }

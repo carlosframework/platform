@@ -44,9 +44,9 @@ func ExcludeRoles(cands []Candidate, roles map[string]string) []Candidate {
 	return out
 }
 
-// headroomFresh reports whether a candidate's edges file is recent enough
+// HeadroomFresh reports whether a candidate's edges file is recent enough
 // at now for its headroom to be trusted.
-func headroomFresh(generation string, now time.Time) bool {
+func HeadroomFresh(generation string, now time.Time) bool {
 	at, err := time.Parse(time.RFC3339, generation)
 	if err != nil {
 		return false
@@ -66,7 +66,7 @@ func Placeable(cands []Candidate, roles map[string]string, now time.Time) []Cand
 		switch {
 		case c.MemTotalMiB <= 0 || c.MemFreeMiB*100 < c.MemTotalMiB*MinMemPercent:
 		case c.DiskTotalMiB <= 0 || c.DiskFreeMiB*100 < c.DiskTotalMiB*MinDiskPercent:
-		case !headroomFresh(c.Generation, now):
+		case !HeadroomFresh(c.Generation, now):
 		default:
 			out = append(out, c)
 		}

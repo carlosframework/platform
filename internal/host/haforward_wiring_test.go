@@ -48,7 +48,7 @@ func TestAgentActivatorForwards(t *testing.T) {
 	if !ok {
 		t.Fatal("the activator the agent hands the edge is not an edge.HAForwarder")
 	}
-	if got := fw.ForwardTarget(context.Background(), registry.Route{Host: "shop.example.com"}); got != (edge.ForwardDecision{}) {
+	if got := fw.ForwardTarget(context.Background(), registry.Route{Host: "shop.example.com"}, nil); got != (edge.ForwardDecision{}) {
 		t.Fatalf("a host that is not born HA forwards with %+v, want served here", got)
 	}
 

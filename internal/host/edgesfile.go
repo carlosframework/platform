@@ -177,8 +177,9 @@ type edgeHeadroom struct {
 	// MemTotalMiB and DiskTotalMiB are what the free figures are shares
 	// of (region HA spec 2 §7). Additive and omitted when 0, a reading
 	// that failed: a reader takes absent and 0 alike, as unknown.
-	MemTotalMiB  int64 `json:"mem_total_mib,omitempty"`
-	DiskTotalMiB int64 `json:"disk_total_mib,omitempty"`
+	MemTotalMiB  int64          `json:"mem_total_mib,omitempty"`
+	DiskTotalMiB int64          `json:"disk_total_mib,omitempty"`
+	Apps         map[string]int `json:"apps,omitempty"`
 }
 
 const capRegionHA1 = "region-ha-1"

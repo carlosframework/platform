@@ -1,0 +1,19 @@
+package host
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/carlosframework/platform/internal/activator"
+	"github.com/carlosframework/platform/internal/alerting"
+)
+
+func armHAPlacement(svc *activator.Service, page func(context.Context, string, string, string) error) {
+	setHAAwakeApps(svc.AwakeApps)
+	svc.OnHAOverCapacity = func(region, host, ref string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = page(ctx, alerting.LevelWarning, fmt.Sprintf("Region %s needs more capacity", region), fmt.Sprintf("Region %s is short on spare capacity. Instance %s is waking on %s. Add capacity to the region.", region, host, ref))
+	}
+}

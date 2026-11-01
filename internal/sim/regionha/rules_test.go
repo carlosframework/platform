@@ -39,6 +39,17 @@ func on(rule string) bool {
 // model hands them or does with their answer, the way a regression in a
 // caller would.
 var allRules = []string{
+	"placement-ignores-expired-owner",
+	"placement-ignores-switch",
+	"placement-ignores-suspect-box",
+	"placement-refusal-clears-suspect",
+	"placement-requires-published-self-host",
+	"placement-drops-negative-on-refusal",
+	"placement-ignores-releaser",
+	"placement-ignores-room",
+	"placement-local-fallback",
+	"placement-onward-hop",
+
 	// the acquire table and the keep decision (I1, I2; spec §9.4, §5.3)
 	"expiry-authorizes",   // DecideAcquire: another box's expired HA lease is refused, never taken
 	"keep-without-marker", // no marker in the lock (a re-taken own lease) restores; the release record alone never keeps

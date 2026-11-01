@@ -15,6 +15,7 @@ func headroomFor(caps []string, dataDir string, reg *registry.Registry) *edgeHea
 		return nil
 	}
 	h := readHeadroom(dataDir, awakeCount(reg))
+	h.Apps = haAwakeApps()
 	h.MemTotalMiB, h.DiskTotalMiB = capacityMiB(readMemBytes, func() (uint64, uint64, error) { return diskBytes(dataDir) })
 	return h
 }

@@ -577,6 +577,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 			Exec: eb,
 			Unit: &activator.UnitBackend{OptDir: release.OptDir()},
 		}, reg) // the registry satisfies activator.DueStore directly
+		armHAPlacement(svc, PageOperator)
 		// Sizes (#329): the provisioning passes' PolicyChanged tells this
 		// Service a row's size column moved, and the status tick reads each
 		// awake instance's size through it and the box's cgroupfs.

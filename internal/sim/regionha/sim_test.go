@@ -215,7 +215,7 @@ func TestEveryActionFires(t *testing.T) {
 		"reclassified", "late-ack", "failed-restore", "failed-after-replication", "crash-before-restore",
 		"marker-clean", "marker-unclean", "marker-owed", "obligation-discharged",
 		"release-held", "failed-wake-held", "ha-lock-on-legacy-path", "hang-resumed", "manifest-committed",
-		"terminate", "takeover", "late-upload", "confirm-error",
+		"terminate", "takeover", "late-upload", "confirm-error", "placed-request",
 	} {
 		if events[e] == 0 {
 			t.Errorf("no %s over 200 seeds", e)

@@ -4,6 +4,10 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/carlosframework/platform/internal/activator"
+	"github.com/carlosframework/platform/internal/edge"
 
 	"github.com/carlosframework/platform/internal/hafresh"
 )
@@ -97,6 +101,7 @@ func (w *world) acquireHA(b *box, h string, pre *pending) (*entry, string) {
 				return w.acquireLeaseLitestream(b, h)
 			}
 			v = w.view(h)
+			b.Placement.AcquireReads++
 			if why := w.classify(b, h, v); why != "" {
 				return nil, why
 			}
@@ -741,6 +746,8 @@ func (w *world) die(b *box) {
 	w.inFlight(b)
 	w.landLate()
 	b.Agent = agentDown
+	b.Placement.Observations = map[string]placementObservation{}
+	b.Placement.Peers = map[string]placementPeer{}
 	for _, h := range w.hosts {
 		for _, u := range b.Units[h] {
 			if !u.Straggler {
@@ -949,6 +956,30 @@ func idle(b *box, h string) bool { return b.Entries[h] == nil && b.Pending[h] ==
 
 func init() {
 	actions = append(actions,
+		action{"placed-request", 12, func(w *world) bool {
+			b, h := w.randomBox(), w.randomHost()
+			if b.Agent != agentUp || b.Pending[h] != nil {
+				return false
+			}
+			w.requestPlaced(b, h, false)
+			w.event("placed-request")
+			return true
+		}},
+		action{"placement-fold", 3, func(w *world) bool {
+			b := w.randomBox()
+			w.foldPlacement(b)
+			return true
+		}},
+		action{"peer-wake-fault", 2, func(w *world) bool {
+			b := w.randomBox()
+			modes := []string{"none", "refuse", "hang", "zero", "out-of-view", "dial", ""}
+			mode := modes[w.rng.Intn(len(modes))]
+			if w.calm() {
+				mode = ""
+			}
+			w.peerWakeFault(b.Self.Ref, mode)
+			return true
+		}},
 		// A request at a random box: a write where the host is awake there,
 		// else a wake.
 		action{"request", 30, func(w *world) bool {
@@ -1123,4 +1154,218 @@ func init() {
 			return true
 		}},
 	)
+}
+
+func (w *world) peerWakeFault(ref, mode string) { w.peerFaults[ref] = mode }
+func (w *world) boxRef(ref string) *box {
+	for _, b := range w.boxes {
+		if b.Self.Ref == ref {
+			return b
+		}
+	}
+	return nil
+}
+func (w *world) requestPlaced(b *box, h string, hopped bool) {
+	w.requestPlacedAt(b, h, hopped, 0)
+	w.check()
+}
+func (w *world) requestPlacedAt(b *box, h string, hopped bool, depth int) {
+	p := b.Placement
+	p.MaxHops = max(p.MaxHops, depth)
+	if depth > 1 {
+		w.fail("hop", "request forwarded more than once")
+		return
+	}
+	if b.Agent != agentUp || w.isTerminated(b) || !p.Routes[h] {
+		return
+	}
+	if b.Entries[h] != nil {
+		return
+	}
+	local := func() {
+		p.Begins++
+		b.StaleNeg[h] = false // The request carries the born-HA route.
+		w.logf("placed box%d %s local: %s", b.ID, h, w.wake(b, h, wakeOpts{}, nil))
+		if b.Entries[h] != nil {
+			delete(p.Observations, h)
+		}
+	}
+	if hopped && on("placement-onward-hop") {
+		local()
+		return
+	}
+	obs, ok := p.Observations[h]
+	if ok && !obs.suspectUntil.IsZero() {
+		if w.now().Before(obs.suspectUntil) {
+			return
+		}
+		delete(p.Observations, h)
+		ok = false
+	}
+	if !ok || !w.now().Before(obs.until) {
+		p.FrontReads++
+		p.Sequence++
+		obs = placementObservation{view: w.view(h), until: w.now().Add(10 * time.Second), generation: p.Sequence}
+		if !obs.view.Absent && obs.view.Lock.Release == nil && !w.now().After(obs.view.Lock.ExpiresAt) {
+			if o, valid := hafresh.ParseOwner(obs.view.Lock.Owner); valid && o.HA && o.Ref != b.Self.Ref && o.IID != b.Self.IID {
+				obs.holder = o.Ref
+				obs.until = w.now().Add(time.Hour)
+			}
+		}
+		p.Observations[h] = obs
+	}
+	s := w.coldSnapshot(b, h)
+	v := obs.view
+	if !on("placement-ignores-expired-owner") && !v.Absent && v.Lock.Release == nil && w.now().After(v.Lock.ExpiresAt) {
+		v = hafresh.View{Absent: true}
+	}
+	if !on("placement-ignores-releaser") && v.Lock.Release != nil {
+		m := *v.Lock.Release
+		m.Clean = false
+		v.Lock.Release = &m
+	}
+	if !on("placement-ignores-room") {
+		for i := range s.Serving {
+			s.Serving[i].MemFreeMiB = 1000 - s.Serving[i].MemFreeMiB
+		}
+	}
+	peers := activator.PlacementPeerView{Suspect: map[string]bool{}}
+	if on("placement-ignores-suspect-box") {
+		for ref, e := range p.Peers {
+			if w.now().Before(e.until) {
+				peers.Suspect[ref] = true
+			}
+		}
+	}
+	observation := &v
+	if p.ProbeError {
+		observation = nil
+		delete(p.Observations, h)
+	}
+	d := activator.DecidePlacement(placedRoute(h), b.Self, observation, s, peers, w.now())
+	// Caller regressions: incorrectly require placement capability or folded
+	// membership before honoring the production rule's local/Base answer.
+	if !on("placement-ignores-switch") && !s.Enabled && d.Kind == activator.Base {
+		return
+	}
+	if !on("placement-requires-published-self-host") && !p.Hosts[h] && (d.Kind == activator.Base || d.Ref == b.Self.Ref) {
+		return
+	}
+	ref, kind := d.Ref, edge.Placement
+	if d.Kind == activator.Recovery {
+		kind = edge.Recovery
+	}
+	if obs.holder != "" {
+		ref = obs.holder
+		kind = edge.Holder
+	} else {
+		if d.Kind == activator.Refuse {
+			return
+		}
+		if d.Kind == activator.Base || ref == b.Self.Ref {
+			local()
+			return
+		}
+	}
+	target := w.boxRef(ref)
+	if target == nil {
+		local()
+		return
+	}
+	e, exists := p.Peers[ref]
+	if !exists {
+		p.Sequence++
+		e.epoch = p.Sequence
+		p.Peers[ref] = e
+	}
+	token := e.epoch
+	generation := obs.generation
+	p.Attempts[ref]++
+	p.Hops++
+	if f := p.BeforeForward; f != nil {
+		p.BeforeForward = nil
+		f()
+	}
+	mode := w.peerFaults[ref]
+	res := edge.ForwardResult{Ref: ref, Kind: kind, Outcome: edge.ForwardDone, Status: 204}
+	if target.Agent != agentUp || w.isTerminated(target) {
+		mode = "dial"
+	}
+	switch mode {
+	case "none":
+		res.Status = 503
+		res.Holder = "none"
+	case "refuse":
+		res.Status = 503
+	case "hang":
+		res.Status = 502
+	case "zero":
+		res.Status = 0
+	case "dial":
+		res.Status = 503
+		res.Outcome = edge.ForwardUnreachable
+	case "out-of-view":
+		res.Status = 0
+		res.Outcome = edge.ForwardNotInView
+	default:
+		w.requestPlacedAt(target, h, true, depth+1)
+		if target.Entries[h] == nil {
+			res.Status = 503
+			res.Holder = "none"
+			now := w.view(h)
+			if !now.Absent && now.Lock.Release == nil && !w.now().After(now.Lock.ExpiresAt) {
+				if owner, valid := hafresh.ParseOwner(now.Lock.Owner); valid && owner.HA {
+					res.Holder = owner.Ref
+				}
+			}
+		}
+	}
+	w.notePlaced(b, h, res, generation, token)
+	if res.Outcome == edge.ForwardNotInView && (kind != edge.Placement || !on("placement-local-fallback")) {
+		local()
+	}
+}
+func (w *world) notePlaced(b *box, h string, res edge.ForwardResult, generation, token uint64) {
+	p := b.Placement
+	obs, ok := p.Observations[h]
+	// Production discards hint outcomes after a local begin or a newer holder answer.
+	if b.Entries[h] != nil || b.Pending[h] != nil || res.Kind != edge.Holder && ok && obs.holder != "" || res.Kind == edge.Holder && (!ok || obs.generation != generation) {
+		return
+	}
+	e, ok := p.Peers[res.Ref]
+	if !ok || e.epoch != token {
+		return
+	}
+	named := res.Holder != "" && res.Holder != "none"
+	success := res.Outcome == edge.ForwardDone && (res.Status == 101 || res.Status >= 200 && res.Status < 400) && res.Holder != "none"
+	failure := res.Holder == "none" || res.Outcome != edge.ForwardDone || res.Status == 0 || res.Status == 502 || res.Status == 503
+	if named || success {
+		e.until = time.Time{}
+	} else if failure {
+		if res.Kind == edge.Holder {
+			if res.Outcome == edge.ForwardUnreachable {
+				obs.suspectUntil = w.now().Add(10 * time.Second)
+				p.Observations[h] = obs
+			} else {
+				delete(p.Observations, h)
+			}
+			return
+		}
+		if on("placement-refusal-clears-suspect") || res.Outcome == edge.ForwardUnreachable {
+			e.until = w.now().Add(10 * time.Second)
+		}
+		if !on("placement-drops-negative-on-refusal") {
+			delete(p.Observations, h)
+		}
+	} else {
+		return
+	}
+	p.Sequence++
+	e.epoch = p.Sequence
+	p.Peers[res.Ref] = e
+	if named && ok && obs.generation == generation && w.now().Before(obs.until) {
+		obs.holder = res.Holder
+		obs.until = w.now().Add(time.Hour)
+		p.Observations[h] = obs
+	}
 }
