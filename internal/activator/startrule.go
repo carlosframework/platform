@@ -15,7 +15,9 @@ package activator
 //
 // A local copy under any other assignment, or under none, is SET ASIDE,
 // NEVER DELETED: moved whole into <DataDir>/.superseded/<host>/<unix
-// nanos>/ (built as <unix nanos>.partial and renamed when complete). A
+// nanos>/ (built as <unix nanos>.partial and renamed when complete; on the
+// nested layout the move goes through the raw instance directory, see
+// setAsideSource). A
 // set-aside copy, complete or partial, stays on disk as the standing
 // reason to refuse an empty start, so a second wake and an agent restart
 // refuse again. Nothing in this package deletes from .superseded: that is
@@ -217,6 +219,33 @@ func (b *ExecBackend) reconcileAssignment(rt registry.Route, dbPath string) erro
 	return nil
 }
 
+// setAsideSource is the directory the set-aside moves a local copy out
+// of. On the nested layout the instance directory is reached through a
+// nosymfollow bind mount of the raw instance directory, and rename(2)
+// refuses to cross mount points even within one filesystem (EXDEV), so a
+// move from it into <DataDir>/.superseded can never succeed (found on a
+// dev fleet box, v0.33.0: every wake of an unmarked copy was refused).
+// When b.RawInstanceDir names a raw directory that is the same directory
+// as dir, the copy moves out through it, which shares .superseded's
+// mount. Anything else (the flat layout, no raw directory, a test's plain
+// directory) moves from dir as before. The renames open both paths with
+// no symlink resolution, as before.
+func (b *ExecBackend) setAsideSource(host, dir string) string {
+	if b.RawInstanceDir == nil {
+		return dir
+	}
+	raw := b.RawInstanceDir(b.DataDir, host)
+	if raw == "" || raw == dir {
+		return dir
+	}
+	viaBind, errB := os.Lstat(dir)
+	viaRaw, errR := os.Lstat(raw)
+	if errB != nil || errR != nil || !viaBind.IsDir() || !viaRaw.IsDir() || !os.SameFile(viaBind, viaRaw) {
+		return dir
+	}
+	return raw
+}
+
 // supersede moves names from dir into a new set-aside entry for host and
 // returns the entry's final path. On a failure part way, what has moved
 // stays in the .partial directory, whose path the error names.
@@ -239,6 +268,7 @@ func (b *ExecBackend) supersede(host, dir string, names []string) (string, error
 	}
 	root := filepath.Dir(hostDir)
 	dataRoot := filepath.Dir(root)
+	src := b.setAsideSource(host, dir)
 	if _, err := instancefs.EnsureDirBeneath(dataRoot, supersededDirName, 0o700); err != nil {
 		return "", err
 	}
@@ -271,10 +301,10 @@ func (b *ExecBackend) supersede(host, dir string, names []string) (string, error
 		return partial, fmt.Errorf("sync %s: %w", hostDir, err)
 	}
 	for _, n := range names {
-		if err := setAsideRename(dir, n, partial, n); err != nil {
+		if err := setAsideRename(src, n, partial, n); err != nil {
 			return partial, fmt.Errorf("interrupted with part of it at %s: %w", partial, err)
 		}
-		for _, d := range []string{dir, partial} {
+		for _, d := range []string{src, partial} {
 			if err := durableSync(d); err != nil {
 				return partial, fmt.Errorf("interrupted with part of it at %s: sync %s: %w", partial, d, err)
 			}

@@ -439,6 +439,9 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 			Cache:       cache,
 			Materialize: materializeHook(reg, dd),
 			Cgroups:     cgm,
+			// The start rule's set-aside moves a copy out through the raw
+			// directory: a rename through the nested bind answers EXDEV.
+			RawInstanceDir: layout.RawInstanceDir,
 			// The memory tier for each spawned child's cgroup, read off the
 			// staged manifest of the route's live version (memory-pressure
 			// spec §2.3): 512M, or 1G for a family that declares children.

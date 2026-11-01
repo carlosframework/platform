@@ -92,6 +92,13 @@ type ExecBackend struct {
 	// DataDir holds each instance's DB and env files (<host>.db, <host>.env,
 	// <host>-sidecar.env) — /data in production.
 	DataDir string
+	// RawInstanceDir, when set, names a host's raw instance directory
+	// (layout.RawInstanceDir, which this package cannot import), the one
+	// that /data/instances/<id> is a bind mount of on the nested layout.
+	// The start rule's set-aside moves a copy out through it, because a
+	// rename through the bind answers EXDEV (setAsideSource). Nil keeps
+	// every move on the instance directory itself.
+	RawInstanceDir func(dataDir, host string) string
 	// Materialize, when non-nil, stages a binary and points the host's live
 	// symlink at it via an external mechanism instead of the backend doing
 	// filesystem work itself — Eleven needed this because its router ran
