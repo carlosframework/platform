@@ -215,6 +215,13 @@ func SeedRefuse(id, reason string) func(*Record) error {
 // specs scope that rule to the import; a --from seed's abort is its door's
 // own failure path, and a run admitted on the reserved record must not
 // leave it stuck reserving.
+//
+// So is an import's abort while a session is open (rec.Interactive, rootfs
+// apps Plan 6 Task 9): an InteractiveOpenError, so errors.Is(err,
+// ErrInteractiveOpen). The rollback writes the instance's database, which
+// the session's command may be writing; session admission already refuses
+// an uncommitted import (InteractiveAdmit), as run admission does. A
+// --from seed's abort ignores the marker, as it ignores a run.
 func SeedAbort(id string) func(*Record) error { return SeedAbortBecause(id, "") }
 
 // SeedAbortBecause is SeedAbort recording why in Reason: the sentence the
@@ -233,6 +240,9 @@ func SeedAbortBecause(id, reason string) func(*Record) error {
 		}
 		if rec.Seed.Import() && rec.ActiveRun.Open() {
 			return &RunOpenError{Run: *rec.ActiveRun}
+		}
+		if rec.Seed.Import() && rec.Interactive != nil {
+			return &InteractiveOpenError{State: *rec.Interactive}
 		}
 		rec.Seed.State = seeds.StateAborted
 		if reason != "" {

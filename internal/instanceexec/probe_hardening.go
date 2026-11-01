@@ -206,7 +206,7 @@ func mdweHeld(e probeEnv) (detail string, ok bool) {
 // ptsPrivate is the pts-private line (Plan 2 deviation 8): the private
 // /dev carries no terminal of the host's. /dev/pts lists nothing and
 // /dev/ptmx cannot be opened, so no pty can be made or reached from in
-// here. The rootfs probe runs it; Plan 6 adds it to the binary probe.
+// here. Both probes run it (rootfs Plan 6 added it to the binary probe).
 func ptsPrivate(e probeEnv) (detail string, ok bool) {
 	d, empty := exactly(e.devPts)
 	perr := e.openPtmx()

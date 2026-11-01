@@ -87,6 +87,18 @@ type Manifest struct {
 	Swap            string `json:"swap,omitempty"`
 	SwapConcurrency int    `json:"swap_concurrency,omitempty"`
 
+	// Interactive is the app's setting that allows interactive sessions
+	// (rootfs apps spec §5.10, C9): `carlos run -it` and `carlos console`
+	// open a terminal on an instance only while it is true. Off by default,
+	// and off is the ABSENT key. App-level, like Swap: written into and read
+	// from the DEFAULT bundle only (SetInteractive, GetInteractive), never a
+	// named environment. Additive to schema 1 and omitted when false, so a
+	// manifest without it marshals byte for byte as before. It is never
+	// rendered into an instance's config file, so changing it restarts
+	// nothing. A binary from before it drops the key when it rewrites the
+	// bundle, which turns the setting off: the safe direction.
+	Interactive bool `json:"interactive,omitempty"`
+
 	// OwnerScope marks a named environment as OWNED by a team credential's
 	// scope (implementation/team-scoped-credentials.md §3). An owned
 	// environment is STANDALONE: LoadMerged renders it from itself alone and

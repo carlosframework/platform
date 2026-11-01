@@ -28,11 +28,10 @@ var errBadStream = errors.New("runs: chunker stream is not out or err")
 // until the Put lands or the context ends. That is deliberate: it keeps
 // seqs in order and stops output piling up in memory.
 type Chunker struct {
-	ctx           context.Context
-	s             release.Store
-	acct, app, id string
-	every         time.Duration
-	max           int64
+	ctx   context.Context
+	put   ChunkPut
+	every time.Duration
+	max   int64
 
 	mu        sync.Mutex
 	stream    string
@@ -48,16 +47,43 @@ type Chunker struct {
 	closeOnce sync.Once
 }
 
+// ChunkPut writes one chunk: seq, its stream and its bytes. nil, or an
+// error wrapping release.ErrCASConflict (an earlier attempt landed), means
+// the chunk is written; an error wrapping ErrChunkLost means it never will
+// be, and the chunker stops at once; any other error is retried.
+type ChunkPut func(ctx context.Context, seq int64, stream string, body []byte) error
+
+// ErrChunkLost is a ChunkPut's answer when no chunk can be written any
+// more (the relay that carries them is gone): the chunker gives up without
+// retrying.
+var ErrChunkLost = errors.New("runs: the chunk's way to the bucket is gone")
+
+// StorePut is the ChunkPut of a box that writes its own chunks: a
+// create-only Put of ChunkKey to s.
+func StorePut(s release.Store, acct, app, id string) ChunkPut {
+	return func(ctx context.Context, seq int64, stream string, body []byte) error {
+		_, err := s.Put(ctx, ChunkKey(acct, app, id, seq, stream), body, "")
+		return err
+	}
+}
+
 // NewChunker starts a chunker for run id with the spec's cadence and cap.
 // An account, app or run id the store helpers would refuse (ErrBadApp,
 // ErrBadID) gives a chunker that writes nothing and whose Close returns that
 // error, so it can never write outside runs/<id>/out/.
 func NewChunker(ctx context.Context, s release.Store, acct, app, id string) *Chunker {
-	return newChunker(ctx, s, acct, app, id, ChunkEvery, MaxOutputBytes)
+	return NewChunkerTo(ctx, acct, app, id, StorePut(s, acct, app, id))
 }
 
-func newChunker(ctx context.Context, s release.Store, acct, app, id string, every time.Duration, max int64) *Chunker {
-	c := &Chunker{ctx: ctx, s: s, acct: acct, app: app, id: id, every: every, max: max,
+// NewChunkerTo is NewChunker writing each chunk through put (the run
+// relay's sink, rootfs apps Plan 6 Task 16). acct, app and id are checked
+// as NewChunker checks them.
+func NewChunkerTo(ctx context.Context, acct, app, id string, put ChunkPut) *Chunker {
+	return newChunker(ctx, acct, app, id, put, ChunkEvery, MaxOutputBytes)
+}
+
+func newChunker(ctx context.Context, acct, app, id string, put ChunkPut, every time.Duration, max int64) *Chunker {
+	c := &Chunker{ctx: ctx, put: put, every: every, max: max,
 		stop: make(chan struct{}), done: make(chan struct{})}
 	if err := checkRun(acct, app, id); err != nil {
 		c.err, c.truncated = err, true
@@ -148,12 +174,15 @@ func (c *Chunker) flushLocked() {
 		return
 	}
 	seq := c.seq + 1
-	key := ChunkKey(c.acct, c.app, c.id, seq, c.stream)
 	backoff := 100 * time.Millisecond
 	for {
-		_, err := c.s.Put(c.ctx, key, c.pending, "")
+		err := c.put(c.ctx, seq, c.stream, c.pending)
 		if err == nil || errors.Is(err, release.ErrCASConflict) {
 			break
+		}
+		if errors.Is(err, ErrChunkLost) {
+			c.err, c.truncated, c.pending = err, true, nil
+			return
 		}
 		select {
 		case <-c.ctx.Done():

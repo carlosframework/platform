@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/alerting"
+	"github.com/carlosframework/platform/internal/interactive"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -328,14 +329,60 @@ func detachUnit(ctx context.Context) *admittedUnit {
 	return u
 }
 
+// endRequestUnit ends the unit serveAdmitted admitted for this request
+// (once-only, nil-safe): a long connection holds no unit past its upgrade,
+// so a session open for hours never holds a cutover's drain. The request's
+// context still carries the unit's judge, so nothing may read or write a
+// record under it afterwards; each later write is a lifetimesStep.
+func endRequestUnit(ctx context.Context) {
+	unitFrom(ctx).done()
+}
+
+// errLifetimesRefused is lifetimesStep's refusal: the gate would not admit
+// the step (it is draining, or the console is starting).
+var errLifetimesRefused = errors.New("console: the lifetimes gate refused this step")
+
+// lifetimesStepHook, when set, sees every admitted step before it runs,
+// with the context it runs under. A TEST SEAM.
+var lifetimesStepHook func(ctx context.Context, u *admittedUnit)
+
+// lifetimesStep runs one record step of a long connection as its own unit:
+// admitted with mutating, run under s.recordCtx(ctx, u) with the unit in
+// the context as a request's is, and ended when f returns. A refused
+// admission returns an error wrapping errLifetimesRefused (with the gate's
+// sentence) and does not call f. On a console the gate does not govern, f
+// runs as today. ctx must carry no unit or judge of its own: the step's
+// unit alone decides how its records are read.
+func (s *Server) lifetimesStep(ctx context.Context, mutating bool, f func(context.Context) error) error {
+	u, ok, why := s.lifetimesAdmit(ctx, mutating)
+	if !ok {
+		return fmt.Errorf("%w: %s", errLifetimesRefused, why)
+	}
+	defer u.done()
+	sctx := context.WithValue(s.recordCtx(ctx, u), admittedUnitKey{}, u)
+	if lifetimesStepHook != nil {
+		lifetimesStepHook(sctx, u)
+	}
+	return f(sctx)
+}
+
 // lifetimesExempt are the paths that never read or write an instance record:
 // health, sign-in, SES ingest, and the cutover door itself, which must answer
-// while admission is closed.
+// while admission is closed. And the interactive sessions' box door (PF-4):
+// it reads and writes no instance record. It checks the hub, the session's
+// token and the registry, against the fleet the session door stored on the
+// hub session at admission, so the box's leg, open as long as the session,
+// holds no unit and never holds a cutover's drain; the session's end is the
+// session door's own write step. The run door too (Task 16): open as long as
+// its run, it holds no unit, and each of its record writes (the pickup, the
+// finish) is a lifetimesStep of its own.
 func lifetimesExempt(path string) bool {
 	switch {
 	case path == "/healthz", path == "/api/ses/events", path == lifetimesCutoverPath:
 		return true
 	case strings.HasPrefix(path, "/auth/"), strings.HasPrefix(path, "/static/"):
+		return true
+	case strings.HasPrefix(path, interactive.AttachPathPrefix), strings.HasPrefix(path, interactive.RunAttachPathPrefix):
 		return true
 	}
 	return false

@@ -348,7 +348,7 @@ func TestReleaseStartSplitsEachStreamApart(t *testing.T) {
 	for _, conn := range conns {
 		conn.Close()
 	}
-	if err := errors.Join(cu.out.Drain(5*time.Second), cu.errs.Drain(5*time.Second)); err != nil {
+	if err := errors.Join(cu.io.out.Drain(5*time.Second), cu.io.errs.Drain(5*time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	got := c.got()
@@ -499,6 +499,7 @@ func (u *releaseUnit) Poll(ctx context.Context) (instancectl.CmdStatus, error) {
 	}
 }
 
+func (u *releaseUnit) Terminal() Terminal { return nil }
 func (u *releaseUnit) StopAndSettle(context.Context) error {
 	u.mu.Lock()
 	u.stops = append(u.stops, time.Now())
@@ -865,7 +866,7 @@ func TestReleaseNotDueStartsNothing(t *testing.T) {
 func TestReleaseRefusedWhileARunHoldsTheUnit(t *testing.T) {
 	r := newReleaseRig(t)
 	r.a.mu.Lock()
-	r.e.cmd = newCmdHold("r1", nil, r.a.now)
+	r.e.cmd = newCmdHold("r1", instancectl.RoleCmd, nil, r.a.now)
 	r.a.mu.Unlock()
 	ex, err := r.runNow(t)
 	if ex || !errors.Is(err, errSwapBusy) || r.b.startCount() != 0 {
@@ -874,11 +875,35 @@ func TestReleaseRefusedWhileARunHoldsTheUnit(t *testing.T) {
 	r.noRecord(t, "beside a run")
 	// A run released but not proven settled holds the unit too.
 	r.a.mu.Lock()
-	left := newCmdHold("r0", nil, r.a.now)
+	left := newCmdHold("r0", instancectl.RoleCmd, nil, r.a.now)
 	r.e.cmd, r.e.cmdLeft = nil, []*cmdHold{left}
 	r.a.mu.Unlock()
 	if _, err := r.runNow(t); !errors.Is(err, errSwapBusy) || r.b.startCount() != 0 {
 		t.Fatalf("beside an unproven run: %v (starts %d)", err, r.b.startCount())
+	}
+}
+
+// Fix round 2: a session whose start is in flight refuses the release at
+// its admission, before anything runs (not executed, no record, no
+// start), so the attempt takes the ordinary retry; once the session's
+// start has returned, the same release runs beside it.
+func TestReleaseRefusedWhileASessionStarts(t *testing.T) {
+	r := newReleaseRig(t)
+	ses := newCmdHold("ses_a", instancectl.RoleTTY, func() {}, r.a.now)
+	ses.starting = true
+	r.a.mu.Lock()
+	r.e.tty = ses
+	r.a.mu.Unlock()
+	r.b.unit.done("1", "0", "success") // a release that ran would pass at once
+	ex, err := r.runNow(t)
+	if ex || !errors.Is(err, errSwapBusy) || r.b.startCount() != 0 {
+		t.Fatalf("runRelease = %v, %v (starts %d); want errSwapBusy, not executed, nothing started", ex, err, r.b.startCount())
+	}
+	r.noRecord(t, "beside a session's start")
+	close(ses.started) // the start returned (no unit: nothing of it runs)
+	ex, err = r.runNow(t)
+	if !ex || err != nil {
+		t.Fatalf("runRelease beside a started session = %v, %v; want executed and passed", ex, err)
 	}
 }
 

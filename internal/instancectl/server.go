@@ -110,15 +110,16 @@ type Server struct {
 	Statfs    func(path string) (avail, total uint64, err error)
 	DiskEvery time.Duration
 
-	// cmdPollEvery, cmdWaitBound and cmdStartBound pace the cmd routes:
-	// how often GET /cmd/{host} re-reads the unit (250 ms), how long it
-	// holds a request (30 s, run spec §5.4), and how long POST /cmd waits
-	// for the queued start to show a new invocation (10 s). Zero is the
-	// default; tests shorten them.
+	// cmdPollEvery, cmdWaitBound and cmdStartBound pace the one-shot
+	// routes (/cmd and /tty): how often GET /cmd/{host} re-reads the unit
+	// (250 ms), how long it holds a request (30 s, run spec §5.4), and how
+	// long POST /cmd waits for the queued start to show a new invocation
+	// (10 s). Zero is the default; tests shorten them.
 	cmdPollEvery, cmdWaitBound, cmdStartBound time.Duration
-	// cmdLocks holds one *sync.Mutex per host, taken by handleCmd from its
-	// ActiveState read to its answer, so two starts for one host cannot both
-	// pass the check.
+	// cmdLocks holds one *sync.Mutex per one-shot role and host
+	// (oneShotKey, PF-7), taken by a start from its ActiveState read to its
+	// answer, so two starts of one role for one host cannot both pass the
+	// check, and a session's start never waits behind a command's.
 	cmdLocks sync.Map
 	// sliceLocks holds one *sync.Mutex per host slice, keyed by
 	// SliceName: /size and /parent, the two verbs that write a running
@@ -416,8 +417,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /reset", s.claimAwareLegacy(s.handleReset))
 	mux.HandleFunc("POST /sweep", s.claimAwareLegacy(s.handleSweep))
 	mux.HandleFunc("POST /parent", s.claimAwareLegacy(s.handleParent))
-	mux.HandleFunc("POST /cmd", s.claimAwareLegacy(s.handleCmd))
-	mux.HandleFunc("GET /cmd/{host}", s.claimAwareLegacy(s.handleCmdStatus))
+	mux.HandleFunc("POST /cmd", s.claimAwareLegacy(s.handleOneShot(RoleCmd)))
+	mux.HandleFunc("GET /cmd/{host}", s.claimAwareLegacy(s.handleOneShotStatus(RoleCmd)))
+	// An interactive session (rootfs apps design §5.10): /cmd's behaviour
+	// exactly, on the tty role's unit, exe sources and lock.
+	mux.HandleFunc("POST /tty", s.claimAwareLegacy(s.handleOneShot(RoleTTY)))
+	mux.HandleFunc("GET /tty/{host}", s.claimAwareLegacy(s.handleOneShotStatus(RoleTTY)))
 	// A live size is a legacy verb: with host claims on there is no live
 	// change, and a new size waits for the next start (#329, spec §5.4).
 	mux.HandleFunc("POST /size", s.claimAwareLegacy(s.handleSize))
@@ -489,12 +494,12 @@ type verbShape struct {
 	// seed is the /seed verb, which names no role: its unit is the seed
 	// unit, which may bind a staged build (settings spec §4.2).
 	seed bool
-	// cmd is /cmd, whose staged build is the serving generation's, as the
+	// cmd is /cmd or /tty, whose staged build is the serving generation's, as the
 	// legacy sidecar's is (run spec §5.4 under zero-downtime spec §7.5).
 	cmd bool
-	// rootfs is a launch verb (/start, /cmd): runtime=rootfs and the image
+	// rootfs is a launch verb (/start, /cmd, /tty): runtime=rootfs and the image
 	// fields come together or not at all. rootfsStop is a termination verb
-	// or the status poll (/stop, /reset, GET /cmd/{host}): runtime=rootfs
+	// or the status poll (/stop, /reset, GET /cmd/{host}, GET /tty/{host}): runtime=rootfs
 	// alone, and any image field is a 400 (Astra R1 finding 6). worker
 	// admits worker=<name> beside role=worker.
 	rootfs     bool
@@ -544,7 +549,7 @@ func parseRequest(r *http.Request, v verbShape) (request, error) {
 }
 
 // parseQuery is parseRequest over the query alone, for a verb whose host
-// is in its path (GET /cmd/{host}).
+// is in its path (GET /cmd/{host}, GET /tty/{host}).
 func parseQuery(host string, q url.Values, v verbShape) (request, error) {
 	req := request{host: host}
 	// role=worker is a rootfs role only (preflight 1.1): without
@@ -637,7 +642,11 @@ func parseQuery(host string, q url.Values, v verbShape) (request, error) {
 		req.gen = n
 	}
 	if q.Has("kill") {
-		if !v.kill || req.gen == 0 || q.Get("kill") != "1" {
+		// A generation's stop, or (rootfs apps Plan 6 Task 7a, Call A1) a
+		// rootfs one-shot unit's: the agent's kill of a run or a session at
+		// its lease's loss. No other stop takes it.
+		oneShot := req.rootfs() && v.rootfsStop && OneShot(req.role)
+		if !v.kill || (req.gen == 0 && !oneShot) || q.Get("kill") != "1" {
 			return request{}, errors.New("kill=1 belongs to a generation stop only")
 		}
 		req.kill = true
@@ -923,7 +932,7 @@ func (s *Server) stopUnit(ctx context.Context, unit string) {
 }
 
 func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
-	req, err := parseRequest(r, verbShape{roles: []Role{RoleRun, RoleSeed, RoleSidecar, RoleCmd, RoleWorker}, gen: true, kill: true, rootfsStop: true, worker: true})
+	req, err := parseRequest(r, verbShape{roles: []Role{RoleRun, RoleSeed, RoleSidecar, RoleCmd, RoleWorker, RoleTTY}, gen: true, kill: true, rootfsStop: true, worker: true})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -966,14 +975,14 @@ func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if req.role == RoleCmd {
-		_ = s.cleanCmdExe(r.Context(), req.host, false)
+	if OneShot(req.role) {
+		_ = s.cleanCmdExe(r.Context(), req.role, req.host, false)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleReset(w http.ResponseWriter, r *http.Request) {
-	req, err := parseRequest(r, verbShape{roles: []Role{RoleRun, RoleSeed, RoleSidecar, RoleCmd, RoleWorker}, gen: true, rootfsStop: true, worker: true})
+	req, err := parseRequest(r, verbShape{roles: []Role{RoleRun, RoleSeed, RoleSidecar, RoleCmd, RoleWorker, RoleTTY}, gen: true, rootfsStop: true, worker: true})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -1004,8 +1013,8 @@ func (s *Server) handleSweep(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	targets := map[string]bool{}
 	out, err := s.Systemctl(ctx, "list-units", "--all", "--plain", "--no-legend", "--no-pager",
-		UnitPrefixRun+"*.service", UnitPrefixSeed+"*.service", UnitPrefixSidecar+"*.service", UnitPrefixCmd+"*.service", UnitPrefixGen+"*.service",
-		UnitPrefixRootfs+"*.service", UnitPrefixRootfsGen+"*.service", UnitPrefixRootfsWorker+"*.service", UnitPrefixRootfsCmd+"*.service")
+		UnitPrefixRun+"*.service", UnitPrefixSeed+"*.service", UnitPrefixSidecar+"*.service", UnitPrefixCmd+"*.service", UnitPrefixTTY+"*.service", UnitPrefixGen+"*.service",
+		UnitPrefixRootfs+"*.service", UnitPrefixRootfsGen+"*.service", UnitPrefixRootfsWorker+"*.service", UnitPrefixRootfsCmd+"*.service", UnitPrefixRootfsTTY+"*.service")
 	if err != nil {
 		http.Error(w, "list-units: "+err.Error(), http.StatusBadGateway)
 		return
@@ -1087,9 +1096,9 @@ func (s *Server) handleSweep(w http.ResponseWriter, r *http.Request) {
 		}
 		stopped = append(stopped, unit)
 		s.removeGenFiles(unit)
-		if role, esc, _ := ParseUnitName(unit); role == RoleCmd {
+		if role, esc, _ := ParseUnitName(unit); OneShot(role) {
 			if iid, ok := Unescape(esc); ok {
-				s.removeCmdExe(iid)
+				s.removeCmdExe(role, iid)
 			}
 		}
 	}

@@ -420,7 +420,7 @@ func (a *Service) runRelease(ctx context.Context, e *actEntry, rt registry.Route
 	rctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	op := &releaseOp{host: host, build: id, cancel: cancel, owner: e, state: releaseRunning, done: make(chan struct{})}
-	op.hold = newCmdHold("release", func() { cancel(context.Canceled) }, a.now)
+	op.hold = newCmdHold("release", instancectl.RoleCmd, func() { cancel(context.Canceled) }, a.now)
 	op.hold.starting = true
 	op.hold.onProven = func() { a.releaseProven(op) }
 	startedClosed := false
@@ -572,7 +572,9 @@ func (a *Service) runRelease(ctx context.Context, e *actEntry, rt registry.Route
 // own exclusions, mirrored from Swap's (swap.go) [pf R1.10], so a release
 // never runs for a swap the admission then refuses. The caller holds a.mu.
 func (a *Service) releaseAdmitLocked(e *actEntry) error {
-	if cmdBusyLocked(e) {
+	// The cmd unit only: a session runs in its own tty unit and never
+	// holds a release (rootfs apps Plan 6 Task 9, PF-17).
+	if holdBusyLocked(e, instancectl.RoleCmd) {
 		return errSwapBusy
 	}
 	if e.state != actAwake {
@@ -587,6 +589,16 @@ func (a *Service) releaseAdmitLocked(e *actEntry) error {
 	if len(e.ops.members) > 0 || e.ops.raised || e.ops.resizing {
 		return errSwapBusy
 	}
+	// The start window of either role's command (cmdStartInFlightLocked),
+	// as swap admission counts it: a run's or a session's unit may be
+	// starting against the incumbent right now, and the swap this release
+	// precedes would then be refused. That window is short and bounded
+	// (cmdStartBound), and a refusal here is not executed, so the attempt
+	// takes the ordinary retry; a release that ran and was then followed
+	// by a refused swap would count as executed and could strand a halted
+	// cohort's rollout (Task 9 fix round 2 ruling). The busy check above
+	// counts established holds, cmd only: once started, a session never
+	// holds a release (PF-17).
 	if cmdStartInFlightLocked(e) {
 		return errSwapBusy
 	}

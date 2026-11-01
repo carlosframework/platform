@@ -39,16 +39,24 @@ const (
 	// has a rootfs template only, never a binary unit (UnitName answers ""
 	// for it).
 	RoleWorker Role = "worker"
+	// RoleTTY is one interactive session (rootfs apps design §5.10): a
+	// command whose stdio is a pty the agent holds. It has a binary
+	// template and a rootfs one, as cmd does.
+	RoleTTY Role = "tty"
 )
 
-// ParseRole accepts exactly the five literals.
+// ParseRole accepts exactly the six literals.
 func ParseRole(s string) (Role, bool) {
 	switch Role(s) {
-	case RoleRun, RoleSeed, RoleSidecar, RoleCmd, RoleWorker:
+	case RoleRun, RoleSeed, RoleSidecar, RoleCmd, RoleWorker, RoleTTY:
 		return Role(s), true
 	}
 	return "", false
 }
+
+// OneShot reports whether a role's unit runs one command to its end and
+// stays loaded until the agent has read the result: cmd and tty.
+func OneShot(r Role) bool { return r == RoleCmd || r == RoleTTY }
 
 // Escape is systemd-escape(1)'s rule for a unit instance name: "/" becomes
 // "-", a leading "." becomes "\x2e", and every byte outside [a-zA-Z0-9:_.]
@@ -75,13 +83,14 @@ func Escape(s string) string {
 	return b.String()
 }
 
-// The four template prefixes. A unit under any of them is the platform's
-// to start, stop and sweep; nothing else is (design §5.3).
+// The five binary template prefixes. A unit under any of them is the
+// platform's to start, stop and sweep; nothing else is (design §5.3).
 const (
 	UnitPrefixRun     = "carlos-instance@"
 	UnitPrefixSeed    = "carlos-instance-seed@"
 	UnitPrefixSidecar = "carlos-instance-sidecar@"
 	UnitPrefixCmd     = "carlos-instance-cmd@"
+	UnitPrefixTTY     = "carlos-instance-tty@"
 )
 
 // The rootfs templates and the rootfs probe unit. A rootfs instance has
@@ -92,6 +101,7 @@ const (
 	UnitPrefixRootfsGen    = "carlos-instance-rootfs-gen@"
 	UnitPrefixRootfsWorker = "carlos-instance-rootfs-worker@"
 	UnitPrefixRootfsCmd    = "carlos-instance-rootfs-cmd@"
+	UnitPrefixRootfsTTY    = "carlos-instance-rootfs-tty@"
 	RootfsProbeUnit        = "carlos-instance-rootfs-probe.service"
 )
 
@@ -104,6 +114,18 @@ const (
 	CmdExeLive = "cmd-live"
 )
 
+// TTYExeApp and TTYExeLive are the tty template's own executable mount
+// sources, as CmdExeApp and CmdExeLive are the cmd template's: a session
+// and a command starting on different builds never repoint each other's.
+const (
+	TTYExeApp  = "tty-app"
+	TTYExeLive = "tty-live"
+)
+
+// TTYHello is the one payload sent with the pty fd over the session's
+// socket.
+const TTYHello = "carlos-tty/1"
+
 // prefixFor is the binary template of a role. It stays binary-only: a
 // worker has no binary template, so it answers "" rather than falling to
 // the run prefix (preflight 1.1), which would name the host's run unit.
@@ -115,6 +137,8 @@ func prefixFor(role Role) string {
 		return UnitPrefixSidecar
 	case RoleCmd:
 		return UnitPrefixCmd
+	case RoleTTY:
+		return UnitPrefixTTY
 	case RoleWorker:
 		return ""
 	}
@@ -122,7 +146,7 @@ func prefixFor(role Role) string {
 }
 
 // UnitName is the template instance for a role and a host:
-// carlos-instance[-seed|-sidecar|-cmd]@<Escape(InstanceID(host))>.service.
+// carlos-instance[-seed|-sidecar|-cmd|-tty]@<Escape(InstanceID(host))>.service.
 // It is "" for RoleWorker, which has no binary unit; a caller handed ""
 // refuses.
 func UnitName(role Role, host string) string {
@@ -241,10 +265,10 @@ func GenLogSocket(host string, n uint64) string {
 	return filepath.Join(provision.SocketDir, "logs", GenKey(host, n)+".run.sock")
 }
 
-// RootfsUnitName is the rootfs template instance for RoleRun or RoleCmd:
-// carlos-instance-rootfs[-cmd]@<Escape(InstanceID(host))>.service. It is ""
-// for any other role: seed and sidecar have no rootfs template, and a
-// worker's unit is WorkerUnitName.
+// RootfsUnitName is the rootfs template instance for RoleRun, RoleCmd or
+// RoleTTY: carlos-instance-rootfs[-cmd|-tty]@<Escape(InstanceID(host))>.service.
+// It is "" for any other role: seed and sidecar have no rootfs template,
+// and a worker's unit is WorkerUnitName.
 func RootfsUnitName(role Role, host string) string {
 	var prefix string
 	switch role {
@@ -252,6 +276,8 @@ func RootfsUnitName(role Role, host string) string {
 		prefix = UnitPrefixRootfs
 	case RoleCmd:
 		prefix = UnitPrefixRootfsCmd
+	case RoleTTY:
+		prefix = UnitPrefixRootfsTTY
 	default:
 		return ""
 	}
@@ -374,7 +400,7 @@ func IsRootfsUnit(unit string) bool {
 	if !found {
 		return false
 	}
-	for _, prefix := range []string{UnitPrefixRootfs, UnitPrefixRootfsGen, UnitPrefixRootfsWorker, UnitPrefixRootfsCmd} {
+	for _, prefix := range []string{UnitPrefixRootfs, UnitPrefixRootfsGen, UnitPrefixRootfsWorker, UnitPrefixRootfsCmd, UnitPrefixRootfsTTY} {
 		if inst, found := strings.CutPrefix(body, prefix); found && inst != "" {
 			return true
 		}
@@ -434,8 +460,8 @@ func ParseUnitName(unit string) (Role, string, bool) {
 		prefix string
 		role   Role
 	}{
-		{UnitPrefixSeed, RoleSeed}, {UnitPrefixSidecar, RoleSidecar}, {UnitPrefixCmd, RoleCmd},
-		{UnitPrefixRootfsCmd, RoleCmd}, {UnitPrefixRootfs, RoleRun},
+		{UnitPrefixSeed, RoleSeed}, {UnitPrefixSidecar, RoleSidecar}, {UnitPrefixCmd, RoleCmd}, {UnitPrefixTTY, RoleTTY},
+		{UnitPrefixRootfsCmd, RoleCmd}, {UnitPrefixRootfsTTY, RoleTTY}, {UnitPrefixRootfs, RoleRun},
 		{UnitPrefixRun, RoleRun},
 	} {
 		if strings.HasPrefix(body, p.prefix) {
@@ -536,6 +562,14 @@ const (
 	BoxAddrsPath      = "/opt/carlos/box-addrs"
 	ProbeBoxAddrsName = "box-addrs"
 )
+
+// ProbePtsPrivateEnv is the binary probe unit's advertisement that its
+// namespace hides /dev/pts: Environment=CARLOS_PROBE_PTS_PRIVATE=1 in
+// carlos-instance-probe.service, outside the shared block. A roll replaces
+// the binary before it installs the units, so a new probe can run under an
+// old probe unit; it enforces pts-private only when its unit says "1"
+// (rootfs Plan 6, Task 5 fix round 1). The rootfs probe always enforces.
+const ProbePtsPrivateEnv = "CARLOS_PROBE_PTS_PRIVATE"
 
 // RootfsProbeMarker is the file at the root of the probe image
 // (BuildProbeImage): the rootfs probe's root-image line finds it there

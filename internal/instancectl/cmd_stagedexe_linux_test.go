@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/carlosframework/platform/internal/cgroup"
+	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -210,5 +211,84 @@ func TestConcurrentCmdAndSidecarStartsBindTheirOwnBuilds(t *testing.T) {
 	}
 	if got, err := os.Readlink(filepath.Join(rec.dir, "app")); err != nil || got != sidecarBuild.Path {
 		t.Errorf("the command's stop touched the host's app: %q (%v)", got, err)
+	}
+}
+
+// A session binds sources of its own, tty-app and tty-live, as a command
+// binds cmd-app and cmd-live: a command and a session on different builds
+// never repoint each other's, and a session's stop takes only its own.
+func TestTTYExeUsesItsOwnSources(t *testing.T) {
+	const host = "shop.example.com"
+	// An ordinary tenant account, never the ops account (common.md).
+	acct := domains.Sqid(7)
+	opt, exeRoot := t.TempDir(), t.TempDir()
+	stage := func(v string) StagedExe {
+		path := release.VersionPath(opt, acct, v, "shop")
+		return StagedExe{Path: path, Version: v, Digest: writeStaged(t, path, "build "+v)}
+	}
+	cmdBuild, ttyBuild := stage("v2"), stage("v3")
+	ctl := &fakeCtl{}
+	newUnitModel(ctl)
+	_, sock := serveOnSocket(t, ctl, fastCmd, func(s *Server) {
+		s.ExeRoot, s.OptDir = exeRoot, opt
+		s.HostApp = func(string) (string, string, error) { return acct, "shop", nil }
+	})
+	c := NewClient(sock)
+	ctx := context.Background()
+	dir := filepath.Join(exeRoot, provision.InstanceID(host))
+	if _, err := c.CmdExe(ctx, host, cgroup.TierDefault.MemoryMax, cmdBuild); err != nil {
+		t.Fatalf("CmdExe: %v", err)
+	}
+	// A refused build lays nothing out and starts nothing.
+	ctl.reset()
+	bad := StagedExe{Path: ttyBuild.Path, Version: "v3", Digest: strings.Repeat("0", 64)}
+	if _, err := c.TTYExe(ctx, host, cgroup.TierDefault.MemoryMax, bad); !errors.Is(err, ErrStagedExe) {
+		t.Errorf("TTYExe with a bad digest: %v, want ErrStagedExe", err)
+	}
+	if ctlCalled(ctl, "start") {
+		t.Errorf("a refused session reached systemd:\n%s", ctl.joined())
+	}
+	if _, err := os.Lstat(filepath.Join(dir, TTYExeApp)); !os.IsNotExist(err) {
+		t.Errorf("a refused session laid out tty-app (%v)", err)
+	}
+	if _, err := c.TTYExe(ctx, host, cgroup.TierDefault.MemoryMax, ttyBuild); err != nil {
+		t.Fatalf("TTYExe: %v", err)
+	}
+	if !ctlCalled(ctl, "start --no-block "+UnitName(RoleTTY, host)) {
+		t.Fatalf("TTYExe did not start the tty unit:\n%s", ctl.joined())
+	}
+	if got, err := os.Readlink(filepath.Join(dir, TTYExeApp)); err != nil || got != ttyBuild.Path {
+		t.Fatalf("tty-app = %q (%v), want the session's build %q", got, err, ttyBuild.Path)
+	}
+	if got, err := os.Readlink(filepath.Join(dir, TTYExeLive, host)); err != nil || got != "../app" {
+		t.Fatalf("tty-live/%s = %q (%v)", host, got, err)
+	}
+	if got, err := os.Readlink(filepath.Join(dir, CmdExeApp)); err != nil || got != cmdBuild.Path {
+		t.Fatalf("the session's start moved cmd-app to %q (%v)", got, err)
+	}
+	// The session's stop takes its own two sources and leaves the command's.
+	if err := c.Stop(ctx, host, RoleTTY); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{TTYExeApp, TTYExeLive} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Errorf("%s survived the session's stop (%v)", name, err)
+		}
+	}
+	if got, err := os.Readlink(filepath.Join(dir, CmdExeApp)); err != nil || got != cmdBuild.Path {
+		t.Errorf("the session's stop touched cmd-app: %q (%v)", got, err)
+	}
+	// And the command's stop leaves a session's sources alone.
+	if _, err := c.TTYExe(ctx, host, cgroup.TierDefault.MemoryMax, ttyBuild); err != nil {
+		t.Fatalf("TTYExe again: %v", err)
+	}
+	if err := c.Stop(ctx, host, RoleCmd); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, CmdExeApp)); !os.IsNotExist(err) {
+		t.Errorf("cmd-app survived the command's stop (%v)", err)
+	}
+	if got, err := os.Readlink(filepath.Join(dir, TTYExeApp)); err != nil || got != ttyBuild.Path {
+		t.Errorf("the command's stop touched tty-app: %q (%v)", got, err)
 	}
 }

@@ -701,6 +701,10 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 				// stopped a previous agent's leftover units, the cmd units
 				// among them.
 				armRunsPass(svc, reg, dd, rolloutSink, boxJudge)
+				// Interactive sessions' worker (rootfs apps Plan 6 Task 12),
+				// beside the runs worker and for the same reasons: its
+				// passes ride the same loops, after the startup latch.
+				armInteractivePass(svc, reg, rolloutSink, boxJudge)
 				// The db-reads loop (db region forward spec §7.1): armed
 				// only on a box that can serve; it takes nothing until a
 				// console asks.
@@ -1111,6 +1115,11 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 	if svc != nil {
 		ctx := shutdownCtx
 		svc.Shutdown(ctx)
+		// Then the interactive sessions' worker (rootfs apps Plan 6 Task
+		// 12): every session, whatever its stage, ends and is joined under
+		// the same budget. Shutdown has settled their units, so each sends
+		// its End and logs its line before this process exits.
+		shutdownInteractive(ctx)
 		// Then the scheduler, under the same budget (spec §8.6, Task 11): an
 		// attempt whose swap Shutdown just cancelled finishes its done(), its
 		// outcome and the end of its intent on disk, and so does a wake event
@@ -1881,6 +1890,9 @@ func reconcileSerializedAuth(ctx context.Context, s release.Store, reg *registry
 	// Runs ride this pass's record reads (run spec §5.2): the worker notes
 	// every in-scope record with a run, and acts after the pass.
 	cfg = withRunsHook(cfg)
+	// Sessions ride them too (rootfs apps Plan 6 Task 12): the worker notes
+	// every in-scope record with a session marker.
+	cfg = withInteractiveHook(cfg)
 	var rep provision.ReconcileReport
 	instances := cfg
 	instances.Report = &rep
@@ -3924,6 +3936,7 @@ func instancesLoop(reg *registry.Registry, writes hostwrite.Config, bs *buildSta
 		plansPass(ctx, store, reg, os.Getenv)
 		runMovesPass(ctx, store)
 		runRunsPass(ctx)
+		runInteractivePass(ctx)
 		if err := aliasPassReporting(ctx, store, reg, &aliasClaimCache, boxAssetAuthority, cfg.Region); err != nil {
 			log.Printf("agent: instances alias pass: %v", err)
 		}

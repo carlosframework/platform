@@ -492,12 +492,26 @@ type actEntry struct {
 	// wake goroutine starts; never written again. A request's wake of a
 	// resident row leaves it false.
 	resident bool
-	// ownerDone ends a resident's lease watch (watchResidentLeaseLocked,
-	// Astra Task 8 R1 1): made at the awake transition, closed by
-	// finishStop as the entry is forgotten. Under a.mu.
+	// ownerDone ends a rootfs entry's lease watch (watchResidentLeaseLocked,
+	// Astra Task 8 R1 1; every rootfs row since Plan 6 Task 7a): made at the
+	// awake transition, closed by finishStop as the entry is forgotten.
+	// Under a.mu.
 	ownerDone chan struct{}
+	// leaseStops counts, per one-shot role (instancectl.RoleCmd,
+	// instancectl.RoleTTY), the lease-loss and lease-short one-shot stops
+	// captured for this entry (stopOneShotsAtLeaseLocked) that have not
+	// returned. While any is outstanding the entry is not released
+	// (finishStop keeps its stop pending, the lease held), and while one of
+	// a role is, the entry takes no new command of that role: no run or
+	// release command for the cmd unit, no session for the tty unit
+	// (holdBusyLocked). A kill names its unit by host and role only, so it
+	// is bound to the command it was issued for by keeping that unit
+	// unused until it has returned (Plan 6 Task 7a, fix round 1; Task 9).
+	// Written through addLeaseStop. Under a.mu.
+	leaseStops map[instancectl.Role]int
 	// ownerKilled: the tick's second-line lease check (rootfsTick) has
-	// already killed this unwatched resident's generations. Under a.mu.
+	// already killed this unwatched rootfs entry's one-shot units and, a
+	// resident, its generations. Under a.mu.
 	ownerKilled bool
 	// probe is set for an entry ProbeWake made (moves Plan 3 Task 5): the
 	// claim path runs with the probe's policy, and the entry is held for
@@ -548,9 +562,15 @@ type actEntry struct {
 	// replication closes, and a unit not proven settled keeps the stop
 	// pending with replication and the lease held (merge ruling M1).
 	cmd *cmdHold
-	// cmdLeft holds runs released before their unit was proven settled
-	// (cmdRun.Release): their Stop failed or never came. finishStop settles
-	// them as it does cmd, before replication closes. Written under a.mu.
+	// tty is the session attached to this instance (rootfs apps Plan 6
+	// Task 9), held exactly as cmd is, beside it: a run and a session
+	// coexist, each in its own unit. Written under a.mu.
+	tty *cmdHold
+	// cmdLeft holds runs and sessions released before their unit was
+	// proven settled (cmdRun.Release): their Stop failed or never came.
+	// finishStop settles them as it does cmd and tty, before replication
+	// closes. Each counts against its own role only (holdBusyLocked).
+	// Written under a.mu.
 	cmdLeft []*cmdHold
 
 	sidecarUncertain bool
@@ -1253,6 +1273,13 @@ type Service struct {
 	// as the lease runs. A seam for the unit tests, set before any start.
 	leaseNow func() time.Time
 
+	// drainBudget is residentDrainBudget as New read it: a rootfs entry's
+	// lease watch reads this field, never the package var, which only a
+	// test changes, before it builds its Service (fix round 1: a watch
+	// goroutine of an earlier Service then never races a later test's
+	// change). Set at construction and never written again.
+	drainBudget time.Duration
+
 	// Routes, when non-nil, is read by doWake before Acquire (design §6.8)
 	// to refresh the route against the registry's committed row rather than
 	// spawning against the copy the edge cached at request time. Nil (every
@@ -1589,6 +1616,7 @@ func New(cfg Config, backend Backend, due DueStore) *Service {
 	if u, ok := backend.(entryFilesUser); ok {
 		u.useEntryFiles(a.entryFilesFor)
 	}
+	a.drainBudget = residentDrainBudget
 	return a
 }
 
@@ -3109,8 +3137,10 @@ func (a *Service) beginStopLocked(e *actEntry, why string) {
 	}
 	e.state = actStopping
 	e.stopWhy = why
-	if e.cmd != nil {
-		e.cmd.cancelPrepare() // a stop interrupts a run's download
+	for _, h := range []*cmdHold{e.cmd, e.tty} {
+		if h != nil && h.cancelPrepare != nil {
+			h.cancelPrepare() // a stop interrupts a run's or a session's download
+		}
 	}
 	// A release command this entry owns is cancelled, so runRelease stops
 	// and settles its unit at once (Group R, INV-R1). The stop keeps the
@@ -3128,20 +3158,23 @@ func (a *Service) beginStopLocked(e *actEntry, why string) {
 // respawn run under the lease the wake took). Every install path comes
 // through here: a wake (wake), a hold's pinned wake and a resident's
 // restart (both wakes), a swap's successor (swapOverlap) and a worker's
-// respawn and a recovery probe's install. For a resident row the lease
+// respawn and a recovery probe's install. For a rootfs row the lease
 // watch is installed here too, before the function returns, so no fence,
 // shutdown or queued-restart transition the caller runs after it can leave
-// a resident process unwatched (Plan 3 Task 8, C7: one invariant in one
-// place). The watch is held until finishStop, after the stop's termination
-// proof, closes it. TestResidentProcessInstallsGoThroughOnePlace refuses
-// any other write of these fields. The caller holds a.mu.
+// a rootfs process unwatched (Plan 3 Task 8, C7: one invariant in one
+// place). Every rootfs row, resident or hibernating, is watched (Plan 6
+// Task 7a, Call A1), so a run or session on either is reached at the
+// lease's loss; the watch's resident actions stay a resident's. The watch
+// is held until finishStop, after the stop's termination proof, closes it.
+// TestResidentProcessInstallsGoThroughOnePlace refuses any other write of
+// these fields. The caller holds a.mu.
 func (a *Service) installProcLocked(e *actEntry, rep Rep, proc Proc, g Gen) {
 	if rep != nil {
 		e.rep = rep
 	}
 	e.proc = proc
 	e.gen = g
-	if e.route.Resident() {
+	if e.route.Rootfs() {
 		a.watchResidentLeaseLocked(e)
 	}
 }
@@ -3168,6 +3201,17 @@ func (a *Service) Owns(host string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.entries[host] != nil
+}
+
+// HoldsAwake reports whether host's entry is this box's, awake, and holds
+// its lease, with no fence and no shutdown: the gate's ownership check
+// (ownedLocked(e, false) == nil). The box's session worker asks it for a
+// region-HA route (rootfs apps Plan 6 Task 12, PF-15), where every region
+// peer owns the row and only the holder may take the session. Read only.
+func (a *Service) HoldsAwake(host string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.ownedLocked(a.entries[host], false) == nil
 }
 
 // IdleWindow is cfg.Idle, for the box-side reporters that must tell a member
@@ -4870,15 +4914,24 @@ func (a *Service) finishStop(e *actEntry, outcome *stopObservation) {
 		return
 	}
 	// And a rootfs worker (Group W, W1.20): one that may run, or a stray,
-	// keeps replication and the lease, here as well as in releasable.
+	// keeps replication and the lease, here as well as in releasable. So
+	// does a lease stop of a one-shot unit that has not returned (Plan 6
+	// Task 7a fix round 1): its kill names the unit by host and role, so
+	// the entry is not released, and no later entry can start a command of
+	// that unit, until it has.
 	a.mu.Lock()
 	workersLive := rootfsWorkersLiveLocked(e)
-	if workersLive {
+	leaseStops := pendingLeaseStopsLocked(e)
+	if workersLive || leaseStops > 0 {
 		a.keepPendingLocked(e, outcome)
 	}
 	a.mu.Unlock()
 	if workersLive {
 		log.Printf("activator: stop %s: a worker is not proven stopped; keeping replication and the lease until it is", e.host)
+		return
+	}
+	if leaseStops > 0 {
+		log.Printf("activator: stop %s: %d lease stop(s) of its commands have not returned; keeping replication and the lease until they have", e.host, leaseStops)
 		return
 	}
 	// Close = final sync + lease release. After a lost lease the release part
@@ -5166,7 +5219,7 @@ func (a *Service) sweepOnce() {
 			// A worker a lapse turned off (plans 4d) is not restarted: it
 			// stands down, as a finished one does. Never mid-command, never a
 			// move's active probe.
-			if e.worker && e.cmd == nil && !activeProbe(e) && a.disabled(e.route) {
+			if e.worker && !holdsAttachedLocked(e) && !activeProbe(e) && a.disabled(e.route) {
 				log.Printf("activator: sidecar %s exited and was turned off by its plan — not restarting", e.host)
 				a.beginStopLocked(e, StopExited)
 				continue
@@ -5210,7 +5263,7 @@ func (a *Service) sweepOnce() {
 		// Nor while a release command of the host is open (Group R): the
 		// stop waits for the first sweep after its record goes.
 		releasing := a.releaseOps[e.host] != nil
-		if !activeProbe(e) && e.cmd == nil && !releasing && a.disabled(e.route) {
+		if !activeProbe(e) && !holdsAttachedLocked(e) && !releasing && a.disabled(e.route) {
 			log.Printf("activator: %s was turned off by its plan — stopping", e.host)
 			a.beginStopLocked(e, StopIdle)
 			continue
@@ -5240,7 +5293,7 @@ func (a *Service) sweepOnce() {
 		// An instance whose release command is open is never idle (Group R,
 		// C8): a hibernating incumbent keeps serving through an overlap
 		// migration.
-		if hibernates && e.inflight == 0 && e.cmd == nil && !releasing && now.Sub(e.lastActive) >= idleWindow {
+		if hibernates && e.inflight == 0 && !holdsAttachedLocked(e) && !releasing && now.Sub(e.lastActive) >= idleWindow {
 			// Don't sleep into an imminent tick. A wake/sleep pair is a full
 			// checkpoint-and-restore round trip; spending one to be absent
 			// for less time than we would have idled anyway is a straight
@@ -5290,7 +5343,7 @@ func (a *Service) sweepOnce() {
 		// in flight, and wakes on its next request. Never a worker, and
 		// never mid-command or mid-release: it fires on the first sweep
 		// after the release's record goes.
-		if f := a.maxRunFor.Load(); f != nil && !e.worker && hibernates && e.cmd == nil && !releasing {
+		if f := a.maxRunFor.Load(); f != nil && !e.worker && hibernates && !holdsAttachedLocked(e) && !releasing {
 			if d := (*f)(e.route); d > 0 && now.Sub(e.spawnedAt) >= d {
 				log.Printf("activator: %s awake %s, past its plan's ceiling of %s — stopping", e.host, now.Sub(e.spawnedAt).Truncate(time.Second), d)
 				a.beginStopLocked(e, StopIdle)

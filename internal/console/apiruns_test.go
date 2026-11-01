@@ -204,7 +204,6 @@ func TestAPIRunCreateRefusesInOrder(t *testing.T) {
 		"static.example.com": {provision.Record{Kind: "static"}, "static.example.com is a static route. carlos run works on instances"},
 		"addr.example.com":   {provision.Record{Addr: "127.0.0.1:9"}, "addr.example.com is served from its own address, so the platform does not run its process"},
 		"pool.example.com":   {provision.Record{Pool: "shared"}, "pool.example.com is a pooled instance. carlos run works on instances with a process of their own"},
-		"fleet.example.com":  {provision.Record{Region: "fleet/pi"}, "fleet.example.com runs on your fleet pi. carlos run works on platform boxes only"},
 	} {
 		c.rec.Host = host
 		putShopRecord(t, fx.consoleFixture, c.rec)

@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/carlosframework/platform/internal/instancectl"
 )
 
 func readUnit(t *testing.T, name string) string {
@@ -239,7 +241,7 @@ func TestInstanceTemplatesShareOneNamespace(t *testing.T) {
 		return u[start:end]
 	}
 	ref := block("carlos-instance@.service")
-	for _, name := range []string{"carlos-instance-gen@.service", "carlos-instance-seed@.service", "carlos-instance-sidecar@.service", "carlos-instance-cmd@.service", "carlos-instance-probe.service"} {
+	for _, name := range []string{"carlos-instance-gen@.service", "carlos-instance-seed@.service", "carlos-instance-sidecar@.service", "carlos-instance-cmd@.service", "carlos-instance-tty@.service", "carlos-instance-probe.service"} {
 		if block(name) != ref {
 			t.Errorf("%s namespace block differs from carlos-instance@.service", name)
 		}
@@ -251,6 +253,9 @@ func TestInstanceTemplatesShareOneNamespace(t *testing.T) {
 		"ProtectControlGroups=yes", "ProtectProc=invisible", "ProcSubset=pid", "PrivatePIDs=yes",
 		"RestrictNamespaces=yes", "NoNewPrivileges=yes", "CapabilityBoundingSet=",
 		"IPAddressDeny=localhost ", " 169.254.169.254/32 ", " fd00:ec2::254/128 ", "PrivateIPC=yes", "MemoryDenyWriteExecute=yes",
+		// PrivateDevices= binds the host's /dev/pts into the private /dev
+		// (rootfs Plan 6): hidden, so no tenant reaches a host terminal.
+		"TemporaryFileSystem=/dev/pts:ro",
 	} {
 		if !strings.Contains(ref, want) {
 			t.Errorf("namespace block lacks %q", want)
@@ -285,6 +290,11 @@ func TestInstanceTemplatesShareOneNamespace(t *testing.T) {
 		"carlos-instance-cmd@.service": {"Type=oneshot", "RemainAfterExit=yes", "TimeoutStartSec=6h5m", "ExecStart=/opt/carlos/carlos instance-exec cmd %I",
 			"ExecStopPost=/opt/carlos/carlos instance-exit cmd %I", "StandardOutput=file:/run/carlos/logs/%I.cmd.sock",
 			"StandardError=file:/run/carlos/logs/%I.cmd-err.sock", "KillMode=mixed", "TimeoutStopSec=20", "WorkingDirectory=/data/instances/%I"},
+		// One interactive session (rootfs Plan 6): the cmd unit's shape,
+		// stdin from the agent's socket and no SuccessExitStatus=.
+		"carlos-instance-tty@.service": {"Type=oneshot", "RemainAfterExit=yes", "TimeoutStartSec=6h5m",
+			"ExecStart=/opt/carlos/carlos instance-exec tty %I", "StandardInput=file:/run/carlos/logs/%I.tty.sock", "Slice=carlos-instances-%i.slice",
+			"KillMode=mixed", "TimeoutStopSec=20", "WorkingDirectory=/data/instances/%I", "User=carlos"},
 		"carlos-instance-sidecar@.service": {"Type=simple", "ExecStart=/opt/carlos/carlos instance-exec sidecar %I",
 			"ExecStopPost=/opt/carlos/carlos instance-exit sidecar %I", "StandardOutput=file:/run/carlos/logs/%I.sidecar.sock",
 			"SuccessExitStatus=129 130 141 143", "WorkingDirectory=/data/instances/%I"},
@@ -307,7 +317,7 @@ func TestInstanceTemplatesShareOneNamespace(t *testing.T) {
 			t.Errorf("%s uses ExecStopPost=+: the plus prefix keeps the unit's tmpfs (codex R3-2)", name)
 		}
 		// A seed a signal ended has not seeded (#126).
-		if (name == "carlos-instance-seed@.service" || name == "carlos-instance-cmd@.service") && strings.Contains(u, "\nSuccessExitStatus=") {
+		if (name == "carlos-instance-seed@.service" || name == "carlos-instance-cmd@.service" || name == "carlos-instance-tty@.service") && strings.Contains(u, "\nSuccessExitStatus=") {
 			t.Errorf("%s counts a signal's exit status as success", name)
 		}
 		if name != "carlos-instance-probe.service" && !strings.Contains(u, "User=carlos") {
@@ -472,6 +482,103 @@ func TestCmdTemplateEqualsSeedOutsideTheNamedLines(t *testing.T) {
 			t.Errorf("cmd template lacks %q", keep)
 		}
 	}
+}
+
+// The binary probe unit advertises that its namespace hides /dev/pts
+// (Task 5 fix round 1): a roll replaces the binary before it installs the
+// units, so the new probe enforces pts-private only under a unit that
+// says it carries the line. The advertisement sits outside the shared
+// block (which stays byte-identical with the tenants'), exactly once, and
+// only in the binary probe: no tenant template and not the rootfs probe,
+// whose check is unconditional.
+func TestOnlyTheBinaryProbeAdvertisesPtsPrivate(t *testing.T) {
+	want := "Environment=" + instancectl.ProbePtsPrivateEnv + "=1"
+	u := readUnit(t, "carlos-instance-probe.service")
+	if n := strings.Count("\n"+u, "\n"+want+"\n"); n != 1 {
+		t.Errorf("carlos-instance-probe.service carries %q %d times, want 1", want, n)
+	}
+	start, end := strings.Index(u, "# --- the namespace"), strings.Index(u, "# --- per-service resources")
+	if i := strings.Index(u, want); start < 0 || end < 0 || (i > start && i < end) {
+		t.Errorf("the advertisement is inside the shared namespace block")
+	}
+	if !hasDirective(u, "TemporaryFileSystem=/dev/pts:ro") {
+		t.Error("the probe advertises /dev/pts:ro and lacks it")
+	}
+	for _, name := range []string{"carlos-instance@.service", "carlos-instance-gen@.service", "carlos-instance-seed@.service", "carlos-instance-sidecar@.service", "carlos-instance-cmd@.service", "carlos-instance-tty@.service",
+		"carlos-instance-rootfs@.service", "carlos-instance-rootfs-gen@.service", "carlos-instance-rootfs-worker@.service", "carlos-instance-rootfs-cmd@.service", "carlos-instance-rootfs-tty@.service", "carlos-instance-rootfs-probe.service"} {
+		if strings.Contains(readUnit(t, name), instancectl.ProbePtsPrivateEnv) {
+			t.Errorf("%s carries %s; only the binary probe advertises it", name, instancectl.ProbePtsPrivateEnv)
+		}
+	}
+}
+
+// unitDirectives is a unit's directives in order: comments and blank lines
+// dropped, each line trimmed.
+func unitDirectives(t *testing.T, name string) []string {
+	t.Helper()
+	var out []string
+	for _, line := range strings.Split(readUnit(t, name), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
+// equalOutsideTheNamedLines holds unit got to unit base with swap applied:
+// each named line of base becomes the listed lines, in order, and every
+// other directive is base's, in order. A swap line base no longer has
+// fails, so the table cannot go stale.
+func equalOutsideTheNamedLines(t *testing.T, base, got string, swap map[string][]string) {
+	t.Helper()
+	var want []string
+	used := map[string]bool{}
+	for _, l := range unitDirectives(t, base) {
+		if c, ok := swap[l]; ok {
+			want, used[l] = append(want, c...), true
+			continue
+		}
+		want = append(want, l)
+	}
+	for l := range swap {
+		if !used[l] {
+			t.Errorf("%s no longer has %q, which the table names as a difference", base, l)
+		}
+	}
+	have := unitDirectives(t, got)
+	for i := 0; i < len(want) || i < len(have); i++ {
+		var w, g string
+		if i < len(want) {
+			w = want[i]
+		}
+		if i < len(have) {
+			g = have[i]
+		}
+		if w != g {
+			t.Fatalf("directive %d: %s has %q, want %q (%s's line with the named swaps)", i, got, g, w, base)
+		}
+	}
+}
+
+// The tty template is the cmd template outside its named lines (rootfs
+// Plan 6, Task 5): the same uid, namespace, binds, slice and working
+// directory, so a session has exactly a command's reach, which is the
+// instance's. Its stdin is the agent's socket (PID 1 opens it as root,
+// outside the namespace, on the nosymfollow logs mount, as for the cmd
+// streams); stdout and stderr carry only the trampoline's own diagnostics,
+// since the tenant's stdio is the pty; and it binds its own executable
+// sources, tty-app and tty-live, which no other start writes.
+func TestTTYTemplateEqualsCmdOutsideTheNamedLines(t *testing.T) {
+	equalOutsideTheNamedLines(t, "carlos-instance-cmd@.service", "carlos-instance-tty@.service", map[string][]string{
+		"Description=carlos exec-backed instance %I (cmd)":                                                                          {"Description=carlos exec-backed instance %I (tty)"},
+		"ExecStart=/opt/carlos/carlos instance-exec cmd %I":                                                                         {"ExecStart=/opt/carlos/carlos instance-exec tty %I"},
+		"ExecStopPost=/opt/carlos/carlos instance-exit cmd %I":                                                                      {"ExecStopPost=/opt/carlos/carlos instance-exit tty %I"},
+		"StandardOutput=file:/run/carlos/logs/%I.cmd.sock":                                                                          {"StandardInput=file:/run/carlos/logs/%I.tty.sock", "StandardOutput=journal"},
+		"StandardError=file:/run/carlos/logs/%I.cmd-err.sock":                                                                       {"StandardError=journal"},
+		"BindReadOnlyPaths=/run/carlos-control/exe/%I/cmd-app:/opt/carlos/app /run/carlos-control/exe/%I/cmd-live:/opt/carlos/live": {"BindReadOnlyPaths=/run/carlos-control/exe/%I/tty-app:/opt/carlos/app /run/carlos-control/exe/%I/tty-live:/opt/carlos/live"},
+	})
 }
 
 // The generation template's instance string is "<iid>:<n>" (zero-downtime

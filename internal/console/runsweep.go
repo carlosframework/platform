@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/interactive"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/runs"
@@ -77,12 +78,24 @@ func (s *Server) runSweep(ctx context.Context, now time.Time) { s.runSweepPass(c
 // every write, and the orphan phase's listing of runs/, stays on the bucket,
 // and so does the re-read of an orphan's owning record before it is deleted
 // (orphanConfirmed).
+//
+// Interactive sessions (rootfs apps Plan 6, Task 11) ride the same pass:
+// first the ends the draining gate refused (finishPendingInteractiveEnds),
+// then every pass the markers of dead sessions (interactiveSweep), and with
+// housekeeping, on a complete read as the run orphan phase, once a day per
+// app, the grants no record names (scanOrphanGrants).
 func (s *Server) runSweepPass(ctx context.Context, now time.Time, housekeeping bool) {
 	if s.cfg.Releases == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, runSweepTimeout)
 	defer cancel()
+	// Interactive sessions whose end the draining gate refused (rootfs
+	// apps Plan 6, PF-4): their writes, under this pass's unit.
+	s.finishPendingInteractiveEnds(ctx, now)
+	// Fleet runs no box attached to by their pickup deadline (Task 16):
+	// forgotten here, and expired below like any queued run.
+	s.runRelays.prune(now)
 	src, viewed := s.recordWalkStore(ctx, s.cfg.Releases)
 	recs, complete, err := provision.ListAllRecordsTolerantJudged(ctx, src, provision.JudgeFrom(ctx))
 	if err != nil {
@@ -93,7 +106,9 @@ func (s *Server) runSweepPass(ctx context.Context, now time.Time, housekeeping b
 	if !complete {
 		log.Printf("console: run sweep: some records could not be read; their runs wait for a later pass, and no orphan run is deleted on this one")
 	}
+	s.interactiveSweep(ctx, recs, now)
 	named := map[string]bool{}
+	grants := map[string]bool{}
 	apps := map[[2]string]bool{}
 	for _, rec := range recs {
 		if ctx.Err() != nil {
@@ -101,6 +116,9 @@ func (s *Server) runSweepPass(ctx context.Context, now time.Time, housekeeping b
 			return
 		}
 		apps[[2]string{rec.Account, rec.App}] = true
+		if m := rec.Interactive; m != nil {
+			grants[interactive.GrantKey(rec.Account, rec.App, m.ID)] = true
+		}
 		r := rec.ActiveRun
 		if r == nil {
 			continue
@@ -138,6 +156,39 @@ func (s *Server) runSweepPass(ctx context.Context, now time.Time, housekeeping b
 	}
 	if full && s.recordView != nil {
 		s.lastOrphanFull = now
+	}
+	s.scanOrphanGrants(ctx, apps, grants, now)
+}
+
+// orphanGrantScanEvery is how often each app's interactive/ is scanned for
+// orphan grants, whatever the record view's mode (fix round 1, P2 4).
+const orphanGrantScanEvery = 24 * time.Hour
+
+// scanOrphanGrants runs sweepOrphanGrants for each app in apps whose last
+// scan is a day old (or that this process has not scanned), and forgets the
+// apps that no longer have records. A scan that did not list (an error, or
+// a store without modification times) is not counted, so the next
+// housekeeping pass tries again.
+func (s *Server) scanOrphanGrants(ctx context.Context, apps map[[2]string]bool, grants map[string]bool, now time.Time) {
+	if s.lastGrantScan == nil {
+		s.lastGrantScan = map[[2]string]time.Time{}
+	}
+	for app := range s.lastGrantScan {
+		if !apps[app] {
+			delete(s.lastGrantScan, app)
+		}
+	}
+	for app := range apps {
+		if last, ok := s.lastGrantScan[app]; ok && now.Sub(last) < orphanGrantScanEvery {
+			continue
+		}
+		if ctx.Err() != nil {
+			log.Printf("console: run sweep: pass cut short: %v", ctx.Err())
+			return
+		}
+		if s.sweepOrphanGrants(ctx, app[0], app[1], grants, now) {
+			s.lastGrantScan[app] = now
+		}
 	}
 }
 
@@ -423,4 +474,147 @@ func (s *Server) strayIsOld(ctx context.Context, dir string, now time.Time) bool
 		}
 	}
 	return now.Sub(newest) > runs.KeepFor
+}
+
+// ---- interactive sessions (rootfs apps Plan 6, Task 11) ---------------------
+
+// interactiveSweep is the marker phase: it clears the marker of every dead
+// session in recs and deletes its grant. A marker is dead when another
+// console process admitted it (Console is not this boot: its hub is gone
+// with it), or when its PickupBy has passed and this console's hub does not
+// hold its id. An id the hub holds in endPending is left to
+// finishPendingInteractiveEnds, which ran first in this pass with the
+// session's own End, and an id whose end step's writes are in flight
+// (ending) to that step: the hub owns their rows. An interactive-end row
+// with reason lost is written for each other marker it clears, or finds
+// replaced, unless the session has an end row already.
+func (s *Server) interactiveSweep(ctx context.Context, recs []provision.Record, now time.Time) {
+	h := s.interactive
+	if h == nil {
+		return
+	}
+	for _, rec := range recs {
+		m := rec.Interactive
+		if m == nil {
+			continue
+		}
+		if ctx.Err() != nil {
+			log.Printf("console: run sweep: interactive phase cut short: %v", ctx.Err())
+			return
+		}
+		state := h.stateOf(m.ID)
+		if state == hubPending || state == hubEnding {
+			continue
+		}
+		if m.Console == s.bootID && (state == hubHeld || !now.After(m.PickupBy)) {
+			continue
+		}
+		s.clearDeadMarker(ctx, rec, *m, now, state == hubEnded)
+	}
+}
+
+// clearDeadMarker clears one dead session's marker (InteractiveClear), then
+// deletes its grant, then writes its lost row unless ended. A marker that
+// changed since the read (another session replaced it, or it was cleared,
+// or the record went) is not this phase's to clear: the old grant is still
+// deleted, and its lost row is written unless the session has an end row
+// (fix round 1, P2 3), checked in the audit table (auditInteractiveEnd). A
+// grant delete that fails after the clear landed leaves the rest to
+// finishPendingInteractiveEnds (endPending), so the row is written once,
+// after the delete.
+func (s *Server) clearDeadMarker(ctx context.Context, rec provision.Record, m provision.InteractiveState, now time.Time, ended bool) {
+	acct, err := s.store.AccountBySqid(rec.Account)
+	if err != nil {
+		log.Printf("console: run sweep: account %s: %v", rec.Account, err)
+		jobFailed(ctx, fmt.Errorf("run sweep: account %s: %w", rec.Account, err))
+		return // no marker is cleared before its row can be written
+	}
+	if acct == nil {
+		return
+	}
+	sess := &hubSession{id: m.ID, acct: rec.Account, app: rec.App, host: rec.Host, by: m.By, account: acct, pickupBy: m.PickupBy}
+	ctx, cancel := runWriteCtx(ctx)
+	defer cancel()
+	_, err = provision.SetRecordInteractive(ctx, s.cfg.Releases, rec.Account, rec.App, rec.Host, provision.InteractiveClear(m.ID))
+	switch {
+	case errors.Is(err, provision.ErrInteractiveConflict) || errors.Is(err, os.ErrNotExist):
+		if err := s.deleteGrant(ctx, sess); err != nil {
+			log.Printf("console: run sweep: %s/%s/%s: interactive %s grant: %v", rec.Account, rec.App, rec.Host, m.ID, err)
+			jobFailed(ctx, fmt.Errorf("run sweep: %s/%s/%s: interactive %s grant: %w", rec.Account, rec.App, rec.Host, m.ID, err))
+		}
+		if !ended {
+			s.sweepEndRow(ctx, acct, rec, m, now)
+		}
+		return
+	case err != nil:
+		log.Printf("console: run sweep: %s/%s/%s: clear interactive %s: %v", rec.Account, rec.App, rec.Host, m.ID, err)
+		jobFailed(ctx, fmt.Errorf("run sweep: %s/%s/%s: clear interactive %s: %w", rec.Account, rec.App, rec.Host, m.ID, err))
+		return
+	}
+	e := interactive.End{Reason: interactive.EndLost, Ended: now.UTC()}
+	if err := s.deleteGrant(ctx, sess); err != nil {
+		log.Printf("console: run sweep: %s/%s/%s: interactive %s grant waits for a later pass: %v", rec.Account, rec.App, rec.Host, m.ID, err)
+		jobFailed(ctx, fmt.Errorf("run sweep: %s/%s/%s: interactive %s grant: %w", rec.Account, rec.App, rec.Host, m.ID, err))
+		if ended {
+			s.interactive.pendGrant(sess)
+		} else {
+			s.interactive.pend(sess, e)
+		}
+		return
+	}
+	if ended {
+		return
+	}
+	s.sweepEndRow(ctx, acct, rec, m, now)
+}
+
+// sweepEndRow writes a dead session's lost row, unless it has an end row.
+// A check that fails leaves the row in endPending for the next pass (fix
+// round 2): the marker it came from is gone by now.
+func (s *Server) sweepEndRow(ctx context.Context, acct *Account, rec provision.Record, m provision.InteractiveState, now time.Time) {
+	e := interactive.End{Reason: interactive.EndLost, Ended: now.UTC()}
+	err := s.auditInteractiveEnd(acct, rec.App, rec.Host, m.By, m.ID, e)
+	if err != nil {
+		log.Printf("console: run sweep: %s/%s/%s: interactive %s end row waits for a later pass: %v", rec.Account, rec.App, rec.Host, m.ID, err)
+		jobFailed(ctx, fmt.Errorf("run sweep: %s/%s/%s: interactive %s end row: %w", rec.Account, rec.App, rec.Host, m.ID, err))
+		s.interactive.pendRow(&hubSession{id: m.ID, acct: rec.Account, app: rec.App, host: rec.Host, by: m.By, account: acct, pickupBy: m.PickupBy}, e)
+	}
+}
+
+// sweepOrphanGrants deletes the session grants under acct/app's interactive/
+// that no record names and that are older than runs.KeepFor: grants of
+// sessions whose end was cut short, of admissions that lost their CAS, of
+// markers a later admission replaced. Only keys of the grant shape
+// (interactive.GrantKey of a valid id, which holds no slash) are touched.
+// Age is the object's modification time, from the one listing; a store
+// that cannot list modification times leaves every grant alone. A session
+// lasts at most its pickup window and MaxDuration and a minute, so a
+// day-old grant is never a live one, whatever a stale record view says,
+// and an endPending grant it deletes first is one the pending pass then
+// finds already gone. It reports whether it listed. Its requests: the
+// listing's pages (ListMod pages at 1000 keys) and, per orphan, a DELETE
+// and its change-index GET and PUT.
+func (s *Server) sweepOrphanGrants(ctx context.Context, acct, app string, named map[string]bool, now time.Time) bool {
+	ml, ok := s.cfg.Releases.(release.ModLister)
+	if !ok {
+		return false
+	}
+	prefix := interactive.Prefix(acct, app)
+	objs, err := ml.ListMod(ctx, prefix)
+	if err != nil {
+		log.Printf("console: run sweep: %s/%s: list interactive grants: %v", acct, app, err)
+		jobFailed(ctx, fmt.Errorf("run sweep: %s/%s: list interactive grants: %w", acct, app, err))
+		return false
+	}
+	for _, o := range objs {
+		id, ok := strings.CutSuffix(strings.TrimPrefix(o.Key, prefix), ".json")
+		if !ok || !interactive.ValidID(id) || named[o.Key] || now.Sub(o.Mod) <= runs.KeepFor {
+			continue
+		}
+		if err := s.cfg.Releases.Delete(ctx, o.Key); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("console: run sweep: %s/%s: delete orphan grant %s: %v", acct, app, id, err)
+			jobFailed(ctx, fmt.Errorf("run sweep: %s/%s: delete orphan grant %s: %w", acct, app, id, err))
+		}
+	}
+	return true
 }

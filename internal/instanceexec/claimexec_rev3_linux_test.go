@@ -22,7 +22,7 @@ func TestRev3ExecBoundaryHelper(t *testing.T) {
 	// Simulate setup consuming the lease. This uses runInit's production fork
 	// path and a real socket; only the host clock and namespace scope are faked.
 	clock := int64(100)
-	err := runInitChecked("/bin/sh", []string{"sh", "-c", "echo tenant > \"$1\"", "sh", filepath.Join(dir, "tenant")}, os.Environ(), func() error { clock = 200; return nil }, func() error {
+	err := runInitChecked("/bin/sh", []string{"sh", "-c", "echo tenant > \"$1\"", "sh", filepath.Join(dir, "tenant")}, os.Environ(), nil, false, func() error { clock = 200; return nil }, func() error {
 		return checkClaimExec(filepath.Join(dir, "permit"), filepath.Join(dir, "gate"), uint32(os.Geteuid()), func() (string, int64, error) { return "boot", clock, nil })
 	})
 	if err == nil {

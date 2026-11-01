@@ -30,7 +30,9 @@ import (
 
 // prepare is everything a nested role needs before its unit starts
 // (design §6.1): the two directories, the admin token and merged env (for
-// run and seed; a cmd's env is its generation's, and prepare returns none), the control listener (run only), the role's log listener,
+// run and seed; a one-shot's env, a cmd's or a tty's, is its generation's,
+// and prepare returns none), the control listener (run only), the role's
+// log listener (none for a one-shot),
 // and stale records cleared. It returns the listeners so the caller can
 // hand them to the proc or close them on a failed start.
 func (b *ExecBackend) prepare(rt registry.Route, role instancectl.Role) (instancePaths, *edge.ControlListener, *logListener, map[string]string, error) {
@@ -75,8 +77,8 @@ func (b *ExecBackend) prepareKeyedAt(rt registry.Route, role instancectl.Role, s
 	steps.mark(time.Now(), "dirs")
 	var env map[string]string
 	var keyLayer instancekey.Layer // the layer env's key came from, read with it (ruling 29)
-	switch role {
-	case instancectl.RoleRun, instancectl.RoleSeed:
+	switch {
+	case role == instancectl.RoleRun || role == instancectl.RoleSeed:
 		// An HA host's secrets: the mint decision inside both producers,
 		// and the launch's env captured once, published and acknowledged,
 		// and handed to the launch as captured (hasecrets.go). prepareAt
@@ -104,11 +106,11 @@ func (b *ExecBackend) prepareKeyedAt(rt registry.Route, role instancectl.Role, s
 			return p, nil, nil, nil, instancekey.LayerNone, err
 		}
 		steps.mark(time.Now(), "env")
-	case instancectl.RoleCmd:
-		// A run's environment is the one its generation launched with
-		// (merge ruling M3), which StartCmd has. The delivered files are
-		// not read: config sync may have written a revision the serving
-		// generation has not activated.
+	case instancectl.OneShot(role):
+		// A run's environment, or a session's, is the one its generation
+		// launched with (merge ruling M3), which StartCmd has. The
+		// delivered files are not read: config sync may have written a
+		// revision the serving generation has not activated.
 	default:
 		var err error
 		env, err = readEnvFileBeneath(p.dataDir, filepath.Base(p.sidecarEnv))
@@ -162,10 +164,10 @@ func (b *ExecBackend) prepareKeyedAt(rt registry.Route, role instancectl.Role, s
 	// A replica's roles are gated like a flat launch (ruling 26): the seed
 	// and the sidecar have no control socket, the run role has the one just
 	// bound or none. The sidecar's key, if its own file holds one, is
-	// checked as the flat sidecar's is (sidecarKeyLayer). A cmd is gated in
-	// StartCmd, on the environment its generation launched with: prepare
-	// read none for it.
-	if role != instancectl.RoleCmd {
+	// checked as the flat sidecar's is (sidecarKeyLayer). A one-shot (a
+	// cmd or a tty) is gated in StartCmd, on the environment its
+	// generation launched with: prepare read none for it.
+	if !instancectl.OneShot(role) {
 		if err := b.replicaKeyGate(rt, env, keyLayer, ctl != nil); err != nil {
 			if ctl != nil {
 				ctl.Close()
@@ -174,10 +176,11 @@ func (b *ExecBackend) prepareKeyedAt(rt registry.Route, role instancectl.Role, s
 		}
 	}
 	steps.mark(time.Now(), "key gate")
-	// The cmd role's output goes only to its own chunks, never to the
-	// journal or the app log, so it has no app-log listener.
+	// A cmd's output goes only to its own chunks, and a session's only to
+	// its terminal, never to the journal or the app log, so a one-shot has
+	// no app-log listener.
 	var logs *logListener
-	if role != instancectl.RoleCmd {
+	if !instancectl.OneShot(role) {
 		var err error
 		// A rootfs row's run role is its web process; a binary row's
 		// lines name no process.

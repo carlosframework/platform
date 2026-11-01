@@ -208,7 +208,7 @@ func (c *Client) Stop(ctx context.Context, host string, role Role) error {
 
 // Cmd starts host's cmd unit and returns its invocation (run spec §5.4).
 func (c *Client) Cmd(ctx context.Context, host string, memoryMax int64) (string, error) {
-	return c.cmdQuery(ctx, host, memoryMax, nil)
+	return c.cmdQuery(ctx, "/cmd", host, memoryMax, nil)
 }
 
 // CmdExe is Cmd with the executable named: the serving generation's staged
@@ -216,10 +216,23 @@ func (c *Client) Cmd(ctx context.Context, host string, memoryMax int64) (string,
 // the legacy sidecar (zero-downtime spec §7.5). A 403 is root's refusal,
 // reported as ErrStagedExe.
 func (c *Client) CmdExe(ctx context.Context, host string, memoryMax int64, x StagedExe) (string, error) {
-	return c.cmdQuery(ctx, host, memoryMax, &x)
+	return c.cmdQuery(ctx, "/cmd", host, memoryMax, &x)
 }
 
-func (c *Client) cmdQuery(ctx context.Context, host string, memoryMax int64, x *StagedExe) (string, error) {
+// TTY starts host's tty unit, one interactive session (rootfs apps design
+// §5.10), and returns its invocation. It is Cmd on the tty role's unit.
+func (c *Client) TTY(ctx context.Context, host string, memoryMax int64) (string, error) {
+	return c.cmdQuery(ctx, "/tty", host, memoryMax, nil)
+}
+
+// TTYExe is CmdExe for a session: the staged build is laid out at the tty
+// role's own sources (TTYExeApp, TTYExeLive). A 403 is ErrStagedExe.
+func (c *Client) TTYExe(ctx context.Context, host string, memoryMax int64, x StagedExe) (string, error) {
+	return c.cmdQuery(ctx, "/tty", host, memoryMax, &x)
+}
+
+// cmdQuery is the binary start of a one-shot role: path is /cmd or /tty.
+func (c *Client) cmdQuery(ctx context.Context, path, host string, memoryMax int64, x *StagedExe) (string, error) {
 	q := hostRole(host, "")
 	q.Set("memory_max", strconv.FormatInt(memoryMax, 10))
 	if x != nil {
@@ -228,7 +241,7 @@ func (c *Client) cmdQuery(ctx context.Context, host string, memoryMax int64, x *
 		q.Set("digest", x.Digest)
 	}
 	var out StartResponse
-	status, _, err := c.do(ctx, DeadlineControl, http.MethodPost, "/cmd", q, &out)
+	status, _, err := c.do(ctx, DeadlineControl, http.MethodPost, path, q, &out)
 	if err != nil {
 		if status == http.StatusForbidden && x != nil {
 			return "", fmt.Errorf("%w: %v", ErrStagedExe, err)
@@ -240,8 +253,23 @@ func (c *Client) cmdQuery(ctx context.Context, host string, memoryMax int64, x *
 
 // CmdStatus long-polls the named invocation of host's cmd unit.
 func (c *Client) CmdStatus(ctx context.Context, host, invocation string) (CmdStatus, error) {
+	return c.oneShotStatus(ctx, "/cmd/", host, invocation, false)
+}
+
+// TTYStatus long-polls the named invocation of host's tty unit.
+func (c *Client) TTYStatus(ctx context.Context, host, invocation string) (CmdStatus, error) {
+	return c.oneShotStatus(ctx, "/tty/", host, invocation, false)
+}
+
+// oneShotStatus is the long-poll of a one-shot role's unit: prefix is
+// /cmd/ or /tty/, and rootfs picks the role's rootfs unit.
+func (c *Client) oneShotStatus(ctx context.Context, prefix, host, invocation string, rootfs bool) (CmdStatus, error) {
+	q := url.Values{"invocation": {invocation}}
+	if rootfs {
+		q.Set("runtime", runtimeRootfs)
+	}
 	var out CmdStatus
-	_, _, err := c.do(ctx, DeadlineCmdPoll, http.MethodGet, "/cmd/"+url.PathEscape(host), url.Values{"invocation": {invocation}}, &out)
+	_, _, err := c.do(ctx, DeadlineCmdPoll, http.MethodGet, prefix+url.PathEscape(host), q, &out)
 	return out, err
 }
 
@@ -430,7 +458,7 @@ func setStagedImage(q url.Values, img StagedImage) {
 
 // rootfsStopValues is the query of a rootfs termination verb: the role, the
 // generation of a run role, the name of a worker, kill=1 for a generation
-// killed outright, and runtime=rootfs.
+// or a one-shot unit killed outright, and runtime=rootfs.
 func rootfsStopValues(host string, role Role, gen uint64, worker string, kill bool) url.Values {
 	q := hostRole(host, role)
 	q.Set("runtime", runtimeRootfs)
@@ -509,13 +537,14 @@ func (c *Client) startRootfsQuery(ctx context.Context, q url.Values, memoryMax i
 }
 
 // StopRootfs stops one rootfs unit of host: the run unit (gen 0), a
-// generation, the named worker, or the cmd unit. kill (a generation only)
-// kills the generation outright, as StopGen's does. A generation or worker
+// generation, the named worker, or the cmd or tty unit. kill (a generation,
+// or a one-shot role: the cmd or tty unit, Plan 6 Task 7a) kills the unit
+// outright, as StopGen's does. A generation, a worker or a killed unit
 // whose stop root could not prove (its cgroup still populated) keeps its
 // files and answers ErrGenUnproven.
 func (c *Client) StopRootfs(ctx context.Context, host string, role Role, gen uint64, worker string, kill bool) error {
 	status, _, err := c.do(ctx, DeadlineControl, http.MethodPost, "/stop", rootfsStopValues(host, role, gen, worker, kill), nil)
-	if err != nil && status == statusGenUnproven && (gen != 0 || worker != "") {
+	if err != nil && status == statusGenUnproven && (gen != 0 || worker != "" || kill) {
 		return fmt.Errorf("%w: %w", ErrGenUnproven, err)
 	}
 	return err
@@ -530,6 +559,20 @@ func (c *Client) StopRootfs(ctx context.Context, host string, role Role, gen uin
 // Anything else, a 502 and a transport failure included, may follow a
 // start and stays plain.
 func (c *Client) CmdRootfs(ctx context.Context, host string, memoryMax int64, img StagedImage) (string, error) {
+	return c.oneShotRootfs(ctx, "/cmd", host, memoryMax, img)
+}
+
+// TTYRootfs starts host's rootfs tty unit, one interactive session, with
+// /cmd's rootfs fields (D3): img.Process names a declared process (console
+// for carlos console) or img.Argv is the command of carlos run -it, never
+// both. Its errors are typed as CmdRootfs's.
+func (c *Client) TTYRootfs(ctx context.Context, host string, memoryMax int64, img StagedImage) (string, error) {
+	return c.oneShotRootfs(ctx, "/tty", host, memoryMax, img)
+}
+
+// oneShotRootfs is the rootfs start of a one-shot role: path is /cmd or
+// /tty.
+func (c *Client) oneShotRootfs(ctx context.Context, path, host string, memoryMax int64, img StagedImage) (string, error) {
 	q := hostRole(host, "")
 	q.Set("memory_max", strconv.FormatInt(memoryMax, 10))
 	setStagedImage(q, img)
@@ -543,7 +586,7 @@ func (c *Client) CmdRootfs(ctx context.Context, host string, memoryMax int64, im
 		}
 	}
 	var out StartResponse
-	status, _, err := c.doBody(ctx, DeadlineControl, http.MethodPost, "/cmd", q, body, &out)
+	status, _, err := c.doBody(ctx, DeadlineControl, http.MethodPost, path, q, body, &out)
 	if err != nil {
 		switch {
 		case status == http.StatusForbidden:
@@ -558,7 +601,11 @@ func (c *Client) CmdRootfs(ctx context.Context, host string, memoryMax int64, im
 
 // CmdStatusRootfs is CmdStatus for the rootfs cmd unit.
 func (c *Client) CmdStatusRootfs(ctx context.Context, host, invocation string) (CmdStatus, error) {
-	var out CmdStatus
-	_, _, err := c.do(ctx, DeadlineCmdPoll, http.MethodGet, "/cmd/"+url.PathEscape(host), url.Values{"invocation": {invocation}, "runtime": {runtimeRootfs}}, &out)
-	return out, err
+	return c.oneShotStatus(ctx, "/cmd/", host, invocation, true)
+}
+
+// TTYStatusRootfs is TTYStatus for the rootfs tty unit, as CmdStatusRootfs
+// is for the rootfs cmd unit.
+func (c *Client) TTYStatusRootfs(ctx context.Context, host, invocation string) (CmdStatus, error) {
+	return c.oneShotStatus(ctx, "/tty/", host, invocation, true)
 }

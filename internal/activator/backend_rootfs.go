@@ -171,29 +171,71 @@ func (b *ExecBackend) ReleaseEnv(ctx context.Context, rt registry.Route) (map[st
 }
 
 // StartRelease implements ReleaseBackend: startRootfsCmd naming id's
-// release process, both streams written into out through one capped line
-// writer (releaseOutput) [pf R1.5].
+// release process in the cmd unit, both streams written into out through
+// one capped line writer (releaseOutput) [pf R1.5].
 func (b *ExecBackend) StartRelease(ctx context.Context, rt registry.Route, id release.StagedIdentity, env map[string]string, out io.Writer) (CmdUnit, error) {
 	o := newReleaseOutput(rt.Host, out, runs.MaxOutputBytes)
-	return b.startRootfsCmd(ctx, rt, id, release.ProcessRelease, env, o.stream(), o.stream())
+	return b.startRootfsCmd(ctx, rt, instancectl.RoleCmd, id, rootfsCmdLaunch{Process: release.ProcessRelease}, env, oneShotSinks{Stdout: o.stream(), Stderr: o.stream()})
 }
 
-// startRootfsCmd starts process, a declared process of id, in rt's rootfs
-// cmd unit [pf R0.1, R1.4], in this order: every rootfs gate; a whole
-// identity and a control channel with a rootfs half; the instance's
-// directories; the two stream listeners the unit writes stdout and stderr
-// to; a schema-2 launch file with env alone (rootfsLaunchEnv, never the
-// agent's own environment); the caller's exec gate, the last thing before
-// root is asked; then CmdRootfs at the row's tier. Root's answers given
-// before systemctl start are refusals (marked, no unit): nothing of the
-// build ran. Any other error after the POST hands back a unit with the
-// error, since the unit may be running and must still be stopped and
-// settled. StartCmd, the binary path, is a separate function and stays as
-// it is (INV-6).
-func (b *ExecBackend) startRootfsCmd(ctx context.Context, rt registry.Route, id release.StagedIdentity, process string, env map[string]string, stdout, stderr io.Writer) (CmdUnit, error) {
+// rootfsCmdLaunch is what a rootfs one-shot unit runs from its image: a
+// declared process (release.ProcessRelease for Group R, release.
+// ProcessConsole for a console session), or an operator's command (carlos
+// run, run -it). Exactly one of the two is set.
+type rootfsCmdLaunch struct {
+	// Process is a declared process of the image, "" for an argv.
+	Process string
+	// Argv is the operator's command, found on the image's PATH; nil for a
+	// process.
+	Argv []string
+}
+
+// processName is the launch file's name for what l runs: its process, or
+// "cmd" for an operator's command, in either role.
+func (l rootfsCmdLaunch) processName() string {
+	if l.Process != "" {
+		return l.Process
+	}
+	return string(instancectl.RoleCmd)
+}
+
+// oneShotSinks is where a rootfs one-shot's I/O goes: a run's or a
+// release's two streams (the cmd role), or a session's terminal (the tty
+// role, TTY set).
+type oneShotSinks struct {
+	Stdout, Stderr io.Writer
+	TTY            *TTYSpec
+}
+
+// startRootfsCmd starts l, a declared process of id or an operator's
+// command, in rt's rootfs one-shot unit of role, cmd or tty [pf R0.1,
+// R1.4; Plan 6 Task 8, PF-1], in this order: every rootfs gate; a whole
+// identity, exactly one of l's two fields, a role that is a one-shot's
+// whose I/O matches sinks (a terminal for tty alone), and a control
+// channel with a rootfs half, and with the session verbs for tty
+// (ErrNoTTY); the instance's directories; the two stream listeners the
+// cmd unit writes stdout and stderr to, or the session's pty and the
+// handoff socket the tty unit's stdin connects to; a schema-2 launch file
+// for role with env alone (rootfsLaunchEnv, never the agent's own
+// environment), naming l's process or "cmd", never an argv; the caller's
+// exec gate, the last thing before root is asked; then CmdRootfs or
+// TTYRootfs at the row's tier naming the image with l's process or argv.
+// Root's answers given before systemctl start are refusals (marked, no
+// unit): nothing of the build ran. Any other error after the POST hands
+// back a unit with the error, since the unit may be running and must
+// still be stopped and settled. The binary path (StartCmd's binary arm)
+// is a separate function and stays as it is (INV-6).
+func (b *ExecBackend) startRootfsCmd(ctx context.Context, rt registry.Route, role instancectl.Role, id release.StagedIdentity, l rootfsCmdLaunch, env map[string]string, sinks oneShotSinks) (CmdUnit, error) {
 	if !rt.Rootfs() {
 		return nil, refuseRootfs(fmt.Errorf("%s: a rootfs command runs only on a rootfs instance", rt.Host))
 	}
+	if (l.Process == "") == (len(l.Argv) == 0) {
+		return nil, refuseRootfs(fmt.Errorf("%s: a rootfs command names a declared process or an argv, exactly one", rt.Host))
+	}
+	if !instancectl.OneShot(role) || (role == instancectl.RoleTTY) != (sinks.TTY != nil) {
+		return nil, refuseRootfs(fmt.Errorf("%s: role %s with a terminal %t is no rootfs one-shot", rt.Host, role, sinks.TTY != nil))
+	}
+	process := l.processName()
 	if err := b.rootfsGates(ctx, rt); err != nil {
 		return nil, err
 	}
@@ -204,36 +246,43 @@ func (b *ExecBackend) startRootfsCmd(ctx context.Context, rt registry.Route, id 
 	if err != nil {
 		return nil, refuseRootfs(fmt.Errorf("%s: %w", rt.Host, err))
 	}
-	p, _, _, _, err := b.prepare(rt, instancectl.RoleCmd)
+	var tc TTYControl
+	if role == instancectl.RoleTTY {
+		if tc, err = b.ttyControl(); err != nil {
+			return nil, refuseRootfs(fmt.Errorf("%s: %w", rt.Host, err))
+		}
+	}
+	p, _, _, _, err := b.prepare(rt, role)
 	if err != nil {
 		return nil, err
 	}
-	out, err := listenCmdStream(b.logSocketNamed(rt.Host, string(instancectl.RoleCmd)), stdout)
+	ios, err := b.listenOneShot(rt.Host, role, sinks.Stdout, sinks.Stderr, sinks.TTY)
 	if err != nil {
-		return nil, fmt.Errorf("stdout listener for %s: %w", rt.Host, err)
-	}
-	errs, err := listenCmdStream(b.logSocketNamed(rt.Host, cmdErrSocket), stderr)
-	if err != nil {
-		out.Close()
-		return nil, fmt.Errorf("stderr listener for %s: %w", rt.Host, err)
+		return nil, err
 	}
 	fail := func(err error) (CmdUnit, error) {
-		out.Close()
-		errs.Close()
+		ios.close()
 		return nil, err
 	}
-	if err := b.writeRootfsLaunchFor(p, instancectl.RoleCmd, 0, rt.Host, process, rootfsLaunchEnv(env)); err != nil {
+	if err := b.writeRootfsLaunchFor(p, role, 0, rt.Host, process, rootfsLaunchEnv(env)); err != nil {
 		return fail(err)
 	}
 	// The caller's exec gate (withExecGate), right before root is asked;
 	// runExecGate also writes ctx's pending wake record between two asks
 	// of the gate (runPendingRecord). A refusal is launchRefused: no /cmd
-	// is sent.
+	// or /tty is sent.
 	if err := runExecGate(ctx); err != nil {
 		return fail(err)
 	}
-	unit := instancectl.RootfsUnitName(instancectl.RoleCmd, rt.Host)
-	inv, err := rc.CmdRootfs(ctx, rt.Host, b.tier(rt).MemoryMax, stagedImageOf(id, process, nil))
+	unit := instancectl.RootfsUnitName(role, rt.Host)
+	memMax := b.tier(rt).MemoryMax
+	img := stagedImageOf(id, l.Process, l.Argv)
+	var inv string
+	if tc != nil {
+		inv, err = tc.TTYRootfs(ctx, rt.Host, memMax, img)
+	} else {
+		inv, err = rc.CmdRootfs(ctx, rt.Host, memMax, img)
+	}
 	if errors.Is(err, instancectl.ErrStagedImage) || errors.Is(err, instancectl.ErrStartRefused) {
 		// Answered before systemctl start: a refusal, never the build's
 		// failure (INV-4).
@@ -242,12 +291,110 @@ func (b *ExecBackend) startRootfsCmd(ctx context.Context, rt registry.Route, id 
 	if err != nil {
 		// The request may have reached systemd before it failed, so the
 		// unit may be running: a unit with no invocation still stops the
-		// host's rootfs cmd unit and waits for its cgroup.
+		// host's rootfs unit of role and waits for its cgroup.
 		log.Printf("activator: %s: start of %s (%s of build %s) failed, it may have begun: %v", rt.Host, unit, process, id.Version, err)
-		return &cmdUnit{b: b, rt: rt, out: out, errs: errs}, fmt.Errorf("%s: start %s: %w", rt.Host, process, err)
+		return &cmdUnit{b: b, rt: rt, role: role, io: ios}, fmt.Errorf("%s: start %s: %w", rt.Host, process, err)
 	}
-	log.Printf("activator: %s: started %s (%s of build %s) memory.max=%d", rt.Host, unit, process, id.Version, b.tier(rt).MemoryMax)
-	return &cmdUnit{b: b, rt: rt, inv: inv, out: out, errs: errs}, nil
+	log.Printf("activator: %s: started %s (%s of build %s) memory.max=%d", rt.Host, unit, process, id.Version, memMax)
+	return &cmdUnit{b: b, rt: rt, role: role, inv: inv, io: ios}, nil
+}
+
+// startRootfsRun is StartCmd's rootfs arm, for a run (carlos run on a
+// rootfs row, rootfs apps Plan 6 Task 7a) and a session (carlos console,
+// run -it; Task 8), after StartCmd's layout, run-directory or session
+// shape checks: the serving generation's image is required (spec.serving,
+// which RunCmd sets from the generation it admitted the command against),
+// whole, or the command is refused with nothing laid out (errNoCmdExe, or
+// errPartialStagedIdentity, both marked); the environment that generation
+// launched with is required (errNoGenEnv), and the replica gate is asked
+// as for a binary run; then startRootfsCmd runs, in the cmd unit with the
+// run's two streams, spec.Args exactly as given, with no live-link prefix
+// (the image's PATH finds its first word), with rootfsCmdVars over that
+// environment; or, in the tty unit on the session's pty, spec.Process (the
+// console) or spec.Args, with rootfsTTYVars. No egress step: #328 checks
+// in root's rootfs start.
+func (b *ExecBackend) startRootfsRun(ctx context.Context, rt registry.Route, spec CmdSpec) (CmdUnit, error) {
+	x := spec.serving
+	if x == nil {
+		return nil, refuseRootfs(fmt.Errorf("%s: %w", rt.Host, errNoCmdExe))
+	}
+	id := release.StagedIdentity{Version: x.Version, StagedPath: x.Path, Digest: x.Digest}
+	if id.Version == "" || id.StagedPath == "" || id.Digest == "" {
+		return nil, refuseRootfs(fmt.Errorf("%s: %w (build %q, path %q, digest %q)", rt.Host, errPartialStagedIdentity, id.Version, id.StagedPath, id.Digest))
+	}
+	if spec.genEnv == nil {
+		return nil, fmt.Errorf("%s: %w", rt.Host, errNoGenEnv)
+	}
+	// As a binary run's (StartCmd): on a replica the command starts only
+	// with its home's key, checked before anything is laid out.
+	if err := b.replicaKeyGate(rt, spec.genEnv, spec.genKeyLayer, false); err != nil {
+		return nil, err
+	}
+	dbPath := b.pathsFor(rt).dbPath
+	if spec.TTY != nil {
+		env := b.rootfsTTYVars(rt, spec.genEnv, dbPath, spec.RunID, spec.TTY.Term)
+		return b.startRootfsCmd(ctx, rt, instancectl.RoleTTY, id, rootfsCmdLaunch{Process: spec.Process, Argv: spec.Args}, env, oneShotSinks{TTY: spec.TTY})
+	}
+	env := b.rootfsCmdVars(rt, spec.genEnv, dbPath, spec.RunID, spec.RunDir)
+	return b.startRootfsCmd(ctx, rt, instancectl.RoleCmd, id, rootfsCmdLaunch{Argv: spec.Args}, env, oneShotSinks{Stdout: spec.Stdout, Stderr: spec.Stderr})
+}
+
+// oneShotKiller is the lease's kill of a rootfs one-shot unit (rootfs apps
+// Plan 6 Task 7a, Call A1; C7): the unit of role (cmd, or tty) killed
+// outright by root and proven gone, the moment the instance's lease is
+// lost. ExecBackend has it; SplitBackend forwards it.
+type oneShotKiller interface {
+	KillOneShot(ctx context.Context, rt registry.Route, role instancectl.Role) error
+}
+
+var (
+	_ oneShotKiller = (*ExecBackend)(nil)
+	_ oneShotKiller = (*SplitBackend)(nil)
+)
+
+// oneShotKillControlBound is how long KillOneShot waits for root's kill
+// (StopRootfs with kill) whatever its caller's context says:
+// DeadlineControl. A var so a test can shrink it (fix round 2: the bound a
+// lease stop's count is held for).
+var oneShotKillControlBound = instancectl.DeadlineControl
+
+// errOneShotKillBinary: a binary row holds no resident lease and its
+// commands are not killed at a loss (its stop's own settle decides).
+var errOneShotKillBinary = errors.New("activator: a binary row's command has no lease kill")
+
+// KillOneShot implements oneShotKiller, for a rootfs row only: root kills
+// the rootfs unit of role outright (StopRootfs with kill: SIGKILL, stop,
+// its cgroup proven empty, then its files), on oneShotKillControlBound
+// (DeadlineControl, 30 s), then the agent reads that unit's cgroup until
+// it is empty or roleEmptyBound (20 s) passes. Neither bound is the
+// caller's to cut short or to lengthen: a control service that hangs, or a
+// cgroup that never empties, still returns within them. nil is the proof.
+func (b *ExecBackend) KillOneShot(ctx context.Context, rt registry.Route, role instancectl.Role) error {
+	if !rt.Rootfs() {
+		return fmt.Errorf("%s: %w", rt.Host, errOneShotKillBinary)
+	}
+	if !instancectl.OneShot(role) {
+		return fmt.Errorf("%s: role %s is not a one-shot unit", rt.Host, role)
+	}
+	rc, err := b.rootfsControl()
+	if err != nil {
+		return fmt.Errorf("%s: %w", rt.Host, err)
+	}
+	unit := instancectl.RootfsUnitName(role, rt.Host)
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), oneShotKillControlBound)
+	err = rc.StopRootfs(sctx, rt.Host, role, 0, "", true)
+	cancel()
+	if err != nil {
+		log.Printf("activator: %s: kill %s: %v", rt.Host, unit, err)
+		return fmt.Errorf("%s: kill %s: %w", rt.Host, unit, err)
+	}
+	wctx, wcancel := context.WithTimeout(context.WithoutCancel(ctx), roleEmptyBound)
+	defer wcancel()
+	if err := b.waitRoleCgroupEmpty(wctx, rt, role); err != nil {
+		log.Printf("activator: %s: %s after its kill: %v", rt.Host, unit, err)
+		return fmt.Errorf("%s: %s after its kill: %w", rt.Host, unit, err)
+	}
+	return nil
 }
 
 // releaseOutput is where both streams of a release command go [pf R1.5]:

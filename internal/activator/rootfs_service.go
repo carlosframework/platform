@@ -656,9 +656,11 @@ func (a *Service) residentOrderLocked(routes []registry.Route) []registry.Route 
 //     residents", so nothing is stopped and nothing forgotten.
 //  2. Every awake rootfs entry whose process exited is stopped as the
 //     sweep's crash arm stops one (StopExited), so a crash is seen within
-//     residentPoll rather than the sweep's 30 s. A resident with no lease
-//     watch (its replica has no lease signal), awake or stopping, whose
-//     replica reports its lease lost has its generations killed once, its
+//     residentPoll rather than the sweep's 30 s. A resident, or a
+//     hibernating rootfs entry with a one-shot unit that may run, with no
+//     lease watch (its replica has no lease signal), awake or stopping,
+//     whose replica reports its lease lost has its one-shot units killed
+//     once (Plan 6 Task 7a) and, a resident, its generations killed, its
 //     workers stopped (stopRootfsWorkersAtLoss) and its stop begun
 //     (residentLeaseLostLocked): the second line under the watch
 //     installProcLocked installs. Then superviseRootfsLocked (the
@@ -686,15 +688,21 @@ func (a *Service) rootfsTick() {
 		if !e.route.Rootfs() {
 			continue
 		}
-		// The second line under the lease watch, for a resident whose
+		// The second line under the lease watch, for a resident, or a
+		// hibernating rootfs entry with a one-shot unit that may run, whose
 		// replica has no lease signal (no watch was installed): awake or
-		// already stopping, fenced or not, a lost lease kills its
-		// generations once (residentLeaseLostLocked).
-		if e.route.Resident() && e.ownerDone == nil && !e.ownerKilled && e.rep != nil &&
+		// already stopping, fenced or not, a lost lease kills its one-shot
+		// units and a resident's generations once
+		// (residentLeaseLostLocked), each off a.mu.
+		if e.route.Rootfs() && (e.route.Resident() || oneShotHoldsLocked(e)) && e.ownerDone == nil && !e.ownerKilled && e.rep != nil &&
 			(e.state == actAwake || e.state == actStopping) {
 			if err := e.rep.Err(); err != nil {
 				e.ownerKilled = true
-				if gens := a.residentLeaseLostLocked(e, err); gens != nil {
+				gens, oneShots := a.residentLeaseLostLocked(e, err)
+				for _, f := range oneShots {
+					go f()
+				}
+				if gens != nil {
 					go a.killResidentGens(e.route, gens)
 					go a.stopRootfsWorkersAtLoss(e) // [pf W1.10]
 				}
@@ -833,11 +841,14 @@ var _ residentOwnership = (*lease.Replicator)(nil)
 // residentDrainBudget is the safe time a graceful stop needs: the next-due
 // probe (5 s), the SIGTERM drain (actStopTimeout, 20 s) and the proof. With
 // less than this left before the safety deadline the resident is stopped at
-// once; a var so tests can shrink it.
+// once; a var so tests can shrink it, before they build their Service
+// (New copies it to Service.drainBudget, which the watch reads).
 var residentDrainBudget = 30 * time.Second
 
 // watchResidentLeaseLocked starts e's lease watch. Only installProcLocked
-// calls it, as a resident process is installed, so the watch exists before
+// calls it, as a rootfs process is installed (a resident's, and since Plan
+// 6 Task 7a a hibernating rootfs row's too, whose one-shot units the
+// watch reaches), so the watch exists before
 // any transition after the install can stop the entry. Idempotent: a swap's
 // successor keeps the entry's one watch. A replica without the lease's
 // signal is left to the tick's rep.Err check. The watch is held through
@@ -853,12 +864,14 @@ func (a *Service) watchResidentLeaseLocked(e *actEntry) {
 	go a.watchResidentLease(e, sig, done)
 }
 
-// watchResidentLease is one resident's lease watch: the safe deadline is read
-// again whenever it was due to fall inside the drain budget (a renewal may
-// have moved it); once it does, a graceful stop begins (StopLeaseLost) if
-// the entry is still awake; at loss, whatever the entry's state (awake,
-// stopping, a drain stalled), its generations are killed at once, and the
-// stop path's proof still decides when the lease goes.
+// watchResidentLease is one rootfs entry's lease watch: the safe deadline
+// is read again whenever it was due to fall inside the drain budget (a
+// renewal may have moved it); once it does, its one-shot units are stopped
+// and a resident's graceful stop begins (StopLeaseLost) if the entry is
+// still awake (residentLeaseShort); at loss, whatever the entry's state
+// (awake, stopping, a drain stalled), its one-shot units and a resident's
+// generations are killed at once (residentLeaseLost), and the stop path's
+// proof still decides when the lease goes.
 func (a *Service) watchResidentLease(e *actEntry, sig residentOwnership, done <-chan struct{}) {
 	draining := false
 	for {
@@ -871,11 +884,11 @@ func (a *Service) watchResidentLease(e *actEntry, sig residentOwnership, done <-
 		var due <-chan time.Time
 		if !draining {
 			left := time.Until(until)
-			if left <= residentDrainBudget {
+			if left <= a.drainBudget {
 				draining = true
 				a.residentLeaseShort(e, left)
 			} else {
-				t = time.NewTimer(left - residentDrainBudget)
+				t = time.NewTimer(left - a.drainBudget)
 				due = t.C
 			}
 		}
@@ -908,56 +921,89 @@ func stopTimer(t *time.Timer) {
 	}
 }
 
-// residentLeaseShort begins e's graceful stop when the lease's safe time
-// left (left) can no longer wait: renewals are not landing, and a drain
-// begun later would outlast the deadline.
+// residentLeaseShort is the watch's answer when the lease's safe time left
+// (left) can no longer wait: renewals are not landing, and a drain begun
+// later would outlast the deadline. Every one-shot unit of e that may run
+// is stopped now, off a.mu, whatever e's state (awake or already stopping,
+// resident or hibernating: Plan 6 Task 7a, C7), and a resident that is
+// still awake begins its graceful stop.
 func (a *Service) residentLeaseShort(e *actEntry, left time.Duration) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.entries[e.host] != e || e.state != actAwake {
+	if a.entries[e.host] != e {
+		a.mu.Unlock()
 		return
 	}
-	log.Printf("activator: %s: its lease is not renewing and is safe for %s more; stopping it while a drain still fits", e.host, left.Round(time.Millisecond))
-	a.beginStopLocked(e, StopLeaseLost)
+	oneShots := a.stopOneShotsAtLeaseLocked(e, e.route, false)
+	if len(oneShots) > 0 {
+		log.Printf("activator: %s: its lease is not renewing and is safe for %s more; stopping its commands", e.host, left.Round(time.Millisecond))
+	}
+	if e.route.Resident() && e.state == actAwake {
+		log.Printf("activator: %s: its lease is not renewing and is safe for %s more; stopping it while a drain still fits", e.host, left.Round(time.Millisecond))
+		a.beginStopLocked(e, StopLeaseLost)
+	}
+	a.mu.Unlock()
+	for _, f := range oneShots {
+		go f()
+	}
 }
 
-// residentLeaseLost is the loss itself: e is stopped if it is still awake,
-// and every generation it has is killed and proven gone, off a.mu.
+// residentLeaseLost is the loss itself, off a.mu: every one-shot unit of
+// e that may run is killed (Plan 6 Task 7a, Call A1), and a resident is
+// stopped if it is still awake and every generation it has is killed and
+// proven gone.
 //
-// Its workers are stopped at the same moment, beside the kills and
-// without waiting for the entry's stop [pf W1.10]: root kills only a
+// A resident's workers are stopped at the same moment, beside the kills
+// and without waiting for the entry's stop [pf W1.10]: root kills only a
 // generation, so each is stopped and proven gone (stopRootfsWorkersAtLoss).
 func (a *Service) residentLeaseLost(e *actEntry, err error) {
 	a.mu.Lock()
-	gens := a.residentLeaseLostLocked(e, err)
+	gens, oneShots := a.residentLeaseLostLocked(e, err)
 	rt := e.route
 	a.mu.Unlock()
+	var wg sync.WaitGroup
+	for _, f := range oneShots {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			f()
+		}()
+	}
 	if gens != nil {
-		var wg sync.WaitGroup
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			a.stopRootfsWorkersAtLoss(e)
 		}()
 		a.killResidentGens(rt, gens)
-		wg.Wait()
 	}
+	wg.Wait()
 }
 
-// residentLeaseLostLocked begins e's stop for a lost lease (if it is still
-// awake), cancels its generation attempts, and returns every generation
-// number the entry has (the current one and each operation member's) for
-// killResidentGens; nil when e is no longer the host's entry. The caller
-// holds a.mu.
-func (a *Service) residentLeaseLostLocked(e *actEntry, err error) []uint64 {
+// residentLeaseLostLocked is the loss for e under a.mu. oneShots is one
+// kill func per one-shot unit of e that may run, whatever e's state
+// (stopOneShotsAtLeaseLocked, kill true), for the caller to run off a.mu.
+// For a resident it also begins e's stop (if it is still awake), cancels
+// its generation attempts, and returns in gens every generation number the
+// entry has (the current one and each operation member's) for
+// killResidentGens. gens is nil for a hibernating entry (its generations
+// stay the sweep's: its rep.Err stop) and, with oneShots, for an entry
+// that is no longer the host's. The caller holds a.mu.
+func (a *Service) residentLeaseLostLocked(e *actEntry, err error) (gens []uint64, oneShots []func()) {
 	if a.entries[e.host] != e {
-		return nil
+		return nil, nil
+	}
+	oneShots = a.stopOneShotsAtLeaseLocked(e, e.route, true)
+	if !e.route.Resident() {
+		if len(oneShots) > 0 {
+			log.Printf("activator: LEASE LOST for %s (%v); killing its commands", e.host, err)
+		}
+		return nil, oneShots
 	}
 	log.Printf("activator: LEASE LOST for always-on %s (%v); killing it", e.host, err)
 	if e.state == actAwake {
 		a.beginStopLocked(e, StopLeaseLost)
 	}
-	gens := []uint64{}
+	gens = []uint64{}
 	if e.gen.N != 0 {
 		gens = append(gens, e.gen.N)
 	}
@@ -969,7 +1015,7 @@ func (a *Service) residentLeaseLostLocked(e *actEntry, err error) []uint64 {
 			gens = append(gens, n)
 		}
 	}
-	return gens
+	return gens, oneShots
 }
 
 // killResidentGens kills each generation outright through the backend's

@@ -104,6 +104,7 @@ func rootfsFixture(t *testing.T) *rootfsBox {
 			release.ProcessWeb:     {Command: []string{"/app/serve"}, WorkingDir: "/app", Env: map[string]string{"PATH": "/app/bin:/usr/local/bundle/bin:/usr/bin", "RAILS_ENV": "production"}},
 			"jobs":                 {Command: []string{"/app/jobs"}},
 			release.ProcessRelease: {Command: []string{"/app/migrate"}, WorkingDir: "/app", Env: map[string]string{"PATH": "/app/bin:/usr/bin"}},
+			release.ProcessConsole: {Command: []string{"/app/bin/rails", "console"}, WorkingDir: "/app", Env: map[string]string{"PATH": "/app/bin:/usr/bin"}},
 		}}
 	f.restageManifest(t, func(*release.Manifest) {})
 	return f
@@ -500,6 +501,8 @@ func (f *rootfsBox) unitFor(role string) string {
 		return WorkerUnitName(f.host, "jobs")
 	case "cmd":
 		return RootfsUnitName(RoleCmd, f.host)
+	case "tty":
+		return RootfsUnitName(RoleTTY, f.host)
 	}
 	return RootfsUnitName(RoleRun, f.host)
 }
@@ -520,6 +523,8 @@ func roleOf(role string) Role {
 		return RoleWorker
 	case "cmd":
 		return RoleCmd
+	case "tty":
+		return RoleTTY
 	}
 	return RoleRun
 }
@@ -535,6 +540,8 @@ func (f *rootfsBox) startRole(t *testing.T, role string) (int, string) {
 		return f.post(t, "/start", q)
 	case "cmd":
 		return f.post(t, "/cmd", f.cmdQuery("release", nil))
+	case "tty":
+		return f.post(t, "/tty", f.cmdQuery(release.ProcessConsole, nil))
 	}
 	return f.post(t, "/start", f.startQuery(RoleRun, release.ProcessWeb, 0))
 }
@@ -1688,7 +1695,7 @@ func TestCmdStatusRefusesARoleOtherThanCmd(t *testing.T) {
 	f.srv.cmdWaitBound = 50 * time.Millisecond
 	var st CmdStatus
 	for _, rt := range []string{"rootfs", ""} {
-		for _, role := range []string{"worker", "run", "seed", "sidecar", "nonsense"} {
+		for _, role := range []string{"worker", "run", "seed", "sidecar", "tty", "nonsense"} {
 			q := url.Values{"invocation": {x}, "role": {role}}
 			if rt != "" {
 				q.Set("runtime", rt)
@@ -1781,55 +1788,84 @@ func TestRootfsGenStartLeavesAPopulatedSliceAlone(t *testing.T) {
 func TestRootfsJITReleaseStartsWithoutMDWEAndANonJITWithIt(t *testing.T) {
 	for _, role := range []string{"run", "gen", "worker", "cmd"} {
 		for _, jit := range []bool{true, false} {
-			t.Run(fmt.Sprintf("%s/jit=%v", role, jit), func(t *testing.T) {
-				f := rootfsFixture(t)
-				f.warm(t)
-				f.restageManifest(t, func(m *release.Manifest) { m.JIT = jit })
-				unit := f.unitFor(role)
-				// A stale drop-in from an earlier jit release of this app.
-				if !jit {
-					f.plantJITDropIn(t, unit)
-				}
-				f.answerStart(t, unit, jit)
-				if status, body := f.startRole(t, role); status != 200 {
-					t.Fatalf("start: %d %s", status, body)
-				}
-				_, err := os.Stat(filepath.Join(f.srv.DropInDir, unit+".d", JITDropInName))
-				if jit && err != nil {
-					t.Errorf("jit release: no %s for %s", JITDropInName, unit)
-				}
-				if !jit && err == nil {
-					t.Errorf("non-jit release: %s left for %s", JITDropInName, unit)
-				}
-				if jit {
-					if got, _ := os.ReadFile(filepath.Join(f.srv.DropInDir, unit+".d", JITDropInName)); string(got) != JITDropIn {
-						t.Errorf("jit drop-in:\n%s", got)
-					}
-				}
-				f.ctl.mustHaveCallsInOrder(t, "daemon-reload", "start")
-				l := f.readLaunch(t, RootfsExeDir(f.srv.ExeRoot, f.keyFor(role), roleOf(role)))
-				if l.JIT != jit {
-					t.Errorf("launch.json jit = %v", l.JIT)
-				}
-				// A second start that changes no file does not reload (wake
-				// latency). A cmd or worker unit must be stopped first (a
-				// loaded one is refused), and a stop of a jit unit deletes
-				// its jit drop-in, which the next start owes a reload for.
-				mark := f.ctl.callCount()
-				if role == "cmd" || role == "worker" {
-					if status, body := f.stopRole(t, role); status != 204 {
-						t.Fatalf("stop: %d %s", status, body)
-					}
-				}
-				if status, body := f.startRole(t, role); status != 200 {
-					t.Fatalf("second start: %d %s", status, body)
-				}
-				if jit && (role == "cmd" || role == "worker") {
-					f.ctl.mustHaveCallsInOrderFrom(t, mark, "daemon-reload", "start")
-				} else {
-					f.ctl.mustNotHaveCallFrom(t, mark, "daemon-reload")
-				}
-			})
+			t.Run(fmt.Sprintf("%s/jit=%v", role, jit), func(t *testing.T) { rootfsJITStartCase(t, role, jit) })
+		}
+	}
+}
+
+// R11: a session of a jit release runs without MemoryDenyWriteExecute, like
+// every other process of it, through Plan 2's own start path: the same
+// assertions as the cmd role's, so the two cannot drift.
+func TestRootfsTTYStartFollowsTheReleasesJIT(t *testing.T) {
+	for _, jit := range []bool{true, false} {
+		t.Run(fmt.Sprintf("jit=%v", jit), func(t *testing.T) { rootfsJITStartCase(t, "tty", jit) })
+	}
+}
+
+// rootfsJITStartCase is one role's jit start: the drop-in written for a jit
+// release and removed for a non-jit one, the reload before the start, the
+// launch's jit, the post-start check passing on the effective property, and
+// a second start reloading only when a stop removed a jit drop-in.
+func rootfsJITStartCase(t *testing.T, role string, jit bool) {
+	t.Helper()
+	oneShot := role == "cmd" || role == "tty" || role == "worker"
+	f := rootfsFixture(t)
+	f.warm(t)
+	f.restageManifest(t, func(m *release.Manifest) { m.JIT = jit })
+	unit := f.unitFor(role)
+	// A stale drop-in from an earlier jit release of this app.
+	if !jit {
+		f.plantJITDropIn(t, unit)
+	}
+	f.answerStart(t, unit, jit)
+	if status, body := f.startRole(t, role); status != 200 {
+		t.Fatalf("start: %d %s", status, body)
+	}
+	_, err := os.Stat(filepath.Join(f.srv.DropInDir, unit+".d", JITDropInName))
+	if jit && err != nil {
+		t.Errorf("jit release: no %s for %s", JITDropInName, unit)
+	}
+	if !jit && err == nil {
+		t.Errorf("non-jit release: %s left for %s", JITDropInName, unit)
+	}
+	if jit {
+		if got, _ := os.ReadFile(filepath.Join(f.srv.DropInDir, unit+".d", JITDropInName)); string(got) != JITDropIn {
+			t.Errorf("jit drop-in:\n%s", got)
+		}
+	}
+	f.ctl.mustHaveCallsInOrder(t, "daemon-reload", "start")
+	f.ctl.mustHaveCall(t, rootfsPostStartShow+" "+unit)
+	l := f.readLaunch(t, RootfsExeDir(f.srv.ExeRoot, f.keyFor(role), roleOf(role)))
+	if l.JIT != jit {
+		t.Errorf("launch.json jit = %v", l.JIT)
+	}
+	// A second start that changes no file does not reload (wake
+	// latency). A cmd, tty or worker unit must be stopped first (a
+	// loaded one is refused), and a stop of a jit unit deletes its jit
+	// drop-in, which the next start owes a reload for.
+	mark := f.ctl.callCount()
+	if oneShot {
+		if status, body := f.stopRole(t, role); status != 204 {
+			t.Fatalf("stop: %d %s", status, body)
+		}
+	}
+	if status, body := f.startRole(t, role); status != 200 {
+		t.Fatalf("second start: %d %s", status, body)
+	}
+	if jit && oneShot {
+		f.ctl.mustHaveCallsInOrderFrom(t, mark, "daemon-reload", "start")
+	} else {
+		f.ctl.mustNotHaveCallFrom(t, mark, "daemon-reload")
+	}
+	// The effective-property check is the same one: a session whose loaded
+	// MemoryDenyWriteExecute disagrees with the release is stopped, 502.
+	if role == "tty" {
+		if status, body := f.stopRole(t, role); status != 204 {
+			t.Fatalf("stop: %d %s", status, body)
+		}
+		f.answerStart(t, unit, !jit)
+		if status, body := f.startRole(t, role); status != 502 || !strings.Contains(body, "MemoryDenyWriteExecute") {
+			t.Errorf("a session whose effective property disagrees: %d %s, want 502", status, body)
 		}
 	}
 }
@@ -1888,28 +1924,54 @@ func TestRootfsJITComesOnlyFromTheStagedManifest(t *testing.T) {
 // property changes only on daemon-reload.
 func TestRootfsNonJITStartAfterJITCleanupReloads(t *testing.T) {
 	for _, role := range []string{"run", "worker", "cmd"} {
-		t.Run(role, func(t *testing.T) {
-			f := rootfsFixture(t)
-			f.loadedJIT(t)
-			unit := f.unitFor(role)
-			f.restageManifest(t, func(m *release.Manifest) { m.JIT = true })
-			if status, body := f.startRole(t, role); status != 200 {
-				t.Fatalf("jit start: %d %s", status, body)
-			}
-			if status, body := f.stopRole(t, role); status != 204 {
-				t.Fatalf("stop: %d %s", status, body)
-			}
-			if _, err := os.Stat(filepath.Join(f.srv.DropInDir, unit+".d", JITDropInName)); err == nil {
-				t.Fatal("the stop left the jit drop-in")
-			}
-			mark := f.ctl.callCount()
-			f.restageManifest(t, func(m *release.Manifest) { m.JIT = false })
-			if status, body := f.startRole(t, role); status != 200 {
-				t.Fatalf("non-jit start after cleanup: %d %s (it started on the cached jit setting)", status, body)
-			}
-			f.ctl.mustHaveCallsInOrderFrom(t, mark, "daemon-reload", "start")
-		})
+		t.Run(role, func(t *testing.T) { rootfsNonJITAfterJITCase(t, role) })
 	}
+}
+
+// Astra R2 finding 1 for sessions: the tty unit's name is reused across
+// sessions, so a non-jit session after a jit one is the same stale-load
+// case, covered by the same owed reload.
+func TestRootfsTTYNonJITSessionAfterAJITOneReloads(t *testing.T) {
+	rootfsNonJITAfterJITCase(t, "tty")
+}
+
+// rootfsNonJITAfterJITCase is one role's jit start, its stop (which removes
+// the jit drop-in and does not reload), then a non-jit start of the same
+// unit name, on the loaded-configuration model: it must reload before it
+// starts, and pass the post-start check with MemoryDenyWriteExecute=yes.
+func rootfsNonJITAfterJITCase(t *testing.T, role string) {
+	t.Helper()
+	f := rootfsFixture(t)
+	f.loadedJIT(t)
+	unit := f.unitFor(role)
+	f.restageManifest(t, func(m *release.Manifest) { m.JIT = true })
+	if status, body := f.startRole(t, role); status != 200 {
+		t.Fatalf("jit start: %d %s", status, body)
+	}
+	mark := f.ctl.callCount()
+	if status, body := f.stopRole(t, role); status != 204 {
+		t.Fatalf("stop: %d %s", status, body)
+	}
+	f.ctl.mustNotHaveCallFrom(t, mark, "daemon-reload")
+	if _, err := os.Stat(filepath.Join(f.srv.DropInDir, unit+".d", JITDropInName)); err == nil {
+		t.Fatal("the stop left the jit drop-in")
+	}
+	mark = f.ctl.callCount()
+	f.restageManifest(t, func(m *release.Manifest) { m.JIT = false })
+	if status, body := f.startRole(t, role); status != 200 {
+		t.Fatalf("non-jit start after cleanup: %d %s (it started on the cached jit setting)", status, body)
+	}
+	f.ctl.mustHaveCallsInOrderFrom(t, mark, "daemon-reload", "start")
+	if got := f.mdwe(unit); got != "yes" {
+		t.Errorf("the non-jit start runs with MemoryDenyWriteExecute=%s", got)
+	}
+}
+
+// mdwe is the model's effective MemoryDenyWriteExecute for unit now.
+func (f *rootfsBox) mdwe(unit string) string {
+	f.shared.mu.Lock()
+	defer f.shared.mu.Unlock()
+	return f.mdweLocked(unit)
 }
 
 // The owed reload is cleared only by a reload that succeeds. After a jit
@@ -2978,4 +3040,453 @@ func TestRootfsProbeFailsWithoutWhatItsUnitBinds(t *testing.T) {
 func sha256Hex(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:])
+}
+
+// The rootfs /tty start is Plan 2's rootfs /cmd branch on the tty role's
+// unit and layout (D3): a declared process (console) or an argv body,
+// validated and resolved by the same rule; web is refused.
+func TestRootfsRowStartsTheRootfsTTYUnit(t *testing.T) {
+	f := rootfsFixture(t)
+	unit := RootfsUnitName(RoleTTY, f.host)
+	status, body := f.post(t, "/tty", f.cmdQuery(release.ProcessConsole, nil))
+	if status != 200 {
+		t.Fatalf("tty console: %d %s", status, body)
+	}
+	var resp StartResponse
+	if err := json.Unmarshal([]byte(body), &resp); err != nil || len(resp.InvocationID) != 32 {
+		t.Errorf("response %s: %v", body, err)
+	}
+	f.ctl.mustHaveCallsInOrder(t, "start --no-block "+unit, rootfsPostStartShow+" "+unit)
+	for _, other := range []string{UnitName(RoleTTY, f.host), UnitName(RoleCmd, f.host), RootfsUnitName(RoleCmd, f.host)} {
+		f.ctl.mustNotHaveCall(t, "start --no-block "+other)
+	}
+	ttyDir := RootfsExeDir(f.srv.ExeRoot, provision.InstanceID(f.host), RoleTTY)
+	l := f.readLaunch(t, ttyDir)
+	if l.Process != release.ProcessConsole || !reflect.DeepEqual(l.Argv, []string{"/app/bin/rails", "console"}) || l.Host != f.host || l.Digest != f.digest {
+		t.Errorf("console launch = %+v", l)
+	}
+	if got, err := os.Readlink(filepath.Join(ttyDir, RootfsExeImage)); err != nil || got != f.imagePath {
+		t.Errorf("rootfs/tty/image = %q (%v)", got, err)
+	}
+	if exists(RootfsExeDir(f.srv.ExeRoot, provision.InstanceID(f.host), RoleCmd)) {
+		t.Error("a session's start laid out rootfs/cmd/")
+	}
+	// An argv body (carlos run -it): the cmd launch shape.
+	f = rootfsFixture(t)
+	if status, body := f.post(t, "/tty", f.cmdQuery("", []string{"bin/rails", "db:migrate:status"})); status != 200 {
+		t.Fatalf("tty argv: %d %s", status, body)
+	}
+	l = f.readLaunch(t, RootfsExeDir(f.srv.ExeRoot, provision.InstanceID(f.host), RoleTTY))
+	if l.Process != "cmd" || !reflect.DeepEqual(l.Argv, []string{"bin/rails", "db:migrate:status"}) {
+		t.Errorf("argv launch = %+v", l)
+	}
+	// The refusals are the cmd role's, before anything starts.
+	for _, bad := range []struct {
+		process string
+		argv    []string
+		status  int
+		want    string
+	}{{release.ProcessWeb, nil, 403, "web is the run role's process, not a tty's"}, {"", nil, 400, "process"}, {release.ProcessConsole, []string{"x"}, 400, "process"}, {"cron", nil, 403, "cron is not a process this release declares"}} {
+		f := rootfsFixture(t)
+		status, body := f.post(t, "/tty", f.cmdQuery(bad.process, bad.argv))
+		if status != bad.status || !strings.Contains(body, bad.want) {
+			t.Errorf("tty process=%q argv=%v: %d %q, want %d with %q", bad.process, bad.argv, status, body, bad.status, bad.want)
+		}
+		f.ctl.mustNotHaveCall(t, "start")
+		if exists(RootfsExeDir(f.srv.ExeRoot, provision.InstanceID(f.host), RoleTTY)) {
+			t.Errorf("tty process=%q argv=%v: a refused session laid out rootfs/tty/", bad.process, bad.argv)
+		}
+	}
+	// A binary row is never started from an image.
+	f = rootfsFixture(t)
+	f.srv.HostRuntime = func(string) (string, error) { return "", nil }
+	if status, _ := f.post(t, "/tty", f.cmdQuery(release.ProcessConsole, nil)); status != 403 {
+		t.Errorf("a rootfs session on a binary row answered %d, want 403", status)
+	}
+	f.ctl.mustNotHaveCall(t, "start")
+	// process= on a binary request (no runtime) is refused.
+	if status, body := f.post(t, "/tty", url.Values{"host": {f.host}, "memory_max": {strconv.FormatInt(cgroup.TierChildren.MemoryMax, 10)}, "process": {release.ProcessConsole}}); status != 400 {
+		t.Errorf("a binary session naming a process answered %d %s, want 400", status, body)
+	}
+}
+
+// Rev 2 P1-2: a declared process keeps its own env and working directory;
+// an argv with the same command gets web's.
+func TestRootfsTTYDeclaredProcessKeepsItsEnvAndDir(t *testing.T) {
+	f := rootfsFixture(t)
+	f.restageManifest(t, func(m *release.Manifest) {
+		m.Processes[release.ProcessWeb] = release.Process{Command: []string{"/app/bin/rails", "console"}, WorkingDir: "/app", Env: map[string]string{"PATH": "/app/bin:/usr/bin", "RAILS_ENV": "production"}}
+		m.Processes[release.ProcessConsole] = release.Process{Command: []string{"/app/bin/rails", "console"}, WorkingDir: "/srv/console", Env: map[string]string{"PATH": "/srv/console/bin:/usr/bin", "RAILS_ENV": "console"}}
+	})
+	dir := RootfsExeDir(f.srv.ExeRoot, provision.InstanceID(f.host), RoleTTY)
+	if status, body := f.post(t, "/tty", f.cmdQuery(release.ProcessConsole, nil)); status != 200 {
+		t.Fatalf("tty console: %d %s", status, body)
+	}
+	l := f.readLaunch(t, dir)
+	if l.Process != release.ProcessConsole || l.WorkingDir != "/srv/console" || l.Env["RAILS_ENV"] != "console" || l.Env["PATH"] != "/srv/console/bin:/usr/bin" {
+		t.Errorf("console launch = %+v, want the console's env and working_dir", l)
+	}
+	if status, body := f.stopRole(t, "tty"); status != 204 {
+		t.Fatalf("stop: %d %s", status, body)
+	}
+	if status, body := f.post(t, "/tty", f.cmdQuery("", []string{"/app/bin/rails", "console"})); status != 200 {
+		t.Fatalf("tty argv: %d %s", status, body)
+	}
+	l = f.readLaunch(t, dir)
+	if l.Process != "cmd" || l.WorkingDir != "/app" || l.Env["RAILS_ENV"] != "production" || l.Env["PATH"] != "/app/bin:/usr/bin" {
+		t.Errorf("argv launch = %+v, want web's env and working_dir", l)
+	}
+}
+
+// A session's stop names the rootfs tty unit, takes rootfs/tty/ and the
+// unit's jit drop-in through the proof, and leaves rootfs/cmd/ alone.
+func TestRootfsTTYStopNamesTheTTYUnit(t *testing.T) {
+	f := rootfsFixture(t)
+	ttyUnit, cmdUnit := RootfsUnitName(RoleTTY, f.host), RootfsUnitName(RoleCmd, f.host)
+	if status, body := f.startRole(t, "cmd"); status != 200 {
+		t.Fatalf("cmd: %d %s", status, body)
+	}
+	if status, body := f.startRole(t, "tty"); status != 200 {
+		t.Fatalf("tty beside a running cmd: %d %s", status, body)
+	}
+	if status, body := f.startRole(t, "tty"); status != 409 {
+		t.Fatalf("tty while tty runs: %d %s, want 409", status, body)
+	}
+	f.plantJITDropIn(t, ttyUnit)
+	f.plantJITDropIn(t, cmdUnit)
+	iid := provision.InstanceID(f.host)
+	q := url.Values{"host": {f.host}, "role": {"tty"}, "runtime": {"rootfs"}}
+	if status, body := f.post(t, "/stop", q); status != 204 {
+		t.Fatalf("stop: %d %s", status, body)
+	}
+	if status, body := f.post(t, "/reset", q); status != 204 {
+		t.Fatalf("reset: %d %s", status, body)
+	}
+	f.ctl.mustHaveCall(t, "stop "+ttyUnit)
+	f.ctl.mustHaveCall(t, "reset-failed "+ttyUnit)
+	for _, other := range []string{cmdUnit, UnitName(RoleTTY, f.host), UnitName(RoleCmd, f.host)} {
+		f.ctl.mustNotHaveCall(t, "stop "+other)
+		f.ctl.mustNotHaveCall(t, "reset-failed "+other)
+	}
+	if exists(RootfsExeDir(f.srv.ExeRoot, iid, RoleTTY)) {
+		t.Error("rootfs/tty/ survived the session's stop")
+	}
+	if exists(filepath.Join(f.srv.DropInDir, ttyUnit+".d", JITDropInName)) {
+		t.Error("the tty unit's jit drop-in survived its stop")
+	}
+	if !exists(RootfsExeDir(f.srv.ExeRoot, iid, RoleCmd)) {
+		t.Error("a session's stop removed rootfs/cmd/")
+	}
+	if !exists(filepath.Join(f.srv.DropInDir, cmdUnit+".d", JITDropInName)) {
+		t.Error("a session's stop removed the cmd unit's jit drop-in")
+	}
+	// And the cmd stop leaves a session's layout alone.
+	if status, body := f.startRole(t, "tty"); status != 200 {
+		t.Fatalf("tty again: %d %s", status, body)
+	}
+	if status, body := f.stopRole(t, "cmd"); status != 204 {
+		t.Fatalf("cmd stop: %d %s", status, body)
+	}
+	if exists(RootfsExeDir(f.srv.ExeRoot, iid, RoleCmd)) {
+		t.Error("rootfs/cmd/ survived the command's stop")
+	}
+	if !exists(RootfsExeDir(f.srv.ExeRoot, iid, RoleTTY)) {
+		t.Error("a command's stop removed rootfs/tty/")
+	}
+	// An unproven tty stop keeps its files and answers 502.
+	f.ctl.set("show -p ActiveState --value "+ttyUnit, "active\n")
+	f.srv.cgroupWaitBudget = 50 * time.Millisecond
+	if status, body := f.post(t, "/stop", q); status != 502 || !strings.Contains(body, "termination unproven") {
+		t.Errorf("an unproven tty stop: %d %s, want 502", status, body)
+	}
+	if !exists(RootfsExeDir(f.srv.ExeRoot, iid, RoleTTY)) {
+		t.Error("an unproven tty stop removed rootfs/tty/")
+	}
+}
+
+// PF-7 on the rootfs branch: a rootfs cmd start held mid-flight does not
+// hold up a rootfs session's start on the same host.
+func TestRootfsTTYAndCmdLocksAreSeparate(t *testing.T) {
+	f := rootfsFixture(t)
+	f.warm(t)
+	entered, release := holdStart(t, f.ctl)
+	cmdDone := make(chan int, 1)
+	go func() { s, _ := f.startRole(t, "cmd"); cmdDone <- s }()
+	awaitEntered(t, entered)
+	ttyDone := make(chan int, 1)
+	go func() { s, _ := f.startRole(t, "tty"); ttyDone <- s }()
+	select {
+	case code := <-ttyDone:
+		if code != 200 {
+			t.Errorf("rootfs tty beside a held rootfs cmd start: %d", code)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("a rootfs session start waited behind a rootfs cmd start's lock")
+	}
+	release()
+	if code := <-cmdDone; code != 200 {
+		t.Errorf("the held rootfs cmd start: %d", code)
+	}
+}
+
+// PF-6: the fifth verb. The rootfs session poll reads the rootfs tty unit
+// and never the binary tty unit or either cmd unit.
+func TestTTYStatusRootfsPollsTheRootfsTTYUnit(t *testing.T) {
+	f := rootfsFixture(t)
+	c := f.client(t)
+	ctx := context.Background()
+	x := strings.Repeat("ab", 16)
+	fields := cmdShowAll + " "
+	f.ctl.set(fields+RootfsUnitName(RoleTTY, f.host), "InvocationID="+x+"\nActiveState=inactive\nSubState=dead\nResult=success\nExecMainStatus=0\nExecMainCode=exited\n")
+	for _, other := range []string{UnitName(RoleTTY, f.host), UnitName(RoleCmd, f.host), RootfsUnitName(RoleCmd, f.host)} {
+		f.ctl.set(fields+other, "InvocationID="+x+"\nActiveState=active\nSubState=running\nResult=success\nExecMainStatus=0\nExecMainCode=0\n")
+	}
+	f.srv.cmdWaitBound = 50 * time.Millisecond
+	st, err := c.TTYStatusRootfs(ctx, f.host, x)
+	if err != nil || st.State != CmdDone {
+		t.Fatalf("TTYStatusRootfs = %+v, %v, want done", st, err)
+	}
+	f.ctl.mustHaveCall(t, fields+RootfsUnitName(RoleTTY, f.host))
+	for _, other := range []string{UnitName(RoleTTY, f.host), UnitName(RoleCmd, f.host), RootfsUnitName(RoleCmd, f.host)} {
+		f.ctl.mustNotHaveCall(t, fields+other)
+	}
+	// The other three verbs each read their own unit.
+	for _, c2 := range []struct {
+		poll func() (CmdStatus, error)
+		unit string
+	}{
+		{func() (CmdStatus, error) { return c.TTYStatus(ctx, f.host, x) }, UnitName(RoleTTY, f.host)},
+		{func() (CmdStatus, error) { return c.CmdStatus(ctx, f.host, x) }, UnitName(RoleCmd, f.host)},
+		{func() (CmdStatus, error) { return c.CmdStatusRootfs(ctx, f.host, x) }, RootfsUnitName(RoleCmd, f.host)},
+	} {
+		f.ctl.reset()
+		if st, err := c2.poll(); err != nil || st.State != CmdRunning {
+			t.Errorf("poll of %s = %+v, %v, want running", c2.unit, st, err)
+		}
+		f.ctl.mustHaveCall(t, fields+c2.unit)
+	}
+}
+
+// Every tty client verb reaches the real parser, and root's 403 on the
+// rootfs session start is ErrStagedImage, as CmdRootfs's is.
+func TestClientTTYRootfsReachesTheRealParser(t *testing.T) {
+	f := rootfsFixture(t)
+	c := f.client(t)
+	ctx := context.Background()
+	img := f.img(release.ProcessConsole)
+	inv, err := c.TTYRootfs(ctx, f.host, cgroup.TierChildren.MemoryMax, img)
+	if err != nil || len(inv) != 32 {
+		t.Fatalf("TTYRootfs: %q %v", inv, err)
+	}
+	f.ctl.mustHaveCall(t, "start --no-block "+RootfsUnitName(RoleTTY, f.host))
+	if err := c.StopRootfs(ctx, f.host, RoleTTY, 0, "", false); err != nil {
+		t.Fatalf("StopRootfs(tty): %v", err)
+	}
+	f.ctl.mustHaveCall(t, "stop "+RootfsUnitName(RoleTTY, f.host))
+	if inv, err := c.TTYRootfs(ctx, f.host, cgroup.TierChildren.MemoryMax, StagedImage{Path: f.imagePath, Version: rootfsVer, Digest: f.digest, Argv: []string{"bin/rails", "console"}}); err != nil || len(inv) != 32 {
+		t.Fatalf("TTYRootfs argv: %q %v", inv, err)
+	}
+	if err := c.StopRootfs(ctx, f.host, RoleTTY, 0, "", false); err != nil {
+		t.Fatalf("StopRootfs(tty): %v", err)
+	}
+	bad := img
+	bad.Digest = strings.Repeat("0", 64)
+	if _, err := c.TTYRootfs(ctx, f.host, cgroup.TierChildren.MemoryMax, bad); !errors.Is(err, ErrStagedImage) {
+		t.Errorf("TTYRootfs with a bad digest: %v, want ErrStagedImage", err)
+	}
+	web := img
+	web.Process = release.ProcessWeb
+	if _, err := c.TTYRootfs(ctx, f.host, cgroup.TierChildren.MemoryMax, web); !errors.Is(err, ErrStagedImage) {
+		t.Errorf("TTYRootfs of web: %v, want ErrStagedImage", err)
+	}
+	both := img
+	both.Argv = []string{"x"}
+	if _, err := c.TTYRootfs(ctx, f.host, cgroup.TierChildren.MemoryMax, both); !errors.Is(err, ErrStartRefused) {
+		t.Errorf("TTYRootfs with a process and an argv: %v, want ErrStartRefused (400)", err)
+	}
+}
+
+// The sweep lists both tty templates and takes each one's files: the
+// binary session's tty-app and tty-live, the rootfs session's rootfs/tty/
+// and its jit drop-in.
+func TestSweepCoversTTYUnits(t *testing.T) {
+	f := rootfsFixture(t)
+	const binHost = "blog.example.com"
+	binTTY, rootTTY := UnitName(RoleTTY, binHost), RootfsUnitName(RoleTTY, f.host)
+	f.ctl.set("list-units", binTTY+" loaded active running\n"+rootTTY+" loaded active running\n")
+	f.ctl.set("list-jobs", "")
+	f.ctl.set("show -p ActiveState --value", "inactive\n")
+	binIID, iid := provision.InstanceID(binHost), provision.InstanceID(f.host)
+	if err := ensureExeAs(f.srv.ExeRoot, binIID, filepath.Join(LiveDir, binHost), binHost, TTYExeApp, TTYExeLive); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureExeAs(f.srv.ExeRoot, binIID, filepath.Join(LiveDir, binHost), binHost, CmdExeApp, CmdExeLive); err != nil {
+		t.Fatal(err)
+	}
+	for _, role := range []Role{RoleTTY, RoleCmd} {
+		if err := os.MkdirAll(RootfsExeDir(f.srv.ExeRoot, iid, role), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.plantJITDropIn(t, rootTTY)
+	status, body := f.post(t, "/sweep", nil)
+	if status != 200 {
+		t.Fatalf("sweep: %d %s", status, body)
+	}
+	f.ctl.mustHaveCall(t, "stop "+binTTY)
+	f.ctl.mustHaveCall(t, "stop "+rootTTY)
+	for _, name := range []string{TTYExeApp, TTYExeLive} {
+		if _, err := os.Lstat(filepath.Join(f.srv.ExeRoot, binIID, name)); !os.IsNotExist(err) {
+			t.Errorf("%s survived the sweep (%v)", name, err)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(f.srv.ExeRoot, binIID, CmdExeApp)); err != nil {
+		t.Errorf("the sweep of a session took cmd-app: %v", err)
+	}
+	if exists(RootfsExeDir(f.srv.ExeRoot, iid, RoleTTY)) {
+		t.Error("rootfs/tty/ survived the sweep")
+	}
+	if !exists(RootfsExeDir(f.srv.ExeRoot, iid, RoleCmd)) {
+		t.Error("the sweep of a session took rootfs/cmd/")
+	}
+	if exists(filepath.Join(f.srv.DropInDir, rootTTY+".d", JITDropInName)) {
+		t.Error("the rootfs session's jit drop-in survived the sweep")
+	}
+	listed := false
+	for _, call := range f.ctl.snapshot() {
+		if strings.HasPrefix(call, "list-units") {
+			listed = true
+			for _, p := range []string{UnitPrefixTTY, UnitPrefixRootfsTTY, UnitPrefixCmd, UnitPrefixRootfsCmd} {
+				if !strings.Contains(call, p+"*.service") {
+					t.Errorf("sweep does not list %s", p)
+				}
+			}
+		}
+	}
+	if !listed {
+		t.Error("no list-units call")
+	}
+}
+
+// Plan 6 Task 7a (Call A1): the lease's kill of a one-shot unit. /stop with
+// runtime=rootfs, a one-shot role and kill=1 kills the role's rootfs unit
+// outright (SIGKILL, then stop), waits for its cgroup to empty, and only
+// then removes its layout: 204. A cgroup that stays populated answers
+// statusGenUnproven with the layout kept.
+func TestRootfsOneShotStopKills(t *testing.T) {
+	for _, role := range []string{"cmd", "tty"} {
+		t.Run(role, func(t *testing.T) {
+			f := rootfsFixture(t)
+			f.srv.cgroupWaitBudget = 100 * time.Millisecond
+			unit := RootfsUnitName(roleOf(role), f.host)
+			if status, body := f.startRole(t, role); status != 200 {
+				t.Fatalf("start %s: %d %s", role, status, body)
+			}
+			dir := RootfsExeDir(f.srv.ExeRoot, provision.InstanceID(f.host), roleOf(role))
+			if !exists(dir) {
+				t.Fatalf("no layout for the %s unit", role)
+			}
+			q := url.Values{"host": {f.host}, "role": {role}, "runtime": {"rootfs"}, "kill": {"1"}}
+
+			// Populated: the kill is unproven and the layout stays.
+			ev := filepath.Join(f.srv.CgroupRoot, parentSlices, SliceName(f.host), unit, "cgroup.events")
+			if err := os.MkdirAll(filepath.Dir(ev), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(ev, []byte("populated 1\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			from := len(f.ctl.snapshot())
+			if status, body := f.post(t, "/stop", q); status != statusGenUnproven || !strings.Contains(body, "termination unproven") {
+				t.Fatalf("an unproven kill: %d %s, want %d", status, body, statusGenUnproven)
+			}
+			f.ctl.mustHaveCallsInOrderFrom(t, from, "kill --signal=SIGKILL "+unit, "stop "+unit)
+			if !exists(dir) {
+				t.Fatal("an unproven kill removed the layout")
+			}
+
+			// The cgroup empty, but systemd still reports the unit active:
+			// the layout's proof refuses, and a kill's answer says so as
+			// statusGenUnproven, the layout kept.
+			if err := os.WriteFile(ev, []byte("populated 0\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			f.ctl.set("show -p ActiveState --value "+unit, "active\n")
+			if status, body := f.post(t, "/stop", q); status != statusGenUnproven || !strings.Contains(body, "termination unproven") {
+				t.Fatalf("a kill whose unit still reads active: %d %s, want %d", status, body, statusGenUnproven)
+			}
+			if !exists(dir) {
+				t.Fatal("a kill whose unit still reads active removed the layout")
+			}
+			f.ctl.set("show -p ActiveState --value "+unit, "inactive\n")
+
+			// Proven: the same kill removes it.
+			from = len(f.ctl.snapshot())
+			if status, body := f.post(t, "/stop", q); status != http.StatusNoContent {
+				t.Fatalf("a proven kill: %d %s, want 204", status, body)
+			}
+			f.ctl.mustHaveCallsInOrderFrom(t, from, "kill --signal=SIGKILL "+unit, "stop "+unit)
+			if exists(dir) {
+				t.Fatal("the layout survived a proven kill")
+			}
+			for _, other := range []string{UnitName(roleOf(role), f.host), RootfsGenUnitName(f.host, 2)} {
+				f.ctl.mustNotHaveCall(t, "kill --signal=SIGKILL "+other)
+			}
+		})
+	}
+}
+
+// kill=1 stays off every other stop: a rootfs worker's, a binary one-shot
+// role's, and the run unit's with no generation are 400; a generation's
+// stop takes it as before.
+func TestKillStaysOffTheOtherStops(t *testing.T) {
+	f := rootfsFixture(t)
+	for _, q := range []url.Values{
+		{"host": {f.host}, "role": {"worker"}, "worker": {"jobs"}, "runtime": {"rootfs"}, "kill": {"1"}},
+		{"host": {f.host}, "role": {"cmd"}, "kill": {"1"}},
+		{"host": {f.host}, "role": {"tty"}, "kill": {"1"}},
+		{"host": {f.host}, "role": {"run"}, "kill": {"1"}},
+		{"host": {f.host}, "role": {"run"}, "runtime": {"rootfs"}, "kill": {"1"}},
+		{"host": {f.host}, "role": {"cmd"}, "runtime": {"rootfs"}, "kill": {"true"}},
+	} {
+		before := len(f.ctl.snapshot())
+		if status, body := f.post(t, "/stop", q); status != http.StatusBadRequest || !strings.Contains(body, "kill=1 belongs to a generation stop only") {
+			t.Errorf("%v: %d %s, want 400", q, status, body)
+		}
+		if calls := f.ctl.snapshot()[before:]; len(calls) != 0 {
+			t.Errorf("%v: a refused stop asked systemd %v", q, calls)
+		}
+	}
+	if status, body := f.post(t, "/stop", url.Values{"host": {f.host}, "role": {"run"}, "gen": {"3"}, "kill": {"1"}}); status == http.StatusBadRequest {
+		t.Errorf("a generation's kill: %d %s, want it taken", status, body)
+	}
+	f.ctl.mustHaveCall(t, "kill --signal=SIGKILL "+GenUnitName(f.host, 3))
+}
+
+// The client types an unproven one-shot kill as ErrGenUnproven, as it does
+// a generation's or a worker's; an unproven plain stop of the cmd unit
+// stays a plain error.
+func TestStopRootfsTypesAnUnprovenOneShotKill(t *testing.T) {
+	f := rootfsFixture(t)
+	f.srv.cgroupWaitBudget = 100 * time.Millisecond
+	c := f.client(t)
+	ctx := context.Background()
+	if status, body := f.startRole(t, "cmd"); status != 200 {
+		t.Fatalf("cmd: %d %s", status, body)
+	}
+	unit := RootfsUnitName(RoleCmd, f.host)
+	ev := filepath.Join(f.srv.CgroupRoot, parentSlices, SliceName(f.host), unit, "cgroup.events")
+	if err := os.MkdirAll(filepath.Dir(ev), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ev, []byte("populated 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.StopRootfs(ctx, f.host, RoleCmd, 0, "", true); !errors.Is(err, ErrGenUnproven) {
+		t.Fatalf("an unproven one-shot kill: %v, want ErrGenUnproven", err)
+	}
+	f.ctl.set("show -p ActiveState --value "+unit, "active\n")
+	if err := c.StopRootfs(ctx, f.host, RoleCmd, 0, "", false); err == nil || errors.Is(err, ErrGenUnproven) {
+		t.Fatalf("an unproven plain cmd stop: %v, want a plain error", err)
+	}
 }

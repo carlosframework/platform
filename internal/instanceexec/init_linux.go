@@ -3,6 +3,7 @@
 package instanceexec
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -62,10 +63,25 @@ func scopedInit(argv0 string, argv, env []string) error {
 }
 
 func runInit(argv0 string, argv, env []string, scope func() error) error {
-	return runInitChecked(argv0, argv, env, scope, nil)
+	return runInitChecked(argv0, argv, env, nil, false, scope, nil)
 }
 
-func runInitChecked(argv0 string, argv, env []string, scope, check func() error) error {
+// runInitChecked is the init. stdio is the tenant's fds 0, 1 and 2: nil
+// keeps the init's own, as the exec this replaces did; three files are
+// given to the tenant and the init closes its copies after the fork, so
+// the tenant's are the only ones. ctty makes the tenant's fd 0 its
+// controlling terminal (the tty role); it needs stdio.
+func runInitChecked(argv0 string, argv, env []string, stdio []*os.File, ctty bool, scope, check func() error) error {
+	files := []uintptr{0, 1, 2}
+	switch {
+	case stdio != nil && len(stdio) != 3:
+		return fmt.Errorf("the tenant's stdio is three files, not %d", len(stdio))
+	case stdio != nil:
+		files = []uintptr{stdio[0].Fd(), stdio[1].Fd(), stdio[2].Fd()}
+	case ctty:
+		return errors.New("a controlling terminal needs the tenant's stdio")
+	}
+
 	// Before anything can start the tenant: a stop that arrives early is
 	// queued and forwarded, not dropped by PID 1's missing defaults.
 	sigs := make(chan os.Signal, 32)
@@ -83,10 +99,11 @@ func runInitChecked(argv0 string, argv, env []string, scope, check func() error)
 	if err := unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0); err != nil {
 		return fmt.Errorf("subreaper: %w", err)
 	}
-	// Same argv, env, cwd and stdio as the exec this replaces. Fds beyond
-	// stdio pass as they did there: anything not close-on-exec stays
-	// open across fork and exec. Setsid gives the tenant the session of
-	// its own that systemd gave the main process.
+	// Same argv, env, cwd and stdio as the exec this replaces, unless
+	// stdio was given. Fds beyond stdio pass as they did there: anything
+	// not close-on-exec stays open across fork and exec. Setsid gives the
+	// tenant the session of its own that systemd gave the main process;
+	// with ctty, the child's fd 0 then becomes that session's terminal.
 	if check != nil {
 		if err := check(); err != nil {
 			return err
@@ -94,9 +111,12 @@ func runInitChecked(argv0 string, argv, env []string, scope, check func() error)
 	}
 	tenant, err := syscall.ForkExec(argv0, argv, &syscall.ProcAttr{
 		Env:   env,
-		Files: []uintptr{0, 1, 2},
-		Sys:   &syscall.SysProcAttr{Setsid: true},
+		Files: files,
+		Sys:   &syscall.SysProcAttr{Setsid: true, Setctty: ctty, Ctty: 0},
 	})
+	for _, f := range stdio {
+		_ = f.Close()
+	}
 	if err != nil {
 		return err
 	}

@@ -53,7 +53,7 @@ var censusMethods = map[string]bool{
 // typed-record-writer touchpoint. Keep these names aligned with the APIs above.
 var (
 	censusKeySuffixes = []string{"recordkey", "recordsprefix", "sidecarsprefix", "sidecarkey", "sidecarmanifestkey", "writerecord", "sequencedrecord"}
-	censusKeyExact    = map[string]bool{"createrecord": true, "updaterecord": true, "setrecordregion": true, "setrecordmove": true, "setrecordrun": true, "setrecordseed": true, "setrecordfleetbox": true, "setrecordassetgen": true, "mintrecordassetgen": true, "createsidecarrecord": true, "claimrawupdaterecord": true}
+	censusKeyExact    = map[string]bool{"createrecord": true, "updaterecord": true, "setrecordregion": true, "setrecordmove": true, "setrecordrun": true, "setrecordinteractive": true, "setrecordseed": true, "setrecordfleetbox": true, "setrecordassetgen": true, "mintrecordassetgen": true, "createsidecarrecord": true, "claimrawupdaterecord": true}
 	censusLitWords    = []string{"instances", "sidecars"}
 )
 
@@ -366,7 +366,7 @@ func TestPlan9B8RecordWriteCensus(t *testing.T) {
 	if len(got) < 100 {
 		t.Fatalf("census found only %d units under %s; the walk is broken", len(got), root)
 	}
-	inventory := managedFleets1bWriteCensusInventory()
+	inventory := rootfsApps6WriteCensusInventory()
 	problems := append(censusDiff(inventory, got), censusPolicy(inventory)...)
 	if len(problems) > 0 {
 		t.Fatalf("record-write census rejected %d site(s); update the explicit inventory only after reviewing the source:\n  %s", len(problems), strings.Join(problems, "\n  "))

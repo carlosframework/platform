@@ -33,7 +33,11 @@ var runCopyIDs = func() []string {
 
 // runCopyBuilt is every deck id whose text the code or docs now carry. The
 // task that writes a row's text adds its id here in the same commit.
-var runCopyBuilt = []string{"RUN-C1", "RUN-C2", "RUN-C3", "RUN-C4", "RUN-C5", "RUN-C6", "RUN-C7", "RUN-C8", "RUN-C9", "RUN-C10", "RUN-C11", "RUN-C12", "RUN-C13", "RUN-C14", "RUN-C15", "RUN-C16", "RUN-C17", "RUN-C18", "RUN-C19", "RUN-C20", "RUN-C21", "RUN-C22", "RUN-C23", "RUN-C24", "RUN-C25", "RUN-C26", "RUN-C27", "RUN-C28", "RUN-C29", "RUN-C30", "RUN-C31", "RUN-C32", "RUN-C33", "RUN-C34", "RUN-C35", "RUN-C36", "RUN-C37", "RUN-C38", "RUN-C39", "RUN-C40", "RUN-C41", "RUN-C42", "RUN-C43", "RUN-C44", "RUN-C45", "RUN-C46", "RUN-C47", "RUN-C48", "RUN-C49", "RUN-C50", "RUN-C51", "RUN-C52", "RUN-C53", "RUN-C54", "RUN-C55", "RUN-C56", "RUN-C57", "RUN-C58", "RUN-C59", "RUN-C60", "RUN-C61", "RUN-C62", "RUN-C63", "RUN-C64", "RUN-C65", "RUN-C66", "RUN-C67", "RUN-C68", "RUN-C69", "RUN-C70", "RUN-C71", "RUN-C72", "RUN-C73", "RUN-C74", "RUN-C75", "RUN-C76", "RUN-C77", "RUN-C78", "RUN-C79", "RUN-C80", "RUN-C81", "RUN-C82", "RUN-C83", "RUN-C84", "RUN-C85", "RUN-C86", "RUN-C87"}
+// RUN-C21 (a fleet instance refused: "carlos run works on platform boxes
+// only") left when rootfs apps Plan 6 Task 16 carried runs to fleet boxes
+// over the console's run door (ruling R7): the sentence is gone from
+// apiruns.go, and the row stays approved in the deck, unbuilt.
+var runCopyBuilt = []string{"RUN-C1", "RUN-C2", "RUN-C3", "RUN-C4", "RUN-C5", "RUN-C6", "RUN-C7", "RUN-C8", "RUN-C9", "RUN-C10", "RUN-C11", "RUN-C12", "RUN-C13", "RUN-C14", "RUN-C15", "RUN-C16", "RUN-C17", "RUN-C18", "RUN-C19", "RUN-C20", "RUN-C22", "RUN-C23", "RUN-C24", "RUN-C25", "RUN-C26", "RUN-C27", "RUN-C28", "RUN-C29", "RUN-C30", "RUN-C31", "RUN-C32", "RUN-C33", "RUN-C34", "RUN-C35", "RUN-C36", "RUN-C37", "RUN-C38", "RUN-C39", "RUN-C40", "RUN-C41", "RUN-C42", "RUN-C43", "RUN-C44", "RUN-C45", "RUN-C46", "RUN-C47", "RUN-C48", "RUN-C49", "RUN-C50", "RUN-C51", "RUN-C52", "RUN-C53", "RUN-C54", "RUN-C55", "RUN-C56", "RUN-C57", "RUN-C58", "RUN-C59", "RUN-C60", "RUN-C61", "RUN-C62", "RUN-C63", "RUN-C64", "RUN-C65", "RUN-C66", "RUN-C67", "RUN-C68", "RUN-C69", "RUN-C70", "RUN-C71", "RUN-C72", "RUN-C73", "RUN-C74", "RUN-C75", "RUN-C76", "RUN-C77", "RUN-C78", "RUN-C79", "RUN-C80", "RUN-C81", "RUN-C82", "RUN-C83", "RUN-C84", "RUN-C85", "RUN-C86", "RUN-C87"}
 
 func mustParseRunRecord(t *testing.T) []copyRow {
 	t.Helper()
@@ -188,10 +192,23 @@ func TestRunCopyGateRefusesTheNegativeFixtures(t *testing.T) {
 	})
 }
 
-// The series is done only when every deck row is in the code or the docs.
+// runCopyRetired is every deck id a later task took out of the code: the
+// run deck has no struck status, so the row stays approved and is listed
+// here instead. RUN-C21 by rootfs apps Plan 6 Task 16 (runs reach fleet
+// boxes, ruling R7).
+var runCopyRetired = []string{"RUN-C21"}
+
+// The series is done only when every deck row is in the code or the docs,
+// or retired from them.
 func TestRunCopyIsFullyBuilt(t *testing.T) {
 	built := map[string]bool{}
 	for _, id := range runCopyBuilt {
+		built[id] = true
+	}
+	for _, id := range runCopyRetired {
+		if built[id] {
+			t.Errorf("%s is retired but still built", id)
+		}
 		built[id] = true
 	}
 	for _, id := range runCopyIDs {

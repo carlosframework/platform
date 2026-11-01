@@ -21,6 +21,14 @@ func (b *ExecBackend) rootfsCmdVars(rt registry.Route, fileEnv map[string]string
 	return rootfsVars(b.cmdVars(rt, fileEnv, dbPath, runID, runDir), rt.Socket, dbPath)
 }
 
+// rootfsTTYVars is a session's environment on a rootfs row (Plan 6 Task
+// 8): ttyVars over fileEnv, the file environment the session's generation
+// launched with (no run id or directory; TERM and CARLOS_SESSION_ID set),
+// then rootfsVars with the row's canonical socket and dbPath.
+func (b *ExecBackend) rootfsTTYVars(rt registry.Route, fileEnv map[string]string, dbPath, sessionID, term string) map[string]string {
+	return rootfsVars(b.ttyVars(rt, fileEnv, dbPath, sessionID, term), rt.Socket, dbPath)
+}
+
 // rootfsReleaseVars is a release command's environment on a rootfs row
 // (Group R, D1): rootfsCmdVars over fileEnv, the environment the run role
 // would launch with now (ReleaseEnv), without a run's id or directory: a

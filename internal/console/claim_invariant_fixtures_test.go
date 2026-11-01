@@ -1682,6 +1682,46 @@ var claimFixtures = map[string]claimFixture{
 		status: http.StatusConflict,
 		msg:    claimRunUnsupportedMsg,
 	}},
+	// The interactive session door (apiinteractive.go): refused on a
+	// host-claim console after its caller gates and before it reads
+	// anything. The world enrolls only kass and titogo, so the setup
+	// enrolls shop.
+	"route GET /api/cli/apps/{account}/{app}/instances/{host}/interactive": {refused: &claimRefusalFixture{
+		apps: claimRefs("bab/shop"),
+		setup: func(t *testing.T, cx *claimCase) {
+			t.Helper()
+			cx.enroll(t, "bab", "shop")
+		},
+		do:     claimRefusedAPI(http.MethodGet, "/api/cli/apps/bab/shop/instances/shop.example.com/interactive", ""),
+		status: http.StatusConflict,
+		msg:    claimInteractiveUnsupportedMsg,
+	}},
+	// The interactive sessions' box door (apiinteractivebox.go): refused on
+	// a host-claim console first, before the session id is read. Its
+	// session would be bab/shop's, enrolled as the CLI door's is.
+	"route GET /api/box/interactive/{id}": {refused: &claimRefusalFixture{
+		apps: claimRefs("bab/shop"),
+		setup: func(t *testing.T, cx *claimCase) {
+			t.Helper()
+			cx.enroll(t, "bab", "shop")
+		},
+		do:     claimRefusedAPI(http.MethodGet, "/api/box/interactive/tty_aaaaaaaaaaaaaaaaaaaaaaaaaa", ""),
+		status: http.StatusConflict,
+		msg:    claimInteractiveUnsupportedMsg,
+	}},
+	// The run door (apirunsbox.go, Task 16): refused on a host-claim console
+	// first, before the run id is read, with the box door's sentence. Its
+	// run would be bab/shop's, enrolled as the box door's is.
+	"route GET /api/box/runs/{id}": {refused: &claimRefusalFixture{
+		apps: claimRefs("bab/shop"),
+		setup: func(t *testing.T, cx *claimCase) {
+			t.Helper()
+			cx.enroll(t, "bab", "shop")
+		},
+		do:     claimRefusedAPI(http.MethodGet, "/api/box/runs/run_aaaaaaaaaaaaaaaaaaaaaaaaaa", ""),
+		status: http.StatusConflict,
+		msg:    claimInteractiveUnsupportedMsg,
+	}},
 	"route GET /api/cli/apps/{account}/{app}/instances/{host}/runs/{id}": {refused: &claimRefusalFixture{
 		apps:   claimRefs("bab/titogo"),
 		do:     claimRefusedAPI(http.MethodGet, "/api/cli/apps/bab/titogo/instances/acme.example.com/runs/run_aaaaaaaaaaaaaaaaaaaaaaaaaa", ""),
@@ -2149,6 +2189,17 @@ var claimFixtures = map[string]claimFixture{
 	"route PUT /api/cli/apps/{account}/{app}/swap": {door: &claimDoor{
 		apps: claimRefs("bab/titogo"),
 		do:   claimAPI(http.MethodPut, "/api/cli/apps/bab/titogo/swap", `{"swap":"hold"}`),
+	}},
+	// The interactive sessions setting (apiinteractivesetting.go): the swap
+	// door's shape, turned on by the harness's owner. The world enrolls only
+	// kass and titogo, so the setup enrolls shop.
+	"route PUT /api/cli/apps/{account}/{app}/interactive": {door: &claimDoor{
+		apps: claimRefs("bab/shop"),
+		setup: func(t *testing.T, cx *claimCase) {
+			t.Helper()
+			cx.enroll(t, "bab", "shop")
+		},
+		do: claimAPI(http.MethodPut, "/api/cli/apps/bab/shop/interactive", `{"interactive":true}`),
 	}},
 	// The app policy door (apipolicy.go). The claim case carries a Bucket, so
 	// its console takes the writer lease: the setup gives it Task 8's fake

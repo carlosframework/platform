@@ -902,8 +902,11 @@ func testRoute(host string) registry.Route {
 	// Hibernate is set because these routes model activator-managed hosts —
 	// the per-host gate (the due sweep's flag filter, ServeHTTP's gate) only
 	// acts on flagged instances.
+	// Incarnation is the row's lifetime, as every row minted since the
+	// lifetime pair has one: a session names it (CmdSpec.Incarnation,
+	// sessionSpec).
 	return registry.Route{Host: host, Kind: "instance", Socket: "/tmp/nope.sock",
-		DBPath: filepath.Join("/tmp", host+".db"), Hibernate: true}
+		DBPath: filepath.Join("/tmp", host+".db"), Hibernate: true, Incarnation: 1}
 }
 
 // testWorkerRoute is a standalone sidecar's row: no socket (nothing can dial

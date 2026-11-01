@@ -104,3 +104,32 @@ func TestWriteExitRecordKeysAGenerationRecordByGeneration(t *testing.T) {
 		t.Error("a sidecar generation was accepted")
 	}
 }
+
+// PF-9: every tty unit's ExecStopPost= runs `instance-exit [--rootfs] tty
+// %I`, so instance-exit takes tty as it takes cmd, and its record is the
+// tty's own.
+func TestExitAcceptsTheTTYRole(t *testing.T) {
+	for _, args := range [][]string{{"tty", "x"}, {"--rootfs", "tty", "x"}} {
+		c, err := parseExitArgs(args)
+		if err != nil || c.role != instancectl.RoleTTY || c.inst != "x" {
+			t.Errorf("parseExitArgs(%v) = %+v, %v", args, c, err)
+		}
+	}
+	_, err := parseExitArgs([]string{"bogus", "x"})
+	if err == nil || err.Error() != `instance-exit: role "bogus" is not run, seed, sidecar or cmd` {
+		t.Errorf("unknown role: %v", err)
+	}
+
+	run := t.TempDir()
+	host := "shop.example.com"
+	if err := os.MkdirAll(filepath.Join(run, "instances", host), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	inv := "0123456789abcdef0123456789abcdef"
+	if err := writeExitRecord(run, instancectl.RoleTTY, host, envOf(map[string]string{"INVOCATION_ID": inv, "SERVICE_RESULT": "success"}), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(run, "instances", host, "exit.tty."+inv+".json")); err != nil {
+		t.Errorf("the tty's exit record: %v", err)
+	}
+}

@@ -55,6 +55,12 @@ type fakeControl struct {
 	cmdStatusRootfs instancectl.CmdStatus
 	readyRootfsErr  error
 	rootfsImages    []instancectl.StagedImage
+
+	// The session verbs (TTYControl, rootfs apps Plan 6 Task 8): what a
+	// tty start and the two tty polls answer.
+	ttyInv                     string
+	ttyErr                     error
+	ttyStatus, ttyStatusRootfs instancectl.CmdStatus
 }
 
 func (f *fakeControl) rec(s string) { f.mu.Lock(); f.calls = append(f.calls, s); f.mu.Unlock() }
@@ -156,6 +162,28 @@ func (f *fakeControl) CmdStatusRootfs(_ context.Context, host, inv string) (inst
 func (f *fakeControl) ReadyRootfs(context.Context) error {
 	f.rec("ready-rootfs")
 	return f.readyRootfsErr
+}
+
+func (f *fakeControl) TTY(_ context.Context, host string, max int64) (string, error) {
+	f.rec(fmt.Sprintf("tty %s memory_max=%d", host, max))
+	return f.ttyInv, f.ttyErr
+}
+func (f *fakeControl) TTYExe(_ context.Context, host string, max int64, x instancectl.StagedExe) (string, error) {
+	f.rec(fmt.Sprintf("tty-exe %s memory_max=%d version=%s", host, max, x.Version))
+	return f.ttyInv, f.ttyErr
+}
+func (f *fakeControl) TTYStatus(_ context.Context, host, inv string) (instancectl.CmdStatus, error) {
+	f.rec("ttystatus " + host + " " + inv)
+	return f.ttyStatus, nil
+}
+func (f *fakeControl) TTYRootfs(_ context.Context, host string, max int64, img instancectl.StagedImage) (string, error) {
+	f.rec(fmt.Sprintf("tty-rootfs %s memory_max=%d process=%s version=%s", host, max, img.Process, img.Version))
+	f.recImage(img)
+	return f.ttyInv, f.ttyErr
+}
+func (f *fakeControl) TTYStatusRootfs(_ context.Context, host, inv string) (instancectl.CmdStatus, error) {
+	f.rec("ttystatus-rootfs " + host + " " + inv)
+	return f.ttyStatusRootfs, nil
 }
 
 // callList is a copy of the calls so far.

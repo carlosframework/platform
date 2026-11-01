@@ -211,7 +211,7 @@ func NestedPlatformNames(host string) map[string]bool {
 	out[db+activator.SeedMarkerSuffix] = true
 	out[filesMarkerName] = true
 	out[host+instancekey.AdoptionSuffix] = true
-	for _, role := range []instancectl.Role{instancectl.RoleRun, instancectl.RoleSeed, instancectl.RoleSidecar, instancectl.RoleCmd} {
+	for _, role := range []instancectl.Role{instancectl.RoleRun, instancectl.RoleSeed, instancectl.RoleSidecar, instancectl.RoleCmd, instancectl.RoleTTY} {
 		out[instancectl.LaunchFileName(role)] = true
 	}
 	return out

@@ -862,8 +862,8 @@ func (s *Server) readDeletedRecord(ctx context.Context, sqid, app, host string) 
 // handleAPIImportAbort abandons an import before it is committed (spec
 // §5.6): a record CAS to aborted, then the box rolls it back. The
 // transition is provision.SeedAbort, which allows every state before
-// committed and refuses while a run is open, in the same CAS (preflight
-// M14: one rule, in provision). The no-reason form keeps a refused
+// committed and refuses while a run or an interactive session is open, in
+// the same CAS (preflight M14: one rule, in provision). The no-reason form keeps a refused
 // import's reason.
 //
 // It is safe to repeat. An import already aborted answers 200 aborted; one
@@ -886,6 +886,9 @@ func (s *Server) handleAPIImportAbort(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case errors.Is(err, provision.ErrRunOpen):
 		jsonError(w, http.StatusConflict, fmt.Sprintf("carlos run is busy on %s. Wait for it to finish, then abort.", host))
+		return
+	case errors.Is(err, provision.ErrInteractiveOpen):
+		jsonError(w, http.StatusConflict, fmt.Sprintf("An interactive session is open on %s. Wait for it to end, then abort.", host))
 		return
 	case lostTransition(err):
 		// Another request got there first. Answer as a sequential abort

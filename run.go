@@ -23,6 +23,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/carlosframework/platform/internal/interactive"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/runs"
 )
@@ -31,10 +32,13 @@ const runUsageRun = "usage: carlos run --app <app> --instance <host> [--file <pa
 
 const runUsageFollow = "carlos run --app <app> --instance <host> --follow <id>"
 
+// runUsageInteractive is RFS-6-C01.
+const runUsageInteractive = "carlos run --app <app> --instance <host> -it -- <arg>..."
+
 const runUsageKey = "add --idempotency-key <key> to start a run you can safely run again: the same key and request follow the run already started"
 
 func runUsageText() string {
-	return runUsageRun + "\n       " + runUsageFollow + "\n       " + runUsageKey + "\n"
+	return runUsageRun + "\n       " + runUsageFollow + "\n       " + runUsageInteractive + "\n       " + runUsageKey + "\n"
 }
 
 const runDirectModeMsg = "carlos run works through a console, and this shell is in direct bucket mode. unset CARLOS_DEPLOYMENT_BUCKET and CARLOS_DEPLOYMENT_DIR, then run carlos auth login --console <url>"
@@ -47,6 +51,7 @@ var errRunUsage = errors.New("carlos run: usage")
 type runOpts struct {
 	app, instance, follow, console string
 	idempotencyKey                 string
+	interactive                    bool // -it: a terminal session (runSession)
 	acctRaw, acctIDRaw             *string
 	files                          []string
 	timeout                        time.Duration
@@ -71,6 +76,9 @@ func parseRunArgs(args []string, stderr io.Writer) (runOpts, error) {
 	timeout := fs.Duration("timeout", runs.DefaultTimeout, "how long the command may run (1s to 6h)")
 	follow := fs.String("follow", "", "attach to a run already started, by its id")
 	key := fs.String("idempotency-key", "", "a key of your choosing: run again with the same key and the same request, and you follow the run already started instead of starting a second")
+	var it bool
+	fs.BoolVar(&it, "it", false, runInteractiveFlagUsage)
+	fs.BoolVar(&it, "interactive", false, runInteractiveFlagUsage)
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	console := consoleOption(fs, "console to run through (default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, runUsageText())
@@ -82,10 +90,29 @@ func parseRunArgs(args []string, stderr io.Writer) (runOpts, error) {
 	}
 	o := runOpts{app: strings.TrimSpace(*app), instance: strings.TrimSpace(*instance), follow: strings.TrimSpace(*follow),
 		console: *console, acctRaw: acctRaw, acctIDRaw: acctIDRaw, files: files, timeout: *timeout, argv: argv,
-		idempotencyKey: *key}
-	switch {
-	case o.instance == "":
+		idempotencyKey: *key, interactive: it}
+	if o.instance == "" {
 		return o, errors.New("--app and --instance name the instance to run against")
+	}
+	if o.interactive {
+		// What a session cannot use, refused before any dial.
+		timeoutGiven := false
+		fs.Visit(func(f *flag.Flag) { timeoutGiven = timeoutGiven || f.Name == "timeout" })
+		switch {
+		case len(o.files) > 0:
+			return o, errors.New(runInteractiveFileMsg)
+		case timeoutGiven:
+			return o, errors.New(runInteractiveTimeoutMsg)
+		case o.follow != "":
+			return o, errors.New(runInteractiveFollowMsg)
+		case o.idempotencyKey != "":
+			return o, errors.New(runInteractiveKeyMsg)
+		case len(o.argv) == 0:
+			return o, errRunUsage
+		}
+		return o, nil
+	}
+	switch {
 	case o.follow != "" && (len(o.argv) > 0 || len(o.files) > 0):
 		return o, errors.New("--follow takes a run id and no command after --")
 	case runs.CheckTimeout(o.timeout) != nil:
@@ -97,6 +124,16 @@ func parseRunArgs(args []string, stderr io.Writer) (runOpts, error) {
 	}
 	return o, nil
 }
+
+const (
+	// RFS-6-C02: the -it and --interactive flags.
+	runInteractiveFlagUsage = "run the command in a terminal session. what you type goes to it, and its screen comes back"
+	// RFS-6-C03 to C05 and C65: what -it refuses.
+	runInteractiveFileMsg    = "-it takes no --file. a session reads from your keyboard instead"
+	runInteractiveTimeoutMsg = "-it takes no --timeout. a session ends after 30 minutes without a keystroke, and after 6 hours at most"
+	runInteractiveFollowMsg  = "-it takes no --follow. a session cannot be picked up again once its connection is gone"
+	runInteractiveKeyMsg     = "-it takes no --idempotency-key. a session is never repeated by a retry"
+)
 
 // runKeyShapeMsg is what the CLI says of a key that the console would refuse.
 const runKeyShapeMsg = "--idempotency-key is 1 to 128 characters: letters, digits, dots, underscores, colons and hyphens"
@@ -846,6 +883,9 @@ func runRun(args []string) {
 	printUsing(os.Stderr, sess)
 	acct := resolvedAccount(sess, o.acctRaw, o.acctIDRaw)
 	app := resolvedApp(sess, acct, o.app, runUsageText())
+	if o.interactive {
+		os.Exit(openSession(sess, acct, app, o.instance, interactive.Open{Schema: 1, Argv: o.argv}))
+	}
 	interrupts := make(chan os.Signal, 2)
 	signal.Notify(interrupts, os.Interrupt, syscall.SIGTERM)
 	t := runTerm{stdout: os.Stdout, stderr: os.Stderr, interrupts: interrupts, after: time.After, now: time.Now}

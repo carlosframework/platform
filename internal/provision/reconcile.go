@@ -141,6 +141,10 @@ type ReconcileConfig struct {
 	// notes the record and acts after the pass, by which time a row this
 	// pass minted is in the registry. Nil: no one is told.
 	RunSeen func(rec Record)
+	// InteractiveSeen is called like RunSeen, with every in-scope record of
+	// an untrashed app that carries an interactive-session marker (rootfs
+	// apps spec §5.10). It must not block. Nil: no one is told.
+	InteractiveSeen func(rec Record)
 	// Seeds is the seeded-instances wiring (seedreconcile.go). Nil: every
 	// seeded record is left alone.
 	Seeds *SeedHooks
@@ -1714,6 +1718,9 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		}
 		if cfg.RunSeen != nil && rec.ActiveRun != nil {
 			cfg.RunSeen(rec)
+		}
+		if cfg.InteractiveSeen != nil && rec.Interactive != nil {
+			cfg.InteractiveSeen(rec)
 		}
 		existing, ok := byHost[rec.Host]
 		// A forward row at the host is the forward phase's (fleet public

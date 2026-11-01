@@ -529,7 +529,7 @@ func TestBoxJudgeIsSharedAndGated(t *testing.T) {
 	if n := calls.assigns["boxJudge"]; n != 1 {
 		t.Fatalf("runAgent assigns boxJudge %d times, want once", n)
 	}
-	for _, callee := range []string{"armMovesPass", "armRunsPass", "fastConvergeLoop", "instancesLoop", "statusLoop", "retentionLoop", "steeringLoop"} {
+	for _, callee := range []string{"armMovesPass", "armRunsPass", "armInteractivePass", "fastConvergeLoop", "instancesLoop", "statusLoop", "retentionLoop", "steeringLoop"} {
 		if !calls.passes(callee, "boxJudge") {
 			t.Errorf("runAgent's %s call does not pass boxJudge", callee)
 		}

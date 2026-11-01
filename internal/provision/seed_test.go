@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/seeds"
 )
@@ -389,6 +390,70 @@ func TestSeedAbortOfAnImportWaitsForAnOpenRun(t *testing.T) {
 	if got, err := SetRecordSeed(ctx, s, rec.Account, rec.App, rec.Host, SeedAbort(seed.ID)); err != nil || got.Seed.State != seeds.StateAborted {
 		t.Fatalf("abort with the run expired: %+v, %v", got, err)
 	}
+}
+
+// Rootfs apps Plan 6 Task 9 (carried from Task 3's review): an import's
+// abort, whose rollback writes the instance's database, is refused while
+// a session is open on the instance, as it is while a run is, although
+// session admission already refuses an uncommitted import. Every abort
+// form refuses; once the session's marker is cleared the abort goes
+// through. A --from seed's abort, its door's own failure path, ignores
+// the marker, as it ignores a run.
+func TestSeedAbortOfAnImportWaitsForAnOpenSession(t *testing.T) {
+	ctx := context.Background()
+	acct := domains.Sqid(7)
+	marker := &InteractiveState{ID: "ses_a", Console: "boot-1", PickupBy: time.Now().Add(time.Minute).UTC()}
+	newRec := func(t *testing.T, s release.Store, seed *SeedSource) Record {
+		t.Helper()
+		rec := Record{
+			Schema: 1, Host: "shop.example.com", Slug: "shop", App: "shop", Account: acct,
+			Channel: "stable", CreatedAt: time.Date(2026, 10, 8, 9, 0, 0, 0, time.UTC), Seed: seed,
+			Interactive: marker,
+		}
+		if err := CreateRecord(ctx, s, rec); err != nil {
+			t.Fatal(err)
+		}
+		return rec
+	}
+	for name, abort := range map[string]func(seed *SeedSource) func(*Record) error{
+		"SeedAbort":        func(seed *SeedSource) func(*Record) error { return SeedAbort(seed.ID) },
+		"SeedAbortBecause": func(seed *SeedSource) func(*Record) error { return SeedAbortBecause(seed.ID, "the copy failed") },
+		"SeedAbortUploadBecause": func(seed *SeedSource) func(*Record) error {
+			return SeedAbortUploadBecause(seed.ID, "the upload failed")
+		},
+		"SeedAbortStale": func(seed *SeedSource) func(*Record) error { return SeedAbortStale(seed.ID, seed.State, seed.At) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := release.NewDirStore(t.TempDir())
+			seed := testSeed(t, seeds.KindImport, seeds.StatePlaced)
+			if name == "SeedAbortUploadBecause" {
+				seed.State = seeds.StateAwaitingUpload
+			}
+			rec := newRec(t, s, seed)
+			_, err := SetRecordSeed(ctx, s, rec.Account, rec.App, rec.Host, abort(seed))
+			var open *InteractiveOpenError
+			if !errors.Is(err, ErrInteractiveOpen) || !errors.As(err, &open) || open.State.ID != "ses_a" {
+				t.Fatalf("abort with a session open: err = %v, want an InteractiveOpenError naming ses_a", err)
+			}
+			if got, err := GetRecord(ctx, s, rec.Account, rec.App, rec.Host); err != nil || got.Seed.State != seed.State {
+				t.Fatalf("after the refusal: %+v, %v; want the seed still %s", got, err, seed.State)
+			}
+			if _, err := SetRecordInteractive(ctx, s, rec.Account, rec.App, rec.Host, InteractiveClear("ses_a")); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := SetRecordSeed(ctx, s, rec.Account, rec.App, rec.Host, abort(seed)); err != nil || got.Seed.State != seeds.StateAborted {
+				t.Fatalf("abort with the session gone: %+v, %v", got, err)
+			}
+		})
+	}
+	t.Run("a --from seed", func(t *testing.T) {
+		s := release.NewDirStore(t.TempDir())
+		seed := testSeed(t, seeds.KindReplica, seeds.StateReserving)
+		rec := newRec(t, s, seed)
+		if got, err := SetRecordSeed(ctx, s, rec.Account, rec.App, rec.Host, SeedAbort(seed.ID)); err != nil || got.Seed.State != seeds.StateAborted {
+			t.Fatalf("a --from seed's abort beside a session: %+v, %v", got, err)
+		}
+	})
 }
 
 // A --from seed's abort is the door's own failure path (spec §4 step 7): a

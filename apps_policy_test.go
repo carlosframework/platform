@@ -316,7 +316,7 @@ func TestAppsSetPrintsNotChecked(t *testing.T) {
 	}
 	c := &policyConsole{getBody: `{"policy":{"v":1},"etag":""}`,
 		putBody: `{"policy":{"v":1,"egress_allow":["10.0.5.20"]},"etag":"e1","not_checked":["box-c"]}`}
-	if err := appsSetRun(context.Background(), c.session(t), apiAcct{Seg: "bab"}, "shop", nil, nil, change); err != nil {
+	if err := appsSetRun(context.Background(), c.session(t), apiAcct{Seg: "bab"}, "shop", nil, nil, change, nil); err != nil {
 		t.Fatal(err)
 	}
 	want := fmt.Sprintf(appsSetEgressDone+"\n", "shop", "10.0.5.20") + fmt.Sprintf(appsSetEgressNotChecked+"\n", "box-c")
@@ -331,7 +331,7 @@ func TestAppsSetPrintsNotChecked(t *testing.T) {
 		out.Reset()
 		c = &policyConsole{getBody: `{"policy":{"v":1},"etag":""}`,
 			putBody: `{"policy":{"v":1,"egress_allow":["10.0.5.20"]},"etag":"e1",` + nc + `}`}
-		if err := appsSetRun(context.Background(), c.session(t), apiAcct{Seg: "bab"}, "shop", nil, nil, change); err != nil {
+		if err := appsSetRun(context.Background(), c.session(t), apiAcct{Seg: "bab"}, "shop", nil, nil, change, nil); err != nil {
 			t.Fatal(err)
 		}
 		want := fmt.Sprintf(appsSetEgressDone+"\n", "shop", "10.0.5.20")
@@ -348,7 +348,7 @@ func TestAppsSetWithoutPolicyFlagsSendsNoPolicyRequest(t *testing.T) {
 	captureStdout(t)
 	var d doorLog
 	hold := "hold"
-	if err := appsSetRun(context.Background(), appsSetConsole(t, &d), apiAcct{Seg: "bab"}, "shop", &swapPolicyReq{Swap: &hold}, nil, nil); err != nil {
+	if err := appsSetRun(context.Background(), appsSetConsole(t, &d), apiAcct{Seg: "bab"}, "shop", &swapPolicyReq{Swap: &hold}, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if want := []string{"PUT /api/cli/apps/bab/shop/swap"}; !reflect.DeepEqual(d.got(), want) {
@@ -366,7 +366,7 @@ func TestAppsSetRunPolicyChangePrintsWhatTheConsoleStored(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := appsSetRun(context.Background(), c.session(t), apiAcct{Seg: "bab"}, "shop", nil, nil, change); err != nil {
+	if err := appsSetRun(context.Background(), c.session(t), apiAcct{Seg: "bab"}, "shop", nil, nil, change, nil); err != nil {
 		t.Fatal(err)
 	}
 	want := fmt.Sprintf(appsSetEgressDone+"\n", "shop", "10.0.5.20, fd00:5::20") + fmt.Sprintf(appsSetSizeDone+"\n", "shop", "large") + sizeTakesEffectLine + "\n"
@@ -381,7 +381,7 @@ func TestAppsSetRunPolicyChangePrintsWhatTheConsoleStored(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := appsSetRun(context.Background(), c.session(t), apiAcct{Seg: "bab"}, "shop", nil, nil, change); err != nil {
+	if err := appsSetRun(context.Background(), c.session(t), apiAcct{Seg: "bab"}, "shop", nil, nil, change, nil); err != nil {
 		t.Fatal(err)
 	}
 	want = fmt.Sprintf(appsSetEgressCleared+"\n", "shop") + fmt.Sprintf(appsSetSizeCleared+"\n", "shop") + sizeTakesEffectLine + "\n"
@@ -391,7 +391,7 @@ func TestAppsSetRunPolicyChangePrintsWhatTheConsoleStored(t *testing.T) {
 
 	// A refused change is the console's words under the verb.
 	c = &policyConsole{getBody: `{"policy":{"v":1},"etag":"e1"}`, putStatus: http.StatusPreconditionFailed, putBody: `{"error":"x"}`}
-	err = appsSetRun(context.Background(), c.session(t), apiAcct{Seg: "bab"}, "shop", nil, nil, change)
+	err = appsSetRun(context.Background(), c.session(t), apiAcct{Seg: "bab"}, "shop", nil, nil, change, nil)
 	if err == nil || err.Error() != fmt.Sprintf(appsSetError, appsPolicyChanged) {
 		t.Fatalf("err = %v", err)
 	}
@@ -416,7 +416,7 @@ func TestAppPolicyResolvesAnAccountNameToItsSqid(t *testing.T) {
 
 	c = &policyConsole{accounts: accounts, getBody: `{"policy":{"v":1},"etag":""}`, putBody: `{"policy":{"v":1,"default_size":"large"},"etag":"e1"}`}
 	large := "large"
-	if err := appsSetRun(ctx, c.session(t), apiAcct{Seg: "shop-team"}, "shop", nil, nil, &policyChange{DefaultSize: &large}); err != nil {
+	if err := appsSetRun(ctx, c.session(t), apiAcct{Seg: "shop-team"}, "shop", nil, nil, &policyChange{DefaultSize: &large}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if want := []string{"GET /api/cli/apps/bab/shop/policy", "PUT /api/cli/apps/bab/shop/policy"}; !reflect.DeepEqual(c.calls, want) {
@@ -479,7 +479,7 @@ func TestSizeChangePrintsCommitted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := appsSetRun(context.Background(), c.session(t), apiAcct{Seg: "bab"}, "shop", nil, nil, change); err != nil {
+	if err := appsSetRun(context.Background(), c.session(t), apiAcct{Seg: "bab"}, "shop", nil, nil, change, nil); err != nil {
 		t.Fatal(err)
 	}
 	if want := fmt.Sprintf(appsSetSizeDone+"\n", "shop", "large") + line + sizeTakesEffectLine + "\n"; out.String() != want {

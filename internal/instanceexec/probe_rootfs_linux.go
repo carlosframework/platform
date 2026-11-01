@@ -16,8 +16,6 @@ import (
 // the image root's own.
 func productionRootfsProbeEnv() rootfsProbeEnv {
 	e := productionProbeEnv()
-	e.devPts = "/dev/pts"
-	e.openPtmx = openPtmx
 	e.selfCgroup = func() (string, error) { return rootfsOwnCgroup("/proc/self/cgroup", cgroupMountpoint) }
 	return rootfsProbeEnv{
 		probeEnv:       e,

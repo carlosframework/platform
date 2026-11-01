@@ -61,6 +61,7 @@ func goodEnv(t *testing.T) probeEnv {
 		t.Fatal(err)
 	}
 	mqueue := mk("dev/mqueue")
+	pts := mk("dev/pts")
 	cg := mk("cgroup/self")
 	for name, v := range map[string]string{"cpu.max": "50000 100000\n", "cpu.weight": "50\n", "io.weight": "default 50\n"} {
 		if err := os.WriteFile(filepath.Join(cg, name), []byte(v), 0o644); err != nil {
@@ -92,7 +93,13 @@ func goodEnv(t *testing.T) probeEnv {
 		selfCgroup:     func() (string, error) { return cg, nil },
 		ioEnforced:     func(string) bool { return true },
 
-		boxAddrs: boxAddrs,
+		// The hidden /dev/pts: an empty tmpfs, so /dev/ptmx (systemd's
+		// link to pts/ptmx in a private /dev) has nothing behind it.
+		devPts:   pts,
+		openPtmx: func() error { return syscall.ENOENT },
+		// The installed probe unit advertises its /dev/pts:ro line.
+		ptsEnforced: true,
+		boxAddrs:    boxAddrs,
 		// MemoryDenyWriteExecute=yes as systemd 257 sets it on a 6.3+
 		// kernel (PR_SET_MDWE).
 		mmapWX: func() error { return syscall.EACCES },
@@ -124,7 +131,7 @@ func TestProbePassesOnAnIsolatedNamespace(t *testing.T) {
 		t.Fatalf("not ready: %+v", r.Lines)
 	}
 	for _, c := range []string{"data-tree", "run-tree", "var-empty", "pid1", "cgroup-ro", "cgroup-ro-mount", "control-unreachable", "etc-carlos", "shm-private", "symlink-eloop", "nosymfollow", "imds-v4", "imds-v6", "imds-tcp",
-		"opt-own-build", "dns", "resolver-ports", "loopback-v4", "loopback-v6", "private-v4", "private-v6", "box-addr", "mdwe", "ipc-private", "abstract-unix", "cpu-limits", "io-weight"} {
+		"opt-own-build", "dns", "resolver-ports", "loopback-v4", "loopback-v6", "private-v4", "private-v6", "box-addr", "mdwe", "ipc-private", "abstract-unix", "cpu-limits", "io-weight", "pts-private"} {
 		if v := verdict(r, c); v != "ok" {
 			t.Errorf("%s = %s", c, v)
 		}
@@ -393,4 +400,134 @@ func shortProbeSocketDir(t *testing.T) string {
 		}
 	})
 	return dir
+}
+
+// The binary probe's pts-private line (rootfs Plan 6, Task 5): the
+// namespace block hides the host's /dev/pts, which PrivateDevices= would
+// bind into the private /dev, so a tenant can neither list a terminal nor
+// make one. Both halves must hold, and each alone fails the box.
+func TestProbePtsPrivate(t *testing.T) {
+	if r := runChecks(goodEnv(t)); !r.Ready || verdict(r, "pts-private") != "ok" || countLines(r, "pts-private") != 1 {
+		t.Fatalf("hidden /dev/pts: ready=%v pts-private=%s %s", r.Ready, verdict(r, "pts-private"), detail(r, "pts-private"))
+	}
+	e := goodEnv(t)
+	if err := os.WriteFile(filepath.Join(e.devPts, "0"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if r := runChecks(e); r.Ready || verdict(r, "pts-private") != "fail" || !strings.Contains(detail(r, "pts-private"), "[0]") {
+		t.Errorf("a /dev/pts listing a terminal: ready=%v pts-private=%s %s", r.Ready, verdict(r, "pts-private"), detail(r, "pts-private"))
+	}
+	e = goodEnv(t)
+	e.openPtmx = func() error { return nil }
+	if r := runChecks(e); r.Ready || verdict(r, "pts-private") != "fail" || !strings.Contains(detail(r, "pts-private"), "/dev/ptmx opened") {
+		t.Errorf("an openable /dev/ptmx: ready=%v pts-private=%s %s", r.Ready, verdict(r, "pts-private"), detail(r, "pts-private"))
+	}
+	// A /dev/pts that cannot be listed is not evidence it is empty.
+	e = goodEnv(t)
+	e.devPts = filepath.Join(e.devPts, "absent")
+	if r := runChecks(e); r.Ready || verdict(r, "pts-private") != "fail" {
+		t.Errorf("an unlistable /dev/pts passed: %s", detail(r, "pts-private"))
+	}
+}
+
+// PF-8: the binary probe's production env sets both fields the
+// pts-private line reads. Without them the line fails on every box (an
+// empty path lists nothing, a nil openPtmx panics) and every box loses
+// nested readiness at roll.
+func TestBinaryProbeEnvWiresPts(t *testing.T) {
+	e := productionProbeEnv()
+	if e.devPts != "/dev/pts" {
+		t.Errorf("productionProbeEnv().devPts = %q, want /dev/pts", e.devPts)
+	}
+	if e.openPtmx == nil {
+		t.Fatal("productionProbeEnv().openPtmx is nil")
+	}
+	// The line answers through the env's own fields: an empty directory
+	// and an openPtmx that fails read ok, whatever this host's /dev holds.
+	e.devPts = t.TempDir()
+	e.openPtmx = func() error { return syscall.ENOENT }
+	if d, ok := ptsPrivate(e); !ok {
+		t.Errorf("ptsPrivate over the production env with a hidden /dev/pts = %q, false", d)
+	}
+	// And the production openPtmx is the real open of /dev/ptmx: on this
+	// host (no namespace) it agrees with a direct open.
+	f, derr := os.OpenFile("/dev/ptmx", os.O_RDWR|syscall.O_NOCTTY, 0)
+	if derr == nil {
+		f.Close()
+	}
+	perr := productionProbeEnv().openPtmx()
+	if (derr == nil) != (perr == nil) {
+		t.Errorf("production openPtmx = %v, a direct open of /dev/ptmx = %v", perr, derr)
+	}
+	// The rootfs probe's env inherits the same wiring.
+	re := productionRootfsProbeEnv()
+	if re.devPts != "/dev/pts" || re.openPtmx == nil {
+		t.Errorf("productionRootfsProbeEnv() devPts=%q openPtmx nil=%v", re.devPts, re.openPtmx == nil)
+	}
+}
+
+// The fix to Astra's P2 on Task 5: a roll replaces the binary before it
+// installs the units, so the new probe can run under the OLD probe unit,
+// whose namespace still shows the host's /dev/pts. The binary probe checks
+// pts-private only when its unit advertises the line
+// (CARLOS_PROBE_PTS_PRIVATE=1); under an old unit the line is reported
+// "unverified", which never blocks readiness, and the terminals are not
+// even looked at.
+func TestBinaryProbeChecksPtsOnlyUnderAUnitThatAdvertisesIt(t *testing.T) {
+	visible := func(e *probeEnv) *int {
+		if err := os.WriteFile(filepath.Join(e.devPts, "0"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		calls := 0
+		e.openPtmx = func() error { calls++; return nil }
+		return &calls
+	}
+	// Old unit, /dev/pts visible: ready, the line unverified and named.
+	e := goodEnv(t)
+	e.ptsEnforced = false
+	calls := visible(&e)
+	r := runChecks(e)
+	if !r.Ready || verdict(r, "pts-private") != "unverified" || countLines(r, "pts-private") != 1 {
+		t.Fatalf("old unit: ready=%v pts-private=%s %s", r.Ready, verdict(r, "pts-private"), detail(r, "pts-private"))
+	}
+	if !strings.Contains(detail(r, "pts-private"), instancectl.ProbePtsPrivateEnv) {
+		t.Errorf("old unit: the unverified line does not say why: %q", detail(r, "pts-private"))
+	}
+	if *calls != 0 {
+		t.Errorf("old unit: openPtmx called %d times", *calls)
+	}
+	// New unit, /dev/pts visible: fails.
+	e = goodEnv(t)
+	visible(&e)
+	if r := runChecks(e); r.Ready || verdict(r, "pts-private") != "fail" {
+		t.Errorf("new unit, visible /dev/pts: ready=%v pts-private=%s", r.Ready, verdict(r, "pts-private"))
+	}
+	// New unit, /dev/pts hidden: passes.
+	if r := runChecks(goodEnv(t)); !r.Ready || verdict(r, "pts-private") != "ok" {
+		t.Errorf("new unit, hidden /dev/pts: ready=%v pts-private=%s %s", r.Ready, verdict(r, "pts-private"), detail(r, "pts-private"))
+	}
+	// The rootfs probe always checks: its block has carried the line since
+	// Plan 2, so there is no old rootfs unit without it.
+	re := goodRootfsEnv(t)
+	re.ptsEnforced = false
+	if err := os.WriteFile(filepath.Join(re.devPts, "0"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if r := runRootfsChecks(re); r.Ready || verdict(r, "pts-private") != "fail" {
+		t.Errorf("rootfs probe, flag absent, visible /dev/pts: ready=%v pts-private=%s", r.Ready, verdict(r, "pts-private"))
+	}
+}
+
+// productionProbeEnv reads the unit's advertisement from its environment:
+// exactly "1" enforces, anything else (absent, empty, "0") does not.
+func TestProductionProbeEnvReadsThePtsAdvertisement(t *testing.T) {
+	for v, want := range map[string]bool{"1": true, "": false, "0": false, "yes": false} {
+		t.Setenv(instancectl.ProbePtsPrivateEnv, v)
+		if got := productionProbeEnv().ptsEnforced; got != want {
+			t.Errorf("%s=%q: ptsEnforced = %v, want %v", instancectl.ProbePtsPrivateEnv, v, got, want)
+		}
+	}
+	if instancectl.ProbePtsPrivateEnv != "CARLOS_PROBE_PTS_PRIVATE" {
+		t.Errorf("ProbePtsPrivateEnv = %q", instancectl.ProbePtsPrivateEnv)
+	}
 }

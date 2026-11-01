@@ -53,6 +53,8 @@ route GET /alerts/confirm/{token}
 route GET /alerts/signing-key
 route GET /alerts/snooze/{token}
 route GET /alerts/unsubscribe/{token}
+route GET /api/box/interactive/{id}
+route GET /api/box/runs/{id}
 route GET /api/cli/accounts/{account}/plan
 route GET /api/cli/apps
 route GET /api/cli/apps/{account}/list
@@ -76,6 +78,7 @@ route GET /api/cli/apps/{account}/{app}/features
 route GET /api/cli/apps/{account}/{app}/geo
 route GET /api/cli/apps/{account}/{app}/instances
 route GET /api/cli/apps/{account}/{app}/instances/{host}
+route GET /api/cli/apps/{account}/{app}/instances/{host}/interactive
 route GET /api/cli/apps/{account}/{app}/instances/{host}/move
 route GET /api/cli/apps/{account}/{app}/instances/{host}/move/offline
 route GET /api/cli/apps/{account}/{app}/instances/{host}/rate-limit
@@ -337,6 +340,7 @@ route PUT /api/cli/apps/{account}/{app}/email/events/push
 route PUT /api/cli/apps/{account}/{app}/instances-manifest
 route PUT /api/cli/apps/{account}/{app}/instances/{host}/import
 route PUT /api/cli/apps/{account}/{app}/instances/{host}/updates
+route PUT /api/cli/apps/{account}/{app}/interactive
 route PUT /api/cli/apps/{account}/{app}/pipeline
 route PUT /api/cli/apps/{account}/{app}/policy
 route PUT /api/cli/apps/{account}/{app}/region

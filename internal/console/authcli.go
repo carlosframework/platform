@@ -452,10 +452,32 @@ func (s *Server) cliRoute(pattern string, allow svcrole.Set, h http.HandlerFunc)
 	s.registerRoute(pattern, s.cliGate(allow, h))
 }
 
+// cliRouteJournaled is cliRoute whose role gate, when it refuses a service
+// credential, also calls refused with the request, the principal and the
+// status, before the same refusal: the interactive session door's journal
+// line for a caller the gate stops before the door (rootfs apps Plan 6,
+// branch review R1 P2).
+func (s *Server) cliRouteJournaled(pattern string, allow svcrole.Set, h http.HandlerFunc, refused func(*http.Request, Principal, int)) {
+	if allow.Permits(svcrole.Team) {
+		panic("console: cliRouteJournaled " + pattern + " admits the team role; a team door is registered through cliScopedRoute")
+	}
+	if s.cliRoles == nil {
+		s.cliRoles = map[string]svcrole.Set{}
+	}
+	s.cliRoles[pattern] = allow
+	s.registerRoute(pattern, s.cliGateRefused(allow, h, refused))
+}
+
 // cliGate is the handler cliRoute and cliScopedRoute register: the bearer
 // resolved once, the role gate, and the principal handed down on the
 // request context.
 func (s *Server) cliGate(allow svcrole.Set, h http.HandlerFunc) http.HandlerFunc {
+	return s.cliGateRefused(allow, h, nil)
+}
+
+// cliGateRefused is cliGate with refused, when not nil, told of each
+// service credential the role gate refuses.
+func (s *Server) cliGateRefused(allow svcrole.Set, h http.HandlerFunc, refused func(*http.Request, Principal, int)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if s.cliBodyWrap != nil && r.Body != nil {
 			r.Body = s.cliBodyWrap(r)
@@ -473,6 +495,9 @@ func (s *Server) cliGate(allow svcrole.Set, h http.HandlerFunc) http.HandlerFunc
 			s.noteSeen(p.Address, now)
 		}
 		if p.Kind == PrincipalService && !allow.Permits(p.Role) {
+			if refused != nil {
+				refused(r, p, http.StatusForbidden)
+			}
 			if allow.Empty() {
 				// A closed door has no role that would work, so naming the
 				// caller's role and an empty list ("needs one of []") would
@@ -791,6 +816,14 @@ func (s *Server) registerCLIRoutes() {
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/instances/{host}/runs/{id}/cancel", svcrole.Exactly(svcrole.Run), s.handleAPIRunCancel)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/instances/{host}/runs/{id}/expire", svcrole.Exactly(svcrole.Run), s.handleAPIRunExpire)
 	s.cliRoute("POST /api/cli/apps/{account}/{app}/instances/{host}/runs/{id}/ack", svcrole.Exactly(svcrole.Run), s.handleAPIRunAck)
+	// The interactive session door (rootfs apps spec §5.10, apiinteractive.go):
+	// a WebSocket for `carlos run -it` and `carlos console`. The ZERO Set: a
+	// session is a live shell into production data, so no credential reaches
+	// it, the run role included; the handler answers anything but a person
+	// with the byte-identical 404.
+	// A service credential the gate refuses gets the door's journal line
+	// (journalUnplaced, once per caller per minute) beside its 403.
+	s.cliRouteJournaled("GET /api/cli/apps/{account}/{app}/instances/{host}/interactive", svcrole.Set{}, s.handleAPIInteractive, s.journalUnplaced)
 	// `carlos instances retry <host>` (apiretry.go): the operate family's, as
 	// restart is. The {host} wildcard and the 404 are the instance family's.
 	s.cliScopedRoute("POST /api/cli/apps/{account}/{app}/instances/{host}/retry", svcrole.Allow(svcrole.Operate), scopeHost, s.handleAPIInstanceRetry)
@@ -982,6 +1015,11 @@ func (s *Server) registerCLIRoutes() {
 	// §11 says only app members change it, and a credential the app holds
 	// must not choose what its own migrations run beside.
 	s.cliRoute("PUT /api/cli/apps/{account}/{app}/swap", svcrole.Set{}, s.handleAPISwapPut)
+	// The interactive sessions setting (rootfs apps spec §5.10,
+	// apiinteractivesetting.go). The ZERO Set: a session is a live shell
+	// into production data, and a credential the app holds must not open
+	// that door for itself. Turning it on is an owner's act, in the handler.
+	s.cliRoute("PUT /api/cli/apps/{account}/{app}/interactive", svcrole.Set{}, s.handleAPIInteractivePut)
 	// The app policy (instance sizes and egress spec §6, apipolicy.go): the
 	// private addresses an app's instances may reach and the sizes they run
 	// at. The ZERO Set at the mux, so no service credential reaches either

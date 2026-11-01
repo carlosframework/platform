@@ -2971,6 +2971,21 @@ FROM audit WHERE account_id = ? AND app = ? ORDER BY id DESC LIMIT ?`, accountID
 	return out, rows.Err()
 }
 
+// InteractiveEndRecorded reports whether the account's app has an
+// interactive-end row for session id (rootfs apps Plan 6): its detail is
+// interactiveEndDetail's JSON, which starts with the id. A session id is
+// [a-z2-7_] only, so the needle needs no escaping.
+func (s *Store) InteractiveEndRecorded(accountID int64, app, id string) (bool, error) {
+	var one int
+	err := s.db.QueryRow(`SELECT 1 FROM audit
+WHERE account_id = ? AND app = ? AND action = 'interactive-end' AND instr(detail, ?) > 0 LIMIT 1`,
+		accountID, app, `{"id":"`+id+`"`).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // AppRef names one app by its account's sqid, as the bucket keys it.
 type AppRef struct{ Sqid, App string }
 

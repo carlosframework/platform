@@ -218,6 +218,12 @@ box, after the first one has stayed up for ten seconds; it starts at 1. Any
 member of the app can change both, here or on the app's settings page in the
 console.
 
+--interactive on lets any member open a terminal session on the app's instances with carlos run -it or carlos console. A session can read and change everything the instance can, so it is off until an owner turns it on. Any member can turn it off.
+
+```sh
+carlos apps set shop --interactive on
+```
+
 `carlos apps set` also controls the update settings an instance may change:
 
 ```sh
@@ -722,7 +728,19 @@ The command runs for at most 30 minutes unless you pass --timeout, up to 6 hours
 
 A hibernating instance is woken first. A live one keeps serving, and the command opens the same database beside it. One run at a time per instance. carlos run needs the instance's box on the nested layout, and it is refused while the instance is moving.
 
+For a rootfs app the command after -- runs inside the instance's image and is found on the image's PATH.
+
+On a customer fleet, the instance's box reaches the console for the run itself, so carlos run works there as it does on any other box.
+
+With -it, the command runs in a terminal session instead: what you type goes to it and its screen comes back, so a REPL or a shell works. The app must allow it first, with carlos apps set <app> --interactive on, which only an owner can do. A session ends when the command exits, after 30 minutes without a keystroke, after 6 hours, or soon after your connection drops. A deploy, a restart or a move of the instance ends it too. Ctrl-C and Ctrl-D go to the command. One session at a time per instance, beside any run. Who opened it, where, when it ended and how are in the audit log. What you type and what it prints are not kept.
+
+```sh
+carlos run -it --app shop --instance shop.example.com -- bin/rails console
+```
+
 carlos run exits with the command's own status, 128 plus the signal number when a signal ended it, 124 when it timed out, 125 when it was interrupted or the instance let go of it without a result, 130 when you cancelled it, 3 when the box refused it or did not pick it up within 60 seconds, and 2 when the console refused it.
+
+A session exits with the command's own status, 124 when it ended for lack of keystrokes or at 6 hours, 125 when it was interrupted or its box's connection dropped, 130 when you cancelled it before it started, 3 when the box refused it or none opened it within 60 seconds, 2 when the console refused it, and 1 when carlos lost its connection to the console.
 
 carlos logs shows when each run started, who asked for it and how it ended. The command's output is not kept there. A service's run reads "started by service ci", with the person it named, if any, marked as the service's statement.
 
@@ -795,6 +813,14 @@ A key is honoured for 24 hours, or until the same caller has made 32 newer keyed
 Keyed creates are off until the operator of the console turns them on, with `CARLOS_RUN_KEYS=on`, and answer `503 keys_not_ready` until then. The operator does that only once every box runs a build that keeps them. It is a one-way switch: a box rolled back to an older build afterwards forgets the keys silently, and a retry could then start a second run.
 
 Deleting an instance deletes its keys with it. A retry that arrives after the host was deleted and created again starts a fresh run on the new instance.
+
+### carlos console
+
+Opens the console process your app's manifest declares, in a terminal session, as carlos run -it would. carlos ship fills one in for Rails, Laravel and Django apps when the manifest has none. An app without one is refused, and the message says how to name a command instead.
+
+```sh
+carlos console --app shop --instance shop.example.com
+```
 
 ### carlos schedule
 

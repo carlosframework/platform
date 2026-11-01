@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-var rootfsTemplates = []string{"carlos-instance-rootfs@.service", "carlos-instance-rootfs-gen@.service", "carlos-instance-rootfs-worker@.service", "carlos-instance-rootfs-cmd@.service", "carlos-instance-rootfs-probe.service"}
+var rootfsTemplates = []string{"carlos-instance-rootfs@.service", "carlos-instance-rootfs-gen@.service", "carlos-instance-rootfs-worker@.service", "carlos-instance-rootfs-cmd@.service", "carlos-instance-rootfs-tty@.service", "carlos-instance-rootfs-probe.service"}
 
 const (
 	rootfsBlockStart = "# --- the rootfs namespace"
@@ -36,7 +36,7 @@ func rootfsOutsideBlock(t *testing.T, name string) string {
 	return u[:start] + u[end:]
 }
 
-// The five rootfs units carry one restated namespace block, byte for byte,
+// The six rootfs units carry one restated namespace block, byte for byte,
 // so a property the rootfs probe proves is the property a rootfs tenant
 // gets (spec §5.3, §8; the binary templates' TestInstanceTemplatesShareOneNamespace).
 func TestRootfsTemplatesShareOneNamespace(t *testing.T) {
@@ -78,7 +78,6 @@ func TestRootfsNamespaceRestatesTheBinaryBlock(t *testing.T) {
 		"MountAPIVFS=yes":                                 true,
 		"TemporaryFileSystem=/tmp:mode=1777,nosuid,nodev": true,
 		"ProtectControlGroups=strict":                     true,
-		"TemporaryFileSystem=/dev/pts:ro":                 true, // deviation 8; once Plan 6 adds it to the binary block it is kept, and Plan 6 drops this entry
 	}
 	for d := range bin {
 		if rfs[d] {
@@ -238,6 +237,14 @@ func TestRootfsTemplatesPerUnitLines(t *testing.T) {
 			"BindReadOnlyPaths=/run/carlos-control/exe/%I/rootfs/cmd/launch.json:/opt/carlos/launch.json /run/carlos-control/exe/%I/rootfs/cmd/resolv.conf:/etc/resolv.conf",
 			"BindPaths=/data/instances/%I /run/carlos/instances/%I", "ReadWritePaths=/data/instances/%I /run/carlos/instances/%I", "Slice=carlos-instances-%i.slice",
 			"StandardOutput=file:/run/carlos/logs/%I.cmd.sock", "StandardError=file:/run/carlos/logs/%I.cmd-err.sock", "WorkingDirectory=/data/instances/%I"}, common...),
+		// One interactive session (rootfs Plan 6): the rootfs cmd unit's
+		// reach, stdin from the agent's socket, and the tty set of root's
+		// files.
+		"carlos-instance-rootfs-tty@.service": append([]string{"Type=oneshot", "RemainAfterExit=yes", "TimeoutStartSec=6h5m", "ExecStart=/opt/carlos/carlos instance-exec --rootfs tty %I", "ExecStopPost=/opt/carlos/carlos instance-exit --rootfs tty %I",
+			"RootImage=/run/carlos-control/exe/%I/rootfs/tty/image",
+			"BindReadOnlyPaths=/run/carlos-control/exe/%I/rootfs/tty/launch.json:/opt/carlos/launch.json /run/carlos-control/exe/%I/rootfs/tty/resolv.conf:/etc/resolv.conf",
+			"BindPaths=/data/instances/%I /run/carlos/instances/%I", "ReadWritePaths=/data/instances/%I /run/carlos/instances/%I", "Slice=carlos-instances-%i.slice",
+			"StandardInput=file:/run/carlos/logs/%I.tty.sock", "StandardOutput=journal", "StandardError=journal", "WorkingDirectory=/data/instances/%I"}, common...),
 		"carlos-instance-rootfs-probe.service": {"Type=oneshot", "ExecStart=/opt/carlos/carlos instance-probe --rootfs", "RootImage=/run/carlos-control/exe/_probe/rootfs/run/image",
 			"BindPaths=/data/instances/_probe /run/carlos/instances/_probe", "ReadWritePaths=/data/instances/_probe /run/carlos/instances/_probe", "StandardOutput=truncate:/run/carlos-control/rootfs-probe.out", "Slice=carlos-instances.slice", "TasksMax=64", "MemoryMax=64M", "CPUQuota=50%", "CPUWeight=50", "IOWeight=50", "User=carlos", "Group=carlos",
 			"BindReadOnlyPaths=/run/carlos-control/exe/_probe/rootfs/run/launch.json:/opt/carlos/launch.json /run/carlos-control/exe/_probe/rootfs/run/resolv.conf:/etc/resolv.conf /run/carlos-control/exe/_probe/rootfs/run/box-addrs:/opt/carlos/box-addrs"},
@@ -251,7 +258,7 @@ func TestRootfsTemplatesPerUnitLines(t *testing.T) {
 		if strings.Contains(u, "ExecStopPost=+") {
 			t.Errorf("%s uses ExecStopPost=+ (codex R3-2)", name)
 		}
-		if name == "carlos-instance-rootfs-cmd@.service" && strings.Contains(u, "\nSuccessExitStatus=") {
+		if (name == "carlos-instance-rootfs-cmd@.service" || name == "carlos-instance-rootfs-tty@.service") && strings.Contains(u, "\nSuccessExitStatus=") {
 			t.Errorf("%s counts a signal's exit as success", name)
 		}
 		// Exactly one WorkingDirectory= per tenant template, and none in
@@ -352,6 +359,30 @@ func TestRootfsCmdTemplateEqualsRootfsOutsideTheNamedLines(t *testing.T) {
 	}
 }
 
+// The rootfs tty template is the rootfs cmd template outside its named
+// lines (rootfs Plan 6, Task 5), as TestTTYTemplateEqualsCmdOutsideTheNamedLines
+// holds the binary pair: the same namespace block, binds, slice and working
+// directory, stdin from the agent's socket, and root's tty set of files
+// (rootfs/tty/ under the exe layout) where the command has its cmd set. The
+// image is the app: no tty-app or tty-live is bound.
+func TestRootfsTTYTemplateEqualsRootfsCmdOutsideTheNamedLines(t *testing.T) {
+	t.Parallel()
+	equalOutsideTheNamedLines(t, "carlos-instance-rootfs-cmd@.service", "carlos-instance-rootfs-tty@.service", map[string][]string{
+		"Description=carlos rootfs instance %I (cmd)":                   {"Description=carlos rootfs instance %I (tty)"},
+		"ExecStart=/opt/carlos/carlos instance-exec --rootfs cmd %I":    {"ExecStart=/opt/carlos/carlos instance-exec --rootfs tty %I"},
+		"ExecStopPost=/opt/carlos/carlos instance-exit --rootfs cmd %I": {"ExecStopPost=/opt/carlos/carlos instance-exit --rootfs tty %I"},
+		"StandardOutput=file:/run/carlos/logs/%I.cmd.sock":              {"StandardInput=file:/run/carlos/logs/%I.tty.sock", "StandardOutput=journal"},
+		"StandardError=file:/run/carlos/logs/%I.cmd-err.sock":           {"StandardError=journal"},
+		"RootImage=/run/carlos-control/exe/%I/rootfs/cmd/image":         {"RootImage=/run/carlos-control/exe/%I/rootfs/tty/image"},
+		"BindReadOnlyPaths=/run/carlos-control/exe/%I/rootfs/cmd/launch.json:/opt/carlos/launch.json /run/carlos-control/exe/%I/rootfs/cmd/resolv.conf:/etc/resolv.conf": {"BindReadOnlyPaths=/run/carlos-control/exe/%I/rootfs/tty/launch.json:/opt/carlos/launch.json /run/carlos-control/exe/%I/rootfs/tty/resolv.conf:/etc/resolv.conf"},
+	})
+	for _, d := range directives(readUnit(t, "carlos-instance-rootfs-tty@.service")) {
+		if strings.Contains(d, "rootfs/cmd/") || strings.Contains(d, "tty-app") || strings.Contains(d, "tty-live") {
+			t.Errorf("rootfs tty template names %q: its sources are rootfs/tty/ and the image is the app", d)
+		}
+	}
+}
+
 // Both probes are handed the box's own addresses as a root-owned file at
 // /opt/carlos/box-addrs, and the instance templates are not (an instance
 // has no business knowing them; the probe tests that they are closed).
@@ -362,7 +393,7 @@ func TestOnlyTheProbesBindTheBoxAddressList(t *testing.T) {
 			t.Errorf("%s does not bind /opt/carlos/box-addrs", name)
 		}
 	}
-	for _, name := range []string{"carlos-instance@.service", "carlos-instance-gen@.service", "carlos-instance-sidecar@.service", "carlos-instance-cmd@.service", "carlos-instance-seed@.service", "carlos-instance-rootfs@.service", "carlos-instance-rootfs-gen@.service", "carlos-instance-rootfs-worker@.service", "carlos-instance-rootfs-cmd@.service"} {
+	for _, name := range []string{"carlos-instance@.service", "carlos-instance-gen@.service", "carlos-instance-sidecar@.service", "carlos-instance-cmd@.service", "carlos-instance-tty@.service", "carlos-instance-seed@.service", "carlos-instance-rootfs@.service", "carlos-instance-rootfs-gen@.service", "carlos-instance-rootfs-worker@.service", "carlos-instance-rootfs-cmd@.service", "carlos-instance-rootfs-tty@.service"} {
 		if strings.Contains(readUnit(t, name), "box-addrs") {
 			t.Errorf("%s binds the box address list", name)
 		}

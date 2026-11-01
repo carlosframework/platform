@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -108,5 +110,95 @@ func TestAPISessionSetSwapPolicyOldConsole(t *testing.T) {
 	_, err := newTestSession(ts.URL).setSwapPolicy(context.Background(), apiAcct{Seg: "bab"}, "shop", swapPolicyReq{Swap: &hold})
 	if err == nil || err.Error() != fmt.Sprintf(appsSetOldConsole, "shop") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// A 404 with no JSON error from the interactive door is both "not your app"
+// and "a console from before --interactive" (RFS-6-C67, the Task 4 report's
+// concern 3); a 404 that carries the console's words keeps them.
+func TestAPISessionSetInteractiveNotFound(t *testing.T) {
+	ts := httptest.NewServer(http.NotFoundHandler())
+	defer ts.Close()
+	_, err := newTestSession(ts.URL).setInteractive(context.Background(), apiAcct{Seg: "bab"}, "shop", true)
+	want := "not found: either shop is not an app in this account, or this console predates --interactive (update the console, then run this again)"
+	if err == nil || err.Error() != want {
+		t.Fatalf("err = %v, want %q", err, want)
+	}
+
+	worded := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		io.WriteString(w, `{"error":"the console's own words"}`)
+	}))
+	defer worded.Close()
+	_, err = newTestSession(worded.URL).setInteractive(context.Background(), apiAcct{Seg: "bab"}, "shop", true)
+	if err == nil || !strings.Contains(err.Error(), "the console's own words") || strings.Contains(err.Error(), "predates") {
+		t.Fatalf("a worded 404: err = %v", err)
+	}
+}
+
+// Rootfs plan 6 Task 4: --interactive takes on or off and nothing else; the
+// request carries the bool; the run prints the line for what the console
+// stored, and says so when the console stored something else.
+func TestAppsSetInteractive(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want bool
+	}{{"on", true}, {"off", false}, {" on ", true}} {
+		got, err := appsSetInteractiveRequest(tc.in)
+		if err != nil || got == nil || *got != tc.want {
+			t.Errorf("appsSetInteractiveRequest(%q) = %v, %v; want %v", tc.in, got, err, tc.want)
+		}
+	}
+	for _, bad := range []string{"yes", "", "true", "ON"} {
+		if got, err := appsSetInteractiveRequest(bad); err == nil || err.Error() != fmt.Sprintf(appsSetBadInteractive, bad) {
+			t.Errorf("appsSetInteractiveRequest(%q) = %v, %v; want %q", bad, got, err, fmt.Sprintf(appsSetBadInteractive, bad))
+		}
+	}
+	if err := appsSetRun(context.Background(), newTestSession("http://127.0.0.1:1"), apiAcct{Seg: "bah"}, "shop", nil, nil, nil, nil); err == nil || err.Error() != appsSetNothing {
+		t.Errorf("nothing given: %v, want %q", err, appsSetNothing)
+	}
+	if appsSetNothing != "apps set: nothing to set. Pass --swap, --swap-concurrency, --egress-allow, --size or --interactive" {
+		t.Errorf("appsSetNothing = %q, not RFS-6-C47", appsSetNothing)
+	}
+
+	var sent []string
+	stored := ""
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		sent = append(sent, r.Method+" "+r.URL.Path+" "+string(b))
+		w.Header().Set("Content-Type", "application/json")
+		if stored != "" {
+			io.WriteString(w, stored)
+			return
+		}
+		io.WriteString(w, strings.Replace(string(b), " ", "", -1))
+	}))
+	defer ts.Close()
+	for _, tc := range []struct {
+		on   bool
+		body string
+		line string
+	}{
+		{true, `{"interactive":true}`, fmt.Sprintf(appsSetInteractiveOn+"\n", "shop")},
+		{false, `{"interactive":false}`, fmt.Sprintf(appsSetInteractiveOff+"\n", "shop")},
+	} {
+		sent = nil
+		out := captureStdout(t)
+		on := tc.on
+		if err := appsSetRun(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bah"}, "shop", nil, nil, nil, &on); err != nil {
+			t.Fatalf("on=%v: %v", tc.on, err)
+		}
+		if want := []string{"PUT /api/cli/apps/bah/shop/interactive " + tc.body}; !reflect.DeepEqual(sent, want) {
+			t.Fatalf("on=%v sent %q, want %q", tc.on, sent, want)
+		}
+		if out.String() != tc.line {
+			t.Fatalf("on=%v stdout = %q, want %q", tc.on, out.String(), tc.line)
+		}
+	}
+	stored = `{"interactive":false}`
+	on := true
+	if err := appsSetRun(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bah"}, "shop", nil, nil, nil, &on); err == nil || err.Error() != fmt.Sprintf(appsSetInteractiveMismatch, "off") {
+		t.Fatalf("a mismatched echo: %v, want %q", err, fmt.Sprintf(appsSetInteractiveMismatch, "off"))
 	}
 }

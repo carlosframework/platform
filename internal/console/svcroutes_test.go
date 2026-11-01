@@ -55,6 +55,9 @@ import (
 // §6): the private addresses an app's instances may reach and the sizes they
 // run at. The same fact about its subject: an app's credential must never
 // widen what its own instances may reach.
+// /{app}/interactive is the interactive sessions setting (rootfs apps spec
+// §5.10): whether members may open a live shell on the app's instances. An
+// app's credential must never open that door onto itself.
 //
 // The email family adds one entry to each list, and both are facts about the
 // door's subject rather than about any role:
@@ -82,7 +85,7 @@ import (
 var (
 	mintDoors   = []string{"/instance-token", "/door-keys", "/api/cli/services/", "/email/credentials"}
 	fleetDoors  = []string{"/api/cli/fleets/"}
-	policyDoors = []string{"/instances-manifest", "/{app}/updates", "/{app}/routes", "/email/pause", "/build-probe", "/{app}/swap", "/{app}/policy"}
+	policyDoors = []string{"/instances-manifest", "/{app}/updates", "/{app}/routes", "/email/pause", "/build-probe", "/{app}/swap", "/{app}/policy", "/{app}/interactive"}
 	systemDoors = []string{"/api/cli/system/"}
 )
 
@@ -256,6 +259,16 @@ var closedDoors = []string{
 	// app members": a credential the app holds must not choose what its own
 	// migrations run beside.
 	"PUT /api/cli/apps/{account}/{app}/swap",
+	// The interactive sessions setting (rootfs apps spec §5.10): whether
+	// members may open a live shell into production data on the app's
+	// instances. A credential the app holds must not open that for itself;
+	// turning it on is an account owner's act, in the handler.
+	"PUT /api/cli/apps/{account}/{app}/interactive",
+	// The interactive session door (rootfs apps spec §5.10): a live shell
+	// into production data on one instance. People only, the run role
+	// included in the refusal: a credential the app holds must never open a
+	// terminal on its own instances.
+	"GET /api/cli/apps/{account}/{app}/instances/{host}/interactive",
 	// The app policy (instance sizes and egress spec §6): operator-only, both
 	// the read and the write. Its egress allow opens private addresses to an
 	// app's instances, so a credential the app holds must never widen it, and
@@ -811,7 +824,7 @@ func scanCLISource(t *testing.T) *cliSource {
 			// variable rather than a literal, and it is the mechanism these
 			// tests are asserting ABOUT — reading it as a door would be
 			// reading the lock as a way in. It is the only exemption.
-			if fd.Name != nil && (fd.Name.Name == "cliRoute" || fd.Name.Name == "cliScopedRoute" || fd.Name.Name == "registerRoute") {
+			if fd.Name != nil && (fd.Name.Name == "cliRoute" || fd.Name.Name == "cliScopedRoute" || fd.Name.Name == "cliRouteJournaled" || fd.Name.Name == "registerRoute") {
 				continue
 			}
 			src.inspect(t, fd.Body)
@@ -832,12 +845,14 @@ func (src *cliSource) inspect(t *testing.T, body *ast.BlockStmt) {
 			return true
 		}
 		switch sel.Sel.Name {
-		case "cliRoute", "cliScopedRoute":
+		case "cliRoute", "cliScopedRoute", "cliRouteJournaled":
 			// cliScopedRoute (teamdoors.go) is the team role's registration:
 			// the same gate with a scope target between the Set and the
-			// handler. Both are gated doors to this scan.
+			// handler. cliRouteJournaled is cliRoute with a hook told of
+			// each service credential the gate refuses (the interactive
+			// door's journal line). All are gated doors to this scan.
 			want := 3
-			if sel.Sel.Name == "cliScopedRoute" {
+			if sel.Sel.Name != "cliRoute" {
 				want = 4
 			}
 			if len(call.Args) != want {
@@ -1135,8 +1150,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 74 {
-		t.Errorf("walked %d closed doors, want all %d (and 74 today: three environment ownership doors, instance-token, three door-key doors, the routes door, the regional placements write, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, the forwarded db read, seven fleets, the fleet secrets key door, four services, two email credentials, email pause, the build probe, the swap policy, two app policy doors, two app region doors, the live tenancy read, the layout read, the activation-cancel door, ten system doors, three deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the hostname history status, the channel resign, two release authorize doors, four store-entitlement doors, two account plan doors, two billing problem doors, and the billing house door)",
+	if seen != len(closedDoors) || seen != 76 {
+		t.Errorf("walked %d closed doors, want all %d (and 76 today: three environment ownership doors, instance-token, three door-key doors, the routes door, the regional placements write, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, the forwarded db read, seven fleets, the fleet secrets key door, four services, two email credentials, email pause, the build probe, the swap policy, the interactive setting, the interactive session door, two app policy doors, two app region doors, the live tenancy read, the layout read, the activation-cancel door, ten system doors, three deployment-wide antivirus, three platform geoip doors, two pointer digest doors, the hostname history status, the channel resign, two release authorize doors, four store-entitlement doors, two account plan doors, two billing problem doors, and the billing house door)",
 			seen, len(closedDoors))
 	}
 }

@@ -38,7 +38,8 @@ func dataDir() string {
 	return "/data"
 }
 
-// RunExec is `carlos instance-exec [--rootfs] <role> <iid>`.
+// RunExec is `carlos instance-exec [--rootfs] <role> <iid>`; the tty role
+// takes its terminal over stdin (tty_linux.go).
 func RunExec(args []string) {
 	c, err := parseExecArgs(args)
 	if errors.Is(err, errUsage) {
@@ -47,16 +48,10 @@ func RunExec(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	// The tenant is scoped (#178, see ScopeAbstractUnix) and runs under
-	// the trampoline as its init (#126, see init_linux.go).
 	if c.rootfs {
-		err = execRootfsLaunch(dataDir(), instancectl.RootfsLaunchPath, c.role, c.inst, scopedInit)
+		err = execRootfsLaunch(dataDir(), instancectl.RootfsLaunchPath, c.role, c.inst, c.launcher())
 	} else {
-		launch := scopedInit
-		if c.claim != "" {
-			launch = func(argv0 string, argv, env []string) error { return scopedClaimInit(argv0, argv, env, c.claim) }
-		}
-		err = execLaunch(dataDir(), c.role, c.inst, launch)
+		err = execLaunch(dataDir(), c.role, c.inst, c.launcher())
 	}
 	if err != nil {
 		log.Fatalf("instance-exec: %v", err)
@@ -74,13 +69,29 @@ type execCommand struct {
 	claim  string // --claim-reservation: the binary run's claim launch
 }
 
+// launcher is the command line's launch. The tenant is scoped (#178, see
+// ScopeAbstractUnix) and runs under the trampoline as its init (#126, see
+// init_linux.go). A tty takes its terminal from the agent first
+// (tty_linux.go); a binary run with a claim reservation is checked at the
+// claim boundary first (claimexec_linux.go). parseExecArgs refuses the
+// claim launch for anything but a binary run.
+func (c execCommand) launcher() func(argv0 string, argv, env []string) error {
+	switch {
+	case c.role == instancectl.RoleTTY:
+		return ttyLaunch
+	case c.claim != "":
+		return func(argv0 string, argv, env []string) error { return scopedClaimInit(argv0, argv, env, c.claim) }
+	}
+	return scopedInit
+}
+
 // parseExecArgs is RunExec's flag and role parsing; its refusals carry
 // the program's name. worker is taken only with --rootfs (rootfs apps
 // preflight 1.1), and --rootfs never with --claim-reservation: a rootfs
 // unit's command is root's launch file and nothing else.
 func parseExecArgs(args []string) (execCommand, error) {
 	fs := flag.NewFlagSet("instance-exec", flag.ExitOnError)
-	fs.Usage = cliflag.Usage(fs, "usage: carlos instance-exec [--rootfs] <run|seed|sidecar|cmd|worker> <instance-id>")
+	fs.Usage = cliflag.Usage(fs, "usage: carlos instance-exec [--rootfs] <run|seed|sidecar|cmd|worker|tty> <instance-id>")
 	claim := fs.String("claim-reservation", "", "root launch reservation")
 	rootfs := fs.Bool("rootfs", false, "rootfs launch: root's launch file names the command")
 	_ = fs.Parse(args)

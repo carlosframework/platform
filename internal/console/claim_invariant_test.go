@@ -101,6 +101,8 @@ const claimOfflineMoveUnsupportedMsg = "offline moves are not available while ho
 var claimUnsupported = map[string]string{
 	claimRunUnsupportedMsg: "carlos run launches a cmd unit that the claim's isolated root protocol has no reservation for (#250); " +
 		"every run route refuses before it reads or writes anything",
+	claimInteractiveUnsupportedMsg: "a session launches a tty unit the claim's isolated root protocol has no reservation for (#250); " +
+		"every session route refuses before it reads anything",
 	claimHostResolveUnsupportedMsg: "host-loss declaration/readmission changes claim roots; the existing service has no scoped lifecycle grant in this slice",
 	claimMoveUnsupportedMsg: "instance move request, cut and abort rewrite the record's move journal, " +
 		"which only the unbuilt host-claim Moves protocol may do under its own operation",

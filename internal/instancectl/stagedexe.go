@@ -123,29 +123,47 @@ func (s *Server) ensureHostExeAt(host string, x StagedExe) error {
 	return ensureExe(s.ExeRoot, provision.InstanceID(host), x.Path, host)
 }
 
-// ensureCmdExeAt lays out a run's executable mount, apart from the host's
-// (merge ruling M4): <ExeRoot>/<id>/cmd-app and cmd-live/<host>, which only
-// the cmd template binds. A command and a sidecar starting on different
-// builds around a swap therefore never overwrite the source the other is
-// about to bind. It points at a validated staged build when x names one,
-// and at the live link otherwise.
-func (s *Server) ensureCmdExeAt(host string, x StagedExe) error {
+// ensureCmdExeAt lays out a one-shot role's executable mount, apart from
+// the host's (merge ruling M4): <ExeRoot>/<id>/cmd-app and cmd-live/<host>
+// for a command, tty-app and tty-live/<host> for a session, which only that
+// role's template binds. A command, a session and a sidecar starting on
+// different builds around a swap therefore never overwrite the source
+// another is about to bind. It points at a validated staged build when x
+// names one, and at the live link otherwise.
+func (s *Server) ensureCmdExeAt(role Role, host string, x StagedExe) error {
+	app, live, ok := oneShotExe(role)
+	if !ok {
+		return fmt.Errorf("exe: role %s has no one-shot sources", role)
+	}
 	target := x.Path
 	if target == "" {
 		target = filepath.Join(LiveDir, host)
 	}
-	return ensureExeAs(s.ExeRoot, provision.InstanceID(host), target, host, CmdExeApp, CmdExeLive)
+	return ensureExeAs(s.ExeRoot, provision.InstanceID(host), target, host, app, live)
 }
 
-// removeCmdExe removes a run's executable mount sources, once its unit is
-// stopped: they name a build the instance may no longer serve. Best-effort,
-// as removeGenFiles is: a leftover is two links in /run, rewritten by the
-// next run's start.
-func (s *Server) removeCmdExe(iid string) {
-	if s.ExeRoot == "" || iid == "" || strings.ContainsAny(iid, "/\x00") || iid == "." || iid == ".." {
+// removeCmdExe removes a one-shot role's executable mount sources, once
+// its unit is stopped: they name a build the instance may no longer serve.
+// Only role's own two go; the other one-shot role's stay. Best-effort, as
+// removeGenFiles is: a leftover is two links in /run, rewritten by the next
+// start of the role.
+func (s *Server) removeCmdExe(role Role, iid string) {
+	app, live, ok := oneShotExe(role)
+	if !ok || s.ExeRoot == "" || iid == "" || strings.ContainsAny(iid, "/\x00") || iid == "." || iid == ".." {
 		return
 	}
 	dir := filepath.Join(s.ExeRoot, iid)
-	_ = os.Remove(filepath.Join(dir, CmdExeApp))
-	_ = os.RemoveAll(filepath.Join(dir, CmdExeLive))
+	_ = os.Remove(filepath.Join(dir, app))
+	_ = os.RemoveAll(filepath.Join(dir, live))
+}
+
+// oneShotExe is a one-shot role's two executable mount sources.
+func oneShotExe(role Role) (app, live string, ok bool) {
+	switch role {
+	case RoleCmd:
+		return CmdExeApp, CmdExeLive, true
+	case RoleTTY:
+		return TTYExeApp, TTYExeLive, true
+	}
+	return "", "", false
 }

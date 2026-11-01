@@ -34,6 +34,11 @@ BindReadOnlyPaths=/run/carlos-control/exe/_probe/app:/opt/carlos/app /run/carlos
 # sources above. No instance template binds it; an instance has no
 # business knowing them.
 BindReadOnlyPaths=/run/carlos-control/exe/_probe/box-addrs:/opt/carlos/box-addrs
+# This unit's namespace block hides /dev/pts (TemporaryFileSystem=/dev/pts:ro),
+# and says so: a roll replaces the binary before it installs the units, so
+# a new probe can run under an old probe unit, and it enforces its
+# pts-private line only when this is set (instancectl.ProbePtsPrivateEnv).
+Environment=CARLOS_PROBE_PTS_PRIVATE=1
 
 # --- the namespace (titogo@.service, 2026-07-31 design, on systemd 257) ---
 ProtectSystem=strict
@@ -77,6 +82,14 @@ TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev
 # queues, so it is replaced the same way.
 PrivateIPC=yes
 TemporaryFileSystem=/dev/mqueue:ro
+# PrivateDevices= carries the host's /dev/pts and /dev/ptmx into the
+# private /dev the same way, and a tenant that could list or open them
+# could reach a sibling's terminal or make a pty of the host's devpts.
+# Hidden here, as in the rootfs block. An interactive session's terminal
+# is never one of these: the agent opens it outside the namespace and
+# hands it in by fd (rootfs Plan 6). The probe's pts-private check:
+# /dev/pts lists nothing and open(/dev/ptmx) fails.
+TemporaryFileSystem=/dev/pts:ro
 # /sys/fs/cgroup read-only: the edge's delegated subtree is carlos-owned,
 # and its cgroup.kill / cgroup.freeze would otherwise be one write away
 # for a same-uid tenant (codex R9-1).

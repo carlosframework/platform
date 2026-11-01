@@ -34,7 +34,7 @@ func chunksOf(t *testing.T, s release.Store) []string {
 
 func TestChunkerKeepsReadOrderAcrossStreams(t *testing.T) {
 	s := release.NewDirStore(t.TempDir())
-	c := newChunker(context.Background(), s, "bab", "shop", tid, time.Hour, MaxOutputBytes)
+	c := newChunker(context.Background(), "bab", "shop", tid, StorePut(s, "bab", "shop", tid), time.Hour, MaxOutputBytes)
 	io.WriteString(c.Stream(StreamOut), "a")
 	io.WriteString(c.Stream(StreamErr), "b")
 	io.WriteString(c.Stream(StreamOut), "c")
@@ -50,7 +50,7 @@ func TestChunkerKeepsReadOrderAcrossStreams(t *testing.T) {
 
 func TestChunkerFlushesOnTheTickAndAtTheSizeLimit(t *testing.T) {
 	s := release.NewDirStore(t.TempDir())
-	c := newChunker(context.Background(), s, "bab", "shop", tid, 20*time.Millisecond, MaxOutputBytes)
+	c := newChunker(context.Background(), "bab", "shop", tid, StorePut(s, "bab", "shop", tid), 20*time.Millisecond, MaxOutputBytes)
 	io.WriteString(c.Stream(StreamOut), "tick")
 	deadline := time.Now().Add(2 * time.Second)
 	for len(chunksOf(t, s)) == 0 && time.Now().Before(deadline) {
@@ -59,7 +59,7 @@ func TestChunkerFlushesOnTheTickAndAtTheSizeLimit(t *testing.T) {
 	if got := chunksOf(t, s); len(got) != 1 || got[0] != "o:tick" {
 		t.Fatalf("after a tick: %q", got)
 	}
-	c2 := newChunker(context.Background(), s, "bab", "shop", "run_bbbbbbbbbbbbbbbbbbbbbbbbbb", time.Hour, MaxOutputBytes)
+	c2 := newChunker(context.Background(), "bab", "shop", "run_bbbbbbbbbbbbbbbbbbbbbbbbbb", StorePut(s, "bab", "shop", "run_bbbbbbbbbbbbbbbbbbbbbbbbbb"), time.Hour, MaxOutputBytes)
 	io.WriteString(c2.Stream(StreamOut), strings.Repeat("x", ChunkBytes+1))
 	keys, _ := ListChunks(context.Background(), s, "bab", "shop", "run_bbbbbbbbbbbbbbbbbbbbbbbbbb", 0, 0)
 	if len(keys) != 1 {
@@ -73,7 +73,7 @@ func TestChunkerFlushesOnTheTickAndAtTheSizeLimit(t *testing.T) {
 
 func TestChunkerStopsAtTheCapAndSaysSo(t *testing.T) {
 	s := release.NewDirStore(t.TempDir())
-	c := newChunker(context.Background(), s, "bab", "shop", tid, time.Hour, 10)
+	c := newChunker(context.Background(), "bab", "shop", tid, StorePut(s, "bab", "shop", tid), time.Hour, 10)
 	n, err := io.WriteString(c.Stream(StreamOut), "0123456789abcdef")
 	if n != 16 || err != nil {
 		t.Fatalf("a write past the cap must not fail the stream: %d %v", n, err)
@@ -108,7 +108,7 @@ func (f *failingStore) Put(ctx context.Context, key string, body []byte, ifMatch
 
 func TestChunkerRetriesAFailedPut(t *testing.T) {
 	s := &failingStore{Store: release.NewDirStore(t.TempDir()), fail: 2}
-	c := newChunker(context.Background(), s, "bab", "shop", tid, time.Hour, MaxOutputBytes)
+	c := newChunker(context.Background(), "bab", "shop", tid, StorePut(s, "bab", "shop", tid), time.Hour, MaxOutputBytes)
 	io.WriteString(c.Stream(StreamOut), "once")
 	last, _, err := c.Close()
 	if err != nil || last != 1 {
@@ -122,7 +122,7 @@ func TestChunkerRetriesAFailedPut(t *testing.T) {
 func TestChunkerGivesUpWhenItsContextEnds(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &failingStore{Store: release.NewDirStore(t.TempDir()), fail: 1 << 30}
-	c := newChunker(ctx, s, "bab", "shop", tid, time.Hour, MaxOutputBytes)
+	c := newChunker(ctx, "bab", "shop", tid, StorePut(s, "bab", "shop", tid), time.Hour, MaxOutputBytes)
 	go func() { time.Sleep(50 * time.Millisecond); cancel() }()
 	io.WriteString(c.Stream(StreamOut), strings.Repeat("x", ChunkBytes))
 	_, truncated, err := c.Close()
@@ -154,7 +154,7 @@ func (d *dyingStore) Put(ctx context.Context, key string, body []byte, ifMatch s
 func TestChunkerReportsTheLastSeqThatLanded(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &dyingStore{Store: release.NewDirStore(t.TempDir()), ok: 1}
-	c := newChunker(ctx, s, "bab", "shop", tid, time.Hour, MaxOutputBytes)
+	c := newChunker(ctx, "bab", "shop", tid, StorePut(s, "bab", "shop", tid), time.Hour, MaxOutputBytes)
 	go func() { time.Sleep(50 * time.Millisecond); cancel() }()
 	io.WriteString(c.Stream(StreamOut), strings.Repeat("x", ChunkBytes)) // chunk 1 lands
 	io.WriteString(c.Stream(StreamOut), strings.Repeat("y", ChunkBytes)) // chunk 2 gives up
@@ -173,7 +173,7 @@ func TestChunkerGivingUpMidWriteDoesNotHang(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	s := &failingStore{Store: release.NewDirStore(t.TempDir()), fail: 1 << 30}
-	c := newChunker(ctx, s, "bab", "shop", tid, time.Hour, MaxOutputBytes)
+	c := newChunker(ctx, "bab", "shop", tid, StorePut(s, "bab", "shop", tid), time.Hour, MaxOutputBytes)
 	done := make(chan struct{})
 	var last int64
 	var truncated bool
@@ -198,7 +198,7 @@ func TestChunkerGivingUpMidWriteDoesNotHang(t *testing.T) {
 
 func TestChunkerRejoinsEachStreamWhenBothWriteAtOnce(t *testing.T) {
 	s := release.NewDirStore(t.TempDir())
-	c := newChunker(context.Background(), s, "bab", "shop", tid, 2*time.Millisecond, MaxOutputBytes)
+	c := newChunker(context.Background(), "bab", "shop", tid, StorePut(s, "bab", "shop", tid), 2*time.Millisecond, MaxOutputBytes)
 	want := map[string]string{}
 	var wg sync.WaitGroup
 	for _, stream := range []string{StreamOut, StreamErr} {
@@ -264,7 +264,7 @@ func TestChunkerRefusesAnInvalidRunAtConstruction(t *testing.T) {
 
 func TestChunkerRefusesAnUnknownStream(t *testing.T) {
 	s := release.NewDirStore(t.TempDir())
-	c := newChunker(context.Background(), s, "bab", "shop", tid, time.Hour, MaxOutputBytes)
+	c := newChunker(context.Background(), "bab", "shop", tid, StorePut(s, "bab", "shop", tid), time.Hour, MaxOutputBytes)
 	io.WriteString(c.Stream("../x"), "bad")
 	_, _, err := c.Close()
 	if err == nil {
@@ -277,7 +277,7 @@ func TestChunkerRefusesAnUnknownStream(t *testing.T) {
 
 func TestChunkerDropsWritesAfterClose(t *testing.T) {
 	s := release.NewDirStore(t.TempDir())
-	c := newChunker(context.Background(), s, "bab", "shop", tid, time.Hour, MaxOutputBytes)
+	c := newChunker(context.Background(), "bab", "shop", tid, StorePut(s, "bab", "shop", tid), time.Hour, MaxOutputBytes)
 	io.WriteString(c.Stream(StreamOut), "a")
 	last, _, _ := c.Close()
 	io.WriteString(c.Stream(StreamOut), "late")
@@ -287,5 +287,32 @@ func TestChunkerDropsWritesAfterClose(t *testing.T) {
 	}
 	if got := chunksOf(t, s); len(got) != 1 || got[0] != "o:a" {
 		t.Fatalf("chunks %q", got)
+	}
+}
+
+// A put that answers ErrChunkLost (the run relay is gone, rootfs apps Plan
+// 6 Task 16) ends chunking at once: no retry, Close says truncated and
+// returns the error, and later writes are dropped.
+func TestChunkerStopsAtALostPut(t *testing.T) {
+	var calls int
+	put := func(context.Context, int64, string, []byte) error {
+		calls++
+		return ErrChunkLost
+	}
+	c := newChunker(context.Background(), "bab", "shop", tid, put, time.Hour, MaxOutputBytes)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		io.WriteString(c.Stream(StreamOut), strings.Repeat("a", ChunkBytes))
+		io.WriteString(c.Stream(StreamOut), "more")
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a write behind a lost put did not return: the chunker retried it")
+	}
+	last, truncated, err := c.Close()
+	if last != 0 || !truncated || !errors.Is(err, ErrChunkLost) || calls != 1 {
+		t.Fatalf("Close = %d %v %v after %d puts, want 0 true ErrChunkLost after 1", last, truncated, err, calls)
 	}
 }

@@ -66,8 +66,8 @@ var _ SizeControl = (*instancectl.Client)(nil)
 type RootfsControl interface {
 	StartRootfs(ctx context.Context, host string, gen uint64, memoryMax int64, img instancectl.StagedImage) (string, error)
 	StartRootfsWorker(ctx context.Context, host, name string, memoryMax int64, img instancectl.StagedImage) (string, error)
-	// StopRootfs stops one rootfs unit; kill (a generation only) kills it
-	// outright, as GenControl.StopGen's does.
+	// StopRootfs stops one rootfs unit; kill (a generation, or a one-shot
+	// cmd or tty unit) kills it outright, as GenControl.StopGen's does.
 	StopRootfs(ctx context.Context, host string, role instancectl.Role, gen uint64, worker string, kill bool) error
 	CmdRootfs(ctx context.Context, host string, memoryMax int64, img instancectl.StagedImage) (string, error)
 	// CmdStatusRootfs long-polls the rootfs cmd unit, as CmdStatus does the
@@ -77,6 +77,25 @@ type RootfsControl interface {
 }
 
 var _ RootfsControl = (*instancectl.Client)(nil)
+
+// TTYControl is the session half of the instance-control channel (rootfs
+// apps Plan 6, PF-6): the tty unit's start, with or without the serving
+// build named, and its long-poll, on a binary row (TTY, TTYExe,
+// TTYStatus), and the rootfs tty unit's (TTYRootfs, TTYStatusRootfs). It
+// is separate from Control so a Control without it (a fake, an older
+// client) still satisfies Control; StartCmd asks for it only for a
+// session, and refuses one without it (ErrNoTTY) before anything is
+// listened on or started. Rootfs code never names the binary three
+// (rootfsBinaryVerbs).
+type TTYControl interface {
+	TTY(ctx context.Context, host string, memoryMax int64) (string, error)
+	TTYExe(ctx context.Context, host string, memoryMax int64, x instancectl.StagedExe) (string, error)
+	TTYStatus(ctx context.Context, host, invocation string) (instancectl.CmdStatus, error)
+	TTYRootfs(ctx context.Context, host string, memoryMax int64, img instancectl.StagedImage) (string, error)
+	TTYStatusRootfs(ctx context.Context, host, invocation string) (instancectl.CmdStatus, error)
+}
+
+var _ TTYControl = (*instancectl.Client)(nil)
 
 // StagedExeControl is the original templates' half of naming an
 // executable (settings spec §4.2): the run unit at generation 0 and the

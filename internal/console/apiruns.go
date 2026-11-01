@@ -264,20 +264,26 @@ func runMetaRefusalCode(msg string) string {
 }
 
 // runClassRefusal is spec §5.1 refusal 5 as a sentence, "" for a
-// platform-run, hibernating exec instance on a platform box.
-func runClassRefusal(rec provision.Record) string {
+// platform-run, hibernating exec instance, or a rootfs instance (rootfs apps
+// Plan 6 Task 7a, PF-2: it never hibernates, and the platform runs its
+// process always), on a platform box or on a customer fleet. A fleet's run
+// is carried over the console's run door (Task 16, ruling R7), so the fleet
+// sentence (RUN-C21) is gone: the class is instanceClassRefusal's alone.
+func runClassRefusal(rec provision.Record) string { return instanceClassRefusal(rec) }
+
+// instanceClassRefusal is whether the platform runs a process of the
+// record's own at all (rootfs apps Plan 6 Task 10, D4): the run door's and
+// the session door's class refusal, wherever the instance is placed.
+func instanceClassRefusal(rec provision.Record) string {
 	switch {
 	case rec.Kind != "" && rec.Kind != "instance":
 		return fmt.Sprintf("%s is a %s route. carlos run works on instances", rec.Host, rec.Kind)
 	case rec.Addr != "" || len(rec.Addrs) > 0:
 		return fmt.Sprintf("%s is served from its own address, so the platform does not run its process", rec.Host)
-	case !rec.HibernateOrDefault():
+	case !rec.HibernateOrDefault() && rec.Runtime != provision.RuntimeRootfsV1:
 		return fmt.Sprintf("%s does not sleep, so the platform does not run its process", rec.Host)
 	case rec.Pool != "":
 		return fmt.Sprintf("%s is a pooled instance. carlos run works on instances with a process of their own", rec.Host)
-	}
-	if fleet, ok := registry.FleetPlacement(rec.Region); ok {
-		return fmt.Sprintf("%s runs on your fleet %s. carlos run works on platform boxes only", rec.Host, fleet)
 	}
 	return ""
 }
@@ -553,6 +559,27 @@ func (s *Server) handleAPIRunCreate(w http.ResponseWriter, r *http.Request) {
 		jsonErrorCode(w, http.StatusBadGateway, runCodeRecordFailed, runRecordFailedMsg)
 		return
 	}
+	// A run on a fleet is carried over the run door (Task 16): its grant,
+	// after request.json and before the record names the run, so a box that
+	// sees the run sees its grant. Any other record gets none, and its box
+	// writes to the bucket as it always has.
+	fleetRun := false
+	if fleet, ok := registry.FleetPlacement(rec.Region); ok {
+		if err := s.issueRunGrant(ctx, req, fleet); err != nil {
+			log.Printf("console: api run %s/%s/%s: grant %s: %v", acct.Sqid, app, host, id, err)
+			_ = runs.DeleteRun(context.WithoutCancel(ctx), s.cfg.Releases, acct.Sqid, app, id)
+			jsonErrorCode(w, http.StatusBadGateway, runCodeRecordFailed, runRecordFailedMsg)
+			return
+		}
+		fleetRun = true
+	}
+	admitted := false
+	defer func() {
+		// A fleet run the record did not take waits for no box.
+		if fleetRun && !admitted {
+			s.runRelays.drop(id)
+		}
+	}()
 	// The pickup window opens at admission, not at the first byte: a slow
 	// upload must not eat the box's 60 seconds.
 	//
@@ -639,6 +666,7 @@ func (s *Server) handleAPIRunCreate(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	admitted = true
 	// The serial bump and the run-start row belong to the admission, so they
 	// run on its context too: a caller that left after it must not cost the
 	// box its prompt pickup or the row its version.

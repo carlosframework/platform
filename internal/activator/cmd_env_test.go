@@ -63,8 +63,8 @@ func TestARunGetsTheServingGenerationsEnvironment(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartCmd: %v", err)
 	}
-	u.(*cmdUnit).out.Close()
-	u.(*cmdUnit).errs.Close()
+	u.(*cmdUnit).io.out.Close()
+	u.(*cmdUnit).io.errs.Close()
 	raw, err := os.ReadFile(filepath.Join(provision.InstanceDir(b.DataDir, rt.Host), "launch.cmd.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -176,8 +176,8 @@ func TestStartCmdPassesTheReplicaKeyGate(t *testing.T) {
 				if err != nil {
 					t.Fatalf("StartCmd: %v", err)
 				}
-				u.(*cmdUnit).out.Close()
-				u.(*cmdUnit).errs.Close()
+				u.(*cmdUnit).io.out.Close()
+				u.(*cmdUnit).io.errs.Close()
 				return
 			}
 			if !errors.Is(err, ErrReplicaKey) || u != nil {

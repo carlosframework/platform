@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
@@ -109,33 +110,68 @@ func recordIncarnation(rec provision.Record) string {
 // runFinishOurs is RunFinish for a run the record names as picked by box
 // under boot. RunFinish itself does not check who picked the run.
 func runFinishOurs(id, box, boot string) func(*provision.Record) error {
-	finish := provision.RunFinish(id)
-	return func(rec *provision.Record) error {
-		if r := rec.ActiveRun; r == nil || r.ID != id || r.Box != box || r.BootID != boot {
-			return fmt.Errorf("%w: the record does not name run %s as this box's", provision.ErrRunConflict, id)
-		}
-		return finish(rec)
-	}
+	return provision.RunFinishBy(id, box, boot)
 }
 
 // execute is one picked run's life (run spec §5.2 to §5.7): the
 // incarnation, the launch (Prepare checks the record again and stages the
 // files), the poll, a cancel or a timeout, then the unit stopped, every
-// chunk written, result.json, the done CAS, the run directory deleted and
-// the hold released, in that order.
+// chunk written, result.json, the done CAS and the hold released, in that
+// order. The run directory goes when the activator has proven no unit of
+// the run can be running (CmdSpec.AfterSettled, rootfs apps Plan 6 Task
+// 7a, INV-2), which may be after execute returns; a run refused before
+// RunCmd removes it itself.
+//
+// Every write goes through the run's sink (runrelay.go): the box's own
+// bucket writes, or on a fleet box the console's run door. A relay that
+// drops stops the run (RFS-6-C64), and no result is written from here:
+// the console ends the run as lost.
 func (w *runsWorker) execute(ctx context.Context, rec provision.Record, req runs.Request, rt registry.Route, h *runHandle) {
 	defer w.forget(req.ID)
+	sink := w.sinkOf(h, req)
+	defer sink.close()
 	instDir := provision.InstanceDir(w.dataDir, rec.Host)
 	if req.Account != rec.Account || req.App != rec.App || req.Host != rec.Host || req.Incarnation == "" || req.Incarnation != recordIncarnation(rec) {
-		w.finish(ctx, rec, req, runs.Result{Refused: runs.RefusedIncarnation}, nil)
+		// Refused before RunCmd: nothing of the run ever started.
+		w.finish(ctx, sink, rec, req, runs.Result{Refused: runs.RefusedIncarnation}, nil, true)
 		return
+	}
+	// A relay that drops cancels the run where it stands, as a cancel
+	// would: nothing more of it can reach the bucket.
+	relayLost := make(chan struct{})
+	stopWatch := make(chan struct{})
+	var watchOnce sync.Once
+	unwatch := func() { watchOnce.Do(func() { close(stopWatch) }) }
+	defer unwatch()
+	if lost := sink.lost(); lost != nil {
+		go func() {
+			select {
+			case <-lost:
+				close(relayLost)
+				h.requestCancel()
+			case <-stopWatch:
+			}
+		}()
+	}
+	// relayDropped reports whether the relay dropped while the run was
+	// still being started or followed: then it was stopped for that.
+	relayDropped := func() bool {
+		unwatch()
+		select {
+		case <-relayLost:
+			w.runEvent(rec, runRelayLostLine(req.ID))
+			log.Printf("agent: runs: %s %s: the run's connection to the console dropped; stopped", rec.Host, req.ID)
+			return true
+		default:
+			return false
+		}
 	}
 	// The chunker's context is not the run's: a cancel or a timeout must
 	// not give up the last chunk. endOutput is armed once the command has
 	// ended (runOutputGrace).
 	octx, endOutput := context.WithCancel(context.WithoutCancel(ctx))
 	defer endOutput()
-	chunks := runs.NewChunker(octx, w.store, rec.Account, rec.App, req.ID)
+	chunks := runs.NewChunkerTo(octx, rec.Account, rec.App, req.ID, sink.Chunk)
 	closeOutput := func(res *runs.Result) {
 		last, truncated, err := chunks.Close()
 		if err != nil {
@@ -171,6 +207,11 @@ func (w *runsWorker) execute(ctx context.Context, rec provision.Record, req runs
 			notOurs, recheckErr = errors.Is(err, errRunNotOurs), err
 			return err
 		},
+		// The directory, the run's uploaded files included, goes once no
+		// unit of the run can be running, never before (INV-2): RunCmd
+		// calls this on a path that starts nothing, and otherwise the
+		// settle that proves the unit gone does, however late.
+		AfterSettled: func() { w.removeRunDir(rec, req) },
 	}
 	// The launch runs under the run's deadline and its cancel, the whole
 	// admission through (re-review 5): the wake, Prepare, a wait for a
@@ -187,8 +228,13 @@ func (w *runsWorker) execute(ctx context.Context, rec provision.Record, req runs
 			// The record gives the run to no one, or to another boot:
 			// whoever holds it writes its result.
 			chunks.Close()
-			w.cleanUp(rec, req, nil)
+			w.cleanUp(rec, req, nil, false)
 			log.Printf("agent: runs: %s %s: not launched: %v", rec.Host, req.ID, err)
+			return
+		}
+		if relayDropped() {
+			chunks.Close()
+			w.cleanUp(rec, req, nil, false)
 			return
 		}
 		res := runResultForLaunch(err)
@@ -203,13 +249,14 @@ func (w *runsWorker) execute(ctx context.Context, rec provision.Record, req runs
 			log.Printf("agent: runs: %s %s: start: %v", rec.Host, req.ID, err)
 		}
 		closeOutput(&res)
-		w.finish(ctx, rec, req, res, nil)
+		w.finish(ctx, sink, rec, req, res, nil, false)
 		return
 	}
 	log.Printf("agent: runs: %s: run %s started (%s)", rec.Host, req.ID, handle.Invocation())
 	w.runEvent(rec, runStartedLine(req))
 	res := runs.Result{Started: w.now().UTC()}
 	status, doneAt := w.follow(ctx, rec, req, handle, h, &res)
+	dropped := relayDropped()
 	bound := time.AfterFunc(runOutputGrace, endOutput)
 	defer bound.Stop()
 	// The unit is stopped and settled after every ending, done included
@@ -242,7 +289,12 @@ func (w *runsWorker) execute(ctx context.Context, rec provision.Record, req runs
 		res.Interrupted = runs.InterruptedGone
 	}
 	closeOutput(&res)
-	w.finish(ctx, rec, req, res, handle)
+	if dropped {
+		// The console ends the run as lost; nothing more goes to it.
+		w.cleanUp(rec, req, handle, false)
+		return
+	}
+	w.finish(ctx, sink, rec, req, res, handle, false)
 }
 
 // endedByContext reports whether err is a context's end: a read cut short
@@ -426,19 +478,17 @@ func (w *runsWorker) follow(ctx context.Context, rec provision.Record, req runs.
 	}
 }
 
-// finish writes the run's result, then CASes the run to done only if the
-// result landed and the record names the run as this box's under this
-// boot, then cleans up. A result that cannot be written leaves the run
-// picked: the sweep ends it as lost with a result of its own, so a run is
-// never done without one.
-func (w *runsWorker) finish(ctx context.Context, rec provision.Record, req runs.Request, res runs.Result, handle activator.CmdHandle) {
+// finish writes the run's result through its sink, which then makes the
+// done transition only if the result landed and the record names the run
+// as this box's under this boot, then cleans up (cleanUp, removeDir as it
+// says). A result that cannot be written leaves the run picked: the sweep
+// ends it as lost with a result of its own, so a run is never done without
+// one.
+func (w *runsWorker) finish(ctx context.Context, sink runSink, rec provision.Record, req runs.Request, res runs.Result, handle activator.CmdHandle, removeDir bool) {
 	res.Box, res.Ended = w.box, w.now().UTC()
 	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), runFinishBound)
 	defer cancel()
-	err := untilLanded(fctx, func(ctx context.Context) error {
-		return runs.WriteResult(ctx, w.store, rec.Account, rec.App, req.ID, res)
-	})
-	if err != nil {
+	if err := sink.Finish(fctx, rec, req, res); err != nil {
 		log.Printf("agent: runs: %s %s: result: %v", rec.Host, req.ID, err)
 	} else {
 		// The ending is logged only once the result has landed (amadan
@@ -448,24 +498,29 @@ func (w *runsWorker) finish(ctx context.Context, rec provision.Record, req runs.
 		// two contradictory endings in the log. A run with no handle never
 		// had its unit started.
 		w.runEvent(rec, runEndedLine(req.ID, res, handle != nil))
-		if err := untilLanded(fctx, func(ctx context.Context) error {
-			_, err := provision.SetRecordRun(ctx, w.store, rec.Account, rec.App, rec.Host, runFinishOurs(req.ID, w.box, w.boot))
-			return err
-		}); err != nil && !errors.Is(err, provision.ErrRunConflict) && !errors.Is(err, os.ErrNotExist) {
-			log.Printf("agent: runs: %s %s: done: %v", rec.Host, req.ID, err)
-		}
 	}
-	w.cleanUp(rec, req, handle)
+	w.cleanUp(rec, req, handle, removeDir)
 }
 
-// cleanUp deletes the run's directory (an error is logged, never acted
-// on) and releases the activator's hold.
-func (w *runsWorker) cleanUp(rec provision.Record, req runs.Request, handle activator.CmdHandle) {
-	if err := runs.RemoveRunDir(provision.InstanceDir(w.dataDir, rec.Host), req.ID); err != nil && !errors.Is(err, os.ErrNotExist) {
-		log.Printf("agent: runs: %s %s: remove run dir: %v", rec.Host, req.ID, err)
+// cleanUp releases the activator's hold, and with removeDir deletes the
+// run's directory. removeDir is true only on a path that never called
+// RunCmd (the incarnation refusal before launch): every path after RunCmd
+// leaves the directory to CmdSpec.AfterSettled, which the activator calls
+// once no unit of the run can be running (INV-2).
+func (w *runsWorker) cleanUp(rec provision.Record, req runs.Request, handle activator.CmdHandle, removeDir bool) {
+	if removeDir {
+		w.removeRunDir(rec, req)
 	}
 	if handle != nil {
 		handle.Release()
+	}
+}
+
+// removeRunDir deletes the run's directory; an error is logged, never
+// acted on.
+func (w *runsWorker) removeRunDir(rec provision.Record, req runs.Request) {
+	if err := runs.RemoveRunDir(provision.InstanceDir(w.dataDir, rec.Host), req.ID); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("agent: runs: %s %s: remove run dir: %v", rec.Host, req.ID, err)
 	}
 }
 

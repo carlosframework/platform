@@ -60,6 +60,7 @@ import (
 	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/hafresh"
 	"github.com/carlosframework/platform/internal/hostfiles"
+	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -514,6 +515,18 @@ func (b *SplitBackend) KillGen(ctx context.Context, rt registry.Route, n uint64)
 		return fmt.Errorf("%s: this backend cannot kill generation %d: %w", rt.Host, n, errNoGenContainment)
 	}
 	return k.KillGen(ctx, rt, n)
+}
+
+// KillOneShot dispatches like KillGen (rootfs apps Plan 6 Task 7a): the
+// half that runs rt kills its one-shot unit. A half without the kill (the
+// unit backend, a test double) refuses, wrapping errOneShotKillBinary, so
+// a caller never believes a kill it could not make.
+func (b *SplitBackend) KillOneShot(ctx context.Context, rt registry.Route, role instancectl.Role) error {
+	k, ok := b.pick(rt).(oneShotKiller)
+	if !ok {
+		return fmt.Errorf("%s: this backend cannot kill a %s unit: %w", rt.Host, role, errOneShotKillBinary)
+	}
+	return k.KillOneShot(ctx, rt, role)
 }
 
 // LegacyRunGone is legacyRunProver for the composed backend (#292): an

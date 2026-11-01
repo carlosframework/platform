@@ -3,6 +3,7 @@ package activator
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"sync"
 	"time"
@@ -33,6 +34,26 @@ var ErrCmdClaim = errors.New("activator: claim control is armed; runs wait for t
 // ErrCmdBusy: a run is already attached to the instance, or an earlier
 // run's unit was never proven settled.
 var ErrCmdBusy = errors.New("activator: a run is already attached to this instance")
+
+// ErrTTYBusy: a session is already attached to the instance, or an
+// earlier session's unit was never proven settled, or a lease stop of the
+// tty unit has not returned (rootfs apps Plan 6 Task 9). A run beside it
+// is never a reason: the session has its own unit.
+var ErrTTYBusy = errors.New("activator: a session is already attached to this instance")
+
+// ErrCmdIncarnation: a session's authorization names another lifetime of
+// the instance than the awake entry's row (CmdSpec.Incarnation). Nothing
+// starts.
+var ErrCmdIncarnation = errors.New("activator: the session was authorized for another lifetime of the instance")
+
+// sessionIncarnationLocked reports whether spec, a session, is refused
+// against e for its lifetime: one that differs from the entry's row's. 0
+// is a value, not "unknown": a record and a row with no lifetime fields
+// (RouteFor keeps (0, 0)) match, and 0 against 1 does not (Task 12 fix
+// round 2 ruling). A run is never refused here. The caller holds a.mu.
+func sessionIncarnationLocked(e *actEntry, spec CmdSpec) bool {
+	return spec.TTY != nil && e.route.Incarnation != spec.Incarnation
+}
 
 // ErrCmdNotInstance: runs are for instances; the route is a worker or
 // another kind.
@@ -71,7 +92,8 @@ const cmdStopBound = 2 * time.Minute
 // stop waiting on the start still has the settle's budget after it.
 const cmdStartBound = 45 * time.Second
 
-// CmdHandle is a started run, as the box's run pass sees it.
+// CmdHandle is a started run, as the box's run pass sees it, or a started
+// session (CmdSpec.TTY), as the box's session pass sees it.
 type CmdHandle interface {
 	Invocation() string
 	Poll(ctx context.Context) (instancectl.CmdStatus, error)
@@ -85,11 +107,21 @@ type CmdHandle interface {
 	Stop(ctx context.Context) error
 	// Release clears the run from the entry once its result is written.
 	Release()
+	// Terminal is the started unit's terminal (CmdUnit.Terminal): a
+	// session's pty master, nil for a run.
+	Terminal() Terminal
 }
 
-// cmdHold is the entry's cmd field.
+// cmdHold is one command of the entry: a run (the entry's cmd field), a
+// session (its tty field), or a release command (releaseOp.hold).
 type cmdHold struct {
 	runID string
+	// role is the unit the hold's command runs in: instancectl.RoleCmd for
+	// a run or a release command, instancectl.RoleTTY for a session (rootfs
+	// apps Plan 6 Task 9). It picks the entry's slot, the busy check that
+	// counts the hold, and the unit a lease kill names. Set at construction
+	// and never written again.
+	role instancectl.Role
 	// starting is set under a.mu by RunCmd's last awake check: from then
 	// on a stop waits for the start. Before it, a stop does not wait: the
 	// check will see the entry stopping and abandon the run.
@@ -128,6 +160,21 @@ type cmdHold struct {
 	// whose pin for gen may have been this run's alone. Set before the
 	// unit starts and never written again.
 	onProven func()
+	// afterSettled is the run's CmdSpec.AfterSettled, called once
+	// (settledOnce), off a.mu, when no unit of the run can be running: by
+	// RunCmd on a path that starts none, else by the settle that first
+	// proves the unit gone (after onProven). Set before the hold is
+	// attached and never written again.
+	afterSettled func()
+	settledOnce  sync.Once
+}
+
+// settled calls afterSettled, at most once whoever calls it. Never call
+// it with a.mu held, nor while a unit of the run may still be running.
+func (h *cmdHold) settled() {
+	if h.afterSettled != nil {
+		h.settledOnce.Do(h.afterSettled)
+	}
 }
 
 // cmdSettle is one settle attempt: done closes when it has ended, and err
@@ -137,9 +184,23 @@ type cmdSettle struct {
 	err  error
 }
 
-func newCmdHold(runID string, cancelPrepare context.CancelFunc, now func() time.Time) *cmdHold {
-	return &cmdHold{runID: runID, cancelPrepare: cancelPrepare, now: now, started: make(chan struct{})}
+func newCmdHold(runID string, role instancectl.Role, cancelPrepare context.CancelFunc, now func() time.Time) *cmdHold {
+	return &cmdHold{runID: runID, role: role, cancelPrepare: cancelPrepare, now: now, started: make(chan struct{})}
 }
+
+// holdSlot is e's attached hold of role: its tty field for a session, its
+// cmd field otherwise. The caller holds a.mu.
+func holdSlot(e *actEntry, role instancectl.Role) **cmdHold {
+	if role == instancectl.RoleTTY {
+		return &e.tty
+	}
+	return &e.cmd
+}
+
+// holdsAttachedLocked reports whether a run or a session is attached to e:
+// while one is, the idle sweep, the plans ceiling and the plans turned-off
+// stop leave e alone (PF-18). The caller holds a.mu.
+func holdsAttachedLocked(e *actEntry) bool { return e.cmd != nil || e.tty != nil }
 
 // stop waits for the start to return, records reason and the time if it is
 // the first stop asked for (the run's own Stop passes "", so an instance
@@ -179,7 +240,10 @@ func (h *cmdHold) stop(ctx context.Context, reason string) error {
 
 // settle is one attempt: the unit's StopAndSettle, unbounded by any
 // caller's context (StopAndSettle bounds itself), so a caller that gives
-// up waiting never cuts a settle short.
+// up waiting never cuts a settle short. The attempt ends (at.done) once
+// the proof is in; onProven and AfterSettled run after that, in this
+// goroutine, and no stop waits for them (fix round 2: proof and the
+// callback's completion are different states, CmdSpec.AfterSettled).
 func (h *cmdHold) settle(at *cmdSettle) {
 	err := h.unit.StopAndSettle(context.Background())
 	h.mu.Lock()
@@ -190,8 +254,11 @@ func (h *cmdHold) settle(at *cmdSettle) {
 	h.settling, h.lastTry = nil, h.now()
 	h.mu.Unlock()
 	close(at.done)
-	if err == nil && h.onProven != nil {
-		h.onProven()
+	if err == nil {
+		if h.onProven != nil {
+			h.onProven()
+		}
+		h.settled()
 	}
 }
 
@@ -257,18 +324,25 @@ func (r *cmdRun) Interrupted() (string, time.Time) {
 	return r.h.reason, r.h.askedAt
 }
 func (r *cmdRun) Stop(ctx context.Context) error { return r.h.stop(ctx, "") }
+func (r *cmdRun) Terminal() Terminal {
+	if r.h.unit == nil {
+		return nil
+	}
+	return r.h.unit.Terminal()
+}
 
-// Release clears the hold and stamps activity, so the instance idles a
-// full window after a run rather than hibernating at the next sweep. A
-// unit not proven settled (its Stop failed or never came) stays the
-// instance's: the next stop settles it before replication closes, and
-// keeps replication and the lease until it has (run spec §5.3, codex 1;
-// merge ruling M1).
+// Release clears the hold from its own slot (a run's or a session's) and
+// stamps activity, so the instance idles a full window after a run rather
+// than hibernating at the next sweep. A unit not proven settled (its Stop
+// failed or never came) stays the instance's: the next stop settles it
+// before replication closes, and keeps replication and the lease until it
+// has (run spec §5.3, codex 1; merge ruling M1). The other slot's hold is
+// never touched.
 func (r *cmdRun) Release() {
 	r.once.Do(func() {
 		r.a.mu.Lock()
-		if r.e.cmd == r.h {
-			r.e.cmd = nil
+		if slot := holdSlot(r.e, r.h.role); *slot == r.h {
+			*slot = nil
 			r.e.lastActive = r.a.now()
 			if !r.h.provenSettled() {
 				r.e.cmdLeft = append(r.e.cmdLeft, r.h)
@@ -278,49 +352,91 @@ func (r *cmdRun) Release() {
 	})
 }
 
-// cmdBusyLocked reports whether e cannot take a run: one is attached, or
-// an earlier one's unit was never proven settled. It drops the released
-// holds that have since settled. The caller holds a.mu.
-func cmdBusyLocked(e *actEntry) bool {
+// holdBusyLocked reports whether e's role unit cannot take a new command:
+// for instancectl.RoleCmd a run (or, for Group R, a release command), for
+// instancectl.RoleTTY a session. It is busy when that role's hold is
+// attached, an earlier hold of that role was never proven settled, or a
+// lease stop of that role's unit captured for e has not returned. Only
+// role's holds and stops count: a session never makes the cmd unit busy,
+// nor a run the tty unit (rootfs apps Plan 6 Task 9, PF-17). It drops the
+// released holds, of either role, that have since settled. The caller
+// holds a.mu.
+func holdBusyLocked(e *actEntry, role instancectl.Role) bool {
 	left := e.cmdLeft[:0]
+	busy := false
 	for _, h := range e.cmdLeft {
 		if !h.provenSettled() {
 			left = append(left, h)
+			busy = busy || h.role == role
 		}
 	}
 	clear(e.cmdLeft[len(left):])
 	e.cmdLeft = left
-	return e.cmd != nil || len(left) > 0
+	// A lease stop captured for e that has not returned may still kill
+	// role's unit by its name: nothing new uses that unit until it has
+	// (Plan 6 Task 7a fix round 1).
+	return *holdSlot(e, role) != nil || busy || e.leaseStops[role] > 0
 }
 
-// cmdHoldsLocked is every run of e whose unit may still be running: the
-// released runs not proven settled, and the attached run once it is
-// starting. An attached run not yet starting is not one: RunCmd's last
-// awake check sees a stop and abandons it before any unit starts. The
-// caller holds a.mu.
-func cmdHoldsLocked(e *actEntry) []*cmdHold {
+// addLeaseStop counts d more lease stops of role's unit on e
+// (stopOneShotsAtLeaseLocked). The caller holds a.mu.
+func (e *actEntry) addLeaseStop(role instancectl.Role, d int) {
+	if e.leaseStops == nil {
+		e.leaseStops = map[instancectl.Role]int{}
+	}
+	e.leaseStops[role] += d
+}
+
+// pendingLeaseStopsLocked is every lease stop of e, of either role, that
+// has not returned: finishStop keeps e's stop pending while there is one.
+// The caller holds a.mu.
+func pendingLeaseStopsLocked(e *actEntry) int {
+	n := 0
+	for _, c := range e.leaseStops {
+		n += c
+	}
+	return n
+}
+
+// holdsLocked is every run and session of e whose unit may still be
+// running: the released ones not proven settled, of either role, and the
+// attached run and session once each is starting. An attached hold not
+// yet starting is not one: RunCmd's last awake check sees a stop and
+// abandons it before any unit starts. The caller holds a.mu.
+func holdsLocked(e *actEntry) []*cmdHold {
 	var holds []*cmdHold
 	for _, h := range e.cmdLeft {
 		if !h.provenSettled() {
 			holds = append(holds, h)
 		}
 	}
-	if e.cmd != nil && e.cmd.starting && !e.cmd.provenSettled() {
-		holds = append(holds, e.cmd)
+	for _, h := range []*cmdHold{e.cmd, e.tty} {
+		if h != nil && h.starting && !h.provenSettled() {
+			holds = append(holds, h)
+		}
 	}
 	return holds
 }
 
-// cmdStartInFlightLocked reports whether e's run has passed RunCmd's last
-// check and its StartCmd has not returned: a unit may be starting against
-// e's current generation right now. An overlap swap is not admitted, and
-// does not switch, while one is (merge ruling M2). The caller holds a.mu.
+// cmdStartInFlightLocked reports whether e's run or session has passed
+// RunCmd's last check and its StartCmd has not returned: a unit may be
+// starting against e's current generation right now. An overlap swap is
+// not admitted, and does not switch, while one is (merge ruling M2); a
+// session execs its generation's build as a run does. The caller holds
+// a.mu.
 func cmdStartInFlightLocked(e *actEntry) bool {
-	if e.cmd == nil || !e.cmd.starting {
+	return holdStartInFlightLocked(e, instancectl.RoleCmd) || holdStartInFlightLocked(e, instancectl.RoleTTY)
+}
+
+// holdStartInFlightLocked is cmdStartInFlightLocked for role's slot
+// alone. The caller holds a.mu.
+func holdStartInFlightLocked(e *actEntry, role instancectl.Role) bool {
+	h := *holdSlot(e, role)
+	if h == nil || !h.starting {
 		return false
 	}
 	select {
-	case <-e.cmd.started:
+	case <-h.started:
 		return false
 	default:
 		return true
@@ -367,15 +483,15 @@ func cmdOwnershipLocked(a *Service, e *actEntry) string {
 // besides the successor's own done.
 var cmdSwitchPoll = 100 * time.Millisecond
 
-// interruptCmdsLocked interrupts every run of e admitted against
-// generation n, which is retiring (merge ruling M2): each unit is stopped
-// and settled off a.mu, and the run learns why, which the member reads as
-// interrupted (exit 125, RUN-C75). A settle that fails leaves the run
-// unproven: its own Stop or the instance's next stop tries again, and the
-// generations file keeps naming n's build until one succeeds. The caller
-// holds a.mu.
+// interruptCmdsLocked interrupts every run and session of e admitted
+// against generation n, which is retiring (merge ruling M2): each unit is
+// stopped and settled off a.mu, and the command learns why, which the
+// member reads as interrupted (exit 125, RUN-C75). A settle that fails
+// leaves the hold unproven: its own Stop or the instance's next stop
+// tries again, and the generations file keeps naming n's build until one
+// succeeds. The caller holds a.mu.
 func (a *Service) interruptCmdsLocked(e *actEntry, n uint64, why string) {
-	for _, h := range cmdHoldsLocked(e) {
+	for _, h := range holdsLocked(e) {
 		if h.gen.N != n {
 			continue
 		}
@@ -389,24 +505,166 @@ func (a *Service) interruptCmdsLocked(e *actEntry, n uint64, why string) {
 	}
 }
 
-// retryCmdSettlesLocked is the sweep's retry of every run of e whose stop
-// was asked for and is not proven (re-review 6): a run interrupted when a
-// swap retired its generation, a run whose own Stop failed, and a released
-// run left unsettled. It runs whatever state e is in, pending stop or
-// awake, so an instance that stays awake still gets its runs proven, their
-// pins dropped and later runs admitted. Each attempt runs off a.mu, one at
-// a time per run, actStopTimeout apart. The caller holds a.mu.
+// oneShotHoldsLocked reports whether a one-shot unit of e may be running:
+// a run's or a session's (holdsLocked). The caller holds a.mu.
+func oneShotHoldsLocked(e *actEntry) bool {
+	return len(holdsLocked(e)) > 0
+}
+
+// stopOneShotsAtLeaseLocked is a rootfs instance's lease reaching its
+// one-shot units (rootfs apps Plan 6 Task 7a, Call A1; C7): one func per
+// hold of e that may be running, of either role (a run's cmd unit, a
+// session's tty unit: Task 9, PF-3), each naming its own hold's role and
+// no other, for the caller to run off a.mu. With kill
+// false (residentLeaseShort, while a drain still fits) each stops its run
+// (StopLeaseLost), bounded by cmdStopBound. With kill true (the loss
+// itself: residentLeaseLostLocked, and the tick's fallback) root kills the
+// role's unit at once (KillOneShot), again once a start that was in flight
+// returns a unit, and then the run's stop settles its streams and records
+// the reason. A kill or settle that fails is logged: the entry's stop path
+// still keeps the lease until the hold is proven (settleCmds). Nothing for
+// a binary row, which holds no resident lease.
+//
+// Each func is counted on e, under its hold's role (e.leaseStops), from
+// the moment it is captured until it returns, so its kill, which names the
+// unit by host and role only, can never reach another command (fix round
+// 1): while it is outstanding e is not released (finishStop keeps the stop
+// pending, the lease held) and takes no new command of that role: no run
+// or release command for the cmd unit, no session for the tty unit
+// (holdBusyLocked).
+// finishStop is the only release of an entry that held a run, so no other
+// entry, and no other command of the unit, can exist on this box until the
+// kill has returned.
+//
+// How long the count can stay up is the backend's to bound: a func returns
+// once its KillOneShot calls have returned (at most two) and its waits on
+// the start and the hold's stop, which end on cmdStopBound. KillOneShot is
+// called synchronously, and ExecBackend.KillOneShot bounds itself whatever
+// its caller's context says: oneShotKillControlBound (DeadlineControl,
+// 30 s) for root's kill, then roleEmptyBound (20 s) for the cgroup proof
+// (fix round 2). A backend that never returned would keep e pending; the
+// count is never dropped on a timer, which would let a late kill reach the
+// next command. The caller holds a.mu.
+func (a *Service) stopOneShotsAtLeaseLocked(e *actEntry, rt registry.Route, kill bool) []func() {
+	if !rt.Rootfs() {
+		return nil
+	}
+	var out []func()
+	for _, h := range holdsLocked(e) {
+		e.addLeaseStop(h.role, 1)
+		out = append(out, func() {
+			defer func() {
+				a.mu.Lock()
+				e.addLeaseStop(h.role, -1)
+				a.mu.Unlock()
+			}()
+			a.stopOneShotAtLease(rt, h, h.role, kill)
+		})
+	}
+	return out
+}
+
+// stopOneShotAtLease is one of stopOneShotsAtLeaseLocked's funcs. Never
+// call it with a.mu held.
+func (a *Service) stopOneShotAtLease(rt registry.Route, h *cmdHold, role instancectl.Role, kill bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), cmdStopBound)
+	defer cancel()
+	if kill {
+		inFlight := true
+		select {
+		case <-h.started:
+			inFlight = false
+		default:
+		}
+		a.killOneShot(ctx, rt, role, h.runID)
+		if inFlight {
+			// The start may reach systemd after the kill: once it returns a
+			// unit, that unit is killed too.
+			select {
+			case <-h.started:
+				if h.unit != nil {
+					a.killOneShot(ctx, rt, role, h.runID)
+				}
+			case <-ctx.Done():
+				log.Printf("activator: %s: run %s's start did not return within %s of its lease's loss; the stop keeps the lease until it is proven", rt.Host, h.runID, cmdStopBound)
+				return
+			}
+		}
+	}
+	if err := h.stop(ctx, StopLeaseLost); err != nil {
+		log.Printf("activator: %s: run %s is not proven stopped after its lease ran short or was lost: %v; the stop keeps the lease until it is", rt.Host, h.runID, err)
+	}
+}
+
+// killOneShot is the backend's KillOneShot of rt's role unit, for run id,
+// logged either way. Never call it with a.mu held.
+func (a *Service) killOneShot(ctx context.Context, rt registry.Route, role instancectl.Role, id string) {
+	k, ok := a.backend.(oneShotKiller)
+	if !ok {
+		log.Printf("activator: %s: this backend has no one-shot kill; run %s's stop decides", rt.Host, id)
+		return
+	}
+	kctx, cancel := context.WithTimeout(ctx, instancectl.DeadlineControl+roleEmptyBound)
+	defer cancel()
+	if err := k.KillOneShot(kctx, rt, role); err != nil {
+		log.Printf("activator: %s: kill run %s's %s unit after its lease was lost: %v; its stop keeps the lease until it is proven", rt.Host, id, role, err)
+		return
+	}
+	log.Printf("activator: %s: run %s's %s unit killed and proven gone after its lease was lost", rt.Host, id, role)
+}
+
+// oneShotStartLead is the safe time a rootfs one-shot start needs left on
+// the lease when RunCmd asks (C7, the worker rule, workerStartLead): its
+// start on DeadlineControl, then its kill and proof inside the lease's
+// safety deadline.
+func oneShotStartLead() time.Duration { return instancectl.DeadlineControl + workerProofBound }
+
+// errOneShotNoHeadroom refuses a rootfs one-shot start that could not be
+// started, killed and proven before the lease's safety deadline.
+var errOneShotNoHeadroom = errors.New("activator: the instance's lease is too close to its safety deadline to start a command")
+
+// oneShotHeadroom is workerHeadroom with oneShotStartLead: nil when rep's
+// safety deadline is more than oneShotStartLead away, or when rep has no
+// lease signal (the tick's rep.Err check is then its line). Never call it
+// with a.mu held.
+func (a *Service) oneShotHeadroom(rep Rep) error {
+	held := watchOf(rep)
+	if held == nil {
+		return nil
+	}
+	until, err := held.SafeUntil()
+	now := time.Now
+	if a.leaseNow != nil {
+		now = a.leaseNow
+	}
+	if err != nil || until.Sub(now()) <= oneShotStartLead() {
+		return fmt.Errorf("%w: %w", errSwapLeaseLost, errOneShotNoHeadroom)
+	}
+	return nil
+}
+
+// retryCmdSettlesLocked is the sweep's retry of every run and session of
+// e whose stop was asked for and is not proven (re-review 6): one
+// interrupted when a swap retired its generation, one whose own Stop
+// failed, and a released one left unsettled. It runs whatever state e is
+// in, pending stop or awake, so an instance that stays awake still gets
+// its commands proven, their pins dropped and later ones admitted. Each
+// attempt runs off a.mu, one at a time per hold, actStopTimeout apart. The
+// caller holds a.mu.
 func (a *Service) retryCmdSettlesLocked(e *actEntry) {
 	for _, h := range e.cmdLeft {
 		h.retrySettle(true, actStopTimeout)
 	}
-	if e.cmd != nil && e.cmd.starting {
-		e.cmd.retrySettle(false, actStopTimeout)
+	for _, h := range []*cmdHold{e.cmd, e.tty} {
+		if h != nil && h.starting {
+			h.retrySettle(false, actStopTimeout)
+		}
 	}
 }
 
-// settleCmds is a run's part of an instance's termination proof (run spec
-// §5.3; merge ruling M1): every run of e whose unit may still be running is
+// settleCmds is a run's and a session's part of an instance's termination
+// proof (run spec §5.3; merge ruling M1): every run and session of e whose
+// unit may still be running is
 // stopped and settled, bounded by cmdStopBound, and it reports whether none
 // may be running now. Proven means the unit stopped and its cgroup is empty
 // (cmdUnit.StopAndSettle). A settle that fails is not given up on: the stop
@@ -414,7 +672,7 @@ func (a *Service) retryCmdSettlesLocked(e *actEntry) {
 // pass calls this again (finishPendingStops). Never call it with a.mu held.
 func (a *Service) settleCmds(e *actEntry) bool {
 	a.mu.Lock()
-	holds, why := cmdHoldsLocked(e), e.stopWhy
+	holds, why := holdsLocked(e), e.stopWhy
 	a.mu.Unlock()
 	if len(holds) == 0 {
 		return true
@@ -431,7 +689,8 @@ func (a *Service) settleCmds(e *actEntry) bool {
 	return proven
 }
 
-// RunCmd runs one command against rt's instance (run spec §5.2 and §5.3):
+// RunCmd runs one command against rt's instance (run spec §5.2 and §5.3),
+// or opens one session (spec.TTY set, rootfs apps Plan 6 Task 9):
 // refused with claim control armed, for anything but an instance, or on a
 // layout other than nested; the instance woken through the ordinary wake
 // path, waiting up to 60 s; the run attached to the awake entry;
@@ -442,25 +701,38 @@ func (a *Service) settleCmds(e *actEntry) bool {
 // finishStop for the start to return and then stops the unit before
 // replication closes.
 //
+// A run takes the entry's cmd slot and a session its tty slot: each is
+// refused only for its own slot (ErrCmdBusy, ErrTTYBusy; holdBusyLocked),
+// so a run and a session of one instance coexist. A release command holds
+// the cmd unit, so it refuses a run and never a session (PF-17).
+//
 // ctx is the run's own: its deadline and cancellation span the whole
 // admission, the wake, Prepare, any wait for a swap's switch and the last
 // checks (re-review 5). A run whose ctx ends before the start returns
 // ctx's error and starts nothing.
 func (a *Service) RunCmd(ctx context.Context, rt registry.Route, spec CmdSpec) (CmdHandle, error) {
+	// refuse ends a run that never had a hold: nothing of it started, so
+	// its files are the caller's again (AfterSettled) before it returns.
+	refuse := func(err error) (CmdHandle, error) {
+		if spec.AfterSettled != nil {
+			spec.AfterSettled()
+		}
+		return nil, err
+	}
 	if a.cfg.HostWrites.Enabled {
-		return nil, ErrCmdClaim
+		return refuse(ErrCmdClaim)
 	}
 	if rt.Kind != "instance" {
-		return nil, ErrCmdNotInstance
+		return refuse(ErrCmdNotInstance)
 	}
 	cb, ok := a.backend.(CmdBackend)
 	if !ok {
-		return nil, ErrCmdNotNested
+		return refuse(ErrCmdNotNested)
 	}
 	if c, ok := a.backend.(Classifier); !ok {
-		return nil, ErrCmdNotNested
+		return refuse(ErrCmdNotNested)
 	} else if l, _ := c.Layout(rt); l != LayoutNested {
-		return nil, ErrCmdNotNested
+		return refuse(ErrCmdNotNested)
 	}
 	wctx, cancel := context.WithTimeout(ctx, cmdWakeBound)
 	defer cancel()
@@ -477,11 +749,16 @@ func (a *Service) RunCmd(ctx context.Context, rt registry.Route, spec CmdSpec) (
 		if wctx.Err() != nil && ctx.Err() == nil {
 			err = errWakeTimeout
 		}
-		return nil, &CmdWakeError{Reason: memberSafeWakeReason(err), Err: err}
+		return refuse(&CmdWakeError{Reason: memberSafeWakeReason(err), Err: err})
+	}
+	role, busyErr := instancectl.RoleCmd, ErrCmdBusy
+	if spec.TTY != nil {
+		role, busyErr = instancectl.RoleTTY, ErrTTYBusy
 	}
 	pctx, pcancel := context.WithCancel(ctx)
 	defer pcancel()
-	h := newCmdHold(spec.RunID, pcancel, a.now)
+	h := newCmdHold(spec.RunID, role, pcancel, a.now)
+	h.afterSettled = spec.AfterSettled
 	a.mu.Lock()
 	e := a.entries[rt.Host]
 	switch {
@@ -492,26 +769,33 @@ func (a *Service) RunCmd(ctx context.Context, rt registry.Route, spec CmdSpec) (
 		}
 		a.mu.Unlock()
 		release()
-		return nil, &CmdStoppedError{Reason: why}
+		return refuse(&CmdStoppedError{Reason: why})
 	case e.worker:
 		a.mu.Unlock()
 		release()
-		return nil, ErrCmdNotInstance
-	case cmdBusyLocked(e), a.releaseOps[rt.Host] != nil:
-		// A release command of the host, running or not proven stopped,
-		// holds its cmd unit as a run does (Group R, INV-R1): the record is
-		// asked, never an entry field.
+		return refuse(ErrCmdNotInstance)
+	case sessionIncarnationLocked(e, spec):
+		// The awake entry is another lifetime of the host than the one the
+		// session was authorized for (Task 12 fix round 1, P1).
 		a.mu.Unlock()
 		release()
-		return nil, ErrCmdBusy
+		return refuse(ErrCmdIncarnation)
+	case holdBusyLocked(e, role), role == instancectl.RoleCmd && a.releaseOps[rt.Host] != nil:
+		// A release command of the host, running or not proven stopped,
+		// holds its cmd unit as a run does (Group R, INV-R1): the record is
+		// asked, never an entry field. A session's tty unit is its own.
+		a.mu.Unlock()
+		release()
+		return refuse(busyErr)
 	}
-	e.cmd = h
+	*holdSlot(e, role) = h
 	a.mu.Unlock()
 	release() // the hold, not the in-flight count, keeps the idle timer off now
 	run := &cmdRun{a: a, e: e, h: h}
 	abandon := func(err error) (CmdHandle, error) {
 		close(h.started)
 		run.Release()
+		h.settled() // no unit started
 		return nil, err
 	}
 	var prepErr error
@@ -546,6 +830,12 @@ func (a *Service) RunCmd(ctx context.Context, rt registry.Route, spec CmdSpec) (
 		if why := cmdOwnershipLocked(a, e); why != "" {
 			a.mu.Unlock()
 			return abandon(&CmdStoppedError{Reason: why})
+		}
+		// The entry's row may have moved meanwhile: a session still names
+		// its lifetime, or starts nothing.
+		if sessionIncarnationLocked(e, spec) {
+			a.mu.Unlock()
+			return abandon(ErrCmdIncarnation)
 		}
 		// An overlap successor is on its way: the current generation may
 		// retire before the unit is even up, so nothing starts against it.
@@ -650,12 +940,28 @@ func (a *Service) RunCmd(ctx context.Context, rt registry.Route, spec CmdSpec) (
 		// Not reached while the starting hold keeps swaps out; a
 		// generation that changed anyway is never started against.
 		refused = errSwapBusy
+	case e.route.Rootfs() && !residentWatchedLocked(e):
+		// A rootfs command starts only where a lease path reaches it (the
+		// worker rule, installRootfsWorkerLocked): the lease watch, or the
+		// tick's rep.Err check for a replica with no lease signal (rootfs
+		// apps Plan 6 Task 7a, C7).
+		refused = &CmdStoppedError{Reason: StopLeaseLost}
 	default:
 		if why := cmdOwnershipLocked(a, e); why != "" {
 			refused = &CmdStoppedError{Reason: why}
 		}
 	}
+	rootfs, rep := e.route.Rootfs(), e.rep
 	a.mu.Unlock()
+	if refused == nil && rootfs {
+		// A rootfs command is killed at the lease's loss (Call A1), so it
+		// starts only with time left for its start, kill and proof before
+		// the safety deadline (C7, the worker rule). Off a.mu.
+		if err := a.oneShotHeadroom(rep); err != nil {
+			log.Printf("activator: %s: run %s not started: %v", rt.Host, spec.RunID, err)
+			refused = &CmdStoppedError{Reason: StopLeaseLost}
+		}
+	}
 	if refused != nil {
 		return abandon(refused)
 	}
@@ -666,12 +972,16 @@ func (a *Service) RunCmd(ctx context.Context, rt registry.Route, spec CmdSpec) (
 		if u != nil {
 			// The start reached the control service, so the unit may be
 			// running: settle it now. Release keeps it for the next stop
-			// if it does not settle.
+			// if it does not settle, and the settle that proves it gone
+			// calls AfterSettled.
 			sctx, scancel := context.WithTimeout(context.WithoutCancel(ctx), cmdStopBound)
 			_ = h.stop(sctx, "")
 			scancel()
 		}
 		run.Release()
+		if u == nil {
+			h.settled() // nothing of the start can be running
+		}
 		return nil, err
 	}
 	a.mu.Lock()

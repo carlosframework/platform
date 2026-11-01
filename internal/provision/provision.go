@@ -95,6 +95,13 @@ type Record struct {
 	// (run.go) write it. Additive and omitempty.
 	ActiveRun *RunState `json:"run,omitempty"`
 
+	// Interactive is the instance's open interactive session, if any
+	// (rootfs apps spec §5.10): written only by the Interactive*
+	// transitions (interactive.go) through SetRecordInteractive; ordinary
+	// writers carry it through unchanged. A session refuses neither a run
+	// nor a move. Additive and omitempty.
+	Interactive *InteractiveState `json:"interactive,omitempty"`
+
 	// RunKeys is the instance's recent keyed run admissions (service runs
 	// spec § 3): each Idempotency-Key, scoped to its caller and hashed,
 	// with the run it admitted. RunAdmit writes it in the same

@@ -32,33 +32,46 @@ func (s *Server) cmdStartWait() time.Duration {
 	return 10 * time.Second
 }
 
-// handleCmd starts host's cmd unit and answers at once with the new
-// invocation (run spec §5.4); /seed blocks, this never does. The agent
-// stops a cmd unit after every run, so a unit still loaded (active,
-// activating, deactivating) belongs to a run this request must not end: it
-// is refused, never restarted. A failed one is reset first, or start would
-// keep its old result.
-func (s *Server) handleCmd(w http.ResponseWriter, r *http.Request) {
+// handleOneShot is POST /cmd and POST /tty: it starts host's unit of the
+// one-shot role (cmd, or tty for an interactive session) and answers at
+// once with the new invocation (run spec §5.4); /seed blocks, this never
+// does. The agent stops a one-shot unit after every run, so a unit still
+// loaded (active, activating, deactivating) belongs to a run this request
+// must not end: it is refused, never restarted. A failed one is reset
+// first, or start would keep its old result. Each role has its own unit,
+// exe sources and lock, so a session and a command run side by side.
+func (s *Server) handleOneShot(role Role) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		s.startOneShot(w, r, role)
+	}
+}
+
+func (s *Server) startOneShot(w http.ResponseWriter, r *http.Request, role Role) {
+	if !OneShot(role) {
+		http.Error(w, "role "+string(role)+" is not a one-shot role", http.StatusInternalServerError)
+		return
+	}
 	req, err := parseRequest(r, verbShape{tier: true, exe: true, cmd: true, rootfs: true})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	if req.rootfs() {
-		s.startRootfsCmd(w, r, req)
+		s.startRootfsCmd(w, r, req, role)
 		return
 	}
-	// One start per host at a time: a second request waits here, then reads
-	// the unit loaded and is refused, instead of racing the first one's
-	// invocation check and stopping its command.
-	lock, _ := s.cmdLocks.LoadOrStore(req.host, new(sync.Mutex))
-	lock.(*sync.Mutex).Lock()
-	defer lock.(*sync.Mutex).Unlock()
+	// One start per role and host at a time: a second request waits here,
+	// then reads the unit loaded and is refused, instead of racing the
+	// first one's invocation check and stopping its command. Another role's
+	// start on the same host never waits on it (PF-7).
+	lock := s.oneShotLock(role, req.host)
+	lock.Lock()
+	defer lock.Unlock()
 	ctx := r.Context()
-	unit := UnitName(RoleCmd, req.host)
+	unit := UnitName(role, req.host)
 	switch state := s.showValue(ctx, "ActiveState", unit); state {
 	case "active", "activating", "deactivating", "reloading", "refreshing":
-		http.Error(w, "cmd: "+unit+" is "+state, http.StatusConflict)
+		http.Error(w, string(role)+": "+unit+" is "+state, http.StatusConflict)
 		return
 	case "failed":
 		if out, err := s.Systemctl(ctx, "reset-failed", unit); err != nil {
@@ -73,10 +86,11 @@ func (s *Server) handleCmd(w http.ResponseWriter, r *http.Request) {
 	if s.refuseStagedExe(w, req, unit) {
 		return
 	}
-	// The command's executable is laid out at its own source (merge ruling
-	// M4), never at the host's app, which an instance or sidecar start may
-	// be rewriting for a different build at this moment.
-	if s.refuseStart(w, req.host, unit, func() error { return s.ensureCmdExeAt(req.host, req.exe) }) {
+	// The command's executable is laid out at its role's own source (merge
+	// ruling M4), never at the host's app, which an instance or sidecar
+	// start may be rewriting for a different build at this moment, nor at
+	// the other one-shot role's.
+	if s.refuseStart(w, req.host, unit, func() error { return s.ensureCmdExeAt(role, req.host, req.exe) }) {
 		return
 	}
 	// A command runs beside an awake instance, whose own start set the
@@ -114,16 +128,39 @@ func (s *Server) handleCmd(w http.ResponseWriter, r *http.Request) {
 			dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 			s.stopUnit(dctx, unit)
 			cancel()
-			http.Error(w, "cmd: "+unit+" showed no new invocation", http.StatusBadGateway)
+			http.Error(w, string(role)+": "+unit+" showed no new invocation", http.StatusBadGateway)
 			return
 		}
 		time.Sleep(s.cmdPoll())
 	}
 }
 
-// handleCmdStatus is the bounded long-poll: it answers as soon as the named
-// invocation is done or gone, and running at the bound.
-func (s *Server) handleCmdStatus(w http.ResponseWriter, r *http.Request) {
+// oneShotKey keys the one-shot start locks: a role and a host (PF-7).
+type oneShotKey struct {
+	role Role
+	host string
+}
+
+// oneShotLock is the lock of role's starts and cleanups on host.
+func (s *Server) oneShotLock(role Role, host string) *sync.Mutex {
+	lock, _ := s.cmdLocks.LoadOrStore(oneShotKey{role, host}, new(sync.Mutex))
+	return lock.(*sync.Mutex)
+}
+
+// handleOneShotStatus is GET /cmd/{host} and GET /tty/{host}, the bounded
+// long-poll of the role's unit: it answers as soon as the named invocation
+// is done or gone, and running at the bound.
+func (s *Server) handleOneShotStatus(role Role) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		s.oneShotStatus(w, r, role)
+	}
+}
+
+func (s *Server) oneShotStatus(w http.ResponseWriter, r *http.Request, role Role) {
+	if !OneShot(role) {
+		http.Error(w, "role "+string(role)+" is not a one-shot role", http.StatusInternalServerError)
+		return
+	}
 	host := r.PathValue("host")
 	if !provision.ValidHostShape(host) {
 		http.Error(w, fmt.Sprintf("host %q is not a host", host), http.StatusBadRequest)
@@ -135,24 +172,24 @@ func (s *Server) handleCmdStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The poll follows the termination verbs' rule (Astra R1 finding 6):
-	// runtime=rootfs alone picks the rootfs cmd unit, an image field is a
-	// 400, and role=worker or worker= without it is refused as everywhere.
+	// runtime=rootfs alone picks the role's rootfs unit, an image field is
+	// a 400, and role=worker or worker= without it is refused as everywhere.
 	req, err := parseQuery(host, r.URL.Query(), verbShape{rootfsStop: true})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	// The poll is the cmd role's alone (task 11 fix F2): a role field naming
-	// any other role is a 400 on either runtime, so no request is read as a
-	// poll of a unit it does not name.
-	if q := r.URL.Query(); q.Has("role") && q.Get("role") != string(RoleCmd) {
-		http.Error(w, fmt.Sprintf("role %q is not cmd: the cmd poll is the cmd role's", q.Get("role")), http.StatusBadRequest)
+	// Each poll is its route's role's alone (task 11 fix F2, PF-7): a role
+	// field naming any other role is a 400 on either runtime, so no request
+	// is read as a poll of a unit it does not name.
+	if q := r.URL.Query(); q.Has("role") && q.Get("role") != string(role) {
+		http.Error(w, fmt.Sprintf("role %q is not %s: the %s poll is the %s role's", q.Get("role"), role, role, role), http.StatusBadRequest)
 		return
 	}
 	ctx := r.Context()
-	unit := UnitName(RoleCmd, host)
+	unit := UnitName(role, host)
 	if req.rootfs() {
-		unit = RootfsUnitName(RoleCmd, host)
+		unit = RootfsUnitName(role, host)
 	}
 	deadline := time.Now().Add(s.cmdWait())
 	for {
@@ -189,30 +226,34 @@ func cmdStatusOf(m map[string]string, want string) CmdStatus {
 	return st
 }
 
-// cleanCmdExe removes host's cmd executable sources after its cmd unit has
-// stopped: the binary cmd unit's two links, or with rootfs the rootfs cmd
-// unit's layout (<iid>/rootfs/cmd) and its jit drop-in. It holds the host's
-// cmd lock, so a start cannot be laying them out meanwhile. The binary
-// links stay for a unit that is not inactive or failed (a start that has
-// since begun). The rootfs layout goes only through removeRootfsUnitFiles's
-// proof (task 11 fixes E2 and E2c), whose refusal, a failed state query
-// included, is returned.
-func (s *Server) cleanCmdExe(ctx context.Context, host string, rootfs bool) error {
-	lock, _ := s.cmdLocks.LoadOrStore(host, new(sync.Mutex))
-	lock.(*sync.Mutex).Lock()
-	defer lock.(*sync.Mutex).Unlock()
-	unit := UnitName(RoleCmd, host)
+// cleanCmdExe removes host's executable sources of one one-shot role (cmd
+// or tty) after that role's unit has stopped: the binary unit's two links
+// (removeCmdExe), or with rootfs the role's rootfs unit's layout
+// (<iid>/rootfs/<role>) and its jit drop-in. It holds the role's lock on
+// the host, so a start of that role cannot be laying them out meanwhile.
+// The binary links stay for a unit that is not inactive or failed (a start
+// that has since begun). The rootfs layout goes only through
+// removeRootfsUnitFiles's proof (task 11 fixes E2 and E2c), whose refusal,
+// a failed state query included, is returned.
+func (s *Server) cleanCmdExe(ctx context.Context, role Role, host string, rootfs bool) error {
+	if !OneShot(role) {
+		return fmt.Errorf("role %s is not a one-shot role", role)
+	}
+	lock := s.oneShotLock(role, host)
+	lock.Lock()
+	defer lock.Unlock()
+	unit := UnitName(role, host)
 	if rootfs {
-		unit = RootfsUnitName(RoleCmd, host)
+		unit = RootfsUnitName(role, host)
 	}
 	if rootfs {
 		// The rootfs layout goes only through the proof, which keeps a
 		// failed state query or a state other than inactive or failed as
 		// an error (task 11 fix E2c), and only under the unit's lock (fix
-		// E6). A cmd start takes that lock after its preflight and holds
-		// it through its layout, systemctl start and its own cleanup, all
-		// under this same cmd lock, so here the unit's lock is free unless
-		// a sweep has it: stopRootfs answers 502, files kept.
+		// E6). A one-shot start takes that lock after its preflight and
+		// holds it through its layout, systemctl start and its own cleanup,
+		// all under this same role lock, so here the unit's lock is free
+		// unless a sweep has it: stopRootfs answers 502, files kept.
 		hold, ok := s.tryHoldRootfsUnit(unit)
 		if !ok {
 			return errRootfsUnitInFlight(unit)
@@ -222,7 +263,7 @@ func (s *Server) cleanCmdExe(ctx context.Context, host string, rootfs bool) erro
 	}
 	switch s.showValue(ctx, "ActiveState", unit) {
 	case "inactive", "failed":
-		s.removeCmdExe(provision.InstanceID(host))
+		s.removeCmdExe(role, provision.InstanceID(host))
 	}
 	return nil
 }

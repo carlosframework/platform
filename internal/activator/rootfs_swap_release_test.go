@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -645,7 +646,7 @@ func TestOverlapAbandonsWhileARunIsOpen(t *testing.T) {
 	incumbent := f.b.lastProc()
 	f.a.mu.Lock()
 	e := f.a.entries[f.host]
-	e.cmd = newCmdHold("run_a", func() {}, f.a.now)
+	e.cmd = newCmdHold("run_a", instancectl.RoleCmd, func() {}, f.a.now)
 	f.a.mu.Unlock()
 	t.Cleanup(func() {
 		f.a.mu.Lock()

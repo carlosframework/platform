@@ -165,7 +165,7 @@ func TestNestedPlatformNamesAreThePlansRawNames(t *testing.T) {
 		".activator-" + h + ".db-litestream": true, ".files-gen": true,
 		h + ".db.gen": true, h + ".db-litestream": true, h + ".instance-key-adoption.json": true,
 		h + ".db.seed":    true,
-		"launch.run.json": true, "launch.seed.json": true, "launch.sidecar.json": true, "launch.cmd.json": true,
+		"launch.run.json": true, "launch.seed.json": true, "launch.sidecar.json": true, "launch.cmd.json": true, "launch.tty.json": true,
 	}
 	if len(got) != len(want) {
 		t.Fatalf("NestedPlatformNames = %v, want %v", got, want)

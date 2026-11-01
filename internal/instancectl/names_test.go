@@ -260,3 +260,74 @@ func TestWorkerUnitNameEscapesHyphensAndRefusesOtherSpellings(t *testing.T) {
 		}
 	}
 }
+
+// The tty role (rootfs Plan 6, Task 5): one interactive session's unit,
+// binary and rootfs, named like the cmd role's and parsed back to RoleTTY.
+func TestRoleTTYNames(t *testing.T) {
+	const host = "bill-2.example.com"
+	esc := `bill\x2d2.example.com`
+	if r, ok := ParseRole("tty"); !ok || r != RoleTTY {
+		t.Fatalf("ParseRole(tty) = %q %v", r, ok)
+	}
+	for _, s := range []string{"TTY", "tty ", "pty", "tty-app"} {
+		if _, ok := ParseRole(s); ok {
+			t.Errorf("ParseRole(%q) accepted", s)
+		}
+	}
+	// The five earlier literals still parse.
+	for _, r := range []Role{RoleRun, RoleSeed, RoleSidecar, RoleCmd, RoleWorker} {
+		if got, ok := ParseRole(string(r)); !ok || got != r {
+			t.Errorf("ParseRole(%q) = %q %v", r, got, ok)
+		}
+	}
+	if UnitPrefixTTY != "carlos-instance-tty@" || UnitPrefixRootfsTTY != "carlos-instance-rootfs-tty@" {
+		t.Errorf("prefixes = %q %q", UnitPrefixTTY, UnitPrefixRootfsTTY)
+	}
+	if TTYExeApp != "tty-app" || TTYExeLive != "tty-live" || TTYHello != "carlos-tty/1" {
+		t.Errorf("tty constants = %q %q %q", TTYExeApp, TTYExeLive, TTYHello)
+	}
+	unit := UnitName(RoleTTY, host)
+	if unit != `carlos-instance-tty@bill\x2d2.example.com.service` {
+		t.Errorf("UnitName(RoleTTY) = %q", unit)
+	}
+	if r, e, ok := ParseUnitName(unit); !ok || r != RoleTTY || e != esc {
+		t.Errorf("ParseUnitName(%q) = %q %q %v", unit, r, e, ok)
+	}
+	if IsRootfsUnit(unit) {
+		t.Errorf("IsRootfsUnit(%q) = true for the binary tty unit", unit)
+	}
+	rootfs := RootfsUnitName(RoleTTY, host)
+	if rootfs != `carlos-instance-rootfs-tty@bill\x2d2.example.com.service` {
+		t.Errorf("RootfsUnitName(RoleTTY) = %q", rootfs)
+	}
+	if r, e, ok := ParseUnitName(rootfs); !ok || r != RoleTTY || e != esc {
+		t.Errorf("ParseUnitName(%q) = %q %q %v", rootfs, r, e, ok)
+	}
+	if !IsRootfsUnit(rootfs) {
+		t.Errorf("IsRootfsUnit(%q) = false", rootfs)
+	}
+	// The templates themselves are not instances.
+	for _, bad := range []string{"carlos-instance-tty@.service", "carlos-instance-rootfs-tty@.service"} {
+		if _, _, ok := ParseUnitName(bad); ok {
+			t.Errorf("ParseUnitName(%q) accepted a template", bad)
+		}
+		if IsRootfsUnit(bad) {
+			t.Errorf("IsRootfsUnit(%q) = true for a template", bad)
+		}
+	}
+	// The tty units are never the cmd role's, either way round.
+	if r, _, _ := ParseUnitName(UnitName(RoleCmd, host)); r != RoleCmd {
+		t.Errorf("the cmd unit parses as %q", r)
+	}
+	if r, _, _ := ParseUnitName(RootfsUnitName(RoleCmd, host)); r != RoleCmd {
+		t.Errorf("the rootfs cmd unit parses as %q", r)
+	}
+	if got := RootfsExeDir("/run/carlos-control/exe", "shop.example.com", RoleTTY); got != "/run/carlos-control/exe/shop.example.com/rootfs/tty" {
+		t.Errorf("RootfsExeDir(RoleTTY) = %q", got)
+	}
+	for r, want := range map[Role]bool{RoleCmd: true, RoleTTY: true, RoleRun: false, RoleSeed: false, RoleSidecar: false, RoleWorker: false} {
+		if OneShot(r) != want {
+			t.Errorf("OneShot(%q) = %v, want %v", r, !want, want)
+		}
+	}
+}

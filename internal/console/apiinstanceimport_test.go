@@ -1644,6 +1644,36 @@ func TestImportCommitAbortRace(t *testing.T) {
 	}
 }
 
+// Abort is refused while an interactive session is open, as while a run is
+// (rootfs apps Plan 6, RFS-6-C68): 409, the record untouched, nothing
+// audited or bumped. Session admission refuses an uncommitted import, so
+// the marker is written directly, as setRun writes a run.
+func TestImportAbortRefusedWhileASessionIsOpen(t *testing.T) {
+	f := newImportFixture(t)
+	body, sha := sqliteBytes(t)
+	code, out := beginImport(t, f, importHost, sha, int64(len(body)))
+	begun, _ := f.requireBegun(t, code, out, importHost)
+
+	rec, etag, err := provision.GetRecordETag(context.Background(), f.fx.rel, "bab", fromApp, importHost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Interactive = &provision.InteractiveState{ID: "tty_a", By: "alice@example.com", Console: "boot_1", PickupBy: time.Now().Add(time.Minute)}
+	if err := provision.UpdateRecord(context.Background(), f.fx.rel, *rec, etag); err != nil {
+		t.Fatal(err)
+	}
+	before := serial(t, f.fx)
+	want := "An interactive session is open on " + importHost + ". Wait for it to end, then abort."
+	if code, out := postImport(t, f, importHost, "abort"); code != http.StatusConflict || str(t, out, "error") != want {
+		t.Fatalf("abort with a session open = %d %v, want 409 %q", code, out, want)
+	}
+	rec, _ = f.record(t, importHost)
+	requireImportState(t, rec, begun.Seed.ID, seeds.StateAwaitingUpload, "")
+	if serial(t, f.fx) != before || len(importAudit(t, f, "import-aborted")) != 0 {
+		t.Fatal("a refused abort bumped the serial or wrote an audit row")
+	}
+}
+
 // Abort is refused while a run is open and after commit, lands from every
 // state before commit, and is safe to repeat.
 func TestImportAbortRefusals(t *testing.T) {

@@ -235,3 +235,54 @@ func TestCmdStreamDrainOfAnUnconnectedStreamEndsAfterTheGrace(t *testing.T) {
 		t.Errorf("took %s", d)
 	}
 }
+
+// ttySpecIn is a session's spec on b's row: an argv, a terminal, the file
+// environment its generation launched with.
+func ttySpecIn(id string, args ...string) CmdSpec {
+	return CmdSpec{RunID: id, Args: args, TTY: &TTYSpec{Term: "xterm-256color", Cols: 100, Rows: 30},
+		genEnv: map[string]string{"CARLOS_ADMIN_TOKEN": "tok", "CARLOS_CONTROL_SOCKET": "/x", "CARLOS_RUN_DIR": "/planted", "SHOP_MODE": "live"}}
+}
+
+// nothingStarted fails t if a refused session reached root, listened, or
+// wrote its launch file.
+func nothingStarted(t *testing.T, b *ExecBackend, rt registry.Route, ctl *fakeControl) {
+	t.Helper()
+	noCallStarts(t, ctl, "tty", "cmd")
+	if _, err := os.Lstat(b.logSocketNamed(rt.Host, TTYSocketName)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a refused session listened (%v)", err)
+	}
+	if _, err := os.Stat(filepath.Join(provision.InstanceDir(b.DataDir, rt.Host), instancectl.LaunchFileName(instancectl.RoleTTY))); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a refused session wrote its launch file (%v)", err)
+	}
+}
+
+// TestStartCmdTTYWithoutTTYControlIsErrNoTTY (PF-6): a control channel
+// without the session verbs refuses a session on either kind of row before
+// anything is listened on, written or started.
+func TestStartCmdTTYWithoutTTYControlIsErrNoTTY(t *testing.T) {
+	ctl := &fakeControl{ttyInv: "inv-t", cmdInv: "inv-c"}
+	b, rt := nestedBackend(t, ctl, &fakeUnit{})
+	b.layoutFn = func(registry.Route) (Layout, string) { return LayoutNested, "" }
+	b.Control = plainControl(ctl)
+	if _, err := b.StartCmd(context.Background(), rt, ttySpecIn("sess_a", "console")); !errors.Is(err, ErrNoTTY) {
+		t.Errorf("binary: %v, want ErrNoTTY", err)
+	}
+	nothingStarted(t, b, rt, ctl)
+
+	rb, rctl := newRootfsBackend(t)
+	rrt := rootfsRoute(rb)
+	rb.Control = rootfsOnlyControl{Control: rctl, RootfsControl: rctl}
+	spec := CmdSpec{RunID: "sess_a", Process: "console", TTY: &TTYSpec{Term: "xterm"},
+		serving: &instancectl.StagedExe{Path: "/x", Version: "v1", Digest: "d"}, genEnv: map[string]string{}}
+	if _, err := rb.StartCmd(context.Background(), rrt, spec); !errors.Is(err, ErrNoTTY) {
+		t.Errorf("rootfs: %v, want ErrNoTTY", err)
+	}
+	nothingStarted(t, rb, rrt, rctl)
+}
+
+// rootfsOnlyControl is a control channel with its rootfs half and no
+// session verbs.
+type rootfsOnlyControl struct {
+	Control
+	RootfsControl
+}

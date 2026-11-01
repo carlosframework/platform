@@ -61,6 +61,9 @@ var rootfsBinaryVerbs = map[string][]string{
 	"Control":       {"Start", "Seed", "Cmd", "CmdStatus", "Stop", "Reset"},
 	"GenControl":    {"StartGen", "StartGenExe", "StartSidecarExe", "StopGen"},
 	"cmdExeStarter": {"CmdExe"},
+	// Plan 6 Task 8 (rev 2): the binary tty unit's verbs. A rootfs session
+	// starts and polls through TTYRootfs and TTYStatusRootfs alone.
+	"TTYControl": {"TTY", "TTYExe", "TTYStatus"},
 }
 
 // The names rootfs code never refers to, as a call, a value or a type.
@@ -95,7 +98,10 @@ var (
 // the seam exists, whatever the forwarder is called.
 var (
 	rootfsNamePattern    = regexp.MustCompile(`(?i)rootfs`)
-	rootfsSeamInterfaces = []string{"RootfsControl", "rootfsStartable", "rootfsDBPlacer", "ProcessReader", "ReleaseBackend", "RootfsWorkerBackend", "rootfsFirstBootMarker"}
+	rootfsSeamInterfaces = []string{"RootfsControl", "rootfsStartable", "rootfsDBPlacer", "ProcessReader", "ReleaseBackend", "RootfsWorkerBackend", "rootfsFirstBootMarker",
+		// Plan 6 Task 7a: the lease's one-shot kill, so SplitBackend's
+		// KillOneShot is read too.
+		"oneShotKiller"}
 )
 
 // isRootfsFile is the files the structural guard reads whole.
@@ -556,7 +562,9 @@ func (r *rootfsProofRig) setPopulated(t *testing.T, unit string, populated bool)
 // noBinaryVerb fails t if any call so far went to a binary unit's verb.
 func (r *rootfsProofRig) noBinaryVerb(t *testing.T) {
 	t.Helper()
-	noCallStarts(t, r.ctl, "start "+r.rt.Host, "stop "+r.rt.Host, "stopgen", "startgen", "cmd "+r.rt.Host, "cmdstatus "+r.rt.Host)
+	noCallStarts(t, r.ctl, "start "+r.rt.Host, "stop "+r.rt.Host, "stopgen", "startgen", "cmd "+r.rt.Host, "cmdstatus "+r.rt.Host,
+		// Plan 6 Task 8: the binary tty unit's verbs.
+		"tty "+r.rt.Host, "tty-exe "+r.rt.Host, "ttystatus "+r.rt.Host)
 }
 
 // rootfsProofHandles: one row per rootfs handle, each asserting its stop,
@@ -647,7 +655,7 @@ var rootfsProofHandles = map[string]func(t *testing.T, r *rootfsProofRig){
 		t.Cleanup(func() { roleEmptyBound = old })
 		r.ctl.cmdStatusRootfs = instancectl.CmdStatus{InvocationID: "inv-r", State: instancectl.CmdRunning}
 		r.ctl.cmdStatus = instancectl.CmdStatus{InvocationID: "inv-r", State: instancectl.CmdGone} // the binary unit's answer
-		u := &cmdUnit{b: r.b, rt: r.rt, inv: "inv-r", out: emptyCmdStream(t), errs: emptyCmdStream(t)}
+		u := &cmdUnit{b: r.b, rt: r.rt, role: instancectl.RoleCmd, inv: "inv-r", io: oneShotIO{out: emptyCmdStream(t), errs: emptyCmdStream(t)}}
 		st, err := u.Poll(context.Background())
 		if err != nil || st.State != instancectl.CmdRunning {
 			t.Fatalf("Poll = %+v, %v; want running, from the rootfs cmd unit", st, err)
@@ -760,6 +768,129 @@ var rootfsProofHandles = map[string]func(t *testing.T, r *rootfsProofRig){
 		}
 		r.noBinaryVerb(t)
 	},
+	// Plan 6 Task 7a: a rootfs run's unit (StartCmd), and the lease's kill
+	// of it (KillOneShot).
+	"rootfs run cmdUnit (StartCmd)": rootfsRunProofRow,
+	// Plan 6 Task 8: a rootfs session's unit (StartCmd with a terminal),
+	// and the lease's kill of it.
+	"rootfs session cmdUnit (StartCmd)": rootfsSessionProofRow,
+}
+
+// rootfsSessionProofRow is INV-1's session row (Plan 6 Task 8, PF-7): the
+// unit a rootfs session's StartCmd hands back, through the production
+// composition, is started, polled, stopped and proven as the rootfs tty
+// unit, with no binary unit present and never the cmd unit; its master
+// stays open until that proof; and the lease's kill of it names the tty
+// unit and stays unproven while its group is populated.
+func rootfsSessionProofRow(t *testing.T, r *rootfsProofRig) {
+	old := roleEmptyBound
+	roleEmptyBound = 100 * time.Millisecond
+	t.Cleanup(func() { roleEmptyBound = old })
+	unit := instancectl.RootfsUnitName(instancectl.RoleTTY, r.rt.Host)
+	r.mu.Lock()
+	r.unit[unit] = [2]string{"active", "inv-t"}
+	r.mu.Unlock()
+	r.setPopulated(t, unit, true)
+	r.ctl.ttyInv = "inv-t"
+	r.ctl.ttyStatusRootfs = instancectl.CmdStatus{InvocationID: "inv-t", State: instancectl.CmdRunning}
+	r.ctl.ttyStatus = instancectl.CmdStatus{InvocationID: "inv-t", State: instancectl.CmdGone}       // the binary unit's answer
+	r.ctl.cmdStatusRootfs = instancectl.CmdStatus{InvocationID: "inv-t", State: instancectl.CmdGone} // the cmd unit's answer
+	id := stagedRootfsIdentity(t, r.b, "v2")
+	spec := CmdSpec{RunID: "sess_a", Process: release.ProcessConsole, TTY: &TTYSpec{Term: "xterm", Cols: 80, Rows: 24},
+		serving: stagedExeOf(id), genEnv: map[string]string{}}
+	pb := productionBackend(t, r.b)
+	u, err := pb.StartCmd(context.Background(), r.rt, spec)
+	if err != nil {
+		t.Fatalf("StartCmd: %v", err)
+	}
+	r.ctl.mustHaveCallPrefix(t, "tty-rootfs "+r.rt.Host+" ")
+	if img := r.ctl.lastRootfsImage(); img.Process != release.ProcessConsole || img.Argv != nil || img.Path != id.StagedPath {
+		t.Fatalf("the session named image %+v, want the serving image with process console", img)
+	}
+	st, err := u.Poll(context.Background())
+	if err != nil || st.State != instancectl.CmdRunning {
+		t.Fatalf("Poll = %+v, %v; want running, from the rootfs tty unit", st, err)
+	}
+	r.ctl.mustHaveCallPrefix(t, "ttystatus-rootfs "+r.rt.Host+" inv-t")
+	if err := u.StopAndSettle(context.Background()); err == nil {
+		t.Fatalf("StopAndSettle proved the tty unit gone while %s's group is populated", unit)
+	}
+	r.ctl.mustHaveCallPrefix(t, "stop-rootfs "+r.rt.Host+" role=tty gen=0")
+	if _, err := u.Terminal().Write([]byte("x")); err != nil {
+		t.Fatalf("the master was closed before the proof: %v", err)
+	}
+	if err := pb.KillOneShot(context.Background(), r.rt, instancectl.RoleTTY); err == nil {
+		t.Fatalf("KillOneShot proved the tty unit gone while %s's group is populated", unit)
+	}
+	r.ctl.mustHaveCallPrefix(t, "stop-rootfs "+r.rt.Host+" role=tty gen=0 worker= kill=true")
+	r.noBinaryVerb(t)
+	for _, c := range r.ctl.callList() {
+		if strings.Contains(c, "role=cmd") || strings.HasPrefix(c, "cmd") {
+			t.Errorf("a session named the cmd unit: %q", c)
+		}
+	}
+	r.setPopulated(t, unit, false)
+	if err := u.StopAndSettle(context.Background()); err != nil {
+		t.Fatalf("StopAndSettle once %s's group is empty: %v", unit, err)
+	}
+	if _, err := u.Terminal().Write([]byte("x")); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("the master after the proof: %v, want it closed", err)
+	}
+	if err := pb.KillOneShot(context.Background(), r.rt, instancectl.RoleTTY); err != nil {
+		t.Fatalf("KillOneShot once %s's group is empty: %v", unit, err)
+	}
+	r.noBinaryVerb(t)
+}
+
+// rootfsRunProofRow is INV-1's run row (Plan 6 Task 7a): the unit a
+// rootfs run's StartCmd hands back, through the production composition
+// (SplitBackend to StartCmd's rootfs arm), is started, polled, stopped and
+// proven as the rootfs cmd unit, with no binary unit present; and the
+// lease's kill of it (KillOneShot through SplitBackend) names it too and
+// stays unproven while its group is populated.
+func rootfsRunProofRow(t *testing.T, r *rootfsProofRig) {
+	old := roleEmptyBound
+	roleEmptyBound = 100 * time.Millisecond
+	t.Cleanup(func() { roleEmptyBound = old })
+	r.ctl.cmdInv = "inv-r"
+	r.ctl.cmdStatusRootfs = instancectl.CmdStatus{InvocationID: "inv-r", State: instancectl.CmdRunning}
+	r.ctl.cmdStatus = instancectl.CmdStatus{InvocationID: "inv-r", State: instancectl.CmdGone} // the binary unit's answer
+	id := stagedRootfsIdentity(t, r.b, "v2")
+	dir := filepath.Join(r.b.pathsFor(r.rt).dataDir, CmdRunDirName, "run_a")
+	spec := CmdSpec{RunID: "run_a", RunDir: dir, Args: []string{"true"}, Stdout: &syncBuffer{}, Stderr: &syncBuffer{},
+		serving: stagedExeOf(id), genEnv: map[string]string{}}
+	pb := productionBackend(t, r.b)
+	u, err := pb.StartCmd(context.Background(), r.rt, spec)
+	if err != nil {
+		t.Fatalf("StartCmd: %v", err)
+	}
+	r.ctl.mustHaveCallPrefix(t, "cmd-rootfs "+r.rt.Host+" ")
+	if img := r.ctl.lastRootfsImage(); img.Process != "" || len(img.Argv) != 1 || img.Argv[0] != "true" || img.Path != id.StagedPath {
+		t.Fatalf("the run named image %+v, want the serving image with the run's argv", img)
+	}
+	st, err := u.Poll(context.Background())
+	if err != nil || st.State != instancectl.CmdRunning {
+		t.Fatalf("Poll = %+v, %v; want running, from the rootfs cmd unit", st, err)
+	}
+	r.ctl.mustHaveCallPrefix(t, "cmdstatus-rootfs "+r.rt.Host+" inv-r")
+	unit := instancectl.RootfsUnitName(instancectl.RoleCmd, r.rt.Host)
+	if err := u.StopAndSettle(context.Background()); err == nil {
+		t.Fatalf("StopAndSettle proved the cmd unit gone while %s's group is populated", unit)
+	}
+	r.ctl.mustHaveCallPrefix(t, "stop-rootfs "+r.rt.Host+" role=cmd gen=0")
+	if err := pb.KillOneShot(context.Background(), r.rt, instancectl.RoleCmd); err == nil {
+		t.Fatalf("KillOneShot proved the cmd unit gone while %s's group is populated", unit)
+	}
+	r.ctl.mustHaveCallPrefix(t, "stop-rootfs "+r.rt.Host+" role=cmd gen=0 worker= kill=true")
+	r.noBinaryVerb(t)
+	r.setPopulated(t, unit, false)
+	if err := u.StopAndSettle(context.Background()); err != nil {
+		t.Fatalf("StopAndSettle once %s's group is empty: %v", unit, err)
+	}
+	if err := pb.KillOneShot(context.Background(), r.rt, instancectl.RoleCmd); err != nil {
+		t.Fatalf("KillOneShot once %s's group is empty: %v", unit, err)
+	}
+	r.noBinaryVerb(t)
 }
 
 // stagedRootfsIdentity stages acme/shop at ver as root's staging leaves it
@@ -1006,6 +1137,13 @@ var rootfsRefusals = []struct {
 	{"an open release record at a successor's exec (launchRefused)", launchRefused{errReleaseOpen}},
 	{"an overlap without its release pass (errReleaseNotPassed)", errReleaseNotPassed},
 	{"a release for a plan-disabled route (errReleaseTurnedOff)", errReleaseTurnedOff},
+	// Plan 6 Task 7a: a rootfs run with no image to name, and with a
+	// partial one, as startRootfsRun marks them; root's pre-start /cmd
+	// answers come through as N1's rows above
+	// (TestRootfsRunRefusedByRootIsARefusal sends both through the real
+	// client).
+	{"a rootfs run with no image (errNoCmdExe, marked)", refuseRootfs(fmt.Errorf("x: %w", errNoCmdExe))},
+	{"a rootfs run with a partial image (errPartialStagedIdentity, marked)", refuseRootfs(fmt.Errorf("x: %w", errPartialStagedIdentity))},
 }
 
 // rootfsReleaseResults are the release's results that are not the build's
@@ -1110,7 +1248,7 @@ var rootfsLaunchRows = map[string]func(t *testing.T) (instancectl.Launch, map[st
 		if err != nil || u == nil {
 			t.Fatalf("StartRelease: %v, %v", u, err)
 		}
-		t.Cleanup(func() { u.(*cmdUnit).out.Close(); u.(*cmdUnit).errs.Close() })
+		t.Cleanup(func() { u.(*cmdUnit).io.out.Close(); u.(*cmdUnit).io.errs.Close() })
 		return readLaunchFile(t, eb, rt, instancectl.RoleCmd), vars
 	},
 	// W1a: a worker's launch file, written by LaunchRootfsWorker through
@@ -1130,6 +1268,61 @@ var rootfsLaunchRows = map[string]func(t *testing.T) (instancectl.Launch, map[st
 			t.Fatalf("the instance's file did not reach the composed variables: %v", vars)
 		}
 		return readLaunchNamed(t, eb, rt, instancectl.WorkerLaunchFileName("jobs")), vars
+	},
+	// Plan 6 Task 7a: a carlos run's launch file, written by the
+	// production composition's StartCmd over the environment its
+	// generation launched with, under the agent's PATH (the test sets it).
+	"run": func(t *testing.T) (instancectl.Launch, map[string]string) {
+		b, ctl := newRootfsBackend(t)
+		ctl.cmdInv = "inv-r"
+		rt := rootfsRoute(b)
+		up, _ := startRootfsGen7(t, b, ctl, rt, "SHOP_MODE=live\n")
+		id := stagedRootfsIdentity(t, b, "v2")
+		p := b.pathsFor(rt)
+		dir := filepath.Join(p.dataDir, CmdRunDirName, "r1")
+		spec := CmdSpec{RunID: "r1", RunDir: dir, Args: []string{"true"}, Stdout: &syncBuffer{}, Stderr: &syncBuffer{},
+			serving: stagedExeOf(id), genEnv: up.LaunchEnv()}
+		u, err := productionBackend(t, b).StartCmd(context.Background(), rt, spec)
+		if err != nil {
+			t.Fatalf("StartCmd: %v", err)
+		}
+		u.(*cmdUnit).io.out.Close()
+		u.(*cmdUnit).io.errs.Close()
+		l := readLaunchNamed(t, b, rt, instancectl.LaunchFileName(instancectl.RoleCmd))
+		if l.Process != "cmd" {
+			t.Fatalf("the run's launch names process %q, want cmd", l.Process)
+		}
+		vars := b.rootfsCmdVars(rt, up.LaunchEnv(), p.dbPath, "r1", dir)
+		if vars["SHOP_MODE"] != "live" {
+			t.Fatalf("the instance's file did not reach the composed variables: %v", vars)
+		}
+		return l, vars
+	},
+	// Plan 6 Task 8: a session's launch.tty.json, written by the
+	// production composition's StartCmd with a terminal over the
+	// environment its generation launched with.
+	"tty": func(t *testing.T) (instancectl.Launch, map[string]string) {
+		b, ctl := newRootfsBackend(t)
+		ctl.ttyInv = "inv-t"
+		rt := rootfsRoute(b)
+		up, _ := startRootfsGen7(t, b, ctl, rt, "SHOP_MODE=live\n")
+		id := stagedRootfsIdentity(t, b, "v2")
+		spec := CmdSpec{RunID: "s1", Process: release.ProcessConsole, TTY: &TTYSpec{Term: "xterm"},
+			serving: stagedExeOf(id), genEnv: up.LaunchEnv()}
+		u, err := productionBackend(t, b).StartCmd(context.Background(), rt, spec)
+		if err != nil {
+			t.Fatalf("StartCmd: %v", err)
+		}
+		t.Cleanup(func() { u.StopAndSettle(context.Background()) }) //nolint:errcheck
+		l := readLaunchFile(t, b, rt, instancectl.RoleTTY)
+		if l.Process != release.ProcessConsole {
+			t.Fatalf("the session's launch names process %q, want console", l.Process)
+		}
+		vars := b.rootfsTTYVars(rt, up.LaunchEnv(), b.pathsFor(rt).dbPath, "s1", "xterm")
+		if vars["SHOP_MODE"] != "live" {
+			t.Fatalf("the instance's file did not reach the composed variables: %v", vars)
+		}
+		return l, vars
 	},
 }
 
@@ -1164,6 +1357,14 @@ var rootfsComposerRows = map[string]func(t *testing.T, envFile string) map[strin
 		b, ctl, rt, units := newWorkerBackend(t)
 		web, g := startWorkerWeb(t, b, ctl, rt, units, envFile)
 		return b.rootfsWorkerVars(rt, g, b.pathsFor(rt).dbPath, web.LaunchEnv(), web.ctl != nil)
+	},
+	// Plan 6 Task 8: a session's composer, over the file environment its
+	// generation launched with.
+	"tty": func(t *testing.T, envFile string) map[string]string {
+		b, ctl := newRootfsBackend(t)
+		rt := rootfsRoute(b)
+		up, _ := startRootfsGen7(t, b, ctl, rt, envFile)
+		return b.rootfsTTYVars(rt, up.LaunchEnv(), b.pathsFor(rt).dbPath, "s1", "xterm")
 	},
 }
 
@@ -1230,7 +1431,9 @@ func TestRootfsLaunchFilesCarryOnlyComposedEnv(t *testing.T) {
 var (
 	rootfsInvariantFloor = map[string][]string{
 		"rootfsBinaryVerbs": {"Control.Cmd", "Control.CmdStatus", "Control.Reset", "Control.Seed", "Control.Start", "Control.Stop",
-			"GenControl.StartGen", "GenControl.StartGenExe", "GenControl.StartSidecarExe", "GenControl.StopGen", "cmdExeStarter.CmdExe"},
+			"GenControl.StartGen", "GenControl.StartGenExe", "GenControl.StartSidecarExe", "GenControl.StopGen", "cmdExeStarter.CmdExe",
+			// Plan 6 Task 8 (rev 2): pinned as they are added.
+			"TTYControl.TTY", "TTYControl.TTYExe", "TTYControl.TTYStatus"},
 		"rootfsRefusedObjects": {"childEnv", "hostCleanup", "hostEmptier", "hostKiller", "runUnitName", "unitName"},
 		"rootfsRefusedMethods": {"EmptyHost", "KillHost", "openHostCgroup"},
 		"rootfsRefusedFields":  {"ExecBackend.openHostCleanup"},

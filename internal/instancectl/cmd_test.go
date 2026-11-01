@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -244,4 +246,343 @@ func TestClientCmdAndCmdStatus(t *testing.T) {
 	if err != nil || st.State != CmdDone || st.Status != "2" {
 		t.Fatalf("CmdStatus = %+v, %v", st, err)
 	}
+}
+
+// unitModel is a small systemd for the binary one-shot tests, keyed by
+// unit: a start gives the unit a new invocation and makes it active, a
+// stop makes it inactive. Explicit fakeCtl answers still win.
+type unitModel struct {
+	ctl    *fakeCtl
+	mu     sync.Mutex
+	seq    int
+	inv    map[string]string
+	active map[string]bool
+}
+
+func newUnitModel(ctl *fakeCtl) *unitModel {
+	m := &unitModel{ctl: ctl, inv: map[string]string{}, active: map[string]bool{}}
+	ctl.mu.Lock()
+	if ctl.answers == nil {
+		ctl.answers = map[string]string{}
+	}
+	ctl.dynamic = m.run
+	ctl.mu.Unlock()
+	return m
+}
+
+func (m *unitModel) run(args []string) (string, bool) {
+	line := strings.Join(args, " ")
+	if m.ctl.hasAnswer(line) {
+		return "", false
+	}
+	unit := args[len(args)-1]
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	switch {
+	case args[0] == "start":
+		m.seq++
+		m.inv[unit] = "inv" + strings.Repeat("x", m.seq)
+		m.active[unit] = true
+		return "", true
+	case args[0] == "stop":
+		m.active[unit] = false
+		return "", true
+	case strings.HasPrefix(line, "show -p InvocationID --value "):
+		return m.inv[unit] + "\n", true
+	case strings.HasPrefix(line, "show -p ActiveState --value "):
+		if m.active[unit] {
+			return "active\n", true
+		}
+		return "inactive\n", true
+	}
+	return "", false
+}
+
+func (m *unitModel) setActive(unit string, active bool) {
+	m.mu.Lock()
+	m.active[unit] = active
+	m.mu.Unlock()
+}
+
+const (
+	ttyUnit = "carlos-instance-tty@h.example.com.service"
+	cmdUnit = "carlos-instance-cmd@h.example.com.service"
+)
+
+func TestTTYStartsTheTTYUnitInTheInstanceSlice(t *testing.T) {
+	ctl := &fakeCtl{}
+	newUnitModel(ctl)
+	_, c := newServer(t, ctl, fastCmd)
+	resp := post(t, c, "/tty?host=h.example.com&memory_max=536870912")
+	if resp.StatusCode != 200 {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	var out StartResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil || out.InvocationID == "" {
+		t.Fatalf("response %+v, %v", out, err)
+	}
+	calls := ctl.joined()
+	for _, want := range []string{"set-property --runtime carlos-instances-h.example.com.slice", "start --no-block " + ttyUnit} {
+		if !strings.Contains(calls, want) {
+			t.Errorf("missing %q in\n%s", want, calls)
+		}
+	}
+	if strings.Contains(calls, "carlos-instance-cmd@") {
+		t.Errorf("a tty start touched the cmd unit:\n%s", calls)
+	}
+	if s, p := strings.Index(calls, "set-property"), strings.Index(calls, "start --no-block"); s < 0 || p < s {
+		t.Errorf("the cold slice's tier must come before the start:\n%s", calls)
+	}
+	// A failed tty unit is reset first, as a failed cmd unit is.
+	ctl2 := &fakeCtl{}
+	newUnitModel(ctl2)
+	ctl2.set("show -p ActiveState --value "+ttyUnit, "failed\n")
+	_, c2 := newServer(t, ctl2, fastCmd)
+	if resp := post(t, c2, "/tty?host=h.example.com&memory_max=536870912"); resp.StatusCode != 200 {
+		t.Fatalf("failed unit: status %d", resp.StatusCode)
+	}
+	calls = ctl2.joined()
+	if r, s := strings.Index(calls, "reset-failed "+ttyUnit), strings.Index(calls, "start --no-block "+ttyUnit); r < 0 || s < 0 || r > s {
+		t.Errorf("reset-failed of the tty unit must come before its start:\n%s", calls)
+	}
+}
+
+func TestTTYLeavesAPopulatedSliceAlone(t *testing.T) {
+	ctl := &fakeCtl{}
+	newUnitModel(ctl)
+	s, c := newServer(t, ctl, fastCmd)
+	ev := filepath.Join(s.CgroupRoot, parentSlices, SliceName("h.example.com"), "cgroup.events")
+	if err := os.MkdirAll(filepath.Dir(ev), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ev, []byte("populated 1\nfrozen 0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if resp := post(t, c, "/tty?host=h.example.com&memory_max=536870912"); resp.StatusCode != 200 {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	if calls := ctl.joined(); strings.Contains(calls, "set-property") || !strings.Contains(calls, "start --no-block "+ttyUnit) {
+		t.Errorf("a session on an awake instance must start inside its slice and leave the limit alone:\n%s", calls)
+	}
+}
+
+func TestTTYAndCmdRunSideBySide(t *testing.T) {
+	ctl := &fakeCtl{}
+	m := newUnitModel(ctl)
+	_, c := newServer(t, ctl, fastCmd)
+	m.setActive(cmdUnit, true)
+	if resp := post(t, c, "/tty?host=h.example.com&memory_max=536870912"); resp.StatusCode != 200 {
+		t.Fatalf("tty beside an active cmd: status %d", resp.StatusCode)
+	}
+	if strings.Contains(ctl.joined(), "stop ") {
+		t.Errorf("a tty start stopped something:\n%s", ctl.joined())
+	}
+	// The tty unit is active now: a second session is refused, never
+	// restarted, and the cmd unit's own start still goes.
+	clearCalls(ctl)
+	if resp := post(t, c, "/tty?host=h.example.com&memory_max=536870912"); resp.StatusCode != http.StatusConflict {
+		t.Errorf("tty while tty is active: status %d, want 409", resp.StatusCode)
+	}
+	if calls := ctl.joined(); strings.Contains(calls, "start ") || strings.Contains(calls, "stop ") {
+		t.Errorf("a refused tty start reached start or stop:\n%s", calls)
+	}
+	m.setActive(cmdUnit, false)
+	if resp := post(t, c, "/cmd?host=h.example.com&memory_max=536870912"); resp.StatusCode != 200 {
+		t.Errorf("cmd beside an active tty: status %d", resp.StatusCode)
+	}
+	if !strings.Contains(ctl.joined(), "start --no-block "+cmdUnit) {
+		t.Errorf("the cmd start did not start the cmd unit:\n%s", ctl.joined())
+	}
+}
+
+// PF-7: the start locks are keyed by role and host. A cmd start held
+// mid-flight does not hold up a session's start on the same host; two
+// session starts for one host serialize, so the second reads the first's
+// unit loaded and is refused.
+func TestTTYAndCmdLocksAreSeparate(t *testing.T) {
+	ctl := &fakeCtl{}
+	newUnitModel(ctl)
+	_, c := newServer(t, ctl, fastCmd)
+	entered, release := holdStart(t, ctl)
+	cmdDone := make(chan int, 1)
+	go func() { cmdDone <- post(t, c, "/cmd?host=h.example.com&memory_max=536870912").StatusCode }()
+	awaitEntered(t, entered)
+	ttyDone := make(chan int, 1)
+	go func() { ttyDone <- post(t, c, "/tty?host=h.example.com&memory_max=536870912").StatusCode }()
+	select {
+	case code := <-ttyDone:
+		if code != 200 {
+			t.Errorf("tty beside a held cmd start: status %d", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("a tty start waited behind a cmd start's lock")
+	}
+	release()
+	if code := <-cmdDone; code != 200 {
+		t.Errorf("the held cmd start: status %d", code)
+	}
+
+	ctl = &fakeCtl{}
+	newUnitModel(ctl)
+	_, c = newServer(t, ctl, fastCmd)
+	entered, release = holdStart(t, ctl)
+	first := make(chan int, 1)
+	go func() { first <- post(t, c, "/tty?host=h.example.com&memory_max=536870912").StatusCode }()
+	awaitEntered(t, entered)
+	mark := len(strings.Split(ctl.joined(), "\n"))
+	second := make(chan int, 1)
+	go func() { second <- post(t, c, "/tty?host=h.example.com&memory_max=536870912").StatusCode }()
+	time.Sleep(150 * time.Millisecond)
+	if later := strings.Split(ctl.joined(), "\n")[mark:]; len(later) > 0 {
+		t.Errorf("a second session start ran while the first held the lock: %v", later)
+	}
+	select {
+	case code := <-second:
+		t.Fatalf("the second session start answered %d before the first finished", code)
+	default:
+	}
+	release()
+	if code := <-first; code != 200 {
+		t.Errorf("first session start: %d", code)
+	}
+	if code := <-second; code != http.StatusConflict {
+		t.Errorf("second session start: %d, want 409", code)
+	}
+}
+
+func TestTTYStatusLongPoll(t *testing.T) {
+	fields := cmdShowAll + " "
+	ctl := &fakeCtl{answers: map[string]string{
+		fields + ttyUnit: "InvocationID=inv1\nActiveState=activating\nSubState=start\nResult=success\nExecMainStatus=0\nExecMainCode=0\n",
+		fields + cmdUnit: "InvocationID=inv1\nActiveState=inactive\nSubState=dead\nResult=success\nExecMainStatus=9\nExecMainCode=1\n",
+	}}
+	_, c := newServer(t, ctl, fastCmd)
+	// Running at the bound.
+	if st := getStatus(t, c, "/tty/h.example.com?invocation=inv1"); st.State != CmdRunning {
+		t.Fatalf("running: %+v", st)
+	}
+	// Done when the tty unit finishes (never the cmd unit's answer).
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		ctl.set(fields+ttyUnit, "InvocationID=inv1\nActiveState=failed\nSubState=failed\nResult=exit-code\nExecMainStatus=3\nExecMainCode=1\n")
+	}()
+	if st := getStatus(t, c, "/tty/h.example.com?invocation=inv1&role=tty"); st.State != CmdDone || st.Status != "3" {
+		t.Fatalf("done: %+v", st)
+	}
+	// Gone for another invocation.
+	if st := getStatus(t, c, "/tty/h.example.com?invocation=inv2"); st.State != CmdGone {
+		t.Fatalf("gone: %+v", st)
+	}
+	if strings.Contains(ctl.joined(), cmdUnit) {
+		t.Errorf("the tty poll showed the cmd unit:\n%s", ctl.joined())
+	}
+	// Each poll is its own role's: a role field naming another role is a
+	// 400 before any unit is shown, on both routes.
+	for _, path := range []string{"/tty/h.example.com?invocation=inv1&role=cmd", "/cmd/h.example.com?invocation=inv1&role=tty"} {
+		clearCalls(ctl)
+		resp, err := c.Get("http://unix" + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("GET %s: status %d, want 400", path, resp.StatusCode)
+		}
+		if strings.Contains(ctl.joined(), "show") {
+			t.Errorf("GET %s showed a unit:\n%s", path, ctl.joined())
+		}
+	}
+}
+
+func TestTTYRefusedWithClaimControlArmed(t *testing.T) {
+	called := false
+	s := &Server{ClaimStop: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}), Systemctl: func(context.Context, ...string) (string, error) { called = true; return "", nil }}
+	for _, req := range []*http.Request{
+		httptest.NewRequest(http.MethodPost, "/tty?host=app.example&memory_max=536870912", nil),
+		httptest.NewRequest(http.MethodGet, "/tty/app.example?invocation=x", nil),
+	} {
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, req)
+		if w.Code != http.StatusServiceUnavailable {
+			t.Errorf("%s %s: status %d", req.Method, req.URL, w.Code)
+		}
+	}
+	if called {
+		t.Fatal("a tty route reached systemctl with claim control armed")
+	}
+}
+
+// The binary stop and reset take the tty role (PF-27) and name its unit.
+func TestTTYStopAndResetNameTheTTYUnit(t *testing.T) {
+	ctl := &fakeCtl{}
+	newUnitModel(ctl)
+	_, c := newServer(t, ctl, fastCmd)
+	for _, verb := range []string{"/stop", "/reset"} {
+		if resp := post(t, c, verb+"?host=h.example.com&role=tty"); resp.StatusCode != http.StatusNoContent {
+			t.Errorf("%s role=tty: status %d", verb, resp.StatusCode)
+		}
+	}
+	calls := ctl.joined()
+	for _, want := range []string{"stop " + ttyUnit, "reset-failed " + ttyUnit} {
+		if !strings.Contains(calls, want) {
+			t.Errorf("missing %q in\n%s", want, calls)
+		}
+	}
+	if strings.Contains(calls, cmdUnit) {
+		t.Errorf("a tty stop or reset named the cmd unit:\n%s", calls)
+	}
+}
+
+func TestClientTTYAndTTYStatus(t *testing.T) {
+	ctl := &fakeCtl{}
+	newUnitModel(ctl)
+	_, cl := newClient(t, ctl, fastCmd)
+	inv, err := cl.TTY(context.Background(), "h.example.com", 536870912)
+	if err != nil || inv == "" {
+		t.Fatalf("TTY = %q, %v", inv, err)
+	}
+	if !strings.Contains(ctl.joined(), "start --no-block "+ttyUnit) {
+		t.Fatalf("TTY did not start the tty unit:\n%s", ctl.joined())
+	}
+	ctl.set(cmdShowAll+" "+ttyUnit, "InvocationID="+inv+"\nActiveState=failed\nSubState=failed\nResult=exit-code\nExecMainStatus=2\nExecMainCode=1\n")
+	st, err := cl.TTYStatus(context.Background(), "h.example.com", inv)
+	if err != nil || st.State != CmdDone || st.Status != "2" {
+		t.Fatalf("TTYStatus = %+v, %v", st, err)
+	}
+	if st, err := cl.CmdStatus(context.Background(), "h.example.com", inv); err != nil || st.State != CmdGone {
+		t.Fatalf("CmdStatus of a tty invocation = %+v, %v, want gone", st, err)
+	}
+}
+
+// awaitEntered waits for a held start to reach systemctl start, and fails
+// the test rather than hang when it never does.
+func awaitEntered(t *testing.T, entered <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the held start never reached systemctl start")
+	}
+}
+
+// holdStart holds the next systemctl start until release is called: entered
+// closes when a start reaches it. The release also runs at cleanup, before
+// the server's, so a failing test never leaves a handler held.
+func holdStart(t *testing.T, ctl *fakeCtl) (<-chan struct{}, func()) {
+	t.Helper()
+	entered, held := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(held) }) }
+	ctl.mu.Lock()
+	ctl.before = map[string]func(){"start": func() { close(entered); <-held }}
+	ctl.mu.Unlock()
+	t.Cleanup(release)
+	return entered, release
+}
+
+// clearCalls forgets the calls recorded so far (fakeCtl.reset is linux-only).
+func clearCalls(ctl *fakeCtl) {
+	ctl.mu.Lock()
+	ctl.calls = nil
+	ctl.mu.Unlock()
 }

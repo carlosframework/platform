@@ -10,6 +10,14 @@ status. Ids are canonical: `RFS-<plan>-C01` to `C99`, then `C100` onward
 
 Approved 2026-10-24 by delegation: Paul asked for a Luna copy pass instead of a string-by-string review (LUNA-COPY-REVIEW-ROOTFS.md); RFS-4-C127 was edited by Claude.
 
+Added 2026-10-30 by the Plan 6 preflight: RFS-6-C47, revised to keep `--egress-allow` and `--size`, and RFS-6-C65, new. Paul approved both unchanged in his copy review the same day. The gate's inventory (`rootfsCopyIDs`) gained RFS-6-C65 in the same commit.
+
+Added 2026-10-31: RFS-6-C66 to C69, the copy gaps Plan 6 Tasks 4, 9 and 12 left. Paul approved all four unchanged in his copy review on 2026-10-31. RFS-6-C66 supersedes the first line of the approved `zdd.apps-set.usage` and `GAP-2`; those records now hold its text and say so. The gate's inventory (`rootfsCopyIDs`) and built list (`rootfsCopyBuilt`) gained all four in the same commit.
+
+Added 2026-10-31: RFS-6-C70 to C74, the copy gaps Plan 6 Task 13 left (Astra's P2 4 and the concerns of its report): the console line of carlos help, three reasons for RFS-6-C21 and the line for a signal after a session started. Paul approved all five unchanged in his copy review on 2026-10-31. The gate's inventory (`rootfsCopyIDs`) and built list (`rootfsCopyBuilt`) gained all five in the same commit.
+
+Added 2026-10-31: RFS-6-C75, the line for a terminal a session could not restore (Task 13 fix round 1, Astra's re-review). Paul approved it unchanged in his copy review on 2026-10-31. The gate's inventory and built list gained it in the same commit.
+
 The rules:
 
 - A row is `pending` until Paul approves it in the copy review. His edits are
@@ -18,8 +26,9 @@ The rules:
   is never reviewed, never built and never checked as applied. A row a later
   plan supersedes stays live (and is reviewed) until that plan's task removes
   the string; that task sets it `struck` and takes it out of
-  `rootfsCopyBuilt`. RFS-1-C15 (Plan 5 Task 2a) and RFS-3-C28 (Plan 6
-  Task 16) are such rows, and are live now. The gate reads `struck` for this
+  `rootfsCopyBuilt`. RFS-1-C15 (Plan 5 Task 2a) is such a row, and is
+  live now; RFS-3-C28 was one until Plan 6 Task 16 struck it (it was never
+  built). The gate reads `struck` for this
   deck only (Plan 1 Task 1, `parseCopyTableStatuses`).
 - The file cell is the plan's "where it appears" cell. A note in parentheses
   after it is the context note the plan gives (or, on a row a later plan
@@ -194,8 +203,8 @@ From the plan: Every row goes to the deck in Task 1 and reaches code only once a
 | RFS-3-C24 | internal/console/seedmove.go (rootfsMoveConflict, carlos apps place) | this app's instances are rootfs instances, which do not move. create new instances where you want them | approved |
 | RFS-3-C25 | internal/host/systemapply.go (systemApplyRootfsRefusal; struck 2026-10-26 by Paul's Task 15 round 3 ruling: the floor refuses by the box's version, not its rows, and RFS-3-C30 replaces it) | %s cannot run rootfs instances, and this box still has: %s. delete those instances before installing it | struck |
 | RFS-3-C26 | docs/site/cli.md (carlos run, a paragraph) | --version runs another build of the app against the instance, for example the build a deploy is about to bring in. The build must already be on the instance's box. The command still gets the environment the instance serves with. | approved |
-| RFS-3-C27 | docs/site/cli.md (carlos run, a paragraph) | For a rootfs app the command after -- runs inside the instance's image and is found on the image's PATH. | approved |
-| RFS-3-C28 | docs/site/cli.md (carlos run, the same paragraph) (live until Plan 6 Task 16 strikes it, replaced by RFS-6-C62) | carlos run does not reach instances on a customer fleet yet. | approved |
+| RFS-3-C27 | docs/site/cli.md (carlos run, a paragraph; built by Plan 6 Task 7a) | For a rootfs app the command after -- runs inside the instance's image and is found on the image's PATH. | approved |
+| RFS-3-C28 | docs/site/cli.md (carlos run, the same paragraph; struck 2026-10-31 by Plan 6 Task 16: runs reach fleet boxes over the console's run door, ruling R7, and RFS-6-C62 says so; never built) | carlos run does not reach instances on a customer fleet yet. | struck |
 | RFS-3-C29 | internal/rolloutwords/words.go (EventReleaseLeaseLost) | the release command of build %s was stopped because this box no longer holds the instance. it runs again on the next attempt | approved |
 | RFS-3-C30 | internal/console/rootfsfloor.go (consoleRootfsFloorRefusal, carlos system update and rollback refused at a channel on the rootfs floor: the channel, its release, the floor, the target) | %s runs %s, so it takes only %s or later, the releases that run rootfs instances. %s is not one. to move it there anyway, pass --allow-below-rootfs-floor | approved |
 | RFS-3-C31 | internal/console/rootfsfloor.go (consoleRootfsFloorOverride, the console log warning when the override moves a channel below the floor: the target, the floor, the channel, the target) | moving to %s below %s on %s with --allow-below-rootfs-floor: boxes on it may have rootfs instances that %s cannot run | approved |
@@ -204,7 +213,7 @@ From the plan: Every row goes to the deck in Task 1 and reaches code only once a
 | RFS-3-C34 | internal/host/systemapply.go (systemApplyRootfsFloorOverride, the hand-run apply's log warning when the override lets a release below the floor through: the candidate, the floor, the candidate) | installing %s below %s with --allow-below-rootfs-floor: this box may have rootfs instances that %s cannot run | approved |
 | RFS-3-C35 | internal/rolloutwords/words.go (EventWorkerExitedUnknown, RFS-3-C09 for a worker exit with no status to tell: the worker, the delay; approved by Paul 2026-10-30 after the Task 11 end-to-end run) | worker %s exited. starting it again in %s | approved |
 
-From the plan: Count: 29 rows, 28 live, 1 struck (RFS-3-C13). Since then (Task 15 rounds 3 and 4, 2026-10-26/27): 34 rows, 32 live, 2 struck (RFS-3-C13, RFS-3-C25); RFS-3-C30 to C34 were approved by Paul in the copy pass of 2026-10-27, which also revised RFS-4-C01, C05 and C06. The floor moved to the console in round 4, so C30 and C31 are the console's and C33 and C34 the hand-run apply's. (RFS-3-C28 is live until Plan 6 Task 16 marks it struck when runs reach fleet boxes, R7.) RFS-3-C35 was approved by Paul on 2026-10-30, after the Task 11 end-to-end run: the member's line for a worker exit with no status to tell, where only an operator line was written before. 35 rows, 33 live, 2 struck.
+From the plan: Count: 29 rows, 28 live, 1 struck (RFS-3-C13). Since then (Task 15 rounds 3 and 4, 2026-10-26/27): 34 rows, 32 live, 2 struck (RFS-3-C13, RFS-3-C25); RFS-3-C30 to C34 were approved by Paul in the copy pass of 2026-10-27, which also revised RFS-4-C01, C05 and C06. The floor moved to the console in round 4, so C30 and C31 are the console's and C33 and C34 the hand-run apply's. (RFS-3-C28 was live until Plan 6 Task 16 marked it struck on 2026-10-31, when runs reached fleet boxes, R7.) RFS-3-C35 was approved by Paul on 2026-10-30, after the Task 11 end-to-end run: the member's line for a worker exit with no status to tell, where only an operator line was written before. 35 rows, 33 live, 2 struck.
 
 Plan 3's file cells were set on 2026-10-26 (Plan 3 pre-flight, row 8.3) to the one file that holds each literal, with the old where-it-appears text kept as the note, so the gate's applied-text check can read them. C05 to C07 also format through `ReleaseError.Error`, named in the note. RFS-3-C13 was struck the same day (pre-flight row 3.1): host lifecycle claims are shelved, and Plan 3 adds no reader of the claim switch. The texts are unchanged.
 
@@ -469,70 +478,81 @@ From the plan: Every string is human text the plan introduces. Existing approved
 
 | id | file | text | status |
 |---|---|---|---|
-| RFS-6-C01 | `run.go` usage | carlos run --app <app> --instance <host> -it -- <arg>... | approved |
-| RFS-6-C02 | `run.go` flag `-it`, `--interactive` | run the command in a terminal session. what you type goes to it, and its screen comes back | approved |
+| RFS-6-C01 | run.go (usage, runUsageInteractive, built by Plan 6 Task 13) | carlos run --app <app> --instance <host> -it -- <arg>... | approved |
+| RFS-6-C02 | run.go (the flags -it and --interactive, runInteractiveFlagUsage, built by Plan 6 Task 13) | run the command in a terminal session. what you type goes to it, and its screen comes back | approved |
 | RFS-6-C03 | run.go | -it takes no --file. a session reads from your keyboard instead | approved |
 | RFS-6-C04 | run.go | -it takes no --timeout. a session ends after 30 minutes without a keystroke, and after 6 hours at most | approved |
 | RFS-6-C05 | run.go | -it takes no --follow. a session cannot be picked up again once its connection is gone | approved |
 | RFS-6-C06 | interactive_cli.go | carlos run -it needs a terminal. run it from an interactive shell, or leave out -it to run the command without one | approved |
 | RFS-6-C07 | interactive_term_other.go | terminal sessions do not work on Windows yet. use carlos run without -it, or a macOS or Linux terminal | approved |
-| RFS-6-C08 | `interactive_cli.go` usage | usage: carlos console --app <app> --instance <host> | approved |
-| RFS-6-C09 | flag `--app` | the app whose console to open | approved |
-| RFS-6-C10 | flag `--instance` | the instance to open it on | approved |
+| RFS-6-C08 | interactive_cli.go (carlos console usage, consoleUsage, built by Plan 6 Task 13) | usage: carlos console --app <app> --instance <host> | approved |
+| RFS-6-C09 | interactive_cli.go (carlos console flag --app, built by Plan 6 Task 13) | the app whose console to open | approved |
+| RFS-6-C10 | interactive_cli.go (carlos console flag --instance, built by Plan 6 Task 13) | the instance to open it on | approved |
 | RFS-6-C11 | interactive_cli.go | carlos console takes no command. it opens the console process the app's manifest declares. to run another command: carlos run -it --app <app> --instance <host> -- <command> | approved |
 | RFS-6-C12 | interactive_cli.go | carlos console works only through a signed-in console, and this shell is in direct bucket mode. unset CARLOS_DEPLOYMENT_BUCKET and CARLOS_DEPLOYMENT_DIR, then run carlos auth login --console <url> | approved |
-| RFS-6-C13 | status | %s: waiting for its box to open the session | approved |
-| RFS-6-C14 | status | %s: starting the session. a sleeping instance wakes first | approved |
-| RFS-6-C15 | status | %s: connected. the session ends when the command exits | approved |
+| RFS-6-C13 | interactive_cli.go (a Status line, built by Plan 6 Task 13) | %s: waiting for its box to open the session | approved |
+| RFS-6-C14 | interactive_cli.go (a Status line, built by Plan 6 Task 13) | %s: starting the session. a sleeping instance wakes first | approved |
+| RFS-6-C15 | interactive_cli.go (a Status line, built by Plan 6 Task 13) | %s: connected. the session ends when the command exits | approved |
 | RFS-6-C16 | interactive_cli.go | could not open a session connection to %s: %v | approved |
 | RFS-6-C17 | interactive_cli.go | lost the connection to %s. the box closes the session within two minutes | approved |
-| RFS-6-C18 | sessionExit | %s: no box opened the session within 60 seconds. its box may be running an older release, or may not reach the console | approved |
-| RFS-6-C19 | sessionExit | %s: the session ended after 30 minutes without a keystroke | approved |
-| RFS-6-C20 | sessionExit | %s: the session ended at its 6 hour limit | approved |
-| RFS-6-C21 | sessionExit | %s: the session was interrupted: %s | approved |
-| RFS-6-C22 | sessionExit | %s: the connection to its box dropped, so the session was closed | approved |
-| RFS-6-C23 | sessionExit | %s: the session was cancelled before it started | approved |
-| RFS-6-C24 | sessionExit | %s: the box is not on the nested layout yet, so it cannot open a session | approved |
-| RFS-6-C25 | sessionExit | %s: the box has host claims armed. it cannot open a session yet | approved |
-| RFS-6-C26 | sessionExit | %s: the instance did not wake. %s | approved |
-| RFS-6-C27 | console door and `sessionExit` | interactive sessions are off for %s. an owner can turn them on with carlos apps set %s --interactive on | approved |
-| RFS-6-C28 | sessionExit | %s was deleted and created again after this session was requested. the session did not start | approved |
-| RFS-6-C29 | sessionExit | %s is an import that is not committed yet. the session did not start | approved |
-| RFS-6-C30 | sessionExit | %s: its box is still closing the last session. try again in a minute | approved |
-| RFS-6-C31 | sessionExit | carlos run: the box did not open the session: %s | approved |
-| RFS-6-C32 | console door | %s already has an interactive session open, started by %s | approved |
-| RFS-6-C33 | console door | %s runs a release that declares no console process. add a console entry to processes in the app's manifest, or name the command: carlos run -it --app %s --instance %s -- <command> | approved |
-| RFS-6-C34 | console door | interactive sessions need this console to hold the release signing key | approved |
-| RFS-6-C35 | console doors, host-claim | interactive sessions are not available on this console yet. they need the host-claim launch protocol | approved |
-| RFS-6-C36 | console door | the session request is malformed | approved |
-| RFS-6-C37 | console door | could not open the session. try again | approved |
-| RFS-6-C38 | setting door | only an owner of the account can turn interactive sessions on | approved |
-| RFS-6-C39 | setting door | say whether interactive sessions are on or off | approved |
-| RFS-6-C40 | setting door audit detail | turned interactive sessions %s for %s (%s) | approved |
-| RFS-6-C41 | `apps_swap.go` usage |   --interactive on\|off    whether members may open a terminal session on the app's instances, with carlos run -it or carlos console. it is off until an owner turns it on. a session can read and change everything the instance can | approved |
-| RFS-6-C42 | flag `--interactive` | on or off: whether members may open terminal sessions on the app's instances | approved |
+| RFS-6-C18 | interactive_cli.go (sessionExit, built by Plan 6 Task 13) | %s: no box opened the session within 60 seconds. its box may be running an older release, or may not reach the console | approved |
+| RFS-6-C19 | interactive_cli.go (sessionExit, built by Plan 6 Task 13) | %s: the session ended after 30 minutes without a keystroke | approved |
+| RFS-6-C20 | interactive_cli.go (sessionExit, built by Plan 6 Task 13) | %s: the session ended at its 6 hour limit | approved |
+| RFS-6-C21 | interactive_cli.go (sessionExit, built by Plan 6 Task 13) | %s: the session was interrupted: %s | approved |
+| RFS-6-C22 | interactive_cli.go (sessionExit, built by Plan 6 Task 13) | %s: the connection to its box dropped, so the session was closed | approved |
+| RFS-6-C23 | interactive_cli.go (sessionExit, built by Plan 6 Task 13) | %s: the session was cancelled before it started | approved |
+| RFS-6-C24 | interactive_cli.go (sessionExit, built by Plan 6 Task 13) | %s: the box is not on the nested layout yet, so it cannot open a session | approved |
+| RFS-6-C25 | interactive_cli.go (sessionExit, built by Plan 6 Task 13) | %s: the box has host claims armed. it cannot open a session yet | approved |
+| RFS-6-C26 | interactive_cli.go (sessionExit, built by Plan 6 Task 13) | %s: the instance did not wake. %s | approved |
+| RFS-6-C27 | internal/console/apiinteractive.go (console door, built by Plan 6 Task 10; `sessionExit` is Task 13's) | interactive sessions are off for %s. an owner can turn them on with carlos apps set %s --interactive on | approved |
+| RFS-6-C28 | interactive_cli.go (sessionExit, built by Plan 6 Task 13) | %s was deleted and created again after this session was requested. the session did not start | approved |
+| RFS-6-C29 | interactive_cli.go (sessionExit, built by Plan 6 Task 13) | %s is an import that is not committed yet. the session did not start | approved |
+| RFS-6-C30 | interactive_cli.go (sessionExit, built by Plan 6 Task 13) | %s: its box is still closing the last session. try again in a minute | approved |
+| RFS-6-C31 | interactive_cli.go (sessionExit, built by Plan 6 Task 13) | carlos run: the box did not open the session: %s | approved |
+| RFS-6-C32 | internal/console/apiinteractive.go (console door, built by Plan 6 Task 10) | %s already has an interactive session open, started by %s | approved |
+| RFS-6-C33 | internal/console/apiinteractive.go (console door, built by Plan 6 Task 10) | %s runs a release that declares no console process. add a console entry to processes in the app's manifest, or name the command: carlos run -it --app %s --instance %s -- <command> | approved |
+| RFS-6-C34 | internal/console/apiinteractive.go (console door, built by Plan 6 Task 10) | interactive sessions need this console to hold the release signing key | approved |
+| RFS-6-C35 | internal/console/apiinteractive.go (console doors on a host-claim console, built by Plan 6 Task 10; the box door is Task 11's) | interactive sessions are not available on this console yet. they need the host-claim launch protocol | approved |
+| RFS-6-C36 | internal/console/apiinteractive.go (console door, built by Plan 6 Task 10) | the session request is malformed | approved |
+| RFS-6-C37 | internal/console/apiinteractive.go (console door, built by Plan 6 Task 10) | could not open the session. try again | approved |
+| RFS-6-C38 | internal/console/apiinteractivesetting.go (setting door) | only an owner of the account can turn interactive sessions on | approved |
+| RFS-6-C39 | internal/console/apiinteractivesetting.go (setting door) | say whether interactive sessions are on or off | approved |
+| RFS-6-C40 | internal/console/apiinteractivesetting.go (setting door audit detail) | turned interactive sessions %s for %s (%s) | approved |
+| RFS-6-C41 | apps_swap.go (usage) |   --interactive on\|off    whether members may open a terminal session on the app's instances, with carlos run -it or carlos console. it is off until an owner turns it on. a session can read and change everything the instance can | approved |
+| RFS-6-C42 | apps_swap.go (flag `--interactive`) | on or off: whether members may open terminal sessions on the app's instances | approved |
 | RFS-6-C43 | apps_swap.go | apps set: --interactive is on or off, not %q | approved |
 | RFS-6-C44 | apps_swap.go | %s: interactive sessions are on. any member can open a terminal on its instances with carlos run -it | approved |
 | RFS-6-C45 | apps_swap.go | %s: interactive sessions are off | approved |
 | RFS-6-C46 | apps_swap.go | apps set: the change did not stick (the console stored interactive %s). run it again | approved |
-| RFS-6-C47 | `apps_swap.go:39`, replaces `appsSetNothing` | apps set: nothing to set. Pass --swap, --swap-concurrency, --interactive or one of the update settings | approved |
-| RFS-6-C48 | carlos logs | interactive session %s opened by %s | approved |
-| RFS-6-C49 | carlos logs | interactive session %s ended with exit %d after %s | approved |
-| RFS-6-C50 | carlos logs | interactive session %s ended after %s: %s | approved |
-| RFS-6-C51 | `carlos logs` reason | 30 minutes passed without a keystroke | approved |
-| RFS-6-C52 | `carlos logs` reason | it reached its 6 hour limit | approved |
-| RFS-6-C53 | `carlos logs` reason | the person's connection closed | approved |
-| RFS-6-C54 | `carlos logs` reason | the box lost its connection to the console | approved |
-| RFS-6-C55 | carlos logs | interactive session %s did not start: %s | approved |
-| RFS-6-C56 | `carlos logs` refusal | interactive sessions are off for this app | approved |
-| RFS-6-C57 | `carlos logs` refusal | the box was still closing the last session | approved |
-| RFS-6-C58 | `cli.md`, `### carlos run` | With -it, the command runs in a terminal session instead: what you type goes to it and its screen comes back, so a REPL or a shell works. The app must allow it first, with carlos apps set <app> --interactive on, which only an owner can do. A session ends when the command exits, after 30 minutes without a keystroke, after 6 hours, or soon after your connection drops. A deploy, a restart or a move of the instance ends it too. Ctrl-C and Ctrl-D go to the command. One session at a time per instance, beside any run. Who opened it, where, when it ended and how are in the audit log. What you type and what it prints are not kept. | approved |
-| RFS-6-C59 | `cli.md`, `### carlos console` | Opens the console process your app's manifest declares, in a terminal session, as carlos run -it would. carlos ship fills one in for Rails, Laravel and Django apps when the manifest has none. An app without one is refused, and the message says how to name a command instead. | approved |
-| RFS-6-C60 | `cli.md`, `carlos apps set` | --interactive on lets any member open a terminal session on the app's instances with carlos run -it or carlos console. A session can read and change everything the instance can, so it is off until an owner turns it on. Any member can turn it off. | approved |
-| RFS-6-C61 | `cli.md`, exit codes | A session exits with the command's own status, 124 when it ended for lack of keystrokes or at 6 hours, 125 when it was interrupted or its box's connection dropped, 130 when you cancelled it before it started, 3 when the box refused it or none opened it within 60 seconds, 2 when the console refused it, and 1 when carlos lost its connection to the console. | approved |
-| RFS-6-C62 | `cli.md`, `### carlos run`, replaces RFS-3-C28 | On a customer fleet, the instance's box reaches the console for the run itself, so carlos run works there as it does on any other box. | approved |
-| RFS-6-C63 | `carlos logs` (box, a run grant that did not verify) | run %s was not started on this box: its grant could not be verified | approved |
-| RFS-6-C64 | `carlos logs` (box, the relay dropped mid-run) | run %s lost its connection to the console, so it was stopped | approved |
+| RFS-6-C47 | apps_swap.go (appsSetNothing, replacing today's IP1-57 `apps set: nothing to set. Pass --swap, --swap-concurrency, --egress-allow or --size`, also held by the zero-downtime record zdd.apps-set.nothing and the instance-policy record IP1-57, which change with it; revised 2026-10-30 by the Plan 6 preflight, PF-10, to keep --egress-allow and --size; the first draft read `apps set: nothing to set. Pass --swap, --swap-concurrency, --interactive or one of the update settings`) | apps set: nothing to set. Pass --swap, --swap-concurrency, --egress-allow, --size or --interactive | approved |
+| RFS-6-C48 | internal/host/interactive.go (`carlos logs`, sessionStartedLine, built by Plan 6 Task 12) | interactive session %s opened by %s | approved |
+| RFS-6-C49 | internal/host/interactive.go (`carlos logs`, sessionEndedLine, built by Plan 6 Task 12) | interactive session %s ended with exit %d after %s | approved |
+| RFS-6-C50 | internal/host/interactive.go (`carlos logs`, sessionEndedLine, built by Plan 6 Task 12) | interactive session %s ended after %s: %s | approved |
+| RFS-6-C51 | internal/host/interactive.go (`carlos logs` reason, sessionEndWords, built by Plan 6 Task 12) | 30 minutes passed without a keystroke | approved |
+| RFS-6-C52 | internal/host/interactive.go (`carlos logs` reason, sessionEndWords, built by Plan 6 Task 12) | it reached its 6 hour limit | approved |
+| RFS-6-C53 | internal/host/interactive.go (`carlos logs` reason, sessionEndWords, built by Plan 6 Task 12) | the person's connection closed | approved |
+| RFS-6-C54 | internal/host/interactive.go (`carlos logs` reason, sessionEndWords, built by Plan 6 Task 12) | the box lost its connection to the console | approved |
+| RFS-6-C55 | internal/host/interactive.go (`carlos logs`, sessionEndedLine, built by Plan 6 Task 12) | interactive session %s did not start: %s | approved |
+| RFS-6-C56 | internal/host/interactive.go (`carlos logs` refusal, sessionRefusedWords, built by Plan 6 Task 12) | interactive sessions are off for this app | approved |
+| RFS-6-C57 | internal/host/interactive.go (`carlos logs` refusal, sessionRefusedWords, built by Plan 6 Task 12) | the box was still closing the last session | approved |
+| RFS-6-C58 | docs/site/cli.md (carlos run, a paragraph; was `cli.md`, `### carlos run`; built by Plan 6 Task 14) | With -it, the command runs in a terminal session instead: what you type goes to it and its screen comes back, so a REPL or a shell works. The app must allow it first, with carlos apps set <app> --interactive on, which only an owner can do. A session ends when the command exits, after 30 minutes without a keystroke, after 6 hours, or soon after your connection drops. A deploy, a restart or a move of the instance ends it too. Ctrl-C and Ctrl-D go to the command. One session at a time per instance, beside any run. Who opened it, where, when it ended and how are in the audit log. What you type and what it prints are not kept. | approved |
+| RFS-6-C59 | docs/site/cli.md (carlos console, a section; was `cli.md`, `### carlos console`; built by Plan 6 Task 14) | Opens the console process your app's manifest declares, in a terminal session, as carlos run -it would. carlos ship fills one in for Rails, Laravel and Django apps when the manifest has none. An app without one is refused, and the message says how to name a command instead. | approved |
+| RFS-6-C60 | docs/site/cli.md (carlos apps set, a paragraph; was `cli.md`, `carlos apps set`; built by Plan 6 Task 14) | --interactive on lets any member open a terminal session on the app's instances with carlos run -it or carlos console. A session can read and change everything the instance can, so it is off until an owner turns it on. Any member can turn it off. | approved |
+| RFS-6-C61 | docs/site/cli.md (carlos run, exit codes, a paragraph; was `cli.md`, exit codes; built by Plan 6 Task 14) | A session exits with the command's own status, 124 when it ended for lack of keystrokes or at 6 hours, 125 when it was interrupted or its box's connection dropped, 130 when you cancelled it before it started, 3 when the box refused it or none opened it within 60 seconds, 2 when the console refused it, and 1 when carlos lost its connection to the console. | approved |
+| RFS-6-C62 | docs/site/cli.md (carlos run, a paragraph after RFS-3-C27's; was `cli.md`, `### carlos run`, replaces RFS-3-C28; built by Plan 6 Task 16) | On a customer fleet, the instance's box reaches the console for the run itself, so carlos run works there as it does on any other box. | approved |
+| RFS-6-C63 | internal/host/runrelay.go (`carlos logs`, runGrantUnverifiedLine: box, a run grant that did not verify; built by Plan 6 Task 16) | run %s was not started on this box: its grant could not be verified | approved |
+| RFS-6-C64 | internal/host/runrelay.go (`carlos logs`, runRelayLostLine: box, the relay dropped mid-run; built by Plan 6 Task 16) | run %s lost its connection to the console, so it was stopped | approved |
+| RFS-6-C65 | run.go (parseRunArgs: `carlos run -it` or `--interactive` given with `--idempotency-key`; printed to stderr before the usage text, exit 2; added 2026-10-30 by the Plan 6 preflight, PF-11) | -it takes no --idempotency-key. a session is never repeated by a retry | approved |
+| RFS-6-C66 | apps_swap.go (a fragment: the first line of appsSetUsage, adding the --interactive flag; supersedes the approved first line of the zero-downtime record zdd.apps-set.usage and the instance-policy record GAP-2, which change with it and are marked superseded by RFS-6-C66; added 2026-10-31, the Task 4 report's concern 2) | usage: carlos apps set <app> [--swap overlap\|hold] [--swap-concurrency <n>] [--interactive on\|off] [--account <sqid\|name>] [--account-id <sqid>] [--console <origin>] [--egress-allow <ip,...>] [--size small\|standard\|large\|xlarge\|default] | approved |
+| RFS-6-C67 | apps_swap.go (appsSetInteractiveNotFound: `carlos apps set <app> --interactive` when the console answers 404 with no JSON error; added 2026-10-31, the Task 4 report's concern 3) | not found: either %s is not an app in this account, or this console predates --interactive (update the console, then run this again) | approved |
+| RFS-6-C68 | internal/console/apiinstanceimport.go (handleAPIImportAbort: an import's abort while an interactive session is open, provision.ErrInteractiveOpen, HTTP 409, beside the open-run refusal; added 2026-10-31) | An interactive session is open on %s. Wait for it to end, then abort. | approved |
+| RFS-6-C69 | internal/host/interactive.go (`carlos logs` reason, sessionEndWords, interactive.EndReplaced; added 2026-10-31) | a newer session on the same instance replaced it | approved |
+| RFS-6-C70 | main.go (a fragment: the console line of carlos help's usage, after the run line; added 2026-10-31, approved unchanged by Paul in his copy review 2026-10-31) |   console         open the console process your app's manifest declares, on one instance, in a terminal session | approved |
+| RFS-6-C71 | interactive_cli.go (sessionExit: RFS-6-C21's reason for EndHangup; added 2026-10-31, approved unchanged by Paul in his copy review 2026-10-31) | your connection to the console closed | approved |
+| RFS-6-C72 | interactive_cli.go (sessionExit: RFS-6-C21's reason for an interrupted End with no Detail; added 2026-10-31, approved unchanged by Paul in his copy review 2026-10-31) | the box ended it without saying why | approved |
+| RFS-6-C73 | interactive_cli.go (sessionExit: RFS-6-C21's reason for an end code this CLI does not know, the code; added 2026-10-31, approved unchanged by Paul in his copy review 2026-10-31) | the box gave a reason this version of carlos does not know (%s) | approved |
+| RFS-6-C74 | interactive_cli.go (session: carlos got SIGTERM, SIGHUP or an outside SIGINT after the session started; the host, then the signal's name; exit 128+n; added 2026-10-31, approved unchanged by Paul in his copy review 2026-10-31) | %s: the session ended because carlos received %s | approved |
+| RFS-6-C75 | interactive_cli.go (restoreFailedMsg: printed to stderr when a session's terminal could not be restored, after the retry; the error; added 2026-10-31, approved unchanged by Paul in his copy review 2026-10-31) | carlos could not put your terminal back to normal: %v. run reset to fix it | approved |
 
 ## Conflicts
 
@@ -556,14 +576,19 @@ Checked in every plan and in the index: each full `RFS-<n>-C<nn>` id, and each b
 
 Live rows are `pending` (or `approved`); struck rows are kept for history.
 RFS-3-C13 was struck on 2026-10-26 by the Plan 3 pre-flight (row 3.1), and
-RFS-3-C25 the same day by Paul's Task 15 round 3 ruling.
-RFS-1-C15 and RFS-3-C28 are live until Plan 5 Task 2a and Plan 6 Task 16
-strike them (Astra R2 finding 5).
+RFS-3-C25 the same day by Paul's Task 15 round 3 ruling. RFS-4-C03 and C04
+were struck by the Plan 4 pre-flight (row 4.4).
+RFS-1-C15 is live until Plan 5 Task 2a strikes it (Astra R2 finding 5).
+RFS-3-C28 was struck on 2026-10-31 by Plan 6 Task 16 (runs reach fleet
+boxes, ruling R7); it was never built.
 
-- Plan 1: 85 live, 0 struck, 85 rows
+Recounted from the rows on 2026-10-30 (Plan 6 amendment, Astra R1 P2-7);
+the earlier counts had not followed Plans 1 and 4's later rows.
+
+- Plan 1: 99 live, 0 struck, 99 rows
 - Plan 2: 12 live, 0 struck, 12 rows
-- Plan 3: 33 live, 2 struck, 35 rows
-- Plan 4: 138 live, 0 struck, 138 rows
+- Plan 3: 32 live, 3 struck, 35 rows
+- Plan 4: 144 live, 2 struck, 146 rows
 - Plan 5: 44 live, 0 struck, 44 rows
-- Plan 6: 64 live, 0 struck, 64 rows
-- Total: 376 live, 2 struck, 378 rows
+- Plan 6: 75 live, 0 struck, 75 rows (RFS-6-C47 revised and RFS-6-C65 added and approved on 2026-10-30; RFS-6-C66 to C75 added and approved on 2026-10-31)
+- Total: 406 live, 5 struck, 411 rows

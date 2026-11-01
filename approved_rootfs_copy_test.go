@@ -139,6 +139,11 @@ var rootfsCopyIDs = []string{
 	"RFS-6-C53", "RFS-6-C54", "RFS-6-C55", "RFS-6-C56",
 	"RFS-6-C57", "RFS-6-C58", "RFS-6-C59", "RFS-6-C60",
 	"RFS-6-C61", "RFS-6-C62", "RFS-6-C63", "RFS-6-C64",
+	// Added by the Plan 6 preflight (PF-11), approved by Paul 2026-10-30
+	"RFS-6-C65",
+	// Plan 6's copy gaps, approved by Paul 2026-10-31
+	"RFS-6-C66", "RFS-6-C67", "RFS-6-C68", "RFS-6-C69",
+	"RFS-6-C70", "RFS-6-C71", "RFS-6-C72", "RFS-6-C73", "RFS-6-C74", "RFS-6-C75",
 }
 
 // rootfsCopyStruck is every id the deck marks struck, pinned, so a row can
@@ -147,9 +152,11 @@ var rootfsCopyIDs = []string{
 // claims shelved), RFS-3-C25 by Paul's Task 15 round 3 ruling (the floor
 // refuses by version), and RFS-4-C03 and C04 by the Plan 4 pre-flight (row
 // 4.4): Paul's Task 13 ruling refuses every rootfs place with RFS-3-C24, so
-// the plan's own place refusal was never built. RFS-1-C15 and RFS-3-C28 are
-// live until Plan 5 Task 2a and Plan 6 Task 16 strike them.
-var rootfsCopyStruck = []string{"RFS-3-C13", "RFS-3-C25", "RFS-4-C03", "RFS-4-C04"}
+// the plan's own place refusal was never built. RFS-3-C28 by Plan 6 Task 16
+// (2026-10-31): runs reach fleet boxes over the console's run door (ruling
+// R7), and RFS-6-C62 says so; it was never built. RFS-1-C15 is live until
+// Plan 5 Task 2a strikes it.
+var rootfsCopyStruck = []string{"RFS-3-C13", "RFS-3-C25", "RFS-3-C28", "RFS-4-C03", "RFS-4-C04"}
 
 // rootfsCopyStatuses are the statuses the deck may carry. struck is the
 // rootfs deck's own: a struck row is never reviewed, never built and never
@@ -251,6 +258,38 @@ var rootfsCopyBuilt = []string{
 	"RFS-4-C111", "RFS-4-C112", "RFS-4-C113", "RFS-4-C114", "RFS-4-C115", "RFS-4-C116", "RFS-4-C117", "RFS-4-C118",
 	"RFS-4-C119", "RFS-4-C120", "RFS-4-C121", "RFS-4-C122", "RFS-4-C123", "RFS-4-C124", "RFS-4-C125", "RFS-4-C126",
 	"RFS-4-C131", "RFS-4-C132", "RFS-4-C133", "RFS-4-C134", "RFS-4-C135", "RFS-4-C145",
+	// Plan 6 Task 4: the interactive sessions setting
+	// (internal/console/apiinteractivesetting.go, apps_swap.go)
+	"RFS-6-C38", "RFS-6-C39", "RFS-6-C40", "RFS-6-C41", "RFS-6-C42", "RFS-6-C43", "RFS-6-C44", "RFS-6-C45", "RFS-6-C46", "RFS-6-C47",
+	// Plan 6 Task 7a: carlos run on rootfs rows, the rootfs argv on the
+	// image's PATH (docs/site/cli.md)
+	"RFS-3-C27",
+	// Plan 6 Task 10: the console's session door
+	// (internal/console/apiinteractive.go)
+	"RFS-6-C27", "RFS-6-C32", "RFS-6-C33", "RFS-6-C34", "RFS-6-C35", "RFS-6-C36", "RFS-6-C37",
+	// Plan 6 Task 12: the box's session lines in carlos logs
+	// (internal/host/interactive.go)
+	"RFS-6-C48", "RFS-6-C49", "RFS-6-C50", "RFS-6-C51", "RFS-6-C52", "RFS-6-C53", "RFS-6-C54", "RFS-6-C55", "RFS-6-C56", "RFS-6-C57",
+	// Plan 6's copy gaps (approved 2026-10-31): the apps set usage line and
+	// its 404 (apps_swap.go), the import abort while a session is open
+	// (internal/console/apiinstanceimport.go) and a replaced session's
+	// reason (internal/host/interactive.go)
+	"RFS-6-C66", "RFS-6-C67", "RFS-6-C68", "RFS-6-C69",
+	// Plan 6 Task 13's copy gaps (approved 2026-10-31): carlos help's console
+	// line (main.go), C21's three reasons, the signal line and the
+	// restore-failure line (interactive_cli.go)
+	"RFS-6-C70", "RFS-6-C71", "RFS-6-C72", "RFS-6-C73", "RFS-6-C74", "RFS-6-C75",
+	// Plan 6 Task 13: carlos run -it and carlos console (run.go,
+	// interactive_cli.go, interactive_term_other.go); RFS-6-C27 is Task 10's
+	"RFS-6-C01", "RFS-6-C02", "RFS-6-C03", "RFS-6-C04", "RFS-6-C05", "RFS-6-C06", "RFS-6-C07", "RFS-6-C08",
+	"RFS-6-C09", "RFS-6-C10", "RFS-6-C11", "RFS-6-C12", "RFS-6-C13", "RFS-6-C14", "RFS-6-C15", "RFS-6-C16",
+	"RFS-6-C17", "RFS-6-C18", "RFS-6-C19", "RFS-6-C20", "RFS-6-C21", "RFS-6-C22", "RFS-6-C23", "RFS-6-C24",
+	"RFS-6-C25", "RFS-6-C26", "RFS-6-C28", "RFS-6-C29", "RFS-6-C30", "RFS-6-C31", "RFS-6-C65",
+	// Plan 6 Task 14: the docs (docs/site/cli.md)
+	"RFS-6-C58", "RFS-6-C59", "RFS-6-C60", "RFS-6-C61",
+	// Plan 6 Task 16: carlos run on fleet boxes over the run door
+	// (docs/site/cli.md; the box's lines, internal/host/runrelay.go)
+	"RFS-6-C62", "RFS-6-C63", "RFS-6-C64",
 }
 
 func mustParseRootfsRecord(t *testing.T) []copyRow {

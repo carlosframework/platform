@@ -40,12 +40,15 @@ import (
 // plan3CopyRuns is Task 12's carlos run rows (--version and rootfs runs),
 // cut by Paul 2026-10-26, for a later rootfs-runs task (#431). It is a
 // group like R and W that has not started, so its rows stay pinned and
-// unbuilt until that task starts it.
+// unbuilt until that task starts it. RFS-3-C27 (a rootfs run's argv on
+// the image's PATH) moved to Group A when Plan 6 Task 7a built carlos run
+// on rootfs rows without --version. RFS-3-C28 (no fleet runs yet) left
+// the group when Plan 6 Task 16 struck it: runs reach fleet boxes.
 var (
-	plan3CopyA    = plan3IDs(11, 12, 14, 15, 16, 23, 24, 30, 31, 32, 33, 34)
+	plan3CopyA    = plan3IDs(11, 12, 14, 15, 16, 23, 24, 27, 30, 31, 32, 33, 34)
 	plan3CopyR    = plan3IDs(1, 2, 3, 4, 5, 6, 7, 29)
 	plan3CopyW    = plan3IDs(8, 9, 10, 35)
-	plan3CopyRuns = plan3IDs(17, 18, 19, 20, 21, 22, 26, 27, 28)
+	plan3CopyRuns = plan3IDs(17, 18, 19, 20, 21, 22, 26)
 )
 
 // plan3GroupsStarted and plan3GroupsLanded: "R" and "W" (and "A" in

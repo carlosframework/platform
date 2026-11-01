@@ -123,6 +123,8 @@ func runHelper(role string) int {
 			fmt.Println("fd3:", err)
 		}
 		return 0
+	case "tty-init":
+		return ttyHelper()
 	case "dial":
 		c, err := net.Dial("unix", os.Getenv(ieArgEnv))
 		switch {

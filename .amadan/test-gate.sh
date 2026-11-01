@@ -168,6 +168,11 @@ if [ -n "$rest" ]; then
 	# shellcheck disable=SC2086 # one word per package, on purpose
 	start rest go test -count=1 -timeout 30m $rest
 fi
+# The fleet-run cutover witnesses (rootfs apps Plan 6 Task 16): the real CLI
+# against a fleet run queued across a lifetimes cutover. They and the console
+# controls they need are built only with this tag, which no other job and no
+# production build sets.
+start cutover-witness go test -count=1 -timeout 30m -tags carlos_cutover_witness -run '^TestQueuedFleetRunAtACutoverExpires' .
 
 for spec in $TEST_SPLIT; do
 	dir=${spec%=*}

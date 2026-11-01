@@ -57,7 +57,7 @@ func parseExitArgs(args []string) (exitCommand, error) {
 	fs := flag.NewFlagSet("instance-exit", flag.ExitOnError)
 	runDir := fs.String("run-dir", provision.SocketDir, "run directory holding instances/<id>")
 	rootfs := fs.Bool("rootfs", false, "the unit is a rootfs template")
-	fs.Usage = cliflag.Usage(fs, "usage: carlos instance-exit [--rootfs] <run|seed|sidecar|cmd|worker> <instance-id>")
+	fs.Usage = cliflag.Usage(fs, "usage: carlos instance-exit [--rootfs] <run|seed|sidecar|cmd|worker|tty> <instance-id>")
 	_ = fs.Parse(args)
 	if fs.NArg() != 2 {
 		fs.Usage()

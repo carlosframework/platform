@@ -311,6 +311,8 @@ func (l *passLegs) run(ctx context.Context, what string, keep func(registry.Rout
 	mark("moves")
 	runRunsPass(ctx)
 	mark("runs")
+	runInteractivePass(ctx)
+	mark("interactive")
 	// A serial move may be a forwarded db read: list the queue now. The
 	// scoped pass nudges too: a request written through an indexed store
 	// may move only the index. The nudge is a non-blocking channel send.

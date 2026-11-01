@@ -48,6 +48,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/infraview"
+	"github.com/carlosframework/platform/internal/interactive"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/mail"
 	"github.com/carlosframework/platform/internal/metrics"
@@ -1047,6 +1048,15 @@ type Server struct {
 	judge            *provision.LifetimeJudge
 	cutover          *cutoverGate
 	appsMaterialized atomic.Bool
+	// bootID names this console process in every interactive-session marker
+	// it admits (InteractiveState.Console): 16 random bytes, minted by
+	// NewServer, so a marker of an earlier process is dead by that field.
+	// interactive is the process's session hub (interactivehub.go).
+	bootID      string
+	interactive *interactiveHub
+	// runRelays is the process's fleet runs, carried over the run door
+	// (apirunsbox.go, rootfs apps Plan 6 Task 16).
+	runRelays *runRelayHub
 	// The console's move pass (movesrecovery.go): its clock (nil is
 	// time.Now; a TEST SEAM) and when each close was first seen due.
 	movesClock    func() time.Time
@@ -1485,6 +1495,9 @@ type Server struct {
 	// every app with records (runsweep.go); zero until the first, which is
 	// therefore full. Only the run sweep's one goroutine touches it.
 	lastOrphanFull time.Time
+	// lastGrantScan is when the run sweep last scanned each app's
+	// interactive/ for orphan grants (scanOrphanGrants): once a day each.
+	lastGrantScan map[[2]string]time.Time
 	// seen is when each person's current last-seen hour was reserved
 	// (lastseen.go), keyed by address and only for addresses that passed a
 	// gate; seenMu guards it. lastSeenWrites counts last_seen write
@@ -1744,6 +1757,11 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		// deploy overlap are two writers, and they must be able to tell
 		// each other apart (relayops.go).
 		relayHolder: relayHolderID(),
+		// This process's interactive sessions (interactivehub.go), and the
+		// boot id their record markers carry.
+		bootID:      newConsoleBootID(),
+		interactive: newInteractiveHub(),
+		runRelays:   newRunRelayHub(),
 		scanQueue:   objstore.NewQueueIndex(),
 		perf:        cfg.Perf,
 		billing:     newBillingRuntime(cfg.Billing),
@@ -2054,6 +2072,21 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// label-aware SigningCertURL host check, and a verified signature,
 	// all run before any field of the message is trusted.
 	s.registerRoute("POST /api/ses/events", s.handleSESEvents)
+	// The box door of interactive sessions (apiinteractivebox.go, rootfs
+	// apps spec §5.10): no console principal either. The box that owns a
+	// session's instance proves itself with the session's own token from
+	// its grant and, on a fleet, its fleet identity; every refusal is the
+	// same 404. lifetimesExempt names its prefix (interactive.
+	// AttachPathPrefix, the path every grant's Attach URL carries): it
+	// touches no record.
+	s.registerRoute("GET /api/box/interactive/{id}", s.handleBoxInteractive)
+	// The run door (apirunsbox.go, rootfs apps Plan 6 Task 16): a fleet
+	// box carries one run over it, and the console makes the run's bucket
+	// writes. The box door's gate: the run's own token from its grant and
+	// the fleet identity; every refusal is the same 404. lifetimesExempt
+	// names its prefix (interactive.RunAttachPathPrefix): the connection
+	// holds no unit, and each record write is a step of its own.
+	s.registerRoute("GET /api/box/runs/{id}", s.handleBoxRun)
 	// Billing webhook (billingwebhook.go, plans 6a): UNAUTHENTICATED for
 	// the same reason; the provider's signature is checked before anything
 	// in the body is used, and the body only names what to re-read. Always
@@ -2218,9 +2251,24 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // consolePerfSkip leaves /healthz and the /static/ files unmeasured: a probe
 // every few seconds, or a page's worth of stylesheets on every view, would
-// crowd the console's real pages out of the ring.
+// crowd the console's real pages out of the ring. The session doors are
+// skipped too (PF-23): each request is a WebSocket open for up to 6 hours,
+// not a page. The CLI's is a GET of …/instances/{host}/interactive (the
+// setting door, PUT …/{app}/interactive, is still measured); the box's are
+// under interactive.AttachPathPrefix. So is the run door (PF-23, Task 16),
+// under interactive.RunAttachPathPrefix, open as long as its run.
 func consolePerfSkip(r *http.Request) bool {
-	return r.URL.Path == "/healthz" || strings.HasPrefix(r.URL.Path, "/static/")
+	p := r.URL.Path
+	switch {
+	case p == "/healthz", strings.HasPrefix(p, "/static/"):
+		return true
+	case strings.HasPrefix(p, interactive.AttachPathPrefix), strings.HasPrefix(p, interactive.RunAttachPathPrefix):
+		return true
+	case r.Method == http.MethodGet && strings.HasPrefix(p, "/api/cli/apps/") &&
+		strings.HasSuffix(p, "/interactive") && strings.Contains(p, "/instances/"):
+		return true
+	}
+	return false
 }
 
 // PerfGroups summarises the requests the console has measured, by route

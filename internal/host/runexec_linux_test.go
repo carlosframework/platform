@@ -31,6 +31,10 @@ type fakeHandle struct {
 	askedAt     time.Time // when the interrupting stop was asked for; zero is "long ago"
 	afterStop   *instancectl.CmdStatus
 	stopErr     error
+	// afterSettled is the run's CmdSpec.AfterSettled, which a Stop that
+	// succeeds calls once, as the activator's proving settle does.
+	afterSettled func()
+	settledOnce  sync.Once
 }
 
 func (h *fakeHandle) interrupt(why string) {
@@ -58,6 +62,7 @@ func (h *fakeHandle) Poll(ctx context.Context) (instancectl.CmdStatus, error) {
 		return instancectl.CmdStatus{}, ctx.Err()
 	}
 }
+func (h *fakeHandle) Terminal() activator.Terminal { return nil }
 func (h *fakeHandle) Interrupted() (string, time.Time) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -66,23 +71,48 @@ func (h *fakeHandle) Interrupted() (string, time.Time) {
 func (h *fakeHandle) Stop(context.Context) error {
 	h.mu.Lock()
 	h.stops++
-	err := h.stopErr
+	err, after := h.stopErr, h.afterSettled
 	h.mu.Unlock()
+	if err == nil && after != nil {
+		h.settledOnce.Do(after)
+	}
 	return err
+}
+
+// settledByStop is the AfterSettled the handle was given, for a test whose
+// Stop failed to call as a later settle would.
+func (h *fakeHandle) settledByStop() func() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.afterSettled
 }
 func (h *fakeHandle) Release() { h.mu.Lock(); h.released = true; h.mu.Unlock() }
 
 // fakeLauncher counts the units it starts. With noUnit set it starts none:
 // a test that must start no unit fails at once instead of following one.
+// It honours CmdSpec.AfterSettled as the activator does: called before it
+// returns on a path that starts no unit, and handed to the handle, whose
+// successful Stop calls it. maybeStarted, with err, is a start that may
+// have begun (Prepare ran, then err): AfterSettled is held, not called.
 type fakeLauncher struct {
-	mu     sync.Mutex
-	calls  int
-	units  int
-	noUnit bool
-	err    error
-	handle *fakeHandle
-	out    string
-	errOut string
+	mu           sync.Mutex
+	calls        int
+	units        int
+	noUnit       bool
+	err          error
+	maybeStarted bool
+	held         func() // AfterSettled, held by a start that may have begun
+	handle       *fakeHandle
+	out          string
+	errOut       string
+}
+
+// settled calls spec's AfterSettled, as the activator does on a path that
+// started no unit.
+func settled(spec activator.CmdSpec) {
+	if spec.AfterSettled != nil {
+		spec.AfterSettled()
+	}
 }
 
 func (l *fakeLauncher) started() int { l.mu.Lock(); defer l.mu.Unlock(); return l.units }
@@ -91,22 +121,34 @@ func (l *fakeLauncher) RunCmd(ctx context.Context, rt registry.Route, spec activ
 	l.mu.Lock()
 	l.calls++
 	l.mu.Unlock()
-	if l.err != nil {
+	if l.err != nil && !l.maybeStarted {
+		settled(spec)
 		return nil, l.err
 	}
 	if spec.Prepare != nil {
 		if err := spec.Prepare(ctx); err != nil {
+			settled(spec)
 			return nil, err
 		}
+	}
+	if l.err != nil {
+		l.mu.Lock()
+		l.held = spec.AfterSettled
+		l.mu.Unlock()
+		return nil, l.err
 	}
 	l.mu.Lock()
 	l.units++
 	l.mu.Unlock()
 	if l.noUnit {
+		settled(spec)
 		return nil, errors.New("fake: a unit was started")
 	}
 	io.WriteString(spec.Stdout, l.out)
 	io.WriteString(spec.Stderr, l.errOut)
+	l.handle.mu.Lock()
+	l.handle.afterSettled = spec.AfterSettled
+	l.handle.mu.Unlock()
 	return l.handle, nil
 }
 
@@ -370,6 +412,7 @@ func TestRunStagesItsFiles(t *testing.T) {
 type stagedReader struct{ read func(activator.CmdSpec) }
 
 func (l *stagedReader) RunCmd(ctx context.Context, rt registry.Route, spec activator.CmdSpec) (activator.CmdHandle, error) {
+	defer settled(spec) // nothing started
 	if err := spec.Prepare(ctx); err != nil {
 		return nil, err
 	}
@@ -460,7 +503,8 @@ func TestRunFinishedBeforeAnInstanceStopKeepsItsExit(t *testing.T) {
 // A run interrupted by a retired generation while its unit is still
 // running, and whose stop keeps failing, ends interrupted (exit 125) as
 // soon as the interruption is seen: the worker does not follow the command
-// to its own end or its timeout (re-review 6).
+// to its own end or its timeout (re-review 6). Its directory stays until
+// the unit is proven gone (Plan 6 Task 7a, INV-2).
 func TestRunInterruptedWhileItsStopIsRetriedEndsAt125(t *testing.T) {
 	s := release.NewDirStore(t.TempDir())
 	rec, req := pickedRun(t, s, 3600)
@@ -470,7 +514,11 @@ func TestRunInterruptedWhileItsStopIsRetriedEndsAt125(t *testing.T) {
 		h.interrupt(activator.StopRelease)
 	}()
 	start := time.Now()
-	res := runWith(t, s, &fakeLauncher{handle: h}, rec, req, newRunHandle())
+	w := execWorker(t, s, &fakeLauncher{handle: h}, "boot-1")
+	res := executeOnly(t, w, s, rec, req)
+	if _, err := os.Stat(runDirOf(w, req)); err != nil {
+		t.Fatalf("the run directory went while the unit's stop is unproven: %v", err)
+	}
 	if res.Interrupted != activator.StopRelease || res.TimedOut || res.Cancelled {
 		t.Fatalf("result %+v, want interrupted by the retirement", res)
 	}
@@ -649,6 +697,7 @@ type stoppedDuringPrepare struct{}
 
 func (stoppedDuringPrepare) RunCmd(ctx context.Context, rt registry.Route, spec activator.CmdSpec) (activator.CmdHandle, error) {
 	_ = spec.Prepare(ctx)
+	settled(spec)
 	return nil, &activator.CmdStoppedError{Reason: activator.StopRestart}
 }
 
@@ -677,6 +726,7 @@ type waitsForSwitch struct {
 }
 
 func (l *waitsForSwitch) RunCmd(ctx context.Context, rt registry.Route, spec activator.CmdSpec) (activator.CmdHandle, error) {
+	defer settled(spec) // nothing started
 	if err := spec.Prepare(ctx); err != nil {
 		return nil, err
 	}
@@ -744,6 +794,7 @@ func (b *blockOneRead) Get(ctx context.Context, key string) ([]byte, string, err
 type rechecksAfterSwitch struct{ store *blockOneRead }
 
 func (l *rechecksAfterSwitch) RunCmd(ctx context.Context, rt registry.Route, spec activator.CmdSpec) (activator.CmdHandle, error) {
+	defer settled(spec) // nothing started
 	if err := spec.Prepare(ctx); err != nil {
 		return nil, err
 	}
@@ -797,4 +848,124 @@ func TestExitOfReadsNumbersAndWords(t *testing.T) {
 			t.Errorf("%s/%s: %d %q", c.code, c.status, exit, signal)
 		}
 	}
+}
+
+// stagedRun is a picked run with one input file, in.csv, in the store.
+func stagedRun(t *testing.T, s release.Store) (provision.Record, runs.Request) {
+	t.Helper()
+	rec, req := pickedRun(t, s, 60)
+	body := []byte("a,b\n")
+	sum := sha256.Sum256(body)
+	req.Files = []runs.File{{Name: "in.csv", Size: int64(len(body)), SHA256: hex.EncodeToString(sum[:])}}
+	if _, err := s.Put(context.Background(), runs.InputKey(rec.Account, rec.App, req.ID, "in.csv"), body, ""); err != nil {
+		t.Fatal(err)
+	}
+	return rec, req
+}
+
+// executeOnly runs execute with no assertion on the run directory, and
+// returns the result it wrote.
+func executeOnly(t *testing.T, w *runsWorker, s release.Store, rec provision.Record, req runs.Request) *runs.Result {
+	t.Helper()
+	rt, _ := runOwnedRoute(runHost)(runHost)
+	h := newRunHandle()
+	w.active[req.ID] = h
+	w.execute(context.Background(), rec, req, *rt, h)
+	res, err := runs.ReadResult(context.Background(), s, rec.Account, rec.App, req.ID)
+	if err != nil || res == nil {
+		t.Fatalf("no result: %v", err)
+	}
+	return res
+}
+
+// Rootfs apps Plan 6 Task 7a (P1 #4, INV-2): the run's directory, with its
+// uploaded input, outlives a Stop that did not prove the unit gone. The
+// result is written, and the directory goes only when AfterSettled is
+// called, as the activator calls it once the unit is proven gone.
+func TestRunDirKeptUntilTheUnitIsProvenGone(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	rec, req := stagedRun(t, s)
+	h := &fakeHandle{polls: make(chan instancectl.CmdStatus, 1), stopErr: errors.New("processes remained")}
+	h.polls <- instancectl.CmdStatus{State: instancectl.CmdDone, InvocationID: "inv1", Result: "exit-code", Status: "0", Code: "1"}
+	w := execWorker(t, s, &fakeLauncher{handle: h}, "boot-1")
+	res := executeOnly(t, w, s, rec, req)
+	if res.Started.IsZero() {
+		t.Fatalf("result %+v, want a started run", res)
+	}
+	if _, err := os.Stat(runDirOf(w, req) + "/in.csv"); err != nil {
+		t.Fatalf("the run's input went before its unit was proven gone: %v", err)
+	}
+	after := h.settledByStop()
+	if after == nil {
+		t.Fatal("the run handed RunCmd no AfterSettled")
+	}
+	after()
+	if _, err := os.Stat(runDirOf(w, req)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("AfterSettled left the run directory: %v", err)
+	}
+}
+
+// A start that may have begun (RunCmd's error after the POST, no unit, no
+// AfterSettled): the result is start failed and the directory stays until
+// AfterSettled.
+func TestRunDirKeptAfterAStartThatMayHaveBegun(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	rec, req := stagedRun(t, s)
+	l := &fakeLauncher{err: errors.New("start cmd unit: timeout"), maybeStarted: true}
+	w := execWorker(t, s, l, "boot-1")
+	res := executeOnly(t, w, s, rec, req)
+	if res.Interrupted != runs.InterruptedStartFailed {
+		t.Fatalf("result %+v, want start failed", res)
+	}
+	if _, err := os.Stat(runDirOf(w, req) + "/in.csv"); err != nil {
+		t.Fatalf("the run's input went while its start may have begun: %v", err)
+	}
+	if l.held == nil {
+		t.Fatal("the run handed RunCmd no AfterSettled")
+	}
+	l.held()
+	if _, err := os.Stat(runDirOf(w, req)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("AfterSettled left the run directory: %v", err)
+	}
+}
+
+// Nothing started: RunCmd's refusal calls AfterSettled before it returns,
+// and the directory is gone when execute returns; an incarnation refusal,
+// before RunCmd, removes it itself.
+func TestRunDirRemovedWhenNothingStarted(t *testing.T) {
+	plant := func(t *testing.T, w *runsWorker, req runs.Request) {
+		t.Helper()
+		if err := os.MkdirAll(runDirOf(w, req), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(runDirOf(w, req)+"/in.csv", []byte("a,b\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("refused by RunCmd", func(t *testing.T) {
+		s := release.NewDirStore(t.TempDir())
+		rec, req := pickedRun(t, s, 60)
+		w := execWorker(t, s, &fakeLauncher{err: activator.ErrCmdClaim}, "boot-1")
+		plant(t, w, req)
+		if res := executeOnly(t, w, s, rec, req); res.Refused != runs.RefusedClaim {
+			t.Fatalf("result %+v", res)
+		}
+		if _, err := os.Stat(runDirOf(w, req)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("the run directory after a refusal: %v, want gone", err)
+		}
+	})
+	t.Run("incarnation refused before RunCmd", func(t *testing.T) {
+		s := release.NewDirStore(t.TempDir())
+		rec, req := pickedRun(t, s, 60)
+		req.Incarnation = strings.Repeat("0", 64)
+		l := &fakeLauncher{handle: &fakeHandle{}}
+		w := execWorker(t, s, l, "boot-1")
+		plant(t, w, req)
+		if res := executeOnly(t, w, s, rec, req); res.Refused != runs.RefusedIncarnation || l.calls != 0 {
+			t.Fatalf("result %+v, launches %d", res, l.calls)
+		}
+		if _, err := os.Stat(runDirOf(w, req)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("the run directory after an incarnation refusal: %v, want gone", err)
+		}
+	})
 }

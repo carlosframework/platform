@@ -894,7 +894,7 @@ func TestRootfsCmdUnitPollsStopsAndProvesTheRootfsUnit(t *testing.T) {
 	t.Cleanup(func() { roleEmptyBound = old })
 	ctl.cmdStatusRootfs = instancectl.CmdStatus{InvocationID: "inv-r", State: instancectl.CmdRunning}
 	ctl.cmdStatus = instancectl.CmdStatus{InvocationID: "inv-r", State: instancectl.CmdGone} // what the BINARY unit's poll would say
-	u := &cmdUnit{b: b, rt: rt, inv: "inv-r", out: emptyCmdStream(t), errs: emptyCmdStream(t)}
+	u := &cmdUnit{b: b, rt: rt, role: instancectl.RoleCmd, inv: "inv-r", io: oneShotIO{out: emptyCmdStream(t), errs: emptyCmdStream(t)}}
 	st, err := u.Poll(context.Background())
 	if err != nil || st.State != instancectl.CmdRunning {
 		t.Fatalf("Poll = %+v, %v; want running from the rootfs unit", st, err)
@@ -919,7 +919,7 @@ func TestRootfsCmdUnitPollsStopsAndProvesTheRootfsUnit(t *testing.T) {
 	// a poll of the binary unit.
 	b2, ctl2 := newRootfsBackend(t)
 	b2.Control = plainControl(ctl2)
-	if _, err := (&cmdUnit{b: b2, rt: rootfsRoute(b2), inv: "inv-r"}).Poll(context.Background()); !errors.Is(err, errNoRootfsControl) {
+	if _, err := (&cmdUnit{b: b2, rt: rootfsRoute(b2), role: instancectl.RoleCmd, inv: "inv-r"}).Poll(context.Background()); !errors.Is(err, errNoRootfsControl) {
 		t.Errorf("Poll without a rootfs channel = %v", err)
 	}
 	if len(ctl2.callList()) != 0 {
@@ -928,7 +928,7 @@ func TestRootfsCmdUnitPollsStopsAndProvesTheRootfsUnit(t *testing.T) {
 	// A binary row's cmd unit is unchanged: binary poll, binary stop,
 	// binary unit.
 	brt := nestedRoute(b, "blog.example.com")
-	ub := &cmdUnit{b: b, rt: brt, inv: "inv-b", out: emptyCmdStream(t), errs: emptyCmdStream(t)}
+	ub := &cmdUnit{b: b, rt: brt, role: instancectl.RoleCmd, inv: "inv-b", io: oneShotIO{out: emptyCmdStream(t), errs: emptyCmdStream(t)}}
 	ub.Poll(context.Background())
 	ctl.mustHaveCallPrefix(t, "cmdstatus blog.example.com inv-b")
 	mu.Lock()
@@ -1032,8 +1032,9 @@ func TestRootfsStartRefusesABinaryStagedUnderARootfsRow(t *testing.T) {
 }
 
 // A rootfs row never reaches a binary launch: the binary unit starts
-// (seed, sidecar, a swap's spawn, cmd) refuse it at nestedGate, and the
-// flat seam refuses it with RFS-2-C01. Nothing is asked of root.
+// (seed, sidecar, a swap's spawn) refuse it at nestedGate, and the flat
+// seam refuses it with RFS-2-C01. A run (StartCmd) takes its rootfs arm.
+// Nothing is asked of root.
 func TestRootfsRowsNeverTakeABinaryLaunch(t *testing.T) {
 	t.Parallel()
 	b, ctl := newRootfsBackend(t)
@@ -1046,14 +1047,17 @@ func TestRootfsRowsNeverTakeABinaryLaunch(t *testing.T) {
 			_, _, err := b.spawnUnitFrom(context.Background(), rt, rt.Socket, 0, nil, cgroup.Limit{})
 			return err
 		},
-		"cmd": func() error {
-			_, err := b.StartCmd(context.Background(), rt, CmdSpec{RunID: "r1", RunDir: filepath.Join(provision.InstanceDir(b.DataDir, rt.Host), CmdRunDirName, "r1")})
-			return err
-		},
 	} {
 		if err := start(); !errors.Is(err, errRootfsBinaryLaunch) {
 			t.Errorf("%s: %v", name, err)
 		}
+	}
+	// A run (StartCmd) takes its rootfs arm since Plan 6 Task 7a, never
+	// the binary one: with no image to name it is refused (errNoCmdExe,
+	// marked) before anything is asked of root.
+	_, err := b.StartCmd(context.Background(), rt, CmdSpec{RunID: "r1", RunDir: filepath.Join(provision.InstanceDir(b.DataDir, rt.Host), CmdRunDirName, "r1")})
+	if !errors.Is(err, errNoCmdExe) || !errors.Is(err, errRootfsRefused) || errors.Is(err, errRootfsBinaryLaunch) {
+		t.Errorf("cmd: %v, want the rootfs arm's errNoCmdExe, marked", err)
 	}
 	if len(ctl.callList()) != 0 {
 		t.Errorf("root was asked: %v", ctl.callList())
@@ -1180,5 +1184,47 @@ func TestUnitNameForAGenerationIsTheRunRolesOnly(t *testing.T) {
 	}
 	if got := unitNameFor(rt, instancectl.RoleCmd, 0); got != instancectl.RootfsUnitName(instancectl.RoleCmd, rt.Host) {
 		t.Errorf("cmd = %q", got)
+	}
+}
+
+// Fix round 1 (Astra P3): startRootfsRun's two refusals after the image
+// check, a run whose generation kept no launch environment (errNoGenEnv)
+// and a replica's run without its home's key (ErrReplicaKey), refuse
+// before anything is laid out or asked of root: no launch file, no stream
+// listener, no control request.
+func TestRootfsRunRefusesWithoutEnvOrReplicaKey(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name    string
+		replica bool
+		env     map[string]string
+		want    error
+	}{
+		{"no launch environment", false, nil, errNoGenEnv},
+		{"a replica without its home's key", true, map[string]string{"SHOP_MODE": "live"}, ErrReplicaKey},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			b, ctl := newRootfsBackend(t)
+			rt := rootfsRoute(b)
+			rt.Replica = c.replica
+			id := stagedRootfsIdentity(t, b, "v2")
+			dir := filepath.Join(provision.InstanceDir(b.DataDir, rt.Host), CmdRunDirName, "r1")
+			u, err := b.StartCmd(context.Background(), rt, CmdSpec{RunID: "r1", RunDir: dir, Args: []string{"true"},
+				serving: stagedExeOf(id), genEnv: c.env})
+			if !errors.Is(err, c.want) || u != nil {
+				t.Fatalf("StartCmd = %v, %v; want %v and no unit", u, err, c.want)
+			}
+			if calls := ctl.callList(); len(calls) != 0 {
+				t.Fatalf("root was asked: %v", calls)
+			}
+			if _, err := os.Stat(filepath.Join(provision.InstanceDir(b.DataDir, rt.Host), instancectl.LaunchFileName(instancectl.RoleCmd))); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("launch.cmd.json: %v, want none written", err)
+			}
+			for _, name := range []string{string(instancectl.RoleCmd), cmdErrSocket} {
+				if _, err := os.Stat(b.logSocketNamed(rt.Host, name)); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("the %s listener's socket: %v, want none", name, err)
+				}
+			}
+		})
 	}
 }

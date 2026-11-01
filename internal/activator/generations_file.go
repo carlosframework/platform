@@ -211,10 +211,10 @@ func (a *Service) entryGenerationsLocked(e *actEntry, add func(release.StagedIde
 	for _, v := range e.attemptBuilds {
 		add(release.StagedIdentity{Version: v})
 	}
-	// A run's generation, until the run is proven settled (merge ruling
-	// M2): its command execs that build, and may outlive the generation's
-	// own process once a swap retires it.
-	for _, h := range cmdHoldsLocked(e) {
+	// A run's or a session's generation, until it is proven settled
+	// (merge ruling M2): its command execs that build, and may outlive the
+	// generation's own process once a swap retires it.
+	for _, h := range holdsLocked(e) {
 		gen(h.gen)
 	}
 	// A rootfs worker's build, its own identity (W1.19): from its start's

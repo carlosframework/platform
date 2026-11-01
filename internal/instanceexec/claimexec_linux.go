@@ -16,7 +16,7 @@ import (
 )
 
 func scopedClaimInit(argv0 string, argv, env []string, snapshot string) error {
-	return runInitChecked(argv0, argv, env, func() error {
+	return runInitChecked(argv0, argv, env, nil, false, func() error {
 		if err := ScopeAbstractUnix(); err != nil {
 			return err
 		}

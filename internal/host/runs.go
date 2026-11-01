@@ -30,6 +30,17 @@ var _ runLauncher = (*activator.Service)(nil)
 type runHandle struct {
 	cancel chan struct{}
 	once   sync.Once
+	// sink is where the run's writes go (runrelay.go); nil is the box's own
+	// bucket writes.
+	sink runSink
+}
+
+// sinkOf is h's sink, the bucket's when it has none.
+func (w *runsWorker) sinkOf(h *runHandle, req runs.Request) runSink {
+	if h.sink != nil {
+		return h.sink
+	}
+	return w.bucketSink(req)
 }
 
 func newRunHandle() *runHandle { return &runHandle{cancel: make(chan struct{})} }
@@ -63,6 +74,11 @@ type runsWorker struct {
 	// run's execution runs under provision.WithLifetimes of it, and every
 	// record read is judged. Nil on a claims-on box.
 	judge *provision.LifetimeJudge
+
+	// relay is a fleet box's way to the console's run door (runrelay.go,
+	// rootfs apps Plan 6 Task 16): set, every run is carried over it and
+	// the box writes nothing to the bucket. Nil on every other box.
+	relay *runRelay
 
 	mu     sync.Mutex
 	noted  map[string]provision.Record // host -> the record reconcile read
@@ -172,6 +188,9 @@ func (w *runsWorker) consider(ctx context.Context, rec provision.Record) {
 		switch {
 		case h != nil && r.State == provision.RunCancel:
 			h.requestCancel()
+		case h == nil && w.relay != nil:
+			// A fleet box writes nothing: the console's relay finished the
+			// run when its connection dropped (rule 5), or is finishing it.
 		case h == nil && r.BootID != w.boot:
 			w.closeInterrupted(ctx, rec)
 		case h == nil:
@@ -209,6 +228,12 @@ func (w *runsWorker) finishStranded(ctx context.Context, rec provision.Record) {
 // expiry ends it.
 func (w *runsWorker) pickup(ctx context.Context, rec provision.Record, rt registry.Route) {
 	id := rec.ActiveRun.ID
+	if w.relay != nil && w.isUnfit(id) {
+		// A fleet box never dials a run again once it has let it go: a
+		// grant that did not verify, a door that refused, the console's
+		// not-picked (Task 16).
+		return
+	}
 	req, err := runs.ReadRequest(ctx, w.store, rec.Account, rec.App, id)
 	if err != nil {
 		// The console writes request.json before the record names the run;
@@ -230,18 +255,24 @@ func (w *runsWorker) pickup(ctx context.Context, rec provision.Record, rt regist
 	}
 	w.active[id] = h
 	w.mu.Unlock()
-	got, err := provision.SetRecordRun(ctx, w.store, rec.Account, rec.App, rec.Host,
-		provision.RunPick(id, w.box, w.boot, w.now().Add(req.Timeout())))
+	sink, err := w.sinkFor(ctx, rec, *req, rt)
 	if err != nil {
-		if got = w.pickedAnyway(ctx, rec, id); got == nil {
-			w.forget(id)
-			if !errors.Is(err, provision.ErrRunConflict) && !errors.Is(err, os.ErrNotExist) {
-				log.Printf("agent: runs: %s %s: pickup: %v", rec.Host, id, err)
-			}
-			return
+		w.forget(id)
+		if !errors.Is(err, errRunSkipped) && !errors.Is(err, errRunNotPicked) {
+			log.Printf("agent: runs: %s %s: not picked: %v", rec.Host, id, err)
 		}
-		log.Printf("agent: runs: %s %s: pickup answered %v, but the record names the run as this box's", rec.Host, id, err)
+		return
 	}
+	got, err := sink.Pickup(ctx, rec, *req)
+	if err != nil {
+		sink.close()
+		w.forget(id)
+		if !errors.Is(err, provision.ErrRunConflict) && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("agent: runs: %s %s: pickup: %v", rec.Host, id, err)
+		}
+		return
+	}
+	h.sink = sink
 	log.Printf("agent: runs: %s: picked run %s", rec.Host, id)
 	// Detached from the pass, and judged like it: execute's SetRecordRun
 	// calls refuse a record its slot no longer vouches for.
@@ -265,6 +296,16 @@ func (w *runsWorker) firstUnfit(id string) bool {
 	}
 	w.unfit[id] = true
 	return true
+}
+
+// markUnfit records id as let go without a log line.
+func (w *runsWorker) markUnfit(id string) { w.firstUnfit(id) }
+
+// isUnfit reports whether id was let go.
+func (w *runsWorker) isUnfit(id string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.unfit[id]
 }
 
 // requestFits says why request.json is not the run rec names, with a
@@ -377,8 +418,18 @@ func armRunsPass(svc *activator.Service, reg *registry.Registry, dataDir string,
 	w := newRunsWorker(store, reg.Get, svc, dataDir, BoxLabel(), newBootID())
 	w.events = events
 	w.judge = judge
+	if _, err := resolveFleetIdentity(os.Getenv); err == nil {
+		// A fleet box carries its runs over the console's run door (Task
+		// 16, ruling R7). Without the release key no run grant verifies, so
+		// every run expires; that is logged here once.
+		pub, perr := release.ParsePublicKey(os.Getenv("CARLOS_RELEASE_PUBKEY"), "CARLOS_RELEASE_PUBKEY")
+		if perr != nil {
+			log.Printf("agent: runs: no run grant can verify on this fleet box: %v", perr)
+		}
+		w.relay = newRunRelay(pub, fleetCredential(os.Getenv), svc.HoldsAwake)
+	}
 	armedRuns.Store(w)
-	log.Printf("agent: runs armed (box %s, boot %s)", w.box, w.boot)
+	log.Printf("agent: runs armed (box %s, boot %s, relay %v)", w.box, w.boot, w.relay != nil)
 }
 
 // withRunsHook gives reconcile the worker's note (run spec §5.2).

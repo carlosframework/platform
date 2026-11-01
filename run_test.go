@@ -1462,3 +1462,50 @@ func TestRunCLIRetryOfARunWhoseOutputIsGone(t *testing.T) {
 		t.Fatalf("unnamed replay: exit %d, stderr %q", code, f.err.String())
 	}
 }
+
+// TestParseRunArgsInteractive: -it and --interactive set a session, which
+// needs a command after -- and refuses what a session cannot use: --file
+// (RFS-6-C03), a given --timeout (C04), --follow (C05) and
+// --idempotency-key (C65), each before any dial.
+func TestParseRunArgsInteractive(t *testing.T) {
+	for _, flag := range []string{"-it", "--interactive"} {
+		o, err := parseRunArgs([]string{flag, "--app", "shop", "--instance", "h.example.com", "--", "bin/rails", "console"}, io.Discard)
+		if err != nil || !o.interactive || !slices.Equal(o.argv, []string{"bin/rails", "console"}) {
+			t.Fatalf("%s: %+v, %v", flag, o, err)
+		}
+	}
+	if o, err := parseRunArgs([]string{"--instance", "h.example.com", "--", "x"}, io.Discard); err != nil || o.interactive {
+		t.Fatalf("without -it: %+v, %v", o, err)
+	}
+	for args, want := range map[string]string{
+		"-it --instance h.example.com --file a.csv -- x":              "-it takes no --file. a session reads from your keyboard instead",
+		"-it --instance h.example.com --timeout 30m -- x":             "-it takes no --timeout. a session ends after 30 minutes without a keystroke, and after 6 hours at most",
+		"--interactive --instance h.example.com --timeout 2m -- x":    "-it takes no --timeout. a session ends after 30 minutes without a keystroke, and after 6 hours at most",
+		"-it --instance h.example.com --follow run_x":                 "-it takes no --follow. a session cannot be picked up again once its connection is gone",
+		"-it --instance h.example.com --follow run_x -- x":            "-it takes no --follow. a session cannot be picked up again once its connection is gone",
+		"-it --instance h.example.com --idempotency-key k1 -- x":      "-it takes no --idempotency-key. a session is never repeated by a retry",
+		"--interactive --instance h.example.com --idempotency-key k1": "-it takes no --idempotency-key. a session is never repeated by a retry",
+	} {
+		_, err := parseRunArgs(strings.Fields(args), io.Discard)
+		if err == nil || err.Error() != want {
+			t.Errorf("%s: %v, want %q", args, err, want)
+		}
+	}
+	for _, args := range []string{"-it --instance h.example.com", "-it --instance h.example.com --", "-it --instance h.example.com sh"} {
+		if _, err := parseRunArgs(strings.Fields(args), io.Discard); !errors.Is(err, errRunUsage) {
+			t.Errorf("%s: %v, want the usage", args, err)
+		}
+	}
+	// Without -it the same key still parses as it does today.
+	if o, err := parseRunArgs([]string{"--instance", "h.example.com", "--idempotency-key", "k1", "--", "x"}, io.Discard); err != nil || o.idempotencyKey != "k1" {
+		t.Fatalf("key without -it: %+v, %v", o, err)
+	}
+	if !strings.Contains(runUsageText(), "\n       carlos run --app <app> --instance <host> -it -- <arg>...\n") {
+		t.Errorf("usage lacks RFS-6-C01:\n%s", runUsageText())
+	}
+	var help strings.Builder
+	parseRunArgs([]string{"-h"}, &help)
+	if strings.Count(help.String(), "run the command in a terminal session. what you type goes to it, and its screen comes back") != 2 {
+		t.Errorf("-h does not show RFS-6-C02 for -it and --interactive:\n%s", help.String())
+	}
+}

@@ -42,10 +42,10 @@ const instanceDeny = "IPAddressDeny=localhost multicast " +
 
 // Every directive the hardening adds to the shared namespace block (#214
 // items 2 and 3, #178), pinned exactly: the block is byte-identical across
-// the four templates and the probe (TestInstanceTemplatesShareOneNamespace),
-// so pinning it on carlos-instance@ pins it on all five.
+// the binary templates and the probe (TestInstanceTemplatesShareOneNamespace),
+// so pinning it on carlos-instance@ pins it on all of them.
 func TestNamespaceBlockCarriesTheHardening(t *testing.T) {
-	for _, name := range []string{"carlos-instance@.service", "carlos-instance-gen@.service", "carlos-instance-seed@.service", "carlos-instance-sidecar@.service", "carlos-instance-cmd@.service", "carlos-instance-probe.service"} {
+	for _, name := range []string{"carlos-instance@.service", "carlos-instance-gen@.service", "carlos-instance-seed@.service", "carlos-instance-sidecar@.service", "carlos-instance-cmd@.service", "carlos-instance-tty@.service", "carlos-instance-probe.service"} {
 		u := readUnit(t, name)
 		for _, want := range []string{
 			// #214 item 2: no other app's build is visible.
@@ -59,6 +59,8 @@ func TestNamespaceBlockCarriesTheHardening(t *testing.T) {
 			"BindReadOnlyPaths=-/run/systemd/resolve/resolv.conf:/etc/resolv.conf",
 			"PrivateIPC=yes",
 			"TemporaryFileSystem=/dev/mqueue:ro",
+			// rootfs Plan 6: the host's terminals out of sight.
+			"TemporaryFileSystem=/dev/pts:ro",
 		} {
 			if !hasDirective(u, want) {
 				t.Errorf("%s lacks %q", name, want)
@@ -118,7 +120,7 @@ func TestInstanceFenceIsEgressaddrFenceDeny(t *testing.T) {
 	// systemd's names, expanded the way it does.
 	named := map[string][]string{"localhost": {"127.0.0.0/8", "::1/128"}, "multicast": {"224.0.0.0/4", "ff00::/8"}}
 	units := map[string]string{"claimBoundTemplate": claimBoundTemplate}
-	for _, name := range []string{"carlos-instance@.service", "carlos-instance-gen@.service", "carlos-instance-seed@.service", "carlos-instance-sidecar@.service", "carlos-instance-cmd@.service", "carlos-instance-probe.service"} {
+	for _, name := range []string{"carlos-instance@.service", "carlos-instance-gen@.service", "carlos-instance-seed@.service", "carlos-instance-sidecar@.service", "carlos-instance-cmd@.service", "carlos-instance-tty@.service", "carlos-instance-probe.service"} {
 		units[name] = readUnit(t, name)
 	}
 	for name, u := range units {
@@ -170,6 +172,7 @@ func TestInstanceTemplatesBindOnlyTheirOwnBuild(t *testing.T) {
 		"carlos-instance-seed@.service":    {"%I", ""},
 		"carlos-instance-sidecar@.service": {"%I", ""},
 		"carlos-instance-cmd@.service":     {"%I", "cmd-"},
+		"carlos-instance-tty@.service":     {"%I", "tty-"},
 		"carlos-instance-probe.service":    {"_probe", ""},
 	} {
 		u := readUnit(t, name)

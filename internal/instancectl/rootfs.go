@@ -213,12 +213,14 @@ func (s *Server) validateStagedImage(host string, role Role, img StagedImage) (R
 
 // resolveRootfsLaunch is the command half of validateStagedImage: from the
 // root-staged manifest m, the launch for role. The run role is the web
-// process; a worker is its own declared process; a cmd is a declared
-// process other than web (the release process for Plan 3, a worker for a
-// one-off run), or an operator's argv (carlos run), which runs where and
-// with what the web process runs (Astra R1 finding 7), so a relative
-// command resolves against the image's working_dir and along its PATH.
-// jit comes from this manifest and nowhere else (spec §5.11).
+// process; a worker is its own declared process; a cmd or a tty session is
+// a declared process other than web (the release process for Plan 3, a
+// worker for a one-off run, console for carlos console), with that
+// process's own env and working_dir, or an operator's argv (carlos run,
+// carlos run -it), which runs where and with what the web process runs
+// (Astra R1 finding 7), so a relative command resolves against the image's
+// working_dir and along its PATH. jit comes from this manifest and nowhere
+// else (spec §5.11).
 func resolveRootfsLaunch(m *release.Manifest, host string, role Role, img StagedImage) (RootfsLaunch, error) {
 	if !m.IsRootfs() {
 		return RootfsLaunch{}, fmt.Errorf("%w: %s", ErrStagedImage, rootfsNotRootfsText)
@@ -271,13 +273,13 @@ func resolveRootfsLaunch(m *release.Manifest, host string, role Role, img Staged
 			return RootfsLaunch{}, err
 		}
 		fill(img.Process, p)
-	case RoleCmd:
+	case RoleCmd, RoleTTY:
 		switch {
 		case img.Process != "" && len(img.Argv) > 0:
-			return RootfsLaunch{}, fmt.Errorf("%w: a cmd names a process or carries an argv, not both", ErrStagedImage)
+			return RootfsLaunch{}, fmt.Errorf("%w: a %s names a process or carries an argv, not both", ErrStagedImage, role)
 		case img.Process != "":
 			if img.Process == release.ProcessWeb {
-				return RootfsLaunch{}, fmt.Errorf("%w: web is the run role's process, not a cmd's", ErrStagedImage)
+				return RootfsLaunch{}, fmt.Errorf("%w: web is the run role's process, not a %s's", ErrStagedImage, role)
 			}
 			p, err := declared(img.Process)
 			if err != nil {
@@ -289,12 +291,14 @@ func resolveRootfsLaunch(m *release.Manifest, host string, role Role, img Staged
 			if err != nil {
 				return RootfsLaunch{}, err
 			}
+			// An argv's launch is the cmd shape for a session too
+			// (Process "cmd"): it names no declared process.
 			launch.Process = string(RoleCmd)
 			launch.Argv = slices.Clone(img.Argv)
 			launch.Env = maps.Clone(web.Env)
 			launch.WorkingDir = web.WorkingDir
 		default:
-			return RootfsLaunch{}, fmt.Errorf("%w: a cmd names a process or carries an argv", ErrStagedImage)
+			return RootfsLaunch{}, fmt.Errorf("%w: a %s names a process or carries an argv", ErrStagedImage, role)
 		}
 	default:
 		return RootfsLaunch{}, fmt.Errorf("%w: role %s has no rootfs unit", ErrStagedImage, role)
@@ -315,7 +319,7 @@ func (s *Server) ensureRootfsExe(key string, role Role, imagePath string, launch
 	if key == "" || strings.ContainsAny(key, "/\x00") || key == "." || key == ".." {
 		return fmt.Errorf("exe: %q is not a key", key)
 	}
-	if role != RoleRun && role != RoleWorker && role != RoleCmd {
+	if role != RoleRun && role != RoleWorker && !OneShot(role) {
 		return fmt.Errorf("exe: role %s has no rootfs layout", role)
 	}
 	dir := RootfsExeDir(s.ExeRoot, key, role)
@@ -414,8 +418,8 @@ func (s *Server) removeWorkerFiles(unit string) (removed bool, err error) {
 }
 
 // removeRootfsFiles removes what a stopped rootfs unit leaves, by its kind:
-// a generation's or a worker's files, a cmd's layout, and in every case
-// the unit's jit drop-in. The run unit's standing layout stays, as the
+// a generation's or a worker's files, a cmd's or a tty session's layout
+// (its own role's only), and in every case the unit's jit drop-in. The run unit's standing layout stays, as the
 // binary host's exe layout does.
 func (s *Server) removeRootfsFiles(unit string) {
 	switch {
@@ -423,11 +427,11 @@ func (s *Server) removeRootfsFiles(unit string) {
 		_, _ = s.removeRootfsGenFiles(unit)
 	case strings.HasPrefix(unit, UnitPrefixRootfsWorker):
 		_, _ = s.removeWorkerFiles(unit)
-	case strings.HasPrefix(unit, UnitPrefixRootfsCmd):
+	case strings.HasPrefix(unit, UnitPrefixRootfsCmd), strings.HasPrefix(unit, UnitPrefixRootfsTTY):
 		s.removeJITDropIn(unit)
-		if _, esc, ok := ParseUnitName(unit); ok {
+		if role, esc, ok := ParseUnitName(unit); ok && OneShot(role) {
 			if iid, ok := Unescape(esc); ok {
-				s.removeRootfsExe(iid, RoleCmd)
+				s.removeRootfsExe(iid, role)
 			}
 		}
 	case strings.HasPrefix(unit, UnitPrefixRootfs):
@@ -561,7 +565,8 @@ func (s *Server) jitDaemonReload(ctx context.Context) error {
 }
 
 // rootfsUnitOf is the rootfs unit a parsed request names: the worker's,
-// the generation's, or the run or cmd template's. "" for any other role.
+// the generation's, or the run, cmd or tty template's. "" for any other
+// role.
 func rootfsUnitOf(req request) string {
 	switch {
 	case req.role == RoleWorker:
@@ -571,7 +576,7 @@ func rootfsUnitOf(req request) string {
 		return WorkerUnitName(req.host, req.worker)
 	case req.role == RoleRun && req.gen != 0:
 		return RootfsGenUnitName(req.host, req.gen)
-	case req.role == RoleRun, req.role == RoleCmd:
+	case req.role == RoleRun, OneShot(req.role):
 		return RootfsUnitName(req.role, req.host)
 	}
 	return ""
@@ -1001,25 +1006,31 @@ func (s *Server) reportedGroupEmpty(ctx, wait context.Context, unit string, ever
 	return waitCgroupFileEmpty(wait, filepath.Join(s.CgroupRoot, cg, "cgroup.events"), unit, every)
 }
 
-// startRootfsCmd is handleCmd's rootfs branch (run spec §5.4 for a rootfs
-// row), on the rootfs cmd unit: the per-host cmd lock, the loaded-state
-// refusal and reset-failed, the rootfs preflight, the layout, the jit
+// startRootfsCmd is handleOneShot's rootfs branch (run spec §5.4 for a
+// rootfs row) for either one-shot role, cmd or tty, on that role's rootfs
+// unit and layout: the role's per-host lock, the loaded-state refusal and
+// reset-failed, the rootfs preflight for the role, the layout, the jit
 // drop-in and its reload, the tier rule of a populated slice, start
 // --no-block, the invocation poll, then the post-start check on the new
-// invocation.
-func (s *Server) startRootfsCmd(w http.ResponseWriter, r *http.Request, req request) {
-	lock, _ := s.cmdLocks.LoadOrStore(req.host, new(sync.Mutex))
-	lock.(*sync.Mutex).Lock()
-	defer lock.(*sync.Mutex).Unlock()
+// invocation. The jit drop-in, its reload and the effective-property check
+// are the same for both roles (R11).
+func (s *Server) startRootfsCmd(w http.ResponseWriter, r *http.Request, req request, role Role) {
+	if !OneShot(role) {
+		http.Error(w, "role "+string(role)+" is not a one-shot role", http.StatusInternalServerError)
+		return
+	}
+	lock := s.oneShotLock(role, req.host)
+	lock.Lock()
+	defer lock.Unlock()
 	ctx := r.Context()
-	unit := RootfsUnitName(RoleCmd, req.host)
+	unit := RootfsUnitName(role, req.host)
 	if s.DropInDir == "" || s.ExeRoot == "" {
 		http.Error(w, "not starting "+unit+": rootfs units are not configured on this service", http.StatusNotImplemented)
 		return
 	}
 	switch state := s.showValue(ctx, "ActiveState", unit); state {
 	case "active", "activating", "deactivating", "reloading", "refreshing":
-		http.Error(w, "cmd: "+unit+" is "+state, http.StatusConflict)
+		http.Error(w, string(role)+": "+unit+" is "+state, http.StatusConflict)
 		return
 	case "failed":
 		if out, err := s.Systemctl(ctx, "reset-failed", unit); err != nil {
@@ -1027,21 +1038,21 @@ func (s *Server) startRootfsCmd(w http.ResponseWriter, r *http.Request, req requ
 			return
 		}
 	}
-	launch, answered := s.rootfsPreflight(w, req.host, RoleCmd, unit, req.image)
+	launch, answered := s.rootfsPreflight(w, req.host, role, unit, req.image)
 	if answered {
 		return
 	}
 	key := provision.InstanceID(req.host)
 	files := func() {
 		s.removeJITDropIn(unit)
-		s.removeRootfsExe(key, RoleCmd)
+		s.removeRootfsExe(key, role)
 	}
 	// The unit's lock (task 11 fix E6), as startRootfs holds it; the
-	// per-host cmd lock above already keeps two cmd starts apart, and
-	// cleanCmdExe takes both in the same order.
+	// role's per-host lock above already keeps two starts of the role
+	// apart, and cleanCmdExe takes both in the same order.
 	hold, err := s.holdRootfsUnit(ctx, unit)
 	if err != nil {
-		http.Error(w, "cmd: "+err.Error(), http.StatusConflict)
+		http.Error(w, string(role)+": "+err.Error(), http.StatusConflict)
 		return
 	}
 	defer hold.release()
@@ -1053,7 +1064,7 @@ func (s *Server) startRootfsCmd(w http.ResponseWriter, r *http.Request, req requ
 	}
 	removeOnce := func() { _ = s.removeRootfsUnitFilesOnce(ctx, hold, req.host, unit, files) }
 	if s.refuseStart(w, req.host, unit, func() error {
-		err := s.ensureRootfsExe(key, RoleCmd, req.image.Path, launch)
+		err := s.ensureRootfsExe(key, role, req.image.Path, launch)
 		if err != nil {
 			removeOnce()
 		}
@@ -1082,8 +1093,9 @@ func (s *Server) startRootfsCmd(w http.ResponseWriter, r *http.Request, req requ
 			return
 		}
 	}
-	// A command runs beside an awake instance, whose start set the slice;
-	// a populated slice is left alone, as handleCmd leaves it.
+	// A command or session runs beside an awake instance, whose start set
+	// the slice; a populated slice is left alone, as the binary branch
+	// leaves it, so a session is inside the instance's slice and tier.
 	if s.slicePopulated(req.host) {
 		s.logf("instance-control: %s: slice populated, leaving its limit to the instance's owner", req.host)
 	} else if err := s.setTier(ctx, req.host, req.tier); err != nil {
@@ -1110,7 +1122,7 @@ func (s *Server) startRootfsCmd(w http.ResponseWriter, r *http.Request, req requ
 			dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 			s.stopUnit(dctx, unit)
 			cancel()
-			failAfter(http.StatusBadGateway, "cmd: "+unit+" showed no new invocation")
+			failAfter(http.StatusBadGateway, string(role)+": "+unit+" showed no new invocation")
 			return
 		}
 		time.Sleep(s.cmdPoll())
@@ -1119,12 +1131,14 @@ func (s *Server) startRootfsCmd(w http.ResponseWriter, r *http.Request, req requ
 
 // stopRootfs is /stop with runtime=rootfs: the run unit (with the legacy
 // start fence, as the binary run unit), a generation (kill=1 kills it
-// outright), a worker, or the cmd unit. A stopped unit's files go with it:
-// a generation's or worker's drop-in directory and exe layout, a cmd's
-// layout, and in every case the unit's jit drop-in. Every role's go only
-// once it is proven gone (removeRootfsUnitFiles); unproven, they stay for
-// the sweep and the answer is statusGenUnproven for a generation or
-// worker, 502 for the run or cmd unit.
+// outright), a worker, or the cmd or tty unit (kill=1 kills it outright
+// too: the agent's kill at a lease's loss, Plan 6 Task 7a). A stopped
+// unit's files go with it: a generation's or worker's drop-in directory
+// and exe layout, a cmd's or session's layout, and in every case the
+// unit's jit drop-in. Every role's go only once it is proven gone
+// (removeRootfsUnitFiles); unproven, they stay for the sweep and the
+// answer is statusGenUnproven for a generation, a worker or a kill, 502
+// for the run, cmd or tty unit's plain stop.
 func (s *Server) stopRootfs(w http.ResponseWriter, r *http.Request, req request) {
 	ctx := r.Context()
 	unit := rootfsUnitOf(req)
@@ -1141,7 +1155,9 @@ func (s *Server) stopRootfs(w http.ResponseWriter, r *http.Request, req request)
 			return
 		}
 	}
-	perStart := req.gen != 0 || req.role == RoleWorker
+	// A kill's unproven answer is statusGenUnproven whatever the role, so
+	// the agent types it (ErrGenUnproven) as it types a generation's.
+	perStart := req.gen != 0 || req.role == RoleWorker || req.kill
 	if req.kill {
 		if err := s.killGen(ctx, req.host, unit); err != nil {
 			s.logf("instance-control: %s: kill %s: termination unproven, files kept: %v", req.host, unit, err)
@@ -1156,10 +1172,11 @@ func (s *Server) stopRootfs(w http.ResponseWriter, r *http.Request, req request)
 	// (removeRootfsUnitFiles) and only under the unit's lock, which a start
 	// in flight holds (task 11 fix E6); unproven, they stay for the sweep (a
 	// generation's or worker's are what it finds them by), and the answer
-	// says so: statusGenUnproven for a generation or worker, 502 otherwise.
+	// says so: statusGenUnproven for a generation, a worker or a kill, 502
+	// otherwise.
 	var err error
-	if req.role == RoleCmd {
-		err = s.cleanCmdExe(ctx, req.host, true)
+	if OneShot(req.role) {
+		err = s.cleanCmdExe(ctx, req.role, req.host, true)
 	} else if hold, ok := s.tryHoldRootfsUnit(unit); !ok {
 		err = errRootfsUnitInFlight(unit)
 	} else {

@@ -174,8 +174,8 @@ func TestBinaryStartCmdLaunchGolden(t *testing.T) {
 				t.Fatalf("StartCmd: %v", err)
 			}
 			cu := u.(*cmdUnit)
-			cu.out.Close()
-			cu.errs.Close()
+			cu.io.out.Close()
+			cu.io.errs.Close()
 			raw, err := os.ReadFile(filepath.Join(provision.InstanceDir(b.DataDir, rt.Host), "launch.cmd.json"))
 			if err != nil {
 				t.Fatal(err)

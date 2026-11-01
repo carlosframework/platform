@@ -17,6 +17,7 @@ import (
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/instancekey"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // CmdRunDirName is the directory under an instance's own data directory
@@ -34,11 +35,36 @@ const cmdDrainBound = 5 * time.Second
 // would run with the agent's reach (run spec §5.2 step 1, refused "flat").
 var ErrCmdNotNested = errors.New("activator: the instance is not on the nested layout")
 
-// CmdSpec is one run's launch, as the box's run pass hands it over.
+// CmdSpec is one run's launch, as the box's run pass hands it over, or one
+// interactive session's (TTY set, rootfs apps Plan 6 Task 8).
 type CmdSpec struct {
+	// RunID is the run's id, or the session's (CARLOS_SESSION_ID): one
+	// plain path element either way.
 	RunID string
 	// Args is exactly what followed `--`; the binary is the host's live link.
 	Args []string
+	// Process is a declared process to run instead of Args: "" or
+	// release.ProcessConsole (carlos console), for a session on a rootfs
+	// row alone. Exactly one of Process and Args is set for a session; a
+	// run never sets Process. StartCmd refuses both or neither
+	// (errCmdLaunchShape), and Process on a binary row (errBinaryProcess),
+	// before anything is listened on or written. The choice travels as
+	// this field and is never inferred from the argv (rev 2, Astra R1
+	// P1-2).
+	Process string
+	// TTY, when set, makes this a session: the command runs in the tty
+	// unit on a pty whose master the unit hands back (CmdUnit.Terminal).
+	// RunDir is unused and Stdout and Stderr must be nil.
+	TTY *TTYSpec
+	// Incarnation is the instance lifetime a session's authorization names
+	// (the record's Incarnation, which the row's lifetime pair carries;
+	// rootfs apps Plan 6 Task 12 fix round 1). RunCmd refuses a session
+	// with ErrCmdIncarnation, under a.mu at admission and again at its last
+	// check, unless the awake entry's row has exactly this lifetime; 0, a
+	// record and row with no lifetime fields, is a value like any other
+	// (fix round 2). A run does not set it and is not checked: its pass
+	// reads the record again under the hold (Prepare).
+	Incarnation uint64
 	// RunDir is CARLOS_RUN_DIR: <instance dir>/.carlos-run/<RunID>, made and
 	// filled by the caller.
 	RunDir string
@@ -52,12 +78,29 @@ type CmdSpec struct {
 	// last check is that old by then. An error ends the run before launch,
 	// as Prepare's does.
 	Recheck func(ctx context.Context) error
+	// AfterSettled, when set, is called exactly once, after the proof that
+	// no unit of this run can be running, and never while a lock is held
+	// (rootfs apps Plan 6 Task 7a, INV-2): the caller's files
+	// (CARLOS_RUN_DIR) go then, never before. RunCmd calls it before it
+	// returns on every path that starts no unit (each refusal, an abandon,
+	// a start that returned no unit). Otherwise the settle that first
+	// proves the unit gone calls it, after that proof is published (the
+	// run's own Stop, the instance's stop, a swap's interruption, the
+	// sweep's retry, the lease-loss stop), in the settle's own goroutine:
+	// a Stop returns once termination is proven and does not wait for it
+	// (fix round 2). It is never called while the proof is missing: an
+	// agent that exits first leaves the files to the next agent's boot
+	// pass, which runs after the startup sweep. It must not call the run's
+	// Stop or the Service's Shutdown: a stop or shutdown may be waiting on
+	// the run it is called for.
+	AfterSettled func()
 
 	// serving is the serving generation's staged build, set by RunCmd at its
 	// last awake check when that generation names one, generations on or
 	// off (zero-downtime spec §7.5 and settings ruling R-EXEC-SIDECAR: what
 	// runs beside an instance is its serving artifact). Nil runs the live
-	// link. Callers cannot set it.
+	// link; a rootfs row's run refuses without one (startRootfsRun).
+	// Callers cannot set it.
 	serving *instancectl.StagedExe
 	// genEnv is the file environment the run's generation launched with,
 	// from its handle (unitProc.LaunchEnv), set by RunCmd with serving
@@ -70,6 +113,52 @@ type CmdSpec struct {
 	// the same handle (unitProc.LaunchKeyLayer), for the replica gate.
 	// Callers cannot set it.
 	genKeyLayer instancekey.Layer
+}
+
+// TTYSpec is a session's terminal: its TERM and its first window size.
+type TTYSpec struct {
+	Term       string
+	Cols, Rows uint16
+}
+
+// errCmdLaunchShape: a command names both a declared process and an argv,
+// or neither, or a process a session cannot run, or a run names a process,
+// or a session carries a run's directory or streams. Refused before
+// anything is listened on or written.
+var errCmdLaunchShape = errors.New("activator: a command names either a declared process or an argv, exactly one")
+
+// errBinaryProcess: a binary row declares no processes, so a session on
+// one cannot name the console.
+var errBinaryProcess = errors.New("activator: a binary row runs no declared process")
+
+// ErrNoTTY: this box cannot open a session: a platform with no pty
+// (pty_other.go), a control channel without the session verbs
+// (TTYControl), or a pty that could not be opened.
+var ErrNoTTY = errors.New("activator: this box cannot open terminal sessions")
+
+// TTYSocketName is a session's handoff socket's name among the logs
+// sockets: /run/carlos/logs/<id>.tty.sock, the tty templates'
+// StandardInput=file:.
+const TTYSocketName = "tty"
+
+// Terminal is a session's terminal, the pty master the agent kept.
+type Terminal interface {
+	io.Reader // the pty master; reads EIO once the tenant's side has closed
+	io.Writer
+	Resize(cols, rows uint16) error // TIOCSWINSZ on the master: the kernel sends SIGWINCH to the foreground group
+	Hangup() error                  // closes the master alone: SIGHUP to the tenant's session; the handoff stays until the settle
+}
+
+// TTYStartFailed reports whether a session's unit, whose poll answered st,
+// ended without ever taking its terminal: its invocation is done or gone
+// and the pty never went to a root peer. The box reports that session as
+// runs.InterruptedStartFailed. A run (no terminal) is never one.
+func TTYStartFailed(t Terminal, st instancectl.CmdStatus) bool {
+	pt, ok := t.(*ptyTerminal)
+	if !ok || pt == nil {
+		return false
+	}
+	return (st.State == instancectl.CmdDone || st.State == instancectl.CmdGone) && !pt.handed()
 }
 
 // errNoGenEnv: the run's generation kept no launch environment, so the run
@@ -89,19 +178,23 @@ var _ cmdExeStarter = (*instancectl.Client)(nil)
 // errNoCmdExe: a run names its serving generation's build and the control
 // channel cannot carry it. The run is refused rather than run on the live
 // link, which after a fallback names a build the instance is not serving.
+// A rootfs row's command always names its image, so a rootfs run with no
+// serving build to name is refused with it too (startRootfsRun).
 var errNoCmdExe = errors.New("activator: the instance-control client cannot name a run's build")
 
-// CmdUnit is a started cmd unit.
+// CmdUnit is a started cmd unit, or a session's tty unit.
 type CmdUnit interface {
 	Invocation() string
 	// Poll long-polls the invocation, at most about 30 seconds.
 	Poll(ctx context.Context) (instancectl.CmdStatus, error)
 	// StopAndSettle stops the unit (SIGTERM, then SIGKILL after 20 s),
-	// proves its cgroup empty and reads both streams to their end. It is
-	// safe to call more than once: once a call has succeeded, later ones
-	// return nil at once, and a call after a failure tries again (merge
-	// ruling M1).
+	// proves its cgroup empty and reads both streams to their end, or, for
+	// a session, closes its terminal. It is safe to call more than once:
+	// once a call has succeeded, later ones return nil at once, and a call
+	// after a failure tries again (merge ruling M1).
 	StopAndSettle(ctx context.Context) error
+	// Terminal is a session's terminal; nil for a run.
+	Terminal() Terminal
 }
 
 // CmdBackend is the backend capability Service.RunCmd needs. StartCmd may
@@ -134,20 +227,136 @@ func (b *ExecBackend) cmdVars(rt registry.Route, fileEnv map[string]string, dbPa
 	return withVar(v, "CARLOS_RUN_DIR", runDir)
 }
 
+// ttyVars is a session's environment over fileEnv: cmdVars without a
+// run's id and directory, with TERM and CARLOS_SESSION_ID (the session's
+// id) set over the file's.
+func (b *ExecBackend) ttyVars(rt registry.Route, fileEnv map[string]string, dbPath, sessionID, term string) map[string]string {
+	v := withoutVars(b.cmdVars(rt, fileEnv, dbPath, "", ""), "CARLOS_RUN_ID", "CARLOS_RUN_DIR")
+	v = withVar(v, "TERM", term)
+	return withVar(v, "CARLOS_SESSION_ID", sessionID)
+}
+
 // checkCmdRunDir refuses a run id that is not one plain path element and a
 // run directory other than <instance dir>/.carlos-run/<RunID>. The run
 // directory is deleted after the run, so it must never name anything
 // outside the instance's own .carlos-run. It does no disk work.
 func checkCmdRunDir(dataDir string, spec CmdSpec) error {
-	id := spec.RunID
-	if id == "" || id == "." || id == ".." || filepath.Base(id) != id || strings.ContainsAny(id, `/\`) {
-		return fmt.Errorf("run id %q is not a single path element", id)
+	if err := checkCmdID(spec.RunID); err != nil {
+		return err
 	}
 	root := filepath.Join(dataDir, CmdRunDirName)
-	if want := filepath.Join(root, id); spec.RunDir != want || filepath.Dir(spec.RunDir) != root {
+	if want := filepath.Join(root, spec.RunID); spec.RunDir != want || filepath.Dir(spec.RunDir) != root {
 		return fmt.Errorf("run directory %q is not %q", spec.RunDir, want)
 	}
 	return nil
+}
+
+// checkCmdID refuses an id that is not one plain path element.
+func checkCmdID(id string) error {
+	if id == "" || id == "." || id == ".." || filepath.Base(id) != id || strings.ContainsAny(id, `/\`) {
+		return fmt.Errorf("run id %q is not a single path element", id)
+	}
+	return nil
+}
+
+// checkCmdLaunch is StartCmd's shape check, before anything is listened
+// on or written: a run names no process (its run directory is
+// checkCmdRunDir's); a session has an id, no run directory and no streams,
+// and exactly one of a declared process, the console alone, and an argv;
+// and a binary row runs no declared process.
+func checkCmdLaunch(rt registry.Route, spec CmdSpec) error {
+	if spec.TTY == nil {
+		if spec.Process != "" {
+			return fmt.Errorf("%w: a run names process %q", errCmdLaunchShape, spec.Process)
+		}
+		return nil
+	}
+	if err := checkCmdID(spec.RunID); err != nil {
+		return err
+	}
+	if spec.RunDir != "" || spec.Stdout != nil || spec.Stderr != nil {
+		return fmt.Errorf("%w: a session has no run directory and no streams", errCmdLaunchShape)
+	}
+	if (spec.Process == "") == (len(spec.Args) == 0) {
+		return errCmdLaunchShape
+	}
+	if spec.Process != "" && spec.Process != release.ProcessConsole {
+		return fmt.Errorf("%w: a session runs process %q, not %q", errCmdLaunchShape, spec.Process, release.ProcessConsole)
+	}
+	if spec.Process != "" && !rt.Rootfs() {
+		return errBinaryProcess
+	}
+	return nil
+}
+
+// ttyControl is the control channel's session half, or ErrNoTTY: a
+// platform with no pty, or a channel without the session verbs.
+func (b *ExecBackend) ttyControl() (TTYControl, error) {
+	if !ttyCapable {
+		return nil, ErrNoTTY
+	}
+	tc, ok := b.Control.(TTYControl)
+	if !ok {
+		return nil, ErrNoTTY
+	}
+	return tc, nil
+}
+
+// oneShotIO is a one-shot unit's agent-side I/O: a run's (or a release's)
+// two stream listeners, or a session's terminal and its handoff.
+type oneShotIO struct {
+	out, errs *cmdStream
+	term      *ptyTerminal
+}
+
+// listenOneShot opens role's I/O for host: the stdout and stderr listeners
+// for a cmd, or the pty and its handoff socket (TTYSocketName) for a tty,
+// whose spec tty must then be.
+func (b *ExecBackend) listenOneShot(host string, role instancectl.Role, stdout, stderr io.Writer, tty *TTYSpec) (oneShotIO, error) {
+	switch {
+	case role == instancectl.RoleTTY && tty != nil:
+		term, err := openTTY(b.logSocketNamed(host, TTYSocketName), tty.Cols, tty.Rows)
+		if err != nil {
+			return oneShotIO{}, fmt.Errorf("terminal for %s: %w", host, err)
+		}
+		return oneShotIO{term: term}, nil
+	case role == instancectl.RoleCmd && tty == nil:
+	default:
+		return oneShotIO{}, fmt.Errorf("%s: role %s with a terminal %t is no one-shot's I/O", host, role, tty != nil)
+	}
+	out, err := listenCmdStream(b.logSocketNamed(host, string(instancectl.RoleCmd)), stdout)
+	if err != nil {
+		return oneShotIO{}, fmt.Errorf("stdout listener for %s: %w", host, err)
+	}
+	errs, err := listenCmdStream(b.logSocketNamed(host, cmdErrSocket), stderr)
+	if err != nil {
+		out.Close()
+		return oneShotIO{}, fmt.Errorf("stderr listener for %s: %w", host, err)
+	}
+	return oneShotIO{out: out, errs: errs}, nil
+}
+
+// close closes everything o holds, for a start that failed before the
+// unit could have begun.
+func (o oneShotIO) close() {
+	if o.out != nil {
+		o.out.Close()
+	}
+	if o.errs != nil {
+		o.errs.Close()
+	}
+	if o.term != nil {
+		o.term.close()
+	}
+}
+
+// settle is o's end once its unit is proven gone: both streams read to
+// their end, or the terminal's handoff and master closed.
+func (o oneShotIO) settle() error {
+	if o.term != nil {
+		return o.term.close()
+	}
+	return errors.Join(o.out.Drain(cmdDrainBound), o.errs.Drain(cmdDrainBound))
 }
 
 func (b *ExecBackend) cmdLayout(rt registry.Route) (Layout, string) {
@@ -157,37 +366,64 @@ func (b *ExecBackend) cmdLayout(rt registry.Route) (Layout, string) {
 	return b.Layout(rt)
 }
 
-// StartCmd starts one run's cmd unit (run spec §5.4): the layout check, the
-// nested gate, the live link, the instance's directories, the environment
-// its generation launched with (spec.genEnv, merge ruling M3), the two
-// stream listeners, launch.cmd.json, then POST /cmd. It returns
-// once the unit has an invocation. The environment is never logged. A
-// failure after the POST was sent returns a unit with the error: the unit
-// may be running, and the caller must stop and settle it.
+// StartCmd starts one run's cmd unit (run spec §5.4), or one session's tty
+// unit (spec.TTY, rootfs apps Plan 6 Task 8): the layout check, the run
+// directory's or the session's shape (checkCmdLaunch), the session verbs
+// for a session (ErrNoTTY without them), the nested gate, the live link,
+// the instance's directories, the environment its generation launched
+// with (spec.genEnv, merge ruling M3), the two stream listeners or the
+// session's pty and its handoff socket, launch.cmd.json or
+// launch.tty.json, then POST /cmd or /tty. It returns once the unit has an
+// invocation. The environment is never logged. A failure after the POST
+// was sent returns a unit with the error: the unit may be running, and the
+// caller must stop and settle it.
 //
-// A run that names its serving generation's staged build (spec.serving)
-// has root mount that build instead of the live link, and needs no live
-// link of its own. The argv is the same /opt/carlos/live/<host> inside the
-// namespace either way.
+// A run or a session that names its serving generation's staged build
+// (spec.serving) has root mount that build instead of the live link, and
+// needs no live link of its own. The argv is the same
+// /opt/carlos/live/<host> inside the namespace either way.
+//
+// A rootfs row leaves the binary path after these checks, before the
+// nested gate, for startRootfsRun (backend_rootfs.go): its command runs in
+// the serving generation's image.
 func (b *ExecBackend) StartCmd(ctx context.Context, rt registry.Route, spec CmdSpec) (CmdUnit, error) {
 	if l, why := b.cmdLayout(rt); l != LayoutNested {
 		return nil, fmt.Errorf("%w: %s is %s (%s)", ErrCmdNotNested, rt.Host, l, why)
 	}
-	if err := checkCmdRunDir(b.pathsFor(rt).dataDir, spec); err != nil {
+	if spec.TTY == nil {
+		if err := checkCmdRunDir(b.pathsFor(rt).dataDir, spec); err != nil {
+			return nil, fmt.Errorf("%s: %w", rt.Host, err)
+		}
+	}
+	if err := checkCmdLaunch(rt, spec); err != nil {
 		return nil, fmt.Errorf("%s: %w", rt.Host, err)
+	}
+	role := instancectl.RoleCmd
+	var tc TTYControl
+	if spec.TTY != nil {
+		role = instancectl.RoleTTY
+		var err error
+		if tc, err = b.ttyControl(); err != nil {
+			return nil, fmt.Errorf("%s: %w", rt.Host, err)
+		}
+	}
+	if rt.Rootfs() {
+		return b.startRootfsRun(ctx, rt, spec)
 	}
 	if err := b.nestedGate(rt); err != nil {
 		return nil, err
 	}
 	var exeStart cmdExeStarter
-	if spec.serving != nil {
+	if spec.serving != nil && tc == nil {
 		cs, ok := b.Control.(cmdExeStarter)
 		if !ok {
 			return nil, fmt.Errorf("%s: %w", rt.Host, errNoCmdExe)
 		}
 		exeStart = cs
-	} else if err := b.ensureLiveLink(ctx, rt.Host); err != nil {
-		return nil, err
+	} else if spec.serving == nil {
+		if err := b.ensureLiveLink(ctx, rt.Host); err != nil {
+			return nil, err
+		}
 	}
 	if spec.genEnv == nil {
 		return nil, fmt.Errorf("%s: %w", rt.Host, errNoGenEnv)
@@ -198,97 +434,136 @@ func (b *ExecBackend) StartCmd(ctx context.Context, rt registry.Route, spec CmdS
 	// from. A command has no control socket (cmdVars strips it), so a
 	// replica's command with no key is refused, as a seed or a worker is:
 	// an app on the instance-key helper would otherwise mint its own key
-	// over the home's data. Nothing is laid out or started before this.
+	// over the home's data. Nothing is laid out or started before this. A
+	// session is gated the same way.
 	if err := b.replicaKeyGate(rt, spec.genEnv, spec.genKeyLayer, false); err != nil {
 		return nil, err
 	}
-	p, _, _, _, err := b.prepare(rt, instancectl.RoleCmd)
+	p, _, _, _, err := b.prepare(rt, role)
 	if err != nil {
 		return nil, err
 	}
-	out, err := listenCmdStream(b.logSocketNamed(rt.Host, string(instancectl.RoleCmd)), spec.Stdout)
+	ios, err := b.listenOneShot(rt.Host, role, spec.Stdout, spec.Stderr, spec.TTY)
 	if err != nil {
-		return nil, fmt.Errorf("stdout listener for %s: %w", rt.Host, err)
-	}
-	errs, err := listenCmdStream(b.logSocketNamed(rt.Host, cmdErrSocket), spec.Stderr)
-	if err != nil {
-		out.Close()
-		return nil, fmt.Errorf("stderr listener for %s: %w", rt.Host, err)
+		return nil, err
 	}
 	fail := func(err error) (CmdUnit, error) {
-		out.Close()
-		errs.Close()
+		ios.close()
 		return nil, err
 	}
 	argv := append([]string{b.liveLink(rt.Host)}, spec.Args...)
-	env := childEnv(b.cmdVars(rt, spec.genEnv, p.dbPath, spec.RunID, spec.RunDir))
-	if err := b.writeLaunch(p, instancectl.RoleCmd, rt.Host, argv, env); err != nil {
+	vars := b.cmdVars(rt, spec.genEnv, p.dbPath, spec.RunID, spec.RunDir)
+	if spec.TTY != nil {
+		vars = b.ttyVars(rt, spec.genEnv, p.dbPath, spec.RunID, spec.TTY.Term)
+	}
+	if err := b.writeLaunch(p, role, rt.Host, argv, childEnv(vars)); err != nil {
 		return fail(err)
 	}
+	memMax := b.tier(rt).MemoryMax
 	var inv string
-	if exeStart != nil {
-		inv, err = exeStart.CmdExe(ctx, rt.Host, b.tier(rt).MemoryMax, *spec.serving)
-	} else {
-		inv, err = b.Control.Cmd(ctx, rt.Host, b.tier(rt).MemoryMax)
+	switch {
+	case tc != nil && spec.serving != nil:
+		inv, err = tc.TTYExe(ctx, rt.Host, memMax, *spec.serving)
+	case tc != nil:
+		inv, err = tc.TTY(ctx, rt.Host, memMax)
+	case exeStart != nil:
+		inv, err = exeStart.CmdExe(ctx, rt.Host, memMax, *spec.serving)
+	default:
+		inv, err = b.Control.Cmd(ctx, rt.Host, memMax)
 	}
 	if err != nil {
 		// The request may have reached systemd before it failed (a timeout,
 		// a lost response, a 502 mid-roll), so the unit may be running.
-		// Hand back a unit whose StopAndSettle stops the host's cmd role
-		// and waits for its cgroup; it needs no invocation.
-		return &cmdUnit{b: b, rt: rt, out: out, errs: errs}, fmt.Errorf("%s: start cmd unit: %w", rt.Host, err)
+		// Hand back a unit whose StopAndSettle stops the host's role and
+		// waits for its cgroup; it needs no invocation.
+		return &cmdUnit{b: b, rt: rt, role: role, io: ios}, fmt.Errorf("%s: start %s unit: %w", rt.Host, role, err)
 	}
-	log.Printf("activator: %s: started %s for run %s", rt.Host, instancectl.UnitName(instancectl.RoleCmd, rt.Host), spec.RunID)
-	return &cmdUnit{b: b, rt: rt, inv: inv, out: out, errs: errs}, nil
+	what := "run"
+	if spec.TTY != nil {
+		what = "session"
+	}
+	log.Printf("activator: %s: started %s for %s %s", rt.Host, instancectl.UnitName(role, rt.Host), what, spec.RunID)
+	return &cmdUnit{b: b, rt: rt, role: role, inv: inv, io: ios}, nil
 }
 
+// cmdUnit is a started one-shot unit of role: a run's cmd unit, or a
+// session's tty unit, on either kind of row.
 type cmdUnit struct {
-	b         *ExecBackend
-	rt        registry.Route
-	inv       string
-	out, errs *cmdStream
-	mu        sync.Mutex // serialises StopAndSettle's attempts
-	proven    bool       // an attempt succeeded; under mu
+	b      *ExecBackend
+	rt     registry.Route
+	role   instancectl.Role // RoleCmd or RoleTTY
+	inv    string
+	io     oneShotIO
+	mu     sync.Mutex // serialises StopAndSettle's attempts
+	proven bool       // an attempt succeeded; under mu
 }
 
 func (u *cmdUnit) Invocation() string { return u.inv }
 
-// Poll long-polls the unit the command runs as: a rootfs row's rootfs cmd
-// unit, a binary row's cmd unit. A rootfs row whose control channel has no
-// rootfs half cannot have started a command, and gets that error, never a
-// poll of the binary unit.
+// Terminal is the session's terminal, nil for a run.
+func (u *cmdUnit) Terminal() Terminal {
+	if u.io.term == nil {
+		return nil
+	}
+	return u.io.term
+}
+
+// Poll long-polls the unit the command runs as, of the unit's own role: a
+// rootfs row's rootfs cmd or tty unit, a binary row's cmd or tty unit. A
+// rootfs row whose control channel has no rootfs half cannot have started
+// a command, and gets that error, never a poll of the binary unit; a
+// session whose channel has no session verbs gets ErrNoTTY, never a poll
+// of the cmd unit.
 func (u *cmdUnit) Poll(ctx context.Context) (instancectl.CmdStatus, error) {
-	if u.rt.Runtime == registry.RuntimeRootfsV1 {
-		rc, err := u.b.rootfsControl()
+	switch u.role {
+	case instancectl.RoleCmd:
+		if u.rt.Runtime == registry.RuntimeRootfsV1 {
+			rc, err := u.b.rootfsControl()
+			if err != nil {
+				return instancectl.CmdStatus{}, fmt.Errorf("%s: %w", u.rt.Host, err)
+			}
+			return rc.CmdStatusRootfs(ctx, u.rt.Host, u.inv)
+		}
+		return u.b.Control.CmdStatus(ctx, u.rt.Host, u.inv)
+	case instancectl.RoleTTY:
+		tc, err := u.b.ttyControl()
 		if err != nil {
 			return instancectl.CmdStatus{}, fmt.Errorf("%s: %w", u.rt.Host, err)
 		}
-		return rc.CmdStatusRootfs(ctx, u.rt.Host, u.inv)
+		if u.rt.Runtime == registry.RuntimeRootfsV1 {
+			return tc.TTYStatusRootfs(ctx, u.rt.Host, u.inv)
+		}
+		return tc.TTYStatus(ctx, u.rt.Host, u.inv)
 	}
-	return u.b.Control.CmdStatus(ctx, u.rt.Host, u.inv)
+	return instancectl.CmdStatus{}, fmt.Errorf("%s: role %q is no one-shot unit", u.rt.Host, u.role)
 }
 
-// StopAndSettle is one attempt at the proof: the cmd role stopped (through
-// the rootfs verb for a rootfs row, stopRole), then the cgroup of the unit
-// that ran waited empty, then both streams read to their end. The
-// streams are drained only once the unit is proven gone, so a unit that
-// outlives a failed attempt keeps its output flowing to the next one.
+// StopAndSettle is one attempt at the proof: the unit's role stopped
+// (through the rootfs verb for a rootfs row, stopRole), then the cgroup of
+// the unit that ran waited empty, then both streams read to their end, or
+// a session's handoff and master closed. The streams are drained, and the
+// master closed, only once the unit is proven gone, so a unit that
+// outlives a failed attempt keeps its output flowing to the next one and
+// its terminal open.
 func (u *cmdUnit) StopAndSettle(ctx context.Context) error {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if u.proven {
 		return nil
 	}
+	if !instancectl.OneShot(u.role) {
+		return fmt.Errorf("%s: role %q is no one-shot unit", u.rt.Host, u.role)
+	}
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), instancectl.DeadlineControl)
-	stopErr := u.b.stopRole(sctx, u.rt, instancectl.RoleCmd, 0)
+	stopErr := u.b.stopRole(sctx, u.rt, u.role, 0)
 	cancel()
 	wctx, wcancel := context.WithTimeout(context.WithoutCancel(ctx), actStopTimeout)
-	emptyErr := u.b.waitRoleCgroupEmpty(wctx, u.rt, instancectl.RoleCmd)
+	emptyErr := u.b.waitRoleCgroupEmpty(wctx, u.rt, u.role)
 	wcancel()
 	if err := errors.Join(stopErr, emptyErr); err != nil {
 		return err
 	}
-	if err := errors.Join(u.out.Drain(cmdDrainBound), u.errs.Drain(cmdDrainBound)); err != nil {
+	if err := u.io.settle(); err != nil {
 		return err
 	}
 	u.proven = true

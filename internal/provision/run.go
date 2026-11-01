@@ -245,6 +245,22 @@ func RunPick(id, box, boot string, deadline time.Time) func(*Record) error {
 	}
 }
 
+// RunPickBefore is RunPick that refuses, with ErrRunConflict, a queued run
+// whose pickup deadline has passed: the record's own (set at admission) or
+// by, a grant's pickup deadline, when not zero. now is read inside the
+// mutation, so a retried CAS asks again (rootfs apps Plan 6 Task 16, R1 P1:
+// the console's run relay picks only within the signed pickup window).
+func RunPickBefore(id, box, boot string, deadline, by time.Time, now func() time.Time) func(*Record) error {
+	pick := RunPick(id, box, boot, deadline)
+	return func(rec *Record) error {
+		t := now()
+		if r := rec.ActiveRun; r != nil && r.ID == id && r.State == RunQueued && (t.After(r.Deadline) || (!by.IsZero() && t.After(by))) {
+			return fmt.Errorf("%w: run %s is past its pickup deadline", ErrRunConflict, id)
+		}
+		return pick(rec)
+	}
+}
+
 // RunCancelTransition cancels: queued becomes cancelled, which is terminal,
 // so no box ever launches it; picked becomes cancel, and the owning box
 // stops the unit (run spec §5.7). cancel stays cancel.
@@ -290,6 +306,20 @@ func RunFinish(id string) func(*Record) error {
 		r.State = RunDone
 		rec.ActiveRun = &r
 		return nil
+	}
+}
+
+// RunFinishBy is RunFinish for a run the record names as picked by box
+// under boot (the box's agent boot): the box's own finish, and the console
+// run relay's on the box's behalf (rootfs apps Plan 6 Task 16). RunFinish
+// itself does not check who picked the run.
+func RunFinishBy(id, box, boot string) func(*Record) error {
+	finish := RunFinish(id)
+	return func(rec *Record) error {
+		if r := rec.ActiveRun; r == nil || r.ID != id || r.Box != box || r.BootID != boot {
+			return fmt.Errorf("%w: the record does not name run %s as this box's", ErrRunConflict, id)
+		}
+		return finish(rec)
 	}
 }
 

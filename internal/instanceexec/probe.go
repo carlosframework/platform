@@ -72,10 +72,16 @@ type probeEnv struct {
 
 	// The terminal devices PrivateDevices= carries into a private /dev
 	// (Plan 2 deviation 8): devPts is /dev/pts, and openPtmx opens
-	// /dev/ptmx (O_RDWR|O_NOCTTY) and closes it at once. Read by the
-	// rootfs probe's pts-private line; Plan 6 adds it to this probe.
+	// /dev/ptmx (O_RDWR|O_NOCTTY) and closes it at once. Read by both
+	// probes' pts-private line (rootfs Plan 6 added the binary one).
 	devPts   string
 	openPtmx func() error
+	// ptsEnforced is the installed probe unit's advertisement that its
+	// namespace hides /dev/pts (instancectl.ProbePtsPrivateEnv). The
+	// binary probe's pts-private line is enforced only when it is set; a
+	// new binary under an old unit during a roll reports it unverified.
+	// The rootfs probe ignores it and always enforces.
+	ptsEnforced bool
 	// boxAddrs is instancectl.BoxAddrsPath: root's list of the box's own
 	// interface addresses, one per line, which the box-addr line must find
 	// closed (#367). Both probes read it.
@@ -141,6 +147,13 @@ func productionProbeEnv() probeEnv {
 		abstractScoped: realAbstractCheck,
 		selfCgroup:     ownCgroupDir,
 		ioEnforced:     ioWeightEnforced,
+
+		// The pts-private line (rootfs Plan 6, PF-8): the namespace block
+		// hides /dev/pts, and these are what the line reads. openPtmx is
+		// the real open on Linux and the !linux stub elsewhere.
+		devPts:      "/dev/pts",
+		openPtmx:    openPtmx,
+		ptsEnforced: os.Getenv(instancectl.ProbePtsPrivateEnv) == "1",
 
 		boxAddrs: instancectl.BoxAddrsPath,
 		mmapWX:   realMmapWX,
@@ -244,6 +257,17 @@ func runChecks(e probeEnv) instancectl.ProbeReport {
 	controlUnreachableCheck(e, v)
 	etcCarlosCheck(e, v)
 	shmPrivateCheck(e, v)
+	// The host's terminals are out of reach (rootfs Plan 6): the block's
+	// TemporaryFileSystem=/dev/pts:ro, as in the rootfs probe. Enforced
+	// only under a probe unit that advertises the line: a roll replaces
+	// the binary before the units, and an old unit's namespace still
+	// shows the host's /dev/pts (Task 5 fix round 1).
+	if e.ptsEnforced {
+		detail, ok = ptsPrivate(e)
+		v.pass("pts-private", detail, ok)
+	} else {
+		v.add("pts-private", "unverified", "the probe unit does not set "+instancectl.ProbePtsPrivateEnv+"=1 (installed before /dev/pts:ro); not checked")
+	}
 	symlinkChecks(e, v)
 	imdsChecks(e, v)
 

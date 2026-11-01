@@ -19,6 +19,7 @@ type cmdSwapBackend struct {
 	*fakeSwapBackend
 	cmu     sync.Mutex
 	unit    *fakeCmdUnit
+	ttyUnit *fakeCmdUnit // a session's (spec.TTY set) unit
 	specs   []CmdSpec
 	gate    chan struct{} // when set, StartCmd blocks until it closes
 	entered chan struct{} // when set, closed as StartCmd is entered
@@ -42,6 +43,9 @@ func (b *cmdSwapBackend) StartCmd(_ context.Context, _ registry.Route, spec CmdS
 	b.cmu.Lock()
 	defer b.cmu.Unlock()
 	b.specs = append(b.specs, spec)
+	if spec.TTY != nil {
+		return b.ttyUnit, nil
+	}
 	return b.unit, nil
 }
 
@@ -55,7 +59,7 @@ func newCmdSwapFixture(t *testing.T) (*swapFixture, *cmdSwapBackend) {
 	t.Helper()
 	var cb *cmdSwapBackend
 	f := newSwapFixtureOn(t, func(b *fakeSwapBackend) Backend {
-		cb = &cmdSwapBackend{fakeSwapBackend: b, unit: &fakeCmdUnit{}}
+		cb = &cmdSwapBackend{fakeSwapBackend: b, unit: &fakeCmdUnit{}, ttyUnit: &fakeCmdUnit{term: &fakeTerminal{}}}
 		return cb
 	})
 	f.b.layoutFn = func(registry.Route) (Layout, string) { return LayoutNested, "" }
@@ -550,4 +554,98 @@ func TestARunWhoseBuildRecordFailsOrIsOvertakenNeverStarts(t *testing.T) {
 			t.Fatal("the cancelled run is still attached")
 		}
 	})
+}
+
+// Rootfs apps Plan 6 Task 9: a session on a generation a swap retires is
+// interrupted and settled as a run is (interruptCmdsLocked), and reads
+// why. Its interruption's settle fails once: the retired build stays
+// pinned in the generations file, a run is still admitted beside it (the
+// session holds the tty unit, not the cmd unit), and the sweeps alone
+// retry the settle while the instance stays awake, prove it and drop the
+// pin. The cmd unit is never touched.
+func TestASessionIsInterruptedWhenItsGenerationRetires(t *testing.T) {
+	t.Parallel()
+	f, cb := newCmdSwapFixture(t)
+	path := release.GenerationsPath(t.TempDir())
+	f.a.GenerationsFile = path
+	cb.ttyUnit.setSettleErr(errors.New("instance control: 502 mid-roll"))
+	h, err := f.a.RunCmd(context.Background(), testRoute(f.host), sessionSpec("ses_a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g := f.a.runGenOf(h); g.N != f.incumbent.N {
+		t.Fatalf("the session was admitted against %+v, want the incumbent", g)
+	}
+	at := f.attempt(ModeOverlap)
+	at.Cause = CauseRelease
+	if res := f.a.Swap(context.Background(), at, f.newest); res.Outcome != SwapDone {
+		t.Fatalf("Swap = %+v", res)
+	}
+	waitFor(t, "the interruption's failed stop", func() bool {
+		n, _ := cb.ttyUnit.stopped()
+		return n == 1 && h.(*cmdRun).h.settlingDone()
+	})
+	if why, at := h.Interrupted(); why != StopRelease || at.IsZero() {
+		t.Fatalf("Interrupted() = %q at %v, want %q", why, at, StopRelease)
+	}
+	pinned := func() bool {
+		if err := f.a.persistGenerations(); err != nil {
+			t.Fatal(err)
+		}
+		return slices.Contains(readPinPaths(t, path, f.host), f.incumbent.StagedPath)
+	}
+	if !pinned() {
+		t.Fatal("the retired build lost its pin while its session was unproven")
+	}
+	run, err := f.a.RunCmd(context.Background(), testRoute(f.host), CmdSpec{RunID: "run_b"})
+	if err != nil {
+		t.Fatalf("a run beside the unproven session: %v", err)
+	}
+	if err := run.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	run.Release()
+	cb.ttyUnit.setSettleErr(nil)
+	f.clk.advance(actStopTimeout)
+	f.a.sweepOnce()
+	waitFor(t, "the sweep's retry proving the session stopped", func() bool { return h.(*cmdRun).h.provenSettled() })
+	waitFor(t, "the pin released", func() bool { return !pinned() })
+	if f.a.entryCount() != 1 {
+		t.Fatal("interrupting the session stopped the instance")
+	}
+	if n, _ := cb.unit.stopped(); n != 1 {
+		t.Fatalf("the cmd unit was stopped %d times, want once (the run's own Stop)", n)
+	}
+	h.Release()
+}
+
+// A session's start in flight refuses an overlap swap's admission, as a
+// run's does (merge ruling M2): the session execs its generation's build.
+func TestASessionStartInFlightRefusesAnOverlapSwap(t *testing.T) {
+	f, cb := newCmdSwapFixture(t)
+	cb.gate, cb.entered = make(chan struct{}), make(chan struct{})
+	entered := cb.entered
+	type ran struct {
+		h   CmdHandle
+		err error
+	}
+	done := make(chan ran, 1)
+	go func() {
+		h, err := f.a.RunCmd(context.Background(), testRoute(f.host), sessionSpec("ses_a"))
+		done <- ran{h, err}
+	}()
+	<-entered
+	res := f.a.Swap(context.Background(), f.attempt(ModeOverlap), f.newest)
+	if res.Outcome != SwapAbandoned || !strings.Contains(res.Reason, errSwapBusy.Error()) || res.Executed {
+		t.Fatalf("Swap during the session's start = %+v, want abandoned as busy with nothing run", res)
+	}
+	close(cb.gate)
+	r := <-done
+	if r.err != nil {
+		t.Fatal(r.err)
+	}
+	if err := r.h.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	r.h.Release()
 }

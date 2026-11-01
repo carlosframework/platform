@@ -1,0 +1,12 @@
+{
+  "schema": 2,
+  "host": "shop.example.com",
+  "argv": null,
+  "env": [
+    "CARLOS_DB=$ROOT/data/instances/shop.example.com/shop.example.com.db",
+    "CARLOS_SOCKET=$ROOT/run/instances/shop.example.com/app.sock",
+    "SHOP_MODE=live"
+  ],
+  "runtime": "rootfs-v1",
+  "process": "release"
+}
