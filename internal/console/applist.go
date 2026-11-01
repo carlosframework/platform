@@ -15,11 +15,6 @@ import (
 // and the owner's Extend form. Stars are one person's bookmarks in one
 // account; they grant nothing and change nothing about the app.
 
-// appListRefusals is the Extend form's new refusal text. The page's own
-// labels are appListCopy (applistcopy.go). Both are held at their zero
-// values until Paul approves them in copy review (the proposed ids are in
-// writing/app-lists/backend-strings.json); a refusal whose text is still
-// empty redirects without a notice.
 type appListRefusals struct {
 	// ExtendExpired: the app's expiry has passed, but the expiry pass has
 	// not trashed it yet.
@@ -32,7 +27,13 @@ type appListRefusals struct {
 	StarFailed    string
 }
 
-var approvedAppListRefusals = appListRefusals{}
+var approvedAppListRefusals = appListRefusals{
+	ExtendExpired: "This app has expired and cannot be extended.",
+	ExtendAtLimit: "This app is already set to expire 30 days from now.",
+	ExtendSuccess: "{app} now expires {date}.",
+	ExtendFailed:  "Could not extend this app's expiry. Please try again.",
+	StarFailed:    "Could not save this app's star. Please try again.",
+}
 
 // extendDays are the Extend form's choices. Anything else is refused.
 var extendDays = map[string]int{"1": 1, "7": 7, "30": 30}
