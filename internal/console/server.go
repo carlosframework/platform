@@ -1887,6 +1887,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// Account-scoped and explicit: /a/<sqid>/apps/<app> rather than
 	// account-by-session, so a link a teammate opens lands where you meant.
 	s.registerRoute("GET /a/{sqid}/{$}", s.handleAccountHome)
+	s.registerRoute("GET /a/{sqid}/index", s.handleAccountIndex)
 	s.registerRoute("GET /a/{sqid}/fleet", s.handleAccountFleetTab)
 	s.registerRoute("GET /a/{sqid}/fleet/byo", s.handleFleetBYO)
 	s.registerRoute("GET /a/{sqid}/team", s.handleTeam)
@@ -1925,6 +1926,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.registerRoute("POST /a/{sqid}/apps/new", s.handleNewApp)
 	s.registerRoute("POST /a/{sqid}/apps/new/region", s.handleNewAppRegion)
 	s.registerRoute("GET /a/{sqid}/apps/{app}", s.handleApp)
+	s.registerRoute("GET /a/{sqid}/apps/{app}/index", s.handleAppIndex)
 	s.registerRoute("GET /a/{sqid}/apps/{app}/releases", s.handleAppReleases)
 	// The retired Deployments tab: Live now on the Releases page took its
 	// table. accountApp's gates run before the 303.
@@ -1965,6 +1967,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.registerRoute("GET /a/{sqid}/apps/{app}/activity", s.handleAppActivity)
 	s.registerRoute("GET /a/{sqid}/apps/{app}/settings", s.handleAppSettings)
 	s.registerRoute("GET /a/{sqid}/apps/{app}/settings/{section}", s.handleAppSettings)
+	s.registerRoute("GET /a/{sqid}/apps/{app}/settings/index", s.handleAppSettingsIndex)
 	// The pipeline settings page (pipelinepage.go, release pipelines v2 §5)
 	// is the Settings tab's Release pipeline section; the old GET answers
 	// with a 303 to it, after accountApp's gates. POST goes through the same
@@ -2043,6 +2046,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// (discussion #219, item 4).
 	s.registerRoute("GET /invite/{token}", s.handleInvitePage)
 	s.registerRoute("POST /invite/{token}", s.handleAcceptInvite)
+	s.registerRoute("GET /accounts", s.handleAccountsIndex)
 	s.registerRoute("GET /accounts/new", s.handleNewAccountForm)
 	// The upgrade entry the public pricing page links to (billingpage.go,
 	// plans 6b Call 1): signed out, the front door with next; signed in,
@@ -2363,6 +2367,10 @@ type page struct {
 
 	ActiveTab string // app pages: "overview" | "releases" | "instances" | "activity" | "settings"
 	AppName   string // app pages: the {app} segment, for the tab bar and eyebrow
+	// IndexOf marks a phone index page (mobilenav.go): "accounts", "account", "app" or
+	// "settings"; "" on every other page.
+	IndexOf      string
+	MobileParent *navLink
 
 	// The signed-out front page and "Check your email" (emailsignin.go).
 	// Prefill is the address the form starts with; Next the safe local path
@@ -3165,7 +3173,7 @@ func (s *Server) handleNewAccountForm(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/", http.StatusFound)
 		return
 	}
-	p := page{Title: "New account", Address: addr, CSRF: raw}
+	p := page{Title: "New account", Address: addr, CSRF: raw, MobileParent: &navLink{Label: "Accounts", Href: "/accounts#nav-new"}}
 	p.Flash, p.FlashErr = s.takeFlash(w, r)
 	if accts, err := s.store.AccountsFor(addr); err != nil {
 		log.Printf("console: switcher: %v", err)
@@ -5460,6 +5468,7 @@ func (s *Server) handleNewAppForm(w http.ResponseWriter, r *http.Request) {
 	p := s.accountPage(w, r, addr, raw, acct, role)
 	p.Title = "Create an app"
 	p.ActiveNav = "apps"
+	p.mobileParentSection("apps")
 	p.RegionPicker = s.newAppPicker(r.Context(), s.personIP(r))
 	p.NewAppAnalytics = s.newAppAnalytics(r.Context(), acct.Sqid)
 	s.render(w, http.StatusOK, "app_new", p)

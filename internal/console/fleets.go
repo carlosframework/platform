@@ -1464,6 +1464,7 @@ func (s *Server) handleFleetPage(w http.ResponseWriter, r *http.Request) {
 	p := s.accountPage(w, r, addr, raw, acct, role)
 	p.Title = fleet.Name
 	p.ActiveNav = "fleet"
+	p.mobileParentSection("fleet")
 	p.FleetDetail = fleet
 	boxes, apps, warn := s.loadFleetPage(r.Context(), reg, acct, fleet)
 	p.FleetBoxes = boxes

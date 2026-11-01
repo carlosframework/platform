@@ -1,0 +1,17 @@
+{{define "nav_index"}}{{template "top" .}}
+{{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
+{{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
+{{if or (eq .IndexOf "account") (eq .IndexOf "accounts")}}
+<h1 id="index-title">{{if eq .IndexOf "accounts"}}Accounts{{else}}{{.Account.Name}}{{end}}</h1>
+<nav class="index-nav" aria-labelledby="index-title">
+{{else}}
+<div class="pagehead">
+  <p class="eyebrow">App · {{.Account.Name}}</p>
+  <h1>{{if eq .IndexOf "settings"}}Settings{{else}}{{.AppName}}{{end}}</h1>
+</div>
+<nav class="index-nav" aria-label="{{if eq .IndexOf "settings"}}Settings sections{{else}}App sections{{end}}">
+{{end}}
+  {{range .IndexLinks}}<a id="nav-{{.Key}}" href="{{.Href}}">{{.Label}}</a>
+  {{end}}
+</nav>
+{{template "bottom" .}}{{end}}

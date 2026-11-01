@@ -7,20 +7,53 @@
 {{if .Apps}}
   <h1>Apps</h1>
 </div>
-<div class="tablewrap">
-<table>
-  <tr><th scope="col">App</th><th scope="col">Running at</th><th scope="col">{{$.RegionCopy.PickerLabel}}</th><th scope="col">Health</th><th scope="col">{{$.StatusCopy.ObservedLabel}}</th></tr>
+<div class="tablewrap app-list">
+<table role="table">
+  <tr class="app-head" role="row"><th role="columnheader" scope="col">App</th><th role="columnheader" scope="col">Running at</th><th role="columnheader" scope="col">{{$.RegionCopy.PickerLabel}}</th><th role="columnheader" scope="col">Health</th><th role="columnheader" scope="col">{{$.StatusCopy.ObservedLabel}}</th></tr>
   {{range .Apps}}
-  <tr>
-    <td><a href="{{$.Nav}}/apps/{{.App}}">{{.App}}</a></td>
-    <td>{{if .URL}}<a href="https://{{.URL}}">{{.URL}}</a>{{else}}—{{end}}</td>
-    <td>{{if .Region.Known}}{{.Region.Text}}{{range .Elsewhere}}<br><span class="small">{{.Line}}</span>{{end}}{{else}}—{{end}}</td>
-    <td><span class="chip chip-health-{{.Verdict}}">{{.VerdictLabel}}</span></td>
-    <td>{{if .Deployment.Mixed}}{{$.StatusCopy.Mixed}}{{else if .Deployment.UniformVersion}}<code>{{.Deployment.UniformVersion}}</code>{{else}}—{{end}}{{if .CanaryN}} <span class="chip chip-canary">{{.CanaryN}} test version{{if ne .CanaryN 1}}s{{end}}</span>{{end}}</td>
+  <tr role="row" data-app-row>
+    <td role="cell" class="app-name"><a href="{{$.Nav}}/apps/{{.App}}">{{.App}}</a></td>
+    <td role="cell" class="app-host">{{if .URL}}<a href="https://{{.URL}}">{{.URL}}</a>{{else}}—{{end}}</td>
+    <td role="cell" class="app-region">{{if .Region.Known}}{{.Region.Text}}{{range .Elsewhere}}<br><span class="small">{{.Line}}</span>{{end}}{{else}}—{{end}}</td>
+    <td role="cell" class="app-health"><span class="chip chip-health-{{.Verdict}}">{{.VerdictLabel}}</span></td>
+    <td role="cell" class="app-observed{{if not (or .Deployment.Mixed .Deployment.UniformVersion .CanaryN)}} app-empty{{end}}"><span class="app-meta-label">{{$.StatusCopy.ObservedLabel}}</span>{{if .Deployment.Mixed}}{{$.StatusCopy.Mixed}}{{else if .Deployment.UniformVersion}}<code>{{.Deployment.UniformVersion}}</code>{{else}}—{{end}}{{if .CanaryN}} <span class="chip chip-canary">{{.CanaryN}} test version{{if ne .CanaryN 1}}s{{end}}</span>{{end}}</td>
   </tr>
   {{end}}
 </table>
 </div>
+<style>
+.app-list .app-meta-label { display: none; }
+.app-list tr[data-app-row] { position: relative; }
+.app-list .app-name a::after { content: ""; position: absolute; inset: 0; z-index: 1; border-radius: var(--rst-radius-sm); }
+.app-list .app-name a:focus-visible { outline: none; }
+.app-list .app-name a:focus-visible::after { outline: 2px solid var(--accent); outline-offset: -2px; }
+.app-list .app-host a { position: relative; z-index: 2; }
+@media (hover: hover) {
+  .app-list tr[data-app-row]:has(.app-name a:hover) { background: var(--accent-soft); }
+}
+@media (max-width: 800px) {
+.tablewrap.app-list { overflow: visible; }
+.tablewrap.app-list > table { display: block; width: 100%; margin: 0; }
+.tablewrap.app-list > table > tbody { display: block; }
+.tablewrap.app-list tr.app-head { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.tablewrap.app-list tr[data-app-row] { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-areas: "name name" "host host" "health region" "observed observed"; gap: 4px 12px; padding: 12px 16px; border-bottom: 1px solid var(--rule); }
+.tablewrap.app-list > table > tbody > tr[data-app-row]:last-child { border-bottom: 0; }
+.tablewrap.app-list > table tr[data-app-row] > td { display: block; min-width: 0; margin: 0; padding: 0; border: 0; overflow-wrap: anywhere; white-space: normal; }
+.tablewrap.app-list > table tr[data-app-row] > td.app-name { grid-area: name; padding-left: 0; font-size: 17px; line-height: 24px; font-weight: 600; }
+.tablewrap.app-list td.app-name a, .tablewrap.app-list td.app-host a { display: inline-flex; align-items: center; max-width: 100%; min-height: 44px; overflow-wrap: anywhere; }
+.tablewrap.app-list td.app-name a { font-size: 17px; font-weight: 600; text-decoration: none; }
+.tablewrap.app-list > table tr[data-app-row] > td.app-host { grid-area: host; font-size: 13px; line-height: 1.4; color: var(--muted); }
+.tablewrap.app-list > table tr[data-app-row] > td.app-health { grid-area: health; align-self: center; font-size: 12px; line-height: 20px; }
+.tablewrap.app-list .app-health .chip { display: inline-flex; align-items: center; max-width: 100%; margin: 0; padding: 0; border: 0; border-radius: 0; background: none; font: 400 12px/20px var(--sans); }
+.tablewrap.app-list .app-health .chip::before { flex: none; margin: 0 6px 0 0; }
+.tablewrap.app-list .app-health .chip-health-attention { color: var(--warn, #a6790f); }
+.tablewrap.app-list .app-health .chip-health-attention::before { background: var(--warn, #a6790f); }
+.tablewrap.app-list > table tr[data-app-row] > td.app-region { grid-area: region; align-self: center; justify-self: end; text-align: right; font-size: 12px; line-height: 20px; color: var(--muted); }
+.tablewrap.app-list > table tr[data-app-row] > td.app-observed { grid-area: observed; font-size: 12px; line-height: 20px; }
+.tablewrap.app-list .app-meta-label { display: inline; margin-right: 6px; font-size: 12px; color: var(--muted); }
+.tablewrap.app-list > table tr[data-app-row] > td.app-empty { display: none; }
+}
+</style>
 {{else}}
   <h1>Welcome to {{.ConsoleName}}</h1>
 </div>

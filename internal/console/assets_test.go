@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -356,6 +357,36 @@ func TestStaticIsNotMeasured(t *testing.T) {
 	for _, g := range fx.srv.PerfGroups() {
 		if strings.Contains(g.Screen, "/static/") {
 			t.Errorf("a static asset was measured: group %+v", g)
+		}
+	}
+}
+
+func TestFiestaInlineThemeMatchesVersion(t *testing.T) {
+	b, err := staticFS.ReadFile("static/fiesta/VERSION")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pin map[string]string
+	if err := json.Unmarshal(b, &pin); err != nil {
+		t.Fatal(err)
+	}
+	theme, err := tmplFS.ReadFile("templates/fiesta.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	license, err := staticFS.ReadFile("static/fiesta/LICENSE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := strings.TrimSuffix(strings.TrimPrefix(string(theme), "{{define \"fiesta_day\"}}\n"), "\n{{end}}\n")
+	for key, content := range map[string][]byte{
+		"template_sha256": theme,
+		"source_sha256":   []byte(source),
+		"license_sha256":  license,
+	} {
+		sum := sha256.Sum256(content)
+		if got := hex.EncodeToString(sum[:]); got != pin[key] {
+			t.Errorf("%s: got %s, VERSION records %s", key, got, pin[key])
 		}
 	}
 }

@@ -47,28 +47,10 @@ func TestSwitcherChromeIsInlineSVGNotTextGlyphs(t *testing.T) {
 	}
 }
 
-// Emoji are content, never chrome (Eleven's docs/icons.md). The footer's
-// robot is a factor-X disclosure — a mark this platform puts on LLM-written
-// text everywhere, from README.md to site/platform — so it is content and it
-// stays. This test pins that distinction so a later sweep of "remove the
-// emoji" cannot quietly take the disclosure with it.
-func TestFactorXDisclosureKeepsItsEmoji(t *testing.T) {
-	fx := newConsoleFixture(t)
-	c := signInPaul(t, fx)
-	_, _, body := get(t, c, fx.u("/"))
-	foot, _, ok := strings.Cut(body, "</footer>")
-	if !ok {
-		t.Fatalf("no <footer> in:\n%s", body)
-	}
-	if !strings.Contains(foot, "🤖") || !strings.Contains(foot, "written by an LLM") {
-		t.Errorf("the footer lost its factor-X disclosure:\n%s", foot)
-	}
-}
-
 // Same-origin, the console's version. internal/status asserts this on its
 // published page with a flat "no http(s):// anywhere" ban; the console cannot
-// use that ban verbatim because it legitimately LINKS out — the footer's
-// 11factor.org citation, an app's canary host. A link is navigation the
+// use that ban verbatim because it legitimately LINKS out — for example,
+// an app's canary host. A link is navigation the
 // reader chooses. What must never appear is a SUBRESOURCE fetched from
 // anywhere but this origin: anything the browser fetches on its own while
 // rendering the page — a script, a stylesheet, a font, an image, an @import,

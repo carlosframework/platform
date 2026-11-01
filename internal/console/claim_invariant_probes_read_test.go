@@ -174,6 +174,7 @@ func claimInvitePageProbe() claimProbe {
 }
 
 var claimReadProbes = map[string]claimProbe{
+	"route GET /accounts": claimPageRead(nil, "/accounts", `id="index-title">Accounts</h1>`),
 	// ---- methodless ----
 	"route /api/economics/backhaul": claimAPIRead(nil, "/api/economics/backhaul", `"period"`, `"accounts"`),
 	"route /fleet/architecture":     claimPageRead(nil, "/fleet/architecture", "<h1>Architecture</h1>"),
@@ -188,6 +189,7 @@ var claimReadProbes = map[string]claimProbe{
 	"route GET /a/{sqid}/apps/{app}/availability":     claimPageRead(nil, "/a/bab/apps/titogo/availability", "titogo"),
 	"route GET /a/{sqid}/apps/{app}/deployments":      claimRedirectRead("/a/bab/apps/kass/deployments", http.StatusSeeOther, "/a/bab/apps/kass/releases"),
 	"route GET /a/{sqid}/apps/{app}/errors":           claimPageRead(nil, "/a/bab/apps/titogo/errors", "titogo"),
+	"route GET /a/{sqid}/apps/{app}/index":            claimPageRead(nil, "/a/bab/apps/kass/index", `id="nav-overview"`, "kass"),
 	"route GET /a/{sqid}/apps/{app}/instances":        claimPageRead(nil, "/a/bab/apps/kass/instances", "kass.carlosapp.dev"),
 	"route GET /a/{sqid}/apps/{app}/instances/{host}": claimPageRead(nil, "/a/bab/apps/kass/instances/kass.carlosapp.dev", "kass.carlosapp.dev"),
 	"route GET /a/{sqid}/apps/{app}/logs":             claimPageRead(nil, "/a/bab/apps/titogo/logs", "titogo"),
@@ -199,10 +201,13 @@ var claimReadProbes = map[string]claimProbe{
 	"route GET /a/{sqid}/apps/{app}/settings":         claimPageRead(nil, "/a/bab/apps/titogo/settings", "titogo"),
 	"route GET /a/{sqid}/apps/{app}/settings/{section}": claimPageRead(nil, "/a/bab/apps/titogo/settings/general",
 		"/apps/titogo/control-plane/set"),
+	"route GET /a/{sqid}/apps/{app}/settings/index": claimPageRead(nil, "/a/bab/apps/titogo/settings/index",
+		`id="nav-general"`),
 	"route GET /a/{sqid}/billing":        claimPageRead(claimBillingWorld, "/a/bab/billing", "<h1>"+billingCopy["page.title"]+"</h1>"),
 	"route GET /a/{sqid}/fleet":          claimPageRead(claimWorldFleet, "/a/bab/fleet", "pi"),
 	"route GET /a/{sqid}/fleet/byo":      claimPageRead(nil, "/a/bab/fleet/byo", "<h1>Bring your own fleet</h1>"),
 	"route GET /a/{sqid}/fleets/{fleet}": claimPageRead(claimWorldFleet, "/a/bab/fleets/pi", "<h1>pi</h1>"),
+	"route GET /a/{sqid}/index":          claimPageRead(nil, "/a/bab/index", `id="nav-apps"`),
 	"route GET /a/{sqid}/settings":       claimPageRead(nil, "/a/bab/settings", "<h1>Account settings</h1>"),
 	"route GET /a/{sqid}/plan/keep":      claimPageRead(claimWorldLapse, "/a/bab/plan/keep", "<h1>Choose what stays</h1>"),
 	"route GET /a/{sqid}/team":           claimPageRead(nil, "/a/bab/team", "<h1>Team</h1>", claimFxOwner),

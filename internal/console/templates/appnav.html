@@ -2,6 +2,7 @@
 <div class="pagehead">
   <p class="eyebrow">App · {{.Account.Name}}</p>
   <h1>{{.AppName}}</h1>
+  {{with .MobileTitle}}<h1 class="mobile-title">{{.}}</h1>{{end}}
   {{if not .ExpiresAt.IsZero}}
   <p class="small">Temporary. It moves to the Trash on {{fmtTime .ExpiresAt}}, and is deleted 3 days after that.</p>
   <form method="post" action="{{.Base}}/apps/{{.AppName}}/keep">
@@ -11,15 +12,7 @@
   {{end}}
 </div>
 <nav class="tabs" aria-label="App sections">
-  <a href="{{.Nav}}/apps/{{.AppName}}"{{if eq .ActiveTab "overview"}} aria-current="page"{{end}}>Overview</a>
-  <a href="{{.Nav}}/apps/{{.AppName}}/instances"{{if eq .ActiveTab "instances"}} aria-current="page"{{end}}>Running</a>
-  <a href="{{.Nav}}/apps/{{.AppName}}/releases"{{if eq .ActiveTab "releases"}} aria-current="page"{{end}}>{{.DeploymentsCopy.Title}}</a>
-  <a href="{{.Nav}}/apps/{{.AppName}}/logs"{{if eq .ActiveTab "logs"}} aria-current="page"{{end}}>Logs</a>
-  <a href="{{.Nav}}/apps/{{.AppName}}/errors"{{if eq .ActiveTab "errors"}} aria-current="page"{{end}}>Errors</a>
-  <a href="{{.Nav}}/apps/{{.AppName}}/availability"{{if eq .ActiveTab "availability"}} aria-current="page"{{end}}>Availability</a>
-  <a href="{{.Nav}}/apps/{{.AppName}}/analytics"{{if eq .ActiveTab "analytics"}} aria-current="page"{{end}}>Analytics</a>
-  <a href="{{.Nav}}/apps/{{.AppName}}/protection"{{if eq .ActiveTab "protection"}} aria-current="page"{{end}}>Protection</a>
-  <a href="{{.Nav}}/apps/{{.AppName}}/activity"{{if eq .ActiveTab "activity"}} aria-current="page"{{end}}>Activity</a>
-  <a href="{{.Nav}}/apps/{{.AppName}}/settings"{{if eq .ActiveTab "settings"}} aria-current="page"{{end}}>Settings</a>
+  {{range .AppLinks}}<a href="{{.Href}}"{{if .Current}} aria-current="page"{{end}}>{{.Label}}</a>
+  {{end}}
 </nav>
 {{end}}
