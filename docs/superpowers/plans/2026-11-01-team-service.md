@@ -1,7 +1,9 @@
 # Team service implementation plan
 
 Status: independently reviewed; ready for the bounded local prototype.
-No implementation has started. Live milestones retain their explicit gates.
+The local execution core and fixture workflow are implemented on the prototype
+branch; independent code review and the full gate are in progress. Live
+milestones retain their explicit gates.
 Spec: [team service design](../specs/2026-11-01-team-service-design.md).
 
 This plan is for implementation agents. Complete one milestone before
@@ -14,6 +16,59 @@ Execution order: first M0, M1 and M5's fixture workflow, exposed through a
 local test driver. This is the bounded prototype. M2, M3 and M4 gate the live
 pilot; console UI and real connections do not delay the first fixture result.
 The local driver is a test harness, not a shipped box-local `carlos` command.
+
+## Local prototype
+
+The first runnable slice is `internal/team`, with independent API contract
+checks in `internal/teamcontract`. It includes durable jobs/attempts, fenced
+actions, account/parent budgets, immutable evidence and fake provider/forge
+adapters. Run the visible workflow with:
+
+```sh
+go test ./internal/team -run TestFixture -count=1 -v
+```
+
+This runs software-fix and business-reconciliation fixtures plus rejection,
+uncertain-publication and recovery cases. It makes no external requests.
+The store is an internal library for trusted control-plane callers, not an
+authenticated network service. The first job fixes an account's budget and
+concurrency ceiling; subsequent job proposals cannot increase them. The
+prototype supports at most one child-job level. Conversation/memory storage,
+authenticated runner transport and real integrations remain M2-M4 work.
+Only records used by the local workflow are implemented in this first slice;
+the unused conversation/memory contracts land with their M3 consumers.
+
+The implementation review narrowed recovery before live adapters exist.
+An admitted action is never automatically dispatched again, even when an
+adapter reports an absent effect. Recovery can record a positive receipt;
+otherwise the outcome remains unknown and its reservation stays charged.
+A conservative audited settlement allows unrelated work to resume without
+claiming the uncertain action succeeded. Retrying an undispatched attempt
+remains supported.
+
+Schema 2 adds an external transaction position to detect snapshots restored
+within the same process incarnation. A process-shared guard covers the SQL
+commit and the following witness write, including replacement Open calls.
+If the witness write fails, that handle refuses further work. Startup repairs
+exactly one unpublished commit before advancing again; repeated process
+crashes cannot accumulate a larger gap. Reads also advance the position.
+
+Missing history, database rollback and other mismatches stay quarantined
+across reopens, even if no outstanding action survives in the snapshot.
+There is no automatic restore release or operator override in this slice.
+A hosted restore needs an explicit recovery protocol; the local witness is
+not a host-loss durability claim. Migration from schema 1 preserves records
+but remains quarantined until that recovery protocol exists. Store files,
+including the permanent lock file, require trusted local storage; hard-linked
+database aliases and restoring the witness together with the database are
+unsupported. The witness must remain outside the backup being restored.
+
+Before live adapters, bind evidence to authenticated runners, enforce provider
+request ceilings in the adapter, flag measured usage above its reservation,
+enforce elapsed job time beyond Claim, and implement supported waiting-state
+resolution. The review also records stricter check-count/provenance assertions,
+failed rework evidence consistency, numeric payload normalization and further
+business-fixture failure cases. These are follow-ups, not implemented claims.
 
 ## M0: contracts and integration fixtures
 
