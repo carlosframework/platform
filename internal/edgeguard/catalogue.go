@@ -104,7 +104,7 @@ var catalogueData []byte
 // removed or changed, so a log line can say which catalogue produced it. It
 // must equal the "# version N" line in catalogue.txt, and init panics if the
 // two disagree, so a rule edit that forgets one of them fails the tests.
-const Version = 1
+const Version = 2
 
 var (
 	rules []Rule

@@ -294,8 +294,8 @@ type Edge struct {
 	gzipOn bool
 	// guard is CARLOS_EDGE_PROTECT, read once in New: what the edge does
 	// with a request matching a hard or probe rule (guard.go). By default
-	// each rule's own mode, and in catalogue version 1 that is only ever to
-	// watch.
+	// each rule's own mode: from catalogue version 2 the hard tier blocks
+	// and the probe tier watches.
 	guard guardMode
 	// guardMint is mintRef, bound once in New: a method value taken per
 	// request would allocate for every guarded request, and most never

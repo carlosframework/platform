@@ -21,9 +21,10 @@ import (
 type guardMode uint8
 
 const (
-	// guardCatalogue, the default, does what each rule's own mode says. Every
-	// rule in catalogue version 1 watches or counts toward a burst, so by
-	// default nothing is blocked: a match is recorded with the app's answer.
+	// guardCatalogue, the default, does what each rule's own mode says. From
+	// catalogue version 2 the hard tier blocks; the probe tier watches and
+	// the burst rule counts, so their matches are recorded with the app's
+	// answer.
 	guardCatalogue guardMode = iota
 	// guardOff runs no check at all.
 	guardOff

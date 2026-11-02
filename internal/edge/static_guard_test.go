@@ -163,11 +163,12 @@ func TestStaticExplicitRedirectIsExistence(t *testing.T) {
 
 // A rewrite onto a file the hard tier names is not served as a rewrite: the
 // request path looked harmless, the file it would send is a leak. Watching
-// records it and serves the file; blocking answers with the guard's 404.
+// records it and serves the file; blocking (the default, and block mode)
+// answers with the guard's 404.
 func TestStaticRewriteToHardFile(t *testing.T) {
 	files := map[string]string{".env": "SECRET=1", "_redirects": "/download /.env 200\n"}
 
-	g := staticGuardEdge(t, guardCatalogue, files)
+	g := staticGuardEdge(t, guardWatch, files)
 	if w := g.get("/download"); w.Code != 200 || w.Body.String() != "SECRET=1" {
 		t.Fatalf("watch: %d %q, want the file served", w.Code, w.Body.String())
 	}
@@ -176,14 +177,16 @@ func TestStaticRewriteToHardFile(t *testing.T) {
 		t.Fatalf("watch: match %+v", m)
 	}
 
-	g = staticGuardEdge(t, guardBlock, files)
-	w := g.get("/download")
-	if w.Code != 404 || w.Header().Get("X-Carlos-Ref") == "" || w.Body.String() == "SECRET=1" {
-		t.Fatalf("block: %d ref %q body %q", w.Code, w.Header().Get("X-Carlos-Ref"), w.Body.String())
-	}
-	m = g.onlyMatch(t)
-	if m.Kind != reqrec.KindBlock || m.Tier != reqrec.TierHard || m.RuleID != "hard.secrets.env" || m.Ref != w.Header().Get("X-Carlos-Ref") {
-		t.Fatalf("block: match %+v", m)
+	for _, mode := range []guardMode{guardCatalogue, guardBlock} {
+		g = staticGuardEdge(t, mode, files)
+		w := g.get("/download")
+		if w.Code != 404 || w.Header().Get("X-Carlos-Ref") == "" || w.Body.String() == "SECRET=1" {
+			t.Fatalf("mode %d: %d ref %q body %q", mode, w.Code, w.Header().Get("X-Carlos-Ref"), w.Body.String())
+		}
+		m = g.onlyMatch(t)
+		if m.Kind != reqrec.KindBlock || m.Tier != reqrec.TierHard || m.RuleID != "hard.secrets.env" || m.Ref != w.Header().Get("X-Carlos-Ref") {
+			t.Fatalf("mode %d: match %+v", mode, m)
+		}
 	}
 }
 
@@ -240,11 +243,14 @@ func TestStaticRewriteKeepsProbeVerdict(t *testing.T) {
 // before the static handler runs. The handler must not file it a second time.
 func TestStaticHardAtEdgeOnce(t *testing.T) {
 	files := map[string]string{".env": "SECRET=1", "index.html": "home"}
-	for _, mode := range []guardMode{guardCatalogue, guardBlock} {
+	for _, mode := range []guardMode{guardWatch, guardCatalogue, guardBlock} {
 		g := staticGuardEdge(t, mode, files)
 		w := g.get("/.env")
-		if mode == guardBlock && w.Code != 404 {
-			t.Fatalf("block: status %d, want 404", w.Code)
+		if mode != guardWatch && w.Code != 404 {
+			t.Fatalf("mode %d: status %d, want 404", mode, w.Code)
+		}
+		if mode == guardWatch && (w.Code != 200 || w.Body.String() != "SECRET=1") {
+			t.Fatalf("watch: %d %q, want the file served", w.Code, w.Body.String())
 		}
 		m := g.onlyMatch(t)
 		if m.Tier != reqrec.TierHard || m.RuleID != "hard.secrets.env" {

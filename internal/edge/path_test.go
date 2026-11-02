@@ -205,6 +205,9 @@ func TestPathMatchTriesBothFormsOfTheFirstSegment(t *testing.T) {
 	upsertPath(t, reg, "ti.to", "flipped", "go.tito.io")
 	upsertPath(t, reg, "ti.to", "onbeta", "beta.tito.io")
 
+	// The hard tier blocks a raw ".." by default; this test is about the
+	// path matcher behind it, so protection is off.
+	t.Setenv("CARLOS_EDGE_PROTECT", "off")
 	e, err := New(reg, nil)
 	if err != nil {
 		t.Fatal(err)

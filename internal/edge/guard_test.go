@@ -90,11 +90,12 @@ func (g *guardRig) get(path string) *httptest.ResponseRecorder {
 	return w
 }
 
-// In the default mode every rule of catalogue version 1 only watches: the
-// probe goes through, the visitor gets the app's own answer, and the one
-// record for it is a watch carrying that answer's status.
+// In watch mode every rule only watches: the probe goes through, the visitor
+// gets the app's own answer, and the one record for it is a watch carrying
+// that answer's status.
 func TestGuardWatchForwards(t *testing.T) {
 	g := guardEdge(t, false, false, http.StatusNotFound, "the app's own 404")
+	g.e.guard = guardWatch
 	w := g.get("/.env")
 	if w.Code != 404 || w.Body.String() != "the app's own 404" || g.upstream.Load() != 1 {
 		t.Fatalf("got %d %q, upstream %d", w.Code, w.Body.String(), g.upstream.Load())
@@ -135,6 +136,30 @@ func TestGuardWatchRecordsUpstreamStatus(t *testing.T) {
 	m := rec.match[0]
 	if m.Kind != reqrec.KindWatch || m.Status != 200 || !m.WokeKnown || !m.Woke || m.Ref != "" || m.RuleID != "probe.wordpress.wp-login" {
 		t.Fatalf("match %+v", m)
+	}
+}
+
+// In the default mode, from catalogue version 2, the hard tier blocks and the
+// probe tier still only watches: /.env never reaches the app, /wp-login.php
+// does and gets the app's own answer.
+func TestGuardCatalogueBlocksHardWatchesProbe(t *testing.T) {
+	g := guardEdge(t, false, false, http.StatusNotFound, "the app's own 404")
+	if g.e.guard != guardCatalogue {
+		t.Fatalf("guard mode %v, want the catalogue's", g.e.guard)
+	}
+	w := g.get("/.env")
+	if w.Code != 404 || w.Header().Get("X-Carlos-Ref") == "" || strings.Contains(w.Body.String(), "the app's own 404") || g.upstream.Load() != 0 {
+		t.Fatalf("/.env: %d %q, upstream %d; want the block page", w.Code, w.Body.String(), g.upstream.Load())
+	}
+	if m := g.rec.match[len(g.rec.match)-1]; m.Kind != reqrec.KindBlock || m.RuleID != "hard.secrets.env" {
+		t.Fatalf("/.env: match %+v, want the hard block", m)
+	}
+	w = g.get("/wp-login.php")
+	if w.Code != 404 || w.Body.String() != "the app's own 404" || w.Header().Get("X-Carlos-Ref") != "" || g.upstream.Load() != 1 {
+		t.Fatalf("/wp-login.php: %d %q, upstream %d; want the app's answer", w.Code, w.Body.String(), g.upstream.Load())
+	}
+	if m := g.rec.match[len(g.rec.match)-1]; m.Kind != reqrec.KindWatch || m.RuleID != "probe.wordpress.wp-login" {
+		t.Fatalf("/wp-login.php: match %+v, want the probe watch", m)
 	}
 }
 
@@ -312,11 +337,14 @@ func (s *fieldSink) EdgeSummary(acct, app, host, level, msg string, f map[string
 // request's spelling. Through the real recorder, so this is what is stored.
 func TestGuardFragmentKeepsNoToken(t *testing.T) {
 	const token = "AbCd12_EfGh34_IjKl56_MnOp78"
-	for _, tc := range []struct{ name, path, frag string }{
-		{"underscores", "/wp-admin/" + token, "/wp-admin"},
-		{"hyphens", "/WP-Admin/AbCd12-EfGh34-IjKl56-MnOp78", "/WP-Admin"},
-		{"slashes", "/wp-admin/AbCd12/EfGh34/IjKl56/MnOp78", "/wp-admin"},
-		{"under a segseq", "/Proc/Self/AbCd12_EfGh34_IjKl56_MnOp78", "Proc/Self"},
+	for _, tc := range []struct {
+		name, path, frag string
+		kind             reqrec.Kind
+	}{
+		{"underscores", "/wp-admin/" + token, "/wp-admin", reqrec.KindWatch},
+		{"hyphens", "/WP-Admin/AbCd12-EfGh34-IjKl56-MnOp78", "/WP-Admin", reqrec.KindWatch},
+		{"slashes", "/wp-admin/AbCd12/EfGh34/IjKl56/MnOp78", "/wp-admin", reqrec.KindWatch},
+		{"under a segseq", "/Proc/Self/AbCd12_EfGh34_IjKl56_MnOp78", "Proc/Self", reqrec.KindBlock},
 	} {
 		g := guardEdge(t, false, false, http.StatusNotFound, "no")
 		sink := &fieldSink{}
@@ -326,8 +354,8 @@ func TestGuardFragmentKeepsNoToken(t *testing.T) {
 			t.Fatalf("%s: %d records, want 1", tc.name, len(sink.recs))
 		}
 		f := sink.recs[0]
-		if f["kind"] != string(reqrec.KindWatch) || f["frag"] != tc.frag {
-			t.Fatalf("%s: kind %q frag %q, want watch and %q", tc.name, f["kind"], f["frag"], tc.frag)
+		if f["kind"] != string(tc.kind) || f["frag"] != tc.frag {
+			t.Fatalf("%s: kind %q frag %q, want %s and %q", tc.name, f["kind"], f["frag"], tc.kind, tc.frag)
 		}
 		for _, piece := range []string{"AbCd12", "EfGh34", "IjKl56", "MnOp78"} {
 			for _, spelt := range []string{piece, strings.ToLower(piece)} {
