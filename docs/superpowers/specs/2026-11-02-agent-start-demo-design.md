@@ -213,6 +213,11 @@ where that setting usually lives, then retry. here.now does the same.
   is ever flagged, it can be swapped without touching `oncarlos.com`.
   Paul chose **`trycarlos.com`** (2026-11-02; unregistered that day):
   it says "trial" and a `.com` fares best with filters and link scanners.
+  Registered 2026-11-02 (Openprovider, auto-renew, privacy on). Zone in
+  Route 53 in the flagship account on ns1-ns4.carloku.net. Day-one
+  records only lock it down: null MX, `v=spf1 -all`, DMARC `p=reject`,
+  CAA issue and issuewild `letsencrypt.org`. No wildcard, no apex, not
+  an apps domain until the plan wires it.
 - **Submitted to the Public Suffix List,** so each demo counts as its own
   site in browsers (no cross-demo cookies).
 - **Random names only,** for example `bright-otter-42.<demo domain>`. No
