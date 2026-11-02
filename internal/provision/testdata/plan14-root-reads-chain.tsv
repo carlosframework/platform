@@ -61,3 +61,4 @@ plan14-root-reads-stateless-replicas-1.tsv	df8bf8056d80b9d78edc957fe7f2adbc75885
 plan14-root-reads-domain-registration-1.tsv	8e7126042fef8cc99899a29e9e06c22763a24b6677110144035ec57fcc2de23e
 plan14-root-reads-edge-held-streams.tsv	c61b055182bf84e822fab92199432bd2d462c268c03ead17c3cfa18f09bd82cd
 plan14-root-reads-edge-protect-hard-block.tsv	3b6cd29b87d2728254936722ab45fdadcfbb8c1f5b74fdfa19d1921b9dfd1dbe
+plan14-root-reads-edge-held-first-ping.tsv	3b6cd29b87d2728254936722ab45fdadcfbb8c1f5b74fdfa19d1921b9dfd1dbe
