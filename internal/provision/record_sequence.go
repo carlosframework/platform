@@ -140,6 +140,9 @@ func WriteRecord(ctx context.Context, s release.Store, key string, before, body 
 	if err != nil {
 		return "", 0, err
 	}
+	if err := replicaFieldsFixed(ctx, before, body); err != nil {
+		return "", 0, err
+	}
 	if err := runtimeFixed(before, body); err != nil {
 		return "", 0, err
 	}

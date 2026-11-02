@@ -960,6 +960,7 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadGateway, planCheckFailedCopy)
 		return
 	}
+
 	// The pipeline is read ONCE, for the gate below and for the held answer
 	// further down. An unreadable one refuses outright: GetPipeline's error
 	// means "not safely nil", and treating it as "no pipeline" would drop
@@ -979,6 +980,10 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 	// it. Gating a PERSON here would break `carlos deploy -app console`, the
 	// command this exists to make ordinary (controlplane.go).
 	if s.refuseServiceControlPlane(w, p, acct.ID, app, "promote it") {
+		return
+	}
+	if ref := s.statelessRuntimeRefusal(ctx, channel, man, nil, ""); ref != nil {
+		jsonError(w, ref.Status, ref.Msg)
 		return
 	}
 	// The channel's own gate, LAST — after auth, after the account/app 404,
@@ -1295,6 +1300,11 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadGateway, planCheckFailedCopy)
 		return
 	}
+	if ref := s.statelessVersionRefusal(ctx, acct.Sqid, app, channel, target); ref != nil {
+		jsonError(w, ref.Status, ref.Msg)
+		return
+	}
+
 	// Rollback moves the same pointer promote moves, so it wears the same
 	// service refusal — a credential barred from promoting the control plane
 	// must not reach the identical effect through the other verb.
@@ -1352,7 +1362,12 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadGateway, planCheckFailedCopy)
 		return
 	}
-	if err := signer.RollbackAuthorized(ctx, s.cfg.Releases, acct.Sqid, app, channel, bothAuthorize(authorize, guard)); err != nil {
+	if err := signer.RollbackAuthorized(ctx, s.cfg.Releases, acct.Sqid, app, channel, bothAuthorize(authorize, guard), s.statelessSelectionGuard(ctx, acct.Sqid, app, channel)); err != nil {
+		var selection *statelessSelectionError
+		if errors.As(err, &selection) {
+			jsonError(w, selection.ref.Status, selection.ref.Msg)
+			return
+		}
 		if isPlanCap(err) {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": "cap"})
 			return
@@ -1969,7 +1984,8 @@ type shipMeta struct {
 	ProgramChange bool `json:"program_change,omitempty"`
 	// Swap is the release's own demand (zero-downtime spec §4.2): "hold"
 	// or absent. ADDITIVE: absent from every request without --swap.
-	Swap string `json:"swap,omitempty"`
+	Swap      string `json:"swap,omitempty"`
+	Stateless bool   `json:"stateless,omitempty"`
 	// Processes, Hibernate, JIT and RootfsSize belong to a rootfs release
 	// (rootfs apps Plan 1) and to no other kind. Processes is held raw so
 	// a refusal is release.DecodeProcesses' own sentence; RootfsSize is the
@@ -2220,6 +2236,10 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if err := release.ValidateStateless(&release.Manifest{Kind: meta.Kind, Stateless: meta.Stateless}); err != nil {
+		jsonError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	if refuseBadSwap(w, meta.Swap) {
 		return
 	}
@@ -2426,8 +2446,8 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		Capabilities: declared, // nil when the meta part carried no key
 		Label:        meta.Label,
 		Notes:        meta.Notes,
-		Swap:         meta.Swap,
-		Assets:       meta.Assets, // nil when the meta part carried no key
+		Stateless:    meta.Stateless, Swap: meta.Swap,
+		Assets: meta.Assets, // nil when the meta part carried no key
 	}
 	// Longer than the other CLI doors' 15-20s: this one moves real bytes —
 	// up to apiShipMaxBytes of them — into the bucket, not a handful of
@@ -2470,6 +2490,10 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 				"version "+ver+" was already shipped with different capabilities — versions are immutable; ship under a new version")
 			return
 		}
+		if existing.Stateless != meta.Stateless {
+			jsonError(w, http.StatusConflict, release.ErrStorageDeclarationConflict.Error())
+			return
+		}
 		if refuseSwapConflict(w, existing.Swap, meta.Swap, ver) {
 			return
 		}
@@ -2491,6 +2515,9 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 		// above, and echoing what is ON RECORD is the honest answer to "what
 		// did this version end up declaring".
 		addCapabilitiesEcho(body, existing.Capabilities)
+		if existing.Stateless {
+			body["stateless"] = true
+		}
 		addSwapEcho(body, existing.Swap)
 		addAssetsEcho(body, existing.Assets)
 		addBuildProbe(body, probe)
@@ -2554,6 +2581,9 @@ func (s *Server) handleAPIShip(w http.ResponseWriter, r *http.Request) {
 	}
 	body := map[string]any{"result": "shipped", "version": ver, "artifacts": out}
 	addCapabilitiesEcho(body, m.Capabilities)
+	if m.Stateless {
+		body["stateless"] = true
+	}
 	addSwapEcho(body, m.Swap)
 	addAssetsEcho(body, m.Assets)
 	addBuildProbe(body, probe)

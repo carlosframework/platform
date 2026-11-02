@@ -341,8 +341,15 @@ func FleetDBsWithSkipped(reg *registry.Registry, dataDir string, fenced func(hos
 		return nil, nil, err
 	}
 	hibernating := map[string]bool{}
+	stateless := map[string]bool{}
 	unitPaths := map[string]bool{}
 	for _, r := range routes {
+		if r.Stateless {
+			if r.DBPath != "" {
+				stateless[filepath.Clean(r.DBPath)] = true
+			}
+			continue
+		}
 		if r.Backing == registry.BackingUnit {
 			// Unit tenants' data lives outside dataDir (their systemd
 			// StateDirectory), so the glob below can never find them on its
@@ -363,6 +370,16 @@ func FleetDBsWithSkipped(reg *registry.Registry, dataDir string, fenced func(hos
 		}
 	}
 
+	// A different route's tree discovery must not reclaim an inactive DB.
+	inactive := func(p string) bool {
+		p = filepath.Clean(p)
+		for root := range stateless {
+			if p == root || strings.HasPrefix(p, root+string(filepath.Separator)) {
+				return true
+			}
+		}
+		return false
+	}
 	matches, err := filepath.Glob(filepath.Join(dataDir, "*.db"))
 	if err != nil {
 		return nil, nil, err
@@ -396,14 +413,14 @@ func FleetDBsWithSkipped(reg *registry.Registry, dataDir string, fenced func(hos
 		filepath.Clean(consoleDBPath(dataDir)):                true,
 	}
 	for _, r := range routes {
-		if r.DBPath == "" || (fenced != nil && fenced(r.Host)) {
+		if r.Stateless || r.DBPath == "" || (fenced != nil && fenced(r.Host)) {
 			continue
 		}
 		claimed[filepath.Clean(r.DBPath)] = true
 	}
 	var globbed []string
 	for _, p := range matches {
-		if claimed[filepath.Clean(p)] {
+		if !inactive(p) && claimed[filepath.Clean(p)] {
 			globbed = append(globbed, p)
 			continue
 		}
@@ -436,6 +453,11 @@ func FleetDBsWithSkipped(reg *registry.Registry, dataDir string, fenced func(hos
 		p = filepath.Clean(p)
 		if seen[p] {
 			continue // a unit DBPath that happens to also sit under dataDir
+		}
+		if inactive(p) {
+			skipped = append(skipped, p)
+			seen[p] = true
+			continue
 		}
 		fi, err := os.Stat(p)
 		if err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 {

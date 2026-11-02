@@ -364,7 +364,7 @@ func (b *ExecBackend) spawnRootfs(ctx context.Context, rt registry.Route, sock s
 			_ = os.Remove(filepath.Join(p.dataDir, instancectl.GenLaunchFileName(gen)))
 		}
 	}
-	childVars := rootfsVars(b.agentOwnedVars(rt, sock+".control", fileEnv, ctl != nil), sock, p.dbPath)
+	childVars := storageVars(rt, rootfsVars(b.agentOwnedVars(rt, sock+".control", fileEnv, ctl != nil), sock, p.dbPath))
 	steps.mark(time.Now(), "prepare ("+prep.String()+")")
 	if err := b.writeRootfsLaunchFor(p, instancectl.RoleRun, gen, rt.Host, release.ProcessWeb, rootfsLaunchEnv(childVars)); err != nil {
 		return fail(err)

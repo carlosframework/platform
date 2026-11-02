@@ -224,7 +224,7 @@ func (b *ExecBackend) cmdVars(rt registry.Route, fileEnv map[string]string, dbPa
 	v = withVar(v, "CARLOS_HOST", rt.Host)
 	v = withVar(v, "CARLOS_DB", dbPath)
 	v = withVar(v, "CARLOS_RUN_ID", runID)
-	return withVar(v, "CARLOS_RUN_DIR", runDir)
+	return storageVars(rt, withVar(v, "CARLOS_RUN_DIR", runDir))
 }
 
 // ttyVars is a session's environment over fileEnv: cmdVars without a

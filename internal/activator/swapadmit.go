@@ -91,7 +91,7 @@ func (a *Service) ownedLocked(e *actEntry, waking bool) error {
 		return errSwapNotAwake
 	case !waking && e.state != actAwake: // swapsim:M5
 		return errSwapNotAwake
-	case !waking && (e.rep == nil || e.rep.Err() != nil):
+	case !waking && servingError(e) != nil:
 		return errSwapLeaseLost
 	case a.fences[e.host] != 0:
 		return errSwapFenced

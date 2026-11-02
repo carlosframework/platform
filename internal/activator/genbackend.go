@@ -106,6 +106,9 @@ func runExecGate(ctx context.Context) error {
 			return launchRefused{err}
 		}
 	}
+	if err := runStatelessFinalCheck(ctx); err != nil {
+		return launchRefused{err}
+	}
 	return nil
 }
 
@@ -162,8 +165,11 @@ func (b *ExecBackend) launchGateWith(ctx context.Context, host string, live func
 			}
 		}
 		wrote, err := runPendingRecord(ctx)
-		if err != nil || !wrote {
+		if err != nil {
 			return err
+		}
+		if !wrote {
+			return runStatelessFinalCheck(ctx)
 		}
 		// The write took time: the gate and the live check are asked again
 		// immediately before the exec (Astra review of zdd-owed-items, P1).
@@ -171,9 +177,11 @@ func (b *ExecBackend) launchGateWith(ctx context.Context, host string, live func
 			return err
 		}
 		if live != nil {
-			return live()
+			if err := live(); err != nil {
+				return err
+			}
 		}
-		return nil
+		return runStatelessFinalCheck(ctx)
 	}
 }
 
@@ -234,6 +242,7 @@ func (a *Service) SetLiveExecGate(gate func(rt registry.Route, build string) err
 // a runtime this agent does not know is refused. Neither ever reaches a
 // binary arm, where a flat row would exec its staged path as a program.
 func (b *ExecBackend) StartStaged(ctx context.Context, rt registry.Route, g Gen) (Gen, Proc, error) {
+	rt.Stateless = g.Stateless
 	if err := refuseUnknownRuntime(rt); err != nil {
 		return g, nil, err
 	}

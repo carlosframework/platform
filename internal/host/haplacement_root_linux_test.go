@@ -136,15 +136,15 @@ func TestColdPlacementRootAgent(t *testing.T) {
 	reg, err := registry.Open(filepath.Join(data, "registry.db"))
 	lifecycleCheck(t, "edge registry", err)
 	defer reg.Close()
-	cfg := activator.Config{Bucket: "data", Region: "eu-west-1", Prefix: "instances", Idle: time.Hour, Record: func(ctx context.Context, rt registry.Route) (provision.LifetimeEntry, error) {
+	cfg := activator.Config{Bucket: "data", Region: "eu-west-1", Prefix: "instances", Idle: time.Hour, Record: func(ctx context.Context, rt registry.Route) (activator.RecordFacts, error) {
 		r, _, err := provision.FindRecordByHost(ctx, store, rt.Host)
 		if err != nil {
-			return provision.LifetimeEntry{}, err
+			return activator.RecordFacts{}, err
 		}
 		if r == nil {
-			return provision.LifetimeEntry{}, os.ErrNotExist
+			return activator.RecordFacts{}, os.ErrNotExist
 		}
-		return provision.LifetimeEntryOf(*r)
+		return activator.RecordFactsOf(*r)
 	}}
 	lease.SetSelf(hafresh.Self{Ref: ref, IID: "i-" + ref, Account: "111122223333", Region: "eu-west-1"})
 	lifecycleCheck(t, "obligation store", lease.SetObligationDir(filepath.Join(data, "obligations")))

@@ -30,6 +30,7 @@ import (
 	"github.com/carlosframework/platform/internal/ratelimit"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/replicas"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -39,6 +40,8 @@ import (
 // Account vs the key's segments); GetRecord and ListRecords enforce that, a
 // record that lies about identity is never guessed at (design §3.2).
 type Record struct {
+	Coordinator   *replicas.Coordinator `json:"coordinator,omitempty"`
+	ReplicaDeploy *replicas.Deploy      `json:"replica_deploy,omitempty"`
 	// RecordSeq is advanced by every record writer once present; absent is legacy zero.
 	RecordSeq   uint64 `json:"record_seq,omitempty"`
 	Acquisition string `json:"acq,omitempty"`

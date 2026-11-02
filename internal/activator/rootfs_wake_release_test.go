@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -229,6 +230,7 @@ func (r *routeRows) get(host string) registry.Route {
 // with v1 as its fallback. The registry's row is routes'; the generations
 // file is on disk; the clock is fake (the reaper's pace).
 type wakeRelRig struct {
+	requests   atomic.Int64
 	b          *wakeRelBackend
 	a          *Service
 	clk        *fakeClock
@@ -307,6 +309,7 @@ func (r *wakeRelRig) setPlan(p WakePlan) {
 // wake begins a request for the host in the background; its error arrives
 // on the channel (nil once the wake served it).
 func (r *wakeRelRig) wake(a *Service) <-chan error {
+	r.requests.Add(1)
 	ch := make(chan error, 1)
 	go func() {
 		done, err := a.beginRequest(context.Background(), r.rt)

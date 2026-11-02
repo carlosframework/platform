@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/lease/locktest"
 	"github.com/carlosframework/platform/internal/provision"
@@ -51,7 +52,7 @@ func testHARecordFactsReadsTheRecord(t *testing.T, judge *provision.LifetimeJudg
 	opens := 0
 	read := haRecordFacts(func(context.Context) (release.Store, error) { opens++; return s, nil }, judge)
 	got, err := read(ctx, registry.Route{Host: rec.Host, App: rec.App, Account: acct})
-	want, _ := provision.LifetimeEntryOf(rec)
+	want, _ := activator.RecordFactsOf(rec)
 	if err != nil || got != want || !got.HA {
 		t.Fatalf("got %+v, %v; want %+v", got, err, want)
 	}

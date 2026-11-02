@@ -201,6 +201,7 @@ import (
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/replicas"
 	"github.com/carlosframework/platform/internal/rootparticipation"
 	"github.com/carlosframework/platform/internal/rootstate"
 	"github.com/carlosframework/platform/internal/schedule"
@@ -415,6 +416,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 
 	var act edge.Activator
 	var svc *activator.Service
+	var coordinator *activator.CoordinationClient
 	// egressStatus is root's GET /egress for the status tick (#328): set
 	// with the control channel below, and left nil on a box without one.
 	var egressStatus egressStatusReader
@@ -425,6 +427,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// lifetime index miss, and the box identity the keep decision
 		// compares, set before the backend copies cfg.
 		cfg.Record = haRecordFacts(openDeployStore, boxJudge)
+		cfg.ReplicaRecord = replicaRecordFacts(boxLifetimes)
 		cfg.Self = lease.CurrentSelf
 		// Exec children and carlos-app@ unit tenants share one state machine;
 		// the split backend dispatches per route on Backing. Note the arming
@@ -590,6 +593,21 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// (managed fleets 1b, fleetWakeFor): a fleet box checks the record,
 		// a box on a fleet with an invalid identity refuses every labelled
 		// wake, and only a box not on a fleet skips the check.
+		if identErr == nil {
+			coordinator = newCoordinatorClient(nil, os.Getenv("CARLOS_TUNNEL_URL"), identity.Fleet, identity.Label, os.Getenv("CARLOS_TUNNEL_TOKEN"))
+		} else if errors.Is(identErr, errNotFleetBox) {
+			if store, err := openDeployStore(context.Background()); err == nil {
+				coordinator = newCoordinatorClient(store, "", "", metricsBoxLabel(os.Getenv, readMachineID()), "")
+			}
+		}
+		if coordinator != nil {
+			coordinator.Start(context.Background())
+			svc.Coordinator = coordinator
+			eb.Coordination = coordinator
+		}
+		svc.ObserveReplicaRelease = activator.ObservedReplicaRelease
+		svc.StorageDeclaration = storageDeclaration(openDeployStore)
+
 		svc.Fleet = fleetWakeFor(os.Getenv, identity, identErr, fleetStore)
 		if svc.Fleet.Mode == activator.FleetWakeUnknown {
 			log.Printf("agent: ERROR this box is on fleet %q but its fleet identity is invalid: %v. every instance assigned to a fleet box is refused until it is fixed and the agent restarted", svc.Fleet.Fleet, svc.Fleet.Err)
@@ -649,6 +667,10 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 			// goroutine, which reads svc.OnWake on every successful wake from
 			// then on — setting it any later is a data race.
 			svc.OnWake = fleetBindingHook(fleetStore, identity.Fleet, identity.Label)
+			if coordinator != nil {
+				armedStatelessBindings.Store(&statelessBindingPublisher{store: fleetStore, fleet: identity.Fleet, box: identity.Label, coordinator: coordinator})
+				defer armedStatelessBindings.Store(nil)
+			}
 		}
 		if logSink != nil {
 			svc.Logs = logSink
@@ -1132,6 +1154,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 	if svc != nil {
 		ctx := shutdownCtx
 		svc.Shutdown(ctx)
+		closeReplicaCoordinator(coordinator)
 		// Then the interactive sessions' worker (rootfs apps Plan 6 Task
 		// 12): every session, whatever its stage, ends and is joined under
 		// the same budget. Shutdown has settled their units, so each sends
@@ -2423,6 +2446,7 @@ const (
 // fastDeps is one fastConvergeLoop's state and seams — a struct so the tick
 // is testable without goroutines, env vars, or sleeps.
 type fastDeps struct {
+	coordinator  interface{ SignalTick() }
 	reg          *registry.Registry
 	store        release.Store
 	pub          ed25519.PublicKey
@@ -2906,6 +2930,9 @@ func logSlow(what string, start time.Time, detail string) {
 //     proof wait the sweep left standing; other staged members clear their
 //     backoff state.
 func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
+	if d.coordinator != nil {
+		d.coordinator.SignalTick()
+	}
 	// The index is observed BEFORE any pass this tick runs, so a pass covers
 	// at least what was observed and indexActed can take it afterwards.
 	obs, indexOK := d.observeIndex(ctx)
@@ -3216,7 +3243,10 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	// observer (observeRestart): a failed restart holds its host out of the
 	// sweep instead of the sweep re-cycling the service every tick. The
 	// remaining fields are filled in right below.
-	d := &fastDeps{reg: reg, store: store, pub: pub, optDir: optDir, serialNotify: serialNotify}
+	d := &fastDeps{reg: reg, store: store, pub: pub, optDir: optDir, serialNotify: serialNotify, fullDue: &backstopFullDue}
+	if svc != nil {
+		d.coordinator, _ = svc.Coordinator.(interface{ SignalTick() })
+	}
 	restart := d.observeRestart(makeRestartRoute(reg, systemctlTryRestart, agentCheckedUnitRestart(systemdUnits{}, optDir, os.Getenv, nil), adoptBounceFn(svc)))
 	// Built once, used by both pass shapes below — see fastPassOpts for the
 	// DO-NOT list and why the stage requester is per-loop, not per-tick.
@@ -3624,6 +3654,9 @@ func BoxProvisionConfig(reg *registry.Registry, getenv func(string) string, judg
 	// The process's one lifetime index, which the activator reads before
 	// every wake of a provisioned instance (region HA P1a).
 	cfg.Lifetimes = boxLifetimes
+	if publisher := armedStatelessBindings.Load(); publisher != nil {
+		cfg.StatelessBinding = publisher.publish
+	}
 	if hubArmed(getenv) {
 		cfg.FleetOwners = hubFleetOwners(reg)
 	}
@@ -3681,26 +3714,85 @@ func wireRawSecretPages(eb *activator.ExecBackend, page func(ctx context.Context
 // a stale lifetime never classifies a wake; a nil judge (host claims on) is
 // provision.GetRecord exactly. The store is opened on first use and kept; a
 // store that does not open is the read's error, and the wake fails closed.
-func haRecordFacts(open func(context.Context) (release.Store, error), judge *provision.LifetimeJudge) func(context.Context, registry.Route) (provision.LifetimeEntry, error) {
+func haRecordFacts(open func(context.Context) (release.Store, error), judge *provision.LifetimeJudge) func(context.Context, registry.Route) (activator.RecordFacts, error) {
 	var mu sync.Mutex
 	var store release.Store
-	return func(ctx context.Context, rt registry.Route) (provision.LifetimeEntry, error) {
+	return func(ctx context.Context, rt registry.Route) (activator.RecordFacts, error) {
 		mu.Lock()
 		s := store
 		if s == nil {
 			var err error
 			if s, err = open(ctx); err != nil {
 				mu.Unlock()
-				return provision.LifetimeEntry{}, fmt.Errorf("deployment store: %w", err)
+				return activator.RecordFacts{}, fmt.Errorf("deployment store: %w", err)
 			}
 			store = s
 		}
 		mu.Unlock()
 		rec, err := judgedRecord(ctx, s, judge, release.RouteAccount(rt), rt.App, rt.Host)
 		if err != nil {
-			return provision.LifetimeEntry{}, err
+			return activator.RecordFacts{}, err
 		}
-		return provision.LifetimeEntryOf(*rec)
+		return activator.RecordFactsOf(*rec)
+	}
+}
+
+func replicaRecordFacts(index *provision.LifetimeIndex) func(registry.Route) (activator.RecordFacts, error) {
+	return func(rt registry.Route) (activator.RecordFacts, error) {
+		rec, ok := index.ReplicaRecord(rt.Host)
+		if !ok || rec.Account != release.RouteAccount(rt) || rec.App != rt.App {
+			return activator.RecordFacts{}, replicas.ErrFenced
+		}
+		return activator.RecordFactsOf(rec)
+	}
+}
+
+func storageDeclaration(open func(context.Context) (release.Store, error)) func(context.Context, registry.Route, release.StagedIdentity) (bool, string, error) {
+	var mu sync.Mutex
+	var store release.Store
+	type declarationKey struct{ account, app, version, digest string }
+	type declaration struct {
+		mode   bool
+		digest string
+	}
+	cache := make(map[declarationKey]declaration)
+	return func(ctx context.Context, rt registry.Route, id release.StagedIdentity) (bool, string, error) {
+		if err := release.VerifyStaged(id); err != nil {
+			return false, "", err
+		}
+		key := declarationKey{release.RouteAccount(rt), rt.App, id.Version, id.Digest}
+		mu.Lock()
+		if value, ok := cache[key]; ok {
+			mu.Unlock()
+			return value.mode, value.digest, nil
+		}
+		s := store
+		if s == nil {
+			var err error
+			s, err = open(ctx)
+			if err != nil {
+				mu.Unlock()
+				if rt.Stateless {
+					return false, "", err
+				}
+				return false, "", nil
+			}
+			store = s
+		}
+		mu.Unlock()
+		selection, err := release.CanonicalRuntimeSelection(ctx, s, key.account, key.app, id.Version, id.StagedPath, rt.Stateless)
+		if err == nil && selection.Identity.Digest != id.Digest {
+			return false, "", release.ErrStagedDigestMismatch
+		}
+		if err == nil && selection.ManifestDigest != "" {
+			mu.Lock()
+			if len(cache) >= 4096 {
+				clear(cache)
+			}
+			cache[key] = declaration{selection.Stateless, selection.ManifestDigest}
+			mu.Unlock()
+		}
+		return selection.Stateless, selection.ManifestDigest, err
 	}
 }
 

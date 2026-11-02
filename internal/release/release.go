@@ -76,7 +76,8 @@ type Manifest struct {
 	// old binaries. A box reads it from the CANONICAL manifest only
 	// (CanonicalDemand), never from its staged copy, because a root older
 	// than this field re-marshalled its copies without it.
-	Swap string `json:"swap,omitempty"`
+	Swap      string `json:"swap,omitempty"`
+	Stateless bool   `json:"stateless,omitempty"`
 	// Artifacts is keyed "linux-arm64" etc for binaries, or "site" for a
 	// static tree tar.
 	Artifacts map[string]Artifact `json:"artifacts"`
@@ -421,6 +422,9 @@ func validateManifest(m *Manifest) error {
 	case "binary", "static", KindRootfs:
 	default:
 		return fmt.Errorf("invalid kind %q (binary | static | rootfs)", m.Kind)
+	}
+	if err := ValidateStateless(m); err != nil {
+		return err
 	}
 	if err := validateRootfsShape(m); err != nil {
 		return err
@@ -785,7 +789,7 @@ func claimRawShip(ctx context.Context, s Store, acct string, m Manifest, files m
 	if err != nil {
 		return err
 	}
-	if err := putImmutable(ctx, s, ManifestKey(acct, m.App, m.Version), raw); err != nil {
+	if err := putImmutableManifest(ctx, s, acct, &m, raw); err != nil {
 		return fmt.Errorf("ship: manifest: %w", err)
 	}
 	return nil
@@ -1377,7 +1381,7 @@ func (sg Signer) Rollback(ctx context.Context, s Store, acct, app, channel strin
 // RollbackAuthorized is Rollback with an optional authorize hook, called on a
 // pipeline read after the pointer read and before the conditional write. nil
 // means no hook and no extra reads.
-func (sg Signer) claimRawRollbackAuthorized(ctx context.Context, s Store, acct, app, channel string, authorize func(*Pipeline) error) error {
+func (sg Signer) claimRawRollbackAuthorized(ctx context.Context, s Store, acct, app, channel string, authorize func(*Pipeline) error, checkTarget ...func(string) error) error {
 	if !ValidAccount(acct) {
 		return fmt.Errorf("rollback: invalid account %q", acct)
 	}
@@ -1409,6 +1413,12 @@ func (sg Signer) claimRawRollbackAuthorized(ctx context.Context, s Store, acct, 
 			return &AuthorizationError{Err: aerr}
 		}
 	}
+	for _, check := range checkTarget {
+		if err := check(old.History[0]); err != nil {
+			return err
+		}
+	}
+
 	marker, merr := ReadDigestMarker(ctx, s, pub, acct)
 	if merr != nil {
 		return fmt.Errorf(TextMarkerUnreadable, "rollback", acct, merr)
@@ -1455,7 +1465,7 @@ func (sg Signer) claimRawRollbackAuthorized(ctx context.Context, s Store, acct, 
 // keys on the box's own first sighting of the VERSION (bake.go), which this
 // write does not change, and the console suppresses its bakes-until
 // estimate for a waived head.
-func claimRawFastTrack(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, channel, actor string) (string, error) {
+func claimRawFastTrack(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, channel, actor string, checkTarget ...func(string) error) (string, error) {
 	sg := RootSigner(priv)
 	if !ValidAccount(acct) {
 		return "", fmt.Errorf("fast-track: invalid account %q", acct)
@@ -1472,6 +1482,12 @@ func claimRawFastTrack(ctx context.Context, s Store, priv ed25519.PrivateKey, ac
 	if err != nil {
 		return "", fmt.Errorf("fast-track: existing pointer at %s: %w", key, err)
 	}
+	for _, check := range checkTarget {
+		if err := check(old.Version); err != nil {
+			return "", err
+		}
+	}
+
 	if old.FastTrack {
 		return old.Version, nil
 	}
@@ -1516,9 +1532,11 @@ func prependCapped[T any](v T, list []T, max int) []T {
 	}
 	return out
 }
-func FastTrack(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, channel, actor string) (claimResult0 string, claimResult1 error) {
+
+// FastTrack checks the selected head before waiving its bake window.
+func FastTrack(ctx context.Context, s Store, priv ed25519.PrivateKey, acct, app, channel, actor string, checkTarget ...func(string) error) (claimResult0 string, claimResult1 error) {
 	claimResult1 = WithAppMutation(ctx, s, acct, app, "release.FastTrack", func(claimContext context.Context) error {
-		claimResult0, claimResult1 = claimRawFastTrack(claimContext, s, priv, acct, app, channel, actor)
+		claimResult0, claimResult1 = claimRawFastTrack(claimContext, s, priv, acct, app, channel, actor, checkTarget...)
 		return claimResult1
 	})
 	return

@@ -121,6 +121,7 @@ func shipRootfsOnlyRefusal(fs *flag.FlagSet) error {
 type rootfsShipOpts struct {
 	src, processesFile           string
 	hibernate, jit, check        bool
+	stateless                    bool
 	checkEnv                     map[string]string // --env, with --check
 	app, ver, label, notes, swap string
 	notesFile, console           string
@@ -147,11 +148,12 @@ type rootfsShipOpts struct {
 // filled, the squashfs file (empty for a --check build, which writes none)
 // and its size, and --jit, carried for the manifest and --check's warning.
 type builtRootfs struct {
-	tree  *rootfsimage.Tree
-	procs map[string]release.Process
-	image string
-	size  int64
-	jit   bool
+	tree      *rootfsimage.Tree
+	procs     map[string]release.Process
+	image     string
+	size      int64
+	jit       bool
+	stateless bool
 
 	// checkEnv is --env: variables the check gives every process, after the
 	// process's own env and before the check's own four.
@@ -292,6 +294,7 @@ func shipRootfsRun(ctx context.Context, o rootfsShipOpts) error {
 	if err != nil {
 		return err
 	}
+	b.stateless = o.stateless
 	b.jit = o.jit
 	b.checkEnv = o.checkEnv
 	if o.check {
@@ -330,11 +333,11 @@ func shipRootfsRun(ctx context.Context, o rootfsShipOpts) error {
 		BuiltBy: "carlos " + version.Build, BuiltAt: shipNow().UTC().Format(time.RFC3339),
 		Artifacts: map[string]release.Artifact{release.RootfsArtifactKey: {File: release.RootfsArtifactFile}},
 		Processes: b.procs,
-		Hibernate: o.hibernate,
-		JIT:       b.jit,
-		Label:     o.label,
-		Notes:     o.notes,
-		Swap:      o.swap,
+		Stateless: o.stateless, Hibernate: o.hibernate,
+		JIT:   b.jit,
+		Label: o.label,
+		Notes: o.notes,
+		Swap:  o.swap,
 		// nil when --assets was not given: omitempty keeps the bytes as before.
 		Assets: shipAssetsBlock(o.assets),
 	}

@@ -86,6 +86,7 @@ func honourDeclinedFailures(svc *activator.Service, reg *registry.Registry, dd, 
 		refuseManaged(svc, rolloutBookUnreadable)
 		return
 	}
+	svc.ReplicaDeployID = book.ReplicaDeployID
 	if n := book.Reconciled(); n > 0 {
 		// An armed run's executions left unrecorded (Task 5): their records
 		// are honoured below whether or not the save below lands, since the

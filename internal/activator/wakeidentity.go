@@ -192,41 +192,54 @@ func FleetWakeIdentityUnknown(fleet string, err error) FleetWake {
 // nil means the wake goes on; the start rule then decides which copy may
 // start.
 func (a *Service) routeCurrentUnderLease(ctx context.Context, rt registry.Route, worker bool) error {
+	_, _, err := a.currentWakeRoute(ctx, rt, worker)
+	return err
+}
+
+// currentWakeRoute rechecks placement using the existing registry and record
+// reads. It neither acquires nor relies on a serving lease. The caller decides
+// whether additional attempt-local launch evidence must still match.
+func (a *Service) currentWakeRoute(ctx context.Context, rt registry.Route, worker bool) (*registry.Route, *provision.Record, error) {
+	current := rt
 	if a.Routes != nil {
 		now, err := a.Routes.Get(rt.Host)
 		if err != nil {
-			return fmt.Errorf("%s: route lookup under the lease: %w", rt.Host, err)
+			return nil, nil, fmt.Errorf("%s: route lookup under the lease: %w", rt.Host, err)
 		}
 		if err := leaseRouteChanged(rt, now, worker); err != nil {
-			return err
+			return nil, nil, err
 		}
+		current = *now
 	}
 	if rt.Assigned == "" {
-		return nil
+		return &current, nil, nil
 	}
 	f := a.Fleet
 	switch f.Mode {
 	case FleetWakeNone:
-		return nil
+		return &current, nil, nil
 	case FleetWakeCheck:
 	case FleetWakeUnknown:
-		return fmt.Errorf("%s: refusing to wake: %w (fleet %q: %v). fix the box's fleet identity (CARLOS_FLEET_BOX, or CARLOS_TUNNEL_NAME=<fleet>/<label>) and restart the agent",
+		return nil, nil, fmt.Errorf("%s: refusing to wake: %w (fleet %q: %v). fix the box's fleet identity (CARLOS_FLEET_BOX, or CARLOS_TUNNEL_NAME=<fleet>/<label>) and restart the agent",
 			rt.Host, errFleetIdentityUnknown, f.Fleet, f.Err)
 	default:
-		return fmt.Errorf("%s: refusing to wake: %w (unknown fleet state %d)", rt.Host, errFleetIdentityUnknown, f.Mode)
+		return nil, nil, fmt.Errorf("%s: refusing to wake: %w (unknown fleet state %d)", rt.Host, errFleetIdentityUnknown, f.Mode)
 	}
 	if f.Record == nil {
-		return fmt.Errorf("%s: refusing to wake: %w: %v", rt.Host, errRecordUnreadUnderLease, errNoRecordStore)
+		return nil, nil, fmt.Errorf("%s: refusing to wake: %w: %v", rt.Host, errRecordUnreadUnderLease, errNoRecordStore)
 	}
 	rec, err := f.Record(ctx, rt)
 	if err != nil {
-		return fmt.Errorf("%s: refusing to wake: %w: %v", rt.Host, errRecordUnreadUnderLease, err)
+		return nil, nil, fmt.Errorf("%s: refusing to wake: %w: %v", rt.Host, errRecordUnreadUnderLease, err)
+	}
+	if rec == nil {
+		return nil, nil, errRecordUnreadUnderLease
 	}
 	if rec.FleetBox != f.Label || rec.FleetBoxAt != rt.Assigned {
-		return fmt.Errorf("%s: refusing to wake: %w: its record names box %q assigned %q, not this box %q at %q",
+		return nil, nil, fmt.Errorf("%s: refusing to wake: %w: its record names box %q assigned %q, not this box %q at %q",
 			rt.Host, errRouteChangedUnderLease, rec.FleetBox, rec.FleetBoxAt, f.Label, rt.Assigned)
 	}
-	return nil
+	return &current, rec, nil
 }
 
 // errNoRecordStore is FleetRecordFrom's answer when the box has no

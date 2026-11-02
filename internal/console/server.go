@@ -5718,6 +5718,10 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if ref := s.statelessRuntimeRefusal(ctx, channel, man, nil, ""); ref != nil {
+		back("err", ref.Msg)
+		return
+	}
 	if !confirmed(r) {
 		s.confirmPromote(w, r, addr, raw, acct, role, app, channel, version, pipe)
 		return
@@ -5953,6 +5957,10 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	target := cur.History[0]
+	if ref := s.statelessVersionRefusal(ctx, acct.Sqid, app, channel, target); ref != nil {
+		back("err", ref.Msg)
+		return
+	}
 	if err := s.checkDaemonVersion(ctx, acct, app, target); err != nil {
 		var planCap *planCapError
 		if errors.As(err, &planCap) {
@@ -6025,7 +6033,12 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 		back("err", planCheckFailedCopy)
 		return
 	}
-	if err := release.RootSigner(s.cfg.Key).RollbackAuthorized(ctx, s.cfg.Releases, acct.Sqid, app, channel, guard); err != nil {
+	if err := release.RootSigner(s.cfg.Key).RollbackAuthorized(ctx, s.cfg.Releases, acct.Sqid, app, channel, guard, s.statelessSelectionGuard(ctx, acct.Sqid, app, channel)); err != nil {
+		var selection *statelessSelectionError
+		if errors.As(err, &selection) {
+			back("err", selection.ref.Msg)
+			return
+		}
 		var planCap *planCapError
 		if errors.As(err, &planCap) {
 			back("err", planCap.Browser())
@@ -6222,8 +6235,13 @@ func (s *Server) handleFastTrack(w http.ResponseWriter, r *http.Request) {
 		back(kind, msg)
 		return
 	}
-	ver, err := release.FastTrack(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel, addr)
+	ver, err := release.FastTrack(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, channel, addr, s.statelessSelectionGuard(ctx, acct.Sqid, app, channel))
 	if err != nil {
+		var selection *statelessSelectionError
+		if errors.As(err, &selection) {
+			back("err", selection.ref.Msg)
+			return
+		}
 		log.Printf("console: fast-track %s %s: %v", app, channel, err)
 		back("err", "Skipping the delay failed: "+err.Error())
 		return
@@ -6395,6 +6413,10 @@ func (s *Server) handleNewCanary(w http.ResponseWriter, r *http.Request) {
 	man, err := release.GetManifest(ctx, s.cfg.Releases, acct.Sqid, app, version)
 	if err != nil {
 		back("err", "Version "+version+" is not a shipped release of "+app+".")
+		return
+	}
+	if ref := s.statelessRuntimeRefusal(ctx, channel, man, nil, ""); ref != nil {
+		back("err", ref.Msg)
 		return
 	}
 	if err := s.checkDaemonRelease(acct, app, man); err != nil {

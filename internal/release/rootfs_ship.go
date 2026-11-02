@@ -415,7 +415,7 @@ func claimRawShipSpooled(ctx context.Context, s Store, acct string, m Manifest, 
 	if err != nil {
 		return err
 	}
-	if err := putImmutable(ctx, s, ManifestKey(acct, m.App, m.Version), raw); err != nil {
+	if err := putImmutableManifest(ctx, s, acct, &m, raw); err != nil {
 		return fmt.Errorf("ship: manifest: %w", err)
 	}
 	return nil

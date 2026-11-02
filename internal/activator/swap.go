@@ -17,6 +17,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 // Cause is why an attempt exists (spec §6.3).
@@ -40,17 +41,18 @@ const (
 
 // Attempt is one try at moving one instance to a new generation (spec §6.3).
 type Attempt struct {
-	Host       string
-	Cause      Cause
-	Build      string
-	StagedPath string
-	Digest     string // expected sha256 of StagedPath, verified before exec
-	Demand     string // release demand for the artifact: "hold" or ""
-	Mode       SwapMode
-	ConfigRev  string
-	RestartID  string
-	SchedRev   uint64 // scheduler revision; the newest-attempt check compares it
-	Canary     bool   // observe the 10 s settle
+	Declaration *release.RuntimeSelection
+	Host        string
+	Cause       Cause
+	Build       string
+	StagedPath  string
+	Digest      string // expected sha256 of StagedPath, verified before exec
+	Demand      string // release demand for the artifact: "hold" or ""
+	Mode        SwapMode
+	ConfigRev   string
+	RestartID   string
+	SchedRev    uint64 // scheduler revision; the newest-attempt check compares it
+	Canary      bool   // observe the 10 s settle
 }
 
 // SwapOutcome is how an attempt ended.
@@ -324,6 +326,61 @@ func (a *Service) Swap(ctx context.Context, at Attempt, newest func(host string)
 	if open {
 		return abandon(errReleaseOpen)
 	}
+
+	a.mu.Lock()
+	current := a.entries[at.Host]
+	var route registry.Route
+	var oldStateless bool
+	if current != nil {
+		route = current.route
+		oldStateless = current.gen.Stateless
+	}
+	a.mu.Unlock()
+	rowMissing := false
+	if a.Routes != nil && current != nil {
+		fresh, err := a.Routes.Get(at.Host)
+		if err != nil {
+			return abandon(err)
+		}
+		if fresh == nil {
+			rowMissing = true
+		} else {
+			route = *fresh
+		}
+	}
+	id := release.StagedIdentity{Version: at.Build, StagedPath: at.StagedPath, Digest: at.Digest, Demand: at.Demand}
+	if at.Declaration != nil {
+		ctx = withDeclarations(ctx, route, []release.RuntimeSelection{*at.Declaration})
+	}
+	declarationRoute := route
+	declarationRoute.Stateless = route.Stateless || oldStateless
+	mode, digest, modeErr := a.storageMode(ctx, declarationRoute, id)
+	if modeErr != nil {
+		return abandon(modeErr)
+	}
+	if rowMissing && (mode || oldStateless || !route.Rootfs() || at.Mode != ModeOverlap || a.foreignRow(at.Host)) {
+		return abandon(ErrFenced)
+	}
+	ctx = withStorageMode(ctx, route, id, mode, digest)
+	if mode {
+		prepared, err := a.prepareStateless(ctx, route, id, digest)
+		if err != nil {
+			return abandon(err)
+		}
+		ctx = prepared
+	}
+	if mode != oldStateless {
+		at.Mode = ModeHold
+	}
+	if mode && at.Mode == ModeOverlap && !a.foreignRow(at.Host) {
+		observed, err := a.statelessObservation(ctx, route, id, digest)
+		if err != nil {
+			return abandon(err)
+		}
+		res := a.swapOverlap(observed, gb, at, newest, nil, false)
+		res.Mode = ModeOverlap
+		return res
+	}
 	switch at.Mode {
 	case ModeOverlap:
 		if a.foreignRow(at.Host) {
@@ -415,6 +472,24 @@ func (a *Service) genHealthy(ctx context.Context, rt registry.Route, g Gen) erro
 // as a claims admission (NoOwnership, the attempt abandoned), and a
 // claims-on spawn is never sent down the claims-off StartStaged.
 func (a *Service) spawnSuccessor(ctx context.Context, gb SwapBackend, e *actEntry, rt registry.Route, work hostwrite.Work, g Gen, gate func() error) (Gen, Proc, error) {
+	if mode, ok := ctx.Value(storageModeKey{}).(storageModeObservation); ok {
+		g.Stateless = mode.mode
+		if mode.mode {
+			ctx = a.withStatelessFinalCheck(ctx, rt)
+			previous := gate
+			gate = func() error {
+				if err := previous(); err != nil {
+					return err
+				}
+				check := rt
+				if prepared, ok := ctx.Value(statelessPreparedKey{}).(*statelessPreparation); ok {
+					check = prepared.route
+				}
+				return a.statelessCurrent(ctx, check)
+			}
+		}
+	}
+
 	if hostwrite.Legacy(work) {
 		if err := gate(); err != nil {
 			return g, nil, err

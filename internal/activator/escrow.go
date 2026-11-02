@@ -689,7 +689,7 @@ func (b *ExecBackend) publishEscrowAt(ctx context.Context, rt registry.Route, p 
 	if err := b.escrowConflict(rt.Host); err != nil {
 		return escrowPublish{exists: b.ledgerEscrowed(rt.Host)}, err
 	}
-	if !b.holdsLease(rt.Host) {
+	if !b.holdsEscrowAuthority(rt) {
 		return escrowPublish{exists: b.ledgerEscrowed(rt.Host)}, errEscrowNoLease
 	}
 	lay, ok := pubLayout(p.layout)
@@ -810,7 +810,7 @@ func (b *ExecBackend) publishEscrowLocked(ctx context.Context, rt registry.Route
 	if escrowHooks.beforeCommit != nil {
 		escrowHooks.beforeCommit(rt.Host)
 	}
-	if !b.holdsLease(rt.Host) {
+	if !b.holdsEscrowAuthority(rt) {
 		b.escrow.drop(st)
 		return out, errEscrowNoLease
 	}
@@ -996,7 +996,12 @@ func (b *ExecBackend) keepLedger(host string, st *escrowState, after hostfiles.B
 // costs none after it (P2-6). The read is the preparation's, which the
 // producers' mint decisions then share. A trio file that cannot be checked
 // (a link, a FIFO) is not missing: there is nothing to restore into it.
-func (b *ExecBackend) restoreEscrowIfMissing(ctx context.Context, rt registry.Route, p instancePaths) error {
+func (b *ExecBackend) restoreEscrowIfMissing(ctx context.Context, rt registry.Route, p instancePaths) (err error) {
+	defer func() {
+		if rt.Stateless && err != nil {
+			err = fmt.Errorf("%w: %w", errStatelessSecretsWaiting, err)
+		}
+	}()
 	if err := b.escrowConflict(rt.Host); err != nil {
 		return err
 	}
@@ -1129,6 +1134,25 @@ func writeIfAbsent(dir, name string, data []byte) (bool, error) {
 // as not ready does. fresh false shares the preparation's read; a mint
 // outside a launch (the backfill) passes fresh.
 func (b *ExecBackend) escrowMintGuard(ctx context.Context, rt registry.Route, fresh bool) mintGuard {
+	guard := b.escrowMintGuardWithAuthority(ctx, rt, fresh)
+	if !rt.Stateless {
+		return guard
+	}
+	return func(name string) error {
+		if !b.holdsEscrowAuthority(rt) {
+			return fmt.Errorf("%w: %w", errStatelessSecretsWaiting, ErrInstanceKeyDeferred)
+		}
+		if err := b.escrowReady(rt); err != nil {
+			return err
+		}
+		if guard != nil {
+			return guard(name)
+		}
+		return nil
+	}
+}
+
+func (b *ExecBackend) escrowMintGuardWithAuthority(ctx context.Context, rt registry.Route, fresh bool) mintGuard {
 	switch b.escrowModeOf(rt) {
 	case escrowNoStore:
 		return nil
@@ -1156,7 +1180,7 @@ func (b *ExecBackend) escrowMintGuard(ctx context.Context, rt registry.Route, fr
 			verdict = err
 			return
 		}
-		if !b.holdsLease(rt.Host) {
+		if !b.holdsEscrowAuthority(rt) {
 			verdict = fmt.Errorf("%w: %w", ErrInstanceKeyDeferred, errEscrowNoLease)
 			return
 		}
@@ -1275,6 +1299,14 @@ func (b *ExecBackend) escrowReread(ctx context.Context, rt registry.Route, p ins
 // failed write holds only a first launch (a host never escrowed).
 func (b *ExecBackend) escrowedLaunchEnv(ctx context.Context, rt registry.Route) (map[string]string, instancekey.Layer, error) {
 	defer b.endPrep(rt.Host)
+	if rt.Stateless && !b.holdsEscrowAuthority(rt) {
+		return b.followerEscrowEnv(ctx, rt)
+	}
+	if rt.Stateless {
+		if err := b.escrowReady(rt); err != nil {
+			return nil, instancekey.LayerNone, err
+		}
+	}
 	for attempt := 0; ; attempt++ {
 		p := b.pathsFor(rt)
 		if err := b.escrowConflict(rt.Host); err != nil {
@@ -1299,7 +1331,7 @@ func (b *ExecBackend) escrowedLaunchEnv(ctx context.Context, rt registry.Route) 
 			}
 			return nil, instancekey.LayerNone, fmt.Errorf("secrets for %s: %w", rt.Host, escrowKeylessRefusal(ready))
 		}
-		if !b.holdsLease(rt.Host) {
+		if !b.holdsEscrowAuthority(rt) {
 			return nil, instancekey.LayerNone, fmt.Errorf("secrets for %s: %w", rt.Host, errEscrowNoLease)
 		}
 		c, err := b.captureLaunchEnv(rt)
@@ -1482,7 +1514,7 @@ func (b *ExecBackend) EscrowSweep(ctx context.Context, rows []registry.Route) Es
 		if ha, known := b.haKnown(rt); ha || !known {
 			continue
 		}
-		if !b.holdsLease(rt.Host) {
+		if !b.holdsEscrowAuthority(rt) {
 			continue
 		}
 		seen[rt.Host] = true

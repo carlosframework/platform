@@ -76,7 +76,9 @@ const quarantineSuffix = ".corrupt"
 // binary a systemd unit would run — `<OptDir>/live/<host>` with the
 // `<DataDir>/<host>.env` EnvironmentFile.
 type ExecBackend struct {
-	Cfg Config
+	// Coordination is the agent-owned client; serving never acquires through it.
+	Coordination *CoordinationClient
+	Cfg          Config
 	// LeaseIdentity and LeaseTTL are the instance lease's owner and term
 	// for a process that stands in for more than one box (the two-box
 	// fleet test, internal/host): the lock names LeaseIdentity rather than
@@ -1972,10 +1974,15 @@ func (b *ExecBackend) LiveIdentity(ctx context.Context, rt registry.Route) (rele
 	if err := b.ensureLiveLink(ctx, rt.Host); err != nil {
 		return release.StagedIdentity{}, err
 	}
-	id, err := release.ResolveLive(b.OptDir, rt.Host)
+	id, err := release.ResolveLiveLink(b.OptDir, rt.Host)
 	if err != nil {
 		return release.StagedIdentity{}, fmt.Errorf("%s: %w", rt.Host, err)
 	}
+	digest, err := release.FileSHA256Cached(id.StagedPath)
+	if err != nil {
+		return release.StagedIdentity{}, fmt.Errorf("%s: hash %s: %w", rt.Host, id.StagedPath, err)
+	}
+	id.Digest = digest
 	return id, nil
 }
 
@@ -2192,7 +2199,7 @@ func (b *ExecBackend) startGenFrom(ctx context.Context, rt registry.Route, n uin
 		}
 		proc, ver, err = b.startChildAt(ctx, rt, sock, n, flatExe, tier)
 	}
-	g := Gen{N: n, Socket: sock, Control: sock + ".control"}
+	g := Gen{N: n, Socket: sock, Control: sock + ".control", Stateless: rt.Stateless}
 	if err != nil {
 		// The handle goes back with the error (P2-13): a spawn that failed
 		// may have left generation n running, and its number is what the
@@ -2486,7 +2493,11 @@ func (b *ExecBackend) spawnChildFrom(ctx context.Context, rt registry.Route, soc
 	// then its check of the resolved build (liveGate) is the hook, asked at
 	// the same point.
 	cmd, settle, err := b.spawnInCgroupAtTier(rt, child, ownTier, tier, func() *exec.Cmd {
-		cmd := exec.Command(bin, "--socket", sock, "--db", dbPath)
+		argv := []string{bin, "--socket", sock, "--db", dbPath}
+		if rt.Stateless {
+			argv = b.statelessArgv(rt, bin, sock)
+		}
+		cmd := exec.Command(argv[0], argv[1:]...)
 		cmd.Env = childEnv(childVars)
 		// The child logs through the agent's own stderr/stdout (journald
 		// under systemd); there's no per-instance unit to own a log stream
@@ -2577,7 +2588,7 @@ func (b *ExecBackend) agentOwnedVars(rt registry.Route, control string, fileEnv 
 	// crashed at start over that on the first roll. Agent-owned like the
 	// three above: a tenant's env file does not get to tell an app it is
 	// some other host.
-	return withVar(childVars, "CARLOS_HOST", rt.Host)
+	return storageVars(rt, withVar(childVars, "CARLOS_HOST", rt.Host))
 }
 
 // seedVars is the seed's environment over fileEnv: the control-channel
@@ -2686,6 +2697,9 @@ func (b *ExecBackend) spawnUnitFrom(ctx context.Context, rt registry.Route, sock
 	}
 	childVars := b.agentOwnedVars(rt, sock+".control", fileEnv, ctl != nil)
 	argv := []string{b.liveLink(rt.Host), "--socket", sock, "--db", p.dbPath}
+	if rt.Stateless {
+		argv = b.statelessArgv(rt, b.liveLink(rt.Host), sock)
+	}
 	steps.mark(time.Now(), "prepare ("+prep.String()+")")
 	if err := b.writeLaunchFor(p, instancectl.RoleRun, gen, rt.Host, argv, childEnv(childVars)); err != nil {
 		return fail(err)
@@ -3295,7 +3309,7 @@ func (b *ExecBackend) startSidecarChildFrom(_ context.Context, rt registry.Route
 	// direction.
 	cmd, settle, err := b.spawnInCgroupAt(rt, child, false, func() *exec.Cmd {
 		cmd := exec.Command(bin, "sidecar", "run")
-		cmd.Env = childEnv(fileEnv)
+		cmd.Env = childEnv(storageVars(rt, fileEnv))
 		// Like the instance child: logs through the agent's own streams
 		// (journald under systemd), teed into the log sink when armed — a
 		// sidecar's output is the app's output.
@@ -3432,7 +3446,7 @@ func (b *ExecBackend) StartWorkerStaged(ctx context.Context, rt registry.Route, 
 	// always had.
 	cmd, settle, err := b.spawnInCgroupGated(rt, cgroup.Limit{}, func() *exec.Cmd {
 		cmd := exec.Command(id.StagedPath, argv...)
-		cmd.Env = childEnv(fileEnv)
+		cmd.Env = childEnv(storageVars(rt, fileEnv))
 		b.teeStd(cmd, rt)
 		return cmd
 	}, b.launchGate(ctx, rt.Host))
@@ -3500,7 +3514,7 @@ func (b *ExecBackend) startSidecarUnitFrom(ctx context.Context, rt registry.Rout
 		return nil, err
 	}
 	argv := []string{b.liveLink(rt.Host), "sidecar", "run"}
-	if err := b.writeLaunch(p, instancectl.RoleSidecar, rt.Host, argv, childEnv(fileEnv)); err != nil {
+	if err := b.writeLaunch(p, instancectl.RoleSidecar, rt.Host, argv, childEnv(storageVars(rt, fileEnv))); err != nil {
 		logs.Close()
 		return nil, err
 	}

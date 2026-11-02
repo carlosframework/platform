@@ -102,7 +102,7 @@ func (b *ExecBackend) isHA(ctx context.Context, rt registry.Route) (provision.Li
 			return provision.LifetimeEntry{}, false, fmt.Errorf("%s: read the instance record: %w", rt.Host, err)
 		}
 		got.HA = got.HA || e.HA
-		e = got
+		e = got.LifetimeEntry
 	}
 	e.HA = e.HA || rt.HA
 	return e, e.HA, nil

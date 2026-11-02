@@ -194,7 +194,13 @@ func VerifyStaged(id StagedIdentity) error {
 		return fmt.Errorf("%w: %s: %v", ErrStagedCopyChanged, id.StagedPath, err)
 	}
 	if !strings.EqualFold(sum, id.Digest) {
-		return fmt.Errorf("%w: %s hashes to %s, retained %s", ErrStagedCopyChanged, id.StagedPath, sum, id.Digest)
+		return stagedDigestMismatch{fmt.Errorf("%w: %s hashes to %s, retained %s", ErrStagedCopyChanged, id.StagedPath, sum, id.Digest)}
 	}
 	return nil
+}
+
+type stagedDigestMismatch struct{ error }
+
+func (e stagedDigestMismatch) Unwrap() []error {
+	return []error{e.error, ErrStagedDigestMismatch}
 }

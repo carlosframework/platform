@@ -21,9 +21,9 @@ import (
 // request: nothing is shared between requests, so nothing here can go stale.
 //
 // registerRoute installs it on GET and HEAD requests. A write door's
-// request gets a narrower one (withWriteMemo): only the live edges snapshot
-// and the box reports, which boxes write and the console never does, so no
-// write the door makes can change them under its own request. Every other
+// request gets a narrower one (withWriteMemo): live edges, box reports, and
+// the platform pointer used for stateless admission. A selection mutation
+// does not write those objects. Every other
 // read a door decides on (a record, a manifest, a pointer) is still its own,
 // made when it asks: a door may write the very object it read a moment ago.
 // Before console-slow-writes a write door had no memo at all, and one
@@ -72,11 +72,10 @@ func withWriteMemo(ctx context.Context) context.Context {
 	return context.WithValue(ctx, reqMemoKey{}, &reqMemo{entries: map[string]*reqMemoEntry{}, only: writeMemoKey})
 }
 
-// writeMemoKey is the keys a write door's memo holds: the live edges
-// snapshot (liveEdges) and the box reports (loadBoxes), objects that boxes
-// write and the console never does.
+// writeMemoKey includes the stateless platform-floor snapshot so a preflight
+// and the guarded selection share one read, including a failed read.
 func writeMemoKey(key string) bool {
-	return key == "edges" || strings.HasPrefix(key, "boxes:")
+	return key == "edges" || strings.HasPrefix(key, "boxes:") || strings.HasPrefix(key, "stateless-system-pointer:") || strings.HasPrefix(key, "stateless-manifest:")
 }
 
 // memoOf is ctx's memo when it holds key, nil otherwise.

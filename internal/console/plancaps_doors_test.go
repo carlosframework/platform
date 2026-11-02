@@ -882,25 +882,37 @@ func TestPendingRollbackToADaemonReleaseRefusedUnderAPlan(t *testing.T) {
 	}
 }
 
-// Astra plans-3b round 3 finding 1: with plans off a rollback reads no
-// manifest, so one that cannot be read does not stop it.
-func TestRollbackWithoutACatalogNeedsNoManifest(t *testing.T) {
+// R23: with plans off, an unreadable target manifest is treated as stateful.
+// The read is memoised across preflight and the conditional-write callback.
+func TestRollbackWithoutACatalogAdmitsUnreadableManifest(t *testing.T) {
 	fx := newConsoleFixture(t)
-	shipVersion(t, fx, "kass", "old1")
-	shipVersion(t, fx, "kass", "new2")
-	seedChannel(t, fx, "kass", "canary/x", "old1")
-	seedChannel(t, fx, "kass", "canary/x", "new2")
-	if err := fx.rel.Delete(context.Background(), release.ManifestKey(release.OpsAccount, "kass", "old1")); err != nil {
-		t.Fatal(err)
+	for _, v := range []string{"old1", "new2"} {
+		shipVersion(t, fx, "kass", v)
+		seedChannel(t, fx, "kass", "canary/x", v)
+		if err := fx.rel.Delete(t.Context(), release.ManifestKey(release.OpsAccount, "kass", v)); err != nil {
+			t.Fatal(err)
+		}
 	}
+	store := &statelessManifestReads{Store: fx.rel}
+	fx.srv.cfg.Releases = store
 	token := cliToken(t, fx, "paul@keymail.dev", "code-rollback-nomanifest")
 	if status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/kass/rollback", map[string]string{"channel": "canary/x"}, token); status != http.StatusOK {
-		t.Fatalf("CLI rollback with plans off and the target's manifest unreadable = %d %v, want 200", status, out)
+		t.Fatalf("rollback with unreadable manifest = %d %v", status, out)
+	}
+	if p := fx.channelVersion(t, "kass", "canary/x"); p.Version != "old1" {
+		t.Fatalf("API rollback = %+v", p)
+	}
+	if store.reads != 1 {
+		t.Fatalf("API target manifest reads = %d, want 1", store.reads)
 	}
 	c := signInPaul(t, fx)
+	store.reads = 0
 	postForm(t, c, fx.u("/apps/kass/rollback"), url.Values{"csrf": {sessionToken(t, fx, c)}, "channel": {"canary/x"}, "confirmed": {"1"}})
 	if p := fx.channelVersion(t, "kass", "canary/x"); p.Version != "new2" {
-		t.Fatalf("canary/x = %s after a second rollback with plans off, want new2", p.Version)
+		t.Fatalf("browser rollback = %+v", p)
+	}
+	if store.reads != 1 {
+		t.Fatalf("browser target manifest reads = %d, want 1", store.reads)
 	}
 }
 

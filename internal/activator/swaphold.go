@@ -10,6 +10,7 @@ import (
 	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 var (
@@ -27,10 +28,11 @@ var (
 // finishStop answers on woke exactly once, unless swapHold withdraws the
 // hold first (under a.mu, by clearing the entry's holdNext).
 type holdSpec struct {
-	gen    Gen // the attempt's build, staged path, digest and demand; N is drawn at spawn
-	at     Attempt
-	newest func(string) uint64
-	woke   chan holdWoke // buffered 1
+	statelessPrepared *statelessPreparation
+	gen               Gen // the attempt's build, staged path, digest and demand; N is drawn at spawn
+	at                Attempt
+	newest            func(string) uint64
+	woke              chan holdWoke // buffered 1
 	// settleCancel ends a canary's settle observation. holdWakeLocked puts
 	// it on the pinned entry, so an intentional stop of that entry cancels
 	// the observation before anything is stopped (spec §6.4).
@@ -99,6 +101,7 @@ func (a *Service) swapHold(ctx context.Context, at Attempt, newest func(string) 
 		newest: newest,
 		woke:   make(chan holdWoke, 1),
 	}
+	h.statelessPrepared, _ = ctx.Value(statelessPreparedKey{}).(*statelessPreparation)
 	if at.Canary {
 		h.settleCancel = scancel
 	}
@@ -353,7 +356,7 @@ func (a *Service) holdResult(sctx context.Context, at Attempt, newest func(strin
 func (a *Service) holdWakeLocked(e *actEntry, h *holdSpec) (*actEntry, error) {
 	pin := h.gen
 	next := &actEntry{host: e.host, route: e.route, state: actWaking, ready: make(chan struct{}), pin: &pin,
-		settleCancel: h.settleCancel}
+		settleCancel: h.settleCancel, statelessPrepared: h.statelessPrepared}
 	// The same gate here, at the stop's end, and again at the pinned wake's
 	// exec (spec §6.3, §7.4): the lease and the restore come between.
 	next.pinCheck = func() error { return a.attemptCurrentLocked(next, h.at, h.newest, true) }
@@ -513,6 +516,21 @@ func (a *Service) startPinnedAt(ctx context.Context, rt registry.Route, pin Gen,
 	if err := verifyStaged(pin.StagedPath, pin.Digest); err != nil {
 		return nil, "", pin, fmt.Errorf("staging: %w", err)
 	}
+	id, idErr := stagedIdentityOf(pin)
+	if idErr != nil {
+		return nil, "", pin, idErr
+	}
+	declarationRoute := rt
+	declarationRoute.Stateless = rt.Stateless || pin.Stateless
+	mode, digest, modeErr := a.storageMode(ctx, declarationRoute, id)
+	if modeErr != nil {
+		return nil, "", pin, modeErr
+	}
+	if mode != rt.Stateless {
+		return nil, "", pin, &wakeModeChange{id: id, selection: &release.RuntimeSelection{Identity: id, Stateless: mode, ManifestDigest: digest}}
+	}
+	pin.Stateless = mode
+	ctx = withStorageMode(ctx, rt, id, mode, digest)
 	pin.N = nextGen()
 	if pin.Tier == (cgroup.Limit{}) {
 		pin.Tier = gb.GenTier(rt, pin.Build) // the pinned artifact's own tier (spec §7.3)
@@ -535,6 +553,9 @@ func (a *Service) startPinnedAt(ctx context.Context, rt registry.Route, pin Gen,
 		return nil, "", pin, err
 	}
 	recorded := time.Now()
+	if mode {
+		ctx = a.withStatelessFinalCheck(ctx, rt)
+	}
 	g, proc, err := gb.StartStaged(withExecGate(ctx, gate), rt, pin)
 	if err != nil {
 		return proc, "", pin, err

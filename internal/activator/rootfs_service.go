@@ -588,8 +588,12 @@ func (a *Service) residentWaitingLocked(st *residentState) bool {
 // instance with a runtime that does not hibernate. A rootfs-v1 row is a
 // resident; any other runtime is refused by rootfsRefusalLocked, so it is
 // reported and never started.
+func statelessResident(rt registry.Route) bool {
+	return rt.Kind == "instance" && rt.Stateless && !rt.Hibernate && (rt.Runtime == "" || rt.Rootfs())
+}
+
 func residentShaped(rt registry.Route) bool {
-	return rt.Kind == "instance" && !rt.Hibernate && rt.Runtime != ""
+	return rt.Kind == "instance" && !rt.Hibernate && (rt.Runtime != "" || statelessResident(rt))
 }
 
 // errResidentNotRunnable refuses a proactive wake whose row, read again
@@ -685,7 +689,7 @@ func (a *Service) rootfsTick() {
 		return
 	}
 	for _, e := range a.entries {
-		if !e.route.Rootfs() {
+		if !e.route.Rootfs() && !statelessResident(e.route) {
 			continue
 		}
 		// The second line under the lease watch, for a resident, or a
@@ -855,6 +859,9 @@ var residentDrainBudget = 30 * time.Second
 // stopping and ends only when finishStop, after the termination proof,
 // closes ownerDone. The caller holds a.mu.
 func (a *Service) watchResidentLeaseLocked(e *actEntry) {
+	if e.gen.Stateless {
+		return
+	}
 	sig, ok := e.rep.(residentOwnership)
 	if !ok || e.ownerDone != nil {
 		return

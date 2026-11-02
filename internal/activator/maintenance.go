@@ -487,6 +487,10 @@ func (a *Service) cleanupFailedWake(ctx context.Context, e *actEntry, rt registr
 		w.stopOutcome.leaseReleased = w.stopOutcome.replicaClosed
 		return
 	}
+	if w.gen.Stateless && lease == nil {
+		w.stopOutcome.replicaClosed, w.stopOutcome.leaseReleased = true, true
+		return
+	}
 	w.stopOutcome.leaseReleased = a.giveBack(ctx, rt.Host, lease)
 }
 
@@ -504,6 +508,10 @@ func (a *Service) giveBackAfterStart(ctx context.Context, rt registry.Route, w *
 				layout: w.launchLayout, sliceOnly: true})
 			return
 		}
+	}
+	if w.gen.Stateless && lease == nil {
+		w.stopOutcome.replicaClosed, w.stopOutcome.leaseReleased = true, true
+		return
 	}
 	w.stopOutcome.leaseReleased = a.giveBack(ctx, rt.Host, lease)
 }

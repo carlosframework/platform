@@ -326,6 +326,8 @@ route POST /api/cli/system/pointer-digests
 route POST /api/cli/system/rollback
 route POST /api/cli/system/seeds-floor
 route POST /api/cli/system/update
+route POST /api/fleet/replicas/{account}/{app}/{host}/coordinator
+route POST /api/fleet/replicas/{account}/{app}/{host}/release
 route POST /api/ses/events
 route POST /auth/cli/accounts
 route POST /auth/cli/approve

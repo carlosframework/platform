@@ -250,12 +250,12 @@ func (s *Server) shipRootfsParts(w http.ResponseWriter, r *http.Request, mr *mul
 			File: release.RootfsArtifactFile, SHA256: sum, Size: meta.RootfsSize,
 		}},
 		Processes: req.procs,
-		Hibernate: meta.Hibernate,
-		JIT:       meta.JIT,
-		Label:     meta.Label,
-		Notes:     meta.Notes,
-		Swap:      meta.Swap,
-		Assets:    meta.Assets, // nil when the meta part carried no key
+		Stateless: meta.Stateless, Hibernate: meta.Hibernate,
+		JIT:    meta.JIT,
+		Label:  meta.Label,
+		Notes:  meta.Notes,
+		Swap:   meta.Swap,
+		Assets: meta.Assets, // nil when the meta part carried no key
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), apiShipRootfsStoreTimeout)
 	defer cancel()
@@ -273,6 +273,10 @@ func (s *Server) shipRootfsParts(w http.ResponseWriter, r *http.Request, mr *mul
 			jsonError(w, http.StatusConflict, fmt.Sprintf("version %s was already shipped with different processes, hibernation or jit. versions are immutable, so ship under a new version", ver))
 			return
 		}
+		if existing.Stateless != meta.Stateless {
+			jsonError(w, http.StatusConflict, release.ErrStorageDeclarationConflict.Error())
+			return
+		}
 		if refuseSwapConflict(w, existing.Swap, meta.Swap, ver) {
 			return
 		}
@@ -285,7 +289,7 @@ func (s *Server) shipRootfsParts(w http.ResponseWriter, r *http.Request, mr *mul
 		if !s.mintShippedAssets(ctx, w, acct.Sqid, app, existing.Assets) {
 			return
 		}
-		writeJSON(w, http.StatusOK, rootfsShipAnswer(ver, existing.Artifacts, existing.Swap, existing.Assets, probe))
+		writeJSON(w, http.StatusOK, rootfsShipAnswer(ver, existing.Artifacts, existing.Swap, existing.Assets, probe, existing.Stateless))
 		return
 	}
 	// The first-ship slot (Plan 4 Task 5): after the re-ship short circuit
@@ -315,7 +319,7 @@ func (s *Server) shipRootfsParts(w http.ResponseWriter, r *http.Request, mr *mul
 	if !s.mintShippedAssets(ctx, w, acct.Sqid, app, m.Assets) {
 		return
 	}
-	writeJSON(w, http.StatusCreated, rootfsShipAnswer(ver, m.Artifacts, m.Swap, m.Assets, probe))
+	writeJSON(w, http.StatusCreated, rootfsShipAnswer(ver, m.Artifacts, m.Swap, m.Assets, probe, m.Stateless))
 }
 
 // fixFirstRootfsKind is the ship side of the first-kind boundary (Astra R2
@@ -429,12 +433,15 @@ func (s spoolFile) Write(p []byte) (int, error) {
 
 // rootfsShipAnswer is a rootfs ship's answer, in the binary path's shape,
 // echoing the stored asset folders as that path does.
-func rootfsShipAnswer(ver string, artifacts map[string]release.Artifact, swap string, assets *release.Assets, probe string) map[string]any {
+func rootfsShipAnswer(ver string, artifacts map[string]release.Artifact, swap string, assets *release.Assets, probe string, stateless ...bool) map[string]any {
 	out := make(map[string]any, len(artifacts))
 	for name, a := range artifacts {
 		out[name] = map[string]any{"sha256": a.SHA256, "size": a.Size}
 	}
 	body := map[string]any{"result": "shipped", "version": ver, "artifacts": out}
+	if len(stateless) > 0 && stateless[0] {
+		body["stateless"] = true
+	}
 	addSwapEcho(body, swap)
 	addAssetsEcho(body, assets)
 	addBuildProbe(body, probe)

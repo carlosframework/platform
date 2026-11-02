@@ -2484,6 +2484,7 @@ func runShip(args []string) {
 	label := fs.String("label", "", "one-line human label for this release (\"fixing modals\")")
 	notes := fs.String("notes", "", "changelog fragment for this release")
 	notesFile := fs.String("notes-file", "", "file holding the changelog fragment (mutually exclusive with --notes)")
+	stateless := fs.Bool("stateless", false, shipStatelessNote)
 	swap := fs.String("swap", "", shipSwapFlagHelp)
 	var assets assetPathsFlag
 	fs.Var(&assets, "assets", shipAssetsFlagHelp)
@@ -2512,7 +2513,7 @@ func runShip(args []string) {
 	} else {
 		runShipRootfs(fs, rootfsShipOpts{
 			src: *rootfs, processesFile: *processes,
-			hibernate: *hibernate, jit: *jit, check: *check, checkEnv: checkEnv,
+			stateless: *stateless, hibernate: *hibernate, jit: *jit, check: *check, checkEnv: checkEnv,
 			app: *app, ver: *ver, label: *label, notes: *notes, notesFile: *notesFile, swap: *swap,
 			assets:  assets,
 			console: *consoleFlag, acctRaw: acctRaw, acctIDRaw: acctIDRaw, acctOf: acctOf,
@@ -2530,6 +2531,9 @@ func runShip(args []string) {
 		log.Fatal(usage)
 	}
 
+	if err := shipStatelessRefusal(*kind, *stateless); err != nil {
+		log.Fatal(err)
+	}
 	noteText, err := shipNoteText(*notes, *notesFile)
 	if err != nil {
 		log.Fatal(err)
@@ -2599,6 +2603,7 @@ func runShip(args []string) {
 				log.Fatal(err)
 			}
 		}
+		sess.shipStateless = *stateless
 		sess.shipSwap = *swap
 		sess.shipAssets = assets
 		if _, err := runShipAPI(sess, acct, fs, app2, *ver, *kind, *target, *label, noteText, capsSet, false, *programChange, message); err != nil {
@@ -2666,7 +2671,7 @@ func runShip(args []string) {
 		// manifest bytes byte-identical to what this verb wrote yesterday.
 		Capabilities: capsSet,
 		// "" when --swap was not given: omitempty keeps the bytes as before.
-		Swap: *swap,
+		Stateless: *stateless, Swap: *swap,
 		// nil when --assets was not given: omitempty keeps the bytes as before.
 		Assets: shipAssetsBlock(assets),
 	}

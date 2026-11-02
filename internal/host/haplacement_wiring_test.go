@@ -356,15 +356,15 @@ func TestColdPlacementProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reg.Close()
-	cfg := activator.Config{Bucket: locktest.FixtureBucket, Region: "eu-west-1", Prefix: "instances", Idle: time.Hour, Record: func(ctx context.Context, rt registry.Route) (provision.LifetimeEntry, error) {
+	cfg := activator.Config{Bucket: locktest.FixtureBucket, Region: "eu-west-1", Prefix: "instances", Idle: time.Hour, Record: func(ctx context.Context, rt registry.Route) (activator.RecordFacts, error) {
 		rec, _, err := provision.FindRecordByHost(ctx, release.NewDirStore(os.Getenv("COLD_PLACEMENT_STORE")), rt.Host)
 		if err != nil {
-			return provision.LifetimeEntry{}, err
+			return activator.RecordFacts{}, err
 		}
 		if rec == nil {
-			return provision.LifetimeEntry{}, os.ErrNotExist
+			return activator.RecordFacts{}, os.ErrNotExist
 		}
-		return provision.LifetimeEntryOf(*rec)
+		return activator.RecordFactsOf(*rec)
 	}}
 	lease.SetSelf(hafresh.Self{Ref: ref, IID: "i-" + ref, Account: "111122223333", Region: "eu-west-1"})
 	if err := lease.SetObligationDir(filepath.Join(root, "obligations")); err != nil {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/carlosframework/platform/internal/release"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -195,7 +196,7 @@ func (b *ExecBackend) captureLaunchEnv(rt registry.Route) (capturedEnv, error) {
 // after the read is never what the launch is handed. An eligible host's
 // takes the same capture into its escrow (escrowedLaunchEnv). Any other
 // host's is instanceEnvLayer, unchanged.
-func (b *ExecBackend) launchEnvLayer(ctx context.Context, rt registry.Route) (map[string]string, instancekey.Layer, error) {
+func (b *ExecBackend) launchEnvLayerForMode(ctx context.Context, rt registry.Route) (map[string]string, instancekey.Layer, error) {
 	ha, err := b.haHostNow(ctx, rt)
 	if err != nil {
 		return nil, instancekey.LayerNone, fmt.Errorf("secrets for %s: %w", rt.Host, err)
@@ -414,4 +415,11 @@ func (a *Service) IsHA(ctx context.Context, rt registry.Route) (bool, error) {
 		}
 	}
 	return rt.HA, nil
+}
+
+func (b *ExecBackend) launchEnvLayer(ctx context.Context, rt registry.Route) (map[string]string, instancekey.Layer, error) {
+	if rt.Stateless {
+		return b.statelessLaunchEnv(ctx, rt, release.StagedIdentity{})
+	}
+	return b.launchEnvLayerForMode(ctx, rt)
 }

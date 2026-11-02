@@ -17,6 +17,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/replicas"
 )
 
 // FailureFile is the failure records' home in the agent's data dir (spec
@@ -226,9 +227,16 @@ const reconciledReason = "the agent restarted before this execution recorded its
 // a file of schema 1 or 2 a new identity (rule 4).
 const failureSchema = 3
 
+type replicaReleaseSelection struct {
+	Identity replicas.Identity `json:"identity"`
+	Target   replicas.Build    `json:"target"`
+	ID       string            `json:"id"`
+}
+
 type failureFile struct {
-	Schema  int             `json:"schema"`
-	Records []FailureRecord `json:"records"`
+	ReplicaReleases map[string]replicaReleaseSelection `json:"replica_releases,omitempty"`
+	Schema          int                                `json:"schema"`
+	Records         []FailureRecord                    `json:"records"`
 	// HoldRan is the hold-ran markers by host. It is additive to schema 1: an
 	// agent that predates it ignores the key (encoding/json skips unknown
 	// fields), and a file without it has no markers.
@@ -376,10 +384,11 @@ func genKey(acct, app string) string { return acct + "/" + app }
 //     fails). Restoring or cloning a data dir must give the copy a new
 //     identity: drop the file's "book" key, and the open makes one (rule 4).
 type FailureBook struct {
-	write func([]byte) error
-	path  string
-	mu    sync.Mutex
-	recs  []FailureRecord
+	replicaReleases map[string]replicaReleaseSelection
+	write           func([]byte) error
+	path            string
+	mu              sync.Mutex
+	recs            []FailureRecord
 	// held is the hold-ran markers by host (HoldRan), saved with the records.
 	held map[string]HoldRan
 	// intents are the executions in flight by host (Intent), saved with the
@@ -523,6 +532,7 @@ func OpenFailureBook(dataDir string) (*FailureBook, error) {
 	if f.Schema != 1 && f.Schema != 2 && f.Schema != failureSchema {
 		return nil, fmt.Errorf("%s: unknown schema %d", b.path, f.Schema)
 	}
+	b.replicaReleases = f.ReplicaReleases
 	b.recs = f.Records
 	b.held = f.HoldRan
 	b.intents = f.Intents
@@ -741,7 +751,7 @@ func (b *FailureBook) saveLocked() error {
 		return nil
 	}
 	raw, err := json.MarshalIndent(failureFile{Schema: failureSchema, Records: b.recs, HoldRan: b.held, Seq: b.seq, Intents: b.intents,
-		Book: b.idLocked(), Gens: b.gens, Durable: true}, "", "  ")
+		Book: b.idLocked(), Gens: b.gens, Durable: true, ReplicaReleases: b.replicaReleases}, "", "  ")
 	if err == nil {
 		if b.write != nil {
 			err = b.write(raw)
@@ -828,6 +838,14 @@ func (b *FailureBook) clearedLocked(acct, app, build, host string) {
 		b.cleared = map[[4]string]uint64{}
 	}
 	b.cleared[clearKey(acct, app, build, host)] = b.bumpLocked()
+	// Keep retry invalidation in the same durable save as the grant's clear.
+	// An empty ID is a retry marker, so record evidence cannot resurrect it.
+	for key, selected := range b.replicaReleases {
+		if selected.Identity.Account == acct && selected.Identity.App == app && selected.Target.Version == build && (host == "" || selected.Identity.Host == host) {
+			selected.ID = ""
+			b.replicaReleases[key] = selected
+		}
+	}
 }
 
 // Record writes r unless a record for its build already stands, in which case
@@ -1305,4 +1323,45 @@ func (b *FailureBook) List() []FailureRecord {
 		out[i] = cloneRec(r)
 	}
 	return out
+}
+
+// ReplicaDeployID persists the selected release attempt before preparation can
+// acquire authority. Only a changed target/lifetime or an explicit retry changes
+// the ID. A durable terminal result never creates another attempt by itself.
+func (b *FailureBook) ReplicaDeployID(id replicas.Identity, target replicas.Build, observed *replicas.Deploy) (string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if id.Account == "" || id.App == "" || id.Host == "" || id.Incarnation == "" || target.Version == "" || target.Digest == "" {
+		return "", replicas.ErrFenced
+	}
+	// A failed prior save must land before any selected ID can escape.
+	if err := b.retryLocked(); err != nil {
+		return "", err
+	}
+	key := id.Host
+	selected, exists := b.replicaReleases[key]
+	if exists && selected.Identity == id && selected.Target == target && selected.ID != "" {
+		return selected.ID, nil
+	}
+	next := ""
+	// Recover an attempt made by this or a previous box, unless the local
+	// durable selection explicitly invalidated it for a retry.
+	if !exists && observed != nil && observed.ID != "" && observed.Incarnation == id.Incarnation && observed.Target == target {
+		next = observed.ID
+	}
+	if next == "" {
+		var err error
+		next, err = newBookID()
+		if err != nil {
+			return "", err
+		}
+	}
+	if b.replicaReleases == nil {
+		b.replicaReleases = map[string]replicaReleaseSelection{}
+	}
+	b.replicaReleases[key] = replicaReleaseSelection{Identity: id, Target: target, ID: next}
+	if err := b.saveLocked(); err != nil {
+		return "", err
+	}
+	return next, nil
 }

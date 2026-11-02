@@ -125,18 +125,18 @@ func haBackendEmptyIndex(t *testing.T, host string) (*ExecBackend, registry.Rout
 		}
 		h.mu.Unlock()
 	})
-	b.Cfg.Record = func(_ context.Context, rt registry.Route) (provision.LifetimeEntry, error) {
+	b.Cfg.Record = func(_ context.Context, rt registry.Route) (RecordFacts, error) {
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		h.gets++
 		if h.failRead {
-			return provision.LifetimeEntry{}, errors.New("deployment store unavailable")
+			return RecordFacts{}, errors.New("deployment store unavailable")
 		}
 		rec, ok := h.records[rt.Host]
 		if !ok {
-			return provision.LifetimeEntry{}, os.ErrNotExist
+			return RecordFacts{}, os.ErrNotExist
 		}
-		return provision.LifetimeEntryOf(rec)
+		return RecordFactsOf(rec)
 	}
 	old := restoreReplica
 	restoreReplica = func(_ context.Context, dbPath, _, _, _ string) (bool, error) {

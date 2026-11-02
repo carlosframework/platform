@@ -37,7 +37,7 @@ func remoteTestRegistry(t *testing.T) (*Registry, string) {
 
 func TestRemoteRegistryRoundTrip(t *testing.T) {
 	r, _ := remoteTestRegistry(t)
-	route := Route{Host: "remote.example.com", Kind: "instance", Status: "ready"}
+	route := Route{Host: "remote.example.com", Kind: "instance", Status: "ready", Stateless: true}
 	if err := r.Upsert(route); err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +45,7 @@ func TestRemoteRegistryRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := r.Get(route.Host)
-	if err != nil || got == nil || got.Version != "v2" || got.PrevVersion != "v1" {
+	if err != nil || got == nil || got.Version != "v2" || got.PrevVersion != "v1" || !got.Stateless {
 		t.Fatalf("route = %+v, %v", got, err)
 	}
 	resident := Route{Host: "resident.example.com", Kind: "instance", Socket: "/run/carlos/instances/resident.example.com/app.sock",
@@ -270,5 +270,23 @@ func TestRemoteCancellationDuringReconnect(t *testing.T) {
 	r.remote.connect = connect
 	if _, err := r.Get("unused"); err != nil {
 		t.Fatalf("call after startup cancellation: %v", err)
+	}
+}
+
+func TestStatelessServingProjectionRemote(t *testing.T) {
+	r, _ := remoteTestRegistry(t)
+	if err := r.Upsert(Route{Host: "shop.example.com", Kind: "instance", Socket: "/run/shop.sock"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.SetServingMode("shop.example.com", "v2", true); err != nil {
+		t.Fatal(err)
+	}
+	got, err := r.Get("shop.example.com")
+	if err != nil || !got.Stateless || got.ServingVersion != "v2" || !got.Resident() {
+		t.Fatalf("projection=%+v %v", got, err)
+	}
+	rows, err := r.ResidentInstances()
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("residents=%v %v", rows, err)
 	}
 }

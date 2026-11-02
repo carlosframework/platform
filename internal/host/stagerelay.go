@@ -217,6 +217,11 @@ func armStageRelay(ctx context.Context, reg *registry.Registry, dd string) {
 func armRolloutAndRelay(ctx context.Context, getenv func(string) string, svc *activator.Service, reg *registry.Registry, dd string,
 	sink activator.EventSink, openStore func(context.Context) (release.Store, error)) *rollout.Manager {
 	m := armRollout(ctx, getenv, svc, reg, dd, sink, openStore)
+	if svc != nil && svc.ReplicaDeployID == nil && !rollout.Enabled(getenv) {
+		if book, err := rollout.OpenFailureBook(dd); err == nil {
+			svc.ReplicaDeployID = book.ReplicaDeployID
+		}
+	}
 	if m != nil {
 		armStageRelay(ctx, reg, dd)
 	}

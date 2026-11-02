@@ -7,6 +7,12 @@ import (
 	"log"
 	"os"
 	"path"
+	"sync"
+	"sync/atomic"
+
+	"github.com/carlosframework/platform/internal/activator"
+	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/replicas"
 	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
@@ -139,6 +145,10 @@ func getExistingBinding(ctx context.Context, s release.Store, key string) (*Flee
 // startup, so a bare create-only Put (ifMatch "") would fail every write
 // after the first with ErrCASConflict.
 func WriteFleetBinding(ctx context.Context, s release.Store, b FleetBinding, takeover bool) error {
+	return writeFleetBinding(ctx, s, b, takeover, nil)
+}
+
+func writeFleetBinding(ctx context.Context, s release.Store, b FleetBinding, takeover bool, authority replicas.Authority) error {
 	body, err := json.Marshal(b)
 	if err != nil {
 		return err
@@ -153,6 +163,16 @@ func WriteFleetBinding(ctx context.Context, s release.Store, b FleetBinding, tak
 		return nil
 	}
 
+	if authority != nil {
+		if err := authority.Err(); err != nil {
+			return err
+		}
+		select {
+		case <-authority.Lost():
+			return replicas.ErrFenced
+		default:
+		}
+	}
 	if _, err := s.Put(ctx, key, body, etag); err != nil {
 		if !errors.Is(err, release.ErrCASConflict) {
 			return err
@@ -167,6 +187,16 @@ func WriteFleetBinding(ctx context.Context, s release.Store, b FleetBinding, tak
 		}
 		if bindingBlocked(existing, b, takeover) {
 			return nil
+		}
+		if authority != nil {
+			if err := authority.Err(); err != nil {
+				return err
+			}
+			select {
+			case <-authority.Lost():
+				return replicas.ErrFenced
+			default:
+			}
 		}
 		if _, err := s.Put(ctx, key, body, etag); err != nil {
 			return err
@@ -335,6 +365,10 @@ func ReconcileFleetBindings(ctx context.Context, s release.Store, reg *registry.
 // fetching, so the refusal is now total and depends on no I/O at all.
 func fleetBindingHook(store release.Store, fleet, box string) func(rt registry.Route) {
 	return func(rt registry.Route) {
+		if rt.Stateless {
+			backstopFullDue.Store(true)
+			return
+		}
 		if rt.IsSidecar() {
 			return
 		}
@@ -376,6 +410,12 @@ func publishResidentFleetBindings(store release.Store, fleet, box string, reg *r
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	now := time.Now().UnixMilli()
+	for _, rt := range routes {
+		if rt.Stateless {
+			backstopFullDue.Store(true)
+			break
+		}
+	}
 	for _, host := range residentBindingHosts(routes) {
 		b := FleetBinding{Host: host, Fleet: fleet, Box: box, BoundAt: now}
 		if err := WriteFleetBinding(ctx, store, b, false); err != nil {
@@ -398,10 +438,61 @@ func publishResidentFleetBindings(store release.Store, fleet, box string, reg *r
 func residentBindingHosts(routes []registry.Route) []string {
 	var out []string
 	for _, rt := range routes {
-		if rt.Host == "" || rt.IsSidecar() {
+		if rt.Host == "" || rt.IsSidecar() || rt.Stateless {
 			continue
 		}
 		out = append(out, rt.Host)
 	}
 	return out
+}
+
+// statelessBindingPublisher consumes the existing instance reconcile read.
+// Its memory suppresses identical binding work across ticks and renewals.
+// Publication failure leaves the state unacknowledged for the next pass.
+type statelessBindingPublisher struct {
+	mu          sync.Mutex
+	store       release.Store
+	fleet, box  string
+	coordinator *activator.CoordinationClient
+	published   map[string]string
+}
+
+var armedStatelessBindings atomic.Pointer[statelessBindingPublisher]
+
+func (p *statelessBindingPublisher) publish(ctx context.Context, rec provision.Record, rt registry.Route) error {
+	if p == nil || p.coordinator == nil || !rt.Stateless || rt.IsSidecar() || rt.IsForward() || !rt.Provisioned || rt.Status != "ready" || rt.Host != rec.Host || rt.Account != rec.Account || rt.App != rec.App || rt.Assigned != rec.FleetBoxAt {
+		return nil
+	}
+	fleet, ok := registry.FleetPlacement(rec.Region)
+	if !ok || fleet != p.fleet || rec.FleetBox != p.box || rec.Coordinator == nil || rec.Coordinator.Box != p.box {
+		return nil
+	}
+	incarnation, err := provision.Incarnation(rec.Account, rec.App, rec.Host, rec.CreatedAt)
+	if err != nil {
+		return err
+	}
+	id := replicas.Identity{Account: rec.Account, App: rec.App, Host: rec.Host, Incarnation: incarnation}
+	a := p.coordinator.Held(id)
+	if a == nil {
+		return nil
+	}
+	state, _ := json.Marshal(struct {
+		Identity           replicas.Identity
+		Term, Box, Version string
+		Deploy             *replicas.Deploy
+	}{id, rec.Coordinator.Term, p.box, rt.ServingVersion, rec.ReplicaDeploy})
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.published[rec.Host] == string(state) {
+		return nil
+	}
+	binding := FleetBinding{Host: rec.Host, Fleet: p.fleet, Box: p.box, BoundAt: time.Now().UnixMilli()}
+	if err := writeFleetBinding(ctx, p.store, binding, true, a); err != nil {
+		return err
+	}
+	if p.published == nil {
+		p.published = make(map[string]string)
+	}
+	p.published[rec.Host] = string(state)
+	return nil
 }

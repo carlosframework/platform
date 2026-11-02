@@ -46,19 +46,30 @@ func plan9SealQueuedStmtQuery(st *sql.Stmt, out chan<- error) {
 	out <- err
 }
 
+func plan9SealStacks(buf []byte) []byte {
+	buf = buf[:cap(buf)]
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			return buf[:n]
+		}
+		buf = make([]byte, len(buf)*2)
+	}
+}
+
 // waitPlan9SealQueued returns once the goroutine running fn has finished
 // (done has a value) or is parked on the database/sql driver-connection lock,
 // which the batch commit holds.
 func waitPlan9SealQueued(t *testing.T, fn string, done chan error) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
-	buf := make([]byte, 1<<20)
+	buf := make([]byte, 128)
 	for time.Now().Before(deadline) {
 		if len(done) > 0 {
 			return
 		}
-		n := runtime.Stack(buf, true)
-		for _, g := range strings.Split(string(buf[:n]), "\n\n") {
+		buf = plan9SealStacks(buf)
+		for _, g := range strings.Split(string(buf), "\n\n") {
 			onDriver := strings.Contains(g, "database/sql.withLock(") || strings.Contains(g, "database/sql.resultFromStatement(") || strings.Contains(g, "database/sql.rowsiFromStatement(")
 			if strings.Contains(g, "console."+fn+"(") && onDriver && strings.Contains(g, "sync.(*Mutex).lockSlow(") {
 				return
@@ -248,11 +259,11 @@ func TestPlan9SQLSealDuringHandleRegistration(t *testing.T) {
 					}
 				}()
 				deadline := time.Now().Add(10 * time.Second)
-				buf := make([]byte, 1<<20)
+				buf := make([]byte, 128)
 				waiting := false
 				for time.Now().Before(deadline) && !waiting {
-					n := runtime.Stack(buf, true)
-					for _, g := range strings.Split(string(buf[:n]), "\n\n") {
+					buf = plan9SealStacks(buf)
+					for _, g := range strings.Split(string(buf), "\n\n") {
 						if strings.Contains(g, "console.(*claimBoundDB)."+method+"(") && strings.Contains(g, "sync.(*Mutex).lockSlow(") {
 							waiting = true
 							break

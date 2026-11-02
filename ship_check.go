@@ -190,6 +190,9 @@ func (c *rootfsCheck) makeImageAndVolumes(ctx context.Context) bool {
 		{c.prefix + "-run", []string{"--opt", "type=tmpfs", "--opt", "device=tmpfs",
 			"--opt", fmt.Sprintf("o=uid=%d,gid=%d,mode=0700", checkUID, checkUID)}},
 	} {
+		if c.b.stateless && v.name == c.prefix+"-data" {
+			continue
+		}
 		c.volumes = append(c.volumes, v.name)
 		args := append([]string{"volume", "create", "--label", "carlos-check=" + c.id, "--driver", "local"}, v.opts...)
 		if _, err := c.rt.run(ctx, nil, append(args, v.name)...); err != nil {
@@ -207,6 +210,9 @@ func (c *rootfsCheck) makeImageAndVolumes(ctx context.Context) bool {
 // waits for it to exit 0. It is recorded like every container, so the
 // cleanup removes it.
 func (c *rootfsCheck) prepareData(ctx context.Context) bool {
+	if c.b.stateless {
+		return true
+	}
 	// A process's container is <prefix>-<name>, and a worker may be named
 	// prepare (release.ValidWorkerName). The helper's "_" is outside that
 	// grammar, and inside the runtimes' container names
@@ -268,7 +274,11 @@ func (c *rootfsCheck) processVars(name string) map[string]string {
 	// last keeps it so whatever reaches here.
 	maps.Copy(vars, c.b.checkEnv)
 	vars["CARLOS_SOCKET"] = checkSocket
-	vars["CARLOS_DB"] = checkDB
+	if c.b.stateless {
+		delete(vars, "CARLOS_DB")
+	} else {
+		vars["CARLOS_DB"] = checkDB
+	}
 	vars["CARLOS_HOST"] = checkHost
 	vars["CARLOS_REGION"] = "local"
 	return vars
@@ -295,10 +305,13 @@ func (c *rootfsCheck) runArgs(ctr, name string) []string {
 		"--memory", mem, "--memory-swap", mem,
 		"--cap-drop", "ALL", "--security-opt", "no-new-privileges",
 		"--platform", "linux/arm64", "--user", user,
-		"-v", c.volumeMount(0, checkDataDir),
-		"-v", c.volumeMount(1, checkRunDir),
-		"-v", c.probe + ":" + checkProbeMount + ":ro",
 	}
+	if c.b.stateless {
+		args = append(args, "-v", c.volumeMount(0, checkRunDir))
+	} else {
+		args = append(args, "-v", c.volumeMount(0, checkDataDir), "-v", c.volumeMount(1, checkRunDir))
+	}
+	args = append(args, "-v", c.probe+":"+checkProbeMount+":ro")
 	vars := c.processVars(name)
 	for _, k := range slices.Sorted(maps.Keys(vars)) {
 		args = append(args, "-e", k+"="+vars[k])

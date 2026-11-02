@@ -1,0 +1,72 @@
+package provision
+
+import (
+	"context"
+	"encoding/json"
+	"reflect"
+	"strings"
+	"time"
+
+	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/replicas"
+)
+
+type replicaWriteKey struct{}
+
+func replicaIdentity(rec *Record, id replicas.Identity) error {
+	incarnation, err := Incarnation(rec.Account, rec.App, rec.Host, rec.CreatedAt)
+	if err != nil || rec.Retired || id.Account != rec.Account || id.App != rec.App || id.Host != rec.Host || id.Incarnation != incarnation {
+		return replicas.ErrFenced
+	}
+	return nil
+}
+
+func SetRecordCoordinator(ctx context.Context, s release.Store, id replicas.Identity, change replicas.CoordinatorChange, now time.Time) (*Record, error) {
+	started := time.Now()
+	var result *Record
+	err := release.WithAppMutation(ctx, s, id.Account, id.App, "provision.SetRecordCoordinator", func(ctx context.Context) error {
+		var err error
+		ctx = context.WithValue(ctx, replicaWriteKey{}, "coordinator")
+		result, err = updateRecord(ctx, s, id.Account, id.App, id.Host, func(rec *Record) error {
+			if err := replicaIdentity(rec, id); err != nil {
+				return err
+			}
+			if (strings.HasPrefix(rec.Region, "fleet/") && rec.FleetBox == "") || (rec.FleetBox != "" && rec.FleetBox != change.Box) {
+				return replicas.ErrFenced
+			}
+			next, err := replicas.ChangeCoordinator(rec.Coordinator, change, now.Add(time.Since(started)))
+			if err != nil {
+				return err
+			}
+			rec.Coordinator = &next
+			return nil
+		})
+		return err
+	})
+	return result, err
+}
+
+func replicaFieldsFixed(ctx context.Context, before, body []byte) error {
+	nextFields, _, err := RecordSequence(body)
+	if err != nil {
+		return err
+	}
+	if isTombstoneOf(before, nextFields) {
+		return nil
+	}
+	var old, next struct {
+		Coordinator   *replicas.Coordinator `json:"coordinator"`
+		ReplicaDeploy *replicas.Deploy      `json:"replica_deploy"`
+	}
+	if json.Unmarshal(before, &old) != nil || json.Unmarshal(body, &next) != nil {
+		return ErrRecordSequence
+	}
+	field, _ := ctx.Value(replicaWriteKey{}).(string)
+	if field != "coordinator" && !reflect.DeepEqual(old.Coordinator, next.Coordinator) {
+		return replicas.ErrFenced
+	}
+	if field != "replica_deploy" && !reflect.DeepEqual(old.ReplicaDeploy, next.ReplicaDeploy) {
+		return replicas.ErrFenced
+	}
+	return nil
+}

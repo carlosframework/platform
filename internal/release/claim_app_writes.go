@@ -48,9 +48,10 @@ func (sg Signer) PromoteOnLadder(ctx context.Context, s Store, acct, app, channe
 }
 
 // RollbackAuthorized is claimRawRollbackAuthorized under one app mutation.
-func (sg Signer) RollbackAuthorized(ctx context.Context, s Store, acct, app, channel string, authorize func(*Pipeline) error) error {
+// Each optional checkTarget judges the selected history entry before the CAS.
+func (sg Signer) RollbackAuthorized(ctx context.Context, s Store, acct, app, channel string, authorize func(*Pipeline) error, checkTarget ...func(string) error) error {
 	return WithAppMutation(ctx, s, acct, app, "release.Rollback", func(ctx context.Context) error {
-		return sg.claimRawRollbackAuthorized(ctx, s, acct, app, channel, authorize)
+		return sg.claimRawRollbackAuthorized(ctx, s, acct, app, channel, authorize, checkTarget...)
 	})
 }
 

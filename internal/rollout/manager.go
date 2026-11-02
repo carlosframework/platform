@@ -59,7 +59,8 @@ type Deps struct {
 	Box string
 	// Demand is release.CanonicalDemand bound to the deploy store and this
 	// box's platform (spec §4.2).
-	Demand func(ctx context.Context, acct, app, version, stagedPath string) (demand, digest string, err error)
+	Demand    func(ctx context.Context, acct, app, version, stagedPath string) (demand, digest string, err error)
+	Selection func(context.Context, registry.Route, string, string) (release.RuntimeSelection, error)
 	// Policy reads the app's default config bundle (spec §4.1).
 	Policy func(ctx context.Context, acct, app string) (*appconfig.Manifest, error)
 	// Pointer reads a channel's signed pointer, verified (release.Channel).
@@ -1320,6 +1321,16 @@ func (m *Manager) resolve(ctx context.Context, d dispatch, rt registry.Route) (a
 		a.Mode = RecoveryMode(policy, rt.GoodDemand)
 		return a, nil
 	}
+	if m.d.Selection != nil {
+		selection, err := m.d.Selection(ctx, rt, d.ID.Build, path)
+		if err != nil {
+			return a, err
+		}
+		a.Declaration = &selection
+		a.StagedPath, a.Digest, a.Demand = selection.Identity.StagedPath, selection.Identity.Digest, selection.Identity.Demand
+		a.Mode = AttemptMode(policy, a.Demand)
+		return a, nil
+	}
 	demand, digest, err := m.stagedDemand(ctx, rt, d.ID.Build, path)
 	if err != nil {
 		return a, err
@@ -1409,6 +1420,14 @@ func (m *Manager) servedOneShot(host string, g activator.Gen, snap uint64) {
 // so two writers never race on one row. The caller holds m.goodMu.
 func (m *Manager) setServingLocked(host string, g activator.Gen) {
 	if g.Worker {
+		return
+	}
+	if projection, ok := m.d.Routes.(interface {
+		SetServingMode(string, string, bool) error
+	}); ok {
+		if err := projection.SetServingMode(host, g.Build, g.Stateless); err != nil {
+			m.d.Logf("rollout: %s: record serving build %s: %v", host, g.Build, err)
+		}
 		return
 	}
 	if err := m.d.Routes.SetServingVersion(host, g.Build); err != nil {

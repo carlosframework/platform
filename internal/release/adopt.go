@@ -1841,6 +1841,12 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 				return err
 			}
 		}
+		if m != nil && m.Stateless != rt.Stateless && rt.Kind == "instance" && rt.Socket != "" && rt.Backing == "" && rt.Tunnel == "" && rt.GoodVersion == "" && rt.ServingVersion == "" && running == "" {
+			if err := reg.SeedStateless(rt, m.Stateless); err != nil {
+				return err
+			}
+			rt.Stateless = m.Stateless
+		}
 		if err := PointLive(optDir, rt.Host, RouteAccount(rt), ver, rt.App, running); err != nil {
 			return err
 		}

@@ -557,6 +557,10 @@ func (s *Server) executePendingPromote(ctx context.Context, acct *Account, app, 
 			return "", errors.New(planCheckFailedCopy)
 		}
 	}
+	if ref := s.statelessVersionRefusal(ctx, acct.Sqid, app, p.Channel, p.Version); ref != nil {
+		return "", &statelessSelectionError{ref}
+	}
+
 	res, err := release.PromoteOnLadder(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, p.Channel, p.Version,
 		release.PromoteOptions{Actor: actor, Hotfix: p.Hotfix, Retry: p.Retry})
 	if err != nil {
@@ -636,7 +640,7 @@ func (s *Server) executePendingFastTrack(ctx context.Context, acct *Account, app
 		return "", errors.New("channel " + p.Channel + " now serves " + cur.Version +
 			", not the " + p.Version + " this was proposed for — re-propose")
 	}
-	ver, err := release.FastTrack(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, p.Channel, actor)
+	ver, err := release.FastTrack(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, p.Channel, actor, s.statelessSelectionGuard(ctx, acct.Sqid, app, p.Channel))
 	if err != nil {
 		log.Printf("console: execute fast-track %s %s: %v", app, p.Channel, err)
 		return "", err

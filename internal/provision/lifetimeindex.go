@@ -1,6 +1,7 @@
 package provision
 
 import (
+	"slices"
 	"sync"
 	"time"
 )
@@ -37,9 +38,10 @@ func LifetimeEntryOf(rec Record) (LifetimeEntry, error) {
 // an entry (its identity is malformed) is left out: a miss, which the
 // activator answers with a record read of its own.
 type LifetimeIndex struct {
-	mu sync.Mutex
-	m  map[string]LifetimeEntry
-	ha map[string]bool
+	mu             sync.Mutex
+	m              map[string]LifetimeEntry
+	ha             map[string]bool
+	replicaRecords map[string]Record
 }
 
 // Replace makes recs, by host, the whole index: called after a complete
@@ -50,6 +52,10 @@ func (x *LifetimeIndex) Replace(recs map[string]Record) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	x.m = m
+	x.replicaRecords = make(map[string]Record, len(m))
+	for h := range m {
+		x.replicaRecords[h] = replicaRecordSnapshot(recs[h])
+	}
 	x.stickLocked(m)
 }
 
@@ -62,8 +68,12 @@ func (x *LifetimeIndex) Merge(recs map[string]Record) {
 	if x.m == nil {
 		x.m = map[string]LifetimeEntry{}
 	}
+	if x.replicaRecords == nil {
+		x.replicaRecords = map[string]Record{}
+	}
 	for h, e := range m {
 		x.m[h] = e
+		x.replicaRecords[h] = replicaRecordSnapshot(recs[h])
 	}
 	x.stickLocked(m)
 }
@@ -111,4 +121,28 @@ func entriesOf(recs map[string]Record) map[string]LifetimeEntry {
 		}
 	}
 	return m
+}
+
+// ReplicaRecord returns release-preparation facts from the existing reconcile
+// read. A launch must still check the record freshly at its final exec gate.
+func (x *LifetimeIndex) ReplicaRecord(host string) (Record, bool) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	rec, ok := x.replicaRecords[host]
+	return replicaRecordSnapshot(rec), ok
+}
+
+func replicaRecordSnapshot(rec Record) Record {
+	snapshot := Record{Account: rec.Account, App: rec.App, Host: rec.Host, CreatedAt: rec.CreatedAt, HA: rec.HA}
+	if rec.Coordinator != nil {
+		c := *rec.Coordinator
+		snapshot.Coordinator = &c
+	}
+	if rec.ReplicaDeploy != nil {
+		d := *rec.ReplicaDeploy
+		d.Order = slices.Clone(d.Order)
+		d.Completed = slices.Clone(d.Completed)
+		snapshot.ReplicaDeploy = &d
+	}
+	return snapshot
 }

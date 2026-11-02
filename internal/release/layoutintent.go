@@ -398,3 +398,7 @@ func PreLayout(version string) bool {
 func RecordLayoutIntent(ctx context.Context, s Store, mode, box string, force bool) (LayoutIntent, error) {
 	return AppendLayoutIntent(ctx, s, LayoutIntent{Mode: mode, Scope: LayoutScope{Box: box}, Force: force})
 }
+
+// Reserved first releases for stateless runtime and fleet replicas.
+const StatelessRuntimeFloor = "v0.34.0"
+const StatelessReplicasFloor = "v0.35.0"

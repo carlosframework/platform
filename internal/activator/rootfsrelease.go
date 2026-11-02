@@ -366,6 +366,10 @@ func (a *Service) releaseAppLog(rt registry.Route) io.Writer {
 // gone. Never call it with a.mu held.
 func (a *Service) runRelease(ctx context.Context, e *actEntry, rt registry.Route, id release.StagedIdentity,
 	held leaseWatch, gate func() error) (executed bool, err error) {
+	return a.runReleaseAdmitted(ctx, e, rt, id, held, gate, nil)
+}
+
+func (a *Service) runReleaseAdmitted(ctx context.Context, e *actEntry, rt registry.Route, id release.StagedIdentity, held leaseWatch, gate func() error, beforeExec func() error) (executed bool, err error) {
 	host := rt.Host
 	// INV-R4: one release per host, whatever state the last one is in.
 	a.mu.Lock()
@@ -459,6 +463,11 @@ func (a *Service) runRelease(ctx context.Context, e *actEntry, rt registry.Route
 	}
 	if err := a.recordBuild(ctx, host, id.Version); err != nil {
 		return refuse(err, true)
+	}
+	if beforeExec != nil {
+		if err := beforeExec(); err != nil {
+			return refuse(err, true)
+		}
 	}
 	emitEvent(a.Logs, rt, "info", fmt.Sprintf(rolloutwords.EventReleaseStarted, id.Version))
 	limit := releaseTimeout(procs[release.ProcessRelease])

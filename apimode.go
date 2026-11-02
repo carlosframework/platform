@@ -85,7 +85,8 @@ type apiSession struct {
 	// shipSwap is the release's own swap demand for ship ("hold" or ""),
 	// set from --swap by runShip and runDeploy. A field for deferSaves'
 	// reason: ship has many callers and only those two take the flag.
-	shipSwap string
+	shipSwap      string
+	shipStateless bool
 	// shipAssets is the release's asset folders for ship (--assets), set by
 	// runShip, carried exactly as shipSwap is. nil sends no assets key.
 	shipAssets []string
@@ -4882,8 +4883,9 @@ func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind, la
 			Capabilities  json.RawMessage `json:"capabilities,omitempty"`
 			ProgramChange bool            `json:"program_change,omitempty"`
 			Swap          string          `json:"swap,omitempty"`
+			Stateless     bool            `json:"stateless,omitempty"`
 			Assets        *release.Assets `json:"assets,omitempty"`
-		}{version, kind, label, notes, message, capsRaw, programChange, s.shipSwap, shipAssetsBlock(s.shipAssets)})
+		}{version, kind, label, notes, message, capsRaw, programChange, s.shipSwap, s.shipStateless, shipAssetsBlock(s.shipAssets)})
 		if err != nil {
 			return err
 		}
@@ -4911,6 +4913,9 @@ func (s *apiSession) ship(ctx context.Context, a apiAcct, app, version, kind, la
 	switch status {
 	case http.StatusCreated, http.StatusOK:
 		if err := checkCapabilitiesEcho(capsSet, body); err != nil {
+			return apiShipResult{}, err
+		}
+		if err := checkStatelessEcho(s.shipStateless, body); err != nil {
 			return apiShipResult{}, err
 		}
 		if err := checkSwapEcho(s.shipSwap, body); err != nil {

@@ -122,7 +122,9 @@ type Route struct {
 	// for AssetsOff's reason.
 	AssetGen string
 
-	LastError   string
+	LastError string
+	// Stateless projects the serving generation mode; it never authorizes a launch.
+	Stateless   bool `json:"stateless,omitempty"`
 	DBPath      string
 	Version     string
 	PrevVersion string
@@ -688,6 +690,7 @@ var routeAddedColumns = []addedColumn{
 	{Name: "region", Type: "TEXT", Default: "''"},
 	{Name: "channel", Type: "TEXT", Default: "''"},
 	{Name: "hibernate", Type: "INTEGER", Default: "0"},
+	{Name: "stateless", Type: "INTEGER", Default: "0"},
 	{Name: "canary", Type: "INTEGER", Default: "0"},
 	{Name: "replication", Type: "TEXT", Default: "''"},
 	{Name: "next_due", Type: "INTEGER", Default: "0"},
@@ -1084,10 +1087,10 @@ provisioned, seed, unit, fleet_box, addrs, health, steering, gate, created_at,
 args, idle_seconds, max_run_seconds, replicas, replica, claim_incarnation, claim_stamp, claim_owner, claim_row_id, hold_op,
 good_version, good_digest, good_demand, serving_version, update_settings, build_state,
 seed_source, import_gate, runtime, rate_limit, assets_off, asset_gen, incarnation, serving_seq,
-egress_allow, size, policy_expires_at, ha, fleet_assigned, fleet_moved, fleet_label`
+egress_allow, size, policy_expires_at, ha, fleet_assigned, fleet_moved, fleet_label, stateless`
 
 // routeColCount is the number of names in routeCols.
-const routeColCount = 68
+const routeColCount = 69
 
 // placeholders is n comma-joined bind parameters.
 func placeholders(n int) string {
@@ -1096,7 +1099,7 @@ func placeholders(n int) string {
 
 func scanRoute(scan func(...any) error) (Route, error) {
 	var t Route
-	var hib, can, sn, plat, prov, rep, assetsOff, ha, moved int
+	var hib, can, sn, plat, prov, rep, assetsOff, ha, moved, stateless int
 	err := scan(&t.Host, &t.Slug, &t.Kind, &t.Socket, &t.Addr, &t.Status,
 		&t.LastError, &t.DBPath, &t.Version, &t.PrevVersion, &t.App, &t.Pool,
 		&t.Region, &t.Channel, &hib, &can, &t.Replication, &t.NextDue, &t.Backing,
@@ -1106,7 +1109,8 @@ func scanRoute(scan func(...any) error) (Route, error) {
 		&t.Args, &t.IdleSeconds, &t.MaxRunSeconds, &t.Replicas, &rep, &t.ClaimIncarnation, &t.ClaimStamp, &t.ClaimOwner, &t.ClaimRowID, &t.HoldOp,
 		&t.GoodVersion, &t.GoodDigest, &t.GoodDemand, &t.ServingVersion, &t.UpdateSettings, &t.BuildState,
 		&t.SeedSource, &t.ImportGate, &t.Runtime, &t.RateLimit, &assetsOff, &t.AssetGen, &t.Incarnation, &t.ServingSeq,
-		&t.EgressAllow, &t.Size, &t.PolicyExpiresAt, &ha, &t.Assigned, &moved, &t.FleetLabel)
+		&t.EgressAllow, &t.Size, &t.PolicyExpiresAt, &ha, &t.Assigned, &moved, &t.FleetLabel, &stateless)
+	t.Stateless = stateless != 0
 	t.HA = ha != 0
 	t.Moved = moved != 0
 	t.AssetsOff = assetsOff != 0
@@ -1557,6 +1561,7 @@ ON CONFLICT(host) DO UPDATE SET
   region=CASE WHEN routes.runtime != '' AND NOT (`+tenantChangedSQL+`) THEN routes.region ELSE excluded.region END,
   channel=excluded.channel,
   hibernate=CASE WHEN routes.runtime != '' AND NOT (`+tenantChangedSQL+`) THEN routes.hibernate ELSE excluded.hibernate END,
+  stateless=excluded.stateless,
   canary=excluded.canary,
   next_due=excluded.next_due,
   backing=excluded.backing, status_named=excluded.status_named,
@@ -1674,7 +1679,7 @@ func routeArgs(t Route) []any {
 		t.Replicas, b2iDB(t.Replica), t.ClaimIncarnation, t.ClaimStamp, t.ClaimOwner, t.ClaimRowID, t.HoldOp,
 		t.GoodVersion, t.GoodDigest, t.GoodDemand, t.ServingVersion, t.UpdateSettings, t.BuildState,
 		t.SeedSource, t.ImportGate, t.Runtime, t.RateLimit, b2iDB(t.AssetsOff), t.AssetGen, t.Incarnation, t.ServingSeq,
-		t.EgressAllow, t.Size, t.PolicyExpiresAt, b2iDB(t.HA), t.Assigned, b2iDB(t.Moved), t.FleetLabel,
+		t.EgressAllow, t.Size, t.PolicyExpiresAt, b2iDB(t.HA), t.Assigned, b2iDB(t.Moved), t.FleetLabel, b2iDB(t.Stateless),
 	}
 }
 
@@ -3105,6 +3110,51 @@ WHERE host = ? AND kind <> 'forward' AND good_version = ? AND good_digest = ? AN
 	return fmt.Errorf("%w: %s now holds %+v", ErrGoodBuildChanged, host, cur)
 }
 
+// SeedStateless gives a fresh exec row its verified staged mode before its
+// first wake. Version is only a staged-build stamp; ServingVersion and
+// GoodVersion are the serving evidence. It never changes either serving stamp.
+func (r *Registry) SeedStateless(observed Route, stateless bool) error {
+	if observed.IsForward() {
+		return ErrForwardRow
+	}
+	if observed.Kind != "instance" || observed.Socket == "" || observed.Backing != "" || observed.Tunnel != "" || observed.GoodVersion != "" || observed.ServingVersion != "" {
+		return ErrGoodBuildChanged
+	}
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SeedStateless", Observed: observed, On: stateless}, nil)
+		return err
+	}
+	tx, err := r.sql.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	current, err := scanRoute(tx.QueryRow(`SELECT `+routeCols+` FROM routes WHERE host=?`, observed.Host).Scan)
+	if err != nil {
+		return err
+	}
+	if current.IsForward() {
+		return ErrForwardRow
+	}
+	if current != observed {
+		return ErrGoodBuildChanged
+	}
+	if _, err := tx.Exec(`UPDATE routes SET stateless=? WHERE host=? AND kind <> 'forward'`, b2iDB(stateless), observed.Host); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// SetServingMode projects the actual serving generation in one update.
+func (r *Registry) SetServingMode(host, version string, stateless bool) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetServingMode", Host: host, Ver: version, On: stateless}, nil)
+		return err
+	}
+	_, err := r.sql.Exec(`UPDATE routes SET serving_version = ?, stateless = ? WHERE host = ? AND kind <> 'forward'`, version, b2iDB(stateless), host)
+	return err
+}
+
 // SetServingVersion records the build of the generation that just became
 // current (spec §3), as a narrow UPDATE.
 func (r *Registry) SetServingVersion(host, ver string) error {
@@ -3266,7 +3316,7 @@ func (r *Registry) ResidentInstances() ([]Route, error) {
 	}
 
 	rows, err := r.sql.Query(`SELECT ` + routeCols + ` FROM routes
-WHERE kind = 'instance' AND runtime = '` + RuntimeRootfsV1 + `' AND hibernate = 0 AND (status = '' OR status = 'ready')
+WHERE kind = 'instance' AND (runtime = '` + RuntimeRootfsV1 + `' OR (runtime = '' AND stateless = 1)) AND hibernate = 0 AND (status = '' OR status = 'ready')
 AND hold_op = '' AND import_gate = '' AND socket != '' AND backing = '' AND tunnel = '' ORDER BY host`)
 	if err != nil {
 		return nil, err
@@ -3894,7 +3944,7 @@ SELECT rowid, status, socket, addr, version, hibernate, channel, backing, tunnel
        db_path, region, fleet_box, addrs, health, gate, hold_op, import_gate, rate_limit,
        claim_incarnation, claim_stamp, claim_owner, claim_row_id,
        assets_off, asset_gen, incarnation, serving_seq,
-       host, kind, account, app, platform, fleet_label,
+       host, kind, account, app, platform, fleet_label, stateless,
        ` + fingerprintForwardInert + `
 FROM routes ORDER BY rowid`)
 	if err != nil {
@@ -3904,7 +3954,7 @@ FROM routes ORDER BY rowid`)
 	h := sha256.New()
 	n := 0
 	for rows.Next() {
-		var rowid, hibernate, assetsOff, platform, forwardInert int64
+		var rowid, hibernate, assetsOff, platform, forwardInert, stateless int64
 		var pair Pair
 		var claim ClaimOwnership
 		var assetGen string
@@ -3914,7 +3964,7 @@ FROM routes ORDER BY rowid`)
 			&channel, &backing, &tunnel, &dbPath, &region, &fleetBox, &addrs, &health, &gate, &holdOp, &importGate, &rateLimit,
 			&claim.ClaimIncarnation, &claim.ClaimStamp, &claim.ClaimOwner, &claim.ClaimRowID,
 			&assetsOff, &assetGen, &pair.Incarnation, &pair.ServingSeq,
-			&host, &kind, &account, &app, &platform, &fleetLabel, &forwardInert); err != nil {
+			&host, &kind, &account, &app, &platform, &fleetLabel, &stateless, &forwardInert); err != nil {
 			return "", err
 		}
 		fmt.Fprintf(h, "%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s",
@@ -3928,6 +3978,9 @@ FROM routes ORDER BY rowid`)
 		fmt.Fprintf(h, "\x1fhost=%q\x1fkind=%q\x1faccount=%q\x1fapp=%q", host, kind, account, app)
 		// The platform mark decides the platform-alias fold (PlatformAliasFold),
 		// and a refused source refuses its alias with it; folded only when set.
+		if stateless != 0 {
+			fmt.Fprint(h, "\x1fstateless=1")
+		}
 		if platform != 0 {
 			fmt.Fprint(h, "\x1fplatform=1")
 		}
@@ -4311,7 +4364,7 @@ func (r *Registry) SnapshotFingerprint() (string, error) {
 			}
 			// ha too (region HA P1a): only a born-HA row hashes it. And
 			// fleet_moved (managed fleets 1b): only a moved row's.
-			if cols[i] == "ha" || cols[i] == "fleet_moved" {
+			if cols[i] == "ha" || cols[i] == "fleet_moved" || cols[i] == "stateless" {
 				if v.Valid && v.String != "" && v.String != "0" {
 					fmt.Fprintf(h, "%s=%s\x1f", cols[i], v.String)
 				}

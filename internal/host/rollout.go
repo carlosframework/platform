@@ -6,7 +6,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -377,11 +376,15 @@ func armRollout(ctx context.Context, getenv func(string) string, svc *activator.
 		refuseManaged(svc, rolloutBookUnreadable)
 		return nil
 	}
-	platform := runtime.GOOS + "-" + runtime.GOARCH
+	svc.ReplicaDeployID = book.ReplicaDeployID
 	m := rollout.NewManager(ctx, rollout.Deps{
 		Act: svc, Routes: reg, Book: book, OptDir: release.OptDir(), DataDir: dd, Box: BoxLabel(),
 		Demand: func(ctx context.Context, acct, app, ver, path string) (string, string, error) {
-			return release.CanonicalDemand(ctx, store, acct, app, ver, platform, path)
+			selection, err := release.CanonicalRuntimeSelection(ctx, store, acct, app, ver, path, false)
+			return selection.Identity.Demand, selection.Identity.Digest, err
+		},
+		Selection: func(ctx context.Context, rt registry.Route, ver, path string) (release.RuntimeSelection, error) {
+			return release.CanonicalRuntimeSelection(ctx, store, release.RouteAccount(rt), rt.App, ver, path, rt.Stateless)
 		},
 		Policy: rolloutPolicy(store),
 		// The raw signed read (PF4): only its Version and PromotedAt are

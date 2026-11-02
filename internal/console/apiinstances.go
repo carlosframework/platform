@@ -2045,6 +2045,13 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 			jsonError(w, ref.Status, ref.Msg)
 			return
 		}
+		if chHead != nil {
+			if ref := s.statelessRuntimeRefusal(ctx, channel, chHead.Manifest, nil, ""); ref != nil {
+				jsonError(w, ref.Status, ref.Msg)
+				return
+			}
+		}
+
 		// The first-kind boundary (rootfs.go): no first ship has fixed the
 		// app's kind yet, so the record writer reads it again under the
 		// app lock. Every later context of this request derives from r.
@@ -2325,6 +2332,12 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// record unlabelled, as on main.
 	if fleetActive != nil && fleetLabelsRecord(rec) && movable(rec) {
 		if box := fleetActive.chooseDestination(rec.Runtime == provision.RuntimeRootfsV1, ""); box != "" {
+			if chHead != nil {
+				if ref := s.statelessRuntimeRefusal(ctx, channel, chHead.Manifest, fleetActive, box); ref != nil {
+					jsonError(w, ref.Status, ref.Msg)
+					return
+				}
+			}
 			fleet, _ := registry.FleetPlacement(placed)
 			now := time.Now()
 			if err := reg.MarkFleetBoxLabelled(fleet, box, now.UnixNano()); err != nil {

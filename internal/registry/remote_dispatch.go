@@ -320,6 +320,10 @@ func (r *Registry) dispatchRemote(ctx context.Context, q remoteRequest, callback
 		err = r.SetVersions(q.Host, q.Ver, q.Prev)
 	case "SetGoodBuild":
 		err = r.SetGoodBuild(q.Host, q.ExpectGood, q.NextGood)
+	case "SeedStateless":
+		err = r.SeedStateless(q.Observed, q.On)
+	case "SetServingMode":
+		err = r.SetServingMode(q.Host, q.Ver, q.On)
 	case "SetServingVersion":
 		err = r.SetServingVersion(q.Host, q.Ver)
 	case "SetHibernate":

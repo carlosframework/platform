@@ -384,6 +384,9 @@ func (a *Service) installRootfsWorkerLocked(e *actEntry, wk *rootfsWorker, proc 
 // for one, so the tick's rep.Err check is its watch (as
 // watchResidentLeaseLocked decides). The caller holds a.mu.
 func residentWatchedLocked(e *actEntry) bool {
+	if e.gen.Stateless {
+		return e.lifecycleDone != nil
+	}
 	if e.ownerDone != nil {
 		return true
 	}

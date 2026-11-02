@@ -18,7 +18,7 @@ import "github.com/carlosframework/platform/internal/registry"
 // run's id and directory set), then rootfsVars with the row's canonical
 // socket and dbPath.
 func (b *ExecBackend) rootfsCmdVars(rt registry.Route, fileEnv map[string]string, dbPath, runID, runDir string) map[string]string {
-	return rootfsVars(b.cmdVars(rt, fileEnv, dbPath, runID, runDir), rt.Socket, dbPath)
+	return storageVars(rt, rootfsVars(b.cmdVars(rt, fileEnv, dbPath, runID, runDir), rt.Socket, dbPath))
 }
 
 // rootfsTTYVars is a session's environment on a rootfs row (Plan 6 Task
@@ -26,7 +26,7 @@ func (b *ExecBackend) rootfsCmdVars(rt registry.Route, fileEnv map[string]string
 // launched with (no run id or directory; TERM and CARLOS_SESSION_ID set),
 // then rootfsVars with the row's canonical socket and dbPath.
 func (b *ExecBackend) rootfsTTYVars(rt registry.Route, fileEnv map[string]string, dbPath, sessionID, term string) map[string]string {
-	return rootfsVars(b.ttyVars(rt, fileEnv, dbPath, sessionID, term), rt.Socket, dbPath)
+	return storageVars(rt, rootfsVars(b.ttyVars(rt, fileEnv, dbPath, sessionID, term), rt.Socket, dbPath))
 }
 
 // rootfsReleaseVars is a release command's environment on a rootfs row
@@ -46,5 +46,6 @@ func (b *ExecBackend) rootfsReleaseVars(rt registry.Route, fileEnv map[string]st
 // launch file is web's, CARLOS_SOCKET aside: a worker serves nothing, and
 // names the instance's socket, never a generation's.
 func (b *ExecBackend) rootfsWorkerVars(rt registry.Route, g Gen, dbPath string, genEnv map[string]string, haveControl bool) map[string]string {
-	return rootfsVars(b.agentOwnedVars(rt, g.Control, genEnv, haveControl), rt.Socket, dbPath)
+	rt.Stateless = g.Stateless
+	return storageVars(rt, rootfsVars(b.agentOwnedVars(rt, g.Control, genEnv, haveControl), rt.Socket, dbPath))
 }

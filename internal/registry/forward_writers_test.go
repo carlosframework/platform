@@ -379,6 +379,19 @@ func routeWriterCases() []writerCase {
 		errCase("SetGoodBuild", true, nil, func(r *Registry, h string) error {
 			return r.SetGoodBuild(h, GoodBuild{}, GoodBuild{Version: "v1", Digest: "aa", Demand: "swap"})
 		}),
+		{name: "SeedStateless", encloses: []string{"SeedStateless"}, refuses: true,
+			setup: func(t *testing.T, r *Registry) (string, writerCall) {
+				host := plainRow(t, r, func(rt *Route) {
+					rt.Version = ""
+					rt.ServingVersion = ""
+					rt.Backing = ""
+					rt.Tunnel = ""
+					rt.Socket = "/run/shop.sock"
+				})
+				observed := mustRoute(t, r, host)
+				return host, func(bool) (bool, error) { return false, r.SeedStateless(observed, true) }
+			}},
+		errCase("SetServingMode", false, nil, func(r *Registry, h string) error { return r.SetServingMode(h, "v1", true) }),
 		errCase("SetServingVersion", false, nil, func(r *Registry, h string) error { return r.SetServingVersion(h, "v1") }),
 		errCase("SetHibernate", true, nil, func(r *Registry, h string) error { return r.SetHibernate(h, true) }),
 		{name: "SetHibernate off", encloses: []string{"SetHibernate"}, refuses: true,

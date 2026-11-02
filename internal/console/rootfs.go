@@ -17,6 +17,86 @@ import (
 	"github.com/carlosframework/platform/internal/status"
 )
 
+const statelessRuntimeFloorMsg = "this box needs platform %s or later to run a stateless release. update the box and try again"
+
+func atStatelessRuntimeFloor(version string) bool {
+	v, ok := release.ParseReleaseVersion(version)
+	floor, valid := release.ParseReleaseVersion(release.StatelessRuntimeFloor)
+	return ok && valid && v.Compare(floor) >= 0
+}
+
+// R25 judges channels followed by reported boxes, plus an assigned fleet box.
+// Stateful selections read no platform evidence.
+func (s *Server) statelessRuntimeRefusal(ctx context.Context, _ string, m *release.Manifest, fleet *fleetView, box string) *doorRefusal {
+	if m == nil || !m.Stateless {
+		return nil
+	}
+	ref := &doorRefusal{http.StatusConflict, fmt.Sprintf(statelessRuntimeFloorMsg, release.StatelessRuntimeFloor)}
+	if s.cfg.Releases == nil || s.cfg.Key == nil {
+		return ref
+	}
+	allowed, err := memoize(ctx, "stateless-system-pointer:followed", func() (bool, error) {
+		boxes, complete, err := s.loadBoxes(ctx, s.cfg.Releases, "")
+		if err != nil || !complete {
+			return false, err
+		}
+		followed := make(map[string]bool)
+		for _, b := range freshHeartbeats(boxes, time.Now()) {
+			channel := release.RungStable
+			if b.Metrics != nil && b.Metrics.SystemChannel != "" {
+				channel = b.Metrics.SystemChannel
+			}
+			followed[channel] = true
+		}
+		for _, channel := range slices.Sorted(maps.Keys(followed)) {
+			cur, _, err := release.GetSystemPointer(ctx, s.cfg.Releases, release.RootSigner(s.cfg.Key).RootPublicKey(), release.SystemComponentRouter, channel)
+			if err != nil || cur == nil || !atStatelessRuntimeFloor(cur.Current.Version) {
+				return false, err
+			}
+		}
+		return true, nil
+	})
+	if err != nil || !allowed {
+		return ref
+	}
+	if fleet != nil && box != "" {
+		for _, b := range fleet.Boxes {
+			if b.Label == box && atStatelessRuntimeFloor(b.Release) {
+				return nil
+			}
+		}
+		return ref
+	}
+	return nil
+}
+
+func (s *Server) statelessVersionRefusal(ctx context.Context, acct, app, channel, version string) *doorRefusal {
+	// R23: a pruned or unreadable manifest must not block emergency rollback.
+	// Only a readable stateless declaration triggers this floor.
+	m, err := memoize(ctx, "stateless-manifest:"+release.ManifestKey(acct, app, version), func() (*release.Manifest, error) {
+		return release.GetManifest(ctx, s.cfg.Releases, acct, app, version)
+	})
+	if err != nil {
+		return nil
+	}
+	return s.statelessRuntimeRefusal(ctx, channel, m, nil, "")
+}
+
+type statelessSelectionError struct{ ref *doorRefusal }
+
+func (e *statelessSelectionError) Error() string { return e.ref.Msg }
+
+// The callback judges the version from the pointer used by the conditional
+// write, so a rollback or bake waiver cannot select an unchecked successor.
+func (s *Server) statelessSelectionGuard(ctx context.Context, acct, app, channel string) func(string) error {
+	return func(version string) error {
+		if ref := s.statelessVersionRefusal(ctx, acct, app, channel, version); ref != nil {
+			return &statelessSelectionError{ref}
+		}
+		return nil
+	}
+}
+
 // The three questions every rootfs door asks (rootfs apps spec §5.0, §5.7;
 // Plan 4 Task 2): what the creating release says (rootfsHeadFor), whether a
 // placement is the account's own boxes (rootfsPlacementRefusal), and whether

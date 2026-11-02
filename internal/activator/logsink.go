@@ -77,6 +77,12 @@ var absPathToken = regexp.MustCompile(`(^|[\s"(=])(/[\w@.\-/]+)`)
 // text itself originates in our own code (backends, materialize, lease) —
 // this is a rendering pass, not a secrecy boundary.
 func memberSafeWakeReason(err error) string {
+	if errors.Is(err, errStatelessSecretsWaiting) {
+		return errStatelessSecretsWaiting.Error()
+	}
+	if errors.Is(err, errStorageDeclaration) {
+		return errStorageDeclaration.Error()
+	}
 	// The seed fallback's refusals are composed for the member (SD-N14 to
 	// SD-N19) and pass through whole, without the wrapping around them.
 	var seed *SeedPlacementError

@@ -15,6 +15,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/replicas"
 	"github.com/carlosframework/platform/internal/seeds"
 )
 
@@ -1321,4 +1322,28 @@ BEGIN SELECT RAISE(ABORT, 'test: the handover is refused'); END`); err != nil {
 		oneAlloc(t, l.fx.st, ltOne, lifetimeVoid)
 		requireRetired(t, l.fx.rel, ltApp, ltOne, 1)
 	})
+}
+
+func TestCoordinatedRecordRetiresThroughTheTombstone(t *testing.T) {
+	l := newLtOn(t)
+	l.mustCreate(t, ltOne)
+	raw, _ := rawOf(t, l.fx.rel, ltApp, ltOne)
+	rec := decodeRec(t, raw)
+	inc, err := provision.Incarnation(rec.Account, rec.App, rec.Host, rec.CreatedAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := replicas.Identity{Account: rec.Account, App: rec.App, Host: rec.Host, Incarnation: inc}
+	got, err := provision.SetRecordCoordinator(context.Background(), l.fx.rel, id, replicas.CoordinatorChange{Op: "acquire", Box: "local", BootID: "boot"}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = provision.SetRecordReplicaRelease(context.Background(), l.fx.rel, id, 0, replicas.Deploy{ID: "deploy", Incarnation: inc, Term: got.Coordinator.Term, Target: replicas.Build{Version: "v1", Digest: "digest"}, Phase: "pending"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, body := l.del(t, ltOne); code != http.StatusOK {
+		t.Fatalf("delete: %d %s", code, body)
+	}
+	requireRetired(t, l.fx.rel, ltApp, ltOne, 1)
 }

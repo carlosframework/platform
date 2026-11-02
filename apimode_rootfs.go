@@ -43,10 +43,11 @@ func (s *apiSession) shipRootfs(ctx context.Context, a apiAcct, app, version str
 			Swap       string                     `json:"swap,omitempty"`
 			Processes  map[string]release.Process `json:"processes"`
 			Hibernate  bool                       `json:"hibernate,omitempty"`
+			Stateless  bool                       `json:"stateless,omitempty"`
 			JIT        bool                       `json:"jit,omitempty"`
 			RootfsSize int64                      `json:"rootfs_size"`
 			Assets     *release.Assets            `json:"assets,omitempty"`
-		}{version, release.KindRootfs, label, notes, message, s.shipSwap, b.procs, hibernate, b.jit, b.size, shipAssetsBlock(s.shipAssets)})
+		}{version, release.KindRootfs, label, notes, message, s.shipSwap, b.procs, hibernate, b.stateless, b.jit, b.size, shipAssetsBlock(s.shipAssets)})
 		if err != nil {
 			return err
 		}
@@ -64,6 +65,9 @@ func (s *apiSession) shipRootfs(ctx context.Context, a apiAcct, app, version str
 	}
 	switch status {
 	case http.StatusCreated, http.StatusOK:
+		if err := checkStatelessEcho(b.stateless, body); err != nil {
+			return apiShipResult{}, err
+		}
 		if err := checkSwapEcho(s.shipSwap, body); err != nil {
 			return apiShipResult{}, err
 		}

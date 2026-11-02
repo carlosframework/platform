@@ -638,7 +638,7 @@ func buildTestELF(t *testing.T, goos, goarch, build string) []byte {
 	if build != "" {
 		ldflags += " -X github.com/carlosframework/platform/internal/version.Build=" + build
 	}
-	cmd := exec.Command("go", "build", "-ldflags", ldflags, "-o", out, ".")
+	cmd := exec.Command("go", "build", "-buildvcs=false", "-ldflags", ldflags, "-o", out, ".")
 	cmd.Dir = dir
 	// GOWORK=off and CGO_ENABLED=0 so the build does not depend on this
 	// checkout's module graph or on a C toolchain for the host arch.

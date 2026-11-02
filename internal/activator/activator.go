@@ -77,9 +77,9 @@ import (
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/lease"
-	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/replicas"
 )
 
 // SidecarHeader marks every request a co-spawned sidecar makes to its own
@@ -111,7 +111,9 @@ type Config struct {
 	// miss, before the lease; an error fails the wake. The host wires it to
 	// a judged record read on the deployment store. Nil: no record source,
 	// and only the row and the index say a host is HA.
-	Record func(ctx context.Context, rt registry.Route) (provision.LifetimeEntry, error)
+	Record func(ctx context.Context, rt registry.Route) (RecordFacts, error)
+	// ReplicaRecord supplies observations from the existing reconcile pass.
+	ReplicaRecord func(rt registry.Route) (RecordFacts, error)
 	// Self is this box's lease identity, asked at each HA wake (so an
 	// instance id that arrives late is picked up), for the keep decision.
 	// Nil: lease.CurrentSelf, the identity every lock this box writes names.
@@ -479,7 +481,8 @@ const (
 )
 
 type actEntry struct {
-	claimResult *wokenInstance
+	statelessPrepared *statelessPreparation
+	claimResult       *wokenInstance
 	// rootfsAdmittedKey: begin made this entry right after the backend's
 	// rootfs gates passed for the row with this key (rootfsGateKey), so
 	// doWake asks only the cheap locked half again for that same row and
@@ -496,7 +499,8 @@ type actEntry struct {
 	// Astra Task 8 R1 1; every rootfs row since Plan 6 Task 7a): made at the
 	// awake transition, closed by finishStop as the entry is forgotten.
 	// Under a.mu.
-	ownerDone chan struct{}
+	ownerDone     chan struct{}
+	lifecycleDone chan struct{}
 	// leaseStops counts, per one-shot role (instancectl.RoleCmd,
 	// instancectl.RoleTTY), the lease-loss and lease-short one-shot stops
 	// captured for this entry (stopOneShotsAtLeaseLocked) that have not
@@ -1242,6 +1246,15 @@ var errShuttingDown = errors.New("activator: the agent is shutting down")
 // edge.Cache and edge.ListenControl; serve calls edge.MarkAnswered), and the
 // seam back is the interface the edge declares for itself.
 type Service struct {
+	// Set these before use. ObserveReplicaRelease reuses the wake/rollout
+	// record observation and supplies the canonical manifest digest, not
+	// the staged artifact digest. Missing observations refuse execution.
+	Coordinator           CoordinatorClient
+	StorageDeclaration    func(context.Context, registry.Route, release.StagedIdentity) (bool, string, error)
+	ReplicaDeployID       func(replicas.Identity, replicas.Build, *replicas.Deploy) (string, error)
+	ObserveReplicaRelease func(context.Context, registry.Route) (replicas.Identity, replicas.Build, *replicas.Deploy, error)
+	replicaReleaseLocks   sync.Map
+
 	// Startup gates admission while the agent recovers installations. Set before publication.
 	Startup <-chan struct{}
 	// startupSeenAt is when serve first found Startup closed (unix nanos,
@@ -1778,7 +1791,7 @@ func (a *Service) begin(ctx context.Context, rt registry.Route, stamp bool, req 
 			// lost lease found at request time turns into a stop, and the
 			// request waits for it then re-wakes — recovery is the routine
 			// wake path.
-			if repErr := e.rep.Err(); repErr != nil || e.proc.Exited() {
+			if repErr := servingError(e); repErr != nil || e.proc.Exited() {
 				why := StopExited
 				if repErr != nil {
 					log.Printf("activator: LEASE LOST for %s (%v) — standing down", e.host, repErr)
@@ -1910,7 +1923,7 @@ func (a *Service) BeginSidecarRequest(ctx context.Context, rt registry.Route) er
 			// the recovery stops at the stop: the loop then finds a stopping
 			// (or absent) entry and turns this request away instead of
 			// chaining into a re-wake.
-			if repErr := e.rep.Err(); repErr != nil || e.proc.Exited() {
+			if repErr := servingError(e); repErr != nil || e.proc.Exited() {
 				why := StopExited
 				if repErr != nil {
 					log.Printf("activator: LEASE LOST for %s (%v) — standing down", e.host, repErr)
@@ -2030,6 +2043,7 @@ func (a *Service) wake(e *actEntry) {
 	}
 	a.mu.Unlock()
 	wakeStart := a.now()
+	ctx = carryStatelessPreparation(ctx, e.statelessPrepared)
 	w, err := a.doWake(ctx, e)
 	if w != nil {
 		w.wakeTook = a.now().Sub(wakeStart)
@@ -2076,6 +2090,7 @@ func (a *Service) wake(e *actEntry) {
 		servingInc     uint64
 		publishServing bool
 		republish      bool
+		projectMode    bool
 		releaseOutcome func()
 	)
 	a.mu.Lock()
@@ -2210,6 +2225,7 @@ func (a *Service) wake(e *actEntry) {
 			// bucket Put must not hold e.ready closed any longer than the
 			// wake itself already takes).
 			rt := e.route
+			rt.Stateless = e.gen.Stateless
 			go a.OnWake(rt)
 		}
 	}
@@ -2225,7 +2241,17 @@ func (a *Service) wake(e *actEntry) {
 		a.dropPendingGenerationLocked(w.pend)
 		republish = true
 	}
+	projectMode = err == nil && w != nil && !e.worker && w.spawnVersion != "" && (w.gen.Stateless || w.gen.Stateless != e.route.Stateless)
 	a.mu.Unlock()
+	if projectMode {
+		if projection, ok := a.Routes.(interface {
+			SetServingMode(string, string, bool) error
+		}); ok {
+			if perr := projection.SetServingMode(e.host, w.spawnVersion, w.gen.Stateless); perr != nil {
+				log.Printf("rollout: %s: record serving build %s: %v", e.host, w.spawnVersion, perr)
+			}
+		}
+	}
 	close(e.ready)
 	// A planned wake's outcome, for the scheduler: off a.mu, since OnGen
 	// reaches its goodMu, which calls back into Current.
@@ -2368,6 +2394,44 @@ type wokenInstance struct {
 // fixed at entry construction, before the wake goroutine starts, so reading
 // them here without a.mu is safe by construction.
 func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, error) {
+	w, err := a.doWakeOnce(ctx, e)
+	var change *wakeModeChange
+	if !errors.As(err, &change) || w == nil {
+		return w, err
+	}
+	a.mu.Lock()
+	unproven := a.unprovenWakes[e.host] != nil || len(a.straySidecars[e.host]) > 0 || a.releaseOps[e.host] != nil
+	original := e.plan
+	a.mu.Unlock()
+	if unproven || (w.proc != nil && !a.failedWakeStopped(e.route, w.gen, w.proc, w.launchLayout)) {
+		return w, errWakeUnproven
+	}
+	if !w.gen.Stateless && w.stopOutcome != nil && !w.stopOutcome.leaseReleased {
+		return w, errWakeUnproven
+	}
+	next := original
+	next.Boot, next.Fallback, next.FirstWake = change.id, nil, false
+	if change.selection != nil {
+		next.Declarations = append(append([]release.RuntimeSelection(nil), next.Declarations...), *change.selection)
+	}
+	nextCtx := context.WithValue(ctx, wakeFallbackKey{}, next)
+	nextCtx = WithPlannedSelection(nextCtx, PlannedSelection{Build: change.id.Version, InPlaceOf: original.Boot.Version})
+	result, nextErr := a.doWakeOnce(nextCtx, e)
+	a.mu.Lock()
+	e.plan = original
+	if w.pend != 0 {
+		a.dropPendingGenerationLocked(w.pend)
+	}
+	a.mu.Unlock()
+	if result != nil {
+		result.failed, result.failReason, result.bootRan = w.failed, w.failReason, w.bootRan
+		result.fellBack = nextErr == nil && w.failed != nil
+		result.untried = nextErr == nil && w.failed == nil
+	}
+	return result, nextErr
+}
+
+func (a *Service) doWakeOnce(ctx context.Context, e *actEntry) (*wokenInstance, error) {
 	if a.cfg.HostWrites.Enabled {
 		// The rootfs admission before the claim path's lease too (INV-3):
 		// an unknown runtime, or a rootfs row this box refuses, takes
@@ -2540,7 +2604,12 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 	// swap's pinned wake (e.pin) already knows; everything else asks the
 	// planner, off a.mu, before the lease: a refused plan takes no lease.
 	var plan WakePlan
-	if a.Planner != nil && e.pin == nil {
+	if selected, ok := ctx.Value(wakeFallbackKey{}).(WakePlan); ok {
+		plan = selected
+		a.mu.Lock()
+		e.plan = selected
+		a.mu.Unlock()
+	} else if a.Planner != nil && e.pin == nil {
 		// An earlier planned wake's outcome still on its way to the
 		// scheduler is waited for, bounded (final review F3): planning
 		// before its failure record exists would pick the failed build. A
@@ -2582,6 +2651,86 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 		}
 	}
 
+	ib := identityFor(a.backend, rt)
+	var id release.StagedIdentity
+	ctx = withDeclarations(ctx, rt, plan.Declarations)
+	declarationRoute := rt
+	if e.gen.Stateless || (e.pin != nil && e.pin.Stateless) {
+		declarationRoute.Stateless = true
+	}
+	ctx = context.WithValue(ctx, storageProjectionKey{}, declarationRoute.Stateless)
+	ctx = context.WithValue(ctx, unplannedStorageKey{}, !plan.planned())
+	var modeID release.StagedIdentity
+	var capturedID *release.StagedIdentity
+	var captureErr error
+	switch {
+	case plan.planned():
+		modeID = plan.Boot
+	case e.pin != nil:
+		modeID, _ = stagedIdentityOf(*e.pin)
+	case heldID != nil:
+		modeID = *heldID
+	case ib != nil && declarationRoute.Stateless:
+		modeID, captureErr = ib.LiveIdentity(ctx, rt)
+		if captureErr != nil {
+			return w, captureErr
+		}
+		capturedID = &modeID
+	}
+	if modeID.StagedPath != "" {
+		mode, digest, modeErr := a.storageMode(ctx, declarationRoute, modeID)
+		if modeErr != nil {
+			if !declarationRoute.Stateless && errors.Is(modeErr, release.ErrStagedCopyChanged) {
+				// Keep a changed stateful copy on the existing failed-start
+				// path, after Acquire and Restore.
+				mode, digest = false, ""
+			} else {
+				return w, modeErr
+			}
+		}
+		if mode && plan.planned() {
+			next, err := a.checkPlan(ctx, e, rt, plan)
+			if err != nil {
+				return w, err
+			}
+			plan = next
+			ctx = withDeclarations(ctx, rt, plan.Declarations)
+			modeID = plan.Boot
+			mode, digest, modeErr = a.storageMode(ctx, declarationRoute, modeID)
+			if modeErr != nil {
+				return w, modeErr
+			}
+		}
+		if modeErr == nil {
+			ctx = withStorageMode(ctx, rt, modeID, mode, digest)
+		}
+		if mode {
+			if g, ok := a.backend.(configAdmitter); ok {
+				if err := g.AdmitConfig(ctx, rt); err != nil {
+					return w, markOwnershipRefusal(rt, err)
+				}
+			}
+			if ib != nil {
+				var err error
+				// The unplanned stateless capture is already verified above.
+				chosen := heldID
+				if !plan.planned() && e.pin == nil {
+					chosen = &modeID
+				}
+				id, w.pend, ctx, err = a.settleWakeIdentity(ctx, ib, e, rt, held, chosen)
+				if err != nil {
+					return w, err
+				}
+			}
+			w.steps.mark(a.now(), "identity")
+			ctx = context.WithValue(ctx, statelessWakeKey{}, statelessWakeInput{rt: rt, plan: plan, w: w, digest: digest})
+			return a.doStatelessWake(ctx, e, modeID)
+		}
+	} else if rt.Stateless {
+		return w, errStorageDeclaration
+	}
+
+	rt.Stateless = false
 	// 1. The lease first: everything after this line is done as the prefix's
 	// single writer. Contention is not retried here — on one box it means a
 	// previous incarnation hasn't released; tell the client to come back after
@@ -2719,30 +2868,17 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 		}
 	}
 
-	// 2b. One executable identity for this wake (settings spec §4.2, Astra
-	// I1 #5): chosen now, recorded now, under the lease taken in step 1 and
-	// before the seed and the spawn, and the only file this wake runs, its
-	// seed included (settleWakeIdentity). A route whose backend cannot pin
-	// an executable (identityFor nil: a unit-backed row, which systemd execs
-	// from the live link itself) keeps today's calls and records nothing.
-	// Any refusal here has run nothing: the lease goes back and the wake
-	// fails, never blaming the build.
-	//
-	// A planned wake asks its selection gate first (checkPlan, ruling
-	// R-REPLAN), so a replan lands before the identity is chosen and the
-	// seed and the boot run one build. spawnPlanned asks again at the exec,
-	// and startPinnedAt records again if that later replan changes the
-	// build.
+	// 2b. Select and publish the stateful identity under the lease, after
+	// Restore. A replan happens before any pending generation is allocated.
 	if plan.planned() {
-		next, err := a.checkPlan(ctx, e, rt, plan)
-		if err != nil {
+		next, checkErr := a.checkPlan(ctx, e, rt, plan)
+		if checkErr != nil {
 			w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
-			return w, fmt.Errorf("start %s: %w", host, err)
+			return w, checkErr
 		}
 		plan = next
+		ctx = withDeclarations(ctx, rt, plan.Declarations)
 	}
-	ib := identityFor(a.backend, rt)
-	var id release.StagedIdentity
 	if ib == nil && held != "" && !plan.planned() {
 		// A held route whose backend cannot pin an executable (a unit row:
 		// systemd execs the live link itself): nothing here can capture the
@@ -2758,7 +2894,15 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 			idErr error
 			wctx  context.Context
 		)
-		id, w.pend, wctx, idErr = a.settleWakeIdentity(ctx, ib, e, rt, held, heldID)
+		if captureErr != nil {
+			w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
+			return w, fmt.Errorf("start %s: %w", host, captureErr)
+		}
+		chosen := heldID
+		if capturedID != nil && !plan.planned() && e.pin == nil {
+			chosen = capturedID
+		}
+		id, w.pend, wctx, idErr = a.settleWakeIdentity(ctx, ib, e, rt, held, chosen)
 		if idErr != nil {
 			w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
 			return w, fmt.Errorf("start %s: %w", host, idErr)
@@ -2774,6 +2918,25 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 		}
 	}
 	w.steps.mark(a.now(), "identity")
+
+	if id.StagedPath != "" {
+		if !declarationRoute.Stateless && a.StorageDeclaration != nil {
+			if err := release.VerifyStaged(id); err != nil {
+				w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
+				return w, fmt.Errorf("start %s: %w", host, err)
+			}
+		}
+		mode, digest, modeErr := a.storageMode(ctx, declarationRoute, id)
+		if modeErr != nil {
+			w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
+			return w, modeErr
+		}
+		if mode {
+			w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
+			return w, &wakeModeChange{id: id}
+		}
+		ctx = withStorageMode(ctx, rt, id, false, digest)
+	}
 
 	// 3. First-boot seed, strictly between the restore and the spawn — so it
 	// runs before Start's first health probe, and a brand-new instance is born
@@ -3177,6 +3340,9 @@ func (a *Service) installProcLocked(e *actEntry, rep Rep, proc Proc, g Gen) {
 	}
 	e.proc = proc
 	e.gen = g
+	if e.lifecycleDone == nil {
+		e.lifecycleDone = make(chan struct{})
+	}
 	if e.route.Rootfs() {
 		a.watchResidentLeaseLocked(e)
 	}
@@ -3323,6 +3489,7 @@ func (a *Service) bounceLocked(e *actEntry) bool {
 // keeps today's live-link start, as the wake does (ruling
 // R-EXEC-NOVERSION-2); with one set the record refuses it.
 func (a *Service) startSidecar(ctx context.Context, e *actEntry, rt registry.Route, g Gen, waking bool) (Proc, error) {
+	rt.Stateless = g.Stateless
 	owned := func() error {
 		a.mu.Lock()
 		defer a.mu.Unlock()
@@ -3774,7 +3941,7 @@ func (a *Service) WakeWorker(rt registry.Route) error {
 			// makes a broken sidecar look healthy. A respawn in flight is not a
 			// dead child: its proc is mid-replacement, so leave it be.
 			if !e.workerRespawning {
-				if repErr := e.rep.Err(); repErr != nil || e.proc.Exited() {
+				if repErr := servingError(e); repErr != nil || e.proc.Exited() {
 					why := StopExited
 					if repErr != nil {
 						log.Printf("activator: LEASE LOST for %s (%v) — standing down", e.host, repErr)
@@ -4943,7 +5110,9 @@ func (a *Service) finishStop(e *actEntry, outcome *stopObservation) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	repErr := ErrStopUnproven
-	if _, ha := haEntryRep(e); ha {
+	if e.gen.Stateless {
+		repErr = nil
+	} else if _, ha := haEntryRep(e); ha {
 		// An HA host releases with a marker, written last and only over a
 		// proven stop and an empty host slice (releaseHAClean, r3.2).
 		// Unproven, nothing is written: the stop stays pending, with the
@@ -4972,6 +5141,10 @@ func (a *Service) finishStop(e *actEntry, outcome *stopObservation) {
 	// A resident's stop, as it is forgotten (Plan 3 Task 8): a crash or a
 	// lost lease backs off; any other stop is restarted on the next tick.
 	a.noteResidentStopLocked(e)
+	if e.lifecycleDone != nil {
+		close(e.lifecycleDone)
+		e.lifecycleDone = nil
+	}
 	if e.ownerDone != nil {
 		close(e.ownerDone)
 		e.ownerDone = nil
@@ -5095,7 +5268,7 @@ func (a *Service) LastSweep() time.Time {
 // conditions are checked here again so the mark never depends on the
 // caller's order. The caller holds a.mu.
 func (a *Service) markCleanParkLocked(e *actEntry) {
-	if a.fences[e.host] != 0 || e.rep == nil || e.rep.Err() != nil || procCrashed(e.proc) {
+	if a.fences[e.host] != 0 || servingError(e) != nil || procCrashed(e.proc) {
 		return
 	}
 	e.parkedInc = e.workerInc
@@ -5181,7 +5354,7 @@ func (a *Service) sweepOnce() {
 		if e.workerRespawning {
 			continue
 		}
-		if err := e.rep.Err(); err != nil {
+		if err := servingError(e); err != nil {
 			log.Printf("activator: LEASE LOST for %s (%v) — standing down", e.host, err)
 			a.beginStopLocked(e, StopLeaseLost)
 			continue

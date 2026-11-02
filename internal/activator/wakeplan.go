@@ -21,6 +21,7 @@ import (
 // WakePlan is the scheduler's answer to "which build does this wake boot"
 // (spec §8.2). The zero plan keeps today's wake.
 type WakePlan struct {
+	Declarations []release.RuntimeSelection
 	// Boot is the artifact to exec, by its immutable staged path.
 	Boot release.StagedIdentity
 	Mode SwapMode
@@ -475,7 +476,7 @@ func (a *Service) spawnPlanned(ctx context.Context, e *actEntry, rt registry.Rou
 			// shutdown, a lost lease or entry since B's exec). B's failure is
 			// still recorded (w.failed); its process, proven gone, is what
 			// doWake's cleanup proves once more.
-			return proc, ver, g, fmt.Errorf("%w; the good build was not started: %v", err, ferr)
+			return proc, ver, g, fallbackWakeError(err, ferr, "the good build was not started")
 		}
 		return fproc, fver, fg, fmt.Errorf("%w; the good build %s failed too: %w", err, good.Version, ferr)
 	}
@@ -516,7 +517,7 @@ func (a *Service) spawnPlannedRelease(ctx context.Context, e *actEntry, rt regis
 	fproc, fver, fg, ferr := a.startPinnedAt(fctx, rt, genOf(good), a.planGate(ctx, e, lease, plan, good.Version), time.Time{})
 	if ferr != nil {
 		if fproc == nil && !genStartUnproven(ferr) {
-			return nil, "", Gen{}, fmt.Errorf("%w; the good build was not started: %v", err, ferr)
+			return nil, "", Gen{}, fallbackWakeError(err, ferr, "the good build was not started")
 		}
 		return fproc, fver, fg, fmt.Errorf("%w; the good build %s failed too: %w", err, good.Version, ferr)
 	}
@@ -616,7 +617,7 @@ func (a *Service) spawnPlannedWorker(ctx context.Context, e *actEntry, rt regist
 		if fproc == nil {
 			// Nothing of the good build ran: B's failure is still recorded,
 			// and B's child, proven gone, is what doWake's cleanup proves.
-			return proc, id, fmt.Errorf("%w; the good build was not started: %v", err, ferr)
+			return proc, id, fallbackWakeError(err, ferr, "the good build was not started")
 		}
 		return fproc, fid, fmt.Errorf("%w; the good build %s failed too: %w", err, plan.Fallback.Version, ferr)
 	}
@@ -955,4 +956,12 @@ func (a *Service) claimedPlanResult(e *actEntry, w *wokenInstance) *wokenInstanc
 	w.planned = genOf(served)
 	w.planned.N, w.planned.Socket, w.planned.Control = w.gen.N, w.gen.Socket, w.gen.Control
 	return w
+}
+
+func fallbackWakeError(err, fallback error, reason string) error {
+	var change *wakeModeChange
+	if errors.As(fallback, &change) {
+		return fmt.Errorf("%w; %s: %w", err, reason, change)
+	}
+	return fmt.Errorf("%w; %s: %v", err, reason, fallback)
 }

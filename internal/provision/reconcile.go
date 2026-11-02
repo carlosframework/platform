@@ -145,6 +145,9 @@ type ReconcileConfig struct {
 	// an untrashed app that carries an interactive-session marker (rootfs
 	// apps spec §5.10). It must not block. Nil: no one is told.
 	InteractiveSeen func(rec Record)
+	// StatelessBinding consumes an applied instance record and its serving
+	// projection. The host supplies the coordinator-gated existing-key writer.
+	StatelessBinding func(context.Context, Record, registry.Route) error
 	// Seeds is the seeded-instances wiring (seedreconcile.go). Nil: every
 	// seeded record is left alone.
 	Seeds *SeedHooks
@@ -2097,6 +2100,11 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 							"not a bug) before the next pass re-mints it, so treat that as a last resort, not a routine fix",
 							rec.Host, want.Kind, existing.Kind, want.Unit, existing.Unit,
 							want.Socket, existing.Socket, want.DBPath, existing.DBPath, rec.Host)
+					}
+				}
+				if applied && existing.Stateless && !cfg.DryRun && cfg.StatelessBinding != nil {
+					if err := cfg.StatelessBinding(ctx, rec, existing); err != nil {
+						log.Printf("provision: stateless binding %s: %v", rec.Host, err)
 					}
 				}
 				pr.applied[rec.Host] = applied

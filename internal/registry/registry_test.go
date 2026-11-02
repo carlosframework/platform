@@ -76,7 +76,7 @@ func TestUpsertRoundTripsAllColumns(t *testing.T) {
 		DBPath: "/data/b.db", Version: "abc1234", PrevVersion: "def5678",
 		App: "kass", Pool: "shared", Region: "ie", Channel: "stable",
 		Environment: "demo", Caps: "host-role,port:25",
-		Hibernate: true, Canary: true, Replication: "batched",
+		Stateless: true, Hibernate: true, Canary: true, Replication: "batched",
 		NextDue: 4200, Backing: BackingUnit, Unit: "console.service",
 		Steering:    "latency",
 		Replicas:    "ie,uk,us",

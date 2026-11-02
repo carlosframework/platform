@@ -335,10 +335,19 @@ func (m *Manager) beginWake(rt registry.Route, plan activator.WakePlan, tok uint
 func (m *Manager) planRow(ctx context.Context, rt registry.Route, tok uint64) activator.WakePlan {
 	m.notePlanning(rt, tok)
 	acct, app := release.RouteAccount(rt), rt.App
+	var declarations []release.RuntimeSelection
 	in := wakeInputs{Route: rt, OptDir: m.d.OptDir, Policy: m.policies.get(ctx, acct, app), Book: m.d.Book,
 		Demand: func(ver, path string) (string, string, error) {
 			// The same reading an adoption attempt gets (resolve): only a
 			// staging fault is an error, and anything unverifiable is hold.
+			if m.d.Selection != nil {
+				selection, err := m.d.Selection(ctx, rt, ver, path)
+				if err != nil {
+					return "", "", err
+				}
+				declarations = append(declarations, selection)
+				return selection.Identity.Demand, selection.Identity.Digest, nil
+			}
 			return m.stagedDemand(ctx, rt, ver, path)
 		}}
 	// The delivered revision now, before the wake's spawn reads the file.
@@ -348,6 +357,7 @@ func (m *Manager) planRow(ctx context.Context, rt registry.Route, tok uint64) ac
 	rev := m.track(rt.Host).delivered
 	m.mu.Unlock()
 	plan, err := decideWake(in)
+	plan.Declarations = declarations
 	plan.ConfigRev = rev
 	if err != nil {
 		m.stagingRefused(rt, rt.Version, err)

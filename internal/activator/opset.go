@@ -930,6 +930,11 @@ func (a *Service) reapUnprovenWake(host string, u *unprovenWake) {
 	}
 	cancel()
 	outcome.leaseReleased = err == nil
+	if u.gen.Stateless && err == nil {
+		outcome.uncertain = false
+		outcome.replicaClosed = true
+		outcome.sidecarStop, outcome.sidecarExited = true, true
+	}
 	if err != nil {
 		log.Printf("activator: %s: failed wake's generation %d is proven stopped, but giving its lease back failed: %v", host, u.gen.N, err)
 	} else {

@@ -163,6 +163,12 @@ func (s *Server) applyUpdates(ctx context.Context, acct *Account, app, principal
 			return updatesView{}, http.StatusBadGateway, fmt.Sprintf(updatewords.Text("settings.console.pin-check-failed"), next.Pin)
 		}
 	}
+	if next.Pin != "" && next.Pin != rec.Pin {
+		if ref := s.statelessVersionRefusal(ctx, acct.Sqid, app, next.Channel, next.Pin); ref != nil {
+			return updatesView{}, ref.Status, ref.Msg
+		}
+	}
+
 	// Only a change that turns a setting ON waits for the fleet: manual newly
 	// set, a different pin, or a new major. A value re-sent unchanged beside
 	// a clear (a form that sends its full state) is not an enable, so the

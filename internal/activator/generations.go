@@ -52,6 +52,8 @@ func nextGen() uint64 { return genCounter.Add(1) }
 // StagedPath, Digest and Demand stay empty until plans 3 and 4 exec by
 // staged path.
 type Gen struct {
+	// Stateless is the storage mode of this generation's verified release.
+	Stateless  bool   `json:"stateless,omitempty"`
 	N          uint64 // process-wide, never reused (spec §7.1)
 	Socket     string // generation app socket (spec §7.1, rev 19: the flag-off file name in a directory of its own)
 	Control    string // Socket + ".control"

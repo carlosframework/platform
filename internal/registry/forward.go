@@ -102,7 +102,7 @@ var forwardShape = map[string]string{
 	"Host": "declared", "Kind": "declared", "Slug": "declared", "App": "declared",
 	"Account": "declared", "Region": "declared", "Channel": "declared",
 	"RateLimit": "declared", "Status": "declared", "Provisioned": "declared",
-	"CreatedAt": "declared", "FleetLabel": "declared",
+	"CreatedAt": "declared", "FleetLabel": "declared", "Stateless": "declared",
 
 	"FleetBox": "binding",
 
@@ -297,6 +297,7 @@ var forwardKept = []forwardKeptColumn{
 	{"Provisioned", "provisioned", "excluded.provisioned"},
 	{"CreatedAt", "created_at", "routes.created_at"},
 	{"FleetLabel", "fleet_label", "excluded.fleet_label"},
+	{"Stateless", "stateless", "excluded.stateless"},
 	{"FleetBox", "fleet_box", "CASE WHEN excluded.fleet_label <> '' THEN excluded.fleet_label" +
 		" WHEN routes.region = excluded.region THEN routes.fleet_box ELSE '' END"},
 	{"DNSStatus", "dns_status", "routes.dns_status"},
@@ -375,6 +376,7 @@ func (r *Registry) PutForward(rt Route) error {
 		CreatedAt:   time.Now().Unix(),
 		FleetLabel:  rt.FleetLabel,
 		FleetBox:    rt.FleetLabel,
+		Stateless:   rt.Stateless,
 	}
 	return r.inImmediateTx(func(tx txer) error {
 		var kind string

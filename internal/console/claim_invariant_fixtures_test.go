@@ -730,6 +730,8 @@ func (cx *claimCase) crashedRestore(t *testing.T) {
 // ---- the table ----------------------------------------------------------------
 
 var claimFixtures = map[string]claimFixture{
+	"route POST /api/fleet/replicas/{account}/{app}/{host}/coordinator": {door: claimReplicaDoor("coordinator")},
+	"route POST /api/fleet/replicas/{account}/{app}/{host}/release":     {door: claimReplicaDoor("release")},
 	"route GET /accounts": claimRead("renders only the signed-in person’s account memberships"),
 	// ---- methodless routes (the handler checks r.Method itself) ----
 	"route /api/economics/backhaul":     claimRead("operator backhaul report (GET only) computed from the economics view; writes nothing"),

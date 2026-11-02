@@ -28,13 +28,13 @@ var ErrRootfsRow = errors.New("registry: the host's row runs a rootfs image, whi
 // (and refuses to start it, Plan 2), so nothing else ever runs it. A sidecar
 // is never owned here; its worker path is separate.
 func (t Route) ActivatorOwned() bool {
-	return t.Kind == "instance" && (t.Hibernate || t.Runtime != "")
+	return t.Kind == "instance" && (t.Hibernate || t.Runtime != "" || t.Stateless)
 }
 
 // Resident reports whether t is an always-awake rootfs instance: the
 // activator owns it and keeps it running without waiting for a request.
 func (t Route) Resident() bool {
-	return t.Kind == "instance" && t.Rootfs() && !t.Hibernate
+	return t.Kind == "instance" && (t.Rootfs() || (t.Runtime == "" && t.Stateless)) && !t.Hibernate
 }
 
 // ActivatorLeased reports whether the activator holds t's lease and
