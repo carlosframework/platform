@@ -211,8 +211,8 @@ where that setting usually lives, then retry. here.now does the same.
 
 - **A separate registrable domain** used only for unclaimed demos. If it
   is ever flagged, it can be swapped without touching `oncarlos.com`.
-  Paul proposed `oncarlos.wtf` (unregistered as of 2026-11-02); the name
-  is still open (§7).
+  Paul chose **`trycarlos.com`** (2026-11-02; unregistered that day):
+  it says "trial" and a `.com` fares best with filters and link scanners.
 - **Submitted to the Public Suffix List,** so each demo counts as its own
   site in browsers (no cross-demo cookies).
 - **Random names only,** for example `bright-otter-42.<demo domain>`. No
@@ -319,8 +319,7 @@ Paul's (2026-11-02, in chat):
    with the Fiesta lightness work under way.
 6. 24 hours, no backups, very tight CPU, memory and bandwidth.
 7. Claim with an email address.
-8. Unclaimed demos live on a separate domain; `oncarlos.wtf` proposed,
-   name not final (§7).
+8. Unclaimed demos live on a separate domain: `trycarlos.com`.
 
 Mine (Paul can overrule any):
 
@@ -370,9 +369,3 @@ Raised by the builder check (Astra, 2026-11-02):
   free tier does.
 - **Which agents the launch must work in,** and whether "the user had
   to allow one host" still counts as success.
-
-- **The demo domain name.** `oncarlos.wtf` is memorable and on-voice but
-  is the first URL a newcomer sends to a boss or client, and uncommon
-  TLDs are more often blocked by company filters and flagged by email
-  link scanners. A neutral alternative (for example `oncarlos.dev` or
-  `trycarlos.app`, availability unchecked) is the safer choice.
