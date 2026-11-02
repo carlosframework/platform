@@ -234,6 +234,26 @@ type holderResolution struct {
 	View   *hafresh.View
 }
 
+// peek is host's live entry as resolve would answer it, without reading
+// or joining a read: hit false when there is none (or only an expired
+// one, which is left for resolve to handle).
+func (c *holderCache) peek(host string) (_ holderResolution, hit bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	el := c.holders[host]
+	if el == nil {
+		return holderResolution{}, false
+	}
+	e := el.Value.(*holderEntry)
+	if !c.clock().Before(e.expires) {
+		return holderResolution{}, false
+	}
+	if e.suspect {
+		return holderResolution{Refuse: true}, true
+	}
+	return holderResolution{Ref: e.ref, Gen: e.gen, View: e.view}, true
+}
+
 func (c *holderCache) resolve(ctx context.Context, host string, read func() holderRead) holderResolution {
 	deadline := time.Now().Add(2 * holderReadTimeout)
 	for time.Now().Before(deadline) {

@@ -3,6 +3,7 @@ package status
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -393,5 +394,21 @@ func TestCollectBoxCarriesAliasesRead(t *testing.T) {
 	}
 	if none := CollectBox(nil, Probes{}, at); none.Metrics != nil {
 		t.Fatalf("an all-unknown Probes attached metrics: %+v", none.Metrics)
+	}
+}
+
+func TestSnapshotCarriesHeldStreams(t *testing.T) {
+	hs := &HeldStreams{Held: 1, Hosts: map[string]int{"a.example.com": 1}, Resumes: 2, OverCap: 3, Closes: map[string]int64{"redirect": 1}}
+	box := CollectBox(nil, Probes{HeldStreams: hs}, time.Now())
+	if box.Metrics == nil || box.Metrics.HeldStreams == nil || !reflect.DeepEqual(box.Metrics.HeldStreams, hs) {
+		t.Fatalf("metrics = %+v", box.Metrics)
+	}
+	raw, _ := json.Marshal(box)
+	if !strings.Contains(string(raw), `"held_streams":{"held":1,"hosts":{"a.example.com":1},"resumes":2,"over_cap":3,"closes":{"redirect":1}}`) {
+		t.Fatalf("json = %s", raw)
+	}
+	raw, _ = json.Marshal(CollectBox(nil, Probes{GeoIP: &GeoIPState{Mode: "none"}}, time.Now()))
+	if strings.Contains(string(raw), "held_streams") {
+		t.Fatalf("nil HeldStreams published: %s", raw)
 	}
 }

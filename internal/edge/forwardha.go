@@ -43,6 +43,15 @@ type HAForwarder interface {
 	NoteForward(host string, res ForwardResult)
 }
 
+// HAForwarderFromMemory is the in-memory half of HAForwarder, for a request
+// on the edge-held streams path (spec 2026-10-28 §2, §4: no bucket read on
+// the hold path). ForwardTargetFromMemory answers as ForwardTarget would
+// when that answer needs no read of the host's lock; ok is false when it
+// would (a holder-cache miss), and nothing is read.
+type HAForwarderFromMemory interface {
+	ForwardTargetFromMemory(rt registry.Route, snapshot func() boxchoice.WakeSnapshot) (d ForwardDecision, ok bool)
+}
+
 // ForwardKind distinguishes lease holders from short-lived routing advice.
 type ForwardKind uint8
 
@@ -172,13 +181,37 @@ func (e *Edge) frontForwardHA(w http.ResponseWriter, r *http.Request, host strin
 	if !ok {
 		return false
 	}
-	d := fw.ForwardTarget(r.Context(), up.route, func() boxchoice.WakeSnapshot {
+	snapshot := func() boxchoice.WakeSnapshot {
 		m := e.homes.Load()
 		if m == nil {
 			return boxchoice.WakeSnapshot{}
 		}
 		return m.wakeSnapshot(up.route, time.Now())
-	})
+	}
+	var d ForwardDecision
+	if markedRequest(r) && up.route.Hibernate {
+		// A marked request to a hibernating HA route (edge-held streams
+		// T6 review finding 4) is routed from memory only: the hold path
+		// reads no bucket. One that is not a held-stream request is left to
+		// this box's classification, which answers it 400 as the holder
+		// would. A held-stream request whose holder is not known without a
+		// lock read gets the over-cap answer, one retry event, and the
+		// browser comes back once the cache has learned the holder from
+		// other traffic.
+		if !isHeldStreamRequest(r) {
+			return false
+		}
+		mem, ok := fw.(HAForwarderFromMemory)
+		if ok {
+			d, ok = mem.ForwardTargetFromMemory(up.route, snapshot)
+		}
+		if !ok {
+			e.answerHeldRetry(w)
+			return true
+		}
+	} else {
+		d = fw.ForwardTarget(r.Context(), up.route, snapshot)
+	}
 	if d.Unavailable {
 		w.Header().Set("Retry-After", "10")
 		MarkAnswered(r)

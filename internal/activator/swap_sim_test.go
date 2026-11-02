@@ -20,14 +20,19 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/cgroup"
+	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
 // TestSwapInvariants drives random schedules of requests, overlap and hold
 // swaps, hibernation, lease loss, restarts, maintenance fences, root
-// repoints, supersession, crashes, re-stop cadences and a final Shutdown
-// against the real Service and a simulated backend. It checks I1, I2 and I3
-// (plan 3 task 13; spec §12).
+// repoints, supersession, crashes, re-stop cadences, held-leg admissions
+// and finishes, and a final Shutdown against the real Service and a
+// simulated backend. It checks I1, I2 and I3 (plan 3 task 13; spec §12),
+// and the edge-held streams invariants (#432 spec §3.2, §7): I4, no process
+// or generation is told to stop while a leg admitted on it is uncancelled;
+// I5, a held admission changes no in-flight count or last activity and
+// starts no wake.
 //
 // The simulated processes do not all stop when asked. Some drain slowly,
 // some answer ErrStillRunning or a failed kill and exit on their own later,
@@ -182,6 +187,202 @@ type simWorld struct {
 	// held: the moment a reaper that saw Exited() could act. The model's
 	// own interleaving test sets it; the sweep never does.
 	dying func(p *simProc)
+	// legs are the held legs admitted so far (edge-held streams, I4 and
+	// I5); heldHost is the per-host lock an admission takes exclusively and
+	// an ordinary request takes shared, so no ordinary request starts or
+	// ends on a host while a held admission is observed there.
+	legs     []*simLeg
+	heldHost map[string]*sync.RWMutex
+}
+
+// simLeg is one admitted held leg: the host, the generation number it was
+// registered on, and the process current on that generation when it was
+// admitted (nil when that could not be read; then only KillGen of its
+// generation checks it).
+type simLeg struct {
+	id   int
+	host string
+	gen  uint64
+	proc Proc
+	leg  edge.HeldLeg
+	done bool
+	// stopped: the leg has been met, cancelled, at a stop signal.
+	stopped bool
+}
+
+// checkHeldLegs is I4 at a stop signal: every recorded leg match selects
+// must already be cancelled (by a Done or by the activator). The caller
+// holds no model lock.
+func (w *simWorld) checkHeldLegs(match func(*simLeg) bool, what string) {
+	w.mu.Lock()
+	var bad []int
+	for _, l := range w.legs {
+		if !match(l) {
+			continue
+		}
+		if l.leg.Context().Err() == nil {
+			bad = append(bad, l.id)
+		} else if !l.done && !l.stopped {
+			// Coverage: a leg the activator cancelled, met at a stop.
+			l.stopped = true
+			w.outcomes["held/leg met at a stop signal, cancelled by the activator"]++
+		}
+	}
+	w.mu.Unlock()
+	for _, id := range bad {
+		w.violatef("I4: %s with held leg %d uncancelled", what, id)
+	}
+}
+
+// simHeldObs is what I5 reads around a held admission, under a.mu: the
+// host's entry, its state, in-flight count and last activity, and the
+// backend's count of live-link wake spawns for the host.
+type simHeldObs struct {
+	e          *actEntry
+	state      actState
+	inflight   int
+	lastActive time.Time
+	wakes      int
+}
+
+func simObserveHeld(a *Service, sb *simBackend, host string) simHeldObs {
+	var o simHeldObs
+	a.mu.Lock()
+	if e := a.entries[host]; e != nil {
+		o.e, o.state, o.inflight, o.lastActive = e, e.state, e.inflight, e.lastActive
+	}
+	a.mu.Unlock()
+	sb.mu.Lock()
+	o.wakes = sb.wakes[host]
+	sb.mu.Unlock()
+	return o
+}
+
+// admitHeld is the "admit a held leg" action, with I5 around it: under
+// the host's exclusive lock (no ordinary request on the host meanwhile),
+// the admission must not change the entry's in-flight count or last
+// activity, and must start no wake. Those reads are coarse: a waking
+// entry's own wake may stamp lastActive as it completes, so that field is
+// compared only for an entry that was not waking, and a different entry
+// after the admission (a hold swap's pinned wake) is not compared at all.
+// The decisive I5 check has no such exemption: the admission's own call
+// stack never reads the activity clock (simHeldClock), so it cannot stamp
+// lastActive on any entry it joins or crosses.
+func (w *simWorld) admitHeld(a *Service, sb *simBackend, rt registry.Route) {
+	mu := w.heldHost[rt.Host]
+	mu.Lock()
+	defer mu.Unlock()
+	before := simObserveHeld(a, sb, rt.Host)
+	// The leg's context is the admission's: it must not end when the
+	// admission returns, or I4 would see every leg cancelled. A bound on
+	// the admission's wait ends it only if the admission has not returned.
+	ctx, cancel := context.WithCancel(context.Background())
+	var returned sync.Mutex
+	finished := false
+	bound := time.AfterFunc(2*time.Second, func() {
+		returned.Lock()
+		if !finished {
+			cancel()
+		}
+		returned.Unlock()
+	})
+	leg, err := a.AdmitHeldLeg(ctx, rt)
+	returned.Lock()
+	finished = true
+	returned.Unlock()
+	bound.Stop()
+	after := simObserveHeld(a, sb, rt.Host)
+	if after.wakes != before.wakes {
+		w.violatef("I5: held admission on %s changed the wake count (%d -> %d)", rt.Host, before.wakes, after.wakes)
+	}
+	if before.e != nil && before.e == after.e {
+		if after.inflight != before.inflight {
+			w.violatef("I5: held admission on %s changed inflight (%d -> %d)", rt.Host, before.inflight, after.inflight)
+		}
+		if before.state != actWaking && !after.lastActive.Equal(before.lastActive) {
+			w.violatef("I5: held admission on %s changed lastActive (%v -> %v)", rt.Host, before.lastActive, after.lastActive)
+		}
+	}
+	if err != nil {
+		cancel()
+		key := "held/refused: asleep"
+		if before.e != nil {
+			key = "held/refused: " + simDigits.ReplaceAllString(err.Error(), "N")
+		}
+		w.mu.Lock()
+		w.outcomes[key]++
+		w.events = append(w.events, fmt.Sprintf("held admit %s refused: %v", rt.Host, err))
+		w.mu.Unlock()
+		return
+	}
+	// The leg was recorded by the registration hook (recordHeldLeg), in the
+	// activator's own critical section; nothing is read about it here.
+	l := leg.(*heldLeg)
+	w.mu.Lock()
+	recorded := false
+	for _, sl := range w.legs {
+		if sl.leg == edge.HeldLeg(l) {
+			recorded = true
+		}
+	}
+	w.mu.Unlock()
+	if !recorded {
+		w.violatef("I4: held leg on %s gen %d was admitted without passing the registration hook", rt.Host, l.gen)
+	}
+}
+
+// recordHeldLeg is the registration hook's body (heldLegRegistered): it
+// runs under a.mu in the critical section that registers l on e, so I4
+// knows the leg, and the process it is on, before anything can stop that
+// process: there is no window between the activator's registration and
+// the model's record.
+func (w *simWorld) recordHeldLeg(e *actEntry, l *heldLeg) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	sl := &simLeg{id: len(w.legs) + 1, host: e.host, gen: l.gen, proc: e.proc, leg: l}
+	w.legs = append(w.legs, sl)
+	pid := 0
+	if p, ok := e.proc.(*simProc); ok {
+		pid = p.id
+		w.outcomes["held/admitted on a known process"]++
+	} else {
+		w.outcomes["held/admitted, process not read"]++
+	}
+	w.events = append(w.events, fmt.Sprintf("held admit %s: leg %d on gen %d p%d", e.host, sl.id, l.gen, pid))
+}
+
+// simHeldClock wraps the Service's clock for I5: a held admission's own
+// call stack (AdmitHeldLeg) never reads the activity clock, so it can
+// never stamp lastActive, whatever entry it joins or crosses. The one
+// exception is the stop a dead child or a lost lease starts inside the
+// admission loop (beginStopLocked), which is a stop, not activity.
+func (w *simWorld) simHeldClock(now func() time.Time) func() time.Time {
+	return func() time.Time {
+		if what := heldAdmissionClockRead(); what != "" {
+			w.violatef("I5: held admission read the activity clock: %s", what)
+		}
+		return now()
+	}
+}
+
+// finishHeld is the "finish a held leg" action: one live leg ends (Done).
+func (w *simWorld) finishHeld() {
+	w.mu.Lock()
+	var live []*simLeg
+	for _, l := range w.legs {
+		if !l.done {
+			live = append(live, l)
+		}
+	}
+	if len(live) == 0 {
+		w.mu.Unlock()
+		return
+	}
+	l := live[w.rng.Intn(len(live))]
+	l.done = true
+	w.events = append(w.events, fmt.Sprintf("held leg %d done", l.id))
+	w.mu.Unlock()
+	l.leg.Done()
 }
 
 func (w *simWorld) logf(format string, args ...any) {
@@ -387,6 +588,8 @@ type simProc struct {
 }
 
 func (p *simProc) Stop(context.Context) error {
+	// I4: no process is told to stop while a leg admitted on it is live.
+	p.w.checkHeldLegs(func(l *simLeg) bool { return l.proc == Proc(p) }, fmt.Sprintf("p%d stopped", p.id))
 	p.w.jitter()
 	if p.Exited() {
 		return nil
@@ -491,6 +694,10 @@ type simBackend struct {
 	dir  string
 	mu   sync.Mutex
 	reps map[string]*simRep
+	// wakes counts the live-link wake spawns (StartGen) per host: I5's
+	// "a held admission starts no wake". A swap's spawns (StartStaged)
+	// are not wakes of the live link and are not counted.
+	wakes map[string]int
 }
 
 var (
@@ -535,6 +742,9 @@ func (b *simBackend) Start(ctx context.Context, rt registry.Route) (Proc, string
 // StartGen is the wake's spawn of the live link (which only ever names v1
 // or v2).
 func (b *simBackend) StartGen(ctx context.Context, rt registry.Route, n uint64, perGen bool) (Proc, Gen, error) {
+	b.mu.Lock()
+	b.wakes[rt.Host]++
+	b.mu.Unlock()
 	b.w.jitter()
 	b.w.mu.Lock()
 	build := b.w.live[rt.Host]
@@ -622,6 +832,8 @@ func (b *simBackend) KillGen(_ context.Context, rt registry.Route, n uint64) err
 	if !w.contained {
 		return fmt.Errorf("sim: %w", errNoGenContainment)
 	}
+	// I4: no generation is killed while a leg admitted on it is live.
+	w.checkHeldLegs(func(l *simLeg) bool { return l.host == rt.Host && l.gen == n }, fmt.Sprintf("%s gen %d killed", rt.Host, n))
 	w.jitter()
 	key := fmt.Sprintf("%s#%d", rt.Host, n)
 	w.mu.Lock()
@@ -747,7 +959,10 @@ func simulateSwapOnce(seed int, staged map[string]simArtifact, sockDir string, s
 	hosts := []string{"one.sim.example.com", "two.sim.example.com"}
 	w := &simWorld{rng: rand.New(rand.NewSource(int64(seed))), running: map[string]map[*simProc]bool{},
 		live: map[string]string{}, staged: map[string]string{}, seen: map[string]bool{}, outcomes: map[string]int{},
-		killFails: map[string]int{}, hosts: hosts}
+		killFails: map[string]int{}, hosts: hosts, heldHost: map[string]*sync.RWMutex{}}
+	for _, h := range hosts {
+		w.heldHost[h] = new(sync.RWMutex)
+	}
 	// One seed in five runs with the dormant switch off (today's paths,
 	// where stop()'s own ErrStillRunning check is the only retention), and
 	// one in five without generation containment.
@@ -762,11 +977,19 @@ func simulateSwapOnce(seed int, staged map[string]simArtifact, sockDir string, s
 	for _, h := range hosts {
 		w.live[h] = "v1"
 	}
-	sb := &simBackend{w: w, dir: sockDir, reps: map[string]*simRep{}}
+	sb := &simBackend{w: w, dir: sockDir, reps: map[string]*simRep{}, wakes: map[string]int{}}
 	clk := &fakeClock{t: time.Unix(1_700_000_000, 0)}
 	a := New(Config{Bucket: "sim", Idle: time.Hour}, sb, simDue{})
 	a.gens = w.gensOn
-	a.now = clk.now
+	a.now = w.simHeldClock(clk.now)
+	// I4's record: every leg this Service registers, under a.mu.
+	hook := func(sa *Service, e *actEntry, l *heldLeg) {
+		if sa == a {
+			w.recordHeldLeg(e, l)
+		}
+	}
+	heldLegRegistered.Store(&hook)
+	defer heldLegRegistered.Store(nil)
 	a.genHealth = func(ctx context.Context, _ Gen) error {
 		w.jitter()
 		if err := ctx.Err(); err != nil {
@@ -818,11 +1041,15 @@ func simulateSwapOnce(seed int, staged map[string]simArtifact, sockDir string, s
 		host := hosts[w.intn(len(hosts))]
 		rt := registry.Route{Host: host, Kind: "instance", Socket: filepath.Join(sockDir, host+".sock"),
 			DBPath: filepath.Join(sockDir, host+".db"), Hibernate: true, Status: "ready"}
-		switch w.intn(12) {
+		switch w.intn(15) {
 		case 0, 1:
 			reqs.Add(1)
 			go func() {
 				defer reqs.Done()
+				// An ordinary request: shared with other requests, never
+				// with a held admission on the host (I5).
+				w.heldHost[host].RLock()
+				defer w.heldHost[host].RUnlock()
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				defer cancel()
 				if release, err := a.beginRequest(ctx, rt); err == nil {
@@ -846,11 +1073,13 @@ func simulateSwapOnce(seed int, staged map[string]simArtifact, sockDir string, s
 			go func() {
 				defer swaps.Done()
 				if wakeFirst {
+					w.heldHost[host].RLock()
 					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 					if release, err := a.beginRequest(ctx, rt); err == nil {
 						release()
 					}
 					cancel()
+					w.heldHost[host].RUnlock()
 				}
 				w.checkSwap(at, a.Swap(context.Background(), at, newest))
 			}()
@@ -885,6 +1114,15 @@ func simulateSwapOnce(seed int, staged map[string]simArtifact, sockDir string, s
 			// idle.
 			clk.advance(actStopTimeout + time.Second)
 			sweep()
+		case 12, 13:
+			// Edge-held streams: admit a held leg (I4, I5).
+			reqs.Add(1)
+			go func() {
+				defer reqs.Done()
+				w.admitHeld(a, sb, rt)
+			}()
+		case 14:
+			w.finishHeld()
 		}
 		w.jitter()
 	}

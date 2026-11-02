@@ -1,6 +1,8 @@
 package edge
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"path/filepath"
 	"sync/atomic"
@@ -25,6 +27,11 @@ func (a *genActivator) ServeHTTP(w http.ResponseWriter, r *http.Request, _ regis
 }
 
 func (a *genActivator) RetireExcept(map[string]bool) {}
+func (a *genActivator) AdmitHeldLeg(context.Context, registry.Route) (HeldLeg, error) {
+	return nil, errors.New("asleep")
+}
+func (a *genActivator) HeldAdmissible(string) bool   { return false }
+func (a *genActivator) SetHeldWakeHook(func(string)) {}
 
 // genFixture is a registry with one activator-managed instance whose
 // CANONICAL socket is served by an app answering "canonical", and a

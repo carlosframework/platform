@@ -290,6 +290,11 @@ func (e *Edge) localAssetCatch(r *http.Request, host string, up upstream) (HostA
 // fill and uncached fallback then passes the per-instance rate limit, which
 // still never limits a hit (D7).
 func (e *Edge) serveAssetLocal(w http.ResponseWriter, r *http.Request, host string, up upstream) bool {
+	// A request that arrived carrying carlos_hold=1 is never an asset
+	// request (edge-held streams spec §3.8): passed through untouched.
+	if markedRequest(r) {
+		return false
+	}
 	a, ok := e.localAssetCatch(r, host, up)
 	if !ok {
 		return false
@@ -352,6 +357,11 @@ func (e *Edge) serveAssetFillForHop(w http.ResponseWriter, r *http.Request, host
 		return false
 	}
 	r.Header.Del(assetFillHeader)
+	// A marked request (edge-held streams spec §3.8) is never filled from
+	// here: it goes on to this edge's classification.
+	if markedRequest(r) {
+		return false
+	}
 	if !hopVerified(r.Context()) || r.Method != http.MethodGet || assetBuffered(r) || isUpgradeRequest(r) {
 		return false
 	}
@@ -1099,6 +1109,12 @@ func (e *Edge) AssetOwners() []registry.Route {
 // them in ServeHTTP. A block is answered with the block page; a match it
 // answers itself is recorded as a Match under the synthetic route.
 func (e *Edge) serveAssetFar(w http.ResponseWriter, r *http.Request, host string) bool {
+	// A marked request (edge-held streams spec §3.8) is not an asset
+	// request: it goes on to the backhaul and the home edge's
+	// classification, marker and all.
+	if markedRequest(r) {
+		return false
+	}
 	a, eip, box, key, ok := e.farAssetCatch(r, host)
 	if !ok {
 		return false

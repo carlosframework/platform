@@ -380,6 +380,27 @@ func (e *Edge) newHomeMap() *homeMap {
 	return m
 }
 
+// ArmHomeMap builds the home map and the mesh keys from the deployment
+// store (EnableStatic), refreshes it once and installs it, so the first
+// request does not meet an empty map. It returns the map's 30s poll loop
+// for the caller to run, or nil when there is no store to mirror from.
+// Call it before serving. The edge's own startup calls it; production-wired
+// tests in other packages call it to sign the forwarded chain with a real
+// mesh key.
+func (e *Edge) ArmHomeMap() (run func(stop <-chan struct{})) {
+	hm := e.newHomeMap()
+	if hm == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), homeMapBootTimeout)
+	if err := hm.Refresh(ctx); err != nil {
+		log.Printf("edge: first home map refresh failed: %v — hosts homed on another box are unreachable from here until a later poll lands", err)
+	}
+	cancel()
+	e.homes.Store(hm)
+	return hm.run
+}
+
 // Refresh rebuilds the host fold and re-reads the mesh keys. The two halves
 // fail INDEPENDENTLY — a bucket that answered the edges list but not the key
 // object should still land the fold — so both run and their errors join.

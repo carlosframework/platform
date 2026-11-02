@@ -1069,6 +1069,13 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		edgeOpts = append(edgeOpts, edge.WithGeoTunnelClient())
 	}
 	edge.RunWithActivatorReady(args, act, cache, func(e *edge.Edge) {
+		// Edge-held streams (spec 2026-10-28 §3.2, §3.7): the activator
+		// signals the edge's held streams when a host may have become
+		// admissible. act is nil when hibernation is not armed; no route
+		// is held then.
+		if act != nil {
+			act.SetHeldWakeHook(e.HeldWake)
+		}
 		go tunnelLoop(e)
 		// The edge owns the health probers, so its state table is only
 		// reachable once it exists — statusLoop (already running above) reads
@@ -1078,6 +1085,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		setUpstreamSource(e.UpstreamStates)
 		// The GeoIP block for the heartbeat (geoip spec §5.5), the same way.
 		geoIPSource.Store(e.GeoIPState)
+		heldStreamsSource.Store(e.HeldStreamsForStatus)
 		geoIPAlertSource.Store(e.GeoIPAlertCode)
 		// The layout pass reloads routing through this as soon as a move
 		// commits, instead of waiting for the 2s registry poll.
@@ -4304,6 +4312,19 @@ var upstreamSource atomic.Value // func() map[string][]status.UpstreamState
 // the edge-ready callback like upstreamSource (geoip spec §5.5).
 var geoIPSource atomic.Value // func() edge.GeoIPState
 
+// heldStreamsSource is the edge's held-stream counters for the heartbeat
+// (edge-held streams spec §3.9), published from the same ready callback.
+var heldStreamsSource atomic.Value // func() *status.HeldStreams
+
+// heldStreamsState reads it, or nil before the edge is ready.
+func heldStreamsState() *status.HeldStreams {
+	fn, _ := heldStreamsSource.Load().(func() *status.HeldStreams)
+	if fn == nil {
+		return nil
+	}
+	return fn()
+}
+
 // geoIPAlertSource is the edge's geoip reason code for the box alert rule
 // (geoip spec §10.4), published from the same ready callback.
 var geoIPAlertSource atomic.Value // func(time.Time) (float64, bool)
@@ -4554,6 +4575,7 @@ func statusLoop(reg *registry.Registry, svc *activator.Service, buildStates func
 			System:        systemStateProbe(release.OptDir()),
 			Tunnel:        tunnelState(),
 			GeoIP:         geoIPState(),
+			HeldStreams:   heldStreamsState(),
 			// The edge's probe table, read WHOLE every tick (never merged
 			// with the last one), so a route this box has stopped probing
 			// leaves no ghost behind in the next snapshot. nil until the

@@ -362,6 +362,8 @@ func (a *Service) holdWakeLocked(e *actEntry, h *holdSpec) (*actEntry, error) {
 	next.pinCheck = func() error { return a.attemptCurrentLocked(next, h.at, h.newest, true) }
 	a.putEntryLocked(e.host, next)
 	if err := next.pinCheck(); err != nil {
+		// The entry removed is next, the one just installed.
+		a.cancelHeldLegsLocked(next, 0)
 		delete(a.entries, e.host)
 		return nil, err
 	}

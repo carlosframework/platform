@@ -2,6 +2,7 @@ package edge
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -267,6 +268,11 @@ func (a *outcomeActivator) ServeHTTP(w http.ResponseWriter, r *http.Request, rt 
 	return true
 }
 func (a *outcomeActivator) RetireExcept(map[string]bool) {}
+func (a *outcomeActivator) AdmitHeldLeg(context.Context, registry.Route) (HeldLeg, error) {
+	return nil, errors.New("asleep")
+}
+func (a *outcomeActivator) HeldAdmissible(string) bool   { return false }
+func (a *outcomeActivator) SetHeldWakeHook(func(string)) {}
 
 // An ordinary request matches no rule: it is filed as a plain response and
 // the guard leaves no verdict on it.

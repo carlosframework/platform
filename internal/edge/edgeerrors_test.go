@@ -112,6 +112,11 @@ func (answering503) ServeHTTP(w http.ResponseWriter, r *http.Request, rt registr
 	return true
 }
 func (answering503) RetireExcept(map[string]bool) {}
+func (answering503) AdmitHeldLeg(context.Context, registry.Route) (HeldLeg, error) {
+	return nil, errors.New("asleep")
+}
+func (answering503) HeldAdmissible(string) bool   { return false }
+func (answering503) SetHeldWakeHook(func(string)) {}
 
 func TestEdgeSkipsActivatorAnswered503(t *testing.T) {
 	reg := openReg(t)
@@ -146,6 +151,11 @@ func (plain503) ServeHTTP(w http.ResponseWriter, r *http.Request, rt registry.Ro
 	return true
 }
 func (plain503) RetireExcept(map[string]bool) {}
+func (plain503) AdmitHeldLeg(context.Context, registry.Route) (HeldLeg, error) {
+	return nil, errors.New("asleep")
+}
+func (plain503) HeldAdmissible(string) bool   { return false }
+func (plain503) SetHeldWakeHook(func(string)) {}
 
 // TestEdgeEmitsUnmarked503OnHibernatingRoute is the positive control for
 // TestEdgeSkipsActivatorAnswered503: with the MarkAnswered call gone, the

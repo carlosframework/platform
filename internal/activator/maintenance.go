@@ -226,12 +226,14 @@ func (a *Service) LiftFence(host string, generation uint64) bool {
 		return false
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.seedExclusions[host] != nil || a.fences[host] != generation {
+		a.mu.Unlock()
 		return false
 	}
 	delete(a.fences, host)
 	delete(a.fenceOwners, host)
+	a.mu.Unlock()
+	a.noteHeldAdmissible(host) // a fence lifted (edge-held streams spec §3.2)
 	return true
 }
 
@@ -244,12 +246,14 @@ func (a *Service) LiftFenceAs(host string, generation uint64, owner string) bool
 		return false
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.seedExclusions[host] != nil || a.fences[host] != generation || a.fenceOwners[host] != owner {
+		a.mu.Unlock()
 		return false
 	}
 	delete(a.fences, host)
 	delete(a.fenceOwners, host)
+	a.mu.Unlock()
+	a.noteHeldAdmissible(host) // a fence lifted (edge-held streams spec §3.2)
 	return true
 }
 

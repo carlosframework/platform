@@ -191,6 +191,10 @@ func (c *countingWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return hj.Hijack()
 }
 
+// Unwrap lets http.NewResponseController reach the underlying writer (write
+// deadlines for held event streams).
+func (c *countingWriter) Unwrap() http.ResponseWriter { return c.ResponseWriter }
+
 // Flush forwards to the underlying ResponseWriter's http.Flusher, when it
 // implements one — needed so a metered (non-upgrade) response can still
 // stream incrementally to the real client, e.g. Server-Sent Events, instead

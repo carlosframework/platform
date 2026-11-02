@@ -86,11 +86,13 @@ func (t *SeedExclusion) Release() error {
 	}
 	a := t.service
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.seedExclusions[t.host] != t || a.fences[t.host] != ^uint64(0) {
+		a.mu.Unlock()
 		return ErrFenceHeld
 	}
 	delete(a.seedExclusions, t.host)
 	delete(a.fences, t.host)
+	a.mu.Unlock()
+	a.noteHeldAdmissible(t.host) // a fence lifted (edge-held streams spec §3.2)
 	return nil
 }

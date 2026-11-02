@@ -7,6 +7,7 @@ package edge
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -279,6 +280,11 @@ func (a *sleepyActivator) ServeHTTP(w http.ResponseWriter, r *http.Request, rt r
 }
 
 func (a *sleepyActivator) RetireExcept(map[string]bool) {}
+func (a *sleepyActivator) AdmitHeldLeg(context.Context, registry.Route) (HeldLeg, error) {
+	return nil, errors.New("asleep")
+}
+func (a *sleepyActivator) HeldAdmissible(string) bool   { return false }
+func (a *sleepyActivator) SetHeldWakeHook(func(string)) {}
 
 func (a *sleepyActivator) wakeCount() int {
 	a.mu.Lock()

@@ -12,6 +12,7 @@ package activator
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -21,8 +22,10 @@ import (
 	"net/http/httputil"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -6247,6 +6250,10 @@ func fakeAppMain() {
 	if err := os.Chmod(socket, 0o600); err != nil {
 		os.Exit(1)
 	}
+	if os.Getenv("ACTIVATOR_FAKE_APP_SSE") == "1" {
+		fakeAppSSEMain(ln)
+		return
+	}
 	status := http.StatusOK
 	if os.Getenv("ACTIVATOR_FAKE_APP_UNHEALTHY") == "1" {
 		status = http.StatusInternalServerError
@@ -6254,6 +6261,174 @@ func fakeAppMain() {
 	_ = http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(status)
 	}))
+}
+
+// fakeAppRecord is one line of the SSE-mode child's log
+// (ACTIVATOR_FAKE_APP_LOG): "start" when it binds, "req" per request,
+// "sigterm" when SIGTERM arrives, "drain" once srv.Shutdown has closed its
+// listener and "shutdown" when srv.Shutdown returns. At is wall-clock
+// nanoseconds; Ms is the shutdown's duration. On "drain", Live is the /live
+// handlers still open and New the connections that have not sent a request
+// (net/http's Shutdown waits up to about 6 s for each of those before it
+// treats it as idle). On "shutdown", LiveMs is how long after SIGTERM the
+// last /live handler returned (0 when none was open).
+type fakeAppRecord struct {
+	Pid    int                 `json:"pid"`
+	Kind   string              `json:"kind"`
+	At     int64               `json:"at"`
+	Path   string              `json:"path,omitempty"`
+	Query  string              `json:"query,omitempty"`
+	Header map[string][]string `json:"header,omitempty"`
+	Ms     int64               `json:"ms,omitempty"`
+	Err    string              `json:"err,omitempty"`
+	Live   int64               `json:"live,omitempty"`
+	New    int                 `json:"new,omitempty"`
+	LiveMs int64               `json:"live_ms,omitempty"`
+}
+
+// fakeAppSSEMain is fakeAppMain's SSE mode (ACTIVATOR_FAKE_APP_SSE=1), the
+// real child the edge-held stream witnesses run (heldstream_e2e_test.go).
+// GET /live is an event stream: event n is line n of the file
+// ACTIVATOR_FAKE_APP_EVENTS (the test appends lines; the handler polls the
+// file every 20 ms, a stand-in for an app's own notify), sent as "id: n",
+// starting after Last-Event-ID when the request carries one. The handler
+// returns as soon as r.Context() is done. Query switches: expire=1 answers
+// 401; redirect=1 answers 303 to /login; cookie=1 sets a cross-domain
+// Set-Cookie on the process's first /live answer; oneshot=1 ends the stream
+// after one event; end=1 ends it right after the head. Every other path
+// answers 200 (the health wait, a plain waking request). On SIGTERM it runs
+// srv.Shutdown with a 15 s context: an open /live handler that nothing
+// cancels holds that drain, which the log's shutdown duration shows.
+func fakeAppSSEMain(ln net.Listener) {
+	pid := os.Getpid()
+	logPath, eventsPath := os.Getenv("ACTIVATOR_FAKE_APP_LOG"), os.Getenv("ACTIVATOR_FAKE_APP_EVENTS")
+	var logMu sync.Mutex
+	logRec := func(rec fakeAppRecord) {
+		rec.Pid = pid
+		if rec.At == 0 {
+			rec.At = time.Now().UnixNano()
+		}
+		b, _ := json.Marshal(rec)
+		logMu.Lock()
+		defer logMu.Unlock()
+		f, err := os.OpenFile(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+		if err != nil {
+			return
+		}
+		_, _ = f.Write(append(b, '\n'))
+		_ = f.Close()
+	}
+	events := func() []string {
+		raw, _ := os.ReadFile(eventsPath)
+		lines := strings.SplitAfter(string(raw), "\n")
+		var out []string
+		for _, l := range lines {
+			if strings.HasSuffix(l, "\n") { // a line still being written waits
+				out = append(out, strings.TrimSuffix(l, "\n"))
+			}
+		}
+		return out
+	}
+	var cookieSent atomic.Bool
+	var liveOpen atomic.Int64
+	var lastLiveEnd atomic.Int64 // UnixNano
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		logRec(fakeAppRecord{Kind: "req", Path: r.URL.Path, Query: r.URL.RawQuery, Header: r.Header.Clone()})
+		if r.URL.Path != "/live" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		liveOpen.Add(1)
+		defer func() {
+			lastLiveEnd.Store(time.Now().UnixNano())
+			liveOpen.Add(-1)
+		}()
+		q := r.URL.Query()
+		switch {
+		case q.Get("expire") == "1":
+			http.Error(w, "session expired", http.StatusUnauthorized)
+			return
+		case q.Get("redirect") == "1":
+			http.Redirect(w, r, "/login", http.StatusSeeOther)
+			return
+		}
+		if q.Get("cookie") == "1" && cookieSent.CompareAndSwap(false, true) {
+			w.Header().Add("Set-Cookie", "s=1; Path=/; Domain=other.example.com")
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("X-Fake-App", "sse")
+		w.WriteHeader(http.StatusOK)
+		rc := http.NewResponseController(w)
+		_ = rc.Flush()
+		if q.Get("end") == "1" {
+			return
+		}
+		last, _ := strconv.Atoi(r.Header.Get("Last-Event-ID"))
+		tick := time.NewTicker(20 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			ev := events()
+			for last < len(ev) {
+				last++
+				if _, err := fmt.Fprintf(w, "id: %d\ndata: %s\n\n", last, ev[last-1]); err != nil {
+					return
+				}
+				if rc.Flush() != nil {
+					return
+				}
+				if q.Get("oneshot") == "1" {
+					return
+				}
+			}
+			select {
+			case <-r.Context().Done():
+				return
+			case <-tick.C:
+			}
+		}
+	})
+	var connMu sync.Mutex
+	conns := map[net.Conn]http.ConnState{}
+	srv := &http.Server{Handler: h, ConnState: func(c net.Conn, st http.ConnState) {
+		connMu.Lock()
+		defer connMu.Unlock()
+		if st == http.StateClosed || st == http.StateHijacked {
+			delete(conns, c)
+		} else {
+			conns[c] = st
+		}
+	}}
+	srv.RegisterOnShutdown(func() {
+		connMu.Lock()
+		n := 0
+		for _, st := range conns {
+			if st == http.StateNew {
+				n++
+			}
+		}
+		connMu.Unlock()
+		logRec(fakeAppRecord{Kind: "drain", Live: liveOpen.Load(), New: n})
+	})
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGTERM)
+	logRec(fakeAppRecord{Kind: "start"})
+	go func() { _ = srv.Serve(ln) }()
+	<-sig
+	began := time.Now()
+	logRec(fakeAppRecord{Kind: "sigterm", At: began.UnixNano()})
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	err := srv.Shutdown(ctx)
+	cancel()
+	rec := fakeAppRecord{Kind: "shutdown", Ms: time.Since(began).Milliseconds()}
+	if end := lastLiveEnd.Load(); end > began.UnixNano() {
+		rec.LiveMs = time.Duration(end - began.UnixNano()).Milliseconds()
+	}
+	if err != nil {
+		rec.Err = err.Error()
+	}
+	logRec(rec)
+	os.Exit(0)
 }
 
 // stageServingLive points live/<host> at the test binary itself (see

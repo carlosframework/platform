@@ -1,6 +1,8 @@
 package edge
 
 import (
+	"context"
+	"errors"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -283,6 +285,11 @@ func (a *routeRecordingActivator) ServeHTTP(w http.ResponseWriter, r *http.Reque
 }
 
 func (a *routeRecordingActivator) RetireExcept(keep map[string]bool) {}
+func (a *routeRecordingActivator) AdmitHeldLeg(context.Context, registry.Route) (HeldLeg, error) {
+	return nil, errors.New("asleep")
+}
+func (a *routeRecordingActivator) HeldAdmissible(string) bool   { return false }
+func (a *routeRecordingActivator) SetHeldWakeHook(func(string)) {}
 
 // TestAliasWakesPrimaryOnce is the #129-class regression pin: a request to an
 // attached hostname wakes the PRIMARY's single activator entry. The activator

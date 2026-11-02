@@ -36,7 +36,7 @@ func TestClaimProducerCancellationStopsAndJoinsProcess(t *testing.T) {
 	p.settle = func(context.Context) error { settled = true; return nil }
 	ctx, cancel := context.WithCancel(t.Context())
 	finished := make(chan error, 1)
-	p.bindProducer(RoleProducer{Context: ctx, Finish: func(err error) { finished <- err }})
+	p.bindProducer(RoleProducer{Context: ctx, Finish: func(err error) { finished <- err }}, nil)
 	cancel()
 	select {
 	case err := <-finished:
@@ -75,7 +75,7 @@ func TestClaimProducerCancellationRetriesRootSettlement(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	finished := make(chan error, 1)
-	p.bindProducer(RoleProducer{Context: ctx, Finish: func(err error) { finished <- err }})
+	p.bindProducer(RoleProducer{Context: ctx, Finish: func(err error) { finished <- err }}, nil)
 	cancel()
 	select {
 	case err := <-finished:

@@ -216,3 +216,204 @@ func waitForTunnelState(t *testing.T, hub *TunnelHub, name, want string, within 
 	}
 	t.Fatalf("tunnel %s never reached state %q within %s", name, want, within)
 }
+
+// TestTunnelForwardsHoldMarkerAndSkipsCache: a hub forwarding a marked
+// event-stream request down a tunnel does not classify or strip it (spec
+// 2026-10-28 edge-held streams §3.1, §3.4); the receiving box's edge does,
+// and holds the stream there without calling its activator. The hub's
+// shared cache neither answers the marked request from a stored entry nor
+// stores anything for it (§3.8, r2 P2-7). The box side is a real Edge
+// behind the production tunnel client loop.
+func TestTunnelForwardsHoldMarkerAndSkipsCache(t *testing.T) {
+	const host = "shop.example.com"
+	reg := tunnelRoute(t, registry.Route{
+		Host: host, Kind: "instance", Status: "ready", Tunnel: "pi-box", Hibernate: true,
+	})
+	hubEdge, err := New(reg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes)
+	hubEdge.EnableCache(cache)
+	srv := httptest.NewServer(hubEdge)
+	defer srv.Close()
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub := NewTunnelHub(u.Hostname(), map[string]string{"pi-box": "sekrit"})
+	hubEdge.EnableTunnels(hub)
+	if err := hubEdge.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	// A stored answer for the marked URL: the hub must not replay it.
+	cache.Put(CacheKey{Host: host, Method: http.MethodGet, Path: "/live", RawQuery: "carlos_hold=1"}, "",
+		&CachedResponse{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}},
+			Body: []byte("data: stale\n\n"), StoredAt: time.Now(), TTL: time.Minute})
+
+	// The box: its own edge, with a sleeping instance for host.
+	boxReg := openReg(t)
+	if err := boxReg.Upsert(registry.Route{Host: host, Kind: "instance", Addr: "127.0.0.1:1", Status: "ready", App: "web", Hibernate: true}); err != nil {
+		t.Fatal(err)
+	}
+	act := &scriptActivator{}
+	act.asleep.Store(true)
+	boxEdge, err := New(boxReg, act)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(boxEdge.probers.Stop)
+	cfg := heldTestConfig()
+	cfg.MaxHold = 30 * time.Second
+	boxEdge.SetHeldConfig(cfg)
+	var mu sync.Mutex
+	var boxQueries []string
+	boxHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		boxQueries = append(boxQueries, r.URL.RawQuery)
+		mu.Unlock()
+		boxEdge.ServeHTTP(w, r)
+	})
+	stop := startFakeRemoteHost(t, srv.URL, "pi-box", "sekrit", boxHandler)
+	defer stop()
+	waitForTunnelState(t, hub, "pi-box", "connected", e2eReconnectBound)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/live?carlos_hold=1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = host
+	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("Accept-Encoding", "identity")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("held request through tunnel: %v", err)
+	}
+	got, _ := readFor(resp.Body, 500*time.Millisecond)
+	cancel()
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || strings.Contains(got, "stale") || !strings.Contains(got, ": ping\n") {
+		t.Fatalf("status %d body %q: want the box's held stream (heartbeats), not the hub's stored entry", resp.StatusCode, got)
+	}
+	mu.Lock()
+	seen := append([]string(nil), boxQueries...)
+	mu.Unlock()
+	if len(seen) != 1 || seen[0] != "carlos_hold=1" {
+		t.Fatalf("box saw queries %q, want exactly [carlos_hold=1]: the hub must forward the marker untouched", seen)
+	}
+	if n := act.served.Load(); n != 0 {
+		t.Fatalf("box activator ServeHTTP called %d times, want 0: the box holds the stream", n)
+	}
+	// The stream has ended at the hub; nothing new may have been stored.
+	deadline := time.Now().Add(time.Second)
+	for {
+		cache.mu.Lock()
+		n := len(cache.entries)
+		cache.mu.Unlock()
+		if n != 1 {
+			t.Fatalf("hub cache holds %d entries, want only the seeded one", n)
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// TestTunnelMarkedResponseNeverStored: the storage half of §7's hub cache
+// bypass (whole-branch fix P2-4). The box answers a marked request with a
+// finite, explicitly cacheable response, which the hub would store for an
+// unmarked one. With an empty hub cache, the marked URL's key stays absent
+// after the answer has gone through the hub, and a second marked request
+// reaches the box again. TestTunnelForwardsHoldMarkerAndSkipsCache covers
+// the lookup half.
+func TestTunnelMarkedResponseNeverStored(t *testing.T) {
+	const host = "shop.example.com"
+	reg := tunnelRoute(t, registry.Route{
+		Host: host, Kind: "instance", Status: "ready", Tunnel: "pi-box", Hibernate: true,
+	})
+	hubEdge, err := New(reg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := NewCache(DefaultCacheMaxEntries, DefaultCacheMaxBodyBytes)
+	hubEdge.EnableCache(cache)
+	// served is signalled once the hub has finished serving a /page
+	// request, its cache store (or not) included, whatever the client has
+	// read by then.
+	served := make(chan struct{}, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hubEdge.ServeHTTP(w, r)
+		if r.URL.Path == "/page" {
+			served <- struct{}{}
+		}
+	}))
+	defer srv.Close()
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub := NewTunnelHub(u.Hostname(), map[string]string{"pi-box": "sekrit"})
+	hubEdge.EnableTunnels(hub)
+	if err := hubEdge.Reload(); err != nil {
+		t.Fatal(err)
+	}
+
+	// The box: an awake app's finite answer, cacheable by its headers.
+	var mu sync.Mutex
+	var boxQueries []string
+	boxHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		boxQueries = append(boxQueries, r.URL.RawQuery)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Cache-Control", "public, max-age=60")
+		_, _ = io.WriteString(w, "hello from the box")
+	})
+	stop := startFakeRemoteHost(t, srv.URL, "pi-box", "sekrit", boxHandler)
+	defer stop()
+	waitForTunnelState(t, hub, "pi-box", "connected", e2eReconnectBound)
+
+	key := CacheKey{Host: host, Method: http.MethodGet, Path: "/page", RawQuery: "carlos_hold=1"}
+	get := func() *http.Request {
+		req, err := http.NewRequest(http.MethodGet, srv.URL+"/page?carlos_hold=1", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = host
+		return req
+	}
+	for i := 1; i <= 2; i++ {
+		resp, err := http.DefaultClient.Do(get())
+		if err != nil {
+			t.Fatalf("request %d: %v", i, err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusOK || string(body) != "hello from the box" {
+			t.Fatalf("request %d: status %d body %q err %v", i, resp.StatusCode, body, err)
+		}
+		select {
+		case <-served:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("request %d: the hub never finished serving", i)
+		}
+		if _, hit := cache.GetFor(key, get()); hit {
+			t.Fatalf("request %d: the hub stored the marked answer under %+v", i, key)
+		}
+		cache.mu.Lock()
+		n := len(cache.entries)
+		cache.mu.Unlock()
+		if n != 0 {
+			t.Fatalf("request %d: hub cache holds %d entries, want none", i, n)
+		}
+	}
+	mu.Lock()
+	seen := append([]string(nil), boxQueries...)
+	mu.Unlock()
+	if len(seen) != 2 || seen[0] != "carlos_hold=1" || seen[1] != "carlos_hold=1" {
+		t.Fatalf("box saw queries %q, want two marked requests: the second must reach the box, not the hub's cache", seen)
+	}
+}

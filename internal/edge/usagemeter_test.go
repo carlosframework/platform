@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/carlosframework/platform/internal/edgeguard"
 	"github.com/carlosframework/platform/internal/ratelimit"
@@ -211,5 +212,25 @@ func TestRecordGuardOwnerChangeWithinDrain(t *testing.T) {
 		if d.Account != acct || d.Checked != 1 || d.Watch != 1 || d.Block != 0 || !maps.Equal(d.Groups, map[string]int64{"probe/wordpress": 1}) {
 			t.Fatalf("%s delta = %+v, want one watch in probe/wordpress", acct, d)
 		}
+	}
+}
+
+func TestCountingWriterSupportsWriteDeadline(t *testing.T) {
+	var n int64
+	errs := make(chan [2]error, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cw := &countingWriter{ResponseWriter: w, n: &n}
+		rc := http.NewResponseController(cw)
+		errs <- [2]error{rc.SetWriteDeadline(time.Now().Add(time.Second)), rc.Flush()}
+	}))
+	defer srv.Close()
+	resp, err := http.Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	got := <-errs
+	if got[0] != nil || got[1] != nil {
+		t.Fatalf("SetWriteDeadline=%v Flush=%v, want nil nil", got[0], got[1])
 	}
 }

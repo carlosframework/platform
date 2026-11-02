@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -580,7 +581,7 @@ func (a *Service) startAdmitted(ctx context.Context, e *actEntry, admitted hostc
 
 		p := newClaimProcessFor(cmd, prepared, s.RoleLauncher.Root != nil)
 		p.settle = settled
-		p.bindProducer(producer)
+		a.bindClaimProducer(e, p, producer)
 		if unrecorded {
 			// A refused record, or a held wake's refused identity, ran
 			// nothing of the build (ruling R-EXEC-CLAIMRETRY): no failed
@@ -736,7 +737,14 @@ type claimProcess struct {
 	root           bool
 	settle         func(context.Context) error
 	producerFinish func(error)
+	// heldRefused: the producer's cleanup is about to stop this process
+	// outside the entry's lifecycle, so it takes no held leg from here
+	// (refuseHeldLegsOn, edge-held streams spec §3.2). Written under the
+	// Service's a.mu.
+	heldRefused atomic.Bool
 }
+
+func (p *claimProcess) refusesHeldLegs() bool { return p.heldRefused.Load() }
 
 func newClaimProcess(cmd *exec.Cmd, p *cgroup.Prepared) *claimProcess {
 	c := &claimProcess{cmd: cmd, done: make(chan struct{})}
@@ -849,7 +857,18 @@ func sameAdmission(a, b hostclaim.Observed) bool {
 	return x.Holder.Incarnation == y.Holder.Incarnation && x.Holder.Stamp == y.Holder.Stamp && x.Holder.Session == y.Holder.Session && x.Holder.Generation == y.Holder.Generation && x.Op.ID == y.Op.ID && x.Op.Kind == y.Op.Kind && x.Op.Phase == y.Op.Phase && x.Op.Exec == y.Op.Exec
 }
 
-func (p *claimProcess) bindProducer(producer RoleProducer) {
+// bindClaimProducer binds producer to p, a claim start's process for e.
+// The producer's cleanup stops p directly, not through beginStopLocked, so
+// before its first Stop it refuses and cancels p's held legs under a.mu
+// (refuseHeldLegsOn): a held leg never outlives the start of that stop.
+func (a *Service) bindClaimProducer(e *actEntry, p *claimProcess, producer RoleProducer) {
+	p.bindProducer(producer, func() { a.refuseHeldLegsOn(e, p) })
+}
+
+// bindProducer stops p when the producer's context ends (or p exits), and
+// retries that stop on its own bound. beforeStop, when non-nil, runs once
+// before the first Stop.
+func (p *claimProcess) bindProducer(producer RoleProducer, beforeStop func()) {
 	if producer.Context == nil || producer.Finish == nil {
 		return
 	}
@@ -858,6 +877,9 @@ func (p *claimProcess) bindProducer(producer RoleProducer) {
 		select {
 		case <-producer.Context.Done():
 		case <-p.done:
+		}
+		if beforeStop != nil {
+			beforeStop()
 		}
 		cleanup, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()

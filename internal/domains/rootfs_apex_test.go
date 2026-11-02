@@ -1,6 +1,7 @@
 package domains_test
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -28,6 +29,11 @@ func (a *apexActivator) ServeHTTP(w http.ResponseWriter, r *http.Request, rt reg
 }
 
 func (a *apexActivator) RetireExcept(map[string]bool) {}
+func (a *apexActivator) AdmitHeldLeg(context.Context, registry.Route) (edge.HeldLeg, error) {
+	return nil, errors.New("asleep")
+}
+func (a *apexActivator) HeldAdmissible(string) bool   { return false }
+func (a *apexActivator) SetHeldWakeHook(func(string)) {}
 
 // TestPlatformApexOfRootfsIsAnAlias: the platform apex minted from a
 // resident rootfs instance copies its upstream and nothing of its runtime,

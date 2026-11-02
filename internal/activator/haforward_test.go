@@ -509,3 +509,26 @@ func TestForwardTargetStalledReadIsBounded(t *testing.T) {
 		t.Fatalf("the lookup after the stall: %q with %d reads, want b and 1", ref, lockGets(s.b, s.rt))
 	}
 }
+
+// ForwardTargetFromMemory (edge-held streams, T6 review finding 4) never
+// reads the lock: a holder-cache miss answers ok false with no read, and
+// once the cache knows the holder it answers as ForwardTarget does.
+func TestForwardTargetFromMemoryNeverReadsTheLock(t *testing.T) {
+	s := haHeldByB(t)
+	if d, ok := s.a.ForwardTargetFromMemory(s.rt, nil); ok {
+		t.Fatalf("ForwardTargetFromMemory on a miss = %+v, ok; want not ok", d)
+	}
+	if n := lockGets(s.b, s.rt); n != 0 {
+		t.Fatalf("%d lock reads on a memory-only miss, want 0", n)
+	}
+	if got := s.a.ForwardTarget(context.Background(), s.rt, nil).Ref; got != "b" {
+		t.Fatalf("ForwardTarget = %q, want b", got)
+	}
+	d, ok := s.a.ForwardTargetFromMemory(s.rt, nil)
+	if !ok || d.Ref != "b" {
+		t.Fatalf("ForwardTargetFromMemory on a hit = %+v, %v; want b", d, ok)
+	}
+	if n := lockGets(s.b, s.rt); n != 1 {
+		t.Fatalf("%d lock reads, want only ForwardTarget's 1", n)
+	}
+}

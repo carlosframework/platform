@@ -263,6 +263,11 @@ func (f *fakeActivator) ServeHTTP(w http.ResponseWriter, r *http.Request, rt reg
 func (f *fakeActivator) RetireExcept(keep map[string]bool) {
 	f.retired = append(f.retired, keep)
 }
+func (f *fakeActivator) AdmitHeldLeg(context.Context, registry.Route) (HeldLeg, error) {
+	return nil, errors.New("asleep")
+}
+func (f *fakeActivator) HeldAdmissible(string) bool   { return false }
+func (f *fakeActivator) SetHeldWakeHook(func(string)) {}
 
 // testEdgeWithStore builds an Edge with one route already loaded and static
 // serving (the plumbing kind=status shares — see EnableStatic's doc comment)
@@ -490,6 +495,11 @@ func (r refusingActivator) ServeHTTP(w http.ResponseWriter, req *http.Request, r
 }
 
 func (r refusingActivator) RetireExcept(keep map[string]bool) {}
+func (r refusingActivator) AdmitHeldLeg(context.Context, registry.Route) (HeldLeg, error) {
+	return nil, errors.New("asleep")
+}
+func (r refusingActivator) HeldAdmissible(string) bool   { return false }
+func (r refusingActivator) SetHeldWakeHook(func(string)) {}
 
 func TestServeHTTPCacheHitNeverInvokesActivator(t *testing.T) {
 	reg := openReg(t)
@@ -1291,6 +1301,11 @@ func (h hijackCheckingActivator) ServeHTTP(w http.ResponseWriter, r *http.Reques
 }
 
 func (h hijackCheckingActivator) RetireExcept(keep map[string]bool) {}
+func (h hijackCheckingActivator) AdmitHeldLeg(context.Context, registry.Route) (HeldLeg, error) {
+	return nil, errors.New("asleep")
+}
+func (h hijackCheckingActivator) HeldAdmissible(string) bool   { return false }
+func (h hijackCheckingActivator) SetHeldWakeHook(func(string)) {}
 
 // TestServeHTTPUpgradeRequestBypassesRecording proves a Connection: Upgrade
 // request (a WebSocket handshake) to a hibernating route reaches the
@@ -1350,6 +1365,11 @@ func (f activatorFunc) ServeHTTP(w http.ResponseWriter, r *http.Request, rt regi
 func (f activatorFunc) RetireExcept(keep map[string]bool) {
 	// No-op for tests that don't need retirement tracking.
 }
+func (f activatorFunc) AdmitHeldLeg(context.Context, registry.Route) (HeldLeg, error) {
+	return nil, errors.New("asleep")
+}
+func (f activatorFunc) HeldAdmissible(string) bool   { return false }
+func (f activatorFunc) SetHeldWakeHook(func(string)) {}
 
 // TestCacheBeforeWakeFullCycleOverPurgeSocket is the full cycle with the REAL
 // purge channel in it: the same cold-miss → cached-repeat → purge → fresh

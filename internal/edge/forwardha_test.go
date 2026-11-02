@@ -94,6 +94,11 @@ func (a *fwAct) ServeHTTP(w http.ResponseWriter, r *http.Request, _ registry.Rou
 	return false
 }
 func (a *fwAct) RetireExcept(map[string]bool) {}
+func (a *fwAct) AdmitHeldLeg(context.Context, registry.Route) (HeldLeg, error) {
+	return nil, errors.New("asleep")
+}
+func (a *fwAct) HeldAdmissible(string) bool   { return false }
+func (a *fwAct) SetHeldWakeHook(func(string)) {}
 func (a *fwAct) ForwardTarget(_ context.Context, _ registry.Route, _ func() boxchoice.WakeSnapshot) ForwardDecision {
 	a.asked.Add(1)
 	return ForwardDecision{Ref: a.target, Refuse: a.refuse, Gen: a.gen, Kind: a.kind, Unavailable: a.unavailable}
@@ -118,6 +123,11 @@ func (fwPlainAct) ServeHTTP(http.ResponseWriter, *http.Request, registry.Route, 
 	return false
 }
 func (fwPlainAct) RetireExcept(map[string]bool) {}
+func (fwPlainAct) AdmitHeldLeg(context.Context, registry.Route) (HeldLeg, error) {
+	return nil, errors.New("asleep")
+}
+func (fwPlainAct) HeldAdmissible(string) bool   { return false }
+func (fwPlainAct) SetHeldWakeHook(func(string)) {}
 
 // fwApp is one box's app behind every forward host. Its ordinary body names
 // the box, the host and the path; /missing is a 404; /holder answers 503 with

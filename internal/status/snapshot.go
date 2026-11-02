@@ -125,6 +125,9 @@ type Probes struct {
 	// GeoIP is the edge's GeoIP mirror state (geoip spec §5.5); nil when
 	// the edge has not published one (no edge yet, or an older binary).
 	GeoIP *GeoIPState
+	// HeldStreams is the edge's held-stream counters (edge-held streams
+	// spec §3.9); nil until the edge has held a stream.
+	HeldStreams *HeldStreams
 	// Platform is runtime.GOOS-runtime.GOARCH, so the console knows which
 	// artifacts a platform promote must mirror. SystemChannel is the box's
 	// CARLOS_SYSTEM_CHANNEL, so the console knows which boxes a promote
@@ -585,6 +588,9 @@ type BoxMetrics struct {
 	// spec §5.5); its absence is how the rollout verdict tells an older
 	// binary, which does not strip forged geo headers.
 	GeoIP *GeoIPState `json:"geoip,omitempty"`
+	// HeldStreams is present once the edge has held a stream (edge-held
+	// streams spec §3.9).
+	HeldStreams *HeldStreams `json:"held_streams,omitempty"`
 	// UpdateSettings is the instance-update-settings protocol this binary
 	// implements: it applies pin, manual and major, and its retention
 	// protects the builds they name (settings spec §4.4). Absent (0) is a
@@ -1157,7 +1163,7 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 		p.InstanceID != "" || p.Platform != "" || p.SystemChannel != "" || p.System != nil ||
 		len(routeVersions) > 0 || len(routeServing) > 0 || len(aliasReadings) > 0 || p.AliasesRead || len(p.Upstreams) > 0 ||
 		len(routeDBBytes) > 0 || p.Layout != nil || len(p.ConfigRefusals) > 0 || len(p.ReleaseRefusals) > 0 || len(p.ProofWaits) > 0 || p.Rollout != nil || p.ConfigGuard != "" ||
-		p.Alerts != nil || p.GeoIP != nil || len(p.BuildStates) > 0 || p.BuildStatesErr != "" ||
+		p.Alerts != nil || p.GeoIP != nil || p.HeldStreams != nil || len(p.BuildStates) > 0 || p.BuildStatesErr != "" ||
 		p.UpdateSettings != 0 || len(p.Updates) > 0 || len(p.Egress) > 0 || p.SizeCommittedMiB != nil {
 		box.Metrics = &BoxMetrics{
 			ConsoleProcesses: p.ConsoleProcesses,
@@ -1176,7 +1182,7 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 
 			MemTotalBytes: p.MemTotalBytes, MemAvailBytes: p.MemAvailBytes,
 			Load1: p.Load1, DiskFreeBytes: p.DiskFreeBytes, DiskFullETAHours: p.DiskFullETAHours,
-			Release: p.Release, Tunnel: p.Tunnel, GeoIP: p.GeoIP,
+			Release: p.Release, Tunnel: p.Tunnel, GeoIP: p.GeoIP, HeldStreams: p.HeldStreams,
 			Platform: p.Platform, SystemChannel: p.SystemChannel, System: p.System,
 			InstanceID:    p.InstanceID,
 			Alerts:        p.Alerts,
@@ -1273,4 +1279,16 @@ type GeoIPState struct {
 	SHA256 string `json:"sha256,omitempty"`
 	Type   string `json:"type,omitempty"`
 	Error  string `json:"error,omitempty"`
+}
+
+// HeldStreams is the edge's held-stream counters (edge-held streams spec
+// §3.9). Hosts counts streams held now, per host; a host with none is absent.
+// Closes is by reason: refused, redirect, max_hold, short_legs, unmanaged,
+// write_deadline.
+type HeldStreams struct {
+	Held    int              `json:"held"`
+	Hosts   map[string]int   `json:"hosts,omitempty"`
+	Resumes int64            `json:"resumes"`
+	OverCap int64            `json:"over_cap"`
+	Closes  map[string]int64 `json:"closes,omitempty"`
 }

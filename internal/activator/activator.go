@@ -533,6 +533,11 @@ type actEntry struct {
 	probeReviewing bool
 	probeObsolete  bool
 	probeFence     uint64
+	// heldLegs are the edge-held stream legs admitted on this entry
+	// (heldlegs.go), by leg id. A stop, a generation switch and the
+	// entry's removal cancel them (cancelHeldLegsLocked); a leg leaves at
+	// its Done. Under a.mu.
+	heldLegs map[uint64]*heldLeg
 	// bounceAfterWake is a Bounce that arrived while this INSTANCE was still
 	// waking. The wake had already read its config and execed its build, so
 	// the bounce's reason has not reached the child; wake() spends it the
@@ -1274,6 +1279,11 @@ type Service struct {
 	// a lapse turned off, which is never woken and does not stay running.
 	// A move's probe wake is never asked.
 	disabledFor atomic.Pointer[func(registry.Route) bool]
+	// heldWakeHook is SetHeldWakeHook's function, called outside a.mu when
+	// a host may have become admissible for held legs; heldLegSeq numbers
+	// the legs (heldlegs.go).
+	heldWakeHook atomic.Pointer[func(string)]
+	heldLegSeq   atomic.Uint64
 
 	cfg     Config
 	backend Backend
@@ -1895,75 +1905,9 @@ var errSidecarAsleep = errors.New("instance asleep; sidecar requests do not wake
 // sleep) — and refuse, rather than wake, when the instance is asleep or
 // stopping.
 func (a *Service) BeginSidecarRequest(ctx context.Context, rt registry.Route) error {
-	deadline := time.NewTimer(wakeWaitBound)
-	defer deadline.Stop()
-	if err := a.awaitStartup(ctx, deadline.C); err != nil {
-		return err
-	}
-	for {
-		a.mu.Lock()
-		if a.fences[rt.Host] != 0 {
-			a.mu.Unlock()
-			return ErrFenced
-		}
-		e := a.entries[rt.Host]
-		if e == nil || a.shuttingDown {
-			// Shutting down: the stop is Shutdown's, and an exited child is
-			// not recycled here (#292).
-			a.mu.Unlock()
-			return errSidecarAsleep
-		}
-		if e.probeHeld {
-			a.mu.Unlock()
-			return ErrFenced
-		}
-		switch e.state {
-		case actAwake:
-			// Same dead-child / lost-lease detection as a member request, but
-			// the recovery stops at the stop: the loop then finds a stopping
-			// (or absent) entry and turns this request away instead of
-			// chaining into a re-wake.
-			if repErr := servingError(e); repErr != nil || e.proc.Exited() {
-				why := StopExited
-				if repErr != nil {
-					log.Printf("activator: LEASE LOST for %s (%v) — standing down", e.host, repErr)
-					why = StopLeaseLost
-				} else {
-					log.Printf("activator: instance %s exited unexpectedly — recycling", e.host)
-					e.unexpectedExit = true // the build's failure inside a first wake's observation (spec §6.4)
-				}
-				a.beginStopLocked(e, why)
-				a.mu.Unlock()
-				continue
-			}
-			a.mu.Unlock()
-			return nil
-
-		case actWaking:
-			// Joining a wake someone else started is fine — the co-spawned
-			// sidecar boots moments before its entry flips awake, so its first
-			// dial can land in that sliver; joining can't initiate anything.
-			// A failed wake just reads as asleep (the member path already
-			// logged it).
-			ready := e.ready
-			a.mu.Unlock()
-			select {
-			case <-ready:
-				if e.err != nil {
-					return errSidecarAsleep
-				}
-				continue
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-deadline.C:
-				return errWakeTimeout
-			}
-
-		default: // actStopping — the stop exists to shed exactly this connection
-			a.mu.Unlock()
-			return errSidecarAsleep
-		}
-	}
+	// The loop is shared with AdmitHeldLeg (heldlegs.go), whose admission
+	// is this one plus a registered leg.
+	return a.admitPassThrough(ctx, rt, nil)
 }
 
 // mesh seam: Eleven exposed hasLiveEntry(host) here — the mesh's "already
@@ -2120,6 +2064,7 @@ func (a *Service) wake(e *actEntry) {
 			outcome = w.stopOutcome
 		}
 		a.rememberStopLocked(e.host, outcome)
+		a.cancelHeldLegsLocked(e, 0)
 		delete(a.entries, e.host) // next request retries from scratch
 	} else {
 		e.state = actAwake
@@ -2253,6 +2198,10 @@ func (a *Service) wake(e *actEntry) {
 		}
 	}
 	close(e.ready)
+	if err == nil {
+		// Held streams waiting on this host may open their legs now.
+		a.noteHeldAdmissible(e.host)
+	}
 	// A planned wake's outcome, for the scheduler: off a.mu, since OnGen
 	// reaches its goodMu, which calls back into Current.
 	a.afterWake(e, w, err)
@@ -3288,6 +3237,10 @@ const actStopTimeout = 20 * time.Second
 // why (the Stop* reasons in cmd.go): a run the stop interrupts tells the
 // member (run spec §5.3).
 func (a *Service) beginStopLocked(e *actEntry, why string) {
+	// Held legs end with the stop, in this critical section, before the
+	// stop goroutine starts (edge-held streams spec §3.2): a leg is either
+	// registered now and cancelled here, or admitted later and refused.
+	a.cancelHeldLegsLocked(e, 0)
 	// A hold canary's settle ends with an intentional stop, before anything
 	// is stopped (zero-downtime spec §6.4). A process that already exited
 	// died of its build, and its stop must not hide that.
@@ -3337,6 +3290,13 @@ func (a *Service) beginStopLocked(e *actEntry, why string) {
 func (a *Service) installProcLocked(e *actEntry, rep Rep, proc Proc, g Gen) {
 	if rep != nil {
 		e.rep = rep
+	}
+	if e.gen.N != g.N {
+		// The generation that stops being current takes its held legs with
+		// it, before the switch returns: a swap's successor installs here,
+		// ahead of genRetired and the retiring generation's drain
+		// (edge-held streams spec §3.2).
+		a.cancelHeldLegsLocked(e, e.gen.N)
 	}
 	e.proc = proc
 	e.gen = g
@@ -5137,6 +5097,7 @@ func (a *Service) finishStop(e *actEntry, outcome *stopObservation) {
 	e.stopOutcome = outcome
 	a.rememberStopLocked(e.host, outcome)
 	republish := e.worker || a.publishesLocked(e)
+	a.cancelHeldLegsLocked(e, 0)
 	delete(a.entries, e.host)
 	// A resident's stop, as it is forgotten (Plan 3 Task 8): a crash or a
 	// lost lease backs off; any other stop is restarted on the next tick.

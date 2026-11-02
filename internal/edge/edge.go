@@ -93,6 +93,20 @@ const DefaultCacheMaxTTL = 5 * time.Minute
 type Activator interface {
 	ServeHTTP(w http.ResponseWriter, r *http.Request, rt registry.Route, proxy http.Handler) bool
 	RetireExcept(keep map[string]bool)
+	// AdmitHeldLeg admits one upstream leg of an edge-held event stream, or
+	// errors when the instance is not awake on a current generation. It
+	// never starts a wake and the leg is never activity.
+	AdmitHeldLeg(ctx context.Context, rt registry.Route) (HeldLeg, error)
+	// HeldAdmissible reports whether AdmitHeldLeg would admit a leg for host
+	// now, without waiting: the instance is awake and may take one. A held
+	// stream reopens its leg only then; it is not a test of whether the
+	// host is hibernate-managed.
+	HeldAdmissible(host string) bool
+	// SetHeldWakeHook installs the callback the activator calls when host
+	// may have become admissible: a wake that something else started has
+	// completed, a recovery hold released, a fence lifted. It only notifies
+	// the held streams (Edge.HeldWake); it never wakes the host.
+	SetHeldWakeHook(f func(host string))
 }
 
 // Edge terminates TLS (autocert) and reverse-proxies each configured host to
@@ -109,6 +123,10 @@ type Edge struct {
 	// processes woken per request. Nil keeps the proxy-only behavior; with it
 	// set, unflagged routes are still proxied straight (the flag is per host).
 	act Activator
+	// held is the edge-held event streams this edge holds (heldstream.go),
+	// built in New with DefaultHeldConfig; SetHeldConfig replaces it before
+	// serving.
+	held *heldSet
 	// gate is the password curtain (internal/gate) for routes whose row
 	// carries a gate hash. Always constructed: the check is one string
 	// compare on up.route.Gate for every ungated host, and the limiter it
@@ -540,7 +558,8 @@ func New(reg *registry.Registry, act Activator) (*Edge, error) {
 func newEdge(reg *registry.Registry, act Activator, hold localHold) (*Edge, error) {
 	e := &Edge{reg: reg, act: act, hold: hold, gate: gate.New(), probers: newProberSet(hold), gzipOn: gzipEnabled(), guard: guardModeFromEnv(os.Getenv), steeringHost: steeringProbeHostFromEnv(), appsDomain: appsDomainFromEnv(),
 		lbHealth: lbHealthFromEnv(os.Getenv, act), rateMode: rateModeFromEnv(), rateLimiter: ratelimit.NewLimiter(time.Now, 100_000),
-		planLimiter: ratelimit.NewLimiter(time.Now, 100_000), burst: newBurstLimiter(time.Now), notices: newBurstNotices()}
+		planLimiter: ratelimit.NewLimiter(time.Now, 100_000), burst: newBurstLimiter(time.Now), notices: newBurstNotices(),
+		held: newHeldSet(DefaultHeldConfig)}
 	e.geo = geo.NewSwappable()
 	e.geoLookup = e.geo.Lookup
 	e.guardMint = e.mintRef
@@ -1351,6 +1370,17 @@ func (e *Edge) Reload() error {
 	if e.act != nil {
 		e.act.RetireExcept(managed)
 	}
+	// Edge-held streams (spec 2026-10-28 §3.4): a host this edge no longer
+	// holds streams for (removed, moved, made always-on, repointed to a
+	// tunnel or fleet box) has its held streams closed, after the swap, so
+	// each browser reconnects and is routed by the new map.
+	if e.held != nil {
+		for _, h := range e.held.hosts() {
+			if u, ok := m[h]; !ok || !u.hibernating || !u.route.Hibernate {
+				e.held.closeHost(h)
+			}
+		}
+	}
 	e.runReloadHooks()
 	return nil
 }
@@ -1827,6 +1857,14 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
+	// Edge-held streams (spec 2026-10-28 §3.1, §3.8): whether the request as
+	// it arrived carried carlos_hold=1, recorded once, here, before any
+	// branch below can forward it or strip the marker. The shared cache and
+	// the asset catch read this mark (markedRequest), never the query. An
+	// unmarked request gets no context value.
+	if _, marked := stripHoldMarker(r.URL.RawQuery); marked {
+		r = r.WithContext(context.WithValue(r.Context(), heldMarkKey{}, true))
+	}
 	// GeoIP step 1 (geoip spec §8.1): capture and strip every geo header
 	// before ANY branch. Nothing trusts the captured values until step 3,
 	// after acceptHop and the tunnel mark have said whether the transport is
@@ -2017,6 +2055,28 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Edge-held streams: classification (spec 2026-10-28 §3.1, §3.8 step
+	// 2), on the upstream this box will serve, before the login POST
+	// handling, the gate or anything else can answer the request. After the
+	// HA forward above, which only proxies to the lease holder: that box
+	// classifies, as a tunnel's box does (frontForwardHA decides a marked
+	// request's forward from memory alone). See classifyHold.
+	//
+	// A login POST re-resolves its upstream by `next` below, so it is
+	// classified again once that settles (T6 review finding 1): a marked
+	// login POST whose `next` lands on a hibernating route is answered 400
+	// there rather than given the gate's redirect. Its marker is stripped
+	// only on that second pass, so a login passed down a tunnel keeps it.
+	//
+	// up.hibernating is false on every viaTunnel entry and whenever this
+	// edge has no activator (Reload), so the hold branch is unreachable on
+	// `carlos edge`.
+	isLogin := r.Method == http.MethodPost && r.URL.Path == gate.LoginPath
+	r, held, answered := classifyHold(w, r, up, !isLogin)
+	if answered {
+		return
+	}
+
 	// A login POST re-resolves its upstream by the path in `next`, not by
 	// its own (spec §4.2). On a hostname that routes by path prefix,
 	// lookupUpstreamPath keys on the first segment; "/.carlos/gate" has no
@@ -2135,7 +2195,21 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// prefix is refused before the gate judges its password, and before the
 	// meter, the gate, the cache and the dispatch below, which all use this
 	// same up.
+	// The second classification of a login POST, on the upstream its
+	// `next` settled on (see the first, above).
+	if isLogin {
+		if r, held, answered = classifyHold(w, r, up, true); answered {
+			return
+		}
+	}
 	if isDoor && !doorOwnsRoute(door, up.route) {
+		// A marked request gets the plain unknown-host 404, never the
+		// fallback redirect, which a client would follow unmarked (T6
+		// review finding 2).
+		if markedRequest(r) {
+			http.Error(w, "unknown host", http.StatusNotFound)
+			return
+		}
 		e.unknownHost(w, r)
 		return
 	}
@@ -2299,6 +2373,31 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The hold branch (spec 2026-10-28 §3.8 step 4): a flagged held-stream
+	// request goes no further than this. After the gate, so a stranger is
+	// held only on an ungated route; before the upgrade branch, the local
+	// asset catch, compression, the shared cache and the activator, none of
+	// which it may reach. It passes the plan throttle and the rate limit
+	// once each, as the ordinary path does; a refusal is answered as it is
+	// there, never proxied. The rate slot comes back when the held
+	// response's headers are written (slotWriter), not when the stream
+	// ends: an open held stream is not in-flight work for the instance.
+	if held {
+		if !e.planThrottleAdmit(w, r, up) {
+			return
+		}
+		release, ok := e.rateAdmit(w, r, up)
+		if !ok {
+			return
+		}
+		if release != nil {
+			defer release()
+			w = &slotWriter{ResponseWriter: w, release: release}
+		}
+		e.serveHeld(w, r, up.route, up.proxy)
+		return
+	}
+
 	// A Connection: Upgrade request (a WebSocket handshake, typically GET)
 	// must reach the activator/proxy with a hijackable ResponseWriter,
 	// completely untouched by caching: the stdlib reverse proxy's upgrade
@@ -2419,9 +2518,15 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// hub cannot see the fleet edge's gate, so a gated page stored here would
 	// be served without the cookie, and an app's Carlos-Purge stops at its
 	// own box.
+	//
+	// A request that arrived carrying carlos_hold=1 is never cached, looked
+	// up or stored, on any route and whatever happened to its query since
+	// (edge-held streams spec §3.8, r2 P2-7): a hub or hop that stored a
+	// finished stream would replay it instead of connecting the browser to
+	// the edge that holds it.
 	cacheable := e.cache != nil && (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
 		up.route.Kind != "status" && up.route.Kind != "static" && up.route.ImportGate == "" &&
-		!up.route.IsForward()
+		!up.route.IsForward() && !markedRequest(r)
 	var key CacheKey
 	if cacheable {
 		key = CacheKey{Host: host, Method: r.Method, Path: r.URL.Path, RawQuery: r.URL.RawQuery}
@@ -2493,6 +2598,126 @@ func isUpgradeRequest(r *http.Request) bool {
 		}
 	}
 	return false
+}
+
+// heldMarkKey is the request-context key ServeHTTP sets, once, on a request
+// that arrived carrying carlos_hold=1 (edge-held streams spec §3.1).
+type heldMarkKey struct{}
+
+// markedRequest reports whether r arrived carrying carlos_hold=1. It reads
+// the mark ServeHTTP recorded before anything could strip the marker, so it
+// stays true after the query has been cleaned.
+func markedRequest(r *http.Request) bool {
+	marked, _ := r.Context().Value(heldMarkKey{}).(bool)
+	return marked
+}
+
+// isHeldStreamRequest reports whether r is a held-stream request (spec
+// §3.1): a GET whose Accept names text/event-stream, which every
+// EventSource sends, and not an upgrade.
+func isHeldStreamRequest(r *http.Request) bool {
+	if r.Method != http.MethodGet || isUpgradeRequest(r) {
+		return false
+	}
+	for _, mt := range strings.Split(joinHeader(r.Header, "Accept"), ",") {
+		mt, _, _ = strings.Cut(mt, ";")
+		if strings.EqualFold(strings.TrimSpace(mt), "text/event-stream") {
+			return true
+		}
+	}
+	return false
+}
+
+// classifyHold is the edge-held streams classification (spec 2026-10-28
+// §3.1) of r against up, the upstream this box will serve it from. An
+// unmarked request passes unchanged. A marked request to a hibernating
+// route (up.hibernating && up.route.Hibernate) is either a held-stream
+// request (held true, query untouched: serveHeld strips it per leg) or
+// answered 400 here (answered true). To a route served over a tunnel or
+// fleet channel it passes untouched, for the receiving edge to classify. To
+// any other route its marker is stripped, when strip is set, and it is
+// served as an ordinary request. It reads the mark ServeHTTP recorded
+// (markedRequest), never the query, so it can run again after the query
+// has been cleaned.
+func classifyHold(w http.ResponseWriter, r *http.Request, up upstream, strip bool) (_ *http.Request, held, answered bool) {
+	if !markedRequest(r) {
+		return r, false, false
+	}
+	switch {
+	case up.hibernating && up.route.Hibernate:
+		if !isHeldStreamRequest(r) {
+			w.Header().Set("Cache-Control", "no-store")
+			http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
+			return r, false, true
+		}
+		return r, true, false
+	case up.viaTunnel:
+		return r, false, false
+	}
+	if strip {
+		r = withoutHoldMarker(r)
+	}
+	return r, false, false
+}
+
+// withoutHoldMarker returns a shallow copy of r whose query has every
+// carlos_hold=1 pair removed and the rest kept byte for byte. r and its URL
+// are left as they were.
+func withoutHoldMarker(r *http.Request) *http.Request {
+	q, marked := stripHoldMarker(r.URL.RawQuery)
+	if !marked {
+		return r
+	}
+	r2 := r.WithContext(r.Context())
+	u := *r.URL
+	u.RawQuery = q
+	r2.URL = &u
+	return r2
+}
+
+// answerHeldRetry writes the held-stream over-cap answer (one retry event,
+// spec §3.6) with this edge's write deadline.
+func (e *Edge) answerHeldRetry(w http.ResponseWriter) {
+	d := DefaultHeldConfig.WriteDeadline
+	if e.held != nil {
+		d = e.held.cfg.WriteDeadline
+	}
+	writeHeldRetry(w, d)
+}
+
+// writeHeldClosed answers a held-stream request this edge stopped holding
+// before its stream began: an empty event stream, which the browser's
+// EventSource reconnects from as it does from a held stream closed by a
+// reload (§3.4), and the new map routes the reconnect.
+func writeHeldClosed(w http.ResponseWriter, deadline time.Duration) {
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(deadline))
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_ = rc.Flush()
+	_ = rc.SetWriteDeadline(time.Time{})
+}
+
+// holdsHost reports whether the upstream map now published names host as a
+// hibernating route this edge holds streams for. An edge that has published
+// no map yet (a bare Edge in a unit test) does not judge: true.
+func (e *Edge) holdsHost(host string) bool {
+	m := e.upstreams.Load()
+	if m == nil {
+		return true
+	}
+	u, ok := (*m)[host]
+	return ok && u.hibernating && u.route.Hibernate
+}
+
+// HeldWake tells this edge's held streams for host that it may have become
+// admissible (the activator's held wake hook, SetHeldWakeHook). It never
+// blocks.
+func (e *Edge) HeldWake(host string) {
+	if e.held != nil {
+		e.held.wake(host)
+	}
 }
 
 // cacheMaxBody reports the body-size ceiling recordingResponseWriter should
@@ -4318,14 +4543,8 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	// mirror from, one synchronous refresh before anything listens so the
 	// first request does not meet an empty map, then the 30s loop. Stored
 	// before either listener binds, so ServeHTTP never sees a half-armed edge.
-	if hm := e.newHomeMap(); hm != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), homeMapBootTimeout)
-		if err := hm.Refresh(ctx); err != nil {
-			log.Printf("edge: first home map refresh failed: %v — hosts homed on another box are unreachable from here until a later poll lands", err)
-		}
-		cancel()
-		e.homes.Store(hm)
-		go hm.run(make(chan struct{})) // process-lifetime; never stopped, like the cert mirror's
+	if run := e.ArmHomeMap(); run != nil {
+		go run(make(chan struct{})) // process-lifetime; never stopped, like the cert mirror's
 	}
 
 	// The edge-local door (door.go, #175 P7), armed right after the home map

@@ -1,6 +1,8 @@
 package edge
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -116,6 +118,11 @@ func (wakingActivator) ServeHTTP(w http.ResponseWriter, r *http.Request, rt regi
 	return true
 }
 func (wakingActivator) RetireExcept(map[string]bool) {}
+func (wakingActivator) AdmitHeldLeg(context.Context, registry.Route) (HeldLeg, error) {
+	return nil, errors.New("asleep")
+}
+func (wakingActivator) HeldAdmissible(string) bool   { return false }
+func (wakingActivator) SetHeldWakeHook(func(string)) {}
 
 // What the activator marks on the request reaches that request's record.
 func TestRecordsCarryTheWake(t *testing.T) {

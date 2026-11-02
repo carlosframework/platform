@@ -107,20 +107,51 @@ var holderReadErrLogged atomic.Int64
 // together, and an unexpired HA lease of another box sets the entry,
 // anything else the negative one. A read that fails caches nothing.
 func (a *Service) ForwardTarget(ctx context.Context, rt registry.Route, snapshot func() boxchoice.WakeSnapshot) edge.ForwardDecision {
+	d, _ := a.forwardTarget(ctx, rt, snapshot, false)
+	return d
+}
+
+// ForwardTargetFromMemory is ForwardTarget without the lock read, for a
+// request on the edge-held streams path (spec 2026-10-28 §2, §4): ok is
+// false when the answer would need a read (no live holder-cache entry),
+// and nothing is read or waited on.
+func (a *Service) ForwardTargetFromMemory(rt registry.Route, snapshot func() boxchoice.WakeSnapshot) (edge.ForwardDecision, bool) {
+	return a.forwardTarget(context.Background(), rt, snapshot, true)
+}
+
+var _ edge.HAForwarderFromMemory = (*Service)(nil)
+
+// forwardTarget is ForwardTarget; with memoryOnly, a holder-cache miss
+// answers ok false instead of reading the lock.
+func (a *Service) forwardTarget(ctx context.Context, rt registry.Route, snapshot func() boxchoice.WakeSnapshot, memoryOnly bool) (edge.ForwardDecision, bool) {
 	if !rt.HA {
-		return edge.ForwardDecision{}
+		return edge.ForwardDecision{}, true
 	}
 	r := holderReaderFor(a.backend, rt)
 	if r == nil {
-		return edge.ForwardDecision{}
+		return edge.ForwardDecision{}, true
 	}
 	a.mu.Lock()
 	here := a.entries[rt.Host] != nil
 	a.mu.Unlock()
 	if here {
-		return edge.ForwardDecision{}
+		return edge.ForwardDecision{}, true
 	}
-	resolved := a.holders.resolve(ctx, rt.Host, func() holderRead {
+	var resolved holderResolution
+	if memoryOnly {
+		var hit bool
+		if resolved, hit = a.holders.peek(rt.Host); !hit {
+			return edge.ForwardDecision{}, false
+		}
+	} else {
+		resolved = a.holders.resolve(ctx, rt.Host, a.holderReadFor(ctx, rt, r))
+	}
+	return a.decideForward(rt, r, resolved, snapshot), true
+}
+
+// holderReadFor is resolve's read of rt's lock through r.
+func (a *Service) holderReadFor(ctx context.Context, rt registry.Route, r holderLockReader) func() holderRead {
+	return func() holderRead {
 		// The read is every queued caller's, not only this one's: detached
 		// from this request's cancellation, so one visitor hanging up does
 		// not fail the rest, and bounded on its own.
@@ -135,7 +166,11 @@ func (a *Service) ForwardTarget(ctx context.Context, rt registry.Route, snapshot
 			return holderRead{Err: err}
 		}
 		return holderRead{Ref: otherHolder(v, r.self(), a.holders.clock()), View: &v}
-	})
+	}
+}
+
+// decideForward turns a holder resolution into the edge's decision.
+func (a *Service) decideForward(rt registry.Route, r holderLockReader, resolved holderResolution, snapshot func() boxchoice.WakeSnapshot) edge.ForwardDecision {
 	if resolved.Refuse {
 		return edge.ForwardDecision{Refuse: true}
 	}

@@ -218,6 +218,7 @@ func (a *Service) finishRecoveryProbe(e *actEntry, fence uint64, w *wokenInstanc
 		}
 		a.rememberStopLocked(e.host, outcome)
 		if a.entries[e.host] == e {
+			a.cancelHeldLegsLocked(e, 0)
 			delete(a.entries, e.host)
 		}
 		a.mu.Unlock()
@@ -305,6 +306,15 @@ func (a *Service) reviewRecoveryHold(e *actEntry) {
 		fresh, err = r.Read(ctx, e.host)
 		cancel()
 	}
+	// The hold's release (and the recovery fence's lift with it) is told to
+	// held streams after a.mu is released: this defer runs after the
+	// unlock deferred below (edge-held streams spec §3.2).
+	released := false
+	defer func() {
+		if released {
+			a.noteHeldAdmissible(e.host)
+		}
+	}()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	e.probeReviewing = false
@@ -342,6 +352,7 @@ func (a *Service) reviewRecoveryHold(e *actEntry) {
 		}
 		e.probeHeld = false
 		e.lastActive = a.now()
+		released = true
 	}
 }
 
