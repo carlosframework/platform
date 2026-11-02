@@ -320,8 +320,10 @@ Related but separate: the same cross-tenant cookie question for
 The CLI is the Go module `github.com/carlosframework/platform`. If the
 public mirror's tags are fetchable through `proxy.golang.org` (usually
 allowlisted in cloud agents), `go install` may already have got the
-tester past wall 1. Worth a ten-minute test before planning. It doesn't
-change this design: anonymous users don't install anything.
+tester past wall 1. **Checked 2026-11-02: no.** The proxy can't read the
+repo (`github.com/carlosframework/platform` isn't public; only
+`carlosframework/releases` is), so `go install` isn't a shortcut. It
+doesn't change this design: anonymous users don't install anything.
 
 ## 5. Decisions
 
