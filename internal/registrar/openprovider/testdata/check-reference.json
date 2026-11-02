@@ -1,0 +1,32 @@
+{
+  "code": 0,
+  "data": {
+    "results": [
+      {
+        "claim_key": "",
+        "domain": "example.com",
+        "is_premium": false,
+        "premium": {
+          "currency": "USD",
+          "price": {
+            "create": 0
+          }
+        },
+        "price": {
+          "product": {
+            "currency": "USD",
+            "price": 8.06
+          },
+          "reseller": {
+            "currency": "USD",
+            "price": 8.06
+          }
+        },
+        "reason": "Domain exists",
+        "status": "active",
+        "whois": ""
+      }
+    ]
+  },
+  "desc": ""
+}

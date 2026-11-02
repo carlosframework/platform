@@ -157,10 +157,13 @@ import (
 	"github.com/carlosframework/platform/internal/perf"
 	"github.com/carlosframework/platform/internal/plans"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/registrar"
+	"github.com/carlosframework/platform/internal/registrar/openprovider"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/rootaws"
 	"github.com/carlosframework/platform/internal/status"
 	"github.com/carlosframework/platform/internal/steering"
+	"github.com/carlosframework/platform/internal/zonehost/route53zones"
 )
 
 func main() {
@@ -417,6 +420,12 @@ func serve() {
 		return mail.NewAWSProvisioner(ctx, region, mailBoundary)
 	}
 	mailProvisioner, dnsWriter := mailBackends(mailDep, newMailProvisioner, dnsrec.NewRoute53Writer)
+	domainRegistrar, domainZones, domainApex, domainCatalog, err := domainBackends(os.Getenv,
+		func(cfg openprovider.Config) (registrar.Registrar, error) { return openprovider.New(cfg) },
+		route53zones.New)
+	if err != nil {
+		log.Fatal(err)
+	}
 	// One release.Store, named, because the senders sweep below needs the
 	// same one the server got.
 	rel := openStore(rec)
@@ -524,6 +533,10 @@ func serve() {
 		TunnelHost:                tunnelHost(),
 		ReservePlatformDomains:    reservePlatformDomains(),
 		DomainProof:               domainProof(),
+		Registrar:                 domainRegistrar,
+		ZoneHost:                  domainZones,
+		DomainApex:                domainApex,
+		DomainCatalog:             domainCatalog,
 		StoreProvisioner:          storeProvisioner,
 		StoreScanner:              storeScanner,
 		ScanSeedFromDeprecatedEnv: seedAntivirus,
@@ -734,6 +747,7 @@ func serve() {
 	// The billing sync (internal/console/billingpass.go, plans 6a): returns
 	// at once with CARLOS_BILLING off.
 	go srv.RunClaimWorker(context.Background(), "StartBillingSyncPass")
+	go srv.RunClaimWorker(context.Background(), "StartDomainPurchasePass")
 	// The plans deployment marker (internal/console/plansmarker.go): once per
 	// start. Writes nothing on a deployment that never set a catalog.
 	go srv.RunClaimWorker(context.Background(), "PublishPlansMarker")

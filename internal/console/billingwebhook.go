@@ -58,6 +58,18 @@ func (s *Server) handleBillingWebhook(w http.ResponseWriter, r *http.Request) {
 	case billing.EventSubscription:
 		subscription = ev.Object
 	case billing.EventCheckout:
+		purchases, readErr := s.store.LiveDomainPurchases()
+		if readErr != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		for _, p := range purchases {
+			if p.CheckoutSession == ev.Object {
+				s.nudgePurchase(p.ID)
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+		}
 		// A session an intent records: observe the intent (plans 6b), which
 		// syncs a completed session's subscription.
 		observed, err := s.observeCheckoutEvent(s.billingClock(r.Context()), ev.Object, now)

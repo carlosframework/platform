@@ -248,6 +248,15 @@ var claimReadProbes = map[string]claimProbe{
 	"route GET /upgrade": {setup: claimBillingWorld, do: claimPageReply("/upgrade?plan=personal"), status: http.StatusSeeOther,
 		loc: "/a/bab/billing?plan=personal"},
 
+	"route POST /api/cli/accounts/{account}/domains/check": {setup: setupClaimBuyDoors,
+		do: claimAPIReply(http.MethodPost, "/api/cli/accounts/bab/domains/check", `{"name":"shop.com"}`), body: []string{`"domain":"shop.com"`, `"price":1500`}},
+	"route GET /api/cli/accounts/{account}/domains/purchases/{id}": claimAPIRead(setupClaimPurchase, "/api/cli/accounts/bab/domains/purchases/dp_claim_purchase", `"id":"dp_claim_purchase"`),
+	"route GET /a/{sqid}/apps/{app}/domains/buy":                   claimPageRead(setupClaimBuyDoors, "/a/bab/apps/kass/domains/buy", "Check availability"),
+	"route POST /a/{sqid}/apps/{app}/domains/check": {setup: setupClaimBuyDoors,
+		do: claimFormReply("/a/bab/apps/kass/domains/check", "name", "shop.com"), body: []string{"shop.com", "PhoneCountryCode"}},
+	"route GET /a/{sqid}/apps/{app}/domains/purchases/{id}":        claimPageRead(setupClaimPurchase, "/a/bab/apps/kass/domains/purchases/dp_claim_purchase", "shop.com"),
+	"route GET /a/{sqid}/apps/{app}/domains/purchases/{id}/status": claimPageRead(setupClaimPurchase, "/a/bab/apps/kass/domains/purchases/dp_claim_purchase/status", `"id":"dp_claim_purchase"`),
+
 	// ---- the CLI's reads ----
 	"route GET /api/cli/apps":                              claimAPIRead(nil, "/api/cli/apps", `"sqid":"bab"`, `"kass"`),
 	"route GET /api/cli/apps/{account}/list":               claimAPIRead(nil, "/api/cli/apps/bab/list", `"kass"`),

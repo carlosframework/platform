@@ -19,9 +19,9 @@ import (
 	"time"
 )
 
-const domainsUsage = `usage: carlos domains <attach|verify|detach|list|paths|placements> [flags]
+const domainsUsage = `usage: carlos domains <check|buy|attach|verify|detach|list|paths|placements> [flags]
 
-  attach --app <a> [--route <r>] [--wildcard] [--catchall] [--platform] [flags] <hostname>
+` + domainsBuyHelp + `  attach --app <a> [--route <r>] [--wildcard] [--catchall] [--platform] [flags] <hostname>
                   claim a customer's hostname for the app, pointed at
                   --route (default: the app's single instance record, if it
                   has exactly one — otherwise --route is required).
@@ -95,6 +95,12 @@ const domainsPlacementsUsage = `usage: carlos domains placements --app <a> [--se
 func runDomains(args []string) {
 	if len(args) > 0 {
 		switch args[0] {
+		case "check":
+			runDomainsCheck(args[1:])
+			return
+		case "buy":
+			runDomainsBuy(args[1:])
+			return
 		case "attach":
 			runDomainsAttach(args[1:])
 			return

@@ -679,7 +679,10 @@ func (s *Store) migrate() error {
 		return err
 	}
 	// The alert engine's tables (alertstore.go), for the same reason.
-	return s.migrateAlerts()
+	if err := s.migrateAlerts(); err != nil {
+		return err
+	}
+	return s.migrateDomains()
 }
 
 // migratePlanSeats adds account_plans.seats (plans 6b): the paid seat count

@@ -13,7 +13,11 @@ package provision
 func appListsWriteCensusInventory() []censusEntry {
 	entries := append([]censusEntry(nil), regionHAP2aTransfersWriteCensusInventory()...)
 	repins := []censusEntry{
-		{"internal/console/server.go", "NewServer", "key-site", "lit:instances", "4c82a24f2574a6c29de312add6cc8eaded45db5e15e88ea37677b76eb68d154e"},
+		// Domain-registration merge 3f58b539 self-review: retains star/extend,
+		// initializes purchaseWake and registers the five domain-purchase
+		// browser routes. These additions write no bucket record; the existing
+		// instances route literals still make this a key-site.
+		{"internal/console/server.go", "NewServer", "key-site", "lit:instances", "00fe99a68cd92adcd291049b9d2b47907ea257ed707a4d1e02ab703fd57aa204"},
 	}
 	for _, r := range repins {
 		found := false

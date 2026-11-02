@@ -912,6 +912,9 @@ func (s *Server) registerCLIRoutes() {
 	// a team credential (no team set here) cannot reach it either.
 	s.cliRoute("PUT /api/cli/apps/{account}/{app}/domains/{host}/placements", svcrole.Set{}, s.handleAPIDomainPlacementsPut)
 	s.cliScopedRoute("POST /api/cli/apps/{account}/{app}/domains", svcrole.Allow(svcrole.Publish, svcrole.Instance), scopeDomainBody, s.handleAPIDomainAttach)
+	s.cliRoute("POST /api/cli/accounts/{account}/domains/check", svcrole.Set{}, s.handleAPIDomainCheck)
+	s.cliRoute("POST /api/cli/accounts/{account}/domains/purchases", svcrole.Set{}, s.handleAPIDomainPurchase)
+	s.cliRoute("GET /api/cli/accounts/{account}/domains/purchases/{id}", svcrole.Set{}, s.handleAPIDomainPurchaseStatus)
 	s.cliScopedRoute("DELETE /api/cli/apps/{account}/{app}/domains/{host}", svcrole.Allow(svcrole.Publish, svcrole.Instance), scopeDomainHost, s.handleAPIDomainDetach)
 	// The prefix-map publish (path-based routing): replace the WHOLE map of
 	// leading path segments a claimed hostname splits its traffic by. The

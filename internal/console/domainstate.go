@@ -272,6 +272,7 @@ type deploymentCapability struct {
 	// implement DNS verification itself. This is what retires titogo's
 	// TITO_CUSTOM_DOMAINS switch.
 	ManagedDomains bool     `json:"managed_domains"`
+	Buy            bool     `json:"buy,omitempty"`
 	AppsDomain     string   `json:"apps_domain,omitempty"`
 	SteeringHost   string   `json:"steering_host,omitempty"`
 	EdgeIPs        []string `json:"edge_ips,omitempty"`
@@ -294,6 +295,7 @@ func (s *Server) domainCapability(ctx context.Context, acct, app string) deploym
 	t := s.dnsTargets(ctx)
 	features, setAt := s.appFeatures(ctx, acct, app)
 	return deploymentCapability{
+		Buy:            s.domainBuyReady(),
 		ManagedDomains: true,
 		AppsDomain:     strings.TrimSpace(s.cfg.AppsDomain),
 		SteeringHost:   t.SteeringHost,

@@ -171,7 +171,8 @@ var preparedPathRe = regexp.MustCompile(`^/v1(/[A-Za-z0-9_]+)+$`)
 // Idempotent-Replayed and Date headers whenever a response arrived.
 func (p *Provider) Send(ctx context.Context, prep billing.Prepared) (billing.Result, error) {
 	switch prep.Kind {
-	case billing.PreparedCustomer, billing.PreparedCheckout, billing.PreparedExpire, billing.PreparedChange, billing.PreparedRenewal:
+	case billing.PreparedCustomer, billing.PreparedCheckout, billing.PreparedExpire, billing.PreparedChange, billing.PreparedRenewal,
+		billing.PreparedPaymentCheckout, billing.PreparedCapture, billing.PreparedCancelPayment:
 	default:
 		return billing.Result{}, fmt.Errorf("%w: unknown prepared kind %q, not sent", billing.ErrRefused, prep.Kind)
 	}
@@ -196,6 +197,12 @@ func (p *Provider) Send(ctx context.Context, prep billing.Prepared) (billing.Res
 // decodeResult reads a 2xx answer to prep by its kind.
 func decodeResult(prep billing.Prepared, raw json.RawMessage, date time.Time, res *billing.Result) error {
 	switch prep.Kind {
+	case billing.PreparedPaymentCheckout, billing.PreparedCapture, billing.PreparedCancelPayment:
+		info, err := paymentResult(prep, raw)
+		if err != nil {
+			return err
+		}
+		res.Payment = &info
 	case billing.PreparedCustomer:
 		var cus Customer
 		if err := json.Unmarshal(raw, &cus); err != nil {
@@ -296,7 +303,7 @@ func classify(err error) error {
 // sessionInfo maps a Checkout Session onto the neutral read.
 func sessionInfo(s *Session) (billing.CheckoutInfo, error) {
 	info := billing.CheckoutInfo{
-		ID: s.ID, Subscription: s.SubscriptionID, Customer: s.CustomerID, IntentID: s.Metadata["checkout_intent"],
+		ID: s.ID, Subscription: s.SubscriptionID, Customer: s.CustomerID, IntentID: s.Metadata["checkout_intent"], Reference: s.Metadata["purchase"],
 	}
 	switch s.Status {
 	case "open":

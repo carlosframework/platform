@@ -1,0 +1,21 @@
+{
+  "version": "test-v1",
+  "daily_cap": 10,
+  "tlds": {
+    "com": {
+      "register": {"gbp": 1500, "eur": 1800},
+      "renew": {"gbp": 1600, "eur": 1900},
+      "max_cost": {"currency": "eur", "minor": 1200}
+    },
+    "example": {
+      "register": {"gbp": 1500},
+      "renew": {"gbp": 1600},
+      "max_cost": {"currency": "eur", "minor": 1200}
+    },
+    "co.uk": {
+      "register": {"gbp": 1000},
+      "renew": {"gbp": 1100},
+      "max_cost": {"currency": "eur", "minor": 1200}
+    }
+  }
+}

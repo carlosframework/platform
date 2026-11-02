@@ -202,6 +202,7 @@ var claimSQLTables = map[string]claimSQLTable{
 	"app_policy_revisions":  {Account: "account_id", App: "app"}, // apppolicy_store.go; the purge never writes it (revisions only rise)
 	"plan_lapse_items":      {Account: "account_id", App: "app"},
 	"pending_changes":       {Account: "account_id", App: "app"},
+	"domain_purchases":      {Account: "account_id", App: "app"},
 	"pending_confirms":      {Account: "account_id", App: "app", Via: &claimSQLVia{Parent: "pending_changes", ChildCol: "change_id", ParentCol: "id"}},
 	"mail_counts":           {Sqid: "account", App: "app"},
 	"mail_sender_counts":    {Sqid: "account", App: "app"},
@@ -241,6 +242,9 @@ var claimSQLTables = map[string]claimSQLTable{
 	"claim_sql_receipts":  {NonApp: "private SQL effect receipts and fences"},
 	"email_challenges":    {NonApp: "emailed sign-in and step-up links and codes in flight, keyed by id hash; carries no app column"},
 	"pending_actions":     {NonApp: "replay-by-token actions, keyed by token hash; carries no app column and re-enters the ordinary handlers"},
+
+	"domain_contacts":      {NonApp: "registrant contact details and handle, keyed by account; names no app"},
+	"domain_registrations": {NonApp: "domain ownership and renewal records, keyed by domain and account; names no app"},
 
 	// Plans 6b's billing tables.
 	"billing_checkout_intents": {NonApp: "an account's Checkout intent and its prepared provider requests, keyed by account; names no app"},

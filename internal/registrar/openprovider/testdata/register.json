@@ -1,0 +1,62 @@
+{
+  "code": 0,
+  "data": {
+    "activation_date": "2019-04-29 17:15:19",
+    "additional_data": {
+      "abogado_acceptance": "",
+      "admin_sing_pass_id": "",
+      "ae_acceptance": "1",
+      "allocation_token": "",
+      "auth_code": "",
+      "bank_acceptance": "",
+      "company_registration_number": "XX123456789X01",
+      "consent_for_publishing": "",
+      "coop_acceptance": "1",
+      "customer_uin": "374892173498127349",
+      "customer_uin_doc_type": {
+        "description": "Singapore Personal Access ID",
+        "doc_type": "singpass"
+      },
+      "dk_acceptance": "",
+      "domain_name_variants": [
+        "xn--\u0434\u043e\u043c\u0435\u043d.cat"
+      ],
+      "eligibility_type": "",
+      "eligibility_type_relationship": "",
+      "es_annex_acceptance": "1",
+      "ftld_token": "",
+      "gay_donation_acceptance": "1",
+      "gay_rights_protection_acceptance": "1",
+      "id_number": "123456789X",
+      "id_type": "",
+      "idn_script": "SPA",
+      "iisse_acceptance": "",
+      "insurance_acceptance": "",
+      "intended_use": "generic",
+      "law_acceptance": "",
+      "legal_type": "Individual",
+      "maintainer": "",
+      "membership_id": "A",
+      "mobile_phone_number_verification": "",
+      "ngo_ong_eligibility_acceptance": "",
+      "ngo_ong_policy_acceptance": "",
+      "passport_number": "X123456",
+      "rurf_blocked_domains": "",
+      "self_service": "1",
+      "trade_auth_key": "",
+      "trademark": "1",
+      "trademark_id": "",
+      "travel_acceptance": "1",
+      "vat": "11843009X",
+      "verification_code": "",
+      "vote_acceptance": "",
+      "voto_acceptance": ""
+    },
+    "auth_code": "12345678",
+    "expiration_date": "2020-04-29 17:15:19",
+    "id": 123456789,
+    "renewal_date": "2020-04-29 17:15:19",
+    "status": "ACT"
+  },
+  "desc": ""
+}

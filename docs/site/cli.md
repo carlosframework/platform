@@ -1349,6 +1349,11 @@ The REGION column names where each route or box runs, such as London (UK).
 
 ### carlos domains
 
+```sh
+carlos domains check shop.example
+carlos domains buy shop.example --app shop
+```
+
 Attaches a customer's own hostname to one of the app's routes, detaches it,
 or lists what is claimed.
 

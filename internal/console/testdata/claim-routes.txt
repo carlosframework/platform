@@ -26,6 +26,9 @@ route GET /a/{sqid}/apps/{app}/analytics
 route GET /a/{sqid}/apps/{app}/analytics/live
 route GET /a/{sqid}/apps/{app}/availability
 route GET /a/{sqid}/apps/{app}/deployments
+route GET /a/{sqid}/apps/{app}/domains/buy
+route GET /a/{sqid}/apps/{app}/domains/purchases/{id}
+route GET /a/{sqid}/apps/{app}/domains/purchases/{id}/status
 route GET /a/{sqid}/apps/{app}/errors
 route GET /a/{sqid}/apps/{app}/index
 route GET /a/{sqid}/apps/{app}/instances
@@ -59,6 +62,7 @@ route GET /alerts/snooze/{token}
 route GET /alerts/unsubscribe/{token}
 route GET /api/box/interactive/{id}
 route GET /api/box/runs/{id}
+route GET /api/cli/accounts/{account}/domains/purchases/{id}
 route GET /api/cli/accounts/{account}/plan
 route GET /api/cli/apps
 route GET /api/cli/apps/{account}/list
@@ -166,6 +170,8 @@ route POST /a/{sqid}/apps/{app}/control-plane/clear
 route POST /a/{sqid}/apps/{app}/control-plane/set
 route POST /a/{sqid}/apps/{app}/delete
 route POST /a/{sqid}/apps/{app}/domains/attach
+route POST /a/{sqid}/apps/{app}/domains/buy
+route POST /a/{sqid}/apps/{app}/domains/check
 route POST /a/{sqid}/apps/{app}/domains/detach
 route POST /a/{sqid}/apps/{app}/errors/level
 route POST /a/{sqid}/apps/{app}/extend
@@ -219,6 +225,8 @@ route POST /accounts/new
 route POST /alerts/confirm/{token}
 route POST /alerts/snooze/{token}
 route POST /alerts/unsubscribe/{token}
+route POST /api/cli/accounts/{account}/domains/check
+route POST /api/cli/accounts/{account}/domains/purchases
 route POST /api/cli/accounts/{account}/plan
 route POST /api/cli/accounts/{account}/store/apply
 route POST /api/cli/accounts/{account}/store/approve
@@ -370,6 +378,7 @@ worker ReportApexSquats
 worker StartAlertEngine
 worker StartBillingSyncPass
 worker StartClaimRecoveryPass
+worker StartDomainPurchasePass
 worker StartDoorKeyResign
 worker StartEconomicsPass
 worker StartEgressReport

@@ -989,3 +989,44 @@ func TestFakeCheckHonoursHeaderlessTimeout(t *testing.T) {
 		t.Fatalf("Check after: %v", err)
 	}
 }
+
+func TestCustomerCheckoutsIncludesPaymentReferences(t *testing.T) {
+	ctx := context.Background()
+	f := newFake(t)
+	f.PageSize = 1
+	f.AddSession(&Session{CheckoutInfo: billing.CheckoutInfo{ID: "cs_sub", Customer: "cus_1", IntentID: "ci_subscription", State: billing.CheckoutOpen}, Created: t0})
+	prepared, err := f.PreparePaymentCheckout(billing.PaymentCheckoutRequest{
+		AccountSqid: "bab", Customer: "cus_1", Currency: "usd", Amount: 1500, Description: "shop.com", Reference: "dp_purchase", Key: "dp_purchase", ExpiresAt: t0.Add(time.Hour),
+		SuccessURL: "https://example.test/ok", CancelURL: "https://example.test/back",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := f.Send(ctx, prepared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.CompletePaymentCheckout(result.Payment.SessionID); err != nil {
+		t.Fatal(err)
+	}
+	listed, err := f.CustomerCheckouts(ctx, "cus_1", t0)
+	if err != nil || len(listed) != 2 || f.CallsBy["CustomerCheckouts"] != 2 {
+		t.Fatalf("list=%+v err=%v pages=%d", listed, err, f.CallsBy["CustomerCheckouts"])
+	}
+	payment := listed[0]
+	if payment.ID != result.Payment.SessionID || payment.Reference != "dp_purchase" || payment.IntentID != "" || payment.State != billing.CheckoutComplete || !payment.ExpiresAt.Equal(t0.Add(time.Hour)) {
+		t.Fatalf("payment=%+v", payment)
+	}
+	if listed[1].IntentID != "ci_subscription" || listed[1].Reference != "" {
+		t.Fatalf("subscription=%+v", listed[1])
+	}
+	for _, query := range []struct {
+		customer string
+		after    time.Time
+	}{{"cus_other", t0}, {"cus_1", t0.Add(time.Second)}} {
+		listed, err := f.CustomerCheckouts(ctx, query.customer, query.after)
+		if err != nil || len(listed) != 0 {
+			t.Fatalf("filtered list=%+v err=%v", listed, err)
+		}
+	}
+}

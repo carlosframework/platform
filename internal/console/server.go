@@ -41,6 +41,7 @@ import (
 	"github.com/carlosframework/platform/internal/boxid"
 	"github.com/carlosframework/platform/internal/dbreads"
 	"github.com/carlosframework/platform/internal/dnsrec"
+	"github.com/carlosframework/platform/internal/domainreg"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/economics"
 	"github.com/carlosframework/platform/internal/edgesfile"
@@ -59,6 +60,7 @@ import (
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/publicrelease"
 	"github.com/carlosframework/platform/internal/regionlabel"
+	"github.com/carlosframework/platform/internal/registrar"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
@@ -66,6 +68,7 @@ import (
 	"github.com/carlosframework/platform/internal/telemetry"
 	"github.com/carlosframework/platform/internal/usage"
 	"github.com/carlosframework/platform/internal/version"
+	"github.com/carlosframework/platform/internal/zonehost"
 )
 
 //go:embed templates/*.html
@@ -524,6 +527,11 @@ const (
 
 // Config is everything the server reads its world through.
 type Config struct {
+	Registrar     registrar.Registrar
+	ZoneHost      zonehost.Host
+	DomainApex    zonehost.ApexSource
+	DomainCatalog *domainreg.Catalog
+
 	HostClaimOps      *hostops.Controller
 	HostClaimRecovery *hostops.Recovery
 	ClaimMoveRecovery func(context.Context, *hostops.MoveRecoveryGrant) error
@@ -972,6 +980,8 @@ type Config struct {
 
 // Server is the console's http.Handler.
 type Server struct {
+	purchaseWake chan struct{}
+
 	// manifestSeen is the sqids whose accounts/<sqid>/account.json this
 	// process has seen exist (read, or written by the backfill), so an app
 	// tab stops asking the bucket for it on every view. Keyed by sqid, value
@@ -1104,6 +1114,9 @@ type Server struct {
 	instances *instanceFetcher
 	secure    bool       // Secure cookies iff the origin is https
 	cli       *cliLimits // rate limits on the CLI-identity endpoints (authcli.go)
+
+	domainChecks   domainCheckLimiter
+	purchaseAlerts purchaseAlertLimiter
 	// boxCerts are AWS's instance-identity signing certificates by AWS
 	// region (boxid.EmbeddedCerts), loaded once at construction. The Phase
 	// 1 move door verifies each box's identity record with them; nil (a
@@ -1737,6 +1750,8 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	}
 	km.SetSigningKey(key)
 	s := &Server{
+		purchaseWake: make(chan struct{}, 1),
+
 		jobs:      newJobRegistry(time.Now),
 		alertsNow: newAlertNow(),
 		cfg:       cfg,
@@ -2021,6 +2036,12 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// (controlplane.go).
 	s.registerRoute("POST /a/{sqid}/apps/{app}/control-plane/clear", s.handleAppControlPlaneClear)
 	s.registerRoute("POST /a/{sqid}/apps/{app}/control-plane/set", s.handleAppControlPlaneSet)
+	// Domain purchases: owner sessions, with CSRF on both form posts.
+	s.registerRoute("GET /a/{sqid}/apps/{app}/domains/buy", s.handleAppDomainBuyForm)
+	s.registerRoute("POST /a/{sqid}/apps/{app}/domains/check", s.handleAppDomainBuyCheck)
+	s.registerRoute("POST /a/{sqid}/apps/{app}/domains/buy", s.handleAppDomainBuy)
+	s.registerRoute("GET /a/{sqid}/apps/{app}/domains/purchases/{id}", s.handleAppDomainPurchase)
+	s.registerRoute("GET /a/{sqid}/apps/{app}/domains/purchases/{id}/status", s.handleAppDomainPurchaseStatus)
 	// Custom domain attach/detach (appdomains.go, #82): owner-only, no
 	// passkey step-up (spec §6) — detach's guard is the typed-host confirm.
 	s.registerRoute("POST /a/{sqid}/apps/{app}/domains/attach", s.handleAppDomainAttach)
@@ -2730,7 +2751,9 @@ type page struct {
 	Confirm *ConfirmView
 
 	// App Settings (appsettings.go): what the tab knows beyond the AppView.
-	Settings *SettingsView
+	Settings      *SettingsView
+	DomainBuy     *domainBuyView
+	DomainBuyCopy map[string]string
 
 	// /a/{sqid}/fleets/{fleet} (Task 9): the owner's own remote boxes,
 	// joined to their heartbeats, and the account's apps placed on this
@@ -2837,6 +2860,7 @@ type appRow struct {
 }
 
 func (s *Server) render(w http.ResponseWriter, status int, name string, p page) {
+	p.DomainBuyCopy = domainBuyCopy
 	p.StatusCopy = approvedStatusCopy
 	p.BrowserRestartCopy = approvedBrowserRestartCopy
 	p.MismatchCopy = approvedMismatchCopy

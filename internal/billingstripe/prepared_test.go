@@ -817,7 +817,7 @@ func TestCustomerCheckoutsPages(t *testing.T) {
 		ls.objects = append(ls.objects, fmt.Sprintf(`{"id":%q,"livemode":false,"status":"expired","customer":"cus_1","expires_at":1793000000,"metadata":{"checkout_intent":"ci_%d"}}`, id, i))
 	}
 	ls.ids = append(ls.ids, "cs_9999")
-	ls.objects = append(ls.objects, `{"id":"cs_9999","livemode":false,"status":"open","url":"https://checkout.stripe.com/c/pay/cs_9999","customer":"cus_1","subscription":null,"expires_at":1793000000,"metadata":{"checkout_intent":"ci_new"}}`)
+	ls.objects = append(ls.objects, `{"id":"cs_9999","livemode":false,"status":"open","url":"https://checkout.stripe.com/c/pay/cs_9999","customer":"cus_1","subscription":null,"expires_at":1793000000,"metadata":{"checkout_intent":"ci_new","purchase":"dp_purchase"}}`)
 	srv := httptest.NewServer(ls)
 	defer srv.Close()
 	after := providerDate.Add(1500 * time.Millisecond)
@@ -826,7 +826,7 @@ func TestCustomerCheckoutsPages(t *testing.T) {
 		t.Fatalf("%d sessions, %v, after %d requests", len(got), err, ls.requests())
 	}
 	last := got[150]
-	want := billing.CheckoutInfo{ID: "cs_9999", URL: "https://checkout.stripe.com/c/pay/cs_9999", Customer: "cus_1", IntentID: "ci_new",
+	want := billing.CheckoutInfo{ID: "cs_9999", URL: "https://checkout.stripe.com/c/pay/cs_9999", Customer: "cus_1", IntentID: "ci_new", Reference: "dp_purchase",
 		State: billing.CheckoutOpen, ExpiresAt: time.Unix(1793000000, 0).UTC()}
 	if last != want {
 		t.Errorf("last = %+v\nwant %+v", last, want)

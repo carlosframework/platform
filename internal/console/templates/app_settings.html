@@ -108,6 +108,7 @@ bucket keys and stays.</p>
 </div>
 {{else}}<p class="small">No domains yet — the first shipped route brings one.</p>{{end}}
 {{if .IsOwner}}
+{{if .Settings.BuyReady}}<p><a href="{{.Base}}/apps/{{.Detail.App}}/domains/buy">{{.DomainBuyCopy.title}}</a></p>{{end}}
 <h3>Attach a custom domain</h3>
 {{if .Settings.OnlyPlatformDomain}}<p class="small">This app already answers
 at its platform domain; attaching adds addresses, it never removes one.</p>{{end}}

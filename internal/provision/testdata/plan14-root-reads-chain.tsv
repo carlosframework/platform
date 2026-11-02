@@ -58,3 +58,4 @@ plan14-root-reads-rootfs-default-home.tsv	7a0a3da3d6fe7e3c77abb22676db000af2a276
 plan14-root-reads-probe-burst-limit.tsv	5f805400717bad7726bd9d62744b8103a40eb5f5823b0ab7c960a5c0965cb3bc
 plan14-root-reads-region-ha-p1b3a.tsv	5d20b3777026e43906bfba301186bce0ae58daa9d8ad5019879b7833f14dc6ff
 plan14-root-reads-stateless-replicas-1.tsv	df8bf8056d80b9d78edc957fe7f2adbc75885e15f581e58167768346c4e05771
+plan14-root-reads-domain-registration-1.tsv	8e7126042fef8cc99899a29e9e06c22763a24b6677110144035ec57fcc2de23e

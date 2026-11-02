@@ -1,0 +1,7 @@
+# Census overlay domain-registration-1, written by census-propose (#369). census-ruling-domain-registration-1, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-domain-registration-1.md.
+# 0 body, 0 sites, 2 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+# 1 new dispositions: 0 reads re-frozen at their disposition with the claim, 1 new units frozen accepted-legacy, 0 quiet units retired while they read nothing, 0 other.
+@legacy	a51caac38662528ff3bc62ecf83e4a81013fb0c636d13e28a664ac04285d4bdb	domains_buy_cli.go	readDomainContact	legacy	accepted-legacy	accepted-legacy;rev3=census-ruling-domain-registration-1;basis=new: reads the --contact-file the person running carlos names, as that person; no root, no tenant or app input	file:Open@77,file:ReadAll@203	a3b2a9c922e08d9749701fa4ad56f910ae4ce16fea02cf9a56d1524aba2feed9
+domains_buy_cli.go	readDomainContact	legacy	accepted-legacy	accepted-legacy;rev3=census-ruling-domain-registration-1;basis=new: reads the --contact-file the person running carlos names, as that person; no root, no tenant or app input	file:Open@77,file:ReadAll@203	a3b2a9c922e08d9749701fa4ad56f910ae4ce16fea02cf9a56d1524aba2feed9
+@coverage	.	fb7248ab8e74d2b8baca37e0796e032d4e3691db64c5255bc50abe361573525c
+@coverage	internal/registrar	72e4c38f5c4cc6cb852cb73f3d6c98a4b801378843fd7ec6817d8c4e0f0c9beb

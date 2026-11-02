@@ -318,6 +318,7 @@ var jobLabels = map[string]string{
 	"ReportApexSquats":              "Apex names",
 	"LogPlacementDiscrepancies":     "Placement",
 	"StartBillingSyncPass":          "Billing sync",
+	"StartDomainPurchasePass":       "Domain purchases",
 	"StartLifetimesCutoverWatch":    "Lifetime switch check",
 	"StartLifetimeRecoveryPass":     "Lifetime recovery",
 	"StartIncarnationMigrationPass": "Incarnation migration",

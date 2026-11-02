@@ -153,7 +153,8 @@ type SettingsView struct {
 	// written back onto AppView.Domains itself — that slice stays
 	// index-parallel with AppView.Routes for assembleOverview's account
 	// filter (view.go), and a claim-only row has no route to pair with.
-	Domains []DomainView
+	Domains  []DomainView
+	BuyReady bool
 	// OnlyPlatformDomain is true when Domains holds rows but none of them
 	// is a custom one — the state the attach form's empty-state line
 	// ("this app already answers at its platform domain…") is written for.
@@ -333,7 +334,7 @@ type MailStandaloneView struct {
 // The control-plane flag, the route-based channel question and the account
 // mismatch are local and always filled.
 func (s *Server) assembleSettings(ctx context.Context, p *page, acct *Account, reads settingsSectionReads) *SettingsView {
-	sv := &SettingsView{}
+	sv := &SettingsView{BuyReady: s.domainBuyReady()}
 	// Domains, its derived OnlyPlatformDomain, and NeedsChannel are all
 	// read-only against the registry/claims and owe nothing to the
 	// deployment-bucket check below — they must be set even on a console

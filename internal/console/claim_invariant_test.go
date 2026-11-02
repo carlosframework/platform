@@ -190,6 +190,7 @@ var claimWriterReasons = map[string]string{
 		"the only code that puts versioned objects, and its own versioned callers are the db door's reads and the purge sweep's DeleteVersion",
 	"versioned/CopyVersion": "no console door calls it: only internal/park (archive copies) and internal/hostbox call CopyVersion, " +
 		"and the console imports neither",
+
 	"sql/owners": "legacy per-app grants, written only by cmd/console's operator grant and revoke verbs " +
 		"(Store.GrantAt and Revoke); enabled operator DBs are guarded too and refuse these unbound legacy grants; no route or worker writes them",
 	"sql/mail_counts": "retired by the senders migration: nothing writes it, the one-shot backfill only reads it, " +

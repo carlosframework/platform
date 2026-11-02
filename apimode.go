@@ -42,6 +42,7 @@ import (
 	"github.com/carlosframework/platform/internal/ledger"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/ratelimit"
+	"github.com/carlosframework/platform/internal/registrar"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/schedule"
 	"github.com/carlosframework/platform/internal/telemetry"
@@ -4644,6 +4645,93 @@ func (s *apiSession) postDomainAttachFull(ctx context.Context, a apiAcct, app st
 	}
 	return apiDomainAttachResult{Created: out.Created, Route: out.Route,
 		Verified: out.Verified == nil || *out.Verified, Verify: out.Verify}, nil
+}
+
+type domainQuoteResp struct {
+	Domain    string `json:"domain"`
+	Available bool   `json:"available"`
+	Price     int64  `json:"price"`
+	Currency  string `json:"currency"`
+}
+
+type domainPurchaseResp struct {
+	ID          string `json:"id"`
+	CheckoutURL string `json:"checkout_url"`
+	Domain      string `json:"domain"`
+	App         string `json:"app"`
+	State       string `json:"state"`
+	Reason      string `json:"reason"`
+	DomainState string `json:"domain_state"`
+}
+
+type domainContactError struct{ error }
+
+func (e *domainContactError) Unwrap() error { return e.error }
+
+func domainBuyAPIPath(acct apiAcct, tail string) string {
+	path := "/api/cli/accounts/" + url.PathEscape(acct.Seg) + "/domains" + tail
+	if acct.Exact {
+		path += "?exact=sqid"
+	}
+	return path
+}
+
+func (s *apiSession) postDomainCheck(ctx context.Context, acct apiAcct, name string) (domainQuoteResp, error) {
+	var out domainQuoteResp
+	status, body, err := s.postJSON(ctx, domainBuyAPIPath(acct, "/check"), struct {
+		Name string `json:"name"`
+	}{name})
+	if err != nil {
+		return out, err
+	}
+	if status != http.StatusOK {
+		return out, apiErrorFromBody(status, body)
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return out, fmt.Errorf(domainsBuyCopy["unreadableCheck"], err)
+	}
+	return out, nil
+}
+
+func (s *apiSession) postDomainPurchase(ctx context.Context, acct apiAcct, name, app string, contact *registrar.Contact) (domainPurchaseResp, error) {
+	var out domainPurchaseResp
+	status, body, err := s.postJSON(ctx, domainBuyAPIPath(acct, "/purchases"), struct {
+		Name    string             `json:"name"`
+		App     string             `json:"app"`
+		Contact *registrar.Contact `json:"contact,omitempty"`
+	}{name, app, contact})
+	if err != nil {
+		return out, err
+	}
+	if status != http.StatusOK {
+		err := apiErrorFromBody(status, body)
+		var refusal struct {
+			Code string `json:"code"`
+		}
+		if status == http.StatusUnprocessableEntity && json.Unmarshal(body, &refusal) == nil && refusal.Code == "contact" {
+			return out, &domainContactError{err}
+		}
+		return out, err
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return out, fmt.Errorf(domainsBuyCopy["unreadablePurchase"], err)
+	}
+	return out, nil
+}
+
+func (s *apiSession) getDomainPurchase(ctx context.Context, acct apiAcct, id string) (domainPurchaseResp, error) {
+	var out domainPurchaseResp
+	status, body, err := s.getJSON(ctx, domainBuyAPIPath(acct, "/purchases/"+url.PathEscape(id)))
+	if err != nil {
+		return out, err
+	}
+	if status != http.StatusOK {
+		return out, apiErrorFromBody(status, body)
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return out, fmt.Errorf(domainsBuyCopy["unreadablePurchase"], err)
+	}
+	return out, nil
 }
 
 // domainDetach releases a hostname claim. Always 200 on a live console

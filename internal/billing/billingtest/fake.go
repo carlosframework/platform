@@ -133,9 +133,10 @@ type Fake struct {
 
 	// Customers, Sessions and Invoices are the rest of the provider's
 	// state. AddSession and AddInvoice seed them with ids.
-	Customers map[string]*Customer
-	Sessions  map[string]*Session
-	Invoices  map[string]*Invoice
+	Customers       map[string]*Customer
+	Sessions        map[string]*Session
+	Invoices        map[string]*Invoice
+	paymentSessions map[string]*paymentSession
 
 	// CallsBy counts requests by method name: "Subscription",
 	// "CheckoutSubscription", "Check", "Send", "Checkout", "PortalURL",
@@ -268,6 +269,9 @@ func (f *Fake) init() {
 	}
 	if f.Sessions == nil {
 		f.Sessions = map[string]*Session{}
+	}
+	if f.paymentSessions == nil {
+		f.paymentSessions = map[string]*paymentSession{}
 	}
 	if f.Invoices == nil {
 		f.Invoices = map[string]*Invoice{}
@@ -407,6 +411,11 @@ func (f *Fake) nextID(prefix string) string {
 // open sessions expire. It also gives seeded items their ids.
 func (f *Fake) settle() {
 	now := f.ProviderClock
+	for _, s := range f.paymentSessions {
+		if s.Status == "open" && !now.Before(s.Request.ExpiresAt) {
+			s.Status = "expired"
+		}
+	}
 	for id, s := range f.Subs {
 		for i := range s.Items {
 			if s.Items[i].ItemID == "" {
@@ -436,6 +445,10 @@ func snapshot(s *billing.Subscription) *billing.Subscription {
 }
 
 func cloneResult(r billing.Result) billing.Result {
+	if r.Payment != nil {
+		c := *r.Payment
+		r.Payment = &c
+	}
 	if r.Subscription != nil {
 		r.Subscription = snapshot(r.Subscription)
 	}
@@ -636,10 +649,17 @@ func (f *Fake) CustomerCheckouts(ctx context.Context, customer string, createdAf
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	ids := sortedKeys(f.Sessions, func(s *Session) bool { return s.Customer == customer && !s.Created.Before(createdAfter) })
+	ids = append(ids, sortedKeys(f.paymentSessions, func(s *paymentSession) bool {
+		return s.Request.Customer == customer && !s.Created.Before(createdAfter)
+	})...)
+	slices.Sort(ids)
 	out := []billing.CheckoutInfo{}
 	err := f.list(ctx, "CustomerCheckouts", ids, func(id string) {
 		if s := f.Sessions[id]; s != nil {
 			out = append(out, s.CheckoutInfo)
+		} else if s := f.paymentSessions[id]; s != nil {
+			out = append(out, billing.CheckoutInfo{ID: s.SessionID, URL: s.URL, Customer: s.Request.Customer,
+				Reference: s.Request.Reference, State: billing.CheckoutState(s.Status), ExpiresAt: s.Request.ExpiresAt})
 		}
 	})
 	if err != nil {
@@ -812,6 +832,14 @@ func fromUnix(s int64) time.Time {
 
 func pathFor(kind string, body any) string {
 	switch b := body.(type) {
+	case *paymentCheckoutBody:
+		return "/v1/checkout/sessions"
+	case *paymentActionBody:
+		action := "capture"
+		if b.Cancel {
+			action = "cancel"
+		}
+		return "/v1/payment_intents/" + b.Intent + "/" + action
 	case *customerBody:
 		return "/v1/customers"
 	case *checkoutBody:
@@ -892,6 +920,10 @@ func (f *Fake) PrepareRenewal(subscription string, renew bool, key string) (bill
 func decode(p billing.Prepared) (any, error) {
 	var body any
 	switch p.Kind {
+	case billing.PreparedPaymentCheckout:
+		body = &paymentCheckoutBody{}
+	case billing.PreparedCapture, billing.PreparedCancelPayment:
+		body = &paymentActionBody{}
 	case billing.PreparedCustomer:
 		body = &customerBody{}
 	case billing.PreparedCheckout:
@@ -920,6 +952,11 @@ func decode(p billing.Prepared) (any, error) {
 // validate is the provider's parameter validation, before execution: a
 // refusal here is not stored under the key (fact 2).
 func (f *Fake) validate(body any) error {
+	if b, ok := body.(*paymentCheckoutBody); ok {
+		if b.Request.ExpiresAt.Before(f.ProviderClock.Add(30*time.Minute)) || b.Request.ExpiresAt.After(f.ProviderClock.Add(24*time.Hour)) {
+			return billing.ErrRefused
+		}
+	}
 	if b, ok := body.(*checkoutBody); ok {
 		exp := fromUnix(b.ExpiresAt)
 		now := f.ProviderClock
@@ -986,7 +1023,7 @@ func (f *Fake) send(ctx context.Context, p billing.Prepared) (billing.Result, er
 		case !e.same(p):
 			return billing.Result{ProviderTime: d}, fmt.Errorf("%w: %w", billing.ErrIdempotencyMismatch, ErrKeyReused)
 		case e.executing:
-			return billing.Result{ProviderTime: d}, fmt.Errorf("%w: 409 on key %s", billing.ErrInFlight, p.Key)
+			return billing.Result{ProviderTime: d}, fmt.Errorf("%w: 409", billing.ErrInFlight)
 		}
 		r := cloneResult(e.result)
 		r.Replayed, r.ProviderTime = true, d
@@ -1060,6 +1097,30 @@ func (f *Fake) land(l *lateSend) {
 // execute applies a parsed request to the provider's state.
 func (f *Fake) execute(body any) (billing.Result, error) {
 	switch b := body.(type) {
+	case *paymentCheckoutBody:
+		id := f.nextID("cs")
+		s := &paymentSession{PaymentInfo: billing.PaymentInfo{SessionID: id, URL: "https://checkout.example.test/c/" + id,
+			Status: "open", Amount: b.Request.Amount, AmountTotal: b.Request.Amount, Currency: b.Request.Currency}, Request: b.Request, Created: f.ProviderClock}
+		f.paymentSessions[id] = s
+		info := s.PaymentInfo
+		return billing.Result{Payment: &info}, nil
+	case *paymentActionBody:
+		for _, s := range f.paymentSessions {
+			if s.PaymentIntent != b.Intent {
+				continue
+			}
+			if s.IntentStatus != "requires_capture" {
+				return billing.Result{}, billing.ErrRefused
+			}
+			s.IntentStatus = "succeeded"
+			if b.Cancel {
+				s.IntentStatus = "canceled"
+			}
+			s.Authorised = false
+			info := billing.PaymentInfo{PaymentIntent: s.PaymentIntent, IntentStatus: s.IntentStatus, AmountTotal: s.AmountTotal, Currency: s.Currency}
+			return billing.Result{Payment: &info}, nil
+		}
+		return billing.Result{}, billing.ErrRefused
 	case *customerBody:
 		id := f.nextID("cus")
 		f.Customers[id] = &Customer{ID: id, Account: b.Account}
@@ -1387,3 +1448,87 @@ func (f *Fake) AddInvoice(inv *Invoice) string {
 }
 
 var _ billing.Provider = (*Fake)(nil)
+
+type paymentSession struct {
+	billing.PaymentInfo
+	Created time.Time
+	Request billing.PaymentCheckoutRequest
+}
+
+type paymentCheckoutBody struct {
+	Request billing.PaymentCheckoutRequest
+}
+type paymentActionBody struct {
+	Intent string
+	Cancel bool
+}
+
+// PreparePaymentCheckout encodes a one-off payment for later capture using
+// req.Key. It makes no provider call; the fake adds no tax.
+func (f *Fake) PreparePaymentCheckout(req billing.PaymentCheckoutRequest) (billing.Prepared, error) {
+	if req.AccountSqid == "" || req.Customer == "" || req.Currency == "" || req.Amount <= 0 || req.Description == "" || req.Reference == "" || req.SuccessURL == "" || req.CancelURL == "" || req.ExpiresAt.IsZero() {
+		return billing.Prepared{}, billing.ErrRefused
+	}
+	key := req.Key
+	req.Key = ""
+	return prepare(billing.PreparedPaymentCheckout, key, &paymentCheckoutBody{Request: req})
+}
+
+// PrepareCapture encodes capture of an authorised PaymentIntent under key.
+// It makes no provider call.
+func (f *Fake) PrepareCapture(paymentIntent, key string) (billing.Prepared, error) {
+	if paymentIntent == "" {
+		return billing.Prepared{}, billing.ErrRefused
+	}
+	return prepare(billing.PreparedCapture, key, &paymentActionBody{Intent: paymentIntent})
+}
+
+// PrepareCancelPayment encodes release of a PaymentIntent's authorisation
+// under key. It makes no provider call.
+func (f *Fake) PrepareCancelPayment(paymentIntent, key string) (billing.Prepared, error) {
+	if paymentIntent == "" {
+		return billing.Prepared{}, billing.ErrRefused
+	}
+	return prepare(billing.PreparedCancelPayment, key, &paymentActionBody{Intent: paymentIntent, Cancel: true})
+}
+
+// PaymentCheckout reads the session and PaymentIntent status. ErrNotFound if
+// absent. Amount and AmountTotal both equal the requested pre-tax amount.
+func (f *Fake) PaymentCheckout(ctx context.Context, sessionID string) (billing.PaymentInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.begin("PaymentCheckout")
+	defer f.end()
+	if f.Err != nil {
+		return billing.PaymentInfo{}, f.Err
+	}
+	if f.timedOut() {
+		return billing.PaymentInfo{}, billing.ErrNoResponse
+	}
+	f.respond(ctx)
+	s, ok := f.paymentSessions[sessionID]
+	if !ok {
+		return billing.PaymentInfo{}, billing.ErrNotFound
+	}
+	return s.PaymentInfo, nil
+}
+
+// CompletePaymentCheckout simulates a buyer completing an open session and
+// authorising its payment. It returns the new PaymentIntent ID, sets Status
+// to complete and IntentStatus to requires_capture, and leaves capture to Send.
+// Missing or expired sessions, and sessions already complete, return ErrRefused.
+func (f *Fake) CompletePaymentCheckout(sessionID string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.init()
+	f.settle()
+	s, ok := f.paymentSessions[sessionID]
+	if !ok || s.Status != "open" {
+		return "", billing.ErrRefused
+	}
+	s.Status = "complete"
+	s.PaymentIntent = f.nextID("pi")
+	s.IntentStatus = "requires_capture"
+	s.Authorised = true
+	return s.PaymentIntent, nil
+}

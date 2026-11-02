@@ -143,6 +143,40 @@ type CheckoutRequest struct {
 	IdempotencyKey                                  string
 }
 
+// PaymentCheckoutRequest creates a one-off Checkout payment for later capture.
+type PaymentCheckoutRequest struct {
+	AccountSqid, Customer, Currency string
+	Amount                          int64  // Positive minor units, before tax.
+	Description                     string // Line item name, for example the domain.
+	Reference                       string // Our purchase ID, stored in metadata.
+	SuccessURL, CancelURL           string
+	ExpiresAt                       time.Time
+	Key                             string // Idempotency key for the create request.
+}
+
+// String redacts the payment request, including its idempotency key.
+func (PaymentCheckoutRequest) String() string { return "billing.PaymentCheckoutRequest{redacted}" }
+
+// GoString redacts the payment request in Go-syntax formatting.
+func (r PaymentCheckoutRequest) GoString() string { return r.String() }
+
+// PaymentInfo describes a one-off Checkout session or a capture/cancel result.
+// Capture/cancel results contain only PaymentIntent, IntentStatus, AmountTotal
+// and Currency; session fields and Amount are zero because the response has no
+// Checkout session or pre-tax subtotal. A failed read returns a zero PaymentInfo.
+type PaymentInfo struct {
+	SessionID, URL, PaymentIntent string
+	Status                        string // Checkout session status; empty on capture/cancel results.
+	IntentStatus                  string // PaymentIntent status; empty when no expanded intent is available.
+	Authorised                    bool   // Session is complete and IntentStatus is requires_capture.
+	Amount                        int64  // Pre-tax minor units; zero on capture/cancel results.
+	// AmountTotal is minor units including tax, positive on successful reads and
+	// writes, including cancellation. It is not the amount captured; zero only
+	// in a zero PaymentInfo.
+	AmountTotal int64
+	Currency    string
+}
+
 // CheckoutState is a Checkout session's state.
 type CheckoutState string
 
@@ -155,17 +189,21 @@ const (
 // CheckoutInfo is a read of one Checkout session.
 type CheckoutInfo struct {
 	ID, URL, Subscription, Customer, IntentID string
+	Reference                                 string
 	State                                     CheckoutState
 	ExpiresAt                                 time.Time
 }
 
 // The kinds of Prepared.
 const (
-	PreparedCustomer = "customer"
-	PreparedCheckout = "checkout"
-	PreparedExpire   = "expire"
-	PreparedChange   = "change"
-	PreparedRenewal  = "renewal"
+	PreparedCustomer        = "customer"
+	PreparedCheckout        = "checkout"
+	PreparedExpire          = "expire"
+	PreparedChange          = "change"
+	PreparedRenewal         = "renewal"
+	PreparedPaymentCheckout = "payment_checkout"
+	PreparedCapture         = "capture"
+	PreparedCancelPayment   = "cancel_payment"
 )
 
 // Prepared is a write exactly as the adapter will send it: opaque to the
@@ -178,6 +216,9 @@ type Prepared struct {
 	Key          string
 }
 
+func (Prepared) String() string     { return "billing.Prepared{redacted}" }
+func (p Prepared) GoString() string { return p.String() }
+
 // Result is what a definite answer to a Send says. Which fields are set
 // depends on the Prepared's kind.
 type Result struct {
@@ -187,6 +228,7 @@ type Result struct {
 	// and a pending update.
 	Subscription *Subscription
 	Checkout     *CheckoutInfo // a Checkout create or expiry
+	Payment      *PaymentInfo  // a one-off Checkout create, capture or cancellation
 	Customer     string        // a customer create
 	Replayed     bool          // the provider replayed a stored answer (fact 7)
 	ProviderTime time.Time     // the response's Date header; zero when it had none
@@ -260,6 +302,14 @@ type Provider interface {
 	PrepareExpire(sessionID, key string) (Prepared, error)
 	PrepareChange(req ChangeRequest) (Prepared, error)
 	PrepareRenewal(subscription string, renew bool, key string) (Prepared, error)
+	// PreparePaymentCheckout encodes a one-off payment for later capture.
+	PreparePaymentCheckout(req PaymentCheckoutRequest) (Prepared, error)
+	// PaymentCheckout reads session and PaymentIntent status. ErrNotFound if absent.
+	PaymentCheckout(ctx context.Context, sessionID string) (PaymentInfo, error)
+	// PrepareCapture encodes capture of an authorised PaymentIntent under key.
+	PrepareCapture(paymentIntent, key string) (Prepared, error)
+	// PrepareCancelPayment encodes release of a PaymentIntent's authorisation under key.
+	PrepareCancelPayment(paymentIntent, key string) (Prepared, error)
 	// Send makes exactly one request: p's bytes under p's key. A nil error
 	// is definite success. Otherwise the error is one of the outcome
 	// classes (ErrPaymentFailed, ErrRefused, ErrNotExecuted, ErrInFlight,

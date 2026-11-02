@@ -67,7 +67,10 @@ func statelessReplicasWriteCensusInventory() []censusEntry {
 		{"internal/host/replicacoordinator.go", "replicaCoordinatorStore.releaseState", "record-writer", "key:SetRecordReplicaRelease", "2d0e6c66799f42a108537b4cf0927b225ef5f9479fa5d27ed17874627fa3db02"},
 		// Registration adds only the two fleet routes; the existing literal-only
 		// instances/sidecars classification and all existing route handlers stay fixed.
-		{"internal/console/authcli.go", "Server.registerCLIRoutes", "key-site", "lit:instances,lit:sidecars", "89c700b1b939a8c8bbd478a548efeabfa4fc888f1509b7e3c76ad91472219a29"},
+		// Domain-registration merge 3f58b539 self-review: also registers the
+		// check, purchase and purchase-status routes with empty service-role
+		// sets. Registration writes no record; writes remain in the handlers.
+		{"internal/console/authcli.go", "Server.registerCLIRoutes", "key-site", "lit:instances,lit:sidecars", "489e87ce3585313b6f6c2d841dec50781e0b8e8f594ccb3e6d2afa2f0e0f4e19"},
 		// Fix round 1 self-review: identical pending replays keep sequence and
 		// revision after lifetime/current-term checks. R11: a successor may retake or supersede
 		// pending; releasing remains unknown-only across terms. Same typed CAS.

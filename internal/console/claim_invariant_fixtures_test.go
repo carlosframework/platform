@@ -2318,6 +2318,39 @@ var claimFixtures = map[string]claimFixture{
 		},
 		do: claimWorker("StartDoorKeyResign"),
 	}},
+	"route POST /api/cli/accounts/{account}/domains/check":         claimRead("checks availability and price without reserving or buying"),
+	"route GET /api/cli/accounts/{account}/domains/purchases/{id}": claimRead("reads an owned purchase and wakes the worker without taking an app operation"),
+	"route GET /a/{sqid}/apps/{app}/domains/buy":                   claimRead("renders the owner's domain search form"),
+	"route POST /a/{sqid}/apps/{app}/domains/check":                claimRead("quotes a domain and reads the account's stored contact"),
+	"route GET /a/{sqid}/apps/{app}/domains/purchases/{id}":        claimRead("renders an owned purchase's progress page"),
+	"route GET /a/{sqid}/apps/{app}/domains/purchases/{id}/status": claimRead("reads purchase progress through the session gate"),
+	"route POST /api/cli/accounts/{account}/domains/purchases": {door: &claimDoor{
+		apps: claimRefs("bab/kass"), setup: setupClaimBuyDoors,
+		do: claimAPI(http.MethodPost, "/api/cli/accounts/bab/domains/purchases", buyBody()), check: claimBuyCheck,
+	}},
+	"route POST /a/{sqid}/apps/{app}/domains/buy": {door: &claimDoor{
+		apps: claimRefs("bab/kass"), setup: setupClaimBuyDoors, do: claimBuyForm, check: claimBuyCheck,
+	}},
+
+	"worker StartDomainPurchasePass": {door: &claimDoor{
+		apps:  claimRefs("bab/kass"),
+		setup: setupClaimPurchase,
+		do:    claimWorker("StartDomainPurchasePass"),
+		check: func(t *testing.T, cx *claimCase, open bool) string {
+			p, err := cx.st.DomainPurchase("dp_claim_purchase")
+			if err != nil || p == nil {
+				return fmt.Sprintf("purchase: %+v %v", p, err)
+			}
+			want := PurchaseAwaitingPayment
+			if open {
+				want = PurchaseExpired
+			}
+			if p.State != want {
+				return fmt.Sprintf("purchase state %s, want %s", p.State, want)
+			}
+			return ""
+		},
+	}},
 	"worker StartExpiryPass": {door: &claimDoor{
 		apps: claimRefs("bab/tmp-claim-expiry"),
 		setup: func(t *testing.T, cx *claimCase) {

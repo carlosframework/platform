@@ -1,0 +1,57 @@
+{{define "domain_buy"}}{{template "top" .}}
+<h1>{{.DomainBuyCopy.title}}</h1>
+{{with .DomainBuy}}
+{{if .Purchase}}
+<h2>{{$.DomainBuyCopy.progress}}: {{.Purchase.Domain}}</h2>
+<p>{{$.DomainBuyCopy.ownership}}</p>
+<p>{{$.DomainBuyCopy.timing}}</p>
+<p id="purchase-progress" role="status">{{index $.DomainBuyCopy (printf "%s" .Purchase.State)}}</p>
+{{if .CheckoutURL}}<p id="purchase-continue"><a href="{{.CheckoutURL}}">{{$.DomainBuyCopy.continuePayment}}</a></p>{{end}}
+<script>
+(function () {
+ const endpoint = {{.PollURL}}, copy = {{$.DomainBuyCopy}};
+ const progress = document.getElementById('purchase-progress');
+ const payment = document.getElementById('purchase-continue');
+ const started = Date.now();
+ async function poll() {
+  try {
+   const response = await fetch(endpoint, {credentials: 'same-origin', cache: 'no-store'});
+   if (!response.ok) throw new Error();
+   const purchase = await response.json();
+   if (payment && purchase.state !== 'awaiting_payment') payment.hidden = true;
+   progress.textContent = purchase.state === 'done' && purchase.domain_state === 'live' ? copy.live : (copy[purchase.state] || copy.pollError);
+   if (['failed', 'expired', 'unpaid'].includes(purchase.state) || (purchase.state === 'done' && purchase.domain_state === 'live')) return;
+  } catch (_) { progress.textContent = copy.pollError; }
+  if (Date.now() - started < 600000) setTimeout(poll, 3000);
+  else progress.textContent = copy.background;
+ }
+ poll();
+})();
+</script>
+{{else if .Quote}}
+<p>{{$.DomainBuyCopy.name}}: <strong>{{.Quote.Domain}}</strong></p>
+<p>{{$.DomainBuyCopy.quote}}: {{.Price}}</p>
+<p class="small">{{$.DomainBuyCopy.paymentDetails}}</p>
+<h2>{{$.DomainBuyCopy.contact}}</h2>
+<p>{{$.DomainBuyCopy.ownership}}</p>
+<p>{{$.DomainBuyCopy.timing}}</p>
+<form method="post" action="{{.Base}}/buy">
+ <input type="hidden" name="csrf" value="{{$.CSRF}}">
+ <input type="hidden" name="name" value="{{.Quote.Domain}}">
+ {{range .Fields}}
+ <p><label for="buy-{{.Name}}">{{.Label}}</label>
+ <input id="buy-{{.Name}}" name="{{.Name}}" value="{{.Value}}" {{if .Required}}required{{end}}></p>
+ {{end}}
+ <button type="submit">{{$.DomainBuyCopy.pay}}</button>
+</form>
+{{else}}
+<form method="post" action="{{.Base}}/check" class="settings-row">
+ <input type="hidden" name="csrf" value="{{$.CSRF}}">
+ <label for="buy-name">{{$.DomainBuyCopy.name}}</label>
+ <input id="buy-name" name="name" required>
+ <button type="submit">{{$.DomainBuyCopy.check}}</button>
+</form>
+{{end}}
+<p><a href="{{.Back}}">{{$.DomainBuyCopy.back}}</a></p>
+{{end}}
+{{template "bottom" .}}{{end}}

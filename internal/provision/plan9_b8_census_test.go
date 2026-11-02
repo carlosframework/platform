@@ -1081,6 +1081,15 @@ var plan9B8CensusInventory = []censusEntry{
 	{"internal/steering/route53.go", "recordKey", "key-site", "key:recordKey", "44de1074a7fdcd31ef0da6f187c4d0554949e774b315a7bfacc0b65b44b4226f"},
 	{"internal/steering/route53.go", "partitionManaged", "key-site", "key:recordKey", "f4d5ee2ee3afc988a7725a4f6ed6d9edfc01d08f5c44f57492d2f282fdee281a"},
 	{"internal/steering/route53.go", "recordChanges", "key-site", "key:recordKey", "d057e8edd577f1e8fd9b48936f96f108cbd543d9133b17073d8c29bb67500c82"},
+	// Domain-registration self-review: recordKey identifies a Route 53 DNS
+	// record set by name, type and set identifier, as in steering above.
+	// SetManaged uses these keys in a local wanted map and sends DNS changes
+	// through h.change/ChangeResourceRecordSets; it writes no bucket record.
+	{"internal/zonehost/route53zones/route53.go", "Host.SetManaged", "key-site", "key:recordKey", "15cbcb1f70eccc4ba36fcce9fd0696090e586141a255a8ecd2e8c8f4281afdc0"},
+	// Constructs the local DNS identity value only; no bucket key or write.
+	{"internal/zonehost/route53zones/route53.go", "identity", "key-site", "key:recordKey", "15bd5d3e0a13461acd6a145185d62c7b74af3c6af278933f1987e89f516d370c"},
+	// Declares that local DNS identity type; the name matches the census.
+	{"internal/zonehost/route53zones/route53.go", "type recordKey", "key-site", "key:recordKey", "975b882bc7a785aeafcc0ad7d0569fd3abc82f0cca205cfcd474a92d4da51d48"},
 	{"internal/telemetry/telemetry.go", "Update", "nonrecord", "sel:Put", "7b0af146e7cd4904f2e5294de91eb287154f146e1c3d6b7a26e1a4e58a71a975"},
 	{"internal/usage/edge.go", "UpsertEdgeDay", "nonrecord", "sel:Put", "ddd80746e03de810dbc2147195ef6a319292da124c02358e06eb17f10194946b"},
 	{"internal/usage/statement.go", "UpsertStatement", "nonrecord", "sel:Put", "d4e69ee3b62fb292111680f1119fab74749ae4aa6d9ab09c75a839b47ee61fda"},
