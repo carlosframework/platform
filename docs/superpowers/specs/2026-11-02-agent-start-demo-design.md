@@ -1,6 +1,6 @@
 # Try it from any agent: `/start`, anonymous demo apps, claim by email
 
-Status: draft for Paul's read, 2026-11-02; builder-check questions answered. Brainstormed with Paul in
+Status: **approved by Paul, 2026-11-02** ("Starting on demo fleet sounds great. Let's go!"). Brainstormed with Paul in
 chat the same day, prompted by a tester's failed first run and Chris's
 suggestions. Branch: `design-agent-start-demo`.
 
