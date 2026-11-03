@@ -68,3 +68,4 @@ plan14-root-reads-devbox-identity.tsv	66a5df05f18f70c3162ad05aa316c1e69c0f053d54
 plan14-root-reads-region-ha-home-placement.tsv	b0304f75d2c5f1b9818d0f282b89c00c00b33e3f9bf974031687527c191fb161
 plan14-root-reads-storedoor-stream-get.tsv	7e30dee4fb52370555ad173512d7f03782f0fbed725a8a6bf4f7e31f52c23668
 plan14-root-reads-design-pdf-service.tsv	09ad1d7267b9598c64e89ec0faa7b18839c785c5c63905b398afe681cf9777c6
+plan14-root-reads-region-ha-placement-survivor.tsv	09ad1d7267b9598c64e89ec0faa7b18839c785c5c63905b398afe681cf9777c6

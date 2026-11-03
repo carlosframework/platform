@@ -2,11 +2,13 @@ package edge
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // The forward scene (forwardha_test.go) for forwardha_wiring_test.go, the
@@ -73,4 +75,31 @@ func (s *HAForwardScene) HolderDown(blackholed bool) {
 		v.(*http.Transport).CloseIdleConnections()
 		return true
 	})
+}
+
+func (s *HAForwardScene) EnablePlacement(t *testing.T) {
+	t.Helper()
+	s.x.a.homes.privateDial = true
+	for _, ref := range []string{"annie", "betty"} {
+		putJSON(t, s.x.seed, "control/edges/"+ref+".json", fmt.Sprintf(
+			`{"v":1,"box":%q,"eip":"127.0.0.1","region":"ie","generation":%q,"data_bucket":"bkt","secrets_key_fp":"fp","capabilities":["region-ha-1"],"hibernation_configured":true,"headroom":{"mem_free_mib":50,"mem_total_mib":100,"disk_free_mib":50,"disk_total_mib":100},"hosts":{%q:{"role":"home","account":"abc","app":"shop"}}}`,
+			ref, time.Now().UTC().Format(time.RFC3339Nano), fwHost))
+	}
+	s.x.converge(t)
+}
+
+func (s *HAForwardScene) PausePeer(t *testing.T) {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	old := forwardDial
+	forwardDial = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		s.dials.Add(1)
+		var d net.Dialer
+		return d.DialContext(ctx, network, l.Addr().String())
+	}
+	t.Cleanup(func() { forwardDial = old })
 }
