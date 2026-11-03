@@ -216,9 +216,14 @@ func TestDemoRetirementAuditAndWaiting(t *testing.T) {
 	if counts["demo-retire"] != 1 || counts["demo-purge"] != 1 {
 		t.Fatalf("audit=%+v", counts)
 	}
-	for _, key := range []string{"DEMO-EXPIRED-CLEANUP", "DEMO-EXPIRED-WAITING", "DEMO-EXPIRED-PURGED"} {
-		if demoCopy[key] == "" || strings.Contains(demoCopy[key], "—") {
-			t.Fatalf("missing or invalid DRAFT copy %s", key)
+	for key, want := range map[string]string{
+		"DEMO-EXPIRED-CLEANUP": "cleanup failed. its place stays reserved until cleanup succeeds",
+		"DEMO-EXPIRED-WAITING": "cleanup is waiting for its box. if the box is offline, cleanup resumes when it reconnects. its place stays reserved",
+		"DEMO-EXPIRED-PURGED":  "The expired demo has been permanently removed.",
+		"DEMO-EXPIRED":         "This demo has expired and will be removed permanently.",
+	} {
+		if got := demoCopy[key]; got != want {
+			t.Errorf("approved copy %s = %q, want %q", key, got, want)
 		}
 	}
 }

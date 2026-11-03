@@ -80,7 +80,6 @@ func (s *Server) purgeDemoVersions(ctx context.Context, d demo.Descriptor) error
 			for _, e := range entries {
 				dst, err := filepath.EvalSymlinks(filepath.Join(s.OptDir, "live", e.Name()))
 				if errors.Is(err, os.ErrNotExist) {
-					// DRAFT: Task 8 expiry surface is pending copy review.
 					log.Printf("instance-control: demo purge: skipping dangling live link %s", e.Name())
 					continue
 				}

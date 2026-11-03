@@ -64,7 +64,6 @@ func (s *Server) expireDemos(ctx context.Context, now time.Time, evidence bool) 
 				return
 			}
 			if err := s.expireDemoLocked(ctx, d, now); err != nil {
-				// DRAFT: Task 8 expiry surface is pending copy review.
 				log.Printf("console: DEMO-EXPIRED: %s demo=%s host=%s box=%s: %v", demoCopy["DEMO-EXPIRED-CLEANUP"], d.ID, d.Host, d.AssignedBox, err)
 				jobFailed(ctx, err)
 			}
@@ -135,7 +134,6 @@ func (s *Server) expireDemoLocked(ctx context.Context, d DemoRow, now time.Time)
 		if err = tx.Commit(); err != nil {
 			return err
 		}
-		// DRAFT: Task 8 expiry surface is pending copy review.
 		s.audit(&Account{ID: d.AccountID, Sqid: d.AccountSqid}, d.App, expiryActor, "demo-retire", demoCopy["DEMO-EXPIRED"])
 		r.Acknowledged = d.AssignedBox == ""
 		r.InitializedClean = r.Acknowledged
@@ -206,7 +204,6 @@ func (s *Server) expireDemoLocked(ctx context.Context, d DemoRow, now time.Time)
 			if n, err := res.RowsAffected(); err != nil {
 				return err
 			} else if n > 0 {
-				// DRAFT: Task 8 expiry surface is pending copy review.
 				log.Printf("console: DEMO-EXPIRED: %s demo=%s host=%s box=%s", demoCopy["DEMO-EXPIRED-WAITING"], d.ID, d.Host, d.AssignedBox)
 			}
 		}
@@ -263,7 +260,6 @@ func (s *Server) finishDemoPurge(ctx context.Context, d DemoRow, now time.Time) 
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	// DRAFT: Task 8 expiry surface is pending copy review.
 	s.audit(&Account{ID: d.AccountID, Sqid: d.AccountSqid}, d.App, expiryActor, "demo-purge", demoCopy["DEMO-EXPIRED-PURGED"])
 	return nil
 }

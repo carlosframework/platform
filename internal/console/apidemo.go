@@ -28,11 +28,9 @@ import (
 // DEMO-LIVE-LIMIT uses a read-only pre-check before spending an attempt and
 // a five-minute retry; ReserveDemo still enforces the ceiling transactionally.
 var demoCopy = map[string]string{
-	// DRAFT: Task 8 expiry copy is pending its own copy pass.
-	"DEMO-EXPIRED-CLEANUP": "Demo cleanup failed. Its place stays reserved until cleanup succeeds.",
-	"DEMO-EXPIRED-WAITING": "Demo cleanup is waiting for its box. If the box is offline, cleanup resumes when it reconnects. Its place stays reserved.",
+	"DEMO-EXPIRED-CLEANUP": "cleanup failed. its place stays reserved until cleanup succeeds",
+	"DEMO-EXPIRED-WAITING": "cleanup is waiting for its box. if the box is offline, cleanup resumes when it reconnects. its place stays reserved",
 	"DEMO-EXPIRED-PURGED":  "The expired demo has been permanently removed.",
-	// Approved copy follows.
 	"DEMO-EXPIRED":         "This demo has expired and will be removed permanently.",
 	"DEMO-POLICY":          "Anonymous demos cannot use this operation. Their restrictions and 24-hour expiry cannot be changed.",
 	"DEMO-CONFIG":          "Anonymous demos are not available right now. Try again later.",
