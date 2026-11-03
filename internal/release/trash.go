@@ -214,7 +214,7 @@ func PurgeAppGuards(ctx context.Context, s Store, pub ed25519.PublicKey, acct, a
 // clock) whose sweep leaves every key keep reports: the console's lifetime
 // purge has already retired the instance records through their own protocol
 // and keeps the sweep off those keys. The guards run again first, and the
-// marker still goes last.
+// marker still goes last unless keep explicitly retains it.
 func PurgeAppExcept(ctx context.Context, s Store, pub ed25519.PublicKey, acct, app string, wantDeletedAt, now time.Time, keep func(key string) bool) error {
 	return purgeApp(ctx, s, pub, acct, app, trashedAtCheck(acct, app, wantDeletedAt), keep)
 }
@@ -318,7 +318,7 @@ func purgeStoreGuard(ctx context.Context, s Store, acct, app string) error {
 }
 
 // purgeSweep is purgeApp's destruction: every key of the app but those keep
-// reports, the trash marker last.
+// reports, the trash marker last unless explicitly kept for a durable checkpoint.
 func purgeSweep(ctx context.Context, s Store, acct, app string, keep func(string) bool) error {
 	prefix := appPrefix(acct, app)
 	marker := AppTombstoneKey(acct, app)
@@ -376,6 +376,9 @@ func purgeSweep(ctx context.Context, s Store, acct, app string, keep func(string
 		if err := s.Delete(ctx, key); err != nil {
 			return fmt.Errorf("release: purge %s: %w", key, err)
 		}
+	}
+	if keep != nil && keep(marker) {
+		return nil
 	}
 	return s.Delete(ctx, marker)
 }

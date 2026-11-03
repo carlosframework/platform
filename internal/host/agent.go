@@ -415,6 +415,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 	guard.Announce()
 
 	var act edge.Activator
+	var demoData release.Store
 	var svc *activator.Service
 	var coordinator *activator.CoordinationClient
 	// egressStatus is root's GET /egress for the status tick (#328): set
@@ -488,6 +489,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 			log.Printf("agent: region HA: files store: %v (every HA restore that needs it fails)", err)
 		} else {
 			eb.FilesStore = fs
+			demoData = fs
 		}
 		// Durability 3a: an HA host's secrets publish sealed to this
 		// box's own key, and nothing publishes without one.
@@ -935,7 +937,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// so it follows the watch just armed (nil on a fleet or disarmed
 		// box), before any loop that reconciles.
 		armPolicyCache()
-		startDemoWorker(agentCtx)
+		startDemoWorker(agentCtx, reg, demoData, cfg.Prefix)
 		go adoptLoop(reg, svc, sd, claims.Writes)
 		go fastConvergeLoop(reg, svc, sd, claims.Writes, serialClaims, bs, boxJudge, claims.Providers.Provision)
 		if logSink != nil {

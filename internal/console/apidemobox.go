@@ -28,7 +28,7 @@ type demoPeer struct {
 
 func (p *demoPeer) box() string { _, box, _ := strings.Cut(p.name, "/"); return box }
 func (s *Server) demoPeerOK(p *demoPeer) bool {
-	if !s.cfg.Demo.Enabled || s.cfg.HostClaim || !p.ready.Valid() || time.Since(p.seen) > 30*time.Second {
+	if !s.cfg.Demo.BoxMode() || s.cfg.HostClaim || !p.ready.Valid() || time.Since(p.seen) > 30*time.Second {
 		return false
 	}
 	reg, err := openRegistry(s.cfg.Registry)
@@ -91,7 +91,7 @@ func (s *Server) revalidateDemoPeers() {
 	}
 }
 func (s *Server) demoBoxAuth(r *http.Request) (name, token string, ok bool) {
-	if !s.cfg.Demo.Enabled || s.cfg.HostClaim {
+	if !s.cfg.Demo.BoxMode() || s.cfg.HostClaim {
 		return "", "", false
 	}
 	if len(r.Header.Values("Authorization")) != 1 || len(r.Header.Values("Carlos-Tunnel-Name")) != 1 {
@@ -197,8 +197,20 @@ func (s *Server) sendDemoPending(ctx context.Context, p *demoPeer) error {
 		_ = p.ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
 		return websocket.JSON.Send(p.ws, m)
 	}
+	retirements, err := s.pendingDemoRetirements(ctx, p.name)
+	if err != nil {
+		return err
+	}
+	for _, wire := range retirements {
+		if err := send(demobuild.StreamMessage{Retirement: wire}); err != nil {
+			return err
+		}
+	}
 	if err := send(demobuild.StreamMessage{Reconcile: hint}); err != nil {
 		return err
+	}
+	if !s.cfg.Demo.Enabled {
+		return nil
 	}
 	rows, err := s.store.db.QueryContext(ctx, `SELECT j.id FROM demo_jobs j WHERE j.box=? AND j.state='queued' AND NOT EXISTS (SELECT 1 FROM demo_job_outbox o WHERE o.job_id=j.id) ORDER BY j.deadline LIMIT ?`, p.box(), demobuild.QueueLimit)
 	if err != nil {

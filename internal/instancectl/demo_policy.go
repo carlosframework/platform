@@ -11,6 +11,8 @@ import (
 
 	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/demo"
+	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/registry"
 )
 
 // demoHandler refuses unsupported launch and mutation doors before dispatch.
@@ -23,6 +25,17 @@ func (s *Server) demoHandler(next http.Handler) http.Handler {
 		if strings.HasPrefix(r.URL.Path, "/claim/") || r.Method == "POST" && (r.URL.Path == "/cmd" || r.URL.Path == "/tty" || r.URL.Path == "/seed") {
 			http.Error(w, demo.ErrPolicy.Error(), http.StatusForbidden)
 			return
+		}
+		if r.Method == "POST" && r.URL.Path == "/start" && provision.ValidHostShape(r.URL.Query().Get("host")) {
+			host := r.URL.Query().Get("host")
+			defer s.lockDemo(host)()
+			if s.HostDemo != nil {
+				rt, err := s.HostDemo(host)
+				if err != nil || rt == nil || !rt.IsDemo() || registry.IsHold(rt.Status) {
+					http.Error(w, "DEMO-POLICY", 409)
+					return
+				}
+			}
 		}
 		next.ServeHTTP(w, r)
 	})

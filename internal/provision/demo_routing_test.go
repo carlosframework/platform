@@ -7,6 +7,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 func TestDemoDomainRouting(t *testing.T) {
@@ -70,5 +71,40 @@ func TestDemoDomainAdoptionRefusesIdentityLoss(t *testing.T) {
 	}
 	if shapeMatches(want, existing) {
 		t.Fatal("demo route adopted into ordinary authority")
+	}
+}
+
+func TestDemoOfflineRetirementKeepsBinding(t *testing.T) {
+	store := dirStore(t)
+	account, _ := fwdSetup(t, store)
+	id, err := demo.NewIdentity(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := Record{Schema: 1, Account: account, App: id.App, Host: id.Name + ".example.com", Slug: id.Name, Channel: "edge", Region: "fleet/demo", FleetBox: "box", CreatedAt: time.Now(), Demo: &demo.Descriptor{ID: id.ID, Host: id.Name + ".example.com", Lifetime: "life", ExpiresAt: time.Now().Add(time.Hour).Unix()}}
+	if err = PutManifest(t.Context(), store, account, id.App, Manifest{Schema: 1, App: id.App, Domain: "example.com", Channel: "edge"}); err != nil {
+		t.Fatal(err)
+	}
+	mustCreate(t, store, rec)
+	reg, err := registry.Open(t.TempDir() + "/registry.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reg.Close()
+	cfg := ReconcileConfig{Region: rec.Region, FleetBox: rec.FleetBox, DataDir: t.TempDir()}
+	mustPass(t, store, reg, cfg)
+	if err = release.TrashApp(t.Context(), store, account, id.App, "expiry", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	mustPass(t, store, reg, cfg)
+	if row := getRow(t, reg, rec.Host); row == nil || row.DemoID != id.ID {
+		t.Fatal("normal removal erased cleanup binding")
+	}
+	if err = store.Delete(t.Context(), RecordKey(account, id.App, rec.Host)); err != nil {
+		t.Fatal(err)
+	}
+	mustPass(t, store, reg, cfg)
+	if row := getRow(t, reg, rec.Host); row == nil || row.DemoLifetime != "life" {
+		t.Fatal("record absence erased cleanup binding")
 	}
 }

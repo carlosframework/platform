@@ -29,6 +29,9 @@ const BuildRoot = "/var/lib/carlos-demo-builds"
 // Worker belongs to the root service, surviving agent disconnects and restarts.
 // An exclusive root-process lock and recovery precede any readiness response.
 type Worker struct {
+	retryCleanup func(context.Context) error
+	buildPurge   sync.RWMutex
+	purgeUnit    func(context.Context, string) error
 	cfg          demo.Config
 	box          string
 	pub          ed25519.PublicKey
@@ -42,8 +45,8 @@ type Worker struct {
 	mu           sync.Mutex
 	poisoned     bool
 	ready        bool
-	initOnce     sync.Once
-	initErr      error
+	initMu       sync.Mutex
+	initDone     bool
 }
 
 func NewWorker(getenv func(string) string, proof func(context.Context) error) (*Worker, error) {
@@ -91,6 +94,7 @@ func NewWorker(getenv func(string) string, proof func(context.Context) error) (*
 		return nil, err
 	}
 	w := &Worker{cfg: cfg, box: box, pub: pub, lock: lock, root: BuildRoot, slots: make(chan struct{}, cfg.BuildConcurrency), proof: proof, processLock: guard}
+	w.retryCleanup = w.recover
 	w.prepare = w.prepareUnit
 	w.run = w.runUnit
 	return w, nil
@@ -109,25 +113,29 @@ func (w *Worker) Initialize(ctx context.Context) error {
 }
 
 func (w *Worker) initialize(ctx context.Context, stages ...func(context.Context) error) error {
-	w.initOnce.Do(func() {
-		ctx, cancel := context.WithTimeout(ctx, BuildWindow)
-		defer cancel()
-		for _, stage := range stages {
-			if w.initErr = ctx.Err(); w.initErr != nil {
-				return
-			}
-			if w.initErr = stage(ctx); w.initErr != nil {
-				return
-			}
+	w.initMu.Lock()
+	defer w.initMu.Unlock()
+	if w.initDone {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, BuildWindow)
+	defer cancel()
+	for _, stage := range stages {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		if w.initErr = ctx.Err(); w.initErr != nil {
-			return
+		if err := stage(ctx); err != nil {
+			return err
 		}
-		w.mu.Lock()
-		w.ready = true
-		w.mu.Unlock()
-	})
-	return w.initErr
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	w.mu.Lock()
+	w.ready = true
+	w.mu.Unlock()
+	w.initDone = true
+	return nil
 }
 
 func (w *Worker) available() bool {
@@ -147,6 +155,9 @@ func (w *Worker) Close() error {
 }
 
 func (w *Worker) Readiness(ctx context.Context) (WorkerReady, error) {
+	if err := w.recoverPurge(ctx); err != nil {
+		return WorkerReady{}, err
+	}
 	if !w.available() || w.proof == nil || w.proof(ctx) != nil {
 		return WorkerReady{}, ErrBuild
 	}
@@ -181,6 +192,8 @@ func (w *Worker) Build(ctx context.Context, wire []byte, source io.Reader) (out 
 	if err != nil {
 		return out, err
 	}
+	w.buildPurge.RLock()
+	defer w.buildPurge.RUnlock()
 	ctx, cancel := context.WithDeadline(ctx, j.Deadline)
 	defer cancel()
 	select {
@@ -310,6 +323,9 @@ func (w *Worker) expireMarkers() error {
 			return ErrBuild
 		}
 		if !time.Now().Before(j.Deadline) {
+			if _, e := os.Lstat(filepath.Join(w.root, j.ID)); !errors.Is(e, os.ErrNotExist) {
+				continue
+			}
 			if err = r.Remove(e.Name()); err != nil {
 				return err
 			}

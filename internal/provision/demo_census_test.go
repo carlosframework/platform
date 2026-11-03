@@ -12,6 +12,11 @@ func demoWriteCensusInventory() []censusEntry {
 		}
 	}
 	for _, next := range []censusEntry{
+		// Task 8: retain local demo identity until the signed retirement worker
+		// has purged it. The early continue adds no record write or key site;
+		// hub and ordinary retirement still use the existing path. Covered by
+		// TestDemoOfflineRetirementKeepsBinding; controller review remains pending.
+		{"internal/provision/reconcile.go", "Reconcile", "key-site", "key:ParseRecordKey,key:RecordKey,lit:instances", "2c4de9124c2536425cbab2336db28ea1adf0dd0120ad45fd245370ee7f014337"},
 		// Registers demo HTTP handlers; the instance/sidecar strings are routes.
 		{"internal/console/authcli.go", "Server.registerCLIRoutes", "key-site", "lit:instances,lit:sidecars", "033513f39cf26dc83b949fc7997f4c1eecd62f08405610b3ac9f6c529b1d0433"},
 		// Skips demo records before the existing typed fleet-box CAS.

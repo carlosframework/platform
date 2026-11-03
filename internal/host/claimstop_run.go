@@ -15,6 +15,7 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/rootparticipation"
+	"github.com/carlosframework/platform/internal/rootstate"
 )
 
 func RunInstanceControl(args []string) {
@@ -44,7 +45,7 @@ func RunInstanceControl(args []string) {
 		if !cfg.BoxMode() {
 			egress = newEgressAsserter(registryEgressSource(dataDir(), time.Now), registryEgressHosts(dataDir()))
 		}
-		instancectl.RunWithRegistryView(args, instancectl.RegistryView{HostApp: instanceRegistryHostApp(nil), HostRuntime: instanceRegistryHostRuntime}, egress)
+		instancectl.RunWithRegistryView(args, instancectl.RegistryView{HostApp: instanceRegistryHostApp(nil), HostRuntime: instanceRegistryHostRuntime, HostDemo: instanceRegistryDemo, DemoRoutes: instanceRegistryDemoRoutes, DemoPurgeGuard: instanceDemoPurgeGuard}, egress)
 		return
 	}
 	reg, err := openServiceRegistry(filepath.Join(dataDir(), "registry.db"))
@@ -222,4 +223,37 @@ func claimRecoveryReady(open func() (rootparticipation.Ledger, bool, error)) err
 	}
 	_, err = l.RecoveryCensus()
 	return err
+}
+
+func instanceRegistryDemo(host string) (*registry.Route, error) {
+	reg, err := openServiceRegistryReadOnly(filepath.Join(dataDir(), "registry.db"))
+	if err != nil {
+		return nil, err
+	}
+	defer reg.Close()
+	return reg.Get(host)
+}
+
+func instanceRegistryDemoRoutes() ([]registry.Route, error) {
+	reg, err := openServiceRegistryReadOnly(filepath.Join(dataDir(), "registry.db"))
+	if err != nil {
+		return nil, err
+	}
+	defer reg.Close()
+	return reg.List()
+}
+
+func instanceDemoPurgeGuard(ctx context.Context, effect func() error) error {
+	open := func() (rootstate.Store, error) { return rootstate.Open(rootReleasePrivate, true, false) }
+	return withClaimRootRelease(ctx, false, open, func() error {
+		unlock, err := lockAdoptPass(dataDir())
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		return effect()
+	})
 }

@@ -28,6 +28,7 @@ import (
 // DEMO-LIVE-LIMIT uses a read-only pre-check before spending an attempt and
 // a five-minute retry; ReserveDemo still enforces the ceiling transactionally.
 var demoCopy = map[string]string{
+	"DEMO-EXPIRED":        "This demo has expired and is being permanently removed.",
 	"DEMO-POLICY":         "This operation is not available for anonymous demos. Their restrictions and 24-hour expiry cannot be changed.",
 	"DEMO-CONFIG":         "Demo settings are incomplete or inconsistent. Check the holding account, fleet and domain.",
 	"DEMO-CREATE-LIMIT":   "The daily demo creation limit has been reached. Try again after 24 hours.",
@@ -246,9 +247,10 @@ func (s *Server) demoAdmissionReady(ctx context.Context) error {
 }
 
 func (s *Server) registerDemoRoutes() {
-	if !s.cfg.Demo.Enabled {
+	if !s.cfg.Demo.Enabled && !s.cfg.Demo.BoxMode() {
 		return
 	}
+	s.registerRoute("POST /api/box/demo-retirements/ack", s.handleDemoRetirementAck)
 	s.registerRoute("POST /api/demo/apps", s.handleDemoPublish)
 	s.registerRoute("GET /api/box/demo-builds", s.handleDemoBuildStream)
 	s.registerRoute("POST /api/box/demo-builds/{jobID}/pickup", s.handleDemoPickup)
@@ -470,10 +472,6 @@ func (l *demoStatusLimiter) allow(ip string, now time.Time) bool {
 func (s *Server) handleDemoStatus(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Retry-After", "2")
-	if !s.cfg.Demo.Enabled {
-		http.NotFound(w, r)
-		return
-	}
 	ip, err := demo.CanonicalIP(s.clientIP(r))
 	if err != nil {
 		jsonError(w, 400, demoCopy["DEMO-NOT-FOUND"])
@@ -491,6 +489,11 @@ func (s *Server) handleDemoStatus(w http.ResponseWriter, r *http.Request) {
 	row, err := s.readDemoJob(r.Context(), id)
 	if err != nil {
 		jsonError(w, 404, demoCopy["DEMO-NOT-FOUND"])
+		return
+	}
+	d, err := s.store.demoByID(r.Context(), row.Job.DemoID)
+	if err == nil && d.State != "anonymous" {
+		jsonError(w, 410, demoCopy["DEMO-EXPIRED"])
 		return
 	}
 	state := "failed"
@@ -601,6 +604,9 @@ func (s *Server) checkDemoFreshName(ctx context.Context, acct *Account, name str
 // reserveFreshDemo retries collisions under the account/app locks. ReserveDemo
 // writes the job and its outbox in the admission transaction.
 func (s *Server) reserveFreshDemo(ctx context.Context, in DemoAdmission) (DemoRow, demo.Identity, error) {
+	return s.reserveFreshDemoWith(ctx, in, func() (demo.Identity, error) { return demo.NewIdentity(rand.Reader) })
+}
+func (s *Server) reserveFreshDemoWith(ctx context.Context, in DemoAdmission, generate func() (demo.Identity, error)) (DemoRow, demo.Identity, error) {
 	var zero DemoRow
 	acct, err := s.store.AccountBySqid(in.Config.Account)
 	if err != nil {
@@ -613,7 +619,7 @@ func (s *Server) reserveFreshDemo(ctx context.Context, in DemoAdmission) (DemoRo
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	for range demo.NameAttempts {
-		id, err := demo.NewIdentity(rand.Reader)
+		id, err := generate()
 		if err != nil {
 			return zero, demo.Identity{}, err
 		}
@@ -635,5 +641,5 @@ func (s *Server) reserveFreshDemo(ctx context.Context, in DemoAdmission) (DemoRo
 		}
 		return row, id, err
 	}
-	return zero, demo.Identity{}, ErrDemoNameTaken
+	return zero, demo.Identity{}, ErrDemoLiveLimit
 }

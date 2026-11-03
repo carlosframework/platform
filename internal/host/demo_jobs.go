@@ -24,6 +24,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/interactive"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"golang.org/x/net/websocket"
 )
@@ -38,6 +39,12 @@ type demoRootBuilder interface {
 }
 
 type demoWorker struct {
+	reg         *registry.Registry
+	data        release.Store
+	dataPrefix  string
+	purge       func(context.Context, instancectl.DemoPurgeRequest) error
+	acknowledge func(context.Context, []byte) error
+	complete    func(context.Context, []byte) error
 	cfg         demo.Config
 	pub         ed25519.PublicKey
 	box, base   string
@@ -50,7 +57,7 @@ type demoWorker struct {
 	notify      func()
 }
 
-func startDemoWorker(ctx context.Context) {
+func startDemoWorker(ctx context.Context, reg *registry.Registry, data release.Store, dataPrefix string) {
 	if os.Getenv("CARLOS_DEMO_BUILD_WORKER") != "1" {
 		return
 	}
@@ -86,9 +93,11 @@ func startDemoWorker(ctx context.Context) {
 		log.Printf("agent: demo worker: console origin unavailable")
 		return
 	}
-	w := &demoWorker{cfg: cfg, pub: pub, box: identity.Label, base: base, store: store, credentials: fleetCredential(os.Getenv), build: root.BuildDemo, notify: func() { backstopFullDue.Store(true) }}
+	w := &demoWorker{reg: reg, data: data, dataPrefix: dataPrefix, purge: instancectl.NewClient(controlsock.Path).PurgeDemo, cfg: cfg, pub: pub, box: identity.Label, base: base, store: store, credentials: fleetCredential(os.Getenv), build: root.BuildDemo, notify: func() { backstopFullDue.Store(true) }}
 	w.http = &http.Client{Timeout: demobuild.ResultGrace, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	w.pickup = w.pickupHTTP
+	w.acknowledge = w.acknowledgeDemoHTTP
+	w.complete = func(ctx context.Context, b []byte) error { return w.acknowledgeDemoPhaseHTTP(ctx, b, true) }
 	go func() {
 		delay := time.Second
 		for {
@@ -383,6 +392,11 @@ func (w *demoWorker) Connect(ctx context.Context) error {
 		var msg demobuild.StreamMessage
 		if demobuild.DecodeMessage(raw, &msg) != nil {
 			return errors.New("demo-build: malformed stream")
+		}
+		if len(msg.Retirement) > 0 {
+			if err := w.retireDemo(ctx, msg.Retirement); err != nil {
+				return err
+			}
 		}
 		if msg.Reconcile && w.notify != nil {
 			w.notify()

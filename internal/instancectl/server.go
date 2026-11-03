@@ -29,6 +29,7 @@ import (
 	"github.com/carlosframework/platform/internal/demobuild"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/version"
 )
@@ -42,8 +43,14 @@ import (
 // source; nothing from a request reaches systemctl as a string.
 type Server struct {
 	// DemoBox is fixed from root-owned environment at service startup.
-	DemoBox     bool
-	DemoBuilder demoBuilder
+	DemoBox        bool
+	DemoBuilder    demoBuilder
+	HostDemo       func(string) (*registry.Route, error)
+	DemoRunRoot    string
+	DemoConfig     demo.Config
+	DemoRoutes     func() ([]registry.Route, error)
+	DemoPurgeGuard func(context.Context, func() error) error
+	demoLocks      sync.Map
 
 	ClaimStop http.Handler
 	// ClaimHeldRelease is the moves held-release route's handler (moves
@@ -291,6 +298,11 @@ func runWithClaim(args []string, claim, heldRelease http.Handler, view RegistryV
 		OptDir:         "/opt/carlos",
 		HostApp:        view.HostApp,
 		HostRuntime:    view.HostRuntime,
+		HostDemo:       view.HostDemo,
+		DemoConfig:     cfg,
+		DemoRoutes:     view.DemoRoutes,
+		DemoPurgeGuard: view.DemoPurgeGuard,
+		DemoRunRoot:    "/run/carlos/instances",
 		ProbeImage:     BuildProbeImage,
 		ProbeImageFile: ProbeImagePath,
 		RootfsProbeOut: filepath.Join(controlsock.Dir, "rootfs-probe.out"),
@@ -358,8 +370,19 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			if err := s.DemoBuilder.Initialize(ctx); err != nil {
-				s.logf("instance-control: demo builder: %v", err)
+			for {
+				if err := s.DemoBuilder.Initialize(ctx); err == nil {
+					return
+				} else {
+					s.logf("instance-control: demo builder: %v", err)
+				}
+				timer := time.NewTimer(5 * time.Second)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
 			}
 		}()
 		defer func() { cancel(); <-done }()
@@ -444,6 +467,7 @@ func (s *Server) peerOK(c net.Conn) error { return s.PeerOK(c) }
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	if s.DemoBox {
+		mux.HandleFunc("POST /demo-purge", s.handleDemoPurge)
 		mux.HandleFunc("POST /demo-build", s.handleDemoBuild)
 		mux.HandleFunc("GET /demo-build/ready", s.handleDemoBuildReady)
 	}

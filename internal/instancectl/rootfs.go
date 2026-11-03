@@ -39,8 +39,11 @@ import (
 // RegistryView is what the control service reads of the registry: a
 // host's account and app, and its runtime.
 type RegistryView struct {
-	HostApp     func(host string) (acct, app string, err error)
-	HostRuntime func(host string) (string, error)
+	DemoPurgeGuard func(context.Context, func() error) error
+	DemoRoutes     func() ([]registry.Route, error)
+	HostDemo       func(string) (*registry.Route, error)
+	HostApp        func(host string) (acct, app string, err error)
+	HostRuntime    func(host string) (string, error)
 }
 
 // boxPlatform is release.BoxPlatform, a var so a test on another platform

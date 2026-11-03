@@ -120,6 +120,7 @@ func claimUnitContent(name string, content []byte, cfg claimUnitSettings) []byte
 	}
 	if !cfg.enabled {
 		if cfg.demo.BoxMode() {
+			content = bytes.Replace(content, []byte("[Service]\n"), []byte("[Service]\nReadWritePaths=/data /run/carlos/instances /opt/carlos/live /opt/carlos/versions /var/lib/carlos-release/private\n"), 1)
 			content = bytes.Replace(content, []byte("[Service]\n"), []byte("[Service]\n"+claimControlEnvironment), 1)
 			if cfg.demo.BuildWorker {
 				content = bytes.Replace(content, []byte("[Service]\n"), []byte("[Service]\nStateDirectory=carlos-demo-builds\nStateDirectoryMode=0700\nReadWritePaths=/var/lib/carlos-demo-builds\n"), 1)

@@ -158,8 +158,9 @@ type BuildOutput struct {
 // StreamMessage carries signed work or a reconciliation hint. Hints grant no
 // authority: the existing pass verifies the policies and records it reads.
 type StreamMessage struct {
-	Job       []byte `json:"job,omitempty"`
-	Reconcile bool   `json:"reconcile,omitempty"`
+	Retirement []byte `json:"retirement,omitempty"`
+	Job        []byte `json:"job,omitempty"`
+	Reconcile  bool   `json:"reconcile,omitempty"`
 }
 
 // DecodeMessage bounds and strictly decodes transport metadata, rejecting

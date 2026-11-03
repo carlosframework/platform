@@ -2045,9 +2045,9 @@ func (s *Store) claimRawTrashAppRow(accountID int64, app string, now time.Time) 
 	at := now.Unix()
 	_, err := s.db.Exec(`UPDATE apps SET deleted_at = ?,
   purge_for   = CASE WHEN expires_at > 0 THEN ? ELSE 0 END,
-  purge_after = CASE WHEN expires_at > 0 THEN ? ELSE 0 END
+  purge_after = CASE WHEN demo_id != '' THEN ? WHEN expires_at > 0 THEN ? ELSE 0 END
 WHERE account_id = ? AND app = ? AND deleted_at = 0`,
-		at, at, at+temporaryCooloffSeconds, accountID, app)
+		at, at, at, at+temporaryCooloffSeconds, accountID, app)
 	return err
 }
 
@@ -2056,7 +2056,7 @@ WHERE account_id = ? AND app = ? AND deleted_at = 0`,
 // something that was never trashed is harmless.
 func (s *Store) RestoreAppRow(accountID int64, app string) error {
 	_, err := s.db.Exec(`UPDATE apps SET deleted_at = 0, restoring = 0, purge_after = 0, purge_for = 0
-WHERE account_id = ? AND app = ?`, accountID, app)
+WHERE account_id = ? AND app = ? AND demo_id = ''`, accountID, app)
 	return err
 }
 

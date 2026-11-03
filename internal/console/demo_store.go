@@ -58,7 +58,7 @@ CREATE INDEX IF NOT EXISTS demo_admissions_ip_time ON demo_admissions(ip_hash, a
 CREATE TABLE IF NOT EXISTS demo_apps (
  demo_id TEXT PRIMARY KEY, account_id INTEGER NOT NULL, account_sqid TEXT NOT NULL,
  app TEXT NOT NULL, name TEXT NOT NULL, host TEXT UNIQUE, fleet TEXT NOT NULL,
- claim_token_hash BLOB NOT NULL UNIQUE CHECK(length(claim_token_hash)=32),
+ claim_token_hash BLOB UNIQUE CHECK(claim_token_hash IS NULL OR length(claim_token_hash)=32),
  created_at INTEGER NOT NULL, generation INTEGER NOT NULL DEFAULT 1,
  state TEXT NOT NULL DEFAULT 'anonymous' CHECK(state IN ('anonymous','retiring','retired')),
  assigned_box TEXT NOT NULL DEFAULT '', active_job_id TEXT NOT NULL DEFAULT '',
@@ -76,6 +76,9 @@ CREATE TABLE IF NOT EXISTS demo_apps (
 	}
 	_, err = s.db.Exec(`INSERT INTO demo_settings(id,ip_salt) VALUES(1,?) ON CONFLICT(id) DO NOTHING`, salt)
 	if err != nil {
+		return err
+	}
+	if err := s.migrateDemoRetirement(); err != nil {
 		return err
 	}
 	return s.migrateDemoJobs()
@@ -222,6 +225,12 @@ func (s *Store) ReserveDemo(ctx context.Context, in DemoAdmission) (DemoRow, err
 		return zero, ErrDemoLiveLimit
 	}
 	if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM demo_apps WHERE host=? OR demo_id=? OR (account_id=? AND app=?)`, in.Host, in.Identity.ID, in.AccountID, in.Identity.App).Scan(&count); err != nil {
+		return zero, err
+	}
+	if count != 0 {
+		return zero, ErrDemoNameTaken
+	}
+	if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM demo_host_tombstones WHERE host=?`, in.Host).Scan(&count); err != nil {
 		return zero, err
 	}
 	if count != 0 {
@@ -387,9 +396,24 @@ func (s *Server) withDemoLocked(ctx context.Context, id string, fn func(DemoRow,
 }
 
 // WipeDemoAbuse removes identifying metadata seven days after confirmed purge.
-// Task 8 sets purged_at only after the assigned box acknowledges removal, releases
-// the host reservation in that transaction. The existing expiry pass calls this.
+// Purged history lasts seven days; the minimal host tombstone is permanent.
+// The existing expiry pass calls this even with admission disabled.
 func (s *Store) WipeDemoAbuse(ctx context.Context, now time.Time) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE demo_apps SET creating_ip='',source_sha256=X'',client='' WHERE purged_at>0 AND purged_at<=? AND (creating_ip!='' OR length(source_sha256)>0 OR client!='')`, now.Add(-7*24*time.Hour).Unix())
-	return err
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	cutoff := now.Add(-7 * 24 * time.Hour).Unix()
+	if _, err = tx.ExecContext(ctx, `UPDATE demo_apps SET creating_ip='',source_sha256=X'',client='' WHERE purged_at>0 AND purged_at<=? AND (creating_ip!='' OR length(source_sha256)>0 OR client!='')`, cutoff); err != nil {
+		return err
+	}
+	const expired = `SELECT d.demo_id FROM demo_apps d JOIN demo_host_tombstones t ON t.demo_id=d.demo_id AND t.host=d.host WHERE d.purged_at>0 AND d.purged_at<=? AND NOT EXISTS (SELECT 1 FROM demo_retirements r WHERE r.demo_id=d.demo_id)`
+	if _, err = tx.ExecContext(ctx, `DELETE FROM demo_jobs WHERE demo_id IN (`+expired+`)`, cutoff); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM demo_apps WHERE demo_id IN (`+expired+`)`, cutoff); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

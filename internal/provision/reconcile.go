@@ -2287,6 +2287,11 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		neither := collides(sc)
 		removed = map[string]bool{}
 		for _, rt := range routes {
+			// The demo worker retains the binding until signed retirement has
+			// stopped and purged local state. A missing record alone cannot erase it.
+			if cfg.FleetBox != "" && rt.IsDemo() {
+				continue
+			}
 			// gone is the judge's evidence that the row's OWN record is
 			// absent or stale (claims-off only, below): it also outranks a
 			// keep view, which keys by hostname and cannot vouch for a row
