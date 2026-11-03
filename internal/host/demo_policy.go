@@ -1,0 +1,80 @@
+package host
+
+import (
+	"bytes"
+	"context"
+	_ "embed"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/carlosframework/platform/internal/cgroup"
+	"github.com/carlosframework/platform/internal/demo"
+	"github.com/carlosframework/platform/internal/hostwrite"
+	"github.com/carlosframework/platform/internal/registry"
+)
+
+//go:embed demo_units/demo.conf
+var demoNetworkDropIn string
+
+// installDemoUnits is bootstrap's demo-only template installation. The root
+// service verifies these effective properties before every permitted start.
+func installDemoUnits(root string, cfg demo.Config) error {
+	_, err := installDemoUnitsIn(filepath.Join(root, "etc/systemd/system"), cfg)
+	return err
+}
+
+func installDemoUnitsIn(unitDir string, cfg demo.Config) (bool, error) {
+	if !cfg.BoxMode() {
+		return false, nil
+	}
+	small, _ := cgroup.SizeByName("small")
+	content := []byte(demoNetworkDropIn + fmt.Sprintf("MemoryMax=%d\nMemoryHigh=%d\nMemorySwapMax=%d\nCPUWeight=%d\nCPUQuota=%d%%\nIOWeight=%d\n", small.Limit.MemoryMax, cgroup.HighOf(small.Limit.MemoryMax), small.Limit.MemoryMax, small.Shares.CPUWeight, small.Shares.CPUQuotaPercent, small.Shares.IOWeight))
+	changed := false
+	for _, unit := range []string{"carlos-instance@.service", "carlos-instance-gen@.service"} {
+		dir := filepath.Join(unitDir, unit+".d")
+		path := filepath.Join(dir, "90-carlos-demo.conf")
+		before, err := os.ReadFile(path)
+		if err == nil && bytes.Equal(before, content) {
+			continue
+		}
+		if err != nil && !os.IsNotExist(err) {
+			return changed, err
+		}
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return changed, err
+		}
+		if err := writeFileDurable(path, content, 0644); err != nil {
+			return changed, err
+		}
+		changed = true
+	}
+	return changed, nil
+}
+
+// demoPolicyHook shares the changed-app cache. It never fetches an object or
+// starts a watcher; an unverified or not-yet-cached demo waits for reconcile.
+func demoPolicyHook(getenv func(string) string, reg *registry.Registry, next func(context.Context, string, string) error) func(context.Context, string, string) error {
+	cfg, configErr := demo.BoxConfig(getenv)
+	claims := hostwrite.Enabled(getenv)
+	return func(ctx context.Context, host, build string) error {
+		if configErr != nil {
+			return configErr
+		}
+		rt, err := reg.Get(host)
+		if err != nil {
+			return err
+		}
+		if rt == nil {
+			return demo.ErrPolicy
+		}
+		if err := armedPolicyCache.Load().AssertDemoRoute(cfg, *rt, claims, time.Now()); err != nil {
+			return err
+		}
+		if next != nil {
+			return next(ctx, host, build)
+		}
+		return nil
+	}
+}

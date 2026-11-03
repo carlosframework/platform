@@ -26,6 +26,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/controlname"
 	"github.com/carlosframework/platform/internal/controlsock"
+	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/ratelimit"
 	"github.com/carlosframework/platform/internal/registry"
@@ -40,6 +41,7 @@ import (
 // Account vs the key's segments); GetRecord and ListRecords enforce that, a
 // record that lies about identity is never guessed at (design §3.2).
 type Record struct {
+	Demo          *demo.Descriptor      `json:"demo,omitempty"`
 	Coordinator   *replicas.Coordinator `json:"coordinator,omitempty"`
 	ReplicaDeploy *replicas.Deploy      `json:"replica_deploy,omitempty"`
 	// RecordSeq is advanced by every record writer once present; absent is legacy zero.
@@ -671,6 +673,10 @@ const MaxUpstreams = 16
 // value that reaches the row unvalidated is discovered months later as an
 // adopt pass that restarted nothing (the `-backing unti` incident, cli.go).
 func ValidateShape(rec Record) error {
+	if err := validateDemoRecord(rec); err != nil {
+		return err
+	}
+
 	if !ValidKind(rec.Kind) {
 		return fmt.Errorf("kind %q: want instance, service or static (empty means instance)", rec.Kind)
 	}

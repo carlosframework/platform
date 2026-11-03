@@ -99,6 +99,7 @@ var ErrHostHeld = errors.New("registry: another row holds the host")
 // WakeIncarnation is not persisted and is not listed. A field added to Route
 // fails TestForwardShapeClassesEveryField until it is classed here.
 var forwardShape = map[string]string{
+	"DemoID": "declared", "DemoHost": "declared", "DemoLifetime": "declared", "DemoExpiresAt": "declared",
 	"Host": "declared", "Kind": "declared", "Slug": "declared", "App": "declared",
 	"Account": "declared", "Region": "declared", "Channel": "declared",
 	"RateLimit": "declared", "Status": "declared", "Provisioned": "declared",
@@ -285,6 +286,10 @@ type forwardKeptColumn struct{ Field, Column, OnConflict string }
 // PRAGMA table_info(routes), so a column a migration adds is either classed
 // here or fails that test.
 var forwardKept = []forwardKeptColumn{
+	{"DemoID", "demo_id", "excluded.demo_id"},
+	{"DemoHost", "demo_host", "excluded.demo_host"},
+	{"DemoLifetime", "demo_lifetime", "excluded.demo_lifetime"},
+	{"DemoExpiresAt", "demo_expires_at", "excluded.demo_expires_at"},
 	{"Host", "host", ""},
 	{"Kind", "kind", "excluded.kind"},
 	{"Slug", "slug", "excluded.slug"},
@@ -331,7 +336,7 @@ var putForwardSQL = func() string {
 VALUES (` + placeholders(routeColCount) + `)
 ON CONFLICT(host) DO UPDATE SET
   ` + strings.Join(set, ",\n  ") + `
-WHERE routes.kind = 'forward'`
+WHERE routes.kind = 'forward' AND ((routes.demo_id = '' AND routes.demo_host = '' AND routes.demo_lifetime = '' AND routes.demo_expires_at = 0) OR (routes.demo_id = excluded.demo_id AND routes.demo_host = excluded.demo_host AND routes.demo_lifetime = excluded.demo_lifetime AND routes.demo_expires_at = excluded.demo_expires_at AND routes.account = excluded.account AND routes.app = excluded.app))`
 }()
 
 // PutForward writes rt as a forward row (spec §4.2), in one transaction. It
@@ -363,6 +368,7 @@ func (r *Registry) PutForward(rt Route) error {
 	}
 
 	w := Route{
+		DemoID: rt.DemoID, DemoHost: rt.DemoHost, DemoLifetime: rt.DemoLifetime, DemoExpiresAt: rt.DemoExpiresAt,
 		Host:        rt.Host,
 		Kind:        KindForward,
 		Slug:        rt.Slug,

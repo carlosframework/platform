@@ -623,7 +623,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// instance's database, the build state names it, under the lease. A
 		// store that failed to start refuses every spawn (never "run
 		// unrecorded"). Set before Start, like Routes.
-		svc.BeforeExec = buildStateHook(bs, bsErr)
+		svc.BeforeExec = demoPolicyHook(os.Getenv, reg, buildStateHook(bs, bsErr))
 		// The held wake check (settings spec §4.3 rule 3): a held instance
 		// never wakes on an installed build other than its target. The copy
 		// is refreshed before every wake that could be held (wakeTarget), and

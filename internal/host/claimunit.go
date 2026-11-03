@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/hostwrite"
 )
 
@@ -21,14 +22,20 @@ var readClaimUnitFile = os.ReadFile
 const claimControlEnvironment = "EnvironmentFile=-/etc/carlos/host.env\n"
 
 type claimUnitSettings struct {
+	demo      demo.Config
 	enabled   bool
 	rootRetry bool
 	data, opt string
 }
 
-func readClaimUnitSettings(path string) (claimUnitSettings, error) {
-	values := map[string]string{"CARLOS_HOST_CLAIM": "", "CARLOS_DATA_DIR": "", "CARLOS_OPT_DIR": ""}
+func readClaimUnitSettings(path string) (settings claimUnitSettings, readErr error) {
+	values := map[string]string{"CARLOS_HOST_CLAIM": "", "CARLOS_DATA_DIR": "", "CARLOS_OPT_DIR": "", "CARLOS_DEMO_ACCOUNT": "", "CARLOS_DEMO_FLEET": "", "CARLOS_DEMO_DOMAIN": ""}
 	raw, err := readClaimUnitFile(path)
+	defer func() {
+		if readErr != nil && bytes.Contains(raw, []byte("CARLOS_DEMO_")) {
+			readErr = fmt.Errorf("%w: %v", demo.ErrConfig, readErr)
+		}
+	}()
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return claimUnitSettings{}, err
 	}
@@ -71,6 +78,10 @@ func readClaimUnitSettings(path string) (claimUnitSettings, error) {
 		}
 	}
 	cfg := claimUnitSettings{enabled: hostwrite.Enabled(func(k string) string { return values[k] }), data: values["CARLOS_DATA_DIR"], opt: values["CARLOS_OPT_DIR"]}
+	cfg.demo, err = demo.BoxConfig(func(k string) string { return values[k] })
+	if err != nil {
+		return claimUnitSettings{}, err
+	}
 	if cfg.data == "" {
 		cfg.data = "/data"
 	}
@@ -94,7 +105,13 @@ func readClaimUnitSettings(path string) (claimUnitSettings, error) {
 }
 
 func claimUnitContent(name string, content []byte, cfg claimUnitSettings) []byte {
-	if name != claimControlUnit || !cfg.enabled {
+	if name != claimControlUnit {
+		return content
+	}
+	if !cfg.enabled {
+		if cfg.demo.BoxMode() {
+			return bytes.Replace(content, []byte("[Service]\n"), []byte("[Service]\n"+claimControlEnvironment), 1)
+		}
 		return content
 	}
 	quote := func(p string) string {

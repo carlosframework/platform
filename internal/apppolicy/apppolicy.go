@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/controlname"
+	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/egressaddr"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -50,6 +51,8 @@ func Key(sqid, app string) string { return release.AppPolicyKey(sqid, app) }
 // Policy is one app's signed operator policy. Account and App bind the
 // record to its key; Revision only increases; SignedAt starts its Lifetime.
 type Policy struct {
+	EgressMode  string                  `json:"egress_mode,omitempty"`
+	Demo        *demo.Descriptor        `json:"demo,omitempty"`
 	V           int                     `json:"v"`
 	Account     string                  `json:"account"`
 	App         string                  `json:"app"`
@@ -75,6 +78,15 @@ type SizeOverride struct {
 // whether an address may be granted (the door does, with
 // egressaddr.Normalize) and does not look at the signing fields.
 func (p Policy) Validate() error {
+	if p.Demo != nil || p.EgressMode != "" {
+		if p.Demo == nil || p.EgressMode != "deny-all" || p.DefaultSize != "small" || len(p.EgressAllow) != 0 || len(p.Sizes) != 0 {
+			return demo.ErrPolicy
+		}
+		if err := demo.ValidateBinding(*p.Demo, p.Account, p.App, p.Demo.Host, p.Demo.Lifetime, "demo"); err != nil {
+			return err
+		}
+	}
+
 	if p.V != 1 {
 		return fmt.Errorf("%w: version %d", ErrInvalid, p.V)
 	}

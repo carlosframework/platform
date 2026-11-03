@@ -54,6 +54,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/apppolicy"
 	"github.com/carlosframework/platform/internal/cgroup"
+	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/egressaddr"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
@@ -587,6 +588,13 @@ func (s *Server) handleAPIPolicyPut(w http.ResponseWriter, r *http.Request) {
 // record, and the publication. A refusal says what the caller answers.
 func (s *Server) writePolicy(ctx context.Context, acct *Account, app, addr string, hold policyHolding,
 	p apppolicy.Policy, next uint64, etag, detail string) (policyReply, *doorRefusal) {
+	life, lifeErr := s.store.AppLife(acct.ID, app)
+	if lifeErr != nil || life != nil && life.DemoID != "" && (p.Demo == nil || p.Demo.ID != life.DemoID || p.Demo.Lifetime != life.Lifetime || p.Demo.ExpiresAt != life.ExpiresAt) {
+		return policyReply{}, &doorRefusal{http.StatusForbidden, demoCopy["DEMO-POLICY"]}
+	}
+	if p.Demo != nil && (life == nil || life.DemoID != p.Demo.ID || !life.Temporary()) {
+		return policyReply{}, &doorRefusal{http.StatusForbidden, demo.ErrPolicy.Error()}
+	}
 	_, done, ref := s.policyAttempt(ctx, hold)
 	done()
 	if ref != nil {
@@ -1018,6 +1026,9 @@ func (s *Server) policyOtherIncarnation(acct *Account, app string, row AppPolicy
 // gone or was recreated dropped, so no member door ever writes the object. A
 // non-zero status refuses with msg.
 func (s *Server) applyPolicyChange(ctx context.Context, acct *Account, app string, base apppolicy.Policy, req policyPutReq) (apppolicy.Policy, int, string) {
+	if base.Demo != nil || base.EgressMode != "" {
+		return base, http.StatusForbidden, demoCopy["DEMO-POLICY"]
+	}
 	p := base
 	p.EgressAllow = slices.Clone(base.EgressAllow)
 	p.Sizes = maps.Clone(base.Sizes)

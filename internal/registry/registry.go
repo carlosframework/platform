@@ -41,6 +41,11 @@ type Registry struct {
 // serves no requests and that nothing can dial (kind "sidecar" — its
 // next_due wake, via DueInstances, is its only timer wake source).
 type Route struct {
+	// Demo identity is preserved by route writers and omitted on ordinary wires.
+	DemoID        string `json:",omitempty"`
+	DemoHost      string `json:",omitempty"`
+	DemoLifetime  string `json:",omitempty"`
+	DemoExpiresAt int64  `json:",omitempty"`
 	ClaimOwnership
 
 	// WakeIncarnation is transient request state and is never persisted.
@@ -683,6 +688,10 @@ func (c addedColumn) spec() string {
 // reader stands each one's default in for a column the agent has not
 // added yet (readCols, #433).
 var routeAddedColumns = []addedColumn{
+	{Name: "demo_id", Type: "TEXT", Default: "''"},
+	{Name: "demo_host", Type: "TEXT", Default: "''"},
+	{Name: "demo_lifetime", Type: "TEXT", Default: "''"},
+	{Name: "demo_expires_at", Type: "INTEGER", Default: "0"},
 	{Name: "slug", Type: "TEXT", Default: "''"},
 	{Name: "addr", Type: "TEXT", Default: "''"},
 	{Name: "app", Type: "TEXT", Default: "''"},
@@ -1087,10 +1096,10 @@ provisioned, seed, unit, fleet_box, addrs, health, steering, gate, created_at,
 args, idle_seconds, max_run_seconds, replicas, replica, claim_incarnation, claim_stamp, claim_owner, claim_row_id, hold_op,
 good_version, good_digest, good_demand, serving_version, update_settings, build_state,
 seed_source, import_gate, runtime, rate_limit, assets_off, asset_gen, incarnation, serving_seq,
-egress_allow, size, policy_expires_at, ha, fleet_assigned, fleet_moved, fleet_label, stateless`
+egress_allow, size, policy_expires_at, ha, fleet_assigned, fleet_moved, fleet_label, stateless, demo_id, demo_host, demo_lifetime, demo_expires_at`
 
 // routeColCount is the number of names in routeCols.
-const routeColCount = 69
+const routeColCount = 73
 
 // placeholders is n comma-joined bind parameters.
 func placeholders(n int) string {
@@ -1109,7 +1118,7 @@ func scanRoute(scan func(...any) error) (Route, error) {
 		&t.Args, &t.IdleSeconds, &t.MaxRunSeconds, &t.Replicas, &rep, &t.ClaimIncarnation, &t.ClaimStamp, &t.ClaimOwner, &t.ClaimRowID, &t.HoldOp,
 		&t.GoodVersion, &t.GoodDigest, &t.GoodDemand, &t.ServingVersion, &t.UpdateSettings, &t.BuildState,
 		&t.SeedSource, &t.ImportGate, &t.Runtime, &t.RateLimit, &assetsOff, &t.AssetGen, &t.Incarnation, &t.ServingSeq,
-		&t.EgressAllow, &t.Size, &t.PolicyExpiresAt, &ha, &t.Assigned, &moved, &t.FleetLabel, &stateless)
+		&t.EgressAllow, &t.Size, &t.PolicyExpiresAt, &ha, &t.Assigned, &moved, &t.FleetLabel, &stateless, &t.DemoID, &t.DemoHost, &t.DemoLifetime, &t.DemoExpiresAt)
 	t.Stateless = stateless != 0
 	t.HA = ha != 0
 	t.Moved = moved != 0
@@ -1552,6 +1561,7 @@ func upsertRoute(db txer, t Route, guard string) error {
 INSERT INTO routes (`+routeCols+`)
 VALUES (`+placeholders(routeColCount)+`)
 ON CONFLICT(host) DO UPDATE SET
+  demo_id=excluded.demo_id, demo_host=excluded.demo_host, demo_lifetime=excluded.demo_lifetime, demo_expires_at=excluded.demo_expires_at,
   slug=excluded.slug, kind=excluded.kind, socket=excluded.socket,
   addr=excluded.addr,
   status=CASE WHEN routes.hold_op != '' THEN routes.status ELSE excluded.status END,
@@ -1608,7 +1618,7 @@ ON CONFLICT(host) DO UPDATE SET
     ELSE MAX(routes.fleet_moved, excluded.fleet_moved) END
 WHERE routes.claim_incarnation=excluded.claim_incarnation AND routes.claim_stamp=excluded.claim_stamp
 AND routes.claim_owner=excluded.claim_owner AND routes.claim_row_id=excluded.claim_row_id
-AND routes.kind <> 'forward'`+guard,
+AND routes.kind <> 'forward' AND ((routes.demo_id = '' AND routes.demo_host = '' AND routes.demo_lifetime = '' AND routes.demo_expires_at = 0) OR (routes.demo_id = excluded.demo_id AND routes.demo_host = excluded.demo_host AND routes.demo_lifetime = excluded.demo_lifetime AND routes.demo_expires_at = excluded.demo_expires_at AND routes.account = excluded.account AND routes.app = excluded.app))`+guard,
 		routeArgs(normalizeRoute(t))...)
 	if err != nil {
 		return err
@@ -1679,7 +1689,7 @@ func routeArgs(t Route) []any {
 		t.Replicas, b2iDB(t.Replica), t.ClaimIncarnation, t.ClaimStamp, t.ClaimOwner, t.ClaimRowID, t.HoldOp,
 		t.GoodVersion, t.GoodDigest, t.GoodDemand, t.ServingVersion, t.UpdateSettings, t.BuildState,
 		t.SeedSource, t.ImportGate, t.Runtime, t.RateLimit, b2iDB(t.AssetsOff), t.AssetGen, t.Incarnation, t.ServingSeq,
-		t.EgressAllow, t.Size, t.PolicyExpiresAt, b2iDB(t.HA), t.Assigned, b2iDB(t.Moved), t.FleetLabel, b2iDB(t.Stateless),
+		t.EgressAllow, t.Size, t.PolicyExpiresAt, b2iDB(t.HA), t.Assigned, b2iDB(t.Moved), t.FleetLabel, b2iDB(t.Stateless), t.DemoID, t.DemoHost, t.DemoLifetime, t.DemoExpiresAt,
 	}
 }
 
@@ -3944,7 +3954,7 @@ SELECT rowid, status, socket, addr, version, hibernate, channel, backing, tunnel
        db_path, region, fleet_box, addrs, health, gate, hold_op, import_gate, rate_limit,
        claim_incarnation, claim_stamp, claim_owner, claim_row_id,
        assets_off, asset_gen, incarnation, serving_seq,
-       host, kind, account, app, platform, fleet_label, stateless,
+       host, kind, account, app, platform, fleet_label, stateless, demo_id, demo_host, demo_lifetime, demo_expires_at,
        ` + fingerprintForwardInert + `
 FROM routes ORDER BY rowid`)
 	if err != nil {
@@ -3959,12 +3969,13 @@ FROM routes ORDER BY rowid`)
 		var claim ClaimOwnership
 		var assetGen string
 		var status, socket, addr, version, channel, backing, tunnel, dbPath, region, fleetBox, addrs, health, gate, holdOp, importGate, rateLimit string
-		var host, kind, account, app, fleetLabel string
+		var host, kind, account, app, fleetLabel, demoID, demoHost, demoLifetime string
+		var demoExpiresAt int64
 		if err := rows.Scan(&rowid, &status, &socket, &addr, &version, &hibernate,
 			&channel, &backing, &tunnel, &dbPath, &region, &fleetBox, &addrs, &health, &gate, &holdOp, &importGate, &rateLimit,
 			&claim.ClaimIncarnation, &claim.ClaimStamp, &claim.ClaimOwner, &claim.ClaimRowID,
 			&assetsOff, &assetGen, &pair.Incarnation, &pair.ServingSeq,
-			&host, &kind, &account, &app, &platform, &fleetLabel, &stateless, &forwardInert); err != nil {
+			&host, &kind, &account, &app, &platform, &fleetLabel, &stateless, &demoID, &demoHost, &demoLifetime, &demoExpiresAt, &forwardInert); err != nil {
 			return "", err
 		}
 		fmt.Fprintf(h, "%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s",
@@ -3976,6 +3987,9 @@ FROM routes ORDER BY rowid`)
 		// digest of a replaced or re-owned row matches the old one and the
 		// edge keeps serving its old map. Each is tagged and quoted.
 		fmt.Fprintf(h, "\x1fhost=%q\x1fkind=%q\x1faccount=%q\x1fapp=%q", host, kind, account, app)
+		if demoID != "" || demoHost != "" || demoLifetime != "" || demoExpiresAt != 0 {
+			fmt.Fprintf(h, "\x1fdemo=%q,%q,%q,%d", demoID, demoHost, demoLifetime, demoExpiresAt)
+		}
 		// The platform mark decides the platform-alias fold (PlatformAliasFold),
 		// and a refused source refuses its alias with it; folded only when set.
 		if stateless != 0 {

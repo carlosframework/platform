@@ -23,6 +23,10 @@ var unknownSizes sync.Map
 // non-empty name this box does not know (a newer console's size) logs once
 // per host and value and falls back too.
 func SizedLimit(rt registry.Route, fallback cgroup.Limit) cgroup.Limit {
+	if rt.IsDemo() {
+		small, _ := cgroup.SizeByName("small")
+		return small.Limit
+	}
 	if rt.Size == "" {
 		return fallback
 	}

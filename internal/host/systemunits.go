@@ -2,11 +2,14 @@ package host
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/carlosframework/platform/internal/demo"
 )
 
 // systemRecoverUnit is carlos-system-recover.service, spelled out once
@@ -74,6 +77,9 @@ func ensureSystemUnits(etcDir, lockPath string, systemctl, probe func(args ...st
 	claimSettings, settingsErr := readClaimUnitSettings(filepath.Join(etcDir, "carlos", "host.env"))
 	if settingsErr != nil {
 		logf("adopt: instance-control unit settings: %v", settingsErr)
+		if errors.Is(settingsErr, demo.ErrConfig) {
+			return
+		}
 	}
 	unitDir := filepath.Join(etcDir, "systemd", "system")
 	// systemctl answers these two in stdout and spends its EXIT STATUS on
@@ -140,12 +146,20 @@ func ensureSystemUnits(etcDir, lockPath string, systemctl, probe func(args ...st
 		logf("adopt: instance-control unit: %v", err)
 		return
 	}
-	controlChanged := settingsErr == nil && (claimSettings.enabled || bytes.Contains(installed, []byte(claimControlEnvironment))) && (err != nil || !bytes.Equal(installed, claimUnitContent(claimControlUnit, control, claimSettings)))
+	controlChanged := settingsErr == nil && (claimSettings.enabled || claimSettings.demo.BoxMode() || bytes.Contains(installed, []byte(claimControlEnvironment))) && (err != nil || !bytes.Equal(installed, claimUnitContent(claimControlUnit, control, claimSettings)))
 	dbrEnabled := parseIsEnabled(dbrEnabledOut)
 	// Dark: neither listening nor enabled for the next boot.
 	dbrDark := !*dbrActive && (dbrEnabled == nil || !*dbrEnabled)
 	dbrSettled := (dbrWant && *dbrActive) || (!dbrWant && dbrDark)
-	if !missing && !controlChanged && *isActive && isEnabled != nil && *isEnabled && *ctlActive && dbrSettled {
+	demoChanged := false
+	if settingsErr == nil {
+		demoChanged, err = installDemoUnitsIn(unitDir, claimSettings.demo)
+		if err != nil {
+			logf("adopt: demo unit settings: %v", err)
+			return
+		}
+	}
+	if !demoChanged && !missing && !controlChanged && *isActive && isEnabled != nil && *isEnabled && *ctlActive && dbrSettled {
 		return
 	}
 	if err := os.MkdirAll(unitDir, 0o755); err != nil {

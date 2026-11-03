@@ -391,9 +391,21 @@ func (s *Server) startGen(w http.ResponseWriter, r *http.Request, req request) {
 	// answer says. A failure past this point kills it and proves it empty
 	// before its files go; one that cannot prove that keeps the files and
 	// says so (statusGenUnproven).
+	if err := s.assertDemoPolicy(ctx, req.host); err != nil {
+		fail(http.StatusBadGateway, err.Error())
+		return
+	}
+	if err := s.assertDemoUnit(ctx, req.host, unit); err != nil {
+		fail(http.StatusBadGateway, err.Error())
+		return
+	}
 	startAt := time.Now()
 	if out, err := s.Systemctl(ctx, "start", unit); err != nil {
 		s.abandonGen(ctx, w, req.host, unit, "start: "+strings.TrimSpace(out+" "+err.Error()))
+		return
+	}
+	if err := s.demoCgroup(req.host, unit); err != nil {
+		s.abandonGen(ctx, w, req.host, unit, err.Error())
 		return
 	}
 	inv, err := s.Systemctl(ctx, "show", "-p", "InvocationID", "--value", unit)
@@ -704,6 +716,10 @@ func (s *Server) handleParent(w http.ResponseWriter, r *http.Request) {
 	if err != nil || !cgroup.ValidParentLimit(cgroup.Limit{MemoryMax: n}) {
 		http.Error(w, "memory_max "+strconv.Quote(q.Get("memory_max"))+" is not one tier or two", http.StatusBadRequest)
 		return
+	}
+	if s.DemoBox {
+		small, _ := cgroup.SizeByName("small")
+		n = small.Limit.MemoryMax
 	}
 	max := strconv.FormatInt(n, 10)
 	defer s.lockSliceWrites(host)()

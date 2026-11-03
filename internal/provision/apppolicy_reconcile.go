@@ -112,6 +112,14 @@ func (c appPolicyCols) expiresCol() string {
 
 // policyColsFor is rec's row's columns under r.
 func policyColsFor(r policyRead, rec Record) appPolicyCols {
+	if rec.Demo != nil {
+		cols := appPolicyCols{Known: true, Size: "small"}
+		if r.state == policyAbsentKnown && r.p != nil && r.p.Demo != nil && *r.p.Demo == *rec.Demo && r.p.EgressMode == "deny-all" {
+			cols.ExpiresAt = r.p.SignedAt.Add(apppolicy.Lifetime).Unix()
+		}
+		return cols
+	}
+
 	switch r.state {
 	case policyAbsentKnown:
 		if r.p == nil {

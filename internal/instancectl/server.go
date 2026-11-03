@@ -25,6 +25,8 @@ import (
 	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/cliflag"
 	"github.com/carlosframework/platform/internal/controlsock"
+	"github.com/carlosframework/platform/internal/demo"
+	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/version"
@@ -38,6 +40,9 @@ import (
 // UnitName/SliceName, and every allowed address comes from the egress
 // source; nothing from a request reaches systemctl as a string.
 type Server struct {
+	// DemoBox is fixed from root-owned environment at service startup.
+	DemoBox bool
+
 	ClaimStop http.Handler
 	// ClaimHeldRelease is the moves held-release route's handler (moves
 	// Task 7b), registered only when set: the host sets it with both
@@ -254,7 +259,16 @@ func runWithClaim(args []string, claim, heldRelease http.Handler, view RegistryV
 	if os.Geteuid() != 0 {
 		log.Fatal("instance-control: this is the root service behind carlos-instance-control.socket; it is not for operators")
 	}
+	cfg, cfgErr := demo.BoxConfig(os.Getenv)
+	if cfgErr != nil || cfg.BoxMode() && hostwrite.Enabled(os.Getenv) {
+		log.Fatal("instance-control: demo box configuration refused")
+	}
+	if cfg.BoxMode() {
+		// Fixed demo unit restrictions need no registry-derived allow or restart sweep.
+		egress = nil
+	}
 	s := &Server{
+		DemoBox:          cfg.BoxMode(),
 		ClaimStop:        claim,
 		ClaimHeldRelease: heldRelease,
 		Systemctl: func(ctx context.Context, args ...string) (string, error) {
@@ -433,7 +447,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /egress", s.handleEgress)
 	mux.HandleFunc("GET /egress", s.handleEgressStatus)
 	mux.HandleFunc("GET "+RootfsReadyPath, s.handleReadyRootfs)
-	return mux
+	return s.demoHandler(mux)
 }
 
 // handleEgress re-asserts one host's slice now (the agent's nudge after
@@ -679,6 +693,10 @@ func parseQuery(host string, q url.Values, v verbShape) (request, error) {
 // memory caps, and the CPU and IO shares that follow from the same tier
 // (#214 item 1). Seed, instance and sidecar share all of it.
 func (s *Server) setTier(ctx context.Context, host string, tier cgroup.Limit) error {
+	if s.DemoBox {
+		small, _ := cgroup.SizeByName("small")
+		tier = small.Limit
+	}
 	return sliceTier(ctx, s.Systemctl, host, tier)
 }
 
@@ -717,6 +735,14 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
+	}
+	if s.DemoBox {
+		if req.rootfs() || req.role != RoleRun {
+			http.Error(w, demo.ErrPolicy.Error(), http.StatusForbidden)
+			return
+		}
+		small, _ := cgroup.SizeByName("small")
+		req.tier = small.Limit
 	}
 	if req.rootfs() {
 		s.startRootfs(w, r, req)
@@ -790,8 +816,20 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "start: cancelled before it was submitted: "+err.Error(), http.StatusConflict)
 		return
 	}
+	if err := s.assertDemoPolicy(ctx, req.host); err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	if err := s.assertDemoUnit(ctx, req.host, unit); err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
 	if out, err := s.Systemctl(ctx, "start", unit); err != nil {
 		http.Error(w, "start: "+strings.TrimSpace(out+" "+err.Error()), http.StatusBadGateway)
+		return
+	}
+	if err := s.demoCgroup(req.host, unit); err != nil {
+		s.abandonUnit(ctx, w, req.host, unit, err.Error(), func(...string) error { return nil })
 		return
 	}
 	inv, err := s.Systemctl(ctx, "show", "-p", "InvocationID", "--value", unit)

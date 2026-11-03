@@ -24,6 +24,7 @@ import (
 // DEMO-LIVE-LIMIT uses a read-only pre-check before spending an attempt and
 // a five-minute retry; ReserveDemo still enforces the ceiling transactionally.
 var demoCopy = map[string]string{
+	"DEMO-POLICY":       "This demo cannot start because its required restrictions could not be verified.",
 	"DEMO-CONFIG":       "Demo settings are incomplete or inconsistent. Check the holding account, fleet and domain.",
 	"DEMO-CREATE-LIMIT": "The daily demo creation limit has been reached. Try again after 24 hours.",
 	"DEMO-LIVE-LIMIT":   "All demo places are in use. Existing demos are kept. Try again later.",

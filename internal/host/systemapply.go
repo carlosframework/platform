@@ -23,6 +23,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/cliflag"
+	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/hostfloor"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/layout"
@@ -1380,6 +1381,9 @@ func (a *systemApplier) installUnits(ctx context.Context, stagedRoot string, rem
 	claimSettings, settingsErr := readClaimUnitSettings(filepath.Join(a.etcDir, "carlos", "host.env"))
 	if settingsErr != nil {
 		a.ops.logf("system apply: instance-control unit settings: %v", settingsErr)
+		if errors.Is(settingsErr, demo.ErrConfig) {
+			return settingsErr
+		}
 	}
 	unitDir := filepath.Join(a.etcDir, "systemd", "system")
 	if err := os.MkdirAll(unitDir, 0o755); err != nil {
@@ -1423,6 +1427,11 @@ func (a *systemApplier) installUnits(ctx context.Context, stagedRoot string, rem
 			continue
 		}
 		if err := copyFileDurable(filepath.Join(stagedRoot, "etc", "systemd", "system", e.Name()), filepath.Join(unitDir, e.Name()), 0o644); err != nil {
+			return err
+		}
+	}
+	if settingsErr == nil {
+		if _, err := installDemoUnitsIn(unitDir, claimSettings.demo); err != nil {
 			return err
 		}
 	}

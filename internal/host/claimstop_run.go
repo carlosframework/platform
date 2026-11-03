@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/moves"
@@ -17,6 +18,10 @@ import (
 )
 
 func RunInstanceControl(args []string) {
+	cfg, err := demo.BoxConfig(os.Getenv)
+	if err != nil || cfg.BoxMode() && hostwrite.Enabled(os.Getenv) {
+		log.Fatal("instance-control: demo box configuration refused")
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	if err := registerProductionLaunchVerifier(); err != nil {
@@ -28,14 +33,18 @@ func RunInstanceControl(args []string) {
 			return
 		}
 	}
-	ctx, err := claimEntryContext(ctx, os.Getenv, openDeployStore)
+	ctx, err = claimEntryContext(ctx, os.Getenv, openDeployStore)
 	if err != nil {
 		log.Fatal(err)
 	}
 	if !hostwrite.Enabled(claimEntryEnv(ctx)) {
 		// Pre-claim egress (#328): the agent-written registry's columns,
 		// read-only, behind the wholly-nested rail.
-		instancectl.RunWithRegistryView(args, instancectl.RegistryView{HostApp: instanceRegistryHostApp(nil), HostRuntime: instanceRegistryHostRuntime}, newEgressAsserter(registryEgressSource(dataDir(), time.Now), registryEgressHosts(dataDir())))
+		var egress *instancectl.EgressAsserter
+		if !cfg.BoxMode() {
+			egress = newEgressAsserter(registryEgressSource(dataDir(), time.Now), registryEgressHosts(dataDir()))
+		}
+		instancectl.RunWithRegistryView(args, instancectl.RegistryView{HostApp: instanceRegistryHostApp(nil), HostRuntime: instanceRegistryHostRuntime}, egress)
 		return
 	}
 	reg, err := openServiceRegistry(filepath.Join(dataDir(), "registry.db"))

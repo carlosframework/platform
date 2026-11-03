@@ -154,7 +154,7 @@ func TombstoneBody(before []byte) ([]byte, error) {
 		return nil, err
 	}
 	out := map[string]json.RawMessage{}
-	for _, name := range []string{"schema", "host", "account", "app", "incarnation", "record_seq"} {
+	for _, name := range []string{"schema", "host", "account", "app", "incarnation", "record_seq", "demo"} {
 		if v, ok := fields[name]; ok {
 			out[name] = v
 		}

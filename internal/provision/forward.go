@@ -26,7 +26,7 @@ import (
 // FleetBox is that label, which is what PutForward stores; an unlabelled
 // row's FleetBox is the bindings pass's.
 func forwardRowFor(rec Record) registry.Route {
-	return registry.Route{
+	rt := registry.Route{
 		Host:        rec.Host,
 		Kind:        registry.KindForward,
 		Slug:        rec.Slug,
@@ -40,6 +40,8 @@ func forwardRowFor(rec Record) registry.Route {
 		FleetLabel:  rec.FleetBox,
 		FleetBox:    rec.FleetBox,
 	}
+	stampDemoRoute(&rt, rec)
+	return rt
 }
 
 // forwardCurrent reports whether existing already is want: an inert forward
@@ -49,7 +51,7 @@ func forwardRowFor(rec Record) registry.Route {
 // again, so a pass with nothing changing writes nothing (and wakes no
 // registry watcher).
 func forwardCurrent(existing, want registry.Route) bool {
-	return existing.InertForward() &&
+	return existing.DemoID == want.DemoID && existing.DemoHost == want.DemoHost && existing.DemoLifetime == want.DemoLifetime && existing.DemoExpiresAt == want.DemoExpiresAt && existing.InertForward() &&
 		existing.Status == want.Status &&
 		existing.Provisioned == want.Provisioned &&
 		existing.Slug == want.Slug &&
