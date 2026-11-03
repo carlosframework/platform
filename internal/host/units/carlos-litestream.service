@@ -27,10 +27,24 @@ PrivateTmp=yes
 PrivateDevices=yes
 RestrictAddressFamilies=AF_INET AF_INET6
 MemoryDenyWriteExecute=yes
-MemoryMax=256M
+# The default for a box whose config is not generated. `carlos ops litestream`
+# sizes both lines from the number of databases it writes and states them in a
+# drop-in (carlos-litestream.service.d/50-memory.conf), because litestream's
+# memory grows with that number: 256M held ten databases and killed the unit
+# on every start at a hundred (discussion #284). GOMEMLIMIT is three quarters
+# of the cap; Go does not read the cgroup's limit by itself.
+MemoryMax=512M
+Environment=GOMEMLIMIT=384MiB
 CPUWeight=50
+# Restart always, but back off: 2s, rising over five restarts to a minute. A
+# replicator that cannot stay up restarted every 2s for hours in #284, and its
+# two startup lines per database pushed everything else out of the journal,
+# the start of the incident included. A minute is the ceiling because every
+# second this unit is down is a second of writes with no copy off the box.
 Restart=always
 RestartSec=2
+RestartSteps=5
+RestartMaxDelaySec=60
 
 [Install]
 WantedBy=multi-user.target

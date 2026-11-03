@@ -375,7 +375,7 @@ func formatAlert(rules metrics.Rules, at time.Time, ev metrics.Event) (subject, 
 	}
 	fmt.Fprintf(&b, "this was reported at %s.\n", at.UTC().Format("2006-01-02 15:04 MST"))
 	if ev.Firing {
-		if t, ok := alerting.BoxRuleText[ev.Rule]; ok {
+		if t, ok := alerting.BoxRuleText[alertRuleKind(ev.Rule)]; ok {
 			fmt.Fprintf(&b, "%s: %s\n%s: %s\n", alerting.LabelHowLong, t.HowLong, alerting.LabelWhatToDo, t.WhatToDo)
 		}
 		b.WriteString("it will be reported again when it clears.\n")
@@ -385,12 +385,25 @@ func formatAlert(rules metrics.Rules, at time.Time, ev metrics.Event) (subject, 
 }
 
 // alertRuleName is a rule's display name, or its ID for a rule this agent
-// has no name for.
+// has no name for. A per-subject rule ("restarts@<unit>") is named by its
+// kind, with the subject after it.
 func alertRuleName(rule string) string {
-	if t, ok := alerting.BoxRuleText[rule]; ok {
-		return t.Title
+	kind, subject := metrics.SplitRule(rule)
+	t, ok := alerting.BoxRuleText[kind]
+	switch {
+	case !ok:
+		return rule
+	case subject != "":
+		return t.Title + " (" + subject + ")"
 	}
-	return rule
+	return t.Title
+}
+
+// alertRuleKind is a rule's kind: the rule itself, or a per-subject rule's
+// name without its subject.
+func alertRuleKind(rule string) string {
+	kind, _ := metrics.SplitRule(rule)
+	return kind
 }
 
 func alertSubject(ev metrics.Event) string {
@@ -403,7 +416,8 @@ func alertSubject(ev metrics.Event) string {
 // alertSentence is the lower-case "what is wrong" clause, shared by the
 // subject and the body.
 func alertSentence(ev metrics.Event) string {
-	switch ev.Rule {
+	name, subject := metrics.SplitRule(ev.Rule)
+	switch name {
 	case "disk":
 		return fmt.Sprintf("disk is %s full on %s", pct(ev.Value), ev.Box)
 	case "mem":
@@ -414,6 +428,8 @@ func alertSentence(ev metrics.Event) string {
 		return fmt.Sprintf("mail relay lag is %d seconds on %s", int64(ev.Value), ev.Box)
 	case "geoip":
 		return geoipAlertSentence(ev)
+	case "restarts":
+		return fmt.Sprintf("%s restarted %d times in %d minutes on %s", subject, int64(ev.Value), int(restartWindow.Minutes()), ev.Box)
 	case "disk_eta":
 		return fmt.Sprintf("the disk on %s is filling up", ev.Box)
 	case "engine_silent":
@@ -424,7 +440,8 @@ func alertSentence(ev metrics.Event) string {
 }
 
 func alertClearSentence(ev metrics.Event) string {
-	switch ev.Rule {
+	name, subject := metrics.SplitRule(ev.Rule)
+	switch name {
 	case "disk":
 		return fmt.Sprintf("disk is back to %s full on %s", pct(ev.Value), ev.Box)
 	case "mem":
@@ -439,13 +456,16 @@ func alertClearSentence(ev metrics.Event) string {
 		return fmt.Sprintf("the disk on %s is no longer filling up", ev.Box)
 	case "engine_silent":
 		return fmt.Sprintf("the alert engine on %s is running again", ev.Box)
+	case "restarts":
+		return fmt.Sprintf("%s has stopped restarting on %s", subject, ev.Box)
 	default:
 		return fmt.Sprintf("%s has cleared on %s", alertRuleName(ev.Rule), ev.Box)
 	}
 }
 
 func alertLevel(r metrics.Rules, rule string) (string, bool) {
-	switch rule {
+	name, _ := metrics.SplitRule(rule)
+	switch name {
 	case "disk":
 		return pct(r.DiskFrac), true
 	case "mem":
@@ -454,6 +474,8 @@ func alertLevel(r metrics.Rules, rule string) (string, bool) {
 		return pct(r.CPUFrac), true
 	case "lag":
 		return fmt.Sprintf("%d seconds", r.LagSecs), true
+	case "restarts":
+		return fmt.Sprintf("more than %d restarts in %d minutes", int64(r.RestartCount), int(restartWindow.Minutes())), true
 	}
 	return "", false
 }

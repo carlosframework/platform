@@ -248,6 +248,113 @@ func TestGeoIPReasonChangeWhileFiring(t *testing.T) {
 	}
 }
 
+// One unit's restarts rule fires above the count, holds while the unit is
+// still restarting (however slowly) or is not running, and clears only once
+// it has been quiet for a settled window and is not down. A nil reading
+// changes nothing.
+func TestRestartsRuleFiresAboveTheCountAndClearsOnlyWhenSettledAndUp(t *testing.T) {
+	r := DefaultRules()
+	t0 := time.Date(2026, 10, 13, 12, 0, 0, 0, time.UTC)
+	const ls = "carlos-litestream.service"
+	rule := RuleFor("restarts", ls)
+	one := func(u UnitRestarts) map[string]UnitRestarts { return map[string]UnitRestarts{ls: u} }
+	st := AlertState{V: 1, Box: "b"}
+
+	st, ev := Evaluate(r, st, Observation{At: t0, Restarts: one(UnitRestarts{Count: 3})})
+	if len(ev) != 0 || st.Rules[rule].Firing {
+		t.Fatalf("fired at the count, not above it: %v", ev)
+	}
+	st, ev = Evaluate(r, st, Observation{At: t0.Add(time.Minute), Restarts: one(UnitRestarts{Count: 4})})
+	if len(ev) != 1 || !ev[0].Firing || ev[0].Rule != rule || ev[0].Value != 4 {
+		t.Fatalf("above the count: %+v", ev)
+	}
+	if rs := st.Rules[rule]; !rs.Firing || !rs.FiredAt.Equal(t0.Add(time.Minute)) {
+		t.Fatalf("state after firing: %+v", rs)
+	}
+	for i, u := range []UnitRestarts{
+		{Count: 1},                            // still restarting, now once a minute
+		{Count: 0},                            // quiet, but not yet for a whole window
+		{Count: 0, Settled: true, Down: true}, // quiet because it gave up
+	} {
+		st, ev = Evaluate(r, st, Observation{At: t0.Add(time.Duration(2+i) * time.Minute), Restarts: one(u)})
+		if len(ev) != 0 || !st.Rules[rule].Firing {
+			t.Fatalf("reading %+v cleared the alert: %v", u, ev)
+		}
+	}
+	st, ev = Evaluate(r, st, Observation{At: t0.Add(6 * time.Minute)})
+	if len(ev) != 0 || !st.Rules[rule].Firing {
+		t.Fatalf("a nil reading changed the rule: %v", ev)
+	}
+	st, ev = Evaluate(r, st, Observation{At: t0.Add(16 * time.Minute), Restarts: one(UnitRestarts{Count: 0, Settled: true})})
+	if len(ev) != 1 || ev[0].Firing || ev[0].Rule != rule {
+		t.Fatalf("settled, up and quiet must clear: %+v", ev)
+	}
+	// The key stays, quiet: that is how the console reads the clear.
+	if rs, kept := st.Rules[rule]; !kept || rs.Firing || !rs.FiredAt.IsZero() {
+		t.Fatalf("state after clearing: %+v (kept %v)", rs, kept)
+	}
+	if _, ev = Evaluate(r, st, Observation{At: t0.Add(17 * time.Minute), Restarts: one(UnitRestarts{Count: 0, Settled: true})}); len(ev) != 0 {
+		t.Fatalf("a quiet rule emitted: %v", ev)
+	}
+}
+
+// Each unit has its own rule: a second unit that starts looping while the
+// first alert is up is its own page, and the first recovering does not clear
+// the second.
+func TestRestartsRuleIsPerUnit(t *testing.T) {
+	r := DefaultRules()
+	t0 := time.Date(2026, 10, 13, 12, 0, 0, 0, time.UTC)
+	relay, ls := RuleFor("restarts", "carlos-relay.service"), RuleFor("restarts", "carlos-litestream.service")
+	st := AlertState{V: 1, Box: "b"}
+
+	st, ev := Evaluate(r, st, Observation{At: t0, Restarts: map[string]UnitRestarts{
+		"carlos-relay.service":      {Count: 5},
+		"carlos-litestream.service": {Count: 0, Settled: true},
+	}})
+	if len(ev) != 1 || ev[0].Rule != relay || !ev[0].Firing {
+		t.Fatalf("relay looping: %+v", ev)
+	}
+	st, ev = Evaluate(r, st, Observation{At: t0.Add(time.Minute), Restarts: map[string]UnitRestarts{
+		"carlos-relay.service":      {Count: 6},
+		"carlos-litestream.service": {Count: 9},
+	}})
+	if len(ev) != 1 || ev[0].Rule != ls || !ev[0].Firing || ev[0].Value != 9 {
+		t.Fatalf("a second unit looping must fire its own rule: %+v", ev)
+	}
+	st, ev = Evaluate(r, st, Observation{At: t0.Add(20 * time.Minute), Restarts: map[string]UnitRestarts{
+		"carlos-relay.service":      {Count: 0, Settled: true},
+		"carlos-litestream.service": {Count: 2},
+	}})
+	if len(ev) != 1 || ev[0].Rule != relay || ev[0].Firing {
+		t.Fatalf("relay recovering must clear only relay: %+v", ev)
+	}
+	if !st.Rules[ls].Firing {
+		t.Fatalf("litestream's alert went with relay's: %+v", st.Rules)
+	}
+	// The unit is unloaded (an operator removed it): nothing left to watch.
+	_, ev = Evaluate(r, st, Observation{At: t0.Add(21 * time.Minute), Restarts: map[string]UnitRestarts{
+		"carlos-relay.service": {Count: 0, Settled: true},
+	}})
+	if len(ev) != 1 || ev[0].Rule != ls || ev[0].Firing {
+		t.Fatalf("an unloaded unit's alert must clear: %+v", ev)
+	}
+}
+
+func TestSplitRule(t *testing.T) {
+	for rule, want := range map[string][2]string{
+		"disk":                               {"disk", ""},
+		"restarts@carlos-litestream.service": {"restarts", "carlos-litestream.service"},
+		"restarts@carlos-app@shop.service":   {"restarts", "carlos-app@shop.service"},
+	} {
+		if n, s := SplitRule(rule); n != want[0] || s != want[1] {
+			t.Errorf("SplitRule(%q) = %q, %q; want %q, %q", rule, n, s, want[0], want[1])
+		}
+	}
+	if got := RuleFor("restarts", "carlos-relay.service"); got != "restarts@carlos-relay.service" {
+		t.Errorf("RuleFor = %q", got)
+	}
+}
+
 // etaObs is one disk_eta tick: a verdict and, for TrendGrowing, an ETA.
 func etaObs(at time.Time, v TrendVerdict, eta float64) Observation {
 	return Observation{At: at, DiskTrend: &v, DiskETAHours: eta}

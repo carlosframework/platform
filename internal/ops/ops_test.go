@@ -2,10 +2,13 @@ package ops
 
 import (
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -868,5 +871,237 @@ func TestLayoutJournalPresentIsLstatNotAbsent(t *testing.T) {
 	}
 	if present("b.example.com") {
 		t.Fatal("another host was reported held")
+	}
+}
+
+// The cap follows the database count: never below the unit's own default, and
+// at the one measured point (#284: 100 databases ran clean under 1G where
+// 256M killed them on every start) at least as large as the cap that held.
+func TestLitestreamMemoryMaxFollowsTheDatabaseCount(t *testing.T) {
+	for _, n := range []int{-1, 0, 1, 10, 32} {
+		if got := LitestreamMemoryMax(n); got != litestreamMemoryFloor {
+			t.Errorf("LitestreamMemoryMax(%d) = %dM, want the %dM floor", n, got>>20, int64(litestreamMemoryFloor)>>20)
+		}
+	}
+	if got := LitestreamMemoryMax(100); got < 1<<30 {
+		t.Errorf("LitestreamMemoryMax(100) = %dM, below the 1G that held 100 databases", got>>20)
+	}
+	prev := LitestreamMemoryMax(0)
+	for n := 1; n <= 2000; n++ {
+		got := LitestreamMemoryMax(n)
+		if got < prev {
+			t.Fatalf("LitestreamMemoryMax(%d) = %d, less than at %d databases (%d)", n, got, n-1, prev)
+		}
+		prev = got
+	}
+}
+
+// The unit file's default and the generator's floor are one number written in
+// two places. If they part, the drop-in either lowers a box's cap or the
+// floor stops being what an ungenerated box runs under.
+func TestLitestreamUnitDefaultIsTheFloor(t *testing.T) {
+	unit, err := os.ReadFile(filepath.Join("..", "host", "units", "carlos-litestream.service"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	floor := int64(litestreamMemoryFloor)
+	for _, want := range []string{
+		"MemoryMax=" + strconv.FormatInt(floor>>20, 10) + "M\n",
+		"Environment=GOMEMLIMIT=" + strconv.FormatInt(litestreamGoMemLimit(floor)>>20, 10) + "MiB\n",
+	} {
+		if !strings.Contains(string(unit), "\n"+want) {
+			t.Errorf("carlos-litestream.service does not carry %q", strings.TrimSpace(want))
+		}
+	}
+	if got := LitestreamMemoryDropIn(0); !strings.Contains(got, "MemoryMax="+strconv.FormatInt(floor>>20, 10)+"M\n") {
+		t.Errorf("the drop-in for an empty config does not state the floor:\n%s", got)
+	}
+}
+
+// A drop-in is a restart-worthy change, so it is written, and systemd asked to
+// re-read its units, only when the count moved the cap.
+func TestWriteMemoryDropInReloadsOnlyOnChange(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "carlos-litestream.service.d", "50-memory.conf")
+	reloads := 0
+	reload := func() error { reloads++; return nil }
+
+	_, changed, err := writeMemoryDropIn(path, dbs(100), reload)
+	if err != nil || !changed || reloads != 1 {
+		t.Fatalf("first write: changed=%v err=%v reloads=%d, want true, nil, 1", changed, err, reloads)
+	}
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"[Service]\n", "MemoryMax=1056M\n", "Environment=GOMEMLIMIT=792MiB\n"} {
+		if !strings.Contains(string(body), want) {
+			t.Errorf("drop-in for 100 databases lacks %q:\n%s", strings.TrimSpace(want), body)
+		}
+	}
+	if fi, err := os.Stat(path); err != nil || fi.Mode().Perm() != 0o644 {
+		t.Errorf("drop-in mode = %v (%v), want 0644: systemd reads it as root, operators as anyone", fi.Mode().Perm(), err)
+	}
+	if ents, _ := os.ReadDir(filepath.Dir(path)); len(ents) != 1 {
+		t.Errorf("the drop-in directory holds %d entries, want only the drop-in (no staging or marker left behind)", len(ents))
+	}
+
+	// The same count changes no byte, so it reloads nothing.
+	if _, changed, err := writeMemoryDropIn(path, dbs(100), reload); err != nil || changed || reloads != 1 {
+		t.Fatalf("same count: changed=%v err=%v reloads=%d, want false, nil, 1", changed, err, reloads)
+	}
+
+	if _, changed, err := writeMemoryDropIn(path, dbs(101), reload); err != nil || !changed || reloads != 2 {
+		t.Fatalf("one more database: changed=%v err=%v reloads=%d, want true, nil, 2", changed, err, reloads)
+	}
+}
+
+// A reload that fails must not strand the new cap on disk unloaded: every
+// later run would find the file already right and never reload it. The debt
+// is a marker beside the drop-in, so the next run reloads whatever the bytes
+// say, and reports the change once systemd has it.
+func TestWriteMemoryDropInRetriesAfterAFailedReload(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "d", "50-memory.conf")
+	pending := path + ".reload-pending"
+	reloads := 0
+	broken := func() error { reloads++; return errors.New("no systemd here") }
+	working := func() error { reloads++; return nil }
+	want := "MemoryMax=" + strconv.FormatInt(LitestreamMemoryMax(200)>>20, 10) + "M\n"
+
+	if _, changed, err := writeMemoryDropIn(path, dbs(200), broken); changed || err == nil {
+		t.Fatalf("changed=%v err=%v, want false and the reload error", changed, err)
+	}
+	if body, _ := os.ReadFile(path); !strings.Contains(string(body), want) {
+		t.Fatalf("the new cap is not on disk after a failed reload:\n%s", body)
+	}
+	if _, err := os.Stat(pending); err != nil {
+		t.Fatalf("a failed reload left no marker: %v", err)
+	}
+	// The bytes are already right, and it still reloads, twice if it has to.
+	if _, changed, err := writeMemoryDropIn(path, dbs(200), broken); changed || err == nil || reloads != 2 {
+		t.Fatalf("second failure: changed=%v err=%v reloads=%d, want false, an error, 2", changed, err, reloads)
+	}
+	if _, changed, err := writeMemoryDropIn(path, dbs(200), working); !changed || err != nil || reloads != 3 {
+		t.Fatalf("retry: changed=%v err=%v reloads=%d, want true, nil, 3", changed, err, reloads)
+	}
+	if _, err := os.Stat(pending); !os.IsNotExist(err) {
+		t.Fatalf("the marker outlived a successful reload (stat err %v)", err)
+	}
+	if _, changed, err := writeMemoryDropIn(path, dbs(200), working); changed || err != nil || reloads != 3 {
+		t.Fatalf("settled: changed=%v err=%v reloads=%d, want false, nil, 3", changed, err, reloads)
+	}
+
+	// A marker with nothing else wrong (a run stopped after systemd reloaded
+	// but before the marker went) costs one more reload and no more.
+	if err := os.WriteFile(pending, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, changed, err := writeMemoryDropIn(path, dbs(200), working); !changed || err != nil || reloads != 4 {
+		t.Fatalf("stray marker: changed=%v err=%v reloads=%d, want true, nil, 4", changed, err, reloads)
+	}
+}
+
+// Two runs must not interleave. If a second run could start while the first
+// is between its reload and removing its marker, the first would go on to
+// remove the marker the second had just left for a reload that failed, and
+// the second's cap would sit on disk unloaded for good.
+func TestWriteMemoryDropInRunsOneAtATime(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "d", "50-memory.conf")
+	second := make(chan error, 1)
+	firstReload := func() error {
+		go func() {
+			_, _, err := writeMemoryDropIn(path, dbs(300), func() error { return errors.New("no systemd here") })
+			second <- err
+		}()
+		select {
+		case err := <-second:
+			t.Errorf("a second run finished (%v) while the first was still reloading", err)
+		case <-time.After(300 * time.Millisecond):
+		}
+		return nil
+	}
+	if _, changed, err := writeMemoryDropIn(path, dbs(100), firstReload); !changed || err != nil {
+		t.Fatalf("first run: changed=%v err=%v, want true, nil", changed, err)
+	}
+	select {
+	case err := <-second:
+		if err == nil {
+			t.Fatal("the second run's reload was meant to fail")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the second run never ran after the first finished")
+	}
+	// The second run's debt is still on record, and the next run pays it.
+	if _, err := os.Stat(path + ".reload-pending"); err != nil {
+		t.Fatalf("the second run's marker is gone: %v", err)
+	}
+	reloads := 0
+	if _, changed, err := writeMemoryDropIn(path, dbs(300), func() error { reloads++; return nil }); !changed || err != nil || reloads != 1 {
+		t.Fatalf("the run after: changed=%v err=%v reloads=%d, want true, nil, 1", changed, err, reloads)
+	}
+}
+
+// dbs is a config that names n databases, for writeMemoryDropIn's count.
+func dbs(n int) func() (int, error) { return func() (int, error) { return n, nil } }
+
+// The cap is sized from the config that is on disk when the run holds the
+// lock, not from what the run counted before it queued. Run A arrives while
+// run B holds the lock; the config changes before B lets go. A must not
+// count until then, and must size the cap for what the config says then.
+func TestWriteMemoryDropInSizesFromTheConfigUnderTheLock(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "d", "50-memory.conf")
+	cfg := filepath.Join(dir, "litestream.yml")
+	write := func(n int) {
+		paths := make([]string, n)
+		for i := range paths {
+			paths[i] = "/data/db" + strconv.Itoa(i) + ".db"
+		}
+		if err := os.WriteFile(cfg, []byte(LitestreamConfig(paths, "bucket", "prefix", "eu-west-1")), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var aCounted atomic.Bool
+	aCount := func() (int, error) {
+		aCounted.Store(true)
+		return configDBCount(cfg)
+	}
+	aDone := make(chan int, 1)
+	bReload := func() error {
+		// B holds the lock. A arrives and has to wait.
+		go func() {
+			n, _, err := writeMemoryDropIn(path, aCount, func() error { return nil })
+			if err != nil {
+				t.Error(err)
+			}
+			aDone <- n
+		}()
+		time.Sleep(300 * time.Millisecond)
+		if aCounted.Load() {
+			t.Error("A counted the config while B still held the lock")
+		}
+		// The config moves on while A is still queued.
+		write(300)
+		return nil
+	}
+	write(200)
+	if n, changed, err := writeMemoryDropIn(path, func() (int, error) { return configDBCount(cfg) }, bReload); n != 200 || !changed || err != nil {
+		t.Fatalf("B: n=%d changed=%v err=%v, want 200, true, nil", n, changed, err)
+	}
+	select {
+	case n := <-aDone:
+		if n != 300 {
+			t.Fatalf("A sized the cap for %d databases, want the 300 the config named once A held the lock", n)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("A never ran")
+	}
+	body, _ := os.ReadFile(path)
+	if want := "MemoryMax=" + strconv.FormatInt(LitestreamMemoryMax(300)>>20, 10) + "M\n"; !strings.Contains(string(body), want) {
+		t.Fatalf("the cap left on disk is not the one for 300 databases:\n%s", body)
+	}
+
+	if _, _, err := writeMemoryDropIn(path, func() (int, error) { return 0, errors.New("config unreadable") }, func() error { return nil }); err == nil {
+		t.Fatal("a count that fails must fail the cap, not size it for zero databases")
 	}
 }

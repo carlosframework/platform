@@ -61,4 +61,10 @@ var BoxRuleText = map[string]RuleText{
 		HowLong:  "Until it runs again, the console sends no alerts. Each box still sends its own.",
 		WhatToDo: "Check the console service on that box and restart it if it is stuck.",
 	},
+	// restarts is per unit: a box reports it as "restarts@<unit>".
+	"restarts": {
+		Title:    "Restart loop",
+		HowLong:  "The service may be down or unreliable after repeated restarts.",
+		WhatToDo: "Read the service's journal on that box to find out why it restarted repeatedly.",
+	},
 }

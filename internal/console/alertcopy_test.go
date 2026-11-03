@@ -9,9 +9,10 @@ import (
 	"time"
 )
 
-// Every rule the console knows, and one it does not (a newer box's).
+// Every rule the console knows, one per-subject rule as a box reports it,
+// and one rule it does not know (a newer box's).
 func alertCopyRules() []string {
-	return append(slices.Sorted(maps.Keys(alertRuleLevels)), "rule_from_a_newer_box")
+	return append(slices.Sorted(maps.Keys(alertRuleLevels)), "restarts@carlos-litestream.service", "rule_from_a_newer_box")
 }
 
 // noFormatDebris fails on what a mismatched Sprintf leaves in text a person

@@ -14,7 +14,7 @@
   {{range .MetricAlerts}}
   <tr>
     <td>{{.Box}}</td>
-    <td>{{.Rule}}</td>
+    <td>{{.Rule}}{{if .Detail}} ({{.Detail}}){{end}}</td>
     <td co-neg>{{alertVal .Rule .Value}}</td>
     <td co-m-hide>{{fmtTime .FiredAt}}</td>
   </tr>

@@ -143,7 +143,7 @@ func TestMetricsLoopStoreHonorsFleetPrefix(t *testing.T) {
 	firing := 0.95
 	latest := metrics.Sample{At: at, Host: metrics.HostSample{DiskFrac: &firing}}
 	statePath := filepath.Join(t.TempDir(), "monitor", "alerts.json")
-	if err := alertTick(ctx, s, box, rules, st, latest, statePath, nil, nil, nil); err != nil {
+	if err := alertTick(ctx, s, box, rules, st, latest, alertReadings{}, statePath, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := under.Get(ctx, "fleets/pi/"+metrics.AlertKey(box)); err != nil {
@@ -222,7 +222,7 @@ func TestAlertTickPersistsPublishesAndPosts(t *testing.T) {
 		return nil
 	}
 
-	if err := alertTick(ctx, store, box, rules, st, latest, statePath, webhookSinks("http://example.test/webhook", post), nil, nil); err != nil {
+	if err := alertTick(ctx, store, box, rules, st, latest, alertReadings{}, statePath, webhookSinks("http://example.test/webhook", post), nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -248,7 +248,7 @@ func TestAlertTickPersistsPublishesAndPosts(t *testing.T) {
 	}
 
 	// Second, identical tick: already firing, no new transition -> no post.
-	if err := alertTick(ctx, store, box, rules, st, latest, statePath, webhookSinks("http://example.test/webhook", post), nil, nil); err != nil {
+	if err := alertTick(ctx, store, box, rules, st, latest, alertReadings{}, statePath, webhookSinks("http://example.test/webhook", post), nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(posts) != 1 {
@@ -274,7 +274,7 @@ func TestAlertTickWebhookFailureDoesNotBlock(t *testing.T) {
 	}
 	post := func(url string, body []byte) error { return errors.New("webhook unreachable") }
 
-	if err := alertTick(ctx, store, box, rules, st, latest, statePath, webhookSinks("http://example.test/webhook", post), nil, nil); err != nil {
+	if err := alertTick(ctx, store, box, rules, st, latest, alertReadings{}, statePath, webhookSinks("http://example.test/webhook", post), nil, nil); err != nil {
 		t.Fatalf("alertTick must not fail on a webhook error: %v", err)
 	}
 	if _, err := os.Stat(statePath); err != nil {
@@ -316,7 +316,7 @@ func TestAlertTickPersistFailureDoesNotSuppressPublish(t *testing.T) {
 		return nil
 	}
 
-	if err := alertTick(ctx, store, box, rules, st, latest, statePath, webhookSinks("http://example.test/webhook", post), nil, nil); err != nil {
+	if err := alertTick(ctx, store, box, rules, st, latest, alertReadings{}, statePath, webhookSinks("http://example.test/webhook", post), nil, nil); err != nil {
 		t.Fatalf("alertTick must not fail just because the local state write failed: %v", err)
 	}
 	if !posted {
@@ -550,7 +550,7 @@ func TestAlertTickRetriesTransitionAfterPublishFailure(t *testing.T) {
 	}
 
 	failStore := &failingPutStore{Store: release.NewDirStore(t.TempDir())}
-	if err := alertTick(ctx, failStore, box, rules, st, latest, statePath, webhookSinks("http://example.test/webhook", post), nil, nil); err == nil {
+	if err := alertTick(ctx, failStore, box, rules, st, latest, alertReadings{}, statePath, webhookSinks("http://example.test/webhook", post), nil, nil); err == nil {
 		t.Fatal("expected alertTick to return the publish error against a Put-always-fails store")
 	}
 	if st.Rules["disk"].Firing {
@@ -563,7 +563,7 @@ func TestAlertTickRetriesTransitionAfterPublishFailure(t *testing.T) {
 	// Retry with the SAME observation against a working store: the pending
 	// transition must reproduce, publish, and post again.
 	workingStore := release.NewDirStore(t.TempDir())
-	if err := alertTick(ctx, workingStore, box, rules, st, latest, statePath, webhookSinks("http://example.test/webhook", post), nil, nil); err != nil {
+	if err := alertTick(ctx, workingStore, box, rules, st, latest, alertReadings{}, statePath, webhookSinks("http://example.test/webhook", post), nil, nil); err != nil {
 		t.Fatalf("retry against a working store: %v", err)
 	}
 	if !st.Rules["disk"].Firing {
@@ -963,7 +963,7 @@ func (r *forecastRig) tick(used uint64) (fired, cleared bool) {
 	r.trend.add(metrics.DiskPoint{At: r.at, UsedBytes: used, TotalBytes: 100 * gib})
 	was := r.st.Rules["disk_eta"].Firing
 	latest := metrics.Sample{At: r.at}
-	if err := alertTick(context.Background(), r.store, r.box, r.rules, r.st, latest, r.statePath, r.sinks, r.trend, nil); err != nil {
+	if err := alertTick(context.Background(), r.store, r.box, r.rules, r.st, latest, alertReadings{}, r.statePath, r.sinks, r.trend, nil); err != nil {
 		r.t.Fatal(err)
 	}
 	now := r.st.Rules["disk_eta"].Firing
@@ -1006,7 +1006,7 @@ func TestAlertTickSinksIncidentOnly(t *testing.T) {
 	r.at = r.at.Add(time.Minute)
 	full := 0.95
 	latest := metrics.Sample{At: r.at, Host: metrics.HostSample{DiskFrac: &full}}
-	if err := alertTick(context.Background(), r.store, r.box, r.rules, r.st, latest, r.statePath, r.sinks, r.trend, nil); err != nil {
+	if err := alertTick(context.Background(), r.store, r.box, r.rules, r.st, latest, alertReadings{}, r.statePath, r.sinks, r.trend, nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(posted) != 1 || posted[0].Rule != "disk" || !posted[0].Firing {

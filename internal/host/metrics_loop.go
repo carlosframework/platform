@@ -40,7 +40,10 @@ type sampleProbes struct {
 	// (metricsOwners), read before and after units so a reading is tagged
 	// only when nothing changed during it. nil tags nothing.
 	owners func() map[string]metrics.Vouch
-	now    func() time.Time
+	// restarts is each platform unit's systemd restart counter (see
+	// restartWatch). A nil func, or a nil map from it, is "could not ask".
+	restarts func() map[string]unitRestartState
+	now      func() time.Time
 }
 
 // samplerMaxBuf hard-caps sm.buf at ~2h of 60s ticks. metricsFlush only
@@ -521,7 +524,7 @@ func pruneStaleRaw(ctx context.Context, s release.Store, box string, now time.Ti
 // rules (disk, lag; sustain 0) retry the same way, just starting from
 // their very first over-threshold tick instead of a sustain deadline.
 func alertTick(ctx context.Context, s release.Store, box string, rules metrics.Rules,
-	st *metrics.AlertState, latest metrics.Sample, statePath string,
+	st *metrics.AlertState, latest metrics.Sample, extra alertReadings, statePath string,
 	sinks *alertSinks, trend *diskTrend, beat *engineBeatWatch) error {
 
 	obs := metrics.Observation{
@@ -531,6 +534,7 @@ func alertTick(ctx context.Context, s release.Store, box string, rules metrics.R
 		DiskFrac: latest.Host.DiskFrac,
 		LagSecs:  nil, // v1: no lag reading feeds the agent loop yet
 		GeoIP:    geoIPAlertReading(latest.At),
+		Restarts: extra.restarts,
 	}
 	if trend != nil {
 		v, eta := trend.verdict(latest.At)
@@ -582,6 +586,14 @@ func alertTick(ctx context.Context, s release.Store, box string, rules metrics.R
 	}
 
 	return publishErr
+}
+
+// alertReadings are the readings alertTick takes that are not part of a
+// metrics.Sample: they describe the box's units rather than its resources,
+// and are not stored in the raw chunks. The zero value is "no reading", which
+// leaves every rule they feed exactly as it was.
+type alertReadings struct {
+	restarts map[string]metrics.UnitRestarts // see restartWatch.tick
 }
 
 // persistAlertState writes st to path as indented JSON via the repo's
@@ -691,8 +703,9 @@ func realSampleProbes(execRoot string, src unitSources, owners func() map[string
 			}
 			return mergeNested(realUnitReadings(execRoot, stamped), nestedUnitReadings(src.nestedRoot, nested, src.nestedAtStart))
 		},
-		owners: owners,
-		now:    time.Now,
+		owners:   owners,
+		restarts: platformUnitRestarts,
+		now:      time.Now,
 	}
 }
 
@@ -898,6 +911,33 @@ func metricsLoop(execRoot string, src unitSources, owners func() map[string]metr
 	// alerted is what keeps a standing refusal from paging every minute.
 	// dataDir() is the bake dir the agent hands release.BakeDir.
 	var refusals refusalWatch
+
+	// The restart watch is the one reading taken before the first sleep. It
+	// is loaded from the last run and sampled at once, so an agent that is
+	// itself restarting every minute or so still adds each restart to the
+	// count and gets a chance to say so. An agent that dies within seconds of
+	// starting cannot report on itself from the inside at all. A root-run
+	// agent keeps the watch in memory only (restartWatchFile).
+	watchFile := newRestartWatchFile(euid, restartWatchPath)
+	if watchFile.path == "" {
+		log.Printf("agent: restart watch: agent runs as root, so the watch is kept in memory only")
+	}
+	restarts := watchFile.load()
+	restartTick := func(at time.Time) alertReadings {
+		extra := alertReadings{restarts: restarts.tick(at, probes.restarts())}
+		if err := watchFile.save(restarts); err != nil {
+			log.Printf("agent: restart watch: save %s: %v", watchFile.path, err)
+		}
+		return extra
+	}
+	// A sample with no host readings: every rule but restarts sees nil and
+	// is left exactly as it was. No forecast point either. The engine beat
+	// goes in all the same: inside its grace it holds engine_silent's state,
+	// where nil would read as unarmed and clear a fire restored from disk.
+	started := time.Now()
+	if err := alertTick(ctx, s, box, rules, &st, metrics.Sample{At: started}, restartTick(started), statePath, sinks, nil, beat); err != nil {
+		log.Printf("agent: alert tick: %v", err)
+	}
 	for {
 		time.Sleep(60 * time.Second)
 		tick++
@@ -908,7 +948,7 @@ func metricsLoop(execRoot string, src unitSources, owners func() map[string]metr
 		sm.tick(probes)
 		latest := sm.buf[len(sm.buf)-1]
 		recordDiskPoint(&processDiskTrend, probes.diskBytes, latest.At)
-		if err := alertTick(ctx, s, box, rules, &st, latest, statePath, sinks, &processDiskTrend, beat); err != nil {
+		if err := alertTick(ctx, s, box, rules, &st, latest, restartTick(latest.At), statePath, sinks, &processDiskTrend, beat); err != nil {
 			log.Printf("agent: alert tick: %v", err)
 		}
 

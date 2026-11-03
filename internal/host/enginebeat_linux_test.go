@@ -75,7 +75,7 @@ func (r *beatRig) tick(at time.Time, beat *engineBeatWatch) []metrics.Event {
 	r.t.Helper()
 	before := len(r.posted)
 	if err := alertTick(context.Background(), r.store, "box-a", metrics.DefaultRules(), r.st,
-		metrics.Sample{At: at}, r.statePath, r.sinks, nil, beat); err != nil {
+		metrics.Sample{At: at}, alertReadings{}, r.statePath, r.sinks, nil, beat); err != nil {
 		r.t.Fatal(err)
 	}
 	return r.posted[before:]
