@@ -21,15 +21,22 @@
 package edge
 
 import (
+	"bytes"
+	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/plans"
@@ -59,6 +66,15 @@ const (
 	// logs — none of which approach this; the ceiling exists so a
 	// compromised box cannot make the edge buffer arbitrary memory.
 	maxStoreBodyBytes = 32 << 20
+
+	// The 2026-11-03 sophie OOM came from repeated 483 MB fleet GETs.
+	maxStoreGETsPerBox     = 2
+	maxStoreGETsPerAccount = 4
+	maxStoreGETs           = 8
+	smallGETBypass         = 1 << 20
+	storeGETWriteTimeout   = 60 * time.Second
+	storeGETRetry          = "5"
+	maxStoreGETBuffer      = release.PutFromFallbackMax
 )
 
 // storeDoor serves release.Store over HTTPS for fleet boxes (spec F1-F4).
@@ -79,6 +95,48 @@ type storeDoor struct {
 	// its credentials can never come from two different reads of the
 	// registry.
 	fleetAccount func(fleet string) (sqid string, ok bool)
+
+	getMu                  sync.Mutex
+	gets                   map[storeGETIdentity]int
+	getTotal               int
+	getAccounts            map[string]int
+	getDeadlineUnsupported sync.Once
+}
+
+type storeGETIdentity struct {
+	sqid, fleet, channel string
+}
+
+func (d *storeDoor) acquireGET(id storeGETIdentity) bool {
+	d.getMu.Lock()
+	defer d.getMu.Unlock()
+	if d.getTotal >= maxStoreGETs || d.gets[id] >= maxStoreGETsPerBox || d.getAccounts[id.sqid] >= maxStoreGETsPerAccount {
+		return false
+	}
+	if d.gets == nil {
+		d.gets = make(map[storeGETIdentity]int)
+	}
+	if d.getAccounts == nil {
+		d.getAccounts = make(map[string]int)
+	}
+	d.getAccounts[id.sqid]++
+	d.gets[id]++
+	d.getTotal++
+	return true
+}
+
+func (d *storeDoor) releaseGET(id storeGETIdentity) {
+	d.getMu.Lock()
+	defer d.getMu.Unlock()
+	d.getAccounts[id.sqid]--
+	if d.getAccounts[id.sqid] == 0 {
+		delete(d.getAccounts, id.sqid)
+	}
+	d.getTotal--
+	d.gets[id]--
+	if d.gets[id] == 0 {
+		delete(d.gets, id)
+	}
 }
 
 // ServeHTTP is the whole door. The order is load-bearing:
@@ -167,7 +225,7 @@ func (d *storeDoor) serveObject(w http.ResponseWriter, r *http.Request, sqid, fl
 			http.NotFound(w, r)
 			return
 		}
-		body, etag, err := d.store.Get(ctx, key)
+		body, etag, size, err := d.openGET(ctx, key)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				// Byte-identical to every refusal above, except for a policy
@@ -182,12 +240,35 @@ func (d *storeDoor) serveObject(w http.ResponseWriter, r *http.Request, sqid, fl
 			d.storeFailed(w, r, "get", key, err)
 			return
 		}
+		defer body.Close()
+		var dst io.Writer = w
+		var src io.Reader = body
+		if size < 0 || size > smallGETBypass {
+			id := storeGETIdentity{sqid, fleet, r.Header.Get("Carlos-Tunnel-Name")}
+			if !d.acquireGET(id) {
+				w.Header().Set("Retry-After", storeGETRetry)
+				http.Error(w, http.StatusText(http.StatusTooManyRequests), http.StatusTooManyRequests)
+				return
+			}
+			defer d.releaseGET(id)
+			rc := http.NewResponseController(w)
+			defer rc.SetWriteDeadline(time.Time{})
+			dst = &storeGETWriter{writer: w, controller: rc, door: d}
+			src = struct{ io.Reader }{body}
+		}
 		if etag != "" {
 			w.Header().Set("ETag", etag)
 		}
 		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
-		w.Write(body)
+		if size >= 0 {
+			w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+		}
+		w.WriteHeader(http.StatusOK)
+		if _, err := io.Copy(dst, src); err != nil {
+			// Abort an incomplete response, including one with no length.
+			// net/http suppresses logging for ErrAbortHandler.
+			panic(http.ErrAbortHandler)
+		}
 	case http.MethodPut:
 		if !aclWrite(sqid, fleet, key) {
 			http.NotFound(w, r)
@@ -240,6 +321,73 @@ func (d *storeDoor) serveObject(w http.ResponseWriter, r *http.Request, sqid, fl
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+type storeGETWriter struct {
+	writer      io.Writer
+	controller  *http.ResponseController
+	door        *storeDoor
+	unsupported bool
+}
+
+func (w *storeGETWriter) Write(p []byte) (int, error) {
+	if !w.unsupported {
+		if err := w.controller.SetWriteDeadline(time.Now().Add(storeGETWriteTimeout)); err != nil {
+			if !errors.Is(err, http.ErrNotSupported) {
+				return 0, err
+			}
+			w.unsupported = true
+			w.door.getDeadlineUnsupported.Do(func() {
+				slog.Debug("edge: store door: response writer does not support write deadlines")
+			})
+		}
+	}
+	return w.writer.Write(p)
+}
+
+func (d *storeDoor) openGET(ctx context.Context, key string) (io.ReadCloser, string, int64, error) {
+	body, etag, err := release.OpenObjectStreaming(ctx, d.store, key)
+	if errors.Is(err, errors.ErrUnsupported) {
+		// Legacy stores expose no bounded Get: check the returned body before
+		// serving it. Production stores implement Opener and never come here.
+		b, tag, getErr := d.store.Get(ctx, key)
+		if getErr != nil {
+			return nil, "", 0, getErr
+		}
+		if len(b) > maxStoreGETBuffer {
+			return nil, "", 0, fmt.Errorf("object exceeds buffered GET limit of %d bytes", maxStoreGETBuffer)
+		}
+		return io.NopCloser(bytes.NewReader(b)), tag, int64(len(b)), nil
+	}
+	if err != nil {
+		return nil, "", 0, err
+	}
+	size := int64(-1)
+	if sized, ok := body.(interface{ Size() int64 }); ok {
+		size = sized.Size()
+	}
+	if f, ok := body.(*os.File); ok {
+		info, statErr := f.Stat()
+		if statErr != nil {
+			f.Close()
+			return nil, "", 0, statErr
+		}
+		size = info.Size()
+		if etag == "" {
+			// DirStore.Get uses the content hash as its CAS tag. Hash the
+			// opened inode, then rewind it, keeping memory bounded.
+			hash := sha256.New()
+			if _, err = io.Copy(hash, f); err == nil {
+				_, err = f.Seek(0, io.SeekStart)
+			}
+			if err != nil {
+				f.Close()
+				return nil, "", 0, err
+			}
+			etag = fmt.Sprintf("%x", hash.Sum(nil))
+		}
+	}
+	return body, etag, size, nil
 }
 
 // serveListing is List (dirs=false) and ListDirs (dirs=true). The requested

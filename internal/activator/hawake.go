@@ -118,6 +118,27 @@ func (b *ExecBackend) IsHA(ctx context.Context, rt registry.Route) (bool, error)
 	return ha, err
 }
 
+func (b *ExecBackend) TerminationLifetime(ctx context.Context, host string) (string, error) {
+	if b.Registry == nil {
+		return "", errors.New("ha_registry_missing")
+	}
+	rt, err := b.Registry.Get(host)
+	if err != nil {
+		return "", err
+	}
+	if rt == nil {
+		return "", errors.New("ha_route_missing")
+	}
+	e, ha, err := b.isHA(ctx, *rt)
+	if err != nil {
+		return "", err
+	}
+	if !ha || e.ID == "" {
+		return "", errors.New("ha_lifetime_missing")
+	}
+	return e.ID, nil
+}
+
 // haContained is the containment admission (r3.2): nil only for a row in
 // the nested layout, not unit-backed, on a box whose nested gate passes
 // (the control channel configured and NestedOK). An HA host never runs
@@ -354,12 +375,34 @@ func (b *ExecBackend) acquireClassified(ctx context.Context, rt registry.Route) 
 	if err := b.haContained(rt); err != nil {
 		return nil, refusedUncontained(err)
 	}
+	if b.Registry != nil {
+		if err := b.Registry.AdvanceHADuty(ctx, host); err != nil {
+			return nil, err
+		}
+	}
+
 	proofs := hafresh.Proofs{SameBoxEmpty: b.sameBoxEmpty(ctx, rt), OwnerTerminated: b.ownerTerminated(ctx, rt)}
-	held, err := acquireHALease(ctx, b.Cfg.Bucket, prefix, b.Cfg.Region, hafresh.Marker{Lifetime: entry.ID}, proofs)
+	if b.TerminationProofs != nil {
+		adapter := *b.TerminationProofs
+		adapter.Observe = func(iid string, gone bool, err error) { b.reportTakeover(ctx, rt, iid, gone, err) }
+		if b.OwnerTerminated != nil {
+			proofs.OwnerTerminated = func(iid string) (bool, error) { return b.OwnerTerminated(ctx, iid) }
+		}
+		ctx = lease.WithTerminationProof(ctx, &adapter)
+	}
+	var held *lease.Held
+	if duty, ok := ctx.Value(dutyContextKey{}).(dutyRestriction); ok {
+		held, err = lease.AcquireHAForDuty(ctx, b.Cfg.Bucket, prefix, b.Cfg.Region, hafresh.Marker{Lifetime: entry.ID}, proofs, duty.allow)
+	} else {
+		held, err = acquireHALease(ctx, b.Cfg.Bucket, prefix, b.Cfg.Region, hafresh.Marker{Lifetime: entry.ID}, proofs)
+	}
 	if err != nil {
 		return nil, leaseError(err)
 	}
 	b.haWakes.set(host, haWake{ha: true, view: held.View(), entry: entry})
+	if note, ok := ctx.Value(dutyAcquiredKey{}).(func(context.Context, registry.Route, hafresh.Marker)); ok {
+		note(ctx, rt, hafresh.Marker{Lifetime: entry.ID})
+	}
 	return &execLease{held: held, defaultDB: b.pathsFor(rt).dbPath}, nil
 }
 
@@ -753,7 +796,7 @@ func (b *ExecBackend) restoreFilesClean(ctx context.Context, rt registry.Route) 
 		if b.Registry == nil {
 			return errors.New("the files manifest carries wake state and no registry is configured")
 		}
-		if err := hostfiles.ImportWake(b.Registry, host, ws); err != nil {
+		if err := hostfiles.ImportHAOrdinaryWake(b.Registry, host, ws); err != nil {
 			return err
 		}
 		// This wake replicates at the imported class (restoredReplication).

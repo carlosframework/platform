@@ -55,6 +55,10 @@ func (s *Server) measureCaps(ctx context.Context, acct *Account, l *plans.Limits
 		n, err := s.store.AccountSends(ctx, acct.Sqid, usage.DayOf(now))
 		put(capEmail, n, int64(l.EmailPerDay), err)
 	}
+	if l.PDFRendersMonth > 0 {
+		n, err := s.store.AccountPDFRenders(ctx, acct.Sqid, pdfMonthStart(now))
+		put(capPDF, n, int64(l.PDFRendersMonth), err)
+	}
 	return got, errs
 }
 

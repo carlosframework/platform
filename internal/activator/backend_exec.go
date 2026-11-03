@@ -388,6 +388,9 @@ type ExecBackend struct {
 	// HA host whose lease expired to a surviving box (hatakeover.go). Nil:
 	// no takeover, and another box's expired HA lock is always refused.
 	OwnerTerminated func(ctx context.Context, iid string) (bool, error)
+	// TerminationProofs replaces live-only takeover when the departure controller
+	// installs its verified identity resolver and shared durable proof cache.
+	TerminationProofs *lease.TerminationProofAdapter
 	// takeover is the takeover proof's log throttle (hatakeover.go).
 	takeover takeoverState
 	// sameBox is the same-box recovery's state (hasamebox.go): the hosts
@@ -3142,6 +3145,14 @@ func childEnv(fileEnv map[string]string) []string {
 		}
 		k, v, ok := strings.Cut(kv, "=")
 		if !ok {
+			continue
+		}
+		switch k {
+		case "AWS_ACCESS_KEY_ID", "AWS_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY", "AWS_SECRET_KEY", "AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN",
+			"AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "AWS_SDK_LOAD_CONFIG",
+			"AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_ARN", "AWS_ROLE_SESSION_NAME",
+			"AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_AUTHORIZATION_TOKEN", "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+			"AWS_EC2_METADATA_SERVICE_ENDPOINT", "AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE":
 			continue
 		}
 		set(k, v)

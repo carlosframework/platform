@@ -2,13 +2,18 @@ package console
 
 import (
 	"context"
+	"io"
 	"net/http"
+	"net/http/httptest"
+	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/svcrole"
 )
 
 const systemAntivirusURL = "/api/cli/system/antivirus"
@@ -176,4 +181,140 @@ func TestSystemAntivirusDisableRepairsAnUnreadableRecord(t *testing.T) {
 	if av.By != "alice@keymail.dev" {
 		t.Fatalf("by = %q, want the operator who repaired it", av.By)
 	}
+}
+
+func TestSystemPDFStatus(t *testing.T) {
+	const path = "/api/cli/system/pdf"
+	t.Run("healthy and deployment summary", func(t *testing.T) {
+		var health, version atomic.Int32
+		engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet || r.Header.Get("Authorization") != "" {
+				t.Errorf("engine request = %s, auth %q", r.Method, r.Header.Get("Authorization"))
+			}
+			switch r.URL.Path {
+			case "/health":
+				health.Add(1)
+				io.WriteString(w, `{ "status": "up" }`)
+			case "/version":
+				version.Add(1)
+				io.WriteString(w, "8.21.1\n")
+			default:
+				t.Errorf("unexpected engine path %q", r.URL.Path)
+				http.NotFound(w, r)
+			}
+		}))
+		defer engine.Close()
+		fx, token := systemArmed(t, "code-pdf-status")
+		fx.srv.cfg.PDFEngine = engine.URL
+		now := time.Now()
+		for _, row := range []pdfRenderRow{
+			{Account: fixtureAcct, App: fixtureApp, Outcome: pdfRendered, At: now},
+			{Account: "other", App: "shop", Outcome: pdfRendered, At: now},
+			{Account: fixtureAcct, App: fixtureApp, Outcome: pdfRefused, At: now},
+			{Account: fixtureAcct, App: fixtureApp, Outcome: pdfEngineError, At: now},
+			{Account: fixtureAcct, App: fixtureApp, Outcome: pdfFailed, At: now},
+			{Account: fixtureAcct, App: fixtureApp, Outcome: pdfAborted, At: now},
+			{Account: fixtureAcct, App: fixtureApp, Outcome: pdfRendered, At: now.Add(-25 * time.Hour)},
+			{Account: fixtureAcct, App: fixtureApp, Outcome: pdfRefused, At: now.Add(-25 * time.Hour)},
+			{Account: fixtureAcct, App: fixtureApp, Outcome: pdfFailed, At: now.Add(-25 * time.Hour)},
+		} {
+			if err := fx.st.RecordPDFRender(t.Context(), row); err != nil {
+				t.Fatal(err)
+			}
+		}
+		status, out := getJSON(t, fx.ts.URL+path, token)
+		want := map[string]any{"configured": true, "addr": engine.URL, "healthy": true, "version": "8.21.1", "error": "", "rendered_24h": float64(2), "refused_24h": float64(1), "failed_24h": float64(3)}
+		if status != http.StatusOK || !reflect.DeepEqual(out, want) {
+			t.Fatalf("status = %d, body = %#v; want 200, %#v", status, out, want)
+		}
+		if health.Load() != 1 || version.Load() != 1 {
+			t.Fatalf("engine requests: health=%d version=%d", health.Load(), version.Load())
+		}
+	})
+	t.Run("database error is generic", func(t *testing.T) {
+		fx, token := systemArmed(t, "code-pdf-db-error")
+		if _, err := fx.st.db.Exec(`DROP TABLE pdf_renders`); err != nil {
+			t.Fatal(err)
+		}
+		status, out := getJSON(t, fx.ts.URL+path, token)
+		if status != http.StatusInternalServerError || !reflect.DeepEqual(out, map[string]any{"error": "internal error"}) {
+			t.Fatalf("database error = %d %v, want 500 with generic error", status, out)
+		}
+	})
+	t.Run("unconfigured", func(t *testing.T) {
+		fx, token := systemArmed(t, "code-pdf-unconfigured")
+		status, out := getJSON(t, fx.ts.URL+path, token)
+		want := map[string]any{"configured": false, "addr": "", "healthy": false, "version": "", "error": "", "rendered_24h": float64(0), "refused_24h": float64(0), "failed_24h": float64(0)}
+		if status != http.StatusOK || !reflect.DeepEqual(out, want) {
+			t.Fatalf("status = %d, body = %#v; want 200, %#v", status, out, want)
+		}
+	})
+	t.Run("operator only", func(t *testing.T) {
+		var calls atomic.Int32
+		engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1) }))
+		defer engine.Close()
+		fx, token := systemArmed(t, "code-pdf-operator")
+		fx.srv.cfg.PDFEngine = engine.URL
+		fx.srv.cfg.StoreOperators = []string{"someone-else@keymail.dev"}
+		if status, out := getJSON(t, fx.ts.URL+path, token); status != http.StatusForbidden {
+			t.Fatalf("non-operator = %d %v, want 403", status, out)
+		}
+		service := serviceToken(t, fx.st, OpsAccountID, "pdf-status", fixtureApp, svcrole.Service)
+		status, out := getJSON(t, fx.ts.URL+path, service)
+		avStatus, _ := getJSON(t, fx.ts.URL+systemAntivirusURL, service)
+		if status != avStatus || status != http.StatusForbidden {
+			t.Fatalf("Service token = %d %v; antivirus = %d, want matching 403", status, out, avStatus)
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("unauthorized requests contacted engine %d times", calls.Load())
+		}
+	})
+	for _, failedPath := range []string{"/health", "/version"} {
+		t.Run(failedPath+" fails", func(t *testing.T) {
+			engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == failedPath {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				io.WriteString(w, "ok")
+			}))
+			defer engine.Close()
+			fx, token := systemArmed(t, "code-pdf-failed")
+			fx.srv.cfg.PDFEngine = engine.URL
+			status, out := getJSON(t, fx.ts.URL+path, token)
+			if status != http.StatusOK || out["configured"] != true || out["healthy"] != false || out["error"] == "" {
+				t.Fatalf("failed engine = %d %v", status, out)
+			}
+		})
+	}
+	t.Run("unreachable", func(t *testing.T) {
+		engine := httptest.NewServer(http.NotFoundHandler())
+		engine.Close()
+		fx, token := systemArmed(t, "code-pdf-unreachable")
+		fx.srv.cfg.PDFEngine = engine.URL
+		status, out := getJSON(t, fx.ts.URL+path, token)
+		if status != http.StatusOK || out["configured"] != true || out["healthy"] != false || out["error"] == "" {
+			t.Fatalf("unreachable engine = %d %v", status, out)
+		}
+	})
+	t.Run("five second budget includes version body", func(t *testing.T) {
+		engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/version" {
+				w.WriteHeader(http.StatusOK)
+				w.(http.Flusher).Flush()
+				<-r.Context().Done()
+			}
+		}))
+		defer engine.Close()
+		fx, token := systemArmed(t, "code-pdf-timeout")
+		fx.srv.cfg.PDFEngine = engine.URL
+		start := time.Now()
+		status, out := getJSON(t, fx.ts.URL+path, token)
+		if elapsed := time.Since(start); elapsed < 4*time.Second || elapsed > 7*time.Second {
+			t.Errorf("timeout took %s, want 5s", elapsed)
+		}
+		if status != http.StatusOK || out["healthy"] != false || out["error"] == "" {
+			t.Fatalf("timeout = %d %v", status, out)
+		}
+	})
 }

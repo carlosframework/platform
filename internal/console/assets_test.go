@@ -89,8 +89,8 @@ func TestParseRastrilloVersionRejectsJunk(t *testing.T) {
 // of any file and this fails. Not acceptance: it reads the embedded files.
 func TestRastrilloCopiesMatchVersion(t *testing.T) {
 	v := readRastrilloVersion(t)
-	if v.Tag != "v0.29.0" {
-		t.Errorf("tag = %q, want v0.29.0", v.Tag)
+	if v.Tag != "v0.30.2" {
+		t.Errorf("tag = %q, want v0.30.2", v.Tag)
 	}
 	entries, err := staticFS.ReadDir("static/rastrillo")
 	if err != nil {

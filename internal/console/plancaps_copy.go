@@ -19,6 +19,7 @@ var capCopy = map[string]string{
 	"cli.cap.daemon":             "this release declares the daemon capability, which keeps an app running all the time. on shared boxes apps sleep when idle, so place the app on your own boxes (a fleet) to run it, or ship it without daemon",
 	"cli.cap.always_on":          "on shared boxes apps sleep when idle, so sidecars cannot be set to stay awake. place the app on your own boxes (a fleet) to keep them running, or remove hibernate: false",
 	"cli.cap.schedule":           "on shared boxes this plan runs schedules at most every %d minutes. choose a longer interval, place the app on your own boxes (a fleet), or move to a plan that allows more",
+	"cli.cap.pdf_renders":        "this account has rendered %d PDFs this month, twice its monthly limit of %d. rendering starts again on the 1st of the UTC month, or move to a larger plan",
 	// Plans 6b: the member cap and the free-account refusal above. DRAFTS
 	// for the Luna pass.
 	"browser.cap.members":      "This plan has room for %d members. Move to a team plan to add more.",
@@ -35,9 +36,13 @@ const planCheckFailedCopy = "could not check this account's plan. Try again"
 // approved by delegation: a Luna pass on the house rules (Paul, 2026-10-25;
 // docs/superpowers/specs/LUNA-COPY-RESULT-PLANS-4A.md).
 var planNoticeCopy = map[string]string{
+	"cli.pdf_refused":      "this account has used twice its PDF allowance this month. new PDFs are refused until the 1st of the UTC month, or until it moves to a larger plan",
+	"cli.pdf_over":         "this account is over its PDF allowance: %s. at twice the allowance, new PDFs are refused until %s. move to a larger plan for more",
+	"banner.pdf_over":      "This account is over its PDF allowance: %s. At twice the allowance, new PDFs are refused until %s. Move to a larger plan for more.",
 	"usage.running_things": "%d of %d apps and instances",
 	"usage.storage":        "%s of %s object storage",
 	"usage.email":          "%d of %d emails today",
+	"usage.pdf":            "%d of %d PDFs this month",
 	"usage.bandwidth":      "%s of %s bandwidth this month",
 	"usage.awake_hours":    "%d of %d awake hours this month",
 	"banner.warn":          "This account has used %s. If it goes over, nothing changes during the grace period.",
@@ -52,6 +57,7 @@ var planNoticeCopy = map[string]string{
 	// Plans 4b: an after-grace stage in force. Approved by delegation (Luna,
 	// docs/superpowers/specs/LUNA-COPY-RESULT-PLANS-4B.md).
 	"banner.email_paused":   "Email is paused until midnight UTC: this account sent %s.",
+	"banner.pdf_refused":    "This account has used twice its PDF allowance this month. New PDFs are refused until the 1st of the UTC month, or until it moves to a larger plan.",
 	"cli.email_paused":      "email is paused until midnight utc: this account sent %s",
 	"banner.storage_denied": "New uploads to this account's storage are refused: %s. Downloads and deletes still work.",
 	"cli.storage_denied":    "new uploads to this account's storage are refused: %s. downloads and deletes still work",

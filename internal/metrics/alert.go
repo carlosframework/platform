@@ -2,7 +2,9 @@ package metrics
 
 import (
 	"math"
+	"sort"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -27,6 +29,10 @@ type Rules struct {
 	// DiskETAHold is how long the projection must stay under DiskETAHours
 	// before the rule fires.
 	DiskETAHold time.Duration // default 2 * time.Hour
+	// RestartCount is how many restarts one unit may make inside the
+	// reporter's window before that unit's restarts rule fires. It is a
+	// count, not a fraction; see UnitRestarts for what clears it.
+	RestartCount float64 // fire >, default 3
 }
 
 // DefaultRules are the thresholds shipped with the platform.
@@ -44,6 +50,7 @@ func DefaultRules() Rules {
 		// Disk forecast: fleet alerts spec §7.2.
 		DiskETAHours: 72,
 		DiskETAHold:  2 * time.Hour,
+		RestartCount: 3,
 	}
 }
 
@@ -113,6 +120,41 @@ type Observation struct {
 	// agent has already applied the 10 minute grace and staleness, so the
 	// rule has no sustain here.
 	EngineSilent *bool
+	// Restarts is every watched unit's reading, keyed by unit name. nil is
+	// "the reporter could not ask this tick" and leaves every restarts rule
+	// as it was. A unit missing from a non-nil map is no longer loaded.
+	Restarts map[string]UnitRestarts
+}
+
+// UnitRestarts is one unit's restart reading.
+type UnitRestarts struct {
+	// Count is how many times the unit restarted inside the reporter's
+	// window.
+	Count float64
+	// Settled says the reporter has watched this unit for a whole window in
+	// which it neither restarted nor was restarted by hand. Only then is a
+	// Count of 0 evidence that a loop is over.
+	Settled bool
+	// Down says systemd reports the unit failed, or between restarts. A unit
+	// that stopped restarting because it gave up has not recovered. A unit
+	// that is merely not running (a oneshot between runs, one an operator
+	// stopped) is not down.
+	Down bool
+}
+
+// restartsRule is the per-unit rule name: one unit's loop must not hide
+// another's, so each watched unit fires and clears by itself.
+const restartsRule = "restarts"
+
+// RuleFor is the rule name for one subject of a per-subject rule, e.g.
+// RuleFor("restarts", "carlos-relay.service").
+func RuleFor(name, subject string) string { return name + "@" + subject }
+
+// SplitRule undoes RuleFor: the rule's kind and what it is about. A rule
+// with no subject ("disk") comes back with an empty one.
+func SplitRule(rule string) (name, subject string) {
+	name, subject, _ = strings.Cut(rule, "@")
+	return name, subject
 }
 
 // RuleState is one rule's sustain/hysteresis bookkeeping. Since and FiredAt
@@ -139,7 +181,7 @@ type AlertState struct {
 	V         int                  `json:"v"` // 1
 	Box       string               `json:"box"`
 	UpdatedAt time.Time            `json:"updated_at"`
-	Rules     map[string]RuleState `json:"rules"` // "disk","mem","cpu","lag","geoip","disk_eta","engine_silent"
+	Rules     map[string]RuleState `json:"rules"` // "disk","mem","cpu","lag","geoip","disk_eta","engine_silent", and "restarts@<unit>" per unit
 }
 
 // Event is emitted on a firing or clearing transition — never on every
@@ -374,6 +416,45 @@ func Evaluate(r Rules, st AlertState, obs Observation) (AlertState, []Event) {
 			out.Rules["engine_silent"] = RuleState{Value: 0}
 		}
 		emit("engine_silent", *obs.EngineSilent, out.Rules["engine_silent"].Value)
+	}
+
+	// restarts, one rule per unit: a count inside a window the reporter
+	// keeps, so there is no sustain here. A unit fires above RestartCount. It
+	// clears when the reporter has seen it quiet for a whole window and it is
+	// not down, or when it is no longer loaded: a unit that has merely slowed
+	// down (systemd backs its restarts off), or stopped because it gave up,
+	// has not recovered.
+	if obs.Restarts != nil {
+		// A cleared rule stays in the map as a quiet RuleState rather than
+		// being deleted: the console learns of a clear by reading firing
+		// false, and a key that vanished would leave it believing the alert
+		// is still up. The set of platform units is small and fixed.
+		var changed []Event
+		for unit, u := range obs.Restarts {
+			rule := RuleFor(restartsRule, unit)
+			cur := out.Rules[rule]
+			switch {
+			case !cur.Firing && u.Count > r.RestartCount:
+				out.Rules[rule] = RuleState{Firing: true, Since: obs.At, FiredAt: obs.At, Value: u.Count}
+				changed = append(changed, Event{Rule: rule, Firing: true, Value: u.Count, Box: st.Box})
+			case cur.Firing && u.Count == 0 && u.Settled && !u.Down:
+				out.Rules[rule] = RuleState{}
+				changed = append(changed, Event{Rule: rule, Firing: false, Box: st.Box})
+			}
+		}
+		for rule, cur := range out.Rules {
+			name, unit := SplitRule(rule)
+			if name != restartsRule || unit == "" || !cur.Firing {
+				continue
+			}
+			if _, loaded := obs.Restarts[unit]; !loaded {
+				out.Rules[rule] = RuleState{}
+				changed = append(changed, Event{Rule: rule, Firing: false, Box: st.Box})
+			}
+		}
+		// Map order is random; the events of one tick are not.
+		sort.Slice(changed, func(i, j int) bool { return changed[i].Rule < changed[j].Rule })
+		events = append(events, changed...)
 	}
 
 	return out, events

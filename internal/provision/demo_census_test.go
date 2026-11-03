@@ -3,7 +3,7 @@ package provision
 // Demo Plan 1 guard repair: source and callers checked by the implementer.
 // This inventory records the write paths; controller review remains pending.
 func demoWriteCensusInventory() []censusEntry {
-	entries := append([]censusEntry(nil), statelessReplicasWriteCensusInventory()...)
+	entries := append([]censusEntry(nil), regionHADepartureWriteCensusInventory()...)
 	// The wrapper now only takes the locks and calls the locked writer below.
 	for i, entry := range entries {
 		if entry.File == "internal/console/hostsused.go" && entry.Unit == "Server.createRecordMarked" {
@@ -16,15 +16,15 @@ func demoWriteCensusInventory() []censusEntry {
 		// has purged it. The early continue adds no record write or key site;
 		// hub and ordinary retirement still use the existing path. Covered by
 		// TestDemoOfflineRetirementKeepsBinding; controller review remains pending.
-		{"internal/provision/reconcile.go", "Reconcile", "key-site", "key:ParseRecordKey,key:RecordKey,lit:instances", "2c4de9124c2536425cbab2336db28ea1adf0dd0120ad45fd245370ee7f014337"},
+		{"internal/provision/reconcile.go", "Reconcile", "key-site", "key:ParseRecordKey,key:RecordKey,lit:instances", "b1163c21abce59f60e0b6f513d3fc7e293a1e46d7a2739c25fe5b701273ac997"},
 		// Registers demo HTTP handlers; the instance/sidecar strings are routes.
-		{"internal/console/authcli.go", "Server.registerCLIRoutes", "key-site", "lit:instances,lit:sidecars", "033513f39cf26dc83b949fc7997f4c1eecd62f08405610b3ac9f6c529b1d0433"},
+		{"internal/console/authcli.go", "Server.registerCLIRoutes", "key-site", "lit:instances,lit:sidecars", "937f0afebcbced4ba065ddae05c2f872c73e350560769349be77aba4d78dd346"},
 		// Skips demo records before the existing typed fleet-box CAS.
 		{"internal/console/fleetrelabel.go", "Server.writeRelabels", "record-writer", "key:SetRecordFleetBox", "f560538daecde5dd2949dabc6c348e47e38640649fc73a09f13d036b019f1228"},
 		// Refuses demo mutations and the reserved fleet before the existing typed writer.
 		{"internal/console/fleets.go", "Server.placeAppTarget", "record-writer", "key:RecordsPrefix,key:SetRecordRegion", "19e3829dce8a106054bde07cb2bdfef63db586cfc1ee90eda08566b5462c2802"},
 		// Validates demo config and seeds admission reads; record-like strings are routes.
-		{"internal/console/server.go", "NewServer", "key-site", "lit:instances", "fce966e92176c71bfbc41762fafb3181418a900706268dce5eb8a698cefd066f"},
+		{"internal/console/server.go", "NewServer", "key-site", "lit:instances", "ef3787c8b69b41f5474873d311880258785a1635420059976682a9e2c94e7366"},
 		// Excludes the worker stream from request timing; names only HTTP paths.
 		{"internal/console/server.go", "consolePerfSkip", "key-site", "lit:instances", "8f4981a3b2c207f8ac834f11f9862911cb639386e0b69801b8099674c6c330b9"},
 		// Installs local unit files and refuses bad demo config; no bucket record write.

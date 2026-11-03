@@ -109,11 +109,11 @@ everything outside `ssm_parameter_arn`. It touches no other action, so
 Session Manager is unaffected. If your boxes read a parameter outside that
 pattern, widen the pattern rather than turning the deny off.
 
-Not a module: Tito's `svc/pdf` box stays in Tito's own root (`svc-pdf.tf`) — it
-is deliberately deployment-local (a stateless Gotenberg whose SG admits
-only the fleet, with *no* bucket or parameter grants; statelessness is
-imposed, not promised). Generalise it only when a second deployment
-wants one.
+Tito's hand-built `svc/pdf` box moves to `pdf-host` after Carloku proves the
+platform PDF service. Its current `svc-pdf.tf` stays in Tito's deployment
+root until that separately approved migration retires it.
+
+- `pdf-host`: one fenced Gotenberg box per deployment; set the console's `CARLOS_PDF_ADDR` from its `pdf_addr` output.
 
 ## scanner-host
 

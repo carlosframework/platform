@@ -151,7 +151,13 @@ func testColdPlacementBudgetRows(t *testing.T) {
 		if !d.Refuse {
 			t.Fatal("true holder suspect did not refuse", d)
 		}
-		coldBudget(t, a, 1, 0, 0)
+		// N-HA15: an unreachable cached holder costs one bounded re-read per
+		// suspect window; a still-held lock keeps refusing with no further read.
+		coldBudget(t, a, 2, 0, 0)
+		if d = a.call(coldCommand{Op: "forward", Snapshot: s}).Decision; !d.Refuse {
+			t.Fatal("true holder suspect stopped refusing", d)
+		}
+		coldBudget(t, a, 2, 0, 0)
 	})
 	t.Run("recovery-suspect-keeps-negative", func(t *testing.T) {
 		f := newColdPlacementProcesses(t)

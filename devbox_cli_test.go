@@ -154,9 +154,9 @@ func TestDevboxShareNameRefusals(t *testing.T) {
 		{"port not a number", nil, []string{"share", "--port", "http", "shop"},
 			"http is not a port. use a number from 1 to 65535. the link points at 127.0.0.1 on this machine\n"},
 		{"neither", nil, []string{"share", "shop"},
-			"give either --port for a dev server or --dir for a folder, not both and not neither\n"},
+			"give one of --port for a dev server, --socket for a socket or --dir for a folder\n"},
 		{"both", nil, []string{"share", "--port", "8080", "--dir", ".", "shop"},
-			"give either --port for a dev server or --dir for a folder, not both and not neither\n"},
+			"give one of --port for a dev server, --socket for a socket or --dir for a folder\n"},
 		{"dir is a file", nil, []string{"share", "--dir", file, "shop"}, file + " is not a folder\n"},
 		{"dir is missing", nil, []string{"share", "--dir", file + "-gone", "shop"}, file + "-gone is not a folder\n"},
 		{"unknown command", nil, []string{"publish"},
@@ -295,10 +295,10 @@ func TestDevboxListTable(t *testing.T) {
 	}
 	lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
 	want := [][]string{
-		{"name", "owner", "kind", "target", "age", "state"},
-		{"api", "alice", "live", fmt.Sprintf("127.0.0.1:%d", upPort), "3h", "answering"},
-		{"docs", "alice", "folder", "3h", "serving"}, // a folder's target is empty (ruling R10)
-		{"shop", "alice", "live", fmt.Sprintf("127.0.0.1:%d", downPort), "3h", "not", "answering"},
+		{"name", "owner", "kind", "target", "access", "age", "state"},
+		{"api", "alice", "live", fmt.Sprintf("127.0.0.1:%d", upPort), "tailnet", "3h", "answering"},
+		{"docs", "alice", "folder", "tailnet", "3h", "serving"}, // a folder's target is empty (ruling R10)
+		{"shop", "alice", "live", fmt.Sprintf("127.0.0.1:%d", downPort), "tailnet", "3h", "not", "answering"},
 	}
 	if len(lines) != len(want) {
 		t.Fatalf("list:\n%s", out)

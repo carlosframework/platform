@@ -193,6 +193,7 @@ func TestPlacementSnapshotIsLazy(t *testing.T) {
 			case "positive":
 				s.a.holders.set(s.rt.Host, "b")
 			case "suspect", "failed revalidation":
+				putLockFor(t, s.b, s.rt, leaseBody(t, heldByB, clk.now().Add(time.Minute)))
 				s.a.holders.set(s.rt.Host, "b")
 				s.a.holders.mu.Lock()
 				gen := s.a.holders.holders[s.rt.Host].Value.(*holderEntry).gen

@@ -132,7 +132,10 @@ func TestColdPlacementRootAgent(t *testing.T) {
 	t.Setenv("CARLOS_S3_ENDPOINT", os.Getenv("COLD_ROOT_DATA_ENDPOINT"))
 	t.Setenv("CARLOS_DEPLOYMENT_BUCKET", "")
 	data := os.Getenv("CARLOS_DATA_DIR")
-	store := release.NewDirStore(os.Getenv("CARLOS_DEPLOYMENT_DIR"))
+	var store release.Store = release.NewDirStore(os.Getenv("CARLOS_DEPLOYMENT_DIR"))
+	if strings.HasPrefix(os.Getenv("COLD_ROOT_MODE"), "departure-") {
+		store = publisher
+	}
 	reg, err := registry.Open(filepath.Join(data, "registry.db"))
 	lifecycleCheck(t, "edge registry", err)
 	defer reg.Close()
@@ -147,6 +150,9 @@ func TestColdPlacementRootAgent(t *testing.T) {
 		return activator.RecordFactsOf(*r)
 	}}
 	lease.SetSelf(hafresh.Self{Ref: ref, IID: "i-" + ref, Account: "111122223333", Region: "eu-west-1"})
+	if strings.HasPrefix(os.Getenv("COLD_ROOT_MODE"), "departure-") {
+		lease.SetSelf(departureRootSelf(ref))
+	}
 	lifecycleCheck(t, "obligation store", lease.SetObligationDir(filepath.Join(data, "obligations")))
 	files, err := newProductionFilesStore(t.Context(), cfg.Bucket, cfg.Region)
 	lifecycleCheck(t, "files store", err)
@@ -202,6 +208,10 @@ func TestColdPlacementRootAgent(t *testing.T) {
 		pages = append(pages, coldRootPage{level, subject, body})
 		return nil
 	})
+	var departureHandler http.Handler
+	if strings.HasPrefix(os.Getenv("COLD_ROOT_MODE"), "departure-") {
+		departureHandler = departureRootWire(t, ref, svc, eb, reg, store)
+	}
 	svc.Start()
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -211,6 +221,10 @@ func TestColdPlacementRootAgent(t *testing.T) {
 	meter := edge.NewUsageMeter()
 	observer := &coldRootAnalytics{}
 	admin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if departureHandler != nil && strings.HasPrefix(r.URL.Path, "/departure/") {
+			departureHandler.ServeHTTP(w, r)
+			return
+		}
 		switch r.URL.Path {
 		case "/refresh":
 			coldRootRefresh(t, activeEdge)
@@ -256,7 +270,7 @@ func coldRootControlClient(t *testing.T, ref string) *instancectl.Client {
 	t.Helper()
 	const relay = "/run/carlos/cold-root-control.sock"
 	client := instancectl.NewClient(controlsock.Path)
-	if ref == "sophie" {
+	if ref != "leo" {
 		client.Dial = func(ctx context.Context, _ string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, "unix", relay)
 		}
@@ -783,6 +797,9 @@ func newColdRootHarness(t *testing.T, mode string) *coldRootHarness {
 	lifecycleCheck(t, "fixture daemon reload", err)
 	coldRootProbeFixtures(t, uid, gid)
 	coldRootPrepareView(t, store, mode)
+	if strings.HasPrefix(mode, "departure-") {
+		departureRootIdentities(t, store)
+	}
 	lifecycleCheck(t, "fault publication owner", filepath.Walk(lifecycleHome+"/deployment/control", func(path string, _ os.FileInfo, err error) error {
 		if err != nil {
 			return err

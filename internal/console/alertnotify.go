@@ -37,6 +37,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/carlosframework/platform/internal/alerting"
+	"github.com/carlosframework/platform/internal/metrics"
 )
 
 const (
@@ -193,6 +194,14 @@ var alertCopy = map[string]string{
 	"rule.engine_silent.how_long":   alerting.BoxRuleText["engine_silent"].HowLong,
 	"rule.engine_silent.what_to_do": alerting.BoxRuleText["engine_silent"].WhatToDo,
 
+	// restarts is per unit ("restarts@<unit>"): the title names the unit
+	// (alertRuleTitle), so the what names only the box.
+	"rule.restarts.title":      alerting.BoxRuleText["restarts"].Title,
+	"rule.restarts.what":       "A platform service on %s has restarted repeatedly.",
+	"rule.restarts.what.none":  "A platform service has restarted repeatedly.",
+	"rule.restarts.how_long":   alerting.BoxRuleText["restarts"].HowLong,
+	"rule.restarts.what_to_do": alerting.BoxRuleText["restarts"].WhatToDo,
+
 	"rule.box_silent.title":      "Box silent",
 	"rule.box_silent.what":       "%s has stopped reporting.",
 	"rule.box_silent.what.none":  "A box has stopped reporting.",
@@ -258,12 +267,19 @@ var alertCopy = map[string]string{
 }
 
 // alertRuleTitle is rule's display name. A rule this console has no name for
-// (a newer box's) keeps its ID, which is honest and never empty.
+// (a newer box's) keeps its ID, which is honest and never empty. A
+// per-subject rule ("restarts@<unit>") is its kind's name with the subject
+// after it, so every line that names the rule names the unit too.
 func alertRuleTitle(rule string) string {
-	if t, ok := alertCopy["rule."+rule+".title"]; ok {
-		return t
+	kind, subject := metrics.SplitRule(rule)
+	t, ok := alertCopy["rule."+kind+".title"]
+	switch {
+	case !ok:
+		return rule
+	case subject != "":
+		return t + " (" + subject + ")"
 	}
-	return rule
+	return t
 }
 
 // alertHeadline is n's one line. A message with no member to name uses the

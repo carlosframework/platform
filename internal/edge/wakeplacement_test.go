@@ -91,7 +91,7 @@ func TestWakeSnapshotCompatibility(t *testing.T) {
 		})
 	}
 	wantWakeRefs(t, wakeMap(t, wakeFile("self"), wakeFile("peer")), "peer", "self")
-	for _, field := range []string{"data_bucket", "secrets_key_fp", "region", "placement", "generation", "capabilities", "hibernation_configured"} {
+	for _, field := range []string{"data_bucket", "secrets_key_fp", "region", "generation", "capabilities", "hibernation_configured"} {
 		t.Run("own-missing-"+field, func(t *testing.T) {
 			own := wakeFile("self")
 			delete(own, field)
@@ -111,6 +111,50 @@ func TestWakeSnapshotCompatibility(t *testing.T) {
 	var nilMap *homeMap
 	if s := nilMap.wakeSnapshot(wakeRoute, wakeNow); s.Usable {
 		t.Fatal("nil map usable")
+	}
+}
+
+// TestWakeSnapshotHomePlacement pins the home region: its boxes run with
+// CARLOS_REGION unset, so their files omit "placement". That is a placement
+// scope of its own, matched exactly, not missing identity.
+func TestWakeSnapshotHomePlacement(t *testing.T) {
+	home := func(ref string) map[string]any {
+		f := wakeFile(ref)
+		delete(f, "placement")
+		return f
+	}
+	explicitEmpty := home("peer")
+	explicitEmpty["placement"] = ""
+	wantWakeRefs(t, wakeMap(t, home("self"), home("peer")), "peer", "self")
+	wantWakeRefs(t, wakeMap(t, home("self"), explicitEmpty), "peer", "self")
+	// A placed box and a home box are different scopes, in both directions.
+	wantWakeRefs(t, wakeMap(t, home("self"), wakeFile("peer")), "self")
+	placedSelf := wakeMap(t, wakeFile("self"), home("peer"))
+	if s := placedSelf.wakeSnapshot(wakeRoute, wakeNow); !s.Usable || !reflect.DeepEqual(wakeRefs(s), []string{"self"}) {
+		t.Fatalf("placed self took a home peer: %+v", s)
+	}
+	// Everything else still declines toward Base for a home box.
+	for _, field := range []string{"data_bucket", "secrets_key_fp", "region", "capabilities"} {
+		own := home("self")
+		delete(own, field)
+		if s := wakeMap(t, own, home("peer")).wakeSnapshot(wakeRoute, wakeNow); s.Usable {
+			t.Fatalf("home box missing %s usable: %+v", field, s)
+		}
+	}
+	// An explicit null is malformed, not the home scope: own null is
+	// unusable but keeps its safety denial, a null peer is excluded.
+	nullSelf := home("self")
+	nullSelf["placement"] = nil
+	nullSelf["draining"] = true
+	if s := wakeMap(t, nullSelf, home("peer")).wakeSnapshot(wakeRoute, wakeNow); s.Usable || !s.LocalDenied {
+		t.Fatalf("own null placement: %+v", s)
+	}
+	nullPeer := home("peer")
+	nullPeer["placement"] = nil
+	wantWakeRefs(t, wakeMap(t, home("self"), nullPeer), "self")
+	// The holder decoder still reads a null placement as before.
+	if _, err := parseEdgesFile("control/edges/x.json", wakeBody(t, nullPeer)); err != nil {
+		t.Fatalf("holder decoder refused null placement: %v", err)
 	}
 }
 

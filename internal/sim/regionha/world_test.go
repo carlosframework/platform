@@ -712,6 +712,8 @@ func runSeed(seed int64, verbose bool) *world {
 		w.doStep()
 	}
 	w.final()
+	scenarios := []string{"held", "released", "scanner-death", "duplicate-import", "lost-event", "unsynced", "future", "sequential", "coverage", "pool", "missing-edges", "interim", "delete-denied", "inventory", "fixed", "early"}
+	runDutyScenario(w, scenarios[int(seed)%len(scenarios)], seed)
 	return w
 }
 

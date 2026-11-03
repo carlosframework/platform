@@ -38,6 +38,7 @@ type Limits struct {
 	StorageSelfServe    bool   `json:"storage_self_serve,omitempty"`
 	EmailPerDay         int    `json:"email_per_day,omitempty"`
 	BandwidthBytesMonth int64  `json:"bandwidth_bytes_month,omitempty"`
+	PDFRendersMonth     int    `json:"pdf_renders_month,omitempty"`
 	CustomDomains       bool   `json:"custom_domains,omitempty"`
 	Fleets              bool   `json:"fleets,omitempty"`
 	MinScheduleSeconds  int    `json:"min_schedule_seconds,omitempty"`
@@ -230,7 +231,7 @@ func (c *Catalog) validate() error {
 func (l Limits) nonNegative() error {
 	if l.RunningThings < 0 || l.SidecarsPerApp < 0 || l.IdleSeconds < 0 || l.AwakeHoursMonth < 0 ||
 		l.DiskBytes < 0 || l.StorageBytes < 0 || l.EmailPerDay < 0 || l.BandwidthBytesMonth < 0 ||
-		l.MinScheduleSeconds < 0 || l.HistoryDays < 0 ||
+		l.MinScheduleSeconds < 0 || l.HistoryDays < 0 || l.PDFRendersMonth < 0 ||
 		l.RateClientShare < 0 || l.RatePerSecond < 0 || l.RateBurst < 0 {
 		return errors.New("limits may not be negative")
 	}
@@ -323,6 +324,7 @@ func (c *Catalog) Effective(plan string, packs map[string]int, sponsored *Limits
 	l.StorageBytes = clamp(l.StorageBytes, ce.StorageBytes)
 	l.EmailPerDay = clamp(l.EmailPerDay, ce.EmailPerDay)
 	l.BandwidthBytesMonth = clamp(l.BandwidthBytesMonth, ce.BandwidthBytesMonth)
+	l.PDFRendersMonth = clamp(l.PDFRendersMonth, ce.PDFRendersMonth)
 	l.IdleSeconds = clamp(l.IdleSeconds, ce.IdleSeconds)
 	l.RateClientShare = clampRate(l.RateClientShare, ce.RateClientShare)
 	l.RatePerSecond = clampRate(l.RatePerSecond, ce.RatePerSecond)
@@ -361,6 +363,7 @@ func (l Limits) generous(o Limits) Limits {
 	l.StorageBytes = max(l.StorageBytes, o.StorageBytes)
 	l.EmailPerDay = max(l.EmailPerDay, o.EmailPerDay)
 	l.BandwidthBytesMonth = max(l.BandwidthBytesMonth, o.BandwidthBytesMonth)
+	l.PDFRendersMonth = max(l.PDFRendersMonth, o.PDFRendersMonth)
 	l.HistoryDays = max(l.HistoryDays, o.HistoryDays)
 	l.RateClientShare = generousRate(l.RateClientShare, o.RateClientShare)
 	l.RatePerSecond = generousRate(l.RatePerSecond, o.RatePerSecond)

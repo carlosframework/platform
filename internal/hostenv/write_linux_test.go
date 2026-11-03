@@ -4,8 +4,10 @@ package hostenv
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -113,4 +115,63 @@ func safeDir(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return dir
+}
+
+func TestDepartureHostEnvKeys(t *testing.T) {
+	env := today()
+	env["CARLOS_HA_FIXED_BOX_IDENTITIES"] = `{"peer":"i-1123456789abcdef0", "other":"i-2123456789abcdef0"}`
+	env["CARLOS_TERMINATION_QUEUE_URL"] = "https://sqs.eu-west-1.amazonaws.com/123456789012/terminations"
+	p := &fakeParams{vals: map[string]string{}}
+	if _, err := Seed(t.Context(), p, "example", "ie", env); err != nil {
+		t.Fatal(err)
+	}
+	body, err := Fetch(t.Context(), p, "example", "ie")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := withHostEnvRoot(t)
+	if err = writeHostEnv(root, body); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "etc", "carlos", "host.env")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Parse(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"CARLOS_HA_FIXED_BOX_IDENTITIES", "CARLOS_TERMINATION_QUEUE_URL"} {
+		if !Allowed(key) || got[key] != env[key] {
+			t.Fatalf("key=%s got=%q", key, got[key])
+		}
+	}
+	cmd := exec.Command("bash", "--noprofile", "--norc", "-c", `. "$1"; printf '%s' "$CARLOS_HA_FIXED_BOX_IDENTITIES"`, "host-env", path)
+	output, err := cmd.Output()
+	if err != nil || string(output) != env["CARLOS_HA_FIXED_BOX_IDENTITIES"] {
+		t.Fatalf("shell parse: %q %v", output, err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Fatalf("mode=%v", info.Mode())
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || int(stat.Uid) != os.Geteuid() {
+		t.Fatalf("owner=%v", info.Sys())
+	}
+}
+
+func TestDepartureHostEnvRejectsUnsafeBindings(t *testing.T) {
+	for _, raw := range []string{`null`, `[]`, `{"peer":"$(id)"}`, `{"peer":"i-1123456789abcdef0'"}`, "{\n\"peer\":\"i-1123456789abcdef0\"}", `{"peer/other":"i-1123456789abcdef0"}`, `{"peer":"wrong"}`} {
+		if _, err := Render(map[string]string{"CARLOS_HA_FIXED_BOX_IDENTITIES": raw}); err == nil {
+			t.Errorf("accepted %q", raw)
+		}
+	}
+	if _, err := Render(map[string]string{"CARLOS_HIBERNATE_PREFIX": `{"peer":"i-1123456789abcdef0"}`}); err == nil {
+		t.Fatal("JSON exception escaped its key")
+	}
 }

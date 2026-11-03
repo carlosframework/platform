@@ -20,8 +20,8 @@ import (
 // use, so it shows as not known, never as its old figure or as zero.
 // Disk is a per-app limit nothing measures centrally: its limit alone.
 
-// usageCaps are the caps the page shows, in order: the ones a pack raises.
-var usageCaps = []capID{capRunningThings, capStorage, capEmail, capBandwidth}
+// usageCaps are the caps the page shows, in order.
+var usageCaps = []capID{capRunningThings, capStorage, capEmail, capBandwidth, capPDF}
 
 // billingUse is a use beside a limit as the page shows it. Level is ""
 // below 80% of the limit, "warn" from 80% up to it, "over" past it.
@@ -37,8 +37,7 @@ type billingUsageRow struct {
 
 // billingUsageView is the account's usage on the page. AsOf is the "Usage
 // as of" line, at the oldest measurement shown. Rows is the summary's
-// list, set only when no pack row carries the usage (a member, or a page
-// with no packs to change).
+// list, for usage no pack row carries.
 type billingUsageView struct {
 	AsOf string
 	Rows []billingUsageRow
@@ -80,6 +79,8 @@ func capLimit(l plans.Limits, c capID) int64 {
 		return int64(l.EmailPerDay)
 	case capBandwidth:
 		return l.BandwidthBytesMonth
+	case capPDF:
+		return int64(l.PDFRendersMonth)
 	}
 	return 0
 }
@@ -126,6 +127,9 @@ func useOfLimit(used map[capID]int64, c capID, limit int64) *billingUse {
 	if limit == sponsorMost {
 		// No limit to be "of": the launch sponsorship's figure.
 		return &billingUse{Text: fmt.Sprintf(billingCopy["usage.you_use"], capAmount(c, n))}
+	}
+	if c == capPDF {
+		return &billingUse{Text: fmt.Sprintf(billingCopy["usage.pdf"], n, limit), Level: useLevel(c, n, limit)}
 	}
 	return &billingUse{Text: fmt.Sprintf(billingCopy[key], capAmount(c, n), capAmount(c, limit)), Level: useLevel(c, n, limit)}
 }
@@ -183,12 +187,16 @@ func addUsage(v *billingView, cat *plans.Catalog, rows []capState, members int, 
 	if v.Change != nil {
 		packs(v.Change.Packs)
 	}
-	if !inPacks {
+	if !inPacks || v.limits.PDFRendersMonth > 0 {
 		// No pack row carries it (a member, or no packs to change): the
 		// summary lists it instead.
 		labels := map[capID]string{capRunningThings: "usage.label.running", capStorage: "usage.label.storage",
-			capEmail: "usage.label.email", capBandwidth: "usage.label.bandwidth"}
+			capEmail: "usage.label.email", capBandwidth: "usage.label.bandwidth", capPDF: "usage.label.pdf"}
 		for _, c := range usageCaps {
+			// PDFs have no pack row, so their usage always belongs in the summary.
+			if inPacks && c != capPDF {
+				continue
+			}
 			if use := useOfLimit(used, c, capLimit(*v.limits, c)); use != nil {
 				u.Rows = append(u.Rows, billingUsageRow{Label: billingCopy[labels[c]], Use: use})
 			}

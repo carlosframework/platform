@@ -151,6 +151,22 @@ Add one A record, by hand, once: *.devbox.example.com pointing at this machine's
 *.devbox.example.com.  300  IN  A  100.64.0.10
 ```
 
+## Visitor identity and private links
+
+The service tells each link's upstream who is visiting, in the Carlos-Visitor-Login, Carlos-Visitor-Name and Carlos-Visitor-Node headers. It removes any a visitor sends, so a tool behind a link can trust them.
+
+Tailscale names a device's owner, not the person using it. So a visit from this machine, or from any node listed in CARLOS_DEVBOX_SHARED_NODES, carries no identity, and a link shared with --allow refuses it.
+
+Add every other shared machine, such as another devbox, to CARLOS_DEVBOX_SHARED_NODES in the environment file, as machine names separated by commas.
+
+```sh
+CARLOS_DEVBOX_SHARED_NODES=devbox-2
+```
+
+The service user asks tailscaled who each visitor is. If it cannot, every visitor is anonymous, and links shared with --allow refuse everyone.
+
+The service creates /run/carlos-devbox/sockets when it starts. Any account can create a socket there, but nobody can list the folder, and only a socket's owner can remove it.
+
 ## Check that it works
 
 - [ ] As an ordinary user, then again as an agent account, run a dev server on 127.0.0.1, publish it, open the link from another device on the tailnet, and see an edit appear through live reload.
@@ -181,6 +197,20 @@ Add one A record, by hand, once: *.devbox.example.com pointing at this machine's
   ls /var/lib/carlos-devbox/certs
   journalctl -u carlos-devbox | grep -i acme
   ss -ltnp | grep carlos
+  ```
+
+- [ ] Share a socket link and open it from another device. Check that another account on this machine cannot connect to the socket.
+
+  ```sh
+  carlos devbox share --socket /run/carlos-devbox/sockets/shop.sock shop
+  curl --unix-socket /run/carlos-devbox/sockets/shop.sock http://localhost/
+  ```
+
+- [ ] Share a link with --allow and your own login. Check that it opens from your own device and shows the private page from a browser on this machine.
+
+  ```sh
+  carlos devbox share --socket /run/carlos-devbox/sockets/shop.sock --allow alice@github shop
+  carlos devbox list --allowed
   ```
 
 A dev server that checks the Host header needs the devbox domain added once per project. In Vite that is server.allowedHosts, and in Rails it is config.hosts.

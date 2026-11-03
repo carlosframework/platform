@@ -13,7 +13,7 @@ internal/activator/demo_durability.go:retainDatabase	Reads IsDemo and the option
 internal/activator/escrow.go:ExecBackend.escrowEligibleAt	Reads IsDemo and excludes marked routes before escrow eligibility.
 internal/activator/hafiles.go:ExecBackend.openHostFiles	Reads IsDemo and refuses before opening the HA files store/publisher.
 internal/activator/hasecrets.go:ExecBackend.haHostNow	Reads IsDemo and local shape before remembered HA state or record queries.
-internal/activator/hawake.go:ExecBackend.acquireClassified	Reads demo shape/layout and takes the existing legacy renewing lease for demos; never falls through to HA acquisition.
+internal/activator/hawake.go:ExecBackend.acquireClassified	Reads demo shape/layout and takes the existing legacy renewing lease for demos; never falls through to HA acquisition. Merge integration against origin/main 9bd45488 retains main's HA duty/termination proof wiring after the demo legacy-lease branch; the added whole-route passes are main's existing checks.
 internal/activator/hawake.go:ExecBackend.isHA	Reads IsDemo and local shape; demos do not read HA lifetime/record state.
 internal/activator/rootfsdb.go:ExecBackend.PlaceRootfsDB	Retains rootfs-only admission and delegates the existing placement reads to placeEmptyDB.
 internal/activator/rootfsdb.go:ExecBackend.placeEmptyDB	Moved placeholder implementation: same nested path checks, private empty SQLite creation, no-follow temp opens, identity/content reads and no-replacement rename; now shared by demo initialization.
@@ -44,10 +44,10 @@ internal/domains/reconcile.go:firstReadyUpstream	Reads IsDemo on the already-lis
 internal/edge/demo.go:Edge.demoRouteOK	Reads route identity, demo descriptor, placement, runtime, paths, assignment and current time; refuses unsupported/mismatched/expired demo routes and ordinary routes on the reserved fleet/account.
 internal/edge/demo.go:Edge.filterDemoRoutes	Reads the already-listed routes and constructed upstream map; prevents aliases, prefix overrides and unmarked socket-sharing routes from reaching demos.
 internal/edge/demo.go:Edge.lookupDemoAware	Reads the current map and config; reserved names require an exact eligible route rather than a catch-all.
-internal/edge/edge.go:Edge.Reload	Checks demo route eligibility and filters the final folded map using the existing registry listing; no new registry or store query.
+internal/edge/edge.go:Edge.Reload	Checks demo route eligibility and filters the final folded map using the existing registry listing; no new registry or store query. Merge resolution against origin/main 9bd45488 retains main's devbox proxy hooks (reading the existing route Socket) alongside demo filtering; no additional registry query.
 internal/edge/edge.go:RunWithActivatorReady	Logs the combined explicit wildcard parents through demoWildcardDomains; no new watcher or read loop.
 internal/edge/wildcard.go:newWildcardFromEnv	Includes the configured demo domain in the existing wildcard manager's explicit parent input.
-internal/host/agent.go:runAgent	Passes the existing registry, data store and hibernation prefix into the demo worker, and the existing instance-control client into the demo before-exec hook. No alternate data store or polling loop.
+internal/host/agent.go:runAgent	Passes the existing registry, data store and hibernation prefix into the demo worker, and the existing instance-control client into the demo before-exec hook. No alternate data store or polling loop. Merge resolution against origin/main 9bd45488 retains main's HA departure controller, lifecycle and duty wiring alongside the demo data store and worker; no read site added by the resolution.
 internal/host/bootstrap.go:bootstrapWith	Uses demo settings from the existing host.env parser; refuses malformed demo config and installs the fixed template drop-ins.
 internal/host/claimstop_run.go:RunInstanceControl	Wires demo registry views and existing root release/adoption guard into instance control.
 internal/host/claimstop_run.go:instanceDemoPurgeGuard	Uses existing root release/census state and adopt-pass lock before root deletion.
@@ -78,7 +78,7 @@ internal/provision/demo_policy.go:PolicyCache.AssertDemoRoute	Reads route identi
 internal/provision/demo_policy.go:stampDemoRoute	Copies public descriptor fields from the already-read record into the route; no new external read.
 internal/provision/forward.go:forwardCurrent	Reads the four demo route fields when deciding whether the forward row needs rewriting.
 internal/provision/forward.go:forwardRowFor	Copies the public descriptor into a forward row; no new external read.
-internal/provision/reconcile.go:Reconcile	Keeps local demo rows for signed cleanup instead of deleting the binding on record absence or trash; normal/hub paths unchanged.
+internal/provision/reconcile.go:Reconcile	Keeps local demo rows for signed cleanup instead of deleting the binding on record absence or trash; normal/hub paths unchanged. Merge integration against origin/main 9bd45488 retains main's HA departure inventory scan and family-completeness reporting alongside the early local-demo retention guard; existing record reads retained.
 internal/provision/reconcile.go:RouteFor	Reads the record descriptor, carries it onto the route, and gives demos nested paths; no new external read.
 internal/provision/reconcile.go:convergeOwned	Compares existing route descriptor to record descriptor before any ordinary convergence; refuses identity loss or change.
 internal/provision/reconcile.go:shapeMismatch	Compares all four demo identity fields before adoption, including partial or removed identity.

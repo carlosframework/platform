@@ -428,13 +428,24 @@ func customerKey(sqid string, attempt int) string {
 	return fmt.Sprintf("customer:%s:%d", sqid, attempt)
 }
 
+type customerSetup struct {
+	Details  billing.CustomerDetails
+	Currency string
+}
+
 // ensureCustomerLocked is the account's provider customer, created if
 // needed. An attempt already stored and not bound is finished first, by
 // resending its bytes while recoveryEligible; one that is over is replaced by
 // a new attempt with a new key. A new attempt is prepared and stored, with
 // its provider-time stamp, before its first send; with no provider time
 // nothing is stored or sent. Only a definite answer is bound.
-func (s *Server) ensureCustomerLocked(h billingHold, ctx context.Context, acct *Account, now time.Time) (string, error) {
+func (s *Server) ensureCustomerLocked(h billingHold, ctx context.Context, acct *Account, now time.Time, setup ...customerSetup) (string, error) {
+	var currency string
+	var details []billing.CustomerDetails
+	if len(setup) > 0 {
+		currency = setup[0].Currency
+		details = []billing.CustomerDetails{setup[0].Details}
+	}
 	b, err := s.store.BillingAccount(acct.ID)
 	if err != nil {
 		return "", err
@@ -443,6 +454,11 @@ func (s *Server) ensureCustomerLocked(h billingHold, ctx context.Context, acct *
 		b = &billingAccount{AccountID: acct.ID, PaidPacks: map[string]int{}}
 	}
 	if b.Customer != "" {
+		if currency != "" {
+			if err := s.store.SetBillingCustomer(acct.ID, b.Customer, now, currency); err != nil {
+				return "", err
+			}
+		}
 		return b.Customer, nil
 	}
 	started := 0
@@ -453,11 +469,11 @@ func (s *Server) ensureCustomerLocked(h billingHold, ctx context.Context, acct *
 				return "", errCheckoutFailed
 			}
 			started++
-			if err := s.startCustomerLocked(h, ctx, acct, b); err != nil {
+			if err := s.startCustomerLocked(h, ctx, acct, b, details...); err != nil {
 				return "", err
 			}
 		}
-		out, err := s.sendCustomerLocked(h, ctx, acct, b, recovering, handlerRetries, now)
+		out, err := s.sendCustomerLocked(h, ctx, acct, b, recovering, handlerRetries, now, currency)
 		if err != nil {
 			return "", err
 		}
@@ -474,7 +490,7 @@ func (s *Server) ensureCustomerLocked(h billingHold, ctx context.Context, acct *
 
 // startCustomerLocked prepares the next customer attempt and stores it on
 // the billing row with its provider-time stamp, before anything is sent.
-func (s *Server) startCustomerLocked(h billingHold, ctx context.Context, acct *Account, b *billingAccount) error {
+func (s *Server) startCustomerLocked(h billingHold, ctx context.Context, acct *Account, b *billingAccount, details ...billing.CustomerDetails) error {
 	_ = h
 	if err := s.requireBillingReady(); err != nil {
 		return err
@@ -484,7 +500,7 @@ func (s *Server) startCustomerLocked(h billingHold, ctx context.Context, acct *A
 		return errNoProviderTimeRefusal
 	}
 	attempt := b.CustomerAttempt + 1
-	p, err := s.billing.cfg.Provider.PrepareCustomer(acct.Sqid, customerKey(acct.Sqid, attempt))
+	p, err := s.billing.cfg.Provider.PrepareCustomer(acct.Sqid, customerKey(acct.Sqid, attempt), details...)
 	if err != nil {
 		return err
 	}
@@ -510,7 +526,7 @@ func customerResendState(b *billingAccount) resendState {
 // the backoff and only while recoveryEligible; there is no read to make, so
 // the resend is the check, and provider time comes from the request's
 // recorder or one probe.
-func (s *Server) sendCustomerLocked(h billingHold, ctx context.Context, acct *Account, b *billingAccount, recovering bool, retries int, now time.Time) (customerOutcome, error) {
+func (s *Server) sendCustomerLocked(h billingHold, ctx context.Context, acct *Account, b *billingAccount, recovering bool, retries int, now time.Time, currency ...string) (customerOutcome, error) {
 	if recovering {
 		retries = 0 // a recovery is F: at most one resend, whoever calls
 	}
@@ -534,7 +550,7 @@ func (s *Server) sendCustomerLocked(h billingHold, ctx context.Context, acct *Ac
 		}
 		res, err := s.sendPreparedLocked(h, ctx, *b.CustomerPrepared)
 		if !retryableSend(err) || attempt == retries {
-			return s.recordCustomerLocked(h, acct, b, res, err, now)
+			return s.recordCustomerLocked(h, acct, b, res, err, now, currency...)
 		}
 	}
 }
@@ -543,10 +559,10 @@ func (s *Server) sendCustomerLocked(h billingHold, ctx context.Context, acct *Ac
 // bound; a refusal or a cached 5xx retires the attempt; an unknown delivery or
 // a reused key leaves it to be resent. An error outside every class (a crash)
 // is returned at once with nothing recorded.
-func (s *Server) recordCustomerLocked(h billingHold, acct *Account, b *billingAccount, res billing.Result, err error, now time.Time) (customerOutcome, error) {
+func (s *Server) recordCustomerLocked(h billingHold, acct *Account, b *billingAccount, res billing.Result, err error, now time.Time, currency ...string) (customerOutcome, error) {
 	switch {
 	case err == nil && res.Customer != "":
-		if err := s.store.SetBillingCustomer(acct.ID, res.Customer, now); err != nil {
+		if err := s.store.SetBillingCustomer(acct.ID, res.Customer, now, currency...); err != nil {
 			return customerUnknown, err
 		}
 		b.Customer = res.Customer

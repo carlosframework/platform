@@ -77,6 +77,7 @@ var tmplFS embed.FS
 
 var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	"fmtTime": func(t time.Time) string { return t.UTC().Format("2006-01-02 15:04 UTC") },
+	"fmtDay":  func(t time.Time) string { return t.UTC().Format("2 Jan 2006") },
 	// billingText is a billing page string (billingpage_copy.go).
 	"billingText": func(key string) string { return billingCopy[key] },
 	// alertText is an Alerts page or alert door string (alertpages.go).
@@ -779,6 +780,9 @@ type Config struct {
 	// engine released before its bucket goes, so a nil scanner over an enabled
 	// record is a refusal rather than a skip.
 	StoreScanner objstore.Scanner
+	// PDFEngine is the Gotenberg base URL; empty disables the PDF door.
+	PDFEngine string
+	PDFLimits PDFLimits
 	// ScanSeedFromDeprecatedEnv says the retired CARLOS_STORE_SCANNER supplied
 	// this deployment's clamd address. The first scan-pass tick then seeds
 	// system/antivirus.json enabled, once, carrying forward an intent the
@@ -984,10 +988,14 @@ type Config struct {
 type Server struct {
 	demoTransport http.RoundTripper
 
-	demoAdmission demoAdmissionCache
-	demoStatus    demoStatusLimiter
-	demoJobs      demoJobHub
-	purchaseWake  chan struct{}
+	demoAdmission  demoAdmissionCache
+	demoStatus     demoStatusLimiter
+	demoJobs       demoJobHub
+	pdfTimeout     time.Duration
+	pdfIdleTimeout time.Duration
+	pdfLimiter     *pdfLimiter
+	recordPDF      func(context.Context, pdfRenderRow)
+	purchaseWake   chan struct{}
 
 	// manifestSeen is the sqids whose accounts/<sqid>/account.json this
 	// process has seen exist (read, or written by the backfill), so an app
@@ -1718,6 +1726,12 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	if err := validateDemoConfig(cfg, st); err != nil {
 		return nil, err
 	}
+	if cfg.PDFLimits == (pdfLimits{}) {
+		cfg.PDFLimits, _ = parsePDFLimits("")
+	}
+	if cfg.PDFLimits.PerAccountInflight <= 0 || cfg.PDFLimits.PerMinute <= 0 || cfg.PDFLimits.Burst <= 0 || cfg.PDFLimits.TotalInflight <= 0 {
+		return nil, errors.New("CARLOS_PDF_LIMITS must contain four positive integers")
+	}
 	if cfg.Billing != nil && cfg.PlanCatalog == nil {
 		return nil, errors.New("billing needs a plan catalog (CARLOS_PLAN_CATALOG)")
 	}
@@ -1762,6 +1776,13 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	}
 	km.SetSigningKey(key)
 	s := &Server{
+		pdfTimeout: 60 * time.Second,
+		pdfLimiter: newPDFLimiter(cfg.PDFLimits),
+		recordPDF: func(ctx context.Context, row pdfRenderRow) {
+			if err := st.RecordPDFRender(ctx, row); err != nil {
+				log.Printf("console: record PDF request: %v", err)
+			}
+		},
 		purchaseWake: make(chan struct{}, 1),
 
 		jobs:      newJobRegistry(time.Now),
@@ -1957,6 +1978,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// Plans 6b: an owner's way to the provider's locked portal for cards
 	// and invoices (billingportal.go). 404 with billing off.
 	s.registerRoute("POST /a/{sqid}/billing/portal", s.handleBillingPortal)
+	s.registerRoute("POST /a/{sqid}/billing/card", s.handleBillingCard)
 	// The billing page (billingpage.go): member-readable, its forms the
 	// owner's. 404 with billing off.
 	s.registerRoute("GET /a/{sqid}/billing", s.handleBilling)
@@ -3612,11 +3634,10 @@ func (s *Server) invitationGone(w http.ResponseWriter, r *http.Request) {
 // top-level navigation (discussion #219, item 4). Links already sent keep
 // working; they land on this page.
 //
-// It requires a session as the invited address: the link reaches one
-// address and is worthless to anyone else. Signed out, it is the front page
-// with the invited address filled in and next set back to this link, so
-// either sign-in door returns here (spec 8). An unknown or spent token gets
-// the plain front page.
+// It requires a session for a person who holds the invited address.
+// Signed out, it is the front page with the invited address filled in and
+// next set back to this link, so either sign-in door returns here (spec 8).
+// An unknown or spent token gets the plain front page.
 func (s *Server) handleInvitePage(w http.ResponseWriter, r *http.Request) {
 	token := r.PathValue("token")
 	addr, raw, ok := s.session(r)
@@ -3659,9 +3680,9 @@ func (s *Server) handleInvitePage(w http.ResponseWriter, r *http.Request) {
 
 // handleAcceptInvite is the confirm page's button: it consumes the invite and
 // makes the account the person's current one. Session, then CSRF, then the
-// invite's own gates (AcceptInvite: unused, addressed to this session,
-// unexpired), which play the owner check's part. No passkey step: joining
-// gives the joiner nothing over anybody else, and it is their own choice.
+// invite's own gates (AcceptInvite: unused, addressed to an address the person
+// holds, unexpired), which play the owner check's part. No passkey step:
+// joining gives the joiner nothing over anybody else, and it is their own choice.
 func (s *Server) handleAcceptInvite(w http.ResponseWriter, r *http.Request) {
 	addr, raw, ok := s.session(r)
 	if !ok {

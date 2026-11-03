@@ -152,7 +152,8 @@
           "awake_hours_month",
           "storage_bytes",
           "email_per_day",
-          "bandwidth_bytes_month"
+          "bandwidth_bytes_month",
+          "pdf_renders_month"
         ]
       }
     },
@@ -198,7 +199,8 @@
           "awake_hours_month",
           "storage_bytes",
           "email_per_day",
-          "bandwidth_bytes_month"
+          "bandwidth_bytes_month",
+          "pdf_renders_month"
         ]
       }
     }

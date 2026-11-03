@@ -100,6 +100,14 @@ func OpenQualified(ctx context.Context, s Store, key string) (io.ReadCloser, str
 	return rc, etag, err
 }
 
+func OpenQualifiedStreaming(ctx context.Context, s Store, key string) (io.ReadCloser, string, error) {
+	rc, etag, err := OpenObjectStreaming(ctx, s, key)
+	if err != nil && errors.Is(err, os.ErrNotExist) {
+		return nil, "", fmt.Errorf("%w%s", err, migrationHint(key))
+	}
+	return rc, etag, err
+}
+
 // migrationHint turns a miss on an account-qualified APP key into the exact
 // command that fixes it, for the one deployment shape that produces a
 // surprising 404: upgraded from a pre-accounts binary, objects still at

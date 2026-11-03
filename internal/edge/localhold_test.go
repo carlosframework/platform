@@ -316,9 +316,24 @@ func TestHeldDialPOSTBodyArrives(t *testing.T) {
 }
 
 func TestHeldDialWebSocketUpgrade(t *testing.T) {
-	a := deadAddr(t)
-	listenLater(t, a, 300*time.Millisecond, upgradeEchoHandler("ws"))
-	_, srv := holdEdge(t, a, localHold{dial: 2 * time.Second, probe: probeTimeout})
+	// The backend is owned for the whole test and the first dials are refused
+	// by an injected dialer, so the hold's retry path runs against this exact
+	// server. A closed-then-rebound port (deadAddr + listenLater) can be taken
+	// by another process in the gap, and the test would then upgrade against
+	// a stranger.
+	backend := httptest.NewServer(upgradeEchoHandler("ws"))
+	t.Cleanup(backend.Close)
+	backendAddr := backend.Listener.Addr().String()
+	const refusals = 3
+	var attempts atomic.Int32
+	hold := localHold{dial: 2 * time.Second, probe: probeTimeout,
+		dialer: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if attempts.Add(1) <= refusals {
+				return nil, refusedErr()
+			}
+			return (&net.Dialer{}).DialContext(ctx, network, backendAddr)
+		}}
+	_, srv := holdEdge(t, backendAddr, hold)
 
 	c, err := net.Dial("tcp", strings.TrimPrefix(srv.URL, "http://"))
 	if err != nil {
@@ -350,6 +365,9 @@ func TestHeldDialWebSocketUpgrade(t *testing.T) {
 	}
 	if rest != "ws:hello\n" {
 		t.Fatalf("echo = %q, want %q", rest, "ws:hello\n")
+	}
+	if n := attempts.Load(); n != refusals+1 {
+		t.Fatalf("dial attempts = %d, want %d (%d refused, then the backend)", n, refusals+1, refusals)
 	}
 }
 

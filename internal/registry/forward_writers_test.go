@@ -91,7 +91,7 @@ func withoutHost(d map[string][]string, host string) map[string][]string {
 	for table, lines := range d {
 		kept := []string{}
 		for _, l := range lines {
-			if table == "routes" && strings.HasPrefix(l, host+"\x1f") {
+			if (table == "routes" || table == "ha_duties") && strings.HasPrefix(l, host+"\x1f") {
 				continue
 			}
 			kept = append(kept, l)
@@ -274,6 +274,12 @@ func repointFixture(t *testing.T, r *Registry) {
 func routeWriterCases() []writerCase {
 	ctx := context.Background()
 	cases := []writerCase{
+		{name: "ReplaceHAWake", encloses: []string{"replaceHAWake"}, refuses: true, setup: func(t *testing.T, r *Registry) (string, writerCall) {
+			host := plainRow(t, r, nil)
+			return host, func(bool) (bool, error) {
+				return false, r.ReplaceHAWake(context.Background(), host, HAWakeImport{NextDue: 123})
+			}
+		}},
 		{name: "Upsert", encloses: []string{"upsertRoute"}, refuses: true,
 			setup: func(t *testing.T, r *Registry) (string, writerCall) {
 				host := plainRow(t, r, nil)

@@ -129,12 +129,16 @@ func (m *homeMap) wakeSnapshot(rt registry.Route, now time.Time) boxchoice.WakeS
 	p := decodeWakePlacement(own)
 	out.LocalDenied = p.localDenied
 	out.Region = own.Region
-	// A non-empty own placement is deliberate: missing identity declines toward Base.
-	if own.Region == "" || own.Placement == "" || own.DataBucket == "" || own.SecretsKeyFP == "" || !p.compatible(now) {
+	// Missing identity declines toward Base. An empty placement is not missing
+	// identity: it is the home region's placement scope (CARLOS_REGION unset,
+	// published by omission), and peers must still match it exactly below.
+	// An explicit null is malformed evidence, not the home scope.
+	if own.placementNull || own.Region == "" || own.DataBucket == "" || own.SecretsKeyFP == "" || !p.compatible(now) {
 		return out
 	}
 	out.Usable = true
 	out.Running = make(map[string]boxchoice.Load)
+	out.Peers = make(map[string]bool)
 	reader := edgesfile.Reader{Box: m.self, Self: own.dialPoint(), SelfKnown: true, PrivateDial: m.privateDial}
 	hasKey := len(signingKey(m.meshKeys())) > 0
 	host, account := canonicalizeHopHost(rt.Host), release.RouteAccount(rt)
@@ -151,11 +155,15 @@ func (m *homeMap) wakeSnapshot(rt registry.Route, now time.Time) boxchoice.WakeS
 	slices.Sort(refs)
 	for _, ref := range refs {
 		f := files[ref]
-		if ref == "" || f.Region != own.Region || f.Placement != own.Placement || f.DataBucket != own.DataBucket || f.SecretsKeyFP != own.SecretsKeyFP {
+		if ref == "" || f.placementNull || f.Region != own.Region || f.Placement != own.Placement || f.DataBucket != own.DataBucket || f.SecretsKeyFP != own.SecretsKeyFP {
 			continue
 		}
 		fields := decodeWakePlacement(f)
-		if !fields.compatible(now) || fields.localDenied {
+		if !fields.compatible(now) {
+			continue
+		}
+		out.Peers[ref] = true
+		if fields.localDenied {
 			continue
 		}
 		if ref != m.self {
@@ -173,4 +181,9 @@ func (m *homeMap) wakeSnapshot(rt registry.Route, now time.Time) boxchoice.WakeS
 		out.Running[ref] = boxchoice.Load{Hosts: fields.headroom.Awake, Apps: fields.headroom.Apps}
 	}
 	return out
+}
+
+// DutySnapshot uses the same per-host serving evidence as cold placement.
+func (e *Edge) DutySnapshot(rt registry.Route) boxchoice.WakeSnapshot {
+	return e.homes.Load().wakeSnapshot(rt, time.Now())
 }

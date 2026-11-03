@@ -2,8 +2,14 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -22,6 +28,7 @@ func TestSystemVerbAcceptsTheComponentForm(t *testing.T) {
 		// The system units' floor gate: both file paths stay in rest.
 		{[]string{"floor-allows-prev", "/data/.moves/floor.min-release", "/opt/carlos/carlos.prev.allowed"}, "floor-allows-prev", "router", 2},
 		// antivirus is a family: its sub-verb stays in rest untouched.
+		{[]string{"pdf", "status"}, "pdf", "router", 1},
 		{[]string{"antivirus", "status"}, "antivirus", "router", 1},
 		{[]string{"antivirus", "enable", "--console", "x"}, "antivirus", "router", 3},
 		{[]string{"antivirus"}, "antivirus", "router", 0},
@@ -336,5 +343,83 @@ func TestPrintSystemStatusSaysWhenBootstrapLags(t *testing.T) {
 func TestSystemJoinVerbGone(t *testing.T) {
 	if v, _, _ := systemVerb([]string{"join"}); v != "" {
 		t.Fatalf("join still a verb: %q", v)
+	}
+}
+
+func TestPrintSystemPDF(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		st   systemPDFStatus
+		want string
+	}{
+		{"unconfigured", systemPDFStatus{}, "engine: not configured\nlast 24 hours: 0 rendered, 0 refused, 0 failed\n"},
+		{"healthy", systemPDFStatus{Configured: true, Addr: "http://pdf:3000", Healthy: true, Version: "8.21.1", Rendered24h: 12, Refused24h: 3, Failed24h: 4}, "engine: configured at http://pdf:3000\nhealth: ok (Gotenberg 8.21.1)\nlast 24 hours: 12 rendered, 3 refused, 4 failed\n"},
+		{"unhealthy", systemPDFStatus{Configured: true, Addr: "http://pdf:3000", Error: "connection refused", Rendered24h: 7}, "engine: configured at http://pdf:3000\nhealth: not answering (connection refused)\nlast 24 hours: 7 rendered, 0 refused, 0 failed\n"},
+		{"version controls", systemPDFStatus{Configured: true, Addr: "http://pdf:3000", Healthy: true, Version: "8.\x0021.\x1b1\r\n\t\x7f\u0085"}, "engine: configured at http://pdf:3000\nhealth: ok (Gotenberg 8.21.1)\nlast 24 hours: 0 rendered, 0 refused, 0 failed\n"},
+		{"error controls", systemPDFStatus{Configured: true, Addr: "http://pdf:3000", Error: "conn\x1bection\r\n refused\t\x7f\u009b — réessayer"}, "engine: configured at http://pdf:3000\nhealth: not answering (connection refused — réessayer)\nlast 24 hours: 0 rendered, 0 refused, 0 failed\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			printSystemPDF(&out, tc.st)
+			if out.String() != tc.want {
+				t.Fatalf("output = %q, want %q", out.String(), tc.want)
+			}
+		})
+	}
+}
+
+func TestSystemPDFClient(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		status  int
+		body    string
+		wantErr bool
+	}{
+		{"ok", http.StatusOK, `{"configured":true,"addr":"http://pdf:3000","healthy":true,"version":"8.21.1","error":"","rendered_24h":12,"refused_24h":3,"failed_24h":4}`, false},
+		{"forbidden", http.StatusForbidden, `{"error":"operator required"}`, true},
+		{"malformed", http.StatusOK, `{`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/api/cli/system/pdf" || r.Header.Get("Authorization") != "Bearer cli-token" {
+					t.Errorf("request = %s %s, auth = %q", r.Method, r.URL.Path, r.Header.Get("Authorization"))
+				}
+				w.WriteHeader(tc.status)
+				io.WriteString(w, tc.body)
+			}))
+			defer ts.Close()
+			st, err := newTestSession(ts.URL).systemPDFStatus(context.Background())
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("status = %+v, error = %v", st, err)
+			}
+			if !tc.wantErr && st != (systemPDFStatus{Configured: true, Addr: "http://pdf:3000", Healthy: true, Version: "8.21.1", Rendered24h: 12, Refused24h: 3, Failed24h: 4}) {
+				t.Fatalf("decoded status = %+v", st)
+			}
+		})
+	}
+}
+
+func TestSystemPDFThroughTheBinary(t *testing.T) {
+	bin := buildCarlos(t)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/cli/system/pdf" || r.Header.Get("Authorization") != "Bearer tok-operator" {
+			t.Errorf("request = %s %s, auth = %q", r.Method, r.URL.Path, r.Header.Get("Authorization"))
+			http.NotFound(w, r)
+			return
+		}
+		io.WriteString(w, `{"configured":true,"addr":"http://pdf:3000","healthy":true,"version":"8.21.1","error":"","rendered_24h":12,"refused_24h":3,"failed_24h":4}`)
+	}))
+	defer ts.Close()
+	credPath := filepath.Join(t.TempDir(), "credentials")
+	if err := os.WriteFile(credPath, []byte(`{"version":1,"credentials":[{"console":"`+ts.URL+`","address":"paul@keymail.dev","token":"tok-operator"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(bin, "system", "pdf", "status", "--console", ts.URL)
+	cmd.Env = carlosTestEnv(t, "CARLOS_CREDENTIALS="+credPath)
+	cmd.Dir = t.TempDir()
+	out, err := cmd.Output()
+	want := "engine: configured at http://pdf:3000\nhealth: ok (Gotenberg 8.21.1)\nlast 24 hours: 12 rendered, 3 refused, 4 failed\n"
+	if err != nil || string(out) != want {
+		t.Fatalf("command = %v, output = %q; want %q", err, out, want)
 	}
 }

@@ -2,33 +2,112 @@
 <h1>{{.DomainBuyCopy.title}}</h1>
 {{with .DomainBuy}}
 {{if .Purchase}}
-<h2>{{$.DomainBuyCopy.progress}}: {{.Purchase.Domain}}</h2>
-<p>{{$.DomainBuyCopy.ownership}}</p>
-<p>{{$.DomainBuyCopy.timing}}</p>
-<p id="purchase-progress" role="status">{{index $.DomainBuyCopy (printf "%s" .Purchase.State)}}</p>
-{{if .CheckoutURL}}<p id="purchase-continue"><a href="{{.CheckoutURL}}">{{$.DomainBuyCopy.continuePayment}}</a></p>{{end}}
+<style>
+ .purchase-card { box-sizing: border-box; max-width: 36rem; margin: 1.5rem auto 0; padding: 1.8rem 1.8rem 1.4rem; border: 1px solid var(--rst-line); border-radius: 0.875rem; background: var(--accent-soft); color: var(--ink); overflow-wrap: anywhere; }
+ .purchase-card [hidden] { display: none !important; }
+ .purchase-card h2 { margin: 0 0 0.5rem; font-size: 1.5rem; line-height: 1.2; }
+ .purchase-card .done-lede { margin: 0 0 1.2rem; font-size: 1.02rem; }
+ .purchase-card .done-mark { width: 3rem; height: 3rem; margin-bottom: 0.8rem; background: var(--rst-tone-positive-bg); color: var(--good); }
+ .purchase-card .done-actions { justify-content: flex-start; margin: 1.2rem 0 0; }
+ .purchase-card.done .done-actions { justify-content: center; }
+ .purchase-card .purchase-ownership, .purchase-card .purchase-error { margin: 0.9rem 0 0; color: var(--muted); font-size: 0.88rem; }
+ .purchase-steps { list-style: none; margin: 0 0 1.2rem; padding: 0; display: grid; gap: 0.55rem; text-align: left; }
+ .purchase-steps li { display: flex; align-items: center; gap: 0.6rem; }
+ .purchase-steps [data-state="pending"] { color: var(--muted); }
+ .purchase-step-mark { display: inline-grid; place-items: center; flex: none; width: 1.125rem; height: 1.125rem; color: var(--accent); }
+ .purchase-steps [data-state="done"] .purchase-step-mark { color: var(--good); }
+ .purchase-step-mark .icon { width: 1.125rem; height: 1.125rem; stroke-width: 2.6; }
+ .purchase-steps li:not([data-state="done"]) .icon { display: none; }
+ .purchase-steps [data-state="active"] .purchase-step-mark::before { content: ""; width: 1rem; height: 1rem; border: 2px solid var(--rst-line); border-top-color: var(--accent); border-radius: 50%; }
+ .purchase-steps [data-state="pending"] .purchase-step-mark::before { content: ""; width: 0.625rem; height: 0.625rem; border: 2px solid var(--rst-line-strong); border-radius: 50%; }
+ @media (prefers-reduced-motion: no-preference) {
+  .purchase-steps [data-state="active"] .purchase-step-mark::before { animation: purchase-spin 1s linear infinite; }
+ }
+ @keyframes purchase-spin { to { transform: rotate(360deg); } }
+</style>
+<section id="purchase-card" class="purchase-card{{if eq .Card.Stage.Kind "live"}} done{{end}}" aria-labelledby="purchase-title">
+ <span id="purchase-status" class="visually-hidden" role="status" aria-live="polite">{{.Card.Status}}</span>
+ <div id="purchase-progress">
+  <span id="purchase-mark" class="done-mark" aria-hidden="true" {{if ne .Card.Stage.Kind "live"}}hidden{{end}}>{{icon "check"}}</span>
+  <h2 id="purchase-title">{{.Card.Title}}</h2>
+  <p id="purchase-lede" class="done-lede">{{.Card.Lede}}</p>
+  <ol id="purchase-steps" class="purchase-steps" {{if ne .Card.Stage.Kind "progress"}}hidden{{end}}>
+   {{range $i, $label := .Card.StepLabels}}<li data-state="{{index $.DomainBuy.Card.Stage.Steps $i}}" {{if eq (index $.DomainBuy.Card.Stage.Steps $i) "active"}}aria-current="step"{{end}}><span class="purchase-step-mark" aria-hidden="true">{{icon "check"}}</span><span>{{$label}}</span></li>{{end}}
+  </ol>
+  <p id="purchase-error" class="purchase-error" hidden></p>
+ </div>
+ <div class="done-actions">
+  {{if .CheckoutURL}}<a id="purchase-continue" class="btn" href="{{.CheckoutURL}}" {{if ne .Card.Stage.Kind "awaiting"}}hidden{{end}}>{{$.DomainBuyCopy.continuePayment}}</a>{{end}}
+  <a id="purchase-visit" class="btn" href="https://{{.Purchase.Domain}}" target="_blank" rel="noopener" {{if ne .Card.Stage.Kind "live"}}hidden{{end}}>{{.Card.Visit}}</a>
+  <a class="btn btn-secondary" href="{{.Back}}">{{$.DomainBuyCopy.back}}</a>
+ </div>
+ <p class="purchase-ownership">{{$.DomainBuyCopy.cardOwnership}}</p>
+</section>
 <script>
 (function () {
- const endpoint = {{.PollURL}}, copy = {{$.DomainBuyCopy}};
- const progress = document.getElementById('purchase-progress');
- const payment = document.getElementById('purchase-continue');
+ const endpoint = {{.PollURL}}, copy = {{$.DomainBuyCopy}}, stages = {{.Stages}};
+ const domain = {{.Purchase.Domain}}, app = {{.Purchase.App}};
+ const card = document.getElementById('purchase-card');
+ const title = document.getElementById('purchase-title'), lede = document.getElementById('purchase-lede');
+ const steps = document.getElementById('purchase-steps'), rows = steps.querySelectorAll('li');
+ const mark = document.getElementById('purchase-mark'), error = document.getElementById('purchase-error');
+ const payment = document.getElementById('purchase-continue'), visit = document.getElementById('purchase-visit');
+ const status = document.getElementById('purchase-status'), labels = {{.Card.StepLabels}};
  const started = Date.now();
+ let state = {{.Purchase.State}}, domainState = {{.DomainState}};
+ let rendered = state + ':' + domainState + ':false';
+ const fill = text => text.replace(/\{(domain|app)\}/g, (_, key) => key === 'domain' ? domain : app);
+ const terminal = () => ['failed', 'expired', 'unpaid'].includes(state) || (state === 'done' && domainState === 'live');
+ function update() {
+  const stage = stages[state === 'done' && domainState === 'live' ? 'live' : state];
+  const slow = stage.Kind === 'progress' && Date.now() - started >= 600000;
+  const key = state + ':' + domainState + ':' + slow;
+  if (key === rendered) return;
+  rendered = key;
+  card.classList.toggle('done', stage.Kind === 'live');
+  mark.hidden = stage.Kind !== 'live';
+  title.textContent = fill(copy[stage.Kind + 'Title']);
+  lede.textContent = fill(copy[slow ? 'slowLede' : stage.Kind + 'Lede']);
+  steps.hidden = stage.Kind !== 'progress';
+  rows.forEach((row, i) => {
+   row.dataset.state = stage.Steps[i];
+   if (stage.Steps[i] === 'active') row.setAttribute('aria-current', 'step');
+   else row.removeAttribute('aria-current');
+  });
+  if (payment) payment.hidden = stage.Kind !== 'awaiting';
+  visit.hidden = stage.Kind !== 'live';
+  visit.textContent = fill(copy.visit);
+  const announcement = stage.Kind === 'progress' ? labels[stage.Steps.indexOf('active')] : title.textContent;
+  if (status.textContent !== announcement) status.textContent = announcement;
+ }
  async function poll() {
+  if (Date.now() - started >= 3600000) { update(); return; }
   try {
    const response = await fetch(endpoint, {credentials: 'same-origin', cache: 'no-store'});
    if (!response.ok) throw new Error();
    const purchase = await response.json();
-   if (payment && purchase.state !== 'awaiting_payment') payment.hidden = true;
-   progress.textContent = purchase.state === 'done' && purchase.domain_state === 'live' ? copy.live : (copy[purchase.state] || copy.pollError);
-   if (['failed', 'expired', 'unpaid'].includes(purchase.state) || (purchase.state === 'done' && purchase.domain_state === 'live')) return;
-  } catch (_) { progress.textContent = copy.pollError; }
-  if (Date.now() - started < 600000) setTimeout(poll, 3000);
-  else progress.textContent = copy.background;
+   if (!Object.prototype.hasOwnProperty.call(stages, purchase.state)) throw new Error();
+   state = purchase.state;
+   domainState = purchase.domain_state || '';
+   error.hidden = true;
+   update();
+   if (terminal()) return;
+  } catch (_) {
+   if (state !== 'awaiting_payment') {
+    update();
+    if (error.hidden) error.textContent = copy.pollError;
+    error.hidden = false;
+   }
+  }
+  const elapsed = Date.now() - started;
+  if (elapsed >= 3600000) { update(); return; }
+  setTimeout(poll, Math.min(elapsed < 600000 ? 3000 : 30000, 3600000 - elapsed));
  }
- poll();
+ if (!terminal()) poll();
 })();
 </script>
 {{else if .Quote}}
+{{if .PriceChanged}}<p role="alert">{{$.DomainBuyCopy.priceChanged}}</p>{{end}}
 <p>{{$.DomainBuyCopy.name}}: <strong>{{.Quote.Domain}}</strong></p>
 <p>{{$.DomainBuyCopy.quote}}: {{.Price}}</p>
 <p class="small">{{$.DomainBuyCopy.paymentDetails}}</p>
@@ -38,6 +117,8 @@
 <form method="post" action="{{.Base}}/buy">
  <input type="hidden" name="csrf" value="{{$.CSRF}}">
  <input type="hidden" name="name" value="{{.Quote.Domain}}">
+ <input type="hidden" name="currency" value="{{.Quote.Currency}}">
+ <input type="hidden" name="price" value="{{.Quote.Price}}">
  {{range .Fields}}
  <p><label for="buy-{{.Name}}">{{.Label}}</label>
  <input id="buy-{{.Name}}" name="{{.Name}}" value="{{.Value}}" {{if .Required}}required{{end}}></p>
@@ -49,9 +130,11 @@
  <input type="hidden" name="csrf" value="{{$.CSRF}}">
  <label for="buy-name">{{$.DomainBuyCopy.name}}</label>
  <input id="buy-name" name="name" required>
+ <label for="buy-country">{{$.DomainBuyCopy.Country}}</label>
+ <input id="buy-country" name="country" maxlength="2" pattern="[A-Z]{2}">
  <button type="submit">{{$.DomainBuyCopy.check}}</button>
 </form>
 {{end}}
-<p><a href="{{.Back}}">{{$.DomainBuyCopy.back}}</a></p>
+{{if not .Purchase}}<p><a href="{{.Back}}">{{$.DomainBuyCopy.back}}</a></p>{{end}}
 {{end}}
 {{template "bottom" .}}{{end}}

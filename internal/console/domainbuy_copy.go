@@ -1,6 +1,7 @@
 package console
 
 import (
+	"context"
 	"errors"
 	"log"
 	"net/http"
@@ -14,16 +15,20 @@ import (
 // docs/superpowers/specs/LUNA-COPY-RESULT-DOMAINS-1.md, plus controller rulings
 // on four flags. Apply later edits through a copy pass.
 var domainBuyCopy = map[string]string{
+	// Approved by delegation (reviewer), 2026-11-03.
+	"priceChanged": "the price is different from the one you confirmed. confirm the new price to continue",
+	"plan":         capMessage("cli.cap.custom_domain"), // Existing approved plan refusal.
+	// Approved by delegation (Luna), 2026-11-03: domain registration Plan 2, slice 1.
+	"billingSetup": "we could not set up billing for your account. try again later",
+	"currency":     "we could not find a price for this domain in your account currency",
+
 	"title":            "Buy a domain",
 	"name":             "Domain",
 	"check":            "Check availability",
 	"quote":            "Price for one year",
 	"paymentDetails":   "You will review the final payment details at checkout.",
-	"background":       "Your purchase will continue in the background. Reload this page to check its progress.",
 	"contact":          "Your contact details",
 	"pay":              "Continue to checkout",
-	"continuePayment":  "continue to payment",
-	"back":             "Back to domains",
 	"contactError":     "Enter your name, email address, postal address, country code and phone number. Use digits for the phone number and calling code, and two uppercase letters for the country.",
 	"nameError":        "Enter a domain name that can be registered.",
 	"unavailable":      "buying domains is unavailable right now",
@@ -33,19 +38,6 @@ var domainBuyCopy = map[string]string{
 	"notOffered":       "This domain ending is not offered.",
 	"premium":          "Premium domains are not offered.",
 	"taken":            "This domain is not available.",
-	"progress":         "Your domain purchase",
-	"pollError":        "We could not check progress. We will try again shortly.",
-	"awaiting_payment": "Waiting for payment approval.",
-	"authorised":       "Payment approved. Preparing your domain.",
-	"zone_ready":       "Domain settings are ready.",
-	"registering":      "Registering your domain.",
-	"registered":       "Your domain is registered. Taking payment now.",
-	"captured":         "Payment taken. Connecting your domain to your app.",
-	"done":             "Your domain is connected. Waiting for HTTPS to be ready.",
-	"live":             "Your domain is live.",
-	"failed":           "We could not complete the purchase.",
-	"expired":          "Checkout expired before you completed it. Nothing was charged. Start a new purchase to try again.",
-	"unpaid":           "Your domain is registered, but the payment did not go through. We will contact you about paying for it.",
 	"FirstName":        "First name",
 	"LastName":         "Last name",
 	"Company":          "Company (optional)",
@@ -60,6 +52,29 @@ var domainBuyCopy = map[string]string{
 	"Country":          "Country (two uppercase letters)",
 	"ownership":        "The domain is registered in your name, so it is yours to keep or move.",
 	"timing":           "Your domain usually works over HTTPS one to five minutes after payment.",
+	// approved by Paul (copy review 2026-11-03)
+	"progressTitle":   "Setting up {domain}",
+	"progressLede":    "Payment received, thanks. We're registering your domain and connecting it to {app}. It usually takes a minute or two, and you can leave this page.",
+	"stepPaid":        "Payment received",
+	"stepRegister":    "Registering your domain",
+	"stepDNS":         "Pointing it at your app",
+	"stepHTTPS":       "Securing it with HTTPS",
+	"cardOwnership":   "It's registered in your name, so it's yours to keep or take elsewhere.",
+	"liveTitle":       "{domain} is live",
+	"liveLede":        "Your new domain is up and running, pointed at {app} and secured with HTTPS. Go and take a look.",
+	"visit":           "Visit {domain}",
+	"back":            "Back to domains",
+	"awaitingTitle":   "Almost yours",
+	"awaitingLede":    "Finish paying to claim {domain}. Your checkout stays open for an hour.",
+	"continuePayment": "Continue to payment",
+	"slowLede":        "This is taking a little longer than usual. It will finish on its own, so feel free to leave and check back later.",
+	"pollError":       "We can't check on your domain just now. Setup carries on regardless, so try refreshing in a minute.",
+	"failedTitle":     "We couldn't register {domain}",
+	"failedLede":      "Nothing was charged, and the hold on your card has been released. You can try another name whenever you like.",
+	"expiredTitle":    "Checkout timed out",
+	"expiredLede":     "Nothing was charged. If you still want {domain}, start again and it'll take a minute.",
+	"unpaidTitle":     "{domain} is yours, but the payment didn't go through",
+	"unpaidLede":      "Your domain is registered and working. We'll be in touch about paying for it.",
 }
 
 func domainBuyErrorRefusal(err error) *doorRefusal {
@@ -88,4 +103,15 @@ var domainPurchaseCopy = struct {
 	UnpaidBody:      "Your domain is registered, but the payment did not go through. We will contact you about paying for it.",
 	OperatorSubject: "Domain purchase needs attention",
 	OperatorBody:    "Domain: %s\nPurchase: %s\nAccount: %s\nReason: %s\n",
+}
+
+func domainBuyStateRefusal(key string, status int) *doorRefusal {
+	return &doorRefusal{status, domainBuyCopy[key]}
+}
+
+func (s *Server) domainBuyRegistrarRefusal(ctx context.Context, acct *Account, name string, err error) *doorRefusal {
+	if errors.Is(err, registrar.ErrSetup) {
+		s.purchaseRefusalAlert(ctx, acct, name, "registrar-setup", err.Error())
+	}
+	return domainBuyErrorRefusal(err)
 }

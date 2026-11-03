@@ -94,6 +94,9 @@ func newScheduleDeps(reg *registry.Registry, store release.Store, svc *activator
 			Idle:    idle,
 		},
 	}
+	if svc != nil {
+		sd.runner.WithDuty = svc.WithDuty
+	}
 	if store == nil {
 		return sd
 	}
@@ -500,7 +503,16 @@ func (d *activatorDeliverer) deliverSelected(ctx context.Context, rt registry.Ro
 			proxy.ServeHTTP(w, r)
 		}
 	})
-	status, err := deliverVia(ctx, h, rt, req)
+	var status int
+	var err error
+	if d.svc != nil {
+		err = d.svc.WithDuty(ctx, rt, func(call context.Context) error {
+			status, err = deliverVia(call, h, rt, req)
+			return err
+		})
+	} else {
+		status, err = deliverVia(ctx, h, rt, req)
+	}
 	if admissionErr != nil {
 		return 0, admissionErr
 	}

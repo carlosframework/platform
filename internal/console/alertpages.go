@@ -102,6 +102,7 @@ var alertPageCopy = map[string]string{
 	"rules.when.lag":                   "A box's mail relay is behind by more than the threshold.",
 	"rules.when.geoip":                 "A box's location database is old, expiring, not loading or failing to update.",
 	"rules.when.engine_silent":         "The alert engine has not run for 10 minutes. Only the console box reports this.",
+	"rules.when.restarts":              "A platform service on a box restarts more than 3 times in 10 minutes. Each service is its own alert.",
 	"rules.when.box_silent":            "A box has not reported for longer than the threshold.",
 	"rules.when.service_down":          "A platform service is reported down.",
 	"rules.when.cert_expiring":         "A served host's certificate expires within the threshold.",
@@ -114,6 +115,7 @@ var alertPageCopy = map[string]string{
 	"rules.th.lag":                     "Fixed at 900 seconds. Not configurable.",
 	"rules.th.geoip":                   "Fixed. Not configurable.",
 	"rules.th.engine_silent":           "Fixed at 10 minutes. Not configurable.",
+	"rules.th.restarts":                "Fixed at more than 3 restarts in 10 minutes. Not configurable.",
 	"rules.th.readonly":                "Set on each box, not here.",
 	"rules.th.none":                    "No threshold.",
 	"rules.th.box_silent":              "Silent after (minutes)",
@@ -210,7 +212,7 @@ const (
 // alertRuleOrder is the Rules section, top to bottom: the box rules, then
 // the console's. It names every rule in alertRuleLevels
 // (TestAlertRuleOrderCoversEveryRule).
-var alertRuleOrder = []string{"disk_eta", "disk", "mem", "cpu", "lag", "geoip", "engine_silent",
+var alertRuleOrder = []string{"disk_eta", "disk", "mem", "cpu", "lag", "geoip", "engine_silent", "restarts",
 	"box_silent", "service_down", "cert_expiring", "alert_delivery_broken", "seal_key"}
 
 // alertThresholdBounds are the editable thresholds' whole-number bounds:
@@ -386,8 +388,16 @@ func (s *Server) alertsView() (*alertsView, error) {
 		v.Kinds = append(v.Kinds, alertKindForm{Kind: k.kind, Heading: alertPageCopy["kind."+k.kind],
 			Label: alertPageCopy["conn.add."+k.kind], Help: alertPageCopy["conn.add."+k.kind+".help"], InputType: k.input})
 	}
+	// A per-subject rule's incidents ("restarts@<unit>") count towards its
+	// kind's row: the kind is what an operator sets.
+	byKind := map[string]alertNoise{}
+	for rule, n := range noise {
+		k := byKind[alertRuleKind(rule)]
+		k.Fired, k.QuickClears = k.Fired+n.Fired, k.QuickClears+n.QuickClears
+		byKind[alertRuleKind(rule)] = k
+	}
 	for _, rule := range alertRuleOrder {
-		v.Rules = append(v.Rules, alertRuleRow(rule, settings, conns, noise[rule]))
+		v.Rules = append(v.Rules, alertRuleRow(rule, settings, conns, byKind[rule]))
 	}
 	return v, nil
 }

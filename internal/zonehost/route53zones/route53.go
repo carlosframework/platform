@@ -19,14 +19,22 @@ import (
 )
 
 type Config struct {
+	AccessKeyID, SecretAccessKey string
 	DelegationSetID              string
 	Nameservers                  []string
 	SteeringZoneID, SteeringHost string
 }
+
+func (c Config) String() string   { return "route53zones.Config" }
+func (c Config) GoString() string { return c.String() }
+
 type Host struct {
 	client route53API
 	config Config
 }
+
+func (h *Host) String() string   { return "route53zones.Host" }
+func (h *Host) GoString() string { return h.String() }
 
 var _ zonehost.Host = (*Host)(nil)
 
@@ -65,6 +73,12 @@ func (m route53Methods) ChangeResourceRecordSets(ctx context.Context, in *route5
 }
 
 func New(ctx context.Context, c Config) (*Host, error) {
+	if c.AccessKeyID == "" {
+		return nil, errors.New("route53zones: AccessKeyID is empty")
+	}
+	if c.SecretAccessKey == "" {
+		return nil, errors.New("route53zones: SecretAccessKey is empty")
+	}
 	if c.DelegationSetID == "" || len(c.Nameservers) != 4 {
 		return nil, fmt.Errorf("route53zones: delegation set and four nameservers are required")
 	}
@@ -82,11 +96,14 @@ func New(ctx context.Context, c Config) (*Host, error) {
 	if strings.TrimSpace(os.Getenv("AWS_REGION")) == "" && strings.TrimSpace(os.Getenv("AWS_DEFAULT_REGION")) == "" {
 		opts = append(opts, awsconfig.WithRegion("us-east-1"))
 	}
-	cfg, err := rootaws.LoadDefaultConfig(ctx, opts...)
+	cfg, err := rootaws.LoadStaticConfig(ctx, c.AccessKeyID, c.SecretAccessKey, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("route53zones: load AWS config: %w", err)
 	}
 	client := route53.NewFromConfig(cfg)
+	// The client holds the keys now; the stored config keeps none, so no
+	// formatting of a Host can print them.
+	c.AccessKeyID, c.SecretAccessKey = "", ""
 	return &Host{config: c, client: route53Methods{create: client.CreateHostedZone, listZones: client.ListHostedZones, delete: client.DeleteHostedZone, listRecords: client.ListResourceRecordSets, change: client.ChangeResourceRecordSets}}, nil
 }
 func (h *Host) Nameservers() []string {

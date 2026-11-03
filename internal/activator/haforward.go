@@ -28,9 +28,9 @@ import (
 // that is out of view, answers "none", or answers 503 without naming
 // anyone is dropped at once, and the request is served here or retried
 // against a fresh read; one that is unreachable is suspect for 10 s, and
-// the request after that reads afresh; a box that stops holding the host
-// without any of those answers it itself, as a verified hop it can wake
-// for. The hour's lifetime bounds the rest.
+// one shared re-read can discover a release within that window. A box
+// that stops holding the host without any of those answers it itself, as
+// a verified hop it can wake for. The hour's lifetime bounds the rest.
 
 var _ edge.HAForwarder = (*Service)(nil)
 
@@ -241,7 +241,17 @@ func otherHolder(v hafresh.View, self hafresh.Self, now time.Time) string {
 // entry: that box is the holder.
 func (a *Service) NoteForward(host string, res edge.ForwardResult) {
 	self, _ := boxSelfRef(a.backend)
-	note := func() { a.peers.note(res, a.holders.clock()) }
+	accepted := false
+	note := func() {
+		peerResult := res
+		if res.Kind == edge.Holder && res.Outcome == edge.ForwardUnreachable {
+			// N-HA15: a release found by the suspect re-read must not send
+			// placement back to this failed box. Reuse N-HA12's classifier.
+			peerResult.Kind = edge.Placement
+		}
+		a.peers.note(peerResult, a.holders.clock())
+		accepted = true
+	}
 	if res.Kind != edge.Holder {
 		// Local ownership supersedes routing advice, even after its cache
 		// entry was dropped. Keep this check and the note under the service
@@ -254,6 +264,9 @@ func (a *Service) NoteForward(host string, res edge.ForwardResult) {
 		return
 	}
 	a.holders.holderResult(host, self, res, note)
+	if accepted && res.Outcome == edge.ForwardUnreachable && a.OnDepartureSuspect != nil {
+		a.OnDepartureSuspect(res.Ref)
+	}
 }
 
 // answerForwarded is the holder diagnostic on the refusal err of a

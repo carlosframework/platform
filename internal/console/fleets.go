@@ -409,26 +409,29 @@ func (s *Server) handleAPIFleetAddBox(w http.ResponseWriter, r *http.Request) {
 			"invalid box label — 1-32 characters of a-z, 0-9 and hyphen")
 		return
 	}
-	// A fleet the hostname history recorded takes no new or reactivated
-	// box while it is active (N9, Paul's ruling on #404): the box was not
-	// scanned. AddFleetBox both adds and reactivates, so this one check
-	// covers both.
-	if ref := s.fleetGrowthRefusal(r.Context(), fleet.Name); ref != nil {
-		writeDoorRefusalJSON(w, r, ref)
-		return
-	}
 	plaintext, hash, err := mintFleetToken()
 	if err != nil {
 		log.Printf("console: fleet add-box %s/%s: mint token: %v", acct.Sqid, fleet.Name, err)
 		jsonError(w, http.StatusInternalServerError, "could not mint a token — try again")
 		return
 	}
+	// The hostname history's fleet rules wrap the write
+	// (addFleetBoxRecorded): a fleet it recorded takes no new or
+	// reactivated box while it is active (N9, Paul's ruling on #404), and
+	// a fleet created since activation is recorded at its first box (#519).
+	// AddFleetBox both adds and reactivates, so this covers both.
+	//
 	// The fleet is already proven to exist (apiFleet), so AddFleetBox's own
 	// "no fleet" case is unreachable here — but a tx/busy/disk failure is
 	// not, and must not be rendered as the ordinary duplicate-box 409:
 	// errors.Is against the sentinel is what tells the two apart, rather
 	// than assuming every failure here is the uniqueness guard.
-	if err := reg.AddFleetBox(registry.FleetBox{Fleet: fleet.Name, Label: label, TokenHash: hash, Status: "active"}); err != nil {
+	ref, err := s.addFleetBoxRecorded(r.Context(), reg, *fleet, registry.FleetBox{Fleet: fleet.Name, Label: label, TokenHash: hash, Status: "active"})
+	if ref != nil {
+		writeDoorRefusalJSON(w, r, ref)
+		return
+	}
+	if err != nil {
 		if errors.Is(err, registry.ErrFleetBoxActive) {
 			jsonError(w, http.StatusConflict, "fleet "+fleet.Name+" already has an active box "+label)
 			return

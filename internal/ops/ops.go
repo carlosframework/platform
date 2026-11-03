@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
 	"strings"
 	"time"
 
@@ -99,6 +100,7 @@ func runLitestream(args []string) {
 	out := fs.String("out", defaultConfigPath, "config file to write")
 	lsBin := fs.String("litestream-bin", "litestream", "litestream binary to check the snapshot policy against (pinned release "+litestreamVersion+")")
 	allowShrink := fs.Bool("allow-shrink", false, "permit a config that replicates FEWER databases than the one it replaces")
+	memDropIn := fs.String("memory-dropin", "", "systemd drop-in that sets the replicator's memory cap from the database count (default "+defaultMemoryDropIn+" when --out is "+defaultConfigPath+"; \"none\" leaves the unit's cap alone)")
 	fs.Usage = cliflag.Usage(fs, "")
 	_ = fs.Parse(args)
 
@@ -153,6 +155,29 @@ should no longer be replicated.`,
 	}
 	fmt.Fprintf(os.Stderr, "litestream: %d databases -> s3://%s/%s/ (%s)\n", len(dbs), *bucket, *prefix, *out)
 
+	// The cap follows the config now on disk (see litestream_memory.go).
+	// A run writing somewhere other than the live config is a preview or a
+	// test, and leaves systemd alone unless told where to write.
+	dropIn := *memDropIn
+	if dropIn == "" && *out == defaultConfigPath {
+		dropIn = defaultMemoryDropIn
+	}
+	if dropIn != "" && dropIn != "none" {
+		n, capped, err := writeMemoryDropIn(dropIn, func() (int, error) { return configDBCount(*out) }, systemdDaemonReload)
+		if err != nil {
+			// Loud, not fatal: the config above is written and correct, and
+			// refusing the restart it needs would trade a cap that may be too
+			// small for a database set that is certainly stale. Nothing is
+			// left half-done: the next run finds the cap unwritten and tries
+			// again.
+			fmt.Fprintf(os.Stderr, "litestream: WARNING: could not apply the memory cap from %s: %v\n  The replicator keeps its current cap. The next run will try again.\n", dropIn, err)
+		}
+		if capped {
+			fmt.Fprintf(os.Stderr, "litestream: memory cap %dM for %d databases (%s)\n", LitestreamMemoryMax(n)>>20, n, dropIn)
+			wrote = true
+		}
+	}
+
 	// The config now STATES a recovery window, so say plainly when the binary
 	// on this box will ignore it. Loud, not fatal: a box on an old litestream
 	// still wants its database SET kept current (that is what carries
@@ -173,6 +198,23 @@ should no longer be replicated.`,
 	} else {
 		fmt.Println("unchanged")
 	}
+}
+
+// daemonReloadTimeout bounds the reload. It runs while the drop-in's
+// directory is locked, so a systemd that never answers must fail this run
+// (the marker makes the next one try again), not hold every later run out.
+const daemonReloadTimeout = time.Minute
+
+// systemdDaemonReload has systemd re-read its unit files, which is what makes
+// a drop-in this verb just wrote the unit's definition at its next start.
+func systemdDaemonReload() error {
+	ctx, cancel := context.WithTimeout(context.Background(), daemonReloadTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "systemctl", "daemon-reload").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("systemctl daemon-reload: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
 // runRestoreVerify — restore every database in the generated config from S3

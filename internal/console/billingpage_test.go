@@ -22,6 +22,7 @@ import (
 
 func TestDecideBillingPage(t *testing.T) {
 	now := billingNow
+	sponsored := sponsorUnlimited()
 	paid := func(mod func(b *billingAccount)) *billingAccount {
 		b := &billingAccount{Customer: "cus_1", Subscription: "sub_1", State: billing.StatePaid, Live: true, Currency: "usd", PeriodEnd: periodEnd}
 		if mod != nil {
@@ -52,8 +53,9 @@ func TestDecideBillingPage(t *testing.T) {
 			"notice.problem", []string{"portal"}},
 		{"another problem, unbound", billingPageInput{Ready: true, Problems: []string{problemUnknownCustomer}}, "notice.problem", nil},
 		{"operator row", billingPageInput{Ready: true, Row: &AccountPlanRow{Plan: "business", Source: PlanSourceOperator}, Billing: free,
-			Op: op(opUnresolved)}, "notice.operator_plan", nil},
-		{"sponsored row", billingPageInput{Ready: true, Row: &AccountPlanRow{Plan: "free", Source: PlanSourceSponsored}}, "notice.operator_plan", nil},
+			Op: op(opUnresolved)}, "notice.operator_plan", []string{"portal"}},
+		{"sponsored row", billingPageInput{Ready: true, Row: &AccountPlanRow{Plan: "free", Source: PlanSourceSponsored, Sponsored: &sponsored}}, "notice.operator_plan", nil},
+		{"sponsored with buying enabled", billingPageInput{Ready: true, CanBuyDomains: true, Row: &AccountPlanRow{Plan: "free", Source: PlanSourceSponsored, Sponsored: &sponsored}}, "notice.operator_plan", []string{"card"}},
 		{"op unresolved", billingPageInput{Ready: true, Row: billingRow, Billing: paid(nil), Op: op(opUnresolved)},
 			"notice.confirming", []string{"confirm", "portal"}},
 		{"op sending", billingPageInput{Ready: true, Row: billingRow, Billing: paid(nil), Op: op(opSending)},
@@ -68,7 +70,7 @@ func TestDecideBillingPage(t *testing.T) {
 			"notice.checkout_open", []string{"continue", "start_over"}},
 		{"intent creating", billingPageInput{Ready: true, Billing: free, Intent: intent(intentCreating)},
 			"notice.settling", []string{"confirm"}},
-		{"not live", billingPageInput{Ready: true, Billing: free}, "", []string{"buy"}},
+		{"not live", billingPageInput{Ready: true, Billing: free}, "", []string{"buy", "portal"}},
 		{"no billing row", billingPageInput{Ready: true}, "", []string{"buy"}},
 		{"intent open but live", billingPageInput{Ready: true, Row: billingRow, Billing: paid(nil), Intent: intent(intentOpen)},
 			"", []string{"change", "stop", "portal"}},
@@ -82,9 +84,9 @@ func TestDecideBillingPage(t *testing.T) {
 			"notice.seat_drift", []string{"match_seats", "change", "stop", "portal"}},
 		{"paid", billingPageInput{Ready: true, Row: billingRow, Billing: paid(nil)}, "", []string{"change", "stop", "portal"}},
 		// Terminal intents are ignored, whatever their state.
-		{"intent completed", billingPageInput{Ready: true, Billing: free, Intent: intent(intentCompleted)}, "", []string{"buy"}},
-		{"intent expired", billingPageInput{Ready: true, Billing: free, Intent: intent(intentExpired)}, "", []string{"buy"}},
-		{"intent abandoned", billingPageInput{Ready: true, Billing: free, Intent: intent(intentAbandoned)}, "", []string{"buy"}},
+		{"intent completed", billingPageInput{Ready: true, Billing: free, Intent: intent(intentCompleted)}, "", []string{"buy", "portal"}},
+		{"intent expired", billingPageInput{Ready: true, Billing: free, Intent: intent(intentExpired)}, "", []string{"buy", "portal"}},
+		{"intent abandoned", billingPageInput{Ready: true, Billing: free, Intent: intent(intentAbandoned)}, "", []string{"buy", "portal"}},
 		// A settled operation is not outstanding.
 		{"op applied", billingPageInput{Ready: true, Row: billingRow, Billing: paid(nil), Op: op(opApplied)}, "", []string{"change", "stop", "portal"}},
 	}

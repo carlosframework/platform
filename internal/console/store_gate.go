@@ -217,6 +217,7 @@ var claimSQLTables = map[string]claimSQLTable{
 	"mail_counts":           {Sqid: "account", App: "app"},
 	"mail_sender_counts":    {Sqid: "account", App: "app"},
 	"mail_events":           {Sqid: "account", App: "app"},
+	"pdf_renders":           {Sqid: "account", App: "app"},
 	"mail_event_hooks":      {Sqid: "account", App: "app"},
 	"mail_event_deliveries": {Sqid: "account", App: "app"},
 	// Pending lifetimes (lifetimes_store.go): intents on a claims-off host's
@@ -230,6 +231,7 @@ var claimSQLTables = map[string]claimSQLTable{
 	// ---- not app-scoped: each with its reason ----
 	"sessions":            {NonApp: "browser sessions, keyed by token hash and address"},
 	"users":               {NonApp: "people, keyed by address"},
+	"sign_in_methods":     {NonApp: "sign-in identities mapped to people, keyed by kind and subject; names no app"},
 	"grants":              {NonApp: "keymail grants, keyed by address"},
 	"confirmations":       {NonApp: "sign-in confirmation links, keyed by token hash and address"},
 	"keys":                {NonApp: "the console's own signing keys"},

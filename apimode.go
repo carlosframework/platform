@@ -2204,6 +2204,32 @@ func (s *apiSession) systemAntivirusStatus(ctx context.Context) (apiSystemAntivi
 	return out, nil
 }
 
+type systemPDFStatus struct {
+	Configured  bool   `json:"configured"`
+	Addr        string `json:"addr"`
+	Healthy     bool   `json:"healthy"`
+	Version     string `json:"version"`
+	Error       string `json:"error"`
+	Rendered24h int64  `json:"rendered_24h"`
+	Refused24h  int64  `json:"refused_24h"`
+	Failed24h   int64  `json:"failed_24h"`
+}
+
+func (a *apiSession) systemPDFStatus(ctx context.Context) (systemPDFStatus, error) {
+	status, body, err := a.getJSON(ctx, "/api/cli/system/pdf")
+	if err != nil {
+		return systemPDFStatus{}, err
+	}
+	if status != http.StatusOK {
+		return systemPDFStatus{}, apiErrorFromBody(status, body)
+	}
+	var out systemPDFStatus
+	if err := json.Unmarshal(body, &out); err != nil {
+		return systemPDFStatus{}, err
+	}
+	return out, nil
+}
+
 func storeOperatorError(status int, body []byte) error {
 	var e struct {
 		Error string `json:"error"`
@@ -4666,6 +4692,13 @@ type domainPurchaseResp struct {
 
 type domainContactError struct{ error }
 
+type domainPriceChangedError struct {
+	error
+	Quote domainQuoteResp
+}
+
+func (e *domainPriceChangedError) Unwrap() error { return e.error }
+
 func (e *domainContactError) Unwrap() error { return e.error }
 
 func domainBuyAPIPath(acct apiAcct, tail string) string {
@@ -4676,11 +4709,12 @@ func domainBuyAPIPath(acct apiAcct, tail string) string {
 	return path
 }
 
-func (s *apiSession) postDomainCheck(ctx context.Context, acct apiAcct, name string) (domainQuoteResp, error) {
+func (s *apiSession) postDomainCheck(ctx context.Context, acct apiAcct, name, country string) (domainQuoteResp, error) {
 	var out domainQuoteResp
 	status, body, err := s.postJSON(ctx, domainBuyAPIPath(acct, "/check"), struct {
-		Name string `json:"name"`
-	}{name})
+		Name    string `json:"name"`
+		Country string `json:"country,omitempty"`
+	}{name, country})
 	if err != nil {
 		return out, err
 	}
@@ -4693,13 +4727,15 @@ func (s *apiSession) postDomainCheck(ctx context.Context, acct apiAcct, name str
 	return out, nil
 }
 
-func (s *apiSession) postDomainPurchase(ctx context.Context, acct apiAcct, name, app string, contact *registrar.Contact) (domainPurchaseResp, error) {
+func (s *apiSession) postDomainPurchase(ctx context.Context, acct apiAcct, name, app string, contact *registrar.Contact, confirmed domainQuoteResp) (domainPurchaseResp, error) {
 	var out domainPurchaseResp
 	status, body, err := s.postJSON(ctx, domainBuyAPIPath(acct, "/purchases"), struct {
-		Name    string             `json:"name"`
-		App     string             `json:"app"`
-		Contact *registrar.Contact `json:"contact,omitempty"`
-	}{name, app, contact})
+		Name     string             `json:"name"`
+		App      string             `json:"app"`
+		Contact  *registrar.Contact `json:"contact,omitempty"`
+		Currency string             `json:"currency"`
+		Price    int64              `json:"price"`
+	}{name, app, contact, confirmed.Currency, confirmed.Price})
 	if err != nil {
 		return out, err
 	}
@@ -4707,6 +4743,10 @@ func (s *apiSession) postDomainPurchase(ctx context.Context, acct apiAcct, name,
 		err := apiErrorFromBody(status, body)
 		var refusal struct {
 			Code string `json:"code"`
+			domainQuoteResp
+		}
+		if status == http.StatusConflict && json.Unmarshal(body, &refusal) == nil && refusal.Code == "price_changed" && refusal.Currency != "" && refusal.Price > 0 {
+			return out, &domainPriceChangedError{err, refusal.domainQuoteResp}
 		}
 		if status == http.StatusUnprocessableEntity && json.Unmarshal(body, &refusal) == nil && refusal.Code == "contact" {
 			return out, &domainContactError{err}

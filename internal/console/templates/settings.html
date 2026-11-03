@@ -6,6 +6,23 @@
   <h1>Your settings</h1>
   <p class="lede">Yours across every account — not any one account's.</p>
 </div>
+{{if .Methods}}
+<h2>{{.MethodsText "heading"}}</h2>
+<p class="small">{{.MethodsText "lede"}}</p>
+<div class="tablewrap">
+<table class="methods">
+  <tr><th>{{.MethodsText "col_method"}}</th><th>{{.MethodsText "col_identity"}}</th><th class="added">{{.MethodsText "col_added"}}</th><th>{{.MethodsText "col_used"}}</th></tr>
+  {{range .Methods}}
+  <tr>
+    <td>{{.Kind}}</td>
+    <td>{{.Identity}}</td>
+    <td class="added">{{fmtDay .AddedAt}}</td>
+    <td>{{if .LastUsed.IsZero}}{{$.MethodsText "never_used"}}{{else}}{{fmtDay .LastUsed}}{{end}}</td>
+  </tr>
+  {{end}}
+</table>
+</div>
+{{end}}
 <h2>Command-line access</h2>
 <p class="small">Every terminal that can act as {{.Address}}.</p>
 {{if .Tokens}}

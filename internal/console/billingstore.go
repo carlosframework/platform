@@ -380,27 +380,39 @@ func (s *Store) BillingAccountByCustomer(customer string) (*billingAccount, erro
 }
 
 // SetBillingCustomer binds the account's provider customer. Binding the
-// same customer again is a no-op; a customer bound to another account, or
-// a second customer for this one, is an error.
-func (s *Store) SetBillingCustomer(accountID int64, customer string, now time.Time) error {
+// same customer preserves its binding time. An optional currency fixes an
+// unset currency in the same write, including for an existing card customer.
+// A different customer or fixed currency is refused.
+func (s *Store) SetBillingCustomer(accountID int64, customer string, now time.Time, currency ...string) error {
+	fix := ""
+	if len(currency) > 0 {
+		fix = currency[0]
+	}
 	if customer == "" {
 		return errors.New("billing: empty customer")
 	}
-	res, err := s.db.Exec(`INSERT INTO billing_accounts (account_id, customer, synced_at, bound_at) VALUES (?, ?, ?, ?)
- ON CONFLICT(account_id) DO UPDATE SET customer = excluded.customer, bound_at = excluded.bound_at WHERE billing_accounts.customer = ''`,
-		accountID, customer, now.Unix(), now.Unix())
+	res, err := s.db.Exec(`INSERT INTO billing_accounts (account_id, customer, synced_at, bound_at, currency) VALUES (?, ?, ?, ?, ?)
+ ON CONFLICT(account_id) DO UPDATE SET customer = excluded.customer,
+ bound_at = CASE WHEN billing_accounts.customer = '' THEN excluded.bound_at ELSE billing_accounts.bound_at END,
+ currency = CASE WHEN billing_accounts.currency = '' THEN excluded.currency ELSE billing_accounts.currency END
+ WHERE (billing_accounts.customer = '' OR billing_accounts.customer = excluded.customer)
+ AND (excluded.currency = '' OR billing_accounts.currency = '' OR billing_accounts.currency = excluded.currency)`,
+		accountID, customer, now.Unix(), now.Unix(), fix)
 	if err != nil {
 		return err
 	}
 	if n, err := res.RowsAffected(); err != nil || n == 1 {
 		return err
 	}
-	var bound string
-	if err := s.db.QueryRow(`SELECT customer FROM billing_accounts WHERE account_id = ?`, accountID).Scan(&bound); err != nil {
+	var bound, fixed string
+	if err := s.db.QueryRow(`SELECT customer, currency FROM billing_accounts WHERE account_id = ?`, accountID).Scan(&bound, &fixed); err != nil {
 		return err
 	}
 	if bound != customer {
 		return errors.New("billing: the account already has another customer")
+	}
+	if fix != "" && fixed != fix {
+		return currencyFixedRefusal{Currency: fixed}
 	}
 	return nil
 }

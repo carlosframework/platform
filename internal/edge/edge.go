@@ -114,8 +114,9 @@ type Activator interface {
 // its backend. The host→backend map is swapped atomically, so reloads and
 // zero-downtime deploys never drop a live connection.
 type Edge struct {
-	demo demo.Config
-	reg  *registry.Registry
+	demo   demo.Config
+	devbox bool // installs front-door proxy hooks on every reload
+	reg    *registry.Registry
 	// hold is this Edge's local-upstream hold settings (localhold.go), set
 	// before the startup Reload and read by it.
 	hold      localHold
@@ -296,8 +297,8 @@ type Edge struct {
 	gzipOn bool
 	// guard is CARLOS_EDGE_PROTECT, read once in New: what the edge does
 	// with a request matching a hard or probe rule (guard.go). By default
-	// each rule's own mode, and in catalogue version 1 that is only ever to
-	// watch.
+	// each rule's own mode: from catalogue version 2 the hard tier blocks
+	// and the probe tier watches.
 	guard guardMode
 	// guardMint is mintRef, bound once in New: a method value taken per
 	// request would allocate for every guarded request, and most never
@@ -330,7 +331,8 @@ type Edge struct {
 	// changeWatch resolves the process's change-index watch (#336), handed
 	// down through WithChangeWatch. The cert mirror and the home map call it
 	// on every poll. nil, or a nil watch, keeps both on today's full reads.
-	changeWatch func() *release.ChangeWatch
+	departureTick func(context.Context, DepartureView)
+	changeWatch   func() *release.ChangeWatch
 	// homes, when non-nil, is the mirror of control/edges/ plus the mesh keys
 	// (homemap.go): who homes a host this box does not serve, and what proves
 	// an inbound hop. Atomic because it is armed in RunWithActivatorReady after
@@ -943,7 +945,8 @@ func (e *Edge) Reload() error {
 		// fold below (its Served, the destination after that fold, is what
 		// the console's held-host reason FPR-C08 reads).
 		served, viaFleet := verdict.Arm[t.Host]
-		switch DispatchArm(t, viaFleet, e.tunnels != nil) {
+		arm := DispatchArm(t, viaFleet, e.tunnels != nil)
+		switch arm {
 		// A forward row (fleet public routes spec §4.2) is the hub's row for
 		// an app placed on a fleet: it runs nothing here, and the only way it
 		// is ever served is through its fleet's tunnel. FIRST, ahead of the
@@ -1148,6 +1151,13 @@ func (e *Edge) Reload() error {
 		// Wrapping the handler covers each way the proxy is reached: the
 		// ordinary path, the upgrade branch, the activator and a fill.
 		if p, ok := proxy.(*httputil.ReverseProxy); ok {
+			if e.devbox {
+				socketPath := ""
+				if arm == ArmSocket {
+					socketPath = t.Socket
+				}
+				configureDevboxProxy(p, socketPath)
+			}
 			proxy = assetScrubbedProxy{p}
 		}
 		if t.Version != "" && t.Kind != "static" && t.Kind != "status" && !genManaged {

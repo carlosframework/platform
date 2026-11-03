@@ -102,6 +102,9 @@ type AlertRow struct {
 	Box, Rule string
 	Value     float64
 	FiredAt   time.Time
+	// Detail is what a per-subject rule is about: the unit, for restarts.
+	// Empty for a rule with no subject.
+	Detail string
 }
 
 // metricsCacheTTL is how soon after a successful sweep LoadMetrics considers
@@ -1029,7 +1032,10 @@ func (s *Server) sweepAlerts(ctx context.Context) ([]AlertRow, error) {
 			if !rs.Firing {
 				continue
 			}
-			rows = append(rows, AlertRow{Box: box, Rule: name, Value: rs.Value, FiredAt: rs.FiredAt})
+			// A per-subject rule ("restarts@<unit>") shows as its kind with
+			// the subject beside it.
+			kind, about := metrics.SplitRule(name)
+			rows = append(rows, AlertRow{Box: box, Rule: kind, Value: rs.Value, FiredAt: rs.FiredAt, Detail: about})
 		}
 	}
 	return rows, nil

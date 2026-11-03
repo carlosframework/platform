@@ -9,6 +9,11 @@ package console
 // here. The change.* keys below are the plan's drafts for Task 10, declared
 // here because Confirm now and the refusals of this task use them.
 var billingCopy = map[string]string{
+	// Approved by delegation (Luna), 2026-11-03: domain registration Plan 2, slice 1.
+	"button.card": "Add a card",
+	"card.failed": "We could not open the card setup page. Try again later.",
+	"card.hint":   "Save a card for buying domains. Nothing is charged until you buy one.",
+
 	"change.done":      "Your billing change is saved.",
 	"change.pending":   "Your card didn't go through, so nothing changed. Pay from Payment and invoices to finish.",
 	"change.declined":  "Your card was declined, so nothing changed.",
@@ -133,6 +138,7 @@ var billingCopy = map[string]string{
 	"limit.disk":       "%s disk per app",
 	"limit.storage":    "%s object storage",
 	"limit.email":      "%s emails a day",
+	"limit.pdf":        "%s PDFs a month",
 	"limit.bandwidth":  "%s bandwidth a month",
 	"limit.domains":    "Custom domains",
 	"limit.members":    "Up to %d members",
@@ -171,6 +177,7 @@ var billingCopy = map[string]string{
 	"usage.of":              "%s of %s used",
 	"usage.of_today":        "%s of %s used today",
 	"usage.of_month":        "%s of %s used this month",
+	"usage.pdf":             "%d of %d PDFs this month",
 	"usage.unknown":         "Usage not known yet",
 	"usage.disk":            "Up to %s per app",
 	"usage.you_use":         "You use %s",
@@ -178,5 +185,6 @@ var billingCopy = map[string]string{
 	"usage.label.running":   "Apps and instances",
 	"usage.label.storage":   "Object storage",
 	"usage.label.email":     "Email",
+	"usage.label.pdf":       "PDFs",
 	"usage.label.bandwidth": "Bandwidth",
 }

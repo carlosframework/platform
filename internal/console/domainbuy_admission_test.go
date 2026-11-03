@@ -22,7 +22,7 @@ func TestBuyAdmissionNeutralityGuard(t *testing.T) {
 		{name: "offered", suffix: "com", status: 409, checks: 8},
 		{name: "outside-catalog", suffix: "io", key: "notOffered", status: 422},
 		{name: "non-registrable", suffix: "shop.com", key: "nameError", status: 422},
-		{name: "missing-currency", suffix: "com", key: "notOffered", status: 422},
+		{name: "missing-currency", suffix: "com", key: "currency", status: 422},
 		{name: "held-premium", suffix: "com", status: 409, checks: 8, premium: true},
 		{name: "held-high-cost", suffix: "com", status: 409, checks: 8},
 		{name: "registered-premium", suffix: "com", status: 409, checks: 8, premium: true},

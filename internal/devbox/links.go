@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -18,6 +19,7 @@ type Kind string
 const (
 	KindLive   Kind = "live"
 	KindFolder Kind = "folder"
+	KindSocket Kind = "socket"
 )
 
 // Link is the record of one published name.
@@ -26,6 +28,8 @@ type Link struct {
 	OwnerName string    `json:"ownerName"`
 	OwnerUID  uint32    `json:"ownerUID"`
 	Kind      Kind      `json:"kind"`
+	Socket    string    `json:"socket,omitempty"`
+	Allow     []string  `json:"allow,omitempty"`
 	Port      int       `json:"port,omitempty"`     // live only
 	Snapshot  string    `json:"snapshot,omitempty"` // folder only: current snapshot dir name
 	Created   time.Time `json:"created"`
@@ -74,6 +78,7 @@ func (l *Links) Get(name string) (Link, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	k, ok := l.links[name]
+	k.Allow = slices.Clone(k.Allow)
 	return k, ok
 }
 
@@ -95,6 +100,7 @@ func (l *Links) Put(link Link) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	next := l.copyLocked()
+	link.Allow = slices.Clone(link.Allow)
 	next[link.Name] = link
 	return l.commitLocked(next)
 }
@@ -130,6 +136,7 @@ func (l *Links) All() []Link {
 	defer l.mu.Unlock()
 	out := make([]Link, 0, len(l.links))
 	for _, k := range l.links {
+		k.Allow = slices.Clone(k.Allow)
 		out = append(out, k)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })

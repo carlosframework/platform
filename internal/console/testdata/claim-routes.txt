@@ -127,6 +127,7 @@ route GET /api/cli/system/geoip
 route GET /api/cli/system/hosts-used/status
 route GET /api/cli/system/jobs/{id}
 route GET /api/cli/system/layout
+route GET /api/cli/system/pdf
 route GET /api/cli/system/pointer-digests
 route GET /api/cli/system/status
 route GET /apps
@@ -198,6 +199,7 @@ route POST /a/{sqid}/apps/{app}/rollback
 route POST /a/{sqid}/apps/{app}/star
 route POST /a/{sqid}/apps/{app}/store/destroy
 route POST /a/{sqid}/apps/{app}/swap
+route POST /a/{sqid}/billing/card
 route POST /a/{sqid}/billing/change
 route POST /a/{sqid}/billing/checkout
 route POST /a/{sqid}/billing/confirm
@@ -279,6 +281,7 @@ route POST /api/cli/apps/{account}/{app}/keep
 route POST /api/cli/apps/{account}/{app}/ledgers/publish
 route POST /api/cli/apps/{account}/{app}/ledgers/{ledger}/append
 route POST /api/cli/apps/{account}/{app}/ledgers/{ledger}/blobs
+route POST /api/cli/apps/{account}/{app}/pdf/{route...}
 route POST /api/cli/apps/{account}/{app}/place
 route POST /api/cli/apps/{account}/{app}/promote
 route POST /api/cli/apps/{account}/{app}/regions/guess

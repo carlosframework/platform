@@ -46,8 +46,9 @@ const (
 	Operate Role = "operate"
 	// Service is an app calling a platform SERVICE at runtime — work the
 	// platform performs for the app, on the app's own data, that costs the
-	// deployment resources. Scanning an object is the first; PDF rendering is
-	// the next.
+	// deployment resources. Scanning an object and PDF rendering use Service
+	// doors. PDF rendering uses POST /api/cli/apps/{account}/{app}/pdf/...
+	// and is configured by CARLOS_PDF_ADDR, with no system record.
 	//
 	// It is deliberately NOT Instance. That role is defined by observation of
 	// its call sites rather than by its name, and a token minted to read logs

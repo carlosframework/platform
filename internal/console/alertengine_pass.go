@@ -340,7 +340,7 @@ func alertEmitRows(ctx context.Context, emits []alertEmit, settings map[string]a
 		if in.Scope != alertScopeFleet {
 			continue // account connectors are a later plan
 		}
-		st, set := settings[in.Rule]
+		st, set := settings[alertRuleKind(in.Rule)]
 		if set && !st.Enabled {
 			continue
 		}
@@ -377,6 +377,7 @@ func alertRuleConnectors(st alertRuleSetting, conns []alertConnector) []int64 {
 // alertValued are the rules whose value means something in a message.
 var alertValued = map[string]bool{
 	"disk": true, "mem": true, "cpu": true, "lag": true, "geoip": true, "disk_eta": true, "box_silent": true, "cert_expiring": true,
+	"restarts": true,
 }
 
 // alertEmitNote is what one emit says, stored without links (ruling R-2).
@@ -425,7 +426,7 @@ func alertEmitNote(em alertEmit, sig *alertSignals, now time.Time) alertNote {
 	} else {
 		n.What = alertRuleCopy(in.Rule, "what.none")
 	}
-	if v, ok := sig.value(alertKey{in.Scope, in.Rule, n.Subject}); ok && alertValued[in.Rule] && named {
+	if v, ok := sig.value(alertKey{in.Scope, in.Rule, n.Subject}); ok && alertValued[alertRuleKind(in.Rule)] && named {
 		n.What += " " + fmt.Sprintf(alertCopy["what.value"], alertValueText(in.Rule, v))
 	}
 	switch {
@@ -466,9 +467,10 @@ func alertUnits(n int, unit string) string {
 	return strconv.Itoa(n) + " " + unit + "s"
 }
 
-// alertRuleCopy is rule's line part, or the default rule's.
+// alertRuleCopy is rule's line part (its kind's, for a per-subject rule),
+// or the default rule's.
 func alertRuleCopy(rule, part string) string {
-	if s, ok := alertCopy["rule."+rule+"."+part]; ok {
+	if s, ok := alertCopy["rule."+alertRuleKind(rule)+"."+part]; ok {
 		return s
 	}
 	return alertCopy["rule.default."+part]
@@ -727,9 +729,10 @@ func writeAlertBeatFile(path string, now time.Time) error {
 //
 // An unknown rule name (a future rule this console has not been taught) is
 // rendered as a bare number rather than being given someone else's unit: a
-// unitless figure is honest, a wrong unit is not.
+// unitless figure is honest, a wrong unit is not. A per-subject rule
+// ("restarts@<unit>") has its kind's unit.
 func alertValueText(rule string, value float64) string {
-	switch rule {
+	switch alertRuleKind(rule) {
 	case "disk", "mem", "cpu":
 		return fmt.Sprintf("%.0f%%", value*100)
 	case "lag":
@@ -743,6 +746,8 @@ func alertValueText(rule string, value float64) string {
 		return fmt.Sprintf("%.0f minutes since its last report", value)
 	case "cert_expiring":
 		return fmt.Sprintf("%.0f days left", value)
+	case "restarts":
+		return fmt.Sprintf("%d restarts in 10 minutes", int(value))
 	default:
 		return strconv.FormatFloat(value, 'g', -1, 64)
 	}

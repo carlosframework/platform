@@ -3,14 +3,20 @@ package rootaws
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"log"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/feature/ec2/imds"
 )
 
 func TestParseStaticCredentials(t *testing.T) {
@@ -291,6 +297,123 @@ func TestRootCredentialsOffcloudSelection(t *testing.T) {
 			got, err := offcloudCredentials(path)
 			if err != nil || got.HasKeys() || got.SessionToken != "" {
 				t.Fatalf("environment keys must bypass file and leave static fields unset: %v", err)
+			}
+		})
+	}
+}
+
+func TestLoadStaticConfigCredentials(t *testing.T) {
+	for _, ambient := range []bool{false, true} {
+		t.Run(fmt.Sprint(ambient), func(t *testing.T) {
+			isolatedAWSEnv(t)
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				http.Error(w, "unexpected credential lookup", http.StatusForbidden)
+			}))
+			defer server.Close()
+			t.Setenv("AWS_EC2_METADATA_DISABLED", "false")
+			t.Setenv("AWS_EC2_METADATA_SERVICE_ENDPOINT", server.URL)
+			t.Setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", server.URL)
+			if ambient {
+				t.Setenv("AWS_ACCESS_KEY_ID", "ENV_ACCESS")
+				t.Setenv("AWS_SECRET_ACCESS_KEY", "ENV_SECRET")
+			}
+			t.Setenv("AWS_SESSION_TOKEN", "ENV_TOKEN")
+			dir := t.TempDir()
+			t.Setenv("HOME", dir)
+			if err := os.Mkdir(filepath.Join(dir, ".aws"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, ".aws", "credentials")
+			body := []byte("[default\naws_access_key_id=FILE_ACCESS\naws_secret_access_key=FILE_SECRET\n")
+			if err := os.WriteFile(path, body, 0600); err != nil {
+				t.Fatal(err)
+			}
+			config := filepath.Join(dir, ".aws", "config")
+			if err := os.WriteFile(config, []byte("[invalid section\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("AWS_SHARED_CREDENTIALS_FILE", path)
+			t.Setenv("AWS_CONFIG_FILE", config)
+			cfg, err := LoadStaticConfig(context.Background(), "GIVEN_ACCESS", " GIVEN_SECRET/+== ",
+				awsconfig.WithCredentialsProvider(credentials.NewStaticCredentialsProvider("OPTION_ACCESS", "OPTION_SECRET", "OPTION_TOKEN")),
+				awsconfig.WithSharedConfigFiles([]string{config}),
+				awsconfig.WithSharedCredentialsFiles([]string{path}),
+				awsconfig.WithSharedConfigProfile("untrusted"),
+				awsconfig.WithRegion("us-east-1"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := cfg.Credentials.Retrieve(context.Background())
+			if err != nil || got.AccessKeyID != "GIVEN_ACCESS" || got.SecretAccessKey != " GIVEN_SECRET/+== " || got.SessionToken != "" {
+				t.Fatalf("explicit static credentials were not preserved: %v", err)
+			}
+			if cfg.Region != "us-east-1" || requests.Load() != 0 {
+				t.Fatal("static loading consulted another configuration source")
+			}
+		})
+	}
+}
+
+func TestLoadStaticConfigEmptyCredentials(t *testing.T) {
+	for _, tc := range []struct{ access, secret, field string }{
+		{"", "SECRET_SENTINEL", "accessKeyID"},
+		{"ACCESS_SENTINEL", "", "secretAccessKey"},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			_, err := LoadStaticConfig(context.Background(), tc.access, tc.secret)
+			if err == nil || !strings.Contains(err.Error(), tc.field) {
+				t.Fatalf("missing credential field not named: %v", err)
+			}
+			if strings.Contains(err.Error(), "SENTINEL") {
+				t.Fatal("error leaked credentials")
+			}
+		})
+	}
+}
+
+func TestLoadStaticConfigRefusesEnvironmentProfiles(t *testing.T) {
+	for _, name := range []string{"AWS_PROFILE", "AWS_DEFAULT_PROFILE"} {
+		t.Run(name, func(t *testing.T) {
+			isolatedAWSEnv(t)
+			t.Setenv(name, "PROFILE_SENTINEL")
+			_, err := LoadStaticConfig(context.Background(), "ACCESS_SENTINEL", "SECRET_SENTINEL")
+			if err == nil || !strings.Contains(err.Error(), name) || strings.Contains(err.Error(), "SENTINEL") {
+				t.Fatalf("profile not safely refused: %v", err)
+			}
+		})
+	}
+}
+
+func TestLoadStaticConfigNeverConsultsIMDS(t *testing.T) {
+	for _, mode := range []string{"environment defaults", "caller defaults", "caller region"} {
+		t.Run(mode, func(t *testing.T) {
+			isolatedAWSEnv(t)
+			t.Setenv("AWS_REGION", "")
+			t.Setenv("AWS_DEFAULT_REGION", "")
+			t.Setenv("AWS_EXECUTION_ENV", "")
+			t.Setenv("AWS_EC2_METADATA_DISABLED", "false")
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				http.Error(w, "unexpected metadata request", http.StatusForbidden)
+			}))
+			defer server.Close()
+			t.Setenv("AWS_EC2_METADATA_SERVICE_ENDPOINT", server.URL)
+			client := imds.New(imds.Options{Endpoint: server.URL, HTTPClient: server.Client(), ClientEnableState: imds.ClientEnabled})
+			var opts []func(*awsconfig.LoadOptions) error
+			switch mode {
+			case "environment defaults":
+				t.Setenv("AWS_DEFAULTS_MODE", "auto")
+			case "caller defaults":
+				opts = append(opts, awsconfig.WithDefaultsMode(aws.DefaultsModeAuto, func(o *awsconfig.DefaultsModeOptions) { o.IMDSClient = client }))
+			case "caller region":
+				opts = append(opts, awsconfig.WithEC2IMDSRegion(func(o *awsconfig.UseEC2IMDSRegion) { o.Client = client }))
+			}
+			_, err := LoadStaticConfig(context.Background(), "GIVEN_ACCESS", "GIVEN_SECRET", opts...)
+			if err != nil || requests.Load() != 0 {
+				t.Fatalf("static loading contacted IMDS: requests=%d, err=%v", requests.Load(), err)
 			}
 		})
 	}

@@ -935,8 +935,21 @@ func (s *S3Store) Open(ctx context.Context, key string) (io.ReadCloser, string, 
 		}
 		return nil, "", err
 	}
-	return out.Body, aws.ToString(out.ETag), nil
+	size := int64(-1)
+	if out.ContentLength != nil {
+		size = *out.ContentLength
+	}
+	return &sizedObjectBody{ReadCloser: out.Body, size: size}, aws.ToString(out.ETag), nil
 }
+
+// Size describes this opened version; -1 means the backend omitted it.
+// Keeping it on the body avoids a separate metadata request and its race.
+type sizedObjectBody struct {
+	io.ReadCloser
+	size int64
+}
+
+func (b *sizedObjectBody) Size() int64 { return b.size }
 
 // EnableChangeIndex makes every successful Put, PutFrom, Delete and
 // DeleteIfMatch inside a change scope bump control/changes.json afterwards

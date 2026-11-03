@@ -185,3 +185,92 @@ func TestConditionalDeleteS3ActualWire(t *testing.T) {
 		})
 	}
 }
+
+func TestDepartureIndexedDeleteAcknowledgesBoth(t *testing.T) {
+	ctx := t.Context()
+	s := NewDirStore(t.TempDir())
+	key := "control/edges/dead.json"
+	tag, err := s.Put(ctx, key, []byte("old"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = DeleteIfMatchIndexed(ctx, s, key, tag); err != nil {
+		t.Fatal(err)
+	}
+	idx, _, err := ReadChangeIndex(ctx, s)
+	if err != nil || idx.Entries["control/edges"] != 1 {
+		t.Fatal(idx, err)
+	}
+	if err = DeleteIfMatchIndexed(ctx, &deleteTrap{}, key, tag); !errors.Is(err, ErrConditionalDeleteUnsupported) {
+		t.Fatal(err)
+	}
+}
+func TestDepartureIndexedDeleteReturnsIndexFailure(t *testing.T) {
+	ctx := t.Context()
+	s := NewDirStore(t.TempDir())
+	key := "control/edges/dead.json"
+	tag, err := s.Put(ctx, key, []byte("old"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.Put(ctx, ChangeIndexKey, []byte(`{"schema":99}`), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = DeleteIfMatchIndexed(ctx, s, key, tag); !errors.Is(err, ErrChangeIndexSchema) {
+		t.Fatal(err)
+	}
+	if _, _, err = s.Get(ctx, key); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+}
+
+func TestDepartureRequestBudgetIndexConflicts(t *testing.T) {
+	for _, conflicts := range []int{0, 1, 2, 3, 4} {
+		t.Run(fmt.Sprint(conflicts), func(t *testing.T) {
+			var mu sync.Mutex
+			gets, puts, deletes := 0, 0, 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				switch {
+				case r.Method == http.MethodDelete && r.URL.Path == "/bucket/control/edges/dead.json":
+					deletes++
+					if r.Header.Get("If-Match") != "exact" {
+						t.Error("retained ETag missing")
+					}
+					w.WriteHeader(204)
+				case r.Method == http.MethodGet && r.URL.Path == "/bucket/"+ChangeIndexKey:
+					gets++
+					w.Header().Set("ETag", `"index"`)
+					fmt.Fprint(w, `{"schema":1,"entries":{"control/edges":1}}`)
+				case r.Method == http.MethodPut && r.URL.Path == "/bucket/"+ChangeIndexKey:
+					puts++
+					if puts <= conflicts {
+						w.Header().Set("Content-Type", "application/xml")
+						w.WriteHeader(412)
+						fmt.Fprint(w, `<Error><Code>PreconditionFailed</Code></Error>`)
+					} else {
+						w.Header().Set("ETag", `"next"`)
+						w.WriteHeader(200)
+					}
+				default:
+					t.Error("unexpected request", r.Method, r.URL.Path)
+					w.WriteHeader(500)
+				}
+			}))
+			defer srv.Close()
+			s := &S3Store{Bucket: "bucket", Client: awss3.New(awss3.Options{Region: "eu-west-1", Credentials: credentials.NewStaticCredentialsProvider("fixture", "fixture", ""), BaseEndpoint: aws.String(srv.URL), UsePathStyle: true, RetryMaxAttempts: 1})}
+			err := DeleteIfMatchIndexed(t.Context(), s, "control/edges/dead.json", "exact")
+			if (conflicts == 4) != errors.Is(err, ErrCASConflict) {
+				t.Fatal(err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			want := min(conflicts+1, 4)
+			if gets != want || puts != want || deletes != 1 {
+				t.Fatalf("GET=%d PUT=%d DELETE=%d want=%d/%d/1", gets, puts, deletes, want, want)
+			}
+		})
+	}
+}

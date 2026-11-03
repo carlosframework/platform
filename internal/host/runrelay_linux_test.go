@@ -292,6 +292,7 @@ func newRelayWorld(t *testing.T, rt registry.Route) *relayWorld {
 	events := &eventLog{}
 	w.events = events
 	w.relay = newRunRelay(pub, func() (string, string, bool) { return "home/b1", "fleet-bearer", true }, func(string) bool { return true })
+	w.launch = runDutyFixture{runLauncher: l, holds: func(host string) bool { return w.relay.holds(host) }}
 	w.relay.openWait, w.relay.alive, w.relay.lostAfter = 2*time.Second, 200*time.Millisecond, 2*time.Second
 	return &relayWorld{bucket: bucket, box: box, door: door, w: w, rec: *got, id: id, events: events, priv: priv, launcher: l, handle: h}
 }
@@ -752,5 +753,41 @@ func TestFleetRunsWorkerRequestBudget(t *testing.T) {
 	rw2.consider(t)
 	if got := count.take(); len(got) != 0 {
 		t.Fatalf("a run let go, two passes: %q", got)
+	}
+}
+
+func TestHADutyRelayLeaseLossAfterPickup(t *testing.T) {
+	rt := baseRelayRoute()
+	rt.HA = true
+	rw := newRelayWorld(t, rt)
+	var sink *dutyTrackedSink
+	rw.w.start = func(f func()) {
+		if rw.run(t).State != provision.RunPicked {
+			t.Fatal("not picked before lease loss")
+		}
+		h := rw.w.active[rw.id]
+		sink = &dutyTrackedSink{runSink: h.sink}
+		h.sink = sink
+		rw.w.relay.holds = func(string) bool { return false }
+		f()
+	}
+	rw.w.consider(context.Background(), rw.rec)
+	if sink == nil {
+		t.Fatal("not picked")
+	}
+	defer sink.close()
+	if !sink.closed || sink.finishes != 1 || rw.w.active[rw.id] != nil || rw.launcher.calls != 0 {
+		t.Fatalf("closed=%v finishes=%d active=%v launches=%d", sink.closed, sink.finishes, rw.w.active[rw.id] != nil, rw.launcher.calls)
+	}
+	select {
+	case <-rw.door.over:
+	case <-time.After(time.Second):
+		t.Fatal("relay connection stayed open")
+	}
+	if res := rw.result(t); res.Refused != runs.RefusedIncarnation || rw.run(t).State != provision.RunDone {
+		t.Fatalf("result=%+v run=%+v", res, rw.run(t))
+	}
+	if rw.box.writes.Load() != 0 {
+		t.Fatal("fleet wrote to bucket")
 	}
 }

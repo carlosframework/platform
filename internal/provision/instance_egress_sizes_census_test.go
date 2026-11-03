@@ -43,7 +43,8 @@ func instanceEgressSizesWriteCensusInventory() []censusEntry {
 	replacements := []censusEntry{
 		{"internal/console/apiinstances.go", "Server.handleAPIInstanceList", "key-site", "lit:instances", "0e4720ae3420f8a20e07ac5c3e0b2a2aa929050826dd8103195875f1cd6b0691"},
 		{"internal/console/authcli.go", "Server.registerCLIRoutes", "key-site", "lit:instances,lit:sidecars", "bfbc8c69caa3f5c3b0e6bef1dea0cac50ac72081ca33d78cc14e452780e369f1"},
-		{"internal/edge/storedoor.go", "storeDoor.serveObject", "record-transport", "sel:Put", "01ca88042b0ddf07001b48da6a39d1aa1a5c2534f1dca71f1bfc3b0c78cbeaec"},
+		// Re-digested for storedoor-stream-get: GET streams through openGET with concurrency limits; the same ACL- and precondition-gated Put and bounded PUT body read are unchanged.
+		{"internal/edge/storedoor.go", "storeDoor.serveObject", "record-transport", "sel:Put", "d328982ab92ad428797b02bab5c285721d4d346e25b9e5e1640ab29ae362c402"},
 		{"internal/hostops/mutation_classifier.go", "ClassifyMutation", "reference", "str:Put", "d6c092d22943d0db17abed14cb73dda8a90e2753f2c9e790ddde9dd5dd36614c"},
 		{"internal/provision/reconcile.go", "Reconcile", "key-site", "key:ParseRecordKey,key:RecordKey,lit:instances", "be424187c00d65935209ce8146aa7e24832ccf24af129075f7e94550e99683d0"},
 		{"internal/provision/reconcile.go", "mintHeld", "key-site", "key:RecordKey", "c1334db2723716381f2fe57c60ccba3bd4953fcf57a155808ef3f14bb89f9c4a"},

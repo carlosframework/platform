@@ -22,6 +22,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"math"
 	"mime"
 	"net/http"
 	"os"
@@ -408,37 +409,76 @@ func (s *staticSite) ensureExtracted(ctx context.Context, version, want string) 
 	if art == nil {
 		return "", "", fmt.Errorf("release %s/%s has no %s artifact", s.app, version, siteArtifactFile)
 	}
-	data, _, err := release.GetQualified(ctx, s.store, release.ArtifactKey(s.acct, s.app, version, art.File))
+	if art.Size < 0 || art.Size == math.MaxInt64 {
+		return "", "", fmt.Errorf("%s invalid size %d", siteArtifactFile, art.Size)
+	}
+	started := time.Now()
+	key := release.ArtifactKey(s.acct, s.app, version, art.File)
+	body, _, err := release.OpenQualifiedStreaming(ctx, s.store, key)
+	if errors.Is(err, errors.ErrUnsupported) {
+		const getFallbackMax = 64 << 20
+		if art.Size > getFallbackMax {
+			return "", "", fmt.Errorf("%s size %d exceeds Get-only store limit %d", siteArtifactFile, art.Size, getFallbackMax)
+		}
+		body, _, err = release.OpenQualified(ctx, s.store, key)
+	}
 	if err != nil {
 		return "", "", err
 	}
-	sum := sha256.Sum256(data)
-	if hex.EncodeToString(sum[:]) != art.SHA256 {
-		return "", "", fmt.Errorf("%s sha256 mismatch (manifest %s, stored %s): refusing to extract",
-			siteArtifactFile, art.SHA256, hex.EncodeToString(sum[:]))
-	}
-	if int64(len(data)) != art.Size {
-		return "", "", fmt.Errorf("%s size mismatch (manifest %d, stored %d)", siteArtifactFile, art.Size, len(data))
-	}
+	defer body.Close()
 	appDir := s.appDir()
 	if err := os.MkdirAll(appDir, 0o755); err != nil {
+		return "", "", err
+	}
+	artifact, err := os.CreateTemp(appDir, ".artifact-")
+	if err != nil {
+		return "", "", err
+	}
+	named := true
+	defer func() {
+		artifact.Close()
+		if named {
+			os.Remove(artifact.Name())
+		}
+	}()
+	if unlinkOpenStaticArtifact {
+		if err := os.Remove(artifact.Name()); err != nil {
+			return "", "", err
+		}
+		named = false
+	}
+	hash := sha256.New()
+	n, err := io.Copy(io.MultiWriter(artifact, hash), io.LimitReader(body, art.Size+1))
+	if err != nil {
+		return "", "", err
+	}
+	if n > art.Size {
+		return "", "", fmt.Errorf("%s size mismatch (manifest %d, stored more than %d)", siteArtifactFile, art.Size, art.Size)
+	}
+	if n < art.Size {
+		return "", "", fmt.Errorf("%s size mismatch (manifest %d, stored %d)", siteArtifactFile, art.Size, n)
+	}
+	if sum := hex.EncodeToString(hash.Sum(nil)); sum != art.SHA256 {
+		return "", "", fmt.Errorf("%s sha256 mismatch (manifest %s, stored %s): refusing to extract",
+			siteArtifactFile, art.SHA256, sum)
+	}
+	if _, err := artifact.Seek(0, io.SeekStart); err != nil {
 		return "", "", err
 	}
 	tmp, err := os.MkdirTemp(appDir, ".extract-")
 	if err != nil {
 		return "", "", err
 	}
-	if err := extractSiteTar(data, tmp); err != nil {
-		os.RemoveAll(tmp)
+	defer os.RemoveAll(tmp)
+	if err := extractSiteTar(artifact, tmp); err != nil {
 		return "", "", err
 	}
 	if err := os.Rename(tmp, dst); err != nil {
-		os.RemoveAll(tmp)
-		if _, serr := os.Stat(dst); serr == nil {
-			return name, digest, nil // lost the staging race; the winner's tree is identical
+		if _, serr := os.Stat(dst); serr != nil {
+			return "", "", err
 		}
-		return "", "", err
 	}
+	log.Printf("INFO edge: static site=%s/%s version=%s bytes=%d seconds=%.3f", s.acct, s.app, version, n, time.Since(started).Seconds())
 	return name, digest, nil
 }
 
@@ -462,14 +502,14 @@ func (s *staticSite) pointCurrent(name string) error {
 // ExtractSite is extractSiteTar for callers outside this package: the devbox
 // registrar (localstatic.go) fills its local tree with it, under the same
 // refusals.
-func ExtractSite(data []byte, dst string) error { return extractSiteTar(data, dst) }
+func ExtractSite(data []byte, dst string) error { return extractSiteTar(bytes.NewReader(data), dst) }
 
 // extractSiteTar unpacks a verified site tar into dst, rejecting anything
 // that would write outside it: absolute names, ".." traversal, and non-file
 // entry types (a symlink in a site tar could alias the extraction outside
 // the cache — PackDir never emits one, so none is ever legitimate).
-func extractSiteTar(data []byte, dst string) error {
-	gz, err := gzip.NewReader(bytes.NewReader(data))
+func extractSiteTar(src io.Reader, dst string) error {
+	gz, err := gzip.NewReader(src)
 	if err != nil {
 		return fmt.Errorf("site tar: %v", err)
 	}

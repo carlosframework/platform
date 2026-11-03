@@ -30,6 +30,8 @@ func domainBackends(
 		"CARLOS_OPENPROVIDER_USERNAME",
 		"CARLOS_OPENPROVIDER_PASSWORD",
 		"CARLOS_DOMAIN_DELEGATION_SET_ID",
+		"CARLOS_DOMAIN_AWS_ACCESS_KEY_ID",
+		"CARLOS_DOMAIN_AWS_SECRET_ACCESS_KEY",
 		"CARLOS_DOMAIN_NAMESERVERS",
 		"CARLOS_DOMAIN_CATALOG",
 	} {
@@ -37,7 +39,7 @@ func domainBackends(
 		if strings.TrimSpace(value) == "" {
 			missing = append(missing, name)
 		}
-		if name != "CARLOS_OPENPROVIDER_PASSWORD" {
+		if name != "CARLOS_OPENPROVIDER_PASSWORD" && name != "CARLOS_DOMAIN_AWS_SECRET_ACCESS_KEY" {
 			value = strings.TrimSpace(value)
 		}
 		values[name] = value
@@ -64,6 +66,8 @@ func domainBackends(
 		nameservers[i] = strings.TrimSpace(nameservers[i])
 	}
 	cfg := route53zones.Config{
+		AccessKeyID:     values["CARLOS_DOMAIN_AWS_ACCESS_KEY_ID"],
+		SecretAccessKey: values["CARLOS_DOMAIN_AWS_SECRET_ACCESS_KEY"],
 		DelegationSetID: values["CARLOS_DOMAIN_DELEGATION_SET_ID"],
 		Nameservers:     nameservers,
 		SteeringHost:    steeringHost(),
@@ -73,7 +77,7 @@ func domainBackends(
 	}
 	z, err := newZones(context.Background(), cfg)
 	if err != nil || z == nil {
-		log.Print("console: cannot construct domain zone host; check CARLOS_DOMAIN_DELEGATION_SET_ID, CARLOS_DOMAIN_NAMESERVERS and AWS configuration")
+		log.Print("console: cannot construct domain zone host; check CARLOS_DOMAIN_DELEGATION_SET_ID, CARLOS_DOMAIN_NAMESERVERS, CARLOS_DOMAIN_AWS_ACCESS_KEY_ID, CARLOS_DOMAIN_AWS_SECRET_ACCESS_KEY and AWS configuration")
 		return nil, nil, nil, nil, nil
 	}
 	var apex zonehost.ApexSource

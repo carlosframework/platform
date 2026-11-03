@@ -1,0 +1,50 @@
+{
+  "action": "approve",
+  "approved_by": "Paul, in chat 2026-11-02 (\"Looks fine. Watch out for mobile wrapping.\")",
+  "strings": [
+    {
+      "id": "methods.heading",
+      "text": "Sign-in methods"
+    },
+    {
+      "id": "methods.lede",
+      "text": "Every way you can sign in as {address}."
+    },
+    {
+      "id": "methods.col_method",
+      "text": "Method"
+    },
+    {
+      "id": "methods.col_identity",
+      "text": "Signs in as"
+    },
+    {
+      "id": "methods.col_added",
+      "text": "Added"
+    },
+    {
+      "id": "methods.col_used",
+      "text": "Last used"
+    },
+    {
+      "id": "methods.kind_email",
+      "text": "Email link or code"
+    },
+    {
+      "id": "methods.kind_keymail",
+      "text": "Keymail"
+    },
+    {
+      "id": "methods.never_used",
+      "text": "Not yet"
+    },
+    {
+      "id": "signup.busy_title",
+      "text": "Try again later"
+    },
+    {
+      "id": "signup.busy",
+      "text": "Too many new accounts have been made from here in the last hour. Try again later, or sign in to an account you already have."
+    }
+  ]
+}

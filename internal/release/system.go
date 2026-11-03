@@ -7,8 +7,9 @@
 //
 // A typed record per feature rather than one generic settings map, for the
 // same reason: a map would be features.json by another name, uninterpreted and
-// impossible to schema-pin meaningfully. system/pdf.json later is a new type
-// and a new door, not a new magic string.
+// impossible to schema-pin meaningfully. PDF rendering is a Service door
+// (POST /api/cli/apps/{account}/{app}/pdf/...), configured by CARLOS_PDF_ADDR,
+// with no system record.
 package release
 
 import (

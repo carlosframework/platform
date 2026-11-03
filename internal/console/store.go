@@ -70,7 +70,8 @@ type Store struct {
 	// Store it was cut from.
 	mailEventsPruned *atomic.Int64
 	// mailPushPruned is the same stamp for the push queue (mailpush.go).
-	mailPushPruned *atomic.Int64
+	mailPushPruned   *atomic.Int64
+	pdfRendersPruned *atomic.Int64
 
 	// codeKey is the in-memory HMAC key for emailed sign-in codes
 	// (emailsignin_store.go). Minted per process and never written down, so a
@@ -92,7 +93,7 @@ func newStore(db *sql.DB) *Store {
 	_, _ = rand.Read(key)
 	ep := make([]byte, 8)
 	_, _ = rand.Read(ep)
-	return &Store{codeEpoch: hex.EncodeToString(ep), db: db, rawPool: db, rawBoot: db, mailEventsPruned: new(atomic.Int64), mailPushPruned: new(atomic.Int64), codeKey: key, names: &appNameLocks{},
+	return &Store{codeEpoch: hex.EncodeToString(ep), db: db, rawPool: db, rawBoot: db, mailEventsPruned: new(atomic.Int64), mailPushPruned: new(atomic.Int64), pdfRendersPruned: new(atomic.Int64), codeKey: key, names: &appNameLocks{},
 		planExemptID: OpsAccountID}
 }
 
@@ -329,6 +330,22 @@ func (s *Store) migrate() error {
 		`CREATE INDEX IF NOT EXISTS mail_events_by_time ON mail_events (account, app, at);`,
 		`CREATE INDEX IF NOT EXISTS mail_events_by_message ON mail_events (account, app, message_id);`,
 		`CREATE INDEX IF NOT EXISTS mail_events_by_age ON mail_events (received_at);`,
+		`CREATE TABLE IF NOT EXISTS pdf_renders (
+  id          INTEGER PRIMARY KEY,
+  account     TEXT NOT NULL,
+  app         TEXT NOT NULL,
+  credential  TEXT NOT NULL,
+  route       TEXT NOT NULL,
+  outcome     TEXT NOT NULL,
+  status      INTEGER NOT NULL,
+  bytes_in    INTEGER NOT NULL,
+  bytes_out   INTEGER NOT NULL,
+  duration_ms INTEGER NOT NULL,
+  at          INTEGER NOT NULL
+);`,
+		`CREATE INDEX IF NOT EXISTS pdf_renders_by_account ON pdf_renders (account, at);`,
+		`CREATE INDEX IF NOT EXISTS pdf_renders_by_account_outcome ON pdf_renders (account, outcome, at);`,
+		`CREATE INDEX IF NOT EXISTS pdf_renders_by_age ON pdf_renders (at);`,
 		// Where an app wants to be told about its email (mailpush.go): one
 		// path per app, POSTed on the app's own platform host. Absent row =
 		// the app is not told, which is every app until it asks.
@@ -603,6 +620,7 @@ func (s *Store) migrate() error {
 		// that predates the column was made through Keymail, so the default
 		// is the backfill.
 		`ALTER TABLE sessions ADD COLUMN method TEXT NOT NULL DEFAULT 'keymail';`,
+		`ALTER TABLE sessions ADD COLUMN method_id INTEGER NOT NULL DEFAULT 0;`,
 		// A team invite's seat authorisation (plans 6b, Call 11): what the
 		// owner agreed a new paid seat would cost when they invited, and when
 		// the charge it authorised applied (single use, Invariant 2). An
@@ -618,6 +636,9 @@ func (s *Store) migrate() error {
 		if _, err := s.db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
 		}
+	}
+	if err := migrateSignInMethods(s.db); err != nil {
+		return err
 	}
 	// The one-shot backfill of mail_sender_counts from mail_counts (senders
 	// design §8). It runs AFTER the ALTER list because mail_counts.deliveries
@@ -1607,10 +1628,10 @@ VALUES (?, ?, ?, ?, ?, ?)`,
 }
 
 // PendingInviteFor reads an invite without consuming it, behind the same
-// three gates AcceptInvite applies: unaccepted, addressed to address, and
-// unexpired. Any failure is one error, so the confirm page that shows it can
-// answer every refusal the same way.
-func (s *Store) PendingInviteFor(token, address string, now time.Time) (*Invite, error) {
+// three gates AcceptInvite applies: unaccepted, addressed to an address the
+// person holds, and unexpired. Any refusal gets the same error, so the
+// confirm page can answer every refusal the same way.
+func (s *Store) PendingInviteFor(token, person string, now time.Time) (*Invite, error) {
 	var i Invite
 	var created, expires, accepted int64
 	err := s.db.QueryRow(`SELECT token, account_id, address, invited_by, created_at, expires_at, accepted_at
@@ -1618,8 +1639,12 @@ FROM invites WHERE token = ?`, token).Scan(&i.Token, &i.AccountID, &i.Address, &
 	if err != nil {
 		return nil, err
 	}
-	if accepted != 0 || i.Address != address || now.Unix() > expires {
-		return nil, fmt.Errorf("console: that invite cannot be used by %s", address)
+	holds, err := holdsAddressTx(s.db, person, i.Address)
+	if err != nil {
+		return nil, err
+	}
+	if accepted != 0 || !holds || now.Unix() > expires {
+		return nil, fmt.Errorf("console: that invite cannot be used by %s", person)
 	}
 	i.CreatedAt = time.Unix(created, 0).UTC()
 	i.ExpiresAt = time.Unix(expires, 0).UTC()
@@ -1642,16 +1667,15 @@ func (s *Store) PendingInviteAddress(token string, now time.Time) (string, bool)
 
 // AcceptInvite consumes an invite and creates the membership, in one
 // transaction. Three gates, all inside it: the token must be unaccepted, the
-// address must be the one it was addressed to (an invite is not a bearer
-// token — the link lands in ONE keymail inbox and only that identity can use
-// it), and it must not have expired.
-func (s *Store) AcceptInvite(token, address string, now time.Time) (int64, error) {
+// person must hold the invited address, and it must not have expired.
+// The membership belongs to the person, even when the invite names an alias.
+func (s *Store) AcceptInvite(token, person string, now time.Time) (int64, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback()
-	accountID, err := acceptInviteTx(tx, token, address, now)
+	accountID, err := acceptInviteTx(tx, token, person, now)
 	if err != nil {
 		return 0, err
 	}
@@ -1663,7 +1687,7 @@ func (s *Store) AcceptInvite(token, address string, now time.Time) (int64, error
 
 // acceptInviteTx is AcceptInvite inside the caller's transaction (a
 // MembershipTransition write), with the same three gates. It never commits.
-func acceptInviteTx(tx *sql.Tx, token, address string, now time.Time) (int64, error) {
+func acceptInviteTx(tx *sql.Tx, token, person string, now time.Time) (int64, error) {
 	var accountID, expires, accepted int64
 	var want string
 	err := tx.QueryRow(`SELECT account_id, address, expires_at, accepted_at FROM invites WHERE token = ?`,
@@ -1677,7 +1701,11 @@ func acceptInviteTx(tx *sql.Tx, token, address string, now time.Time) (int64, er
 	if accepted != 0 {
 		return 0, fmt.Errorf("console: that invite has already been used")
 	}
-	if want != address {
+	holds, err := holdsAddressTx(tx, person, want)
+	if err != nil {
+		return 0, err
+	}
+	if !holds {
 		return 0, fmt.Errorf("console: that invite was sent to a different address")
 	}
 	if now.Unix() > expires {
@@ -1689,7 +1717,7 @@ func acceptInviteTx(tx *sql.Tx, token, address string, now time.Time) (int64, er
 	// An invite always grants member; owners are promoted deliberately.
 	if _, err := tx.Exec(`INSERT INTO memberships (account_id, address, role, added_at)
 VALUES (?, ?, ?, ?) ON CONFLICT(account_id, address) DO NOTHING`,
-		accountID, address, RoleMember, now.Unix()); err != nil {
+		accountID, person, RoleMember, now.Unix()); err != nil {
 		return 0, err
 	}
 	return accountID, nil
@@ -2844,13 +2872,19 @@ func (s *Store) CreateSession(address, keymailToken string, now time.Time) (stri
 // CreateSessionMethod is CreateSession with the way the session was proved
 // recorded: MethodKeymail or MethodEmail.
 func (s *Store) CreateSessionMethod(address, keymailToken, method string, now time.Time) (string, error) {
+	return s.CreateSessionVia(address, keymailToken, method, 0, now)
+}
+
+// CreateSessionVia records the sign-in method row behind the session.
+// A zero methodID keeps sessions made by legacy callers readable.
+func (s *Store) CreateSessionVia(address, keymailToken, method string, methodID int64, now time.Time) (string, error) {
 	raw, err := randomToken()
 	if err != nil {
 		return "", err
 	}
-	_, err = s.db.Exec(`INSERT INTO sessions (token_hash, address, keymail_token, method, created_at, expires_at)
-VALUES (?, ?, ?, ?, ?, ?)`,
-		hashToken(raw), address, keymailToken, method, now.Unix(), now.Add(SessionTTL).Unix())
+	_, err = s.db.Exec(`INSERT INTO sessions (token_hash, address, keymail_token, method, method_id, created_at, expires_at)
+VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		hashToken(raw), address, keymailToken, method, methodID, now.Unix(), now.Add(SessionTTL).Unix())
 	if err != nil {
 		return "", err
 	}
@@ -2880,6 +2914,18 @@ func (s *Store) SessionInfo(rawToken string, now time.Time) (address, method str
 		return "", "", false
 	}
 	return address, method, true
+}
+
+// SessionMethodID returns the sign-in method row for a live session.
+// Sessions predating method tracking return zero with ok true.
+func (s *Store) SessionMethodID(rawToken string, now time.Time) (int64, bool) {
+	var id, exp int64
+	err := s.db.QueryRow(`SELECT method_id, expires_at FROM sessions WHERE token_hash = ?`,
+		hashToken(rawToken)).Scan(&id, &exp)
+	if err != nil || now.Unix() > exp {
+		return 0, false
+	}
+	return id, true
 }
 
 // DeleteSession removes a session by its raw token.

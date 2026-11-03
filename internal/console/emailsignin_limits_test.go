@@ -19,6 +19,107 @@ func (c *limitClock) advance(d time.Duration) { c.t = c.t.Add(d) }
 
 func newTestLimits(c *limitClock) *emailLimits { return &emailLimits{now: c.now} }
 
+func TestNewPersonBudget(t *testing.T) {
+	c := newLimitClock()
+	l := newTestLimits(c)
+	for i := 0; i < 10; i++ {
+		if !l.newPerson("a") {
+			t.Fatalf("new person %d from a refused", i+1)
+		}
+	}
+	for i := 0; i < 200; i++ {
+		if l.newPerson("a") {
+			t.Fatal("11th new person from a allowed")
+		}
+	}
+	if !l.newPerson("b") {
+		t.Fatal("new person from b refused")
+	}
+	// Refusals from a must leave all 189 remaining global slots available.
+	for i := 0; i < 189; i++ {
+		if !l.newPerson(fmt.Sprintf("other%d", i)) {
+			t.Fatalf("global slot %d refused after IP refusals", i+12)
+		}
+	}
+	c.advance(61 * time.Minute)
+	if !l.newPerson("a") {
+		t.Fatal("new person from a refused after the hour")
+	}
+
+	c = newLimitClock()
+	l = newTestLimits(c)
+	for i := 0; i < 200; i++ {
+		if !l.newPerson(fmt.Sprintf("ip%d", i/10)) {
+			t.Fatalf("new person %d console-wide refused", i+1)
+		}
+	}
+	c.advance(30 * time.Minute)
+	for i := 0; i < 20; i++ {
+		if l.newPerson("fresh") {
+			t.Fatal("201st new person console-wide allowed")
+		}
+	}
+	c.advance(31 * time.Minute)
+	for i := 0; i < 10; i++ {
+		if !l.newPerson("fresh") {
+			t.Fatalf("new person %d refused: global refusals charged a window", i+1)
+		}
+	}
+}
+
+func TestNewPersonBudgetConcurrentBoundary(t *testing.T) {
+	for _, global := range []bool{false, true} {
+		t.Run(fmt.Sprintf("global=%v", global), func(t *testing.T) {
+			l := newTestLimits(newLimitClock())
+			ip := func(i int) string { return "a" }
+			cap := 10
+			if global {
+				ip = func(i int) string { return fmt.Sprintf("ip%d", i) }
+				cap = 200
+			}
+			for i := 0; i < cap-1; i++ {
+				if !l.newPerson(ip(i)) {
+					t.Fatal("setup refused")
+				}
+			}
+			var wg sync.WaitGroup
+			var allowed atomic.Int32
+			start := make(chan struct{})
+			for i := 0; i < 32; i++ {
+				wg.Add(1)
+				go func(i int) {
+					defer wg.Done()
+					<-start
+					if l.newPerson(ip(cap + i)) {
+						allowed.Add(1)
+					}
+				}(i)
+			}
+			close(start)
+			wg.Wait()
+			if got := allowed.Load(); got != 1 {
+				t.Fatalf("%d concurrent calls allowed at boundary, want 1", got)
+			}
+		})
+	}
+}
+
+func TestNewPersonBudgetSwept(t *testing.T) {
+	c := newLimitClock()
+	l := newTestLimits(c)
+	if !l.newPerson("old") {
+		t.Fatal("first new person refused")
+	}
+	if got := limitKeyCount(l); got != 1 {
+		t.Fatalf("%d keys before sweep, want new-person IP", got)
+	}
+	c.advance(25 * time.Hour)
+	l.submit("live")
+	if got := limitKeyCount(l); got != 1 {
+		t.Fatalf("%d keys after sweep, want only live submit", got)
+	}
+}
+
 func TestSigninSendLimits(t *testing.T) {
 	c := newLimitClock()
 	l := newTestLimits(c)
@@ -397,21 +498,21 @@ func TestSigninSendSweepIsBounded(t *testing.T) {
 func TestSigninSendSweepCleansStaleAcrossCalls(t *testing.T) {
 	c := newLimitClock()
 	l := newTestLimits(c)
-	// 50 stale keys in each of the seven windows: 350 in all, well over one
-	// call's budget, including stepUps and the alert confirmations.
+	// 50 stale keys in each window, well over one call's budget.
+	stale := 50 * len(l.sweepWindows())
 	for i := 0; i < 50; i++ {
 		for _, w := range l.sweepWindows() {
 			w.add(fmt.Sprintf("old%d", i), c.now())
 		}
 	}
-	if got := limitKeyCount(l); got != 350 {
+	if got := limitKeyCount(l); got != stale {
 		t.Fatalf("setup: %d keys", got)
 	}
 	c.advance(25 * time.Hour)
 	l.submit("11.0.0.1")
 	left := limitKeyCount(l)
-	if left == 0 || left < 350+1-limitSweepBudget {
-		t.Fatalf("one submit left %d of 351 keys; want a bounded step (dropped at most %d)", left, limitSweepBudget)
+	if left == 0 || left < stale+1-limitSweepBudget {
+		t.Fatalf("one submit left %d of %d keys; want a bounded step (dropped at most %d)", left, stale+1, limitSweepBudget)
 	}
 	for i := 0; i < 20 && limitKeyCount(l) > 1; i++ {
 		l.submit("11.0.0.1")

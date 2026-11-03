@@ -406,11 +406,11 @@ func TestBurstOneVerdictPerRequest(t *testing.T) {
 	until := g.trip(t, burstHost)
 	g.meter.Drain()
 	matches := len(g.rec.match)
-	g.get(burstHost, "/.env")
+	g.get(burstHost, "/wp-login.php")
 	if len(g.rec.match) != matches+1 {
 		t.Fatalf("%d matches for one request", len(g.rec.match)-matches)
 	}
-	wantBurstMatch(t, g.lastMatch(t, "/.env"), reqrec.KindWatch, reqrec.CooldownFromThisApp, until)
+	wantBurstMatch(t, g.lastMatch(t, "/wp-login.php"), reqrec.KindWatch, reqrec.CooldownFromThisApp, until)
 	f := g.meter.Drain()
 	d, ok := f.Guard[usage.GuardKey(burstHost, "bdk", "shop")]
 	if len(f.Guard) != 1 || !ok || d.Checked != 1 || d.Watch != 1 || d.Block != 0 || !maps.Equal(d.Groups, map[string]int64{"burst/probe-burst": 1}) {
@@ -436,16 +436,22 @@ func TestBurstWatchNeverWeakensABlock(t *testing.T) {
 		}
 	})
 	t.Run("static rewrite", func(t *testing.T) {
-		// The default mode, where the burst rule watches; the .env rule as
-		// it will be once promoted to block.
+		// The default mode, where the burst rule watches and the .env rule
+		// blocks. The .git rule watches here, so a hard-tier request path
+		// whose own verdict does not block still reaches the static handler.
 		g := newBurstStaticRig(t, "", map[string]string{".env": "SECRET=1", "_redirects": "/* /.env 200\n"})
 		until := g.trip(t, burstHost)
 		env, ok := edgeguard.RuleByID("hard.secrets.env")
 		if !ok {
 			t.Fatal("no hard.secrets.env")
 		}
-		env.Mode = edgeguard.ModeBlock
-		t.Cleanup(func() { env.Mode = edgeguard.ModeWatch })
+		git, ok := edgeguard.RuleByID("hard.secrets.git")
+		if !ok {
+			t.Fatal("no hard.secrets.git")
+		}
+		envMode, gitMode := env.Mode, git.Mode
+		env.Mode, git.Mode = edgeguard.ModeBlock, edgeguard.ModeWatch
+		t.Cleanup(func() { env.Mode, git.Mode = envMode, gitMode })
 		matches := len(g.rec.match)
 		w := g.get(burstHost, "/wp-login.php")
 		if w.Code != 404 || w.Header().Get("X-Carlos-Ref") == "" || strings.Contains(w.Body.String(), "SECRET") {
@@ -791,7 +797,7 @@ func TestBurstStaleFillCountedOnceAtTheHome(t *testing.T) {
 
 // promoteBurstRule sets the burst rule's catalogue mode to block for the
 // test, as the later one-line promotion will: in the default mode the burst
-// rule then refuses while the hard and probe rules still only watch.
+// rule then refuses while the probe rules still only watch.
 func promoteBurstRule(t *testing.T) {
 	t.Helper()
 	edgeguard.BurstRule.Mode = edgeguard.ModeBlock
@@ -822,6 +828,15 @@ func TestBurstNeverRefusesAnExistingStaticHardFile(t *testing.T) {
 	})
 	t.Run("burst rule promoted", func(t *testing.T) {
 		promoteBurstRule(t)
+		// With the .env rule watching (as an app's own allow rule will make
+		// it), a burst refusal still never takes a file the site has.
+		env, ok := edgeguard.RuleByID("hard.secrets.env")
+		if !ok {
+			t.Fatal("no hard.secrets.env")
+		}
+		envMode := env.Mode
+		env.Mode = edgeguard.ModeWatch
+		t.Cleanup(func() { env.Mode = envMode })
 		g := newBurstStaticRig(t, "", withEnv)
 		g.trip(t, burstHost)
 		if w := g.get(burstHost, "/.env"); w.Code != 200 || w.Body.String() != "SECRET=1" {

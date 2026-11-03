@@ -84,12 +84,13 @@ func deadHolderGuard(t *testing.T, blackholed bool) {
 			t.Fatalf("request %d: %d Retry-After %q %q %v, want 503, 10", i, a.status, a.retry, a.body, a.err)
 		}
 	}
-	if n, m := x.Dials()-dials, lockGets()-reads; n != 1 || m != 0 {
-		t.Fatalf("20 concurrent requests for a gone holder: %d dials and %d lock reads, want 1 and 0", n, m)
+	if n, m := x.Dials()-dials, lockGets()-reads; n != 1 || m > 1 {
+		t.Fatalf("20 concurrent requests for a gone holder: %d dials and %d lock reads, want 1 dial and at most 1 N-HA15 read", n, m)
 	}
 
-	// Within the window: refused at the front door, nothing dialled or read.
-	dials, reads = x.Dials(), lockGets()
+	// N-HA15 spends one shared re-read, during the burst or afterward.
+	// The rest of the window has no reads or dials.
+	dials = x.Dials()
 	start := time.Now()
 	for i := range 10 {
 		status, retry, got, err := x.Get("/")
@@ -100,7 +101,7 @@ func deadHolderGuard(t *testing.T, blackholed bool) {
 	if took := time.Since(start); took >= 10*time.Second {
 		t.Fatalf("the sequential requests took %v, past the window", took)
 	}
-	if n, m := x.Dials()-dials, lockGets()-reads; n != 0 || m != 0 {
-		t.Fatalf("sequential requests within the window: %d dials and %d lock reads, want 0 and 0", n, m)
+	if n, m := x.Dials()-dials, lockGets()-reads; n != 0 || m != 1 {
+		t.Fatalf("sequential requests within the window: %d dials and %d lock reads, want 0 dials and 1 shared N-HA15 read", n, m)
 	}
 }

@@ -2754,6 +2754,12 @@ Before starting claim-enabled services on a box with legacy journals, stop the e
 
 The migration census reads the backfill plan `backfill-collect` wrote. It reports each ordinary instance route on the box as that box's installation, so `backfill-adopt` can give the host to this box. If the window masks units by moving each unit file aside and linking `/dev/null` in its place, pass `--window DIR`, the window's directory, with the originals in `DIR/held`. The census then accepts those masks and no others.
 
+#### carlos system pdf status
+
+```sh
+carlos system pdf status
+```
+
 #### Deployment-wide object scanning
 
 ```sh

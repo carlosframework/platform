@@ -1233,6 +1233,8 @@ from private networks:
       "doc_engine": true
     }
 
+For most apps, the [platform PDF service](docs/site/pdfs.md) is simpler than running your own engine with `doc_engine`.
+
 `command`, `daemon`, `children`, `runtime_dir` and `data` are self-service —
 they shape only the app's own sandbox and materialize from the manifest
 alone. `ports`, `host_role` and `doc_engine` are operator-consented: declaring

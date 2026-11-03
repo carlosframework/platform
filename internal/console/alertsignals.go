@@ -451,11 +451,22 @@ var alertRuleLevels = map[string]string{
 	"lag":                   alerting.LevelWarning,
 	"geoip":                 alerting.LevelWarning,
 	"engine_silent":         alerting.LevelIncident,
+	"restarts":              alerting.LevelIncident,
 	"box_silent":            alerting.LevelIncident,
 	"service_down":          alerting.LevelIncident,
 	"cert_expiring":         alerting.LevelWarning,
 	"alert_delivery_broken": alerting.LevelWarning,
 	"seal_key":              alerting.LevelIncident,
+}
+
+// alertRuleKind is a rule's kind: the rule itself, or for a per-subject
+// box rule ("restarts@<unit>") its name without the subject. A per-subject
+// rule is its own incident, one per subject, with the boxes as members,
+// so one unit's loop never hides another's. Its level, words and settings
+// are its kind's.
+func alertRuleKind(rule string) string {
+	kind, _ := metrics.SplitRule(rule)
+	return kind
 }
 
 // alertConsoleRules are the rules the console evaluates. Every other fleet
@@ -465,9 +476,9 @@ var alertConsoleRules = map[string]bool{
 }
 
 // alertRuleLevel is rule's level; a rule this console has not been taught
-// is a warning.
+// is a warning. A per-subject rule ("restarts@<unit>") has its kind's.
 func alertRuleLevel(rule string) string {
-	if l, ok := alertRuleLevels[rule]; ok {
+	if l, ok := alertRuleLevels[alertRuleKind(rule)]; ok {
 		return l
 	}
 	return alerting.LevelWarning

@@ -229,6 +229,49 @@ func TestHeldAsleepCommitsAndPings(t *testing.T) {
 	}
 }
 
+// The first heartbeat is due one Tick after the response headers, not two:
+// the commit's own write lands just after the tick timer starts, and the
+// first tick must not mistake that for a fresh write and skip a whole beat.
+func TestHeldFirstPingAtOneTick(t *testing.T) {
+	cfg := heldTestConfig()
+	cfg.Tick = 200 * time.Millisecond
+	h := newHeldHarness(t, cfg, func(int, http.ResponseWriter, *http.Request) { t.Error("proxy called while asleep") })
+	h.act.asleep.Store(true)
+	h.start(t)
+	resp := h.get(t, "/live?carlos_hold=1", nil)
+	start := time.Now()
+	pings := make(chan time.Time, 4)
+	go func() {
+		br := bufio.NewReader(resp.Body)
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil {
+				return
+			}
+			if line == ": ping\n" {
+				pings <- time.Now()
+			}
+		}
+	}()
+	var first, second time.Time
+	select {
+	case first = <-pings:
+	case <-time.After(4 * cfg.Tick):
+		t.Fatal("no heartbeat in 4 ticks")
+	}
+	if d := first.Sub(start); d >= cfg.Tick*3/2 {
+		t.Fatalf("first ping at %v, want before %v", d, cfg.Tick*3/2)
+	}
+	select {
+	case second = <-pings:
+	case <-time.After(4 * cfg.Tick):
+		t.Fatal("no second heartbeat in 4 ticks")
+	}
+	if d := second.Sub(first); d < cfg.Tick/2 || d >= cfg.Tick*3/2 {
+		t.Fatalf("second ping %v after the first, want about %v", d, cfg.Tick)
+	}
+}
+
 func TestHeldSeedsCursor(t *testing.T) {
 	h := newHeldHarness(t, heldTestConfig(), func(int, http.ResponseWriter, *http.Request) {})
 	h.act.asleep.Store(true)

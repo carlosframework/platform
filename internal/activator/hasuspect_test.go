@@ -14,10 +14,9 @@ import (
 
 // Region HA P1b-2 follow-up: a holder that did not answer a forward is
 // suspect for holderSuspectTTL. While it is, a visitor's request for the
-// host is refused at the front door with no lock read, no dial and no
-// local wake; with the edge's dial gate (forwardDialGate) a dead holder
-// whose lease has not run out costs each box one lock read and one failed
-// dial per window per host.
+// host shares one N-HA15 re-read, then refuses with no further read, dial
+// or local wake if still held. Discovery plus revalidation costs two lock
+// reads and one failed dial per window per host per box.
 
 // frontDoor is one visitor request for s's host at the edge's front door
 // (edge.frontForwardHA), over a forward that never connects. It asks
@@ -116,8 +115,8 @@ func TestDeadHolderCostsOneReadAndDialPerWindow(t *testing.T) {
 		}
 		clk.advance(190 * time.Millisecond) // 50 requests in 9.5 s
 	}
-	if n := lockGets(s.b, s.rt); n != 1 || forwards != 1 {
-		t.Fatalf("50 requests within the window: %d lock reads and %d forwards, want 1 and 1", n, forwards)
+	if n := lockGets(s.b, s.rt); n != 2 || forwards != 1 {
+		t.Fatalf("50 requests within the window: %d lock reads and %d forwards, want 2 and 1", n, forwards)
 	}
 	if s.wokeHere() {
 		t.Fatal("a refused request woke the host here")
@@ -129,8 +128,8 @@ func TestDeadHolderCostsOneReadAndDialPerWindow(t *testing.T) {
 	if got := s.frontDoor(t, &forwards); got != "unreachable" {
 		t.Fatalf("the request after the window: %s, want unreachable", got)
 	}
-	if n := lockGets(s.b, s.rt); n != 2 || forwards != 2 {
-		t.Fatalf("after the window: %d lock reads and %d forwards, want 2 and 2", n, forwards)
+	if n := lockGets(s.b, s.rt); n != 3 || forwards != 2 {
+		t.Fatalf("after the window: %d lock reads and %d forwards, want 3 and 2", n, forwards)
 	}
 	for i := range 10 {
 		clk.advance(500 * time.Millisecond)
@@ -138,8 +137,8 @@ func TestDeadHolderCostsOneReadAndDialPerWindow(t *testing.T) {
 			t.Fatalf("request %d of the second window: %s, want refused", i, got)
 		}
 	}
-	if n := lockGets(s.b, s.rt); n != 2 || forwards != 2 {
-		t.Fatalf("the second window: %d lock reads and %d forwards, want 2 and 2", n, forwards)
+	if n := lockGets(s.b, s.rt); n != 4 || forwards != 2 {
+		t.Fatalf("the second window: %d lock reads and %d forwards, want 4 and 2", n, forwards)
 	}
 }
 
@@ -376,11 +375,13 @@ func TestStaleUnreachableIsIgnored(t *testing.T) {
 func TestSuspectClearedByTakingTheLease(t *testing.T) {
 	s := haService(t, "shop.example.com")
 	s.rt.HA = true
+	putLockFor(t, s.b, s.rt, leaseBody(t, heldByB, time.Now().Add(time.Minute)))
 	s.a.holders.set(s.rt.Host, "b")
 	s.note(s.decide(), edge.ForwardResult{Outcome: edge.ForwardUnreachable})
 	if d := s.decide(); !d.Refuse {
 		t.Fatalf("a suspect holder: %+v, want a refusal", d)
 	}
+	putLockFor(t, s.b, s.rt, markerBody(t, "b", "i-b", haFixOf(s.b).lifetime, 5, true))
 	e, err := s.wakeForTest(context.Background())
 	if err != nil || e == nil {
 		t.Fatalf("wake: %v", err)
@@ -398,8 +399,8 @@ func TestSuspectClearedByAHolderHeader(t *testing.T) {
 	host := s.rt.Host
 	// Another box's answer names c: c is the holder, no read needed.
 	s.a.NoteForward(host, edge.ForwardResult{Outcome: edge.ForwardDone, Ref: "c", Status: 503, Holder: "c"})
-	if d := s.decide(); d.Ref != "c" || d.Refuse || lockGets(s.b, s.rt) != 1 {
-		t.Fatalf("after X-Carlos-Holder: c: %+v with %d reads, want c and 1", d, lockGets(s.b, s.rt))
+	if d := s.decide(); d.Ref != "c" || d.Refuse || lockGets(s.b, s.rt) != 2 {
+		t.Fatalf("after X-Carlos-Holder: c: %+v with %d reads, want c and 2", d, lockGets(s.b, s.rt))
 	}
 
 	// Naming this box drops the entry: the next request reads the lock.
@@ -415,8 +416,8 @@ func TestSuspectClearedByASuccessfulForward(t *testing.T) {
 		s, _ := suspectB(t)
 		// A forward begun before b went suspect comes back answered.
 		s.a.NoteForward(s.rt.Host, edge.ForwardResult{Outcome: edge.ForwardDone, Ref: ref, Status: http.StatusOK})
-		if d := s.decide(); d.Ref != ref || d.Refuse || lockGets(s.b, s.rt) != 1 {
-			t.Fatalf("after %s answered: %+v with %d reads, want %s and 1", ref, d, lockGets(s.b, s.rt), ref)
+		if d := s.decide(); d.Ref != ref || d.Refuse || lockGets(s.b, s.rt) != 2 {
+			t.Fatalf("after %s answered: %+v with %d reads, want %s and 2", ref, d, lockGets(s.b, s.rt), ref)
 		}
 	}
 	// A forward that came back with no answer (Status 0) proves nothing.
@@ -485,5 +486,153 @@ func TestSuspectThenExpiredLeaseTakesOver(t *testing.T) {
 	}
 	if d := s.a.ForwardTarget(context.Background(), s.rt, nil); d != (edge.ForwardDecision{}) {
 		t.Fatalf("awake here after the takeover: %+v, want served here", d)
+	}
+}
+
+func TestDepartureFailedHolderObservation(t *testing.T) {
+	s := haHeldByB(t)
+	calls := 0
+	s.a.OnDepartureSuspect = func(ref string) {
+		calls++
+		s.a.mu.Lock()
+		s.a.mu.Unlock()
+		if ref != "b" {
+			t.Fatalf("suspect %q", ref)
+		}
+	}
+	s.a.NoteForward(s.rt.Host, edge.ForwardResult{Outcome: edge.ForwardUnreachable, Ref: "b", Gen: 999})
+	if calls != 0 {
+		t.Fatal("stale forward accepted")
+	}
+	d := s.decide()
+	s.note(d, edge.ForwardResult{Outcome: edge.ForwardUnreachable})
+	if calls != 1 {
+		t.Fatal("accepted failure not queued", calls)
+	}
+}
+
+func TestSuspectWindowSharesRevalidation(t *testing.T) {
+	body, err := hafresh.MarkerBody(145, hafresh.Marker{V: 1, Box: "b", IID: "i-b", Clean: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	released, err := hafresh.DecodeLock(body, "released")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		read holderRead
+		free bool
+	}{
+		{"released", holderRead{View: &released}, true},
+		{"absent", holderRead{View: &hafresh.View{Absent: true}}, true},
+		{"held", holderRead{Ref: "b", View: &hafresh.View{Lock: hafresh.Lock{ExpiresAt: time.Now().Add(time.Hour)}}}, false},
+		{"different holder", holderRead{Ref: "c", View: &hafresh.View{Lock: hafresh.Lock{ExpiresAt: time.Now().Add(time.Hour)}}}, false},
+		{"unclassified", holderRead{View: &hafresh.View{}}, false},
+		{"error", holderRead{Err: context.DeadlineExceeded}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clk := &fakeClock{t: time.Now()}
+			c := holderCache{now: clk.now}
+			c.set("host", "b")
+			d, _ := c.peek("host")
+			c.unreachable("host", d.Gen)
+			clk.advance(9 * time.Second)
+			var reads atomic.Int32
+			gate := make(chan struct{})
+			read := func() holderRead {
+				reads.Add(1)
+				<-gate
+				return tc.read
+			}
+			out := make(chan holderResolution, 20)
+			for range cap(out) {
+				go func() { out <- c.resolve(t.Context(), "host", read) }()
+			}
+			waitFor(t, "shared suspect read", func() bool { return reads.Load() == 1 })
+			close(gate)
+			for range cap(out) {
+				select {
+				case got := <-out:
+					if got.Refuse == tc.free || got.Ref != "" {
+						t.Fatalf("revalidation: %+v, free=%v", got, tc.free)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("revalidation waiter stuck")
+				}
+			}
+			for range 20 {
+				got := c.resolve(t.Context(), "host", read)
+				if got.Refuse == tc.free || got.Ref != "" {
+					t.Fatalf("cached revalidation: %+v, free=%v", got, tc.free)
+				}
+			}
+			if n := reads.Load(); n != 1 {
+				t.Fatalf("N-HA15 window read budget: %d, want 1", n)
+			}
+			if !tc.free {
+				clk.advance(time.Second)
+				if _, hit := c.peek("host"); hit {
+					t.Fatal("revalidation extended the original suspect deadline")
+				}
+			}
+		})
+	}
+}
+
+func TestSuspectRevalidationAtFlightLimit(t *testing.T) {
+	c := holderCache{}
+	c.set("host", "b")
+	d, _ := c.peek("host")
+	c.unreachable("host", d.Gen)
+	c.flights = make(map[string]*holderFlight, holderCacheMax)
+	for i := range holderCacheMax {
+		c.flights[string(rune(i))] = &holderFlight{}
+	}
+	for range 2 {
+		d := c.resolve(t.Context(), "host", func() holderRead {
+			t.Error("read admitted beyond the flight limit")
+			return holderRead{}
+		})
+		if !d.Refuse {
+			t.Fatalf("flight limit lost suspect refusal: %+v", d)
+		}
+	}
+	if d, hit := c.peek("host"); !hit || !d.Refuse {
+		t.Fatalf("flight limit lost suspect entry: %+v, hit=%v", d, hit)
+	}
+}
+
+func TestSuspectWindowRevalidationTimeout(t *testing.T) {
+	s := haHeldByB(t)
+	s.note(s.decide(), edge.ForwardResult{Outcome: edge.ForwardUnreachable})
+	var reads atomic.Int32
+	old := readHolderLock
+	readHolderLock = func(ctx context.Context, _, _, _ string) (hafresh.View, error) {
+		reads.Add(1)
+		<-ctx.Done()
+		return hafresh.View{}, ctx.Err()
+	}
+	t.Cleanup(func() { readHolderLock = old })
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	first := make(chan edge.ForwardDecision, 1)
+	start := time.Now()
+	go func() { first <- s.a.ForwardTarget(ctx, s.rt, nil) }()
+	waitFor(t, "suspect read", func() bool { return reads.Load() == 1 })
+	cancel()
+	recv(t, first)
+	got := s.concurrently(20)
+	for range 20 {
+		if d := recv(t, got); !d.Refuse {
+			t.Fatalf("timed-out suspect read: %+v, want refusal", d)
+		}
+	}
+	if elapsed := time.Since(start); elapsed < 1900*time.Millisecond || elapsed > 4*time.Second {
+		t.Fatalf("suspect read bound: %v", elapsed)
+	}
+	if d := s.decide(); !d.Refuse || reads.Load() != 1 || s.wokeHere() {
+		t.Fatalf("after timeout: %+v, reads=%d, local wake=%v", d, reads.Load(), s.wokeHere())
 	}
 }

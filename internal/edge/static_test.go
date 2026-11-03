@@ -488,6 +488,11 @@ func (l *legacyTripwire) Get(ctx context.Context, key string) ([]byte, string, e
 	return l.Store.Get(ctx, key)
 }
 
+func (l *legacyTripwire) Open(ctx context.Context, key string) (io.ReadCloser, string, error) {
+	l.trip("opened", key)
+	return release.OpenObject(ctx, l.Store, key)
+}
+
 func (l *legacyTripwire) List(ctx context.Context, prefix string) ([]string, error) {
 	l.trip("listed", prefix)
 	return l.Store.List(ctx, prefix)
@@ -529,6 +534,9 @@ func TestStaticExtractNeverReadsALegacyArtifact(t *testing.T) {
 	}
 
 	s := &legacyTripwire{Store: dir, t: t, app: "site"}
+	if _, ok := any(s).(release.Opener); !ok {
+		t.Fatal("legacy tripwire does not guard streaming Open")
+	}
 	rt := registry.Route{Host: "site.example.com", Kind: "static", App: "site", Channel: "canary/x", Status: "ready"}
 	h := newStaticHandler(rt, s, pub, filepath.Join(t.TempDir(), "cache"))
 	h.(*staticSite).recheck = 0

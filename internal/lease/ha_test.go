@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -488,5 +489,30 @@ func TestAcquireHALogsTheWinningRule(t *testing.T) {
 				t.Fatalf("the acquire's log does not say %s:\n%s", want, logs)
 			}
 		})
+	}
+}
+
+func TestDepartureSharedLockReader(t *testing.T) {
+	fx := leasetest.NewLockFixture(t)
+	reader, err := lease.NewLockReader(ctx, "eu-west-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 32; i++ {
+		prefix := fmt.Sprintf("instances/shop%d", i)
+		fx.PutLock(prefix, leaseBody("legacy:1", time.Now().Add(time.Hour)))
+		if _, err = reader.ReadLock(ctx, fx.Bucket, prefix); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(fx.Requests()) != 32 {
+		t.Fatal(fx.Requests())
+	}
+	before := len(fx.Requests())
+	if _, err = reader.ReadLock(ctx, fx.Bucket, "../escape"); err == nil {
+		t.Fatal("unsafe key accepted")
+	}
+	if len(fx.Requests()) != before {
+		t.Fatal("invalid key made request")
 	}
 }

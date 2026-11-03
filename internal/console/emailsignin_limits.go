@@ -21,6 +21,8 @@ const (
 	signinPerAddrDay     = 20  // sign-in emails per address
 	signinPerIPHour      = 10  // sign-in emails per IP
 	signinGlobalHour     = 200 // sign-in emails console-wide
+	newPersonPerIPHour   = 10  // new people per IP
+	newPersonGlobalHour  = 200 // new people console-wide
 	stepUpPerAddrHour    = 10  // step-up emails per address
 	wrongCodesPerAddrDay = 10  // wrong codes per address
 	wrongCodesPerIPHour  = 30  // wrong codes per IP
@@ -140,7 +142,9 @@ type emailLimits struct {
 	addrWrong  keyedWindow // wrong codes, by address
 	ipWrong    keyedWindow // wrong codes, by IP
 
-	alertConfirms keyedWindow // alert confirmation sends, by alert scope
+	alertConfirms   keyedWindow // alert confirmation sends, by alert scope
+	ipNewPeople     keyedWindow // new people, by IP
+	globalNewPeople []time.Time // new people, console-wide
 
 	sweepNext int // index into sweepWindows() where the next sweep starts
 }
@@ -170,7 +174,34 @@ func (l *emailLimits) submit(ip string) bool {
 }
 
 func (l *emailLimits) sweepWindows() []*keyedWindow {
-	return []*keyedWindow{&l.submits, &l.addrSends, &l.ipSends, &l.stepUps, &l.addrWrong, &l.ipWrong, &l.alertConfirms}
+	return []*keyedWindow{&l.submits, &l.addrSends, &l.ipSends, &l.stepUps, &l.addrWrong, &l.ipWrong, &l.alertConfirms, &l.ipNewPeople}
+}
+
+// newPerson reserves one new-person slot across all sign-in paths (social
+// sign-in spec §9). A refusal charges neither hourly window.
+func (l *emailLimits) newPerson(ip string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.clock()
+	hour := now.Add(-time.Hour)
+	l.sweep(now)
+	l.ipNewPeople.trim(ip, now)
+	if l.ipNewPeople.count(ip, hour) >= newPersonPerIPHour {
+		return false
+	}
+	kept := l.globalNewPeople[:0]
+	for _, t := range l.globalNewPeople {
+		if t.After(hour) {
+			kept = append(kept, t)
+		}
+	}
+	l.globalNewPeople = kept
+	if len(kept) >= newPersonGlobalHour {
+		return false
+	}
+	l.ipNewPeople.add(ip, now)
+	l.globalNewPeople = append(l.globalNewPeople, now)
+	return true
 }
 
 // sweep is one bounded step of cleanup: it inspects at most limitSweepBudget

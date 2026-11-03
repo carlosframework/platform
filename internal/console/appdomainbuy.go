@@ -5,6 +5,8 @@ import (
 	"crypto/subtle"
 	"net/http"
 	"net/url"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/domainreg"
@@ -20,9 +22,63 @@ type domainBuyView struct {
 	Base, Back, PollURL string
 	CheckoutURL         string
 	Price               string
+	PriceChanged        bool
 	Quote               *domainreg.Quote
 	Fields              []domainBuyField
 	Purchase            *DomainPurchase
+	DomainState         string
+	Card                domainPurchaseCard
+	Stages              map[PurchaseState]domainPurchaseStage
+}
+
+type domainPurchaseStage struct {
+	Kind  string
+	Steps [4]string
+}
+
+var domainPurchaseStages = map[PurchaseState]domainPurchaseStage{
+	PurchaseAwaitingPayment: {Kind: "awaiting"},
+	PurchaseAuthorised:      {Kind: "progress", Steps: [4]string{"done", "active", "pending", "pending"}},
+	PurchaseZoneReady:       {Kind: "progress", Steps: [4]string{"done", "active", "pending", "pending"}},
+	PurchaseRegistering:     {Kind: "progress", Steps: [4]string{"done", "active", "pending", "pending"}},
+	PurchaseRegistered:      {Kind: "progress", Steps: [4]string{"done", "done", "active", "pending"}},
+	PurchaseCaptured:        {Kind: "progress", Steps: [4]string{"done", "done", "active", "pending"}},
+	PurchaseDone:            {Kind: "progress", Steps: [4]string{"done", "done", "done", "active"}},
+	PurchaseFailed:          {Kind: "failed"},
+	PurchaseExpired:         {Kind: "expired"},
+	PurchaseUnpaid:          {Kind: "unpaid"},
+	"live":                  {Kind: "live", Steps: [4]string{"done", "done", "done", "done"}},
+}
+
+type domainPurchaseCard struct {
+	Stage       domainPurchaseStage
+	Title, Lede string
+	Visit       string
+	Status      string
+	StepLabels  [4]string
+}
+
+func purchaseCard(p *DomainPurchase, domainState string) domainPurchaseCard {
+	state := p.State
+	if state == PurchaseDone && domainState == StateLive {
+		state = "live"
+	}
+	stage := domainPurchaseStages[state]
+	fill := strings.NewReplacer("{domain}", p.Domain, "{app}", p.App)
+	card := domainPurchaseCard{
+		Stage: stage, Title: fill.Replace(domainBuyCopy[stage.Kind+"Title"]),
+		Lede: fill.Replace(domainBuyCopy[stage.Kind+"Lede"]), Visit: fill.Replace(domainBuyCopy["visit"]),
+		StepLabels: [4]string{domainBuyCopy["stepPaid"], domainBuyCopy["stepRegister"], domainBuyCopy["stepDNS"], domainBuyCopy["stepHTTPS"]},
+	}
+	card.Status = card.Title
+	if stage.Kind == "progress" {
+		for i, step := range stage.Steps {
+			if step == "active" {
+				card.Status = card.StepLabels[i]
+			}
+		}
+	}
+	return card
 }
 
 func domainPurchaseURL(account, app, id string) string {
@@ -69,8 +125,16 @@ func (s *Server) renderDomainBuy(w http.ResponseWriter, r *http.Request, addr, r
 	if v.Quote != nil {
 		v.Price = plans.FormatMinor(v.Quote.Currency, v.Quote.Price)
 	}
+	if v.Purchase != nil {
+		v.Card = purchaseCard(v.Purchase, v.DomainState)
+		v.Stages = domainPurchaseStages
+	}
 	p.DomainBuy = v
-	s.render(w, 200, "domain_buy", p)
+	status := http.StatusOK
+	if v.PriceChanged {
+		status = http.StatusConflict
+	}
+	s.render(w, status, "domain_buy", p)
 }
 func (s *Server) handleAppDomainBuyForm(w http.ResponseWriter, r *http.Request) {
 	addr, raw, acct, app, ok := s.domainBuyBrowserGate(w, r)
@@ -86,7 +150,7 @@ func (s *Server) handleAppDomainBuyCheck(w http.ResponseWriter, r *http.Request)
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
-	q, ref := s.checkDomainBuy(ctx, acct, r.FormValue("name"))
+	q, ref := s.checkDomainBuy(ctx, acct, r.FormValue("name"), r.FormValue("country"))
 	if ref != nil {
 		s.renderDoorRefusal(w, r, ref)
 		return
@@ -96,10 +160,13 @@ func (s *Server) handleAppDomainBuyCheck(w http.ResponseWriter, r *http.Request)
 		s.renderDoorRefusal(w, r, domainBuyUnavailable())
 		return
 	}
+	if country := r.FormValue("country"); country != "" {
+		c.Country = country
+	}
 	s.renderDomainBuy(w, r, addr, raw, acct, app, &domainBuyView{Quote: &q, Fields: buyContactFields(c)})
 }
 func (s *Server) handleAppDomainBuy(w http.ResponseWriter, r *http.Request) {
-	addr, _, acct, app, ok := s.domainBuyBrowserGate(w, r)
+	addr, raw, acct, app, ok := s.domainBuyBrowserGate(w, r)
 	if !ok {
 		return
 	}
@@ -112,7 +179,15 @@ func (s *Server) handleAppDomainBuy(w http.ResponseWriter, r *http.Request) {
 		City: r.FormValue("City"), State: r.FormValue("State"), PostalCode: r.FormValue("PostalCode"), Country: r.FormValue("Country")}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	p, checkout, ref := s.startDomainPurchase(ctx, acct, app, r.FormValue("name"), c, addr)
+	price, err := strconv.ParseInt(r.FormValue("price"), 10, 64)
+	if err != nil {
+		price = 0
+	}
+	p, checkout, changed, ref := s.startDomainPurchase(ctx, acct, app, r.FormValue("name"), c, addr, domainreg.Quote{Currency: r.FormValue("currency"), Price: price})
+	if changed != nil {
+		s.renderDomainBuy(w, r, addr, raw, acct, app, &domainBuyView{Quote: changed, Fields: buyContactFields(c), PriceChanged: true})
+		return
+	}
 	if ref != nil {
 		s.renderDoorRefusal(w, r, ref)
 		return
@@ -140,7 +215,13 @@ func (s *Server) handleAppDomainPurchase(w http.ResponseWriter, r *http.Request)
 			checkout = info.URL
 		}
 	}
-	s.renderDomainBuy(w, r, addr, raw, acct, app, &domainBuyView{Purchase: p, CheckoutURL: checkout, PollURL: domainPurchaseURL(acct.Sqid, app, p.ID) + "/status"})
+	var domainState string
+	if p.State == PurchaseDone {
+		ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
+		defer cancel()
+		domainState = s.purchaseDomainState(ctx, acct, p)
+	}
+	s.renderDomainBuy(w, r, addr, raw, acct, app, &domainBuyView{Purchase: p, DomainState: domainState, CheckoutURL: checkout, PollURL: domainPurchaseURL(acct.Sqid, app, p.ID) + "/status"})
 }
 func (s *Server) handleAppDomainPurchaseStatus(w http.ResponseWriter, r *http.Request) {
 	_, _, acct, app, ok := s.domainBuyBrowserGate(w, r)

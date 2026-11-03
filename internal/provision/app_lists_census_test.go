@@ -17,7 +17,11 @@ func appListsWriteCensusInventory() []censusEntry {
 		// initializes purchaseWake and registers the five domain-purchase
 		// browser routes. These additions write no bucket record; the existing
 		// instances route literals still make this a key-site.
-		{"internal/console/server.go", "NewServer", "key-site", "lit:instances", "00fe99a68cd92adcd291049b9d2b47907ea257ed707a4d1e02ab703fd57aa204"},
+		// PDF service Task 7c (R15), self-review: defaults and validates PDF
+		// limits, initializes the limiter and timeout, and wires recordPDF to
+		// RecordPDFRender's console SQL. The PDF config is retained in cfg;
+		// the existing instances literal and bucket record writes are unchanged.
+		{"internal/console/server.go", "NewServer", "key-site", "lit:instances", "8881706f6235e73b03a8ebfb3d5548be8e494ceba54fba9583a3c24a505465fd"},
 	}
 	for _, r := range repins {
 		found := false

@@ -101,6 +101,9 @@ type Config struct {
 	Region     string        // CARLOS_HIBERNATE_REGION (optional; AWS default chain resolves "")
 	Prefix     string        // CARLOS_HIBERNATE_PREFIX (optional key prefix inside the bucket)
 	Idle       time.Duration // CARLOS_HIBERNATE_IDLE (default 15m; seconds-granular, e.g. "90s")
+	// WakeSlots bounds how many wakes run at once on this box (wakeslots.go).
+	// Zero means defaultWakeSlots.
+	WakeSlots int
 	// AgentSocket is the unix socket a worker child dials to reach back —
 	// the direction that makes a sidecar possible at all: the agent listens,
 	// children call in; the platform never dials a sidecar. Handed to every
@@ -482,6 +485,7 @@ const (
 )
 
 type actEntry struct {
+	duty              bool
 	statelessPrepared *statelessPreparation
 	claimResult       *wokenInstance
 	// rootfsAdmittedKey: begin made this entry right after the backend's
@@ -758,9 +762,12 @@ type actEntry struct {
 	// that observation's context, both registered in the awake transition
 	// (armFirstWatchLocked) and read by watchFirstWake's goroutine. All but
 	// plan are written under a.mu.
-	plan           WakePlan
-	firstWake      bool
-	wakeStart      time.Time
+	plan      WakePlan
+	firstWake bool
+	wakeStart time.Time
+	// admitted is set, under a.mu, once the wake holds a wake slot
+	// (wakeslots.go). RetireExcept cancels a wake that is still queued.
+	admitted       bool
 	unexpectedExit bool
 	firstWatch     context.CancelFunc
 	firstWatchCtx  context.Context
@@ -1252,6 +1259,10 @@ var errShuttingDown = errors.New("activator: the agent is shutting down")
 // edge.Cache and edge.ListenControl; serve calls edge.MarkAnswered), and the
 // seam back is the interface the edge declares for itself.
 type Service struct {
+	DutyStore          DutyStore
+	AdoptionIdentity   func(context.Context, string, string) (bool, error)
+	OnDepartureSuspect func(string)
+	duties             localDuties
 	// Set these before use. ObserveReplicaRelease reuses the wake/rollout
 	// record observation and supplies the canonical manifest digest, not
 	// the staged artifact digest. Missing observations refuse execution.
@@ -1591,6 +1602,9 @@ type Service struct {
 	// seam: a test that removes the generations file's directory waits on
 	// it first (fix wave 1, item 6). Set before the wake; nil in production.
 	wakeEnded func(host string)
+	// wakeSlots is the box-wide wake semaphore (wakeslots.go): a buffered
+	// channel with one token per running wake.
+	wakeSlots chan struct{}
 	// genHealth, when set, replaces a generation's health check. It is a
 	// test seam. Nil is waitHealthyCtx on the generation's own socket (spec
 	// §7.1: health uses the handle, never AppSocket).
@@ -1614,6 +1628,7 @@ func New(cfg Config, backend Backend, due DueStore) *Service {
 		entries: make(map[string]*actEntry),
 		gens:    GenerationsEnabled(),
 	}
+	a.wakeSlots = make(chan struct{}, wakeSlotCount(cfg.WakeSlots))
 	// The resident listing (Plan 3 Task 8): the registry in production. A
 	// DueStore without it (a test double) has no residents.
 	if l, ok := due.(ResidentLister); ok {
@@ -1785,7 +1800,7 @@ func (a *Service) begin(ctx context.Context, rt registry.Route, stamp bool, req 
 			// found nothing and started a second wake — two lease acquires
 			// and two restore attempts per request (#184, seen only as a
 			// loaded-suite test flake because the window is that narrow).
-			e = &actEntry{host: rt.Host, route: rt, state: actWaking, ready: make(chan struct{}), rootfsAdmittedKey: admitted}
+			e = &actEntry{host: rt.Host, route: rt, state: actWaking, ready: make(chan struct{}), rootfsAdmittedKey: admitted, duty: ctx.Value(dutyContextKey{}) != nil}
 			a.putEntryLocked(rt.Host, e)
 			go a.wake(e)
 			edge.MarkWoke(req)
@@ -1831,6 +1846,9 @@ func (a *Service) begin(ctx context.Context, rt registry.Route, stamp bool, req 
 			// here would turn one bad wake into a storm); a successful one
 			// loops to register against the now-awake entry.
 			if e.err != nil {
+				if errors.Is(e.err, ErrDutyDeferred) && ctx.Value(dutyContextKey{}) == nil {
+					continue
+				}
 				return nil, e.err
 			}
 			continue
@@ -1952,6 +1970,23 @@ func (a *Service) consumeDueTime(e *actEntry) {
 	}
 }
 
+// refuseWakeLocked cancels a wake that must not go on: its host fenced, the
+// agent shutting down, the entry retired, or its route turned off. wake asks
+// at its start and again once it holds a wake slot.
+func (a *Service) refuseWakeLocked(e *actEntry, cancel context.CancelFunc) {
+	// A wake that starts after Shutdown began is cancelled before its
+	// lease, whatever CARLOS_SWAP says (#292): with swaps off it used to run
+	// on, and take a lease the exiting agent never gave back.
+	if a.fences[e.host] != 0 || a.shuttingDown || e.retired {
+		cancel()
+	}
+	// A route a lapse turned off is refused like a fence (plans 4d); a
+	// move's probe wake still runs, so moves keep working.
+	if !activeProbe(e) && a.disabled(e.route) {
+		cancel()
+	}
+}
+
 // wake drives asleep→awake: lease, restore-if-missing, spawn, replicate,
 // co-spawn the sidecar. It runs on the first requester's goroutine but under
 // its own generous timeout, detached from that request's context — queued
@@ -1972,24 +2007,40 @@ func (a *Service) wake(e *actEntry) {
 	defer cancel()
 	a.mu.Lock()
 	e.wakeCancel = cancel
-	// Real time, not a.now: it anchors a first wake's real health deadline
-	// (spawnPlanned, doClaimWake).
-	e.wakeStart = time.Now()
-	// A wake that starts after Shutdown began is cancelled before its
-	// lease, whatever CARLOS_SWAP says (#292): with swaps off it used to run
-	// on, and take a lease the exiting agent never gave back.
-	if a.fences[e.host] != 0 || a.shuttingDown || e.retired {
-		cancel()
-	}
-	// A route a lapse turned off is refused like a fence (plans 4d); a
-	// move's probe wake still runs, so moves keep working.
-	if !activeProbe(e) && a.disabled(e.route) {
-		cancel()
-	}
+	a.refuseWakeLocked(e, cancel)
 	a.mu.Unlock()
 	wakeStart := a.now()
+	// A slot before anything is taken: the lease, the restore and the spawn
+	// all wait their turn (wakeslots.go). A wake cancelled while queued (a
+	// fence, shutdown, retirement, its ceiling) gets no slot and runs doWake
+	// on the cancelled context, which is how a fenced wake already ends.
+	if releaseSlot := a.acquireWakeSlot(ctx, e.host); releaseSlot != nil {
+		defer releaseSlot()
+	}
+	a.mu.Lock()
+	// Admitted: from here a retirement leaves the wake to wakeGoesOn's
+	// checks, as before the queue existed. The refusals are asked again
+	// because the queue can be long enough for any of them to change.
+	e.admitted = true
+	// Real time, not a.now: it anchors a first wake's real health deadline
+	// (spawnPlanned, doClaimWake). Set at admission, not at the wake's start,
+	// so time spent queued never shortens a candidate build's health window.
+	e.wakeStart = time.Now()
+	a.refuseWakeLocked(e, cancel)
+	a.mu.Unlock()
 	ctx = carryStatelessPreparation(ctx, e.statelessPrepared)
-	w, err := a.doWake(ctx, e)
+	ctx = context.WithValue(ctx, dutyAcquiredKey{}, a.rememberDutyAcquired)
+	var w *wokenInstance
+	var err error
+	if e.duty || e.worker || e.resident {
+		ctx, err = a.restrictDuty(ctx, e.route)
+	}
+	if err == nil {
+		w, err = a.doWake(ctx, e)
+	} else {
+		w = &wokenInstance{stopOutcome: &stopObservation{}}
+		w.stopOutcome.notStarted()
+	}
 	if w != nil {
 		w.wakeTook = a.now().Sub(wakeStart)
 	}
@@ -2020,7 +2071,7 @@ func (a *Service) wake(e *actEntry) {
 			// Refused before the lease (Plan 3 Task 7): reported once per
 			// change, not on every attempt.
 			a.noteRootfsRefusal(e.route, err)
-		} else if msg, ok := a.wakeFailureEvent(e, err); ok {
+		} else if msg, ok := a.wakeFailureEvent(e, err); ok && !errors.Is(err, ErrDutyDeferred) {
 			emitEvent(a.Logs, e.route, "error", msg)
 		}
 	} else {
@@ -5786,8 +5837,9 @@ func (a *Service) sweepOnce() {
 			// no next_due at all, so without this the row keeps its passed
 			// value and this same sweep re-wakes it every tick.
 			e.dueFired = rt.NextDue
+			e.duty = true
 		} else {
-			e = &actEntry{host: rt.Host, route: rt, state: actWaking, ready: make(chan struct{})}
+			e = &actEntry{host: rt.Host, route: rt, state: actWaking, ready: make(chan struct{}), duty: true}
 		}
 		a.putEntryLocked(rt.Host, e)
 		go a.wake(e)
@@ -5899,6 +5951,13 @@ func (a *Service) RetireExcept(keep map[string]bool) {
 			// never boots the copy it kept. One past its spawn finishes and
 			// is stopped below, as before.
 			e.retired = true
+			// A wake still queued for a slot holds nothing yet: cancel it,
+			// so it ends now rather than when a slot opens (#524). Its
+			// wake goroutine sets wakeCancel before it queues, and one that
+			// has not got that far reads e.retired itself.
+			if !e.admitted && e.wakeCancel != nil {
+				e.wakeCancel()
+			}
 			waking = append(waking, e)
 		case actStopping:
 			// Already on its way out.
@@ -6186,7 +6245,18 @@ func (a *Service) ServeScheduled(w http.ResponseWriter, r *http.Request, rt regi
 		}
 		next.ServeHTTP(w, r)
 	})
-	return a.serve(w, r, rt, proxy, false)
+	handled := true
+	err := a.WithDuty(r.Context(), rt, func(ctx context.Context) error {
+		handled = a.serve(w, r.WithContext(ctx), rt, proxy, false)
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, ErrDutyDeferred) {
+			err = &errLeaseHeld{retryAfter: 5 * time.Second}
+		}
+		return a.serveWakeError(w, r, rt, err)
+	}
+	return handled
 }
 
 func (a *Service) serve(w http.ResponseWriter, r *http.Request, rt registry.Route, proxy http.Handler, stamp bool) bool {

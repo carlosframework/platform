@@ -1,0 +1,173 @@
+#!/bin/bash
+# Debian arm64. The host keeps IMDS and private-network access for SSM;
+# only the default Docker bridge carries untrusted renderer traffic.
+set -Eeuo pipefail
+
+say() {
+  echo "pdf-init: $*" || true
+  { echo "pdf-init: $*" > /dev/console; } 2>/dev/null || true
+}
+fail() {
+  rm -f /usr/sbin/policy-rc.d || true
+  say "PDF-HOST FAILED: $*"
+  exit 1
+}
+trap 'fail "line $LINENO"' ERR
+export DEBIAN_FRONTEND=noninteractive
+
+say "1/4 SSM agent"
+apt-get update -q
+apt-get install -qy curl unattended-upgrades
+curl -fsSL -o /var/tmp/amazon-ssm-agent.deb \
+  "https://s3.${region}.amazonaws.com/amazon-ssm-${region}/latest/debian_arm64/amazon-ssm-agent.deb"
+dpkg -i /var/tmp/amazon-ssm-agent.deb
+rm -f /var/tmp/amazon-ssm-agent.deb
+systemctl enable --now amazon-ssm-agent unattended-upgrades
+
+say "2/4 Docker and nftables, stopped"
+# Stop package postinst and socket activation from starting Docker before
+# the fence exists. The generic nftables unit must not flush our table at boot.
+systemctl mask docker.service docker.socket nftables.service
+printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d
+chmod +x /usr/sbin/policy-rc.d
+apt-get install -qy docker.io nftables python3
+rm -f /usr/sbin/policy-rc.d
+
+say "3/4 metadata and container fence"
+mkdir -p /etc/pdf-host /etc/systemd/system/docker.service.d
+# Run inside the fence unit, not just cloud-init: refresh associated CIDRs
+# on every boot and Docker start. Failed metadata must stop Docker too.
+cat > /usr/local/sbin/pdf-fence <<'EOF_FENCE'
+#!/bin/bash
+set -euo pipefail
+umask 077
+tok=$(curl -fsS --connect-timeout 3 --max-time 10 --retry 4 --retry-connrefused --retry-max-time 45 -X PUT http://169.254.169.254/latest/api/token \
+  -H 'X-aws-ec2-metadata-token-ttl-seconds: 300')
+imds() {
+  curl -fsS --connect-timeout 3 --max-time 10 --retry 4 --retry-connrefused --retry-max-time 45 -H "X-aws-ec2-metadata-token: $tok" \
+    "http://169.254.169.254/latest/meta-data/$1"
+}
+ip=$(imds local-ipv4)
+mac=$(imds mac)
+vpc_cidr=$(imds "network/interfaces/macs/$mac/vpc-ipv4-cidr-block")
+vpc_cidrs=$(imds "network/interfaces/macs/$mac/vpc-ipv4-cidr-blocks")
+# Parse metadata before using it in nft syntax or Docker's published address.
+# The Amazon resolver is the primary VPC CIDR's base+2, not the subnet's.
+resolver=$(python3 - "$ip" "$vpc_cidr" <<'PY'
+import ipaddress
+import sys
+ipaddress.IPv4Address(sys.argv[1])
+vpc = ipaddress.IPv4Network(sys.argv[2], strict=True)
+print(vpc.network_address + 2)
+PY
+)
+
+vpc_drops=$(python3 - "$vpc_cidr" "$vpc_cidrs" <<'PY'
+import ipaddress
+import sys
+primary = ipaddress.IPv4Network(sys.argv[1], strict=True)
+networks = [ipaddress.IPv4Network(cidr, strict=True) for cidr in sys.argv[2].split()]
+if not networks or primary not in networks:
+    sys.exit("VPC IPv4 CIDRs are empty or omit the primary CIDR")
+for network in networks:
+    print(f"    ip daddr {network} drop")
+PY
+)
+
+cat > /etc/pdf-host/fence.nft <<EOF_NFT
+# A private table survives Docker's iptables/nft rule rebuilds. Re-loading
+# only this table is atomic: no interval with the old fence removed.
+add table inet pdf_fence
+flush table inet pdf_fence
+table inet pdf_fence {
+  chain container_egress {
+    meta nfproto ipv6 drop
+    # Replies to console requests must return to the console's private IP.
+    # Never exempt connections initiated by the renderer on conntrack state.
+    ct state established ct direction reply accept
+    ip daddr $resolver udp dport 53 accept
+    ip daddr $resolver tcp dport 53 accept
+$vpc_drops
+    # Source: internal/caps/render.go, docEngineEgressDeny (IPv4 entries).
+    # Its IPv6 entries are covered by the blanket drop above.
+    ip daddr 0.0.0.0/8 drop
+    ip daddr 10.0.0.0/8 drop
+    ip daddr 100.64.0.0/10 drop
+    ip daddr 169.254.0.0/16 drop
+    ip daddr 169.254.169.254/32 drop
+    ip daddr 172.16.0.0/12 drop
+    ip daddr 192.0.0.0/24 drop
+    ip daddr 192.168.0.0/16 drop
+    ip daddr 198.18.0.0/15 drop
+    ip daddr 224.0.0.0/4 drop
+    ip daddr 240.0.0.0/4 drop
+  }
+  chain container_host {
+    # Allow IPv4 health-probe replies only; all IPv6 reaches the final drop.
+    meta nfproto ipv4 ct state established ct direction reply accept
+    drop
+  }
+  chain forward {
+    type filter hook forward priority -10; policy accept;
+    iifname "docker0" jump container_egress
+  }
+  chain input {
+    type filter hook input priority -10; policy accept;
+    iifname "docker0" jump container_host
+  }
+}
+EOF_NFT
+/usr/sbin/nft -f /etc/pdf-host/fence.nft
+# Both values were parsed as IPv4 addresses before reaching this file.
+printf 'ip=%s\nresolver=%s\n' "$ip" "$resolver" > /run/pdf-host.env
+EOF_FENCE
+chmod 0755 /usr/local/sbin/pdf-fence
+
+cat > /etc/systemd/system/pdf-fence.service <<'EOF_UNIT'
+[Unit]
+Description=PDF container network fence
+Before=docker.service
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=1800
+StartLimitBurst=3
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/pdf-fence
+RemainAfterExit=yes
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target
+EOF_UNIT
+
+cat > /etc/systemd/system/docker.service.d/10-pdf-fence.conf <<'EOF_UNIT'
+[Unit]
+Requires=pdf-fence.service
+After=pdf-fence.service
+
+[Service]
+# Revalidate/reload on every Docker start, even while the oneshot is active.
+ExecStartPre=/usr/local/sbin/pdf-fence
+EOF_UNIT
+systemctl daemon-reload
+systemctl unmask docker.service docker.socket
+systemctl enable pdf-fence.service docker.service
+systemctl start docker.service
+
+say "4/4 Gotenberg"
+source /run/pdf-host.env
+docker run -d --name gotenberg --restart=always --network bridge \
+  --memory='${memory_max}' --memory-swap='${memory_max}' \
+  --cap-drop=ALL --security-opt no-new-privileges \
+  -p "$ip:3000:3000" --dns "$resolver" \
+  '${gotenberg_image}' gotenberg --api-timeout='${api_timeout}' \
+  --chromium-deny-list='^file:(?!//\/tmp/).*|(?i:^https?://(([^/@]*@)?(([^/:]*\.)?localhost\.?|ip6-(localhost|loopback)|127\.[^/:]*|0\.0\.0\.0|\[(::1?|::ffff:(7f|127\.)[^\]]*)\])([:/]|$)|(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)[^/:]+:3000([/?#]|$)))' \
+  --chromium-deny-private-ips --api-download-from-deny-private-ips --webhook-disable
+# This probe uses the published private address, not the container loopback.
+curl --fail --silent --show-error --retry 30 --retry-connrefused --retry-delay 2 \
+  --max-time 5 "http://$ip:3000/health"
+say "PDF-HOST READY"

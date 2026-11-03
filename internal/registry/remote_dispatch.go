@@ -6,101 +6,107 @@ import (
 )
 
 type remoteRequest struct {
-	Method         string
-	Deadline       int64
-	CallbackError  string
-	CallbackFailed bool
-	Host           string
-	Owner          ClaimOwnership
-	Expected       string
-	Next           string
-	Observed       Route
-	Journal        string
-	Targets        []ClaimRow
-	ObservedValue  Timer
-	T              Timer
-	Name           string
-	Registration   string
-	Status         string
-	Now            int64
-	Id             string
-	Retirement     string
-	Old            ColdRows
-	NextValue      ColdRows
-	F              Fleet
-	B              FleetBox
-	Fleet          string
-	Label          string
-	TokenHash      string
-	Tags           string
-	Pub            string
-	KeyFP          string
-	By             string
-	IdValue        int64
-	Sqid           string
-	TValue         Route
-	Op             string
-	ExpectOp       string
-	Pair           Pair
-	ExpectPair     Pair
-	ToOp           string
-	FromOp         string
-	Account        string
-	Channel        string
-	From           string
-	To             string
-	FromDB         string
-	FromSock       string
-	ToDB           string
-	ToSock         string
-	Backing        string
-	Unit           string
-	Class          string
-	Addr           string
-	Addrs          string
-	Health         string
-	Steering       string
-	AssetsOff      bool
-	AssetGen       string
-	UpdateSettings string
-	BuildState     string
-	Replicas       string
-	Replica        bool
-	Hash           string
-	RateLimit      string
-	Hosts          []string
-	Env            string
-	Tunnel         string
-	Target         string
-	CheckedAt      int64
-	At             int64
-	Ver            string
-	Prev           string
-	On             bool
-	Due            int64
-	Seed           string
-	Args           string
-	Idle           int
-	MaxRun         int
-	A              RouteAlias
-	Alias          string
-	W              WildcardDomain
-	RDs            []RegionalDomain
-	P              RoutePath
-	Prefix         string
-	Path           string
-	Rows           []Timer
-	Limit          int
-	ExcludeHosts   []string
-	Ms             int64
-	Attempts       int
-	NextAt         int64
-	Kind           string
-	Alive          map[string]bool
-	DoneBefore     int64
-	Keep           map[string]bool
-	ExpectGood     GoodBuild
-	NextGood       GoodBuild
+	HAJournal         haJournalRequest
+	Lifetime, Receipt string
+	Revision          uint64
+	Duty              DutyState
+	Wake              HAWakeImport
+	Adoption          HAAdoption
+	Method            string
+	Deadline          int64
+	CallbackError     string
+	CallbackFailed    bool
+	Host              string
+	Owner             ClaimOwnership
+	Expected          string
+	Next              string
+	Observed          Route
+	Journal           string
+	Targets           []ClaimRow
+	ObservedValue     Timer
+	T                 Timer
+	Name              string
+	Registration      string
+	Status            string
+	Now               int64
+	Id                string
+	Retirement        string
+	Old               ColdRows
+	NextValue         ColdRows
+	F                 Fleet
+	B                 FleetBox
+	Fleet             string
+	Label             string
+	TokenHash         string
+	Tags              string
+	Pub               string
+	KeyFP             string
+	By                string
+	IdValue           int64
+	Sqid              string
+	TValue            Route
+	Op                string
+	ExpectOp          string
+	Pair              Pair
+	ExpectPair        Pair
+	ToOp              string
+	FromOp            string
+	Account           string
+	Channel           string
+	From              string
+	To                string
+	FromDB            string
+	FromSock          string
+	ToDB              string
+	ToSock            string
+	Backing           string
+	Unit              string
+	Class             string
+	Addr              string
+	Addrs             string
+	Health            string
+	Steering          string
+	AssetsOff         bool
+	AssetGen          string
+	UpdateSettings    string
+	BuildState        string
+	Replicas          string
+	Replica           bool
+	Hash              string
+	RateLimit         string
+	Hosts             []string
+	Env               string
+	Tunnel            string
+	Target            string
+	CheckedAt         int64
+	At                int64
+	Ver               string
+	Prev              string
+	On                bool
+	Due               int64
+	Seed              string
+	Args              string
+	Idle              int
+	MaxRun            int
+	A                 RouteAlias
+	Alias             string
+	W                 WildcardDomain
+	RDs               []RegionalDomain
+	P                 RoutePath
+	Prefix            string
+	Path              string
+	Rows              []Timer
+	Limit             int
+	ExcludeHosts      []string
+	Ms                int64
+	Attempts          int
+	NextAt            int64
+	Kind              string
+	Alive             map[string]bool
+	DoneBefore        int64
+	Keep              map[string]bool
+	ExpectGood        GoodBuild
+	NextGood          GoodBuild
 
 	// SetPolicy's three columns (#328, #329).
 	EgressAllow     string
@@ -113,6 +119,10 @@ type remoteRequest struct {
 }
 
 type remoteResponse struct {
+	HAJournal  haJournalResponse
+	Duty       DutyState
+	Import     ImportResult
+	Adoption   HAAdoption
 	Failed     bool
 	Error      string
 	ErrorKind  int
@@ -142,6 +152,27 @@ type remoteResponse struct {
 
 func (r *Registry) dispatchRemote(ctx context.Context, q remoteRequest, callback func(remoteResponse) error) (out remoteResponse, err error) {
 	switch q.Method {
+	case "HAJournal":
+		out.HAJournal, err = r.haJournal(ctx, q.HAJournal)
+	case "AdvanceHADuty":
+		err = r.AdvanceHADuty(ctx, q.Host)
+	case "HADuty":
+		out.Duty, out.Changed, err = r.HADuty(q.Host, q.Lifetime)
+	case "LoadDuty":
+		out.Duty, err = r.LoadDuty(ctx, q.Host, q.Lifetime)
+	case "BindHADuty":
+		out.Changed, err = r.BindHADuty(ctx, q.Host, q.Pair, q.Lifetime, q.Revision)
+	case "CompareDuty":
+		out.Changed, err = r.CompareDuty(ctx, q.Host, q.Lifetime, q.Revision, q.Duty)
+	case "ReplaceHAWake":
+		err = r.ReplaceHAWake(ctx, q.Host, q.Wake)
+	case "ImportHAWake":
+		out.Import, err = r.ImportHAWake(ctx, q.Host, q.Pair, q.Wake)
+	case "HAAdoption":
+		out.Adoption, out.Changed, err = r.HAAdoption(ctx, q.Host, q.Lifetime, q.Receipt)
+	case "CompareHAAdoption":
+		out.Changed, err = r.CompareHAAdoption(ctx, q.Host, q.Pair, q.Revision, q.Expected, q.Adoption)
+
 	case "ArtifactHosts":
 		out.Hosts, err = r.ArtifactHosts()
 	case "SetClaimHold":

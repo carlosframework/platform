@@ -18,8 +18,7 @@ import (
 	"github.com/carlosframework/platform/internal/hafresh"
 )
 
-// Witness scenarios, in the engines model's shape
-// (internal/sim/engines/witness_test.go).
+// Witness scenarios for the region HA model.
 //
 // The random sweep reaches some interleavings rarely. A witness is one
 // fixed, hand-scheduled scenario for one rule: it forces exactly the
@@ -40,6 +39,41 @@ type witness struct {
 }
 
 var witnesses = []witness{
+	{"start-before-client", "start-before-client", "I6", "production boundary", func(t *testing.T, w *world) { dutyStartupWitness(t, w) }},
+	{"started-waits-for-inventory", "started-waits-for-inventory", "I6", "production boundary", func(t *testing.T, w *world) { dutyInventoryStartupWitness(t, w) }},
+	{"ack-with-dead-releaser", "ack-with-dead-releaser", "I6", "production boundary", func(t *testing.T, w *world) { dutyRescanWitness(w) }},
+	{"superseded-without-bound-successor", "superseded-without-bound-successor", "I6", "production boundary", func(t *testing.T, w *world) { dutySuccessorWitness(w) }},
+	{"reuse-staged-rows-without-manifest-digest", "reuse-staged-rows-without-manifest-digest", "I6", "production boundary", func(t *testing.T, w *world) { dutyManifestWitness(w) }},
+	{"null-is-home", "null-is-home", "I6", "production boundary", func(t *testing.T, w *world) { dutyNullWitness(w) }},
+	{"proof-cache-per-host", "proof-cache-per-host", "I6", "production boundary", func(t *testing.T, w *world) { dutyProofCacheWitness(t, w, "proof-cache-per-host") }},
+	{"proof-absence-not-cached", "proof-absence-not-cached", "I6", "production boundary", func(t *testing.T, w *world) { dutyProofCacheWitness(t, w, "proof-absence-not-cached") }},
+	{"proof-positive-not-cached", "proof-positive-not-cached", "I6", "production boundary", func(t *testing.T, w *world) { dutyProofCacheWitness(t, w, "proof-positive-not-cached") }},
+	{"ignore-termination-event", "ignore-termination-event", "I6", "event enrollment", func(t *testing.T, w *world) { runDutyScenario(w, "event", 7) }},
+	{"skip-departure-scan", "skip-departure-scan", "I6", "held", func(t *testing.T, w *world) { runDutyScenario(w, "held", 7) }},
+	{"scan-owners-not-releasers", "scan-owners-not-releasers", "I6", "released", func(t *testing.T, w *world) { runDutyScenario(w, "released", 7) }},
+	{"delete-before-import", "delete-before-import", "I6", "held", func(t *testing.T, w *world) { runDutyScenario(w, "held", 7) }},
+	{"ack-before-import", "ack-before-import", "I6", "held", func(t *testing.T, w *world) { runDutyScenario(w, "held", 7) }},
+	{"skip-age-on-unchanged-index", "skip-age-on-unchanged-index", "I6", "lost-event", func(t *testing.T, w *world) { runDutyScenario(w, "lost-event", 7) }},
+	{"replay-overwrites-delivered-timer", "replay-overwrites-delivered-timer", "I6", "duplicate-import", func(t *testing.T, w *world) { runDutyScenario(w, "duplicate-import", 7) }},
+	{"duty-ignores-owner", "duty-ignores-owner", "I6", "owner", func(t *testing.T, w *world) { runDutyScenario(w, "owner", 7) }},
+	{"take-before-expiry", "take-before-expiry", "I6", "early", func(t *testing.T, w *world) { runDutyScenario(w, "early", 7) }},
+	{"complete-import-without-marker", "complete-import-without-marker", "I6", "released", func(t *testing.T, w *world) { runDutyScenario(w, "released", 7) }},
+	{"marker-keeps-dead-releaser", "marker-keeps-dead-releaser", "I6", "released", func(t *testing.T, w *world) { runDutyScenario(w, "released", 7) }},
+	{"release-412-is-adopted", "release-412-is-adopted", "I6", "released", func(t *testing.T, w *world) { runDutyScenario(w, "released", 7) }},
+	{"sidecar-absence-means-covered", "sidecar-absence-means-covered", "I6", "coverage", func(t *testing.T, w *world) { runDutyScenario(w, "coverage", 7) }},
+	{"missing-edges-is-irrelevant", "missing-edges-is-irrelevant", "I6", "missing-edges", func(t *testing.T, w *world) { runDutyScenario(w, "missing-edges", 7) }},
+	{"local-progress-overrides-new-lease", "local-progress-overrides-new-lease", "I6", "interim", func(t *testing.T, w *world) { runDutyScenario(w, "interim", 7) }},
+	{"delete-denied-is-complete", "delete-denied-is-complete", "I6", "delete-denied", func(t *testing.T, w *world) { runDutyScenario(w, "delete-denied", 7) }},
+	{"complete-old-inventory", "complete-old-inventory", "I6", "inventory", func(t *testing.T, w *world) { runDutyScenario(w, "inventory", 7) }},
+	{"restamp-stale-recordview", "restamp-stale-recordview", "I6", "inventory", func(t *testing.T, w *world) { runDutyScenario(w, "inventory", 7) }},
+	{"proof-needs-live-ec2", "proof-needs-live-ec2", "I6", "future", func(t *testing.T, w *world) { runDutyScenario(w, "future", 7) }},
+	{"proof-wrong-lifetime", "proof-wrong-lifetime", "I6", "held", func(t *testing.T, w *world) { runDutyScenario(w, "held", 7) }},
+	{"proof-before-expiry", "proof-before-expiry", "I6", "early", func(t *testing.T, w *world) { runDutyScenario(w, "early", 7) }},
+	{"proof-authorizes-import", "proof-authorizes-import", "I6", "released", func(t *testing.T, w *world) { runDutyScenario(w, "released", 7) }},
+	{"coverage-stops-consumer", "coverage-stops-consumer", "I6", "coverage", func(t *testing.T, w *world) { runDutyScenario(w, "coverage", 7) }},
+	{"blocked-departure-starves-peer", "blocked-departure-starves-peer", "I6", "coverage", func(t *testing.T, w *world) { runDutyScenario(w, "coverage", 7) }},
+	{"finalizer-counts-as-visitor", "finalizer-counts-as-visitor", "I6", "held", func(t *testing.T, w *world) { runDutyScenario(w, "held", 7) }},
+	{"hrw-ignores-pool", "hrw-ignores-pool", "I6", "never-woken hapair", func(t *testing.T, w *world) { dutyPoolWitness(w) }},
 	{"placement-ignores-expired-owner", "placement-ignores-expired-owner", "I5", "cold-wake request path", wPlacementExpiredOwner},
 	{"placement-ignores-switch", "placement-ignores-switch", "I5", "cold-wake request path", wPlacementSwitch},
 	{"placement-ignores-suspect-box", "placement-ignores-suspect-box", "I5", "cold-wake request path", wPlacementSuspect},
@@ -111,7 +145,9 @@ func TestWitnesses(t *testing.T) {
 			for _, s := range properSubsets(x.needs) {
 				check(t, x, s, false, only != "")
 			}
-			check(t, x, x.needs, true, only != "")
+			if x.rule != "start-before-client" {
+				check(t, x, x.needs, true, only != "")
+			}
 		}
 		if only != "" && ran == 0 {
 			t.Fatalf("no witness for rule %q", only)
@@ -129,6 +165,9 @@ func TestWitnesses(t *testing.T) {
 		needs := true
 		for _, m := range strings.Split(x.needs, ",") {
 			needs = needs && set[m]
+		}
+		if x.rule == "start-before-client" && os.Getenv("RHASIM_EXECUTABLE_MUTATION") == "" {
+			continue
 		}
 		if needs {
 			check(t, x, mutated, true, only != "")

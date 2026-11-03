@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strconv"
 	"strings"
@@ -900,6 +901,7 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /api/cli/system/hosts-used/status":            claimRead("operator view of the hostname history: its mode, a count of control/hosts-used/ marks, closed fleets and the floor; writes nothing"),
 	"route GET /api/cli/system/jobs/{id}":                    claimRead("reads a system update job"),
 	"route GET /api/cli/system/layout":                       claimRead("reads the deployment layout intent"),
+	"route GET /api/cli/system/pdf":                          claimRead("reads PDF engine health, version and render counts; writes nothing"),
 	"route GET /api/cli/system/pointer-digests":              claimRead("operator report of each account's pointer digest marker and the channels whose head has no digest; writes nothing"),
 	"route GET /api/cli/system/status":                       claimRead("reads platform release status"),
 	"route GET /apps":                                        claimRead("legacy redirect into the account"),
@@ -1397,6 +1399,7 @@ var claimFixtures = map[string]claimFixture{
 	"route POST /billing/webhook": claimNonApp("re-reads a billing subscription and writes the account's plan row, billing state and billing problems; names no app"),
 	// Plans 6b: the locked portal opens a provider portal session for the
 	// account's customer and writes nothing locally.
+	"route POST /a/{sqid}/billing/card":   claimNonApp("creates or reuses the account billing customer and opens a card setup session; writes only account billing state and names no app"),
 	"route POST /a/{sqid}/billing/portal": claimNonApp("opens a provider portal session for the account's customer and redirects the owner to it, writing nothing locally; names no app"),
 	// Plans 6b: an owner's Confirm now finishes an outstanding billing
 	// operation under the account's billing hold and refreshes the
@@ -2106,6 +2109,36 @@ var claimFixtures = map[string]claimFixture{
 		apps:  claimRefs("bab/titogo"),
 		setup: func(t *testing.T, cx *claimCase) { cx.scanGranted(t) },
 		do:    claimAPI(http.MethodPost, "/api/cli/apps/bab/titogo/store/scan/sweep", `{}`),
+	}},
+	"route POST /api/cli/apps/{account}/{app}/pdf/{route...}": {door: &claimDoor{
+		apps: claimRefs("bab/shop"),
+		setup: func(t *testing.T, cx *claimCase) {
+			cx.enroll(t, "bab", "shop")
+			engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				cx.rec.add(claimRawEvent{Surface: "http", Method: r.Method, Key: r.URL.String(), NonApp: "stateless PDF engine; no app resource is changed"})
+				w.Header().Set("Content-Type", "application/pdf")
+				_, _ = w.Write([]byte("%PDF-fixture"))
+			}))
+			t.Cleanup(engine.Close)
+			cx.srv.cfg.PDFEngine = engine.URL
+		},
+		do: func(t *testing.T, cx *claimCase) int {
+			r := claimAPIReply(http.MethodPost, "/api/cli/apps/bab/shop/pdf/forms/chromium/convert/html", "fixture")(t, cx)
+			if r.Status != http.StatusOK || r.Body != "%PDF-fixture" {
+				t.Fatalf("PDF response = %s", r)
+			}
+			return r.Status
+		},
+		check: func(t *testing.T, cx *claimCase, open bool) string {
+			want := 0
+			if open {
+				want = 1
+			}
+			if n := countWhere(t, cx.st, "pdf_renders", "account = 'bab' AND app = 'shop' AND outcome = 'rendered' AND status = 200"); n != want {
+				return fmt.Sprintf("PDF rows = %d, want %d", n, want)
+			}
+			return ""
+		},
 	}},
 	"route POST /api/cli/apps/{account}/{app}/store/scan/object": {door: &claimDoor{
 		apps:  claimRefs("bab/titogo"),

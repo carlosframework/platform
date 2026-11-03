@@ -901,7 +901,10 @@ CREATE INDEX IF NOT EXISTS timers_due ON timers (next_at) WHERE next_at > 0;`); 
 	if err := r.migrateClaimOwnership(); err != nil {
 		return err
 	}
-	return r.migrateFleets()
+	if err := r.migrateFleets(); err != nil {
+		return err
+	}
+	return r.migrateHADuties()
 }
 
 // migrateAccounts brings the accounts table to its multi-account shape:

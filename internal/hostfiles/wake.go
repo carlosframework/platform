@@ -77,43 +77,48 @@ func WakeStateOf(host string, rows []registry.Timer, nextDue int64, replication 
 	return ws
 }
 
-// ImportWake makes host's wake state exactly ws. It validates everything
-// and checks that host has a route before it writes anything. It is
-// retry-safe (a repeat is the same full replace) but not atomic across its
-// three writes.
 func ImportWake(reg *registry.Registry, host string, ws WakeState) error {
-	if ws.V != 1 {
-		return fmt.Errorf("hostfiles: wake state version %d; this binary reads 1", ws.V)
-	}
-	if ws.Host != host {
-		return fmt.Errorf("hostfiles: wake state is for %q, not %q", ws.Host, host)
-	}
-	if !registry.ValidReplication(ws.Replication) {
-		return fmt.Errorf("hostfiles: wake state for %s names replication class %q", host, ws.Replication)
-	}
-	rt, err := reg.Get(host)
+	state, err := registryWake(host, ws)
 	if err != nil {
 		return err
 	}
-	if rt == nil {
-		return fmt.Errorf("hostfiles: wake state for %s: no route", host)
+	return reg.ReplaceHAWake(context.Background(), host, state)
+}
+
+// ImportHAOrdinaryWake fills registrations omitted by old HA snapshots.
+// Claim-owned routes still require an existing registration at the registry.
+func ImportHAOrdinaryWake(reg *registry.Registry, host string, ws WakeState) error {
+	state, err := registryWake(host, ws)
+	if err != nil {
+		return err
 	}
-	rows := make([]registry.Timer, 0, len(ws.Timers))
+	state.FillLegacyRegistration = true
+	return reg.ReplaceHAWake(context.Background(), host, state)
+}
+
+// RegistryWake validates the wire state before a registry transaction begins.
+func RegistryWake(host string, ws WakeState) (registry.HAWakeImport, error) {
+	state, err := registryWake(host, ws)
+	if err != nil {
+		return state, err
+	}
+	return state, registry.ValidateHAWake(host, state)
+}
+func registryWake(host string, ws WakeState) (registry.HAWakeImport, error) {
+	if ws.V != 1 {
+		return registry.HAWakeImport{}, fmt.Errorf("%w host=%q field=version value=%d", registry.ErrHAWake, host, ws.V)
+	}
+	if ws.Host != host {
+		return registry.HAWakeImport{}, fmt.Errorf("%w host=%q field=host value=%q", registry.ErrHAWake, host, ws.Host)
+	}
+	if !registry.ValidReplication(ws.Replication) {
+		return registry.HAWakeImport{}, fmt.Errorf("%w host=%q field=replication value=%q", registry.ErrHAWake, host, ws.Replication)
+	}
+	state := registry.HAWakeImport{NextDue: ws.NextDue, Replication: ws.Replication}
 	for _, t := range ws.Timers {
-		rows = append(rows, registry.Timer{Host: host, Name: t.Name, Kind: t.Kind, Spec: t.Spec, Path: t.Path,
-			NextAt: t.NextAt, LastAt: t.LastAt, LastStatus: t.LastStatus, LastMs: t.LastMs, Attempts: t.Attempts,
-			CreatedAt: t.CreatedAt, DueAt: t.DueAt, Registration: t.Registration})
+		state.Timers = append(state.Timers, registry.Timer{Host: host, Name: t.Name, Kind: t.Kind, Spec: t.Spec, Path: t.Path, NextAt: t.NextAt, LastAt: t.LastAt, LastStatus: t.LastStatus, LastMs: t.LastMs, Attempts: t.Attempts, CreatedAt: t.CreatedAt, DueAt: t.DueAt, Registration: t.Registration})
 	}
-	if err := reg.ReplaceTimers(host, rows); err != nil {
-		return err
-	}
-	if err := reg.SetNextDue(host, ws.NextDue); err != nil {
-		return err
-	}
-	// Always, the empty class included: "" is the default rung, and a
-	// destination left on its previous class would not be the state that
-	// was exported.
-	return reg.SetReplication(host, ws.Replication)
+	return state, nil
 }
 
 // StageWake stages the wake state as a platform item. Unchanged state
@@ -144,4 +149,24 @@ func LoadWake(ctx context.Context, s release.Store, prefix string, m Manifest, o
 		return WakeState{}, false, fmt.Errorf("hostfiles: wake state: %w", err)
 	}
 	return ws, true, nil
+}
+
+// ValidateWakeEntry checks the manifest reference before cached validated bytes
+// can be reused. It reads no object and admits only this files generation.
+func ValidateWakeEntry(prefix string, m Manifest) error {
+	if err := checkPrefix(prefix); err != nil {
+		return err
+	}
+	e, ok := m.Platform[WakeItem]
+	if !ok {
+		return nil
+	}
+	if e.Deleted || e.Skipped != "" || e.Torn || e.Sealed != "" {
+		return registry.ErrHAWake
+	}
+	origins, err := admitted(prefix, nil)
+	if err != nil {
+		return err
+	}
+	return checkEntry(e, origins)
 }

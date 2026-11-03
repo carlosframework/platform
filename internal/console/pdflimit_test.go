@@ -1,0 +1,203 @@
+package console
+
+import (
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestPDFLimitsParse(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		want  pdfLimits
+		bad   bool
+	}{
+		{"", pdfLimits{4, 60, 20, 16}, false}, {"2,10,5,8", pdfLimits{2, 10, 5, 8}, false},
+		{"2,10,5", pdfLimits{}, true}, {"0,1,1,1", pdfLimits{}, true}, {"a,1,1,1", pdfLimits{}, true},
+		{"1,2,3,4,5", pdfLimits{}, true}, {"1,-2,3,4", pdfLimits{}, true}, {"1,2,3,", pdfLimits{}, true},
+		{"1,2,3,999999999999999999999999", pdfLimits{}, true}, {"1,2,3,1.5", pdfLimits{}, true},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			got, err := parsePDFLimits(tc.input)
+			if (err != nil) != tc.bad || (!tc.bad && got != tc.want) {
+				t.Fatalf("parse(%q) = %+v, %v; want %+v, bad=%v", tc.input, got, err, tc.want, tc.bad)
+			}
+		})
+	}
+}
+
+func pdfAcquire(t *testing.T, l *pdfLimiter, account string, now time.Time) func() {
+	t.Helper()
+	release, refusal := l.acquire(account, now)
+	if refusal != nil || release == nil {
+		t.Fatalf("acquire(%s): release=%v refusal=%+v", account, release != nil, refusal)
+	}
+	return release
+}
+
+func pdfWantRefusal(t *testing.T, l *pdfLimiter, account string, now time.Time, want pdfRefusal) {
+	t.Helper()
+	release, got := l.acquire(account, now)
+	if release != nil || got == nil || *got != want {
+		t.Fatalf("acquire(%s): release=%v refusal=%+v; want %+v", account, release != nil, got, want)
+	}
+}
+
+func TestPDFLimiterAccountInflight(t *testing.T) {
+	l := newPDFLimiter(pdfLimits{4, 60, 20, 16})
+	now := time.Now()
+	other := pdfAcquire(t, l, "acct2", now)
+	defer other()
+	var releases []func()
+	for i := 0; i < 4; i++ {
+		releases = append(releases, pdfAcquire(t, l, "acct1", now))
+	}
+	pdfWantRefusal(t, l, "acct1", now, pdfRefusal{429, 2, pdfText("pdf.busy_account", 4)})
+	pdfAcquire(t, l, "acct2", now)()
+	releases[0]()
+	pdfAcquire(t, l, "acct1", now)()
+	for _, release := range releases {
+		release()
+	}
+	// The refusal spent neither a rate token nor a slot.
+	for i := 0; i < 15; i++ {
+		pdfAcquire(t, l, "acct1", now)()
+	}
+	pdfWantRefusal(t, l, "acct1", now, pdfRefusal{429, 1, pdfText("pdf.rate", 60)})
+}
+
+func TestPDFLimiterRate(t *testing.T) {
+	l := newPDFLimiter(pdfLimits{4, 60, 20, 16})
+	now := time.Now()
+	for i := 0; i < 20; i++ {
+		pdfAcquire(t, l, "acct1", now)()
+	}
+	pdfWantRefusal(t, l, "acct1", now, pdfRefusal{429, 1, pdfText("pdf.rate", 60)})
+	pdfAcquire(t, l, "acct2", now)()
+	pdfAcquire(t, l, "acct1", now.Add(time.Second))()
+	pdfWantRefusal(t, l, "acct1", now.Add(time.Second), pdfRefusal{429, 1, pdfText("pdf.rate", 60)})
+}
+
+func TestPDFLimiterRateRoundsUp(t *testing.T) {
+	l := newPDFLimiter(pdfLimits{1, 10, 1, 2})
+	now := time.Now()
+	pdfAcquire(t, l, "acct", now)()
+	pdfWantRefusal(t, l, "acct", now.Add(100*time.Millisecond), pdfRefusal{429, 6, pdfText("pdf.rate", 10)})
+	pdfWantRefusal(t, l, "acct", now.Add(5500*time.Millisecond), pdfRefusal{429, 1, pdfText("pdf.rate", 10)})
+	pdfAcquire(t, l, "acct", now.Add(6*time.Second))()
+}
+
+func TestPDFLimiterTotal(t *testing.T) {
+	l := newPDFLimiter(pdfLimits{4, 60, 20, 3})
+	now := time.Now()
+	var releases []func()
+	for _, account := range []string{"a", "b", "c"} {
+		releases = append(releases, pdfAcquire(t, l, account, now))
+	}
+	pdfWantRefusal(t, l, "d", now, pdfRefusal{503, 2, pdfText("pdf.busy_engine")})
+	releases[0]()
+	for i := 0; i < 20; i++ {
+		pdfAcquire(t, l, "d", now)()
+	}
+	for _, release := range releases {
+		release()
+	}
+}
+
+func TestPDFLimiterRefusalOrder(t *testing.T) {
+	l := newPDFLimiter(pdfLimits{1, 60, 1, 1})
+	now := time.Now()
+	release := pdfAcquire(t, l, "a", now)
+	pdfWantRefusal(t, l, "a", now, pdfRefusal{503, 2, pdfText("pdf.busy_engine")})
+	release()
+	l = newPDFLimiter(pdfLimits{1, 60, 1, 2})
+	release = pdfAcquire(t, l, "a", now)
+	pdfWantRefusal(t, l, "a", now, pdfRefusal{429, 2, pdfText("pdf.busy_account", 1)})
+	release()
+	pdfWantRefusal(t, l, "a", now, pdfRefusal{429, 1, pdfText("pdf.rate", 60)})
+}
+
+func TestPDFLimiterReleaseIdempotent(t *testing.T) {
+	l := newPDFLimiter(pdfLimits{2, 60, 20, 2})
+	now := time.Now()
+	first := pdfAcquire(t, l, "a", now)
+	second := pdfAcquire(t, l, "a", now)
+	first()
+	first()
+	third := pdfAcquire(t, l, "a", now)
+	pdfWantRefusal(t, l, "b", now, pdfRefusal{503, 2, pdfText("pdf.busy_engine")})
+	second()
+	third()
+}
+
+func TestPDFLimiterConcurrent(t *testing.T) {
+	l := newPDFLimiter(pdfLimits{4, 60, 20, 16})
+	now := time.Now()
+	var wg sync.WaitGroup
+	releases := make(chan func(), 100)
+	for i := 0; i < 100; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			release, refusal := l.acquire("a", now)
+			if refusal == nil {
+				releases <- release
+			}
+		}()
+	}
+	wg.Wait()
+	close(releases)
+	if len(releases) != 4 {
+		t.Fatalf("admitted %d, want 4", len(releases))
+	}
+	for release := range releases {
+		for i := 0; i < 2; i++ {
+			wg.Add(1)
+			go func() { defer wg.Done(); release() }()
+		}
+	}
+	wg.Wait()
+	for i := 0; i < 4; i++ {
+		defer pdfAcquire(t, l, "a", now)()
+	}
+}
+
+func TestPDFLimiterReclaimsIdleAccounts(t *testing.T) {
+	l := newPDFLimiter(pdfLimits{4, 60, 20, 16})
+	now := time.Now()
+	pdfAcquire(t, l, "idle", now)()
+	active := pdfAcquire(t, l, "active", now)
+	defer active()
+	pdfAcquire(t, l, "new", now.Add(time.Minute))()
+	if _, ok := l.accounts["idle"]; ok {
+		t.Fatal("idle full bucket was retained")
+	}
+	if _, ok := l.accounts["active"]; !ok {
+		t.Fatal("active account was removed")
+	}
+	// Cleanup must retain an idle bucket that has not replenished.
+	l = newPDFLimiter(pdfLimits{4, 1, 20, 16})
+	for i := 0; i < 20; i++ {
+		pdfAcquire(t, l, "slow", now)()
+	}
+	pdfAcquire(t, l, "new", now.Add(time.Minute))()
+	pdfAcquire(t, l, "slow", now.Add(time.Minute))()
+	pdfWantRefusal(t, l, "slow", now.Add(time.Minute), pdfRefusal{429, 60, pdfText("pdf.rate", 1)})
+}
+
+func TestPDFLimitsServerConfig(t *testing.T) {
+	limits := pdfLimits{2, 10, 5, 8}
+	fx := newConsoleFixtureWith(t, consoleFixtureOptions{Tweak: func(cfg *Config) { cfg.PDFLimits = limits }})
+	now := time.Now()
+	for i := 0; i < 2; i++ {
+		defer pdfAcquire(t, fx.srv.pdfLimiter, "acct", now)()
+	}
+	pdfWantRefusal(t, fx.srv.pdfLimiter, "acct", now, pdfRefusal{429, 2, pdfText("pdf.busy_account", 2)})
+}
+
+func TestPDFRateCopy(t *testing.T) {
+	want := "this account has asked for more than 60 PDFs in a minute. try again in a moment"
+	if got := pdfText("pdf.rate", 60); got != want {
+		t.Fatalf("rate copy = %q, want %q", got, want)
+	}
+}

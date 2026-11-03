@@ -15,8 +15,11 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
+
 	"errors"
 	"fmt"
+	"github.com/carlosframework/platform/internal/controlname"
 	"regexp"
 	"slices"
 	"sort"
@@ -80,6 +83,7 @@ var Optional = []string{
 	"CARLOS_EDGE_GZIP",
 	"CARLOS_EDGE_PROTECT",
 	"CARLOS_EDGE_RECORDS",
+	"CARLOS_HA_FIXED_BOX_IDENTITIES",
 	"CARLOS_HIBERNATE_IDLE",
 	"CARLOS_HIBERNATE_PREFIX",
 	"CARLOS_HOST_CLAIM_RETIRED_LOCATIONS",
@@ -93,6 +97,7 @@ var Optional = []string{
 	"CARLOS_S3_QUIRKS",
 	"CARLOS_STEERING_ZONE_ID",
 	"CARLOS_SWAP",
+	"CARLOS_TERMINATION_QUEUE_URL",
 	"CARLOS_UNIT_SETTLE",
 	"CARLOS_VERSIONS_GRACE",
 	"CARLOS_WILDCARD_DOMAINS",
@@ -167,9 +172,11 @@ var (
 )
 
 var (
-	scopeName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
-	keyName   = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
-	safeValue = regexp.MustCompile(`^[A-Za-z0-9_./:,@+=%-]*$`)
+	scopeName    = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+	keyName      = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
+	bindingValue = regexp.MustCompile(`^[a-z0-9{}":, -]*$`)
+	bindingIID   = regexp.MustCompile(`^i-[0-9a-f]{8}([0-9a-f]{9})?$`)
+	safeValue    = regexp.MustCompile(`^[A-Za-z0-9_./:,@+=%-]*$`)
 )
 
 // Prefix is the parameter path of one scope: a region's placement code or
@@ -232,7 +239,8 @@ func Missing(env map[string]string) []string {
 const renderedHeader = "# Written by carlos system host-env write from the deployment's parameters. Do not edit by hand."
 
 // Render is host.env's bytes: one KEY=value line per variable, sorted.
-// Values are written bare, so the file means the same to systemd's
+// Values use bare safe characters, except the quoted fixed-identity map.
+// The file means the same to systemd's
 // EnvironmentFile and to a shell that sources it. A value outside the safe
 // set (letters, digits and _ . / : , @ + = % -) is refused rather than
 // quoted; the error names the variables, never their values, which may be
@@ -241,7 +249,7 @@ func Render(env map[string]string) ([]byte, error) {
 	keys := make([]string, 0, len(env))
 	var bad []string
 	for k, v := range env {
-		if !ValidKey(k) || !safeValue.MatchString(v) {
+		if _, ok := renderValue(k, v); !ValidKey(k) || !ok {
 			bad = append(bad, k)
 			continue
 		}
@@ -255,9 +263,31 @@ func Render(env map[string]string) ([]byte, error) {
 	var b bytes.Buffer
 	b.WriteString(renderedHeader + "\n")
 	for _, k := range keys {
-		b.WriteString(k + "=" + env[k] + "\n")
+		value, _ := renderValue(k, env[k])
+		b.WriteString(k + "=" + value + "\n")
 	}
 	return b.Bytes(), nil
+}
+
+// The binding map alone uses single quotes, preserving its JSON quotes for
+// both shell and systemd readers. Refuse shell syntax and multiline values.
+func renderValue(key, value string) (string, bool) {
+	if key != "CARLOS_HA_FIXED_BOX_IDENTITIES" || value == "" {
+		return value, safeValue.MatchString(value)
+	}
+	if !bindingValue.MatchString(value) {
+		return "", false
+	}
+	var bindings map[string]string
+	if json.Unmarshal([]byte(value), &bindings) != nil || bindings == nil {
+		return "", false
+	}
+	for ref, iid := range bindings {
+		if !controlname.ValidLabel(ref) || !bindingIID.MatchString(iid) {
+			return "", false
+		}
+	}
+	return "'" + value + "'", true
 }
 
 // Parse reads an existing host.env: KEY=value lines, with blank lines,

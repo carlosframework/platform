@@ -15,10 +15,10 @@ import (
 // entry names the holder; a negative one says "not held elsewhere, serve
 // here" and exists only to cap the lock reads of a host that keeps
 // missing. A suspect one names a holder that did not answer a forward: the
-// host's requests are refused until it expires, and the request after that
-// reads the lock again. Every entry carries a generation, handed out with
-// each forward and renewed by each change, so an outcome older than the
-// cache's news is ignored. (How many dials a dead holder costs is bounded
+// next request shares one bounded re-read. A released or absent lock can
+// use placement; other answers keep refusing until the window expires.
+// Every entry carries a generation, handed out with each forward and
+// renewed by each change, so outcomes older than the cache are ignored. (How many dials a dead holder costs is bounded
 // where the dials are made, in the edge's forward transport:
 // forwardDialGate.) The cache is
 // advice, never a lease: every way it can be wrong ends in a drop
@@ -34,9 +34,9 @@ const (
 	// remembered: one lock read per host per 10 s per box at most.
 	holderNegativeTTL = 10 * time.Second
 	// holderSuspectTTL is how long a holder that did not answer a forward
-	// is suspect: its host's requests are refused at the front door, with
-	// no lock read and no dial, so a dead holder whose lease has not run
-	// out costs one lock read and one failed dial per host per 10 s per box.
+	// is suspect. N-HA15 allows one shared lock re-read in this window,
+	// in addition to discovery. A still-held answer costs no further
+	// reads or dials until expiry.
 	holderSuspectTTL = 10 * time.Second
 )
 
@@ -52,10 +52,11 @@ type holderCache struct {
 }
 
 type holderEntry struct {
-	host    string
-	ref     string // "" for a negative entry
-	suspect bool   // ref did not answer a forward
-	expires time.Time
+	host      string
+	ref       string // "" for a negative entry
+	suspect   bool   // ref did not answer a forward
+	rechecked bool   // the suspect window has spent its N-HA15 read
+	expires   time.Time
 	// gen is the entry's generation, new with every put and every answer
 	// from ref: a forward's failure counts only under it.
 	gen     uint64
@@ -67,14 +68,14 @@ type holderEntry struct {
 // holderFlight is one lock read in flight for a host. stale is set when
 // the host's entry is set or dropped while the read runs: the read began
 // before that news, so its answer is not cached and its callers look
-// again. suspect is the ref of the expired suspect entry the read
-// replaces: if the read fails, the box stays suspect and every caller is
-// refused (refuse). cached is whether the read's answer was cached.
+// again. suspect is the ref of the suspect entry the read replaces: if
+// the read fails, the box stays suspect and every caller is refused. cached is whether the read's answer was cached.
 type holderFlight struct {
 	done    chan struct{}
 	ref     string
 	view    *hafresh.View
 	suspect string
+	until   time.Time // nonzero for a re-read within the original suspect window
 	refuse  bool
 	cached  bool
 	stale   bool
@@ -197,6 +198,7 @@ func (c *holderCache) putLocked(host, ref string, suspect bool, ttl time.Duratio
 		e := el.Value.(*holderEntry)
 		e.ref, e.suspect, e.expires, e.gen = ref, suspect, expires, c.seq
 		e.view, e.attempt = nil, ""
+		e.rechecked = false
 		e.kind = edge.Holder
 		c.order.MoveToBack(el)
 		return
@@ -214,8 +216,8 @@ func (c *holderCache) removeLocked(el *list.Element) {
 
 // resolve answers a request for host: the holder to forward to and the
 // generation to report its outcome under, "" to serve here, or refuse
-// while the holder is suspect. A live entry answers at once. A miss is one
-// read at a time: the first caller runs read and every caller meanwhile
+// while the holder is suspect. N-HA15 revalidates a live suspect once;
+// other live entries answer at once. A miss is one read at a time: the first caller runs read and every caller meanwhile
 // waits for its answer (or its own ctx, answering ""). read names the
 // holder ("" for none) and ok false when it could not tell, which caches
 // nothing. A read that replaces an expired suspect entry and fails keeps
@@ -262,15 +264,24 @@ func (c *holderCache) resolve(ctx context.Context, host string, read func() hold
 		}
 		c.mu.Lock()
 		suspect := ""
+		var until time.Time
 		if el := c.holders[host]; el != nil {
 			e := el.Value.(*holderEntry)
 			if c.clock().Before(e.expires) {
-				r := holderResolution{Ref: e.ref, Refuse: e.suspect, Gen: e.gen, View: e.view}
-				c.mu.Unlock()
-				if r.Refuse {
+				if !e.suspect || e.rechecked {
+					r := holderResolution{Ref: e.ref, Refuse: e.suspect, Gen: e.gen, View: e.view}
+					c.mu.Unlock()
+					if r.Refuse {
+						return holderResolution{Refuse: true}
+					}
+					return r
+				}
+				if c.flights[host] == nil && len(c.flights) >= holderCacheMax {
+					// Keep the suspect entry when no read can be admitted.
+					c.mu.Unlock()
 					return holderResolution{Refuse: true}
 				}
-				return r
+				until = e.expires
 			}
 			if e.suspect {
 				suspect = e.ref
@@ -284,7 +295,7 @@ func (c *holderCache) resolve(ctx context.Context, host string, read func() hold
 				c.mu.Unlock()
 				return holderResolution{}
 			}
-			f = &holderFlight{done: make(chan struct{}), suspect: suspect}
+			f = &holderFlight{done: make(chan struct{}), suspect: suspect, until: until}
 			if c.flights == nil {
 				c.flights = map[string]*holderFlight{}
 			}
@@ -314,6 +325,12 @@ func (c *holderCache) runRead(host string, f *holderFlight, read func() holderRe
 	delete(c.flights, host)
 	switch {
 	case f.stale:
+	case !f.until.IsZero() && !(r.Err == nil && r.View != nil && (r.View.Absent || r.View.Lock.Release != nil)):
+		// N-HA15: only a release or absence ends backoff early. Keep the
+		// original deadline, including on read errors and live owners.
+		c.putLocked(host, f.suspect, true, f.until.Sub(c.clock()))
+		c.holders[host].Value.(*holderEntry).rechecked = true
+		f.refuse = true
 	case r.Err == nil && r.View != nil:
 		ttl := holderNegativeTTL
 		if r.Ref != "" {
@@ -324,6 +341,7 @@ func (c *holderCache) runRead(host string, f *holderFlight, read func() holderRe
 		f.cached = true
 	case f.suspect != "":
 		c.putLocked(host, f.suspect, true, holderSuspectTTL)
+		c.holders[host].Value.(*holderEntry).rechecked = true
 		f.refuse = true
 	}
 	f.ref, f.view = r.Ref, r.View

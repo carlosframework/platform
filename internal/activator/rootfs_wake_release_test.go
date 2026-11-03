@@ -1042,9 +1042,9 @@ func TestReleaseObligationRetriedUntilProven(t *testing.T) {
 	if p, l := r.index("release:proven:v2"), r.index("release-lease"); p < 0 || l < p {
 		t.Fatalf("order %v: the lease went back before the proof", r.b.events())
 	}
-	if pinnedSettled(t, r.a, host, "v2") {
-		t.Fatal("the generations file still names v2 after the proof")
-	}
+	// The pin leaves the file after the record goes (releaseProven persists
+	// the generations once the record is deleted), so wait for it.
+	waitFor(t, "the pin to leave the generations file", func() bool { return !pinnedSettled(t, r.a, host, "v2") })
 	ch := r.wake(r.a)
 	r.nextUnit(t).done("exited", "0", "success")
 	if err := waitErr(t, ch); err != nil {

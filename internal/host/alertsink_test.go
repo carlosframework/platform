@@ -15,6 +15,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/service/sns"
 
+	"github.com/carlosframework/platform/internal/alerting"
 	"github.com/carlosframework/platform/internal/metrics"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -59,6 +60,22 @@ func TestFormatAlertFireAndClear(t *testing.T) {
 			ev:         metrics.Event{Rule: "disk", Firing: false, Value: 0.30, Box: "ada-stargazing"},
 			subjectHas: []string{"carlos alert cleared", "disk", "30%", "ada-stargazing"},
 			bodyHas:    []string{"back", "30%", "ada-stargazing"},
+		},
+		{
+			name:       "restarts fires and names the unit",
+			ev:         metrics.Event{Rule: "restarts@carlos-litestream.service", Firing: true, Value: 6, Box: "box-a"},
+			subjectHas: []string{"carlos alert", "carlos-litestream.service", "restarted 6 times", "10 minutes", "box-a"},
+			bodyHas: []string{"carlos-litestream.service", "more than 3 restarts in 10 minutes", "clears",
+				// The rule's own lines, looked up by its kind, and the footer
+				// naming the unit beside the rule's display name.
+				alerting.BoxRuleText["restarts"].HowLong, alerting.BoxRuleText["restarts"].WhatToDo,
+				"rule: Restart loop (carlos-litestream.service)\n"},
+		},
+		{
+			name:       "restarts clears",
+			ev:         metrics.Event{Rule: "restarts@carlos-litestream.service", Firing: false, Value: 0, Box: "box-a"},
+			subjectHas: []string{"carlos alert cleared", "carlos-litestream.service", "stopped restarting", "box-a"},
+			bodyHas:    []string{"carlos-litestream.service", "stopped restarting"},
 		},
 		{
 			name:       "mem fires with its sustain window",
@@ -245,10 +262,10 @@ func TestAlertTickDeliversThroughSinks(t *testing.T) {
 
 	disk := 0.95
 	latest := metrics.Sample{At: sinkTestAt, Host: metrics.HostSample{DiskFrac: &disk}}
-	if err := alertTick(ctx, store, box, rules, st, latest, statePath, sinks, nil, nil); err != nil {
+	if err := alertTick(ctx, store, box, rules, st, latest, alertReadings{}, statePath, sinks, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := alertTick(ctx, store, box, rules, st, latest, statePath, sinks, nil, nil); err != nil {
+	if err := alertTick(ctx, store, box, rules, st, latest, alertReadings{}, statePath, sinks, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(pub.in) != 1 {
@@ -261,7 +278,7 @@ func TestAlertTickDeliversThroughSinks(t *testing.T) {
 	// Clearing is a transition too.
 	low := 0.30
 	cleared := metrics.Sample{At: sinkTestAt.Add(time.Minute), Host: metrics.HostSample{DiskFrac: &low}}
-	if err := alertTick(ctx, store, box, rules, st, cleared, statePath, sinks, nil, nil); err != nil {
+	if err := alertTick(ctx, store, box, rules, st, cleared, alertReadings{}, statePath, sinks, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(pub.in) != 2 || !strings.Contains(deref(pub.in[1].Subject), "cleared") {

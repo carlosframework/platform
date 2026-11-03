@@ -202,10 +202,12 @@ func ReconcileSidecars(ctx context.Context, s release.Store, reg *registry.Regis
 	// every record by exactly these rules, placement against the record and
 	// the app's sidecars manifest included (S3 change-index design §4.4).
 	type sidecarScan struct {
-		recs        map[string]SidecarRecord
-		protect     map[string]bool
-		readFailed  bool
-		manifestFor func(acct, app string) (SidecarManifest, bool)
+		departureRecords []DepartureHost
+		departureInvalid bool
+		recs             map[string]SidecarRecord
+		protect          map[string]bool
+		readFailed       bool
+		manifestFor      func(acct, app string) (SidecarManifest, bool)
 	}
 	scan := func(st release.Store) (*sidecarScan, error) {
 		sc := &sidecarScan{}
@@ -340,6 +342,11 @@ func ReconcileSidecars(ctx context.Context, s release.Store, reg *registry.Regis
 					protect[host] = true
 					continue
 				}
+				if cfg.Departures != nil {
+					h, ok := departureSidecar(rec, raw)
+					sc.departureRecords = append(sc.departureRecords, h)
+					sc.departureInvalid = sc.departureInvalid || !ok
+				}
 				if rec.Region != cfg.Region || !poolServed(cfg.Pools, rec.Pool) {
 					continue // another agent's jurisdiction, not this pass's business
 				}
@@ -372,6 +379,11 @@ func ReconcileSidecars(ctx context.Context, s release.Store, reg *registry.Regis
 		return sc, nil
 	}
 	sc, err := scan(s)
+	if sc == nil {
+		cfg.Departures.family("sidecar", nil, false)
+	} else {
+		cfg.Departures.family("sidecar", sc.departureRecords, err == nil && !sc.departureInvalid && !sc.readFailed && len(sc.protect) == 0)
+	}
 	if err != nil {
 		return err
 	}

@@ -190,6 +190,7 @@ import (
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/fleetapi"
+	"github.com/carlosframework/platform/internal/hadeparture"
 	"github.com/carlosframework/platform/internal/hafresh"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/instancectl"
@@ -416,6 +417,8 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 
 	var act edge.Activator
 	var demoData release.Store
+	var departures *Controller
+	var departureLife hadeparture.Lifecycle
 	var svc *activator.Service
 	var coordinator *activator.CoordinationClient
 	// egressStatus is root's GET /egress for the status tick (#328): set
@@ -582,6 +585,11 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 			Exec: eb,
 			Unit: &activator.UnitBackend{OptDir: release.OptDir()},
 		}, reg) // the registry satisfies activator.DueStore directly
+		svc.DutyStore = reg
+		departures, departureLife, err = armHADepartures(agentCtx, departureArm{Getenv: os.Getenv, Registry: reg, Service: svc, Backend: eb, Confirmer: confirmer, Inventory: boxDepartureInventory, OpenStore: openDeployStore})
+		if err != nil {
+			log.Printf("ha_departure_init code=unavailable")
+		}
 		armHAPlacement(svc, PageOperator)
 		// Sizes (#329): the provisioning passes' PolicyChanged tells this
 		// Service a row's size column moved, and the status tick reads each
@@ -1061,6 +1069,11 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// which may not have run yet. Disarmed, it returns nil for good and
 		// both keep today's full reads.
 		edge.WithChangeWatch(armedChangeWatch.Load),
+		edge.WithDepartureTick(func(ctx context.Context, v edge.DepartureView) {
+			if departures != nil {
+				_ = departures.Tick(ctx, v)
+			}
+		}),
 	},
 		// The edge-local door (#175 P7), only when CARLOS_EDGE_DOOR names a
 		// socket. It presents this box's public address, the one the edges
@@ -1078,6 +1091,9 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// is held then.
 		if act != nil {
 			act.SetHeldWakeHook(e.HeldWake)
+			if svc != nil {
+				svc.SetDutyView(e.DutySnapshot)
+			}
 		}
 		go tunnelLoop(e)
 		// The edge owns the health probers, so its state table is only
@@ -1152,6 +1168,13 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		armEdgeAssetCache(os.Getenv, dataDir(), assetcache.Statfs, boxAssets, e.EnableAssetCache)
 	}, edgeOpts...)
 
+	if departureLife != nil {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := departureLife.Stop(stopCtx); err != nil {
+			log.Printf("ha_departure_stop code=deadline")
+		}
+		stopCancel()
+	}
 	var seedErr error
 	shutdownCtx, shutdownCancel, seedErr = joinAgentShutdown(seedCtx, seedCancel, seedServer, cancelStartup, startupDone, dutiesDone)
 	if seedErr != nil {
@@ -1906,7 +1929,21 @@ func reconcileSerializedAuth(ctx context.Context, s release.Store, reg *registry
 	// Writes still go to s, and a key written through the snapshot store is
 	// read from s afterwards. Disarmed, or when the view cannot vouch, rs is
 	// s and the pass walks the bucket as before.
-	rs, _, _ := viewStore(ctx, s)
+	rs, epoch, cached := viewStore(ctx, s)
+	source, complete := provision.DepartureSource(rs)
+	walkStarted := time.Now()
+	if !cached {
+		source = walkStarted
+		complete = true
+	}
+	if !cached {
+		if v := armedRecordView.Load(); v != nil {
+			if sn := v.Snapshot(); sn != nil {
+				epoch = sn.Epoch
+			}
+		}
+	}
+	cfg.Departures = boxDepartureInventory.Begin(fmt.Sprintf("%d/%d", epoch, walkStarted.UnixNano()), walkStarted, source, complete && cfg.PolicyScope == nil)
 	// A fresh row is minted at the layout this box's intent names
 	// (ReconcileConfig.Layout): nested on a nested box, so a new tenant
 	// never runs flat there. Set here, the one place both callers pass

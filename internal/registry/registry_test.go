@@ -1261,6 +1261,9 @@ func TestPreCapsRegistryOpensAndReadsUngranted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := old.Exec(`DROP TRIGGER IF EXISTS ha_route_update`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := old.Exec(`ALTER TABLE routes DROP COLUMN caps`); err != nil {
 		t.Fatalf("simulate a pre-caps registry: %v", err)
 	}
@@ -1665,6 +1668,9 @@ func TestPreUnitRegistryOpensAndReadsNoUnit(t *testing.T) {
 
 	old, err := sql.Open("sqlite", path)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.Exec(`DROP TRIGGER IF EXISTS ha_route_update`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := old.Exec(`ALTER TABLE routes DROP COLUMN unit`); err != nil {
@@ -3085,6 +3091,9 @@ func TestMigrateAddsRuntimeToTheImmediatelyPreviousSchema(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := old.Exec(`DROP TRIGGER IF EXISTS ha_route_update`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := old.Exec(`ALTER TABLE routes DROP COLUMN runtime`); err != nil {
 		t.Fatalf("simulate a pre-runtime registry: %v", err)
 	}
@@ -3276,6 +3285,9 @@ func TestPairMigrationIdempotentOnLegacyDB(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, c := range []string{"incarnation", "serving_seq"} {
+		if _, err := r.sql.Exec(`DROP TRIGGER IF EXISTS ha_route_update`); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := r.sql.Exec(`ALTER TABLE routes DROP COLUMN ` + c); err != nil {
 			t.Fatal(err)
 		}

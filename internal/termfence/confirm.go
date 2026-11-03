@@ -61,6 +61,9 @@ type Confirmer struct {
 	Now func() time.Time
 	// Logf is log.Printf when nil.
 	Logf func(string, ...any)
+	// OnConfirmed runs after cache publication, including positive cache hits.
+	// A failed journal enqueue is retried by the next caller.
+	OnConfirmed func(context.Context, string) error
 
 	apiMu sync.Mutex // serializes client construction; spans every iid
 	api   EC2
@@ -72,9 +75,11 @@ type Confirmer struct {
 }
 
 type confirmed struct {
-	until time.Time
-	yes   bool
-	err   error
+	observation Observation
+	observedAt  time.Time
+	until       time.Time
+	yes         bool
+	err         error
 }
 
 // flight is the one describe in progress for an instance id. Waiters take
@@ -110,6 +115,14 @@ func (c *Confirmer) logf(format string, a ...any) {
 // while one runs wait for it and take its answer, and the answer is cached
 // before they are released.
 func (c *Confirmer) Terminated(ctx context.Context, iid string) (bool, error) {
+	yes, err := c.terminated(ctx, iid)
+	if yes && err == nil && c.OnConfirmed != nil {
+		err = c.OnConfirmed(ctx, iid)
+	}
+	return yes, err
+}
+
+func (c *Confirmer) terminated(ctx context.Context, iid string) (bool, error) {
 	self := c.Self()
 	if !self.Complete() {
 		return false, errors.New("termfence: this box's cloud identity is incomplete")
@@ -142,7 +155,7 @@ func (c *Confirmer) Terminated(ctx context.Context, iid string) (bool, error) {
 	// Publish and release even if ask panics.
 	f.res = confirmed{err: errors.New("termfence: the describe did not finish")}
 	defer func() {
-		c.publish(iid, f)
+		c.publish(ctx, iid, f)
 		close(f.done)
 	}()
 	f.res = c.ask(ctx, self, iid)
@@ -152,13 +165,16 @@ func (c *Confirmer) Terminated(ctx context.Context, iid string) (bool, error) {
 // publish caches f's answer and ends the flight, in one step under the
 // mutex. An unexpired positive answer is never replaced by a negative or an
 // error.
-func (c *Confirmer) publish(iid string, f *flight) {
+func (c *Confirmer) publish(ctx context.Context, iid string, f *flight) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.inflight, iid)
 	now := c.now()
 	if old, ok := c.cache[iid]; ok && old.yes && now.Before(old.until) && !f.res.yes {
 		f.res = old
+		return
+	}
+	if ctx.Err() != nil {
 		return
 	}
 	ttl := ConfirmNegativeTTL
@@ -219,7 +235,7 @@ func (c *Confirmer) ask(ctx context.Context, self boxid.Cloud, iid string) confi
 		if first {
 			c.logf("termfence: %s confirmed terminated (first evidence, request %s)", iid, o.RequestID)
 		}
-		return confirmed{yes: true}
+		return confirmed{yes: true, observation: o, observedAt: c.now()}
 	case errors.Is(err, ErrNotEvidence):
 		return confirmed{}
 	default:

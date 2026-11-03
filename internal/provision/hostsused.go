@@ -139,6 +139,10 @@ type HostsState struct {
 	// RegionTargets is the listing targets the regions used at activation:
 	// closing a fleet never excuses one of them.
 	RegionTargets []string `json:"region_targets,omitempty"`
+	// FirstBox is, for each fleet recorded since activation at its first
+	// add-box (#519), that box's label: its add-box completes the
+	// enrollment while no box of that label is active.
+	FirstBox map[string]string `json:"first_box,omitempty"`
 	// Closed is the fleets closed instead of scanned ("fleet:<name>"),
 	// which take no data-kind create.
 	Closed []string `json:"closed,omitempty"`

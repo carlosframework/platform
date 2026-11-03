@@ -2,7 +2,11 @@ package hostfiles
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/carlosframework/platform/internal/registry"
@@ -32,10 +36,10 @@ func TestWakeStateRoundTripsThroughTheManifest(t *testing.T) {
 	seedHost(t, src, "shop.test")
 	seedHost(t, dst, "shop.test")
 	if err := src.ReplaceTimers("shop.test", []registry.Timer{
-		{Host: "shop.test", Name: "nightly", Kind: "schedule", Spec: "0 3 * * *", Path: "/n", NextAt: 5000, LastAt: 4000,
+		{Host: "shop.test", Name: "nightly", Kind: "schedule", Spec: "cron 0 3 * * *", Path: "/n", NextAt: 5000, LastAt: 4000,
 			LastStatus: "ok", Attempts: 1, CreatedAt: 10, DueAt: 4900, Registration: "reg-n"},
-		{Host: "shop.test", Name: "remind", Kind: "once", Spec: "2026-10-06T00:00:00Z", Path: "/r", NextAt: 6000, CreatedAt: 11, DueAt: 6000, Registration: "reg-r"},
-		{Host: "shop.test", Name: "done", Kind: "once", Spec: "2026-10-01T00:00:00Z", Path: "/d", NextAt: 0, LastAt: 3000, CreatedAt: 9, Registration: "reg-d"},
+		{Host: "shop.test", Name: "remind", Kind: "once", Spec: "at 1791244800", Path: "/r", NextAt: 6000, CreatedAt: 11, DueAt: 6000, Registration: "reg-r"},
+		{Host: "shop.test", Name: "done", Kind: "once", Spec: "at 1790812800", Path: "/d", NextAt: 0, LastAt: 3000, CreatedAt: 9, Registration: "reg-d"},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -187,5 +191,97 @@ func TestImportWakeForAHostWithNoRouteWritesNothing(t *testing.T) {
 	rows, _ := r.TimersFor("ghost.test")
 	if len(rows) != 1 || rows[0].Name != "keep" {
 		t.Fatalf("a refused import changed the timers: %+v", rows)
+	}
+}
+
+func TestImportWakeLegacyRows(t *testing.T) {
+	r := wakeReg(t)
+	seedHost(t, r, "shop.test")
+	var ws WakeState
+	if err := json.Unmarshal([]byte(`{"v":1,"host":"shop.test","replication":"batched","next_due":77,"timers":[{"name":"legacy","kind":"schedule","spec":"@every 1m","path":"/tick","next_at":123,"registration":""}]}`), &ws); err != nil {
+		t.Fatal(err)
+	}
+	if err := ImportWake(r, "shop.test", ws); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := r.TimersFor("shop.test")
+	if err != nil || len(rows) != 1 || rows[0].Registration != "" || rows[0].Spec != "@every 1m" || rows[0].NextAt != 123 {
+		t.Fatalf("legacy restore %+v %v", rows, err)
+	}
+	rt, err := r.Get("shop.test")
+	if err != nil || rt.NextDue != 77 || rt.Replication != "batched" {
+		t.Fatalf("route %+v %v", rt, err)
+	}
+	if _, err := RegistryWake("shop.test", ws); !errors.Is(err, registry.ErrHAWake) {
+		t.Fatalf("adoption accepted legacy state: %v", err)
+	}
+}
+
+func TestImportWakeValidationFields(t *testing.T) {
+	for _, field := range []string{"version", "host", "replication", "registration", "spec", "path", "name", "kind"} {
+		t.Run(field, func(t *testing.T) {
+			ws := WakeState{V: 1, Host: "shop.test", Timers: []WakeTimer{{Name: "job", Kind: "once", Spec: "at 123", Path: "/job", Registration: "r"}}}
+			switch field {
+			case "version":
+				ws.V = 2
+			case "host":
+				ws.Host = "other.test"
+			case "replication":
+				ws.Replication = "bad"
+			case "registration":
+				ws.Timers[0].Registration = ""
+			case "spec":
+				ws.Timers[0].Spec = "bad"
+			case "path":
+				ws.Timers[0].Path = "//other"
+			case "name":
+				ws.Timers[0].Name = "bad name"
+			case "kind":
+				ws.Timers[0].Kind = "bad"
+			}
+			_, err := RegistryWake("shop.test", ws)
+			if !errors.Is(err, registry.ErrHAWake) || !strings.Contains(err.Error(), "shop.test") || !strings.Contains(err.Error(), field) {
+				t.Fatalf("field=%s err=%v", field, err)
+			}
+		})
+	}
+}
+
+func TestImportWakeClaimRegistration(t *testing.T) {
+	t.Setenv("CARLOS_HOST_CLAIM", "1")
+	r := wakeReg(t)
+	host := "shop.example.com"
+	owner := registry.ClaimOwnership{ClaimIncarnation: "inc", ClaimStamp: 7, ClaimOwner: "owner", ClaimRowID: "route"}
+	if err := r.Upsert(registry.Route{Host: host, Kind: "instance", HA: true, NextDue: 42, ClaimOwnership: owner}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.UpsertTimer(registry.Timer{Host: host, Name: "keep", Kind: "once", Spec: "at 100", Path: "/keep", NextAt: 100}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := r.TimersFor(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws := WakeState{V: 1, Host: host, NextDue: 77, Timers: []WakeTimer{{Name: "job", Kind: "once", Spec: "at 123", Path: "/job", NextAt: 123}}}
+	for _, importer := range []func(*registry.Registry, string, WakeState) error{ImportWake, ImportHAOrdinaryWake} {
+		if err := importer(r, host, ws); !errors.Is(err, registry.ErrClaimOwnership) {
+			t.Fatalf("empty claim registration: %v", err)
+		}
+	}
+	rows, err := r.TimersFor(host)
+	if err != nil || !reflect.DeepEqual(rows, old) {
+		t.Fatalf("refusal changed rows: %+v %v", rows, err)
+	}
+	rt, err := r.Get(host)
+	if err != nil || rt.NextDue != 42 {
+		t.Fatalf("refusal changed route: %+v %v", rt, err)
+	}
+	ws.Timers[0].Registration = "imported"
+	if err := ImportWake(r, host, ws); err != nil {
+		t.Fatal(err)
+	}
+	rows, err = r.TimersFor(host)
+	if err != nil || len(rows) != 1 || rows[0].Registration != "imported" || rows[0].ClaimRowID != "imported" || rows[0].ClaimOwner != owner.ClaimOwner {
+		t.Fatalf("registered claim import: %+v %v", rows, err)
 	}
 }

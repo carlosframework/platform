@@ -133,11 +133,12 @@ func wantCode(t *testing.T, rec *httptest.ResponseRecorder, code string) WireErr
 	if rec.Code < 400 {
 		t.Fatalf("refusal %q answered %d", code, rec.Code)
 	}
-	// R1: codes and data only. The body has no field beyond code and owner.
+	// R1: codes and data only. A socket-path refusal may name the service
+	// sockets directory; other refusals carry only code and owner.
 	var raw map[string]any
 	_ = json.Unmarshal(rec.Body.Bytes(), &raw)
 	for k := range raw {
-		if k != "code" && k != "owner" {
+		if k != "code" && k != "owner" && !(k == "socketsDir" && code == CodeSocketPath) {
 			t.Fatalf("wire error carries %q: %s", k, rec.Body)
 		}
 	}
@@ -296,7 +297,7 @@ func TestShareRefusesOtherOwnersName(t *testing.T) {
 	}
 
 	after, _ := f.r.Links.Get("shop")
-	if after != before {
+	if !reflect.DeepEqual(after, before) {
 		t.Fatalf("link changed: %+v -> %+v", before, after)
 	}
 	if rowAfter := f.row(t, "shop"); rowAfter.Addr != rowBefore.Addr || rowAfter.Kind != rowBefore.Kind {
@@ -339,13 +340,13 @@ func TestShareRollsBackLinksOnRegistryFailure(t *testing.T) {
 	if rec := g.shareLive(t, 1001, "mock", 6000); rec.Code != 500 {
 		t.Fatalf("reshare live over a rootfs row = %d %s", rec.Code, rec.Body)
 	}
-	if k, _ := g.r.Links.Get("mock"); k != k0 {
+	if k, _ := g.r.Links.Get("mock"); !reflect.DeepEqual(k, k0) {
 		t.Fatalf("live reshare not rolled back: %+v -> %+v", k0, k)
 	}
 	if rec := g.shareFolder(t, 1001, "mock", packSite(t, map[string]string{"index.html": "two"})); rec.Code != 500 {
 		t.Fatalf("reshare folder over a rootfs row = %d %s", rec.Code, rec.Body)
 	}
-	if k, _ := g.r.Links.Get("mock"); k != k0 {
+	if k, _ := g.r.Links.Get("mock"); !reflect.DeepEqual(k, k0) {
 		t.Fatalf("folder reshare not rolled back: %+v -> %+v", k0, k)
 	}
 	if got := readCurrent(t, g.spool, "mock", "index.html"); got != "one" {
@@ -359,7 +360,7 @@ func TestShareRollsBackLinksOnRegistryFailure(t *testing.T) {
 	}
 	if again, err := OpenLinks(g.linksPath); err != nil {
 		t.Fatal(err)
-	} else if k, _ := again.Get("mock"); k != k0 {
+	} else if k, _ := again.Get("mock"); !reflect.DeepEqual(k, k0) {
 		t.Fatalf("on disk: %+v", k)
 	}
 
@@ -373,7 +374,7 @@ func TestShareRollsBackLinksOnRegistryFailure(t *testing.T) {
 	if rec.Code < 500 {
 		t.Fatalf("share with a closed registry = %d %s", rec.Code, rec.Body)
 	}
-	if after, _ := f.r.Links.Get("shop"); after != before {
+	if after, _ := f.r.Links.Get("shop"); !reflect.DeepEqual(after, before) {
 		t.Fatalf("link not rolled back: %+v -> %+v", before, after)
 	}
 	rec = f.shareLive(t, 1001, "fresh", 6000)
@@ -1002,7 +1003,7 @@ func TestShareFolderSyncFailureRestoresCurrent(t *testing.T) {
 	if target, _ := os.Readlink(filepath.Join(f.spool, "shop", "current")); target != k0.Snapshot {
 		t.Fatalf("current -> %q, want %q", target, k0.Snapshot)
 	}
-	if k, _ := f.r.Links.Get("shop"); k != k0 {
+	if k, _ := f.r.Links.Get("shop"); !reflect.DeepEqual(k, k0) {
 		t.Fatalf("link not restored: %+v -> %+v", k0, k)
 	}
 	if names := dirNames(t, filepath.Join(f.spool, "shop")); !equal(names, sorted("current", k0.Snapshot)) {
@@ -1165,10 +1166,10 @@ func TestShareRollsBackUnsyncedLink(t *testing.T) {
 			if _, err := os.Lstat(filepath.Join(f.spool, "page")); !os.IsNotExist(err) {
 				t.Fatalf("page: spool dir left: %v", err)
 			}
-			if k, _ := again.Get("live"); k != live0 {
+			if k, _ := again.Get("live"); !reflect.DeepEqual(k, live0) {
 				t.Fatalf("live on disk %+v, want %+v", k, live0)
 			}
-			if k, _ := again.Get("site"); k != site0 {
+			if k, _ := again.Get("site"); !reflect.DeepEqual(k, site0) {
 				t.Fatalf("site on disk %+v, want %+v", k, site0)
 			}
 			if rt := f.row(t, "live"); rt.Addr != liveAddr(5173) {
@@ -1212,7 +1213,7 @@ func TestUnshareRollsBackUnsyncedLink(t *testing.T) {
 			wantCode(t, f.unshare(t, 1001, "site"), CodeInternal)
 
 			again := checkOwnedRoutes(t, f)
-			if k, _ := again.Get("shop"); k != shop0 {
+			if k, _ := again.Get("shop"); !reflect.DeepEqual(k, shop0) {
 				t.Fatalf("shop on disk %+v, want %+v", k, shop0)
 			}
 			if rt := f.row(t, "shop"); rt == nil || rt.Addr != liveAddr(5173) {

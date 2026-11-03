@@ -510,19 +510,24 @@ func (t *heldTask) run() heldCloseReason {
 			if t.holding() {
 				t.scheduleReopen(true, 0)
 			}
-		case now := <-tickT.C:
+		case <-tickT.C:
+			// Due-ness is judged against the clock now, not the timer's
+			// fire time: a write that landed just after the timer started
+			// (the commit) must not hide a heartbeat that is due.
+			//
 			// No heartbeat inside a passed-through answer: its body goes to
 			// the browser byte for byte.
-			if t.committed && !t.passThrough && now.Sub(t.lastWrite) >= t.cfg.Tick {
+			next := time.Until(t.lastWrite.Add(t.cfg.Tick))
+			if next <= 0 && t.committed && !t.passThrough {
 				if err := t.write([]byte(": ping\n")); err != nil {
 					return heldCloseWriteFailed
 				}
+				next = time.Until(t.lastWrite.Add(t.cfg.Tick))
 			}
 			// The backstop for a lost wake signal (§3.7).
 			if t.holding() && t.e.act.HeldAdmissible(t.host) {
 				t.scheduleReopen(true, 0)
 			}
-			next := time.Until(t.lastWrite.Add(t.cfg.Tick))
 			if next <= 0 {
 				next = t.cfg.Tick
 			}

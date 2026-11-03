@@ -229,7 +229,7 @@ func TestEdgeFilesUnavailableByCause(t *testing.T) {
 	if got := do("busy.example.com", "/sandbox"); got != 503 {
 		t.Fatalf("busy status = %d", got)
 	}
-	if do("dead.example.com", "/.env") != 502 || do("dead.example.com", "/phpinfo.php") != 502 {
+	if do("dead.example.com", "/login") != 502 || do("dead.example.com", "/phpinfo.php") != 502 {
 		t.Fatal("a refused dial must answer 502")
 	}
 	recs := sink.snap()

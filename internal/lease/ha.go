@@ -60,7 +60,17 @@ func AcquireHA(ctx context.Context, bucket, prefix, region string, base hafresh.
 	return acquireHATTL(ctx, bucket, prefix, region, base, p, LeaseTTL)
 }
 
+// AcquireHAForDuty adds a refusal callback to each classified CAS round.
+// A nil callback retains ordinary acquire authority.
+func AcquireHAForDuty(ctx context.Context, bucket, prefix, region string, base hafresh.Marker, p hafresh.Proofs, allow func(hafresh.View) error) (*Held, error) {
+	return acquireHARestricted(ctx, bucket, prefix, region, base, p, LeaseTTL, allow)
+}
+
 func acquireHATTL(ctx context.Context, bucket, prefix, region string, base hafresh.Marker, p hafresh.Proofs, ttl time.Duration) (*Held, error) {
+	return acquireHARestricted(ctx, bucket, prefix, region, base, p, ttl, nil)
+}
+
+func acquireHARestricted(ctx context.Context, bucket, prefix, region string, base hafresh.Marker, p hafresh.Proofs, ttl time.Duration, allow func(hafresh.View) error) (*Held, error) {
 	if !obligationStoreSet() {
 		return nil, ErrNoObligationStore
 	}
@@ -94,7 +104,13 @@ func acquireHATTL(ctx context.Context, bucket, prefix, region string, base hafre
 	// won is the last round's decision: the one whose write landed.
 	var won hafresh.Decision
 	lease, view, started, err := classifyAndTake(ctx, client, bucket, key, leaser.Owner, ttl, func(v hafresh.View) error {
-		d := hafresh.DecideAcquire(v, me, time.Now(), p)
+		if allow != nil {
+			if err := allow(v); err != nil {
+				return err
+			}
+		}
+		proofs := bindTerminationProof(ctx, client, bucket, loc, region, base, me, v, p)
+		d := hafresh.DecideAcquire(v, me, time.Now(), proofs)
 		won = d
 		switch d.Action {
 		case hafresh.ActCreate:
@@ -166,16 +182,33 @@ func (h *Held) View() hafresh.View { return h.view }
 
 // ReadLock reads s3://bucket/<prefix>/lock.json with its ETag, through the
 // client Acquire builds. Only S3's NoSuchKey is Absent.
-func ReadLock(ctx context.Context, bucket, prefix, region string) (hafresh.View, error) {
+type LockReader struct{ client lss3.S3API }
+
+func NewLockReader(ctx context.Context, region string) (*LockReader, error) {
+	client, _, err := newLeaserClient(ctx, region)
+	if err != nil {
+		return nil, err
+	}
+	return &LockReader{client: client}, nil
+}
+func (r *LockReader) ReadLock(ctx context.Context, bucket, prefix string) (hafresh.View, error) {
 	key, err := lockKey(bucket, prefix)
 	if err != nil {
 		return hafresh.View{}, err
 	}
-	client, _, err := newLeaserClient(ctx, region)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return readView(ctx, r.client, bucket, key)
+}
+func ReadLock(ctx context.Context, bucket, prefix, region string) (hafresh.View, error) {
+	if _, err := lockKey(bucket, prefix); err != nil {
+		return hafresh.View{}, err
+	}
+	r, err := NewLockReader(ctx, region)
 	if err != nil {
 		return hafresh.View{}, err
 	}
-	return readView(ctx, client, bucket, key)
+	return r.ReadLock(ctx, bucket, prefix)
 }
 
 // PrefixEmpty reports whether nothing at all is stored under prefix/: one

@@ -3,12 +3,23 @@ package main
 // Approved by delegation (Luna), 2026-11-02:
 // docs/superpowers/specs/LUNA-COPY-RESULT-DOMAINS-1.md, plus controller rulings
 // on four flags. Apply later edits through a copy pass.
-const domainsBuyHelp = "  check <name> [flags]\n                  check availability and the price for one year\n  buy <name> --app <a> [--contact-file contact.json] [--yes] [--no-wait] [flags]\n                  buy a domain and wait for it to serve the app\n\n"
+// approved by delegation (reviewer, 2026-11-03)
+const domainsBuyHelp = "  check <name> [--country <cc>] [flags]\n                  check availability and the price for one year\n  buy <name> --app <a> [--contact-file contact.json] [--yes] [--no-wait] [flags]\n                  buy a domain and wait for it to serve the app\n\n"
 
-const domainsCheckUsage = "usage: carlos domains check <name> [--account <a>] [--account-id <id>] [--console <origin>]\n"
+// approved by delegation (reviewer, 2026-11-03)
+const domainsCheckUsage = "usage: carlos domains check <name> [--country <cc>] [--account <a>] [--account-id <id>] [--console <origin>]\n"
+
+// approved by delegation (reviewer, 2026-11-03)
 const domainsBuyUsage = "usage: carlos domains buy <name> --app <a> [--contact-file contact.json] [--yes] [--no-wait] [--account <a>] [--account-id <id>] [--console <origin>]\n"
 
 var domainsBuyCopy = map[string]string{
+	// approved by delegation (reviewer, 2026-11-03)
+	"countryFlag":    "country for the price check when no billing currency is set (two letters)",
+	"countryInvalid": "--country must be two letters a-z",
+	// Approved by delegation (reviewer), 2026-11-03.
+	"confirmChanged": "buy this domain at the new price? [y/N] ",
+	// Draft for the Luna pass: domain registration Plan 2, slice 1.
+	"purchaseID":         "purchase: %s\n",
 	"appFlag":            "app the domain will serve",
 	"accountFlag":        "account (sqid or name)",
 	"accountIDFlag":      "account sqid, matched as a sqid only",
