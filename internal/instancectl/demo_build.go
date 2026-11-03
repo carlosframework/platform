@@ -13,6 +13,13 @@ import (
 	"github.com/carlosframework/platform/internal/demobuild"
 )
 
+type demoBuilder interface {
+	Initialize(context.Context) error
+	Readiness(context.Context) (demobuild.WorkerReady, error)
+	GrantDeadline([]byte) (time.Time, error)
+	Build(context.Context, []byte, io.Reader) (demobuild.BuildOutput, error)
+}
+
 // The request is a big-endian uint32 grant length, signed grant bytes, then
 // the bounded original source archive. There is no path or command field.
 func (c *Client) BuildDemo(ctx context.Context, signedJob []byte, source io.Reader) (demobuild.BuildOutput, error) {
@@ -81,6 +88,10 @@ func (c *Client) DemoBuildReadiness(ctx context.Context) (demobuild.WorkerReady,
 
 func (s *Server) handleDemoBuildReady(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set(BuildHeader, s.Build)
+	if s.DemoBuilder == nil {
+		http.Error(w, demobuild.ErrBuild.Error(), http.StatusServiceUnavailable)
+		return
+	}
 	ready, err := s.DemoBuilder.Readiness(r.Context())
 	if err != nil {
 		http.Error(w, demobuild.ErrBuild.Error(), http.StatusServiceUnavailable)
@@ -91,6 +102,14 @@ func (s *Server) handleDemoBuildReady(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDemoBuild(w http.ResponseWriter, r *http.Request) {
+	if s.DemoBuilder == nil {
+		http.Error(w, demobuild.ErrBuild.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	if _, err := s.DemoBuilder.Readiness(r.Context()); err != nil {
+		http.Error(w, demobuild.ErrBuild.Error(), http.StatusServiceUnavailable)
+		return
+	}
 	// Reading a stalled body must share the hard wall-clock bound. Context
 	// cancellation alone does not interrupt a net/http request-body read.
 	deadline := time.Now().Add(demobuild.BuildWindow)

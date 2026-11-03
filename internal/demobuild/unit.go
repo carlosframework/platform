@@ -107,11 +107,7 @@ func (w *Worker) prepareUnit(ctx context.Context, dir string, src Source) (func(
 		return nil, err
 	}
 	cleanup := func() error {
-		end := time.Now().Add(BuildStopSeconds * time.Second)
-		if deadline, ok := ctx.Deadline(); ok && deadline.Add(BuildStopSeconds*time.Second).Before(end) {
-			end = deadline.Add(BuildStopSeconds * time.Second)
-		}
-		cleanCtx, cancel := context.WithDeadline(context.Background(), end)
+		cleanCtx, cancel := context.WithTimeout(context.Background(), BuildStopSeconds*time.Second)
 		defer cancel()
 		return w.cleanUnit(cleanCtx, l)
 	}

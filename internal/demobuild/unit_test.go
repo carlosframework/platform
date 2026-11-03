@@ -133,3 +133,36 @@ func TestDemoBuildBudgetReadback(t *testing.T) {
 		t.Fatal("canonical systemd 257 readback refused", err)
 	}
 }
+
+func TestDemoBuildCleanupHasIndependentDeadline(t *testing.T) {
+	fakeUnitController(t)
+	w, j, _, _ := workerFixture(t)
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Minute))
+	defer cancel()
+	// Refuse preparation after its cleanup closure exists, before any mount starts.
+	os.Remove(unitRoot)
+	cleanup, err := w.prepareUnit(ctx, filepath.Join(w.root, j.ID, "1"), Source{})
+	if err == nil || cleanup == nil {
+		t.Fatalf("prepare: cleanup=%v err=%v", cleanup != nil, err)
+	}
+	if err := os.Mkdir(unitRoot, 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctl := systemctl
+	calls := 0
+	systemctl = func(ctx context.Context, args ...string) (string, error) {
+		calls++
+		deadline, ok := ctx.Deadline()
+		remaining := time.Until(deadline)
+		if !ok || remaining < 4*time.Second || remaining > BuildStopSeconds*time.Second {
+			t.Errorf("cleanup inherited expired job deadline: remaining=%s", remaining)
+		}
+		return ctl(ctx, args...)
+	}
+	if err := cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	if calls == 0 {
+		t.Fatal("cleanup did not stop unit")
+	}
+}

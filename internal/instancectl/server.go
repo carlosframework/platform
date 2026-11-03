@@ -43,7 +43,7 @@ import (
 type Server struct {
 	// DemoBox is fixed from root-owned environment at service startup.
 	DemoBox     bool
-	DemoBuilder *demobuild.Worker
+	DemoBuilder demoBuilder
 
 	ClaimStop http.Handler
 	// ClaimHeldRelease is the moves held-release route's handler (moves
@@ -321,10 +321,13 @@ func runWithClaim(args []string, claim, heldRelease http.Handler, view RegistryV
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s.InspectMountpoints(ctx)
-	if os.Getenv("CARLOS_DEMO_BUILD_WORKER") != "" {
-		s.RunProbe(ctx)
-	}
-	s.DemoBuilder, err = demobuild.NewWorker(os.Getenv, func(context.Context) error {
+	firstProbe := make(chan struct{})
+	builder, err := demobuild.NewWorker(os.Getenv, func(ctx context.Context) error {
+		select {
+		case <-firstProbe:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 		if _, ready := s.Ready(); !ready {
 			return demobuild.ErrBuild
 		}
@@ -333,8 +336,11 @@ func runWithClaim(args []string, claim, heldRelease http.Handler, view RegistryV
 	if err != nil {
 		log.Fatalf("instance-control: demo builder: %v", err)
 	}
-	defer s.DemoBuilder.Close()
-	go s.probeLoop(ctx)
+	defer builder.Close()
+	if builder != nil {
+		s.DemoBuilder = builder
+	}
+	go s.probeLoop(ctx, firstProbe)
 	go s.diskLoop(ctx)
 	go s.Egress.Loop(ctx, s.DiskEvery)
 	if err := s.Serve(ctx, ln); err != nil {
@@ -346,6 +352,18 @@ func runWithClaim(args []string, claim, heldRelease http.Handler, view RegistryV
 // ones to the HTTP server one at a time through a listener that only ever
 // yields vetted connections.
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if s.DemoBuilder != nil {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			if err := s.DemoBuilder.Initialize(ctx); err != nil {
+				s.logf("instance-control: demo builder: %v", err)
+			}
+		}()
+		defer func() { cancel(); <-done }()
+	}
 	vetted := &vettedListener{Listener: ln, ok: s.peerOK, logf: s.logf}
 	srv := &http.Server{Handler: s.Handler(), ReadHeaderTimeout: 5 * time.Second, ConnContext: s.connContext}
 	// One request per connection (#292): a connection's accept order is the
@@ -425,7 +443,7 @@ func (s *Server) peerOK(c net.Conn) error { return s.PeerOK(c) }
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	if s.DemoBox && s.DemoBuilder != nil {
+	if s.DemoBox {
 		mux.HandleFunc("POST /demo-build", s.handleDemoBuild)
 		mux.HandleFunc("GET /demo-build/ready", s.handleDemoBuildReady)
 	}
@@ -1278,9 +1296,10 @@ func waitCgroupFileEmpty(ctx context.Context, events, unit string, every time.Du
 
 // probeLoop runs the probe at start and every ProbeEvery, and beside it
 // denyLoop, which keeps the box-address deny current between probes.
-func (s *Server) probeLoop(ctx context.Context) {
+func (s *Server) probeLoop(ctx context.Context, firstProbe chan<- struct{}) {
 	go s.denyLoop(ctx)
 	s.RunProbe(ctx)
+	close(firstProbe)
 	t := time.NewTicker(s.ProbeEvery)
 	defer t.Stop()
 	for {

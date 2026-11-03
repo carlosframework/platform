@@ -1,8 +1,11 @@
 package demobuild
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -38,6 +41,9 @@ type Worker struct {
 	processLock  *os.File
 	mu           sync.Mutex
 	poisoned     bool
+	ready        bool
+	initOnce     sync.Once
+	initErr      error
 }
 
 func NewWorker(getenv func(string) string, proof func(context.Context) error) (*Worker, error) {
@@ -71,10 +77,6 @@ func NewWorker(getenv func(string) string, proof func(context.Context) error) (*
 	if err != nil {
 		return nil, err
 	}
-	digest, err := CheckBundle(cfg.ToolchainDir, lock)
-	if err != nil {
-		return nil, err
-	}
 	r, err := instancefs.OpenRootBeneath(BuildRoot, ".")
 	if err != nil {
 		return nil, err
@@ -88,20 +90,53 @@ func NewWorker(getenv func(string) string, proof func(context.Context) error) (*
 	if err != nil {
 		return nil, err
 	}
-	w := &Worker{cfg: cfg, box: box, pub: pub, lock: lock, digest: digest, root: BuildRoot, slots: make(chan struct{}, cfg.BuildConcurrency), proof: proof, processLock: guard}
+	w := &Worker{cfg: cfg, box: box, pub: pub, lock: lock, root: BuildRoot, slots: make(chan struct{}, cfg.BuildConcurrency), proof: proof, processLock: guard}
 	w.prepare = w.prepareUnit
 	w.run = w.runUnit
-	ctx, cancel := context.WithTimeout(context.Background(), BuildWindow)
-	defer cancel()
-	if err = w.recover(ctx); err != nil {
-		guard.Close()
-		return nil, err
-	}
-	if err = w.probeBundle(ctx); err != nil {
-		guard.Close()
-		return nil, err
-	}
 	return w, nil
+}
+
+// Initialize runs after the control server starts. Readiness and admission stay
+// closed until every startup check succeeds, including probe cleanup.
+func (w *Worker) Initialize(ctx context.Context) error {
+	return w.initialize(ctx, func(context.Context) error {
+		digest, err := CheckBundle(w.cfg.ToolchainDir, w.lock)
+		if err == nil {
+			w.digest = digest
+		}
+		return err
+	}, w.recover, w.probeBundle)
+}
+
+func (w *Worker) initialize(ctx context.Context, stages ...func(context.Context) error) error {
+	w.initOnce.Do(func() {
+		ctx, cancel := context.WithTimeout(ctx, BuildWindow)
+		defer cancel()
+		for _, stage := range stages {
+			if w.initErr = ctx.Err(); w.initErr != nil {
+				return
+			}
+			if w.initErr = stage(ctx); w.initErr != nil {
+				return
+			}
+		}
+		if w.initErr = ctx.Err(); w.initErr != nil {
+			return
+		}
+		w.mu.Lock()
+		w.ready = true
+		w.mu.Unlock()
+	})
+	return w.initErr
+}
+
+func (w *Worker) available() bool {
+	if w == nil {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.ready && !w.poisoned
 }
 
 func (w *Worker) Close() error {
@@ -112,10 +147,7 @@ func (w *Worker) Close() error {
 }
 
 func (w *Worker) Readiness(ctx context.Context) (WorkerReady, error) {
-	w.mu.Lock()
-	bad := w.poisoned
-	w.mu.Unlock()
-	if bad || w.proof == nil || w.proof(ctx) != nil {
+	if !w.available() || w.proof == nil || w.proof(ctx) != nil {
 		return WorkerReady{}, ErrBuild
 	}
 	if err := w.assertBudget(ctx); err != nil {
@@ -125,6 +157,9 @@ func (w *Worker) Readiness(ctx context.Context) (WorkerReady, error) {
 }
 
 func (w *Worker) validate(wire []byte) (Job, error) {
+	if !w.available() {
+		return Job{}, ErrBuild
+	}
 	j, err := VerifyJob(w.pub, wire, time.Now())
 	if err != nil || time.Until(j.Deadline) > BuildWindow+ClockSkew || j.Box != w.box || j.BundleSHA256 != w.digest {
 		return Job{}, ErrJob
@@ -154,16 +189,21 @@ func (w *Worker) Build(ctx context.Context, wire []byte, source io.Reader) (out 
 	default:
 		return out, ErrBuild
 	}
-	w.mu.Lock()
-	bad := w.poisoned
-	w.mu.Unlock()
-	if bad || w.proof(ctx) != nil {
+	if !w.available() || w.proof(ctx) != nil {
 		return out, ErrBuild
 	}
 	if err = w.reserve(j); err != nil {
 		return out, err
 	}
-	src, diags, err := ValidateSource(source, w.lock)
+	original, err := io.ReadAll(io.LimitReader(source, demo.SourceMaxBytes+1))
+	if err != nil || len(original) > demo.SourceMaxBytes {
+		return out, ErrJob
+	}
+	digest := sha256.Sum256(original)
+	if hex.EncodeToString(digest[:]) != j.SourceSHA256 || ctx.Err() != nil {
+		return out, ErrJob
+	}
+	src, diags, err := ValidateSource(bytes.NewReader(original), w.lock)
 	if err != nil {
 		return BuildOutput{Diagnostics: diags}, err
 	}
@@ -204,6 +244,7 @@ func (w *Worker) reserve(j Job) error {
 		return err
 	}
 	if err = w.expireMarkers(); err != nil {
+		w.poisoned = true
 		return err
 	}
 	f, err := instancefs.OpenBeneath(w.root, "seen/"+j.ID, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
