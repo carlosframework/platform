@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/termfence"
 )
 
 // Region HA P1b-1, the takeover of a terminated holder's host.
@@ -30,15 +31,28 @@ func (b *ExecBackend) ownerTerminated(ctx context.Context, rt registry.Route) fu
 	}
 	return func(iid string) (bool, error) {
 		gone, err := b.OwnerTerminated(ctx, iid)
-		if err != nil {
-			b.takeover.alarm(rt.Host, iid, err)
-			return false, err
-		}
-		if gone {
-			log.Printf("activator: %s: the holder %s is terminated (EC2) and its lease expired; taking the host over", rt.Host, iid)
-		}
-		return gone, nil
+		b.reportTakeover(ctx, rt, iid, gone, err)
+		return gone, err
 	}
+}
+
+func (b *ExecBackend) reportTakeover(ctx context.Context, rt registry.Route, iid string, gone bool, err error) {
+	cause := "visitor"
+	if ctx.Value(adoptionCauseKey{}) == true {
+		cause = "departure-finalize"
+	}
+	if !gone || err != nil {
+		if err == nil {
+			err = termfence.ErrTerminationProof
+		}
+		b.takeover.alarm(rt.Host, iid, cause, err)
+		return
+	}
+	if cause == "departure-finalize" {
+		log.Printf("ha_takeover host=%s iid=%s cause=departure-finalize confirmed=%t error=%t", rt.Host, iid, gone, err != nil)
+		return
+	}
+	log.Printf("activator: %s: the holder %s is terminated (EC2) and its lease expired; taking the host over", rt.Host, iid)
 }
 
 // takeoverAlarmEvery is how often one host's failed takeover proof is
@@ -53,7 +67,7 @@ type takeoverState struct {
 
 // alarm logs a takeover refused because EC2 could not be asked, at most
 // once a minute per host (the twin of sameBoxState.alarm).
-func (s *takeoverState) alarm(host, iid string, why error) {
+func (s *takeoverState) alarm(host, iid, cause string, why error) {
 	s.mu.Lock()
 	now := time.Now()
 	last, seen := s.alarmed[host]
@@ -66,5 +80,6 @@ func (s *takeoverState) alarm(host, iid string, why error) {
 	}
 	s.alarmed[host] = now
 	s.mu.Unlock()
+	log.Printf("ha_takeover host=%s iid=%s cause=%s confirmed=false error=true", host, iid, cause)
 	log.Printf("activator: ALERT %s: the takeover of %s's expired HA lock is refused: EC2 did not answer whether it is terminated: %v (the host stays down until EC2 confirms the holder terminated)", host, iid, why)
 }

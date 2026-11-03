@@ -42,8 +42,9 @@ type sampleProbes struct {
 	owners func() map[string]metrics.Vouch
 	// restarts is each platform unit's systemd restart counter (see
 	// restartWatch). A nil func, or a nil map from it, is "could not ask".
-	restarts func() map[string]unitRestartState
-	now      func() time.Time
+	restarts   func() map[string]unitRestartState
+	now        func() time.Time
+	departures func() *metrics.DepartureSample
 }
 
 // samplerMaxBuf hard-caps sm.buf at ~2h of 60s ticks. metricsFlush only
@@ -139,8 +140,13 @@ func (sm *sampler) tick(p sampleProbes) {
 	// a reading keeps its tag only if that tick vouched the same tenant.
 	sm.prevOwner = metrics.CarryTags(unitSamples, sm.prevOwner)
 
+	var departures *metrics.DepartureSample
+	if p.departures != nil {
+		departures = p.departures()
+	}
 	sm.buf = append(sm.buf, metrics.Sample{
-		At: now,
+		HADepartures: departures,
+		At:           now,
 		Host: metrics.HostSample{
 			CPUFrac:  hostCPU,
 			Load1:    l1,
@@ -688,11 +694,12 @@ type unitSources struct {
 
 func realSampleProbes(execRoot string, src unitSources, owners func() map[string]metrics.Vouch) sampleProbes {
 	return sampleProbes{
-		procStat:  readProcStat,
-		loadavg:   readLoadAvg,
-		memFrac:   readMemFrac,
-		diskFrac:  readDiskFrac,
-		diskBytes: readDiskBytes,
+		departures: sampleDepartures,
+		procStat:   readProcStat,
+		loadavg:    readLoadAvg,
+		memFrac:    readMemFrac,
+		diskFrac:   readDiskFrac,
+		diskBytes:  readDiskBytes,
 		units: func() map[string]unitRaw {
 			var stamped, nested []string
 			if src.stamped != nil {

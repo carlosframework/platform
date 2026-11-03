@@ -43,6 +43,7 @@ type openerEntry struct {
 // deployment bucket: through NewS3Store, NewS3StoreIn, an S3Store literal or
 // NewDirStore.
 var otherBucketOpeners = map[string]openerEntry{
+	"internal/host/hadepartures_wiring.go:armHADepartures":            {"regional data bucket for termination proofs beside locks", 1},
 	"cmd/console/main.go:serve":                                       {"console seed data store: the database/data bucket (seeds/), not the deployment bucket", 1},
 	"internal/host/seedwiring.go:seedDataOpener":                      {"this region's data bucket, where seeds/ lives", 1},
 	"internal/host/relocatepass.go:productionRelocationRuntimeInputs": {"relocation files store: the data bucket, manifests under moves/ prefixes", 1},

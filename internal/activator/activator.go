@@ -484,6 +484,7 @@ const (
 )
 
 type actEntry struct {
+	duty              bool
 	statelessPrepared *statelessPreparation
 	claimResult       *wokenInstance
 	// rootfsAdmittedKey: begin made this entry right after the backend's
@@ -1257,6 +1258,10 @@ var errShuttingDown = errors.New("activator: the agent is shutting down")
 // edge.Cache and edge.ListenControl; serve calls edge.MarkAnswered), and the
 // seam back is the interface the edge declares for itself.
 type Service struct {
+	DutyStore          DutyStore
+	AdoptionIdentity   func(context.Context, string, string) (bool, error)
+	OnDepartureSuspect func(string)
+	duties             localDuties
 	// Set these before use. ObserveReplicaRelease reuses the wake/rollout
 	// record observation and supplies the canonical manifest digest, not
 	// the staged artifact digest. Missing observations refuse execution.
@@ -1794,7 +1799,7 @@ func (a *Service) begin(ctx context.Context, rt registry.Route, stamp bool, req 
 			// found nothing and started a second wake — two lease acquires
 			// and two restore attempts per request (#184, seen only as a
 			// loaded-suite test flake because the window is that narrow).
-			e = &actEntry{host: rt.Host, route: rt, state: actWaking, ready: make(chan struct{}), rootfsAdmittedKey: admitted}
+			e = &actEntry{host: rt.Host, route: rt, state: actWaking, ready: make(chan struct{}), rootfsAdmittedKey: admitted, duty: ctx.Value(dutyContextKey{}) != nil}
 			a.putEntryLocked(rt.Host, e)
 			go a.wake(e)
 			edge.MarkWoke(req)
@@ -1840,6 +1845,9 @@ func (a *Service) begin(ctx context.Context, rt registry.Route, stamp bool, req 
 			// here would turn one bad wake into a storm); a successful one
 			// loops to register against the now-awake entry.
 			if e.err != nil {
+				if errors.Is(e.err, ErrDutyDeferred) && ctx.Value(dutyContextKey{}) == nil {
+					continue
+				}
 				return nil, e.err
 			}
 			continue
@@ -2020,7 +2028,18 @@ func (a *Service) wake(e *actEntry) {
 	a.refuseWakeLocked(e, cancel)
 	a.mu.Unlock()
 	ctx = carryStatelessPreparation(ctx, e.statelessPrepared)
-	w, err := a.doWake(ctx, e)
+	ctx = context.WithValue(ctx, dutyAcquiredKey{}, a.rememberDutyAcquired)
+	var w *wokenInstance
+	var err error
+	if e.duty || e.worker || e.resident {
+		ctx, err = a.restrictDuty(ctx, e.route)
+	}
+	if err == nil {
+		w, err = a.doWake(ctx, e)
+	} else {
+		w = &wokenInstance{stopOutcome: &stopObservation{}}
+		w.stopOutcome.notStarted()
+	}
 	if w != nil {
 		w.wakeTook = a.now().Sub(wakeStart)
 	}
@@ -2051,7 +2070,7 @@ func (a *Service) wake(e *actEntry) {
 			// Refused before the lease (Plan 3 Task 7): reported once per
 			// change, not on every attempt.
 			a.noteRootfsRefusal(e.route, err)
-		} else if msg, ok := a.wakeFailureEvent(e, err); ok {
+		} else if msg, ok := a.wakeFailureEvent(e, err); ok && !errors.Is(err, ErrDutyDeferred) {
 			emitEvent(a.Logs, e.route, "error", msg)
 		}
 	} else {
@@ -5801,8 +5820,9 @@ func (a *Service) sweepOnce() {
 			// no next_due at all, so without this the row keeps its passed
 			// value and this same sweep re-wakes it every tick.
 			e.dueFired = rt.NextDue
+			e.duty = true
 		} else {
-			e = &actEntry{host: rt.Host, route: rt, state: actWaking, ready: make(chan struct{})}
+			e = &actEntry{host: rt.Host, route: rt, state: actWaking, ready: make(chan struct{}), duty: true}
 		}
 		a.putEntryLocked(rt.Host, e)
 		go a.wake(e)
@@ -6208,7 +6228,18 @@ func (a *Service) ServeScheduled(w http.ResponseWriter, r *http.Request, rt regi
 		}
 		next.ServeHTTP(w, r)
 	})
-	return a.serve(w, r, rt, proxy, false)
+	handled := true
+	err := a.WithDuty(r.Context(), rt, func(ctx context.Context) error {
+		handled = a.serve(w, r.WithContext(ctx), rt, proxy, false)
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, ErrDutyDeferred) {
+			err = &errLeaseHeld{retryAfter: 5 * time.Second}
+		}
+		return a.serveWakeError(w, r, rt, err)
+	}
+	return handled
 }
 
 func (a *Service) serve(w http.ResponseWriter, r *http.Request, rt registry.Route, proxy http.Handler, stamp bool) bool {

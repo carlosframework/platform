@@ -904,6 +904,9 @@ func TestRootEgressReadsARegistryWithoutTheHAColumn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := db.Exec(`DROP TRIGGER IF EXISTS ha_route_update`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := db.Exec(`ALTER TABLE routes DROP COLUMN ha`); err != nil {
 		t.Fatal(err)
 	}

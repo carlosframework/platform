@@ -34,6 +34,7 @@ import (
 // injection-seam shape domains.Config uses (tests supply fixtures, the host
 // agent supplies production values).
 type ReconcileConfig struct {
+	Departures   *DeparturePass
 	ClaimEnabled bool
 	ClaimInstall func(context.Context, ClaimRecord, func(registry.ClaimOwnership) error) error
 	ClaimRetire  func(context.Context, registry.Route) error
@@ -1091,12 +1092,14 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	// failedAccts the accounts whose manifest would not read; partial a
 	// listing that came back incomplete, which could hide any app's record.
 	type recordScan struct {
-		recs        map[string]Record
-		protect     map[string]bool
-		readFailed  bool
-		unread      map[string]bool
-		failedAccts map[string]bool
-		partial     bool
+		departureRecords []DepartureHost
+		departureInvalid bool
+		recs             map[string]Record
+		protect          map[string]bool
+		readFailed       bool
+		unread           map[string]bool
+		failedAccts      map[string]bool
+		partial          bool
 		// known is the scan's account set and stale the hosts whose listed
 		// record the judge found its slot no longer vouches for; the
 		// removal phase reads both for the scan it judges.
@@ -1114,6 +1117,8 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		unreadHosts map[string]bool
 	}
 	scan := func(st release.Store) (recordScan, error) {
+		var departureRecords []DepartureHost
+		departureInvalid := false
 		known, failedAccts, err := knownAccountsNaming(ctx, st)
 		if err != nil {
 			return recordScan{}, err
@@ -1301,6 +1306,11 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				if hosts != nil {
 					hosts[rec.Host]++
 				}
+				if cfg.Departures != nil {
+					h, ok := departureInstance(rec, bodies[key].body)
+					departureRecords = append(departureRecords, h)
+					departureInvalid = departureInvalid || !ok
+				}
 				if !cfg.inScope(rec.Region, rec.Pool, everywhereClass(rec)) {
 					// On the hub, a fleet-placed record skipped only at the
 					// fleet boundary is the forward phase's (spec §4.3 step
@@ -1340,10 +1350,11 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				recs[rec.Host] = rec
 			}
 		}
-		return recordScan{recs: recs, protect: protect, readFailed: readFailed, known: known, stale: stale,
+		return recordScan{departureRecords: departureRecords, departureInvalid: departureInvalid, recs: recs, protect: protect, readFailed: readFailed, known: known, stale: stale,
 			unread: unread, failedAccts: failedAccts, partial: partial, fleet: fleet, hosts: hosts, unreadHosts: unreadHosts}, nil
 	}
 	sc, err := scan(s)
+	cfg.Departures.family("instance", sc.departureRecords, err == nil && !sc.departureInvalid && !sc.readFailed && !sc.partial && len(sc.unread) == 0 && len(sc.protect) == 0)
 	if err != nil {
 		return err
 	}

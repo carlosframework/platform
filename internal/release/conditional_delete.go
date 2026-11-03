@@ -118,3 +118,58 @@ var (
 	_ ConditionalDeleter = (*S3Store)(nil)
 	_ ConditionalDeleter = prefixStore{}
 )
+
+// IndexedDeleter acknowledges each effect separately so a journal can resume
+// after deletion without repeating authority work or hiding an index failure.
+type IndexedDeleter interface {
+	DeleteRevision(context.Context, string, string) error
+	IndexDeletion(context.Context, string) error
+}
+
+func DeleteIfMatchIndexed(ctx context.Context, s Store, key, etag string) error {
+	if !exactDeleteETag(etag) {
+		return ErrInvalidETag
+	}
+	d, ok := s.(IndexedDeleter)
+	if !ok {
+		return ErrConditionalDeleteUnsupported
+	}
+	if err := d.DeleteRevision(ctx, key, etag); err != nil {
+		return err
+	}
+	return d.IndexDeletion(ctx, key)
+}
+func (d *DirStore) DeleteRevision(ctx context.Context, key, etag string) error {
+	return d.deleteIfMatchRaw(ctx, key, etag)
+}
+func (s *S3Store) DeleteRevision(ctx context.Context, key, etag string) error {
+	return s.deleteIfMatchRaw(ctx, key, etag)
+}
+func (d *DirStore) IndexDeletion(ctx context.Context, key string) error {
+	scope, ok := ChangeScope(key)
+	if !ok {
+		return ErrConditionalDeleteUnsupported
+	}
+	return bumpChangeIndex(ctx, d.Get, d.putRaw, scope)
+}
+func (s *S3Store) IndexDeletion(ctx context.Context, key string) error {
+	scope, ok := ChangeScope(key)
+	if !ok {
+		return ErrConditionalDeleteUnsupported
+	}
+	return bumpChangeIndex(ctx, s.Get, s.putRaw, scope)
+}
+func (p prefixStore) DeleteRevision(ctx context.Context, key, etag string) error {
+	d, ok := p.Store.(IndexedDeleter)
+	if !ok {
+		return ErrConditionalDeleteUnsupported
+	}
+	return d.DeleteRevision(ctx, p.full(key), etag)
+}
+func (p prefixStore) IndexDeletion(ctx context.Context, key string) error {
+	d, ok := p.Store.(IndexedDeleter)
+	if !ok {
+		return ErrConditionalDeleteUnsupported
+	}
+	return d.IndexDeletion(ctx, p.full(key))
+}

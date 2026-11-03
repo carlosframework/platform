@@ -489,6 +489,28 @@ func TestSuspectThenExpiredLeaseTakesOver(t *testing.T) {
 	}
 }
 
+func TestDepartureFailedHolderObservation(t *testing.T) {
+	s := haHeldByB(t)
+	calls := 0
+	s.a.OnDepartureSuspect = func(ref string) {
+		calls++
+		s.a.mu.Lock()
+		s.a.mu.Unlock()
+		if ref != "b" {
+			t.Fatalf("suspect %q", ref)
+		}
+	}
+	s.a.NoteForward(s.rt.Host, edge.ForwardResult{Outcome: edge.ForwardUnreachable, Ref: "b", Gen: 999})
+	if calls != 0 {
+		t.Fatal("stale forward accepted")
+	}
+	d := s.decide()
+	s.note(d, edge.ForwardResult{Outcome: edge.ForwardUnreachable})
+	if calls != 1 {
+		t.Fatal("accepted failure not queued", calls)
+	}
+}
+
 func TestSuspectWindowSharesRevalidation(t *testing.T) {
 	body, err := hafresh.MarkerBody(145, hafresh.Marker{V: 1, Box: "b", IID: "i-b", Clean: true})
 	if err != nil {

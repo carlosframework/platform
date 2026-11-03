@@ -57,6 +57,9 @@ func dropRouteColumns(t *testing.T, path string, cols ...string) {
 	}
 	defer db.Close()
 	for _, c := range cols {
+		if _, err := db.Exec(`DROP TRIGGER IF EXISTS ha_route_update`); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := db.Exec(`ALTER TABLE routes DROP COLUMN ` + c); err != nil {
 			t.Fatalf("drop %s: %v", c, err)
 		}

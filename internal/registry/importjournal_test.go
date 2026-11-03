@@ -324,6 +324,9 @@ func TestImportGateMigrationOnALegacyDB(t *testing.T) {
 	if err := r.Upsert(legacyRow()); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := r.sql.Exec(`DROP TRIGGER IF EXISTS ha_route_update`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := r.sql.Exec(`ALTER TABLE routes DROP COLUMN import_gate`); err != nil {
 		t.Fatal(err)
 	}
@@ -755,6 +758,9 @@ func TestARegistryFromEitherSideGainsTheOthersColumns(t *testing.T) {
 			}
 			kept := mustRoute(t, r, importHost)
 			for _, c := range tc.drop {
+				if _, err := r.sql.Exec(`DROP TRIGGER IF EXISTS ha_route_update`); err != nil {
+					t.Fatal(err)
+				}
 				if _, err := r.sql.Exec(`ALTER TABLE routes DROP COLUMN ` + c); err != nil {
 					t.Fatal(err)
 				}

@@ -36,9 +36,10 @@ type UnitSample struct {
 // (e.g. carlos-exec@x.example.com — no .service suffix; written by the
 // sampler's exec-subtree scan since exec-child accounting).
 type Sample struct {
-	At    time.Time             `json:"at"`
-	Host  HostSample            `json:"host"`
-	Units map[string]UnitSample `json:"units"`
+	HADepartures *DepartureSample      `json:"ha_departures,omitempty"`
+	At           time.Time             `json:"at"`
+	Host         HostSample            `json:"host"`
+	Units        map[string]UnitSample `json:"units"`
 }
 
 // RawChunk is an hour's worth of raw samples for one box, the unit of
@@ -49,4 +50,19 @@ type RawChunk struct {
 	Box     string   `json:"box"`
 	Hour    string   `json:"hour"` // UTC, 2006-01-02-15
 	Samples []Sample `json:"samples"`
+}
+
+type DepartureSample struct {
+	Transfers             uint64  `json:"transfers"`
+	TransferErrors        uint64  `json:"transfer_errors"`
+	TransferLatencyMS     int64   `json:"transfer_latency_ms"`
+	Confirmations         uint64  `json:"confirmations"`
+	ConfirmationErrors    uint64  `json:"confirmation_errors"`
+	ConfirmationLatencyMS int64   `json:"confirmation_latency_ms"`
+	Completions           uint64  `json:"completions"`
+	Pending               int     `json:"pending"`
+	OldestPendingSeconds  float64 `json:"oldest_pending_seconds"`
+	Started               bool    `json:"started"`
+	Running               bool    `json:"running"`
+	Error                 string  `json:"error,omitempty"`
 }

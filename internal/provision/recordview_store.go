@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/release"
@@ -22,8 +23,9 @@ import (
 // account manifest that will not read cleanly, an app listing that failed).
 // It is never read and changed at once: a Refresh builds a new one.
 type ViewSnapshot struct {
-	Epoch    uint64
-	Complete bool
+	SourceReadStartedAt time.Time
+	Epoch               uint64
+	Complete            bool
 
 	accounts map[string]*acctEntry           // sqid -> accounts/<sqid>/
 	strays   []string                        // keys under accounts/ outside every account scope, from the last walk
@@ -124,11 +126,12 @@ func (sn *ViewSnapshot) app(a, b string) *appEntry {
 // clone copies the maps a Refresh changes; entries are shared, never mutated.
 func (sn *ViewSnapshot) clone() *ViewSnapshot {
 	out := &ViewSnapshot{
-		accounts: maps.Clone(sn.accounts),
-		strays:   sn.strays,
-		apps:     make(map[string]map[string]*appEntry, len(sn.apps)),
-		dirErrs:  sn.dirErrs,
-		walkErr:  sn.walkErr,
+		SourceReadStartedAt: sn.SourceReadStartedAt,
+		accounts:            maps.Clone(sn.accounts),
+		strays:              sn.strays,
+		apps:                make(map[string]map[string]*appEntry, len(sn.apps)),
+		dirErrs:             sn.dirErrs,
+		walkErr:             sn.walkErr,
 	}
 	for a, inner := range sn.apps {
 		out.apps[a] = maps.Clone(inner)
@@ -539,3 +542,10 @@ func (uncachedStore) Put(context.Context, string, []byte, string) (string, error
 func (uncachedStore) List(context.Context, string) ([]string, error)     { return nil, errUncached }
 func (uncachedStore) ListDirs(context.Context, string) ([]string, error) { return nil, errUncached }
 func (uncachedStore) Delete(context.Context, string) error               { return errUncached }
+
+func DepartureSource(s release.Store) (time.Time, bool) {
+	if ss, ok := s.(*snapStore); ok {
+		return ss.sn.SourceReadStartedAt, ss.sn.Complete
+	}
+	return time.Time{}, false
+}

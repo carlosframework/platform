@@ -241,6 +241,7 @@ func otherHolder(v hafresh.View, self hafresh.Self, now time.Time) string {
 // entry: that box is the holder.
 func (a *Service) NoteForward(host string, res edge.ForwardResult) {
 	self, _ := boxSelfRef(a.backend)
+	accepted := false
 	note := func() {
 		peerResult := res
 		if res.Kind == edge.Holder && res.Outcome == edge.ForwardUnreachable {
@@ -249,6 +250,7 @@ func (a *Service) NoteForward(host string, res edge.ForwardResult) {
 			peerResult.Kind = edge.Placement
 		}
 		a.peers.note(peerResult, a.holders.clock())
+		accepted = true
 	}
 	if res.Kind != edge.Holder {
 		// Local ownership supersedes routing advice, even after its cache
@@ -262,6 +264,9 @@ func (a *Service) NoteForward(host string, res edge.ForwardResult) {
 		return
 	}
 	a.holders.holderResult(host, self, res, note)
+	if accepted && res.Outcome == edge.ForwardUnreachable && a.OnDepartureSuspect != nil {
+		a.OnDepartureSuspect(res.Ref)
+	}
 }
 
 // answerForwarded is the holder diagnostic on the refusal err of a

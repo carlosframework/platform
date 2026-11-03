@@ -329,7 +329,8 @@ type Edge struct {
 	// changeWatch resolves the process's change-index watch (#336), handed
 	// down through WithChangeWatch. The cert mirror and the home map call it
 	// on every poll. nil, or a nil watch, keeps both on today's full reads.
-	changeWatch func() *release.ChangeWatch
+	departureTick func(context.Context, DepartureView)
+	changeWatch   func() *release.ChangeWatch
 	// homes, when non-nil, is the mirror of control/edges/ plus the mesh keys
 	// (homemap.go): who homes a host this box does not serve, and what proves
 	// an inbound hop. Atomic because it is armed in RunWithActivatorReady after

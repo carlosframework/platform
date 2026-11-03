@@ -9,6 +9,7 @@ type WakeSnapshot struct {
 	Self        string
 	Region      string
 	Serving     []Candidate
+	Peers       map[string]bool // fresh compatible references, independent of host eligibility
 	Running     map[string]Load
 }
 

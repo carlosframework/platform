@@ -356,12 +356,12 @@ func TestConfirmLeaderCancellation(t *testing.T) {
 			t.Fatalf("waiter: %+v", a)
 		}
 	}
-	// Inside the negative TTL: no describe, the cached error.
+	// Cancellation belongs to the caller; the next caller gets a fresh Describe.
 	r.at = t0.Add(ConfirmNegativeTTL - time.Second)
-	if yes, err := r.c.Terminated(context.Background(), "i-b"); yes || !errors.Is(err, context.Canceled) || g.calls.Load() != 1 {
+	if yes, err := r.c.Terminated(context.Background(), "i-b"); !yes || err != nil || g.calls.Load() != 2 {
 		t.Fatalf("within the TTL: %v, %v, %d describes", yes, err, g.calls.Load())
 	}
-	// After it: a fresh describe, which succeeds.
+	// The resulting positive answer still shares the normal cache.
 	r.at = t0.Add(ConfirmNegativeTTL + time.Second)
 	if yes, err := r.c.Terminated(context.Background(), "i-b"); !yes || err != nil || g.calls.Load() != 2 {
 		t.Fatalf("after the TTL: %v, %v, %d describes", yes, err, g.calls.Load())
@@ -391,7 +391,7 @@ func TestConfirmPositiveIsNeverOverwrittenByANegative(t *testing.T) {
 	r.c.mu.Lock()
 	r.c.inflight["i-b"] = late
 	r.c.mu.Unlock()
-	r.c.publish("i-b", late)
+	r.c.publish(context.Background(), "i-b", late)
 	if !late.res.yes {
 		t.Fatalf("late negative answered %+v", late.res)
 	}
@@ -459,5 +459,15 @@ func TestConfirmClientConstructionFailureIsRetried(t *testing.T) {
 	}
 	if calls != 2 {
 		t.Fatalf("API called %d times", calls)
+	}
+}
+
+func TestDepartureConfirmInternalTimeoutCached(t *testing.T) {
+	r := newConfirmRig(&fakeEC2{err: context.DeadlineExceeded})
+	for range 20 {
+		_, _ = r.c.Terminated(context.Background(), "i-b")
+	}
+	if len(r.f.ids) != 1 {
+		t.Fatalf("describe calls = %d, want 1", len(r.f.ids))
 	}
 }

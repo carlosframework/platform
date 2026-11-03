@@ -213,6 +213,7 @@ func (a *Service) releaseHAClean(ctx context.Context, e *actEntry) error {
 	merr := hr.ReleaseMarker(mctx, m)
 	mcancel()
 	if merr == nil {
+		a.rememberDutyRelease(ctx, rt, m)
 		log.Printf("activator: %s: released with a marker (clean %v, txid %d, files %s)", rt.Host, m.Clean, txid, gen)
 	}
 	if ferr != nil {

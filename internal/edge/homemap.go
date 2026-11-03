@@ -133,6 +133,7 @@ var (
 // version. Additive growth on the writer's side lands here as fields this
 // decoder ignores, which is the point.
 type edgesFileView struct {
+	etag  string
 	V     int                      `json:"v"`
 	Box   string                   `json:"box"`
 	EIP   string                   `json:"eip"`
@@ -268,6 +269,7 @@ type homeEntry struct {
 // homeSnapshot is one poll's result, swapped in whole and immutable once
 // published, so a reader holds no lock past the pointer read.
 type homeSnapshot struct {
+	departureComplete bool
 	// files is the parsed per-box file, keyed by its BUCKET key. This is the
 	// carry-forward unit: an object that could not be read (or could not be
 	// parsed) this poll keeps its previous parse, per box, so one bad file
@@ -283,7 +285,8 @@ type homeSnapshot struct {
 var emptyHomeSnapshot = &homeSnapshot{files: map[string]edgesFileView{}, hosts: map[string]homeEntry{}}
 
 type homeMap struct {
-	s release.Store
+	departureTick func(context.Context, DepartureView)
+	s             release.Store
 	// self is THIS box's label — the same derivation the box's own edges file
 	// is published under (internal/host's metricsBoxLabel), handed down at
 	// edge construction through WithBoxLabel. "" means this process does not
@@ -382,6 +385,7 @@ func (e *Edge) newHomeMap() *homeMap {
 	m.privateDial = regionHAFromEnv(os.Getenv)
 	m.health = e.lbHealth
 	m.watch = e.changeWatch
+	m.departureTick = e.departureTick
 	return m
 }
 
@@ -430,7 +434,16 @@ func (m *homeMap) Refresh(ctx context.Context) error {
 // objects (control/edge-mesh-key and .next) bump no scope, so a rotation
 // must not wait on control/edges (codex 8). Poll's moved list is advisory
 // (the watch is shared), so the decision compares generations instead.
-func (m *homeMap) poll(ctx context.Context) error {
+func (m *homeMap) poll(ctx context.Context) (pollErr error) {
+	defer func() {
+		if m.departureTick != nil {
+			v := m.departureView()
+			if pollErr != nil {
+				v.Complete = false
+			}
+			m.departureTick(ctx, v)
+		}
+	}()
 	w := m.changeWatch()
 	if w == nil {
 		return m.Refresh(ctx)
@@ -521,7 +534,7 @@ func (m *homeMap) refreshHosts(ctx context.Context) error {
 			continue
 		}
 		tried++
-		body, _, err := m.s.Get(ctx, key)
+		body, etag, err := m.s.Get(ctx, key)
 		if errors.Is(err, os.ErrNotExist) {
 			// Raced a delete between the list and the get — the box was
 			// retired mid-poll. Not a fault; it is simply gone.
@@ -537,6 +550,7 @@ func (m *homeMap) refreshHosts(ctx context.Context) error {
 		} else if f, perr := parseEdgesFile(key, body); perr != nil {
 			err = perr
 		} else {
+			f.etag = etag
 			next[key] = f
 			continue
 		}
@@ -564,7 +578,7 @@ func (m *homeMap) refreshHosts(ctx context.Context) error {
 		// deterministic; say so once a refresh.
 		log.Printf("edge: home map: %d host(s) published by two boxes at the same installation stamp, e.g. %s", len(tied), tied[0])
 	}
-	snap := &homeSnapshot{files: next, hosts: hosts, read: true}
+	snap := &homeSnapshot{files: next, hosts: hosts, read: true, departureComplete: failed == 0}
 	m.mu.Lock()
 	m.snap = snap
 	wake := m.hostsWake

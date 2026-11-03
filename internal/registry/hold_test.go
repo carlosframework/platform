@@ -277,6 +277,9 @@ func TestHoldOpMigrationIdempotentOnLegacyDB(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Strip the column to look like a pre-hold registry.
+	if _, err := r.sql.Exec(`DROP TRIGGER IF EXISTS ha_route_update`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := r.sql.Exec(`ALTER TABLE routes DROP COLUMN hold_op`); err != nil {
 		t.Fatal(err)
 	}

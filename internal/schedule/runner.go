@@ -31,6 +31,10 @@ const (
 // ErrTimeout is what a Deliverer returns when the handler ran past the
 // delivery timeout. The policy treats it as delivered (spec §6.3): the job
 // may have finished, or still be running — a retry would double it.
+var ErrDutyDeferred = errors.New("ha_duty_deferred")
+
+var ErrDutyNotOwner = fmt.Errorf("ha_duty_not_owner: %w", ErrDutyDeferred)
+
 var ErrTimeout = errors.New("schedule: delivery timed out")
 
 // Deliverer sends one tick and reports the handler's status, or an error.
@@ -51,6 +55,7 @@ type Deliverer interface {
 // parallelism across hosts (spec §6.3). Every seam is a field so a tick is
 // testable with no sockets or clocks.
 type Runner struct {
+	WithDuty      func(context.Context, registry.Route, func(context.Context) error) error
 	StartDelivery DeliveryAdmission
 	Reg           *registry.Registry
 	Deliver       Deliverer
@@ -535,6 +540,32 @@ func (r *Runner) timerStillDue(ctx context.Context, t registry.Timer) bool {
 }
 
 func (r *Runner) fire(ctx context.Context, rt registry.Route, t registry.Timer) {
+	if r.WithDuty == nil {
+		r.fireOwned(ctx, rt, t)
+		return
+	}
+	start := r.now()
+	ran := false
+	err := r.WithDuty(ctx, rt, func(call context.Context) error { ran = true; r.fireOwned(call, rt, t); return nil })
+	if err != nil && !errors.Is(err, ErrDutyDeferred) && !ran && r.timerStillDue(ctx, t) {
+		if sp, parseErr := ParseSpec(t.Spec); parseErr == nil {
+			r.record(ctx, rt, t, sp, start, classify(0, err, r.timeout()), r.now().Sub(start))
+		}
+	}
+	if !ran && errors.Is(err, ErrDutyNotOwner) && OldDutyTick(t, r.now()) {
+		sp, err := ParseSpec(t.Spec)
+		if err != nil {
+			return
+		}
+		next := sp.Next(r.now())
+		if next.IsZero() {
+			return
+		}
+		_ = withTimerWork(ctx, func() error { _, err := r.Reg.AdvanceDutyTimer(t, next.Unix()); return err })
+	}
+}
+
+func (r *Runner) fireOwned(ctx context.Context, rt registry.Route, t registry.Timer) {
 	if !r.timerStillDue(ctx, t) {
 		return
 	}
@@ -586,7 +617,7 @@ func (r *Runner) fire(ctx context.Context, rt registry.Route, t registry.Timer) 
 		status, derr = r.Deliver.Deliver(dctx, rt, req)
 	}
 	cancel()
-	if errors.Is(derr, hostwrite.ErrUnavailable) {
+	if errors.Is(derr, hostwrite.ErrUnavailable) || errors.Is(derr, ErrDutyDeferred) {
 		return
 	}
 	if errors.Is(derr, context.DeadlineExceeded) {
@@ -741,4 +772,10 @@ func TokenFromEnvPaths(envPath func(host string) string) func(host string) (stri
 		}
 		return env["CARLOS_ADMIN_TOKEN"], nil
 	}
+}
+
+// OldDutyTick never expires an app's durable once-timer.
+func OldDutyTick(t registry.Timer, now time.Time) bool {
+	due := dueOf(t)
+	return t.Kind == KindSchedule && due > 0 && now.Unix()-due >= 15*60
 }

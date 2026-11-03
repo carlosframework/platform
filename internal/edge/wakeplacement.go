@@ -138,6 +138,7 @@ func (m *homeMap) wakeSnapshot(rt registry.Route, now time.Time) boxchoice.WakeS
 	}
 	out.Usable = true
 	out.Running = make(map[string]boxchoice.Load)
+	out.Peers = make(map[string]bool)
 	reader := edgesfile.Reader{Box: m.self, Self: own.dialPoint(), SelfKnown: true, PrivateDial: m.privateDial}
 	hasKey := len(signingKey(m.meshKeys())) > 0
 	host, account := canonicalizeHopHost(rt.Host), release.RouteAccount(rt)
@@ -158,7 +159,11 @@ func (m *homeMap) wakeSnapshot(rt registry.Route, now time.Time) boxchoice.WakeS
 			continue
 		}
 		fields := decodeWakePlacement(f)
-		if !fields.compatible(now) || fields.localDenied {
+		if !fields.compatible(now) {
+			continue
+		}
+		out.Peers[ref] = true
+		if fields.localDenied {
 			continue
 		}
 		if ref != m.self {
@@ -176,4 +181,9 @@ func (m *homeMap) wakeSnapshot(rt registry.Route, now time.Time) boxchoice.WakeS
 		out.Running[ref] = boxchoice.Load{Hosts: fields.headroom.Awake, Apps: fields.headroom.Apps}
 	}
 	return out
+}
+
+// DutySnapshot uses the same per-host serving evidence as cold placement.
+func (e *Edge) DutySnapshot(rt registry.Route) boxchoice.WakeSnapshot {
+	return e.homes.Load().wakeSnapshot(rt, time.Now())
 }

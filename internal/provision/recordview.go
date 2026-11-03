@@ -220,6 +220,7 @@ func (v *RecordView) poll(ctx context.Context) error {
 // poll just failed: the watch is unknown, so a second poll could only spend
 // another bound before the same walk.
 func (v *RecordView) rebuildLocked(ctx context.Context, poll bool) error {
+	sourceStarted := time.Now()
 	if poll {
 		if err := v.poll(ctx); err != nil {
 			log.Printf("provision: record view: change index unusable (%v): the walk records no generations", err)
@@ -257,6 +258,7 @@ func (v *RecordView) rebuildLocked(ctx context.Context, poll bool) error {
 	v.rebuildDue = len(sn.dirErrs) > 0
 	// A walk whose ctx ended mid-way has its dead reads cached as failures:
 	// published incomplete, retried by the next Refresh.
+	sn.SourceReadStartedAt = sourceStarted
 	v.publish(sn)
 	return ctx.Err()
 }

@@ -227,6 +227,19 @@ func (w *runsWorker) finishStranded(ctx context.Context, rec provision.Record) {
 // record names, or whose timeout is out of range, is never picked: the
 // expiry ends it.
 func (w *runsWorker) pickup(ctx context.Context, rec provision.Record, rt registry.Route) {
+	if duty, ok := w.launch.(interface {
+		WithDuty(context.Context, registry.Route, func(context.Context) error) error
+	}); ok {
+		_ = duty.WithDuty(ctx, rt, func(call context.Context) error { w.pickupOwned(call, rec, rt); return nil })
+		return
+	}
+	if rt.HA {
+		return
+	}
+	w.pickupOwned(ctx, rec, rt)
+}
+
+func (w *runsWorker) pickupOwned(ctx context.Context, rec provision.Record, rt registry.Route) {
 	id := rec.ActiveRun.ID
 	if w.relay != nil && w.isUnfit(id) {
 		// A fleet box never dials a run again once it has let it go: a
@@ -263,6 +276,11 @@ func (w *runsWorker) pickup(ctx context.Context, rec provision.Record, rt regist
 		}
 		return
 	}
+	if !w.dutyStillOwned(ctx, rt) {
+		sink.close()
+		w.forget(id)
+		return
+	}
 	got, err := sink.Pickup(ctx, rec, *req)
 	if err != nil {
 		sink.close()
@@ -276,7 +294,23 @@ func (w *runsWorker) pickup(ctx context.Context, rec provision.Record, rt regist
 	log.Printf("agent: runs: %s: picked run %s", rec.Host, id)
 	// Detached from the pass, and judged like it: execute's SetRecordRun
 	// calls refuse a record its slot no longer vouches for.
-	w.start(func() { w.exec(provision.WithLifetimes(context.Background(), w.judge), *got, *req, rt, h) })
+	w.start(func() {
+		call := provision.WithLifetimes(context.Background(), w.judge)
+		if duty, ok := w.launch.(interface {
+			WithDuty(context.Context, registry.Route, func(context.Context) error) error
+		}); ok {
+			ran := false
+			err := duty.WithDuty(call, rt, func(ctx context.Context) error { ran = true; w.exec(ctx, *got, *req, rt, h); return nil })
+			if err != nil && !ran {
+				defer w.forget(req.ID)
+				sink := w.sinkOf(h, *req)
+				defer sink.close()
+				w.finish(call, sink, *got, *req, runs.Result{Refused: runs.RefusedIncarnation}, nil, true)
+			}
+		} else {
+			w.exec(call, *got, *req, rt, h)
+		}
+	})
 }
 
 // unfitLogMax caps the ids firstUnfit remembers; past it the set starts
@@ -452,4 +486,17 @@ func runRunsBootPass(ctx context.Context) {
 	if w := armedRuns.Load(); w != nil {
 		w.bootPass(ctx)
 	}
+}
+
+// A relay connection can wait after admission. Recheck the held lease
+// before either sink changes the queued record to picked.
+func (w *runsWorker) dutyStillOwned(ctx context.Context, rt registry.Route) bool {
+	if svc, ok := w.launch.(interface {
+		IsHA(context.Context, registry.Route) (bool, error)
+		HoldsAwake(string) bool
+	}); ok {
+		ha, err := svc.IsHA(ctx, rt)
+		return err == nil && (!ha || svc.HoldsAwake(rt.Host))
+	}
+	return !rt.HA
 }

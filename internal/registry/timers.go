@@ -504,3 +504,20 @@ func (r *Registry) replaceLegacyTimers(host string, rows []Timer) error {
 	}
 	return tx.Commit()
 }
+
+// AdvanceDutyTimer skips only the observed recurring occurrence. A new
+// registration, retry, or explicit run invalidates this comparison.
+func (r *Registry) AdvanceDutyTimer(t Timer, next int64) (bool, error) {
+	if r.remote != nil {
+		return false, hostwrite.ErrUnavailable
+	}
+	if t.Kind == "once" || next <= t.NextAt {
+		return false, nil
+	}
+	res, err := r.sql.Exec(`UPDATE timers SET next_at=?, due_at=?, attempts=0 WHERE host=? AND name=? AND registration=? AND due_at=? AND next_at=? AND kind='schedule'`, next, next, t.Host, t.Name, t.Registration, t.DueAt, t.NextAt)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n != 0, err
+}
