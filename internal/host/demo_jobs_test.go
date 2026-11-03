@@ -11,10 +11,15 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/interactive"
+	"github.com/carlosframework/platform/internal/registry"
+	"golang.org/x/net/websocket"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -79,8 +84,8 @@ func TestDemoJobsIdleAndFleetIndex(t *testing.T) {
 		t.Error("idle worker built")
 		return demobuild.BuildOutput{}, nil
 	}}
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
 	w.drain(ctx, nil)
 }
 
@@ -228,9 +233,29 @@ func TestDemoJobsWorkerDelivery(t *testing.T) {
 		t.Fatal(err)
 	}
 	var picks, results atomic.Int32
+	resultDone := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer worker-token" || r.Header.Get("Carlos-Tunnel-Name") != "demo/box" {
 			http.Error(w, "identity", 403)
+			return
+		}
+		if r.URL.Path == "/api/box/demo-builds" {
+			interactive.NewServer(func(ws *websocket.Conn) {
+				defer ws.Close()
+				var ready demobuild.WorkerReady
+				if err := websocket.JSON.Receive(ws, &ready); err != nil {
+					return
+				}
+				if !ready.Valid() {
+					t.Error("invalid readiness")
+					return
+				}
+				if err := websocket.JSON.Send(ws, demobuild.StreamMessage{Job: wire}); err != nil {
+					return
+				}
+				var next []byte
+				_ = websocket.Message.Receive(ws, &next)
+			}).ServeHTTP(w, r)
 			return
 		}
 		if strings.HasSuffix(r.URL.Path, "/pickup") {
@@ -246,7 +271,7 @@ func TestDemoJobsWorkerDelivery(t *testing.T) {
 				t.Error("pickup metadata")
 			}
 			picked := j
-			picked.Deadline = time.Now().Add(180 * time.Second)
+			picked.Deadline = time.Now().Add(181 * time.Second) // Console clock is one second ahead.
 			wire, _ := demobuild.SignJob(priv, picked)
 			w.Write(wire)
 			return
@@ -289,11 +314,35 @@ func TestDemoJobsWorkerDelivery(t *testing.T) {
 		}
 		results.Add(1)
 		w.WriteHeader(204)
+		close(resultDone)
 	}))
 	defer server.Close()
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reg.Close()
+	if err := reg.Upsert(registry.Route{Host: "127.0.0.1", Kind: "service", Addr: server.Listener.Addr().String(), Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	e, err := edge.New(reg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.EnableTunnels(edge.NewTunnelHub("tunnel.example.com", nil))
+	front := httptest.NewServer(e)
+	defer front.Close()
+	t.Setenv("CARLOS_TUNNEL_URL", "https://tunnel.example.com")
+	t.Setenv("CARLOS_CONSOLE", "https://"+front.Listener.Addr().String())
+	origin, err := demoConsoleOrigin(os.Getenv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The listener is loopback HTTP; preserve the env-selected host and port.
+	base := "http://" + strings.TrimPrefix(origin, "https://")
 	store := &demoDeliveryStore{source: source.Archive}
 	built := 0
-	w := &demoWorker{cfg: demo.Config{Account: "shop", Fleet: "demo", Domain: "demo.example.com", BuildConcurrency: 1}, pub: pub, box: "box", base: server.URL, ready: demobuild.WorkerReady{BundleSHA256: j.BundleSHA256}, store: store, http: server.Client(), credentials: func() (string, string, bool) { return "demo/box", "worker-token", true }, build: func(ctx context.Context, wire []byte, r io.Reader) (demobuild.BuildOutput, error) {
+	w := &demoWorker{cfg: demo.Config{Account: "shop", Fleet: "demo", Domain: "demo.example.com", BuildConcurrency: 1}, pub: pub, box: "box", base: base, ready: demobuild.WorkerReady{Capability: "anonymous-demo-v1", GOARCH: "arm64", Slots: 1, BundleSHA256: j.BundleSHA256}, store: store, http: server.Client(), credentials: func() (string, string, bool) { return "demo/box", "worker-token", true }, build: func(ctx context.Context, wire []byte, r io.Reader) (demobuild.BuildOutput, error) {
 		got, err := demobuild.VerifyJob(pub, wire, time.Now())
 		if err != nil || got.ID != j.ID || time.Until(got.Deadline) < 179*time.Second {
 			t.Error("root did not get picked grant")
@@ -306,13 +355,37 @@ func TestDemoJobsWorkerDelivery(t *testing.T) {
 		return demobuild.BuildOutput{Binary: []byte("output")}, nil
 	}}
 	w.pickup = w.pickupHTTP
-	if err := w.Accept(t.Context(), wire); err != nil {
-		t.Fatal(err)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	done := make(chan struct{})
+	go func() { defer close(done); _ = w.Connect(ctx) }()
+	defer func() { cancel(); <-done }()
+	select {
+	case <-resultDone:
+	case <-ctx.Done():
+		t.Fatal("routed worker result timed out")
 	}
+	// A stream completion result is followed by shutdown, which joins the build.
+	cancel()
+	<-done
 	if err := w.Accept(t.Context(), wire); err == nil {
 		t.Fatal("duplicate pickup succeeded")
 	}
 	if built != 1 || store.opens != 1 || results.Load() != 1 {
 		t.Fatalf("built=%d sourceReads=%d results=%d", built, store.opens, results.Load())
+	}
+}
+
+func TestDemoWorkerConsoleOrigin(t *testing.T) {
+	t.Setenv("CARLOS_TUNNEL_URL", "https://tunnel.example.com")
+	t.Setenv("CARLOS_CONSOLE", "https://console.example.com/")
+	got, err := demoConsoleOrigin(os.Getenv)
+	if err != nil || got != "https://console.example.com" {
+		t.Fatalf("worker origin=%q err=%v", got, err)
+	}
+	for _, bad := range []string{"", "https://tunnel.example.com", "http://console.example.com", "https://user:secret@console.example.com", "https://console.example.com/api", "https://console.example.com?x=1", "https://console.example.com#x"} {
+		t.Setenv("CARLOS_CONSOLE", bad)
+		if got, err := demoConsoleOrigin(os.Getenv); err == nil {
+			t.Errorf("accepted origin %q as %q", bad, got)
+		}
 	}
 }

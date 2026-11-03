@@ -41,6 +41,7 @@ const (
 // channels) is never in here — that is read live from the registry and the
 // deployment bucket.
 type Store struct {
+	demoSpoolDir  string
 	claimBucket   release.Store
 	claimSQLAdmit func(context.Context, string, string, string, func(context.Context) error) error
 
@@ -121,6 +122,12 @@ func Open(path string) (*Store, error) {
 		}
 	}
 	s := newStore(db)
+	spoolBase, err := filepath.Abs(path)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	s.demoSpoolDir = spoolBase + ".demo-builds"
 	if err := s.migrate(); err != nil {
 		db.Close()
 		return nil, err

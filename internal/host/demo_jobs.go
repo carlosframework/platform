@@ -81,7 +81,12 @@ func startDemoWorker(ctx context.Context) {
 		log.Printf("agent: demo worker: store door unavailable")
 		return
 	}
-	w := &demoWorker{cfg: cfg, pub: pub, box: identity.Label, base: strings.TrimRight(os.Getenv("CARLOS_TUNNEL_URL"), "/"), store: store, credentials: fleetCredential(os.Getenv), build: root.BuildDemo, notify: func() { backstopFullDue.Store(true) }}
+	base, err := demoConsoleOrigin(os.Getenv)
+	if err != nil {
+		log.Printf("agent: demo worker: console origin unavailable")
+		return
+	}
+	w := &demoWorker{cfg: cfg, pub: pub, box: identity.Label, base: base, store: store, credentials: fleetCredential(os.Getenv), build: root.BuildDemo, notify: func() { backstopFullDue.Store(true) }}
 	w.http = &http.Client{Timeout: demobuild.ResultGrace, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	w.pickup = w.pickupHTTP
 	go func() {
@@ -147,10 +152,10 @@ func (w *demoWorker) Accept(ctx context.Context, signedJob []byte) error {
 	}
 	expected := j
 	expected.Deadline = picked.Deadline
-	if picked != expected || time.Until(picked.Deadline) > demobuild.BuildWindow {
+	if picked != expected || time.Until(picked.Deadline) > demobuild.BuildWindow+demobuild.ClockSkew {
 		return demobuild.ErrJob
 	}
-	buildCtx, cancel := context.WithDeadline(ctx, picked.Deadline)
+	buildCtx, cancel := context.WithDeadline(ctx, minDemoDeadline(picked.Deadline))
 	defer cancel()
 	src, err := w.readSource(buildCtx, j)
 	var out demobuild.BuildOutput
@@ -413,4 +418,25 @@ func (w *demoWorker) readSource(ctx context.Context, j demobuild.Job) (demobuild
 		return zero, demobuild.ErrSource
 	}
 	return src, nil
+}
+
+// CARLOS_CONSOLE names the operator-configured console origin. The reserved
+// tunnel host serves registration and store reads, never console box doors.
+func demoConsoleOrigin(getenv func(string) string) (string, error) {
+	u, err := url.Parse(getenv("CARLOS_CONSOLE"))
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
+		return "", demobuild.ErrJob
+	}
+	tunnel, err := url.Parse(getenv("CARLOS_TUNNEL_URL"))
+	if err == nil && strings.EqualFold(u.Hostname(), tunnel.Hostname()) {
+		return "", demobuild.ErrJob
+	}
+	return u.Scheme + "://" + u.Host, nil
+}
+
+func minDemoDeadline(deadline time.Time) time.Time {
+	if limit := time.Now().Add(demobuild.BuildWindow); limit.Before(deadline) {
+		return limit
+	}
+	return deadline
 }

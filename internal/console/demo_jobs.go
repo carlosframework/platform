@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"sort"
@@ -31,6 +30,7 @@ type demoJobHub struct {
 	peers    map[string]*demoPeer
 	observed map[string]uint64
 	dispatch sync.Mutex
+	wake     chan struct{}
 }
 type demoJobRow struct {
 	Job        demobuild.Job
@@ -47,10 +47,35 @@ func (s *Store) migrateDemoJobs() error {
  attempt INTEGER NOT NULL, box TEXT NOT NULL, deadline INTEGER NOT NULL,
  state TEXT NOT NULL CHECK(state IN ('queued','picked','ready','failed','published')),
  wire BLOB NOT NULL, job BLOB NOT NULL, result_by INTEGER NOT NULL DEFAULT 0,
- result BLOB NOT NULL DEFAULT X'', binary BLOB NOT NULL DEFAULT X'', result_hash TEXT NOT NULL DEFAULT ''
+ result BLOB NOT NULL DEFAULT X'', result_hash TEXT NOT NULL DEFAULT '',
+ spool_path TEXT NOT NULL DEFAULT '', binary_sha256 TEXT NOT NULL DEFAULT '', binary_size INTEGER NOT NULL DEFAULT 0
  );
  CREATE UNIQUE INDEX IF NOT EXISTS demo_jobs_active ON demo_jobs(demo_id) WHERE state IN ('queued','picked','ready');
  CREATE TABLE IF NOT EXISTS demo_job_outbox (job_id TEXT PRIMARY KEY, source BLOB NOT NULL);`)
+	if err != nil {
+		return err
+	}
+	for _, column := range []struct{ name, ddl string }{
+		{"spool_path", "TEXT NOT NULL DEFAULT ''"}, {"binary_sha256", "TEXT NOT NULL DEFAULT ''"}, {"binary_size", "INTEGER NOT NULL DEFAULT 0"},
+	} {
+		var n int
+		if err := s.db.QueryRow(`SELECT count(*) FROM pragma_table_info('demo_jobs') WHERE name=?`, column.name).Scan(&n); err != nil {
+			return err
+		}
+		if n == 0 {
+			if _, err := s.db.Exec(`ALTER TABLE demo_jobs ADD COLUMN ` + column.name + ` ` + column.ddl); err != nil {
+				return err
+			}
+		}
+	}
+	var legacy int
+	if err := s.db.QueryRow(`SELECT count(*) FROM pragma_table_info('demo_jobs') WHERE name='binary'`).Scan(&legacy); err != nil {
+		return err
+	}
+	if legacy != 0 {
+		// Pre-spool ready rows have no durable local output and fail recovery.
+		_, err = s.db.Exec(`ALTER TABLE demo_jobs DROP COLUMN binary`)
+	}
 	return err
 }
 
@@ -189,6 +214,7 @@ func (s *Server) enqueueDemo(ctx context.Context, d DemoRow, src demobuild.Sourc
 	if err != nil {
 		return job, err
 	}
+	s.signalDemoJobs()
 	if err := s.flushDemoOutbox(ctx, job.ID); err != nil {
 		log.Printf("console: demo outbox pending: %v", err)
 	}
@@ -272,11 +298,14 @@ func (s *Server) DispatchDemoChanges(ctx context.Context, scopes []string) error
 			continue
 		}
 		wire, _, err := s.cfg.Releases.Get(ctx, demoJobKey(r.Job))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
 		if err != nil {
 			return err
 		}
 		if !bytes.Equal(wire, r.Wire) {
-			return errDemoJob
+			continue
 		}
 		s.wakeDemoBox(r.Job.Box)
 	}
@@ -330,87 +359,10 @@ func (s *Server) pickupDemo(ctx context.Context, id string, attempt uint32, flee
 		}
 		return tx.Commit()
 	})
+	if err == nil {
+		s.signalDemoJobs()
+	}
 	return wire, err
-}
-
-// acceptDemoResult's path is console-local. The HTTP door creates it from
-// bounded multipart bytes; no JSON field can set it.
-func (s *Server) acceptDemoResult(ctx context.Context, j demobuild.Job, result demobuild.Result) error {
-	var binary []byte
-	if result.BinaryPath != "" {
-		f, err := os.Open(result.BinaryPath)
-		if err != nil {
-			return err
-		}
-		defer f.Close()
-		info, err := f.Stat()
-		if err != nil {
-			return err
-		}
-		if !info.Mode().IsRegular() || info.Size() > demobuild.BinaryMaxBytes {
-			return errDemoJob
-		}
-		binary, err = io.ReadAll(io.LimitReader(f, demobuild.BinaryMaxBytes+1))
-		if err != nil {
-			return err
-		}
-	}
-	return s.storeDemoResult(ctx, j, result, binary)
-}
-func (s *Server) storeDemoResult(ctx context.Context, j demobuild.Job, result demobuild.Result, binary []byte) error {
-	if result.JobID != j.ID || result.Attempt != j.Attempt || result.SourceSHA256 != j.SourceSHA256 || result.BundleSHA256 != j.BundleSHA256 || len(binary) > demobuild.BinaryMaxBytes || result.BinarySize != int64(len(binary)) {
-		return errDemoJob
-	}
-	sum := sha256.Sum256(binary)
-	if result.BinarySHA256 != hex.EncodeToString(sum[:]) {
-		return errDemoJob
-	}
-	raw, err := json.Marshal(result)
-	if err != nil || len(raw) > 64*1024 {
-		return errDemoJob
-	}
-	digest := sha256.Sum256(raw)
-	hash := hex.EncodeToString(digest[:])
-	return s.withDemoLocked(ctx, j.DemoID, func(_ DemoRow, _ AppLife) error {
-		tx, err := s.store.demoTx(ctx)
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback()
-		d, life, err := demoJobLife(ctx, tx, j.DemoID)
-		if err != nil {
-			return err
-		}
-		r, err := scanDemoJob(tx.QueryRowContext(ctx, `SELECT job,wire,state,result,result_hash,result_by FROM demo_jobs WHERE id=?`, j.ID))
-		if err != nil {
-			return err
-		}
-		if !demoJobMatches(d, life, j) || j != r.Job {
-			return errDemoJob
-		}
-		if r.ResultHash != "" {
-			if r.ResultHash == hash {
-				return nil
-			}
-			return errDemoJob
-		}
-		if r.State != "picked" || time.Now().UnixNano() >= r.ResultBy {
-			return errDemoJob
-		}
-		state := "ready"
-		if len(binary) == 0 {
-			state = "failed"
-		}
-		if _, err = tx.ExecContext(ctx, `UPDATE demo_jobs SET state=?,result=?,binary=?,result_hash=? WHERE id=?`, state, raw, binary, hash, j.ID); err != nil {
-			return err
-		}
-		if state == "failed" {
-			if _, err = tx.ExecContext(ctx, `UPDATE demo_apps SET active_job_id='' WHERE demo_id=? AND active_job_id=?`, j.DemoID, j.ID); err != nil {
-				return err
-			}
-		}
-		return tx.Commit()
-	})
 }
 
 // ReconcileDemoJobs uses SQL, including apps without routes. Restart fails
@@ -419,28 +371,10 @@ func (s *Server) ReconcileDemoJobs(ctx context.Context, restart bool) error {
 	if !s.cfg.Demo.Enabled {
 		return nil
 	}
-	tx, err := s.store.demoTx(ctx)
-	if err != nil {
+	if err := s.reconcileDemoJobState(ctx, restart); err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	now := time.Now().UnixNano()
-	_, err = tx.ExecContext(ctx, `UPDATE demo_jobs SET state='failed' WHERE
- (state='queued' AND deadline<=?) OR (state='picked' AND (? OR result_by<=?)) OR
- (state IN ('queued','picked','ready') AND NOT EXISTS (
- SELECT 1 FROM demo_apps d JOIN apps a ON a.account_id=d.account_id AND a.app=d.app
- WHERE d.demo_id=demo_jobs.demo_id AND d.generation=demo_jobs.generation AND d.active_job_id=demo_jobs.id
- AND d.state='anonymous' AND d.purged_at=0 AND a.demo_id=d.demo_id AND a.deleted_at=0 AND a.restoring=0 AND a.expires_at>?))`, now, restart, now, time.Now().Unix())
-	if err != nil {
-		return err
-	}
-	if _, err = tx.ExecContext(ctx, `DELETE FROM demo_job_outbox WHERE job_id IN (SELECT id FROM demo_jobs WHERE state='failed')`); err != nil {
-		return err
-	}
-	if _, err = tx.ExecContext(ctx, `UPDATE demo_apps SET active_job_id='' WHERE active_job_id IN (SELECT id FROM demo_jobs WHERE state='failed')`); err != nil {
-		return err
-	}
-	if err = tx.Commit(); err != nil {
+	if err := s.cleanDemoSpools(ctx, restart); err != nil {
 		return err
 	}
 	rows, err := s.store.db.QueryContext(ctx, `SELECT job_id FROM demo_job_outbox ORDER BY job_id`)
@@ -507,30 +441,61 @@ func (s *Server) ObserveDemoJobs(ctx context.Context, watch *release.ChangeWatch
 	return nil
 }
 
-// RunDemoJobs reconciles SQL deadlines and observes the shared watch. Its only
-// bucket writes are pending outbox retries; unchanged idle ticks read no objects.
+// RunDemoJobs observes the existing watch and schedules only pending deadlines.
+// Outbox retry/recovery belongs to the existing console backstop.
 func (s *Server) RunDemoJobs(ctx context.Context, watch *release.ChangeWatch) {
 	if !s.cfg.Demo.Enabled {
 		return
 	}
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
+	defer s.closeDemoPeers()
+	wake := s.demoJobsWake()
 	for {
+		var changed <-chan struct{}
+		if watch != nil {
+			changed = watch.Changes()
+		}
+		if err := s.ObserveDemoJobs(ctx, watch); err != nil {
+			log.Printf("console: demo changes: %v", err)
+		}
+		var next sql.NullInt64
+		err := s.store.db.QueryRowContext(ctx, `SELECT min(CASE state WHEN 'queued' THEN deadline ELSE result_by END) FROM demo_jobs WHERE state IN ('queued','picked')`).Scan(&next)
+		var timer *time.Timer
+		var due <-chan time.Time
+		if err == nil && next.Valid {
+			timer = time.NewTimer(max(time.Until(time.Unix(0, next.Int64)), time.Millisecond))
+			due = timer.C
+		}
 		select {
 		case <-ctx.Done():
-			s.closeDemoPeers()
+			if timer != nil {
+				timer.Stop()
+			}
 			return
-		case <-ticker.C:
-			pass, cancel := context.WithTimeout(ctx, 10*time.Second)
-			if err := s.ReconcileDemoJobs(pass, false); err != nil {
-				log.Printf("console: demo jobs: %v", err)
+		case <-wake:
+		case <-changed:
+		case <-due:
+			if err := s.reconcileDemoJobState(ctx, false); err != nil {
+				log.Printf("console: demo deadlines: %v", err)
 			}
-			if err := s.ObserveDemoJobs(pass, watch); err != nil {
-				log.Printf("console: demo changes: %v", err)
-			}
-			s.revalidateDemoPeers()
-			cancel()
 		}
+		if timer != nil {
+			timer.Stop()
+		}
+	}
+}
+
+func (s *Server) demoJobsWake() chan struct{} {
+	s.demoJobs.mu.Lock()
+	defer s.demoJobs.mu.Unlock()
+	if s.demoJobs.wake == nil {
+		s.demoJobs.wake = make(chan struct{}, 1)
+	}
+	return s.demoJobs.wake
+}
+func (s *Server) signalDemoJobs() {
+	select {
+	case s.demoJobsWake() <- struct{}{}:
+	default:
 	}
 }
 

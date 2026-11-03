@@ -21,6 +21,7 @@ const (
 	QueueLimit   = 16
 	PickupWindow = 30 * time.Second
 	BuildWindow  = 180 * time.Second
+	ClockSkew    = 5 * time.Second
 	ResultGrace  = 15 * time.Second
 	MaxJobWire   = 8192
 	jobDomain    = "carlos demo-build v1\n"

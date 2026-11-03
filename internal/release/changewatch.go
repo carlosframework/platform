@@ -41,6 +41,7 @@ type ChangeWatch struct {
 	// poll gives up when its context ends instead of inheriting the hang.
 	pollSem chan struct{}
 
+	changed chan struct{}
 	mu      sync.Mutex // guards the fields below; never held across I/O
 	usable  bool
 	etag    string            // etag of the last good index body ("" when it was absent)
@@ -99,6 +100,10 @@ func (w *ChangeWatch) Poll(ctx context.Context) (moved []string, err error) {
 	}
 	if !changed {
 		w.mu.Lock()
+		if !w.usable && w.changed != nil {
+			close(w.changed)
+			w.changed = nil
+		}
 		w.usable = true // same bytes as the last good body, which are the last good observation
 		w.mu.Unlock()
 		return nil, nil
@@ -131,9 +136,14 @@ func (w *ChangeWatch) adopt(idx ChangeIndex, etag string) []string {
 		}
 	}
 	sort.Strings(moved)
+	wasUsable := w.usable
 	w.entries = idx.Entries
 	w.etag = etag
 	w.usable = true
+	if (len(moved) > 0 || !wasUsable) && w.changed != nil {
+		close(w.changed)
+		w.changed = nil
+	}
 	return moved
 }
 
@@ -235,4 +245,15 @@ func (g *ReadGate) Mark(scope string, gen uint64, now time.Time, ok bool) {
 	g.mu.Lock()
 	g.marks[scope] = gateMark{gen: gen, at: now, ok: ok}
 	g.mu.Unlock()
+}
+
+// Changes closes when a poll observes movement or restores usability. Each consumer takes its own
+// snapshot before reading Observed; no subscriber owns or adds polling.
+func (w *ChangeWatch) Changes() <-chan struct{} {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.changed == nil {
+		w.changed = make(chan struct{})
+	}
+	return w.changed
 }

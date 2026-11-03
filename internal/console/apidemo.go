@@ -243,7 +243,7 @@ func (s *Server) registerDemoRoutes() {
 		return
 	}
 	s.registerRoute("POST /api/demo/apps", s.handleDemoPublish)
-	s.registerRoute("GET /api/box/demo-builds", s.handleDemoBuildStream)
+	s.registerRoute("GET "+demoBuildStreamPath, s.handleDemoBuildStream)
 	s.registerRoute("POST /api/box/demo-builds/{jobID}/pickup", s.handleDemoPickup)
 	s.registerRoute("POST /api/box/demo-builds/{jobID}/result", s.handleDemoResult)
 	s.registerRoute("GET /api/demo/jobs/{jobID}", s.handleDemoStatus)
@@ -372,7 +372,7 @@ func (s *Server) handleDemoPublish(w http.ResponseWriter, r *http.Request) {
 	}
 	// Check writer authority and a connected, root-ready worker before reserving
 	// the anonymous name. No weaker fallback is available.
-	if _, refused := s.policyWriter(r.Context()); refused != nil || len(s.demoEligiblePeers()) == 0 {
+	if !s.policyHeld() || len(s.demoEligiblePeers()) == 0 {
 		demoError(w, errDemoJob)
 		return
 	}

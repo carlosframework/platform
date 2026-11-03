@@ -126,7 +126,7 @@ func (w *Worker) Readiness(ctx context.Context) (WorkerReady, error) {
 
 func (w *Worker) validate(wire []byte) (Job, error) {
 	j, err := VerifyJob(w.pub, wire, time.Now())
-	if err != nil || time.Until(j.Deadline) > BuildWindow || j.Box != w.box || j.BundleSHA256 != w.digest {
+	if err != nil || time.Until(j.Deadline) > BuildWindow+ClockSkew || j.Box != w.box || j.BundleSHA256 != w.digest {
 		return Job{}, ErrJob
 	}
 	d := demo.Descriptor{ID: j.DemoID, Host: j.Host, Lifetime: j.Lifetime, ExpiresAt: j.Deadline.Unix()}

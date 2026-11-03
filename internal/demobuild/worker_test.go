@@ -43,7 +43,7 @@ func (r neverRead) Read([]byte) (int, error) {
 }
 
 func TestDemoBuildWrongGrant(t *testing.T) {
-	for _, mutate := range []func(*Job){func(j *Job) { j.Account = "other" }, func(j *Job) { j.Box = "box-2" }, func(j *Job) { j.Fleet = "other" }, func(j *Job) { j.Host = "bright-otter-42.other.example.com" }, func(j *Job) { j.BundleSHA256 = strings.Repeat("c", 64) }, func(j *Job) { j.Deadline = time.Now().Add(181 * time.Second) }} {
+	for _, mutate := range []func(*Job){func(j *Job) { j.Account = "other" }, func(j *Job) { j.Box = "box-2" }, func(j *Job) { j.Fleet = "other" }, func(j *Job) { j.Host = "bright-otter-42.other.example.com" }, func(j *Job) { j.BundleSHA256 = strings.Repeat("c", 64) }, func(j *Job) { j.Deadline = time.Now().Add(BuildWindow + ClockSkew + time.Second) }} {
 		w, j, priv, _ := workerFixture(t)
 		mutate(&j)
 		wire, err := SignJob(priv, j)
@@ -158,5 +158,20 @@ func TestDemoBuildSourceHash(t *testing.T) {
 	wire, _ := SignJob(priv, j)
 	if _, err := w.Build(t.Context(), wire, bytes.NewReader(src)); err == nil {
 		t.Fatal("accepted different source")
+	}
+}
+
+func TestDemoBuildGrantClockSkew(t *testing.T) {
+	w, j, key, _ := workerFixture(t)
+	for _, extra := range []time.Duration{time.Second, 10 * time.Second} {
+		j.Deadline = time.Now().Add(BuildWindow + extra)
+		wire, err := SignJob(key, j)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = w.GrantDeadline(wire)
+		if (err == nil) != (extra == time.Second) {
+			t.Fatalf("skew=%s error=%v", extra, err)
+		}
 	}
 }

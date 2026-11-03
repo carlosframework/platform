@@ -15,6 +15,8 @@ import (
 	"golang.org/x/net/websocket"
 )
 
+const demoBuildStreamPath = "/api/box/demo-builds"
+
 type demoPeer struct {
 	name, token string
 	ready       demobuild.WorkerReady
@@ -118,7 +120,7 @@ func (s *Server) handleDemoBuildStream(w http.ResponseWriter, r *http.Request) {
 		if demobuild.DecodeMessage(raw, &ready) != nil || !ready.Valid() {
 			return
 		}
-		p := &demoPeer{name: name, token: token, ready: ready, seen: time.Now(), wake: make(chan struct{}, 1), ws: ws, reconcile: true}
+		p := &demoPeer{name: name, token: token, ready: ready, seen: time.Now(), wake: make(chan struct{}, 1), ws: ws}
 		s.demoJobs.mu.Lock()
 		if !s.demoPeerOK(p) {
 			s.demoJobs.mu.Unlock()
@@ -315,7 +317,7 @@ func (s *Server) handleDemoResult(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	spool, err := os.CreateTemp("", "carlos-demo-output-*")
+	spool, err := s.newDemoSpool()
 	if err != nil {
 		http.NotFound(w, r)
 		return

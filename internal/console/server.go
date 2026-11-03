@@ -2314,7 +2314,7 @@ func consolePerfSkip(r *http.Request) bool {
 	switch {
 	case p == "/healthz", strings.HasPrefix(p, "/static/"):
 		return true
-	case strings.HasPrefix(p, interactive.AttachPathPrefix), strings.HasPrefix(p, interactive.RunAttachPathPrefix):
+	case p == demoBuildStreamPath, strings.HasPrefix(p, interactive.AttachPathPrefix), strings.HasPrefix(p, interactive.RunAttachPathPrefix):
 		return true
 	case r.Method == http.MethodGet && strings.HasPrefix(p, "/api/cli/apps/") &&
 		strings.HasSuffix(p, "/interactive") && strings.Contains(p, "/instances/"):

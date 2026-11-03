@@ -12,6 +12,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"github.com/carlosframework/platform/internal/edge"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -562,6 +564,9 @@ func TestDemoJobStreamReplayAndRevocation(t *testing.T) {
 			if err := websocket.JSON.Receive(ws, &msg); err != nil {
 				t.Fatal(err)
 			}
+			if msg.Reconcile {
+				t.Fatal("reconnect requested an unsolicited full pass")
+			}
 			if len(msg.Job) > 0 {
 				return msg.Job
 			}
@@ -666,8 +671,11 @@ func TestDemoJobDurableResultSurvivesRestart(t *testing.T) {
 	if err != nil || row.State != "ready" {
 		t.Fatalf("durable result lost: %+v %v", row, err)
 	}
-	var binary []byte
-	if err := s.store.db.QueryRow(`SELECT binary FROM demo_jobs WHERE id=?`, j.ID).Scan(&binary); err != nil || !bytes.Equal(binary, output) {
+	var path string
+	if err := s.store.db.QueryRow(`SELECT spool_path FROM demo_jobs WHERE id=?`, j.ID).Scan(&path); err != nil {
+		t.Fatal(err)
+	}
+	if binary, err := os.ReadFile(path); err != nil || !bytes.Equal(binary, output) {
 		t.Fatal("output not durable")
 	}
 	if err := s.storeDemoResult(t.Context(), picked.Job, result, output); err != nil {
@@ -755,5 +763,426 @@ func TestDemoJobPlacementCountsPendingAndPublished(t *testing.T) {
 	_, fourth := reserveDemoJob(t, s)
 	if fourth.Box != "box" {
 		t.Fatal("draining box received new work")
+	}
+}
+
+func TestDemoJobsIdleNoWrites(t *testing.T) {
+	s, store := demoJobServer(t)
+	changes := func() int64 {
+		t.Helper()
+		var n int64
+		if err := s.store.db.QueryRow(`SELECT total_changes()`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	before, requests := changes(), store.requests()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { defer close(done); s.RunDemoJobs(ctx, nil) }()
+	defer func() { cancel(); <-done }()
+	for range 5 {
+		if err := s.ReconcileDemoJobs(t.Context(), false); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(2100 * time.Millisecond)
+	if got := changes() - before; got != 0 {
+		t.Errorf("idle database writes=%d", got)
+	}
+	if got := store.requests() - requests; got != 0 {
+		t.Errorf("idle store requests=%d", got)
+	}
+}
+
+func TestDemoBuildStreamExemptions(t *testing.T) {
+	for _, path := range []string{"/api/box/demo-builds", "/api/box/demo-builds/job/pickup", "/api/box/demo-builds/job/result"} {
+		want := path == "/api/box/demo-builds"
+		if got := lifetimesExempt(path); got != want {
+			t.Errorf("lifetimesExempt(%s)=%v", path, got)
+		}
+		if got := consolePerfSkip(httptest.NewRequest("GET", path, nil)); got != want {
+			t.Errorf("consolePerfSkip(%s)=%v", path, got)
+		}
+	}
+}
+
+func TestDemoJobSpoolRecovery(t *testing.T) {
+	for _, damage := range []string{"none", "missing", "corrupt", "published", "failed"} {
+		t.Run(damage, func(t *testing.T) {
+			s, _ := demoJobServer(t)
+			_, j := reserveDemoJob(t, s)
+			if _, err := s.pickupDemo(t.Context(), j.ID, j.Attempt, j.Fleet, j.Box); err != nil {
+				t.Fatal(err)
+			}
+			row, err := s.readDemoJob(t.Context(), j.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			output := []byte("bounded binary output")
+			sum := sha256.Sum256(output)
+			result := demobuild.Result{JobID: j.ID, Attempt: j.Attempt, SourceSHA256: j.SourceSHA256, BundleSHA256: j.BundleSHA256, BinarySize: int64(len(output)), BinarySHA256: hex.EncodeToString(sum[:])}
+			if err := s.storeDemoResult(t.Context(), row.Job, result, output); err != nil {
+				t.Fatal(err)
+			}
+			var path, digest string
+			var size int64
+			if err := s.store.db.QueryRow(`SELECT spool_path,binary_sha256,binary_size FROM demo_jobs WHERE id=?`, j.ID).Scan(&path, &digest, &size); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(path)
+			if err != nil || !bytes.Equal(data, output) || digest != result.BinarySHA256 || size != result.BinarySize {
+				t.Fatalf("spool mismatch: %q %v", data, err)
+			}
+			var blobs int
+			if err := s.store.db.QueryRow(`SELECT count(*) FROM pragma_table_info('demo_jobs') WHERE name='binary'`).Scan(&blobs); err != nil || blobs != 0 {
+				t.Fatalf("binary BLOB column retained: %d %v", blobs, err)
+			}
+			orphan := path + ".orphan"
+			if err := os.WriteFile(orphan, output, 0600); err != nil {
+				t.Fatal(err)
+			}
+			switch damage {
+			case "missing":
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+			case "corrupt":
+				if err := os.WriteFile(path, []byte("corrupt"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "published", "failed":
+				if _, err := s.store.db.Exec(`UPDATE demo_jobs SET state=? WHERE id=?`, damage, j.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s = reopenDemoJobs(t, s)
+			if err := s.ReconcileDemoJobs(t.Context(), true); err != nil {
+				t.Fatal(err)
+			}
+			got, err := s.readDemoJob(t.Context(), j.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "ready"
+			if damage == "published" {
+				want = "published"
+			} else if damage != "none" {
+				want = "failed"
+			}
+			if got.State != want {
+				t.Fatalf("state=%s want %s", got.State, want)
+			}
+			if _, err := os.Stat(orphan); !os.IsNotExist(err) {
+				t.Fatalf("orphan retained: %v", err)
+			}
+			_, err = os.Stat(path)
+			if damage == "none" && err != nil {
+				t.Fatal(err)
+			}
+			if damage != "none" && !os.IsNotExist(err) {
+				t.Fatalf("terminal spool retained: %v", err)
+			}
+		})
+	}
+}
+
+// Test-only bridge for existing byte fixtures; production receives a spool.
+func (s *Server) storeDemoResult(ctx context.Context, j demobuild.Job, result demobuild.Result, binary []byte) error {
+	f, err := s.newDemoSpool()
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	if _, err = f.Write(binary); err != nil {
+		return err
+	}
+	if err = f.Close(); err != nil {
+		return err
+	}
+	result.BinaryPath = f.Name()
+	return s.acceptDemoResult(ctx, j, result)
+}
+
+func TestDemoJobBoxRouting(t *testing.T) {
+	s, _ := demoJobServer(t)
+	_, j := reserveDemoJob(t, s)
+	backend := httptest.NewServer(s.mux)
+	defer backend.Close()
+	reg, err := registry.Open(s.cfg.Registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reg.Close()
+	if err := reg.Upsert(registry.Route{Host: "127.0.0.1", Kind: "service", Addr: backend.Listener.Addr().String(), Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	e, err := edge.New(reg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.EnableTunnels(edge.NewTunnelHub("tunnel.example.com", nil))
+	front := httptest.NewServer(e)
+	defer front.Close()
+	headers := http.Header{"Authorization": {"Bearer worker-token"}, "Carlos-Tunnel-Name": {"demo/box"}}
+	for _, path := range []string{"/api/box/demo-builds", "/api/box/demo-builds/" + j.ID + "/pickup", "/api/box/demo-builds/" + j.ID + "/result"} {
+		req, _ := http.NewRequestWithContext(t.Context(), "GET", front.URL+path, nil)
+		req.Host = "tunnel.example.com"
+		req.Header = headers.Clone()
+		res, err := front.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != 404 {
+			t.Fatalf("tunnel %s status=%d", path, res.StatusCode)
+		}
+	}
+	wsURL, _ := interactive.WebSocketURL(front.URL + "/api/box/demo-builds")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	ws, err := interactive.DialFrame(ctx, wsURL, front.URL, headers, demobuild.MaxJobWire*2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.Close()
+	if err := websocket.JSON.Send(ws, s.demoJobs.peers["box"].ready); err != nil {
+		t.Fatal(err)
+	}
+	ws.SetReadDeadline(time.Now().Add(3 * time.Second))
+	var msg demobuild.StreamMessage
+	for len(msg.Job) == 0 {
+		if err := websocket.JSON.Receive(ws, &msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	job, err := demobuild.VerifyJob(s.cfg.ReleasePub, msg.Job, time.Now())
+	if err != nil || job.ID != j.ID {
+		t.Fatalf("stream job=%+v %v", job, err)
+	}
+	post := func(path, ct string, body []byte, want int) []byte {
+		t.Helper()
+		req, _ := http.NewRequestWithContext(ctx, "POST", front.URL+path, bytes.NewReader(body))
+		req.Header = headers.Clone()
+		req.Header.Set("Content-Type", ct)
+		res, err := front.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		raw, err := io.ReadAll(res.Body)
+		if err != nil || res.StatusCode != want {
+			t.Fatalf("%s status=%d error=%v body=%s", path, res.StatusCode, err, raw)
+		}
+		return raw
+	}
+	prefix := "/api/box/demo-builds/" + j.ID
+	wire := post(prefix+"/pickup", "application/json", []byte(`{"attempt":1}`), 200)
+	picked, err := demobuild.VerifyJob(s.cfg.ReleasePub, wire, time.Now())
+	if err != nil || picked.ID != j.ID {
+		t.Fatal("pickup grant", err)
+	}
+	output := []byte("output")
+	sum := sha256.Sum256(output)
+	result := demobuild.Result{JobID: j.ID, Attempt: j.Attempt, SourceSHA256: j.SourceSHA256, BundleSHA256: j.BundleSHA256, BinarySHA256: hex.EncodeToString(sum[:]), BinarySize: int64(len(output))}
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	part, _ := mw.CreateFormField("metadata")
+	if err := json.NewEncoder(part).Encode(result); err != nil {
+		t.Fatal(err)
+	}
+	part, _ = mw.CreateFormFile("binary", "app")
+	part.Write(output)
+	mw.Close()
+	post(prefix+"/result", mw.FormDataContentType(), body.Bytes(), 204)
+	row, err := s.readDemoJob(t.Context(), j.ID)
+	if err != nil || row.State != "ready" {
+		t.Fatalf("routed result not ready: %+v %v", row, err)
+	}
+}
+
+func TestDemoJobAnonymousDoesNotAcquireLease(t *testing.T) {
+	s, _ := demoJobServer(t)
+	lease := &fakePolicyLeaser{}
+	s.cfg.Bucket = "deployment"
+	s.cfg.PolicyLease = lease.leaser
+	defer s.ReleasePolicyWriter(context.Background())
+	r := httptest.NewRequest("POST", "/api/demo/apps", bytes.NewReader(demoHTTPSource(t)))
+	r.RemoteAddr = "192.0.2.1:1"
+	r.Header.Set("Content-Type", "application/gzip")
+	out := newDemoRecorder()
+	s.mux.ServeHTTP(out, r)
+	if calls := lease.callCount(); calls != 0 {
+		t.Fatalf("anonymous request acquired lease: %d", calls)
+	}
+	if out.Code != 503 {
+		t.Fatalf("unheld writer accepted: %d", out.Code)
+	}
+}
+
+func TestDemoJobsDispatchSkipsUndeliverableScope(t *testing.T) {
+	for _, missing := range []bool{false, true} {
+		s, store := demoJobServer(t)
+		d, j := reserveDemoJob(t, s)
+		if missing {
+			if err := store.Store.Delete(t.Context(), demoJobKey(j)); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			_, tag, err := store.Store.Get(t.Context(), demoJobKey(j))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.Store.Put(t.Context(), demoJobKey(j), []byte("mismatch"), tag); err != nil {
+				t.Fatal(err)
+			}
+		}
+		scope := "apps/" + d.AccountSqid + "/" + d.App
+		raw, _ := json.Marshal(release.ChangeIndex{Schema: 1, Entries: map[string]uint64{scope: 1}})
+		if _, err := store.Store.Put(t.Context(), release.ChangeIndexKey, raw, ""); err != nil {
+			t.Fatal(err)
+		}
+		watch := release.NewChangeWatch(store)
+		if _, err := watch.Poll(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		before := store.requests()
+		for range 3 {
+			if err := s.ObserveDemoJobs(t.Context(), watch); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := store.requests() - before; got != 1 {
+			t.Fatalf("undeliverable scope reads=%d", got)
+		}
+	}
+}
+
+func TestDemoJobsEventDispatch(t *testing.T) {
+	s, store := demoJobServer(t)
+	peer := s.demoJobs.peers["box"]
+	d, j := reserveDemoJob(t, s)
+	select {
+	case <-peer.wake:
+	default:
+		t.Fatal("outbox write did not wake stream")
+	}
+	watch := release.NewChangeWatch(store)
+	if _, err := watch.Poll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { defer close(done); s.RunDemoJobs(ctx, watch) }()
+	defer func() { cancel(); <-done }()
+	scope := "apps/" + d.AccountSqid + "/" + d.App
+	raw, _ := json.Marshal(release.ChangeIndex{Schema: 1, Entries: map[string]uint64{scope: 1}})
+	if _, err := store.Store.Put(t.Context(), release.ChangeIndexKey, raw, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := watch.Poll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-peer.wake:
+	case <-time.After(time.Second):
+		t.Fatal("existing watch movement did not dispatch promptly")
+	}
+	// Only pending work schedules a timer; expiration releases its active slot.
+	if _, err := s.store.db.Exec(`UPDATE demo_jobs SET deadline=? WHERE id=?`, time.Now().Add(50*time.Millisecond).UnixNano(), j.ID); err != nil {
+		t.Fatal(err)
+	}
+	s.signalDemoJobs()
+	until := time.Now().Add(time.Second)
+	for {
+		row, err := s.readDemoJob(t.Context(), j.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if row.State == "failed" {
+			break
+		}
+		if time.Now().After(until) {
+			t.Fatal("pending deadline did not fail queued job")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestDemoJobSpoolBoundsAndTerminalCleanup(t *testing.T) {
+	s, _ := demoJobServer(t)
+	_, j := reserveDemoJob(t, s)
+	if _, err := s.pickupDemo(t.Context(), j.ID, j.Attempt, j.Fleet, j.Box); err != nil {
+		t.Fatal(err)
+	}
+	picked, err := s.readDemoJob(t.Context(), j.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := s.newDemoSpool()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	if err := f.Truncate(demobuild.BinaryMaxBytes + 1); err != nil {
+		t.Fatal(err)
+	}
+	result := demobuild.Result{JobID: j.ID, Attempt: j.Attempt, SourceSHA256: j.SourceSHA256, BundleSHA256: j.BundleSHA256, BinaryPath: f.Name(), BinarySize: demobuild.BinaryMaxBytes + 1}
+	if err := s.acceptDemoResult(t.Context(), picked.Job, result); err == nil {
+		t.Fatal("oversize spool accepted")
+	}
+	output := []byte("output")
+	sum := sha256.Sum256(output)
+	result.BinarySize = int64(len(output))
+	result.BinarySHA256 = hex.EncodeToString(sum[:])
+	if err := s.storeDemoResult(t.Context(), picked.Job, result, output); err != nil {
+		t.Fatal(err)
+	}
+	var path string
+	if err := s.store.db.QueryRow(`SELECT spool_path FROM demo_jobs WHERE id=?`, j.ID).Scan(&path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.store.db.Exec(`UPDATE demo_jobs SET state='published' WHERE id=?`, j.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReconcileDemoJobs(t.Context(), false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("published spool retained: %v", err)
+	}
+}
+
+func TestDemoJobLegacyBlobRecovery(t *testing.T) {
+	s, _ := demoJobServer(t)
+	_, j := reserveDemoJob(t, s)
+	// Reconstruct the pre-spool table shape in a disposable console DB.
+	for _, stmt := range []string{
+		`ALTER TABLE demo_jobs ADD COLUMN binary BLOB NOT NULL DEFAULT X''`,
+		`ALTER TABLE demo_jobs DROP COLUMN spool_path`,
+		`ALTER TABLE demo_jobs DROP COLUMN binary_sha256`,
+		`ALTER TABLE demo_jobs DROP COLUMN binary_size`,
+	} {
+		if _, err := s.store.db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.store.db.Exec(`UPDATE demo_jobs SET state='ready',binary=? WHERE id=?`, []byte("legacy output"), j.ID); err != nil {
+		t.Fatal(err)
+	}
+	s = reopenDemoJobs(t, s)
+	if err := s.ReconcileDemoJobs(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
+	row, err := s.readDemoJob(t.Context(), j.ID)
+	if err != nil || row.State != "failed" {
+		t.Fatalf("legacy ready row retained: %+v %v", row, err)
+	}
+	var n int
+	if err := s.store.db.QueryRow(`SELECT count(*) FROM pragma_table_info('demo_jobs') WHERE name='binary'`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("legacy blob column=%d: %v", n, err)
 	}
 }
