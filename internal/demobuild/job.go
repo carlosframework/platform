@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	_ "embed"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -130,3 +131,44 @@ func strictJobJSON(b []byte, v any) error {
 	}
 	return nil
 }
+
+// WorkerReady is reported over an authenticated box stream only after root
+// verifies its bundle and isolation contract. Slots is the root build budget.
+type WorkerReady struct {
+	Capability   string `json:"capability"`
+	GOARCH       string `json:"goarch"`
+	BundleSHA256 string `json:"bundle_sha256"`
+	Slots        int    `json:"slots"`
+}
+
+func (r WorkerReady) Valid() bool {
+	return r.Capability == "anonymous-demo-v1" && r.GOARCH == "arm64" && ValidDigest(r.BundleSHA256) && r.Slots >= 1 && r.Slots <= 4
+}
+
+// BuildOutput is the bounded root builder response. The worker never executes it.
+type BuildOutput struct {
+	Binary      []byte       `json:"binary"`
+	SHA256      string       `json:"sha256"`
+	Diagnostics []Diagnostic `json:"diagnostics"`
+}
+
+// StreamMessage carries signed work or a reconciliation hint. Hints grant no
+// authority: the existing pass verifies the policies and records it reads.
+type StreamMessage struct {
+	Job       []byte `json:"job,omitempty"`
+	Reconcile bool   `json:"reconcile,omitempty"`
+}
+
+// DecodeMessage bounds and strictly decodes transport metadata, rejecting
+// duplicate keys and paths or execution options absent from the schema.
+func DecodeMessage(b []byte, v any) error {
+	if len(b) > 64*1024 {
+		return ErrJob
+	}
+	return strictJobJSON(b, v)
+}
+
+//go:embed toolchain.lock.json
+var demoLockJSON string
+
+func DefaultLock() (Lock, error) { return ReadLock(strings.NewReader(demoLockJSON)) }

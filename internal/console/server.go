@@ -984,6 +984,7 @@ type Config struct {
 type Server struct {
 	demoAdmission demoAdmissionCache
 	demoStatus    demoStatusLimiter
+	demoJobs      demoJobHub
 	purchaseWake  chan struct{}
 
 	// manifestSeen is the sqids whose accounts/<sqid>/account.json this

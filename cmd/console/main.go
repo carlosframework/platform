@@ -681,9 +681,16 @@ func serve() {
 	var edgesWatch *release.ChangeWatch
 	if v, w := armChangeIndex(os.Getenv, cfg.HostClaim, rel); v != nil {
 		srv.SetRecordView(v)
-		go recordViewBackstopLoop(context.Background(), v)
+		go recordViewBackstopLoop(context.Background(), v, srv)
 		edgesWatch = w
 	}
+	recoveryCtx, recoveryCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	recoveryErr := srv.ReconcileDemoJobs(recoveryCtx, true)
+	recoveryCancel()
+	if recoveryErr != nil {
+		log.Fatalf("console: demo job recovery: %v", recoveryErr)
+	}
+	go srv.RunDemoJobs(context.Background(), edgesWatch)
 	// The region labels' name map (region labels spec §3.2): one edges read
 	// at start, then at most every 10 minutes on a generation change, else
 	// every 30 (±10%).
@@ -1820,11 +1827,19 @@ func armChangeIndex(getenv func(string) string, hostClaim bool, rel release.Stor
 // start and every release.ChangeIndexBackstop, jittered by +-10%, each
 // bounded by recordViewWalkTimeout. A failed rebuild leaves the view unable
 // to vouch, so the sweeps walk the bucket until one succeeds.
-func recordViewBackstopLoop(ctx context.Context, v *provision.RecordView) {
+func recordViewBackstopLoop(ctx context.Context, v *provision.RecordView, servers ...*console.Server) {
 	for {
 		rctx, cancel := context.WithTimeout(ctx, recordViewWalkTimeout)
 		if err := v.Rebuild(rctx); err != nil {
 			log.Printf("console: record view backstop: %v", err)
+		}
+		for _, srv := range servers {
+			if err := srv.ReconcileDemoJobs(rctx, false); err != nil {
+				log.Printf("console: demo backstop: %v", err)
+			}
+			if err := srv.ObserveDemoJobs(rctx, v.Watch()); err != nil {
+				log.Printf("console: demo backstop changes: %v", err)
+			}
 		}
 		cancel()
 		b := release.ChangeIndexBackstop

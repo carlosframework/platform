@@ -25,7 +25,7 @@ var (
 )
 
 // DemoRow contains no claim token or hash. apps remains the lifecycle authority.
-// ActiveJobID is Task 5's single job slot; admission alone never fills it.
+// ActiveJobID is occupied in the same transaction as accepted admission.
 type DemoRow struct {
 	ID, AccountSqid, App, Name, Host, Fleet string
 	AccountID, CreatedAt, Generation        int64
@@ -45,6 +45,7 @@ type DemoAdmission struct {
 	Config                       demo.Config
 	SourceSHA256                 [32]byte
 	Client                       string
+	job                          func(context.Context, *sql.Tx, DemoRow, AppLife) error
 }
 
 func (s *Store) migrateDemo() error {
@@ -74,7 +75,10 @@ CREATE TABLE IF NOT EXISTS demo_apps (
 		return err
 	}
 	_, err = s.db.Exec(`INSERT INTO demo_settings(id,ip_salt) VALUES(1,?) ON CONFLICT(id) DO NOTHING`, salt)
-	return err
+	if err != nil {
+		return err
+	}
+	return s.migrateDemoJobs()
 }
 
 // demoTx takes SQLite's writer lock before any admission reads. It serialises
@@ -181,7 +185,7 @@ func (s *Store) CheckDemoLiveCeiling(ctx context.Context, cfg demo.Config) error
 
 // ReserveDemo is the SQL half of a fresh claim. The internal workflow must
 // first validate the source and run checkDemoFreshName under the account/app
-// locks. No handler calls it until Task 5 adds the first job to this transaction.
+// locks. The job hook adds the desired job and outbox to this transaction.
 func (s *Store) ReserveDemo(ctx context.Context, in DemoAdmission) (DemoRow, error) {
 	var zero DemoRow
 	c := in.Config
@@ -245,6 +249,19 @@ func (s *Store) ReserveDemo(ctx context.Context, in DemoAdmission) (DemoRow, err
 	if err != nil {
 		return zero, err
 	}
+	if in.job != nil {
+		life, err := scanAppLife(tx.QueryRowContext(ctx, `SELECT `+appLifeCols+` FROM apps WHERE account_id=? AND app=?`, row.AccountID, row.App))
+		if err != nil {
+			return zero, err
+		}
+		if err := in.job(ctx, tx, row, life); err != nil {
+			return zero, err
+		}
+		row, err = scanDemo(tx.QueryRowContext(ctx, `SELECT `+demoCols+` FROM demo_apps WHERE demo_id=?`, row.ID))
+		if err != nil {
+			return zero, err
+		}
+	}
 	if err = tx.Commit(); err != nil {
 		return zero, err
 	}
@@ -300,7 +317,7 @@ func demoLifeValid(row DemoRow, life *AppLife, now time.Time) bool {
 }
 
 // SpendDemoUpdate does not acquire a job slot: Task 5 must check the slot again
-// and occupy it in its enqueue transaction. Refused Task 1 uploads never queue.
+// and occupy it in its enqueue transaction. Invalid uploads never queue.
 func (s *Store) SpendDemoUpdate(ctx context.Context, id string, now time.Time) error {
 	tx, err := s.demoTx(ctx)
 	if err != nil {

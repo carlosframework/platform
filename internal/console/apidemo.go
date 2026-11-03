@@ -1,9 +1,12 @@
 package console
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +19,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/demo"
+	"github.com/carlosframework/platform/internal/demobuild"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -135,9 +139,6 @@ func validateDemoConfig(cfg Config, st *Store) error {
 			return demoConfigFailure("domain claims overlap", nil)
 		}
 	}
-	if err := validateDemoBuildReadinessPending(cfg); err != nil {
-		return demoConfigFailure("build readiness", err)
-	}
 	return nil
 }
 
@@ -237,15 +238,14 @@ func (s *Server) demoAdmissionReady(ctx context.Context) error {
 	return nil
 }
 
-// Task 5 replaces this hook with capability, worker, bundle and policy-writer
-// readiness checks. Until then publish always refuses before reservation.
-func validateDemoBuildReadinessPending(Config) error { return nil }
-
 func (s *Server) registerDemoRoutes() {
 	if !s.cfg.Demo.Enabled {
 		return
 	}
 	s.registerRoute("POST /api/demo/apps", s.handleDemoPublish)
+	s.registerRoute("GET /api/box/demo-builds", s.handleDemoBuildStream)
+	s.registerRoute("POST /api/box/demo-builds/{jobID}/pickup", s.handleDemoPickup)
+	s.registerRoute("POST /api/box/demo-builds/{jobID}/result", s.handleDemoResult)
 	s.registerRoute("GET /api/demo/jobs/{jobID}", s.handleDemoStatus)
 	s.registerRoute("GET /demo/claim", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -286,6 +286,7 @@ func (s *Server) handleDemoPublish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var err error
+	var update *DemoRow
 	// Presence, not validity, selects update. Duplicate or empty credentials
 	// cannot fall through to anonymous create.
 	if auth, present := r.Header["Authorization"]; present {
@@ -315,6 +316,7 @@ func (s *Server) handleDemoPublish(w http.ResponseWriter, r *http.Request) {
 			jsonError(w, 503, demoCopy["DEMO-CONFIG"])
 			return
 		}
+		update = &row
 		err = s.withDemoLocked(r.Context(), row.ID, func(row DemoRow, _ AppLife) error { return s.store.SpendDemoUpdate(r.Context(), row.ID, time.Now()) })
 	} else {
 		if err := s.store.CheckDemoLiveCeiling(r.Context(), s.cfg.Demo); err != nil {
@@ -346,10 +348,13 @@ func (s *Server) handleDemoPublish(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, 413, demoCopy["DEMO-SOURCE"])
 		return
 	}
-	// Task 2 will validate a bounded spool. Task 1 retains no archive and never
-	// creates a job, but still consumes the bounded request as controller R2 asks.
-	hash := sha256.New()
-	if _, err = io.Copy(hash, r.Body); err != nil {
+	lock, err := demobuild.DefaultLock()
+	if err != nil {
+		demoError(w, err)
+		return
+	}
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			jsonError(w, 413, demoCopy["DEMO-SOURCE"])
@@ -358,7 +363,50 @@ func (s *Server) handleDemoPublish(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	jsonError(w, 503, demoCopy["DEMO-BUILD"])
+	src, diagnostics, err := demobuild.ValidateSource(bytes.NewReader(raw), lock)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(400)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": demoCopy["DEMO-SOURCE"], "diagnostics": diagnostics})
+		return
+	}
+	// Check writer authority and a connected, root-ready worker before reserving
+	// the anonymous name. No weaker fallback is available.
+	if _, refused := s.policyWriter(r.Context()); refused != nil || len(s.demoEligiblePeers()) == 0 {
+		demoError(w, errDemoJob)
+		return
+	}
+	var row DemoRow
+	var identity demo.Identity
+	if update == nil {
+		sum := sha256.Sum256(src.Archive)
+		in := DemoAdmission{Config: s.cfg.Demo, IP: s.clientIP(r), Now: time.Now(), SourceSHA256: sum, Client: r.Header.Get("User-Agent")}
+		in.job = func(ctx context.Context, tx *sql.Tx, d DemoRow, life AppLife) error {
+			_, err := s.insertDemoJob(ctx, tx, d, life, src)
+			return err
+		}
+		row, identity, err = s.reserveFreshDemo(r.Context(), in)
+	} else {
+		row = *update
+	}
+	if err != nil {
+		demoError(w, err)
+		return
+	}
+	job, err := s.enqueueDemo(r.Context(), row, src)
+	if err != nil {
+		demoError(w, err)
+		return
+	}
+	response := map[string]any{"jobID": job.ID, "status": "building", "claimAvailable": false}
+	if update == nil {
+		response["claimToken"] = identity.Token
+		response["claimUrl"] = strings.TrimRight(s.cfg.Origin, "/") + "/demo/claim#" + identity.Token
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusAccepted)
+	_ = json.NewEncoder(w).Encode(response)
+
 }
 
 type demoStatusEntry struct {
@@ -424,9 +472,33 @@ func (s *Server) handleDemoStatus(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, 429, demoCopy["DEMO-STATUS-LIMIT"])
 		return
 	}
-	// Task 5 supplies the DB job read and state mapping. There are no jobs yet;
-	// an unknown ID must never disclose app rows, credentials or bucket state.
-	jsonError(w, 404, demoCopy["DEMO-NOT-FOUND"])
+	id := r.PathValue("jobID")
+	if !demobuild.ValidJobID(id) {
+		jsonError(w, 404, demoCopy["DEMO-NOT-FOUND"])
+		return
+	}
+	row, err := s.readDemoJob(r.Context(), id)
+	if err != nil {
+		jsonError(w, 404, demoCopy["DEMO-NOT-FOUND"])
+		return
+	}
+	state := "failed"
+	if err := s.withDemoLocked(r.Context(), row.Job.DemoID, func(d DemoRow, life AppLife) error {
+		if d.Generation != int64(row.Job.Generation) || life.Lifetime != row.Job.Lifetime {
+			return errDemoJob
+		}
+		if row.State == "queued" || row.State == "picked" {
+			state = "building"
+		} else if row.State == "ready" {
+			state = "starting"
+		}
+		return nil
+	}); err != nil {
+		state = "failed"
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"jobID": id, "status": state, "diagnostics": demoResultDiagnostics(row.Result)})
+
 }
 
 // checkDemoFreshName shares the ordinary claim's prefix occupancy check and
@@ -475,8 +547,8 @@ func (s *Server) checkDemoFreshName(ctx context.Context, acct *Account, name str
 	return nil
 }
 
-// reserveFreshDemo is the internal workflow's bounded collision retry. Task 5
-// adds its outbox write inside ReserveDemo before wiring this to the HTTP door.
+// reserveFreshDemo retries collisions under the account/app locks. ReserveDemo
+// writes the job and its outbox in the admission transaction.
 func (s *Server) reserveFreshDemo(ctx context.Context, in DemoAdmission) (DemoRow, demo.Identity, error) {
 	var zero DemoRow
 	acct, err := s.store.AccountBySqid(in.Config.Account)

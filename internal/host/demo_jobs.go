@@ -1,0 +1,409 @@
+package host
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"log"
+	"mime/multipart"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/carlosframework/platform/internal/controlsock"
+	"github.com/carlosframework/platform/internal/demo"
+	"github.com/carlosframework/platform/internal/demobuild"
+	"github.com/carlosframework/platform/internal/hostwrite"
+	"github.com/carlosframework/platform/internal/instancectl"
+	"github.com/carlosframework/platform/internal/interactive"
+	"github.com/carlosframework/platform/internal/release"
+	"golang.org/x/net/websocket"
+)
+
+// demoRootBuilder is implemented by Task 6 on the existing peer-vetted root
+// control socket. Until it exists the worker refuses readiness and stays off.
+// Readiness must verify the toolchain manifest, nested isolation and root's
+// persistent slot budget. An agent-local semaphore cannot supply that proof.
+type demoRootBuilder interface {
+	DemoBuildReadiness(context.Context) (demobuild.WorkerReady, error)
+	BuildDemo(context.Context, []byte, io.Reader) (demobuild.BuildOutput, error)
+}
+
+type demoWorker struct {
+	cfg         demo.Config
+	pub         ed25519.PublicKey
+	box, base   string
+	ready       demobuild.WorkerReady
+	store       release.Store
+	credentials func() (string, string, bool)
+	http        *http.Client
+	build       func(context.Context, []byte, io.Reader) (demobuild.BuildOutput, error)
+	pickup      func(context.Context, demobuild.Job) ([]byte, error)
+	notify      func()
+}
+
+func startDemoWorker(ctx context.Context) {
+	if os.Getenv("CARLOS_DEMO_BUILD_WORKER") != "1" {
+		return
+	}
+	cfg, err := demo.LoadConfig(os.Getenv)
+	boxCfg, boxErr := demo.BoxConfig(os.Getenv)
+	if err != nil || boxErr != nil || !boxCfg.BoxMode() || !cfg.BuildWorker || hostwrite.Enabled(os.Getenv) {
+		log.Printf("agent: demo worker: box configuration refused")
+		return
+	}
+	identity, err := resolveFleetIdentity(os.Getenv)
+	if err != nil || identity.Fleet != cfg.Fleet {
+		log.Printf("agent: demo worker: fleet identity refused")
+		return
+	}
+	root, ok := any(instancectl.NewClient(controlsock.Path)).(demoRootBuilder)
+	if !ok {
+		log.Printf("agent: demo worker: root build backend unavailable")
+		return
+	}
+	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ready, err := root.DemoBuildReadiness(rctx)
+	cancel()
+	if err != nil || !ready.Valid() || ready.Slots != cfg.BuildConcurrency {
+		log.Printf("agent: demo worker: root readiness refused")
+		return
+	}
+	pub, err := release.ParsePublicKey(os.Getenv("CARLOS_RELEASE_PUBKEY"), "CARLOS_RELEASE_PUBKEY")
+	if err != nil {
+		log.Printf("agent: demo worker: release key unavailable")
+		return
+	}
+	// Even a bucket-backed fleet worker uses the existing read-only door.
+	store, err := openFleetDoorStore(os.Getenv, identity)
+	if err != nil {
+		log.Printf("agent: demo worker: store door unavailable")
+		return
+	}
+	w := &demoWorker{cfg: cfg, pub: pub, box: identity.Label, base: strings.TrimRight(os.Getenv("CARLOS_TUNNEL_URL"), "/"), ready: ready, store: store, credentials: fleetCredential(os.Getenv), build: root.BuildDemo, notify: func() { backstopFullDue.Store(true) }}
+	w.http = &http.Client{Timeout: demobuild.ResultGrace, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	w.pickup = w.pickupHTTP
+	go func() {
+		delay := time.Second
+		for {
+			if err := w.Connect(ctx); ctx.Err() != nil {
+				return
+			} else if err != nil {
+				log.Printf("agent: demo stream: %v", err)
+			}
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			if delay < 15*time.Second {
+				delay = min(delay*2, 15*time.Second)
+			}
+		}
+	}()
+}
+
+func (w *demoWorker) validate(wire []byte) (demobuild.Job, error) {
+	j, err := demobuild.VerifyJob(w.pub, wire, time.Now())
+	if err != nil {
+		return j, err
+	}
+	d := demo.Descriptor{ID: j.DemoID, Host: j.Host, Lifetime: j.Lifetime, ExpiresAt: j.Deadline.Unix()}
+	if w.cfg.ValidateBinding(d, j.Account, j.App, j.Host, j.Lifetime, j.Fleet) != nil || j.Box != w.box || j.BundleSHA256 != w.ready.BundleSHA256 {
+		return j, demobuild.ErrJob
+	}
+	return j, nil
+}
+
+// Accept must win the console pickup before reading source or entering root.
+// Root independently checks the returned grant and owns restart-safe slots.
+func (w *demoWorker) Accept(ctx context.Context, signedJob []byte) error {
+	j, err := w.validate(signedJob)
+	if err != nil {
+		return err
+	}
+	wire, err := w.pickup(ctx, j)
+	if err != nil {
+		return err
+	}
+	picked, err := w.validate(wire)
+	if err != nil {
+		return err
+	}
+	expected := j
+	expected.Deadline = picked.Deadline
+	if picked != expected || time.Until(picked.Deadline) > demobuild.BuildWindow {
+		return demobuild.ErrJob
+	}
+	buildCtx, cancel := context.WithDeadline(ctx, picked.Deadline)
+	defer cancel()
+	src, err := w.readSource(buildCtx, j)
+	var out demobuild.BuildOutput
+	if err == nil {
+		out, err = w.build(buildCtx, wire, bytes.NewReader(src.Archive))
+	}
+
+	if err != nil {
+		out.Binary = nil
+		out.Diagnostics = []demobuild.Diagnostic{{Message: "DEMO-BUILD"}}
+	}
+	if len(out.Binary) > demobuild.BinaryMaxBytes {
+		return demobuild.ErrJob
+	}
+	sum := sha256.Sum256(out.Binary)
+	result := demobuild.Result{JobID: j.ID, Attempt: j.Attempt, SourceSHA256: j.SourceSHA256, BundleSHA256: j.BundleSHA256, BinarySHA256: hex.EncodeToString(sum[:]), BinarySize: int64(len(out.Binary)), Diagnostics: out.Diagnostics}
+	uploadCtx, uploadCancel := context.WithDeadline(ctx, picked.Deadline.Add(demobuild.ResultGrace))
+	defer uploadCancel()
+	return w.uploadResult(uploadCtx, picked, result, out.Binary)
+}
+
+func (w *demoWorker) headers() (http.Header, error) {
+	name, token, ok := w.credentials()
+	if !ok || name != w.cfg.Fleet+"/"+w.box {
+		return nil, demobuild.ErrJob
+	}
+	h := http.Header{}
+	h.Set("Authorization", "Bearer "+token)
+	h.Set("Carlos-Tunnel-Name", name)
+	return h, nil
+}
+func (w *demoWorker) pickupHTTP(ctx context.Context, j demobuild.Job) ([]byte, error) {
+	raw, _ := json.Marshal(struct {
+		Attempt uint32 `json:"attempt"`
+	}{j.Attempt})
+	req, err := http.NewRequestWithContext(ctx, "POST", w.base+"/api/box/demo-builds/"+j.ID+"/pickup", bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	req.Header, err = w.headers()
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := w.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 200 {
+		return nil, demobuild.ErrJob
+	}
+	raw, err = io.ReadAll(io.LimitReader(res.Body, demobuild.MaxJobWire+1))
+	if len(raw) > demobuild.MaxJobWire {
+		return nil, demobuild.ErrJob
+	}
+	return raw, err
+}
+func (w *demoWorker) uploadResult(ctx context.Context, j demobuild.Job, result demobuild.Result, binary []byte) error {
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	p, err := mw.CreateFormField("metadata")
+	if err != nil {
+		return err
+	}
+	if err = json.NewEncoder(p).Encode(result); err != nil {
+		return err
+	}
+	p, err = mw.CreateFormFile("binary", "app")
+	if err != nil {
+		return err
+	}
+	if _, err = p.Write(binary); err != nil {
+		return err
+	}
+	if err = mw.Close(); err != nil {
+		return err
+	}
+	for {
+		req, err := http.NewRequestWithContext(ctx, "POST", w.base+"/api/box/demo-builds/"+j.ID+"/result", bytes.NewReader(body.Bytes()))
+		if err != nil {
+			return err
+		}
+		req.Header, err = w.headers()
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		res, err := w.http.Do(req)
+		if err == nil {
+			io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
+			res.Body.Close()
+			if res.StatusCode == 204 {
+				return nil
+			}
+			if res.StatusCode < 500 {
+				return demobuild.ErrJob
+			}
+		}
+		timer := time.NewTimer(time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+// drain retains at most the global queue bound and runs at most the declared
+// local concurrency. This is scheduling only: root's semaphore is authoritative.
+func (w *demoWorker) drain(ctx context.Context, in <-chan []byte) {
+	limit := w.cfg.BuildConcurrency
+	if limit < 1 || limit > 4 {
+		return
+	}
+	slots := make(chan struct{}, limit)
+	done := make(chan string, demobuild.QueueLimit)
+	seen := map[string]bool{}
+	type queued struct {
+		id   string
+		wire []byte
+	}
+	pending := []queued{}
+	var wg sync.WaitGroup
+	ctx, cancel := context.WithCancel(ctx)
+	defer func() { cancel(); wg.Wait() }()
+	for {
+		if len(pending) > 0 && len(slots) < cap(slots) {
+			item := pending[0]
+			pending = pending[1:]
+			wire := item.wire
+			j, err := w.validate(wire)
+			if err != nil {
+				delete(seen, item.id)
+				continue
+			}
+			slots <- struct{}{}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_ = w.Accept(ctx, wire)
+				<-slots // Release before waking the scheduler.
+				select {
+				case done <- j.ID:
+				case <-ctx.Done():
+				}
+			}()
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case id := <-done:
+			delete(seen, id)
+		case wire, ok := <-in:
+			if !ok {
+				return
+			}
+			j, err := w.validate(wire)
+			if err != nil || seen[j.ID] || len(seen) >= demobuild.QueueLimit {
+				continue
+			}
+			seen[j.ID] = true
+			pending = append(pending, queued{j.ID, wire})
+		}
+	}
+}
+
+func (w *demoWorker) Connect(ctx context.Context) error {
+	h, err := w.headers()
+	if err != nil {
+		return err
+	}
+	target := w.base + "/api/box/demo-builds"
+	wsURL, err := interactive.WebSocketURL(target)
+	if err != nil {
+		return err
+	}
+	u, err := url.Parse(w.base)
+	if err != nil {
+		return err
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ws, err := interactive.DialFrame(dialCtx, wsURL, u.Scheme+"://"+u.Host, h, demobuild.MaxJobWire*2)
+	cancel()
+	if err != nil {
+		return err
+	}
+	defer ws.Close()
+	ctx, cancel = context.WithCancel(ctx)
+	defer cancel()
+	in := make(chan []byte, demobuild.QueueLimit)
+	done := make(chan struct{})
+	go func() { defer close(done); w.drain(ctx, in) }()
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		ticker := time.NewTicker(10 * time.Second)
+		defer ticker.Stop()
+		for {
+			_ = ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			if err := websocket.JSON.Send(ws, w.ready); err != nil {
+				cancel()
+				ws.Close()
+				return
+			}
+			select {
+			case <-ctx.Done():
+				ws.Close()
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+	defer func() { cancel(); ws.Close(); <-done; <-stopped }()
+	for {
+		_ = ws.SetReadDeadline(time.Now().Add(30 * time.Second))
+		var raw []byte
+		if err := websocket.Message.Receive(ws, &raw); err != nil {
+			return err
+		}
+		var msg demobuild.StreamMessage
+		if demobuild.DecodeMessage(raw, &msg) != nil {
+			return errors.New("demo-build: malformed stream")
+		}
+		if msg.Reconcile && w.notify != nil {
+			w.notify()
+		}
+		if len(msg.Job) > 0 {
+			select {
+			case in <- msg.Job:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	}
+}
+
+// readSource refuses a buffering Get fallback and bounds compressed bytes even
+// if the object was replaced after the console's admission validation.
+func (w *demoWorker) readSource(ctx context.Context, j demobuild.Job) (demobuild.Source, error) {
+	var zero demobuild.Source
+	source, _, err := release.OpenObjectStreaming(ctx, w.store, "apps/"+j.Account+"/"+j.App+"/demo-build-data/"+j.ID+"/source.tar.gz")
+	if err != nil {
+		return zero, err
+	}
+	defer source.Close()
+	lock, err := demobuild.DefaultLock()
+	if err != nil {
+		return zero, err
+	}
+	src, _, err := demobuild.ValidateSource(source, lock)
+	if err != nil {
+		return zero, err
+	}
+	if src.SHA256 != j.SourceSHA256 {
+		return zero, demobuild.ErrSource
+	}
+	return src, nil
+}

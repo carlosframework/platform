@@ -935,6 +935,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// so it follows the watch just armed (nil on a fleet or disarmed
 		// box), before any loop that reconciles.
 		armPolicyCache()
+		startDemoWorker(agentCtx)
 		go adoptLoop(reg, svc, sd, claims.Writes)
 		go fastConvergeLoop(reg, svc, sd, claims.Writes, serialClaims, bs, boxJudge, claims.Providers.Provision)
 		if logSink != nil {

@@ -49,7 +49,7 @@ func TestDemoAdmissionHTTP(t *testing.T) {
 		r.Header.Set("Content-Type", "application/gzip")
 		w := newDemoRecorder()
 		s.mux.ServeHTTP(w, r)
-		want := 503
+		want := 400
 		if i == 30 {
 			want = 429
 		}
@@ -60,11 +60,11 @@ func TestDemoAdmissionHTTP(t *testing.T) {
 	var count int
 	s.store.db.QueryRow(`SELECT count(*) FROM demo_apps`).Scan(&count)
 	if count != 0 {
-		t.Fatal("unwired handler reserved demo")
+		t.Fatal("invalid source reserved demo")
 	}
 	for i := 0; i < 70; i++ {
 		w := demoRequest(s, "", fmt.Sprintf("198.51.100.%d", i+1))
-		if w.Code != 503 {
+		if w.Code != 400 {
 			t.Fatalf("global attempt%d: %d", i+31, w.Code)
 		}
 	}
@@ -90,7 +90,7 @@ func TestDemoUpdateAuthority(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := demoRequest(s, "Bearer "+in.Identity.Token, "192.0.2.1")
-	if w.Code != 503 {
+	if w.Code != 400 {
 		t.Fatalf("update %d %s", w.Code, w.Body.String())
 	}
 	got, err := s.store.LookupDemoToken(t.Context(), in.Identity.Token)
@@ -249,7 +249,7 @@ func TestDemoAdmissionReadDeadline(t *testing.T) {
 	w := &demoDeadlineRecorder{demoRecorder: newDemoRecorder()}
 	before := time.Now()
 	s.mux.ServeHTTP(w, r)
-	if w.Code != 503 || len(w.deadlines) != 1 || w.deadlines[0].Sub(before) < 29*time.Second || w.deadlines[0].Sub(before) > 31*time.Second {
+	if w.Code != 400 || len(w.deadlines) != 1 || w.deadlines[0].Sub(before) < 29*time.Second || w.deadlines[0].Sub(before) > 31*time.Second {
 		t.Fatalf("deadline: %d %v", w.Code, w.deadlines)
 	}
 }
@@ -449,7 +449,7 @@ func TestDemoAdmissionFullCeilingPreservesBudget(t *testing.T) {
 	if _, err := s.store.db.Exec(`UPDATE demo_apps SET purged_at=1,host=NULL WHERE demo_id=?`, in.Identity.ID); err != nil {
 		t.Fatal(err)
 	}
-	if w := demoRequest(s, "", "203.0.113.1"); w.Code != 503 {
+	if w := demoRequest(s, "", "203.0.113.1"); w.Code != 400 {
 		t.Fatalf("purged ceiling=%d", w.Code)
 	}
 	if err := s.store.db.QueryRow(`SELECT count(*) FROM demo_admissions`).Scan(&n); err != nil || n != 1 {
@@ -535,7 +535,7 @@ func TestDemoConfigDynamicStateRefusesAdmission(t *testing.T) {
 			}
 			expireDemoAdmissionCache(srv)
 			w = demoRequest(srv, "", "192.0.2.1")
-			if w.Code != 503 || !strings.Contains(w.Body.String(), demoCopy["DEMO-BUILD"]) {
+			if w.Code != 400 || !strings.Contains(w.Body.String(), demoCopy["DEMO-SOURCE"]) {
 				t.Fatalf("repaired admission: %d %s", w.Code, w.Body.String())
 			}
 			if strings.Contains(logs.String(), "DEMO-CONFIG") {
@@ -613,7 +613,7 @@ func TestDemoAdmissionListBounded(t *testing.T) {
 				wg.Go(func() {
 					for range 5 {
 						w := demoRequest(s, "", "192.0.2.1")
-						if w.Code != 429 && (exhausted || w.Code != 503) {
+						if w.Code != 429 && (exhausted || w.Code != 400) {
 							t.Errorf("response: %d %s", w.Code, w.Body.String())
 						}
 					}
@@ -671,9 +671,9 @@ func TestDemoAdmissionCallerCancellation(t *testing.T) {
 	if !errors.Is(ctx.Err(), context.Canceled) || store.calls != 1 {
 		t.Fatalf("request was not cancelled during refresh: context=%v, LIST calls=%d", ctx.Err(), store.calls)
 	}
-	// Publication is not wired yet; reaching DEMO-BUILD proves admission passed.
+	// The invalid archive reaches source validation after admission passes.
 	w := demoRequest(s, "", "192.0.2.2")
-	if w.Code != 503 || !strings.Contains(w.Body.String(), demoCopy["DEMO-BUILD"]) {
+	if w.Code != 400 || !strings.Contains(w.Body.String(), demoCopy["DEMO-SOURCE"]) {
 		t.Fatalf("fresh create refused after caller cancellation: %d %s", w.Code, w.Body.String())
 	}
 	if store.calls != 1 {
@@ -751,7 +751,7 @@ func TestDemoAdmissionStartupCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 20 {
-		if w := demoRequest(s, "", "192.0.2.1"); w.Code != 503 {
+		if w := demoRequest(s, "", "192.0.2.1"); w.Code != 400 {
 			t.Fatalf("response=%d", w.Code)
 		}
 	}
@@ -759,7 +759,7 @@ func TestDemoAdmissionStartupCache(t *testing.T) {
 		t.Fatalf("startup plus requests: LIST calls=%d, want 1", got)
 	}
 	expireDemoAdmissionCache(s)
-	if w := demoRequest(s, "", "192.0.2.1"); w.Code != 503 {
+	if w := demoRequest(s, "", "192.0.2.1"); w.Code != 400 {
 		t.Fatalf("response=%d", w.Code)
 	}
 	if got := counted.calls.Load(); got != 2 {
@@ -822,7 +822,7 @@ func TestDemoAdmissionUpdateListBounded(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := range 61 {
-		want := 503
+		want := 400
 		if i == 60 {
 			want = 429
 		}

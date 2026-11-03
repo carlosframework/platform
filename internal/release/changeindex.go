@@ -44,7 +44,7 @@ type ChangeIndex struct {
 // box loop: bumping on it would run a scoped pass on every armed box per fire.
 var dataPrefixes = map[string]bool{
 	"logs": true, "errors": true, "analytics": true, "runs": true, "metrics": true,
-	"schedule-status": true,
+	"schedule-status": true, "demo-build-data": true,
 }
 
 // ChangeScope maps a bucket key to the scope whose generation a write to it
