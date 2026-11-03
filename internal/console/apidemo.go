@@ -21,6 +21,7 @@ import (
 	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/demobuild"
 	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -44,7 +45,7 @@ var demoCopy = map[string]string{
 	"DEMO-BUILD-LIVE":      "The demo is live.",
 	"DEMO-BUILD-FAILED":    "The demo could not start. Send another update with the same token.",
 	"DEMO-ROLLED-BACK":     "The update failed, but the previous version is still running. Send another update with the same token.",
-	"DEMO-CHECK-FAILED":    "The service could not check this demo. Try again shortly.",
+	"DEMO-CHECK-FAILED":    "Could not check this demo. Try again shortly.",
 	"DEMO-COMPILE-FAILED":  "The demo build failed. Send another update with the same token.",
 	"DEMO-BUILD-TIMEOUT":   "The demo was not ready within 60 seconds. Send another update with the same token.",
 	"DEMO-SOURCE":          "Send a gzip tar archive no larger than 5,000,000 bytes within 30 seconds.",
@@ -111,6 +112,10 @@ func validateDemoConfig(cfg Config, st *Store) error {
 			return demoConfigFailure(check.name, err)
 		}
 	}
+	return nil
+}
+
+func validateDemoLiveConfig(ctx context.Context, cfg Config, acct *Account) error {
 	reg, err := openRegistry(cfg.Registry)
 	if err != nil {
 		return demoConfigFailure("registry open", err)
@@ -131,8 +136,6 @@ func validateDemoConfig(cfg Config, st *Store) error {
 	if !found {
 		return demoConfigFailure("fleet ownership", nil)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
 	// Check keys rather than the forgiving ListClaims fold: an unreadable claim
 	// must still reserve its domain, including a parent or child of the demo zone.
 	keys, err := cfg.Releases.List(ctx, domains.ClaimsPrefix)
@@ -166,6 +169,9 @@ func validateDemoAdmissionState(ctx context.Context, cfg Config, st *Store) erro
 	}
 	if cfg.Registry == "" || cfg.Releases == nil {
 		return errors.New("admission registry or release store is missing")
+	}
+	if err := validateDemoLiveConfig(ctx, cfg, acct); err != nil {
+		return err
 	}
 	reg, err := openRegistry(cfg.Registry)
 	if err != nil {
@@ -329,6 +335,10 @@ func (s *Server) handleDemoPublish(w http.ResponseWriter, r *http.Request) {
 			jsonError(w, 503, demoCopy["DEMO-CONFIG"])
 			return
 		}
+		if err := s.demoPublishReady(r.Context(), row.AssignedBox); err != nil {
+			demoError(w, err)
+			return
+		}
 		update = &row
 		err = s.withDemoLocked(r.Context(), row.ID, func(row DemoRow, _ AppLife) error { return s.store.SpendDemoUpdate(r.Context(), row.ID, time.Now()) })
 	} else {
@@ -342,6 +352,10 @@ func (s *Server) handleDemoPublish(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := s.demoAdmissionReady(r.Context()); err != nil {
 			jsonError(w, 503, demoCopy["DEMO-CONFIG"])
+			return
+		}
+		if err := s.demoPublishReady(r.Context(), ""); err != nil {
+			demoError(w, err)
 			return
 		}
 		err = s.store.SpendDemoCreate(r.Context(), s.clientIP(r), time.Now(), s.cfg.Demo)
@@ -397,7 +411,7 @@ func (s *Server) handleDemoPublish(w http.ResponseWriter, r *http.Request) {
 	var identity demo.Identity
 	if update == nil {
 		sum := sha256.Sum256(src.Archive)
-		in := DemoAdmission{Config: s.cfg.Demo, IP: s.clientIP(r), Now: time.Now(), SourceSHA256: sum, Client: r.Header.Get("User-Agent")}
+		in := DemoAdmission{Config: s.cfg.Demo, IP: s.clientIP(r), Now: time.Now(), SourceSHA256: sum, Client: r.Header.Get("X-Carlos-Client")}
 		in.job = func(ctx context.Context, tx *sql.Tx, d DemoRow, life AppLife) error {
 			_, err := s.insertDemoJob(ctx, tx, d, life, src)
 			return err
@@ -415,8 +429,9 @@ func (s *Server) handleDemoPublish(w http.ResponseWriter, r *http.Request) {
 		demoError(w, err)
 		return
 	}
-	response := map[string]any{"jobID": job.ID, "status": "building", "claimAvailable": false}
+	response := map[string]any{"jobId": job.ID, "name": row.Name, "statusUrl": strings.TrimRight(s.cfg.Origin, "/") + "/api/demo/jobs/" + job.ID, "expiresAt": row.CreatedAt + 86400}
 	if update == nil {
+		response["claimAvailable"] = false
 		response["claimToken"] = identity.Token
 		response["claimUrl"] = strings.TrimRight(s.cfg.Origin, "/") + "/demo/claim#" + identity.Token
 	}
@@ -530,7 +545,7 @@ func (s *Server) handleDemoStatus(w http.ResponseWriter, r *http.Request) {
 	} else if stage == "rolled-back" || stage == "settlement-failed" {
 		state = "failed"
 	}
-	response := map[string]any{"jobID": id, "status": state, "diagnostics": diagnostics, "diagnosticsTruncated": truncated}
+	response := map[string]any{"jobId": id, "state": state, "diagnostics": diagnostics, "diagnosticsTruncated": truncated}
 	publishedStage := strings.TrimPrefix(stage, "timeout:")
 	shipped := publishedStage == "shipped" || publishedStage == "promoted" || publishedStage == "starting"
 	if shipped {
@@ -651,4 +666,56 @@ func (s *Server) reserveFreshDemoWith(ctx context.Context, in DemoAdmission, gen
 		return row, id, err
 	}
 	return zero, demo.Identity{}, ErrDemoLiveLimit
+}
+
+// demoPublishReady observes availability before charging an attempt. The
+// writer still acquires and checks its lease after source validation.
+func (s *Server) demoPublishReady(ctx context.Context, assigned string) error {
+	found := false
+	for _, p := range s.demoEligiblePeers() {
+		if assigned == "" || p.box() == assigned {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return errDemoJob
+	}
+	if s.cfg.Bucket == "" {
+		return nil
+	}
+	if s.cfg.PolicyLease == nil {
+		return errDemoJob
+	}
+	s.policyStateMu.Lock()
+	stopping := s.policyStopping
+	cur := s.policyCur
+
+	healthy := false
+	if cur != nil {
+		_, err := policyLeaseHealth(cur.h.lease, time.Now())
+		healthy = err == nil
+	}
+	s.policyStateMu.Unlock()
+	if stopping {
+		return errDemoJob
+	}
+	if healthy {
+		return nil
+	}
+
+	read := s.demoLeaseState
+	if read == nil {
+		read = lease.LockState
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	held, _, _, err := read(ctx, s.cfg.Bucket, appPolicyLeasePrefix, "")
+	if err != nil {
+		return err
+	}
+	if held {
+		return errDemoJob
+	}
+	return nil
 }

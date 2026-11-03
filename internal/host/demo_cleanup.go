@@ -118,7 +118,7 @@ func (w *demoWorker) acknowledgeDemoPhaseHTTP(ctx context.Context, wire []byte, 
 	return nil
 }
 
-// The stream is serial, and this state survives reconnects. Only verified IDs
+// Retirement delivery is serial, and this state survives reconnects. Only verified IDs
 // occupy it; idle entries expire after the maximum backoff to bound retention.
 type demoRetirementRetry struct {
 	next  time.Time
@@ -143,7 +143,7 @@ func (w *demoWorker) deliverDemoRetirement(ctx context.Context, wire []byte, now
 		}
 	}
 	started := time.Now()
-	attempt, cancel := context.WithTimeout(ctx, 30*time.Second)
+	attempt, cancel := context.WithTimeout(ctx, 60*time.Second)
 	err = w.retireDemo(attempt, wire)
 	cancel()
 	delay := 5 * time.Minute

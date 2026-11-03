@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/demobuild"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -26,8 +27,20 @@ func demoTestServer(t *testing.T) *Server {
 	t.Helper()
 	st, _ := demoTestStore(t)
 	s := &Server{store: st, cfg: demoTestDeploymentConfig(t), mux: http.NewServeMux()}
+	demoTestWorker(t, s)
 	s.registerDemoRoutes()
 	return s
+}
+func demoTestWorker(t *testing.T, s *Server) {
+	t.Helper()
+	s.demoJobs.peers = map[string]*demoPeer{"box": {name: "demo/box", token: "worker-token", ready: demobuild.WorkerReady{Capability: "anonymous-demo-v1", GOARCH: "arm64", BundleSHA256: strings.Repeat("a", 64), Slots: 1}, seen: time.Now()}}
+	reg, err := openRegistry(s.cfg.Registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.AddFleetBox(registry.FleetBox{Fleet: "demo", Label: "box", TokenHash: hashToken("worker-token"), Status: "active"}); err != nil {
+		t.Fatal(err)
+	}
 }
 func demoRequest(s *Server, token, ip string) *demoRecorder {
 	r := httptest.NewRequest("POST", "/api/demo/apps", strings.NewReader("not an archive"))
@@ -193,7 +206,7 @@ func TestDemoConfigStartup(t *testing.T) {
 	}
 	bad = cfg
 	bad.Demo.Fleet = "missing"
-	if err := validateDemoConfig(bad, st); err == nil {
+	if err := validateDemoAdmissionState(t.Context(), bad, st); err == nil {
 		t.Fatal("missing fleet accepted")
 	}
 	bad = cfg
@@ -211,7 +224,7 @@ func TestDemoConfigStartup(t *testing.T) {
 	if _, err := cfg.Releases.Put(t.Context(), "domains/demo.example.com.json", []byte("unreadable"), ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := validateDemoConfig(cfg, st); err == nil {
+	if err := validateDemoAdmissionState(t.Context(), cfg, st); err == nil {
 		t.Fatal("customer claim overlap accepted")
 	}
 	cfg.Demo.Enabled = false
@@ -351,7 +364,7 @@ func TestDemoConfigCatchallClaims(t *testing.T) {
 			if _, err := cfg.Releases.Put(t.Context(), "domains/"+tc.host+".json", []byte("unreadable"), ""); err != nil {
 				t.Fatal(err)
 			}
-			if err := validateDemoConfig(cfg, st); (err != nil) != tc.refuse {
+			if err := validateDemoAdmissionState(t.Context(), cfg, st); (err != nil) != tc.refuse {
 				t.Fatalf("refuse=%v: %v", tc.refuse, err)
 			}
 		})
@@ -490,6 +503,7 @@ func TestDemoConfigDynamicStateRefusesAdmission(t *testing.T) {
 			if err != nil {
 				t.Fatalf("restart blocked by dynamic state: %v", err)
 			}
+			demoTestWorker(t, srv)
 			if !strings.Contains(logs.String(), "DEMO-CONFIG") || !strings.Contains(logs.String(), kind) {
 				t.Errorf("startup log lacks check: %s", &logs)
 			}
@@ -565,8 +579,8 @@ func TestDemoConfigOperatorDiagnostics(t *testing.T) {
 	previous := log.Writer()
 	log.SetOutput(&logs)
 	defer log.SetOutput(previous)
-	if _, err := NewServer(cfg, st); err == nil {
-		t.Fatal("static config must remain fatal")
+	if srv, err := NewServer(cfg, st); err != nil || srv.demoAdmissionReady(t.Context()) == nil {
+		t.Fatal("fleet failure must refuse admission without killing boot")
 	}
 	if !strings.Contains(logs.String(), "DEMO-CONFIG") || !strings.Contains(logs.String(), "fleet ownership") {
 		t.Fatalf("missing check diagnostic: %s", &logs)
@@ -574,7 +588,7 @@ func TestDemoConfigOperatorDiagnostics(t *testing.T) {
 	logs.Reset()
 	cfg.Demo.Fleet = "demo"
 	cfg.Releases = demoFailStore{}
-	if err := validateDemoConfig(cfg, st); err == nil {
+	if err := validateDemoAdmissionState(t.Context(), cfg, st); err == nil {
 		t.Fatal("unreadable claims accepted")
 	}
 	if !strings.Contains(logs.String(), "domain claims") || !strings.Contains(logs.String(), "injected") {
@@ -582,7 +596,7 @@ func TestDemoConfigOperatorDiagnostics(t *testing.T) {
 	}
 }
 
-// Count only the dynamic holding-account scan, not static domain claims.
+// Count only the holding-account scan, not the separate domain-claims scan.
 type demoCountingListStore struct {
 	release.Store
 	calls atomic.Int64
@@ -750,6 +764,7 @@ func TestDemoAdmissionStartupCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	demoTestWorker(t, s)
 	for range 20 {
 		if w := demoRequest(s, "", "192.0.2.1"); w.Code != 400 {
 			t.Fatalf("response=%d", w.Code)
@@ -832,5 +847,63 @@ func TestDemoAdmissionUpdateListBounded(t *testing.T) {
 	}
 	if got := counted.calls.Load(); got != 1 {
 		t.Fatalf("updates: LIST calls=%d, want 1", got)
+	}
+}
+
+func TestDemoTransientBootChecks(t *testing.T) {
+	for _, kind := range []string{"claims", "registry"} {
+		t.Run(kind, func(t *testing.T) {
+			st, _ := demoTestStore(t)
+			cfg := demoTestDeploymentConfig(t)
+			if kind == "claims" {
+				cfg.Releases = demoFailStore{cfg.Releases}
+			} else {
+				cfg.Registry = filepath.Join(t.TempDir(), "missing", "registry.db")
+			}
+			srv, err := NewServer(cfg, st)
+			if err != nil {
+				t.Fatalf("transient %s failure killed boot: %v", kind, err)
+			}
+			if err := srv.demoAdmissionReady(t.Context()); err == nil {
+				t.Fatal("admission accepted unavailable state")
+			}
+		})
+	}
+}
+func TestDemoWorkerOutagePreservesAttempts(t *testing.T) {
+	for _, update := range []bool{false, true} {
+		t.Run(fmt.Sprint(update), func(t *testing.T) {
+			s, _ := demoJobServer(t)
+			token := ""
+			var id string
+			if update {
+				in := demoTestAdmission(t, s.cfg.Demo)
+				d, err := s.store.ReserveDemo(t.Context(), in)
+				if err != nil {
+					t.Fatal(err)
+				}
+				id, token = d.ID, "Bearer "+in.Identity.Token
+				if _, err := s.store.db.Exec(`UPDATE demo_apps SET assigned_box='offline' WHERE demo_id=?`, id); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				s.demoJobs.peers = nil
+			}
+			for range 3 {
+				w := demoRequest(s, token, "192.0.2.1")
+				if w.Code != 503 {
+					t.Errorf("outage status=%d want 503", w.Code)
+				}
+			}
+			var n int
+			if err := s.store.db.QueryRow(`SELECT count(*) FROM demo_admissions`).Scan(&n); err != nil || n != 0 {
+				t.Fatalf("create attempts=%d err=%v", n, err)
+			}
+			if update {
+				if err := s.store.db.QueryRow(`SELECT update_attempts FROM demo_apps WHERE demo_id=?`, id).Scan(&n); err != nil || n != 0 {
+					t.Fatalf("update attempts=%d err=%v", n, err)
+				}
+			}
+		})
 	}
 }

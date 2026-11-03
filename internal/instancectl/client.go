@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/carlosframework/platform/internal/demo"
 	"io"
 	"net"
 	"net/http"
@@ -405,20 +406,26 @@ func (c *Client) Sweep(ctx context.Context) (SweepResponse, error) {
 // *NotReadyError on 503, and a *StaleBuildError on a 204 whose BuildHeader
 // is missing or names another build (#256). The verdict is asked first:
 // a service that is both stale and not ready says why it is not ready.
-func (c *Client) Ready(ctx context.Context) error { return c.ready(ctx, "/ready") }
+func (c *Client) Ready(ctx context.Context) error { return c.ready(ctx, "/ready", false) }
 
 // ReadyRootfs is Ready for the rootfs verdict (GET /ready/rootfs): both
 // probes passed on this boot, or a *NotReadyError carrying the rootfs
 // report (rootfs apps plan 2).
-func (c *Client) ReadyRootfs(ctx context.Context) error { return c.ready(ctx, RootfsReadyPath) }
+func (c *Client) ReadyRootfs(ctx context.Context) error { return c.ready(ctx, RootfsReadyPath, false) }
 
-func (c *Client) ready(ctx context.Context, path string) error {
+// ReadyDemo requires the current root service to enforce demo box isolation.
+func (c *Client) ReadyDemo(ctx context.Context) error { return c.ready(ctx, "/ready", true) }
+
+func (c *Client) ready(ctx context.Context, path string, requireDemo bool) error {
 	_, hdr, err := c.do(ctx, DeadlineReady, http.MethodGet, path, nil, nil)
 	if err != nil {
 		return err
 	}
 	if got := hdr.Get(BuildHeader); c.Build != "" && got != c.Build {
 		return &StaleBuildError{Running: got, Want: c.Build}
+	}
+	if requireDemo && hdr.Get("Carlos-Demo-Box") != "1" {
+		return demo.ErrPolicy
 	}
 	return nil
 }

@@ -11,7 +11,7 @@ func TestDemoSettlementStatusFinishing(t *testing.T) {
 			t.Fatal(err)
 		}
 		got := demoSettlementStatus(t, s, j)
-		if got["status"] != "starting" || got["message"] != "The update is finishing. Try again shortly." || got["url"] != nil {
+		if got["state"] != "starting" || got["message"] != "The update is finishing. Try again shortly." || got["url"] != nil {
 			t.Errorf("%s: misleading settlement response: %v", stage, got)
 		}
 	}

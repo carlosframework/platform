@@ -65,7 +65,7 @@ func demoStartPublication(t *testing.T, s *Server, j, previous demobuild.Job) (D
 func demoAssertPlainFailure(t *testing.T, s *Server, j demobuild.Job) {
 	t.Helper()
 	status := demoSettlementStatus(t, s, j)
-	if status["status"] != "failed" || status["url"] != nil || status["message"] != demoCopy["DEMO-BUILD-FAILED"] || status["version"] != nil {
+	if status["state"] != "failed" || status["url"] != nil || status["message"] != demoCopy["DEMO-BUILD-FAILED"] || status["version"] != nil {
 		t.Errorf("not a plain failure: %v", status)
 	}
 	d, err := s.store.demoByID(t.Context(), j.DemoID)
@@ -150,7 +150,7 @@ func TestDemoPublishSettlementStatusTruth(t *testing.T) {
 			t.Fatal(err)
 		}
 		status := demoSettlementStatus(t, s, j)
-		if status["status"] != "starting" || status["url"] != nil || status["version"] != nil || status["message"] != demoCopy["DEMO-BUILD-FINISHING"] {
+		if status["state"] != "starting" || status["url"] != nil || status["version"] != nil || status["message"] != demoCopy["DEMO-BUILD-FINISHING"] {
 			t.Errorf("misleading %s status: %v", stage, status)
 		}
 	}
@@ -159,7 +159,7 @@ func TestDemoPublishSettlementStatusTruth(t *testing.T) {
 		t.Fatal(err)
 	}
 	status := demoSettlementStatus(t, s, j)
-	if status["status"] != "failed" || status["version"] != nil || status["message"] != demoCopy["DEMO-ROLLED-BACK"] {
+	if status["state"] != "failed" || status["version"] != nil || status["message"] != demoCopy["DEMO-ROLLED-BACK"] {
 		t.Errorf("misleading restored status: %v", status)
 	}
 }
@@ -299,7 +299,7 @@ func TestDemoPublishSettlementLastReadyGeneration(t *testing.T) {
 		t.Fatalf("did not restore last ready generation: %+v %v", ptr, err)
 	}
 	status := demoSettlementStatus(t, s, third)
-	if status["status"] != "failed" || status["version"] != nil || status["message"] != demoCopy["DEMO-ROLLED-BACK"] {
+	if status["state"] != "failed" || status["version"] != nil || status["message"] != demoCopy["DEMO-ROLLED-BACK"] {
 		t.Fatalf("restoration: %v", status)
 	}
 }

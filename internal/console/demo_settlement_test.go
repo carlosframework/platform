@@ -109,7 +109,7 @@ func TestDemoPublishSettlement(t *testing.T) {
 					t.Fatalf("failed publication channel: %+v %v", ptr, err)
 				}
 				status := demoSettlementStatus(t, s, j)
-				if status["status"] != "failed" || status["url"] != nil || strings.Contains(status["message"].(string), "previous version is still running") != update {
+				if status["state"] != "failed" || status["url"] != nil || strings.Contains(status["message"].(string), "previous version is still running") != update {
 					t.Fatalf("status: %v", status)
 				}
 				current, err := s.store.demoByID(t.Context(), d.ID)
@@ -173,7 +173,7 @@ func TestDemoPublishSettlementRestart(t *testing.T) {
 				t.Fatal(err)
 			}
 			status := demoSettlementStatus(t, s, j)
-			if status["status"] != "starting" || status["message"] != demoCopy["DEMO-BUILD-FINISHING"] || status["version"] != nil || status["url"] != nil || strings.Contains(status["message"].(string), "previous version is still running") {
+			if status["state"] != "starting" || status["message"] != demoCopy["DEMO-BUILD-FINISHING"] || status["version"] != nil || status["url"] != nil || strings.Contains(status["message"].(string), "previous version is still running") {
 				t.Fatalf("premature restoration claim: %v", status)
 			}
 			s = reopenDemoJobs(t, s)
@@ -182,7 +182,7 @@ func TestDemoPublishSettlementRestart(t *testing.T) {
 				t.Fatal(err)
 			}
 			status = demoSettlementStatus(t, s, j)
-			if status["status"] != "failed" || !strings.Contains(status["message"].(string), "previous version is still running") {
+			if status["state"] != "failed" || !strings.Contains(status["message"].(string), "previous version is still running") {
 				t.Fatalf("settled status: %v", status)
 			}
 			ptr, err := release.Channel(t.Context(), base, s.cfg.ReleasePub, j.Account, j.App, "edge")
@@ -238,7 +238,7 @@ func TestDemoPublishSettlementReadinessDeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 	status := demoSettlementStatus(t, s, j)
-	if status["status"] != "failed" || !strings.Contains(status["message"].(string), "previous version is still running") {
+	if status["state"] != "failed" || !strings.Contains(status["message"].(string), "previous version is still running") {
 		t.Fatalf("readiness failure: %v", status)
 	}
 }

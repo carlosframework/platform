@@ -192,8 +192,8 @@ func (s *Server) expireDemoLocked(ctx context.Context, d DemoRow, now time.Time)
 		if _, err = s.store.db.ExecContext(ctx, `UPDATE demo_retirements SET delivered=1 WHERE demo_id=?`, d.ID); err != nil {
 			return err
 		}
+		s.bumpSerial(ctx)
 	}
-	s.bumpSerial(ctx)
 	s.NotifyDemoBox(d.AssignedBox)
 	if !r.Acknowledged || !r.InitializedClean {
 		if now.Unix()-receipt.Tombstone >= 3600 {
@@ -261,6 +261,7 @@ func (s *Server) finishDemoPurge(ctx context.Context, d DemoRow, now time.Time) 
 		return err
 	}
 	s.audit(&Account{ID: d.AccountID, Sqid: d.AccountSqid}, d.App, expiryActor, "demo-purge", demoCopy["DEMO-EXPIRED-PURGED"])
+	s.bumpSerial(ctx)
 	return nil
 }
 

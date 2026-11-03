@@ -61,7 +61,7 @@ func installDemoUnitsIn(unitDir string, cfg demo.Config) (bool, error) {
 
 // demoPolicyHook shares the changed-app cache. It never fetches an object or
 // starts a watcher; an unverified or not-yet-cached demo waits for reconcile.
-func demoPolicyHook(getenv func(string) string, reg *registry.Registry, next func(context.Context, string, string) error) func(context.Context, string, string) error {
+func demoPolicyHook(getenv func(string) string, reg *registry.Registry, control any, next func(context.Context, string, string) error) func(context.Context, string, string) error {
 	cfg, configErr := demo.BoxConfig(getenv)
 	if configErr == nil && !cfg.BoxMode() {
 		return next
@@ -77,6 +77,13 @@ func demoPolicyHook(getenv func(string) string, reg *registry.Registry, next fun
 		}
 		if rt == nil {
 			return demo.ErrPolicy
+		}
+		root, ok := control.(interface{ ReadyDemo(context.Context) error })
+		if !ok {
+			return demo.ErrPolicy
+		}
+		if err := root.ReadyDemo(ctx); err != nil {
+			return err
 		}
 		if err := armedPolicyCache.Load().AssertDemoRoute(cfg, *rt, claims, time.Now()); err != nil {
 			return err

@@ -160,7 +160,7 @@ func TestDemoPolicyBoxInstallers(t *testing.T) {
 
 func TestDemoPolicyOrdinarySpawn(t *testing.T) {
 	calls := 0
-	hook := demoPolicyHook(func(string) string { return "" }, nil, func(context.Context, string, string) error { calls++; return nil })
+	hook := demoPolicyHook(func(string) string { return "" }, nil, nil, func(context.Context, string, string) error { calls++; return nil })
 	if err := hook(t.Context(), "shop.example.com", "v1"); err != nil || calls != 1 {
 		t.Fatalf("ordinary spawn %v calls %d", err, calls)
 	}
@@ -221,7 +221,7 @@ func TestDemoPolicyExistingRouteGate(t *testing.T) {
 	if !demoDisabledFor(getenv, func(registry.Route) bool { return true })(registry.Route{}) {
 		t.Fatal("lost existing disabled gate")
 	}
-	if demoPolicyHook(getenv, nil, nil) != nil {
+	if demoPolicyHook(getenv, nil, nil, nil) != nil {
 		t.Fatal("ordinary nil hook changed")
 	}
 }
@@ -336,5 +336,40 @@ func TestDemoPolicyOrdinaryInstallersIgnoreRemovalFailure(t *testing.T) {
 	obstruct(filepath.Join(f.a.etcDir, "systemd/system"))
 	if err := f.a.installUnits(t.Context(), stage, nil); err != nil {
 		t.Fatalf("ordinary apply: %v", err)
+	}
+}
+
+type demoModeProbe struct {
+	calls int
+	err   error
+}
+
+func (p *demoModeProbe) ReadyDemo(context.Context) error { p.calls++; return p.err }
+func TestDemoPolicyRequiresRootMode(t *testing.T) {
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reg.Close()
+	if err := reg.Upsert(registry.Route{Host: "shop.example.com", DemoID: "demo"}); err != nil {
+		t.Fatal(err)
+	}
+	getenv := func(k string) string {
+		return map[string]string{"CARLOS_DEMO_BOX": "1", "CARLOS_DEMO_ACCOUNT": "shop", "CARLOS_DEMO_FLEET": "demo", "CARLOS_DEMO_DOMAIN": "example.com"}[k]
+	}
+	rootErr := errors.New("root is in ordinary mode")
+	root := &demoModeProbe{err: rootErr}
+	calls := 0
+	hook := demoPolicyHook(getenv, reg, root, func(context.Context, string, string) error { calls++; return nil })
+	for range 2 {
+		if err := hook(t.Context(), "shop.example.com", "v1"); !errors.Is(err, rootErr) {
+			t.Fatalf("missing root refusal: %v", err)
+		}
+	}
+	if calls != 0 || root.calls != 2 {
+		t.Fatalf("spawn=%d root probes=%d", calls, root.calls)
+	}
+	if err := demoPolicyHook(getenv, reg, nil, nil)(t.Context(), "shop.example.com", "v1"); !errors.Is(err, demo.ErrPolicy) {
+		t.Fatalf("missing capability: %v", err)
 	}
 }

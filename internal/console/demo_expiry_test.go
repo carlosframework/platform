@@ -334,3 +334,50 @@ func TestDemoExpiryTrashRowHasNoGrace(t *testing.T) {
 		t.Fatalf("demo grace=%d", life.PurgeAfter-life.DeletedAt)
 	}
 }
+
+type demoSerialStore struct {
+	release.Store
+	serials int
+}
+
+func (s *demoSerialStore) Put(ctx context.Context, key string, body []byte, tag string) (string, error) {
+	if key == "control/serial" {
+		s.serials++
+	}
+	return s.Store.Put(ctx, key, body, tag)
+}
+func TestDemoWaitingRetirementSerial(t *testing.T) {
+	s, d, _, _ := demoPublishFixture(t)
+	counted := &demoSerialStore{Store: s.cfg.Releases}
+	s.cfg.Releases = counted
+	life, _ := s.store.AppLife(d.AccountID, d.App)
+	now := time.Unix(life.ExpiresAt, 0)
+	for i := range 5 {
+		s.expiryPass(t.Context(), now.Add(time.Duration(i)*5*time.Minute))
+	}
+	if counted.serials != 1 {
+		t.Fatalf("offline box: serial writes=%d, want 1", counted.serials)
+	}
+	r, err := s.demoRetirement(t.Context(), d.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ackDemoRetirement(t.Context(), d.Fleet+"/"+d.AssignedBox, r.Wire); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.completeDemoRetirement(t.Context(), d.Fleet+"/"+d.AssignedBox, r.Wire); err != nil {
+		t.Fatal(err)
+	}
+	s.expiryPass(t.Context(), now.Add(time.Hour))
+	got, err := s.store.demoByID(t.Context(), d.ID)
+	if err != nil || got.PurgedAt == 0 {
+		t.Fatalf("not purged: %+v %v", got, err)
+	}
+	if counted.serials != 2 {
+		t.Fatalf("after purge: serial writes=%d, want 2", counted.serials)
+	}
+	s.expiryPass(t.Context(), now.Add(2*time.Hour))
+	if counted.serials != 2 {
+		t.Fatal("purged demo bumped again")
+	}
+}

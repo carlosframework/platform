@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/carlosframework/platform/internal/edge"
 	"io"
 	"mime/multipart"
@@ -35,6 +36,9 @@ import (
 func demoJobServer(t *testing.T) (*Server, *demoCountingStore) {
 	t.Helper()
 	s := demoTestServer(t)
+	s.demoLeaseState = func(context.Context, string, string, string) (bool, string, time.Time, error) {
+		return false, "", time.Time{}, nil
+	}
 	_, s.cfg.Key, _ = ed25519.GenerateKey(rand.Reader)
 	s.cfg.ReleasePub = s.cfg.Key.Public().(ed25519.PublicKey)
 	store := &demoCountingStore{Store: s.cfg.Releases}
@@ -44,9 +48,7 @@ func demoJobServer(t *testing.T) (*Server, *demoCountingStore) {
 		t.Fatal(err)
 	}
 	defer reg.Close()
-	if err := reg.AddFleetBox(registry.FleetBox{Fleet: "demo", Label: "box", TokenHash: hashToken("worker-token"), Status: "active"}); err != nil {
-		t.Fatal(err)
-	}
+
 	s.demoJobs.peers = map[string]*demoPeer{"box": {name: "demo/box", token: "worker-token", ready: demobuild.WorkerReady{Capability: "anonymous-demo-v1", GOARCH: "arm64", BundleSHA256: hex.EncodeToString(make([]byte, 32)), Slots: 1}, wake: make(chan struct{}, 1), seen: time.Now()}}
 	return s, store
 }
@@ -345,7 +347,7 @@ func TestDemoJobAdmissionWiring(t *testing.T) {
 	status.RemoteAddr = "192.0.2.1:1"
 	sw := newDemoRecorder()
 	s.mux.ServeHTTP(sw, status)
-	if sw.Code != 200 || !strings.Contains(sw.Body.String(), `"status":"building"`) || strings.Contains(sw.Body.String(), response.ClaimToken) {
+	if sw.Code != 200 || !strings.Contains(sw.Body.String(), `"state":"building"`) || strings.Contains(sw.Body.String(), response.ClaimToken) {
 		t.Fatalf("status: %d %s", sw.Code, sw.Body.String())
 	}
 	if _, err := s.store.db.Exec(`UPDATE demo_jobs SET deadline=0 WHERE id=?`, response.JobID); err != nil {
@@ -1230,5 +1232,135 @@ func TestDemoJobAnonymousLeaseRefusal(t *testing.T) {
 				t.Fatalf("refused admission reserved rows: jobs=%d demos=%d err=%v", jobs, demos, err)
 			}
 		})
+	}
+}
+
+func TestDemoAnonymousWireContract(t *testing.T) {
+	for _, client := range []string{"", "  harness/" + strings.Repeat("x", 120) + "  "} {
+		t.Run(client, func(t *testing.T) {
+			s, _ := demoJobServer(t)
+			token := ""
+			var firstName string
+			var firstExpiry float64
+			for generation := range 2 {
+				r := httptest.NewRequest("POST", "/api/demo/apps", bytes.NewReader(demoHTTPSource(t)))
+				r.RemoteAddr = "192.0.2.1:1"
+				r.Header.Set("Content-Type", "application/gzip")
+				r.Header.Set("User-Agent", "http-library")
+				r.Header.Set("X-Carlos-Client", client)
+				if token != "" {
+					r.Header.Set("Authorization", "Bearer "+token)
+				}
+				w := newDemoRecorder()
+				s.mux.ServeHTTP(w, r)
+				if w.Code != 202 {
+					t.Fatalf("publish: %d %s", w.Code, w.Body.String())
+				}
+				var got map[string]any
+				if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+					t.Fatal(err)
+				}
+				job, ok := got["jobId"].(string)
+				if !ok || !demobuild.ValidJobID(job) {
+					t.Fatalf("jobId missing: %v", got)
+				}
+				wantFields := 4
+				if generation == 0 {
+					wantFields = 7
+				}
+				if len(got) != wantFields || got["statusUrl"] != s.cfg.Origin+"/api/demo/jobs/"+job {
+					t.Fatalf("reply contract: %v", got)
+				}
+				jr, err := s.readDemoJob(t.Context(), job)
+				if err != nil {
+					t.Fatal(err)
+				}
+				d, err := s.store.demoByID(t.Context(), jr.Job.DemoID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				life, err := s.store.AppLife(d.AccountID, d.App)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got["name"] != d.Name || got["expiresAt"] != float64(life.ExpiresAt) {
+					t.Fatalf("identity/expiry: %v", got)
+				}
+				wantClient := strings.TrimSpace(client)
+				if len(wantClient) > 100 {
+					wantClient = wantClient[:100]
+				}
+				if d.Client != wantClient {
+					t.Fatalf("client=%q want %q", d.Client, wantClient)
+				}
+				if generation == 0 {
+					token, _ = got["claimToken"].(string)
+					firstName = d.Name
+					firstExpiry = got["expiresAt"].(float64)
+					if token == "" || got["claimAvailable"] != false || got["claimUrl"] != s.cfg.Origin+"/demo/claim#"+token {
+						t.Fatalf("claim reply: %v", got)
+					}
+				} else if got["name"] != firstName || got["expiresAt"] != firstExpiry {
+					t.Fatal("update changed identity or expiry")
+				}
+				status := demoSettlementStatus(t, s, jr.Job)
+				if status["state"] != "building" || status["jobId"] != job || status["status"] != nil || status["jobID"] != nil {
+					t.Fatalf("status contract: %v", status)
+				}
+				if _, err := s.store.db.Exec(`UPDATE demo_jobs SET state='failed' WHERE id=?`, job); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := s.store.db.Exec(`UPDATE demo_apps SET active_job_id='' WHERE demo_id=?`, d.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestDemoLeaseOutagePreservesAttempts(t *testing.T) {
+	for _, update := range []bool{false, true} {
+		for _, failedRead := range []bool{false, true} {
+			t.Run(fmt.Sprintf("update=%v/read-error=%v", update, failedRead), func(t *testing.T) {
+				s, _ := demoJobServer(t)
+				leaser := &fakePolicyLeaser{}
+				s.cfg.Bucket = "deployment"
+				s.cfg.PolicyLease = leaser.leaser
+				s.demoLeaseState = func(_ context.Context, bucket, prefix, region string) (bool, string, time.Time, error) {
+					if bucket != "deployment" || prefix != appPolicyLeasePrefix || region != "" {
+						t.Error("wrong lease read location")
+					}
+					if failedRead {
+						return false, "", time.Time{}, errors.New("offline")
+					}
+					return true, "another-console", time.Now().Add(time.Minute), nil
+				}
+				token, id := "", ""
+				if update {
+					in := demoTestAdmission(t, s.cfg.Demo)
+					d, err := s.store.ReserveDemo(t.Context(), in)
+					if err != nil {
+						t.Fatal(err)
+					}
+					token, id = "Bearer "+in.Identity.Token, d.ID
+				}
+				w := demoRequest(s, token, "192.0.2.1")
+				if w.Code != 503 {
+					t.Fatalf("status=%d", w.Code)
+				}
+				var n int
+				if err := s.store.db.QueryRow(`SELECT count(*) FROM demo_admissions`).Scan(&n); err != nil || n != 0 {
+					t.Fatalf("creates=%d err=%v", n, err)
+				}
+				if update {
+					if err := s.store.db.QueryRow(`SELECT update_attempts FROM demo_apps WHERE demo_id=?`, id).Scan(&n); err != nil || n != 0 {
+						t.Fatalf("updates=%d err=%v", n, err)
+					}
+				}
+				if leaser.callCount() != 0 {
+					t.Fatal("read-only precheck acquired a lease")
+				}
+			})
+		}
 	}
 }

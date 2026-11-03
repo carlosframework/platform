@@ -12,7 +12,7 @@ Ruling `census-ruling-agent-start-demo-1`. The independent reviewer approves or 
 | `internal/activator/size.go` `SizedLimit` | body | unchanged (6) | Reads Route.IsDemo before ordinary size selection; returns the existing small table row for any demo marker. |
 | `internal/edge/edge.go` `RunWithActivatorReady` | body | unchanged (5) | Logs the combined explicit wildcard parents through demoWildcardDomains; no new watcher or read loop. |
 | `internal/edge/wildcard.go` `newWildcardFromEnv` | body | unchanged (3) | Includes the configured demo domain in the existing wildcard manager's explicit parent input. |
-| `internal/host/agent.go` `runAgent` | body | unchanged (6) | Passes the existing registry, data store and hibernation prefix into the demo worker; no alternate data store. |
+| `internal/host/agent.go` `runAgent` | body | unchanged (6) | Passes the existing registry, data store and hibernation prefix into the demo worker, and the existing instance-control client into the demo before-exec hook. No alternate data store or polling loop. |
 | `internal/host/bootstrap.go` `bootstrapWith` | body | unchanged (3) | Uses demo settings from the existing host.env parser; refuses malformed demo config and installs the fixed template drop-ins. |
 | `internal/host/claimstop_run.go` `RunInstanceControl` | body | unchanged (0) | Wires demo registry views and existing root release/adoption guard into instance control. |
 | `internal/host/claimunit.go` `readClaimUnitSettings` | body | unchanged (3) | Reads worker/concurrency/toolchain settings from the existing host.env parser; requires box mode and refuses claims coexistence. |
@@ -125,7 +125,7 @@ New dispositions, which census-propose wrote and the reviewer checks against the
 - new `internal/instancectl/demo_build.go:Client.DemoBuildReadiness`: reads +file:ReadAll; written legacy, accepted-legacy, frozen
 - new `internal/instancectl/demo_cleanup.go:Server.purgeDemoWithJobs`: reads +file:Lstat, +file:ReadDir, +registry:Account, +registry:App, +registry:DemoExpiresAt, +registry:DemoHost, +registry:DemoID, +registry:DemoLifetime, +registry:HoldOp, +registry:Status, +whole:Route ×2; written legacy, accepted-legacy, frozen
 - new `internal/instancectl/demo_policy.go:Server.demoCgroup`: reads +file:ReadFile; written legacy, accepted-legacy, frozen
-- new `internal/instancectl/demo_policy.go:Server.demoHandler`: reads +file:Query ×2, +registry:Status, +whole:Route; written legacy, accepted-legacy, frozen
+- new `internal/instancectl/demo_policy.go:Server.demoHandler`: reads +file:Query ×2, +registry:Status, +whole:Route ×2; written legacy, accepted-legacy, frozen
 - new `internal/instancectl/demo_versions.go:Server.purgeDemoVersions`: reads +file:EvalSymlinks, +file:ReadDir ×2, +registry:Account, +registry:App, +registry:Host, +whole:Route ×7; written legacy, accepted-legacy, frozen
 - new `internal/provision/demo_policy.go:PolicyCache.AssertDemoRoute`: reads +registry:Account ×2, +registry:App ×2, +registry:DemoExpiresAt, +registry:DemoHost, +registry:DemoID, +registry:DemoLifetime ×2, +registry:Host ×2, +registry:Kind, +registry:Moved, +registry:Region, +registry:Replica, +registry:Replicas, +registry:Runtime, +registry:Seed, +registry:SeedSource, +registry:Socket, +registry:Unit; written legacy, accepted-legacy, frozen
 - new `internal/provision/demo_policy.go:stampDemoRoute`: reads +registry:DemoExpiresAt, +registry:DemoHost, +registry:DemoID, +registry:DemoLifetime; written legacy, accepted-legacy, frozen
@@ -141,6 +141,6 @@ New dispositions, which census-propose wrote and the reviewer checks against the
 - reads `internal/registry/registry.go:routeArgs`: +registry:DemoExpiresAt, +registry:DemoHost, +registry:DemoID, +registry:DemoLifetime; keeps authority, task E3
 - reads `internal/registry/registry.go:scanRoute`: +registry:DemoExpiresAt, +registry:DemoHost, +registry:DemoID, +registry:DemoLifetime; keeps legacy, task accepted-legacy
 
-Seal: `c61b055182bf84e822fab92199432bd2d462c268c03ead17c3cfa18f09bd82cd` → `f3328a22e4d406134595d9c4ae8b28f7af17568f6a6092949386227b8b857e5c`.
+Seal: `c61b055182bf84e822fab92199432bd2d462c268c03ead17c3cfa18f09bd82cd` → `39197c39b76e49a8e06c46a8b42c091d842710ffed16fa67cdd283fd93da5033`.
 
 Overlay: `internal/provision/testdata/plan14-root-reads-agent-start-demo-1.tsv`, appended to `internal/provision/testdata/plan14-root-reads-chain.tsv`.

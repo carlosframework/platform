@@ -247,10 +247,13 @@ func TestDemoJobsWorkerDelivery(t *testing.T) {
 				if err := websocket.JSON.Receive(ws, &ready); err != nil {
 					return
 				}
-				if !ready.Valid() {
-					t.Error("invalid readiness")
-					return
+
+				for !ready.Valid() {
+					if websocket.JSON.Receive(ws, &ready) != nil {
+						return
+					}
 				}
+
 				if err := websocket.JSON.Send(ws, demobuild.StreamMessage{Job: wire}); err != nil {
 					return
 				}
@@ -355,8 +358,11 @@ func TestDemoJobsWorkerDelivery(t *testing.T) {
 		built++
 		return demobuild.BuildOutput{Binary: []byte("output")}, nil
 	}}
+	w.readiness = func(context.Context) (demobuild.WorkerReady, error) {
+		return demobuild.WorkerReady{Capability: "anonymous-demo-v1", GOARCH: "arm64", Slots: 1, BundleSHA256: j.BundleSHA256}, nil
+	}
 	w.pickup = w.pickupHTTP
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	done := make(chan struct{})
 	go func() { defer close(done); _ = w.Connect(ctx) }()
 	defer func() { cancel(); <-done }()

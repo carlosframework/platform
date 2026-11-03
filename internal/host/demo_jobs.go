@@ -333,6 +333,8 @@ func (w *demoWorker) drain(ctx context.Context, in <-chan []byte) {
 }
 
 func (w *demoWorker) Connect(ctx context.Context) error {
+	w.clearReady()
+	defer w.clearReady()
 	h, err := w.headers()
 	if err != nil {
 		return err
@@ -355,6 +357,58 @@ func (w *demoWorker) Connect(ctx context.Context) error {
 	defer ws.Close()
 	ctx, cancel = context.WithCancel(ctx)
 	defer cancel()
+
+	type retirementDelivery struct {
+		id   string
+		wire []byte
+	}
+	var retirementMu sync.Mutex
+	var retirements []retirementDelivery
+	queuedRetirements := make(map[string]bool)
+	retirementWake := make(chan struct{}, 1)
+	queueRetirement := func(wire []byte) {
+		receipt, err := demobuild.VerifyRetirement(w.pub, wire)
+		if err != nil || receipt.Box != w.box || w.cfg.ValidateBinding(receipt.Demo, receipt.Account, receipt.App, receipt.Demo.Host, receipt.Demo.Lifetime, receipt.Fleet) != nil {
+			return
+		}
+		retirementMu.Lock()
+		if !queuedRetirements[receipt.Demo.ID] {
+			queuedRetirements[receipt.Demo.ID] = true
+			retirements = append(retirements, retirementDelivery{receipt.Demo.ID, wire})
+		}
+		retirementMu.Unlock()
+		select {
+		case retirementWake <- struct{}{}:
+		default:
+		}
+	}
+	retirementDone := make(chan struct{})
+	go func() {
+		defer close(retirementDone)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-retirementWake:
+			}
+			for ctx.Err() == nil {
+				retirementMu.Lock()
+				if len(retirements) == 0 {
+					retirementMu.Unlock()
+					break
+				}
+				delivery := retirements[0]
+				retirements[0] = retirementDelivery{}
+				retirements = retirements[1:]
+				retirementMu.Unlock()
+				w.deliverDemoRetirement(ctx, delivery.wire, time.Now())
+				retirementMu.Lock()
+				delete(queuedRetirements, delivery.id)
+				retirementMu.Unlock()
+			}
+		}
+	}()
+
 	in := make(chan []byte, demobuild.QueueLimit)
 	done := make(chan struct{})
 	go func() { defer close(done); w.drain(ctx, in) }()
@@ -406,7 +460,14 @@ func (w *demoWorker) Connect(ctx context.Context) error {
 			}
 		}
 	}()
-	defer func() { cancel(); ws.Close(); <-done; <-stopped; <-readinessDone }()
+	defer func() {
+		cancel()
+		ws.Close()
+		<-done
+		<-stopped
+		<-readinessDone
+		<-retirementDone
+	}()
 	for {
 		_ = ws.SetReadDeadline(time.Now().Add(30 * time.Second))
 		var raw []byte
@@ -418,7 +479,9 @@ func (w *demoWorker) Connect(ctx context.Context) error {
 			return errors.New("demo-build: malformed stream")
 		}
 		if len(msg.Retirement) > 0 {
-			w.deliverDemoRetirement(ctx, msg.Retirement, time.Now())
+			// Keep one pending or running receipt per signed demo ID. Cleanup
+			// cannot block the stream, and repeated delivery cannot fill its queue.
+			queueRetirement(msg.Retirement)
 		}
 		if msg.Reconcile && w.notify != nil {
 			w.notify()
@@ -482,4 +545,10 @@ func (w *demoWorker) buildReady() demobuild.WorkerReady {
 	w.readyMu.RLock()
 	defer w.readyMu.RUnlock()
 	return w.ready
+}
+
+func (w *demoWorker) clearReady() {
+	w.readyMu.Lock()
+	w.ready = demobuild.WorkerReady{}
+	w.readyMu.Unlock()
 }

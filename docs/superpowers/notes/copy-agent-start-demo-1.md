@@ -21,7 +21,7 @@ Copy IDs added beyond the plan table: `DEMO-BUILD-FAILED`, `DEMO-BUILD-FINISHING
 | DEMO-BUILD-LIVE | API refusal relayed to a person | The demo is live. | none | internal/console/apidemo.go:46 |
 | DEMO-BUILD-FAILED | API refusal relayed to a person | The demo could not start. Send another update with the same token. | none | internal/console/apidemo.go:47 |
 | DEMO-ROLLED-BACK | API refusal relayed to a person | The update failed, but the previous version is still running. Send another update with the same token. | none | internal/console/apidemo.go:48 |
-| DEMO-CHECK-FAILED | API refusal relayed to a person | The service could not check this demo. Try again shortly. | none | internal/console/apidemo.go:49 |
+| DEMO-CHECK-FAILED | API refusal relayed to a person (R24: guard requires an explicit failed check; overrides the Luna row) | Could not check this demo. Try again shortly. | none | internal/console/apidemo.go:49 |
 | DEMO-COMPILE-FAILED | API refusal relayed to a person | The demo build failed. Send another update with the same token. | none | internal/console/apidemo.go:50 |
 | DEMO-BUILD-TIMEOUT | API refusal relayed to a person | The demo was not ready within 60 seconds. Send another update with the same token. | none | internal/console/apidemo.go:51 |
 | DEMO-SOURCE | API refusal relayed to a person | Send a gzip tar archive no larger than 5,000,000 bytes within 30 seconds. | none | internal/console/apidemo.go:52 |

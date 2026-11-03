@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/carlosframework/platform/internal/registry"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -180,5 +182,30 @@ func TestDemoPolicyNamespaceReadback(t *testing.T) {
 				t.Fatalf("readback: %v", err)
 			}
 		})
+	}
+}
+
+func TestDemoOrdinaryRootRefusesMarkedStart(t *testing.T) {
+	for _, gen := range []string{"", "&gen=7"} {
+		for _, marker := range []registry.Route{{DemoID: "id"}, {DemoHost: "shop.example.com"}, {DemoLifetime: "life"}, {DemoExpiresAt: 1}} {
+			s := &Server{HostDemo: func(string) (*registry.Route, error) { return &marker, nil }}
+			reached := false
+			handler := s.demoHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { reached = true; w.WriteHeader(204) }))
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, httptest.NewRequest("POST", "/start?host=shop.example.com&role=run"+gen, nil))
+			if w.Code != 409 || reached {
+				t.Fatalf("ordinary root accepted demo: status=%d reached=%v", w.Code, reached)
+			}
+		}
+	}
+}
+func TestDemoReadyReportsRootMode(t *testing.T) {
+	for _, mode := range []bool{false, true} {
+		s := &Server{DemoBox: mode, probed: true, report: ProbeReport{Ready: true}}
+		w := httptest.NewRecorder()
+		s.handleReady(w, httptest.NewRequest("GET", "/ready", nil))
+		if w.Code != 204 || (w.Header().Get("Carlos-Demo-Box") == "1") != mode {
+			t.Fatalf("mode=%v status=%d headers=%v", mode, w.Code, w.Header())
+		}
 	}
 }

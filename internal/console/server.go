@@ -1178,6 +1178,8 @@ type Server struct {
 	// by ReleasePolicyWriter. policyLog is a test seam (nil: log.Printf), and
 	// so is policyAttemptEnding, run inside an attempt's cancel between its
 	// two steps (nil in production). The zero Server needs no setup.
+	// demoLeaseState substitutes the read-only lease observation in tests.
+	demoLeaseState      func(context.Context, string, string, string) (bool, string, time.Time, error)
 	policyLeaseMu       sync.Mutex
 	policyStateMu       sync.Mutex
 	policyN             uint64

@@ -1226,6 +1226,9 @@ func (s *Server) waitInactiveOrFailed(ctx context.Context, unit string, every ti
 }
 
 func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
+	if s.DemoBox {
+		w.Header().Set("Carlos-Demo-Box", "1")
+	}
 	if s.Build != "" {
 		w.Header().Set(BuildHeader, s.Build)
 	}

@@ -243,7 +243,7 @@ func TestDemoUsesRealReleasePathGET(t *testing.T) {
 	status.SetPathValue("jobID", j.ID)
 	w := httptest.NewRecorder()
 	s.handleDemoStatus(w, status)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), `"status":"live"`) || !strings.Contains(w.Body.String(), j.Host) {
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"state":"live"`) || !strings.Contains(w.Body.String(), j.Host) {
 		t.Fatalf("live status: %d %s", w.Code, w.Body.String())
 	}
 	// A failed update retains the signed current pointer and local SQLite value.

@@ -18,20 +18,19 @@ import (
 // demoHandler refuses unsupported launch and mutation doors before dispatch.
 // DemoBox comes only from this root service's environment, never a request.
 func (s *Server) demoHandler(next http.Handler) http.Handler {
-	if !s.DemoBox {
-		return next
-	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/claim/") || r.Method == "POST" && (r.URL.Path == "/cmd" || r.URL.Path == "/tty" || r.URL.Path == "/seed") {
+		if s.DemoBox && (strings.HasPrefix(r.URL.Path, "/claim/") || r.Method == "POST" && (r.URL.Path == "/cmd" || r.URL.Path == "/tty" || r.URL.Path == "/seed")) {
 			http.Error(w, demo.ErrPolicy.Error(), http.StatusForbidden)
 			return
 		}
 		if r.Method == "POST" && r.URL.Path == "/start" && provision.ValidHostShape(r.URL.Query().Get("host")) {
 			host := r.URL.Query().Get("host")
-			defer s.lockDemo(host)()
+			if s.DemoBox {
+				defer s.lockDemo(host)()
+			}
 			if s.HostDemo != nil {
 				rt, err := s.HostDemo(host)
-				if err != nil || rt == nil || !rt.IsDemo() || registry.IsHold(rt.Status) {
+				if err != nil || (s.DemoBox && (rt == nil || !rt.IsDemo() || registry.IsHold(rt.Status))) || (!s.DemoBox && rt != nil && rt.IsDemo()) {
 					http.Error(w, "DEMO-POLICY", 409)
 					return
 				}

@@ -32,18 +32,24 @@ import (
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"golang.org/x/mod/module"
 	"golang.org/x/net/websocket"
 )
 
 // Only the compiler and root launcher are substituted in this local witness.
 // Admission, box authentication, grants, uploads, release signing, record and
-// policy reconciliation, exact-host edge requests and SQLite use real code.
-func TestDemoSourceToLiveAndUpdate(t *testing.T) {
+// policy reconciliation and exact-host edge requests use real code. SQLite is
+// covered when the locked dependency closure is cached (R23).
+func TestDemoSourceToLiveAndUpdate(t *testing.T) { testDemoSourceToLiveAndUpdate(t, false) }
+func TestDemoSourceToLiveAndUpdateWithoutClosure(t *testing.T) {
+	testDemoSourceToLiveAndUpdate(t, true)
+}
+func testDemoSourceToLiveAndUpdate(t *testing.T, forceFileFixture bool) {
 	if os.Getenv("CARLOS_DEMO_TOOLCHAIN_DIR") != "" {
 		t.Fatal("local witness requires an absent toolchain bundle; run the designated dev witness for root compilation")
 	}
-	t.Log("R6: no real toolchain bundle: fake builder returns prebuilt linux-arm64 output; native build uses the same application source with a local-only Go 1.26.0 directive. Submitted source retains the locked Go version. This is not kernel or dev deployment evidence.")
-	archives, arm, native := demoE2EBuilds(t)
+	t.Log("R6: no real toolchain bundle: fake builder returns prebuilt linux-arm64 output; native build uses a local-only Go 1.26.0 directive; R23 permits a stdlib file-persistence fixture when the locked closure is absent. Submitted source retains the locked Go version. This is not kernel or dev deployment evidence.")
+	archives, arm, native := demoE2EBuilds(t, forceFileFixture)
 	started := time.Now()
 	s, _ := demoJobServer(t)
 	// Configuration fixtures may create an account and box, but no demo rows,
@@ -68,13 +74,15 @@ func TestDemoSourceToLiveAndUpdate(t *testing.T) {
 	if err := WriteAccountManifest(t.Context(), s.cfg.Releases, acct.ID, acct.Sqid, acct.Name, acct.CreatedAt); err != nil {
 		t.Fatal(err)
 	}
-	for k, v := range map[string]string{"CARLOS_DEMO_ACCOUNT": s.cfg.Demo.Account, "CARLOS_DEMO_FLEET": s.cfg.Demo.Fleet, "CARLOS_DEMO_DOMAIN": s.cfg.Demo.Domain, "CARLOS_FLEET": "", "CARLOS_TUNNEL_HOST": ""} {
-		t.Setenv(k, v)
+	// Each edge receives its own host.env tuple only while it is constructed.
+	for _, k := range []string{"CARLOS_DEMO_ACCOUNT", "CARLOS_DEMO_FLEET", "CARLOS_DEMO_DOMAIN", "CARLOS_DEMO_BOX", "CARLOS_FLEET", "CARLOS_TUNNEL_HOST"} {
+		t.Setenv(k, "")
 	}
+
 	api := httptest.NewServer(s.mux)
 	defer api.Close()
 	// Use the real authenticated store door for source and release downloads.
-	hub, err := edge.New(reg, nil)
+	hub, err := demoE2EEdge(t, "ingress", s.cfg.Demo, reg, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +202,7 @@ func TestDemoSourceToLiveAndUpdate(t *testing.T) {
 		} else if accepted["claimToken"] != nil {
 			t.Fatal("update reissued token")
 		}
-		jobID, _ := accepted["jobID"].(string)
+		jobID, _ := accepted["jobId"].(string)
 		var j demobuild.Job
 		ws.SetReadDeadline(time.Now().Add(10 * time.Second))
 		for {
@@ -298,6 +306,31 @@ func TestDemoSourceToLiveAndUpdate(t *testing.T) {
 		if err := provision.Reconcile(ctx, boxStore, boxReg, provision.ReconcileConfig{Region: "fleet/" + j.Fleet, FleetBox: j.Box, DataDir: data, ReleasePub: s.cfg.ReleasePub, Policies: policies}); err != nil {
 			t.Fatal(err)
 		}
+
+		if err := provision.Reconcile(ctx, s.cfg.Releases, reg, provision.ReconcileConfig{Region: "home", DataDir: opt, FleetOwners: func() (map[string]string, error) { return map[string]string{j.Fleet: j.Account}, nil }}); err != nil {
+			t.Fatal(err)
+		}
+		t.Run("ingress-routing", func(t *testing.T) {
+			t.Setenv("CARLOS_TUNNEL_HOST", "127.0.0.1")
+			if err := hub.Reload(); err != nil {
+				t.Fatal(err)
+			}
+			if !hub.Allowed(j.Host) {
+				t.Fatal("configured ingress refused demo host")
+			}
+			unconfigured, err := edge.New(reg, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			unconfigured.EnableTunnels(edge.NewTunnelHub("127.0.0.1", nil))
+			if err := unconfigured.Reload(); err != nil {
+				t.Fatal(err)
+			}
+			if unconfigured.Allowed(j.Host) {
+				t.Fatal("ingress inherited another component's demo tuple")
+			}
+		})
+
 		row, err := boxReg.Get(j.Host)
 		if err != nil || row == nil {
 			t.Fatalf("missing demo route: %v", err)
@@ -321,7 +354,7 @@ func TestDemoSourceToLiveAndUpdate(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		localEdge, err := edge.New(boxReg, &demoLiveProcess{socket: socket, version: version})
+		localEdge, err := demoE2EEdge(t, "demo-box", s.cfg.Demo, boxReg, &demoLiveProcess{socket: socket, version: version})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -332,15 +365,15 @@ func TestDemoSourceToLiveAndUpdate(t *testing.T) {
 		for {
 			req, _ = http.NewRequestWithContext(ctx, "GET", api.URL+"/api/demo/jobs/"+j.ID, nil)
 			status = demoE2EJSON(t, api.Client(), req, 200)
-			if status["status"] == "live" {
+			if status["state"] == "live" {
 				break
 			}
-			if status["status"] == "failed" || time.Now().After(deadline) {
+			if status["state"] == "failed" || time.Now().After(deadline) {
 				t.Fatalf("not live: %v", status)
 			}
 			time.Sleep(500 * time.Millisecond)
 		}
-		if status["status"] != "live" || status["version"] != version || status["url"] != "https://"+host+"/" {
+		if status["state"] != "live" || status["version"] != version || status["url"] != "https://"+host+"/" {
 			t.Fatalf("not live: %v", status)
 		}
 		client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
@@ -351,20 +384,20 @@ func TestDemoSourceToLiveAndUpdate(t *testing.T) {
 		req, _ = http.NewRequestWithContext(ctx, "GET", "https://"+host+"/", nil)
 		want := []string{"one:saved", "two:saved"}[generation]
 		if got := string(demoE2EHTTP(t, client, req, 200)); got != want {
-			t.Fatalf("SQLite after generation %d: %q want %q", generation+1, got, want)
+			t.Fatalf("persisted value after generation %d: %q want %q", generation+1, got, want)
 		}
 	}
 	if elapsed := time.Since(started); elapsed >= 5*time.Minute {
 		t.Fatalf("live elapsed %s", elapsed)
 	} else {
-		t.Logf("anonymous source -> live -> updated, SQLite preserved, elapsed %s", elapsed)
+		t.Logf("anonymous source -> live -> updated, stored value preserved, elapsed %s", elapsed)
 	}
 	// Advance only the existing expiry pass's injected clock. The API exposes
 	// no TTL override, and the box must receive the signed retirement on stream.
 	now := time.Unix(expires, 0)
 	s.expiryPass(ctx, now.Add(-time.Second))
 	req, _ := http.NewRequestWithContext(ctx, "GET", api.URL+"/api/demo/jobs/"+lastJob.ID, nil)
-	if got := demoE2EJSON(t, api.Client(), req, 200); got["status"] != "live" {
+	if got := demoE2EJSON(t, api.Client(), req, 200); got["state"] != "live" {
 		t.Fatal("retired before 24 hours")
 	}
 	s.expiryPass(ctx, now)
@@ -432,8 +465,26 @@ func demoE2EJSON(t *testing.T, c *http.Client, r *http.Request, want int) map[st
 	return value
 }
 
-func demoE2EBuilds(t *testing.T) (archives [2][]byte, arm [2][]byte, native [2]string) {
+func demoE2EBuilds(t *testing.T, forceFileFixture bool) (archives [2][]byte, arm [2][]byte, native [2]string) {
 	t.Helper()
+	cmd := exec.CommandContext(t.Context(), "go", "env", "GOMODCACHE")
+	rawCache, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := demobuild.DefaultLock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cached := demoE2EClosureCached(strings.TrimSpace(string(rawCache)), lock)
+	if forceFileFixture {
+		cached = false
+		t.Log("R23: forcing the missing-closure path for covering-test evidence")
+	}
+	if !cached {
+		t.Log("R23 FALLBACK: locked Rastrillo closure unavailable or deliberately excluded; compiling stdlib file-persistence fixture. SQLite internals are NOT covered. Submitted archive remains the locked starter.")
+	}
+
 	for i, revision := range []string{"one", "two"} {
 		dir := t.TempDir()
 		var packed bytes.Buffer
@@ -475,6 +526,20 @@ func demoE2EBuilds(t *testing.T) (archives [2][]byte, arm [2][]byte, native [2]s
 		archives[i] = packed.Bytes()
 		if len(archives[i]) > demo.SourceMaxBytes {
 			t.Fatal("fixture exceeds compressed cap")
+		}
+
+		if !cached {
+			raw, err := os.ReadFile("testdata/demo-stdlib/main.go")
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw = bytes.ReplaceAll(raw, []byte(`const revision = "one"`), []byte(`const revision = "`+revision+`"`))
+			if err := os.WriteFile(filepath.Join(dir, "main.go"), raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module demo.local/app\n\ngo 1.26.0\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
 		}
 		for _, arch := range []string{"arm64", runtime.GOARCH} {
 			output := filepath.Join(t.TempDir(), "app")
@@ -604,4 +669,62 @@ type demoDisabledStore struct {
 func (s *demoDisabledStore) Delete(ctx context.Context, key string) error {
 	s.deletes.Add(1)
 	return s.Store.Delete(ctx, key)
+}
+
+func demoE2EEdge(t *testing.T, component string, cfg demo.Config, reg *registry.Registry, act edge.Activator) (*edge.Edge, error) {
+	t.Helper()
+	var e *edge.Edge
+	var err error
+	t.Run(component+"-environment", func(t *testing.T) {
+		t.Setenv("CARLOS_DEMO_ACCOUNT", cfg.Account)
+		t.Setenv("CARLOS_DEMO_FLEET", cfg.Fleet)
+		t.Setenv("CARLOS_DEMO_DOMAIN", cfg.Domain)
+		t.Setenv("CARLOS_DEMO_BOX", "")
+		if component == "demo-box" {
+			t.Setenv("CARLOS_DEMO_BOX", "1")
+		}
+		e, err = edge.New(reg, act)
+	})
+	return e, err
+}
+func demoE2EClosureCached(cache string, lock demobuild.Lock) bool {
+	for _, m := range lock.Modules {
+		path, err := module.EscapePath(m.Path)
+		if err != nil {
+			return false
+		}
+		version, err := module.EscapeVersion(m.Version)
+		if err != nil {
+			return false
+		}
+		for _, name := range []string{filepath.Join(cache, path+"@"+version, "go.mod"), filepath.Join(cache, "cache/download", path, "@v", version+".mod")} {
+			if st, err := os.Stat(name); err != nil || !st.Mode().IsRegular() {
+				return false
+			}
+		}
+	}
+	return true
+}
+func TestDemoE2EClosureSelection(t *testing.T) {
+	cache := t.TempDir()
+	lock := demobuild.Lock{Modules: []demobuild.Module{{Path: "example.com/module", Version: "v1.0.0"}}}
+	if demoE2EClosureCached(cache, lock) {
+		t.Fatal("absent closure accepted")
+	}
+	for _, name := range []string{"example.com/module@v1.0.0/go.mod", "cache/download/example.com/module/@v/v1.0.0.mod"} {
+		file := filepath.Join(cache, name)
+		if err := os.MkdirAll(filepath.Dir(file), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte("module example.com/module\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !demoE2EClosureCached(cache, lock) {
+		t.Fatal("cached closure ignored")
+	}
+	lock.Modules = append(lock.Modules, demobuild.Module{Path: "example.com/missing", Version: "v1.0.0"})
+	if demoE2EClosureCached(cache, lock) {
+		t.Fatal("partial closure accepted")
+	}
 }
