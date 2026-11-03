@@ -173,7 +173,8 @@ func TestDemoUsesRealReleasePathGET(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hub.EnableTunnels(edge.NewTunnelHub("127.0.0.1", nil))
+	tunnels := edge.NewTunnelHub("127.0.0.1", nil)
+	hub.EnableTunnels(tunnels)
 	if err = hub.Reload(); err != nil {
 		t.Fatal(err)
 	}
@@ -200,6 +201,19 @@ func TestDemoUsesRealReleasePathGET(t *testing.T) {
 	case <-connected:
 	case <-time.After(5 * time.Second):
 		t.Fatal("fleet tunnel did not connect")
+	}
+	// The client reports connected after the 101, before the hub necessarily
+	// publishes its HTTP/2 channel. Wait for the state the GET actually uses.
+	registered, stopWaiting := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stopWaiting()
+	poll := time.NewTicker(time.Millisecond)
+	defer poll.Stop()
+	for tunnels.State(j.Fleet+"/"+j.Box) != "connected" {
+		select {
+		case <-registered.Done():
+			t.Fatal("fleet tunnel did not register at the hub")
+		case <-poll.C:
+		}
 	}
 	transport := tlsHub.Client().Transport.(*http.Transport).Clone()
 	defer transport.CloseIdleConnections()
