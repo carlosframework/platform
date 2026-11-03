@@ -149,6 +149,7 @@ func (w *demoWorker) deliverDemoRetirement(ctx context.Context, wire []byte, now
 	delay := 5 * time.Minute
 	if err != nil {
 		delay = min(max(30*time.Second, retry.delay*2), 5*time.Minute)
+		// DRAFT: Task 8 expiry surface is pending copy review.
 		log.Printf("agent: DEMO-EXPIRED: cleanup failed demo=%s host=%s box=%s retry=%s: %v", r.Demo.ID, r.Demo.Host, w.box, delay, err)
 	}
 	// Also suppress successful duplicates already buffered on the connection.

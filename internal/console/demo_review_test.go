@@ -23,11 +23,11 @@ func TestDemoStatusOnlyShippedVersion(t *testing.T) {
 		state, stage, message string
 		version               bool
 	}{
-		{"failed", "", "The demo build failed. Submit another update with the same token.", false},
+		{"failed", "", "The demo build failed. Send another update with the same token.", false},
 		{"ready", "", "The demo is starting.", false},
 		{"ready", "policy", "The demo is starting.", false},
 		{"ready", "shipped", "The demo is starting.", true},
-		{"failed", "shipped", "The demo could not start. Submit another update with the same token.", true},
+		{"failed", "shipped", "The demo could not start. Send another update with the same token.", true},
 		{"published", "starting", "The demo is live.", true},
 	} {
 		t.Run(tc.state+"/"+tc.stage, func(t *testing.T) {

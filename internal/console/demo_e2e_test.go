@@ -42,7 +42,7 @@ func TestDemoSourceToLiveAndUpdate(t *testing.T) {
 	if os.Getenv("CARLOS_DEMO_TOOLCHAIN_DIR") != "" {
 		t.Fatal("local witness requires an absent toolchain bundle; run the designated dev witness for root compilation")
 	}
-	t.Log("R6: no real toolchain bundle: fake builder returns prebuilt linux-arm64 output; native build of identical source runs locally. This is not kernel or dev deployment evidence.")
+	t.Log("R6: no real toolchain bundle: fake builder returns prebuilt linux-arm64 output; native build uses the same application source with a local-only Go 1.26.0 directive. Submitted source retains the locked Go version. This is not kernel or dev deployment evidence.")
 	archives, arm, native := demoE2EBuilds(t)
 	started := time.Now()
 	s, _ := demoJobServer(t)
@@ -447,13 +447,22 @@ func demoE2EBuilds(t *testing.T) (archives [2][]byte, arm [2][]byte, native [2]s
 			if name == "main.go" {
 				raw = bytes.ReplaceAll(raw, []byte(`const revision = "one"`), []byte(`const revision = "`+revision+`"`))
 			}
-			if err := os.WriteFile(filepath.Join(dir, name), raw, 0600); err != nil {
-				t.Fatal(err)
-			}
 			if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0644, Size: int64(len(raw))}); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := tw.Write(raw); err != nil {
+				t.Fatal(err)
+			}
+			// Only the local build copy uses the repository's minimum Go version.
+			// The archive above keeps the builder's exact pin for ValidateSource.
+			if name == "go.mod" {
+				pinned := []byte("\ngo " + demobuild.ToolchainVersion + "\n")
+				if bytes.Count(raw, pinned) != 1 {
+					t.Fatal("fixture must contain the locked Go directive")
+				}
+				raw = bytes.Replace(raw, pinned, []byte("\ngo 1.26.0\n"), 1)
+			}
+			if err := os.WriteFile(filepath.Join(dir, name), raw, 0600); err != nil {
 				t.Fatal(err)
 			}
 		}

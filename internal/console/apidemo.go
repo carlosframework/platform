@@ -24,33 +24,35 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
-// DRAFT pending copy review. Keep this surface's human-facing text here.
+// Approved by delegation: Luna copy pass, 2026-11-03 (R22).
 // DEMO-LIVE-LIMIT uses a read-only pre-check before spending an attempt and
 // a five-minute retry; ReserveDemo still enforces the ceiling transactionally.
 var demoCopy = map[string]string{
+	// DRAFT: Task 8 expiry copy is pending its own copy pass.
 	"DEMO-EXPIRED-CLEANUP": "Demo cleanup failed. Its place stays reserved until cleanup succeeds.",
 	"DEMO-EXPIRED-WAITING": "Demo cleanup is waiting for its box. If the box is offline, cleanup resumes when it reconnects. Its place stays reserved.",
 	"DEMO-EXPIRED-PURGED":  "The expired demo has been permanently removed.",
-	"DEMO-EXPIRED":         "This demo has expired and is being permanently removed.",
-	"DEMO-POLICY":          "This operation is not available for anonymous demos. Their restrictions and 24-hour expiry cannot be changed.",
-	"DEMO-CONFIG":          "Demo settings are incomplete or inconsistent. Check the holding account, fleet and domain.",
-	"DEMO-CREATE-LIMIT":    "The daily demo creation limit has been reached. Try again after 24 hours.",
-	"DEMO-LIVE-LIMIT":      "All demo places are in use. Existing demos are kept. Try again later.",
-	"DEMO-TOKEN":           "This demo credential is invalid or no longer available.",
-	"DEMO-UPDATE":          "A build is already active or this demo has used its update limit. Updates do not extend expiry.",
-	"DEMO-BUILD":           "Demo builds are unavailable. Try again later.",
+	// Approved copy follows.
+	"DEMO-EXPIRED":         "This demo has expired and will be removed permanently.",
+	"DEMO-POLICY":          "Anonymous demos cannot use this operation. Their restrictions and 24-hour expiry cannot be changed.",
+	"DEMO-CONFIG":          "Anonymous demos are not available right now. Try again later.",
+	"DEMO-CREATE-LIMIT":    "The daily limit for creating demos has been reached. Try again after 24 hours.",
+	"DEMO-LIVE-LIMIT":      "The maximum number of live demos has been reached. Try again later. Existing demos will keep running.",
+	"DEMO-TOKEN":           "This demo token is invalid or no longer available.",
+	"DEMO-UPDATE":          "This demo is already being updated or has reached its update limit. Updates do not extend its expiry.",
+	"DEMO-BUILD":           "Demo builds are unavailable right now. Try again later.",
 	"DEMO-BUILD-STARTING":  "The demo is starting.",
 	"DEMO-BUILD-FINISHING": "The update is finishing. Try again shortly.",
 	"DEMO-BUILD-LIVE":      "The demo is live.",
-	"DEMO-BUILD-FAILED":    "The demo could not start. Submit another update with the same token.",
-	"DEMO-ROLLED-BACK":     "The demo update failed; previous version still running. Submit another update with the same token.",
-	"DEMO-CHECK-FAILED":    "Could not check whether this app is an anonymous demo. Try again shortly.",
-	"DEMO-COMPILE-FAILED":  "The demo build failed. Submit another update with the same token.",
-	"DEMO-BUILD-TIMEOUT":   "The demo did not become ready within 60 seconds. Submit another update with the same token.",
-	"DEMO-SOURCE":          "Send a gzip tarball no larger than 5,000,000 bytes within 30 seconds.",
-	"DEMO-CLAIM-LATER":     "Claiming is not available yet.",
+	"DEMO-BUILD-FAILED":    "The demo could not start. Send another update with the same token.",
+	"DEMO-ROLLED-BACK":     "The update failed, but the previous version is still running. Send another update with the same token.",
+	"DEMO-CHECK-FAILED":    "The service could not check this demo. Try again shortly.",
+	"DEMO-COMPILE-FAILED":  "The demo build failed. Send another update with the same token.",
+	"DEMO-BUILD-TIMEOUT":   "The demo was not ready within 60 seconds. Send another update with the same token.",
+	"DEMO-SOURCE":          "Send a gzip tar archive no larger than 5,000,000 bytes within 30 seconds.",
+	"DEMO-CLAIM-LATER":     "Claiming is not available in this release.",
 	"DEMO-STATUS-LIMIT":    "Status requests are too frequent. Try again in two seconds.",
-	"DEMO-NOT-FOUND":       "This demo job is not available.",
+	"DEMO-NOT-FOUND":       "This demo job is no longer available.",
 }
 
 // DemoConfigError is shared with console startup so operator copy stays here.

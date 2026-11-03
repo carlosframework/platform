@@ -9,8 +9,9 @@ import (
 	"unicode/utf8"
 )
 
-// DraftCopy is DRAFT pending copy review. Callers use copy IDs for platform
-// refusals; tool output is never substituted into these messages.
+// DraftCopy was approved by delegation: Luna copy pass, 2026-11-03 (R22).
+// Callers use copy IDs for platform refusals; tool output is never substituted
+// into these messages.
 var DraftCopy = map[string]string{
 	"DEMO-SOURCE": "The source archive does not match the demo starter requirements.",
 	"DEMO-BUILD":  "The demo build could not be completed.",

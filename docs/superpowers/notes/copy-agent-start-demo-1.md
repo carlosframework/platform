@@ -1,76 +1,73 @@
 # Anonymous demo copy deck
 
-DRAFT pending the controller's copy pass. This deck records current text, not approval. API status messages use the API category below even when they report success. Repeated keys on different surfaces retain separate rows. Operator format placeholders receive the values named by their call sites; diagnostic errors are sanitized before reaching API callers. Compiler output, protocol identifiers, JSON keys, SQL, test strings and prose consumed only by agents are excluded.
+Approved by delegation: Luna copy pass (gpt-5.6-luna), 2026-11-03, brief and result under .superpowers (controller ruling R22)
+
+API status messages use the API category below even when they report success. Repeated keys on different surfaces retain separate rows. Operator format placeholders receive the values named by their call sites; diagnostic errors are sanitized before reaching API callers. Compiler output, protocol identifiers, JSON keys, SQL, test strings and prose consumed only by agents are excluded.
 
 Copy IDs added beyond the plan table: `DEMO-BUILD-FAILED`, `DEMO-BUILD-FINISHING`, `DEMO-BUILD-LIVE`, `DEMO-BUILD-STARTING`, `DEMO-BUILD-TIMEOUT`, `DEMO-CHECK-FAILED`, `DEMO-COMPILE-FAILED`, `DEMO-NOT-FOUND`, `DEMO-ROLLED-BACK`, `DEMO-STATUS-LIMIT`. `DEMO-OPERATOR-*` and numbered docs keys are collection labels for this deck, not new protocol IDs.
 
 | key | kind (API refusal relayed to a person / operator log / docs) | current text | placeholders | where (file:line) |
 | --- | --- | --- | --- | --- |
-| DEMO-EXPIRED | API refusal relayed to a person | This demo has expired and is being permanently removed. | none | internal/console/apidemo.go:31 |
-| DEMO-EXPIRED-CLEANUP | operator log | Demo cleanup failed. Its place stays reserved until cleanup succeeds. | demo ID, host, assigned box, error | internal/console/demo_expiry.go:expireDemos; internal/console/apidemo.go:demoCopy |
-| DEMO-EXPIRED-WAITING | operator log | Demo cleanup is waiting for its box. If the box is offline, cleanup resumes when it reconnects. Its place stays reserved. | demo ID, host, assigned box | internal/console/demo_expiry.go:expireDemoLocked; internal/console/apidemo.go:demoCopy |
-| DEMO-EXPIRED-PURGED | audit | The expired demo has been permanently removed. | none | internal/console/demo_expiry.go:finishDemoPurge; internal/console/apidemo.go:demoCopy |
-| DEMO-EXPIRED-AGENT | operator log | agent: DEMO-EXPIRED: cleanup failed demo=%s host=%s box=%s retry=%s: %v | demo ID, host, box, backoff, error | internal/host/demo_cleanup.go:demoWorker.deliverDemoRetirement |
-| DEMO-EXPIRED-DANGLING | operator log | instance-control: demo purge: skipping dangling live link %s | live link name | internal/instancectl/demo_versions.go:Server.purgeDemoVersions |
-| DEMO-POLICY | API refusal relayed to a person | This operation is not available for anonymous demos. Their restrictions and 24-hour expiry cannot be changed. | none | internal/console/apidemo.go:32 |
-| DEMO-CONFIG | API refusal relayed to a person | Demo settings are incomplete or inconsistent. Check the holding account, fleet and domain. | none | internal/console/apidemo.go:33 |
-| DEMO-CREATE-LIMIT | API refusal relayed to a person | The daily demo creation limit has been reached. Try again after 24 hours. | none | internal/console/apidemo.go:34 |
-| DEMO-LIVE-LIMIT | API refusal relayed to a person | All demo places are in use. Existing demos are kept. Try again later. | none | internal/console/apidemo.go:35 |
-| DEMO-TOKEN | API refusal relayed to a person | This demo credential is invalid or no longer available. | none | internal/console/apidemo.go:36 |
-| DEMO-UPDATE | API refusal relayed to a person | A build is already active or this demo has used its update limit. Updates do not extend expiry. | none | internal/console/apidemo.go:37 |
-| DEMO-BUILD | API refusal relayed to a person | Demo builds are unavailable. Try again later. | none | internal/console/apidemo.go:38 |
-| DEMO-BUILD-STARTING | API refusal relayed to a person | The demo is starting. | none | internal/console/apidemo.go:39 |
-| DEMO-BUILD-FINISHING | API refusal relayed to a person | The update is finishing. Try again shortly. | none | internal/console/apidemo.go:40 |
-| DEMO-BUILD-LIVE | API refusal relayed to a person | The demo is live. | none | internal/console/apidemo.go:41 |
-| DEMO-BUILD-FAILED | API refusal relayed to a person | The demo could not start. Submit another update with the same token. | none | internal/console/apidemo.go:42 |
-| DEMO-ROLLED-BACK | API refusal relayed to a person | The demo update failed; previous version still running. Submit another update with the same token. | none | internal/console/apidemo.go:43 |
-| DEMO-CHECK-FAILED | API refusal relayed to a person | Could not check whether this app is an anonymous demo. Try again shortly. | none | internal/console/apidemo.go:44 |
-| DEMO-COMPILE-FAILED | API refusal relayed to a person | The demo build failed. Submit another update with the same token. | none | internal/console/apidemo.go:45 |
-| DEMO-BUILD-TIMEOUT | API refusal relayed to a person | The demo did not become ready within 60 seconds. Submit another update with the same token. | none | internal/console/apidemo.go:46 |
-| DEMO-SOURCE | API refusal relayed to a person | Send a gzip tarball no larger than 5,000,000 bytes within 30 seconds. | none | internal/console/apidemo.go:47 |
-| DEMO-CLAIM-LATER | API refusal relayed to a person | Claiming is not available yet. | none | internal/console/apidemo.go:48 |
-| DEMO-STATUS-LIMIT | API refusal relayed to a person | Status requests are too frequent. Try again in two seconds. | none | internal/console/apidemo.go:49 |
-| DEMO-NOT-FOUND | API refusal relayed to a person | This demo job is not available. | none | internal/console/apidemo.go:50 |
-| DEMO-DATA | API refusal relayed to a person | Demo data stays on its assigned server and has no backup. This demo cannot be moved, copied or imported. If its local data is lost, it cannot be restored. | none | internal/console/demo_data.go:8 |
-| DEMO-SOURCE | API refusal relayed to a person | The source archive does not match the demo starter requirements. | none | internal/demobuild/diagnostics.go:15 |
-| DEMO-BUILD | API refusal relayed to a person | The demo build could not be completed. | none | internal/demobuild/diagnostics.go:16 |
+| DEMO-EXPIRED | API refusal relayed to a person | This demo has expired and will be removed permanently. | none | internal/console/apidemo.go:36 |
+| DEMO-POLICY | API refusal relayed to a person | Anonymous demos cannot use this operation. Their restrictions and 24-hour expiry cannot be changed. | none | internal/console/apidemo.go:37 |
+| DEMO-CONFIG | API refusal relayed to a person | Anonymous demos are not available right now. Try again later. | none | internal/console/apidemo.go:38 |
+| DEMO-CREATE-LIMIT | API refusal relayed to a person | The daily limit for creating demos has been reached. Try again after 24 hours. | none | internal/console/apidemo.go:39 |
+| DEMO-LIVE-LIMIT | API refusal relayed to a person | The maximum number of live demos has been reached. Try again later. Existing demos will keep running. | none | internal/console/apidemo.go:40 |
+| DEMO-TOKEN | API refusal relayed to a person | This demo token is invalid or no longer available. | none | internal/console/apidemo.go:41 |
+| DEMO-UPDATE | API refusal relayed to a person | This demo is already being updated or has reached its update limit. Updates do not extend its expiry. | none | internal/console/apidemo.go:42 |
+| DEMO-BUILD | API refusal relayed to a person | Demo builds are unavailable right now. Try again later. | none | internal/console/apidemo.go:43 |
+| DEMO-BUILD-STARTING | API refusal relayed to a person | The demo is starting. | none | internal/console/apidemo.go:44 |
+| DEMO-BUILD-FINISHING | API refusal relayed to a person | The update is finishing. Try again shortly. | none | internal/console/apidemo.go:45 |
+| DEMO-BUILD-LIVE | API refusal relayed to a person | The demo is live. | none | internal/console/apidemo.go:46 |
+| DEMO-BUILD-FAILED | API refusal relayed to a person | The demo could not start. Send another update with the same token. | none | internal/console/apidemo.go:47 |
+| DEMO-ROLLED-BACK | API refusal relayed to a person | The update failed, but the previous version is still running. Send another update with the same token. | none | internal/console/apidemo.go:48 |
+| DEMO-CHECK-FAILED | API refusal relayed to a person | The service could not check this demo. Try again shortly. | none | internal/console/apidemo.go:49 |
+| DEMO-COMPILE-FAILED | API refusal relayed to a person | The demo build failed. Send another update with the same token. | none | internal/console/apidemo.go:50 |
+| DEMO-BUILD-TIMEOUT | API refusal relayed to a person | The demo was not ready within 60 seconds. Send another update with the same token. | none | internal/console/apidemo.go:51 |
+| DEMO-SOURCE | API refusal relayed to a person | Send a gzip tar archive no larger than 5,000,000 bytes within 30 seconds. | none | internal/console/apidemo.go:52 |
+| DEMO-CLAIM-LATER | API refusal relayed to a person | Claiming is not available in this release. | none | internal/console/apidemo.go:53 |
+| DEMO-STATUS-LIMIT | API refusal relayed to a person | Status requests are too frequent. Try again in two seconds. | none | internal/console/apidemo.go:54 |
+| DEMO-NOT-FOUND | API refusal relayed to a person | This demo job is no longer available. | none | internal/console/apidemo.go:55 |
+| DEMO-DATA | API refusal relayed to a person | Demo data stays on its assigned server and has no backup. The demo cannot be moved, copied or imported. If that server loses the data, it cannot be restored. | none | internal/console/demo_data.go:7 |
+| DEMO-SOURCE | API refusal relayed to a person | The source archive does not match the demo starter requirements. | none | internal/demobuild/diagnostics.go:16 |
+| DEMO-BUILD | API refusal relayed to a person | The demo build could not be completed. | none | internal/demobuild/diagnostics.go:17 |
 | DEMO-OPERATOR-024 | operator log | console: demo job recovery: %v | %v | cmd/console/main.go:692 |
 | DEMO-OPERATOR-025 | operator log | console: record view backstop: %v | %v | cmd/console/main.go:1839 |
 | DEMO-OPERATOR-026 | operator log | console: demo backstop: %v | %v | cmd/console/main.go:1844 |
 | DEMO-OPERATOR-027 | operator log | console: demo backstop changes: %v | %v | cmd/console/main.go:1851 |
 | DEMO-OPERATOR-028 | operator log | %s: refusing to wake: %w: its demo descriptor changed | %s, %w | internal/activator/wakeidentity.go:113 |
-| DEMO-OPERATOR-029 | operator log | console: DEMO-CONFIG: %s: %v | %s, %v | internal/console/apidemo.go:64 |
-| DEMO-OPERATOR-030 | operator log | console: DEMO-CONFIG: %s | %s | internal/console/apidemo.go:66 |
-| DEMO-OPERATOR-031 | operator log | claims mode is incompatible | none | internal/console/apidemo.go:79 |
-| DEMO-OPERATOR-032 | operator log | release store is missing | none | internal/console/apidemo.go:82 |
-| DEMO-OPERATOR-033 | operator log | registry is missing | none | internal/console/apidemo.go:85 |
-| DEMO-OPERATOR-034 | operator log | console origin | none | internal/console/apidemo.go:89 |
-| DEMO-OPERATOR-035 | operator log | console host overlap | none | internal/console/apidemo.go:92 |
-| DEMO-OPERATOR-036 | operator log | primary apps zone overlap | none | internal/console/apidemo.go:95 |
-| DEMO-OPERATOR-037 | operator log | holding account | none | internal/console/apidemo.go:99 |
-| DEMO-OPERATOR-038 | operator log | holding account memberships | none | internal/console/apidemo.go:102 |
-| DEMO-OPERATOR-039 | operator log | holding account credentials | none | internal/console/apidemo.go:103 |
-| DEMO-OPERATOR-040 | operator log | holding account ordinary apps | none | internal/console/apidemo.go:104 |
-| DEMO-OPERATOR-041 | operator log | registry open | none | internal/console/apidemo.go:113 |
-| DEMO-OPERATOR-042 | operator log | fleet listing | none | internal/console/apidemo.go:117 |
-| DEMO-OPERATOR-043 | operator log | fleet ownership: holding account owns another fleet | none | internal/console/apidemo.go:123 |
-| DEMO-OPERATOR-044 | operator log | fleet ownership | none | internal/console/apidemo.go:129 |
-| DEMO-OPERATOR-045 | operator log | domain claims listing | none | internal/console/apidemo.go:137 |
-| DEMO-OPERATOR-046 | operator log | domain claims key is invalid | none | internal/console/apidemo.go:145 |
-| DEMO-OPERATOR-047 | operator log | domain claims overlap | none | internal/console/apidemo.go:148 |
-| DEMO-OPERATOR-048 | operator log | holding account: %w | %w | internal/console/apidemo.go:159 |
-| DEMO-OPERATOR-049 | operator log | holding account is unavailable | none | internal/console/apidemo.go:162 |
-| DEMO-OPERATOR-050 | operator log | admission registry or release store is missing | none | internal/console/apidemo.go:165 |
-| DEMO-OPERATOR-051 | operator log | fleet routes registry: %w | %w | internal/console/apidemo.go:169 |
-| DEMO-OPERATOR-052 | operator log | fleet routes listing: %w | %w | internal/console/apidemo.go:173 |
-| DEMO-OPERATOR-053 | operator log | fleet routes lifecycle: %w | %w | internal/console/apidemo.go:179 |
-| DEMO-OPERATOR-054 | operator log | fleet routes include a non-demo or orphan route | none | internal/console/apidemo.go:182 |
-| DEMO-OPERATOR-055 | operator log | orphan list failure: %w | %w | internal/console/apidemo.go:189 |
-| DEMO-OPERATOR-056 | operator log | orphan objects: invalid app key | none | internal/console/apidemo.go:195 |
-| DEMO-OPERATOR-057 | operator log | orphan objects lifecycle: %w | %w | internal/console/apidemo.go:199 |
-| DEMO-OPERATOR-058 | operator log | orphan objects lack a demo app | none | internal/console/apidemo.go:202 |
-| DEMO-OPERATOR-059 | operator log | admission refused | none | internal/console/apidemo.go:236 |
-| DEMO-OPERATOR-060 | operator log | console: demo admission ready | none | internal/console/apidemo.go:238 |
+| DEMO-OPERATOR-029 | operator log | console: DEMO-CONFIG: %s: %v | %s, %v | internal/console/apidemo.go:69 |
+| DEMO-OPERATOR-030 | operator log | console: DEMO-CONFIG: %s | %s | internal/console/apidemo.go:69 |
+| DEMO-OPERATOR-031 | operator log | claims mode is incompatible | none | internal/console/apidemo.go:84 |
+| DEMO-OPERATOR-032 | operator log | release store is missing | none | internal/console/apidemo.go:87 |
+| DEMO-OPERATOR-033 | operator log | registry is missing | none | internal/console/apidemo.go:90 |
+| DEMO-OPERATOR-034 | operator log | console origin | none | internal/console/apidemo.go:94 |
+| DEMO-OPERATOR-035 | operator log | console host overlap | none | internal/console/apidemo.go:97 |
+| DEMO-OPERATOR-036 | operator log | primary apps zone overlap | none | internal/console/apidemo.go:100 |
+| DEMO-OPERATOR-037 | operator log | holding account | none | internal/console/apidemo.go:104 |
+| DEMO-OPERATOR-038 | operator log | holding account memberships | none | internal/console/apidemo.go:107 |
+| DEMO-OPERATOR-039 | operator log | holding account credentials | none | internal/console/apidemo.go:108 |
+| DEMO-OPERATOR-040 | operator log | holding account ordinary apps | none | internal/console/apidemo.go:109 |
+| DEMO-OPERATOR-041 | operator log | registry open | none | internal/console/apidemo.go:118 |
+| DEMO-OPERATOR-042 | operator log | fleet listing | none | internal/console/apidemo.go:122 |
+| DEMO-OPERATOR-043 | operator log | fleet ownership: holding account owns another fleet | none | internal/console/apidemo.go:128 |
+| DEMO-OPERATOR-044 | operator log | fleet ownership | none | internal/console/apidemo.go:128 |
+| DEMO-OPERATOR-045 | operator log | domain claims listing | none | internal/console/apidemo.go:142 |
+| DEMO-OPERATOR-046 | operator log | domain claims key is invalid | none | internal/console/apidemo.go:150 |
+| DEMO-OPERATOR-047 | operator log | domain claims overlap | none | internal/console/apidemo.go:153 |
+| DEMO-OPERATOR-048 | operator log | holding account: %w | %w | internal/console/apidemo.go:164 |
+| DEMO-OPERATOR-049 | operator log | holding account is unavailable | none | internal/console/apidemo.go:167 |
+| DEMO-OPERATOR-050 | operator log | admission registry or release store is missing | none | internal/console/apidemo.go:170 |
+| DEMO-OPERATOR-051 | operator log | fleet routes registry: %w | %w | internal/console/apidemo.go:174 |
+| DEMO-OPERATOR-052 | operator log | fleet routes listing: %w | %w | internal/console/apidemo.go:178 |
+| DEMO-OPERATOR-053 | operator log | fleet routes lifecycle: %w | %w | internal/console/apidemo.go:184 |
+| DEMO-OPERATOR-054 | operator log | fleet routes include a non-demo or orphan route | none | internal/console/apidemo.go:187 |
+| DEMO-OPERATOR-055 | operator log | orphan list failure: %w | %w | internal/console/apidemo.go:194 |
+| DEMO-OPERATOR-056 | operator log | orphan objects: invalid app key | none | internal/console/apidemo.go:200 |
+| DEMO-OPERATOR-057 | operator log | orphan objects lifecycle: %w | %w | internal/console/apidemo.go:204 |
+| DEMO-OPERATOR-058 | operator log | orphan objects lack a demo app | none | internal/console/apidemo.go:207 |
+| DEMO-OPERATOR-059 | operator log | admission refused | none | internal/console/apidemo.go:241 |
+| DEMO-OPERATOR-060 | operator log | console: demo admission ready | none | internal/console/apidemo.go:243 |
 | DEMO-OPERATOR-061 | operator log | console: demo mutation %s/%s: app life: %v | %s, %v | internal/console/demo_domains.go:23 |
 | DEMO-OPERATOR-062 | operator log | demo-build: unavailable or fenced job | none | internal/console/demo_jobs.go:25 |
 | DEMO-OPERATOR-063 | operator log | demo-build: queue full | none | internal/console/demo_jobs.go:26 |
@@ -129,17 +126,32 @@ Copy IDs added beyond the plan table: `DEMO-BUILD-FAILED`, `DEMO-BUILD-FINISHING
 | DEMO-OPERATOR-116 | operator log | instance-control: demo box configuration refused | none | internal/instancectl/server.go:273 |
 | DEMO-OPERATOR-117 | operator log | instance-control: demo builder: %v | %v | internal/instancectl/server.go:349 |
 | DEMO-OPERATOR-118 | operator log | instance-control: demo builder: %v | %v | internal/instancectl/server.go:377 |
-| DEMO-OPERATOR-DOCS-01 | docs | ### Anonymous demo apps on dev | none | README.md:602 |
-| DEMO-OPERATOR-DOCS-02 | docs | Anonymous demos accept a locked Go source archive and keep a local SQLite database for 24 hours. Updates keep the same expiry and database. There are no backups or recovery after box loss. Demos cannot send mail, use object storage, schedules, sidecars or custom domains. Claiming is reserved for Plan 3 and is not available in this slice. | none | README.md:604 |
-| DEMO-OPERATOR-DOCS-03 | docs | Keep admission off until the designated dev witness and branch review pass. Local protocol tests do not prove systemd isolation, public DNS or TLS. Infrastructure work needs approval for its exact scope before you create or change anything. | none | README.md:606 |
-| DEMO-OPERATOR-DOCS-04 | docs | Use a dedicated non-ops holding account with no human members or service credentials. It must own only the demo fleet. The fleet must be empty on first enablement, with no ordinary apps or orphaned app objects. Demos stay on their assigned box. Run nested linux-arm64 boxes with host claims off. Root applies the small tier and denies outbound networking to every instance on a demo box, so do not share that fleet with ordinary apps. | none | README.md:608 |
+| DEMO-OPERATOR-DOCS-01 | docs | ### Anonymous demo apps in development | none | README.md:602 |
+| DEMO-OPERATOR-DOCS-02 | docs | Anonymous demos accept a locked Go source archive and keep a local SQLite database for 24 hours. Updates keep the same expiry and database. There are no backups, and data is not recoverable after box loss. Demos cannot send mail, use object storage or schedules, run sidecars, or use custom domains. Claiming is not available in this release. | none | README.md:604 |
+| DEMO-OPERATOR-DOCS-03 | docs | Keep admission off until the designated dev witness and branch review have passed. Local protocol tests do not prove systemd isolation, public DNS or TLS. Infrastructure work needs approval for its exact scope before you create or change anything. | none | README.md:606 |
+| DEMO-OPERATOR-DOCS-04 | docs | Use a dedicated non-ops holding account with no human members or service credentials. It must own only the demo fleet. The fleet must be empty when you first enable admission, with no ordinary apps or orphaned app objects. Demos stay on their assigned box. Run nested linux-arm64 boxes with host claims off. Root applies the small tier and denies outbound networking to every instance on a demo box. Do not share that fleet with ordinary apps. | none | README.md:608 |
 | DEMO-OPERATOR-DOCS-05 | docs | Set these variables on the console: | none | README.md:610 |
-| DEMO-OPERATOR-DOCS-06 | docs | \| Variable \| Setting \|<br>\| --- \| --- \|<br>\| `CARLOS_DEMO_APPS` \| `1` enables admission; unset leaves it off. \|<br>\| `CARLOS_DEMO_ACCOUNT` \| The dedicated holding account's sqid. \|<br>\| `CARLOS_DEMO_FLEET` \| The fleet owned by that account. \|<br>\| `CARLOS_DEMO_DOMAIN` \| Your bare demo domain, for example `demo.example.com`. It must not overlap the console, primary apps zone or another domain claim. \|<br>\| `CARLOS_DEMO_CREATE_PER_IP_DAY` \| Positive integer, default `30`. IPv6 callers share their /64 budget. \|<br>\| `CARLOS_DEMO_CREATE_GLOBAL_DAY` \| Positive integer, default `100`. \|<br>\| `CARLOS_DEMO_MAX_LIVE` \| Positive integer, default `20`. Failed and retiring demos retain their place until cleanup completes. \| | none | README.md:612 |
+| DEMO-OPERATOR-DOCS-06 | docs | \| Variable \| Setting \|<br>\| --- \| --- \|<br>\| `CARLOS_DEMO_APPS` \| `1` enables admission; leaving it unset keeps admission off. \|<br>\| `CARLOS_DEMO_ACCOUNT` \| The dedicated holding account's sqid. \|<br>\| `CARLOS_DEMO_FLEET` \| The fleet owned by that account. \|<br>\| `CARLOS_DEMO_DOMAIN` \| Your bare demo domain, for example `demo.example.com`. It must not overlap the console, primary apps zone or another domain claim. \|<br>\| `CARLOS_DEMO_CREATE_PER_IP_DAY` \| Positive integer. Default `30`. IPv6 callers share their /64 budget. \|<br>\| `CARLOS_DEMO_CREATE_GLOBAL_DAY` \| Positive integer. Default `100`. \|<br>\| `CARLOS_DEMO_MAX_LIVE` \| Positive integer. Default `20`. Failed and retiring demos keep their place until cleanup completes. \| | none | README.md:612 |
 | DEMO-OPERATOR-DOCS-07 | docs | Put each demo box's settings in its root-owned `/etc/carlos/host.env`. Set `CARLOS_DEMO_BOX=1` and the same `CARLOS_DEMO_ACCOUNT`, `CARLOS_DEMO_FLEET` and `CARLOS_DEMO_DOMAIN` tuple as the console. Keep the box's existing `CARLOS_FLEET`, box identity, tunnel credentials and release public key consistent with that fleet. These are per-box authority settings. Preserve them through host.env rewrites, using the same per-box mechanism as `CARLOS_FLEET`; do not deliver them through shared or regional parameters. | none | README.md:622 |
-| DEMO-OPERATOR-DOCS-08 | docs | On each designated builder, also set `CARLOS_DEMO_BUILD_WORKER=1`, `CARLOS_DEMO_BUILD_CONCURRENCY=1`, `CARLOS_DEMO_TOOLCHAIN_DIR` to its absolute immutable bundle directory, and `CARLOS_DEMO_CONSOLE_URL` to the console's HTTPS origin, for example [https://console.example.com](https://console.example.com). Preserve these per-box values through rewrites too. Concurrency accepts `1` through `4`; each build needs a 1 GiB memory allowance, so keep `1` until the box has capacity for more. The console URL must be the console origin, not the tunnel hostname or the operator's CLI setting. | none | README.md:624 |
+| DEMO-OPERATOR-DOCS-08 | docs | On each designated builder, also set `CARLOS_DEMO_BUILD_WORKER=1`, `CARLOS_DEMO_BUILD_CONCURRENCY=1`, `CARLOS_DEMO_TOOLCHAIN_DIR` to its absolute immutable bundle directory, and `CARLOS_DEMO_CONSOLE_URL` to the console's HTTPS origin, for example [https://console.example.com](https://console.example.com). Preserve these per-box values through rewrites too. Concurrency accepts values from `1` through `4`; each build needs a 1 GiB memory allowance, so keep `1` until the box has capacity for more. The console URL must be the console origin, not the tunnel hostname or the operator's CLI setting. | none | README.md:624 |
 | DEMO-OPERATOR-DOCS-09 | docs | Build the toolchain bundle on the operator side before enabling a worker. Use native linux-arm64 Go 1.26.10 and the Rastrillo v0.30.2 dependency closure in `internal/demobuild/toolchain.lock.json`. Copy the Go distribution into the bundle root, the complete module cache into `mod/`, and a cache prewarmed by an offline build of `internal/console/testdata/demo` into `cache/`. Include Fiesta as embedded starter assets when needed; it is not a Go module. The starter contract permits only standard-library and pinned Rastrillo imports, exact locked module requirements and sums, and no vendor tree, toolchain directive, generator or alternate dependency inputs. | none | README.md:626 |
 | DEMO-OPERATOR-DOCS-10 | docs | Make the directory and its ancestors root-owned and safe from agent writes. Bundle files must be regular files with mode `0444` or `0555`; symlinks, hard links and unlisted files are refused. Write `MANIFEST` with LF endings and a final LF. Its first lines are `go<TAB>1.26.10` and `modules<TAB><Lock.ModulesDigest()>`. Follow them with one tab-separated row per file other than `MANIFEST`, sorted by relative path: relative path, four-digit octal mode, decimal size, lowercase SHA-256. `Lock.ModulesDigest()` hashes the canonical dependency lock; the worker's bundle digest separately hashes the exact manifest bytes. `host.CheckDemoToolchain` checks the entire bundle, then worker initialization must pass the nested isolation check and compile its trusted probe in the disposable offline service. There is no download fallback. To replace a bundle, drain builds, install a new immutable directory, update the per-box path and restart root control. | <TAB>, <Lock.ModulesDigest()> | README.md:628 |
-| DEMO-OPERATOR-DOCS-11 | docs | For an approved rollout, point wildcard DNS for your demo domain at the existing ingress and install wildcard TLS using the deployment's existing certificate workflow. The edge includes `CARLOS_DEMO_DOMAIN` among its explicit wildcard parents. Roll the built boxes and ingress first, then the console. Confirm the box reports `anonymous-demo-v1` with the expected verified bundle digest, the policy writer can acquire its lease, and change delivery is working before enabling admission. Verify an ordinary app through its own hostname as well. | none | README.md:630 |
-| DEMO-OPERATOR-DOCS-12 | docs | For the smoke check, gzip a tar archive of the locked starter's files without a wrapper directory. Submit it without login to `POST /api/demo/apps` as `application/gzip`; the compressed limit is 5,000,000 bytes. Keep the returned claim token private. Poll `GET /api/demo/jobs/<jobID>` until it reports live, then GET its exact HTTPS URL and check `X-Carlos-Version`. Write a SQLite value, submit changed source to the same POST endpoint with `Authorization: Bearer <claimToken>`, and verify a new version serves the saved value. An update must not extend the 24-hour lifetime. An unavailable worker or failed policy check must refuse admission. | <jobID>, <claimToken> | README.md:632 |
-| DEMO-OPERATOR-DOCS-13 | docs | Run `CARLOS_DEMO_DEV_WITNESS=1 go test ./internal/host -run '^TestDemoDevKernelAndPurge$' -count=1 -v` only on an explicitly designated disposable, idle linux-arm64 systemd sandbox. Install the built binary and this checkout's unit templates first. The application witness needs no pre-existing demo drop-ins; the builder witness needs root control active with its worker switch off, concurrency one, and `CARLOS_DEMO_TOOLCHAIN_DIR` pointing at the verified bundle. The root release/adoption gate must be available for the purge witness. The test exercises application and builder isolation, root stop-before-delete, and the local protocol and durability checks. A skip is outstanding evidence, never a pass for rollout. Real DNS, TLS and fleet activation still need a separately recorded deployment check. | none | README.md:634 |
-| DEMO-OPERATOR-DOCS-14 | docs | After the smoke check, unset `CARLOS_DEMO_APPS` unless persistent dev admission was approved. Retain the account, fleet and domain settings and keep cleanup workers running. The next healthy five-minute expiry pass retires demos at 24 hours; allow up to ten minutes for serving to stop. Local DB, WAL, SHM, runtime and build scratch must be removed before the assigned box acknowledges cleanup. Bucket content and the initialization marker must be gone before the place is released. A disconnected box keeps its cleanup obligation until reconnect; it must not restart the expired demo. Confirm the job is expired, the host no longer serves, and cleanup has completed before dismantling witness resources. Public demo hostnames are never reused, and minimal host tombstones remain after detailed history ages out. | none | README.md:636 |
+| DEMO-OPERATOR-DOCS-11 | docs | For an approved rollout, point wildcard DNS for your demo domain at the existing ingress and install wildcard TLS through the deployment's existing certificate workflow. The edge includes `CARLOS_DEMO_DOMAIN` among its explicit wildcard parents. Roll out the built boxes and ingress first, then the console. Confirm the box reports `anonymous-demo-v1` with the expected verified bundle digest, the policy writer can acquire its lease, and change delivery is working before enabling admission. Verify an ordinary app through its own hostname as well. | none | README.md:630 |
+| DEMO-OPERATOR-DOCS-12 | docs | For the smoke check, gzip a tar archive of the locked starter's files without a wrapper directory. Submit it without logging in to `POST /api/demo/apps` as `application/gzip`; the compressed limit is 5,000,000 bytes. Keep the returned claim token private. Poll `GET /api/demo/jobs/<jobID>` until it reports live. Then GET its exact HTTPS URL and check `X-Carlos-Version`. Write a SQLite value, submit changed source to the same POST endpoint with `Authorization: Bearer <claimToken>`, and verify that a new version serves the saved value. An update must not extend the 24-hour lifetime. An unavailable worker or failed policy check must refuse admission. | <jobID>, <claimToken> | README.md:632 |
+| DEMO-OPERATOR-DOCS-13 | docs | Run `CARLOS_DEMO_DEV_WITNESS=1 go test ./internal/host -run '^TestDemoDevKernelAndPurge$' -count=1 -v` only on an explicitly designated disposable, idle linux-arm64 systemd sandbox. Install the built binary and this checkout's unit templates first. The application witness needs no pre-existing demo drop-ins; the builder witness needs root control active with its worker switch off, concurrency one, and `CARLOS_DEMO_TOOLCHAIN_DIR` pointing at the verified bundle. The root release/adoption gate must be available for the purge witness. The test exercises application and builder isolation, root stop-before-delete, and the local protocol and durability checks. A skipped test is outstanding evidence, not a rollout pass. Real DNS, TLS and fleet activation still need a separately recorded deployment check. | none | README.md:634 |
+| DEMO-OPERATOR-DOCS-14 | docs | After the smoke check, unset `CARLOS_DEMO_APPS` unless persistent dev admission was approved. Retain the account, fleet and domain settings and keep cleanup workers running. The next healthy five-minute expiry pass retires demos at 24 hours. Allow up to ten minutes for serving to stop. Local DB, WAL, SHM, runtime and build scratch must be removed before the assigned box acknowledges cleanup. Bucket content and the initialization marker must be gone before the place is released. A disconnected box keeps its cleanup obligation until reconnect. It must not restart the expired demo. Confirm that the job is expired, the host no longer serves, and cleanup has completed before dismantling witness resources. Never reuse public demo hostnames. Keep minimal host tombstones after detailed history ages out. | none | README.md:636 |
+
+## Delta (pending copy pass)
+
+DRAFT. Task 8 added these surfaces after the delegated deck. The retirement audit reuses the approved `DEMO-EXPIRED` text above.
+
+| key | kind (API refusal relayed to a person / operator log / docs) | current text | placeholders | where (file:line) |
+| --- | --- | --- | --- | --- |
+| DEMO-EXPIRED-CLEANUP | operator log | Demo cleanup failed. Its place stays reserved until cleanup succeeds. | demo ID, host, assigned box, error | internal/console/demo_expiry.go:expireDemos; internal/console/apidemo.go:demoCopy |
+| DEMO-EXPIRED-WAITING | operator log | Demo cleanup is waiting for its box. If the box is offline, cleanup resumes when it reconnects. Its place stays reserved. | demo ID, host, assigned box | internal/console/demo_expiry.go:expireDemoLocked; internal/console/apidemo.go:demoCopy |
+| DEMO-EXPIRED-PURGED | audit | The expired demo has been permanently removed. | none | internal/console/demo_expiry.go:finishDemoPurge; internal/console/apidemo.go:demoCopy |
+| DEMO-EXPIRED-AGENT | operator log | agent: DEMO-EXPIRED: cleanup failed demo=%s host=%s box=%s retry=%s: %v | demo ID, host, box, backoff, error | internal/host/demo_cleanup.go:demoWorker.deliverDemoRetirement |
+| DEMO-EXPIRED-DANGLING | operator log | instance-control: demo purge: skipping dangling live link %s | live link name | internal/instancectl/demo_versions.go:Server.purgeDemoVersions |
+| DEMO-EXPIRED-CLEANUP-LOG | operator log | console: DEMO-EXPIRED: %s demo=%s host=%s box=%s: %v | copy message, demo ID, host, assigned box, error | internal/console/demo_expiry.go:expireDemos |
+| DEMO-EXPIRED-WAITING-LOG | operator log | console: DEMO-EXPIRED: %s demo=%s host=%s box=%s | copy message, demo ID, host, assigned box | internal/console/demo_expiry.go:expireDemoLocked |
+| DEMO-EXPIRED | audit | This demo has expired and will be removed permanently. | none | internal/console/demo_expiry.go:expireDemoLocked; internal/console/apidemo.go:demoCopy |
