@@ -33,13 +33,15 @@ func runDomainBuyVerb(args []string, buy bool) {
 	acctRaw := fs.String("account", "", domainsBuyCopy["accountFlag"])
 	acctID := fs.String("account-id", "", domainsBuyCopy["accountIDFlag"])
 	console := consoleOption(fs, domainsBuyCopy["consoleFlag"])
-	var app, contactFile string
+	var app, contactFile, country string
 	var yes, noWait bool
 	if buy {
 		fs.StringVar(&app, "app", "", domainsBuyCopy["appFlag"])
 		fs.StringVar(&contactFile, "contact-file", "", domainsBuyCopy["contactFileFlag"])
 		fs.BoolVar(&yes, "yes", false, domainsBuyCopy["yesFlag"])
 		fs.BoolVar(&noWait, "no-wait", false, domainsBuyCopy["noWaitFlag"])
+	} else {
+		fs.StringVar(&country, "country", "", domainsBuyCopy["countryFlag"])
 	}
 	fs.Usage = flagUsage(fs, usage)
 	pos, err := parseInterspersed(fs, args)
@@ -49,6 +51,17 @@ func runDomainBuyVerb(args []string, buy bool) {
 	if len(pos) != 1 || strings.TrimSpace(pos[0]) == "" || (buy && strings.TrimSpace(app) == "") {
 		log.Fatal(usage)
 	}
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "country" {
+			if len(country) != 2 {
+				log.Fatal(domainsBuyCopy["countryInvalid"])
+			}
+			country = strings.ToUpper(country)
+			if len(country) != 2 || country[0] < 'A' || country[0] > 'Z' || country[1] < 'A' || country[1] > 'Z' {
+				log.Fatal(domainsBuyCopy["countryInvalid"])
+			}
+		}
+	})
 	sess := requireAPISession(verb, *console)
 	printUsing(stdout, sess)
 	acct := resolvedAccount(sess, acctRaw, acctID)
@@ -60,7 +73,7 @@ func runDomainBuyVerb(args []string, buy bool) {
 			now: time.Now, wait: waitDomainBuy,
 		})
 	} else {
-		err = domainsCheck(ctx, sess, acct, strings.TrimSpace(pos[0]), stdout)
+		err = domainsCheck(ctx, sess, acct, strings.TrimSpace(pos[0]), country, stdout)
 	}
 	if err != nil {
 		log.Fatal(err)
@@ -75,8 +88,8 @@ func printDomainQuote(out io.Writer, q domainQuoteResp) {
 	fmt.Fprintf(out, domainsBuyCopy["quote"], q.Domain, availability, plans.FormatMinor(q.Currency, q.Price), strings.ToUpper(q.Currency))
 }
 
-func domainsCheck(ctx context.Context, s *apiSession, acct apiAcct, name string, out io.Writer) error {
-	q, err := s.postDomainCheck(ctx, acct, name, "")
+func domainsCheck(ctx context.Context, s *apiSession, acct apiAcct, name, country string, out io.Writer) error {
+	q, err := s.postDomainCheck(ctx, acct, name, country)
 	if err != nil {
 		return err
 	}

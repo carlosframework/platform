@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -54,7 +55,7 @@ func buyTestOptions(out *bytes.Buffer) domainBuyOptions {
 func TestDomainsCheckPrintsPrice(t *testing.T) {
 	ts := buyTestServer(t, nil, nil)
 	var out bytes.Buffer
-	if err := domainsCheck(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bab"}, "shop.com", &out); err != nil {
+	if err := domainsCheck(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bab"}, "shop.com", "", &out); err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{"shop.com", "available", "12.99", "EUR"} {
@@ -394,6 +395,73 @@ func TestDomainsCheckCommand(t *testing.T) {
 	out, err := cmd.CombinedOutput()
 	if err != nil || !strings.Contains(string(out), "12.99") || !strings.Contains(string(out), "EUR") {
 		t.Fatalf("error=%v output=%s", err, out)
+	}
+}
+
+func runCheckTestCommand(t *testing.T, base string, args ...string) (string, error) {
+	t.Helper()
+	scratch := t.TempDir()
+	creds := filepath.Join(scratch, "credentials")
+	writeTestCredential(t, creds, base)
+	argv := append([]string{"domains", "check", "shop.com", "--account", "bab", "--console", base}, args...)
+	cmd := exec.Command(buildCarlos(t), argv...)
+	cmd.Dir = scratch
+	cmd.Env = carlosTestEnv(t, "CARLOS_CREDENTIALS="+creds, "CARLOS_DEPLOYMENT_BUCKET=", "CARLOS_DEPLOYMENT_DIR=", "CARLOS_CONFIG=")
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+func TestDomainsCheckCountryFlag(t *testing.T) {
+	for _, country := range []string{"IE", "ie", "iE"} {
+		t.Run(country, func(t *testing.T) {
+			var checks atomic.Int32
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				checks.Add(1)
+				var in struct{ Name, Country string }
+				if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+					t.Error(err)
+				}
+				if r.Method != "POST" || r.URL.Path != buyTestPath+"/check" || in.Name != "shop.com" || in.Country != "IE" {
+					t.Errorf("unexpected request: %s %s %+v", r.Method, r.URL.Path, in)
+				}
+				fmt.Fprint(w, `{"domain":"shop.com","available":true,"price":1299,"currency":"eur"}`)
+			}))
+			defer ts.Close()
+			out, err := runCheckTestCommand(t, ts.URL, "--country", country)
+			if err != nil || checks.Load() != 1 || !strings.Contains(out, "EUR") {
+				t.Fatalf("checks=%d err=%v output=%s", checks.Load(), err, out)
+			}
+		})
+	}
+}
+
+func TestDomainsCountryFlagInvalidBeforeRequest(t *testing.T) {
+	for _, country := range []string{"", "I", "IRL", "I1", "1E", "I-", " IE", "IE ", "É", "ıe"} {
+		t.Run(country, func(t *testing.T) {
+			var requests atomic.Int32
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				http.Error(w, "unexpected request", http.StatusInternalServerError)
+			}))
+			defer ts.Close()
+			out, err := runCheckTestCommand(t, ts.URL, "--country", country)
+			if err == nil || requests.Load() != 0 || !strings.Contains(out, "--country must be two letters a-z") {
+				t.Fatalf("requests=%d err=%v output=%s", requests.Load(), err, out)
+			}
+		})
+	}
+}
+
+func TestDomainsBuyRejectsCountryFlagBeforeRequest(t *testing.T) {
+	var requests atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		http.Error(w, "unexpected request", http.StatusInternalServerError)
+	}))
+	defer ts.Close()
+	out, err := runBuyTestCommand(t, ts.URL, "--country", "IE")
+	if err == nil || requests.Load() != 0 || !strings.Contains(out, "flag provided but not defined") {
+		t.Fatalf("requests=%d err=%v output=%s", requests.Load(), err, out)
 	}
 }
 
