@@ -118,3 +118,45 @@ func TestConnectorSealUnreadableKeyErrors(t *testing.T) {
 		t.Fatalf("locked dir: created %v, err %v", created, err)
 	}
 }
+
+func TestConnectorSealExistingKeyModePreserved(t *testing.T) {
+	for _, mode := range []os.FileMode{0400, 0640} {
+		t.Run(mode.String(), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "connector.key")
+			original := bytes.Repeat([]byte{7}, alertSealKeyLen)
+			if err := os.WriteFile(path, original, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(path, mode); err != nil {
+				t.Fatal(err)
+			}
+			seal, created, err := openConnectorSeal(path)
+			if err != nil || created {
+				t.Fatalf("existing key: created=%v err=%v", created, err)
+			}
+			sealed, err := seal.Seal([]byte("target"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			again, created, err := openConnectorSeal(path)
+			if err != nil || created {
+				t.Fatalf("reopen: created=%v err=%v", created, err)
+			}
+			got, err := again.Open(sealed)
+			if err != nil || string(got) != "target" {
+				t.Fatalf("open=%q err=%v", got, err)
+			}
+			if _, created, err := openManagedEnrolKey(path); err != nil || created {
+				t.Fatalf("enrol key: created=%v err=%v", created, err)
+			}
+			info, err := os.Stat(path)
+			if err != nil || info.Mode().Perm() != mode {
+				t.Fatalf("mode changed: info=%v err=%v", info, err)
+			}
+			data, err := os.ReadFile(path)
+			if err != nil || !bytes.Equal(data, original) {
+				t.Fatal("key bytes changed", err)
+			}
+		})
+	}
+}

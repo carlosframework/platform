@@ -182,7 +182,7 @@ var bucketNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
 // name a first caller just created (an earlier revision of this handler did
 // a GetFleet pre-check before UpsertFleet, which had exactly that race;
 // CreateFleet replaces both calls with the one atomic one).
-func (s *Server) handleAPIFleetNew(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleAPIBYOFleetNew(w http.ResponseWriter, r *http.Request) {
 	addr, acct, ok := s.apiAccount(w, r)
 	if !ok {
 		return
@@ -291,7 +291,7 @@ func (s *Server) handleAPIFleetNew(w http.ResponseWriter, r *http.Request) {
 			jsonError(w, http.StatusInternalServerError, "could not create the fleet — try again")
 			return
 		}
-		if row == nil || row.Account != acct.Sqid {
+		if row == nil || row.Account != acct.Sqid || row.Managed {
 			jsonError(w, http.StatusConflict, "that name is taken")
 			return
 		}
@@ -392,6 +392,11 @@ func (s *Server) handleAPIFleetAddBox(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if fleet.Managed {
+		jsonError(w, http.StatusConflict, msgManagedBYO)
+		return
+	}
+
 	p, _ := principalFrom(r.Context())
 	if !s.allowWrite(p, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
@@ -464,6 +469,11 @@ func (s *Server) handleAPIFleetRotateBox(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
+	if fleet.Managed {
+		jsonError(w, http.StatusConflict, msgManagedBYO)
+		return
+	}
+
 	p, _ := principalFrom(r.Context())
 	if !s.allowWrite(p, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
@@ -566,6 +576,11 @@ func (s *Server) handleAPIFleetDetachBox(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
+	if fleet.Managed {
+		jsonError(w, http.StatusConflict, msgManagedBYO)
+		return
+	}
+
 	p, _ := principalFrom(r.Context())
 	if !s.allowWrite(p, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
@@ -648,6 +663,9 @@ func (s *Server) handleAPIFleetDrainBox(w http.ResponseWriter, r *http.Request) 
 	stuck, err := s.drainBox(r.Context(), fleet.Name, label)
 	var paused *fleetPausedError
 	switch {
+	case errors.Is(err, errManagedJoiningDrain):
+		jsonError(w, http.StatusConflict, errManagedJoiningDrain.Error())
+		return
 	case errors.Is(err, errFleetDrainHostClaim):
 		jsonError(w, http.StatusConflict, claimFleetDrainUnsupportedMsg)
 		return
@@ -1521,6 +1539,11 @@ func (s *Server) handleFleetRotateBoxPage(w http.ResponseWriter, r *http.Request
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
 		return
 	}
+	if fleet.Managed {
+		s.renderMessage(w, r, http.StatusConflict, "Refused", msgManagedBYO)
+		return
+	}
+
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
 		http.Redirect(w, r, fleetPageURL(acct.Sqid, fleet.Name), http.StatusSeeOther)
@@ -1581,6 +1604,11 @@ func (s *Server) handleFleetDetachBoxPage(w http.ResponseWriter, r *http.Request
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
 		return
 	}
+	if fleet.Managed {
+		s.renderMessage(w, r, http.StatusConflict, "Refused", msgManagedBYO)
+		return
+	}
+
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
 		http.Redirect(w, r, fleetPageURL(acct.Sqid, fleet.Name), http.StatusSeeOther)

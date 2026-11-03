@@ -154,3 +154,5 @@ awsregionmetric.go|capacityPublisherFromEnv|cloudwatch.NewFromConfig(cfg, func(o
 ../../cmd/console/hostsused.go|runHostsUsed|os.Open(*listingsPath)
 demo_spool.go|acceptDemoResult|os.Open(s.store.demoSpoolDir)
 demo_spool.go|demoSpoolDigest|os.Open(path)
+managedhistory.go|managedCredentialsHeld|seal.Open(sealed)
+managedhistory.go|openManagedEnrolCredentials|seal.Open(sealed)

@@ -71,6 +71,7 @@ var jobPassFuncs = map[string][]string{
 	"ReportApexSquats":              {"apexSquats"},
 	"LogPlacementDiscrepancies":     {"logPlacementDiscrepancies"},
 	"FleetRelabel":                  {"fleetRelabelPass", "relabelFleet", "planFirstLabelling", "writeRelabels"},
+	"ManagedFleets":                 {"managedFleetsPass", "stepManagedBox", "cleanupManagedBox"},
 }
 
 // TestJobRegistryRecordsRuns pins the registry's bookkeeping (not

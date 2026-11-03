@@ -145,6 +145,6 @@ New dispositions, which census-propose wrote and the reviewer checks against the
 - reads `internal/registry/registry.go:routeArgs`: +registry:DemoExpiresAt, +registry:DemoHost, +registry:DemoID, +registry:DemoLifetime; keeps authority, task E3
 - reads `internal/registry/registry.go:scanRoute`: +registry:DemoExpiresAt, +registry:DemoHost, +registry:DemoID, +registry:DemoLifetime; keeps legacy, task accepted-legacy
 
-Seal: `951f33500fdf9e47408fd2b8fe8cab419eaf1f6b1803b6ccd169ff19fe7882c6` → `d7157033372f3ea15d8d8cfae5819ae0c29f33c61bdf0c506e1403a46f8b16fd`.
+Seal: `f85f8dabebc725fa75b88853af634fa9ca08323721f879e220da44c1e3fdbc38` → `6ef1e3bc1dbacd5b548b1cbfe3a6d37bd5f701e03969feef2736212ee11713df`.
 
 Overlay: `internal/provision/testdata/plan14-root-reads-agent-start-demo-1.tsv`, appended to `internal/provision/testdata/plan14-root-reads-chain.tsv`.

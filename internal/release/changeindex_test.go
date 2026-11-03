@@ -186,3 +186,13 @@ func mustEtag(t *testing.T, s Store) string {
 	}
 	return e
 }
+
+func TestSystemManagedChangeScope(t *testing.T) {
+	for _, key := range []string{"system/managed-fleets.json", "system/managed-fleets.json/extra", "system/managed-fleets.jsonx", "system/other.json"} {
+		scope, ok := ChangeScope(key)
+		want := key == "system/managed-fleets.json"
+		if ok != want || (ok && scope != key) {
+			t.Fatalf("%s: %s %v", key, scope, ok)
+		}
+	}
+}

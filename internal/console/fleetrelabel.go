@@ -418,6 +418,28 @@ func (s *Server) drainBox(ctx context.Context, fleet, label string) (stuck []str
 	if err != nil {
 		return nil, err
 	}
+	var managedReady *managedBox
+	f, e := reg.GetFleet(fleet)
+	if e != nil {
+		return nil, e
+	}
+	if f != nil && f.Managed {
+		_, boxes, e := s.store.ManagedFleet(ctx, f.Account, fleet)
+		if e != nil {
+			return nil, e
+		}
+		ready := false
+		for _, b := range boxes {
+			if b.Label == label && b.State == "ready" {
+				ready = true
+				managedReady = &b
+			}
+		}
+		if !ready {
+			return nil, errManagedJoiningDrain
+		}
+	}
+
 	box, err := findFleetBox(reg, fleet, label)
 	if err != nil {
 		return nil, err
@@ -473,6 +495,11 @@ func (s *Server) drainBox(ctx context.Context, fleet, label string) (stuck []str
 		return stuck, nil
 	}
 	now := time.Now()
+	if managedReady != nil {
+		if err := s.finishManagedDrain(ctx, *managedReady, now); err != nil {
+			return nil, err
+		}
+	}
 	since, err := reg.SetFleetBoxDraining(fleet, label, now.UnixNano())
 	if err != nil {
 		return nil, err

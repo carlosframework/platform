@@ -1,0 +1,688 @@
+package console
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"log"
+	"os"
+	"sync"
+	"time"
+
+	"github.com/carlosframework/platform/internal/compute"
+)
+
+const managedCallTimeout = 30 * time.Second
+
+// COPY: worker error codes and the claim-mode message await controller review.
+var errManagedWorker = errors.New("managed_worker_failed")
+var errManagedHostClaim = errors.New("managed fleets are off on a host-claim console")
+
+// The generation is sampled before a pass and acknowledged afterwards. A
+// commit racing the last work scan therefore remains dirty. The buffered
+// channel wakes a sleeping worker without making writers wait for a pass.
+type managedWorkerState struct {
+	run              sync.Mutex
+	mu               sync.Mutex
+	wake             chan struct{}
+	generation, seen uint64
+	loaded           bool
+	next             time.Time
+}
+
+func (s *Server) managedWakeChannel() chan struct{} {
+	w := &s.managedWorker
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.wake == nil {
+		w.wake = make(chan struct{}, 1)
+	}
+	return w.wake
+}
+func (s *Server) wakeManagedFleets() {
+	ch := s.managedWakeChannel()
+	w := &s.managedWorker
+	w.mu.Lock()
+	w.generation++
+	w.mu.Unlock()
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+func (s *Server) StartManagedFleets(ctx context.Context) {
+	if s.cfg.HostClaim {
+		log.Print("console: managed fleets: off on a host-claim console")
+		return
+	}
+	ch := s.managedWakeChannel()
+	for ctx.Err() == nil {
+		_ = s.RunManagedFleetsPass(ctx, time.Now())
+		w := &s.managedWorker
+		w.mu.Lock()
+		next, dirty := w.next, !w.loaded || w.generation != w.seen
+		w.mu.Unlock()
+		if dirty {
+			next = time.Now().Add(10 * time.Second)
+		}
+		var timer *time.Timer
+		var tick <-chan time.Time
+		if !next.IsZero() {
+			d := time.Until(next)
+			if d < 0 {
+				d = 0
+			}
+			timer = time.NewTimer(d)
+			tick = timer.C
+		}
+		select {
+		case <-ctx.Done():
+		case <-ch:
+		case <-tick:
+		}
+		if timer != nil {
+			timer.Stop()
+		}
+	}
+}
+func (s *Server) RunManagedFleetsPass(ctx context.Context, now time.Time) error {
+	if s.cfg.HostClaim {
+		return errManagedHostClaim
+	}
+	w := &s.managedWorker
+	w.run.Lock()
+	defer w.run.Unlock()
+	w.mu.Lock()
+	generation := w.generation
+	idle := w.loaded && generation == w.seen && (w.next.IsZero() || now.Before(w.next))
+	w.mu.Unlock()
+	if idle {
+		return nil
+	}
+	var result error
+	ran := s.lifetimesIteration(ctx, "managed fleets", true, false, func(ctx context.Context) {
+		result = s.jobs.Run(ctx, "ManagedFleets", func(ctx context.Context) error { return s.managedFleetsPass(ctx, now) })
+	})
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if ran && result == nil {
+		w.loaded = true
+		w.seen = generation
+	} else {
+		w.next = now.Add(10 * time.Second)
+	}
+	return result
+}
+func (s *Server) managedFleetsPass(ctx context.Context, now time.Time) error {
+	ctx = context.WithValue(ctx, managedReadinessPassKey{}, &managedReadinessPass{})
+	ops, boxes, err := s.store.ManagedWork(ctx)
+	if err != nil {
+		return errManagedWorker
+	}
+	for _, op := range ops {
+		owned, e := managedLoadBoxes(ctx, s.store.db, `WHERE op_id=?`, op.ID)
+		if e != nil {
+			return errManagedWorker
+		}
+		needs := len(owned) == 0
+		for _, b := range owned {
+			if b.State == "reserved" {
+				needs = true
+			}
+		}
+		if !needs {
+			continue
+		}
+		if !now.Before(op.PreparationStartedAt.Add(30 * time.Minute)) {
+			complete, e := s.store.managedPreparationComplete(ctx, op)
+			if e != nil {
+				return errManagedWorker
+			}
+			if !complete || len(owned) == 0 {
+				if e = s.store.failManagedPreparation(ctx, op); e != nil {
+					return errManagedWorker
+				}
+				continue
+			}
+		}
+		call, cancel := context.WithTimeout(ctx, managedCallTimeout)
+		e = s.prepareManagedFleet(call, op, owned)
+		cancel()
+		if e != nil {
+			continue
+		}
+		if len(owned) == 0 {
+			snap, e := s.managedSnapshot(ctx)
+			if e != nil {
+				continue
+			}
+			key, _, e := openManagedEnrolKey(s.cfg.AlertSealKeyPath)
+			if e != nil {
+				continue
+			}
+			_, _ = s.store.AllocatePreparedManaged(ctx, op.ID, snap, s.cfg.ManagedDeployment, now, func(token string) (string, error) { _, hash := deriveManagedEnrolToken(key, token); return hash, nil })
+		}
+	}
+	_, boxes, err = s.store.ManagedWork(ctx)
+	if err != nil {
+		return errManagedWorker
+	}
+	for _, b := range boxes {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if e := s.stepManagedBox(ctx, b, now); e != nil {
+			err = errManagedWorker
+		}
+	}
+	for _, op := range ops {
+		if e := s.store.FinishManagedOp(ctx, op.ID, now); e != nil {
+			err = errManagedWorker
+		}
+	}
+	ops, boxes, e := s.store.ManagedWork(ctx)
+	if e != nil {
+		return errManagedWorker
+	}
+	next := time.Time{}
+	earlier := func(t time.Time) {
+		if next.IsZero() || t.Before(next) {
+			next = t
+		}
+	}
+	if len(ops) > 0 {
+		earlier(now.Add(10 * time.Second))
+	}
+	for _, b := range boxes {
+		switch {
+		case !b.NextCleanupAt.IsZero():
+			earlier(b.NextCleanupAt)
+		case b.State == "enrolled":
+			due := b.LastHeartbeatAt.Add(time.Minute)
+			if due.Before(now) {
+				due = now.Add(10 * time.Second)
+			}
+			earlier(due)
+			earlier(b.LaunchStartedAt.Add(20 * time.Minute))
+		default:
+			earlier(now.Add(10 * time.Second))
+		}
+	}
+	s.managedWorker.mu.Lock()
+	s.managedWorker.next = next
+	s.managedWorker.mu.Unlock()
+	return err
+}
+func (s *Server) loadManagedBox(ctx context.Context, b managedBox) (managedBox, error) {
+	bs, err := managedLoadBoxes(ctx, s.store.db, `WHERE fleet=? AND label=? AND op_id=?`, b.Fleet, b.Label, b.OpID)
+	if err != nil || len(bs) != 1 {
+		return managedBox{}, errManagedWorker
+	}
+	return bs[0], nil
+}
+func (s *Server) saveManagedBox(ctx context.Context, b, next managedBox, now time.Time) error {
+	next.UpdatedAt = now
+	ok, err := s.store.AdvanceManagedBox(ctx, b, next)
+	if err != nil || !ok {
+		return errManagedWorker
+	}
+	return nil
+}
+func (s *Server) managedLaunchRequest(b managedBox) (compute.LaunchSpec, error) {
+	key, _, err := openManagedEnrolKey(s.cfg.AlertSealKeyPath)
+	if err != nil {
+		return compute.LaunchSpec{}, errors.New("enrolment key changed")
+	}
+	token, hash := deriveManagedEnrolToken(key, b.ClientToken)
+	if hash != b.EnrolHash {
+		return compute.LaunchSpec{}, errors.New("enrolment key changed")
+	}
+	// This is the provider-neutral bootstrap payload. Task 2b supplies the
+	// platform script; no long-lived credential is included here.
+	data, err := json.Marshal(struct {
+		Fleet, Label, Operation, Token string
+		Expires                        time.Time
+	}{b.Fleet, b.Label, b.OpID, token, b.EnrolExpires})
+	if err != nil {
+		return compute.LaunchSpec{}, errManagedWorker
+	}
+	spec := b.Launch
+	spec.SecurityGroups = append([]string(nil), b.Launch.SecurityGroups...)
+	spec.UserData = string(data)
+	return spec, nil
+}
+func (s *Server) stepManagedBox(ctx context.Context, b managedBox, now time.Time) error {
+	if s.cfg.HostClaim {
+		return errManagedHostClaim
+	}
+	defer s.lockFleet(b.Fleet)()
+	var err error
+	b, err = s.loadManagedBox(ctx, b)
+	if err != nil {
+		return err
+	}
+	if !b.NextCleanupAt.IsZero() && now.Before(b.NextCleanupAt) {
+		return nil
+	}
+	if b.State == "terminated" {
+		return nil
+	}
+	if b.State == "ready" {
+		return s.finishManagedDrain(ctx, b, now)
+	}
+	if b.State == "publishing" {
+		return s.verifyManagedPublication(ctx, b, now)
+	}
+	if b.State == "failed" || b.State == "terminating" {
+		return s.cleanupManagedBox(ctx, b, now)
+	}
+	if b.State == "reserved" {
+		if !now.Before(b.CreatedAt.Add(30 * time.Minute)) {
+			return s.failManagedBoxHeld(ctx, b, "managed_preparation_timeout", now)
+		}
+		if s.cfg.ManagedCompute == nil || b.Storage.Bucket == "" || b.Storage.Region == "" {
+			return nil
+		}
+		// Validate before recording an attempt: a changed key on a never-launched
+		// reservation is positive evidence that no cloud instance exists.
+		if _, err = s.managedLaunchRequest(b); err != nil {
+			return s.failManagedBoxHeld(ctx, b, "enrolment key changed", now)
+		}
+		next := b
+		next.State = "launching"
+		next.LaunchStartedAt = now
+		next.EnrolExpires = now.Add(30 * time.Minute)
+		if err = s.saveManagedBox(ctx, b, next, now); err != nil {
+			return err
+		}
+		b, err = s.loadManagedBox(ctx, b)
+		if err != nil {
+			return err
+		}
+		return s.launchManagedBox(ctx, b, now)
+	}
+	if !b.EnrolUsedAt.IsZero() && (b.State == "launching" || b.State == "booting") {
+		return s.failManagedBoxHeld(ctx, b, "managed_enrolment_incomplete", now)
+	}
+	if b.LaunchStartedAt.IsZero() {
+		return s.failManagedBoxHeld(ctx, b, "managed_launch_time_missing", now)
+	}
+	if !now.Before(b.LaunchStartedAt.Add(20 * time.Minute)) {
+		return s.failManagedBoxHeld(ctx, b, "managed_readiness_timeout", now)
+	}
+	if b.State == "enrolled" {
+		if !b.LastHeartbeatAt.IsZero() && now.Before(b.LastHeartbeatAt.Add(time.Minute)) {
+			return nil
+		}
+		return s.checkManagedReadiness(ctx, b, now)
+	}
+	if s.cfg.ManagedCompute == nil {
+		return nil
+	}
+	found, err := s.findManagedBox(ctx, b)
+	if err != nil {
+		return s.managedRetry(ctx, b, "managed_find_failed", now, false)
+	}
+	if len(found) > 1 {
+		return s.managedRetry(ctx, b, "managed_identity_multiple", now, true)
+	}
+	if len(found) == 1 {
+		a := found[0]
+		if !managedInstanceMatches(b, a) || (b.CloudID != "" && a.CloudID != b.CloudID) {
+			return s.managedRetry(ctx, b, "managed_identity_mismatch", now, true)
+		}
+		return s.observeManagedInstance(ctx, b, a, now)
+	}
+	if b.State == "launching" && b.CloudID == "" {
+		return s.launchManagedBox(ctx, b, now)
+	}
+	return s.managedRetry(ctx, b, "managed_instance_missing", now, false)
+}
+func managedInstanceMatches(b managedBox, a compute.Instance) bool {
+	return a.CloudID != "" && a.Identity == b.Launch.Identity && a.Region == b.Launch.Region && a.Region == b.Region
+}
+func (s *Server) findManagedBox(ctx context.Context, b managedBox) ([]compute.Instance, error) {
+	call, cancel := context.WithTimeout(ctx, managedCallTimeout)
+	defer cancel()
+	found, err := s.cfg.ManagedCompute.Find(call, b.Launch.Region, b.Launch.Identity)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	return found, err
+}
+func (s *Server) launchManagedBox(ctx context.Context, b managedBox, now time.Time) error {
+	spec, err := s.managedLaunchRequest(b)
+	if err != nil {
+		return s.failManagedBoxHeld(ctx, b, "enrolment key changed", now)
+	}
+	if s.cfg.ManagedCompute == nil {
+		return nil
+	}
+	call, cancel := context.WithTimeout(ctx, managedCallTimeout)
+	a, err := s.cfg.ManagedCompute.Launch(call, spec)
+	cancel()
+	if errors.Is(err, compute.ErrLaunchRejected) {
+		next := b
+		next.State = "terminated"
+		next.LastError = "managed_launch_rejected"
+		return s.saveManagedBox(ctx, b, next, now)
+	}
+	if err != nil {
+		return s.managedRetry(ctx, b, "managed_launch_uncertain", now, false)
+	}
+	if !managedInstanceMatches(b, a) {
+		return s.managedRetry(ctx, b, "managed_identity_mismatch", now, true)
+	}
+	return s.observeManagedInstance(ctx, b, a, now)
+}
+func (s *Server) observeManagedInstance(ctx context.Context, b managedBox, a compute.Instance, now time.Time) error {
+	next := b
+	next.CloudID = a.CloudID
+	next.NextCleanupAt = time.Time{}
+	switch a.State {
+	case compute.StateRunning:
+		next.State = "booting"
+	case compute.StateTerminated:
+		next.State = "failed"
+		next.TerminationConfirmed = true
+		next.LastError = "managed_instance_terminated"
+	}
+	return s.saveManagedBox(ctx, b, next, now)
+}
+func (s *Server) managedRetry(ctx context.Context, b managedBox, reason string, now time.Time, hourly bool) error {
+	next := b
+	next.RecoveryReason = reason
+	next.Checks = make(map[string]managedCheck, len(b.Checks)+1)
+	for k, v := range b.Checks {
+		next.Checks[k] = v
+	}
+	if reason != "uncertain" {
+		next.Checks["recovery"] = managedCheck{State: "pending", Reason: reason}
+	}
+	if reason == "uncertain" {
+		next.LastError = reason
+	}
+	if hourly || !b.NextCleanupAt.IsZero() {
+		next.NextCleanupAt = now.Add(time.Hour)
+	}
+	return s.saveManagedBox(ctx, b, next, now)
+}
+func (s *Server) failManagedBox(ctx context.Context, b managedBox, reason string, now time.Time) error {
+	if s.cfg.HostClaim {
+		return errManagedHostClaim
+	}
+	defer s.lockFleet(b.Fleet)()
+	b, err := s.loadManagedBox(ctx, b)
+	if err != nil {
+		return err
+	}
+	return s.failManagedBoxHeld(ctx, b, reason, now)
+}
+func (s *Server) failManagedBoxHeld(ctx context.Context, b managedBox, reason string, now time.Time) error {
+	if b.State == "ready" || b.State == "publishing" || b.State == "terminated" {
+		return nil
+	}
+	next := b
+	next.State = "failed"
+	next.LastError = reason
+	next.NextCleanupAt = time.Time{}
+	if b.State == "reserved" && b.LaunchStartedAt.IsZero() && b.CloudID == "" {
+		next.State = "terminated"
+	}
+	return s.saveManagedBox(ctx, b, next, now)
+}
+func (s *Server) cleanupManagedBox(ctx context.Context, b managedBox, now time.Time) error {
+	// No publishing/ready row can reach this method. Failure was committed
+	// before revocation; a crash repeats revocation before any termination.
+	reg, err := openRegistry(s.cfg.Registry)
+	if err != nil {
+		return s.managedRetry(ctx, b, "managed_registry_unavailable", now, true)
+	}
+	boxes, err := reg.ListFleetBoxes(b.Fleet)
+	if err != nil {
+		return s.managedRetry(ctx, b, "managed_registry_unavailable", now, true)
+	}
+	present := false
+	for _, box := range boxes {
+		if box.Label == b.Label && b.EnrolDrainStart > 0 && box.DrainingSince == b.EnrolDrainStart {
+			present = true
+			break
+		}
+	}
+	if !b.TokenRevoked {
+		if present {
+			token := make([]byte, 32)
+			if _, err = rand.Read(token); err != nil {
+				return errManagedWorker
+			}
+			hash := sha256.Sum256(token)
+			if err = reg.SetFleetBoxToken(b.Fleet, b.Label, hex.EncodeToString(hash[:])); err != nil {
+				return s.managedRetry(ctx, b, "managed_token_revoke_failed", now, true)
+			}
+		}
+		next := b
+		next.TokenRevoked = true
+		if err = s.saveManagedBox(ctx, b, next, now); err != nil {
+			return err
+		}
+		b, err = s.loadManagedBox(ctx, b)
+		if err != nil {
+			return err
+		}
+	}
+	if b.TerminationConfirmed {
+		return s.finishManagedCleanup(ctx, b, present, now)
+	}
+	if s.cfg.ManagedCompute == nil {
+		return s.managedRetry(ctx, b, "managed_provider_unavailable", now, true)
+	}
+	found, err := s.findManagedBox(ctx, b)
+	if err != nil {
+		return s.managedRetry(ctx, b, "managed_find_failed", now, true)
+	}
+	if len(found) > 1 {
+		return s.managedRetry(ctx, b, "managed_identity_multiple", now, true)
+	}
+	if len(found) == 0 {
+		reason := "managed_absence_unconfirmed"
+		if b.RecoveryReason == "managed_identity_mismatch" {
+			reason = b.RecoveryReason
+		}
+		if b.CloudID != "" && !b.TerminateAttemptedAt.IsZero() && b.TerminateAttemptCloudID == b.CloudID {
+			call, cancel := context.WithTimeout(ctx, managedCallTimeout)
+			exact, lookupErr := s.cfg.ManagedCompute.Lookup(call, b.Region, b.CloudID)
+			cancel()
+			absent := errors.Is(lookupErr, os.ErrNotExist)
+			if lookupErr != nil && !absent {
+				return s.managedRetry(ctx, b, "managed_find_failed", now, true)
+			}
+			if !absent && (!managedInstanceMatches(b, exact) || exact.CloudID != b.CloudID) {
+				return s.managedRetry(ctx, b, "managed_identity_mismatch", now, true)
+			}
+			if absent || exact.State == compute.StateTerminated {
+				next := b
+				next.TerminationConfirmed = true
+				if err = s.saveManagedBox(ctx, b, next, now); err != nil {
+					return err
+				}
+				b, err = s.loadManagedBox(ctx, b)
+				if err != nil {
+					return err
+				}
+				return s.finishManagedCleanup(ctx, b, present, now)
+			}
+		}
+		return s.managedRetry(ctx, b, reason, now, true)
+	}
+
+	a := found[0]
+	if !managedInstanceMatches(b, a) || (b.CloudID != "" && b.CloudID != a.CloudID) {
+		return s.managedRetry(ctx, b, "managed_identity_mismatch", now, true)
+	}
+	next := b
+	next.CloudID = a.CloudID
+	if a.State == compute.StateTerminated {
+		next.TerminationConfirmed = true
+		if err = s.saveManagedBox(ctx, b, next, now); err != nil {
+			return err
+		}
+		b, err = s.loadManagedBox(ctx, b)
+		if err != nil {
+			return err
+		}
+		return s.finishManagedCleanup(ctx, b, present, now)
+	}
+	next.State = "terminating"
+	next.TerminateAttemptedAt = now
+	next.TerminateAttemptCloudID = a.CloudID
+	next.NextCleanupAt = now.Add(time.Hour)
+	if err = s.saveManagedBox(ctx, b, next, now); err != nil {
+		return err
+	}
+	b, err = s.loadManagedBox(ctx, b)
+	if err != nil {
+		return err
+	}
+	call, cancel := context.WithTimeout(ctx, managedCallTimeout)
+	err = s.cfg.ManagedCompute.Terminate(call, b.Region, b.CloudID, b.Launch.Identity)
+	cancel()
+	if err != nil {
+		reason := "managed_terminate_uncertain"
+		if errors.Is(err, compute.ErrIdentityMismatch) {
+			reason = "managed_identity_mismatch"
+		}
+		return s.managedRetry(ctx, b, reason, now, true)
+	}
+	next = b
+	next.TerminateSentAt = now
+	return s.saveManagedBox(ctx, b, next, now)
+}
+func managedReadyKey(b managedBox) string {
+	return "fleets/" + b.Fleet + "/boxes/" + b.Label + "/ready.json"
+}
+
+type managedReadyObject struct {
+	Fleet   string    `json:"fleet"`
+	Label   string    `json:"label"`
+	ReadyAt time.Time `json:"ready_at"`
+	Op      string    `json:"op"`
+}
+
+func (s *Server) verifyManagedPublication(ctx context.Context, b managedBox, now time.Time) error {
+	if s.cfg.Releases == nil {
+		return s.managedPublicationUncertain(ctx, b, now)
+	}
+	call, cancel := context.WithTimeout(ctx, managedCallTimeout)
+	defer cancel()
+	raw, _, err := s.cfg.Releases.Get(call, managedReadyKey(b))
+	if errors.Is(err, os.ErrNotExist) && !b.ReadyAt.IsZero() && b.ReadyAt.Before(b.LaunchStartedAt.Add(20*time.Minute)) {
+		body, marshalErr := json.Marshal(managedReadyObject{Fleet: b.Fleet, Label: b.Label, ReadyAt: b.ReadyAt, Op: b.OpID})
+		if marshalErr != nil {
+			return errManagedWorker
+		}
+		// A timeout may hide a successful write. Only the following GET decides
+		// whether publication is known, absent, or uncertain.
+		_, _ = s.cfg.Releases.Put(call, managedReadyKey(b), body, "")
+		raw, _, err = s.cfg.Releases.Get(call, managedReadyKey(b))
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		if now.Before(b.LaunchStartedAt.Add(20 * time.Minute)) {
+			return nil
+		}
+		next := clearManagedPublicationUncertainty(b)
+		next.State = "failed"
+		next.LastError = "managed_publication_absent"
+		next.NextCleanupAt = time.Time{}
+		return s.saveManagedBox(ctx, b, next, now)
+	}
+	if err != nil {
+		return s.managedPublicationUncertain(ctx, b, now)
+	}
+	var got managedReadyObject
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	decodeErr := decoder.Decode(&got)
+	var extra any
+	if decodeErr != nil || decoder.Decode(&extra) != io.EOF || got.Fleet != b.Fleet || got.Label != b.Label || got.Op != b.OpID || !got.ReadyAt.Equal(b.ReadyAt) || b.ReadyAt.IsZero() {
+		return s.managedPublicationUncertain(ctx, b, now)
+	}
+	next := clearManagedPublicationUncertainty(b)
+	next.State = "ready"
+	next.NextCleanupAt = time.Time{}
+	if err = s.saveManagedBox(ctx, b, next, now); err != nil {
+		return err
+	}
+	b, err = s.loadManagedBox(ctx, b)
+	if err != nil {
+		return err
+	}
+	s.bumpSerial(ctx)
+	return s.finishManagedDrain(ctx, b, now)
+}
+func (s *Server) managedPublicationUncertain(ctx context.Context, b managedBox, now time.Time) error {
+	return s.managedRetry(ctx, b, "uncertain", now, !now.Before(b.LaunchStartedAt.Add(20*time.Minute)))
+}
+func (s *Server) finishManagedDrain(ctx context.Context, b managedBox, now time.Time) error {
+	if b.DrainClearCompleted {
+		return nil
+	}
+	reg, err := openRegistry(s.cfg.Registry)
+	if err != nil {
+		return errManagedWorker
+	}
+	if _, err = reg.ClearFleetBoxDraining(b.Fleet, b.Label, b.EnrolDrainStart); err != nil {
+		return errManagedWorker
+	}
+	next := b
+	next.DrainClearCompleted = true
+	return s.saveManagedBox(ctx, b, next, now)
+}
+func (s *Server) finishManagedCleanup(ctx context.Context, b managedBox, present bool, now time.Time) error {
+	if !b.TerminationConfirmed {
+		return errManagedWorker
+	}
+	if s.cfg.Releases == nil {
+		return s.managedRetry(ctx, b, "managed_ready_delete_failed", now, true)
+	}
+	call, cancel := context.WithTimeout(ctx, managedCallTimeout)
+	err := s.cfg.Releases.Delete(call, managedReadyKey(b))
+	cancel()
+	if err != nil {
+		return s.managedRetry(ctx, b, "managed_ready_delete_failed", now, true)
+	}
+	if present {
+		reg, err := openRegistry(s.cfg.Registry)
+		if err != nil {
+			return s.managedRetry(ctx, b, "managed_detach_failed", now, true)
+		}
+		if err = reg.SetFleetBoxStatus(b.Fleet, b.Label, "detached"); err != nil {
+			return s.managedRetry(ctx, b, "managed_detach_failed", now, true)
+		}
+	}
+	next := b
+	next.State = "terminated"
+	next.NextCleanupAt = time.Time{}
+	return s.saveManagedBox(ctx, b, next, now)
+}
+
+func clearManagedPublicationUncertainty(b managedBox) managedBox {
+	if b.LastError == "uncertain" {
+		b.LastError = ""
+	}
+	if b.RecoveryReason == "uncertain" {
+		b.RecoveryReason = ""
+	}
+	checks := make(map[string]managedCheck, len(b.Checks))
+	for k, v := range b.Checks {
+		if k != "recovery" || v.Reason != "uncertain" {
+			checks[k] = v
+		}
+	}
+	b.Checks = checks
+	return b
+}

@@ -25,6 +25,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	_ "modernc.org/sqlite"
 )
@@ -41,7 +42,12 @@ const (
 // channels) is never in here — that is read live from the registry and the
 // deployment bucket.
 type Store struct {
-	demoSpoolDir  string
+	demoSpoolDir string
+	// Set on a request/worker Store copy with its borrowed registry handle.
+	managedRegistry interface {
+		GetFleet(string) (*registry.Fleet, error)
+		ListFleetBoxes(string) ([]registry.FleetBox, error)
+	}
 	claimBucket   release.Store
 	claimSQLAdmit func(context.Context, string, string, string, func(context.Context) error) error
 
@@ -705,6 +711,10 @@ func (s *Store) migrate() error {
 	}
 	// The operator pages' column and indexes (opstore.go), for the same reason.
 	if err := s.migrateOperatorPages(); err != nil {
+		return err
+	}
+	// Managed fleet reservations are separate from app and billing state.
+	if err := s.migrateManaged(); err != nil {
 		return err
 	}
 	// The alert engine's tables (alertstore.go), for the same reason.

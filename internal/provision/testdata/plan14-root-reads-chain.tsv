@@ -76,4 +76,5 @@ plan14-root-reads-static-stream-extract.tsv	7fb932b118e67e23b33a374c6a4020b38976
 plan14-root-reads-ls284.tsv	744b16d970f22476b79982e57c326157ca5137fa96ccaee4a7ae10c25248d124
 plan14-root-reads-region-ha-p1b3b-t.tsv	c68e2453bfc8afaf3794eb4c08850428982fa6954269b6b99bddfda4e6242929
 plan14-root-reads-region-host-store-deny.tsv	951f33500fdf9e47408fd2b8fe8cab419eaf1f6b1803b6ccd169ff19fe7882c6
-plan14-root-reads-agent-start-demo-1.tsv	d7157033372f3ea15d8d8cfae5819ae0c29f33c61bdf0c506e1403a46f8b16fd
+plan14-root-reads-managed-fleets-2a.tsv	f85f8dabebc725fa75b88853af634fa9ca08323721f879e220da44c1e3fdbc38
+plan14-root-reads-agent-start-demo-1.tsv	6ef1e3bc1dbacd5b548b1cbfe3a6d37bd5f701e03969feef2736212ee11713df

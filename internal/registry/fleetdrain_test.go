@@ -144,3 +144,115 @@ func TestRemoteFleetDrainWriters(t *testing.T) {
 		t.Fatalf("remote box = %+v", b)
 	}
 }
+
+func TestManagedConditionalDrainClear(t *testing.T) {
+	for _, remote := range []bool{false, true} {
+		t.Run(map[bool]string{false: "local", true: "remote"}[remote], func(t *testing.T) {
+			var r *Registry
+			if remote {
+				r, _ = remoteTestRegistry(t)
+			} else {
+				r = openTestRegistry(t)
+			}
+			drainTestFleet(t, r)
+			if _, err := r.SetFleetBoxDraining("pi", "pi-1", 123); err != nil {
+				t.Fatal(err)
+			}
+			for _, stamp := range []int64{122} {
+				if _, err := r.ClearFleetBoxDraining("pi", "pi-1", stamp); err != nil {
+					t.Fatal(err)
+				}
+				if b := drainTestBox(t, r, "pi-1"); b.DrainingSince != 123 {
+					t.Fatal("cleared another drain")
+				}
+			}
+			if _, err := r.ClearFleetBoxDraining("pi", "pi-1", 123); err != nil {
+				t.Fatal(err)
+			}
+			if b := drainTestBox(t, r, "pi-1"); b.DrainingSince != 0 {
+				t.Fatal("did not clear")
+			}
+			fp, err := r.Fingerprint()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = r.ClearFleetBoxDraining("pi", "pi-1", 123); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := r.Fingerprint(); err != nil || got != fp {
+				t.Fatal("idempotent clear changed revision")
+			}
+			if _, err = r.SetFleetBoxDraining("pi", "pi-1", 124); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = r.ClearFleetBoxDraining("pi", "pi-1", 123); err != nil {
+				t.Fatal(err)
+			}
+			if b := drainTestBox(t, r, "pi-1"); b.DrainingSince != 124 {
+				t.Fatal("cleared later member drain")
+			}
+			if changed, err := r.ClearFleetBoxDraining("pi", "missing", 123); err != nil || changed {
+				t.Fatal("missing row accepted")
+			}
+		})
+	}
+}
+
+func TestAddManagedFleetBox(t *testing.T) {
+	for _, remote := range []bool{false, true} {
+		t.Run(map[bool]string{false: "local", true: "remote"}[remote], func(t *testing.T) {
+			var r *Registry
+			if remote {
+				r, _ = remoteTestRegistry(t)
+			} else {
+				r = openTestRegistry(t)
+			}
+			if _, err := r.CreateFleet(Fleet{Name: "production", Account: "abc", Managed: true}); err != nil {
+				t.Fatal(err)
+			}
+			b := FleetBox{Fleet: "production", Label: "box-1", TokenHash: tokenHashA}
+			for _, stamp := range []int64{0, -1} {
+				if err := r.AddManagedFleetBox(b, stamp); err == nil {
+					t.Fatal("invalid start accepted")
+				}
+			}
+			if err := r.AddManagedFleetBox(b, 123); err != nil {
+				t.Fatal(err)
+			}
+			bs, err := r.ListFleetBoxes(b.Fleet)
+			if err != nil || len(bs) != 1 || bs[0].DrainingSince != 123 || bs[0].Status != "active" {
+				t.Fatal("insertion not drained", err)
+			}
+			fp, _ := r.Fingerprint()
+			b.TokenHash = tokenHashB
+			if err := r.AddManagedFleetBox(b, 124); err == nil {
+				t.Fatal("active overwritten")
+			}
+			if got, _ := r.Fingerprint(); got != fp {
+				t.Fatal("failed insertion changed revision")
+			}
+			if err := r.MarkFleetBoxLabelled(b.Fleet, b.Label, 99); err != nil {
+				t.Fatal(err)
+			}
+			if changed, err := r.ClearFleetBoxDraining(b.Fleet, b.Label, 0); err == nil || changed {
+				t.Fatal("zero clear accepted")
+			}
+			if changed, err := r.ClearFleetBoxDraining(b.Fleet, b.Label, 122); err != nil || changed {
+				t.Fatal("other drain cleared")
+			}
+			if changed, err := r.ClearFleetBoxDraining(b.Fleet, b.Label, 123); err != nil || !changed {
+				t.Fatal("own drain not cleared")
+			}
+			bs, _ = r.ListFleetBoxes(b.Fleet)
+			if bs[0].LabelledAt != 99 {
+				t.Fatal("labelled stamp lost")
+			}
+			if err := r.SetFleetBoxStatus(b.Fleet, b.Label, "detached"); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.AddManagedFleetBox(b, 124); err == nil {
+				t.Fatal("detached identity replaced")
+			}
+		})
+	}
+}

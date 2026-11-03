@@ -99,3 +99,27 @@ func TestScanDayIsRewrittenByCASNotCreateOnly(t *testing.T) {
 		t.Fatalf("ClassifyMutation = %+v, %v", c, err)
 	}
 }
+
+func TestManagedConfigClassification(t *testing.T) {
+	for _, tc := range []struct {
+		key, body, method string
+		ok                bool
+	}{
+		{"system/managed-fleets.json", `{"enabled":false,"ceiling":3,"account_limit":0,"regions":{}}`, "Put", true},
+		{"system/managed-fleets.json", `{"enabled":false,"app":"shop"}`, "Put", false},
+		{"system/managed-fleets.json/extra", `{}`, "Put", false},
+		{"system/managed-fleets.jsonx", `{}`, "Put", false},
+		{"system/managed-fleets.json", `{}`, "Delete", false},
+		{"system/managed-fleets.json", `{"regions":{"eu-west-1":{"image":"image","apps":["shop"]}}}`, "Put", false},
+	} {
+		t.Run(tc.key+tc.body+tc.method, func(t *testing.T) {
+			c, err := ClassifyMutation(context.Background(), nil, nil, MutationTarget{Key: tc.key, Method: tc.method, After: []byte(tc.body)})
+			if (err == nil) != tc.ok {
+				t.Fatalf("classification: %v, want allowed=%v", err, tc.ok)
+			}
+			if tc.ok && (c.NonApp == "" || len(c.Scopes) != 0) {
+				t.Fatal("not deployment scope")
+			}
+		})
+	}
+}

@@ -1,6 +1,10 @@
 # Domain registration: buy a domain and have it just work
 
-Status: revision 3, APPROVED by Paul 2026-11-01 ("Go"). Builder check round 1 folded in (§10); R8 added. Branch `design-domain-registration`.
+Status: revision 4, APPROVED by Paul 2026-11-03 ("go ahead"): domains
+move to the account level (§11, R9-R12). Revision 3 was APPROVED by Paul 2026-11-01
+("Go"); Plan 1 built on it (20c867c). Where §11 and an earlier section
+disagree, §11 wins. Builder check round 1 folded in (§10); R8 added.
+Branch `design-domains-account`.
 Review budget: at most three cross-model rounds (AGENTS.md stopping rules);
 the builder check below is round 1.
 
@@ -448,3 +452,174 @@ Four questions, all settled as my calls without changing what gets built:
 - B4. Transfer out cannot carry steering. Settled in §4.3: the export
   uses the existing own-DNS guidance shape; the domain becomes an
   ordinary custom domain.
+
+## 11. Revision 4: domains belong to the account (2026-11-03)
+
+### 11.1 Why
+
+Paul, 2026-11-03, before the first real flagship purchase: "Wouldn't
+domains be better at the account level?" A bought domain is billed to the
+account, renewed every year, registered to a person and transferred out by
+an owner. Apps come and go; a domain should outlive one and move between
+them. Plan 1 keeps each purchase record in its app's own database
+(`internal/console/domainbuy.go`, `withAutoAppSQL`), so renewals (Plan 3),
+the daily reconcile and transfer out would each have to sweep every app,
+and a domain cannot be bought before an app exists or left parked.
+
+Mockups Paul approved in the UX pass, wording placeholder:
+`docs/superpowers/mockups/domains-account/` (`overview.html` option A,
+`buy-steps.html`, `domain-page.html`). They are layout, not copy.
+
+### 11.2 Rulings (Paul, 2026-11-03)
+
+R9.  Domains live at the account level. A new account nav item,
+     **Domains**, between Apps and Fleet.
+R10. The Domains page is an overview of every domain the account uses:
+     ones bought here and ones registered elsewhere and attached to its
+     apps. One card per domain, its addresses inside (mockup option A).
+R11. Buying is three short steps, one at a time: Name, App, Details and
+     pay. Not one long page.
+R12. "Registered to" is a searchable list of the account's saved contacts,
+     ending with "Add a new contact". Editing a saved contact changes
+     future purchases only, never a domain already registered.
+
+### 11.3 The Domains page (R9, R10)
+
+- **One card per registrable domain** (the public-suffix rule the code
+  already uses, `golang.org/x/net/publicsuffix`). Card header: the name and
+  where it is registered, "Bought here" or "Registered elsewhere".
+- **Bought here:** the card also shows the renewal date, the renewal price
+  and the auto-renew switch.
+- **Inside each card:** every address under that domain attached to any of
+  the account's apps (apex, `www`, `docs.` and so on), the app it points at,
+  and the existing attach status (live, waiting for DNS, and so on). A
+  bought domain with no addresses says so and offers "Point at an app".
+- **Registered elsewhere** cards are derived from the apps' existing attach
+  records, grouped by registrable domain. Nothing new is stored for them.
+  Platform-domain addresses (the app's own `*.<apps-domain>` names) are not
+  listed here.
+- **Page actions:** "Buy a domain" (§11.4) and "Add a domain you own",
+  which asks which app and then runs the existing attach.
+- **Clicking a card** opens the domain's own page (§11.6).
+- **The app's Settings → Domains** keeps its current attach and detach,
+  lists only that app's addresses, links to the account's Domains page, and
+  keeps "Buy a domain", which starts §11.4 with that app chosen.
+
+### 11.4 Buying (R11, R12)
+
+Step 1, **Name**: type a name; the catalog's TLDs come back with
+availability and the yearly price. Pick one. Refusals (taken, premium,
+TLD not offered, claimed elsewhere) show here, as Plan 1 already words them.
+
+Step 2, **App**: the account's apps, plus "Not yet". Coming from an app's
+settings, that app is already chosen and can still be changed (my call).
+
+Step 3, **Details and pay**: "Registered to" (§11.5), then a summary
+(domain, price, app or "not pointed at an app yet", auto-renew on), then
+Pay. Currency is unchanged from Plan 1: the account's billing currency
+once it has one; the contact's country only sets it on the account's
+first charge (my call, builder check C1). Pay goes to the existing
+payment page and then the purchase card (0c2ab2e).
+
+"Not yet" changes §5.1 step 5: the purchase captures and records the
+registration but attaches nothing. The zone holds SOA, NS and any customer
+records, with no apex or `www` records until the domain is pointed at an
+app (my call: no parked page in v1). Pointing it later runs the same attach
+as step 5, for the apex and `www`.
+
+The paid-plan rule (§4.1) and the daily cap (§6.4) apply to the account,
+whether or not an app is chosen.
+
+### 11.5 Saved contacts (R12)
+
+- Contacts belong to the account. The list shows the ones used before and
+  any added by hand; "Add a new contact" opens the contact fields in place
+  and saves the contact for next time.
+- Only owners see and use the list, since it is personal data and only
+  owners buy (my call).
+- **Editing a saved contact never changes a registration.** Each
+  registration keeps the registrant it was bought with. At the registrar,
+  an edit therefore makes a new registrant handle; it never modifies a
+  handle a registration already uses (my call: the simplest way to make R12
+  hold).
+- Removing a saved contact removes it from the list only.
+- Plan 1's "reuse the last contact" behaviour becomes "the most recently
+  used saved contact is preselected" (my call).
+- A management view (list, edit, remove) lives on the Domains page (my
+  call; the builder places it).
+
+### 11.6 A domain's own page
+
+For a domain bought here, cards in this order (mockup `domain-page.html`):
+1. **Addresses:** each address, its app and status; "Add address" points
+   another name under the domain (for example `docs.`) at an app.
+2. **Renewal:** date, price, auto-renew switch, the card it will be
+   charged to and "Change card" (the billing page's existing Add a card).
+3. **Registered to:** the registrant, and "Change owner". Changing the
+   owner is a change of registrant at the registry: the owner confirms by
+   email and transfers lock for 60 days. The page says so before the
+   change. **Change owner ships with transfer out (Plan 4)**, not before;
+   until then the card shows the registrant only (my call).
+4. **DNS records:** the customer records of §5.3a (R8). Managed records are
+   not listed; a line says the app's addresses are managed.
+5. **Moving it elsewhere:** transfer out (§4.3).
+
+For a domain registered elsewhere: Addresses, plus the DNS records to set
+at the other registrar (the attach guidance already shown today). No
+Renewal, Registered to or Transfer out.
+
+### 11.7 What changes underneath
+
+- **Registration records move to the account.** The purchase record and
+  the registration it becomes are stored per account, not in an app's
+  database, so renewals, the reconcile and transfer out read one list. The
+  storage mechanism is the builder's.
+- **Migration:** every existing purchase record (dev witnesses, and any
+  flagship purchase made before this ships) moves to the account store
+  once, idempotently, keeping its ID and state. The purchase card URLs keep
+  working (a redirect is enough).
+- **Deleting an app** never deletes a bought domain. Its addresses follow
+  the existing Trash rules: while the app is in Trash they stay with it
+  (the card shows the app as in Trash) and restoring the app keeps them;
+  when the app is purged they detach and the domain shows as not pointed
+  at an app (my call, builder check C2). Deleting the account is still
+  refused while it holds registrations (§4.3).
+- **The chosen app goes away mid-purchase:** payment and registration are
+  never held up by an app's lifecycle. The purchase finishes as a "Not
+  yet" purchase: captured and recorded, nothing attached, and the purchase
+  card says the domain is ready to point at an app (my call, builder check
+  C3).
+- **Purchases in flight** keep their app if one was chosen; the state
+  machine (Plan 1) is unchanged apart from the "Not yet" case above.
+- **CLI** (verbs and flags the builder's, within `carlos domains`): buy
+  with `--app` optional and a saved contact or a contact file; an
+  account-wide list grouped by domain; point a bought domain at an app;
+  list, add, edit and remove saved contacts.
+- **Permissions:** everyone on the account sees the Domains page;
+  buying, auto-renew, contacts, change owner and transfer out are owners
+  only, as buying is today.
+
+### 11.8 Plan order
+
+Revision 4 is folded into Plan 2, ahead of Plan 2's reconcile and apex
+reconverge, because both read the account-level list. Plan 3 (renewals)
+and Plan 4 (customer records, change owner, transfer out) build on it.
+Copy for every new string goes through copy review before it ships (§7.3);
+the mockups' wording is not approved copy.
+
+### 11.9 Left to the builder
+
+- The account-level storage and the migration mechanism.
+- How "Registered elsewhere" cards are assembled from attach records, and
+  how they behave when one domain's addresses sit on several apps.
+- Where the saved-contacts management view sits on the Domains page.
+- Exact CLI verbs and flags.
+
+### 11.10 Builder check (Astra, revision 4)
+
+Astra read §11 as the builder. Three questions, all settled as my calls
+without changing what Paul approved:
+- C1. Currency: Plan 1 keeps the account's established currency; §11.4
+  now says so (the first draft wrongly said the contact's country decides).
+- C2. App Trash and purge: addresses follow the app until purge (§11.7).
+- C3. App deleted mid-purchase: the purchase finishes unpointed (§11.7).

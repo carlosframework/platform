@@ -696,6 +696,9 @@ func serve() {
 		demoView = v
 		edgesWatch = w
 	}
+	if err := srv.SetManagedConfigWatch(context.Background(), edgesWatch); err != nil {
+		log.Printf("console: managed configuration: %v", err)
+	}
 	recoveryCtx, recoveryCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	recoveryErr := srv.ReconcileDemoJobs(recoveryCtx, true)
 	recoveryCancel()
@@ -833,6 +836,7 @@ func serve() {
 	// and draining boxes, and pause with an alert while a fleet box is below
 	// the label floor. Off on a host-claim console.
 	go srv.RunClaimWorker(context.Background(), "FleetRelabel")
+	go srv.RunClaimWorker(context.Background(), "ManagedFleets")
 	addr := envOr("CONSOLE_ADDR", "127.0.0.1:8090")
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {

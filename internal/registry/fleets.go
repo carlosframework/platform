@@ -34,6 +34,7 @@ var ErrFleetKeyInUse = errors.New("registry: another fleet already holds that se
 
 // Fleet is one account-owned collection of remote boxes.
 type Fleet struct {
+	Managed   bool
 	Name      string // ValidTunnelName
 	Account   string // owning account identity, same domain as Route.Account
 	Bucket    string // customer data bucket name
@@ -166,6 +167,7 @@ CREATE TABLE IF NOT EXISTS fleet_boxes (
 	// The fleet's secrets key (fleet-secrets-key design). Pre-change rows read
 	// as '' and 0: no key set.
 	for _, col := range []string{
+		`managed INTEGER NOT NULL DEFAULT 0`,
 		`secrets_pubkey TEXT NOT NULL DEFAULT ''`,
 		`secrets_key_fp TEXT NOT NULL DEFAULT ''`,
 		`secrets_key_set_at INTEGER NOT NULL DEFAULT 0`,
@@ -233,11 +235,11 @@ func (r *Registry) UpsertFleet(f Fleet) error {
 		f.CreatedAt = time.Now().Unix()
 	}
 	_, err := r.sql.Exec(`
-INSERT INTO fleets (name, account, bucket, created_at, rev)
-VALUES (?, ?, ?, ?, 1)
+INSERT INTO fleets (name, account, bucket, created_at, managed, rev)
+VALUES (?, ?, ?, ?, ?, 1)
 ON CONFLICT(name) DO UPDATE SET
-  account = excluded.account, bucket = excluded.bucket, rev = fleets.rev + 1`,
-		f.Name, f.Account, f.Bucket, f.CreatedAt)
+  account = excluded.account, bucket = excluded.bucket, rev = fleets.rev + 1 WHERE fleets.managed = 0 AND excluded.managed = 0`,
+		f.Name, f.Account, f.Bucket, f.CreatedAt, f.Managed)
 	return err
 }
 
@@ -263,10 +265,10 @@ func (r *Registry) CreateFleet(f Fleet) (created bool, err error) {
 		f.CreatedAt = time.Now().Unix()
 	}
 	res, err := r.sql.Exec(`
-INSERT INTO fleets (name, account, bucket, created_at, rev)
-VALUES (?, ?, ?, ?, 1)
+INSERT INTO fleets (name, account, bucket, created_at, managed, rev)
+VALUES (?, ?, ?, ?, ?, 1)
 ON CONFLICT(name) DO NOTHING`,
-		f.Name, f.Account, f.Bucket, f.CreatedAt)
+		f.Name, f.Account, f.Bucket, f.CreatedAt, f.Managed)
 	if err != nil {
 		return false, err
 	}
@@ -284,9 +286,9 @@ func (r *Registry) GetFleet(name string) (*Fleet, error) {
 		return out.Fleet, err
 	}
 
-	row := r.sql.QueryRow(`SELECT name, account, bucket, created_at, secrets_pubkey, secrets_key_fp, secrets_key_set_at, secrets_key_set_by FROM fleets WHERE name = ?`, name)
+	row := r.sql.QueryRow(`SELECT name, account, bucket, created_at, secrets_pubkey, secrets_key_fp, secrets_key_set_at, secrets_key_set_by, managed FROM fleets WHERE name = ?`, name)
 	var f Fleet
-	err := row.Scan(&f.Name, &f.Account, &f.Bucket, &f.CreatedAt, &f.SecretsPub, &f.SecretsKeyFP, &f.SecretsKeySetAt, &f.SecretsKeySetBy)
+	err := row.Scan(&f.Name, &f.Account, &f.Bucket, &f.CreatedAt, &f.SecretsPub, &f.SecretsKeyFP, &f.SecretsKeySetAt, &f.SecretsKeySetBy, &f.Managed)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -326,7 +328,7 @@ func (r *Registry) ListFleets() ([]Fleet, error) {
 		return nil, err
 	}
 	defer db.Close()
-	rows, err := db.Query(`SELECT name, account, bucket, created_at, secrets_pubkey, secrets_key_fp, secrets_key_set_at, secrets_key_set_by FROM fleets ORDER BY name`)
+	rows, err := db.Query(`SELECT name, account, bucket, created_at, secrets_pubkey, secrets_key_fp, secrets_key_set_at, secrets_key_set_by, managed FROM fleets ORDER BY name`)
 	if err != nil {
 		return nil, err
 	}
@@ -334,7 +336,7 @@ func (r *Registry) ListFleets() ([]Fleet, error) {
 	var out []Fleet
 	for rows.Next() {
 		var f Fleet
-		if err := rows.Scan(&f.Name, &f.Account, &f.Bucket, &f.CreatedAt, &f.SecretsPub, &f.SecretsKeyFP, &f.SecretsKeySetAt, &f.SecretsKeySetBy); err != nil {
+		if err := rows.Scan(&f.Name, &f.Account, &f.Bucket, &f.CreatedAt, &f.SecretsPub, &f.SecretsKeyFP, &f.SecretsKeySetAt, &f.SecretsKeySetBy, &f.Managed); err != nil {
 			return nil, err
 		}
 		out = append(out, f)
@@ -757,4 +759,79 @@ func (r *Registry) FleetChannelAuth() (map[string]string, error) {
 		out[fleet+"/"+label] = hash
 	}
 	return out, rows.Err()
+}
+
+func (r *Registry) DeleteEmptyManagedFleet(name, account string) (bool, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "DeleteEmptyManagedFleet", F: Fleet{Name: name, Account: account}}, nil)
+		return out.Changed, err
+	}
+	res, err := r.sql.Exec(`DELETE FROM fleets WHERE name=? AND account=? AND managed=1 AND bucket='' AND secrets_pubkey='' AND secrets_key_fp='' AND secrets_key_set_at=0 AND secrets_key_set_by='' AND NOT EXISTS(SELECT 1 FROM fleet_secrets_key_fps WHERE fleet=fleets.name) AND NOT EXISTS(SELECT 1 FROM fleet_boxes WHERE fleet=?)`, name, account, name)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+func (r *Registry) SetManagedFleetBucket(name, account, bucket string) (bool, error) {
+	if bucket == "" {
+		return false, errors.New("managed bucket is empty")
+	}
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "SetManagedFleetBucket", F: Fleet{Name: name, Account: account, Bucket: bucket}}, nil)
+		return out.Changed, err
+	}
+	res, err := r.sql.Exec(`UPDATE fleets SET bucket=?,rev=rev+1 WHERE name=? AND account=? AND managed=1 AND (bucket='' OR bucket=?)`, bucket, name, account, bucket)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// ClearFleetBoxDraining clears only the enrolment drain observed by the
+// console. A later member drain is preserved. Missing rows fail closed.
+func (r *Registry) ClearFleetBoxDraining(fleet, label string, since int64) (bool, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "ClearFleetBoxDraining", Fleet: fleet, Label: label, At: since}, nil)
+		return out.Changed, err
+	}
+	if !ValidTunnelName(fleet) || !ValidTunnelName(label) || since <= 0 {
+		return false, fmt.Errorf("invalid fleet drain identity")
+	}
+	res, err := r.sql.Exec(`UPDATE fleet_boxes SET draining_since=NULL,rev=rev+1 WHERE fleet=? AND label=? AND status='active' AND draining_since=?`, fleet, label, since)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// AddManagedFleetBox inserts a new active identity with its joining drain in
+// the same transaction. Even a detached existing identity is never replaced.
+func (r *Registry) AddManagedFleetBox(b FleetBox, drainingSince int64) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "AddManagedFleetBox", B: b, At: drainingSince}, nil)
+		return err
+	}
+	if !ValidTunnelName(b.Fleet) || !ValidTunnelName(b.Label) || !validTokenHash(b.TokenHash) || drainingSince <= 0 || (b.Status != "" && b.Status != "active") {
+		return fmt.Errorf("invalid managed fleet box")
+	}
+	if b.AddedAt == 0 {
+		b.AddedAt = time.Now().Unix()
+	}
+	tx, err := r.sql.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var one int
+	if err = tx.QueryRow(`SELECT 1 FROM fleets WHERE name=? AND managed=1`, b.Fleet).Scan(&one); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`INSERT INTO fleet_boxes(fleet,label,token_hash,status,added_at,draining_since,rev) VALUES(?,?,?,'active',?,?,1)`, b.Fleet, b.Label, b.TokenHash, b.AddedAt, drainingSince); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

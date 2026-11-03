@@ -100,6 +100,9 @@ var (
 // Only an equality catches both; "no empty Sets" catches neither, and "these
 // are empty" catches only the first.
 var closedDoors = []string{
+	"GET /api/cli/fleets/{account}/{fleet}",
+	"GET /api/cli/system/managed-fleets",
+	"PUT /api/cli/system/managed-fleets",
 	// Deployment-wide scanning policy. There is no {account} to scope a
 	// service credential to, and enabling it starts reading tenant bytes
 	// across every store on the deployment — an owner's decision, not a
@@ -163,6 +166,8 @@ var closedDoors = []string{
 	// Enrolling a BOX into a fleet, and rotating or detaching one, is a
 	// human act with a machine's credentials as its output. Same cut.
 	"POST /api/cli/fleets/{account}/new",
+	"POST /api/cli/fleets/{account}/managed-plan",
+	"POST /api/cli/fleets/{account}/{fleet}/managed-boxes",
 	"GET /api/cli/fleets/{account}",
 	"POST /api/cli/fleets/{account}/{fleet}/boxes",
 	"POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/rotate",
@@ -1154,8 +1159,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 80 {
-		t.Errorf("walked %d closed doors, want all %d (and 80 today: three domain purchase doors, three environment ownership doors, instance-token, three door-key doors, the routes door, the regional placements write, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, the forwarded db read, seven fleets, the fleet secrets key door, four services, two email credentials, email pause, the build probe, the swap policy, the interactive setting, the interactive session door, two app policy doors, two app region doors, the live tenancy read, the layout read, the activation-cancel door, ten system doors, three deployment-wide antivirus, the PDF status door, three platform geoip doors, two pointer digest doors, the hostname history status, the channel resign, two release authorize doors, four store-entitlement doors, two account plan doors, two billing problem doors, and the billing house door)",
+	if seen != len(closedDoors) || seen != 85 {
+		t.Errorf("walked %d closed doors, want all %d (and 85 today: three domain purchase doors, two managed admission doors, the fleet show door, two managed configuration doors, three environment ownership doors, instance-token, three door-key doors, the routes door, the regional placements write, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, the forwarded db read, seven fleets, the fleet secrets key door, four services, two email credentials, email pause, the build probe, the swap policy, the interactive setting, the interactive session door, two app policy doors, two app region doors, the live tenancy read, the layout read, the activation-cancel door, ten system doors, three deployment-wide antivirus, the PDF status door, three platform geoip doors, two pointer digest doors, the hostname history status, the channel resign, two release authorize doors, four store-entitlement doors, two account plan doors, two billing problem doors, and the billing house door)",
 			seen, len(closedDoors))
 	}
 }

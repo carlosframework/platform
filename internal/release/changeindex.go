@@ -50,8 +50,12 @@ var dataPrefixes = map[string]bool{
 // ChangeScope maps a bucket key to the scope whose generation a write to it
 // bumps. The scopes are apps/<a>/<b> (except the data prefixes, and also
 // bumped by that app's policy, control/app-policy/<a>/<b>.json), accounts/<a>,
-// control/certs and control/edges; every other key reports ok=false.
+// control/certs, control/edges and the exact system/managed-fleets.json key;
+// every other key reports ok=false.
 func ChangeScope(key string) (scope string, ok bool) {
+	if key == "system/managed-fleets.json" {
+		return key, true
+	}
 	parts := strings.Split(key, "/")
 	switch parts[0] {
 	case "apps":

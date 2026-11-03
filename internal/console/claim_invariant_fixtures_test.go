@@ -896,6 +896,9 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /api/cli/store/approvals":                     claimRead("operator entitlement queue"),
 	"route GET /api/cli/accounts/{account}/plan":             claimRead("operator view of an account's plan and limits"),
 	"route GET /api/cli/billing/problems":                    claimRead("operator view of billing problems; names no app"),
+	"route GET /api/cli/fleets/{account}/{fleet}":            claimRead("reads the owned fleet and its boxes; writes nothing"),
+	"route GET /api/cli/system/managed-fleets":               claimRead("reads operator managed fleet configuration; writes nothing"),
+	"route PUT /api/cli/system/managed-fleets":               claimNonApp("operator configuration at system/managed-fleets.json; no app record write"),
 	"route GET /api/cli/system/antivirus":                    claimRead("reads the deployment scanning setting"),
 	"route GET /api/cli/system/geoip":                        claimRead("operator view of the GeoIP pointer, box heartbeats and feed status (control/geoip/, status/, edge files); writes nothing"),
 	"route GET /api/cli/system/hosts-used/status":            claimRead("operator view of the hostname history: its mode, a count of control/hosts-used/ marks, closed fleets and the floor; writes nothing"),
@@ -1377,6 +1380,24 @@ var claimFixtures = map[string]claimFixture{
 
 	// ---- POST: unauthenticated, signed ----
 	// SES delivery events count against the sending app (mail_sender_counts).
+	"route POST /api/cli/fleets/{account}/managed-plan": {refused: &claimRefusalFixture{
+		apps: claimRefs("bab/titogo"), do: claimRefusedAPI(http.MethodPost, "/api/cli/fleets/bab/managed-plan", `{"name":"production","kind":"create","region":"eu-west-1","size":"large","boxes":1}`), status: http.StatusConflict, msg: errManagedHostClaim.Error(),
+	}},
+	"route POST /api/cli/fleets/{account}/{fleet}/managed-boxes": {refused: &claimRefusalFixture{
+		apps: claimRefs("bab/titogo"), setup: func(t *testing.T, cx *claimCase) {
+			reg := openTestReg(t, cx.consoleFixture)
+			defer reg.Close()
+			if err := reg.UpsertFleet(registry.Fleet{Name: "production", Account: "bab", Managed: true}); err != nil {
+				t.Fatal(err)
+			}
+		}, do: claimRefusedAPI(http.MethodPost, "/api/cli/fleets/bab/production/managed-boxes", `{"boxes":1,"request_id":"aaaaaaaaaaaaaaaaaaaaaa"}`), status: http.StatusConflict, msg: errManagedHostClaim.Error(),
+	}},
+	"route POST /api/fleet/enrol": {refused: &claimRefusalFixture{
+		apps:   claimRefs("bab/titogo"),
+		do:     claimRefusedAPI(http.MethodPost, "/api/fleet/enrol", `{"token":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","data_dir_empty":true,"data_dir_entries":0}`),
+		status: http.StatusConflict,
+		msg:    errManagedHostClaim.Error(),
+	}},
 	"route POST /api/ses/events": {door: &claimDoor{
 		apps: claimRefs("bab/titogo"),
 		setup: func(t *testing.T, cx *claimCase) {
@@ -2318,6 +2339,7 @@ var claimFixtures = map[string]claimFixture{
 	// ---- workers ----
 	"worker LogPlacementDiscrepancies":     claimRead("logs region drift between the registry and instance records; writes nothing"),
 	"worker FleetRelabel":                  claimRead("off on a host-claim console, where no claim operation gates a relabel: it logs that and writes nothing"),
+	"worker ManagedFleets":                 claimRead("off on a host-claim console; no launch, cleanup, or database work"),
 	"worker PublishMovesConsole":           claimNonApp("the moves console record (control/moves-console.json): the platform's moves protocol and key fingerprint; no app, and nothing with the moves switch off and no secrets key"),
 	"worker ReportApexSquats":              claimRead("logs apex squats found in the registry; writes nothing"),
 	"worker StartRunSweep":                 claimRead("off on a host-claim console, where every run route refuses: it logs that and writes nothing"),

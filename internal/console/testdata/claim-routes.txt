@@ -118,6 +118,7 @@ route GET /api/cli/apps/{account}/{app}/telemetry
 route GET /api/cli/apps/{account}/{app}/version-target
 route GET /api/cli/billing/problems
 route GET /api/cli/fleets/{account}
+route GET /api/cli/fleets/{account}/{fleet}
 route GET /api/cli/services/{account}
 route GET /api/cli/status/instances
 route GET /api/cli/status/layout
@@ -127,6 +128,7 @@ route GET /api/cli/system/geoip
 route GET /api/cli/system/hosts-used/status
 route GET /api/cli/system/jobs/{id}
 route GET /api/cli/system/layout
+route GET /api/cli/system/managed-fleets
 route GET /api/cli/system/pdf
 route GET /api/cli/system/pointer-digests
 route GET /api/cli/system/status
@@ -315,12 +317,14 @@ route POST /api/cli/apps/{account}/{app}/store/scan/sweep
 route POST /api/cli/apps/{account}/{app}/ttl
 route POST /api/cli/billing/house
 route POST /api/cli/billing/problems/{id}/close
+route POST /api/cli/fleets/{account}/managed-plan
 route POST /api/cli/fleets/{account}/new
 route POST /api/cli/fleets/{account}/{fleet}/boxes
 route POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/detach
 route POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/drain
 route POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/rotate
 route POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/tags
+route POST /api/cli/fleets/{account}/{fleet}/managed-boxes
 route POST /api/cli/ops/hosts/{host}/resolve
 route POST /api/cli/ops/hosts/{host}/resolve/inspect
 route POST /api/cli/relay/rotate
@@ -337,6 +341,7 @@ route POST /api/cli/system/pointer-digests
 route POST /api/cli/system/rollback
 route POST /api/cli/system/seeds-floor
 route POST /api/cli/system/update
+route POST /api/fleet/enrol
 route POST /api/fleet/replicas/{account}/{app}/{host}/coordinator
 route POST /api/fleet/replicas/{account}/{app}/{host}/release
 route POST /api/ses/events
@@ -372,9 +377,11 @@ route PUT /api/cli/apps/{account}/{app}/updates
 route PUT /api/cli/apps/{account}/{app}/version-target
 route PUT /api/cli/fleets/{account}/{fleet}/secrets-key
 route PUT /api/cli/system/geoip
+route PUT /api/cli/system/managed-fleets
 route PUT /api/cli/system/upload
 worker FleetRelabel
 worker LogPlacementDiscrepancies
+worker ManagedFleets
 worker PublishMovesConsole
 worker PublishPlansMarker
 worker ReportApexSquats

@@ -32,6 +32,7 @@ func (s *Server) registerClaimWorkers() {
 		"LogPlacementDiscrepancies":     s.LogPlacementDiscrepancies,
 		"PublishMovesConsole":           s.publishMovesConsoleWorker,
 		"FleetRelabel":                  s.StartFleetRelabel,
+		"ManagedFleets":                 s.StartManagedFleets,
 	} {
 		s.jobs.declare(name)
 		e := claimEntry{Kind: "worker", Pattern: name, Handler: claimHandlerName(h)}
