@@ -918,9 +918,16 @@ func TestRootfsWorkerUnprovenKeepsItsFiles(t *testing.T) {
 	ctl.umu.Lock()
 	ctl.workerStopErr = nil
 	ctl.umu.Unlock()
-	clk.advance(actStopTimeout)
-	a.sweepOnce()
-	waitFor(t, "the stop to finish", func() bool { return !a.hasEntry(rt.Host) })
+	// The pending state is visible while the stop's own proof attempt (the
+	// reap goroutine) may still be in flight against the error just cleared.
+	// A sweep that meets that attempt in flight skips the entry, and the
+	// attempt may have read the old error, so one sweep is not enough: each
+	// poll is a fresh sweep pass a stop-timeout later, until the proof holds.
+	waitFor(t, "the stop to finish", func() bool {
+		clk.advance(actStopTimeout)
+		a.sweepOnce()
+		return !a.hasEntry(rt.Host)
+	})
 	for _, f := range []string{launch, record} {
 		if _, err := os.Stat(f); !os.IsNotExist(err) {
 			t.Errorf("%s outlived the proof: %v", filepath.Base(f), err)
