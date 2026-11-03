@@ -108,10 +108,6 @@ func (s *Store) SpendDemoCreate(ctx context.Context, ip string, now time.Time, c
 	if !cfg.Enabled || cfg.Validate() != nil {
 		return demo.ErrConfig
 	}
-	ip, err := demo.BudgetIP(ip)
-	if err != nil {
-		return err
-	}
 	tx, err := s.demoTx(ctx)
 	if err != nil {
 		return err
@@ -120,27 +116,51 @@ func (s *Store) SpendDemoCreate(ctx context.Context, ip string, now time.Time, c
 	if _, err = tx.ExecContext(ctx, `DELETE FROM demo_admissions WHERE attempted_at<=?`, now.Add(-24*time.Hour).UnixNano()); err != nil {
 		return err
 	}
-	var salt []byte
-	if err = tx.QueryRowContext(ctx, `SELECT ip_salt FROM demo_settings WHERE id=1`).Scan(&salt); err != nil {
+	hash, err := demoCreateBudget(ctx, tx, ip, now, cfg)
+	if err != nil {
 		return err
-	}
-	if len(salt) != 32 {
-		return demo.ErrConfig
-	}
-	mac := hmac.New(sha256.New, salt)
-	mac.Write([]byte(ip))
-	hash := mac.Sum(nil)
-	var total, atIP int
-	if err = tx.QueryRowContext(ctx, `SELECT count(*), coalesce(sum(ip_hash=?),0) FROM demo_admissions`, hash).Scan(&total, &atIP); err != nil {
-		return err
-	}
-	if total >= cfg.CreateGlobalDay || atIP >= cfg.CreatePerIPDay {
-		return ErrDemoCreateLimit
 	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO demo_admissions(ip_hash,attempted_at) VALUES(?,?)`, hash, now.UnixNano()); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// CheckDemoCreateBudget is a read-only refusal before the cached store scan.
+// SpendDemoCreate rechecks under the writer lock before charging an attempt.
+func (s *Store) CheckDemoCreateBudget(ctx context.Context, ip string, now time.Time, cfg demo.Config) error {
+	if !cfg.Enabled || cfg.Validate() != nil || s.claimGated() {
+		return demo.ErrConfig
+	}
+	_, err := demoCreateBudget(ctx, s.db, ip, now, cfg)
+	return err
+}
+
+func demoCreateBudget(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, ip string, now time.Time, cfg demo.Config) ([]byte, error) {
+	ip, err := demo.BudgetIP(ip)
+	if err != nil {
+		return nil, err
+	}
+	var salt []byte
+	if err := q.QueryRowContext(ctx, `SELECT ip_salt FROM demo_settings WHERE id=1`).Scan(&salt); err != nil {
+		return nil, err
+	}
+	if len(salt) != 32 {
+		return nil, demo.ErrConfig
+	}
+	mac := hmac.New(sha256.New, salt)
+	mac.Write([]byte(ip))
+	hash := mac.Sum(nil)
+	var total, atIP int
+	if err := q.QueryRowContext(ctx, `SELECT count(*), coalesce(sum(ip_hash=?),0) FROM demo_admissions WHERE attempted_at>?`, hash, now.Add(-24*time.Hour).UnixNano()).Scan(&total, &atIP); err != nil {
+		return nil, err
+	}
+	if total >= cfg.CreateGlobalDay || atIP >= cfg.CreatePerIPDay {
+		return nil, ErrDemoCreateLimit
+	}
+	return hash, nil
 }
 
 // CheckDemoLiveCeiling is a read-only hint before charging a create attempt.

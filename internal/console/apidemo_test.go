@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -501,8 +503,8 @@ func TestDemoConfigDynamicStateRefusesAdmission(t *testing.T) {
 			if w.Code != 503 || b.read || !strings.Contains(w.Body.String(), demoCopy["DEMO-CONFIG"]) {
 				t.Fatalf("admission: %d read=%v %s", w.Code, b.read, w.Body.String())
 			}
-			if !strings.Contains(logs.String(), kind) {
-				t.Errorf("admission log lacks check: %s", &logs)
+			if logs.Len() != 0 {
+				t.Errorf("unchanged startup verdict logged again: %s", &logs)
 			}
 			var n int
 			if err := st.db.QueryRow(`SELECT count(*) FROM demo_admissions`).Scan(&n); err != nil || n != 0 {
@@ -527,6 +529,11 @@ func TestDemoConfigDynamicStateRefusesAdmission(t *testing.T) {
 				srv.cfg.Releases = cfg.Releases.(demoFailAppListStore).Store
 			}
 			logs.Reset()
+			w = demoRequest(srv, "", "192.0.2.1")
+			if w.Code != 503 || !strings.Contains(w.Body.String(), demoCopy["DEMO-CONFIG"]) {
+				t.Fatalf("cached failure before expiry: %d %s", w.Code, w.Body.String())
+			}
+			expireDemoAdmissionCache(srv)
 			w = demoRequest(srv, "", "192.0.2.1")
 			if w.Code != 503 || !strings.Contains(w.Body.String(), demoCopy["DEMO-BUILD"]) {
 				t.Fatalf("repaired admission: %d %s", w.Code, w.Body.String())
@@ -572,5 +579,210 @@ func TestDemoConfigOperatorDiagnostics(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "domain claims") || !strings.Contains(logs.String(), "injected") {
 		t.Fatalf("lost list error: %s", &logs)
+	}
+}
+
+// Count only the dynamic holding-account scan, not static domain claims.
+type demoCountingListStore struct {
+	release.Store
+	calls atomic.Int64
+}
+
+func (s *demoCountingListStore) List(ctx context.Context, prefix string) ([]string, error) {
+	if strings.HasPrefix(prefix, "apps/") {
+		s.calls.Add(1)
+	}
+	return s.Store.List(ctx, prefix)
+}
+
+func TestDemoAdmissionListBounded(t *testing.T) {
+	for _, exhausted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("exhausted=%v", exhausted), func(t *testing.T) {
+			s := demoTestServer(t)
+			counted := &demoCountingListStore{Store: s.cfg.Releases}
+			s.cfg.Releases = counted
+			if exhausted {
+				for range s.cfg.Demo.CreatePerIPDay {
+					if err := s.store.SpendDemoCreate(t.Context(), "192.0.2.1", time.Now(), s.cfg.Demo); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			var wg sync.WaitGroup
+			for range 20 {
+				wg.Go(func() {
+					for range 5 {
+						w := demoRequest(s, "", "192.0.2.1")
+						if w.Code != 429 && (exhausted || w.Code != 503) {
+							t.Errorf("response: %d %s", w.Code, w.Body.String())
+						}
+					}
+				})
+			}
+			wg.Wait()
+			want := int64(1)
+			if exhausted {
+				want = 0
+			}
+			if got := counted.calls.Load(); got != want {
+				t.Fatalf("100 requests: holding LIST calls=%d, want %d", got, want)
+			}
+		})
+	}
+}
+
+func expireDemoAdmissionCache(s *Server) {
+	s.demoAdmission.mu.Lock()
+	defer s.demoAdmission.mu.Unlock()
+	s.demoAdmission.expiresAt = time.Now().Add(-time.Second)
+}
+
+func TestDemoAdmissionCacheRefresh(t *testing.T) {
+	s := demoTestServer(t)
+	counted := &demoCountingListStore{Store: s.cfg.Releases}
+	s.cfg.Releases = counted
+	var logs bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&logs)
+	defer log.SetOutput(previous)
+	wave := func(wantError bool, wantCalls int64) {
+		t.Helper()
+		var wg sync.WaitGroup
+		for range 50 {
+			wg.Go(func() {
+				if err := s.demoAdmissionReady(t.Context()); (err != nil) != wantError {
+					t.Errorf("admission error=%v, wantError=%v", err, wantError)
+				}
+			})
+		}
+		wg.Wait()
+		if got := counted.calls.Load(); got != wantCalls {
+			t.Fatalf("LIST calls=%d, want %d", got, wantCalls)
+		}
+	}
+	wave(false, 1)
+	if ttl := time.Until(s.demoAdmission.expiresAt); ttl < 30*time.Second || ttl > 60*time.Second {
+		t.Fatalf("cache TTL=%s", ttl)
+	}
+	expireDemoAdmissionCache(s)
+	wave(false, 2)
+	if logs.Len() != 0 {
+		t.Fatalf("unchanged healthy verdict logged: %s", &logs)
+	}
+	counted.Store = demoFailAppListStore{counted.Store}
+	expireDemoAdmissionCache(s)
+	wave(true, 3)
+	if strings.Count(logs.String(), "orphan list failure") != 1 {
+		t.Fatalf("failure log: %s", &logs)
+	}
+	logs.Reset()
+	// Failed verdicts are cached too, including across unchanged refreshes.
+	wave(true, 3)
+	expireDemoAdmissionCache(s)
+	wave(true, 4)
+	if logs.Len() != 0 {
+		t.Fatalf("unchanged failure logged: %s", &logs)
+	}
+	counted.Store = counted.Store.(demoFailAppListStore).Store
+	wave(true, 4)
+	expireDemoAdmissionCache(s)
+	wave(false, 5)
+	wave(false, 5)
+	if strings.Count(logs.String(), "demo admission ready") != 1 {
+		t.Fatalf("recovery log: %s", &logs)
+	}
+}
+
+func TestDemoAdmissionStartupCache(t *testing.T) {
+	st, _ := demoTestStore(t)
+	cfg := demoTestDeploymentConfig(t)
+	counted := &demoCountingListStore{Store: cfg.Releases}
+	cfg.Releases = counted
+	s, err := NewServer(cfg, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 20 {
+		if w := demoRequest(s, "", "192.0.2.1"); w.Code != 503 {
+			t.Fatalf("response=%d", w.Code)
+		}
+	}
+	if got := counted.calls.Load(); got != 1 {
+		t.Fatalf("startup plus requests: LIST calls=%d, want 1", got)
+	}
+	expireDemoAdmissionCache(s)
+	if w := demoRequest(s, "", "192.0.2.1"); w.Code != 503 {
+		t.Fatalf("response=%d", w.Code)
+	}
+	if got := counted.calls.Load(); got != 2 {
+		t.Fatalf("expired cache: LIST calls=%d, want 2", got)
+	}
+}
+
+func TestDemoAdmissionCheapRefusalsSkipList(t *testing.T) {
+	for _, kind := range []string{"global", "ceiling", "update budget", "update busy"} {
+		t.Run(kind, func(t *testing.T) {
+			s := demoTestServer(t)
+			counted := &demoCountingListStore{Store: s.cfg.Releases}
+			s.cfg.Releases = counted
+			token := ""
+			want := 429
+			if kind == "global" {
+				s.cfg.Demo.CreateGlobalDay = 1
+				if err := s.store.SpendDemoCreate(t.Context(), "198.51.100.1", time.Now(), s.cfg.Demo); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				in := demoTestAdmission(t, s.cfg.Demo)
+				row, err := s.store.ReserveDemo(t.Context(), in)
+				if err != nil {
+					t.Fatal(err)
+				}
+				switch kind {
+				case "ceiling":
+					s.cfg.Demo.MaxLive = 1
+				case "update budget":
+					token = "Bearer " + in.Identity.Token
+					_, err = s.store.db.Exec(`UPDATE demo_apps SET update_attempts=60 WHERE demo_id=?`, row.ID)
+				case "update busy":
+					token = "Bearer " + in.Identity.Token
+					want = 409
+					_, err = s.store.db.Exec(`UPDATE demo_apps SET active_job_id='job' WHERE demo_id=?`, row.ID)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			for range 100 {
+				if w := demoRequest(s, token, "192.0.2.1"); w.Code != want {
+					t.Fatalf("response=%d, want %d", w.Code, want)
+				}
+			}
+			if got := counted.calls.Load(); got != 0 {
+				t.Fatalf("refused requests: LIST calls=%d, want 0", got)
+			}
+		})
+	}
+}
+
+func TestDemoAdmissionUpdateListBounded(t *testing.T) {
+	s := demoTestServer(t)
+	counted := &demoCountingListStore{Store: s.cfg.Releases}
+	s.cfg.Releases = counted
+	in := demoTestAdmission(t, s.cfg.Demo)
+	if _, err := s.store.ReserveDemo(t.Context(), in); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 61 {
+		want := 503
+		if i == 60 {
+			want = 429
+		}
+		if w := demoRequest(s, "Bearer "+in.Identity.Token, "192.0.2.1"); w.Code != want {
+			t.Fatalf("update %d: response=%d, want %d", i+1, w.Code, want)
+		}
+	}
+	if got := counted.calls.Load(); got != 1 {
+		t.Fatalf("updates: LIST calls=%d, want 1", got)
 	}
 }

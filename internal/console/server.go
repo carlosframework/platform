@@ -982,8 +982,9 @@ type Config struct {
 
 // Server is the console's http.Handler.
 type Server struct {
-	demoStatus   demoStatusLimiter
-	purchaseWake chan struct{}
+	demoAdmission demoAdmissionCache
+	demoStatus    demoStatusLimiter
+	purchaseWake  chan struct{}
 
 	// manifestSeen is the sqids whose accounts/<sqid>/account.json this
 	// process has seen exist (read, or written by the backfill), so an app
@@ -1796,6 +1797,11 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		perf:        cfg.Perf,
 		billing:     newBillingRuntime(cfg.Billing),
 		seen:        map[string]time.Time{},
+	}
+	if cfg.Demo.Enabled {
+		// Seed the same cache requests use. Transient state refuses admission,
+		// never console boot; repairs are picked up after the cache expires.
+		_ = s.demoAdmissionReady(context.Background())
 	}
 	if s.perf == nil {
 		s.perf = &perf.Recorder{}

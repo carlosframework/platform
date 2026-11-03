@@ -59,9 +59,16 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 }
 
 func (c Config) Validate() error {
-	for key, value := range map[string]int{"CARLOS_DEMO_CREATE_PER_IP_DAY": c.CreatePerIPDay, "CARLOS_DEMO_CREATE_GLOBAL_DAY": c.CreateGlobalDay, "CARLOS_DEMO_MAX_LIVE": c.MaxLive} {
-		if value <= 0 {
-			return fmt.Errorf("%w: %s must be positive", ErrConfig, key)
+	for _, setting := range []struct {
+		key   string
+		value int
+	}{
+		{"CARLOS_DEMO_CREATE_PER_IP_DAY", c.CreatePerIPDay},
+		{"CARLOS_DEMO_CREATE_GLOBAL_DAY", c.CreateGlobalDay},
+		{"CARLOS_DEMO_MAX_LIVE", c.MaxLive},
+	} {
+		if setting.value <= 0 {
+			return fmt.Errorf("%w: %s must be positive", ErrConfig, setting.key)
 		}
 	}
 	if c.BuildConcurrency < 1 || c.BuildConcurrency > 4 {
@@ -70,9 +77,16 @@ func (c Config) Validate() error {
 	if !c.Enabled && !c.BuildWorker {
 		return nil
 	}
-	for key, valid := range map[string]bool{"CARLOS_DEMO_ACCOUNT": validLabel(c.Account, 32), "CARLOS_DEMO_FLEET": validLabel(c.Fleet, 32), "CARLOS_DEMO_DOMAIN": ValidDomain(c.Domain)} {
-		if !valid {
-			return fmt.Errorf("%w: %s is missing or invalid", ErrConfig, key)
+	for _, setting := range []struct {
+		key   string
+		valid bool
+	}{
+		{"CARLOS_DEMO_ACCOUNT", validLabel(c.Account, 32)},
+		{"CARLOS_DEMO_FLEET", validLabel(c.Fleet, 32)},
+		{"CARLOS_DEMO_DOMAIN", ValidDomain(c.Domain)},
+	} {
+		if !setting.valid {
+			return fmt.Errorf("%w: %s is missing or invalid", ErrConfig, setting.key)
 		}
 	}
 	if c.BuildWorker && !filepath.IsAbs(c.ToolchainDir) {

@@ -103,3 +103,30 @@ func TestDemoConfigErrorNamesSetting(t *testing.T) {
 		})
 	}
 }
+
+func TestDemoConfigValidateOrder(t *testing.T) {
+	c := Config{Enabled: true, BuildWorker: true}
+	for _, step := range []struct {
+		key    string
+		repair func()
+	}{
+		{"CARLOS_DEMO_CREATE_PER_IP_DAY", func() { c.CreatePerIPDay = 30 }},
+		{"CARLOS_DEMO_CREATE_GLOBAL_DAY", func() { c.CreateGlobalDay = 100 }},
+		{"CARLOS_DEMO_MAX_LIVE", func() { c.MaxLive = 20 }},
+		{"CARLOS_DEMO_BUILD_CONCURRENCY", func() { c.BuildConcurrency = 1 }},
+		{"CARLOS_DEMO_ACCOUNT", func() { c.Account = "shop" }},
+		{"CARLOS_DEMO_FLEET", func() { c.Fleet = "demo" }},
+		{"CARLOS_DEMO_DOMAIN", func() { c.Domain = "demo.example.com" }},
+		{"CARLOS_DEMO_TOOLCHAIN_DIR", func() { c.ToolchainDir = "/opt/demo-toolchain" }},
+	} {
+		for range 100 {
+			if err := c.Validate(); !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), step.key) {
+				t.Fatalf("want first invalid setting %s, got %v", step.key, err)
+			}
+		}
+		step.repair()
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -137,11 +137,6 @@ func validateDemoConfig(cfg Config, st *Store) error {
 	if err := validateDemoBuildReadinessPending(cfg); err != nil {
 		return demoConfigFailure("build readiness", err)
 	}
-	// Transient routes and purge leftovers refuse admission, never console boot.
-	// Recheck on requests so repairs can restore admission without a restart.
-	if err := validateDemoAdmissionState(ctx, cfg, st); err != nil {
-		demoConfigFailure("admission unavailable at startup", err)
-	}
 	return nil
 }
 
@@ -199,9 +194,42 @@ func validateDemoAdmissionState(ctx context.Context, cfg Config, st *Store) erro
 	return nil
 }
 
+const demoAdmissionTTL = 45 * time.Second
+
+type demoAdmissionCache struct {
+	mu        sync.Mutex
+	expiresAt time.Time
+	checked   bool
+	err       error
+}
+
 func (s *Server) demoAdmissionReady(ctx context.Context) error {
-	if err := validateDemoAdmissionState(ctx, s.cfg, s.store); err != nil {
-		return demoConfigFailure("admission refused", err)
+	c := &s.demoAdmission
+	// Hold the lock through refresh so concurrent requests share one verdict.
+	// Cache failures too; a store outage must not turn retries into more LISTs.
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.checked || !time.Now().Before(c.expiresAt) {
+		err := validateDemoAdmissionState(ctx, s.cfg, s.store)
+		previous, current := "", ""
+		if c.err != nil {
+			previous = c.err.Error()
+		}
+		if err != nil {
+			current = err.Error()
+		}
+		if !c.checked || previous != current {
+			if err != nil {
+				demoConfigFailure("admission refused", err)
+			} else if c.checked {
+				log.Printf("console: demo admission ready")
+			}
+		}
+		c.err, c.checked = err, true
+		c.expiresAt = time.Now().Add(demoAdmissionTTL)
+	}
+	if c.err != nil {
+		return DemoConfigError()
 	}
 	return nil
 }
@@ -272,6 +300,14 @@ func (s *Server) handleDemoPublish(w http.ResponseWriter, r *http.Request) {
 			demoError(w, lookupErr)
 			return
 		}
+		if row.ActiveJobID != "" {
+			demoError(w, ErrDemoBusy)
+			return
+		}
+		if row.UpdateAttempts >= demo.MaxUpdateAttempts {
+			demoError(w, ErrDemoUpdateLimit)
+			return
+		}
 		if err := s.demoAdmissionReady(r.Context()); err != nil {
 			jsonError(w, 503, demoCopy["DEMO-CONFIG"])
 			return
@@ -279,6 +315,10 @@ func (s *Server) handleDemoPublish(w http.ResponseWriter, r *http.Request) {
 		err = s.withDemoLocked(r.Context(), row.ID, func(row DemoRow, _ AppLife) error { return s.store.SpendDemoUpdate(r.Context(), row.ID, time.Now()) })
 	} else {
 		if err := s.store.CheckDemoLiveCeiling(r.Context(), s.cfg.Demo); err != nil {
+			demoError(w, err)
+			return
+		}
+		if err := s.store.CheckDemoCreateBudget(r.Context(), s.clientIP(r), time.Now(), s.cfg.Demo); err != nil {
 			demoError(w, err)
 			return
 		}

@@ -320,3 +320,29 @@ func TestDemoLockedDeletedWhileWaiting(t *testing.T) {
 		t.Fatalf("deleted credential status=%d", w.Code)
 	}
 }
+
+func TestDemoCreateBudgetPrecheckReadOnly(t *testing.T) {
+	st, _ := demoTestStore(t)
+	cfg := demoTestConfig(t)
+	cfg.CreatePerIPDay = 1
+	now := time.Now()
+	if err := st.SpendDemoCreate(t.Context(), "::ffff:192.0.2.1", now, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CheckDemoCreateBudget(t.Context(), "192.0.2.1", now.Add(24*time.Hour-time.Nanosecond), cfg); !errors.Is(err, ErrDemoCreateLimit) {
+		t.Fatalf("before rolling cutoff: %v", err)
+	}
+	if err := st.CheckDemoCreateBudget(t.Context(), "192.0.2.1", now.Add(24*time.Hour), cfg); err != nil {
+		t.Fatalf("at rolling cutoff: %v", err)
+	}
+	var count int
+	if err := st.db.QueryRow(`SELECT count(*) FROM demo_admissions`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("precheck changed rows: count=%d err=%v", count, err)
+	}
+	if _, err := st.db.Exec(`DELETE FROM demo_settings`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CheckDemoCreateBudget(t.Context(), "192.0.2.1", now.Add(24*time.Hour), cfg); err == nil {
+		t.Fatal("missing salt admitted")
+	}
+}
