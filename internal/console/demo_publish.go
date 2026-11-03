@@ -300,7 +300,7 @@ func (s *Server) publishReadyDemos(ctx context.Context) error {
 				continue
 			}
 			if e := s.finishDemoPublish(ctx, row.Job, false); e != nil && !errors.Is(e, ErrDemoToken) && !errors.Is(e, errDemoJob) {
-				return e
+				log.Printf("console: demo settlement %s: %v", row.Job.ID, e)
 			}
 			continue
 		}
@@ -311,12 +311,16 @@ func (s *Server) publishReadyDemos(ctx context.Context) error {
 		ready := false
 		if time.Now().UnixNano() < until {
 			probeCtx, cancel := context.WithDeadline(ctx, time.Unix(0, until))
-			ready, _ = s.demoReady(probeCtx, d, demoVersion(row.Job))
+			ready, err = s.demoReady(probeCtx, d, demoVersion(row.Job))
+			if err != nil {
+				log.Printf("console: demo readiness %s: %v", row.Job.ID, err)
+				ready = false
+			}
 			cancel()
 		}
 		if ready || time.Now().UnixNano() >= until {
 			if err = s.finishDemoPublish(ctx, row.Job, ready); err != nil && !errors.Is(err, ErrDemoToken) && !errors.Is(err, errDemoJob) {
-				return err
+				log.Printf("console: demo completion %s: %v", row.Job.ID, err)
 			}
 		}
 	}
@@ -339,8 +343,8 @@ func (s *Server) finishDemoPublish(ctx context.Context, j demobuild.Job, live bo
 			return errDemoJob
 		}
 		var stage string
-		var until int64
-		if err := s.store.db.QueryRowContext(ctx, `SELECT publish_stage,starting_until FROM demo_jobs WHERE id=?`, j.ID).Scan(&stage, &until); err != nil {
+		var until, settlementUntil int64
+		if err := s.store.db.QueryRowContext(ctx, `SELECT publish_stage,starting_until,settlement_until FROM demo_jobs WHERE id=?`, j.ID).Scan(&stage, &until, &settlementUntil); err != nil {
 			return err
 		}
 		if live {
@@ -353,14 +357,31 @@ func (s *Server) finishDemoPublish(ctx context.Context, j demobuild.Job, live bo
 					stage = "timeout:" + stage
 				}
 				stage = "settling:" + stage
-				if _, err := s.store.db.ExecContext(ctx, `UPDATE demo_jobs SET publish_stage=? WHERE id=? AND state='ready'`, stage, j.ID); err != nil {
+			}
+			// Recovery gets one durable start-sized window, including retries,
+			// channel reads and the restore probe. Restart never renews it.
+			if settlementUntil == 0 {
+				settlementUntil = min(time.Now().Add(demoStartWindow).UnixNano(), time.Unix(life.ExpiresAt, 0).UnixNano())
+			}
+			if _, err := s.store.db.ExecContext(ctx, `UPDATE demo_jobs SET publish_stage=?,settlement_until=? WHERE id=? AND state='ready'`, stage, settlementUntil, j.ID); err != nil {
+				return err
+			}
+			if time.Now().UnixNano() >= settlementUntil {
+				stage = "settlement-failed"
+			} else {
+				settleCtx, cancel := context.WithDeadline(ctx, time.Unix(0, settlementUntil))
+				var settled bool
+				stage, settled, err = s.settleDemoPublishLocked(settleCtx, d, j, stage)
+				cancel()
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if time.Now().UnixNano() >= settlementUntil {
+					// A timeout cannot establish that any version is serving.
+					stage = "settlement-failed"
+				} else if err != nil || !settled {
 					return err
 				}
-			}
-			var settled bool
-			stage, settled, err = s.settleDemoPublishLocked(ctx, d, j, stage)
-			if err != nil || !settled {
-				return err
 			}
 		}
 		if !demoLifeValid(d, &life, time.Now()) {
@@ -391,13 +412,29 @@ func demoSettlementPending(stage string) bool {
 
 // Persist the target before rollback: after a lost acknowledgment, rolling back
 // again would select the rejected version. Keep the active job until a GET
-// observes the restored process. The starting deadline bounds the new version's
-// trial, not recovery from an unavailable store or box. Expiry still fences both.
+// observes the restored process or the durable settlement deadline expires.
+// Published job rows are the readiness record; channel history alone is not.
 func (s *Server) settleDemoPublishLocked(ctx context.Context, d DemoRow, j demobuild.Job, stage string) (string, bool, error) {
+	var generation uint64
+	if err := s.store.db.QueryRowContext(ctx, `SELECT coalesce(max(generation),0) FROM demo_jobs WHERE demo_id=? AND generation<? AND state='published'`, d.ID, j.Generation).Scan(&generation); err != nil {
+		return stage, false, err
+	}
+	if generation == 0 {
+		// R20: nothing ever passed readiness. Leave the possibly broken
+		// channel intact, report no serving version, and release the slot.
+		return "settlement-failed", true, nil
+	}
+	lastReady := demoVersion(demobuild.Job{Generation: generation})
 	if target, restoring := strings.CutPrefix(stage, "restoring:"); restoring {
+		if target != lastReady {
+			return "settlement-failed", true, nil
+		}
 		ready, err := s.demoReady(ctx, d, target)
+		if err != nil {
+			log.Printf("console: demo restore readiness %s: %v", j.ID, err)
+		}
 		if err != nil || !ready {
-			return stage, false, err
+			return stage, false, nil
 		}
 		return "rolled-back", true, nil
 	}
@@ -420,12 +457,7 @@ func (s *Server) settleDemoPublishLocked(ctx context.Context, d DemoRow, j demob
 		if ptr.Version != demoVersion(j) {
 			return stage, false, release.ErrCASConflict
 		}
-		if len(ptr.History) == 0 {
-			// R18: a first publication has nothing to restore. Leave its record
-			// and channel intact, fail without a URL, and allow another update.
-			return original, true, nil
-		}
-		target = ptr.History[0]
+		target = lastReady
 		stage = "rollback:" + target
 		if _, err := s.store.db.ExecContext(ctx, `UPDATE demo_jobs SET publish_stage=? WHERE id=? AND state='ready'`, stage, j.ID); err != nil {
 			return stage, false, err
@@ -434,7 +466,7 @@ func (s *Server) settleDemoPublishLocked(ctx context.Context, d DemoRow, j demob
 	if err != nil {
 		return stage, false, err
 	}
-	if target == "" || target == demoVersion(j) || (ptr.Version != target && ptr.Version != demoVersion(j)) {
+	if target != lastReady || (ptr.Version != target && ptr.Version != demoVersion(j)) {
 		return stage, false, release.ErrCASConflict
 	}
 	if ptr.Version != target {
@@ -443,8 +475,8 @@ func (s *Server) settleDemoPublishLocked(ctx context.Context, d DemoRow, j demob
 			return stage, false, demoPublishRefusal(ref)
 		}
 		attemptCtx, done, ref := s.policyAttempt(ctx, hold)
-		defer done()
 		if ref != nil {
+			done()
 			return stage, false, demoPublishRefusal(ref)
 		}
 		err = release.RootSigner(s.cfg.Key).RollbackAuthorized(attemptCtx, s.cfg.Releases, j.Account, j.App, "edge", func(_ *release.Pipeline) error {
@@ -471,6 +503,7 @@ func (s *Server) settleDemoPublishLocked(ctx context.Context, d DemoRow, j demob
 			}
 			return nil
 		})
+		done()
 		if err != nil {
 			return stage, false, err
 		}

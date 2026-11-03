@@ -393,7 +393,7 @@ func TestDemoPublishTimeoutReleasesSlot(t *testing.T) {
 	r.SetPathValue("jobID", j.ID)
 	w := httptest.NewRecorder()
 	s.handleDemoStatus(w, r)
-	if !strings.Contains(w.Body.String(), demoCopy["DEMO-BUILD-TIMEOUT"]) || !strings.Contains(w.Body.String(), demoVersion(j)) {
+	if !strings.Contains(w.Body.String(), demoCopy["DEMO-BUILD-FAILED"]) || strings.Contains(w.Body.String(), demoVersion(j)) {
 		t.Fatalf("timeout status: %s", w.Body.String())
 	}
 }

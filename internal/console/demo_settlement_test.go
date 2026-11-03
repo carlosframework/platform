@@ -173,7 +173,7 @@ func TestDemoPublishSettlementRestart(t *testing.T) {
 				t.Fatal(err)
 			}
 			status := demoSettlementStatus(t, s, j)
-			if status["status"] != "starting" || strings.Contains(status["message"].(string), "previous version still running") {
+			if status["status"] != "failed" || status["version"] != nil || strings.Contains(status["message"].(string), "previous version still running") {
 				t.Fatalf("premature restoration claim: %v", status)
 			}
 			s = reopenDemoJobs(t, s)

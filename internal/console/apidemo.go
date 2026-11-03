@@ -513,14 +513,17 @@ func (s *Server) handleDemoStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	diagnostics, truncated := demoResultDiagnosticStatus(row.Result)
-	response := map[string]any{"jobID": id, "status": state, "diagnostics": diagnostics, "diagnosticsTruncated": truncated}
 	var stage string
 	if err := s.store.db.QueryRowContext(r.Context(), `SELECT publish_stage FROM demo_jobs WHERE id=?`, id).Scan(&stage); err != nil {
 		jsonError(w, http.StatusServiceUnavailable, demoCopy["DEMO-BUILD"])
 		return
 	}
-	publishedStage := strings.TrimPrefix(strings.TrimPrefix(stage, "settling:"), "timeout:")
-	shipped := publishedStage == "shipped" || publishedStage == "promoted" || publishedStage == "starting" || strings.HasPrefix(stage, "rollback:") || strings.HasPrefix(stage, "restoring:") || stage == "rolled-back"
+	if demoSettlementPending(stage) || stage == "rolled-back" || stage == "settlement-failed" {
+		state = "failed"
+	}
+	response := map[string]any{"jobID": id, "status": state, "diagnostics": diagnostics, "diagnosticsTruncated": truncated}
+	publishedStage := strings.TrimPrefix(stage, "timeout:")
+	shipped := publishedStage == "shipped" || publishedStage == "promoted" || publishedStage == "starting"
 	if shipped {
 		response["version"] = demoVersion(row.Job)
 	}

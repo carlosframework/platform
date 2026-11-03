@@ -57,7 +57,7 @@ func (s *Store) migrateDemoJobs() error {
 		return err
 	}
 	for _, column := range []struct{ name, ddl string }{
-		{"publish_stage", "TEXT NOT NULL DEFAULT ''"}, {"starting_until", "INTEGER NOT NULL DEFAULT 0"}, {"spool_path", "TEXT NOT NULL DEFAULT ''"}, {"binary_sha256", "TEXT NOT NULL DEFAULT ''"}, {"binary_size", "INTEGER NOT NULL DEFAULT 0"},
+		{"publish_stage", "TEXT NOT NULL DEFAULT ''"}, {"starting_until", "INTEGER NOT NULL DEFAULT 0"}, {"settlement_until", "INTEGER NOT NULL DEFAULT 0"}, {"spool_path", "TEXT NOT NULL DEFAULT ''"}, {"binary_sha256", "TEXT NOT NULL DEFAULT ''"}, {"binary_size", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		var n int
 		if err := s.db.QueryRow(`SELECT count(*) FROM pragma_table_info('demo_jobs') WHERE name=?`, column.name).Scan(&n); err != nil {
