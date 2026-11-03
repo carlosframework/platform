@@ -109,6 +109,11 @@ func (b *ExecBackend) PlaceRootfsDB(ctx context.Context, rt registry.Route) erro
 	if !rt.Rootfs() {
 		return fmt.Errorf("%s: a placeholder database is only for a rootfs instance", rt.Host)
 	}
+	return b.placeEmptyDB(ctx, rt)
+}
+
+// placeEmptyDB shares the no-replacement placeholder placement with demo first boot.
+func (b *ExecBackend) placeEmptyDB(ctx context.Context, rt registry.Route) error {
 	p := b.pathsFor(rt)
 	if p.layout != LayoutNested {
 		return fmt.Errorf("%s: a rootfs database is placed only in a nested instance directory, and this row is %s", rt.Host, p.layout)

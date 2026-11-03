@@ -235,6 +235,9 @@ func (a *Service) currentWakeRoute(ctx context.Context, rt registry.Route, worke
 	if rec == nil {
 		return nil, nil, errRecordUnreadUnderLease
 	}
+	if rt.IsDemo() && !demoRecordMatches(rt, rec) {
+		return nil, nil, errDemoData
+	}
 	if rec.FleetBox != f.Label || rec.FleetBoxAt != rt.Assigned {
 		return nil, nil, fmt.Errorf("%s: refusing to wake: %w: its record names box %q assigned %q, not this box %q at %q",
 			rt.Host, errRouteChangedUnderLease, rec.FleetBox, rec.FleetBoxAt, f.Label, rt.Assigned)

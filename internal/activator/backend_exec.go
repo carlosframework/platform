@@ -844,10 +844,17 @@ type execLease struct {
 	defaultDB string // used when the route carries no DBPath
 	// rep is the replicator the lease was handed to (Replicate), which
 	// owns it from then on: the escrow's lease check asks it (escrow.go).
-	rep atomic.Pointer[lease.Replicator]
+	rep     atomic.Pointer[lease.Replicator]
+	localMu sync.Mutex
+	local   bool
 }
 
 func (l *execLease) Replicate(ctx context.Context, dbPath string, syncInterval time.Duration) (Rep, error) {
+	l.localMu.Lock()
+	defer l.localMu.Unlock()
+	if l.local {
+		return nil, lease.ErrSpent
+	}
 	if dbPath == "" {
 		dbPath = l.defaultDB
 	}
@@ -914,6 +921,9 @@ func (l *execLease) Lost() <-chan struct{} { return l.held.Lost() }
 // restores plainly. A seed column that does not parse fails the wake:
 // reading it as "no seed" would boot a seeded instance empty.
 func (b *ExecBackend) Restore(ctx context.Context, rt registry.Route) (bool, error) {
+	if rt.IsDemo() {
+		return b.restoreDemoLocal(ctx, rt)
+	}
 	src, err := seeds.ParseRowSeed(rt.SeedSource)
 	if err != nil {
 		return false, err
@@ -1095,6 +1105,9 @@ var restoreReplica = lease.Restore
 // a runtime is refused before the token, the instance key or the seed's
 // obligation is written.
 func (b *ExecBackend) Seed(ctx context.Context, rt registry.Route) error {
+	if rt.IsDemo() {
+		return errDemoData
+	}
 	if err := refuseRuntimeBinaryLaunch(rt); err != nil {
 		return err
 	}
@@ -1120,6 +1133,9 @@ func (b *ExecBackend) Seed(ctx context.Context, rt registry.Route) error {
 // whatever the live link names by then. A row with a runtime is refused
 // first, as Seed refuses it.
 func (b *ExecBackend) SeedExe(ctx context.Context, rt registry.Route, id release.StagedIdentity) error {
+	if rt.IsDemo() {
+		return errDemoData
+	}
 	if err := refuseRuntimeBinaryLaunch(rt); err != nil {
 		return err
 	}
@@ -3222,6 +3238,9 @@ func mergeEnv(base, overlay map[string]string) map[string]string {
 // co-spawn is a binary launch StartSidecar refuses for such a row, so a
 // planted file would only have the sweep retry a refusal for ever.
 func (b *ExecBackend) HasSidecar(rt registry.Route) bool {
+	if rt.IsDemo() {
+		return false
+	}
 	if rt.Runtime != "" {
 		return false
 	}

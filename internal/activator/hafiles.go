@@ -318,6 +318,9 @@ func (b *ExecBackend) wakeFiles(host string) (*hostFiles, bool) {
 // one the HA restore reads (lease.NewFilesStore in production). Only an
 // HA host in the nested layout has one.
 func (b *ExecBackend) openHostFiles(ctx context.Context, rt registry.Route) (*hostFiles, error) {
+	if rt.IsDemo() {
+		return nil, errDemoData
+	}
 	if b.FilesStore == nil {
 		return nil, errors.New("no files store configured")
 	}

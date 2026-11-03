@@ -88,6 +88,9 @@ func haLegacyRoute(rt registry.Route) bool {
 // record source: the row and the index decide, and an HA host there has no
 // lifetime, so it never keeps a local copy.
 func (b *ExecBackend) isHA(ctx context.Context, rt registry.Route) (provision.LifetimeEntry, bool, error) {
+	if rt.IsDemo() {
+		return provision.LifetimeEntry{}, false, demoDataShape(rt)
+	}
 	if haLegacyRoute(rt) {
 		return provision.LifetimeEntry{}, false, nil
 	}
@@ -301,6 +304,21 @@ func (b *ExecBackend) acquireClassified(ctx context.Context, rt registry.Route) 
 	host := rt.Host
 	prefix := b.Cfg.hibernatePrefix(host)
 	b.haWakes.forget(host)
+	if rt.IsDemo() {
+		if err := demoDataShape(rt); err != nil {
+			return nil, err
+		}
+		if b.pathsFor(rt).layout != LayoutNested {
+			return nil, errDemoData
+		}
+		// Never upgrade a demo to HA, even if a stale lock is HA-format.
+		held, err := b.acquireLegacy(ctx, prefix)
+		if err != nil {
+			return nil, leaseError(err)
+		}
+		b.haWakes.set(host, haWake{})
+		return &execLease{held: held, defaultDB: b.pathsFor(rt).dbPath}, nil
+	}
 	if haLegacyRoute(rt) {
 		held, err := b.acquireLegacy(ctx, prefix)
 		if err != nil {

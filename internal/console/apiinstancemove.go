@@ -73,6 +73,11 @@ func (s *Server) moveGate(w http.ResponseWriter, r *http.Request) (acct *Account
 		jsonError(w, http.StatusBadGateway, "could not read the instance")
 		return nil, "", "", nil, false
 	}
+	if rec.Demo != nil {
+		ref := demoDataRefusal()
+		jsonError(w, ref.Status, ref.Msg)
+		return nil, "", "", nil, false
+	}
 	// The class rails below speak for binary records. A record with a
 	// runtime goes on to the door: every start answers it with C23
 	// (refuseRootfsMove), and the status, cut and abort doors find it with

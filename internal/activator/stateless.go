@@ -64,7 +64,12 @@ var errStorageDeclaration = errors.New("could not verify this build's storage de
 type storageProjectionKey struct{}
 type unplannedStorageKey struct{}
 
-func (a *Service) storageMode(ctx context.Context, rt registry.Route, id release.StagedIdentity) (bool, string, error) {
+func (a *Service) storageMode(ctx context.Context, rt registry.Route, id release.StagedIdentity) (mode bool, digest string, err error) {
+	defer func() {
+		if rt.IsDemo() && (mode || rt.Stateless) {
+			mode, digest, err = false, "", errDemoData
+		}
+	}()
 	if projected, _ := ctx.Value(storageProjectionKey{}).(bool); projected {
 		rt.Stateless = true
 	}
@@ -115,7 +120,7 @@ func (a *Service) storageMode(ctx context.Context, rt registry.Route, id release
 	if err := release.VerifyStaged(id); err != nil {
 		return false, "", fmt.Errorf("%w: %w", errStorageDeclaration, err)
 	}
-	mode, digest, err := a.StorageDeclaration(ctx, rt, id)
+	mode, digest, err = a.StorageDeclaration(ctx, rt, id)
 	if err != nil {
 		if !rt.Stateless && !errors.Is(err, release.ErrStagedDigestMismatch) {
 			return false, "", nil

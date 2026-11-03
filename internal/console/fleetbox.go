@@ -155,7 +155,7 @@ func fleetLabelsRecord(rec provision.Record) bool {
 // hosts are outside 1b's move machinery (controller ruling 3, Task 6), so a
 // fleet holding one is never labelled and a drain refuses it.
 func movable(rec provision.Record) bool {
-	if rec.Addr != "" || len(rec.Addrs) > 0 || rec.HA {
+	if rec.Demo != nil || rec.Addr != "" || len(rec.Addrs) > 0 || rec.HA {
 		return false
 	}
 	return rec.Runtime == provision.RuntimeRootfsV1 || rec.Hibernate == nil || *rec.Hibernate

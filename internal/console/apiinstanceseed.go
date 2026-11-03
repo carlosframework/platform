@@ -111,6 +111,9 @@ func seedNoDataRefusal() *doorRefusal {
 // seedPlacementRefusal is both seed doors' placement rule: the platform
 // keeps a replica only of an instance it hosts itself.
 func seedPlacementRefusal(c seedCreate) *doorRefusal {
+	if c.rec.Demo != nil {
+		return demoDataRefusal()
+	}
 	if c.placed != "" || c.m.Pool != "" {
 		return &doorRefusal{http.StatusConflict, fmt.Sprintf("%s places its instances in a pool or on a fleet, so it cannot take a seeded instance.", c.app)}
 	}
@@ -556,6 +559,9 @@ func (s *Server) runFrom(j *fromCopy) {
 
 // fromSourceRefusal maps resolveDBSource's answer to --from's sentences.
 func (s *Server) fromSourceRefusal(src dbSource, source, app string, err error) *doorRefusal {
+	if src.rec.Demo != nil {
+		return demoDataRefusal()
+	}
 	switch {
 	case err == nil:
 		return nil
