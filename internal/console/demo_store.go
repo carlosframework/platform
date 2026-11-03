@@ -66,7 +66,9 @@ CREATE TABLE IF NOT EXISTS demo_apps (
  creating_ip TEXT NOT NULL, source_sha256 BLOB NOT NULL, client TEXT NOT NULL,
  purged_at INTEGER NOT NULL DEFAULT 0,
  UNIQUE(account_id, app)
-);`)
+);
+CREATE TABLE IF NOT EXISTS demo_host_tombstones(host TEXT PRIMARY KEY, demo_id TEXT NOT NULL, purged_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS demo_retirements(demo_id TEXT PRIMARY KEY, wire BLOB NOT NULL, delivered INTEGER NOT NULL DEFAULT 0, acknowledged INTEGER NOT NULL DEFAULT 0, purging INTEGER NOT NULL DEFAULT 0, initialized_clean INTEGER NOT NULL DEFAULT 0, wait_logged_at INTEGER NOT NULL DEFAULT 0);`)
 	if err != nil {
 		return err
 	}
@@ -76,9 +78,6 @@ CREATE TABLE IF NOT EXISTS demo_apps (
 	}
 	_, err = s.db.Exec(`INSERT INTO demo_settings(id,ip_salt) VALUES(1,?) ON CONFLICT(id) DO NOTHING`, salt)
 	if err != nil {
-		return err
-	}
-	if err := s.migrateDemoRetirement(); err != nil {
 		return err
 	}
 	return s.migrateDemoJobs()

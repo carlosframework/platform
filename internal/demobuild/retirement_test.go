@@ -47,10 +47,10 @@ func TestDemoLocalPurgeBuildOwnership(t *testing.T) {
 	}
 	sibling := filepath.Join(w.root, "shared-toolchain")
 	os.Mkdir(sibling, 0700)
-	if err := w.PurgeDemo(t.Context(), "foreign", []string{j.ID}); err == nil || calls != 0 {
+	if err := w.PurgeDemo(t.Context(), "foreign", j.Host, []string{j.ID}); err == nil || calls != 0 {
 		t.Fatal("foreign marker accepted")
 	}
-	if err := w.PurgeDemo(t.Context(), j.DemoID, []string{j.ID}); err != nil {
+	if err := w.PurgeDemo(t.Context(), j.DemoID, j.Host, []string{j.ID}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
@@ -92,5 +92,30 @@ func TestDemoPurgeRecoveryInitializationRetries(t *testing.T) {
 	}
 	if err := w.initialize(t.Context(), stage); err != nil || calls != 2 || !w.available() {
 		t.Fatalf("retry=%v calls=%d ready=%v", err, calls, w.available())
+	}
+}
+
+func TestDemoPurgeBindsHost(t *testing.T) {
+	w, j, _, _ := workerFixture(t)
+	if err := w.reserve(j); err != nil {
+		t.Fatal(err)
+	}
+	cleaner, ok := any(w).(interface {
+		PurgeDemo(context.Context, string, string, []string) error
+	})
+	if !ok {
+		t.Fatal("purge does not accept a host binding")
+	}
+	dir := filepath.Join(w.root, j.ID, "1")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	w.purgeUnit = func(context.Context, string) error { calls++; return nil }
+	if err := cleaner.PurgeDemo(t.Context(), j.DemoID, "other.example.com", []string{j.ID}); err == nil || calls != 0 {
+		t.Fatal("foreign host purged build scratch")
+	}
+	if err := cleaner.PurgeDemo(t.Context(), j.DemoID, j.Host, []string{j.ID}); err != nil || calls != 1 {
+		t.Fatalf("matching host: calls=%d err=%v", calls, err)
 	}
 }

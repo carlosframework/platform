@@ -28,7 +28,7 @@ type demoPeer struct {
 
 func (p *demoPeer) box() string { _, box, _ := strings.Cut(p.name, "/"); return box }
 func (s *Server) demoPeerOK(p *demoPeer) bool {
-	if !s.cfg.Demo.BoxMode() || s.cfg.HostClaim || !p.ready.Valid() || time.Since(p.seen) > 30*time.Second {
+	if !s.cfg.Demo.BoxMode() || s.cfg.HostClaim || time.Since(p.seen) > 30*time.Second {
 		return false
 	}
 	reg, err := openRegistry(s.cfg.Registry)
@@ -42,7 +42,7 @@ func (s *Server) demoEligiblePeers() []demoPeer {
 	defer s.demoJobs.mu.Unlock()
 	var out []demoPeer
 	for _, p := range s.demoJobs.peers {
-		if !s.demoPeerOK(p) {
+		if !s.demoPeerOK(p) || !p.ready.Valid() {
 			continue
 		}
 		reg, err := openRegistry(s.cfg.Registry)
@@ -117,7 +117,7 @@ func (s *Server) handleDemoBuildStream(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var ready demobuild.WorkerReady
-		if demobuild.DecodeMessage(raw, &ready) != nil || !ready.Valid() {
+		if demobuild.DecodeMessage(raw, &ready) != nil || (!ready.Valid() && ready != (demobuild.WorkerReady{})) {
 			return
 		}
 		p := &demoPeer{name: name, token: token, ready: ready, seen: time.Now(), wake: make(chan struct{}, 1), ws: ws}
@@ -155,11 +155,12 @@ func (s *Server) handleDemoBuildStream(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				var next demobuild.WorkerReady
-				if demobuild.DecodeMessage(b, &next) != nil || next != ready {
+				if demobuild.DecodeMessage(b, &next) != nil || (!next.Valid() && next != (demobuild.WorkerReady{})) {
 					return
 				}
 				s.demoJobs.mu.Lock()
 				p.seen = time.Now()
+				p.ready = next
 				valid := s.demoPeerOK(p)
 				s.demoJobs.mu.Unlock()
 				if !valid {
@@ -170,24 +171,28 @@ func (s *Server) handleDemoBuildStream(w http.ResponseWriter, r *http.Request) {
 		defer func() { ws.Close(); <-received }()
 		ticker := time.NewTicker(10 * time.Second)
 		defer ticker.Stop()
+		replayRetirements := true
 		// SQL replay is bounded by the global queue and does not read the bucket.
 		for {
-			if err := s.sendDemoPending(ctx, p); err != nil {
+			if err := s.sendDemoPending(ctx, p, replayRetirements); err != nil {
 				return
 			}
 			select {
 			case <-ctx.Done():
 				return
 			case <-p.wake:
+				replayRetirements = true
 			case <-ticker.C:
+				replayRetirements = false
 			}
 		}
 	}).ServeHTTP(w, r)
 }
-func (s *Server) sendDemoPending(ctx context.Context, p *demoPeer) error {
+func (s *Server) sendDemoPending(ctx context.Context, p *demoPeer, replayRetirements bool) error {
 	s.demoJobs.mu.Lock()
 	ok := s.demoPeerOK(p)
 	hint := p.reconcile
+	ready := p.ready
 	p.reconcile = false
 	s.demoJobs.mu.Unlock()
 	if !ok {
@@ -197,19 +202,21 @@ func (s *Server) sendDemoPending(ctx context.Context, p *demoPeer) error {
 		_ = p.ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
 		return websocket.JSON.Send(p.ws, m)
 	}
-	retirements, err := s.pendingDemoRetirements(ctx, p.name)
-	if err != nil {
-		return err
-	}
-	for _, wire := range retirements {
-		if err := send(demobuild.StreamMessage{Retirement: wire}); err != nil {
+	if replayRetirements {
+		retirements, err := s.pendingDemoRetirements(ctx, p.name)
+		if err != nil {
 			return err
+		}
+		for _, wire := range retirements {
+			if err := send(demobuild.StreamMessage{Retirement: wire}); err != nil {
+				return err
+			}
 		}
 	}
 	if err := send(demobuild.StreamMessage{Reconcile: hint}); err != nil {
 		return err
 	}
-	if !s.cfg.Demo.Enabled {
+	if !s.cfg.Demo.Enabled || !ready.Valid() {
 		return nil
 	}
 	rows, err := s.store.db.QueryContext(ctx, `SELECT j.id FROM demo_jobs j WHERE j.box=? AND j.state='queued' AND NOT EXISTS (SELECT 1 FROM demo_job_outbox o WHERE o.job_id=j.id) ORDER BY j.deadline LIMIT ?`, p.box(), demobuild.QueueLimit)
@@ -235,7 +242,7 @@ func (s *Server) sendDemoPending(ctx context.Context, p *demoPeer) error {
 		if err != nil {
 			return err
 		}
-		if r.Job.BundleSHA256 != p.ready.BundleSHA256 || !time.Now().Before(r.Job.Deadline) {
+		if r.Job.BundleSHA256 != ready.BundleSHA256 || !time.Now().Before(r.Job.Deadline) {
 			continue
 		}
 		err = s.withDemoLocked(ctx, r.Job.DemoID, func(d DemoRow, life AppLife) error {

@@ -42,7 +42,7 @@ func TestDemoJobsWorkerFencing(t *testing.T) {
 		t.Fatal(err)
 	}
 	var picked atomic.Int32
-	w := &demoWorker{cfg: cfg, pub: pub, box: "box", ready: demobuild.WorkerReady{BundleSHA256: j.BundleSHA256}, pickup: func(context.Context, demobuild.Job) ([]byte, error) {
+	w := &demoWorker{cfg: cfg, pub: pub, box: "box", ready: demobuild.WorkerReady{Capability: "anonymous-demo-v1", GOARCH: "arm64", Slots: 1, BundleSHA256: j.BundleSHA256}, pickup: func(context.Context, demobuild.Job) ([]byte, error) {
 		picked.Add(1)
 		return nil, errors.New("not picked")
 	}}
@@ -99,7 +99,7 @@ func TestDemoJobsWorkerPendingDrains(t *testing.T) {
 	cfg := demo.Config{Account: "shop", Fleet: "demo", Domain: "demo.example.com", BuildConcurrency: 1}
 	started := make(chan string, 3)
 	finish := make(chan struct{})
-	w := &demoWorker{cfg: cfg, pub: pub, box: "box", ready: demobuild.WorkerReady{BundleSHA256: strings.Repeat("b", 64)}, pickup: func(ctx context.Context, j demobuild.Job) ([]byte, error) {
+	w := &demoWorker{cfg: cfg, pub: pub, box: "box", ready: demobuild.WorkerReady{Capability: "anonymous-demo-v1", GOARCH: "arm64", Slots: 1, BundleSHA256: strings.Repeat("b", 64)}, pickup: func(ctx context.Context, j demobuild.Job) ([]byte, error) {
 		started <- j.ID
 		select {
 		case <-ctx.Done():

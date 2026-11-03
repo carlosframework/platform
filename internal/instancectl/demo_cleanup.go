@@ -94,12 +94,12 @@ func (s *Server) purgeDemoWithJobs(ctx context.Context, d demo.Descriptor, jobs 
 	// route was refused above before any build or instance was stopped.
 	if len(jobs) > 0 {
 		cleaner, ok := s.DemoBuilder.(interface {
-			PurgeDemo(context.Context, string, []string) error
+			PurgeDemo(context.Context, string, string, []string) error
 		})
 		if !ok {
 			return demo.ErrPolicy
 		}
-		if err := cleaner.PurgeDemo(ctx, d.ID, jobs); err != nil {
+		if err := cleaner.PurgeDemo(ctx, d.ID, d.Host, jobs); err != nil {
 			return err
 		}
 	}

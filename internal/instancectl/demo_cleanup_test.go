@@ -17,7 +17,7 @@ import (
 )
 
 func TestDemoLocalPurge(t *testing.T) {
-	for _, fault := range []string{"", "live", "populated", "stop", "foreign", "ordinary", "symlink"} {
+	for _, fault := range []string{"", "live", "populated", "stop", "foreign", "ordinary", "symlink", "absent"} {
 		t.Run(fault, func(t *testing.T) {
 			host := "bright-otter-42.example.com"
 			d := demo.Descriptor{ID: "AAAAAAAAAAAAAAAAAAAAAA", Host: host, Lifetime: "life-1", ExpiresAt: 1800000000}
@@ -51,6 +51,9 @@ func TestDemoLocalPurge(t *testing.T) {
 			stopped := false
 			s := &Server{DemoConfig: demo.Config{Account: "shop", Fleet: "demo", Domain: "example.com"}, DemoBox: fault != "ordinary", DataRoot: data, DemoRunRoot: run, CgroupRoot: cg, cgroupWaitBudget: 5 * time.Millisecond,
 				HostDemo: func(string) (*registry.Route, error) {
+					if fault == "absent" {
+						return nil, nil
+					}
 					rt := &registry.Route{Account: "shop", App: "tmp-demo-bright-otter-42", Host: host, DemoID: d.ID, DemoHost: host, DemoLifetime: d.Lifetime, DemoExpiresAt: d.ExpiresAt, Status: "releasing", HoldOp: "demo-retire/" + d.ID}
 					if fault == "foreign" {
 						rt.DemoID = "AQEBAQEBAQEBAQEBAQEBAQ"
@@ -123,6 +126,9 @@ func TestDemoLocalPurgeVersions(t *testing.T) {
 				}
 			}
 			if err := release.PointLive(opt, "sibling.example.com", "shop", version, "sibling"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(opt, "versions", version, "shop", "missing"), filepath.Join(opt, "live", "dangling.example.com")); err != nil {
 				t.Fatal(err)
 			}
 			routes := []registry.Route{{Host: "sibling.example.com", Account: "shop", App: "sibling", Version: version}}

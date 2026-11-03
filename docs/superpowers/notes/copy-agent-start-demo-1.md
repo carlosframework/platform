@@ -7,6 +7,11 @@ Copy IDs added beyond the plan table: `DEMO-BUILD-FAILED`, `DEMO-BUILD-FINISHING
 | key | kind (API refusal relayed to a person / operator log / docs) | current text | placeholders | where (file:line) |
 | --- | --- | --- | --- | --- |
 | DEMO-EXPIRED | API refusal relayed to a person | This demo has expired and is being permanently removed. | none | internal/console/apidemo.go:31 |
+| DEMO-EXPIRED-CLEANUP | operator log | Demo cleanup failed. Its place stays reserved until cleanup succeeds. | demo ID, host, assigned box, error | internal/console/demo_expiry.go:expireDemos; internal/console/apidemo.go:demoCopy |
+| DEMO-EXPIRED-WAITING | operator log | Demo cleanup is waiting for its box. If the box is offline, cleanup resumes when it reconnects. Its place stays reserved. | demo ID, host, assigned box | internal/console/demo_expiry.go:expireDemoLocked; internal/console/apidemo.go:demoCopy |
+| DEMO-EXPIRED-PURGED | audit | The expired demo has been permanently removed. | none | internal/console/demo_expiry.go:finishDemoPurge; internal/console/apidemo.go:demoCopy |
+| DEMO-EXPIRED-AGENT | operator log | agent: DEMO-EXPIRED: cleanup failed demo=%s host=%s box=%s retry=%s: %v | demo ID, host, box, backoff, error | internal/host/demo_cleanup.go:demoWorker.deliverDemoRetirement |
+| DEMO-EXPIRED-DANGLING | operator log | instance-control: demo purge: skipping dangling live link %s | live link name | internal/instancectl/demo_versions.go:Server.purgeDemoVersions |
 | DEMO-POLICY | API refusal relayed to a person | This operation is not available for anonymous demos. Their restrictions and 24-hour expiry cannot be changed. | none | internal/console/apidemo.go:32 |
 | DEMO-CONFIG | API refusal relayed to a person | Demo settings are incomplete or inconsistent. Check the holding account, fleet and domain. | none | internal/console/apidemo.go:33 |
 | DEMO-CREATE-LIMIT | API refusal relayed to a person | The daily demo creation limit has been reached. Try again after 24 hours. | none | internal/console/apidemo.go:34 |

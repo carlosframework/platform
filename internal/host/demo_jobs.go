@@ -30,7 +30,7 @@ import (
 )
 
 // demoRootBuilder is implemented by Task 6 on the existing peer-vetted root
-// control socket. Until it exists the worker refuses readiness and stays off.
+// control socket. Build readiness does not gate retirement delivery.
 // Readiness must verify the toolchain manifest, nested isolation and root's
 // persistent slot budget. An agent-local semaphore cannot supply that proof.
 type demoRootBuilder interface {
@@ -49,6 +49,9 @@ type demoWorker struct {
 	pub         ed25519.PublicKey
 	box, base   string
 	ready       demobuild.WorkerReady
+	readyMu     sync.RWMutex
+	readiness   func(context.Context) (demobuild.WorkerReady, error)
+	retirements map[string]demoRetirementRetry
 	store       release.Store
 	credentials func() (string, string, bool)
 	http        *http.Client
@@ -95,24 +98,14 @@ func startDemoWorker(ctx context.Context, reg *registry.Registry, data release.S
 	}
 	w := &demoWorker{reg: reg, data: data, dataPrefix: dataPrefix, purge: instancectl.NewClient(controlsock.Path).PurgeDemo, cfg: cfg, pub: pub, box: identity.Label, base: base, store: store, credentials: fleetCredential(os.Getenv), build: root.BuildDemo, notify: func() { backstopFullDue.Store(true) }}
 	w.http = &http.Client{Timeout: demobuild.ResultGrace, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	w.readiness = root.DemoBuildReadiness
 	w.pickup = w.pickupHTTP
 	w.acknowledge = w.acknowledgeDemoHTTP
 	w.complete = func(ctx context.Context, b []byte) error { return w.acknowledgeDemoPhaseHTTP(ctx, b, true) }
 	go func() {
 		delay := time.Second
 		for {
-			// Root's first readiness check compiles a trusted smoke source in
-			// the sandbox. Retry on this existing reconnect path while it
-			// initializes; no console/store polling is added.
-			rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			ready, err := root.DemoBuildReadiness(rctx)
-			cancel()
-			if err == nil && ready.Valid() && ready.Slots == cfg.BuildConcurrency {
-				w.ready = ready
-				err = w.Connect(ctx)
-			} else if err == nil {
-				err = demobuild.ErrBuild
-			}
+			err := w.Connect(ctx)
 			if ctx.Err() != nil {
 				return
 			} else if err != nil {
@@ -138,7 +131,7 @@ func (w *demoWorker) validate(wire []byte) (demobuild.Job, error) {
 		return j, err
 	}
 	d := demo.Descriptor{ID: j.DemoID, Host: j.Host, Lifetime: j.Lifetime, ExpiresAt: j.Deadline.Unix()}
-	if w.cfg.ValidateBinding(d, j.Account, j.App, j.Host, j.Lifetime, j.Fleet) != nil || j.Box != w.box || j.BundleSHA256 != w.ready.BundleSHA256 {
+	if w.cfg.ValidateBinding(d, j.Account, j.App, j.Host, j.Lifetime, j.Fleet) != nil || j.Box != w.box || j.BundleSHA256 != w.buildReady().BundleSHA256 {
 		return j, demobuild.ErrJob
 	}
 	return j, nil
@@ -147,6 +140,9 @@ func (w *demoWorker) validate(wire []byte) (demobuild.Job, error) {
 // Accept must win the console pickup before reading source or entering root.
 // Root independently checks the returned grant and owns restart-safe slots.
 func (w *demoWorker) Accept(ctx context.Context, signedJob []byte) error {
+	if !w.buildReady().Valid() {
+		return demobuild.ErrBuild
+	}
 	j, err := w.validate(signedJob)
 	if err != nil {
 		return err
@@ -362,6 +358,33 @@ func (w *demoWorker) Connect(ctx context.Context) error {
 	in := make(chan []byte, demobuild.QueueLimit)
 	done := make(chan struct{})
 	go func() { defer close(done); w.drain(ctx, in) }()
+	// Root readiness can take the full timeout. Keep its probe independent
+	// of heartbeats so a broken builder cannot delay retirement delivery.
+	readinessDone := make(chan struct{})
+	go func() {
+		defer close(readinessDone)
+		if w.readiness == nil {
+			return
+		}
+		ticker := time.NewTicker(10 * time.Second)
+		defer ticker.Stop()
+		for {
+			rctx, stop := context.WithTimeout(ctx, 10*time.Second)
+			ready, err := w.readiness(rctx)
+			stop()
+			if err != nil || !ready.Valid() || ready.Slots != w.cfg.BuildConcurrency {
+				ready = demobuild.WorkerReady{}
+			}
+			w.readyMu.Lock()
+			w.ready = ready
+			w.readyMu.Unlock()
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
@@ -369,7 +392,8 @@ func (w *demoWorker) Connect(ctx context.Context) error {
 		defer ticker.Stop()
 		for {
 			_ = ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
-			if err := websocket.JSON.Send(ws, w.ready); err != nil {
+
+			if err := websocket.JSON.Send(ws, w.buildReady()); err != nil {
 				cancel()
 				ws.Close()
 				return
@@ -382,7 +406,7 @@ func (w *demoWorker) Connect(ctx context.Context) error {
 			}
 		}
 	}()
-	defer func() { cancel(); ws.Close(); <-done; <-stopped }()
+	defer func() { cancel(); ws.Close(); <-done; <-stopped; <-readinessDone }()
 	for {
 		_ = ws.SetReadDeadline(time.Now().Add(30 * time.Second))
 		var raw []byte
@@ -394,9 +418,7 @@ func (w *demoWorker) Connect(ctx context.Context) error {
 			return errors.New("demo-build: malformed stream")
 		}
 		if len(msg.Retirement) > 0 {
-			if err := w.retireDemo(ctx, msg.Retirement); err != nil {
-				return err
-			}
+			w.deliverDemoRetirement(ctx, msg.Retirement, time.Now())
 		}
 		if msg.Reconcile && w.notify != nil {
 			w.notify()
@@ -454,4 +476,10 @@ func minDemoDeadline(deadline time.Time) time.Time {
 		return limit
 	}
 	return deadline
+}
+
+func (w *demoWorker) buildReady() demobuild.WorkerReady {
+	w.readyMu.RLock()
+	defer w.readyMu.RUnlock()
+	return w.ready
 }

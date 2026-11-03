@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -14,35 +15,6 @@ import (
 	"github.com/carlosframework/platform/internal/demobuild"
 	"github.com/carlosframework/platform/internal/release"
 )
-
-func (s *Store) migrateDemoRetirement() error {
-	// SQLite cannot drop a NOT NULL constraint. Preserve the complete existing
-	// schema and rows while permitting a retired credential to become NULL.
-	var ddl string
-	if err := s.db.QueryRow(`SELECT sql FROM sqlite_master WHERE name='demo_apps'`).Scan(&ddl); err != nil {
-		return err
-	}
-	if strings.Contains(ddl, "claim_token_hash BLOB NOT NULL") {
-		tx, err := s.db.Begin()
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback()
-		ddl = strings.Replace(ddl, "demo_apps", "demo_apps_nullable", 1)
-		ddl = strings.Replace(ddl, "claim_token_hash BLOB NOT NULL", "claim_token_hash BLOB", 1)
-		for _, q := range []string{ddl, `INSERT INTO demo_apps_nullable SELECT * FROM demo_apps`, `DROP TABLE demo_apps`, `ALTER TABLE demo_apps_nullable RENAME TO demo_apps`} {
-			if _, err = tx.Exec(q); err != nil {
-				return err
-			}
-		}
-		if err = tx.Commit(); err != nil {
-			return err
-		}
-	}
-	_, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS demo_host_tombstones(host TEXT PRIMARY KEY, demo_id TEXT NOT NULL, purged_at INTEGER NOT NULL);
- CREATE TABLE IF NOT EXISTS demo_retirements(demo_id TEXT PRIMARY KEY, wire BLOB NOT NULL, delivered INTEGER NOT NULL DEFAULT 0, acknowledged INTEGER NOT NULL DEFAULT 0, purging INTEGER NOT NULL DEFAULT 0, initialized_clean INTEGER NOT NULL DEFAULT 0);`)
-	return err
-}
 
 type demoRetirementRow struct {
 	Wire                                               []byte
@@ -92,6 +64,7 @@ func (s *Server) expireDemos(ctx context.Context, now time.Time, evidence bool) 
 				return
 			}
 			if err := s.expireDemoLocked(ctx, d, now); err != nil {
+				log.Printf("console: DEMO-EXPIRED: %s demo=%s host=%s box=%s: %v", demoCopy["DEMO-EXPIRED-CLEANUP"], d.ID, d.Host, d.AssignedBox, err)
 				jobFailed(ctx, err)
 			}
 		}()
@@ -161,6 +134,7 @@ func (s *Server) expireDemoLocked(ctx context.Context, d DemoRow, now time.Time)
 		if err = tx.Commit(); err != nil {
 			return err
 		}
+		s.audit(&Account{ID: d.AccountID, Sqid: d.AccountSqid}, d.App, expiryActor, "demo-retire", demoCopy["DEMO-EXPIRED"])
 		r.Acknowledged = d.AssignedBox == ""
 		r.InitializedClean = r.Acknowledged
 	} else if err != nil {
@@ -222,6 +196,17 @@ func (s *Server) expireDemoLocked(ctx context.Context, d DemoRow, now time.Time)
 	s.bumpSerial(ctx)
 	s.NotifyDemoBox(d.AssignedBox)
 	if !r.Acknowledged || !r.InitializedClean {
+		if now.Unix()-receipt.Tombstone >= 3600 {
+			res, err := s.store.db.ExecContext(ctx, `UPDATE demo_retirements SET wait_logged_at=? WHERE demo_id=? AND wait_logged_at<=?`, now.Unix(), d.ID, now.Add(-time.Hour).Unix())
+			if err != nil {
+				return err
+			}
+			if n, err := res.RowsAffected(); err != nil {
+				return err
+			} else if n > 0 {
+				log.Printf("console: DEMO-EXPIRED: %s demo=%s host=%s box=%s", demoCopy["DEMO-EXPIRED-WAITING"], d.ID, d.Host, d.AssignedBox)
+			}
+		}
 		return nil
 	}
 	if estate, err := s.mailEstate(ctx, &Account{ID: d.AccountID, Sqid: d.AccountSqid}, d.App); err != nil {
@@ -272,7 +257,11 @@ func (s *Server) finishDemoPurge(ctx context.Context, d DemoRow, now time.Time) 
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.audit(&Account{ID: d.AccountID, Sqid: d.AccountSqid}, d.App, expiryActor, "demo-purge", demoCopy["DEMO-EXPIRED-PURGED"])
+	return nil
 }
 
 func (s *Server) ackDemoRetirement(ctx context.Context, name string, wire []byte) error {
@@ -306,15 +295,18 @@ func (s *Server) handleDemoRetirementAck(w http.ResponseWriter, r *http.Request)
 	}
 	defer r.Body.Close()
 	b, err := io.ReadAll(io.LimitReader(r.Body, demobuild.MaxJobWire+1))
-	if err != nil || s.ackDemoRetirement(r.Context(), name, b) != nil {
+	if err != nil || len(b) > demobuild.MaxJobWire {
 		http.NotFound(w, r)
 		return
 	}
 	if r.URL.Query().Get("complete") == "1" {
-		if err = s.completeDemoRetirement(r.Context(), name, b); err != nil {
-			http.NotFound(w, r)
-			return
-		}
+		err = s.completeDemoRetirement(r.Context(), name, b)
+	} else {
+		err = s.ackDemoRetirement(r.Context(), name, b)
+	}
+	if err != nil {
+		http.NotFound(w, r)
+		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

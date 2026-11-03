@@ -7,6 +7,7 @@ import (
 	"github.com/carlosframework/platform/internal/instancefs"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,6 +31,7 @@ func (s *Server) purgeDemoVersions(ctx context.Context, d demo.Descriptor) error
 		return demo.ErrPolicy
 	}
 
+	// Drop this retired host's link before checking pins from other routes.
 	err := instancefs.RemoveBeneath(filepath.Join(s.OptDir, "live"), d.Host)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -77,6 +79,10 @@ func (s *Server) purgeDemoVersions(ctx context.Context, d demo.Descriptor) error
 			}
 			for _, e := range entries {
 				dst, err := filepath.EvalSymlinks(filepath.Join(s.OptDir, "live", e.Name()))
+				if errors.Is(err, os.ErrNotExist) {
+					log.Printf("instance-control: demo purge: skipping dangling live link %s", e.Name())
+					continue
+				}
 				if err != nil {
 					return err
 				}

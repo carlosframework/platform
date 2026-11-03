@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path"
+	"time"
 
 	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/demobuild"
@@ -114,4 +116,42 @@ func (w *demoWorker) acknowledgeDemoPhaseHTTP(ctx context.Context, wire []byte, 
 		return demo.ErrPolicy
 	}
 	return nil
+}
+
+// The stream is serial, and this state survives reconnects. Only verified IDs
+// occupy it; idle entries expire after the maximum backoff to bound retention.
+type demoRetirementRetry struct {
+	next  time.Time
+	delay time.Duration
+}
+
+func (w *demoWorker) deliverDemoRetirement(ctx context.Context, wire []byte, now time.Time) {
+	r, err := demobuild.VerifyRetirement(w.pub, wire)
+	if err != nil || r.Box != w.box || w.cfg.ValidateBinding(r.Demo, r.Account, r.App, r.Demo.Host, r.Demo.Lifetime, r.Fleet) != nil {
+		return
+	}
+	if w.retirements == nil {
+		w.retirements = map[string]demoRetirementRetry{}
+	}
+	retry := w.retirements[r.Demo.ID]
+	if now.Before(retry.next) {
+		return
+	}
+	for id, old := range w.retirements {
+		if now.After(old.next.Add(5 * time.Minute)) {
+			delete(w.retirements, id)
+		}
+	}
+	started := time.Now()
+	attempt, cancel := context.WithTimeout(ctx, 30*time.Second)
+	err = w.retireDemo(attempt, wire)
+	cancel()
+	delay := 5 * time.Minute
+	if err != nil {
+		delay = min(max(30*time.Second, retry.delay*2), 5*time.Minute)
+		log.Printf("agent: DEMO-EXPIRED: cleanup failed demo=%s host=%s box=%s retry=%s: %v", r.Demo.ID, r.Demo.Host, w.box, delay, err)
+	}
+	// Also suppress successful duplicates already buffered on the connection.
+	// Measure from completion so slow attempts cannot consume their own backoff.
+	w.retirements[r.Demo.ID] = demoRetirementRetry{next: now.Add(time.Since(started)).Add(delay), delay: delay}
 }

@@ -14,8 +14,8 @@ import (
 // PurgeDemo waits for running builds (including their cleanup defers) before
 // reopening scratch. Only root's own job marker binds a directory to a demo.
 // Replay markers remain until their original grant deadline has passed.
-func (w *Worker) PurgeDemo(ctx context.Context, demoID string, ids []string) error {
-	if demoID == "" || len(ids) > 61 {
+func (w *Worker) PurgeDemo(ctx context.Context, demoID, host string, ids []string) error {
+	if demoID == "" || host == "" || len(ids) > 61 {
 		return ErrJob
 	}
 	w.buildPurge.Lock()
@@ -37,7 +37,7 @@ func (w *Worker) PurgeDemo(ctx context.Context, demoID string, ids []string) err
 		b, err := io.ReadAll(io.LimitReader(f, MaxJobWire+1))
 		f.Close()
 		var j Job
-		if err != nil || DecodeMessage(b, &j) != nil || j.validate() != nil || j.ID != id || j.DemoID != demoID || j.Box != w.box {
+		if err != nil || DecodeMessage(b, &j) != nil || j.validate() != nil || j.ID != id || j.DemoID != demoID || j.Host != host || j.Box != w.box {
 			return ErrJob
 		}
 		dir := filepath.Join(w.root, id, strconv.FormatUint(uint64(j.Attempt), 10))
