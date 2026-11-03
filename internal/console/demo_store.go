@@ -108,7 +108,7 @@ func (s *Store) SpendDemoCreate(ctx context.Context, ip string, now time.Time, c
 	if !cfg.Enabled || cfg.Validate() != nil {
 		return demo.ErrConfig
 	}
-	ip, err := demo.CanonicalIP(ip)
+	ip, err := demo.BudgetIP(ip)
 	if err != nil {
 		return err
 	}
@@ -141,6 +141,22 @@ func (s *Store) SpendDemoCreate(ctx context.Context, ip string, now time.Time, c
 		return err
 	}
 	return tx.Commit()
+}
+
+// CheckDemoLiveCeiling is a read-only hint before charging a create attempt.
+// ReserveDemo must still check the ceiling under its transaction's writer lock.
+func (s *Store) CheckDemoLiveCeiling(ctx context.Context, cfg demo.Config) error {
+	if !cfg.Enabled || cfg.Validate() != nil || s.claimGated() {
+		return demo.ErrConfig
+	}
+	var count int
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM demo_apps WHERE purged_at=0`).Scan(&count); err != nil {
+		return err
+	}
+	if count >= cfg.MaxLive {
+		return ErrDemoLiveLimit
+	}
+	return nil
 }
 
 // ReserveDemo is the SQL half of a fresh claim. The internal workflow must
@@ -311,6 +327,9 @@ func (s *Server) withDemoLocked(ctx context.Context, id string, fn func(DemoRow,
 	locked := row
 	defer s.lockApp(locked.AccountSqid, locked.App)()
 	row, err = s.store.demoByID(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrDemoToken
+	}
 	if err != nil {
 		return err
 	}

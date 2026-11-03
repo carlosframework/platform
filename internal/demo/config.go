@@ -3,6 +3,7 @@ package demo
 
 import (
 	"errors"
+	"fmt"
 	"net/netip"
 	"path/filepath"
 	"strconv"
@@ -35,7 +36,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		case "1":
 			*dst = true
 		default:
-			return Config{}, ErrConfig
+			return Config{}, fmt.Errorf("%w: %s must be unset or 1", ErrConfig, key)
 		}
 	}
 	c.Account = getenv("CARLOS_DEMO_ACCOUNT")
@@ -46,7 +47,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		if raw := getenv(key); raw != "" {
 			n, err := strconv.Atoi(raw)
 			if err != nil || n <= 0 {
-				return Config{}, ErrConfig
+				return Config{}, fmt.Errorf("%w: %s must be a positive integer", ErrConfig, key)
 			}
 			*dst = n
 		}
@@ -58,17 +59,24 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 }
 
 func (c Config) Validate() error {
-	if c.CreatePerIPDay <= 0 || c.CreateGlobalDay <= 0 || c.MaxLive <= 0 || c.BuildConcurrency < 1 || c.BuildConcurrency > 4 {
-		return ErrConfig
+	for key, value := range map[string]int{"CARLOS_DEMO_CREATE_PER_IP_DAY": c.CreatePerIPDay, "CARLOS_DEMO_CREATE_GLOBAL_DAY": c.CreateGlobalDay, "CARLOS_DEMO_MAX_LIVE": c.MaxLive} {
+		if value <= 0 {
+			return fmt.Errorf("%w: %s must be positive", ErrConfig, key)
+		}
+	}
+	if c.BuildConcurrency < 1 || c.BuildConcurrency > 4 {
+		return fmt.Errorf("%w: CARLOS_DEMO_BUILD_CONCURRENCY must be between 1 and 4", ErrConfig)
 	}
 	if !c.Enabled && !c.BuildWorker {
 		return nil
 	}
-	if !validLabel(c.Account, 32) || !validLabel(c.Fleet, 32) || !ValidDomain(c.Domain) {
-		return ErrConfig
+	for key, valid := range map[string]bool{"CARLOS_DEMO_ACCOUNT": validLabel(c.Account, 32), "CARLOS_DEMO_FLEET": validLabel(c.Fleet, 32), "CARLOS_DEMO_DOMAIN": ValidDomain(c.Domain)} {
+		if !valid {
+			return fmt.Errorf("%w: %s is missing or invalid", ErrConfig, key)
+		}
 	}
 	if c.BuildWorker && !filepath.IsAbs(c.ToolchainDir) {
-		return ErrConfig
+		return fmt.Errorf("%w: CARLOS_DEMO_TOOLCHAIN_DIR must be absolute", ErrConfig)
 	}
 	return nil
 }
@@ -106,4 +114,21 @@ func CanonicalIP(s string) (string, error) {
 		return "", errors.New("demo: invalid IP")
 	}
 	return addr.Unmap().String(), nil
+}
+
+// BudgetIP shares one budget across an IPv6 /64 while preserving IPv4 address
+// budgets. Keep CanonicalIP for the full creating address in abuse metadata.
+func BudgetIP(s string) (string, error) {
+	ip, err := CanonicalIP(s)
+	if err != nil {
+		return "", err
+	}
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return "", err
+	}
+	if addr.Is6() {
+		return netip.PrefixFrom(addr, 64).Masked().String(), nil
+	}
+	return addr.String(), nil
 }

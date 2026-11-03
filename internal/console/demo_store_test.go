@@ -255,3 +255,68 @@ func TestDemoAdmissionRetention(t *testing.T) {
 		t.Fatalf("retention: %+v %v", got, err)
 	}
 }
+
+func TestDemoCreateIPv6SubnetBudget(t *testing.T) {
+	st, path := demoTestStore(t)
+	cfg := demoTestConfig(t)
+	now := time.Now()
+	for i := range cfg.CreatePerIPDay {
+		if err := st.SpendDemoCreate(t.Context(), fmt.Sprintf("2001:db8::%x", i), now, cfg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	other, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	if err := other.SpendDemoCreate(t.Context(), "2001:db8::ffff", now, cfg); !errors.Is(err, ErrDemoCreateLimit) {
+		t.Errorf("same /64 after reopen: %v", err)
+	}
+	for _, ip := range []string{"2001:db8:0:1::1", "192.0.2.1", "192.0.2.2"} {
+		if err := other.SpendDemoCreate(t.Context(), ip, now, cfg); err != nil {
+			t.Fatalf("independent address %s: %v", ip, err)
+		}
+	}
+	var n int
+	if err := st.db.QueryRow(`SELECT count(*) FROM demo_admissions`).Scan(&n); err != nil || n != cfg.CreatePerIPDay+3 {
+		t.Fatalf("refused attempt spent budget: %d %v", n, err)
+	}
+	in := demoTestAdmission(t, cfg)
+	in.IP = "2001:db8::abcd"
+	row, err := st.ReserveDemo(t.Context(), in)
+	if err != nil || row.CreatingIP != in.IP {
+		t.Fatalf("raw abuse IP lost: %q %v", row.CreatingIP, err)
+	}
+}
+
+func TestDemoLockedDeletedWhileWaiting(t *testing.T) {
+	st, _ := demoTestStore(t)
+	in := demoTestAdmission(t, demoTestConfig(t))
+	row, err := st.ReserveDemo(t.Context(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &Server{store: st}
+	// The existing lock observer runs after the first lookup and before acquiring
+	// the mutex. Delete there to deterministically exercise the second lookup.
+	hook := func(kind, key, event string) {
+		if kind == "app" && key == row.AccountSqid+"/"+row.App && event == lockWaiting {
+			if _, err := st.db.Exec(`DELETE FROM demo_apps WHERE demo_id=?`, row.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	lifetimeLockHook.Store(&hook)
+	defer lifetimeLockHook.Store(nil)
+	called := false
+	err = srv.withDemoLocked(t.Context(), row.ID, func(DemoRow, AppLife) error { called = true; return nil })
+	if !errors.Is(err, ErrDemoToken) || called {
+		t.Fatalf("deleted credential: err=%v callback=%v", err, called)
+	}
+	w := newDemoRecorder()
+	demoError(w, err)
+	if w.Code != 401 {
+		t.Fatalf("deleted credential status=%d", w.Code)
+	}
+}

@@ -5,7 +5,9 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
+	"log"
 	"mime"
 	"net/http"
 	"net/url"
@@ -19,6 +21,8 @@ import (
 )
 
 // DRAFT pending copy review. Keep this surface's human-facing text here.
+// DEMO-LIVE-LIMIT uses a read-only pre-check before spending an attempt and
+// a five-minute retry; ReserveDemo still enforces the ceiling transactionally.
 var demoCopy = map[string]string{
 	"DEMO-CONFIG":       "Demo settings are incomplete or inconsistent. Check the holding account, fleet and domain.",
 	"DEMO-CREATE-LIMIT": "The daily demo creation limit has been reached. Try again after 24 hours.",
@@ -38,62 +42,77 @@ func DemoConfigError() error { return errors.New("DEMO-CONFIG: " + demoCopy["DEM
 func demoOverlap(a, b string) bool {
 	return a != "" && b != "" && (a == b || strings.HasSuffix(a, "."+b) || strings.HasSuffix(b, "."+a))
 }
+
+// demoConfigFailure keeps detailed checks in the operator log, never in HTTP
+// responses. Static failures also return the shared startup refusal.
+func demoConfigFailure(check string, err error) error {
+	if err != nil {
+		log.Printf("console: DEMO-CONFIG: %s: %v", check, err)
+	} else {
+		log.Printf("console: DEMO-CONFIG: %s", check)
+	}
+	return DemoConfigError()
+}
+
 func validateDemoConfig(cfg Config, st *Store) error {
 	if !cfg.Demo.Enabled {
 		return nil
 	}
-	if cfg.Demo.Validate() != nil || cfg.HostClaim || st.claimGated() || cfg.Releases == nil || cfg.Registry == "" {
-		return DemoConfigError()
+	if err := cfg.Demo.Validate(); err != nil {
+		return demoConfigFailure("settings", err)
+	}
+	if cfg.HostClaim || st.claimGated() {
+		return demoConfigFailure("claims mode is incompatible", nil)
+	}
+	if cfg.Releases == nil {
+		return demoConfigFailure("release store is missing", nil)
+	}
+	if cfg.Registry == "" {
+		return demoConfigFailure("registry is missing", nil)
 	}
 	origin, err := url.Parse(cfg.Origin)
-	if err != nil || origin.Hostname() == "" || (origin.Scheme != "https" && origin.Scheme != "http") || demoOverlap(cfg.Demo.Domain, strings.ToLower(origin.Hostname())) || demoOverlap(cfg.Demo.Domain, strings.ToLower(cfg.AppsDomain)) {
-		return DemoConfigError()
+	if err != nil || origin.Hostname() == "" || (origin.Scheme != "https" && origin.Scheme != "http") {
+		return demoConfigFailure("console origin", err)
+	}
+	if demoOverlap(cfg.Demo.Domain, strings.ToLower(origin.Hostname())) {
+		return demoConfigFailure("console host overlap", nil)
+	}
+	if demoOverlap(cfg.Demo.Domain, strings.ToLower(cfg.AppsDomain)) {
+		return demoConfigFailure("primary apps zone overlap", nil)
 	}
 	acct, err := st.AccountBySqid(cfg.Demo.Account)
 	if err != nil || acct == nil || acct.ID == OpsAccountID {
-		return DemoConfigError()
+		return demoConfigFailure("holding account", err)
 	}
-	var n int
-	for _, query := range []string{
-		`SELECT count(*) FROM memberships WHERE account_id=?`,
-		`SELECT count(*) FROM cli_tokens WHERE account_id=? AND revoked_at=0`,
-		`SELECT count(*) FROM apps WHERE account_id=? AND demo_id=''`,
+	for _, check := range []struct{ name, query string }{
+		{"holding account memberships", `SELECT count(*) FROM memberships WHERE account_id=?`},
+		{"holding account credentials", `SELECT count(*) FROM cli_tokens WHERE account_id=? AND revoked_at=0`},
+		{"holding account ordinary apps", `SELECT count(*) FROM apps WHERE account_id=? AND demo_id=''`},
 	} {
-		if err = st.db.QueryRow(query, acct.ID).Scan(&n); err != nil || n != 0 {
-			return DemoConfigError()
+		var n int
+		if err := st.db.QueryRow(check.query, acct.ID).Scan(&n); err != nil || n != 0 {
+			return demoConfigFailure(check.name, err)
 		}
 	}
 	reg, err := openRegistry(cfg.Registry)
 	if err != nil {
-		return DemoConfigError()
+		return demoConfigFailure("registry open", err)
 	}
 	fleets, err := reg.ListFleets()
 	if err != nil {
-		return DemoConfigError()
+		return demoConfigFailure("fleet listing", err)
 	}
 	found := false
 	for _, f := range fleets {
 		if f.Account == acct.Sqid {
 			if f.Name != cfg.Demo.Fleet {
-				return DemoConfigError()
+				return demoConfigFailure("fleet ownership: holding account owns another fleet", nil)
 			}
 			found = true
 		}
 	}
 	if !found {
-		return DemoConfigError()
-	}
-	routes, err := reg.List()
-	if err != nil {
-		return DemoConfigError()
-	}
-	for _, rt := range routes {
-		if rt.Region == "fleet/"+cfg.Demo.Fleet || release.RouteAccount(rt) == acct.Sqid {
-			life, err := st.AppLife(acct.ID, rt.App)
-			if err != nil || life == nil || life.DemoID == "" || release.RouteAccount(rt) != acct.Sqid {
-				return DemoConfigError()
-			}
-		}
+		return demoConfigFailure("fleet ownership", nil)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -101,31 +120,90 @@ func validateDemoConfig(cfg Config, st *Store) error {
 	// must still reserve its domain, including a parent or child of the demo zone.
 	keys, err := cfg.Releases.List(ctx, domains.ClaimsPrefix)
 	if err != nil {
-		return DemoConfigError()
+		return demoConfigFailure("domain claims listing", err)
 	}
 	for _, key := range keys {
 		host := strings.TrimSuffix(strings.TrimPrefix(key, domains.ClaimsPrefix), ".json")
-		if !demo.ValidDomain(host) || demoOverlap(cfg.Demo.Domain, host) {
-			return DemoConfigError()
+		if parent, ok := domains.ParseInstanceCatchallHost(host); ok {
+			host = parent
+		}
+		if !demo.ValidDomain(host) {
+			return demoConfigFailure("domain claims key is invalid", nil)
+		}
+		if demoOverlap(cfg.Demo.Domain, host) {
+			return demoConfigFailure("domain claims overlap", nil)
+		}
+	}
+	if err := validateDemoBuildReadinessPending(cfg); err != nil {
+		return demoConfigFailure("build readiness", err)
+	}
+	// Transient routes and purge leftovers refuse admission, never console boot.
+	// Recheck on requests so repairs can restore admission without a restart.
+	if err := validateDemoAdmissionState(ctx, cfg, st); err != nil {
+		demoConfigFailure("admission unavailable at startup", err)
+	}
+	return nil
+}
+
+func validateDemoAdmissionState(ctx context.Context, cfg Config, st *Store) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	acct, err := st.AccountBySqid(cfg.Demo.Account)
+	if err != nil {
+		return fmt.Errorf("holding account: %w", err)
+	}
+	if acct == nil || acct.ID == OpsAccountID {
+		return errors.New("holding account is unavailable")
+	}
+	if cfg.Registry == "" || cfg.Releases == nil {
+		return errors.New("admission registry or release store is missing")
+	}
+	reg, err := openRegistry(cfg.Registry)
+	if err != nil {
+		return fmt.Errorf("fleet routes registry: %w", err)
+	}
+	routes, err := reg.List()
+	if err != nil {
+		return fmt.Errorf("fleet routes listing: %w", err)
+	}
+	for _, rt := range routes {
+		if rt.Region == "fleet/"+cfg.Demo.Fleet || release.RouteAccount(rt) == acct.Sqid {
+			life, err := st.AppLife(acct.ID, rt.App)
+			if err != nil {
+				return fmt.Errorf("fleet routes lifecycle: %w", err)
+			}
+			if life == nil || life.DemoID == "" || release.RouteAccount(rt) != acct.Sqid {
+				return errors.New("fleet routes include a non-demo or orphan route")
+			}
 		}
 	}
 	// An empty holding account must not adopt orphaned release/instance objects.
-	keys, err = cfg.Releases.List(ctx, "apps/"+acct.Sqid+"/")
+	keys, err := cfg.Releases.List(ctx, "apps/"+acct.Sqid+"/")
 	if err != nil {
-		return DemoConfigError()
+		return fmt.Errorf("orphan list failure: %w", err)
 	}
 	for _, key := range keys {
 		rest := strings.TrimPrefix(key, "apps/"+acct.Sqid+"/")
 		app, _, ok := strings.Cut(rest, "/")
 		if !ok {
-			return DemoConfigError()
+			return errors.New("orphan objects: invalid app key")
 		}
 		life, err := st.AppLife(acct.ID, app)
-		if err != nil || life == nil || life.DemoID == "" {
-			return DemoConfigError()
+		if err != nil {
+			return fmt.Errorf("orphan objects lifecycle: %w", err)
+		}
+		if life == nil || life.DemoID == "" {
+			return errors.New("orphan objects lack a demo app")
 		}
 	}
-	return validateDemoBuildReadinessPending(cfg)
+	return nil
+}
+
+func (s *Server) demoAdmissionReady(ctx context.Context) error {
+	if err := validateDemoAdmissionState(ctx, s.cfg, s.store); err != nil {
+		return demoConfigFailure("admission refused", err)
+	}
+	return nil
 }
 
 // Task 5 replaces this hook with capability, worker, bundle and policy-writer
@@ -149,7 +227,7 @@ func demoError(w http.ResponseWriter, err error) {
 		w.Header().Set("Retry-After", "86400")
 		jsonError(w, 429, demoCopy["DEMO-CREATE-LIMIT"])
 	case errors.Is(err, ErrDemoLiveLimit):
-		w.Header().Set("Retry-After", "2")
+		w.Header().Set("Retry-After", "300")
 		jsonError(w, 429, demoCopy["DEMO-LIVE-LIMIT"])
 	case errors.Is(err, ErrDemoToken):
 		jsonError(w, 401, demoCopy["DEMO-TOKEN"])
@@ -194,8 +272,20 @@ func (s *Server) handleDemoPublish(w http.ResponseWriter, r *http.Request) {
 			demoError(w, lookupErr)
 			return
 		}
+		if err := s.demoAdmissionReady(r.Context()); err != nil {
+			jsonError(w, 503, demoCopy["DEMO-CONFIG"])
+			return
+		}
 		err = s.withDemoLocked(r.Context(), row.ID, func(row DemoRow, _ AppLife) error { return s.store.SpendDemoUpdate(r.Context(), row.ID, time.Now()) })
 	} else {
+		if err := s.store.CheckDemoLiveCeiling(r.Context(), s.cfg.Demo); err != nil {
+			demoError(w, err)
+			return
+		}
+		if err := s.demoAdmissionReady(r.Context()); err != nil {
+			jsonError(w, 503, demoCopy["DEMO-CONFIG"])
+			return
+		}
 		err = s.store.SpendDemoCreate(r.Context(), s.clientIP(r), time.Now(), s.cfg.Demo)
 	}
 	if err != nil {
@@ -233,11 +323,16 @@ type demoStatusEntry struct {
 	count int
 }
 type demoStatusLimiter struct {
-	mu      sync.Mutex
-	entries map[string]demoStatusEntry
+	mu       sync.Mutex
+	entries  map[string]demoStatusEntry
+	overflow demoStatusEntry
 }
 
 func (l *demoStatusLimiter) allow(ip string, now time.Time) bool {
+	key, err := demo.BudgetIP(ip)
+	if err != nil {
+		return false
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.entries == nil {
@@ -248,10 +343,18 @@ func (l *demoStatusLimiter) allow(ip string, now time.Time) bool {
 			delete(l.entries, key)
 		}
 	}
-	e, ok := l.entries[ip]
+	e, ok := l.entries[key]
 	if !ok {
 		if len(l.entries) >= 8192 {
-			return false
+			// Keep the map bounded while allowing unseen callers a shared budget.
+			if !now.Before(l.overflow.at.Add(time.Minute)) {
+				l.overflow = demoStatusEntry{at: now}
+			}
+			if l.overflow.count >= 60 {
+				return false
+			}
+			l.overflow.count++
+			return true
 		}
 		e.at = now
 	}
@@ -259,7 +362,7 @@ func (l *demoStatusLimiter) allow(ip string, now time.Time) bool {
 		return false
 	}
 	e.count++
-	l.entries[ip] = e
+	l.entries[key] = e
 	return true
 }
 func (s *Server) handleDemoStatus(w http.ResponseWriter, r *http.Request) {

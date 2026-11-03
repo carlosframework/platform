@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -82,5 +83,23 @@ func TestDemoIdentity(t *testing.T) {
 	}
 	if _, err := NewIdentity(bytes.NewReader(nil)); err == nil {
 		t.Fatal("entropy failure ignored")
+	}
+}
+
+func TestDemoConfigErrorNamesSetting(t *testing.T) {
+	for key, value := range map[string]string{
+		"CARLOS_DEMO_APPS": "true", "CARLOS_DEMO_BUILD_WORKER": "true",
+		"CARLOS_DEMO_ACCOUNT": "", "CARLOS_DEMO_FLEET": "", "CARLOS_DEMO_DOMAIN": "https://example.com",
+		"CARLOS_DEMO_CREATE_PER_IP_DAY": "0", "CARLOS_DEMO_CREATE_GLOBAL_DAY": "bad",
+		"CARLOS_DEMO_MAX_LIVE": "-1", "CARLOS_DEMO_BUILD_CONCURRENCY": "5", "CARLOS_DEMO_TOOLCHAIN_DIR": "relative",
+	} {
+		t.Run(key, func(t *testing.T) {
+			env := map[string]string{"CARLOS_DEMO_APPS": "1", "CARLOS_DEMO_BUILD_WORKER": "1", "CARLOS_DEMO_ACCOUNT": "shop", "CARLOS_DEMO_FLEET": "demo", "CARLOS_DEMO_DOMAIN": "demo.example.com", "CARLOS_DEMO_TOOLCHAIN_DIR": "/opt/demo-toolchain"}
+			env[key] = value
+			_, err := LoadConfig(func(k string) string { return env[k] })
+			if !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), key) {
+				t.Fatalf("missing setting %s: %v", key, err)
+			}
+		})
 	}
 }

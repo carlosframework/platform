@@ -1,24 +1,29 @@
 package console
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"github.com/carlosframework/platform/internal/registry"
-	"github.com/carlosframework/platform/internal/release"
 	"io"
+	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
 )
 
 func demoTestServer(t *testing.T) *Server {
 	t.Helper()
 	st, _ := demoTestStore(t)
-	s := &Server{store: st, cfg: Config{Demo: demoTestConfig(t)}, mux: http.NewServeMux()}
+	s := &Server{store: st, cfg: demoTestDeploymentConfig(t), mux: http.NewServeMux()}
 	s.registerDemoRoutes()
 	return s
 }
@@ -168,24 +173,7 @@ func (w *demoRecorder) SetReadDeadline(time.Time) error { return nil }
 
 func TestDemoConfigStartup(t *testing.T) {
 	st, _ := demoTestStore(t)
-	regPath := filepath.Join(t.TempDir(), "registry.db")
-	reg, err := registry.Open(regPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		regMu.Lock()
-		if cached := regCache[regPath]; cached != nil {
-			cached.Close()
-			delete(regCache, regPath)
-		}
-		regMu.Unlock()
-		reg.Close()
-	})
-	if _, err := reg.CreateFleet(registry.Fleet{Name: "demo", Account: "shop", Bucket: "demo-data"}); err != nil {
-		t.Fatal(err)
-	}
-	cfg := Config{Demo: demoTestConfig(t), Origin: "https://console.example.com", AppsDomain: "apps.example.com", Registry: regPath, Releases: release.NewDirStore(t.TempDir())}
+	cfg := demoTestDeploymentConfig(t)
 	if err := validateDemoConfig(cfg, st); err != nil {
 		t.Fatalf("valid: %v", err)
 	}
@@ -318,5 +306,271 @@ func TestDemoAdmissionChunkedBodyCap(t *testing.T) {
 	s.mux.ServeHTTP(w, r)
 	if w.Code != 413 {
 		t.Fatalf("chunked cap=%d", w.Code)
+	}
+}
+
+func demoTestDeploymentConfig(t *testing.T) Config {
+	t.Helper()
+	regPath := filepath.Join(t.TempDir(), "registry.db")
+	reg, err := registry.Open(regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		regMu.Lock()
+		if cached := regCache[regPath]; cached != nil {
+			cached.Close()
+			delete(regCache, regPath)
+		}
+		regMu.Unlock()
+		reg.Close()
+	})
+	if _, err := reg.CreateFleet(registry.Fleet{Name: "demo", Account: "shop", Bucket: "demo-data"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{Demo: demoTestConfig(t), Origin: "https://console.example.com", AppsDomain: "apps.example.com", Registry: regPath, Releases: release.NewDirStore(t.TempDir())}
+	return cfg
+}
+
+func TestDemoConfigCatchallClaims(t *testing.T) {
+	for _, tc := range []struct {
+		host   string
+		refuse bool
+	}{
+		{"*.shop.example.com", false},
+		{"*.demo.example.com", true},
+		{"*.shop.demo.example.com", true},
+		{"*.example.com", true},
+		{"*bad.example.com", true},
+	} {
+		t.Run(tc.host, func(t *testing.T) {
+			st, _ := demoTestStore(t)
+			cfg := demoTestDeploymentConfig(t)
+			if _, err := cfg.Releases.Put(t.Context(), "domains/"+tc.host+".json", []byte("unreadable"), ""); err != nil {
+				t.Fatal(err)
+			}
+			if err := validateDemoConfig(cfg, st); (err != nil) != tc.refuse {
+				t.Fatalf("refuse=%v: %v", tc.refuse, err)
+			}
+		})
+	}
+}
+
+func TestDemoStatusIPv6AndOverflow(t *testing.T) {
+	t.Run("IPv6 subnet", func(t *testing.T) {
+		s := demoTestServer(t)
+		for i := range 8192 {
+			r := httptest.NewRequest("GET", "/api/demo/jobs/unknown", nil)
+			r.RemoteAddr = net.JoinHostPort(fmt.Sprintf("2001:db8::%x", i), "1234")
+			w := newDemoRecorder()
+			s.mux.ServeHTTP(w, r)
+			want := 404
+			if i >= 60 {
+				want = 429
+			}
+			if w.Code != want {
+				t.Errorf("request %d: got %d, want %d", i, w.Code, want)
+				break
+			}
+		}
+		if len(s.demoStatus.entries) != 1 {
+			t.Errorf("one /64 used %d entries", len(s.demoStatus.entries))
+		}
+		r := httptest.NewRequest("GET", "/api/demo/jobs/unknown", nil)
+		r.RemoteAddr = "192.0.2.1:1234"
+		w := newDemoRecorder()
+		s.mux.ServeHTTP(w, r)
+		if w.Code != 404 {
+			t.Fatalf("fresh IPv4 status=%d", w.Code)
+		}
+	})
+	t.Run("overflow", func(t *testing.T) {
+		var l demoStatusLimiter
+		now := time.Now()
+		for i := range 8192 {
+			if !l.allow(fmt.Sprintf("2001:db8:%x::1", i), now) {
+				t.Fatalf("entry %d refused", i)
+			}
+		}
+		for i := range 61 {
+			got := l.allow(fmt.Sprintf("198.51.100.%d", i), now)
+			if got != (i < 60) {
+				t.Fatalf("overflow request %d allowed=%v", i, got)
+			}
+		}
+		if len(l.entries) != 8192 {
+			t.Fatalf("map grew: %d", len(l.entries))
+		}
+		if !l.allow("2001:db8::2", now) {
+			t.Fatal("overflow drained an existing subnet")
+		}
+		if !l.allow("203.0.113.1", now.Add(time.Minute)) {
+			t.Fatal("window did not recover")
+		}
+	})
+}
+
+func TestDemoAdmissionFullCeilingPreservesBudget(t *testing.T) {
+	s := demoTestServer(t)
+	s.cfg.Demo.MaxLive = 1
+	in := demoTestAdmission(t, s.cfg.Demo)
+	if _, err := s.store.ReserveDemo(t.Context(), in); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 120 {
+		b := new(demoUnreadBody)
+		r := httptest.NewRequest("POST", "/api/demo/apps", nil)
+		r.RemoteAddr = fmt.Sprintf("192.0.2.%d:1234", i+1)
+		r.Body = b
+		w := newDemoRecorder()
+		s.mux.ServeHTTP(w, r)
+		retry, _ := strconv.Atoi(w.Header().Get("Retry-After"))
+		if w.Code != 429 || retry < 300 || b.read || !strings.Contains(w.Body.String(), demoCopy["DEMO-LIVE-LIMIT"]) {
+			t.Errorf("full ceiling: status=%d retry=%d read=%v body=%s", w.Code, retry, b.read, w.Body.String())
+			break
+		}
+	}
+	var n int
+	if err := s.store.db.QueryRow(`SELECT count(*) FROM demo_admissions`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("full ceiling spent %d attempts", n)
+	}
+	// Expired but unpurged demos still occupy the ceiling.
+	if _, err := s.store.db.Exec(`UPDATE apps SET expires_at=1 WHERE demo_id=?`, in.Identity.ID); err != nil {
+		t.Fatal(err)
+	}
+	if w := demoRequest(s, "", "203.0.113.1"); w.Code != 429 {
+		t.Fatalf("unpurged ceiling=%d", w.Code)
+	}
+	if _, err := s.store.db.Exec(`UPDATE demo_apps SET purged_at=1,host=NULL WHERE demo_id=?`, in.Identity.ID); err != nil {
+		t.Fatal(err)
+	}
+	if w := demoRequest(s, "", "203.0.113.1"); w.Code != 503 {
+		t.Fatalf("purged ceiling=%d", w.Code)
+	}
+	if err := s.store.db.QueryRow(`SELECT count(*) FROM demo_admissions`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("recovered budget=%d: %v", n, err)
+	}
+}
+
+func TestDemoConfigDynamicStateRefusesAdmission(t *testing.T) {
+	for _, kind := range []string{"orphan objects", "fleet routes", "orphan list failure"} {
+		t.Run(kind, func(t *testing.T) {
+			st, _ := demoTestStore(t)
+			cfg := demoTestDeploymentConfig(t)
+			if _, err := NewServer(cfg, st); err != nil {
+				t.Fatalf("first enablement: %v", err)
+			}
+			switch kind {
+			case "orphan objects":
+				if _, err := cfg.Releases.Put(t.Context(), "apps/shop/tmp-demo-bright-otter-42/manifest.json", []byte("orphan"), ""); err != nil {
+					t.Fatal(err)
+				}
+			case "fleet routes":
+				reg, err := registry.Open(cfg.Registry)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer reg.Close()
+				if err := reg.Upsert(registry.Route{Host: "orphan.demo.example.com", Account: "shop", App: "tmp-demo-bright-otter-42", Region: "fleet/demo"}); err != nil {
+					t.Fatal(err)
+				}
+			case "orphan list failure":
+				cfg.Releases = demoFailAppListStore{cfg.Releases}
+			}
+			var logs bytes.Buffer
+			previous := log.Writer()
+			log.SetOutput(&logs)
+			defer log.SetOutput(previous)
+			srv, err := NewServer(cfg, st)
+			if err != nil {
+				t.Fatalf("restart blocked by dynamic state: %v", err)
+			}
+			if !strings.Contains(logs.String(), "DEMO-CONFIG") || !strings.Contains(logs.String(), kind) {
+				t.Errorf("startup log lacks check: %s", &logs)
+			}
+			logs.Reset()
+			b := new(demoUnreadBody)
+			r := httptest.NewRequest("POST", "/api/demo/apps", nil)
+			r.RemoteAddr = "192.0.2.1:1234"
+			r.Body = b
+			w := newDemoRecorder()
+			srv.mux.ServeHTTP(w, r)
+			if w.Code != 503 || b.read || !strings.Contains(w.Body.String(), demoCopy["DEMO-CONFIG"]) {
+				t.Fatalf("admission: %d read=%v %s", w.Code, b.read, w.Body.String())
+			}
+			if !strings.Contains(logs.String(), kind) {
+				t.Errorf("admission log lacks check: %s", &logs)
+			}
+			var n int
+			if err := st.db.QueryRow(`SELECT count(*) FROM demo_admissions`).Scan(&n); err != nil || n != 0 {
+				t.Fatalf("refusal spent budget: %d %v", n, err)
+			}
+			// Repairing the dynamic state restores admission on this server.
+			switch kind {
+			case "orphan objects":
+				if err := cfg.Releases.Delete(t.Context(), "apps/shop/tmp-demo-bright-otter-42/manifest.json"); err != nil {
+					t.Fatal(err)
+				}
+			case "fleet routes":
+				reg, err := registry.Open(cfg.Registry)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer reg.Close()
+				if err := reg.Delete("orphan.demo.example.com"); err != nil {
+					t.Fatal(err)
+				}
+			case "orphan list failure":
+				srv.cfg.Releases = cfg.Releases.(demoFailAppListStore).Store
+			}
+			logs.Reset()
+			w = demoRequest(srv, "", "192.0.2.1")
+			if w.Code != 503 || !strings.Contains(w.Body.String(), demoCopy["DEMO-BUILD"]) {
+				t.Fatalf("repaired admission: %d %s", w.Code, w.Body.String())
+			}
+			if strings.Contains(logs.String(), "DEMO-CONFIG") {
+				t.Fatalf("repaired state still refused: %s", &logs)
+			}
+			if err := st.db.QueryRow(`SELECT count(*) FROM demo_admissions`).Scan(&n); err != nil || n != 1 {
+				t.Fatalf("repaired admission budget: %d %v", n, err)
+			}
+		})
+	}
+}
+
+type demoFailAppListStore struct{ release.Store }
+
+func (s demoFailAppListStore) List(ctx context.Context, prefix string) ([]string, error) {
+	if strings.HasPrefix(prefix, "apps/") {
+		return nil, errors.New("injected app list error")
+	}
+	return s.Store.List(ctx, prefix)
+}
+
+func TestDemoConfigOperatorDiagnostics(t *testing.T) {
+	st, _ := demoTestStore(t)
+	cfg := demoTestDeploymentConfig(t)
+	cfg.Demo.Fleet = "missing"
+	var logs bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&logs)
+	defer log.SetOutput(previous)
+	if _, err := NewServer(cfg, st); err == nil {
+		t.Fatal("static config must remain fatal")
+	}
+	if !strings.Contains(logs.String(), "DEMO-CONFIG") || !strings.Contains(logs.String(), "fleet ownership") {
+		t.Fatalf("missing check diagnostic: %s", &logs)
+	}
+	logs.Reset()
+	cfg.Demo.Fleet = "demo"
+	cfg.Releases = demoFailStore{}
+	if err := validateDemoConfig(cfg, st); err == nil {
+		t.Fatal("unreadable claims accepted")
+	}
+	if !strings.Contains(logs.String(), "domain claims") || !strings.Contains(logs.String(), "injected") {
+		t.Fatalf("lost list error: %s", &logs)
 	}
 }

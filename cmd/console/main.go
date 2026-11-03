@@ -468,7 +468,7 @@ func serve() {
 	}
 	demoConfig, err := demo.LoadConfig(os.Getenv)
 	if err != nil {
-		log.Fatal(console.DemoConfigError())
+		log.Fatalf("%v: %v", console.DemoConfigError(), err)
 	}
 	cfg := console.Config{
 		Demo:     demoConfig,
