@@ -40,6 +40,7 @@ import (
 	"github.com/carlosframework/platform/internal/apppolicy"
 	"github.com/carlosframework/platform/internal/boxid"
 	"github.com/carlosframework/platform/internal/dbreads"
+	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/dnsrec"
 	"github.com/carlosframework/platform/internal/domainreg"
 	"github.com/carlosframework/platform/internal/domains"
@@ -527,6 +528,7 @@ const (
 
 // Config is everything the server reads its world through.
 type Config struct {
+	Demo          demo.Config
 	Registrar     registrar.Registrar
 	ZoneHost      zonehost.Host
 	DomainApex    zonehost.ApexSource
@@ -980,6 +982,7 @@ type Config struct {
 
 // Server is the console's http.Handler.
 type Server struct {
+	demoStatus   demoStatusLimiter
 	purchaseWake chan struct{}
 
 	// manifestSeen is the sqids whose accounts/<sqid>/account.json this
@@ -1706,6 +1709,9 @@ func normalizeDelegationZone(raw string) string {
 // NewServer wires a server over an opened Store, loading (or minting) the
 // console's Keymail signing key.
 func NewServer(cfg Config, st *Store) (*Server, error) {
+	if err := validateDemoConfig(cfg, st); err != nil {
+		return nil, err
+	}
 	if cfg.Billing != nil && cfg.PlanCatalog == nil {
 		return nil, errors.New("billing needs a plan catalog (CARLOS_PLAN_CATALOG)")
 	}
@@ -5226,13 +5232,61 @@ func ownerExempt(prefix, ownPrefix string) bool { return prefix == ownPrefix }
 // whatever app holds the name, but an app wearing it would still read as
 // the domain's owner everywhere else.
 func reservedAppName(acct *Account, name string) bool {
-	return name == "new" || (acct.Sqid == release.OpsAccount && name == consoleMailApp)
+	return strings.HasPrefix(name, demo.AppPrefix) || name == "new" || (acct.Sqid == release.OpsAccount && name == consoleMailApp)
 }
 
 // claimApp is the permanent claim every existing door makes: claimAppWith
 // with a zero expiresAt.
 func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placement string, ownerClaim bool, rq regionReq) (outcome claimOutcome, placed string, held *apexHold) {
 	return s.claimAppWith(ctx, acct, name, addr, placement, ownerClaim, rq, time.Time{})
+}
+
+// claimNamePrefixes is shared by ordinary claims and the internal demo workflow.
+// ownerClaim is always false for demos and ordinary temporary creates.
+func (s *Server) claimNamePrefixes(ctx context.Context, acct *Account, name string, ownerClaim bool) (claimOutcome, bool) {
+	ownPrefix := release.AppPrefix(acct.Sqid, name)
+	prefixes := []string{ownPrefix}
+	if acct.ID == OpsAccountID {
+		prefixes = append(prefixes, release.LegacyAppPrefix(name))
+	}
+	adoptingExistingApp := false
+	for _, prefix := range prefixes {
+		keys, err := s.cfg.Releases.List(ctx, prefix)
+		if err != nil {
+			return claimStoreFailed, false
+		}
+		if s.cfg.HostClaim && prefix == ownPrefix {
+			free, err := s.claimAdmissionNameFree(ctx, acct.Sqid, name)
+			if err != nil {
+				return claimStoreFailed, false
+			}
+			if free {
+				continue
+			}
+		}
+		if len(keys) == 0 {
+			continue
+		}
+		// The owner exemption is an ALLOWLIST: it NAMES the one prefix it
+		// covers — the account's own, apps/<sqid>/<app>/ — rather than
+		// excluding the one it doesn't. The two forms are identical over
+		// today's two prefixes; they differ in what happens to a THIRD one
+		// added later. Written as an exclusion, any prefix appended to the
+		// slice above would be exempted for an owner by default, fail-open
+		// in a guard whose whole job is refusing. Written this way a new
+		// prefix is refused until someone deliberately adds it here.
+		//
+		// The legacy unqualified prefix (ops only) is therefore outside the
+		// exemption and still refuses whoever is asking: those objects are
+		// owed an `accounts migrate -from legacy`, and a name handed out
+		// over them puts an app in that migration's way.
+		if ownerClaim && ownerExempt(prefix, ownPrefix) {
+			adoptingExistingApp = true
+			continue
+		}
+		return claimTaken, false
+	}
+	return claimOK, adoptingExistingApp
 }
 
 // claimAppWith claims an app name for acct — once, ever. A name is refused when
@@ -5303,6 +5357,9 @@ func (s *Server) claimApp(ctx context.Context, acct *Account, name, addr, placem
 // §3, so any object under the prefix refuses), and inserts the row with its
 // expiry in the same statement that claims the name.
 func (s *Server) claimAppWith(ctx context.Context, acct *Account, name, addr, placement string, ownerClaim bool, rq regionReq, expiresAt time.Time) (outcome claimOutcome, placed string, held *apexHold) {
+	if s.cfg.Demo.Enabled && (acct.Sqid == s.cfg.Demo.Account || placement == "fleet/"+s.cfg.Demo.Fleet) {
+		return claimReserved, "", nil
+	}
 	if !release.ValidApp(name) {
 		return claimInvalid, "", nil
 	}
@@ -5339,20 +5396,6 @@ func (s *Server) claimAppWith(ctx context.Context, acct *Account, name, addr, pl
 			return claimTaken, "", nil
 		}
 	}
-	// The account's own prefix, plus — for ops only — the legacy unqualified
-	// one an unmigrated app's objects are still at. This one legacy read
-	// OUTLIVES the retired read-fallback, and deliberately: it is explicit
-	// rather than a resolution path, and a name whose legacy objects still
-	// exist is not free. Handing it out would put a stranger's app in the way
-	// of the `accounts migrate -from legacy` that is still owed to those
-	// objects. For a non-ops account the legacy prefix belongs to somebody
-	// else's app and must NOT block the name.
-	ownPrefix := release.AppPrefix(acct.Sqid, name)
-	adoptingExistingApp := false
-	prefixes := []string{ownPrefix}
-	if acct.ID == OpsAccountID {
-		prefixes = append(prefixes, release.LegacyAppPrefix(name))
-	}
 	// The release-store deadline lives HERE, not in the doors, so both doors
 	// give the bucket the same ten seconds the browser form always has —
 	// and the database checks above stay outside it, as they always were.
@@ -5370,41 +5413,9 @@ func (s *Server) claimAppWith(ctx context.Context, acct *Account, name, addr, pl
 	} else if hold != nil {
 		return claimApexHeld, "", hold
 	}
-	for _, prefix := range prefixes {
-		keys, err := s.cfg.Releases.List(ctx, prefix)
-		if err != nil {
-			return claimStoreFailed, "", nil
-		}
-		if s.cfg.HostClaim && prefix == ownPrefix {
-			free, err := s.claimAdmissionNameFree(ctx, acct.Sqid, name)
-			if err != nil {
-				return claimStoreFailed, "", nil
-			}
-			if free {
-				continue
-			}
-		}
-		if len(keys) == 0 {
-			continue
-		}
-		// The owner exemption is an ALLOWLIST: it NAMES the one prefix it
-		// covers — the account's own, apps/<sqid>/<app>/ — rather than
-		// excluding the one it doesn't. The two forms are identical over
-		// today's two prefixes; they differ in what happens to a THIRD one
-		// added later. Written as an exclusion, any prefix appended to the
-		// slice above would be exempted for an owner by default, fail-open
-		// in a guard whose whole job is refusing. Written this way a new
-		// prefix is refused until someone deliberately adds it here.
-		//
-		// The legacy unqualified prefix (ops only) is therefore outside the
-		// exemption and still refuses whoever is asking: those objects are
-		// owed an `accounts migrate -from legacy`, and a name handed out
-		// over them puts an app in that migration's way.
-		if ownerClaim && ownerExempt(prefix, ownPrefix) {
-			adoptingExistingApp = true
-			continue
-		}
-		return claimTaken, "", nil
+	outcome, adoptingExistingApp := s.claimNamePrefixes(ctx, acct, name, ownerClaim)
+	if outcome != claimOK {
+		return outcome, "", nil
 	}
 	// Adopting an app whose objects already exist onto a placement is a move
 	// of its sealed values (spec §5.5): refused before the row is written,

@@ -1,0 +1,86 @@
+package demo
+
+import (
+	"bytes"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"strings"
+	"testing"
+)
+
+func TestDemoConfigOff(t *testing.T) {
+	cfg, err := LoadConfig(func(string) string { return "" })
+	if err != nil || cfg.Enabled || cfg.BuildWorker {
+		t.Fatalf("off: %+v %v", cfg, err)
+	}
+	env := map[string]string{"CARLOS_DEMO_APPS": "1"}
+	get := func(k string) string { return env[k] }
+	if _, err := LoadConfig(get); err == nil {
+		t.Fatal("partial enabled config accepted")
+	}
+	env["CARLOS_DEMO_ACCOUNT"] = "shop"
+	env["CARLOS_DEMO_FLEET"] = "demo"
+	env["CARLOS_DEMO_DOMAIN"] = "demo.example.com"
+	cfg, err = LoadConfig(get)
+	if err != nil || !cfg.Enabled || cfg.CreatePerIPDay != 30 || cfg.CreateGlobalDay != 100 || cfg.MaxLive != 20 || cfg.BuildConcurrency != 1 {
+		t.Fatalf("defaults: %+v %v", cfg, err)
+	}
+	for key, value := range map[string]string{"CARLOS_DEMO_APPS": "true", "CARLOS_DEMO_CREATE_PER_IP_DAY": "0", "CARLOS_DEMO_CREATE_GLOBAL_DAY": "-1", "CARLOS_DEMO_MAX_LIVE": "bad", "CARLOS_DEMO_BUILD_CONCURRENCY": "5", "CARLOS_DEMO_DOMAIN": "https://example.com"} {
+		old := env[key]
+		env[key] = value
+		if _, err := LoadConfig(get); err == nil {
+			t.Errorf("accepted %s=%s", key, value)
+		}
+		env[key] = old
+	}
+	env["CARLOS_DEMO_BUILD_WORKER"] = "1"
+	if _, err := LoadConfig(get); err == nil {
+		t.Fatal("worker without bundle accepted")
+	}
+	env["CARLOS_DEMO_TOOLCHAIN_DIR"] = "relative"
+	if _, err := LoadConfig(get); err == nil {
+		t.Fatal("relative bundle accepted")
+	}
+	env["CARLOS_DEMO_TOOLCHAIN_DIR"] = "/opt/demo-toolchain"
+	if _, err := LoadConfig(get); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDemoIdentity(t *testing.T) {
+	if len(adjectives) != 128 || len(nouns) != 128 {
+		t.Fatalf("word counts %d %d", len(adjectives), len(nouns))
+	}
+	for _, words := range [][]string{adjectives[:], nouns[:]} {
+		seen := map[string]bool{}
+		for _, word := range words {
+			if len(word) > 8 || len(word) == 0 || seen[word] || strings.Trim(word, "abcdefghijklmnopqrstuvwxyz") != "" {
+				t.Errorf("word %q", word)
+			}
+			seen[word] = true
+		}
+	}
+	ids := map[string]bool{}
+	for range 100 {
+		id, err := NewIdentity(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := base64.RawURLEncoding.Strict().DecodeString(id.Token)
+		if err != nil || len(raw) != 32 || id.TokenHash != sha256.Sum256(raw) {
+			t.Fatal("token encoding/hash")
+		}
+		rawID, err := base64.RawURLEncoding.DecodeString(id.ID)
+		if err != nil || len(rawID) != 16 || ids[id.ID] {
+			t.Fatal("demo ID")
+		}
+		ids[id.ID] = true
+		if id.App != "tmp-demo-"+id.Name || !ValidPublicName(id.Name) || len(id.App) > 32 {
+			t.Fatalf("name %+v", id)
+		}
+	}
+	if _, err := NewIdentity(bytes.NewReader(nil)); err == nil {
+		t.Fatal("entropy failure ignored")
+	}
+}

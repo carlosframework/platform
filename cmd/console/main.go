@@ -146,6 +146,7 @@ import (
 	"github.com/carlosframework/platform/internal/alerting"
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/console"
+	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/dnsrec"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/geo"
@@ -465,7 +466,12 @@ func serve() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	demoConfig, err := demo.LoadConfig(os.Getenv)
+	if err != nil {
+		log.Fatal(console.DemoConfigError())
+	}
 	cfg := console.Config{
+		Demo:     demoConfig,
 		Origin:   origin,
 		Keymail:  envOr("CONSOLE_KEYMAIL", "https://keymail.dev"),
 		Registry: envOr("CARLOS_REGISTRY", "/data/registry.db"),

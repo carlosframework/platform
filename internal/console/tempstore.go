@@ -23,6 +23,7 @@ const (
 // AppLife is one apps row's lifecycle columns, read together because every
 // temporary-app decision needs them together. Times are Unix seconds.
 type AppLife struct {
+	DemoID       string
 	AccountID    int64
 	App          string
 	CreatedAt    int64
@@ -38,12 +39,12 @@ type AppLife struct {
 func (l *AppLife) Temporary() bool { return l.ExpiresAt > 0 }
 func (l *AppLife) Trashed() bool   { return l.DeletedAt != 0 }
 
-const appLifeCols = `account_id, app, created_at, deleted_at, expires_at, restoring, purge_after, purge_for, control_plane, lifetime`
+const appLifeCols = `account_id, app, created_at, deleted_at, expires_at, restoring, purge_after, purge_for, control_plane, lifetime, demo_id`
 
 func scanAppLife(sc interface{ Scan(...any) error }) (AppLife, error) {
 	var l AppLife
 	err := sc.Scan(&l.AccountID, &l.App, &l.CreatedAt, &l.DeletedAt, &l.ExpiresAt, &l.Restoring,
-		&l.PurgeAfter, &l.PurgeFor, &l.ControlPlane, &l.Lifetime)
+		&l.PurgeAfter, &l.PurgeFor, &l.ControlPlane, &l.Lifetime, &l.DemoID)
 	return l, err
 }
 

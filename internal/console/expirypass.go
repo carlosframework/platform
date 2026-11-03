@@ -47,6 +47,13 @@ func (s *Server) StartExpiryPass(ctx context.Context) {
 // retries early purges: PurgeAppIfTrashedAt acts only on a marker whose clock
 // matches the row, and a wrong, empty bucket has no such marker.
 func (s *Server) expiryPass(ctx context.Context, now time.Time) {
+	// Abuse retention continues after admission is switched off and after the
+	// app row is gone. This reuses the existing pass; it adds no worker.
+	if err := s.store.WipeDemoAbuse(ctx, now); err != nil {
+		log.Printf("console: demo abuse retention: %v", err)
+		jobFailed(ctx, fmt.Errorf("demo abuse retention: %w", err))
+	}
+
 	// The hourly store sweep runs after the pass's own work, whether or not
 	// the pass has rows: on a claims-off deployment it is the only purge of
 	// an app past its trash cooloff, headless ones included, now that boxes

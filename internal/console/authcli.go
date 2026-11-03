@@ -528,6 +528,7 @@ func (s *Server) cliGateRefused(allow svcrole.Set, h http.HandlerFunc, refused f
 // Every /api/cli/ door goes through cliRoute and names its roles. Pinned by
 // TestEveryCLIDoorNamesItsRoles.
 func (s *Server) registerCLIRoutes() {
+	s.registerDemoRoutes()
 	s.registerRoute("POST /api/fleet/replicas/{account}/{app}/{host}/coordinator", s.handleReplicaCoordinator)
 	s.registerRoute("POST /api/fleet/replicas/{account}/{app}/{host}/release", s.handleReplicaRelease)
 	s.registerRoute("POST /auth/cli/start", s.handleCLIStart)
