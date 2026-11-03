@@ -261,7 +261,17 @@ func TestDemoDenyAllKernel(t *testing.T) {
 				mkdir(dir)
 			}
 			create(logPath, nil, 0644)
-			sock := runtimeDir + "/witness.sock"
+			socketDir := runtimeDir
+			if i == 1 {
+				// Match the agent's per-generation socket layout beneath the
+				// runtime bind, so the /run overlay must preserve this too.
+				socketDir = filepath.Join(runtimeDir, "g7")
+				mkdir(socketDir)
+				if err := os.Chown(socketDir, uid, gid); err != nil {
+					t.Fatal(err)
+				}
+			}
+			sock := socketDir + "/app.sock"
 			launch := instancectl.Launch{Schema: instancectl.LaunchSchema, Host: host, Argv: []string{live, "-test.run=^TestDemoDenyAllKernelHelper$"}, Env: []string{"CARLOS_DEMO_KERNEL_HELPER=" + sock, "CARLOS_DEMO_KERNEL_PATHS=" + string(pathsJSON), "CARLOS_DEMO_KERNEL_UID=" + u.Uid}}
 			raw, _ := json.Marshal(launch)
 			create(filepath.Join(data, launchName), raw, 0644)
@@ -314,13 +324,23 @@ func TestDemoDenyAllKernel(t *testing.T) {
 					}
 					break
 				}
+				state := run("show", unit, "-p", "ActiveState", "-p", "Result", "-p", "ExecMainStatus")
+				if strings.Contains(state, "ActiveState=failed") || strings.Contains(state, "ActiveState=inactive") {
+					t.Fatalf("real unit exited before publishing its socket (226 means NAMESPACE): %s; log: %s", state, readDemoWitnessLog(logPath))
+				}
 				select {
 				case <-ctx.Done():
 					t.Fatalf("fixture did not prove isolation: %v; log: %s", err, readDemoWitnessLog(logPath))
 				case <-time.After(50 * time.Millisecond):
 				}
 			}
+			if state := strings.TrimSpace(run("show", unit, "-p", "ActiveState", "--value")); state != "active" {
+				t.Fatalf("socket served without an active real unit: %s", state)
+			}
 			run("stop", unit)
+			if result := strings.TrimSpace(run("show", unit, "-p", "Result", "--value")); result != "success" {
+				t.Fatalf("real unit stop/ExecStopPost failed: %s; log: %s", result, readDemoWitnessLog(logPath))
+			}
 			_ = os.Remove(sock)
 		})
 	}
@@ -364,6 +384,9 @@ func TestDemoDenyAllKernelHelper(t *testing.T) {
 	}
 	if sock == "control" {
 		return
+	}
+	if _, err := os.Stat("/run/carlos-control"); !errors.Is(err, syscall.ENOENT) {
+		t.Fatalf("control directory must be absent beneath the /run tmpfs: %v", err)
 	}
 	for _, path := range demoResolverSockets {
 		demoResolutionRefused(t, path)

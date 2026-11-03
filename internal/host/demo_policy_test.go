@@ -1,8 +1,10 @@
 package host
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,7 +25,7 @@ func TestDemoPolicyRoundTrip(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, want := range []string{"PrivateNetwork=yes", "TemporaryFileSystem=/run:ro /var:ro", "RestrictAddressFamilies=\nRestrictAddressFamilies=AF_UNIX", "IPAddressAllow=\n", "IPAddressDeny=any", "MemoryMax=268435456", "CPUWeight=50", "CPUQuota=50%", "IOWeight=50"} {
+		for _, want := range []string{"PrivateNetwork=yes", "TemporaryFileSystem=/run:ro /var:ro", "InaccessiblePaths=\nInaccessiblePaths=/etc/carlos -/run/carlos-control", "RestrictAddressFamilies=\nRestrictAddressFamilies=AF_UNIX", "IPAddressAllow=\n", "IPAddressDeny=any", "MemoryMax=268435456", "CPUWeight=50", "CPUQuota=50%", "IOWeight=50"} {
 			if !strings.Contains(string(raw), want) {
 				t.Fatalf("missing %q in %s", want, raw)
 			}
@@ -239,5 +241,100 @@ func TestDemoPolicyConsoleTupleDoesNotConfigureBox(t *testing.T) {
 	}
 	if string(claimUnitContent(claimControlUnit, raw, cfg)) != string(raw) {
 		t.Fatal("ordinary control unit changed")
+	}
+}
+
+func TestDemoPolicyRemovalWarningsRetry(t *testing.T) {
+	var warnings bytes.Buffer
+	oldWriter := log.Writer()
+	log.SetOutput(&warnings)
+	t.Cleanup(func() { log.SetOutput(oldWriter) })
+	for _, obstruction := range []string{"parent-file", "nonempty-drop-in-directory"} {
+		t.Run(obstruction, func(t *testing.T) {
+			dir := t.TempDir()
+			badDir := filepath.Join(dir, "carlos-instance@.service.d")
+			bad := filepath.Join(badDir, "90-carlos-demo.conf")
+			if obstruction == "parent-file" {
+				if err := os.WriteFile(badDir, nil, 0644); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := os.MkdirAll(bad, 0755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(bad, "keep"), nil, 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			goodDir := filepath.Join(dir, "carlos-instance-gen@.service.d")
+			if err := os.Mkdir(goodDir, 0755); err != nil {
+				t.Fatal(err)
+			}
+			good := filepath.Join(goodDir, "90-carlos-demo.conf")
+			if err := os.WriteFile(good, []byte(demoNetworkDropIn), 0644); err != nil {
+				t.Fatal(err)
+			}
+			warnings.Reset()
+			changed, err := installDemoUnitsIn(dir, demo.Config{})
+			if err != nil || !changed {
+				t.Errorf("ordinary cleanup must continue: changed=%v err=%v", changed, err)
+			}
+			if !strings.Contains(warnings.String(), bad) || !strings.Contains(warnings.String(), "retry") {
+				t.Errorf("missing path/retry warning: %q", warnings.String())
+			}
+			if _, err := os.Stat(good); !os.IsNotExist(err) {
+				t.Errorf("other drop-in not removed: %v", err)
+			}
+			// An enabled demo box must still refuse an unreadable drop-in.
+			if _, err := installDemoUnitsIn(dir, demo.Config{Account: "shop", Fleet: "demo", Domain: "example.com"}); err == nil {
+				t.Error("demo install ignored obstruction")
+			}
+			if err := os.RemoveAll(badDir); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(badDir, 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(bad, []byte(demoNetworkDropIn), 0644); err != nil {
+				t.Fatal(err)
+			}
+			warnings.Reset()
+			if changed, err := installDemoUnitsIn(dir, demo.Config{}); err != nil || !changed {
+				t.Fatalf("next pass did not retry: %v %v", changed, err)
+			}
+			if changed, err := installDemoUnitsIn(dir, demo.Config{}); err != nil || changed {
+				t.Fatalf("absent drop-in: %v %v", changed, err)
+			}
+			if warnings.Len() != 0 {
+				t.Errorf("successful/absent cleanup warned: %s", &warnings)
+			}
+		})
+	}
+}
+
+func TestDemoPolicyOrdinaryInstallersIgnoreRemovalFailure(t *testing.T) {
+	obstruct := func(unitDir string) {
+		t.Helper()
+		if err := os.MkdirAll(unitDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(unitDir, "carlos-instance@.service.d"), nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root := t.TempDir()
+	obstruct(filepath.Join(root, "etc/systemd/system"))
+	if err := bootstrap(root, nil); err != nil {
+		t.Fatalf("ordinary bootstrap: %v", err)
+	}
+
+	stage := t.TempDir()
+	if err := bootstrap(stage, nil); err != nil {
+		t.Fatal(err)
+	}
+	f := newApplyFixture(t, "stable", "v1.0.0")
+	obstruct(filepath.Join(f.a.etcDir, "systemd/system"))
+	if err := f.a.installUnits(t.Context(), stage, nil); err != nil {
+		t.Fatalf("ordinary apply: %v", err)
 	}
 }

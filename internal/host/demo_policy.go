@@ -5,6 +5,7 @@ import (
 	"context"
 	_ "embed"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"time"
@@ -36,7 +37,7 @@ func installDemoUnitsIn(unitDir string, cfg demo.Config) (bool, error) {
 			if err := os.Remove(path); err == nil {
 				changed = true
 			} else if !os.IsNotExist(err) {
-				return changed, err
+				log.Printf("demo unit cleanup: remove %s: %v; will retry next pass", path, err)
 			}
 			continue
 		}
