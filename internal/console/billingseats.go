@@ -199,7 +199,8 @@ var errAdmitRead = errors.New("console: accept: read failed")
 // membership transition; a billing team's join is admitted under the billing
 // hold (admitSeatLocked). The error accompanies the outcome: a refusal's
 // reason (a billingRefusal or a planCapError) with admitRefused, otherwise
-// what to log.
+// what to log. addr is the session's person; membership and seat counts use
+// that person even when the invite names another address they hold.
 func (s *Server) admitMember(ctx context.Context, acct *Account, token, addr string, now time.Time) (admitOutcome, error) {
 	defer s.lockMembers(acct.Sqid)()
 	inv, err := s.store.PendingInviteFor(token, addr, now)

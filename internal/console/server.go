@@ -76,6 +76,7 @@ var tmplFS embed.FS
 
 var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	"fmtTime": func(t time.Time) string { return t.UTC().Format("2006-01-02 15:04 UTC") },
+	"fmtDay":  func(t time.Time) string { return t.UTC().Format("2 Jan 2006") },
 	// billingText is a billing page string (billingpage_copy.go).
 	"billingText": func(key string) string { return billingCopy[key] },
 	// alertText is an Alerts page or alert door string (alertpages.go).
@@ -3595,11 +3596,10 @@ func (s *Server) invitationGone(w http.ResponseWriter, r *http.Request) {
 // top-level navigation (discussion #219, item 4). Links already sent keep
 // working; they land on this page.
 //
-// It requires a session as the invited address: the link reaches one
-// address and is worthless to anyone else. Signed out, it is the front page
-// with the invited address filled in and next set back to this link, so
-// either sign-in door returns here (spec 8). An unknown or spent token gets
-// the plain front page.
+// It requires a session for a person who holds the invited address.
+// Signed out, it is the front page with the invited address filled in and
+// next set back to this link, so either sign-in door returns here (spec 8).
+// An unknown or spent token gets the plain front page.
 func (s *Server) handleInvitePage(w http.ResponseWriter, r *http.Request) {
 	token := r.PathValue("token")
 	addr, raw, ok := s.session(r)
@@ -3642,9 +3642,9 @@ func (s *Server) handleInvitePage(w http.ResponseWriter, r *http.Request) {
 
 // handleAcceptInvite is the confirm page's button: it consumes the invite and
 // makes the account the person's current one. Session, then CSRF, then the
-// invite's own gates (AcceptInvite: unused, addressed to this session,
-// unexpired), which play the owner check's part. No passkey step: joining
-// gives the joiner nothing over anybody else, and it is their own choice.
+// invite's own gates (AcceptInvite: unused, addressed to an address the person
+// holds, unexpired), which play the owner check's part. No passkey step:
+// joining gives the joiner nothing over anybody else, and it is their own choice.
 func (s *Server) handleAcceptInvite(w http.ResponseWriter, r *http.Request) {
 	addr, raw, ok := s.session(r)
 	if !ok {

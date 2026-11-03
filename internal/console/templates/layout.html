@@ -278,6 +278,7 @@
   .tablewrap:has(> table.packs) { background: none; border: 0; border-radius: 0; box-shadow: none; margin: 0; }
   .instances .instance-address { white-space: nowrap; }
   .instances td:nth-child(2) { white-space: nowrap; }
+  .methods td:nth-child(3), .methods td:nth-child(4) { white-space: nowrap; }
   .instance-open { display: inline-flex; padding: .25rem; }
   .instance-group th { text-align: left; padding-top: 1rem; background: var(--accent-soft); }
   .instance-group .small { font-weight: normal; }
@@ -1020,6 +1021,7 @@
     .billing-includes { grid-template-columns: repeat(2, auto); }
   }
   @media (max-width: 40rem) {
+    table.methods .added { display: none; }
     .billing-now { padding: 1rem 1.1rem 1.1rem; }
     .done-actions { flex-direction: column; align-items: stretch; margin-top: 1.75rem; }
     .done-actions .btn { text-align: center; }

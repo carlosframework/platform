@@ -53,6 +53,9 @@ var signinCopy = map[string]string{
 func copyText(id string, kv ...string) string {
 	text, ok := signinCopy[id]
 	if !ok {
+		text, ok = socialSigninCopy[id]
+	}
+	if !ok {
 		panic("console: unknown copy id " + id)
 	}
 	if len(kv)%2 != 0 {

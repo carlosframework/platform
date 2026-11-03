@@ -1510,6 +1510,11 @@ func (s *Server) notifyCLIIssued(address, rawToken string) {
 	}
 }
 
+type methodRow struct {
+	Kind, Identity    string
+	AddedAt, LastUsed time.Time
+}
+
 // cliPage is the approval and tokens pages' data. It embeds page so the
 // shared chrome ("top"/"bottom") keeps working unchanged.
 type cliPage struct {
@@ -1522,6 +1527,7 @@ type cliPage struct {
 	Console  string // this deployment's origin — the -console the CLI needs
 	Request  *CLIAuthRequest
 	Tokens   []CLIToken
+	Methods  []methodRow
 	Days     int
 	// ServiceAccounts maps a service credential's account id to that
 	// account's sqid, so the read-only mirror can say WHERE a row is managed
@@ -1531,6 +1537,10 @@ type cliPage struct {
 	// which the template renders as "managed on its own account" rather than
 	// as a broken link.
 	ServiceAccounts map[int64]string
+}
+
+func (p cliPage) MethodsText(id string) string {
+	return copyText("methods."+id, "address", p.Address)
 }
 
 func (s *Server) renderCLI(w http.ResponseWriter, status int, name string, p cliPage) {
@@ -1720,6 +1730,23 @@ func (s *Server) handleCLITokens(w http.ResponseWriter, r *http.Request) {
 	p := cliPage{page: page{Title: "Your settings", Address: addr, CSRF: raw, MobileParent: &navLink{Label: "Accounts", Href: "/accounts"}},
 		Tokens: toks, Console: s.cfg.Origin, Days: int(CLITokenTTL / (24 * time.Hour)),
 		ServiceAccounts: s.serviceAccountSqids(toks)}
+	methods, err := s.store.SignInMethodsFor(addr)
+	if err != nil {
+		log.Printf("console: settings sign-in methods: %v", err)
+	} else {
+		for _, m := range methods {
+			var kind string
+			switch m.Kind {
+			case MethodEmail:
+				kind = copyText("methods.kind_email")
+			case MethodKeymail:
+				kind = copyText("methods.kind_keymail")
+			default:
+				continue
+			}
+			p.Methods = append(p.Methods, methodRow{Kind: kind, Identity: m.Subject, AddedAt: m.AddedAt, LastUsed: m.LastUsedAt})
+		}
+	}
 	p.Flash, p.FlashErr = s.takeFlash(w, r)
 	s.renderCLI(w, http.StatusOK, "settings", p)
 }

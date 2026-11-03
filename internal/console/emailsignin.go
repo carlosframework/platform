@@ -249,54 +249,64 @@ func safeNext(raw string) string {
 }
 
 // finishSignin is what signing in does once a door has proved an address,
-// shared by the Keymail callback and the email link and code handlers: record
-// the user, store the Keymail grant (Keymail only), open a session that
-// remembers its method, set the cookies, then land. An email sign-in also
+// shared by the Keymail callback and the email link and code handlers: resolve
+// the person, store the Keymail grant (Keymail only), open a session that
+// remembers its method row, set the cookies, then land. An email sign-in also
 // records a step-up at the moment of use, the same proof a step-up would ask
 // for minutes later. The current account is resolved (minted for a new user)
 // before any redirect, so onboarding runs before next.
-func (s *Server) finishSignin(w http.ResponseWriter, r *http.Request, addr, keymailToken, method, next string) {
-	now := time.Now()
-	created, err := s.store.EnsureUser(addr, now)
+func (s *Server) finishSignin(w http.ResponseWriter, r *http.Request, proved, keymailToken, method, next string) {
+	fresh, err := s.store.PersonWouldBeNew(method, proved)
 	if err != nil {
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not record your account. Please try again.")
 		return
 	}
+	if fresh && !s.limits.newPerson(s.clientIP(r)) {
+		s.renderMessage(w, r, http.StatusTooManyRequests, copyText("signup.busy_title"), copyText("signup.busy"))
+		return
+	}
+	now := time.Now()
+	m, created, err := s.store.ResolveSignIn(method, proved, now)
+	if err != nil {
+		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not record your account. Please try again.")
+		return
+	}
+	person := m.Address
 	if keymailToken != "" {
-		if err := s.store.SetGrantToken(addr, keymailToken, now); err != nil {
+		if err := s.store.SetGrantToken(proved, keymailToken, now); err != nil {
 			s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not store your sign-in grant. Please try again.")
 			return
 		}
 	}
-	raw, err := s.store.CreateSessionMethod(addr, keymailToken, method, now)
+	raw, err := s.store.CreateSessionVia(person, keymailToken, method, m.ID, now)
 	if err != nil {
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not create your session. Please try again.")
 		return
 	}
-	s.noteSeen(addr, now)
-	s.auditSignInRow(addr, created)
+	s.noteSeen(person, now)
+	s.auditSignInRow(person, created)
 	s.clearCookie(w, authCookie)
 	s.setCookie(w, sessionCookie, raw, int(SessionTTL.Seconds()))
 	if created {
 		s.setCookie(w, welcomeCookie, "1", 300)
 	}
 	if method == MethodEmail {
-		if err := s.store.RecordStepUp(raw, addr, now, now); err != nil {
+		if err := s.store.RecordStepUp(raw, person, now, now); err != nil {
 			// Not fatal: the session is good, and the first sensitive action
 			// will ask for a fresh proof.
-			log.Printf("console: step-up record for %s: %v", addr, err)
+			log.Printf("console: step-up record for %s: %v", person, err)
 		}
 	}
 	if n := safeNext(next); n != "" {
-		if _, err := s.currentAccount(r.Context(), addr); err != nil {
-			log.Printf("console: landing for %s: %v", addr, err)
+		if _, err := s.currentAccount(r.Context(), person); err != nil {
+			log.Printf("console: landing for %s: %v", person, err)
 			s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not open your account. Please try again.")
 			return
 		}
 		http.Redirect(w, r, n, http.StatusSeeOther)
 		return
 	}
-	s.redirectToCurrentAccount(w, r, addr, http.StatusSeeOther)
+	s.redirectToCurrentAccount(w, r, person, http.StatusSeeOther)
 }
 
 // renderLinkExpired is the answer to an unknown, expired or spent link.
