@@ -109,6 +109,8 @@ func leaseRouteChanged(began registry.Route, now *registry.Route, worker bool) e
 		return fmt.Errorf("%w: %w", errRouteChangedUnderLease, err)
 	}
 	switch {
+	case began.DemoID != now.DemoID || began.DemoHost != now.DemoHost || began.DemoLifetime != now.DemoLifetime || began.DemoExpiresAt != now.DemoExpiresAt:
+		return fmt.Errorf("%s: refusing to wake: %w: its demo descriptor changed", began.Host, errRouteChangedUnderLease)
 	case began.Assigned != now.Assigned || began.Moved != now.Moved:
 		return fmt.Errorf("%s: refusing to wake: %w: its fleet assignment is %q (moved %v) now, not %q (moved %v)",
 			began.Host, errRouteChangedUnderLease, now.Assigned, now.Moved, began.Assigned, began.Moved)
@@ -235,7 +237,7 @@ func (a *Service) currentWakeRoute(ctx context.Context, rt registry.Route, worke
 	if rec == nil {
 		return nil, nil, errRecordUnreadUnderLease
 	}
-	if rt.IsDemo() && !demoRecordMatches(rt, rec) {
+	if (rt.IsDemo() || rec.Demo != nil) && !demoRecordMatches(rt, rec) {
 		return nil, nil, errDemoData
 	}
 	if rec.FleetBox != f.Label || rec.FleetBoxAt != rt.Assigned {

@@ -512,3 +512,149 @@ func TestDemoDatabaseStatelessDeclarationRefused(t *testing.T) {
 		t.Fatalf("ordinary stateless mode=%v err=%v", mode, err)
 	}
 }
+
+func TestDemoRecordCannotWakeOrdinaryRow(t *testing.T) {
+	a, b, _, reg := testActivator(t, time.Hour)
+	t.Cleanup(func() { a.Shutdown(context.Background()); reg.Close() })
+	rt := demoDataRoute(t, testExecBackend(t))
+	descriptor := &demo.Descriptor{ID: rt.DemoID, Host: rt.DemoHost, Lifetime: rt.DemoLifetime, ExpiresAt: rt.DemoExpiresAt}
+	rt.DemoID, rt.DemoHost, rt.DemoLifetime, rt.DemoExpiresAt = "", "", "", 0
+	b.setIdentity("v1")
+	a.Fleet = FleetWake{Mode: FleetWakeCheck, Fleet: "demo", Label: "demo-1", Record: func(context.Context, registry.Route) (*provision.Record, error) {
+		return &provision.Record{Host: rt.Host, Account: rt.Account, App: rt.App, Region: rt.Region, FleetBox: "demo-1", FleetBoxAt: rt.Assigned, Demo: descriptor}, nil
+	}}
+	if err := wakeOnce(a, rt); !errors.Is(err, errDemoData) {
+		t.Errorf("ordinary row with demo record: %v", err)
+	}
+	_, restores, starts := b.counts()
+	b.mu.Lock()
+	replicates := len(b.syncIntervals)
+	b.mu.Unlock()
+	if restores != 0 || replicates != 0 || starts != 0 {
+		t.Errorf("Restore=%d Replicate=%d starts=%d; want none", restores, replicates, starts)
+	}
+}
+
+func TestDemoLeaseRouteDescriptorChangesRefuse(t *testing.T) {
+	rt := demoDataRoute(t, testExecBackend(t))
+	for name, change := range map[string]func(*registry.Route){
+		"id":       func(r *registry.Route) { r.DemoID = "BBBBBBBBBBBBBBBBBBBBBA" },
+		"host":     func(r *registry.Route) { r.DemoHost = "shop.example.com" },
+		"lifetime": func(r *registry.Route) { r.DemoLifetime = "life-2" },
+		"expiry":   func(r *registry.Route) { r.DemoExpiresAt++ },
+		"removed":  func(r *registry.Route) { r.DemoID, r.DemoHost, r.DemoLifetime, r.DemoExpiresAt = "", "", "", 0 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			now := rt
+			change(&now)
+			for _, pair := range [][2]registry.Route{{rt, now}, {now, rt}} {
+				if err := leaseRouteChanged(pair[0], &pair[1], false); !errors.Is(err, errRouteChangedUnderLease) {
+					t.Errorf("descriptor change accepted: %v", err)
+				}
+			}
+		})
+	}
+	if err := leaseRouteChanged(rt, &rt, false); err != nil {
+		t.Fatalf("unchanged descriptor refused: %v", err)
+	}
+}
+
+type demoInitFaultStore struct {
+	release.Store
+	fault string
+	gets  int
+}
+
+func (s *demoInitFaultStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	s.gets++
+	if s.fault == "read-back" && s.gets == 2 || s.fault == "initial-read" && s.gets == 1 {
+		return nil, "", errors.New("injected GET failure")
+	}
+	return s.Store.Get(ctx, key)
+}
+
+func (s *demoInitFaultStore) Put(ctx context.Context, key string, body []byte, match string) (string, error) {
+	etag, err := s.Store.Put(ctx, key, body, match)
+	if err == nil && s.fault == "PUT committed then error" {
+		s.fault = ""
+		return "", errors.New("injected error after committed PUT")
+	}
+	return etag, err
+}
+
+func TestDemoDatabaseInitializationRetry(t *testing.T) {
+	for _, fault := range []string{"PUT committed then error", "read-back", "assignment-sync", "database-sync"} {
+		t.Run(fault, func(t *testing.T) {
+			ctx := context.Background()
+			b := testExecBackend(t)
+			rt := demoDataRoute(t, b)
+			store := &demoInitFaultStore{Store: release.NewDirStore(t.TempDir()), fault: fault}
+			b.FilesStore = store
+			originalSync := durableSync
+			t.Cleanup(func() { durableSync = originalSync })
+			durableSync = func(dir string) error {
+				_, dbErr := os.Stat(rt.DBPath)
+				_, markerErr := os.Stat(rt.DBPath + AssignedMarkerSuffix)
+				if dir == filepath.Dir(rt.DBPath) && (fault == "assignment-sync" && markerErr == nil || fault == "database-sync" && dbErr == nil) {
+					return errors.New("injected directory sync failure")
+				}
+				return originalSync(dir)
+			}
+			if fresh, err := b.Restore(ctx, rt); err == nil || fresh {
+				t.Fatalf("first attempt: fresh=%v err=%v", fresh, err)
+			}
+			durableSync = originalSync
+			if _, err := os.Stat(rt.DBPath + ".demo-init-pending"); err != nil {
+				t.Errorf("pending initialization lost: %v", err)
+			}
+			// A new backend has no attempt-local memory from the failed boot.
+			next := &ExecBackend{Cfg: b.Cfg, DataDir: b.DataDir, OptDir: b.OptDir, FilesStore: store}
+			fresh, err := next.Restore(ctx, rt)
+			if err != nil || !fresh {
+				t.Fatalf("retry: fresh=%v err=%v", fresh, err)
+			}
+			if _, err := os.Stat(rt.DBPath + ".demo-init-pending"); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("pending file survived successful initialization: %v", err)
+			}
+			db, err := sql.Open("sqlite", rt.DBPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			var tables int
+			if err := db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type='table'").Scan(&tables); err != nil || tables != 0 {
+				t.Fatalf("retry database: tables=%d err=%v", tables, err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(rt.DBPath); err != nil {
+				t.Fatal(err)
+			}
+			if fresh, err := next.Restore(ctx, rt); err == nil || fresh {
+				t.Fatalf("completed retry later reseeded lost data: fresh=%v err=%v", fresh, err)
+			}
+		})
+	}
+}
+
+func TestDemoDatabaseLostDiskCannotGainPendingProof(t *testing.T) {
+	for _, fault := range []string{"", "initial-read"} {
+		t.Run(fault, func(t *testing.T) {
+			ctx := context.Background()
+			b := testExecBackend(t)
+			rt := demoDataRoute(t, b)
+			store := &demoInitFaultStore{Store: release.NewDirStore(t.TempDir()), fault: fault}
+			b.FilesStore = store
+			key := b.Cfg.hibernatePrefix(rt.Host) + "/demo-initialized/" + rt.DemoID + ".json"
+			if _, err := store.Store.Put(ctx, key, []byte(`{"initialized":true}`), ""); err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < 3; i++ {
+				if fresh, err := b.Restore(ctx, rt); err == nil || fresh {
+					t.Fatalf("lost disk retry %d: fresh=%v err=%v", i, fresh, err)
+				}
+			}
+		})
+	}
+}

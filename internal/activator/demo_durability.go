@@ -105,8 +105,8 @@ func retainDatabase(ctx context.Context, rt registry.Route, l Lease) (Rep, error
 // restoreDemoLocal never reads a replica. A create-only metadata marker in
 // the existing files store records first initialization by demo ID. It has
 // no database bytes or secrets. Missing local data after that marker is a
-// failure, even on a replacement disk with an empty registry. An interrupted
-// initialization also refuses; absence of data cannot prove it never served.
+// failure unless a durable local pending file proves initialization can
+// resume. Losing the disk also loses that proof, so replacement disks refuse.
 func (b *ExecBackend) restoreDemoLocal(ctx context.Context, rt registry.Route) (bool, error) {
 	if err := demoDataShape(rt); err != nil {
 		return false, err
@@ -122,6 +122,19 @@ func (b *ExecBackend) restoreDemoLocal(ctx context.Context, rt registry.Route) (
 	if err != nil {
 		return false, err
 	}
+	if err = os.MkdirAll(dir, 0o700); err != nil {
+		return false, err
+	}
+	pendingName := base + ".demo-init-pending"
+	proof := rt.DemoID + "\n" + rt.Assigned + "\n"
+	pending, absent, err := instancefs.ReadBeneathLimitOrAbsent(dir, pendingName, int64(len(proof)))
+	if err != nil {
+		return false, err
+	}
+	ready := !absent && string(pending) == proof
+	if !absent && len(pending) != 0 && !ready {
+		return false, errDemoData
+	}
 	f, err := instancefs.OpenBeneath(dir, base, os.O_RDONLY, 0)
 	if err == nil {
 		st, serr := f.Stat()
@@ -135,36 +148,60 @@ func (b *ExecBackend) restoreDemoLocal(ctx context.Context, rt registry.Route) (
 		if err = b.startAllowed(rt, true, false); err != nil {
 			return false, err
 		}
+		if !absent {
+			if !ready {
+				return false, errDemoData
+			}
+			if err = finishDemoInit(dir, pendingName); err != nil {
+				return false, err
+			}
+			return true, nil
+		}
 		return false, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return false, err
 	}
-	// Existing local evidence is a refusal too, before any bucket request.
-	if rt.GoodVersion != "" || rt.Moved {
+	// Served data and a different assignment still refuse before any bucket
+	// request. A matching pending initialization may resume its own assignment.
+	if rt.GoodVersion != "" {
 		return false, errDemoData
 	}
-	if _, absent, merr := readAssignedMarker(dir, base); merr != nil && !errors.Is(merr, os.ErrNotExist) {
+	if marker, missing, merr := readAssignedMarker(dir, base); merr != nil {
 		return false, merr
-	} else if merr == nil && !absent {
+	} else if !missing && (!ready || marker != rt.Assigned) {
 		return false, errDemoData
 	}
 	if err = b.startAllowed(rt, false, false); err != nil {
 		return false, err
 	}
+	// An empty pending file precedes the first GET, but grants no retry.
+	// Only a confirmed missing remote marker grants the proof saved before
+	// PUT. Otherwise a failed GET after disk loss could authorize reseeding.
+	if absent {
+		if err = writeDurable(dir, pendingName, nil); err != nil {
+			return false, err
+		}
+	}
 	key := path.Join(b.Cfg.hibernatePrefix(rt.Host), "demo-initialized", rt.DemoID+".json")
 	if _, _, err = b.FilesStore.Get(ctx, key); err == nil {
-		return false, errDemoData
+		if !ready {
+			return false, errDemoData
+		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return false, err
-	}
-	// A failed or conflicting write never grants a fresh boot. The read back
-	// confirms persistence before anything can create or open the database.
-	if _, err = b.FilesStore.Put(ctx, key, []byte(`{"initialized":true}`), ""); err != nil {
-		return false, err
-	}
-	if _, _, err = b.FilesStore.Get(ctx, key); err != nil {
-		return false, err
+	} else {
+		if err = writeDurable(dir, pendingName, []byte(proof)); err != nil {
+			return false, err
+		}
+		// Read back before placement. An ambiguous PUT or failed read-back
+		// leaves the local proof for a later wake under the same assignment.
+		if _, err = b.FilesStore.Put(ctx, key, []byte(`{"initialized":true}`), ""); err != nil {
+			return false, err
+		}
+		if _, _, err = b.FilesStore.Get(ctx, key); err != nil {
+			return false, err
+		}
 	}
 	if err = b.establishAssignment(rt, p.dbPath); err != nil {
 		return false, err
@@ -172,8 +209,20 @@ func (b *ExecBackend) restoreDemoLocal(ctx context.Context, rt registry.Route) (
 	if err = b.placeEmptyDB(ctx, rt); err != nil {
 		return false, fmt.Errorf("%w: %v", errDemoData, err)
 	}
-	if err = durableSync(dir); err != nil {
+	if err = finishDemoInit(dir, pendingName); err != nil {
 		return false, err
 	}
 	return true, nil
+}
+
+// finishDemoInit syncs the placed database's directory before removing the
+// pending proof, then syncs the removal before any process may start.
+func finishDemoInit(dir, pendingName string) error {
+	if err := durableSync(dir); err != nil {
+		return err
+	}
+	if err := instancefs.RemoveBeneath(dir, pendingName); err != nil {
+		return err
+	}
+	return durableSync(dir)
 }
