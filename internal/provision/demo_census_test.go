@@ -1,0 +1,48 @@
+package provision
+
+// Demo Plan 1 guard repair: source and callers checked by the implementer.
+// This inventory records the write paths; controller review remains pending.
+func demoWriteCensusInventory() []censusEntry {
+	entries := append([]censusEntry(nil), statelessReplicasWriteCensusInventory()...)
+	// The wrapper now only takes the locks and calls the locked writer below.
+	for i, entry := range entries {
+		if entry.File == "internal/console/hostsused.go" && entry.Unit == "Server.createRecordMarked" {
+			entries = append(entries[:i], entries[i+1:]...)
+			break
+		}
+	}
+	for _, next := range []censusEntry{
+		// Registers demo HTTP handlers; the instance/sidecar strings are routes.
+		{"internal/console/authcli.go", "Server.registerCLIRoutes", "key-site", "lit:instances,lit:sidecars", "033513f39cf26dc83b949fc7997f4c1eecd62f08405610b3ac9f6c529b1d0433"},
+		// Skips demo records before the existing typed fleet-box CAS.
+		{"internal/console/fleetrelabel.go", "Server.writeRelabels", "record-writer", "key:SetRecordFleetBox", "f560538daecde5dd2949dabc6c348e47e38640649fc73a09f13d036b019f1228"},
+		// Refuses demo mutations and the reserved fleet before the existing typed writer.
+		{"internal/console/fleets.go", "Server.placeAppTarget", "record-writer", "key:RecordsPrefix,key:SetRecordRegion", "19e3829dce8a106054bde07cb2bdfef63db586cfc1ee90eda08566b5462c2802"},
+		// Validates demo config and seeds admission reads; record-like strings are routes.
+		{"internal/console/server.go", "NewServer", "key-site", "lit:instances", "fce966e92176c71bfbc41762fafb3181418a900706268dce5eb8a698cefd066f"},
+		// Excludes the worker stream from request timing; names only HTTP paths.
+		{"internal/console/server.go", "consolePerfSkip", "key-site", "lit:instances", "8f4981a3b2c207f8ac834f11f9862911cb639386e0b69801b8099674c6c330b9"},
+		// Installs local unit files and refuses bad demo config; no bucket record write.
+		{"internal/host/bootstrap.go", "bootstrapWith", "key-site", "lit:instances", "a55f9f90065579c13a4cb4dfe73b4e4d44b76d69d6e500fc9d024d51f2e469df"},
+		// Adds descriptor/placement checks before and after sequencing; the sole Put remains.
+		{"internal/provision/record_sequence.go", "WriteRecord", "record-primitive", "key:IsRecordKey,key:WriteRecord,key:preparedRecordKey,sel:Put", "42feb4f9f153221955098368b8520368af4491d37ca67929f014ed03582e8603"},
+		// Writes only the create-only demo-initialized marker in the files store.
+		{"internal/activator/demo_durability.go", "ExecBackend.restoreDemoLocal", "nonrecord", "sel:Put", "783f1f9b46972a7156c2663ee1d463e6ea0b075bf35f09f2f9488cd9e78bb3e0"},
+		// Both callers supply demo source/job keys, under the app lock and SQL recheck.
+		{"internal/console/demo_jobs.go", "Server.putDemoObject", "nonrecord", "sel:Put", "41da9bc04403d0c94f191d5a34562415d81fdbddcacf219ec80174f0044c2573"},
+		// Both callers hold app and hostname locks; retains rechecks and typed CreateRecord.
+		{"internal/console/hostsused.go", "Server.createRecordMarkedLocked", "record-writer", "key:CreateRecord,key:RecordKey", "7133825222a1a780ec93049d7f8c42eceded6fb3d3cefd6ad271210dec791273"},
+	} {
+		found := false
+		for i, old := range entries {
+			if old.File == next.File && old.Unit == next.Unit {
+				entries[i] = next
+				found = true
+			}
+		}
+		if !found {
+			entries = append(entries, next)
+		}
+	}
+	return entries
+}

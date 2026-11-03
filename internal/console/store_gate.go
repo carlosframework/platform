@@ -188,6 +188,11 @@ var claimAppsTerminal = map[string][]string{
 // cannot silently ship ungated. There is deliberately no exemption class:
 // audit and mail telemetry are app-scoped and are gated like the rest.
 var claimSQLTables = map[string]claimSQLTable{
+	// Jobs carry demo identity and durable spool metadata; source outbox rows
+	// carry only a job ID. Neither is safe to write with an ordinary app permit.
+	// The opaque IDs below are refusal-only scopes, never matched to a permit.
+	"demo_jobs":       {App: "demo_id", Refuse: "anonymous demo jobs require claims mode off"},
+	"demo_job_outbox": {App: "job_id", Refuse: "anonymous demo source outbox requires claims mode off"},
 	"demo_apps":       {Account: "account_id", App: "app", Refuse: "anonymous demos require claims mode off"},
 	"demo_admissions": {NonApp: "anonymous attempt budget, keyed by salted IP hash and time; names no app"},
 	"demo_settings":   {NonApp: "deployment salt for anonymous admission; names no app"},

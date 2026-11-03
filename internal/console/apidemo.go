@@ -247,7 +247,7 @@ func (s *Server) registerDemoRoutes() {
 		return
 	}
 	s.registerRoute("POST /api/demo/apps", s.handleDemoPublish)
-	s.registerRoute("GET "+demoBuildStreamPath, s.handleDemoBuildStream)
+	s.registerRoute("GET /api/box/demo-builds", s.handleDemoBuildStream)
 	s.registerRoute("POST /api/box/demo-builds/{jobID}/pickup", s.handleDemoPickup)
 	s.registerRoute("POST /api/box/demo-builds/{jobID}/result", s.handleDemoResult)
 	s.registerRoute("GET /api/demo/jobs/{jobID}", s.handleDemoStatus)

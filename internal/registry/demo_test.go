@@ -61,3 +61,46 @@ func TestDemoPolicyPartialMarkerCannotDowngrade(t *testing.T) {
 		t.Fatal("partial demo marker silently downgraded")
 	}
 }
+
+func TestDemoSnapshotFingerprintFields(t *testing.T) {
+	r, err := Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if err := r.Upsert(Route{Host: "shop.example.com", Kind: "instance"}); err != nil {
+		t.Fatal(err)
+	}
+	base, err := r.SnapshotFingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{base: true}
+	for _, column := range []string{"demo_id", "demo_host", "demo_lifetime", "demo_expires_at"} {
+		t.Run(column, func(t *testing.T) {
+			// Equal values in distinct columns must still produce distinct digests.
+			if _, err := r.sql.Exec("UPDATE routes SET " + column + "=1"); err != nil {
+				t.Fatal(err)
+			}
+			got, err := r.SnapshotFingerprint()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if seen[got] {
+				t.Fatal("demo field missing or aliases another field")
+			}
+			seen[got] = true
+			unset := "''"
+			if column == "demo_expires_at" {
+				unset = "0"
+			}
+			if _, err := r.sql.Exec("UPDATE routes SET " + column + "=" + unset); err != nil {
+				t.Fatal(err)
+			}
+			got, err = r.SnapshotFingerprint()
+			if err != nil || got != base {
+				t.Fatalf("cleared fingerprint = %s, want %s: %v", got, base, err)
+			}
+		})
+	}
+}

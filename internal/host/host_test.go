@@ -40,6 +40,8 @@ var expectedUnits = []string{
 	"carlos-config-sync.service",
 	"carlos-dbread.socket",
 	"carlos-dbread@.service",
+	"carlos-demo-build@.service",
+	"carlos-demo-builds.slice",
 	"carlos-edge.service",
 	"carlos-hibernate-verify.service",
 	"carlos-hibernate-verify.timer",

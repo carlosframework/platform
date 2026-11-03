@@ -4275,13 +4275,11 @@ var snapshotClaimCols = map[string]bool{
 }
 
 // snapshotWhenSetCols are the good-build columns (zero-downtime spec §8.5),
-// the update-settings column, the runtime column, the rate-limit column and
-// the app policy columns (#328, #329). A restore has to reproduce them, so
-// they are hashed, but only when set and tagged, on the hold_op rule: a
-// registry that has never recorded a good build, set update settings,
-// minted a rootfs row, set a custom rate limit or converged a policy
-// digests exactly as it did before the columns existed, so upgrading does
-// not force a snapshot on every box.
+// update settings, runtime, rate limit, app policy (#328, #329), and demo
+// identity strings. A restore has to reproduce them, so they are hashed,
+// but only when set and tagged, on the hold_op rule. Default values digest
+// exactly as before these columns existed, so upgrading does not force a
+// snapshot on every box.
 var snapshotWhenSetCols = map[string]bool{
 	"good_version":      true,
 	"good_digest":       true,
@@ -4294,6 +4292,9 @@ var snapshotWhenSetCols = map[string]bool{
 	"policy_expires_at": true,
 	"fleet_assigned":    true,
 	"fleet_label":       true,
+	"demo_id":           true,
+	"demo_host":         true,
+	"demo_lifetime":     true,
 }
 
 // snapshotPairCols are the lifetime pair's columns (self-serve moves plan 1
@@ -4377,8 +4378,9 @@ func (r *Registry) SnapshotFingerprint() (string, error) {
 				continue
 			}
 			// ha too (region HA P1a): only a born-HA row hashes it. And
-			// fleet_moved (managed fleets 1b): only a moved row's.
-			if cols[i] == "ha" || cols[i] == "fleet_moved" || cols[i] == "stateless" {
+			// fleet_moved (managed fleets 1b): only a moved row's. Stateless
+			// and demo expiry also contribute only when non-zero.
+			if cols[i] == "ha" || cols[i] == "fleet_moved" || cols[i] == "stateless" || cols[i] == "demo_expires_at" {
 				if v.Valid && v.String != "" && v.String != "0" {
 					fmt.Fprintf(h, "%s=%s\x1f", cols[i], v.String)
 				}
