@@ -3,6 +3,7 @@ package console
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"net/http"
@@ -12,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"database/sql"
 	"github.com/carlosframework/platform/internal/demobuild"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/provision"

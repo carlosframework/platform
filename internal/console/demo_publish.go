@@ -24,6 +24,15 @@ const demoStartWindow = 60 * time.Second
 var errDemoWorkerUnavailable = errors.New("demo-build: assigned worker is unavailable")
 var errDemoStartTimeout = errors.New("demo-build: starting timed out")
 
+// A busy or lost writer lease and an unpublished policy are retryable. Keep
+// policy identity refusals distinct from those service failures.
+func demoPublishRefusal(ref *doorRefusal) error {
+	if ref.Status >= 500 {
+		return fmt.Errorf("demo-build: %s", ref.Msg)
+	}
+	return fmt.Errorf("%w: %s", demo.ErrPolicy, ref.Msg)
+}
+
 func demoVersion(j demobuild.Job) string { return fmt.Sprintf("v0.0.0-demo.%d", j.Generation) }
 
 // publishDemo consumes only the durable accepted result. Each boundary acquires
@@ -87,12 +96,12 @@ func (s *Server) publishDemo(ctx context.Context, d DemoRow, j demobuild.Job, ou
 			}
 			hold, ref := s.policyWriter(ctx)
 			if ref != nil {
-				return fmt.Errorf("%w: writer lease: %s", demo.ErrPolicy, ref.Msg)
+				return demoPublishRefusal(ref)
 			}
 			ctx, releaseAttempt, ref := s.policyAttempt(ctx, hold)
 			defer releaseAttempt()
 			if ref != nil {
-				return fmt.Errorf("%w: writer lease: %s", demo.ErrPolicy, ref.Msg)
+				return demoPublishRefusal(ref)
 			}
 			next := ""
 			switch stage {
@@ -177,7 +186,7 @@ func (s *Server) placeDemoLocked(ctx context.Context, d DemoRow, life AppLife, c
 	yes := true
 	rec := provision.Record{Schema: 1, Host: d.Host, Slug: d.Name, App: d.App, Account: d.AccountSqid, Region: "fleet/" + d.Fleet, FleetBox: d.AssignedBox, FleetBoxAt: time.Unix(d.CreatedAt, 0).UTC().Format(time.RFC3339Nano), Channel: "edge", CreatedAt: time.Unix(d.CreatedAt, 0).UTC(), CreatedBy: "demo", Hibernate: &yes, Demo: &demo.Descriptor{ID: d.ID, Host: d.Host, Lifetime: life.Lifetime, ExpiresAt: life.ExpiresAt}}
 	if err := provision.ValidateShape(rec); err != nil {
-		return err
+		return fmt.Errorf("%w: %v", demo.ErrPolicy, err)
 	}
 	if !provision.ValidRecordHost(rec, m.Domain) {
 		return demo.ErrPolicy
@@ -198,6 +207,7 @@ func (s *Server) placeDemoLocked(ctx context.Context, d DemoRow, life AppLife, c
 	if !create {
 		return nil
 	}
+	ctx = context.WithValue(ctx, demoRecordCreateKey{}, d.ID)
 	if lifetimesUnit(ctx) {
 		_, err = s.createRecordWithLifetimeLocked(ctx, rec, life.Lifetime)
 		return err
@@ -280,6 +290,9 @@ func (s *Server) publishReadyDemos(ctx context.Context) error {
 		}
 		if err != nil {
 			log.Printf("console: demo publication %s: %v", row.Job.ID, err)
+			if !errors.Is(err, errDemoJob) && !errors.Is(err, ErrDemoToken) && !errors.Is(err, demo.ErrPolicy) && !errors.Is(err, errDemoStartTimeout) {
+				continue
+			}
 			if e := s.finishDemoPublish(ctx, row.Job, false); e != nil && !errors.Is(e, ErrDemoToken) && !errors.Is(e, errDemoJob) {
 				return e
 			}
@@ -318,7 +331,7 @@ func (s *Server) finishDemoPublish(ctx context.Context, j demobuild.Job, live bo
 		if live {
 			state = "published"
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE demo_jobs SET state=?,publish_stage=CASE WHEN ?='failed' AND starting_until>0 AND starting_until<=? THEN 'timeout' ELSE publish_stage END WHERE id=? AND state='ready'`, state, state, time.Now().UnixNano(), j.ID); err != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE demo_jobs SET state=?,publish_stage=CASE WHEN ?='failed' AND starting_until>0 AND starting_until<=? THEN 'timeout:' || publish_stage ELSE publish_stage END WHERE id=? AND state='ready'`, state, state, time.Now().UnixNano(), j.ID); err != nil {
 			return err
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE demo_apps SET active_job_id='' WHERE demo_id=? AND active_job_id=?`, d.ID, j.ID); err != nil {

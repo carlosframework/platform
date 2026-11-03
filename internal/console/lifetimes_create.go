@@ -61,6 +61,9 @@ func (s *Server) createRecordWithLifetime(ctx context.Context, rec provision.Rec
 // errLifetimeSettling, errLifetimePending, or a read error with nothing
 // persisted.
 func (s *Server) createRecordWithLifetimeLocked(ctx context.Context, rec provision.Record, lifetime string) (*provision.Record, error) {
+	if err := s.demoRecordReservation(ctx, rec); err != nil {
+		return nil, err
+	}
 	if len(rec.Maintenance) != 0 {
 		return nil, provision.ErrMaintenanceProjection
 	}

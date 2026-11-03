@@ -1664,7 +1664,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 			"invalid host — an instance host is one DNS label followed by ."+m.Domain)
 		return
 	}
-	if s.demoDomainReserved(host) {
+	if err := s.demoRecordReservation(r.Context(), provision.Record{Host: host}); err != nil {
 		jsonError(w, http.StatusConflict, demoCopy["DEMO-POLICY"])
 		return
 	}

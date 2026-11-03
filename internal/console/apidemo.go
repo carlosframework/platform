@@ -38,6 +38,7 @@ var demoCopy = map[string]string{
 	"DEMO-BUILD-STARTING": "The demo is starting.",
 	"DEMO-BUILD-LIVE":     "The demo is live.",
 	"DEMO-BUILD-FAILED":   "The demo could not start. Submit another update with the same token.",
+	"DEMO-COMPILE-FAILED": "The demo build failed. Submit another update with the same token.",
 	"DEMO-BUILD-TIMEOUT":  "The demo did not become ready within 60 seconds. Submit another update with the same token.",
 	"DEMO-SOURCE":         "Send a gzip tarball no larger than 5,000,000 bytes within 30 seconds.",
 	"DEMO-CLAIM-LATER":    "Claiming is not available yet.",
@@ -509,7 +510,14 @@ func (s *Server) handleDemoStatus(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	diagnostics, truncated := demoResultDiagnosticStatus(row.Result)
 	response := map[string]any{"jobID": id, "status": state, "diagnostics": diagnostics, "diagnosticsTruncated": truncated}
-	if row.State == "ready" || row.State == "published" || len(row.Result) > 0 {
+	var stage string
+	if err := s.store.db.QueryRowContext(r.Context(), `SELECT publish_stage FROM demo_jobs WHERE id=?`, id).Scan(&stage); err != nil {
+		jsonError(w, http.StatusServiceUnavailable, demoCopy["DEMO-BUILD"])
+		return
+	}
+	publishedStage := strings.TrimPrefix(stage, "timeout:")
+	shipped := publishedStage == "shipped" || publishedStage == "promoted" || publishedStage == "starting"
+	if shipped {
 		response["version"] = demoVersion(row.Job)
 	}
 	switch state {
@@ -519,8 +527,11 @@ func (s *Server) handleDemoStatus(w http.ResponseWriter, r *http.Request) {
 		response["message"] = demoCopy["DEMO-BUILD-LIVE"]
 	case "failed":
 		response["message"] = demoCopy["DEMO-BUILD-FAILED"]
-		var stage string
-		if err := s.store.db.QueryRowContext(r.Context(), `SELECT publish_stage FROM demo_jobs WHERE id=?`, id).Scan(&stage); err == nil && stage == "timeout" {
+		var result demobuild.Result
+		if json.Unmarshal(row.Result, &result) == nil && result.BinarySize == 0 {
+			response["message"] = demoCopy["DEMO-COMPILE-FAILED"]
+		}
+		if stage == "timeout" || strings.HasPrefix(stage, "timeout:") {
 			response["message"] = demoCopy["DEMO-BUILD-TIMEOUT"]
 		}
 	}

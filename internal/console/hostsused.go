@@ -567,6 +567,9 @@ func (s *Server) createRecordMarked(ctx context.Context, rec provision.Record) e
 
 // createRecordMarkedLocked shares the ordinary create checks under both locks.
 func (s *Server) createRecordMarkedLocked(ctx context.Context, rec provision.Record) error {
+	if err := s.demoRecordReservation(ctx, rec); err != nil {
+		return err
+	}
 	// The regional recheck (spec §6.3): a regional claim written since the
 	// door's first check refuses the create before anything is marked.
 	if err := s.regionalRecheck(ctx, rec); err != nil {

@@ -2,7 +2,6 @@ package console
 
 import (
 	"context"
-	"fmt"
 	"time"
 
 	"github.com/carlosframework/platform/internal/demo"
@@ -38,7 +37,7 @@ func (s *Server) writeDemoPolicy(ctx context.Context, d DemoRow, life AppLife) e
 	defer mu.Unlock()
 	hold, ref := s.policyWriter(ctx)
 	if ref != nil {
-		return fmt.Errorf("%w: writer lease: %s", demo.ErrPolicy, ref.Msg)
+		return demoPublishRefusal(ref)
 	}
 	base, etag, next, _, err := s.policyBase(ctx, acct, d.App, hold, true)
 	if err != nil {
@@ -54,7 +53,7 @@ func (s *Server) writeDemoPolicy(ctx context.Context, d DemoRow, life AppLife) e
 	base.Sizes = nil
 	_, ref = s.writePolicy(ctx, acct, d.App, "demo", hold, base, next, etag, "demo deny-all small policy")
 	if ref != nil {
-		return fmt.Errorf("%w: policy write: %s", demo.ErrPolicy, ref.Msg)
+		return demoPublishRefusal(ref)
 	}
 	return nil
 }

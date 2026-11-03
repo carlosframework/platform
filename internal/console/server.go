@@ -4270,7 +4270,7 @@ func (s *Server) accountApp(w http.ResponseWriter, r *http.Request) (addr, raw s
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		if ref := s.demoMutationRefusal(acct, app); ref != nil {
-			jsonError(w, ref.Status, ref.Msg)
+			s.renderMessage(w, r, ref.Status, "Demo", ref.Msg)
 			return "", "", nil, "", "", false
 		}
 	}

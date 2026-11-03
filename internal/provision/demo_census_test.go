@@ -30,8 +30,17 @@ func demoWriteCensusInventory() []censusEntry {
 		{"internal/activator/demo_durability.go", "ExecBackend.restoreDemoLocal", "nonrecord", "sel:Put", "783f1f9b46972a7156c2663ee1d463e6ea0b075bf35f09f2f9488cd9e78bb3e0"},
 		// Both callers supply demo source/job keys, under the app lock and SQL recheck.
 		{"internal/console/demo_jobs.go", "Server.putDemoObject", "nonrecord", "sel:Put", "41da9bc04403d0c94f191d5a34562415d81fdbddcacf219ec80174f0044c2573"},
-		// Both callers hold app and hostname locks; retains rechecks and typed CreateRecord.
-		{"internal/console/hostsused.go", "Server.createRecordMarkedLocked", "record-writer", "key:CreateRecord,key:RecordKey", "7133825222a1a780ec93049d7f8c42eceded6fb3d3cefd6ad271210dec791273"},
+		// Round 1: adds demoRecordReservation before any mark/write. Both callers
+		// still hold app and hostname locks; only placeDemoLocked supplies the
+		// private context authority. TestDemoZoneRecordCreators and
+		// TestDemoZoneDescriptorDoesNotAuthorizeCreate cover the refusal.
+		{"internal/console/hostsused.go", "Server.createRecordMarkedLocked", "record-writer", "key:CreateRecord,key:RecordKey", "b4cbb54c137e354b69fd81efe096d9ce6bf17598c15f7d2cda2f74eafc2fb468"},
+		// Same reservation before BeginAllocation; no change to the slot,
+		// sequence or recovery protocol. Seed/import witnesses run with lifetimes on.
+		{"internal/console/lifetimes_create.go", "Server.createRecordWithLifetimeLocked", "key-site", "key:RecordKey", "53402d617ed4f9616cba944027774a45b10df09f81bd5a7e3941f28915bf0c72"},
+		// Shared reservation after normalization, before any claim/record write.
+		// Existing proof, ownership and static CreateRecord behavior is retained.
+		{"internal/console/domainattach.go", "Server.attachDomainAs", "record-writer", "key:CreateRecord", "abd913b9788cdc7d8bbb409d57f5b1a70128c9b60a9b40d71a5be8b98ec8ade5"},
 	} {
 		found := false
 		for i, old := range entries {
