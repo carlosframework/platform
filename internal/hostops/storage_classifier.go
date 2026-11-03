@@ -83,6 +83,8 @@ func deploymentFamily(key string) (string, familyCheck) {
 		return "moves-console", checkMovesConsole
 	case len(p) == 3 && p[0] == "accounts" && p[2] == "telemetry.json" && controlname.ValidAccount(p[1]):
 		return "account-telemetry", checkAccountTelemetry
+	case key == release.ManagedFleetsConfigKey:
+		return "system-managed-fleets", checkManagedFleetsConfig
 	case key == release.SystemKey(release.AntivirusName):
 		return "system-antivirus", checkAntivirus
 	case len(p) == 4 && p[0] == "bootstrap" && p[1] == "router":
@@ -317,4 +319,15 @@ func checkSystemPointer(w *ControlWriter, channel string, t MutationTarget) (str
 		}
 	}
 	return "root-signed platform channel pointer; names a platform release, never an app's", nil
+}
+
+func checkManagedFleetsConfig(_ *ControlWriter, t MutationTarget) (string, error) {
+	var config release.ManagedFleetsConfig
+	if err := strictJSON(t.After, &config); err != nil {
+		return "", err
+	}
+	if config.Ceiling < 0 || config.AccountLimit < 0 {
+		return "", ErrIdentity
+	}
+	return "operator-managed deployment compute admission configuration; contains no app records", nil
 }

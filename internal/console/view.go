@@ -513,16 +513,20 @@ type consoleRegistry interface {
 	ListPaths() ([]registry.RoutePath, error)
 	SetPlacement(string, string) error
 	CreateFleet(registry.Fleet) (bool, error)
+	DeleteEmptyManagedFleet(string, string) (bool, error)
+	SetManagedFleetBucket(string, string, string) (bool, error)
 	GetFleet(string) (*registry.Fleet, error)
 	ListFleets() ([]registry.Fleet, error)
 	FleetOwners() (map[string]string, error)
 	SetFleetSecretsKey(name, pub, fp, by string, at int64) error
 	AddFleetBox(registry.FleetBox) error
+	AddManagedFleetBox(registry.FleetBox, int64) error
 	ListFleetBoxes(string) ([]registry.FleetBox, error)
 	SetFleetBoxToken(string, string, string) error
 	SetFleetBoxTags(string, string, string) error
 	SetFleetBoxStatus(string, string, string) error
 	SetFleetBoxDraining(fleet, label string, since int64) (int64, error)
+	ClearFleetBoxDraining(fleet, label string, since int64) (bool, error)
 	MarkFleetBoxLabelled(fleet, label string, at int64) error
 }
 

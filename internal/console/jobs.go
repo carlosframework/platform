@@ -324,6 +324,7 @@ var jobLabels = map[string]string{
 	"StartIncarnationMigrationPass": "Incarnation migration",
 	"StartEgressReport":             "Outbound transfer report",
 	"FleetRelabel":                  "Fleet box placement",
+	"ManagedFleets":                 "Managed fleet provisioning", // COPY
 }
 
 // The job status words (OPS-80 to OPS-82).

@@ -356,9 +356,11 @@ var claimReadProbes = map[string]claimProbe{
 	"route GET /api/cli/store/approvals":  claimAPIRead(claimWorldApply, "/api/cli/store/approvals", `"applications"`, claimFxOwner),
 	"route GET /api/cli/accounts/{account}/plan": claimAPIRead(func(t *testing.T, cx *claimCase) { cx.srv.cfg.PlanCatalog = examplePlanCatalog(t) },
 		"/api/cli/accounts/bab/plan", `"plan":"free"`),
-	"route GET /api/cli/billing/problems": claimAPIRead(claimBillingProblemWorld, "/api/cli/billing/problems", `"reason":"unrecognised"`),
-	"route GET /api/cli/system/antivirus": claimAPIRead(nil, "/api/cli/system/antivirus", `"wired":true`),
-	"route GET /api/cli/system/pdf":       claimAPIRead(nil, "/api/cli/system/pdf", `"configured":false`, `"rendered_24h":0`, `"refused_24h":0`, `"failed_24h":0`),
+	"route GET /api/cli/billing/problems":         claimAPIRead(claimBillingProblemWorld, "/api/cli/billing/problems", `"reason":"unrecognised"`),
+	"route GET /api/cli/fleets/{account}/{fleet}": claimAPIRead(claimWorldFleet, "/api/cli/fleets/bab/pi", `"name":"pi"`),
+	"route GET /api/cli/system/managed-fleets":    claimAPIRead(nil, "/api/cli/system/managed-fleets", `"enabled":false`),
+	"route GET /api/cli/system/antivirus":         claimAPIRead(nil, "/api/cli/system/antivirus", `"wired":true`),
+	"route GET /api/cli/system/pdf":               claimAPIRead(nil, "/api/cli/system/pdf", `"configured":false`, `"rendered_24h":0`, `"refused_24h":0`, `"failed_24h":0`),
 	"route GET /api/cli/system/geoip": func() claimProbe {
 		p := claimAPIRead(claimWorldGeoip, "/api/cli/system/geoip", `"pointer"`, "GeoIP2-City")
 		p.serial = "claimWorldGeoip swaps the package variable geoipProbeAddrs (withFixtureProbes)"

@@ -31,7 +31,8 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 )
 
-const fleetsUsage = `usage: carlos fleets <create|add-box|rotate-token|tag-box|drain|detach-box|secrets-key|ls> [flags]
+// COPY: managed create, boxes add and show help additions.
+const fleetsUsage = `usage: carlos fleets <create|boxes|add-box|rotate-token|tag-box|drain|detach-box|secrets-key|show|ls> [flags]
 
   create --bucket <bucket> [--account <sqid|name>] <name>
                   mint an account-owned fleet: a named group of remote boxes
@@ -42,6 +43,12 @@ const fleetsUsage = `usage: carlos fleets <create|add-box|rotate-token|tag-box|d
                   once taken (by ANY account) cannot be reused, so the "that
                   name is taken" refusal on a retry does not necessarily mean
                   YOU took it.
+
+  create --managed --region <region> --size <size> --boxes <count> <name>
+                  preview a managed fleet request and follow its progress.
+
+  boxes add --boxes <count> [--account <sqid|name>] <fleet>
+                  add managed boxes in the fleet's original region and size.
 
   add-box [--account <sqid|name>] <fleet> <label>
                   register one box to a fleet and mint its bearer token. THE
@@ -103,6 +110,10 @@ const fleetsUsage = `usage: carlos fleets <create|add-box|rotate-token|tag-box|d
                   for the console to move instances between boxes, unknown when the
                   console could not read every box's report, and - otherwise.
 
+  show [--account <sqid|name>] <fleet>
+                  show each box's status, reported version and readiness checks.
+                  follow operations in progress; Ctrl-C stops following only.
+
   --account <sqid|name>  account the fleet belongs to (default: your only
                         account, or the configured/chosen one) —
                         resolved by the console against your own
@@ -125,6 +136,11 @@ func RunFleets(args []string) {
 	switch args[0] {
 	case "create":
 		runFleetsCreate(args[1:])
+	case "boxes":
+		if len(args) < 2 || args[1] != "add" {
+			log.Fatal("usage: carlos fleets boxes add --boxes <count> <fleet>")
+		} // COPY
+		runFleetsManagedAdd(args[2:])
 	case "add-box":
 		runFleetsAddBox(args[1:])
 	case "rotate-token":
@@ -137,6 +153,8 @@ func RunFleets(args []string) {
 		runFleetsDetachBox(args[1:])
 	case "secrets-key":
 		runFleetsSecretsKey(args[1:])
+	case "show":
+		runFleetsShow(args[1:])
 	case "ls":
 		runFleetsList(args[1:])
 	default:
@@ -186,13 +204,18 @@ func validBoxLabel(label string) error {
 
 func runFleetsCreate(args []string) {
 	fs := flag.NewFlagSet("fleets create", flag.ExitOnError)
+	// COPY: managed create flags.
+	managed := fs.Bool("managed", false, "create a managed fleet")
+	region := fs.String("region", "", "managed fleet region")
+	size := fs.String("size", "", "managed box size")
+	boxes := fs.Int("boxes", 0, "number of managed boxes")
 	bucket := fs.String("bucket", "", "the customer's own data bucket (must already exist)")
 	acctRaw := fs.String("account", "", "account (sqid or name) to own the fleet (default: your only account, or the configured/chosen one)")
 	acctIDRaw := fs.String("account-id", "", "account sqid, matched as a sqid ONLY — supersedes --account")
 	consoleFlag := consoleOption(fs, "console to create it through (default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
 	fs.Parse(args)
-	if fs.NArg() != 1 || strings.TrimSpace(*bucket) == "" {
+	if fs.NArg() != 1 || (!*managed && strings.TrimSpace(*bucket) == "") {
 		log.Fatal("usage: carlos fleets create --bucket <bucket> [--account <sqid|name>] " +
 			"[--account-id <sqid>] [--console <origin>] <name>")
 	}
@@ -200,6 +223,18 @@ func runFleetsCreate(args []string) {
 	if err := validFleetName(name); err != nil {
 		log.Fatalf("fleets create: %v", err)
 	}
+	if *managed {
+		if *bucket != "" || *region == "" || *size == "" || *boxes <= 0 {
+			log.Fatal("managed fleet creation requires --region, --size and --boxes greater than zero. remove --bucket")
+		} // COPY
+		sess := fleetsSignedInSession(*consoleFlag)
+		acct := resolvedAccount(sess, acctRaw, acctIDRaw)
+		runManagedFleetCommand(sess, acct, name, "create", *region, *size, *boxes)
+		return
+	}
+	if *region != "" || *size != "" || *boxes != 0 {
+		log.Fatal("--region, --size and --boxes require --managed")
+	} // COPY
 	bucketV := strings.TrimSpace(*bucket)
 
 	sess := fleetsSignedInSession(*consoleFlag)

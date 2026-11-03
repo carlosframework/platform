@@ -40,3 +40,14 @@ func TestEveryRegisteredClaimWorkerIsStarted(t *testing.T) {
 		t.Error("the FleetRelabel worker is not registered and started")
 	}
 }
+
+func TestManagedWorkerStartup(t *testing.T) {
+	TestEveryRegisteredClaimWorkerIsStarted(t)
+	reg, err := os.ReadFile("../../internal/console/claim_workers.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !regexp.MustCompile(`"ManagedFleets":\s+s.StartManagedFleets`).Match(reg) {
+		t.Fatal("managed worker missing")
+	}
+}

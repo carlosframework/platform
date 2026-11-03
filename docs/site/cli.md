@@ -2277,6 +2277,53 @@ To check that a box holds the registered key, run `carlos secrets fingerprint` o
 
 You can replace a fleet's key only while none of its apps holds a sealed value. Unset those apps' secrets, register the new key, set the secrets again and rotate the credentials the console minted. If a key may have leaked, take the box off the fleet first. A box that has never run an instance can be detached at once with `carlos fleets detach-box <fleet> <label>`. Otherwise drain it with `carlos fleets drain <fleet> <label>`, terminate its machine once its instances have moved, then detach it with `carlos fleets detach-box --terminated <fleet> <label>`. Rotate the credentials after detaching. The drain needs the box's current token: rotating first would cut the box off before it sees its instances leave. A detached box stops reading the platform's store.
 
+<!-- COPY: managed fleet command documentation awaits controller review. -->
+### carlos fleets create
+
+If managed fleets are enabled, preview your fleet request and follow its progress:
+
+```sh
+carlos fleets create --managed --region eu-west-1 --size large --boxes 3 production
+```
+
+Before submitting your request, the CLI prints the region, size, instance type
+and box count. If the settings change before the console accepts your request,
+it also prints the accepted plan. Repeat the same request while the operation
+is in progress to follow that operation.
+
+The provider-neutral core in 2a is tested against fakes and stays off. The real
+adapter and complete readiness ship in 2b. This phase introduces no monthly
+charge or hourly compute billing. Bring-your-own creation still uses `--bucket`.
+
+### carlos fleets boxes add
+
+Add boxes in the region and size you chose when creating the fleet:
+
+```sh
+carlos fleets boxes add --boxes 1 production
+```
+
+New boxes use the current settings for that size. If the operator has removed
+the region or size, you cannot add boxes. Operations already in progress keep
+their accepted plans.
+
+### carlos fleets show
+
+Check each box's state and reported version. For managed fleets, you also see
+readiness checks and operation progress:
+
+```sh
+carlos fleets show --account shop production
+```
+
+While an operation is in progress, you see updates every two seconds. Ctrl-C
+stops following; the console keeps working. Run `carlos fleets show production` to follow it again.
+If some boxes fail, ready boxes remain available. You see the failed box labels
+and reasons, and the command exits with a failure status. With no operation in progress, it prints once.
+
+If a box has not reported its version, you see `unknown`. Bring-your-own fleets
+have no managed readiness checks. Use `--account-id` to select an exact account ID.
+
 ### carlos services
 
 Credentials a server holds rather than a person: a CI job that ships, a
@@ -2647,6 +2694,40 @@ box's own agent tick.
 Two things that are true of the deployment rather than of one app: the
 platform's own release channel, and the deployment-wide settings an operator
 owns.
+
+<!-- COPY: managed fleet settings text awaits controller copy review. -->
+#### carlos system managed-fleets show
+
+Read the deployment's managed fleet settings through the console:
+
+```sh
+carlos system managed-fleets show
+```
+
+You must be listed in `CARLOS_SYSTEM_OPERATORS` to read or change these settings.
+Account ownership alone does not grant access. Without configured settings,
+managed fleets are disabled, with zero capacity.
+
+#### carlos system managed-fleets set
+
+Replace the settings with a JSON file:
+
+```sh
+carlos system managed-fleets set --file f.json
+```
+
+The file contains `enabled`, `ceiling`, `account_limit` and `regions`. Each region
+has `image`, `subnets`, `security_groups`, `root_gb` and a `sizes` map from names
+such as `large` to approved ARM instance types such as `m7g.large`.
+`account_limit: 0` uses the deployment ceiling; otherwise both limits apply.
+Unknown fields and invalid values are refused before anything is written.
+
+The command reads the current revision before writing. If another operator
+changes it meanwhile, the write is refused: run `show`, check the settings,
+and try again. Enabling requires a usable change index. This configures the
+provider-neutral core; real managed launches remain off until the approved
+provider drill. Disabling admission leaves existing reservations and cleanup
+intact.
 
 #### The platform's own binary
 

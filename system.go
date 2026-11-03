@@ -53,7 +53,7 @@ func systemVerb(args []string) (verb string, rest []string, component string) {
 	// untouched in rest for runSystemAntivirusVerb to read.
 	// layout is a family too: migrate|revert|status stay in rest for
 	// runSystemLayout.
-	case "files", "guard-arm", "guard-exec", "journal-migrate", "floor-allows-prev", "update", "status", "rollback", "cancel-activation", "apply", "antivirus", "pdf", "layout", "geoip", "seeds-floor", "legacy-routes", "lifetimes", "hosts-used", "box", "group", "install-channel", "host-env", "db-worker", "named-units", "help", "-h", "--help":
+	case "managed-fleets", "files", "guard-arm", "guard-exec", "journal-migrate", "floor-allows-prev", "update", "status", "rollback", "cancel-activation", "apply", "antivirus", "pdf", "layout", "geoip", "seeds-floor", "legacy-routes", "lifetimes", "hosts-used", "box", "group", "install-channel", "host-env", "db-worker", "named-units", "help", "-h", "--help":
 		return args[0], args[1:], component
 	}
 	return "", args, component
@@ -62,6 +62,8 @@ func systemVerb(args []string) (verb string, rest []string, component string) {
 func runSystem(args []string) {
 	verb, rest, _ := systemVerb(args)
 	switch verb {
+	case "managed-fleets":
+		runSystemManagedFleets(rest)
 	case "files":
 		host.RunSystemFiles(rest)
 	case "guard-arm":
@@ -146,6 +148,7 @@ func systemUnknownVerbMessage(args, rest []string) string {
 func systemUsage() {
 	fmt.Fprint(os.Stderr, `usage: carlos system <verb> [flags]
        carlos system router <verb> [flags]
+       carlos system managed-fleets <show|set --file f.json>
        carlos system antivirus <status|enable|disable|rotate-webhook-key> [flags]
        carlos system pdf status
        carlos system geoip <publish|status|off> [flags]

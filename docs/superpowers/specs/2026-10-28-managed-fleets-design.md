@@ -411,6 +411,19 @@ failed. No AWS console, SSH or SSM for the member.
   month, then is terminated (phase 3). On self-hosted, at once once
   drained.
 
+**Phase 2 addendum (Paul, 2026-11-01).**
+
+1. Box bucket credentials: a per-fleet IAM user with the existing permissions boundary (the object storage pattern,
+   `objstore.EnsureUser`/`MintKey`), so the console gains no new IAM authority. The access key reaches the box once,
+   in the enrolment response, never in user data. Rotatable.
+2. The fleet secrets key for later boxes: the first box mints the key, registers the public half through the
+   existing door and writes the private half into the fleet's own bucket; later boxes read it with their fleet
+   credentials. Adding a box works with no box running, and so does revival within the 30-day retention. Accepted
+   cost: whoever can read the fleet bucket (including the operator's console role) can read the key, as they can
+   already read the apps' data there.
+3. Split: 2a core against fakes (plan `docs/superpowers/plans/2026-11-01-managed-fleets-2a-core.md`), 2b AWS and the
+   first real box, 2c many boxes and later-box key delivery, 2d removal, retention and the orphan sweep.
+
 ### Phase 3: carloku layers
 
 **Monthly billing.** Boxes are billed monthly, per box, priced per size.

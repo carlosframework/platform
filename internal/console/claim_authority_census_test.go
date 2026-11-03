@@ -15,6 +15,11 @@ import (
 
 // The reviewed inventory is committed. The test never regenerates it: new
 // constructors or typed control callers need a matching coverage change.
+// managedCredentialsHeld opens only the sealed credential selected by fleet
+// and account from managed_fleet_storage while the caller holds lockFleet.
+// The plaintext is reused for that fleet's preparation/enrolment; it never
+// reaches UserData or an app-scoped record. Covered by TestManagedFleetCredentials
+// and TestManagedFleetCredentialsLostSealWrite.
 func claimAuthoritySites(t *testing.T) []string {
 	t.Helper()
 	selected := map[string]bool{

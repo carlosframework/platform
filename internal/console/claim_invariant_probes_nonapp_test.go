@@ -1136,6 +1136,21 @@ var claimNonAppProbes = map[string]claimProbe{
 	},
 
 	// ---- the platform system doors ----
+	"route PUT /api/cli/system/managed-fleets": {
+		do:   claimAPIReply(http.MethodPut, "/api/cli/system/managed-fleets", `{"enabled":false,"ceiling":3}`),
+		body: []string{`"ceiling":3`},
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			raw, _, err := cx.rel.Get(context.Background(), managedConfigKey)
+			if err != nil {
+				return "configuration missing"
+			}
+			c, err := decodeManagedConfig(raw)
+			if err != nil || c.Ceiling != 3 || c.Enabled {
+				return "configuration differs"
+			}
+			return ""
+		},
+	},
 	"route POST /api/cli/system/antivirus": {
 		do:   claimAPIReply(http.MethodPost, "/api/cli/system/antivirus", `{"enabled":true}`),
 		body: []string{`"enabled":true`},

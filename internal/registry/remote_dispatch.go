@@ -219,12 +219,18 @@ func (r *Registry) dispatchRemote(ctx context.Context, q remoteRequest, callback
 		err = r.UpsertFleet(q.F)
 	case "CreateFleet":
 		out.Changed, err = r.CreateFleet(q.F)
+	case "DeleteEmptyManagedFleet":
+		out.Changed, err = r.DeleteEmptyManagedFleet(q.F.Name, q.F.Account)
+	case "SetManagedFleetBucket":
+		out.Changed, err = r.SetManagedFleetBucket(q.F.Name, q.F.Account, q.F.Bucket)
 	case "GetFleet":
 		out.Fleet, err = r.GetFleet(q.Name)
 	case "ListFleets":
 		out.Fleets, err = r.ListFleets()
 	case "SetFleetSecretsKey":
 		err = r.SetFleetSecretsKey(q.Name, q.Pub, q.KeyFP, q.By, q.At)
+	case "AddManagedFleetBox":
+		err = r.AddManagedFleetBox(q.B, q.At)
 	case "AddFleetBox":
 		err = r.AddFleetBox(q.B)
 	case "SetFleetBoxToken":
@@ -233,6 +239,8 @@ func (r *Registry) dispatchRemote(ctx context.Context, q remoteRequest, callback
 		err = r.SetFleetBoxTags(q.Fleet, q.Label, q.Tags)
 	case "SetFleetBoxStatus":
 		err = r.SetFleetBoxStatus(q.Fleet, q.Label, q.Status)
+	case "ClearFleetBoxDraining":
+		out.Changed, err = r.ClearFleetBoxDraining(q.Fleet, q.Label, q.At)
 	case "SetFleetBoxDraining":
 		out.Number64, err = r.SetFleetBoxDraining(q.Fleet, q.Label, q.At)
 	case "MarkFleetBoxLabelled":

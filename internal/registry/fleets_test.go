@@ -728,3 +728,162 @@ func TestFleetOwnersMapsEachFleetToItsAccount(t *testing.T) {
 		}
 	}
 }
+
+func TestManagedMigration(t *testing.T) {
+	r := openTestRegistry(t)
+	if err := r.UpsertFleet(Fleet{Name: "production", Account: "owner", Bucket: "bucket"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.sql.Exec(`ALTER TABLE fleets DROP COLUMN managed`); err != nil {
+		t.Fatal(err)
+	}
+	mustAddBox(t, r, "production", "box-1")
+	if _, err := r.SetFleetBoxDraining("production", "box-1", 123); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.SetFleetSecretsKey("production", "pub", "fp", "owner", 12); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		fresh, err := Open(r.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := fresh.GetFleet("production")
+		if err != nil || f.Managed || f.SecretsKeyFP != "fp" {
+			t.Fatal(f, err)
+		}
+		bs, err := fresh.ListFleetBoxes("production")
+		if err != nil || bs[0].DrainingSince != 123 {
+			t.Fatal(bs, err)
+		}
+		fresh.Close()
+	}
+}
+func TestManagedRegistryRoundTrip(t *testing.T) {
+	for _, remote := range []bool{false, true} {
+		t.Run(map[bool]string{false: "local", true: "remote"}[remote], func(t *testing.T) {
+			var r *Registry
+			if remote {
+				r, _ = remoteTestRegistry(t)
+			} else {
+				r = openTestRegistry(t)
+			}
+			f := Fleet{Name: "production", Account: "owner", Bucket: "bucket", Managed: true}
+			if ok, e := r.CreateFleet(f); e != nil || !ok {
+				t.Fatal(ok, e)
+			}
+			for _, other := range []Fleet{{Name: f.Name, Account: "foreign", Bucket: "stolen"}, {Name: f.Name, Account: f.Account, Bucket: "overwrite"}} {
+				if e := r.UpsertFleet(other); e != nil {
+					t.Fatal(e)
+				}
+			}
+			got, e := r.GetFleet(f.Name)
+			if e != nil || !got.Managed || got.Account != f.Account || got.Bucket != f.Bucket {
+				t.Fatal(got, e)
+			}
+			all, e := r.ListFleets()
+			if e != nil || len(all) != 1 || !all[0].Managed {
+				t.Fatal(all, e)
+			}
+		})
+	}
+}
+
+func TestManagedRegistryPreparationMethods(t *testing.T) {
+	for _, remote := range []bool{false, true} {
+		t.Run(map[bool]string{false: "local", true: "remote"}[remote], func(t *testing.T) {
+			var r *Registry
+			if remote {
+				r, _ = remoteTestRegistry(t)
+			} else {
+				r = openTestRegistry(t)
+			}
+			r.CreateFleet(Fleet{Name: "production", Account: "owner", Managed: true})
+			for _, account := range []string{"foreign", ""} {
+				if ok, e := r.DeleteEmptyManagedFleet("production", account); e != nil || ok {
+					t.Fatal("foreign delete", ok, e)
+				}
+				if ok, e := r.SetManagedFleetBucket("production", account, "bucket"); e != nil || ok {
+					t.Fatal("foreign update", ok, e)
+				}
+			}
+			if e := r.SetFleetSecretsKey("production", "pub", "fingerprint", "member", 123); e != nil {
+				t.Fatal(e)
+			}
+			before, _ := r.GetFleet("production")
+			if ok, e := r.SetManagedFleetBucket("production", "owner", "bucket"); e != nil || !ok {
+				t.Fatal(ok, e)
+			}
+			after, _ := r.GetFleet("production")
+			before.Bucket = "bucket"
+			if *before != *after {
+				t.Fatalf("changed fields %+v %+v", before, after)
+			}
+			if ok, e := r.SetManagedFleetBucket("production", "owner", "other"); e != nil || ok {
+				t.Fatal("bucket drift", ok, e)
+			}
+			if ok, e := r.DeleteEmptyManagedFleet("production", "owner"); e != nil || ok {
+				t.Fatal("deleted prepared", ok, e)
+			}
+			r.CreateFleet(Fleet{Name: "empty", Account: "owner", Managed: true})
+			if ok, e := r.DeleteEmptyManagedFleet("empty", "owner"); e != nil || !ok {
+				t.Fatal(ok, e)
+			}
+			r.CreateFleet(Fleet{Name: "boxes", Account: "owner", Managed: true})
+			mustAddBox(t, r, "boxes", "box-1")
+			if ok, e := r.DeleteEmptyManagedFleet("boxes", "owner"); e != nil || ok {
+				t.Fatal("deleted with box", ok, e)
+			}
+			r.CreateFleet(Fleet{Name: "byo", Account: "owner"})
+			if ok, e := r.DeleteEmptyManagedFleet("byo", "owner"); e != nil || ok {
+				t.Fatal("deleted BYO", ok, e)
+			}
+			if ok, e := r.SetManagedFleetBucket("byo", "owner", "bucket"); e != nil || ok {
+				t.Fatal("updated BYO", ok, e)
+			}
+		})
+	}
+}
+
+func TestManagedUpsertPreservesBYOOwnerUpdates(t *testing.T) {
+	for _, remote := range []bool{false, true} {
+		t.Run(map[bool]string{false: "local", true: "remote"}[remote], func(t *testing.T) {
+			var r *Registry
+			if remote {
+				r, _ = remoteTestRegistry(t)
+			} else {
+				r = openTestRegistry(t)
+			}
+			original := Fleet{Name: "production", Account: "owner", Bucket: "old-data"}
+			if err := r.UpsertFleet(original); err != nil {
+				t.Fatal(err)
+			}
+			before, err := r.Fingerprint()
+			if err != nil {
+				t.Fatal(err)
+			}
+			replacement := Fleet{Name: original.Name, Account: "new-owner", Bucket: "new-data"}
+			if err = r.UpsertFleet(replacement); err != nil {
+				t.Fatal(err)
+			}
+			got, err := r.GetFleet(original.Name)
+			if err != nil || got.Account != replacement.Account || got.Bucket != replacement.Bucket || got.Managed {
+				t.Fatal("BYO update lost", got, err)
+			}
+			after, err := r.Fingerprint()
+			if err != nil || before == after {
+				t.Fatal("owner change did not bump fingerprint", err)
+			}
+			replacement.Managed = true
+			replacement.Account = "foreign"
+			if err = r.UpsertFleet(replacement); err != nil {
+				t.Fatal(err)
+			}
+			got, err = r.GetFleet(original.Name)
+			if err != nil || got.Account != "new-owner" || got.Managed {
+				t.Fatal("upsert converted BYO to managed", got, err)
+			}
+		})
+	}
+}

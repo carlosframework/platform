@@ -1061,7 +1061,7 @@ func (s *Server) systemStatusPointers(ctx context.Context, pointers map[string]a
 	}
 	reads := make([]read, len(channels))
 	forEachLimit(len(channels), len(channels), func(i int) {
-		p, _, err := release.GetSystemPointer(ctx, s.cfg.Releases, s.cfg.ReleasePub, release.SystemComponentRouter, channels[i])
+		p, err := s.observeSystemPointer(ctx, channels[i])
 		reads[i] = read{p, err}
 	})
 	var stable *release.SystemPointer
@@ -1089,4 +1089,14 @@ func (s *Server) systemStatusPointers(ctx context.Context, pointers map[string]a
 		}
 	}
 	return stable
+}
+
+// observeSystemPointer verifies the current router pointer without retaining
+// it across observations. Managed readiness shares it only within one pass.
+func (s *Server) observeSystemPointer(ctx context.Context, channel string) (*release.SystemPointer, error) {
+	if s.cfg.Releases == nil {
+		return nil, os.ErrNotExist
+	}
+	p, _, err := release.GetSystemPointer(ctx, s.cfg.Releases, s.cfg.ReleasePub, release.SystemComponentRouter, channel)
+	return p, err
 }

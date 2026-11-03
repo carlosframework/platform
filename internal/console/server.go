@@ -39,12 +39,14 @@ import (
 	"github.com/carlosframework/platform/internal/applog"
 	"github.com/carlosframework/platform/internal/apppolicy"
 	"github.com/carlosframework/platform/internal/boxid"
+	"github.com/carlosframework/platform/internal/compute"
 	"github.com/carlosframework/platform/internal/dbreads"
 	"github.com/carlosframework/platform/internal/dnsrec"
 	"github.com/carlosframework/platform/internal/domainreg"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/economics"
 	"github.com/carlosframework/platform/internal/edgesfile"
+	"github.com/carlosframework/platform/internal/fleetstore"
 	"github.com/carlosframework/platform/internal/geo"
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostops"
@@ -623,7 +625,10 @@ type Config struct {
 	// AlertSealKeyPath is the connector seal's key file (alertseal.go,
 	// fleet alerts spec §5.1): beside console.db, never inside it, so a
 	// replica or backup of the database alone cannot open a Slack URL.
-	AlertSealKeyPath string
+	AlertSealKeyPath  string
+	ManagedCompute    compute.Provisioner
+	ManagedStorage    fleetstore.Provisioner
+	ManagedDeployment string
 	// AlertEngineBeatPath is the beat file the alert engine replaces after
 	// each pass (alertwatch.go), which the console box's agent watches as
 	// CARLOS_ALERT_ENGINE_BEAT (fleet alerts spec §8). "" writes none
@@ -984,6 +989,9 @@ type Config struct {
 
 // Server is the console's http.Handler.
 type Server struct {
+	managed        managedConfigState
+	managedWorker  managedWorkerState
+	managedExtra   managedExtraChecks
 	pdfTimeout     time.Duration
 	pdfIdleTimeout time.Duration
 	pdfLimiter     *pdfLimiter
@@ -1714,6 +1722,7 @@ func normalizeDelegationZone(raw string) string {
 // NewServer wires a server over an opened Store, loading (or minting) the
 // console's Keymail signing key.
 func NewServer(cfg Config, st *Store) (*Server, error) {
+	st.managedRegistry = managedRegistryPath(cfg.Registry)
 	if cfg.PDFLimits == (pdfLimits{}) {
 		cfg.PDFLimits, _ = parsePDFLimits("")
 	}
@@ -2133,6 +2142,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// label-aware SigningCertURL host check, and a verified signature,
 	// all run before any field of the message is trusted.
 	s.registerRoute("POST /api/ses/events", s.handleSESEvents)
+	s.registerRoute("POST /api/fleet/enrol", s.handleManagedEnrol)
 	// The box door of interactive sessions (apiinteractivebox.go, rootfs
 	// apps spec §5.10): no console principal either. The box that owns a
 	// session's instance proves itself with the session's own token from

@@ -333,6 +333,7 @@ func retryAfter(w http.ResponseWriter, d time.Duration) {
 // cliLimits is the set of limiters the CLI endpoints share, hung off the
 // Server so a test gets a fresh set per fixture.
 type cliLimits struct {
+	managedEnrolIP, managedEnrolGlobal                                      *rateLimiter
 	start, poll, pollIP, guessAddr, guessIP, write, ship, instances, create *rateLimiter
 	// db is the `carlos db` door's own budget, keyed by token (cliDBBurst,
 	// apidb.go): a restore is dozens of reads, a different shape from the
@@ -368,9 +369,11 @@ type cliLimits struct {
 
 func newCLILimits() *cliLimits {
 	return &cliLimits{
-		start:  newRateLimiter(cliStartBurst, cliRateWindow),
-		poll:   newRateLimiter(cliPollBurst, cliRateWindow),
-		pollIP: newRateLimiter(cliPollIPBurst, cliRateWindow),
+		managedEnrolIP:     newRateLimiter(60, time.Minute),
+		managedEnrolGlobal: newRateLimiter(600, time.Minute),
+		start:              newRateLimiter(cliStartBurst, cliRateWindow),
+		poll:               newRateLimiter(cliPollBurst, cliRateWindow),
+		pollIP:             newRateLimiter(cliPollIPBurst, cliRateWindow),
 		// Wrong codes are counted against the signed-in ADDRESS and the client
 		// IP, never the session token: a session is re-minted by signing in
 		// again, so a token-keyed counter is one the attacker resets at will.
@@ -985,7 +988,10 @@ func (s *Server) registerCLIRoutes() {
 	// act, and no service role reaches it — the same escalation cut as the
 	// mint door above. Pinned by TestNoRoleReachesAMintFleetOrPolicyDoor.
 	s.cliRoute("POST /api/cli/fleets/{account}/new", svcrole.Set{}, s.handleAPIFleetNew)
+	s.cliRoute("POST /api/cli/fleets/{account}/managed-plan", svcrole.Set{}, s.handleAPIManagedFleetPlan)
+	s.cliRoute("POST /api/cli/fleets/{account}/{fleet}/managed-boxes", svcrole.Set{}, s.handleAPIManagedFleetAdd)
 	s.cliRoute("GET /api/cli/fleets/{account}", svcrole.Set{}, s.handleAPIFleetList)
+	s.cliRoute("GET /api/cli/fleets/{account}/{fleet}", svcrole.Set{}, s.handleAPIFleetShow)
 	s.cliRoute("POST /api/cli/fleets/{account}/{fleet}/boxes", svcrole.Set{}, s.handleAPIFleetAddBox)
 	s.cliRoute("POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/rotate", svcrole.Set{}, s.handleAPIFleetRotateBox)
 	s.cliRoute("POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/detach", svcrole.Set{}, s.handleAPIFleetDetachBox)
@@ -1127,7 +1133,10 @@ func (s *Server) registerCLIRoutes() {
 	// The update doors want an OWNER of the ops account or an address on
 	// CARLOS_SYSTEM_OPERATORS, with upload the owner's alone
 	// (apiSystemRoller); the antivirus doors want an address on
-	// CARLOS_STORE_OPERATORS (apiSystemOperator).
+	// CARLOS_STORE_OPERATORS (apiSystemOperator). Managed fleet settings require
+	// a configured system operator, without the ops-owner exception.
+	s.cliRoute("GET /api/cli/system/managed-fleets", svcrole.Set{}, s.handleAPISystemManagedGet)
+	s.cliRoute("PUT /api/cli/system/managed-fleets", svcrole.Set{}, s.handleAPISystemManagedSet)
 	s.cliRoute("GET /api/cli/system/status", svcrole.Set{}, s.handleAPISystemStatus)
 	s.cliRoute("POST /api/cli/system/update", svcrole.Set{}, s.handleAPISystemUpdate)
 	s.cliRoute("GET /api/cli/system/jobs/{id}", svcrole.Set{}, s.handleAPISystemJob)

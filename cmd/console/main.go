@@ -689,6 +689,9 @@ func serve() {
 		go recordViewBackstopLoop(context.Background(), v)
 		edgesWatch = w
 	}
+	if err := srv.SetManagedConfigWatch(context.Background(), edgesWatch); err != nil {
+		log.Printf("console: managed configuration: %v", err)
+	}
 	// The region labels' name map (region labels spec §3.2): one edges read
 	// at start, then at most every 10 minutes on a generation change, else
 	// every 30 (±10%).
@@ -816,6 +819,7 @@ func serve() {
 	// and draining boxes, and pause with an alert while a fleet box is below
 	// the label floor. Off on a host-claim console.
 	go srv.RunClaimWorker(context.Background(), "FleetRelabel")
+	go srv.RunClaimWorker(context.Background(), "ManagedFleets")
 	addr := envOr("CONSOLE_ADDR", "127.0.0.1:8090")
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {

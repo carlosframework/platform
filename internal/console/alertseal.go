@@ -3,7 +3,9 @@ package console
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hkdf"
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -37,7 +39,23 @@ type connectorSeal struct {
 // opened. An existing file that cannot be read, or holds anything but 32
 // bytes, is an error and is left untouched.
 func openConnectorSeal(path string) (seal *connectorSeal, created bool, err error) {
-	key, err := os.ReadFile(path)
+	key, created, err := loadConnectorSealKey(path)
+	if err != nil {
+		return nil, false, err
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, false, err
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, false, err
+	}
+	return &connectorSeal{aead: aead}, created, nil
+}
+
+func loadConnectorSealKey(path string) (key []byte, created bool, err error) {
+	key, err = os.ReadFile(path)
 	if os.IsNotExist(err) {
 		key, err = createAlertSealKey(path)
 		if errors.Is(err, fs.ErrExist) {
@@ -54,15 +72,16 @@ func openConnectorSeal(path string) (seal *connectorSeal, created bool, err erro
 	if len(key) != alertSealKeyLen {
 		return nil, false, fmt.Errorf("alert seal key %s: %d bytes, want %d", path, len(key), alertSealKeyLen)
 	}
-	block, err := aes.NewCipher(key)
+	return key, created, nil
+}
+
+func openManagedEnrolKey(path string) ([]byte, bool, error) {
+	key, created, err := loadConnectorSealKey(path)
 	if err != nil {
 		return nil, false, err
 	}
-	aead, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, false, err
-	}
-	return &connectorSeal{aead: aead}, created, nil
+	derived, err := hkdf.Key(sha256.New, key, nil, "managed-enrol", 32)
+	return derived, created, err
 }
 
 // createAlertSealKey writes a fresh key to path with O_EXCL, so it can never
