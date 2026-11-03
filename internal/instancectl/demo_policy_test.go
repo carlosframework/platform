@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"github.com/carlosframework/platform/internal/registry"
-	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -185,20 +184,60 @@ func TestDemoPolicyNamespaceReadback(t *testing.T) {
 	}
 }
 
-func TestDemoOrdinaryRootRefusesMarkedStart(t *testing.T) {
-	for _, gen := range []string{"", "&gen=7"} {
-		for _, marker := range []registry.Route{{DemoID: "id"}, {DemoHost: "shop.example.com"}, {DemoLifetime: "life"}, {DemoExpiresAt: 1}} {
-			s := &Server{HostDemo: func(string) (*registry.Route, error) { return &marker, nil }}
-			reached := false
-			handler := s.demoHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { reached = true; w.WriteHeader(204) }))
-			w := httptest.NewRecorder()
-			handler.ServeHTTP(w, httptest.NewRequest("POST", "/start?host=shop.example.com&role=run"+gen, nil))
-			if w.Code != 409 || reached {
-				t.Fatalf("ordinary root accepted demo: status=%d reached=%v", w.Code, reached)
-			}
+func TestDemoOrdinaryRootStartUsesExistingRead(t *testing.T) {
+	for _, tc := range startPathCases() {
+		if !strings.HasPrefix(tc.path, "/start?") {
+			continue
+		}
+		for _, readFailure := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/readFailure=%v", tc.name, readFailure), func(t *testing.T) {
+				ctl := tc.ctl()
+				extraReads, existingReads := 0, 0
+				status, body, _ := runStartPath(t, tc, ctl, func(s *Server) {
+					s.HostDemo = func(string) (*registry.Route, error) {
+						extraReads++
+						if readFailure {
+							return nil, errors.New("registry unavailable")
+						}
+						return &registry.Route{}, nil
+					}
+					s.Egress = startPathAsserter((&egressLayer{next: ctl.run}).run, func(context.Context, string) (EgressPolicy, error) {
+						existingReads++
+						if readFailure {
+							return EgressPolicy{}, errors.New("registry unavailable")
+						}
+						return EgressPolicy{}, nil
+					})
+				})
+				if status != 200 || extraReads != 0 || existingReads != 1 {
+					t.Fatalf("status=%d extra reads=%d existing reads=%d body=%s", status, extraReads, existingReads, body)
+				}
+			})
 		}
 	}
 }
+
+func TestDemoOrdinaryRootRefusesMarkedStart(t *testing.T) {
+	for _, tc := range startPathCases() {
+		if !strings.HasPrefix(tc.path, "/start?") {
+			continue
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			ctl := tc.ctl()
+			status, body, _ := runStartPath(t, tc, ctl, func(s *Server) {
+				s.HostDemo = func(string) (*registry.Route, error) {
+					t.Error("extra demo registry read")
+					return nil, nil
+				}
+				s.Egress = startPathAsserter((&egressLayer{next: ctl.run}).run, staticSource(EgressPolicy{Closed: "DEMO-POLICY"}, nil))
+			})
+			if status != 502 || !strings.Contains(body, "DEMO-POLICY") || callIndex(strings.Split(ctl.joined(), "\n"), tc.start) >= 0 {
+				t.Fatalf("former-demo root: status=%d body=%s calls=%s", status, body, ctl.joined())
+			}
+		})
+	}
+}
+
 func TestDemoReadyReportsRootMode(t *testing.T) {
 	for _, mode := range []bool{false, true} {
 		s := &Server{DemoBox: mode, probed: true, report: ProbeReport{Ready: true}}

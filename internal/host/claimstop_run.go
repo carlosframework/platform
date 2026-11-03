@@ -191,6 +191,9 @@ func instanceRegistryHostRuntime(host string) (string, error) {
 	if row == nil {
 		return "", os.ErrNotExist
 	}
+	if row.IsDemo() {
+		return "", demo.ErrPolicy
+	}
 	return row.Runtime, nil
 }
 

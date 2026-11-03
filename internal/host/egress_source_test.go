@@ -918,3 +918,21 @@ func TestRootEgressReadsARegistryWithoutTheHAColumn(t *testing.T) {
 	}
 	wantPolicy(t, readPolicy(t, testEgressSource(t, dd, clock.Now), "shop-a.example.com"), instancectl.EgressPolicy{Allow: []string{"10.0.5.20"}})
 }
+
+func TestRegistryEgressSourceRefusesFormerDemo(t *testing.T) {
+	for _, marker := range []registry.Route{{DemoID: "id"}, {DemoHost: "shop.example.com"}, {DemoLifetime: "life"}, {DemoExpiresAt: 1}} {
+		marker.Host = "shop.example.com"
+		reads := 0
+		src := newRegistrySource(t.TempDir(), time.Now, func() ([]registry.Route, error) {
+			reads++
+			return []registry.Route{marker}, nil
+		}, func(context.Context, ...string) (string, error) {
+			t.Fatal("demo row reached systemd rail")
+			return "", nil
+		})
+		pol, err := src.read(t.Context(), marker.Host)
+		if err != nil || pol.Closed != "DEMO-POLICY" || len(pol.Allow) != 0 || reads != 1 {
+			t.Fatalf("policy=%+v err=%v registry reads=%d", pol, err, reads)
+		}
+	}
+}

@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
+	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/layout"
 	"github.com/carlosframework/platform/internal/provision"
@@ -256,6 +257,10 @@ func (s *registrySource) policyFrom(ctx context.Context, snap *egressSnapshot, h
 	who := func(p instancectl.EgressPolicy) instancectl.EgressPolicy {
 		p.Account, p.App = row.Account, row.App
 		return p
+	}
+	// Ordinary roots reuse this snapshot to refuse former demo rows.
+	if row.IsDemo() {
+		return who(instancectl.EgressPolicy{Closed: demo.ErrPolicy.Error()}), time.Time{}
 	}
 	if strings.TrimSpace(row.EgressAllow) == "" {
 		return who(instancectl.EgressPolicy{}), time.Time{}

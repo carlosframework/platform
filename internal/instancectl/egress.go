@@ -56,6 +56,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/egressaddr"
 	"github.com/carlosframework/platform/internal/provision"
 )
@@ -215,6 +216,12 @@ func (e *EgressAsserter) assert(ctx context.Context, host string, start bool) er
 
 	var rep EgressReport
 	pol, err := e.readSource(ctx, host)
+	// Demo boxes do not use this asserter. On an ordinary root, only a
+	// successful existing registry read adds the demo refusal; read errors
+	// retain the ordinary fallback below.
+	if start && err == nil && pol.Closed == demo.ErrPolicy.Error() {
+		return demo.ErrPolicy
+	}
 	if err != nil {
 		rep.State, rep.Detail = EgressUnreadable, err.Error()
 		cached, ok := e.cached(host)

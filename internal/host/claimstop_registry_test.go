@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
@@ -30,5 +31,31 @@ func TestInstanceRegistryHostAppReusesClaimRegistry(t *testing.T) {
 	}
 	if _, err := reg.List(); err != nil {
 		t.Fatalf("lookup closed shared registry: %v", err)
+	}
+}
+
+func TestInstanceRegistryHostRuntimeRefusesDemo(t *testing.T) {
+	for _, marker := range []registry.Route{{}, {DemoID: "id"}, {DemoHost: "shop.example.com"}, {DemoLifetime: "life"}, {DemoExpiresAt: 1}} {
+		t.Run("marker", func(t *testing.T) {
+			dd := t.TempDir()
+			t.Setenv("CARLOS_DATA_DIR", dd)
+			reg, err := registry.Open(filepath.Join(dd, "registry.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reg.Close()
+			marker.Host, marker.App, marker.Runtime = "shop.example.com", "shop", registry.RuntimeRootfsV1
+			if err := reg.Upsert(marker); err != nil {
+				t.Fatal(err)
+			}
+			runtime, err := instanceRegistryHostRuntime(marker.Host)
+			if marker.IsDemo() {
+				if !errors.Is(err, demo.ErrPolicy) {
+					t.Fatalf("demo runtime=%q err=%v", runtime, err)
+				}
+			} else if err != nil || runtime != marker.Runtime {
+				t.Fatalf("ordinary runtime=%q err=%v", runtime, err)
+			}
+		})
 	}
 }

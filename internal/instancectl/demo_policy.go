@@ -23,14 +23,12 @@ func (s *Server) demoHandler(next http.Handler) http.Handler {
 			http.Error(w, demo.ErrPolicy.Error(), http.StatusForbidden)
 			return
 		}
-		if r.Method == "POST" && r.URL.Path == "/start" && provision.ValidHostShape(r.URL.Query().Get("host")) {
+		if s.DemoBox && r.Method == "POST" && r.URL.Path == "/start" && provision.ValidHostShape(r.URL.Query().Get("host")) {
 			host := r.URL.Query().Get("host")
-			if s.DemoBox {
-				defer s.lockDemo(host)()
-			}
+			defer s.lockDemo(host)()
 			if s.HostDemo != nil {
 				rt, err := s.HostDemo(host)
-				if err != nil || (s.DemoBox && (rt == nil || !rt.IsDemo() || registry.IsHold(rt.Status))) || (!s.DemoBox && rt != nil && rt.IsDemo()) {
+				if err != nil || rt == nil || !rt.IsDemo() || registry.IsHold(rt.Status) {
 					http.Error(w, "DEMO-POLICY", 409)
 					return
 				}

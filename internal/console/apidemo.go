@@ -306,6 +306,7 @@ func (s *Server) handleDemoPublish(w http.ResponseWriter, r *http.Request) {
 	}
 	var err error
 	var update *DemoRow
+	var expiresAt int64
 	// Presence, not validity, selects update. Duplicate or empty credentials
 	// cannot fall through to anonymous create.
 	if auth, present := r.Header["Authorization"]; present {
@@ -340,7 +341,10 @@ func (s *Server) handleDemoPublish(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		update = &row
-		err = s.withDemoLocked(r.Context(), row.ID, func(row DemoRow, _ AppLife) error { return s.store.SpendDemoUpdate(r.Context(), row.ID, time.Now()) })
+		err = s.withDemoLocked(r.Context(), row.ID, func(row DemoRow, life AppLife) error {
+			expiresAt = life.ExpiresAt
+			return s.store.SpendDemoUpdate(r.Context(), row.ID, time.Now())
+		})
 	} else {
 		if err := s.store.CheckDemoLiveCeiling(r.Context(), s.cfg.Demo); err != nil {
 			demoError(w, err)
@@ -413,6 +417,7 @@ func (s *Server) handleDemoPublish(w http.ResponseWriter, r *http.Request) {
 		sum := sha256.Sum256(src.Archive)
 		in := DemoAdmission{Config: s.cfg.Demo, IP: s.clientIP(r), Now: time.Now(), SourceSHA256: sum, Client: r.Header.Get("X-Carlos-Client")}
 		in.job = func(ctx context.Context, tx *sql.Tx, d DemoRow, life AppLife) error {
+			expiresAt = life.ExpiresAt
 			_, err := s.insertDemoJob(ctx, tx, d, life, src)
 			return err
 		}
@@ -429,7 +434,7 @@ func (s *Server) handleDemoPublish(w http.ResponseWriter, r *http.Request) {
 		demoError(w, err)
 		return
 	}
-	response := map[string]any{"jobId": job.ID, "name": row.Name, "statusUrl": strings.TrimRight(s.cfg.Origin, "/") + "/api/demo/jobs/" + job.ID, "expiresAt": row.CreatedAt + 86400}
+	response := map[string]any{"jobId": job.ID, "name": row.Name, "statusUrl": strings.TrimRight(s.cfg.Origin, "/") + "/api/demo/jobs/" + job.ID, "expiresAt": expiresAt}
 	if update == nil {
 		response["claimAvailable"] = false
 		response["claimToken"] = identity.Token

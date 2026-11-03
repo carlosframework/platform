@@ -1313,6 +1313,11 @@ func TestDemoAnonymousWireContract(t *testing.T) {
 				if _, err := s.store.db.Exec(`UPDATE demo_apps SET active_job_id='' WHERE demo_id=?`, d.ID); err != nil {
 					t.Fatal(err)
 				}
+				// Keep the stored expiry unchanged, but make recomputing it from
+				// creation time give a different answer for the update reply.
+				if _, err := s.store.db.Exec(`UPDATE demo_apps SET created_at=created_at-60 WHERE demo_id=?`, d.ID); err != nil {
+					t.Fatal(err)
+				}
 			}
 		})
 	}
