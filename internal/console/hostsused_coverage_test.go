@@ -8,7 +8,12 @@ package console
 
 import (
 	"context"
+	"fmt"
+	"math/rand"
 	"net/http"
+	"os"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -250,4 +255,416 @@ func TestCoverageRefusalReadsOneSnapshot(t *testing.T) {
 	if counter.lists != 1 || counter.gets > len(files) {
 		t.Fatalf("reads = %d lists, %d gets, want 1 list and at most %d gets", counter.lists, counter.gets, len(files))
 	}
+}
+
+// TestNewFleetRecordedAtFirstBox (#519): once active, a fleet created since
+// activation is recorded at its first add-box, examined with its bucket and
+// that box as its targets, so an app can be created placed on it and a
+// data-kind create there passes S4, with the console serving. Its next
+// add-box is N9, and the record survives a console start.
+func TestNewFleetRecordedAtFirstBox(t *testing.T) {
+	fx, token := placeFixture(t, "code-new-fleet")
+	activeAsNow(t, fx.srv)
+	if status, body := postJSON(t, fleetsURL(fx, fx.sqid)+"/new", map[string]string{"name": "classic", "bucket": "classic-data"}, token); status != http.StatusOK {
+		t.Fatalf("create fleet = %d %v", status, body)
+	}
+	if ref := fx.srv.hostsTargetRefusal(context.Background(), "fleet/classic"); ref == nil {
+		t.Fatal("a create on a new fleet with no box was admitted")
+	}
+	add := func(label string) (int, map[string]any) {
+		return postJSON(t, fleetsURL(fx, fx.sqid)+"/classic/boxes", map[string]string{"label": label}, token)
+	}
+	if status, out := add("box-1"); status != http.StatusOK {
+		t.Fatalf("first add-box on a new fleet = %d %v, want 200", status, out)
+	}
+	check := func(when string) {
+		t.Helper()
+		st, err := fx.srv.hostsState(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Mode != provision.HostsModeActive || !slices.Contains(st.Examined, "fleet:classic") || !slices.Contains(st.Examined, "fleet:pi") {
+			t.Fatalf("%s: state = %+v, want active with classic and pi examined", when, st)
+		}
+		if got, want := st.FleetTargets["fleet:classic"], []string{"box:fleet/classic/box-1", "bucket:classic-data"}; !slices.Equal(got, want) {
+			t.Fatalf("%s: classic's targets = %v, want %v", when, got, want)
+		}
+		if _, ok := st.FleetTargets["fleet:pi"]; !ok {
+			t.Fatalf("%s: pi's targets were dropped: %+v", when, st.FleetTargets)
+		}
+		if ref := fx.srv.gateDataCreate(context.Background(), "x.go.tito.io", "fleet/classic"); ref != nil {
+			t.Fatalf("%s: a data-kind create on the recorded fleet = %+v, want admitted", when, ref)
+		}
+	}
+	check("recorded")
+	if status, out := add("box-2"); status != http.StatusConflict || out["error"] != msgFleetInventoried("classic") {
+		t.Fatalf("second add-box = %d %v, want 409 N9", status, out)
+	}
+	if got := activeFleetBoxes(t, fx, "classic"); !slices.Equal(got, []string{"box-1"}) {
+		t.Fatalf("active boxes = %v, want [box-1]", got)
+	}
+	status, _, out := rawReq(t, http.MethodPost, fx.ts.URL+"/api/cli/apps/"+fx.sqid+"/new", token, `{"name":"placed","place":"fleet/classic"}`)
+	if status != http.StatusOK && status != http.StatusCreated {
+		t.Fatalf("app create placed on the recorded fleet = %d %s, want it created", status, out)
+	}
+	// A console start reads the same record.
+	fx.srv.hosts.reset()
+	fx.srv.hosts.mu.Lock()
+	fx.srv.hosts.verified = true
+	fx.srv.hosts.mu.Unlock()
+	check("after a start")
+}
+
+// TestNewFleetNotRecorded: a new fleet's first add-box leaves it
+// unrecorded, as before #519, when its bucket is a closed fleet's (never
+// scanned) and before the history is active; a write of the mode that
+// fails adds no box, and the retry adds and records it.
+func TestNewFleetNotRecorded(t *testing.T) {
+	newFleet := func(t *testing.T, code, bucket string) (*consoleFixture, func(string) (int, map[string]any)) {
+		fx, token := placeFixture(t, code)
+		if status, body := postJSON(t, fleetsURL(fx, fx.sqid)+"/new", map[string]string{"name": "classic", "bucket": bucket}, token); status != http.StatusOK {
+			t.Fatalf("create fleet = %d %v", status, body)
+		}
+		return fx, func(label string) (int, map[string]any) {
+			return postJSON(t, fleetsURL(fx, fx.sqid)+"/classic/boxes", map[string]string{"label": label}, token)
+		}
+	}
+	unrecorded := func(t *testing.T, fx *consoleFixture) {
+		t.Helper()
+		st, err := fx.srv.hostsState(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if slices.Contains(st.Examined, "fleet:classic") || st.FleetTargets["fleet:classic"] != nil {
+			t.Fatalf("classic was recorded: %+v", st)
+		}
+		if ref := fx.srv.hostsTargetRefusal(context.Background(), "fleet/classic"); st.Mode == provision.HostsModeActive && ref == nil {
+			t.Fatal("a create on the unrecorded fleet was admitted")
+		}
+	}
+	t.Run("closed bucket", func(t *testing.T) {
+		fx, add := newFleet(t, "code-new-fleet-closed", "pi-fleet-data")
+		st, err := HostsActivation{Releases: fx.srv.cfg.Releases, Registry: fx.srv.cfg.Registry}.Roster(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		delete(st.Fleets, "fleet:classic") // as if created since
+		forceHostsState(t, fx.srv, provision.HostsState{Mode: provision.HostsModeActive, Closed: []string{"fleet:pi"}, FleetTargets: st.Fleets, RegionTargets: []string{}})
+		for _, label := range []string{"box-1", "box-2"} {
+			if status, out := add(label); status != http.StatusOK {
+				t.Fatalf("add-box %s = %d %v, want 200", label, status, out)
+			}
+		}
+		unrecorded(t, fx)
+	})
+	t.Run("not active", func(t *testing.T) {
+		fx, add := newFleet(t, "code-new-fleet-incomplete", "classic-data")
+		if status, out := add("box-1"); status != http.StatusOK {
+			t.Fatalf("add-box = %d %v, want 200", status, out)
+		}
+		unrecorded(t, fx)
+	})
+	t.Run("write fails", func(t *testing.T) {
+		fx, add := newFleet(t, "code-new-fleet-write", "classic-data")
+		bucket := wrapBucket(fx)
+		st, err := HostsActivation{Releases: fx.srv.cfg.Releases, Registry: fx.srv.cfg.Registry}.Roster(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		delete(st.Fleets, "fleet:classic")
+		forceHostsState(t, fx.srv, provision.HostsState{Mode: provision.HostsModeActive, Examined: []string{"fleet:pi"}, FleetTargets: st.Fleets, RegionTargets: []string{}})
+		bucket.setHook(failNth("put", provision.HostsModeKey, 1, false))
+		if status, out := add("box-1"); status != http.StatusServiceUnavailable || out["error"] != msgFleetBoxNotAdded {
+			t.Fatalf("add-box with the mode write failing = %d %v, want 503", status, out)
+		}
+		bucket.setHook(nil)
+		if got := activeFleetBoxes(t, fx, "classic"); len(got) != 0 {
+			t.Fatalf("active boxes after the failed write = %v, want none", got)
+		}
+		unrecorded(t, fx)
+		if status, out := add("box-1"); status != http.StatusOK {
+			t.Fatalf("retried add-box = %d %v, want 200", status, out)
+		}
+		if got := activeFleetBoxes(t, fx, "classic"); !slices.Equal(got, []string{"box-1"}) {
+			t.Fatalf("active boxes after the retry = %v, want [box-1]", got)
+		}
+		if ref := fx.srv.gateDataCreate(context.Background(), "x.go.tito.io", "fleet/classic"); ref != nil {
+			t.Fatalf("a data-kind create after the retry = %+v, want admitted", ref)
+		}
+	})
+}
+
+// modeFaults is a store whose writes of the mode can fail before they
+// land, land with the reply lost, or be held and land later (after a read
+// of the old value, or never), as an outstanding PUT can.
+type modeFaults struct {
+	release.Store
+	rng  *rand.Rand
+	on   bool
+	held *heldPut
+}
+
+type heldPut struct {
+	body    []byte
+	ifMatch string
+}
+
+func (s *modeFaults) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
+	if key != provision.HostsModeKey || !s.on {
+		return s.Store.Put(ctx, key, body, ifMatch)
+	}
+	switch s.rng.Intn(5) {
+	case 0: // fails before it lands
+		return "", errBucketDown
+	case 1: // lands, the reply lost
+		s.Store.Put(ctx, key, body, ifMatch)
+		return "", errBucketDown
+	case 2: // outstanding
+		if s.held == nil {
+			s.held = &heldPut{body: slices.Clone(body), ifMatch: ifMatch}
+			return "", errBucketDown
+		}
+	}
+	return s.Store.Put(ctx, key, body, ifMatch)
+}
+
+func (s *modeFaults) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if key != provision.HostsModeKey || s.held == nil {
+		return s.Store.Get(ctx, key)
+	}
+	switch s.rng.Intn(3) {
+	case 0: // lands before the read
+		s.land(ctx)
+		return s.Store.Get(ctx, key)
+	case 1: // the read sees the old value, then it lands
+		b, e, err := s.Store.Get(ctx, key)
+		s.land(ctx)
+		return b, e, err
+	}
+	return s.Store.Get(ctx, key)
+}
+
+// land commits the held write as its PUT would: on its own ETag, so a
+// write that landed since makes it lose.
+func (s *modeFaults) land(ctx context.Context) {
+	h := s.held
+	s.held = nil
+	s.Store.Put(ctx, provision.HostsModeKey, h.body, h.ifMatch)
+}
+
+// boxFaults is a registry whose box adds can fail before or after they
+// land.
+type boxFaults struct {
+	consoleRegistry
+	rng *rand.Rand
+	on  bool
+}
+
+func (r *boxFaults) AddFleetBox(b registry.FleetBox) error {
+	if r.on {
+		switch r.rng.Intn(5) {
+		case 0:
+			return errBucketDown
+		case 1:
+			if err := r.consoleRegistry.AddFleetBox(b); err != nil {
+				return err
+			}
+			return errBucketDown
+		}
+	}
+	return r.consoleRegistry.AddFleetBox(b)
+}
+
+// TestNewFleetEnrollmentSimulation (Paul's ruling on Astra r2, 2026-11-02):
+// a new fleet's first add-box under every ordering of mode-write and
+// box-add faults, retries with the same or another label, and console
+// starts. Every step: an add that answers success has its box recorded,
+// and a recorded fleet's active boxes are all its recorded targets (no
+// create is stuck behind S4). Once the faults stop: the same add-box
+// again (the first-box label, or any label while unrecorded) leaves the
+// fleet recorded with an active box and a data-kind create admitted,
+// with no offline cycle. CARLOS_SIM_SEEDS runs more seeds.
+func TestNewFleetEnrollmentSimulation(t *testing.T) {
+	fx, _ := placeFixture(t, "code-new-fleet-sim")
+	activeAsNow(t, fx.srv)
+	ctx := context.Background()
+	base := fx.srv.cfg.Releases
+	creg, err := openRegistry(fx.srv.cfg.Registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seeds := 150
+	if n, err := strconv.Atoi(os.Getenv("CARLOS_SIM_SEEDS")); err == nil && n > 0 {
+		seeds = n
+	}
+	start := func() {
+		fx.srv.hosts.reset()
+		fx.srv.hosts.mu.Lock()
+		fx.srv.hosts.verified = true // the start-up check's own tests are elsewhere
+		fx.srv.hosts.mu.Unlock()
+	}
+	for seed := 0; seed < seeds; seed++ {
+		rng := rand.New(rand.NewSource(int64(seed)))
+		store := &modeFaults{Store: base, rng: rng, on: true}
+		reg := &boxFaults{consoleRegistry: creg, rng: rng, on: true}
+		fx.srv.cfg.Releases = store
+		start()
+		fl := registry.Fleet{Name: fmt.Sprintf("sim-%d", seed), Account: fx.sqid, Bucket: fmt.Sprintf("sim-%d-data", seed)}
+		if _, err := creg.CreateFleet(fl); err != nil {
+			t.Fatal(err)
+		}
+		key := "fleet:" + fl.Name
+		check := func(step string) {
+			t.Helper()
+			st, _, err := provision.ReadHostsState(ctx, base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Contains(st.Examined, key) {
+				return
+			}
+			boxes, err := creg.ListFleetBoxes(fl.Name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, b := range boxes {
+				if b.Status == "active" && !slices.Contains(st.FleetTargets[key], "box:fleet/"+fl.Name+"/"+b.Label) {
+					t.Fatalf("seed %d %s: active box %s of recorded %s is not a recorded target %v", seed, step, b.Label, fl.Name, st.FleetTargets[key])
+				}
+			}
+		}
+		add := func(step, label string) bool {
+			t.Helper()
+			box := registry.FleetBox{Fleet: fl.Name, Label: label, TokenHash: fmt.Sprintf("%064x", rng.Int63()), Status: "active"}
+			ref, err := fx.srv.addFleetBoxRecorded(ctx, reg, fl, box)
+			ok := ref == nil && err == nil
+			if ok {
+				st, _, rerr := provision.ReadHostsState(ctx, base)
+				if rerr != nil {
+					t.Fatal(rerr)
+				}
+				if !slices.Contains(st.FleetTargets[key], "box:fleet/"+fl.Name+"/"+label) {
+					t.Fatalf("seed %d %s: add of %s answered success, but it is not recorded: %+v", seed, step, label, st)
+				}
+			}
+			check(step)
+			return ok
+		}
+		for i, n := 0, 1+rng.Intn(6); i < n; i++ {
+			if rng.Intn(4) == 0 {
+				start()
+			}
+			add(fmt.Sprintf("step %d", i), []string{"a", "b"}[rng.Intn(2)])
+		}
+		// The faults stop; an outstanding write lands or never does.
+		store.on, reg.on = false, false
+		if store.held != nil && rng.Intn(2) == 0 {
+			store.land(ctx)
+		}
+		store.held = nil
+		check("settled")
+		if rng.Intn(2) == 0 {
+			start()
+		}
+		// The way back: the same add-box again.
+		for i := 0; i < 2; i++ {
+			st, err := fx.srv.hostsState(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			label := "a"
+			if l, ok := st.FirstBox[key]; ok {
+				label = l
+			}
+			add(fmt.Sprintf("recovery %d", i), label)
+		}
+		st, err := fx.srv.hostsState(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		label := st.FirstBox[key]
+		if !slices.Contains(st.Examined, key) || !slices.Contains(activeFleetBoxes(t, fx, fl.Name), label) {
+			t.Fatalf("seed %d: after recovery %s is %+v with active boxes %v, want it recorded with its first box %q active", seed, fl.Name, st, activeFleetBoxes(t, fx, fl.Name), label)
+		}
+		if ref := fx.srv.gateDataCreate(ctx, fmt.Sprintf("x%d.go.tito.io", seed), "fleet/"+fl.Name); ref != nil {
+			t.Fatalf("seed %d: a data-kind create after recovery = %+v, want admitted", seed, ref)
+		}
+	}
+	fx.srv.cfg.Releases = base
+}
+
+// TestNewFleetLateModeWrite is Astra r2's ordering through the real door:
+// the first mode write is outstanding, the retry's read sees the old value
+// and then it lands. No box is added on a write that errs, so the first
+// label is completed by the same add-box again; another label is N9.
+func TestNewFleetLateModeWrite(t *testing.T) {
+	fx, token := placeFixture(t, "code-new-fleet-late")
+	if status, body := postJSON(t, fleetsURL(fx, fx.sqid)+"/new", map[string]string{"name": "classic", "bucket": "classic-data"}, token); status != http.StatusOK {
+		t.Fatalf("create fleet = %d %v", status, body)
+	}
+	r, err := HostsActivation{Releases: fx.srv.cfg.Releases, Registry: fx.srv.cfg.Registry}.Roster(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(r.Fleets, "fleet:classic")
+	forceHostsState(t, fx.srv, provision.HostsState{Mode: provision.HostsModeActive, Examined: []string{"fleet:pi"}, FleetTargets: r.Fleets, RegionTargets: []string{}})
+	add := func(label string) (int, map[string]any) {
+		return postJSON(t, fleetsURL(fx, fx.sqid)+"/classic/boxes", map[string]string{"label": label}, token)
+	}
+	base := fx.srv.cfg.Releases
+	late := &lateModeWrite{Store: base}
+	fx.srv.cfg.Releases = late
+	if status, out := add("box-1"); status != http.StatusServiceUnavailable {
+		t.Fatalf("add-box with its mode write outstanding = %d %v, want 503", status, out)
+	}
+	if got := activeFleetBoxes(t, fx, "classic"); len(got) != 0 {
+		t.Fatalf("active boxes = %v, want none", got)
+	}
+	// The retry with another label reads the old value; then box-1's
+	// write lands, so this one loses.
+	if status, out := add("box-2"); status != http.StatusServiceUnavailable {
+		t.Fatalf("add-box box-2 as box-1's write lands = %d %v, want 503", status, out)
+	}
+	if status, out := add("box-2"); status != http.StatusConflict || out["error"] != msgFleetInventoried("classic") {
+		t.Fatalf("add-box box-2 once classic is recorded = %d %v, want 409 N9", status, out)
+	}
+	if status, out := add("box-1"); status != http.StatusOK || out["token"] == nil {
+		t.Fatalf("add-box box-1 again = %d %v, want 200 with a token", status, out)
+	}
+	if got := activeFleetBoxes(t, fx, "classic"); !slices.Equal(got, []string{"box-1"}) {
+		t.Fatalf("active boxes = %v, want [box-1]", got)
+	}
+	if status, out := add("box-1"); status != http.StatusConflict {
+		t.Fatalf("add-box box-1 while active = %d %v, want 409", status, out)
+	}
+	if ref := fx.srv.gateDataCreate(context.Background(), "x.go.tito.io", "fleet/classic"); ref != nil {
+		t.Fatalf("a data-kind create = %+v, want admitted", ref)
+	}
+}
+
+// lateModeWrite holds the first write of the mode and answers an error;
+// the next read of the mode returns the old value and then lands it.
+type lateModeWrite struct {
+	release.Store
+	held *heldPut
+	done bool
+}
+
+func (s *lateModeWrite) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
+	if key == provision.HostsModeKey && !s.done {
+		s.done = true
+		s.held = &heldPut{body: slices.Clone(body), ifMatch: ifMatch}
+		return "", errBucketDown
+	}
+	return s.Store.Put(ctx, key, body, ifMatch)
+}
+
+func (s *lateModeWrite) Get(ctx context.Context, key string) ([]byte, string, error) {
+	b, e, err := s.Store.Get(ctx, key)
+	if key == provision.HostsModeKey && s.held != nil {
+		h := s.held
+		s.held = nil
+		s.Store.Put(ctx, key, h.body, h.ifMatch)
+	}
+	return b, e, err
 }

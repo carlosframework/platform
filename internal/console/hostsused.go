@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"slices"
@@ -218,7 +219,7 @@ func (s *Server) hostsTargetRefusal(ctx context.Context, region string) *doorRef
 // hostsCoverageRefusal is the rest of S4 once active: the region's or
 // fleet's targets now are all ones activation scanned (a fleet's or
 // region's target set is fixed once recorded). A box added to a fleet
-// since is refused at its own door (fleetGrowthRefusal); a box that joins
+// since is refused at its own door (addFleetBoxRecorded); a box that joins
 // a region does so from infra, so a create there is refused here until
 // the history is completed again. Targets that cannot be read refuse (S5).
 // It reads the edges files (one snapshot, which also names the place), or
@@ -299,21 +300,110 @@ func (s *Server) gateDataCreate(ctx context.Context, host, region string) *doorR
 	return s.hostsCoverageRefusal(ctx, region)
 }
 
-// fleetGrowthRefusal is the add-box door's check (Paul's ruling on #404):
-// once the history is active, a fleet activation recorded (examined or
-// closed) takes no new or reactivated box. Growing it means invalidating
-// the history, adding the box, and completing the history again. A mode
-// that cannot be read refuses.
-func (s *Server) fleetGrowthRefusal(ctx context.Context, fleet string) *doorRefusal {
-	st, err := s.hostsState(ctx)
+const msgFleetBoxNotAdded = "could not add the box — try again"
+
+// addFleetBoxRecorded is the add-box door's write, with the history's
+// fleet rules around it. Once the history is active:
+//
+//   - A fleet the history recorded (examined or closed) takes no new or
+//     reactivated box (N9, Paul's ruling on #404). Growing it means
+//     invalidating the history, adding the box, and completing the
+//     history again. The one exception is below.
+//   - A fleet the history has not recorded was created since activation
+//     (activation records every fleet on its roster, and refuses a
+//     roster that changed under it). No box of it existed before, so
+//     none can hold its old data, and no record can be placed on it
+//     until it is recorded (S4). Its first add-box records it (#519),
+//     naming the box: the fleet is examined, its targets its bucket, its
+//     boxes so far and this one, and the label is its first box
+//     (HostsState.FirstBox). Its next add-box is N9 like any other.
+//     A bucket a closed fleet also uses was never scanned: the box is
+//     added and the fleet left unrecorded, as before #519, to be
+//     completed offline.
+//
+// The invariant (Paul's ruling on Astra r2, 2026-11-02): the mode is
+// written before the box is added, and a box is never detached here.
+// Two stores are written, the mode and the registry, and the mode write
+// can err and still land, even after a read that says it has not. So a
+// failure to read the mode or the fleet's targets, or to write the mode,
+// answers 503 and leaves the registry as it was; a mode write that errs
+// also forgets the held state, so the next caller reads the store. A
+// recorded fleet's add-box of its first-box label, while no box of that
+// label is active, completes the enrollment: the label's target is already
+// recorded. Whatever failed, the same add-box again finishes it
+// (TestNewFleetEnrollmentSimulation). A registry add that fails answers
+// its error: if it landed with the reply lost, the box is active and
+// recorded, and rotate-token gives it a token.
+//
+// It all runs under the lock every admission takes, so two add-boxes on a
+// new fleet cannot both record it. A mode that cannot be read refuses.
+// err is AddFleetBox's, for the door to tell a duplicate from a failure.
+//
+// What examining at the first box takes on trust (#519, Paul's ruling
+// 2026-11-02 on Astra r1, P1 1): the console never reads a fleet's bucket
+// or boxes, so storage the owner names is examined as new, as anything
+// they copy into an examined fleet's storage later would be. The first
+// box's label stays completable after a detach, on the same terms. A
+// registry restored to a snapshot from before activation is outside it.
+func (s *Server) addFleetBoxRecorded(ctx context.Context, reg consoleRegistry, fl registry.Fleet, box registry.FleetBox) (*doorRefusal, error) {
+	s.hosts.mu.Lock()
+	defer s.hosts.mu.Unlock()
+	if err := s.loadHostsLocked(ctx); err != nil {
+		log.Printf("console: hosts used: read the mode to add a box to fleet %s: %v", fl.Name, err)
+		return &doorRefusal{http.StatusServiceUnavailable, msgFleetBoxNotAdded}, nil
+	}
+	st, key := s.hosts.state, "fleet:"+fl.Name
+	if st.Mode != provision.HostsModeActive {
+		return nil, reg.AddFleetBox(box)
+	}
+	boxes, err := reg.ListFleetBoxes(fl.Name)
 	if err != nil {
-		log.Printf("console: hosts used: read the mode to add a box to fleet %s: %v", fleet, err)
-		return &doorRefusal{http.StatusServiceUnavailable, "could not add the box — try again"}
+		log.Printf("console: hosts used: list fleet %s's boxes: %v", fl.Name, err)
+		return &doorRefusal{http.StatusServiceUnavailable, msgFleetBoxNotAdded}, nil
 	}
-	if st.Mode == provision.HostsModeActive && (slices.Contains(st.Examined, "fleet:"+fleet) || slices.Contains(st.Closed, "fleet:"+fleet)) {
-		return &doorRefusal{http.StatusConflict, msgFleetInventoried(fleet)}
+	active := slices.ContainsFunc(boxes, func(b registry.FleetBox) bool { return b.Label == box.Label && b.Status == "active" })
+	if slices.Contains(st.Examined, key) || slices.Contains(st.Closed, key) {
+		if !slices.Contains(st.Closed, key) && st.FirstBox[key] == box.Label && !active {
+			return nil, reg.AddFleetBox(box)
+		}
+		return &doorRefusal{http.StatusConflict, msgFleetInventoried(fl.Name)}, nil
 	}
-	return nil
+	for _, c := range st.Closed {
+		if ts, ok := st.FleetTargets[c]; !ok || (fl.Bucket != "" && slices.Contains(ts, "bucket:"+fl.Bucket)) {
+			log.Printf("console: hosts used: fleet %s is left unrecorded: its bucket may be %s's, which was closed, not scanned", fl.Name, c)
+			return nil, reg.AddFleetBox(box)
+		}
+	}
+	if active {
+		return nil, reg.AddFleetBox(box) // the duplicate answer, with nothing written
+	}
+	targets, err := rosterFleet(reg, fl)
+	if err != nil {
+		log.Printf("console: hosts used: record new fleet %s: read its targets: %v", fl.Name, err)
+		return &doorRefusal{http.StatusServiceUnavailable, msgFleetBoxNotAdded}, nil
+	}
+	next := st
+	next.Examined = sortedUnique(append(slices.Clone(st.Examined), key))
+	next.FleetTargets = maps.Clone(st.FleetTargets)
+	if next.FleetTargets == nil {
+		next.FleetTargets = map[string][]string{}
+	}
+	next.FleetTargets[key] = sortedUnique(append(targets, "box:fleet/"+fl.Name+"/"+box.Label))
+	next.FirstBox = maps.Clone(st.FirstBox)
+	if next.FirstBox == nil {
+		next.FirstBox = map[string]string{}
+	}
+	next.FirstBox[key] = box.Label
+	etag, err := provision.WriteHostsState(ctx, s.cfg.Releases, next, s.hosts.etag)
+	if err != nil {
+		// It may land yet: read the store next time, never this guess.
+		log.Printf("console: hosts used: record new fleet %s: write the mode: %v (no box added; the next caller reads the mode again)", fl.Name, err)
+		s.hosts.state, s.hosts.etag = provision.HostsState{}, ""
+		return &doorRefusal{http.StatusServiceUnavailable, msgFleetBoxNotAdded}, nil
+	}
+	s.hosts.state, s.hosts.etag = next, etag
+	log.Printf("console: hosts used: fleet %s recorded at its first box %s, targets %v", fl.Name, box.Label, next.FleetTargets[key])
+	return nil, reg.AddFleetBox(box)
 }
 
 // admitDataCreate is a data-kind create door's admission: S5 once
@@ -362,9 +452,8 @@ func (s *Server) invalidateHosts(ctx context.Context, reason string) error {
 		}
 		return err
 	}
-	next := provision.HostsState{Mode: provision.HostsModeInvalidated, Reason: reason, Closed: s.hosts.state.Closed,
-		Examined: s.hosts.state.Examined, FleetTargets: s.hosts.state.FleetTargets, RegionTargets: s.hosts.state.RegionTargets,
-		At: time.Now().UTC()}
+	next := s.hosts.state
+	next.Mode, next.Reason, next.At = provision.HostsModeInvalidated, reason, time.Now().UTC()
 	etag, err := provision.WriteHostsState(ctx, s.cfg.Releases, next, s.hosts.etag)
 	if err == nil {
 		s.hosts.state, s.hosts.etag, s.hosts.latched = next, etag, ""
