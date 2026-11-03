@@ -9,6 +9,11 @@ package console
 // here. The change.* keys below are the plan's drafts for Task 10, declared
 // here because Confirm now and the refusals of this task use them.
 var billingCopy = map[string]string{
+	// Approved by delegation (Luna), 2026-11-03: domain registration Plan 2, slice 1.
+	"button.card": "Add a card",
+	"card.failed": "We could not open the card setup page. Try again later.",
+	"card.hint":   "Save a card for buying domains. Nothing is charged until you buy one.",
+
 	"change.done":      "Your billing change is saved.",
 	"change.pending":   "Your card didn't go through, so nothing changed. Pay from Payment and invoices to finish.",
 	"change.declined":  "Your card was declined, so nothing changed.",

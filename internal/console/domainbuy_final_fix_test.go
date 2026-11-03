@@ -66,7 +66,7 @@ func TestOwnLivePurchaseResumes(t *testing.T) {
 			}
 			f.srv.cfg.DomainCatalog.DailyCap = 1
 			before := len(f.fake.Sent)
-			status, body := buyRequest(t, f, "POST", buyAPIPath(f)+"/purchases", buyToken(t, f), `{"name":"SHOP.COM.","app":"kass"}`)
+			status, body := buyRequest(t, f, "POST", buyAPIPath(f)+"/purchases", buyToken(t, f), `{"name":"SHOP.COM.","app":"kass","currency":"usd","price":1500}`)
 			var got struct {
 				ID       string
 				State    PurchaseState
@@ -88,11 +88,11 @@ func TestOwnLivePurchaseResumes(t *testing.T) {
 func TestOwnLostCheckoutResumes(t *testing.T) {
 	f := newPurchaseFixture(t)
 	f.fake.LoseNextResponse = true
-	p, _, _ := f.srv.startDomainPurchase(context.Background(), f.acct, "kass", "shop.com", purchaseContact(), "buyer")
+	p, _, _ := startQuotedPurchase(f.srv, context.Background(), f.acct, "kass", "shop.com", purchaseContact(), "buyer")
 	if p == nil {
 		t.Fatal("missing journal")
 	}
-	status, body := buyRequest(t, f, "POST", buyAPIPath(f)+"/purchases", buyToken(t, f), `{"name":"shop.com","app":"kass"}`)
+	status, body := buyRequest(t, f, "POST", buyAPIPath(f)+"/purchases", buyToken(t, f), `{"name":"shop.com","app":"kass","currency":"usd","price":1500}`)
 	if status != 200 || !strings.Contains(body, p.ID) || !strings.Contains(body, `"checkout_url":"https://`) {
 		t.Fatalf("resume: %d %s", status, body)
 	}
@@ -125,7 +125,7 @@ func TestCheckoutCancelPageOffersContinue(t *testing.T) {
 	if status != 200 || !strings.Contains(body, `href="`+info.URL+`"`) || !strings.Contains(body, ">continue to payment</a>") {
 		t.Fatalf("missing continue link: status=%d", status)
 	}
-	values := url.Values{"csrf": {sessionToken(t, f.consoleFixture, c)}, "name": {"shop.com"}}
+	values := url.Values{"csrf": {sessionToken(t, f.consoleFixture, c)}, "name": {"shop.com"}, "currency": {"usd"}, "price": {"1500"}}
 	status, loc, _ := postForm(t, c, f.ts.URL+"/a/"+f.acct.Sqid+"/apps/kass/domains/buy", values)
 	if status != 303 || loc != info.URL {
 		t.Fatalf("browser resume: %d %s", status, loc)
@@ -291,7 +291,7 @@ func TestPurchaseRefusalAlertsRateLimited(t *testing.T) {
 			alerts := 0
 			pageDomainPurchase = func(context.Context, string, string, string) error { alerts++; return nil }
 			for _, name := range []string{"shop.com", "other.com", "shop.net", "shop.com"} {
-				_, _, ref := f.srv.startDomainPurchase(context.Background(), f.acct, "kass", name, purchaseContact(), "buyer")
+				_, _, ref := startQuotedPurchase(f.srv, context.Background(), f.acct, "kass", name, purchaseContact(), "buyer")
 				if ref == nil || ref.Status != 503 {
 					t.Fatalf("refusal: %+v", ref)
 				}

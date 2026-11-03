@@ -76,7 +76,7 @@ func printDomainQuote(out io.Writer, q domainQuoteResp) {
 }
 
 func domainsCheck(ctx context.Context, s *apiSession, acct apiAcct, name string, out io.Writer) error {
-	q, err := s.postDomainCheck(ctx, acct, name)
+	q, err := s.postDomainCheck(ctx, acct, name, "")
 	if err != nil {
 		return err
 	}
@@ -102,7 +102,11 @@ func domainsBuy(ctx context.Context, s *apiSession, acct apiAcct, name, app stri
 			return err
 		}
 	}
-	q, err := s.postDomainCheck(ctx, acct, name)
+	country := ""
+	if contact != nil {
+		country = contact.Country
+	}
+	q, err := s.postDomainCheck(ctx, acct, name, country)
 	if err != nil {
 		return err
 	}
@@ -124,23 +128,56 @@ func domainsBuy(ctx context.Context, s *apiSession, acct apiAcct, name, app stri
 			return nil
 		}
 	}
-	p, err := s.postDomainPurchase(ctx, acct, name, app, contact)
-	var contactErr *domainContactError
-	if errors.As(err, &contactErr) {
-		if !o.terminal {
-			return fmt.Errorf(domainsBuyCopy["contactNonTTY"], err)
+	var p domainPurchaseResp
+	contactRetried, priceRetried := false, false
+	for {
+		p, err = s.postDomainPurchase(ctx, acct, name, app, contact, q)
+		var contactErr *domainContactError
+		var priceErr *domainPriceChangedError
+		if errors.As(err, &contactErr) && !contactRetried {
+			if !o.terminal {
+				return fmt.Errorf(domainsBuyCopy["contactNonTTY"], err)
+			}
+			contactRetried = true
+			fmt.Fprintln(o.out, err)
+			contact, err = promptDomainContact(input, o.out)
+			if err != nil {
+				return err
+			}
+			continue
 		}
-		// One retry, after collecting all fields. Validation remains at the door.
-		fmt.Fprintln(o.out, err)
-		contact, err = promptDomainContact(input, o.out)
+		if errors.As(err, &priceErr) {
+			printDomainQuote(o.out, priceErr.Quote)
+			if priceRetried {
+				return err
+			}
+			priceRetried = true
+			if o.yes {
+				if q.Currency != priceErr.Quote.Currency || q.Price != priceErr.Quote.Price {
+					return err
+				}
+			} else {
+				if !o.terminal {
+					return err
+				}
+				answer, askErr := domainBuyAnswer(input, o.out, domainsBuyCopy["confirmChanged"])
+				if askErr != nil {
+					return askErr
+				}
+				if !strings.EqualFold(answer, "y") && !strings.EqualFold(answer, "yes") {
+					fmt.Fprintln(o.out, domainsBuyCopy["cancelled"])
+					return nil
+				}
+			}
+			q = priceErr.Quote
+			continue
+		}
 		if err != nil {
 			return err
 		}
-		p, err = s.postDomainPurchase(ctx, acct, name, app, contact)
+		break
 	}
-	if err != nil {
-		return err
-	}
+	fmt.Fprintf(o.out, domainsBuyCopy["purchaseID"], p.ID)
 	if p.CheckoutURL != "" {
 		fmt.Fprintf(o.out, domainsBuyCopy["checkout"], p.CheckoutURL)
 	}

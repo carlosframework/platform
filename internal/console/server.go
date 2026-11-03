@@ -1961,6 +1961,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// Plans 6b: an owner's way to the provider's locked portal for cards
 	// and invoices (billingportal.go). 404 with billing off.
 	s.registerRoute("POST /a/{sqid}/billing/portal", s.handleBillingPortal)
+	s.registerRoute("POST /a/{sqid}/billing/card", s.handleBillingCard)
 	// The billing page (billingpage.go): member-readable, its forms the
 	// owner's. 404 with billing off.
 	s.registerRoute("GET /a/{sqid}/billing", s.handleBilling)

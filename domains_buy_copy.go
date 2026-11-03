@@ -9,6 +9,10 @@ const domainsCheckUsage = "usage: carlos domains check <name> [--account <a>] [-
 const domainsBuyUsage = "usage: carlos domains buy <name> --app <a> [--contact-file contact.json] [--yes] [--no-wait] [--account <a>] [--account-id <id>] [--console <origin>]\n"
 
 var domainsBuyCopy = map[string]string{
+	// Approved by delegation (reviewer), 2026-11-03.
+	"confirmChanged": "buy this domain at the new price? [y/N] ",
+	// Draft for the Luna pass: domain registration Plan 2, slice 1.
+	"purchaseID":         "purchase: %s\n",
 	"appFlag":            "app the domain will serve",
 	"accountFlag":        "account (sqid or name)",
 	"accountIDFlag":      "account sqid, matched as a sqid only",

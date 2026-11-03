@@ -94,7 +94,7 @@ func TestDomainsBuyPrintsCheckoutAndWaitsToLive(t *testing.T) {
 	if err := domainsBuy(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bab"}, "shop.com", "shop", o); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"https://checkout.example/p1", "awaiting_payment", "authorised", "registered", "captured", "done", "issuing-cert", "live"} {
+	for _, want := range []string{"purchase: p1", "https://checkout.example/p1", "awaiting_payment", "authorised", "registered", "captured", "done", "issuing-cert", "live"} {
 		if strings.Count(out.String(), want) != 1 {
 			t.Fatalf("expected %q once: %s", want, &out)
 		}
@@ -234,7 +234,7 @@ func TestDomainsBuyContactInputs(t *testing.T) {
 			if calls != wantCalls {
 				t.Fatalf("purchase calls=%d want=%d", calls, wantCalls)
 			}
-			if !strings.Contains(out.String(), "https://checkout.example/p1") {
+			if !strings.Contains(out.String(), "https://checkout.example/p1") || !strings.Contains(out.String(), "purchase: p1") {
 				t.Fatalf("missing checkout: %s", &out)
 			}
 		})
@@ -317,9 +317,9 @@ func TestDomainsBuyDoorErrors(t *testing.T) {
 				var err error
 				switch door {
 				case "check":
-					_, err = s.postDomainCheck(context.Background(), apiAcct{Seg: "bab"}, "shop.com")
+					_, err = s.postDomainCheck(context.Background(), apiAcct{Seg: "bab"}, "shop.com", "")
 				case "purchase":
-					_, err = s.postDomainPurchase(context.Background(), apiAcct{Seg: "bab"}, "shop.com", "shop", nil)
+					_, err = s.postDomainPurchase(context.Background(), apiAcct{Seg: "bab"}, "shop.com", "shop", nil, domainQuoteResp{Currency: "eur", Price: 1299})
 				case "status":
 					_, err = s.getDomainPurchase(context.Background(), apiAcct{Seg: "bab"}, "p1")
 				}
@@ -359,9 +359,9 @@ func TestDomainsBuyAPIExactAccountAndEscapedID(t *testing.T) {
 			var err error
 			switch door {
 			case "check":
-				_, err = s.postDomainCheck(context.Background(), a, "shop.com")
+				_, err = s.postDomainCheck(context.Background(), a, "shop.com", "")
 			case "purchase":
-				_, err = s.postDomainPurchase(context.Background(), a, "shop.com", "shop", nil)
+				_, err = s.postDomainPurchase(context.Background(), a, "shop.com", "shop", nil, domainQuoteResp{Currency: "eur", Price: 1299})
 			case "status":
 				_, err = s.getDomainPurchase(context.Background(), a, "p/1")
 			}
@@ -418,5 +418,183 @@ func TestDomainsBuyLivePollHasRemainingDeadline(t *testing.T) {
 	err := waitDomainPurchase(context.Background(), s, apiAcct{Seg: "bab"}, domainPurchaseResp{ID: "p1", State: "done", DomainState: "issuing-cert"}, o)
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDomainsBuyConfirmedPriceRetry(t *testing.T) {
+	for _, mode := range []string{"accept", "decline", "yes", "twice", "unchanged"} {
+		t.Run(mode, func(t *testing.T) {
+			calls := 0
+			ts := buyTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				var in struct {
+					Currency string
+					Price    int64
+				}
+				if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+					t.Error(err)
+				}
+				expected := int64(1299)
+				if calls > 1 && mode != "unchanged" {
+					expected = 1699
+				}
+				if in.Currency != "eur" || in.Price != expected {
+					t.Errorf("confirmed price missing/wrong: %+v", in)
+				}
+				if calls == 1 || mode == "twice" {
+					price := 1699
+					if mode == "unchanged" {
+						price = 1299
+					}
+					if calls > 1 {
+						price = 1799
+					}
+					w.WriteHeader(409)
+					fmt.Fprintf(w, `{"code":"price_changed","error":"price changed","domain":"shop.com","available":true,"currency":"eur","price":%d}`, price)
+					return
+				}
+				fmt.Fprint(w, `{"id":"p1","state":"awaiting_payment"}`)
+			}, nil)
+			var out bytes.Buffer
+			o := buyTestOptions(&out)
+			o.noWait = true
+			o.terminal = true
+			o.yes = mode == "yes" || mode == "unchanged"
+			o.in = strings.NewReader("y\ny\n")
+			if mode == "decline" {
+				o.in = strings.NewReader("y\nn\n")
+			}
+			err := domainsBuy(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bab"}, "shop.com", "shop", o)
+			wantErr := mode == "yes" || mode == "twice"
+			wantCalls := 2
+			if mode == "yes" || mode == "decline" {
+				wantCalls = 1
+			}
+			if (err != nil) != wantErr || calls != wantCalls {
+				t.Fatalf("calls=%d err=%v output=%s", calls, err, &out)
+			}
+			if mode != "unchanged" && !strings.Contains(out.String(), "16.99") {
+				t.Fatalf("new price missing: %s", &out)
+			}
+			if mode == "twice" && !strings.Contains(out.String(), "17.99") {
+				t.Fatalf("second change missing: %s", &out)
+			}
+		})
+	}
+}
+
+func TestDomainsBuyChangedPriceExitsNonZero(t *testing.T) {
+	calls := 0
+	ts := buyTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.WriteHeader(409)
+		fmt.Fprint(w, `{"code":"price_changed","error":"price changed","domain":"shop.com","available":true,"currency":"gbp","price":1700}`)
+	}, nil)
+	out, err := runBuyTestCommand(t, ts.URL, "--no-wait")
+	if err == nil || calls != 1 || !strings.Contains(out, "£17 GBP") {
+		t.Fatalf("calls=%d err=%v output=%s", calls, err, out)
+	}
+}
+
+func TestDomainsBuyChangedPriceAfterContact(t *testing.T) {
+	calls := 0
+	ts := buyTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		var in struct {
+			Price    int64
+			Currency string
+			Contact  json.RawMessage
+		}
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			t.Error(err)
+		}
+		want := int64(1299)
+		if calls == 3 {
+			want = 1699
+		}
+		if in.Price != want || in.Currency != "eur" {
+			t.Errorf("request %d: %+v", calls, in)
+		}
+		if calls == 1 {
+			w.WriteHeader(422)
+			fmt.Fprint(w, `{"code":"contact","error":"contact required"}`)
+			return
+		}
+		if len(in.Contact) == 0 {
+			t.Error("lost collected contact")
+		}
+		if calls == 2 {
+			w.WriteHeader(409)
+			fmt.Fprint(w, `{"code":"price_changed","error":"price changed","domain":"shop.com","available":true,"currency":"eur","price":1699}`)
+			return
+		}
+		fmt.Fprint(w, `{"id":"p1","state":"awaiting_payment"}`)
+	}, nil)
+	var out bytes.Buffer
+	o := buyTestOptions(&out)
+	o.yes = false
+	o.noWait = true
+	o.terminal = true
+	o.in = strings.NewReader("y\nJane\nBuyer\n\nbuyer@example.test\n353\n871234567\nMain Street\n\nDublin\n\nD01 A123\nIE\ny\n")
+	if err := domainsBuy(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bab"}, "shop.com", "shop", o); err != nil || calls != 3 {
+		t.Fatalf("calls=%d err=%v output=%s", calls, err, &out)
+	}
+}
+
+func TestDomainsBuyContactFileCountryWithYes(t *testing.T) {
+	for _, country := range []string{"IE", "GB"} {
+		t.Run(country, func(t *testing.T) {
+			currency := "eur"
+			if country == "GB" {
+				currency = "gbp"
+			}
+			checks, purchases := 0, 0
+			mux := http.NewServeMux()
+			mux.HandleFunc("POST "+buyTestPath+"/check", func(w http.ResponseWriter, r *http.Request) {
+				checks++
+				var in struct{ Name, Country string }
+				if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+					t.Error(err)
+				}
+				quoted := "usd"
+				if in.Country == country {
+					quoted = currency
+				}
+				json.NewEncoder(w).Encode(map[string]any{"domain": "shop.com", "available": true, "currency": quoted, "price": 1600})
+			})
+			mux.HandleFunc("POST "+buyTestPath+"/purchases", func(w http.ResponseWriter, r *http.Request) {
+				purchases++
+				var in struct {
+					Currency string
+					Price    int64
+					Contact  struct{ Country string }
+				}
+				if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+					t.Error(err)
+				}
+				if in.Currency != currency || in.Price != 1600 || in.Contact.Country != country {
+					w.WriteHeader(http.StatusConflict)
+					json.NewEncoder(w).Encode(map[string]any{"error": "price differs", "code": "price_changed", "domain": "shop.com", "available": true, "currency": currency, "price": 1600})
+					return
+				}
+				fmt.Fprint(w, `{"id":"p1","checkout_url":"https://checkout.example/p1","state":"awaiting_payment"}`)
+			})
+			mux.HandleFunc("GET "+buyTestPath+"/purchases/p1", func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprint(w, `{"id":"p1","state":"done","domain_state":"live"}`)
+			})
+			ts := httptest.NewServer(mux)
+			defer ts.Close()
+			contactFile := filepath.Join(t.TempDir(), "contact.json")
+			if err := os.WriteFile(contactFile, []byte(fmt.Sprintf(`{"first_name":"Jane","last_name":"Buyer","email":"buyer@example.test","phone_country_code":"353","phone":"871234567","street":"Main Street","city":"Dublin","postal_code":"D01 A123","country":%q}`, country)), 0600); err != nil {
+				t.Fatal(err)
+			}
+			out, err := runBuyTestCommand(t, ts.URL, "--contact-file", contactFile)
+			if err != nil {
+				t.Fatalf("first purchase --yes: %v\n%s", err, out)
+			}
+			if checks != 1 || purchases != 1 || !strings.Contains(out, strings.ToUpper(currency)) || !strings.Contains(out, "live") {
+				t.Fatalf("checks=%d purchases=%d output=%s", checks, purchases, out)
+			}
+		})
 	}
 }

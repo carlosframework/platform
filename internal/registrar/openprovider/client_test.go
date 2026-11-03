@@ -536,3 +536,30 @@ func TestRegisterUnknownProviderOutcomeIsIndeterminate(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRegistryErrorMessagesAndSetupCodes(t *testing.T) {
+	for _, status := range []int{200, 400, 500} {
+		for _, code := range []int{399, 309, 19010} {
+			t.Run(fmt.Sprintf("%d/%d", status, code), func(t *testing.T) {
+				const message = "Nameserver creation or update failed: Parent domain does not exist for host"
+				c := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(status)
+					fmt.Fprintf(w, `{"code":%d,"desc":%q}`, code, message+" "+password+" "+token)
+				}, time.Second)
+				_, err := c.Register(context.Background(), registration())
+				if err == nil || !strings.Contains(err.Error(), message) {
+					t.Fatalf("missing registry message: %v", err)
+				}
+				if strings.Contains(err.Error(), password) || strings.Contains(err.Error(), token) {
+					t.Fatal("credentials leaked")
+				}
+				if status < 500 && (code == 309 || code == 19010) && (!errors.Is(err, registrar.ErrSetup) || !errors.Is(err, registrar.ErrRefused)) {
+					t.Fatalf("setup not refused: %v", err)
+				}
+				if status == 500 && !errors.Is(err, registrar.ErrIndeterminate) {
+					t.Fatalf("ambiguous register was made definite: %v", err)
+				}
+			})
+		}
+	}
+}

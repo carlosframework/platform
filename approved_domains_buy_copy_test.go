@@ -9,6 +9,15 @@ import (
 // Like approved_copy_test.go, compare decoded Go literals byte for byte.
 func TestApprovedDomainsBuyCopy(t *testing.T) {
 	rows := []struct{ key, path, want string }{
+		// Approved by delegation (reviewer), 2026-11-03.
+		{"browser.priceChanged", "internal/console/domainbuy_copy.go", "the price is different from the one you confirmed. confirm the new price to continue"},
+		{"cli.confirmChanged", "domains_buy_copy.go", "buy this domain at the new price? [y/N] "},
+		// Approved by delegation (Luna), 2026-11-03, including the controller's hint.
+		{"browser.billingSetup", "internal/console/domainbuy_copy.go", "we could not set up billing for your account. try again later"},
+		{"browser.currency", "internal/console/domainbuy_copy.go", "we could not find a price for this domain in your account currency"},
+		{"billing.button.card", "internal/console/billingpage_copy.go", "Add a card"},
+		{"billing.card.failed", "internal/console/billingpage_copy.go", "We could not open the card setup page. Try again later."},
+		{"billing.card.hint", "internal/console/billingpage_copy.go", "Save a card for buying domains. Nothing is charged until you buy one."},
 		{"browser.title", "internal/console/domainbuy_copy.go", "Buy a domain"},
 		{"browser.name", "internal/console/domainbuy_copy.go", "Domain"},
 		{"browser.check", "internal/console/domainbuy_copy.go", "Check availability"},

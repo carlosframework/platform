@@ -21,26 +21,28 @@ func (p *Provider) PreparePaymentCheckout(req billing.PaymentCheckoutRequest) (b
 		return billing.Prepared{}, &Error{Code: CodeInvalidParams}
 	}
 	form := url.Values{
-		"mode":                                          {"payment"},
-		"payment_intent_data[capture_method]":           {"manual"},
-		"line_items[0][price_data][currency]":           {req.Currency},
-		"line_items[0][price_data][unit_amount]":        {strconv.FormatInt(req.Amount, 10)},
-		"line_items[0][price_data][product_data][name]": {req.Description},
-		"line_items[0][price_data][tax_behavior]":       {"exclusive"},
-		"line_items[0][quantity]":                       {"1"},
-		"automatic_tax[enabled]":                        {"true"},
-		"adaptive_pricing[enabled]":                     {"false"},
-		"billing_address_collection":                    {"required"},
-		"customer_update[address]":                      {"auto"},
-		"customer_update[name]":                         {"auto"},
-		"tax_id_collection[enabled]":                    {"true"},
-		"customer":                                      {req.Customer},
-		"expires_at":                                    {strconv.FormatInt(req.ExpiresAt.Unix(), 10)},
-		"metadata[account]":                             {req.AccountSqid},
-		"metadata[purchase]":                            {req.Reference},
-		"success_url":                                   {req.SuccessURL},
-		"cancel_url":                                    {req.CancelURL},
-		"expand[]":                                      {"payment_intent"},
+		"mode": {"payment"},
+		"payment_intent_data[setup_future_usage]":           {"off_session"},
+		"saved_payment_method_options[payment_method_save]": {"enabled"},
+		"payment_intent_data[capture_method]":               {"manual"},
+		"line_items[0][price_data][currency]":               {req.Currency},
+		"line_items[0][price_data][unit_amount]":            {strconv.FormatInt(req.Amount, 10)},
+		"line_items[0][price_data][product_data][name]":     {req.Description},
+		"line_items[0][price_data][tax_behavior]":           {"exclusive"},
+		"line_items[0][quantity]":                           {"1"},
+		"automatic_tax[enabled]":                            {"true"},
+		"adaptive_pricing[enabled]":                         {"false"},
+		"billing_address_collection":                        {"required"},
+		"customer_update[address]":                          {"auto"},
+		"customer_update[name]":                             {"auto"},
+		"tax_id_collection[enabled]":                        {"true"},
+		"customer":                                          {req.Customer},
+		"expires_at":                                        {strconv.FormatInt(req.ExpiresAt.Unix(), 10)},
+		"metadata[account]":                                 {req.AccountSqid},
+		"metadata[purchase]":                                {req.Reference},
+		"success_url":                                       {req.SuccessURL},
+		"cancel_url":                                        {req.CancelURL},
+		"expand[]":                                          {"payment_intent"},
 	}
 	return prepared(billing.PreparedPaymentCheckout, "/v1/checkout/sessions", form, req.Key)
 }
@@ -185,4 +187,15 @@ func paymentResult(prep billing.Prepared, raw json.RawMessage) (billing.PaymentI
 		return billing.PaymentInfo{}, &Error{Code: CodeDecodeError}
 	}
 	return billing.PaymentInfo{PaymentIntent: pi.ID, IntentStatus: pi.Status, AmountTotal: *pi.Amount, Currency: pi.Currency}, nil
+}
+
+func (p *Provider) PrepareSetupCheckout(req billing.SetupCheckoutRequest) (billing.Prepared, error) {
+	if !validID(req.Customer) || req.AccountSqid == "" || req.SuccessURL == "" || req.CancelURL == "" {
+		return billing.Prepared{}, &Error{Code: CodeInvalidParams}
+	}
+	return prepared(billing.PreparedSetupCheckout, "/v1/checkout/sessions", url.Values{
+		"mode": {"setup"}, "customer": {req.Customer}, "payment_method_types[0]": {"card"},
+		"metadata[account]": {req.AccountSqid}, "setup_intent_data[metadata][account]": {req.AccountSqid},
+		"success_url": {req.SuccessURL}, "cancel_url": {req.CancelURL},
+	}, req.Key)
 }

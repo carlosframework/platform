@@ -51,7 +51,9 @@ func TestPaymentCheckoutForm(t *testing.T) {
 	}
 	want := url.Values{
 		"mode": {"payment"}, "payment_intent_data[capture_method]": {"manual"},
-		"line_items[0][price_data][currency]": {"eur"}, "line_items[0][price_data][unit_amount]": {"1500"},
+		"payment_intent_data[setup_future_usage]":           {"off_session"},
+		"saved_payment_method_options[payment_method_save]": {"enabled"},
+		"line_items[0][price_data][currency]":               {"eur"}, "line_items[0][price_data][unit_amount]": {"1500"},
 		"line_items[0][price_data][product_data][name]": {"example.com"}, "line_items[0][price_data][tax_behavior]": {"exclusive"},
 		"line_items[0][quantity]": {"1"}, "automatic_tax[enabled]": {"true"}, "customer": {"cus_1"},
 		"expires_at": {strconv.FormatInt(req.ExpiresAt.Unix(), 10)}, "metadata[account]": {"bab"}, "metadata[purchase]": {"purchase_1"},

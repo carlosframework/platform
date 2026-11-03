@@ -45,7 +45,7 @@ func buyRequest(t *testing.T, f *purchaseFixture, method, path, token, body stri
 	return resp.StatusCode, string(b)
 }
 func buyBody() string {
-	b, _ := json.Marshal(map[string]any{"name": "shop.com", "app": "kass", "contact": purchaseContact()})
+	b, _ := json.Marshal(map[string]any{"name": "shop.com", "app": "kass", "contact": purchaseContact(), "currency": "usd", "price": 1500})
 	return string(b)
 }
 func TestBuyDoorAbsentWhenNotConfigured(t *testing.T) {
@@ -188,7 +188,7 @@ func TestBrowserBuyRedirectsToCheckout(t *testing.T) {
 			t.Errorf("missing visible copy %q", want)
 		}
 	}
-	values := url.Values{"csrf": {csrf}, "name": {"shop.com"}}
+	values := url.Values{"csrf": {csrf}, "name": {"shop.com"}, "currency": {"usd"}, "price": {"1500"}}
 	for _, field := range buyContactFields(purchaseContact()) {
 		values.Set(field.Name, field.Value)
 	}
@@ -231,14 +231,14 @@ func TestBrowserBuyCSRF(t *testing.T) {
 func TestBuyDoorStoredContact(t *testing.T) {
 	f := newPurchaseFixture(t)
 	tok := buyToken(t, f)
-	status, b := buyRequest(t, f, "POST", buyAPIPath(f)+"/purchases", tok, `{"name":"shop.com","app":"kass"}`)
+	status, b := buyRequest(t, f, "POST", buyAPIPath(f)+"/purchases", tok, `{"name":"shop.com","app":"kass","currency":"usd","price":1500}`)
 	if status != 422 || !strings.Contains(b, `"code":"contact"`) {
 		t.Fatalf("missing contact %d %s", status, b)
 	}
 	if err := f.st.SetDomainContact(f.acct.ID, purchaseContact(), ""); err != nil {
 		t.Fatal(err)
 	}
-	status, b = buyRequest(t, f, "POST", buyAPIPath(f)+"/purchases", tok, `{"name":"shop.com","app":"kass"}`)
+	status, b = buyRequest(t, f, "POST", buyAPIPath(f)+"/purchases", tok, `{"name":"shop.com","app":"kass","currency":"usd","price":1500}`)
 	if status != 200 && status != 201 {
 		t.Fatalf("stored contact %d %s", status, b)
 	}
@@ -257,7 +257,7 @@ func setupClaimBuyDoors(t *testing.T, cx *claimCase) {
 	cx.srv.cfg.DomainCatalog = &domainreg.Catalog{DailyCap: 3, TLDs: map[string]domainreg.TLD{"com": {Register: map[string]int64{"usd": 1500}, MaxCost: registrar.Money{Currency: "usd", Minor: 1000}}}}
 }
 func claimBuyForm(t *testing.T, cx *claimCase) int {
-	kv := []string{"name", "shop.com"}
+	kv := []string{"name", "shop.com", "currency", "usd", "price", "1500"}
 	for _, field := range buyContactFields(purchaseContact()) {
 		kv = append(kv, field.Name, field.Value)
 	}

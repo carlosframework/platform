@@ -63,7 +63,7 @@ func purchaseContact() registrar.Contact {
 }
 func (f *purchaseFixture) start(t *testing.T) *DomainPurchase {
 	t.Helper()
-	p, url, ref := f.srv.startDomainPurchase(context.Background(), f.acct, "kass", "shop.com", purchaseContact(), "buyer@example.test")
+	p, url, ref := startQuotedPurchase(f.srv, context.Background(), f.acct, "kass", "shop.com", purchaseContact(), "buyer@example.test")
 	if ref != nil || p == nil || url == "" {
 		t.Fatalf("start: %+v %q %+v", p, url, ref)
 	}
@@ -228,7 +228,7 @@ func TestStartRefusesClaimHeldElsewhereBeforePayment(t *testing.T) {
 			if _, _, err := domains.AttachClaim(context.Background(), f.rel, domains.Claim{Schema: 1, Host: host, Account: "foreign", App: "other", CreatedBy: "other"}); err != nil {
 				t.Fatal(err)
 			}
-			_, _, ref := f.srv.startDomainPurchase(context.Background(), f.acct, "kass", "shop.com", purchaseContact(), "buyer")
+			_, _, ref := startQuotedPurchase(f.srv, context.Background(), f.acct, "kass", "shop.com", purchaseContact(), "buyer")
 			want := claimRefusal(host, domains.ErrHostUnavailable)
 			if ref == nil || *ref != *want || f.sent(billing.PreparedPaymentCheckout) != 0 {
 				t.Fatalf("refusal: %+v", ref)
@@ -241,7 +241,7 @@ func TestStartRefusesFreePlan(t *testing.T) {
 	if _, err := f.st.SetAccountPlan(f.acct.ID, "free", nil, 0, PlanSourceOperator, nil, "test", "operator", time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	_, _, ref := f.srv.startDomainPurchase(context.Background(), f.acct, "kass", "shop.com", purchaseContact(), "buyer")
+	_, _, ref := startQuotedPurchase(f.srv, context.Background(), f.acct, "kass", "shop.com", purchaseContact(), "buyer")
 	if ref == nil || f.sent(billing.PreparedPaymentCheckout) != 0 {
 		t.Fatal("free plan bought domain")
 	}
@@ -252,7 +252,7 @@ func TestStartRefusesOverDailyCap(t *testing.T) {
 	if err := f.st.CreateDomainPurchase(DomainPurchase{AccountID: f.acct.ID, Domain: "earlier.com", App: "kass", State: PurchaseExpired}); err != nil {
 		t.Fatal(err)
 	}
-	_, _, ref := f.srv.startDomainPurchase(context.Background(), f.acct, "kass", "shop.com", purchaseContact(), "buyer")
+	_, _, ref := startQuotedPurchase(f.srv, context.Background(), f.acct, "kass", "shop.com", purchaseContact(), "buyer")
 	if ref == nil || f.sent(billing.PreparedPaymentCheckout) != 0 {
 		t.Fatal("cap bypassed")
 	}
@@ -262,7 +262,7 @@ func TestStartRefusesLowRegistrarBalance(t *testing.T) {
 	alerts := 0
 	pageDomainPurchase = func(context.Context, string, string, string) error { alerts++; return nil }
 	f.reg.BalanceMoney.Minor = 1
-	_, _, ref := f.srv.startDomainPurchase(context.Background(), f.acct, "kass", "shop.com", purchaseContact(), "buyer")
+	_, _, ref := startQuotedPurchase(f.srv, context.Background(), f.acct, "kass", "shop.com", purchaseContact(), "buyer")
 	if ref == nil || ref.Msg != "buying domains is unavailable right now" || f.sent(billing.PreparedPaymentCheckout) != 0 || alerts != 1 {
 		t.Fatalf("balance refusal: %+v", ref)
 	}
@@ -381,7 +381,7 @@ func setupClaimPurchase(t *testing.T, cx *claimCase) {
 func TestPurchaseCheckoutLostResponseReplaysStoredRequest(t *testing.T) {
 	f := newPurchaseFixture(t)
 	f.fake.LoseNextResponse = true
-	p, _, ref := f.srv.startDomainPurchase(context.Background(), f.acct, "kass", "shop.com", purchaseContact(), "buyer@example.test")
+	p, _, ref := startQuotedPurchase(f.srv, context.Background(), f.acct, "kass", "shop.com", purchaseContact(), "buyer@example.test")
 	if p == nil || ref == nil {
 		t.Fatalf("lost checkout response: %+v %+v", p, ref)
 	}
@@ -403,7 +403,7 @@ func TestPurchaseCheckoutLostResponseReplaysStoredRequest(t *testing.T) {
 func TestPurchaseCheckoutUnknownPastExpiryStaysLive(t *testing.T) {
 	f := newPurchaseFixture(t)
 	f.fake.LoseNextResponse = true
-	p, _, _ := f.srv.startDomainPurchase(context.Background(), f.acct, "kass", "shop.com", purchaseContact(), "buyer@example.test")
+	p, _, _ := startQuotedPurchase(f.srv, context.Background(), f.acct, "kass", "shop.com", purchaseContact(), "buyer@example.test")
 	if p == nil {
 		t.Fatal("missing pending purchase")
 	}
@@ -674,11 +674,11 @@ func TestPurchaseHappyPathWithClaimSQLGate(t *testing.T) {
 	cx.srv.cfg.DomainCatalog = &domainreg.Catalog{Version: "test", DailyCap: 3, TLDs: map[string]domainreg.TLD{"com": {Register: map[string]int64{"usd": 1500}, MaxCost: registrar.Money{Currency: "usd", Minor: 1000}}}}
 	cx.srv.billing.ready.Store(true)
 	f := &purchaseFixture{billingFixture: bf, reg: reg, zone: zone}
-	p, _, ref := f.srv.startDomainPurchase(context.Background(), acct, "titogo", "shop.com", purchaseContact(), "buyer@example.test")
+	p, _, ref := startQuotedPurchase(f.srv, context.Background(), acct, "titogo", "shop.com", purchaseContact(), "buyer@example.test")
 	if ref != nil || p == nil {
 		t.Fatalf("start: %+v", ref)
 	}
-	resumed, checkout, duplicate := f.srv.startDomainPurchase(context.Background(), acct, "titogo", "shop.com", purchaseContact(), "buyer@example.test")
+	resumed, checkout, duplicate := startQuotedPurchase(f.srv, context.Background(), acct, "titogo", "shop.com", purchaseContact(), "buyer@example.test")
 	if duplicate != nil || resumed == nil || resumed.ID != p.ID || checkout == "" || f.sent(billing.PreparedPaymentCheckout) != 1 {
 		t.Fatalf("resume: %+v %q %+v", resumed, checkout, duplicate)
 	}
@@ -817,7 +817,7 @@ func TestRegisteringAlertsOperatorAfterAnHour(t *testing.T) {
 func TestCheckoutCreateRefusedFailsAtOnce(t *testing.T) {
 	f := newPurchaseFixture(t)
 	f.fake.BeforeSend = func(billing.Prepared) error { return billing.ErrRefused }
-	p, _, ref := f.srv.startDomainPurchase(context.Background(), f.acct, "kass", "shop.com", purchaseContact(), "buyer@example.test")
+	p, _, ref := startQuotedPurchase(f.srv, context.Background(), f.acct, "kass", "shop.com", purchaseContact(), "buyer@example.test")
 	if p == nil || ref == nil {
 		t.Fatal("expected refused create")
 	}
@@ -866,7 +866,7 @@ func TestStepErrorsAreReturnedAndLogged(t *testing.T) {
 func TestLostCheckoutCreateExpiresWhenNoneListed(t *testing.T) {
 	f := newPurchaseFixture(t)
 	f.fake.Err = billing.ErrIndeterminate
-	p, _, _ := f.srv.startDomainPurchase(context.Background(), f.acct, "kass", "shop.com", purchaseContact(), "buyer@example.test")
+	p, _, _ := startQuotedPurchase(f.srv, context.Background(), f.acct, "kass", "shop.com", purchaseContact(), "buyer@example.test")
 	if p == nil {
 		t.Fatal("missing purchase")
 	}
@@ -891,7 +891,7 @@ func TestLostCheckoutCreateExpiresWhenNoneListed(t *testing.T) {
 func TestLostCheckoutCreateAdoptsListedSession(t *testing.T) {
 	f := newPurchaseFixture(t)
 	f.fake.LoseNextResponse = true
-	p, _, _ := f.srv.startDomainPurchase(context.Background(), f.acct, "kass", "shop.com", purchaseContact(), "buyer@example.test")
+	p, _, _ := startQuotedPurchase(f.srv, context.Background(), f.acct, "kass", "shop.com", purchaseContact(), "buyer@example.test")
 	if p == nil || p.CheckoutSession != "" {
 		t.Fatal("expected lost response")
 	}
@@ -999,4 +999,17 @@ func TestPurchaseRereadsJournalInsideOperation(t *testing.T) {
 	if err != nil || fresh.State != PurchaseFailed {
 		t.Fatalf("purchase=%+v error=%v", fresh, err)
 	}
+}
+
+func startQuotedPurchase(s *Server, ctx context.Context, acct *Account, app, name string, c registrar.Contact, principal string) (*DomainPurchase, string, *doorRefusal) {
+	currency, _ := s.billing.cfg.Book.ChooseCurrency("", c.Country)
+	if b, _ := s.store.BillingAccount(acct.ID); b != nil && b.Currency != "" {
+		currency = b.Currency
+	}
+	q := domainreg.Quote{Currency: currency, Price: s.cfg.DomainCatalog.TLDs["com"].Register[currency]}
+	if own, _ := s.ownLiveDomainPurchase(ctx, acct.ID, name); own != nil {
+		q.Currency, q.Price = own.Currency, own.Amount
+	}
+	p, link, _, ref := s.startDomainPurchase(ctx, acct, app, name, c, principal, q)
+	return p, link, ref
 }

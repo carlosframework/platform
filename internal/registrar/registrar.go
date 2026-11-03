@@ -94,3 +94,6 @@ func (c Contact) Validate() error {
 	}
 	return nil
 }
+
+// ErrSetup requires the operator to complete the registrar account setup.
+var ErrSetup = errors.New("registrar: account setup incomplete")

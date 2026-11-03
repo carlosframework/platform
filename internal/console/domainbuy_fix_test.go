@@ -133,7 +133,7 @@ func TestCatalogErrorsNeverReachCustomers(t *testing.T) {
 		status            int
 		err               error
 	}{
-		{"missing-currency", "shop.com", "notOffered", 422, nil},
+		{"missing-currency", "shop.com", "currency", 422, nil},
 		{"not-registrable", "www.shop.com", "nameError", 422, nil},
 		{"wrapped-catalog", "shop.com", "notOffered", 422, fmt.Errorf("private: %w", domainreg.ErrTLDNotOffered)},
 		{"wrapped-name", "shop.com", "nameError", 422, fmt.Errorf("private: %w", domainreg.ErrNotRegistrable)},
@@ -232,7 +232,7 @@ func TestCheckLimiterPerAccountAndDeployment(t *testing.T) {
 			t.Fatal(err)
 		}
 		for j := 0; j < 20; j++ {
-			_, ref := f.srv.checkDomainBuy(context.Background(), acct, "shop.com")
+			_, ref := f.srv.checkDomainBuy(context.Background(), acct, "shop.com", "")
 			if i < 5 && ref != nil {
 				t.Fatalf("deployment %d/%d: %+v", i, j, ref)
 			}
@@ -255,7 +255,7 @@ func TestHeldElsewhereLogsNoAlert(t *testing.T) {
 	old := log.Writer()
 	log.SetOutput(&logs)
 	defer log.SetOutput(old)
-	_, _, ref := f.srv.startDomainPurchase(context.Background(), f.acct, "kass", "shop.com", purchaseContact(), "buyer")
+	_, _, ref := startQuotedPurchase(f.srv, context.Background(), f.acct, "kass", "shop.com", purchaseContact(), "buyer")
 	if ref == nil || ref.Status != 409 {
 		t.Fatalf("refusal: %+v", ref)
 	}

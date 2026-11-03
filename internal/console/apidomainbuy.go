@@ -35,8 +35,18 @@ func (s *Server) domainBuyAPIGate(w http.ResponseWriter, r *http.Request) (strin
 	return addr, acct, true
 }
 
-func (s *Server) checkDomainBuy(ctx context.Context, acct *Account, name string) (domainreg.Quote, *doorRefusal) {
-	return s.admitDomainBuy(ctx, acct, name)
+func (s *Server) checkDomainBuy(ctx context.Context, acct *Account, name, country string) (domainreg.Quote, *doorRefusal) {
+	if country != "" && (len(country) != 2 || country[0] < 'A' || country[0] > 'Z' || country[1] < 'A' || country[1] > 'Z') {
+		return domainreg.Quote{}, &doorRefusal{http.StatusUnprocessableEntity, domainBuyCopy["contactError"]}
+	}
+	if country == "" {
+		c, _, err := s.store.DomainContact(acct.ID)
+		if err != nil {
+			return domainreg.Quote{}, domainBuyUnavailable()
+		}
+		country = c.Country
+	}
+	return s.admitDomainBuy(ctx, acct, name, country)
 }
 
 func (s *Server) liveDomainPurchaseRefusal(ctx context.Context, name string) *doorRefusal {
@@ -56,14 +66,15 @@ func (s *Server) handleAPIDomainCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Name string `json:"name"`
+		Name    string `json:"name"`
+		Country string `json:"country"`
 	}
 	if !readJSONStrictLimit(w, r, &in, 8<<10) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
-	q, ref := s.checkDomainBuy(ctx, acct, in.Name)
+	q, ref := s.checkDomainBuy(ctx, acct, in.Name, in.Country)
 	if ref != nil {
 		writeDoorRefusalJSON(w, r, ref)
 		return
@@ -77,9 +88,11 @@ func (s *Server) handleAPIDomainPurchase(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var in struct {
-		Name    string             `json:"name"`
-		App     string             `json:"app"`
-		Contact *registrar.Contact `json:"contact"`
+		Name     string             `json:"name"`
+		App      string             `json:"app"`
+		Contact  *registrar.Contact `json:"contact"`
+		Currency string             `json:"currency"`
+		Price    int64              `json:"price"`
 	}
 	if !readJSONStrictLimit(w, r, &in, 16<<10) {
 		return
@@ -101,7 +114,11 @@ func (s *Server) handleAPIDomainPurchase(w http.ResponseWriter, r *http.Request)
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	p, checkout, ref := s.startDomainPurchase(ctx, acct, in.App, in.Name, c, addr)
+	p, checkout, changed, ref := s.startDomainPurchase(ctx, acct, in.App, in.Name, c, addr, domainreg.Quote{Currency: in.Currency, Price: in.Price})
+	if changed != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": ref.Msg, "code": "price_changed", "domain": changed.Domain, "currency": changed.Currency, "price": changed.Price, "available": true})
+		return
+	}
 	if ref != nil {
 		if ref.Status == 422 && ref.Msg == domainBuyCopy["contactError"] {
 			writeJSON(w, 422, map[string]string{"error": ref.Msg, "code": "contact"})

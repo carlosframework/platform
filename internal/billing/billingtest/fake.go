@@ -76,7 +76,10 @@ const (
 const maxPage = 100
 
 // Customer is a customer at the provider.
-type Customer struct{ ID, Account string }
+type Customer struct {
+	ID, Account string
+	Details     billing.CustomerDetails
+}
 
 // Invoice is an invoice at the provider. Lines use PriceID and Quantity.
 type Invoice struct {
@@ -784,7 +787,8 @@ func (f *Fake) Writes() int {
 // ---- prepared requests ----
 
 type customerBody struct {
-	Account string `json:"account"`
+	Account string                  `json:"account"`
+	Details billing.CustomerDetails `json:"details,omitempty"`
 }
 
 type checkoutBody struct {
@@ -832,7 +836,7 @@ func fromUnix(s int64) time.Time {
 
 func pathFor(kind string, body any) string {
 	switch b := body.(type) {
-	case *paymentCheckoutBody:
+	case *billing.SetupCheckoutRequest, *paymentCheckoutBody:
 		return "/v1/checkout/sessions"
 	case *paymentActionBody:
 		action := "capture"
@@ -866,11 +870,18 @@ func prepare(kind, key string, body any) (billing.Prepared, error) {
 }
 
 // PrepareCustomer encodes a customer create for the account.
-func (f *Fake) PrepareCustomer(accountSqid, key string) (billing.Prepared, error) {
+func (f *Fake) PrepareCustomer(accountSqid, key string, details ...billing.CustomerDetails) (billing.Prepared, error) {
 	if accountSqid == "" {
 		return billing.Prepared{}, errors.New("billingtest: customer: no account")
 	}
-	return prepare(billing.PreparedCustomer, key, &customerBody{Account: accountSqid})
+	body := &customerBody{Account: accountSqid}
+	if len(details) > 1 {
+		return billing.Prepared{}, billing.ErrRefused
+	}
+	if len(details) == 1 {
+		body.Details = details[0]
+	}
+	return prepare(billing.PreparedCustomer, key, body)
 }
 
 // PrepareCheckout encodes a Checkout create.
@@ -920,6 +931,8 @@ func (f *Fake) PrepareRenewal(subscription string, renew bool, key string) (bill
 func decode(p billing.Prepared) (any, error) {
 	var body any
 	switch p.Kind {
+	case billing.PreparedSetupCheckout:
+		body = &billing.SetupCheckoutRequest{}
 	case billing.PreparedPaymentCheckout:
 		body = &paymentCheckoutBody{}
 	case billing.PreparedCapture, billing.PreparedCancelPayment:
@@ -1121,9 +1134,13 @@ func (f *Fake) execute(body any) (billing.Result, error) {
 			return billing.Result{Payment: &info}, nil
 		}
 		return billing.Result{}, billing.ErrRefused
+	case *billing.SetupCheckoutRequest:
+		id := f.nextID("cs")
+		info := billing.CheckoutInfo{ID: id, URL: "https://checkout.example.test/c/" + id, Customer: b.Customer, State: billing.CheckoutOpen}
+		return billing.Result{Checkout: &info}, nil
 	case *customerBody:
 		id := f.nextID("cus")
-		f.Customers[id] = &Customer{ID: id, Account: b.Account}
+		f.Customers[id] = &Customer{ID: id, Account: b.Account, Details: b.Details}
 		return billing.Result{Customer: id}, nil
 	case *checkoutBody:
 		id := f.nextID("cs")
@@ -1531,4 +1548,11 @@ func (f *Fake) CompletePaymentCheckout(sessionID string) (string, error) {
 	s.IntentStatus = "requires_capture"
 	s.Authorised = true
 	return s.PaymentIntent, nil
+}
+
+func (f *Fake) PrepareSetupCheckout(req billing.SetupCheckoutRequest) (billing.Prepared, error) {
+	if req.Customer == "" || req.AccountSqid == "" || req.SuccessURL == "" || req.CancelURL == "" {
+		return billing.Prepared{}, billing.ErrRefused
+	}
+	return prepare(billing.PreparedSetupCheckout, req.Key, &req)
 }

@@ -459,8 +459,14 @@ func (c *Client) send(ctx context.Context, method, path string, payload []byte, 
 	if answer.Code != nil {
 		code = *answer.Code
 	}
+	message := answer.Description
+	for _, secret := range []string{c.username, c.password, token} {
+		if secret != "" {
+			message = strings.ReplaceAll(message, secret, "[redacted]")
+		}
+	}
 	if status >= 500 || status < 200 || (status >= 300 && status < 400) {
-		return nil, status, responseError(method, path, fmt.Sprintf("HTTP %d", status))
+		return nil, status, &providerError{kind: responseError(method, path, fmt.Sprintf("HTTP %d", status)), status: status, code: code, message: message}
 	}
 	if status >= 400 || (decodeErr == nil && answer.Code != nil && code != 0) {
 		kind := registrar.ErrRefused
@@ -472,11 +478,8 @@ func (c *Client) send(ctx context.Context, method, path string, payload []byte, 
 		if code == 311 {
 			kind = registrar.ErrUnavailable
 		}
-		message := answer.Description
-		for _, secret := range []string{c.username, c.password, token} {
-			if secret != "" {
-				message = strings.ReplaceAll(message, secret, "[redacted]")
-			}
+		if code == 309 || code == 19010 {
+			kind = errors.Join(registrar.ErrRefused, registrar.ErrSetup)
 		}
 		return nil, status, &providerError{kind: kind, status: status, code: code, message: message}
 	}

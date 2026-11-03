@@ -1399,6 +1399,7 @@ var claimFixtures = map[string]claimFixture{
 	"route POST /billing/webhook": claimNonApp("re-reads a billing subscription and writes the account's plan row, billing state and billing problems; names no app"),
 	// Plans 6b: the locked portal opens a provider portal session for the
 	// account's customer and writes nothing locally.
+	"route POST /a/{sqid}/billing/card":   claimNonApp("creates or reuses the account billing customer and opens a card setup session; writes only account billing state and names no app"),
 	"route POST /a/{sqid}/billing/portal": claimNonApp("opens a provider portal session for the account's customer and redirects the owner to it, writing nothing locally; names no app"),
 	// Plans 6b: an owner's Confirm now finishes an outstanding billing
 	// operation under the account's billing hold and refreshes the

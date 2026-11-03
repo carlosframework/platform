@@ -35,6 +35,7 @@ const (
 	offerStop       = "stop"
 	offerResume     = "resume"
 	offerPortal     = "portal"
+	offerCard       = "card"
 	offerConfirm    = "confirm"
 	offerContinue   = "continue"
 	offerStartOver  = "start_over"
@@ -49,6 +50,7 @@ type billingPageInput struct {
 	Op                     *billingOp // the outstanding operation, nil for none
 	Problems               []string   // open problem reasons
 	Retiring, Ready, Owner bool
+	CanBuyDomains          bool
 	// Exempt is the ops account, which has no plan (planExempt).
 	Exempt bool
 	Now    time.Time
@@ -70,6 +72,9 @@ type billingPageState struct {
 // owner's notice and, where an owner would act, notice.owners_only.
 func decideBillingPage(in billingPageInput) billingPageState {
 	notice, offered := decideBillingOwner(in)
+	if !in.CanBuyDomains {
+		offered = slices.DeleteFunc(offered, func(key string) bool { return key == offerCard })
+	}
 	if in.Owner {
 		return billingPageState{Notice: notice, Offered: offered}
 	}
@@ -108,7 +113,10 @@ func decideBillingOwner(in billingPageInput) (string, []string) {
 	case len(in.Problems) > 0:
 		return "notice.problem", ifBound()
 	case in.Row != nil && (in.Row.Source == PlanSourceOperator || in.Row.Source == PlanSourceSponsored):
-		return "notice.operator_plan", nil
+		if bound {
+			return "notice.operator_plan", []string{offerPortal}
+		}
+		return "notice.operator_plan", []string{offerCard}
 	// A sending row under no hold is one a crash left behind: Confirm now
 	// adopts it as unresolved and finishes it.
 	case op != nil && (op.State == opUnresolved || op.State == opSending):
@@ -120,7 +128,10 @@ func decideBillingOwner(in billingPageInput) (string, []string) {
 	case intent != nil && intent.State == intentCreating && !live:
 		return "notice.settling", []string{offerConfirm}
 	case !live:
-		return "", []string{offerBuy}
+		if bound {
+			return "", []string{offerBuy, offerPortal}
+		}
+		return "", []string{offerBuy, offerCard}
 	case b.State == billing.StatePending:
 		return "notice.settling", nil
 	case b.Collecting:
@@ -309,6 +320,7 @@ func (s *Server) billingPageInputFor(acct *Account, role string, now time.Time) 
 	if in.Exempt {
 		return in, nil // nothing else decides its page
 	}
+	in.CanBuyDomains = s.domainBuyReady() && s.checkCustomDomains(acct) == nil
 	var err error
 	if in.Row, err = s.store.AccountPlan(acct.ID); err != nil {
 		return in, err

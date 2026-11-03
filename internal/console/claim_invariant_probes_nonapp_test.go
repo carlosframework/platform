@@ -22,13 +22,16 @@ import (
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/billing"
 	"github.com/carlosframework/platform/internal/billing/billingtest"
+	"github.com/carlosframework/platform/internal/domainreg"
 	"github.com/carlosframework/platform/internal/economics"
 	"github.com/carlosframework/platform/internal/geoip"
 	"github.com/carlosframework/platform/internal/infraview"
 	"github.com/carlosframework/platform/internal/plans"
+	"github.com/carlosframework/platform/internal/registrar/registrartest"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/seeds"
 	"github.com/carlosframework/platform/internal/telemetry"
+	"github.com/carlosframework/platform/internal/zonehost/zonehosttest"
 )
 
 // claimProbes is every read, nonApp and worker probe, merged. A key in two
@@ -912,6 +915,31 @@ var claimNonAppProbes = map[string]claimProbe{
 		status: http.StatusSeeOther, loc: "/a/bab/billing",
 		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
 			return claimBillingPlanIs(t, cx, "personal")
+		},
+	},
+	"route POST /a/{sqid}/billing/card": {
+		setup: func(t *testing.T, cx *claimCase) {
+			claimCheckoutWorld(t, cx)
+			cx.srv.cfg.Registrar = registrartest.New()
+			cx.srv.cfg.ZoneHost = zonehosttest.New("ns1.example.test")
+			cx.srv.cfg.DomainCatalog = &domainreg.Catalog{DailyCap: 3}
+			sponsored := sponsorUnlimited()
+			if _, err := cx.st.SetAccountPlan(OpsAccountID, "free", nil, 0, PlanSourceSponsored, &sponsored, "test", "operator", time.Now()); err != nil {
+				t.Fatal(err)
+			}
+		},
+		do:     claimFormReply("/a/bab/billing/card"),
+		status: http.StatusSeeOther, loc: "https://checkout.example.test/c/",
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			fake := cx.srv.billing.cfg.Provider.(*billingtest.Fake)
+			fake.Lock()
+			defer fake.Unlock()
+			for _, p := range fake.Sent {
+				if p.Kind == billing.PreparedSetupCheckout {
+					return ""
+				}
+			}
+			return "no card setup session was created"
 		},
 	},
 	"route POST /a/{sqid}/billing/portal": {

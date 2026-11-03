@@ -36,11 +36,14 @@ func domainBuyUnavailable() *doorRefusal {
 // Other holders may only produce the neutral refusal:
 // name-only refusals and the shared budget come first, then registrar availability,
 // then the claim/live checks, and finally premium and price checks.
-func (s *Server) admitDomainBuy(ctx context.Context, acct *Account, name string) (domainreg.Quote, *doorRefusal) {
+func (s *Server) admitDomainBuy(ctx context.Context, acct *Account, name string, country ...string) (domainreg.Quote, *doorRefusal) {
 	if !s.domainBuyReady() {
 		return domainreg.Quote{}, &doorRefusal{Status: http.StatusNotFound}
 	}
 	if ref := s.customDomainRefusal(acct, name); ref != nil {
+		if ref.Status == http.StatusConflict {
+			return domainreg.Quote{}, domainBuyStateRefusal("plan", http.StatusConflict)
+		}
 		return domainreg.Quote{}, ref
 	}
 	name, err := domainreg.Normalize(name)
@@ -55,20 +58,37 @@ func (s *Server) admitDomainBuy(ctx context.Context, acct *Account, name string)
 		return domainreg.Quote{Domain: own.Domain, Currency: own.Currency, Price: own.Amount}, nil
 	}
 	b, err := s.store.BillingAccount(acct.ID)
-	if err != nil || b == nil || b.Currency == "" || b.Customer == "" {
-		return domainreg.Quote{}, domainBuyUnavailable()
+	if err != nil {
+		return domainreg.Quote{}, domainBuyStateRefusal("billingSetup", http.StatusServiceUnavailable)
+	}
+	currency := ""
+	if b != nil {
+		currency = b.Currency
+	}
+	if currency == "" {
+		location := ""
+		if len(country) > 0 {
+			location = country[0]
+		}
+		currency, err = s.billing.cfg.Book.ChooseCurrency("", location)
+		if err != nil {
+			return domainreg.Quote{}, domainBuyStateRefusal("currency", http.StatusUnprocessableEntity)
+		}
 	}
 	suffix, _ := publicsuffix.PublicSuffix(name)
 	tld, offered := s.cfg.DomainCatalog.TLDs[suffix]
-	if !offered || tld.Register[b.Currency] <= 0 {
+	if !offered {
 		return domainreg.Quote{}, domainBuyErrorRefusal(domainreg.ErrTLDNotOffered)
+	}
+	if tld.Register[currency] <= 0 {
+		return domainreg.Quote{}, domainBuyStateRefusal("currency", http.StatusUnprocessableEntity)
 	}
 	if !s.domainChecks.allow(acct.ID) {
 		return domainreg.Quote{}, &doorRefusal{http.StatusTooManyRequests, domainBuyCopy["rate"]}
 	}
 	a, err := s.cfg.Registrar.Check(ctx, name)
 	if err != nil {
-		return domainreg.Quote{}, domainBuyErrorRefusal(err)
+		return domainreg.Quote{}, s.domainBuyRegistrarRefusal(ctx, acct, name, err)
 	}
 	if !a.Available {
 		return domainreg.Quote{}, claimRefusal(name, domains.ErrHostUnavailable)
@@ -95,7 +115,7 @@ func (s *Server) admitDomainBuy(ctx context.Context, acct *Account, name string)
 	if ref := s.liveDomainPurchaseRefusal(ctx, name); ref != nil {
 		return domainreg.Quote{}, ref
 	}
-	q, err := s.cfg.DomainCatalog.Quote(name, b.Currency, a)
+	q, err := s.cfg.DomainCatalog.Quote(name, currency, a)
 	if errors.Is(err, domainreg.ErrCostAboveCeiling) {
 		s.purchaseRefusalAlert(ctx, acct, name, "cost:"+suffix, "registrar cost above ceiling")
 	}
@@ -105,46 +125,84 @@ func (s *Server) admitDomainBuy(ctx context.Context, acct *Account, name string)
 	return q, nil
 }
 
-func (s *Server) startDomainPurchase(ctx context.Context, acct *Account, app, name string, c registrar.Contact, principal string) (*DomainPurchase, string, *doorRefusal) {
+// A non-nil third result supplies the replacement quote for confirmation.
+func (s *Server) startDomainPurchase(ctx context.Context, acct *Account, app, name string, c registrar.Contact, principal string, confirmed domainreg.Quote) (*DomainPurchase, string, *domainreg.Quote, *doorRefusal) {
 	// Serialize starts so a concurrent buyer resumes the winning checkout.
 	defer s.planLock(acct)()
-	q, ref := s.admitDomainBuy(ctx, acct, name)
+	q, ref := s.admitDomainBuy(ctx, acct, name, c.Country)
 	if ref != nil {
-		return nil, "", ref
+		return nil, "", nil, ref
 	}
 	name = q.Domain
 	own, err := s.ownLiveDomainPurchase(ctx, acct.ID, name)
 	if err != nil {
-		return nil, "", domainBuyUnavailable()
+		return nil, "", nil, domainBuyUnavailable()
 	}
 	if own != nil {
-		return s.resumeDomainPurchase(ctx, own)
+		if confirmed.Currency != q.Currency || confirmed.Price != q.Price {
+			return nil, "", &q, domainBuyStateRefusal("priceChanged", http.StatusConflict)
+		}
+		p, link, ref := s.resumeDomainPurchase(ctx, own)
+		return p, link, nil, ref
 	}
 
 	exists, err := s.store.HasAppIn(acct.ID, app)
 	if err != nil {
-		return nil, "", domainBuyUnavailable()
+		return nil, "", nil, domainBuyUnavailable()
 	}
 	if !exists {
-		return nil, "", &doorRefusal{Status: http.StatusNotFound}
+		return nil, "", nil, &doorRefusal{Status: http.StatusNotFound}
 	}
 	if err := c.Validate(); err != nil {
-		return nil, "", &doorRefusal{http.StatusUnprocessableEntity, domainBuyCopy["contactError"]}
+		return nil, "", nil, &doorRefusal{http.StatusUnprocessableEntity, domainBuyCopy["contactError"]}
+	}
+	h, release, err := s.holdBilling(acct)
+	if err != nil {
+		return nil, "", nil, domainBuyStateRefusal("billingSetup", http.StatusServiceUnavailable)
+	}
+	// Choose and confirm under the same hold that creates the customer. A
+	// subscription may have fixed currency since admission read the account.
+	b, err := s.store.BillingAccount(acct.ID)
+	if err != nil {
+		release()
+		return nil, "", nil, domainBuyStateRefusal("billingSetup", http.StatusServiceUnavailable)
+	}
+	if b != nil && b.Currency != "" {
+		q.Currency = b.Currency
+	}
+	q.Price = s.cfg.DomainCatalog.TLDs[q.TLD].Register[q.Currency]
+	if q.Price <= 0 {
+		release()
+		return nil, "", nil, domainBuyStateRefusal("currency", http.StatusUnprocessableEntity)
+	}
+	if confirmed.Currency != q.Currency || confirmed.Price != q.Price {
+		release()
+		return nil, "", &q, domainBuyStateRefusal("priceChanged", http.StatusConflict)
 	}
 	count, err := s.store.PurchasesToday(acct.ID, time.Now())
 	if err != nil {
-		return nil, "", domainBuyUnavailable()
+		release()
+		return nil, "", nil, domainBuyUnavailable()
 	}
 	if count >= s.cfg.DomainCatalog.DailyCap {
-		return nil, "", &doorRefusal{http.StatusTooManyRequests, domainPurchaseCopy.DailyCap}
+		release()
+		return nil, "", nil, &doorRefusal{http.StatusTooManyRequests, domainPurchaseCopy.DailyCap}
 	}
 	balance, err := s.cfg.Registrar.Balance(ctx)
 	if err != nil {
-		return nil, "", domainBuyErrorRefusal(err)
+		release()
+		return nil, "", nil, s.domainBuyRegistrarRefusal(ctx, acct, name, err)
 	}
 	if balance.Currency != q.Cost.Currency || balance.Minor < q.Cost.Minor {
 		s.purchaseRefusalAlert(ctx, acct, name, "balance", "registrar balance")
-		return nil, "", domainBuyUnavailable()
+		release()
+		return nil, "", nil, domainBuyUnavailable()
+	}
+	_, err = s.paymentCustomerLocked(h, s.billingClock(ctx), acct, c.Country, c.PostalCode, true)
+	release()
+	if err != nil {
+		log.Printf("console: domain buy billing %s: %v", acct.Sqid, err)
+		return nil, "", nil, domainBuyStateRefusal("billingSetup", http.StatusServiceUnavailable)
 	}
 	now := time.Now().UTC()
 	p := DomainPurchase{ID: newDomainPurchaseID(), AccountID: acct.ID, Domain: q.Domain, App: app, Currency: q.Currency, Amount: q.Price,
@@ -154,17 +212,23 @@ func (s *Server) startDomainPurchase(ctx context.Context, acct *Account, app, na
 	if errors.Is(err, ErrDomainPurchaseLive) {
 		own, readErr := s.ownLiveDomainPurchase(ctx, acct.ID, name)
 		if readErr != nil {
-			return nil, "", domainBuyUnavailable()
+			return nil, "", nil, domainBuyUnavailable()
 		}
 		if own != nil {
-			return s.resumeDomainPurchase(ctx, own)
+			if confirmed.Currency != own.Currency || confirmed.Price != own.Amount {
+				changed := domainreg.Quote{Domain: own.Domain, Currency: own.Currency, Price: own.Amount}
+				return nil, "", &changed, domainBuyStateRefusal("priceChanged", http.StatusConflict)
+			}
+			p, link, ref := s.resumeDomainPurchase(ctx, own)
+			return p, link, nil, ref
 		}
-		return nil, "", claimRefusal(name, domains.ErrHostUnavailable)
+		return nil, "", nil, claimRefusal(name, domains.ErrHostUnavailable)
 	}
 	if err != nil {
-		return nil, "", domainBuyUnavailable()
+		return nil, "", nil, domainBuyUnavailable()
 	}
-	return s.resumeDomainPurchase(ctx, &p)
+	purchase, link, ref := s.resumeDomainPurchase(ctx, &p)
+	return purchase, link, nil, ref
 }
 
 func (s *Server) ownLiveDomainPurchase(ctx context.Context, account int64, name string) (*DomainPurchase, error) {
@@ -183,6 +247,16 @@ func (s *Server) resumeDomainPurchase(ctx context.Context, p *DomainPurchase) (*
 	}
 	if err != nil {
 		log.Printf("console: purchase %s: checkout: %v", p.ID, err)
+		if errors.Is(err, registrar.ErrSetup) {
+			acct, readErr := s.store.AccountByID(p.AccountID)
+			if readErr == nil && acct != nil {
+				s.domainBuyRegistrarRefusal(ctx, acct, p.Domain, err)
+			}
+			return p, "", domainBuyUnavailable()
+		}
+		if p.State == PurchaseFailed && p.Reason == "payment_setup" {
+			return p, "", domainBuyStateRefusal("billingSetup", http.StatusServiceUnavailable)
+		}
 		if p.State == PurchaseFailed && p.Reason == "contact" {
 			return p, "", &doorRefusal{http.StatusUnprocessableEntity, domainBuyCopy["contactError"]}
 		}
@@ -271,7 +345,7 @@ func (s *Server) purchaseCheckoutStep(ctx context.Context, p *DomainPurchase) (s
 		}
 		handle, err := s.cfg.Registrar.EnsureContact(ctx, existing, p.Contact)
 		if err != nil {
-			if errors.Is(err, registrar.ErrRefused) {
+			if errors.Is(err, registrar.ErrRefused) || errors.Is(err, registrar.ErrSetup) {
 				return "", errors.Join(err, s.movePurchase(ctx, p, PurchaseFailed, func(p *DomainPurchase) { p.Reason = "contact" }))
 			}
 			return "", err
@@ -613,6 +687,12 @@ func (s *Server) registerPurchase(ctx context.Context, p *DomainPurchase) error 
 	if err == nil {
 		return s.registeredPurchase(ctx, p, r)
 	}
+	if errors.Is(err, registrar.ErrSetup) {
+		acct, readErr := s.store.AccountByID(p.AccountID)
+		if readErr == nil && acct != nil {
+			s.domainBuyRegistrarRefusal(ctx, acct, p.Domain, err)
+		}
+	}
 	if p.Attempts > 1 {
 		// Any earlier attempt may have registered it. Even a definite refusal of this request cannot disprove that.
 		r, found, readErr := s.cfg.Registrar.Lookup(ctx, p.Domain)
@@ -627,7 +707,7 @@ func (s *Server) registerPurchase(ctx context.Context, p *DomainPurchase) error 
 	reason := ""
 	if errors.Is(err, registrar.ErrUnavailable) {
 		reason = "taken"
-	} else if errors.Is(err, registrar.ErrRefused) {
+	} else if errors.Is(err, registrar.ErrRefused) || errors.Is(err, registrar.ErrSetup) {
 		reason = "refused"
 	}
 	if reason == "" {

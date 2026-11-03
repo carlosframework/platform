@@ -143,6 +143,17 @@ type CheckoutRequest struct {
 	IdempotencyKey                                  string
 }
 
+// CustomerDetails supplies an owner's email and optional tax location at creation.
+type CustomerDetails struct{ Email, Country, PostalCode string }
+
+func (CustomerDetails) String() string     { return "billing.CustomerDetails{redacted}" }
+func (d CustomerDetails) GoString() string { return d.String() }
+
+// SetupCheckoutRequest saves a card on an existing customer without a charge.
+type SetupCheckoutRequest struct {
+	AccountSqid, Customer, SuccessURL, CancelURL, Key string
+}
+
 // PaymentCheckoutRequest creates a one-off Checkout payment for later capture.
 type PaymentCheckoutRequest struct {
 	AccountSqid, Customer, Currency string
@@ -196,6 +207,7 @@ type CheckoutInfo struct {
 
 // The kinds of Prepared.
 const (
+	PreparedSetupCheckout   = "setup_checkout"
 	PreparedCustomer        = "customer"
 	PreparedCheckout        = "checkout"
 	PreparedExpire          = "expire"
@@ -297,7 +309,8 @@ type Provider interface {
 
 	// The Prepare methods encode a write exactly as Send will send it, with
 	// the given idempotency key. They make no request.
-	PrepareCustomer(accountSqid, key string) (Prepared, error)
+	PrepareCustomer(accountSqid, key string, details ...CustomerDetails) (Prepared, error)
+	PrepareSetupCheckout(req SetupCheckoutRequest) (Prepared, error)
 	PrepareCheckout(req CheckoutRequest) (Prepared, error)
 	PrepareExpire(sessionID, key string) (Prepared, error)
 	PrepareChange(req ChangeRequest) (Prepared, error)

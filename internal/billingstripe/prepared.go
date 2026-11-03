@@ -29,12 +29,29 @@ func prepared(kind, path string, form url.Values, key string) (billing.Prepared,
 }
 
 // PrepareCustomer encodes a customer create for the account: its metadata
-// only. Checkout collects the billing address (billing_address_collection)
-// and saves it on the customer.
-func (p *Provider) PrepareCustomer(accountSqid, key string) (billing.Prepared, error) {
+// plus optional owner email and tax location. Checkout collects the full address.
+func (p *Provider) PrepareCustomer(accountSqid, key string, details ...billing.CustomerDetails) (billing.Prepared, error) {
 	form, err := customerMetadataForm(accountSqid)
 	if err != nil {
 		return billing.Prepared{}, err
+	}
+	if len(details) > 1 {
+		return billing.Prepared{}, &Error{Code: CodeInvalidParams}
+	}
+	if len(details) == 1 {
+		d := details[0]
+		if !noControlChars(d.Email) || !validPostalCode(d.PostalCode) || (d.Country != "" && !validCountry(d.Country)) || (d.Country == "" && d.PostalCode != "") {
+			return billing.Prepared{}, &Error{Code: CodeInvalidParams}
+		}
+		if d.Email != "" {
+			form.Set("email", d.Email)
+		}
+		if d.Country != "" {
+			form.Set("address[country]", d.Country)
+		}
+		if d.PostalCode != "" {
+			form.Set("address[postal_code]", d.PostalCode)
+		}
 	}
 	return prepared(billing.PreparedCustomer, "/v1/customers", form, key)
 }
@@ -171,7 +188,7 @@ var preparedPathRe = regexp.MustCompile(`^/v1(/[A-Za-z0-9_]+)+$`)
 // Idempotent-Replayed and Date headers whenever a response arrived.
 func (p *Provider) Send(ctx context.Context, prep billing.Prepared) (billing.Result, error) {
 	switch prep.Kind {
-	case billing.PreparedCustomer, billing.PreparedCheckout, billing.PreparedExpire, billing.PreparedChange, billing.PreparedRenewal,
+	case billing.PreparedSetupCheckout, billing.PreparedCustomer, billing.PreparedCheckout, billing.PreparedExpire, billing.PreparedChange, billing.PreparedRenewal,
 		billing.PreparedPaymentCheckout, billing.PreparedCapture, billing.PreparedCancelPayment:
 	default:
 		return billing.Result{}, fmt.Errorf("%w: unknown prepared kind %q, not sent", billing.ErrRefused, prep.Kind)
@@ -197,6 +214,19 @@ func (p *Provider) Send(ctx context.Context, prep billing.Prepared) (billing.Res
 // decodeResult reads a 2xx answer to prep by its kind.
 func decodeResult(prep billing.Prepared, raw json.RawMessage, date time.Time, res *billing.Result) error {
 	switch prep.Kind {
+	case billing.PreparedSetupCheckout:
+		var sess struct {
+			ID, URL, Mode, Status, Customer string
+			LiveMode                        *bool `json:"livemode"`
+		}
+		if err := json.Unmarshal(raw, &sess); err != nil {
+			return errors.New("billingstripe: setup answer does not decode")
+		}
+		form, _ := url.ParseQuery(string(prep.Body))
+		if !validID(sess.ID) || sess.Mode != "setup" || sess.LiveMode == nil || sess.Customer != form.Get("customer") || sess.Status != "open" || validateRedirectURL(sess.URL, "checkout.stripe.com") != nil {
+			return errors.New("billingstripe: invalid setup session")
+		}
+		res.Checkout = &billing.CheckoutInfo{ID: sess.ID, URL: sess.URL, Customer: sess.Customer, State: billing.CheckoutOpen}
 	case billing.PreparedPaymentCheckout, billing.PreparedCapture, billing.PreparedCancelPayment:
 		info, err := paymentResult(prep, raw)
 		if err != nil {

@@ -1,6 +1,7 @@
 package console
 
 import (
+	"context"
 	"errors"
 	"log"
 	"net/http"
@@ -14,6 +15,13 @@ import (
 // docs/superpowers/specs/LUNA-COPY-RESULT-DOMAINS-1.md, plus controller rulings
 // on four flags. Apply later edits through a copy pass.
 var domainBuyCopy = map[string]string{
+	// Approved by delegation (reviewer), 2026-11-03.
+	"priceChanged": "the price is different from the one you confirmed. confirm the new price to continue",
+	"plan":         capMessage("cli.cap.custom_domain"), // Existing approved plan refusal.
+	// Approved by delegation (Luna), 2026-11-03: domain registration Plan 2, slice 1.
+	"billingSetup": "we could not set up billing for your account. try again later",
+	"currency":     "we could not find a price for this domain in your account currency",
+
 	"title":            "Buy a domain",
 	"name":             "Domain",
 	"check":            "Check availability",
@@ -88,4 +96,15 @@ var domainPurchaseCopy = struct {
 	UnpaidBody:      "Your domain is registered, but the payment did not go through. We will contact you about paying for it.",
 	OperatorSubject: "Domain purchase needs attention",
 	OperatorBody:    "Domain: %s\nPurchase: %s\nAccount: %s\nReason: %s\n",
+}
+
+func domainBuyStateRefusal(key string, status int) *doorRefusal {
+	return &doorRefusal{status, domainBuyCopy[key]}
+}
+
+func (s *Server) domainBuyRegistrarRefusal(ctx context.Context, acct *Account, name string, err error) *doorRefusal {
+	if errors.Is(err, registrar.ErrSetup) {
+		s.purchaseRefusalAlert(ctx, acct, name, "registrar-setup", err.Error())
+	}
+	return domainBuyErrorRefusal(err)
 }

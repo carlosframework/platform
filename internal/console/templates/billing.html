@@ -144,6 +144,10 @@
   <input type="hidden" name="renewal" value="stop">
   <button class="linkish danger" type="submit">{{billingText "button.stop"}}</button>
 </form></div>{{end}}
+{{if eq . "card"}}<div class="settings-row"><form method="post" action="{{$.Base}}/billing/card">
+ <input type="hidden" name="csrf" value="{{$.CSRF}}">
+ <button type="submit">{{billingText "button.card"}}</button>
+</form><p class="muted">{{billingText "card.hint"}}</p></div>{{end}}
 {{if eq . "portal"}}<div class="settings-row"><form method="post" action="{{$.Base}}/billing/portal">
   <input type="hidden" name="csrf" value="{{$.CSRF}}">
   <button type="submit">{{billingText "button.portal"}}</button>

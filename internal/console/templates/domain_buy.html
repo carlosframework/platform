@@ -29,6 +29,7 @@
 })();
 </script>
 {{else if .Quote}}
+{{if .PriceChanged}}<p role="alert">{{$.DomainBuyCopy.priceChanged}}</p>{{end}}
 <p>{{$.DomainBuyCopy.name}}: <strong>{{.Quote.Domain}}</strong></p>
 <p>{{$.DomainBuyCopy.quote}}: {{.Price}}</p>
 <p class="small">{{$.DomainBuyCopy.paymentDetails}}</p>
@@ -38,6 +39,8 @@
 <form method="post" action="{{.Base}}/buy">
  <input type="hidden" name="csrf" value="{{$.CSRF}}">
  <input type="hidden" name="name" value="{{.Quote.Domain}}">
+ <input type="hidden" name="currency" value="{{.Quote.Currency}}">
+ <input type="hidden" name="price" value="{{.Quote.Price}}">
  {{range .Fields}}
  <p><label for="buy-{{.Name}}">{{.Label}}</label>
  <input id="buy-{{.Name}}" name="{{.Name}}" value="{{.Value}}" {{if .Required}}required{{end}}></p>
@@ -49,6 +52,8 @@
  <input type="hidden" name="csrf" value="{{$.CSRF}}">
  <label for="buy-name">{{$.DomainBuyCopy.name}}</label>
  <input id="buy-name" name="name" required>
+ <label for="buy-country">{{$.DomainBuyCopy.Country}}</label>
+ <input id="buy-country" name="country" maxlength="2" pattern="[A-Z]{2}">
  <button type="submit">{{$.DomainBuyCopy.check}}</button>
 </form>
 {{end}}
