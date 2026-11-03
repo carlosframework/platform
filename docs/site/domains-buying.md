@@ -46,7 +46,7 @@ AWS includes this operator step in the procedure above.
 
 ## Configure the console
 
-Set all six variables together. If any is empty or whitespace-only, domain
+Set all eight variables together. If any is empty or whitespace-only, domain
 buying stays off and one startup log line lists the missing variable names.
 A malformed `CARLOS_DOMAIN_CATALOG` stays fatal (operator config error, same as
 `CARLOS_PLAN_CATALOG`); a registrar or zone-host constructor failure logs one line
@@ -59,33 +59,74 @@ underlying provider errors.
 | `CARLOS_OPENPROVIDER_USERNAME` | Username for that Openprovider account. |
 | `CARLOS_OPENPROVIDER_PASSWORD` | Its password, supplied only through the console service's protected `EnvironmentFile`. |
 | `CARLOS_DOMAIN_DELEGATION_SET_ID` | ID of the reusable delegation set. |
+| `CARLOS_DOMAIN_AWS_ACCESS_KEY_ID` | Access key ID for the deployment's dedicated zone-host IAM user. |
+| `CARLOS_DOMAIN_AWS_SECRET_ACCESS_KEY` | Its secret access key, supplied only through the console service's protected `EnvironmentFile`. |
 | `CARLOS_DOMAIN_NAMESERVERS` | Four distinct comma-separated names, for example `ns1.dns.example,ns2.dns.example,ns3.dns.example,ns4.dns.example`. Spaces around entries are accepted. |
 | `CARLOS_DOMAIN_CATALOG` | Absolute path to the catalog JSON file below, readable by the console. |
 
-Keep the password out of command arguments, shell history, unit-file
-`Environment=` entries and source control. Store it in the service's existing
-secret environment file, with restricted ownership and mode `0600`. Restart the
+Keep the registrar password and AWS keys out of command arguments, shell history,
+unit-file `Environment=` entries and source control. Store them only in the
+console service's `EnvironmentFile`, owned by root with mode `0600`. Restart the
 console after changing its environment or catalog.
 
 The console also needs its existing billing provider and plan configuration;
 backend settings alone do not enable purchases. See [Plans](/docs/plans).
-Give the console's AWS role the Route 53 permissions its zone host uses:
-`CreateHostedZone`, `ListHostedZones`, `ListResourceRecordSets`,
-`ChangeResourceRecordSets` and `DeleteHostedZone`. Keep access scoped to the
-deployment wherever the action supports it. The adapter uses the existing AWS
-credential chain; `AWS_REGION` or `AWS_DEFAULT_REGION` selects the signing region,
-defaulting to `us-east-1` when neither is set.
+Create a dedicated IAM user per deployment for the zone host. Give it only this
+policy, replacing `<the deployment's set id>` with your reusable delegation set ID:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": [
+        "route53:CreateHostedZone",
+        "route53:ListHostedZones",
+        "route53:ListHostedZonesByName",
+        "route53:GetChange"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "route53:GetReusableDelegationSet",
+      "Resource": "arn:aws:route53:::delegationset/<the deployment's set id>"
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
+        "route53:GetHostedZone",
+        "route53:DeleteHostedZone",
+        "route53:ChangeResourceRecordSets",
+        "route53:ListResourceRecordSets"
+      ],
+      "Resource": "arn:aws:route53:::hostedzone/*"
+    }
+  ]
+}
+```
+
+Create its access key outside tofu with `aws iam create-access-key`, so the secret
+never enters tofu state. Put the returned key ID and secret in
+`CARLOS_DOMAIN_AWS_ACCESS_KEY_ID` and `CARLOS_DOMAIN_AWS_SECRET_ACCESS_KEY` in the
+console's protected environment file. The zone host uses only these credentials
+and never falls back to the box role. Leave `AWS_PROFILE` and `AWS_DEFAULT_PROFILE`
+unset for the console; the static loader refuses shared profiles. `AWS_REGION` or
+`AWS_DEFAULT_REGION` selects the signing region, defaulting to `us-east-1` when
+neither is set.
 
 With a valid `CARLOS_STEERING_ZONE_ID` and `PLATFORM_APPS_DOMAIN`, the console
 copies the latency A records and health-check IDs from
-`edge.<PLATFORM_APPS_DOMAIN>` in that zone. It needs read access to that zone too.
+`edge.<PLATFORM_APPS_DOMAIN>` in that zone, using the same dedicated credentials.
+The policy above includes read access to that zone.
 Without a steering hostname, bought zones use the IPv4 addresses in the existing
 comma-separated `PLATFORM_EDGE_IPS` setting. Configure working edge addresses
 before buying on a deployment without steering.
 
 ## Set prices and verify
 
-The catalog may list only TLDs that allow WHOIS privacy — if wrong, a TLD is
+The catalog may list only TLDs that allow WHOIS privacy. A TLD without it is
 unbuyable until removed from the catalog.
 
 Save a catalog such as this at the path in `CARLOS_DOMAIN_CATALOG`. These are

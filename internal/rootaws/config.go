@@ -11,6 +11,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/feature/ec2/imds"
 )
 
 const credentialsPath = "/etc/carlos/credentials"
@@ -39,6 +40,28 @@ func LoadDefaultConfig(ctx context.Context, opts ...func(*awsconfig.LoadOptions)
 		return awsconfig.LoadDefaultConfig(ctx, opts...)
 	}
 	return loadRootConfig(ctx, credentialsPath, opts...)
+}
+
+func LoadStaticConfig(ctx context.Context, accessKeyID, secretAccessKey string, opts ...func(*awsconfig.LoadOptions) error) (aws.Config, error) {
+	if accessKeyID == "" {
+		return aws.Config{}, errors.New("rootaws: accessKeyID is empty")
+	}
+	if secretAccessKey == "" {
+		return aws.Config{}, errors.New("rootaws: secretAccessKey is empty")
+	}
+	if os.Getenv("AWS_PROFILE") != "" || os.Getenv("AWS_DEFAULT_PROFILE") != "" {
+		return aws.Config{}, errors.New("static AWS clients do not support AWS_PROFILE or AWS_DEFAULT_PROFILE")
+	}
+	opts = append(opts, awsconfig.WithSharedConfigFiles([]string{}),
+		awsconfig.WithSharedCredentialsFiles([]string{}), awsconfig.WithSharedConfigProfile(""),
+		awsconfig.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(accessKeyID, secretAccessKey, "")),
+		func(o *awsconfig.LoadOptions) error {
+			o.UseEC2IMDSRegion = nil
+			o.EC2IMDSClientEnableState = imds.ClientDisabled
+			o.DefaultsModeOptions.IMDSClient = imds.New(imds.Options{ClientEnableState: imds.ClientDisabled})
+			return nil
+		})
+	return awsconfig.LoadDefaultConfig(ctx, opts...)
 }
 
 func loadRootConfig(ctx context.Context, path string, opts ...func(*awsconfig.LoadOptions) error) (aws.Config, error) {

@@ -4,9 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/route53"
@@ -488,5 +492,100 @@ func TestSteeredRefusesEmptyOrMalformedTargets(t *testing.T) {
 		if _, err := h.Steered().ApexTargets(context.Background()); err == nil {
 			t.Fatalf("accepted %#v", records)
 		}
+	}
+}
+
+func TestNewRequiresStaticCredentials(t *testing.T) {
+	for _, field := range []string{"AccessKeyID", "SecretAccessKey"} {
+		t.Run(field, func(t *testing.T) {
+			c := Config{AccessKeyID: "ACCESS_SENTINEL", SecretAccessKey: "SECRET_SENTINEL", DelegationSetID: "NTEST", Nameservers: []string{"ns1.dns.example", "ns2.dns.example", "ns3.dns.example", "ns4.dns.example"}}
+			if field == "AccessKeyID" {
+				c.AccessKeyID = ""
+			} else {
+				c.SecretAccessKey = ""
+			}
+			h, err := New(context.Background(), c)
+			if h != nil || err == nil || !strings.Contains(err.Error(), field) || strings.Contains(err.Error(), "SENTINEL") {
+				t.Fatalf("missing credential field not safely refused: %v", err)
+			}
+		})
+	}
+}
+
+func TestConfigRedactsCredentials(t *testing.T) {
+	c := Config{AccessKeyID: "ACCESS_SENTINEL", SecretAccessKey: "SECRET_SENTINEL"}
+	for _, format := range []string{"%v", "%+v", "%#v"} {
+		for _, value := range []any{c, &c} {
+			if strings.Contains(fmt.Sprintf(format, value), "SENTINEL") {
+				t.Fatal("config formatting leaked credentials")
+			}
+		}
+	}
+}
+
+func TestNewUsesStaticCredentialsForZonesAndSteering(t *testing.T) {
+	for _, key := range []string{"AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "AWS_REGION", "AWS_DEFAULT_REGION"} {
+		t.Setenv(key, "")
+	}
+	t.Setenv("AWS_ACCESS_KEY_ID", "BOX_ACCESS")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "BOX_SECRET")
+	t.Setenv("AWS_SESSION_TOKEN", "BOX_TOKEN")
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+	paths := make(chan string, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.Header.Get("Authorization"), "Credential=ZONE_ACCESS/") || r.Header.Get("X-Amz-Security-Token") != "" {
+			t.Error("Route 53 request did not use the dedicated static credentials")
+		}
+		paths <- r.URL.Path
+		w.Header().Set("Content-Type", "text/xml")
+		if strings.HasSuffix(r.URL.Path, "/rrset") {
+			io.WriteString(w, `<ListResourceRecordSetsResponse xmlns="https://route53.amazonaws.com/doc/2013-04-01/"><ResourceRecordSets><ResourceRecordSet><Name>edge.apps.example.</Name><Type>A</Type><TTL>60</TTL><ResourceRecords><ResourceRecord><Value>192.0.2.1</Value></ResourceRecord></ResourceRecords></ResourceRecordSet></ResourceRecordSets><IsTruncated>false</IsTruncated><MaxItems>100</MaxItems></ListResourceRecordSetsResponse>`)
+			return
+		}
+		io.WriteString(w, `<ListHostedZonesResponse xmlns="https://route53.amazonaws.com/doc/2013-04-01/"><HostedZones></HostedZones><IsTruncated>false</IsTruncated><MaxItems>100</MaxItems></ListHostedZonesResponse>`)
+	}))
+	defer server.Close()
+	t.Setenv("AWS_ENDPOINT_URL_ROUTE_53", server.URL)
+	t.Setenv("AWS_ENDPOINT_URL", server.URL)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	h, err := New(ctx, Config{AccessKeyID: "ZONE_ACCESS", SecretAccessKey: "ZONE_SECRET", DelegationSetID: "NTEST", Nameservers: []string{"ns1.dns.example", "ns2.dns.example", "ns3.dns.example", "ns4.dns.example"}, SteeringZoneID: "ZSTEER", SteeringHost: "edge.apps.example"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.client.ListHostedZones(ctx, &route53.ListHostedZonesInput{}); err != nil {
+		t.Fatal(err)
+	}
+	targets, err := h.Steered().ApexTargets(ctx)
+	if err != nil || len(targets) != 1 || targets[0].IP != "192.0.2.1" {
+		t.Fatalf("steering targets: %v, %v", targets, err)
+	}
+	if len(paths) != 2 {
+		t.Fatal("expected zone and steering requests")
+	}
+	if got := <-paths; got != "/2013-04-01/hostedzone" {
+		t.Fatalf("zone path: %q", got)
+	}
+	if got := <-paths; got != "/2013-04-01/hostedzone/ZSTEER/rrset" {
+		t.Fatalf("steering path: %q", got)
+	}
+}
+
+func TestHostFormattingNeverPrintsKeys(t *testing.T) {
+	h, err := New(context.Background(), Config{
+		DelegationSetID: "NSET", Nameservers: []string{"ns1.example.net", "ns2.example.net", "ns3.example.net", "ns4.example.net"},
+		AccessKeyID: "AKIAEXAMPLEKEYID", SecretAccessKey: "very-secret-value",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"%v", "%+v", "%#v", "%s"} {
+		out := fmt.Sprintf(f, h)
+		if strings.Contains(out, "very-secret-value") || strings.Contains(out, "AKIAEXAMPLEKEYID") {
+			t.Fatalf("%s printed a key: %q", f, out)
+		}
+	}
+	if h.config.SecretAccessKey != "" || h.config.AccessKeyID != "" {
+		t.Fatal("Host kept the keys after building its client")
 	}
 }

@@ -19,12 +19,14 @@ import (
 
 func domainTestEnv() map[string]string {
 	return map[string]string{
-		"CARLOS_OPENPROVIDER_URL":         "https://registrar.example/v1",
-		"CARLOS_OPENPROVIDER_USERNAME":    "operator-test-user",
-		"CARLOS_OPENPROVIDER_PASSWORD":    " secret-test-password ",
-		"CARLOS_DOMAIN_DELEGATION_SET_ID": "NTEST123",
-		"CARLOS_DOMAIN_NAMESERVERS":       "ns1.dns.example, ns2.dns.example,ns3.dns.example,ns4.dns.example",
-		"CARLOS_DOMAIN_CATALOG":           "../../internal/domainreg/testdata/catalog.json",
+		"CARLOS_OPENPROVIDER_URL":             "https://registrar.example/v1",
+		"CARLOS_OPENPROVIDER_USERNAME":        "operator-test-user",
+		"CARLOS_OPENPROVIDER_PASSWORD":        " secret-test-password ",
+		"CARLOS_DOMAIN_DELEGATION_SET_ID":     "NTEST123",
+		"CARLOS_DOMAIN_AWS_ACCESS_KEY_ID":     "ZONE_TEST_ACCESS",
+		"CARLOS_DOMAIN_AWS_SECRET_ACCESS_KEY": " zone-test-secret/+== ",
+		"CARLOS_DOMAIN_NAMESERVERS":           "ns1.dns.example, ns2.dns.example,ns3.dns.example,ns4.dns.example",
+		"CARLOS_DOMAIN_CATALOG":               "../../internal/domainreg/testdata/catalog.json",
 	}
 }
 
@@ -114,6 +116,9 @@ func TestDomainBackendsSteeredWhenSteeringOn(t *testing.T) {
 					return wantR, nil
 				}, func(ctx context.Context, cfg route53zones.Config) (*route53zones.Host, error) {
 					zoneCalls++
+					if cfg.AccessKeyID != env["CARLOS_DOMAIN_AWS_ACCESS_KEY_ID"] || cfg.SecretAccessKey != env["CARLOS_DOMAIN_AWS_SECRET_ACCESS_KEY"] {
+						t.Fatal("zone credentials changed, including secret whitespace")
+					}
 					if ctx == nil || ctx.Err() != nil {
 						t.Fatal("zone constructor requires a live context")
 					}
@@ -144,7 +149,7 @@ func TestDomainBackendsErrorNeverLeaksPassword(t *testing.T) {
 		t.Run(stage, func(t *testing.T) {
 			t.Setenv("CARLOS_STEERING_ZONE_ID", "")
 			env := domainTestEnv()
-			secret := env["CARLOS_OPENPROVIDER_PASSWORD"]
+			secret := env["CARLOS_OPENPROVIDER_PASSWORD"] + env["CARLOS_DOMAIN_AWS_ACCESS_KEY_ID"] + env["CARLOS_DOMAIN_AWS_SECRET_ACCESS_KEY"]
 			logs := domainTestLog(t)
 			if stage == "catalog" {
 				env["CARLOS_DOMAIN_CATALOG"] = filepath.Join(t.TempDir(), secret)
@@ -152,7 +157,7 @@ func TestDomainBackendsErrorNeverLeaksPassword(t *testing.T) {
 			r, z, a, c, err := domainBackends(func(k string) string { return env[k] },
 				func(cfg openprovider.Config) (registrar.Registrar, error) {
 					if stage == "registrar" {
-						return nil, fmt.Errorf("constructor failed: %+v", cfg)
+						return nil, fmt.Errorf("constructor failed: %+v %s", cfg, secret)
 					}
 					return registrartest.New(), nil
 				}, func(context.Context, route53zones.Config) (*route53zones.Host, error) {
@@ -167,8 +172,10 @@ func TestDomainBackendsErrorNeverLeaksPassword(t *testing.T) {
 			if stage != "catalog" && strings.Count(logs.String(), "\n") != 1 {
 				t.Fatal("adapter failure must log one line")
 			}
-			if strings.Contains(fmt.Sprintf("%+v", err)+logs.String(), strings.TrimSpace(secret)) {
-				t.Fatal("startup error leaked the password")
+			for _, name := range []string{"CARLOS_OPENPROVIDER_PASSWORD", "CARLOS_DOMAIN_AWS_ACCESS_KEY_ID", "CARLOS_DOMAIN_AWS_SECRET_ACCESS_KEY"} {
+				if strings.Contains(fmt.Sprintf("%+v", err)+logs.String(), strings.TrimSpace(env[name])) {
+					t.Fatal("startup error leaked credentials")
+				}
 			}
 		})
 	}
