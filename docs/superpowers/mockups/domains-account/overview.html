@@ -1,0 +1,83 @@
+<style>
+  .cx { font: 14px/1.45 system-ui, sans-serif; color: #1d1b22; background: #faf9fb; padding: 0; }
+  .cx .hdr { display:flex; align-items:center; gap:1.4rem; padding:.7rem 1rem; border-bottom:1px solid #eae7f0; background:#fff; }
+  .cx .hdr .acct { font-weight:600; }
+  .cx .hdr a { color:#6b6676; text-decoration:none; font-size:13px; }
+  .cx .hdr a.on { color:#1d1b22; font-weight:600; border-bottom:2px solid #6d4aff; padding-bottom:2px; }
+  .cx .body { padding:1rem; }
+  .cx .top { display:flex; justify-content:space-between; align-items:center; margin-bottom:.8rem; }
+  .cx h4 { margin:0; font-size:18px; }
+  .cx .btn { background:#6d4aff; color:#fff; border-radius:6px; padding:.35rem .7rem; font-size:13px; font-weight:600; }
+  .cx .btn2 { border:1px solid #d9d4e3; background:#fff; border-radius:6px; padding:.3rem .6rem; font-size:12px; color:#1d1b22; }
+  .cx .card { background:#fff; border:1px solid #eae7f0; border-radius:8px; margin-bottom:.7rem; }
+  .cx .card .ch { display:flex; justify-content:space-between; align-items:center; padding:.65rem .8rem; border-bottom:1px solid #f0edf4; }
+  .cx .name { font-weight:600; font-family: ui-monospace, monospace; font-size:13.5px; }
+  .cx .meta { color:#6b6676; font-size:12px; }
+  .cx .pill { display:inline-block; font-size:11px; padding:.05rem .45rem; border-radius:99px; background:#f1edff; color:#4b2fd0; margin-left:.4rem; font-family:system-ui; font-weight:500; }
+  .cx .pill.ext { background:#f0eff2; color:#57525f; }
+  .cx .row { display:flex; justify-content:space-between; padding:.45rem .8rem; font-size:13px; border-top:1px solid #f6f4f8; }
+  .cx .row:first-of-type { border-top:0; }
+  .cx .ok { color:#1f7a4d; } .cx .wait { color:#a15c00; }
+  .cx table { width:100%; border-collapse:collapse; font-size:13px; background:#fff; border:1px solid #eae7f0; border-radius:8px; }
+  .cx th { text-align:left; font-weight:600; font-size:12px; color:#6b6676; padding:.5rem .7rem; background:#f6f4f9; border-bottom:1px solid #eae7f0; }
+  .cx td { padding:.5rem .7rem; border-bottom:1px solid #f0edf4; vertical-align:top; }
+  .cx code { font-size:12.5px; }
+  .cx .toggle { display:inline-block; width:26px; height:14px; border-radius:99px; background:#6d4aff; position:relative; vertical-align:middle; }
+  .cx .toggle::after { content:""; position:absolute; right:2px; top:2px; width:10px; height:10px; border-radius:50%; background:#fff; }
+</style>
+
+<h2>Account → Domains: how should the overview read?</h2>
+<p class="subtitle">Same four domains both ways: two bought here, one brought from elsewhere with two addresses on different apps. Wording is placeholder; it goes through copy review before anything is built.</p>
+
+<div class="split">
+<div class="mockup" data-choice="a" onclick="toggleSelect(this)">
+  <div class="mockup-header">A · One card per domain, its addresses inside</div>
+  <div class="mockup-body cx">
+    <div class="hdr"><span class="acct">Northwind</span><a>Apps</a><a class="on">Domains</a><a>Fleet</a><a>Team</a><a>Billing</a><a>Settings</a></div>
+    <div class="body">
+      <div class="top"><h4>Domains</h4><span style="display:flex;gap:.5rem"><span class="btn2">Add a domain you own</span><span class="btn">Buy a domain</span></span></div>
+
+      <div class="card">
+        <div class="ch"><span><span class="name">brightkettle.com</span><span class="pill">Bought here</span></span>
+          <span class="meta">Renews 4 Nov 2027 · £12 &nbsp;<span class="toggle"></span> Auto-renew</span></div>
+        <div class="row"><span><code>brightkettle.com</code></span><span>→ <b>shop</b> &nbsp;<span class="ok">● Live</span></span></div>
+        <div class="row"><span><code>www.brightkettle.com</code></span><span>→ <b>shop</b> &nbsp;<span class="ok">● Live</span></span></div>
+      </div>
+
+      <div class="card">
+        <div class="ch"><span><span class="name">kettle-club.net</span><span class="pill">Bought here</span></span>
+          <span class="meta">Renews 4 Nov 2027 · £15 &nbsp;<span class="toggle"></span> Auto-renew</span></div>
+        <div class="row"><span class="meta">Not pointed at an app yet</span><span class="btn2">Point at an app</span></div>
+      </div>
+
+      <div class="card">
+        <div class="ch"><span><span class="name">example.org</span><span class="pill ext">Registered elsewhere</span></span>
+          <span class="meta">DNS managed at your registrar</span></div>
+        <div class="row"><span><code>www.example.org</code></span><span>→ <b>blog</b> &nbsp;<span class="ok">● Live</span></span></div>
+        <div class="row"><span><code>docs.example.org</code></span><span>→ <b>docs</b> &nbsp;<span class="wait">● Waiting for DNS</span></span></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="mockup" data-choice="b" onclick="toggleSelect(this)">
+  <div class="mockup-header">B · One table of addresses, ownership as a column</div>
+  <div class="mockup-body cx">
+    <div class="hdr"><span class="acct">Northwind</span><a>Apps</a><a class="on">Domains</a><a>Fleet</a><a>Team</a><a>Billing</a><a>Settings</a></div>
+    <div class="body">
+      <div class="top"><h4>Domains</h4><span style="display:flex;gap:.5rem"><span class="btn2">Add a domain you own</span><span class="btn">Buy a domain</span></span></div>
+      <table>
+        <tr><th>Address</th><th>App</th><th>Status</th><th>Registration</th></tr>
+        <tr><td><code>brightkettle.com</code></td><td>shop</td><td class="ok">● Live</td><td>Bought here · renews 4 Nov 2027</td></tr>
+        <tr><td><code>www.brightkettle.com</code></td><td>shop</td><td class="ok">● Live</td><td>Bought here · renews 4 Nov 2027</td></tr>
+        <tr><td><code>kettle-club.net</code></td><td class="meta">None</td><td class="meta">Not in use</td><td>Bought here · renews 4 Nov 2027</td></tr>
+        <tr><td><code>www.example.org</code></td><td>blog</td><td class="ok">● Live</td><td class="meta">Elsewhere</td></tr>
+        <tr><td><code>docs.example.org</code></td><td>docs</td><td class="wait">● Waiting for DNS</td><td class="meta">Elsewhere</td></tr>
+      </table>
+      <p class="meta" style="margin-top:.6rem">Renewal and transfer live on each bought domain's own page.</p>
+    </div>
+  </div>
+</div>
+</div>
+
+<p class="subtitle" style="margin-top:1rem">Both put Domains in the account's top nav, between Apps and Fleet. My lean is A: it keeps the thing you pay for (the domain) separate from where it points (the addresses), and renewal sits on the card.</p>

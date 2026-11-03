@@ -1,0 +1,105 @@
+<style>
+  .cx { font: 14px/1.45 system-ui, sans-serif; color: #1d1b22; background: #faf9fb; }
+  .cx .hdr { display:flex; align-items:center; gap:1.4rem; padding:.7rem 1rem; border-bottom:1px solid #eae7f0; background:#fff; }
+  .cx .hdr .acct { font-weight:600; }
+  .cx .hdr a { color:#6b6676; font-size:13px; }
+  .cx .hdr a.on { color:#1d1b22; font-weight:600; border-bottom:2px solid #6d4aff; padding-bottom:2px; }
+  .cx .body { padding:1rem; }
+  .cx h4 { margin:0; font-size:18px; font-family: ui-monospace, monospace; }
+  .cx h5 { margin:0 0 .45rem; font-size:14px; }
+  .cx .meta { color:#6b6676; font-size:12px; }
+  .cx .card { background:#fff; border:1px solid #eae7f0; border-radius:8px; padding:.75rem .8rem; margin-bottom:.65rem; }
+  .cx .btn { background:#6d4aff; color:#fff; border-radius:6px; padding:.3rem .65rem; font-size:12px; font-weight:600; display:inline-block; }
+  .cx .btn2 { border:1px solid #d9d4e3; background:#fff; border-radius:6px; padding:.25rem .55rem; font-size:12px; display:inline-block; }
+  .cx .row { display:flex; justify-content:space-between; align-items:center; padding:.35rem 0; font-size:13px; border-top:1px solid #f3f1f6; }
+  .cx .row:first-of-type { border-top:0; }
+  .cx .ok { color:#1f7a4d; } .cx .wait { color:#a15c00; }
+  .cx .pill { display:inline-block; font-size:11px; padding:.05rem .45rem; border-radius:99px; background:#f1edff; color:#4b2fd0; margin-left:.4rem; font-family:system-ui; }
+  .cx .toggle { display:inline-block; width:26px; height:14px; border-radius:99px; background:#6d4aff; position:relative; vertical-align:middle; }
+  .cx .toggle::after { content:""; position:absolute; right:2px; top:2px; width:10px; height:10px; border-radius:50%; background:#fff; }
+  .cx .crumb { font-size:12px; color:#6b6676; margin-bottom:.3rem; }
+  .cx table { width:100%; border-collapse:collapse; font-size:13px; }
+  .cx th { text-align:left; font-size:12px; color:#6b6676; font-weight:600; padding:.35rem .4rem; border-bottom:1px solid #eae7f0; }
+  .cx td { padding:.4rem .4rem; border-bottom:1px solid #f3f1f6; }
+  .cx code { font-size:12.5px; }
+  .cx .apptabs { display:flex; gap:1rem; font-size:13px; border-bottom:1px solid #eae7f0; margin-bottom:.8rem; padding-bottom:.4rem; color:#6b6676; }
+  .cx .apptabs .on { color:#1d1b22; font-weight:600; }
+  .cx .side { display:flex; gap:.9rem; }
+  .cx .side .nav { font-size:13px; color:#6b6676; display:flex; flex-direction:column; gap:.3rem; min-width:6.5rem; }
+  .cx .side .nav .on { color:#1d1b22; font-weight:600; background:#f1edff; border-radius:5px; padding:.1rem .4rem; margin-left:-.4rem; }
+</style>
+
+<h2>A domain's own page, and the app's Domains settings</h2>
+<p class="subtitle">Left: what you see after clicking a domain bought here. Right: the app's Settings → Domains after the change. Placeholder wording.</p>
+
+<div class="split">
+<div class="mockup">
+  <div class="mockup-header">Account → Domains → brightkettle.com</div>
+  <div class="mockup-body cx">
+    <div class="hdr"><span class="acct">Northwind</span><a>Apps</a><a class="on">Domains</a><a>Fleet</a><a>Team</a><a>Billing</a><a>Settings</a></div>
+    <div class="body">
+      <div class="crumb">Domains /</div>
+      <div style="display:flex;align-items:center;margin-bottom:.8rem"><h4>brightkettle.com</h4><span class="pill">Bought here</span></div>
+
+      <div class="card">
+        <h5>Addresses</h5>
+        <div class="row"><code>brightkettle.com</code><span>→ <b>shop</b> &nbsp;<span class="ok">● Live</span></span></div>
+        <div class="row"><code>www.brightkettle.com</code><span>→ <b>shop</b> &nbsp;<span class="ok">● Live</span></span></div>
+        <div class="row"><span class="meta">Point another address, like docs.brightkettle.com, at an app</span><span class="btn2">Add address</span></div>
+      </div>
+
+      <div class="card">
+        <h5>Renewal</h5>
+        <div class="row"><span>Renews 4 Nov 2027 for £12</span><span><span class="toggle"></span> Auto-renew</span></div>
+        <div class="row"><span class="meta">Charged to Visa ending 4242</span><span class="btn2">Change card</span></div>
+      </div>
+
+      <div class="card">
+        <h5>Registered to</h5>
+        <div class="row"><span><b>Jo Rivera</b> · Northwind Ltd <span class="meta">· GB</span></span><span class="btn2">Change owner</span></div>
+        <p class="meta" style="margin:.3rem 0 0">Changing the owner emails them to confirm and locks transfers for 60 days.</p>
+      </div>
+
+      <div class="card">
+        <h5>DNS records</h5>
+        <table>
+          <tr><th>Name</th><th>Type</th><th>Value</th></tr>
+          <tr><td>@</td><td>MX</td><td>10 mail.example.net</td></tr>
+          <tr><td>@</td><td>TXT</td><td>v=spf1 include:example.net -all</td></tr>
+        </table>
+        <p class="meta" style="margin:.4rem 0 0">Your app's addresses are managed for you and aren't listed here. <span class="btn2">Add record</span></p>
+      </div>
+
+      <div class="card">
+        <h5>Moving it elsewhere</h5>
+        <div class="row"><span class="meta">Get a transfer code to move it to another registrar. We recommend DNSimple.</span><span class="btn2">Transfer out</span></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="mockup">
+  <div class="mockup-header">Apps → shop → Settings → Domains</div>
+  <div class="mockup-body cx">
+    <div class="hdr"><span class="acct">Northwind</span><a class="on">Apps</a><a>Domains</a><a>Fleet</a><a>Team</a><a>Billing</a><a>Settings</a></div>
+    <div class="body">
+      <div class="apptabs"><span>Overview</span><span>Deploys</span><span>Logs</span><span class="on">Settings</span></div>
+      <div class="side">
+        <div class="nav"><span>General</span><span class="on">Domains</span><span>Email</span><span>Secrets</span></div>
+        <div style="flex:1">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:.5rem"><h5 style="margin:0">Domains for shop</h5><span class="meta">All of Northwind's domains →</span></div>
+          <div class="card" style="padding:.3rem .8rem">
+            <div class="row"><code>brightkettle.com</code><span class="ok">● Live</span></div>
+            <div class="row"><code>www.brightkettle.com</code><span class="ok">● Live</span></div>
+            <div class="row"><code>shop.(platform domain)</code><span class="meta">platform address</span></div>
+          </div>
+          <span class="btn">Buy a domain</span> <span class="btn2">Attach a domain you own</span>
+          <p class="meta" style="margin:.6rem 0 0">Buying here points the new domain at shop for you.</p>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+</div>
+
+<p class="subtitle" style="margin-top:1rem">A domain registered elsewhere gets the same page without Renewal, Registered to and Transfer out. In their place it shows the DNS records to set at your registrar.</p>

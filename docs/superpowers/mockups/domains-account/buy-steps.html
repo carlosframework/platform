@@ -1,0 +1,82 @@
+<style>
+  .cx { font: 14px/1.45 system-ui, sans-serif; color: #1d1b22; background: #faf9fb; }
+  .cx .hdr { display:flex; align-items:center; gap:1.4rem; padding:.7rem 1rem; border-bottom:1px solid #eae7f0; background:#fff; }
+  .cx .hdr .acct { font-weight:600; }
+  .cx .hdr a { color:#6b6676; font-size:13px; }
+  .cx .hdr a.on { color:#1d1b22; font-weight:600; border-bottom:2px solid #6d4aff; padding-bottom:2px; }
+  .cx .body { padding:1rem; }
+  .cx h4 { margin:0 0 .5rem; font-size:18px; }
+  .cx h5 { margin:0 0 .5rem; font-size:14px; }
+  .cx .meta { color:#6b6676; font-size:12px; }
+  .cx .card { background:#fff; border:1px solid #eae7f0; border-radius:8px; padding:.8rem; margin-bottom:.7rem; }
+  .cx .in { border:1px solid #d9d4e3; border-radius:6px; padding:.35rem .55rem; background:#fff; font-size:13px; display:block; }
+  .cx .in.focus { border-color:#6d4aff; box-shadow:0 0 0 3px #ece6ff; }
+  .cx .btn { background:#6d4aff; color:#fff; border-radius:6px; padding:.35rem .7rem; font-size:13px; font-weight:600; display:inline-block; }
+  .cx .btn2 { border:1px solid #d9d4e3; background:#fff; border-radius:6px; padding:.3rem .6rem; font-size:12px; display:inline-block; }
+  .cx .res { display:flex; justify-content:space-between; align-items:center; padding:.45rem .6rem; border:1px solid #eae7f0; border-radius:6px; margin-top:.4rem; font-size:13px; }
+  .cx .res.pick { border-color:#6d4aff; background:#f6f3ff; }
+  .cx .ok { color:#1f7a4d; }
+  .cx .steps { display:flex; gap:.4rem; margin-bottom:.8rem; font-size:12px; }
+  .cx .steps span { padding:.15rem .55rem; border-radius:99px; background:#f0eff2; color:#57525f; }
+  .cx .steps span.on { background:#6d4aff; color:#fff; }
+  .cx .steps span.done { background:#e6f4ec; color:#1f7a4d; }
+  .cx .menu { border:1px solid #d9d4e3; border-radius:6px; margin-top:.25rem; background:#fff; box-shadow:0 6px 18px rgba(30,20,60,.08); font-size:13px; }
+  .cx .menu div { padding:.45rem .6rem; border-top:1px solid #f3f1f6; }
+  .cx .menu div:first-child { border-top:0; }
+  .cx .menu .hl { background:#f6f3ff; }
+  .cx .menu .add { color:#4b2fd0; font-weight:600; }
+  .cx .sum { display:flex; justify-content:space-between; font-size:13px; padding:.25rem 0; }
+  .cx code { font-size:12.5px; }
+</style>
+
+<h2>Three steps, with saved contacts</h2>
+<p class="subtitle">Step 1 and step 3 (step 2 is the app picker you saw). The contact field searches the people this account has registered domains to before. Placeholder wording.</p>
+
+<div class="split">
+<div class="mockup">
+  <div class="mockup-header">Step 1 · Name</div>
+  <div class="mockup-body cx">
+    <div class="hdr"><span class="acct">Northwind</span><a>Apps</a><a class="on">Domains</a><a>Fleet</a><a>Team</a><a>Billing</a><a>Settings</a></div>
+    <div class="body">
+      <h4>Buy a domain</h4>
+      <div class="steps"><span class="on">1 Name</span><span>2 App</span><span>3 Details and pay</span></div>
+      <div class="card">
+        <h5>Find a name</h5>
+        <span class="in focus">brightkettle</span>
+        <div class="res pick"><span><code>brightkettle.com</code> <span class="ok">Available</span></span><span>£12 a year</span></div>
+        <div class="res"><span><code>brightkettle.net</code> <span class="ok">Available</span></span><span>£15 a year</span></div>
+      </div>
+      <span class="btn">Next</span>
+    </div>
+  </div>
+</div>
+
+<div class="mockup">
+  <div class="mockup-header">Step 3 · Details and pay (contact list open)</div>
+  <div class="mockup-body cx">
+    <div class="hdr"><span class="acct">Northwind</span><a>Apps</a><a class="on">Domains</a><a>Fleet</a><a>Team</a><a>Billing</a><a>Settings</a></div>
+    <div class="body">
+      <h4>Buy a domain</h4>
+      <div class="steps"><span class="done">✓ Name</span><span class="done">✓ App</span><span class="on">3 Details and pay</span></div>
+      <div class="card">
+        <h5>Registered to</h5>
+        <span class="in focus">jo</span>
+        <div class="menu">
+          <div class="hl"><b>Jo Rivera</b> · Northwind Ltd<br><span class="meta">jo@northwind.example · GB · used for 2 domains</span></div>
+          <div><b>Joanna Park</b><br><span class="meta">joanna@example.com · IE</span></div>
+          <div class="add">+ Add a new contact</div>
+        </div>
+        <p class="meta" style="margin:.5rem 0 0">The domain is legally theirs. Their country sets the currency.</p>
+      </div>
+      <div class="card">
+        <div class="sum"><span><code>brightkettle.com</code> for 1 year</span><span>£12</span></div>
+        <div class="sum"><span class="meta">Points at</span><span class="meta">shop</span></div>
+        <div class="sum"><span class="meta">Renews automatically</span><span class="meta">you can turn this off later</span></div>
+      </div>
+      <span class="btn2">Back</span> <span class="btn">Pay £12</span>
+    </div>
+  </div>
+</div>
+</div>
+
+<p class="subtitle" style="margin-top:1rem">"Add a new contact" opens the name, email, address and country fields in place, and saves the contact for next time.</p>
