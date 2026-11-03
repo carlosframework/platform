@@ -22,7 +22,7 @@
     {{range .Includes}}<li>{{icon "check"}}<span>{{.Text}}</span></li>
     {{end}}
   </ul>{{end}}
-  {{/* The usage, here only when no pack row carries it (billingusage.go). */}}
+  {{/* Usage that no pack row carries, including PDFs (billingusage.go). */}}
   {{with .Usage}}{{if .Rows}}<div class="billing-usage">
     <dl>
       {{range .Rows}}<div><dt>{{.Label}}</dt><dd class="use{{if .Use.Level}} use-{{.Use.Level}}{{end}}">{{.Use.Text}}</dd></div>

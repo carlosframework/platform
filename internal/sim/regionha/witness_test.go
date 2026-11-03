@@ -18,8 +18,7 @@ import (
 	"github.com/carlosframework/platform/internal/hafresh"
 )
 
-// Witness scenarios, in the engines model's shape
-// (internal/sim/engines/witness_test.go).
+// Witness scenarios for the region HA model.
 //
 // The random sweep reaches some interleavings rarely. A witness is one
 // fixed, hand-scheduled scenario for one rule: it forces exactly the

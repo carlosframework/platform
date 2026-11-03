@@ -34,6 +34,11 @@
           "blurb": "Ask for one object to be scanned, read the verdict, and verify the callback that tells you it is done."
         },
         {
+          "slug": "pdfs",
+          "label": "PDFs",
+          "blurb": "Render an invoice, attach it to an email, and use Gotenberg from your app."
+        },
+        {
           "slug": "plans",
           "label": "Plans",
           "blurb": "Give accounts limits, packs and sponsorship. Plans stay off until you configure a catalog."

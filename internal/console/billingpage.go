@@ -750,6 +750,9 @@ func planIncludes(l plans.Limits, maxMembers int) []billingInclude {
 	if l.DiskBytes > 0 {
 		add(fmt.Sprintf(billingCopy["limit.disk"], billingBytes(l.DiskBytes)))
 	}
+	if l.PDFRendersMonth > 0 {
+		add(fmt.Sprintf(billingCopy["limit.pdf"], billingCount(int64(l.PDFRendersMonth))))
+	}
 	if l.CustomDomains {
 		add(billingCopy["limit.domains"])
 	}

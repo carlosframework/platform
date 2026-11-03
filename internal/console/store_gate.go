@@ -207,6 +207,7 @@ var claimSQLTables = map[string]claimSQLTable{
 	"mail_counts":           {Sqid: "account", App: "app"},
 	"mail_sender_counts":    {Sqid: "account", App: "app"},
 	"mail_events":           {Sqid: "account", App: "app"},
+	"pdf_renders":           {Sqid: "account", App: "app"},
 	"mail_event_hooks":      {Sqid: "account", App: "app"},
 	"mail_event_deliveries": {Sqid: "account", App: "app"},
 	// Pending lifetimes (lifetimes_store.go): intents on a claims-off host's

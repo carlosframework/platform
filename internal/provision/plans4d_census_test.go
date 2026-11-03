@@ -17,7 +17,10 @@ func plans4dWriteCensusInventory() []censusEntry {
 	entries := append([]censusEntry(nil), plan14SelfServeMoves1WriteCensusInventory()...)
 	replacements := []censusEntry{
 		{"internal/console/server.go", "NewServer", "key-site", "lit:instances", "dd9a548e78d5b4d7e2fea07a0201e872b8e5ef1c3f6b3b0191e315f5af5b800c"},
-		{"internal/console/plangrace.go", "const#1", "key-site", "lit:sidecars", "77ae90530cb1571fcd224c2aa5a935d7a85dac476775bdb8d0ffe4c2e6afd289"},
+		// PDF service Task 7c (R15), self-review: adds capPDF = "pdf" for
+		// monthly renders. The existing sidecars cap literal is unchanged;
+		// this declaration adds no bucket key or record write.
+		{"internal/console/plangrace.go", "const#1", "key-site", "lit:sidecars", "9327b34efe3a1269f83c5751b66b932ee8bbc9f52e4a39c8a57bb9e227b303d1"},
 	}
 	for _, r := range replacements {
 		found := false

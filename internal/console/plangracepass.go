@@ -313,9 +313,15 @@ func planNoticeText(n planNotice, surface string) string {
 		return fmt.Sprintf(planNoticeCopy[surface+".lapse_grace"], use, n.GraceEnds.UTC().Format("2 January 2006"))
 	}
 	if f, ok := planNoticeCopy[surface+"."+n.Stage]; ok && n.Stage != "" {
+		if n.Stage == "pdf_refused" {
+			return f
+		}
 		return fmt.Sprintf(f, use)
 	}
 	if n.Level.over() {
+		if f, ok := planNoticeCopy[surface+".pdf_over"]; ok && n.Cap == capPDF {
+			return fmt.Sprintf(f, use, n.GraceEnds.UTC().Format("2 January 2006"))
+		}
 		return fmt.Sprintf(planNoticeCopy[surface+".over"], use, n.GraceEnds.UTC().Format("2 January 2006"))
 	}
 	return fmt.Sprintf(planNoticeCopy[surface+".warn"], use)
@@ -451,6 +457,8 @@ func (s *Server) planStage(acct *Account, now time.Time) func(capState) string {
 			return stage
 		}
 		switch {
+		case st.Cap == capPDF && st.Period == capPeriod(capPDF, now) && l.PDFRendersMonth > 0 && st.Used/2 >= int64(l.PDFRendersMonth):
+			return "pdf_refused"
 		case st.Cap == capEmail && pauseAt > 0 && st.Used >= pauseAt:
 			return "email_paused"
 		case st.Cap == capStorage && storageDenyDue(st, now):

@@ -1089,6 +1089,7 @@ func (s *Server) registerCLIRoutes() {
 	// And reading the answer back (spec §5.2), same role and same reasoning:
 	// an app asking about its own object.
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/store/scan/object", svcrole.Allow(svcrole.Service), s.handleAPIScanObject)
+	s.cliRoute("POST /api/cli/apps/{account}/{app}/pdf/{route...}", svcrole.Allow(svcrole.Service), s.handleAPIPDF)
 	// The relay family (internal/console/apirelay.go, relay spec §5): the
 	// platform STUN/TURN relay's app-facing doors. enable/status/disable are
 	// the member's own verbs — declaring, inspecting and ending the app's own
@@ -1138,6 +1139,7 @@ func (s *Server) registerCLIRoutes() {
 	s.cliRoute("GET /api/cli/system/layout", svcrole.Set{}, s.handleAPISystemLayoutGet)
 	s.cliRoute("POST /api/cli/system/layout", svcrole.Set{}, s.handleAPISystemLayoutSet)
 	s.cliRoute("GET /api/cli/system/antivirus", svcrole.Set{}, s.handleAPISystemAntivirusGet)
+	s.cliRoute("GET /api/cli/system/pdf", svcrole.Set{}, s.handleAPISystemPDFGet)
 	s.cliRoute("POST /api/cli/system/antivirus", svcrole.Set{}, s.handleAPISystemAntivirusSet)
 	s.cliRoute("POST /api/cli/system/antivirus/rotate-webhook-key", svcrole.Set{}, s.handleAPISystemWebhookRotate)
 	// Platform GeoIP (geoip spec §4.2): apiSystemRoller, like the update

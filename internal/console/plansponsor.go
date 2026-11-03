@@ -89,6 +89,7 @@ func sponsorUnlimited() plans.Limits {
 		StorageSelfServe:    true,
 		EmailPerDay:         sponsorMost,
 		BandwidthBytesMonth: sponsorMost,
+		PDFRendersMonth:     sponsorMost,
 		CustomDomains:       true,
 		Fleets:              true,
 		MinScheduleSeconds:  1,

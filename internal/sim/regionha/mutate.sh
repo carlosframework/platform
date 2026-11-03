@@ -1,8 +1,7 @@
 #!/bin/bash
-# Mutation checks for the region HA model (plan Task 14), in the engines
-# model's shape (internal/sim/engines/mutate.sh): build the test binary
-# once, then run it once per rule with RHASIM_MUTATE set. The sweep never
-# copies or edits the source.
+# Mutation checks for the region HA model (plan Task 14): build the test
+# binary once, then run it once per rule with RHASIM_MUTATE set. The sweep
+# never copies or edits the source.
 #
 # The first argument is the test binary (pre-flight ruling S14); its
 # directory holds the scratch. Build it, run the sweep, remove the one

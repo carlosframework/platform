@@ -778,6 +778,9 @@ type Config struct {
 	// engine released before its bucket goes, so a nil scanner over an enabled
 	// record is a refusal rather than a skip.
 	StoreScanner objstore.Scanner
+	// PDFEngine is the Gotenberg base URL; empty disables the PDF door.
+	PDFEngine string
+	PDFLimits PDFLimits
 	// ScanSeedFromDeprecatedEnv says the retired CARLOS_STORE_SCANNER supplied
 	// this deployment's clamd address. The first scan-pass tick then seeds
 	// system/antivirus.json enabled, once, carrying forward an intent the
@@ -981,7 +984,11 @@ type Config struct {
 
 // Server is the console's http.Handler.
 type Server struct {
-	purchaseWake chan struct{}
+	pdfTimeout     time.Duration
+	pdfIdleTimeout time.Duration
+	pdfLimiter     *pdfLimiter
+	recordPDF      func(context.Context, pdfRenderRow)
+	purchaseWake   chan struct{}
 
 	// manifestSeen is the sqids whose accounts/<sqid>/account.json this
 	// process has seen exist (read, or written by the backfill), so an app
@@ -1707,6 +1714,12 @@ func normalizeDelegationZone(raw string) string {
 // NewServer wires a server over an opened Store, loading (or minting) the
 // console's Keymail signing key.
 func NewServer(cfg Config, st *Store) (*Server, error) {
+	if cfg.PDFLimits == (pdfLimits{}) {
+		cfg.PDFLimits, _ = parsePDFLimits("")
+	}
+	if cfg.PDFLimits.PerAccountInflight <= 0 || cfg.PDFLimits.PerMinute <= 0 || cfg.PDFLimits.Burst <= 0 || cfg.PDFLimits.TotalInflight <= 0 {
+		return nil, errors.New("CARLOS_PDF_LIMITS must contain four positive integers")
+	}
 	if cfg.Billing != nil && cfg.PlanCatalog == nil {
 		return nil, errors.New("billing needs a plan catalog (CARLOS_PLAN_CATALOG)")
 	}
@@ -1751,6 +1764,13 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	}
 	km.SetSigningKey(key)
 	s := &Server{
+		pdfTimeout: 60 * time.Second,
+		pdfLimiter: newPDFLimiter(cfg.PDFLimits),
+		recordPDF: func(ctx context.Context, row pdfRenderRow) {
+			if err := st.RecordPDFRender(ctx, row); err != nil {
+				log.Printf("console: record PDF request: %v", err)
+			}
+		},
 		purchaseWake: make(chan struct{}, 1),
 
 		jobs:      newJobRegistry(time.Now),

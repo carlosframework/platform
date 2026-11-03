@@ -336,3 +336,35 @@ func TestBillingPageUsageMakesNoRequests(t *testing.T) {
 		t.Errorf("the billing page made %d deployment-store requests, want none: %v", len(counter.calls), counter.calls)
 	}
 }
+
+func TestBillingPageUsagePDF(t *testing.T) {
+	for _, paid := range []bool{false, true} {
+		name := "buy"
+		if paid {
+			name = "paid"
+		}
+		t.Run(name, func(t *testing.T) {
+			pf := newBillingPageFixture(t)
+			pf.srv.cfg.PlanCatalog = pdfPlanCatalog(t, 100)
+			if paid {
+				pf.payFor(t, "personal", map[string]int{"email": 1}, nil)
+			}
+			now := time.Now().UTC()
+			putCapRows(t, pf, usageRow(capPDF, 85, now), usageRow(capEmail, 10, now))
+			_, body := pf.page(t, "")
+			for _, want := range []string{"PDFs", "85 of 100 PDFs this month", "100 PDFs a month"} {
+				if !strings.Contains(body, want) {
+					t.Errorf("page missing %q", want)
+				}
+			}
+			if !strings.Contains(body, `<dd class="use use-warn">85 of 100 PDFs this month</dd>`) {
+				t.Error("PDF usage not warned at 85 percent")
+			}
+			putCapRows(t, pf, usageRow(capPDF, 85, now.AddDate(0, -1, 0)))
+			_, body = pf.page(t, "")
+			if strings.Contains(body, "85 of 100 PDFs this month") {
+				t.Error("stale PDF count displayed")
+			}
+		})
+	}
+}

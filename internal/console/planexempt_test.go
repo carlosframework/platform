@@ -300,7 +300,7 @@ var planExemptSites = []string{
 	// Limits (req 1).
 	"EnsureDefaultPlans", "publishAccountLimits", "EffectiveLimits",
 	// Caps and lifecycle (req 2).
-	"checkMemberCap", "lapseEligible", "planBanner", "writePlanWarnings",
+	"checkMemberCap", "pdfPlanCheck", "lapseEligible", "planBanner", "writePlanWarnings",
 	"transitionAccountPlan", "membershipTransition",
 	// Free accounts (req 3).
 	"checkNewFreeAccount",

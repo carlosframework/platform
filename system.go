@@ -13,6 +13,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/carlosframework/platform/internal/dbreads"
 	"github.com/carlosframework/platform/internal/host"
@@ -52,7 +53,7 @@ func systemVerb(args []string) (verb string, rest []string, component string) {
 	// untouched in rest for runSystemAntivirusVerb to read.
 	// layout is a family too: migrate|revert|status stay in rest for
 	// runSystemLayout.
-	case "files", "guard-arm", "guard-exec", "journal-migrate", "floor-allows-prev", "update", "status", "rollback", "cancel-activation", "apply", "antivirus", "layout", "geoip", "seeds-floor", "legacy-routes", "lifetimes", "hosts-used", "box", "group", "install-channel", "host-env", "db-worker", "named-units", "help", "-h", "--help":
+	case "files", "guard-arm", "guard-exec", "journal-migrate", "floor-allows-prev", "update", "status", "rollback", "cancel-activation", "apply", "antivirus", "pdf", "layout", "geoip", "seeds-floor", "legacy-routes", "lifetimes", "hosts-used", "box", "group", "install-channel", "host-env", "db-worker", "named-units", "help", "-h", "--help":
 		return args[0], args[1:], component
 	}
 	return "", args, component
@@ -85,6 +86,8 @@ func runSystem(args []string) {
 		runSystemCancelActivation(rest)
 	case "antivirus":
 		runSystemAntivirusVerb(rest)
+	case "pdf":
+		runSystemPDFVerb(rest)
 	case "layout":
 		runSystemLayout(rest)
 	case "geoip":
@@ -144,6 +147,7 @@ func systemUsage() {
 	fmt.Fprint(os.Stderr, `usage: carlos system <verb> [flags]
        carlos system router <verb> [flags]
        carlos system antivirus <status|enable|disable|rotate-webhook-key> [flags]
+       carlos system pdf status
        carlos system geoip <publish|status|off> [flags]
        carlos system seeds-floor publish --min-release <release>
        carlos system legacy-routes assign --name <name> --to <account>/<app>
@@ -194,6 +198,8 @@ A box a region's group launches (region HA):
   install-channel  install the release this box's channel names (root)
 
 Deployment-wide settings (CARLOS_STORE_OPERATORS):
+
+  pdf status
 
   antivirus status    is object scanning wired, switched on, and answering?
                       Reports wiring and policy separately, because they fail
@@ -623,6 +629,58 @@ func runSystemRollback(args []string) {
 	}
 	_ = json.Unmarshal(body, &out)
 	fmt.Fprintf(stdout, "%s %s → %s\n", colorFor(stdout).ok("rolled back"), *channel, out.Version)
+}
+
+func runSystemPDFVerb(rest []string) {
+	if len(rest) == 0 {
+		systemUsage()
+		os.Exit(2)
+	}
+	switch rest[0] {
+	case "help", "-h", "--help":
+		systemUsage()
+		return
+	case "status":
+	default:
+		systemUsage()
+		os.Exit(2)
+	}
+	fs := flag.NewFlagSet("system pdf status", flag.ExitOnError)
+	consoleFlag := consoleOption(fs, "console to act through (default: the only logged-in one)")
+	fs.Usage = flagUsage(fs, "")
+	fs.Parse(rest[1:])
+	if fs.NArg() != 0 {
+		fs.Usage()
+		os.Exit(2)
+	}
+	sess := requireStoreAPISession(*consoleFlag)
+	st, err := sess.systemPDFStatus(context.Background())
+	if err != nil {
+		log.Fatal(err)
+	}
+	printSystemPDF(stdout, st)
+}
+
+func printSystemPDF(w io.Writer, st systemPDFStatus) {
+	clean := func(s string) string {
+		return strings.Map(func(r rune) rune {
+			if unicode.IsControl(r) {
+				return -1
+			}
+			return r
+		}, s)
+	}
+	if !st.Configured {
+		fmt.Fprintln(w, "engine: not configured")
+	} else {
+		fmt.Fprintf(w, "engine: configured at %s\n", st.Addr)
+		if st.Healthy {
+			fmt.Fprintf(w, "health: ok (Gotenberg %s)\n", clean(st.Version))
+		} else {
+			fmt.Fprintf(w, "health: not answering (%s)\n", clean(st.Error))
+		}
+	}
+	fmt.Fprintf(w, "last 24 hours: %d rendered, %d refused, %d failed\n", st.Rendered24h, st.Refused24h, st.Failed24h)
 }
 
 // ---- carlos system antivirus -------------------------------------------

@@ -132,6 +132,7 @@ import (
 	"log"
 	"math/rand/v2"
 	"net"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -368,6 +369,14 @@ func serve() {
 	rec := new(perf.Recorder)
 	storeProvisioner, storeDeployment := storeBackend(rec)
 	storeScanner, seedAntivirus := storeScannerFor(storeDeployment)
+	pdfLimits, err := console.ParsePDFLimits(os.Getenv("CARLOS_PDF_LIMITS"))
+	if err != nil {
+		log.Fatalf("console: %v", err)
+	}
+	pdfAddr, err := pdfEngine(os.Getenv)
+	if err != nil {
+		log.Fatalf("console: %v", err)
+	}
 	catalog, err := planCatalog()
 	if err != nil {
 		// A broken catalog must never quietly mean "no limits".
@@ -539,6 +548,8 @@ func serve() {
 		DomainCatalog:             domainCatalog,
 		StoreProvisioner:          storeProvisioner,
 		StoreScanner:              storeScanner,
+		PDFEngine:                 pdfAddr,
+		PDFLimits:                 pdfLimits,
 		ScanSeedFromDeprecatedEnv: seedAntivirus,
 		ScanBudget:                envDuration("CARLOS_STORE_SCAN_BUDGET", time.Minute),
 		ScanInterval:              envDuration("CARLOS_STORE_SCAN_INTERVAL", 24*time.Hour),
@@ -2010,4 +2021,16 @@ func planCatalog() (*plans.Catalog, error) {
 // regionIngress validates the complete DNS list before NewServer or a listener.
 func regionIngress(getenv func(string) string) ([]string, error) {
 	return console.ParseRegionIngress(getenv("CONSOLE_REGION_INGRESS"))
+}
+
+func pdfEngine(getenv func(string) string) (string, error) {
+	addr := strings.TrimSpace(getenv("CARLOS_PDF_ADDR"))
+	if addr == "" {
+		return "", nil
+	}
+	u, err := url.Parse(addr)
+	if err != nil || u.Scheme != "http" || u.Hostname() == "" {
+		return "", fmt.Errorf("CARLOS_PDF_ADDR must be an http:// URL with a host")
+	}
+	return addr, nil
 }

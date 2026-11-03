@@ -69,7 +69,8 @@ type Store struct {
 	// Store it was cut from.
 	mailEventsPruned *atomic.Int64
 	// mailPushPruned is the same stamp for the push queue (mailpush.go).
-	mailPushPruned *atomic.Int64
+	mailPushPruned   *atomic.Int64
+	pdfRendersPruned *atomic.Int64
 
 	// codeKey is the in-memory HMAC key for emailed sign-in codes
 	// (emailsignin_store.go). Minted per process and never written down, so a
@@ -91,7 +92,7 @@ func newStore(db *sql.DB) *Store {
 	_, _ = rand.Read(key)
 	ep := make([]byte, 8)
 	_, _ = rand.Read(ep)
-	return &Store{codeEpoch: hex.EncodeToString(ep), db: db, rawPool: db, rawBoot: db, mailEventsPruned: new(atomic.Int64), mailPushPruned: new(atomic.Int64), codeKey: key, names: &appNameLocks{},
+	return &Store{codeEpoch: hex.EncodeToString(ep), db: db, rawPool: db, rawBoot: db, mailEventsPruned: new(atomic.Int64), mailPushPruned: new(atomic.Int64), pdfRendersPruned: new(atomic.Int64), codeKey: key, names: &appNameLocks{},
 		planExemptID: OpsAccountID}
 }
 
@@ -322,6 +323,22 @@ func (s *Store) migrate() error {
 		`CREATE INDEX IF NOT EXISTS mail_events_by_time ON mail_events (account, app, at);`,
 		`CREATE INDEX IF NOT EXISTS mail_events_by_message ON mail_events (account, app, message_id);`,
 		`CREATE INDEX IF NOT EXISTS mail_events_by_age ON mail_events (received_at);`,
+		`CREATE TABLE IF NOT EXISTS pdf_renders (
+  id          INTEGER PRIMARY KEY,
+  account     TEXT NOT NULL,
+  app         TEXT NOT NULL,
+  credential  TEXT NOT NULL,
+  route       TEXT NOT NULL,
+  outcome     TEXT NOT NULL,
+  status      INTEGER NOT NULL,
+  bytes_in    INTEGER NOT NULL,
+  bytes_out   INTEGER NOT NULL,
+  duration_ms INTEGER NOT NULL,
+  at          INTEGER NOT NULL
+);`,
+		`CREATE INDEX IF NOT EXISTS pdf_renders_by_account ON pdf_renders (account, at);`,
+		`CREATE INDEX IF NOT EXISTS pdf_renders_by_account_outcome ON pdf_renders (account, outcome, at);`,
+		`CREATE INDEX IF NOT EXISTS pdf_renders_by_age ON pdf_renders (at);`,
 		// Where an app wants to be told about its email (mailpush.go): one
 		// path per app, POSTed on the app's own platform host. Absent row =
 		// the app is not told, which is every app until it asks.

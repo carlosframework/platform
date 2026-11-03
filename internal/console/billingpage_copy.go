@@ -133,6 +133,7 @@ var billingCopy = map[string]string{
 	"limit.disk":       "%s disk per app",
 	"limit.storage":    "%s object storage",
 	"limit.email":      "%s emails a day",
+	"limit.pdf":        "%s PDFs a month",
 	"limit.bandwidth":  "%s bandwidth a month",
 	"limit.domains":    "Custom domains",
 	"limit.members":    "Up to %d members",
@@ -171,6 +172,7 @@ var billingCopy = map[string]string{
 	"usage.of":              "%s of %s used",
 	"usage.of_today":        "%s of %s used today",
 	"usage.of_month":        "%s of %s used this month",
+	"usage.pdf":             "%d of %d PDFs this month",
 	"usage.unknown":         "Usage not known yet",
 	"usage.disk":            "Up to %s per app",
 	"usage.you_use":         "You use %s",
@@ -178,5 +180,6 @@ var billingCopy = map[string]string{
 	"usage.label.running":   "Apps and instances",
 	"usage.label.storage":   "Object storage",
 	"usage.label.email":     "Email",
+	"usage.label.pdf":       "PDFs",
 	"usage.label.bandwidth": "Bandwidth",
 }

@@ -379,7 +379,7 @@ func TestBillingShowsTheSponsorshipAsUnlimited(t *testing.T) {
 	for _, inc := range planIncludes(l, 0) {
 		got = append(got, inc.Text)
 	}
-	want := []string{"Unlimited apps and instances", "Unlimited disk per app", "Custom domains"}
+	want := []string{"Unlimited apps and instances", "Unlimited disk per app", "Unlimited PDFs a month", "Custom domains"}
 	if strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Fatalf("includes = %q, want %q", got, want)
 	}

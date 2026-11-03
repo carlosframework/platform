@@ -22,8 +22,10 @@ package console
 import (
 	"context"
 	"errors"
+	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -218,6 +220,82 @@ func (s *Server) handleAPISystemAntivirusGet(w http.ResponseWriter, r *http.Requ
 	ctx, cancel := context.WithTimeout(r.Context(), storeTimeout)
 	defer cancel()
 	writeJSON(w, http.StatusOK, s.systemAntivirusReply(ctx))
+}
+
+func (s *Server) handleAPISystemPDFGet(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.apiSystemOperator(w, r); !ok {
+		return
+	}
+	rendered, refused, failed, err := s.store.PDFRenderSummary(r.Context(), time.Now().Add(-24*time.Hour))
+	if err != nil {
+		log.Printf("console: system pdf summary: %v", err)
+		jsonError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	out := map[string]any{
+		"configured":   s.cfg.PDFEngine != "",
+		"addr":         s.cfg.PDFEngine,
+		"healthy":      false,
+		"version":      "",
+		"error":        "",
+		"rendered_24h": rendered,
+		"refused_24h":  refused,
+		"failed_24h":   failed,
+	}
+	if s.cfg.PDFEngine != "" {
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		version, err := systemPDFEngineStatus(ctx, s.cfg.PDFEngine)
+		if err != nil {
+			out["error"] = err.Error()
+		} else {
+			out["healthy"], out["version"] = true, version
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func systemPDFEngineStatus(ctx context.Context, addr string) (string, error) {
+	engine, err := url.Parse(addr)
+	if err != nil || engine.Scheme != "http" || engine.Hostname() == "" {
+		return "", errors.New(pdfText("pdf.engine_down"))
+	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	var version string
+	for _, path := range []string{"/health", "/version"} {
+		target := url.URL{Scheme: engine.Scheme, Host: engine.Host, Path: path}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
+		if err != nil {
+			return "", err
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return "", err
+		}
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			return "", errors.New(resp.Status)
+		}
+		if path == "/version" {
+			body, err := io.ReadAll(io.LimitReader(resp.Body, 4097))
+			resp.Body.Close()
+			if err != nil {
+				return "", err
+			}
+			version = strings.TrimSpace(string(body))
+			if version == "" || len(body) > 4096 {
+				return "", errors.New(pdfText("pdf.engine_down"))
+			}
+		} else {
+			resp.Body.Close()
+		}
+	}
+	return version, nil
 }
 
 // handleAPISystemAntivirusSet answers `enable` and `disable`.

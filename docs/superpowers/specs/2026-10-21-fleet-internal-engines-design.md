@@ -1,5 +1,9 @@
 # Fleet-internal engines: a doc engine nobody on the internet can call
 
+**Superseded:** On 2026-11-02 by [2026-11-02-pdf-service-design.md](2026-11-02-pdf-service-design.md).
+The platform runs the engine, so the internal-route, grant and socket
+machinery has nothing left to protect. This spec and its findings stay as history.
+
 **Date:** 2026-10-21
 **Revision:** 14. Approved by Paul, 2026-10-21.
 **Discussion:** amadan carlos/platform #335. Related: #328 (per-app egress allow).

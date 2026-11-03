@@ -70,7 +70,10 @@ func statelessReplicasWriteCensusInventory() []censusEntry {
 		// Domain-registration merge 3f58b539 self-review: also registers the
 		// check, purchase and purchase-status routes with empty service-role
 		// sets. Registration writes no record; writes remain in the handlers.
-		{"internal/console/authcli.go", "Server.registerCLIRoutes", "key-site", "lit:instances,lit:sidecars", "489e87ce3585313b6f6c2d841dec50781e0b8e8f594ccb3e6d2afa2f0e0f4e19"},
+		// PDF service Task 7c (R15), self-review: adds the Service PDF POST
+		// route and the operator PDF status GET route with an empty role set.
+		// Existing instance/sidecar routes and record-write sites are unchanged.
+		{"internal/console/authcli.go", "Server.registerCLIRoutes", "key-site", "lit:instances,lit:sidecars", "af3823a3d844ef3af37e9bf352c15ebaefa5af5bdc5e8332b1bea846ae86f17e"},
 		// Fix round 1 self-review: identical pending replays keep sequence and
 		// revision after lifetime/current-term checks. R11: a successor may retake or supersede
 		// pending; releasing remains unknown-only across terms. Same typed CAS.

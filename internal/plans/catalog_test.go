@@ -278,3 +278,61 @@ func TestCatalogSponsorAccountsBefore(t *testing.T) {
 		}
 	}
 }
+
+func TestLimitsPDFRendersMonth(t *testing.T) {
+	l := Limits{PDFRendersMonth: 100}
+	b, err := json.Marshal(l)
+	if err != nil || string(b) != `{"pdf_renders_month":100}` {
+		t.Fatalf("marshal = %s, %v", b, err)
+	}
+	var got Limits
+	if err := json.Unmarshal(b, &got); err != nil || got.PDFRendersMonth != 100 {
+		t.Fatalf("round trip = %+v, %v", got, err)
+	}
+	if err := (Limits{PDFRendersMonth: -1}).nonNegative(); err == nil {
+		t.Fatal("negative PDF limit accepted")
+	}
+	for _, n := range []int{50, 200} {
+		if got := l.generous(Limits{PDFRendersMonth: n}).PDFRendersMonth; got != max(100, n) {
+			t.Fatalf("generous = %d", got)
+		}
+	}
+	c := exampleCatalog(t)
+	p := c.Plans["personal"]
+	p.Limits.PDFRendersMonth = 100
+	c.Plans["personal"] = p
+	team, err := c.Effective("community", nil, nil, 15)
+	if err != nil || team.PDFRendersMonth != 300 {
+		t.Fatalf("pooled PDF limit = %d, %v", team.PDFRendersMonth, err)
+	}
+}
+
+func TestEffectivePDFCeiling(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		limit, ceiling int
+		plan           string
+		members        int
+		sponsored      *Limits
+		want           int
+	}{
+		{"clamped", 200, 100, "personal", 1, nil, 100},
+		{"below", 50, 100, "personal", 1, nil, 50},
+		{"no ceiling", 200, 0, "personal", 1, nil, 200},
+		{"unlimited", 0, 100, "personal", 1, nil, 0},
+		{"team", 200, 100, "community", 15, nil, 300},
+		{"sponsored", 200, 100, "personal", 1, &Limits{PDFRendersMonth: 500}, 500},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := exampleCatalog(t)
+			p := c.Plans["personal"]
+			p.Limits.PDFRendersMonth = tc.limit
+			c.Plans["personal"] = p
+			c.Ceilings.PDFRendersMonth = tc.ceiling
+			got, err := c.Effective(tc.plan, nil, tc.sponsored, tc.members)
+			if err != nil || got.PDFRendersMonth != tc.want {
+				t.Fatalf("PDF limit = %d, %v; want %d", got.PDFRendersMonth, err, tc.want)
+			}
+		})
+	}
+}

@@ -32,7 +32,7 @@ var ErrTeamMembers = errors.New("team member count out of range")
 
 // PooledLimits are the limits a team plan takes from its base, multiplied
 // per member, by JSON name. Disk is not one of them (Call 7).
-var PooledLimits = []string{"running_things", "awake_hours_month", "storage_bytes", "email_per_day", "bandwidth_bytes_month"}
+var PooledLimits = []string{"running_things", "awake_hours_month", "storage_bytes", "email_per_day", "bandwidth_bytes_month", "pdf_renders_month"}
 
 // pooledFields is PooledLimits as accessors, in the same order (a test
 // keeps the two equal).
@@ -46,6 +46,7 @@ var pooledFields = []struct {
 	{"storage_bytes", func(l Limits) int64 { return l.StorageBytes }, func(l *Limits, v int64) { l.StorageBytes = v }},
 	{"email_per_day", func(l Limits) int64 { return int64(l.EmailPerDay) }, func(l *Limits, v int64) { l.EmailPerDay = int(v) }},
 	{"bandwidth_bytes_month", func(l Limits) int64 { return l.BandwidthBytesMonth }, func(l *Limits, v int64) { l.BandwidthBytesMonth = v }},
+	{"pdf_renders_month", func(l Limits) int64 { return int64(l.PDFRendersMonth) }, func(l *Limits, v int64) { l.PDFRendersMonth = int(v) }},
 }
 
 // Billed is the member count the account is billed and limited at: never
