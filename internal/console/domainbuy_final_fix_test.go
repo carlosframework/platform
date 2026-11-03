@@ -122,7 +122,7 @@ func TestCheckoutCancelPageOffersContinue(t *testing.T) {
 		t.Fatalf("cancel URL: %v", request)
 	}
 	status, _, body := get(t, c, f.ts.URL+domainPurchaseURL(f.acct.Sqid, p.App, p.ID))
-	if status != 200 || !strings.Contains(body, `href="`+info.URL+`"`) || !strings.Contains(body, ">continue to payment</a>") {
+	if status != 200 || !strings.Contains(body, `href="`+info.URL+`"`) || !strings.Contains(body, ">Continue to payment</a>") {
 		t.Fatalf("missing continue link: status=%d", status)
 	}
 	values := url.Values{"csrf": {sessionToken(t, f.consoleFixture, c)}, "name": {"shop.com"}, "currency": {"usd"}, "price": {"1500"}}

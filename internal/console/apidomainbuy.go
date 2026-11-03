@@ -156,14 +156,19 @@ func (s *Server) writeDomainPurchaseStatus(w http.ResponseWriter, r *http.Reques
 	out := domainPurchaseReply{ID: p.ID, Domain: p.Domain, App: p.App, State: p.State, Reason: p.Reason}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
+	out.DomainState = s.purchaseDomainState(ctx, acct, p)
+	writeJSON(w, 200, out)
+}
+
+func (s *Server) purchaseDomainState(ctx context.Context, acct *Account, p *DomainPurchase) string {
 	c, err := domains.GetClaim(ctx, s.cfg.Releases, p.Domain)
 	if err == nil && c.Account == acct.Sqid && c.App == p.App {
 		now := time.Now()
-		out.DomainState = s.domainItem(ctx, *c, aliasReadings(ctx, s.cfg.Releases, now), warmRecord(ctx, s.cfg.Releases, c.Host), s.dnsTargets(ctx), now, c.Wildcard && s.delegationZone != "").State
+		return s.domainItem(ctx, *c, aliasReadings(ctx, s.cfg.Releases, now), warmRecord(ctx, s.cfg.Releases, c.Host), s.dnsTargets(ctx), now, c.Wildcard && s.delegationZone != "").State
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-		out.DomainState = StateUnknown
+		return StateUnknown
 	}
-	writeJSON(w, 200, out)
+	return ""
 }
 func (s *Server) handleAPIDomainPurchaseStatus(w http.ResponseWriter, r *http.Request) {
 	_, acct, ok := s.domainBuyAPIGate(w, r)

@@ -204,11 +204,13 @@ func TestBrowserBuyRedirectsToCheckout(t *testing.T) {
 	if status != 200 || !strings.Contains(body, "fetch(") {
 		t.Fatalf("purchase page %d %s", status, body)
 	}
+	card := purchaseText(purchaseElement(t, body, "purchase-card"))
 	for _, want := range []string{
-		"The domain is registered in your name, so it is yours to keep or move.",
-		"Your domain usually works over HTTPS one to five minutes after payment.",
+		"Almost yours",
+		"Finish paying to claim shop.com. Your checkout stays open for an hour.",
+		"It's registered in your name, so it's yours to keep or take elsewhere.",
 	} {
-		if !strings.Contains(body, "<p>"+want+"</p>") {
+		if !strings.Contains(card, want) {
 			t.Errorf("missing visible copy %q", want)
 		}
 	}
