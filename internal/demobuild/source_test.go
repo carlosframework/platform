@@ -194,11 +194,27 @@ func TestDemoSourceLimits(t *testing.T) {
 	}
 }
 func TestDemoSourceCannotEscapeLock(t *testing.T) {
-	for _, kind := range []byte{tar.TypeXHeader, tar.TypeXGlobalHeader, tar.TypeGNULongName, tar.TypeGNULongLink} {
-		t.Run(fmt.Sprintf("extension-%c", kind), func(t *testing.T) {
-			b := tarBytes(t, starter(t))
-			b[156] = kind
-			fixHeaderChecksum(b)
+	for _, tc := range []struct {
+		kind byte
+		body string
+	}{
+		{tar.TypeXHeader, "17 path=main2.go\n"},
+		{tar.TypeXGlobalHeader, "16 comment=demo\n"},
+		{tar.TypeGNULongName, "main2.go\x00"},
+		{tar.TypeGNULongLink, "main2.go\x00"},
+	} {
+		t.Run(fmt.Sprintf("extension-%c", tc.kind), func(t *testing.T) {
+			es := starter(t)
+			offset := len(tarBytes(t, es)) - 1024
+			es = append(es, archiveEntry{"extension", tc.body, tar.TypeReg}, archiveEntry{"extra.go", "package main\n", tar.TypeReg})
+			b := tarBytes(t, es)
+			if tc.kind == tar.TypeGNULongName || tc.kind == tar.TypeGNULongLink {
+				copy(b[offset+257:offset+265], "ustar  \x00")
+				fixHeaderChecksum(b[offset:])
+			}
+			validate(t, gzipBytes(t, b), true)
+			b[offset+156] = tc.kind
+			fixHeaderChecksum(b[offset:])
 			validate(t, gzipBytes(t, b), false)
 		})
 	}
@@ -238,7 +254,26 @@ func TestDemoSourceCannotEscapeLock(t *testing.T) {
 	for _, kind := range []byte{tar.TypeSymlink, tar.TypeLink, tar.TypeChar, tar.TypeBlock, tar.TypeFifo} {
 		t.Run(fmt.Sprintf("type-%c", kind), func(t *testing.T) { validate(t, archive(t, append(starter(t), archiveEntry{"bad", "", kind})), false) })
 	}
-	for _, name := range []string{"go.work", "go.work.sum", "vendor/x.go", "nested/go.mod", "nested/go.sum", "x.syso", "x.s", "x.S", "x.c", "x.h", "x.o", "x.a"} {
+	for _, name := range []string{"default.pgo", "custom.pgo", "assets/custom.pgo"} {
+		t.Run(name, func(t *testing.T) {
+			es := append(starter(t), archiveEntry{name + ".txt", "profile", tar.TypeReg})
+			validate(t, archive(t, es), true)
+			es[len(es)-1].name = name
+			validate(t, archive(t, es), false)
+		})
+	}
+	for _, tc := range []struct{ name, body string }{
+		{"modules.txt", "# amadan.net/rastrillo/rastrillo v0.30.2\n## explicit; go 1.26.10\namadan.net/rastrillo/rastrillo\n"},
+		{"x/x.go", "package x\n"},
+	} {
+		t.Run("vendor/"+tc.name, func(t *testing.T) {
+			es := append(starter(t), archiveEntry{tc.name, tc.body, tar.TypeReg})
+			validate(t, archive(t, es), true)
+			es[len(es)-1].name = "vendor/" + tc.name
+			validate(t, archive(t, es), false)
+		})
+	}
+	for _, name := range []string{"go.work", "go.work.sum", "nested/go.mod", "nested/go.sum", "x.syso", "x.s", "x.S", "x.c", "x.h", "x.o", "x.a"} {
 		t.Run(name, func(t *testing.T) {
 			validate(t, archive(t, append(starter(t), archiveEntry{name, "", tar.TypeReg})), false)
 		})
@@ -278,15 +313,23 @@ func TestDemoSourceCannotEscapeLock(t *testing.T) {
 	t.Run("tar-truncated", func(t *testing.T) { b := tarBytes(t, starter(t)); validate(t, gzipBytes(t, b[:len(b)-1024]), false) })
 	t.Run("gzip-checksum", func(t *testing.T) { b := archive(t, starter(t)); b[len(b)-8] ^= 1; validate(t, b, false) })
 	t.Run("sparse", func(t *testing.T) {
-		b := tarBytes(t, []archiveEntry{{"bad", "", tar.TypeReg}})
-		b[156] = tar.TypeGNUSparse
-		fixHeaderChecksum(b)
+		es := starter(t)
+		offset := len(tarBytes(t, es)) - 1024
+		b := tarBytes(t, append(es, archiveEntry{"asset", "", tar.TypeReg}))
+		copy(b[offset+257:offset+265], "ustar  \x00")
+		fixHeaderChecksum(b[offset:])
+		validate(t, gzipBytes(t, b), true)
+		b[offset+156] = tar.TypeGNUSparse
+		fixHeaderChecksum(b[offset:])
 		validate(t, gzipBytes(t, b), false)
 	})
 	t.Run("nul", func(t *testing.T) {
-		b := tarBytes(t, []archiveEntry{{"bad", "", tar.TypeReg}})
-		copy(b[:100], []byte("a\x00b"))
-		fixHeaderChecksum(b)
+		es := starter(t)
+		offset := len(tarBytes(t, es)) - 1024
+		b := tarBytes(t, append(es, archiveEntry{"a", "", tar.TypeReg}))
+		validate(t, gzipBytes(t, b), true)
+		copy(b[offset:offset+100], "a\x00b")
+		fixHeaderChecksum(b[offset:])
 		validate(t, gzipBytes(t, b), false)
 	})
 }

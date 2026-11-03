@@ -218,7 +218,7 @@ func forbiddenFile(name string, isDir bool) bool {
 		return false
 	}
 	switch strings.ToLower(path.Ext(name)) {
-	case ".s", ".syso", ".c", ".h", ".cc", ".cpp", ".cxx", ".m", ".mm", ".f", ".for", ".f90", ".o", ".a", ".swig", ".swigcxx":
+	case ".s", ".syso", ".c", ".h", ".cc", ".cpp", ".cxx", ".m", ".mm", ".f", ".for", ".f90", ".o", ".a", ".swig", ".swigcxx", ".pgo":
 		return true
 	}
 	return false
