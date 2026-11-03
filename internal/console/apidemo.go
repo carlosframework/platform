@@ -38,6 +38,8 @@ var demoCopy = map[string]string{
 	"DEMO-BUILD-STARTING": "The demo is starting.",
 	"DEMO-BUILD-LIVE":     "The demo is live.",
 	"DEMO-BUILD-FAILED":   "The demo could not start. Submit another update with the same token.",
+	"DEMO-ROLLED-BACK":    "The demo update failed; previous version still running. Submit another update with the same token.",
+	"DEMO-CHECK-FAILED":   "Could not check whether this app is an anonymous demo. Try again shortly.",
 	"DEMO-COMPILE-FAILED": "The demo build failed. Submit another update with the same token.",
 	"DEMO-BUILD-TIMEOUT":  "The demo did not become ready within 60 seconds. Submit another update with the same token.",
 	"DEMO-SOURCE":         "Send a gzip tarball no larger than 5,000,000 bytes within 30 seconds.",
@@ -492,10 +494,12 @@ func (s *Server) handleDemoStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	state := "failed"
+	currentJob := false
 	if err := s.withDemoLocked(r.Context(), row.Job.DemoID, func(d DemoRow, life AppLife) error {
 		if d.Generation != int64(row.Job.Generation) || life.Lifetime != row.Job.Lifetime {
 			return errDemoJob
 		}
+		currentJob = true
 		if row.State == "queued" || row.State == "picked" {
 			state = "building"
 		} else if row.State == "ready" {
@@ -515,8 +519,8 @@ func (s *Server) handleDemoStatus(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusServiceUnavailable, demoCopy["DEMO-BUILD"])
 		return
 	}
-	publishedStage := strings.TrimPrefix(stage, "timeout:")
-	shipped := publishedStage == "shipped" || publishedStage == "promoted" || publishedStage == "starting"
+	publishedStage := strings.TrimPrefix(strings.TrimPrefix(stage, "settling:"), "timeout:")
+	shipped := publishedStage == "shipped" || publishedStage == "promoted" || publishedStage == "starting" || strings.HasPrefix(stage, "rollback:") || strings.HasPrefix(stage, "restoring:") || stage == "rolled-back"
 	if shipped {
 		response["version"] = demoVersion(row.Job)
 	}
@@ -533,6 +537,9 @@ func (s *Server) handleDemoStatus(w http.ResponseWriter, r *http.Request) {
 		}
 		if stage == "timeout" || strings.HasPrefix(stage, "timeout:") {
 			response["message"] = demoCopy["DEMO-BUILD-TIMEOUT"]
+		}
+		if stage == "rolled-back" && currentJob {
+			response["message"] = demoCopy["DEMO-ROLLED-BACK"]
 		}
 	}
 	if state == "live" {

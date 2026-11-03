@@ -225,7 +225,7 @@ func (s *Server) demoSpools(ctx context.Context, where string) ([]demoSpoolRow, 
 
 // Called before serving requests, so startup can remove interrupted uploads.
 func (s *Server) recoverDemoSpools(ctx context.Context) error {
-	rows, err := s.demoSpools(ctx, `state='ready'`)
+	rows, err := s.demoSpools(ctx, `state='ready' AND publish_stage NOT LIKE 'settling:%' AND publish_stage NOT LIKE 'rollback:%' AND publish_stage NOT LIKE 'restoring:%'`)
 	if err != nil {
 		return err
 	}
@@ -236,10 +236,15 @@ func (s *Server) recoverDemoSpools(ctx context.Context) error {
 			valid = err == nil && size > 0 && digest == r.digest && size == r.size
 		}
 		if !valid {
-			if _, err := s.store.db.ExecContext(ctx, `UPDATE demo_jobs SET state='failed' WHERE id=? AND state='ready'`, r.id); err != nil {
+			// Publication may already have reached the channel, even when its
+			// acknowledgment was lost. The publisher must settle that effect.
+			if _, err := s.store.db.ExecContext(ctx, `UPDATE demo_jobs SET
+ state=CASE WHEN publish_stage IN ('','policy') THEN 'failed' ELSE state END,
+ publish_stage=CASE WHEN publish_stage IN ('','policy') THEN publish_stage ELSE 'settling:' || publish_stage END
+ WHERE id=? AND state='ready'`, r.id); err != nil {
 				return err
 			}
-			log.Printf("console: demo job %q: invalid spool %q; marked failed", r.id, r.path)
+			log.Printf("console: demo job %q: invalid spool %q; failed or pending publication settlement", r.id, r.path)
 		}
 	}
 	return nil
