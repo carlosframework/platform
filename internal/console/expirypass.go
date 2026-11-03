@@ -47,6 +47,13 @@ func (s *Server) StartExpiryPass(ctx context.Context) {
 // retries early purges: PurgeAppIfTrashedAt acts only on a marker whose clock
 // matches the row, and a wrong, empty bucket has no such marker.
 func (s *Server) expiryPass(ctx context.Context, now time.Time) {
+	// Abuse retention continues after admission is switched off and after the
+	// app row is gone. This reuses the existing pass; it adds no worker.
+	if err := s.store.WipeDemoAbuse(ctx, now); err != nil {
+		log.Printf("console: demo abuse retention: %v", err)
+		jobFailed(ctx, fmt.Errorf("demo abuse retention: %w", err))
+	}
+
 	// The hourly store sweep runs after the pass's own work, whether or not
 	// the pass has rows: on a claims-off deployment it is the only purge of
 	// an app past its trash cooloff, headless ones included, now that boxes
@@ -68,6 +75,7 @@ func (s *Server) expiryPass(ctx context.Context, now time.Time) {
 		return
 	}
 	keys, listed, evidence := s.listEvidence(ctx)
+	s.expireDemos(ctx, now, evidence)
 	ev := func(context.Context) bool { return evidence }
 	if !evidence {
 		log.Printf("console: expiry pass: the apps/ listing holds nothing but trash markers, or could not be read; " +
@@ -166,7 +174,7 @@ func (s *Server) expireOne(ctx context.Context, r AppRow, now time.Time, ev evid
 		return
 	}
 	// A keep that ran after the listing set expires_at = 0, which fails > 0.
-	if life == nil || life.ExpiresAt <= 0 || life.ExpiresAt > now.Unix() || life.Trashed() || life.Restoring {
+	if life == nil || life.DemoID != "" || life.ExpiresAt <= 0 || life.ExpiresAt > now.Unix() || life.Trashed() || life.Restoring {
 		return
 	}
 	acct := &Account{ID: r.AccountID, Sqid: r.Sqid}
@@ -213,7 +221,7 @@ func (s *Server) purgeOne(ctx context.Context, r AppRow, now time.Time, ev evide
 		jobFailed(ctx, fmt.Errorf("expiry pass: read %s/%s: %w", r.Sqid, r.App, err))
 		return
 	}
-	if life == nil || !life.Trashed() || life.PurgeAfter <= 0 || life.PurgeAfter > now.Unix() || life.PurgeFor <= 0 {
+	if life == nil || life.DemoID != "" || !life.Trashed() || life.PurgeAfter <= 0 || life.PurgeAfter > now.Unix() || life.PurgeFor <= 0 {
 		return // restored, purged, or never due: settling answered it
 	}
 	acct := &Account{ID: r.AccountID, Sqid: r.Sqid}

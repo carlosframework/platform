@@ -71,6 +71,9 @@ func (s *Server) handleSize(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "size "+strconv.Quote(q.Get("size"))+" is not a platform size", http.StatusBadRequest)
 		return
 	}
+	if s.DemoBox {
+		size, _ = cgroup.SizeByName("small")
+	}
 	// /parent writes the same slice; the read-back is never taken in the
 	// middle of another writer's call.
 	defer s.lockSliceWrites(host)()

@@ -152,5 +152,7 @@ claim_loss_pages.go|pageClaimLossesAt|s.store.db.QueryRowContext(ctx, `SELECT la
 store_gate.go|OpenGated|s.db.Exec(`ALTER TABLE claim_loss_pages ADD COLUMN last_key TEXT NOT NULL DEFAULT ''`)
 awsregionmetric.go|capacityPublisherFromEnv|cloudwatch.NewFromConfig(cfg, func(o *cloudwatch.Options) { o.Region = awsRegion })
 ../../cmd/console/hostsused.go|runHostsUsed|os.Open(*listingsPath)
+demo_spool.go|acceptDemoResult|os.Open(s.store.demoSpoolDir)
+demo_spool.go|demoSpoolDigest|os.Open(path)
 managedhistory.go|managedCredentialsHeld|seal.Open(sealed)
 managedhistory.go|openManagedEnrolCredentials|seal.Open(sealed)

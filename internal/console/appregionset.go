@@ -259,6 +259,9 @@ func (s *Server) handleAPIAppRegionSet(w http.ResponseWriter, r *http.Request) {
 // region it read, or not at all. via is appended to the audit line ("cli"
 // or "" for the browser).
 func (s *Server) setAppRegion(ctx context.Context, acct *Account, app string, found AppIncarnation, raw, addr, via string) (appRegionView, *doorRefusal) {
+	if ref := s.demoMutationRefusal(acct, app); ref != nil {
+		return appRegionView{}, ref
+	}
 	// A host-claim console gates every app-row write through a claim
 	// operation, and this one has none: refused before anything is read
 	// (host claims are shelved; claimRenameUnsupportedMsg is the precedent).

@@ -391,11 +391,12 @@ type Lease interface {
 	Release(ctx context.Context) error
 }
 
-// Rep is running replication coupled to the lease (Eleven's actRep).
+// Rep owns the running instance's lease and, for ordinary apps, its replication.
 type Rep interface {
 	// Err reports lost leadership (a lease renewal failed).
 	Err() error
-	// Close does the final checkpoint/sync and releases the lease.
+	// Close releases the lease after termination. Ordinary replicas also
+	// checkpoint and sync; local demo leases do neither.
 	Close(ctx context.Context) error
 }
 
@@ -2432,6 +2433,11 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 }
 
 func (a *Service) doWakeOnce(ctx context.Context, e *actEntry) (*wokenInstance, error) {
+	if err := a.demoWakeRefusal(e.route); err != nil {
+		w := &wokenInstance{stopOutcome: &stopObservation{}}
+		w.stopOutcome.notStarted()
+		return w, err
+	}
 	if a.cfg.HostWrites.Enabled {
 		// The rootfs admission before the claim path's lease too (INV-3):
 		// an unknown runtime, or a rootfs row this box refuses, takes
@@ -2484,6 +2490,10 @@ func (a *Service) doWakeOnce(ctx context.Context, e *actEntry) (*wokenInstance, 
 			e.route = rt
 		}
 		a.mu.Unlock()
+	}
+
+	if err := a.demoWakeRefusal(rt); err != nil {
+		return w, err
 	}
 
 	// 0.4. The rootfs admission (rootfs apps Plan 3 Task 7, INV-3), on the
@@ -2757,6 +2767,12 @@ func (a *Service) doWakeOnce(ctx context.Context, e *actEntry) (*wokenInstance, 
 				host, held.holder, held.retryAfter)
 		}
 		return w, err
+	}
+	if rt.IsDemo() {
+		if _, ok := lease.(localDemoLease); !ok {
+			w.stopOutcome.leaseReleased = a.giveBack(ctx, host, lease)
+			return w, errDemoData
+		}
 	}
 	w.steps.mark(a.now(), "lease")
 
@@ -3186,7 +3202,8 @@ func (a *Service) doWakeOnce(ctx context.Context, e *actEntry) (*wokenInstance, 
 		a.cleanupFailedWake(ctx, e, rt, w, lease)
 		return w, ErrFenced
 	}
-	// 5. Trade the held lease for running replication, at the route's
+	// 5. Keep a demo's renewing lease locally. Ordinary apps trade the held
+	// lease for running replication, at the route's
 	// replication-class sync interval (the per-plan durability ladder).
 	// The DB path rides the route; when empty the backend defaults it to
 	// <DataDir>/<host>.db internally (Eleven defaulted here via a package
@@ -3197,7 +3214,7 @@ func (a *Service) doWakeOnce(ctx context.Context, e *actEntry) (*wokenInstance, 
 	if hl, ok := lease.(haLease); ok && hl.HA() && replicationSyncInterval(rt.Replication) == 0 {
 		hl.SetMonitorInterval(time.Second)
 	}
-	rep, err := lease.Replicate(ctx, rt.DBPath, replicationSyncInterval(rt.Replication))
+	rep, err := retainDatabase(ctx, rt, lease)
 	w.rep = rep
 	if err != nil {
 		a.cleanupFailedWake(ctx, e, rt, w, lease)
@@ -3218,7 +3235,7 @@ func (a *Service) doWakeOnce(ctx context.Context, e *actEntry) (*wokenInstance, 
 	// 5b. A seeded row's first upload, then its record (spec §3.4 step 5).
 	// A failure here does not fail the wake: the instance is serving from
 	// the placed file, and the next wake records it (finishPlacement).
-	if p, ok := a.backend.(seedPlacer); ok {
+	if p, ok := a.backend.(seedPlacer); ok && !rt.IsDemo() {
 		if err := p.SeedPlaced(ctx, rt, rep); err != nil {
 			log.Printf("activator: %s: seed placement not recorded yet: %v", host, err)
 		}
@@ -3248,7 +3265,7 @@ func (a *Service) doWakeOnce(ctx context.Context, e *actEntry) (*wokenInstance, 
 	if ctx.Err() != nil || !a.wakeAllowed(host) {
 		return w, nil
 	}
-	if a.backend.HasSidecar(rt) {
+	if !rt.IsDemo() && a.backend.HasSidecar(rt) {
 		w.sidecarWanted = true
 		w.sidecarGen = w.gen.N
 		if sc, err := a.startSidecar(ctx, e, rt, w.gen, true); err != nil {

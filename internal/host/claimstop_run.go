@@ -8,15 +8,21 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/rootparticipation"
+	"github.com/carlosframework/platform/internal/rootstate"
 )
 
 func RunInstanceControl(args []string) {
+	cfg, err := demo.BoxConfig(os.Getenv)
+	if err != nil || cfg.BoxMode() && hostwrite.Enabled(os.Getenv) {
+		log.Fatal("instance-control: demo box configuration refused")
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	if err := registerProductionLaunchVerifier(); err != nil {
@@ -28,14 +34,18 @@ func RunInstanceControl(args []string) {
 			return
 		}
 	}
-	ctx, err := claimEntryContext(ctx, os.Getenv, openDeployStore)
+	ctx, err = claimEntryContext(ctx, os.Getenv, openDeployStore)
 	if err != nil {
 		log.Fatal(err)
 	}
 	if !hostwrite.Enabled(claimEntryEnv(ctx)) {
 		// Pre-claim egress (#328): the agent-written registry's columns,
 		// read-only, behind the wholly-nested rail.
-		instancectl.RunWithRegistryView(args, instancectl.RegistryView{HostApp: instanceRegistryHostApp(nil), HostRuntime: instanceRegistryHostRuntime}, newEgressAsserter(registryEgressSource(dataDir(), time.Now), registryEgressHosts(dataDir())))
+		var egress *instancectl.EgressAsserter
+		if !cfg.BoxMode() {
+			egress = newEgressAsserter(registryEgressSource(dataDir(), time.Now), registryEgressHosts(dataDir()))
+		}
+		instancectl.RunWithRegistryView(args, instancectl.RegistryView{HostApp: instanceRegistryHostApp(nil), HostRuntime: instanceRegistryHostRuntime, HostDemo: instanceRegistryDemo, DemoRoutes: instanceRegistryDemoRoutes, DemoPurgeGuard: instanceDemoPurgeGuard}, egress)
 		return
 	}
 	reg, err := openServiceRegistry(filepath.Join(dataDir(), "registry.db"))
@@ -181,6 +191,9 @@ func instanceRegistryHostRuntime(host string) (string, error) {
 	if row == nil {
 		return "", os.ErrNotExist
 	}
+	if row.IsDemo() {
+		return "", demo.ErrPolicy
+	}
 	return row.Runtime, nil
 }
 
@@ -213,4 +226,37 @@ func claimRecoveryReady(open func() (rootparticipation.Ledger, bool, error)) err
 	}
 	_, err = l.RecoveryCensus()
 	return err
+}
+
+func instanceRegistryDemo(host string) (*registry.Route, error) {
+	reg, err := openServiceRegistryReadOnly(filepath.Join(dataDir(), "registry.db"))
+	if err != nil {
+		return nil, err
+	}
+	defer reg.Close()
+	return reg.Get(host)
+}
+
+func instanceRegistryDemoRoutes() ([]registry.Route, error) {
+	reg, err := openServiceRegistryReadOnly(filepath.Join(dataDir(), "registry.db"))
+	if err != nil {
+		return nil, err
+	}
+	defer reg.Close()
+	return reg.List()
+}
+
+func instanceDemoPurgeGuard(ctx context.Context, effect func() error) error {
+	open := func() (rootstate.Store, error) { return rootstate.Open(rootReleasePrivate, true, false) }
+	return withClaimRootRelease(ctx, false, open, func() error {
+		unlock, err := lockAdoptPass(dataDir())
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		return effect()
+	})
 }

@@ -261,3 +261,37 @@ func TestClientSizeMapsRefusalsToErrSizeRefused(t *testing.T) {
 		}
 	}
 }
+
+func TestClientDemoReadyRequiresCurrentRootMode(t *testing.T) {
+	s, c := newClient(t, &fakeCtl{})
+	s.mu.Lock()
+	s.probed = true
+	s.report = ProbeReport{Ready: true}
+	s.mu.Unlock()
+	s.Build = "this-build"
+	c.Build = "this-build"
+	if err := c.ReadyDemo(t.Context()); err == nil {
+		t.Fatal("ordinary root accepted")
+	}
+	s.DemoBox = true
+	if err := c.ReadyDemo(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	s.DemoBox = false
+	if err := c.ReadyDemo(t.Context()); err == nil {
+		t.Fatal("root mode change was cached")
+	}
+	s.DemoBox = true
+	s.Build = "old-build"
+	var stale *StaleBuildError
+	if err := c.ReadyDemo(t.Context()); !errors.As(err, &stale) {
+		t.Fatalf("stale demo root: %v", err)
+	}
+	s.Build = "this-build"
+	s.mu.Lock()
+	s.report = ProbeReport{}
+	s.mu.Unlock()
+	if err := c.ReadyDemo(t.Context()); err == nil {
+		t.Fatal("unready demo root accepted")
+	}
+}

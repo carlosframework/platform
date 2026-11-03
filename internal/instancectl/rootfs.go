@@ -39,8 +39,11 @@ import (
 // RegistryView is what the control service reads of the registry: a
 // host's account and app, and its runtime.
 type RegistryView struct {
-	HostApp     func(host string) (acct, app string, err error)
-	HostRuntime func(host string) (string, error)
+	DemoPurgeGuard func(context.Context, func() error) error
+	DemoRoutes     func() ([]registry.Route, error)
+	HostDemo       func(string) (*registry.Route, error)
+	HostApp        func(host string) (acct, app string, err error)
+	HostRuntime    func(host string) (string, error)
 }
 
 // boxPlatform is release.BoxPlatform, a var so a test on another platform
@@ -1217,6 +1220,10 @@ func (s *Server) setRootfsReport(r ProbeReport) {
 // drop-in: it proves the default (R11). Whatever goes wrong is a failing
 // line, so readiness is never the default.
 func (s *Server) runRootfsProbe(ctx context.Context) {
+	if s.DemoBox {
+		s.setRootfsReport(ProbeReport{Lines: []VerdictLine{{Check: "demo", Verdict: "fail", Detail: "DEMO-POLICY"}}})
+		return
+	}
 	if s.ProbeImage == nil {
 		s.setRootfsReport(ProbeReport{Lines: []VerdictLine{{Check: "rootfs-probe", Verdict: "unverified", Detail: "no probe image on this service"}}})
 		return

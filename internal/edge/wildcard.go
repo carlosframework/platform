@@ -784,7 +784,7 @@ func (w *wildcardManager) accountKey(ctx context.Context) (*ecdsa.PrivateKey, er
 // the journal). nil means RunWithActivator wires nothing and the edge
 // behaves exactly as before this feature existed.
 func newWildcardFromEnv(e *Edge, cache autocert.Cache) *wildcardManager {
-	static := splitDomains(os.Getenv("CARLOS_WILDCARD_DOMAINS"))
+	static := demoWildcardDomains(os.Getenv)
 	appsDomain := strings.ToLower(strings.TrimSpace(os.Getenv("PLATFORM_APPS_DOMAIN")))
 	if len(static) == 0 && appsDomain == "" {
 		return nil

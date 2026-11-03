@@ -62,6 +62,9 @@ const haSecretsBudget = 30 * time.Second
 // backend's Acquire recorded for the host's current wake, else the record
 // facts (isHA).
 func (b *ExecBackend) haHostNow(ctx context.Context, rt registry.Route) (bool, error) {
+	if rt.IsDemo() {
+		return false, demoDataShape(rt)
+	}
 	if s, ok := b.haWakes.get(rt.Host); ok {
 		return s.ha, nil
 	}

@@ -147,6 +147,7 @@ import (
 	"github.com/carlosframework/platform/internal/alerting"
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/console"
+	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/dnsrec"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/geo"
@@ -474,7 +475,12 @@ func serve() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	demoConfig, err := demo.LoadConfig(os.Getenv)
+	if err != nil {
+		log.Fatalf("%v: %v", console.DemoConfigError(), err)
+	}
 	cfg := console.Config{
+		Demo:     demoConfig,
 		Origin:   origin,
 		Keymail:  envOr("CONSOLE_KEYMAIL", "https://keymail.dev"),
 		Registry: envOr("CARLOS_REGISTRY", "/data/registry.db"),
@@ -684,14 +690,25 @@ func serve() {
 	// Armed before any worker starts. Unset is nil: every sweep walks the
 	// bucket as before.
 	var edgesWatch *release.ChangeWatch
+	var demoView *provision.RecordView
 	if v, w := armChangeIndex(os.Getenv, cfg.HostClaim, rel); v != nil {
 		srv.SetRecordView(v)
-		go recordViewBackstopLoop(context.Background(), v)
+		demoView = v
 		edgesWatch = w
 	}
 	if err := srv.SetManagedConfigWatch(context.Background(), edgesWatch); err != nil {
 		log.Printf("console: managed configuration: %v", err)
 	}
+	recoveryCtx, recoveryCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	recoveryErr := srv.ReconcileDemoJobs(recoveryCtx, true)
+	recoveryCancel()
+	if recoveryErr != nil {
+		log.Fatalf("console: demo job recovery: %v", recoveryErr)
+	}
+	if demoView != nil || cfg.Demo.Enabled {
+		go recordViewBackstopLoop(context.Background(), demoView, srv)
+	}
+	go srv.RunDemoJobs(context.Background(), edgesWatch)
 	// The region labels' name map (region labels spec §3.2): one edges read
 	// at start, then at most every 10 minutes on a generation change, else
 	// every 30 (±10%).
@@ -1829,11 +1846,25 @@ func armChangeIndex(getenv func(string) string, hostClaim bool, rel release.Stor
 // start and every release.ChangeIndexBackstop, jittered by +-10%, each
 // bounded by recordViewWalkTimeout. A failed rebuild leaves the view unable
 // to vouch, so the sweeps walk the bucket until one succeeds.
-func recordViewBackstopLoop(ctx context.Context, v *provision.RecordView) {
+func recordViewBackstopLoop(ctx context.Context, v *provision.RecordView, servers ...*console.Server) {
 	for {
 		rctx, cancel := context.WithTimeout(ctx, recordViewWalkTimeout)
-		if err := v.Rebuild(rctx); err != nil {
-			log.Printf("console: record view backstop: %v", err)
+		if v != nil {
+			if err := v.Rebuild(rctx); err != nil {
+				log.Printf("console: record view backstop: %v", err)
+			}
+		}
+		for _, srv := range servers {
+			if err := srv.ReconcileDemoJobs(rctx, false); err != nil {
+				log.Printf("console: demo backstop: %v", err)
+			}
+			var watch *release.ChangeWatch
+			if v != nil {
+				watch = v.Watch()
+			}
+			if err := srv.ObserveDemoJobs(rctx, watch); err != nil {
+				log.Printf("console: demo backstop changes: %v", err)
+			}
 		}
 		cancel()
 		b := release.ChangeIndexBackstop

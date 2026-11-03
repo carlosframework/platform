@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/apppolicy"
+	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -268,6 +269,8 @@ func (s *Server) temporaryLive(ctx context.Context, acct *Account, app string, n
 		return nil, err
 	case life == nil:
 		return nil, errAppGone
+	case life.DemoID != "":
+		return nil, demo.ErrPolicy
 	case life.Trashed() || life.Restoring:
 		return nil, errTemporaryInTrash
 	case !life.Temporary():
@@ -316,6 +319,8 @@ func lifecycleRefusal(w http.ResponseWriter, r *http.Request, app string, err er
 	switch {
 	case err == nil:
 		return false
+	case errors.Is(err, demo.ErrPolicy):
+		jsonError(w, http.StatusConflict, demoCopy["DEMO-POLICY"])
 	case errors.Is(err, errAppGone):
 		http.NotFound(w, r)
 	case errors.Is(err, errTemporaryInTrash):

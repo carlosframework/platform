@@ -105,6 +105,10 @@ func (s *Server) handleAPIInteractive(w http.ResponseWriter, r *http.Request) {
 		s.journalUnplaced(r, p, sw.status)
 		return
 	}
+	if ref := s.demoMutationRefusal(acct, app); ref != nil {
+		jsonError(w, ref.Status, ref.Msg)
+		return
+	}
 	host := r.PathValue("host")
 	door := interactiveDoor{acct: acct, app: app, host: host, by: actor}
 	refuse := func(status int, msg string) {

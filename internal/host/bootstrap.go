@@ -11,6 +11,7 @@ package host
 
 import (
 	"github.com/carlosframework/platform/internal/cliflag"
+	"github.com/carlosframework/platform/internal/demo"
 
 	"bytes"
 	"embed"
@@ -376,6 +377,9 @@ func bootstrapWith(root string, consumers []string, planJSON bool) error {
 		hostEnv = claimBootstrapHostEnv
 	}
 	claimSettings, settingsErr := readClaimUnitSettings(hostEnv)
+	if settingsErr != nil && errors.Is(settingsErr, demo.ErrConfig) {
+		return settingsErr
+	}
 	if settingsErr != nil {
 		fmt.Fprintf(os.Stderr, "bootstrap: instance-control unit settings: %v\n", settingsErr)
 		claimSettings = claimUnitSettings{}
@@ -531,6 +535,9 @@ func bootstrapWith(root string, consumers []string, planJSON bool) error {
 			return fmt.Errorf("write %s: %v", path, err)
 		}
 		fmt.Fprintf(out, "  wrote %s\n", path)
+	}
+	if err := installDemoUnits(root, claimSettings.demo); err != nil {
+		return err
 	}
 	// Units an earlier build installed and this one no longer ships
 	// (retiredunits.go): disabled, stopped and removed, so they are not

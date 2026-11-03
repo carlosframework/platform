@@ -333,6 +333,11 @@ func (s *Server) importGate(w http.ResponseWriter, r *http.Request) (principal s
 		jsonError(w, http.StatusBadGateway, importStepFailure(host))
 		return "", nil, "", "", nil, false
 	}
+	if rec.Demo != nil {
+		ref := demoDataRefusal()
+		jsonError(w, ref.Status, ref.Msg)
+		return "", nil, "", "", nil, false
+	}
 	if !rec.Seed.Import() {
 		ref := notAnImportRefusal(host)
 		jsonError(w, ref.Status, ref.Msg)

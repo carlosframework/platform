@@ -42,6 +42,7 @@ const (
 // channels) is never in here — that is read live from the registry and the
 // deployment bucket.
 type Store struct {
+	demoSpoolDir string
 	// Set on a request/worker Store copy with its borrowed registry handle.
 	managedRegistry interface {
 		GetFleet(string) (*registry.Fleet, error)
@@ -128,6 +129,12 @@ func Open(path string) (*Store, error) {
 		}
 	}
 	s := newStore(db)
+	spoolBase, err := filepath.Abs(path)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	s.demoSpoolDir = spoolBase + ".demo-builds"
 	if err := s.migrate(); err != nil {
 		db.Close()
 		return nil, err
@@ -596,6 +603,7 @@ func (s *Store) migrate() error {
 		// counts against the cap. purge_after/purge_for are fixed at trash
 		// time from whether the row was temporary then; nothing re-derives
 		// them.
+		`ALTER TABLE apps ADD COLUMN demo_id TEXT NOT NULL DEFAULT '';`,
 		`ALTER TABLE apps ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0;`,
 		`ALTER TABLE apps ADD COLUMN restoring INTEGER NOT NULL DEFAULT 0;`,
 		`ALTER TABLE apps ADD COLUMN purge_after INTEGER NOT NULL DEFAULT 0;`,
@@ -713,6 +721,9 @@ func (s *Store) migrate() error {
 	if err := s.migrateAlerts(); err != nil {
 		return err
 	}
+	if err := s.migrateDemo(); err != nil {
+		return err
+	}
 	return s.migrateDomains()
 }
 
@@ -809,6 +820,7 @@ func (s *Store) migrateAppsKey() error {
   purge_after   INTEGER NOT NULL DEFAULT 0,
   purge_for     INTEGER NOT NULL DEFAULT 0,
   lifetime      TEXT NOT NULL DEFAULT '',
+  demo_id       TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (account_id, app)
 );`,
 		// The ALTERs above run before migrateAppsKey in migrate(), so
@@ -822,9 +834,9 @@ func (s *Store) migrateAppsKey() error {
 		// lifetime is carried across, and minted for a row that has none (the
 		// ALTER above adds it empty); randomblob(8) is 16 hex digits, the
 		// same form insertAppRow mints.
-		`INSERT INTO apps_new (app, account_id, created_by, created_at, deleted_at, placement, control_plane, build_probe, region, region_source, region_set_at, expires_at, restoring, purge_after, purge_for, lifetime)
+		`INSERT INTO apps_new (app, account_id, created_by, created_at, deleted_at, placement, control_plane, build_probe, region, region_source, region_set_at, expires_at, restoring, purge_after, purge_for, lifetime, demo_id)
    SELECT app, account_id, created_by, created_at, deleted_at, placement, control_plane, build_probe, region, region_source, region_set_at, expires_at, restoring, purge_after, purge_for,
-          CASE WHEN lifetime = '' THEN lower(hex(randomblob(8))) ELSE lifetime END FROM apps;`,
+          CASE WHEN lifetime = '' THEN lower(hex(randomblob(8))) ELSE lifetime END, demo_id FROM apps;`,
 		`DROP TABLE apps;`,
 		`ALTER TABLE apps_new RENAME TO apps;`,
 	} {
@@ -2071,9 +2083,9 @@ func (s *Store) claimRawTrashAppRow(accountID int64, app string, now time.Time) 
 	at := now.Unix()
 	_, err := s.db.Exec(`UPDATE apps SET deleted_at = ?,
   purge_for   = CASE WHEN expires_at > 0 THEN ? ELSE 0 END,
-  purge_after = CASE WHEN expires_at > 0 THEN ? ELSE 0 END
+  purge_after = CASE WHEN demo_id != '' THEN ? WHEN expires_at > 0 THEN ? ELSE 0 END
 WHERE account_id = ? AND app = ? AND deleted_at = 0`,
-		at, at, at+temporaryCooloffSeconds, accountID, app)
+		at, at, at, at+temporaryCooloffSeconds, accountID, app)
 	return err
 }
 
@@ -2082,7 +2094,7 @@ WHERE account_id = ? AND app = ? AND deleted_at = 0`,
 // something that was never trashed is harmless.
 func (s *Store) RestoreAppRow(accountID int64, app string) error {
 	_, err := s.db.Exec(`UPDATE apps SET deleted_at = 0, restoring = 0, purge_after = 0, purge_for = 0
-WHERE account_id = ? AND app = ?`, accountID, app)
+WHERE account_id = ? AND app = ? AND demo_id = ''`, accountID, app)
 	return err
 }
 

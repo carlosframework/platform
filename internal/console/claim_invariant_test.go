@@ -183,7 +183,12 @@ type claimWindow struct {
 // every writer is reached. A new boundary method or gated table fails the
 // coverage step until a door reaches it or a reason is written here.
 var claimWriterReasons = map[string]string{
-	"bucket/PutFrom": "the only console streaming caller is geoippublish.go, which writes deployment GeoIP blobs, not app state; app-prefixed fallback writes are checked by Put and the streaming new-door witness",
+	"sql/demo_retirements":     "anonymous demo retirement refuses claims mode; TestDemoSQLClaimsRefuseBuildState proves every write is denied even with an app permit",
+	"sql/demo_host_tombstones": "anonymous demo host reservation refuses claims mode; TestDemoSQLClaimsRefuseBuildState proves every write is denied even with an app permit",
+	"sql/demo_apps":            "anonymous demo admission refuses claims mode; TestDemoSQLClaimsRefuseBuildState proves every write is denied even with an app permit",
+	"sql/demo_jobs":            "anonymous demo build work refuses claims mode; TestDemoSQLClaimsRefuseBuildState proves every write is denied even with an app permit",
+	"sql/demo_job_outbox":      "anonymous demo dispatch refuses claims mode; TestDemoSQLClaimsRefuseBuildState proves every write is denied even with an app permit",
+	"bucket/PutFrom":           "the only console streaming caller is geoippublish.go, which writes deployment GeoIP blobs, not app state; app-prefixed fallback writes are checked by Put and the streaming new-door witness",
 
 	"bucket/Delete": "the data boundary never sends an unconditional delete: Delete reads the exact revision, " +
 		"authorizes it and issues DeleteIfMatch, which bucket/DeleteIfMatch counts",

@@ -1,0 +1,418 @@
+package console
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"database/sql"
+	"encoding/base64"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/carlosframework/platform/internal/demo"
+)
+
+var (
+	ErrDemoCreateLimit = errors.New("demo: create budget exhausted")
+	ErrDemoLiveLimit   = errors.New("demo: live ceiling reached")
+	ErrDemoToken       = errors.New("demo: unavailable credential")
+	ErrDemoUpdateLimit = errors.New("demo: update budget exhausted")
+	ErrDemoBusy        = errors.New("demo: job already active")
+	ErrDemoNameTaken   = errors.New("demo: name already reserved")
+)
+
+// DemoRow contains no claim token or hash. apps remains the lifecycle authority.
+// ActiveJobID is occupied in the same transaction as accepted admission.
+type DemoRow struct {
+	ID, AccountSqid, App, Name, Host, Fleet string
+	AccountID, CreatedAt, Generation        int64
+	State, AssignedBox, ActiveJobID         string
+	UpdateAttempts                          int
+	CreatingIP                              string   `json:"-"`
+	SourceSHA256                            [32]byte `json:"-"`
+	Client                                  string   `json:"-"`
+	PurgedAt                                int64
+}
+
+type DemoAdmission struct {
+	Identity                     demo.Identity
+	AccountID                    int64
+	AccountSqid, Host, Fleet, IP string
+	Now                          time.Time
+	Config                       demo.Config
+	SourceSHA256                 [32]byte
+	Client                       string
+	job                          func(context.Context, *sql.Tx, DemoRow, AppLife) error
+}
+
+func (s *Store) migrateDemo() error {
+	_, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS demo_settings (
+ id INTEGER PRIMARY KEY CHECK(id=1), ip_salt BLOB NOT NULL CHECK(length(ip_salt)=32)
+);
+CREATE TABLE IF NOT EXISTS demo_admissions (ip_hash BLOB NOT NULL, attempted_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS demo_admissions_time ON demo_admissions(attempted_at);
+CREATE INDEX IF NOT EXISTS demo_admissions_ip_time ON demo_admissions(ip_hash, attempted_at);
+CREATE TABLE IF NOT EXISTS demo_apps (
+ demo_id TEXT PRIMARY KEY, account_id INTEGER NOT NULL, account_sqid TEXT NOT NULL,
+ app TEXT NOT NULL, name TEXT NOT NULL, host TEXT UNIQUE, fleet TEXT NOT NULL,
+ claim_token_hash BLOB UNIQUE CHECK(claim_token_hash IS NULL OR length(claim_token_hash)=32),
+ created_at INTEGER NOT NULL, generation INTEGER NOT NULL DEFAULT 1,
+ state TEXT NOT NULL DEFAULT 'anonymous' CHECK(state IN ('anonymous','retiring','retired')),
+ assigned_box TEXT NOT NULL DEFAULT '', active_job_id TEXT NOT NULL DEFAULT '',
+ update_attempts INTEGER NOT NULL DEFAULT 0 CHECK(update_attempts BETWEEN 0 AND 60),
+ creating_ip TEXT NOT NULL, source_sha256 BLOB NOT NULL, client TEXT NOT NULL,
+ purged_at INTEGER NOT NULL DEFAULT 0,
+ UNIQUE(account_id, app)
+);
+CREATE TABLE IF NOT EXISTS demo_host_tombstones(host TEXT PRIMARY KEY, demo_id TEXT NOT NULL, purged_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS demo_retirements(demo_id TEXT PRIMARY KEY, wire BLOB NOT NULL, delivered INTEGER NOT NULL DEFAULT 0, acknowledged INTEGER NOT NULL DEFAULT 0, purging INTEGER NOT NULL DEFAULT 0, initialized_clean INTEGER NOT NULL DEFAULT 0, wait_logged_at INTEGER NOT NULL DEFAULT 0);`)
+	if err != nil {
+		return err
+	}
+	salt := make([]byte, 32)
+	if _, err := rand.Read(salt); err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`INSERT INTO demo_settings(id,ip_salt) VALUES(1,?) ON CONFLICT(id) DO NOTHING`, salt)
+	if err != nil {
+		return err
+	}
+	return s.migrateDemoJobs()
+}
+
+// demoTx takes SQLite's writer lock before any admission reads. It serialises
+// count-and-reserve even when two Store handles open the same database.
+func (s *Store) demoTx(ctx context.Context) (*sql.Tx, error) {
+	if s.claimGated() {
+		return nil, demo.ErrConfig
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE demo_settings SET ip_salt=ip_salt WHERE id=1`)
+	if err == nil {
+		var n int64
+		n, err = res.RowsAffected()
+		if err == nil && n != 1 {
+			err = demo.ErrConfig
+		}
+	}
+	if err != nil {
+		tx.Rollback()
+		return nil, err
+	}
+	return tx, nil
+}
+
+// SpendDemoCreate charges attempts before reading the body. A refusal spends
+// nothing; pruning removes only attempts outside the rolling 24-hour window.
+func (s *Store) SpendDemoCreate(ctx context.Context, ip string, now time.Time, cfg demo.Config) error {
+	if !cfg.Enabled || cfg.Validate() != nil {
+		return demo.ErrConfig
+	}
+	tx, err := s.demoTx(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, `DELETE FROM demo_admissions WHERE attempted_at<=?`, now.Add(-24*time.Hour).UnixNano()); err != nil {
+		return err
+	}
+	hash, err := demoCreateBudget(ctx, tx, ip, now, cfg)
+	if err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO demo_admissions(ip_hash,attempted_at) VALUES(?,?)`, hash, now.UnixNano()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// CheckDemoCreateBudget is a read-only refusal before the cached store scan.
+// SpendDemoCreate rechecks under the writer lock before charging an attempt.
+func (s *Store) CheckDemoCreateBudget(ctx context.Context, ip string, now time.Time, cfg demo.Config) error {
+	if !cfg.Enabled || cfg.Validate() != nil || s.claimGated() {
+		return demo.ErrConfig
+	}
+	_, err := demoCreateBudget(ctx, s.db, ip, now, cfg)
+	return err
+}
+
+func demoCreateBudget(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, ip string, now time.Time, cfg demo.Config) ([]byte, error) {
+	ip, err := demo.BudgetIP(ip)
+	if err != nil {
+		return nil, err
+	}
+	var salt []byte
+	if err := q.QueryRowContext(ctx, `SELECT ip_salt FROM demo_settings WHERE id=1`).Scan(&salt); err != nil {
+		return nil, err
+	}
+	if len(salt) != 32 {
+		return nil, demo.ErrConfig
+	}
+	mac := hmac.New(sha256.New, salt)
+	mac.Write([]byte(ip))
+	hash := mac.Sum(nil)
+	var total, atIP int
+	if err := q.QueryRowContext(ctx, `SELECT count(*), coalesce(sum(ip_hash=?),0) FROM demo_admissions WHERE attempted_at>?`, hash, now.Add(-24*time.Hour).UnixNano()).Scan(&total, &atIP); err != nil {
+		return nil, err
+	}
+	if total >= cfg.CreateGlobalDay || atIP >= cfg.CreatePerIPDay {
+		return nil, ErrDemoCreateLimit
+	}
+	return hash, nil
+}
+
+// CheckDemoLiveCeiling is a read-only hint before charging a create attempt.
+// ReserveDemo must still check the ceiling under its transaction's writer lock.
+func (s *Store) CheckDemoLiveCeiling(ctx context.Context, cfg demo.Config) error {
+	if !cfg.Enabled || cfg.Validate() != nil || s.claimGated() {
+		return demo.ErrConfig
+	}
+	var count int
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM demo_apps WHERE purged_at=0`).Scan(&count); err != nil {
+		return err
+	}
+	if count >= cfg.MaxLive {
+		return ErrDemoLiveLimit
+	}
+	return nil
+}
+
+// ReserveDemo is the SQL half of a fresh claim. The internal workflow must
+// first validate the source and run checkDemoFreshName under the account/app
+// locks. The job hook adds the desired job and outbox to this transaction.
+func (s *Store) ReserveDemo(ctx context.Context, in DemoAdmission) (DemoRow, error) {
+	var zero DemoRow
+	c := in.Config
+	ip, err := demo.CanonicalIP(in.IP)
+	if err != nil {
+		return zero, err
+	}
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(in.Identity.Token)
+	if err != nil || len(raw) != 32 {
+		return zero, ErrDemoToken
+	}
+	hash := sha256.Sum256(raw)
+	id, err := base64.RawURLEncoding.Strict().DecodeString(in.Identity.ID)
+	if err != nil || len(id) != 16 || !c.Enabled || c.Validate() != nil || in.AccountID == OpsAccountID || in.AccountSqid != c.Account || in.Fleet != c.Fleet || in.Host != in.Identity.Name+"."+c.Domain || !demo.ValidPublicName(in.Identity.Name) || in.Identity.App != demo.AppPrefix+in.Identity.Name || subtle.ConstantTimeCompare(hash[:], in.Identity.TokenHash[:]) != 1 || in.Now.IsZero() {
+		return zero, demo.ErrConfig
+	}
+	tx, err := s.demoTx(ctx)
+	if err != nil {
+		return zero, err
+	}
+	defer tx.Rollback()
+	var account string
+	if err = tx.QueryRowContext(ctx, `SELECT sqid FROM accounts WHERE id=? AND deleted_at=0`, in.AccountID).Scan(&account); err != nil {
+		return zero, err
+	}
+	if account != in.AccountSqid {
+		return zero, demo.ErrConfig
+	}
+	var count int
+	if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM demo_apps WHERE purged_at=0`).Scan(&count); err != nil {
+		return zero, err
+	}
+	if count >= c.MaxLive {
+		return zero, ErrDemoLiveLimit
+	}
+	if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM demo_apps WHERE host=? OR demo_id=? OR (account_id=? AND app=?)`, in.Host, in.Identity.ID, in.AccountID, in.Identity.App).Scan(&count); err != nil {
+		return zero, err
+	}
+	if count != 0 {
+		return zero, ErrDemoNameTaken
+	}
+	if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM demo_host_tombstones WHERE host=?`, in.Host).Scan(&count); err != nil {
+		return zero, err
+	}
+	if count != 0 {
+		return zero, ErrDemoNameTaken
+	}
+	created, err := insertAppRow(tx, newAppRow{AccountID: in.AccountID, App: in.Identity.App, CreatedBy: "demo", CreatedAt: in.Now.Unix(), ExpiresAt: in.Now.Add(24 * time.Hour).Unix()})
+	if err != nil {
+		return zero, err
+	}
+	if !created {
+		return zero, ErrDemoNameTaken
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE apps SET demo_id=?, placement=? WHERE account_id=? AND app=?`, in.Identity.ID, "fleet/"+in.Fleet, in.AccountID, in.Identity.App); err != nil {
+		return zero, err
+	}
+	client := strings.ToValidUTF8(strings.TrimSpace(in.Client), "")
+	if len(client) > 100 {
+		client = strings.ToValidUTF8(client[:100], "")
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO demo_apps(demo_id,account_id,account_sqid,app,name,host,fleet,claim_token_hash,created_at,creating_ip,source_sha256,client) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, in.Identity.ID, in.AccountID, in.AccountSqid, in.Identity.App, in.Identity.Name, in.Host, in.Fleet, hash[:], in.Now.Unix(), ip, in.SourceSHA256[:], client)
+	if err != nil {
+		return zero, err
+	}
+	row, err := scanDemo(tx.QueryRowContext(ctx, `SELECT `+demoCols+` FROM demo_apps WHERE demo_id=?`, in.Identity.ID))
+	if err != nil {
+		return zero, err
+	}
+	if in.job != nil {
+		life, err := scanAppLife(tx.QueryRowContext(ctx, `SELECT `+appLifeCols+` FROM apps WHERE account_id=? AND app=?`, row.AccountID, row.App))
+		if err != nil {
+			return zero, err
+		}
+		if err := in.job(ctx, tx, row, life); err != nil {
+			return zero, err
+		}
+		row, err = scanDemo(tx.QueryRowContext(ctx, `SELECT `+demoCols+` FROM demo_apps WHERE demo_id=?`, row.ID))
+		if err != nil {
+			return zero, err
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		return zero, err
+	}
+	return row, nil
+}
+
+const demoCols = `demo_id, account_id, account_sqid, app, name, coalesce(host,''), fleet, created_at, generation, state, assigned_box, active_job_id, update_attempts, creating_ip, source_sha256, client, purged_at`
+
+func scanDemo(sc interface{ Scan(...any) error }) (DemoRow, error) {
+	var r DemoRow
+	var hash []byte
+	err := sc.Scan(&r.ID, &r.AccountID, &r.AccountSqid, &r.App, &r.Name, &r.Host, &r.Fleet, &r.CreatedAt, &r.Generation, &r.State, &r.AssignedBox, &r.ActiveJobID, &r.UpdateAttempts, &r.CreatingIP, &hash, &r.Client, &r.PurgedAt)
+	copy(r.SourceSHA256[:], hash)
+	return r, err
+}
+func (s *Store) demoByID(ctx context.Context, id string) (DemoRow, error) {
+	return scanDemo(s.db.QueryRowContext(ctx, `SELECT `+demoCols+` FROM demo_apps WHERE demo_id=?`, id))
+}
+
+func (s *Store) LookupDemoToken(ctx context.Context, token string) (DemoRow, error) {
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(token)
+	if err != nil || len(raw) != 32 {
+		return DemoRow{}, ErrDemoToken
+	}
+	hash := sha256.Sum256(raw)
+	var id string
+	var stored []byte
+	err = s.db.QueryRowContext(ctx, `SELECT demo_id,claim_token_hash FROM demo_apps WHERE claim_token_hash=?`, hash[:]).Scan(&id, &stored)
+	if errors.Is(err, sql.ErrNoRows) {
+		return DemoRow{}, ErrDemoToken
+	}
+	if err != nil {
+		return DemoRow{}, err
+	}
+	if subtle.ConstantTimeCompare(hash[:], stored) != 1 {
+		return DemoRow{}, ErrDemoToken
+	}
+	row, err := s.demoByID(ctx, id)
+	if err != nil {
+		return DemoRow{}, err
+	}
+	life, err := s.AppLife(row.AccountID, row.App)
+	if err != nil {
+		return DemoRow{}, err
+	}
+	if !demoLifeValid(row, life, time.Now()) {
+		return DemoRow{}, ErrDemoToken
+	}
+	return row, nil
+}
+func demoLifeValid(row DemoRow, life *AppLife, now time.Time) bool {
+	return life != nil && life.DemoID == row.ID && life.Lifetime != "" && life.DeletedAt == 0 && !life.Restoring && life.ExpiresAt > now.Unix() && row.State == "anonymous" && row.PurgedAt == 0
+}
+
+// SpendDemoUpdate does not acquire a job slot: Task 5 must check the slot again
+// and occupy it in its enqueue transaction. Invalid uploads never queue.
+func (s *Store) SpendDemoUpdate(ctx context.Context, id string, now time.Time) error {
+	tx, err := s.demoTx(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	row, err := scanDemo(tx.QueryRowContext(ctx, `SELECT `+demoCols+` FROM demo_apps WHERE demo_id=?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrDemoToken
+	}
+	if err != nil {
+		return err
+	}
+	life, err := scanAppLife(tx.QueryRowContext(ctx, `SELECT `+appLifeCols+` FROM apps WHERE account_id=? AND app=?`, row.AccountID, row.App))
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrDemoToken
+	}
+	if err != nil {
+		return err
+	}
+	if !demoLifeValid(row, &life, now) {
+		return ErrDemoToken
+	}
+	if row.ActiveJobID != "" {
+		return ErrDemoBusy
+	}
+	if row.UpdateAttempts >= demo.MaxUpdateAttempts {
+		return ErrDemoUpdateLimit
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE demo_apps SET update_attempts=update_attempts+1 WHERE demo_id=?`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Server) withDemoLocked(ctx context.Context, id string, fn func(DemoRow, AppLife) error) error {
+	row, err := s.store.demoByID(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrDemoToken
+	}
+	if err != nil {
+		return err
+	}
+	locked := row
+	defer s.lockApp(locked.AccountSqid, locked.App)()
+	row, err = s.store.demoByID(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrDemoToken
+	}
+	if err != nil {
+		return err
+	}
+	if row.AccountID != locked.AccountID || row.AccountSqid != locked.AccountSqid || row.App != locked.App {
+		return ErrDemoToken
+	}
+	life, err := s.store.AppLife(row.AccountID, row.App)
+	if err != nil {
+		return err
+	}
+	if !demoLifeValid(row, life, time.Now()) {
+		return ErrDemoToken
+	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	return fn(row, *life)
+}
+
+// WipeDemoAbuse removes identifying metadata seven days after confirmed purge.
+// Purged history lasts seven days; the minimal host tombstone is permanent.
+// The existing expiry pass calls this even with admission disabled.
+func (s *Store) WipeDemoAbuse(ctx context.Context, now time.Time) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	cutoff := now.Add(-7 * 24 * time.Hour).Unix()
+	if _, err = tx.ExecContext(ctx, `UPDATE demo_apps SET creating_ip='',source_sha256=X'',client='' WHERE purged_at>0 AND purged_at<=? AND (creating_ip!='' OR length(source_sha256)>0 OR client!='')`, cutoff); err != nil {
+		return err
+	}
+	const expired = `SELECT d.demo_id FROM demo_apps d JOIN demo_host_tombstones t ON t.demo_id=d.demo_id AND t.host=d.host WHERE d.purged_at>0 AND d.purged_at<=? AND NOT EXISTS (SELECT 1 FROM demo_retirements r WHERE r.demo_id=d.demo_id)`
+	if _, err = tx.ExecContext(ctx, `DELETE FROM demo_jobs WHERE demo_id IN (`+expired+`)`, cutoff); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM demo_apps WHERE demo_id IN (`+expired+`)`, cutoff); err != nil {
+		return err
+	}
+	return tx.Commit()
+}

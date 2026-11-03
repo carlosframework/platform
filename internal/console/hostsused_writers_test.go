@@ -440,7 +440,7 @@ func TestExemptCreatesDoNotMark(t *testing.T) {
 // writer fails TestEveryCreateWriterMarksFirst until it is listed here.
 var createWriterSites = map[string]string{
 	// Marked: the mark call must come first in the same function.
-	"hostsused.go Server.createRecordMarked provision.CreateRecord":                     "mark:markBeforeCreate",
+	"hostsused.go Server.createRecordMarkedLocked provision.CreateRecord":               "mark:markBeforeCreate",
 	"hostsused.go Server.createSidecarMarked provision.CreateSidecarRecord":             "mark:markBeforeCreate",
 	"lifetimes_create.go Server.createRecordWithLifetimeLocked s.store.BeginAllocation": "mark:markForCreate",
 	"domainattach.go Server.attachDomainAs provision.CreateRecord":                      "exempt: a first route is a static record",

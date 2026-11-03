@@ -31,6 +31,9 @@ func (s *Server) temporaryRefusal(acct *Account, app, action string) (msg string
 		return "Could not check whether " + app + " is temporary. Nothing was changed. Try again.",
 			http.StatusServiceUnavailable
 	}
+	if life != nil && life.DemoID != "" {
+		return demoCopy["DEMO-POLICY"], http.StatusConflict
+	}
 	if life == nil || !life.Temporary() {
 		return "", 0
 	}

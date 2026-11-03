@@ -21,15 +21,22 @@ func TestEveryInstanceRecordCreatorIsUnderTheAccountLock(t *testing.T) {
 	const server = "(*" + module + "/internal/console.Server)."
 	allowed := map[string]map[string]int{
 		pv + "CreateRecord": {
-			server + "createRecordMarked": 1,
-			server + "attachDomainAs":     1, // Kind static, no escrow
-			pv + "CreateRecordReplica":    1, // no production caller
+			server + "createRecordMarkedLocked": 1,
+			server + "attachDomainAs":           1, // Kind static, no escrow
+			pv + "CreateRecordReplica":          1, // no production caller
 		},
 		pv + "CreateRecordReplica":    {},
 		server + "createRecordLocked": {}, // none today
 		server + "createRecordMarked": {
 			server + "handleAPIInstanceCreate": 1,
 			server + "createSeedRecord":        1,
+		},
+		server + "createRecordMarkedLocked": {
+			server + "createRecordMarked": 1,
+			server + "placeDemoLocked":    1, // publishDemo holds account, withDemoLocked app, placeDemoLocked hostname
+		},
+		server + "placeDemoLocked": {
+			server + "publishDemo": 2, // account lock before either withDemoLocked step
 		},
 		server + "createSeedRecord": {
 			server + "beginFrom":   1,
@@ -44,6 +51,7 @@ func TestEveryInstanceRecordCreatorIsUnderTheAccountLock(t *testing.T) {
 			server + "createSeedRecord":        1,
 		},
 		server + "createRecordWithLifetimeLocked": {
+			server + "placeDemoLocked":          1, // same account -> app -> hostname hold as the marked create
 			server + "createRecordWithLifetime": 1,
 			server + "attachFirstRouteLocked":   1, // Kind static, no escrow
 		},

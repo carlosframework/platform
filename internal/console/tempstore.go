@@ -23,6 +23,7 @@ const (
 // AppLife is one apps row's lifecycle columns, read together because every
 // temporary-app decision needs them together. Times are Unix seconds.
 type AppLife struct {
+	DemoID       string
 	AccountID    int64
 	App          string
 	CreatedAt    int64
@@ -38,12 +39,12 @@ type AppLife struct {
 func (l *AppLife) Temporary() bool { return l.ExpiresAt > 0 }
 func (l *AppLife) Trashed() bool   { return l.DeletedAt != 0 }
 
-const appLifeCols = `account_id, app, created_at, deleted_at, expires_at, restoring, purge_after, purge_for, control_plane, lifetime`
+const appLifeCols = `account_id, app, created_at, deleted_at, expires_at, restoring, purge_after, purge_for, control_plane, lifetime, demo_id`
 
 func scanAppLife(sc interface{ Scan(...any) error }) (AppLife, error) {
 	var l AppLife
 	err := sc.Scan(&l.AccountID, &l.App, &l.CreatedAt, &l.DeletedAt, &l.ExpiresAt, &l.Restoring,
-		&l.PurgeAfter, &l.PurgeFor, &l.ControlPlane, &l.Lifetime)
+		&l.PurgeAfter, &l.PurgeFor, &l.ControlPlane, &l.Lifetime, &l.DemoID)
 	return l, err
 }
 
@@ -128,15 +129,15 @@ func (s *Store) changed(query string, args ...any) (bool, error) {
 // (expires_at = 0) makes this a no-op.
 func (s *Store) claimRawExpireAppRow(accountID int64, app string, deletedAt time.Time) (bool, error) {
 	at := deletedAt.Unix()
-	return s.changed(`UPDATE apps SET deleted_at = ?, purge_for = ?, purge_after = ?
+	return s.changed(`UPDATE apps SET deleted_at = ?, purge_for = ?, purge_after = CASE WHEN demo_id != '' THEN ? ELSE ? END
 WHERE account_id = ? AND app = ? AND expires_at > 0 AND deleted_at = 0`,
-		at, at, at+temporaryCooloffSeconds, accountID, app)
+		at, at, at, at+temporaryCooloffSeconds, accountID, app)
 }
 
 // KeepApp makes a live temporary app permanent (`carlos apps keep`).
 func (s *Store) claimRawKeepApp(accountID int64, app string) (bool, error) {
 	return s.changed(`UPDATE apps SET expires_at = 0
-WHERE account_id = ? AND app = ? AND expires_at > 0 AND deleted_at = 0 AND restoring = 0`, accountID, app)
+WHERE account_id = ? AND app = ? AND expires_at > 0 AND deleted_at = 0 AND restoring = 0 AND demo_id = ''`, accountID, app)
 }
 
 // SetAppExpiry moves a live temporary app's expiry (`carlos apps ttl`). It
@@ -144,7 +145,7 @@ WHERE account_id = ? AND app = ? AND expires_at > 0 AND deleted_at = 0 AND resto
 // app temporary (spec §3).
 func (s *Store) claimRawSetAppExpiry(accountID int64, app string, expiresAt time.Time) (bool, error) {
 	return s.changed(`UPDATE apps SET expires_at = ?
-WHERE account_id = ? AND app = ? AND expires_at > 0 AND deleted_at = 0 AND restoring = 0`,
+WHERE account_id = ? AND app = ? AND expires_at > 0 AND deleted_at = 0 AND restoring = 0 AND demo_id = ''`,
 		expiresAt.Unix(), accountID, app)
 }
 
@@ -153,7 +154,7 @@ WHERE account_id = ? AND app = ? AND expires_at > 0 AND deleted_at = 0 AND resto
 // pass never sees an untrashed row with a stale expiry.
 func (s *Store) claimRawBumpTrashedExpiry(accountID int64, app string, now time.Time) (bool, error) {
 	return s.changed(`UPDATE apps SET expires_at = ?
-WHERE account_id = ? AND app = ? AND expires_at > 0 AND expires_at < ? AND deleted_at != 0`,
+WHERE account_id = ? AND app = ? AND expires_at > 0 AND expires_at < ? AND deleted_at != 0 AND demo_id = ''`,
 		now.Add(temporaryTTLDefault).Unix(), accountID, app, now.Add(temporaryRestoreFloor).Unix())
 }
 
@@ -161,7 +162,7 @@ WHERE account_id = ? AND app = ? AND expires_at > 0 AND expires_at < ? AND delet
 // it (settleApp, and a failed step 4).
 func (s *Store) claimRawSetRestoring(accountID int64, app string, on bool) (bool, error) {
 	if on {
-		return s.changed(`UPDATE apps SET restoring = 1 WHERE account_id = ? AND app = ? AND deleted_at != 0`, accountID, app)
+		return s.changed(`UPDATE apps SET restoring = 1 WHERE account_id = ? AND app = ? AND deleted_at != 0 AND demo_id = ''`, accountID, app)
 	}
 	return s.changed(`UPDATE apps SET restoring = 0 WHERE account_id = ? AND app = ?`, accountID, app)
 }
@@ -172,7 +173,7 @@ func (s *Store) claimRawSetRestoring(accountID int64, app string, on bool) (bool
 func (s *Store) FinishRestoreRow(accountID int64, app string, now time.Time) error {
 	_, err := s.db.Exec(`UPDATE apps SET deleted_at = 0, restoring = 0, purge_after = 0, purge_for = 0,
   expires_at = CASE WHEN expires_at > 0 AND expires_at < ? THEN ? ELSE expires_at END
-WHERE account_id = ? AND app = ?`,
+WHERE account_id = ? AND app = ? AND demo_id = ''`,
 		now.Add(temporaryRestoreFloor).Unix(), now.Add(temporaryTTLDefault).Unix(), accountID, app)
 	return err
 }

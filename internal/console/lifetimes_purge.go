@@ -37,7 +37,7 @@ import (
 // caller holds s.lockApp(sqid, app) and releases the apps row afterwards. Any
 // error leaves the marker: errLifetimePending and errLifetimeSettling stop
 // the purge for a later run, and every step is idempotent.
-func (s *Server) purgeAppWithLifetimes(ctx context.Context, sqid, app string, want, now time.Time) error {
+func (s *Server) purgeAppWithLifetimes(ctx context.Context, sqid, app string, want, now time.Time, keepMarker ...bool) error {
 	s.noteRecordDeletion(sqid, app, time.Now()) // the canary-retire guard's evidence, first
 	if err := release.PurgeAppGuards(ctx, s.cfg.Releases, s.cfg.ReleasePub, sqid, app, want, now); err != nil {
 		return err
@@ -89,7 +89,7 @@ func (s *Server) purgeAppWithLifetimes(ctx context.Context, sqid, app string, wa
 		}
 	}
 	return release.PurgeAppExcept(ctx, s.cfg.Releases, s.cfg.ReleasePub, sqid, app, want, now, func(key string) bool {
-		return provision.IsInstanceRecordKeyOf(key, sqid, app)
+		return provision.IsInstanceRecordKeyOf(key, sqid, app) || len(keepMarker) > 0 && keepMarker[0] && key == release.AppTombstoneKey(sqid, app)
 	})
 }
 
@@ -207,6 +207,9 @@ func (s *Server) sweepTrashedApp(ctx context.Context, a release.TrashedApp, now 
 		if life, err = s.store.AppLife(acct.ID, a.App); err != nil {
 			log.Printf("console: trash sweep: %s/%s: %v", a.Account, a.App, err)
 			jobFailed(ctx, fmt.Errorf("trash sweep: %s/%s: %w", a.Account, a.App, err))
+			return
+		}
+		if life != nil && life.DemoID != "" {
 			return
 		}
 		if life != nil && life.ControlPlane {

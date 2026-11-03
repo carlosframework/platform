@@ -416,6 +416,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 	guard.Announce()
 
 	var act edge.Activator
+	var demoData release.Store
 	var departures *Controller
 	var departureLife hadeparture.Lifecycle
 	var svc *activator.Service
@@ -469,7 +470,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 			// same registry copy (instance update settings spec §5.1).
 			UpdatesReader: updatesReader(reg, release.OptDir()),
 			// Asked inside Acquire, before the lease (amadan #213).
-			ConfigGate: configGate(),
+			ConfigGate: demoRouteGate(os.Getenv, configGate()),
 		}
 		if claims.Writes.Enabled {
 			eb.Timers = schedule.ClaimTimers{TimerStore: reg, Writes: claims.Writes, Context: agentCtx}
@@ -491,6 +492,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 			log.Printf("agent: region HA: files store: %v (every HA restore that needs it fails)", err)
 		} else {
 			eb.FilesStore = fs
+			demoData = fs
 		}
 		// Durability 3a: an HA host's secrets publish sealed to this
 		// box's own key, and nothing publishes without one.
@@ -626,12 +628,12 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		svc.SetIdleFor(planIdleFor)
 		svc.SetMaxRunFor(planMaxRunFor) // plans 4c: the continuous-awake ceiling
 		// Plans 4d: what a lapse turned off is never woken, and stops.
-		svc.SetDisabledFor(planDisabledRoute)
+		svc.SetDisabledFor(demoDisabledFor(os.Getenv, planDisabledRoute))
 		// Settings spec §4.2: before any process runs a build against an
 		// instance's database, the build state names it, under the lease. A
 		// store that failed to start refuses every spawn (never "run
 		// unrecorded"). Set before Start, like Routes.
-		svc.BeforeExec = buildStateHook(bs, bsErr)
+		svc.BeforeExec = demoPolicyHook(os.Getenv, reg, eb.Control, buildStateHook(bs, bsErr))
 		// The held wake check (settings spec §4.3 rule 3): a held instance
 		// never wakes on an installed build other than its target. The copy
 		// is refreshed before every wake that could be held (wakeTarget), and
@@ -943,6 +945,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// so it follows the watch just armed (nil on a fleet or disarmed
 		// box), before any loop that reconciles.
 		armPolicyCache()
+		startDemoWorker(agentCtx, reg, demoData, cfg.Prefix)
 		go adoptLoop(reg, svc, sd, claims.Writes)
 		go fastConvergeLoop(reg, svc, sd, claims.Writes, serialClaims, bs, boxJudge, claims.Providers.Provision)
 		if logSink != nil {

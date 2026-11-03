@@ -25,7 +25,11 @@ import (
 	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/cliflag"
 	"github.com/carlosframework/platform/internal/controlsock"
+	"github.com/carlosframework/platform/internal/demo"
+	"github.com/carlosframework/platform/internal/demobuild"
+	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/version"
 )
@@ -38,6 +42,16 @@ import (
 // UnitName/SliceName, and every allowed address comes from the egress
 // source; nothing from a request reaches systemctl as a string.
 type Server struct {
+	// DemoBox is fixed from root-owned environment at service startup.
+	DemoBox        bool
+	DemoBuilder    demoBuilder
+	HostDemo       func(string) (*registry.Route, error)
+	DemoRunRoot    string
+	DemoConfig     demo.Config
+	DemoRoutes     func() ([]registry.Route, error)
+	DemoPurgeGuard func(context.Context, func() error) error
+	demoLocks      sync.Map
+
 	ClaimStop http.Handler
 	// ClaimHeldRelease is the moves held-release route's handler (moves
 	// Task 7b), registered only when set: the host sets it with both
@@ -254,7 +268,16 @@ func runWithClaim(args []string, claim, heldRelease http.Handler, view RegistryV
 	if os.Geteuid() != 0 {
 		log.Fatal("instance-control: this is the root service behind carlos-instance-control.socket; it is not for operators")
 	}
+	cfg, cfgErr := demo.BoxConfig(os.Getenv)
+	if cfgErr != nil || cfg.BoxMode() && hostwrite.Enabled(os.Getenv) {
+		log.Fatal("instance-control: demo box configuration refused")
+	}
+	if cfg.BoxMode() {
+		// Fixed demo unit restrictions need no registry-derived allow or restart sweep.
+		egress = nil
+	}
 	s := &Server{
+		DemoBox:          cfg.BoxMode(),
 		ClaimStop:        claim,
 		ClaimHeldRelease: heldRelease,
 		Systemctl: func(ctx context.Context, args ...string) (string, error) {
@@ -275,6 +298,11 @@ func runWithClaim(args []string, claim, heldRelease http.Handler, view RegistryV
 		OptDir:         "/opt/carlos",
 		HostApp:        view.HostApp,
 		HostRuntime:    view.HostRuntime,
+		HostDemo:       view.HostDemo,
+		DemoConfig:     cfg,
+		DemoRoutes:     view.DemoRoutes,
+		DemoPurgeGuard: view.DemoPurgeGuard,
+		DemoRunRoot:    "/run/carlos/instances",
 		ProbeImage:     BuildProbeImage,
 		ProbeImageFile: ProbeImagePath,
 		RootfsProbeOut: filepath.Join(controlsock.Dir, "rootfs-probe.out"),
@@ -305,7 +333,26 @@ func runWithClaim(args []string, claim, heldRelease http.Handler, view RegistryV
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s.InspectMountpoints(ctx)
-	go s.probeLoop(ctx)
+	firstProbe := make(chan struct{})
+	builder, err := demobuild.NewWorker(os.Getenv, func(ctx context.Context) error {
+		select {
+		case <-firstProbe:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if _, ready := s.Ready(); !ready {
+			return demobuild.ErrBuild
+		}
+		return nil
+	})
+	if err != nil {
+		log.Fatalf("instance-control: demo builder: %v", err)
+	}
+	defer builder.Close()
+	if builder != nil {
+		s.DemoBuilder = builder
+	}
+	go s.probeLoop(ctx, firstProbe)
 	go s.diskLoop(ctx)
 	go s.Egress.Loop(ctx, s.DiskEvery)
 	if err := s.Serve(ctx, ln); err != nil {
@@ -317,6 +364,29 @@ func runWithClaim(args []string, claim, heldRelease http.Handler, view RegistryV
 // ones to the HTTP server one at a time through a listener that only ever
 // yields vetted connections.
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if s.DemoBuilder != nil {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for {
+				if err := s.DemoBuilder.Initialize(ctx); err == nil {
+					return
+				} else {
+					s.logf("instance-control: demo builder: %v", err)
+				}
+				timer := time.NewTimer(5 * time.Second)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+			}
+		}()
+		defer func() { cancel(); <-done }()
+	}
 	vetted := &vettedListener{Listener: ln, ok: s.peerOK, logf: s.logf}
 	srv := &http.Server{Handler: s.Handler(), ReadHeaderTimeout: 5 * time.Second, ConnContext: s.connContext}
 	// One request per connection (#292): a connection's accept order is the
@@ -396,6 +466,11 @@ func (s *Server) peerOK(c net.Conn) error { return s.PeerOK(c) }
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	if s.DemoBox {
+		mux.HandleFunc("POST /demo-purge", s.handleDemoPurge)
+		mux.HandleFunc("POST /demo-build", s.handleDemoBuild)
+		mux.HandleFunc("GET /demo-build/ready", s.handleDemoBuildReady)
+	}
 	if s.ClaimStop != nil {
 		mux.Handle("POST /claim/stop", s.ClaimStop)
 		mux.Handle("POST /claim/retire", s.ClaimStop)
@@ -433,7 +508,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /egress", s.handleEgress)
 	mux.HandleFunc("GET /egress", s.handleEgressStatus)
 	mux.HandleFunc("GET "+RootfsReadyPath, s.handleReadyRootfs)
-	return mux
+	return s.demoHandler(mux)
 }
 
 // handleEgress re-asserts one host's slice now (the agent's nudge after
@@ -679,6 +754,10 @@ func parseQuery(host string, q url.Values, v verbShape) (request, error) {
 // memory caps, and the CPU and IO shares that follow from the same tier
 // (#214 item 1). Seed, instance and sidecar share all of it.
 func (s *Server) setTier(ctx context.Context, host string, tier cgroup.Limit) error {
+	if s.DemoBox {
+		small, _ := cgroup.SizeByName("small")
+		tier = small.Limit
+	}
 	return sliceTier(ctx, s.Systemctl, host, tier)
 }
 
@@ -717,6 +796,14 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
+	}
+	if s.DemoBox {
+		if req.rootfs() || req.role != RoleRun {
+			http.Error(w, demo.ErrPolicy.Error(), http.StatusForbidden)
+			return
+		}
+		small, _ := cgroup.SizeByName("small")
+		req.tier = small.Limit
 	}
 	if req.rootfs() {
 		s.startRootfs(w, r, req)
@@ -790,8 +877,16 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "start: cancelled before it was submitted: "+err.Error(), http.StatusConflict)
 		return
 	}
+	if err := s.assertDemoUnit(ctx, req.host, unit); err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
 	if out, err := s.Systemctl(ctx, "start", unit); err != nil {
 		http.Error(w, "start: "+strings.TrimSpace(out+" "+err.Error()), http.StatusBadGateway)
+		return
+	}
+	if err := s.demoCgroup(req.host, unit); err != nil {
+		s.abandonUnit(ctx, w, req.host, unit, err.Error(), func(...string) error { return nil })
 		return
 	}
 	inv, err := s.Systemctl(ctx, "show", "-p", "InvocationID", "--value", unit)
@@ -1131,6 +1226,9 @@ func (s *Server) waitInactiveOrFailed(ctx context.Context, unit string, every ti
 }
 
 func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
+	if s.DemoBox {
+		w.Header().Set("Carlos-Demo-Box", "1")
+	}
 	if s.Build != "" {
 		w.Header().Set(BuildHeader, s.Build)
 	}
@@ -1225,9 +1323,10 @@ func waitCgroupFileEmpty(ctx context.Context, events, unit string, every time.Du
 
 // probeLoop runs the probe at start and every ProbeEvery, and beside it
 // denyLoop, which keeps the box-address deny current between probes.
-func (s *Server) probeLoop(ctx context.Context) {
+func (s *Server) probeLoop(ctx context.Context, firstProbe chan<- struct{}) {
 	go s.denyLoop(ctx)
 	s.RunProbe(ctx)
+	close(firstProbe)
 	t := time.NewTicker(s.ProbeEvery)
 	defer t.Stop()
 	for {

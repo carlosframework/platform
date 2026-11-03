@@ -382,7 +382,7 @@ func lifetimesExempt(path string) bool {
 		return true
 	case strings.HasPrefix(path, "/auth/"), strings.HasPrefix(path, "/static/"):
 		return true
-	case strings.HasPrefix(path, interactive.AttachPathPrefix), strings.HasPrefix(path, interactive.RunAttachPathPrefix):
+	case path == demoBuildStreamPath, strings.HasPrefix(path, interactive.AttachPathPrefix), strings.HasPrefix(path, interactive.RunAttachPathPrefix):
 		return true
 	}
 	return false

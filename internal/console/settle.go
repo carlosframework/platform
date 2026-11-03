@@ -83,6 +83,9 @@ func (s *Server) settleApp(ctx context.Context, accountID int64, sqid, app strin
 	if err != nil || life == nil {
 		return err
 	}
+	if life.DemoID != "" {
+		return nil
+	} // Demo retirement never infers restoration from absence.
 	tomb, err := release.ReadAppTombstone(ctx, s.cfg.Releases, sqid, app)
 	if err != nil {
 		return err

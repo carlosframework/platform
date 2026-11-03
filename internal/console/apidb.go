@@ -239,7 +239,12 @@ func (s *Server) resolveDBSource(ctx context.Context, acct *Account, actor, app,
 // platform replicates (spec §1 scope). Same three facts the move doors
 // refuse on; the fleet and pool cases are resolveReplica's. The rule lives
 // in dbreads.ClassRefusal (db region forward spec §8.2).
-func dbClassRefusal(rec provision.Record) string { return dbreads.ClassRefusal(rec) }
+func dbClassRefusal(rec provision.Record) string {
+	if rec.Demo != nil {
+		return demoCopy["DEMO-DATA"]
+	}
+	return dbreads.ClassRefusal(rec)
+}
 
 // dbResidencyRefusal names where the data is, in the vocabulary the
 // regions door uses (the home region by its CONSOLE_HOME_REGION name).

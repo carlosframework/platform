@@ -549,3 +549,50 @@ func TestChangeWatchCancelledPollIsUnknownThenA304(t *testing.T) {
 		t.Fatalf("the recovery poll was unconditional (etags %q): the give-up dropped the ETag", seen)
 	}
 }
+
+func TestChangeWatchWakeOnMovement(t *testing.T) {
+	w := NewChangeWatch(nil)
+	wake := w.Changes()
+	w.adopt(ChangeIndex{Schema: 1, Entries: map[string]uint64{"apps/shop/app": 1}}, "one")
+	select {
+	case <-wake:
+	default:
+		t.Fatal("movement did not wake subscriber")
+	}
+	idle := w.Changes()
+	w.adopt(ChangeIndex{Schema: 1, Entries: map[string]uint64{"apps/shop/app": 1}}, "one")
+	select {
+	case <-idle:
+		t.Fatal("unchanged observation woke subscriber")
+	default:
+	}
+	w.adopt(ChangeIndex{Schema: 1, Entries: map[string]uint64{"apps/shop/app": 2}}, "two")
+	select {
+	case <-idle:
+	default:
+		t.Fatal("next movement did not wake subscriber")
+	}
+}
+
+func TestChangeWatchWakeAfterRecovery(t *testing.T) {
+	c := &condCounter{DirStore: indexedDirStore(t)}
+	writeScoped(t, c.DirStore, "apps/shop/app/instances/one.json")
+	w := NewChangeWatch(c)
+	if _, err := w.Poll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	wake := w.Changes()
+	c.setErr(errors.New("offline"))
+	if _, err := w.Poll(t.Context()); err == nil {
+		t.Fatal("expected poll failure")
+	}
+	c.setErr(nil)
+	if _, err := w.Poll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-wake:
+	default:
+		t.Fatal("recovered unchanged index did not wake consumer")
+	}
+}

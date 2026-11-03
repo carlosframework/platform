@@ -829,6 +829,11 @@ func candidateApps(routes []registry.Route) []appKey {
 // routes — the release channel, since a static route's backend IS its
 // channel pointer, not a socket.
 func firstReadyUpstream(routes []registry.Route, k appKey) *registry.Route {
+	for _, rt := range routes {
+		if rt.IsDemo() && rt.App == k.app && release.RouteAccount(rt) == k.acct {
+			return nil
+		}
+	}
 	for i := range routes {
 		rt := &routes[i]
 		if rt.App != k.app || release.RouteAccount(*rt) != k.acct || rt.Platform || rt.Status != "ready" {

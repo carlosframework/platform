@@ -24,6 +24,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -597,6 +598,7 @@ func RouteFor(rec Record, dataDir, seed string, nested bool, policy *UpdatePolic
 		Assigned: rec.FleetBoxAt,
 		Moved:    rec.FleetBoxMoved,
 	}
+	stampDemoRoute(&rt, rec)
 	if rec.DerivesPaths() {
 		rt.Socket = DefaultSocket(rec.Host)
 		rt.DBPath = DefaultDBPath(dataDir, rec.Host)
@@ -606,7 +608,7 @@ func RouteFor(rec Record, dataDir, seed string, nested bool, policy *UpdatePolic
 		// nested whatever nested says (#446): it wakes only nested (region
 		// HA P1a), and a fresh box mints before its first nested-default
 		// decision, so a flat mint could never wake on it.
-		if (nested || rec.HA) && rt.Hibernate {
+		if (nested || rec.HA || rec.Demo != nil) && rt.Hibernate {
 			rt.Socket = NestedSocket(rec.Host)
 			rt.DBPath = NestedDBPath(dataDir, rec.Host)
 		}
@@ -773,6 +775,9 @@ func shapeMatches(existing, want registry.Route) bool {
 // it would cost the fleet the backfill and buy nothing.
 func shapeMismatch(existing, want registry.Route) string {
 	switch {
+	case existing.DemoID != want.DemoID || existing.DemoHost != want.DemoHost || existing.DemoLifetime != want.DemoLifetime || existing.DemoExpiresAt != want.DemoExpiresAt:
+		return "demo identity differs"
+
 	case existing.Backing != "":
 		return fmt.Sprintf("backing %q (box-scoped, not expressible in a record)", existing.Backing)
 	case existing.Tunnel != "":
@@ -879,6 +884,12 @@ func shapeMismatch(existing, want registry.Route) string {
 // policyKnown false the update settings were not judged at all, which the
 // caller has to count for itself. A dry run writes nothing and returns nil.
 func convergeOwned(reg *registry.Registry, existing registry.Route, rec Record, policy *UpdatePolicy, policyKnown bool, ap appPolicyCols, dryRun bool) (policyMoved bool, err error) {
+	if existing.IsDemo() || rec.Demo != nil {
+		if rec.Demo == nil || existing.DemoID != rec.Demo.ID || existing.DemoHost != rec.Demo.Host || existing.DemoLifetime != rec.Demo.Lifetime || existing.DemoExpiresAt != rec.Demo.ExpiresAt {
+			return false, demo.ErrPolicy
+		}
+	}
+
 	var errs []error
 	if rec.Channel != "" && existing.Channel != rec.Channel {
 		if dryRun {
@@ -2287,6 +2298,11 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		neither := collides(sc)
 		removed = map[string]bool{}
 		for _, rt := range routes {
+			// The demo worker retains the binding until signed retirement has
+			// stopped and purged local state. A missing record alone cannot erase it.
+			if cfg.FleetBox != "" && rt.IsDemo() {
+				continue
+			}
 			// gone is the judge's evidence that the row's OWN record is
 			// absent or stale (claims-off only, below): it also outranks a
 			// keep view, which keys by hostname and cannot vouch for a row

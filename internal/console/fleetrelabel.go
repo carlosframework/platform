@@ -226,6 +226,9 @@ func (s *Server) writeRelabels(ctx context.Context, fleet string, plan []relabel
 	}
 	moved := 0
 	for _, p := range plan {
+		if p.rec.Demo != nil {
+			continue
+		}
 		if err := reg.MarkFleetBoxLabelled(fleet, p.to, now.UnixNano()); err != nil {
 			log.Printf("console: fleet relabel %s: mark %s labelled: %v; %s left", fleet, p.to, err, p.rec.Host)
 			jobFailed(ctx, err)

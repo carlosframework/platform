@@ -14,6 +14,9 @@ import (
 
 // haCreateShapeRefusal applies before seed dispatch as well as plain creates.
 func (s *Server) haCreateShapeRefusal(rec provision.Record) *doorRefusal {
+	if rec.Demo != nil {
+		return demoDataRefusal()
+	}
 	if s.haRegion(rec.Region) && rec.KindOrDefault() == "instance" && len(rec.AddrsOrDefault()) == 0 && rec.Runtime == "" && !rec.HibernateOrDefault() {
 		return &doorRefusal{http.StatusBadRequest, fmt.Sprintf("%s has high availability turned on. binary socket instances must allow hibernation. resident rootfs instances are still allowed.", s.offlineName(rec.Region))}
 	}

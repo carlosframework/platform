@@ -133,6 +133,9 @@ func (s *Server) attachDomainAs(ctx context.Context, acct *Account, app, host, k
 		return attachResult{}, &doorRefusal{http.StatusUnprocessableEntity,
 			"not a valid hostname — attach a full hostname like tickets.example.com"}
 	}
+	if err := s.demoRecordReservation(ctx, provision.Record{Host: host}); err != nil {
+		return attachResult{}, &doorRefusal{http.StatusConflict, demoCopy["DEMO-POLICY"]}
+	}
 	if policy := s.domainHostPolicy(host, acct.Sqid); policy == hostReserved || (policy == hostPlatform && !platform) {
 		return attachResult{}, &doorRefusal{http.StatusUnprocessableEntity,
 			"that hostname is platform-managed"}

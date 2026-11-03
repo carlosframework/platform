@@ -160,7 +160,7 @@ func renderPendingPage(fallback string) []byte {
 // static wildcard parents and the apps domain, lowercased and deduplicated.
 func platformDomainsFromEnv(getenv func(string) string) []string {
 	var out []string
-	for _, d := range append(splitDomains(getenv("CARLOS_WILDCARD_DOMAINS")),
+	for _, d := range append(demoWildcardDomains(getenv),
 		splitDomains(getenv("PLATFORM_APPS_DOMAIN"))...) {
 		d = strings.TrimSuffix(d, ".")
 		if d != "" && !containsString(out, d) {

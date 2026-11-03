@@ -379,7 +379,7 @@ func (b *ExecBackend) escrowEligible(rt registry.Route) bool {
 }
 
 func (b *ExecBackend) escrowEligibleAt(rt registry.Route, l Layout) bool {
-	if b.Cfg.Bucket == "" || !ActivatorManaged(rt) || rt.Unit != "" || rt.IsSidecar() ||
+	if rt.IsDemo() || b.Cfg.Bucket == "" || !ActivatorManaged(rt) || rt.Unit != "" || rt.IsSidecar() ||
 		rt.HA || rt.Replica || rt.HoldOp != "" || registry.IsHold(rt.Status) ||
 		!controlname.ValidHostShape(rt.Host) || !release.ValidApp(rt.App) {
 		return false
