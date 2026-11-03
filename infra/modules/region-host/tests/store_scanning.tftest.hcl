@@ -68,3 +68,24 @@ run "refused_without_a_store_prefix" {
   }
   expect_failures = [aws_iam_role_policy.host_store_scan]
 }
+
+# The store policy's overlap Deny names bucket-level actions only. A Deny on
+# s3:DeleteObject over the deployment buckets broke every lease release
+# (flagship 2026-09-09, dev 2026-10-29).
+run "store_deny_spares_object_deletes" {
+  command = plan
+  assert {
+    condition = alltrue([
+      for st in jsondecode(aws_iam_role_policy.host_store[0].policy).Statement :
+      !contains(flatten([st.Action]), "s3:DeleteObject") if st.Effect == "Deny"
+    ])
+    error_message = "the store policy must never Deny s3:DeleteObject: lease releases delete objects in the deployment bucket"
+  }
+  assert {
+    condition = anytrue([
+      for st in jsondecode(aws_iam_role_policy.host_store[0].policy).Statement :
+      st.Effect == "Deny" && contains(flatten([st.Action]), "s3:DeleteBucket")
+    ])
+    error_message = "the overlap Deny on DeleteBucket stays"
+  }
+}

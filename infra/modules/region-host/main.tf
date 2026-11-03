@@ -718,9 +718,17 @@ resource "aws_iam_role_policy" "host_store" {
       # — would otherwise hand the box DeleteBucket on the control plane it
       # runs from. An explicit Deny beats every Allow in IAM, so this holds
       # whatever prefix an operator chooses, including a careless one.
+      #
+      # Bucket-level actions only. s3:DeleteObject must NOT be here: the box
+      # deletes objects in its own deployment bucket all the time (releasing an
+      # instance's lease is a DeleteObject on instances/<host>/lock.json, and
+      # so are litestream retention, the registry snapshot prune, logship and
+      # the metrics flush). Denying it stranded every lease on flagship on
+      # 2026-09-09 and on dev on 2026-10-29. Object deletes in the deployment
+      # buckets are already granted, and bounded, by the buckets policy.
       {
         Effect = "Deny"
-        Action = ["s3:DeleteBucket", "s3:DeleteObject", "s3:CreateBucket"]
+        Action = ["s3:DeleteBucket", "s3:CreateBucket"]
         Resource = [
           var.deployment_bucket_arn,
           "${var.deployment_bucket_arn}/*",
