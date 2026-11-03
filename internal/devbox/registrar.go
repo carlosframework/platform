@@ -24,6 +24,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -50,13 +51,27 @@ const (
 	// CodeInternal is not a refusal: the registrar failed (a registry or
 	// disk error) and rolled back. The CLI treats it as an answer it does
 	// not understand.
-	CodeInternal = "internal"
+	CodeInternal          = "internal"
+	CodeSocketPath        = "socket-path"
+	CodeNotASocket        = "not-a-socket"
+	CodeSocketNotYours    = "socket-not-yours"
+	CodeSocketUnreachable = "socket-unreachable"
+	CodeSocketUnsupported = "socket-unsupported"
+	CodeBadAllow          = "bad-allow"
 )
 
 const (
 	// MaxFolderBytes caps one folder upload, the compressed site.tar.gz.
 	MaxFolderBytes = 200 << 20
-	// AnswerTimeout bounds each /list dial to a live link's port.
+
+	// DefaultSocketsDir is set by serve; an empty SocketsDir refuses socket shares.
+	DefaultSocketsDir = "/run/carlos-devbox/sockets"
+	// MaxAllowEntries caps the number of requested allow entries before deduplication.
+	MaxAllowEntries = 64
+	// MaxAllowLogin caps the length of a trimmed ASCII login.
+	MaxAllowLogin = 254
+
+	// AnswerTimeout bounds port and socket connection checks.
 	AnswerTimeout = 300 * time.Millisecond
 
 	// maxFolderEntries caps what one upload creates: its archive entries
@@ -96,6 +111,7 @@ const (
 // Registrar owns the devbox's link names. The exported fields are its
 // configuration; set them before the first request and leave them.
 type Registrar struct {
+	SocketsDir string // set by serve; empty refuses socket shares
 	Reg        *registry.Registry
 	Links      *Links
 	Domain     string                  // wildcard parent, e.g. "devbox.example.com"
@@ -112,8 +128,9 @@ type Registrar struct {
 
 // WireError is the body of every refusal.
 type WireError struct {
-	Code  string `json:"code"`
-	Owner string `json:"owner,omitempty"`
+	Code       string `json:"code"`
+	Owner      string `json:"owner,omitempty"`
+	SocketsDir string `json:"socketsDir,omitempty"`
 }
 
 // ListEntry is one link as share, unshare and /list report it.
@@ -125,12 +142,14 @@ type ListEntry struct {
 	Owner    string    `json:"owner"`
 	OwnerUID uint32    `json:"ownerUID"`
 	Kind     Kind      `json:"kind"`
-	Target   string    `json:"target"` // live: 127.0.0.1:<port>; folder: ""
+	Target   string    `json:"target"` // live: 127.0.0.1:<port>; socket: path; folder: ""
 	Created  time.Time `json:"created"`
 	Updated  time.Time `json:"updated"`
-	// Answering: live, the port took a connection within AnswerTimeout;
+	// Answering: live or socket, a connection succeeded within AnswerTimeout;
 	// folder, the current snapshot resolves.
-	Answering bool `json:"answering"`
+	Answering bool     `json:"answering"`
+	Private   bool     `json:"private"`
+	Allow     []string `json:"allow,omitempty"`
 }
 
 type peerKey struct{}
@@ -193,12 +212,14 @@ func (r *Registrar) Handler() http.Handler {
 		switch route {
 		case "POST /share/live":
 			out, ref = r.serveShareLive(uid, w, req)
+		case "POST /share/socket":
+			out, ref = r.serveShareSocket(uid, w, req)
 		case "POST /share/folder":
 			out, ref = r.serveShareFolder(uid, w, req)
 		case "POST /unshare":
 			out, ref = r.serveUnshare(uid, w, req)
 		case "GET /list":
-			out = r.list(req.Context())
+			out = r.list(req.Context(), uid)
 		default:
 			ref = refuse(http.StatusNotFound, CodeBadRequest)
 		}
@@ -247,11 +268,16 @@ func (r *Registrar) lookupName(uid uint32) string {
 	return r.LookupUser(uid)
 }
 
-func (r *Registrar) entry(k Link) ListEntry {
+func (r *Registrar) entry(k Link, uid uint32) ListEntry {
 	e := ListEntry{Name: k.Name, Host: r.host(k.Name), Owner: r.lookupName(k.OwnerUID), OwnerUID: k.OwnerUID,
-		Kind: k.Kind, Created: k.Created, Updated: k.Updated}
+		Kind: k.Kind, Created: k.Created, Updated: k.Updated, Private: len(k.Allow) != 0}
+	if k.OwnerUID == uid {
+		e.Allow = append([]string(nil), k.Allow...)
+	}
 	if k.Kind == KindLive {
 		e.Target = liveAddr(k.Port)
+	} else if k.Kind == KindSocket {
+		e.Target = k.Socket
 	}
 	return e
 }
@@ -310,14 +336,19 @@ func (r *Registrar) putFailed(name string, prev Link, had bool, err error) *refu
 
 func (r *Registrar) serveShareLive(uid uint32, w http.ResponseWriter, req *http.Request) (any, *refusal) {
 	var in struct {
-		Name string `json:"name"`
-		Port int    `json:"port"`
+		Name  string   `json:"name"`
+		Port  int      `json:"port"`
+		Allow []string `json:"allow"`
 	}
 	if ref := decodeJSON(w, req, &in); ref != nil {
 		return nil, ref
 	}
 	if ValidName(in.Name) != nil {
 		return nil, refuse(http.StatusBadRequest, CodeInvalidName)
+	}
+	allow, ref := validateAllow(in.Allow)
+	if ref != nil {
+		return nil, ref
 	}
 	if in.Port < 1 || in.Port > 65535 {
 		return nil, refuse(http.StatusBadRequest, CodeBadPort)
@@ -330,7 +361,7 @@ func (r *Registrar) serveShareLive(uid uint32, w http.ResponseWriter, req *http.
 		return nil, ref
 	}
 	now := time.Now().UTC()
-	link := Link{Name: in.Name, OwnerName: r.lookupName(uid), OwnerUID: uid, Kind: KindLive, Port: in.Port, Created: now, Updated: now}
+	link := Link{Name: in.Name, OwnerName: r.lookupName(uid), OwnerUID: uid, Kind: KindLive, Port: in.Port, Allow: allow, Created: now, Updated: now}
 	if had {
 		link.Created = prev.Created
 	}
@@ -345,7 +376,7 @@ func (r *Registrar) serveShareLive(uid uint32, w http.ResponseWriter, req *http.
 	if had && prev.Kind == KindFolder {
 		r.removeSpool(in.Name)
 	}
-	return r.entry(link), nil
+	return r.entry(link, uid), nil
 }
 
 func (r *Registrar) serveUnshare(uid uint32, w http.ResponseWriter, req *http.Request) (any, *refusal) {
@@ -383,7 +414,7 @@ func (r *Registrar) serveUnshare(uid uint32, w http.ResponseWriter, req *http.Re
 		return nil, internalErr("links delete", err)
 	}
 	r.removeSpool(in.Name)
-	return r.entry(prev), nil
+	return r.entry(prev, uid), nil
 }
 
 // undoUnshare rolls back an unshare whose Links.Delete failed after its row
@@ -410,7 +441,16 @@ func (r *Registrar) undoUnshare(name string, prev Link, prevRow *registry.Route,
 }
 
 func (r *Registrar) serveShareFolder(uid uint32, w http.ResponseWriter, req *http.Request) (any, *refusal) {
-	name := req.URL.Query().Get("name")
+	// Folder bodies are tar archives; allow entries are repeated query values.
+	query, err := url.ParseQuery(req.URL.RawQuery)
+	if err != nil {
+		return nil, refuse(http.StatusBadRequest, CodeBadRequest)
+	}
+	name := query.Get("name")
+	allow, ref := validateAllow(query["allow"])
+	if ref != nil {
+		return nil, ref
+	}
 	if ValidName(name) != nil {
 		return nil, refuse(http.StatusBadRequest, CodeInvalidName)
 	}
@@ -502,7 +542,7 @@ func (r *Registrar) serveShareFolder(uid uint32, w http.ResponseWriter, req *htt
 	snapDir := filepath.Join(dir, snap)
 
 	now := time.Now().UTC()
-	link := Link{Name: name, OwnerName: r.lookupName(uid), OwnerUID: uid, Kind: KindFolder, Snapshot: snap, Created: now, Updated: now}
+	link := Link{Name: name, OwnerName: r.lookupName(uid), OwnerUID: uid, Kind: KindFolder, Snapshot: snap, Allow: allow, Created: now, Updated: now}
 	if had {
 		link.Created = prev.Created
 	}
@@ -535,7 +575,7 @@ func (r *Registrar) serveShareFolder(uid uint32, w http.ResponseWriter, req *htt
 		return nil, internalErr("registry upsert", err)
 	}
 	pruneSnapshots(dir, snap, prevSnap)
-	return r.entry(link), nil
+	return r.entry(link, uid), nil
 }
 
 // repointCurrent points current back at prevSnap during a rollback. A
@@ -793,12 +833,12 @@ func scanSite(data []byte, limit int64) (int64, *refusal) {
 
 // list reports every link. It holds no registrar lock: Links.All is a
 // consistent copy on its own, and the dials must not stall a share.
-func (r *Registrar) list(ctx context.Context) []ListEntry {
+func (r *Registrar) list(ctx context.Context, uid uint32) []ListEntry {
 	links := r.Links.All()
 	out := make([]ListEntry, len(links))
 	var wg sync.WaitGroup
 	for i, k := range links {
-		out[i] = r.entry(k)
+		out[i] = r.entry(k, uid)
 		switch k.Kind {
 		case KindLive:
 			wg.Add(1)
@@ -806,6 +846,18 @@ func (r *Registrar) list(ctx context.Context) []ListEntry {
 				defer wg.Done()
 				out[i].Answering = dialAnswer(ctx, port)
 			}(i, k.Port)
+		case KindSocket:
+			wg.Add(1)
+			go func(i int, path string) {
+				defer wg.Done()
+				// This probe may follow a replaced symlink; it connects and closes
+				// without sending data. Forwarding checks the listener uid separately.
+				c, err := connectSocket(ctx, path)
+				if err == nil {
+					c.Close()
+					out[i].Answering = true
+				}
+			}(i, k.Socket)
 		case KindFolder:
 			_, err := filepath.EvalSymlinks(filepath.Join(r.SpoolRoot, k.Name, currentLink))
 			out[i].Answering = err == nil
@@ -828,4 +880,136 @@ func answering(ctx context.Context, port int) bool {
 	}
 	c.Close()
 	return true
+}
+
+// AllowError identifies the entry refused by ValidateAllow.
+type AllowError struct{ Login string }
+
+func (e *AllowError) Error() string { return "devbox: invalid allow entry" }
+
+// ValidateAllow normalizes and deduplicates logins for both the CLI and
+// registrar. It trims entries, then requires nonempty printable ASCII within
+// the caps.
+func ValidateAllow(entries []string) ([]string, error) {
+	if len(entries) > MaxAllowEntries {
+		return nil, &AllowError{Login: entries[MaxAllowEntries]}
+	}
+	var allow []string
+	seen := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		entry = strings.TrimSpace(entry)
+		if len(entry) == 0 || len(entry) > MaxAllowLogin {
+			return nil, &AllowError{Login: entry}
+		}
+		for i := range entry {
+			if entry[i] < '!' || entry[i] > '~' {
+				return nil, &AllowError{Login: entry}
+			}
+		}
+		entry = strings.ToLower(entry)
+		if !seen[entry] {
+			allow = append(allow, entry)
+			seen[entry] = true
+		}
+	}
+	return allow, nil
+}
+
+func validateAllow(entries []string) ([]string, *refusal) {
+	allow, err := ValidateAllow(entries)
+	if err != nil {
+		return nil, refuse(http.StatusBadRequest, CodeBadAllow)
+	}
+	return allow, nil
+}
+
+// AllowFor returns a copy of the allow list for a host under Domain.
+// The copy comes from Links.Get through linkForHost.
+func (r *Registrar) AllowFor(host string) []string {
+	link, ok := r.linkForHost(host)
+	if !ok || len(link.Allow) == 0 {
+		return nil
+	}
+	return link.Allow
+}
+
+// linkForHost gives both edge lookups the same host matching rules.
+func (r *Registrar) linkForHost(host string) (Link, bool) {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	domain := "." + strings.ToLower(strings.TrimSuffix(r.Domain, "."))
+	if !strings.HasSuffix(host, domain) {
+		return Link{}, false
+	}
+	name := strings.TrimSuffix(host, domain)
+	if ValidName(name) != nil {
+		return Link{}, false
+	}
+	return r.Links.Get(name)
+}
+
+// SocketOwnerFor returns the socket path and owner of the link served at host.
+// Several links can retain the same path after its listener changes owners.
+func (r *Registrar) SocketOwnerFor(host string) (path string, uid uint32, ok bool) {
+	link, ok := r.linkForHost(host)
+	if !ok || link.Kind != KindSocket {
+		return "", 0, false
+	}
+	return link.Socket, link.OwnerUID, true
+}
+
+func (r *Registrar) serveShareSocket(uid uint32, w http.ResponseWriter, req *http.Request) (any, *refusal) {
+	var in struct {
+		Name  string   `json:"name"`
+		Path  string   `json:"path"`
+		Allow []string `json:"allow"`
+	}
+	if ref := decodeJSON(w, req, &in); ref != nil {
+		return nil, ref
+	}
+	if ValidName(in.Name) != nil {
+		return nil, refuse(http.StatusBadRequest, CodeInvalidName)
+	}
+	allow, ref := validateAllow(in.Allow)
+	if ref != nil {
+		return nil, ref
+	}
+	socket, ref := checkSocket(req.Context(), r.SocketsDir, in.Path, uid)
+	if ref != nil {
+		if ref.body.Code == CodeSocketPath {
+			ref.body.SocketsDir = r.SocketsDir
+		}
+		return nil, ref
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	prev, had, ref := r.claim(uid, in.Name)
+	if ref != nil {
+		return nil, ref
+	}
+	now := time.Now().UTC()
+	link := Link{Name: in.Name, OwnerName: r.lookupName(uid), OwnerUID: uid, Kind: KindSocket, Socket: socket, Allow: allow, Created: now, Updated: now}
+	if had {
+		link.Created = prev.Created
+	}
+	if err := r.Links.Put(link); err != nil {
+		return nil, r.putFailed(in.Name, prev, had, err)
+	}
+	row := registry.Route{Host: r.host(in.Name), Kind: "service", Socket: socket, App: in.Name, Status: "ready"}
+	if err := r.Reg.UpsertUnlessRootfs(row); err != nil {
+		r.restoreLink(in.Name, prev, had)
+		return nil, internalErr("registry upsert", err)
+	}
+	if had && prev.Kind == KindFolder {
+		r.removeSpool(in.Name)
+	}
+	return r.entry(link, uid), nil
+}
+
+func connectSocket(ctx context.Context, path string) (net.Conn, error) {
+	d := net.Dialer{Timeout: AnswerTimeout}
+	return d.DialContext(ctx, "unix", path)
 }

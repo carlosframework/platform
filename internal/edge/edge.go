@@ -113,7 +113,8 @@ type Activator interface {
 // its backend. The host→backend map is swapped atomically, so reloads and
 // zero-downtime deploys never drop a live connection.
 type Edge struct {
-	reg *registry.Registry
+	devbox bool // installs front-door proxy hooks on every reload
+	reg    *registry.Registry
 	// hold is this Edge's local-upstream hold settings (localhold.go), set
 	// before the startup Reload and read by it.
 	hold      localHold
@@ -941,7 +942,8 @@ func (e *Edge) Reload() error {
 		// fold below (its Served, the destination after that fold, is what
 		// the console's held-host reason FPR-C08 reads).
 		served, viaFleet := verdict.Arm[t.Host]
-		switch DispatchArm(t, viaFleet, e.tunnels != nil) {
+		arm := DispatchArm(t, viaFleet, e.tunnels != nil)
+		switch arm {
 		// A forward row (fleet public routes spec §4.2) is the hub's row for
 		// an app placed on a fleet: it runs nothing here, and the only way it
 		// is ever served is through its fleet's tunnel. FIRST, ahead of the
@@ -1146,6 +1148,13 @@ func (e *Edge) Reload() error {
 		// Wrapping the handler covers each way the proxy is reached: the
 		// ordinary path, the upgrade branch, the activator and a fill.
 		if p, ok := proxy.(*httputil.ReverseProxy); ok {
+			if e.devbox {
+				socketPath := ""
+				if arm == ArmSocket {
+					socketPath = t.Socket
+				}
+				configureDevboxProxy(p, socketPath)
+			}
 			proxy = assetScrubbedProxy{p}
 		}
 		if t.Version != "" && t.Kind != "static" && t.Kind != "status" && !genManaged {

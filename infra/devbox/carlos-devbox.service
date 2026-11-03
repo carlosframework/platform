@@ -25,6 +25,8 @@ Group=carlos-devbox
 # the file). 0755 so every account can reach the socket.
 RuntimeDirectory=carlos-devbox
 RuntimeDirectoryMode=0755
+# Keep users' sockets when the service stops.
+RuntimeDirectoryPreserve=yes
 # /var/lib/carlos-devbox is CARLOS_DATA_DIR: registry.db, links.json, certs/
 # and spool/. Private to the service user.
 StateDirectory=carlos-devbox

@@ -36,10 +36,24 @@ import (
 // wildcard parent and the DNS provider come from the environment Run already
 // reads (CARLOS_WILDCARD_DOMAINS, CARLOS_DNS_PROVIDER and its credential).
 type DevboxConfig struct {
-	Registry   *registry.Registry
-	ListenAddr string // host:port; host must be a specific IP
-	CertDir    string // autocert.DirCache for the wildcard + ACME account key
-	SpoolRoot  string // passed to WithLocalStatic
+	// Identity resolves visitors; nil, errors and timeouts mean anonymous.
+	// Who must honor its context, which has a maximum two-second deadline.
+	Identity VisitorIdentity
+	// SharedNodes names devices whose visitors are anonymous, matched
+	// case-insensitively. The ListenAddr IP is always anonymous too.
+	SharedNodes []string
+	// AllowFor reads the current login list for the unmodified request Host.
+	// A nil callback or empty list allows anonymous visitors.
+	AllowFor func(host string) []string
+	// SocketOwnerFor returns the expected socket path and listener UID for
+	// the unmodified request Host. Nil or ok=false refuses socket routes.
+	// Each socket request uses a fresh connection and peer-UID check: pooling
+	// would let an earlier connection bypass a changed owner expectation.
+	SocketOwnerFor func(host string) (path string, uid uint32, ok bool)
+	Registry       *registry.Registry
+	ListenAddr     string // host:port; host must be a specific IP
+	CertDir        string // autocert.DirCache for the wildcard + ACME account key
+	SpoolRoot      string // passed to WithLocalStatic
 	// Listener, when set, is served on instead of binding ListenAddr: on
 	// macOS launchd binds port 443 and hands the socket over (#488). It
 	// must be on ListenAddr exactly (CheckDevboxListener). ServeDevbox
@@ -206,8 +220,10 @@ func serveDevbox(ctx context.Context, cfg DevboxConfig, seams devboxSeams) error
 
 	// ReadHeaderTimeout for the same slow-header reason as Run's servers,
 	// and no Read/WriteTimeout, which would cut proxied WebSockets.
+	selfHost, _, _ := net.SplitHostPort(cfg.ListenAddr)
+	selfIP, _ := netip.ParseAddr(selfHost) // checked before building the edge
 	srv := &http.Server{
-		Handler: e,
+		Handler: devboxFront(e, cfg, selfIP),
 		TLSConfig: &tls.Config{
 			GetCertificate: devboxGetCertificate(w),
 			// No acme-tls/1: there is no per-host order for it to answer.
@@ -259,6 +275,7 @@ func newDevboxEdge(cfg DevboxConfig) (*Edge, error) {
 	if err != nil {
 		return nil, fmt.Errorf("edge: devbox: %w", err)
 	}
+	e.devbox = true
 	WithLocalStatic(cfg.SpoolRoot)(e)
 	e.guard = guardOff
 	e.rateMode = RateOff

@@ -167,7 +167,7 @@ func TestLinksUnsyncedPutAndDeleteArePublished(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, ok := again.Get("shop"); !ok || got != sample("shop") {
+	if got, ok := again.Get("shop"); !ok || !reflect.DeepEqual(got, sample("shop")) {
 		t.Fatalf("reopened: %+v %v", got, ok)
 	}
 

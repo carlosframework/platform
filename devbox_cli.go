@@ -38,19 +38,20 @@ import (
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/launchd"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/tsidentity"
 )
 
 // Copy deck rows (DBX-Cn). Each is the row's text, byte for byte.
 const (
-	devboxUsageShare    = "usage: carlos devbox share [--port <port> or --dir <path>] [<name>]"                                                                   // DBX-C2
+	devboxUsageShare    = "usage: carlos devbox share [--port <port>, --socket <path> or --dir <path>] [--allow <logins>] [<name>]"                               // DBX-C94
 	devboxUsageUnshare  = "usage: carlos devbox unshare [<name>]"                                                                                                 // DBX-C3
-	devboxUsageList     = "usage: carlos devbox list"                                                                                                             // DBX-C4
+	devboxUsageList     = "usage: carlos devbox list [--allowed]"                                                                                                 // DBX-C113
 	devboxHelpShare     = "share publishes https://<name>.<devbox domain> to people on the tailnet. without a name it uses your git branch"                       // DBX-C6
 	devboxHelpPort      = "the port your dev server listens on, on 127.0.0.1. the link follows it live"                                                           // DBX-C7
 	devboxHelpDir       = "a folder of static files to publish. the link serves a copy, and sharing again replaces it"                                            // DBX-C8
 	devboxHelpUnshare   = "unshare removes a link you published. without a name it uses your git branch"                                                          // DBX-C9
 	devboxHelpList      = "list shows every link on this devbox, who owns it and whether it is answering"                                                         // DBX-C10
-	devboxListHeader    = "name owner kind target age state"                                                                                                      // DBX-C13
+	devboxListHeader    = "name owner kind target access age state"                                                                                               // DBX-C109
 	devboxListEmpty     = "no links yet. publish one with: carlos devbox share --port <port> <name>"                                                              // DBX-C14
 	devboxKindLive      = "live"                                                                                                                                  // DBX-C15
 	devboxKindFolder    = "folder"                                                                                                                                // DBX-C16
@@ -58,12 +59,59 @@ const (
 	devboxNotAnswering  = "not answering"                                                                                                                         // DBX-C18
 	devboxServing       = "serving"                                                                                                                               // DBX-C19
 	devboxOwnerGone     = "account removed"                                                                                                                       // DBX-C20
-	devboxEitherFlag    = "give either --port for a dev server or --dir for a folder, not both and not neither"                                                   // DBX-C26
+	devboxEitherFlag    = "give one of --port for a dev server, --socket for a socket or --dir for a folder"                                                      // DBX-C97
 	devboxSpoolFull     = "the devbox has no room for another folder. remove one you no longer need with carlos devbox unshare, or tell whoever runs this devbox" // DBX-C30
 	devboxSandboxHint   = "if you are inside an agent sandbox, that is the likely cause: the sandbox blocks the socket. run this command outside the sandbox"     // DBX-C34
 	devboxNotUnderstood = "the devbox service answered with something this carlos does not understand. update carlos and try again"                               // DBX-C35
 	devboxInternal      = "the devbox service could not finish that. try again, or tell whoever runs this devbox"                                                 // DBX-C54
 )
+
+// Identity and private targets (#486 A).
+const (
+	devboxHelpAllow         = "tailnet logins that may open the link, separated by commas, such as alice@github. anyone else sees a page saying the link is private. without --allow, everyone on the tailnet can open it. sharing again replaces the list" // DBX-C96
+	devboxSocketUnsupported = "--socket works on Linux devboxes only for now. on this devbox, use --port"                                                                                                                                                   // DBX-C104
+	devboxAllowUnsupported  = "--allow works on Linux devboxes only for now. on this devbox, every link is open to the tailnet"                                                                                                                             // DBX-C105
+	devboxKindSocket        = "socket"                                                                                                                                                                                                                      // DBX-C110
+	devboxPrivateAccess     = "private"                                                                                                                                                                                                                     // DBX-C111
+	devboxTailnetAccess     = "tailnet"                                                                                                                                                                                                                     // DBX-C112
+	devboxHelpAllowed       = "also show who can open your private links"                                                                                                                                                                                   // DBX-C114
+)
+
+func devboxHelpSocket(dir string) string {
+	return fmt.Sprintf("a Unix socket your tool listens on, inside %s. share makes it private to you and the devbox service. if your tool restarts and makes a new socket, share again", dir) // DBX-C95
+}
+func devboxSocketPathRefusal(path, dir string) string {
+	return fmt.Sprintf("%s is not directly inside %s. have your tool create its socket there, then share it", path, dir) // DBX-C98
+}
+func devboxNotASocket(path string) string {
+	return fmt.Sprintf("%s is not a socket. give the path of the Unix socket your tool listens on", path) // DBX-C99
+}
+func devboxSocketNotYours(path string) string {
+	return fmt.Sprintf("%s belongs to another account. you can only share a socket you created", path) // DBX-C100
+}
+func devboxSocketUnreachable(path string) string {
+	return fmt.Sprintf("nothing is answering on %s. start your tool, then share again", path) // DBX-C101
+}
+func devboxSocketACLFailed(path string) string {
+	return fmt.Sprintf("could not let the devbox service open %s. check that the socket is yours, or tell whoever runs this devbox", path) // DBX-C102
+}
+func devboxMissingServiceUser(user string) string {
+	return fmt.Sprintf("this machine has no devbox service user called %s. tell whoever runs this devbox", user) // DBX-C103
+}
+func devboxBadAllow(login string) string {
+	return fmt.Sprintf("%s is not a tailnet login. give logins such as alice@github, separated by commas, with no spaces", login) // DBX-C106
+}
+
+// Quote an empty entry so C106 still has a visible subject.
+func devboxAllowLogin(login string) string {
+	if login == "" {
+		return strconv.Quote(login)
+	}
+	return login
+}
+func devboxAllowedAccess(logins string) string {
+	return fmt.Sprintf("private: %s", logins) // DBX-C115
+}
 
 // serve's rows (macOS plan #488).
 const (
@@ -184,10 +232,14 @@ type devboxCLI struct {
 	socket         string
 	branch         func() (string, error)
 	now            func() time.Time
+	goos           string
+	uid            int
+	serviceUID     func() (uint32, error)
+	grantACL       func(*os.File, uint32) error
 }
 
 func newDevboxCLI(stdout, stderr io.Writer) *devboxCLI {
-	return &devboxCLI{stdout: stdout, stderr: stderr, socket: devboxSocketPath(), branch: gitCurrentBranch, now: time.Now}
+	return &devboxCLI{stdout: stdout, stderr: stderr, socket: devboxSocketPath(), branch: gitCurrentBranch, now: time.Now, goos: runtime.GOOS, uid: os.Geteuid(), serviceUID: devboxServiceUID, grantACL: grantDevboxSocketACL}
 }
 
 func runDevbox(args []string) {
@@ -313,17 +365,45 @@ func (c *devboxCLI) share(args []string) error {
 	fs := c.flagSet("share", devboxUsageShare, devboxHelpShare)
 	port := fs.String("port", "", devboxHelpPort)
 	dir := fs.String("dir", "", devboxHelpDir)
+	socket := fs.String("socket", "", devboxHelpSocket(devboxSocketsDir()))
+	allowFlag := fs.String("allow", "", devboxHelpAllow)
 	pos, err := parseInterspersed(fs, args)
 	if err != nil {
 		return err
+	}
+	portSet, dirSet, socketSet := flagGiven(fs, "port"), flagGiven(fs, "dir"), flagGiven(fs, "socket")
+	allowSet := flagGiven(fs, "allow")
+	if c.goos != "linux" {
+		if socketSet {
+			return refuseWith(devboxSocketUnsupported)
+		}
+		if allowSet {
+			return refuseWith(devboxAllowUnsupported)
+		}
 	}
 	if len(pos) > 1 {
 		fs.Usage()
 		return errDevboxUsage
 	}
-	portSet, dirSet := flagGiven(fs, "port"), flagGiven(fs, "dir")
-	if portSet == dirSet {
+	targets := 0
+	for _, set := range []bool{portSet, dirSet, socketSet} {
+		if set {
+			targets++
+		}
+	}
+	if targets != 1 {
 		return refuseWith(devboxEitherFlag)
+	}
+	var allow []string
+	if allowSet {
+		var invalid *devbox.AllowError
+		allow, err = devbox.ValidateAllow(strings.Split(*allowFlag, ","))
+		if err != nil {
+			if errors.As(err, &invalid) {
+				return refuseWith(devboxBadAllow(devboxAllowLogin(invalid.Login)))
+			}
+			return err
+		}
 	}
 	var portN int
 	if portSet {
@@ -336,21 +416,36 @@ func (c *devboxCLI) share(args []string) error {
 	if err != nil {
 		return err
 	}
-	rc := refusalContext{name: name, port: *port, path: *dir}
+	rc := refusalContext{name: name, port: *port, path: *dir, allow: *allowFlag}
 	var entry devbox.ListEntry
 	if portSet {
 		body, _ := json.Marshal(struct {
-			Name string `json:"name"`
-			Port int    `json:"port"`
-		}{name, portN})
+			Name  string   `json:"name"`
+			Port  int      `json:"port"`
+			Allow []string `json:"allow"`
+		}{name, portN, allow})
 		err = c.call(http.MethodPost, "/share/live", "application/json", body, rc, &entry)
+	} else if socketSet {
+		rc.path = *socket
+		var path string
+		path, err = c.prepareSocket(*socket)
+		if err != nil {
+			return err
+		}
+		body, _ := json.Marshal(struct {
+			Name  string   `json:"name"`
+			Path  string   `json:"path"`
+			Allow []string `json:"allow"`
+		}{name, path, allow})
+		err = c.call(http.MethodPost, "/share/socket", "application/json", body, rc, &entry)
 	} else {
 		var site []byte
 		site, err = packDevboxFolder(*dir)
 		if err != nil {
 			return err
 		}
-		err = c.call(http.MethodPost, "/share/folder?name="+url.QueryEscape(name), "application/gzip", site, rc, &entry)
+		query := url.Values{"name": {name}, "allow": allow}
+		err = c.call(http.MethodPost, "/share/folder?"+query.Encode(), "application/gzip", site, rc, &entry)
 	}
 	if err != nil {
 		return err
@@ -436,6 +531,7 @@ func (c *devboxCLI) unshare(args []string) error {
 
 func (c *devboxCLI) list(args []string) error {
 	fs := c.flagSet("list", devboxUsageList, devboxHelpList)
+	allowed := fs.Bool("allowed", false, devboxHelpAllowed)
 	pos, err := parseInterspersed(fs, args)
 	if err != nil {
 		return err
@@ -460,6 +556,15 @@ func (c *devboxCLI) list(args []string) error {
 		kind, state := devboxKindLive, devboxNotAnswering
 		if e.Kind == devbox.KindFolder {
 			kind = devboxKindFolder
+		} else if e.Kind == devbox.KindSocket {
+			kind = devboxKindSocket
+		}
+		access := devboxTailnetAccess
+		if e.Private {
+			access = devboxPrivateAccess
+			if *allowed && e.OwnerUID == uint32(c.uid) && len(e.Allow) > 0 {
+				access = devboxAllowedAccess(strings.Join(e.Allow, ","))
+			}
 		}
 		if e.Answering {
 			state = devboxAnswering
@@ -467,7 +572,7 @@ func (c *devboxCLI) list(args []string) error {
 				state = devboxServing
 			}
 		}
-		fmt.Fprintln(tw, strings.Join([]string{e.Name, devboxOwner(e), kind, e.Target, devboxAge(now.Sub(e.Created)), state}, "\t"))
+		fmt.Fprintln(tw, strings.Join([]string{e.Name, devboxOwner(e), kind, e.Target, access, devboxAge(now.Sub(e.Created)), state}, "\t"))
 	}
 	return tw.Flush()
 }
@@ -497,7 +602,7 @@ func devboxAge(d time.Duration) string {
 
 // refusalContext is what a refusal's sentence fills in: the name, the port
 // and the folder as the person typed them.
-type refusalContext struct{ name, port, path string }
+type refusalContext struct{ name, port, path, allow string }
 
 // render turns a registrar refusal into its deck sentence.
 func (rc refusalContext) render(w devbox.WireError) error {
@@ -519,6 +624,26 @@ func (rc refusalContext) render(w devbox.WireError) error {
 		return refuseWith(devboxNotYours(w.Owner))
 	case devbox.CodeUnknownLink:
 		return refuseWith(devboxUnknownLink(rc.name))
+	case devbox.CodeSocketPath:
+		if w.SocketsDir == "" {
+			return refuseWith(devboxNotUnderstood)
+		}
+		return refuseWith(devboxSocketPathRefusal(rc.path, w.SocketsDir))
+	case devbox.CodeNotASocket:
+		return refuseWith(devboxNotASocket(rc.path))
+	case devbox.CodeSocketNotYours:
+		return refuseWith(devboxSocketNotYours(rc.path))
+	case devbox.CodeSocketUnreachable:
+		return refuseWith(devboxSocketUnreachable(rc.path))
+	case devbox.CodeSocketUnsupported:
+		return refuseWith(devboxSocketUnsupported)
+	case devbox.CodeBadAllow:
+		_, err := devbox.ValidateAllow(strings.Split(rc.allow, ","))
+		var invalid *devbox.AllowError
+		if errors.As(err, &invalid) {
+			return refuseWith(devboxBadAllow(devboxAllowLogin(invalid.Login)))
+		}
+		return refuseWith(devboxNotUnderstood)
 	case devbox.CodeInternal:
 		return refuseWith(devboxInternal)
 	}
@@ -662,12 +787,109 @@ func runDevboxServe(args []string) error {
 		LookupUser: lookupUsername,
 	}
 	cfg := edge.DevboxConfig{Registry: reg, ListenAddr: listen, Listener: given, CertDir: filepath.Join(dataDir, "certs"), SpoolRoot: spool}
+	if err := configureDevboxIdentity(runtime.GOOS, r, &cfg); err != nil {
+		return fmt.Errorf("devbox serve: %w", err)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 	return serveDevboxParts(ctx, devboxSocketPath(), r, func(ctx context.Context) error {
 		return devboxListenerRefusal(edge.ServeDevbox(ctx, cfg))
 	})
+}
+
+func configureDevboxIdentity(goos string, r *devbox.Registrar, cfg *edge.DevboxConfig) error {
+	cfg.AllowFor = r.AllowFor
+	if goos != "linux" {
+		return nil
+	}
+	dir := devboxSocketsDir()
+	if err := prepareDevboxSocketsDir(dir, os.Geteuid()); err != nil {
+		return err
+	}
+	r.SocketsDir = dir
+	socket := os.Getenv("CARLOS_DEVBOX_TAILSCALED_SOCKET")
+	if socket == "" {
+		socket = "/var/run/tailscale/tailscaled.sock"
+	}
+	cfg.Identity = edge.NewCachedIdentity(tsidentity.New(socket, 2*time.Second), time.Now)
+	for _, node := range strings.Split(os.Getenv("CARLOS_DEVBOX_SHARED_NODES"), ",") {
+		if node = strings.TrimSpace(node); node != "" {
+			cfg.SharedNodes = append(cfg.SharedNodes, node)
+		}
+	}
+	cfg.SocketOwnerFor = r.SocketOwnerFor
+	return nil
+}
+
+func prepareDevboxSocketsDir(path string, uid int) error {
+	const mode = os.ModeSticky | 0o733
+	mkdirErr := os.Mkdir(path, mode)
+	if mkdirErr != nil && !errors.Is(mkdirErr, os.ErrExist) {
+		return mkdirErr
+	}
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return &os.PathError{Op: "lstat", Path: path, Err: syscall.ELOOP}
+	}
+	if !fi.IsDir() {
+		return &os.PathError{Op: "lstat", Path: path, Err: syscall.ENOTDIR}
+	}
+	if owner, ok := fileOwner(fi); !ok || owner != uid {
+		return &os.PathError{Op: "lstat", Path: path, Err: os.ErrPermission}
+	}
+	if mkdirErr == nil || fi.Mode() != os.ModeDir|mode {
+		return os.Chmod(path, mode)
+	}
+	return nil
+}
+
+func devboxSocketsDir() string {
+	if dir := os.Getenv("CARLOS_DEVBOX_SOCKETS_DIR"); dir != "" {
+		return dir
+	}
+	return devbox.DefaultSocketsDir
+}
+
+func devboxServiceUser() string {
+	if name := os.Getenv("CARLOS_DEVBOX_SERVICE_USER"); name != "" {
+		return name
+	}
+	return "carlos-devbox"
+}
+
+// Local checks precede the ACL write. The registrar checks the socket and
+// connected peer again before it registers the link.
+func (c *devboxCLI) prepareSocket(path string) (string, error) {
+	clean := filepath.Clean(path)
+	if !filepath.IsAbs(clean) || filepath.Dir(clean) != filepath.Clean(devboxSocketsDir()) {
+		return "", refuseWith(devboxSocketPathRefusal(path, devboxSocketsDir()))
+	}
+	socket, err := openDevboxSocket(clean, c.uid)
+	if err != nil {
+		return "", err
+	}
+	defer socket.Close()
+	uid, err := c.serviceUID()
+	if err != nil {
+		return "", refuseWith(devboxMissingServiceUser(devboxServiceUser()))
+	}
+	if err := c.grantACL(socket, uid); err != nil {
+		return "", refuseWith(devboxSocketACLFailed(path))
+	}
+	return clean, nil
+}
+
+func devboxServiceUID() (uint32, error) {
+	u, err := user.Lookup(devboxServiceUser())
+	if err != nil {
+		return 0, err
+	}
+	uid, err := strconv.ParseUint(u.Uid, 10, 32)
+	return uint32(uid), err
 }
 
 // devboxLaunchdListener takes the one listening socket launchd opened for
