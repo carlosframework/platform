@@ -211,7 +211,9 @@ func (s *Server) demoAdmissionReady(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.checked || !time.Now().Before(c.expiresAt) {
-		err := validateDemoAdmissionState(ctx, s.cfg, s.store)
+		// The shared verdict must not cache a caller's cancellation or deadline.
+		// Validation retains its own ten-second timeout.
+		err := validateDemoAdmissionState(context.WithoutCancel(ctx), s.cfg, s.store)
 		previous, current := "", ""
 		if c.err != nil {
 			previous = c.err.Error()

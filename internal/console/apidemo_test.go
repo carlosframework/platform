@@ -637,6 +637,54 @@ func expireDemoAdmissionCache(s *Server) {
 	s.demoAdmission.expiresAt = time.Now().Add(-time.Second)
 }
 
+type demoCancelDuringListStore struct {
+	release.Store
+	cancel context.CancelFunc
+	calls  int
+}
+
+func (s *demoCancelDuringListStore) List(ctx context.Context, prefix string) ([]string, error) {
+	if strings.HasPrefix(prefix, "apps/") {
+		s.calls++
+		s.cancel()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return s.Store.List(ctx, prefix)
+}
+
+func TestDemoAdmissionCallerCancellation(t *testing.T) {
+	s := demoTestServer(t)
+	if err := s.demoAdmissionReady(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	expireDemoAdmissionCache(s)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	store := &demoCancelDuringListStore{Store: s.cfg.Releases, cancel: cancel}
+	s.cfg.Releases = store
+	r := httptest.NewRequest("POST", "/api/demo/apps", strings.NewReader("archive")).WithContext(ctx)
+	r.RemoteAddr = "192.0.2.1:1234"
+	r.Header.Set("Content-Type", "application/gzip")
+	s.mux.ServeHTTP(newDemoRecorder(), r)
+	if !errors.Is(ctx.Err(), context.Canceled) || store.calls != 1 {
+		t.Fatalf("request was not cancelled during refresh: context=%v, LIST calls=%d", ctx.Err(), store.calls)
+	}
+	// Publication is not wired yet; reaching DEMO-BUILD proves admission passed.
+	w := demoRequest(s, "", "192.0.2.2")
+	if w.Code != 503 || !strings.Contains(w.Body.String(), demoCopy["DEMO-BUILD"]) {
+		t.Fatalf("fresh create refused after caller cancellation: %d %s", w.Code, w.Body.String())
+	}
+	if store.calls != 1 {
+		t.Fatalf("fresh create did not reuse the healthy verdict: LIST calls=%d", store.calls)
+	}
+	var attempts int
+	if err := s.store.db.QueryRow(`SELECT count(*) FROM demo_admissions`).Scan(&attempts); err != nil || attempts != 1 {
+		t.Fatalf("create attempts=%d, want only the fresh caller's attempt: %v", attempts, err)
+	}
+}
+
 func TestDemoAdmissionCacheRefresh(t *testing.T) {
 	s := demoTestServer(t)
 	counted := &demoCountingListStore{Store: s.cfg.Releases}
