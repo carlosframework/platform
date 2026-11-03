@@ -70,6 +70,7 @@ package edge
 // deployment — this task ships the receiving half, dormant.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -164,6 +165,10 @@ type edgesFileView struct {
 	Role                  json.RawMessage `json:"role"`
 	Drained               json.RawMessage `json:"drained"`
 	Headroom              json.RawMessage `json:"headroom"`
+	// placementNull is an explicit "placement": null. The holder decoder
+	// reads it as "" as before; cold-wake placement refuses it, because an
+	// omitted or empty placement is the home scope and null is neither.
+	placementNull bool
 }
 
 // dialPoint is f's dial fields, as edgesfile reads them.
@@ -775,6 +780,12 @@ func parseEdgesFile(key string, body []byte) (edgesFileView, error) {
 		// the box/eip/hosts this reader needs, and refusing it would black out
 		// backhaul to every box that upgraded first.
 		return edgesFileView{}, fmt.Errorf("%s: unversioned edges file", key)
+	}
+	var raw struct {
+		Placement json.RawMessage `json:"placement"`
+	}
+	if json.Unmarshal(body, &raw) == nil {
+		f.placementNull = bytes.Equal(bytes.TrimSpace(raw.Placement), []byte("null"))
 	}
 	return f, nil
 }

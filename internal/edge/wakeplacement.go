@@ -129,8 +129,11 @@ func (m *homeMap) wakeSnapshot(rt registry.Route, now time.Time) boxchoice.WakeS
 	p := decodeWakePlacement(own)
 	out.LocalDenied = p.localDenied
 	out.Region = own.Region
-	// A non-empty own placement is deliberate: missing identity declines toward Base.
-	if own.Region == "" || own.Placement == "" || own.DataBucket == "" || own.SecretsKeyFP == "" || !p.compatible(now) {
+	// Missing identity declines toward Base. An empty placement is not missing
+	// identity: it is the home region's placement scope (CARLOS_REGION unset,
+	// published by omission), and peers must still match it exactly below.
+	// An explicit null is malformed evidence, not the home scope.
+	if own.placementNull || own.Region == "" || own.DataBucket == "" || own.SecretsKeyFP == "" || !p.compatible(now) {
 		return out
 	}
 	out.Usable = true
@@ -151,7 +154,7 @@ func (m *homeMap) wakeSnapshot(rt registry.Route, now time.Time) boxchoice.WakeS
 	slices.Sort(refs)
 	for _, ref := range refs {
 		f := files[ref]
-		if ref == "" || f.Region != own.Region || f.Placement != own.Placement || f.DataBucket != own.DataBucket || f.SecretsKeyFP != own.SecretsKeyFP {
+		if ref == "" || f.placementNull || f.Region != own.Region || f.Placement != own.Placement || f.DataBucket != own.DataBucket || f.SecretsKeyFP != own.SecretsKeyFP {
 			continue
 		}
 		fields := decodeWakePlacement(f)
