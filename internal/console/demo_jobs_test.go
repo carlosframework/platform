@@ -1003,22 +1003,34 @@ func TestDemoJobBoxRouting(t *testing.T) {
 	}
 }
 
-func TestDemoJobAnonymousDoesNotAcquireLease(t *testing.T) {
+func TestDemoJobAnonymousAcquiresLeaseAfterFreshStart(t *testing.T) {
 	s, _ := demoJobServer(t)
 	lease := &fakePolicyLeaser{}
 	s.cfg.Bucket = "deployment"
 	s.cfg.PolicyLease = lease.leaser
 	defer s.ReleasePolicyWriter(context.Background())
+	if s.policyHeld() || lease.callCount() != 0 {
+		t.Fatal("fresh console already acquired a policy lease")
+	}
 	r := httptest.NewRequest("POST", "/api/demo/apps", bytes.NewReader(demoHTTPSource(t)))
 	r.RemoteAddr = "192.0.2.1:1"
 	r.Header.Set("Content-Type", "application/gzip")
 	out := newDemoRecorder()
 	s.mux.ServeHTTP(out, r)
-	if calls := lease.callCount(); calls != 0 {
-		t.Fatalf("anonymous request acquired lease: %d", calls)
+	if out.Code != http.StatusAccepted {
+		t.Fatalf("fresh console create: status=%d body=%s", out.Code, out.Body.String())
 	}
-	if out.Code != 503 {
-		t.Fatalf("unheld writer accepted: %d", out.Code)
+	if calls := lease.callCount(); calls != 1 || !s.policyHeld() {
+		t.Fatalf("writer lease: acquisitions=%d held=%v", calls, s.policyHeld())
+	}
+	// The next create reuses the same holding.
+	r = httptest.NewRequest("POST", "/api/demo/apps", bytes.NewReader(demoHTTPSource(t)))
+	r.RemoteAddr = "192.0.2.2:1"
+	r.Header.Set("Content-Type", "application/gzip")
+	out = newDemoRecorder()
+	s.mux.ServeHTTP(out, r)
+	if out.Code != http.StatusAccepted || lease.callCount() != 1 {
+		t.Fatalf("second create: status=%d acquisitions=%d body=%s", out.Code, lease.callCount(), out.Body.String())
 	}
 }
 
@@ -1184,5 +1196,39 @@ func TestDemoJobLegacyBlobRecovery(t *testing.T) {
 	var n int
 	if err := s.store.db.QueryRow(`SELECT count(*) FROM pragma_table_info('demo_jobs') WHERE name='binary'`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("legacy blob column=%d: %v", n, err)
+	}
+}
+
+func TestDemoJobAnonymousLeaseRefusal(t *testing.T) {
+	for _, kind := range []string{"unavailable", "no-worker", "invalid-source"} {
+		t.Run(kind, func(t *testing.T) {
+			s, _ := demoJobServer(t)
+			lease := &fakePolicyLeaser{err: errors.New("lease unavailable")}
+			s.cfg.Bucket = "deployment"
+			s.cfg.PolicyLease = lease.leaser
+			defer s.ReleasePolicyWriter(context.Background())
+			source := demoHTTPSource(t)
+			wantCalls, wantStatus := 1, http.StatusServiceUnavailable
+			switch kind {
+			case "no-worker":
+				s.demoJobs.peers = nil
+				wantCalls = 0
+			case "invalid-source":
+				source = []byte("invalid gzip")
+				wantCalls, wantStatus = 0, http.StatusBadRequest
+			}
+			r := httptest.NewRequest("POST", "/api/demo/apps", bytes.NewReader(source))
+			r.RemoteAddr = "192.0.2.1:1"
+			r.Header.Set("Content-Type", "application/gzip")
+			out := newDemoRecorder()
+			s.mux.ServeHTTP(out, r)
+			if out.Code != wantStatus || lease.callCount() != wantCalls {
+				t.Fatalf("status=%d acquisitions=%d, want %d/%d", out.Code, lease.callCount(), wantStatus, wantCalls)
+			}
+			var jobs, demos int
+			if err := s.store.db.QueryRow(`SELECT (SELECT count(*) FROM demo_jobs), (SELECT count(*) FROM demo_apps)`).Scan(&jobs, &demos); err != nil || jobs != 0 || demos != 0 {
+				t.Fatalf("refused admission reserved rows: jobs=%d demos=%d err=%v", jobs, demos, err)
+			}
+		})
 	}
 }

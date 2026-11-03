@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,6 +21,9 @@ func (s *Server) newDemoSpool() (*os.File, error) {
 		return nil, errDemoJob
 	}
 	if err := os.MkdirAll(s.store.demoSpoolDir, 0700); err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(s.store.demoSpoolDir, 0700); err != nil {
 		return nil, err
 	}
 	return os.CreateTemp(s.store.demoSpoolDir, ".upload-*")
@@ -235,6 +239,7 @@ func (s *Server) recoverDemoSpools(ctx context.Context) error {
 			if _, err := s.store.db.ExecContext(ctx, `UPDATE demo_jobs SET state='failed' WHERE id=? AND state='ready'`, r.id); err != nil {
 				return err
 			}
+			log.Printf("console: demo job %q: invalid spool %q; marked failed", r.id, r.path)
 		}
 	}
 	return nil
@@ -247,9 +252,8 @@ func (s *Server) cleanDemoSpools(ctx context.Context, startup bool) error {
 	}
 	for _, r := range rows {
 		if !demobuild.ValidJobID(r.id) || r.path != filepath.Join(s.store.demoSpoolDir, r.id+".bin") {
-			return errDemoJob
-		}
-		if err := os.Remove(r.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("console: demo job %q: non-canonical spool %q; clearing reference without accessing path", r.id, r.path)
+		} else if err := os.Remove(r.path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		if _, err := s.store.db.ExecContext(ctx, `UPDATE demo_jobs SET spool_path='' WHERE id=? AND state IN ('failed','published') AND spool_path!=''`, r.id); err != nil {

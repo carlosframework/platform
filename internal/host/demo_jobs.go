@@ -420,10 +420,11 @@ func (w *demoWorker) readSource(ctx context.Context, j demobuild.Job) (demobuild
 	return src, nil
 }
 
-// CARLOS_CONSOLE names the operator-configured console origin. The reserved
+// CARLOS_DEMO_CONSOLE_URL names the console origin in this box's root-owned
+// host.env. It stays out of shared/region hostenv parameters. The reserved
 // tunnel host serves registration and store reads, never console box doors.
 func demoConsoleOrigin(getenv func(string) string) (string, error) {
-	u, err := url.Parse(getenv("CARLOS_CONSOLE"))
+	u, err := url.Parse(getenv("CARLOS_DEMO_CONSOLE_URL"))
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
 		return "", demobuild.ErrJob
 	}

@@ -372,7 +372,11 @@ func (s *Server) handleDemoPublish(w http.ResponseWriter, r *http.Request) {
 	}
 	// Check writer authority and a connected, root-ready worker before reserving
 	// the anonymous name. No weaker fallback is available.
-	if !s.policyHeld() || len(s.demoEligiblePeers()) == 0 {
+	if len(s.demoEligiblePeers()) == 0 {
+		demoError(w, errDemoJob)
+		return
+	}
+	if _, ref := s.policyWriter(r.Context()); ref != nil {
 		demoError(w, errDemoJob)
 		return
 	}

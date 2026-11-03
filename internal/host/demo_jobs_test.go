@@ -27,6 +27,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/demobuild"
+	"github.com/carlosframework/platform/internal/hostenv"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -333,7 +334,7 @@ func TestDemoJobsWorkerDelivery(t *testing.T) {
 	front := httptest.NewServer(e)
 	defer front.Close()
 	t.Setenv("CARLOS_TUNNEL_URL", "https://tunnel.example.com")
-	t.Setenv("CARLOS_CONSOLE", "https://"+front.Listener.Addr().String())
+	t.Setenv("CARLOS_DEMO_CONSOLE_URL", "https://"+front.Listener.Addr().String())
 	origin, err := demoConsoleOrigin(os.Getenv)
 	if err != nil {
 		t.Fatal(err)
@@ -376,14 +377,18 @@ func TestDemoJobsWorkerDelivery(t *testing.T) {
 }
 
 func TestDemoWorkerConsoleOrigin(t *testing.T) {
+	if hostenv.Allowed("CARLOS_DEMO_CONSOLE_URL") {
+		t.Fatal("per-box console origin allowed in shared/region parameters")
+	}
+	t.Setenv("CARLOS_CONSOLE", "https://cli.example.com")
 	t.Setenv("CARLOS_TUNNEL_URL", "https://tunnel.example.com")
-	t.Setenv("CARLOS_CONSOLE", "https://console.example.com/")
+	t.Setenv("CARLOS_DEMO_CONSOLE_URL", "https://console.example.com/")
 	got, err := demoConsoleOrigin(os.Getenv)
 	if err != nil || got != "https://console.example.com" {
 		t.Fatalf("worker origin=%q err=%v", got, err)
 	}
 	for _, bad := range []string{"", "https://tunnel.example.com", "http://console.example.com", "https://user:secret@console.example.com", "https://console.example.com/api", "https://console.example.com?x=1", "https://console.example.com#x"} {
-		t.Setenv("CARLOS_CONSOLE", bad)
+		t.Setenv("CARLOS_DEMO_CONSOLE_URL", bad)
 		if got, err := demoConsoleOrigin(os.Getenv); err == nil {
 			t.Errorf("accepted origin %q as %q", bad, got)
 		}
