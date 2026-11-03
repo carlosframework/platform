@@ -4,10 +4,10 @@ package host
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -41,6 +41,10 @@ var demoResolverSockets = []string{
 }
 
 func TestDemoDenyAllKernel(t *testing.T) {
+	demoKernelAppWitness(t, nil)
+}
+
+func demoKernelAppWitness(t *testing.T, purge func(*testing.T, *instancectl.Server, string)) {
 	if os.Getenv("CARLOS_DEMO_KERNEL_WITNESS") != "1" {
 		t.Skip("kernel witness outstanding: needs a designated systemd sandbox (not evidence)")
 	}
@@ -88,7 +92,11 @@ func TestDemoDenyAllKernel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	host := fmt.Sprintf("demo-witness-%d-%d.example.com", os.Getpid(), time.Now().UnixNano())
+	identity, err := demo.NewIdentity(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := identity.Name + ".example.com"
 	iid := provision.InstanceID(host)
 	data, runtimeDir := "/data/instances/"+iid, "/run/carlos/instances/"+iid
 	live := "/opt/carlos/live/" + host
@@ -337,7 +345,11 @@ func TestDemoDenyAllKernel(t *testing.T) {
 			if state := strings.TrimSpace(run("show", unit, "-p", "ActiveState", "--value")); state != "active" {
 				t.Fatalf("socket served without an active real unit: %s", state)
 			}
-			run("stop", unit)
+			if purge != nil && i == len(units)-1 {
+				purge(t, s, host)
+			} else {
+				run("stop", unit)
+			}
 			if result := strings.TrimSpace(run("show", unit, "-p", "Result", "--value")); result != "success" {
 				t.Fatalf("real unit stop/ExecStopPost failed: %s; log: %s", result, readDemoWitnessLog(logPath))
 			}

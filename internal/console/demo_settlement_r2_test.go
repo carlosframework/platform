@@ -150,7 +150,7 @@ func TestDemoPublishSettlementStatusTruth(t *testing.T) {
 			t.Fatal(err)
 		}
 		status := demoSettlementStatus(t, s, j)
-		if status["status"] != "failed" || status["url"] != nil || status["version"] != nil || status["message"] != demoCopy["DEMO-BUILD-FAILED"] {
+		if status["status"] != "starting" || status["url"] != nil || status["version"] != nil || status["message"] != demoCopy["DEMO-BUILD-FINISHING"] {
 			t.Errorf("misleading %s status: %v", stage, status)
 		}
 	}
