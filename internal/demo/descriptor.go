@@ -39,13 +39,17 @@ func (c Config) ValidateBinding(d Descriptor, account, app, host, lifetime, flee
 	return nil
 }
 
-// BoxConfig reads only the root-owned box identity settings. Any partial or
-// malformed configuration refuses startup, even with admission switched off.
+// BoxConfig requires the explicit root-owned box switch. Console admission
+// settings alone never change a box. Once enabled, the whole tuple is required.
 func BoxConfig(getenv func(string) string) (Config, error) {
-	c := Config{Account: getenv("CARLOS_DEMO_ACCOUNT"), Fleet: getenv("CARLOS_DEMO_FLEET"), Domain: getenv("CARLOS_DEMO_DOMAIN")}
-	if c.Account == "" && c.Fleet == "" && c.Domain == "" {
-		return c, nil
+	switch getenv("CARLOS_DEMO_BOX") {
+	case "":
+		return Config{}, nil
+	case "1":
+	default:
+		return Config{}, ErrConfig
 	}
+	c := Config{Account: getenv("CARLOS_DEMO_ACCOUNT"), Fleet: getenv("CARLOS_DEMO_FLEET"), Domain: getenv("CARLOS_DEMO_DOMAIN")}
 	if !validLabel(c.Account, 32) || !validLabel(c.Fleet, 32) || !ValidDomain(c.Domain) {
 		return Config{}, ErrConfig
 	}

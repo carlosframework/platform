@@ -816,10 +816,6 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "start: cancelled before it was submitted: "+err.Error(), http.StatusConflict)
 		return
 	}
-	if err := s.assertDemoPolicy(ctx, req.host); err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
-		return
-	}
 	if err := s.assertDemoUnit(ctx, req.host, unit); err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return

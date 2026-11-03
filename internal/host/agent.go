@@ -466,7 +466,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 			// same registry copy (instance update settings spec §5.1).
 			UpdatesReader: updatesReader(reg, release.OptDir()),
 			// Asked inside Acquire, before the lease (amadan #213).
-			ConfigGate: configGate(),
+			ConfigGate: demoRouteGate(os.Getenv, configGate()),
 		}
 		if claims.Writes.Enabled {
 			eb.Timers = schedule.ClaimTimers{TimerStore: reg, Writes: claims.Writes, Context: agentCtx}
@@ -618,7 +618,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		svc.SetIdleFor(planIdleFor)
 		svc.SetMaxRunFor(planMaxRunFor) // plans 4c: the continuous-awake ceiling
 		// Plans 4d: what a lapse turned off is never woken, and stops.
-		svc.SetDisabledFor(planDisabledRoute)
+		svc.SetDisabledFor(demoDisabledFor(os.Getenv, planDisabledRoute))
 		// Settings spec §4.2: before any process runs a build against an
 		// instance's database, the build state names it, under the lease. A
 		// store that failed to start refuses every spawn (never "run

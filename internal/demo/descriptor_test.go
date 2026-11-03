@@ -18,14 +18,20 @@ func TestDemoPolicyFailClosed(t *testing.T) {
 			t.Fatalf("accepted %v", args)
 		}
 	}
-	for _, env := range []map[string]string{{}, {"CARLOS_DEMO_FLEET": "demo"}, {"CARLOS_DEMO_ACCOUNT": "shop", "CARLOS_DEMO_FLEET": "demo", "CARLOS_DEMO_DOMAIN": "example.com"}} {
-		c, err := BoxConfig(func(k string) string { return env[k] })
-		if len(env) == 1 {
-			if err == nil {
-				t.Fatal("partial box config accepted")
-			}
-		} else if err != nil || c.BoxMode() != (len(env) > 0) {
-			t.Fatalf("box config %+v: %v", c, err)
+	for _, tc := range []struct {
+		env       map[string]string
+		mode, bad bool
+	}{
+		{env: map[string]string{}},
+		{env: map[string]string{"CARLOS_DEMO_FLEET": "demo"}},
+		{env: map[string]string{"CARLOS_DEMO_ACCOUNT": "shop", "CARLOS_DEMO_FLEET": "demo", "CARLOS_DEMO_DOMAIN": "example.com"}},
+		{env: map[string]string{"CARLOS_DEMO_BOX": "1"}, bad: true},
+		{env: map[string]string{"CARLOS_DEMO_BOX": "0"}, bad: true},
+		{env: map[string]string{"CARLOS_DEMO_BOX": "1", "CARLOS_DEMO_ACCOUNT": "shop", "CARLOS_DEMO_FLEET": "demo", "CARLOS_DEMO_DOMAIN": "example.com"}, mode: true},
+	} {
+		c, err := BoxConfig(func(k string) string { return tc.env[k] })
+		if (err != nil) != tc.bad || c.BoxMode() != tc.mode {
+			t.Fatalf("env %v: config %+v err %v", tc.env, c, err)
 		}
 	}
 }

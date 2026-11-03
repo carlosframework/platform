@@ -29,10 +29,10 @@ type claimUnitSettings struct {
 }
 
 func readClaimUnitSettings(path string) (settings claimUnitSettings, readErr error) {
-	values := map[string]string{"CARLOS_HOST_CLAIM": "", "CARLOS_DATA_DIR": "", "CARLOS_OPT_DIR": "", "CARLOS_DEMO_ACCOUNT": "", "CARLOS_DEMO_FLEET": "", "CARLOS_DEMO_DOMAIN": ""}
+	values := map[string]string{"CARLOS_HOST_CLAIM": "", "CARLOS_DATA_DIR": "", "CARLOS_OPT_DIR": "", "CARLOS_DEMO_BOX": "", "CARLOS_DEMO_ACCOUNT": "", "CARLOS_DEMO_FLEET": "", "CARLOS_DEMO_DOMAIN": ""}
 	raw, err := readClaimUnitFile(path)
 	defer func() {
-		if readErr != nil && bytes.Contains(raw, []byte("CARLOS_DEMO_")) {
+		if readErr != nil && demoBoxSettingPresent(raw) {
 			readErr = fmt.Errorf("%w: %v", demo.ErrConfig, readErr)
 		}
 	}()
@@ -157,4 +157,16 @@ func restartClaimControl(path string, before, after []byte, systemctl func(...st
 		return errors.Join(err, restore, reload)
 	}
 	return nil
+}
+
+// A parse failure must not silently disable an explicitly configured box.
+// Scan assignments separately so a later switch still counts after an error.
+func demoBoxSettingPresent(raw []byte) bool {
+	for _, line := range strings.Split(string(raw), "\n") {
+		key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if ok && strings.TrimSpace(key) == "CARLOS_DEMO_BOX" && strings.Trim(strings.TrimSpace(value), "\"'") != "" {
+			return true
+		}
+	}
+	return false
 }

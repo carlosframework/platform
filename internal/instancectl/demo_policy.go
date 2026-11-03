@@ -28,24 +28,13 @@ func (s *Server) demoHandler(next http.Handler) http.Handler {
 	})
 }
 
-func (s *Server) assertDemoPolicy(ctx context.Context, host string) error {
-	if !s.DemoBox {
-		return nil
-	}
-	small, _ := cgroup.SizeByName("small")
-	if err := s.setTier(ctx, host, small.Limit); err != nil {
-		return fmt.Errorf("%w: small tier: %v", demo.ErrPolicy, err)
-	}
-	return nil
-}
-
 // assertDemoUnit proves the unit properties before each start, including a
 // generation whose own drop-in was just reloaded. Missing properties fail.
 func (s *Server) assertDemoUnit(ctx context.Context, host, unit string) error {
 	if !s.DemoBox {
 		return nil
 	}
-	out, err := s.Systemctl(ctx, "show", unit, "-p", "PrivateNetwork,RestrictAddressFamilies,IPAddressDeny,IPAddressAllow,MemoryMax,CPUWeight,CPUQuotaPerSecUSec,IOWeight,Slice")
+	out, err := s.Systemctl(ctx, "show", unit, "-p", "PrivateNetwork,NetworkNamespacePath,JoinsNamespaceOf,TemporaryFileSystem,RestrictAddressFamilies,IPAddressDeny,IPAddressAllow,MemoryMax,CPUWeight,CPUQuotaPerSecUSec,IOWeight,Slice")
 	if err != nil {
 		return fmt.Errorf("%w: unit readback: %v", demo.ErrPolicy, err)
 	}
@@ -57,6 +46,31 @@ func (s *Server) assertDemoUnit(ctx context.Context, host, unit string) error {
 	}
 	if _, present := m["IPAddressAllow"]; !present {
 		return demo.ErrPolicy
+	}
+	for _, key := range []string{"NetworkNamespacePath", "JoinsNamespaceOf"} {
+		if value, present := m[key]; !present || value != "" {
+			return fmt.Errorf("%w: %s readback", demo.ErrPolicy, key)
+		}
+	}
+	for _, path := range []string{"/run", "/var"} {
+		found := false
+		for _, mount := range strings.Fields(m["TemporaryFileSystem"]) {
+			target, options, _ := strings.Cut(mount, ":")
+			if target == path {
+				found = false
+				for _, option := range strings.Split(options, ",") {
+					if option == "ro" {
+						found = true
+					}
+					if option == "rw" {
+						return demo.ErrPolicy
+					}
+				}
+			}
+		}
+		if !found {
+			return fmt.Errorf("%w: %s mount readback", demo.ErrPolicy, path)
+		}
 	}
 	if m["Slice"] != SliceName(host) {
 		return fmt.Errorf("%w: unit slice", demo.ErrPolicy)

@@ -391,10 +391,6 @@ func (s *Server) startGen(w http.ResponseWriter, r *http.Request, req request) {
 	// answer says. A failure past this point kills it and proves it empty
 	// before its files go; one that cannot prove that keeps the files and
 	// says so (statusGenUnproven).
-	if err := s.assertDemoPolicy(ctx, req.host); err != nil {
-		fail(http.StatusBadGateway, err.Error())
-		return
-	}
 	if err := s.assertDemoUnit(ctx, req.host, unit); err != nil {
 		fail(http.StatusBadGateway, err.Error())
 		return

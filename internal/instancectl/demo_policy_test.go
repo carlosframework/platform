@@ -15,19 +15,19 @@ import (
 )
 
 func TestDemoPolicyFailClosed(t *testing.T) {
-	for _, path := range []string{"/seed?host=shop.example.com", "/cmd?host=shop.example.com", "/tty?host=shop.example.com", "/claim/launch", "/start?host=shop.example.com&role=sidecar", "/start?host=shop.example.com&role=worker", "/start?host=shop.example.com&runtime=rootfs"} {
+	for _, path := range []string{"/seed?host=shop.example.com", "/cmd?host=shop.example.com", "/tty?host=shop.example.com", "/claim/launch", "/start?host=shop.example.com&role=sidecar&memory_max=268435456", "/start?host=shop.example.com&role=worker&worker=job&runtime=rootfs&image=/image&version=v1&digest=abc&memory_max=268435456", "/start?host=shop.example.com&role=run&runtime=rootfs&image=/image&version=v1&digest=abc&memory_max=268435456"} {
 		t.Run(path, func(t *testing.T) {
 			calls := 0
 			s := &Server{DemoBox: true, Systemctl: func(context.Context, ...string) (string, error) { calls++; return "", nil }}
 			w := httptest.NewRecorder()
 			s.Handler().ServeHTTP(w, httptest.NewRequest("POST", path, nil))
-			if w.Code < 400 || calls != 0 {
+			if w.Code != 403 || !strings.Contains(w.Body.String(), "DEMO-POLICY") || calls != 0 {
 				t.Fatalf("unsupported start: status=%d calls=%d", w.Code, calls)
 			}
 		})
 	}
-	good := "Slice=" + SliceName("shop.example.com") + "\nPrivateNetwork=yes\nRestrictAddressFamilies=AF_UNIX\nIPAddressDeny=0.0.0.0/0 ::/0\nIPAddressAllow=\nMemoryMax=268435456\nCPUWeight=50\nCPUQuotaPerSecUSec=500ms\nIOWeight=50\n"
-	for _, field := range []string{"", "PrivateNetwork=yes", "RestrictAddressFamilies=AF_UNIX", "IPAddressDeny=0.0.0.0/0 ::/0", "IPAddressAllow=", "MemoryMax=268435456", "CPUWeight=50", "CPUQuotaPerSecUSec=500ms", "IOWeight=50", "readError"} {
+	good := "Slice=" + SliceName("shop.example.com") + "\nPrivateNetwork=yes\nNetworkNamespacePath=\nJoinsNamespaceOf=\nTemporaryFileSystem=/run:ro /var:ro /var/lib:ro /var/cache:ro\nRestrictAddressFamilies=AF_UNIX\nIPAddressDeny=0.0.0.0/0 ::/0\nIPAddressAllow=\nMemoryMax=268435456\nCPUWeight=50\nCPUQuotaPerSecUSec=500ms\nIOWeight=50\n"
+	for _, field := range []string{"", "PrivateNetwork=yes", "NetworkNamespacePath=", "JoinsNamespaceOf=", "TemporaryFileSystem=/run:ro /var:ro /var/lib:ro /var/cache:ro", "RestrictAddressFamilies=AF_UNIX", "IPAddressDeny=0.0.0.0/0 ::/0", "IPAddressAllow=", "MemoryMax=268435456", "CPUWeight=50", "CPUQuotaPerSecUSec=500ms", "IOWeight=50", "readError"} {
 		t.Run("readback/"+field, func(t *testing.T) {
 			s := &Server{DemoBox: true, Systemctl: func(context.Context, ...string) (string, error) {
 				if field == "readError" {
@@ -85,8 +85,9 @@ func TestDemoPolicyStartReadback(t *testing.T) {
 					query += "&gen=7"
 				}
 				small, _ := cgroup.SizeByName("small")
-				good := "Slice=" + SliceName(host) + "\nPrivateNetwork=yes\nRestrictAddressFamilies=AF_UNIX\nIPAddressDeny=0.0.0.0/0 ::/0\nIPAddressAllow=\nMemoryMax=268435456\nCPUWeight=50\nCPUQuotaPerSecUSec=500ms\nIOWeight=50\n"
+				good := "Slice=" + SliceName(host) + "\nPrivateNetwork=yes\nNetworkNamespacePath=\nJoinsNamespaceOf=\nTemporaryFileSystem=/run:ro /var:ro /var/lib:ro /var/cache:ro\nRestrictAddressFamilies=AF_UNIX\nIPAddressDeny=0.0.0.0/0 ::/0\nIPAddressAllow=\nMemoryMax=268435456\nCPUWeight=50\nCPUQuotaPerSecUSec=500ms\nIOWeight=50\n"
 				started, stopped := false, false
+				tierWrites := 0
 				s := &Server{DemoBox: true, CgroupRoot: root, DropInDir: t.TempDir(), ExeRoot: t.TempDir()}
 				for _, dir := range []string{filepath.Join(root, parentSlices, SliceName(host)), filepath.Join(root, parentSlices, SliceName(host), unit)} {
 					if err := os.MkdirAll(dir, 0755); err != nil {
@@ -103,6 +104,9 @@ func TestDemoPolicyStartReadback(t *testing.T) {
 				}
 				s.Systemctl = func(_ context.Context, args ...string) (string, error) {
 					line := strings.Join(args, " ")
+					if args[0] == "set-property" {
+						tierWrites++
+					}
 					if args[0] == "start" {
 						started = true
 						return "", nil
@@ -128,6 +132,9 @@ func TestDemoPolicyStartReadback(t *testing.T) {
 				w := httptest.NewRecorder()
 				s.Handler().ServeHTTP(w, httptest.NewRequest("POST", query, nil))
 				if failure == "" {
+					if tierWrites > 1 {
+						t.Fatalf("redundant tier writes: %d", tierWrites)
+					}
 					if w.Code != 200 || !started || stopped {
 						t.Fatalf("start: status=%d started=%v stopped=%v body=%s", w.Code, started, stopped, w.Body)
 					}
@@ -142,5 +149,36 @@ func TestDemoPolicyStartReadback(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestDemoPolicyNamespaceReadback(t *testing.T) {
+	const host = "shop.example.com"
+	good := "Slice=" + SliceName(host) + "\nPrivateNetwork=yes\nRestrictAddressFamilies=AF_UNIX\nIPAddressDeny=any\nIPAddressAllow=\nNetworkNamespacePath=\nJoinsNamespaceOf=\nTemporaryFileSystem=/run:ro /var:ro\nMemoryMax=268435456\nCPUWeight=50\nCPUQuotaPerSecUSec=500ms\nIOWeight=50\n"
+	for _, tc := range []struct {
+		from, to string
+		ok       bool
+	}{
+		{"/run:ro /var:ro", "/var:ro,nodev /data:ro /run:ro,nodev", true},
+		{"NetworkNamespacePath=\n", "", false},
+		{"JoinsNamespaceOf=\n", "", false},
+		{"TemporaryFileSystem=/run:ro /var:ro\n", "", false},
+		{"/run:ro", "/run-other:ro", false},
+		{"/var:ro", "/var/lib:ro", false},
+		{"/run:ro", "/run:rw", false},
+		{"/run:ro", "/run:ro,rw", false},
+		{"/var:ro", "/var", false},
+	} {
+		t.Run(tc.from+"->"+tc.to, func(t *testing.T) {
+			s := &Server{DemoBox: true, Systemctl: func(_ context.Context, args ...string) (string, error) {
+				if strings.Contains(strings.Join(args, " "), "PrivateNetwork") {
+					return strings.Replace(good, tc.from, tc.to, 1), nil
+				}
+				return good, nil
+			}}
+			if err := s.assertDemoUnit(t.Context(), host, UnitName(RoleRun, host)); (err == nil) != tc.ok {
+				t.Fatalf("readback: %v", err)
+			}
+		})
 	}
 }

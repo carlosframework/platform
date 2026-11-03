@@ -1,6 +1,7 @@
 package host
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -8,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/carlosframework/platform/internal/demo"
+	"github.com/carlosframework/platform/internal/registry"
 )
 
 func TestDemoPolicyRoundTrip(t *testing.T) {
@@ -21,7 +23,7 @@ func TestDemoPolicyRoundTrip(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, want := range []string{"PrivateNetwork=yes", "RestrictAddressFamilies=\nRestrictAddressFamilies=AF_UNIX", "IPAddressAllow=\n", "IPAddressDeny=any", "MemoryMax=268435456", "CPUWeight=50", "CPUQuota=50%", "IOWeight=50"} {
+		for _, want := range []string{"PrivateNetwork=yes", "TemporaryFileSystem=/run:ro /var:ro", "RestrictAddressFamilies=\nRestrictAddressFamilies=AF_UNIX", "IPAddressAllow=\n", "IPAddressDeny=any", "MemoryMax=268435456", "CPUWeight=50", "CPUQuota=50%", "IOWeight=50"} {
 			if !strings.Contains(string(raw), want) {
 				t.Fatalf("missing %q in %s", want, raw)
 			}
@@ -40,7 +42,7 @@ func TestDemoPolicyRoundTrip(t *testing.T) {
 func TestDemoPolicyBoxEnvironment(t *testing.T) {
 	root := t.TempDir()
 	env := filepath.Join(root, "host.env")
-	if err := os.WriteFile(env, []byte("CARLOS_DEMO_ACCOUNT=shop\nCARLOS_DEMO_FLEET=demo\nCARLOS_DEMO_DOMAIN=example.com\n"), 0600); err != nil {
+	if err := os.WriteFile(env, []byte("CARLOS_DEMO_BOX=1\nCARLOS_DEMO_ACCOUNT=shop\nCARLOS_DEMO_FLEET=demo\nCARLOS_DEMO_DOMAIN=example.com\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := readClaimUnitSettings(env)
@@ -58,7 +60,7 @@ func TestDemoPolicyBoxEnvironment(t *testing.T) {
 	if strings.Contains(string(rendered), "StateDirectory=carlos-claims") {
 		t.Fatal("demo mode enabled claims machinery")
 	}
-	if err := os.WriteFile(env, []byte("CARLOS_DEMO_FLEET=demo\n"), 0600); err != nil {
+	if err := os.WriteFile(env, []byte("CARLOS_DEMO_BOX=1\nCARLOS_DEMO_FLEET=demo\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := readClaimUnitSettings(env); err == nil {
@@ -68,7 +70,7 @@ func TestDemoPolicyBoxEnvironment(t *testing.T) {
 
 func TestDemoPolicyMalformedEnvironment(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "host.env")
-	if err := os.WriteFile(path, []byte("CARLOS_DEMO_ACCOUNT=shop\nCARLOS_DEMO_FLEET=\"demo\nCARLOS_DEMO_DOMAIN=example.com\n"), 0600); err != nil {
+	if err := os.WriteFile(path, []byte("CARLOS_DEMO_BOX=1\nCARLOS_DEMO_ACCOUNT=shop\nCARLOS_DEMO_FLEET=\"demo\nCARLOS_DEMO_DOMAIN=example.com\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := readClaimUnitSettings(path); !errors.Is(err, demo.ErrConfig) {
@@ -82,7 +84,7 @@ func TestDemoPolicyBoxInstallers(t *testing.T) {
 		if err := os.MkdirAll(filepath.Join(etc, "carlos"), 0755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(etc, "carlos/host.env"), []byte("CARLOS_DEMO_ACCOUNT=shop\nCARLOS_DEMO_FLEET=demo\nCARLOS_DEMO_DOMAIN=example.com\n"), 0600); err != nil {
+		if err := os.WriteFile(filepath.Join(etc, "carlos/host.env"), []byte("CARLOS_DEMO_BOX=1\nCARLOS_DEMO_ACCOUNT=shop\nCARLOS_DEMO_FLEET=demo\nCARLOS_DEMO_DOMAIN=example.com\n"), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -134,5 +136,108 @@ func TestDemoPolicyBoxInstallers(t *testing.T) {
 	ensureSystemUnits(etc, lock, ctl, probe, t.Logf)
 	if len(calls) != 0 {
 		t.Fatalf("unchanged demo rewrote units: %v", calls)
+	}
+
+	if err := os.WriteFile(filepath.Join(etc, "carlos/host.env"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	ensureSystemUnits(etc, lock, ctl, probe, t.Logf)
+	if !strings.Contains(strings.Join(calls, "\n"), "daemon-reload") {
+		t.Fatalf("removed drop-ins not reloaded: %v", calls)
+	}
+	for _, unit := range []string{"carlos-instance@.service", "carlos-instance-gen@.service"} {
+		if _, err := os.Stat(filepath.Join(etc, "systemd/system", unit+".d/90-carlos-demo.conf")); !os.IsNotExist(err) {
+			t.Fatalf("disabled box kept drop-in: %v", err)
+		}
+	}
+	raw, err := os.ReadFile(filepath.Join(etc, "systemd/system", claimControlUnit))
+	if err != nil || strings.Contains(string(raw), claimControlEnvironment) {
+		t.Fatalf("disabled box kept environment: %v", err)
+	}
+}
+
+func TestDemoPolicyOrdinarySpawn(t *testing.T) {
+	calls := 0
+	hook := demoPolicyHook(func(string) string { return "" }, nil, func(context.Context, string, string) error { calls++; return nil })
+	if err := hook(t.Context(), "shop.example.com", "v1"); err != nil || calls != 1 {
+		t.Fatalf("ordinary spawn %v calls %d", err, calls)
+	}
+}
+func TestDemoPolicyRemoveDropIns(t *testing.T) {
+	dir := t.TempDir()
+	cfg := demo.Config{Account: "shop", Fleet: "demo", Domain: "example.com"}
+	if _, err := installDemoUnitsIn(dir, cfg); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := installDemoUnitsIn(dir, demo.Config{})
+	if err != nil || !changed {
+		t.Fatalf("remove changed=%v err=%v", changed, err)
+	}
+	for _, unit := range []string{"carlos-instance@.service", "carlos-instance-gen@.service"} {
+		if _, err := os.Stat(filepath.Join(dir, unit+".d/90-carlos-demo.conf")); !os.IsNotExist(err) {
+			t.Fatalf("drop-in remains: %v", err)
+		}
+	}
+	if changed, err := installDemoUnitsIn(dir, demo.Config{}); changed || err != nil {
+		t.Fatalf("second removal: %v %v", changed, err)
+	}
+}
+func TestDemoPolicyUnrelatedMalformedEnvironment(t *testing.T) {
+	for _, prefix := range []string{"# CARLOS_DEMO_BOX=1\n", "CARLOS_DEMO_BUILD_WORKER=1\n", "CARLOS_DEMO_ACCOUNT=shop\n", "CARLOS_DEMO_BOX=\n"} {
+		path := filepath.Join(t.TempDir(), "host.env")
+		if err := os.WriteFile(path, []byte(prefix+"UNRELATED=\"bad\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readClaimUnitSettings(path); err == nil || errors.Is(err, demo.ErrConfig) {
+			t.Fatalf("%q: unrelated parse error reclassified: %v", prefix, err)
+		}
+	}
+}
+
+func TestDemoPolicyExistingRouteGate(t *testing.T) {
+	for _, marker := range []registry.Route{{DemoID: "id"}, {DemoHost: "shop.example.com"}, {DemoExpiresAt: 1}, {DemoLifetime: "life"}} {
+		called := false
+		gate := demoRouteGate(func(string) string { return "" }, func(context.Context, registry.Route) error { called = true; return nil })
+		if err := gate(t.Context(), marker); !errors.Is(err, demo.ErrPolicy) || called {
+			t.Fatalf("marked route admitted: %v %v", err, called)
+		}
+		if !demoDisabledFor(func(string) string { return "" }, nil)(marker) {
+			t.Fatal("marked route not disabled")
+		}
+	}
+	calls := 0
+	getenv := func(k string) string {
+		return map[string]string{"CARLOS_DEMO_ACCOUNT": "shop", "CARLOS_DEMO_FLEET": "demo", "CARLOS_DEMO_DOMAIN": "example.com"}[k]
+	}
+	gate := demoRouteGate(getenv, func(context.Context, registry.Route) error { calls++; return nil })
+	if err := gate(t.Context(), registry.Route{}); err != nil || calls != 1 {
+		t.Fatalf("ordinary route: %v %d", err, calls)
+	}
+	if demoDisabledFor(getenv, func(registry.Route) bool { return false })(registry.Route{}) {
+		t.Fatal("tuple disabled ordinary route")
+	}
+	if !demoDisabledFor(getenv, func(registry.Route) bool { return true })(registry.Route{}) {
+		t.Fatal("lost existing disabled gate")
+	}
+	if demoPolicyHook(getenv, nil, nil) != nil {
+		t.Fatal("ordinary nil hook changed")
+	}
+}
+
+func TestDemoPolicyConsoleTupleDoesNotConfigureBox(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "host.env")
+	if err := os.WriteFile(path, []byte("CARLOS_DEMO_ACCOUNT=shop\nCARLOS_DEMO_FLEET=demo\nCARLOS_DEMO_DOMAIN=example.com\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := readClaimUnitSettings(path)
+	if err != nil || cfg.demo.BoxMode() {
+		t.Fatalf("console tuple enabled box: %+v %v", cfg, err)
+	}
+	raw, err := unitsFS.ReadFile("units/" + claimControlUnit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(claimUnitContent(claimControlUnit, raw, cfg)) != string(raw) {
+		t.Fatal("ordinary control unit changed")
 	}
 }
