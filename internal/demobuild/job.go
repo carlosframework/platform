@@ -45,14 +45,15 @@ type Job struct {
 }
 
 type Result struct {
-	JobID        string       `json:"job_id"`
-	Attempt      uint32       `json:"attempt"`
-	SourceSHA256 string       `json:"source_sha256"`
-	BundleSHA256 string       `json:"bundle_sha256"`
-	BinaryPath   string       `json:"-"`
-	BinarySHA256 string       `json:"binary_sha256"`
-	BinarySize   int64        `json:"binary_size"`
-	Diagnostics  []Diagnostic `json:"diagnostics"`
+	JobID                string       `json:"job_id"`
+	Attempt              uint32       `json:"attempt"`
+	SourceSHA256         string       `json:"source_sha256"`
+	BundleSHA256         string       `json:"bundle_sha256"`
+	BinaryPath           string       `json:"-"`
+	BinarySHA256         string       `json:"binary_sha256"`
+	BinarySize           int64        `json:"binary_size"`
+	Diagnostics          []Diagnostic `json:"diagnostics"`
+	DiagnosticsTruncated bool         `json:"diagnostics_truncated,omitempty"`
 }
 
 func NewJobID() (string, error) {
@@ -147,9 +148,10 @@ func (r WorkerReady) Valid() bool {
 
 // BuildOutput is the bounded root builder response. The worker never executes it.
 type BuildOutput struct {
-	Binary      []byte       `json:"binary"`
-	SHA256      string       `json:"sha256"`
-	Diagnostics []Diagnostic `json:"diagnostics"`
+	Binary               []byte       `json:"binary"`
+	SHA256               string       `json:"sha256"`
+	Diagnostics          []Diagnostic `json:"diagnostics"`
+	DiagnosticsTruncated bool         `json:"diagnostics_truncated,omitempty"`
 }
 
 // StreamMessage carries signed work or a reconciliation hint. Hints grant no

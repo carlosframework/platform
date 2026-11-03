@@ -29,7 +29,7 @@ type claimUnitSettings struct {
 }
 
 func readClaimUnitSettings(path string) (settings claimUnitSettings, readErr error) {
-	values := map[string]string{"CARLOS_HOST_CLAIM": "", "CARLOS_DATA_DIR": "", "CARLOS_OPT_DIR": "", "CARLOS_DEMO_BOX": "", "CARLOS_DEMO_ACCOUNT": "", "CARLOS_DEMO_FLEET": "", "CARLOS_DEMO_DOMAIN": ""}
+	values := map[string]string{"CARLOS_HOST_CLAIM": "", "CARLOS_DATA_DIR": "", "CARLOS_OPT_DIR": "", "CARLOS_DEMO_BOX": "", "CARLOS_DEMO_ACCOUNT": "", "CARLOS_DEMO_FLEET": "", "CARLOS_DEMO_DOMAIN": "", "CARLOS_DEMO_BUILD_WORKER": "", "CARLOS_DEMO_BUILD_CONCURRENCY": "", "CARLOS_DEMO_TOOLCHAIN_DIR": ""}
 	raw, err := readClaimUnitFile(path)
 	defer func() {
 		if readErr != nil && demoBoxSettingPresent(raw) {
@@ -82,6 +82,13 @@ func readClaimUnitSettings(path string) (settings claimUnitSettings, readErr err
 	if err != nil {
 		return claimUnitSettings{}, err
 	}
+	if values["CARLOS_DEMO_BUILD_WORKER"] != "" {
+		worker, e := demo.LoadConfig(func(k string) string { return values[k] })
+		if e != nil || !cfg.demo.BoxMode() || cfg.enabled {
+			return claimUnitSettings{}, demo.ErrConfig
+		}
+		cfg.demo.BuildWorker, cfg.demo.BuildConcurrency, cfg.demo.ToolchainDir = worker.BuildWorker, worker.BuildConcurrency, worker.ToolchainDir
+	}
 	if cfg.data == "" {
 		cfg.data = "/data"
 	}
@@ -105,12 +112,20 @@ func readClaimUnitSettings(path string) (settings claimUnitSettings, readErr err
 }
 
 func claimUnitContent(name string, content []byte, cfg claimUnitSettings) []byte {
+	if name == "carlos-demo-builds.slice" && cfg.demo.BuildWorker {
+		return []byte(fmt.Sprintf("[Unit]\nDescription=carlos offline demo build budget\n\n[Slice]\nMemoryMax=%d\nMemorySwapMax=0\nTasksMax=%d\nCPUQuota=%d%%\nCPUWeight=10\n", int64(cfg.demo.BuildConcurrency)*1073741824, cfg.demo.BuildConcurrency*128, cfg.demo.BuildConcurrency*50))
+	}
 	if name != claimControlUnit {
 		return content
 	}
 	if !cfg.enabled {
 		if cfg.demo.BoxMode() {
-			return bytes.Replace(content, []byte("[Service]\n"), []byte("[Service]\n"+claimControlEnvironment), 1)
+			content = bytes.Replace(content, []byte("[Service]\n"), []byte("[Service]\n"+claimControlEnvironment), 1)
+			if cfg.demo.BuildWorker {
+				content = bytes.Replace(content, []byte("[Service]\n"), []byte("[Service]\nStateDirectory=carlos-demo-builds\nStateDirectoryMode=0700\nReadWritePaths=/var/lib/carlos-demo-builds\n"), 1)
+				content = bytes.Replace(content, []byte("MemoryMax=64M\n"), []byte("MemoryMax=1073741824\nEnvironment=GOMEMLIMIT=768MiB\n"), 1)
+			}
+			return content
 		}
 		return content
 	}

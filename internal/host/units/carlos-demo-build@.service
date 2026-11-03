@@ -1,0 +1,63 @@
+[Unit]
+Description=carlos offline demo build
+BindsTo=carlos-instance-control.service
+After=carlos-instance-control.service
+
+[Service]
+Type=exec
+RemainAfterExit=yes
+DynamicUser=yes
+Slice=carlos-demo-builds.slice
+ExecStart=/opt/carlos/demo-toolchain/bin/go build -mod=readonly -trimpath -buildvcs=false -o /work/out/app .
+WorkingDirectory=/work/src
+Restart=no
+KillMode=control-group
+RuntimeMaxSec=180
+TimeoutStopSec=5
+SendSIGKILL=yes
+OOMPolicy=kill
+MemoryMax=1073741824
+MemorySwapMax=0
+TasksMax=128
+CPUQuota=50%
+CPUWeight=10
+LimitFSIZE=33554432
+UMask=0077
+Environment=GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOWORK=off GOENV=off CGO_ENABLED=0 GOOS=linux GOARCH=arm64 GOFLAGS=
+Environment=GOROOT=/opt/carlos/demo-toolchain GOMODCACHE=/opt/carlos/demo-toolchain/mod GOCACHE=/work/cache GOTMPDIR=/work/tmp TMPDIR=/work/tmp GOPATH=/work/home HOME=/work/home PATH=/opt/carlos/demo-toolchain/bin GOTELEMETRY=off
+PassEnvironment=
+UnsetEnvironment=LD_PRELOAD LD_LIBRARY_PATH GOCACHEPROG GOEXPERIMENT GODEBUG GOTOOLDIR GOARM64 GO_EXTLINK_ENABLED CC CXX PKG_CONFIG
+SetLoginEnvironment=no
+StandardInput=null
+StandardOutput=null
+StandardError=null
+ProtectSystem=strict
+ProtectHome=yes
+TemporaryFileSystem=/data:ro /run:ro /var:ro /opt:ro /tmp:ro
+InaccessiblePaths=/etc/carlos -/run/carlos-control
+PrivateDevices=yes
+TemporaryFileSystem=/dev/shm:ro /dev/mqueue:ro /dev/pts:ro
+PrivateIPC=yes
+PrivatePIDs=yes
+PrivateNetwork=yes
+NetworkNamespacePath=
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+RestrictNamespaces=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+RemoveIPC=yes
+LockPersonality=yes
+RestrictRealtime=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native

@@ -550,15 +550,21 @@ func (s *Server) NotifyDemoBox(box string) {
 
 // demoResultDiagnostics never exposes unchecked worker messages on status.
 func demoResultDiagnostics(raw []byte) []demobuild.Diagnostic {
+	diagnostics, _ := demoResultDiagnosticStatus(raw)
+	return diagnostics
+}
+
+func demoResultDiagnosticStatus(raw []byte) ([]demobuild.Diagnostic, bool) {
 	var r demobuild.Result
 	if json.Unmarshal(raw, &r) != nil {
-		return nil
+		return nil, false
 	}
 	var lines strings.Builder
 	for _, d := range r.Diagnostics {
 		fmt.Fprintf(&lines, "%s:%d:%s\n", d.File, d.Line, d.Message)
 	}
-	return demobuild.TrimDiagnostics([]byte(lines.String()))
+	diagnostics, truncated := demobuild.TrimDiagnosticsWithStatus([]byte(lines.String()))
+	return diagnostics, truncated || r.DiagnosticsTruncated
 }
 
 // putDemoObject is idempotent after partial or uncertain writes. Source is

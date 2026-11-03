@@ -70,13 +70,6 @@ func startDemoWorker(ctx context.Context) {
 		log.Printf("agent: demo worker: root build backend unavailable")
 		return
 	}
-	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	ready, err := root.DemoBuildReadiness(rctx)
-	cancel()
-	if err != nil || !ready.Valid() || ready.Slots != cfg.BuildConcurrency {
-		log.Printf("agent: demo worker: root readiness refused")
-		return
-	}
 	pub, err := release.ParsePublicKey(os.Getenv("CARLOS_RELEASE_PUBKEY"), "CARLOS_RELEASE_PUBKEY")
 	if err != nil {
 		log.Printf("agent: demo worker: release key unavailable")
@@ -88,13 +81,25 @@ func startDemoWorker(ctx context.Context) {
 		log.Printf("agent: demo worker: store door unavailable")
 		return
 	}
-	w := &demoWorker{cfg: cfg, pub: pub, box: identity.Label, base: strings.TrimRight(os.Getenv("CARLOS_TUNNEL_URL"), "/"), ready: ready, store: store, credentials: fleetCredential(os.Getenv), build: root.BuildDemo, notify: func() { backstopFullDue.Store(true) }}
+	w := &demoWorker{cfg: cfg, pub: pub, box: identity.Label, base: strings.TrimRight(os.Getenv("CARLOS_TUNNEL_URL"), "/"), store: store, credentials: fleetCredential(os.Getenv), build: root.BuildDemo, notify: func() { backstopFullDue.Store(true) }}
 	w.http = &http.Client{Timeout: demobuild.ResultGrace, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	w.pickup = w.pickupHTTP
 	go func() {
 		delay := time.Second
 		for {
-			if err := w.Connect(ctx); ctx.Err() != nil {
+			// Root's first readiness check compiles a trusted smoke source in
+			// the sandbox. Retry on this existing reconnect path while it
+			// initializes; no console/store polling is added.
+			rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			ready, err := root.DemoBuildReadiness(rctx)
+			cancel()
+			if err == nil && ready.Valid() && ready.Slots == cfg.BuildConcurrency {
+				w.ready = ready
+				err = w.Connect(ctx)
+			} else if err == nil {
+				err = demobuild.ErrBuild
+			}
+			if ctx.Err() != nil {
 				return
 			} else if err != nil {
 				log.Printf("agent: demo stream: %v", err)
@@ -155,13 +160,15 @@ func (w *demoWorker) Accept(ctx context.Context, signedJob []byte) error {
 
 	if err != nil {
 		out.Binary = nil
-		out.Diagnostics = []demobuild.Diagnostic{{Message: "DEMO-BUILD"}}
+		if len(out.Diagnostics) == 0 {
+			out.Diagnostics = []demobuild.Diagnostic{{Message: "DEMO-BUILD"}}
+		}
 	}
 	if len(out.Binary) > demobuild.BinaryMaxBytes {
 		return demobuild.ErrJob
 	}
 	sum := sha256.Sum256(out.Binary)
-	result := demobuild.Result{JobID: j.ID, Attempt: j.Attempt, SourceSHA256: j.SourceSHA256, BundleSHA256: j.BundleSHA256, BinarySHA256: hex.EncodeToString(sum[:]), BinarySize: int64(len(out.Binary)), Diagnostics: out.Diagnostics}
+	result := demobuild.Result{JobID: j.ID, Attempt: j.Attempt, SourceSHA256: j.SourceSHA256, BundleSHA256: j.BundleSHA256, BinarySHA256: hex.EncodeToString(sum[:]), BinarySize: int64(len(out.Binary)), Diagnostics: out.Diagnostics, DiagnosticsTruncated: out.DiagnosticsTruncated}
 	uploadCtx, uploadCancel := context.WithDeadline(ctx, picked.Deadline.Add(demobuild.ResultGrace))
 	defer uploadCancel()
 	return w.uploadResult(uploadCtx, picked, result, out.Binary)

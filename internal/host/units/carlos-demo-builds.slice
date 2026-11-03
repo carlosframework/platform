@@ -1,0 +1,9 @@
+[Unit]
+Description=carlos offline demo build budget
+
+[Slice]
+MemoryMax=1073741824
+MemorySwapMax=0
+TasksMax=128
+CPUQuota=50%
+CPUWeight=10

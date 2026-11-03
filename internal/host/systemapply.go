@@ -1412,8 +1412,11 @@ func (a *systemApplier) installUnits(ctx context.Context, stagedRoot string, rem
 		if e.IsDir() {
 			continue
 		}
-		if e.Name() == claimControlUnit {
-			if keepControl {
+		if e.Name() == claimControlUnit || e.Name() == "carlos-demo-builds.slice" {
+			if settingsErr != nil && e.Name() == "carlos-demo-builds.slice" {
+				continue
+			}
+			if keepControl && e.Name() == claimControlUnit {
 				a.ops.logf("system apply: %s kept as installed: host.env cannot be parsed", claimControlUnit)
 				continue
 			}

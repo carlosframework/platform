@@ -48,20 +48,29 @@ var (
 // It drops banners and messages containing paths, credentials or environment
 // assignments instead of trying to infer which fragment of them is safe.
 func TrimDiagnostics(raw []byte) []Diagnostic {
+	out, _ := TrimDiagnosticsWithStatus(raw)
+	return out
+}
+
+func TrimDiagnosticsWithStatus(raw []byte) ([]Diagnostic, bool) {
 	cut := len(raw) > diagnosticRawMax
 	if cut {
 		raw = raw[:diagnosticRawMax]
 		if i := strings.LastIndexByte(string(raw), '\n'); i >= 0 {
 			raw = raw[:i]
 		} else {
-			return nil
+			return nil, true
 		}
 	}
 	clean := ansiSequence.ReplaceAllString(strings.ToValidUTF8(string(raw), ""), "")
 	var out []Diagnostic
 	remaining := diagnosticMaxBytes
 	for _, line := range strings.Split(clean, "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
 		if len(out) == diagnosticMaxEntries {
+			cut = true
 			break
 		}
 		m := diagnosticLine.FindStringSubmatch(line)
@@ -95,9 +104,11 @@ func TrimDiagnostics(raw []byte) []Diagnostic {
 		// Count every returned string byte, including filenames, within the budget.
 		room := remaining - len(file)
 		if room <= 0 {
+			cut = true
 			break
 		}
 		if len(msg) > room {
+			cut = true
 			msg = msg[:room]
 			for !utf8.ValidString(msg) {
 				msg = msg[:len(msg)-1]
@@ -109,5 +120,5 @@ func TrimDiagnostics(raw []byte) []Diagnostic {
 		out = append(out, Diagnostic{File: file, Line: n, Message: msg})
 		remaining -= len(file) + len(msg)
 	}
-	return out
+	return out, cut
 }

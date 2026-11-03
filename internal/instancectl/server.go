@@ -26,6 +26,7 @@ import (
 	"github.com/carlosframework/platform/internal/cliflag"
 	"github.com/carlosframework/platform/internal/controlsock"
 	"github.com/carlosframework/platform/internal/demo"
+	"github.com/carlosframework/platform/internal/demobuild"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
@@ -41,7 +42,8 @@ import (
 // source; nothing from a request reaches systemctl as a string.
 type Server struct {
 	// DemoBox is fixed from root-owned environment at service startup.
-	DemoBox bool
+	DemoBox     bool
+	DemoBuilder *demobuild.Worker
 
 	ClaimStop http.Handler
 	// ClaimHeldRelease is the moves held-release route's handler (moves
@@ -319,6 +321,19 @@ func runWithClaim(args []string, claim, heldRelease http.Handler, view RegistryV
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s.InspectMountpoints(ctx)
+	if os.Getenv("CARLOS_DEMO_BUILD_WORKER") != "" {
+		s.RunProbe(ctx)
+	}
+	s.DemoBuilder, err = demobuild.NewWorker(os.Getenv, func(context.Context) error {
+		if _, ready := s.Ready(); !ready {
+			return demobuild.ErrBuild
+		}
+		return nil
+	})
+	if err != nil {
+		log.Fatalf("instance-control: demo builder: %v", err)
+	}
+	defer s.DemoBuilder.Close()
 	go s.probeLoop(ctx)
 	go s.diskLoop(ctx)
 	go s.Egress.Loop(ctx, s.DiskEvery)
@@ -410,6 +425,10 @@ func (s *Server) peerOK(c net.Conn) error { return s.PeerOK(c) }
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	if s.DemoBox && s.DemoBuilder != nil {
+		mux.HandleFunc("POST /demo-build", s.handleDemoBuild)
+		mux.HandleFunc("GET /demo-build/ready", s.handleDemoBuildReady)
+	}
 	if s.ClaimStop != nil {
 		mux.Handle("POST /claim/stop", s.ClaimStop)
 		mux.Handle("POST /claim/retire", s.ClaimStop)
