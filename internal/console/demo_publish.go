@@ -1,0 +1,329 @@
+package console
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"reflect"
+	"time"
+
+	"github.com/carlosframework/platform/internal/demo"
+	"github.com/carlosframework/platform/internal/demobuild"
+	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/release"
+)
+
+const demoStartWindow = 60 * time.Second
+
+var errDemoWorkerUnavailable = errors.New("demo-build: assigned worker is unavailable")
+var errDemoStartTimeout = errors.New("demo-build: starting timed out")
+
+func demoVersion(j demobuild.Job) string { return fmt.Sprintf("v0.0.0-demo.%d", j.Generation) }
+
+// publishDemo consumes only the durable accepted result. Each boundary acquires
+// the expiry lock again. A crash before the progress write replays an immutable
+// ship, an idempotent promotion, or the identical instance record.
+func (s *Server) publishDemo(ctx context.Context, d DemoRow, j demobuild.Job, output demobuild.Result) error {
+	for {
+		done := false
+		err := s.withDemoLocked(ctx, d.ID, func(current DemoRow, life AppLife) error {
+			if !s.cfg.Demo.Enabled || s.cfg.HostClaim || !demoJobMatches(current, life, j) || d.Generation != current.Generation || d.AccountID != current.AccountID || d.AccountSqid != current.AccountSqid || d.App != current.App || d.Host != current.Host || d.Fleet != current.Fleet || d.AssignedBox != current.AssignedBox {
+				return errDemoJob
+			}
+			row, err := s.readDemoJob(ctx, j.ID)
+			if err != nil {
+				return err
+			}
+			if row.State != "ready" || row.Job != j {
+				return errDemoJob
+			}
+			var stage, path, digest string
+			var size, until int64
+			if err := s.store.db.QueryRowContext(ctx, `SELECT publish_stage,spool_path,binary_sha256,binary_size,starting_until FROM demo_jobs WHERE id=?`, j.ID).Scan(&stage, &path, &digest, &size, &until); err != nil {
+				return err
+			}
+			raw, err := json.Marshal(output)
+			if err != nil {
+				return err
+			}
+			if !bytes.Equal(raw, row.Result) || path != output.BinaryPath || path != filepath.Join(s.store.demoSpoolDir, j.ID+".bin") || size <= 0 || size != output.BinarySize || digest != output.BinarySHA256 {
+				return errDemoJob
+			}
+			desc := demo.Descriptor{ID: current.ID, Host: current.Host, Lifetime: life.Lifetime, ExpiresAt: life.ExpiresAt}
+			if err := s.cfg.Demo.ValidateBinding(desc, j.Account, j.App, j.Host, j.Lifetime, j.Fleet); err != nil {
+				return err
+			}
+			if until == 0 {
+				until = min(time.Now().Add(demoStartWindow).UnixNano(), time.Unix(life.ExpiresAt, 0).UnixNano())
+				if _, err := s.store.db.ExecContext(ctx, `UPDATE demo_jobs SET starting_until=? WHERE id=? AND starting_until=0`, until, j.ID); err != nil {
+					return err
+				}
+			}
+			if time.Now().UnixNano() >= until {
+				return errDemoStartTimeout
+			}
+			ctx, cancel := context.WithDeadline(ctx, time.Unix(0, until))
+			defer cancel()
+			// A starting app can finish after its worker stream disconnects. Every
+			// boundary that grants new work still needs a fresh authenticated worker.
+			if stage == "starting" {
+				done = true
+				return nil
+			}
+			eligible := false
+			for _, peer := range s.demoEligiblePeers() {
+				if peer.box() == j.Box && peer.ready.BundleSHA256 == j.BundleSHA256 {
+					eligible = true
+				}
+			}
+			if !eligible {
+				return errDemoWorkerUnavailable
+			}
+			hold, ref := s.policyWriter(ctx)
+			if ref != nil {
+				return fmt.Errorf("%w: writer lease: %s", demo.ErrPolicy, ref.Msg)
+			}
+			ctx, releaseAttempt, ref := s.policyAttempt(ctx, hold)
+			defer releaseAttempt()
+			if ref != nil {
+				return fmt.Errorf("%w: writer lease: %s", demo.ErrPolicy, ref.Msg)
+			}
+			next := ""
+			switch stage {
+			case "":
+				if err := s.writeDemoPolicy(ctx, current, life); err != nil {
+					return err
+				}
+				p, err := release.GetPipeline(ctx, s.cfg.Releases, s.cfg.ReleasePub, j.Account, j.App)
+				if err != nil {
+					return err
+				}
+				if p == nil {
+					if _, err = release.SetPipeline(ctx, s.cfg.Releases, s.cfg.Key, j.Account, j.App, release.DefaultPipelineChannels(), "demo"); err != nil {
+						return err
+					}
+				} else if len(p.Channels) != 1 || p.Channels[0].Name != "edge" {
+					return demo.ErrPolicy
+				}
+				next = "policy"
+			case "policy":
+				m := release.Manifest{Schema: 1, App: j.App, Version: demoVersion(j), Kind: "binary", Swap: release.DemandHold, Artifacts: map[string]release.Artifact{"linux-arm64": {File: "linux-arm64", SHA256: digest, Size: size}}}
+				if err := release.ShipSpooled(ctx, s.cfg.Releases, j.Account, m, map[string]string{"linux-arm64": path}); err != nil {
+					return err
+				}
+				next = "shipped"
+			case "shipped":
+				if err := s.lifetimesStep(ctx, false, func(ctx context.Context) error { return s.placeDemoLocked(ctx, current, life, false) }); err != nil {
+					return err
+				}
+				_, err := release.RootSigner(s.cfg.Key).PromoteOnLadder(ctx, s.cfg.Releases, j.Account, j.App, "edge", demoVersion(j), release.PromoteOptions{Actor: "demo", Authorize: func(_ *release.Pipeline) error {
+					latest, err := s.store.AppLife(current.AccountID, current.App)
+					if err != nil {
+						return err
+					}
+					if !demoLifeValid(current, latest, time.Now()) || latest.Lifetime != j.Lifetime {
+						return errDemoJob
+					}
+					return nil
+				}})
+				if err != nil {
+					return err
+				}
+				next = "promoted"
+			case "promoted":
+				if err := s.lifetimesStep(ctx, true, func(ctx context.Context) error { return s.placeDemoLocked(ctx, current, life, true) }); err != nil {
+					return err
+				}
+				next = "starting"
+			default:
+				return errDemoJob
+			}
+			_, err = s.store.db.ExecContext(ctx, `UPDATE demo_jobs SET publish_stage=? WHERE id=? AND state='ready'`, next, j.ID)
+			if err == nil && next == "starting" {
+				s.NotifyDemoBox(j.Box)
+				done = true
+			}
+			return err
+		})
+		if err != nil || done {
+			return err
+		}
+	}
+}
+
+// The caller holds the app lock. These are the same record protocols the
+// authenticated create door uses, with the fixed demo shape as their input.
+// Before promotion create=false checks conflicts without making a startable record.
+func (s *Server) placeDemoLocked(ctx context.Context, d DemoRow, life AppLife, create bool) error {
+	m := provision.Manifest{Schema: 1, App: d.App, Domain: s.cfg.Demo.Domain, Channel: "edge"}
+	old, err := provision.GetManifest(ctx, s.cfg.Releases, d.AccountSqid, d.App)
+	if errors.Is(err, os.ErrNotExist) {
+		if create {
+			if err = provision.PutManifestIfMatch(ctx, s.cfg.Releases, d.AccountSqid, d.App, m, ""); err != nil {
+				return err
+			}
+		}
+	} else if err != nil {
+		return err
+	} else if !reflect.DeepEqual(*old, m) {
+		return demo.ErrPolicy
+	}
+	yes := true
+	rec := provision.Record{Schema: 1, Host: d.Host, Slug: d.Name, App: d.App, Account: d.AccountSqid, Region: "fleet/" + d.Fleet, FleetBox: d.AssignedBox, FleetBoxAt: time.Unix(d.CreatedAt, 0).UTC().Format(time.RFC3339Nano), Channel: "edge", CreatedAt: time.Unix(d.CreatedAt, 0).UTC(), CreatedBy: "demo", Hibernate: &yes, Demo: &demo.Descriptor{ID: d.ID, Host: d.Host, Lifetime: life.Lifetime, ExpiresAt: life.ExpiresAt}}
+	if err := provision.ValidateShape(rec); err != nil {
+		return err
+	}
+	if !provision.ValidRecordHost(rec, m.Domain) {
+		return demo.ErrPolicy
+	}
+	defer s.lockHostname(rec.Host)()
+	existing, err := provision.GetRecord(ctx, s.cfg.Releases, d.AccountSqid, d.App, d.Host)
+	if err == nil {
+		// The lifetime protocol owns these counters. Everything else is fixed.
+		rec.Incarnation, rec.RecordSeq = existing.Incarnation, existing.RecordSeq
+		if !reflect.DeepEqual(*existing, rec) {
+			return demo.ErrPolicy
+		}
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if !create {
+		return nil
+	}
+	if lifetimesUnit(ctx) {
+		_, err = s.createRecordWithLifetimeLocked(ctx, rec, life.Lifetime)
+		return err
+	}
+	return s.createRecordMarkedLocked(ctx, rec)
+}
+
+// demoReady always uses the exact configured HTTPS host. No request input can
+// supply an origin, path or redirect destination. Transport is injectable only
+// inside this package's local integration tests.
+func (s *Server) demoReady(ctx context.Context, d DemoRow, version string) (bool, error) {
+	if !provision.ValidHost(d.Host, s.cfg.Demo.Domain) || d.AccountSqid != s.cfg.Demo.Account || d.Fleet != s.cfg.Demo.Fleet {
+		return false, demo.ErrPolicy
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+d.Host+"/", nil)
+	if err != nil {
+		return false, err
+	}
+	req.Header.Set("Cache-Control", "no-cache")
+	transport := s.demoTransport
+	if transport == nil {
+		transport = &http.Transport{Proxy: nil, DisableKeepAlives: true, TLSHandshakeTimeout: 5 * time.Second}
+	}
+	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode >= 200 && resp.StatusCode < 300 && resp.Header.Get("X-Carlos-Version") == version, nil
+}
+
+// Called by the existing job loop and backstop, never by a new store poller.
+func (s *Server) publishReadyDemos(ctx context.Context) error {
+	s.demoJobs.publish.Lock()
+	defer s.demoJobs.publish.Unlock()
+	rows, err := s.store.db.QueryContext(ctx, `SELECT id FROM demo_jobs WHERE state='ready' ORDER BY id LIMIT ?`, demobuild.QueueLimit)
+	if err != nil {
+		return err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err = rows.Scan(&id); err != nil {
+			break
+		}
+		ids = append(ids, id)
+	}
+	if err == nil {
+		err = rows.Err()
+	}
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		row, err := s.readDemoJob(ctx, id)
+		if err != nil {
+			return err
+		}
+		d, err := s.store.demoByID(ctx, row.Job.DemoID)
+		if err != nil {
+			continue
+		}
+		var out demobuild.Result
+		if err = json.Unmarshal(row.Result, &out); err != nil {
+			return err
+		}
+		if err = s.store.db.QueryRowContext(ctx, `SELECT spool_path FROM demo_jobs WHERE id=?`, id).Scan(&out.BinaryPath); err != nil {
+			return err
+		}
+		err = s.publishDemo(ctx, d, row.Job, out)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if errors.Is(err, errDemoWorkerUnavailable) {
+			continue
+		}
+		if err != nil {
+			log.Printf("console: demo publication %s: %v", row.Job.ID, err)
+			if e := s.finishDemoPublish(ctx, row.Job, false); e != nil && !errors.Is(e, ErrDemoToken) && !errors.Is(e, errDemoJob) {
+				return e
+			}
+			continue
+		}
+		var until int64
+		if err = s.store.db.QueryRowContext(ctx, `SELECT starting_until FROM demo_jobs WHERE id=?`, id).Scan(&until); err != nil {
+			return err
+		}
+		ready := false
+		if time.Now().UnixNano() < until {
+			probeCtx, cancel := context.WithDeadline(ctx, time.Unix(0, until))
+			ready, _ = s.demoReady(probeCtx, d, demoVersion(row.Job))
+			cancel()
+		}
+		if ready || time.Now().UnixNano() >= until {
+			if err = s.finishDemoPublish(ctx, row.Job, ready); err != nil && !errors.Is(err, ErrDemoToken) && !errors.Is(err, errDemoJob) {
+				return err
+			}
+		}
+	}
+	return s.cleanDemoSpools(ctx, false)
+}
+
+func (s *Server) finishDemoPublish(ctx context.Context, j demobuild.Job, live bool) error {
+	return s.withDemoLocked(ctx, j.DemoID, func(d DemoRow, life AppLife) error {
+		if !demoJobMatches(d, life, j) {
+			return errDemoJob
+		}
+		tx, err := s.store.demoTx(ctx)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		state := "failed"
+		if live {
+			state = "published"
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE demo_jobs SET state=?,publish_stage=CASE WHEN ?='failed' AND starting_until>0 AND starting_until<=? THEN 'timeout' ELSE publish_stage END WHERE id=? AND state='ready'`, state, state, time.Now().UnixNano(), j.ID); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE demo_apps SET active_job_id='' WHERE demo_id=? AND active_job_id=?`, d.ID, j.ID); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
+}

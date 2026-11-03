@@ -774,6 +774,9 @@ func shapeMatches(existing, want registry.Route) bool {
 // it would cost the fleet the backfill and buy nothing.
 func shapeMismatch(existing, want registry.Route) string {
 	switch {
+	case existing.DemoID != want.DemoID || existing.DemoHost != want.DemoHost || existing.DemoLifetime != want.DemoLifetime || existing.DemoExpiresAt != want.DemoExpiresAt:
+		return "demo identity differs"
+
 	case existing.Backing != "":
 		return fmt.Sprintf("backing %q (box-scoped, not expressible in a record)", existing.Backing)
 	case existing.Tunnel != "":

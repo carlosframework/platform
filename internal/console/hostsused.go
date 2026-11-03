@@ -562,6 +562,11 @@ func recordUse(rec provision.Record) provision.HostUse {
 func (s *Server) createRecordMarked(ctx context.Context, rec provision.Record) error {
 	defer s.lockApp(rec.Account, rec.App)() // record writes hold the app lock (recordlock.go)
 	defer s.lockHostname(rec.Host)()
+	return s.createRecordMarkedLocked(ctx, rec)
+}
+
+// createRecordMarkedLocked shares the ordinary create checks under both locks.
+func (s *Server) createRecordMarkedLocked(ctx context.Context, rec provision.Record) error {
 	// The regional recheck (spec §6.3): a regional claim written since the
 	// door's first check refuses the create before anything is marked.
 	if err := s.regionalRecheck(ctx, rec); err != nil {

@@ -90,6 +90,12 @@ func (s *Server) apiAccountAppSaying(w http.ResponseWriter, r *http.Request, has
 		http.NotFound(w, r)
 		return "", nil, "", false
 	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		if ref := s.demoMutationRefusal(acct, app); ref != nil {
+			jsonError(w, ref.Status, ref.Msg)
+			return "", nil, "", false
+		}
+	}
 	s.writePlanWarnings(w, r, p, acct) // plans 4a, as apiPrincipalAccount
 	return auditActor(p, acct), acct, app, true
 }

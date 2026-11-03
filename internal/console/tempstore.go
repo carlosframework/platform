@@ -137,7 +137,7 @@ WHERE account_id = ? AND app = ? AND expires_at > 0 AND deleted_at = 0`,
 // KeepApp makes a live temporary app permanent (`carlos apps keep`).
 func (s *Store) claimRawKeepApp(accountID int64, app string) (bool, error) {
 	return s.changed(`UPDATE apps SET expires_at = 0
-WHERE account_id = ? AND app = ? AND expires_at > 0 AND deleted_at = 0 AND restoring = 0`, accountID, app)
+WHERE account_id = ? AND app = ? AND expires_at > 0 AND deleted_at = 0 AND restoring = 0 AND demo_id = ''`, accountID, app)
 }
 
 // SetAppExpiry moves a live temporary app's expiry (`carlos apps ttl`). It
@@ -145,7 +145,7 @@ WHERE account_id = ? AND app = ? AND expires_at > 0 AND deleted_at = 0 AND resto
 // app temporary (spec §3).
 func (s *Store) claimRawSetAppExpiry(accountID int64, app string, expiresAt time.Time) (bool, error) {
 	return s.changed(`UPDATE apps SET expires_at = ?
-WHERE account_id = ? AND app = ? AND expires_at > 0 AND deleted_at = 0 AND restoring = 0`,
+WHERE account_id = ? AND app = ? AND expires_at > 0 AND deleted_at = 0 AND restoring = 0 AND demo_id = ''`,
 		expiresAt.Unix(), accountID, app)
 }
 

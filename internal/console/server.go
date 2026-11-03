@@ -982,6 +982,8 @@ type Config struct {
 
 // Server is the console's http.Handler.
 type Server struct {
+	demoTransport http.RoundTripper
+
 	demoAdmission demoAdmissionCache
 	demoStatus    demoStatusLimiter
 	demoJobs      demoJobHub
@@ -4266,6 +4268,12 @@ func (s *Server) accountApp(w http.ResponseWriter, r *http.Request) (addr, raw s
 		s.renderMessage(w, r, http.StatusNotFound, "Not found", "No such app here.")
 		return "", "", nil, "", "", false
 	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		if ref := s.demoMutationRefusal(acct, app); ref != nil {
+			jsonError(w, ref.Status, ref.Msg)
+			return "", "", nil, "", "", false
+		}
+	}
 	return addr, raw, acct, role, app, true
 }
 
@@ -5364,7 +5372,7 @@ func (s *Server) claimNamePrefixes(ctx context.Context, acct *Account, name stri
 // §3, so any object under the prefix refuses), and inserts the row with its
 // expiry in the same statement that claims the name.
 func (s *Server) claimAppWith(ctx context.Context, acct *Account, name, addr, placement string, ownerClaim bool, rq regionReq, expiresAt time.Time) (outcome claimOutcome, placed string, held *apexHold) {
-	if s.cfg.Demo.Enabled && (acct.Sqid == s.cfg.Demo.Account || placement == "fleet/"+s.cfg.Demo.Fleet) {
+	if s.cfg.Demo.Account != "" && acct.Sqid == s.cfg.Demo.Account || s.cfg.Demo.Fleet != "" && placement == "fleet/"+s.cfg.Demo.Fleet {
 		return claimReserved, "", nil
 	}
 	if !release.ValidApp(name) {

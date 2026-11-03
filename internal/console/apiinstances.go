@@ -1664,6 +1664,10 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 			"invalid host — an instance host is one DNS label followed by ."+m.Domain)
 		return
 	}
+	if s.demoDomainReserved(host) {
+		jsonError(w, http.StatusConflict, demoCopy["DEMO-POLICY"])
+		return
+	}
 	// A temporary app serves one static site at its own platform address
 	// (spec §4, ruling 5): anything else is estate an automatic purge would
 	// have to tear down, or a host outside what its expiry drops.
@@ -1793,6 +1797,10 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	if err != nil {
 		log.Printf("console: api instances create %s/%s: check placement: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway, "could not check this app's placement")
+		return
+	}
+	if s.cfg.Demo.Fleet != "" && placed == "fleet/"+s.cfg.Demo.Fleet {
+		jsonError(w, http.StatusConflict, demoCopy["DEMO-POLICY"])
 		return
 	}
 	// The app's region is the default for a create that names none

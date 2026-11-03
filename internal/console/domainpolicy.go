@@ -64,7 +64,7 @@ func (p hostPolicy) String() string {
 // and reserved wins where the two overlap (a tunnel host under a
 // CONSOLE_DENY_DOMAINS entry stays reserved).
 func (s *Server) domainHostPolicy(host, account string) hostPolicy {
-	if slices.Contains(s.consoleHosts(), host) {
+	if s.demoDomainReserved(host) || slices.Contains(s.consoleHosts(), host) {
 		return hostReserved
 	}
 	// provision.SidecarSuffix names a sidecar process, never a hostname

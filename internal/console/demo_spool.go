@@ -140,7 +140,7 @@ func (s *Server) acceptDemoResult(ctx context.Context, j demobuild.Job, result d
 			}
 			state = "ready"
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE demo_jobs SET state=?,result=?,spool_path=?,binary_sha256=?,binary_size=?,result_hash=? WHERE id=?`, state, raw, path, digest, size, hash, j.ID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE demo_jobs SET state=?,result=?,spool_path=?,binary_sha256=?,binary_size=?,result_hash=?,starting_until=CASE WHEN ?='ready' THEN ? ELSE 0 END WHERE id=?`, state, raw, path, digest, size, hash, state, min(time.Now().Add(demoStartWindow).UnixNano(), time.Unix(life.ExpiresAt, 0).UnixNano()), j.ID); err != nil {
 			return err
 		}
 		if state == "failed" {

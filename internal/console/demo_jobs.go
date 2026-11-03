@@ -29,6 +29,7 @@ type demoJobHub struct {
 	mu       sync.Mutex
 	peers    map[string]*demoPeer
 	observed map[string]uint64
+	publish  sync.Mutex
 	dispatch sync.Mutex
 	wake     chan struct{}
 }
@@ -56,7 +57,7 @@ func (s *Store) migrateDemoJobs() error {
 		return err
 	}
 	for _, column := range []struct{ name, ddl string }{
-		{"spool_path", "TEXT NOT NULL DEFAULT ''"}, {"binary_sha256", "TEXT NOT NULL DEFAULT ''"}, {"binary_size", "INTEGER NOT NULL DEFAULT 0"},
+		{"publish_stage", "TEXT NOT NULL DEFAULT ''"}, {"starting_until", "INTEGER NOT NULL DEFAULT 0"}, {"spool_path", "TEXT NOT NULL DEFAULT ''"}, {"binary_sha256", "TEXT NOT NULL DEFAULT ''"}, {"binary_size", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		var n int
 		if err := s.db.QueryRow(`SELECT count(*) FROM pragma_table_info('demo_jobs') WHERE name=?`, column.name).Scan(&n); err != nil {
@@ -457,8 +458,11 @@ func (s *Server) RunDemoJobs(ctx context.Context, watch *release.ChangeWatch) {
 		if err := s.ObserveDemoJobs(ctx, watch); err != nil {
 			log.Printf("console: demo changes: %v", err)
 		}
+		if err := s.publishReadyDemos(ctx); err != nil {
+			log.Printf("console: demo publication: %v", err)
+		}
 		var next sql.NullInt64
-		err := s.store.db.QueryRowContext(ctx, `SELECT min(CASE state WHEN 'queued' THEN deadline ELSE result_by END) FROM demo_jobs WHERE state IN ('queued','picked')`).Scan(&next)
+		err := s.store.db.QueryRowContext(ctx, `SELECT min(CASE state WHEN 'queued' THEN deadline WHEN 'ready' THEN ? ELSE result_by END) FROM demo_jobs WHERE state IN ('queued','picked','ready')`, time.Now().Add(time.Second).UnixNano()).Scan(&next)
 		var timer *time.Timer
 		var due <-chan time.Time
 		if err == nil && next.Valid {

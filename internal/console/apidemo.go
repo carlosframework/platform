@@ -28,17 +28,21 @@ import (
 // DEMO-LIVE-LIMIT uses a read-only pre-check before spending an attempt and
 // a five-minute retry; ReserveDemo still enforces the ceiling transactionally.
 var demoCopy = map[string]string{
-	"DEMO-POLICY":       "This demo cannot start because its required restrictions could not be verified.",
-	"DEMO-CONFIG":       "Demo settings are incomplete or inconsistent. Check the holding account, fleet and domain.",
-	"DEMO-CREATE-LIMIT": "The daily demo creation limit has been reached. Try again after 24 hours.",
-	"DEMO-LIVE-LIMIT":   "All demo places are in use. Existing demos are kept. Try again later.",
-	"DEMO-TOKEN":        "This demo credential is invalid or no longer available.",
-	"DEMO-UPDATE":       "A build is already active or this demo has used its update limit. Updates do not extend expiry.",
-	"DEMO-BUILD":        "Demo builds are unavailable. Try again later.",
-	"DEMO-SOURCE":       "Send a gzip tarball no larger than 5,000,000 bytes within 30 seconds.",
-	"DEMO-CLAIM-LATER":  "Claiming is not available yet.",
-	"DEMO-STATUS-LIMIT": "Status requests are too frequent. Try again in two seconds.",
-	"DEMO-NOT-FOUND":    "This demo job is not available.",
+	"DEMO-POLICY":         "This operation is not available for anonymous demos. Their restrictions and 24-hour expiry cannot be changed.",
+	"DEMO-CONFIG":         "Demo settings are incomplete or inconsistent. Check the holding account, fleet and domain.",
+	"DEMO-CREATE-LIMIT":   "The daily demo creation limit has been reached. Try again after 24 hours.",
+	"DEMO-LIVE-LIMIT":     "All demo places are in use. Existing demos are kept. Try again later.",
+	"DEMO-TOKEN":          "This demo credential is invalid or no longer available.",
+	"DEMO-UPDATE":         "A build is already active or this demo has used its update limit. Updates do not extend expiry.",
+	"DEMO-BUILD":          "Demo builds are unavailable. Try again later.",
+	"DEMO-BUILD-STARTING": "The demo is starting.",
+	"DEMO-BUILD-LIVE":     "The demo is live.",
+	"DEMO-BUILD-FAILED":   "The demo could not start. Submit another update with the same token.",
+	"DEMO-BUILD-TIMEOUT":  "The demo did not become ready within 60 seconds. Submit another update with the same token.",
+	"DEMO-SOURCE":         "Send a gzip tarball no larger than 5,000,000 bytes within 30 seconds.",
+	"DEMO-CLAIM-LATER":    "Claiming is not available yet.",
+	"DEMO-STATUS-LIMIT":   "Status requests are too frequent. Try again in two seconds.",
+	"DEMO-NOT-FOUND":      "This demo job is not available.",
 }
 
 // DemoConfigError is shared with console startup so operator copy stays here.
@@ -495,6 +499,8 @@ func (s *Server) handleDemoStatus(w http.ResponseWriter, r *http.Request) {
 			state = "building"
 		} else if row.State == "ready" {
 			state = "starting"
+		} else if row.State == "published" {
+			state = "live"
 		}
 		return nil
 	}); err != nil {
@@ -502,7 +508,26 @@ func (s *Server) handleDemoStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	diagnostics, truncated := demoResultDiagnosticStatus(row.Result)
-	_ = json.NewEncoder(w).Encode(map[string]any{"jobID": id, "status": state, "diagnostics": diagnostics, "diagnosticsTruncated": truncated})
+	response := map[string]any{"jobID": id, "status": state, "diagnostics": diagnostics, "diagnosticsTruncated": truncated}
+	if row.State == "ready" || row.State == "published" || len(row.Result) > 0 {
+		response["version"] = demoVersion(row.Job)
+	}
+	switch state {
+	case "starting":
+		response["message"] = demoCopy["DEMO-BUILD-STARTING"]
+	case "live":
+		response["message"] = demoCopy["DEMO-BUILD-LIVE"]
+	case "failed":
+		response["message"] = demoCopy["DEMO-BUILD-FAILED"]
+		var stage string
+		if err := s.store.db.QueryRowContext(r.Context(), `SELECT publish_stage FROM demo_jobs WHERE id=?`, id).Scan(&stage); err == nil && stage == "timeout" {
+			response["message"] = demoCopy["DEMO-BUILD-TIMEOUT"]
+		}
+	}
+	if state == "live" {
+		response["url"] = "https://" + row.Job.Host + "/"
+	}
+	_ = json.NewEncoder(w).Encode(response)
 
 }
 

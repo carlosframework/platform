@@ -781,6 +781,12 @@ const placeInstancesFailed = "could not update this app's instances — try agai
 // A console with no deployment bucket configured (cfg.Releases == nil)
 // refuses the whole request: it has no records to stamp.
 func (s *Server) placeAppTarget(ctx context.Context, acct *Account, app, target string) (status int, errMsg string) {
+	if ref := s.demoMutationRefusal(acct, app); ref != nil {
+		return ref.Status, ref.Msg
+	}
+	if s.cfg.Demo.Fleet != "" && target == "fleet/"+s.cfg.Demo.Fleet {
+		return http.StatusConflict, demoCopy["DEMO-POLICY"]
+	}
 	// apps place is cut once the hostname history is active or invalidated
 	// (nearest-region never-reuse spec §5): S3, before the temporary-app
 	// check, the registry or any write. A placement change on an existing

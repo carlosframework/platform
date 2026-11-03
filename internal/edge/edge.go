@@ -18,6 +18,7 @@ package edge
 
 import (
 	"github.com/carlosframework/platform/internal/cliflag"
+	"github.com/carlosframework/platform/internal/demo"
 
 	"bufio"
 	"bytes"
@@ -113,7 +114,8 @@ type Activator interface {
 // its backend. The host→backend map is swapped atomically, so reloads and
 // zero-downtime deploys never drop a live connection.
 type Edge struct {
-	reg *registry.Registry
+	demo demo.Config
+	reg  *registry.Registry
 	// hold is this Edge's local-upstream hold settings (localhold.go), set
 	// before the startup Reload and read by it.
 	hold      localHold
@@ -556,7 +558,7 @@ func New(reg *registry.Registry, act Activator) (*Edge, error) {
 // newEdge is New with the local-upstream hold settings given, so a test can
 // shorten or turn off a hold on its own Edge without touching a global.
 func newEdge(reg *registry.Registry, act Activator, hold localHold) (*Edge, error) {
-	e := &Edge{reg: reg, act: act, hold: hold, gate: gate.New(), probers: newProberSet(hold), gzipOn: gzipEnabled(), guard: guardModeFromEnv(os.Getenv), steeringHost: steeringProbeHostFromEnv(), appsDomain: appsDomainFromEnv(),
+	e := &Edge{demo: demoEdgeConfig(), reg: reg, act: act, hold: hold, gate: gate.New(), probers: newProberSet(hold), gzipOn: gzipEnabled(), guard: guardModeFromEnv(os.Getenv), steeringHost: steeringProbeHostFromEnv(), appsDomain: appsDomainFromEnv(),
 		lbHealth: lbHealthFromEnv(os.Getenv, act), rateMode: rateModeFromEnv(), rateLimiter: ratelimit.NewLimiter(time.Now, 100_000),
 		planLimiter: ratelimit.NewLimiter(time.Now, 100_000), burst: newBurstLimiter(time.Now), notices: newBurstNotices(),
 		held: newHeldSet(DefaultHeldConfig)}
@@ -909,7 +911,7 @@ func (e *Edge) Reload() error {
 		// structural guarantee that survives a future arm, column or
 		// placement finding the row: no map entry, so no proxy; and no map
 		// entry means Allowed says no, so no ACME issuance either.
-		if t.IsSidecar() {
+		if t.IsSidecar() || !e.demoRouteOK(t.Host, t) {
 			continue
 		}
 		// Only serve ready routes: a 'creating'/'failed' entry has no working
@@ -1319,6 +1321,7 @@ func (e *Edge) Reload() error {
 		}
 	}
 	e.foldRegional(m, routes, regionalRows)
+	e.filterDemoRoutes(m, routes)
 	// Refusals hold through every fold above: last, so nothing re-adds them.
 	refusedHosts(m, verdict.Refused)
 	// Fleet channel auth and the door's tenancy map, read before the routes
@@ -1658,7 +1661,7 @@ func (e *Edge) servesExactly(host string) bool {
 }
 
 func (e *Edge) lookupUpstream(host string) (upstream, bool) {
-	return lookupIn(e.current(), host)
+	return e.lookupDemoAware(e.current(), host)
 }
 
 // lookupUpstreamPath resolves a request: the hostname exactly as
@@ -1714,7 +1717,7 @@ func (e *Edge) lookupUpstream(host string) (upstream, bool) {
 // the path-routing branch. Nothing in the app has to know which it is.
 func (e *Edge) lookupUpstreamPath(host, urlPath string) (upstream, bool) {
 	m := e.current()
-	up, ok := lookupIn(m, host)
+	up, ok := e.lookupDemoAware(m, host)
 	// A regional entry (#447) never selects by path: regionalGate decides
 	// on the request's Host, before any path is selected.
 	if !ok || up.paths == nil || up.regional != regionalNone {
@@ -4592,7 +4595,7 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 		w.refresh()
 		go w.run()
 		log.Printf("edge: wildcard certs on (static %v, apps domain %q, delegation zone %q)",
-			splitDomains(os.Getenv("CARLOS_WILDCARD_DOMAINS")), os.Getenv("PLATFORM_APPS_DOMAIN"), w.delegationZone)
+			demoWildcardDomains(os.Getenv), os.Getenv("PLATFORM_APPS_DOMAIN"), w.delegationZone)
 	}
 	// Cert warm (#299 stage 3, certwarm.go): the platform ORDERS and RENEWS
 	// custom domains' certs instead of waiting for a visitor's handshake.
