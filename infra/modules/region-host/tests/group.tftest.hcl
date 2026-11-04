@@ -359,6 +359,40 @@ run "private_subnets" {
   }
   expect_failures = [aws_security_group.group]
 }
+run "implicit_main_route_table" {
+  command = plan
+  override_data {
+    target = data.aws_route_tables.group_explicit
+    values = { ids = [] }
+  }
+  override_data {
+    target = data.aws_route_table.group_main
+    values = { id = "rtb-0000000000000main" }
+  }
+  assert {
+    condition     = alltrue([for table in data.aws_route_table.group : table.route_table_id == "rtb-0000000000000main"])
+    error_message = "a subnet with no explicit association must use the VPC's main route table"
+  }
+}
+run "explicit_route_table" {
+  command = plan
+  override_data {
+    target = data.aws_route_tables.group_explicit["eu-west-1a"]
+    values = { ids = ["rtb-00000000000000001"] }
+  }
+  override_data {
+    target = data.aws_route_tables.group_explicit["eu-west-1b"]
+    values = { ids = [] }
+  }
+  override_data {
+    target = data.aws_route_table.group_main
+    values = { id = "rtb-0000000000000main" }
+  }
+  assert {
+    condition     = data.aws_route_table.group["eu-west-1a"].route_table_id == "rtb-00000000000000001" && data.aws_route_table.group["eu-west-1b"].route_table_id == "rtb-0000000000000main"
+    error_message = "an explicit subnet association wins over the main route table"
+  }
+}
 run "wrong_vpc_target_group" {
   command = plan
   override_data {

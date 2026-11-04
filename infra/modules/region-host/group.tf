@@ -58,10 +58,29 @@ data "aws_subnets" "group" {
   }
 }
 
+# A subnet with no explicit route table association (every default-VPC
+# subnet) uses the VPC's main table, which a subnet-id lookup never finds.
+data "aws_route_tables" "group_explicit" {
+  for_each = local.group_enabled ? var.group_zones : {}
+  vpc_id   = var.vpc_id
+  filter {
+    name   = "association.subnet-id"
+    values = [each.value.subnet_id]
+  }
+}
+
+data "aws_route_table" "group_main" {
+  count  = local.group_enabled ? 1 : 0
+  vpc_id = var.vpc_id
+  filter {
+    name   = "association.main"
+    values = ["true"]
+  }
+}
+
 data "aws_route_table" "group" {
-  for_each  = local.group_enabled ? var.group_zones : {}
-  subnet_id = each.value.subnet_id
-  vpc_id    = var.vpc_id
+  for_each       = local.group_enabled ? var.group_zones : {}
+  route_table_id = length(data.aws_route_tables.group_explicit[each.key].ids) > 0 ? data.aws_route_tables.group_explicit[each.key].ids[0] : data.aws_route_table.group_main[0].id
 }
 
 data "aws_lb" "group" {
