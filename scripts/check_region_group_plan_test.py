@@ -180,6 +180,29 @@ class GateTests(unittest.TestCase):
                 document = json.loads((GATE.parent / 'testdata/region-group-plan' / name).read_text())
                 self.gate(document, expected)
 
+    def test_tofu_1_12_identity_fields(self):
+        # Both fixtures come from a real OpenTofu 1.12.5 saved plan (fake account and ids).
+        self.gate(self.fixture('tofu-1.12-identity.json'), 0)
+        replace = self.fixture('tofu-1.12-fixed-replace.json')
+        refused = self.gate(replace, 1).stderr
+        self.assertIn('aws_instance.host', refused)
+        for row in replace['resource_changes']:
+            for key in ['before_identity', 'after_identity']:
+                row['change'].pop(key, None)
+        self.assertEqual(refused, self.gate(replace, 1).stderr)
+        identity = {'account_id': '123456789012', 'id': 'i-fixed', 'region': 'eu-west-1'}
+        update = resource(before={'id': 'i-fixed', 'user_data': 'old'},
+                          after={'id': 'i-fixed', 'user_data': 'new'})
+        update['change'].update(before_identity=identity, after_identity=identity)
+        result = self.gate(plan(update), 1)
+        self.assertIn('fixed box resources cannot be changed', result.stderr)
+        for value in ['i-fixed', ['i-fixed'], True]:
+            with self.subTest(identity=value):
+                noop = resource(before={'id': 'i-fixed'}, after={'id': 'i-fixed'},
+                                actions=['no-op'])
+                noop['change']['after_identity'] = value
+                self.gate(plan(noop), 1)
+
     def test_fixed_updates_and_targeted_closure(self):
         for attr in ['user_data', 'instance_type', 'iam_instance_profile', 'root_block_device']:
             with self.subTest(attr=attr):

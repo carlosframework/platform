@@ -21,8 +21,12 @@ RULES = {'aws_security_group_rule', 'aws_vpc_security_group_ingress_rule',
          'aws_vpc_security_group_egress_rule'}
 HOST_IAM = {'aws_iam_role', 'aws_iam_instance_profile', 'aws_iam_role_policy',
             'aws_iam_role_policy_attachment', 'aws_iam_policy', 'aws_iam_policy_attachment'}
+# OpenTofu 1.12 adds each resource's provider identity (id, ARN, account,
+# region). It repeats values already in before and after, so the gate checks
+# its shape and otherwise ignores it.
+IDENTITY_FIELDS = {'before_identity', 'after_identity'}
 CHANGE_FIELDS = {'actions', 'before', 'after', 'after_unknown', 'before_sensitive',
-                 'after_sensitive', 'replace_paths', 'importing', 'generated_config'}
+                 'after_sensitive', 'replace_paths', 'importing', 'generated_config'} | IDENTITY_FIELDS
 ACTIONS = [['no-op'], ['create'], ['read'], ['update'], ['delete'],
            ['delete', 'create'], ['create', 'delete']]
 DISPOSABLE = {('aws_eip', 'public'), ('aws_lb', 'nlb'), ('aws_security_group', 'nlb'),
@@ -96,7 +100,8 @@ def parse_resource(row):
             not isinstance(change['after_unknown'], (dict, bool)) or
             change['actions'] not in ACTIONS or
             any(value is not None and not isinstance(value, dict)
-                for value in (change['before'], change['after'])) or
+                for value in [change['before'], change['after']] +
+                [change.get(key) for key in IDENTITY_FIELDS]) or
             change.get('importing') is not None or change.get('generated_config') is not None):
         raise Refused(UNKNOWN % address)
     actions, before, after = change['actions'], change['before'], change['after']
