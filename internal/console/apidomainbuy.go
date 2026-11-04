@@ -37,7 +37,7 @@ func (s *Server) domainBuyAPIGate(w http.ResponseWriter, r *http.Request) (strin
 
 func (s *Server) checkDomainBuy(ctx context.Context, acct *Account, name, country string) (domainreg.Quote, *doorRefusal) {
 	if country != "" && (len(country) != 2 || country[0] < 'A' || country[0] > 'Z' || country[1] < 'A' || country[1] > 'Z') {
-		return domainreg.Quote{}, &doorRefusal{http.StatusUnprocessableEntity, domainBuyCopy["contactError"]}
+		return domainreg.Quote{}, &doorRefusal{Status: http.StatusUnprocessableEntity, Msg: domainBuyCopy["contactError"]}
 	}
 	if country == "" {
 		c, _, err := s.store.DomainContact(acct.ID)

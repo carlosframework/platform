@@ -104,20 +104,20 @@ func refuseUnread(w http.ResponseWriter, status int, msg string) {
 // declared image size within the limit. It returns the processes.
 func rootfsMetaRefusal(meta shipMeta) (map[string]release.Process, *doorRefusal) {
 	if len(meta.Capabilities) > 0 {
-		return nil, &doorRefusal{http.StatusBadRequest, release.ErrRootfsCapabilities.Error()}
+		return nil, &doorRefusal{Status: http.StatusBadRequest, Msg: release.ErrRootfsCapabilities.Error()}
 	}
 	procs, err := release.DecodeProcesses(meta.Processes)
 	if err == nil {
 		err = release.ValidateProcesses(procs)
 	}
 	if err != nil {
-		return nil, &doorRefusal{http.StatusBadRequest, err.Error()}
+		return nil, &doorRefusal{Status: http.StatusBadRequest, Msg: err.Error()}
 	}
 	if meta.RootfsSize <= 0 {
-		return nil, &doorRefusal{http.StatusBadRequest, "the request does not say how large the rootfs image is, so nothing was read. update carlos and ship again"}
+		return nil, &doorRefusal{Status: http.StatusBadRequest, Msg: "the request does not say how large the rootfs image is, so nothing was read. update carlos and ship again"}
 	}
 	if meta.RootfsSize > apiShipMaxBytesRootfs {
-		return nil, &doorRefusal{http.StatusRequestEntityTooLarge, "the rootfs image is over 2 GiB, the most one release can carry. make the image smaller and ship again"}
+		return nil, &doorRefusal{Status: http.StatusRequestEntityTooLarge, Msg: "the rootfs image is over 2 GiB, the most one release can carry. make the image smaller and ship again"}
 	}
 	return procs, nil
 }
@@ -370,9 +370,9 @@ func (s *Server) fixFirstRootfsKind(ctx context.Context, acct *Account, m *relea
 	}
 	log.Printf("console: api ship %s/%s %s: first kind: %v", acct.Sqid, m.App, m.Version, err)
 	if msg, ok := shipKindConflict(err); ok {
-		return &doorRefusal{http.StatusConflict, msg}
+		return &doorRefusal{Status: http.StatusConflict, Msg: msg}
 	}
-	return &doorRefusal{http.StatusServiceUnavailable, shipKindUnchecked}
+	return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: shipKindUnchecked}
 }
 
 // fixFirstRootfsKindLocked is fixFirstRootfsKind's part under the app

@@ -89,6 +89,7 @@ func TestSeedsAndSidecarsAreNeverStampedHA(t *testing.T) {
 	f := newFromFixture(t, 1)
 	f.fx.srv.cfg.HomeRegion = "ie"
 	f.fx.srv.cfg.HARegions = []string{"ie"}
+	createCapacityEvidence(t, f.fx.srv, "allow", nil)
 	rec := f.copy(t, fromBody)
 	if rec.HA {
 		t.Fatal("a --from copy was stamped HA")
@@ -104,6 +105,7 @@ func TestSeedsAndSidecarsAreNeverStampedHA(t *testing.T) {
 	fx, token := instanceFixture(t, "code-ha-sidecar")
 	fx.srv.cfg.HomeRegion = "ie"
 	fx.srv.cfg.HARegions = []string{"ie"}
+	createCapacityEvidence(t, fx.srv, "allow", func(m map[string]any) { m["named_pools"] = []string{"tito"} })
 	m := titoSidecarManifest()
 	m.Regions = nil
 	enableSidecars(t, fx, "titogo", m)
@@ -209,6 +211,7 @@ func TestImportUploadAndStoppedRefusedInHARegion(t *testing.T) {
 func TestStaticRecordIsNotStampedAndDoesNotBlockAMove(t *testing.T) {
 	w := newOfflineWorld(t, oneEach...)
 	w.fx.srv.cfg.HARegions = []string{"ie"}
+	createCapacityEvidence(t, w.fx.srv, "allow", nil)
 	const staticHost = "site.shop.example.com"
 	u := instancesURL(w.fx, "bab", "shop")
 	if c, _, out := rawReq(t, http.MethodPost, u, w.token, `{"host":"`+staticHost+`","kind":"static","region":"ie"}`); c != http.StatusCreated {

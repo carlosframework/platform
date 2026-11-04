@@ -48,17 +48,17 @@ func (s *Server) seedRegionReady(ctx context.Context, region string, oneBox bool
 	}
 	if err != nil {
 		log.Printf("console: seeds floor: %v", err)
-		return &doorRefusal{http.StatusServiceUnavailable, "could not read the seeds floor. Try again."}
+		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: "could not read the seeds floor. Try again."}
 	}
 	if floor == nil {
-		return &doorRefusal{http.StatusConflict, "This deployment has no seeds floor yet. An operator publishes it with carlos system seeds-floor publish."}
+		return &doorRefusal{Status: http.StatusConflict, Msg: "This deployment has no seeds floor yet. An operator publishes it with carlos system seeds-floor publish."}
 	}
 	minProtocol := max(seeds.RequiredProtocol, floor.Min)
 	name := s.homeRegionOut(region)
 	if name == "" {
 		name = "the home region"
 	}
-	unconfirmed := &doorRefusal{http.StatusServiceUnavailable, fmt.Sprintf("could not confirm every box in %s. Try again in a minute.", name)}
+	unconfirmed := &doorRefusal{Status: http.StatusServiceUnavailable, Msg: fmt.Sprintf("could not confirm every box in %s. Try again in a minute.", name)}
 	snap, err := s.liveEdges(ctx)
 	if err != nil || !snap.EvidenceComplete() {
 		if err != nil {
@@ -86,10 +86,10 @@ func (s *Server) seedRegionReady(ctx context.Context, region string, oneBox bool
 		return unconfirmed
 	}
 	if oneBox && len(inRegion) > 1 {
-		return &doorRefusal{http.StatusConflict, fmt.Sprintf("%s has more than one box. An import needs a region with one box for now.", name)}
+		return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf("%s has more than one box. An import needs a region with one box for now.", name)}
 	}
 	if len(below) > 0 {
-		return &doorRefusal{http.StatusConflict, fmt.Sprintf("%s in %s are below the seeds floor. Roll the platform there, then publish the seeds floor again.", boxList(below), name)}
+		return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf("%s in %s are below the seeds floor. Roll the platform there, then publish the seeds floor again.", boxList(below), name)}
 	}
 	// The platform's own heartbeats, the set complete() vouched for. Never
 	// systemBoxes: it appends every customer fleet's heartbeats, and a fleet
@@ -141,10 +141,10 @@ func (s *Server) seedRegionReady(ctx context.Context, region string, oneBox bool
 		}
 	}
 	if len(flat) > 0 {
-		return &doorRefusal{http.StatusConflict, fmt.Sprintf("%s in %s do not run instances nested yet. A seeded instance needs every box there nested.", boxList(flat), name)}
+		return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf("%s in %s do not run instances nested yet. A seeded instance needs every box there nested.", boxList(flat), name)}
 	}
 	if len(claimed) > 0 {
-		return &doorRefusal{http.StatusConflict, fmt.Sprintf("%s in %s run with claim control on. Seeded instances are not supported there yet.", boxList(claimed), name)}
+		return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf("%s in %s run with claim control on. Seeded instances are not supported there yet.", boxList(claimed), name)}
 	}
 	return nil
 }
@@ -153,7 +153,7 @@ func (s *Server) seedRegionReady(ctx context.Context, region string, oneBox bool
 // control on. The --from door also gives it for a source whose claim could
 // not be read, which seedRegionReady's own check makes unreachable today.
 func seedClaimConsoleRefusal() *doorRefusal {
-	return &doorRefusal{http.StatusConflict, "This console runs with claim control on. Seeded instances are not supported here yet."}
+	return &doorRefusal{Status: http.StatusConflict, Msg: "This console runs with claim control on. Seeded instances are not supported here yet."}
 }
 
 // boxList is the refusals' box names: sorted, comma-joined.

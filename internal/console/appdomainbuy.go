@@ -98,7 +98,7 @@ func (s *Server) domainBuyBrowserGate(w http.ResponseWriter, r *http.Request) (s
 		return "", "", nil, "", false
 	}
 	if !s.allowDomains(Principal{Kind: PrincipalUser, Address: addr}, time.Now()) {
-		s.renderDoorRefusal(w, r, &doorRefusal{429, domainBuyCopy["rate"]})
+		s.renderDoorRefusal(w, r, &doorRefusal{Status: 429, Msg: domainBuyCopy["rate"]})
 		return "", "", nil, "", false
 	}
 	w.Header().Set("Cache-Control", "no-store")

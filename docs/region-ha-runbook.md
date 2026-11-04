@@ -2,6 +2,24 @@
 
 This page is for operators of a deployment that runs region HA (`CARLOS_REGION_HA=1`). It covers the settings a box needs and the jobs the platform leaves to an operator. The design is in `docs/superpowers/specs/2026-10-26-region-ha-without-claims-design.md`.
 
+## P2b-1 capacity admission
+
+New creates in an HA region need a box with room. A 503 response tells you to retry after 60 seconds. Missing evidence pauses creates. It does not report zero capacity. Existing instances can still wake.
+
+Roll the boxes. Verify their admission reports before enabling the capacity check. Keep the home placement empty. Set the configured region codes and data coordinates on the console.
+
+Named-pool creates need a serving box that reports membership of the requested pool. Older boxes do not report this evidence. If no box confirms capacity and evidence is missing, the create returns 503 because capacity is unknown. Nothing is created. Shared-pool creates use the existing shared-pool reports.
+
+- `CONSOLE_HA_CAPACITY_CONFIG`: JSON, 64 KiB maximum, 200 fixed references maximum.
+- `v`: `1`.
+- `regions`: canonical region code → `aws_region`, `data_bucket`, `data_bucket_region`.
+- `fixed_boxes`: exact box reference → `region_code`, `instance_id`.
+- `Retry-After`: `60`.
+- Observation interval: 60 s; pass deadline: 45 s; expiry from pass start: 120 s.
+- Observation limits: 200 edges, 200 recent status reports, 1000 raw status entries.
+- `CARLOS_REGION_METRICS=cloudwatch`.
+- T0 first edges publication after upgrade: 1 PUT + 1 index bump per box, once.
+
 ## Settings in host.env
 
 A fixed box is one you created by hand, not through Auto Scaling. It reads its region HA settings from root-owned `/etc/carlos/host.env`, mode 0600. The region-host module does not write that file. Write the lines, then restart `carlos-edge.service` on one box at a time. A restart costs about 1 to 11 seconds of held or refused requests on that box.

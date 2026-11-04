@@ -100,13 +100,13 @@ func seedCommonRefusal(kind string, addrs []string, role string, replicas []stri
 
 // seedOrdinaryRefusal is SD-N36, the shape rule's answer.
 func seedOrdinaryRefusal() *doorRefusal {
-	return &doorRefusal{http.StatusBadRequest, "a seeded instance is an ordinary instance. Drop --kind, --addr and --role."}
+	return &doorRefusal{Status: http.StatusBadRequest, Msg: "a seeded instance is an ordinary instance. Drop --kind, --addr and --role."}
 }
 
 // seedNoDataRefusal is both doors' answer on a console with no data bucket
 // for seeds.
 func seedNoDataRefusal() *doorRefusal {
-	return &doorRefusal{http.StatusServiceUnavailable, "this console has no data bucket set up, so it cannot create a seeded instance."}
+	return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: "this console has no data bucket set up, so it cannot create a seeded instance."}
 }
 
 // seedPlacementRefusal is both seed doors' placement rule: the platform
@@ -116,7 +116,7 @@ func seedPlacementRefusal(c seedCreate) *doorRefusal {
 		return demoDataRefusal()
 	}
 	if c.placed != "" || c.m.Pool != "" {
-		return &doorRefusal{http.StatusConflict, fmt.Sprintf("%s places its instances in a pool or on a fleet, so it cannot take a seeded instance.", c.app)}
+		return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf("%s places its instances in a pool or on a fleet, so it cannot take a seeded instance.", c.app)}
 	}
 	return nil
 }
@@ -137,9 +137,9 @@ func (s *Server) refuseSeededEnvironment(w http.ResponseWriter) {
 // review F6), the sentence that says so and what to do.
 func seedStoreTakenRefusal(env, app string, store *objstore.Record) *doorRefusal {
 	if bucket := storeBucketName(store); bucket != "" {
-		return &doorRefusal{http.StatusConflict, fmt.Sprintf("environment %s already has a store (%s). A seeded instance needs a new, empty one.", env, bucket)}
+		return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf("environment %s already has a store (%s). A seeded instance needs a new, empty one.", env, bucket)}
 	}
-	return &doorRefusal{http.StatusConflict, fmt.Sprintf("environment %s is already used by another instance of %s. A seeded instance gets a new environment named after its host, so choose another host.", env, app)}
+	return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf("environment %s is already used by another instance of %s. A seeded instance gets a new environment named after its host, so choose another host.", env, app)}
 }
 
 // seedSiblingApexReason is the sentence both seed doors speak when an app
@@ -189,7 +189,7 @@ func (s *Server) seedStoreRefusal(ctx context.Context, c seedCreate, seedID, fai
 	rec, _, err := objstore.GetIn(ctx, s.cfg.Releases, c.acct.Sqid, c.app, c.rec.Environment)
 	if err != nil {
 		log.Printf("console: seed store check %s/%s/%s: %v", c.acct.Sqid, c.app, c.rec.Environment, err)
-		return &doorRefusal{http.StatusBadGateway, failed}
+		return &doorRefusal{Status: http.StatusBadGateway, Msg: failed}
 	}
 	if !seedOwnsStore(rec, seedID) {
 		return seedStoreTakenRefusal(c.rec.Environment, c.app, rec)
@@ -197,7 +197,7 @@ func (s *Server) seedStoreRefusal(ctx context.Context, c seedCreate, seedID, fai
 	user, err := s.seedEnvironmentUser(ctx, c.acct.Sqid, c.app, c.rec.Environment, seedID)
 	if err != nil {
 		log.Printf("console: seed store check %s/%s/%s: who names the environment: %v", c.acct.Sqid, c.app, c.rec.Environment, err)
-		return &doorRefusal{http.StatusBadGateway, failed}
+		return &doorRefusal{Status: http.StatusBadGateway, Msg: failed}
 	}
 	if user != "" {
 		log.Printf("console: seed store check %s/%s/%s: instance %s already names the environment", c.acct.Sqid, c.app, c.rec.Environment, user)
@@ -567,22 +567,22 @@ func (s *Server) fromSourceRefusal(src dbSource, source, app string, err error) 
 	case err == nil:
 		return nil
 	case errors.Is(err, os.ErrNotExist), errors.Is(err, ErrBadHost):
-		return &doorRefusal{http.StatusConflict, fmt.Sprintf("no instance %s in %s. A copy can only come from an instance of the same app in the same account.", source, app)}
+		return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf("no instance %s in %s. A copy can only come from an instance of the same app in the same account.", source, app)}
 	case errors.Is(err, errSourceClass):
-		return &doorRefusal{http.StatusConflict, fmt.Sprintf("%s is not an instance the platform keeps a replica of, so it cannot be copied.", source)}
+		return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf("%s is not an instance the platform keeps a replica of, so it cannot be copied.", source)}
 	case errors.Is(err, ErrPooled):
-		return &doorRefusal{http.StatusConflict, fmt.Sprintf("%s runs in the pool %s, so the platform keeps no replica of it to copy.", source, src.rec.Pool)}
+		return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf("%s runs in the pool %s, so the platform keeps no replica of it to copy.", source, src.rec.Pool)}
 	case errors.Is(err, ErrResidency):
 		if fleet, ok := registry.FleetPlacement(src.rec.Region); ok {
-			return &doorRefusal{http.StatusConflict, fmt.Sprintf("%s runs on your fleet %s, so the platform keeps no replica of it to copy.", source, fleet)}
+			return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf("%s runs on your fleet %s, so the platform keeps no replica of it to copy.", source, fleet)}
 		}
-		return &doorRefusal{http.StatusConflict, s.dbResidencyRefusal(src.rec)}
+		return &doorRefusal{Status: http.StatusConflict, Msg: s.dbResidencyRefusal(src.rec)}
 	case errors.Is(err, errSourceClaim):
 		// Unreachable while seedRegionReady refuses a claim console first.
 		return seedClaimConsoleRefusal()
 	}
 	log.Printf("console: from %s: resolve: %v", source, err)
-	return &doorRefusal{http.StatusBadGateway, fmt.Sprintf("could not copy %s. Nothing was created. Try again.", source)}
+	return &doorRefusal{Status: http.StatusBadGateway, Msg: fmt.Sprintf("could not copy %s. Nothing was created. Try again.", source)}
 }
 
 // uploadSnapshot hashes path and writes it to key with one create-only

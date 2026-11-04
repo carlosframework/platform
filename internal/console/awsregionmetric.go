@@ -63,8 +63,16 @@ func capacityPublisherFromEnv(ctx context.Context, getenv func(string) string) c
 		log.Printf("console: eligible-capacity metric disabled: load aws config: %v", err)
 		return nil
 	}
+	return newCloudWatchCapacity(cfg)
+}
+
+func newCloudWatchCapacity(cfg aws.Config) cloudWatchCapacity {
 	return cloudWatchCapacity{now: time.Now, put: func(ctx context.Context, awsRegion string, in *cloudwatch.PutMetricDataInput) error {
-		_, err := cloudwatch.NewFromConfig(cfg, func(o *cloudwatch.Options) { o.Region = awsRegion }).PutMetricData(ctx, in)
+		_, err := cloudwatch.NewFromConfig(cfg, func(o *cloudwatch.Options) {
+			o.Region = awsRegion
+			o.Retryer = aws.NopRetryer{}
+			o.RetryMaxAttempts = 1
+		}).PutMetricData(ctx, in)
 		return err
 	}}
 }

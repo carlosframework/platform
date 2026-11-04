@@ -121,10 +121,10 @@ func (s *Server) scanOwnedEnvironmentRefusal(ctx context.Context, acct, app stri
 	}
 	m, _, found, err := appconfig.GetEnvironment(ctx, s.cfg.Releases, acct, app, rec.Environment)
 	if err != nil {
-		return &doorRefusal{http.StatusBadGateway, "could not read the store's environment — try again"}
+		return &doorRefusal{Status: http.StatusBadGateway, Msg: "could not read the store's environment — try again"}
 	}
 	if found && m.Owned() {
-		return &doorRefusal{http.StatusConflict, fmt.Sprintf(
+		return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf(
 			"environment %s is owned by team scope %s, and object scanning cannot be enabled for its store: the scan callback secret is derived per app, so it would be the app's own, not the environment's", rec.Environment, m.OwnerScope)}
 	}
 	return nil

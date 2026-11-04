@@ -134,20 +134,20 @@ func lifetimeCreateRefusal(host string, err error, pendingMsg string) (*doorRefu
 	var regional *regionalHostError
 	switch {
 	case errors.As(err, &regional):
-		return &doorRefusal{http.StatusConflict, claimHeldSentence(host, regional.hold)}, true
+		return &doorRefusal{Status: http.StatusConflict, Msg: claimHeldSentence(host, regional.hold)}, true
 	case errors.As(err, &used):
 		// The hostname history's refusal (hostsused.go), lifetimes on or off.
 		return &used.ref, true
 	case errors.As(err, &held):
-		return &doorRefusal{http.StatusConflict, hostHeldSentence(host, held.Hold)}, true
+		return &doorRefusal{Status: http.StatusConflict, Msg: hostHeldSentence(host, held.Hold)}, true
 	case errors.Is(err, errLifetimeSettling):
-		return &doorRefusal{http.StatusConflict, msgLifetimeSettling}, true
+		return &doorRefusal{Status: http.StatusConflict, Msg: msgLifetimeSettling}, true
 	case errors.Is(err, errLifetimePending):
-		return &doorRefusal{http.StatusBadGateway, pendingMsg}, true
+		return &doorRefusal{Status: http.StatusBadGateway, Msg: pendingMsg}, true
 	case errors.As(err, &app):
-		return &doorRefusal{app.Status, app.Msg}, true
+		return &doorRefusal{Status: app.Status, Msg: app.Msg}, true
 	case errors.Is(err, provision.ErrLifetimeExhausted):
-		return &doorRefusal{http.StatusInternalServerError, msgLifetimeExhausted}, true
+		return &doorRefusal{Status: http.StatusInternalServerError, Msg: msgLifetimeExhausted}, true
 	}
 	return nil, false
 }

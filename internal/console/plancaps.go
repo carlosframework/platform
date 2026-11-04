@@ -256,9 +256,9 @@ func (s *Server) customDomainRefusal(acct *Account, host string) *doorRefusal {
 	}
 	if err := s.checkCustomDomains(acct); err != nil {
 		if isPlanCap(err) {
-			return &doorRefusal{http.StatusConflict, err.Error()}
+			return &doorRefusal{Status: http.StatusConflict, Msg: err.Error()}
 		}
-		return &doorRefusal{http.StatusBadGateway, planCheckFailedCopy}
+		return &doorRefusal{Status: http.StatusBadGateway, Msg: planCheckFailedCopy}
 	}
 	return nil
 }

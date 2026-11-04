@@ -8,5 +8,5 @@ func init() {
 }
 
 func demoDataRefusal() *doorRefusal {
-	return &doorRefusal{http.StatusConflict, demoCopy["DEMO-DATA"]}
+	return &doorRefusal{Status: http.StatusConflict, Msg: demoCopy["DEMO-DATA"]}
 }

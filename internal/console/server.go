@@ -609,6 +609,10 @@ type Config struct {
 	// Seeds, imports and sidecars are never stamped, and an HA host's moves
 	// and places, and imports into an HA region, are refused up front.
 	HARegions []string
+	// HACapacityConfig is the strict CONSOLE_HA_CAPACITY_CONFIG document.
+	HACapacityConfig string
+	// HACapacityDirectory is the local deployment-store root, when using DirStore.
+	HACapacityDirectory string
 	// AppRegions is CONSOLE_APP_REGIONS=on (nearest-region spec §5.6). Off
 	// never stops the create door's fill for rows already holding a region.
 	AppRegions bool
@@ -991,7 +995,11 @@ type Config struct {
 
 // Server is the console's http.Handler.
 type Server struct {
-	demoTransport http.RoundTripper
+	capacityStart   sync.Once
+	capacityDone    chan struct{}
+	haCapacityStart sync.Once
+	haCapacity      atomic.Pointer[haObserver]
+	demoTransport   http.RoundTripper
 
 	demoAdmission  demoAdmissionCache
 	demoStatus     demoStatusLimiter

@@ -743,7 +743,7 @@ func TestNoRoomCarriesRetryAfterAMinute(t *testing.T) {
 		t.Fatalf("unavailable refusal %d Retry-After %q, want 503 and 2", rec.Code, rec.Header().Get("Retry-After"))
 	}
 	rec = httptest.NewRecorder()
-	cx.srv.renderDoorRefusal(rec, req, &doorRefusal{http.StatusServiceUnavailable, claimResponseUnavailable})
+	cx.srv.renderDoorRefusal(rec, req, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: claimResponseUnavailable})
 	if rec.Header().Get("Retry-After") != "" {
 		t.Fatalf("browser unavailable refusal Retry-After %q, want none (main's)", rec.Header().Get("Retry-After"))
 	}

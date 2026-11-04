@@ -26,7 +26,7 @@ func (s *Server) attachClaimFirstRoute(ctx context.Context, acct *Account, app, 
 		return attachResult{}, claimRefusal(host, domains.ErrRegionalClaim)
 	}
 	if !s.domainProver(ctx, host, acct.Sqid)() {
-		return attachResult{}, &doorRefusal{http.StatusConflict, verifyGuidance(s.domainChallenge(host, acct.Sqid))}
+		return attachResult{}, &doorRefusal{Status: http.StatusConflict, Msg: verifyGuidance(s.domainChallenge(host, acct.Sqid))}
 	}
 	request, err := s.beginClaimCreate(ctx, acct, app, host, principal, func(now time.Time, acquisition string) (hostops.Record, error) {
 		rec := provision.Record{Schema: 1, Host: host, App: app, Account: acct.Sqid, Channel: channel, Kind: "static", CreatedBy: principal, Acquisition: acquisition}

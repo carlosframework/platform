@@ -199,19 +199,19 @@ func (s *Server) hostsTargetRefusal(ctx context.Context, region string) *doorRef
 	st, err := s.hostsState(ctx)
 	if err != nil {
 		log.Printf("console: hosts used: read the mode to place a create on %q: %v", region, err)
-		return &doorRefusal{http.StatusServiceUnavailable, msgHostsInvalidated}
+		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: msgHostsInvalidated}
 	}
 	if st.Mode != provision.HostsModeActive {
 		return nil
 	}
 	if fleet, ok := registry.FleetPlacement(region); ok {
 		if slices.Contains(st.Closed, "fleet:"+fleet) || !slices.Contains(st.Examined, "fleet:"+fleet) {
-			return &doorRefusal{http.StatusConflict, msgHostsTargetUnexamined("fleet " + fleet)}
+			return &doorRefusal{Status: http.StatusConflict, Msg: msgHostsTargetUnexamined("fleet " + fleet)}
 		}
 		return nil
 	}
 	if !regionExamined(st, region) {
-		return &doorRefusal{http.StatusConflict, msgHostsTargetUnexamined(s.placeOf(region, s.candsOrHome(ctx)))}
+		return &doorRefusal{Status: http.StatusConflict, Msg: msgHostsTargetUnexamined(s.placeOf(region, s.candsOrHome(ctx)))}
 	}
 	return nil
 }
@@ -245,7 +245,7 @@ func (s *Server) hostsCoverageRefusal(ctx context.Context, region string) *doorR
 		}
 		if err != nil || fl == nil {
 			log.Printf("console: hosts used: read fleet %s's targets: %v", fleet, err)
-			return &doorRefusal{http.StatusServiceUnavailable, msgHostsInvalidated}
+			return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: msgHostsInvalidated}
 		}
 	} else {
 		if s.cfg.Releases == nil {
@@ -254,7 +254,7 @@ func (s *Server) hostsCoverageRefusal(ctx context.Context, region string) *doorR
 		snap, err := readEdgesSnapshot(ctx, s.cfg.Releases)
 		if err != nil || !snap.Complete {
 			log.Printf("console: hosts used: read the edges files to check region %q's targets: %v (complete %v)", region, err, snap.Complete)
-			return &doorRefusal{http.StatusServiceUnavailable, msgHostsInvalidated}
+			return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: msgHostsInvalidated}
 		}
 		now, recorded = rosterRegions(snap)["region:"+region], st.RegionTargets
 		place = snapshotPlaceName(snap, region, s.homeRegionOut(region))
@@ -265,7 +265,7 @@ func (s *Server) hostsCoverageRefusal(ctx context.Context, region string) *doorR
 				place = "the home region"
 			}
 			log.Printf("console: hosts used: %s on %q was not scanned when the history was completed", t, region)
-			return &doorRefusal{http.StatusConflict, msgHostsTargetUnexamined(place)}
+			return &doorRefusal{Status: http.StatusConflict, Msg: msgHostsTargetUnexamined(place)}
 		}
 	}
 	return nil
@@ -350,7 +350,7 @@ func (s *Server) addFleetBoxRecorded(ctx context.Context, reg consoleRegistry, f
 	defer s.hosts.mu.Unlock()
 	if err := s.loadHostsLocked(ctx); err != nil {
 		log.Printf("console: hosts used: read the mode to add a box to fleet %s: %v", fl.Name, err)
-		return &doorRefusal{http.StatusServiceUnavailable, msgFleetBoxNotAdded}, nil
+		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: msgFleetBoxNotAdded}, nil
 	}
 	st, key := s.hosts.state, "fleet:"+fl.Name
 	if st.Mode != provision.HostsModeActive {
@@ -359,14 +359,14 @@ func (s *Server) addFleetBoxRecorded(ctx context.Context, reg consoleRegistry, f
 	boxes, err := reg.ListFleetBoxes(fl.Name)
 	if err != nil {
 		log.Printf("console: hosts used: list fleet %s's boxes: %v", fl.Name, err)
-		return &doorRefusal{http.StatusServiceUnavailable, msgFleetBoxNotAdded}, nil
+		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: msgFleetBoxNotAdded}, nil
 	}
 	active := slices.ContainsFunc(boxes, func(b registry.FleetBox) bool { return b.Label == box.Label && b.Status == "active" })
 	if slices.Contains(st.Examined, key) || slices.Contains(st.Closed, key) {
 		if !slices.Contains(st.Closed, key) && st.FirstBox[key] == box.Label && !active {
 			return nil, reg.AddFleetBox(box)
 		}
-		return &doorRefusal{http.StatusConflict, msgFleetInventoried(fl.Name)}, nil
+		return &doorRefusal{Status: http.StatusConflict, Msg: msgFleetInventoried(fl.Name)}, nil
 	}
 	for _, c := range st.Closed {
 		if ts, ok := st.FleetTargets[c]; !ok || (fl.Bucket != "" && slices.Contains(ts, "bucket:"+fl.Bucket)) {
@@ -380,7 +380,7 @@ func (s *Server) addFleetBoxRecorded(ctx context.Context, reg consoleRegistry, f
 	targets, err := rosterFleet(reg, fl)
 	if err != nil {
 		log.Printf("console: hosts used: record new fleet %s: read its targets: %v", fl.Name, err)
-		return &doorRefusal{http.StatusServiceUnavailable, msgFleetBoxNotAdded}, nil
+		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: msgFleetBoxNotAdded}, nil
 	}
 	next := st
 	next.Examined = sortedUnique(append(slices.Clone(st.Examined), key))
@@ -399,7 +399,7 @@ func (s *Server) addFleetBoxRecorded(ctx context.Context, reg consoleRegistry, f
 		// It may land yet: read the store next time, never this guess.
 		log.Printf("console: hosts used: record new fleet %s: write the mode: %v (no box added; the next caller reads the mode again)", fl.Name, err)
 		s.hosts.state, s.hosts.etag = provision.HostsState{}, ""
-		return &doorRefusal{http.StatusServiceUnavailable, msgFleetBoxNotAdded}, nil
+		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: msgFleetBoxNotAdded}, nil
 	}
 	s.hosts.state, s.hosts.etag = next, etag
 	log.Printf("console: hosts used: fleet %s recorded at its first box %s, targets %v", fl.Name, box.Label, next.FleetTargets[key])
@@ -414,12 +414,12 @@ func (s *Server) admitDataCreate(ctx context.Context, host string) *doorRefusal 
 	defer s.hosts.mu.Unlock()
 	if err := s.loadHostsLocked(ctx); err != nil {
 		log.Printf("console: hosts used: read the mode to admit a create of %s: %v", host, err)
-		return &doorRefusal{http.StatusServiceUnavailable, msgHostUnchecked(host)}
+		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: msgHostUnchecked(host)}
 	}
 	switch {
 	case s.hosts.state.Mode == provision.HostsModeInvalidated,
 		s.hosts.state.Mode == provision.HostsModeActive && !s.hosts.verified:
-		return &doorRefusal{http.StatusServiceUnavailable, msgHostsInvalidated}
+		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: msgHostsInvalidated}
 	}
 	return nil
 }
@@ -576,10 +576,10 @@ func (s *Server) markHost(ctx context.Context, u provision.HostUse) (markResult,
 	mode, err := s.hostsMode(ctx)
 	if err != nil {
 		log.Printf("console: hosts used: read the mode for %s: %v", u.Host, err)
-		return 0, &doorRefusal{http.StatusServiceUnavailable, msgHostUnchecked(u.Host)}
+		return 0, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: msgHostUnchecked(u.Host)}
 	}
 	if mode == provision.HostsModeInvalidated {
-		return 0, &doorRefusal{http.StatusServiceUnavailable, msgHostsInvalidated}
+		return 0, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: msgHostsInvalidated}
 	}
 	if u.At.IsZero() {
 		u.At = time.Now().UTC()
@@ -587,7 +587,7 @@ func (s *Server) markHost(ctx context.Context, u provision.HostUse) (markResult,
 	fresh, err := provision.MarkHostUsed(ctx, s.cfg.Releases, u)
 	if err != nil {
 		log.Printf("console: hosts used: mark %s: %v", u.Host, err)
-		return 0, &doorRefusal{http.StatusServiceUnavailable, msgHostUnchecked(u.Host)}
+		return 0, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: msgHostUnchecked(u.Host)}
 	}
 	if fresh || mode != provision.HostsModeActive {
 		return markPass, nil
@@ -605,7 +605,7 @@ func (s *Server) markForCreate(ctx context.Context, u provision.HostUse) *doorRe
 		return ref
 	}
 	if res == markConflict {
-		return &doorRefusal{http.StatusConflict, msgHostUsed(u.Host)}
+		return &doorRefusal{Status: http.StatusConflict, Msg: msgHostUsed(u.Host)}
 	}
 	return nil
 }
@@ -629,10 +629,10 @@ func (s *Server) markBeforeCreate(ctx context.Context, u provision.HostUse, key 
 	case err == nil:
 		return release.ErrCASConflict
 	case errors.Is(err, os.ErrNotExist):
-		return &hostsUsedError{doorRefusal{http.StatusConflict, msgHostUsed(u.Host)}}
+		return &hostsUsedError{doorRefusal{Status: http.StatusConflict, Msg: msgHostUsed(u.Host)}}
 	}
 	log.Printf("console: hosts used: read %s after a conflicting mark: %v", key, err)
-	return &hostsUsedError{doorRefusal{http.StatusServiceUnavailable, msgHostUnchecked(u.Host)}}
+	return &hostsUsedError{doorRefusal{Status: http.StatusServiceUnavailable, Msg: msgHostUnchecked(u.Host)}}
 }
 
 // recordUse is the mark a data-kind instance record's create writes.

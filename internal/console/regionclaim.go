@@ -38,11 +38,11 @@ func (s *Server) validateExplicitRegion(ctx context.Context, raw string) (string
 	case "":
 		return code, nil
 	case "unknown":
-		return "", &doorRefusal{http.StatusBadRequest, msgRegionUnknown(code, s.explicitChoices(gate))}
+		return "", &doorRefusal{Status: http.StatusBadRequest, Msg: msgRegionUnknown(code, s.explicitChoices(gate))}
 	case "not-armed":
-		return "", &doorRefusal{http.StatusBadRequest, msgRegionNotArmed(code, s.explicitChoices(gate))}
+		return "", &doorRefusal{Status: http.StatusBadRequest, Msg: msgRegionNotArmed(code, s.explicitChoices(gate))}
 	}
-	return "", &doorRefusal{http.StatusBadRequest, msgNoSecretsKey(code)}
+	return "", &doorRefusal{Status: http.StatusBadRequest, Msg: msgNoSecretsKey(code)}
 }
 
 // explicitGate is one read of what an explicit app region must pass.

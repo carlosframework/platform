@@ -86,7 +86,7 @@ func (s *Server) attachInstanceCatchall(ctx context.Context, acct *Account, app,
 	// Host-claim consoles: catch-all claims are written only by the legacy
 	// capability path, an intentionally unsupported operation here.
 	if s.cfg.HostClaim {
-		return false, &doorRefusal{http.StatusConflict, claimRefusalText(errClaimAliasCapabilitiesUnsupported)}
+		return false, &doorRefusal{Status: http.StatusConflict, Msg: claimRefusalText(errClaimAliasCapabilitiesUnsupported)}
 	}
 	if ref := s.bucketRefusal(); ref != nil {
 		return false, ref
@@ -95,7 +95,7 @@ func (s *Server) attachInstanceCatchall(ctx context.Context, acct *Account, app,
 		return false, &doorRefusal{Status: status, Msg: msg}
 	}
 	if s.catchallParentRefused(parent, acct.Sqid) {
-		return false, &doorRefusal{http.StatusBadRequest, "that hostname is platform-managed"}
+		return false, &doorRefusal{Status: http.StatusBadRequest, Msg: "that hostname is platform-managed"}
 	}
 	// Plans 3a: a catch-all is a custom domain too.
 	if ref := s.customDomainRefusal(acct, parent); ref != nil {
@@ -114,7 +114,7 @@ func (s *Server) attachInstanceCatchall(ctx context.Context, acct *Account, app,
 	// AttachInstanceCatchall judges the parent again under its own write.
 	switch apex, err := domains.GetClaim(ctx, s.cfg.Releases, parent); {
 	case errors.Is(err, os.ErrNotExist), err == nil && (apex.Account != acct.Sqid || apex.Pending):
-		return false, &doorRefusal{http.StatusConflict, catchallParentMsg(parent)}
+		return false, &doorRefusal{Status: http.StatusConflict, Msg: catchallParentMsg(parent)}
 	case err != nil:
 		return false, claimRefusal(domains.InstanceCatchallHost(parent), err)
 	}
@@ -122,7 +122,7 @@ func (s *Server) attachInstanceCatchall(ctx context.Context, acct *Account, app,
 	defer s.regionalMu.Unlock()
 	if ref := s.regionalDescendantRefusal(ctx, parent); ref != nil {
 		if ref.Status == http.StatusConflict {
-			ref = &doorRefusal{http.StatusConflict, instanceCatchallOverRegionalMsg}
+			ref = &doorRefusal{Status: http.StatusConflict, Msg: instanceCatchallOverRegionalMsg}
 		}
 		return false, ref
 	}
@@ -130,10 +130,10 @@ func (s *Server) attachInstanceCatchall(ctx context.Context, acct *Account, app,
 		time.Now().UTC().Format(time.RFC3339), principal)
 	switch {
 	case errors.Is(err, domains.ErrParentNotHeld):
-		return false, &doorRefusal{http.StatusConflict, catchallParentMsg(parent)}
+		return false, &doorRefusal{Status: http.StatusConflict, Msg: catchallParentMsg(parent)}
 	case errors.Is(err, domains.ErrRegionalClaim):
 		// Before claimRefusal, which answers the sentinel with RD-26.
-		return false, &doorRefusal{http.StatusConflict, instanceCatchallOverRegionalMsg}
+		return false, &doorRefusal{Status: http.StatusConflict, Msg: instanceCatchallOverRegionalMsg}
 	case err != nil:
 		return false, claimRefusal(domains.InstanceCatchallHost(parent), err)
 	}
@@ -183,7 +183,7 @@ func (s *Server) heldElsewhere(ctx context.Context, host, sqid, app string) *doo
 	held, err := s.catchallInstanceName(ctx, host, sqid, app)
 	if err != nil {
 		log.Printf("console: attach %s: instance catch-all check: %v", host, err)
-		return &doorRefusal{http.StatusBadGateway, "could not check the hostname — try again"}
+		return &doorRefusal{Status: http.StatusBadGateway, Msg: "could not check the hostname — try again"}
 	}
 	if held {
 		return claimRefusal(host, domains.ErrHostUnavailable)
@@ -284,11 +284,11 @@ func (s *Server) catchallAppReady(ctx context.Context, acct *Account, app string
 	_, err := provision.GetManifest(ctx, s.cfg.Releases, acct.Sqid, app)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		return &doorRefusal{http.StatusConflict,
-			app + " has no instances — enable them first (carlos instances enable), then attach the catch-all"}
+		return &doorRefusal{Status: http.StatusConflict,
+			Msg: app + " has no instances — enable them first (carlos instances enable), then attach the catch-all"}
 	case err != nil:
 		log.Printf("console: instance catch-all %s/%s: manifest: %v", acct.Sqid, app, err)
-		return &doorRefusal{http.StatusBadGateway, "could not read this app's instance settings — try again"}
+		return &doorRefusal{Status: http.StatusBadGateway, Msg: "could not read this app's instance settings — try again"}
 	}
 	return nil
 }

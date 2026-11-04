@@ -697,7 +697,7 @@ func onceProver(prove func() bool) func() bool {
 // says nothing of other apps' and accounts' instances. Sorted by nothing: body order is kept.
 func (s *Server) placementsBindings(ctx context.Context, acct *Account, app, host string, in []placementIn) ([]domains.Placement, *doorRefusal) {
 	if len(in) == 0 || len(in) > domains.MaxPlacements {
-		return nil, &doorRefusal{http.StatusBadRequest, placementsCountMsg}
+		return nil, &doorRefusal{Status: http.StatusBadRequest, Msg: placementsCountMsg}
 	}
 	set := make([]domains.Placement, 0, len(in))
 	named := make([]string, 0, len(in)) // each region as the member named it
@@ -705,19 +705,19 @@ func (s *Server) placementsBindings(ctx context.Context, acct *Account, app, hos
 	for _, b := range in {
 		given := strings.TrimSpace(b.Region)
 		if given == "" {
-			return nil, &doorRefusal{http.StatusBadRequest, placementsNotInstanceMsg(b.Host, given)}
+			return nil, &doorRefusal{Status: http.StatusBadRequest, Msg: placementsNotInstanceMsg(b.Host, given)}
 		}
 		code := s.homeRegionIn(strings.ToLower(given))
 		if regions[code] {
-			return nil, &doorRefusal{http.StatusBadRequest, placementsRegionTwiceMsg(given)}
+			return nil, &doorRefusal{Status: http.StatusBadRequest, Msg: placementsRegionTwiceMsg(given)}
 		}
 		regions[code] = true
 		host, ok := domains.NormalizeAliasHost(strings.TrimSpace(b.Host))
 		if !ok || strings.HasSuffix(host, provision.SidecarSuffix) {
-			return nil, &doorRefusal{http.StatusBadRequest, placementsNotInstanceMsg(b.Host, given)}
+			return nil, &doorRefusal{Status: http.StatusBadRequest, Msg: placementsNotInstanceMsg(b.Host, given)}
 		}
 		if hosts[host] {
-			return nil, &doorRefusal{http.StatusBadRequest, placementsHostTwiceMsg(host)}
+			return nil, &doorRefusal{Status: http.StatusBadRequest, Msg: placementsHostTwiceMsg(host)}
 		}
 		hosts[host] = true
 		set = append(set, domains.Placement{Region: code, Host: host})
@@ -726,7 +726,7 @@ func (s *Server) placementsBindings(ctx context.Context, acct *Account, app, hos
 	recs, _, err := s.listRecords(ctx, acct.Sqid, app, instanceListMax)
 	if err != nil {
 		log.Printf("console: api domain placements put %s/%s: list records: %v", acct.Sqid, app, err)
-		return nil, &doorRefusal{http.StatusBadGateway, "could not read this app's instances"}
+		return nil, &doorRefusal{Status: http.StatusBadGateway, Msg: "could not read this app's instances"}
 	}
 	byHost := make(map[string]provision.Record, len(recs))
 	for _, rec := range recs {
@@ -739,14 +739,14 @@ func (s *Server) placementsBindings(ctx context.Context, acct *Account, app, hos
 		// RegionalTarget could never serve it there.
 		tcp := len(rec.AddrsOrDefault()) > 0
 		if !ok || rec.Region != b.Region || rec.KindOrDefault() != "instance" || rec.Role != "" || fleet || tcp {
-			return nil, &doorRefusal{http.StatusBadRequest, placementsNotInstanceMsg(b.Host, named[i])}
+			return nil, &doorRefusal{Status: http.StatusBadRequest, Msg: placementsNotInstanceMsg(b.Host, named[i])}
 		}
 	}
 	if len(s.cfg.RegionIngress) > 0 {
 		for _, b := range set {
 			rec := byHost[b.Host]
 			if rec.HA || s.haRegion(b.Region) {
-				return nil, &doorRefusal{http.StatusConflict, s.configuredPlacementGuidance(host)}
+				return nil, &doorRefusal{Status: http.StatusConflict, Msg: s.configuredPlacementGuidance(host)}
 			}
 		}
 	}
@@ -788,7 +788,7 @@ func regionalEvidenceMissing(boxes []status.Box, complete bool, now time.Time) b
 //   - a fresh heartbeat listing host, "*."+host or "*."+parent among its
 //     alias rows.
 func (s *Server) regionalEvidenceRefusal(ctx context.Context, host string, snap edgesfile.Snapshot, boxes []status.Box, now time.Time) *doorRefusal {
-	unreadable := &doorRefusal{http.StatusServiceUnavailable, placementsUnreadableMsg}
+	unreadable := &doorRefusal{Status: http.StatusServiceUnavailable, Msg: placementsUnreadableMsg}
 	declared, err := provision.RecordHostDeclared(ctx, s.cfg.Releases, host)
 	if err != nil {
 		log.Printf("console: api domain placements %s: record walk: %v", host, err)
@@ -799,7 +799,7 @@ func (s *Server) regionalEvidenceRefusal(ctx context.Context, host string, snap 
 		log.Printf("console: api domain placements %s: pending operations: %v", host, err)
 		return unreadable
 	}
-	taken := &doorRefusal{http.StatusConflict, hostUnavailableMsg}
+	taken := &doorRefusal{Status: http.StatusConflict, Msg: hostUnavailableMsg}
 	if declared || pending > 0 {
 		return taken
 	}
@@ -831,8 +831,8 @@ func (s *Server) regionalEvidenceRefusal(ctx context.Context, host string, snap 
 // A not-found GET passes; any other GET error is 503 RD-22. Every refusal
 // is the neutral 409.
 func (s *Server) regionalOverlapRefusal(ctx context.Context, host string, snap edgesfile.Snapshot, boxes []status.Box, now time.Time) *doorRefusal {
-	taken := &doorRefusal{http.StatusConflict, hostUnavailableMsg}
-	unreadable := &doorRefusal{http.StatusServiceUnavailable, placementsUnreadableMsg}
+	taken := &doorRefusal{Status: http.StatusConflict, Msg: hostUnavailableMsg}
+	unreadable := &doorRefusal{Status: http.StatusServiceUnavailable, Msg: placementsUnreadableMsg}
 	parent := parentOf(host)
 	if parent != "" && (publishedHome(snap, "*."+parent) || heartbeatLists(boxes, now, "*."+parent)) {
 		return taken
@@ -888,7 +888,7 @@ func (s *Server) regionalDescendantRefusal(ctx context.Context, parent string) *
 	claims, unread, err := s.claims.ListWithUnread(ctx, s.cfg.Releases)
 	if err != nil {
 		log.Printf("console: regional descendant scan under %s: %v", parent, err)
-		return &doorRefusal{http.StatusServiceUnavailable, placementsUnreadableMsg}
+		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: placementsUnreadableMsg}
 	}
 	under := func(h string) bool {
 		label, ok := strings.CutSuffix(h, "."+parent)
@@ -896,12 +896,12 @@ func (s *Server) regionalDescendantRefusal(ctx context.Context, parent string) *
 	}
 	for _, c := range claims {
 		if c.Regional() && under(c.Host) {
-			return &doorRefusal{http.StatusConflict, hostUnavailableMsg}
+			return &doorRefusal{Status: http.StatusConflict, Msg: hostUnavailableMsg}
 		}
 	}
 	for _, u := range unread {
 		if under(u.Host) {
-			return &doorRefusal{http.StatusConflict, hostUnavailableMsg}
+			return &doorRefusal{Status: http.StatusConflict, Msg: hostUnavailableMsg}
 		}
 	}
 	return nil
@@ -931,13 +931,13 @@ func regionalReadyRefusal(boxes []status.Box, now time.Time) *doorRefusal {
 			continue
 		}
 		if b.Metrics == nil || b.Metrics.Release == "" {
-			return &doorRefusal{http.StatusConflict, placementsNoReleaseMsg(label, floor)}
+			return &doorRefusal{Status: http.StatusConflict, Msg: placementsNoReleaseMsg(label, floor)}
 		}
-		return &doorRefusal{http.StatusConflict, placementsBelowFloorMsg(label, b.Metrics.Release, floor)}
+		return &doorRefusal{Status: http.StatusConflict, Msg: placementsBelowFloorMsg(label, b.Metrics.Release, floor)}
 	}
 	for _, label := range labels {
 		if b := fresh[label]; b.Metrics == nil || !b.Metrics.AliasesRead {
-			return &doorRefusal{http.StatusServiceUnavailable, placementsUnreadableMsg}
+			return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: placementsUnreadableMsg}
 		}
 	}
 	return nil
@@ -981,10 +981,10 @@ func (s *Server) regionalChannelRefusal(ctx context.Context, boxes []status.Box,
 		}
 		if err != nil {
 			log.Printf("console: regional barrier: system pointer %s: %v", ch, err)
-			return &doorRefusal{http.StatusServiceUnavailable, placementsUnreadableMsg}
+			return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: placementsUnreadableMsg}
 		}
 		if v, ok := release.ParseReleaseVersion(p.Current.Version); !ok || v.Compare(release.RegionalDomainsFloor) < 0 {
-			return &doorRefusal{http.StatusConflict, placementsChannelBelowFloorMsg(ch, p.Current.Version, floor)}
+			return &doorRefusal{Status: http.StatusConflict, Msg: placementsChannelBelowFloorMsg(ch, p.Current.Version, floor)}
 		}
 	}
 	return nil

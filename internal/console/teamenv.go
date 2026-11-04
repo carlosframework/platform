@@ -102,14 +102,14 @@ func (s *Server) environmentBindingRefusal(ctx context.Context, reg consoleRegis
 		res := tv.owner(ctx, s, env)
 		if res.err != nil {
 			log.Printf("console: environment binding %s/%s (%s): %v", acct.Sqid, app, env, res.err)
-			return &doorRefusal{http.StatusBadGateway, "could not read the config — try again"}
+			return &doorRefusal{Status: http.StatusBadGateway, Msg: "could not read the config — try again"}
 		}
 		owner = res.scope
 	} else {
 		m, _, found, err := appconfig.GetEnvironment(ctx, s.cfg.Releases, acct.Sqid, app, env)
 		if err != nil {
 			log.Printf("console: environment binding %s/%s (%s): %v", acct.Sqid, app, env, err)
-			return &doorRefusal{http.StatusBadGateway, "could not read the config — try again"}
+			return &doorRefusal{Status: http.StatusBadGateway, Msg: "could not read the config — try again"}
 		}
 		if found {
 			owner = m.OwnerScope
@@ -119,7 +119,7 @@ func (s *Server) environmentBindingRefusal(ctx context.Context, reg consoleRegis
 		return nil
 	}
 	if tv == nil && scope != owner {
-		return &doorRefusal{http.StatusConflict, ownedBindingMsg(env, owner, host)}
+		return &doorRefusal{Status: http.StatusConflict, Msg: ownedBindingMsg(env, owner, host)}
 	}
 	return s.teamFloorRefusal(ctx, reg, placed, region, host, hosting)
 }

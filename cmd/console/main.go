@@ -501,7 +501,9 @@ func serve() {
 		AWSAccount: strings.TrimSpace(os.Getenv("CARLOS_AWS_ACCOUNT")),
 		AppRegions: appRegionsSwitch(os.Getenv("CONSOLE_APP_REGIONS")),
 		// Region HA P1a: hosts created in these regions are born HA.
-		HARegions: haRegionsList(os.Getenv("CONSOLE_HA_REGIONS")),
+		HARegions:           haRegionsList(os.Getenv("CONSOLE_HA_REGIONS")),
+		HACapacityConfig:    os.Getenv("CONSOLE_HA_CAPACITY_CONFIG"),
+		HACapacityDirectory: os.Getenv("CARLOS_DEPLOYMENT_DIR"),
 		// GeoIP (geoip spec §11.3): the CONSOLE_GEOIP_DB override when set,
 		// otherwise the follower of this box's own edge mirror.
 		GeoIP:       geoLocator(geoReader),
@@ -642,14 +644,19 @@ func serve() {
 		defer cancel()
 		srv.LoadHostsMode(ctx)
 	}()
+	capacityCtx, stopCapacity := context.WithCancel(context.Background())
+	defer stopCapacity()
+	capacityDone := startHACapacity(capacityCtx, srv, cfg)
 	// A graceful stop releases the app policy writer lease, so a rolled
 	// console's successor need not wait out its TTL (the housekeeper's
-	// "graceful stand-down must be reachable"). Nothing else here shuts down
-	// gracefully, so the handler exits straight after the release.
+	// "graceful stand-down must be reachable"). Cancel and join the capacity
+	// observer before releasing the lease and exiting.
 	go func() {
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, syscall.SIGTERM, os.Interrupt)
 		<-sig
+		stopCapacity()
+		<-capacityDone
 		srv.ReleasePolicyWriter(context.Background())
 		os.Exit(0)
 	}()
@@ -2068,4 +2075,14 @@ func pdfEngine(getenv func(string) string) (string, error) {
 		return "", fmt.Errorf("CARLOS_PDF_ADDR must be an http:// URL with a host")
 	}
 	return addr, nil
+}
+
+// startHACapacity keeps observation independent of claim-worker activation.
+func startHACapacity(ctx context.Context, srv *console.Server, cfg console.Config) <-chan struct{} {
+	if len(cfg.HARegions) > 0 || strings.TrimSpace(os.Getenv("CARLOS_REGION_METRICS")) == "cloudwatch" {
+		return srv.StartHACapacity(ctx)
+	}
+	done := make(chan struct{})
+	close(done)
+	return done
 }

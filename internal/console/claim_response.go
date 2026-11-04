@@ -18,12 +18,12 @@ func claimResponseRefusal(err error) *doorRefusal {
 	// No box has room (region HA spec 2 §7, H27): every create door's 503.
 	var full *noCapacityError
 	if errors.As(err, &full) {
-		return &doorRefusal{http.StatusServiceUnavailable, noCapacityRefusal(full.Region)}
+		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: noCapacityRefusal(full.Region)}
 	}
 	if errors.Is(err, hostops.ErrPending) || errors.Is(err, hostclaim.ErrConflict) || errors.Is(err, hostclaim.ErrWrongState) || errors.Is(err, release.ErrCASConflict) {
-		return &doorRefusal{http.StatusConflict, claimRetireBusyMsg}
+		return &doorRefusal{Status: http.StatusConflict, Msg: claimRetireBusyMsg}
 	}
-	return &doorRefusal{http.StatusServiceUnavailable, claimResponseUnavailable}
+	return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: claimResponseUnavailable}
 }
 
 func writeClaimResponseError(w http.ResponseWriter, err error) {

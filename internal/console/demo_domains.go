@@ -21,10 +21,10 @@ func (s *Server) demoMutationRefusal(acct *Account, app string) *doorRefusal {
 	life, err := s.store.AppLife(acct.ID, app)
 	if err != nil {
 		log.Printf("console: demo mutation %s/%s: app life: %v", acct.Sqid, app, err)
-		return &doorRefusal{http.StatusServiceUnavailable, demoCopy["DEMO-CHECK-FAILED"]}
+		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: demoCopy["DEMO-CHECK-FAILED"]}
 	}
 	if life != nil && life.DemoID != "" {
-		return &doorRefusal{http.StatusConflict, demoCopy["DEMO-POLICY"]}
+		return &doorRefusal{Status: http.StatusConflict, Msg: demoCopy["DEMO-POLICY"]}
 	}
 	return nil
 }
@@ -42,5 +42,5 @@ func (s *Server) demoRecordReservation(ctx context.Context, rec provision.Record
 		rec.Region == "fleet/"+s.cfg.Demo.Fleet {
 		return nil
 	}
-	return &hostsUsedError{doorRefusal{http.StatusConflict, demoCopy["DEMO-POLICY"]}}
+	return &hostsUsedError{doorRefusal{Status: http.StatusConflict, Msg: demoCopy["DEMO-POLICY"]}}
 }

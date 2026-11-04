@@ -79,13 +79,13 @@ func (s *Server) lifetimesBoxFloor(ctx context.Context) *doorRefusal {
 	snap, err := readEdgesSnapshot(ctx, s.cfg.Releases)
 	if err != nil || !snap.Complete {
 		log.Printf("console: lifetimes: the box floor: the edges files are not complete evidence (error %v)", err)
-		return &doorRefusal{http.StatusConflict, msgLifetimesFleetUnread}
+		return &doorRefusal{Status: http.StatusConflict, Msg: msgLifetimesFleetUnread}
 	}
 	files := snap.Files
 	sort.Slice(files, func(i, j int) bool { return files[i].Box < files[j].Box })
 	for _, f := range files {
 		if !slices.Contains(f.Capabilities, capLifetimes1) {
-			return &doorRefusal{http.StatusConflict, msgLifetimesBoxBelowFloor(f.Box)}
+			return &doorRefusal{Status: http.StatusConflict, Msg: msgLifetimesBoxBelowFloor(f.Box)}
 		}
 	}
 	boxes, complete, err := status.LoadBoxesComplete(ctx, s.cfg.Releases)
@@ -105,9 +105,9 @@ func (s *Server) lifetimesBoxFloor(ctx context.Context) *doorRefusal {
 		switch {
 		case ok && dup[f.Box]:
 			log.Printf("console: lifetimes: the box floor: box %q has more than one status report with its label", f.Box)
-			return &doorRefusal{http.StatusConflict, msgLifetimesBoxAmbiguous(f.Box)}
+			return &doorRefusal{Status: http.StatusConflict, Msg: msgLifetimesBoxAmbiguous(f.Box)}
 		case !ok || !lifetimesBoxReportFresh(at, now):
-			return &doorRefusal{http.StatusConflict, msgLifetimesBoxSilent(f.Box)}
+			return &doorRefusal{Status: http.StatusConflict, Msg: msgLifetimesBoxSilent(f.Box)}
 		}
 	}
 	return nil

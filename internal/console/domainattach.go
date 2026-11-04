@@ -72,8 +72,9 @@ import (
 // member-facing and NEVER names another account: the 409 below is one
 // string whoever holds the host, including the caller.
 type doorRefusal struct {
-	Status int
-	Msg    string
+	Status               int
+	Msg                  string
+	haCapacityRetryAfter int
 }
 
 // attachResult is what the doors report back. FirstRoute distinguishes the
@@ -130,15 +131,15 @@ func (s *Server) attachDomainAs(ctx context.Context, acct *Account, app, host, k
 	// same pair the CLI API door runs — one validation spot, two doors.
 	host, ok := domains.NormalizeAliasHost(host)
 	if !ok {
-		return attachResult{}, &doorRefusal{http.StatusUnprocessableEntity,
-			"not a valid hostname — attach a full hostname like tickets.example.com"}
+		return attachResult{}, &doorRefusal{Status: http.StatusUnprocessableEntity,
+			Msg: "not a valid hostname — attach a full hostname like tickets.example.com"}
 	}
 	if err := s.demoRecordReservation(ctx, provision.Record{Host: host}); err != nil {
-		return attachResult{}, &doorRefusal{http.StatusConflict, demoCopy["DEMO-POLICY"]}
+		return attachResult{}, &doorRefusal{Status: http.StatusConflict, Msg: demoCopy["DEMO-POLICY"]}
 	}
 	if policy := s.domainHostPolicy(host, acct.Sqid); policy == hostReserved || (policy == hostPlatform && !platform) {
-		return attachResult{}, &doorRefusal{http.StatusUnprocessableEntity,
-			"that hostname is platform-managed"}
+		return attachResult{}, &doorRefusal{Status: http.StatusUnprocessableEntity,
+			Msg: "that hostname is platform-managed"}
 	}
 	// Plans 3a: custom domains need a plan that includes them.
 	if ref := s.customDomainRefusal(acct, host); ref != nil {
@@ -151,14 +152,14 @@ func (s *Server) attachDomainAs(ctx context.Context, acct *Account, app, host, k
 	// a Kind=="sidecar" row (edge.go's Reload) — this closes the other
 	// direction, a member attaching an unrelated app's domain under it.
 	if strings.HasSuffix(host, provision.SidecarSuffix) {
-		return attachResult{}, &doorRefusal{http.StatusUnprocessableEntity,
-			"that hostname is reserved for sidecar processes"}
+		return attachResult{}, &doorRefusal{Status: http.StatusUnprocessableEntity,
+			Msg: "that hostname is reserved for sidecar processes"}
 	}
 	route, selfChannel, err := s.readyRouteHost(acct.Sqid, app, host)
 	if err != nil {
 		log.Printf("console: attach %s: registry: %v", host, err)
-		return attachResult{}, &doorRefusal{http.StatusInternalServerError,
-			"could not read this deployment's routes — try again in a moment"}
+		return attachResult{}, &doorRefusal{Status: http.StatusInternalServerError,
+			Msg: "could not read this deployment's routes — try again in a moment"}
 	}
 	claim := domains.Claim{
 		Schema: 1, Host: host, Account: acct.Sqid, App: app, Route: route,
@@ -196,17 +197,17 @@ func (s *Server) attachDomainAs(ctx context.Context, acct *Account, app, host, k
 	}
 
 	if s.directAppsDomainHost(host) {
-		return attachResult{}, &doorRefusal{http.StatusUnprocessableEntity, hostUnavailableMsg}
+		return attachResult{}, &doorRefusal{Status: http.StatusUnprocessableEntity, Msg: hostUnavailableMsg}
 	}
 	if s.firstRouteOutsideNamespace(host, acct.Sqid) {
-		return attachResult{}, &doorRefusal{http.StatusUnprocessableEntity,
-			"that hostname is platform-managed"}
+		return attachResult{}, &doorRefusal{Status: http.StatusUnprocessableEntity,
+			Msg: "that hostname is platform-managed"}
 	}
 
 	// --- first-route attach: this host becomes the app's primary --------
 	if kindFlag != "" && kindFlag != "static" {
-		return attachResult{}, &doorRefusal{http.StatusUnprocessableEntity,
-			"an app with no running route can only attach a static domain — deploy first, then attach"}
+		return attachResult{}, &doorRefusal{Status: http.StatusUnprocessableEntity,
+			Msg: "an app with no running route can only attach a static domain — deploy first, then attach"}
 	}
 	channel, ref := s.attachChannel(ctx, acct.Sqid, app, channelFlag, selfChannel)
 	if ref != nil {
@@ -217,12 +218,24 @@ func (s *Server) attachDomainAs(ctx context.Context, acct *Account, app, host, k
 	defer s.planLock(acct)()
 	if err := s.checkRunningThings(ctx, acct, 1); err != nil {
 		if isPlanCap(err) {
-			return attachResult{}, &doorRefusal{http.StatusConflict, err.Error()}
+			return attachResult{}, &doorRefusal{Status: http.StatusConflict, Msg: err.Error()}
 		}
-		return attachResult{}, &doorRefusal{http.StatusBadGateway, "could not create the instance — try again"}
+		return attachResult{}, &doorRefusal{Status: http.StatusBadGateway, Msg: "could not create the instance — try again"}
 	}
 	if ref := s.heldElsewhere(ctx, host, acct.Sqid, app); ref != nil {
 		return attachResult{}, ref
+	}
+	if s.haRegion("") {
+		// A standing first-route record is a reattachment, not a new create.
+		existing, _, readErr := s.readRecord(ctx, acct.Sqid, app, host)
+		if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+			return attachResult{}, &doorRefusal{Status: http.StatusBadGateway, Msg: "could not create the instance — try again"}
+		}
+		if existing == nil {
+			if ref := s.requireHACreateCapacity(ctx, "", ""); ref != nil {
+				return attachResult{}, ref
+			}
+		}
 	}
 	if s.cfg.HostClaim {
 		return s.attachClaimFirstRoute(ctx, acct, app, host, channel, principal)
@@ -258,7 +271,7 @@ func (s *Server) attachDomainAs(ctx context.Context, acct *Account, app, host, k
 	// instance record (edge asset cache design §6).
 	if err := provision.EnsureAssetGen(&rec); err != nil {
 		log.Printf("console: attach %s/%s %s: %v", acct.Sqid, app, host, err)
-		return attachResult{}, &doorRefusal{http.StatusBadGateway, "could not create the instance — try again"}
+		return attachResult{}, &doorRefusal{Status: http.StatusBadGateway, Msg: "could not create the instance — try again"}
 	}
 	if err := s.withRecordLock(rec.Account, rec.App, func() error { return provision.CreateRecord(ctx, s.cfg.Releases, rec) }); err != nil {
 		// A record already at this key is NOT a failure to undo. The key is
@@ -295,8 +308,8 @@ func (s *Server) attachDomainAs(ctx context.Context, acct *Account, app, host, k
 			// wrote it.
 			log.Printf("console: attach %s: existing record is not this door's to adopt (read: %v)", host, gerr)
 			s.rollbackAttach(ctx, acct, app, host, false, created)
-			return attachResult{}, &doorRefusal{http.StatusUnprocessableEntity,
-				"a route record already exists for this host — detach it or pick another hostname"}
+			return attachResult{}, &doorRefusal{Status: http.StatusUnprocessableEntity,
+				Msg: "a route record already exists for this host — detach it or pick another hostname"}
 		}
 		// Anything else is AMBIGUOUS: a timeout or a dropped connection can
 		// come back as an error for a write that landed. Unwind both, in
@@ -305,8 +318,8 @@ func (s *Server) attachDomainAs(ctx context.Context, acct *Account, app, host, k
 		// anyone may now claim.
 		log.Printf("console: attach %s: record write: %v", host, err)
 		s.rollbackAttach(ctx, acct, app, host, true, created)
-		return attachResult{}, &doorRefusal{http.StatusInternalServerError,
-			"could not declare the route for this domain — nothing was attached, try again"}
+		return attachResult{}, &doorRefusal{Status: http.StatusInternalServerError,
+			Msg: "could not declare the route for this domain — nothing was attached, try again"}
 	}
 	// The record wrote (a real change by definition), so this announces
 	// regardless of whether the claim half was the no-op of a retry.
@@ -339,9 +352,9 @@ func (s *Server) detachDomain(ctx context.Context, acct *Account, app, host, pri
 	// its own caller (handleAppDomainDetach) has already spent the session,
 	// CSRF and owner gates, so a non-member never reaches this sentence.
 	if msg, status := s.controlPlaneRefusal(acct, app, "detached"); msg != "" {
-		return &doorRefusal{status, msg}
+		return &doorRefusal{Status: status, Msg: msg}
 	}
-	notAttached := &doorRefusal{http.StatusNotFound, "not attached to this app"}
+	notAttached := &doorRefusal{Status: http.StatusNotFound, Msg: "not attached to this app"}
 	// A host that is not even a hostname cannot be a claim key: refuse it
 	// here rather than handing it to a store as a key segment.
 	host, ok := domains.NormalizeAliasHost(host)
@@ -354,7 +367,7 @@ func (s *Server) detachDomain(ctx context.Context, acct *Account, app, host, pri
 	// claim one now, and a member holding one from before it was reserved
 	// must still be able to let it go.
 	if s.domainHostPolicy(host, acct.Sqid) == hostPlatform && !s.platformOperator(principal) {
-		return &doorRefusal{http.StatusForbidden, platformOperatorMsg}
+		return &doorRefusal{Status: http.StatusForbidden, Msg: platformOperatorMsg}
 	}
 	if lifetimesUnit(ctx) {
 		// Admitted on: the claim read, the record and the claim release
@@ -368,8 +381,8 @@ func (s *Server) detachDomain(ctx context.Context, acct *Account, app, host, pri
 			return notAttached
 		}
 		log.Printf("console: detach %s: claim read: %v", host, err)
-		return &doorRefusal{http.StatusInternalServerError,
-			"could not read this domain's claim — try again in a moment"}
+		return &doorRefusal{Status: http.StatusInternalServerError,
+			Msg: "could not read this domain's claim — try again in a moment"}
 	}
 	if claim.Account != acct.Sqid || claim.App != app {
 		return notAttached
@@ -380,8 +393,8 @@ func (s *Server) detachDomain(ctx context.Context, acct *Account, app, host, pri
 		ref, err := s.detachRetireLocked(ctx, acct.Sqid, app, host)
 		if err != nil {
 			log.Printf("console: detach %s: record delete: %v", host, err)
-			return &doorRefusal{http.StatusInternalServerError,
-				"could not remove this domain's route — it is still attached, try again"}
+			return &doorRefusal{Status: http.StatusInternalServerError,
+				Msg: "could not remove this domain's route — it is still attached, try again"}
 		}
 		if ref != nil {
 			return ref
@@ -397,14 +410,14 @@ func (s *Server) detachDomain(ctx context.Context, acct *Account, app, host, pri
 			if accepted, ok := claimRetireAcceptedOf(err); ok {
 				s.audit(acct, app, principal, "domain-detach", "removal of the route for "+host+" accepted, operation "+accepted.operation)
 				s.bumpSerial(ctx)
-				return &doorRefusal{http.StatusConflict, claimDetachInProgressMsg}
+				return &doorRefusal{Status: http.StatusConflict, Msg: claimDetachInProgressMsg}
 			}
 			if errors.Is(err, hostops.ErrPending) {
-				return &doorRefusal{http.StatusConflict, claimRetireBusyMsg}
+				return &doorRefusal{Status: http.StatusConflict, Msg: claimRetireBusyMsg}
 			}
 			log.Printf("console: detach %s: record delete: %v", host, err)
-			return &doorRefusal{http.StatusInternalServerError,
-				"could not remove this domain's route — it is still attached, try again"}
+			return &doorRefusal{Status: http.StatusInternalServerError,
+				Msg: "could not remove this domain's route — it is still attached, try again"}
 		}
 	}
 	// DetachClaim re-checks ownership before deleting (its own neutrality);
@@ -413,15 +426,15 @@ func (s *Server) detachDomain(ctx context.Context, acct *Account, app, host, pri
 	// announces.
 	removed, err := s.detachDomainClaim(ctx, host, acct.Sqid, app)
 	if msg, ok := claimAliasRefusal(err); ok {
-		return &doorRefusal{http.StatusConflict, msg}
+		return &doorRefusal{Status: http.StatusConflict, Msg: msg}
 	}
 	if errors.Is(err, hostops.ErrContract) {
-		return &doorRefusal{http.StatusConflict, err.Error()}
+		return &doorRefusal{Status: http.StatusConflict, Msg: err.Error()}
 	}
 	if err != nil {
 		log.Printf("console: detach %s: claim delete: %v", host, err)
-		return &doorRefusal{http.StatusInternalServerError,
-			"could not release this domain's claim — try again in a moment"}
+		return &doorRefusal{Status: http.StatusInternalServerError,
+			Msg: "could not release this domain's claim — try again in a moment"}
 	}
 	if removed {
 		s.audit(acct, app, principal, "domain-detach", host)
@@ -538,7 +551,7 @@ func (s *Server) attachChannel(ctx context.Context, sqid, app, channelFlag, self
 	// the instance-create door puts on its own channel field).
 	if channelFlag != "" {
 		if !release.ValidChannel(channelFlag) {
-			return "", &doorRefusal{http.StatusUnprocessableEntity, "invalid channel name"}
+			return "", &doorRefusal{Status: http.StatusUnprocessableEntity, Msg: "invalid channel name"}
 		}
 		return channelFlag, nil
 	}
@@ -549,8 +562,8 @@ func (s *Server) attachChannel(ctx context.Context, sqid, app, channelFlag, self
 	keys, err := s.cfg.Releases.List(ctx, prefix)
 	if err != nil {
 		log.Printf("console: attach: list channels %s/%s: %v", sqid, app, err)
-		return "", &doorRefusal{http.StatusInternalServerError,
-			"could not list this app's channels — try again in a moment"}
+		return "", &doorRefusal{Status: http.StatusInternalServerError,
+			Msg: "could not list this app's channels — try again in a moment"}
 	}
 	var names []string
 	for _, k := range keys {
@@ -563,13 +576,13 @@ func (s *Server) attachChannel(ctx context.Context, sqid, app, channelFlag, self
 	sort.Strings(names)
 	switch len(names) {
 	case 0:
-		return "", &doorRefusal{http.StatusUnprocessableEntity,
-			"nothing shipped yet — carlos ship first"}
+		return "", &doorRefusal{Status: http.StatusUnprocessableEntity,
+			Msg: "nothing shipped yet — carlos ship first"}
 	case 1:
 		return names[0], nil
 	}
-	return "", &doorRefusal{http.StatusUnprocessableEntity,
-		"this app follows several channels (" + strings.Join(names, ", ") +
+	return "", &doorRefusal{Status: http.StatusUnprocessableEntity,
+		Msg: "this app follows several channels (" + strings.Join(names, ", ") +
 			") — say which one this domain serves"}
 }
 
@@ -593,8 +606,8 @@ func attachWrote(rec provision.Record) bool {
 // member meets it.
 func (s *Server) bucketRefusal() *doorRefusal {
 	if s.cfg.Releases == nil {
-		return &doorRefusal{http.StatusServiceUnavailable,
-			"no deployment bucket on this host — the console is running without one"}
+		return &doorRefusal{Status: http.StatusServiceUnavailable,
+			Msg: "no deployment bucket on this host — the console is running without one"}
 	}
 	return nil
 }
@@ -644,7 +657,7 @@ func (s *Server) attachFirstRouteWithLifetime(ctx context.Context, acct *Account
 	life, err := s.store.AppLife(acct.ID, app)
 	if err != nil {
 		log.Printf("console: attach %s: read the app: %v", host, err)
-		return attachResult{}, &doorRefusal{http.StatusBadGateway, msgLifetimeAppUnreadable}
+		return attachResult{}, &doorRefusal{Status: http.StatusBadGateway, Msg: msgLifetimeAppUnreadable}
 	}
 	lifetime := ""
 	if life != nil {
@@ -680,8 +693,8 @@ func (s *Server) attachFirstRouteLocked(ctx context.Context, acct *Account, app,
 		CreatedAt: time.Now().UTC(), CreatedBy: principal,
 	}
 	rec.HA = s.shouldStampHA(rec) // never true for a static record
-	ambiguous := &doorRefusal{http.StatusInternalServerError,
-		"could not declare the route for this domain — nothing was attached, try again"}
+	ambiguous := &doorRefusal{Status: http.StatusInternalServerError,
+		Msg: "could not declare the route for this domain — nothing was attached, try again"}
 	_, err = s.createRecordWithLifetimeLocked(ctx, rec, lifetime)
 	switch {
 	case err == nil:
@@ -707,8 +720,8 @@ func (s *Server) attachFirstRouteLocked(ctx context.Context, acct *Account, app,
 		}
 		log.Printf("console: attach %s: existing record is not this door's to adopt (read: %v)", host, gerr)
 		s.rollbackAttachLocked(ctx, acct, app, host, created)
-		return attachResult{}, &doorRefusal{http.StatusUnprocessableEntity,
-			"a route record already exists for this host — detach it or pick another hostname"}
+		return attachResult{}, &doorRefusal{Status: http.StatusUnprocessableEntity,
+			Msg: "a route record already exists for this host — detach it or pick another hostname"}
 	}
 	log.Printf("console: attach %s: record write: %v", host, err)
 	s.rollbackAttachLocked(ctx, acct, app, host, created)
@@ -756,27 +769,27 @@ func (s *Server) rollbackAttachLocked(ctx context.Context, acct *Account, app, h
 // diffed against each other to learn anything either one refuses to say.
 func claimRefusal(host string, err error) *doorRefusal {
 	if msg, ok := claimAliasRefusal(err); ok {
-		return &doorRefusal{http.StatusConflict, msg}
+		return &doorRefusal{Status: http.StatusConflict, Msg: msg}
 	}
 	if errors.Is(err, hostops.ErrPending) {
-		return &doorRefusal{http.StatusConflict, claimRetireBusyMsg}
+		return &doorRefusal{Status: http.StatusConflict, Msg: claimRetireBusyMsg}
 	}
 	if errors.Is(err, hostops.ErrContract) {
-		return &doorRefusal{http.StatusConflict, err.Error()}
+		return &doorRefusal{Status: http.StatusConflict, Msg: err.Error()}
 	}
 	if errors.Is(err, domains.ErrHostUnavailable) {
-		return &doorRefusal{http.StatusConflict, hostUnavailableMsg}
+		return &doorRefusal{Status: http.StatusConflict, Msg: hostUnavailableMsg}
 	}
 	// The caller's own regional claim (#447): every writer answers it only
 	// after its owner match, so this names nobody else's hostname. RD-26
 	// here; a door with its own words for it (the catch-all door) answers
 	// it before calling this.
 	if errors.Is(err, domains.ErrRegionalClaim) {
-		return &doorRefusal{http.StatusConflict, domains.ErrRegionalClaim.Error()}
+		return &doorRefusal{Status: http.StatusConflict, Msg: domains.ErrRegionalClaim.Error()}
 	}
 	log.Printf("console: attach %s: claim write: %v", host, err)
-	return &doorRefusal{http.StatusInternalServerError,
-		"could not claim this domain — try again in a moment"}
+	return &doorRefusal{Status: http.StatusInternalServerError,
+		Msg: "could not claim this domain — try again in a moment"}
 }
 
 // platformNote marks an audit row written through the platform door (#209),

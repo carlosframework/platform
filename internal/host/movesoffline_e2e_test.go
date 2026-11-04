@@ -397,7 +397,7 @@ func newE2EWorld(t *testing.T, opts landOpts) *e2eWorld {
 // lifetimes publishes each row's (incarnation, serving_seq).
 func (w *e2eWorld) publish(b *offBox) {
 	w.t.Helper()
-	sharedPool, inbound := edgesFileEligibility(b.getenv)
+	sharedPool, inbound, namedPools := edgesFileEligibility(b.getenv)
 	aws := sealIERegion
 	if b.region == "uk" {
 		aws = sealUKRegion
@@ -409,6 +409,7 @@ func (w *e2eWorld) publish(b *offBox) {
 		HibernationConfigured: strings.TrimSpace(b.getenv("CARLOS_HIBERNATE_BUCKET")) != "",
 		ServesSharedPool:      sharedPool,
 		AcceptsInbound:        inbound,
+		NamedPools:            namedPools,
 		SecretsKeyFP:          edgesFileSecretsFP(b.getenv),
 		Capabilities:          withOfflineCapability(edgesFileCapabilities(b.getenv), b.w.cfg.OfflineCapable && b.w.cfg.Offline != nil),
 	}

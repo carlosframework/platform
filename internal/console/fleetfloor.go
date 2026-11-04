@@ -181,7 +181,7 @@ func (s *Server) fleetCreateFloorRefusal(ctx context.Context) *doorRefusal {
 	keys, err := s.cfg.Releases.List(ctx, prefix)
 	if err != nil {
 		log.Printf("console: fleet create barrier: list %s: %v", prefix, err)
-		return &doorRefusal{http.StatusServiceUnavailable, consoleFleetCreateUnreadable}
+		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: consoleFleetCreateUnreadable}
 	}
 	var channels []string
 	for _, key := range keys {
@@ -198,13 +198,13 @@ func (s *Server) fleetCreateFloorRefusal(ctx context.Context) *doorRefusal {
 		}
 		if err != nil {
 			log.Printf("console: fleet create barrier: system pointer %s: %v", ch, err)
-			return &doorRefusal{http.StatusServiceUnavailable, consoleFleetCreateUnreadable}
+			return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: consoleFleetCreateUnreadable}
 		}
 		if p.AllowBelowFleetForwardFloor {
 			continue
 		}
 		if v, ok := release.ParseReleaseVersion(p.Current.Version); !ok || v.Compare(release.FleetForwardFloor) < 0 {
-			return &doorRefusal{http.StatusConflict, fmt.Sprintf(consoleFleetCreateFloorRefusal, ch, p.Current.Version, floor, floor)}
+			return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf(consoleFleetCreateFloorRefusal, ch, p.Current.Version, floor, floor)}
 		}
 	}
 	return nil

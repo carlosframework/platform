@@ -741,7 +741,7 @@ func (s *Server) setDomainCapabilities(w http.ResponseWriter, r *http.Request, c
 	if catchall && !cur.Catchall {
 		if ref := s.regionalDescendantRefusal(ctx, host); ref != nil {
 			if ref.Status == http.StatusConflict {
-				ref = &doorRefusal{http.StatusConflict, catchallOverRegionalMsg(host)}
+				ref = &doorRefusal{Status: http.StatusConflict, Msg: catchallOverRegionalMsg(host)}
 			}
 			jsonError(w, ref.Status, ref.Msg)
 			return false
@@ -855,7 +855,7 @@ func (s *Server) wildcardEnablingRefusal(ctx context.Context, p Principal, host 
 	// wildcards spec's ACME story (§4): this deployment's own zone
 	// issues the wildcard cert, so it must control the challenge record.
 	if s.delegationZone == "" {
-		return &doorRefusal{http.StatusUnprocessableEntity, "deployment has no delegation zone configured"}
+		return &doorRefusal{Status: http.StatusUnprocessableEntity, Msg: "deployment has no delegation zone configured"}
 	}
 	// PEEKED before the DNS round trip (C33 review): once a principal
 	// has already tripped wildFail, running the lookup again buys the
@@ -865,7 +865,7 @@ func (s *Server) wildcardEnablingRefusal(ctx context.Context, p Principal, host 
 	// CONSUMED (below) put there — so this can never turn away a
 	// legitimate, exempt caller.
 	if s.wildFailTripped(p, time.Now()) {
-		return &doorRefusal{http.StatusTooManyRequests, wildFailMsg}
+		return &doorRefusal{Status: http.StatusTooManyRequests, Msg: wildFailMsg}
 	}
 	if !s.delegationCNAMEDelegated(ctx, host) {
 		// CONSUMED only here, on an ACTUAL failure (spec §4a). A
@@ -876,10 +876,10 @@ func (s *Server) wildcardEnablingRefusal(ctx context.Context, p Principal, host 
 		// FAILURES rather than on attempts — a caller whose CNAME is
 		// correct never meets it at all.
 		if !s.allowWildFail(p, time.Now()) {
-			return &doorRefusal{http.StatusTooManyRequests, wildFailMsg}
+			return &doorRefusal{Status: http.StatusTooManyRequests, Msg: wildFailMsg}
 		}
-		return &doorRefusal{http.StatusUnprocessableEntity,
-			"create CNAME _acme-challenge." + host + " -> _acme-challenge." + host + "." + s.delegationZone + ", then retry"}
+		return &doorRefusal{Status: http.StatusUnprocessableEntity,
+			Msg: "create CNAME _acme-challenge." + host + " -> _acme-challenge." + host + "." + s.delegationZone + ", then retry"}
 	}
 	return nil
 }

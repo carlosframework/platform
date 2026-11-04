@@ -385,7 +385,7 @@ func TestEgressNoPolicyBoxPublishesAsMain(t *testing.T) {
 			mainBody := fmt.Sprintf(mainNoPolicyEdges, probeGen.Generation)
 			const addrsField = `"addrs":["10.0.1.5","fe80::1"],`
 			wantBody := strings.Replace(mainBody, `"generation":`, addrsField+`"generation":`, 1)
-			wantBody = strings.Replace(wantBody, `"moves_protocol":`, `"burst_notices":true,"moves_protocol":`, 1)
+			wantBody = strings.Replace(wantBody, `"moves_protocol":`, `"named_pools":[],"burst_notices":true,"moves_protocol":`, 1)
 			if string(body) != wantBody {
 				t.Fatalf("the edges file is not main's plus addrs and burst_notices:\n%s\nwant:\n%s", body, wantBody)
 			}

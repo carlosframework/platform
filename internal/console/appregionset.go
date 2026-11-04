@@ -266,16 +266,16 @@ func (s *Server) setAppRegion(ctx context.Context, acct *Account, app string, fo
 	// operation, and this one has none: refused before anything is read
 	// (host claims are shelved; claimRenameUnsupportedMsg is the precedent).
 	if s.cfg.HostClaim {
-		return appRegionView{}, &doorRefusal{http.StatusConflict, appRegionSetCopy.ClaimOff}
+		return appRegionView{}, &doorRefusal{Status: http.StatusConflict, Msg: appRegionSetCopy.ClaimOff}
 	}
 	// With no home named, the home has no code to choose, so a change away
 	// from it could never be undone here.
 	if s.regionHome() == "" {
-		return appRegionView{}, &doorRefusal{http.StatusConflict, appRegionSetCopy.NoHome}
+		return appRegionView{}, &doorRefusal{Status: http.StatusConflict, Msg: appRegionSetCopy.NoHome}
 	}
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return appRegionView{}, &doorRefusal{http.StatusBadRequest, appRegionSetCopy.NoRegion}
+		return appRegionView{}, &doorRefusal{Status: http.StatusBadRequest, Msg: appRegionSetCopy.NoRegion}
 	}
 	code := s.homeRegionIn(raw)
 	choices, ref := s.appRegionChoices(ctx)
@@ -284,9 +284,9 @@ func (s *Server) setAppRegion(ctx context.Context, acct *Account, app string, fo
 	}
 	if (code != "" && !provision.ValidRegion(code)) || !slices.Contains(choices, s.homeRegionOut(code)) {
 		if len(choices) == 0 {
-			return appRegionView{}, &doorRefusal{http.StatusBadRequest, fmt.Sprintf(appRegionSetCopy.NotOfferedNone, raw)}
+			return appRegionView{}, &doorRefusal{Status: http.StatusBadRequest, Msg: fmt.Sprintf(appRegionSetCopy.NotOfferedNone, raw)}
 		}
-		return appRegionView{}, &doorRefusal{http.StatusBadRequest, fmt.Sprintf(appRegionSetCopy.NotOffered, raw, strings.Join(choices, ", "))}
+		return appRegionView{}, &doorRefusal{Status: http.StatusBadRequest, Msg: fmt.Sprintf(appRegionSetCopy.NotOffered, raw, strings.Join(choices, ", "))}
 	}
 	// The region must also be able to take an instance now, by the same
 	// positive test the create door puts an app-derived region to
@@ -298,25 +298,25 @@ func (s *Server) setAppRegion(ctx context.Context, acct *Account, app string, fo
 			if err != nil {
 				log.Printf("console: app region %s/%s: read edges: %v", acct.Sqid, app, err)
 			}
-			return appRegionView{}, &doorRefusal{http.StatusServiceUnavailable, fmt.Sprintf(appRegionSetCopy.Unconfirmed, raw)}
+			return appRegionView{}, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: fmt.Sprintf(appRegionSetCopy.Unconfirmed, raw)}
 		}
 		reason := "absent"
 		if c, ok := findCandidate(s.regionCands(snap), code); ok {
 			reason = c.unavailableReason()
 		}
 		if reason != "" {
-			return appRegionView{}, &doorRefusal{http.StatusConflict, fmt.Sprintf(appRegionSetCopy.Unavailable, raw, reasonText(reason))}
+			return appRegionView{}, &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf(appRegionSetCopy.Unavailable, raw, reasonText(reason))}
 		}
 	}
 	pol := s.appPolicy(ctx, acct, app)
 	switch {
 	case pol.State == policyUnreadable:
-		return appRegionView{}, &doorRefusal{http.StatusBadGateway, appRegionSetCopy.PolicyUnread}
+		return appRegionView{}, &doorRefusal{Status: http.StatusBadGateway, Msg: appRegionSetCopy.PolicyUnread}
 	case pol.Placed != "":
 		name, _ := strings.CutPrefix(pol.Placed, "fleet/")
-		return appRegionView{}, &doorRefusal{http.StatusConflict, fmt.Sprintf(appRegionSetCopy.OnFleet, app, name)}
+		return appRegionView{}, &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf(appRegionSetCopy.OnFleet, app, name)}
 	case pol.pooled():
-		return appRegionView{}, &doorRefusal{http.StatusConflict, fmt.Sprintf(appRegionSetCopy.Pooled, app)}
+		return appRegionView{}, &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf(appRegionSetCopy.Pooled, app)}
 	case !pol.allows(code):
 		var allowed []string
 		for _, c := range choices {
@@ -325,24 +325,24 @@ func (s *Server) setAppRegion(ctx context.Context, acct *Account, app string, fo
 			}
 		}
 		if len(allowed) == 0 {
-			return appRegionView{}, &doorRefusal{http.StatusConflict, fmt.Sprintf(appRegionSetCopy.NotAllowedNone, raw)}
+			return appRegionView{}, &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf(appRegionSetCopy.NotAllowedNone, raw)}
 		}
-		return appRegionView{}, &doorRefusal{http.StatusConflict, fmt.Sprintf(appRegionSetCopy.NotAllowed, raw, strings.Join(allowed, ", "))}
+		return appRegionView{}, &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf(appRegionSetCopy.NotAllowed, raw, strings.Join(allowed, ", "))}
 	}
 
 	defer s.lockApp(acct.Sqid, app)()
 	inc, live, err := s.store.AppIncarnationContext(ctx, acct.ID, app)
 	if err != nil {
 		log.Printf("console: app region %s/%s: incarnation: %v", acct.Sqid, app, err)
-		return appRegionView{}, &doorRefusal{http.StatusInternalServerError, appRegionSetCopy.WriteFailed}
+		return appRegionView{}, &doorRefusal{Status: http.StatusInternalServerError, Msg: appRegionSetCopy.WriteFailed}
 	}
 	if !live || inc != found {
-		return appRegionView{}, &doorRefusal{http.StatusConflict, appRegionSetCopy.Changed}
+		return appRegionView{}, &doorRefusal{Status: http.StatusConflict, Msg: appRegionSetCopy.Changed}
 	}
 	from, fromSource, err := s.store.AppRegion(acct.ID, app)
 	if err != nil {
 		log.Printf("console: app region %s/%s: read: %v", acct.Sqid, app, err)
-		return appRegionView{}, &doorRefusal{http.StatusBadGateway, msgAppRegionUnreadable}
+		return appRegionView{}, &doorRefusal{Status: http.StatusBadGateway, Msg: msgAppRegionUnreadable}
 	}
 	home, names := s.regionHome(), s.regionNames()
 	newLabel := regionlabel.ForCode(code, home, names)
@@ -355,10 +355,10 @@ func (s *Server) setAppRegion(ctx context.Context, acct *Account, app string, fo
 	ok, err := s.store.SetAppRegion(ctx, acct.ID, app, inc, from, code, time.Now())
 	if err != nil {
 		log.Printf("console: app region %s/%s: write: %v", acct.Sqid, app, err)
-		return appRegionView{}, &doorRefusal{http.StatusInternalServerError, appRegionSetCopy.WriteFailed}
+		return appRegionView{}, &doorRefusal{Status: http.StatusInternalServerError, Msg: appRegionSetCopy.WriteFailed}
 	}
 	if !ok {
-		return appRegionView{}, &doorRefusal{http.StatusConflict, appRegionSetCopy.Changed}
+		return appRegionView{}, &doorRefusal{Status: http.StatusConflict, Msg: appRegionSetCopy.Changed}
 	}
 	detail := fmt.Sprintf(appRegionSetCopy.AuditChanged, app, oldLabel.Text, newLabel.Text)
 	if via != "" {
@@ -376,7 +376,7 @@ func (s *Server) setAppRegion(ctx context.Context, acct *Account, app string, fo
 // files, per change; never on a page view.
 func (s *Server) appRegionChoices(ctx context.Context) ([]string, *doorRefusal) {
 	if s.cfg.Releases == nil {
-		return nil, &doorRefusal{http.StatusServiceUnavailable, appRegionSetCopy.OptionsUnread}
+		return nil, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: appRegionSetCopy.OptionsUnread}
 	}
 	return s.explicitChoices(s.readExplicitGate(ctx)), nil
 }

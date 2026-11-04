@@ -119,11 +119,11 @@ func (s *Server) teamFloorCandidates(ctx context.Context, reg consoleRegistry, p
 // placement's C01 or C02.
 func (s *Server) teamFloorRefusal(ctx context.Context, reg consoleRegistry, placed, region, host, hosting string) *doorRefusal {
 	if s.cfg.Releases == nil {
-		return &doorRefusal{http.StatusServiceUnavailable, teamFloorUnreadableMsg}
+		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: teamFloorUnreadableMsg}
 	}
 	fresh, ok := s.teamFloorCandidates(ctx, reg, placed, region)
 	if !ok {
-		return &doorRefusal{http.StatusServiceUnavailable, teamFloorUnreadableMsg}
+		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: teamFloorUnreadableMsg}
 	}
 	floor := release.TeamEnvironmentFloor.String()
 	var old *status.Box
@@ -133,7 +133,7 @@ func (s *Server) teamFloorRefusal(ctx context.Context, reg consoleRegistry, plac
 			continue
 		}
 		if hosting != "" && b.Label == hosting {
-			return &doorRefusal{http.StatusConflict, fmt.Sprintf(teamHostBelowFloorMsg, host, b.Label, floor, boxReleaseWord(b), floor, host)}
+			return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf(teamHostBelowFloorMsg, host, b.Label, floor, boxReleaseWord(b), floor, host)}
 		}
 		if old == nil || b.Label < old.Label {
 			old = &fresh[i]
@@ -143,10 +143,10 @@ func (s *Server) teamFloorRefusal(ctx context.Context, reg consoleRegistry, plac
 		return nil
 	}
 	if fleet, ok := registry.FleetPlacement(placed); ok {
-		return &doorRefusal{http.StatusConflict, fmt.Sprintf(teamFleetBelowFloorMsg, fleet, floor, old.Label, boxReleaseWord(*old), floor)}
+		return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf(teamFleetBelowFloorMsg, fleet, floor, old.Label, boxReleaseWord(*old), floor)}
 	}
 	name := s.rootfsRegionName(ctx, region)
-	return &doorRefusal{http.StatusConflict, fmt.Sprintf(teamRegionBelowFloorMsg, name, floor, old.Label, boxReleaseWord(*old), name, floor)}
+	return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf(teamRegionBelowFloorMsg, name, floor, old.Label, boxReleaseWord(*old), name, floor)}
 }
 
 // hostingBoxOf is the box label an instance is served from, as the edges

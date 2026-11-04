@@ -27,7 +27,9 @@ import (
 //     S3Store literal over the deployment bucket: listed in
 //     deploymentManualSites, and the test checks the same function calls
 //     EnableChangeIndex at least once per site;
-//   - anything else: listed in otherBucketOpeners with the reason.
+//   - a read-only observer of the deployment bucket, which never writes
+//     and so needs no change-index bump, or anything else: listed in
+//     otherBucketOpeners with the reason.
 //
 // Keys are "path/from/module/root.go:enclosingFunc". Every entry carries the
 // number of sites it covers, and the test fails when the count found under
@@ -39,10 +41,10 @@ type openerEntry struct {
 	count  int
 }
 
-// otherBucketOpeners are the sites that open a store which is not the
-// deployment bucket: through NewS3Store, NewS3StoreIn, an S3Store literal or
-// NewDirStore.
+// otherBucketOpeners are non-deployment stores and read-only deployment
+// observers: through NewS3Store, NewS3StoreIn, an S3Store literal or NewDirStore.
 var otherBucketOpeners = map[string]openerEntry{
+	"internal/console/hacapacity_observe.go:newHACapacityStore":       {"read-only deployment observer for control/edges/, status/boxes/ and identity records, with a one-attempt client; never writes, so no change-index bump is needed", 1},
 	"internal/host/hadepartures_wiring.go:armHADepartures":            {"regional data bucket for termination proofs beside locks", 1},
 	"cmd/console/main.go:serve":                                       {"console seed data store: the database/data bucket (seeds/), not the deployment bucket", 1},
 	"internal/host/seedwiring.go:seedDataOpener":                      {"this region's data bucket, where seeds/ lives", 1},

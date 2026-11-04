@@ -62,7 +62,7 @@ var (
 // one seed door: "from" and "import" together are refused.
 func seedOneDoorRefusal(from, imp bool) *doorRefusal {
 	if from && imp {
-		return &doorRefusal{http.StatusBadRequest, "a create takes from or import, not both."}
+		return &doorRefusal{Status: http.StatusBadRequest, Msg: "a create takes from or import, not both."}
 	}
 	return nil
 }
@@ -73,13 +73,13 @@ func seedOneDoorRefusal(from, imp bool) *doorRefusal {
 func importShapeRefusal(imp seedImportReq) *doorRefusal {
 	switch {
 	case imp.Bytes <= 0:
-		return &doorRefusal{http.StatusBadRequest, importSizeRule}
+		return &doorRefusal{Status: http.StatusBadRequest, Msg: importSizeRule}
 	case imp.Bytes > seedMaxBytes:
-		return &doorRefusal{http.StatusRequestEntityTooLarge, importSizeRule}
+		return &doorRefusal{Status: http.StatusRequestEntityTooLarge, Msg: importSizeRule}
 	case !sha256Hex.MatchString(imp.SHA256):
-		return &doorRefusal{http.StatusBadRequest, "sha256 must be 64 lowercase hex characters"}
+		return &doorRefusal{Status: http.StatusBadRequest, Msg: "sha256 must be 64 lowercase hex characters"}
 	case !validReplaces(imp.Replaces):
-		return &doorRefusal{http.StatusBadRequest, "replaces must name the address the import takes over, as host:port"}
+		return &doorRefusal{Status: http.StatusBadRequest, Msg: "replaces must name the address the import takes over, as host:port"}
 	}
 	return nil
 }
@@ -489,7 +489,7 @@ func awaitingUpload(rec *provision.Record, id string) bool {
 
 // notAnImportRefusal is SD-N59.
 func notAnImportRefusal(host string) *doorRefusal {
-	return &doorRefusal{http.StatusConflict, fmt.Sprintf("%s is not an import.", host)}
+	return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf("%s is not an import.", host)}
 }
 
 // staleUploadRefusal is the upload's answer to a record that no longer
@@ -502,7 +502,7 @@ func staleUploadRefusal(host string, rec *provision.Record, id string) *doorRefu
 	case !rec.Seed.Import():
 		return notAnImportRefusal(host)
 	}
-	return &doorRefusal{http.StatusConflict, fmt.Sprintf("%s is %s. It takes an upload only while it waits for one.", host, rec.Seed.State)}
+	return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf("%s is %s. It takes an upload only while it waits for one.", host, rec.Seed.State)}
 }
 
 // spoolImport reads the body into spool, never more than the declared

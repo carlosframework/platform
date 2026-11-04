@@ -383,11 +383,11 @@ func (s *Server) policyStillTheApp(ctx context.Context, acct *Account, app strin
 	switch {
 	case err != nil:
 		s.policyLogf("console: app policy %s/%s: recheck the app: %v", acct.Sqid, app, err)
-		return &doorRefusal{http.StatusServiceUnavailable, policyReadFailedMsg}
+		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: policyReadFailedMsg}
 	case !ok || now != inc:
 		s.policyLogf("console: app policy %s/%s: the app was deleted, renamed or moved during the request; nothing written",
 			acct.Sqid, app)
-		return &doorRefusal{http.StatusConflict, policyAppReplacedMsg}
+		return &doorRefusal{Status: http.StatusConflict, Msg: policyAppReplacedMsg}
 	}
 	return nil
 }
@@ -590,10 +590,10 @@ func (s *Server) writePolicy(ctx context.Context, acct *Account, app, addr strin
 	p apppolicy.Policy, next uint64, etag, detail string) (policyReply, *doorRefusal) {
 	life, lifeErr := s.store.AppLife(acct.ID, app)
 	if lifeErr != nil || life != nil && life.DemoID != "" && (p.Demo == nil || p.Demo.ID != life.DemoID || p.Demo.Lifetime != life.Lifetime || p.Demo.ExpiresAt != life.ExpiresAt) {
-		return policyReply{}, &doorRefusal{http.StatusForbidden, demoCopy["DEMO-POLICY"]}
+		return policyReply{}, &doorRefusal{Status: http.StatusForbidden, Msg: demoCopy["DEMO-POLICY"]}
 	}
 	if p.Demo != nil && (life == nil || life.DemoID != p.Demo.ID || !life.Temporary()) {
-		return policyReply{}, &doorRefusal{http.StatusForbidden, demo.ErrPolicy.Error()}
+		return policyReply{}, &doorRefusal{Status: http.StatusForbidden, Msg: demo.ErrPolicy.Error()}
 	}
 	_, done, ref := s.policyAttempt(ctx, hold)
 	done()
@@ -602,7 +602,7 @@ func (s *Server) writePolicy(ctx context.Context, acct *Account, app, addr strin
 	}
 	if err := s.auditRequired(ctx, acct, app, addr, detail); err != nil {
 		s.policyLogf("console: app policy %s/%s: audit: %v", acct.Sqid, app, err)
-		return policyReply{}, &doorRefusal{http.StatusServiceUnavailable, policyAuditFailedMsg}
+		return policyReply{}, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: policyAuditFailedMsg}
 	}
 	p.Account, p.App, p.Revision, p.SignedAt = acct.Sqid, app, next, time.Now().UTC()
 	_, done, ref = s.policyAttempt(ctx, hold)
@@ -613,11 +613,11 @@ func (s *Server) writePolicy(ctx context.Context, acct *Account, app, addr strin
 	done()
 	if err != nil {
 		s.policyLogf("console: app policy %s/%s: sign: %v", acct.Sqid, app, err)
-		return policyReply{}, &doorRefusal{http.StatusServiceUnavailable, policyRecordFailedMsg}
+		return policyReply{}, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: policyRecordFailedMsg}
 	}
 	if err := s.store.RecordAppPolicyContext(ctx, acct.ID, app, next, wire); err != nil {
 		s.policyLogf("console: app policy %s/%s: record revision %d: %v", acct.Sqid, app, next, err)
-		return policyReply{}, &doorRefusal{http.StatusServiceUnavailable, policyRecordFailedMsg}
+		return policyReply{}, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: policyRecordFailedMsg}
 	}
 	// The content this holding builds on is now the table's.
 	s.markPolicyTouched(acct.Sqid+"/"+app, hold.n)
@@ -644,8 +644,8 @@ func (s *Server) writePolicy(ctx context.Context, acct *Account, app, addr strin
 // recreated; a create whose object is still absent is tried again as a create.
 func (s *Server) publishPolicy(ctx context.Context, acct *Account, app string, hold policyHolding,
 	wire []byte, next uint64, etag string) (string, *doorRefusal) {
-	lost := &doorRefusal{http.StatusServiceUnavailable, policyLeaseLostMsg}
-	unpublished := &doorRefusal{http.StatusBadGateway, policyUnpublishedMsg}
+	lost := &doorRefusal{Status: http.StatusServiceUnavailable, Msg: policyLeaseLostMsg}
+	unpublished := &doorRefusal{Status: http.StatusBadGateway, Msg: policyUnpublishedMsg}
 	pub := s.policyPub()
 	created := etag == ""
 	for attempt := 0; attempt < doorKeyPublishAttempts; attempt++ {

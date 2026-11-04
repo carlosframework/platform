@@ -82,11 +82,11 @@ func domainBuyErrorRefusal(err error) *doorRefusal {
 	case errors.Is(err, domainreg.ErrNotAvailable), errors.Is(err, registrar.ErrUnavailable):
 		return claimRefusal("", domains.ErrHostUnavailable)
 	case errors.Is(err, domainreg.ErrNotRegistrable):
-		return &doorRefusal{http.StatusUnprocessableEntity, domainBuyCopy["nameError"]}
+		return &doorRefusal{Status: http.StatusUnprocessableEntity, Msg: domainBuyCopy["nameError"]}
 	case errors.Is(err, domainreg.ErrTLDNotOffered):
-		return &doorRefusal{http.StatusUnprocessableEntity, domainBuyCopy["notOffered"]}
+		return &doorRefusal{Status: http.StatusUnprocessableEntity, Msg: domainBuyCopy["notOffered"]}
 	case errors.Is(err, domainreg.ErrPremium):
-		return &doorRefusal{http.StatusUnprocessableEntity, domainBuyCopy["premium"]}
+		return &doorRefusal{Status: http.StatusUnprocessableEntity, Msg: domainBuyCopy["premium"]}
 	case errors.Is(err, domainreg.ErrCostAboveCeiling), errors.Is(err, registrar.ErrRefused), errors.Is(err, registrar.ErrIndeterminate):
 		log.Printf("console: domain buy refused: %v", err)
 	default:
@@ -106,7 +106,7 @@ var domainPurchaseCopy = struct {
 }
 
 func domainBuyStateRefusal(key string, status int) *doorRefusal {
-	return &doorRefusal{status, domainBuyCopy[key]}
+	return &doorRefusal{Status: status, Msg: domainBuyCopy[key]}
 }
 
 func (s *Server) domainBuyRegistrarRefusal(ctx context.Context, acct *Account, name string, err error) *doorRefusal {

@@ -28,7 +28,7 @@ func (s *Server) domainPurchaseReady() bool {
 }
 
 func domainBuyUnavailable() *doorRefusal {
-	return &doorRefusal{http.StatusServiceUnavailable, domainBuyCopy["unavailable"]}
+	return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: domainBuyCopy["unavailable"]}
 }
 
 // admitDomainBuy is shared by every check and purchase door after owner/person
@@ -84,7 +84,7 @@ func (s *Server) admitDomainBuy(ctx context.Context, acct *Account, name string,
 		return domainreg.Quote{}, domainBuyStateRefusal("currency", http.StatusUnprocessableEntity)
 	}
 	if !s.domainChecks.allow(acct.ID) {
-		return domainreg.Quote{}, &doorRefusal{http.StatusTooManyRequests, domainBuyCopy["rate"]}
+		return domainreg.Quote{}, &doorRefusal{Status: http.StatusTooManyRequests, Msg: domainBuyCopy["rate"]}
 	}
 	a, err := s.cfg.Registrar.Check(ctx, name)
 	if err != nil {
@@ -154,7 +154,7 @@ func (s *Server) startDomainPurchase(ctx context.Context, acct *Account, app, na
 		return nil, "", nil, &doorRefusal{Status: http.StatusNotFound}
 	}
 	if err := c.Validate(); err != nil {
-		return nil, "", nil, &doorRefusal{http.StatusUnprocessableEntity, domainBuyCopy["contactError"]}
+		return nil, "", nil, &doorRefusal{Status: http.StatusUnprocessableEntity, Msg: domainBuyCopy["contactError"]}
 	}
 	h, release, err := s.holdBilling(acct)
 	if err != nil {
@@ -186,7 +186,7 @@ func (s *Server) startDomainPurchase(ctx context.Context, acct *Account, app, na
 	}
 	if count >= s.cfg.DomainCatalog.DailyCap {
 		release()
-		return nil, "", nil, &doorRefusal{http.StatusTooManyRequests, domainPurchaseCopy.DailyCap}
+		return nil, "", nil, &doorRefusal{Status: http.StatusTooManyRequests, Msg: domainPurchaseCopy.DailyCap}
 	}
 	balance, err := s.cfg.Registrar.Balance(ctx)
 	if err != nil {
@@ -258,7 +258,7 @@ func (s *Server) resumeDomainPurchase(ctx context.Context, p *DomainPurchase) (*
 			return p, "", domainBuyStateRefusal("billingSetup", http.StatusServiceUnavailable)
 		}
 		if p.State == PurchaseFailed && p.Reason == "contact" {
-			return p, "", &doorRefusal{http.StatusUnprocessableEntity, domainBuyCopy["contactError"]}
+			return p, "", &doorRefusal{Status: http.StatusUnprocessableEntity, Msg: domainBuyCopy["contactError"]}
 		}
 		return p, "", domainBuyUnavailable()
 	}
@@ -571,23 +571,29 @@ func (s *Server) advancePurchaseEffects(ctx context.Context, acct *Account, p *D
 		}
 		return billing.ErrIndeterminate
 	case PurchaseCaptured:
-		// Claim the attempt before either attach so concurrent calls do not lose its count.
-		if err := s.movePurchase(ctx, p, p.State, func(p *DomainPurchase) { p.Attempts++ }); err != nil {
+		// Reserve this revision before either attach; capacity refusals do not count as attempts.
+		if err := s.movePurchase(ctx, p, p.State, nil); err != nil {
 			return err
 		}
 		for _, host := range []string{p.Domain, "www." + p.Domain} {
 			_, ref := s.attachDomain(ctx, acct, p.App, host, "", "", p.Principal)
 			if ref != nil {
-				if err := s.movePurchase(ctx, p, p.State, func(p *DomainPurchase) { p.Reason = ref.Msg }); err != nil {
+				capacityRefused := ref.haCapacityRetryAfter > 0
+				if err := s.movePurchase(ctx, p, p.State, func(p *DomainPurchase) {
+					p.Reason = ref.Msg
+					if !capacityRefused {
+						p.Attempts++
+					}
+				}); err != nil {
 					return err
 				}
-				if p.Attempts == 10 {
+				if !capacityRefused && p.Attempts == 10 {
 					s.purchaseAlert(ctx, acct, p.Domain, p.ID, p.Reason)
 				}
 				return nil
 			}
 		}
-		return s.movePurchase(ctx, p, PurchaseDone, func(p *DomainPurchase) { p.Reason = "" })
+		return s.movePurchase(ctx, p, PurchaseDone, func(p *DomainPurchase) { p.Reason = ""; p.Attempts++ })
 	}
 	return nil
 }

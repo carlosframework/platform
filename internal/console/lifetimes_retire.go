@@ -380,11 +380,11 @@ func (s *Server) recoverRetirementLocked(ctx context.Context, r Retirement) {
 func lifetimeRetireRefusal(err error, settlingMsg, pendingMsg string, pendingStatus int) (*doorRefusal, bool) {
 	switch {
 	case errors.Is(err, errLifetimeSettling):
-		return &doorRefusal{http.StatusConflict, settlingMsg}, true
+		return &doorRefusal{Status: http.StatusConflict, Msg: settlingMsg}, true
 	case errors.Is(err, errRetireRefused):
-		return &doorRefusal{http.StatusConflict, msgRetireRefused}, true
+		return &doorRefusal{Status: http.StatusConflict, Msg: msgRetireRefused}, true
 	case errors.Is(err, errLifetimePending):
-		return &doorRefusal{pendingStatus, pendingMsg}, true
+		return &doorRefusal{Status: pendingStatus, Msg: pendingMsg}, true
 	}
 	return nil, false
 }

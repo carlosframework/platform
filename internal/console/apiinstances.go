@@ -1492,15 +1492,15 @@ func checkReplicaCreate(req replicaFields, rec *provision.Record) *doorRefusal {
 	// live. (The armed-placement gate below refuses one that names no real
 	// box; this refuses one that names nothing at all.)
 	if req.Role != "" && rec.Region == "" {
-		return &doorRefusal{http.StatusBadRequest,
-			"role replica needs a placement — pass the placement code the replica lives in as the create's region"}
+		return &doorRefusal{Status: http.StatusBadRequest,
+			Msg: "role replica needs a placement — pass the placement code the replica lives in as the create's region"}
 	}
 	// A replica does not carry a replica set of its own: the set is the
 	// HOME's opt-in naming where its replicas live, and a replica of a
 	// replica is not a shape the platform carries.
 	if req.Role != "" && len(req.Replicas) > 0 {
-		return &doorRefusal{http.StatusBadRequest,
-			"role replica with replicas: the placement set is the HOME record's opt-in — a replica does not carry one"}
+		return &doorRefusal{Status: http.StatusBadRequest,
+			Msg: "role replica with replicas: the placement set is the HOME record's opt-in — a replica does not carry one"}
 	}
 	// The home's own placement set is canonicalized (sorted, deduped,
 	// ValidRegion-checked) in place, so the wire column never carries a
@@ -1509,7 +1509,7 @@ func checkReplicaCreate(req replicaFields, rec *provision.Record) *doorRefusal {
 	if len(req.Replicas) > 0 {
 		norm, err := provision.ValidReplicas(req.Replicas)
 		if err != nil {
-			return &doorRefusal{http.StatusBadRequest, err.Error()}
+			return &doorRefusal{Status: http.StatusBadRequest, Msg: err.Error()}
 		}
 		rec.Replicas = norm
 	}
@@ -1834,50 +1834,54 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// An APP-DERIVED region needs positive eligibility — the secrets key
 	// included (R9) — and never rides the dormant gate (codex R2-2).
 	if regionFrom == "app" {
-		snap, err := s.liveEdges(ctx)
-		if err != nil {
-			log.Printf("console: api instances create %s/%s: read edges: %v", acct.Sqid, app, err)
-			jsonError(w, http.StatusServiceUnavailable, msgAppRegionUnconfirmed(s.homeRegionOut(region)))
-			return
-		}
-		// Incomplete evidence for a non-home region is "could not confirm"
-		// (C28, the same answer as a failed listing), not C16: the region
-		// may well be fine, and a box that could not be read is the one
-		// that may not be (re-review r1). The home needs no evidence.
-		if region != "" && !snap.EvidenceComplete() {
-			log.Printf("console: api instances create %s/%s: incomplete edges or snapshot read, region %s unconfirmed", acct.Sqid, app, region)
-			jsonError(w, http.StatusServiceUnavailable, msgAppRegionUnconfirmed(s.homeRegionOut(region)))
-			return
-		}
-		cands := s.regionCands(snap)
-		reason := "absent"
-		if c, ok := findCandidate(cands, region); ok {
-			reason = c.unavailableReason()
-		}
-		// Region HA (spec 2 §7, H27): the region is judged by the eligible
-		// set the create door's chooser will choose from, never by every
-		// sibling's own answer, and an empty set is the door's no-room
-		// refusal, alert included.
-		if x := s.placementChooser(""); x != nil {
-			switch boxes, err := x.PlaceableBoxes(ctx, s.cfg.claimPlacementRegion(region)); {
-			case errors.Is(err, hostops.ErrContract):
-				reason = "absent"
-			case err != nil:
-				log.Printf("console: api instances create %s/%s: region %s placeable boxes: %v", acct.Sqid, app, region, err)
+		// Active HA eligibility is checked from the shared observation after validation.
+		var cands []regionCandidate
+		if !s.haRegion(region) {
+			snap, err := s.liveEdges(ctx)
+			if err != nil {
+				log.Printf("console: api instances create %s/%s: read edges: %v", acct.Sqid, app, err)
 				jsonError(w, http.StatusServiceUnavailable, msgAppRegionUnconfirmed(s.homeRegionOut(region)))
 				return
-			case len(boxes) == 0:
-				writeClaimResponseError(w, s.noRoom(ctx, region))
-				return
-			default:
-				reason = ""
 			}
-		}
-		// Each list names only what an explicit request for this same
-		// instance would pass (codex plan-R4 2): instanceChoices.
-		if reason != "" {
-			jsonError(w, http.StatusBadRequest, msgAppRegionUnavailable(s.homeRegionOut(region), reason, s.instanceChoices(ctx, m.Regions, cands, region)))
-			return
+			// Incomplete evidence for a non-home region is "could not confirm"
+			// (C28, the same answer as a failed listing), not C16: the region
+			// may well be fine, and a box that could not be read is the one
+			// that may not be (re-review r1). The home needs no evidence.
+			if region != "" && !snap.EvidenceComplete() {
+				log.Printf("console: api instances create %s/%s: incomplete edges or snapshot read, region %s unconfirmed", acct.Sqid, app, region)
+				jsonError(w, http.StatusServiceUnavailable, msgAppRegionUnconfirmed(s.homeRegionOut(region)))
+				return
+			}
+			cands = s.regionCands(snap)
+			reason := "absent"
+			if c, ok := findCandidate(cands, region); ok {
+				reason = c.unavailableReason()
+			}
+			// Region HA (spec 2 §7, H27): the region is judged by the eligible
+			// set the create door's chooser will choose from, never by every
+			// sibling's own answer, and an empty set is the door's no-room
+			// refusal, alert included.
+			if x := s.placementChooser(""); x != nil {
+				switch boxes, err := x.PlaceableBoxes(ctx, s.cfg.claimPlacementRegion(region)); {
+				case errors.Is(err, hostops.ErrContract):
+					reason = "absent"
+				case err != nil:
+					log.Printf("console: api instances create %s/%s: region %s placeable boxes: %v", acct.Sqid, app, region, err)
+					jsonError(w, http.StatusServiceUnavailable, msgAppRegionUnconfirmed(s.homeRegionOut(region)))
+					return
+				case len(boxes) == 0:
+					writeClaimResponseError(w, s.noRoom(ctx, region))
+					return
+				default:
+					reason = ""
+				}
+			}
+			// Each list names only what an explicit request for this same
+			// instance would pass (codex plan-R4 2): instanceChoices.
+			if reason != "" {
+				jsonError(w, http.StatusBadRequest, msgAppRegionUnavailable(s.homeRegionOut(region), reason, s.instanceChoices(ctx, m.Regions, cands, region)))
+				return
+			}
 		}
 		if !instanceRegionAllowed(m.Regions, region) {
 			jsonError(w, http.StatusBadRequest, msgAppRegionNotAllowed(s.homeRegionOut(region), s.instanceChoices(ctx, m.Regions, cands, region)))
@@ -1944,57 +1948,67 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// hibernation bucket it would never have used. The predicate is
 	// provision.Record's own (DerivesPaths), asked of a probe record rather
 	// than restated here, so it cannot drift from what reconcile will mint.
-	if placed == "" && region != "" {
-		// Region HA (spec 2 §7, H27): a region with no box that has room is
-		// the no-room refusal, before this gate answers it as a 400.
-		if err := s.roomIn(ctx, region, m.Pool); err != nil {
-			writeClaimResponseError(w, err)
-			return
-		}
-		probe := provision.Record{Kind: strings.TrimSpace(req.Kind), Addrs: req.Addrs, Role: probeRec.Role}
-		caps, published := s.placementsIn(ctx)
-		// The replica placement rides the same gate as the record's own
-		// region (#162): a replica named into a placement no box announces
-		// is a mirror nothing will ever provision — an order ledger in a
-		// region that does not exist. Dormant with the rest of the gate
-		// until a box publishes a placement code.
-		if published && probe.Role == "replica" {
+	// HA capacity precedes this placement refusal, after the input and permanent rails.
+	// Other regions keep this check at its original position.
+	checkPlacement := func() bool {
+		if placed == "" && region != "" {
+			// Region HA (spec 2 §7, H27): a region with no box that has room is
+			// the no-room refusal, before this gate answers it as a 400.
+			if !s.haRegion(region) {
+				if err := s.roomIn(ctx, region, m.Pool); err != nil {
+					writeClaimResponseError(w, err)
+					return false
+				}
+			}
+			probe := provision.Record{Kind: strings.TrimSpace(req.Kind), Addrs: req.Addrs, Role: probeRec.Role}
+			caps, published := s.placementsIn(ctx)
+			// The replica placement rides the same gate as the record's own
+			// region (#162): a replica named into a placement no box announces
+			// is a mirror nothing will ever provision — an order ledger in a
+			// region that does not exist. Dormant with the rest of the gate
+			// until a box publishes a placement code.
+			if published && probe.Role == "replica" {
+				switch {
+				case !caps[region].Reachable:
+					jsonError(w, http.StatusBadRequest,
+						"replica placement "+region+" is not armed in this deployment — armed: "+armedCodes(reachableSet(caps)))
+					return false
+				case !caps[region].Hosting:
+					jsonError(w, http.StatusBadRequest,
+						"replica placement "+region+" is reachable but cannot host an instance — no box there has its hibernation activator configured. Regions that can: "+armedCodes(hostingSet(caps)))
+					return false
+				}
+			}
 			switch {
+			case !published:
+				// Dormant: the fleet predates the placement field.
 			case !caps[region].Reachable:
 				jsonError(w, http.StatusBadRequest,
-					"replica placement "+region+" is not armed in this deployment — armed: "+armedCodes(reachableSet(caps)))
-				return
-			case !caps[region].Hosting:
+					"region "+region+" is not armed in this deployment — armed: "+armedCodes(reachableSet(caps)))
+				return false
+			case probe.DerivesPaths() && !caps[region].Hosting:
 				jsonError(w, http.StatusBadRequest,
-					"replica placement "+region+" is reachable but cannot host an instance — no box there has its hibernation activator configured. Regions that can: "+armedCodes(hostingSet(caps)))
-				return
+					"region "+region+" is reachable but cannot host an instance — no box there has its hibernation activator configured. Regions that can: "+armedCodes(hostingSet(caps)))
+				return false
 			}
-		}
-		switch {
-		case !published:
-			// Dormant: the fleet predates the placement field.
-		case !caps[region].Reachable:
-			jsonError(w, http.StatusBadRequest,
-				"region "+region+" is not armed in this deployment — armed: "+armedCodes(reachableSet(caps)))
-			return
-		case probe.DerivesPaths() && !caps[region].Hosting:
-			jsonError(w, http.StatusBadRequest,
-				"region "+region+" is reachable but cannot host an instance — no box there has its hibernation activator configured. Regions that can: "+armedCodes(hostingSet(caps)))
-			return
-		}
-		// R9: a socket-backed instance or a replica needs its config,
-		// secrets and store binding rendered on the box, which only a box
-		// holding the deployment's secrets key can do. Refused only when a
-		// CURRENT writer proves the region keyless; unknown keeps today's
-		// behaviour, so roll order never refuses a working region.
-		if probe.DerivesPaths() || probe.Role == "replica" {
-			if snap, err := s.liveEdges(ctx); err == nil {
-				if c, ok := findCandidate(s.regionCands(snap), region); ok && c.NoKeyProven {
-					jsonError(w, http.StatusBadRequest, msgNoSecretsKey(s.homeRegionOut(region)))
-					return
+			// R9: a socket-backed instance or a replica needs its config,
+			// secrets and store binding rendered on the box, which only a box
+			// holding the deployment's secrets key can do. Refused only when a
+			// CURRENT writer proves the region keyless; unknown keeps today's
+			// behaviour, so roll order never refuses a working region.
+			if probe.DerivesPaths() || probe.Role == "replica" {
+				if snap, err := s.liveEdges(ctx); err == nil {
+					if c, ok := findCandidate(s.regionCands(snap), region); ok && c.NoKeyProven {
+						jsonError(w, http.StatusBadRequest, msgNoSecretsKey(s.homeRegionOut(region)))
+						return false
+					}
 				}
 			}
 		}
+		return true
+	}
+	if !s.haRegion(region) && !checkPlacement() {
+		return
 	}
 	channel := strings.TrimSpace(req.Channel)
 	if channel == "" {
@@ -2263,6 +2277,16 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 			return
 		}
 	}
+	// Capacity must not hide a duplicate outside the leftover rail's scope.
+	if s.haRegion(region) && !s.leftoverCheckApplies(region, rec.Pool) && !(s.shouldStampHA(rec) && !seeded && rec.DerivesPaths()) {
+		if _, _, err := s.readRecord(ctx, acct.Sqid, app, host); err == nil {
+			jsonError(w, http.StatusConflict, "instance "+host+" already exists")
+			return
+		} else if !errors.Is(err, os.ErrNotExist) {
+			jsonError(w, http.StatusBadGateway, "could not create the instance — try again")
+			return
+		}
+	}
 	// The leftover-replica rail (#199, createleftovers.go): a host still
 	// holding a deleted instance's replica or move staging is refused, so
 	// the new record cannot inherit that database. Last of the checks, after
@@ -2282,8 +2306,8 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 			return err == nil, err
 		},
 		// The same two answers the CreateRecord call below gives.
-		duplicate:  doorRefusal{http.StatusConflict, "instance " + host + " already exists"},
-		readFailed: doorRefusal{http.StatusBadGateway, "could not create the instance — try again"},
+		duplicate:  doorRefusal{Status: http.StatusConflict, Msg: "instance " + host + " already exists"},
+		readFailed: doorRefusal{Status: http.StatusBadGateway, Msg: "could not create the instance — try again"},
 		taken:      host + " still holds data from a deleted instance. Choose another address, or ask an operator to purge it.",
 		unsure:     "could not check whether " + host + " is free. Try again.",
 	}); ref != nil {
@@ -2301,6 +2325,24 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		}
 		log.Printf("console: api instances create %s/%s: plan cap: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway, "could not create the instance — try again")
+		return
+	}
+	if seeded && s.haRegion(region) {
+		c := seedCreate{rec: rec, placed: placed, m: m, app: app}
+		if ref := seedPlacementRefusal(c); ref != nil {
+			jsonError(w, ref.Status, ref.Msg)
+			return
+		}
+		if req.Import != nil && s.refuseHAImport(w, &rec) {
+			return
+		}
+	}
+	if ref := s.requireHACreateCapacity(ctx, region, rec.Pool); ref != nil {
+		setNoCapacityRetryAfter(w, ref)
+		jsonError(w, ref.Status, ref.Msg)
+		return
+	}
+	if s.haRegion(region) && !checkPlacement() {
 		return
 	}
 	// Every ordinary check has passed: a seed door takes over from here, and
@@ -2602,8 +2644,8 @@ func (s *Server) instanceChannel(ctx context.Context, sqid, app string, m *provi
 	recs, _, err := s.listRecords(ctx, sqid, app, instanceListMax)
 	if err != nil {
 		log.Printf("console: api instances create %s/%s: list siblings: %v", sqid, app, err)
-		return "", &doorRefusal{http.StatusBadGateway,
-			"could not read this app's instances — try again, or pass -channel"}
+		return "", &doorRefusal{Status: http.StatusBadGateway,
+			Msg: "could not read this app's instances — try again, or pass -channel"}
 	}
 	var found []string
 	for _, rec := range recs {
@@ -2616,8 +2658,8 @@ func (s *Server) instanceChannel(ctx context.Context, sqid, app string, m *provi
 	}
 	slices.Sort(found)
 	if len(found) > 1 {
-		return "", &doorRefusal{http.StatusUnprocessableEntity,
-			"this app's instances follow several channels (" + strings.Join(found, ", ") +
+		return "", &doorRefusal{Status: http.StatusUnprocessableEntity,
+			Msg: "this app's instances follow several channels (" + strings.Join(found, ", ") +
 				") — pass -channel to say which one this instance follows"}
 	}
 	if len(found) == 1 {
@@ -2626,8 +2668,8 @@ func (s *Server) instanceChannel(ctx context.Context, sqid, app string, m *provi
 	p, err := release.GetPipeline(ctx, s.cfg.Releases, s.cfg.ReleasePub, sqid, app)
 	if err != nil {
 		log.Printf("console: api instances create %s/%s: pipeline read: %v", sqid, app, err)
-		return "", &doorRefusal{http.StatusBadGateway,
-			"could not read this app's pipeline — try again, or pass -channel"}
+		return "", &doorRefusal{Status: http.StatusBadGateway,
+			Msg: "could not read this app's pipeline — try again, or pass -channel"}
 	}
 	if p != nil {
 		return p.Entry(), nil
@@ -2668,8 +2710,8 @@ func staticHeadRefusal(head *channelHead, app, channel, kind, host string) *door
 	if head == nil || head.Manifest.Kind != "static" {
 		return nil
 	}
-	return &doorRefusal{http.StatusUnprocessableEntity,
-		"channel " + channel + " serves a static release (" + head.Version + "), and an instance runs a process — " +
+	return &doorRefusal{Status: http.StatusUnprocessableEntity,
+		Msg: "channel " + channel + " serves a static release (" + head.Version + "), and an instance runs a process — " +
 			"a static site is served straight off the channel pointer, so it needs no instance at all. " +
 			"Pass --kind static, or let one command do the whole thing: carlos deploy --app " + app +
 			" --kind static --host " + host + " <site-dir>"}

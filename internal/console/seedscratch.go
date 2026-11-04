@@ -88,13 +88,13 @@ func (p *seedScratch) reserve(appKey string, bytes int64) (func(), *doorRefusal)
 	defer p.mu.Unlock()
 	acct, app, _ := strings.Cut(appKey, "/")
 	if p.perApp[appKey] {
-		return nil, &doorRefusal{http.StatusTooManyRequests, fmt.Sprintf("another copy or upload is running for %s. Try again when it finishes.", app)}
+		return nil, &doorRefusal{Status: http.StatusTooManyRequests, Msg: fmt.Sprintf("another copy or upload is running for %s. Try again when it finishes.", app)}
 	}
 	if p.perAccount[acct] {
-		return nil, &doorRefusal{http.StatusTooManyRequests, "another copy or upload is running in this account. try again when it finishes"}
+		return nil, &doorRefusal{Status: http.StatusTooManyRequests, Msg: "another copy or upload is running in this account. try again when it finishes"}
 	}
 	if p.running >= seedScratchAllApps {
-		return nil, &doorRefusal{http.StatusTooManyRequests, "the console is already running two copies or uploads. Try again in a few minutes."}
+		return nil, &doorRefusal{Status: http.StatusTooManyRequests, Msg: "the console is already running two copies or uploads. Try again in a few minutes."}
 	}
 	if p.used == 0 {
 		p.readCapacity()
@@ -122,7 +122,7 @@ func (p *seedScratch) reserve(appKey string, bytes int64) (func(), *doorRefusal)
 // seedScratchFull is the 507 the pool answers, and what a door answers
 // when it cannot make its directory in the scratch.
 func seedScratchFull() *doorRefusal {
-	return &doorRefusal{http.StatusInsufficientStorage, "the console has no room for this right now. Try again later."}
+	return &doorRefusal{Status: http.StatusInsufficientStorage, Msg: "the console has no room for this right now. Try again later."}
 }
 
 // clearSeedScratch removes what a crashed restore or spool left at console

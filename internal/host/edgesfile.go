@@ -19,6 +19,7 @@ import (
 	"github.com/carlosframework/platform/internal/boxroles"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/instancectl"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 
@@ -330,8 +331,9 @@ type edgesFile struct {
 	// an AUTOMATIC choice of this box's region; explicit requests ignore
 	// them. Computed from the same ReconcileConfig the reconcile pass uses
 	// (edgesFileEligibility), never a second reading of the environment.
-	ServesSharedPool bool `json:"serves_shared_pool"`
-	AcceptsInbound   bool `json:"accepts_inbound"`
+	ServesSharedPool bool     `json:"serves_shared_pool"`
+	AcceptsInbound   bool     `json:"accepts_inbound"`
+	NamedPools       []string `json:"named_pools"`
 	// BurstNotices says this box's edge answers probe-burst notices itself
 	// (internal/edge burst_notice.go), so the other edges may send them
 	// here. Set by every pass of this build (edgesFileWriteClaims), never
@@ -951,6 +953,9 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 	}
 
 	f := ident
+	if f.NamedPools == nil {
+		f.NamedPools = []string{}
+	}
 	f.V, f.EIP, f.Hosts, f.Generation = 1, eip, hosts, ""
 	f = snapshotBoxRole(f)
 	f.BurstNotices = true
@@ -1061,12 +1066,22 @@ func edgesFileRegion(getenv func(string) string, probedRegion string) string {
 	return strings.TrimSpace(probedRegion)
 }
 
-// edgesFileEligibility derives the two published eligibility answers from
+// edgesFileEligibility derives the published eligibility answers from
 // the reconcile config this box actually runs with — provisionTickConfig,
 // the same parse the provision tick uses — so a spelling the reconciler
 // reads one way can never be published another.
-func edgesFileEligibility(getenv func(string) string) (sharedPool, inbound bool) {
-	return provisionTickConfig(getenv).SharedInstanceEligibility()
+func edgesFileEligibility(getenv func(string) string) (sharedPool, inbound bool, namedPools []string) {
+	cfg := provisionTickConfig(getenv)
+	sharedPool, inbound = cfg.SharedInstanceEligibility()
+	namedPools = make([]string, 0, len(cfg.Pools))
+	for _, pool := range cfg.Pools {
+		if pool != "" && provision.ValidPool(pool) {
+			namedPools = append(namedPools, pool)
+		}
+	}
+	slices.Sort(namedPools)
+	namedPools = slices.Compact(namedPools)
+	return
 }
 
 // edgesFileSecretsFP fingerprints the box's secrets key, read the same way
@@ -1147,7 +1162,7 @@ func edgesFileLoop(reg *registry.Registry, lifetimes bool, assets *assetPolicy) 
 	box := metricsBoxLabel(os.Getenv, readMachineID())
 	// Eligibility is read once here at arm, from the reconcile config's own
 	// parse, never a second reading of CARLOS_POOLS or CARLOS_INBOUND.
-	sharedPool, inbound := edgesFileEligibility(os.Getenv)
+	sharedPool, inbound, namedPools := edgesFileEligibility(os.Getenv)
 	// Region resolved once here at arm — the domains loop's read-once
 	// precedent (domainsLoop reads its env once before the loop and threads
 	// the result through every tick via cfg, never re-reading or re-probing
@@ -1170,6 +1185,7 @@ func edgesFileLoop(reg *registry.Registry, lifetimes bool, assets *assetPolicy) 
 		HibernationConfigured: strings.TrimSpace(os.Getenv("CARLOS_HIBERNATE_BUCKET")) != "",
 		ServesSharedPool:      sharedPool,
 		AcceptsInbound:        inbound,
+		NamedPools:            namedPools,
 		SecretsKeyFP:          edgesFileSecretsFP(os.Getenv),
 		BoxID:                 box,
 		Capabilities:          edgesFileCapabilities(os.Getenv),

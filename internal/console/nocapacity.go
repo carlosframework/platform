@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -37,6 +38,36 @@ const noCapacityRetryAfter = "60"
 
 func noCapacityRefusal(region string) string {
 	return fmt.Sprintf("No box in %s has room right now. Try again in a few minutes.", region)
+}
+
+const haCapacityUnknownRefusal = "Capacity evidence for %s is incomplete. Nothing was created. Try again in 60 seconds."
+const haCapacityPoolRefusal = "Capacity for pool %s in %s could not be checked. No box confirmed room, and at least one box does not report which pools it serves. Nothing was created. A box serving this pool must report its pool membership before this create can proceed."
+
+// requireHACreateCapacity reads the shared observation before a new create's
+// first mutation. It selects no executor and grants no runtime authority.
+func (s *Server) requireHACreateCapacity(ctx context.Context, region, pool string) *doorRefusal {
+	if !s.haRegion(region) {
+		return nil
+	}
+	name := s.homeRegionOut(region)
+	decision := HACapacityDecision{Kind: HACapacityUnknown}
+	if obs, available := s.HACapacity(); available {
+		decision = obs.Decide(name, pool, s.haCapacity.Load().clock.Now())
+	}
+	switch decision.Kind {
+	case HACapacityAllow:
+		return nil
+	case HACapacityCompleteZero:
+		ref := claimResponseRefusal(s.noRoom(ctx, region))
+		ref.haCapacityRetryAfter = 60
+		return ref
+	default:
+		msg := fmt.Sprintf(haCapacityUnknownRefusal, name)
+		if decision.MissingNamedPoolsOnly {
+			msg = fmt.Sprintf(haCapacityPoolRefusal, pool, name)
+		}
+		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: msg, haCapacityRetryAfter: 60}
+	}
 }
 
 func noCapacityAlert(region string) (subject, body string) {
@@ -111,10 +142,11 @@ func isNoCapacityRefusal(ref *doorRefusal) bool {
 }
 
 // setNoCapacityRetryAfter stamps noCapacityRetryAfter on w when ref is the
-// no-room refusal, and leaves every other refusal's headers as its door
-// writes them.
+// no-room or HA evidence refusal. Other refusals keep their existing headers.
 func setNoCapacityRetryAfter(w http.ResponseWriter, ref *doorRefusal) {
-	if isNoCapacityRefusal(ref) {
+	if ref != nil && ref.haCapacityRetryAfter > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(ref.haCapacityRetryAfter))
+	} else if isNoCapacityRefusal(ref) {
 		w.Header().Set("Retry-After", noCapacityRetryAfter)
 	}
 }

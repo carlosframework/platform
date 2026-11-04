@@ -72,6 +72,7 @@ func haCreateHome(t *testing.T) *leftoverFx {
 	fx.srv.cfg.HomeRegion = "ie"
 	fx.srv.cfg.Region = ""
 	fx.srv.cfg.HARegions = []string{"ie"}
+	createCapacityEvidence(t, fx.srv, "allow", nil)
 	fx.srv.cfg.SeedData = release.NewDirStore(t.TempDir())
 	m := titoManifest()
 	m.Pool = ""
@@ -309,6 +310,7 @@ func TestHACreateAddressBackedSkipsHADataProof(t *testing.T) {
 			if mode == "remote" {
 				region = "uk"
 			}
+			createCapacityEvidence(t, fx.srv, "allow", func(m map[string]any) { m["named_pools"] = []string{"tito"} }, region)
 			data := &haCreateStore{Store: fx.srv.cfg.SeedData, pageErr: errors.New("must not inspect HA prefix")}
 			fx.srv.cfg.SeedData = data
 			code, _, out := haCreatePost(t, fx, fmt.Sprintf(`{"host":"acme.go.tito.io","region":%q,"addrs":["127.0.0.1:8401"]}`, region))
@@ -528,6 +530,7 @@ func TestHACreateLifetimesPrivateStorageRefusal(t *testing.T) {
 func haEmptyHomeData(t *testing.T, s *Server) {
 	t.Helper()
 	s.cfg.HomeRegion = "ie"
+	createCapacityEvidence(t, s, "allow", nil)
 	s.cfg.Region = ""
 	s.cfg.HibernateBucket = "data-test"
 	s.cfg.SeedData = release.NewDirStore(t.TempDir())
@@ -633,7 +636,7 @@ func TestHACreateExistenceReadBudget(t *testing.T) {
 				s := &Server{cfg: Config{HomeRegion: "ie"}}
 				reads := 0
 				c := leftoverCreate{HAData: true, host: "shop.example.com", region: region,
-					duplicate: doorRefusal{409, "duplicate"}, readFailed: doorRefusal{502, "read failure"},
+					duplicate: doorRefusal{Status: 409, Msg: "duplicate"}, readFailed: doorRefusal{Status: 502, Msg: "read failure"},
 					exists: func(context.Context) (bool, error) {
 						reads++
 						if result == "read-error" {

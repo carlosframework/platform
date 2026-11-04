@@ -43,7 +43,7 @@ func (s *Server) captureCopiesAdmission(r *http.Request, acct *Account, app stri
 }
 
 func copiesUnavailable() *doorRefusal {
-	return &doorRefusal{http.StatusServiceUnavailable, copiesUnread}
+	return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: copiesUnread}
 }
 
 func (s *Server) copiesStillApp(ctx context.Context, acct *Account, app string) *doorRefusal {
@@ -59,7 +59,7 @@ func (s *Server) copiesStillApp(ctx context.Context, acct *Account, app string) 
 		return copiesUnavailable()
 	}
 	if !admitted.valid || admitted.account != acct.ID || admitted.app != app || !ok || inc != admitted.incarnation {
-		return &doorRefusal{http.StatusConflict, copiesUnread}
+		return &doorRefusal{Status: http.StatusConflict, Msg: copiesUnread}
 	}
 	return nil
 }
@@ -165,10 +165,10 @@ func (s *Server) copiesRecordRefusal(ctx context.Context, acct *Account, rec pro
 	n := appconfig.CopiesOf(&cfg.manifest)
 	if n > 1 {
 		if rec.Demo != nil || (s.cfg.Demo.Fleet != "" && rec.Region == registry.PlacementTarget(s.cfg.Demo.Fleet)) || !rec.DerivesPaths() || rec.HA || rec.Role != "" || rec.Pool != "" || len(rec.Replicas) != 0 {
-			return &doorRefusal{http.StatusConflict, copiesManaged}
+			return &doorRefusal{Status: http.StatusConflict, Msg: copiesManaged}
 		}
 		if rec.Move != nil || rec.Seed.BlocksRun() {
-			return &doorRefusal{http.StatusConflict, copiesMoving}
+			return &doorRefusal{Status: http.StatusConflict, Msg: copiesMoving}
 		}
 	}
 	ver := rec.Pin

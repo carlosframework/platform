@@ -245,11 +245,11 @@ func (s *Server) sizeCapacityCheck(ctx context.Context, acct *Account, recs []pr
 func sizeRefusal(boxes []sizeBox, complete bool, size cgroup.Size) *doorRefusal {
 	if sizeAboveStandard(size) {
 		if !complete {
-			return &doorRefusal{http.StatusServiceUnavailable, sizeUnreadMsg}
+			return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: sizeUnreadMsg}
 		}
 		for _, b := range boxes {
 			if b.TotalMiB == 0 {
-				return &doorRefusal{http.StatusConflict, fmt.Sprintf(sizeNoTotalMsg, b.Box)}
+				return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf(sizeNoTotalMsg, b.Box)}
 			}
 		}
 	}
@@ -260,7 +260,7 @@ func sizeRefusal(boxes []sizeBox, complete bool, size cgroup.Size) *doorRefusal 
 		}
 	}
 	if smallest != nil && size.Limit.MemoryMax>>20 > smallest.TotalMiB/4 {
-		return &doorRefusal{http.StatusConflict, fmt.Sprintf(sizeQuarterMsg, size.Name, smallest.Box, smallest.TotalMiB)}
+		return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf(sizeQuarterMsg, size.Name, smallest.Box, smallest.TotalMiB)}
 	}
 	return nil
 }
@@ -327,7 +327,7 @@ func (s *Server) policySizeCheck(ctx context.Context, acct *Account, app string,
 	for _, c := range checks {
 		recs, ok := s.policySizeRecords(ctx, acct, app, c.host)
 		if !ok && sizeAboveStandard(c.size) {
-			return nil, &doorRefusal{http.StatusServiceUnavailable, sizeUnreadMsg}
+			return nil, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: sizeUnreadMsg}
 		}
 		// An unread record set is checked against every box (recs nil):
 		// more boxes, never fewer.

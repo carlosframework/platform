@@ -1024,6 +1024,10 @@ In an active high availability region, a non-hibernating binary socket create is
 
 If earlier data remains for the address, the create is refused with status 409. The message names only the fixed class of data found: lock, files, replica or other. Choose another address, or ask an operator to purge the old data. If home data cannot be checked, the create is refused with status 503 before any write. Try again. A non-home or pooled high availability data create is refused with status 409 because that data cannot be checked here. Use the console's home region without a pool.
 
+New creates in an HA region need a box with room. A 503 response tells you to retry after 60 seconds. Missing evidence pauses creates. It does not report zero capacity. Existing instances can still wake.
+
+Named-pool creates need a serving box that reports membership of the requested pool. Older boxes do not report this evidence. If no box confirms capacity and evidence is missing, the create returns 503 because capacity is unknown. Nothing is created. Shared-pool creates use the existing shared-pool reports.
+
 An app's instances are the places it actually runs. `carlos instances enable`
 is the app's opt-in to provisioning, and until it is set the API refuses to
 create anything. After that, `create`, `list`, `delete`, `set-upstreams`,
@@ -1269,6 +1273,10 @@ carlos sidecars create --app eleven bot-acme
 carlos sidecars ls --app eleven
 ```
 
+New creates in an HA region need a box with room. A 503 response tells you to retry after 60 seconds. Missing evidence pauses creates. It does not report zero capacity. Existing instances can still wake.
+
+Named-pool creates need a serving box that reports membership of the requested pool. Older boxes do not report this evidence. If no box confirms capacity and evidence is missing, the create returns 503 because capacity is unknown. Nothing is created. Shared-pool creates use the existing shared-pool reports.
+
 Sidecars hibernate by default, and a sleeping one has only two ways back up:
 its own schedule, or `carlos sidecars wake`. Nothing can dial it awake, which
 is the difference that matters when you are reasoning about one — an instance
@@ -1364,6 +1372,10 @@ or lists what is claimed.
 ```sh
 carlos domains attach --app hello www.example.com
 ```
+
+New creates in an HA region need a box with room. A 503 response tells you to retry after 60 seconds. Missing evidence pauses creates. It does not report zero capacity. Existing instances can still wake.
+
+Named-pool creates need a serving box that reports membership of the requested pool. Older boxes do not report this evidence. If no box confirms capacity and evidence is missing, the create returns 503 because capacity is unknown. Nothing is created. Shared-pool creates use the existing shared-pool reports.
 
 `--route` picks which route to point at, and you can leave it off when the app
 has exactly one instance record. The `list` verb joins the claims to the

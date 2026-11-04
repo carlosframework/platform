@@ -145,9 +145,9 @@ func (s *Server) policyWriter(ctx context.Context) (policyHolding, *doorRefusal)
 		return policyHolding{n: 1, sole: true}, nil
 	}
 	if s.cfg.PolicyLease == nil {
-		return policyHolding{}, &doorRefusal{http.StatusServiceUnavailable, policyLeaseMissingMsg}
+		return policyHolding{}, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: policyLeaseMissingMsg}
 	}
-	unavailable := &doorRefusal{http.StatusServiceUnavailable, policyLeaseUnavailableMsg}
+	unavailable := &doorRefusal{Status: http.StatusServiceUnavailable, Msg: policyLeaseUnavailableMsg}
 	s.policyLeaseMu.Lock()
 	defer s.policyLeaseMu.Unlock()
 
@@ -209,11 +209,11 @@ func (s *Server) policyWriter(ctx context.Context) (policyHolding, *doorRefusal)
 		until := held.ExpiresAt.UTC().Format(time.RFC3339)
 		if strings.TrimSpace(held.Owner) == "" {
 			// A lock with no owner: name the expiry alone, never "()".
-			return policyHolding{}, &doorRefusal{http.StatusServiceUnavailable,
-				fmt.Sprintf(policyLeaseHeldNoOwnerMsg, until)}
+			return policyHolding{}, &doorRefusal{Status: http.StatusServiceUnavailable,
+				Msg: fmt.Sprintf(policyLeaseHeldNoOwnerMsg, until)}
 		}
-		return policyHolding{}, &doorRefusal{http.StatusServiceUnavailable,
-			fmt.Sprintf(policyLeaseHeldMsg, held.Owner, until)}
+		return policyHolding{}, &doorRefusal{Status: http.StatusServiceUnavailable,
+			Msg: fmt.Sprintf(policyLeaseHeldMsg, held.Owner, until)}
 	}
 	s.policyLogf("console: policy writer lease: %v", err)
 	return policyHolding{}, unavailable
@@ -231,7 +231,7 @@ func (s *Server) policyAttempt(ctx context.Context, h policyHolding) (context.Co
 	if h.sole {
 		return ctx, func() {}, nil
 	}
-	lost := &doorRefusal{http.StatusServiceUnavailable, policyLeaseLostMsg}
+	lost := &doorRefusal{Status: http.StatusServiceUnavailable, Msg: policyLeaseLostMsg}
 	s.policyStateMu.Lock()
 	cur := s.policyCur
 	if cur == nil || cur.h.n != h.n || h.lease == nil {

@@ -120,10 +120,10 @@ func (s *Server) handleAPICopies(w http.ResponseWriter, r *http.Request) {
 // a count against the complete inventory. A canonical target checks a
 // publication for an explicitly configured app, including removal at count 1.
 func (s *Server) copiesRefusal(ctx context.Context, acct *Account, app string, n int, target *release.Manifest) *doorRefusal {
-	refuse := func(msg string) *doorRefusal { return &doorRefusal{http.StatusConflict, msg} }
-	unread := func() *doorRefusal { return &doorRefusal{http.StatusServiceUnavailable, copiesUnread} }
+	refuse := func(msg string) *doorRefusal { return &doorRefusal{Status: http.StatusConflict, Msg: msg} }
+	unread := func() *doorRefusal { return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: copiesUnread} }
 	if n < 1 {
-		return &doorRefusal{http.StatusBadRequest, copiesBounds}
+		return &doorRefusal{Status: http.StatusBadRequest, Msg: copiesBounds}
 	}
 	if n > 1 {
 		if ref := s.demoMutationRefusal(acct, app); ref != nil {

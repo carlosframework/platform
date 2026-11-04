@@ -60,24 +60,24 @@ func (s *Server) egressGrantCheck(ctx context.Context, added []netip.Addr) (notC
 		return []string{}, nil
 	}
 	if s.cfg.Releases == nil {
-		return nil, &doorRefusal{http.StatusServiceUnavailable, egressFleetListMsg}
+		return nil, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: egressFleetListMsg}
 	}
 	inv, err := edgesfile.ReadAddrsCached(ctx, s.cfg.Releases, &s.egressAddrs)
 	if err != nil {
 		s.policyLogf("console: egress grant check: list %s: %v", edgesfile.Prefix, err)
-		return nil, &doorRefusal{http.StatusServiceUnavailable, egressFleetListMsg}
+		return nil, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: egressFleetListMsg}
 	}
 	for _, a := range added {
 		if box, ok := inv.Holder(a); ok {
-			return nil, &doorRefusal{http.StatusConflict, fmt.Sprintf(egressFleetHeldMsg, a, box)}
+			return nil, &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf(egressFleetHeldMsg, a, box)}
 		}
 	}
 	if len(inv.Unreadable) > 0 {
 		s.policyLogf("console: egress grant check: unreadable edges files: %s", strings.Join(inv.Unreadable, ", "))
-		return nil, &doorRefusal{http.StatusServiceUnavailable, fmt.Sprintf(egressFleetUnreadableMsg, edgesKeyBox(inv.Unreadable[0]))}
+		return nil, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: fmt.Sprintf(egressFleetUnreadableMsg, edgesKeyBox(inv.Unreadable[0]))}
 	}
 	if len(inv.Missing) > 0 {
-		return nil, &doorRefusal{http.StatusConflict, fmt.Sprintf(egressFleetOlderBoxMsg, inv.Missing[0])}
+		return nil, &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf(egressFleetOlderBoxMsg, inv.Missing[0])}
 	}
 
 	// Not checked: live boxes with no file. A partial box list would name
@@ -85,7 +85,7 @@ func (s *Server) egressGrantCheck(ctx context.Context, added []netip.Addr) (notC
 	boxes, partial, err := s.systemBoxes(ctx, false)
 	if err != nil || partial {
 		s.policyLogf("console: egress grant check: boxes (partial %t): %v", partial, err)
-		return nil, &doorRefusal{http.StatusServiceUnavailable, egressFleetBoxesMsg}
+		return nil, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: egressFleetBoxesMsg}
 	}
 	published := make(map[string]bool, len(inv.Boxes))
 	for b := range inv.Boxes {

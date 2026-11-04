@@ -388,6 +388,15 @@ func (s *Server) handleAPISidecarCreate(w http.ResponseWriter, r *http.Request) 
 		writeDoorRefusalJSON(w, r, ref)
 		return
 	}
+	if s.haRegion(region) && !s.leftoverCheckApplies(region, rec.Pool) {
+		if _, err := provision.GetSidecarRecord(ctx, s.cfg.Releases, acct.Sqid, app, name); err == nil {
+			jsonError(w, http.StatusConflict, "sidecar "+name+" already exists")
+			return
+		} else if !errors.Is(err, os.ErrNotExist) {
+			jsonError(w, http.StatusBadGateway, "could not create the sidecar — try again")
+			return
+		}
+	}
 	// The leftover-replica rail (#199, createleftovers.go): a sidecar's host
 	// is derived from its name, so a name reused after a delete lands on the
 	// deleted sidecar's replica. Refused, after every validation above.
@@ -402,11 +411,16 @@ func (s *Server) handleAPISidecarCreate(w http.ResponseWriter, r *http.Request) 
 			return err == nil, err
 		},
 		// The same two answers the CreateSidecarRecord call below gives.
-		duplicate:  doorRefusal{http.StatusConflict, "sidecar " + name + " already exists"},
-		readFailed: doorRefusal{http.StatusBadGateway, "could not create the sidecar — try again"},
+		duplicate:  doorRefusal{Status: http.StatusConflict, Msg: "sidecar " + name + " already exists"},
+		readFailed: doorRefusal{Status: http.StatusBadGateway, Msg: "could not create the sidecar — try again"},
 		taken:      "the name " + name + " still holds data from a deleted sidecar. Choose another name, or ask an operator to purge it.",
 		unsure:     "could not check whether the name " + name + " is free. Try again.",
 	}); ref != nil {
+		jsonError(w, ref.Status, ref.Msg)
+		return
+	}
+	if ref := s.requireHACreateCapacity(ctx, region, rec.Pool); ref != nil {
+		setNoCapacityRetryAfter(w, ref)
 		jsonError(w, ref.Status, ref.Msg)
 		return
 	}

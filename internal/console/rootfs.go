@@ -31,7 +31,7 @@ func (s *Server) statelessRuntimeRefusal(ctx context.Context, _ string, m *relea
 	if m == nil || !m.Stateless {
 		return nil
 	}
-	ref := &doorRefusal{http.StatusConflict, fmt.Sprintf(statelessRuntimeFloorMsg, release.StatelessRuntimeFloor)}
+	ref := &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf(statelessRuntimeFloorMsg, release.StatelessRuntimeFloor)}
 	if s.cfg.Releases == nil || s.cfg.Key == nil {
 		return ref
 	}
@@ -203,7 +203,7 @@ func (s *Server) readChannelHead(ctx context.Context, sqid, app, channel string)
 // head answers alone; a nil one falls back to the history, fail closed.
 func (s *Server) rootfsHeadFrom(ctx context.Context, sqid, app string, head *channelHead) (rootfsHead, *doorRefusal) {
 	if s.cfg.Releases == nil {
-		return rootfsHead{}, &doorRefusal{http.StatusBadGateway, rootfsReleasesUnreadableMsg}
+		return rootfsHead{}, &doorRefusal{Status: http.StatusBadGateway, Msg: rootfsReleasesUnreadableMsg}
 	}
 	if head != nil {
 		if head.Manifest.Kind != release.KindRootfs {
@@ -215,7 +215,7 @@ func (s *Server) rootfsHeadFrom(ctx context.Context, sqid, app string, head *cha
 	switch {
 	case err != nil:
 		log.Printf("console: rootfs head %s/%s: read the app's kind: %v", sqid, app, err)
-		return rootfsHead{}, &doorRefusal{http.StatusBadGateway, rootfsReleasesUnreadableMsg}
+		return rootfsHead{}, &doorRefusal{Status: http.StatusBadGateway, Msg: rootfsReleasesUnreadableMsg}
 	case info.Kind == "":
 		return rootfsHead{Unfixed: true}, nil
 	case info.Kind != release.KindRootfs:
@@ -234,7 +234,7 @@ func (s *Server) rootfsHeadFrom(ctx context.Context, sqid, app string, head *cha
 // the place door does, 500 "could not check the fleet".
 func (s *Server) rootfsPlacementRefusal(reg consoleRegistry, acct *Account, app, placed, pool string) *doorRefusal {
 	if pool != "" {
-		return &doorRefusal{http.StatusConflict, fmt.Sprintf(rootfsPoolMsg, app)}
+		return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf(rootfsPoolMsg, app)}
 	}
 	if s.cfg.DeploymentSingleTenant {
 		return nil
@@ -242,10 +242,10 @@ func (s *Server) rootfsPlacementRefusal(reg consoleRegistry, acct *Account, app,
 	own, err := ownsFleet(reg, acct, placed)
 	if err != nil {
 		log.Printf("console: rootfs placement %s/%s: read fleet %q: %v", acct.Sqid, app, placed, err)
-		return &doorRefusal{http.StatusInternalServerError, "could not check the fleet"}
+		return &doorRefusal{Status: http.StatusInternalServerError, Msg: "could not check the fleet"}
 	}
 	if !own {
-		return &doorRefusal{http.StatusConflict, fmt.Sprintf(rootfsNotOwnBoxesMsg, app)}
+		return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf(rootfsNotOwnBoxesMsg, app)}
 	}
 	return nil
 }
@@ -279,7 +279,7 @@ func (s *Server) rootfsPlacementRefusal(reg consoleRegistry, acct *Account, app,
 // (LoadBoxesComplete: incomplete evidence is neither ready nor not
 // ready): 503 C07.
 func (s *Server) rootfsReadyRefusal(ctx context.Context, reg consoleRegistry, placed, region string) *doorRefusal {
-	unreadable := &doorRefusal{http.StatusServiceUnavailable, rootfsReadyUnreadableMsg}
+	unreadable := &doorRefusal{Status: http.StatusServiceUnavailable, Msg: rootfsReadyUnreadableMsg}
 	if s.cfg.Releases == nil {
 		return unreadable
 	}
@@ -332,9 +332,9 @@ func (s *Server) rootfsReadyRefusal(ctx context.Context, reg consoleRegistry, pl
 			return nil
 		}
 		if old != nil {
-			return &doorRefusal{http.StatusConflict, fmt.Sprintf(rootfsFleetBelowFloorMsg, fleet, old.Label, old.Metrics.Release)}
+			return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf(rootfsFleetBelowFloorMsg, fleet, old.Label, old.Metrics.Release)}
 		}
-		return &doorRefusal{http.StatusConflict, fmt.Sprintf(rootfsFleetNotReadyMsg, fleet)}
+		return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf(rootfsFleetNotReadyMsg, fleet)}
 	}
 	hbs, complete, err := status.LoadBoxesComplete(ctx, s.cfg.Releases)
 	if err != nil || !complete {
@@ -353,9 +353,9 @@ func (s *Server) rootfsReadyRefusal(ctx context.Context, reg consoleRegistry, pl
 	}
 	name := s.rootfsRegionName(ctx, region)
 	if old != nil {
-		return &doorRefusal{http.StatusConflict, fmt.Sprintf(rootfsRegionBelowFloorMsg, name, old.Label, old.Metrics.Release, name)}
+		return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf(rootfsRegionBelowFloorMsg, name, old.Label, old.Metrics.Release, name)}
 	}
-	return &doorRefusal{http.StatusConflict, fmt.Sprintf(rootfsRegionNotReadyMsg, name)}
+	return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf(rootfsRegionNotReadyMsg, name)}
 }
 
 // rootfsRegionName is a region as C06 names it: its place, the name the
@@ -407,9 +407,9 @@ func boxAtRootfsFloor(b status.Box) bool {
 func (s *Server) rootfsCreateRefusal(ctx context.Context, reg consoleRegistry, acct *Account, app, placed, region, pool, role string, seeded bool, fleetActive *fleetView) *doorRefusal {
 	switch {
 	case seeded:
-		return &doorRefusal{http.StatusUnprocessableEntity, fmt.Sprintf(rootfsSeededMsg, app)}
+		return &doorRefusal{Status: http.StatusUnprocessableEntity, Msg: fmt.Sprintf(rootfsSeededMsg, app)}
 	case role == "replica":
-		return &doorRefusal{http.StatusUnprocessableEntity, fmt.Sprintf(rootfsReplicaMsg, app)}
+		return &doorRefusal{Status: http.StatusUnprocessableEntity, Msg: fmt.Sprintf(rootfsReplicaMsg, app)}
 	}
 	if ref := s.rootfsPlacementRefusal(reg, acct, app, placed, pool); ref != nil {
 		return ref
@@ -432,7 +432,7 @@ func rootfsChosenBoxRefusal(placed string, v fleetView) *doorRefusal {
 		return nil
 	}
 	fleet, _ := registry.FleetPlacement(placed)
-	return &doorRefusal{http.StatusConflict, fmt.Sprintf(rootfsFleetNotReadyMsg, fleet)}
+	return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf(rootfsFleetNotReadyMsg, fleet)}
 }
 
 // The first-kind boundary (Astra R2 finding 2; Plan 4 row 3.2). The create
@@ -517,7 +517,7 @@ func (s *Server) firstKindRecheck(ctx context.Context, rec provision.Record) err
 func (s *Server) firstRootfsShipRefusal(ctx context.Context, acct *Account, app string) *doorRefusal {
 	unchecked := func(what string, err error) *doorRefusal {
 		log.Printf("console: api ship %s/%s: count the instances made before the first release: %s: %v", acct.Sqid, app, what, err)
-		return &doorRefusal{http.StatusServiceUnavailable, shipKindUnchecked}
+		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: shipKindUnchecked}
 	}
 	recs, err := placeRecords(ctx, s.cfg.Releases, provision.JudgeFrom(ctx), acct.Sqid, app)
 	if err != nil {
@@ -546,7 +546,7 @@ func (s *Server) firstRootfsShipRefusal(ctx context.Context, acct *Account, app 
 		return nil
 	}
 	hosts := slices.Sorted(maps.Keys(binary))
-	return &doorRefusal{http.StatusConflict, fmt.Sprintf(rootfsFirstShipMsg, app, len(hosts), hosts[0])}
+	return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf(rootfsFirstShipMsg, app, len(hosts), hosts[0])}
 }
 
 // binaryInstance reports whether rec is an instance the platform starts

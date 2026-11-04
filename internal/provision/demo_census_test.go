@@ -45,7 +45,11 @@ func demoWriteCensusInventory() []censusEntry {
 		{"internal/console/lifetimes_create.go", "Server.createRecordWithLifetimeLocked", "key-site", "key:RecordKey", "53402d617ed4f9616cba944027774a45b10df09f81bd5a7e3941f28915bf0c72"},
 		// Shared reservation after normalization, before any claim/record write.
 		// Existing proof, ownership and static CreateRecord behavior is retained.
-		{"internal/console/domainattach.go", "Server.attachDomainAs", "record-writer", "key:CreateRecord", "abd913b9788cdc7d8bbb409d57f5b1a70128c9b60a9b40d71a5be8b98ec8ade5"},
+		// P2b-1 T3 reviewed change: gate a new HA first route on capacity before
+		// claim/lifetime/record writes; standing records retain reattachment.
+		// doorRefusal literals now use keyed fields. Same typed CreateRecord,
+		// record-writer class and key site; no new write authority.
+		{"internal/console/domainattach.go", "Server.attachDomainAs", "record-writer", "key:CreateRecord", "f354f571fc210ea5759ccfadad933abb157fed3e6595b059435a17805f21d434"},
 	} {
 		found := false
 		for i, old := range entries {

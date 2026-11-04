@@ -590,6 +590,7 @@ func TestRootfsCreateIsNeverBornHA(t *testing.T) {
 	fx.srv.cfg.DeploymentSingleTenant = true
 	fx.srv.cfg.HomeRegion = "ie"
 	fx.srv.cfg.HARegions = []string{"ie"}
+	createCapacityEvidence(t, fx.srv, "allow", nil)
 	writeFleetBox(t, fx, "", "box-1", "ie", true, time.Now())
 	if code, out := createShop(t, fx, token, `{"host":"shop.example.com"}`); code != http.StatusCreated {
 		t.Fatalf("create = %d %s", code, out)

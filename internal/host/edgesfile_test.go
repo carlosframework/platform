@@ -327,7 +327,7 @@ func TestEdgesFileRawWireBodyMatchesSchema(t *testing.T) {
 		t.Fatalf("generation %q is not RFC3339: %v", probe.Generation, err)
 	}
 
-	want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"burst_notices":true,"moves_protocol":0,"seeds_protocol":0,"addrs":null,"generation":"` +
+	want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"named_pools":[],"burst_notices":true,"moves_protocol":0,"seeds_protocol":0,"addrs":null,"generation":"` +
 		probe.Generation + `","hosts":{"app.example.com":{"role":"home","platform":false}}}`
 	if string(got) != want {
 		t.Fatalf("raw wire body =\n%s\nwant\n%s", got, want)
@@ -370,7 +370,7 @@ func TestEdgesFileRawWireBodyRegionField(t *testing.T) {
 			t.Fatal(err)
 		}
 		gen := genOf(t, got)
-		want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"burst_notices":true,"moves_protocol":0,"seeds_protocol":0,"addrs":null,"generation":"` +
+		want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"named_pools":[],"burst_notices":true,"moves_protocol":0,"seeds_protocol":0,"addrs":null,"generation":"` +
 			gen + `","hosts":{"app.example.com":{"role":"home","platform":false}}}`
 		if string(got) != want {
 			t.Fatalf("raw wire body (region unset) =\n%s\nwant\n%s", got, want)
@@ -389,7 +389,7 @@ func TestEdgesFileRawWireBodyRegionField(t *testing.T) {
 			t.Fatal(err)
 		}
 		gen := genOf(t, got)
-		want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","region":"eu-west-1","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"burst_notices":true,"moves_protocol":0,"seeds_protocol":0,"addrs":null,"generation":"` +
+		want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","region":"eu-west-1","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"named_pools":[],"burst_notices":true,"moves_protocol":0,"seeds_protocol":0,"addrs":null,"generation":"` +
 			gen + `","hosts":{"app.example.com":{"role":"home","platform":false}}}`
 		if string(got) != want {
 			t.Fatalf("raw wire body (region set) =\n%s\nwant\n%s", got, want)
@@ -943,7 +943,7 @@ func TestEdgesFileRawWireBodyPlacementField(t *testing.T) {
 	if err := json.Unmarshal(got, &probe); err != nil {
 		t.Fatal(err)
 	}
-	want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","region":"eu-west-2","placement":"uk","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"burst_notices":true,"moves_protocol":0,"seeds_protocol":0,"addrs":null,"generation":"` +
+	want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","region":"eu-west-2","placement":"uk","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"named_pools":[],"burst_notices":true,"moves_protocol":0,"seeds_protocol":0,"addrs":null,"generation":"` +
 		probe.Generation + `","hosts":{"app.example.com":{"role":"home","platform":false}}}`
 	if string(got) != want {
 		t.Fatalf("raw wire body (placement set) =\n%s\nwant\n%s", got, want)
@@ -1282,7 +1282,7 @@ func TestEdgesFileEligibilityFollowsTheReconcileConfig(t *testing.T) {
 			}
 			return ""
 		}
-		shared, inbound := edgesFileEligibility(getenv)
+		shared, inbound, _ := edgesFileEligibility(getenv)
 		cfg := provisionTickConfig(getenv)
 		wantShared, wantInbound := cfg.SharedInstanceEligibility()
 		if shared != wantShared || inbound != wantInbound {
@@ -1785,7 +1785,7 @@ func TestEdgesFileAddrsEmptyAndUnreadable(t *testing.T) {
 		}
 		return strings.Replace(string(body), probe.Generation, "GEN", 1)
 	}
-	const head = `{"v":1,"box":"%s","eip":"203.0.113.10","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"burst_notices":true,"moves_protocol":0,"seeds_protocol":0,`
+	const head = `{"v":1,"box":"%s","eip":"203.0.113.10","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"named_pools":[],"burst_notices":true,"moves_protocol":0,"seeds_protocol":0,`
 	const tail = `,"generation":"GEN","hosts":{"app.example.com":{"role":"home","platform":false}}}`
 
 	r := &addrsReader{}

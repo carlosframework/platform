@@ -460,6 +460,7 @@ func TestHAP2ProductionDoors(t *testing.T) {
 		fx, token := unplacedRootfsApp(t)
 		fx.srv.cfg.DeploymentSingleTenant = true
 		fx.srv.cfg.HomeRegion, fx.srv.cfg.HARegions = "ie", []string{"ie"}
+		createCapacityEvidence(t, fx.srv, "allow", nil)
 		writeFleetBox(t, fx, "", "box-1", "ie", true, time.Now())
 		tr := hap2S3(t, fx)
 		code, out := createShop(t, fx, token, `{"host":"shop.example.com"}`)
@@ -481,6 +482,7 @@ func TestHAP2ProductionDoors(t *testing.T) {
 		shipVersion(t, fx, "titogo", "v1")
 		seedChannel(t, fx, "titogo", "canary/live", "v1")
 		fx.srv.cfg.HomeRegion, fx.srv.cfg.HARegions = "ie", []string{"ie"}
+		createCapacityEvidence(t, fx.srv, "allow", nil)
 		tr := hap2S3(t, fx)
 		code, _, out := rawReq(t, http.MethodPost, domainsURL(fx, fx.sqid, "titogo"), token, `{"host":"site.example.com","kind":"static"}`)
 		if code != 200 && code != 201 {
