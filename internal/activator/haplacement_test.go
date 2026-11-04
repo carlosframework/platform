@@ -785,3 +785,38 @@ func TestPlacementCanceledRetry(t *testing.T) {
 		})
 	}
 }
+
+func TestPlacementCanceledDialCompletion(t *testing.T) {
+	for _, kind := range []edge.ForwardKind{edge.Placement, edge.Recovery} {
+		t.Run(fmt.Sprintf("kind=%d", kind), func(t *testing.T) {
+			s := haService(t, "shop.example.com")
+			s.rt.HA = true
+			clk := &fakeClock{t: time.Now()}
+			s.a.holders.now = clk.now
+			if kind == edge.Recovery {
+				putLockFor(t, s.b, s.rt, leaseBody(t, heldByB, clk.now().Add(-time.Second)))
+			}
+			project := func() boxchoice.WakeSnapshot { return placementSnapshot(clk.now()) }
+			d := s.a.ForwardTarget(t.Context(), s.rt, project)
+			if d.Ref != "b" || d.Kind != kind {
+				t.Fatal(d)
+			}
+			r := placementResult(d, 0, "")
+			r.Outcome = edge.ForwardCanceled
+			s.a.NoteForward(s.rt.Host, r)
+			if next := s.a.ForwardTarget(t.Context(), s.rt, project); next != d {
+				t.Fatal("cancel changed decision", next)
+			}
+			r.Outcome = edge.ForwardUnreachable
+			s.a.NoteForward(s.rt.Host, r)
+			clk.advance(10*time.Second - time.Nanosecond)
+			if next := s.a.ForwardTarget(t.Context(), s.rt, project); next.Ref == "b" {
+				t.Fatal("failed dial was not excluded", next)
+			}
+			clk.advance(time.Nanosecond)
+			if next := s.a.ForwardTarget(t.Context(), s.rt, project); next.Ref != "b" {
+				t.Fatal("peer not readmitted after 10 seconds", next)
+			}
+		})
+	}
+}

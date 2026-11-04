@@ -19,6 +19,9 @@ import (
 
 const MaxTerminationProofBytes = 2048
 
+// ErrProofUnbound means the identity registry has no binding for either owner identifier.
+var ErrProofUnbound = errors.New("ha_termination_proof_unbound")
+
 var ErrTerminationProof = errors.New("ha_termination_proof_invalid")
 var proofIID = regexp.MustCompile(`^i-([0-9a-f]{8}|[0-9a-f]{17})$`)
 var proofAccount = regexp.MustCompile(`^[0-9]{12}$`)

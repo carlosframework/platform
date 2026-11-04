@@ -1383,3 +1383,25 @@ func TestForwardHAClientCanceledOutcome(t *testing.T) {
 		}
 	}
 }
+
+func TestForwardDialObservationCompletionOrder(t *testing.T) {
+	for _, firstFailure := range []bool{false, true} {
+		t.Run(fmt.Sprint(firstFailure), func(t *testing.T) {
+			var reports atomic.Int32
+			o := &forwardDialObservation{report: func() { reports.Add(1) }}
+			o.update(firstFailure, !firstFailure)
+			if reports.Load() != 0 {
+				t.Fatal("reported with only one outcome")
+			}
+			o.update(!firstFailure, firstFailure)
+			var wg sync.WaitGroup
+			for range 20 {
+				wg.Go(func() { o.update(true, true) })
+			}
+			wg.Wait()
+			if reports.Load() != 1 {
+				t.Fatalf("reports=%d", reports.Load())
+			}
+		})
+	}
+}

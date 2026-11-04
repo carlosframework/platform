@@ -173,7 +173,7 @@ func TestDepartureFixedRetainedBackoff(t *testing.T) {
 		if err := json.Unmarshal(raw, &p); err != nil {
 			t.Fatal(err)
 		}
-		want := page{"page", "warning", "ha_departure_edges_retained", "code=ha_departure_edges_retained key=" + x.d.EdgesKey + " box=" + x.d.Box.Ref}
+		want := page{"page", "warning", fmt.Sprintf(departureRetainedSubject, x.d.Box.Ref), fmt.Sprintf(departureRetainedBody, x.d.Box.Ref, x.d.EdgesKey)}
 		if p != want {
 			t.Errorf("retained page=%+v want=%+v", p, want)
 		}
@@ -183,8 +183,8 @@ func TestDepartureFixedRetainedBackoff(t *testing.T) {
 	t.Cleanup(func() { armPaging(nil) })
 	notices := 0
 	x.c.cfg.Logf = func(f string, args ...any) {
-		if strings.HasPrefix(f, "ha_departure_edges_retained") {
-			if got := fmt.Sprintf(f, args...); got != "ha_departure_edges_retained key="+x.d.EdgesKey {
+		if strings.Contains(f, "(ha_departure_edges_retained)") {
+			if got := fmt.Sprintf(f, args...); got != fmt.Sprintf(departureRetainedNotice, x.d.EdgesKey) {
 				t.Errorf("unexpected notice %q", got)
 			}
 			notices++

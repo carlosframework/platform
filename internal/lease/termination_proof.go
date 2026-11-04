@@ -63,7 +63,7 @@ func bindTerminationProof(ctx context.Context, client *s3.Client, bucket, prefix
 		}
 		binding, err := adapter.Resolve(ctx, owner.Ref, iid)
 		if err != nil {
-			if fallback != nil {
+			if errors.Is(err, termfence.ErrProofUnbound) && fallback != nil {
 				gone, err := fallback(iid)
 				if !gone || err != nil {
 					return false, err

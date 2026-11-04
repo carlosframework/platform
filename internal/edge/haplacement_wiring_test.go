@@ -23,13 +23,15 @@ type placementAcquire struct {
 	held           *lease.Held
 	acquires       int
 	notes          []edge.ForwardResult
+	noteHosts      []string
 }
 
 func (a *placementAcquire) NoteForward(host string, res edge.ForwardResult) {
+	a.Service.NoteForward(host, res)
 	a.mu.Lock()
 	a.notes = append(a.notes, res)
+	a.noteHosts = append(a.noteHosts, host)
 	a.mu.Unlock()
-	a.Service.NoteForward(host, res)
 }
 
 // Keep process launch at the fixture's existing HTTP app. A local dispatch
@@ -111,6 +113,7 @@ func testFrontPlacementPausedPeer(t *testing.T, previousHolder, stillHeld bool) 
 		}
 		x.HolderDown(false)
 		a.notes = nil
+		a.noteHosts = nil
 	}
 	x.PausePeer(t)
 	type answer struct {
@@ -188,5 +191,212 @@ func testFrontPlacementPausedPeer(t *testing.T, previousHolder, stillHeld bool) 
 	owner, ok := hafresh.ParseOwner(view.Lock.Owner)
 	if err != nil || !ok || !owner.HA || owner.Ref != self.Ref || view.Lock.Generation != 146 {
 		t.Fatalf("survivor lock: %+v %v", view, err)
+	}
+}
+
+func TestPlacementCanceledDialRealWiring(t *testing.T) {
+	for _, mode := range []string{"connect", "tls", "healthy", "queued"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Cleanup(lease.ProcessStateForTest())
+			fx := locktest.NewLockFixture(t)
+			self := hafresh.Self{Ref: "annie", IID: "i-a", Account: "111122223333", Region: "eu-west-1"}
+			lease.SetSelf(self)
+			if err := lease.SetObligationDir(t.TempDir()); err != nil {
+				t.Fatal(err)
+			}
+			prefix := activator.HibernatePrefix("", edge.HAForwardHost)
+			body, err := hafresh.MarkerBody(145, hafresh.Marker{V: 1, Box: "betty", IID: "i-b", Clean: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			fx.PutLock(prefix, body)
+			cfg := activator.Config{Bucket: fx.Bucket, Idle: time.Hour, Self: func() hafresh.Self { return self }}
+			a := &placementAcquire{Service: activator.New(cfg, &activator.ExecBackend{Cfg: cfg}, nil), bucket: fx.Bucket, prefix: prefix}
+			t.Cleanup(func() {
+				a.Service.Shutdown(context.Background())
+				if a.held != nil {
+					_ = a.held.Release(context.Background())
+				}
+			})
+			x := edge.NewHAForwardScene(t, a)
+			x.EnablePlacement(t)
+			var queuedDone, firstDialDone <-chan struct{}
+			if mode == "queued" {
+				queuedDone, firstDialDone = x.ShortenSecondDialWait(t)
+			}
+			started, resume := x.HoldDial(t, mode)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan struct{})
+			go func() { defer close(done); x.GetContext(ctx, "/") }()
+			select {
+			case <-started:
+			case <-time.After(3 * time.Second):
+				t.Fatal("dial never started")
+			}
+			if mode == "queued" {
+				status, retry, _, err := x.Get("/queued")
+				if err != nil || status != 503 || retry != "10" {
+					t.Fatalf("queued response: %d %q %v", status, retry, err)
+				}
+				select {
+				case <-queuedDone:
+				case <-time.After(time.Second):
+					t.Fatal("queued dial did not finish")
+				}
+				if x.Dials() != 1 {
+					t.Fatalf("waiter dialled: %d connects", x.Dials())
+				}
+			}
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("visitor did not return")
+			}
+			waitNote := func(outcome edge.ForwardOutcome) bool {
+				deadline := time.Now().Add(time.Second)
+				for time.Now().Before(deadline) {
+					a.mu.Lock()
+					found := false
+					for _, note := range a.notes {
+						if note.Outcome == outcome {
+							found = true
+						}
+					}
+					a.mu.Unlock()
+					if found {
+						return true
+					}
+					time.Sleep(time.Millisecond)
+				}
+				return false
+			}
+			if !waitNote(edge.ForwardCanceled) {
+				t.Fatal("missing canceled request outcome")
+			}
+			resume()
+			if mode == "queued" {
+				select {
+				case <-firstDialDone:
+				case <-time.After(3 * time.Second):
+					t.Fatal("detached first dial did not finish")
+				}
+			}
+			failed := mode == "connect" || mode == "tls"
+			if failed && !waitNote(edge.ForwardUnreachable) {
+				t.Fatal("detached dial failure never reached NoteForward")
+			}
+			if !failed && waitNote(edge.ForwardUnreachable) {
+				t.Fatal("cancel or queue timeout marked peer unreachable")
+			}
+			if mode == "queued" {
+				if next := x.PlacementDecision(t); next.Ref != edge.HAForwardHolder {
+					t.Fatal("queue timeout excluded peer", next)
+				}
+				return
+			}
+			status, _, got, err := x.Get("/")
+			want := "betty|" + edge.HAForwardHost + "|/"
+			if failed {
+				want = "annie|" + edge.HAForwardHost + "|/"
+			}
+			if err != nil || status != 200 || got != want {
+				t.Fatalf("next request: %d %q %v, want %q", status, got, err, want)
+			}
+			if failed && (x.Dials() != 1 || a.acquires != 1) {
+				t.Fatalf("dead peer redialled: dials=%d acquires=%d", x.Dials(), a.acquires)
+			}
+			if !failed && a.acquires != 0 {
+				t.Fatal("healthy peer excluded")
+			}
+		})
+	}
+}
+
+func TestForwardTLSFailureIsHostLocalRealWiring(t *testing.T) {
+	fx := locktest.NewLockFixture(t)
+	cfg := activator.Config{Bucket: fx.Bucket, Idle: time.Hour, Self: func() hafresh.Self { return hafresh.Self{Ref: "annie", IID: "i-a"} }}
+	a := &placementAcquire{Service: activator.New(cfg, &activator.ExecBackend{Cfg: cfg}, nil)}
+	t.Cleanup(func() { a.Service.Shutdown(context.Background()) })
+	// A is a true holder; its own failure must not change B's placement peer.
+	held, err := json.Marshal(hafresh.Lock{Generation: 9, ExpiresAt: time.Now().Add(time.Minute), Owner: hafresh.OwnerFor(hafresh.Self{Ref: "betty", IID: "i-b"}, 7, true)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.PutLock(activator.HibernatePrefix("", edge.HAForwardOtherHost), held)
+	marker, err := hafresh.MarkerBody(145, hafresh.Marker{V: 1, Box: "betty", IID: "i-b", Clean: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.PutLock(activator.HibernatePrefix("", edge.HAForwardHost), marker)
+	x := edge.NewHAForwardScene(t, a)
+	x.EnablePlacement(t, edge.HAForwardOtherHost)
+	started, resume := x.HoldBadHostHandshake(t)
+	type answer struct {
+		status int
+		body   string
+		err    error
+	}
+	get := func(host, path string) <-chan answer {
+		done := make(chan answer, 1)
+		go func() {
+			status, _, body, err := x.GetHostContext(t.Context(), host, path)
+			done <- answer{status, body, err}
+		}()
+		return done
+	}
+	first := get(edge.HAForwardOtherHost, "/a")
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("A handshake did not start")
+	}
+	start := time.Now()
+	concurrent := get(edge.HAForwardHost, "/b-concurrent")
+	var b answer
+	select {
+	case b = <-concurrent:
+	case <-time.After(time.Second):
+		t.Error("B waited behind A's TLS handshake")
+		resume()
+		b = <-concurrent
+	}
+	resume()
+	if bad := <-first; bad.err != nil || bad.status != 503 {
+		t.Fatalf("A: %+v, want bad certificate failure", bad)
+	}
+	if b.err != nil || b.status != 200 || b.body != "betty|"+edge.HAForwardHost+"|/b-concurrent" {
+		t.Errorf("concurrent B: %+v", b)
+	}
+	if next := x.PlacementDecision(t); next.Ref != edge.HAForwardHolder || next.Kind != edge.Placement {
+		t.Fatalf("B's peer marked suspect: %+v", next)
+	}
+	x.CloseIdleForwards()
+	before := x.Dials()
+	following := <-get(edge.HAForwardHost, "/b-following")
+	if following.err != nil || following.status != 200 || following.body != "betty|"+edge.HAForwardHost+"|/b-following" {
+		t.Errorf("following B: %+v", following)
+	}
+	if time.Since(start) >= 2*time.Second || x.Dials() != before+1 {
+		t.Fatalf("following B did not make a new connection inside 2s: elapsed=%v dials=%d -> %d", time.Since(start), before, x.Dials())
+	}
+	if next := x.PlacementDecision(t); next.Ref != edge.HAForwardHolder {
+		t.Fatalf("following B's peer marked suspect: %+v", next)
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	n := 0
+	for i, note := range a.notes {
+		if a.noteHosts[i] != edge.HAForwardHost {
+			continue
+		}
+		n++
+		if note.Kind != edge.Placement || note.Outcome != edge.ForwardDone || note.Status != 200 {
+			t.Errorf("B note: %+v", note)
+		}
+	}
+	if n != 2 {
+		t.Fatalf("B notes = %d, want 2", n)
 	}
 }

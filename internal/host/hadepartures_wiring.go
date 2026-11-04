@@ -161,6 +161,7 @@ func armHADepartures(ctx context.Context, a departureArm) (*Controller, hadepart
 		}
 		return makeQueue(ctx)
 	}
+	a.Backend.Page = PageOperator
 	a.Confirmer.OnConfirmed = c.confirmed
 	a.Backend.TerminationProofs = &lease.TerminationProofAdapter{Cache: cache, Confirmer: a.Confirmer, Resolve: repo.Proof, Lifetime: func(ctx context.Context, bucket, prefix, region string) (string, error) {
 		if bucket != a.Backend.Cfg.Bucket || region != a.Backend.Cfg.Region {

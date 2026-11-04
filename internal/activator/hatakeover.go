@@ -2,10 +2,12 @@ package activator
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"sync"
 	"time"
 
+	"github.com/carlosframework/platform/internal/alerting"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/termfence"
 )
@@ -38,7 +40,8 @@ func (b *ExecBackend) ownerTerminated(ctx context.Context, rt registry.Route) fu
 
 func (b *ExecBackend) reportTakeover(ctx context.Context, rt registry.Route, iid string, gone bool, err error) {
 	cause := "visitor"
-	if ctx.Value(adoptionCauseKey{}) == true {
+	ref, finalizer := ctx.Value(adoptionCauseKey{}).(string)
+	if finalizer {
 		cause = "departure-finalize"
 	}
 	if !gone || err != nil {
@@ -46,6 +49,19 @@ func (b *ExecBackend) reportTakeover(ctx context.Context, rt registry.Route, iid
 			err = termfence.ErrTerminationProof
 		}
 		b.takeover.alarm(rt.Host, iid, cause, err)
+		if finalizer && b.Page != nil && b.takeover.claimPage(rt.Host, time.Now()) {
+			if ref == "" {
+				ref = iid
+			}
+			// A fresh, bounded context: the scan's own may already be spent
+			// (the refusal can be its timeout), and the send must not eat
+			// the scan's budget for later hosts.
+			pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			if perr := b.Page(pctx, alerting.LevelWarning, fmt.Sprintf(takeoverPageSubject, ref), fmt.Sprintf(takeoverPageBody, ref, rt.Host, "termination_unproven")); perr != nil {
+				log.Printf("ha_takeover host=%s page failed: %v", rt.Host, perr)
+			}
+			cancel()
+		}
 		return
 	}
 	if cause == "departure-finalize" {
@@ -63,6 +79,7 @@ const takeoverAlarmEvery = sameBoxAlarmEvery
 type takeoverState struct {
 	mu      sync.Mutex
 	alarmed map[string]time.Time
+	paged   map[string]time.Time
 }
 
 // alarm logs a takeover refused because EC2 could not be asked, at most
@@ -82,4 +99,21 @@ func (s *takeoverState) alarm(host, iid, cause string, why error) {
 	s.mu.Unlock()
 	log.Printf("ha_takeover host=%s iid=%s cause=%s confirmed=false error=true", host, iid, cause)
 	log.Printf("activator: ALERT %s: the takeover of %s's expired HA lock is refused: EC2 did not answer whether it is terminated: %v (the host stays down until EC2 confirms the holder terminated)", host, iid, why)
+}
+
+// Operator page copy (approved by delegation, one Luna pass, 2026-11-03).
+const takeoverPageSubject = "Box %s's duties cannot be recovered"
+const takeoverPageBody = "The departed box %s still holds the lock for %s. This box could not prove that the departed box was terminated: %s. The host stays on that box until the proof can be read or the box comes back."
+
+func (s *takeoverState) claimPage(host string, now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if last, seen := s.paged[host]; seen && now.Sub(last) < time.Hour {
+		return false
+	}
+	if s.paged == nil {
+		s.paged = map[string]time.Time{}
+	}
+	s.paged[host] = now
+	return true
 }

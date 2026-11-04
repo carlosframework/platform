@@ -65,7 +65,7 @@ func TestTerminationProofAcquireOnly(t *testing.T) {
 			lifetimeReads := 0
 			adapter := &TerminationProofAdapter{Cache: &termfence.ProofCache{}, Confirmer: confirm, Resolve: func(ctx context.Context, ref, iid string) (termfence.ProofIdentity, error) {
 				if strings.HasPrefix(mode, "unbound") || ref != "departed" || iid != "i-1123456789abcdef0" {
-					return termfence.ProofIdentity{}, errors.New("unbound")
+					return termfence.ProofIdentity{}, termfence.ErrProofUnbound
 				}
 				return binding, nil
 			}, Lifetime: func(context.Context, string, string, string) (string, error) {

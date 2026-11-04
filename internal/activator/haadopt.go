@@ -296,9 +296,17 @@ func (a *Service) AdoptHost(ctx context.Context, rt registry.Route, req Adoption
 	if err = phase("acquiring", expected, nil); err != nil {
 		return Deferred, err
 	}
-	ctx = lease.WithTerminationProof(ctx, b.TerminationProofs)
-	ctx = context.WithValue(ctx, adoptionCauseKey{}, true)
-	held, err := lease.AcquireHAForDuty(ctx, b.Cfg.Bucket, b.Cfg.hibernatePrefix(rt.Host), b.Cfg.Region, hafresh.Marker{Box: self.Ref, IID: self.IID, Lifetime: req.Lifetime}, hafresh.Proofs{SameBoxEmpty: b.sameBoxEmpty(ctx, rt), OwnerTerminated: b.ownerTerminated(ctx, rt)}, func(v hafresh.View) error {
+	ctx = context.WithValue(ctx, adoptionCauseKey{}, req.Ref)
+	proofs := hafresh.Proofs{SameBoxEmpty: b.sameBoxEmpty(ctx, rt), OwnerTerminated: b.ownerTerminated(ctx, rt)}
+	if b.TerminationProofs != nil {
+		adapter := *b.TerminationProofs
+		adapter.Observe = func(iid string, gone bool, err error) { b.reportTakeover(ctx, rt, iid, gone, err) }
+		if b.OwnerTerminated != nil {
+			proofs.OwnerTerminated = func(iid string) (bool, error) { return b.OwnerTerminated(ctx, iid) }
+		}
+		ctx = lease.WithTerminationProof(ctx, &adapter)
+	}
+	held, err := lease.AcquireHAForDuty(ctx, b.Cfg.Bucket, b.Cfg.hibernatePrefix(rt.Host), b.Cfg.Region, hafresh.Marker{Box: self.Ref, IID: self.IID, Lifetime: req.Lifetime}, proofs, func(v hafresh.View) error {
 		if v.ETag != view.ETag || v.Lock.Generation != view.Lock.Generation {
 			return ErrDutyDeferred
 		}

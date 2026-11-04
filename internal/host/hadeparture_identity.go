@@ -187,9 +187,28 @@ func (r *departureIdentities) Observe(ctx context.Context, o hadeparture.BoxObse
 	b.Observation = o
 	return o, r.Registry.SaveHAIdentity(ctx, b)
 }
+
+// Proof permits live confirmation only after clean not-found reads for the
+// pair, the ref and the iid. Any read/context/decode/verification error, a
+// binding under either identifier, unknown/placement-null/other-region
+// observation, or a missing second read fails closed.
 func (r *departureIdentities) Proof(ctx context.Context, ref, iid string) (termfence.ProofIdentity, error) {
+	if ref == "" || iid == "" {
+		return termfence.ProofIdentity{}, errDepartureIdentity
+	}
 	o, ok, err := r.Resolve(ctx, ref, iid)
-	if err != nil || !ok || !o.Known || o.PlacementNull || o.Box.Scope.CloudRegion != r.Region {
+	if err != nil {
+		return termfence.ProofIdentity{}, err
+	}
+	if !ok {
+		for _, key := range [][2]string{{ref, ""}, {"", iid}} {
+			if _, found, err := r.Registry.HAIdentity(ctx, key[0], key[1]); err != nil || found {
+				return termfence.ProofIdentity{}, errors.Join(errDepartureIdentity, err)
+			}
+		}
+		return termfence.ProofIdentity{}, termfence.ErrProofUnbound
+	}
+	if !o.Known || o.PlacementNull || o.Box.Scope.CloudRegion != r.Region {
 		return termfence.ProofIdentity{}, errDepartureIdentity
 	}
 	b, ok, err := r.Registry.HAIdentity(ctx, ref, iid)

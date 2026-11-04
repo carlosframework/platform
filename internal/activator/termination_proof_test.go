@@ -51,7 +51,7 @@ func TestTerminationProofWiring(t *testing.T) {
 					t.Fatal("unverified identity granted acquire")
 				}
 			}
-			if fallbacks != 1 || resolves != 1 {
+			if fallbacks != 0 || resolves != 1 {
 				t.Fatalf("fallbacks=%d resolves=%d", fallbacks, resolves)
 			}
 			cause := "visitor"
@@ -82,7 +82,7 @@ func TestTerminationProofUnboundTakeover(t *testing.T) {
 			b.Cfg.Region = "eu-west-1"
 			logs := captureLog(t)
 			b.TerminationProofs = &lease.TerminationProofAdapter{Cache: &termfence.ProofCache{}, Resolve: func(context.Context, string, string) (termfence.ProofIdentity, error) {
-				return termfence.ProofIdentity{}, errors.New("unverified")
+				return termfence.ProofIdentity{}, termfence.ErrProofUnbound
 			}, Lifetime: func(context.Context, string, string, string) (string, error) {
 				if mode == "lifetime" {
 					return "wrong", nil

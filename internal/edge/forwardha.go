@@ -225,8 +225,18 @@ func (e *Edge) frontForwardHA(w http.ResponseWriter, r *http.Request, host strin
 	if d.Ref == "" {
 		return false
 	}
+	var observation *forwardDialObservation
+	if d.Kind != Holder {
+		observation = &forwardDialObservation{report: func() {
+			fw.NoteForward(up.route.Host, ForwardResult{Outcome: ForwardUnreachable, Ref: d.Ref, Gen: d.Gen, Kind: d.Kind, PeerGen: d.PeerGen})
+		}}
+		r = r.WithContext(context.WithValue(r.Context(), forwardDialObservationKey{}, observation))
+	}
 	res := e.forwardHA(w, r, host, d)
 	fw.NoteForward(up.route.Host, res)
+	if observation != nil {
+		observation.update(false, res.Outcome == ForwardCanceled)
+	}
 	if res.Outcome == ForwardNotInView && d.Kind == Placement {
 		answerHolderUnreachable(w, r)
 		return true
@@ -303,7 +313,7 @@ func answerHolderUnreachable(w http.ResponseWriter, r *http.Request) {
 // to the same address are never this one.
 //
 // Its TCP dials go through one forwardDialGate, the transport being one per
-// holder address: at most one dial to a holder is in flight, however many
+// holder address: at most one TCP dial to a holder is in flight, however many
 // requests need a connection and whatever the holder cache believes.
 //
 // It does the TLS itself (DialTLSContext) so that the deadline and the error
@@ -324,15 +334,27 @@ func (e *Edge) forwardTransport(dial string) *http.Transport {
 			}
 			ctx, cancel := context.WithTimeout(ctx, forwardDialTimeout)
 			defer cancel()
+			deadline, _ := ctx.Deadline()
 			raw, err := gate.dial(ctx, func(ctx context.Context) (net.Conn, error) {
 				return forwardDial(ctx, network, net.JoinHostPort(dial, backhaulPort))
 			})
 			if err != nil {
+				if observation, ok := ctx.Value(forwardDialObservationKey{}).(*forwardDialObservation); ok && !errors.Is(err, errForwardDialQueued) {
+					observation.update(true, false)
+				}
 				return nil, &forwardConnectError{err}
 			}
+			// A certificate result belongs to this host and request, never to
+			// the address's TCP waiters or standing failure. Let the handshake
+			// finish after cancellation, within the original dial deadline.
+			hctx, hcancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
+			defer hcancel()
 			conn := tls.Client(raw, &tls.Config{ServerName: name, RootCAs: backhaulRootCAs, MinVersion: tls.VersionTLS12})
-			if err := conn.HandshakeContext(ctx); err != nil {
+			if err := conn.HandshakeContext(hctx); err != nil {
 				raw.Close()
+				if observation, ok := ctx.Value(forwardDialObservationKey{}).(*forwardDialObservation); ok {
+					observation.update(true, false)
+				}
 				return nil, &forwardConnectError{err}
 			}
 			return conn, nil
@@ -419,4 +441,28 @@ func (g *forwardDialGate) dial(ctx context.Context, connect func(context.Context
 	close(c.done)
 	g.mu.Unlock()
 	return conn, err
+}
+
+// A cancelled forward and its detached dial can finish in either order.
+// Report a real dial failure once both are known; NoteForward still owns all
+// suspicion and generation checks. A healthy dial or queue timeout adds no note.
+type forwardDialObservationKey struct{}
+type forwardDialObservation struct {
+	mu                         sync.Mutex
+	failed, canceled, reported bool
+	report                     func()
+}
+
+func (o *forwardDialObservation) update(failed, canceled bool) {
+	o.mu.Lock()
+	o.failed = o.failed || failed
+	o.canceled = o.canceled || canceled
+	report := o.failed && o.canceled && !o.reported
+	if report {
+		o.reported = true
+	}
+	o.mu.Unlock()
+	if report {
+		o.report()
+	}
 }

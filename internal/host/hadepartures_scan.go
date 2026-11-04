@@ -305,6 +305,17 @@ func (c *Controller) ScanPass(ctx context.Context) (bool, error) {
 	}
 	return true, c.retryScan(ctx, d, blockers, "scan", len(blockers) > 0 || blocked)
 }
+
+// Operator text for two departure faults (copy approved by delegation, one
+// Luna pass, 2026-11-03). Each journal line ends with its machine code in
+// parentheses, so a search for the code still finds it.
+const (
+	departurePermissionNotice = "Termination recovery could not access %s. It will retry. Check that this box's role can read and delete edges files in the deployment bucket. (ha_departure_permission_fault)"
+	departureRetainedNotice   = "The edges file %s for a terminated box is still in place. Termination recovery will finish when an operator deletes it. (ha_departure_edges_retained)"
+	departureRetainedSubject  = "Remove box %s's edges file"
+	departureRetainedBody     = "Box %s was terminated and its duties were recovered. Its edges file %s is still in place because a fixed box's edges file is never deleted automatically. Delete it after checking that no replacement box uses it. This page repeats every hour until then."
+)
+
 func (c *Controller) retryScan(ctx context.Context, d registry.HADeparture, hosts []provision.DepartureHost, code string, page bool) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
@@ -316,7 +327,7 @@ func (c *Controller) retryScan(ctx context.Context, d registry.HADeparture, host
 		return err
 	}
 	if code == "permission_new" {
-		c.logf("ha_departure_permission_fault key=%s", d.EdgesKey)
+		c.logf(departurePermissionNotice, d.EdgesKey)
 		return nil
 	}
 	if code == "permission" {
@@ -324,8 +335,8 @@ func (c *Controller) retryScan(ctx context.Context, d registry.HADeparture, host
 	}
 	if code == "ha_departure_edges_retained" {
 		if claimed {
-			c.logf("ha_departure_edges_retained key=%s", d.EdgesKey)
-			return PageOperator(ctx, alerting.LevelWarning, code, fmt.Sprintf("code=%s key=%s box=%s", code, d.EdgesKey, d.Box.Ref))
+			c.logf(departureRetainedNotice, d.EdgesKey)
+			return PageOperator(ctx, alerting.LevelWarning, fmt.Sprintf(departureRetainedSubject, d.Box.Ref), fmt.Sprintf(departureRetainedBody, d.Box.Ref, d.EdgesKey))
 		}
 		return nil
 	}
