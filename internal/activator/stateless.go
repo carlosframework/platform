@@ -320,9 +320,16 @@ func (a *Service) statelessFinalRecord(ctx context.Context, rt registry.Route) e
 		return ErrFenced
 	}
 	if prepared, ok := ctx.Value(statelessPreparedKey{}).(*statelessPreparation); ok {
-		d := facts.ReplicaDeploy
-		if d == nil || d.ID != prepared.deployID || d.Incarnation != identity.Incarnation || d.Target != (replicas.Build{Version: prepared.id.Version, Digest: prepared.digest}) || d.Phase != "released" {
-			return ErrFenced
+		if prepared.recovery {
+			good, err := a.committedGood(rt)
+			if err != nil || good.Version != prepared.id.Version || good.Digest != prepared.id.Digest {
+				return ErrFenced
+			}
+		} else {
+			d := facts.ReplicaDeploy
+			if d == nil || d.ID != prepared.deployID || d.Incarnation != identity.Incarnation || d.Target != (replicas.Build{Version: prepared.id.Version, Digest: prepared.digest}) || d.Phase != "released" {
+				return ErrFenced
+			}
 		}
 	}
 	return a.statelessCurrent(ctx, rt)
@@ -379,6 +386,19 @@ func (a *Service) prepareStateless(ctx context.Context, rt registry.Route, id re
 	if err != nil {
 		return ctx, err
 	}
+	observation, _ := observed.Value(replicaObservationKey{}).(replicaObservation)
+	// Recovery uses the committed good build without replacing the failed
+	// deploy or rerunning its predecessor's release. The final gate checks it again.
+	if id.Version != rt.Version && id.Version != "" && id.Digest != "" {
+		good, err := a.committedGood(rt)
+		if err != nil {
+			return ctx, err
+		}
+		if good.Version == id.Version && good.Digest == id.Digest {
+			prepared := &statelessPreparation{route: rt, id: id, digest: digest, observation: observation, recovery: true}
+			return context.WithValue(observed, statelessPreparedKey{}, prepared), nil
+		}
+	}
 	if a.ReplicaDeployID == nil {
 		return ctx, ErrFenced
 	}
@@ -391,7 +411,6 @@ func (a *Service) prepareStateless(ctx context.Context, rt registry.Route, id re
 	if err := a.PrepareStatelessRelease(observed, launch, id, deployID); err != nil {
 		return ctx, err
 	}
-	observation, _ := observed.Value(replicaObservationKey{}).(replicaObservation)
 	prepared := &statelessPreparation{route: rt, id: id, digest: digest, deployID: deployID, observation: observation}
 	return context.WithValue(observed, statelessPreparedKey{}, prepared), nil
 }
@@ -403,6 +422,7 @@ type statelessPreparation struct {
 	digest      string
 	deployID    string
 	observation replicaObservation
+	recovery    bool
 }
 
 func carryStatelessPreparation(ctx context.Context, p *statelessPreparation) context.Context {

@@ -3,6 +3,7 @@ package activator
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -10,6 +11,9 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/replicas"
 )
+
+var errReplicaReleaseFailed = fmt.Errorf("release: %w", errReleaseNotPassed)
+var errReplicaReleaseUnknown = fmt.Errorf("release: %w", ErrReplicaReleaseUnknown)
 
 func (a *Service) PrepareStatelessRelease(ctx context.Context, rt registry.Route, id release.StagedIdentity, deployID string) error {
 	ctx, end := a.attemptCtx(ctx)
@@ -44,10 +48,10 @@ func (a *Service) PrepareStatelessRelease(ctx context.Context, rt registry.Route
 			return nil
 		}
 		if old.Phase == "unknown" {
-			return ErrReplicaReleaseUnknown
+			return errReplicaReleaseUnknown
 		}
 		if old.Phase == "failed" {
-			return errReleaseNotPassed
+			return errReplicaReleaseFailed
 		}
 	}
 	if a.releaseOpen(rt.Host) {

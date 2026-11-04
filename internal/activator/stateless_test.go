@@ -677,3 +677,100 @@ func TestStatelessSwapMissingRowKeepsRefusalOrder(t *testing.T) {
 		})
 	}
 }
+
+func TestStatelessGoodRecoveryRechecksEvidence(t *testing.T) {
+	for _, change := range []string{"unchanged", "good-version", "good-digest", "route-lifetime", "record-lifetime", "assignment"} {
+		t.Run(change, func(t *testing.T) {
+			r := newWakeRelRig(t)
+			store := wireStatelessRig(r)
+			r.rt.Version = r.next.Version
+			r.rt.Stateless = true
+			r.routes.set(r.rt)
+			ctx, err := r.a.prepareStateless(context.Background(), r.rt, r.good, "canonical")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if store.snapshot() != nil || store.acquires != 0 {
+				t.Fatal("recovery started a deploy")
+			}
+			now := r.rt
+			switch change {
+			case "good-version":
+				now.GoodVersion = "other"
+			case "good-digest":
+				now.GoodDigest = "other"
+			case "route-lifetime":
+				now.Incarnation++
+			case "assignment":
+				now.Assigned = "moved"
+			case "record-lifetime":
+				r.a.cfg.Record = func(context.Context, registry.Route) (RecordFacts, error) {
+					return RecordFactsOf(provision.Record{Account: r.rt.Account, App: r.rt.App, Host: r.rt.Host, CreatedAt: time.Unix(2, 0)})
+				}
+			}
+			r.routes.set(now)
+			err = r.a.statelessFinalRecord(ctx, r.rt)
+			if (err == nil) != (change == "unchanged") {
+				t.Fatalf("final check: %v", err)
+			}
+		})
+	}
+}
+
+func TestStatelessFailedReleaseBeforeHoldKeepsRecovery(t *testing.T) {
+	r := newWakeRelRig(t)
+	store := wireStatelessRig(r)
+	r.setPlan(WakePlan{Boot: r.good, Mode: ModeOverlap})
+	if err := waitErr(t, r.wake(r.a)); err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan SwapResult, 1)
+	at := Attempt{Host: r.rt.Host, Build: r.next.Version, StagedPath: r.next.StagedPath, Digest: r.next.Digest, Mode: ModeHold, SchedRev: 1}
+	go func() { result <- r.a.Swap(context.Background(), at, func(string) uint64 { return 1 }) }()
+	r.nextUnit(t).done("exited", "3", "exit-code")
+	select {
+	case res := <-result:
+		if res.Outcome != SwapFailed || res.Mode != ModeOverlap || !res.Executed {
+			t.Fatalf("failed release: %+v", res)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("release did not settle")
+	}
+	if d := store.snapshot(); d == nil || d.Phase != "failed" {
+		t.Fatalf("deploy: %+v", d)
+	}
+	res := r.a.Swap(context.Background(), at, func(string) uint64 { return 1 })
+	if res.Outcome != SwapFailed || res.Mode != ModeOverlap || res.Executed {
+		t.Fatalf("observed failure: %+v", res)
+	}
+	if g, ok := r.a.Current(r.rt.Host); !ok || g.Build != r.good.Version {
+		t.Fatalf("incumbent: %+v %v", g, ok)
+	}
+}
+
+func TestStatelessObservedUnknownReleaseIsHeld(t *testing.T) {
+	r := newWakeRelRig(t)
+	store := wireStatelessRig(r)
+	r.setPlan(WakePlan{Boot: r.good, Mode: ModeOverlap})
+	if err := waitErr(t, r.wake(r.a)); err != nil {
+		t.Fatal(err)
+	}
+	facts, err := r.a.cfg.ReplicaRecord(r.rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.mu.Lock()
+	store.d = &replicas.Deploy{ID: "deploy-" + r.next.Version, Incarnation: facts.Identity.Incarnation, Target: replicas.Build{Version: r.next.Version, Digest: "canonical"}, Phase: "unknown"}
+	store.mu.Unlock()
+	at := Attempt{Host: r.rt.Host, Build: r.next.Version, StagedPath: r.next.StagedPath, Digest: r.next.Digest, Mode: ModeHold, SchedRev: 1}
+	res := r.a.Swap(context.Background(), at, func(string) uint64 { return 1 })
+	if res.Outcome != SwapFailed || res.Mode != ModeOverlap || res.Executed || res.Reason != "release: "+ErrReplicaReleaseUnknown.Error() {
+		t.Fatalf("observed unknown: %+v", res)
+	}
+	if len(r.b.releaseStarts()) != 0 || store.snapshot().Phase != "unknown" {
+		t.Fatal("unknown deploy reran or changed")
+	}
+	if g, ok := r.a.Current(r.rt.Host); !ok || g.Build != r.good.Version {
+		t.Fatalf("incumbent: %+v %v", g, ok)
+	}
+}

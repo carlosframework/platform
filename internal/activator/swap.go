@@ -370,7 +370,15 @@ func (a *Service) Swap(ctx context.Context, at Attempt, newest func(host string)
 	if mode {
 		prepared, err := a.prepareStateless(ctx, route, id, digest)
 		if err != nil {
-			return abandon(err)
+			res := releaseSwapResult(err, false, a.releaseOpen(at.Host))
+			if errors.Is(err, errReplicaReleaseFailed) || errors.Is(err, errReplicaReleaseUnknown) {
+				res = SwapResult{Outcome: SwapFailed, Reason: err.Error()}
+			}
+			if res.Outcome == SwapFailed {
+				// Preparation failed before the incumbent stopped, even for a hold.
+				res.Mode = ModeOverlap
+			}
+			return res
 		}
 		ctx = prepared
 	}
