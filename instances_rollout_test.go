@@ -39,6 +39,7 @@ func TestRolloutReason(t *testing.T) {
 		want string
 	}{
 		{nil, ""},
+		{&apiRollout{Installed: "v2", Serving: "v1", Awake: true, Reason: "console unreachable"}, "console unreachable"},
 		{&apiRollout{Installed: "v2", Serving: "v2", Awake: true}, ""},
 		{&apiRollout{Installed: "v2", Serving: "v1", Awake: true, HeldBy: "v2"}, fmt.Sprintf(rolloutwords.StateHeld, "v2")},
 		// Plan 5 reports no serving build for an asleep instance: its last

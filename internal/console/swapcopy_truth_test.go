@@ -69,3 +69,10 @@ func TestInstancePageHoldTextTellsDownFromHeld(t *testing.T) {
 		t.Error("the down page lost its Retry")
 	}
 }
+
+func TestRolloutNoteConsoleUnreachable(t *testing.T) {
+	d := instanceDetail{Rollout: &rolloutView{Installed: "v2", Serving: "v1", Awake: true, Reason: "console unreachable"}}
+	if got := d.RolloutNote(); got != "console unreachable" {
+		t.Fatalf("note: %q", got)
+	}
+}

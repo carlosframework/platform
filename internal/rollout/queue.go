@@ -82,8 +82,9 @@ type hostSlot struct {
 	configAfter time.Time // a failed config attempt's backoff (spec §8.1)
 	notBefore   time.Time // a staging refusal's wait (spec §4.2)
 
-	running  *dispatch
-	buildRev uint64 // newest(host): moved only by a change of desired build
+	consoleUnreachableRev uint64
+	running               *dispatch
+	buildRev              uint64 // newest(host): moved only by a change of desired build
 	// forceBuilds are `carlos instances retry`'s canary entitlements, one per
 	// retried build: each lets the adoption onto its build through a halt,
 	// as a canary. Each is its build's, whatever the slot wants when the

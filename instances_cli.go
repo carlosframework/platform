@@ -39,6 +39,7 @@ import (
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/replicas"
 	"github.com/carlosframework/platform/internal/rolloutwords"
 	"github.com/carlosframework/platform/internal/updatewords"
 )
@@ -603,6 +604,8 @@ func rolloutReason(r *apiRollout) string {
 		return fmt.Sprintf(rolloutwords.StateHeldBecause, r.HeldBy, rolloutwords.Reason(r.Reason))
 	case r.HeldBy != "":
 		return fmt.Sprintf(rolloutwords.StateHeld, r.HeldBy)
+	case r.Reason == replicas.ErrConsoleUnreachable.Error():
+		return r.Reason
 	case !r.Awake && r.Installed != r.Good:
 		return fmt.Sprintf(rolloutwords.StateAsleep, r.Installed)
 	case r.Awake && r.Installed != r.Serving:

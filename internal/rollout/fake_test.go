@@ -46,7 +46,8 @@ type fakeAct struct {
 	mode activator.SwapMode
 	// reason, when set, is a failed Swap's diagnostic text in place of
 	// "health check failed".
-	reason string
+	reason    string
+	resultErr error
 	// onHeldPublish, when set, runs on every PublishHeldServing: a test's
 	// view of the moment the scheduler releases a held worker publication.
 	onHeldPublish func(host string)
@@ -225,7 +226,10 @@ func (f *fakeAct) Swap(_ context.Context, a activator.Attempt, newest func(strin
 		if f.reason != "" {
 			reason = f.reason
 		}
-		return activator.SwapResult{Outcome: out, Reason: reason, Mode: f.mode, Executed: executed}
+		if f.resultErr != nil {
+			reason = f.resultErr.Error()
+		}
+		return activator.SwapResult{Outcome: out, Reason: reason, Err: f.resultErr, Mode: f.mode, Executed: executed}
 	}
 	f.n++
 	g := activator.Gen{N: f.n, Build: a.Build, StagedPath: a.StagedPath, Digest: a.Digest, Demand: a.Demand}

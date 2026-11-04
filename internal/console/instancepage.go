@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/replicas"
 	"github.com/carlosframework/platform/internal/rolloutwords"
 	"github.com/carlosframework/platform/internal/status"
 )
@@ -117,6 +118,8 @@ func (d *instanceDetail) RolloutNote() string {
 	switch {
 	case r == nil || r.Unavailable != "" || r.HeldBy != "":
 		return ""
+	case r.Reason == replicas.ErrConsoleUnreachable.Error():
+		return r.Reason
 	case !r.Awake && r.Installed != r.Good:
 		return fmt.Sprintf(swapCopy.Asleep, r.Installed)
 	case r.Awake && r.Installed != r.Serving:

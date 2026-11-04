@@ -1929,6 +1929,10 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			e.door.ServeHTTP(w, r)
 			return
 		}
+		if p := r.URL.Path; r.Method == http.MethodPost && r.URL.RawPath == "" && path.Clean(p) == p && strings.HasPrefix(p, "/api/fleet/replicas/") {
+			e.serveReplicaConsole(w, r)
+			return
+		}
 		e.tunnels.ServeHTTP(w, r)
 		return
 	}

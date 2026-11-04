@@ -9,6 +9,7 @@ import (
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/replicas"
 )
 
 // scheduler is one app's goroutine (spec §6.1). It runs off the agent's
@@ -344,6 +345,12 @@ func (s *scheduler) done(d dispatch, res activator.SwapResult, mode activator.Sw
 		s.q.rearmRetry(d)
 	}
 	h := s.q.hosts[d.ID.Host]
+	if h != nil && h.buildRev == d.SchedRev {
+		h.consoleUnreachableRev = 0
+		if res.Outcome == activator.SwapAbandoned && errors.Is(res.Err, replicas.ErrConsoleUnreachable) {
+			h.consoleUnreachableRev = d.SchedRev
+		}
+	}
 	if cfgCounted && h != nil && h.wantConfig == d.ID.ConfigRev {
 		s.q.configFailed(d.ID.Host, now.Add(cfgWait))
 	}
@@ -416,6 +423,9 @@ func (s *scheduler) done(d dispatch, res activator.SwapResult, mode activator.Sw
 			m.emit(rt, EvConfigPending, "warn", textConfigPending(reasonWord(res.Reason), cfgWait))
 		}
 	case activator.SwapAbandoned:
+		if errors.Is(res.Err, replicas.ErrConsoleUnreachable) {
+			return
+		}
 		m.d.Logf("rollout: %s: %s attempt onto %s abandoned: %s", d.ID.Host, d.ID.Cause, d.ID.Build, res.Reason)
 	}
 }

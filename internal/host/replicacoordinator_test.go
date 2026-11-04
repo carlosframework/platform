@@ -1,11 +1,13 @@
 package host
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -74,7 +76,10 @@ func TestReplicaReleaseFleetAPI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ts := httptest.NewServer(srv)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Carlos-Version", "test")
+		srv.ServeHTTP(w, r)
+	}))
 	t.Cleanup(ts.Close)
 	denied := &replicaDeniedStore{}
 	client := newCoordinatorClient(denied, ts.URL, "home", "b1", token)
@@ -84,6 +89,10 @@ func TestReplicaReleaseFleetAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := replicas.Identity{Account: rec.Account, App: rec.App, Host: rec.Host, Incarnation: inc}
+	unauthorized := &replicaCoordinatorAPI{base: ts.URL, fleet: "home", box: "b1", token: "wrong-token", client: &http.Client{Timeout: time.Second}}
+	if _, err := unauthorized.coordinator(ctx, id, replicas.CoordinatorChange{Op: "acquire"}); !errors.Is(err, replicas.ErrFenced) || errors.Is(err, replicas.ErrConsoleUnreachable) {
+		t.Fatalf("console's marked authorization 404: %v", err)
+	}
 	authority, err := client.Acquire(ctx, id)
 	if err != nil {
 		t.Fatal(err)
@@ -330,7 +339,10 @@ func TestCoordinatorConstructorTrustedStore(t *testing.T) {
 func TestCoordinatorAPITransientStatus(t *testing.T) {
 	for _, status := range []int{500, 503, 429, 408, 403} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(status) }))
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("X-Carlos-Version", "test")
+				w.WriteHeader(status)
+			}))
 			defer server.Close()
 			api := &replicaCoordinatorAPI{base: server.URL, client: server.Client()}
 			_, err := api.coordinator(context.Background(), replicas.Identity{}, replicas.CoordinatorChange{Op: "renew"})
@@ -362,6 +374,7 @@ type replicaHandlerTransport struct {
 
 func (tr *replicaHandlerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	w := httptest.NewRecorder()
+	w.Header().Set("X-Carlos-Version", "test")
 	tr.handler.ServeHTTP(w, r)
 	tr.status = w.Code
 	return w.Result(), nil
@@ -539,4 +552,61 @@ func TestCoordinatorHangingConsoleDoesNotDelayFastTick(t *testing.T) {
 			t.Fatal("shutdown retained authority")
 		}
 	})
+}
+
+func TestCoordinatorAPIConsoleUnreachable(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		code          int
+		version, body string
+		want          error
+	}{
+		{"hub 404", 404, "", "", replicas.ErrConsoleUnreachable},
+		{"console 404", 404, "test", "", replicas.ErrFenced},
+		{"proxy 502", 502, "test", "", replicas.ErrConsoleUnreachable},
+		{"console 503", 503, "test", "", replicas.ErrConsoleUnreachable},
+		{"unmarked conflict", 409, "", "", replicas.ErrConsoleUnreachable},
+		{"unmarked success", 200, "", `{}`, replicas.ErrConsoleUnreachable},
+		{"fenced", 409, "test", `{}`, replicas.ErrFenced},
+		{"success", 200, "test", `{}`, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("X-Carlos-Version", tc.version)
+				w.WriteHeader(tc.code)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+			api := &replicaCoordinatorAPI{base: server.URL, client: &http.Client{Timeout: time.Second}}
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			for _, op := range []string{"coordinator", "release", "retire-ack"} {
+				err := api.post(ctx, replicas.Identity{Host: "shop.example.com"}, op, struct{}{}, new(any))
+				if !errors.Is(err, tc.want) || tc.want == replicas.ErrConsoleUnreachable && errors.Is(err, replicas.ErrFenced) {
+					t.Fatalf("%s: %v, want %v", op, err, tc.want)
+				}
+			}
+		})
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	api := &replicaCoordinatorAPI{base: "http://127.0.0.1:1", client: &http.Client{Timeout: time.Second}}
+	if err := api.post(ctx, replicas.Identity{}, "coordinator", struct{}{}, new(any)); !errors.Is(err, replicas.ErrConsoleUnreachable) {
+		t.Fatalf("transport error: %v", err)
+	}
+}
+
+func TestCoordinatorAPIReachabilityLogsTransitions(t *testing.T) {
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(old)
+	api := &replicaCoordinatorAPI{}
+	id := replicas.Identity{Host: "shop.example.com"}
+	for _, err := range []error{nil, replicas.ErrConsoleUnreachable, replicas.ErrConsoleUnreachable, nil, nil, replicas.ErrConsoleUnreachable} {
+		api.observe(id, err)
+	}
+	if strings.Count(buf.String(), "console unreachable=true") != 2 || strings.Count(buf.String(), "console unreachable=false") != 1 {
+		t.Fatalf("logs: %s", buf.String())
+	}
 }

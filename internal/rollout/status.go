@@ -4,6 +4,7 @@ import (
 	"sort"
 
 	"github.com/carlosframework/platform/internal/activator"
+	"github.com/carlosframework/platform/internal/replicas"
 	"github.com/carlosframework/platform/internal/status"
 )
 
@@ -131,6 +132,9 @@ func (m *Manager) Status() status.RolloutReport {
 						hr.Attempt = status.AttemptDown
 					}
 				}
+			}
+			if hr.HeldBy == "" && h.consoleUnreachableRev != 0 && h.consoleUnreachableRev == h.buildRev {
+				hr.Reason = replicas.ErrConsoleUnreachable.Error()
 			}
 			r.Hosts[host] = hr
 		}

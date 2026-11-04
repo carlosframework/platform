@@ -71,6 +71,7 @@ type SwapResult struct {
 	Outcome SwapOutcome
 	Gen     Gen // the generation now current (on SwapDone)
 	Reason  string
+	Err     error // Preserves wrapped causes for scheduler classification.
 	// Drain is how long the retiring generation took from SIGTERM to its
 	// proven exit (an overlap), or the old generation's stop (a hold). Zero
 	// when nothing retired. The "swapped" event reports it (spec §9.4).
@@ -112,8 +113,12 @@ var (
 	errSwapMode        = errors.New("swap: unknown mode")
 )
 
-func abandon(err error) SwapResult  { return SwapResult{Outcome: SwapAbandoned, Reason: err.Error()} }
-func failSwap(err error) SwapResult { return SwapResult{Outcome: SwapFailed, Reason: err.Error()} }
+func abandon(err error) SwapResult {
+	return SwapResult{Outcome: SwapAbandoned, Reason: err.Error(), Err: err}
+}
+func failSwap(err error) SwapResult {
+	return SwapResult{Outcome: SwapFailed, Reason: err.Error(), Err: err}
+}
 
 // stepOutcome is how one step of an attempt (a spawn, a health check, a
 // readiness or settle window, a pinned wake) ended.

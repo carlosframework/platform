@@ -41,6 +41,8 @@ type CoordinatorHeldError struct{ RetryAt time.Time }
 
 func (e *CoordinatorHeldError) Error() string { return "replicas: coordinator held" }
 
+var ErrConsoleUnreachable = errors.New("console unreachable")
+
 var ErrFenced = errors.New("replicas: fenced")
 var ErrInvalid = errors.New("replicas: invalid transition")
 

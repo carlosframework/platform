@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
@@ -71,9 +74,12 @@ func (s *replicaCoordinatorStore) releaseState(ctx context.Context, id replicas.
 type replicaCoordinatorAPI struct {
 	base, fleet, box, token string
 	client                  *http.Client
+	mu                      sync.Mutex
+	unreachable             map[replicas.Identity]bool
 }
 
-func (a *replicaCoordinatorAPI) post(ctx context.Context, id replicas.Identity, op string, body, out any) error {
+func (a *replicaCoordinatorAPI) post(ctx context.Context, id replicas.Identity, op string, body, out any) (result error) {
+	defer func() { a.observe(id, result) }()
 	raw, err := json.Marshal(body)
 	if err != nil {
 		return err
@@ -88,12 +94,15 @@ func (a *replicaCoordinatorAPI) post(ctx context.Context, id replicas.Identity, 
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := a.client.Do(req)
 	if err != nil {
-		return err
+		return replicas.ErrConsoleUnreachable
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 500 || resp.Header.Get("X-Carlos-Version") == "" {
+		return replicas.ErrConsoleUnreachable
+	}
 	d := json.NewDecoder(io.LimitReader(resp.Body, 8192))
 	if resp.StatusCode != http.StatusOK {
-		if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusRequestTimeout {
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusRequestTimeout {
 			return fmt.Errorf("replica coordinator HTTP %d", resp.StatusCode)
 		}
 		if resp.StatusCode == http.StatusConflict && op == "coordinator" {
@@ -138,4 +147,22 @@ func closeReplicaCoordinator(client *activator.CoordinationClient) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	client.Close(ctx)
+}
+
+func (a *replicaCoordinatorAPI) observe(id replicas.Identity, err error) {
+	unreachable := errors.Is(err, replicas.ErrConsoleUnreachable)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.unreachable[id] == unreachable {
+		return
+	}
+	if unreachable {
+		if a.unreachable == nil {
+			a.unreachable = make(map[replicas.Identity]bool)
+		}
+		a.unreachable[id] = true
+	} else {
+		delete(a.unreachable, id)
+	}
+	log.Printf("replica coordinator: %s: console unreachable=%t", id.Host, unreachable)
 }

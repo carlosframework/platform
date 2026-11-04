@@ -2,6 +2,7 @@ package rollout
 
 import (
 	"context"
+	"fmt"
 	"runtime"
 	"strings"
 	"sync"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/replicas"
 	"github.com/carlosframework/platform/internal/status"
 )
 
@@ -365,4 +367,27 @@ func TestStatusCallsAHostThatJoinedAfterTheNamesWereReadTransient(t *testing.T) 
 	if a := r.Hosts["a"]; a.Transient || a.Serving != "v1" {
 		t.Fatalf("a = %+v, want awake on v1", a)
 	}
+}
+
+func TestStatusReportsConsoleUnreachableUntilRecovery(t *testing.T) {
+	h := newHarness(t, "a")
+	h.stage("v2")
+	h.act.resultErr = fmt.Errorf("acquire coordinator: %w", replicas.ErrConsoleUnreachable)
+	var recovered atomic.Bool
+	h.act.outcome = func(activator.Attempt) activator.SwapOutcome {
+		if recovered.Load() {
+			return activator.SwapDone
+		}
+		return activator.SwapAbandoned
+	}
+	h.install("v2", "a")
+	h.pass()
+	waitFor(t, "console unreachable reason", func() bool { return h.m.Status().Hosts["a"].Reason == replicas.ErrConsoleUnreachable.Error() })
+	if row := h.m.Status().Hosts["a"]; row.Serving != "v1" || row.HeldBy != "" || len(h.book.List()) != 0 {
+		t.Fatalf("unreachable changed serving or held build: %+v", row)
+	}
+	recovered.Store(true)
+	h.advance(abandonDeferral + time.Second)
+	h.pass()
+	waitFor(t, "recovery", func() bool { row := h.m.Status().Hosts["a"]; return row.Serving == "v2" && row.Reason == "" })
 }
