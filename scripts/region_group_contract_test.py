@@ -6,11 +6,13 @@ Task 2 base commit using fixed_state_unchanged, with the same mock region.
 import ast
 import re
 import base64
+import gzip
 import fnmatch
 import json
 from pathlib import Path
 import subprocess
 import sys
+import unittest
 
 
 def seq(value):
@@ -213,7 +215,7 @@ def audit_group(plan, dns):
         assert allowed(statements, 'route53:ChangeResourceRecordSets', 'arn:aws:route53:::hostedzone/ZTESTDNS', ctx)
         assert not allowed(statements, 'route53:ChangeResourceRecordSets', 'arn:aws:route53:::hostedzone/ZFOREIGN', ctx)
         assert not allowed(statements, 'route53:ChangeResourceRecordSets', 'arn:aws:route53:::hostedzone/ZTESTDNS', dict(ctx, **{'route53:ChangeResourceRecordSetsRecordTypes': ['A']}))
-    script = base64.b64decode(resources['aws_launch_template.group[0]']['user_data']).decode()
+    script = gzip.decompress(base64.b64decode(resources['aws_launch_template.group[0]']['user_data'])).decode()
     subprocess.run(['sh', '-n'], input=script, text=True, check=True)
     for label, block in re.findall(r"python3 - <<'(PY[A-Z]*)'\n(.*?)\n\1", script, re.S):
         ast.parse(block)
@@ -238,9 +240,23 @@ def main(path):
             assert actual == expected, 'fixed resource attributes changed from Task 2 base'
             print('fixed_state_unchanged: every managed resource attribute matches the original plan')
             seen.add(run)
+        elif run == 'real_dev_user_data':
+            resources = {r['address']: r['values'] for r in plan['planned_values']['root_module']['resources']}
+            encoded = resources['aws_launch_template.group[0]']['user_data']
+            config = json.loads((Path(__file__).parent / 'testdata/region-group-plan/dev-boot-config.json').read_text())
+            template = (Path(__file__).parents[1] / 'infra/modules/region-host/group-init.sh.tftpl').read_text()
+            loop = '%{ for key, value in config ~}\n${key}=${value}\nexport ${key}\n%{ endfor ~}\n'
+            assert template.count(loop) == 1
+            assignments = ''.join(key + "='" + value.replace("'", "'\"'\"'") + "'\nexport " + key + "\n"
+                                  for key, value in sorted(config.items()))
+            plain = template.replace(loop, assignments).replace('$${', '${').replace('%%{', '%{').encode()
+            assert gzip.decompress(base64.b64decode(encoded)) == plain
+            assert len(encoded) <= 13107
+            print(f'real dev user data: plain={len(plain)}, old base64={len(base64.b64encode(plain))}, gzip+base64={len(encoded)}; exact bytes match')
+            seen.add(run)
         elif run == 'group_boot_quotes':
             resources = {r['address']: r['values'] for r in plan['planned_values']['root_module']['resources']}
-            script = base64.b64decode(resources['aws_launch_template.group[0]']['user_data']).decode()
+            script = gzip.decompress(base64.b64decode(resources['aws_launch_template.group[0]']['user_data'])).decode()
             script = script.split('# TASK 3:', 1)[0] + '\nprintf \'%s\' "$CARLOS_TERMINATION_QUEUE_URL"'
             result = subprocess.run(['sh'], input=script, text=True, capture_output=True, check=True)
             assert result.stdout == resources['aws_sqs_queue.terminations']['id'], result.stdout
@@ -249,7 +265,41 @@ def main(path):
         elif run in {'group_iam_exact_scope', 'group_dns_duties_enabled'}:
             audit_group(plan, run == 'group_dns_duties_enabled')
             seen.add(run)
-    assert seen == {'fixed_state_unchanged', 'group_iam_exact_scope', 'group_dns_duties_enabled', 'group_boot_quotes'}, seen
+    assert seen == {'fixed_state_unchanged', 'group_iam_exact_scope', 'group_dns_duties_enabled', 'group_boot_quotes', 'real_dev_user_data'}, seen
+
+
+class ContractTests(unittest.TestCase):
+    def test_ssm_core_inheritance_and_explicit_deny(self):
+        resource = 'arn:aws:ssm:eu-west-1:123456789012:parameter/carlos/release-key'
+        statements = [{'Effect': 'Allow', 'Action': sorted(SSM_CORE), 'Resource': '*'}]
+        self.assertTrue(allowed(statements, 'ssm:GetParameter', resource))
+        statements.append({'Effect': 'Deny', 'Action': 'ssm:GetParameter*', 'Resource': resource})
+        self.assertFalse(allowed(statements, 'ssm:GetParameter', resource))
+
+    def test_conditioned_deny_and_notresource(self):
+        statements = [
+            {'Effect': 'Allow', 'Action': 'ssm:GetParameter', 'Resource': '*'},
+            {'Effect': 'Deny', 'Action': 'ssm:GetParameter',
+             'NotResource': ['regional', 'shared']},
+        ]
+        self.assertTrue(allowed(statements, 'ssm:GetParameter', 'regional'))
+        self.assertFalse(allowed(statements, 'ssm:GetParameter', 'foreign'))
+        statements = [{'Effect': 'Allow', 'Action': 'kms:Decrypt', 'Resource': 'key',
+                       'Condition': {'StringEquals': {'kms:ViaService': 'ssm.eu-west-1.amazonaws.com'}}}]
+        self.assertFalse(allowed(statements, 'kms:Decrypt', 'key'))
+        self.assertTrue(allowed(statements, 'kms:Decrypt', 'key',
+                                {'kms:ViaService': 'ssm.eu-west-1.amazonaws.com'}))
+
+    def test_boot_template_syntax(self):
+        template = (Path(__file__).parents[1] / 'infra/modules/region-host/group-init.sh.tftpl').read_text()
+        script = re.sub(r'%\{ for key, value in config ~}.*?%\{ endfor ~}\n', '', template, flags=re.S)
+        script = script.replace('$${', '${')
+        subprocess.run(['sh', '-n'], input=script, text=True, check=True)
+        blocks = re.findall(r"python3 - <<'(PY[A-Z]*)'\n(.*?)\n\1", script, re.S)
+        self.assertTrue(blocks)
+        for label, block in blocks:
+            with self.subTest(label=label):
+                ast.parse(block)
 
 
 if __name__ == '__main__':

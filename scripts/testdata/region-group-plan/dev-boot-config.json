@@ -1,0 +1,17 @@
+{
+  "AWS_REGION": "eu-west-1",
+  "CARLOS_BOOTSTRAP_HASH_KEY": "/carlos/dev/ie/boot/bootstrap-sha256",
+  "CARLOS_BOOTSTRAP_OBJECT_KEY": "/carlos/dev/ie/boot/bootstrap-object",
+  "CARLOS_DEPLOYMENT": "dev",
+  "CARLOS_DEPLOYMENT_BUCKET": "carlos-dev-640012953448",
+  "CARLOS_GROUP_ACCOUNT": "640012953448",
+  "CARLOS_GROUP_DATA_BUCKET": "carlos-dev-ie-640012953448",
+  "CARLOS_GROUP_NAME": "carlos-dev-ie-group",
+  "CARLOS_INGRESS_KEY": "/carlos/dev/ie/boot/ingress",
+  "CARLOS_LAUNCH_HOOK_NAME": "carlos-initial-launch",
+  "CARLOS_PLACEMENT_REGION": "",
+  "CARLOS_POOLS": "hapair",
+  "CARLOS_REGION": "ie",
+  "CARLOS_RELEASE": "v0.34.2",
+  "CARLOS_TERMINATION_QUEUE_URL": "https://sqs.eu-west-1.amazonaws.com/640012953448/carlos-dev-ie-group-terminations"
+}

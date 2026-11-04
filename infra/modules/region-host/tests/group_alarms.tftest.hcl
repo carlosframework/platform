@@ -169,6 +169,10 @@ override_resource {
 }
 run "group_alarm_producers" {
   command = plan
+  override_resource {
+    target = aws_sqs_queue.terminations
+    values = { arn = "arn:aws:sqs:eu-west-1:123456789012:carlos-dev-ie-group-terminations", id = "https://sqs.eu-west-1.amazonaws.com/123456789012/carlos-dev-ie-group-terminations" }
+  }
   variables {
     alerts_email            = "ops@example.com"
     termination_queue_alarm = true

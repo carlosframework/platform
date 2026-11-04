@@ -29,6 +29,28 @@ locals {
     target_group_arns     = module.group_ingress[0].target_group_arns
     public_ips            = module.group_ingress[0].public_ips
   }
+  group_termination_queue_url = local.group_enabled ? "https://sqs.${data.aws_region.current.region}.${data.aws_partition.current[0].dns_suffix}/${data.aws_caller_identity.current.account_id}/${aws_sqs_queue.terminations.name}" : null
+  group_init_script = local.group_enabled ? templatefile("${path.module}/group-init.sh.tftpl", {
+    # POSIX single-quote escaping keeps even provider-computed values inert.
+    config = { for key, value in {
+      CARLOS_DEPLOYMENT            = var.group_config.deployment
+      CARLOS_DEPLOYMENT_BUCKET     = trimprefix(var.deployment_bucket_arn, "arn:${data.aws_partition.current[0].partition}:s3:::")
+      CARLOS_REGION                = var.group_config.region
+      CARLOS_PLACEMENT_REGION      = var.group_config.placement_region
+      AWS_REGION                   = data.aws_region.current.region
+      CARLOS_POOLS                 = join(",", sort(tolist(var.group_config.pools)))
+      CARLOS_BOOTSTRAP_OBJECT_KEY  = "${local.group_ssm_path}/boot/bootstrap-object"
+      CARLOS_BOOTSTRAP_HASH_KEY    = "${local.group_ssm_path}/boot/bootstrap-sha256"
+      CARLOS_INGRESS_KEY           = "${local.group_ssm_path}/boot/ingress"
+      CARLOS_GROUP_DATA_BUCKET     = trimprefix(var.data_bucket_arn, "arn:${data.aws_partition.current[0].partition}:s3:::")
+      CARLOS_GROUP_ACCOUNT         = data.aws_caller_identity.current.account_id
+      CARLOS_GROUP_NAME            = var.name
+      CARLOS_LAUNCH_HOOK_NAME      = local.group_hook_name
+      CARLOS_TERMINATION_QUEUE_URL = local.group_termination_queue_url
+      CARLOS_RELEASE               = var.group_config.release
+    } : key => "'${replace(value, "'", "'\"'\"'")}'" }
+  }) : null
+  group_user_data = local.group_enabled ? base64gzip(local.group_init_script) : null
 }
 
 # A caller reusing P3a ingress passes its outputs. Only a new region owns a child.
@@ -195,28 +217,17 @@ resource "aws_launch_template" "group" {
       delete_on_termination = true
     }
   }
-  user_data = base64encode(templatefile("${path.module}/group-init.sh.tftpl", {
-    # POSIX single-quote escaping keeps even provider-computed values inert.
-    config = { for key, value in {
-      CARLOS_DEPLOYMENT            = var.group_config.deployment
-      CARLOS_DEPLOYMENT_BUCKET     = trimprefix(var.deployment_bucket_arn, "arn:${data.aws_partition.current[0].partition}:s3:::")
-      CARLOS_REGION                = var.group_config.region
-      CARLOS_PLACEMENT_REGION      = var.group_config.placement_region
-      AWS_REGION                   = data.aws_region.current.region
-      CARLOS_POOLS                 = join(",", sort(tolist(var.group_config.pools)))
-      CARLOS_BOOTSTRAP_OBJECT_KEY  = "${local.group_ssm_path}/boot/bootstrap-object"
-      CARLOS_BOOTSTRAP_HASH_KEY    = "${local.group_ssm_path}/boot/bootstrap-sha256"
-      CARLOS_INGRESS_KEY           = "${local.group_ssm_path}/boot/ingress"
-      CARLOS_GROUP_DATA_BUCKET     = trimprefix(var.data_bucket_arn, "arn:${data.aws_partition.current[0].partition}:s3:::")
-      CARLOS_GROUP_ACCOUNT         = data.aws_caller_identity.current.account_id
-      CARLOS_GROUP_NAME            = var.name
-      CARLOS_LAUNCH_HOOK_NAME      = local.group_hook_name
-      CARLOS_TERMINATION_QUEUE_URL = aws_sqs_queue.terminations.id
-      CARLOS_RELEASE               = var.group_config.release
-    } : key => "'${replace(value, "'", "'\"'\"'")}'" }
-  }))
-  tags = local.group_tags
+  user_data = local.group_user_data
+  tags      = local.group_tags
   lifecycle {
+    precondition {
+      condition     = aws_sqs_queue.terminations.id == local.group_termination_queue_url
+      error_message = "the group must own its termination queue and regional queue selection"
+    }
+    precondition {
+      condition     = length(local.group_user_data) <= floor(16384 * 0.8)
+      error_message = "encoded user data length exceeds floor(16384 * 0.8) = 13107 bytes"
+    }
     precondition {
       condition     = data.aws_ami.group[0].root_device_type == "ebs" && can(regex("^/dev/[a-zA-Z0-9]+$", data.aws_ami.group[0].root_device_name))
       error_message = "the pinned group AMI must have an EBS root device"

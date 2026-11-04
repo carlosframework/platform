@@ -424,15 +424,19 @@ run "new_ingress_owner" {
 
 run "group_boot_quotes" {
   command = plan
+  override_data {
+    target = data.aws_partition.current
+    values = { partition = "aws", dns_suffix = "amazonaws.com'$(printf injected)'" }
+  }
   override_resource {
     target = aws_sqs_queue.terminations
     values = {
       arn = "arn:aws:sqs:eu-west-1:123456789012:carlos-dev-ie-group-terminations"
-      id  = "https://sqs.eu-west-1.amazonaws.com/123456789012/queue'$(printf injected)'"
+      id  = "https://sqs.eu-west-1.amazonaws.com'$(printf injected)'/123456789012/carlos-dev-ie-group-terminations"
     }
   }
   assert {
-    condition     = strcontains(base64decode(aws_launch_template.group[0].user_data), "TASK 3")
+    condition     = strcontains(local.group_init_script, "TASK 3")
     error_message = "the group template must reserve the boot steps for Task 3"
   }
 }
@@ -456,7 +460,7 @@ run "group_home_placement" {
     }
   }
   assert {
-    condition     = strcontains(base64decode(aws_launch_template.group[0].user_data), "CARLOS_PLACEMENT_REGION=''")
+    condition     = strcontains(local.group_init_script, "CARLOS_PLACEMENT_REGION=''")
     error_message = "group home placement must remain empty beside its canonical region"
   }
 }

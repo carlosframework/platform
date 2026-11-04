@@ -1,0 +1,130 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.12.5",
+  "configuration": {
+    "root_module": {
+      "module_calls": {
+        "host_ie": {
+          "source": "./modules/region-host",
+          "expressions": {
+            "mode": {
+              "constant_value": "group"
+            }
+          },
+          "module": {
+            "resources": []
+          }
+        }
+      }
+    }
+  },
+  "prior_state": {
+    "values": {
+      "root_module": {
+        "child_modules": [
+          {
+            "address": "module.host_ie",
+            "resources": [
+              {
+                "address": "module.host_ie.aws_eip.host[0]",
+                "mode": "managed",
+                "type": "aws_eip",
+                "name": "host",
+                "index": 0,
+                "provider_name": "registry.opentofu.org/hashicorp/aws",
+                "schema_version": 0,
+                "values": {
+                  "id": "eipalloc-fixed",
+                  "instance": "i-previous"
+                },
+                "sensitive_values": {}
+              },
+              {
+                "address": "module.host_ie.aws_security_group.host[0]",
+                "mode": "managed",
+                "type": "aws_security_group",
+                "name": "host",
+                "index": 0,
+                "provider_name": "registry.opentofu.org/hashicorp/aws",
+                "schema_version": 0,
+                "values": {
+                  "id": "sg-fixed",
+                  "ingress": []
+                },
+                "sensitive_values": {}
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "planned_values": {
+    "root_module": {
+      "child_modules": [
+        {
+          "address": "module.host_ie",
+          "resources": [
+            {
+              "address": "module.host_ie.aws_eip.host[0]",
+              "mode": "managed",
+              "type": "aws_eip",
+              "name": "host",
+              "index": 0,
+              "provider_name": "registry.opentofu.org/hashicorp/aws",
+              "schema_version": 0,
+              "values": {
+                "id": "eipalloc-fixed",
+                "instance": "i-previous"
+              },
+              "sensitive_values": {}
+            },
+            {
+              "address": "module.host_ie.aws_security_group.host[0]",
+              "mode": "managed",
+              "type": "aws_security_group",
+              "name": "host",
+              "index": 0,
+              "provider_name": "registry.opentofu.org/hashicorp/aws",
+              "schema_version": 0,
+              "values": {
+                "id": "sg-fixed",
+                "ingress": []
+              },
+              "sensitive_values": {}
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "resource_changes": [
+    {
+      "address": "module.host_ie.aws_iam_role.host",
+      "mode": "managed",
+      "type": "aws_iam_role",
+      "name": "host",
+      "provider_name": "registry.opentofu.org/hashicorp/aws",
+      "change": {
+        "actions": [
+          "update"
+        ],
+        "before": {
+          "name": "fixed-role",
+          "description": "before"
+        },
+        "after": {
+          "name": "fixed-role",
+          "description": "after"
+        },
+        "after_unknown": {},
+        "before_identity": {
+          "name": "fixed-role"
+        },
+        "after_identity": {
+          "name": "fixed-role"
+        }
+      }
+    }
+  ]
+}

@@ -21,6 +21,16 @@ RULES = {'aws_security_group_rule', 'aws_vpc_security_group_ingress_rule',
          'aws_vpc_security_group_egress_rule'}
 HOST_IAM = {'aws_iam_role', 'aws_iam_instance_profile', 'aws_iam_role_policy',
             'aws_iam_role_policy_attachment', 'aws_iam_policy', 'aws_iam_policy_attachment'}
+# Fixed-only resources/data in region-host/main.tf, including those whose count
+# inputs the host role's group-mode precondition requires to be disabled.
+# Any aws_instance is also a marker, regardless of its name.
+FIXED_MODE_MARKERS = {
+    ('aws_instance', 'host'), ('aws_eip', 'host'), ('aws_security_group', 'host'),
+    ('aws_cloudwatch_metric_alarm', 'host_auto_recover'),
+    ('aws_cloudwatch_metric_alarm', 'host_memory_low'), ('aws_ami', 'debian_arm64'),
+    ('aws_vpcs', 'default'), ('aws_iam_role_policy', 'host_costexplorer'),
+    ('aws_iam_policy', 'store_user_boundary'), ('aws_iam_role_policy', 'host_store'),
+    ('aws_iam_role_policy', 'host_console_mail'), ('aws_iam_role_policy', 'host_store_scan')}
 # OpenTofu 1.12 adds each resource's provider identity (id, ARN, account,
 # region). It repeats values already in before and after, so the gate checks
 # its shape and otherwise ignores it.
@@ -33,6 +43,28 @@ DISPOSABLE = {('aws_eip', 'public'), ('aws_lb', 'nlb'), ('aws_security_group', '
               ('aws_lb_target_group', 'target'), ('aws_lb_listener', 'tcp'),
               ('aws_lb_target_group_attachment', 'fixed'),
               ('aws_autoscaling_group', 'group'), ('aws_launch_template', 'group')}
+# Managed resources region-host creates in group mode (main.tf and group*.tf).
+# A cleanup manifest may name these only inside a proven group module.
+GROUP_DISPOSABLE = {
+    ('aws_iam_role', 'host'), ('aws_iam_instance_profile', 'host'),
+    ('aws_iam_role_policy', 'host_buckets'), ('aws_iam_role_policy', 'host_route53'),
+    ('aws_iam_role_policy', 'host_steering'), ('aws_iam_role_policy', 'host_metrics'),
+    ('aws_iam_role_policy', 'host_ssm_parameter_scope'),
+    ('aws_iam_role_policy', 'host_release_key_deny'), ('aws_iam_role_policy', 'host_terminations'),
+    ('aws_iam_role_policy', 'group'), ('aws_iam_role_policy_attachment', 'host_ssm'),
+    ('aws_sns_topic', 'alerts'), ('aws_sns_topic_subscription', 'alerts_email'),
+    ('aws_sqs_queue', 'terminations'), ('aws_sqs_queue_policy', 'terminations'),
+    ('aws_cloudwatch_event_rule', 'terminations'), ('aws_cloudwatch_event_target', 'terminations'),
+    ('aws_security_group', 'group'), ('aws_launch_template', 'group'),
+    ('aws_autoscaling_group', 'group'), ('aws_ssm_parameter', 'group_queue'),
+    ('aws_ssm_parameter', 'group_ingress'),
+    ('aws_cloudwatch_metric_alarm', 'termination_queue_age'),
+    ('aws_cloudwatch_metric_alarm', 'group_capacity'), ('aws_cloudwatch_metric_alarm', 'group_memory'),
+    ('aws_cloudwatch_metric_alarm', 'group_clock'),
+    ('aws_cloudwatch_metric_alarm', 'group_clock_missing'),
+    ('aws_cloudwatch_event_rule', 'group_launch_failed'),
+    ('aws_cloudwatch_event_target', 'group_launch_failed'),
+    ('aws_sns_topic_policy', 'group_launch_failed')}
 MISSING = object()
 
 
@@ -51,9 +83,65 @@ def address_parts(address):
     return ADDRESS.fullmatch(address)
 
 
-def fixed(kind, name):
-    return (kind == 'aws_instance' or kind in RULES or
-            kind in {'aws_security_group', 'aws_eip'} and name == 'host' or
+def module_prefix(address, parts):
+    return address[:parts.start('data') if parts['data'] else parts.start('type')]
+
+
+def group_module(document, prefix):
+    # Only an unindexed call whose mode is the literal "group" is proven.
+    # Each enclosing call must resolve exactly and carry no count or for_each.
+    if not re.fullmatch(rf'(?:module\.{IDENT}\.)+', prefix):
+        return False
+    configuration = document.get('configuration')
+    module = configuration.get('root_module') if isinstance(configuration, dict) else None
+    call = None
+    for name in re.findall(rf'module\.({IDENT})\.', prefix):
+        calls = module.get('module_calls') if isinstance(module, dict) else None
+        call = calls.get(name) if isinstance(calls, dict) else None
+        if (not isinstance(call, dict) or
+                'count_expression' in call or 'for_each_expression' in call):
+            return False
+        module = call.get('module')
+    expressions = call.get('expressions')
+    return isinstance(expressions, dict) and same(expressions.get('mode'), {'constant_value': 'group'})
+
+
+def group_modules(document, rows):
+    # Fixed-mode resources or data under a prefix, even without an instance,
+    # leave the whole subtree on the fixed rules in every plan/state source.
+    found = []
+    for row in rows:
+        if isinstance(row, dict):
+            found.append((row.get('address'), row.get('type'), row.get('name')))
+            if 'previous_address' in row:
+                found.append((row['previous_address'], None, None))
+    for section in ['prior_state', 'planned_values']:
+        found += [(row.get('address'), row.get('type'), row.get('name'))
+                  for row in state_resources(document, section)]
+    prefixes, boxes = set(), []
+    for address, kind, name in found:
+        parts = address_parts(address)
+        if parts is None:
+            if (kind in {k for k, _ in FIXED_MODE_MARKERS} or
+                    any(k in str(address) for k, _ in FIXED_MODE_MARKERS)):
+                return set()
+            continue
+        prefix = module_prefix(address, parts)
+        prefixes.add(prefix)
+        if ('aws_instance' in {kind, parts['type']} or
+                (kind, name) in FIXED_MODE_MARKERS or
+                (parts['type'], parts['name']) in FIXED_MODE_MARKERS):
+            boxes.append(re.sub(INDEX, '', prefix))
+    return {prefix for prefix in prefixes if group_module(document, prefix) and
+            not any(box.startswith(prefix) for box in boxes)}
+
+
+def fixed(kind, name, prefix, groups):
+    if kind == 'aws_instance' or kind in RULES:
+        return True
+    if prefix in groups:
+        return False
+    return (kind in {'aws_security_group', 'aws_eip'} and name == 'host' or
             kind == 'aws_cloudwatch_metric_alarm' and name == 'host_auto_recover' or
             kind in HOST_IAM and (name == 'host' or name.startswith('host_') or
                                   name == 'store_user_boundary'))
@@ -85,7 +173,7 @@ def changes(document):
     return rows + drift
 
 
-def parse_resource(row):
+def parse_resource(row, groups):
     if not isinstance(row, dict):
         raise Refused(UNKNOWN % '<resource>')
     address = row.get('address')
@@ -115,8 +203,13 @@ def parse_resource(row):
     previous = row.get('previous_address')
     if previous is not None:
         old = address_parts(previous)
+        prefix = module_prefix(address, parts)
+        if (old is not None and module_prefix(previous, old) != prefix and
+                (module_prefix(previous, old) in groups or prefix in groups)):
+            raise Refused(FIXED % (address, '/'.join(actions)))
         if (old is not None and
-                (fixed(old['type'], old['name']) or fixed(parts['type'], parts['name']) or
+                (fixed(old['type'], old['name'], module_prefix(previous, old), groups) or
+                 fixed(parts['type'], parts['name'], prefix, groups) or
                  old['type'] in {'aws_eip', 'aws_autoscaling_group'} or
                  parts['type'] in {'aws_eip', 'aws_autoscaling_group'}) and
                 (old['type'], old['name']) != (parts['type'], parts['name'])):
@@ -234,10 +327,11 @@ def strings(value):
             yield from strings(child)
 
 
-def fixed_identities(resources):
+def fixed_identities(resources, groups):
     identities = set()
-    for _, kind, name, values in resources:
-        if not fixed(kind, name):
+    for address, kind, name, values in resources:
+        parts = address_parts(address)
+        if not fixed(kind, name, parts and module_prefix(address, parts), groups):
             continue
         keys = []
         if kind == 'aws_instance':
@@ -253,7 +347,7 @@ def fixed_identities(resources):
     return identities
 
 
-def cleanup_entries(manifest, rows):
+def cleanup_entries(manifest, rows, groups):
     if manifest is None:
         return set()
     if (not isinstance(manifest, dict) or
@@ -265,6 +359,7 @@ def cleanup_entries(manifest, rows):
     # IDs, filled in after that apply, bind cleanup to those exact allocations.
     creation = manifest['creation_plan']
     try:
+        creation_groups = group_modules(creation, changes(creation))
         created = {row['address']: row for row in changes(creation)}
         prior_eips = {row['values'].get('id') for row in state_resources(creation)
                       if row.get('type') == 'aws_eip'}
@@ -285,13 +380,18 @@ def cleanup_entries(manifest, rows):
         address = entry['address']
         if address in disposable or address in prior_addresses or address not in current or address not in created:
             raise Refused(MANIFEST)
-        _, kind, name, change = parse_resource(current[address])
-        if (fixed(kind, name) or (kind, name) not in DISPOSABLE or
+        _, kind, name, change = parse_resource(current[address], groups)
+        prefix = module_prefix(address, address_parts(address))
+        # Group kinds need both plans to prove the same group module.
+        group_kind = ((kind, name) in GROUP_DISPOSABLE and
+                      prefix in groups and prefix in creation_groups)
+        if (fixed(kind, name, prefix, groups) or
+                ((kind, name) not in DISPOSABLE and not group_kind) or
                 current[address]['mode'] != 'managed' or change['actions'] != ['delete'] or
                 unknown(change['after_unknown'])):
             raise Refused(MANIFEST)
         birth = created[address]
-        _, _, _, first = parse_resource(birth)
+        _, _, _, first = parse_resource(birth, creation_groups)
         if (birth['mode'] != 'managed' or first['actions'] != ['create'] or
                 'previous_address' in birth):
             raise Refused(MANIFEST)
@@ -363,9 +463,10 @@ def group_role_provenance(document, parsed, address, kind, change, paths, identi
 
 def check(document, entries, manifest):
     rows = changes(document)
-    parsed = [parse_resource(row) for row in rows]
+    groups = group_modules(document, rows)
+    parsed = [parse_resource(row, groups) for row in rows]
     entries = allow_entries(entries)
-    disposable = cleanup_entries(manifest, rows)
+    disposable = cleanup_entries(manifest, rows, groups)
     existing = [(address, kind, name, change['before'])
                 for row, (address, kind, name, change) in zip(rows, parsed)
                 if row['mode'] == 'managed' and change['before'] is not None]
@@ -376,8 +477,8 @@ def check(document, entries, manifest):
         parts = address_parts(address)
         if parts is None or not isinstance(name, str):
             raise Refused(UNKNOWN % address)
-        if fixed(kind, name) and kind not in RULES:
-            fixed_modules.add(address[:parts.start('type')])
+        if fixed(kind, name, module_prefix(address, parts), groups) and kind not in RULES:
+            fixed_modules.add(module_prefix(address, parts))
     created = {address for address, _, _, change in parsed
                if change['actions'] == ['create']}
     existing_addresses = {address for address, _, _, _ in existing}
@@ -388,7 +489,7 @@ def check(document, entries, manifest):
     planned += [(address, kind, name, change['after'])
                 for row, (address, kind, name, change) in zip(rows, parsed)
                 if row['mode'] == 'managed' and change['before'] is not None and change['after'] is not None]
-    identities = fixed_identities(existing + planned)
+    identities = fixed_identities(existing + planned, groups)
     for row, (address, kind, name, change) in zip(rows, parsed):
         if row['mode'] == 'data':
             continue
@@ -406,14 +507,15 @@ def check(document, entries, manifest):
             if not sg or unknown(change['after_unknown']):
                 raise Refused(FIXED % (address, 'create'))
         parts = address_parts(address)
-        same_module = address[:parts.start('type')] in fixed_modules
+        prefix = module_prefix(address, parts)
+        same_module = prefix in fixed_modules
         related = any(value in identities for value in strings([before, after]))
         if kind == 'aws_lb_target_group_attachment' and actions in [['create'], ['delete']]:
             related = False
         if unknown(change['after_unknown']) and (kind == 'aws_eip_association' or
                                                 kind in HOST_IAM and same_module):
             related = True
-        is_fixed = fixed(kind, name) or related
+        is_fixed = fixed(kind, name, prefix, groups) or related
         if before is None:
             if related or is_fixed and same_module:
                 raise Refused(FIXED % (address, '/'.join(actions)))

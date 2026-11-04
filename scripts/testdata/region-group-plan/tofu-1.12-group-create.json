@@ -1,0 +1,1740 @@
+{
+ "configuration": {
+  "provider_config": {
+   "aws": {
+    "expressions": {
+     "profile": {
+      "constant_value": "example"
+     },
+     "region": {
+      "constant_value": "eu-west-1"
+     }
+    },
+    "full_name": "registry.opentofu.org/hashicorp/aws",
+    "name": "aws"
+   }
+  },
+  "root_module": {
+   "module_calls": {
+    "host_ie": {
+     "expressions": {
+      "iam_name": {
+       "constant_value": "carlos-dev-ie"
+      },
+      "instance_type": {
+       "constant_value": "t4g.small"
+      },
+      "name": {
+       "constant_value": "carlos-dev-ie"
+      }
+     },
+     "module": {
+      "resources": [
+       {
+        "address": "aws_instance.host",
+        "count_expression": {
+         "references": [
+          "local.group_enabled"
+         ]
+        },
+        "expressions": {},
+        "mode": "managed",
+        "name": "host",
+        "provider_config_key": "aws",
+        "schema_version": 0,
+        "type": "aws_instance"
+       },
+       {
+        "address": "aws_iam_role.host",
+        "expressions": {},
+        "mode": "managed",
+        "name": "host",
+        "provider_config_key": "aws",
+        "schema_version": 0,
+        "type": "aws_iam_role"
+       },
+       {
+        "address": "aws_iam_instance_profile.host",
+        "expressions": {
+         "role": {
+          "references": [
+           "aws_iam_role.host.name",
+           "aws_iam_role.host"
+          ]
+         }
+        },
+        "mode": "managed",
+        "name": "host",
+        "provider_config_key": "aws",
+        "schema_version": 0,
+        "type": "aws_iam_instance_profile"
+       },
+       {
+        "address": "aws_iam_role_policy.host_metrics",
+        "expressions": {
+         "role": {
+          "references": [
+           "aws_iam_role.host.id",
+           "aws_iam_role.host"
+          ]
+         }
+        },
+        "mode": "managed",
+        "name": "host_metrics",
+        "provider_config_key": "aws",
+        "schema_version": 0,
+        "type": "aws_iam_role_policy"
+       },
+       {
+        "address": "aws_security_group.host",
+        "count_expression": {
+         "references": [
+          "local.group_enabled"
+         ]
+        },
+        "expressions": {},
+        "mode": "managed",
+        "name": "host",
+        "provider_config_key": "aws",
+        "schema_version": 0,
+        "type": "aws_security_group"
+       },
+       {
+        "address": "aws_eip.host",
+        "count_expression": {
+         "references": [
+          "local.group_enabled"
+         ]
+        },
+        "expressions": {},
+        "mode": "managed",
+        "name": "host",
+        "provider_config_key": "aws",
+        "schema_version": 0,
+        "type": "aws_eip"
+       }
+      ],
+      "variables": {
+       "mode": {
+        "default": "fixed"
+       }
+      }
+     },
+     "source": "git::https://example.com/platform.git//infra/modules/region-host?ref=bb8973d1"
+    },
+    "host_ie_group": {
+     "expressions": {
+      "alerts_email": {
+       "constant_value": "alerts@example.com"
+      },
+      "box_count": {
+       "constant_value": 2
+      },
+      "iam_name": {
+       "constant_value": "carlos-dev-ie-group"
+      },
+      "mode": {
+       "constant_value": "group"
+      },
+      "name": {
+       "constant_value": "carlos-dev-ie-group"
+      }
+     },
+     "module": {
+      "module_calls": {
+       "group_ingress": {
+        "count_expression": {
+         "references": [
+          "local.group_enabled",
+          "var.group_ingress"
+         ]
+        },
+        "expressions": {
+         "name": {
+          "references": [
+           "var.name"
+          ]
+         }
+        },
+        "module": {
+         "resources": []
+        },
+        "source": "./ingress"
+       }
+      },
+      "resources": [
+       {
+        "address": "aws_iam_role.host",
+        "expressions": {},
+        "mode": "managed",
+        "name": "host",
+        "provider_config_key": "aws",
+        "schema_version": 0,
+        "type": "aws_iam_role"
+       },
+       {
+        "address": "aws_iam_instance_profile.host",
+        "expressions": {
+         "role": {
+          "references": [
+           "aws_iam_role.host.name",
+           "aws_iam_role.host"
+          ]
+         }
+        },
+        "mode": "managed",
+        "name": "host",
+        "provider_config_key": "aws",
+        "schema_version": 0,
+        "type": "aws_iam_instance_profile"
+       },
+       {
+        "address": "aws_iam_role_policy_attachment.host_ssm",
+        "expressions": {
+         "role": {
+          "references": [
+           "aws_iam_role.host.id",
+           "aws_iam_role.host"
+          ]
+         }
+        },
+        "mode": "managed",
+        "name": "host_ssm",
+        "provider_config_key": "aws",
+        "schema_version": 0,
+        "type": "aws_iam_role_policy_attachment"
+       },
+       {
+        "address": "aws_iam_role_policy.group",
+        "count_expression": {
+         "references": [
+          "local.group_enabled"
+         ]
+        },
+        "expressions": {
+         "role": {
+          "references": [
+           "aws_iam_role.host.id",
+           "aws_iam_role.host"
+          ]
+         }
+        },
+        "mode": "managed",
+        "name": "group",
+        "provider_config_key": "aws",
+        "schema_version": 0,
+        "type": "aws_iam_role_policy"
+       },
+       {
+        "address": "aws_iam_role_policy.host_buckets",
+        "expressions": {
+         "role": {
+          "references": [
+           "aws_iam_role.host.id",
+           "aws_iam_role.host"
+          ]
+         }
+        },
+        "mode": "managed",
+        "name": "host_buckets",
+        "provider_config_key": "aws",
+        "schema_version": 0,
+        "type": "aws_iam_role_policy"
+       },
+       {
+        "address": "aws_iam_role_policy.host_metrics",
+        "expressions": {
+         "role": {
+          "references": [
+           "aws_iam_role.host.id",
+           "aws_iam_role.host"
+          ]
+         }
+        },
+        "mode": "managed",
+        "name": "host_metrics",
+        "provider_config_key": "aws",
+        "schema_version": 0,
+        "type": "aws_iam_role_policy"
+       },
+       {
+        "address": "aws_iam_role_policy.host_ssm_parameter_scope",
+        "count_expression": {
+         "references": [
+          "local.group_enabled"
+         ]
+        },
+        "expressions": {
+         "role": {
+          "references": [
+           "aws_iam_role.host.id",
+           "aws_iam_role.host"
+          ]
+         }
+        },
+        "mode": "managed",
+        "name": "host_ssm_parameter_scope",
+        "provider_config_key": "aws",
+        "schema_version": 0,
+        "type": "aws_iam_role_policy"
+       },
+       {
+        "address": "aws_iam_role_policy.host_release_key_deny",
+        "count_expression": {
+         "references": [
+          "local.group_enabled"
+         ]
+        },
+        "expressions": {
+         "role": {
+          "references": [
+           "aws_iam_role.host.id",
+           "aws_iam_role.host"
+          ]
+         }
+        },
+        "mode": "managed",
+        "name": "host_release_key_deny",
+        "provider_config_key": "aws",
+        "schema_version": 0,
+        "type": "aws_iam_role_policy"
+       },
+       {
+        "address": "aws_iam_role_policy.host_terminations",
+        "expressions": {
+         "role": {
+          "references": [
+           "aws_iam_role.host.id",
+           "aws_iam_role.host"
+          ]
+         }
+        },
+        "mode": "managed",
+        "name": "host_terminations",
+        "provider_config_key": "aws",
+        "schema_version": 0,
+        "type": "aws_iam_role_policy"
+       },
+       {
+        "address": "aws_sqs_queue.terminations",
+        "expressions": {},
+        "mode": "managed",
+        "name": "terminations",
+        "provider_config_key": "aws",
+        "schema_version": 0,
+        "type": "aws_sqs_queue"
+       },
+       {
+        "address": "aws_sqs_queue_policy.terminations",
+        "expressions": {},
+        "mode": "managed",
+        "name": "terminations",
+        "provider_config_key": "aws",
+        "schema_version": 0,
+        "type": "aws_sqs_queue_policy"
+       },
+       {
+        "address": "aws_cloudwatch_event_rule.terminations",
+        "expressions": {},
+        "mode": "managed",
+        "name": "terminations",
+        "provider_config_key": "aws",
+        "schema_version": 0,
+        "type": "aws_cloudwatch_event_rule"
+       },
+       {
+        "address": "aws_cloudwatch_event_target.terminations",
+        "expressions": {},
+        "mode": "managed",
+        "name": "terminations",
+        "provider_config_key": "aws",
+        "schema_version": 0,
+        "type": "aws_cloudwatch_event_target"
+       },
+       {
+        "address": "aws_ssm_parameter.group_queue",
+        "count_expression": {
+         "references": [
+          "local.group_enabled"
+         ]
+        },
+        "expressions": {},
+        "mode": "managed",
+        "name": "group_queue",
+        "provider_config_key": "aws",
+        "schema_version": 0,
+        "type": "aws_ssm_parameter"
+       },
+       {
+        "address": "aws_ssm_parameter.group_ingress",
+        "count_expression": {
+         "references": [
+          "local.group_enabled"
+         ]
+        },
+        "expressions": {},
+        "mode": "managed",
+        "name": "group_ingress",
+        "provider_config_key": "aws",
+        "schema_version": 0,
+        "type": "aws_ssm_parameter"
+       },
+       {
+        "address": "aws_sns_topic.alerts",
+        "count_expression": {
+         "references": [
+          "local.group_enabled"
+         ]
+        },
+        "expressions": {},
+        "mode": "managed",
+        "name": "alerts",
+        "provider_config_key": "aws",
+        "schema_version": 0,
+        "type": "aws_sns_topic"
+       },
+       {
+        "address": "aws_sns_topic_subscription.alerts_email",
+        "count_expression": {
+         "references": [
+          "local.group_enabled"
+         ]
+        },
+        "expressions": {},
+        "mode": "managed",
+        "name": "alerts_email",
+        "provider_config_key": "aws",
+        "schema_version": 0,
+        "type": "aws_sns_topic_subscription"
+       },
+       {
+        "address": "aws_security_group.group",
+        "count_expression": {
+         "references": [
+          "local.group_enabled"
+         ]
+        },
+        "expressions": {},
+        "mode": "managed",
+        "name": "group",
+        "provider_config_key": "aws",
+        "schema_version": 0,
+        "type": "aws_security_group"
+       },
+       {
+        "address": "aws_launch_template.group",
+        "count_expression": {
+         "references": [
+          "local.group_enabled"
+         ]
+        },
+        "expressions": {},
+        "mode": "managed",
+        "name": "group",
+        "provider_config_key": "aws",
+        "schema_version": 0,
+        "type": "aws_launch_template"
+       },
+       {
+        "address": "aws_autoscaling_group.group",
+        "count_expression": {
+         "references": [
+          "local.group_enabled"
+         ]
+        },
+        "expressions": {},
+        "mode": "managed",
+        "name": "group",
+        "provider_config_key": "aws",
+        "schema_version": 0,
+        "type": "aws_autoscaling_group"
+       },
+       {
+        "address": "aws_cloudwatch_metric_alarm.group_capacity",
+        "count_expression": {
+         "references": [
+          "local.group_enabled"
+         ]
+        },
+        "expressions": {},
+        "mode": "managed",
+        "name": "group_capacity",
+        "provider_config_key": "aws",
+        "schema_version": 0,
+        "type": "aws_cloudwatch_metric_alarm"
+       },
+       {
+        "address": "aws_cloudwatch_event_rule.group_launch_failed",
+        "count_expression": {
+         "references": [
+          "local.group_enabled"
+         ]
+        },
+        "expressions": {},
+        "mode": "managed",
+        "name": "group_launch_failed",
+        "provider_config_key": "aws",
+        "schema_version": 0,
+        "type": "aws_cloudwatch_event_rule"
+       }
+      ],
+      "variables": {
+       "mode": {
+        "default": "fixed"
+       }
+      }
+     },
+     "source": "git::https://example.com/platform.git//infra/modules/region-host?ref=2914921c"
+    }
+   }
+  }
+ },
+ "errored": false,
+ "format_version": "1.2",
+ "planned_values": {
+  "root_module": {
+   "child_modules": [
+    {
+     "address": "module.host_ie",
+     "resources": [
+      {
+       "address": "module.host_ie.aws_instance.host[0]",
+       "index": 0,
+       "mode": "managed",
+       "name": "host",
+       "provider_name": "registry.opentofu.org/hashicorp/aws",
+       "schema_version": 0,
+       "sensitive_values": {},
+       "type": "aws_instance",
+       "values": {
+        "iam_instance_profile": "carlos-dev-ie",
+        "id": "i-0fixed1",
+        "instance_type": "t4g.small",
+        "primary_network_interface_id": "eni-0fixed1",
+        "region": "eu-west-1",
+        "vpc_security_group_ids": [
+         "sg-0fixed1"
+        ]
+       }
+      },
+      {
+       "address": "module.host_ie.aws_iam_role.host",
+       "mode": "managed",
+       "name": "host",
+       "provider_name": "registry.opentofu.org/hashicorp/aws",
+       "schema_version": 0,
+       "sensitive_values": {},
+       "type": "aws_iam_role",
+       "values": {
+        "arn": "arn:aws:iam::111122223333:role/carlos-dev-ie",
+        "id": "carlos-dev-ie",
+        "name": "carlos-dev-ie",
+        "unique_id": "AROAEXAMPLEFIXED0001"
+       }
+      },
+      {
+       "address": "module.host_ie.aws_iam_instance_profile.host",
+       "mode": "managed",
+       "name": "host",
+       "provider_name": "registry.opentofu.org/hashicorp/aws",
+       "schema_version": 0,
+       "sensitive_values": {},
+       "type": "aws_iam_instance_profile",
+       "values": {
+        "arn": "arn:aws:iam::111122223333:instance-profile/carlos-dev-ie",
+        "id": "carlos-dev-ie",
+        "name": "carlos-dev-ie",
+        "role": "carlos-dev-ie"
+       }
+      },
+      {
+       "address": "module.host_ie.aws_iam_role_policy.host_metrics",
+       "mode": "managed",
+       "name": "host_metrics",
+       "provider_name": "registry.opentofu.org/hashicorp/aws",
+       "schema_version": 0,
+       "sensitive_values": {},
+       "type": "aws_iam_role_policy",
+       "values": {
+        "id": "carlos-dev-ie:carlos-dev-ie-metrics",
+        "name": "carlos-dev-ie-metrics",
+        "policy": "{\"Version\": \"2012-10-17\", \"Statement\": [{\"Effect\": \"Allow\", \"Action\": \"cloudwatch:PutMetricData\", \"Resource\": \"*\"}]}",
+        "role": "carlos-dev-ie"
+       }
+      },
+      {
+       "address": "module.host_ie.aws_security_group.host[0]",
+       "index": 0,
+       "mode": "managed",
+       "name": "host",
+       "provider_name": "registry.opentofu.org/hashicorp/aws",
+       "schema_version": 0,
+       "sensitive_values": {},
+       "type": "aws_security_group",
+       "values": {
+        "id": "sg-0fixed1",
+        "name": "carlos-dev-ie",
+        "region": "eu-west-1",
+        "vpc_id": "vpc-0123456789abcdef0"
+       }
+      },
+      {
+       "address": "module.host_ie.aws_eip.host[0]",
+       "index": 0,
+       "mode": "managed",
+       "name": "host",
+       "provider_name": "registry.opentofu.org/hashicorp/aws",
+       "schema_version": 0,
+       "sensitive_values": {},
+       "type": "aws_eip",
+       "values": {
+        "allocation_id": "eipalloc-0fixed1",
+        "id": "eipalloc-0fixed1",
+        "instance": "i-0fixed1",
+        "public_ip": "192.0.2.1",
+        "region": "eu-west-1"
+       }
+      }
+     ]
+    }
+   ]
+  }
+ },
+ "prior_state": {
+  "format_version": "1.0",
+  "terraform_version": "1.12.5",
+  "values": {
+   "root_module": {
+    "child_modules": [
+     {
+      "address": "module.host_ie",
+      "resources": [
+       {
+        "address": "module.host_ie.aws_instance.host[0]",
+        "index": 0,
+        "mode": "managed",
+        "name": "host",
+        "provider_name": "registry.opentofu.org/hashicorp/aws",
+        "schema_version": 0,
+        "sensitive_values": {},
+        "type": "aws_instance",
+        "values": {
+         "iam_instance_profile": "carlos-dev-ie",
+         "id": "i-0fixed1",
+         "instance_type": "t4g.small",
+         "primary_network_interface_id": "eni-0fixed1",
+         "region": "eu-west-1",
+         "vpc_security_group_ids": [
+          "sg-0fixed1"
+         ]
+        }
+       },
+       {
+        "address": "module.host_ie.aws_iam_role.host",
+        "mode": "managed",
+        "name": "host",
+        "provider_name": "registry.opentofu.org/hashicorp/aws",
+        "schema_version": 0,
+        "sensitive_values": {},
+        "type": "aws_iam_role",
+        "values": {
+         "arn": "arn:aws:iam::111122223333:role/carlos-dev-ie",
+         "id": "carlos-dev-ie",
+         "name": "carlos-dev-ie",
+         "unique_id": "AROAEXAMPLEFIXED0001"
+        }
+       },
+       {
+        "address": "module.host_ie.aws_iam_instance_profile.host",
+        "mode": "managed",
+        "name": "host",
+        "provider_name": "registry.opentofu.org/hashicorp/aws",
+        "schema_version": 0,
+        "sensitive_values": {},
+        "type": "aws_iam_instance_profile",
+        "values": {
+         "arn": "arn:aws:iam::111122223333:instance-profile/carlos-dev-ie",
+         "id": "carlos-dev-ie",
+         "name": "carlos-dev-ie",
+         "role": "carlos-dev-ie"
+        }
+       },
+       {
+        "address": "module.host_ie.aws_iam_role_policy.host_metrics",
+        "mode": "managed",
+        "name": "host_metrics",
+        "provider_name": "registry.opentofu.org/hashicorp/aws",
+        "schema_version": 0,
+        "sensitive_values": {},
+        "type": "aws_iam_role_policy",
+        "values": {
+         "id": "carlos-dev-ie:carlos-dev-ie-metrics",
+         "name": "carlos-dev-ie-metrics",
+         "policy": "{\"Version\": \"2012-10-17\", \"Statement\": [{\"Effect\": \"Allow\", \"Action\": \"cloudwatch:PutMetricData\", \"Resource\": \"*\"}]}",
+         "role": "carlos-dev-ie"
+        }
+       },
+       {
+        "address": "module.host_ie.aws_security_group.host[0]",
+        "index": 0,
+        "mode": "managed",
+        "name": "host",
+        "provider_name": "registry.opentofu.org/hashicorp/aws",
+        "schema_version": 0,
+        "sensitive_values": {},
+        "type": "aws_security_group",
+        "values": {
+         "id": "sg-0fixed1",
+         "name": "carlos-dev-ie",
+         "region": "eu-west-1",
+         "vpc_id": "vpc-0123456789abcdef0"
+        }
+       },
+       {
+        "address": "module.host_ie.aws_eip.host[0]",
+        "index": 0,
+        "mode": "managed",
+        "name": "host",
+        "provider_name": "registry.opentofu.org/hashicorp/aws",
+        "schema_version": 0,
+        "sensitive_values": {},
+        "type": "aws_eip",
+        "values": {
+         "allocation_id": "eipalloc-0fixed1",
+         "id": "eipalloc-0fixed1",
+         "instance": "i-0fixed1",
+         "public_ip": "192.0.2.1",
+         "region": "eu-west-1"
+        }
+       }
+      ]
+     }
+    ]
+   }
+  }
+ },
+ "resource_changes": [
+  {
+   "address": "module.host_ie.aws_instance.host[0]",
+   "change": {
+    "actions": [
+     "no-op"
+    ],
+    "after": {
+     "iam_instance_profile": "carlos-dev-ie",
+     "id": "i-0fixed1",
+     "instance_type": "t4g.small",
+     "primary_network_interface_id": "eni-0fixed1",
+     "region": "eu-west-1",
+     "vpc_security_group_ids": [
+      "sg-0fixed1"
+     ]
+    },
+    "after_identity": {
+     "account_id": "111122223333",
+     "id": "i-0fixed1",
+     "region": "eu-west-1"
+    },
+    "after_sensitive": {
+     "vpc_security_group_ids": []
+    },
+    "after_unknown": {},
+    "before": {
+     "iam_instance_profile": "carlos-dev-ie",
+     "id": "i-0fixed1",
+     "instance_type": "t4g.small",
+     "primary_network_interface_id": "eni-0fixed1",
+     "region": "eu-west-1",
+     "vpc_security_group_ids": [
+      "sg-0fixed1"
+     ]
+    },
+    "before_identity": {
+     "account_id": "111122223333",
+     "id": "i-0fixed1",
+     "region": "eu-west-1"
+    },
+    "before_sensitive": {
+     "vpc_security_group_ids": []
+    }
+   },
+   "index": 0,
+   "mode": "managed",
+   "module_address": "module.host_ie",
+   "name": "host",
+   "provider_name": "registry.opentofu.org/hashicorp/aws",
+   "type": "aws_instance"
+  },
+  {
+   "address": "module.host_ie.aws_iam_role.host",
+   "change": {
+    "actions": [
+     "no-op"
+    ],
+    "after": {
+     "arn": "arn:aws:iam::111122223333:role/carlos-dev-ie",
+     "id": "carlos-dev-ie",
+     "name": "carlos-dev-ie",
+     "unique_id": "AROAEXAMPLEFIXED0001"
+    },
+    "after_identity": {
+     "account_id": "111122223333",
+     "name": "carlos-dev-ie"
+    },
+    "after_sensitive": {},
+    "after_unknown": {},
+    "before": {
+     "arn": "arn:aws:iam::111122223333:role/carlos-dev-ie",
+     "id": "carlos-dev-ie",
+     "name": "carlos-dev-ie",
+     "unique_id": "AROAEXAMPLEFIXED0001"
+    },
+    "before_identity": {
+     "account_id": "111122223333",
+     "name": "carlos-dev-ie"
+    },
+    "before_sensitive": {}
+   },
+   "mode": "managed",
+   "module_address": "module.host_ie",
+   "name": "host",
+   "provider_name": "registry.opentofu.org/hashicorp/aws",
+   "type": "aws_iam_role"
+  },
+  {
+   "address": "module.host_ie.aws_iam_instance_profile.host",
+   "change": {
+    "actions": [
+     "no-op"
+    ],
+    "after": {
+     "arn": "arn:aws:iam::111122223333:instance-profile/carlos-dev-ie",
+     "id": "carlos-dev-ie",
+     "name": "carlos-dev-ie",
+     "role": "carlos-dev-ie"
+    },
+    "after_sensitive": {},
+    "after_unknown": {},
+    "before": {
+     "arn": "arn:aws:iam::111122223333:instance-profile/carlos-dev-ie",
+     "id": "carlos-dev-ie",
+     "name": "carlos-dev-ie",
+     "role": "carlos-dev-ie"
+    },
+    "before_sensitive": {}
+   },
+   "mode": "managed",
+   "module_address": "module.host_ie",
+   "name": "host",
+   "provider_name": "registry.opentofu.org/hashicorp/aws",
+   "type": "aws_iam_instance_profile"
+  },
+  {
+   "address": "module.host_ie.aws_iam_role_policy.host_metrics",
+   "change": {
+    "actions": [
+     "no-op"
+    ],
+    "after": {
+     "id": "carlos-dev-ie:carlos-dev-ie-metrics",
+     "name": "carlos-dev-ie-metrics",
+     "policy": "{\"Version\": \"2012-10-17\", \"Statement\": [{\"Effect\": \"Allow\", \"Action\": \"cloudwatch:PutMetricData\", \"Resource\": \"*\"}]}",
+     "role": "carlos-dev-ie"
+    },
+    "after_identity": {
+     "account_id": "111122223333",
+     "name": "carlos-dev-ie-metrics",
+     "role": "carlos-dev-ie"
+    },
+    "after_sensitive": {},
+    "after_unknown": {},
+    "before": {
+     "id": "carlos-dev-ie:carlos-dev-ie-metrics",
+     "name": "carlos-dev-ie-metrics",
+     "policy": "{\"Version\": \"2012-10-17\", \"Statement\": [{\"Effect\": \"Allow\", \"Action\": \"cloudwatch:PutMetricData\", \"Resource\": \"*\"}]}",
+     "role": "carlos-dev-ie"
+    },
+    "before_identity": {
+     "account_id": "111122223333",
+     "name": "carlos-dev-ie-metrics",
+     "role": "carlos-dev-ie"
+    },
+    "before_sensitive": {}
+   },
+   "mode": "managed",
+   "module_address": "module.host_ie",
+   "name": "host_metrics",
+   "provider_name": "registry.opentofu.org/hashicorp/aws",
+   "type": "aws_iam_role_policy"
+  },
+  {
+   "address": "module.host_ie.aws_security_group.host[0]",
+   "change": {
+    "actions": [
+     "no-op"
+    ],
+    "after": {
+     "id": "sg-0fixed1",
+     "name": "carlos-dev-ie",
+     "region": "eu-west-1",
+     "vpc_id": "vpc-0123456789abcdef0"
+    },
+    "after_identity": {
+     "account_id": "111122223333",
+     "id": "sg-0fixed1",
+     "region": "eu-west-1"
+    },
+    "after_sensitive": {},
+    "after_unknown": {},
+    "before": {
+     "id": "sg-0fixed1",
+     "name": "carlos-dev-ie",
+     "region": "eu-west-1",
+     "vpc_id": "vpc-0123456789abcdef0"
+    },
+    "before_identity": {
+     "account_id": "111122223333",
+     "id": "sg-0fixed1",
+     "region": "eu-west-1"
+    },
+    "before_sensitive": {}
+   },
+   "index": 0,
+   "mode": "managed",
+   "module_address": "module.host_ie",
+   "name": "host",
+   "provider_name": "registry.opentofu.org/hashicorp/aws",
+   "type": "aws_security_group"
+  },
+  {
+   "address": "module.host_ie.aws_eip.host[0]",
+   "change": {
+    "actions": [
+     "no-op"
+    ],
+    "after": {
+     "allocation_id": "eipalloc-0fixed1",
+     "id": "eipalloc-0fixed1",
+     "instance": "i-0fixed1",
+     "public_ip": "192.0.2.1",
+     "region": "eu-west-1"
+    },
+    "after_identity": {
+     "account_id": "111122223333",
+     "id": "eipalloc-0fixed1",
+     "region": "eu-west-1"
+    },
+    "after_sensitive": {},
+    "after_unknown": {},
+    "before": {
+     "allocation_id": "eipalloc-0fixed1",
+     "id": "eipalloc-0fixed1",
+     "instance": "i-0fixed1",
+     "public_ip": "192.0.2.1",
+     "region": "eu-west-1"
+    },
+    "before_identity": {
+     "account_id": "111122223333",
+     "id": "eipalloc-0fixed1",
+     "region": "eu-west-1"
+    },
+    "before_sensitive": {}
+   },
+   "index": 0,
+   "mode": "managed",
+   "module_address": "module.host_ie",
+   "name": "host",
+   "provider_name": "registry.opentofu.org/hashicorp/aws",
+   "type": "aws_eip"
+  },
+  {
+   "address": "module.host_ie_group.aws_iam_role.host",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "after": {
+     "assume_role_policy": "{\"Version\": \"2012-10-17\", \"Statement\": [{\"Effect\": \"Allow\", \"Principal\": {\"Service\": \"ec2.amazonaws.com\"}, \"Action\": \"sts:AssumeRole\"}]}",
+     "description": "",
+     "force_detach_policies": false,
+     "max_session_duration": 3600,
+     "name": "carlos-dev-ie-group",
+     "name_prefix": "",
+     "path": "/",
+     "permissions_boundary": "",
+     "tags": {},
+     "tags_all": {}
+    },
+    "after_identity": {
+     "account_id": null,
+     "name": null
+    },
+    "after_sensitive": {
+     "tags": {},
+     "tags_all": {}
+    },
+    "after_unknown": {
+     "arn": true,
+     "id": true,
+     "unique_id": true
+    },
+    "before": null,
+    "before_sensitive": false
+   },
+   "mode": "managed",
+   "module_address": "module.host_ie_group",
+   "name": "host",
+   "provider_name": "registry.opentofu.org/hashicorp/aws",
+   "type": "aws_iam_role"
+  },
+  {
+   "address": "module.host_ie_group.aws_iam_instance_profile.host",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "after": {
+     "name": "carlos-dev-ie-group",
+     "name_prefix": "",
+     "path": "/",
+     "role": "carlos-dev-ie-group",
+     "tags": {},
+     "tags_all": {}
+    },
+    "after_sensitive": {
+     "tags": {},
+     "tags_all": {}
+    },
+    "after_unknown": {
+     "arn": true,
+     "create_date": true,
+     "id": true,
+     "unique_id": true
+    },
+    "before": null,
+    "before_sensitive": false
+   },
+   "mode": "managed",
+   "module_address": "module.host_ie_group",
+   "name": "host",
+   "provider_name": "registry.opentofu.org/hashicorp/aws",
+   "type": "aws_iam_instance_profile"
+  },
+  {
+   "address": "module.host_ie_group.aws_iam_role_policy_attachment.host_ssm",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "after": {
+     "policy_arn": "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
+    },
+    "after_identity": {
+     "account_id": null,
+     "policy_arn": null,
+     "role": null
+    },
+    "after_sensitive": {},
+    "after_unknown": {
+     "id": true,
+     "role": true
+    },
+    "before": null,
+    "before_sensitive": false
+   },
+   "mode": "managed",
+   "module_address": "module.host_ie_group",
+   "name": "host_ssm",
+   "provider_name": "registry.opentofu.org/hashicorp/aws",
+   "type": "aws_iam_role_policy_attachment"
+  },
+  {
+   "address": "module.host_ie_group.aws_iam_role_policy.group[0]",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "after": {
+     "name": "carlos-dev-ie-group-group",
+     "name_prefix": "",
+     "policy": "{\"Version\": \"2012-10-17\", \"Statement\": [{\"Effect\": \"Allow\", \"Action\": \"s3:GetObject\", \"Resource\": \"arn:aws:s3:::carlos-dev-platform/bootstrap/dev/ie/*\"}]}"
+    },
+    "after_identity": {
+     "account_id": null,
+     "name": null,
+     "role": null
+    },
+    "after_sensitive": {},
+    "after_unknown": {
+     "id": true,
+     "role": true
+    },
+    "before": null,
+    "before_sensitive": false
+   },
+   "index": 0,
+   "mode": "managed",
+   "module_address": "module.host_ie_group",
+   "name": "group",
+   "provider_name": "registry.opentofu.org/hashicorp/aws",
+   "type": "aws_iam_role_policy"
+  },
+  {
+   "address": "module.host_ie_group.aws_iam_role_policy.host_buckets",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "after": {
+     "name": "carlos-dev-ie-group-buckets",
+     "name_prefix": "",
+     "policy": "{\"Version\": \"2012-10-17\", \"Statement\": [{\"Effect\": \"Allow\", \"Action\": \"cloudwatch:PutMetricData\", \"Resource\": \"*\"}]}"
+    },
+    "after_identity": {
+     "account_id": null,
+     "name": null,
+     "role": null
+    },
+    "after_sensitive": {},
+    "after_unknown": {
+     "id": true,
+     "role": true
+    },
+    "before": null,
+    "before_sensitive": false
+   },
+   "mode": "managed",
+   "module_address": "module.host_ie_group",
+   "name": "host_buckets",
+   "provider_name": "registry.opentofu.org/hashicorp/aws",
+   "type": "aws_iam_role_policy"
+  },
+  {
+   "address": "module.host_ie_group.aws_iam_role_policy.host_metrics",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "after": {
+     "name": "carlos-dev-ie-group-metrics",
+     "name_prefix": "",
+     "policy": "{\"Version\": \"2012-10-17\", \"Statement\": [{\"Effect\": \"Allow\", \"Action\": \"cloudwatch:PutMetricData\", \"Resource\": \"*\"}]}"
+    },
+    "after_identity": {
+     "account_id": null,
+     "name": null,
+     "role": null
+    },
+    "after_sensitive": {},
+    "after_unknown": {
+     "id": true,
+     "role": true
+    },
+    "before": null,
+    "before_sensitive": false
+   },
+   "mode": "managed",
+   "module_address": "module.host_ie_group",
+   "name": "host_metrics",
+   "provider_name": "registry.opentofu.org/hashicorp/aws",
+   "type": "aws_iam_role_policy"
+  },
+  {
+   "address": "module.host_ie_group.aws_iam_role_policy.host_ssm_parameter_scope[0]",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "after": {
+     "name": "carlos-dev-ie-group-ssm-parameter-scope",
+     "name_prefix": "",
+     "policy": "{\"Version\": \"2012-10-17\", \"Statement\": [{\"Effect\": \"Allow\", \"Action\": \"cloudwatch:PutMetricData\", \"Resource\": \"*\"}]}"
+    },
+    "after_identity": {
+     "account_id": null,
+     "name": null,
+     "role": null
+    },
+    "after_sensitive": {},
+    "after_unknown": {
+     "id": true,
+     "role": true
+    },
+    "before": null,
+    "before_sensitive": false
+   },
+   "index": 0,
+   "mode": "managed",
+   "module_address": "module.host_ie_group",
+   "name": "host_ssm_parameter_scope",
+   "provider_name": "registry.opentofu.org/hashicorp/aws",
+   "type": "aws_iam_role_policy"
+  },
+  {
+   "address": "module.host_ie_group.aws_iam_role_policy.host_release_key_deny[0]",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "after": {
+     "name": "carlos-dev-ie-group-release-key-deny",
+     "name_prefix": "",
+     "policy": "{\"Version\": \"2012-10-17\", \"Statement\": [{\"Effect\": \"Allow\", \"Action\": \"cloudwatch:PutMetricData\", \"Resource\": \"*\"}]}"
+    },
+    "after_identity": {
+     "account_id": null,
+     "name": null,
+     "role": null
+    },
+    "after_sensitive": {},
+    "after_unknown": {
+     "id": true,
+     "role": true
+    },
+    "before": null,
+    "before_sensitive": false
+   },
+   "index": 0,
+   "mode": "managed",
+   "module_address": "module.host_ie_group",
+   "name": "host_release_key_deny",
+   "provider_name": "registry.opentofu.org/hashicorp/aws",
+   "type": "aws_iam_role_policy"
+  },
+  {
+   "address": "module.host_ie_group.aws_iam_role_policy.host_terminations",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "after": {
+     "name": "carlos-dev-ie-group-terminations",
+     "name_prefix": "",
+     "policy": "{\"Version\": \"2012-10-17\", \"Statement\": [{\"Effect\": \"Allow\", \"Action\": \"cloudwatch:PutMetricData\", \"Resource\": \"*\"}]}"
+    },
+    "after_identity": {
+     "account_id": null,
+     "name": null,
+     "role": null
+    },
+    "after_sensitive": {},
+    "after_unknown": {
+     "id": true,
+     "role": true
+    },
+    "before": null,
+    "before_sensitive": false
+   },
+   "mode": "managed",
+   "module_address": "module.host_ie_group",
+   "name": "host_terminations",
+   "provider_name": "registry.opentofu.org/hashicorp/aws",
+   "type": "aws_iam_role_policy"
+  },
+  {
+   "address": "module.host_ie_group.aws_sqs_queue.terminations",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "after": {
+     "message_retention_seconds": 86400,
+     "name": "carlos-dev-ie-group-terminations",
+     "region": "eu-west-1",
+     "sqs_managed_sse_enabled": true,
+     "tags": {},
+     "tags_all": {}
+    },
+    "after_identity": {
+     "account_id": null,
+     "region": null,
+     "url": null
+    },
+    "after_sensitive": {
+     "tags": {},
+     "tags_all": {}
+    },
+    "after_unknown": {
+     "arn": true,
+     "id": true,
+     "url": true
+    },
+    "before": null,
+    "before_sensitive": false
+   },
+   "mode": "managed",
+   "module_address": "module.host_ie_group",
+   "name": "terminations",
+   "provider_name": "registry.opentofu.org/hashicorp/aws",
+   "type": "aws_sqs_queue"
+  },
+  {
+   "address": "module.host_ie_group.aws_sqs_queue_policy.terminations",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "after": {
+     "region": "eu-west-1"
+    },
+    "after_identity": {
+     "account_id": null,
+     "queue_url": null,
+     "region": null
+    },
+    "after_sensitive": {},
+    "after_unknown": {
+     "id": true,
+     "policy": true,
+     "queue_url": true
+    },
+    "before": null,
+    "before_sensitive": false
+   },
+   "mode": "managed",
+   "module_address": "module.host_ie_group",
+   "name": "terminations",
+   "provider_name": "registry.opentofu.org/hashicorp/aws",
+   "type": "aws_sqs_queue_policy"
+  },
+  {
+   "address": "module.host_ie_group.aws_cloudwatch_event_rule.terminations",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "after": {
+     "event_bus_name": "default",
+     "event_pattern": "{\"source\": [\"aws.ec2\"], \"detail-type\": [\"EC2 Instance State-change Notification\"]}",
+     "name": "carlos-dev-ie-group-terminations",
+     "region": "eu-west-1",
+     "state": "ENABLED",
+     "tags": {},
+     "tags_all": {}
+    },
+    "after_identity": {
+     "account_id": null,
+     "event_bus_name": null,
+     "name": null,
+     "region": null
+    },
+    "after_sensitive": {
+     "tags": {},
+     "tags_all": {}
+    },
+    "after_unknown": {
+     "arn": true,
+     "id": true
+    },
+    "before": null,
+    "before_sensitive": false
+   },
+   "mode": "managed",
+   "module_address": "module.host_ie_group",
+   "name": "terminations",
+   "provider_name": "registry.opentofu.org/hashicorp/aws",
+   "type": "aws_cloudwatch_event_rule"
+  },
+  {
+   "address": "module.host_ie_group.aws_cloudwatch_event_target.terminations",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "after": {
+     "event_bus_name": "default",
+     "region": "eu-west-1",
+     "rule": "carlos-dev-ie-group-terminations",
+     "target_id": "queue"
+    },
+    "after_identity": {
+     "account_id": null,
+     "event_bus_name": null,
+     "region": null,
+     "rule": null,
+     "target_id": null
+    },
+    "after_sensitive": {},
+    "after_unknown": {
+     "arn": true,
+     "id": true
+    },
+    "before": null,
+    "before_sensitive": false
+   },
+   "mode": "managed",
+   "module_address": "module.host_ie_group",
+   "name": "terminations",
+   "provider_name": "registry.opentofu.org/hashicorp/aws",
+   "type": "aws_cloudwatch_event_target"
+  },
+  {
+   "address": "module.host_ie_group.aws_ssm_parameter.group_queue[0]",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "after": {
+     "name": "/carlos/dev/ie/boot/CARLOS_TERMINATION_QUEUE_URL",
+     "region": "eu-west-1",
+     "tags": {},
+     "tags_all": {},
+     "type": "String",
+     "version": 1
+    },
+    "after_identity": {
+     "account_id": null,
+     "name": null,
+     "region": null
+    },
+    "after_sensitive": {
+     "tags": {},
+     "tags_all": {}
+    },
+    "after_unknown": {
+     "arn": true,
+     "id": true,
+     "value": true
+    },
+    "before": null,
+    "before_sensitive": false
+   },
+   "index": 0,
+   "mode": "managed",
+   "module_address": "module.host_ie_group",
+   "name": "group_queue",
+   "provider_name": "registry.opentofu.org/hashicorp/aws",
+   "type": "aws_ssm_parameter"
+  },
+  {
+   "address": "module.host_ie_group.aws_ssm_parameter.group_ingress[0]",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "after": {
+     "name": "/carlos/dev/ie/boot/ingress",
+     "region": "eu-west-1",
+     "tags": {},
+     "tags_all": {},
+     "type": "String",
+     "version": 1
+    },
+    "after_identity": {
+     "account_id": null,
+     "name": null,
+     "region": null
+    },
+    "after_sensitive": {
+     "tags": {},
+     "tags_all": {}
+    },
+    "after_unknown": {
+     "arn": true,
+     "id": true,
+     "value": true
+    },
+    "before": null,
+    "before_sensitive": false
+   },
+   "index": 0,
+   "mode": "managed",
+   "module_address": "module.host_ie_group",
+   "name": "group_ingress",
+   "provider_name": "registry.opentofu.org/hashicorp/aws",
+   "type": "aws_ssm_parameter"
+  },
+  {
+   "address": "module.host_ie_group.aws_sns_topic.alerts[0]",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "after": {
+     "name": "carlos-dev-ie-group-alerts",
+     "region": "eu-west-1",
+     "tags": {},
+     "tags_all": {}
+    },
+    "after_identity": {
+     "arn": null
+    },
+    "after_sensitive": {
+     "tags": {},
+     "tags_all": {}
+    },
+    "after_unknown": {
+     "arn": true,
+     "id": true,
+     "owner": true
+    },
+    "before": null,
+    "before_sensitive": false
+   },
+   "index": 0,
+   "mode": "managed",
+   "module_address": "module.host_ie_group",
+   "name": "alerts",
+   "provider_name": "registry.opentofu.org/hashicorp/aws",
+   "type": "aws_sns_topic"
+  },
+  {
+   "address": "module.host_ie_group.aws_sns_topic_subscription.alerts_email[0]",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "after": {
+     "endpoint": "alerts@example.com",
+     "pending_confirmation": true,
+     "protocol": "email",
+     "region": "eu-west-1"
+    },
+    "after_identity": {
+     "arn": null
+    },
+    "after_sensitive": {},
+    "after_unknown": {
+     "arn": true,
+     "id": true,
+     "topic_arn": true
+    },
+    "before": null,
+    "before_sensitive": false
+   },
+   "index": 0,
+   "mode": "managed",
+   "module_address": "module.host_ie_group",
+   "name": "alerts_email",
+   "provider_name": "registry.opentofu.org/hashicorp/aws",
+   "type": "aws_sns_topic_subscription"
+  },
+  {
+   "address": "module.host_ie_group.aws_security_group.group[0]",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "after": {
+     "description": "carlos dev IE group",
+     "egress": [],
+     "ingress": [
+      {
+       "cidr_blocks": [],
+       "description": "",
+       "from_port": 80,
+       "ipv6_cidr_blocks": [],
+       "prefix_list_ids": [],
+       "protocol": "tcp",
+       "security_groups": [
+        "sg-0nlb1"
+       ],
+       "self": false,
+       "to_port": 80
+      }
+     ],
+     "name": "carlos-dev-ie-group",
+     "region": "eu-west-1",
+     "revoke_rules_on_delete": false,
+     "tags": {},
+     "tags_all": {},
+     "timeouts": null,
+     "vpc_id": "vpc-0123456789abcdef0"
+    },
+    "after_identity": {
+     "account_id": null,
+     "id": null,
+     "region": null
+    },
+    "after_sensitive": {
+     "egress": [],
+     "ingress": [],
+     "tags": {},
+     "tags_all": {}
+    },
+    "after_unknown": {
+     "arn": true,
+     "id": true,
+     "owner_id": true
+    },
+    "before": null,
+    "before_sensitive": false
+   },
+   "index": 0,
+   "mode": "managed",
+   "module_address": "module.host_ie_group",
+   "name": "group",
+   "provider_name": "registry.opentofu.org/hashicorp/aws",
+   "type": "aws_security_group"
+  },
+  {
+   "address": "module.host_ie_group.aws_launch_template.group[0]",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "after": {
+     "iam_instance_profile": [
+      {
+       "arn": "",
+       "name": "carlos-dev-ie-group"
+      }
+     ],
+     "image_id": "ami-0123456789abcdef0",
+     "instance_type": "t4g.micro",
+     "name": "carlos-dev-ie-group",
+     "region": "eu-west-1",
+     "tags": {},
+     "tags_all": {},
+     "user_data": "H4sIAAAAAAAA/0rOzytJzSvRS87PBQQAAP//",
+     "vpc_security_group_ids": [
+      "sg-0group1"
+     ]
+    },
+    "after_identity": {
+     "account_id": null,
+     "id": null,
+     "region": null
+    },
+    "after_sensitive": {
+     "iam_instance_profile": [],
+     "tags": {},
+     "tags_all": {},
+     "vpc_security_group_ids": []
+    },
+    "after_unknown": {
+     "arn": true,
+     "id": true,
+     "latest_version": true
+    },
+    "before": null,
+    "before_sensitive": false
+   },
+   "index": 0,
+   "mode": "managed",
+   "module_address": "module.host_ie_group",
+   "name": "group",
+   "provider_name": "registry.opentofu.org/hashicorp/aws",
+   "type": "aws_launch_template"
+  },
+  {
+   "address": "module.host_ie_group.aws_autoscaling_group.group[0]",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "after": {
+     "desired_capacity": 2,
+     "launch_template": [
+      {
+       "id": "lt-0group1",
+       "name": "carlos-dev-ie-group",
+       "version": "1"
+      }
+     ],
+     "max_size": 2,
+     "min_size": 2,
+     "name": "carlos-dev-ie-group",
+     "region": "eu-west-1",
+     "target_group_arns": [
+      "arn:aws:elasticloadbalancing:eu-west-1:111122223333:targetgroup/carlos-dev-ie-nlb-80/1234"
+     ],
+     "vpc_zone_identifier": [
+      "subnet-00000000000000001"
+     ]
+    },
+    "after_sensitive": {
+     "launch_template": [],
+     "target_group_arns": [],
+     "vpc_zone_identifier": []
+    },
+    "after_unknown": {
+     "arn": true,
+     "id": true
+    },
+    "before": null,
+    "before_sensitive": false
+   },
+   "index": 0,
+   "mode": "managed",
+   "module_address": "module.host_ie_group",
+   "name": "group",
+   "provider_name": "registry.opentofu.org/hashicorp/aws",
+   "type": "aws_autoscaling_group"
+  },
+  {
+   "address": "module.host_ie_group.aws_cloudwatch_metric_alarm.group_capacity[0]",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "after": {
+     "alarm_actions": [
+      "arn:aws:sns:eu-west-1:111122223333:carlos-dev-ie-group-alerts"
+     ],
+     "alarm_name": "carlos-dev-ie-group-capacity",
+     "dimensions": {
+      "AutoScalingGroupName": "carlos-dev-ie-group"
+     },
+     "region": "eu-west-1"
+    },
+    "after_identity": {
+     "account_id": null,
+     "alarm_name": null,
+     "region": null
+    },
+    "after_sensitive": {
+     "alarm_actions": [],
+     "dimensions": {}
+    },
+    "after_unknown": {
+     "arn": true,
+     "id": true
+    },
+    "before": null,
+    "before_sensitive": false
+   },
+   "index": 0,
+   "mode": "managed",
+   "module_address": "module.host_ie_group",
+   "name": "group_capacity",
+   "provider_name": "registry.opentofu.org/hashicorp/aws",
+   "type": "aws_cloudwatch_metric_alarm"
+  },
+  {
+   "address": "module.host_ie_group.aws_cloudwatch_event_rule.group_launch_failed[0]",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "after": {
+     "event_bus_name": "default",
+     "name": "carlos-dev-ie-group-launch-failed",
+     "region": "eu-west-1",
+     "state": "ENABLED"
+    },
+    "after_identity": {
+     "account_id": null,
+     "event_bus_name": null,
+     "name": null,
+     "region": null
+    },
+    "after_sensitive": {},
+    "after_unknown": {
+     "arn": true,
+     "id": true
+    },
+    "before": null,
+    "before_sensitive": false
+   },
+   "index": 0,
+   "mode": "managed",
+   "module_address": "module.host_ie_group",
+   "name": "group_launch_failed",
+   "provider_name": "registry.opentofu.org/hashicorp/aws",
+   "type": "aws_cloudwatch_event_rule"
+  }
+ ],
+ "terraform_version": "1.12.5",
+ "timestamp": "2026-11-04T18:39:07Z"
+}
