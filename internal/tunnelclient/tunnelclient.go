@@ -268,6 +268,9 @@ func Dial(ctx context.Context, rawURL, name, token string) (net.Conn, error) {
 	return conn, nil
 }
 
+// ReplicaProbeHeader marks private hub health requests, never visitor traffic.
+const ReplicaProbeHeader = "X-Carlos-Replica-Probe"
+
 type tunnelKey struct{}
 
 // FromTunnel reports whether a request was served over a tunnel this client

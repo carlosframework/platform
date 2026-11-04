@@ -18,6 +18,7 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/replicas"
+	"github.com/carlosframework/platform/internal/status"
 )
 
 type replicaTraceStore struct {
@@ -43,6 +44,7 @@ func (s *replicaTraceStore) ListDirs(ctx context.Context, key string) ([]string,
 }
 
 func TestReplicaRequestBudget(t *testing.T) {
+	t.Run("routing-and-status", replicaRoutingRequestBudget)
 	t.Run("reconcile-versus-1b", replicaReconcileBudget)
 	ctx := context.Background()
 	var baseline [][]string
@@ -408,5 +410,106 @@ func TestReplicaBlockedACKDoesNotBlockReconcile(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("blocked ACK held reconcileMu")
+	}
+}
+
+func replicaRoutingRequestBudget(t *testing.T) {
+	w := replicaTunnelFixture(t)
+	prev := upstreamSource.Load()
+	prevReplica := replicaSource.Load()
+	setUpstreamSource(w.e.UpstreamStates)
+	setReplicaSource(w.e.ReplicaSnapshots)
+	t.Cleanup(func() {
+		if prevReplica != nil {
+			replicaSource.Store(prevReplica)
+		} else {
+			setReplicaSource(nil)
+		}
+		if prev != nil {
+			upstreamSource.Store(prev)
+		} else {
+			setUpstreamSource(nil)
+		}
+	})
+	const cycles, requests = 5, 100
+	calls := w.store.count(func() {
+		w.ready(t, 2)
+		replicaHostWait(t, "five probe cycles per copy", func() bool { return w.probes[0].Load() >= cycles && w.probes[1].Load() >= cycles })
+		for i := 0; i < requests; i++ {
+			w.get(t)
+		}
+	})
+	if len(calls) != 0 {
+		t.Fatalf("bucket calls over %d cycles and %d forwards:%s", cycles, requests, showCalls(calls))
+	}
+	ctx := context.Background()
+	tick := func(with bool) map[string]int {
+		return w.store.count(func() {
+			p := status.Probes{MachineID: "replica-budget"}
+			if with {
+				p.Upstreams = upstreamStates()
+				p.ReplicaCopies = replicaCopies()
+			}
+			if err := statusTick(ctx, w.store, w.reg, p, false, ""); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	before, after := tick(false), tick(true)
+	if !reflect.DeepEqual(before, after) || len(after) != 2 {
+		t.Fatalf("status added bucket calls: before%s after%s", showCalls(before), showCalls(after))
+	}
+	for call, n := range after {
+		if (!strings.HasPrefix(call, "PUT status/boxes/") && !strings.HasPrefix(call, "GET status/boxes/")) || n != 1 {
+			t.Fatalf("unexpected heartbeat: %s x%d", call, n)
+		}
+	}
+	if status.SnapshotPeriod != 5*time.Minute {
+		t.Fatal("heartbeat cadence changed")
+	}
+	raw, _, err := w.store.Get(ctx, "status/boxes/"+status.Label("replica-budget")+".json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var box status.Box
+	if err = json.Unmarshal(raw, &box); err != nil {
+		t.Fatal(err)
+	}
+	if box.Metrics == nil {
+		t.Fatalf("missing private metrics: %s", raw)
+	}
+	_, upstreamPresent := box.Metrics.Upstreams[w.rt.Host]
+	if upstreamPresent || strings.Contains(string(raw), "replica_copy\"") {
+		t.Fatalf("copy data reached tenant upstreams: %s", raw)
+	}
+	copies := box.Metrics.ReplicaCopies[w.rt.Host]
+	if !strings.Contains(string(raw), "replica_copies") || len(copies) != 2 || copies[0].Box != "box-a" || copies[1].Box != "box-b" || copies[1].WorkersRunning != 2 {
+		t.Fatalf("historical copies missing: %s", raw)
+	}
+	// Caller-owned maps must not mutate live health.
+	states := replicaCopies()
+	states[w.rt.Host][0].Box = "changed"
+	delete(states, w.rt.Host)
+	if replicaCopies()[w.rt.Host][0].Box != "box-a" {
+		t.Fatal("heartbeat shares live storage")
+	}
+	snap := w.e.ReplicaSnapshots()
+	snap[w.rt.Host].Copies[0].Box = "changed"
+	if w.e.ReplicaSnapshots()[w.rt.Host].Copies[0].Box != "box-a" {
+		t.Fatal("snapshot shares live storage")
+	}
+	if _, err := w.reg.DeleteForward(w.rt.Host); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.e.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	tick(true)
+	raw, _, err = w.store.Get(ctx, "status/boxes/"+status.Label("replica-budget")+".json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "replica_copies") {
+		t.Fatalf("retired copies remain: %s", raw)
 	}
 }

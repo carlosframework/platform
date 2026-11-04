@@ -28,8 +28,8 @@ const tunnelUpgradeCap = 128
 
 // tenancy is what a served host was admitted under (spec §4.6.1): the
 // dispatch arm, and the account, app and fleet or tunnel the arm sends it
-// to. Reload sets it on the upstreams it builds for ArmForward and ArmFleet
-// (from FleetArmVerdict's Arm, the value that picks the proxy's fleet) and
+// to. Reload sets it on the upstreams it builds for ArmForward, ArmFleet
+// and ArmReplica (from FleetArmVerdict's Arm, which picks the fleet), and
 // for ArmTunnel (from the row); every other entry has the zero tenancy. An
 // alias copies its source's entry, and so its tenancy. Nothing else
 // computes it.

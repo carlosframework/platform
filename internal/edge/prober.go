@@ -568,6 +568,19 @@ func (hp *hostProber) record(addr string, probeErr error) {
 		hp.mu.Unlock()
 		return
 	}
+	transition, reason := st.recordProbe(probeErr, hp.failAt, hp.riseAt, time.Now())
+	hp.mu.Unlock()
+
+	switch transition {
+	case "down":
+		log.Printf("edge: probe %s %s down (%s)", hp.spec.Host, addr, reason)
+	case "up":
+		log.Printf("edge: probe %s %s up", hp.spec.Host, addr)
+	}
+}
+
+// recordProbe shares consecutive fail/rise counting without choosing initial health.
+func (st *upstreamState) recordProbe(probeErr error, failAt, riseAt int, now time.Time) (string, string) {
 	var transition, reason string
 	switch {
 	case probeErr == nil:
@@ -578,30 +591,23 @@ func (hp *hostProber) record(addr string, probeErr error) {
 			break
 		}
 		st.passes++
-		if st.passes >= hp.riseAt {
+		if st.passes >= riseAt {
 			st.up = true
 			st.passes = 0
 			st.fails = 0
 			st.lastError = ""
-			st.since = time.Now()
+			st.since = now
 			transition = "up"
 		}
 	default:
 		st.passes = 0
 		st.fails++
 		st.lastError = probeErr.Error()
-		if st.up && st.fails >= hp.failAt {
+		if st.up && st.fails >= failAt {
 			st.up = false
-			st.since = time.Now()
+			st.since = now
 			transition, reason = "down", st.lastError
 		}
 	}
-	hp.mu.Unlock()
-
-	switch transition {
-	case "down":
-		log.Printf("edge: probe %s %s down (%s)", hp.spec.Host, addr, reason)
-	case "up":
-		log.Printf("edge: probe %s %s up", hp.spec.Host, addr)
-	}
+	return transition, reason
 }

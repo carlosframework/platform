@@ -27,9 +27,11 @@ type answeredKey struct{}
 // 502/503/504 the edge produced, why (an apperr.Cause*, or causeClientGone).
 // The observing defer in ServeHTTP reads both once the response is written.
 type outcome struct {
-	answered bool
-	cause    string
-	start    time.Time // when the edge began serving, so a proxy failure knows how long the client waited
+	replicaBox      string
+	replicaAttempts int
+	answered        bool
+	cause           string
+	start           time.Time // when the edge began serving, so a proxy failure knows how long the client waited
 	// genHost and gen name the generation whose connection pool carried the
 	// request (genproxy.go), set only by an activator-managed route with
 	// generations on. The cache tags what it stores with them (spec §7.2).

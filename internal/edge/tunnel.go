@@ -72,9 +72,30 @@ func pingCadence(dynamic bool) (every, timeout time.Duration) {
 	return tunnelPingEvery, tunnelPingTimeout
 }
 
+// tunnelWire closes its notice on EOF/read failure or a local close. The
+// HTTP/2 reader observes peer closure before the periodic ping does.
+type tunnelWire struct {
+	net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (c *tunnelWire) ended() { c.once.Do(func() { close(c.closed) }) }
+func (c *tunnelWire) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if err != nil {
+		c.ended()
+	}
+	return n, err
+}
+func (c *tunnelWire) Close() error { c.ended(); return c.Conn.Close() }
+
 type tunnelConn struct {
-	cc  *http2.ClientConn
-	raw net.Conn
+	generation uint64
+	probeBoot  string // first valid platform answer on this connection; guarded by hub.mu
+	closed     <-chan struct{}
+	cc         *http2.ClientConn
+	raw        net.Conn
 	// dynamic records that this conn authenticated against the registry-backed
 	// (fleet) credential source rather than the static env map — the one fact
 	// ServeHTTP knows and pingLoop needs for pingCadence.
@@ -86,10 +107,11 @@ type tunnelConn struct {
 }
 
 type TunnelHub struct {
-	host    string            // reserved hostname this hub answers on
-	clients map[string]string // channel name -> bearer token (static env config, plaintext)
-	mu      sync.Mutex
-	conns   map[string]*tunnelConn
+	host           string            // reserved hostname this hub answers on
+	clients        map[string]string // channel name -> bearer token (static env config, plaintext)
+	mu             sync.Mutex
+	nextGeneration uint64
+	conns          map[string]*tunnelConn
 	// dynamicAuth is the second, registry-backed credential source: channel
 	// "<fleet>/<label>" -> sha256 hex of its bearer token. Guarded by mu
 	// alongside conns since SetDynamicAuth's rotation path (below) touches
@@ -220,6 +242,8 @@ func (h *TunnelHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		conn.Close()
 		return
 	}
+	wire := &tunnelWire{Conn: conn, closed: make(chan struct{})}
+	conn = wire
 	tr := &http2.Transport{}
 	cc, err := tr.NewClientConn(conn)
 	if err != nil {
@@ -253,7 +277,8 @@ func (h *TunnelHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if old := h.conns[name]; old != nil {
 		old.raw.Close() // a re-register replaces the previous channel
 	}
-	h.conns[name] = &tunnelConn{cc: cc, raw: conn, dynamic: viaDynamic, caps: r.Header.Get(tunnelclient.CapsHeader)}
+	h.nextGeneration++
+	h.conns[name] = &tunnelConn{generation: h.nextGeneration, closed: wire.closed, cc: cc, raw: conn, dynamic: viaDynamic, caps: r.Header.Get(tunnelclient.CapsHeader)}
 	h.mu.Unlock()
 	log.Printf("edge: tunnel %s: connected from %s", name, conn.RemoteAddr())
 	go h.pingLoop(name, cc, conn, viaDynamic)
@@ -542,4 +567,51 @@ type reservedBody struct {
 func (b *reservedBody) Close() error {
 	b.r.release(relBody)
 	return nil
+}
+
+// probeConnection identifies the live connection used to judge a probe. A
+// closed notice excludes it immediately, without waiting for ping cleanup.
+func (h *TunnelHub) probeConnection(name string) *tunnelConn {
+	if h == nil {
+		return nil
+	}
+	c := h.channel(name)
+	if c == nil || c.generation == 0 {
+		return nil
+	}
+	select {
+	case <-c.closed:
+		return nil
+	default:
+		return c
+	}
+}
+
+// matchReplicaBoot keeps boot evidence on the connection, including across
+// assignment job replacements. Skewed revisions may check an existing pin
+// but must not establish one. The caller has already checked generation.
+func (h *TunnelHub) matchReplicaBoot(c *tunnelConn, boot string, learn bool) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if c.probeBoot == "" && learn {
+		c.probeBoot = boot
+	}
+	return c.probeBoot == "" || c.probeBoot == boot
+}
+
+// replicaRoundTrip reports false only before touching the body or calling a
+// transport. ClientConn.RoundTrip (unlike http2.Transport) never retries. All
+// errors after entering that boundary are ambiguous, including stream resets
+// and upgrade admission failures; none proves an app did not act.
+func (h *TunnelHub) replicaRoundTrip(channel string, req *http.Request) (*http.Response, bool, error) {
+	tc := h.channel(channel)
+	if tc == nil {
+		return nil, false, fmt.Errorf("tunnel %q not connected", channel)
+	}
+	if isUpgradeRequest(req) {
+		resp, err := h.roundTripUpgrade(channel, req)
+		return resp, true, err
+	}
+	resp, err := tc.cc.RoundTrip(req)
+	return resp, true, err
 }

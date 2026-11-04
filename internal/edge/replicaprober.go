@@ -1,0 +1,434 @@
+package edge
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/replicas"
+	"github.com/carlosframework/platform/internal/tunnelclient"
+)
+
+const (
+	replicaProbeInterval = time.Second
+	replicaProbeFail     = 2
+	replicaProbeRise     = 2
+	// copy SR-3-C03 (provisional)
+	replicaFailed = "this copy did not pass its health check"
+	// copy SR-3-C04 (provisional)
+	replicaDisconnected = "this box's tunnel is disconnected"
+	// copy SR-3-C05 (provisional)
+	replicaWaiting = "waiting for this copy to pass its health check"
+	// copy SR-3-C06 (provisional)
+	replicaStale = "this health answer belongs to an earlier instance or assignment"
+)
+
+// replicaProbeClock controls cadence and deadlines together. Tests advance both
+// without sleeping through 64 independent timeout windows.
+type replicaProbeClock interface {
+	Now() time.Time
+	Ticker(time.Duration) replicaProbeTicker
+	Timeout(context.Context, time.Duration) (context.Context, context.CancelFunc)
+}
+type replicaProbeTicker interface {
+	C() <-chan time.Time
+	Stop()
+}
+type replicaRealClock struct{}
+
+func (replicaRealClock) Now() time.Time { return time.Now() }
+func (replicaRealClock) Ticker(d time.Duration) replicaProbeTicker {
+	return replicaRealTicker{time.NewTicker(d)}
+}
+func (replicaRealClock) Timeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, d)
+}
+
+type replicaRealTicker struct{ *time.Ticker }
+
+func (t replicaRealTicker) C() <-chan time.Time { return t.Ticker.C }
+
+type replicaProbeFunc func(context.Context, string, string) (replicas.Copy, error)
+type replicaSlot struct{ host, box string }
+type replicaJobKey struct {
+	host, incarnation, box string
+}
+type replicaJob struct {
+	key     replicaJobKey
+	route   registry.Route // guarded by replicaProber.mu
+	channel string
+	ctx     context.Context
+	cancel  context.CancelFunc
+	done    chan struct{}
+	// Everything below is guarded by replicaProber.mu.
+	conn     *tunnelConn
+	count    upstreamState
+	sample   replicas.Copy
+	evidence replicas.Copy
+}
+type replicaProber struct {
+	mu      sync.Mutex
+	hub     *TunnelHub
+	probe   replicaProbeFunc
+	clock   replicaProbeClock
+	jobs    map[replicaSlot]*replicaJob
+	routes  map[string]registry.Route
+	stopped bool
+	wg      sync.WaitGroup
+}
+
+func newReplicaProber(hub *TunnelHub, probe replicaProbeFunc, clock replicaProbeClock) *replicaProber {
+	if clock == nil {
+		clock = replicaRealClock{}
+	}
+	if probe == nil {
+		probe = hub.probeReplica
+	}
+	return &replicaProber{hub: hub, probe: probe, clock: clock, jobs: make(map[replicaSlot]*replicaJob), routes: make(map[string]registry.Route)}
+}
+
+// Sync receives the fleet verdict's validated sets. The second check keeps
+// legacy rows inert if a caller supplies the complete route listing.
+func (p *replicaProber) Sync(routes []registry.Route) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.stopped {
+		return
+	}
+	want := make(map[replicaSlot]registry.Route)
+	hosts := make(map[string]registry.Route)
+	duplicate := make(map[string]bool)
+	for _, rt := range routes {
+		if !rt.ValidReplicaProjection() || rt.FleetBoxes == "" || rt.Account == "" || rt.App == "" || rt.HA || rt.Hibernate || (rt.Kind != "instance" && !rt.IsForward()) {
+			continue
+		}
+		if _, ok := hosts[rt.Host]; ok {
+			duplicate[rt.Host] = true
+		}
+		hosts[rt.Host] = rt
+	}
+	for host, rt := range hosts {
+		if duplicate[host] {
+			delete(hosts, host)
+			continue
+		}
+		var boxes []string
+		_ = json.Unmarshal([]byte(rt.FleetBoxes), &boxes)
+		for _, box := range boxes {
+			want[replicaSlot{host, box}] = rt
+		}
+	}
+	for slot, j := range p.jobs {
+		rt, ok := want[slot]
+		if !ok || !sameReplicaJob(j, rt) {
+			j.cancel()
+			delete(p.jobs, slot)
+		} else {
+			// Refresh the assignment view without replacing a surviving job
+			// or rewriting its last accepted sample and health counters.
+			j.route = rt
+		}
+	}
+	p.routes = hosts
+	for slot, rt := range want {
+		if p.jobs[slot] != nil {
+			continue
+		}
+		fleet, _ := registry.FleetPlacement(rt.Region)
+		ctx, cancel := context.WithCancel(context.Background())
+		j := &replicaJob{key: replicaJobKey{rt.Host, rt.ReplicaIncarnation, slot.box}, route: rt, channel: fleet + "/" + slot.box, ctx: ctx, cancel: cancel, done: make(chan struct{})}
+		p.reset(j, nil, replicaWaiting)
+		p.jobs[slot] = j
+		p.wg.Add(1)
+		go p.run(j)
+	}
+}
+func sameReplicaJob(j *replicaJob, rt registry.Route) bool {
+	r := j.route
+	return j.key.host == rt.Host && j.key.incarnation == rt.ReplicaIncarnation && r.Account == rt.Account && r.App == rt.App && r.Region == rt.Region
+}
+func (p *replicaProber) reset(j *replicaJob, conn *tunnelConn, reason string) {
+	j.conn = conn
+	j.count = upstreamState{}
+	j.evidence = replicas.Copy{}
+	fleet, _ := registry.FleetPlacement(j.route.Region)
+	j.sample = replicas.Copy{Host: j.key.host, Account: j.route.Account, App: j.route.App, Fleet: fleet, Box: j.key.box, Incarnation: j.key.incarnation, AssignmentRevision: j.route.ReplicaRevision, State: "unknown", Reason: reason}
+	if reason == replicaDisconnected {
+		j.sample.State = "down"
+	}
+}
+func (p *replicaProber) connection(j *replicaJob) *tunnelConn {
+	c := p.hub.probeConnection(j.channel)
+	if c != j.conn {
+		reason := replicaWaiting
+		if c == nil {
+			reason = replicaDisconnected
+		}
+		p.reset(j, c, reason)
+	} else if c == nil {
+		j.sample.State, j.sample.Reason = "down", replicaDisconnected
+	}
+	return c
+}
+func (p *replicaProber) run(j *replicaJob) {
+	defer p.wg.Done()
+	defer close(j.done)
+	tick := p.clock.Ticker(replicaProbeInterval)
+	defer tick.Stop()
+	for {
+		if j.ctx.Err() != nil {
+			return
+		}
+		p.mu.Lock()
+		conn := p.connection(j)
+		p.mu.Unlock()
+		var closed <-chan struct{}
+		if conn != nil {
+			closed = conn.closed
+			ctx, cancel := p.clock.Timeout(j.ctx, replicaProbeTimeout)
+			watchDone := make(chan struct{})
+			go func() {
+				defer close(watchDone)
+				select {
+				case <-closed:
+					cancel()
+				case <-ctx.Done():
+				}
+			}()
+			c, err := p.probe(ctx, j.channel, j.key.host)
+			p.record(j, conn, c, err, context.Cause(ctx))
+			cancel()
+			<-watchDone
+		}
+		select {
+		case <-j.ctx.Done():
+			return
+		case <-tick.C():
+		case <-closed:
+			p.mu.Lock()
+			p.connection(j)
+			p.mu.Unlock()
+			// A closed notice stays closed. Wait for cadence before looking for
+			// its successor; readers already exclude the closed connection.
+			select {
+			case <-j.ctx.Done():
+				return
+			case <-tick.C():
+			}
+		}
+	}
+}
+func (p *replicaProber) record(j *replicaJob, conn *tunnelConn, c replicas.Copy, err, cause error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	current := p.jobs[replicaSlot{j.key.host, j.key.box}]
+	if current != j || j.ctx.Err() != nil {
+		return
+	}
+	if p.hub.probeConnection(j.channel) != conn || conn.generation != j.conn.generation {
+		p.connection(j)
+		return
+	}
+	if errors.Is(cause, context.Canceled) || (cause == nil && errors.Is(err, context.Canceled)) {
+		return
+	}
+	reason := ""
+	if err != nil || cause != nil {
+		reason = replicaFailed
+	} else {
+		identityOK := replicaIdentityMatches(j, c) && p.hub.matchReplicaBoot(conn, c.BootID, false)
+		if !identityOK || !replicaEvidenceMatches(j, c) {
+			current.count = upstreamState{}
+			current.sample.Healthy = false
+			current.sample.State, current.sample.Reason = "unknown", replicaStale
+			return
+		}
+		p.hub.matchReplicaBoot(conn, c.BootID, true)
+		old := current.evidence
+		if old.Generation != c.Generation {
+			current.count = upstreamState{}
+		}
+		current.evidence = c
+		// Assignment propagation can lag in either direction. Sync owns
+		// membership; this observation describes the same copy's health.
+		c.AssignmentRevision = j.route.ReplicaRevision
+		c.Socket = ""
+		current.sample = c
+		if !c.Healthy {
+			reason = replicaFailed
+		}
+	}
+	var failure error
+	if reason != "" {
+		failure = errors.New(reason)
+	}
+	current.count.recordProbe(failure, replicaProbeFail, replicaProbeRise, p.clock.Now())
+	current.sample.Healthy = current.count.up
+	current.sample.ObservedAt = p.clock.Now()
+	if current.count.up {
+		current.sample.State, current.sample.Reason = "running", reason
+	} else {
+		current.sample.State = "unknown"
+		current.sample.Reason = replicaWaiting
+		if current.count.fails >= replicaProbeFail {
+			current.sample.State, current.sample.Reason = "failed", replicaFailed
+		}
+	}
+}
+func replicaIdentityMatches(j *replicaJob, c replicas.Copy) bool {
+	r := j.route
+	fleet, _ := registry.FleetPlacement(r.Region)
+	return c.Host == r.Host && c.Account == r.Account && c.App == r.App && c.Fleet == fleet && c.Box == j.key.box && c.Incarnation == j.key.incarnation && c.BootID != ""
+}
+
+func replicaEvidenceMatches(j *replicaJob, c replicas.Copy) bool {
+	old := j.evidence
+	digest, err := hex.DecodeString(c.Digest)
+	if c.Generation == 0 || c.Version == "" || err != nil || len(digest) != 32 || c.State != "running" || c.WorkersRunning < 0 || c.WorkersDeclared < c.WorkersRunning {
+		return false
+	}
+	// Each box reports its own serving build; per-host deployment stamps
+	// cannot describe the mixed builds in a rolling deployment.
+	if old.BootID != "" && (old.BootID != c.BootID || c.Generation < old.Generation || (c.Generation == old.Generation && (c.Version != old.Version || c.Digest != old.Digest))) {
+		return false
+	}
+	return true
+}
+
+func (p *replicaProber) snapshotLocked(rt registry.Route) replicas.Snapshot {
+	s := replicas.Snapshot{Host: rt.Host, Account: rt.Account, App: rt.App, Incarnation: rt.ReplicaIncarnation, Revision: rt.ReplicaRevision, Desired: rt.Copies}
+	var boxes []string
+	_ = json.Unmarshal([]byte(rt.FleetBoxes), &boxes)
+	// FleetBoxes is already canonical and sorted. A single-host read visits
+	// only its own assignments, regardless of the fleet's total app count.
+	for _, box := range boxes {
+		if j := p.jobs[replicaSlot{rt.Host, box}]; j != nil {
+			p.connection(j)
+			s.Copies = append(s.Copies, j.sample)
+		}
+	}
+	return s
+}
+func (p *replicaProber) snapshots() map[string]replicas.Snapshot {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make(map[string]replicas.Snapshot, len(p.routes))
+	for host, rt := range p.routes {
+		out[host] = p.snapshotLocked(rt)
+	}
+	return out
+}
+func (p *replicaProber) Snapshot(host string) replicas.Snapshot {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	rt, ok := p.routes[host]
+	if !ok {
+		return replicas.Snapshot{}
+	}
+	return p.snapshotLocked(rt)
+}
+func (p *replicaProber) Live(host string) []replicas.Copy {
+	var live []replicas.Copy
+	for _, c := range p.Snapshot(host).Copies {
+		if c.Healthy && !c.ObservedAt.IsZero() && p.clock.Now().Sub(c.ObservedAt) <= replicaProbeFail*replicaProbeInterval+replicaProbeTimeout {
+			live = append(live, c)
+		}
+	}
+	return live
+}
+
+// Eject is for a pre-dispatch missing channel or a closed tunnel only. An
+// ordinary dispatched request error must be left to the health probes.
+func (p *replicaProber) Eject(host, box string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if j := p.jobs[replicaSlot{host, box}]; j != nil {
+		j.count = upstreamState{}
+		j.sample.Healthy = false
+		j.sample.State, j.sample.Reason = "down", replicaDisconnected
+	}
+}
+func (p *replicaProber) Stop() {
+	p.mu.Lock()
+	p.stopped = true
+	for _, j := range p.jobs {
+		j.cancel()
+	}
+	p.jobs = make(map[replicaSlot]*replicaJob)
+	p.routes = make(map[string]registry.Route)
+	p.mu.Unlock()
+	p.wg.Wait()
+}
+
+// probeReplica uses the existing h2 transport and never follows a redirect or
+// mistakes an edge/login page for a Copy. The box probes GET / itself.
+func (h *TunnelHub) probeReplica(ctx context.Context, channel, host string) (replicas.Copy, error) {
+	ctx, cancel := context.WithTimeout(ctx, replicaProbeTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+host+replicaProbePath, nil)
+	if err != nil {
+		return replicas.Copy{}, err
+	}
+	req.Header.Set(tunnelclient.ReplicaProbeHeader, "1")
+	resp, err := h.transportFor(channel).RoundTrip(req)
+	if err != nil {
+		return replicas.Copy{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return replicas.Copy{}, errors.New(replicaFailed)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024+1))
+	if err != nil || len(raw) > 64*1024 {
+		return replicas.Copy{}, errors.New(replicaFailed)
+	}
+	var c replicas.Copy
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return replicas.Copy{}, errors.New(replicaFailed)
+	}
+	return c, nil
+}
+
+// Creating the table starts no jobs; Reload syncs only after its reads succeed.
+func (e *Edge) replicaProberForRouting() *replicaProber {
+	e.replicaMu.Lock()
+	defer e.replicaMu.Unlock()
+	if e.replicaProbes == nil {
+		e.replicaProbes = newReplicaProber(e.tunnels, e.ReplicaProbe, nil)
+	}
+	return e.replicaProbes
+}
+func (e *Edge) syncReplicaProbes(routes []registry.Route) {
+	e.replicaMu.Lock()
+	p := e.replicaProbes
+	e.replicaMu.Unlock()
+	if p == nil && len(routes) > 0 && e.tunnels != nil {
+		p = e.replicaProberForRouting()
+	}
+	if p != nil {
+		p.Sync(routes)
+	}
+}
+func (e *Edge) ReplicaSnapshots() map[string]replicas.Snapshot {
+	e.replicaMu.Lock()
+	p := e.replicaProbes
+	e.replicaMu.Unlock()
+	if p == nil {
+		return map[string]replicas.Snapshot{}
+	}
+	return p.snapshots()
+}
+func (e *Edge) stopReplicaProbes() {
+	e.replicaMu.Lock()
+	p := e.replicaProbes
+	e.replicaMu.Unlock()
+	if p != nil {
+		p.Stop()
+	}
+}

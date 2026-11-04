@@ -1100,7 +1100,18 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 	if admissionOption != nil {
 		edgeOpts = append(edgeOpts, admissionOption)
 	}
+	healthCtx, healthCancel := context.WithCancel(context.Background())
+	var healthWG sync.WaitGroup
+	defer func() { healthCancel(); healthWG.Wait() }()
 	edge.RunWithActivatorReady(args, act, cache, func(e *edge.Edge) {
+		// Read the current hub view on each private socket request.
+		readReplicaHealth := e.ReplicaSnapshots
+		healthWG.Add(1)
+		go func() {
+			defer healthWG.Done()
+			serveReplicaHealthSocket(healthCtx, replicaHealthSocket, readReplicaHealth)
+		}()
+
 		// Edge-held streams (spec 2026-10-28 §3.2, §3.7): the activator
 		// signals the edge's held streams when a host may have become
 		// admissible. act is nil when hibernation is not armed; no route
@@ -1118,6 +1129,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// the loop always sees the CURRENT probe set: Reload replaces probers
 		// behind this handle without the heartbeat needing to be re-wired.
 		setUpstreamSource(e.UpstreamStates)
+		setReplicaSource(e.ReplicaSnapshots)
 		// The GeoIP block for the heartbeat (geoip spec §5.5), the same way.
 		geoIPSource.Store(e.GeoIPState)
 		heldStreamsSource.Store(e.HeldStreamsForStatus)
@@ -4376,6 +4388,9 @@ func shouldSkipPublisherElection(getenv func(string) string) bool {
 // goroutine a test would have no way to stop.
 var upstreamSource atomic.Value // func() map[string][]status.UpstreamState
 
+// Separate from upstreamSource: the console already publishes upstreams to tenants.
+var replicaSource atomic.Value // func() map[string]replicas.Snapshot
+
 // geoIPSource is the edge's GeoIP state for the heartbeat, published from
 // the edge-ready callback like upstreamSource (geoip spec §5.5).
 var geoIPSource atomic.Value // func() edge.GeoIPState
@@ -4434,6 +4449,30 @@ func setUpstreamSource(fn func() map[string][]status.UpstreamState) {
 		return
 	}
 	upstreamSource.Store(fn)
+}
+
+func setReplicaSource(fn func() map[string]replicas.Snapshot) {
+	if fn == nil {
+		fn = func() map[string]replicas.Snapshot { return nil }
+	}
+	replicaSource.Store(fn)
+}
+
+// The source copies maps and samples under the edge's prober lock.
+func replicaCopies() map[string][]replicas.Copy {
+	fn, _ := replicaSource.Load().(func() map[string]replicas.Snapshot)
+	if fn == nil {
+		return nil
+	}
+	snapshots := fn()
+	if len(snapshots) == 0 {
+		return nil
+	}
+	out := make(map[string][]replicas.Copy, len(snapshots))
+	for host, snapshot := range snapshots {
+		out[host] = snapshot.Copies
+	}
+	return out
 }
 
 // upstreamStates reads the current probe table for the heartbeat, or nil when
@@ -4649,7 +4688,8 @@ func statusLoop(reg *registry.Registry, svc *activator.Service, buildStates func
 			// leaves no ghost behind in the next snapshot. nil until the
 			// edge-ready callback publishes the source, and on any box that
 			// probes nothing — both publish no key at all.
-			Upstreams: upstreamStates(),
+			Upstreams:     upstreamStates(),
+			ReplicaCopies: replicaCopies(),
 			// One stat (two with a WAL) per database route per tick, which
 			// is what `carlos instances list` and `carlos routes` show as DB.
 			DBBytes: dbFileBytes,

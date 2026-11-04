@@ -34,6 +34,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/replicas"
 )
 
 // Probes carries everything CollectBox may not read from the registry —
@@ -145,6 +146,8 @@ type Probes struct {
 	// route, which is most of them — and publishes as an absent key, not an
 	// empty object.
 	Upstreams map[string][]UpstreamState
+	// ReplicaCopies is historical copy evidence, separate from tenant upstreams.
+	ReplicaCopies map[string][]replicas.Copy
 
 	// Aliases is this box's route_aliases rows (registry.RouteAlias), the
 	// agent's reg.ListAliases() read at statusTick — carried through raw so
@@ -644,6 +647,8 @@ type BoxMetrics struct {
 	// entries on the busiest box today, and self-limiting: only routes an
 	// operator gave an addr list AND a health block are in it at all.
 	Upstreams map[string][]UpstreamState `json:"upstreams,omitempty"`
+	// ReplicaCopies stays private until a separate console/CLI view is designed.
+	ReplicaCopies map[string][]replicas.Copy `json:"replica_copies,omitempty"`
 	// Aliases is issue #151's per-hostname DNS/cert status, keyed by the
 	// alias hostname — the box's own route_aliases rows only (CollectBox is
 	// called per-box, same scope as RouteVersions above), never a fleet-wide
@@ -1161,7 +1166,7 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 	if p.MemTotalBytes != nil || p.MemAvailBytes != nil || p.Load1 != nil ||
 		p.DiskFreeBytes != nil || p.DiskFullETAHours != nil || p.Release != "" || p.Tunnel != "" ||
 		p.InstanceID != "" || p.Platform != "" || p.SystemChannel != "" || p.System != nil ||
-		len(routeVersions) > 0 || len(routeServing) > 0 || len(aliasReadings) > 0 || p.AliasesRead || len(p.Upstreams) > 0 ||
+		len(routeVersions) > 0 || len(routeServing) > 0 || len(aliasReadings) > 0 || p.AliasesRead || len(p.Upstreams) > 0 || len(p.ReplicaCopies) > 0 ||
 		len(routeDBBytes) > 0 || p.Layout != nil || len(p.ConfigRefusals) > 0 || len(p.ReleaseRefusals) > 0 || len(p.ProofWaits) > 0 || p.Rollout != nil || p.ConfigGuard != "" ||
 		p.Alerts != nil || p.GeoIP != nil || p.HeldStreams != nil || len(p.BuildStates) > 0 || p.BuildStatesErr != "" ||
 		p.UpdateSettings != 0 || len(p.Updates) > 0 || len(p.Egress) > 0 || p.SizeCommittedMiB != nil {
@@ -1195,9 +1200,10 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 			// for a later probe tick to mutate under the marshaller. An empty
 			// map (rather than nil) reaching this line can only happen
 			// alongside another known field above, and omitempty drops it.
-			Upstreams:    p.Upstreams,
-			RouteDBBytes: routeDBBytes,
-			Layout:       p.Layout,
+			Upstreams:     p.Upstreams,
+			ReplicaCopies: p.ReplicaCopies,
+			RouteDBBytes:  routeDBBytes,
+			Layout:        p.Layout,
 			// A fresh copy: the guard's own slice is its to mutate.
 			ConfigRefusals:      append([]ConfigRefusal(nil), p.ConfigRefusals...),
 			ConfigRefusalsTotal: p.ConfigRefusalsTotal,

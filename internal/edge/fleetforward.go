@@ -56,6 +56,24 @@ func TunnelsArmed(getenv func(string) string) bool {
 // invalid account into OpsAccount.
 func FleetServeEligible(rt registry.Route, hub bool, owners map[string]string) (ok bool, why string) {
 	fleet, placed := registry.FleetPlacement(rt.Region)
+	if rt.FleetBoxes != "" {
+		switch {
+		case !hub:
+			return false, "replica set row on a box that is not the hub"
+		case !rt.ValidReplicaProjection():
+			return false, "replica set row has an invalid projection"
+		case rt.Account == "" || rt.App == "":
+			return false, "replica set row has no account or app"
+		case rt.Platform:
+			return false, "replica set row is platform-owned"
+		case rt.HA || rt.Hibernate:
+			return false, "replica set row carries HA or hibernation"
+		case rt.Tunnel != "":
+			return false, "replica set row carries an explicit tunnel"
+		case rt.Kind != "instance" && !rt.IsForward():
+			return false, "replica set row has an unsupported kind"
+		}
+	}
 	if rt.IsForward() {
 		if !hub {
 			return false, "forward row on a box that is not the hub"
@@ -109,7 +127,7 @@ type FleetVerdict struct {
 	Noted map[string]string
 	// Arm maps every row the fleet arm takes, by its host, to that row's
 	// own fleet (FleetServed): which dispatch arm, before any fold.
-	// Reload's two fleet cases (DispatchArm's ArmForward and ArmFleet) take
+	// Reload's fleet cases (ArmForward, ArmFleet and ArmReplica) take
 	// the fleet from it and nothing else reaches a fleet's tunnel.
 	Arm map[string]FleetServed
 	// Served maps every host Reload's map sends through a fleet's tunnel
@@ -133,10 +151,12 @@ const (
 	ArmAddrs              // TCP upstreams (AddrList)
 	ArmStatic             // the edge's static handler
 	ArmStatus             // the edge's status handler
+	ArmReplica            // a validated set, through healthy assigned copies
 )
 
 // DispatchArm is the one statement of Reload's dispatch order for a row it
-// serves at all (not a sidecar, ready, not refused): a forward row only
+// serves at all (not a sidecar, ready, not refused): a validated set through
+// ArmReplica when tunnels are on; otherwise a forward row only
 // through the fleet arm, and only when fleetArm (FleetVerdict.Arm holds
 // it); then the row's own Tunnel where tunnels are on; then the fleet arm;
 // then socket, TCP upstreams, static and status. Reload switches on it,
@@ -144,6 +164,11 @@ const (
 // platform-alias fold.
 func DispatchArm(rt registry.Route, fleetArm, tunnels bool) Arm {
 	switch {
+	case rt.FleetBoxes != "" && tunnels:
+		if fleetArm && rt.ValidReplicaProjection() {
+			return ArmReplica
+		}
+		return ArmNone
 	case rt.IsForward():
 		if fleetArm {
 			return ArmForward
@@ -286,7 +311,7 @@ func FleetArmVerdict(routes []registry.Route, owners map[string]string, hub, tun
 		at, fleetArm := v.Arm[rt.Host]
 		switch DispatchArm(rt, fleetArm, tunnels) {
 		case ArmNone:
-		case ArmForward, ArmFleet:
+		case ArmForward, ArmFleet, ArmReplica:
 			entries[rt.Host] = entry{at: at, fleet: true}
 		default:
 			entries[rt.Host] = entry{}

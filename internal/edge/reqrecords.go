@@ -40,12 +40,16 @@ func (e *Edge) EnableRequestRecords(rec RequestRecorder) {
 // is the route's as it was when this request was served.
 func requestResponse(rt registry.Route, r *http.Request, status int) reqrec.Response {
 	geoAns, _ := geoAnswerFrom(r.Context())
-	return reqrec.Response{
+	x := reqrec.Response{
 		Acct: release.RouteAccount(rt), App: rt.App, Host: rt.Host, Environment: rt.Environment,
 		Method: r.Method, Path: r.URL.Path, RawQuery: r.URL.RawQuery,
 		UA: r.Header.Get("User-Agent"), ClientIP: clientIP(r), Country: geoAns.Country,
 		Status: status,
 	}
+	if o := outcomeFrom(r); o != nil {
+		x.SelectedBox, x.Attempts = o.replicaBox, o.replicaAttempts
+	}
+	return x
 }
 
 // observeRecords files one Response for a completed response. It runs inside

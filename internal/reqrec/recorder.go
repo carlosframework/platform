@@ -92,6 +92,11 @@ func methodIndex(m string) int {
 // Response is one response the edge served. It carries raw request data; the
 // recorder redacts it before anything leaves.
 type Response struct {
+	// Replica selection is absent for ordinary requests. Attempts includes
+	// pre-dispatch missing channels; SelectedBox names the last selection.
+	SelectedBox string
+	Attempts    int
+
 	Acct, App, Host, Method, Path, RawQuery, UA, ClientIP, Country string
 	// Environment is the route's environment when the request was served
 	// (registry.Route.Environment), "" for none. A route can change later,
@@ -415,6 +420,10 @@ func (r *Recorder) fields(x Response, kind Kind) map[string]string {
 	}
 	set(f, "qnames", QueryNames(x.RawQuery))
 	set(f, "env", x.Environment)
+	set(f, "selected_box", truncate(escapeControls(strings.ToValidUTF8(x.SelectedBox, "\ufffd")), 128))
+	if x.Attempts > 0 {
+		f["attempts"] = strconv.Itoa(x.Attempts)
+	}
 	set(f, "country", x.Country)
 	set(f, "client", ClientPrefix(x.ClientIP))
 	if key := ClientKey(x.ClientIP); key != "" {

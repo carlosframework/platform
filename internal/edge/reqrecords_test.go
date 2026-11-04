@@ -151,3 +151,22 @@ func TestEnableRequestRecordsNil(t *testing.T) {
 	e.EnableRequestRecords(nil)
 	e.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "http://app.test/x", nil))
 }
+
+func TestReplicaRequestRecordSelection(t *testing.T) {
+	h, p, rt := replicaProxyFixture(t, func(w http.ResponseWriter, r *http.Request) { panic(http.ErrAbortHandler) }, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(404) })
+	req, _ := withOutcome(replicaDispatchRequest(t, "GET", nil))
+	rec := &memRecorder{}
+	e := &Edge{}
+	e.EnableRequestRecords(rec)
+	w := httptest.NewRecorder()
+	ob := &countingWriter{ResponseWriter: w}
+	replicaProxy(rt.Host, "pi", p, h).ServeHTTP(ob, req)
+	e.observeRecords(rt, true, req, ob, outcomeFrom(req))
+	if len(rec.resp) != 1 || rec.resp[0].SelectedBox != "box-01" || rec.resp[0].Attempts != 2 || rec.resp[0].WokeKnown {
+		t.Fatalf("records: %+v", rec.resp)
+	}
+	legacy := requestResponse(rt, replicaDispatchRequest(t, "GET", nil), 200)
+	if legacy.SelectedBox != "" || legacy.Attempts != 0 {
+		t.Fatal("legacy tagged as replica")
+	}
+}

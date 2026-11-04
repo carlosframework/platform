@@ -65,6 +65,7 @@ import (
 	"github.com/carlosframework/platform/internal/ratelimit"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/replicas"
 	"github.com/carlosframework/platform/internal/reqrec"
 	"github.com/carlosframework/platform/internal/tunnelclient"
 )
@@ -114,6 +115,12 @@ type Activator interface {
 // its backend. The host→backend map is swapped atomically, so reloads and
 // zero-downtime deploys never drop a live connection.
 type Edge struct {
+	// ReplicaProbe is configured before the first syncReplicaProbes call.
+	// Nil uses the private box landing over the existing tunnel transport.
+	ReplicaProbe  func(context.Context, string, string) (replicas.Copy, error)
+	replicaMu     sync.Mutex
+	replicaProbes *replicaProber
+
 	demo   demo.Config
 	devbox bool // installs front-door proxy hooks on every reload
 	reg    *registry.Registry
@@ -545,8 +552,8 @@ type upstream struct {
 	regional    regionalMode
 	regionalKey string
 	// tenancy is what this host is served under when it goes through a
-	// tunnel (upgrades.go): set by Reload for ArmForward, ArmFleet and
-	// ArmTunnel, zero for every other arm, copied by the alias folds with
+	// tunnel (upgrades.go): set by Reload for ArmForward, ArmFleet,
+	// ArmReplica and ArmTunnel, zero for every other arm, copied by the alias folds with
 	// the rest of the entry. An open upgrade stays only while the current
 	// map still serves its host with the tenancy it was admitted under.
 	tenancy tenancy
@@ -849,6 +856,7 @@ func (e *Edge) Reload() error {
 	// absent from it have their probers stopped, exactly as RetireExcept
 	// retires activator children for hosts absent from `managed`.
 	probeSpecs := make(map[string]probeSpec)
+	var replicaRoutes []registry.Route
 	// Fleet channel auth and the fleets table, read BEFORE the routes loop
 	// (fleet public routes spec §4.4): the loop's fleet arm asks
 	// FleetServeEligible, which needs each fleet's owning account. Both are
@@ -939,7 +947,7 @@ func (e *Edge) Reload() error {
 		// from the same value that picks the arm's destination below.
 		var ten tenancy
 		// served is the fleet arm's answer for this row (FleetArmVerdict's
-		// Arm): both fleet cases below take their fleet from it, and nothing
+		// Arm): the fleet cases below take their fleet from it, and nothing
 		// else reaches a fleet's tunnel. The arm itself is DispatchArm, the
 		// one statement of this switch's order, which FleetArmVerdict also
 		// asks to know which rows have an entry before the platform-alias
@@ -948,6 +956,13 @@ func (e *Edge) Reload() error {
 		served, viaFleet := verdict.Arm[t.Host]
 		arm := DispatchArm(t, viaFleet, e.tunnels != nil)
 		switch arm {
+		// Sets select only live assigned copies, before legacy fleet fallback.
+		case ArmReplica:
+			p := replicaProxy(t.Host, served.Fleet, e.replicaProberForRouting(), e.tunnels)
+			p.ModifyResponse = e.responseModifier(t)
+			proxy, viaTunnel = p, true
+			ten = tenancy{Arm: ArmReplica, Account: served.Account, App: served.App, Fleet: served.Fleet}
+			replicaRoutes = append(replicaRoutes, t)
 		// A forward row (fleet public routes spec §4.2) is the hub's row for
 		// an app placed on a fleet: it runs nothing here, and the only way it
 		// is ever served is through its fleet's tunnel. FIRST, ahead of the
@@ -1360,6 +1375,12 @@ func (e *Edge) Reload() error {
 	// host being deleted is a moment early, a 503 for a host being added is
 	// simply wrong.
 	e.probers.Sync(probeSpecs)
+	// Only surviving source entries may create jobs; aliases share their source.
+	replicaRoutes = slices.DeleteFunc(replicaRoutes, func(rt registry.Route) bool {
+		up, ok := m[rt.Host]
+		return !ok || up.route.Host != rt.Host || up.tenancy.Arm != ArmReplica
+	})
+	e.syncReplicaProbes(replicaRoutes)
 	if h := e.hooks; h != nil && h.beforePublish != nil {
 		if err := h.beforePublish(id); err != nil {
 			return err
@@ -1970,8 +1991,14 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// is this hub's to send, and only on a stream its upgrade branch
 	// admitted: never a client's, on any arm.
 	r.Header.Del(tunnelclient.UpgradeHeader)
+	replicaProbe := replicaProbeAuthenticated(r) && !isDoor && !hopPresent
+	r.Header.Del(tunnelclient.ReplicaProbeHeader)
 	up, ok := e.lookupUpstreamPath(host, r.URL.Path)
 	if ok && e.admissionRefuses(w, r, up.route) {
+		return
+	}
+	if r.URL.Path == replicaProbePath {
+		e.serveReplicaProbe(w, r, host, up.route, replicaProbe)
 		return
 	}
 	// GeoIP steps 3-4 (geoip spec §8.1, §8.2): decide once, keep it on the
@@ -3655,15 +3682,7 @@ func multiProxy(host string, p *proberSet, hold localHold) *httputil.ReverseProx
 // disconnected one fails fast into the stdlib proxy's 502 rather than hanging.
 func tunnelProxy(name string, hub *TunnelHub) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
-		Rewrite: func(pr *httputil.ProxyRequest) {
-			setForwarded(pr)
-			setGeo(pr, true) // geoip spec §8.3: after hop-header removal, from the request's one answer
-			pr.Out.URL.Scheme = "https"
-			pr.Out.URL.Host = pr.In.Host // h2 :authority = the real hostname
-			pr.Out.Host = pr.In.Host
-			scrubInboundPurgeHeader(pr)
-			scrubTunnelMarkers(pr)
-		},
+		Rewrite:   tunnelRewrite,
 		Transport: hub.transportFor(name),
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if tunnelUpgradeError(w, r, err, hub) {
@@ -3738,6 +3757,7 @@ func tunnelUpgradeError(w http.ResponseWriter, r *http.Request, err error, hub *
 func scrubTunnelMarkers(pr *httputil.ProxyRequest) {
 	pr.Out.Header.Del(tunnelclient.UpgradeHeader)
 	pr.Out.Header.Del(tunnelclient.UpgradedHeader)
+	pr.Out.Header.Del(tunnelclient.ReplicaProbeHeader)
 }
 
 // errFleetDark is the sentinel fleetProxy's Transport returns when fleet has
@@ -3807,15 +3827,7 @@ func fleetBoxOf(t registry.Route) (string, bool) {
 // boxLabel is that label (fleetBoxOf).
 func fleetProxy(fleet, boxLabel string, authoritative bool, hub *TunnelHub) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
-		Rewrite: func(pr *httputil.ProxyRequest) {
-			setForwarded(pr)
-			setGeo(pr, true) // geoip spec §8.3: after hop-header removal, from the request's one answer
-			pr.Out.URL.Scheme = "https"
-			pr.Out.URL.Host = pr.In.Host // h2 :authority = the real hostname
-			pr.Out.Host = pr.In.Host
-			scrubInboundPurgeHeader(pr)
-			scrubTunnelMarkers(pr)
-		},
+		Rewrite: tunnelRewrite,
 		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 			name := fleetChannelFor(fleet, boxLabel, authoritative, hub)
 			if name == "" {
@@ -4438,6 +4450,7 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	if err != nil {
 		log.Fatalf("edge: load routes: %v", err)
 	}
+	defer e.stopReplicaProbes()
 	for _, opt := range opts {
 		opt(e)
 	}
@@ -4834,4 +4847,16 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// tunnelRewrite preserves the public host and the hub's trusted forwarding
+// metadata for all tunnel dispatchers, after ReverseProxy removes hop headers.
+func tunnelRewrite(pr *httputil.ProxyRequest) {
+	setForwarded(pr)
+	setGeo(pr, true)
+	pr.Out.URL.Scheme = "https"
+	pr.Out.URL.Host = pr.In.Host
+	pr.Out.Host = pr.In.Host
+	scrubInboundPurgeHeader(pr)
+	scrubTunnelMarkers(pr)
 }
