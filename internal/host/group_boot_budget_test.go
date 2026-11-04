@@ -279,6 +279,16 @@ func groupBootstrapBudget(t *testing.T) {
 import ast, builtins, io, json, os, subprocess, hashlib, urllib.request, datetime
 source = SOURCE
 floor = FLOOR
+failcheck = FAILCHECK
+import sys, types
+checks = 0
+verifier = types.ModuleType('carlos_group_boot_verify')
+def check(*args, **kwargs):
+ global checks
+ checks += 1
+ if failcheck: raise SystemExit('group_boot_hash')
+verifier.check = check
+sys.modules['carlos_group_boot_verify'] = verifier
 root='/carlos/dev/ie/boot/'
 os.environ.update(dict(CARLOS_DEPLOYMENT='dev',CARLOS_REGION='ie',AWS_REGION='eu-west-1',CARLOS_BOOTSTRAP_OBJECT_KEY=root+'bootstrap-object',CARLOS_BOOTSTRAP_HASH_KEY=root+'bootstrap-sha256',CARLOS_TERMINATION_QUEUE_URL='queue',CARLOS_DEPLOYMENT_BUCKET='deploy',CARLOS_GROUP_ACCOUNT='123456789012',CARLOS_PLACEMENT_REGION='ie',CARLOS_INGRESS_KEY=root+'ingress',CARLOS_GROUP_DATA_BUCKET='data',CARLOS_GROUP_NAME='dev-ie',CARLOS_LAUNCH_HOOK_NAME='carlos-initial-launch',CARLOS_POOLS='hapair',CARLOS_RELEASE='v1.2.3'))
 calls=[];decryptions=0;metadata=[]
@@ -316,12 +326,13 @@ urllib.request.build_opener=lambda *args:type("Opener",(),{"open":staticmethod(u
 verified_identity=False
 def verify_identity(args,timeout):
  global verified_identity
- assert args==['/run/carlos-group-boot/bootstrap','instance-control','--group-hairpin-verify-identity'] and timeout==10
+ assert args==['/var/lib/carlos-group-boot/bootstrap','instance-control','--group-hairpin-verify-identity'] and timeout==10
+ assert checks==1, 'bootstrap executed without the shared verification'
  verified_identity=True
 subprocess.check_call=verify_identity
 realopen=builtins.open
 def fakeopen(path,*args,**kwargs):
- if path=='/run/carlos-group-boot/bootstrap':return io.BytesIO(b'bootstrap')
+ if path=='/var/lib/carlos-group-boot/bootstrap':return io.BytesIO(b'bootstrap')
  if path=='/proc/sys/kernel/random/boot_id':return io.StringIO('boot')
  raise AssertionError('unexpected file '+path)
 builtins.open=fakeopen
@@ -329,6 +340,8 @@ os.chmod=lambda *args:None
 writes=[];marker=None
 def write(path,body,mode=0o644):
  global marker
+ if path=='/var/lib/carlos-group-boot/bootstrap.sha256':
+  assert body==hashlib.sha256(b'bootstrap').hexdigest().encode() and mode==0o600
  if path=='/etc/carlos/group.json':
   marker=json.loads(body)
   assert marker['floor']==floor
@@ -344,24 +357,32 @@ tree.body=[n for n in tree.body if not isinstance(n,ast.FunctionDef) or n.name!=
 try:
  exec(compile(tree,'group-init.sh.tftpl','exec'))
 except SystemExit as err:
+ if failcheck:
+  assert str(err)=='group_boot_hash' and checks==1 and not verified_identity and '/etc/carlos/group-ingress.json' not in writes,(err,writes)
+  print('mutated bootstrap refused before exec')
+  raise SystemExit(0)
  assert floor not in ('required','absent-expected') and str(err)=='group_boot_object',err
  assert len(calls)==1 and not metadata and not writes,(calls,metadata,writes)
  print('invalid floor refused before bootstrap fetch')
  raise SystemExit(0)
 assert floor in ('required','absent-expected'), 'invalid floor accepted'
 assert len(calls)==3 and decryptions==4 and len(metadata)==7,(calls,decryptions,metadata)
-assert len(writes)==4,writes
+assert not failcheck and checks==1 and len(writes)==5,(checks,writes)
 print(json.dumps(marker))
 `
 	source, _ := json.Marshal(string(raw)[start : start+end])
 	program = strings.Replace(program, "SOURCE", string(source), 1)
-	for _, floor := range []string{"absent-expected", "required", "", "none", "missing"} {
+	for _, floor := range []string{"absent-expected", "required", "", "none", "missing", "hash-mutation"} {
 		t.Run(floor, func(t *testing.T) {
 			value := fmt.Sprintf("%q", floor)
+			failcheck := "False"
 			if floor == "missing" {
 				value = "None"
 			}
-			cmd := exec.Command("python3", "-c", strings.Replace(program, "FLOOR", value, 1))
+			if floor == "hash-mutation" {
+				value, failcheck = `"required"`, "True"
+			}
+			cmd := exec.Command("python3", "-c", strings.Replace(strings.Replace(program, "FAILCHECK", failcheck, 1), "FLOOR", value, 1))
 			cmd.Dir = t.TempDir()
 			out, err := cmd.CombinedOutput()
 			if err != nil {

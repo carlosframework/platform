@@ -218,7 +218,7 @@ func assertGroupClockOrder(t *testing.T, s string) {
 	t.Helper()
 	last := -1
 	for _, command := range []string{
-		"apt-get -y -q install", "install -o root -g root -m 0644 /run/carlos-group-boot/chrony.conf",
+		"apt-get -y -q install", "install -o root -g root -m 0644 /var/lib/carlos-group-boot/chrony.conf",
 		"systemctl restart chrony.service", "['chronyc', '-n', 'sources']", "chronyc waitsync 20 2", "response = aws('ssm'",
 	} {
 		n := strings.Index(s, command)

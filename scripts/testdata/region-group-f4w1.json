@@ -1,0 +1,261 @@
+{
+  "budget": {
+    "runs": [
+      {
+        "owner": "5a69bface70c4690999077000352c8ce",
+        "reserved_at": "2026-11-04T22:13:39.784218+00:00",
+        "run": "f4w1"
+      }
+    ],
+    "schema": 1
+  },
+  "commands": {
+    "carlos-edge-journal": {
+      "argv": [
+        "journalctl",
+        "-b",
+        "-u",
+        "carlos-edge",
+        "--no-pager",
+        "-o",
+        "short-monotonic"
+      ],
+      "out": "[   42.441367] ip-172-31-9-133 systemd[1]: Starting carlos-edge.service - carlos edge (TLS terminator, host router, activator, release adoption)...\n[   42.566317] ip-172-31-9-133 systemd[1]: Started carlos-edge.service - carlos edge (TLS terminator, host router, activator, release adoption).\n[   42.615995] ip-172-31-9-133 (carlos)[1749]: carlos-edge.service: Failed to execute /opt/carlos/carlos: Permission denied\n[   42.616295] ip-172-31-9-133 (carlos)[1749]: carlos-edge.service: Failed at step EXEC spawning /opt/carlos/carlos: Permission denied\n[   42.618527] ip-172-31-9-133 systemd[1]: carlos-edge.service: Main process exited, code=exited, status=203/EXEC\n[   42.780806] ip-172-31-9-133 systemd[1]: carlos-edge.service: Failed with result 'exit-code'.\n",
+      "rc": 0
+    },
+    "carlos-edge-show": {
+      "argv": [
+        "systemctl",
+        "show",
+        "carlos-edge",
+        "-p",
+        "Restart",
+        "-p",
+        "ActiveState",
+        "-p",
+        "ExecMainStartTimestampMonotonic",
+        "-p",
+        "ExecMainStatus",
+        "-p",
+        "Result",
+        "-p",
+        "ExecStartPre",
+        "-p",
+        "RestrictAddressFamilies",
+        "-p",
+        "ReadWritePaths",
+        "-p",
+        "User",
+        "-p",
+        "Group",
+        "-p",
+        "NoNewPrivileges",
+        "-p",
+        "CapabilityBoundingSet",
+        "-p",
+        "AmbientCapabilities",
+        "-p",
+        "ProtectSystem",
+        "-p",
+        "ProtectHome",
+        "-p",
+        "PrivateTmp",
+        "-p",
+        "PrivateDevices",
+        "-p",
+        "ProtectKernelTunables",
+        "-p",
+        "ProtectKernelModules",
+        "-p",
+        "MemoryDenyWriteExecute",
+        "-p",
+        "MainPID"
+      ],
+      "out": "Restart=no\nMainPID=0\nResult=exit-code\nExecMainStartTimestampMonotonic=42565880\nExecMainStatus=203\nExecStartPre={ path=/usr/bin/systemctl ; argv[]=/usr/bin/systemctl start carlos-hairpin-reset.service ; ignore_errors=no ; start_time=[Wed 2026-11-04 22:16:49 UTC] ; stop_time=[Wed 2026-11-04 22:16:49 UTC] ; pid=1730 ; code=exited ; status=0 }\nCapabilityBoundingSet=cap_net_bind_service\nAmbientCapabilities=cap_net_bind_service\nUser=carlos\nGroup=carlos\nReadWritePaths=/data /run/carlos\nPrivateTmp=yes\nPrivateDevices=yes\nProtectKernelTunables=yes\nProtectKernelModules=yes\nProtectHome=yes\nProtectSystem=strict\nNoNewPrivileges=yes\nRestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX\nMemoryDenyWriteExecute=yes\nActiveState=failed\n",
+      "rc": 0
+    },
+    "carlos-edge-status": {
+      "argv": [
+        "systemctl",
+        "status",
+        "carlos-edge",
+        "--no-pager"
+      ],
+      "out": "\u00d7 carlos-edge.service - carlos edge (TLS terminator, host router, activator, release adoption)\n     Loaded: loaded (/etc/systemd/system/carlos-edge.service; enabled; preset: enabled)\n    Drop-In: /etc/systemd/system/carlos-edge.service.d\n             \u2514\u250050-group.conf, 60-hairpin.conf\n     Active: failed (Result: exit-code) since Wed 2026-11-04 22:16:49 UTC; 2min 1s ago\n   Duration: 53ms\n Invocation: c68f10d8564c4b3089803481c39a07ae\n    Process: 1730 ExecStartPre=/usr/bin/systemctl start carlos-hairpin-reset.service (code=exited, status=0/SUCCESS)\n    Process: 1749 ExecStart=/opt/carlos/carlos agent (code=exited, status=203/EXEC)\n    Process: 1754 ExecStopPost=/usr/bin/systemctl start carlos-hairpin-reset.service (code=exited, status=0/SUCCESS)\n   Main PID: 1749 (code=exited, status=203/EXEC)\n   Mem peak: 2.3M\n        CPU: 77ms\n\nNov 04 22:16:49 ip-172-31-9-133 systemd[1]: Starting carlos-edge.service - carlos edge (TLS terminator, host router, activator, release adoption)...\nNov 04 22:16:49 ip-172-31-9-133 systemd[1]: Started carlos-edge.service - carlos edge (TLS terminator, host router, activator, release adoption).\nNov 04 22:16:49 ip-172-31-9-133 (carlos)[1749]: carlos-edge.service: Failed to execute /opt/carlos/carlos: Permission denied\nNov 04 22:16:49 ip-172-31-9-133 (carlos)[1749]: carlos-edge.service: Failed at step EXEC spawning /opt/carlos/carlos: Permission denied\nNov 04 22:16:49 ip-172-31-9-133 systemd[1]: carlos-edge.service: Main process exited, code=exited, status=203/EXEC\nNov 04 22:16:49 ip-172-31-9-133 systemd[1]: carlos-edge.service: Failed with result 'exit-code'.\n",
+      "rc": 3
+    },
+    "carlos-hairpin-reset-journal": {
+      "argv": [
+        "journalctl",
+        "-b",
+        "-u",
+        "carlos-hairpin-reset",
+        "--no-pager",
+        "-o",
+        "short-monotonic"
+      ],
+      "out": "[   42.474452] ip-172-31-9-133 systemd[1]: Starting carlos-hairpin-reset.service...\n[   42.561858] ip-172-31-9-133 systemd[1]: carlos-hairpin-reset.service: Deactivated successfully.\n[   42.562082] ip-172-31-9-133 systemd[1]: Finished carlos-hairpin-reset.service.\n[   42.666905] ip-172-31-9-133 systemd[1]: Starting carlos-hairpin-reset.service...\n[   42.777760] ip-172-31-9-133 systemd[1]: carlos-hairpin-reset.service: Deactivated successfully.\n[   42.777994] ip-172-31-9-133 systemd[1]: Finished carlos-hairpin-reset.service.\n",
+      "rc": 0
+    },
+    "carlos-hairpin-reset-show": {
+      "argv": [
+        "systemctl",
+        "show",
+        "carlos-hairpin-reset",
+        "-p",
+        "Restart",
+        "-p",
+        "ActiveState",
+        "-p",
+        "ExecMainStartTimestampMonotonic",
+        "-p",
+        "ExecMainStatus",
+        "-p",
+        "Result",
+        "-p",
+        "ExecStartPre",
+        "-p",
+        "RestrictAddressFamilies",
+        "-p",
+        "ReadWritePaths",
+        "-p",
+        "User",
+        "-p",
+        "Group",
+        "-p",
+        "NoNewPrivileges",
+        "-p",
+        "CapabilityBoundingSet",
+        "-p",
+        "AmbientCapabilities",
+        "-p",
+        "ProtectSystem",
+        "-p",
+        "ProtectHome",
+        "-p",
+        "PrivateTmp",
+        "-p",
+        "PrivateDevices",
+        "-p",
+        "ProtectKernelTunables",
+        "-p",
+        "ProtectKernelModules",
+        "-p",
+        "MemoryDenyWriteExecute",
+        "-p",
+        "MainPID"
+      ],
+      "out": "Restart=no\nMainPID=0\nResult=success\nExecMainStartTimestampMonotonic=0\nExecMainStatus=0\nCapabilityBoundingSet=cap_chown cap_dac_override cap_dac_read_search cap_fowner cap_fsetid cap_kill cap_setgid cap_setuid cap_setpcap cap_linux_immutable cap_net_bind_service cap_net_broadcast cap_net_admin cap_net_raw cap_ipc_lock cap_ipc_owner cap_sys_module cap_sys_rawio cap_sys_chroot cap_sys_ptrace cap_sys_pacct cap_sys_admin cap_sys_boot cap_sys_nice cap_sys_resource cap_sys_time cap_sys_tty_config cap_mknod cap_lease cap_audit_write cap_audit_control cap_setfcap cap_mac_override cap_mac_admin cap_syslog cap_wake_alarm cap_block_suspend cap_audit_read cap_perfmon cap_bpf cap_checkpoint_restore\nAmbientCapabilities=\nUser=\nGroup=\nReadWritePaths=\nPrivateTmp=no\nPrivateDevices=no\nProtectKernelTunables=no\nProtectKernelModules=no\nProtectHome=no\nProtectSystem=no\nNoNewPrivileges=no\nRestrictAddressFamilies=~\nMemoryDenyWriteExecute=no\nActiveState=inactive\n",
+      "rc": 0
+    },
+    "carlos-instance-control-show": {
+      "argv": [
+        "systemctl",
+        "show",
+        "carlos-instance-control",
+        "-p",
+        "Restart",
+        "-p",
+        "ActiveState",
+        "-p",
+        "ExecMainStartTimestampMonotonic",
+        "-p",
+        "ExecMainStatus",
+        "-p",
+        "Result",
+        "-p",
+        "ExecStartPre",
+        "-p",
+        "RestrictAddressFamilies",
+        "-p",
+        "ReadWritePaths",
+        "-p",
+        "User",
+        "-p",
+        "Group",
+        "-p",
+        "NoNewPrivileges",
+        "-p",
+        "CapabilityBoundingSet",
+        "-p",
+        "AmbientCapabilities",
+        "-p",
+        "ProtectSystem",
+        "-p",
+        "ProtectHome",
+        "-p",
+        "PrivateTmp",
+        "-p",
+        "PrivateDevices",
+        "-p",
+        "ProtectKernelTunables",
+        "-p",
+        "ProtectKernelModules",
+        "-p",
+        "MemoryDenyWriteExecute",
+        "-p",
+        "MainPID"
+      ],
+      "out": "Restart=no\nMainPID=0\nResult=success\nExecMainStartTimestampMonotonic=0\nExecMainStatus=0\nCapabilityBoundingSet=cap_chown cap_dac_override cap_dac_read_search cap_fowner cap_fsetid cap_kill cap_setgid cap_setuid cap_setpcap cap_linux_immutable cap_net_bind_service cap_net_broadcast cap_net_admin cap_net_raw cap_ipc_lock cap_ipc_owner cap_sys_chroot cap_sys_ptrace cap_sys_pacct cap_sys_admin cap_sys_boot cap_sys_nice cap_sys_resource cap_sys_time cap_sys_tty_config cap_lease cap_audit_write cap_audit_control cap_setfcap cap_mac_override cap_mac_admin cap_wake_alarm cap_block_suspend cap_audit_read cap_perfmon cap_bpf cap_checkpoint_restore\nAmbientCapabilities=\nUser=\nGroup=\nReadWritePaths=/run/carlos-control /run/systemd/system -/run/carlos-hairpin\nPrivateTmp=yes\nPrivateDevices=yes\nProtectKernelTunables=yes\nProtectKernelModules=yes\nProtectHome=yes\nProtectSystem=strict\nNoNewPrivileges=no\nRestrictAddressFamilies=AF_NETLINK AF_UNIX\nMemoryDenyWriteExecute=yes\nActiveState=inactive\n",
+      "rc": 0
+    }
+  },
+  "edge_process_status": "",
+  "mounts": {
+    "/data/instances": {
+      "dev": 66305,
+      "findmnt": {
+        "argv": [
+          "findmnt",
+          "-T",
+          "/data/instances",
+          "-o",
+          "TARGET,SOURCE,FSTYPE,OPTIONS"
+        ],
+        "out": "TARGET          SOURCE                           FSTYPE OPTIONS\n/data/instances /dev/nvme0n1p1[/data/.instances] ext4   rw,nosuid,nodev,noexec,relatime,nosymfollow,discard,errors=remount-ro\n",
+        "rc": 0
+      },
+      "flags": 12302,
+      "noexec": true,
+      "probe": "/data/instances",
+      "realpath": "/data/instances"
+    },
+    "/run/carlos/instances": {
+      "dev": 27,
+      "findmnt": {
+        "argv": [
+          "findmnt",
+          "-T",
+          "/run/carlos/instances",
+          "-o",
+          "TARGET,SOURCE,FSTYPE,OPTIONS"
+        ],
+        "out": "TARGET                SOURCE                    FSTYPE OPTIONS\n/run/carlos/instances tmpfs[/carlos/.instances] tmpfs  rw,nosuid,nodev,noexec,relatime,nosymfollow,size=95028k,mode=755,inode64\n",
+        "rc": 0
+      },
+      "flags": 12302,
+      "noexec": true,
+      "probe": "/run/carlos/instances",
+      "realpath": "/run/carlos/instances"
+    },
+    "/run/carlos/logs": {
+      "dev": 27,
+      "findmnt": {
+        "argv": [
+          "findmnt",
+          "-T",
+          "/run/carlos/logs",
+          "-o",
+          "TARGET,SOURCE,FSTYPE,OPTIONS"
+        ],
+        "out": "TARGET           SOURCE               FSTYPE OPTIONS\n/run/carlos/logs tmpfs[/carlos/.logs] tmpfs  rw,nosuid,nodev,noexec,relatime,nosymfollow,size=95028k,mode=755,inode64\n",
+        "rc": 0
+      },
+      "flags": 12302,
+      "noexec": true,
+      "probe": "/run/carlos/logs",
+      "realpath": "/run/carlos/logs"
+    }
+  },
+  "source": "witness-f4w1/x/evidence.json; selected fields copied without modification; budget copied from witness-budget.json"
+}
