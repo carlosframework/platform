@@ -11,7 +11,7 @@ import (
 
 // SetRecordReplicaRelease persists one-copy release evidence through the judged
 // record CAS. Every retry checks the lifetime, current term and pinned build.
-func SetRecordReplicaRelease(ctx context.Context, s release.Store, id replicas.Identity, expectedRevision uint64, next replicas.Deploy) (*Record, error) {
+func SetRecordReplicaRelease(ctx context.Context, s release.Store, id replicas.Identity, expectedRevision uint64, next replicas.Deploy, proof ...SoleFleetBox) (*Record, error) {
 	var result *Record
 	err := release.WithAppMutation(ctx, s, id.Account, id.App, "provision.SetRecordReplicaRelease", func(ctx context.Context) error {
 		ctx = context.WithValue(ctx, replicaWriteKey{}, "replica_deploy")
@@ -23,6 +23,9 @@ func SetRecordReplicaRelease(ctx context.Context, s release.Store, id replicas.I
 			if next.Incarnation != id.Incarnation || next.ID == "" || next.Term == "" || next.Target.Version == "" || next.Target.Digest == "" || len(next.Order) != 0 || len(next.Completed) != 0 || next.ActiveBox != "" {
 				return replicas.ErrInvalid
 			}
+			if len(proof) != 0 && (len(proof) != 1 || rec.Coordinator == nil || !proof[0].matches(rec, rec.Coordinator.Box)) {
+				return replicas.ErrFenced
+			}
 			old := rec.ReplicaDeploy
 			// A committed success is evidence even when its reply was lost. Do not
 			// advance either revision or record sequence on this exact replay.
@@ -30,7 +33,7 @@ func SetRecordReplicaRelease(ctx context.Context, s release.Store, id replicas.I
 				return errRecordUnchanged
 			}
 			c := rec.Coordinator
-			if c == nil || c.Term != next.Term || !time.Now().Before(c.ExpiresAt) || (rec.ReplicaAssignment != nil && ReplicaCoordinatorBox(rec, time.Now()) != c.Box) || (rec.ReplicaAssignment == nil && ((rec.FleetBox != "" && rec.FleetBox != c.Box) || (rec.FleetBox == "" && len(rec.Region) >= 6 && rec.Region[:6] == "fleet/"))) {
+			if c == nil || c.Term != next.Term || !time.Now().Before(c.ExpiresAt) || (rec.ReplicaAssignment != nil && ReplicaCoordinatorBox(rec, time.Now()) != c.Box) || (rec.ReplicaAssignment == nil && ((rec.FleetBox != "" && rec.FleetBox != c.Box) || (rec.FleetBox == "" && len(rec.Region) >= 6 && rec.Region[:6] == "fleet/" && len(proof) == 0))) {
 				return replicas.ErrFenced
 			}
 			revision := uint64(0)

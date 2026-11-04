@@ -19,33 +19,58 @@ const replicaCoordinatorChanged = "this instance changed before the coordination
 
 // replicaFleetRecord authenticates before exposing any record information. The
 // same check runs again under the app lock immediately before the typed writer.
-func (s *Server) replicaFleetRecord(r *http.Request) (*provision.Record, string, bool) {
+func (s *Server) replicaFleetRecord(r *http.Request) (*provision.Record, string, []provision.SoleFleetBox, bool) {
 	account, app, host := r.PathValue("account"), r.PathValue("app"), r.PathValue("host")
 	if !release.ValidAccount(account) || !release.ValidApp(app) || !provision.ValidHostShape(host) {
-		return nil, "", false
+		return nil, "", nil, false
 	}
 	name := r.Header.Get("Carlos-Tunnel-Name")
 	fleet, box, ok := strings.Cut(name, "/")
 	if !ok {
-		return nil, "", false
+		return nil, "", nil, false
 	}
 	token, bearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	reg, err := openRegistry(s.cfg.Registry)
 	if err != nil || !bearer || !fleetIdentityOK(reg, name, token, fleet, account) {
-		return nil, "", false
+		return nil, "", nil, false
 	}
 	rec, _, err := s.readRecord(r.Context(), account, app, host)
 	if err != nil || rec == nil || rec.Retired || rec.Region != "fleet/"+fleet {
-		return nil, "", false
+		return nil, "", nil, false
 	}
+	var proof []provision.SoleFleetBox
 	if a := rec.ReplicaAssignment; a != nil {
 		if !a.Contains(box) && !slices.Contains(a.Retiring, box) && !(rec.Coordinator != nil && rec.Coordinator.Box == box) {
-			return nil, "", false
+			return nil, "", nil, false
 		}
+	} else if rec.FleetBox == "" {
+		sole, ok := soleActiveFleetBox(reg, fleet)
+		if !ok || sole.Box != box {
+			return nil, "", nil, false
+		}
+		proof = []provision.SoleFleetBox{sole}
 	} else if rec.FleetBox != box {
-		return nil, "", false
+		return nil, "", nil, false
 	}
-	return rec, box, true
+	return rec, box, proof, true
+}
+
+func soleActiveFleetBox(reg consoleRegistry, fleet string) (provision.SoleFleetBox, bool) {
+	boxes, err := reg.ListFleetBoxes(fleet)
+	if err != nil {
+		return provision.SoleFleetBox{}, false
+	}
+	sole := provision.SoleFleetBox{Fleet: fleet}
+	for _, box := range boxes {
+		if box.Status != "active" {
+			continue
+		}
+		if sole.Box != "" {
+			return provision.SoleFleetBox{}, false
+		}
+		sole.Box = box.Label
+	}
+	return sole, sole.Box != ""
 }
 
 func replicaPayload(r *http.Request, dst any) bool {
@@ -58,7 +83,7 @@ func replicaPayload(r *http.Request, dst any) bool {
 }
 
 func (s *Server) handleReplicaCoordinator(w http.ResponseWriter, r *http.Request) {
-	rec, box, ok := s.replicaFleetRecord(r)
+	rec, box, _, ok := s.replicaFleetRecord(r)
 	if !ok {
 		http.NotFound(w, r)
 		return
@@ -77,7 +102,7 @@ func (s *Server) handleReplicaCoordinator(w http.ResponseWriter, r *http.Request
 	var result *provision.Record
 	unauthorized := false
 	err := s.withRecordLock(id.Account, id.App, func() error {
-		current, _, ok := s.replicaFleetRecord(r)
+		current, _, proof, ok := s.replicaFleetRecord(r)
 		if !ok {
 			unauthorized = true
 			return replicas.ErrFenced
@@ -92,7 +117,7 @@ func (s *Server) handleReplicaCoordinator(w http.ResponseWriter, r *http.Request
 			return err
 		}
 		var err error
-		result, err = provision.SetRecordCoordinator(r.Context(), s.cfg.Releases, id, req.CoordinatorChange, time.Now())
+		result, err = provision.SetRecordCoordinator(r.Context(), s.cfg.Releases, id, req.CoordinatorChange, time.Now(), proof...)
 		return err
 	})
 	if unauthorized {
@@ -134,7 +159,7 @@ func (s *Server) handleReplicaCoordinator(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleReplicaRelease(w http.ResponseWriter, r *http.Request) {
-	rec, box, ok := s.replicaFleetRecord(r)
+	rec, box, _, ok := s.replicaFleetRecord(r)
 	if !ok {
 		http.NotFound(w, r)
 		return
@@ -152,7 +177,7 @@ func (s *Server) handleReplicaRelease(w http.ResponseWriter, r *http.Request) {
 	unauthorized := false
 	changed := false
 	err := s.withRecordLock(id.Account, id.App, func() error {
-		current, _, ok := s.replicaFleetRecord(r)
+		current, _, proof, ok := s.replicaFleetRecord(r)
 		if !ok {
 			unauthorized = true
 			return replicas.ErrFenced
@@ -168,7 +193,7 @@ func (s *Server) handleReplicaRelease(w http.ResponseWriter, r *http.Request) {
 			next.Previous = current.ReplicaDeploy.Previous
 		}
 		var err error
-		result, err = provision.SetRecordReplicaRelease(r.Context(), s.cfg.Releases, id, req.Revision, next)
+		result, err = provision.SetRecordReplicaRelease(r.Context(), s.cfg.Releases, id, req.Revision, next, proof...)
 		if err == nil {
 			changed = result.RecordSeq != current.RecordSeq
 		}
