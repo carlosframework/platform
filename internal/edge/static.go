@@ -699,7 +699,23 @@ func (s *staticSite) serveTree(tree servedTree, w http.ResponseWriter, r *http.R
 			w.WriteHeader(http.StatusMovedPermanently)
 			return
 		}
-		s.serveFile(fp, p, fi, status, extra, w, r)
+		rep := selectStaticRepresentation(fp, fi, r.Header)
+		if guard {
+			// Check the file we will send, including an index reached through
+			// a directory and a Markdown sibling selected by negotiation.
+			target, err := filepath.Rel(tree.dir, rep.path)
+			if err != nil {
+				http.NotFound(w, r)
+				return
+			}
+			if hit, ok := edgeguard.CheckTier("/"+filepath.ToSlash(target), "", reqrec.TierHard); ok && guardDecide(w, r, hit) {
+				return
+			}
+		}
+		if rep.varies {
+			w.Header().Add("Vary", "Accept")
+		}
+		s.serveFile(rep.path, p, rep.info, rep.contentType, status, extra, w, r)
 		return
 	}
 }
@@ -743,7 +759,7 @@ func staticBurstDecide(w http.ResponseWriter, r *http.Request) bool {
 // 200 path takes it, through a headerWriter that applies it if ServeContent
 // answers 200, 206 or 304 and leaves its 412s and 416s as they are: a 404 page
 // marked immutable would pin a typo in every browser for a year.
-func (s *staticSite) serveFile(fp, p string, fi os.FileInfo, status int, extra http.Header, w http.ResponseWriter, r *http.Request) {
+func (s *staticSite) serveFile(fp, p string, fi os.FileInfo, contentType string, status int, extra http.Header, w http.ResponseWriter, r *http.Request) {
 	f, err := os.Open(fp)
 	if err != nil {
 		// ServeFile's mapping, kept: a file that vanished since the Stat is
@@ -762,7 +778,10 @@ func (s *staticSite) serveFile(fp, p string, fi os.FileInfo, status int, extra h
 	}
 	defer f.Close()
 	if status != http.StatusOK {
-		ctype := mime.TypeByExtension(filepath.Ext(fp))
+		ctype := contentType
+		if ctype == "" {
+			ctype = mime.TypeByExtension(filepath.Ext(fp))
+		}
 		if ctype == "" {
 			var head [512]byte
 			n, _ := io.ReadFull(f, head[:])
@@ -786,11 +805,14 @@ func (s *staticSite) serveFile(fp, p string, fi os.FileInfo, status int, extra h
 		defer hw.finish()
 		w = hw
 	}
+	if contentType != "" {
+		w.Header().Set("Content-Type", contentType)
+	}
 	// Stat the OPEN file: its identity is what a remembered tag is checked
 	// against, and it is the file whose bytes are about to be sent.
 	if ofi, err := f.Stat(); err == nil && !ofi.IsDir() {
 		fi = ofi
-		if tag, ctype, err := staticTags.tag(r.Context(), fp, f, fi); err == nil {
+		if tag, ctype, err := staticTags.tag(r.Context(), fp, f, fi, contentType); err == nil {
 			// The type the tag was computed over is the type sent: set here,
 			// ServeContent leaves it alone.
 			w.Header().Set("ETag", tag)
@@ -870,8 +892,8 @@ func (s *staticSite) serveFile(fp, p string, fi os.FileInfo, status int, extra h
 //     demand, which costs hashing and never correctness.
 type tagCache struct {
 	mu      sync.Mutex
-	entries map[string]tagEntry
-	flights map[string]chan struct{} // closed when the hash for that path is done
+	entries map[staticTagKey]tagEntry
+	flights map[staticTagKey]chan struct{} // closed when this representation's hash is done
 	sem     chan struct{}
 	wait    time.Duration
 
@@ -881,6 +903,10 @@ type tagCache struct {
 	hashed  atomic.Int64
 	waiting atomic.Int64
 	hold    func()
+}
+
+type staticTagKey struct {
+	path, contentType string
 }
 
 type tagEntry struct {
@@ -901,8 +927,8 @@ var errTagBusy = errors.New("static tag: hashers busy")
 
 func newTagCache() *tagCache {
 	return &tagCache{
-		entries: map[string]tagEntry{},
-		flights: map[string]chan struct{}{},
+		entries: map[staticTagKey]tagEntry{},
+		flights: map[staticTagKey]chan struct{}{},
 		sem:     make(chan struct{}, tagHashers),
 		wait:    tagWait,
 	}
@@ -919,11 +945,12 @@ func (e tagEntry) current(fi os.FileInfo) bool {
 // hashing it if no current entry exists. f is left positioned at its start.
 // ctx and the wait budget bound the WAITING — on another request's hash, or
 // on a free hasher — never a hash in progress.
-func (c *tagCache) tag(ctx context.Context, fp string, f io.ReadSeeker, fi os.FileInfo) (tag, ctype string, err error) {
+func (c *tagCache) tag(ctx context.Context, fp string, f io.ReadSeeker, fi os.FileInfo, contentType string) (tag, ctype string, err error) {
+	key := staticTagKey{path: fp, contentType: contentType}
 	var budget <-chan time.Time
 	for {
 		c.mu.Lock()
-		if e, ok := c.entries[fp]; ok && e.current(fi) {
+		if e, ok := c.entries[key]; ok && e.current(fi) {
 			c.mu.Unlock()
 			return e.tag, e.ctype, nil
 		}
@@ -932,7 +959,7 @@ func (c *tagCache) tag(ctx context.Context, fp string, f io.ReadSeeker, fi os.Fi
 			defer t.Stop()
 			budget = t.C
 		}
-		if flight, ok := c.flights[fp]; ok {
+		if flight, ok := c.flights[key]; ok {
 			c.mu.Unlock()
 			c.waiting.Add(1)
 			select {
@@ -948,25 +975,25 @@ func (c *tagCache) tag(ctx context.Context, fp string, f io.ReadSeeker, fi os.Fi
 			}
 		}
 		done := make(chan struct{})
-		c.flights[fp] = done
+		c.flights[key] = done
 		c.mu.Unlock()
 
-		tag, ctype, err = c.hash(ctx, budget, f, fi)
+		tag, ctype, err = c.hash(ctx, budget, f, fi, contentType)
 		c.mu.Lock()
 		if err == nil {
 			if len(c.entries) >= tagCacheMax {
-				c.entries = map[string]tagEntry{}
+				c.entries = map[staticTagKey]tagEntry{}
 			}
-			c.entries[fp] = tagEntry{fi: fi, tag: tag, ctype: ctype}
+			c.entries[key] = tagEntry{fi: fi, tag: tag, ctype: ctype}
 		}
-		delete(c.flights, fp)
+		delete(c.flights, key)
 		c.mu.Unlock()
 		close(done)
 		return tag, ctype, err
 	}
 }
 
-func (c *tagCache) hash(ctx context.Context, budget <-chan time.Time, f io.ReadSeeker, fi os.FileInfo) (tag, ctype string, err error) {
+func (c *tagCache) hash(ctx context.Context, budget <-chan time.Time, f io.ReadSeeker, fi os.FileInfo, contentType string) (tag, ctype string, err error) {
 	if fi.Size() > tagInline {
 		select {
 		case c.sem <- struct{}{}:
@@ -997,7 +1024,10 @@ func (c *tagCache) hash(ctx context.Context, budget <-chan time.Time, f io.ReadS
 	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
 		return "", "", err
 	}
-	ctype = mime.TypeByExtension(filepath.Ext(fi.Name()))
+	ctype = contentType
+	if ctype == "" {
+		ctype = mime.TypeByExtension(filepath.Ext(fi.Name()))
+	}
 	if ctype == "" {
 		ctype = http.DetectContentType(head[:n])
 	}

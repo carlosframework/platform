@@ -403,6 +403,36 @@ app is served only at its own platform address, so `--host` and
 carlos deploy --temporary --ttl 3d ./dist
 ```
 
+#### Markdown variants for a static site
+
+Put `shop/index.html` beside `shop/index.md` to offer HTML and Markdown at
+`/shop/`. For a page at `/page.html`, put `page.html` beside `page.md`.
+Ship both files. No application server or configuration switch is needed.
+
+The edge serves the Markdown file when the request's `Accept` header gives
+`text/markdown` a positive quality value (`q`) strictly higher than
+`text/html`. This request prefers Markdown.
+
+```sh
+curl -H 'Accept: text/markdown;q=1, text/html;q=0.5' https://example.com/shop/
+```
+
+If `q` is omitted, its quality is 1. A more specific media range takes
+precedence over a wildcard when determining each type's quality. If
+qualities are equal, `Accept` is missing, or neither type is acceptable, the
+edge serves HTML. A page without a Markdown twin continues to serve HTML. A
+Markdown file alone does not create a page or a directory index.
+
+The served Markdown has the content type `text/markdown; charset=utf-8`. For
+a page with a twin, both representations include `Vary: Accept`, including
+HEAD, conditional and range responses. Existing `Vary` values are preserved,
+with `Accept-Encoding` included when the response is compressed.
+
+The existing slash redirects and `_redirects` rules apply before selecting
+a representation. For example, `/shop` still redirects to `/shop/` unless
+your redirect rules override that behaviour. You can request
+`/shop/index.md` or `/page.md` directly as ordinary files.
+
 #### Redirects for a static site
 
 Put a file named `_redirects` at the top of the site directory. It uses the

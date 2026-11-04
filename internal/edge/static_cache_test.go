@@ -392,7 +392,7 @@ func TestTagCacheHashesAColdFileOnceForOverlappingRequests(t *testing.T) {
 			errs[i] = err
 			return
 		}
-		tags[i], _, errs[i] = c.tag(context.Background(), fp, f, fi)
+		tags[i], _, errs[i] = c.tag(context.Background(), fp, f, fi, "")
 	}
 	wg.Add(1)
 	go call(0)
@@ -434,7 +434,7 @@ func TestTagCacheDoesNotQueueBehindLargeHashes(t *testing.T) {
 	}
 
 	fp, f, fi := openTagged(t, dir, "big.bin", strings.Repeat("x", tagInline+1))
-	if _, _, err := c.tag(context.Background(), fp, f, fi); !errors.Is(err, errTagBusy) {
+	if _, _, err := c.tag(context.Background(), fp, f, fi, ""); !errors.Is(err, errTagBusy) {
 		t.Fatalf("a large file with no free hasher = %v, want errTagBusy", err)
 	}
 	if n := len(c.flights); n != 0 {
@@ -442,7 +442,7 @@ func TestTagCacheDoesNotQueueBehindLargeHashes(t *testing.T) {
 	}
 
 	fp, f, fi = openTagged(t, dir, "page.html", "<p>a small page</p>")
-	tag, ctype, err := c.tag(context.Background(), fp, f, fi)
+	tag, ctype, err := c.tag(context.Background(), fp, f, fi, "")
 	if err != nil || tag == "" || !strings.HasPrefix(ctype, "text/html") {
 		t.Fatalf("a small file while every hasher is busy = %q %q %v; want it tagged at once", tag, ctype, err)
 	}
@@ -453,7 +453,7 @@ func TestTagCacheDoesNotQueueBehindLargeHashes(t *testing.T) {
 	<-c.sem
 	c.wait = time.Minute
 	fp, f, fi = openTagged(t, dir, "big.bin", strings.Repeat("x", tagInline+1))
-	if tag, _, err := c.tag(context.Background(), fp, f, fi); err != nil || tag == "" {
+	if tag, _, err := c.tag(context.Background(), fp, f, fi, ""); err != nil || tag == "" {
 		t.Fatalf("a large file with a free hasher = %q, %v", tag, err)
 	}
 }
@@ -469,7 +469,7 @@ func TestTagCacheTagCoversTheResolvedContentType(t *testing.T) {
 	// last run's mapping in place of an unknown one).
 	ext := fmt.Sprintf(".zzcarlos%d", time.Now().UnixNano())
 	fp, f, fi := openTagged(t, t.TempDir(), "notes"+ext, body)
-	sniffedTag, sniffedType, err := c.tag(context.Background(), fp, f, fi)
+	sniffedTag, sniffedType, err := c.tag(context.Background(), fp, f, fi, "")
 	if err != nil || !strings.HasPrefix(sniffedType, "text/plain") {
 		t.Fatalf("an unknown extension = %q %v, want it sniffed as text/plain", sniffedType, err)
 	}
@@ -479,7 +479,7 @@ func TestTagCacheTagCoversTheResolvedContentType(t *testing.T) {
 		t.Fatal(err)
 	}
 	fp, f, fi = openTagged(t, t.TempDir(), "notes"+ext, body)
-	knownTag, knownType, err := c.tag(context.Background(), fp, f, fi)
+	knownTag, knownType, err := c.tag(context.Background(), fp, f, fi, "")
 	if err != nil || !strings.HasPrefix(knownType, "text/markdown") {
 		t.Fatalf("a mapped extension = %q %v, want text/markdown", knownType, err)
 	}
@@ -585,7 +585,7 @@ func TestTagCacheRewindsTheFileWhenHashingFails(t *testing.T) {
 	_, _, fi := openTagged(t, t.TempDir(), "picture", "placeholder")
 	for _, good := range []int{100, 2000} { // fails inside the sniffed prefix, and after it
 		f := &failingFile{data: make([]byte, 4096), good: good}
-		if _, _, err := c.tag(context.Background(), fmt.Sprintf("/nowhere/picture-%d", good), f, fi); err == nil {
+		if _, _, err := c.tag(context.Background(), fmt.Sprintf("/nowhere/picture-%d", good), f, fi, ""); err == nil {
 			t.Fatalf("hashing a file that fails after %d bytes reported no error", good)
 		}
 		if f.pos != 0 {
