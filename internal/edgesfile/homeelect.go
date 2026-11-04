@@ -12,7 +12,7 @@ import (
 // foldHomes) and the console's `carlos assets status` door both decide it
 // here, so the status door names the box an edge dials (#396). The edge
 // keeps its own decoder and its own fold, because the fold also merges
-// classes; what it shares is the rule (HomeBeats) and who may take part
+// classes; what it shares is name authority (ResolveNameAuthority) and who may take part
 // for a given reader (Reader.Dial).
 //
 // The answer depends on the reader. An edge with region HA on, in a box's
@@ -174,34 +174,39 @@ func decodeForElection(files []PlacementView) ([]electFile, error) {
 	return out, nil
 }
 
-// elect is the election for r over decoded files: only a home-role entry
-// of a box r can dial, other than r's own, is a claim, and claims are
-// ordered by HomeBeats.
+// elect retains closed ownership while choosing each reader's dial target.
+// A closed route can block a foreign alias without becoming a serving home.
 func elect(files []electFile, r Reader) map[string]Elected {
-	type held struct {
-		claim HomeClaim
-		e     Elected
-	}
-	won := map[string]held{}
+	claims := map[string][]NameClaim{}
+	entries := map[string]map[string]Elected{}
 	for _, f := range files {
-		if !f.HomeEligible() || f.box == "" || f.box == r.Box || r.Dial(f.dial) == "" {
+		if f.box == "" || f.box == r.Box {
+			continue
+		}
+		addr := r.Dial(f.dial)
+		if addr == "" && len(f.BoxRole) == 0 && len(f.Admitted) == 0 && len(f.Drained) == 0 {
 			continue
 		}
 		for host, in := range f.hosts {
 			if host == "" || in.Role != RoleHome {
 				continue
 			}
-			c := HomeClaim{Dial: true, Alias: in.Alias, Stamp: in.Stamp,
-				Incarnation: in.Incarnation, ServingSeq: in.ServingSeq, TargetHost: in.TargetHost}
-			if prev, ok := won[host]; ok && !HomeBeats(c, prev.claim) {
-				continue
+			c := NameClaim{Source: f.key, Name: host, Class: NameClassOf(in.Role, in.Alias), Account: in.Account, App: in.App,
+				TargetHost: in.TargetHost, Stamp: in.Stamp, Incarnation: in.Incarnation, ServingSeq: in.ServingSeq,
+				Eligible: f.HomeEligible() && addr != "", Dial: addr, Box: f.box}
+			claims[host] = append(claims[host], c)
+			if entries[host] == nil {
+				entries[host] = map[string]Elected{}
 			}
-			won[host] = held{claim: c, e: Elected{Box: f.box, Assets: in.Assets}}
+			entries[host][f.key] = Elected{Box: f.box, Assets: in.Assets}
 		}
 	}
-	out := make(map[string]Elected, len(won))
-	for host, h := range won {
-		out[host] = h.e
+	out := map[string]Elected{}
+	for host, cs := range claims {
+		resolved := ResolveNameAuthority(host, nil, cs)
+		if resolved.State == NameDialable {
+			out[host] = entries[host][resolved.Serving.Source]
+		}
 	}
 	return out
 }

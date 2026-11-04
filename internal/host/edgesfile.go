@@ -18,6 +18,7 @@ import (
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/boxroles"
 	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
@@ -198,9 +199,9 @@ const capLifetimes1 = "lifetimes-1"
 // offline-move-1 is added per pass by withOfflineCapability.
 func edgesFileCapabilities(getenv func(string) string) []string {
 	if !regionHAEnabled(getenv) {
-		return []string{capLifetimes1}
+		return []string{capLifetimes1, edgesfile.NamesCapability}
 	}
-	return []string{capLifetimes1, capRegionHA1}
+	return []string{capLifetimes1, capRegionHA1, edgesfile.NamesCapability}
 }
 
 // withOfflineCapability is caps with offline-move-1 and offline-stage-1 when
@@ -958,6 +959,13 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 	}
 	f.V, f.EIP, f.Hosts, f.Generation = 1, eip, hosts, ""
 	f = snapshotBoxRole(f)
+	// First group publication has the same reader barrier as CONTINUE.
+	if a, ok := f.RoleSource.(*fixedAdmission); ok && !a.state.Admitted() && !a.groupReadersReady(time.Now()) {
+		return errGroupReadersNotReady
+	}
+	if !slices.Contains(f.Capabilities, edgesfile.NamesCapability) {
+		f.Capabilities = append(slices.Clone(f.Capabilities), edgesfile.NamesCapability)
+	}
 	f.BurstNotices = true
 	f.PrivateIP, f.PrivateCIDR = private.Private, private.PrivateCIDR
 	// Before the gate copy, so an address change is a reason to write.
@@ -1288,7 +1296,7 @@ func edgesFileLoop(reg *registry.Registry, lifetimes bool, assets *assetPolicy) 
 		if err == nil {
 			ident.RolePublishRequired = false
 		}
-		state.done(now, err == nil)
+		state.donePublication(now, err)
 	}
 }
 

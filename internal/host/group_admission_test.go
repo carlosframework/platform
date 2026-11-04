@@ -73,7 +73,7 @@ func TestAdmissionFixedOptIn(t *testing.T) {
 		return admissionEnv(k)
 	}
 	a := newFixedAdmission(get, admissionHealth())
-	if !strings.Contains(a.refusal, "does not support admission for group boxes") {
+	if !strings.Contains(a.refusal, "group_configuration_required") {
 		t.Fatal(a.refusal)
 	}
 }

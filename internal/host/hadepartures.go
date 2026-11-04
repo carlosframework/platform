@@ -55,6 +55,8 @@ func departureCoverageGap(h provision.DepartureHost, s hadeparture.Scope) bool {
 }
 
 type DepartureConfig struct {
+	Admitted          func() bool
+	BeginWork         func(context.Context) (context.Context, func(), bool)
 	Registry          *registry.Registry
 	OpenStore         func(context.Context) (release.Store, error)
 	NewReader         func(context.Context, string) (DepartureLockReader, error)
@@ -153,7 +155,15 @@ func (c *Controller) Start(ctx context.Context, makeQueue func(context.Context) 
 func (c *Controller) record(ctx context.Context, m hadeparture.Message) error {
 	iid, err := awsterminations.Hint(m.Body, departureCloud(c.cfg.Self))
 	if err != nil {
+		if !c.admitted() {
+			return c.cfg.Registry.RecordTermination(ctx, m.ID, m.Body, c.now())
+		}
 		if m.Receipt != "" {
+			ctx, done, ok := c.beginWork(ctx)
+			if !ok {
+				return nil
+			}
+			defer done()
 			return c.consumer.DeleteReceipt(ctx, m.Receipt)
 		}
 		return nil
@@ -172,7 +182,7 @@ func (c *Controller) record(ctx context.Context, m hadeparture.Message) error {
 		c.receipts[iid] = m.Receipt
 	}
 	c.receiptMu.Unlock()
-	if c.cfg.Identities != nil {
+	if c.admitted() && c.cfg.Identities != nil {
 		if o, ok, e := c.cfg.Identities.Resolve(ctx, "", iid); e == nil && ok {
 			if d, e := c.cfg.Registry.Departure(ctx, departureID(c.cfg.DeploymentBucket, o.Box)); e == nil && d.Phase == "complete" {
 				return c.ackDeparture(ctx, d)
@@ -300,6 +310,11 @@ func (c *Controller) work(ctx context.Context) error {
 	}
 }
 func (c *Controller) step(ctx context.Context) error {
+	ctx, done, ok := c.beginWork(ctx)
+	if !ok {
+		return nil
+	}
+	defer done()
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	c.mu.Lock()
@@ -515,6 +530,11 @@ func (c *Controller) step(ctx context.Context) error {
 }
 
 func (c *Controller) ackIID(ctx context.Context, iid string) error {
+	ctx, done, ok := c.beginWork(ctx)
+	if !ok {
+		return errDeparturePending
+	}
+	defer done()
 	c.receiptMu.Lock()
 	receipt := c.receipts[iid]
 	c.receiptMu.Unlock()
@@ -543,4 +563,15 @@ func (c *Controller) ackDeparture(ctx context.Context, d registry.HADeparture) e
 		return errDeparturePending
 	}
 	return c.ackIID(ctx, d.Box.InstanceID)
+}
+
+func (c *Controller) admitted() bool { return c.cfg.Admitted == nil || c.cfg.Admitted() }
+func (c *Controller) beginWork(ctx context.Context) (context.Context, func(), bool) {
+	if ctx.Err() != nil || !c.admitted() {
+		return ctx, func() {}, false
+	}
+	if c.cfg.BeginWork != nil {
+		return c.cfg.BeginWork(ctx)
+	}
+	return ctx, func() {}, true
 }

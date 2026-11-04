@@ -2021,34 +2021,53 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if e.regionalGate(w, r, host, up, ok, hopped) {
 		return
 	}
-	// A local match through a one-label "*.<parent>" key (a route
-	// catch-all) does not beat ANOTHER box's exact host. That is the same
-	// precedence one box keeps (lookupIn: exact first, then the star),
-	// extended across the deployment: without it, a parent's route
-	// catch-all on this box would swallow a name another box serves
-	// exactly — an instance catch-all's derived name, or any alias homed
-	// elsewhere — for every request that landed here. An arrived hop and a
-	// door call keep the local answer: neither may start a backhaul of its
-	// own here.
-	//
-	// The far asset catch (assetcatch.go, design §5.1) runs on this path too,
-	// just before the dial: the name is homed elsewhere, so its declared asset
-	// paths are answered from this box's store or filled from that home.
-	if ok && !hopped && !isDoor && !e.servesExactly(host) {
-		if eip, box, remote := e.homes.Load().ExactHome(host); remote {
-			if eip == "" {
-				AdmissionResponse(w, r)
+	// Resolve local aliases and catch-alls against peer ownership before
+	// serving. A held exact name refuses even a signed hop; a hop or door
+	// request can never start another backhaul here.
+	if ok && (!e.servesExactly(host) || (up.alias && !up.platformAlias)) {
+		name := host
+		if !e.servesExactly(host) {
+			if i := strings.IndexByte(host, '.'); i > 0 {
+				name = "*" + host[i:]
+			}
+		}
+		class := edgesfile.NameRoute
+		if up.alias && !up.platformAlias {
+			class = edgesfile.NameAlias
+		}
+		local := edgesfile.NameClaim{Name: name, Class: class, Account: registry.EffectiveAccount(up.route.Account), App: up.route.App,
+			Stamp: int64(up.route.ClaimStamp), Incarnation: up.route.Incarnation, ServingSeq: up.route.ServingSeq, Eligible: true, Local: true}
+		if class == edgesfile.NameAlias {
+			local.TargetHost = up.route.Host
+		}
+		resolved := e.homes.Load().resolveName(host, []edgesfile.NameClaim{local}, false)
+		if resolved.State == edgesfile.NameHeld {
+			AdmissionResponse(w, r)
+			return
+		}
+		if resolved.State == edgesfile.NameDialable && !resolved.Serving.Local && (resolved.AdmissionAware || (!hopped && !isDoor)) {
+			if hopped {
+				e.homes.Load().staleHopRefusal(w, host)
 				return
 			}
-			if e.serveAssetFar(w, r, host) || e.backhaulTo(w, r, host, eip, box) {
+			if isDoor {
+				e.unknownHost(w, r)
+				return
+			}
+			if e.serveAssetFar(w, r, host) || e.backhaulTo(w, r, host, resolved.Serving.Dial, resolved.Serving.Box) {
+				return
+			}
+			// A known remote owner must not fall through to another local app
+			// when its mesh key or transport is unavailable.
+			if resolved.AdmissionAware {
+				AdmissionResponse(w, r)
 				return
 			}
 		}
 	}
-	// A regional deny entry the gate let through to the exact-home arm above
-	// (a star match whose exact name another box served) that the arm did
-	// not answer: no mesh key, or the map moved between the two reads. The
-	// entry has no proxy; it is refused, never served.
+
+	// A regional deny entry has no local proxy. Refuse it if the legacy
+	// exact-home arm kept the local answer (hop, door, or no mesh key).
 	if ok && up.regional == regionalDeny {
 		e.regionalRefuse(w, up, "no bound target on this box")
 		return
@@ -4533,6 +4552,10 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 		if err != nil {
 			log.Fatal(err)
 		}
+		ln, err = ConfigureGroupHairpin(srv, ln)
+		if err != nil {
+			log.Fatal(err)
+		}
 		log.Print(listenersLine(ln, *httpAddr, nil, ""))
 		go func() {
 			log.Printf("edge: DEV MODE — plain HTTP, serving %d route(s) on %s (registry %s)",
@@ -4711,6 +4734,14 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 		log.Fatal(err)
 	}
 	httpsLn, err := listen("https", *httpsAddr, ":https")
+	if err != nil {
+		log.Fatal(err)
+	}
+	httpLn, err = ConfigureGroupHairpin(httpSrv, httpLn)
+	if err != nil {
+		log.Fatal(err)
+	}
+	httpsLn, err = ConfigureGroupHairpin(httpsSrv, httpsLn)
 	if err != nil {
 		log.Fatal(err)
 	}

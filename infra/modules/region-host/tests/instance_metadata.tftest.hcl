@@ -35,15 +35,15 @@ variables {
 run "imdsv2_only" {
   command = plan
   assert {
-    condition     = aws_instance.host.metadata_options[0].http_tokens == "required"
+    condition     = aws_instance.host[0].metadata_options[0].http_tokens == "required"
     error_message = "the host requires IMDSv2 tokens"
   }
   assert {
-    condition     = aws_instance.host.metadata_options[0].http_put_response_hop_limit == 1
+    condition     = aws_instance.host[0].metadata_options[0].http_put_response_hop_limit == 1
     error_message = "the IMDS token must not leave the box (hop limit 1)"
   }
   assert {
-    condition     = aws_instance.host.metadata_options[0].http_endpoint == "enabled"
+    condition     = aws_instance.host[0].metadata_options[0].http_endpoint == "enabled"
     error_message = "the endpoint stays on: the box role is how the host reaches AWS"
   }
 }

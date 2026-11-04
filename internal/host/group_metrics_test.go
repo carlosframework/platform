@@ -232,3 +232,148 @@ func TestGroupMetricAWSRegion(t *testing.T) {
 		}
 	}
 }
+
+func TestGroupMetricsBatch(t *testing.T) { testGroupMetricsBatch(t) }
+
+func testGroupMetricsBatch(t *testing.T) {
+	env := map[string]string{"CARLOS_GROUP_ADMISSION": "1", "CARLOS_BOX_REFERENCE": "group", "CARLOS_DEPLOYMENT_BUCKET": "dev-platform", "CARLOS_REGION": "uk"}
+	a := &fixedAdmission{group: true, launch: &groupadmission.Launch{Group: "carlos-dev-uk-group"}}
+	calls := 0
+	clockErr := error(nil)
+	m := admissionMetricsFromEnv(func(k string) string { return env[k] }, a, func(string, string) (roleRegionConfig, error) { return roleRegionConfig{RegionCode: "uk"}, nil }, func(context.Context) (time.Duration, error) { calls++; return 1250 * time.Millisecond, clockErr })
+	if m == nil {
+		t.Fatal("group metrics were not armed")
+	}
+	put := &fakePutter{}
+	w := memwatch{admission: m, put: put, instanceID: "i-group", mem: func() (*int64, *int64) { a, b := int64(1000), int64(140); return &a, &b }, pressure: func() (string, error) { return "some avg60=7.5", nil }, logf: func(string, ...any) {}}
+	now := time.Unix(1793745600, 0)
+	for step := 0; step < 4; step++ {
+		if step == 1 {
+			a.state.Observe(groupadmission.Facts{EnvLoaded: true, Reconciled: true, RolePublished: true, TerminationStarted: true})
+			if err := a.state.Admit(t.Context(), nil, nil, func() bool { return true }); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if step == 2 {
+			clockErr = errors.New("clock unavailable")
+		}
+		if step == 3 {
+			clockErr = nil
+		}
+		w.tick(t.Context(), now)
+		in := put.calls[step]
+		memory := float64(140)
+		memory = memory / 1000 * 100
+		legacy := memwatchData("i-group", memory, 7.5, true, now)
+		if !reflect.DeepEqual(in.MetricData[:2], legacy.MetricData) {
+			t.Fatal("InstanceId metric bytes changed")
+		}
+		seen := map[string]float64{}
+		for _, d := range in.MetricData[2:] {
+			var ds []string
+			for _, v := range d.Dimensions {
+				ds = append(ds, *v.Name+"="+*v.Value)
+			}
+			seen[*d.MetricName+":"+strings.Join(ds, ",")] = *d.Value
+			if !d.Timestamp.Equal(now) {
+				t.Fatal("timestamp changed")
+			}
+		}
+		admitted := float64(0)
+		if step > 0 {
+			admitted = 1
+		}
+		want := map[string]float64{
+			"Admitted:Deployment=dev-platform,Region=uk":                                     admitted,
+			"MemAvailablePercent:AutoScalingGroupName=carlos-dev-uk-group":                   memory,
+			"Admitted:AutoScalingGroupName=carlos-dev-uk-group":                              admitted,
+			"ClockSamplePresent:AutoScalingGroupName=carlos-dev-uk-group":                    1,
+			"ClockSamplePresent:AutoScalingGroupName=carlos-dev-uk-group,InstanceId=i-group": 1,
+		}
+		if step == 2 {
+			want["ClockSamplePresent:AutoScalingGroupName=carlos-dev-uk-group"] = 0
+			want["ClockSamplePresent:AutoScalingGroupName=carlos-dev-uk-group,InstanceId=i-group"] = 0
+		} else {
+			want["ClockOffsetSeconds:Deployment=dev-platform,Region=uk"] = 1.25
+			want["ClockOffsetSeconds:AutoScalingGroupName=carlos-dev-uk-group"] = 1.25
+			want["ClockOffsetSeconds:AutoScalingGroupName=carlos-dev-uk-group,InstanceId=i-group"] = 1.25
+		}
+		if !reflect.DeepEqual(seen, want) {
+			t.Fatalf("step %d metrics=%v want=%v", step, seen, want)
+		}
+	}
+	if len(put.calls) != 4 || calls != 4 {
+		t.Fatalf("puts=%d clock=%d", len(put.calls), calls)
+	}
+}
+
+func TestGroupAlarmProducers(t *testing.T) {
+	b, err := os.ReadFile("../../infra/modules/region-host/group_alarms.tf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{`"group_capacity"`, `"group_memory"`, `"group_clock"`, `"group_clock_missing"`, `"group_launch_failed"`} {
+		if !strings.Contains(string(b), name) {
+			t.Errorf("missing producer-backed alarm %s", name)
+		}
+	}
+	if strings.Contains(string(b), `metric_name = "EligibleBoxes"`) {
+		t.Fatal("P2b has no producer yet")
+	}
+	testGroupMetricsBatch(t)
+}
+
+func TestGroupMetricsRequireVerifiedLaunch(t *testing.T) {
+	env := map[string]string{"CARLOS_GROUP_ADMISSION": "1", "CARLOS_GROUP_NAME": "untrusted-shell-name", "CARLOS_DEPLOYMENT_BUCKET": "dev-platform"}
+	if m := admissionMetricsFromEnv(func(k string) string { return env[k] }, &fixedAdmission{group: true}, func(string, string) (roleRegionConfig, error) { return roleRegionConfig{RegionCode: "ie"}, nil }, nil); m != nil {
+		t.Fatal("environment name replaced missing verified launch")
+	}
+}
+func TestGroupMemberDiagnosticEvidence(t *testing.T) {
+	now := time.Now()
+	offset := 100 * time.Millisecond
+	low := groupadmission.Observation{At: now, Admitted: true}
+	healthy := groupadmission.Observation{At: now, Admitted: true, ClockOffset: &offset}
+	for _, recovered := range []bool{false, true} {
+		if recovered {
+			low.ClockOffset = &offset
+		}
+		samples := append(groupMetricData(low, "g", "i-low", 14), groupMetricData(healthy, "g", "i-high", 90)...)
+		minMemory, minPresent := 100.0, 1.0
+		memberPresence := map[string]float64{}
+		offsets := map[string]bool{}
+		for _, d := range samples {
+			if len(d.Dimensions) == 1 {
+				switch *d.MetricName {
+				case "MemAvailablePercent":
+					minMemory = min(minMemory, *d.Value)
+				case "ClockSamplePresent":
+					minPresent = min(minPresent, *d.Value)
+				}
+			} else {
+				iid := *d.Dimensions[1].Value
+				switch *d.MetricName {
+				case "ClockSamplePresent":
+					memberPresence[iid] = *d.Value
+				case "ClockOffsetSeconds":
+					offsets[iid] = true
+				}
+			}
+		}
+		if minMemory != 14 || memberPresence["i-high"] != 1 || offsets["i-low"] != recovered {
+			t.Fatal("lost member evidence", memberPresence, offsets)
+		}
+		want := 0.0
+		if recovered {
+			want = 1
+		}
+		if minPresent != want || memberPresence["i-low"] != want {
+			t.Fatal("clock recovery/unknown", minPresent, memberPresence)
+		}
+		// An entirely absent iid has no evidence. A healthy aggregate cannot
+		// establish this check: the operator must compare actual membership.
+		if _, exists := memberPresence["i-silent"]; exists {
+			t.Fatal("fabricated silent member evidence")
+		}
+	}
+}

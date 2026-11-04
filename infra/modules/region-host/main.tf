@@ -12,6 +12,7 @@
 data "aws_region" "current" {}
 
 data "aws_ami" "debian_arm64" {
+  count       = var.mode == "fixed" ? 1 : 0
   most_recent = true
   owners      = [var.ami_owner]
   filter {
@@ -73,6 +74,7 @@ locals {
 }
 
 resource "aws_security_group" "host" {
+  count       = var.mode == "fixed" ? 1 : 0
   name        = var.name
   description = var.sg_description
   # Null = the region's default VPC, which is what this module did before it
@@ -137,6 +139,24 @@ resource "aws_security_group" "host" {
 }
 
 resource "aws_iam_role" "host" {
+  lifecycle {
+    precondition {
+      condition = var.mode == "fixed" ? (var.group_config == null && length(var.group_zones) == 0 && var.group_ingress == null) : (
+        can(regex("^vpc-[0-9a-f]{17}$", var.vpc_id)) && var.subnet_id == null && var.group_config != null &&
+        var.root_volume_size >= 1 && floor(var.root_volume_size) == var.root_volume_size &&
+        var.user_data == "" && var.ssm_parameter_arn == "" &&
+        (var.group_ingress == null || alltrue([for zone in var.group_zones : zone.allocation_id != null])) &&
+        !var.relay && length(var.extra_ingress) == 0 && !var.enable_cost_explorer &&
+        var.console_mail_from == "" && var.console_mail_region == "" &&
+        var.store_bucket_prefix == "" && !var.store_scanning &&
+        var.scope_ssm_parameter_reads && var.deny_release_key_reads &&
+        (length(var.steering_zone_ids) == 0 || length(var.steering_record_names) > 0) &&
+        can(regex("^[a-zA-Z][a-zA-Z0-9-]{0,22}$", var.name)) &&
+        can(regex("^[a-zA-Z][a-zA-Z0-9-]{0,63}$", var.iam_name))
+      )
+      error_message = "group mode requires an explicit VPC and group configuration, scoped SSM and steering, and no fixed subnet, custom user data, relay, or console settings"
+    }
+  }
   name = var.iam_name
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
@@ -153,7 +173,7 @@ resource "aws_iam_role" "host" {
 resource "aws_iam_role_policy" "host_buckets" {
   name = "${var.iam_name}-buckets"
   role = aws_iam_role.host.id
-  policy = jsonencode({
+  policy = local.group_enabled ? jsonencode({ Version = "2012-10-17", Statement = local.group_bucket_statements }) : jsonencode({
     Version = "2012-10-17"
     # The two sibling-staging statement groups (instance-move spec, issue
     # #331) are appended only when sibling_staging_arns is non-empty:
@@ -263,7 +283,7 @@ resource "aws_iam_role_policy" "host_route53" {
       {
         Effect   = "Allow"
         Action   = ["route53:ChangeResourceRecordSets"]
-        Resource = [for z in var.route53_zone_ids : "arn:aws:route53:::hostedzone/${z}"]
+        Resource = [for z in var.route53_zone_ids : "arn:${local.group_enabled ? data.aws_partition.current[0].partition : "aws"}:route53:::hostedzone/${z}"]
         # The box may touch ONLY _acme-challenge TXT records, and only via the
         # two operations the edge issues (UPSERT in present, DELETE in cleanup).
         # Without these conditions a zone grant is the whole zone — apex, MX,
@@ -281,7 +301,7 @@ resource "aws_iam_role_policy" "host_route53" {
       {
         Effect   = "Allow"
         Action   = ["route53:GetChange"]
-        Resource = "arn:aws:route53:::change/*"
+        Resource = "arn:${local.group_enabled ? data.aws_partition.current[0].partition : "aws"}:route53:::change/*"
       },
       {
         Effect   = "Allow"
@@ -324,7 +344,7 @@ resource "aws_iam_role_policy" "host_steering" {
         #     through a CNAME in the customer's own zone.
         Effect   = "Allow"
         Action   = ["route53:ChangeResourceRecordSets"]
-        Resource = [for z in var.steering_zone_ids : "arn:aws:route53:::hostedzone/${z}"]
+        Resource = [for z in var.steering_zone_ids : "arn:${local.group_enabled ? data.aws_partition.current[0].partition : "aws"}:route53:::hostedzone/${z}"]
         Condition = merge(
           {
             "ForAllValues:StringEquals" = {
@@ -345,7 +365,7 @@ resource "aws_iam_role_policy" "host_steering" {
         # decoration on this action, which is worse than saying so here.
         Effect   = "Allow"
         Action   = ["route53:ListResourceRecordSets"]
-        Resource = [for z in var.steering_zone_ids : "arn:aws:route53:::hostedzone/${z}"]
+        Resource = [for z in var.steering_zone_ids : "arn:${local.group_enabled ? data.aws_partition.current[0].partition : "aws"}:route53:::hostedzone/${z}"]
       },
       {
         # Health checks are NOT zone-scoped and Route53 supports NO
@@ -377,7 +397,7 @@ resource "aws_iam_role_policy" "host_steering" {
           # ListTagsForResource grants it nothing.
           "route53:ListTagsForResources",
         ]
-        Resource = "arn:aws:route53:::healthcheck/*"
+        Resource = "arn:${local.group_enabled ? data.aws_partition.current[0].partition : "aws"}:route53:::healthcheck/*"
       },
     ]
   })
@@ -431,7 +451,7 @@ resource "aws_iam_role_policy" "host_metrics" {
 # whose recovery path is the thing that just broke.
 resource "aws_iam_role_policy_attachment" "host_ssm" {
   role       = aws_iam_role.host.name
-  policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
+  policy_arn = "arn:${local.group_enabled ? data.aws_partition.current[0].partition : "aws"}:iam::aws:policy/AmazonSSMManagedInstanceCore"
 }
 
 # ...and the hole that comes with it, closed.
@@ -468,7 +488,7 @@ resource "aws_iam_role_policy" "host_ssm_parameter_scope" {
           "ssm:GetParameterHistory",
           "ssm:GetParametersByPath",
         ]
-        NotResource = [var.ssm_parameter_arn]
+        NotResource = local.group_enabled ? local.group_parameter_arns : [var.ssm_parameter_arn]
       },
     ]
   })
@@ -511,17 +531,17 @@ resource "aws_iam_role_policy" "host_release_key_deny" {
           "ssm:GetParameters",
           "ssm:GetParameterHistory",
         ]
-        Resource = "arn:aws:ssm:*:${data.aws_caller_identity.current.account_id}:parameter/carlos/release-key"
+        Resource = "arn:${local.group_enabled ? data.aws_partition.current[0].partition : "aws"}:ssm:*:${data.aws_caller_identity.current.account_id}:parameter/carlos/release-key"
       },
       {
         Sid    = "DenyReleaseKeyAncestorPathReads"
         Effect = "Deny"
         Action = "ssm:GetParametersByPath"
         Resource = [
-          "arn:aws:ssm:*:${data.aws_caller_identity.current.account_id}:parameter/carlos",
-          "arn:aws:ssm:*:${data.aws_caller_identity.current.account_id}:parameter/carlos/",
-          "arn:aws:ssm:*:${data.aws_caller_identity.current.account_id}:parameter",
-          "arn:aws:ssm:*:${data.aws_caller_identity.current.account_id}:parameter/",
+          "arn:${local.group_enabled ? data.aws_partition.current[0].partition : "aws"}:ssm:*:${data.aws_caller_identity.current.account_id}:parameter/carlos",
+          "arn:${local.group_enabled ? data.aws_partition.current[0].partition : "aws"}:ssm:*:${data.aws_caller_identity.current.account_id}:parameter/carlos/",
+          "arn:${local.group_enabled ? data.aws_partition.current[0].partition : "aws"}:ssm:*:${data.aws_caller_identity.current.account_id}:parameter",
+          "arn:${local.group_enabled ? data.aws_partition.current[0].partition : "aws"}:ssm:*:${data.aws_caller_identity.current.account_id}:parameter/",
         ]
       },
     ]
@@ -534,13 +554,14 @@ resource "aws_iam_instance_profile" "host" {
 }
 
 resource "aws_instance" "host" {
-  ami           = data.aws_ami.debian_arm64.id
+  count         = var.mode == "fixed" ? 1 : 0
+  ami           = data.aws_ami.debian_arm64[0].id
   instance_type = var.instance_type
   # Null = the default VPC's default subnet, EC2's own behaviour and this
   # module's original one. The security group's precondition guarantees this
   # is only null when a default VPC exists to hold it.
   subnet_id                   = var.subnet_id
-  vpc_security_group_ids      = [aws_security_group.host.id]
+  vpc_security_group_ids      = [aws_security_group.host[0].id]
   iam_instance_profile        = aws_iam_instance_profile.host.name
   user_data                   = var.user_data
   user_data_replace_on_change = false
@@ -578,15 +599,16 @@ resource "aws_instance" "host" {
 }
 
 resource "aws_eip" "host" {
+  count    = var.mode == "fixed" ? 1 : 0
   domain   = "vpc"
-  instance = aws_instance.host.id
+  instance = aws_instance.host[0].id
   tags     = { Name = var.name }
 }
 
 # HA ladder rung 0 (2026-08-12 spec): system-status failure recovers the
 # instance onto healthy hardware, keeping instance id, EIP and volumes.
 resource "aws_cloudwatch_metric_alarm" "host_auto_recover" {
-  count               = var.enable_auto_recovery ? 1 : 0
+  count               = var.mode == "fixed" && var.enable_auto_recovery ? 1 : 0
   alarm_name          = "${var.name}-auto-recover"
   alarm_description   = "EC2 system-status-check failure — auto-recovers ${var.name} onto healthy hardware."
   namespace           = "AWS/EC2"
@@ -598,7 +620,7 @@ resource "aws_cloudwatch_metric_alarm" "host_auto_recover" {
   comparison_operator = "GreaterThanOrEqualToThreshold"
   alarm_actions       = ["arn:aws:automate:${data.aws_region.current.region}:ec2:recover"]
   dimensions = {
-    InstanceId = aws_instance.host.id
+    InstanceId = aws_instance.host[0].id
   }
   tags = { Name = "${var.name}-auto-recover" }
 }
@@ -627,7 +649,7 @@ resource "aws_sns_topic_subscription" "alerts_email" {
 }
 
 resource "aws_cloudwatch_metric_alarm" "host_memory_low" {
-  count               = var.alerts_email != "" ? 1 : 0
+  count               = var.mode == "fixed" && var.alerts_email != "" ? 1 : 0
   alarm_name          = "${var.name}-memory-low"
   alarm_description   = "MemAvailable below 15% for 3 minutes on ${var.name} — a tenant is eating the box; see the memory-pressure spec §4 for what to look at."
   namespace           = "Carlos/Host"
@@ -642,7 +664,7 @@ resource "aws_cloudwatch_metric_alarm" "host_memory_low" {
   alarm_actions       = [aws_sns_topic.alerts[0].arn]
   ok_actions          = [aws_sns_topic.alerts[0].arn]
   dimensions = {
-    InstanceId = aws_instance.host.id
+    InstanceId = aws_instance.host[0].id
   }
   tags = { Name = "${var.name}-memory-low" }
 }

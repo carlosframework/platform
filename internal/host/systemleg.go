@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"time"
 
+	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/version"
 )
@@ -38,7 +39,11 @@ type systemLeg struct {
 	fetchTo func(ctx context.Context, key, dst, wantSHA256 string) error
 	logf    func(format string, args ...any)
 
-	pending *systemPending
+	readers         func() edgesfile.ReaderSnapshot
+	namesRelease    namesReleasePin
+	readerRefusedAt time.Time
+	groupObserved   bool
+	pending         *systemPending
 	// backoff is ONE retry ladder for everything that can go wrong after the
 	// deadline — an unreachable store on the fetch, an unwritable /data on
 	// the request, and root's own "deferred" — because they are all the same
@@ -71,6 +76,9 @@ type systemPending struct {
 const systemObserveEvery = time.Hour
 
 func newSystemLeg(store release.Store, pub ed25519.PublicKey, getenv func(string) string, dataDir, optDir string) *systemLeg {
+	if groupReferenced(getenv) || groupMarkerPresent("/etc") {
+		return nil
+	}
 	channel, invalid := systemChannel(getenv)
 	l := &systemLeg{
 		store: store, pub: pub, channel: channel,
@@ -81,7 +89,8 @@ func newSystemLeg(store release.Store, pub ed25519.PublicKey, getenv func(string
 		fetchTo: func(ctx context.Context, key, dst, wantSHA256 string) error {
 			return release.FetchToFile(ctx, store, key, dst, systemArtifactLimit, wantSHA256)
 		},
-		logf: log.Printf,
+		logf:         log.Printf,
+		namesRelease: firstNames2Release,
 	}
 	// Once, here at arming, rather than on every tick that reads the value.
 	if invalid != "" {
@@ -185,6 +194,13 @@ func (l *systemLeg) tick(ctx context.Context, now time.Time) {
 		}
 	}
 	if now.Before(p.deadline) || now.Before(l.backoffUntil) {
+		return
+	}
+	if l.readers != nil && !l.groupReaderTargetAllowed(p, now) {
+		if l.readerRefusedAt.IsZero() || now.Sub(l.readerRefusedAt) >= time.Minute {
+			l.printf("agent: system update %s refused: group boxes may still publish names, and the target release is not known to read them", p.version)
+			l.readerRefusedAt = now
+		}
 		return
 	}
 	if !p.requested {
@@ -302,4 +318,40 @@ func (l *systemLeg) forget(version string) {
 	if validSystemVersion(version) {
 		os.RemoveAll(filepath.Dir(systemCachePath(l.dataDir, version)))
 	}
+}
+
+// firstNames2Release is deliberately unprepared. Release preparation pins the
+// first tag and independently verified artifact SHA-256s by platform here.
+// Add verified later/local/upload artifacts explicitly; a caller-supplied
+// version, even above FirstRelease, never grants reader capability.
+type namesReleasePin struct {
+	FirstRelease string
+	Digests      map[string][]string
+}
+
+var firstNames2Release = namesReleasePin{}
+
+func (l *systemLeg) groupReaderTargetAllowed(p *systemPending, now time.Time) bool {
+	s := l.readers()
+	hasGroup := s.HasGroupNamespace()
+	l.groupObserved = l.groupObserved || s.GroupObserved || hasGroup
+	if !l.groupObserved {
+		return true
+	}
+	if !s.Fresh(now) {
+		return false
+	}
+	if !hasGroup {
+		return true
+	}
+	floor, pinned := release.ParseReleaseVersion(l.namesRelease.FirstRelease)
+	if !pinned || release.BelowFloor(p.version, floor) {
+		return false
+	}
+	for _, digest := range l.namesRelease.Digests[l.platform] {
+		if len(digest) == 64 && digest == p.artifact.SHA256 {
+			return true
+		}
+	}
+	return false
 }

@@ -34,6 +34,7 @@ type departureSQSTransport struct {
 	queue, body              string
 	attrs, receives, deletes int
 	ready                    chan struct{}
+	redeliver                bool
 }
 
 func (q *departureSQSTransport) Do(r *http.Request) (*http.Response, error) {
@@ -53,7 +54,8 @@ func (q *departureSQSTransport) Do(r *http.Request) (*http.Response, error) {
 			return nil, fmt.Errorf("queue_contract")
 		}
 		q.receives++
-		if q.receives == 1 {
+		if q.receives == 1 || q.redeliver {
+			q.redeliver = false
 			if q.body != "" {
 				raw, _ := json.Marshal(map[string]any{"Messages": []map[string]string{{"MessageId": "event", "ReceiptHandle": q.queue, "Body": q.body}}})
 				body = string(raw)
@@ -115,7 +117,8 @@ func TestHADepartureProductionWiring(t *testing.T) {
 	t.Run("two_fixed_receivers", testDepartureTwoQueueImporters)
 }
 
-func testDepartureWiringImport(t *testing.T) {
+func testDepartureWiringImport(t *testing.T) { testDepartureWiringImportMode(t, false) }
+func testDepartureWiringImportMode(t *testing.T, group bool) {
 	t.Cleanup(lease.ProcessStateForTest())
 	previous := metricsDepartures.Load()
 	t.Cleanup(func() { metricsDepartures.Store(previous) })
@@ -191,6 +194,50 @@ func testDepartureWiringImport(t *testing.T) {
 	fx.PutLock("instances/"+rt.Host, marker)
 	q := &departureSQSTransport{queue: "receiver-self", body: string(terminationHint("i-1123456789abcdef0"))}
 	a.MakeQueue = func(ctx context.Context) (hadeparture.Queue, error) { return q.open(ctx, departureCloud(a.Self)) }
+	var admission *fixedAdmission
+	if group {
+		// B receives the shared receipt first, but may only journal it.
+		b, _, _ := departureArmFixture(t)
+		bGate := readyGroupAdmission(t)
+		b.Admitted = bGate.startAllowed
+		b.BeginWork = bGate.beginDepartureWork
+		b.MakeQueue = func(ctx context.Context) (hadeparture.Queue, error) { return q.open(ctx, departureCloud(b.Self)) }
+		bc, bl, e := armHADepartures(t.Context(), b)
+		if e != nil {
+			t.Fatal(e)
+		}
+		select {
+		case <-bl.Started():
+		case <-time.After(3 * time.Second):
+			t.Fatal("closed B did not journal")
+		}
+		if _, e = bc.ScanPass(t.Context()); e != nil {
+			t.Fatal(e)
+		}
+		if _, e = bc.cfg.Adopt(t.Context(), provision.DepartureHost{Host: rt.Host}, registry.HADeparture{}, hafresh.View{}); e == nil {
+			t.Fatal("closed B imported")
+		}
+		_, _, deleted := q.counts()
+		if deleted != 0 {
+			t.Fatal("closed B acknowledged")
+		}
+		pending, e := b.Registry.PendingTerminations(t.Context(), time.Now().Add(time.Hour), 10)
+		if e != nil || len(pending) != 1 {
+			t.Fatal("B lost durable hint", pending, e)
+		}
+		// Failed B stops without importing or acknowledging. Visibility expiry
+		// makes the SAME shared queue message available to C.
+		bGate.Close()
+		if e = bl.Stop(t.Context()); e != nil {
+			t.Fatal(e)
+		}
+		q.mu.Lock()
+		q.redeliver = true
+		q.mu.Unlock()
+		admission = readyGroupAdmission(t)
+		a.Admitted = admission.startAllowed
+		a.BeginWork = admission.beginDepartureWork
+	}
 	c, life, err := armHADepartures(t.Context(), a)
 	if err != nil {
 		t.Fatal(err)
@@ -199,6 +246,17 @@ func testDepartureWiringImport(t *testing.T) {
 	case <-life.Started():
 	case <-time.After(3 * time.Second):
 		t.Fatal("real queue adapter failed startup")
+	}
+	if group {
+		_, _, deleted := q.counts()
+		if deleted != 0 {
+			t.Fatal("closed C acknowledged")
+		}
+		admission.setLifecycle(life)
+		admission.tick(t.Context())
+		if !admission.startAllowed() {
+			t.Fatal("C not admitted")
+		}
 	}
 	if err = life.Stop(context.Background()); err != nil {
 		t.Fatal(err)
@@ -275,8 +333,17 @@ func testDepartureWiringImport(t *testing.T) {
 	if _, err = a.Registry.MarkTimerFired(rt.Host, "reminder", "original", due, "ok", 0, 0, 0, 0); err != nil {
 		t.Fatal(err)
 	}
+	if group {
+		admission.Close()
+	}
 	if err = c.record(t.Context(), hadeparture.Message{ID: "duplicate", Receipt: q.queue, Body: terminationHint(obs.Box.InstanceID)}); err != nil {
 		t.Fatal(err)
+	}
+	if group {
+		_, _, deleted := q.counts()
+		if deleted != 1 {
+			t.Fatal("closed completed replay acknowledged")
+		}
 	}
 	timer, err = a.Registry.GetTimer(rt.Host, "reminder")
 	if err != nil || timer.NextAt != 0 {

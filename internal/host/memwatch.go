@@ -112,7 +112,7 @@ func memwatchLoop() {
 	// creates each box's alarm in the box's region, so three alarms would
 	// have watched an empty namespace forever. IMDS placement wins; "" (not
 	// on EC2) keeps the chain's answer.
-	cfg = memwatchAWSConfig(cfg, readPlacementRegion())
+	cfg = groupMetricsAWSConfig(cfg, readPlacementRegion(), groupReferenced(os.Getenv))
 	id, err := imdsInstanceID()
 	if err != nil {
 		log.Printf("agent: memwatch disabled: instance id: %v", err)
@@ -129,7 +129,7 @@ func memwatchLoop() {
 		return readChronyTracking(ctx, exec.CommandContext)
 	})
 	if os.Getenv("CARLOS_GROUP_ADMISSION") == "1" && w.admission == nil {
-		log.Print("memwatch: admission metrics are disabled. fixed admission, CARLOS_DEPLOYMENT_BUCKET and a valid region configuration are required")
+		log.Print("memwatch: admission metrics are disabled; group boxes require admission state, a deployment bucket, region configuration, and a verified launch binding")
 	}
 	log.Printf("agent: memwatch armed (%s in %s, every %s, instance %s)", memwatchNamespace, cfg.Region, memwatchPeriod, id)
 	for now := range time.Tick(memwatchPeriod) {
@@ -160,6 +160,9 @@ func (w *memwatch) tick(ctx context.Context, now time.Time) {
 			w.logf("memwatch: clock reading unavailable for this box: %v", err)
 		}
 		input.MetricData = append(input.MetricData, admissionMetricData(observation)...)
+		if w.admission.group != "" {
+			input.MetricData = append(input.MetricData, groupMetricData(observation, w.admission.group, w.instanceID, availPct)...)
+		}
 	}
 	_, err := w.put.PutMetricData(ctx, input)
 	switch {

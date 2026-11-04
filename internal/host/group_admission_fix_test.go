@@ -76,9 +76,19 @@ func openAdmission(t *testing.T, a *fixedAdmission) {
 		t.Fatal("admission did not open")
 	}
 }
-func TestPreAdmissionAgentWiring(t *testing.T) {
+func TestPreAdmissionAgentWiring(t *testing.T)      { testPreAdmissionAgentWiring(t, false) }
+func TestGroupPreAdmissionAgentWiring(t *testing.T) { testPreAdmissionAgentWiring(t, true) }
+func testPreAdmissionAgentWiring(t *testing.T, group bool) {
 	_, svc, b, rt := admissionWorkerFixture(t)
 	a := newFixedAdmission(admissionEnv, admissionHealth())
+	if group {
+		a = readyGroupAdmission(t)
+		a.completer = groupCompleteFunc(func(context.Context, groupadmission.Launch) error {
+			t.Error("completion with facts withheld")
+			return nil
+		})
+		a.tick(t.Context())
+	}
 	eb := &activator.ExecBackend{ConfigGate: func(context.Context, registry.Route) error { return errors.New("unexpected backend work") }}
 	opt := wireAgentAdmission(a, svc, eb, func() hadeparture.Lifecycle {
 		if svc.TenantAdmitted() {

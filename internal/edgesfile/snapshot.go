@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/carlosframework/platform/internal/boxchoice"
+	"github.com/carlosframework/platform/internal/lbhealth"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
 )
@@ -304,4 +306,100 @@ func LiveSnapshot(ctx context.Context, s release.Store, now time.Time) (boxchoic
 		return boxchoice.Snapshot{}, err
 	}
 	return snap.BoxChoice(), nil
+}
+
+// NamesCapability is the closed-namespace reader protocol, independent of HA mode.
+const NamesCapability = "names-2"
+
+// ReaderSnapshot projects the complete cached deployment fold, before any
+// serving, address, pool or region filter. KnownReaders is an optional inventory
+// from the serialized deployment preflight; new unpublished group launches are
+// excluded from that inventory only after their launch digest is verified.
+type ReaderSnapshot struct {
+	// GroupObserved is latched in agent-owned memory by the deployment fold.
+	// It survives failed reads and disappearance; only a complete retirement
+	// readback permits an old target afterwards. It is never root authority.
+	GroupObserved bool
+	Self          string
+	Files         []PlacementView
+	KnownReaders  []string
+	Complete      bool
+	CheckedAt     time.Time
+}
+
+func (s ReaderSnapshot) Fresh(now time.Time) bool {
+	if !s.Complete || s.CheckedAt.IsZero() || now.Before(s.CheckedAt) || now.Sub(s.CheckedAt) > lbhealth.RefreshWindow {
+		return false
+	}
+	seen := map[string]bool{}
+	for _, f := range s.Files {
+		if f.Box == "" || f.Key != Key(f.Box) || seen[f.Box] {
+			return false
+		}
+		seen[f.Box] = true
+	}
+	for _, ref := range s.KnownReaders {
+		if ref != s.Self && !seen[ref] {
+			return false
+		}
+	}
+	return true
+}
+
+// GroupReadersReady is shared by first publication and launch/maintenance
+// admission. Self is the running names-2 build, not its previous edges file.
+// Silence never removes a publisher from this inventory.
+func GroupReadersReady(s ReaderSnapshot, self string, now time.Time) bool {
+	s.Self = self
+	if self == "" || !s.Fresh(now) {
+		return false
+	}
+	seen := map[string]bool{self: true}
+	for _, f := range s.Files {
+		if f.Box == "" || f.Key != Key(f.Box) || seen[f.Box] && f.Box != self {
+			return false
+		}
+		seen[f.Box] = true
+		if f.Box == self {
+			continue
+		}
+		if !slices.Contains(f.Capabilities, NamesCapability) {
+			return false
+		}
+	}
+	for _, ref := range s.KnownReaders {
+		if !seen[ref] {
+			return false
+		}
+	}
+	return true
+}
+
+// HasGroupNamespace includes empty booting publishers and retained names in
+// undialable, draining, or silent files. Fixed labels may also start with g-.
+func (s ReaderSnapshot) HasGroupNamespace() bool {
+	for _, f := range s.Files {
+		if IsGroupReference(f.Box) || IsGroupReference(strings.TrimSuffix(strings.TrimPrefix(f.Key, Prefix), ".json")) {
+			return true
+		}
+	}
+	for _, ref := range s.KnownReaders {
+		if IsGroupReference(ref) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsGroupReference matches groupReferenceOf's g- plus twenty lowercase hex digits.
+func IsGroupReference(ref string) bool {
+	if len(ref) != 22 || !strings.HasPrefix(ref, "g-") {
+		return false
+	}
+	for _, c := range ref[2:] {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
 }

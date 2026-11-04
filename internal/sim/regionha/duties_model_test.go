@@ -7,6 +7,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/boxid"
+	"github.com/carlosframework/platform/internal/groupadmission"
 	"github.com/carlosframework/platform/internal/hadeparture"
 	"github.com/carlosframework/platform/internal/hafresh"
 	hostpkg "github.com/carlosframework/platform/internal/host"
@@ -44,6 +45,9 @@ type dutyScan struct {
 	receiptUntil          int
 }
 type dutyBox struct {
+	hints                    map[int]int
+	receipts                 int
+	admission                *groupadmission.State
 	self                     hafresh.Self
 	alive, running           bool
 	pools                    []string
@@ -162,6 +166,19 @@ func (d *dutyWorld) tick() {
 			continue
 		}
 		d.refresh(b)
+		if b.admission != nil && !b.admission.Admitted() {
+			if b.hints == nil {
+				b.hints = map[int]int{}
+			}
+			for _, dead := range d.order {
+				if !d.lostEvent && d.now >= b.hints[dead] {
+					b.hints[dead] = d.now + 4
+					b.receipts++
+					d.parent.event("group-closed-receive")
+				}
+			}
+			continue
+		}
 		for _, dead := range d.order {
 			age := d.now-d.dead[dead] >= 31
 			event := !d.lostEvent && on("ignore-termination-event")
@@ -172,7 +189,7 @@ func (d *dutyWorld) tick() {
 				d.enroll(b, dead)
 			}
 		}
-		if !b.running {
+		if !b.running || b.admission != nil && !b.admission.Admitted() {
 			continue
 		}
 		// Rotate fairly, including permanently blocked departures.
@@ -645,7 +662,7 @@ func runDutyScenario(w *world, scenario string, seed int64) {
 	if scenario == "coverage" {
 		for _, b := range d.boxes {
 			if b.alive {
-				if !b.running {
+				if !b.running || b.admission != nil && !b.admission.Admitted() {
 					d.fail("coverage stopped consumer")
 				}
 				if peer := b.scans[1]; peer == nil || peer.scanned == 0 {

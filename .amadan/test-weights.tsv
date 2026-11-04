@@ -251,3 +251,8 @@ github.com/carlosframework/platform/internal/host	TestPlan14FenceViewDeadline	0.
 github.com/carlosframework/platform/internal/host	TestPlan14ProofBindingProvenance	0.25
 github.com/carlosframework/platform/internal/host	TestRecoverCensusDeadlineReachesTheSignedBinaryProof	0.25
 github.com/carlosframework/platform/internal/host	TestRelocationInstallPublishesAndReadsUnderTheHeldStageLock	0.25
+github.com/carlosframework/platform/internal/host	TestAdmissionFixedDepartureAck	0.26
+github.com/carlosframework/platform/internal/host	TestGroupBootRequestBudget	4.64
+github.com/carlosframework/platform/internal/host	TestGroupDepartureAdmission	0.26
+github.com/carlosframework/platform/internal/host	TestGroupReadersReady	1.02
+github.com/carlosframework/platform/internal/host	TestSystemLegGroupReaderRollback	0.45

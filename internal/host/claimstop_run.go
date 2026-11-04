@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/demo"
+	"github.com/carlosframework/platform/internal/hairpin"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/moves"
@@ -19,6 +21,31 @@ import (
 )
 
 func RunInstanceControl(args []string) {
+	if len(args) == 1 && args[0] == "--group-hairpin-verify-identity" {
+		if os.Geteuid() != 0 {
+			log.Fatal(fmt.Errorf("%w: identity verification requires root", hairpin.ErrConfig))
+		}
+		if err := hairpin.VerifyIdentity(); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	if len(args) == 1 && args[0] == "--group-hairpin-install" {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		if err := instancectl.InstallDormantGroupHairpin(ctx); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	if len(args) == 1 && args[0] == "--group-hairpin-reset" {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		if err := instancectl.ClearGroupHairpin(ctx); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	cfg, err := demo.BoxConfig(os.Getenv)
 	if err != nil || cfg.BoxMode() && hostwrite.Enabled(os.Getenv) {
 		log.Fatal("instance-control: demo box configuration refused")

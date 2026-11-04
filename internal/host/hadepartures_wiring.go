@@ -30,6 +30,8 @@ const departureBindingsEnv = "CARLOS_HA_FIXED_BOX_IDENTITIES"
 var boxDepartureInventory = &provision.DepartureInventory{}
 
 type departureArm struct {
+	Admitted   func() bool
+	BeginWork  func(context.Context) (context.Context, func(), bool)
 	Getenv     func(string) string
 	Registry   *registry.Registry
 	Service    *activator.Service
@@ -51,6 +53,9 @@ func armHADepartures(ctx context.Context, a departureArm) (*Controller, hadepart
 	fail := func(stage string, err error) (*Controller, hadeparture.Lifecycle, error) {
 		log.Printf("Termination recovery has not started: %s.", stage)
 		return nil, nil, &hadeparture.InitError{Stage: stage, Err: err}
+	}
+	if groupReferenced(a.Getenv) && (a.Admitted == nil || a.BeginWork == nil) {
+		return fail("admission", errDepartureScope)
 	}
 	if a.Registry == nil || a.Service == nil || a.Backend == nil || a.Confirmer == nil || a.Inventory == nil || a.OpenStore == nil {
 		return fail("dependencies", errDepartureScope)
@@ -105,7 +110,7 @@ func armHADepartures(ctx context.Context, a departureArm) (*Controller, hadepart
 			return api, nil
 		}
 	}
-	c, err := NewController(DepartureConfig{Registry: a.Registry, OpenStore: a.OpenStore, NewReader: defaultDepartureReader, Prefix: func(host string) string { return activator.HibernatePrefix(a.Backend.Cfg.Prefix, host) }, Identities: repo, Confirmer: a.Confirmer, Cache: cache, ProofStore: a.ProofStore, Self: a.Self, DeploymentBucket: a.Getenv("CARLOS_DEPLOYMENT_BUCKET"), Inventory: func() provision.InventorySnapshot { return departureInventorySnapshot(a.Inventory) }, Policy: func() LocalPolicy {
+	c, err := NewController(DepartureConfig{Admitted: a.Admitted, BeginWork: a.BeginWork, Registry: a.Registry, OpenStore: a.OpenStore, NewReader: defaultDepartureReader, Prefix: func(host string) string { return activator.HibernatePrefix(a.Backend.Cfg.Prefix, host) }, Identities: repo, Confirmer: a.Confirmer, Cache: cache, ProofStore: a.ProofStore, Self: a.Self, DeploymentBucket: a.Getenv("CARLOS_DEPLOYMENT_BUCKET"), Inventory: func() provision.InventorySnapshot { return departureInventorySnapshot(a.Inventory) }, Policy: func() LocalPolicy {
 		return LocalPolicy{Scope: a.Self.Scope, Pools: provision.ParseBoxPools(a.Getenv("CARLOS_POOLS"))}
 	}, Invalidate: a.Service.InvalidateDutyHolder, PageIdentity: func(ctx context.Context, h registry.HAPendingTermination, code string) error {
 		return PageOperator(ctx, alerting.LevelWarning, "ha_departure_pending", fmt.Sprintf("code=%s account=%s region=%s iid=%s", code, h.Account, h.Region, h.IID))
@@ -183,6 +188,11 @@ func armHADepartures(ctx context.Context, a departureArm) (*Controller, hadepart
 	}
 	c.cfg.ValidateSuccessor = a.Service.AdoptionIdentity
 	c.cfg.Adopt = func(ctx context.Context, h provision.DepartureHost, d registry.HADeparture, v hafresh.View) (activator.AdoptResult, error) {
+		ctx, done, allowed := c.beginWork(ctx)
+		if !allowed {
+			return activator.Deferred, errDeparturePending
+		}
+		defer done()
 		rt, err := a.Registry.Get(h.Host)
 		if err != nil {
 			return activator.Deferred, err

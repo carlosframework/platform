@@ -83,10 +83,12 @@ func channelIdentityPath(optDir string) string {
 // pointer's store, and own hands a directory tree to the service user
 // (ownByService); both are seams for tests.
 type channelInstall struct {
-	a       *systemApplier
-	bucket  string
-	fetchTo func(ctx context.Context, s release.Store, key, dst, sha string) error
-	own     func(path string) error
+	expectedRelease string
+	group           bool
+	a               *systemApplier
+	bucket          string
+	fetchTo         func(ctx context.Context, s release.Store, key, dst, sha string) error
+	own             func(path string) error
 	// policy is --policy's file, byte for byte; nil without the flag.
 	policy []byte
 	// identity is --identity's file, byte for byte; set with policy and
@@ -130,6 +132,11 @@ func RunSystemInstallChannel(args []string) {
 		fmt.Fprintln(os.Stderr, installChannelNotRoot)
 		os.Exit(1)
 	}
+	group, err := loadGroupConfiguration(os.Getenv)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	channel, invalid := systemChannel(os.Getenv)
 	if invalid != "" {
 		fmt.Fprintln(os.Stderr, fmt.Sprintf("%s=%q is not a channel, so nothing was installed", systemChannelEnv, invalid))
@@ -141,6 +148,9 @@ func RunSystemInstallChannel(args []string) {
 		os.Exit(1)
 	}
 	in := newChannelInstall(channel, policy, identity)
+	if group != nil {
+		in.expectedRelease = group.Release
+	}
 	got, err := in.run(context.Background())
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -181,6 +191,11 @@ func newChannelInstall(channel string, policy, identity []byte) channelInstall {
 		own:      ownByService,
 		policy:   policy,
 		identity: identity,
+	}
+	if groupReferenced(os.Getenv) {
+		in.group = true
+		in.a.rootMoves = rootMovesFloorIdentity
+		in.a.openStore = openGroupInstallStore
 	}
 	if policy != nil {
 		in.a.rootMoves = rootMovesFloorIdentity
@@ -265,11 +280,15 @@ func (in channelInstall) run(ctx context.Context) (channelInstalled, error) {
 	if err := flockExclusiveNonblock(lock); err != nil {
 		return channelInstalled{}, fmt.Errorf("an update is running on this box, so nothing was installed: %w", err)
 	}
+	a.resetGroupMaintenance()
 	return in.install(ctx)
 }
 
 func (in channelInstall) install(ctx context.Context) (channelInstalled, error) {
 	a := in.a
+	if err := a.requireGroupInstall(); err != nil {
+		return channelInstalled{}, err
+	}
 	var pub ed25519.PublicKey
 	open := a.openStore
 	a.openStore = func(ctx context.Context) (release.Store, ed25519.PublicKey, error) {
@@ -298,6 +317,12 @@ func (in channelInstall) install(ctx context.Context) (channelInstalled, error) 
 	if !ok {
 		return got, fmt.Errorf("the %s channel names %s with no artifact for %s, so nothing was installed", a.channel, p.Current.Version, a.platform)
 	}
+	if err := a.groupInstallTarget(art.SHA256); err != nil {
+		return got, err
+	}
+	if in.group && in.expectedRelease != "" && in.expectedRelease != p.Current.ReleaseTag && in.expectedRelease != art.SHA256 {
+		return got, errGroupLaunch
+	}
 	// A box whose guard is armed takes releases only through an update.
 	guard := hostfloor.Disk{Dir: systemGuardDir(a.optDir), Bucket: in.bucket, PublicKey: pub}
 	if policy, _, err := guard.Load(); err == nil && policy.Mode != "unpublished" {
@@ -311,6 +336,14 @@ func (in channelInstall) install(ctx context.Context) (channelInstalled, error) 
 	}
 	if applied != nil && applied.Version != p.Current.Version {
 		return got, fmt.Errorf("this box already runs %s, so carlos system update installs its releases", applied.Version)
+	}
+	if in.group {
+		if policy != nil {
+			return got, errGroupLaunch
+		}
+		if _, required, err := a.rootMoves.read(); err != nil || required {
+			return got, errors.Join(errGroupLaunch, err)
+		}
 	}
 	wire, tag, err := in.checkFloor(ctx, p, art, pub, policy, policyFloor)
 	if err != nil {
@@ -333,7 +366,7 @@ func (in channelInstall) install(ctx context.Context) (channelInstalled, error) 
 		}
 	}
 	already := systemCacheHolds(systemBinaryPath(a.optDir), art.SHA256) && systemCacheHolds(systemPrevPath(a.optDir), art.SHA256) &&
-		systemCacheHolds(channelIdentityPath(a.optDir), hostfloor.Digest(wire))
+		((in.group && wire == nil) || systemCacheHolds(channelIdentityPath(a.optDir), hostfloor.Digest(wire)))
 	if applied != nil {
 		// applied.json is the last thing a run writes, so a box with one is
 		// either this install, complete, or a box an update has since
@@ -413,8 +446,10 @@ func (in channelInstall) install(ctx context.Context) (channelInstalled, error) 
 			return got, err
 		}
 	}
-	if err := hostfloor.Durable(channelIdentityPath(a.optDir), wire, 0o644); err != nil {
-		return got, err
+	if wire != nil {
+		if err := hostfloor.Durable(channelIdentityPath(a.optDir), wire, 0o644); err != nil {
+			return got, err
+		}
 	}
 	seen, err := readSystemSeen(a.optDir)
 	if err != nil {
@@ -453,6 +488,8 @@ func (in channelInstall) checkFloor(ctx context.Context, p *release.SystemPointe
 		if wire, tag, err = in.channelIdentity(ctx, s, p, art, pub); err != nil {
 			return nil, "", err
 		}
+	} else if in.group {
+		return in.checkGroupInstallFloor(ctx, p, art, pub)
 	} else {
 		raw, _, err := s.Get(ctx, hostfloor.Key)
 		if errors.Is(err, os.ErrNotExist) {
@@ -646,8 +683,10 @@ func (in channelInstall) refreshPrev(ctx context.Context, p *release.SystemPoint
 			return got, fmt.Errorf("%s does not hold %s after the copy", slot, p.Current.Version)
 		}
 	}
-	if err := hostfloor.Durable(channelIdentityPath(a.optDir), wire, 0o644); err != nil {
-		return got, err
+	if wire != nil {
+		if err := hostfloor.Durable(channelIdentityPath(a.optDir), wire, 0o644); err != nil {
+			return got, err
+		}
 	}
 	got.Replaced = replaced
 	return got, nil
@@ -677,4 +716,41 @@ func (in channelInstall) cacheDir(version string) error {
 		}
 	}
 	return nil
+}
+
+// Both halves are observed once. No-floor installation also requires the
+// operator's absent-expected setting in the protected root marker. A published
+// floor always wins; an unreadable half or torn publication cannot downgrade it.
+func (in channelInstall) checkGroupInstallFloor(ctx context.Context, p *release.SystemPointer, art release.SystemArtifact, pub ed25519.PublicKey) ([]byte, string, error) {
+	raw, _, fe := in.a.store.Get(ctx, hostfloor.Key)
+	auth, _, ae := in.a.store.Get(ctx, hostfloor.AuthKey)
+	if errors.Is(fe, os.ErrNotExist) && errors.Is(ae, os.ErrNotExist) {
+		c, err := in.a.maintenanceConfig()
+		if err != nil {
+			return nil, "", err
+		}
+		if c == nil || c.Floor != "absent-expected" {
+			return nil, "", errors.New("no host floor is published, so this box could not arm its guard and nothing was installed")
+		}
+		return nil, p.Current.ReleaseTag, nil
+	}
+	if fe != nil || ae != nil {
+		return nil, "", errors.Join(errGroupLaunch, fe, ae)
+	}
+	floor, err := hostfloor.Verify(pub, in.bucket, raw, auth)
+	if err != nil {
+		return nil, "", err
+	}
+	key, err := release.IdentityKey(p.Current.ReleaseTag)
+	if err != nil {
+		return nil, "", err
+	}
+	wire, _, err := in.a.store.Get(ctx, key)
+	if err != nil {
+		return nil, "", err
+	}
+	if err = hostfloor.CheckImage(pub, floor, wire, p.Current.Version, in.a.platform, art.SHA256); err != nil {
+		return nil, "", err
+	}
+	return wire, p.Current.ReleaseTag, nil
 }

@@ -206,7 +206,8 @@ type Server struct {
 	probed bool
 	// lastDeny is the box-address deny denyLocalAddrs last applied, sorted
 	// and deduplicated (denySet); denyLoop compares a fresh read with it.
-	lastDeny []netip.Prefix
+	lastDeny      []netip.Prefix
+	hairpinActive bool
 	// denyMu runs one denyLocalAddrs at a time (RunProbe's and denyLoop's),
 	// so an older read of the addresses is never applied over a newer one.
 	denyMu sync.Mutex
@@ -332,6 +333,9 @@ func runWithClaim(args []string, claim, heldRelease http.Handler, view RegistryV
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	if err := s.resumeGroupHairpin(ctx); err != nil {
+		log.Fatal(err)
+	}
 	s.InspectMountpoints(ctx)
 	firstProbe := make(chan struct{})
 	builder, err := demobuild.NewWorker(os.Getenv, func(ctx context.Context) error {
@@ -485,6 +489,9 @@ func (s *Server) Handler() http.Handler {
 		// moves Task 7b: the held release under the claim, only with both
 		// flags on (item 6); off, the route is absent as on main.
 		mux.Handle("POST /claim/held-release", s.ClaimHeldRelease)
+	}
+	if groupHairpinMarker() {
+		mux.HandleFunc("POST /group-hairpin", s.handleHairpin)
 	}
 	mux.HandleFunc("POST /start", s.claimAwareLegacy(s.handleStart))
 	mux.HandleFunc("POST /seed", s.claimAwareLegacy(s.handleSeed))
@@ -1345,10 +1352,16 @@ func (s *Server) probeLoop(ctx context.Context, firstProbe chan<- struct{}) {
 // could not be read all leave the box not ready, with the reason on a
 // verdict line; readiness is never the default.
 func (s *Server) RunProbe(ctx context.Context) {
+	ctx, unlock, lockErr := hairpinLocked(ctx)
+	defer unlock()
 	set := func(r ProbeReport) {
 		s.mu.Lock()
 		s.report, s.probed = r, true
 		s.mu.Unlock()
+	}
+	if lockErr != nil {
+		set(ProbeReport{Lines: []VerdictLine{{Check: "group-hairpin", Verdict: "fail", Detail: lockErr.Error()}}})
+		return
 	}
 	if err := s.FixtureOK(); err != nil {
 		set(ProbeReport{Lines: []VerdictLine{{Check: "fixture", Verdict: "fail", Detail: err.Error()}}})

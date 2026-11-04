@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/carlosframework/platform/internal/hostfloor"
 	"github.com/carlosframework/platform/internal/release"
@@ -468,6 +469,117 @@ func TestInstallChannelRefusesASymlinkedSlot(t *testing.T) {
 		}
 		if _, err := f.in.run(context.Background()); err == nil || !strings.Contains(err.Error(), "holds a build this command did not install") {
 			t.Fatalf("a directory in a slot: %v", err)
+		}
+	}
+}
+
+func groupChannelMarker(t *testing.T, f *channelFixture, floor string) {
+	t.Helper()
+	m, _ := maintenanceFixture(t)
+	f.a.etcDir = m.a.etcDir
+	f.a.groupMaintenance = m.a.groupMaintenance
+	f.edgeStartedThisBoot = false
+	f.in.group = true
+	c, _ := groupConfigFixture()
+	c.Floor = floor
+	c.Deadline = f.now.Add(time.Minute).Unix()
+	c.ConfigDigest = c.Digest()
+	b, err := json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.a.etcDir, "carlos", "group.json"), b, 0644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGroupInstallFloor(t *testing.T) {
+	for _, expected := range []string{"absent-expected", "required"} {
+		for _, floor := range []string{"", "v1.2.0", "v9.0.0"} {
+			t.Run(expected+"/"+floor, func(t *testing.T) {
+				f := newChannelFixture(t, floor)
+				groupChannelMarker(t, f, expected)
+				_, err := f.in.run(t.Context())
+				refuse := floor == "v9.0.0" || floor == "" && expected == "required"
+				if (err != nil) != refuse {
+					t.Fatalf("floor %q marker %q: %v", floor, expected, err)
+				}
+				if refuse && f.fetches != 0 || !refuse && f.fetches != 1 {
+					t.Fatalf("artifact fetches = %d", f.fetches)
+				}
+				if floor == "" && expected == "required" && !strings.Contains(err.Error(), "no host floor is published") {
+					t.Fatal(err)
+				}
+				if !refuse && floor != "" {
+					if _, err := os.Stat(channelIdentityPath(f.a.optDir)); err != nil {
+						t.Fatal("published floor identity not saved", err)
+					}
+				}
+			})
+		}
+		for _, key := range []string{hostfloor.Key, hostfloor.AuthKey} {
+			t.Run(expected+"/missing-"+key, func(t *testing.T) {
+				f := newChannelFixture(t, "v1.2.0")
+				groupChannelMarker(t, f, expected)
+				if err := f.store.Delete(t.Context(), key); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := f.in.run(t.Context()); err == nil || f.fetches != 0 {
+					t.Fatal("half floor accepted", key, err)
+				}
+			})
+		}
+	}
+	t.Run("missing-marker", func(t *testing.T) {
+		f := newChannelFixture(t, "")
+		f.in.group = true
+		if _, err := f.in.run(t.Context()); err == nil || f.fetches != 0 {
+			t.Fatal("no-floor install without marker", err)
+		}
+	})
+}
+
+type groupFloorObservationStore struct {
+	release.Store
+	fail   string
+	counts map[string]int
+}
+
+func (s *groupFloorObservationStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	s.counts[key]++
+	if key == s.fail {
+		return nil, "", errors.New("read failed")
+	}
+	return s.Store.Get(ctx, key)
+}
+func TestGroupInstallFloorObservation(t *testing.T) {
+	for _, fail := range []string{"", hostfloor.Key, hostfloor.AuthKey} {
+		f := newChannelFixture(t, "")
+		groupChannelMarker(t, f, "absent-expected")
+		store := &groupFloorObservationStore{Store: f.store, fail: fail, counts: map[string]int{}}
+		f.a.openStore = func(context.Context) (release.Store, ed25519.PublicKey, error) { return store, f.pub, nil }
+		_, err := f.in.run(t.Context())
+		if (err == nil) != (fail == "") {
+			t.Fatal(fail, err)
+		}
+		if store.counts[hostfloor.Key] != 1 || store.counts[hostfloor.AuthKey] != 1 {
+			t.Fatal("floor halves observed more than once", store.counts)
+		}
+		if fail == "" && f.fetches != 1 {
+			t.Fatal("artifact not verified")
+		}
+	}
+	for _, kind := range []string{"required", "unreadable"} {
+		f := newChannelFixture(t, "")
+		groupChannelMarker(t, f, "absent-expected")
+		f.a.rootMoves = func() (rootFloorIdentity, bool, error) {
+			if kind == "unreadable" {
+				return rootFloorIdentity{}, false, os.ErrPermission
+			}
+			return rootFloorIdentity{}, true, nil
+		}
+		if _, err := f.in.run(t.Context()); err == nil || f.fetches != 0 {
+			t.Fatal("guard participation bypassed")
 		}
 	}
 }

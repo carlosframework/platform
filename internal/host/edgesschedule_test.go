@@ -1,6 +1,8 @@
 package host
 
 import (
+	"errors"
+	"github.com/carlosframework/platform/internal/release"
 	"testing"
 	"time"
 )
@@ -43,5 +45,63 @@ func TestEdgesScheduleAssetPassesObeyTheRetryBackoff(t *testing.T) {
 	// assets passes resume on every tick.
 	if len(after) < 3 || after[len(after)-1].Sub(after[len(after)-2]) != edgesFileWatchInterval {
 		t.Fatalf("passes after writes recovered = %v, want an assets pass on every tick within eight minutes", after)
+	}
+}
+
+func TestGroupReaderRefusalRetryBound(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		group, refuseReaders bool
+	}{
+		{"group-reader-refusal", true, true},
+		{"group-store-failure", true, false},
+		{"fixed-store-failure", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := readyGroupAdmission(t)
+			a.group = tc.group
+			a.knownReaders = []string{"missing"}
+			s := &readerStore{Store: release.NewDirStore(t.TempDir())}
+			reg := edgesTestRegistry(t)
+			ident := edgesFile{Box: "self", RoleSource: a, RolePublishRequired: true}
+			var last []byte
+			pubErr := edgesFileWriteClaims(t.Context(), s, reg, ident, "192.0.2.1", &last, true, nil, false, nil, nil)
+			if tc.group && (!errors.Is(pubErr, errGroupReadersNotReady) || s.puts != 0) {
+				t.Fatalf("group reader refusal = %v, puts=%d", pubErr, s.puts)
+			}
+			if !tc.group && pubErr != nil {
+				t.Fatalf("fixed publication refused: %v", pubErr)
+			}
+			if !tc.refuseReaders {
+				pubErr = errors.New("store unavailable")
+			}
+			start := time.Unix(1000, 0)
+			state := &edgesLoopState{sched: newEdgesFileSchedule(start, func() time.Duration { return 5 * time.Minute })}
+			var previous time.Time
+			var longest time.Duration
+			for now := start; now.Before(start.Add(20 * time.Minute)); now = now.Add(edgesFileWatchInterval) {
+				if !state.dueWithRole(now, "unchanged", true, false, ident) {
+					continue
+				}
+				if !previous.IsZero() {
+					longest = max(longest, now.Sub(previous))
+				}
+				previous = now
+				state.donePublication(now, pubErr)
+			}
+			if tc.refuseReaders && longest > 30*time.Second {
+				t.Fatalf("reader refusal delayed retry %s, want <=30s", longest)
+			}
+			if !tc.refuseReaders && longest != 5*time.Minute {
+				t.Fatalf("ordinary failure cadence changed: %s", longest)
+			}
+			if !state.dueWithRole(start.Add(time.Hour), "unchanged", true, false, ident) {
+				t.Fatal("recovery pass not due")
+			}
+			state.donePublication(start.Add(time.Hour), nil)
+			if !state.sched.retryAt.IsZero() || state.sched.backoff != 0 {
+				t.Fatal("success did not reset retry")
+			}
+		})
 	}
 }

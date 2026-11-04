@@ -13,6 +13,7 @@ import (
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/boxroles"
 	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/groupadmission"
 	"github.com/carlosframework/platform/internal/hadeparture"
 	"github.com/carlosframework/platform/internal/lbhealth"
@@ -22,7 +23,22 @@ import (
 var armedFixedAdmission atomic.Pointer[fixedAdmission]
 
 type fixedAdmission struct {
+	hairpin       func(bool) error
+	hairpinMu     sync.Mutex
+	hairpinReady  atomic.Bool
+	launchFailure string
+	workMu        sync.Mutex
+	workCtx       context.Context
+	workCancel    context.CancelFunc
+	workWG        sync.WaitGroup
 	group         bool
+	launch        *groupadmission.Launch
+	completer     groupadmission.Completer
+	allowed       atomic.Bool
+	openOnce      sync.Once
+	knownReaders  []string
+	readers       func() edgesfile.ReaderSnapshot
+	readerSelf    string
 	mu            sync.Mutex
 	state         groupadmission.State
 	health        *lbhealth.State
@@ -43,7 +59,7 @@ func newFixedAdmission(getenv func(string) string, health *lbhealth.State) *fixe
 	enabled, _ := strconv.ParseBool(getenv("CARLOS_REGION_HA"))
 	switch {
 	case getenv("CARLOS_BOX_REFERENCE") == "group":
-		a.refusal = "tenant admission is closed. this release does not support admission for group boxes. remove CARLOS_BOX_REFERENCE=group or use a release that supports group admission"
+		a.refusal = "group_configuration_required"
 	case !enabled:
 		a.refusal = "tenant admission is closed. CARLOS_GROUP_ADMISSION=1 requires CARLOS_REGION_HA=true. set CARLOS_REGION_HA=true or remove CARLOS_GROUP_ADMISSION=1"
 	}
@@ -53,7 +69,7 @@ func (a *fixedAdmission) bind(s *activator.Service, b *activator.ExecBackend) {
 	if a == nil {
 		return
 	}
-	s.TenantAdmittedFunc = a.state.Admitted
+	s.TenantAdmittedFunc = a.TenantAdmitted
 	s.TenantAdmissionStartingFunc = a.TenantAdmissionStarting
 	s.TenantStartAllowed = a.startAllowed
 	s.TenantExempt = a.exempt
@@ -80,24 +96,27 @@ func (a *fixedAdmission) observe(f groupadmission.Facts) {
 func (a *fixedAdmission) applyRole(role boxroles.Role, known bool) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if known && role != boxroles.Serve && role != boxroles.Drain && role != boxroles.Platform {
+	if known && ((a.group && role != boxroles.Serve) || (role != boxroles.Serve && role != boxroles.Drain && role != boxroles.Platform)) {
+		a.known = false
+		a.allowed.Store(false)
 		return errors.New("admission_invalid_role")
 	}
 	if known {
 		a.role = role
 	}
 	a.known = known
+	a.allowed.Store(!a.closed && a.refusal == "" && known && (!a.group || role == boxroles.Serve))
 	return nil
 }
 func (a *fixedAdmission) startAllowed() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return !a.closed && a.refusal == "" && a.known && a.role == boxroles.Serve && a.state.Admitted()
+	return !a.closed && a.refusal == "" && a.known && a.role == boxroles.Serve && a.TenantAdmitted()
 }
 func (a *fixedAdmission) EdgesRole() (boxroles.Role, bool, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if !a.state.Admitted() {
+	if !a.TenantAdmitted() {
 		return boxroles.Booting, false, false
 	}
 	return a.role, true, false
@@ -114,8 +133,8 @@ func (a *fixedAdmission) tick(ctx context.Context) {
 		return
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.closed || a.refusal != "" {
+		a.mu.Unlock()
 		return
 	}
 	if a.life != nil {
@@ -125,38 +144,108 @@ func (a *fixedAdmission) tick(ctx context.Context) {
 		default:
 		}
 	}
-	if !a.state.Ready() {
+	if a.state.Admitted() {
+		a.mu.Unlock()
+		return
+	}
+	if !a.state.Ready() || !a.known || (a.group && (a.launch == nil || a.completer == nil || a.role != boxroles.Serve)) {
 		a.logWaitingLocked(time.Now())
+		a.mu.Unlock()
 		return
 	}
 	a.health.SetHosting(true)
-	if a.state.Admitted() {
-		return
-	}
-	if !a.known {
-		a.logWaitingLocked(time.Now())
-		return
-	}
-	if err := a.state.Admit(ctx, nil, nil, func() bool { return len(a.health.Failing(time.Now())) == 0 }); err == nil {
-		close(a.opened)
-		log.Print("tenant admission is open. accepting tenant work")
+	launch, complete := a.launch, a.completer
+	a.mu.Unlock()
+	// No orchestration lock spans the provider call. Close can win immediately.
+	if err := a.state.Admit(ctx, launch, complete, a.initialHealthy); err == nil {
+		a.hairpinMu.Lock()
+		a.mu.Lock()
+		closed, change := a.closed, a.hairpin
+		a.mu.Unlock()
+		var hairpinErr error
+		if !closed && change != nil {
+			hairpinErr = change(true)
+		}
+		a.mu.Lock()
+		if !a.closed && hairpinErr == nil {
+			a.hairpinReady.Store(true)
+			a.openOnce.Do(func() { close(a.opened); log.Print("tenant admission is open. accepting tenant work") })
+		}
+		a.mu.Unlock()
+		a.hairpinMu.Unlock()
+		if hairpinErr != nil {
+			log.Printf("group hairpin activation failed: %v", hairpinErr)
+			a.Close()
+		}
 	} else {
+		a.mu.Lock()
+		if a.group && !errors.Is(err, groupadmission.ErrNotReady) {
+			code := groupLaunchFailureCode(err)
+			if code != a.launchFailure {
+				a.waitingAt = time.Time{}
+			}
+			a.launchFailure = code
+		}
 		a.logWaitingLocked(time.Now())
+		a.mu.Unlock()
 	}
+}
+func (a *fixedAdmission) initialHealthy() bool {
+	return a.allowed.Load() && a.groupReadersReady(time.Now()) && len(a.health.Failing(time.Now())) == 0
 }
 func (a *fixedAdmission) Close() {
 	if a == nil {
 		return
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.closed {
+		a.mu.Unlock()
 		return
 	}
 	a.closed = true
+	a.allowed.Store(false)
 	a.state.Close()
 	a.health.SetHosting(false)
+	a.mu.Unlock()
+	a.workMu.Lock()
+	if a.workCancel != nil {
+		a.workCancel()
+	}
+	a.workMu.Unlock()
+	a.hairpinMu.Lock()
+	if a.hairpin != nil {
+		if err := a.hairpin(false); err != nil {
+			log.Printf("group hairpin closure failed: %v", err)
+		}
+	}
+	a.hairpinMu.Unlock()
+	a.workWG.Wait()
 	log.Print("tenant admission is closed for shutdown")
+}
+
+// Work is registered before mutation; shutdown closes admission, cancels and
+// joins registered import/ack operations before consumer shutdown proceeds.
+func (a *fixedAdmission) beginDepartureWork(parent context.Context) (context.Context, func(), bool) {
+	if a == nil || !a.group {
+		return parent, func() {}, true
+	}
+	a.workMu.Lock()
+	defer a.workMu.Unlock()
+	if !a.startAllowed() {
+		return parent, func() {}, false
+	}
+	if a.workCtx == nil {
+		a.workCtx, a.workCancel = context.WithCancel(context.Background())
+	}
+	ctx, cancel := context.WithCancel(a.workCtx)
+	stop := context.AfterFunc(parent, cancel)
+	if parent.Err() != nil {
+		cancel()
+		stop()
+		return ctx, func() {}, false
+	}
+	a.workWG.Add(1)
+	return ctx, func() { stop(); cancel(); a.workWG.Done() }, true
 }
 func (a *fixedAdmission) armRoles(ctx context.Context, getenv func(string) string, ref string) {
 	if a == nil {
@@ -176,7 +265,9 @@ func (a *fixedAdmission) armRoles(ctx context.Context, getenv func(string) strin
 	a.observe(groupadmission.Facts{EnvLoaded: true})
 }
 
-func (a *fixedAdmission) TenantAdmitted() bool                         { return a.state.Admitted() }
+func (a *fixedAdmission) TenantAdmitted() bool {
+	return a.state.Admitted() && (a.hairpin == nil || a.hairpinReady.Load())
+}
 func (a *fixedAdmission) TenantAdmissionExempt(rt registry.Route) bool { return a.exempt(rt) }
 func (a *fixedAdmission) CloseTenantAdmission()                        { a.Close() }
 
@@ -215,7 +306,7 @@ func runWorkerBootPassAfterAdmission(ctx context.Context, admission *fixedAdmiss
 func (a *fixedAdmission) TenantAdmissionStarting() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return !a.closed && !a.state.Admitted()
+	return !a.closed && !a.TenantAdmitted()
 }
 
 func (a *fixedAdmission) logWaitingLocked(now time.Time) {
@@ -239,8 +330,53 @@ func (a *fixedAdmission) logWaitingLocked(now time.Time) {
 	if !a.known {
 		missing = append(missing, "KnownRole")
 	}
+	if a.group && a.launchFailure != "" {
+		missing = append(missing, a.launchFailure)
+	}
+	if a.group && !a.groupReadersReady(now) {
+		missing = append(missing, "GroupReadersReady")
+	}
 	for _, failure := range a.health.Failing(now) {
 		missing = append(missing, string(failure))
 	}
 	log.Printf("tenant admission is still closed. waiting for: %s", strings.Join(missing, ", "))
+}
+
+var errGroupReadersNotReady = errors.New("group_readers_not_ready")
+
+// groupReadersReady gates publication and initial/maintenance admission only.
+// Later dependency failures must not clear the admitted health latch.
+func (a *fixedAdmission) groupReadersReady(now time.Time) bool {
+	if a == nil || !a.group {
+		return true
+	}
+	read, self := a.readers, a.readerSelf
+	if read == nil {
+		read = cachedGroupReaders
+	}
+	snapshot := read()
+	if a.knownReaders != nil {
+		snapshot.KnownReaders = append([]string(nil), a.knownReaders...)
+	}
+	if self == "" {
+		self = snapshot.Self
+	}
+	return edgesfile.GroupReadersReady(snapshot, self, now)
+}
+
+type groupReaderSource struct {
+	snapshot func() edgesfile.ReaderSnapshot
+}
+
+var armedGroupReaders atomic.Pointer[groupReaderSource]
+
+func cachedGroupReaders() edgesfile.ReaderSnapshot {
+	if s := armedGroupReaders.Load(); s != nil {
+		return s.snapshot()
+	}
+	return edgesfile.ReaderSnapshot{}
+}
+
+func (a *fixedAdmission) departureAllowed() bool {
+	return a == nil || !a.group || a.startAllowed()
 }

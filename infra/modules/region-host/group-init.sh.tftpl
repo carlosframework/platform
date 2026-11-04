@@ -1,0 +1,283 @@
+#!/bin/sh
+set -eu
+umask 077
+%{ for key, value in config ~}
+${key}=${value}
+export ${key}
+%{ endfor ~}
+
+# TASK 3: claim-free initial boot. No maintenance return controller runs here.
+# Bound the entire local boot, including package work. The signed pendingTime
+# below supplies the stricter original launch deadline for completion.
+if [ "$${CARLOS_GROUP_BOOT_BOUNDED:-}" != 1 ]; then
+  export CARLOS_GROUP_BOOT_BOUNDED=1
+  exec timeout 840 /bin/sh "$0"
+fi
+export DEBIAN_FRONTEND=noninteractive AWS_MAX_ATTEMPTS=1 AWS_RETRY_MODE=standard
+
+# Only root-owned real directories may hold boot inputs or executed bytes.
+python3 - <<'PY'
+import os, stat
+for path in ['/etc/apt/apt.conf.d', '/etc/needrestart/conf.d', '/etc/carlos', '/etc/chrony/conf.d', '/etc/systemd/system/carlos-edge.service.d', '/run/carlos-group-boot']:
+    fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in path.strip('/').split('/'):
+            try:
+                os.mkdir(part, 0o755, dir_fd=fd)
+                os.chmod(part, 0o755, dir_fd=fd, follow_symlinks=False)
+            except FileExistsError:
+                pass
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            st = os.fstat(fd)
+            if st.st_uid != 0 or st.st_mode & 0o022:
+                raise SystemExit('group_boot_directory')
+    finally:
+        os.close(fd)
+PY
+
+# disable unattended updates
+systemctl disable --now apt-daily.timer apt-daily-upgrade.timer
+systemctl mask --now apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service unattended-upgrades.service
+python3 - <<'PY'
+import os
+files = {
+ '/etc/apt/apt.conf.d/99-carlos-group': 'APT::Periodic::Enable "0";\nUnattended-Upgrade::Automatic-Reboot "false";\n',
+ '/etc/needrestart/conf.d/carlos-group.conf': "$nrconf{restart} = 'l';\n",
+ '/etc/systemd/system/carlos-edge.service.d/50-group.conf': '[Unit]\nRequires=nftables.service\nAfter=nftables.service\n\n[Service]\nRestart=no\n',
+}
+for path, body in files.items():
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    os.fchmod(fd, 0o644)
+    with os.fdopen(fd, 'w') as f:
+        f.write(body)
+        f.flush()
+        os.fsync(f.fileno())
+PY
+export NEEDRESTART_MODE=l
+apt-get -q update
+apt-get -y -q install nftables chrony awscli iproute2
+getent passwd carlos >/dev/null || useradd --system --home-dir /data --shell /usr/sbin/nologin carlos
+CARLOS_UID=$(id -u carlos)
+export CARLOS_UID
+
+# harden metadata
+# Root and the service account need instance credentials. Tenant users and
+# forwarded namespace traffic cannot reach either metadata address.
+nft -f - <<NFT
+table inet carlos_group_imds {
+ chain output { type filter hook output priority -310; policy accept;
+  meta skuid != { 0, $CARLOS_UID } ip daddr 169.254.169.254 reject
+  meta skuid != { 0, $CARLOS_UID } ip6 daddr fd00:ec2::254 reject
+ }
+ chain forward { type filter hook forward priority -310; policy accept;
+  ip daddr 169.254.169.254 reject
+  ip6 daddr fd00:ec2::254 reject
+ }
+}
+NFT
+python3 - <<'PYCODE'
+import os, stat, subprocess
+body = subprocess.check_output(['nft', '-s', 'list', 'table', 'inet', 'carlos_group_imds'])
+path = '/etc/nftables.conf'
+st = os.lstat(path)
+if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022 or st.st_nlink != 1:
+    raise SystemExit('group_boot_nft_config')
+tmp = '/etc/.carlos-group-nftables'
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+os.fchmod(fd, 0o644)
+with os.fdopen(fd, 'wb') as f:
+    f.write(body)
+    f.flush()
+    os.fsync(f.fileno())
+os.replace(tmp, path)
+fd = os.open('/etc', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+os.fsync(fd)
+os.close(fd)
+PYCODE
+systemctl enable nftables.service
+systemctl restart nftables.service
+nft list table inet carlos_group_imds >/dev/null
+
+# configure chrony
+printf '%s\n' 'server 169.254.169.123 prefer iburst minpoll 4 maxpoll 4' > /run/carlos-group-boot/chrony.conf
+install -o root -g root -m 0644 /run/carlos-group-boot/chrony.conf /etc/chrony/conf.d/carlos-group.conf
+systemctl enable chrony.service
+systemctl restart chrony.service
+python3 - <<'PYCHRONY'
+import subprocess, time
+for attempt in range(20):
+    try:
+        sources = subprocess.check_output(['chronyc', '-n', 'sources'], text=True, timeout=2)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        sources = ''
+    if any(len(fields) >= 2 and fields[0] in ('^*', '^+') and fields[1] == '169.254.169.123'
+           for fields in (line.split() for line in sources.splitlines())):
+        break
+    time.sleep(1)
+else:
+    raise SystemExit('group_boot_clock_source')
+PYCHRONY
+chronyc waitsync 20 2
+
+# fetch verified bootstrap
+# The three boot values are read once; ordinary SSM enumeration is separate.
+# Operator-seeded boot/bootstrap-object has exactly key, version, known_readers,
+# deployment_aws_region and floor. Terraform names this parameter but does not
+# write it. Set floor to required, or absent-expected only for a deployment with
+# no published floor. Root binds this choice in group.json's config_digest;
+# a published floor is always verified. Box roles cannot write this SSM value.
+python3 - <<'PY'
+import base64, datetime, hashlib, ipaddress, json, os, re, subprocess, time, urllib.request
+E = os.environ
+work = '/run/carlos-group-boot/'
+prefix = '/carlos/' + E['CARLOS_DEPLOYMENT'] + '/' + E['CARLOS_REGION'] + '/boot/'
+def aws(*args, region=None):
+    return json.loads(subprocess.check_output(['aws', '--region', region or E['AWS_REGION'], '--cli-connect-timeout', '2', '--cli-read-timeout', '60', *args, '--output', 'json'], timeout=90))
+def write(path, body, mode=0o644):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+    os.fchmod(fd, mode)
+    with os.fdopen(fd, 'wb') as f:
+        f.write(body)
+        f.flush()
+        os.fsync(f.fileno())
+names = [E['CARLOS_BOOTSTRAP_OBJECT_KEY'], E['CARLOS_BOOTSTRAP_HASH_KEY'], prefix + 'CARLOS_TERMINATION_QUEUE_URL']
+response = aws('ssm', 'get-parameters', '--names', *names, '--with-decryption')
+params = response.get('Parameters', [])
+if response.get('InvalidParameters') or len(params) != len(names) or {p['Name'] for p in params} != set(names):
+    raise SystemExit('group_boot_parameters')
+values = {p['Name']: p['Value'] for p in params}
+if values[names[2]] != E['CARLOS_TERMINATION_QUEUE_URL']:
+    raise SystemExit('group_boot_queue')
+obj = json.loads(values[names[0]])
+if set(obj) != {'key', 'version', 'known_readers', 'deployment_aws_region', 'floor'} or obj['floor'] not in ('absent-expected', 'required') or not isinstance(obj['known_readers'], list) or len(obj['known_readers']) > 1000:
+    raise SystemExit('group_boot_object')
+if not obj['key'].startswith('bootstrap/' + E['CARLOS_DEPLOYMENT'] + '/' + E['CARLOS_REGION'] + '/') or not obj['version'] or obj['version'] == 'null':
+    raise SystemExit('group_boot_object')
+if not re.fullmatch('[a-z]{2}(-[a-z]+)+-[0-9]', obj['deployment_aws_region']):
+    raise SystemExit('group_boot_region')
+sha = values[names[1]]
+if not re.fullmatch('[0-9a-f]{64}', sha):
+    raise SystemExit('group_boot_hash')
+aws('s3api', 'get-object', '--bucket', E['CARLOS_DEPLOYMENT_BUCKET'], '--key', obj['key'], '--version-id', obj['version'], work + 'bootstrap', region=obj['deployment_aws_region'])
+with open(work + 'bootstrap', 'rb') as f:
+    if hashlib.file_digest(f, 'sha256').hexdigest() != sha:
+        raise SystemExit('group_boot_hash')
+os.chmod(work + 'bootstrap', 0o755)
+# Seven IMDS requests, reused through root snapshots. No runtime address poll.
+class NoMetadataRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, request, response, code, message, headers, target):
+        return None
+def imds(path, method='GET', headers=None):
+    request = urllib.request.Request('http://169.254.169.254' + path, method=method, headers=headers or {})
+    with urllib.request.build_opener(urllib.request.ProxyHandler({}), NoMetadataRedirect()).open(request, timeout=2) as response:
+        return response.read(65537)
+token = imds('/latest/api/token', 'PUT', {'X-aws-ec2-metadata-token-ttl-seconds': '60'}).decode().strip()
+headers = {'X-aws-ec2-metadata-token': token}
+doc = imds('/latest/dynamic/instance-identity/document', headers=headers)
+sig = b''.join(imds('/latest/dynamic/instance-identity/signature', headers=headers).split()).decode()
+identity = json.loads(doc)
+if identity['accountId'] != E['CARLOS_GROUP_ACCOUNT'] or identity['region'] != E['AWS_REGION']:
+    raise SystemExit('group_boot_identity')
+iid = identity['instanceId']
+ref = 'g-' + hashlib.sha256(('carlos-box-ref-v1|' + identity['accountId'] + '|' + iid).encode()).hexdigest()[:20]
+record = dict(v=1, box=ref, identity_document=base64.b64encode(doc).decode(), identity_signature=sig, written_at=datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'))
+write('/etc/carlos/group-identity.json', json.dumps(record, separators=(',', ':')).encode())
+boot_id = open('/proc/sys/kernel/random/boot_id').read().strip()
+public_ip = imds('/latest/meta-data/public-ipv4', headers=headers).decode().strip()
+primary_ip = imds('/latest/meta-data/local-ipv4', headers=headers).decode().strip()
+# Canonical, globally usable IPv4 only. The Go reader independently applies
+# the same reserved-range exclusions before this snapshot grants authority.
+def public_v4(ip):
+    address = ipaddress.ip_address(ip)
+    return address.version == 4 and str(address) == ip and address.is_global and not address.is_multicast and not address.is_reserved and address not in ipaddress.ip_network('192.0.0.0/24') and address not in ipaddress.ip_network('192.88.99.0/24')
+if not public_v4(public_ip) or ipaddress.ip_address(primary_ip).version != 4 or not ipaddress.ip_address(primary_ip).is_private or primary_ip != identity['privateIp']:
+    raise SystemExit('group_hairpin_identity')
+mac = imds('/latest/meta-data/mac', headers=headers).decode().strip()
+if not re.fullmatch('[0-9a-f]{2}(:[0-9a-f]{2}){5}', mac):
+    raise SystemExit('group_hairpin_identity')
+blocks = imds('/latest/meta-data/network/interfaces/macs/' + mac + '/vpc-ipv4-cidr-blocks', headers=headers).decode().split()
+networks = [ipaddress.ip_network(block, strict=True) for block in blocks]
+networks = [network for network in networks if network.version == 4 and network.is_private and ipaddress.ip_address(primary_ip) in network]
+if not networks:
+    raise SystemExit('group_hairpin_identity')
+private_cidr = str(max(networks, key=lambda network: network.prefixlen))
+if E.get('CARLOS_PRIVATE_CIDR', private_cidr) != private_cidr:
+    raise SystemExit('group_hairpin_override')
+if E.get('CARLOS_PUBLIC_IP', public_ip) != public_ip or E.get('CARLOS_PRIVATE_IP', primary_ip) != primary_ip:
+    raise SystemExit('group_hairpin_override')
+deadline = int(datetime.datetime.fromisoformat(identity['pendingTime'].replace('Z', '+00:00')).timestamp()) + 900
+if time.time() >= deadline:
+    raise SystemExit('group_boot_deadline')
+# write immutable group configuration
+region = dict(v=1, region_code=E['CARLOS_REGION'], placement=E['CARLOS_PLACEMENT_REGION'])
+write('/etc/carlos/region-config.json', json.dumps(region, separators=(',', ':')).encode())
+ingress = aws('ssm', 'get-parameter', '--name', E['CARLOS_INGRESS_KEY'], '--with-decryption')
+if ingress['Parameter']['Name'] != E['CARLOS_INGRESS_KEY']:
+    raise SystemExit('group_boot_ingress')
+ips = json.loads(ingress['Parameter']['Value'])
+if not isinstance(ips, list) or not ips or len(ips) != len(set(ips)) or len(ips) > 16:
+    raise SystemExit('group_boot_ingress')
+for ip in ips:
+    address = ipaddress.ip_address(ip)
+    if not public_v4(ip) or ip == public_ip:
+        raise SystemExit('group_boot_ingress')
+marker = dict(v=1, floor=obj['floor'], data_bucket=E['CARLOS_GROUP_DATA_BUCKET'], deployment_aws_region=obj['deployment_aws_region'], account=identity['accountId'], aws_region=E['AWS_REGION'], region=E['CARLOS_REGION'], deployment=E['CARLOS_DEPLOYMENT'], bucket=E['CARLOS_DEPLOYMENT_BUCKET'], group=E['CARLOS_GROUP_NAME'], hook=E['CARLOS_LAUNCH_HOOK_NAME'], placement=E['CARLOS_PLACEMENT_REGION'], pools=E['CARLOS_POOLS'].split(','), known_readers=obj['known_readers'], release=E['CARLOS_RELEASE'], instance_id=iid, boot_id=boot_id, deadline=deadline, queue_url=values[names[2]])
+marker['config_digest'] = hashlib.sha256(json.dumps(marker, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+write('/etc/carlos/group.json', json.dumps(marker, separators=(',', ':')).encode())
+# Verify the signed document against the root marker before publishing the
+# address snapshot. The public-IP leaf's provenance is protected IMDSv2.
+subprocess.check_call([work + 'bootstrap', 'instance-control', '--group-hairpin-verify-identity'], timeout=10)
+write('/etc/carlos/group-ingress.json', json.dumps(dict(v=1, region=E['CARLOS_REGION'], public_ips=ips, public_ipv4=public_ip, primary_ipv4=primary_ip, private_cidr=private_cidr, boot_id=boot_id, account=identity['accountId'], iid=iid), separators=(',', ':')).encode())
+PY
+
+# install dormant hairpin
+# The verified bootstrap revalidates the signed identity and this boot's
+# protected address snapshot before installing the owned fence and empty dummy.
+# The IMDS table remains independently owned and unchanged.
+python3 - <<'PYHAIRPIN'
+import os
+files = {
+ '/etc/sysctl.d/99-carlos-hairpin.conf': 'net.ipv4.conf.all.arp_ignore=1\nnet.ipv4.conf.default.arp_ignore=1\nnet.ipv4.conf.all.arp_announce=2\nnet.ipv4.conf.default.arp_announce=2\n',
+ '/etc/systemd/system/carlos-edge.service.d/60-hairpin.conf': '[Service]\nRestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK\nExecStartPre=+/usr/bin/systemctl start carlos-hairpin-reset.service\nExecStop=+/usr/bin/systemctl start carlos-hairpin-reset.service\nExecStopPost=+/usr/bin/systemctl start carlos-hairpin-reset.service\n',
+ '/etc/systemd/system/carlos-hairpin-reset.service': '[Unit]\nRequires=nftables.service\nAfter=nftables.service\n\n[Service]\nType=oneshot\nExecStart=/opt/carlos/carlos instance-control --group-hairpin-reset\nTimeoutStartSec=70\n',
+ '/etc/systemd/system/carlos-instance-control.service.d/60-hairpin.conf': '[Service]\nRestrictAddressFamilies=AF_UNIX AF_NETLINK\nReadWritePaths=-/run/carlos-hairpin\n',
+}
+os.mkdir('/etc/systemd/system/carlos-instance-control.service.d', 0o755)
+for path, body in files.items():
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    os.fchmod(fd, 0o644)
+    with os.fdopen(fd, 'w') as f:
+        f.write(body)
+        f.flush()
+        os.fsync(f.fileno())
+PYHAIRPIN
+sysctl -p /etc/sysctl.d/99-carlos-hairpin.conf
+/run/carlos-group-boot/bootstrap instance-control --group-hairpin-install
+# Persist only the dormant owned tables; never persist assigned EIPs or an
+# exemption. On reboot the reset operation refuses a stale boot snapshot.
+python3 - <<'PYHAIRPIN'
+import os, subprocess
+body = b''.join(subprocess.check_output(['nft', '-s', 'list', 'table', 'inet', table]) for table in ['carlos_group_imds', 'carlos_hairpin'])
+path = '/etc/.carlos-hairpin-nftables'
+fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+os.fchmod(fd, 0o644)
+with os.fdopen(fd, 'wb') as f:
+    f.write(body)
+    f.flush()
+    os.fsync(f.fileno())
+os.replace(path, '/etc/nftables.conf')
+PYHAIRPIN
+# Task 4 supplies root restart authorization and preserves this drop-in.
+test "$(cat /etc/systemd/system/carlos-edge.service.d/50-group.conf)" = "$(printf '[Unit]\nRequires=nftables.service\nAfter=nftables.service\n\n[Service]\nRestart=no')"
+
+# bootstrap and install channel
+/run/carlos-group-boot/bootstrap system host-env write --group --deployment "$CARLOS_DEPLOYMENT" --region "$CARLOS_REGION" --aws-region "$AWS_REGION" --install
+# host.env is parsed as data by the verified binary; it is never sourced.
+
+# start guarded agent
+systemctl daemon-reload
+test "$(systemctl show carlos-edge.service --property=Restart --value)" = no
+systemctl start carlos-edge.service
+rm -rf /run/carlos-group-boot

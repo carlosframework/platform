@@ -61,14 +61,15 @@ var otherBucketOpeners = map[string]openerEntry{
 // built by NewDeploymentS3Store. Each function must call EnableChangeIndex
 // once per site.
 var deploymentManualSites = map[string]openerEntry{
-	"cli.go:deploymentReadSeam":                 {"CARLOS_DEPLOYMENT_DIR", 1},
-	"cli.go:deploymentStoreFromEnv":             {"CARLOS_DEPLOYMENT_DIR", 1},
-	"cli.go:openStore":                          {"CARLOS_DEPLOYMENT_DIR", 1},
-	"cmd/console/main.go:openStore":             {"CARLOS_DEPLOYMENT_DIR", 1},
-	"internal/edge/edge.go:enableStaticFromEnv": {"CARLOS_DEPLOYMENT_DIR", 1},
-	"internal/host/agent.go:openDeployStoreEnv": {"CARLOS_DEPLOYMENT_DIR", 1},
-	"internal/ops/ops.go:openDeployStore":       {"CARLOS_DEPLOYMENT_DIR", 1},
-	"internal/vet/vet.go:openStore":             {"CARLOS_DEPLOYMENT_DIR", 1},
+	"internal/host/group_install.go:openGroupInstallStore": {"deployment bucket with a root-safe, single-attempt SDK client for the bounded group boot reads", 1},
+	"cli.go:deploymentReadSeam":                            {"CARLOS_DEPLOYMENT_DIR", 1},
+	"cli.go:deploymentStoreFromEnv":                        {"CARLOS_DEPLOYMENT_DIR", 1},
+	"cli.go:openStore":                                     {"CARLOS_DEPLOYMENT_DIR", 1},
+	"cmd/console/main.go:openStore":                        {"CARLOS_DEPLOYMENT_DIR", 1},
+	"internal/edge/edge.go:enableStaticFromEnv":            {"CARLOS_DEPLOYMENT_DIR", 1},
+	"internal/host/agent.go:openDeployStoreEnv":            {"CARLOS_DEPLOYMENT_DIR", 1},
+	"internal/ops/ops.go:openDeployStore":                  {"CARLOS_DEPLOYMENT_DIR", 1},
+	"internal/vet/vet.go:openStore":                        {"CARLOS_DEPLOYMENT_DIR", 1},
 }
 
 type openerSite struct {

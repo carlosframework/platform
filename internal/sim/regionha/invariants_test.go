@@ -93,6 +93,9 @@ func (w *world) checkHolder(b *box, pid int, h, what string) {
 
 // checkServe is I2, as b starts serving h.
 func (w *world) checkServe(b *box, h string) {
+	if !w.groupAllowed(b) {
+		w.fail("A1", "tenant served before group admission")
+	}
 	l, p := b.Local[h], w.s3[h]
 	if l.TXID != p.MaxTXID || l.Ver != p.HeadVer || l.Files != p.Files {
 		w.fail("I2", "box%d serves %s from txid %d (content %d, files %+v), but S3 holds txid %d (content %d, files %+v) (lock %s)",

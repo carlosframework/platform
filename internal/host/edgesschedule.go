@@ -1,6 +1,9 @@
 package host
 
-import "time"
+import (
+	"errors"
+	"time"
+)
 
 // edgesLoopState is edgesFileLoop's per-tick decision: the registry and
 // timer schedule, plus, with the asset cache armed, a pass whenever an
@@ -37,5 +40,13 @@ func (s *edgesLoopState) timed() bool { return s.schedDue && s.sched.timed }
 func (s *edgesLoopState) done(now time.Time, ok bool) {
 	if s.schedDue || s.assetDue {
 		s.sched.done(now, ok)
+	}
+}
+
+func (s *edgesLoopState) donePublication(now time.Time, err error) {
+	s.done(now, err == nil)
+	if errors.Is(err, errGroupReadersNotReady) {
+		s.sched.retryAt = now.Add(min(s.sched.retryAt.Sub(now), 30*time.Second))
+		s.sched.backoff = min(s.sched.backoff, 30*time.Second)
 	}
 }

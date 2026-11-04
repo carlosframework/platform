@@ -6,12 +6,9 @@ import (
 	"os"
 	"strings"
 	"testing"
-
-	"github.com/carlosframework/platform/internal/release"
 )
 
 type roleStore struct {
-	release.Store
 	bodies map[string]string
 	gets   []string
 	fail   string

@@ -153,6 +153,10 @@ type wakeOpts struct {
 // wake is a request's wake of h at b, which has no entry for it. pre is a
 // round 0 the box already read (wake-begin). It reports what happened.
 func (w *world) wake(b *box, h string, o wakeOpts, pre *pending) string {
+	if on("group-pre-admission-service") && !w.groupAllowed(b) {
+		w.event("group-start-refused")
+		return "admission"
+	}
 	if pre == nil && w.consultsStaleIndex(b, h) {
 		// The box's index says legacy: the legacy acquire classifies the
 		// lock first (takeLegacy over a present lock, createLease over an
@@ -743,6 +747,9 @@ func (w *world) crash(b *box) {
 // die is every death of b's agent process: the uploads it had in flight
 // are left to land (inFlight), and its memory goes.
 func (w *world) die(b *box) {
+	if b.Group != nil {
+		b.Group.state.Close()
+	}
 	w.inFlight(b)
 	w.landLate()
 	b.Agent = agentDown

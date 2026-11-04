@@ -1,16 +1,16 @@
 output "eip_public_ip" {
   description = "Public IP of the host's Elastic IP — the address DNS records point at."
-  value       = aws_eip.host.public_ip
+  value       = var.mode == "fixed" ? aws_eip.host[0].public_ip : null
 }
 
 output "instance_id" {
   description = "EC2 instance id of the host."
-  value       = aws_instance.host.id
+  value       = var.mode == "fixed" ? aws_instance.host[0].id : null
 }
 
 output "security_group_id" {
   description = "Security group id of the host — useful for sibling services that admit traffic from the fleet only."
-  value       = aws_security_group.host.id
+  value       = var.mode == "fixed" ? aws_security_group.host[0].id : aws_security_group.group[0].id
 }
 
 output "role_arn" {
@@ -24,8 +24,8 @@ output "role_name" {
 }
 
 output "ami_id" {
-  description = "Resolved AMI id (most recent matching image) — reusable by sibling boxes in the same root."
-  value       = data.aws_ami.debian_arm64.id
+  description = "AMI ID selected for this host or group."
+  value       = var.mode == "fixed" ? data.aws_ami.debian_arm64[0].id : var.group_config.ami_id
 }
 
 output "store_user_boundary_arn" {
@@ -41,4 +41,34 @@ output "vpc_cidr" {
 output "termination_queue_url" {
   description = "The queue that receives this region's EC2 terminated events."
   value       = aws_sqs_queue.terminations.id
+}
+
+output "group_name" {
+  description = "Name of the Auto Scaling group. Null in fixed mode."
+  value       = var.mode == "group" ? aws_autoscaling_group.group[0].name : null
+}
+output "group_arn" {
+  description = "ARN of the Auto Scaling group. Null in fixed mode."
+  value       = var.mode == "group" ? aws_autoscaling_group.group[0].arn : null
+}
+output "group_launch_template_id" {
+  description = "ID of the group launch template. Null in fixed mode."
+  value       = var.mode == "group" ? aws_launch_template.group[0].id : null
+}
+output "group_launch_template_version" {
+  description = "Pinned launch template version used by the group. Null in fixed mode."
+  value       = var.mode == "group" ? var.group_launch_template_version : null
+}
+output "group_ingress" {
+  description = "NLB, security group, target groups and public IPv4 addresses used by the group. Null in fixed mode."
+  value       = local.group_ingress
+}
+output "group_boot_parameters" {
+  description = "SSM paths for the bootstrap object, hash, ingress and group termination queue. Null in fixed mode."
+  value = var.mode == "group" ? {
+    bootstrap_object      = "${local.group_ssm_path}/boot/bootstrap-object"
+    bootstrap_sha256      = "${local.group_ssm_path}/boot/bootstrap-sha256"
+    ingress               = aws_ssm_parameter.group_ingress[0].name
+    termination_queue_url = aws_ssm_parameter.group_queue[0].name
+  } : null
 }

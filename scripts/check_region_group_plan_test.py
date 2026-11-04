@@ -24,6 +24,57 @@ def plan(*resources):
 
 
 class GateTests(unittest.TestCase):
+    def test_unknown_foreign_identity(self):
+        for kind, field in [('aws_ec2_instance_state', 'instance_id'),
+                            ('aws_volume_attachment', 'instance_id'),
+                            ('aws_network_interface_attachment', 'network_interface_id'),
+                            ('aws_iam_role_policy', 'role'),
+                            ('aws_eip_association', 'allocation_id')]:
+            with self.subTest(kind=kind):
+                document = self.fixture('fixed-identities.json')
+                document['resource_changes'] = [resource(
+                    f'module.foreign.{kind}.ambiguous', kind, 'ambiguous',
+                    after={}, actions=['create'], unknown={field: True})]
+                self.gate(document, 1)
+
+    def test_unknown_nested_identity_and_entire_shape(self):
+        for value in [True, {'network_interface': [{'network_interface_id': True}]},
+                      {'connection': {'instance_id': True}}, {'connection': {'role': True}}]:
+            document = self.fixture('fixed-identities.json')
+            document['resource_changes'] = [resource('module.foreign.custom_resource.unknown',
+                'custom_resource', 'unknown', after={}, actions=['create'], unknown=value)]
+            self.gate(document, 1)
+
+    def test_resolved_group_role_provenance(self):
+        role = resource('module.group.aws_iam_role.host', 'aws_iam_role', 'host',
+                        after={'name': 'new-group-role'}, actions=['create'], unknown={'id': True})
+        group = resource('module.group.aws_autoscaling_group.group[0]', 'aws_autoscaling_group', 'group',
+                         after={'name': 'new-group', 'min_size': 2, 'max_size': 2, 'desired_capacity': 2},
+                         actions=['create'])
+        policy = resource('module.group.aws_iam_role_policy.group[0]', 'aws_iam_role_policy', 'group',
+                          after={'policy': '{}'}, actions=['create'], unknown={'role': True})
+        document = plan(role, group, policy)
+        document['configuration'] = {'root_module': {'module_calls': {'group': {'module': {
+            'resources': [
+                {'address': 'aws_iam_role.host', 'expressions': {'name': {'constant_value': 'new-group-role'}}},
+                {'address': 'aws_iam_role_policy.group', 'expressions': {'role': {'references': ['aws_iam_role.host.id', 'aws_iam_role.host']}}}
+            ]}}}}}
+        self.gate(document, 0)
+        for mutation in ['no-config', 'foreign-reference', 'existing-role', 'no-asg', 'unknown-name']:
+            bad = copy.deepcopy(document)
+            if mutation == 'no-config':
+                del bad['configuration']
+            elif mutation == 'foreign-reference':
+                bad['configuration']['root_module']['module_calls']['group']['module']['resources'][1]['expressions']['role']['references'] = ['module.fixed.aws_iam_role.host.id']
+            elif mutation == 'existing-role':
+                bad['resource_changes'][0]['change'].update(before={'name': 'new-group-role'}, actions=['no-op'], after_unknown={})
+            elif mutation == 'no-asg':
+                bad['resource_changes'].pop(1)
+            else:
+                bad['resource_changes'][0]['change']['after_unknown']['name'] = True
+            with self.subTest(mutation=mutation):
+                self.gate(bad, 1)
+
     def fixture(self, name):
         return json.loads((GATE.parent / 'testdata/region-group-plan' / name).read_text())
 

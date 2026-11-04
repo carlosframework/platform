@@ -194,6 +194,7 @@ func (a agentState) String() string {
 // host legacy. Owed is the obligation store in memory, Disk what of it is
 // on disk.
 type box struct {
+	Group        *groupMember
 	Placement    *placementState
 	ID           int
 	Self         hafresh.Self
@@ -714,6 +715,7 @@ func runSeed(seed int64, verbose bool) *world {
 	w.final()
 	scenarios := []string{"held", "released", "scanner-death", "duplicate-import", "lost-event", "unsynced", "future", "sequential", "coverage", "pool", "missing-edges", "interim", "delete-denied", "inventory", "fixed", "early"}
 	runDutyScenario(w, scenarios[int(seed)%len(scenarios)], seed)
+	runGroupScenario(w, seed)
 	return w
 }
 

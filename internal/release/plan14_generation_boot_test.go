@@ -66,12 +66,35 @@ func TestPlan14GenerationPinsPrivateMount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	proof.MountRoot, proof.MountPoint = "/usr/bin", "/usr/bin"
+	current := proof
+	rel, err := filepath.Rel(current.MountPoint, filepath.Dir(path))
+	if err != nil || !filepath.IsLocal(rel) {
+		t.Fatalf("fixture mount does not contain executable directory: %q: %v", rel, err)
+	}
+	proof.MountRoot = filepath.Join(current.MountRoot, rel)
+	proof.MountPoint = filepath.Dir(path)
+	proof.MountLineage = proof.MountRoot + "\t" + proof.MountPoint + "\n" + current.MountLineage
+	proof.MountNamespace = "private-mount-fixture"
+	proof.NamespaceUnique = current.NamespaceUnique + 1
+	proof.MountUnique = current.MountUnique + 1
 	if err = generationFileIdentity(path, id, proof, proof.Boot); err != nil {
 		t.Fatal("private mount proof refused by pins", err)
 	}
-	proof.MountRoot = "/substituted"
-	if err = generationFileIdentity(path, id, proof, proof.Boot); err == nil {
-		t.Fatal("substituted source accepted")
+	for _, bad := range []string{"same-namespace", "missing-lineage", "substituted-source"} {
+		t.Run(bad, func(t *testing.T) {
+			changed := proof
+			switch bad {
+			case "same-namespace":
+				changed.MountNamespace = current.MountNamespace
+				changed.NamespaceUnique = current.NamespaceUnique
+			case "missing-lineage":
+				changed.MountLineage = ""
+			case "substituted-source":
+				changed.MountRoot = "/substituted"
+			}
+			if err := generationFileIdentity(path, id, changed, changed.Boot); err == nil {
+				t.Fatal("invalid private mount proof accepted")
+			}
+		})
 	}
 }

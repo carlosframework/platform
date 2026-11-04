@@ -4,7 +4,7 @@ variable "name" {
 }
 
 variable "sg_description" {
-  description = "Security group description. Changing it forces SG replacement — keep it stable."
+  description = "Security group description. Changing it forces security group replacement. Keep it stable."
   type        = string
 }
 
@@ -256,4 +256,114 @@ variable "console_mail_region" {
   description = "SES region the console sends from (CARLOS_MAIL_REGION). Required when console_mail_from is set."
   type        = string
   default     = ""
+}
+
+variable "mode" {
+  type     = string
+  default  = "fixed"
+  nullable = false
+  validation {
+    condition     = contains(["fixed", "group"], var.mode)
+    error_message = "mode must be fixed or group"
+  }
+
+}
+
+variable "box_count" {
+  type     = number
+  default  = 1
+  nullable = false
+  validation {
+    condition     = var.box_count >= 1 && floor(var.box_count) == var.box_count
+    error_message = "box_count must be a positive whole number"
+  }
+}
+
+variable "group_config" {
+  type = object({
+    deployment                = string
+    region                    = string
+    placement_region          = string
+    pools                     = set(string)
+    ami_id                    = string
+    release                   = string
+    configuration_kms_key_arn = string
+  })
+  default = null
+  validation {
+    condition = var.mode != "group" || var.group_config == null ? true : (
+      alltrue([for value in [var.group_config.deployment, var.group_config.region] : can(regex("^[a-z][a-z0-9-]{0,31}$", value))]) &&
+      var.group_config.region != "shared" &&
+      (var.group_config.placement_region == "" || var.group_config.placement_region == var.group_config.region) &&
+      length(var.group_config.pools) > 0 && alltrue([for pool in var.group_config.pools : can(regex("^[a-z][a-z0-9-]{0,31}$", pool))]) &&
+      can(regex("^ami-[0-9a-f]{17}$", var.group_config.ami_id)) &&
+      can(regex("^(v[0-9]+\\.[0-9]+\\.[0-9]+(-[a-zA-Z0-9.-]+)?|[0-9a-f]{64})$", var.group_config.release)) &&
+      can(regex("^arn:${data.aws_partition.current[0].partition}:kms:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:key/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", var.group_config.configuration_kms_key_arn)) &&
+      alltrue([for arn in [var.deployment_bucket_arn, var.data_bucket_arn] : can(regex("^arn:${data.aws_partition.current[0].partition}:s3:::[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$", arn))])
+    )
+    error_message = "group_config must name valid deployment, region, and pool identifiers, a pinned AMI and release, a regional configuration KMS key, and deployment and data bucket ARNs"
+  }
+}
+
+variable "group_zones" {
+  type = map(object({
+    subnet_id     = string
+    allocation_id = string
+  }))
+  default  = {}
+  nullable = false
+  validation {
+    condition = var.mode != "group" ? true : (
+      length(var.group_zones) >= 2 &&
+      length(distinct([for zone in var.group_zones : zone.subnet_id])) == length(var.group_zones) &&
+      alltrue([for az, zone in var.group_zones : can(regex("^${data.aws_region.current.region}[a-z]$", az)) && can(regex("^subnet-[0-9a-f]{17}$", zone.subnet_id))]) &&
+      alltrue([for zone in var.group_zones : zone.allocation_id == null ? true : can(regex("^eipalloc-[0-9a-f]{17}$", zone.allocation_id))]) &&
+      length(distinct(compact([for zone in var.group_zones : zone.allocation_id]))) == length([for zone in var.group_zones : zone if zone.allocation_id != null])
+    )
+    error_message = "group_zones needs at least two distinct public subnets in regional availability zones, with no reused EIP allocation"
+  }
+}
+
+variable "group_ingress" {
+  type = object({
+    nlb_arn               = string
+    nlb_security_group_id = string
+    target_group_arns     = map(string)
+    public_ips            = map(string)
+  })
+  default = null
+  validation {
+    condition = var.mode != "group" || var.group_ingress == null ? true : (
+      toset(keys(var.group_ingress.target_group_arns)) == toset(["80", "443"]) &&
+      length(distinct(values(var.group_ingress.target_group_arns))) == 2 &&
+      toset(keys(var.group_ingress.public_ips)) == toset(keys(var.group_zones)) &&
+      length(distinct(values(var.group_ingress.public_ips))) == length(var.group_zones) &&
+      alltrue([for ip in var.group_ingress.public_ips : can(cidrnetmask("${ip}/32"))]) &&
+      can(regex("^sg-[0-9a-f]{17}$", var.group_ingress.nlb_security_group_id)) &&
+      can(regex("^arn:${data.aws_partition.current[0].partition}:elasticloadbalancing:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:loadbalancer/net/[A-Za-z0-9/-]+$", var.group_ingress.nlb_arn)) &&
+      alltrue([for arn in var.group_ingress.target_group_arns : can(regex("^arn:${data.aws_partition.current[0].partition}:elasticloadbalancing:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:targetgroup/[A-Za-z0-9/-]+$", arn))])
+    )
+    error_message = "group_ingress must name this account and region's NLB, both target groups, its security group and one distinct public IPv4 per group zone"
+  }
+}
+
+variable "group_launch_template_version" {
+  type     = number
+  default  = 1
+  nullable = false
+  validation {
+    condition     = var.group_launch_template_version >= 1 && floor(var.group_launch_template_version) == var.group_launch_template_version
+    error_message = "group_launch_template_version must pin a positive numeric version"
+  }
+}
+
+variable "group_transaction_open" {
+  type        = bool
+  default     = false
+  nullable    = false
+  description = "Set from the operator transaction record before planning. An open transaction refuses group changes."
+  validation {
+    condition     = !var.group_transaction_open
+    error_message = "finish the open group maintenance transaction before planning or applying infrastructure"
+  }
 }

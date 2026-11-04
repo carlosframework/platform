@@ -54,6 +54,11 @@ var systemUnitFiles = []string{"carlos-system-update.path", "carlos-system-updat
 // failure to report, and probe asks the two QUESTIONS, where non-zero is
 // half the answer (see the block below).
 func ensureSystemUnits(etcDir, lockPath string, systemctl, probe func(args ...string) (string, error), logf func(string, ...any)) {
+	a := &systemApplier{etcDir: etcDir, optDir: filepath.Dir(filepath.Dir(filepath.Dir(lockPath))), ops: productionSysOps()}
+	ensureSystemUnitsWithGuard(etcDir, lockPath, systemctl, probe, logf, a)
+}
+func ensureSystemUnitsWithGuard(etcDir, lockPath string, systemctl, probe func(args ...string) (string, error), logf func(string, ...any), a *systemApplier) {
+
 	if err := os.MkdirAll(filepath.Dir(lockPath), 0o755); err != nil {
 		logf("adopt: system units: %v", err)
 		return
@@ -72,6 +77,26 @@ func ensureSystemUnits(etcDir, lockPath string, systemctl, probe func(args ...st
 	if err := flockExclusiveNonblock(lock); err != nil {
 		logf("adopt: system units: an apply is running; leaving the self-update units to it")
 		return
+	}
+
+	a.resetGroupMaintenance()
+	group := groupMarkerPresent(etcDir)
+	if group {
+		call := systemctl
+		systemctl = func(args ...string) (string, error) {
+			if err := a.requireGroupMaintenance("repair"); err != nil {
+				return "", err
+			}
+			return call(args...)
+		}
+		if err := a.requireGroupMaintenance("repair"); err != nil {
+			logf("%v", err)
+			return
+		}
+		if err := preserveGroupUnits(etcDir); err != nil {
+			logf("%v", err)
+			return
+		}
 	}
 
 	claimSettings, settingsErr := readClaimUnitSettings(filepath.Join(etcDir, "carlos", "host.env"))
@@ -108,6 +133,10 @@ func ensureSystemUnits(etcDir, lockPath string, systemctl, probe func(args ...st
 	// unit: it prints a state word even for a unit systemd has never heard
 	// of, so no word at all means the question could not be asked — no
 	// binary, or an exec that failed outright.
+	if group {
+		active = "active"
+		enabled = "enabled"
+	}
 	isActive := parseIsActive(active)
 	ctlActive := parseIsActive(ctlActiveOut)
 	dbrActive := parseIsActive(dbrActiveOut)
@@ -132,6 +161,9 @@ func ensureSystemUnits(etcDir, lockPath string, systemctl, probe func(args ...st
 	isEnabled := parseIsEnabled(enabled)
 	missing := false
 	for _, u := range systemUnitFiles {
+		if group && groupAutomaticUnit(u) {
+			continue
+		}
 		if _, err := os.Stat(filepath.Join(unitDir, u)); err != nil {
 			missing = true
 		}
@@ -167,6 +199,9 @@ func ensureSystemUnits(etcDir, lockPath string, systemctl, probe func(args ...st
 		return
 	}
 	for _, u := range systemUnitFiles {
+		if group && groupAutomaticUnit(u) {
+			continue
+		}
 		// A host.env this pass cannot parse says nothing about the claim
 		// (6b-N2): a control unit rendered for an enabled box stays as it is.
 		if u == claimControlUnit && settingsErr != nil && bytes.Contains(installed, []byte(claimControlEnvironment)) {
@@ -183,6 +218,9 @@ func ensureSystemUnits(etcDir, lockPath string, systemctl, probe func(args ...st
 		}
 	}
 	arm := ensureSystemArmed
+	if group {
+		arm = groupManualUnits(arm)
+	}
 	if !dbrWant {
 		arm = slices.DeleteFunc(slices.Clone(arm), func(u string) bool { return u == dbReadSocketUnit })
 		if !dbrDark {

@@ -193,6 +193,7 @@ import (
 	"github.com/carlosframework/platform/internal/groupadmission"
 	"github.com/carlosframework/platform/internal/hadeparture"
 	"github.com/carlosframework/platform/internal/hafresh"
+	"github.com/carlosframework/platform/internal/hairpin"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/instancefs"
@@ -232,8 +233,27 @@ func dataDir() string {
 // account or region IMDS did not answer within 2 seconds is asked for
 // again every minute.
 func RunAgent(args []string) {
+	groupBoot, err := loadGroupConfiguration(os.Getenv)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if groupBoot != nil {
+		if _, _, _, err = groupBootEvidence(*groupBoot); err != nil {
+			log.Fatal(err)
+		}
+		groupRef.Lock()
+		groupRef.ref = groupReferenceOf(groupBoot.Account, groupBoot.InstanceID)
+		groupRef.Unlock()
+	}
 	var self hafresh.Self
-	identity := func() hafresh.Self { self = haSelfNow(os.Getenv, haIMDSClient); return self }
+	identity := func() hafresh.Self {
+		if groupBoot != nil {
+			self = hafresh.Self{Ref: groupReferenceOf(groupBoot.Account, groupBoot.InstanceID), IID: groupBoot.InstanceID, Account: groupBoot.Account, Region: groupBoot.AWSRegion, Boot: readBootID(bootIDPath)}
+		} else {
+			self = haSelfNow(os.Getenv, haIMDSClient)
+		}
+		return self
+	}
 	agentEntry(os.Getenv, resolveGroupBoxReference, groupReferenceBackoff, log.Printf, identity, func() {
 		startHASelfRetry(context.Background(), self, os.Getenv, haIMDSClient, time.Minute, lease.SetSelf)
 		runAgent(args, productionClaimFactory)
@@ -243,7 +263,14 @@ func RunAgent(args []string) {
 func runAgent(args []string, buildClaims ClaimFactory) {
 	agentCtx, cancelAgent := context.WithCancel(context.Background())
 	defer cancelAgent()
+	groupBoot, err := loadGroupConfiguration(os.Getenv)
+	if err != nil {
+		log.Fatal(err)
+	}
 	admission := newFixedAdmission(os.Getenv, lbhealth.Default)
+	if err = configureGroupAdmission(agentCtx, admission, groupBoot); err != nil {
+		log.Fatal(err)
+	}
 	admissionOption := wireAgentAdmission(admission, nil, nil, nil)
 	if admission != nil {
 		armedFixedAdmission.Store(admission)
@@ -597,7 +624,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		}, reg) // the registry satisfies activator.DueStore directly
 		svc.DutyStore = reg
 		admissionOption = wireAgentAdmission(admission, svc, eb, func() hadeparture.Lifecycle {
-			departures, departureLife, err = armHADepartures(agentCtx, departureArm{Getenv: os.Getenv, Registry: reg, Service: svc, Backend: eb, Confirmer: confirmer, Inventory: boxDepartureInventory, OpenStore: openDeployStore})
+			departures, departureLife, err = armHADepartures(agentCtx, departureArm{Admitted: admission.departureAllowed, BeginWork: admission.beginDepartureWork, Getenv: os.Getenv, Registry: reg, Service: svc, Backend: eb, Confirmer: confirmer, Inventory: boxDepartureInventory, OpenStore: openDeployStore})
 			if err != nil {
 				log.Printf("ha_departure_init code=unavailable")
 			}
@@ -1104,6 +1131,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 	var healthWG sync.WaitGroup
 	defer func() { healthCancel(); healthWG.Wait() }()
 	edge.RunWithActivatorReady(args, act, cache, func(e *edge.Edge) {
+		armedGroupReaders.Store(&groupReaderSource{snapshot: e.GroupReaderSnapshot})
 		// Read the current hub view on each private socket request.
 		readReplicaHealth := e.ReplicaSnapshots
 		healthWG.Add(1)
@@ -3472,13 +3500,16 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	// in a loop of its own because the spread deadline needs a seconds
 	// cadence to run down on, and this is the loop that already has one.
 	d.systemLeg = newSystemLeg(store, pub, os.Getenv, dd, optDir)
-	// One observe at arming, on restartSeed's precedent: the leg below only
-	// re-observes on a serial move or at its hourly floor, so a box that
-	// (re)starts under an already-promoted pointer would otherwise sit on the
-	// old build for up to an hour with nobody to bump the serial. observe
-	// handles "no pointer" itself, which is every deployment before its first
-	// `carlos system update`.
-	d.systemLeg.observe(ctx)
+	if d.systemLeg != nil {
+		d.systemLeg.readers = cachedGroupReaders
+		// One observe at arming, on restartSeed's precedent: the leg below only
+		// re-observes on a serial move or at its hourly floor, so a box that
+		// (re)starts under an already-promoted pointer would otherwise sit on the
+		// old build for up to an hour with nobody to bump the serial. observe
+		// handles "no pointer" itself, which is every deployment before its first
+		// `carlos system update`.
+		d.systemLeg.observe(ctx)
+	}
 	log.Printf("agent: fast converge loop armed (2s + jitter: serial poll + canary/* + unstaged routes + system pointer)")
 	for {
 		time.Sleep(fastTickEvery + rand.N(time.Second))
@@ -3939,6 +3970,12 @@ func imdsLeaf(client *http.Client, token, path string) (string, int) {
 // "unknown", never as an error: a box without a discoverable public IP is a
 // valid deployment whose DNS checks simply stand down.
 func readPublicIP() string {
+	if c, err := hairpin.Load(); c != nil || err != nil {
+		if err != nil {
+			return ""
+		}
+		return c.PublicIPv4
+	}
 	client := &http.Client{Timeout: 2 * time.Second}
 	token := imdsToken(client)
 	if token == "" {

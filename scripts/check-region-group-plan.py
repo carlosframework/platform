@@ -24,9 +24,9 @@ HOST_IAM = {'aws_iam_role', 'aws_iam_instance_profile', 'aws_iam_role_policy',
 # OpenTofu 1.12 adds each resource's provider identity (id, ARN, account,
 # region). It repeats values already in before and after, so the gate checks
 # its shape and otherwise ignores it.
-IDENTITY_FIELDS = {'before_identity', 'after_identity'}
+PROVIDER_IDENTITY_FIELDS = {'before_identity', 'after_identity'}
 CHANGE_FIELDS = {'actions', 'before', 'after', 'after_unknown', 'before_sensitive',
-                 'after_sensitive', 'replace_paths', 'importing', 'generated_config'} | IDENTITY_FIELDS
+                 'after_sensitive', 'replace_paths', 'importing', 'generated_config'} | PROVIDER_IDENTITY_FIELDS
 ACTIONS = [['no-op'], ['create'], ['read'], ['update'], ['delete'],
            ['delete', 'create'], ['create', 'delete']]
 DISPOSABLE = {('aws_eip', 'public'), ('aws_lb', 'nlb'), ('aws_security_group', 'nlb'),
@@ -101,7 +101,7 @@ def parse_resource(row):
             change['actions'] not in ACTIONS or
             any(value is not None and not isinstance(value, dict)
                 for value in [change['before'], change['after']] +
-                [change.get(key) for key in IDENTITY_FIELDS]) or
+                [change.get(key) for key in PROVIDER_IDENTITY_FIELDS]) or
             change.get('importing') is not None or change.get('generated_config') is not None):
         raise Refused(UNKNOWN % address)
     actions, before, after = change['actions'], change['before'], change['after']
@@ -308,6 +308,59 @@ def cleanup_entries(manifest, rows):
     return disposable
 
 
+IDENTITY_FIELDS = {'instance_id', 'network_interface_id', 'role', 'allocation_id'}
+
+
+def unknown_identity_paths(value, path=()):
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if key in IDENTITY_FIELDS and unknown(child):
+                yield path + (key,)
+            else:
+                yield from unknown_identity_paths(child, path + (key,))
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            yield from unknown_identity_paths(child, path + (str(index),))
+
+
+def group_role_provenance(document, parsed, address, kind, change, paths, identities):
+    # This exception proves one destination: a newly created group's new role.
+    # Instance state, disks, ENIs and EIPs have no group-create exception.
+    if (kind not in {'aws_iam_role_policy', 'aws_iam_role_policy_attachment', 'aws_iam_instance_profile'} or
+            change['actions'] != ['create'] or paths != [('role',)]):
+        return False
+    parts = address_parts(address)
+    prefix = address[:parts.start('type')]
+    role_address = prefix + 'aws_iam_role.host'
+    roles = [c for a, k, n, c in parsed if a == role_address and k == 'aws_iam_role' and n == 'host']
+    groups = [c for a, k, n, c in parsed if a == prefix + 'aws_autoscaling_group.group[0]' and
+              k == 'aws_autoscaling_group' and n == 'group']
+    if len(roles) != 1 or len(groups) != 1:
+        return False
+    for candidate in [roles[0], groups[0]]:
+        name = (candidate['after'] or {}).get('name')
+        if (candidate['actions'] != ['create'] or not isinstance(name, str) or not name or
+                name in identities or unknown(candidate['after_unknown'].get('name', False))):
+            return False
+    # Configuration references must resolve inside this exact module instance.
+    # Indexed module calls cannot be proven from static configuration alone.
+    if '[' in prefix:
+        return False
+    module = document.get('configuration', {}).get('root_module', {})
+    for call in re.findall(r'module\.(' + IDENT + r')\.', prefix):
+        module = module.get('module_calls', {}).get(call, {}).get('module', {})
+    local_address = re.sub(r'\[[^\]]+\]$', '', address[len(prefix):])
+    configs = [r for r in module.get('resources', []) if r.get('address') == local_address]
+    if len(configs) != 1:
+        return False
+    expression = configs[0].get('expressions', {}).get('role', {})
+    if set(expression) != {'references'}:
+        return False
+    refs = expression['references']
+    return (isinstance(refs, list) and
+            set(refs) in [{'aws_iam_role.host.id'}, {'aws_iam_role.host.id', 'aws_iam_role.host'}])
+
+
 def check(document, entries, manifest):
     rows = changes(document)
     parsed = [parse_resource(row) for row in rows]
@@ -340,6 +393,12 @@ def check(document, entries, manifest):
         if row['mode'] == 'data':
             continue
         before, after, actions = change['before'], change['after'], change['actions']
+        if change['after_unknown'] is True:
+            raise Refused(UNKNOWN % address)
+        identity_paths = list(unknown_identity_paths(change['after_unknown']))
+        if identity_paths and not group_role_provenance(
+                document, parsed, address, kind, change, identity_paths, identities):
+            raise Refused(UNKNOWN % address)
         # Adding a standalone rule also changes a fixed SG. Unknown destinations
         # are refused; this module uses inline rules for its new NLB SG.
         if kind in RULES and actions == ['create']:

@@ -11,9 +11,11 @@ import (
 	"regexp"
 	"strings"
 	"time"
-
-	"github.com/carlosframework/platform/internal/release"
 )
+
+type Getter interface {
+	Get(context.Context, string) ([]byte, string, error)
+}
 
 type Role string
 
@@ -47,7 +49,7 @@ func Key(target string) (string, error) {
 }
 
 // Read always charges both point reads, including when the first fails.
-func Read(ctx context.Context, s release.Store, ref, region string) (Role, error) {
+func Read(ctx context.Context, s Getter, ref, region string) (Role, error) {
 	if !ValidLabel(ref, 63) || !ValidLabel(region, 32) {
 		return Booting, errors.New("boxroles: invalid box or region")
 	}
@@ -66,7 +68,7 @@ func Read(ctx context.Context, s release.Store, ref, region string) (Role, error
 	}
 	return Serve, nil
 }
-func read(ctx context.Context, s release.Store, key string) (*Record, error) {
+func read(ctx context.Context, s Getter, key string) (*Record, error) {
 	body, _, err := s.Get(ctx, key)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil

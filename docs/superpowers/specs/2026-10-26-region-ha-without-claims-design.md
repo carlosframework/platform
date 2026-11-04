@@ -1,6 +1,6 @@
 # Region HA without claims: N-box regions behind a load balancer
 
-Design, 2026-10-26, **rev 6.1**: rev 6 APPROVED by Paul on 2026-10-26, plus his ruling N-HA7 the same day (a scope ruling, not a redesign: §2.1, §8.4, §13, §19). Astra rounds 1 to 3 are complete, and the review budget is spent (AGENTS.md, stopping rules). Branch `design-region-ha-no-claims`, cut from `origin/main` at ddf3b929. Nothing here is built.
+Design, 2026-10-26, **rev 6.2**: rev 6 APPROVED by Paul on 2026-10-26, plus his ruling N-HA7 the same day (a scope ruling, not a redesign: §2.1, §8.4, §13, §19). Astra rounds 1 to 3 are complete, and the review budget is spent (AGENTS.md, stopping rules). Branch `design-region-ha-no-claims`, cut from `origin/main` at ddf3b929. Nothing here is built.
 
 This spec supersedes every claim-dependent part of "Region HA, spec 2: two-box regions" (`2026-10-15-region-ha-two-box-regions-design.md`, rev 21, cited **S2 §n**) and of spec 1 (`2026-10-04-region-ha-box-placement-design.md`, cited **S1 §n**). §16 lists what it reuses from S2, plan 2a (6834659c) and plan 2b (b1118925), and the removals this series owns. Line citations are to this worktree unless they name a module path.
 
@@ -10,6 +10,7 @@ This spec supersedes every claim-dependent part of "Region HA, spec 2: two-box r
 - **Rev 4** answered round 2 (8e144c82, **astra-2.N**, partlies **astra-1.N r2**). It cut the moves and import design, automatic replacement on S3 loss, and the dependence on parked cleanup rows.
 - **Rev 5** applied round 3 (`docs/superpowers/notes/reviews/ASTRA-FINDINGS-region-ha-no-claims-r3.md`, 11ad7337, **astra-3.N**) directly, with Paul's approval of 2026-10-26.
 - **Rev 6** is a scope cut Paul approved on 2026-10-26. Duty handoff drew a P1 in all three rounds, so the duty-file transfer protocol is deleted, not fixed again (stopping rule 2). Duties stay in local registries, as today. One scan-and-import moves them when a box leaves (§7.4).
+- **Rev 6.2** adds the approved N-HA14 serialized operator ASG Standby maintenance exception to §12.1 (Paul, 2026-11-01).
 
 Under stopping rule 2, the families I2, I3 and I4 drew findings two rounds running. I2 and I4 are now stated as invariants, enforced in one place and checked by the simulation (§3.1). I3 drew a P1 in all three rounds, so rev 6 cuts its transfer protocol and restates I3 over the scan alone.
 
@@ -486,7 +487,7 @@ Keep `internal/lbhealth`, with its six conditions (`internal/lbhealth/lbhealth.g
 
 Today the module makes one `aws_instance` and one `aws_eip` (`main.tf:536-587`). Group mode adds:
 - **A launch template,** as S2 §4: the same AMI, type, root volume with delete on termination, security group and profile; IMDSv2 with hop limit 1; an auto-assigned public IPv4 for cross-region dials. The user data names the deployment, bucket, region and AWS region.
-- **An Auto Scaling group:** `min = max = desired = box_count` (H5), across at least two zones. Health checks are ELB plus EC2, with a 60-second grace. A launch lifecycle hook (`autoscaling:EC2_INSTANCE_LAUNCHING`, default result `ABANDON`) is completed by the box when the full health predicate holds (§10). No instance refresh, and `AZRebalance` is suspended.
+- An Auto Scaling group has `min = max = desired = box_count` (H5) across at least two zones, except during one serialized operator-owned maintenance transaction: temporarily lower minimum and desired by one to put that same member in Standby without launching a replacement, keep maximum and total membership fixed, and restore desired then minimum only after the member is ready to return. Health checks are ELB plus EC2, with a 60-second grace. A launch lifecycle hook (`autoscaling:EC2_INSTANCE_LAUNCHING`, default result `ABANDON`) is completed by the box when the full health predicate holds (§10). No instance refresh, and `AZRebalance` is suspended.
 - **A Network Load Balancer, with its own security group** (astra-2.6), admitting 80 and 443 from anywhere.
   - One subnet mapping per group zone. Zone A carries the region's existing EIP, as a standalone `aws_eip` with `prevent_destroy`; other zones get new, unpublished EIPs.
   - Cross-zone on; TCP 80 and 443; instance targets, so the client IP is kept.

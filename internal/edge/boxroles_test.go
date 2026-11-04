@@ -33,7 +33,7 @@ func TestRoleHomeElection(t *testing.T) {
 		closed["box_role"] = role
 		closed["admitted"] = role != "booting"
 		closed["drained"] = false
-		closed["hosts"] = map[string]any{wakeRoute.Host: map[string]any{"role": "home", "stamp": 99}}
+		closed["hosts"] = map[string]any{wakeRoute.Host: map[string]any{"role": "home", "stamp": 99, "account": wakeRoute.Account, "app": wakeRoute.App}}
 		peer := wakeFile("z-peer")
 		peer["box_role"], peer["admitted"], peer["drained"] = "serve", true, false
 		bodies := map[string][]byte{edgesfile.Key("g-first"): wakeBody(t, closed), edgesfile.Key("z-peer"): wakeBody(t, peer)}

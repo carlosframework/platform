@@ -234,10 +234,11 @@ func productionSysOps() sysOps {
 }
 
 type systemApplier struct {
-	floorAlerted  bool
-	rootMoves     rootFloorIdentitySource
-	participation *rootparticipation.Ledger
-	floor         *hostfloor.Disk
+	groupMaintenance *groupMaintenance
+	floorAlerted     bool
+	rootMoves        rootFloorIdentitySource
+	participation    *rootparticipation.Ledger
+	floor            *hostfloor.Disk
 	// floorHook, when set, decides legacy or floor-guarded state once Run
 	// holds the apply lock, so a concurrent run's marker write is never read.
 	floorHook func(*systemApplier) error
@@ -301,7 +302,9 @@ func (a *systemApplier) Run(ctx context.Context, recover bool) (retErr error) {
 			}
 		}
 	}()
-	reapStagingWrites(a.optDir, a.dataDir, a.etcDir, a.ops.logf)
+	if !groupMarkerPresent(a.etcDir) {
+		reapStagingWrites(a.optDir, a.dataDir, a.etcDir, a.ops.logf)
+	}
 	if err := os.MkdirAll(a.rootDir(), 0o755); err != nil {
 		return err
 	}
@@ -326,6 +329,13 @@ func (a *systemApplier) Run(ctx context.Context, recover bool) (retErr error) {
 		}
 		a.ops.logf("system apply: another apply is running; leaving it to finish")
 		return nil
+	}
+	a.resetGroupMaintenance()
+	if err := a.requireGroupMaintenance("check"); err != nil {
+		return err
+	}
+	if groupMarkerPresent(a.etcDir) {
+		reapStagingWrites(a.optDir, a.dataDir, a.etcDir, a.ops.logf)
 	}
 	if a.floorHook != nil {
 		if err := a.floorHook(a); err != nil {
@@ -413,6 +423,9 @@ func (a *systemApplier) Run(ctx context.Context, recover bool) (retErr error) {
 	p, err := a.verifyPointer(ctx)
 	if err != nil {
 		return a.record(req, err)
+	}
+	if err := a.groupStageDigest(p.Current.Artifacts[a.platform].SHA256); err != nil {
+		return err
 	}
 	// The moves protocol floor (moves spec §11), written to disk from the
 	// store before anything is staged, so every check below and every later
@@ -550,6 +563,9 @@ func (a *systemApplier) waitForLock(lock *os.File) (bool, error) {
 // box-changing dance — each step journaled before it happens, and any
 // failure from the quiesce on going to the rollback of step 13.
 func (a *systemApplier) install(ctx context.Context, req systemRequest, p *release.SystemPointer, staged string) error {
+	if err := a.groupTarget(staged, false); err != nil {
+		return err
+	}
 	target := p.Current.Version
 	if err := a.guardImage(staged); err != nil {
 		return err
@@ -619,7 +635,10 @@ func (a *systemApplier) install(ctx context.Context, req systemRequest, p *relea
 	// before the rename; one that is already running is killed, and those
 	// passes are idempotent. Which of their triggers were active is kept, so
 	// a refused rename can put them back.
-	prior := a.quiesce()
+	prior, err := a.quiesce()
+	if err != nil {
+		return a.abandonInstall(req, err, prior)
+	}
 	// The activation rule again, at the step it guards (moves spec §11): the
 	// check before staging can have gone stale, since the agent may have
 	// raised the floor or held a row since. activationGuard holds the floor
@@ -768,7 +787,10 @@ func (a *systemApplier) rearmPending() {
 // timers and paths among them that were active, for rearm to start again
 // if the step they were paused for is refused. When their state cannot be
 // read, all of them are returned: active is what an armed box has.
-func (a *systemApplier) quiesce() []string {
+func (a *systemApplier) quiesce() ([]string, error) {
+	if err := a.requireGroupMaintenance("apply", "rollback"); err != nil {
+		return nil, err
+	}
 	var triggers []string
 	for _, u := range systemQuiesceUnits {
 		if strings.HasSuffix(u, ".timer") || strings.HasSuffix(u, ".path") {
@@ -790,11 +812,17 @@ func (a *systemApplier) quiesce() []string {
 	if _, err := a.ops.systemctl(append([]string{"stop"}, systemQuiesceUnits...)...); err != nil {
 		a.ops.logf("system apply: quiesce: %v (continuing)", err)
 	}
-	return prior
+	return prior, nil
 }
 
 // rearm starts units again (nothing to do for none).
 func (a *systemApplier) rearm(units []string) error {
+	if err := a.requireGroupMaintenance("apply", "rollback"); err != nil {
+		return err
+	}
+	if groupMarkerPresent(a.etcDir) {
+		units = groupManualUnits(units)
+	}
 	if len(units) == 0 {
 		return nil
 	}
@@ -1080,6 +1108,9 @@ func (e activationDeferred) Unwrap() error { return e.error }
 // since reading it runs a binary. A refusal or deferral comes back typed;
 // fn's own error comes back as it is.
 func (a *systemApplier) activationGuard(ctx context.Context, target, running string, fn func(context.Context) error) error {
+	if err := a.requireGroupMaintenance("apply", "rollback"); err != nil {
+		return err
+	}
 	guard := func(ctx context.Context) error {
 		if _, required, err := a.rootMoves.read(); err != nil {
 			return err
@@ -1097,6 +1128,9 @@ func (a *systemApplier) activationGuard(ctx context.Context, target, running str
 		step := func() error {
 			if a.beforeSwap != nil {
 				a.beforeSwap()
+			}
+			if err := a.requireGroupMaintenance("apply", "rollback"); err != nil {
+				return err
 			}
 			return fn(ctx)
 		}
@@ -1258,6 +1292,9 @@ func (a *systemApplier) prevBuild(ctx context.Context) string {
 // in <dir>/plan.json next to them, so a later step can pick up the whole
 // staging (stagedPlan) without exec'ing the binary a second time.
 func (a *systemApplier) stagePlan(ctx context.Context, binary, dir string) (bootstrapPlan, []string, error) {
+	if err := a.groupExecutable(binary); err != nil {
+		return bootstrapPlan{}, nil, err
+	}
 	os.RemoveAll(dir)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return bootstrapPlan{}, nil, err
@@ -1378,6 +1415,15 @@ func (a *systemApplier) journal(j systemJournal) error {
 // next boot — then daemon-reload. Never the staging root's data/: it holds
 // a 0-byte registry.db.
 func (a *systemApplier) installUnits(ctx context.Context, stagedRoot string, remove []string) error {
+	if err := a.requireGroupMaintenance("apply", "rollback"); err != nil {
+		return err
+	}
+	if groupMarkerPresent(a.etcDir) {
+		remove = groupManualUnits(remove)
+		if err := preserveGroupUnits(a.etcDir); err != nil {
+			return err
+		}
+	}
 	claimSettings, settingsErr := readClaimUnitSettings(filepath.Join(a.etcDir, "carlos", "host.env"))
 	if settingsErr != nil {
 		a.ops.logf("system apply: instance-control unit settings: %v", settingsErr)
@@ -1409,6 +1455,9 @@ func (a *systemApplier) installUnits(ctx context.Context, stagedRoot string, rem
 		return err
 	}
 	for _, e := range entries {
+		if groupMarkerPresent(a.etcDir) && groupAutomaticUnit(e.Name()) {
+			continue
+		}
 		if e.IsDir() {
 			continue
 		}
@@ -1500,6 +1549,9 @@ func (a *systemApplier) installUnits(ctx context.Context, stagedRoot string, rem
 // restartEdge resets the failure counter FIRST — a unit that hit its start
 // limit refuses restart, and so would the rollback — then restarts.
 func (a *systemApplier) restartEdge() error {
+	if err := a.requireGroupMaintenance("apply", "rollback"); err != nil {
+		return err
+	}
 	a.ops.systemctl("reset-failed", systemEdgeUnit)
 	_, err := a.ops.systemctl("restart", systemEdgeUnit)
 	return err
@@ -1536,6 +1588,9 @@ func (a *systemApplier) restartEdge() error {
 // systemctl. reset-failed first, as restartEdge does, so a unit that hit
 // its start limit can be restarted at all.
 func (a *systemApplier) restartInstanceControl() error {
+	if err := a.requireGroupMaintenance("apply", "rollback"); err != nil {
+		return err
+	}
 	if _, err := os.Stat(filepath.Join(a.etcDir, "systemd", "system", systemControlUnit)); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
@@ -1566,6 +1621,9 @@ func (a *systemApplier) restartInstanceControl() error {
 // a failure of the update — the edge, the binary and the gate are all fine —
 // and `carlos relay status` is where a dead region is meant to be read.
 func (a *systemApplier) restartRelay() {
+	if err := a.requireGroupMaintenance("apply", "rollback"); err != nil {
+		return
+	}
 	a.ops.systemctl("reset-failed", systemRelayUnit)
 	if _, err := a.ops.systemctl("restart", systemRelayUnit); err != nil {
 		a.ops.logf("system apply: relay restart: %v", err)
@@ -1738,6 +1796,15 @@ func (a *systemApplier) gateCheck(ctx context.Context, target string) (string, e
 // than the relay. Now the list comes from the target build, so the guarantee
 // is enforced here instead, explicitly.
 func (a *systemApplier) arm(plan bootstrapPlan) error {
+	if err := a.requireGroupMaintenance("apply", "rollback"); err != nil {
+		return err
+	}
+	if groupMarkerPresent(a.etcDir) {
+		plan.Enabled = groupManualUnits(plan.Enabled)
+		if plan.Armed != nil {
+			plan.Armed = groupManualUnits(plan.Armed)
+		}
+	}
 	// plan.Armed is the TARGET build's answer to "and which of these get a
 	// start" (discussion #118). Preferring it is what lets a build introduce
 	// a unit that must be started at apply time rather than at the next
@@ -1786,6 +1853,9 @@ func (a *systemApplier) arm(plan bootstrapPlan) error {
 // build's, restoring them again would change nothing, and the box needs a
 // human rather than a loop.
 func (a *systemApplier) rollback(ctx context.Context, req systemRequest, reason string, j *systemJournal) error {
+	if err := a.groupTarget(systemPrevPath(a.optDir), true); err != nil {
+		return err
+	}
 	a.ops.logf("system apply: %s %s: rolling back: %s", a.channel, j.Target, reason)
 	failed := func(what string, err error) error {
 		_ = a.writeResult(req, systemOutcomeRollbackFailed, reason+"; "+what+": "+err.Error())
@@ -1859,6 +1929,9 @@ func (a *systemApplier) rollback(ctx context.Context, req systemRequest, reason 
 // it comes up at the next boot. No restart, no start: what to do about the
 // running edge is the caller's, and at boot the answer is nothing.
 func (a *systemApplier) restoreFiles(ctx context.Context, j *systemJournal) (bootstrapPlan, error) {
+	if err := a.groupTarget(systemPrevPath(a.optDir), true); err != nil {
+		return bootstrapPlan{}, err
+	}
 	prev := systemPrevPath(a.optDir)
 	if err := a.guardImage(prev); err != nil {
 		return bootstrapPlan{}, err
@@ -1887,7 +1960,10 @@ func (a *systemApplier) restoreFiles(ctx context.Context, j *systemJournal) (boo
 	}
 	// The same quiesce the install did: a root pass that is mid-flight
 	// against the failed build must not run on across the swap back.
-	prior := a.quiesce()
+	prior, err := a.quiesce()
+	if err != nil {
+		return bootstrapPlan{}, err
+	}
 	// carlos.prev is copied beside the binary first, outside any lock, and
 	// renamed over it under the activation guard, so the rule's inputs are
 	// held still for a rename rather than a whole binary copy.
@@ -1938,6 +2014,9 @@ func (a *systemApplier) restoreFiles(ctx context.Context, j *systemJournal) (boo
 	}
 	if err := a.installUnits(ctx, prevDir, j.UnitsAdded); err != nil {
 		return bootstrapPlan{}, err
+	}
+	if groupMarkerPresent(a.etcDir) {
+		plan.Enabled = groupManualUnits(plan.Enabled)
 	}
 	if len(plan.Enabled) > 0 {
 		if _, err := a.ops.systemctl(append([]string{"enable"}, plan.Enabled...)...); err != nil {
@@ -2006,9 +2085,18 @@ func copyFileDurable(src, dst string, mode os.FileMode) error {
 // It reports whether it moved the box: a run that recovered has written the
 // result it answers with, and does not then go on to apply a request.
 func (a *systemApplier) recoverIfNeeded(ctx context.Context) (bool, error) {
+	if err := a.requireGroupMaintenance("check"); err != nil {
+		return false, err
+	}
 	j, err := readSystemJournal(a.optDir)
 	if err != nil || j == nil {
 		return false, err
+	}
+	if groupMarkerPresent(a.etcDir) {
+		if err := a.groupTarget(systemPrevPath(a.optDir), true); err != nil {
+			return false, err
+		}
+		j.Phase = systemPhaseInstalled
 	}
 	// The result belongs to the promote being recovered, which the journal
 	// names in full. The request is used only when it is that same promote,
@@ -2091,6 +2179,9 @@ func (a *systemApplier) recoverIfNeeded(ctx context.Context) (bool, error) {
 		// --no-block: this can be running as the edge's own OnFailure=
 		// handler, and a blocking restart of the unit that triggered it
 		// would wait on the job that is waiting on this one.
+		if err := a.requireGroupMaintenance("rollback"); err != nil {
+			return false, err
+		}
 		if _, err := a.ops.systemctl("restart", "--no-block", systemEdgeUnit); err != nil {
 			return false, fmt.Errorf("system apply: recovery: restart: %w", err)
 		}
@@ -2227,6 +2318,9 @@ func carlosVersionOf(out string) string {
 // verifies the copy's sha against the pointer, makes it executable, and
 // runs its `version`. Nothing under /data is read after the copy.
 func (a *systemApplier) stageCandidate(ctx context.Context, p *release.SystemPointer, req systemRequest) (string, error) {
+	if err := a.groupStageDigest(p.Current.Artifacts[a.platform].SHA256); err != nil {
+		return "", err
+	}
 	art, ok := p.Current.Artifacts[a.platform]
 	if !ok {
 		return "", fmt.Errorf("pointer names no artifact for %s", a.platform)

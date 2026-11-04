@@ -9,6 +9,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
+	"github.com/carlosframework/platform/internal/rootaws"
 )
 
 // The AWS adapter for Params (region HA spec 2 §25): SSM Parameter Store
@@ -23,9 +24,11 @@ import (
 // html/template is linked in: about 5 MB of linux/arm64 binary (discussion
 // #275, .amadan/ci.d/20-cross@5). A method value keeps the one call alone.
 type ssmParams struct {
-	getByPath getParametersByPathFunc
-	put       func(context.Context, *ssm.PutParameterInput, ...func(*ssm.Options)) (*ssm.PutParameterOutput, error)
-	kmsKey    string
+	getByPath     getParametersByPathFunc
+	put           func(context.Context, *ssm.PutParameterInput, ...func(*ssm.Options)) (*ssm.PutParameterOutput, error)
+	kmsKey        string
+	group         bool
+	pages, values int
 }
 
 // getParametersByPathFunc is ssm.GetParametersByPathAPIClient over one
@@ -39,11 +42,21 @@ func (f getParametersByPathFunc) GetParametersByPath(ctx context.Context, in *ss
 // openSSMParams opens SSM in awsRegion ("" is the SDK's default region).
 // kmsKey is the key Set encrypts with.
 func openSSMParams(ctx context.Context, awsRegion, kmsKey string) (Params, error) {
+	return openSSMParamsMode(ctx, awsRegion, kmsKey, false)
+}
+func openSSMParamsMode(ctx context.Context, awsRegion, kmsKey string, group bool) (Params, error) {
 	var opts []func(*config.LoadOptions) error
 	if awsRegion != "" {
 		opts = append(opts, config.WithRegion(awsRegion))
 	}
-	cfg, err := config.LoadDefaultConfig(ctx, opts...)
+	if group {
+		opts = append(opts, config.WithRetryMaxAttempts(1))
+	}
+	load := config.LoadDefaultConfig
+	if group {
+		load = rootaws.LoadDefaultConfig
+	}
+	cfg, err := load(ctx, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -52,12 +65,16 @@ func openSSMParams(ctx context.Context, awsRegion, kmsKey string) (Params, error
 		getByPath: getParametersByPathFunc(client.GetParametersByPath),
 		put:       client.PutParameter,
 		kmsKey:    kmsKey,
+		group:     group,
 	}, nil
 }
 
 // ByPath reads every parameter one level under prefix, decrypted, page by
 // page. Any failed page fails the whole read.
 func (p *ssmParams) ByPath(ctx context.Context, prefix string) (map[string]string, error) {
+	if p.group {
+		return p.groupByPath(ctx, prefix)
+	}
 	out := map[string]string{}
 	pages := ssm.NewGetParametersByPathPaginator(p.getByPath, &ssm.GetParametersByPathInput{
 		Path:           aws.String(strings.TrimSuffix(prefix, "/")),
@@ -114,4 +131,40 @@ func (p *ssmParams) SetNew(ctx context.Context, name, value string) error {
 		return ErrExists
 	}
 	return err
+}
+
+func (p *ssmParams) groupByPath(ctx context.Context, prefix string) (map[string]string, error) {
+	out := map[string]string{}
+	var token *string
+	for {
+		if p.pages >= 20 {
+			return nil, ErrGroupConfig
+		}
+		p.pages++
+		page, err := p.getByPath(ctx, &ssm.GetParametersByPathInput{Path: aws.String(strings.TrimSuffix(prefix, "/")), Recursive: aws.Bool(false), WithDecryption: aws.Bool(true), MaxResults: aws.Int32(10), NextToken: token}, func(o *ssm.Options) { o.RetryMaxAttempts = 1 })
+		if err != nil {
+			return nil, err
+		}
+		if page == nil {
+			return nil, ErrGroupConfig
+		}
+		for _, v := range page.Parameters {
+			p.values++
+			if p.values > 100 {
+				return nil, ErrGroupConfig
+			}
+			k, ok := strings.CutPrefix(aws.ToString(v.Name), prefix)
+			if !ok || k == "" || strings.Contains(k, "/") || v.Value == nil {
+				return nil, ErrGroupConfig
+			}
+			if _, dup := out[k]; dup {
+				return nil, ErrConflict
+			}
+			out[k] = *v.Value
+		}
+		if aws.ToString(page.NextToken) == "" {
+			return out, nil
+		}
+		token = page.NextToken
+	}
 }

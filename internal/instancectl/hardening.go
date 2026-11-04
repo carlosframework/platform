@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/hairpin"
 	"github.com/carlosframework/platform/internal/provision"
 )
 
@@ -290,16 +291,31 @@ func (s *Server) allowResolvers(ctx context.Context) (refused []string, err erro
 // remembered in lastDeny, for denyLoop. denyMu runs one call at a time, so
 // an older read can never be applied over a newer one.
 func (s *Server) denyLocalAddrs(ctx context.Context) error {
+	ctx, unlock, lockErr := hairpinLocked(ctx)
+	if lockErr != nil {
+		return lockErr
+	}
+	defer unlock()
 	s.denyMu.Lock()
 	defer s.denyMu.Unlock()
 	local, err := s.localPrefixes()
 	if err != nil {
 		return fmt.Errorf("this box's addresses: %v; the last deny stands", err)
 	}
+	local, hairpinErr := s.hairpinDeny(ctx, local)
 	deny := denySet(local)
 	if len(deny) == 0 {
 		return errors.New("this box's addresses: none read; the last deny stands")
 	}
+	l, group := ctx.Value(hairpinLeaseKey{}).(*hairpin.Lease)
+	s.mu.Lock()
+	unchanged := slices.Equal(deny, s.lastDeny)
+	if group && unchanged && hairpinErr == nil {
+		s.hairpinActive = l.State.Active
+		s.mu.Unlock()
+		return nil
+	}
+	s.mu.Unlock()
 	rendered := make([]string, len(deny))
 	for i, p := range deny {
 		rendered[i] = p.String()
@@ -310,8 +326,9 @@ func (s *Server) denyLocalAddrs(ctx context.Context) error {
 	}
 	s.mu.Lock()
 	s.lastDeny = deny
+	s.hairpinActive = group && l.State.Active
 	s.mu.Unlock()
-	return nil
+	return hairpinErr
 }
 
 // denySet is local sorted by its string form, each prefix once: the deny
@@ -371,16 +388,21 @@ func (s *Server) denyLoopWith(ctx context.Context, ticks <-chan time.Time, done 
 		logErr(err)
 		if err == nil {
 			s.mu.Lock()
-			unchanged := slices.Equal(denySet(local), s.lastDeny)
+			previous := slices.Clone(s.lastDeny)
+			unchanged := slices.Equal(denySet(local), previous)
+			active := s.hairpinActive
 			s.mu.Unlock()
-			if !unchanged {
+			if !unchanged || active {
 				err := s.denyLocalAddrs(ctx)
 				logErr(err)
 				if err == nil {
 					s.mu.Lock()
 					n := len(s.lastDeny)
+					changed := !slices.Equal(previous, s.lastDeny)
 					s.mu.Unlock()
-					s.logf("instance-control: box addresses changed: %d prefixes", n)
+					if changed {
+						s.logf("instance-control: box addresses changed: %d prefixes", n)
+					}
 				}
 				// #328: s.Egress.Sweep(ctx) here (nil-safe)
 			}

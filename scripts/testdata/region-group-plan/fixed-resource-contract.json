@@ -1,0 +1,359 @@
+{
+  "aws_cloudwatch_event_rule.terminations": {
+    "arn": "WEGGIHanLazS",
+    "description": "EC2 instances reaching terminated, for region HA failover.",
+    "event_bus_name": null,
+    "event_pattern": "{\"detail\":{\"state\":[\"terminated\"]},\"detail-type\":[\"EC2 Instance State-change Notification\"],\"source\":[\"aws.ec2\"]}",
+    "force_destroy": null,
+    "id": "XDJXsHYp0",
+    "is_enabled": null,
+    "name": "carlos-test-host-terminations",
+    "name_prefix": "HaZZC",
+    "region": "d3lpDlgNjx",
+    "role_arn": null,
+    "schedule_expression": null,
+    "state": null,
+    "tags": null,
+    "tags_all": {}
+  },
+  "aws_cloudwatch_event_target.terminations": {
+    "appsync_target": [],
+    "arn": "arn:aws:sqs:eu-west-1:123456789012:carlos-test-host-terminations",
+    "batch_target": [],
+    "dead_letter_config": [],
+    "ecs_target": [],
+    "event_bus_name": null,
+    "force_destroy": null,
+    "http_target": [],
+    "id": "OW3Lnom",
+    "input": null,
+    "input_path": null,
+    "input_transformer": [],
+    "kinesis_target": [],
+    "redshift_target": [],
+    "region": "FyIHV",
+    "retry_policy": [],
+    "role_arn": null,
+    "rule": "carlos-test-host-terminations",
+    "run_command_targets": [],
+    "sagemaker_pipeline_target": [],
+    "sqs_target": [],
+    "target_id": "94074w0jY3O"
+  },
+  "aws_cloudwatch_metric_alarm.host_auto_recover": {
+    "actions_enabled": null,
+    "alarm_actions": [
+      "arn:aws:automate:eu-west-1:ec2:recover"
+    ],
+    "alarm_description": "EC2 system-status-check failure \u2014 auto-recovers carlos-test-ie onto healthy hardware.",
+    "alarm_name": "carlos-test-ie-auto-recover",
+    "arn": "4v8aqy8ZV",
+    "comparison_operator": "GreaterThanOrEqualToThreshold",
+    "datapoints_to_alarm": null,
+    "dimensions": {
+      "InstanceId": "i-0123456789abcdef0"
+    },
+    "evaluate_low_sample_count_percentiles": "ftpmcCTESL",
+    "evaluation_criteria": [],
+    "evaluation_interval": null,
+    "evaluation_periods": 2,
+    "evaluation_window": [],
+    "extended_statistic": null,
+    "id": "rww11J47ygB",
+    "insufficient_data_actions": null,
+    "metric_name": "StatusCheckFailed_System",
+    "metric_query": [],
+    "namespace": "AWS/EC2",
+    "ok_actions": null,
+    "period": 60,
+    "region": "4M6nOqZL",
+    "statistic": "Maximum",
+    "tags": {
+      "Name": "carlos-test-ie-auto-recover"
+    },
+    "tags_all": {},
+    "threshold": 1,
+    "threshold_metric_id": null,
+    "treat_missing_data": null,
+    "unit": null,
+    "warm_up_configuration": []
+  },
+  "aws_eip.host": {
+    "address": null,
+    "allocation_id": "nOUuJ",
+    "arn": "abii7LIyl65j",
+    "associate_with_private_ip": null,
+    "association_id": "RfvafTGLnBTDEv",
+    "carrier_ip": "Yu6rVACOx3se9sU",
+    "customer_owned_ip": "k9Cjo",
+    "customer_owned_ipv4_pool": null,
+    "domain": "vpc",
+    "id": "yAJOM3ndzUuE",
+    "instance": "i-0123456789abcdef0",
+    "ipam_pool_id": "N8Rran3kPK",
+    "network_border_group": "is3K7CMG",
+    "network_interface": "9TpmPVrdFUl1C",
+    "private_dns": "tmXXsHTJBo",
+    "private_ip": "L6riU",
+    "ptr_record": "pAZP789aUdcjI",
+    "public_dns": "rvQBzq2sF8RC",
+    "public_ip": "192.0.2.10",
+    "public_ipv4_pool": "XyQm5fxU",
+    "region": "5cwAZKIsnXB",
+    "tags": {
+      "Name": "carlos-test-ie"
+    },
+    "tags_all": {},
+    "timeouts": null
+  },
+  "aws_iam_instance_profile.host": {
+    "arn": "sSC3ejlvnD8e3j",
+    "create_date": "Hr4Sn2DBgiyX",
+    "id": "rBLR68FfLgB1SS",
+    "name": "carlos-test-host",
+    "name_prefix": "gVrAOLquF6RL",
+    "path": null,
+    "role": "carlos-test-host",
+    "tags": null,
+    "tags_all": {},
+    "unique_id": "HoxheCJjbLns"
+  },
+  "aws_iam_role.host": {
+    "arn": "arn:aws:iam::123456789012:role/carlos-test-host",
+    "assume_role_policy": "{\"Statement\":[{\"Action\":\"sts:AssumeRole\",\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"ec2.amazonaws.com\"}}],\"Version\":\"2012-10-17\"}",
+    "create_date": "zBCL1RRid0rp0Gq",
+    "description": null,
+    "force_detach_policies": null,
+    "id": "MD610hxEDrXKow",
+    "inline_policy": [],
+    "managed_policy_arns": [],
+    "max_session_duration": null,
+    "name": "carlos-test-host",
+    "name_prefix": "MQDM",
+    "path": null,
+    "permissions_boundary": null,
+    "tags": null,
+    "tags_all": {},
+    "unique_id": "xf7ioXyMj"
+  },
+  "aws_iam_role_policy.host_buckets": {
+    "id": "PnS1QNTP",
+    "name": "carlos-test-host-buckets",
+    "name_prefix": "ngjHmua9AqfQM",
+    "policy": "{\"Statement\":[{\"Action\":[\"s3:GetObject\",\"s3:PutObject\",\"s3:DeleteObject\"],\"Effect\":\"Allow\",\"Resource\":[\"arn:aws:s3:::carlos-test-platform/*\",\"arn:aws:s3:::carlos-test-ie/*\"]},{\"Action\":[\"s3:ListBucket\",\"s3:GetBucketLocation\"],\"Effect\":\"Allow\",\"Resource\":[\"arn:aws:s3:::carlos-test-platform\",\"arn:aws:s3:::carlos-test-ie\"]},{\"Action\":[\"s3:GetObjectVersion\"],\"Effect\":\"Allow\",\"Resource\":[\"arn:aws:s3:::carlos-test-ie/*\"],\"Sid\":\"PullDoorObjectVersions\"},{\"Action\":[\"s3:DeleteObjectVersion\"],\"Effect\":\"Allow\",\"Resource\":[\"arn:aws:s3:::carlos-test-ie/*\"]},{\"Action\":[\"s3:ListBucketVersions\"],\"Effect\":\"Allow\",\"Resource\":[\"arn:aws:s3:::carlos-test-ie\"],\"Sid\":\"PullDoorVersionList\"},{\"Action\":[\"ssm:GetParameter\"],\"Effect\":\"Allow\",\"Resource\":\"arn:aws:ssm:eu-west-1:123456789012:parameter/carlos/*\"},{\"Action\":[\"ec2:DescribeInstances\",\"ec2:DescribeVolumes\",\"ec2:DescribeAddresses\",\"ec2:DescribeSecurityGroups\",\"ec2:DescribeVpcs\",\"ec2:DescribeSubnets\",\"ec2:DescribeRegions\",\"tag:GetResources\",\"s3:ListAllMyBuckets\",\"s3:GetBucketLocation\",\"s3:GetBucketVersioning\",\"s3:GetEncryptionConfiguration\",\"s3:GetBucketPublicAccessBlock\",\"route53:ListHostedZones\",\"route53:ListResourceRecordSets\",\"iam:ListRoles\",\"iam:ListUsers\",\"iam:ListAttachedRolePolicies\",\"cloudwatch:DescribeAlarms\",\"acm:ListCertificates\",\"sts:GetCallerIdentity\"],\"Effect\":\"Allow\",\"Resource\":\"*\"}],\"Version\":\"2012-10-17\"}",
+    "role": "MD610hxEDrXKow"
+  },
+  "aws_iam_role_policy.host_metrics": {
+    "id": "PnS1QNTP",
+    "name": "carlos-test-host-metrics",
+    "name_prefix": "ngjHmua9AqfQM",
+    "policy": "{\"Statement\":[{\"Action\":[\"cloudwatch:PutMetricData\"],\"Condition\":{\"StringEquals\":{\"cloudwatch:namespace\":\"Carlos/Host\"}},\"Effect\":\"Allow\",\"Resource\":\"*\"}],\"Version\":\"2012-10-17\"}",
+    "role": "MD610hxEDrXKow"
+  },
+  "aws_iam_role_policy.host_release_key_deny": {
+    "id": "PnS1QNTP",
+    "name": "carlos-test-host-release-key-deny",
+    "name_prefix": "ngjHmua9AqfQM",
+    "policy": "{\"Statement\":[{\"Action\":[\"ssm:GetParameter\",\"ssm:GetParameters\",\"ssm:GetParameterHistory\"],\"Effect\":\"Deny\",\"Resource\":\"arn:aws:ssm:*:123456789012:parameter/carlos/release-key\",\"Sid\":\"DenyReleaseKeyReads\"},{\"Action\":\"ssm:GetParametersByPath\",\"Effect\":\"Deny\",\"Resource\":[\"arn:aws:ssm:*:123456789012:parameter/carlos\",\"arn:aws:ssm:*:123456789012:parameter/carlos/\",\"arn:aws:ssm:*:123456789012:parameter\",\"arn:aws:ssm:*:123456789012:parameter/\"],\"Sid\":\"DenyReleaseKeyAncestorPathReads\"}],\"Version\":\"2012-10-17\"}",
+    "role": "MD610hxEDrXKow"
+  },
+  "aws_iam_role_policy.host_ssm_parameter_scope": {
+    "id": "PnS1QNTP",
+    "name": "carlos-test-host-ssm-parameter-scope",
+    "name_prefix": "ngjHmua9AqfQM",
+    "policy": "{\"Statement\":[{\"Action\":[\"ssm:GetParameter\",\"ssm:GetParameters\",\"ssm:GetParameterHistory\",\"ssm:GetParametersByPath\"],\"Effect\":\"Deny\",\"NotResource\":[\"arn:aws:ssm:eu-west-1:123456789012:parameter/carlos/*\"]}],\"Version\":\"2012-10-17\"}",
+    "role": "MD610hxEDrXKow"
+  },
+  "aws_iam_role_policy.host_terminations": {
+    "id": "PnS1QNTP",
+    "name": "carlos-test-host-terminations",
+    "name_prefix": "ngjHmua9AqfQM",
+    "policy": "{\"Statement\":[{\"Action\":[\"sqs:ReceiveMessage\",\"sqs:DeleteMessage\",\"sqs:GetQueueAttributes\"],\"Effect\":\"Allow\",\"Resource\":\"arn:aws:sqs:eu-west-1:123456789012:carlos-test-host-terminations\"}],\"Version\":\"2012-10-17\"}",
+    "role": "MD610hxEDrXKow"
+  },
+  "aws_iam_role_policy_attachment.host_ssm": {
+    "id": "THipllTx5U9G",
+    "policy_arn": "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore",
+    "role": "carlos-test-host"
+  },
+  "aws_instance.host": {
+    "ami": "ami-0123456789abcdef0",
+    "arn": "QwnkgeH",
+    "associate_public_ip_address": false,
+    "availability_zone": "eFkNnqw",
+    "capacity_reservation_specification": [],
+    "cpu_options": [],
+    "credit_specification": [],
+    "disable_api_stop": false,
+    "disable_api_termination": false,
+    "ebs_block_device": [],
+    "ebs_optimized": false,
+    "enable_primary_ipv6": false,
+    "enclave_options": [],
+    "ephemeral_block_device": [],
+    "force_destroy": null,
+    "get_password_data": null,
+    "hibernation": null,
+    "host_id": "JSPSTcOg3QOiv",
+    "host_resource_group_arn": "A6FF",
+    "iam_instance_profile": "carlos-test-host",
+    "id": "i-0123456789abcdef0",
+    "instance_initiated_shutdown_behavior": "mwcuHrS",
+    "instance_lifecycle": "syKC",
+    "instance_market_options": [],
+    "instance_state": "Q9BqhFH6RSIqvGH",
+    "instance_type": "t4g.small",
+    "ipv6_address_count": 0,
+    "ipv6_addresses": [],
+    "key_name": "YlBwEAX",
+    "launch_template": [],
+    "maintenance_options": [],
+    "metadata_options": [
+      {
+        "http_endpoint": "enabled",
+        "http_protocol_ipv6": null,
+        "http_put_response_hop_limit": 1,
+        "http_tokens": "required",
+        "instance_metadata_tags": "BGwGs4xl5gbB"
+      }
+    ],
+    "monitoring": false,
+    "network_interface": [],
+    "outpost_arn": "Wb0Vk",
+    "password_data": "skqDhjd2X7",
+    "placement_group": "B6rY",
+    "placement_group_id": "S7DOaz0XTZZ6",
+    "placement_partition_number": 0,
+    "primary_network_interface": [],
+    "primary_network_interface_id": "uxLze3oyIQ",
+    "private_dns": "8mdHutqKr",
+    "private_dns_name_options": [],
+    "private_ip": "bLsk26hUp8",
+    "public_dns": "IKPTmxp19S",
+    "public_ip": "GXmKGJ",
+    "region": "xflnJYQeQbIG61",
+    "root_block_device": [
+      {
+        "delete_on_termination": true,
+        "device_name": "KU2cgzzfJFhzfZm",
+        "encrypted": true,
+        "iops": 0,
+        "kms_key_id": "AhPsFbShB1K",
+        "tags": null,
+        "tags_all": {},
+        "throughput": 0,
+        "volume_id": "HJ6m2XIlsBE",
+        "volume_size": 20,
+        "volume_type": "gp3"
+      }
+    ],
+    "secondary_network_interface": [],
+    "secondary_private_ips": [],
+    "security_groups": [],
+    "source_dest_check": null,
+    "spot_instance_request_id": "L8wevOpwalE",
+    "subnet_id": "sOX9QI9kr",
+    "tags": {
+      "Name": "carlos-test-ie"
+    },
+    "tags_all": {},
+    "tenancy": "AFTgoZg",
+    "timeouts": null,
+    "user_data": "#!/bin/sh\n",
+    "user_data_base64": "nZRpp5LdRT",
+    "user_data_replace_on_change": false,
+    "volume_tags": null,
+    "vpc_security_group_ids": [
+      "sg-0123456789abcdef0"
+    ]
+  },
+  "aws_security_group.host": {
+    "arn": "UuxOvk",
+    "description": "carlos test host",
+    "egress": [
+      {
+        "cidr_blocks": [
+          "0.0.0.0/0"
+        ],
+        "description": null,
+        "from_port": 0,
+        "ipv6_cidr_blocks": null,
+        "prefix_list_ids": null,
+        "protocol": "-1",
+        "security_groups": null,
+        "self": null,
+        "to_port": 0
+      }
+    ],
+    "id": "sg-0123456789abcdef0",
+    "ingress": [
+      {
+        "cidr_blocks": [
+          "0.0.0.0/0"
+        ],
+        "description": null,
+        "from_port": 443,
+        "ipv6_cidr_blocks": null,
+        "prefix_list_ids": null,
+        "protocol": "tcp",
+        "security_groups": null,
+        "self": null,
+        "to_port": 443
+      },
+      {
+        "cidr_blocks": [
+          "0.0.0.0/0"
+        ],
+        "description": null,
+        "from_port": 80,
+        "ipv6_cidr_blocks": null,
+        "prefix_list_ids": null,
+        "protocol": "tcp",
+        "security_groups": null,
+        "self": null,
+        "to_port": 80
+      }
+    ],
+    "name": "carlos-test-ie",
+    "name_prefix": "HJTg",
+    "owner_id": "HdNvRrVsMW",
+    "region": "O6prSzyl9FG9gSH",
+    "revoke_rules_on_delete": null,
+    "tags": null,
+    "tags_all": {},
+    "timeouts": null,
+    "vpc_id": "FH5Ip"
+  },
+  "aws_sqs_queue.terminations": {
+    "arn": "arn:aws:sqs:eu-west-1:123456789012:carlos-test-host-terminations",
+    "content_based_deduplication": null,
+    "deduplication_scope": "JSoIGMs",
+    "delay_seconds": null,
+    "fifo_queue": null,
+    "fifo_throughput_limit": "zmXHCoYqC3J",
+    "id": "WtiB",
+    "kms_data_key_reuse_period_seconds": 0,
+    "kms_master_key_id": null,
+    "max_message_size": null,
+    "message_retention_seconds": 1209600,
+    "name": "carlos-test-host-terminations",
+    "name_prefix": "JAL9PFkPG",
+    "policy": "4mhw8",
+    "receive_wait_time_seconds": null,
+    "redrive_allow_policy": "bFz5SMJXsOg2",
+    "redrive_policy": "EqA7gxVO",
+    "region": "lYXwPxpua8WY",
+    "sqs_managed_sse_enabled": true,
+    "tags": null,
+    "tags_all": {},
+    "timeouts": null,
+    "url": "QZ15oG8m8",
+    "visibility_timeout_seconds": null
+  },
+  "aws_sqs_queue_policy.terminations": {
+    "id": "0VDztqtcXHZK",
+    "policy": "{\"Statement\":[{\"Action\":\"sqs:SendMessage\",\"Condition\":{\"ArnEquals\":{\"aws:SourceArn\":\"WEGGIHanLazS\"}},\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"events.amazonaws.com\"},\"Resource\":\"arn:aws:sqs:eu-west-1:123456789012:carlos-test-host-terminations\",\"Sid\":\"TheTerminationRuleMaySend\"},{\"Action\":\"sqs:SendMessage\",\"Condition\":{\"ArnNotEquals\":{\"aws:SourceArn\":\"WEGGIHanLazS\"}},\"Effect\":\"Deny\",\"Principal\":\"*\",\"Resource\":\"arn:aws:sqs:eu-west-1:123456789012:carlos-test-host-terminations\",\"Sid\":\"NobodyElseMaySend\"}],\"Version\":\"2012-10-17\"}",
+    "queue_url": "WtiB",
+    "region": "AOR7gRx"
+  }
+}

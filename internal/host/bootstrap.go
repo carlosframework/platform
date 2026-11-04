@@ -12,6 +12,7 @@ package host
 import (
 	"github.com/carlosframework/platform/internal/cliflag"
 	"github.com/carlosframework/platform/internal/demo"
+	"github.com/carlosframework/platform/internal/hostenv"
 
 	"bytes"
 	"embed"
@@ -311,7 +312,23 @@ func RunBootstrap(args []string) {
 	if *planJSON && filepath.Clean(*root) == "/" {
 		log.Fatal("bootstrap: -plan-json is for a staging root")
 	}
+	var group *hostenv.GroupConfig
+	if filepath.Clean(*root) == "/" {
+		var err error
+		group, err = loadGroupConfiguration(os.Getenv)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if group != nil {
+			if _, _, _, err = groupBootEvidence(*group); err != nil {
+				log.Fatal(err)
+			}
+		}
+	}
 	if *offcloud {
+		if group != nil {
+			log.Fatal(hostenv.ErrGroupConfig)
+		}
 		if err := bootstrapOffcloud(*root, consumers); err != nil {
 			log.Fatalf("bootstrap: %v", err)
 		}
@@ -319,6 +336,11 @@ func RunBootstrap(args []string) {
 	}
 	if err := bootstrapWith(*root, consumers, *planJSON); err != nil {
 		log.Fatalf("bootstrap: %v", err)
+	}
+	if group != nil && !groupInstallationConsumed("/etc") {
+		if err := initializeGroupLaunch(*group); err != nil {
+			log.Fatal(err)
+		}
 	}
 }
 
@@ -371,6 +393,19 @@ func bootstrap(root string, consumers []string) error {
 // every "wrote"/"created" line below is redirected to stderr so the JSON
 // plan currentBootstrapPlan() prints is alone on stdout.
 func bootstrapWith(root string, consumers []string, planJSON bool) error {
+	live := filepath.Clean(root) == "/"
+	group := live && groupMarkerPresent("/etc")
+	if group {
+		unlock, err := guardGroupBootstrap()
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
+	return bootstrapWithGroup(root, consumers, planJSON, group)
+}
+
+func bootstrapWithGroup(root string, consumers []string, planJSON, group bool) error {
 	live := filepath.Clean(root) == "/"
 	hostEnv := filepath.Join(root, "etc", "carlos", "host.env")
 	if live {
@@ -518,6 +553,9 @@ func bootstrapWith(root string, consumers []string, planJSON bool) error {
 		return err
 	}
 	for _, name := range names {
+		if group && groupAutomaticUnit(name) {
+			continue
+		}
 		content, err := unitsFS.ReadFile("units/" + name)
 		if err != nil {
 			return fmt.Errorf("read embedded unit %s: %v", name, err)
@@ -590,10 +628,25 @@ func bootstrapWith(root string, consumers []string, planJSON bool) error {
 	fmt.Fprintf(out, "  wrote %s\n", journaldPath)
 
 	tmpfilesPath := filepath.Join(root, "etc", "tmpfiles.d", "carlos.conf")
-	if err := os.WriteFile(tmpfilesPath, []byte(tmpfilesConf), 0o644); err != nil {
+	conf := tmpfilesConf
+	if group {
+		if err := writeFileDurable(filepath.Join(root, "etc/tmpfiles.d/carlos-group-maintenance.conf"), []byte("d /run/carlos-group-maintenance 0700 root root -\n"), 0644); err != nil {
+			return err
+		}
+		if err := preserveGroupUnits(filepath.Join(root, "etc")); err != nil {
+			return err
+		}
+	}
+	if err := os.WriteFile(tmpfilesPath, []byte(conf), 0o644); err != nil {
 		return fmt.Errorf("write %s: %v", tmpfilesPath, err)
 	}
 	fmt.Fprintf(out, "  wrote %s\n", tmpfilesPath)
+
+	toEnable := enabledUnits
+	if group {
+		toEnable = groupManualUnits(toEnable)
+	}
+	launchPlan := systemctlPlan(toEnable)
 
 	if !live {
 		if planJSON {
@@ -609,7 +662,7 @@ func bootstrapWith(root string, consumers []string, planJSON bool) error {
 			fmt.Printf("  %s\n", strings.Join(args, " "))
 		}
 		fmt.Printf("  %s\n", strings.Join(tmpfilesApply, " "))
-		for _, args := range systemctlPlan(enabledUnits) {
+		for _, args := range launchPlan {
 			fmt.Printf("  systemctl %s\n", strings.Join(args, " "))
 		}
 		fmt.Printf("  systemctl %s\n", strings.Join(journaldReload, " "))
@@ -623,7 +676,7 @@ func bootstrapWith(root string, consumers []string, planJSON bool) error {
 	if out, err := exec.Command(tmpfilesApply[0], tmpfilesApply[1:]...).CombinedOutput(); err != nil {
 		return fmt.Errorf("%s: %v: %s", strings.Join(tmpfilesApply, " "), err, strings.TrimSpace(string(out)))
 	}
-	for _, args := range systemctlPlan(enabledUnits) {
+	for _, args := range launchPlan {
 		if err := systemctl(args...); err != nil {
 			return err
 		}

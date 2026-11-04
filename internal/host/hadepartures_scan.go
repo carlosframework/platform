@@ -75,6 +75,11 @@ func unrelatedDepartureLock(v hafresh.View, ref, iid string) bool {
 }
 func scanDigest(v any) string { b, _ := json.Marshal(v); return fmt.Sprintf("%x", sha256.Sum256(b)) }
 func (c *Controller) ScanPass(ctx context.Context) (bool, error) {
+	ctx, done, ok := c.beginWork(ctx)
+	if !ok {
+		return false, nil
+	}
+	defer done()
 	c.scanMu.Lock()
 	defer c.scanMu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -354,6 +359,11 @@ func (c *Controller) Complete(ctx context.Context, id string) error {
 	return c.complete(ctx, id)
 }
 func (c *Controller) complete(ctx context.Context, id string) (result error) {
+	ctx, done, allowed := c.beginWork(ctx)
+	if !allowed {
+		return errDeparturePending
+	}
+	defer done()
 	d, err := c.cfg.Registry.Departure(ctx, id)
 	if err != nil {
 		return err
@@ -542,6 +552,11 @@ func departurePermissionFault(err error) bool {
 }
 
 func (c *Controller) adoptMeasured(ctx context.Context, h provision.DepartureHost, d registry.HADeparture, v hafresh.View) (activator.AdoptResult, error) {
+	ctx, done, ok := c.beginWork(ctx)
+	if !ok {
+		return activator.Deferred, errDeparturePending
+	}
+	defer done()
 	began := time.Now()
 	result, err := c.cfg.Adopt(ctx, h, d, v)
 	code := "deferred"

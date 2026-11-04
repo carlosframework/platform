@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/edgesfile"
+	"github.com/carlosframework/platform/internal/hairpin"
 )
 
 // imdsAddresses is the AWS adapter of AddressSource (region HA spec 2
@@ -73,5 +74,22 @@ func (s imdsAddresses) BoxAddresses() (BoxAddresses, bool) {
 // publication that host.env does not fully answer; a failed request makes
 // that publication unknown, and the pass writes nothing and retries.
 func boxAddressSource(getenv func(string) string) AddressSource {
+	if c, err := hairpin.Load(); c != nil || err != nil {
+		return groupAddressSnapshot{config: c, err: err}
+	}
 	return envAddresses{getenv: getenv, provider: newIMDSAddresses()}
+}
+
+// Group addresses remain bound to root's verified boot snapshot until an
+// explicit reseed. This replaces the existing repeated IMDS address adapter.
+type groupAddressSnapshot struct {
+	config *hairpin.Config
+	err    error
+}
+
+func (s groupAddressSnapshot) BoxAddresses() (BoxAddresses, bool) {
+	if s.err != nil || s.config == nil {
+		return BoxAddresses{}, false
+	}
+	return BoxAddresses{Private: s.config.PrimaryIPv4, PrivateCIDR: s.config.PrivateCIDR, Public: s.config.PublicIPv4}, true
 }

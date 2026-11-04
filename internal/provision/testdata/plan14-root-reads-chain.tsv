@@ -84,3 +84,4 @@ plan14-root-reads-stateless-coordinator-route.tsv	7974cb078e82272605cbc8ef6809c9
 plan14-root-reads-stateless-replicas-2.tsv	59c0891618b9befae27ebe04d0a67b08c7f7658bca9f1c78bf6d05eb7a708e82
 plan14-root-reads-region-ha-p2b.tsv	59c0891618b9befae27ebe04d0a67b08c7f7658bca9f1c78bf6d05eb7a708e82
 plan14-root-reads-stateless-replicas-3.tsv	703d9a189185e2075ec088bf9349e5813257308c67187b5968680ea4f9635af1
+plan14-root-reads-region-ha-p3b.tsv	face84b4c688cd3c179b0a34ced4d3521e71de8e63cbd45f21c27972c5b1a921

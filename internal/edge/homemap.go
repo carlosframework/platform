@@ -237,6 +237,8 @@ type edgesAssetsView struct {
 
 // homeEntry is one folded answer: where to dial, and which box that is.
 type homeEntry struct {
+	claims      []edgesfile.NameClaim
+	routeExists bool
 	// eip is the address to dial: edgesfile.Reader.Dial's answer, the home box's
 	// private address within its region and its EIP from anywhere else.
 	eip string
@@ -269,7 +271,10 @@ type homeEntry struct {
 // homeSnapshot is one poll's result, swapped in whole and immutable once
 // published, so a reader holds no lock past the pointer read.
 type homeSnapshot struct {
+	groupObserved     bool
 	departureComplete bool
+	readerCheckedAt   time.Time
+	readerComplete    bool
 	// files is the parsed per-box file, keyed by its BUCKET key. This is the
 	// carry-forward unit: an object that could not be read (or could not be
 	// parsed) this poll keeps its previous parse, per box, so one bad file
@@ -471,6 +476,13 @@ func (m *homeMap) refresh(ctx context.Context, readHosts bool) error {
 	if readHosts {
 		hostsErr = m.refreshHosts(ctx)
 	}
+	// Readers use the same full fold and change-index validation as routing.
+	m.mu.Lock()
+	current := *m.snap
+	current.readerComplete = hostsErr == nil && current.read && current.readerComplete
+	current.readerCheckedAt = m.clock()
+	m.snap = &current
+	m.mu.Unlock()
 	keysErr := m.refreshKeys(ctx)
 	if hostsErr == nil {
 		m.health.MapLoaded()
@@ -499,6 +511,17 @@ func (m *homeMap) clock() time.Time {
 	return time.Now()
 }
 
+func (m *homeMap) noteGroupPublisher() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	next := *m.snap
+	next.groupObserved = true
+	// A prior complete absence must not look like retirement evidence while
+	// this refresh is still reading the newly observed publisher.
+	next.readerComplete = false
+	m.snap = &next
+}
+
 // refreshHosts rebuilds the whole map from one list plus a get per key — no
 // delta cleverness, for certMirror.Refresh's reason: a full rebuild is what
 // makes a RETIRED box's hosts actually leave the map.
@@ -525,6 +548,7 @@ func (m *homeMap) refreshHosts(ctx context.Context) error {
 	// BUCKET would not hand over, which is the one that says "this is not an
 	// object fault at all" when it covers everything (see below).
 	var tried, failed, unread int
+	var readerMissing bool
 	var lastErr error
 	for _, key := range keys {
 		// The prefix is flat and every member is <box>.json. Anything else
@@ -534,10 +558,14 @@ func (m *homeMap) refreshHosts(ctx context.Context) error {
 			continue
 		}
 		tried++
+		if edgesfile.IsGroupReference(strings.TrimSuffix(name, ".json")) {
+			m.noteGroupPublisher()
+		}
 		body, etag, err := m.s.Get(ctx, key)
 		if errors.Is(err, os.ErrNotExist) {
-			// Raced a delete between the list and the get — the box was
-			// retired mid-poll. Not a fault; it is simply gone.
+			// Routing can drop a concurrently deleted row. The reader gate
+			// cannot use this partial inventory as retirement evidence.
+			readerMissing = true
 			continue
 		}
 		// ONE bad object is not a bad poll, whichever way it went bad.
@@ -551,6 +579,9 @@ func (m *homeMap) refreshHosts(ctx context.Context) error {
 			err = perr
 		} else {
 			f.etag = etag
+			if edgesfile.IsGroupReference(f.Box) {
+				m.noteGroupPublisher()
+			}
 			next[key] = f
 			continue
 		}
@@ -578,7 +609,7 @@ func (m *homeMap) refreshHosts(ctx context.Context) error {
 		// deterministic; say so once a refresh.
 		log.Printf("edge: home map: %d host(s) published by two boxes at the same installation stamp, e.g. %s", len(tied), tied[0])
 	}
-	snap := &homeSnapshot{files: next, hosts: hosts, read: true, departureComplete: failed == 0}
+	snap := &homeSnapshot{groupObserved: m.snapshot().groupObserved, files: next, hosts: hosts, read: true, departureComplete: failed == 0, readerComplete: failed == 0 && !readerMissing}
 	m.mu.Lock()
 	m.snap = snap
 	wake := m.hostsWake
@@ -817,37 +848,10 @@ func (m *homeMap) logPartialPoll(failed, tried int, err error) {
 	}
 }
 
-// foldHomes turns the per-box files into one host→home map.
-//
-// Three exclusions, each of which is a request this box must never make:
-//
-//   - OWN BOX. A host homed here is SERVED here; offering it as a backhaul
-//     target would have the edge dial itself. Excluded by the file's own box
-//     field rather than by its object name, because the field is what the
-//     publisher stamps and what self is derived to match.
-//   - NO DIAL ADDRESS. Task 1 publishes a box with no discoverable public IP
-//     as eip:"" so the DR runbook still gets its hosts list. There is
-//     nothing to dial, so it is not a target. The address is edgesfile.Reader.Dial's:
-//     a box in this box's own region is dialled at its private address when
-//     it publishes one (region HA spec 2 §6), every other at its EIP.
-//   - A ROLE THIS BUILD DOES NOT KNOW. Only "home" routes. The role field
-//     exists so read-local roles can be added later; a reader that treated
-//     every role as a home would send traffic to a box that had declared it
-//     serves only reads.
-//
-// Iteration is over SORTED file keys so a duplicate claim — two boxes both
-// saying they home one host, which is a placement bug mid-move — resolves the
-// same way on every edge in the deployment. Convergent-but-wrong beats
-// split-and-wrong: the whole fleet aiming at one box is a condition that heals
-// on the next publish, where half the fleet aiming at each is a condition that
-// looks fine from any single box.
-//
-// The dial rule and the order are shared with the console's status door
-// (#396): this fold dials through edgesfile.Reader.Dial with this edge's
-// own reader context (its box, its own file's network, its region HA
-// switch) and orders claims by edgesfile.HomeBeats; the door elects
-// through edgesfile.ElectHomesForEveryReader, the same election for every
-// kind of reader.
+// foldHomes retains every admission-aware namespace claim, including closed
+// and address-less entries. ResolveNameAuthority chooses ownership before
+// service. Certificate classes are unioned independently of that choice.
+// Sorted file keys preserve the existing stamp and lifetime tie order.
 func foldHomes(files map[string]edgesFileView, self string, privateDial bool) (map[string]homeEntry, []string) {
 	keys := make([]string, 0, len(files))
 	for k := range files {
@@ -863,6 +867,8 @@ func foldHomes(files map[string]edgesFileView, self string, privateDial bool) (m
 	}
 	reader := edgesfile.Reader{Box: self, Self: own.dialPoint(), SelfKnown: ownKnown, PrivateDial: privateDial}
 	hosts := make(map[string]homeEntry)
+	claims := make(map[string][]edgesfile.NameClaim)
+	entries := make(map[string]map[string]homeEntry)
 	for _, k := range keys {
 		f := files[k]
 		if f.Box == "" || f.Box == self {
@@ -873,57 +879,51 @@ func foldHomes(files map[string]edgesFileView, self string, privateDial bool) (m
 			if host == "" {
 				continue
 			}
-			switch h.Role {
-			case edgeRoleHome:
-				// A dial target needs an address. A file with none (a box
-				// with no discoverable public IP) still carries its cert
-				// halves below; its dial halves are simply not dialable.
-				if addr == "" {
-					if !h.Wildcard || !strings.HasPrefix(host, "*.") {
-						continue
-					}
-					h.Role = edgeRoleWildcard
-				}
-			case edgeRoleWildcard:
-				// The cert-only role is defined for marked catch-all keys
-				// alone; on an exact key it would be a KnownHost admission
-				// with no dial behind it — refused.
-				if !h.Wildcard || !strings.HasPrefix(host, "*.") {
-					continue
-				}
-			default:
+			if h.Role != edgeRoleHome && (h.Role != edgeRoleWildcard || !h.Wildcard || !strings.HasPrefix(host, "*.")) {
 				continue
 			}
-			in := homeEntry{eip: addr, box: f.Box, platform: h.Platform && !h.Alias && !h.Wildcard, alias: h.Alias, wildcard: h.Wildcard, dial: h.Role == edgeRoleHome && f.HomeEligible(),
-				account: h.Account, app: h.App, stamp: h.Stamp, incarnation: h.Incarnation, servingSeq: h.ServingSeq, targetHost: h.TargetHost, assets: h.Assets}
-			prev, dup := hosts[host]
-			if !dup {
-				hosts[host] = in
+			// Preserve address-less legacy publication behavior. Admission-aware
+			// files retain namespace even before the first address is available.
+			if addr == "" && len(f.BoxRole) == 0 && len(f.Admitted) == 0 && len(f.Drained) == 0 && (!h.Wildcard || !strings.HasPrefix(host, "*.")) {
 				continue
 			}
-			// A collision merges CLASSES and picks ONE dial target: the
-			// classes are facts about the name (a delegated parent's PEM
-			// must load everywhere even if some other box also routes the
-			// key), the dial target is a choice. First box in sorted order
-			// wins the dial — except that a ROUTE beats an ALIAS whatever
-			// the order (#287), any dial target beats none, and stamps and
-			// then lifetime pairs order the rest (dialBeats). The owner, the
-			// stamp, the pair and the target are part of the dial choice,
-			// not classes: they come whole from the winner, so a route that
-			// replaces an alias never inherits the alias's owner or pair,
-			// even when it publishes none of its own.
-			merged := prev
-			merged.platform = prev.platform || in.platform
-			merged.wildcard = prev.wildcard || in.wildcard
-			if dialBeats(in, prev) {
-				merged.eip, merged.box, merged.alias, merged.dial = in.eip, in.box, in.alias, true
-				merged.account, merged.app, merged.stamp = in.account, in.app, in.stamp
-				merged.incarnation, merged.servingSeq, merged.targetHost = in.incarnation, in.servingSeq, in.targetHost
-				merged.assets = in.assets
+			role := h.Role
+			if addr == "" && len(f.BoxRole) == 0 && len(f.Admitted) == 0 && len(f.Drained) == 0 {
+				role = edgeRoleWildcard
 			}
+			c := edgesfile.NameClaim{Source: k, Name: host, Class: edgesfile.NameClassOf(role, h.Alias), Account: h.Account, App: h.App,
+				AdmissionAware: len(f.BoxRole) > 0 || len(f.Admitted) > 0 || len(f.Drained) > 0,
+				TargetHost:     h.TargetHost, Stamp: h.Stamp, Incarnation: h.Incarnation, ServingSeq: h.ServingSeq,
+				Eligible: h.Role == edgeRoleHome && f.HomeEligible() && addr != "", Dial: addr, Box: f.Box}
+			claims[host] = append(claims[host], c)
+			if entries[host] == nil {
+				entries[host] = map[string]homeEntry{}
+			}
+			entries[host][k] = homeEntry{eip: addr, box: f.Box, alias: h.Alias, account: h.Account, app: h.App, stamp: h.Stamp,
+				incarnation: h.Incarnation, servingSeq: h.ServingSeq, targetHost: h.TargetHost, assets: h.Assets}
+			merged := hosts[host]
+			merged.platform = merged.platform || (h.Platform && !h.Alias && !h.Wildcard)
+			merged.wildcard = merged.wildcard || h.Wildcard
 			hosts[host] = merged
 		}
 	}
+	for name, cs := range claims {
+		r := edgesfile.ResolveNameAuthority(name, nil, cs)
+		classes := hosts[name]
+		h := entries[name][cs[0].Source]
+		if r.State != edgesfile.NameAbsent {
+			h = entries[name][r.Authority.Source]
+		}
+		if r.State == edgesfile.NameDialable {
+			h = entries[name][r.Serving.Source]
+			h.dial = true
+		}
+		h.claims = cs
+		h.routeExists = r.RouteExists
+		h.platform, h.wildcard = classes.platform, classes.wildcard
+		hosts[name] = h
+	}
+
 	return hosts, tiedStamps(files)
 }
 
@@ -1066,12 +1066,13 @@ func (m *homeMap) ExactHome(host string) (eip, box string, ok bool) {
 	if m == nil || m.self == "" {
 		return "", "", false
 	}
-	if h, found := m.snapshot().hosts[host]; found {
-		if !h.dial {
-			return "", "", true
-		}
+	r := m.resolveName(host, nil, true)
+	if r.State == edgesfile.NameHeld {
+		return "", "", true
+	}
+	if r.State == edgesfile.NameDialable {
 		observeRegional("exact-home", host)
-		return h.eip, h.box, true
+		return r.Serving.Dial, r.Serving.Box, true
 	}
 	return "", "", false
 }
@@ -1084,18 +1085,57 @@ func (m *homeMap) lookupHome(host string) (homeEntry, bool) {
 		return homeEntry{}, false
 	}
 	hosts := m.snapshot().hosts
-	if h, ok := hosts[host]; ok {
-		if !h.dial {
-			return homeEntry{}, true
+	r := resolveHomeName(host, nil, false, hosts)
+	if r.State == edgesfile.NameHeld {
+		return homeEntry{}, true
+	}
+	if r.State == edgesfile.NameDialable {
+		h := hosts[r.Serving.Name]
+		c := r.Serving
+		if h.box != c.Box {
+			h.assets = nil
 		}
+		h.eip, h.box, h.dial = c.Dial, c.Box, true
+		h.account, h.app = c.Account, c.App
+		h.alias, h.stamp = c.Class == edgesfile.NameAlias, c.Stamp
+		h.incarnation, h.servingSeq, h.targetHost = c.Incarnation, c.ServingSeq, c.TargetHost
 		return h, true
 	}
-	if i := strings.IndexByte(host, '.'); i > 0 {
-		if h, ok := hosts["*"+host[i:]]; ok && h.dial {
-			return h, true
+	return homeEntry{}, false
+}
+
+func (m *homeMap) resolveName(host string, local []edgesfile.NameClaim, exact bool) edgesfile.NameResolution {
+	var hosts map[string]homeEntry
+	if m != nil && m.self != "" {
+		snap := m.snapshot()
+		hosts = snap.hosts
+		own := snap.files[edgesfile.Key(m.self)]
+		if len(own.BoxRole) > 0 || len(own.Admitted) > 0 || len(own.Drained) > 0 {
+			local = slices.Clone(local)
+			for i := range local {
+				local[i].AdmissionAware = true
+			}
 		}
 	}
-	return homeEntry{}, false
+	return resolveHomeName(host, local, exact, hosts)
+}
+
+func resolveHomeName(host string, local []edgesfile.NameClaim, exact bool, hosts map[string]homeEntry) edgesfile.NameResolution {
+	var peers []edgesfile.NameClaim
+	if hosts != nil {
+		add := func(name string) {
+			if h, ok := hosts[name]; ok {
+				peers = append(peers, h.claims...)
+			}
+		}
+		add(host)
+		if !exact {
+			if i := strings.IndexByte(host, '.'); i > 0 {
+				add("*" + host[i:])
+			}
+		}
+	}
+	return edgesfile.ResolveNameAuthority(host, local, peers)
 }
 
 // Owner answers, from one read of one snapshot, both whom the edge-local

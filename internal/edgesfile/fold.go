@@ -191,7 +191,7 @@ func DeploymentRoutesComplete(ctx context.Context, s release.Store, now time.Tim
 		}
 		joined++
 		for host, h := range f.Hosts {
-			if h.Role == RoleHome && !h.Alias {
+			if ResolveNameAuthority(host, nil, []NameClaim{{Name: host, Class: NameClassOf(h.Role, h.Alias)}}).RouteExists {
 				out[host] = true
 			}
 		}

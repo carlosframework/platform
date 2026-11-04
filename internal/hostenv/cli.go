@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // carlos system host-env write|seed (region HA spec 2 §5 step 2).
@@ -18,7 +19,7 @@ import (
 //   - seed is the operator's: it writes a box's existing host.env into
 //     the parameter layout, once per region.
 
-const hostEnvUsage = `usage: carlos system host-env write --deployment <name> --region <code> [--aws-region <region>]
+const hostEnvUsage = `usage: carlos system host-env write --deployment <name> --region <code> [--aws-region <region>] [--group [--install]]
        carlos system host-env seed --deployment <name> --region <code> --kms-key <key> [--aws-region <region>] [--from <path>]
 
   write  build host.env from the deployment's parameters (root)
@@ -35,7 +36,17 @@ var openParams = openSSMParams
 
 // RunSystemHostEnv is `carlos system host-env`.
 func RunSystemHostEnv(args []string) {
-	if err := runHostEnv(context.Background(), args, os.Stdout, os.Geteuid(), openParams); err != nil {
+	group := false
+	for _, arg := range args {
+		if arg == "--group" || arg == "-group" || strings.HasPrefix(arg, "--group=") || strings.HasPrefix(arg, "-group=") {
+			group = true
+		}
+	}
+	opener := openParams
+	if group {
+		opener = func(ctx context.Context, r, k string) (Params, error) { return openSSMParamsMode(ctx, r, k, true) }
+	}
+	if err := runHostEnv(context.Background(), args, os.Stdout, os.Geteuid(), opener); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
@@ -53,7 +64,12 @@ func runHostEnv(ctx context.Context, args []string, out io.Writer, euid int, ope
 	awsRegion := fs.String("aws-region", "", "")
 	kmsKey := fs.String("kms-key", "", "")
 	from := fs.String("from", Path, "")
+	group := fs.Bool("group", false, "")
+	install := fs.Bool("install", false, "")
 	if err := fs.Parse(args[1:]); err != nil || fs.NArg() != 0 || *deployment == "" || *region == "" {
+		return usageError()
+	}
+	if (*group && verb != "write") || (*install && !*group) {
 		return usageError()
 	}
 	switch verb {
@@ -61,11 +77,34 @@ func runHostEnv(ctx context.Context, args []string, out io.Writer, euid int, ope
 		if euid != 0 {
 			return errors.New("carlos system host-env write runs as root: it writes a root-owned file")
 		}
+		var c GroupConfig
+		var err error
+		if *group {
+			raw, e := ReadGroupFile(GroupConfigPath, 0, 0644)
+			if e != nil {
+				return e
+			}
+			c, err = ParseGroupConfig(raw)
+			if err != nil {
+				return err
+			}
+			if c.Deployment != *deployment || c.Region != *region || c.AWSRegion != *awsRegion {
+				return ErrGroupConfig
+			}
+		}
 		p, err := open(ctx, *awsRegion, "")
 		if err != nil {
 			return err
 		}
-		body, err := Fetch(ctx, p, *deployment, *region)
+		var body []byte
+		if *group {
+			if s, ok := p.(*ssmParams); ok {
+				s.group = true
+			}
+			body, err = FetchGroup(ctx, p, c)
+		} else {
+			body, err = Fetch(ctx, p, *deployment, *region)
+		}
 		if err != nil {
 			return fmt.Errorf("host.env was not written: %w", err)
 		}
@@ -74,6 +113,11 @@ func runHostEnv(ctx context.Context, args []string, out io.Writer, euid int, ope
 		// replaced whole (writeHostEnv).
 		if err := writeHostEnv(hostEnvRoot, body); err != nil {
 			return fmt.Errorf("host.env was not written: %w", err)
+		}
+		if *install {
+			if err := installGroup(ctx, body); err != nil {
+				return err
+			}
 		}
 		fmt.Fprintln(out, wroteFileLine(filepath.Join(hostEnvRoot, Path), *region))
 		return nil

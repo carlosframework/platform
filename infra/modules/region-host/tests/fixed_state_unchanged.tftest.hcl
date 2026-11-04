@@ -1,6 +1,8 @@
 # Plan-time tests for the host instance's metadata service settings.
 # mock_provider means no AWS account and no credentials.
-mock_provider "aws" {}
+mock_provider "aws" {
+  mock_data "aws_region" { defaults = { region = "eu-west-1" } }
+}
 
 override_data {
   target = data.aws_vpcs.default
@@ -60,16 +62,16 @@ run "fixed_state_unchanged" {
   command = plan
   assert {
     condition = (
-      aws_instance.host.instance_type == "t4g.small" &&
-      aws_instance.host.iam_instance_profile == "carlos-test-host" &&
-      aws_instance.host.vpc_security_group_ids == toset(["sg-0123456789abcdef0"]) &&
-      aws_instance.host.user_data == "#!/bin/sh\n" &&
-      !aws_instance.host.user_data_replace_on_change &&
-      aws_instance.host.root_block_device[0].volume_size == 20 &&
-      aws_instance.host.root_block_device[0].volume_type == "gp3" &&
-      aws_instance.host.root_block_device[0].encrypted &&
-      aws_instance.host.root_block_device[0].delete_on_termination &&
-      aws_eip.host.instance == "i-0123456789abcdef0" &&
+      aws_instance.host[0].instance_type == "t4g.small" &&
+      aws_instance.host[0].iam_instance_profile == "carlos-test-host" &&
+      aws_instance.host[0].vpc_security_group_ids == toset(["sg-0123456789abcdef0"]) &&
+      aws_instance.host[0].user_data == "#!/bin/sh\n" &&
+      !aws_instance.host[0].user_data_replace_on_change &&
+      aws_instance.host[0].root_block_device[0].volume_size == 20 &&
+      aws_instance.host[0].root_block_device[0].volume_type == "gp3" &&
+      aws_instance.host[0].root_block_device[0].encrypted &&
+      aws_instance.host[0].root_block_device[0].delete_on_termination &&
+      aws_eip.host[0].instance == "i-0123456789abcdef0" &&
       aws_iam_instance_profile.host.role == "carlos-test-host"
     )
     error_message = "fixed instance, profile, security group and volume contract changed"
@@ -87,8 +89,8 @@ run "fixed_state_unchanged" {
     error_message = "legacy fixed outputs changed"
   }
   assert {
-    condition = length(aws_security_group.host.ingress) == 2 && alltrue([
-      for rule in aws_security_group.host.ingress :
+    condition = length(aws_security_group.host[0].ingress) == 2 && alltrue([
+      for rule in aws_security_group.host[0].ingress :
       rule.protocol == "tcp" && contains([80, 443], rule.from_port) &&
       rule.to_port == rule.from_port && rule.cidr_blocks == tolist(["0.0.0.0/0"])
     ])

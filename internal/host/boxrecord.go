@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/boxid"
+	"github.com/carlosframework/platform/internal/hostenv"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -176,7 +177,23 @@ func boxRecordLoop() {
 		// IMDS may not answer yet: that is a retry, never a refusal
 		// (boxreference.go).
 		box := metricsBoxLabel(os.Getenv, readMachineID())
-		read := func() (boxid.Record, error) { return readIdentityRecord(client, imdsBase, box, time.Now()) }
+		read := func() (boxid.Record, error) {
+			if groupReferenced(os.Getenv) {
+				raw, err := hostenv.ReadGroupFile(groupIdentityPath, 0, 0644)
+				if err != nil {
+					return boxid.Record{}, err
+				}
+				var rec boxid.Record
+				if err = json.Unmarshal(raw, &rec); err != nil {
+					return rec, err
+				}
+				if rec.Box != box {
+					return rec, hostenv.ErrGroupConfig
+				}
+				return rec, nil
+			}
+			return readIdentityRecord(client, imdsBase, box, time.Now())
+		}
 		done, err := false, errors.New("this box's group reference could not be read")
 		if box != "" {
 			done, err = publishBoxRecord(ctx, store, box, read)

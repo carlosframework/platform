@@ -22,3 +22,163 @@ resource "aws_cloudwatch_metric_alarm" "termination_queue_age" {
   ok_actions          = var.alerts_email != "" ? [aws_sns_topic.alerts[0].arn] : []
   dimensions          = { QueueName = aws_sqs_queue.terminations.name }
 }
+
+# Producers: AWS/AutoScaling's enabled one-minute group metrics; the existing
+# memwatch batch (Carlos/Host); and Auto Scaling launch-failure events.
+# EligibleBoxes stays unarmed until P2b supplies its real producer. NLB alarms
+# belong to ingress. All actions notify; none replaces or scales a member.
+locals {
+  group_alarm_actions = var.alerts_email != "" ? [aws_sns_topic.alerts[0].arn] : []
+}
+
+resource "aws_cloudwatch_metric_alarm" "group_capacity" {
+  count               = var.mode == "group" ? 1 : 0
+  alarm_name          = "${var.name}-group-capacity"
+  alarm_description   = "Fewer group members are in service than the current desired capacity. Check launch failures and member health."
+  comparison_operator = "LessThanThreshold"
+  threshold           = 0
+  evaluation_periods  = 1
+  datapoints_to_alarm = 1
+  treat_missing_data  = "breaching"
+  alarm_actions       = local.group_alarm_actions
+  ok_actions          = local.group_alarm_actions
+  metric_query {
+    id = "deficit"
+    # Arithmetic alone treats a missing operand as zero. Explicitly fail
+    # either missing input, including desired=unknown during Standby.
+    expression  = "IF(FILL(desired, -1) < 0, -1, FILL(inservice, -1) - desired)"
+    return_data = true
+  }
+  metric_query {
+    id = "inservice"
+    metric {
+      namespace   = "AWS/AutoScaling"
+      metric_name = "GroupInServiceInstances"
+      period      = 60
+      stat        = "Minimum"
+      dimensions  = { AutoScalingGroupName = aws_autoscaling_group.group[0].name }
+    }
+  }
+  metric_query {
+    id = "desired"
+    metric {
+      namespace   = "AWS/AutoScaling"
+      metric_name = "GroupDesiredCapacity"
+      period      = 60
+      stat        = "Maximum"
+      dimensions  = { AutoScalingGroupName = aws_autoscaling_group.group[0].name }
+    }
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "group_memory" {
+  count               = var.mode == "group" ? 1 : 0
+  alarm_name          = "${var.name}-group-memory"
+  alarm_description   = "A group member has less than 15 percent available memory for three minutes, or memory readings are missing."
+  namespace           = "Carlos/Host"
+  metric_name         = "MemAvailablePercent"
+  statistic           = "Minimum"
+  period              = 60
+  evaluation_periods  = 3
+  datapoints_to_alarm = 3
+  threshold           = 15
+  comparison_operator = "LessThanThreshold"
+  treat_missing_data  = "breaching"
+  alarm_actions       = local.group_alarm_actions
+  ok_actions          = local.group_alarm_actions
+  dimensions          = { AutoScalingGroupName = aws_autoscaling_group.group[0].name }
+}
+
+resource "aws_cloudwatch_metric_alarm" "group_clock" {
+  count               = var.mode == "group" ? 1 : 0
+  alarm_name          = "${var.name}-group-clock"
+  alarm_description   = "A group member's clock is more than one second off, or clock readings are missing. Check each member's clock evidence."
+  namespace           = "Carlos/Host"
+  metric_name         = "ClockOffsetSeconds"
+  statistic           = "Maximum"
+  period              = 60
+  evaluation_periods  = 1
+  datapoints_to_alarm = 1
+  threshold           = 1
+  comparison_operator = "GreaterThanThreshold"
+  treat_missing_data  = "breaching"
+  alarm_actions       = local.group_alarm_actions
+  ok_actions          = local.group_alarm_actions
+  dimensions          = { AutoScalingGroupName = aws_autoscaling_group.group[0].name }
+}
+
+resource "aws_cloudwatch_metric_alarm" "group_clock_missing" {
+  count               = var.mode == "group" ? 1 : 0
+  alarm_name          = "${var.name}-group-clock-missing"
+  alarm_description   = "A member could not read its clock, or clock presence readings are missing. Check the per-instance samples against the group membership."
+  namespace           = "Carlos/Host"
+  metric_name         = "ClockSamplePresent"
+  statistic           = "Minimum"
+  period              = 60
+  evaluation_periods  = 1
+  datapoints_to_alarm = 1
+  threshold           = 1
+  comparison_operator = "LessThanThreshold"
+  treat_missing_data  = "breaching"
+  alarm_actions       = local.group_alarm_actions
+  ok_actions          = local.group_alarm_actions
+  dimensions          = { AutoScalingGroupName = aws_autoscaling_group.group[0].name }
+}
+
+resource "aws_cloudwatch_event_rule" "group_launch_failed" {
+  count       = var.mode == "group" ? 1 : 0
+  name        = "${var.name}-launch-failed"
+  description = "Notify when this group fails to launch a member."
+  event_pattern = jsonencode({
+    source        = ["aws.autoscaling"]
+    "detail-type" = ["EC2 Instance Launch Unsuccessful"]
+    detail        = { AutoScalingGroupName = [aws_autoscaling_group.group[0].name] }
+  })
+}
+
+resource "aws_cloudwatch_event_target" "group_launch_failed" {
+  count = var.mode == "group" && var.alerts_email != "" ? 1 : 0
+  rule  = aws_cloudwatch_event_rule.group_launch_failed[0].name
+  arn   = aws_sns_topic.alerts[0].arn
+}
+
+resource "aws_sns_topic_policy" "group_launch_failed" {
+  count = var.mode == "group" && var.alerts_email != "" ? 1 : 0
+  arn   = aws_sns_topic.alerts[0].arn
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid       = "OwnerAccess"
+        Effect    = "Allow"
+        Principal = { AWS = "*" }
+        Action = [
+          "sns:GetTopicAttributes", "sns:SetTopicAttributes", "sns:AddPermission",
+          "sns:RemovePermission", "sns:DeleteTopic", "sns:Subscribe",
+          "sns:ListSubscriptionsByTopic", "sns:Publish",
+        ]
+        Resource  = aws_sns_topic.alerts[0].arn
+        Condition = { StringEquals = { "AWS:SourceOwner" = data.aws_caller_identity.current.account_id } }
+      },
+      {
+        Sid       = "GroupAlarmPublish"
+        Effect    = "Allow"
+        Principal = { Service = "cloudwatch.amazonaws.com" }
+        Action    = "sns:Publish"
+        Resource  = aws_sns_topic.alerts[0].arn
+        Condition = {
+          StringEquals = { "aws:SourceAccount" = data.aws_caller_identity.current.account_id }
+          ArnLike      = { "aws:SourceArn" = "arn:${data.aws_partition.current[0].partition}:cloudwatch:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:alarm:*" }
+        }
+      },
+      {
+        Sid       = "GroupLaunchFailure"
+        Effect    = "Allow"
+        Principal = { Service = "events.amazonaws.com" }
+        Action    = "sns:Publish"
+        Resource  = aws_sns_topic.alerts[0].arn
+        Condition = { ArnEquals = { "aws:SourceArn" = aws_cloudwatch_event_rule.group_launch_failed[0].arn } }
+      },
+    ]
+  })
+}

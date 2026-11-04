@@ -1,11 +1,14 @@
 package host
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"github.com/carlosframework/platform/internal/edgesfile"
 	"os"
 	"path/filepath"
 	"strings"
@@ -362,5 +365,249 @@ func TestFastTickRunsTheSystemLeg(t *testing.T) {
 	fastTick(ctx, d, time.Now().Add(10*time.Second))
 	if observes != 1 {
 		t.Fatalf("one serial move → %d observes", observes)
+	}
+}
+
+// This first witness uses the signed pointer and the real artifact/root request path.
+func TestSystemLegGroupReaderRollback(t *testing.T) {
+	t.Run("paths", testSystemLegGroupReaderRollbackPaths)
+	f := newLegFixture(t, "stable", "v2")
+	f.promote("v1", []byte("old reader"), 0)
+	// A group is already published, including its retained namespace.
+	if _, err := f.store.Put(t.Context(), "control/edges/g-01234567890123456789.json", []byte(`{"v":1,"box":"g-01234567890123456789","region":"other","placement":"other-pool","box_role":"serve","admitted":true,"drained":false,"capabilities":["names-2"],"hosts":{"held.example":{"role":"home"}}}`), ""); err != nil {
+		t.Fatal(err)
+	}
+	e := readerFold(t, f.store)
+	f.leg.readers = e.GroupReaderSnapshot
+	f.now = time.Now()
+	f.leg.observe(t.Context())
+	f.leg.tick(t.Context(), f.now)
+	if f.request() != nil {
+		t.Error("old reader wrote root request with group publisher present")
+	}
+	if _, err := f.marker(); err == nil {
+		t.Error("old reader touched root marker")
+	}
+	if _, err := os.Stat(systemCachePath(f.dd, "v1")); err == nil {
+		t.Error("old reader fetched artifact")
+	}
+}
+
+func TestSystemLegGroupReaderLegacyEvidence(t *testing.T) {
+	for _, tc := range []string{"nil-fold", "unreadable", "corrupt", "mismatched-key", "list-failure", "freshness-lapse", "fixed-g-label", "group-seen-incomplete", "group-seen-nil", "group-seen-retired"} {
+		t.Run(tc, func(t *testing.T) {
+			f := newLegFixture(t, "stable", "v3")
+			f.now = time.Now()
+			f.promote("v1.0.0", []byte("old reader"), 0)
+			s := &readerStore{Store: f.store}
+			box := "peer"
+			if tc == "fixed-g-label" {
+				box = "g-web"
+			}
+			if strings.HasPrefix(tc, "group-seen") {
+				box = "g-01234567890123456789"
+			}
+			body := `{"v":1,"box":"` + box + `","capabilities":["names-2"],"hosts":{}}`
+			if tc == "corrupt" {
+				body = `{"v":`
+			}
+			if tc == "mismatched-key" {
+				body = strings.ReplaceAll(body, `"peer"`, `"different"`)
+			}
+			if _, err := s.Put(t.Context(), edgesfile.Key(box), []byte(body), ""); err != nil {
+				t.Fatal(err)
+			}
+			var foldStore release.Store = s
+			if tc == "unreadable" {
+				foldStore = unreadableLegEdges{s}
+			}
+			if tc == "list-failure" {
+				s.listErr = true
+			}
+			e := readerFold(t, foldStore)
+			f.leg.readers = e.GroupReaderSnapshot
+			f.leg.observe(t.Context())
+			if strings.HasPrefix(tc, "group-seen") {
+				f.leg.tick(t.Context(), time.Now())
+				if f.request() != nil {
+					t.Fatal("group allowed old reader")
+				}
+			}
+			snap := e.GroupReaderSnapshot()
+			switch tc {
+			case "nil-fold", "group-seen-nil":
+				snap = edgesfile.ReaderSnapshot{}
+			case "freshness-lapse":
+				snap.CheckedAt = time.Now().Add(-6 * time.Minute)
+			case "group-seen-retired":
+				snap.Files = nil
+			case "group-seen-incomplete":
+				snap.Files = nil
+				snap.Complete = false
+			}
+			f.leg.readers = func() edgesfile.ReaderSnapshot { return snap }
+			fetches := f.countFetches()
+			f.leg.tick(t.Context(), time.Now())
+			want := !strings.HasPrefix(tc, "group-seen") || tc == "group-seen-retired"
+			_, markerErr := f.marker()
+			if (f.request() != nil) != want || (markerErr == nil) != want || (*fetches == 1) != want {
+				t.Fatalf("request=%v marker=%v fetches=%d want permit=%v", f.request(), markerErr, *fetches, want)
+			}
+		})
+	}
+}
+
+type unreadableLegEdges struct{ release.Store }
+
+func (s unreadableLegEdges) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if strings.HasPrefix(key, edgesfile.Prefix) {
+		return nil, "", errors.New("edges read failed")
+	}
+	return s.Store.Get(ctx, key)
+}
+
+func testSystemLegGroupReaderRollbackPaths(t *testing.T) {
+	for _, tc := range []string{"booting", "empty-booting", "standby", "retained-no-dial", "missing-fold", "stale-fold", "incomplete-fold", "arrival-during-spread", "cached", "deferred", "retouch", "unknown-upload", "unknown-newer-tag", "known-missing", "verified", "verified-upload", "retired", "fixed-old", "fixed-upload"} {
+		t.Run(tc, func(t *testing.T) {
+			f := newLegFixture(t, "stable", "v3")
+			f.now = time.Now()
+			target := "v1.0.0"
+			if tc == "unknown-upload" || tc == "fixed-upload" || tc == "verified-upload" {
+				target = "upload-abc123"
+			}
+			if tc == "unknown-newer-tag" {
+				target = "v999.0.0"
+			}
+			if tc == "verified" {
+				target = "v2.0.0"
+			}
+			body := []byte("target artifact")
+			f.promote(target, body, 0)
+			s := &readerStore{Store: f.store}
+			putGroup := func() {
+				role, admitted := "serve", true
+				if tc == "booting" || tc == "empty-booting" {
+					role, admitted = "booting", false
+				}
+				if tc == "standby" {
+					role, admitted = "drain", false
+				}
+				v := map[string]any{"v": 1, "box": "g-01234567890123456789", "region": "other-region", "placement": "other-pool", "box_role": role, "admitted": admitted, "drained": false, "capabilities": []string{"names-2"}, "hosts": map[string]any{"held.example": map[string]any{"role": "home"}}}
+				if tc == "empty-booting" {
+					v["hosts"] = map[string]any{}
+				}
+				if tc == "retained-no-dial" {
+					v["generation"] = "2000-01-01T00:00:00Z"
+					v["admitted"] = false
+				}
+				raw, _ := json.Marshal(v)
+				if _, err := s.Put(t.Context(), edgesfile.Key("g-01234567890123456789"), raw, ""); err != nil {
+					t.Fatal(err)
+				}
+			}
+			fixed := strings.HasPrefix(tc, "fixed-") || tc == "retired"
+			arrival := tc == "arrival-during-spread" || tc == "deferred" || tc == "retouch"
+			if !fixed && !arrival {
+				putGroup()
+			}
+			if tc == "retired" {
+				putGroup()
+			}
+			e := readerFold(t, s)
+			if tc == "retired" {
+				if !e.GroupReaderSnapshot().HasGroupNamespace() {
+					t.Fatal("retirement fixture never had a publisher")
+				}
+				if err := s.Delete(t.Context(), edgesfile.Key("g-01234567890123456789")); err != nil {
+					t.Fatal(err)
+				}
+				e.ArmHomeMap() // Task 8 must serialize this full readback with rollback.
+			}
+			snapshot := func() edgesfile.ReaderSnapshot {
+				sn := e.GroupReaderSnapshot()
+				switch tc {
+				case "missing-fold":
+					return edgesfile.ReaderSnapshot{GroupObserved: sn.GroupObserved}
+				case "stale-fold":
+					sn.CheckedAt = f.now.Add(-6 * time.Minute)
+				case "incomplete-fold":
+					sn.Complete = false
+				case "known-missing":
+					sn.KnownReaders = []string{"known-live"}
+				}
+				return sn
+			}
+			f.leg.readers = snapshot
+			// The reader must trust a verified digest, not the pointer's version.
+			sum := sha256.Sum256(body)
+			f.leg.namesRelease = namesReleasePin{FirstRelease: "v2.0.0", Digests: map[string][]string{"linux-arm64": {strings.Repeat("0", 64)}}}
+			if tc == "verified" || tc == "verified-upload" {
+				f.leg.namesRelease.Digests["linux-arm64"] = []string{hex.EncodeToString(sum[:])}
+			}
+			fetches := 0
+			fetch := f.leg.fetchTo
+			f.leg.fetchTo = func(c context.Context, key, dst, sha string) error { fetches++; return fetch(c, key, dst, sha) }
+			f.now = time.Now()
+			f.leg.observe(t.Context())
+			if f.leg.pending == nil {
+				t.Fatal("signed target did not arm")
+			}
+			if tc == "cached" {
+				p := systemCachePath(f.dd, target)
+				if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(p, body, 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc == "deferred" || tc == "retouch" {
+				f.leg.tick(t.Context(), f.now)
+				if f.request() == nil {
+					t.Fatal("pre-group request missing")
+				}
+				if tc == "deferred" {
+					r := f.request()
+					if err := os.MkdirAll(systemRootDir(f.opt), 0755); err != nil {
+						t.Fatal(err)
+					}
+					if err := writeJSONDurable(filepath.Join(systemRootDir(f.opt), "result.json"), systemResult{Channel: "stable", Version: target, PromotedAt: r.PromotedAt, Outcome: systemOutcomeDeferred, At: f.now.Add(time.Second)}, 0644); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if arrival {
+				putGroup()
+				e.ArmHomeMap()
+			}
+			if tc == "arrival-during-spread" {
+				f.leg.pending.deadline = f.now.Add(time.Minute)
+			}
+			// Snapshot timestamps follow actual read time; run ticks after that read.
+			at := time.Now().Add(2 * time.Minute)
+			beforeFetch, beforeGet, beforeList := fetches, s.gets, s.lists
+			requestBefore, _ := os.ReadFile(systemRequestPath(f.dd))
+			markerBefore, _ := os.ReadFile(filepath.Join(f.dd, systemRequestMarker))
+			f.leg.tick(t.Context(), at)
+			f.leg.tick(t.Context(), at.Add(10*time.Second))
+			allow := fixed || tc == "verified" || tc == "verified-upload"
+			if allow {
+				if f.request() == nil {
+					t.Fatal("permitted target did not request root")
+				}
+				if _, err := f.marker(); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				after, _ := os.ReadFile(systemRequestPath(f.dd))
+				marker, _ := os.ReadFile(filepath.Join(f.dd, systemRequestMarker))
+				if fetches != beforeFetch || !bytes.Equal(after, requestBefore) || !bytes.Equal(marker, markerBefore) {
+					t.Fatalf("refusal fetched=%d request=%q marker=%q", fetches-beforeFetch, after, marker)
+				}
+			}
+			if s.gets != beforeGet || s.lists != beforeList {
+				t.Fatal("gate added cloud reads")
+			}
+		})
 	}
 }
