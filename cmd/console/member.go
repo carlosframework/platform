@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/console"
+	"github.com/carlosframework/platform/internal/demo"
 )
 
 // memberUsage is spelled out rather than left to flag.PrintDefaults because
@@ -197,10 +198,14 @@ func memberAdd(st *console.Store, acct *console.Account, address, role string) {
 }
 
 // memberRemove is the verb the flagship needed and did not have. Removing
-// somebody who is not a member is a no-op that says so rather than an error:
+// somebody who is not a member of an ordinary account is a no-op:
 // the operator's intent — "they must not be in this account" — is already
 // satisfied, and failing would make a cleanup script stop halfway.
 func memberRemove(st *console.Store, acct *console.Account, address string) {
+	if acct.Sqid == os.Getenv("CARLOS_DEMO_ACCOUNT") {
+		memberRemoveDemoHolding(st, acct, address)
+		return
+	}
 	current, err := st.Role(acct.ID, address)
 	if err != nil {
 		log.Fatal(err)
@@ -213,6 +218,31 @@ func memberRemove(st *console.Store, acct *console.Account, address string) {
 		log.Fatal(err)
 	}
 	fmt.Printf("removed %s (%s) from %s (%s)\n", address, current, acct.Sqid, acct.Name)
+}
+
+// Only the box's own environment can select this exception. Ordinary accounts
+// and every HTTP removal retain the store's last-owner guard.
+func memberRemoveDemoHolding(st *console.Store, acct *console.Account, address string) {
+	cfg, err := demo.LoadConfig(os.Getenv)
+	if err != nil {
+		log.Fatal(err)
+	}
+	cat, err := planCatalog()
+	if err != nil {
+		log.Fatalf("could not load plan catalog from CARLOS_PLAN_CATALOG: %v", err)
+	}
+	if err := st.RemoveDemoHoldingMember(acct.ID, address, cfg, envOr("CARLOS_REGISTRY", "/data/registry.db"), cat, time.Now()); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("removed %s from %s (%s)\n", address, acct.Sqid, acct.Name)
+	members, err := st.Members(acct.ID)
+	if err != nil {
+		log.Fatalf("membership removed; cannot check remaining members: %v", err)
+	}
+	if len(members) != 0 {
+		return
+	}
+	fmt.Printf("%s (%s) has no members\n", acct.Sqid, acct.Name)
 }
 
 // parseInterspersed parses flags that may appear AFTER positional arguments.
