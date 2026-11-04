@@ -341,7 +341,7 @@ func (a *Service) doClaimWake(ctx context.Context, e *actEntry) (*wokenInstance,
 			policy.Gate = func() error {
 				a.mu.Lock()
 				defer a.mu.Unlock()
-				return a.ownedLocked(e, true)
+				return a.startOwnedLocked(e, true)
 			}
 		}
 		if p.Check != nil {

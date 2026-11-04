@@ -86,6 +86,7 @@ type HostAssets struct {
 
 // File is one box's published file.
 type File struct {
+	AdmissionFields
 	V          int             `json:"v"`
 	Box        string          `json:"box"`
 	EIP        string          `json:"eip"`

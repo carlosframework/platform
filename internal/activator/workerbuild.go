@@ -108,6 +108,9 @@ func runBeforeExec(ctx context.Context, id release.StagedIdentity) error {
 // is asked immediately before StartWorker. Its refusal execs nothing and is
 // returned as is.
 func (a *Service) startWorker(ctx context.Context, rt registry.Route, env map[string]string, onto *release.StagedIdentity, gate func() error) (Proc, release.StagedIdentity, pendingGeneration, error) {
+	if err := a.tenantStartRefusal(rt); err != nil {
+		return nil, release.StagedIdentity{}, 0, err
+	}
 	if a.cfg.HostWrites.Enabled {
 		return nil, release.StagedIdentity{}, 0, ErrClaimIsolationUnavailable
 	}

@@ -21,6 +21,9 @@ func (a *Service) GenerationsOn() bool { return a.gens }
 // one. A backend without one is spawned with Start and gets the canonical
 // handle.
 func (a *Service) startGen(ctx context.Context, rt registry.Route) (Proc, Gen, error) {
+	if err := a.tenantStartRefusal(rt); err != nil {
+		return nil, Gen{}, err
+	}
 	n := nextGen()
 	if g, ok := a.backend.(GenBackend); ok {
 		return g.StartGen(ctx, rt, n, a.gens)
@@ -40,6 +43,9 @@ func (a *Service) startGen(ctx context.Context, rt registry.Route) (Proc, Gen, e
 // that handle (P2-13), and the generations file must keep naming the file
 // that process runs (genIdentity lists a staged path whatever the switch).
 func (a *Service) startGenExe(ctx context.Context, ib identityBackend, rt registry.Route, id release.StagedIdentity) (Proc, Gen, error) {
+	if err := a.tenantStartRefusal(rt); err != nil {
+		return nil, Gen{}, err
+	}
 	proc, g, err := ib.StartGenExe(ctx, rt, nextGen(), a.gens, id)
 	if err != nil && g.N != 0 {
 		g.Build, g.StagedPath, g.Digest, g.Demand = id.Version, id.StagedPath, id.Digest, id.Demand

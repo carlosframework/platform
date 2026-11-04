@@ -1,0 +1,191 @@
+[
+  {
+    "probe": "F1-eip-instance",
+    "resource": {
+      "address": "module.probe.aws_eip.probe",
+      "mode": "managed",
+      "type": "aws_eip",
+      "name": "probe",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "instance": "i-fixed"
+        },
+        "after_unknown": {}
+      }
+    }
+  },
+  {
+    "probe": "F1-eip-network-interface",
+    "resource": {
+      "address": "module.probe.aws_eip.probe",
+      "mode": "managed",
+      "type": "aws_eip",
+      "name": "probe",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "network_interface": "eni-fixed"
+        },
+        "after_unknown": {}
+      }
+    }
+  },
+  {
+    "probe": "F1-association-network-interface",
+    "resource": {
+      "address": "module.probe.aws_eip_association.probe",
+      "mode": "managed",
+      "type": "aws_eip_association",
+      "name": "probe",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "allocation_id": "eipalloc-other",
+          "network_interface_id": "eni-fixed"
+        },
+        "after_unknown": {}
+      }
+    }
+  },
+  {
+    "probe": "F3-instance-state",
+    "resource": {
+      "address": "module.probe.aws_ec2_instance_state.probe",
+      "mode": "managed",
+      "type": "aws_ec2_instance_state",
+      "name": "probe",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "instance_id": "i-fixed",
+          "state": "stopped"
+        },
+        "after_unknown": {}
+      }
+    }
+  },
+  {
+    "probe": "F3-network-interface-sg",
+    "resource": {
+      "address": "module.probe.aws_network_interface_sg_attachment.probe",
+      "mode": "managed",
+      "type": "aws_network_interface_sg_attachment",
+      "name": "probe",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "network_interface_id": "eni-fixed",
+          "security_group_id": "sg-other"
+        },
+        "after_unknown": {}
+      }
+    }
+  },
+  {
+    "probe": "F3-volume",
+    "resource": {
+      "address": "module.probe.aws_volume_attachment.probe",
+      "mode": "managed",
+      "type": "aws_volume_attachment",
+      "name": "probe",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "instance_id": "i-fixed",
+          "volume_id": "vol-other"
+        },
+        "after_unknown": {}
+      }
+    }
+  },
+  {
+    "probe": "F3-role-policies",
+    "resource": {
+      "address": "module.probe.aws_iam_role_policies_exclusive.probe",
+      "mode": "managed",
+      "type": "aws_iam_role_policies_exclusive",
+      "name": "probe",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "role_name": "host-role",
+          "policy_names": []
+        },
+        "after_unknown": {}
+      }
+    }
+  },
+  {
+    "probe": "F3-role-attachments",
+    "resource": {
+      "address": "module.probe.aws_iam_role_policy_attachments_exclusive.probe",
+      "mode": "managed",
+      "type": "aws_iam_role_policy_attachments_exclusive",
+      "name": "probe",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "role_name": "host-role",
+          "policy_arns": []
+        },
+        "after_unknown": {}
+      }
+    }
+  },
+  {
+    "probe": "F3-auto-recover",
+    "resource": {
+      "address": "module.probe.aws_cloudwatch_metric_alarm.host_auto_recover",
+      "mode": "managed",
+      "type": "aws_cloudwatch_metric_alarm",
+      "name": "host_auto_recover",
+      "change": {
+        "actions": [
+          "update"
+        ],
+        "before": {
+          "dimensions": {
+            "InstanceId": "i-fixed"
+          },
+          "alarm_actions": [
+            "arn:aws:automate:eu-west-1:ec2:recover"
+          ]
+        },
+        "after": {
+          "dimensions": {
+            "InstanceId": "i-fixed"
+          },
+          "alarm_actions": [
+            "arn:aws:automate:eu-west-1:ec2:terminate"
+          ]
+        },
+        "after_unknown": {}
+      }
+    }
+  }
+]

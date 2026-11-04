@@ -330,7 +330,7 @@ func (a *Service) workerGateLocked(e *actEntry, wk *rootfsWorker) error {
 	if !a.rootfsSwept.Load() {
 		return errRootfsUnswept
 	}
-	if err := a.ownedLocked(e, false); err != nil {
+	if err := a.startOwnedLocked(e, false); err != nil {
 		return err
 	}
 	if e.gen.N != wk.gen {
@@ -369,7 +369,7 @@ func (a *Service) installRootfsWorkerLocked(e *actEntry, wk *rootfsWorker, proc 
 	if a.entries[e.host] != e || e.rootfsWorkers[wk.name] != wk {
 		return false
 	}
-	if e.state != actAwake || a.ownedLocked(e, false) != nil {
+	if e.state != actAwake || a.startOwnedLocked(e, false) != nil {
 		return false
 	}
 	if e.route.Resident() && !residentWatchedLocked(e) {

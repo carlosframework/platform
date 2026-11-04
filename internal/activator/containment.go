@@ -244,6 +244,7 @@ func (b *ExecBackend) spawnInCgroupAt(rt registry.Route, child string, ownTier b
 // spawnInCgroupGated are the only callers of the cgroup manager's launch
 // primitives (TestBinaryLaunchesAskTheRuntimeFirst).
 func (b *ExecBackend) spawnInCgroupAtTier(rt registry.Route, child string, ownTier bool, tier cgroup.Limit, build func() *exec.Cmd, before func() error) (*exec.Cmd, func(), error) {
+	before = b.admissionBefore(rt, before)
 	if err := refuseRuntimeBinaryLaunch(rt); err != nil {
 		return nil, nil, err
 	}

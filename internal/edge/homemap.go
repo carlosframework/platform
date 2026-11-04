@@ -133,6 +133,7 @@ var (
 // version. Additive growth on the writer's side lands here as fields this
 // decoder ignores, which is the point.
 type edgesFileView struct {
+	edgesfile.AdmissionFields
 	etag  string
 	V     int                      `json:"v"`
 	Box   string                   `json:"box"`
@@ -164,7 +165,6 @@ type edgesFileView struct {
 	HibernationConfigured json.RawMessage `json:"hibernation_configured"`
 	Draining              json.RawMessage `json:"draining"`
 	Role                  json.RawMessage `json:"role"`
-	Drained               json.RawMessage `json:"drained"`
 	Headroom              json.RawMessage `json:"headroom"`
 	// placementNull is an explicit "placement": null. The holder decoder
 	// reads it as "" as before; cold-wake placement refuses it, because an
@@ -894,7 +894,7 @@ func foldHomes(files map[string]edgesFileView, self string, privateDial bool) (m
 			default:
 				continue
 			}
-			in := homeEntry{eip: addr, box: f.Box, platform: h.Platform && !h.Alias && !h.Wildcard, alias: h.Alias, wildcard: h.Wildcard, dial: h.Role == edgeRoleHome,
+			in := homeEntry{eip: addr, box: f.Box, platform: h.Platform && !h.Alias && !h.Wildcard, alias: h.Alias, wildcard: h.Wildcard, dial: h.Role == edgeRoleHome && f.HomeEligible(),
 				account: h.Account, app: h.App, stamp: h.Stamp, incarnation: h.Incarnation, servingSeq: h.ServingSeq, targetHost: h.TargetHost, assets: h.Assets}
 			prev, dup := hosts[host]
 			if !dup {
@@ -1066,7 +1066,10 @@ func (m *homeMap) ExactHome(host string) (eip, box string, ok bool) {
 	if m == nil || m.self == "" {
 		return "", "", false
 	}
-	if h, found := m.snapshot().hosts[host]; found && h.dial {
+	if h, found := m.snapshot().hosts[host]; found {
+		if !h.dial {
+			return "", "", true
+		}
 		observeRegional("exact-home", host)
 		return h.eip, h.box, true
 	}
@@ -1081,7 +1084,10 @@ func (m *homeMap) lookupHome(host string) (homeEntry, bool) {
 		return homeEntry{}, false
 	}
 	hosts := m.snapshot().hosts
-	if h, ok := hosts[host]; ok && h.dial {
+	if h, ok := hosts[host]; ok {
+		if !h.dial {
+			return homeEntry{}, true
+		}
 		return h, true
 	}
 	if i := strings.IndexByte(host, '.'); i > 0 {

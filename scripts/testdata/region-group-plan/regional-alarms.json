@@ -1,0 +1,477 @@
+{
+  "format_version": "1.2",
+  "resource_changes": [
+    {
+      "address": "module.dev_ingress.aws_cloudwatch_metric_alarm.admitted[0]",
+      "mode": "managed",
+      "type": "aws_cloudwatch_metric_alarm",
+      "name": "admitted",
+      "index": 0,
+      "provider_name": "registry.opentofu.org/hashicorp/aws",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "actions_enabled": null,
+          "alarm_actions": [
+            "arn:aws:sns:eu-west-1:123456789012:shop-alerts"
+          ],
+          "alarm_description": "A box has not been admitted for one minute, or admission readings are missing. Check the box startup diagnostics.",
+          "alarm_name": "shop-probe-admission",
+          "arn": "4v8aqy8ZV",
+          "comparison_operator": "LessThanThreshold",
+          "datapoints_to_alarm": 1,
+          "dimensions": {
+            "Deployment": "shop-deployment",
+            "Region": "ie"
+          },
+          "evaluate_low_sample_count_percentiles": "ftpmcCTESL",
+          "evaluation_criteria": [],
+          "evaluation_interval": null,
+          "evaluation_periods": 1,
+          "extended_statistic": null,
+          "id": "rww11J47ygB",
+          "insufficient_data_actions": null,
+          "metric_name": "Admitted",
+          "metric_query": [],
+          "namespace": "Carlos/Host",
+          "ok_actions": [
+            "arn:aws:sns:eu-west-1:123456789012:shop-alerts"
+          ],
+          "period": 60,
+          "region": "4M6nOqZL",
+          "statistic": "Minimum",
+          "tags": null,
+          "tags_all": {},
+          "threshold": 1,
+          "threshold_metric_id": null,
+          "treat_missing_data": "breaching",
+          "unit": null,
+          "warm_up_configuration": []
+        },
+        "after_unknown": {},
+        "before_sensitive": false,
+        "after_sensitive": {
+          "alarm_actions": [
+            false
+          ],
+          "dimensions": {},
+          "evaluation_criteria": [],
+          "metric_query": [],
+          "ok_actions": [
+            false
+          ],
+          "tags_all": {},
+          "warm_up_configuration": []
+        }
+      }
+    },
+    {
+      "address": "module.dev_ingress.aws_cloudwatch_metric_alarm.clock[0]",
+      "mode": "managed",
+      "type": "aws_cloudwatch_metric_alarm",
+      "name": "clock",
+      "index": 0,
+      "provider_name": "registry.opentofu.org/hashicorp/aws",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "actions_enabled": null,
+          "alarm_actions": [
+            "arn:aws:sns:eu-west-1:123456789012:shop-alerts"
+          ],
+          "alarm_description": "A box clock is more than one second off for one minute, or its reading is missing. Lease safety depends on accurate clocks.",
+          "alarm_name": "shop-probe-clock",
+          "arn": "4v8aqy8ZV",
+          "comparison_operator": "GreaterThanThreshold",
+          "datapoints_to_alarm": 1,
+          "dimensions": {
+            "Deployment": "shop-deployment",
+            "Region": "ie"
+          },
+          "evaluate_low_sample_count_percentiles": "ftpmcCTESL",
+          "evaluation_criteria": [],
+          "evaluation_interval": null,
+          "evaluation_periods": 1,
+          "extended_statistic": null,
+          "id": "rww11J47ygB",
+          "insufficient_data_actions": null,
+          "metric_name": "ClockOffsetSeconds",
+          "metric_query": [],
+          "namespace": "Carlos/Host",
+          "ok_actions": [
+            "arn:aws:sns:eu-west-1:123456789012:shop-alerts"
+          ],
+          "period": 60,
+          "region": "4M6nOqZL",
+          "statistic": "Maximum",
+          "tags": null,
+          "tags_all": {},
+          "threshold": 1,
+          "threshold_metric_id": null,
+          "treat_missing_data": "breaching",
+          "unit": null,
+          "warm_up_configuration": []
+        },
+        "after_unknown": {},
+        "before_sensitive": false,
+        "after_sensitive": {
+          "alarm_actions": [
+            false
+          ],
+          "dimensions": {},
+          "evaluation_criteria": [],
+          "metric_query": [],
+          "ok_actions": [
+            false
+          ],
+          "tags_all": {},
+          "warm_up_configuration": []
+        }
+      }
+    },
+    {
+      "address": "module.dev_ingress.aws_cloudwatch_metric_alarm.healthy[\"443\"]",
+      "mode": "managed",
+      "type": "aws_cloudwatch_metric_alarm",
+      "name": "healthy",
+      "index": "443",
+      "provider_name": "registry.opentofu.org/hashicorp/aws",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "actions_enabled": null,
+          "alarm_actions": [
+            "arn:aws:sns:eu-west-1:123456789012:shop-alerts"
+          ],
+          "alarm_description": "Fewer load balancer targets are healthy than there are boxes for 25 minutes. Investigate the unhealthy boxes and the load balancer path.",
+          "alarm_name": "shop-probe-443-healthy",
+          "arn": "4v8aqy8ZV",
+          "comparison_operator": "LessThanThreshold",
+          "datapoints_to_alarm": 25,
+          "dimensions": {
+            "LoadBalancer": "net/shop-probe/0123456789abcdef",
+            "TargetGroup": "targetgroup/shop-probe/0123456789abcdef"
+          },
+          "evaluate_low_sample_count_percentiles": "ftpmcCTESL",
+          "evaluation_criteria": [],
+          "evaluation_interval": null,
+          "evaluation_periods": 25,
+          "extended_statistic": null,
+          "id": "rww11J47ygB",
+          "insufficient_data_actions": null,
+          "metric_name": "HealthyHostCount",
+          "metric_query": [],
+          "namespace": "AWS/NetworkELB",
+          "ok_actions": [
+            "arn:aws:sns:eu-west-1:123456789012:shop-alerts"
+          ],
+          "period": 60,
+          "region": "4M6nOqZL",
+          "statistic": "Minimum",
+          "tags": null,
+          "tags_all": {},
+          "threshold": 2,
+          "threshold_metric_id": null,
+          "treat_missing_data": "breaching",
+          "unit": null,
+          "warm_up_configuration": []
+        },
+        "after_unknown": {},
+        "before_sensitive": false,
+        "after_sensitive": {
+          "alarm_actions": [
+            false
+          ],
+          "dimensions": {},
+          "evaluation_criteria": [],
+          "metric_query": [],
+          "ok_actions": [
+            false
+          ],
+          "tags_all": {},
+          "warm_up_configuration": []
+        }
+      }
+    },
+    {
+      "address": "module.dev_ingress.aws_cloudwatch_metric_alarm.healthy[\"80\"]",
+      "mode": "managed",
+      "type": "aws_cloudwatch_metric_alarm",
+      "name": "healthy",
+      "index": "80",
+      "provider_name": "registry.opentofu.org/hashicorp/aws",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "actions_enabled": null,
+          "alarm_actions": [
+            "arn:aws:sns:eu-west-1:123456789012:shop-alerts"
+          ],
+          "alarm_description": "Fewer load balancer targets are healthy than there are boxes for 25 minutes. Investigate the unhealthy boxes and the load balancer path.",
+          "alarm_name": "shop-probe-80-healthy",
+          "arn": "4v8aqy8ZV",
+          "comparison_operator": "LessThanThreshold",
+          "datapoints_to_alarm": 25,
+          "dimensions": {
+            "LoadBalancer": "net/shop-probe/0123456789abcdef",
+            "TargetGroup": "targetgroup/shop-probe/0123456789abcdef"
+          },
+          "evaluate_low_sample_count_percentiles": "ftpmcCTESL",
+          "evaluation_criteria": [],
+          "evaluation_interval": null,
+          "evaluation_periods": 25,
+          "extended_statistic": null,
+          "id": "rww11J47ygB",
+          "insufficient_data_actions": null,
+          "metric_name": "HealthyHostCount",
+          "metric_query": [],
+          "namespace": "AWS/NetworkELB",
+          "ok_actions": [
+            "arn:aws:sns:eu-west-1:123456789012:shop-alerts"
+          ],
+          "period": 60,
+          "region": "4M6nOqZL",
+          "statistic": "Minimum",
+          "tags": null,
+          "tags_all": {},
+          "threshold": 2,
+          "threshold_metric_id": null,
+          "treat_missing_data": "breaching",
+          "unit": null,
+          "warm_up_configuration": []
+        },
+        "after_unknown": {},
+        "before_sensitive": false,
+        "after_sensitive": {
+          "alarm_actions": [
+            false
+          ],
+          "dimensions": {},
+          "evaluation_criteria": [],
+          "metric_query": [],
+          "ok_actions": [
+            false
+          ],
+          "tags_all": {},
+          "warm_up_configuration": []
+        }
+      }
+    },
+    {
+      "address": "module.dev_ingress.aws_cloudwatch_metric_alarm.unhealthy[\"443\"]",
+      "mode": "managed",
+      "type": "aws_cloudwatch_metric_alarm",
+      "name": "unhealthy",
+      "index": "443",
+      "provider_name": "registry.opentofu.org/hashicorp/aws",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "actions_enabled": null,
+          "alarm_actions": [
+            "arn:aws:sns:eu-west-1:123456789012:shop-alerts"
+          ],
+          "alarm_description": "A load balancer target has been unhealthy for 10 minutes. Starting boxes and boxes not admitted yet return 503 by design. Investigate a box that remains in this state.",
+          "alarm_name": "shop-probe-443-unhealthy",
+          "arn": "4v8aqy8ZV",
+          "comparison_operator": "GreaterThanThreshold",
+          "datapoints_to_alarm": 10,
+          "dimensions": {
+            "LoadBalancer": "net/shop-probe/0123456789abcdef",
+            "TargetGroup": "targetgroup/shop-probe/0123456789abcdef"
+          },
+          "evaluate_low_sample_count_percentiles": "ftpmcCTESL",
+          "evaluation_criteria": [],
+          "evaluation_interval": null,
+          "evaluation_periods": 10,
+          "extended_statistic": null,
+          "id": "rww11J47ygB",
+          "insufficient_data_actions": null,
+          "metric_name": "UnHealthyHostCount",
+          "metric_query": [],
+          "namespace": "AWS/NetworkELB",
+          "ok_actions": [
+            "arn:aws:sns:eu-west-1:123456789012:shop-alerts"
+          ],
+          "period": 60,
+          "region": "4M6nOqZL",
+          "statistic": "Maximum",
+          "tags": null,
+          "tags_all": {},
+          "threshold": 0,
+          "threshold_metric_id": null,
+          "treat_missing_data": "breaching",
+          "unit": null,
+          "warm_up_configuration": []
+        },
+        "after_unknown": {},
+        "before_sensitive": false,
+        "after_sensitive": {
+          "alarm_actions": [
+            false
+          ],
+          "dimensions": {},
+          "evaluation_criteria": [],
+          "metric_query": [],
+          "ok_actions": [
+            false
+          ],
+          "tags_all": {},
+          "warm_up_configuration": []
+        }
+      }
+    },
+    {
+      "address": "module.dev_ingress.aws_cloudwatch_metric_alarm.unhealthy[\"80\"]",
+      "mode": "managed",
+      "type": "aws_cloudwatch_metric_alarm",
+      "name": "unhealthy",
+      "index": "80",
+      "provider_name": "registry.opentofu.org/hashicorp/aws",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "actions_enabled": null,
+          "alarm_actions": [
+            "arn:aws:sns:eu-west-1:123456789012:shop-alerts"
+          ],
+          "alarm_description": "A load balancer target has been unhealthy for 10 minutes. Starting boxes and boxes not admitted yet return 503 by design. Investigate a box that remains in this state.",
+          "alarm_name": "shop-probe-80-unhealthy",
+          "arn": "4v8aqy8ZV",
+          "comparison_operator": "GreaterThanThreshold",
+          "datapoints_to_alarm": 10,
+          "dimensions": {
+            "LoadBalancer": "net/shop-probe/0123456789abcdef",
+            "TargetGroup": "targetgroup/shop-probe/0123456789abcdef"
+          },
+          "evaluate_low_sample_count_percentiles": "ftpmcCTESL",
+          "evaluation_criteria": [],
+          "evaluation_interval": null,
+          "evaluation_periods": 10,
+          "extended_statistic": null,
+          "id": "rww11J47ygB",
+          "insufficient_data_actions": null,
+          "metric_name": "UnHealthyHostCount",
+          "metric_query": [],
+          "namespace": "AWS/NetworkELB",
+          "ok_actions": [
+            "arn:aws:sns:eu-west-1:123456789012:shop-alerts"
+          ],
+          "period": 60,
+          "region": "4M6nOqZL",
+          "statistic": "Maximum",
+          "tags": null,
+          "tags_all": {},
+          "threshold": 0,
+          "threshold_metric_id": null,
+          "treat_missing_data": "breaching",
+          "unit": null,
+          "warm_up_configuration": []
+        },
+        "after_unknown": {},
+        "before_sensitive": false,
+        "after_sensitive": {
+          "alarm_actions": [
+            false
+          ],
+          "dimensions": {},
+          "evaluation_criteria": [],
+          "metric_query": [],
+          "ok_actions": [
+            false
+          ],
+          "tags_all": {},
+          "warm_up_configuration": []
+        }
+      }
+    }
+  ],
+  "prior_state": {
+    "values": {
+      "root_module": {
+        "child_modules": [
+          {
+            "address": "module.ie",
+            "resources": [
+              {
+                "address": "module.ie.aws_instance.host",
+                "mode": "managed",
+                "type": "aws_instance",
+                "name": "host",
+                "values": {
+                  "id": "i-fixed",
+                  "primary_network_interface_id": "eni-fixed",
+                  "network_interface": [
+                    {
+                      "network_interface_id": "eni-secondary"
+                    }
+                  ]
+                }
+              },
+              {
+                "address": "module.ie.aws_eip.host",
+                "mode": "managed",
+                "type": "aws_eip",
+                "name": "host",
+                "values": {
+                  "id": "eipalloc-fixed",
+                  "public_ip": "192.0.2.1",
+                  "instance": "i-fixed"
+                }
+              },
+              {
+                "address": "module.ie.aws_security_group.host",
+                "mode": "managed",
+                "type": "aws_security_group",
+                "name": "host",
+                "values": {
+                  "id": "sg-fixed"
+                }
+              },
+              {
+                "address": "module.ie.aws_iam_role.host",
+                "mode": "managed",
+                "type": "aws_iam_role",
+                "name": "host",
+                "values": {
+                  "id": "role-fixed-id",
+                  "name": "host-role",
+                  "arn": "arn:aws:iam::123456789012:role/host-role"
+                }
+              },
+              {
+                "address": "module.ie.aws_iam_instance_profile.host",
+                "mode": "managed",
+                "type": "aws_iam_instance_profile",
+                "name": "host",
+                "values": {
+                  "id": "profile-fixed-id",
+                  "name": "host-profile",
+                  "arn": "arn:aws:iam::123456789012:instance-profile/host-profile"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    }
+  }
+}

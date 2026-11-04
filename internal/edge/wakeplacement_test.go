@@ -351,7 +351,12 @@ func TestWakeSnapshotMalformedAdditionsPreserveHolder(t *testing.T) {
 			if _, ok := m.boxInView("peer", wakeNow); !ok {
 				t.Fatal("malformed addition removed holder")
 			}
-			if addr, _, ok := m.Home(wakeRoute.Host); !ok || addr == "" {
+			addr, box, ok := m.Home(wakeRoute.Host)
+			if tc.name == "drained" {
+				if !ok || addr != "" || box != "" {
+					t.Fatal("malformed safety field must hold the name without a dial target")
+				}
+			} else if !ok || addr == "" {
 				t.Fatal("malformed addition removed folded home")
 			}
 		})

@@ -68,7 +68,7 @@ func (a *Service) attemptCurrentLocked(e *actEntry, at Attempt, newest func(stri
 	if e == nil || a.entries[at.Host] != e {
 		return errSwapNotAwake
 	}
-	if err := a.ownedLocked(e, waking); err != nil {
+	if err := a.startOwnedLocked(e, waking); err != nil {
 		return err
 	}
 	if newest(at.Host) != at.SchedRev {

@@ -125,7 +125,8 @@ type Edge struct {
 	// instance routes stop being always-on backends and become on-demand
 	// processes woken per request. Nil keeps the proxy-only behavior; with it
 	// set, unflagged routes are still proxied straight (the flag is per host).
-	act Activator
+	admission HAAdmission
+	act       Activator
 	// held is the edge-held event streams this edge holds (heldstream.go),
 	// built in New with DefaultHeldConfig; SetHeldConfig replaces it before
 	// serving.
@@ -1965,6 +1966,10 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// is this hub's to send, and only on a stream its upgrade branch
 	// admitted: never a client's, on any arm.
 	r.Header.Del(tunnelclient.UpgradeHeader)
+	up, ok := e.lookupUpstreamPath(host, r.URL.Path)
+	if ok && e.admissionRefuses(w, r, up.route) {
+		return
+	}
 	// GeoIP steps 3-4 (geoip spec §8.1, §8.2): decide once, keep it on the
 	// context for setGeo and analytics, and expose the app-visible headers on
 	// r.Header so the cache's Vary matching sees exactly what the app will
@@ -1977,7 +1982,6 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// settled which X-Forwarded-For this edge will send on.
 	r = e.withForwardKey(r)
 
-	up, ok := e.lookupUpstreamPath(host, r.URL.Path)
 	// Regional names (#447, regional.go): a regional name is never served
 	// from, or backhauled to, another region. Decided here, on the Host's own
 	// entry, before every arm below that can leave the box: the exact-home
@@ -2001,6 +2005,10 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// paths are answered from this box's store or filled from that home.
 	if ok && !hopped && !isDoor && !e.servesExactly(host) {
 		if eip, box, remote := e.homes.Load().ExactHome(host); remote {
+			if eip == "" {
+				AdmissionResponse(w, r)
+				return
+			}
 			if e.serveAssetFar(w, r, host) || e.backhaulTo(w, r, host, eip, box) {
 				return
 			}
@@ -2194,6 +2202,9 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if target, hit := e.lookupUpstreamPath(host, lookupPath); hit {
 			up = target
+			if e.admissionRefuses(w, r, up.route) {
+				return
+			}
 		}
 		if kept != nil && loginPassesThrough(front, up) {
 			loginPost = false
@@ -4092,6 +4103,10 @@ func (e *Edge) backhaulTo(w http.ResponseWriter, r *http.Request, host, eip, box
 		m.staleHopRefusal(w, host)
 		return true
 	}
+	if eip == "" {
+		AdmissionResponse(w, r)
+		return true
+	}
 	// Sign with the mirror's cached pair, .next preferred (signingKey, mesh.go)
 	// — never a store read on the request path. NO KEY MEANS NO DIAL: signHop
 	// would happily HMAC under an empty key, the home edge would refuse the
@@ -4510,6 +4525,7 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 			}
 		}()
 		<-stop
+		e.closeTenantAdmission()
 		log.Printf("edge: draining and shutting down")
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -4701,6 +4717,7 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	// accepting and drain in-flight HTTP before exiting. Proxied WebSockets are
 	// hijacked (not drained); they reconnect through the new edge.
 	<-stop
+	e.closeTenantAdmission()
 	log.Printf("edge: draining and shutting down")
 	if e.closeDoor != nil {
 		e.closeDoor()

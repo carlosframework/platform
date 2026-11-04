@@ -26,6 +26,7 @@ import (
 // capacity, and "where is this instance" is the question, not "who is its
 // write home" (that is the home map's question, internal/edge).
 type PlacementView struct {
+	AdmissionFields
 	V         int    `json:"v"`
 	Box       string `json:"box"`
 	EIP       string `json:"eip"`
@@ -284,7 +285,7 @@ func (s Snapshot) BoxChoice() boxchoice.Snapshot {
 			Box: f.Box, BoxID: f.BoxID, EIP: f.EIP, Region: f.Region, Placement: f.Placement,
 			HibernationConfigured: f.HibernationConfigured, ServesSharedPool: f.ServesSharedPool,
 			AcceptsInbound: f.AcceptsInbound, SecretsKeyFP: f.SecretsKeyFP, Capabilities: f.Capabilities,
-			Draining: f.Draining, Generation: f.Generation, Fresh: f.Fresh,
+			Draining: f.Draining || !f.HomeEligible(), Generation: f.Generation, Fresh: f.Fresh,
 		}
 		if f.Headroom != nil {
 			b.Headroom = &boxchoice.Headroom{MemFreeMiB: f.Headroom.MemFreeMiB, DiskFreeMiB: f.Headroom.DiskFreeMiB,

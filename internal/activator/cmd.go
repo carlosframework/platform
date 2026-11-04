@@ -719,6 +719,9 @@ func (a *Service) RunCmd(ctx context.Context, rt registry.Route, spec CmdSpec) (
 		}
 		return nil, err
 	}
+	if err := a.tenantStartRefusal(rt); err != nil {
+		return refuse(err)
+	}
 	if a.cfg.HostWrites.Enabled {
 		return refuse(ErrCmdClaim)
 	}

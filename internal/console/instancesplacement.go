@@ -48,6 +48,9 @@ type edgesFilePlacementView = edgesfile.PlacementView
 func loadEdgesJoin(ctx context.Context, s release.Store) map[string][]servedBy {
 	out := map[string][]servedBy{}
 	for _, f := range readEdgesFilesWith(ctx, s, readEdgesSnapshotConcurrently) {
+		if !f.HomeEligible() {
+			continue
+		}
 		for host := range f.Hosts {
 			out[host] = append(out[host], servedBy{Box: f.Box, Region: f.Region})
 		}
@@ -196,7 +199,7 @@ func foldCapability(c placementCapability, f edgesFilePlacementView) placementCa
 	// address contributes nothing, however well configured it is. The code
 	// is still RECORDED, so an unreachable region reads as known-and-unarmed
 	// rather than as absent.
-	if f.EIP == "" {
+	if f.EIP == "" || !f.HomeEligible() {
 		return c
 	}
 	// Unknown is not no. An absent hibernation_configured with no

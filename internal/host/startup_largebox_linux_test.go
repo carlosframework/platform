@@ -437,6 +437,16 @@ func TestRunAgentStartupWiring(t *testing.T) {
 	if len(run.Args) != 1 || str(run.Args[0]) != "startupCtx" {
 		t.Errorf("activatorStart.Run is given %v, want startupCtx", run.Args)
 	}
+	// The exercised admission helper must bind this Service before startup.
+	var admissionWire *ast.CallExpr
+	for _, c := range sync {
+		if calleeName(c) == "wireAgentAdmission" && len(c.Args) == 4 && str(c.Args[1]) == "svc" && str(c.Args[2]) == "eb" {
+			admissionWire = c
+		}
+	}
+	if admissionWire == nil || admissionWire.Pos() > run.Pos() {
+		t.Error("runAgent: admission wiring missing before activator startup")
+	}
 	var latch token.Pos
 	ast.Inspect(runAgent, func(n ast.Node) bool {
 		if a, ok := n.(*ast.AssignStmt); ok && len(a.Lhs) == 1 && len(a.Rhs) == 1 && selName(a.Lhs[0]) == "Startup" && str(a.Rhs[0]) == "started" {
@@ -594,14 +604,14 @@ func TestRunAgentStartupWiring(t *testing.T) {
 	var bootPass *ast.FuncLit
 	ast.Inspect(runAgent, func(n ast.Node) bool {
 		if g, ok := n.(*ast.GoStmt); ok {
-			if fl, ok := g.Call.Fun.(*ast.FuncLit); ok && hasCall(syncCalls(fl.Body), "runWorkerBootPass") {
+			if fl, ok := g.Call.Fun.(*ast.FuncLit); ok && hasCall(syncCalls(fl.Body), "runWorkerBootPassAfterAdmission") {
 				bootPass = fl
 			}
 		}
 		return true
 	})
 	if bootPass == nil {
-		t.Error("runAgent: no goroutine runs runWorkerBootPass")
+		t.Error("runAgent: no goroutine runs runWorkerBootPassAfterAdmission")
 	} else if !receivesFrom(bootPass.Body, "started") || !hasCall(syncCalls(bootPass.Body), "Done") {
 		t.Error("runAgent: the worker boot pass does not wait on started and startupCtx.Done")
 	}

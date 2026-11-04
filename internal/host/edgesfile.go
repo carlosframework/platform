@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/boxroles"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/registry"
@@ -256,10 +257,15 @@ func awakeCount(reg *registry.Registry) int {
 // batch-wide if it ever reached here (plan review catch, 2026-08-23).
 // edgesFileRegion resolves the real thing.
 type edgesFile struct {
-	V      int    `json:"v"`
-	Box    string `json:"box"`
-	EIP    string `json:"eip"`
-	Region string `json:"region,omitempty"`
+	RoleSource          edgesRoleSource `json:"-"`
+	RolePublishRequired bool            `json:"-"`
+	BoxRole             boxroles.Role   `json:"box_role,omitempty"`
+	Admitted            *bool           `json:"admitted,omitempty"`
+	Drained             *bool           `json:"drained,omitempty"`
+	V                   int             `json:"v"`
+	Box                 string          `json:"box"`
+	EIP                 string          `json:"eip"`
+	Region              string          `json:"region,omitempty"`
 	// PrivateIP is the address an edge in this box's region dials (region
 	// HA spec 2 §6), and PrivateCIDR the region network that holds it,
 	// both validated by edgesfile.PrivateAddress before they are written.
@@ -946,6 +952,7 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 
 	f := ident
 	f.V, f.EIP, f.Hosts, f.Generation = 1, eip, hosts, ""
+	f = snapshotBoxRole(f)
 	f.BurstNotices = true
 	f.PrivateIP, f.PrivateCIDR = private.Private, private.PrivateCIDR
 	// Before the gate copy, so an address change is a reason to write.
@@ -968,7 +975,7 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 			return fmt.Errorf("edges: marshal: %w", err)
 		}
 	}
-	if bytes.Equal(cmp, *last) && !(refresh && f.Headroom != nil) {
+	if bytes.Equal(cmp, *last) && !(refresh && f.Headroom != nil) && !f.RolePublishRequired {
 		if assets != nil {
 			assets.passDone(clocks, settled, false, nil)
 		}
@@ -984,6 +991,9 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 		return err
 	}
 	*last = gate
+	if f.RoleSource != nil {
+		f.RoleSource.EdgesPublished(f.BoxRole, *f.Admitted, *f.Drained)
+	}
 	if assets != nil {
 		assets.passDone(clocks, settled, true, f.Hosts)
 	}
@@ -1164,8 +1174,12 @@ func edgesFileLoop(reg *registry.Registry, lifetimes bool, assets *assetPolicy) 
 		BoxID:                 box,
 		Capabilities:          edgesFileCapabilities(os.Getenv),
 	}
-	// The box's memory does not change under a running agent, so the
-	// total is read once here; the disk half is not wanted.
+	// Admission supplies one snapshot source to the existing publisher.
+	if p := armedBoxRolePublisher.Load(); p != nil {
+		ident.RoleSource = p.Source
+		ident.RolePublishRequired = p.Source != nil
+	}
+	// The total is read once at arm; the disk half is not needed.
 	ident.BoxMemTotalMiB, _ = capacityMiB(readMemBytes, func() (uint64, uint64, error) { return 0, 0, errors.ErrUnsupported })
 	// The flag-derived capabilities; offline-move-1 joins them on each pass
 	// once the moves worker is armed and capable, and db-read-1 joins them
@@ -1209,6 +1223,7 @@ func edgesFileLoop(reg *registry.Registry, lifetimes bool, assets *assetPolicy) 
 	// EC2 each read can block for the probe's whole timeout.
 	eip := readPublicIP()
 	for now := range tick.C {
+		armedFixedAdmission.Load().tick(context.Background())
 		fp, err := reg.Fingerprint()
 		if err != nil {
 			// Not fatal: the timer still publishes. Counted and throttled the
@@ -1226,9 +1241,10 @@ func edgesFileLoop(reg *registry.Registry, lifetimes bool, assets *assetPolicy) 
 		pub := assets.active()
 		key := fp
 		if pub != nil && err == nil {
-			key = edgesChangeKey(fp, pub.servingDigest())
+			key = edgesChangeKey(key, pub.servingDigest())
 		}
-		if !state.dueWith(now, key, err == nil, pub.rewriteDue()) {
+		roleIdent := snapshotBoxRole(ident)
+		if !state.dueWithRole(now, key, err == nil, pub.rewriteDue(), roleIdent) {
 			continue
 		}
 		if state.timed() {
@@ -1239,7 +1255,9 @@ func edgesFileLoop(reg *registry.Registry, lifetimes bool, assets *assetPolicy) 
 		ident.Headroom = headroomFor(headroomCapabilities(ident.Capabilities), dataDir, reg)
 		ident = withMovesFields(ident, dataDir, optDir)
 		ident = withSeedsFields(ident, dataDir, optDir)
-		err = edgesFileWriteClaims(ctx, store, reg, ident, eip, &last, state.timed(), addrs, lifetimes, pub, instancectl.LocalAddresses)
+		passIdent := ident
+		passIdent.BoxRole, passIdent.Admitted, passIdent.Drained = roleIdent.BoxRole, roleIdent.Admitted, roleIdent.Drained
+		err = edgesFileWriteClaims(ctx, store, reg, passIdent, eip, &last, state.timed(), addrs, lifetimes, pub, instancectl.LocalAddresses)
 		if err != nil {
 			// Throttled: a bucket that refuses every write (an IAM Deny, an
 			// outage) is retried on a backoff, and each retry must not be a
@@ -1250,6 +1268,9 @@ func edgesFileLoop(reg *registry.Registry, lifetimes bool, assets *assetPolicy) 
 			}
 		} else {
 			passErrs = 0
+		}
+		if err == nil {
+			ident.RolePublishRequired = false
 		}
 		state.done(now, err == nil)
 	}

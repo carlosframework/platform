@@ -37,7 +37,7 @@ func decodeWakePlacement(f edgesFileView) wakePlacementFields {
 	roleOK := placementField(f.Role, &role)
 	drainingOK := placementField(f.Draining, &draining)
 	drainedOK := placementField(f.Drained, &drained)
-	p.localDenied = !roleOK || !drainingOK || !drainedOK || role != "serve" || draining || drained
+	p.localDenied = !roleOK || !drainingOK || !drainedOK || role != "serve" || draining || drained || !f.HomeEligible()
 	p.valid = roleOK && drainingOK && drainedOK
 	p.valid = placementField(f.Generation, &p.generation) && p.valid
 	var capabilities []json.RawMessage

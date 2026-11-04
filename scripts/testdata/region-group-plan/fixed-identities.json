@@ -1,0 +1,74 @@
+{
+  "format_version": "1.2",
+  "resource_changes": [],
+  "prior_state": {
+    "values": {
+      "root_module": {
+        "child_modules": [
+          {
+            "address": "module.ie",
+            "resources": [
+              {
+                "address": "module.ie.aws_instance.host",
+                "mode": "managed",
+                "type": "aws_instance",
+                "name": "host",
+                "values": {
+                  "id": "i-fixed",
+                  "primary_network_interface_id": "eni-fixed",
+                  "network_interface": [
+                    {
+                      "network_interface_id": "eni-secondary"
+                    }
+                  ]
+                }
+              },
+              {
+                "address": "module.ie.aws_eip.host",
+                "mode": "managed",
+                "type": "aws_eip",
+                "name": "host",
+                "values": {
+                  "id": "eipalloc-fixed",
+                  "public_ip": "192.0.2.1",
+                  "instance": "i-fixed"
+                }
+              },
+              {
+                "address": "module.ie.aws_security_group.host",
+                "mode": "managed",
+                "type": "aws_security_group",
+                "name": "host",
+                "values": {
+                  "id": "sg-fixed"
+                }
+              },
+              {
+                "address": "module.ie.aws_iam_role.host",
+                "mode": "managed",
+                "type": "aws_iam_role",
+                "name": "host",
+                "values": {
+                  "id": "role-fixed-id",
+                  "name": "host-role",
+                  "arn": "arn:aws:iam::123456789012:role/host-role"
+                }
+              },
+              {
+                "address": "module.ie.aws_iam_instance_profile.host",
+                "mode": "managed",
+                "type": "aws_iam_instance_profile",
+                "name": "host",
+                "values": {
+                  "id": "profile-fixed-id",
+                  "name": "host-profile",
+                  "arn": "arn:aws:iam::123456789012:instance-profile/host-profile"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    }
+  }
+}

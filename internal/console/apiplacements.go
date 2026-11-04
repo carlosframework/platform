@@ -312,7 +312,7 @@ func servingBoxes(snap edgesfile.Snapshot, code, target string) []edgesfile.Plac
 func servingFiles(snap edgesfile.Snapshot, target string, keep func(edgesfile.PlacementView) bool) []edgesfile.PlacementView {
 	var out []edgesfile.PlacementView
 	for _, f := range snap.Files {
-		if !f.Fresh || !keep(f) {
+		if !f.Fresh || !keep(f) || !f.HomeEligible() {
 			continue
 		}
 		raw, ok := f.Hosts[target]

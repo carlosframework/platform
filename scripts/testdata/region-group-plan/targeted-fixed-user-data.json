@@ -1,0 +1,41 @@
+{
+  "format_version": "1.2",
+  "resource_changes": [
+    {
+      "address": "module.deployment[\"dev\"].module.ie.aws_instance.host",
+      "mode": "managed",
+      "type": "aws_instance",
+      "name": "host",
+      "change": {
+        "actions": [
+          "update"
+        ],
+        "before": {
+          "id": "i-0123456789abcdef0",
+          "user_data": "old"
+        },
+        "after": {
+          "id": "i-0123456789abcdef0",
+          "user_data": "new"
+        },
+        "after_unknown": {}
+      }
+    },
+    {
+      "address": "module.probe.aws_lb.nlb",
+      "mode": "managed",
+      "type": "aws_lb",
+      "name": "nlb",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {},
+        "after_unknown": {
+          "arn": true
+        }
+      }
+    }
+  ]
+}

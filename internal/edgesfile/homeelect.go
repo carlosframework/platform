@@ -136,6 +136,7 @@ type electedEntry struct {
 
 // electFile is one file's entries, decoded once for every reader.
 type electFile struct {
+	AdmissionFields
 	key   string
 	box   string
 	dial  DialPoint
@@ -160,7 +161,7 @@ func decodeForElection(files []PlacementView) ([]electFile, error) {
 	slices.SortStableFunc(sorted, func(a, b PlacementView) int { return strings.Compare(key(a), key(b)) })
 	out := make([]electFile, 0, len(sorted))
 	for _, f := range sorted {
-		ef := electFile{key: key(f), box: f.Box, dial: f.DialPoint(), hosts: make(map[string]electedEntry, len(f.Hosts))}
+		ef := electFile{AdmissionFields: f.AdmissionFields, key: key(f), box: f.Box, dial: f.DialPoint(), hosts: make(map[string]electedEntry, len(f.Hosts))}
 		for host, raw := range f.Hosts {
 			var in electedEntry
 			if err := json.Unmarshal(raw, &in); err != nil {
@@ -183,7 +184,7 @@ func elect(files []electFile, r Reader) map[string]Elected {
 	}
 	won := map[string]held{}
 	for _, f := range files {
-		if f.box == "" || f.box == r.Box || r.Dial(f.dial) == "" {
+		if !f.HomeEligible() || f.box == "" || f.box == r.Box || r.Dial(f.dial) == "" {
 			continue
 		}
 		for host, in := range f.hosts {

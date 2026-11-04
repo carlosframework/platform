@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"time"
@@ -55,6 +56,7 @@ func (f putMetricFunc) PutMetricData(ctx context.Context, in *cloudwatch.PutMetr
 }
 
 type memwatch struct {
+	admission  *admissionMetrics
 	put        metricPutter
 	instanceID string
 	mem        func() (*int64, *int64) // MemTotal, MemAvailable in bytes
@@ -110,9 +112,7 @@ func memwatchLoop() {
 	// creates each box's alarm in the box's region, so three alarms would
 	// have watched an empty namespace forever. IMDS placement wins; "" (not
 	// on EC2) keeps the chain's answer.
-	if r := readPlacementRegion(); r != "" {
-		cfg.Region = r
-	}
+	cfg = memwatchAWSConfig(cfg, readPlacementRegion())
 	id, err := imdsInstanceID()
 	if err != nil {
 		log.Printf("agent: memwatch disabled: instance id: %v", err)
@@ -124,6 +124,12 @@ func memwatchLoop() {
 		mem:        readMemBytes,
 		pressure:   readPressureFile,
 		logf:       log.Printf,
+	}
+	w.admission = admissionMetricsFromEnv(os.Getenv, armedFixedAdmission.Load(), readRoleRegionConfig, func(ctx context.Context) (time.Duration, error) {
+		return readChronyTracking(ctx, exec.CommandContext)
+	})
+	if os.Getenv("CARLOS_GROUP_ADMISSION") == "1" && w.admission == nil {
+		log.Print("memwatch: admission metrics are disabled. fixed admission, CARLOS_DEPLOYMENT_BUCKET and a valid region configuration are required")
 	}
 	log.Printf("agent: memwatch armed (%s in %s, every %s, instance %s)", memwatchNamespace, cfg.Region, memwatchPeriod, id)
 	for now := range time.Tick(memwatchPeriod) {
@@ -147,7 +153,15 @@ func (w *memwatch) tick(ctx context.Context, now time.Time) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	_, err := w.put.PutMetricData(ctx, memwatchData(w.instanceID, availPct, psi, hasPSI, now))
+	input := memwatchData(w.instanceID, availPct, psi, hasPSI, now)
+	if w.admission != nil {
+		observation, err := w.admission.observe(ctx, now)
+		if err != nil {
+			w.logf("memwatch: clock reading unavailable for this box: %v", err)
+		}
+		input.MetricData = append(input.MetricData, admissionMetricData(observation)...)
+	}
+	_, err := w.put.PutMetricData(ctx, input)
 	switch {
 	case err != nil && err.Error() != w.lastPutErr:
 		w.lastPutErr = err.Error()
@@ -225,4 +239,11 @@ func parsePressureSome60(s string) (float64, bool) {
 		return 0, false
 	}
 	return 0, false
+}
+
+func memwatchAWSConfig(cfg aws.Config, placement string) aws.Config {
+	if placement != "" {
+		cfg.Region = placement
+	}
+	return cfg
 }

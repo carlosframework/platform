@@ -1259,6 +1259,12 @@ var errShuttingDown = errors.New("activator: the agent is shutting down")
 // edge.Cache and edge.ListenControl; serve calls edge.MarkAnswered), and the
 // seam back is the interface the edge declares for itself.
 type Service struct {
+	TenantStartAllowed          func() bool
+	TenantAdmittedFunc          func() bool
+	TenantAdmissionStartingFunc func() bool
+	TenantExempt                func(registry.Route) bool
+	TenantAdmissionClose        func()
+
 	DutyStore          DutyStore
 	AdoptionIdentity   func(context.Context, string, string) (bool, error)
 	OnDepartureSuspect func(string)
@@ -1716,6 +1722,9 @@ func (a *Service) awaitStartup(ctx context.Context, deadline <-chan time.Time) e
 // request that starts a wake is marked (edge.MarkWoke) so its record can say
 // it woke the app.
 func (a *Service) begin(ctx context.Context, rt registry.Route, stamp bool, req *http.Request) (release func(), err error) {
+	if !a.TenantAdmitted() && !a.TenantAdmissionExempt(rt) {
+		return nil, ErrTenantAdmission
+	}
 	deadline := time.NewTimer(wakeWaitBound)
 	defer deadline.Stop()
 	arrival := time.Now()
@@ -1745,6 +1754,16 @@ func (a *Service) begin(ctx context.Context, rt registry.Route, stamp bool, req 
 			return nil, errShuttingDown
 		}
 		e := a.entries[rt.Host]
+		if !a.TenantAdmitted() && !a.TenantAdmissionExempt(rt) {
+			a.mu.Unlock()
+			return nil, ErrTenantAdmission
+		}
+		if e == nil {
+			if err := a.tenantStartRefusal(rt); err != nil {
+				a.mu.Unlock()
+				return nil, err
+			}
+		}
 		admitted := gated
 		gated = ""
 		if e == nil {
@@ -2433,6 +2452,14 @@ func (a *Service) doWake(ctx context.Context, e *actEntry) (*wokenInstance, erro
 }
 
 func (a *Service) doWakeOnce(ctx context.Context, e *actEntry) (*wokenInstance, error) {
+	a.mu.Lock()
+	admissionErr := a.tenantStartRefusal(e.route)
+	a.mu.Unlock()
+	if admissionErr != nil {
+		w := &wokenInstance{stopOutcome: &stopObservation{}}
+		w.stopOutcome.notStarted()
+		return w, admissionErr
+	}
 	if err := a.demoWakeRefusal(e.route); err != nil {
 		w := &wokenInstance{stopOutcome: &stopObservation{}}
 		w.stopOutcome.notStarted()
@@ -2746,6 +2773,9 @@ func (a *Service) doWakeOnce(ctx context.Context, e *actEntry) (*wokenInstance, 
 	// previous incarnation hasn't released; tell the client to come back after
 	// the TTL instead of stalling its request.
 	w.steps.mark(a.now(), "checks")
+	if err := a.tenantStartRefusal(rt); err != nil {
+		return w, err
+	}
 	*w.stopOutcome = stopObservation{}
 	lease, err := a.backend.Acquire(ctx, rt)
 	if err == nil {
@@ -3517,11 +3547,14 @@ func (a *Service) bounceLocked(e *actEntry) bool {
 // keeps today's live-link start, as the wake does (ruling
 // R-EXEC-NOVERSION-2); with one set the record refuses it.
 func (a *Service) startSidecar(ctx context.Context, e *actEntry, rt registry.Route, g Gen, waking bool) (Proc, error) {
+	if err := a.tenantStartRefusal(rt); err != nil {
+		return nil, err
+	}
 	rt.Stateless = g.Stateless
 	owned := func() error {
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		err := a.ownedLocked(e, waking)
+		err := a.startOwnedLocked(e, waking)
 		if err == nil && len(a.straySidecars[rt.Host]) > 0 {
 			err = errSidecarUnproven
 		}
@@ -3921,6 +3954,9 @@ func (a *Service) awaitWorkerSettle(ctx context.Context, e *actEntry, proc Proc)
 // Idempotent: concurrent and repeated calls coalesce on the ONE wake, exactly
 // as concurrent requests do — three calls produce one child.
 func (a *Service) WakeWorker(rt registry.Route) error {
+	if !a.TenantAdmitted() && !a.TenantAdmissionExempt(rt) {
+		return ErrTenantAdmission
+	}
 	deadline := time.NewTimer(wakeWaitBound)
 	defer deadline.Stop()
 	if err := a.awaitStartup(a.lifeCtx, deadline.C); err != nil {
@@ -3943,6 +3979,10 @@ func (a *Service) WakeWorker(rt registry.Route) error {
 		}
 		e := a.entries[rt.Host]
 		if e == nil {
+			if err := a.tenantStartRefusal(rt); err != nil {
+				a.mu.Unlock()
+				return err
+			}
 			// Asleep → kick off ONE wake and FALL THROUGH to the switch still
 			// holding the lock, waiting on the entry we just created. Unlocking
 			// and re-reading a.entries[host] here is the #184 bug: a wake that
@@ -4183,6 +4223,12 @@ var respawnJoinBound = actStopTimeout + workerSpawnTimeout + sidecarStopTimeout
 // sees Exited and the crash-restart path takes over with its backoff. A failed
 // converge degrades into supervision rather than into a hole.
 func (a *Service) respawnWorkerLocked(e *actEntry, stopOld Proc, why string, onto *release.StagedIdentity) {
+	if err := a.tenantStartRefusal(e.route); err != nil {
+		e.attemptVeto = err
+		e.respawnDone = make(chan struct{})
+		close(e.respawnDone)
+		return
+	}
 	if a.cfg.HostWrites.Enabled {
 		e.attemptVeto = ErrClaimIsolationUnavailable
 		e.respawnDone = make(chan struct{})
@@ -4204,7 +4250,7 @@ func (a *Service) respawnWorkerLocked(e *actEntry, stopOld Proc, why string, ont
 	// drains or the build is prepared means the attempt's build must not
 	// run. The caller holds a.mu.
 	check := func() error {
-		if err := a.ownedLocked(e, false); err != nil {
+		if err := a.startOwnedLocked(e, false); err != nil {
 			return err
 		}
 		if attemptGate != nil {
@@ -6001,6 +6047,7 @@ func (a *Service) Quiesced(host string) bool {
 // the leases until TTL expiry and leave the sockets bound against the next
 // incarnation's spawns). Blocks until all stops complete or ctx expires.
 func (a *Service) Shutdown(ctx context.Context) {
+	a.CloseTenantAdmission()
 	// mesh seam — drain step 1, order-pinned: Eleven left the mesh membership
 	// FIRST — the heartbeat is deleted before any checkpoint or lease release
 	// below, so peers stop proxying here immediately and their wakes succeed
@@ -6349,6 +6396,14 @@ func (a *Service) serve(w http.ResponseWriter, r *http.Request, rt registry.Rout
 }
 
 func (a *Service) serveWakeError(w http.ResponseWriter, r *http.Request, rt registry.Route, err error) bool {
+	if errors.Is(err, ErrTenantAdmission) {
+		if a.TenantAdmissionStarting() {
+			edge.AdmissionResponse(w, r)
+		} else {
+			edge.AdmissionUnavailableResponse(w, r)
+		}
+		return true
+	}
 	// A forwarded request's answer names the holder (haforward.go).
 	if a.answerForwarded(w, r, rt, err) {
 		return true

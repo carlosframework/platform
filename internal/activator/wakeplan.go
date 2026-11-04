@@ -131,7 +131,7 @@ func (a *Service) wakeOwned(ctx context.Context, e *actEntry) error {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.ownedLocked(e, true)
+	return a.startOwnedLocked(e, true)
 }
 
 // planGate is the gate every planned exec passes, B's and its fallback's

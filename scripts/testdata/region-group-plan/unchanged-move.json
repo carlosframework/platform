@@ -1,0 +1,26 @@
+{
+  "format_version": "1.2",
+  "resource_changes": [
+    {
+      "address": "module.deployment[\"dev\"].module.ie.aws_instance.host",
+      "mode": "managed",
+      "type": "aws_instance",
+      "name": "host",
+      "change": {
+        "actions": [
+          "no-op"
+        ],
+        "before": {
+          "id": "i-0123456789abcdef0",
+          "instance_type": "t4g.small"
+        },
+        "after": {
+          "id": "i-0123456789abcdef0",
+          "instance_type": "t4g.small"
+        },
+        "after_unknown": {}
+      },
+      "previous_address": "module.ie.aws_instance.host"
+    }
+  ]
+}

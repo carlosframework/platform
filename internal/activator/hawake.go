@@ -418,6 +418,9 @@ func (b *ExecBackend) haAcquired(host string) (haWake, bool) {
 // co-spawned sidecar, a seed): a layout change mid-life refuses the next
 // spawn instead of running it uncontained.
 func (b *ExecBackend) haSpawnGate(rt registry.Route) error {
+	if err := b.tenantStartRefusal(rt); err != nil {
+		return err
+	}
 	if _, ok := b.haAcquired(rt.Host); !ok {
 		return nil
 	}

@@ -76,6 +76,7 @@ const quarantineSuffix = ".corrupt"
 // binary a systemd unit would run — `<OptDir>/live/<host>` with the
 // `<DataDir>/<host>.env` EnvironmentFile.
 type ExecBackend struct {
+	TenantStartAllowed func(registry.Route) bool
 	// Coordination is the agent-owned client; serving never acquires through it.
 	Coordination *CoordinationClient
 	Cfg          Config
@@ -559,6 +560,7 @@ func (b *ExecBackend) spawnInCgroup(rt registry.Route, build func() *exec.Cmd) (
 // R-TIER); zero is b.tier(rt), the live link's, which is every caller but
 // a staged spawn.
 func (b *ExecBackend) spawnInCgroupGated(rt registry.Route, tier cgroup.Limit, build func() *exec.Cmd, before func() error) (*exec.Cmd, func(), error) {
+	before = b.admissionBefore(rt, before)
 	if b.Cfg.HostWrites.Enabled {
 		return nil, nil, ErrClaimIsolationUnavailable
 	}
@@ -805,6 +807,9 @@ func (b *ExecBackend) LiveVersion(host string) (string, error) {
 // *HeldError is this package's only view of it) so the edge can 503 with a
 // Retry-After that tracks the holder's expiry.
 func (b *ExecBackend) Acquire(ctx context.Context, rt registry.Route) (Lease, error) {
+	if err := b.tenantStartRefusal(rt); err != nil {
+		return nil, err
+	}
 	// Admission before the lease: the instance's config has to be
 	// providable from THIS box, or it must not be the one that starts it.
 	// Here, not in doWake, because this is the only place an instance or
@@ -2075,6 +2080,10 @@ func (b *ExecBackend) BuildIdentity(rt registry.Route, build string) (release.St
 // after every refusal of rootfsGates, and never through the layout switch:
 // it is nested or it does not start.
 func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, string, error) {
+	ctx = b.admissionContext(ctx, rt)
+	if err := b.tenantStartRefusal(rt); err != nil {
+		return nil, "", err
+	}
 	if err := b.haSpawnGate(rt); err != nil {
 		return nil, "", err
 	}
@@ -2167,6 +2176,10 @@ func (b *ExecBackend) StartGenExe(ctx context.Context, rt registry.Route, n uint
 // non-nil one is the verified file StartGenExe names. tier is that file's
 // own; zero is the live tier (b.tier).
 func (b *ExecBackend) startGenFrom(ctx context.Context, rt registry.Route, n uint64, perGen bool, id *release.StagedIdentity, tier cgroup.Limit) (Proc, Gen, error) {
+	ctx = b.admissionContext(ctx, rt)
+	if err := b.tenantStartRefusal(rt); err != nil {
+		return nil, Gen{}, err
+	}
 	var (
 		flatExe string
 		unitExe *instancectl.StagedExe
@@ -3002,6 +3015,9 @@ func refuseRuntimeBinaryLaunch(rt registry.Route) error {
 // nestedReady is nestedGate's box half, which a rootfs start asks too
 // (rootfsGates).
 func (b *ExecBackend) nestedReady(rt registry.Route) error {
+	if err := b.tenantStartRefusal(rt); err != nil {
+		return err
+	}
 	if b.Control == nil {
 		return fmt.Errorf("%s: instance control channel not configured", rt.Host)
 	}
@@ -3266,6 +3282,10 @@ func (b *ExecBackend) HasSidecar(rt registry.Route) bool {
 // a row with a runtime this agent does not know are refused on every
 // layout, before anything is prepared or root is asked.
 func (b *ExecBackend) StartSidecar(ctx context.Context, rt registry.Route) (Proc, error) {
+	ctx = b.admissionContext(ctx, rt)
+	if err := b.tenantStartRefusal(rt); err != nil {
+		return nil, err
+	}
 	if err := refuseRuntimeBinaryLaunch(rt); err != nil {
 		return nil, err
 	}
@@ -3401,6 +3421,10 @@ func (b *ExecBackend) StartWorker(ctx context.Context, rt registry.Route, extra 
 // control socket, before that hook: its home's key, verified, or nothing
 // runs (instance-key plan ruling 26). A worker never mints a key.
 func (b *ExecBackend) StartWorkerStaged(ctx context.Context, rt registry.Route, extra map[string]string, onto *release.StagedIdentity) (Proc, release.StagedIdentity, error) {
+	ctx = b.admissionContext(ctx, rt)
+	if err := b.tenantStartRefusal(rt); err != nil {
+		return nil, release.StagedIdentity{}, err
+	}
 	var argv []string
 	if err := json.Unmarshal([]byte(rt.Args), &argv); err != nil || len(argv) == 0 {
 		return nil, release.StagedIdentity{}, fmt.Errorf("worker %s: no runnable argv in args %q", rt.Host, rt.Args)
@@ -3547,6 +3571,10 @@ func (b *ExecBackend) startSidecarUnitFrom(ctx context.Context, rt registry.Rout
 	}
 	argv := []string{b.liveLink(rt.Host), "sidecar", "run"}
 	if err := b.writeLaunch(p, instancectl.RoleSidecar, rt.Host, argv, childEnv(storageVars(rt, fileEnv))); err != nil {
+		logs.Close()
+		return nil, err
+	}
+	if err := b.tenantStartRefusal(rt); err != nil {
 		logs.Close()
 		return nil, err
 	}

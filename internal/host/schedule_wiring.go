@@ -87,15 +87,26 @@ func newScheduleDeps(reg *registry.Registry, store release.Store, svc *activator
 			Reg:     reg,
 			Deliver: &activatorDeliverer{svc: svc},
 			Token:   scheduleToken(dd, svc, reg),
-			Skip:    scheduleSkip,
-			Event:   event,
-			Box:     box,
-			Build:   version.Build,
-			Idle:    idle,
+			Skip: func(rt registry.Route) bool {
+				return scheduleSkip(rt) || (svc != nil && !svc.TenantAdmitted() && !svc.TenantAdmissionExempt(rt))
+			},
+			Event: event,
+			Box:   box,
+			Build: version.Build,
+			Idle:  idle,
 		},
 	}
 	if svc != nil {
-		sd.runner.WithDuty = svc.WithDuty
+		sd.runner.WithDuty = func(ctx context.Context, rt registry.Route, work func(context.Context) error) error {
+			if !svc.TenantAdmitted() && !svc.TenantAdmissionExempt(rt) {
+				return schedule.ErrDutyDeferred
+			}
+			err := svc.WithDuty(ctx, rt, work)
+			if errors.Is(err, activator.ErrTenantAdmission) {
+				return schedule.ErrDutyDeferred
+			}
+			return err
+		}
 	}
 	if store == nil {
 		return sd

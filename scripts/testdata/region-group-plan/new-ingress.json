@@ -1,0 +1,26 @@
+{
+  "format_version": "1.2",
+  "resource_changes": [
+    {
+      "address": "module.probe.aws_lb.nlb",
+      "mode": "managed",
+      "type": "aws_lb",
+      "name": "nlb",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "internal": false,
+          "load_balancer_type": "network"
+        },
+        "after_unknown": {
+          "arn": true,
+          "dns_name": true,
+          "id": true
+        }
+      }
+    }
+  ]
+}

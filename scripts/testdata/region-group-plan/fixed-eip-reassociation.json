@@ -1,0 +1,25 @@
+{
+  "format_version": "1.2",
+  "resource_changes": [
+    {
+      "address": "module.ie.aws_eip.host",
+      "mode": "managed",
+      "type": "aws_eip",
+      "name": "host",
+      "change": {
+        "actions": [
+          "update"
+        ],
+        "before": {
+          "id": "eipalloc-0123456789abcdef0",
+          "instance": "i-0123456789abcdef0"
+        },
+        "after": {
+          "id": "eipalloc-0123456789abcdef0",
+          "instance": "i-0123456789abcdef1"
+        },
+        "after_unknown": {}
+      }
+    }
+  ]
+}

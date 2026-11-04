@@ -73,7 +73,7 @@ func ChangeScope(key string) (scope string, ok bool) {
 		if len(parts) < 3 || parts[2] == "" {
 			return "", false
 		}
-		if parts[1] == "certs" || parts[1] == "edges" {
+		if parts[1] == "certs" || parts[1] == "edges" || parts[1] == "box-roles" {
 			return "control/" + parts[1], true
 		}
 		// control/app-policy/<a>/<b>.json is that app's operator policy

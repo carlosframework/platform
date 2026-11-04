@@ -387,6 +387,10 @@ func (b *ExecBackend) cmdLayout(rt registry.Route) (Layout, string) {
 // nested gate, for startRootfsRun (backend_rootfs.go): its command runs in
 // the serving generation's image.
 func (b *ExecBackend) StartCmd(ctx context.Context, rt registry.Route, spec CmdSpec) (CmdUnit, error) {
+	ctx = b.admissionContext(ctx, rt)
+	if err := b.tenantStartRefusal(rt); err != nil {
+		return nil, err
+	}
 	if l, why := b.cmdLayout(rt); l != LayoutNested {
 		return nil, fmt.Errorf("%w: %s is %s (%s)", ErrCmdNotNested, rt.Host, l, why)
 	}
@@ -457,6 +461,9 @@ func (b *ExecBackend) StartCmd(ctx context.Context, rt registry.Route, spec CmdS
 		vars = b.ttyVars(rt, spec.genEnv, p.dbPath, spec.RunID, spec.TTY.Term)
 	}
 	if err := b.writeLaunch(p, role, rt.Host, argv, childEnv(vars)); err != nil {
+		return fail(err)
+	}
+	if err := askTenantAdmission(ctx); err != nil {
 		return fail(err)
 	}
 	memMax := b.tier(rt).MemoryMax

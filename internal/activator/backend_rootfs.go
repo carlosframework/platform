@@ -174,6 +174,7 @@ func (b *ExecBackend) ReleaseEnv(ctx context.Context, rt registry.Route) (map[st
 // release process in the cmd unit, both streams written into out through
 // one capped line writer (releaseOutput) [pf R1.5].
 func (b *ExecBackend) StartRelease(ctx context.Context, rt registry.Route, id release.StagedIdentity, env map[string]string, out io.Writer) (CmdUnit, error) {
+	ctx = b.admissionContext(ctx, rt)
 	o := newReleaseOutput(rt.Host, out, runs.MaxOutputBytes)
 	return b.startRootfsCmd(ctx, rt, instancectl.RoleCmd, id, rootfsCmdLaunch{Process: release.ProcessRelease}, env, oneShotSinks{Stdout: o.stream(), Stderr: o.stream()})
 }
@@ -493,6 +494,7 @@ var (
 // the unit: a handle comes back with the error and the files stay, for
 // the caller's RootfsWorkerGone.
 func (b *ExecBackend) LaunchRootfsWorker(ctx context.Context, rt registry.Route, name string, g Gen, web Proc) (Proc, error) {
+	ctx = b.admissionContext(ctx, rt)
 	if !rt.Rootfs() {
 		return nil, refuseRootfs(fmt.Errorf("%s: a worker runs only on a rootfs instance", rt.Host))
 	}

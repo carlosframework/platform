@@ -120,6 +120,9 @@ func RunExecGate(ctx context.Context) error { return runExecGate(ctx) }
 
 // askExecGate is runExecGate's gate alone.
 func askExecGate(ctx context.Context) error {
+	if err := askTenantAdmission(ctx); err != nil {
+		return err
+	}
 	gate, ok := ctx.Value(execGateKey{}).(func() error)
 	if !ok || gate == nil {
 		return nil
@@ -149,7 +152,7 @@ func (b *ExecBackend) launchGate(ctx context.Context, host string) func() error 
 // exactly, so a spawn on a box with no LiveExecGate hands the manager the
 // hook it always did.
 func (b *ExecBackend) launchGateWith(ctx context.Context, host string, live func() error) func() error {
-	if _, ok := ctx.Value(execGateKey{}).(func() error); !ok && b.launchHook == nil && live == nil && pendingRecordFrom(ctx) == nil {
+	if _, ok := ctx.Value(execGateKey{}).(func() error); !ok && ctx.Value(tenantAdmissionKey{}) == nil && b.launchHook == nil && live == nil && pendingRecordFrom(ctx) == nil {
 		return nil
 	}
 	return func() error {

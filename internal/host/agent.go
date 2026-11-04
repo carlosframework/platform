@@ -190,12 +190,14 @@ import (
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/fleetapi"
+	"github.com/carlosframework/platform/internal/groupadmission"
 	"github.com/carlosframework/platform/internal/hadeparture"
 	"github.com/carlosframework/platform/internal/hafresh"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/instancefs"
 	"github.com/carlosframework/platform/internal/layout"
+	"github.com/carlosframework/platform/internal/lbhealth"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/metrics"
 	"github.com/carlosframework/platform/internal/moves"
@@ -241,6 +243,14 @@ func RunAgent(args []string) {
 func runAgent(args []string, buildClaims ClaimFactory) {
 	agentCtx, cancelAgent := context.WithCancel(context.Background())
 	defer cancelAgent()
+	admission := newFixedAdmission(os.Getenv, lbhealth.Default)
+	admissionOption := wireAgentAdmission(admission, nil, nil, nil)
+	if admission != nil {
+		armedFixedAdmission.Store(admission)
+		armedBoxRolePublisher.Store(&boxRolePublisher{Source: admission})
+		log.Print("tenant admission is closed. waiting for startup checks to complete")
+		defer admission.Close()
+	}
 	// Startup can stop before children drain; rollout keeps agentCtx until Close.
 	startupCtx, cancelStartup := context.WithCancel(agentCtx)
 	defer cancelStartup()
@@ -586,10 +596,13 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 			Unit: &activator.UnitBackend{OptDir: release.OptDir()},
 		}, reg) // the registry satisfies activator.DueStore directly
 		svc.DutyStore = reg
-		departures, departureLife, err = armHADepartures(agentCtx, departureArm{Getenv: os.Getenv, Registry: reg, Service: svc, Backend: eb, Confirmer: confirmer, Inventory: boxDepartureInventory, OpenStore: openDeployStore})
-		if err != nil {
-			log.Printf("ha_departure_init code=unavailable")
-		}
+		admissionOption = wireAgentAdmission(admission, svc, eb, func() hadeparture.Lifecycle {
+			departures, departureLife, err = armHADepartures(agentCtx, departureArm{Getenv: os.Getenv, Registry: reg, Service: svc, Backend: eb, Confirmer: confirmer, Inventory: boxDepartureInventory, OpenStore: openDeployStore})
+			if err != nil {
+				log.Printf("ha_departure_init code=unavailable")
+			}
+			return departureLife
+		})
 		armHAPlacement(svc, PageOperator)
 		// Sizes (#329): the provisioning passes' PolicyChanged tells this
 		// Service a row's size column moved, and the status tick reads each
@@ -812,12 +825,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 			case <-startupCtx.Done():
 				return
 			}
-			routes, err := reg.List()
-			if err != nil {
-				log.Printf("agent: worker boot pass: list routes: %v", err)
-				return
-			}
-			runWorkerBootPass(routes, svc.WakeWorker)
+			runWorkerBootPassAfterAdmission(startupCtx, admission, reg.List, svc.WakeWorker)
 		}()
 	}
 
@@ -944,6 +952,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// The app policy cache (#328, #329), built once the index is armed
 		// so it follows the watch just armed (nil on a fleet or disarmed
 		// box), before any loop that reconciles.
+		admission.armRoles(agentCtx, os.Getenv, metricsBoxLabel(os.Getenv, readMachineID()))
 		armPolicyCache()
 		startDemoWorker(agentCtx, reg, demoData, cfg.Prefix)
 		go adoptLoop(reg, svc, sd, claims.Writes)
@@ -1084,6 +1093,9 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 	if tunnelEnvComplete(os.Getenv) {
 		edgeOpts = append(edgeOpts, edge.WithGeoTunnelClient())
 	}
+	if admissionOption != nil {
+		edgeOpts = append(edgeOpts, admissionOption)
+	}
 	edge.RunWithActivatorReady(args, act, cache, func(e *edge.Edge) {
 		// Edge-held streams (spec 2026-10-28 §3.2, §3.7): the activator
 		// signals the edge's held streams when a host may have become
@@ -1168,6 +1180,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		armEdgeAssetCache(os.Getenv, dataDir(), assetcache.Statfs, boxAssets, e.EnableAssetCache)
 	}, edgeOpts...)
 
+	admission.Close()
 	if departureLife != nil {
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		if err := departureLife.Stop(stopCtx); err != nil {
@@ -1986,7 +1999,11 @@ func reconcileSerializedAuth(ctx context.Context, s release.Store, reg *registry
 	instances.Report = &rep
 	err := provision.Reconcile(ctx, rs, reg, instances)
 	auth.recordsPass(start, rep)
-	return errors.Join(err, provision.ReconcileSidecars(ctx, rs, reg, cfg))
+	err = errors.Join(err, provision.ReconcileSidecars(ctx, rs, reg, cfg))
+	if err == nil && cfg.PolicyScope == nil && boxDepartureInventory.Snapshot().Complete {
+		armedFixedAdmission.Load().observe(groupadmission.Facts{Reconciled: true})
+	}
+	return err
 }
 
 // bounce builds the restart callback SyncExec calls for a route whose
@@ -2984,6 +3001,7 @@ func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 	// The index is observed BEFORE any pass this tick runs, so a pass covers
 	// at least what was observed and indexActed can take it afterwards.
 	obs, indexOK := d.observeIndex(ctx)
+	armedBoxRoleReader.Load().pass(ctx, now)
 	fullRan := false
 	doc, _, err := release.ReadSerial(ctx, d.store)
 	switch {
