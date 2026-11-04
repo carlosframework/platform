@@ -1997,6 +1997,13 @@ func TestMovesExemptionHolds(t *testing.T) {
 func TestMovesLegacyExemptionsAreLegacy(t *testing.T) {
 	base := movesScanBaseRef(t)
 	approvedElsewhere := rootfsBuiltTexts(mustParseRootfsRecord(t))
+	// Plan 2 reuses its built, approved SR copy at legacy instance doors.
+	// This is cross-deck approval, not an exemption claiming main said it.
+	for _, row := range builtRows(statelessReplicaCopyRows(t), statelessReplicaBuiltCopy) {
+		if row.Status == "approved" {
+			approvedElsewhere[rootfsAppliedText(row.Text)] = true
+		}
+	}
 	// The instance policy deck's approved texts (Luna pass, 2026-10-26):
 	// IP1-40 answers main's create door in apicli.go.
 	for p := range instancePolicyApprovedPatterns(t) {

@@ -150,6 +150,7 @@ type ReconcileConfig struct {
 	// StatelessBinding consumes an applied instance record and its serving
 	// projection. The host supplies the coordinator-gated existing-key writer.
 	StatelessBinding func(context.Context, Record, registry.Route) error
+	ReplicaObserved  func(Record)
 	// Seeds is the seeded-instances wiring (seedreconcile.go). Nil: every
 	// seeded record is left alone.
 	Seeds *SeedHooks
@@ -538,6 +539,9 @@ func (cfg ReconcileConfig) inScope(region, pool string, everywhere bool) bool {
 // record this box no longer owns is never minted here and its row is
 // removed, not kept on region alone (rule 9).
 func (cfg ReconcileConfig) ownsRecord(rec Record) bool {
+	if rec.ReplicaAssignment != nil {
+		return rec.Region == cfg.Region && rec.ReplicaAssignment.Contains(cfg.FleetBox)
+	}
 	if _, onFleet := registry.FleetPlacement(cfg.Region); !onFleet {
 		return true
 	}
@@ -598,6 +602,7 @@ func RouteFor(rec Record, dataDir, seed string, nested bool, policy *UpdatePolic
 		Assigned: rec.FleetBoxAt,
 		Moved:    rec.FleetBoxMoved,
 	}
+	projectReplicaAssignment(&rt, rec)
 	stampDemoRoute(&rt, rec)
 	if rec.DerivesPaths() {
 		rt.Socket = DefaultSocket(rec.Host)
@@ -885,11 +890,38 @@ func shapeMismatch(existing, want registry.Route) string {
 // caller has to count for itself. A dry run writes nothing and returns nil.
 func convergeOwned(reg *registry.Registry, existing registry.Route, rec Record, policy *UpdatePolicy, policyKnown bool, ap appPolicyCols, dryRun bool) (policyMoved bool, err error) {
 	if existing.IsDemo() || rec.Demo != nil {
-		if rec.Demo == nil || existing.DemoID != rec.Demo.ID || existing.DemoHost != rec.Demo.Host || existing.DemoLifetime != rec.Demo.Lifetime || existing.DemoExpiresAt != rec.Demo.ExpiresAt {
+		if rec.ReplicaAssignment != nil || existing.FleetBoxes != "" || rec.Demo == nil || existing.DemoID != rec.Demo.ID || existing.DemoHost != rec.Demo.Host || existing.DemoLifetime != rec.Demo.Lifetime || existing.DemoExpiresAt != rec.Demo.ExpiresAt {
 			return false, demo.ErrPolicy
 		}
 	}
 
+	if rec.ReplicaAssignment == nil && existing.FleetBoxes != "" {
+		if !existing.Provisioned || existing.Account != rec.Account || existing.App != rec.App || existing.Host != rec.Host || existing.Incarnation > rec.Incarnation || rec.FleetBox == "" {
+			return false, registry.ErrReplicaAssignment
+		}
+		if !dryRun {
+			if err := reg.ClearReplicaAssignment(existing, rec.FleetBox); err != nil {
+				return false, err
+			}
+		}
+	}
+
+	if rec.ReplicaAssignment != nil {
+		want := RouteFor(rec, "", "", false, nil)
+		if existing.FleetBoxes != want.FleetBoxes || existing.Copies != want.Copies || existing.ReplicaRevision != want.ReplicaRevision || existing.ReplicaIncarnation != want.ReplicaIncarnation || !existing.Stateless {
+			if !dryRun {
+				var err error
+				if existing.ReplicaIncarnation == "" {
+					err = reg.SeedReplicaAssignment(existing, want.ReplicaIncarnation, *rec.ReplicaAssignment)
+				} else {
+					err = reg.SetReplicaAssignment(rec.Host, want.ReplicaIncarnation, *rec.ReplicaAssignment, true)
+				}
+				if err != nil {
+					return false, err
+				}
+			}
+		}
+	}
 	var errs []error
 	if rec.Channel != "" && existing.Channel != rec.Channel {
 		if dryRun {
@@ -1103,6 +1135,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 	// failedAccts the accounts whose manifest would not read; partial a
 	// listing that came back incomplete, which could hide any app's record.
 	type recordScan struct {
+		observed         map[string]Record
 		departureRecords []DepartureHost
 		departureInvalid bool
 		recs             map[string]Record
@@ -1157,6 +1190,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		// back — every other record still converges/removes normally the same
 		// pass.
 		protect := map[string]bool{}
+		observed := map[string]Record{}
 		var recordKeys []string
 		for _, key := range keys {
 			if _, _, _, ok := ParseRecordKey(key, known); ok {
@@ -1261,6 +1295,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 					continue
 				}
 				rec := *obs.Rec
+				observed[rec.Host] = rec
 				// The record IS the authorization, and this pass turns its host into
 				// a socket path and a database path (DefaultSocket/DefaultDBPath)
 				// and a registry primary key. The console's create door enforces
@@ -1286,6 +1321,11 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				// body: the record is there, it just cannot be used.
 				if err := ValidateShape(rec); err != nil {
 					log.Printf("provision: skipping record %s: invalid shape: %v", key, err)
+					protect[host] = true
+					unread[acct+"/"+app] = true
+					continue
+				}
+				if rec.ReplicaAssignment != nil && !replicaAssignmentAdmitted(rec) {
 					protect[host] = true
 					unread[acct+"/"+app] = true
 					continue
@@ -1361,7 +1401,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				recs[rec.Host] = rec
 			}
 		}
-		return recordScan{departureRecords: departureRecords, departureInvalid: departureInvalid, recs: recs, protect: protect, readFailed: readFailed, known: known, stale: stale,
+		return recordScan{observed: observed, departureRecords: departureRecords, departureInvalid: departureInvalid, recs: recs, protect: protect, readFailed: readFailed, known: known, stale: stale,
 			unread: unread, failedAccts: failedAccts, partial: partial, fleet: fleet, hosts: hosts, unreadHosts: unreadHosts}, nil
 	}
 	sc, err := scan(s)
@@ -1370,6 +1410,15 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		return err
 	}
 	recs, protect, readFailed := sc.recs, sc.protect, sc.readFailed
+	if cfg.ReplicaObserved != nil && !cfg.DryRun && !sc.readFailed && !sc.partial {
+		for host, rec := range sc.observed {
+			if !sc.protect[host] && !sc.unread[rec.Account+"/"+rec.App] && replicaAssignmentAdmitted(rec) {
+				if rec.ReplicaAssignment == nil || (rec.Region == cfg.Region && cfg.inScope(rec.Region, rec.Pool, everywhereClass(rec))) {
+					cfg.ReplicaObserved(rec)
+				}
+			}
+		}
+	}
 	if cfg.Lifetimes != nil && !cfg.DryRun {
 		if readFailed || sc.partial {
 			cfg.Lifetimes.Merge(recs)
@@ -1748,6 +1797,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 			cfg.InteractiveSeen(rec)
 		}
 		existing, ok := byHost[rec.Host]
+		var replacing *registry.Route
 		// A forward row at the host is the forward phase's (fleet public
 		// routes spec §4.3): the record moved here from a fleet, and the
 		// phase retires the row on a whole pass, after which this loop
@@ -1756,6 +1806,32 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		if ok && existing.IsForward() {
 			log.Printf("provision: %s: a forward row holds the host; the forward phase retires it on a whole pass", rec.Host)
 			continue
+		}
+		if ok && rec.ReplicaAssignment != nil {
+			if !replicaRowLifetimeAllowed(rec, existing) {
+				continue
+			}
+			inc, _ := Incarnation(rec.Account, rec.App, rec.Host, rec.CreatedAt)
+			if existing.ReplicaIncarnation != "" && existing.ReplicaIncarnation != inc {
+				if !replicaRowOlder(rec, existing) || existing.HoldOp != "" {
+					continue
+				}
+				if cfg.DryRun {
+					log.Printf("provision: dry-run: would replace %s's replica row of lifetime %d with lifetime %d", rec.Host, existing.Incarnation, rec.Incarnation)
+					continue
+				}
+				if cfg.ClaimEnabled {
+					if err := cfg.claimRetire(ctx, reg, existing); err != nil {
+						log.Printf("provision: remove retired %s route %s: %v", existing.Kind, existing.Host, err)
+						continue
+					}
+					log.Printf("provision: removed retired %s route %s (older replica lifetime)", existing.Kind, existing.Host)
+				} else {
+					observed := existing
+					replacing = &observed
+				}
+				ok, existing = false, registry.Route{}
+			}
 		}
 		// A mint-only fallback ("", the record-already-written-is-truth
 		// case) is fine here even when the manifest is unreadable this
@@ -1954,7 +2030,18 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 						nr.Kind, rec.Host, rec.App, rec.Account, rec.Channel)
 					return nil
 				}
-				if err := reg.Upsert(nr); err != nil {
+				if replacing != nil {
+					changed, err := reg.ReplaceReplicaAssignment(*replacing, nr)
+					if err != nil {
+						log.Printf("provision: replace retired %s route %s: %v", replacing.Kind, rec.Host, err)
+						return nil
+					}
+					if !changed {
+						log.Printf("provision: not replacing %s: its row changed since this pass listed it", rec.Host)
+						return nil
+					}
+					log.Printf("provision: removed retired %s route %s (older replica lifetime)", replacing.Kind, rec.Host)
+				} else if err := reg.Upsert(nr); err != nil {
 					log.Printf("provision: mint %s: %v", rec.Host, err)
 					return nil
 				}
@@ -2298,6 +2385,21 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		neither := collides(sc)
 		removed = map[string]bool{}
 		for _, rt := range routes {
+			if rt.FleetBoxes != "" && (rt.Platform || rt.Canary) {
+				continue
+			}
+			if rec, ok := sc.observed[rt.Host]; ok && (rec.ReplicaAssignment != nil || rt.FleetBoxes != "") {
+				if rec.ReplicaAssignment == nil {
+					if rt.Incarnation > rec.Incarnation {
+						continue
+					}
+				} else if !replicaAssignmentAdmitted(rec) || !replicaRowLifetimeAllowed(rec, rt) {
+					continue
+				}
+				if rec.ReplicaAssignment != nil && cfg.inScope(rec.Region, rec.Pool, everywhereClass(rec)) && cfg.ownsRecord(rec) && !trashFor(rec.Account, rec.App).removable {
+					continue
+				}
+			}
 			// The demo worker retains the binding until signed retirement has
 			// stopped and purged local state. A missing record alone cannot erase it.
 			if cfg.FleetBox != "" && rt.IsDemo() {
@@ -2358,6 +2460,11 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 						// A record labelled for another fleet box is out of
 						// this box's scope (managed fleets 1b, rule 9): its
 						// region alone does not keep the row.
+						if obs.Rec.ReplicaAssignment != nil {
+							if !replicaAssignmentAdmitted(*obs.Rec) || !replicaRowLifetimeAllowed(*obs.Rec, rt) {
+								continue
+							}
+						}
 						if cfg.inScope(obs.Rec.Region, obs.Rec.Pool, everywhereClass(*obs.Rec)) && cfg.ownsRecord(*obs.Rec) {
 							// A valid record in this pass's scope defeats the
 							// record-gone reason only: the row still meets the
@@ -2436,6 +2543,22 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				}
 				continue
 			}
+			if rt.FleetBoxes != "" && !cfg.ClaimEnabled {
+				deleted, err := reg.DeleteReplicaAssignment(rt)
+				if err != nil {
+					log.Printf("provision: remove retired %s route %s: %v", rt.Kind, rt.Host, err)
+					pr.fail(rt.Account, rt.App)
+					continue
+				}
+				if !deleted {
+					log.Printf("provision: not removing %s (%s): its row changed since this pass listed it", rt.Host, why)
+					pr.fail(rt.Account, rt.App)
+					continue
+				}
+				removed[rt.Host] = true
+				log.Printf("provision: removed retired %s route %s (%s)", rt.Kind, rt.Host, why)
+				continue
+			}
 			if err := cfg.claimRetire(ctx, reg, rt); err != nil {
 				log.Printf("provision: remove retired %s route %s: %v", rt.Kind, rt.Host, err)
 				pr.fail(rt.Account, rt.App)
@@ -2460,7 +2583,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		keep(recs, nil) // no removal this pass
 		return pr.fill(cfg.Report, recs)
 	}
-	cur := recordScan{recs: recs, protect: protect, known: sc.known, stale: sc.stale, fleet: sc.fleet}
+	cur := recordScan{observed: sc.observed, recs: recs, protect: protect, known: sc.known, stale: sc.stale, fleet: sc.fleet}
 	if !onSnapshot(s) {
 		retire(cur, trashFor, true)
 		return pr.fill(cfg.Report, recs)

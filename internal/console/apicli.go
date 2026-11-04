@@ -96,6 +96,7 @@ func (s *Server) apiAccountAppSaying(w http.ResponseWriter, r *http.Request, has
 			return "", nil, "", false
 		}
 	}
+	s.captureCopiesAdmission(r, acct, app)
 	s.writePlanWarnings(w, r, p, acct) // plans 4a, as apiPrincipalAccount
 	return auditActor(p, acct), acct, app, true
 }
@@ -940,6 +941,13 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
+	ctx, copiesUnlock, copiesLockRef := s.beginCopiesMutation(ctx, acct, app)
+	if copiesLockRef != nil {
+		jsonError(w, copiesLockRef.Status, copiesLockRef.Msg)
+		return
+	}
+	defer copiesUnlock()
+
 	// The version's manifest and the app's pipeline are read at once
 	// (console-slow-writes); each answer is judged where it always was, so
 	// an unshipped version is still refused before the pipeline's error.
@@ -952,6 +960,9 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 	runConcurrently(
 		func() { man, err = release.GetManifest(ctx, s.cfg.Releases, acct.Sqid, app, version) },
 		func() { pipe, perr = release.GetPipeline(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app) },
+		// P7: preload the one config read under the lock; the gate judges
+		// its memoized result once the target manifest is known.
+		func() { _, _ = s.copiesDefault(ctx, acct.Sqid, app) },
 	)
 	if err != nil {
 		jsonError(w, http.StatusNotFound, "Version "+version+" is not a shipped release of "+app+".")
@@ -986,6 +997,10 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 	// it. Gating a PERSON here would break `carlos deploy -app console`, the
 	// command this exists to make ordinary (controlplane.go).
 	if s.refuseServiceControlPlane(w, p, acct.ID, app, "promote it") {
+		return
+	}
+	if ref := s.copiesPublicationRefusal(ctx, acct, app, man, "", false); ref != nil {
+		jsonError(w, ref.Status, ref.Msg)
 		return
 	}
 	if ref := s.statelessRuntimeRefusal(ctx, channel, man, nil, ""); ref != nil {
@@ -1277,6 +1292,13 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
+	ctx, copiesUnlock, copiesLockRef := s.beginCopiesMutation(ctx, acct, app)
+	if copiesLockRef != nil {
+		jsonError(w, copiesLockRef.Status, copiesLockRef.Msg)
+		return
+	}
+	defer copiesUnlock()
+
 	pipe, perr := release.GetPipeline(ctx, s.cfg.Releases, s.cfg.ReleasePub, acct.Sqid, app)
 	if perr != nil {
 		log.Printf("console: api rollback %s/%s: read pipeline: %v", acct.Sqid, app, perr)

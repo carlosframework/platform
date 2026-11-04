@@ -648,44 +648,48 @@ func recordUse(rec provision.Record) provision.HostUse {
 // (placeAppTarget), and then the hostname exclusion (the lock table's order,
 // lifetimes.go), so the regional recheck (#447) and the write are one hold
 // against a placements PUT.
-func (s *Server) createRecordMarked(ctx context.Context, rec provision.Record) error {
+func (s *Server) createRecordMarked(ctx context.Context, rec provision.Record) (*provision.Record, error) {
 	defer s.lockApp(rec.Account, rec.App)() // record writes hold the app lock (recordlock.go)
 	defer s.lockHostname(rec.Host)()
 	return s.createRecordMarkedLocked(ctx, rec)
 }
 
-// createRecordMarkedLocked shares the ordinary create checks under both locks.
-func (s *Server) createRecordMarkedLocked(ctx context.Context, rec provision.Record) error {
+// createRecordMarkedLocked shares admission under the app and hostname locks.
+func (s *Server) createRecordMarkedLocked(ctx context.Context, rec provision.Record) (*provision.Record, error) {
+	defer s.copiesCreateNameLock(ctx)()
 	if err := s.demoRecordReservation(ctx, rec); err != nil {
-		return err
+		return nil, err
+	}
+	if err := s.copiesCreateCheck(ctx, &rec); err != nil {
+		return nil, err
 	}
 	// The regional recheck (spec §6.3): a regional claim written since the
 	// door's first check refuses the create before anything is marked.
 	if err := s.regionalRecheck(ctx, rec); err != nil {
-		return err
+		return nil, err
 	}
 	// The first-kind boundary (rootfs.go): under the lock, before the mark.
 	if err := s.firstKindRecheck(ctx, rec); err != nil {
-		return err
+		return nil, err
 	}
 	// The owned-environment boundary (teamenv.go): under the lock, the
 	// environment the record binds is still one the door's scope may.
 	if err := s.ownedBindingRecheck(ctx, rec); err != nil {
-		return err
+		return nil, err
 	}
 	if rec.DataKind() {
 		if ref := s.gateDataCreate(ctx, rec.Host, rec.Region); ref != nil {
-			return &hostsUsedError{*ref}
+			return nil, &hostsUsedError{*ref}
 		}
 		if err := s.markBeforeCreate(ctx, recordUse(rec), provision.RecordKey(rec.Account, rec.App, rec.Host)); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if err := provision.CreateRecord(ctx, s.cfg.Releases, rec); err != nil {
-		return err
+		return nil, err
 	}
 	instanceCreateStage(instanceCreateAfterRecordWrite, rec.Host) // still under both locks
-	return nil
+	return &rec, nil
 }
 
 // createSidecarMarked is the sidecar door's create: a sidecar is always a
@@ -693,6 +697,10 @@ func (s *Server) createRecordMarkedLocked(ctx context.Context, rec provision.Rec
 // provision.CreateSidecarRecord.
 func (s *Server) createSidecarMarked(ctx context.Context, rec provision.SidecarRecord) error {
 	defer s.lockApp(rec.Account, rec.App)() // record writes hold the app lock (recordlock.go)
+	defer s.copiesCreateNameLock(ctx)()
+	if ref := s.copiesSidecarRefusal(ctx, rec.Account, rec.App); ref != nil {
+		return &hostsUsedError{*ref}
+	}
 	if ref := s.gateDataCreate(ctx, rec.Host, rec.Region); ref != nil {
 		return &hostsUsedError{*ref}
 	}

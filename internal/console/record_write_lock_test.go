@@ -134,7 +134,22 @@ func appLockHolders(t *testing.T) map[string]bool {
 				if !ok || fd.Body == nil {
 					continue
 				}
+				lockHandles := map[string]bool{}
 				for _, st := range fd.Body.List {
+					if assign, ok := st.(*ast.AssignStmt); ok && len(assign.Rhs) == 1 && len(assign.Lhs) == 3 {
+						if call, ok := assign.Rhs[0].(*ast.CallExpr); ok {
+							if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "beginCopiesMutation" {
+								if id, ok := assign.Lhs[1].(*ast.Ident); ok {
+									lockHandles[id.Name] = true
+								}
+							}
+						}
+					}
+					if ds, ok := st.(*ast.DeferStmt); ok {
+						if id, ok := ds.Call.Fun.(*ast.Ident); ok && lockHandles[id.Name] {
+							set[fd.Name.Name] = true
+						}
+					}
 					ds, ok := st.(*ast.DeferStmt)
 					if !ok {
 						continue

@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/carlosframework/platform/internal/replicas"
 )
 
 // The writer rule (fleet public routes spec §4.2, R3-1): only PutForward,
@@ -271,9 +273,55 @@ func repointFixture(t *testing.T, r *Registry) {
 	mustUpsert(t, r, Route{Host: fwAlias, Kind: "instance", App: "shop", Account: "bah", Platform: true, Socket: fwSock})
 }
 
+func replicaWriterCase(name string) writerCase {
+	encloses := name
+	if name == "SetReplicaAssignment" || name == "SeedReplicaAssignment" {
+		encloses = "setReplicaAssignment"
+	}
+	return writerCase{name: name, encloses: []string{encloses}, refuses: name == "SetReplicaAssignment" || name == "SeedReplicaAssignment" || name == "ClearReplicaAssignment",
+		setup: func(t *testing.T, r *Registry) (string, writerCall) {
+			host := plainRow(t, r, func(rt *Route) {
+				rt.Region = "fleet/home"
+				rt.Provisioned = true
+				if name != "SeedReplicaAssignment" {
+					rt.Stateless = true
+					rt.FleetBoxes = `["a"]`
+					rt.Copies = 1
+					rt.ReplicaRevision = 1
+					rt.ReplicaIncarnation = "life"
+					rt.Incarnation = 1
+				}
+			})
+			observed := mustRoute(t, r, host)
+			next := observed
+			next.Incarnation = 2
+			next.ReplicaIncarnation = "next-life"
+			assignment := replicas.Assignment{Revision: 2, Desired: 2, Boxes: []string{"a", "b"}}
+			return host, func(bool) (bool, error) {
+				switch name {
+				case "SetReplicaAssignment":
+					return false, r.SetReplicaAssignment(host, "life", assignment, true)
+				case "SeedReplicaAssignment":
+					return false, r.SeedReplicaAssignment(observed, "life", assignment)
+				case "ClearReplicaAssignment":
+					return false, r.ClearReplicaAssignment(observed, "a")
+				case "DeleteReplicaAssignment":
+					return r.DeleteReplicaAssignment(observed)
+				default:
+					return r.ReplaceReplicaAssignment(observed, next)
+				}
+			}
+		}}
+}
+
 func routeWriterCases() []writerCase {
 	ctx := context.Background()
 	cases := []writerCase{
+		replicaWriterCase("SetReplicaAssignment"),
+		replicaWriterCase("SeedReplicaAssignment"),
+		replicaWriterCase("DeleteReplicaAssignment"),
+		replicaWriterCase("ClearReplicaAssignment"),
+		replicaWriterCase("ReplaceReplicaAssignment"),
 		{name: "ReplaceHAWake", encloses: []string{"replaceHAWake"}, refuses: true, setup: func(t *testing.T, r *Registry) (string, writerCall) {
 			host := plainRow(t, r, nil)
 			return host, func(bool) (bool, error) {
@@ -522,6 +570,7 @@ func routeWriterCases() []writerCase {
 // boolWriters are the cases whose writer answers with a bool: the positive
 // arm must see true.
 var boolWriters = map[string]bool{
+	"DeleteReplicaAssignment": true, "ReplaceReplicaAssignment": true,
 	"InstallLifetimeIf": true, "SetHoldIf": true, "SetHoldIfSeq": true, "HandHold": true, "ReleaseHold": true,
 	"ReleaseHoldSeq": true, "DeleteIfHold": true, "DeleteIfHoldWithTimers": true, "DeleteIfUnchanged": true,
 	"RepointPlatformSocket (alias forward)": true, "RepointPlatformSocket (source forward)": true,

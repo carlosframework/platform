@@ -969,6 +969,15 @@ func (a *Service) RunCmd(ctx context.Context, rt registry.Route, spec CmdSpec) (
 	if refused != nil {
 		return abandon(refused)
 	}
+	if rt.FleetBoxes != "" {
+		prior := sctx
+		sctx = withExecGate(sctx, func() error {
+			if err := askExecGate(prior); err != nil {
+				return err
+			}
+			return a.CheckReplicaAssignment(prior, rt)
+		})
+	}
 	u, err := cb.StartCmd(sctx, rt, spec)
 	h.unit = u
 	close(h.started)

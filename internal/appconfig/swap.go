@@ -55,9 +55,9 @@ func GetSwapPolicy(ctx context.Context, s release.Store, acct, app string) (Swap
 // config sync leaves an instance whose config file is absent as it is for
 // such a bundle (renderExecConfig's keepAbsent), so that first write
 // restarts nothing (Astra plan 6 R1 #1).
-func SetSwapPolicy(ctx context.Context, s release.Store, acct, app, swap string, concurrency int) (claimResult0 SwapPolicy, claimResult1 error) {
+func SetSwapPolicy(ctx context.Context, s release.Store, acct, app, swap string, concurrency int, check ...func(*Manifest) error) (claimResult0 SwapPolicy, claimResult1 error) {
 	claimResult1 = release.WithAppMutation(ctx, s, acct, app, "appconfig.SetSwapPolicy", func(claimContext context.Context) error {
-		claimResult0, claimResult1 = claimRawSetSwapPolicy(claimContext, s, acct, app, swap, concurrency)
+		claimResult0, claimResult1 = claimRawSetSwapPolicy(claimContext, s, acct, app, swap, concurrency, check...)
 		return claimResult1
 	})
 	return
@@ -65,7 +65,7 @@ func SetSwapPolicy(ctx context.Context, s release.Store, acct, app, swap string,
 
 // claimRawSetSwapPolicy is the unwrapped implementation of SetSwapPolicy,
 // called from within the WithAppMutation wrapper.
-func claimRawSetSwapPolicy(ctx context.Context, s release.Store, acct, app, swap string, concurrency int) (SwapPolicy, error) {
+func claimRawSetSwapPolicy(ctx context.Context, s release.Store, acct, app, swap string, concurrency int, check ...func(*Manifest) error) (SwapPolicy, error) {
 	if !release.ValidAccount(acct) {
 		return SwapPolicy{}, fmt.Errorf("config: invalid account %q", acct)
 	}
@@ -82,6 +82,11 @@ func claimRawSetSwapPolicy(ctx context.Context, s release.Store, acct, app, swap
 	m, etag, _, err := getForWriteAt(ctx, s, key, app)
 	if err != nil {
 		return SwapPolicy{}, err
+	}
+	for _, validate := range check {
+		if err := validate(&m); err != nil {
+			return SwapPolicy{}, err
+		}
 	}
 	next := m
 	switch swap {

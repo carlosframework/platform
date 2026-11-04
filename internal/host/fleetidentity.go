@@ -1,6 +1,7 @@
 package host
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -125,4 +126,17 @@ func fleetWakeFor(getenv func(string) string, identity FleetIdentity, identErr e
 	}
 	fleet := strings.TrimSpace(getenv("CARLOS_FLEET"))
 	return activator.FleetWakeIdentityUnknown(fleet, identErr)
+}
+
+func recheckReplicaPickup(ctx context.Context, launch runLauncher, rt registry.Route) error {
+	if rt.FleetBoxes == "" {
+		return nil
+	}
+	check, ok := launch.(interface {
+		CheckReplicaAssignment(context.Context, registry.Route) error
+	})
+	if !ok {
+		return activator.ErrFenced
+	}
+	return check.CheckReplicaAssignment(ctx, rt)
 }

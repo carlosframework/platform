@@ -622,6 +622,8 @@ func (s *Store) migrate() error {
 		// old region (regiondrift.go). Member moves' region write uses the
 		// same column (member-moves design §6.6).
 		`ALTER TABLE apps ADD COLUMN region_set_at INTEGER NOT NULL DEFAULT 0;`,
+		`ALTER TABLE apps ADD COLUMN copies_configured INTEGER NOT NULL DEFAULT 0;`,
+		`ALTER TABLE apps ADD COLUMN copies_dirty INTEGER NOT NULL DEFAULT 0;`,
 		// How a session was proved (email sign-in spec §5.4). Every session
 		// that predates the column was made through Keymail, so the default
 		// is the backfill.
@@ -815,6 +817,8 @@ func (s *Store) migrateAppsKey() error {
   region        TEXT NOT NULL DEFAULT '',
   region_source TEXT NOT NULL DEFAULT '',
   region_set_at INTEGER NOT NULL DEFAULT 0,
+  copies_configured INTEGER NOT NULL DEFAULT 0,
+  copies_dirty INTEGER NOT NULL DEFAULT 0,
   expires_at    INTEGER NOT NULL DEFAULT 0,
   restoring     INTEGER NOT NULL DEFAULT 0,
   purge_after   INTEGER NOT NULL DEFAULT 0,
@@ -834,8 +838,8 @@ func (s *Store) migrateAppsKey() error {
 		// lifetime is carried across, and minted for a row that has none (the
 		// ALTER above adds it empty); randomblob(8) is 16 hex digits, the
 		// same form insertAppRow mints.
-		`INSERT INTO apps_new (app, account_id, created_by, created_at, deleted_at, placement, control_plane, build_probe, region, region_source, region_set_at, expires_at, restoring, purge_after, purge_for, lifetime, demo_id)
-   SELECT app, account_id, created_by, created_at, deleted_at, placement, control_plane, build_probe, region, region_source, region_set_at, expires_at, restoring, purge_after, purge_for,
+		`INSERT INTO apps_new (app, account_id, created_by, created_at, deleted_at, placement, control_plane, build_probe, region, region_source, region_set_at, copies_configured, copies_dirty, expires_at, restoring, purge_after, purge_for, lifetime, demo_id)
+   SELECT app, account_id, created_by, created_at, deleted_at, placement, control_plane, build_probe, region, region_source, region_set_at, copies_configured, copies_dirty, expires_at, restoring, purge_after, purge_for,
           CASE WHEN lifetime = '' THEN lower(hex(randomblob(8))) ELSE lifetime END, demo_id FROM apps;`,
 		`DROP TABLE apps;`,
 		`ALTER TABLE apps_new RENAME TO apps;`,

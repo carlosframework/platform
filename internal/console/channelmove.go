@@ -123,6 +123,13 @@ func (s *Server) handleAPIInstanceChannel(w http.ResponseWriter, r *http.Request
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
+	ctx, copiesUnlock, copiesLockRef := s.beginCopiesMutation(ctx, acct, app)
+	if copiesLockRef != nil {
+		jsonError(w, copiesLockRef.Status, copiesLockRef.Msg)
+		return
+	}
+	defer copiesUnlock()
+
 	rec, etag, err := s.readRecord(ctx, acct.Sqid, app, host)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
@@ -175,7 +182,11 @@ func (s *Server) handleAPIInstanceChannel(w http.ResponseWriter, r *http.Request
 		return
 	}
 	rec.Channel = to
-	if err := s.withRecordLock(rec.Account, rec.App, func() error { return provision.UpdateRecord(ctx, s.cfg.Releases, *rec, etag) }); err != nil {
+	if ref := s.copiesRecordRefusal(ctx, acct, *rec, false); ref != nil {
+		jsonError(w, ref.Status, ref.Msg)
+		return
+	}
+	if err := provision.UpdateRecord(ctx, s.cfg.Releases, *rec, etag); err != nil {
 		if errors.Is(err, release.ErrCASConflict) {
 			jsonError(w, http.StatusConflict, "this instance changed while the request was in flight — try again")
 			return
@@ -204,6 +215,12 @@ func isCanaryChannel(channel string) bool {
 // the proposal is a decision made about bytes that no longer exist, which is
 // exactly what staleProposal says.
 func (s *Server) executePendingRouteChannel(ctx context.Context, acct *Account, app, actor string, pc *PendingChange) (string, error) {
+
+	ctx, copiesUnlock, copiesLockRef := s.beginCopiesMutation(ctx, acct, app)
+	if copiesLockRef != nil {
+		return "", &statelessSelectionError{copiesLockRef}
+	}
+	defer copiesUnlock()
 	var p channelMovePayload
 	if err := json.Unmarshal(pc.Payload, &p); err != nil {
 		return "", errors.New("this proposal's payload cannot be read — reject it and propose again")
@@ -217,7 +234,10 @@ func (s *Server) executePendingRouteChannel(ctx context.Context, acct *Account, 
 		return "", staleProposal("the instance is on " + rec.Channel + " now")
 	}
 	rec.Channel = p.To
-	if err := s.withRecordLock(rec.Account, rec.App, func() error { return provision.UpdateRecord(ctx, s.cfg.Releases, *rec, etag) }); err != nil {
+	if ref := s.copiesRecordRefusal(ctx, acct, *rec, false); ref != nil {
+		return "", &statelessSelectionError{ref}
+	}
+	if err := provision.UpdateRecord(ctx, s.cfg.Releases, *rec, etag); err != nil {
 		log.Printf("console: execute route-channel %s/%s/%s: %v", acct.Sqid, app, p.Host, err)
 		return "", errors.New("could not change the channel — try again")
 	}

@@ -10,6 +10,7 @@ package console
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -72,8 +73,13 @@ func (s *Server) handleAPISwapPut(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), configStoreTimeout)
 	defer cancel()
-	got, err := appconfig.SetSwapPolicy(ctx, s.cfg.Releases, acct.Sqid, app, swap, concurrency)
+	got, err := s.setCopiesSwapPolicy(ctx, acct, app, swap, concurrency)
 	if err != nil {
+		var selection *statelessSelectionError
+		if errors.As(err, &selection) {
+			jsonError(w, selection.ref.Status, selection.ref.Msg)
+			return
+		}
 		s.configStoreError(w, fmt.Sprintf("api swap %s/%s", acct.Sqid, app), err)
 		return
 	}

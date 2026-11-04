@@ -1,0 +1,558 @@
+package console
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"slices"
+	"sort"
+	"time"
+
+	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/apppolicy"
+	"github.com/carlosframework/platform/internal/cgroup"
+	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/replicas"
+	"github.com/carlosframework/platform/internal/version"
+)
+
+// The marker is discovery, never desired-count authority. Persist it before
+// publishing config so a crash before the first assignment remains retryable.
+func (s *Store) markReplicaApp(ctx context.Context, account int64, app string, enabled bool) error {
+	return s.withAutoAppSQL(ctx, account, app, "sql.MarkReplicaApp", func(st *Store) error {
+		_, err := st.db.ExecContext(ctx, `UPDATE apps SET copies_configured = ?, copies_dirty = ? WHERE account_id = ? AND app = ? AND deleted_at = 0`, enabled, enabled, account, app)
+		return err
+	})
+}
+
+func (s *Store) settleReplicaApp(ctx context.Context, account int64, app string, configured bool) error {
+	return s.withAutoAppSQL(ctx, account, app, "sql.MarkReplicaApp", func(st *Store) error {
+		_, err := st.db.ExecContext(ctx, `UPDATE apps SET copies_configured = ?, copies_dirty = 0 WHERE account_id = ? AND app = ? AND deleted_at = 0`, configured, account, app)
+		return err
+	})
+}
+
+func (s *Server) replicaFleetState(ctx context.Context, fleet string) (map[AppRef]bool, map[AppRef]bool, error) {
+	rows, err := s.store.db.QueryContext(ctx, `SELECT a.sqid,p.app,p.copies_dirty FROM apps p JOIN accounts a ON a.id=p.account_id WHERE p.placement=? AND p.deleted_at=0 AND (p.copies_configured=1 OR p.copies_dirty=1)`, registry.PlacementTarget(fleet))
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	apps, dirty := map[AppRef]bool{}, map[AppRef]bool{}
+	for rows.Next() {
+		var app AppRef
+		var changed bool
+		if err := rows.Scan(&app.Sqid, &app.App, &changed); err != nil {
+			return nil, nil, err
+		}
+		apps[app], dirty[app] = true, changed
+	}
+	return apps, dirty, rows.Err()
+}
+
+func (s *Server) replicaFleetApps(ctx context.Context, fleet string) (map[AppRef]bool, error) {
+	apps, _, err := s.replicaFleetState(ctx, fleet)
+	return apps, err
+}
+
+func replicaRecordKey(rec provision.Record) string {
+	return provision.RecordKey(rec.Account, rec.App, rec.Host)
+}
+
+func (s *Server) replicaBuild() string {
+	if s.consoleBuild != "" {
+		return s.consoleBuild
+	}
+	return version.Build
+}
+
+// Unknown versions pause membership edits. A known but stale member can be
+// removed without requiring all other boxes to be fresh (count admission does).
+func (s *Server) replicaViewReady(v fleetView, n int) bool {
+	if !v.Complete || v.HasSidecars || !v.DeploymentCurrent {
+		return false
+	}
+	floor := atStatelessRuntimeFloor
+	if n > 1 {
+		floor = atReplicaFloor
+	}
+	if !floor(s.replicaBuild()) {
+		return false
+	}
+	for _, b := range v.Boxes {
+		if !floor(b.Release) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) replicaNext(rec provision.Record, v fleetView, n int) (replicas.Assignment, error) {
+	if !s.replicaViewReady(v, n) {
+		return replicas.Assignment{}, replicas.ErrFenced
+	}
+	m := v.ReplicaManifests[replicaRecordKey(rec)]
+	if !movable(rec, m) {
+		return replicas.Assignment{}, replicas.ErrInvalid
+	}
+	if _, err := provision.WithReplicaAssignmentManifest(context.Background(), rec, m); err != nil {
+		return replicas.Assignment{}, err
+	}
+	current := replicas.Assignment{Desired: n}
+	if rec.ReplicaAssignment != nil {
+		current = *rec.ReplicaAssignment
+		current.Desired = n
+	} else if rec.FleetBox != "" {
+		current.Boxes = []string{rec.FleetBox}
+	}
+	candidates, err := replicaCandidates(rec, v, n, v.ReplicaSizes[replicaRecordKey(rec)])
+	if err != nil {
+		return replicas.Assignment{}, err
+	}
+	next, err := replicas.Place(current, candidates)
+	if err != nil {
+		return next, err
+	}
+	// Keep an eligible coordinator when reducing the deterministic prefix.
+	if c := rec.Coordinator; c != nil && slices.Contains(current.Boxes, c.Box) && !next.Contains(c.Box) {
+		for _, candidate := range candidates {
+			if candidate.Label == c.Box && candidate.Eligible && len(next.Boxes) > 0 {
+				removed := next.Boxes[len(next.Boxes)-1]
+				next.Boxes[len(next.Boxes)-1] = c.Box
+				next.Retiring = slices.DeleteFunc(next.Retiring, func(b string) bool { return b == c.Box })
+				next.Retiring = append(next.Retiring, removed)
+				slices.Sort(next.Boxes)
+				slices.Sort(next.Retiring)
+			}
+		}
+	}
+
+	return next, nil
+}
+
+func replicaCandidates(rec provision.Record, v fleetView, n int, sizeName string) ([]replicas.Candidate, error) {
+	if sizeName == "" {
+		sizeName = "standard"
+	}
+	size, ok := cgroup.SizeByName(sizeName)
+	if !ok {
+		return nil, replicas.ErrInvalid
+	}
+	candidates := make([]replicas.Candidate, 0, len(v.Boxes))
+	for _, b := range v.Boxes {
+		eligible := v.replicaEligible(b, rec.Runtime == provision.RuntimeRootfsV1)
+		if n == 1 {
+			eligible = atStatelessRuntimeFloor(b.Release) && b.destinationFor(rec.Runtime == provision.RuntimeRootfsV1)
+		}
+		eligible = eligible && sizeRefusal([]sizeBox{{Box: b.Label, TotalMiB: b.TotalMiB}}, true, size) == nil
+		candidates = append(candidates, replicas.Candidate{Label: b.Label, Load: v.Load[b.Label], Eligible: eligible})
+	}
+	return candidates, nil
+}
+
+type replicaActionKind uint8
+
+const (
+	replicaNone replicaActionKind = iota
+	replicaSet
+	replicaClear
+	replicaHalt
+)
+
+type replicaPlacementAction struct {
+	kind replicaActionKind
+	next replicas.Assignment
+}
+
+func replicaMemberLost(rec provision.Record, v fleetView) bool {
+	if rec.ReplicaAssignment == nil {
+		return false
+	}
+	for _, box := range rec.ReplicaAssignment.Boxes {
+		fresh := false
+		for _, member := range v.Boxes {
+			if member.Label == box && member.Fresh {
+				fresh = true
+				break
+			}
+		}
+		if !fresh {
+			return true
+		}
+	}
+	return false
+}
+
+// One decision per record, after fresh publication evidence and before its CAS.
+func (s *Server) replicaAction(rec provision.Record, v fleetView, n int) (replicaPlacementAction, error) {
+	if n == 1 && rec.ReplicaAssignment == nil {
+		return replicaPlacementAction{}, nil
+	}
+	if !s.replicaViewReady(v, n) {
+		return replicaPlacementAction{}, replicas.ErrFenced
+	}
+	if _, err := provision.WithReplicaAssignmentManifest(context.Background(), rec, v.ReplicaManifests[replicaRecordKey(rec)]); err != nil {
+		return replicaPlacementAction{}, err
+	}
+	if provision.ReplicaSwapActive(&rec) {
+		if rec.ReplicaAssignment == nil || !replicaMemberLost(rec, v) {
+			return replicaPlacementAction{}, nil
+		}
+		return replicaPlacementAction{kind: replicaHalt, next: *rec.ReplicaAssignment}, nil
+	}
+	next, err := s.replicaNext(rec, v, n)
+	if err != nil {
+		return replicaPlacementAction{}, err
+	}
+	if old := rec.ReplicaAssignment; old != nil && old.Desired == next.Desired && slices.Equal(old.Boxes, next.Boxes) && slices.Equal(old.Retiring, next.Retiring) {
+		if n == 1 && len(old.Boxes) == 1 && len(old.Retiring) == 0 {
+			return replicaPlacementAction{replicaClear, next}, nil
+		}
+		return replicaPlacementAction{}, nil
+	}
+	return replicaPlacementAction{replicaSet, next}, nil
+}
+
+func (s *Server) applyReplicaAction(ctx context.Context, rec provision.Record, v fleetView, action replicaPlacementAction) (*provision.Record, error) {
+	if action.kind == replicaNone {
+		return &rec, nil
+	}
+	ctx, err := provision.WithReplicaAssignmentManifest(ctx, rec, v.ReplicaManifests[replicaRecordKey(rec)])
+	if err != nil {
+		return nil, err
+	}
+	inc, err := provision.Incarnation(rec.Account, rec.App, rec.Host, rec.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	id := replicas.Identity{Account: rec.Account, App: rec.App, Host: rec.Host, Incarnation: inc}
+	want := replicas.Expect{Incarnation: inc, Region: rec.Region, RecordSeq: rec.RecordSeq, Revision: action.next.Revision}
+	switch action.kind {
+	case replicaHalt:
+		return provision.HaltRecordReplicaDeploy(ctx, s.cfg.Releases, id, want, rec.ReplicaDeploy.Revision)
+	case replicaClear:
+		return provision.ClearRecordReplicaAssignment(ctx, s.cfg.Releases, id, want)
+	case replicaSet:
+		fleet, _ := registry.FleetPlacement(rec.Region)
+		reg, err := s.openPassRegistry()
+		if err != nil {
+			return nil, err
+		}
+		for _, box := range action.next.Boxes {
+			if err := reg.MarkFleetBoxLabelled(fleet, box, time.Now().UnixNano()); err != nil {
+				return nil, err
+			}
+		}
+		return provision.SetRecordReplicaAssignment(ctx, s.cfg.Releases, id, want, action.next)
+	default:
+		return nil, replicas.ErrInvalid
+	}
+}
+
+// Caller holds fleet and app publication exclusion. P15 bounds additions by
+// the current count; a decrease retains retirement obligations until proof.
+func (s *Server) placeReplicaRecord(ctx context.Context, rec provision.Record, v fleetView, n int) error {
+	action, err := s.replicaAction(rec, v, n)
+	if err != nil {
+		return err
+	}
+	_, err = s.applyReplicaAction(ctx, rec, v, action)
+	return err
+}
+
+type replicaPlacementObservation struct {
+	stamp, size string
+	desired     int
+}
+type replicaPlacementCache struct {
+	records map[string]replicaPlacementObservation
+	apps    map[AppRef]int
+}
+
+func replicaStamp(rec provision.Record, v fleetView) string {
+	raw, _ := json.Marshal(rec)
+	return v.RecordETags[replicaRecordKey(rec)] + string(raw)
+}
+
+// P17: only inventory changes, dirty count edits or a possible membership
+// change need publication evidence. This check performs no store read.
+func replicaMayChange(rec provision.Record, v fleetView, old replicaPlacementObservation) bool {
+	if old.stamp == "" || old.stamp != replicaStamp(rec, v) {
+		return true
+	}
+	a := rec.ReplicaAssignment
+	if a == nil {
+		return false
+	}
+	if provision.ReplicaSwapActive(&rec) {
+		return replicaMemberLost(rec, v)
+	}
+	if a.Desired != old.desired {
+		return true
+	}
+	if old.desired == 1 && len(a.Boxes) == 1 && len(a.Retiring) == 0 {
+		c := rec.Coordinator
+		return c == nil || c.Box == a.Boxes[0] || !time.Now().Before(c.ExpiresAt)
+	}
+	candidates, err := replicaCandidates(rec, v, old.desired, old.size)
+	if err != nil {
+		return true
+	}
+	eligible := map[string]bool{}
+	spare := false
+	for _, c := range candidates {
+		eligible[c.Label] = c.Eligible
+		spare = spare || (c.Eligible && !a.Contains(c.Label) && !slices.Contains(a.Retiring, c.Label))
+	}
+	for _, box := range a.Boxes {
+		if !eligible[box] {
+			return true
+		}
+	}
+	return len(a.Boxes) < old.desired && spare
+}
+
+func replicaLoad(v fleetView, rec provision.Record, delta int) {
+	if rec.ReplicaAssignment != nil {
+		for _, box := range rec.ReplicaAssignment.Boxes {
+			v.Load[box] += delta
+		}
+	} else if rec.FleetBox != "" {
+		v.Load[rec.FleetBox] += delta
+	}
+}
+
+// The fleet lock protects the observation cache. Each app holds its own
+// nonblocking publication locks; a busy or broken app never blocks its peers.
+func (s *Server) reconcileReplicaFleet(ctx context.Context, fleet string, v fleetView, now time.Time) error {
+	if s.cfg.Demo.Fleet != "" && fleet == s.cfg.Demo.Fleet {
+		return nil
+	}
+	if !v.Complete || v.HasSidecars || len(v.ReplicaApps) == 0 {
+		return nil
+	}
+	value, _ := s.replicaPlacements.LoadOrStore(fleet, &replicaPlacementCache{records: map[string]replicaPlacementObservation{}, apps: map[AppRef]int{}})
+	cache := value.(*replicaPlacementCache)
+	apps := make([]AppRef, 0, len(v.ReplicaApps))
+	for a := range v.ReplicaApps {
+		apps = append(apps, a)
+	}
+	sort.Slice(apps, func(i, j int) bool {
+		if apps[i].Sqid != apps[j].Sqid {
+			return apps[i].Sqid < apps[j].Sqid
+		}
+		return apps[i].App < apps[j].App
+	})
+	ctx = withWriteMemo(ctx)
+	v.ReplicaManifests = map[string]*release.Manifest{}
+	v.ReplicaSizes = map[string]string{}
+	var errs []error
+	changed := false
+	for _, a := range apps {
+		moved, err := s.reconcileReplicaApp(ctx, fleet, a, v, cache, now)
+		changed = changed || moved
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s/%s: %w", a.Sqid, a.App, err))
+		}
+	}
+	if changed {
+		s.bumpSerial(ctx)
+	}
+	// A removed record must be treated as new if it appears again.
+	present := map[string]bool{}
+	for _, rec := range v.Records {
+		present[replicaRecordKey(rec)] = true
+	}
+	for key := range cache.records {
+		if !present[key] {
+			delete(cache.records, key)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (s *Server) reconcileReplicaApp(ctx context.Context, fleet string, app AppRef, v fleetView, cache *replicaPlacementCache, now time.Time) (bool, error) {
+	unlock, ok := s.appLocks.tryLock(app.Sqid + "/" + app.App)
+	if !ok {
+		return false, nil
+	}
+	defer unlock()
+	acct, err := s.store.AccountBySqid(app.Sqid)
+	if err != nil {
+		return false, err
+	}
+	if acct == nil {
+		return false, replicas.ErrFenced
+	}
+	nameLock := s.store.AppPolicyLock(acct.ID, app.App)
+	if !nameLock.TryLock() {
+		return false, nil
+	}
+	defer nameLock.Unlock()
+	reg, err := s.openPassRegistry()
+	if err != nil {
+		return false, err
+	}
+	placed, err := s.store.AppPlacement(acct.ID, app.App)
+	if err != nil {
+		return false, err
+	}
+	own, err := ownsFleet(reg, acct, registry.PlacementTarget(fleet))
+	if err != nil {
+		return false, err
+	}
+	if !own || placed != registry.PlacementTarget(fleet) {
+		return false, replicas.ErrFenced
+	}
+	indices := []int{}
+	needs := map[int]bool{}
+	dirty := v.ReplicaDirty[app]
+	mayWrite := dirty || cache.apps[app] == 0
+	for i, rec := range v.Records {
+		if rec.Account != app.Sqid || rec.App != app.App {
+			continue
+		}
+		indices = append(indices, i)
+		needs[i] = dirty || replicaMayChange(rec, v, cache.records[replicaRecordKey(rec)])
+		mayWrite = mayWrite || needs[i]
+	}
+	if !mayWrite {
+		return false, nil
+	}
+	sort.Slice(indices, func(i, j int) bool {
+		return replicaRecordKey(v.Records[indices[i]]) < replicaRecordKey(v.Records[indices[j]])
+	})
+	cfg, err := s.copiesDefault(ctx, app.Sqid, app.App)
+	if err != nil {
+		return false, err
+	}
+	n := appconfig.CopiesOf(&cfg.manifest)
+	if n < 1 {
+		return false, replicas.ErrInvalid
+	}
+	assigned := false
+	for _, i := range indices {
+		assigned = assigned || v.Records[i].ReplicaAssignment != nil
+	}
+	if n == 1 && !assigned {
+		delete(v.ReplicaApps, app)
+		cache.apps[app] = n
+		return false, s.store.settleReplicaApp(ctx, acct.ID, app.App, false)
+	}
+	if !s.replicaViewReady(v, n) {
+		return false, nil
+	}
+	policy, _, err := apppolicy.Get(ctx, s.cfg.Releases, s.cfg.ReleasePub, app.Sqid, app.App, now)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	var errs []error
+	changed := false
+	for _, i := range indices {
+		rec := v.Records[i]
+		if !needs[i] || (n == 1 && rec.ReplicaAssignment == nil) {
+			continue
+		}
+		key := replicaRecordKey(rec)
+		m, err := s.replicaSelected(ctx, rec)
+		if err != nil {
+			delete(cache.records, key)
+			errs = append(errs, fmt.Errorf("%s: %w", rec.Host, err))
+			continue
+		}
+		v.ReplicaManifests[key] = m
+		if policy != nil {
+			v.ReplicaSizes[key] = policy.SizeFor(rec.Host, rec.CreatedAt)
+		}
+		action, err := s.replicaAction(rec, v, n)
+		if err == nil {
+			var result *provision.Record
+			result, err = s.applyReplicaAction(ctx, rec, v, action)
+			if err == nil {
+				if action.kind == replicaSet || action.kind == replicaClear {
+					replicaLoad(v, rec, -1)
+					replicaLoad(v, *result, 1)
+				}
+				v.Records[i] = *result
+				changed = changed || action.kind != replicaNone
+			}
+		}
+		if err != nil {
+			delete(cache.records, key)
+			errs = append(errs, fmt.Errorf("%s: %w", rec.Host, err))
+			continue
+		}
+		if action.kind == replicaNone {
+			cache.records[key] = replicaPlacementObservation{replicaStamp(rec, v), v.ReplicaSizes[key], n}
+		} else {
+			delete(cache.records, key)
+		}
+	}
+	if len(errs) == 0 {
+		assigned = false
+		for _, i := range indices {
+			assigned = assigned || v.Records[i].ReplicaAssignment != nil
+		}
+		if err := s.store.settleReplicaApp(ctx, acct.ID, app.App, n > 1 || assigned); err != nil {
+			return changed, err
+		}
+		cache.apps[app] = n
+		if n == 1 && !assigned {
+			delete(v.ReplicaApps, app)
+		}
+	}
+	return changed, errors.Join(errs...)
+}
+
+func (s *Server) replicaSelected(ctx context.Context, rec provision.Record) (*release.Manifest, error) {
+	return memoize(ctx, "replica-selected:"+rec.Account+"/"+rec.App+"/"+rec.Channel+"/"+rec.Pin, func() (*release.Manifest, error) {
+		ver := rec.Pin
+		if ver == "" {
+			head, err := release.Channel(ctx, s.cfg.Releases, s.cfg.ReleasePub, rec.Account, rec.App, rec.Channel)
+			if err != nil {
+				return nil, err
+			}
+			if head == nil {
+				return nil, replicas.ErrFenced
+			}
+			ver = head.Version
+		}
+		return memoize(ctx, "replica-manifest:"+release.ManifestKey(rec.Account, rec.App, ver), func() (*release.Manifest, error) {
+			return release.AuthorizedManifest(ctx, s.cfg.Releases, s.cfg.ReleasePub, rec.Account, rec.App, ver)
+		})
+	})
+}
+
+// SR-2-C10, approved copy. Availability counts distinct eligible survivors,
+// never the requested count or a duplicated member.
+func (s *Server) replicaDetachWarnings(ctx context.Context, fleet, label string) []string {
+	apps, err := s.replicaFleetApps(ctx, fleet)
+	if err != nil || len(apps) == 0 {
+		return nil
+	}
+	v, err := s.loadFleetView(ctx, fleet)
+	if err != nil || !v.Complete {
+		return nil
+	}
+	warnings := []string{}
+	for _, rec := range v.Records {
+		a := rec.ReplicaAssignment
+		if a == nil || !a.Contains(label) {
+			continue
+		}
+		available := 0
+		for _, box := range v.Boxes {
+			if box.Label != label && a.Contains(box.Label) && v.replicaEligible(box, rec.Runtime == provision.RuntimeRootfsV1) {
+				available++
+			}
+		}
+		if available < a.Desired {
+			warnings = append(warnings, fmt.Sprintf("detaching %s leaves %d of %d copies available. the requested count stays %d", label, available, a.Desired, a.Desired))
+		}
+	}
+	return slices.Compact(warnings)
+}

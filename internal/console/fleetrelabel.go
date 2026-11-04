@@ -120,6 +120,10 @@ func (s *Server) fleetRelabelPass(ctx context.Context, now time.Time) error {
 			unlock()
 			continue
 		}
+		if err := s.reconcileReplicaFleet(ctx, f.Name, v, now); err != nil {
+			jobFailed(ctx, err)
+			log.Printf("console: replica placement %s: %v", f.Name, err)
+		}
 		if _, err := s.relabelFleet(ctx, f.Name, v, now); err != nil {
 			log.Printf("console: fleet relabel %s: %v", f.Name, err)
 			jobFailed(ctx, err)
@@ -161,7 +165,7 @@ func (s *Server) relabelFleet(ctx context.Context, fleet string, v fleetView, no
 		plan = append(plan, first...)
 	}
 	for _, rec := range v.Records {
-		if !fleetLabelsRecord(rec) || rec.FleetBox == "" {
+		if rec.ReplicaAssignment != nil || !fleetLabelsRecord(rec) || rec.FleetBox == "" {
 			continue
 		}
 		reason := v.boxGone(rec.FleetBox, now)
@@ -190,7 +194,7 @@ func (s *Server) relabelFleet(ctx context.Context, fleet string, v fleetView, no
 func (s *Server) planFirstLabelling(ctx context.Context, fleet string, v fleetView) ([]relabel, error) {
 	var plan []relabel
 	for _, rec := range v.Records {
-		if !fleetLabelsRecord(rec) || rec.FleetBox != "" || !movable(rec) {
+		if rec.ReplicaAssignment != nil || !fleetLabelsRecord(rec) || rec.FleetBox != "" || !movable(rec) {
 			continue
 		}
 		b, ok, err := s.readFleetBinding(ctx, fleet, rec.Host)
@@ -472,6 +476,9 @@ func (s *Server) drainBox(ctx context.Context, fleet, label string) (stuck []str
 	strand := map[string]bool{}
 	var plan []relabel
 	for _, rec := range recs {
+		if rec.ReplicaAssignment != nil {
+			continue
+		}
 		if !fleetLabelsRecord(rec) || (rec.FleetBox != "" && rec.FleetBox != label) {
 			continue
 		}
@@ -505,6 +512,15 @@ func (s *Server) drainBox(ctx context.Context, fleet, label string) (stuck []str
 		return nil, err
 	}
 	log.Printf("console: fleet drain %s/%s: draining since %s, %d records to move", fleet, label, time.Unix(0, since).UTC().Format(time.RFC3339Nano), len(plan))
+	for i := range v.Boxes {
+		if v.Boxes[i].Label == label {
+			v.Boxes[i].Draining = true
+		}
+	}
+	if err := s.reconcileReplicaFleet(ctx, fleet, v, now); err != nil {
+		jobFailed(ctx, err)
+		log.Printf("console: replica placement %s: %v", fleet, err)
+	}
 	moved := s.writeRelabels(ctx, fleet, plan, now)
 	if moved < len(plan) {
 		log.Printf("console: fleet drain %s/%s: moved %d of %d records; the relabel worker moves the rest", fleet, label, moved, len(plan))

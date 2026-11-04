@@ -295,8 +295,8 @@ func TestAppsSetInteractiveAloneIsSomethingToSet(t *testing.T) {
 
 	var none doorLog
 	err := appsSetRun(context.Background(), appsSetConsole(t, &none), apiAcct{Seg: "bah"}, "shop", nil, nil, nil, nil)
-	if err == nil || err.Error() != "apps set: nothing to set. Pass --swap, --swap-concurrency, --egress-allow, --size or --interactive" {
-		t.Fatalf("all four nil: %v, want exactly RFS-6-C47", err)
+	if err == nil || err.Error() != "apps set: nothing to set. pass --copies, --swap, --swap-concurrency, --egress-allow, --size or --interactive" {
+		t.Fatalf("all four nil: %v, want exactly SR-2-C17 (supersedes RFS-6-C47)", err)
 	}
 	if len(none.got()) != 0 {
 		t.Fatalf("a request went out: %v", none.got())

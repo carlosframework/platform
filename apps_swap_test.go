@@ -158,8 +158,8 @@ func TestAppsSetInteractive(t *testing.T) {
 	if err := appsSetRun(context.Background(), newTestSession("http://127.0.0.1:1"), apiAcct{Seg: "bah"}, "shop", nil, nil, nil, nil); err == nil || err.Error() != appsSetNothing {
 		t.Errorf("nothing given: %v, want %q", err, appsSetNothing)
 	}
-	if appsSetNothing != "apps set: nothing to set. Pass --swap, --swap-concurrency, --egress-allow, --size or --interactive" {
-		t.Errorf("appsSetNothing = %q, not RFS-6-C47", appsSetNothing)
+	if appsSetNothing != "apps set: nothing to set. pass --copies, --swap, --swap-concurrency, --egress-allow, --size or --interactive" {
+		t.Errorf("appsSetNothing = %q, not SR-2-C17", appsSetNothing)
 	}
 
 	var sent []string

@@ -1027,8 +1027,9 @@ type Server struct {
 	// fleetLocks holds one mutex per fleet name (lockFleet, fleetbox.go),
 	// and fleetInventories each fleet's record inventory cache
 	// (*fleetInventory), both made on first use.
-	fleetLocks       sync.Map
-	fleetInventories sync.Map
+	fleetLocks        sync.Map
+	fleetInventories  sync.Map
+	replicaPlacements sync.Map
 	// detachBeforeLock, when set, runs in both detach doors just before
 	// they take the fleet's lock (tests only: an interleaving seam).
 	detachBeforeLock func(fleet, label string)
@@ -4307,6 +4308,7 @@ func (s *Server) accountApp(w http.ResponseWriter, r *http.Request) (addr, raw s
 			return "", "", nil, "", "", false
 		}
 	}
+	s.captureCopiesAdmission(r, acct, app)
 	return addr, raw, acct, role, app, true
 }
 
@@ -5755,6 +5757,13 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 	version := strings.TrimSpace(r.FormValue("version"))
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
+	ctx, copiesUnlock, copiesLockRef := s.beginCopiesMutation(ctx, acct, app)
+	if copiesLockRef != nil {
+		back("err", copiesLockRef.Msg)
+		return
+	}
+	defer copiesUnlock()
+
 	if !release.ValidVersion(version) {
 		back("err", "Invalid version.")
 		return
@@ -5799,6 +5808,10 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 	// remove.
 	if rung, _ := release.Rung(channel); pipe == nil && rung == release.RungStable && role != RoleOwner {
 		http.NotFound(w, r)
+		return
+	}
+	if ref := s.copiesPublicationRefusal(ctx, acct, app, man, "", false); ref != nil {
+		back("err", ref.Msg)
 		return
 	}
 	if ref := s.statelessRuntimeRefusal(ctx, channel, man, nil, ""); ref != nil {
@@ -6010,6 +6023,13 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
+	ctx, copiesUnlock, copiesLockRef := s.beginCopiesMutation(ctx, acct, app)
+	if copiesLockRef != nil {
+		back("err", copiesLockRef.Msg)
+		return
+	}
+	defer copiesUnlock()
+
 	// Which gate this rollback meets is the pipeline's answer, so it is read
 	// before the confirm card — the same reasoning, and the same order, as
 	// handlePromote.
@@ -6276,6 +6296,13 @@ func (s *Server) handleFastTrack(w http.ResponseWriter, r *http.Request) {
 	// refusal; the alternative is an oracle.
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
+	ctx, copiesUnlock, copiesLockRef := s.beginCopiesMutation(ctx, acct, app)
+	if copiesLockRef != nil {
+		back("err", copiesLockRef.Msg)
+		return
+	}
+	defer copiesUnlock()
+
 	// holdWindow, not HoldFor: a pipelined channel's window is its own, for a
 	// name the legacy table may never have heard of — and an app that
 	// declared a 0s bake on a channel has nothing to waive there either.
@@ -6493,9 +6520,20 @@ func (s *Server) handleNewCanary(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
+	ctx, copiesUnlock, copiesLockRef := s.beginCopiesMutation(ctx, acct, app)
+	if copiesLockRef != nil {
+		back("err", copiesLockRef.Msg)
+		return
+	}
+	defer copiesUnlock()
+
 	man, err := release.GetManifest(ctx, s.cfg.Releases, acct.Sqid, app, version)
 	if err != nil {
 		back("err", "Version "+version+" is not a shipped release of "+app+".")
+		return
+	}
+	if ref := s.copiesPublicationRefusal(ctx, acct, app, man, "", false); ref != nil {
+		back("err", ref.Msg)
 		return
 	}
 	if ref := s.statelessRuntimeRefusal(ctx, channel, man, nil, ""); ref != nil {

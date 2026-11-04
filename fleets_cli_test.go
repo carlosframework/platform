@@ -199,7 +199,7 @@ func TestAPISessionFleetAddBoxRotateDetach(t *testing.T) {
 	}
 
 	step = "detach"
-	if err := s.detachFleetBox(context.Background(), acct, "acme", "pi-1", false); err != nil {
+	if _, err := s.detachFleetBox(context.Background(), acct, "acme", "pi-1", false); err != nil {
 		t.Fatalf("detachFleetBox: %v", err)
 	}
 	if gotPath != "/api/cli/fleets/bab/acme/boxes/pi-1/detach" {
@@ -224,7 +224,7 @@ func TestAPISessionFleetDoorsSurfaceServerErrors(t *testing.T) {
 	if _, err := s.rotateFleetBoxToken(context.Background(), acct, "ghost", "x"); err == nil {
 		t.Fatal("rotateFleetBoxToken against a 404 must error")
 	}
-	if err := s.detachFleetBox(context.Background(), acct, "ghost", "x", false); err == nil {
+	if _, err := s.detachFleetBox(context.Background(), acct, "ghost", "x", false); err == nil {
 		t.Fatal("detachFleetBox against a 404 must error")
 	}
 	if err := s.tagFleetBox(context.Background(), acct, "ghost", "x", "office"); err == nil {
@@ -340,6 +340,7 @@ type fakeFleetsConsole struct {
 	lastPlaceTarget  atomic.Value // string
 	lastDetachPath   atomic.Value // string
 	lastDetachBody   atomic.Value // string
+	detachWarnings   atomic.Value // []string
 	lastDrainPath    atomic.Value // string
 	lastTagPath      atomic.Value // string
 	lastTagBody      atomic.Value // string
@@ -390,7 +391,8 @@ func newFakeFleetsConsole(t *testing.T) *fakeFleetsConsole {
 		fc.lastDetachPath.Store(r.URL.Path)
 		body, _ := io.ReadAll(r.Body)
 		fc.lastDetachBody.Store(strings.TrimSpace(string(body)))
-		json.NewEncoder(w).Encode(map[string]any{})
+		warnings, _ := fc.detachWarnings.Load().([]string)
+		json.NewEncoder(w).Encode(map[string]any{"warnings": warnings})
 	})
 	mux.HandleFunc("POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/drain", func(w http.ResponseWriter, r *http.Request) {
 		fc.lastDrainPath.Store(r.URL.Path)
@@ -916,4 +918,18 @@ func TestRunAppsCreateRegionNoticeOnFleet(t *testing.T) {
 			t.Fatalf("C13b missing for a plain create:\n%s", out)
 		}
 	})
+}
+
+func TestRunFleetsDetachBoxPrintsCopyShortfall(t *testing.T) {
+	fc := fleetsCLIFixture(t)
+	const warning = "detaching pi-1 leaves 1 of 2 copies available. the requested count stays 2"
+	fc.detachWarnings.Store([]string{warning})
+	buf := captureStdout(t)
+	RunFleets([]string{"detach-box", "--terminated", "-account", "bab", "acme", "pi-1"})
+	if strings.Count(buf.String(), warning) != 1 {
+		t.Fatalf("warning missing or repeated: %s", buf.String())
+	}
+	if !strings.Contains(buf.String(), "detached acme/pi-1") {
+		t.Fatalf("detach confirmation missing: %s", buf.String())
+	}
 }

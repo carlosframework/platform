@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -30,9 +31,12 @@ import (
 // ReconcileFleetBindings is the platform-side reader that turns it back
 // into registry.Route.FleetBox.
 type FleetBinding struct {
-	Host  string `json:"host"`
-	Fleet string `json:"fleet"`
-	Box   string `json:"box"` // the holding box's fleet_boxes.label
+	Boxes              []string `json:"boxes,omitempty"`
+	Incarnation        string   `json:"incarnation,omitempty"`
+	AssignmentRevision uint64   `json:"assignment_revision,omitempty"`
+	Host               string   `json:"host"`
+	Fleet              string   `json:"fleet"`
+	Box                string   `json:"box"` // the holding box's fleet_boxes.label
 	// BoundAt is unix MILLISECONDS (not seconds) — a wire-shape choice made
 	// free at Task 6's fix round, before any binding object has ever shipped
 	// to production: two wakes racing on different boxes (or a wake racing
@@ -98,6 +102,9 @@ func fleetBindingKey(fleet, host string) string {
 func bindingBlocked(existing *FleetBinding, b FleetBinding, takeover bool) bool {
 	if existing == nil {
 		return false
+	}
+	if b.Incarnation != "" && existing.Incarnation == b.Incarnation {
+		return existing.AssignmentRevision > b.AssignmentRevision
 	}
 	if !takeover && existing.Box != b.Box {
 		return true
@@ -264,6 +271,7 @@ func ReconcileFleetBindings(ctx context.Context, s release.Store, reg *registry.
 	if err != nil {
 		return err
 	}
+	var rejected []error
 	for _, dir := range fleetDirs {
 		keys, err := s.List(ctx, dir+"bindings/")
 		if err != nil {
@@ -282,6 +290,9 @@ func ReconcileFleetBindings(ctx context.Context, s release.Store, reg *registry.
 				continue
 			}
 			if key != fleetBindingKey(b.Fleet, b.Host) {
+				if b.Incarnation != "" || b.Boxes != nil || b.AssignmentRevision != 0 {
+					rejected = append(rejected, replicas.ErrFenced)
+				}
 				log.Printf("host: fleet bindings: skipping %s: body names fleet %q host %q, not its key", key, b.Fleet, b.Host)
 				continue
 			}
@@ -292,6 +303,18 @@ func ReconcileFleetBindings(ctx context.Context, s release.Store, reg *registry.
 			}
 			if rt == nil {
 				continue // no matching route on this platform box
+			}
+			if rt.FleetBoxes != "" || b.Incarnation != "" || b.Boxes != nil || b.AssignmentRevision != 0 {
+				// A legacy stamp carries no set evidence. A set stamp is
+				// accepted only if it corroborates the current projection.
+				// Report rejection after processing the other bindings.
+				if b.Incarnation == "" && b.Boxes == nil && b.AssignmentRevision == 0 {
+					continue
+				}
+				if !validReplicaFleetBinding(reg, *rt, b) {
+					rejected = append(rejected, replicas.ErrFenced)
+				}
+				continue
 			}
 			// Never stamp a sidecar. SetFleetBoxIf on a fleet-placed route is
 			// precisely what turns the edge's fleet dispatch arm into a live
@@ -314,6 +337,7 @@ func ReconcileFleetBindings(ctx context.Context, s release.Store, reg *registry.
 				// comment above).
 				continue
 			}
+
 			if rt.FleetBox == b.Box {
 				continue
 			}
@@ -330,7 +354,7 @@ func ReconcileFleetBindings(ctx context.Context, s release.Store, reg *registry.
 			}
 		}
 	}
-	return nil
+	return errors.Join(rejected...)
 }
 
 // fleetBindingHook builds the activator's OnWake hook for a fleet box: on
@@ -460,39 +484,88 @@ type statelessBindingPublisher struct {
 var armedStatelessBindings atomic.Pointer[statelessBindingPublisher]
 
 func (p *statelessBindingPublisher) publish(ctx context.Context, rec provision.Record, rt registry.Route) error {
+	_, err := p.publishCurrent(ctx, rec, rt)
+	return err
+}
+
+func (p *statelessBindingPublisher) publishCurrent(ctx context.Context, rec provision.Record, rt registry.Route) (bool, error) {
 	if p == nil || p.coordinator == nil || !rt.Stateless || rt.IsSidecar() || rt.IsForward() || !rt.Provisioned || rt.Status != "ready" || rt.Host != rec.Host || rt.Account != rec.Account || rt.App != rec.App || rt.Assigned != rec.FleetBoxAt {
-		return nil
+		return false, nil
 	}
 	fleet, ok := registry.FleetPlacement(rec.Region)
-	if !ok || fleet != p.fleet || rec.FleetBox != p.box || rec.Coordinator == nil || rec.Coordinator.Box != p.box {
-		return nil
+	if !ok || fleet != p.fleet || provision.ReplicaCoordinatorBox(&rec, time.Now()) != p.box || rec.Coordinator == nil || rec.Coordinator.Box != p.box {
+		return false, nil
 	}
 	incarnation, err := provision.Incarnation(rec.Account, rec.App, rec.Host, rec.CreatedAt)
 	if err != nil {
-		return err
+		return false, err
 	}
 	id := replicas.Identity{Account: rec.Account, App: rec.App, Host: rec.Host, Incarnation: incarnation}
 	a := p.coordinator.Held(id)
 	if a == nil {
-		return nil
+		return false, nil
 	}
 	state, _ := json.Marshal(struct {
 		Identity           replicas.Identity
 		Term, Box, Version string
 		Deploy             *replicas.Deploy
-	}{id, rec.Coordinator.Term, p.box, rt.ServingVersion, rec.ReplicaDeploy})
+		Assignment         *replicas.Assignment
+	}{id, rec.Coordinator.Term, p.box, rt.ServingVersion, rec.ReplicaDeploy, rec.ReplicaAssignment})
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.published[rec.Host] == string(state) {
-		return nil
+		return true, nil
 	}
 	binding := FleetBinding{Host: rec.Host, Fleet: p.fleet, Box: p.box, BoundAt: time.Now().UnixMilli()}
+	if rec.ReplicaAssignment != nil {
+		if !rt.ValidReplicaProjection() || rt.ReplicaIncarnation != incarnation || rt.ReplicaRevision != rec.ReplicaAssignment.Revision {
+			return false, replicas.ErrFenced
+		}
+		binding.Box = ""
+		binding.Boxes = slices.Clone(rec.ReplicaAssignment.Boxes)
+		binding.Incarnation = incarnation
+		binding.AssignmentRevision = rec.ReplicaAssignment.Revision
+	}
 	if err := writeFleetBinding(ctx, p.store, binding, true, a); err != nil {
-		return err
+		return false, err
 	}
 	if p.published == nil {
 		p.published = make(map[string]string)
 	}
 	p.published[rec.Host] = string(state)
-	return nil
+	return true, nil
+}
+
+func validReplicaFleetBinding(reg *registry.Registry, rt registry.Route, b FleetBinding) bool {
+	if !rt.ValidReplicaProjection() || rt.FleetBoxes == "" || rt.IsSidecar() || b.Box != "" || rt.ReplicaIncarnation != b.Incarnation || rt.ReplicaRevision != b.AssignmentRevision {
+		return false
+	}
+	fleet, ok := registry.FleetPlacement(rt.Region)
+	if !ok || fleet != b.Fleet || rt.Host != b.Host {
+		return false
+	}
+	canonical, err := registry.ReplicaBoxes(replicas.Assignment{Desired: rt.Copies, Boxes: b.Boxes})
+	if err != nil || canonical != rt.FleetBoxes {
+		return false
+	}
+	owners, err := reg.FleetOwners()
+	if err != nil || owners[fleet] != rt.Account || rt.Account == "" {
+		return false
+	}
+	boxes, err := reg.ListFleetBoxes(fleet)
+	if err != nil {
+		return false
+	}
+	for _, label := range b.Boxes {
+		found := false
+		for _, box := range boxes {
+			if box.Label == label && box.Status == "active" {
+				found = true
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
 }

@@ -41,9 +41,10 @@ import (
 // Account vs the key's segments); GetRecord and ListRecords enforce that, a
 // record that lies about identity is never guessed at (design §3.2).
 type Record struct {
-	Demo          *demo.Descriptor      `json:"demo,omitempty"`
-	Coordinator   *replicas.Coordinator `json:"coordinator,omitempty"`
-	ReplicaDeploy *replicas.Deploy      `json:"replica_deploy,omitempty"`
+	Demo              *demo.Descriptor      `json:"demo,omitempty"`
+	ReplicaAssignment *replicas.Assignment  `json:"replica_assignment,omitempty"`
+	Coordinator       *replicas.Coordinator `json:"coordinator,omitempty"`
+	ReplicaDeploy     *replicas.Deploy      `json:"replica_deploy,omitempty"`
 	// RecordSeq is advanced by every record writer once present; absent is legacy zero.
 	RecordSeq   uint64 `json:"record_seq,omitempty"`
 	Acquisition string `json:"acq,omitempty"`
@@ -1049,6 +1050,9 @@ func CreateRecord(ctx context.Context, s release.Store, rec Record) error {
 func SetRecordRegion(ctx context.Context, s release.Store, acct, app, host, region string) error {
 	_, err := updateRecord(ctx, s, acct, app, host, func(rec *Record) error {
 		if rec.Region != region {
+			if rec.ReplicaAssignment != nil {
+				return ErrFleetBoxMoved
+			}
 			if err := seedMoveRefusal(rec); err != nil {
 				return err
 			}

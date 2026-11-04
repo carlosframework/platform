@@ -41,7 +41,7 @@ import (
 // deployment, platform and fleet, and the console itself report a release
 // at or above release.FleetBoxLabelFloor, from a complete listing, and
 // every active box of the fleet has a heartbeat (gates c and d). Unmovable: some record on the fleet fails movable (rule 11).
-// Load counts the fleet's records by the box they are labelled to. Static
+// Load counts assigned copies, or one for a legacy box label. Static
 // records count toward neither (fleetLabelsRecord). Records is the
 // inventory the view was built from (every record placed on the fleet,
 // static ones included), read only when the fleet has two or more active
@@ -52,6 +52,13 @@ type fleetView struct {
 	Unmovable                              bool
 	Load                                   map[string]int
 	Records                                []provision.Record
+	Complete                               bool
+	ReplicaApps                            map[AppRef]bool
+	ReplicaDirty                           map[AppRef]bool
+	RecordETags                            map[string]string
+	ReplicaManifests                       map[string]*release.Manifest
+	ReplicaCounts                          map[AppRef]int
+	ReplicaSizes                           map[string]string
 }
 
 // fleetBoxView is one active box of the fleet (registry status "active"),
@@ -61,11 +68,12 @@ type fleetView struct {
 // mark (Task 6), Labelled whether the console ever named the box on a
 // record.
 type fleetBoxView struct {
-	Label                                                     string
-	Fresh, Draining, RootfsReady, AtRootfsFloor, AtLabelFloor bool
-	Labelled                                                  bool
-	LastSeen, DrainingSince                                   time.Time
-	Release                                                   string
+	Label                                                                     string
+	Fresh, Draining, RootfsReady, AtRootfsFloor, AtLabelFloor, AtReplicaFloor bool
+	TotalMiB                                                                  int64
+	Labelled                                                                  bool
+	LastSeen, DrainingSince                                                   time.Time
+	Release                                                                   string
 }
 
 // fleetBoxViewOf is an active registry box before its heartbeat is read.
@@ -97,6 +105,10 @@ func joinBeats(boxes []fleetBoxView, hbs []status.Box, now time.Time) (unheard b
 		boxes[i].LastSeen = b.GeneratedAt
 		if b.Metrics != nil {
 			boxes[i].Release = b.Metrics.Release
+			if b.Metrics.MemTotalBytes != nil && boxes[i].Fresh {
+				boxes[i].TotalMiB = *b.Metrics.MemTotalBytes >> 20
+			}
+			boxes[i].AtReplicaFloor = atReplicaFloor(b.Metrics.Release)
 		}
 	}
 	return unheard
@@ -153,10 +165,18 @@ func fleetLabelsRecord(rec provision.Record) bool {
 // platform does not manage (Addr, Addrs), and either a rootfs runtime or a
 // hibernation that is not switched off. An HA record is never movable: HA
 // hosts are outside 1b's move machinery (controller ruling 3, Task 6), so a
-// fleet holding one is never labelled and a drain refuses it.
-func movable(rec provision.Record) bool {
+// fleet holding one is never labelled and a drain refuses it. An always-on
+// binary additionally needs the caller's verified selected stateless manifest.
+func movable(rec provision.Record, verified ...*release.Manifest) bool {
 	if rec.Demo != nil || rec.Addr != "" || len(rec.Addrs) > 0 || rec.HA {
 		return false
+	}
+	if rec.Unit != "" && (rec.ReplicaAssignment != nil || len(verified) != 0) {
+		return false
+	}
+	if rec.Runtime == "" && rec.Hibernate != nil && !*rec.Hibernate && len(verified) == 1 {
+		_, err := provision.WithReplicaAssignmentManifest(context.Background(), rec, verified[0])
+		return err == nil
 	}
 	return rec.Runtime == provision.RuntimeRootfsV1 || rec.Hibernate == nil || *rec.Hibernate
 }
@@ -259,6 +279,11 @@ func (s *Server) loadFleetView(ctx context.Context, fleet string) (fleetView, er
 // Otherwise anything that could not be read whole (the fleet's heartbeats,
 // the deployment's, the inventory) leaves Active false.
 func (s *Server) loadFleetViewAt(ctx context.Context, fleet string, now time.Time) (fleetView, error) {
+	return s.loadFleetViewRequiredAt(ctx, fleet, now, false)
+}
+
+// Count admission needs the complete view even when labelling is inactive.
+func (s *Server) loadFleetViewRequiredAt(ctx context.Context, fleet string, now time.Time, requireComplete bool) (fleetView, error) {
 	v := fleetView{Load: map[string]int{}}
 	reg, err := s.openPassRegistry()
 	if err != nil {
@@ -277,7 +302,11 @@ func (s *Server) loadFleetViewAt(ctx context.Context, fleet string, now time.Tim
 	if s.cfg.Releases == nil {
 		return v, nil
 	}
-	if len(v.Boxes) < 2 {
+	v.ReplicaApps, v.ReplicaDirty, err = s.replicaFleetState(ctx, fleet)
+	if err != nil {
+		return v, err
+	}
+	if !requireComplete && len(v.Boxes) < 2 && len(v.ReplicaApps) == 0 {
 		if !v.labelled() {
 			return v, nil
 		}
@@ -323,19 +352,32 @@ func (s *Server) loadFleetViewAt(ctx context.Context, fleet string, now time.Tim
 		whole = false
 	}
 	v.Records = recs
+	inv := s.fleetInventory(fleet)
+	inv.mu.Lock()
+	v.RecordETags = make(map[string]string, len(inv.records))
+	for key, object := range inv.records {
+		v.RecordETags[key] = object.etag
+	}
+	inv.mu.Unlock()
 	for _, rec := range recs {
 		if !fleetLabelsRecord(rec) {
 			continue
 		}
-		if rec.FleetBox != "" {
+		if rec.ReplicaAssignment != nil {
+			v.ReplicaApps[AppRef{Sqid: rec.Account, App: rec.App}] = true
+			for _, box := range rec.ReplicaAssignment.Boxes {
+				v.Load[box]++
+			}
+		} else if rec.FleetBox != "" {
 			v.Load[rec.FleetBox]++
 		}
-		if !movable(rec) {
+		if rec.ReplicaAssignment == nil && !movable(rec) {
 			v.Unmovable = true
 		}
 	}
 	v.HasSidecars = sidecars > 0
-	v.Active = whole
+	v.Complete = whole
+	v.Active = whole && len(v.Boxes) >= 2
 	return v, nil
 }
 

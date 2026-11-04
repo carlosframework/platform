@@ -580,8 +580,14 @@ func TestCoordinatorAPIConsoleUnreachable(t *testing.T) {
 			api := &replicaCoordinatorAPI{base: server.URL, client: &http.Client{Timeout: time.Second}}
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
-			for _, op := range []string{"coordinator", "release", "retire-ack"} {
-				err := api.post(ctx, replicas.Identity{Host: "shop.example.com"}, op, struct{}{}, new(any))
+			for _, op := range []string{"coordinator", "release", "retired"} {
+				id := replicas.Identity{Host: "shop.example.com"}
+				var err error
+				if op == "retired" {
+					err = api.retired(ctx, id, 1)
+				} else {
+					err = api.post(ctx, id, op, struct{}{}, new(any))
+				}
 				if !errors.Is(err, tc.want) || tc.want == replicas.ErrConsoleUnreachable && errors.Is(err, replicas.ErrFenced) {
 					t.Fatalf("%s: %v, want %v", op, err, tc.want)
 				}

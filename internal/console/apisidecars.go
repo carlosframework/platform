@@ -417,7 +417,17 @@ func (s *Server) handleAPISidecarCreate(w http.ResponseWriter, r *http.Request) 
 	defer cancel()
 	var recordWriteErr error
 	if s.cfg.HostClaim {
-		request, err := s.beginClaimCreate(r.Context(), acct, app, rec.Host, principal, func(now time.Time, acquisition string) (hostops.Record, error) {
+		claimCtx, unlock, ref := s.beginCopiesMutation(r.Context(), acct, app)
+		if ref != nil {
+			jsonError(w, ref.Status, ref.Msg)
+			return
+		}
+		defer unlock()
+		if ref := s.copiesSidecarRefusal(claimCtx, acct.Sqid, app); ref != nil {
+			jsonError(w, ref.Status, ref.Msg)
+			return
+		}
+		request, err := s.beginClaimCreate(claimCtx, acct, app, rec.Host, principal, func(now time.Time, acquisition string) (hostops.Record, error) {
 			rec.CreatedAt = time.Time{}
 			rec.Acquisition = acquisition
 			region := s.cfg.claimPlacementRegion(rec.Region)

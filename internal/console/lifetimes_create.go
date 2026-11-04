@@ -61,6 +61,7 @@ func (s *Server) createRecordWithLifetime(ctx context.Context, rec provision.Rec
 // errLifetimeSettling, errLifetimePending, or a read error with nothing
 // persisted.
 func (s *Server) createRecordWithLifetimeLocked(ctx context.Context, rec provision.Record, lifetime string) (*provision.Record, error) {
+	defer s.copiesCreateNameLock(ctx)()
 	if err := s.demoRecordReservation(ctx, rec); err != nil {
 		return nil, err
 	}
@@ -81,6 +82,9 @@ func (s *Server) createRecordWithLifetimeLocked(ctx context.Context, rec provisi
 	// Step 0: the app's lifecycle, under the app lock.
 	acct, life, err := s.lifetimeAppCheck(ctx, rec.Account, rec.App, lifetime)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.copiesCreateCheck(ctx, &rec); err != nil {
 		return nil, err
 	}
 	// The regional recheck (#447, spec §6.3 rev 5): the door's claim check

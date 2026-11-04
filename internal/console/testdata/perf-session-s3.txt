@@ -1,1 +1,1 @@
-415 after console-analytics-ui, 2026-10-28: the Overview's traffic card reads the app's analytics (one listing, the week's day files through the settled-day cache, the two settings objects); its counts are held a minute, so each later Overview view adds only the two settings reads (401 before)
+416 after stateless replicas P7, 2026-11-03: the session's single promote reads the default config once under the app lock (415 before); all GET-page costs and timing budgets are unchanged

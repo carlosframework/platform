@@ -2376,7 +2376,28 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// write, the environment binding below, so a create refused for want of
 	// room changes nothing. beginClaimCreate keeps this choice.
 	createContext := r.Context()
+	var createUnlock func()
+	defer func() {
+		if createUnlock != nil {
+			createUnlock()
+		}
+	}()
 	if s.cfg.HostClaim {
+		var ref *doorRefusal
+		createContext, createUnlock, ref = s.beginCopiesMutation(createContext, acct, app)
+		if ref != nil {
+			jsonError(w, ref.Status, ref.Msg)
+			return
+		}
+		if err := s.copiesCreateCheck(createContext, &rec); err != nil {
+			var selection *statelessSelectionError
+			if errors.As(err, &selection) {
+				jsonError(w, selection.ref.Status, selection.ref.Msg)
+				return
+			}
+			jsonError(w, http.StatusServiceUnavailable, copiesUnread)
+			return
+		}
 		var chooseErr error
 		if createContext, chooseErr = s.chooseCreateFirst(createContext, host, buildClaim); chooseErr != nil {
 			writeClaimResponseError(w, chooseErr)
@@ -2398,6 +2419,12 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		}
 		defer claimRequest.Close()
 		createContext = claimRequest.Context
+		if m.PrivateStorage {
+			createUnlock()
+			createUnlock = nil
+			createContext = context.WithValue(createContext, copiesHeldKey{}, copiesHeld{})
+			claimRequest.Context = createContext
+		}
 	}
 	if m.PrivateStorage {
 		// r.Context(), not ctx: the walk takes storeGrantTimeout, which is
@@ -2426,7 +2453,13 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	}
 	var recordWriteErr error
 	switch {
+	case claimRequest != nil && m.PrivateStorage:
+		if !s.finishCopiesClaimCreate(w, claimRequest, acct, app) {
+			return
+		}
 	case claimRequest != nil:
+		// P9: no storage walk released the hold, so keep its admission and
+		// memo through publication without a second config/incarnation read.
 		if !s.finishClaimCreate(w, claimRequest) {
 			return
 		}
@@ -2440,9 +2473,17 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	default:
 		// The hostname history's mark for a data kind, then the
 		// create-only write (hostsused.go).
-		recordWriteErr = s.createRecordMarked(ctx, rec)
+		var created *provision.Record
+		if created, recordWriteErr = s.createRecordMarked(ctx, rec); recordWriteErr == nil {
+			rec = *created
+		}
 	}
 	if err := recordWriteErr; err != nil {
+		var selection *statelessSelectionError
+		if errors.As(err, &selection) {
+			jsonError(w, selection.ref.Status, selection.ref.Msg)
+			return
+		}
 		if writeOwnedBindingRefusal(w, err) {
 			return
 		}
@@ -3379,6 +3420,13 @@ func (s *Server) handleAPIInstanceEnable(w http.ResponseWriter, r *http.Request)
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
+	ctx, copiesUnlock, copiesLockRef := s.beginCopiesMutation(ctx, acct, app)
+	if copiesLockRef != nil {
+		jsonError(w, copiesLockRef.Status, copiesLockRef.Msg)
+		return
+	}
+	defer copiesUnlock()
+
 	// Read WITH the etag and write guarded by it below: the domain-conflict
 	// refusal is only honest if nothing can land between this read and the
 	// write. PutManifest's upsert re-reads inside, so an operator's
@@ -3433,6 +3481,10 @@ func (s *Server) handleAPIInstanceEnable(w http.ResponseWriter, r *http.Request)
 	}
 	if req.PrivateStorage != nil {
 		m.PrivateStorage = *req.PrivateStorage
+	}
+	if ref := s.copiesChannelRefusal(ctx, acct, app, m.Channel); ref != nil {
+		jsonError(w, ref.Status, ref.Msg)
+		return
 	}
 	if err := provision.PutManifestIfMatch(ctx, s.cfg.Releases, acct.Sqid, app, *m, etag); err != nil {
 		if errors.Is(err, release.ErrCASConflict) {

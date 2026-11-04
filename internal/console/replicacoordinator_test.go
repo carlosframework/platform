@@ -235,3 +235,102 @@ func TestReplicaCoordinatorHeldAndRenew(t *testing.T) {
 		t.Fatalf("renew %s %v", raw, err)
 	}
 }
+
+func TestReplicaRetiredOperation(t *testing.T) {
+	for _, tc := range []struct {
+		name, life, box string
+		revision        uint64
+		retiring        bool
+		want            int
+	}{
+		{"accepted", "", "", 4, true, 200}, {"revoked-token", "", "", 4, true, 404}, {"wrong-box", "", "b2", 4, true, 404},
+		{"wrong-revision", "", "", 3, true, 409}, {"not-retiring", "", "", 4, false, 404},
+		{"stale-lifetime", "stale", "", 4, true, 409},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx, token, inc := replicaAPIFixture(t)
+			ctx := context.Background()
+			key := provision.RecordKey(fx.acct, "shop", ixHost)
+			raw, tag, _ := fx.rel.Get(ctx, key)
+			rec, err := provision.DecodeRecord(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec.RecordSeq = 4
+			rec.ReplicaAssignment = &replicas.Assignment{Revision: 4, Desired: 1, Boxes: []string{"b2"}}
+			if tc.retiring {
+				rec.ReplicaAssignment.Retiring = []string{"b1"}
+			}
+			raw, _ = json.Marshal(rec)
+			if _, err = fx.rel.Put(ctx, key, raw, tag); err != nil {
+				t.Fatal(err)
+			}
+			if tc.life != "" {
+				inc = tc.life
+			}
+			if tc.name == "revoked-token" {
+				token = "revoked"
+			}
+			code, out := replicaPost(t, fx, "/api/fleet/replicas/"+fx.acct+"/shop/"+ixHost+"/coordinator", "home/b1", token, map[string]any{"incarnation": inc, "op": "retired", "revision": tc.revision, "box": tc.box})
+			if code != tc.want {
+				t.Fatalf("%d %s", code, out)
+			}
+			got, err := provision.GetRecord(ctx, fx.rel, fx.acct, "shop", ixHost)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.want == 200 {
+				if got.ReplicaAssignment.Revision != 5 || len(got.ReplicaAssignment.Retiring) != 0 {
+					t.Fatalf("ACK: %+v", got)
+				}
+			} else if got.ReplicaAssignment.Revision != 4 {
+				t.Fatal("refused ACK changed record")
+			}
+		})
+	}
+}
+
+func TestReplicaRetiredACKsUseLatestRevision(t *testing.T) {
+	fx, token, inc := replicaAPIFixture(t)
+	ctx := context.Background()
+	reg, err := openRegistry(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token2, hash, err := mintFleetToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = reg.SetFleetBoxToken("home", "b2", hash); err != nil {
+		t.Fatal(err)
+	}
+	if err = reg.SetFleetBoxStatus("home", "b2", "active"); err != nil {
+		t.Fatal(err)
+	}
+	key := provision.RecordKey(fx.acct, "shop", ixHost)
+	raw, tag, _ := fx.rel.Get(ctx, key)
+	rec, err := provision.DecodeRecord(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.RecordSeq = 4
+	rec.ReplicaAssignment = &replicas.Assignment{Revision: 4, Desired: 1, Boxes: []string{"b3"}, Retiring: []string{"b1", "b2"}}
+	raw, _ = json.Marshal(rec)
+	if _, err = fx.rel.Put(ctx, key, raw, tag); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		box, token string
+		rev        uint64
+		want       int
+	}{{"b1", token, 4, 200}, {"b2", token2, 4, 409}, {"b2", token2, 5, 200}} {
+		code, out := replicaPost(t, fx, "/api/fleet/replicas/"+fx.acct+"/shop/"+ixHost+"/coordinator", "home/"+tc.box, tc.token, map[string]any{"incarnation": inc, "op": "retired", "revision": tc.rev})
+		if code != tc.want {
+			t.Fatalf("%s rev %d: %d %s", tc.box, tc.rev, code, out)
+		}
+	}
+	got, err := provision.GetRecord(ctx, fx.rel, fx.acct, "shop", ixHost)
+	if err != nil || got.ReplicaAssignment.Revision != 6 || len(got.ReplicaAssignment.Retiring) != 0 {
+		t.Fatalf("ACKs: %+v %v", got, err)
+	}
+}

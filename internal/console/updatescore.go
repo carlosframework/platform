@@ -94,6 +94,11 @@ func (s *Server) enableRefusal(ctx context.Context, what string) (int, string) {
 // or a status and the reviewed refusal. An empty req writes nothing. It
 // writes preferences only: the console never chooses a build (spec §4).
 func (s *Server) applyUpdates(ctx context.Context, acct *Account, app, principal string, rec *provision.Record, etag string, policy *provision.UpdatePolicy, req map[string]any) (updatesView, int, string) {
+	ctx, unlock, ref := s.beginCopiesMutation(ctx, acct, app)
+	if ref != nil {
+		return updatesView{}, ref.Status, ref.Msg
+	}
+	defer unlock()
 	if st, msg := shapeRefusal(rec); st != 0 {
 		return updatesView{}, st, msg
 	}
@@ -169,6 +174,10 @@ func (s *Server) applyUpdates(ctx context.Context, acct *Account, app, principal
 		}
 	}
 
+	if ref := s.copiesRecordRefusal(ctx, acct, next, false); ref != nil {
+		return updatesView{}, ref.Status, ref.Msg
+	}
+
 	// Only a change that turns a setting ON waits for the fleet: manual newly
 	// set, a different pin, or a new major. A value re-sent unchanged beside
 	// a clear (a form that sends its full state) is not an enable, so the
@@ -181,7 +190,7 @@ func (s *Server) applyUpdates(ctx context.Context, acct *Account, app, principal
 			return updatesView{}, st, msg
 		}
 	}
-	if err := s.withRecordLock(next.Account, next.App, func() error { return provision.UpdateRecord(ctx, s.cfg.Releases, next, etag) }); err != nil {
+	if err := provision.UpdateRecord(ctx, s.cfg.Releases, next, etag); err != nil {
 		if errors.Is(err, release.ErrCASConflict) {
 			return updatesView{}, http.StatusConflict, updatewords.Text("settings.console.changed")
 		}
@@ -204,6 +213,11 @@ func (s *Server) applyUpdates(ctx context.Context, acct *Account, app, principal
 // message for a host with no record). Root resolves the request to a build;
 // the console never names one.
 func (s *Server) requestInstall(ctx context.Context, acct *Account, app, principal, host string, fast bool) (uint64, int, string) {
+	ctx, unlock, ref := s.beginCopiesMutation(ctx, acct, app)
+	if ref != nil {
+		return 0, ref.Status, ref.Msg
+	}
+	defer unlock()
 	for attempt := 0; attempt < 5; attempt++ {
 		rec, etag, _, st, msg := s.readUpdatesTarget(ctx, acct, app, host)
 		if st != 0 {
@@ -221,7 +235,10 @@ func (s *Server) requestInstall(ctx context.Context, acct *Account, app, princip
 		}
 		next := *rec
 		next.InstallRequest = &provision.InstallRequest{ID: id, FastTrack: fast, At: time.Now().UTC().Truncate(time.Second), By: principal}
-		err := s.withRecordLock(next.Account, next.App, func() error { return provision.UpdateRecord(ctx, s.cfg.Releases, next, etag) })
+		if ref := s.copiesRecordRefusal(ctx, acct, next, false); ref != nil {
+			return 0, ref.Status, ref.Msg
+		}
+		err := provision.UpdateRecord(ctx, s.cfg.Releases, next, etag)
 		if errors.Is(err, release.ErrCASConflict) {
 			continue // another writer moved the record: read it again
 		}

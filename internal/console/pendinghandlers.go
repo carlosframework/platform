@@ -489,6 +489,12 @@ func staleProposal(detail string) error {
 }
 
 func (s *Server) executePendingPromote(ctx context.Context, acct *Account, app, actor string, pc *PendingChange) (string, error) {
+
+	ctx, copiesUnlock, copiesLockRef := s.beginCopiesMutation(ctx, acct, app)
+	if copiesLockRef != nil {
+		return "", &statelessSelectionError{copiesLockRef}
+	}
+	defer copiesUnlock()
 	var p promotePayload
 	if err := json.Unmarshal(pc.Payload, &p); err != nil {
 		return "", errors.New("this proposal's payload cannot be read — reject it and propose again")
@@ -561,6 +567,9 @@ func (s *Server) executePendingPromote(ctx context.Context, acct *Account, app, 
 		return "", &statelessSelectionError{ref}
 	}
 
+	if ref := s.copiesPublicationRefusal(ctx, acct, app, nil, p.Version, false); ref != nil {
+		return "", &statelessSelectionError{ref}
+	}
 	res, err := release.PromoteOnLadder(ctx, s.cfg.Releases, s.cfg.Key, acct.Sqid, app, p.Channel, p.Version,
 		release.PromoteOptions{Actor: actor, Hotfix: p.Hotfix, Retry: p.Retry})
 	if err != nil {
@@ -624,6 +633,12 @@ func (s *Server) executePendingPolicy(ctx context.Context, acct *Account, app, a
 }
 
 func (s *Server) executePendingFastTrack(ctx context.Context, acct *Account, app, actor string, pc *PendingChange) (string, error) {
+
+	ctx, copiesUnlock, copiesLockRef := s.beginCopiesMutation(ctx, acct, app)
+	if copiesLockRef != nil {
+		return "", &statelessSelectionError{copiesLockRef}
+	}
+	defer copiesUnlock()
 	var p fastTrackPayload
 	if err := json.Unmarshal(pc.Payload, &p); err != nil {
 		return "", errors.New("this proposal's payload cannot be read — reject it and propose again")

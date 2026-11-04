@@ -19,7 +19,7 @@ import (
 	"github.com/carlosframework/platform/internal/updatewords"
 )
 
-const appsSetUsage = `usage: carlos apps set <app> [--swap overlap|hold] [--swap-concurrency <n>] [--interactive on|off] [--account <sqid|name>] [--account-id <sqid>] [--console <origin>] [--egress-allow <ip,...>] [--size small|standard|large|xlarge|default]
+const appsSetUsage = `usage: carlos apps set <app> [--copies <n>] [--swap overlap|hold] [--swap-concurrency <n>] [--interactive on|off] [--account <sqid|name>] [--account-id <sqid>] [--console <origin>] [--egress-allow <ip,...>] [--size <size>]
 
   --swap overlap|hold     how a running instance takes a new build. overlap
                           starts the new build beside the old one and switches
@@ -38,7 +38,7 @@ const (
 	appsSetFlagApp         = "app whose swap or instance policy to set"
 	appsSetFlagSwap        = "overlap or hold: how a running instance takes a new build"
 	appsSetFlagConcurrency = "how many instances of the app may swap at once on one box (1 or more)"
-	appsSetNothing         = "apps set: nothing to set. Pass --swap, --swap-concurrency, --egress-allow, --size or --interactive"
+	appsSetNothing         = "apps set: nothing to set. pass --copies, --swap, --swap-concurrency, --egress-allow, --size or --interactive"
 	appsSetBadSwap         = "apps set: --swap is overlap or hold, not %q"
 	appsSetBadConcurrency  = "apps set: --swap-concurrency must be 1 or more"
 	appsSetTwoApps         = "apps set: name the app once, either first or with --app"
@@ -164,6 +164,8 @@ func runAppsSet(args []string) {
 	lead, args := leadingArg(args)
 	fs := flag.NewFlagSet("apps set", flag.ExitOnError)
 	appF := appFlag(fs, appsSetFlagApp)
+	copies := fs.Int("copies", 0, appsSetFlagCopies)
+	messageFlags := addMutationMessageFlags(fs)
 	swap := fs.String("swap", "", appsSetFlagSwap)
 	concurrency := fs.Int("swap-concurrency", 0, appsSetFlagConcurrency)
 	acctRaw := fs.String("account", "", "account (sqid or name) the app belongs to (default: your only account, or the configured/chosen one)")
@@ -207,7 +209,7 @@ func runAppsSet(args []string) {
 			log.Fatal(err)
 		}
 	}
-	if swapReq == nil && policy == nil && change == nil && interactive == nil {
+	if swapReq == nil && policy == nil && change == nil && interactive == nil && !flagWasSet(fs, "copies") {
 		log.Fatal(appsSetNothing)
 	}
 	sess, err := resolveMode(*consoleFlag)
@@ -218,8 +220,19 @@ func runAppsSet(args []string) {
 		log.Fatal(appsSetDirectMode)
 	}
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
-	if err := appsSetRun(context.Background(), sess, acct, app, swapReq, policy, change, interactive); err != nil {
-		log.Fatal(err)
+	if flagWasSet(fs, "copies") {
+		message, err := resolveMutationMessage(fs, messageFlags)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if err := appsCopiesRun(context.Background(), sess, acct, app, *copies, message); err != nil {
+			log.Fatal(err)
+		}
+	}
+	if swapReq != nil || policy != nil || change != nil || interactive != nil {
+		if err := appsSetRun(context.Background(), sess, acct, app, swapReq, policy, change, interactive); err != nil {
+			log.Fatal(err)
+		}
 	}
 }
 

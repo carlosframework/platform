@@ -58,6 +58,12 @@ func SetRecordFleetBox(ctx context.Context, s release.Store, acct, app, host str
 		// doors, which also refuse rootfs records (rootfsRefusalCallers),
 		// and a relabel inside a fleet moves rootfs records by design.
 		if rec.FleetBox != label {
+			if rec.ReplicaAssignment != nil && !rec.ReplicaAssignment.Contains(label) {
+				return ErrFleetBoxMoved
+			}
+			if err := replicaAssignmentMoveRefusal(rec); err != nil {
+				return err
+			}
 			if b := rec.Seed.MoveBlock(); b != "" {
 				return fmt.Errorf("%w: %w", ErrFleetBoxImportInFlight, &SeedMoveError{Block: b})
 			}

@@ -75,7 +75,7 @@ func withWriteMemo(ctx context.Context) context.Context {
 // writeMemoKey includes the stateless platform-floor snapshot so a preflight
 // and the guarded selection share one read, including a failed read.
 func writeMemoKey(key string) bool {
-	return key == "edges" || strings.HasPrefix(key, "boxes:") || strings.HasPrefix(key, "stateless-system-pointer:") || strings.HasPrefix(key, "stateless-manifest:")
+	return strings.HasPrefix(key, "copies-config:") || key == "edges" || strings.HasPrefix(key, "boxes:") || strings.HasPrefix(key, "stateless-system-pointer:") || strings.HasPrefix(key, "stateless-manifest:")
 }
 
 // memoOf is ctx's memo when it holds key, nil otherwise.

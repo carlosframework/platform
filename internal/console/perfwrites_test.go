@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/plans"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
@@ -325,14 +326,19 @@ type perfWriteLimit struct {
 // once more under the record lock and the hostname exclusion, so a regional
 // domain written since the door's first check refuses the create. About
 // 580 ms, inside the door's budget.
+// P7 (stateless replicas, 2026-11-02) allows one default-config GET under
+// the app lock at publication/create doors. The measured deltas are exactly
+// one for instance create, promote and instances-manifest put; other
+// request caps and every timing budget remain unchanged.
+// P8: binary/non-hibernating ships again read no copies config.
 func perfWriteLimits() map[string]perfWriteLimit {
 	return map[string]perfWriteLimit{
 		"ship":                   {Calls: 32, Budget: perfWriteBudget},
-		"instance create":        {Calls: 52, Budget: 700 * time.Millisecond, Over: "24 requests one after another: the manifest, the host holder (record then slot), the channel head (pointer then manifest), the plan cap's listings, then under the record lock the regional recheck's claim read (#447), the app's tombstone, this key's record and slot, every other app's, three writes in the lifetime protocol's order, the change index and the serial"},
+		"instance create":        {Calls: 53, Budget: 700 * time.Millisecond, Over: "24 requests one after another: the manifest, the host holder (record then slot), the channel head (pointer then manifest), the plan cap's listings, then under the record lock the regional recheck's claim read (#447), the app's tombstone, this key's record and slot, every other app's, three writes in the lifetime protocol's order, the change index and the serial"},
 		"app create":             {Calls: 50, Budget: perfWriteBudget},
-		"promote":                {Calls: 18, Budget: 600 * time.Millisecond, Over: "the signed promote's own reads and writes, one after another, inside release.PromoteOnLadder: on flagship 470 ms before this branch, one read fewer after it"},
+		"promote":                {Calls: 19, Budget: 600 * time.Millisecond, Over: "the signed promote's own reads and writes, one after another, inside release.PromoteOnLadder: on flagship 470 ms before this branch, one read fewer after it"},
 		"config put":             {Calls: 10, Budget: perfWriteBudget},
-		"instances-manifest put": {Calls: 6, Budget: perfWriteBudget},
+		"instances-manifest put": {Calls: 7, Budget: perfWriteBudget},
 	}
 }
 
@@ -381,4 +387,76 @@ func TestPerfWriteRoutesMeetTheBudget(t *testing.T) {
 		}
 	}
 	t.Logf("door\tS3\ttime\tbudget\n%s", strings.Join(table, "\n"))
+	t.Run("claim instance create", perfClaimInstanceCreate)
+}
+
+// The original write fixture uses lifetimes with HostClaim off. Exercise
+// the claim protocol through its real S3 store too, including completion.
+func perfClaimInstanceCreate(t *testing.T) {
+	lat := &perfLatency{S3Delay: 25 * time.Millisecond}
+	cx := newClaimCaseWith(t, func(cfg *Config) {
+		raw := cfg.Releases.(*claimRawStore)
+		cfg.Releases = fixtureS3Store(t, raw.inner, lat, nil)
+	})
+	if !cx.srv.cfg.HostClaim || cx.srv.cfg.HostClaimOps == nil {
+		t.Fatal("claim create budget is measuring the legacy path")
+	}
+	enableInstances(t, cx.consoleFixture, "titogo", titoManifest())
+	var bodyEnd atomic.Pointer[time.Time]
+	cx.srv.cliBodyWrap = func(r *http.Request) io.ReadCloser {
+		return &bodyEndStamp{ReadCloser: r.Body, want: r.ContentLength, at: &bodyEnd}
+	}
+	t.Cleanup(func() { cx.srv.cliBodyWrap = nil })
+	var times []time.Duration
+	most := 0
+	for n := 0; n < 4; n++ {
+		recorder := recordS3(lat, nil)
+		lat.Enable(true)
+		host := fmt.Sprintf("perf%d.go.tito.io", n)
+		code, _, body := rawReq(t, http.MethodPost, cx.ts.URL+"/api/cli/apps/bab/titogo/instances", cx.bearer,
+			fmt.Sprintf(`{"host":%q,"region":"ie","channel":"edge"}`, host))
+		end := time.Now()
+		lat.Enable(false)
+		if code != http.StatusCreated && code != http.StatusAccepted {
+			t.Fatalf("claim create #%d: %d %s", n, code, body)
+		}
+		readAt := bodyEnd.Swap(nil)
+		if readAt == nil {
+			t.Fatal("claim create did not consume its body")
+		}
+		if n > 0 {
+			times = append(times, end.Sub(*readAt))
+		}
+		requests := recorder.all()
+		most = max(most, len(requests))
+		if len(requests) > 107 {
+			t.Errorf("claim create #%d: %d S3 requests, budget 107", n, len(requests))
+		}
+		configReads := 0
+		for _, q := range requests {
+			if q.Method == http.MethodGet && q.Key == appconfig.Key(cx.sqid, "titogo") {
+				configReads++
+			}
+		}
+		if configReads != 1 {
+			t.Errorf("claim create #%d: %d default-config GETs, want 1", n, configReads)
+		}
+		if _, err := provision.GetRecord(context.Background(), cx.rel, cx.sqid, "titogo", host); err != nil {
+			t.Fatalf("claim create #%d did not publish its record: %v", n, err)
+		}
+	}
+	slices.Sort(times)
+	// P9 baseline: 107 requests and 3.50s at 25ms/S3, including claim
+	// registration, ownership/record effects and completion. This is a
+	// separate protocol budget; the claims-off limits above stay unchanged.
+	median := times[len(times)/2]
+	budget := 4 * time.Second
+	if median > budget {
+		if perfEnforce() {
+			t.Errorf("claim create: median %s ms after the body, budget %v", ms(median), budget)
+		} else {
+			t.Logf("(not enforced locally) claim create: median %s ms after the body, budget %v", ms(median), budget)
+		}
+	}
+	t.Logf("claim instance create: %d S3 at most, median %s ms after the body, budget %v", most, ms(median), budget)
 }

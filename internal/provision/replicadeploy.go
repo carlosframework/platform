@@ -30,7 +30,7 @@ func SetRecordReplicaRelease(ctx context.Context, s release.Store, id replicas.I
 				return errRecordUnchanged
 			}
 			c := rec.Coordinator
-			if c == nil || c.Term != next.Term || !time.Now().Before(c.ExpiresAt) || (rec.FleetBox != "" && rec.FleetBox != c.Box) || (rec.FleetBox == "" && len(rec.Region) >= 6 && rec.Region[:6] == "fleet/") {
+			if c == nil || c.Term != next.Term || !time.Now().Before(c.ExpiresAt) || (rec.ReplicaAssignment != nil && ReplicaCoordinatorBox(rec, time.Now()) != c.Box) || (rec.ReplicaAssignment == nil && ((rec.FleetBox != "" && rec.FleetBox != c.Box) || (rec.FleetBox == "" && len(rec.Region) >= 6 && rec.Region[:6] == "fleet/"))) {
 				return replicas.ErrFenced
 			}
 			revision := uint64(0)

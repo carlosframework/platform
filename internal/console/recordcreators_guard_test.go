@@ -62,6 +62,10 @@ func TestEveryInstanceRecordCreatorIsUnderTheAccountLock(t *testing.T) {
 		server + "finishClaimCreate": {
 			server + "handleAPIInstanceCreate": 1,
 			server + "handleAPISidecarCreate":  1, // sidecar record, no instance escrow
+			server + "finishCopiesClaimCreate": 1, // private-storage completion, account lock still held
+		},
+		server + "finishCopiesClaimCreate": {
+			server + "handleAPIInstanceCreate": 1,
 		},
 		server + "recoverAllocationLocked": {
 			server + "recoverLifetimes": 1,
@@ -87,6 +91,7 @@ var unguardedReplicaValue = p.CreateRecordReplica
 var unguardedSeedValue = (*Server).createSeedRecord
 var unguardedFromValue = (*Server).beginFrom
 var unguardedImportValue = (*Server).beginImport
+var unguardedCopiesFinishValue = (*Server).finishCopiesClaimCreate
 `)}}
 	pkgs, err := packages.Load(cfg, "./...")
 	if err != nil {
@@ -156,6 +161,7 @@ var unguardedImportValue = (*Server).beginImport
 		"package level -> " + server + "createSeedRecord",
 		"package level -> " + server + "beginFrom",
 		"package level -> " + server + "beginImport",
+		"package level -> " + server + "finishCopiesClaimCreate",
 	}
 	slices.Sort(negative)
 	slices.Sort(wantNegative)

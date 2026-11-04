@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -34,7 +35,14 @@ func (s *Server) replicaFleetRecord(r *http.Request) (*provision.Record, string,
 		return nil, "", false
 	}
 	rec, _, err := s.readRecord(r.Context(), account, app, host)
-	if err != nil || rec == nil || rec.Retired || rec.Region != "fleet/"+fleet || rec.FleetBox != box {
+	if err != nil || rec == nil || rec.Retired || rec.Region != "fleet/"+fleet {
+		return nil, "", false
+	}
+	if a := rec.ReplicaAssignment; a != nil {
+		if !a.Contains(box) && !slices.Contains(a.Retiring, box) && !(rec.Coordinator != nil && rec.Coordinator.Box == box) {
+			return nil, "", false
+		}
+	} else if rec.FleetBox != box {
 		return nil, "", false
 	}
 	return rec, box, true
@@ -57,6 +65,7 @@ func (s *Server) handleReplicaCoordinator(w http.ResponseWriter, r *http.Request
 	}
 	var req struct {
 		Incarnation string `json:"incarnation"`
+		Revision    uint64 `json:"revision,omitempty"`
 		replicas.CoordinatorChange
 	}
 	if !replicaPayload(r, &req) || req.Box != "" && req.Box != box {
@@ -68,9 +77,19 @@ func (s *Server) handleReplicaCoordinator(w http.ResponseWriter, r *http.Request
 	var result *provision.Record
 	unauthorized := false
 	err := s.withRecordLock(id.Account, id.App, func() error {
-		if _, _, ok := s.replicaFleetRecord(r); !ok {
+		current, _, ok := s.replicaFleetRecord(r)
+		if !ok {
 			unauthorized = true
 			return replicas.ErrFenced
+		}
+		if req.Op == "retired" {
+			a := current.ReplicaAssignment
+			if a == nil || !slices.Contains(a.Retiring, box) || a.Revision != req.Revision {
+				return replicas.ErrFenced
+			}
+			var err error
+			result, err = provision.RecordReplicaRetired(r.Context(), s.cfg.Releases, id, req.Revision, box)
+			return err
 		}
 		var err error
 		result, err = provision.SetRecordCoordinator(r.Context(), s.cfg.Releases, id, req.CoordinatorChange, time.Now())
@@ -100,6 +119,11 @@ func (s *Server) handleReplicaCoordinator(w http.ResponseWriter, r *http.Request
 	}
 	if req.Op != "renew" {
 		s.bumpSerial(r.Context())
+	}
+	if req.Op == "retired" {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(result.ReplicaAssignment)
+		return
 	}
 	remaining := time.Until(result.Coordinator.ExpiresAt).Milliseconds()
 	if remaining < 0 {

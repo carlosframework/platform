@@ -276,6 +276,11 @@ func (w *runsWorker) pickupOwned(ctx context.Context, rec provision.Record, rt r
 		}
 		return
 	}
+	if err := recheckReplicaPickup(ctx, w.launch, rt); err != nil {
+		sink.close()
+		w.forget(id)
+		return
+	}
 	if !w.dutyStillOwned(ctx, rt) {
 		sink.close()
 		w.forget(id)

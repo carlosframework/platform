@@ -463,6 +463,11 @@ func (b *ExecBackend) StartCmd(ctx context.Context, rt registry.Route, spec CmdS
 	if err := b.writeLaunch(p, role, rt.Host, argv, childEnv(vars)); err != nil {
 		return fail(err)
 	}
+	if rt.FleetBoxes != "" {
+		if err := runExecGate(ctx); err != nil {
+			return fail(err)
+		}
+	}
 	if err := askTenantAdmission(ctx); err != nil {
 		return fail(err)
 	}

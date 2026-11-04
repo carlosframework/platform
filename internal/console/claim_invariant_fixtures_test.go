@@ -2275,6 +2275,10 @@ var claimFixtures = map[string]claimFixture{
 		apps: claimRefs("bab/titogo"),
 		do:   claimAPI(http.MethodPut, "/api/cli/apps/bab/titogo/sidecars-manifest", `{}`),
 	}},
+	"route PUT /api/cli/apps/{account}/{app}/copies": {door: &claimDoor{
+		apps: claimRefs("bab/titogo"),
+		do:   claimAPI(http.MethodPut, "/api/cli/apps/bab/titogo/copies", `{"copies":1}`),
+	}},
 	"route PUT /api/cli/apps/{account}/{app}/swap": {door: &claimDoor{
 		apps: claimRefs("bab/titogo"),
 		do:   claimAPI(http.MethodPut, "/api/cli/apps/bab/titogo/swap", `{"swap":"hold"}`),

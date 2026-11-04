@@ -177,8 +177,13 @@ func pauseNth(t *testing.T, op, key string, nth int32) (*pauseGate, func(string,
 			return nil
 		}
 		close(p.entered)
-		<-p.release
-		return nil
+		select {
+		case <-p.release:
+			return nil
+		case <-time.After(10 * time.Second):
+			t.Errorf("timed out releasing paused %s on %s", op, key)
+			return errors.New("paused bucket operation timed out")
+		}
 	}
 }
 
@@ -231,7 +236,16 @@ func turnLifetimesOn(t *testing.T, srv *Server, clock *lifetimesClock) {
 // lifetimes on from its own start.
 func (l ltOn) restart(t *testing.T) *Server {
 	t.Helper()
-	srv, err := NewServer(l.fx.srv.cfg, l.fx.st)
+	var path string
+	if err := l.fx.st.db.QueryRow(`SELECT file FROM pragma_database_list WHERE name = 'main'`).Scan(&path); err != nil {
+		t.Fatal(err)
+	}
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	srv, err := NewServer(l.fx.srv.cfg, st)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1166,6 +1180,9 @@ func TestLateSlotWriteDoesNotAbandonTheAllocation(t *testing.T) {
 				// about to write: the original write lands first.
 				gate.open()
 				waitForSignal(t, landed, "the original slot write")
+				// Let the original writer claim the record pause before
+				// recovery can reach that same hook.
+				waitForSignal(t, recGate.entered, "the original record write")
 			}
 			return nil
 		}, hook, recHook))
@@ -1356,11 +1373,20 @@ func TestAllocationBoundToAppLifetime(t *testing.T) {
 		go func() { code, _ := l.create(t, ltOne); answered <- code }()
 		waitForSignal(t, gate.entered, "the first console's record write")
 		second := l.restart(t)
-		recreateShop(t, l)
+		// The other process has its own name locks over the same database.
+		other := l
+		fx := *l.fx
+		fx.st = second.store
+		other.fx = &fx
+		recreateShop(t, other)
 		recoverOn(t, second)
 		requireCancelled(t, l, ltOne, true)
 		gate.open() // the outstanding record write lands under the retired slot
-		<-answered
+		select {
+		case <-answered:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the outstanding create did not finish")
+		}
 		raw, _ := rawOf(t, l.fx.rel, ltApp, ltOne)
 		if raw == nil {
 			t.Fatal("the late write did not land")

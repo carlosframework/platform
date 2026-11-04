@@ -239,7 +239,10 @@ func TestPlaceWaitsForACreateInFlight(t *testing.T) {
 		entered: make(chan struct{}), release: make(chan struct{})}
 	fx.srv.cfg.Releases = gate
 	created := make(chan error, 1)
-	go func() { created <- fx.srv.createRecordMarked(context.Background(), rootfsCreateRecord(fx.sqid)) }()
+	go func() {
+		_, err := fx.srv.createRecordMarked(context.Background(), rootfsCreateRecord(fx.sqid))
+		created <- err
+	}()
 	waitForSignal(t, gate.entered, "the rootfs record's create")
 	placeWaiting := make(chan struct{})
 	appLockWaits(t, fx.sqid, placeWaiting)
@@ -286,7 +289,10 @@ func TestACreateWaitsForAPlaceInFlight(t *testing.T) {
 		switch n {
 		case 1: // the place's check, under its lock
 			appLockWaits(t, fx.sqid, createWaiting)
-			go func() { created <- fx.srv.createRecordMarked(context.Background(), rootfsCreateRecord(fx.sqid)) }()
+			go func() {
+				_, err := fx.srv.createRecordMarked(context.Background(), rootfsCreateRecord(fx.sqid))
+				created <- err
+			}()
 		case 2: // the place's walk: the create is waiting, or (without the lock) done
 			select {
 			case <-createWaiting:

@@ -283,6 +283,14 @@ func (s *Server) shipRootfsParts(w http.ResponseWriter, r *http.Request, mr *mul
 		if refuseAssetsConflict(w, existing.Assets, meta.Assets, ver) {
 			return
 		}
+		// A reship publishes no manifest. Check a hibernating release under
+		// a short hold, then release before any assets backfill.
+		_, done, err := s.copiesShipManifestGate(acct)(ctx, existing)
+		if err != nil {
+			writeCopiesRefusal(w, err)
+			return
+		}
+		done()
 		// The binary path's re-ship short-circuit: the stored folders are
 		// echoed and the backfill runs again, so a re-ship finishes one that
 		// failed part way.
@@ -300,7 +308,10 @@ func (s *Server) shipRootfsParts(w http.ResponseWriter, r *http.Request, mr *mul
 		jsonError(w, ref.Status, ref.Msg)
 		return
 	}
-	if err := release.ShipSpooled(ctx, s.cfg.Releases, acct.Sqid, m, map[string]string{release.RootfsArtifactKey: spool}); err != nil {
+	if err := release.ShipSpooled(ctx, s.cfg.Releases, acct.Sqid, m, map[string]string{release.RootfsArtifactKey: spool}, s.copiesShipManifestGate(acct)); err != nil {
+		if writeCopiesRefusal(w, err) {
+			return
+		}
 		log.Printf("console: api ship %s %s (rootfs): %v", app, ver, err)
 		if shipKindRefusedAtPublication(w, err) {
 			return
@@ -367,7 +378,9 @@ func (s *Server) fixFirstRootfsKind(ctx context.Context, acct *Account, m *relea
 // fixFirstRootfsKindLocked is fixFirstRootfsKind's part under the app
 // lock: the recheck, the count and the marker, nothing else.
 func (s *Server) fixFirstRootfsKindLocked(ctx context.Context, acct *Account, m *release.Manifest) (*doorRefusal, error) {
-	defer s.lockApp(acct.Sqid, m.App)()
+	if held, ok := ctx.Value(copiesHeldKey{}).(copiesHeld); !ok || held != (copiesHeld{acct.ID, m.App}) {
+		defer s.lockApp(acct.Sqid, m.App)()
+	}
 	// Another first ship may have fixed the kind while this one waited.
 	switch info, err := release.EstablishedKind(ctx, s.cfg.Releases, acct.Sqid, m.App); {
 	case err != nil:

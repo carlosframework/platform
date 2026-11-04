@@ -2767,6 +2767,12 @@ func (a *Service) doWakeOnce(ctx context.Context, e *actEntry) (*wokenInstance, 
 		return w, errStorageDeclaration
 	}
 
+	// P14 admits set rows without a manifest read. Only the verified stateless
+	// branch above may execute them; refuse a stateful selection before taking
+	// a database lease or clearing the row's declarative stateless hint.
+	if rt.FleetBoxes != "" {
+		return w, ErrFenced
+	}
 	rt.Stateless = false
 	// 1. The lease first: everything after this line is done as the prefix's
 	// single writer. Contention is not retried here — on one box it means a

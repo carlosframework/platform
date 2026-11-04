@@ -360,6 +360,7 @@ route POST /billing/webhook
 route POST /fleet/store/{account}/{decision}
 route POST /invite/{token}
 route PUT /api/cli/apps/{account}/{app}/config
+route PUT /api/cli/apps/{account}/{app}/copies
 route PUT /api/cli/apps/{account}/{app}/domains/{host}/paths
 route PUT /api/cli/apps/{account}/{app}/domains/{host}/placements
 route PUT /api/cli/apps/{account}/{app}/email/events/push

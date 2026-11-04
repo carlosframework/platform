@@ -173,6 +173,10 @@ func localCopyNames(dir, base string) (present []string, data bool, err error) {
 // .partial directory (which counts as set aside) and fails the wake.
 // Nothing is ever removed. An unlabelled row is not touched.
 func (b *ExecBackend) reconcileAssignment(rt registry.Route, dbPath string) error {
+	// Refuse set projections here; only the verified stateless launch path may bypass the database rules.
+	if rt.FleetBoxes != "" {
+		return ErrFenced
+	}
 	if rt.Assigned == "" {
 		return nil
 	}
@@ -330,6 +334,10 @@ func (b *ExecBackend) supersede(host, dir string, names []string) (string, error
 // Every start path on a fleet box that would boot without a restored or
 // kept copy calls it (TestEveryFreshBootPathConsultsTheRule).
 func (b *ExecBackend) startAllowed(rt registry.Route, haveLocal, restored bool) error {
+	// Refuse set projections here; only the verified stateless launch path may bypass the database rules.
+	if rt.FleetBoxes != "" {
+		return ErrFenced
+	}
 	if rt.Assigned == "" || restored {
 		return nil
 	}
@@ -380,6 +388,10 @@ func (b *ExecBackend) startAllowed(rt registry.Route, haveLocal, restored bool) 
 // write that fails fails the wake, before anything runs. An unlabelled row
 // writes nothing; HA hosts never reach it (restoreHA).
 func (b *ExecBackend) establishAssignment(rt registry.Route, dbPath string) error {
+	// Refuse set projections here; only the verified stateless launch path may bypass the database rules.
+	if rt.FleetBoxes != "" {
+		return ErrFenced
+	}
 	if rt.Assigned == "" {
 		return nil
 	}

@@ -90,7 +90,7 @@ func TestDemoZoneRecordCreators(t *testing.T) {
 				if lifetime {
 					_, err = s.createRecordWithLifetime(t.Context(), rec, "life")
 				} else {
-					err = s.createRecordMarked(t.Context(), rec)
+					_, err = s.createRecordMarked(t.Context(), rec)
 				}
 				var refusal *hostsUsedError
 				if !errors.As(err, &refusal) || refusal.ref.Msg != demoCopy["DEMO-POLICY"] {
@@ -280,7 +280,7 @@ func TestDemoZoneDescriptorDoesNotAuthorizeCreate(t *testing.T) {
 	}
 	// Even the exact signed identity cannot grant an ordinary caller access.
 	for _, create := range []func() error{
-		func() error { return s.createRecordMarked(t.Context(), *rec) },
+		func() error { _, err := s.createRecordMarked(t.Context(), *rec); return err },
 		func() error { _, err := s.createRecordWithLifetime(t.Context(), *rec, j.Lifetime); return err },
 		func() error { return s.createSeedRecord(t.Context(), seedCreate{}, *rec) },
 	} {

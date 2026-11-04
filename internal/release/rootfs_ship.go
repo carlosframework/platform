@@ -363,12 +363,17 @@ func IsRootfsArtifactKey(key string) bool {
 		ValidAccount(p[1]) && ValidApp(p[2]) && ValidVersion(p[4])
 }
 
+// ManifestGate admits the small manifest publication after artifact upload.
+// Its returned context bounds publication and its release function runs after
+// the immutable manifest write. Callers without a gate retain the old path.
+type ManifestGate func(context.Context, *Manifest) (context.Context, func(), error)
+
 // claimRawShipSpooled is claimRawShip over files on disk, for an image too
 // large to hold in memory: paths maps each artifact key to a local file.
 // The same checks, then each file hashed and sized by streaming it once,
 // the kind established before the first write, each artifact streamed
 // create-only, and the manifest last.
-func claimRawShipSpooled(ctx context.Context, s Store, acct string, m Manifest, paths map[string]string) error {
+func claimRawShipSpooled(ctx context.Context, s Store, acct string, m Manifest, paths map[string]string, gates ...ManifestGate) error {
 	if !ValidAccount(acct) {
 		return fmt.Errorf("ship: invalid account %q", acct)
 	}
@@ -414,6 +419,14 @@ func claimRawShipSpooled(ctx context.Context, s Store, acct string, m Manifest, 
 	raw, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return err
+	}
+	for _, gate := range gates {
+		var done func()
+		ctx, done, err = gate(ctx, &m)
+		if err != nil {
+			return err
+		}
+		defer done()
 	}
 	if err := putImmutableManifest(ctx, s, acct, &m, raw); err != nil {
 		return fmt.Errorf("ship: manifest: %w", err)

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"log"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -89,7 +90,7 @@ func TestWriteFleetBindingRoundTrips(t *testing.T) {
 	if err := json.Unmarshal(body, &got); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if got != b {
+	if !reflect.DeepEqual(got, b) {
 		t.Fatalf("round-tripped binding = %+v, want %+v", got, b)
 	}
 }

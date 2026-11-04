@@ -619,13 +619,18 @@ func (s *Server) handleAPIFleetDetachBox(w http.ResponseWriter, r *http.Request)
 		jsonError(w, http.StatusConflict, msgDetachNotDrained(fleet.Name, label))
 		return
 	}
+	warnings := s.replicaDetachWarnings(r.Context(), fleet.Name, label)
 	if err := reg.SetFleetBoxStatus(fleet.Name, label, "detached"); err != nil {
 		log.Printf("console: fleet detach %s/%s/%s: %v", acct.Sqid, fleet.Name, label, err)
 		jsonError(w, http.StatusInternalServerError, "could not detach the box — try again")
 		return
 	}
 	s.audit(acct, fleet.Name, addr, "fleet-detach-box", "detached "+fleet.Name+"/"+label+" (cli)")
-	writeJSON(w, http.StatusOK, map[string]any{})
+	reply := map[string]any{}
+	if len(warnings) > 0 {
+		reply["warnings"] = warnings
+	}
+	writeJSON(w, http.StatusOK, reply)
 }
 
 // handleAPIFleetDrainBox answers `carlos fleets drain`: the first of the two
@@ -1638,13 +1643,15 @@ func (s *Server) handleFleetDetachBoxPage(w http.ResponseWriter, r *http.Request
 		back("err", msgDetachNotDrainedPage(fleet.Name, label))
 		return
 	}
+	warnings := s.replicaDetachWarnings(r.Context(), fleet.Name, label)
 	if err := reg.SetFleetBoxStatus(fleet.Name, label, "detached"); err != nil {
 		log.Printf("console: fleet detach %s/%s/%s: %v", acct.Sqid, fleet.Name, label, err)
 		back("err", "Could not detach the box — try again.")
 		return
 	}
 	s.audit(acct, fleet.Name, addr, "fleet-detach-box", "detached "+fleet.Name+"/"+label+" (console)")
-	back("ok", "Detached "+fleet.Name+"/"+label+".")
+	confirmation := "Detached " + fleet.Name + "/" + label + "."
+	back("ok", strings.Join(append([]string{confirmation}, warnings...), "\n"))
 }
 
 // handleFleetTagBoxPage answers the owner's "Tag" form: the same full-replace

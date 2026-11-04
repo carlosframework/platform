@@ -69,3 +69,31 @@ func (s *Server) lockApp(sqid, app string) func() {
 		unlock()
 	}
 }
+
+// tryLock avoids reversing app-before-fleet order in a background pass.
+// A busy app is retried on the existing fleet pass.
+func (l *keyedLocks) tryLock(key string) (func(), bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.m == nil {
+		l.m = make(map[string]*keyedLock)
+	}
+	e := l.m[key]
+	if e == nil {
+		e = &keyedLock{}
+		l.m[key] = e
+	}
+	if !e.mu.TryLock() {
+		return nil, false
+	}
+	e.refs++
+	return func() {
+		e.mu.Unlock()
+		l.mu.Lock()
+		e.refs--
+		if e.refs == 0 {
+			delete(l.m, key)
+		}
+		l.mu.Unlock()
+	}, true
+}

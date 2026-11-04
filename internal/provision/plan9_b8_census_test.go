@@ -53,7 +53,7 @@ var censusMethods = map[string]bool{
 // typed-record-writer touchpoint. Keep these names aligned with the APIs above.
 var (
 	censusKeySuffixes = []string{"recordkey", "recordsprefix", "sidecarsprefix", "sidecarkey", "sidecarmanifestkey", "writerecord", "sequencedrecord"}
-	censusKeyExact    = map[string]bool{"createrecord": true, "updaterecord": true, "setrecordregion": true, "setrecordmove": true, "setrecordrun": true, "setrecordinteractive": true, "setrecordseed": true, "setrecordfleetbox": true, "setrecordcoordinator": true, "setrecordreplicarelease": true, "setrecordassetgen": true, "mintrecordassetgen": true, "createsidecarrecord": true, "claimrawupdaterecord": true}
+	censusKeyExact    = map[string]bool{"createrecord": true, "updaterecord": true, "setrecordregion": true, "setrecordmove": true, "setrecordrun": true, "setrecordinteractive": true, "setrecordseed": true, "setrecordfleetbox": true, "setrecordcoordinator": true, "setrecordreplicarelease": true, "setrecordreplicaassignment": true, "recordreplicaretired": true, "clearrecordreplicaassignment": true, "haltrecordreplicadeploy": true, "setrecordassetgen": true, "mintrecordassetgen": true, "createsidecarrecord": true, "claimrawupdaterecord": true}
 	censusLitWords    = []string{"instances", "sidecars"}
 )
 
@@ -366,7 +366,7 @@ func TestPlan9B8RecordWriteCensus(t *testing.T) {
 	if len(got) < 100 {
 		t.Fatalf("census found only %d units under %s; the walk is broken", len(got), root)
 	}
-	inventory := demoWriteCensusInventory()
+	inventory := statelessPlacementWriteCensusInventory()
 	problems := append(censusDiff(inventory, got), censusPolicy(inventory)...)
 	if len(problems) > 0 {
 		t.Fatalf("record-write census rejected %d site(s); update the explicit inventory only after reviewing the source:\n  %s", len(problems), strings.Join(problems, "\n  "))
@@ -422,6 +422,10 @@ func Reviewed(ctx context.Context, s Store, k string) error {
 		{"box callsite", base + "\nfunc Box(ctx context.Context, s Store, k string, b []byte) { provision.WriteRecord(ctx, s, k, nil, b, \"\") }\n", "unlisted site x.go:Box [key:WriteRecord]"},
 		{"typed writer callsite", base + "\nfunc Typed(ctx context.Context, s Store) { provision.SetRecordMove(ctx, s, \"a\", \"b\", \"c\", nil) }\n", "unlisted site x.go:Typed [key:SetRecordMove]"},
 		{"fleet box writer callsite", base + "\nfunc Boxed(ctx context.Context, s Store) { provision.SetRecordFleetBox(ctx, s, \"a\", \"b\", \"c\", provision.FleetBoxExpect{}, \"pi-1\", time.Time{}) }\n", "unlisted site x.go:Boxed [key:SetRecordFleetBox]"},
+		{"assignment writer callsite", base + "\nfunc Assigned() { provision.SetRecordReplicaAssignment() }\n", "unlisted site x.go:Assigned [key:SetRecordReplicaAssignment]"},
+		{"clear assignment callsite", base + "\nfunc Cleared() { provision.ClearRecordReplicaAssignment() }\n", "unlisted site x.go:Cleared [key:ClearRecordReplicaAssignment]"},
+		{"halt deploy callsite", base + "\nfunc Halted() { provision.HaltRecordReplicaDeploy() }\n", "unlisted site x.go:Halted [key:HaltRecordReplicaDeploy]"},
+		{"retirement writer callsite", base + "\nfunc Retired() { provision.RecordReplicaRetired() }\n", "unlisted site x.go:Retired [key:RecordReplicaRetired]"},
 		{"record path literal", base + "\nfunc Lit(h string) string { return \"apps/a/b/instances/\" + h + \".json\" }\n", "unlisted site x.go:Lit [lit:instances]"},
 		{"sidecar path literal", base + "\nconst sidecarDir = \"sidecars\"\n", "unlisted site x.go:const sidecarDir [lit:sidecars]"},
 		{"reflective name", base + "\nfunc Reflect(v any) { _ = reflect.ValueOf(v).MethodByName(\"Put\") }\n", "unlisted site x.go:Reflect [str:Put]"},

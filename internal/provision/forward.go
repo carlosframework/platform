@@ -40,6 +40,7 @@ func forwardRowFor(rec Record) registry.Route {
 		FleetLabel:  rec.FleetBox,
 		FleetBox:    rec.FleetBox,
 	}
+	projectReplicaAssignment(&rt, rec)
 	stampDemoRoute(&rt, rec)
 	return rt
 }
@@ -52,6 +53,8 @@ func forwardRowFor(rec Record) registry.Route {
 // registry watcher).
 func forwardCurrent(existing, want registry.Route) bool {
 	return existing.DemoID == want.DemoID && existing.DemoHost == want.DemoHost && existing.DemoLifetime == want.DemoLifetime && existing.DemoExpiresAt == want.DemoExpiresAt && existing.InertForward() &&
+		existing.FleetBoxes == want.FleetBoxes && existing.Copies == want.Copies && existing.ReplicaRevision == want.ReplicaRevision && existing.ReplicaIncarnation == want.ReplicaIncarnation && (want.FleetBoxes == "" || existing.Stateless == want.Stateless) &&
+		(want.FleetBoxes == "" || existing.FleetBox == "") &&
 		existing.Status == want.Status &&
 		existing.Provisioned == want.Provisioned &&
 		existing.Slug == want.Slug &&

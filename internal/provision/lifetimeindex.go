@@ -134,6 +134,12 @@ func (x *LifetimeIndex) ReplicaRecord(host string) (Record, bool) {
 
 func replicaRecordSnapshot(rec Record) Record {
 	snapshot := Record{Account: rec.Account, App: rec.App, Host: rec.Host, CreatedAt: rec.CreatedAt, HA: rec.HA}
+	if rec.ReplicaAssignment != nil {
+		a := *rec.ReplicaAssignment
+		a.Boxes = append([]string(nil), a.Boxes...)
+		a.Retiring = append([]string(nil), a.Retiring...)
+		snapshot.ReplicaAssignment = &a
+	}
 	if rec.Coordinator != nil {
 		c := *rec.Coordinator
 		snapshot.Coordinator = &c

@@ -23,9 +23,9 @@ func Ship(ctx context.Context, s Store, acct string, m Manifest, files map[strin
 // ShipSpooled is claimRawShipSpooled under the app mutation of the
 // manifest's app: Ship for artifacts on disk (paths maps each artifact key to
 // a local file), each streamed into the bucket rather than held in memory.
-func ShipSpooled(ctx context.Context, s Store, acct string, m Manifest, paths map[string]string) error {
+func ShipSpooled(ctx context.Context, s Store, acct string, m Manifest, paths map[string]string, gates ...ManifestGate) error {
 	return WithAppMutation(ctx, s, acct, m.App, "release.ShipSpooled", func(ctx context.Context) error {
-		return claimRawShipSpooled(ctx, s, acct, m, paths)
+		return claimRawShipSpooled(ctx, s, acct, m, paths, gates...)
 	})
 }
 

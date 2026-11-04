@@ -86,7 +86,8 @@ func (s *Server) createSeedRecord(ctx context.Context, c seedCreate, rec provisi
 		_, err := s.createRecordWithLifetime(ctx, rec, c.lifetime)
 		return err
 	}
-	return s.createRecordMarked(ctx, rec)
+	_, err := s.createRecordMarked(ctx, rec)
+	return err
 }
 
 // seedCommonRefusal is both seed doors' shape rule: an ordinary instance.

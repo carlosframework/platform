@@ -5391,19 +5391,25 @@ func (s *apiSession) tagFleetBox(ctx context.Context, a apiAcct, fleet, label, t
 // (handleAPIFleetDetachBox). `carlos fleets detach-box`. terminated confirms
 // the box's machine is gone, which a box that has run instances needs
 // (managed fleets 1b, rule 5).
-func (s *apiSession) detachFleetBox(ctx context.Context, a apiAcct, fleet, label string, terminated bool) error {
+func (s *apiSession) detachFleetBox(ctx context.Context, a apiAcct, fleet, label string, terminated bool) ([]string, error) {
 	in := struct {
 		Terminated bool `json:"terminated,omitempty"`
 	}{terminated}
 	status, body, err := s.postJSON(ctx,
 		fleetPath(a, "/"+url.PathEscape(fleet)+"/boxes/"+url.PathEscape(label)+"/detach"), in)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if status != http.StatusOK {
-		return apiErrorFromBody(status, body)
+		return nil, apiErrorFromBody(status, body)
 	}
-	return nil
+	var out struct {
+		Warnings []string `json:"warnings"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, err
+	}
+	return out.Warnings, nil
 }
 
 // drainFleetBox asks the console to move every instance off a box and give
@@ -5824,4 +5830,23 @@ func (s *apiSession) envOwnership(ctx context.Context, path string, in map[strin
 		return apiEnvOwnership{}, fmt.Errorf("env: unreadable response: %w", err)
 	}
 	return out, nil
+}
+
+// setCopies uses the console's app-wide admission and echoes its requested count.
+func (s *apiSession) setCopies(ctx context.Context, a apiAcct, app string, n int, message string) (int, error) {
+	status, body, err := s.putJSON(ctx, apiPath(a, app, "/copies"), struct {
+		Copies  int    `json:"copies"`
+		Message string `json:"message,omitempty"`
+	}{n, message})
+	if err != nil {
+		return 0, err
+	}
+	if status != http.StatusOK {
+		return 0, apiErrorFromBody(status, body)
+	}
+	var out apiCopies
+	if err := json.Unmarshal(body, &out); err != nil {
+		return 0, fmt.Errorf(appsCopiesMismatch, n)
+	}
+	return out.Copies, nil
 }

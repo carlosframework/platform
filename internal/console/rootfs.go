@@ -90,6 +90,19 @@ func (e *statelessSelectionError) Error() string { return e.ref.Msg }
 // write, so a rollback or bake waiver cannot select an unchecked successor.
 func (s *Server) statelessSelectionGuard(ctx context.Context, acct, app, channel string) func(string) error {
 	return func(version string) error {
+		cfg, err := s.copiesDefault(ctx, acct, app)
+		if err != nil || cfg.explicit {
+			account := &Account{Sqid: acct}
+			if err == nil {
+				account, err = s.store.AccountBySqid(acct)
+				if err != nil || account == nil {
+					return &statelessSelectionError{copiesUnavailable()}
+				}
+			}
+			if ref := s.copiesPublicationRefusal(ctx, account, app, nil, version, false); ref != nil {
+				return &statelessSelectionError{ref}
+			}
+		}
 		if ref := s.statelessVersionRefusal(ctx, acct, app, channel, version); ref != nil {
 			return &statelessSelectionError{ref}
 		}

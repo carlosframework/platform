@@ -449,6 +449,18 @@ func (a *Service) runWorkerStart(ctx context.Context, wb RootfsWorkerBackend, e 
 		refused = true
 		return
 	}
+	if g.Stateless && rt.FleetBoxes != "" {
+		localGate := gate
+		gate = func() error {
+			if err := localGate(); err != nil {
+				return err
+			}
+			if err := a.routeCurrentUnderLease(ctx, rt, false); err != nil {
+				return err
+			}
+			return localGate()
+		}
+	}
 	p, err := wb.LaunchRootfsWorker(withExecGate(ctx, gate), rt, wk.name, g, web)
 	if err != nil {
 		if p == nil && !startMayHaveRun(nil, err) {

@@ -691,7 +691,11 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 			// then on — setting it any later is a data race.
 			svc.OnWake = fleetBindingHook(fleetStore, identity.Fleet, identity.Label)
 			if coordinator != nil {
-				armedStatelessBindings.Store(&statelessBindingPublisher{store: fleetStore, fleet: identity.Fleet, box: identity.Label, coordinator: coordinator})
+				publisher := &statelessBindingPublisher{store: fleetStore, fleet: identity.Fleet, box: identity.Label, coordinator: coordinator}
+				armedStatelessBindings.Store(publisher)
+				replicaWorker := newReplicaPlacementWorker(agentCtx, reg, svc, eb, publisher, os.Getenv("CARLOS_TUNNEL_URL"), os.Getenv("CARLOS_TUNNEL_TOKEN"), dd)
+				armedReplicaPlacement.Store(replicaWorker)
+				defer func() { armedReplicaPlacement.Store(nil); replicaWorker.close() }()
 				defer armedStatelessBindings.Store(nil)
 			}
 		}
@@ -2995,6 +2999,9 @@ func logSlow(what string, start time.Time, detail string) {
 //     proof wait the sweep left standing; other staged members clear their
 //     backoff state.
 func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
+	if worker := armedReplicaPlacement.Load(); worker != nil {
+		worker.tick()
+	}
 	if d.coordinator != nil {
 		d.coordinator.SignalTick()
 	}
@@ -3720,6 +3727,9 @@ func BoxProvisionConfig(reg *registry.Registry, getenv func(string) string, judg
 	// The process's one lifetime index, which the activator reads before
 	// every wake of a provisioned instance (region HA P1a).
 	cfg.Lifetimes = boxLifetimes
+	if worker := armedReplicaPlacement.Load(); worker != nil {
+		cfg.ReplicaObserved = worker.observe
+	}
 	if publisher := armedStatelessBindings.Load(); publisher != nil {
 		cfg.StatelessBinding = publisher.publish
 	}

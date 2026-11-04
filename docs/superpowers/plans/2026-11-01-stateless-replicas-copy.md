@@ -36,24 +36,24 @@ copy too. Internal wire enums are not an excuse to expose unreviewed text.
 
 | id | file | text | status |
 |---|---|---|---|
-| SR-2-C01 | apps_copies.go | number of copies of each instance, on distinct boxes of the app's fleet (default 1) | pending |
-| SR-2-C02 | internal/console/appcopies.go | copies must be a whole number of at least 1 | pending |
-| SR-2-C03 | internal/console/appcopies.go | <n> copies need <n> eligible boxes. this fleet has <available> | pending |
-| SR-2-C04 | internal/console/appcopies.go | more than one copy requires a stateless, always-on release on every instance. set --copies 1 before selecting this release | pending |
-| SR-2-C05 | internal/console/appcopies.go | copies above 1 need every fleet box and the console on <floor> or later. update them and try again | pending |
-| SR-2-C06 | internal/console/appcopies.go | could not check every instance, release and fleet box, so the copy count was left unchanged. try again | pending |
-| SR-2-C07 | internal/console/appcopies.go | more than one copy is available for platform-managed instances on an owned fleet only | pending |
-| SR-2-C08 | apps_copies.go | <app>: <n> copies requested for each instance | pending |
-| SR-2-C09 | apps_copies.go | the console did not confirm <n> copies, so the change could not be verified | pending |
-| SR-2-C10 | internal/console/replicaplacement.go | detaching <box> leaves <running> of <desired> copies available. the requested count stays <desired> | pending |
-| SR-2-C11 | internal/console/appcopies.go | copies are still stopping on other boxes. wait for that to finish before selecting a release with a local database | pending |
-| SR-2-C12 | internal/console/appcopies.go | this instance has an import or move in progress. finish it before changing the copy count | pending |
-| SR-2-C13 | apps_swap.go | usage: carlos apps set <app> [--copies <n>] [--swap overlap\|hold] [--swap-concurrency <n>] [--interactive on\|off] [--account <sqid\|name>] [--account-id <sqid>] [--console <origin>] [--egress-allow <ip,...>] [--size <size>] | pending |
-| SR-2-C14 | docs/site/cli.md | Set the count with carlos apps set shop --copies 2. Each instance of shop gets two copies on different eligible fleet boxes. The command refuses a count larger than the eligible fleet. | pending |
-| SR-2-C15 | docs/site/cli.md | If a box is lost or detached, the requested count stays the same. The platform uses a distinct spare when one is available, otherwise the app runs short until a suitable box returns. | pending |
-| SR-2-C16 | internal/console/appcopies.go | more than one copy requires overlap deploys. select an overlap-compatible release and app policy first | pending |
+| SR-2-C01 | apps_copies.go | number of copies for each instance on different boxes in the app's fleet (default 1) | approved by delegation (Luna pass, 2026-11-01); was: number of copies of each instance, on distinct boxes of the app's fleet (default 1) |
+| SR-2-C02 | internal/console/appcopies.go | copies must be a whole number of at least 1 | approved by delegation (Luna pass, 2026-11-01) |
+| SR-2-C03 | internal/console/appcopies.go | <n> copies need <n> eligible boxes. this fleet has <available> | approved by delegation (Luna pass, 2026-11-01) |
+| SR-2-C04 | internal/console/appcopies.go | more than one copy requires a stateless, always-on release. set --copies 1 before selecting this release | approved by delegation (Luna pass, 2026-11-01); was: more than one copy requires a stateless, always-on release on every instance. set --copies 1 before selecting this release |
+| SR-2-C05 | internal/console/appcopies.go | copies above 1 need every fleet box and the console on <floor> or later. update them and try again | approved by delegation (Luna pass, 2026-11-01) |
+| SR-2-C06 | internal/console/appcopies.go | could not check every instance, release and fleet box, so the copy count was left unchanged. try again | approved by delegation (Luna pass, 2026-11-01) |
+| SR-2-C07 | internal/console/appcopies.go | more than one copy is available for platform-managed instances on an owned fleet only | approved by delegation (Luna pass, 2026-11-01) |
+| SR-2-C08 | apps_copies.go | <app>: <n> copies requested for each instance | approved by delegation (Luna pass, 2026-11-01) |
+| SR-2-C09 | apps_copies.go | the console did not confirm <n> copies, so the change could not be verified | approved by delegation (Luna pass, 2026-11-01) |
+| SR-2-C10 | internal/console/replicaplacement.go | detaching <box> leaves <running> of <desired> copies available. the requested count stays <desired> | approved by delegation (Luna pass, 2026-11-01) |
+| SR-2-C11 | internal/console/appcopies.go | copies are still stopping on other boxes. wait for that to finish before selecting a release with a local database | approved by delegation (Luna pass, 2026-11-01) |
+| SR-2-C12 | internal/console/appcopies.go | this instance has an import or move in progress. finish it before changing the copy count | approved provisionally (Plan 2 controller ruling P3; Luna flag open for Paul) |
+| SR-2-C13 | apps_swap.go (a fragment: the first line of appsSetUsage) | usage: carlos apps set <app> [--copies <n>] [--swap overlap\|hold] [--swap-concurrency <n>] [--interactive on\|off] [--account <sqid\|name>] [--account-id <sqid>] [--console <origin>] [--egress-allow <ip,...>] [--size <size>] | approved by delegation (Luna pass, 2026-11-01) |
+| SR-2-C14 | docs/site/cli.md | Set the count with carlos apps set shop --copies 2. Each instance of shop gets two copies on different eligible fleet boxes. The command refuses a count larger than the eligible fleet. | approved by delegation (Luna pass, 2026-11-01) |
+| SR-2-C15 | docs/site/cli.md | If a box is lost or detached, the requested count stays the same. The platform uses a distinct spare when one is available, otherwise the app runs short until a suitable box returns. | approved by delegation (Luna pass, 2026-11-01) |
+| SR-2-C16 | internal/console/appcopies.go | more than one copy requires overlap deploys. select an overlap-compatible release and app policy first | approved provisionally (Plan 2 controller ruling P3; Luna flag open for Paul) |
 
-| SR-2-C17 | apps_swap.go | apps set: nothing to set. Pass --copies, --swap, --swap-concurrency, --egress-allow, --size or --interactive | pending |
+| SR-2-C17 | apps_swap.go | apps set: nothing to set. pass --copies, --swap, --swap-concurrency, --egress-allow, --size or --interactive | approved by delegation (Luna pass, 2026-11-01); was: apps set: nothing to set. Pass --copies, --swap, --swap-concurrency, --egress-allow, --size or --interactive |
 
 ## Plan 3: routing and health
 

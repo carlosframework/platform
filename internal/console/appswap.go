@@ -3,6 +3,7 @@ package console
 import (
 	"context"
 	"crypto/subtle"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -35,6 +36,7 @@ func (s *Server) handleAppSwap(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	s.captureCopiesAdmission(r, acct, app)
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)
 		http.Redirect(w, r, appSettingsURL(acct.Sqid, app, "general"), http.StatusSeeOther)
@@ -55,8 +57,13 @@ func (s *Server) handleAppSwap(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), configStoreTimeout)
 	defer cancel()
-	got, err := appconfig.SetSwapPolicy(ctx, s.cfg.Releases, acct.Sqid, app, swap, n)
+	got, err := s.setCopiesSwapPolicy(ctx, acct, app, swap, n)
 	if err != nil {
+		var selection *statelessSelectionError
+		if errors.As(err, &selection) {
+			back("err", selection.ref.Msg)
+			return
+		}
 		log.Printf("console: swap policy %s/%s: %v", acct.Sqid, app, err)
 		back("err", swapCopy.StoreFailed)
 		return

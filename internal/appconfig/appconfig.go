@@ -24,6 +24,8 @@ import (
 // Manifest holds every config var and secret an app has set, together so a
 // host materializes both with one bucket fetch.
 type Manifest struct {
+	// Copies belongs to the default bundle only; zero means one copy.
+	Copies int            `json:"copies,omitempty"`
 	Schema int            `json:"schema"` // 1
 	App    string         `json:"app"`
 	Vars   map[string]Var `json:"vars"`

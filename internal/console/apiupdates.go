@@ -322,6 +322,13 @@ func (s *Server) handleAPIUpdatesPolicy(w http.ResponseWriter, r *http.Request) 
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
+	ctx, copiesUnlock, copiesLockRef := s.beginCopiesMutation(ctx, acct, app)
+	if copiesLockRef != nil {
+		jsonError(w, copiesLockRef.Status, copiesLockRef.Msg)
+		return
+	}
+	defer copiesUnlock()
+
 	m, etag, err := provision.GetManifestETag(ctx, s.cfg.Releases, acct.Sqid, app)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
@@ -400,6 +407,10 @@ func (s *Server) handleAPIUpdatesPolicy(w http.ResponseWriter, r *http.Request) 
 	if next.InstanceControl != nil || next.DefaultUpdates != "" || next.DefaultMajor != nil {
 		p := next
 		out.Updates = &p
+	}
+	if ref := s.copiesChannelRefusal(ctx, acct, app, nextChannel); ref != nil {
+		jsonError(w, ref.Status, ref.Msg)
+		return
 	}
 	if err := provision.PutManifestIfMatch(ctx, s.cfg.Releases, acct.Sqid, app, out, etag); err != nil {
 		if errors.Is(err, release.ErrCASConflict) {

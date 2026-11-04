@@ -42,7 +42,7 @@ UPDATE routes SET fleet_box = ?
  WHERE host = ?
    AND region = 'fleet/' || ?
    AND kind <> 'sidecar'
-   AND fleet_label = ''
+   AND fleet_label = '' AND fleet_boxes = '' AND copies = 0 AND replica_revision = 0 AND replica_incarnation = ''
    AND EXISTS (SELECT 1 FROM fleet_boxes
                 WHERE fleet = ? AND label = ? AND status = 'active')`,
 		label, host, fleet, fleet, label)
@@ -105,7 +105,8 @@ var forwardShape = map[string]string{
 	"RateLimit": "declared", "Status": "declared", "Provisioned": "declared",
 	"CreatedAt": "declared", "FleetLabel": "declared", "Stateless": "declared",
 
-	"FleetBox": "binding",
+	"FleetBox":   "binding",
+	"FleetBoxes": "declared", "Copies": "declared", "ReplicaRevision": "declared", "ReplicaIncarnation": "declared",
 
 	"DNSStatus": "observational", "DNSCheckedAt": "observational", "CertExpiresAt": "observational",
 
@@ -200,7 +201,7 @@ var ForwardForbidden = []ForwardColumn{
 // forward row admits only an inert one; one that is not inert is served by
 // nobody and published by nobody.
 func (t Route) InertForward() bool {
-	return t.IsForward() &&
+	return t.IsForward() && t.ValidReplicaProjection() &&
 		t.Socket == "" &&
 		t.Addr == "" &&
 		t.Addrs == "" &&
@@ -303,7 +304,11 @@ var forwardKept = []forwardKeptColumn{
 	{"CreatedAt", "created_at", "routes.created_at"},
 	{"FleetLabel", "fleet_label", "excluded.fleet_label"},
 	{"Stateless", "stateless", "excluded.stateless"},
-	{"FleetBox", "fleet_box", "CASE WHEN excluded.fleet_label <> '' THEN excluded.fleet_label" +
+	{"FleetBoxes", "fleet_boxes", "excluded.fleet_boxes"},
+	{"Copies", "copies", "excluded.copies"},
+	{"ReplicaRevision", "replica_revision", "excluded.replica_revision"},
+	{"ReplicaIncarnation", "replica_incarnation", "excluded.replica_incarnation"},
+	{"FleetBox", "fleet_box", "CASE WHEN excluded.fleet_boxes <> '' THEN '' WHEN excluded.fleet_label <> '' THEN excluded.fleet_label" +
 		" WHEN routes.region = excluded.region THEN routes.fleet_box ELSE '' END"},
 	{"DNSStatus", "dns_status", "routes.dns_status"},
 	{"DNSCheckedAt", "dns_checked_at", "routes.dns_checked_at"},
@@ -362,6 +367,9 @@ func (r *Registry) PutForward(rt Route) error {
 	case !placed:
 		return fmt.Errorf("%w: PutForward(%q): region %q is not a fleet placement", ErrNotForward, rt.Host, rt.Region)
 	}
+	if !rt.ValidReplicaProjection() {
+		return ErrNotForward
+	}
 	if r.remote != nil {
 		_, err := r.remote.call(nil, remoteRequest{Method: "PutForward", TValue: rt}, nil)
 		return err
@@ -383,6 +391,10 @@ func (r *Registry) PutForward(rt Route) error {
 		FleetLabel:  rt.FleetLabel,
 		FleetBox:    rt.FleetLabel,
 		Stateless:   rt.Stateless,
+		FleetBoxes:  rt.FleetBoxes, Copies: rt.Copies, ReplicaRevision: rt.ReplicaRevision, ReplicaIncarnation: rt.ReplicaIncarnation,
+	}
+	if w.FleetBoxes != "" {
+		w.FleetBox, w.FleetLabel = "", ""
 	}
 	return r.inImmediateTx(func(tx txer) error {
 		var kind string

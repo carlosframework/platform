@@ -3,9 +3,12 @@ package registry
 import (
 	"context"
 	"encoding/json"
+	"github.com/carlosframework/platform/internal/replicas"
 )
 
 type remoteRequest struct {
+	Assignment        replicas.Assignment
+	ReplicaLife       string
 	HAJournal         haJournalRequest
 	Lifetime, Receipt string
 	Revision          uint64
@@ -359,6 +362,16 @@ func (r *Registry) dispatchRemote(ctx context.Context, q remoteRequest, callback
 		err = r.SetVersions(q.Host, q.Ver, q.Prev)
 	case "SetGoodBuild":
 		err = r.SetGoodBuild(q.Host, q.ExpectGood, q.NextGood)
+	case "ReplaceReplicaAssignment":
+		out.Changed, err = r.ReplaceReplicaAssignment(q.Observed, q.TValue)
+	case "ClearReplicaAssignment":
+		err = r.ClearReplicaAssignment(q.Observed, q.Host)
+	case "DeleteReplicaAssignment":
+		out.Changed, err = r.DeleteReplicaAssignment(q.Observed)
+	case "SeedReplicaAssignment":
+		err = r.SeedReplicaAssignment(q.Observed, q.ReplicaLife, q.Assignment)
+	case "SetReplicaAssignment":
+		err = r.SetReplicaAssignment(q.Host, q.ReplicaLife, q.Assignment, q.On)
 	case "SeedStateless":
 		err = r.SeedStateless(q.Observed, q.On)
 	case "SetServingMode":

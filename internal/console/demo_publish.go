@@ -218,7 +218,8 @@ func (s *Server) placeDemoLocked(ctx context.Context, d DemoRow, life AppLife, c
 		_, err = s.createRecordWithLifetimeLocked(ctx, rec, life.Lifetime)
 		return err
 	}
-	return s.createRecordMarkedLocked(ctx, rec)
+	_, err = s.createRecordMarkedLocked(ctx, rec)
+	return err
 }
 
 // demoReady always uses the exact configured HTTPS host. No request input can

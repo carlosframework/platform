@@ -12,6 +12,9 @@ func validateDemoRecord(rec Record) error {
 	if rec.Demo == nil {
 		return nil
 	}
+	if rec.ReplicaAssignment != nil {
+		return demo.ErrPolicy
+	}
 	if rec.Retired {
 		return demo.ValidateBinding(*rec.Demo, rec.Account, rec.App, rec.Host, rec.Demo.Lifetime, "retired")
 	}

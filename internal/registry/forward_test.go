@@ -275,9 +275,9 @@ func TestPutForwardSetsEveryColumnButHost(t *testing.T) {
 		case forwardShape[k.Field] == "declared":
 			want = "excluded." + k.Column
 		case k.Column == "fleet_box":
-			// Managed fleets 1b rule 3: the call's label, else kept while
-			// the region is unchanged.
-			want = "CASE WHEN excluded.fleet_label <> '' THEN excluded.fleet_label" +
+			// Replica sets clear the single-box binding. Otherwise use the
+			// declared label, or retain the binding only in the same region.
+			want = "CASE WHEN excluded.fleet_boxes <> '' THEN '' WHEN excluded.fleet_label <> '' THEN excluded.fleet_label" +
 				" WHEN routes.region = excluded.region THEN routes.fleet_box ELSE '' END"
 		}
 		if set[k.Column] != want {

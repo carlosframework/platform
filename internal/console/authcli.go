@@ -1029,6 +1029,7 @@ func (s *Server) registerCLIRoutes() {
 	// The swap policy (zero-downtime spec §4.1, apiswap.go). The ZERO Set:
 	// §11 says only app members change it, and a credential the app holds
 	// must not choose what its own migrations run beside.
+	s.cliRoute("PUT /api/cli/apps/{account}/{app}/copies", svcrole.Set{}, s.handleAPICopies)
 	s.cliRoute("PUT /api/cli/apps/{account}/{app}/swap", svcrole.Set{}, s.handleAPISwapPut)
 	// The interactive sessions setting (rootfs apps spec §5.10,
 	// apiinteractivesetting.go). The ZERO Set: a session is a live shell

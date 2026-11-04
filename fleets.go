@@ -444,10 +444,14 @@ func runFleetsDetachBox(args []string) {
 	sess := fleetsSignedInSession(*consoleFlag)
 	fmt.Fprintf(stdout, "using %s as %s\n", sess.console, sess.address)
 	acct := resolvedAccount(sess, acctRaw, acctIDRaw)
-	if err := sess.detachFleetBox(context.Background(), acct, fleet, label, *terminated); err != nil {
+	warnings, err := sess.detachFleetBox(context.Background(), acct, fleet, label, *terminated)
+	if err != nil {
 		log.Fatalf("fleets detach-box: %v", err)
 	}
 	fmt.Fprintf(stdout, "detached %s/%s — its next dial-in is refused and any live channel is closed\n", fleet, label)
+	for _, warning := range warnings {
+		fmt.Fprintln(stdout, warning)
+	}
 }
 
 func runFleetsList(args []string) {

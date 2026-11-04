@@ -31,7 +31,18 @@ func SetRecordCoordinator(ctx context.Context, s release.Store, id replicas.Iden
 			if err := replicaIdentity(rec, id); err != nil {
 				return err
 			}
-			if (strings.HasPrefix(rec.Region, "fleet/") && rec.FleetBox == "") || (rec.FleetBox != "" && rec.FleetBox != change.Box) {
+			if rec.ReplicaAssignment != nil {
+				if !(change.Op == "release" && rec.Coordinator != nil && rec.Coordinator.Box == change.Box) && ReplicaCoordinatorBox(rec, now.Add(time.Since(started))) != change.Box {
+					if change.Op == "acquire" && rec.ReplicaAssignment.Contains(change.Box) && !rec.ReplicaAssignment.HasUnknownFields() && replicas.ValidateAssignment(*rec.ReplicaAssignment) == nil {
+						retryAt := now.Add(time.Since(started)).Add(replicas.CoordinatorRenewAfter)
+						if c := rec.Coordinator; c != nil && now.Add(time.Since(started)).Before(c.ExpiresAt) {
+							retryAt = c.ExpiresAt
+						}
+						return &replicas.CoordinatorHeldError{RetryAt: retryAt}
+					}
+					return replicas.ErrFenced
+				}
+			} else if (strings.HasPrefix(rec.Region, "fleet/") && rec.FleetBox == "") || (rec.FleetBox != "" && rec.FleetBox != change.Box) {
 				return replicas.ErrFenced
 			}
 			next, err := replicas.ChangeCoordinator(rec.Coordinator, change, now.Add(time.Since(started)))
@@ -55,13 +66,17 @@ func replicaFieldsFixed(ctx context.Context, before, body []byte) error {
 		return nil
 	}
 	var old, next struct {
-		Coordinator   *replicas.Coordinator `json:"coordinator"`
-		ReplicaDeploy *replicas.Deploy      `json:"replica_deploy"`
+		ReplicaAssignment *replicas.Assignment  `json:"replica_assignment"`
+		Coordinator       *replicas.Coordinator `json:"coordinator"`
+		ReplicaDeploy     *replicas.Deploy      `json:"replica_deploy"`
 	}
 	if json.Unmarshal(before, &old) != nil || json.Unmarshal(body, &next) != nil {
 		return ErrRecordSequence
 	}
 	field, _ := ctx.Value(replicaWriteKey{}).(string)
+	if field != "replica_assignment" && !reflect.DeepEqual(old.ReplicaAssignment, next.ReplicaAssignment) {
+		return replicas.ErrFenced
+	}
 	if field != "coordinator" && !reflect.DeepEqual(old.Coordinator, next.Coordinator) {
 		return replicas.ErrFenced
 	}

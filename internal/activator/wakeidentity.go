@@ -109,6 +109,8 @@ func leaseRouteChanged(began registry.Route, now *registry.Route, worker bool) e
 		return fmt.Errorf("%w: %w", errRouteChangedUnderLease, err)
 	}
 	switch {
+	case began.FleetBoxes != now.FleetBoxes || began.Copies != now.Copies || began.ReplicaRevision != now.ReplicaRevision || began.ReplicaIncarnation != now.ReplicaIncarnation:
+		return errRouteChangedUnderLease
 	case began.DemoID != now.DemoID || began.DemoHost != now.DemoHost || began.DemoLifetime != now.DemoLifetime || began.DemoExpiresAt != now.DemoExpiresAt:
 		return fmt.Errorf("%s: refusing to wake: %w: its demo descriptor changed", began.Host, errRouteChangedUnderLease)
 	case began.Assigned != now.Assigned || began.Moved != now.Moved:
@@ -202,6 +204,9 @@ func (a *Service) routeCurrentUnderLease(ctx context.Context, rt registry.Route,
 // reads. It neither acquires nor relies on a serving lease. The caller decides
 // whether additional attempt-local launch evidence must still match.
 func (a *Service) currentWakeRoute(ctx context.Context, rt registry.Route, worker bool) (*registry.Route, *provision.Record, error) {
+	if !rt.ValidReplicaProjection() {
+		return nil, nil, errRouteChangedUnderLease
+	}
 	current := rt
 	if a.Routes != nil {
 		now, err := a.Routes.Get(rt.Host)
@@ -213,12 +218,15 @@ func (a *Service) currentWakeRoute(ctx context.Context, rt registry.Route, worke
 		}
 		current = *now
 	}
-	if rt.Assigned == "" {
+	if rt.Assigned == "" && rt.FleetBoxes == "" {
 		return &current, nil, nil
 	}
 	f := a.Fleet
 	switch f.Mode {
 	case FleetWakeNone:
+		if rt.FleetBoxes != "" {
+			return nil, nil, errFleetIdentityUnknown
+		}
 		return &current, nil, nil
 	case FleetWakeCheck:
 	case FleetWakeUnknown:
@@ -239,6 +247,17 @@ func (a *Service) currentWakeRoute(ctx context.Context, rt registry.Route, worke
 	}
 	if (rt.IsDemo() || rec.Demo != nil) && !demoRecordMatches(rt, rec) {
 		return nil, nil, errDemoData
+	}
+	if rt.FleetBoxes != "" || rec.ReplicaAssignment != nil {
+		if rt.IsDemo() || rec.Demo != nil || worker || rt.Kind != "instance" || rec.Schema != 1 || provision.ValidateShape(*rec) != nil || !rt.ValidReplicaProjection() || !rt.ReplicaContains(f.Label) || rec.ReplicaAssignment == nil || !rec.ReplicaAssignment.Contains(f.Label) || rec.Retired || rec.Account != rt.Account || rec.App != rt.App || rec.Host != rt.Host || rec.Region != rt.Region || (f.Fleet != "" && rt.Region != registry.PlacementTarget(f.Fleet)) || rec.Channel != rt.Channel || rec.Runtime != rt.Runtime || rec.Environment != rt.Environment {
+			return nil, nil, errRouteChangedUnderLease
+		}
+		inc, e := provision.Incarnation(rec.Account, rec.App, rec.Host, rec.CreatedAt)
+		boxes, e2 := registry.ReplicaBoxes(*rec.ReplicaAssignment)
+		if e != nil || e2 != nil || inc != rt.ReplicaIncarnation || boxes != rt.FleetBoxes || rec.ReplicaAssignment.Desired != rt.Copies || rec.ReplicaAssignment.Revision != rt.ReplicaRevision || rec.KindOrDefault() != "instance" || !rec.DerivesPaths() || rec.HibernateOrDefault() || rec.HA || rec.Pool != "" || rec.Role != "" || len(rec.Replicas) != 0 || rec.Unit != "" || rec.Move != nil || rec.Seed != nil {
+			return nil, nil, errRouteChangedUnderLease
+		}
+		return &current, rec, nil
 	}
 	if rec.FleetBox != f.Label || rec.FleetBoxAt != rt.Assigned {
 		return nil, nil, fmt.Errorf("%s: refusing to wake: %w: its record names box %q assigned %q, not this box %q at %q",
@@ -263,4 +282,12 @@ func FleetRecordFrom(s release.Store) func(ctx context.Context, rt registry.Rout
 		}
 		return provision.GetRecord(ctx, s, rt.Account, rt.App, rt.Host)
 	}
+}
+
+// CheckReplicaAssignment is the command pickup recheck. Legacy rows read nothing.
+func (a *Service) CheckReplicaAssignment(ctx context.Context, rt registry.Route) error {
+	if rt.FleetBoxes == "" {
+		return nil
+	}
+	return a.routeCurrentUnderLease(ctx, rt, false)
 }

@@ -129,10 +129,14 @@ type Route struct {
 
 	LastError string
 	// Stateless projects the serving generation mode; it never authorizes a launch.
-	Stateless   bool `json:"stateless,omitempty"`
-	DBPath      string
-	Version     string
-	PrevVersion string
+	Stateless          bool   `json:"stateless,omitempty"`
+	FleetBoxes         string `json:"fleet_boxes,omitempty"`
+	Copies             int    `json:"copies,omitempty"`
+	ReplicaRevision    uint64 `json:"replica_revision,omitempty"`
+	ReplicaIncarnation string `json:"replica_incarnation,omitempty"`
+	DBPath             string
+	Version            string
+	PrevVersion        string
 	// GoodVersion, GoodDigest and GoodDemand are the good build (zero-downtime
 	// spec §8.5): the last build that served for this instance after passing
 	// its health check, the sha256 of its staged executable, and the
@@ -700,6 +704,10 @@ var routeAddedColumns = []addedColumn{
 	{Name: "channel", Type: "TEXT", Default: "''"},
 	{Name: "hibernate", Type: "INTEGER", Default: "0"},
 	{Name: "stateless", Type: "INTEGER", Default: "0"},
+	{Name: "fleet_boxes", Type: "TEXT", Default: "''"},
+	{Name: "copies", Type: "INTEGER", Default: "0"},
+	{Name: "replica_revision", Type: "INTEGER", Default: "0"},
+	{Name: "replica_incarnation", Type: "TEXT", Default: "''"},
 	{Name: "canary", Type: "INTEGER", Default: "0"},
 	{Name: "replication", Type: "TEXT", Default: "''"},
 	{Name: "next_due", Type: "INTEGER", Default: "0"},
@@ -1099,10 +1107,10 @@ provisioned, seed, unit, fleet_box, addrs, health, steering, gate, created_at,
 args, idle_seconds, max_run_seconds, replicas, replica, claim_incarnation, claim_stamp, claim_owner, claim_row_id, hold_op,
 good_version, good_digest, good_demand, serving_version, update_settings, build_state,
 seed_source, import_gate, runtime, rate_limit, assets_off, asset_gen, incarnation, serving_seq,
-egress_allow, size, policy_expires_at, ha, fleet_assigned, fleet_moved, fleet_label, stateless, demo_id, demo_host, demo_lifetime, demo_expires_at`
+egress_allow, size, policy_expires_at, ha, fleet_assigned, fleet_moved, fleet_label, stateless, fleet_boxes, copies, replica_revision, replica_incarnation, demo_id, demo_host, demo_lifetime, demo_expires_at`
 
 // routeColCount is the number of names in routeCols.
-const routeColCount = 73
+const routeColCount = 77
 
 // placeholders is n comma-joined bind parameters.
 func placeholders(n int) string {
@@ -1121,7 +1129,7 @@ func scanRoute(scan func(...any) error) (Route, error) {
 		&t.Args, &t.IdleSeconds, &t.MaxRunSeconds, &t.Replicas, &rep, &t.ClaimIncarnation, &t.ClaimStamp, &t.ClaimOwner, &t.ClaimRowID, &t.HoldOp,
 		&t.GoodVersion, &t.GoodDigest, &t.GoodDemand, &t.ServingVersion, &t.UpdateSettings, &t.BuildState,
 		&t.SeedSource, &t.ImportGate, &t.Runtime, &t.RateLimit, &assetsOff, &t.AssetGen, &t.Incarnation, &t.ServingSeq,
-		&t.EgressAllow, &t.Size, &t.PolicyExpiresAt, &ha, &t.Assigned, &moved, &t.FleetLabel, &stateless, &t.DemoID, &t.DemoHost, &t.DemoLifetime, &t.DemoExpiresAt)
+		&t.EgressAllow, &t.Size, &t.PolicyExpiresAt, &ha, &t.Assigned, &moved, &t.FleetLabel, &stateless, &t.FleetBoxes, &t.Copies, &t.ReplicaRevision, &t.ReplicaIncarnation, &t.DemoID, &t.DemoHost, &t.DemoLifetime, &t.DemoExpiresAt)
 	t.Stateless = stateless != 0
 	t.HA = ha != 0
 	t.Moved = moved != 0
@@ -1574,7 +1582,11 @@ ON CONFLICT(host) DO UPDATE SET
   region=CASE WHEN routes.runtime != '' AND NOT (`+tenantChangedSQL+`) THEN routes.region ELSE excluded.region END,
   channel=excluded.channel,
   hibernate=CASE WHEN routes.runtime != '' AND NOT (`+tenantChangedSQL+`) THEN routes.hibernate ELSE excluded.hibernate END,
-  stateless=excluded.stateless,
+  stateless=CASE WHEN NOT (`+tenantChangedSQL+`) AND routes.fleet_boxes <> '' AND excluded.fleet_boxes = '' AND excluded.copies = 0 AND excluded.replica_revision = 0 AND excluded.replica_incarnation = '' THEN routes.stateless ELSE excluded.stateless END,
+  fleet_boxes=CASE WHEN `+tenantChangedSQL+` THEN excluded.fleet_boxes WHEN excluded.fleet_boxes = '' AND excluded.copies = 0 AND excluded.replica_revision = 0 AND excluded.replica_incarnation = '' THEN routes.fleet_boxes ELSE excluded.fleet_boxes END,
+  copies=CASE WHEN `+tenantChangedSQL+` THEN excluded.copies WHEN excluded.fleet_boxes = '' AND excluded.copies = 0 AND excluded.replica_revision = 0 AND excluded.replica_incarnation = '' THEN routes.copies ELSE excluded.copies END,
+  replica_revision=CASE WHEN `+tenantChangedSQL+` THEN excluded.replica_revision WHEN excluded.fleet_boxes = '' AND excluded.copies = 0 AND excluded.replica_revision = 0 AND excluded.replica_incarnation = '' THEN routes.replica_revision ELSE excluded.replica_revision END,
+  replica_incarnation=CASE WHEN `+tenantChangedSQL+` THEN excluded.replica_incarnation WHEN excluded.fleet_boxes = '' AND excluded.copies = 0 AND excluded.replica_revision = 0 AND excluded.replica_incarnation = '' THEN routes.replica_incarnation ELSE excluded.replica_incarnation END,
   canary=excluded.canary,
   next_due=excluded.next_due,
   backing=excluded.backing, status_named=excluded.status_named,
@@ -1692,7 +1704,7 @@ func routeArgs(t Route) []any {
 		t.Replicas, b2iDB(t.Replica), t.ClaimIncarnation, t.ClaimStamp, t.ClaimOwner, t.ClaimRowID, t.HoldOp,
 		t.GoodVersion, t.GoodDigest, t.GoodDemand, t.ServingVersion, t.UpdateSettings, t.BuildState,
 		t.SeedSource, t.ImportGate, t.Runtime, t.RateLimit, b2iDB(t.AssetsOff), t.AssetGen, t.Incarnation, t.ServingSeq,
-		t.EgressAllow, t.Size, t.PolicyExpiresAt, b2iDB(t.HA), t.Assigned, b2iDB(t.Moved), t.FleetLabel, b2iDB(t.Stateless), t.DemoID, t.DemoHost, t.DemoLifetime, t.DemoExpiresAt,
+		t.EgressAllow, t.Size, t.PolicyExpiresAt, b2iDB(t.HA), t.Assigned, b2iDB(t.Moved), t.FleetLabel, b2iDB(t.Stateless), t.FleetBoxes, t.Copies, t.ReplicaRevision, t.ReplicaIncarnation, t.DemoID, t.DemoHost, t.DemoLifetime, t.DemoExpiresAt,
 	}
 }
 
@@ -3957,7 +3969,7 @@ SELECT rowid, status, socket, addr, version, hibernate, channel, backing, tunnel
        db_path, region, fleet_box, addrs, health, gate, hold_op, import_gate, rate_limit,
        claim_incarnation, claim_stamp, claim_owner, claim_row_id,
        assets_off, asset_gen, incarnation, serving_seq,
-       host, kind, account, app, platform, fleet_label, stateless, demo_id, demo_host, demo_lifetime, demo_expires_at,
+       host, kind, account, app, platform, fleet_label, stateless, fleet_boxes, copies, replica_revision, replica_incarnation, demo_id, demo_host, demo_lifetime, demo_expires_at,
        ` + fingerprintForwardInert + `
 FROM routes ORDER BY rowid`)
 	if err != nil {
@@ -3968,6 +3980,9 @@ FROM routes ORDER BY rowid`)
 	n := 0
 	for rows.Next() {
 		var rowid, hibernate, assetsOff, platform, forwardInert, stateless int64
+		var fleetBoxes, replicaIncarnation string
+		var copies int
+		var replicaRevision uint64
 		var pair Pair
 		var claim ClaimOwnership
 		var assetGen string
@@ -3978,7 +3993,7 @@ FROM routes ORDER BY rowid`)
 			&channel, &backing, &tunnel, &dbPath, &region, &fleetBox, &addrs, &health, &gate, &holdOp, &importGate, &rateLimit,
 			&claim.ClaimIncarnation, &claim.ClaimStamp, &claim.ClaimOwner, &claim.ClaimRowID,
 			&assetsOff, &assetGen, &pair.Incarnation, &pair.ServingSeq,
-			&host, &kind, &account, &app, &platform, &fleetLabel, &stateless, &demoID, &demoHost, &demoLifetime, &demoExpiresAt, &forwardInert); err != nil {
+			&host, &kind, &account, &app, &platform, &fleetLabel, &stateless, &fleetBoxes, &copies, &replicaRevision, &replicaIncarnation, &demoID, &demoHost, &demoLifetime, &demoExpiresAt, &forwardInert); err != nil {
 			return "", err
 		}
 		fmt.Fprintf(h, "%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%d\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s",
@@ -3995,6 +4010,9 @@ FROM routes ORDER BY rowid`)
 		}
 		// The platform mark decides the platform-alias fold (PlatformAliasFold),
 		// and a refused source refuses its alias with it; folded only when set.
+		if fleetBoxes != "" || copies != 0 || replicaRevision != 0 || replicaIncarnation != "" {
+			fmt.Fprintf(h, "\x1freplicas=%s/%d/%d/%s", fleetBoxes, copies, replicaRevision, replicaIncarnation)
+		}
 		if stateless != 0 {
 			fmt.Fprint(h, "\x1fstateless=1")
 		}
@@ -4278,34 +4296,40 @@ var snapshotClaimCols = map[string]bool{
 }
 
 // snapshotWhenSetCols are the good-build columns (zero-downtime spec §8.5),
-// update settings, runtime, rate limit, app policy (#328, #329), and demo
-// identity strings. A restore has to reproduce them, so they are hashed,
-// but only when set and tagged, on the hold_op rule. Default values digest
-// exactly as before these columns existed, so upgrading does not force a
-// snapshot on every box.
+// the update-settings column, the runtime column, the rate-limit column and
+// the app policy columns (#328, #329), replica set/lifetime strings, and demo identity strings.
+// A restore has to reproduce them, so
+// they are hashed, but only when set and tagged, on the hold_op rule: a
+// registry that has never recorded a good build, set update settings,
+// minted a rootfs row, set a custom rate limit or converged a policy
+// digests exactly as it did before the columns existed, so upgrading does
+// not force a snapshot on every box.
 var snapshotWhenSetCols = map[string]bool{
-	"good_version":      true,
-	"good_digest":       true,
-	"good_demand":       true,
-	"update_settings":   true,
-	"runtime":           true,
-	"rate_limit":        true,
-	"egress_allow":      true,
-	"size":              true,
-	"policy_expires_at": true,
-	"fleet_assigned":    true,
-	"fleet_label":       true,
-	"demo_id":           true,
-	"demo_host":         true,
-	"demo_lifetime":     true,
+	"good_version":        true,
+	"good_digest":         true,
+	"good_demand":         true,
+	"update_settings":     true,
+	"runtime":             true,
+	"rate_limit":          true,
+	"egress_allow":        true,
+	"size":                true,
+	"policy_expires_at":   true,
+	"fleet_assigned":      true,
+	"fleet_label":         true,
+	"fleet_boxes":         true,
+	"replica_incarnation": true,
+	"demo_id":             true,
+	"demo_host":           true,
+	"demo_lifetime":       true,
 }
 
-// snapshotPairCols are the lifetime pair's columns (self-serve moves plan 1
-// Task 7), restore state hashed only when non-zero, so a registry whose rows
-// are all at (0, 0) digests as it did before the columns existed.
+// snapshotPairCols are the lifetime pair and replica count/revision columns.
+// Hash them only when nonzero, so legacy rows keep their original digest.
 var snapshotPairCols = map[string]bool{
-	"incarnation": true,
-	"serving_seq": true,
+	"incarnation":      true,
+	"serving_seq":      true,
+	"copies":           true,
+	"replica_revision": true,
 }
 
 func (r *Registry) SnapshotFingerprint() (string, error) {
