@@ -161,24 +161,35 @@ func TestPlanExemptHasNoLimitsOrCaps(t *testing.T) {
 	}
 }
 
+// TestPlanExemptOwnershipIsNotAFreeAccount is the planExempt skip in
+// checkNewFreeAccount. An ops owner never reaches it (opsOwner passes them
+// first), so the exempt account here is one kim owns without owning ops.
 func TestPlanExemptOwnershipIsNotAFreeAccount(t *testing.T) {
 	fx := newConsoleFixture(t)
 	fx.srv.cfg.PlanCatalog = examplePlanCatalog(t)
-	owner := "paul@example.com"
-	ops := opsPlanAccount(t, fx, owner)
-	if err := fx.srv.checkNewFreeAccount(owner); err != nil {
-		t.Fatalf("owning ops alone counted as a free account: %v", err)
+	owner := "kim@example.com"
+	const exemptID = 503
+	if err := fx.st.CreateAccount(exemptID, "cdef", "exempt", owner, planNow); err != nil {
+		t.Fatal(err)
 	}
-	opsSponsoredRow(t, fx, ops)
+	fx.st.planExemptID = exemptID
 	if err := fx.srv.checkNewFreeAccount(owner); err != nil {
-		t.Fatalf("owning ops with a free row counted as a free account: %v", err)
+		t.Fatalf("owning the exempt account alone counted as a free account: %v", err)
+	}
+	exempt, err := fx.st.AccountByID(exemptID)
+	if err != nil || exempt == nil {
+		t.Fatalf("exempt account: %v", err)
+	}
+	opsSponsoredRow(t, fx, exempt)
+	if err := fx.srv.checkNewFreeAccount(owner); err != nil {
+		t.Fatalf("owning the exempt account with a free row counted as a free account: %v", err)
 	}
 	// The cap itself still holds for the person's real accounts.
 	if err := fx.st.CreateAccount(502, "bac", "mine", owner, planNow); err != nil {
 		t.Fatal(err)
 	}
 	if err := fx.srv.checkNewFreeAccount(owner); !isCap(err) {
-		t.Fatalf("owner of ops and one free account: %v, want the cap", err)
+		t.Fatalf("owner of the exempt account and one free account: %v, want the cap", err)
 	}
 }
 

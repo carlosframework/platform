@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strconv"
 	"time"
@@ -599,12 +600,22 @@ func (s *Server) allowCreate(p Principal, now time.Time) bool {
 // fleet creation keeps allowCreate as it is. A store error is not an
 // exemption, and an exempt create spends nothing.
 func (s *Server) allowAppCreate(p Principal, now time.Time) bool {
-	if p.Kind == PrincipalUser {
-		if role, err := s.store.Role(OpsAccountID, p.Address); err == nil && role == RoleOwner {
-			return true
-		}
+	if p.Kind == PrincipalUser && s.opsOwner(p.Address) {
+		return true
 	}
 	return s.allowCreate(p, now)
+}
+
+// opsOwner reports whether addr owns the ops account, which lifts the
+// person limits on creating things (#500): the daily app budget here and
+// the free-account allowance (checkNewFreeAccount). A store error is not
+// ownership.
+func (s *Server) opsOwner(addr string) bool {
+	role, err := s.store.Role(OpsAccountID, addr)
+	if err != nil {
+		log.Printf("console: ops owner: role: %v", err)
+	}
+	return err == nil && role == RoleOwner
 }
 
 // allowTemporaryCreate is /new-temporary's budget: one limiter for both

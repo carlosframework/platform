@@ -163,10 +163,14 @@ func (s *Server) checkSidecars(ctx context.Context, acct *Account, app string) e
 
 // checkNewFreeAccount refuses a person a further account on a free plan once
 // they own the catalog's allowance of them (spec §8.1; creation only).
-// Owning the exempt account (planExempt) is not owning a free one.
+// Owning the exempt account (planExempt) is not owning a free one, and its
+// owners have no allowance at all (opsOwner): the platform owner makes
+// accounts for the platform's own sites. Those accounts still start on the
+// default plan. Both doors that create an account (the CLI's and the
+// browser's) come here.
 func (s *Server) checkNewFreeAccount(addr string) error {
 	cat := s.cfg.PlanCatalog
-	if cat == nil || cat.FreeAccountsPerPerson <= 0 {
+	if cat == nil || cat.FreeAccountsPerPerson <= 0 || s.opsOwner(addr) {
 		return nil
 	}
 	if p, ok := cat.Plans[cat.DefaultPlan]; ok && p.Paid {
