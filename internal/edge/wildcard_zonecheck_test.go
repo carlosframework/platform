@@ -93,7 +93,7 @@ func TestPassBacksOffANoZoneParentLonger(t *testing.T) {
 	w.parents = []string{"bad.carlos.exciting.io"}
 	w.mu.Unlock()
 	start := time.Now()
-	if delay := w.pass(); delay != noZoneRetry {
+	if delay := w.passWithClock(func() time.Time { return start }); delay != noZoneRetry {
 		t.Fatalf("pass delay = %s, want %s", delay, noZoneRetry)
 	}
 	w.mu.Lock()

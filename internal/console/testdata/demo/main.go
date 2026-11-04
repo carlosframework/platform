@@ -1,11 +1,11 @@
 package main
 
 import (
+	"flag"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
-	"os"
 
 	"amadan.net/rastrillo/rastrillo"
 )
@@ -13,12 +13,15 @@ import (
 const revision = "one"
 
 func main() {
-	db, err := rastrillo.OpenDB(os.Getenv("CARLOS_DB"), []string{`CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, value TEXT NOT NULL)`})
+	socket := flag.String("socket", "", "path to the Unix socket")
+	database := flag.String("db", "", "path to the SQLite database")
+	flag.Parse()
+	db, err := rastrillo.OpenDB(*database, []string{`CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, value TEXT NOT NULL)`})
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer db.Close()
-	listener, err := net.Listen("unix", os.Getenv("CARLOS_SOCKET"))
+	listener, err := net.Listen("unix", *socket)
 	if err != nil {
 		log.Fatal(err)
 	}

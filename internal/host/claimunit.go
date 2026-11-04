@@ -120,6 +120,9 @@ func claimUnitContent(name string, content []byte, cfg claimUnitSettings) []byte
 	}
 	if !cfg.enabled {
 		if cfg.demo.BoxMode() {
+			// systemd creates this root-owned directory before mounting writable
+			// paths, including on boxes that have never written release state.
+			content = bytes.Replace(content, []byte("[Service]\n"), []byte("[Service]\nStateDirectory=carlos-release/private\nStateDirectoryMode=0700\n"), 1)
 			content = bytes.Replace(content, []byte("[Service]\n"), []byte("[Service]\nReadWritePaths=/data /run/carlos/instances /opt/carlos/live /opt/carlos/versions /var/lib/carlos-release/private\n"), 1)
 			content = bytes.Replace(content, []byte("[Service]\n"), []byte("[Service]\n"+claimControlEnvironment), 1)
 			if cfg.demo.BuildWorker {

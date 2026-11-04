@@ -25,7 +25,7 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
-// Approved by delegation: Luna copy pass, 2026-11-03 (R22).
+// Initial copy approved by delegation: Luna copy pass, 2026-11-03 (R22).
 // DEMO-LIVE-LIMIT uses a read-only pre-check before spending an attempt and
 // a five-minute retry; ReserveDemo still enforces the ceiling transactionally.
 var demoCopy = map[string]string{
@@ -39,9 +39,10 @@ var demoCopy = map[string]string{
 	"DEMO-LIVE-LIMIT":      "The maximum number of live demos has been reached. Try again later. Existing demos will keep running.",
 	"DEMO-TOKEN":           "This demo token is invalid or no longer available.",
 	"DEMO-UPDATE":          "This demo is already being updated or has reached its update limit. Updates do not extend its expiry.",
-	"DEMO-BUILD":           "Demo builds are unavailable right now. Try again later.",
+	"DEMO-BUILD":           "Demo builds are unavailable right now. Try again shortly.",
 	"DEMO-BUILD-STARTING":  "The demo is starting.",
 	"DEMO-BUILD-FINISHING": "The update is finishing. Try again shortly.",
+	"DEMO-SUPERSEDED":      "A newer update replaced this job. Follow the newer update's status URL.",
 	"DEMO-BUILD-LIVE":      "The demo is live.",
 	"DEMO-BUILD-FAILED":    "The demo could not start. Send another update with the same token.",
 	"DEMO-ROLLED-BACK":     "The update failed, but the previous version is still running. Send another update with the same token.",
@@ -286,6 +287,7 @@ func demoError(w http.ResponseWriter, err error) {
 	case errors.Is(err, ErrDemoUpdateLimit):
 		jsonError(w, 429, demoCopy["DEMO-UPDATE"])
 	default:
+		w.Header().Set("Retry-After", "15")
 		jsonError(w, 503, demoCopy["DEMO-BUILD"])
 	}
 }
@@ -523,8 +525,12 @@ func (s *Server) handleDemoStatus(w http.ResponseWriter, r *http.Request) {
 	state := "failed"
 	currentJob := false
 	if err := s.withDemoLocked(r.Context(), row.Job.DemoID, func(d DemoRow, life AppLife) error {
-		if d.Generation != int64(row.Job.Generation) || life.Lifetime != row.Job.Lifetime {
+		if life.Lifetime != row.Job.Lifetime || d.Generation < int64(row.Job.Generation) {
 			return errDemoJob
+		}
+		if d.Generation > int64(row.Job.Generation) {
+			state = "superseded"
+			return nil
 		}
 		currentJob = true
 		if row.State == "queued" || row.State == "picked" {
@@ -545,10 +551,12 @@ func (s *Server) handleDemoStatus(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusServiceUnavailable, demoCopy["DEMO-BUILD"])
 		return
 	}
-	if demoSettlementPending(stage) {
-		state = "starting"
-	} else if stage == "rolled-back" || stage == "settlement-failed" {
-		state = "failed"
+	if currentJob {
+		if demoSettlementPending(stage) {
+			state = "starting"
+		} else if stage == "rolled-back" || stage == "settlement-failed" {
+			state = "failed"
+		}
 	}
 	response := map[string]any{"jobId": id, "state": state, "diagnostics": diagnostics, "diagnosticsTruncated": truncated}
 	publishedStage := strings.TrimPrefix(stage, "timeout:")
@@ -557,6 +565,8 @@ func (s *Server) handleDemoStatus(w http.ResponseWriter, r *http.Request) {
 		response["version"] = demoVersion(row.Job)
 	}
 	switch state {
+	case "superseded":
+		response["message"] = demoCopy["DEMO-SUPERSEDED"]
 	case "starting":
 		response["message"] = demoCopy["DEMO-BUILD-STARTING"]
 		if demoSettlementPending(stage) {

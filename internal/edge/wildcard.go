@@ -491,18 +491,24 @@ func (w *wildcardManager) run() {
 // should wait before the next one. Split out of run() so the gating and
 // backoff decisions are testable without spinning the loop.
 func (w *wildcardManager) pass() time.Duration {
+	return w.passWithClock(time.Now)
+}
+
+func (w *wildcardManager) passWithClock(now func() time.Time) time.Duration {
 	delay := 12 * time.Hour
 	w.mu.Lock()
 	parents := append([]string(nil), w.parents...)
 	w.mu.Unlock()
 	standDowns := 0
+	var retries []string
 	for _, p := range parents {
-		if !w.needsObtain(p, time.Now()) {
+		if !w.needsObtain(p, now()) {
 			continue
 		}
-		if w.backingOff(p, time.Now()) {
+		if w.backingOff(p, now()) {
 			// A wake (fired because some OTHER parent needs a cert) does
 			// not shorten this parent's own hourly retry.
+			retries = append(retries, p)
 			continue
 		}
 		// Another process (or pool sibling) may have obtained it already.
@@ -512,7 +518,7 @@ func (w *wildcardManager) pass() time.Duration {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		w.loadCached(ctx, p)
 		cancel()
-		if !w.needsObtain(p, time.Now()) {
+		if !w.needsObtain(p, now()) {
 			continue
 		}
 		// The order gate (certsync.go): one elected issuer talks to the CA.
@@ -540,12 +546,10 @@ func (w *wildcardManager) pass() time.Duration {
 				retry = noZoneRetry
 			}
 			log.Printf("edge: wildcard *.%s: %v — per-host issuance keeps covering; retrying in %s", p, err, retry)
-			if retry < delay {
-				delay = retry
-			}
 			w.mu.Lock()
-			w.nextAttempt[p] = time.Now().Add(retry)
+			w.nextAttempt[p] = now().Add(retry)
 			w.mu.Unlock()
+			retries = append(retries, p)
 			continue
 		}
 		w.mu.Lock()
@@ -563,6 +567,21 @@ func (w *wildcardManager) pass() time.Duration {
 		// not see for a day. No ACME traffic is involved in the retry.
 		if delay > time.Hour {
 			delay = time.Hour
+		}
+	}
+	// A refresh can interrupt the retry timer. Preserve every current parent's
+	// deadline, including retries skipped above and time spent ordering others.
+	// An expired retry that stood down uses the non-issuer delay instead.
+	at := now()
+	for _, p := range retries {
+		if !w.needsObtain(p, at) {
+			continue
+		}
+		w.mu.Lock()
+		next, retrying := w.nextAttempt[p]
+		w.mu.Unlock()
+		if retrying {
+			delay = min(delay, max(time.Duration(0), next.Sub(at)))
 		}
 	}
 	return delay

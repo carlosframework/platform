@@ -552,9 +552,9 @@ func demoE2EBuilds(t *testing.T) (archives [2][]byte, arm [2][]byte, native [2]s
 }
 func demoE2EStart(t *testing.T, binary, db, socket string) func() {
 	t.Helper()
-	cmd := exec.Command(binary)
+	cmd := exec.Command(binary, "--socket", socket, "--db", db)
 	cmd.Dir = filepath.Dir(db)
-	cmd.Env = []string{"CARLOS_DB=" + db, "CARLOS_SOCKET=" + socket}
+	cmd.Env = []string{} // The box supplies socket and database paths only through argv.
 	log, err := os.Create(filepath.Join(filepath.Dir(db), filepath.Base(socket)+".log"))
 	if err != nil {
 		t.Fatal(err)

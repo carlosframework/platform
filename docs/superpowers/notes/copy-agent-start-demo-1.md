@@ -155,3 +155,19 @@ Approved by the same delegation: Luna copy pass (gpt-5.6-luna), 2026-11-03, cont
 | DEMO-EXPIRED-CLEANUP-LOG | operator log | console: DEMO-EXPIRED: %s demo=%s host=%s box=%s: %v | copy message, demo ID, host, assigned box, error | internal/console/demo_expiry.go:expireDemos |
 | DEMO-EXPIRED-WAITING-LOG | operator log | console: DEMO-EXPIRED: %s demo=%s host=%s box=%s | copy message, demo ID, host, assigned box | internal/console/demo_expiry.go:expireDemoLocked |
 | DEMO-EXPIRED | audit | This demo has expired and will be removed permanently. | none | internal/console/demo_expiry.go:expireDemoLocked; internal/console/apidemo.go:demoCopy |
+
+## Follow-ups delta (approved by delegation)
+
+Approved by the same delegation: Luna copy pass (gpt-5.6-luna), 2026-11-04, controller ruling R22. Brief: `docs/superpowers/specs/LUNA-COPY-BRIEF-AGENT-START-DEMO-1-FOLLOWUPS.md`. No flags. Branch `agent-start-demo-1-followups` (amadan #527).
+
+| key | kind | current text | placeholders | where |
+| --- | --- | --- | --- | --- |
+| STARTER-SOCKET | starter flag help | path to the Unix socket | none | internal/console/testdata/demo/main.go:16 |
+| STARTER-DB | starter flag help | path to the SQLite database | none | internal/console/testdata/demo/main.go:17 |
+| DEMO-BUILD | API refusal relayed to a person | Demo builds are unavailable right now. Try again shortly. | none | internal/console/apidemo.go:42 |
+| DEMO-SUPERSEDED | API status relayed to a person | A newer update replaced this job. Follow the newer update's status URL. | none | internal/console/apidemo.go:45 |
+| README-ISSUER-TUPLE | operator docs | On every ingress box for the demo domain and every box that can become the housekeeper, set the same `CARLOS_DEMO_ACCOUNT`, `CARLOS_DEMO_FLEET` and `CARLOS_DEMO_DOMAIN` in root-owned `/etc/carlos/host.env`, without `CARLOS_DEMO_BOX`. | none | README.md:634 |
+| README-ISSUER-DNS | operator docs | unchanged from draft (see README.md:634) | none | README.md:634 |
+| README-ISSUER-RESTART | operator docs | unchanged from draft (see README.md:634) | none | README.md:634 |
+| README-STATUS | operator docs | unchanged from draft (see README.md:638) | none | README.md:638 |
+| README-RETRY | operator docs | unchanged from draft (see README.md:638) | none | README.md:638 |
