@@ -36,10 +36,11 @@ func buildConsole(t *testing.T) string {
 			return
 		}
 		consoleBin = filepath.Join(buildDir, "console")
-		// The commit is stamped as the release recipe stamps it: activation
-		// refuses a console that names none (#442).
+		// The release and the commit are stamped as the release recipe
+		// stamps them: activation refuses a console that names no commit
+		// (#442) or no release (hosts-floor-names-a-release design).
 		build := exec.Command(goBin, "build", "-ldflags",
-			"-X github.com/carlosframework/platform/internal/version.Commit=0123456789abcdef0123456789abcdef01234567",
+			"-X github.com/carlosframework/platform/internal/version.Build=v9.9.9 -X github.com/carlosframework/platform/internal/version.Commit=0123456789abcdef0123456789abcdef01234567",
 			"-o", consoleBin, ".")
 		build.Env = os.Environ()
 		if out, err := build.CombinedOutput(); err != nil {

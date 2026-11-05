@@ -239,7 +239,7 @@ func usage() {
 	log.Fatal("usage: console serve | grant [-operator] <address> [<app>] | revoke [-operator] <address> [<app>] | owners | " +
 		"member -add|-remove <address> <account-sqid> [-role owner|member] | member -list <account-sqid> | " +
 		"migrate-app -app <app> -to <sqid> [-from <sqid>] | " +
-		"hosts-used roster -o <file> | hosts-used activate -roster <file> -listings <file> [-close-fleet <fleet>]... | hosts-used invalidate")
+		"hosts-used roster -o <file> | hosts-used activate -roster <file> -listings <file> [-close-fleet <fleet>]... | hosts-used invalidate | hosts-used raise-floor -release <vX.Y.Z> -checkout <dir>")
 }
 
 // migrateApp completes the second half of `carlos accounts migrate`: that

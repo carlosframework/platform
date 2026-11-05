@@ -379,3 +379,29 @@ func TestCLIRefusesBelowFloor(t *testing.T) {
 		}
 	}
 }
+
+// TestCLIBareCommitFloorSaysRaiseIt (hosts-floor-names-a-release design):
+// a floor that names a commit and no release still refuses every build but
+// its own commit, since a binary cannot tell whether it contains a commit,
+// and the refusal says how to give the floor a release instead of telling
+// a release that may well be newer to update.
+func TestCLIBareCommitFloorSaysRaiseIt(t *testing.T) {
+	store := release.NewDirStore(t.TempDir())
+	ctx := context.Background()
+	commit := "50c0cb14b429993b89bcb71dbf51a645580cc4aa"
+	if _, err := provision.WriteHostsFloor(ctx, store, provision.HostsFloor{Version: "50c0cb14", Commit: commit}, ""); err != nil {
+		t.Fatal(err)
+	}
+	want := "the hostname history's floor, 50c0cb14, names a commit and not a release, so this carlos can't tell whether it is at or above it. " +
+		"give the floor a release with console hosts-used raise-floor, then run this again."
+	for _, build := range []struct{ version, commit string }{
+		{"v0.34.3", "e047662751aaaedbad638d1ab9279d32f5860914"}, {"v0.1.0", ""}, {"dev", ""}, {"0123abc", "0123abcdef"},
+	} {
+		if err := checkMigrationFloor(ctx, store, build.version, build.commit); err == nil || err.Error() != want {
+			t.Errorf("%+v against a bare-commit floor = %v, want %q", build, err, want)
+		}
+	}
+	if err := checkMigrationFloor(ctx, store, "50c0cb14", commit); err != nil {
+		t.Errorf("the floor's own commit = %v, want allowed", err)
+	}
+}

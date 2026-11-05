@@ -17,7 +17,7 @@ import (
 	"github.com/carlosframework/platform/internal/provision"
 )
 
-// console hosts-used roster | activate | invalidate (nearest-region
+// console hosts-used roster | activate | invalidate | raise-floor (nearest-region
 // never-reuse; Paul's cut on #404): the hostname history is made active, and
 // invalidated by an operator, offline, on the console's box with the
 // console stopped. roster, activate and invalidate take the console's serve
@@ -139,6 +139,23 @@ func runHostsUsed(args []string) {
 			log.Fatal(err)
 		}
 		fmt.Printf(msgActivated+"\n", n)
+	case "raise-floor":
+		// The floor names a release (hostsused_floor.go). No serve lock and
+		// no database: only activate writes the floor besides this, under
+		// the lock, and this write is conditional on the floor it read. So
+		// it runs anywhere with the bucket and a platform checkout.
+		fs := flag.NewFlagSet("hosts-used raise-floor", flag.ExitOnError)
+		rel := fs.String("release", "", "the release the floor names from now on")
+		checkout := fs.String("checkout", "", "a platform checkout that has the release's tag")
+		fs.Parse(args[1:])
+		if *rel == "" || *checkout == "" || fs.NArg() != 0 {
+			usage()
+		}
+		from, to, err := console.RaiseHostsFloor(ctx, openStore(nil), console.HostsFloorNow(), *rel, console.GitCheckout{Dir: *checkout})
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println(console.MsgFloorRaised(from, to))
 	case "invalidate":
 		if len(args) != 1 {
 			usage()

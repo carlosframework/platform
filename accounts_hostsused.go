@@ -30,19 +30,32 @@ func msgMigrateHoldsData(name string) string {
 	return name + ": not migrated. carlos accounts migrate doesn't move an instance that holds data."
 }
 
+// msgMigrateFloorNoRelease is B11: a floor that names a commit and no
+// release, which no build but that commit's own can show it is above.
+func msgMigrateFloorNoRelease(floor string) string {
+	return "the hostname history's floor, " + floor + ", names a commit and not a release, so this carlos can't tell whether it is at or above it. " +
+		"give the floor a release with console hosts-used raise-floor, then run this again."
+}
+
 // checkMigrationFloor reads the history's floor and refuses a build below
 // it (B10). A build is at or above it when both are release tags and this
 // one is not older, or when it is the floor's own commit; anything else (a
-// dev build, a bare commit) cannot show it is, and refuses.
+// dev build, a bare commit) cannot show it is, and refuses. A binary has no
+// git history, so against a floor that names only a commit every other
+// build refuses, and is told to give the floor a release (B11; design
+// 2026-11-05-hosts-floor-names-a-release) rather than to update.
 func checkMigrationFloor(ctx context.Context, store release.Store, build, commit string) error {
 	floor, _, err := provision.ReadHostsFloor(ctx, store)
 	if err != nil {
 		return fmt.Errorf("accounts migrate: read the hostname history's floor: %w", err)
 	}
-	if floor != nil && !buildMeetsFloor(*floor, build, commit) {
-		return errors.New("this carlos is older than the hostname history's floor, " + floor.Version + ". update carlos, then run it again.")
+	if floor == nil || buildMeetsFloor(*floor, build, commit) {
+		return nil
 	}
-	return nil
+	if !releaseBuild(floor.Version) {
+		return errors.New(msgMigrateFloorNoRelease(floor.Version))
+	}
+	return errors.New("this carlos is older than the hostname history's floor, " + floor.Version + ". update carlos, then run it again.")
 }
 
 func buildMeetsFloor(floor provision.HostsFloor, build, commit string) bool {

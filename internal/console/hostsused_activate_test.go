@@ -40,7 +40,7 @@ func invFx(t *testing.T) lifetimesFx {
 }
 
 // testFloor is the build the activation tests complete the history as.
-var testFloor = provision.HostsFloor{Version: "v0.0.0-test", Commit: "0123456789abcdef0123456789abcdef01234567"}
+var testFloor = provision.HostsFloor{Version: "v0.0.0", Commit: "0123456789abcdef0123456789abcdef01234567"}
 
 func activation(l lifetimesFx) HostsActivation {
 	return HostsActivation{DB: l.fx.st, Releases: l.fx.rel, Registry: l.fx.srv.cfg.Registry, Floor: testFloor}

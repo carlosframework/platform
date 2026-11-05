@@ -96,7 +96,7 @@ type HostsActivation struct {
 	MovesEnabled bool
 	// Floor is the build that completes the history, written as its floor:
 	// HostsFloorNow() for the console binary. Activate refuses one that does not
-	// name a full commit.
+	// name a full commit and a release.
 	Floor provision.HostsFloor
 }
 
@@ -303,7 +303,8 @@ var fullCommit = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
 
 // Activate makes the history active. scanned is the roster the adapter
 // scanned, listings its output, closeFleets the fleets not scanned. It
-// refuses (each error is the operator's sentence) with claims or Phase 1
+// refuses (each error is the operator's sentence) with a build that names
+// no full commit or no release, with claims or Phase 1
 // on, a history already active, any pending lifetime row, any unfinished
 // move or seed, a roster changed since scanned, a closed name that is not a
 // roster fleet, a listing of a target off the roster, a target with no good
@@ -313,6 +314,12 @@ var fullCommit = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
 func (a HostsActivation) Activate(ctx context.Context, scanned HostsRoster, listings []provision.TargetListing, closeFleets []string) (int, error) {
 	if !fullCommit.MatchString(a.Floor.Commit) {
 		return 0, errors.New(msgHostsFloorNoCommit)
+	}
+	// The floor names a release too, so every floor check can compare
+	// versions (hostsused_floor.go): a binary cannot tell whether it
+	// contains a bare commit.
+	if !IsReleaseTag(a.Floor.Version) {
+		return 0, errors.New(msgHostsFloorNotARelease)
 	}
 	if a.HostClaim || a.MovesEnabled {
 		return 0, errors.New(msgHostsClaimsOn)

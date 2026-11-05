@@ -247,7 +247,7 @@ step, and an unhurried one now that nothing resolves through them.
 A release is a `vX.Y.Z` tag on this repo plus signed binaries on [carlosframework/releases](https://github.com/carlosframework/releases). Everything downstream reads that one set of files: `carlos update`, the Homebrew tap, apt, and every deployment's `carlos system update`. Cut it from a green `main` and verify it from the public side, never from your build directory.
 
 1. **Tag.** `git tag -a vX.Y.Z <sha> -m "carlos vX.Y.Z"` on the `main` commit you are releasing, then `git push origin vX.Y.Z` to the forge.
-2. **Build.** Six targets, darwin, linux and windows on amd64 and arm64, each with `make build GOOS=<os> GOARCH=<arch> SHA=vX.Y.Z` from a clean checkout of the tag. Build with `TMPDIR` and `GOCACHE` on a real disk: `/tmp` is a shared tmpfs, and a full one fails the link with "no space left on device". Zip each Windows binary as a lone `carlos.exe`. Build the console the same way, with `make build-console GOOS=linux GOARCH=<arch> SHA=vX.Y.Z` for amd64 and arm64, and name the two `carlos-console-linux-<arch>`. Both targets stamp the tag's full commit into the binary. The console writes that commit into the hostname history's floor, and the console roll script refuses a floor with no commit. `console hosts-used activate` refuses a console without a full commit.
+2. **Build.** Six targets, darwin, linux and windows on amd64 and arm64, each with `make build GOOS=<os> GOARCH=<arch> SHA=vX.Y.Z` from a clean checkout of the tag. Build with `TMPDIR` and `GOCACHE` on a real disk: `/tmp` is a shared tmpfs, and a full one fails the link with "no space left on device". Zip each Windows binary as a lone `carlos.exe`. Build the console the same way, with `make build-console GOOS=linux GOARCH=<arch> SHA=vX.Y.Z` for amd64 and arm64, and name the two `carlos-console-linux-<arch>`. Both targets stamp the tag's full commit into the binary. The console writes that commit into the hostname history's floor, and the console roll script refuses a floor with no commit. `console hosts-used activate` refuses a console that isn't a release build or doesn't name a full commit.
 3. **Debs.** One per architecture, built with `dpkg-deb --root-owner-group`, holding `usr/bin/carlos`. Copy the last release's `control` and change the version and the description's last sentence. Wrap the description without breaking on hyphens, or apt shows "step- by-step".
 4. **Sums and signature.** Write `SHA256SUMS.txt` over the eight files. Sign it with the ed25519 seed in SSM `/carlos/cli-update-key`, passed on stdin and never in argv, and write the signature base64-encoded to `SHA256SUMS.txt.sig`. Before signing, check that the key's public half equals `cliUpdatePubKey` in `update.go`. A mismatch publishes a release nobody can update to. Write `CONSOLE_SHA256SUMS.txt` over the two console binaries and sign it the same way, to `CONSOLE_SHA256SUMS.txt.sig`. Keep the console out of `SHA256SUMS.txt`: `carlos update` reads that file. The public self-host guide downloads the console and checks this signature, so a release without it leaves the guide on an older console.
 5. **Release notes.** Draft them, and put them through copy review before anything is published. Lead with what changed for people using the CLI. Add a short section for operators, taken from the release notes below this recipe, about anything to check before rolling.
@@ -390,10 +390,23 @@ add the box, then complete the history again.
 **The history's floor.** Completing writes the floor to
 `control/hosts-used/@floor`. The floor is the release that completed the
 history and the commit it was built from, and `status` shows both.
-Completing refuses a console that doesn't name its commit. From then on, never run a console or
+Completing refuses a console that isn't a release build or doesn't name
+its commit. From then on, never run a console or
 `carlos accounts migrate` older than the floor: an older build creates
 records without recording them. The roll script refuses a console below
 the floor, and `carlos accounts migrate` refuses to run below it.
+
+A floor written by a console that wasn't a release names only a commit.
+`carlos accounts migrate` can't tell whether a release contains a commit,
+so it refuses every release. Give the floor a release: with the deployment
+bucket's credentials and the vX.Y.Z release console, run `console
+hosts-used raise-floor -release vX.Y.Z -checkout <checkout>` in a platform
+checkout with its tags fetched. It accepts only the running console's
+release. The console's stamped commit identifies its source commit, and
+the checkout's tag must agree; a local tag alone isn't trusted because it
+can be moved. It checks that this commit contains the floor's commit, then
+writes the release and commit as the floor. Builds older than that release
+are refused from then on, so roll it out to every console and box first.
 
 **Restores.** Restoring the console's database alone is safe. A restore of
 the control bucket must keep every object under `control/hosts-used/`. If
