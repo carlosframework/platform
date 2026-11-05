@@ -39,11 +39,38 @@ func demoProtectionWait(t *testing.T, what string, f func() bool) {
 	}
 }
 
+// demoProtectionWarmCache downloads the locked demo closure through the
+// public proxy and sumdb, as demoE2EBuilds does (R23b), so the offline
+// builds below never depend on another test having warmed this runner's
+// module cache first.
+func demoProtectionWarmCache(t *testing.T, dir string) {
+	t.Helper()
+	lock, err := demobuild.DefaultLock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range lock.Modules {
+		cmd := exec.CommandContext(t.Context(), "go", "mod", "download", "-json", m.Path+"@"+m.Version)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GOPROXY=https://proxy.golang.org,direct", "GOSUMDB=sum.golang.org", "GOPRIVATE=", "GONOPROXY=none", "GONOSUMDB=none", "GOENV=off", "GOTOOLCHAIN=local", "GOWORK=off", "GOFLAGS=")
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("download locked demo closure %s@%s before offline build: %v\n%s\n%s", m.Path, m.Version, err, out, stderr.String())
+		}
+		if err := demoE2EVerifyDownload(out, m); err != nil {
+			t.Fatalf("verify locked demo closure %s@%s before offline build: %v", m.Path, m.Version, err)
+		}
+	}
+}
+
 // All compiler invocations happen here on the development machine, offline.
 // The worker substitutes prebuilt arm64 output for root's isolated compiler;
 // the matching native binary runs with the real --socket/--db contract.
 func demoProtectionBuilds(t *testing.T, dir string) ([][]byte, []string, []string, string) {
 	t.Helper()
+	demoProtectionWarmCache(t, dir)
 	var archives [][]byte
 	var arm, native []string
 	for _, rev := range []string{"one", "two"} {
