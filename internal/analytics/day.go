@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/carlosframework/platform/internal/applog"
+	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -181,6 +182,11 @@ func UpsertDay(ctx context.Context, s release.Store, sqid, app string, x Delta) 
 	key, err := DayKey(sqid, app, x.Box, x.Date)
 	if err != nil {
 		return err
+	}
+	// The demo prefix is globally reserved, so a bucket for such an app is
+	// never real analytics, whatever route it was counted under.
+	if strings.HasPrefix(app, demo.AppPrefix) {
+		return nil
 	}
 	for attempt := 0; attempt < 3; attempt++ {
 		var day Day

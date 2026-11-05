@@ -169,6 +169,9 @@ func (s *Server) trashSweep(ctx context.Context, now time.Time) {
 	if !due {
 		return
 	}
+	if err := s.sweepDemoAnalytics(ctx); err != nil {
+		jobFailed(ctx, err)
+	}
 	apps, err := release.ExpiredTrashApps(ctx, s.cfg.Releases, now)
 	if err != nil {
 		log.Printf("console: trash sweep: list the trash: %v", err)

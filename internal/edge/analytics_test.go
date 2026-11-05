@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/carlosframework/platform/internal/analytics"
+	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -107,5 +108,82 @@ func TestEdgeObservesOnlyWhenSwitchedOn(t *testing.T) {
 	get("/", nil)
 	if len(m.snap()) != 3 {
 		t.Fatal("switching off stops observation")
+	}
+}
+
+// A real served resident demo request files no observation even when the
+// switch map names its app.
+func TestEdgeNeverObservesServedDemo(t *testing.T) {
+	e, rt, c := demoTrafficFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Write([]byte("<h1>hi</h1>"))
+	}))
+	m := &memAnalytics{}
+	e.EnableAnalytics(m)
+	e.SetAnalyticsOn(map[string]bool{release.RouteAccount(rt) + "/" + rt.App: true})
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, httptest.NewRequest("GET", "https://"+rt.Host+"/", nil))
+	if rec.Code != 200 || c.requests != 1 {
+		t.Fatalf("demo request was not served: %d, counted %d", rec.Code, c.requests)
+	}
+	if n := len(m.snap()); n != 0 {
+		t.Fatalf("observed %d for a demo", n)
+	}
+}
+
+func TestAnalyticsDemoGuards(t *testing.T) {
+	reg := openReg(t)
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.demo = demo.Config{Domain: "demo.example.com"}
+	m := &memAnalytics{}
+	e.EnableAnalytics(m)
+	on := map[string]bool{}
+	arm := func(rt registry.Route) { on[release.RouteAccount(rt)+"/"+rt.App] = true; e.SetAnalyticsOn(on) }
+	observe := func(rt registry.Route, host string) int {
+		before := len(m.snap())
+		r := httptest.NewRequest("GET", "https://"+host+"/", nil)
+		r.Host = host
+		e.observeAnalytics(rt, r, &countingWriter{status: 200, ctype: "text/html"}, 1)
+		return len(m.snap()) - before
+	}
+
+	ordinary := registry.Route{Host: "app.example.com", App: "web", Account: "shop"}
+	arm(ordinary)
+	if !e.analyticsEnabled(ordinary) || observe(ordinary, "app.example.com") != 1 {
+		t.Fatal("ordinary app must still be observed")
+	}
+
+	for _, mark := range []registry.Route{
+		{Host: "app.example.com", App: "web", Account: "shop", DemoID: "x"},
+		{Host: "app.example.com", App: "web", Account: "shop", DemoHost: "h"},
+		{Host: "app.example.com", App: "web", Account: "shop", DemoLifetime: "l"},
+		{Host: "app.example.com", App: "web", Account: "shop", DemoExpiresAt: 1},
+	} {
+		arm(mark)
+		if e.analyticsEnabled(mark) || observe(mark, "app.example.com") != 0 {
+			t.Fatalf("marked route %+v observed", mark)
+		}
+	}
+
+	// Unmarked route on a reserved host, and an ordinary route reached
+	// through a reserved request host, in several spellings.
+	for _, host := range []string{"plucky-coral-60.demo.example.com", "Plucky-Coral-60.Demo.Example.com.", "plucky-coral-60.demo.example.com:443", "demo.example.com"} {
+		rt := registry.Route{Host: host, App: "web", Account: "shop"}
+		arm(rt)
+		if e.analyticsEnabled(rt) {
+			t.Fatalf("reserved route host %q enabled", host)
+		}
+		if observe(rt, host) != 0 {
+			t.Fatalf("reserved route host %q observed", host)
+		}
+		if observe(ordinary, host) != 0 {
+			t.Fatalf("reserved request host %q observed", host)
+		}
+	}
+	if observe(ordinary, "app.example.com") != 1 {
+		t.Fatal("ordinary behaviour changed")
 	}
 }

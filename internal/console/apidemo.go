@@ -200,7 +200,7 @@ func validateDemoAdmissionState(ctx context.Context, cfg Config, st *Store) erro
 	}
 	for _, key := range keys {
 		rest := strings.TrimPrefix(key, "apps/"+acct.Sqid+"/")
-		app, _, ok := strings.Cut(rest, "/")
+		app, path, ok := strings.Cut(rest, "/")
 		if !ok {
 			return errors.New("orphan objects: invalid app key")
 		}
@@ -209,6 +209,15 @@ func validateDemoAdmissionState(ctx context.Context, cfg Config, st *Store) erro
 			return fmt.Errorf("orphan objects lifecycle: %w", err)
 		}
 		if life == nil || life.DemoID == "" {
+			if life == nil && strings.HasPrefix(path, "analytics/") {
+				purged, err := st.purgedDemoApp(ctx, cfg.Demo, app)
+				if err != nil {
+					return err
+				}
+				if purged {
+					continue
+				}
+			}
 			return errors.New("orphan objects lack a demo app")
 		}
 	}

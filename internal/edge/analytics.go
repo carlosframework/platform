@@ -51,7 +51,17 @@ func (e *Edge) SetAnalyticsOn(on map[string]bool) {
 	e.analyticsOn.Store(&cp)
 }
 
+// demoAnalyticsRefused reports whether host is a demo's reserved name. It
+// reads only the demo config, so no switch map or call site can undo it.
+func (e *Edge) demoAnalyticsRefused(host string) bool {
+	name, _ := demoAuthority(host)
+	return e.demoReserved(name)
+}
+
 func (e *Edge) analyticsEnabled(rt registry.Route) bool {
+	if rt.IsDemo() || e.demoAnalyticsRefused(rt.Host) {
+		return false
+	}
 	m := e.analyticsOn.Load()
 	if m == nil {
 		return false
@@ -108,7 +118,7 @@ func isPrefetchPurpose(v string) bool {
 // wrapper is added for it and no path here can wake an instance.
 func (e *Edge) observeAnalytics(rt registry.Route, r *http.Request, ob *countingWriter, bytes int64) {
 	ref := e.analyticsMeter.Load()
-	if ref == nil || !e.analyticsEnabled(rt) {
+	if ref == nil || !e.analyticsEnabled(rt) || e.demoAnalyticsRefused(r.Host) {
 		return
 	}
 	// One observation per served response (geoip spec §9, codex R4-1): the

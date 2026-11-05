@@ -456,3 +456,14 @@ func (s *Store) WipeDemoAbuse(ctx context.Context, now time.Time) error {
 	}
 	return tx.Commit()
 }
+
+func (s *Store) purgedDemoApp(ctx context.Context, cfg demo.Config, app string) (bool, error) {
+	name, ok := strings.CutPrefix(app, demo.AppPrefix)
+	if !ok || !demo.ValidPublicName(name) || cfg.Account == "" {
+		return false, nil
+	}
+	var purged bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM demo_apps WHERE account_sqid=? AND app=? AND purged_at>0)
+OR EXISTS(SELECT 1 FROM demo_host_tombstones WHERE host=? AND purged_at>0)`, cfg.Account, app, name+"."+cfg.Domain).Scan(&purged)
+	return purged, err
+}

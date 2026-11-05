@@ -661,7 +661,8 @@ var plan9B8CensusInventory = []censusEntry{
 	{"internal/registry/aliassocket.go", "LayoutSibling", "key-site", "lit:instances", "675ab91403b73f0ce0a492d1ae09067d62e41ab202c20714b236501860d8435c"},
 	{"internal/activator/paths.go", "ExecBackend.pathsFor", "key-site", "lit:instances", "cbc01865e27934cb38baab9329a0867b899149531b4706a533a6956afc7c71b3"},
 	// Re-digested for fix-empty-app-key (census-ruling-fix-empty-app-key, platform-1e 2026-10-16): DayKey now returns an error for an empty or invalid account, app, box or date, and UpsertDay returns it before any Get or Put. Same single Put of the app-day file; no record key.
-	{"internal/analytics/day.go", "UpsertDay", "nonrecord", "sel:Put", "ab892656cdbce1c80f0c33441341cf9c94dd22f06716ffffbd6c025100adb1b8"},
+	// Re-digested for agent-start-demo-analytics-fix (Opus review, 2026-11-05): UpsertDay returns nil for a tmp-demo- app before any Get or Put, so demo buckets are dropped. One fewer write; same single Put otherwise; no record key.
+	{"internal/analytics/day.go", "UpsertDay", "nonrecord", "sel:Put", "07ba80aec076d8449b1ac3c698fd755cc88eb993bd21f7f28f4e353dc595355c"},
 	{"internal/appconfig/configack.go", "WriteConfigAck", "nonrecord", "sel:Put", "211c8417bdbd6c6721fc503db085e9df073adeba623d9daa1e226554760ef5d1"},
 	{"internal/appconfig/generation.go", "claimRawTouchGeneration", "nonrecord", "sel:Put", "313a5de17aee1b9ed6a344f6b785637c6978b60552a2243ef208c28eb8401a02"},
 	{"internal/appconfig/store.go", "applyAt", "nonrecord", "sel:Put", "d234e359f44951240e6c052d87a17587845fb263ef9499dae39dae6c5c763e47"},

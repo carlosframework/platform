@@ -38,8 +38,8 @@ func reportForm(t *testing.T, s *Server, host string) (*http.Cookie, url.Values)
 	if got := w.Header().Get("Referrer-Policy"); got != "same-origin" {
 		t.Fatalf("form Referrer-Policy = %q, want same-origin", got)
 	}
-	if !strings.Contains(w.Body.String(), `maxlength="300"`) {
-		t.Fatal("form must bound details to 300 UTF-16 code units")
+	if !strings.Contains(w.Body.String(), `maxlength="1000"`) {
+		t.Fatal("form must bound details to 1000 UTF-16 code units")
 	}
 	cookies := w.Result().Cookies()
 	if len(cookies) != 1 {

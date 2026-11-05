@@ -210,8 +210,15 @@ func (s *Server) retireDemoLocked(ctx context.Context, d DemoRow, now time.Time,
 		if err != nil {
 			return err
 		}
-		if len(keys) != 0 {
-			return errNoMarker
+		for _, key := range keys {
+			if !strings.HasPrefix(key, release.AppPrefix(d.AccountSqid, d.App)+"analytics/") {
+				return errNoMarker
+			}
+		}
+		for _, key := range keys {
+			if err := s.cfg.Releases.Delete(ctx, key); err != nil {
+				return err
+			}
 		}
 		return s.finishDemoPurge(ctx, d, now)
 	}
@@ -312,6 +319,54 @@ func (s *Server) finishDemoPurge(ctx context.Context, d DemoRow, now time.Time) 
 	s.audit(&Account{ID: d.AccountID, Sqid: d.AccountSqid}, d.App, expiryActor, "demo-purge", demoCopy["DEMO-EXPIRED-PURGED"])
 	s.bumpSerial(ctx)
 	return nil
+}
+
+func (s *Server) sweepDemoAnalytics(ctx context.Context) error {
+	if s.cfg.HostClaim || s.cfg.Releases == nil || s.cfg.Demo.Account == "" {
+		return nil
+	}
+	acct, err := s.store.AccountBySqid(s.cfg.Demo.Account)
+	if err != nil || acct == nil {
+		return err
+	}
+	prefix := "apps/" + acct.Sqid + "/"
+	keys, err := s.cfg.Releases.List(ctx, prefix)
+	if err != nil {
+		return err
+	}
+	byApp := map[string][]string{}
+	for _, key := range keys {
+		rest, ok := strings.CutPrefix(key, prefix)
+		if !ok {
+			continue
+		}
+		app, path, ok := strings.Cut(rest, "/")
+		if ok && strings.HasPrefix(path, "analytics/") {
+			byApp[app] = append(byApp[app], key)
+		}
+	}
+	var errs error
+	for app, keys := range byApp {
+		err := func() error {
+			defer s.lockApp(acct.Sqid, app)()
+			life, err := s.store.AppLife(acct.ID, app)
+			if err != nil || life != nil {
+				return err
+			}
+			purged, err := s.store.purgedDemoApp(ctx, s.cfg.Demo, app)
+			if err != nil || !purged {
+				return err
+			}
+			for _, key := range keys {
+				if err := s.cfg.Releases.Delete(ctx, key); err != nil {
+					return err
+				}
+			}
+			return nil
+		}()
+		errs = errors.Join(errs, err)
+	}
+	return errs
 }
 
 func (s *Server) ackDemoRetirement(ctx context.Context, name string, wire []byte) error {
