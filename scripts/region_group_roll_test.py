@@ -1498,6 +1498,39 @@ class AdapterTests(unittest.TestCase):
         self.assertIn("terminal=True", result)
         self.assertIn("complete", result)
 
+    def test_session_pty_stdin_is_terminal_without_eof(self):
+        script = """import os
+print('terminal=' + str(os.isatty(0)))
+os.set_blocking(0, False)
+try:
+    print('stdin=' + repr(os.read(0, 1)))
+except BlockingIOError:
+    print('stdin=open and silent')
+"""
+        result = roll.AWS.session_output([sys.executable, "-c", script], dict(os.environ), 5)
+        self.assertIn("terminal=True", result)
+        self.assertIn("stdin=open and silent", result)
+
+    def test_session_pty_plugin_returns_frames_without_stdin_eof(self):
+        plugin = Path(self.tmp.name) / "session-manager-plugin"
+        plugin.write_text("#!" + sys.executable + "\n" + """import os
+os.set_blocking(0, False)
+try:
+    eof = os.read(0, 1) == b''
+except BlockingIOError:
+    eof = False
+if eof:
+    print('Cannot perform start session: EOF')
+else:
+    print('nonce:BEGIN')
+    print('{}')
+    print('nonce:END:0')
+""")
+        plugin.chmod(0o700)
+        result = roll.AWS.session_output(
+            [plugin.name], dict(os.environ, PATH=self.tmp.name), 5)
+        self.assertEqual(result, "nonce:BEGIN\n{}\nnonce:END:0\n")
+
     def test_session_pty_timeout(self):
         with self.assertRaises(roll.Uncertain):
             roll.AWS.session_output([sys.executable, "-c", "import time; time.sleep(10)"], dict(os.environ), 0.1)

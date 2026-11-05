@@ -562,13 +562,15 @@ class AWS:
     def session_output(command, env, timeout, on_session=None):
         # The Session Manager plugin can lose buffered output without a terminal.
         # A local PTY supplies one without an external unbuffer dependency.
+        # Use it for stdin too: DEVNULL makes the plugin exit on EOF. The master
+        # stays open without writes, so stdin remains open and silent.
         master, slave = pty.openpty()
         proc = None
         body = bytearray()
         sessions = set()
         try:
             tty.setraw(slave)
-            proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=slave, stderr=slave,
+            proc = subprocess.Popen(command, stdin=slave, stdout=slave, stderr=slave,
                                     env=env, start_new_session=True)
             os.close(slave)
             slave = None
