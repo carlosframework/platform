@@ -17,7 +17,7 @@ import tempfile
 import time
 import unittest
 import zlib
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from types import SimpleNamespace
 
 from scripts.region_group_document_test import pattern
@@ -540,12 +540,61 @@ class ClientFixtureTests(unittest.TestCase):
 
     def test_client_send_preserves_live_frame_payload(self):
         config = dict(profile='example', region='eu-west-1', document='example-document')
+        adapter = SimpleNamespace(last_session_id='owned-session',
+                                  invoke=Mock(return_value=live.frame()))
         with patch.object(client.uuid, 'uuid4', return_value=SimpleNamespace(hex=live.NONCE)), \
-                patch.object(frames.roll.AWS, 'invoke', return_value=live.frame()) as invoke:
+                patch.object(frames.roll, 'AWS', wraps=frames.roll.AWS, return_value=adapter):
             result = client.send(config, IID, 'status')
         self.assertEqual(json.loads(result), live.status())
+        invoke = adapter.invoke
+        self.assertEqual(invoke.call_count, 1)
         self.assertEqual(invoke.call_args.args[:2], ('ssm', 'start-session'))
         self.assertEqual(invoke.call_args.kwargs, dict(timeout=120, raw=True))
+
+    def test_client_timeout_terminates_seen_session_once(self):
+        timeout = frames.roll.Uncertain('original timeout', timeout=True)
+        adapter = SimpleNamespace(last_session_id='owned-session',
+                                  invoke=Mock(side_effect=[timeout, {}]))
+        with patch.object(frames.roll, 'AWS', wraps=frames.roll.AWS, return_value=adapter):
+            with self.assertRaises(frames.roll.Uncertain) as caught:
+                client.send(dict(document='example-document'), IID, 'status')
+        self.assertIs(caught.exception, timeout)
+        self.assertEqual(adapter.invoke.call_count, 2)
+        self.assertEqual(adapter.invoke.call_args.args,
+                         ('ssm', 'terminate-session', ['--session-id', 'owned-session']))
+
+    def test_client_terminate_failure_preserves_original_error(self):
+        for original in (frames.roll.Uncertain('original timeout', timeout=True),
+                         RuntimeError('start-session failed')):
+            with self.subTest(original=original):
+                terminate = frames.roll.Uncertain('ValidationException: Session is not in a valid state')
+                adapter = SimpleNamespace(last_session_id='owned-session',
+                                          invoke=Mock(side_effect=[original, terminate]))
+                with patch.object(frames.roll, 'AWS', wraps=frames.roll.AWS, return_value=adapter), \
+                        patch.object(client.sys, 'stderr', new_callable=io.StringIO) as stderr:
+                    with self.assertRaises(type(original)) as caught:
+                        client.send(dict(document='example-document'), IID, 'status')
+                self.assertIs(caught.exception, original)
+                self.assertEqual(adapter.invoke.call_count, 2)
+                self.assertEqual(stderr.getvalue().splitlines(), [client.TEXT['session_cleanup']])
+
+    def test_client_error_without_session_id_does_not_terminate(self):
+        original = frames.roll.Uncertain('original timeout', timeout=True)
+        adapter = SimpleNamespace(last_session_id=None, invoke=Mock(side_effect=original))
+        with patch.object(frames.roll, 'AWS', wraps=frames.roll.AWS, return_value=adapter):
+            with self.assertRaises(frames.roll.Uncertain) as caught:
+                client.send(dict(document='example-document'), IID, 'status')
+        self.assertIs(caught.exception, original)
+        self.assertEqual(adapter.invoke.call_count, 1)
+
+    def test_client_bad_frame_after_completed_session_does_not_terminate(self):
+        adapter = SimpleNamespace(last_session_id='owned-session',
+                                  invoke=Mock(return_value=live.frame().replace(':END:0', ':END:1')))
+        with patch.object(client.uuid, 'uuid4', return_value=SimpleNamespace(hex=live.NONCE)), \
+                patch.object(frames.roll, 'AWS', wraps=frames.roll.AWS, return_value=adapter):
+            with self.assertRaisesRegex(RuntimeError, client.TEXT['remote']):
+                client.send(dict(document='example-document'), IID, 'status')
+        self.assertEqual(adapter.invoke.call_count, 1)
 
     def test_rehearsal_online_parses_live_ssm_shape(self):
         api = rehearse.AWS(SimpleNamespace(profile='example', region='eu-west-1'))

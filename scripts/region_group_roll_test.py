@@ -1544,6 +1544,31 @@ class AdapterTests(unittest.TestCase):
             finally:
                 j.close()
 
+    def test_timeout_termination_failure_preserves_timeout_and_journals_both(self):
+        adapter = roll.AWS(self.config)
+        timeout = roll.Uncertain('original timeout', timeout=True)
+        terminate = roll.Uncertain('ValidationException: Session is not in a valid state')
+        def invoke(service, verb, args, **kwargs):
+            if verb == 'terminate-session':
+                raise terminate
+            adapter.session_started('owned-session')
+            raise timeout
+        with self.store.lock():
+            j = self.store.create(dict(transaction='test', config=self.config, iid=IID, new=NEW))
+            try:
+                op = roll.Operator(self.config, adapter, self.store, j, output=self.output)
+                with patch.object(adapter, 'invoke', side_effect=invoke) as calls:
+                    with self.assertRaises(roll.Uncertain) as caught:
+                        op.box(IID, 'apply')
+                self.assertIs(caught.exception, timeout)
+                self.assertEqual(calls.call_count, 2)
+                self.assertEqual(j.last('error', op='session')['reason'], str(timeout))
+                self.assertEqual(j.last('error', op='terminate_session')['reason'], str(terminate))
+                self.assertIsNone(adapter.session_observer)
+                self.assertIn(roll.TEXT['session_cleanup'], self.output.getvalue())
+            finally:
+                j.close()
+
     def test_unexpected_exit_success_is_uncertain_success(self):
         adapter = roll.AWS(self.config)
         with patch.object(adapter, "invoke", return_value={}):

@@ -98,6 +98,7 @@ TEXT = {
     "ready": "Ready for attended maintenance.",
     "sequence": "Prepare, lower minimum, enter Standby, verify deregistration, permit, apply, verify, return, restore minimum, revoke.",
     "refused": "Refused: {reason}",
+    "session_cleanup": "Session cleanup failed. The original session error is retained.",
     "alert": "ALERT: {reason}. Keep the member and transaction for the operator.",
     "fail": "FAIL: {reason}. Stop further rolls and resolve the provider contract.",
     "done": "Member returned and permit revoked.",
@@ -816,7 +817,10 @@ class Operator:
                        session_id=getattr(self.api, "last_session_id", None) if op == "session" else None)
             if (op == "session" and isinstance(exc, Uncertain) and exc.details.get("timeout") and
                     getattr(self.api, "last_session_id", None)):
-                self.call("terminate_session", session_id=self.api.last_session_id)
+                try:
+                    self.call("terminate_session", session_id=self.api.last_session_id)
+                except BaseException:
+                    self.say("ALERT", TEXT["session_cleanup"])
             raise
         finally:
             if op == "session":

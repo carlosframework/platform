@@ -11,7 +11,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from scripts import region_group_frames as frames
 from bundle import build
 
-TEXT = json.loads(Path(__file__).with_name('text.json').read_text())
+TEXT = dict(json.loads(Path(__file__).with_name('text.json').read_text()),
+            session_cleanup=frames.roll.TEXT['session_cleanup'])
 
 
 def command(verb, nonce, **fields):
@@ -37,10 +38,17 @@ def send(config, iid, verb, **fields):
         output = adapter.invoke('ssm', 'start-session', ['--target', iid,
             '--document-name', config['document'], '--parameters', json.dumps({'command': [cmd]})],
             timeout=120, raw=True)
-        return result(output, nonce)
-    finally:
+    except BaseException:
         if adapter.last_session_id:
-            adapter.invoke('ssm', 'terminate-session', ['--session-id', adapter.last_session_id])
+            try:
+                adapter.invoke('ssm', 'terminate-session', ['--session-id', adapter.last_session_id])
+            except BaseException:
+                try:
+                    print(TEXT['session_cleanup'], file=sys.stderr)
+                except OSError:
+                    pass
+        raise
+    return result(output, nonce)
 
 
 def main():
