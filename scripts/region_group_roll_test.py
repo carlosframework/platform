@@ -129,6 +129,14 @@ class Fake:
                         members={i: v for i, v in self.states.items() if v != "Terminated"}, healthy={i: True for i in self.states},
                         target_groups=self.c["target_groups"],
                         template={"LaunchTemplateId": "lt-example", "Version": "1"})
+        if op == "instance":
+            iid = a["iid"]
+            if iid not in self.states or self.states[iid] == "Terminated":
+                return []
+            return [dict(InstanceId=iid, AutoScalingGroupName=self.c["group"],
+                         LifecycleState=self.states[iid], HealthStatus="Healthy",
+                         LaunchTemplate=self.perform("group", {})["template"],
+                         AvailabilityZone=self.c["region"] + "a", ProtectedFromScaleIn=False)]
         if op == "targets":
             if (self.target_ready_at is not None and self.now >= self.target_ready_at
                     and self.states[IID] in {"InService", "PreInService", "Pending:Proceed"}):
@@ -1000,6 +1008,95 @@ class RoundOneTests(unittest.TestCase):
                             "--transaction", self.store.active_id()])
         self.assertEqual(rc, 0)
         self.assertEqual(before, {p.name: p.read_bytes() for p in self.store.directory.iterdir()})
+
+
+class RollTransactionTests(unittest.TestCase):
+    setUp = StandbyTests.setUp
+    engine = StandbyTests.engine
+    run_roll = StandbyTests.run_roll
+
+    def test_chosen_transaction_cli_reaches_journal_active_and_permit(self):
+        tx = "B6_fault-2026_11_05"
+        config = Path(self.tmp.name) / "config.json"
+        config.write_text(json.dumps(self.config))
+        op = self.engine()
+        observed = []
+
+        def after(name):
+            if name == "permit":
+                observed.append(self.store.read(self.store.active))
+                self.assertEqual(op.j.events[0]["transaction"], tx)
+                self.assertEqual(self.fake.boxes[IID]["permit"]["transaction"], tx)
+
+        self.fake.after = after
+        with patch.object(roll.os, "geteuid", return_value=0), \
+                patch.object(roll, "State", return_value=self.store), \
+                patch.object(roll, "AWS", return_value=self.fake), \
+                patch.object(roll, "Operator", return_value=op):
+            rc = roll.main(["--config", str(config), "--attended-by", "tester", "roll",
+                            "--member", IID, "--to-sha256", NEW, "--transaction", tx])
+        self.assertEqual(rc, 0)
+        self.assertEqual(observed, [{"transaction": tx}])
+        with closing(self.store.load(tx)) as journal:
+            self.assertEqual(journal.events[0]["transaction"], tx)
+            self.assertIsNotNone(journal.last("done"))
+        self.assertIsNone(self.store.active_id())
+
+    def test_finished_transaction_refuses_without_calls_or_writes(self):
+        self.run_roll()
+        tx = next(self.store.directory.glob("*.jsonl")).stem
+        self.fake.calls.clear()
+        with self.store.lock():
+            before = {p.name: p.read_bytes() for p in self.store.directory.iterdir()}
+            with self.assertRaisesRegex(roll.Refusal, roll.TEXT["record"]):
+                self.engine().roll(IID, OLD, transaction=tx)
+            self.assertEqual(before, {p.name: p.read_bytes() for p in self.store.directory.iterdir()})
+        self.assertEqual(self.fake.calls, [])
+        self.assertFalse(self.store.active.exists())
+
+    def test_unfinished_transaction_refuses_without_calls_or_writes(self):
+        tx = "unfinished-roll"
+        with self.store.lock():
+            with closing(self.store.create(dict(transaction=tx, config=self.config))):
+                pass
+            before = {p.name: p.read_bytes() for p in self.store.directory.iterdir()}
+            with self.assertRaisesRegex(roll.Refusal, roll.TEXT["active"]):
+                self.engine().roll(IID, NEW, transaction=tx)
+            self.assertEqual(before, {p.name: p.read_bytes() for p in self.store.directory.iterdir()})
+        self.assertEqual(self.fake.calls, [])
+
+    def test_invalid_or_probe_transaction_refuses_before_state_access(self):
+        for tx in ("", "../escape", "has.dot", "space id", "x" * 81, "id\n", "caf\u00e9", "probe-", "probe-test", 42):
+            with self.subTest(transaction=tx), \
+                    patch.object(self.store, "active_id", side_effect=AssertionError("state accessed")):
+                before = {p.name: p.read_bytes() for p in self.store.directory.iterdir()}
+                with self.assertRaisesRegex(roll.Refusal, roll.TEXT["record"]):
+                    self.engine().roll(IID, NEW, transaction=tx)
+                self.assertEqual(before, {p.name: p.read_bytes() for p in self.store.directory.iterdir()})
+        self.assertEqual(self.fake.calls, [])
+
+    def test_cli_invalid_or_probe_transaction_refuses_before_config_or_state(self):
+        for tx in ("", "../escape", "x" * 81, "probe-test"):
+            with self.subTest(transaction=tx), \
+                    patch.object(roll.os, "geteuid", side_effect=AssertionError("validation was late")), \
+                    patch.object(roll.Path, "read_bytes", side_effect=AssertionError("config read")), \
+                    patch.object(roll, "State") as state, patch.object(roll, "AWS") as aws, \
+                    patch.object(roll.sys, "stderr", self.output):
+                self.assertEqual(roll.main([
+                    "--config", "unused.json", "roll", "--member", IID,
+                    "--to-sha256", NEW, "--transaction", tx]), 1)
+                state.assert_not_called()
+                aws.assert_not_called()
+        self.assertEqual(self.fake.calls, [])
+
+    def test_default_transaction_is_uuid_hex(self):
+        self.run_roll()
+        path, = self.store.directory.glob("*.jsonl")
+        self.assertRegex(path.stem, r"^[0-9a-f]{32}$")
+        with closing(self.store.load(path.stem)) as journal:
+            self.assertEqual(journal.events[0]["transaction"], path.stem)
+        self.assertEqual(self.fake.writes, ["prepare", "minimum", "enter", "permit", "apply",
+                                           "exit", "minimum", "revoke"])
 
 
 class RoundTwoTests(unittest.TestCase):

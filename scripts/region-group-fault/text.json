@@ -1,0 +1,19 @@
+{
+  "root": "Run the installed harness as root. Test roots are refused for root.",
+  "unsafe": "Refused unsafe harness state or arguments.",
+  "failed": "Harness command failed. Inspect the local log before proceeding.",
+  "fallback": "WARNING: kernel set timeouts are unavailable. Only the verified local timer will remove this fault.",
+  "rehearsal": "The rehearsal override file is present. This file must never exist on a group member.",
+  "remote": "No successful framed result. Read local evidence after access returns.",
+  "leaked": "LEAKED {iid}",
+  "result": "{phase}: {result}",
+  "dry": "Dry run. No AWS command was executed.",
+  "required": "Supply every deployment value and a pinned commit explicitly.",
+  "probe": "Rehearsal assertions failed. Retain the evidence and stop.",
+  "copy": "Operator wording awaits the controller's later copy pass.",
+  "unknown_leak": "LEAKED unknown instance for client token {token}",
+  "bundle_size": "The bundle exceeds the approved command size.",
+  "log_failed": "Local evidence could not be written. Fault removal continues.",
+  "repair_scope": "Phase 5 proves that the drop-in and marker file survive a unit rewrite and daemon-reload. It does not exercise requireGroupMaintenance(\"repair\"): there is no group marker on the runner. No adopt command runs while armed.",
+  "hairpin_scope": "The pinned 60-hairpin.conf, reset service and carlos_group_imds setup are installed. Reset hooks run in the pinned order. Hairpin installation, address state and sysctl setup are skipped because the runner has no signed group marker or protected address snapshot; reset can be a no-op. Inspect the journal and ExecStartPre evidence before accepting ordering."
+}

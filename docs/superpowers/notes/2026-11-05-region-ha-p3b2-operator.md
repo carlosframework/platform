@@ -5,6 +5,9 @@ root-owned operator host. It rolls one member through Auto Scaling Standby
 and keeps a journal for recovery. You need Python 3, the AWS CLI and its
 Session Manager plugin, plus a terminal or an explicit `--attended-by` name.
 Do not run it from cron, a service, a timer or a member's credentials.
+Copy the roll and probe scripts from the same pinned commit and verify both
+hashes. They share the state directory and distinguish probe journals from
+software-roll journals. An older roll script may lack that check.
 
 These examples are for a later approved window. Replace the placeholders
 with the values on your dated card. The
@@ -15,12 +18,14 @@ provider observation that must pass before the first roll.
 python3 scripts/region-group-roll.py --config '<config.json>' plan \
   --member '<iid-a>' --to-sha256 '<new-artifact-sha256>'
 python3 scripts/region-group-roll.py --config '<config.json>' roll \
-  --member '<iid-a>' --to-sha256 '<new-artifact-sha256>'
+  --member '<iid-a>' --to-sha256 '<new-artifact-sha256>' --transaction '<transaction>'
 python3 scripts/region-group-roll.py --config '<config.json>' status \
   --transaction '<transaction>'
 python3 scripts/region-group-roll.py --config '<config.json>' resume \
   --transaction '<transaction>'
 ```
+
+Use the optional `roll --transaction` to choose an unused ID before arming the fault harness, so its marker matches the roll's permit. IDs use 1 to 80 ASCII letters, digits, underscores or hyphens and cannot start with `probe-`; an existing journal refuses reuse even after completion. Omit the flag to generate a UUID.
 
 `plan` reads cloud state and root status and saves a local inspection log.
 It does not prepare an artifact or change the group or box. A clean plan is
@@ -35,8 +40,8 @@ first provider call is root status. Never replace a lost journal with a new
 transaction to get past a refusal.
 
 Do not run `tofu apply` or make any other change to the region-host module
-or group while any roll transaction is unfinished or `provider-divergence.json`
-exists. Carry this freeze on the dated card. OpenTofu owns `min_size` and
+or group while any probe or roll transaction is unfinished or
+`provider-divergence.json` exists. Carry this freeze on the dated card. OpenTofu owns `min_size` and
 `desired_capacity` in `infra/modules/region-host/group.tf`, with no
 `ignore_changes`, so an apply resets both to N. AWS then launches an extra
 member while one is in Standby, and ExitStandby is refused.
@@ -50,11 +55,20 @@ it is an Allow policy, not a permissions boundary.
 
 Set `group_operator_session_document_arn` to the approved document ARN in
 the deployment configuration. The tool's `document` field is its name.
-The default is `AWS-StartNonInteractiveCommand`; an approved custom document
-must belong to the same account and region. It must accept `command` and
-run noninteractive commands as root. The tool checks uid 0. The general
-`SSM-SessionManagerRunShell` document is refused. Verify actual document
-and role/SSO authorization using the witness card.
+Use the account-owned document built by
+`infra/modules/region-group-operator-document`, in the same account and region.
+It accepts `command`, runs noninteractive commands as root and restricts the
+parameter to the tool's framed commands (Branch T). The default
+`AWS-StartNonInteractiveCommand` does not establish root access; the tool
+checks uid 0. The general `SSM-SessionManagerRunShell` document is refused.
+Record content, hash and the document version actually used, and verify live
+role/SSO authorization using the witness card.
+
+Keep `harness_bundle_sha256` unset for ordinary probes and rolls. During the
+approved fault window only, setting it enables Branch H for that exact bundle
+and the harness's fixed verbs. After uninstalling the harness, unset it and
+deploy a new T-only document version. Branch H is test apparatus, not a
+general shell or a change to the roll's maintenance authority.
 
 The JSON config requires exactly these fields. Unknown or duplicate keys
 refuse. Keep the same config for the lifetime of a transaction.
@@ -90,7 +104,25 @@ transaction `.jsonl` files and observation records. The group subdirectory
 is the first 32 hexadecimal characters of SHA256(`group_arn`). `plan` prints
 its path, even when the provider observation is missing.
 
-After the approved unchanged-member probe passes, the controller installs
+Run the unchanged-member probe with:
+
+```sh
+python3 scripts/region-group-probe.py --config '<config.json>' \
+  --attended-by '<operator>' probe --member '<iid-a>'
+```
+
+Its `status --transaction '<probe-id>'` reads saved evidence only; `resume` with
+the same transaction takes the group lock and continues from fresh reads.
+Use the probe script's `abandon` only before any group write or Exit intent.
+Roll recovery verbs refuse probe journals. An unfinished probe remains active
+and blocks plan/roll even while no process holds the lock. A hook/blocked
+refusal at final verification needs controller divergence handling, not
+deletion of `active.json`.
+
+The probe writes a hash-chained 0600 `probe-<32hex>.jsonl`, including raw member
+lifecycle and activity observations. On pass it journals `probe-pass` and
+prints a candidate observation record; it never installs that file itself.
+After checking the approved unchanged-member probe pass, the controller installs
 `provider-observation.json` in that directory with exactly these fields:
 `v: 1`, `group_arn`, `hook`, `template` (the exact described LaunchTemplate
 object with its pinned numeric version), and `documented_no_hook: true`.

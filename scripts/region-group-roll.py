@@ -83,6 +83,7 @@ TEXT = {
     "member": "Exact instance ID to maintain.",
     "sha": "Verified release artifact SHA256 for this architecture.",
     "transaction": "Transaction ID from the saved journal.",
+    "roll_transaction": "Choose an unused transaction ID before arming the fault harness. The `probe-` prefix is reserved.",
     "plan": "Read readiness and list refusals. Change no group or box state.",
     "roll": "Roll one member to the named artifact.",
     "rollback": "Restore this transaction's old artifact while in Standby.",
@@ -107,6 +108,7 @@ TEXT = {
     "busy": "Another operator holds the group lock",
     "active": "An unfinished transaction already exists",
     "record": "The transaction record is missing or corrupt",
+    "journal_kind": "This command cannot operate on this journal kind",
     "scope": "The configured group, account, region or target groups do not match",
     "observation": "A matching approved no-hook provider observation is required",
     "blocked": "Provider divergence blocks new rolls",
@@ -520,7 +522,13 @@ class State:
 
     def create(self, header):
         require(self.held and self.active_id() is None, "active")
-        j = Journal(self.directory / (header["transaction"] + ".jsonl"), self.owner, create=True)
+        try:
+            j = Journal(self.directory / (header["transaction"] + ".jsonl"), self.owner, create=True)
+        except FileExistsError as exc:
+            raise Refusal(TEXT["record"]) from exc
+        header = dict(header)
+        if "kind" in header:
+            header["header"] = {"kind": header.pop("kind")}
         j.add("begin", **header)
         sync_directory(self.directory)
         self.write(self.active, {"transaction": header["transaction"]})
@@ -677,6 +685,9 @@ class AWS:
                         members={i["InstanceId"]: i["LifecycleState"] for i in g["Instances"]},
                         healthy={i["InstanceId"]: i["HealthStatus"] == "Healthy" for i in g["Instances"]},
                         target_groups=g["TargetGroupARNs"], template=g.get("LaunchTemplate"))
+        if op == "instance":
+            return self.invoke("autoscaling", "describe-auto-scaling-instances",
+                               ["--instance-ids", a["iid"]])["AutoScalingInstances"]
         if op == "targets":
             r = self.invoke("elbv2", "describe-target-health", ["--target-group-arn", a["arn"]])
             result = {}
@@ -756,6 +767,8 @@ class AWS:
 
 
 class Operator:
+    journal_kind = "roll"
+
     def __init__(self, config, adapter, state, journal=None, clock=time.time,
                  sleep=time.sleep, output=sys.stdout, attended_by=None):
         self.c, self.api, self.state, self.j = config, adapter, state, journal
@@ -779,19 +792,24 @@ class Operator:
         session = sum(r.get("op") == "session" and r["kind"] == "intent" for r in self.j.events) + 1 if self.j else 1
         intent = self.event("intent", op=op, args=args, session=session if op == "session" else None)
         dispatched = False
+        dispatch_evidence = {}
         if op == "session":
             self.api.session_observer = lambda sid: self.event(
                 "session-opened", session_id=sid, intent=intent["seq"] if intent else None)
         try:
             # Include the durable intent's fsync in the age at the write.
-            if freshness is not None and not 0 <= self.clock() - freshness <= 5:
-                raise ObservationExpired(TEXT["admission"])
+            if freshness is not None:
+                age = self.clock() - freshness
+                dispatch_evidence["exit_observation_age"] = age
+                if not 0 <= age <= 5:
+                    raise ObservationExpired(TEXT["admission"])
             dispatched = True
             result = self.api.request(op, args)
             received_at = self.clock()
         except BaseException as exc:
             self.event("error", intent=intent["seq"] if intent else None, op=op, error=type(exc).__name__,
                        reason=str(exc), details=getattr(exc, "details", {}), dispatched=dispatched,
+                       **dispatch_evidence,
                        session_id=getattr(self.api, "last_session_id", None) if op == "session" else None)
             if (op == "session" and isinstance(exc, Uncertain) and exc.details.get("timeout") and
                     getattr(self.api, "last_session_id", None)):
@@ -801,7 +819,7 @@ class Operator:
             if op == "session":
                 self.api.session_observer = None
         self.event("response", intent=intent["seq"] if intent else None, op=op, result=result,
-                   received_at=received_at,
+                   received_at=received_at, **dispatch_evidence,
                    session_id=getattr(self.api, "last_session_id", None) if op == "session" else None)
         self.last_response_at = received_at
         return result
@@ -932,11 +950,14 @@ class Operator:
         self.say("journal", str(inspection))
         return not refusals
 
-    def roll(self, iid, digest):
+    def roll(self, iid, digest, transaction=None):
+        if transaction is not None:
+            require(isinstance(transaction, str) and TX.fullmatch(transaction) and
+                    not transaction.startswith("probe-"), "record")
         require(self.state.held and self.state.active_id() is None, "active")
         # Journal even preflight sessions; a failed preflight has no AWS group
         # writes, but its session count and evidence must still survive.
-        tx = uuid.uuid4().hex
+        tx = uuid.uuid4().hex if transaction is None else transaction
         self.j = self.state.create(dict(transaction=tx, config=self.c, iid=iid, new=digest,
                                         attended_by=self.attended))
         self.header = self.j.events[0]
@@ -960,13 +981,18 @@ class Operator:
         phase = self.j.last("phase") or {}
         observed = self.j.last("snapshot") or {}
         return dict(transaction=header["transaction"], iid=header["iid"],
-                    old_sha256=valid.get("old"), new_sha256=header["new"],
+                    old_sha256=valid.get("old"), new_sha256=valid.get("new", header.get("new")),
                     phase=phase.get("phase", "preflight"), done=self.j.last("done"),
                     last_observed_at=observed.get("at"), last_observed_group=observed.get("group"),
                     sessions=sum(r["kind"] == "intent" and r.get("op") == "session" for r in self.j.events),
                     last_event=self.j.events[-1], journal=str(self.j.path))
 
+    def check_journal_kind(self):
+        require(self.j and self.j.events[0].get("header", {}).get("kind", "roll") ==
+                self.journal_kind, "journal_kind")
+
     def abandon(self):
+        self.check_journal_kind()
         require(self.j and self.state.held and self.state.active_id() == self.j.path.stem, "record")
         # Prepare sessions may stage an artifact, but cannot change the group
         # or a running binary. Even an unsent group write intent blocks closure.
@@ -983,6 +1009,7 @@ class Operator:
         self.say("abandon", TEXT["abandoned"])
 
     def restore_header(self):
+        self.check_journal_kind()
         require(self.j and self.state.held and self.state.active_id() == self.j.path.stem, "record")
         self.header = dict(self.j.events[0])
         valid = self.j.last("validated")
@@ -1333,22 +1360,26 @@ class Operator:
                     self.call("minimum", value=h["n"])
                     group, observed = None, {}
                 elif action == "finish-return":
-                    s = ready["status"]
-                    if s["permit"].get("state") != "absent":
-                        require(s["permit"].get("transaction") == h["transaction"], "permit")
-                        self.event("phase", phase="revocation")
-                        self.box(iid, "revoke")
-                        require(self.box(iid)["permit"].get("state") == "absent", "permit")
-                    self.event("done", outcome="failed-probe-recovered" if self.j.last("failed-probe") else "returned",
-                               provider_divergence=self.state.blocked.exists())
-                    self.state.finish()
-                    self.say("done", TEXT["done"])
+                    self.finish_return(ready)
                     return
                 else:
                     raise AssertionError(decision)
             except (Refusal, Uncertain) as exc:
                 error = exc
                 observed["describe_error" if action == "describe" else "operation_error"] = True
+
+    def finish_return(self, ready):
+        h, iid = self.header, self.header["iid"]
+        s = ready["status"]
+        if s["permit"].get("state") != "absent":
+            require(s["permit"].get("transaction") == h["transaction"], "permit")
+            self.event("phase", phase="revocation")
+            self.box(iid, "revoke")
+            require(self.box(iid)["permit"].get("state") == "absent", "permit")
+        self.event("done", outcome="failed-probe-recovered" if self.j.last("failed-probe") else "returned",
+                   provider_divergence=self.state.blocked.exists())
+        self.state.finish()
+        self.say("done", TEXT["done"])
 
 
 def main(argv=None):
@@ -1362,11 +1393,16 @@ def main(argv=None):
             p.add_argument("--member", required=True, help=TEXT["member"])
         if verb in {"plan", "roll"}:
             p.add_argument("--to-sha256", required=True, help=TEXT["sha"])
+        if verb == "roll":
+            p.add_argument("--transaction", help=TEXT["roll_transaction"])
         if verb in {"rollback", "resume", "status", "return", "abandon"}:
             p.add_argument("--transaction", required=True, help=TEXT["transaction"])
     args = parser.parse_args(argv)
     journal = None
     try:
+        if args.command == "roll" and args.transaction is not None:
+            require(TX.fullmatch(args.transaction) and
+                    not args.transaction.startswith("probe-"), "record")
         require(os.geteuid() == 0, "root")
         require(sys.stdin.isatty() or bool(args.attended_by and args.attended_by.strip()), "attended_required")
         config = validate_config(decode(Path(args.config).read_bytes()))
@@ -1385,7 +1421,7 @@ def main(argv=None):
                     journal = op.j
             elif args.command == "roll":
                 try:
-                    op.roll(args.member, args.to_sha256)
+                    op.roll(args.member, args.to_sha256, transaction=args.transaction)
                 finally:
                     journal = op.j
             else:

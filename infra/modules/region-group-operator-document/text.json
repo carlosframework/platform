@@ -1,0 +1,5 @@
+{
+  "command": "The framed group-maintenance command",
+  "name": "Use 3 to 128 letters, digits, underscores, dots or hyphens. The name must not start with AWS- or equal SSM-SessionManagerRunShell.",
+  "sha256": "Use null to disable the witness harness, or the bundle's 64-character lowercase hexadecimal SHA256 digest."
+}
