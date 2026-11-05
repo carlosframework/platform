@@ -45,14 +45,14 @@ const haCapacityPoolRefusal = "Capacity for pool %s in %s could not be checked. 
 
 // requireHACreateCapacity reads the shared observation before a new create's
 // first mutation. It selects no executor and grants no runtime authority.
-func (s *Server) requireHACreateCapacity(ctx context.Context, region, pool string) *doorRefusal {
+func (s *Server) requireHACreateCapacity(ctx context.Context, region, pool string, sidecarPlacement ...string) *doorRefusal {
 	if !s.haRegion(region) {
 		return nil
 	}
 	name := s.homeRegionOut(region)
 	decision := HACapacityDecision{Kind: HACapacityUnknown}
 	if obs, available := s.HACapacity(); available {
-		decision = obs.Decide(name, pool, s.haCapacity.Load().clock.Now())
+		decision = obs.Decide(name, pool, s.haCapacity.Load().clock.Now(), sidecarPlacement...)
 	}
 	switch decision.Kind {
 	case HACapacityAllow:

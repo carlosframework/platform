@@ -134,11 +134,13 @@ var (
 // decoder ignores, which is the point.
 type edgesFileView struct {
 	edgesfile.AdmissionFields
-	etag  string
-	V     int                      `json:"v"`
-	Box   string                   `json:"box"`
-	EIP   string                   `json:"eip"`
-	Hosts map[string]edgesHostView `json:"hosts"`
+	ServedPools    edgesfile.PoolEvidence `json:"served_pools"`
+	AcceptsInbound json.RawMessage        `json:"accepts_inbound"`
+	etag           string
+	V              int                      `json:"v"`
+	Box            string                   `json:"box"`
+	EIP            string                   `json:"eip"`
+	Hosts          map[string]edgesHostView `json:"hosts"`
 	// PrivateIP, PrivateCIDR, Region and Placement choose the dial address
 	// (region HA spec 2 §6, edgesfile.Reader.Dial). All are absent from a writer that
 	// predates them, and the dial is then EIP, as before.

@@ -94,22 +94,44 @@ const sidecarMaxSeconds = 30 * 24 * 60 * 60
 // tell an app its feature had been switched off. The 409 names SIDECARS' own
 // enable verb: an app with instances enabled and sidecars not is the ordinary
 // state, so pointing at the other family's verb would be actively wrong.
-func (s *Server) sidecarManifest(ctx context.Context, w http.ResponseWriter, acct *Account, app string) (*provision.SidecarManifest, bool) {
-	m, err := provision.GetSidecarManifest(ctx, s.cfg.Releases, acct.Sqid, app)
+func (s *Server) sidecarManifest(ctx context.Context, w http.ResponseWriter, acct *Account, app string) (*provision.SidecarManifest, string, bool) {
+	m, etag, err := provision.GetSidecarManifestETag(ctx, s.cfg.Releases, acct.Sqid, app)
 	switch {
 	case err == nil:
-		return m, true
+		return m, etag, true
 	case errors.Is(err, os.ErrNotExist):
 		// Membership (or binding) is already proven, so this may name its
 		// cause and the act that fixes it.
 		jsonError(w, http.StatusConflict,
 			"sidecars are not enabled for "+app+" — enable them first (carlos sidecars enable -app "+app+")")
-		return nil, false
+		return nil, "", false
 	default:
 		log.Printf("console: api sidecars manifest %s/%s: %v", acct.Sqid, app, err)
 		jsonError(w, http.StatusBadGateway, "could not read sidecar settings")
-		return nil, false
+		return nil, "", false
 	}
+}
+
+// recheckSidecarHAManifest runs under the app lock, before any create
+// writes. Enable holds that lock through its record check and manifest CAS:
+// if create wins, enable sees the stamp; if enable wins, create rejects the
+// changed manifest. Comparing etags also refuses stale placement policy.
+func (s *Server) recheckSidecarHAManifest(ctx context.Context, rec provision.SidecarRecord, etag string) *doorRefusal {
+	if !rec.HA {
+		return nil
+	}
+	m, current, err := provision.GetSidecarManifestETag(ctx, s.cfg.Releases, rec.Account, rec.App)
+	if err != nil {
+		log.Printf("console: api sidecars manifest %s/%s: %v", rec.Account, rec.App, err)
+		return &doorRefusal{Status: http.StatusBadGateway, Msg: "could not read sidecar settings"}
+	}
+	if !m.HibernateOrDefault() {
+		return &doorRefusal{Status: http.StatusBadRequest, Msg: "high availability sidecars must allow hibernation."}
+	}
+	if current != etag {
+		return &doorRefusal{Status: http.StatusConflict, Msg: "sidecar settings changed while this request was in flight — try again"}
+	}
+	return nil
 }
 
 // sidecarListRecord wraps provision.SidecarRecord with the console's own
@@ -230,7 +252,7 @@ func (s *Server) handleAPISidecarCreate(w http.ResponseWriter, r *http.Request) 
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
 	defer cancel()
-	m, ok := s.sidecarManifest(ctx, w, acct, app)
+	m, manifestETag, ok := s.sidecarManifest(ctx, w, acct, app)
 	if !ok {
 		return
 	}
@@ -344,6 +366,11 @@ func (s *Server) handleAPISidecarCreate(w http.ResponseWriter, r *http.Request) 
 	// The shape rails, at the door — the same door the box's reconcile pass
 	// re-checks them at, because neither side trusts the other about what is
 	// in the bucket. The message is ValidateSidecarShape's own.
+	rec.HA = s.haRegion(rec.Region)
+	if rec.HA && !m.HibernateOrDefault() {
+		jsonError(w, http.StatusBadRequest, "high availability sidecars must allow hibernation.")
+		return
+	}
 	if err := provision.ValidateSidecarShape(rec); err != nil {
 		jsonError(w, http.StatusBadRequest, err.Error())
 		return
@@ -401,6 +428,7 @@ func (s *Server) handleAPISidecarCreate(w http.ResponseWriter, r *http.Request) 
 	// is derived from its name, so a name reused after a delete lands on the
 	// deleted sidecar's replica. Refused, after every validation above.
 	if ref := s.leftoverReplicaRefusal(r.Context(), leftoverCreate{
+		HAData: rec.HA, sidecar: true,
 		logTag: "api sidecars create " + acct.Sqid + "/" + app,
 		host:   rec.Host, region: region, pool: rec.Pool,
 		exists: func(ctx context.Context) (bool, error) {
@@ -419,7 +447,7 @@ func (s *Server) handleAPISidecarCreate(w http.ResponseWriter, r *http.Request) 
 		jsonError(w, ref.Status, ref.Msg)
 		return
 	}
-	if ref := s.requireHACreateCapacity(ctx, region, rec.Pool); ref != nil {
+	if ref := s.requireHACreateCapacity(ctx, region, rec.Pool, provision.SidecarPlacement(rec, *m)); ref != nil {
 		setNoCapacityRetryAfter(w, ref)
 		jsonError(w, ref.Status, ref.Msg)
 		return
@@ -437,6 +465,10 @@ func (s *Server) handleAPISidecarCreate(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		defer unlock()
+		if ref := s.recheckSidecarHAManifest(claimCtx, rec, manifestETag); ref != nil {
+			jsonError(w, ref.Status, ref.Msg)
+			return
+		}
 		if ref := s.copiesSidecarRefusal(claimCtx, acct.Sqid, app); ref != nil {
 			jsonError(w, ref.Status, ref.Msg)
 			return
@@ -462,7 +494,7 @@ func (s *Server) handleAPISidecarCreate(w http.ResponseWriter, r *http.Request) 
 	} else {
 		// Always the direct writer, lifetimes on or off: the hostname
 		// history's mark, then the create-only write (hostsused.go).
-		recordWriteErr = s.createSidecarMarked(ctx, rec)
+		recordWriteErr = s.createSidecarMarked(ctx, rec, manifestETag)
 	}
 	if err := recordWriteErr; err != nil {
 		var used *hostsUsedError
@@ -709,6 +741,10 @@ func (s *Server) handleAPISidecarEnable(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
+	// Serialize the manifest read, HA record check and CAS with record
+	// creation. Create revalidates its earlier manifest under this same
+	// app lock before either write arm. See applocks.go's one-console rule.
+	defer s.lockApp(acct.Sqid, app)()
 	m, etag, err := provision.GetSidecarManifestETag(ctx, s.cfg.Releases, acct.Sqid, app)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
@@ -744,6 +780,20 @@ func (s *Server) handleAPISidecarEnable(w http.ResponseWriter, r *http.Request) 
 	// for it above, and a manifest whose App disagreed with its own key would
 	// be a record family that lies about its identity.
 	m.Schema, m.App = 1, app
+	if !m.HibernateOrDefault() {
+		recs, err := provision.ListSidecarRecordsStrict(ctx, s.cfg.Releases, acct.Sqid, app)
+		if err != nil {
+			log.Printf("console: api sidecars enable list %s/%s: %v", acct.Sqid, app, err)
+			jsonError(w, http.StatusBadGateway, "could not read the sidecar")
+			return
+		}
+		for _, rec := range recs {
+			if rec.HA {
+				jsonError(w, http.StatusBadRequest, "high availability sidecars must allow hibernation.")
+				return
+			}
+		}
+	}
 	if err := provision.PutSidecarManifestIfMatch(ctx, s.cfg.Releases, acct.Sqid, app, *m, etag); err != nil {
 		if errors.Is(err, release.ErrCASConflict) {
 			jsonError(w, http.StatusConflict,

@@ -77,6 +77,7 @@ const quarantineSuffix = ".corrupt"
 // `<DataDir>/<host>.env` EnvironmentFile.
 type ExecBackend struct {
 	TenantStartAllowed func(registry.Route) bool
+	workerAPI          http.Handler
 	// Coordination is the agent-owned client; serving never acquires through it.
 	Coordination *CoordinationClient
 	Cfg          Config
@@ -3425,6 +3426,20 @@ func (b *ExecBackend) StartWorkerStaged(ctx context.Context, rt registry.Route, 
 	if err := b.tenantStartRefusal(rt); err != nil {
 		return nil, release.StagedIdentity{}, err
 	}
+	if err := b.haSpawnGate(rt); err != nil {
+		return nil, release.StagedIdentity{}, err
+	}
+	if rt.IsSidecar() {
+		_, ha, err := b.isHA(ctx, rt)
+		if err != nil {
+			return nil, release.StagedIdentity{}, err
+		}
+		if ha {
+			if _, acquired := b.haAcquired(rt.Host); !acquired {
+				return nil, release.StagedIdentity{}, errors.New("ha_worker_lease_missing")
+			}
+		}
+	}
 	var argv []string
 	if err := json.Unmarshal([]byte(rt.Args), &argv); err != nil || len(argv) == 0 {
 		return nil, release.StagedIdentity{}, fmt.Errorf("worker %s: no runnable argv in args %q", rt.Host, rt.Args)
@@ -3455,6 +3470,11 @@ func (b *ExecBackend) StartWorkerStaged(ctx context.Context, rt registry.Route, 
 			return nil, release.StagedIdentity{}, fmt.Errorf("worker %s: not recycled onto %s: %w", rt.Host, onto.Version, err)
 		}
 		id = *onto
+	}
+
+	if _, ha := b.haAcquired(rt.Host); ha && rt.IsSidecar() {
+		proc, err := b.startHAWorker(ctx, rt, extra, id, argv)
+		return proc, id, err
 	}
 
 	// One read gives the env and the layer its CARLOS_INSTANCE_KEY came

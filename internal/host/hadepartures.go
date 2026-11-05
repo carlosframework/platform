@@ -25,14 +25,20 @@ import (
 var errDepartureScope = errors.New("ha_departure_scope_invalid")
 
 type LocalPolicy struct {
-	Scope  hadeparture.Scope
-	Pools  []string
-	Denied bool
+	Scope   hadeparture.Scope
+	Pools   []string
+	Denied  bool
+	Inbound string
 }
 
 func CanAdopt(h provision.DepartureHost, p LocalPolicy) bool {
-	if p.Denied || h.Kind != "instance" || !h.HA || h.Lifetime == "" || h.Placement != p.Scope.Placement {
+	if p.Denied || (h.Kind != "instance" && h.Kind != provision.SidecarKind) || !h.HA || h.Lifetime == "" || h.Placement != p.Scope.Placement {
 		return false
+	}
+	if h.Kind == provision.SidecarKind {
+		if h.SidecarPlacement != provision.PlacementAny && !(h.SidecarPlacement == provision.PlacementNoInbound && p.Inbound == provision.InboundNone) {
+			return false
+		}
 	}
 	if len(p.Pools) == 0 {
 		return h.Pool == ""

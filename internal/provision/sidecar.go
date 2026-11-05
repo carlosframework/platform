@@ -10,6 +10,7 @@
 package provision
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -69,7 +70,9 @@ type SidecarManifest struct {
 // identity is never guessed at, the same discipline GetRecord applies to
 // instances.
 type SidecarRecord struct {
+	placementNull bool
 	// RecordSeq is advanced by every record writer once present; absent is legacy zero.
+	HA          bool      `json:"ha,omitempty"`
 	RecordSeq   uint64    `json:"record_seq,omitempty"`
 	Acquisition string    `json:"acq,omitempty"`
 	Schema      int       `json:"schema"` // 1
@@ -207,6 +210,9 @@ func (m SidecarManifest) PlacementOrDefault() string {
 // it is written or materialized — the rails live at the door, exactly as
 // ValidateShape's do for instance records.
 func ValidateSidecarShape(rec SidecarRecord) error {
+	if rec.placementNull {
+		return errors.New("sidecar region must not be null")
+	}
 	if rec.Schema > 1 {
 		return fmt.Errorf("schema %d is newer than this binary understands — upgrade carlos", rec.Schema)
 	}
@@ -448,4 +454,19 @@ func PutSidecarManifestIfMatch(ctx context.Context, s release.Store, acct, app s
 		return claimResult0
 	})
 	return
+}
+
+func (rec *SidecarRecord) UnmarshalJSON(raw []byte) error {
+	type record SidecarRecord
+	var value record
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+	value.placementNull = bytes.Equal(bytes.TrimSpace(fields["region"]), []byte("null"))
+	*rec = SidecarRecord(value)
+	return nil
 }

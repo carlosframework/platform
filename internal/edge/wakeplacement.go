@@ -8,6 +8,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/boxchoice"
 	"github.com/carlosframework/platform/internal/edgesfile"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -101,7 +102,11 @@ func (p wakePlacementFields) candidate(f edgesFileView) boxchoice.Candidate {
 // wakeSnapshot projects one immutable fold for a local route. No membership,
 // registry or signing-key reads are made on the request path.
 func (m *homeMap) wakeSnapshot(rt registry.Route, now time.Time) boxchoice.WakeSnapshot {
-	var out boxchoice.WakeSnapshot
+	return m.dutySnapshot(rt, now, "")
+}
+
+func (m *homeMap) dutySnapshot(rt registry.Route, now time.Time, sidecarPlacement string) boxchoice.WakeSnapshot {
+	out := boxchoice.WakeSnapshot{LocalDenied: rt.IsSidecar()}
 	if m == nil {
 		return out
 	}
@@ -128,6 +133,9 @@ func (m *homeMap) wakeSnapshot(rt registry.Route, now time.Time) boxchoice.WakeS
 	}
 	p := decodeWakePlacement(own)
 	out.LocalDenied = p.localDenied
+	if rt.IsSidecar() {
+		out.LocalDenied = out.LocalDenied || !sidecarBoxEligible(own, rt, sidecarPlacement)
+	}
 	out.Region = own.Region
 	// Missing identity declines toward Base. An empty placement is not missing
 	// identity: it is the home region's placement scope (CARLOS_REGION unset,
@@ -166,7 +174,11 @@ func (m *homeMap) wakeSnapshot(rt registry.Route, now time.Time) boxchoice.WakeS
 		if fields.localDenied {
 			continue
 		}
-		if ref != m.self {
+		if rt.IsSidecar() {
+			if !sidecarBoxEligible(f, rt, sidecarPlacement) {
+				continue
+			}
+		} else if ref != m.self {
 			if !hasKey || reader.Dial(f.dialPoint()) == "" {
 				continue
 			}
@@ -186,4 +198,23 @@ func (m *homeMap) wakeSnapshot(rt registry.Route, now time.Time) boxchoice.WakeS
 // DutySnapshot uses the same per-host serving evidence as cold placement.
 func (e *Edge) DutySnapshot(rt registry.Route) boxchoice.WakeSnapshot {
 	return e.homes.Load().wakeSnapshot(rt, time.Now())
+}
+
+func sidecarBoxEligible(f edgesFileView, rt registry.Route, placement string) bool {
+	if !rt.Provisioned || !rt.HA || rt.Socket != "" || rt.Addr != "" || rt.Tunnel != "" || rt.Replica || rt.Region != f.Placement || f.placementNull || !provision.ValidSidecarHost(rt.Host, rt.App, rt.Account) || !f.ServedPools.Serves(rt.Pool) {
+		return false
+	}
+	switch placement {
+	case provision.PlacementAny:
+		return true
+	case provision.PlacementNoInbound:
+		var inbound bool
+		return len(f.AcceptsInbound) > 0 && placementField(f.AcceptsInbound, &inbound) && !inbound
+	default:
+		return false
+	}
+}
+
+func (e *Edge) SidecarDutySnapshot(rt registry.Route, placement string) boxchoice.WakeSnapshot {
+	return e.homes.Load().dutySnapshot(rt, time.Now(), placement)
 }

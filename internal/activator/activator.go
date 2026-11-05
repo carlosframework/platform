@@ -70,6 +70,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/carlosframework/platform/internal/agentsock"
 	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/hafresh"
@@ -77,6 +78,7 @@ import (
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/lease"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/replicas"
@@ -1664,6 +1666,9 @@ func New(cfg Config, backend Backend, due DueStore) *Service {
 	if u, ok := backend.(entryFilesUser); ok {
 		u.useEntryFiles(a.entryFilesFor)
 	}
+	if b := adoptionBackend(backend, registry.Route{Kind: provision.SidecarKind}); b != nil {
+		b.workerAPI = agentsock.New(a).Handler()
+	}
 	a.drainBudget = residentDrainBudget
 	return a
 }
@@ -1820,6 +1825,10 @@ func (a *Service) begin(ctx context.Context, rt registry.Route, stamp bool, req 
 			// and two restore attempts per request (#184, seen only as a
 			// loaded-suite test flake because the window is that narrow).
 			e = &actEntry{host: rt.Host, route: rt, state: actWaking, ready: make(chan struct{}), rootfsAdmittedKey: admitted, duty: ctx.Value(dutyContextKey{}) != nil}
+			if rt.IsSidecar() {
+				e = a.newWorkerEntry(rt)
+				e.duty = ctx.Value(dutyContextKey{}) != nil
+			}
 			a.putEntryLocked(rt.Host, e)
 			go a.wake(e)
 			edge.MarkWoke(req)
@@ -4614,7 +4623,7 @@ func (a *Service) SleepWorker(host string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	e := a.entries[host]
-	if e == nil || !e.worker || e.state != actAwake {
+	if e == nil || !e.worker || e.state != actAwake || e.inflight > 0 {
 		return
 	}
 	if !e.route.Hibernate {

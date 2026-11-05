@@ -183,6 +183,7 @@ import (
 	"github.com/carlosframework/platform/internal/apperr"
 	"github.com/carlosframework/platform/internal/applog"
 	"github.com/carlosframework/platform/internal/assetcache"
+	"github.com/carlosframework/platform/internal/boxchoice"
 	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/controlsock"
@@ -1189,7 +1190,16 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		if act != nil {
 			act.SetHeldWakeHook(e.HeldWake)
 			if svc != nil {
-				svc.SetDutyView(e.DutySnapshot)
+				svc.SetDutyView(func(rt registry.Route) boxchoice.WakeSnapshot {
+					if rt.IsSidecar() {
+						entry, ok := boxLifetimes.Lookup(rt.Host)
+						if !ok {
+							return boxchoice.WakeSnapshot{LocalDenied: true}
+						}
+						return e.SidecarDutySnapshot(rt, entry.SidecarPlacement)
+					}
+					return e.DutySnapshot(rt)
+				})
 			}
 		}
 		go tunnelLoop(e)
@@ -3890,6 +3900,26 @@ func haRecordFacts(open func(context.Context) (release.Store, error), judge *pro
 			store = s
 		}
 		mu.Unlock()
+		if rt.IsSidecar() {
+			if !provision.ValidSidecarHost(rt.Host, rt.App, release.RouteAccount(rt)) {
+				return activator.RecordFacts{}, errors.New("ha_sidecar_identity")
+			}
+			name, _, _ := strings.Cut(rt.Host, ".")
+			rec, err := provision.GetSidecarRecord(ctx, s, release.RouteAccount(rt), rt.App, name)
+			if err != nil {
+				return activator.RecordFacts{}, err
+			}
+			e, err := provision.SidecarLifetimeEntryOf(*rec)
+			if err != nil {
+				return activator.RecordFacts{}, err
+			}
+			m, err := provision.GetSidecarManifest(ctx, s, rec.Account, rec.App)
+			if err != nil {
+				return activator.RecordFacts{}, err
+			}
+			e.SidecarPlacement = provision.SidecarPlacement(*rec, *m)
+			return activator.RecordFacts{LifetimeEntry: e}, nil
+		}
 		rec, err := judgedRecord(ctx, s, judge, release.RouteAccount(rt), rt.App, rt.Host)
 		if err != nil {
 			return activator.RecordFacts{}, err

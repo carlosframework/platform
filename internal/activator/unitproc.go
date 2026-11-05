@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -41,13 +42,14 @@ type unitProc struct {
 	runDir      string
 	// gen is the generation of a carlos-instance-gen@ unit, 0 for the
 	// original templates; dataDir holds its launch file.
-	gen       uint64
-	dataDir   string
-	ctl       *edge.ControlListener
-	logs      *logListener
-	exited    atomic.Bool
-	done      chan struct{}
-	closeOnce atomic.Bool
+	gen            uint64
+	dataDir        string
+	ctl            *edge.ControlListener
+	logs           *logListener
+	extraListeners []io.Closer
+	exited         atomic.Bool
+	done           chan struct{}
+	closeOnce      atomic.Bool
 	// listenersArmed guards the done-watcher goroutine Stop's ctx.Done
 	// branch starts: several callers bound their wait on Stop shorter than
 	// the unit may actually take to die (a sidecar co-stop, a discarded
@@ -135,13 +137,13 @@ func (b *ExecBackend) newUnitProc(rt registry.Route, role instancectl.Role, p in
 // (unitNameFor: a rootfs row's is the rootfs template's). A role with no
 // unit of the row's kind (a worker, rootfs apps plan 2) is refused before
 // anything watches "".
-func (b *ExecBackend) newUnitProcFor(rt registry.Route, role instancectl.Role, gen uint64, p instancePaths, inv string, ctl *edge.ControlListener, logs *logListener) (*unitProc, error) {
+func (b *ExecBackend) newUnitProcFor(rt registry.Route, role instancectl.Role, gen uint64, p instancePaths, inv string, ctl *edge.ControlListener, logs *logListener, extra ...io.Closer) (*unitProc, error) {
 	unit := unitNameFor(rt, role, gen)
 	if unit == "" {
 		return nil, fmt.Errorf("%s: role %s has no unit to observe", rt.Host, role)
 	}
 	up := &unitProc{b: b, rt: rt, role: role, gen: gen, unit: unit, slice: instancectl.SliceName(rt.Host),
-		invocation: inv, runDir: p.runDir, dataDir: p.dataDir, ctl: ctl, logs: logs, done: make(chan struct{})}
+		invocation: inv, runDir: p.runDir, dataDir: p.dataDir, ctl: ctl, logs: logs, extraListeners: extra, done: make(chan struct{})}
 	go b.observe(up)
 	return up, nil
 }
@@ -347,6 +349,9 @@ func (p *unitProc) closeListeners() {
 	if p.logs != nil {
 		p.logs.Close()
 	}
+	for _, l := range p.extraListeners {
+		_ = l.Close()
+	}
 	p.listenersClosed.Store(true)
 }
 
@@ -471,6 +476,9 @@ func (b *ExecBackend) observe(p *unitProc) {
 					rec, ok := p.readRecord()
 					if ok && rec.Code == "" {
 						rec = b.unitMainExitOf(p, rec)
+					}
+					if p.rt.IsSidecar() {
+						p.workerExit, p.workerExitOK = rec, ok
 					}
 					if p.worker != "" {
 						// A worker's end is the supervisor's to tell (W1b):
@@ -695,4 +703,14 @@ func (b *ExecBackend) cgroupRoot() string {
 		return b.CgroupRoot
 	}
 	return "/sys/fs/cgroup"
+}
+
+// Crashed preserves native worker supervision after a proven unit exit.
+func (p *unitProc) Crashed() bool {
+	if !p.rt.IsSidecar() || p.stopRequested.Load() || !p.Exited() {
+		return false
+	}
+	<-p.done
+	code, known := workerExitStatus(p)
+	return known && code != 0
 }

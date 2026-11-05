@@ -519,7 +519,6 @@ func TestHAP2RequestBudget(t *testing.T) {
 				m.Pool = ""
 				m.Regions = nil
 				enableSidecars(t, fx.consoleFixture, "titogo", m)
-				proof = false
 			case "object":
 				keys = []string{"instances/" + host + "/lock.json"}
 				wantStatus, levels = 409, 0
@@ -582,8 +581,8 @@ func TestHAP2RequestBudget(t *testing.T) {
 					if err := json.Unmarshal(raw, &fields); err != nil {
 						t.Fatal(err)
 					}
-					if fields["ha"] != nil {
-						t.Error("standalone sidecar was stamped HA")
+					if string(fields["ha"]) != "true" {
+						t.Error("standalone sidecar is missing its HA birth stamp")
 					}
 				} else {
 					rec, err := provision.GetRecord(context.Background(), fx.rel, "bab", "titogo", host)
@@ -635,7 +634,7 @@ func TestHAP2RequestBudget(t *testing.T) {
 					want = append(want, "instances/"+host+"/")
 				}
 			}
-			if mode == "legacy" || mode == "sidecar" {
+			if mode == "legacy" {
 				for level := 0; level < 10; level++ {
 					want = append(want, fmt.Sprintf("instances/%s/%04x/", host, level))
 				}

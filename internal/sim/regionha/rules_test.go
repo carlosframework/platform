@@ -39,6 +39,9 @@ func on(rule string) bool {
 // model hands them or does with their answer, the way a regression in a
 // caller would.
 var allRules = []string{
+	"sidecar-stamp-ignored",
+	"sidecar-ignores-served-pools",
+	"legacy-sidecar-counted-covered",
 	"start-before-client",
 	"started-waits-for-inventory",
 	"ack-with-dead-releaser",

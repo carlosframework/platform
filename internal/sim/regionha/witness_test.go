@@ -39,6 +39,9 @@ type witness struct {
 }
 
 var witnesses = []witness{
+	{"sidecar-stamp-ignored", "sidecar-stamp-ignored", "I6", "stamped-synced-timer-after-termination", func(t *testing.T, w *world) { dutySidecarRecoveryWitness(w, 7) }},
+	{"sidecar-ignores-served-pools", "sidecar-ignores-served-pools", "I6", "never-woken-hapair-excludes-shared-raw-winner", func(t *testing.T, w *world) { dutySidecarPoolWitness(w, 7) }},
+	{"legacy-sidecar-counted-covered", "legacy-sidecar-counted-covered", "I6", "legacy-blocks-only-its-departure", func(t *testing.T, w *world) { dutyLegacySidecarWitness(w, 7) }},
 	{"start-before-client", "start-before-client", "I6", "production boundary", func(t *testing.T, w *world) { dutyStartupWitness(t, w) }},
 	{"started-waits-for-inventory", "started-waits-for-inventory", "I6", "production boundary", func(t *testing.T, w *world) { dutyInventoryStartupWitness(t, w) }},
 	{"ack-with-dead-releaser", "ack-with-dead-releaser", "I6", "production boundary", func(t *testing.T, w *world) { dutyRescanWitness(w) }},

@@ -366,17 +366,20 @@ var groupNameProducerInventory = map[string]string{
 	"../edge/assetcatch.go:*Edge.serveAssetFar":    "7d358ec272ae74c05764504550bad461096a09d0bfcc108dcbe5485f8f68d643",
 	// Demo protections wrap existing proxies and retain refusal-only names.
 	// They do not derive or publish a new group-name class.
-	"../edge/edge.go:*Edge.Reload":                              "1030be6dfba6a0737bc47a41d465376a03e5b3cd552dbbdb9026a1c60151d1b2",
-	"../edge/platformalias.go:PlatformAliasFold":                "a18e4963cf88320ef3fb94b666b02838dc12cc3e9b2df3f2cbe2576ca682735f",
-	"../edge/regional.go:*Edge.foldRegional":                    "b413fad6a8e17530ce0e99c79c521e0a6782b82c04d61d256442b8defe6a427b",
-	"../provision/forward.go:forwardRowFor":                     "e7294d6a3c96e51646257200f5cedb26aaf491afea23be3d943b3e3f742c4db4",
-	"../provision/reconcile.go:Reconcile":                       "d4b6447577c170d4d0999caced11931cdf13fef135da2c9a3331a5dda275c030",
-	"../provision/reconcile.go:RouteFor":                        "cc7d8bccdf858e21d39f9b1275f7cf673a4ce8015b62bb7885d5cf52e28cb770",
-	"../provision/reconcile.go:mintHeld":                        "9fe4ad876c727af36cc06bd0105baf344748c61e6f21ced48e5288a323851344",
-	"../provision/seedreconcile.go:purgeAbortedFromLocal":       "889e93e6fbd74adf614ba184bcd2f554196eccc4506829c65326a3502e98d89a",
-	"../provision/seedrollback.go:removeOrphanedLocal":          "6dd05836ac1d346de23ad555d50bb6c8fcd574cf05b6dfbf916eb0b220d88586",
-	"../provision/sidecar_reconcile.go:ReconcileSidecars":       "6dd1733236c4b2e2114f895b3f0c59cb4d6216d70dd43390a33cab637f887539",
-	"../provision/sidecar_reconcile.go:sidecarRouteFor":         "71f4f6298081b670a1bc6bfcb1f3f92cc1ceffc0960714caa0743b9519de0b13",
+	"../edge/edge.go:*Edge.Reload":                        "1030be6dfba6a0737bc47a41d465376a03e5b3cd552dbbdb9026a1c60151d1b2",
+	"../edge/platformalias.go:PlatformAliasFold":          "a18e4963cf88320ef3fb94b666b02838dc12cc3e9b2df3f2cbe2576ca682735f",
+	"../edge/regional.go:*Edge.foldRegional":              "b413fad6a8e17530ce0e99c79c521e0a6782b82c04d61d256442b8defe6a427b",
+	"../provision/forward.go:forwardRowFor":               "e7294d6a3c96e51646257200f5cedb26aaf491afea23be3d943b3e3f742c4db4",
+	"../provision/reconcile.go:Reconcile":                 "d4b6447577c170d4d0999caced11931cdf13fef135da2c9a3331a5dda275c030",
+	"../provision/reconcile.go:RouteFor":                  "cc7d8bccdf858e21d39f9b1275f7cf673a4ce8015b62bb7885d5cf52e28cb770",
+	"../provision/reconcile.go:mintHeld":                  "9fe4ad876c727af36cc06bd0105baf344748c61e6f21ced48e5288a323851344",
+	"../provision/seedreconcile.go:purgeAbortedFromLocal": "889e93e6fbd74adf614ba184bcd2f554196eccc4506829c65326a3502e98d89a",
+	"../provision/seedrollback.go:removeOrphanedLocal":    "6dd05836ac1d346de23ad555d50bb6c8fcd574cf05b6dfbf916eb0b220d88586",
+	// B6 retains the synthetic sidecar name and Kind. HA affects lifetime and
+	// nested DB paths only; TestSidecarNeverAdvertisedOrDialled exercises the
+	// real stamped record/reconcile/publication path as well as the legacy row.
+	"../provision/sidecar_reconcile.go:ReconcileSidecars":       "36b82e9b7ce96372c51f8b88c57a3118ad2da0f1ea0999a9449c29d91023f196",
+	"../provision/sidecar_reconcile.go:sidecarRouteFor":         "c8cc26bdb7a0aff550219b1c095fd0289392620465b659cd29e5ef4e7895028a",
 	"claimretire_transport.go:ClaimRootHTTP.retire":             "a60c74d0e0461e0a432f9a338aa25799cc0cd9d163c7b6eb803cfb33d55d7c2a",
 	"claimunit_binding.go:claimUnitShape.route":                 "f38fd6e10aba680354ee908c255fd34e731fe2d1a22fffd41ac449e8b763dd2c",
 	"claimunit_policy.go:claimUnitShapeCheck":                   "45f16830e5ed834995ca573a710f1e390a504b7eb78c3c0465ac70e7f306e50c",

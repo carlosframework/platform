@@ -110,6 +110,7 @@ func anyLTXFile(ctx context.Context, rd replicaReader, level int) (bool, error) 
 
 // leftoverCreate is one create as the rail needs it.
 type leftoverCreate struct {
+	sidecar            bool
 	HAData             bool   // prospective plain HA socket, before stamping
 	logTag             string // "api instances create <sqid>/<app>"
 	host, region, pool string
@@ -159,11 +160,15 @@ func (s *Server) leftoverReplicaRefusal(parent context.Context, c leftoverCreate
 	taken := c.taken
 	var held bool
 	if c.HAData {
+		kind := "instance"
+		if c.sidecar {
+			kind = "sidecar"
+		}
 		name := s.offlineName(c.region)
 		if s.homeRegionIn(c.region) != "" || c.pool != "" {
 			return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf("high availability data creation is not available yet in %s. use the console's home region without a pool.", name)}
 		}
-		unsure = fmt.Sprintf("could not check this instance's data in %s. nothing was created. try again. persistent failures may require an operator to check home data access.", name)
+		unsure = fmt.Sprintf("could not check this %s's data in %s. nothing was created. try again. persistent failures may require an operator to check home data access.", kind, name)
 		if s.cfg.SeedData == nil || !s.leftoverCheckApplies(c.region, c.pool) {
 			return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: unsure}
 		}
@@ -174,12 +179,12 @@ func (s *Server) leftoverReplicaRefusal(parent context.Context, c leftoverCreate
 			return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: unsure}
 		}
 		if class != "" {
-			return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf("%s still holds %s from a deleted instance. choose another address, or ask an operator to purge it.", c.host, class)}
+			return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf("%s still holds %s from a deleted %s. choose another address, or ask an operator to purge it.", c.host, class, kind)}
 		}
 		// The whole-prefix proof covered every instance level. Move staging
 		// remains a separate prefix and must still be checked at all levels.
 		held, err = s.replicaPrefixesHoldData(ctx, strings.TrimSuffix(activator.MovesPrefix(c.host), "/"))
-		taken = fmt.Sprintf("%s still holds replica from a deleted instance. choose another address, or ask an operator to purge it.", c.host)
+		taken = fmt.Sprintf("%s still holds replica from a deleted %s. choose another address, or ask an operator to purge it.", c.host, kind)
 	} else {
 		held, err = s.hostHoldsReplicaData(ctx, c.host)
 	}

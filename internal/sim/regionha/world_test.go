@@ -715,6 +715,14 @@ func runSeed(seed int64, verbose bool) *world {
 	w.final()
 	scenarios := []string{"held", "released", "scanner-death", "duplicate-import", "lost-event", "unsynced", "future", "sequential", "coverage", "pool", "missing-edges", "interim", "delete-denied", "inventory", "fixed", "early"}
 	runDutyScenario(w, scenarios[int(seed)%len(scenarios)], seed)
+	switch seed % 3 {
+	case 0:
+		dutySidecarRecoveryWitness(w, seed)
+	case 1:
+		dutySidecarPoolWitness(w, seed)
+	case 2:
+		dutyLegacySidecarWitness(w, seed)
+	}
 	runGroupScenario(w, seed)
 	return w
 }

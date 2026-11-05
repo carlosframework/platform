@@ -1,6 +1,7 @@
 package provision
 
 import (
+	"fmt"
 	"slices"
 	"sync"
 	"time"
@@ -11,9 +12,10 @@ import (
 // is HA. ID is Incarnation(account, app, host, CreatedAt), the lifetime a
 // release marker names and the keep decision compares.
 type LifetimeEntry struct {
-	ID      string
-	Created time.Time
-	HA      bool
+	ID               string
+	Created          time.Time
+	HA               bool
+	SidecarPlacement string
 }
 
 // LifetimeEntryOf is rec's entry: the one place a record becomes one, for
@@ -39,6 +41,7 @@ func LifetimeEntryOf(rec Record) (LifetimeEntry, error) {
 // activator answers with a record read of its own.
 type LifetimeIndex struct {
 	mu             sync.Mutex
+	sidecars       map[string]LifetimeEntry
 	m              map[string]LifetimeEntry
 	ha             map[string]bool
 	replicaRecords map[string]Record
@@ -85,6 +88,9 @@ func (x *LifetimeIndex) Lookup(host string) (LifetimeEntry, bool) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	e, ok := x.m[host]
+	if !ok {
+		e, ok = x.sidecars[host]
+	}
 	if x.ha[host] {
 		e.HA = true
 		ok = true
@@ -151,4 +157,30 @@ func replicaRecordSnapshot(rec Record) Record {
 		snapshot.ReplicaDeploy = &d
 	}
 	return snapshot
+}
+
+func SidecarLifetimeEntryOf(rec SidecarRecord) (LifetimeEntry, error) {
+	if err := ValidateSidecarShape(rec); err != nil {
+		return LifetimeEntry{}, err
+	}
+	if rec.Host != SidecarHost(rec.Name, rec.App, rec.Account) {
+		return LifetimeEntry{}, fmt.Errorf("sidecar record disagrees with its own path")
+	}
+	id, err := Incarnation(rec.Account, rec.App, rec.Host, rec.CreatedAt)
+	if err != nil {
+		return LifetimeEntry{}, err
+	}
+	return LifetimeEntry{ID: id, Created: rec.CreatedAt, HA: rec.HA}, nil
+}
+
+func (x *LifetimeIndex) Sidecars(entries map[string]LifetimeEntry, complete bool) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if complete || x.sidecars == nil {
+		x.sidecars = map[string]LifetimeEntry{}
+	}
+	for host, e := range entries {
+		x.sidecars[host] = e
+	}
+	x.stickLocked(entries)
 }

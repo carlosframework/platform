@@ -121,7 +121,7 @@ func Classify(rt registry.Route, in LayoutInputs) (Layout, string) {
 	switch {
 	case rt.DBPath == provision.DefaultDBPath(in.DataDir, rt.Host) && rt.Socket == flatSock:
 		return LayoutFlat, ""
-	case rt.DBPath == provision.NestedDBPath(in.DataDir, rt.Host) && rt.Socket == nestedSock:
+	case rt.DBPath == provision.NestedDBPath(in.DataDir, rt.Host) && (rt.Socket == nestedSock || (rt.IsSidecar() && rt.Provisioned && rt.HA && rt.Socket == "" && rt.Addr == "")):
 		return LayoutNested, ""
 	}
 	return LayoutForeign, fmt.Sprintf("db %q socket %q are neither the flat nor the nested defaults", rt.DBPath, rt.Socket)

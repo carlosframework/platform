@@ -7,6 +7,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/boxid"
+	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/groupadmission"
 	"github.com/carlosframework/platform/internal/hadeparture"
 	"github.com/carlosframework/platform/internal/hafresh"
@@ -51,6 +52,7 @@ type dutyBox struct {
 	self                     hafresh.Self
 	alive, running           bool
 	pools                    []string
+	servedPools              edgesfile.PoolEvidence
 	placement                string
 	local                    map[int]map[string]dutyTimer
 	scans                    map[int]*dutyScan
@@ -91,7 +93,7 @@ func newDutyWorld(w *world, seed int64) *dutyWorld {
 	return d
 }
 func (d *dutyWorld) addBox(i int) {
-	d.boxes = append(d.boxes, &dutyBox{self: hafresh.Self{Ref: fmt.Sprintf("box%d", i), IID: fmt.Sprintf("i-%017x", i+1), Account: "111122223333", Region: "eu-west-1"}, alive: true, running: true, pools: []string{"", "hapair"}, local: map[int]map[string]dutyTimer{}, scans: map[int]*dutyScan{}, cache: map[int]int{}, proofs: map[int]bool{}})
+	d.boxes = append(d.boxes, &dutyBox{self: hafresh.Self{Ref: fmt.Sprintf("box%d", i), IID: fmt.Sprintf("i-%017x", i+1), Account: "111122223333", Region: "eu-west-1"}, alive: true, running: true, pools: []string{"", "hapair"}, servedPools: edgesfile.PoolEvidence(`["","hapair"]`), local: map[int]map[string]dutyTimer{}, scans: map[int]*dutyScan{}, cache: map[int]int{}, proofs: map[int]bool{}})
 }
 func (d *dutyWorld) at(n int) time.Time         { return epoch.Add(time.Duration(n) * 30 * time.Second) }
 func (d *dutyWorld) fail(f string, args ...any) { d.parent.fail("I6", f, args...) }
@@ -250,12 +252,12 @@ func (d *dutyWorld) scan(b *dutyBox, s *dutyScan) {
 		hi := s.cursor
 		s.cursor++
 		h := d.hosts[hi]
-		if h.record.Kind == "sidecar" && h.record.Placement == b.placement {
+		if h.record.Kind == provision.SidecarKind && (!h.record.HA || !on("sidecar-stamp-ignored")) && h.record.Placement == d.boxes[s.dead].placement {
 			if !on("coverage-stops-consumer") {
 				b.running = false
 			}
 
-			if on("sidecar-absence-means-covered") {
+			if on("sidecar-absence-means-covered") && on("legacy-sidecar-counted-covered") {
 				s.unresolved++
 				continue
 			}
@@ -438,11 +440,11 @@ func (d *dutyWorld) deliver(b *dutyBox) {
 	for hi, h := range d.hosts {
 		eligible := []string{}
 		for _, other := range d.boxes {
-			if other.alive && hostpkg.CanAdopt(h.record, hostpkg.LocalPolicy{Scope: hadeparture.Scope{Placement: other.placement}, Pools: other.pools}) {
+			if other.alive && dutyEligible(h.record, other) {
 				eligible = append(eligible, other.self.Ref)
 			}
 		}
-		in := activator.DutyInput{HA: true, Host: h.record.Host, Lifetime: h.record.Lifetime, Self: b.self, ViewKnown: true, Eligible: eligible, Observed: &h.lock}
+		in := activator.DutyInput{HA: h.record.HA, Host: h.record.Host, Lifetime: h.record.Lifetime, Self: b.self, ViewKnown: true, Eligible: eligible, Observed: &h.lock}
 		decision := activator.DecideDuty(in)
 		if !on("duty-ignores-owner") {
 			decision = activator.DutyAttempt
@@ -505,7 +507,7 @@ func (d *dutyWorld) restart(b int) {
 }
 func (d *dutyWorld) checkDelivered() {
 	for _, h := range d.hosts {
-		if h.record.Kind != "instance" {
+		if !h.record.HA {
 			continue
 		}
 		for name, timer := range h.wake {
@@ -707,7 +709,7 @@ func dutyPoolWitness(w *world) {
 	h := d.hosts[0]
 	eligible := []string{d.boxes[1].self.Ref}
 	for _, b := range d.boxes {
-		input := activator.DutyInput{HA: true, Host: h.record.Host, Lifetime: h.record.Lifetime, Self: b.self, ViewKnown: true, Eligible: eligible, Observed: &hafresh.View{Absent: true}}
+		input := activator.DutyInput{HA: h.record.HA, Host: h.record.Host, Lifetime: h.record.Lifetime, Self: b.self, ViewKnown: true, Eligible: eligible, Observed: &hafresh.View{Absent: true}}
 		if !on("hrw-ignores-pool") {
 			input.Eligible = []string{b.self.Ref}
 		}
@@ -715,4 +717,16 @@ func dutyPoolWitness(w *world) {
 			d.fail("never-woken hapair selected shared-only box")
 		}
 	}
+}
+
+func dutyEligible(h provision.DepartureHost, b *dutyBox) bool {
+	if h.Kind == provision.SidecarKind {
+		if !on("sidecar-ignores-served-pools") {
+			return h.HA && h.Placement == b.placement
+		}
+		if !b.servedPools.Serves(h.Pool) {
+			return false
+		}
+	}
+	return hostpkg.CanAdopt(h, hostpkg.LocalPolicy{Scope: hadeparture.Scope{Placement: b.placement}, Pools: b.pools})
 }

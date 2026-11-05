@@ -129,7 +129,12 @@ func placeable(rec SidecarRecord, m SidecarManifest, cfg ReconcileConfig) bool {
 // the activator's sweeper never needs a bucket read to decide a worker has
 // outrun its limits.
 func sidecarRouteFor(rec SidecarRecord, m SidecarManifest, dataDir string) registry.Route {
+	dbPath := DefaultDBPath(dataDir, rec.Host)
+	if rec.HA {
+		dbPath = NestedDBPath(dataDir, rec.Host)
+	}
 	return registry.Route{
+		HA:   rec.HA,
 		Host: rec.Host, Slug: rec.Name, Kind: SidecarKind,
 		App: rec.App, Account: rec.Account, Pool: rec.Pool, Region: rec.Region,
 		// The RECORD's channel, never the manifest's: a record that reached
@@ -138,7 +143,7 @@ func sidecarRouteFor(rec SidecarRecord, m SidecarManifest, dataDir string) regis
 		// nothing here for a manifest-side fallback to rescue. The manifest's
 		// Channel is the console door's default at CREATE time.
 		Channel: rec.Channel, Environment: rec.Environment,
-		DBPath:        DefaultDBPath(dataDir, rec.Host),
+		DBPath:        dbPath,
 		Hibernate:     m.HibernateOrDefault(),
 		Args:          sidecarArgsJSON(m),
 		IdleSeconds:   int(m.IdleOrDefault() / time.Second),
@@ -344,6 +349,9 @@ func ReconcileSidecars(ctx context.Context, s release.Store, reg *registry.Regis
 				}
 				if cfg.Departures != nil {
 					h, ok := departureSidecar(rec, raw)
+					if m, known := manifestFor(acct, app); known {
+						h.SidecarPlacement = sidecarPlacement(rec, m)
+					}
 					sc.departureRecords = append(sc.departureRecords, h)
 					sc.departureInvalid = sc.departureInvalid || !ok
 				}
@@ -388,6 +396,18 @@ func ReconcileSidecars(ctx context.Context, s release.Store, reg *registry.Regis
 		return err
 	}
 	recs, protect, manifestFor := sc.recs, sc.protect, sc.manifestFor
+	if cfg.Lifetimes != nil && !cfg.DryRun {
+		entries := map[string]LifetimeEntry{}
+		for host, rec := range recs {
+			if e, err := SidecarLifetimeEntryOf(rec); err == nil {
+				if m, known := manifestFor(rec.Account, rec.App); known {
+					e.SidecarPlacement = sidecarPlacement(rec, m)
+				}
+				entries[host] = e
+			}
+		}
+		cfg.Lifetimes.Sidecars(entries, !sc.readFailed && len(sc.protect) == 0)
+	}
 
 	trashed := trashGate(ctx, s, "sidecar")
 
@@ -573,6 +593,11 @@ func ReconcileSidecars(ctx context.Context, s release.Store, reg *registry.Regis
 // nothing saying so is the failure class behind #130 seen from the outside.
 func convergeSidecar(reg *registry.Registry, existing registry.Route, rec SidecarRecord, m SidecarManifest, cfg ReconcileConfig) {
 	want := sidecarRouteFor(rec, m, cfg.DataDir)
+	if want.HA && !existing.HA && !cfg.DryRun {
+		if err := reg.SetHA(rec.Host); err != nil {
+			log.Printf("provision: converge HA on %s: %v", rec.Host, err)
+		}
+	}
 
 	if want.Channel != "" && existing.Channel != want.Channel {
 		if cfg.DryRun {
@@ -637,3 +662,5 @@ func convergeSidecar(reg *registry.Registry, existing registry.Route, rec Sideca
 			rec.Host, existing.DBPath, want.DBPath, existing.Socket, existing.Addr)
 	}
 }
+
+func SidecarPlacement(rec SidecarRecord, m SidecarManifest) string { return sidecarPlacement(rec, m) }

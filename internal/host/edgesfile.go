@@ -332,9 +332,10 @@ type edgesFile struct {
 	// an AUTOMATIC choice of this box's region; explicit requests ignore
 	// them. Computed from the same ReconcileConfig the reconcile pass uses
 	// (edgesFileEligibility), never a second reading of the environment.
-	ServesSharedPool bool     `json:"serves_shared_pool"`
-	AcceptsInbound   bool     `json:"accepts_inbound"`
-	NamedPools       []string `json:"named_pools"`
+	ServesSharedPool bool                   `json:"serves_shared_pool"`
+	AcceptsInbound   bool                   `json:"accepts_inbound"`
+	NamedPools       []string               `json:"named_pools"`
+	ServedPools      edgesfile.PoolEvidence `json:"served_pools,omitempty"`
 	// BurstNotices says this box's edge answers probe-burst notices itself
 	// (internal/edge burst_notice.go), so the other edges may send them
 	// here. Set by every pass of this build (edgesFileWriteClaims), never
@@ -1194,6 +1195,7 @@ func edgesFileLoop(reg *registry.Registry, lifetimes bool, assets *assetPolicy) 
 		ServesSharedPool:      sharedPool,
 		AcceptsInbound:        inbound,
 		NamedPools:            namedPools,
+		ServedPools:           edgesFileServedPools(provisionTickConfig(os.Getenv)),
 		SecretsKeyFP:          edgesFileSecretsFP(os.Getenv),
 		BoxID:                 box,
 		Capabilities:          edgesFileCapabilities(os.Getenv),
@@ -1390,3 +1392,18 @@ func (s *edgesFileSchedule) done(now time.Time, ok bool) {
 // that is a steady drip of bucket reads on every box, sitting ahead of the
 // adopt leg inside a two-second convergence promise. See domains.ClaimCache.
 var aliasClaimCache domains.ClaimCache
+
+func edgesFileServedPools(cfg provision.ReconcileConfig) edgesfile.PoolEvidence {
+	pools := make([]string, 0, len(cfg.Pools))
+	if len(cfg.Pools) == 0 {
+		pools = append(pools, "")
+	}
+	for _, p := range cfg.Pools {
+		if p == "" || provision.ValidPool(p) {
+			pools = append(pools, p)
+		}
+	}
+	slices.Sort(pools)
+	body, _ := json.Marshal(slices.Compact(pools))
+	return edgesfile.PoolEvidence(body)
+}

@@ -360,7 +360,7 @@ func (a *Service) WithDuty(ctx context.Context, rt registry.Route, work func(con
 	// A provisioned instance can discover sticky HA only at its lock read.
 	// Complete that ordinary wake before producer writes even when the cached
 	// record currently says legacy. Other route kinds retain their old path.
-	if haLegacyRoute(rt) || !rt.ActivatorOwned() {
+	if haLegacyRoute(rt) || (!rt.ActivatorOwned() && !rt.IsSidecar()) {
 		return work(call)
 	}
 	done, err := a.begin(call, rt, false, nil)

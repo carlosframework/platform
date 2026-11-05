@@ -131,7 +131,7 @@ func (b *ExecBackend) prepareKeyedAt(rt registry.Route, role instancectl.Role, s
 		}
 	}
 	var ctl *edge.ControlListener
-	if role == instancectl.RoleRun {
+	if role == instancectl.RoleRun && !rt.IsSidecar() {
 		// Nothing is running: either this is the first invocation of this
 		// role for this host, or the unit is not active (Start would not
 		// have reached prepare otherwise), so any file at rt.Socket is a

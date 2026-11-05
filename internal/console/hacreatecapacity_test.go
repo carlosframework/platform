@@ -48,6 +48,7 @@ func createCapacityEvidence(t *testing.T, s *Server, evidence string, edit func(
 	haPut(t, store, "control/edges/leo.json", haEdit(t, haGolden(t), func(m map[string]any) {
 		m["generation"] = now.Format(time.RFC3339Nano)
 		m["serves_shared_pool"] = true
+		m["served_pools"] = []string{"", "hapair", "cohort1"}
 		if target != "ie" {
 			m["placement"] = target
 		}
@@ -182,8 +183,8 @@ func TestHACreateCapacityDoors(t *testing.T) {
 								t.Fatal(err)
 							}
 							b, _ := json.Marshal(rec)
-							if strings.Contains(string(b), `"ha":true`) {
-								t.Fatal("sidecar stamped HA")
+							if !strings.Contains(string(b), `"ha":true`) {
+								t.Fatal("sidecar missing birth HA stamp")
 							}
 						}
 						return
@@ -383,6 +384,18 @@ func TestHACreateCapacityNamedPools(t *testing.T) {
 					f.fx.srv.cfg.Releases = control
 					local := capacityLocalWrites(t, f.fx)
 					code, hdr, body := f.request(t, door)
+					if door == "sidecar" {
+						if code != 409 || !strings.Contains(errorText(body), "without a pool") {
+							t.Fatalf("HA sidecar data scope: %d %s", code, body)
+						}
+						if n, _ := control.counts(); n != 0 {
+							t.Fatalf("refused sidecar wrote %d", n)
+						}
+						local()
+						expectPages(t, pages)
+						return
+					}
+
 					switch scenario {
 					case "new", "mixed-positive":
 						if code != 201 {

@@ -7,6 +7,8 @@ import (
 	"time"
 )
 
+const haDutyKindSQL = "(kind='instance' OR (kind='sidecar' AND ha=1 AND provisioned=1 AND hibernate=1 AND socket='' AND addr='' AND tunnel='' AND replica=0 AND backing='' AND runtime='' AND import_gate=''))"
+
 var ErrHAChanged = errors.New("ha_state_changed")
 
 type DutyState struct {
@@ -102,7 +104,7 @@ func (r *Registry) BindHADuty(ctx context.Context, host string, pair Pair, lifet
 		return false, ErrHAChanged
 	}
 	res, err := r.sql.ExecContext(ctx, `UPDATE ha_duties SET lifetime=?,revision=revision+1,binding=binding+1,basis='',holder_ref='',holder_iid='',view_key='',holder_epoch=0,not_before=''
- WHERE host=? AND active=1 AND revision=? AND lifetime<>? AND EXISTS(SELECT 1 FROM routes WHERE host=? AND incarnation=? AND serving_seq=? AND kind='instance' AND hold_op='')`, lifetime, host, revision, lifetime, host, pair.Incarnation, pair.ServingSeq)
+ WHERE host=? AND active=1 AND revision=? AND lifetime<>? AND EXISTS(SELECT 1 FROM routes WHERE host=? AND incarnation=? AND serving_seq=? AND `+haDutyKindSQL+` AND hold_op='')`, lifetime, host, revision, lifetime, host, pair.Incarnation, pair.ServingSeq)
 	if err != nil {
 		return false, err
 	}

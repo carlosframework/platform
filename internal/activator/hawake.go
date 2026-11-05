@@ -71,11 +71,11 @@ var (
 )
 
 // haLegacyRoute reports a route that is legacy before any record lookup
-// (r3.4): a sidecar, a route the provision pass did not mint (hand-added),
-// or any kind but an instance. It keeps today's acquire, and an HA-format
+// (r3.4): an unstamped sidecar, a route the provision pass did not mint,
+// or a kind other than an instance or native sidecar. It keeps today's acquire, and an HA-format
 // lock under it refuses the wake.
 func haLegacyRoute(rt registry.Route) bool {
-	return rt.IsSidecar() || !rt.Provisioned || rt.Kind != "instance"
+	return !rt.Provisioned || (rt.IsSidecar() && !rt.HA) || (rt.Kind != "instance" && !rt.IsSidecar())
 }
 
 // isHA is the HA classification, its one place: record facts only, never
@@ -148,6 +148,9 @@ func (b *ExecBackend) TerminationLifetime(ctx context.Context, host string) (str
 // every rootfs row, because it guards the binary launch, and a rootfs row
 // is nested under root's control service too (its start asks nestedReady).
 func (b *ExecBackend) haContained(rt registry.Route) error {
+	if rt.IsSidecar() && (!rt.Provisioned || !rt.Hibernate || rt.Socket != "" || rt.Addr != "" || rt.Replica || rt.Tunnel != "" || rt.Runtime != "" || rt.Seed != "" || rt.SeedSource != "") {
+		return errors.New("unsupported HA sidecar shape")
+	}
 	if rt.Backing == registry.BackingUnit {
 		return errors.New("the row is unit-backed")
 	}
@@ -345,7 +348,11 @@ func (b *ExecBackend) acquireClassified(ctx context.Context, rt registry.Route) 
 		if err != nil {
 			var hl *lease.HALockError
 			if errors.As(err, &hl) {
-				return nil, &errLeaseRefused{reason: "ha lock on a route with no instance record"}
+				reason := "ha lock on a route with no instance record"
+				if rt.IsSidecar() {
+					reason = "ha lock on an unstamped sidecar"
+				}
+				return nil, &errLeaseRefused{reason: reason}
 			}
 			return nil, leaseError(err)
 		}
@@ -374,6 +381,17 @@ func (b *ExecBackend) acquireClassified(ctx context.Context, rt registry.Route) 
 	}
 	if err := b.haContained(rt); err != nil {
 		return nil, refusedUncontained(err)
+	}
+	if rt.IsSidecar() {
+		if entry.ID == "" {
+			return nil, &errLeaseRefused{reason: "ha_lifetime_missing"}
+		}
+		if b.FilesStore == nil {
+			return nil, &errLeaseRefused{reason: "no files store configured"}
+		}
+		if _, err := b.sealerFor(rt); err != nil {
+			return nil, err
+		}
 	}
 	if b.Registry != nil {
 		if err := b.Registry.AdvanceHADuty(ctx, host); err != nil {

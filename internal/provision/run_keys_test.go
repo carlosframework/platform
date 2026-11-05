@@ -397,6 +397,11 @@ func TestOnlyRunAdmitWritesRunKeys(t *testing.T) {
 							t.Errorf("%s: %s assigns RunKeys; only RunAdmit may", fset.Position(l.Pos()), fn.Name.Name)
 						}
 					case *ast.StarExpr:
+						// SidecarRecord has no RunKeys. Its JSON decoder initializes
+						// that distinct wire type, not an existing instance record.
+						if file == "sidecar.go" && fn.Name.Name == "UnmarshalJSON" && fn.Recv != nil && len(fn.Recv.List) == 1 && censusRecvName(fn.Recv.List[0].Type) == "SidecarRecord" {
+							return true
+						}
 						if id, ok := l.X.(*ast.Ident); ok && (id.Name == "rec" || id.Name == "r") {
 							t.Errorf("%s: %s overwrites a whole record through *%s", fset.Position(l.Pos()), fn.Name.Name, id.Name)
 						}

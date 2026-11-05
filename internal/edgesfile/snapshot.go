@@ -29,11 +29,12 @@ import (
 // write home" (that is the home map's question, internal/edge).
 type PlacementView struct {
 	AdmissionFields
-	V         int    `json:"v"`
-	Box       string `json:"box"`
-	EIP       string `json:"eip"`
-	Region    string `json:"region"`
-	Placement string `json:"placement"`
+	ServedPools PoolEvidence `json:"served_pools,omitempty"`
+	V           int          `json:"v"`
+	Box         string       `json:"box"`
+	EIP         string       `json:"eip"`
+	Region      string       `json:"region"`
+	Placement   string       `json:"placement"`
 	// PrivateIP and PrivateCIDR are the box's private address and its
 	// region network (region HA spec 2 §6), absent from a writer that
 	// predates them. Read only by the home election (ElectHomes), which

@@ -84,8 +84,8 @@ func TestCreateStampsBornHA(t *testing.T) {
 	}
 }
 
-// Seeds and sidecars are never stamped in P1a (G12), even in an HA region.
-func TestSeedsAndSidecarsAreNeverStampedHA(t *testing.T) {
+// Seed copies retain P1a behavior; B6 stamps only new native sidecars.
+func TestSeedsRemainLegacyAndSidecarsBornHA(t *testing.T) {
 	f := newFromFixture(t, 1)
 	f.fx.srv.cfg.HomeRegion = "ie"
 	f.fx.srv.cfg.HARegions = []string{"ie"}
@@ -103,20 +103,20 @@ func TestSeedsAndSidecarsAreNeverStampedHA(t *testing.T) {
 	}
 
 	fx, token := instanceFixture(t, "code-ha-sidecar")
-	fx.srv.cfg.HomeRegion = "ie"
 	fx.srv.cfg.HARegions = []string{"ie"}
-	createCapacityEvidence(t, fx.srv, "allow", func(m map[string]any) { m["named_pools"] = []string{"tito"} })
+	haEmptyHomeData(t, fx.srv)
+	createCapacityEvidence(t, fx.srv, "allow", nil)
 	m := titoSidecarManifest()
-	m.Regions = nil
+	m.Regions, m.Pool = nil, ""
 	enableSidecars(t, fx, "titogo", m)
 	if c, _, out := rawReq(t, http.MethodPost, sidecarsURL(fx, "bab", "titogo"), token, `{"name":"bot"}`); c != http.StatusCreated {
 		t.Fatalf("sidecar create = %d %s", c, out)
 	}
-	for k, v := range bucketState(t, fx.rel) {
-		if strings.Contains(k, "sidecar") && strings.Contains(v, `"ha"`) {
-			t.Fatalf("%s carries an ha mark: %s", k, v)
-		}
+	sidecar, err := provision.GetSidecarRecord(context.Background(), fx.rel, "bab", "titogo", "bot")
+	if err != nil || !sidecar.HA || sidecar.Region != "" {
+		t.Fatalf("sidecar birth = %+v, %v", sidecar, err)
 	}
+
 }
 
 func TestMoveDoorsRefuseHAHostBeforeAnyWrite(t *testing.T) {

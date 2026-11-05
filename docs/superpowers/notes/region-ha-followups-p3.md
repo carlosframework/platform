@@ -19,3 +19,20 @@ From the per-task and branch reviews of branch region-ha-followups (2026-11-03/0
 - Branch r1 P1-1 (fixed as docs): Ruling P17 assumed an operator could replace `control/boxes/<ref>.json`; the bucket policy `BoxRecordsAreNeverDeleted` forbids it. The runbook now says a recreated fixed box takes a new reference. If reusing a reference is ever needed, it needs a ruling to lift that policy statement.
 - Branch r2 P3-1: records of departed fixed references stay in the bucket for good; boxes that never bound one re-read it on each identity walk (backoff up to 300 s).
 - Branch r2 P3-2: the runbook's SSM scope sentence depends on `ssm_parameter_arn`; the role-level copy route does not mention KMS decrypt for a parameter encrypted in another region.
+
+## P1b-3b slice S (B6) follow-ups
+
+- P3-1: Record the required rollout order in the merge/release note: upgrade every box reading the bucket before enabling console HA stamping for sidecars; a pre-B6 box can mint a flat-path row that stays stuck after upgrade (`internal/provision/sidecar_reconcile.go`, `internal/activator/hawake.go`).
+- P3-2: Give sidecar adoption refusals sidecar wording and separate placement/unknown-manifest reason codes; the current page says instance and blames the pool (`internal/host/hadepartures_wiring.go`).
+- P3-3: Share the sidecar placement predicate or pin its copies against reconcile with a table test (`internal/provision/sidecar_reconcile.go`, `internal/host/hadepartures.go`, `internal/edge/wakeplacement.go`, `internal/console/hacapacity.go`, `internal/sim/regionha/duties_model_test.go`).
+- P3-4: Share the pool grammar or test that evidence validation agrees with `provision.ValidPool` (`internal/edgesfile/servedpools.go`, `internal/provision/provision.go`).
+- P3-5: Obtain the raw HRW winner from boxchoice or assert the unfiltered production decision instead of copying the hash calculation (`internal/edge/sidecar_ha_test.go`, `internal/boxchoice`).
+- P3-6: Retain the tests-first exception in the task ledger: `TestSidecarNeverAdvertisedOrDialled` has mutation RED evidence, not pre-implementation RED (`internal/host/sidecar_ha_test.go`, `.superpowers/sdd/2026-11-03-region-ha-p1b3b-duties/task-B6-report.md`).
+- P3-7: Record the visible create-policy change in the merge/release note: HA regions now refuse always-on sidecars with 400 and pooled sidecars with 409 (`internal/console/apisidecars.go`, `internal/console/sidecar_ha_test.go`).
+- P3-8: Document the stopped-unit/nosymfollow invariant beside the listener's path-based chmod, and explain that raw inbound evidence distinguishes absence from false (`internal/activator/sidecar_ha.go`, `internal/edge/homemap.go`).
+- Census P3-1: `KillHost`/`EmptyHost` pick the nested-sidecar stop proof by row layout; also require `rt.HA && rt.Provisioned && rt.Socket == ""` (`internal/activator/genbackend.go`).
+- Census P3-2: create the worker `agent.sock` with permissions set before bind, as the edge does, instead of chmod by path (`internal/activator/sidecar_ha.go`).
+- Re-review P3: the claim create path's manifest re-check has no test, and an ambiguous claim-path 202 pending could later write the record outside the app lock while an enable runs; it fails safe (`internal/console/apisidecars.go`).
+- Branch P3-1: a failed sidecar manifest read on one reconcile pass overwrites a known placement in the local lifetime index with ""; that box skips the sidecar's due work until the next good pass (`internal/provision/sidecar_reconcile.go`, `internal/provision/lifetimeindex.go`).
+- Branch P3-2: a second trigger for the stuck flat-path row: a never-run unstamped sidecar deleted and re-created stamped under the same name within one reconcile interval. Neither trigger alerts; add a page when a stamped record's row is not nested (`internal/provision/sidecar_reconcile.go`).
+- Branch P3-3: the console sidecar list type embeds `SidecarRecord`, which now has its own JSON decoder, so decoding the list type would drop two fields; encode-only today (`internal/console/apisidecars.go`).

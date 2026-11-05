@@ -236,15 +236,16 @@ func (r *Registry) ImportHAWake(ctx context.Context, host string, expected Pair,
 	var active bool
 	var binding uint64
 	var pair Pair
-	var hold, kind string
-	err = tx.QueryRowContext(ctx, `SELECT d.lifetime,d.revision,d.active,d.binding,r.incarnation,r.serving_seq,r.hold_op,r.kind FROM ha_duties d JOIN routes r ON r.host=d.host WHERE d.host=?`, host).Scan(&life, &revision, &active, &binding, &pair.Incarnation, &pair.ServingSeq, &hold, &kind)
+	var hold string
+	var supported bool
+	err = tx.QueryRowContext(ctx, `SELECT d.lifetime,d.revision,d.active,d.binding,r.incarnation,r.serving_seq,r.hold_op,`+haDutyKindSQL+` FROM ha_duties d JOIN routes r ON r.host=d.host WHERE d.host=?`, host).Scan(&life, &revision, &active, &binding, &pair.Incarnation, &pair.ServingSeq, &hold, &supported)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ImportDeferred, nil
 	}
 	if err != nil {
 		return ImportDeferred, err
 	}
-	if !active || life != s.Lifetime || pair != expected || hold != "" || kind != "instance" {
+	if !active || life != s.Lifetime || pair != expected || hold != "" || !supported {
 		return ImportDeferred, nil
 	}
 	var etag string

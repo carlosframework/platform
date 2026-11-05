@@ -695,8 +695,11 @@ func (s *Server) createRecordMarkedLocked(ctx context.Context, rec provision.Rec
 // createSidecarMarked is the sidecar door's create: a sidecar is always a
 // data kind, admitted (gateDataCreate) and marked at its host, then
 // provision.CreateSidecarRecord.
-func (s *Server) createSidecarMarked(ctx context.Context, rec provision.SidecarRecord) error {
+func (s *Server) createSidecarMarked(ctx context.Context, rec provision.SidecarRecord, manifestETag string) error {
 	defer s.lockApp(rec.Account, rec.App)() // record writes hold the app lock (recordlock.go)
+	if ref := s.recheckSidecarHAManifest(ctx, rec, manifestETag); ref != nil {
+		return &hostsUsedError{*ref}
+	}
 	defer s.copiesCreateNameLock(ctx)()
 	if ref := s.copiesSidecarRefusal(ctx, rec.Account, rec.App); ref != nil {
 		return &hostsUsedError{*ref}

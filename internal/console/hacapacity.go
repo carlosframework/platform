@@ -15,6 +15,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/boxchoice"
 	"github.com/carlosframework/platform/internal/boxid"
+	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/status"
@@ -276,8 +277,8 @@ func (o *HACapacityObservation) Regional(region string, now time.Time) HACapacit
 
 // Decide takes a normalized placement code (the named home, not wire "") and
 // the pool ("" means shared). It performs no I/O and grants no box authority.
-func (o *HACapacityObservation) Decide(region, pool string, now time.Time) HACapacityDecision {
-	n, complete, onlyPools := o.project(region, pool, true, now)
+func (o *HACapacityObservation) Decide(region, pool string, now time.Time, sidecarPlacement ...string) HACapacityDecision {
+	n, complete, onlyPools := o.project(region, pool, true, now, sidecarPlacement...)
 	if n > 0 {
 		return HACapacityDecision{Kind: HACapacityAllow}
 	}
@@ -286,7 +287,7 @@ func (o *HACapacityObservation) Decide(region, pool string, now time.Time) HACap
 	}
 	return HACapacityDecision{Kind: HACapacityUnknown, MissingNamedPoolsOnly: onlyPools}
 }
-func (o *HACapacityObservation) project(region, pool string, narrow bool, now time.Time) (count int, complete, onlyPools bool) {
+func (o *HACapacityObservation) project(region, pool string, narrow bool, now time.Time, sidecarPlacement ...string) (count int, complete, onlyPools bool) {
 	if !o.available(now) || !slices.Contains(o.config.universe, region) {
 		return 0, false, false
 	}
@@ -295,7 +296,11 @@ func (o *HACapacityObservation) project(region, pool string, narrow bool, now ti
 	for _, f := range o.files {
 		eligible, known, code := o.classify(f, region, now)
 		if eligible && narrow {
-			eligible, known, code = haPool(f.fields, pool)
+			if len(sidecarPlacement) > 0 {
+				eligible, known, code = haSidecarPool(f.fields, pool, sidecarPlacement[0])
+			} else {
+				eligible, known, code = haPool(f.fields, pool)
+			}
 		}
 		if eligible {
 			count++
@@ -519,4 +524,29 @@ func haPool(fields haFields, pool string) (eligible, known bool, code string) {
 		}
 	}
 	return slices.Contains(pools, pool), true, ""
+}
+
+func haSidecarPool(fields haFields, pool, placement string) (bool, bool, string) {
+	pools, known := edgesfile.PoolEvidence(fields["served_pools"]).Pools()
+	if !known {
+		return false, false, "served_pools_unknown"
+	}
+	if !slices.Contains(pools, pool) {
+		return false, true, "pool_excluded"
+	}
+	switch placement {
+	case provision.PlacementAny:
+		return true, true, ""
+	case provision.PlacementNoInbound:
+		inbound, known := haField[bool](fields, "accepts_inbound")
+		if !known {
+			return false, false, "inbound_unknown"
+		}
+		if inbound {
+			return false, true, "inbound_excluded"
+		}
+		return true, true, ""
+	default:
+		return false, false, "sidecar_placement_unknown"
+	}
 }

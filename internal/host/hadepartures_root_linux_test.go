@@ -63,6 +63,7 @@ func departureRootIdentities(t *testing.T, store release.Store) {
 }
 
 type departureRootState struct {
+	Sidecar  *registry.Route
 	Timers   map[string][]registry.Timer
 	Owned    map[string]bool
 	Pending  int
@@ -148,6 +149,18 @@ func departureRootWire(t *testing.T, ref string, svc *activator.Service, eb *act
 			return false
 		}
 		switch strings.TrimPrefix(r.URL.Path, "/departure/") {
+		case "sidecar-start":
+			row, e := reg.Get(departureSidecarHost)
+			if fail(e) {
+				return
+			}
+			if row == nil {
+				http.Error(w, "sidecar absent", 500)
+				return
+			}
+			if fail(svc.WakeWorker(*row)) {
+				return
+			}
 		case "register":
 			due, e := strconv.ParseInt(r.URL.Query().Get("due"), 10, 64)
 			if fail(e) {
@@ -229,6 +242,11 @@ func departureRootWire(t *testing.T, ref string, svc *activator.Service, eb *act
 			}
 			state.Owned[host] = svc.Owns(host)
 		}
+		state.Sidecar, err = reg.Get(departureSidecarHost)
+		if fail(err) {
+			return
+		}
+		state.Owned[departureSidecarHost] = svc.Owns(departureSidecarHost)
 		summary, e := reg.DepartureSummary(r.Context())
 		if fail(e) {
 			return

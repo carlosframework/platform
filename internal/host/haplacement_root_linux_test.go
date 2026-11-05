@@ -139,16 +139,7 @@ func TestColdPlacementRootAgent(t *testing.T) {
 	reg, err := registry.Open(filepath.Join(data, "registry.db"))
 	lifecycleCheck(t, "edge registry", err)
 	defer reg.Close()
-	cfg := activator.Config{Bucket: "data", Region: "eu-west-1", Prefix: "instances", Idle: time.Hour, Record: func(ctx context.Context, rt registry.Route) (activator.RecordFacts, error) {
-		r, _, err := provision.FindRecordByHost(ctx, store, rt.Host)
-		if err != nil {
-			return activator.RecordFacts{}, err
-		}
-		if r == nil {
-			return activator.RecordFacts{}, os.ErrNotExist
-		}
-		return activator.RecordFactsOf(*r)
-	}}
+	cfg := activator.Config{Bucket: "data", Region: "eu-west-1", Prefix: "instances", Idle: time.Hour, Record: haRecordFacts(func(context.Context) (release.Store, error) { return store, nil }, nil)}
 	lease.SetSelf(hafresh.Self{Ref: ref, IID: "i-" + ref, Account: "111122223333", Region: "eu-west-1"})
 	if strings.HasPrefix(os.Getenv("COLD_ROOT_MODE"), "departure-") {
 		lease.SetSelf(departureRootSelf(ref))
@@ -742,6 +733,9 @@ func newColdRootHarness(t *testing.T, mode string) *coldRootHarness {
 	lifecycleCheck(t, "sibling record", err)
 	cfg := provision.ReconcileConfig{DataDir: "/data", Layout: func(context.Context, release.Store) (string, error) { return release.LayoutModeNested, nil }}
 	lifecycleCheck(t, "provision real HA record", provision.Reconcile(t.Context(), store, reg, cfg))
+	if mode == "departure-sidecar" {
+		departureSidecarCreate(t, store, reg, cfg)
+	}
 
 	manifest := release.Manifest{App: "lifecycle", Version: "v1", Kind: "binary", Artifacts: map[string]release.Artifact{release.AdoptPlatform(): {}}}
 	lifecycleCheck(t, "ship", release.Ship(t.Context(), store, "bab", manifest, map[string][]byte{release.AdoptPlatform(): image}))
@@ -751,6 +745,9 @@ func newColdRootHarness(t *testing.T, mode string) *coldRootHarness {
 	lifecycleCheck(t, "stage signed app", err)
 	lifecycleCheck(t, "point live", release.PointLive("/opt/carlos", lifecycleHost, "bab", "v1", "lifecycle"))
 	lifecycleCheck(t, "point sibling live", release.PointLive("/opt/carlos", lifecycleSibling, "bab", "v1", "lifecycle"))
+	if mode == "departure-sidecar" {
+		lifecycleCheck(t, "point sidecar live", release.PointLive("/opt/carlos", departureSidecarHost, "bab", "v1", "lifecycle"))
+	}
 	for _, path := range []string{"/data", "/run/carlos", lifecycleHome} {
 		lifecycleCheck(t, "fixture service owner", filepath.Walk(path, func(path string, _ os.FileInfo, err error) error {
 			if err != nil {

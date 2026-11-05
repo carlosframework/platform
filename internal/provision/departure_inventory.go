@@ -13,6 +13,7 @@ import (
 type DepartureHost struct {
 	Account, App, Host, Kind, Placement, Pool, Lifetime, Revision string
 	HA                                                            bool
+	SidecarPlacement                                              string
 }
 type InventorySnapshot struct {
 	Generation                         string
@@ -102,8 +103,8 @@ func departureInstance(rec Record, raw []byte) (DepartureHost, bool) {
 	return DepartureHost{Account: rec.Account, App: rec.App, Host: rec.Host, Kind: rec.KindOrDefault(), Placement: rec.Region, Pool: rec.Pool, Lifetime: life.ID, Revision: fmt.Sprintf("%x", sha256.Sum256(raw)), HA: rec.HA}, err == nil && !departureNullRegion(raw)
 }
 func departureSidecar(rec SidecarRecord, raw []byte) (DepartureHost, bool) {
-	life, err := Incarnation(rec.Account, rec.App, rec.Host, rec.CreatedAt)
-	return DepartureHost{Account: rec.Account, App: rec.App, Host: rec.Host, Kind: SidecarKind, Placement: rec.Region, Pool: rec.Pool, Lifetime: life, Revision: fmt.Sprintf("%x", sha256.Sum256(raw))}, err == nil && !departureNullRegion(raw)
+	life, err := SidecarLifetimeEntryOf(rec)
+	return DepartureHost{Account: rec.Account, App: rec.App, Host: rec.Host, Kind: SidecarKind, Placement: rec.Region, Pool: rec.Pool, Lifetime: life.ID, HA: rec.HA, Revision: fmt.Sprintf("%x", sha256.Sum256(raw))}, err == nil && !departureNullRegion(raw)
 }
 func departureNullRegion(raw []byte) bool {
 	var o map[string]json.RawMessage

@@ -689,6 +689,9 @@ func (b *ExecBackend) openHostCgroup(host string) (hostCleanup, error) {
 //
 // A row with a runtime is refused first (errRootfsKillHost).
 func (b *ExecBackend) KillHost(ctx context.Context, rt registry.Route) error {
+	if rt.IsSidecar() && b.pathsFor(rt).layout == LayoutNested {
+		return b.LegacyRunGone(ctx, rt)
+	}
 	if err := refuseHostCgroupProof(rt); err != nil {
 		return err
 	}
@@ -736,6 +739,9 @@ func (b *SplitBackend) KillHost(ctx context.Context, rt registry.Route) error {
 //
 // A row with a runtime is refused first (errRootfsKillHost).
 func (b *ExecBackend) EmptyHost(ctx context.Context, rt registry.Route) error {
+	if rt.IsSidecar() && b.pathsFor(rt).layout == LayoutNested {
+		return b.LegacyRunGone(ctx, rt)
+	}
 	if err := refuseHostCgroupProof(rt); err != nil {
 		return err
 	}
