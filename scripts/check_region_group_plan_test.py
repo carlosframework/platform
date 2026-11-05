@@ -568,6 +568,19 @@ class GroupModuleTests(unittest.TestCase):
         self.gate(creation, 0)
         self.gate(document, 0, cleanup=group_manifest(document, creation))
 
+    def test_suspect_holder_alarm_cleanup_manifest(self):
+        for name, expected in [('group_suspect_holder', 0), ('group_unlisted', 1)]:
+            with self.subTest(name=name):
+                document = self.fixture('tofu-1.12-group-partial-destroy.json')
+                creation = self.fixture('tofu-1.12-group-create.json')
+                address = GROUP + 'aws_cloudwatch_metric_alarm.' + name + '[0]'
+                values = {'alarm_name': 'test-group-suspect-holder'}
+                document['resource_changes'].append(resource(address, 'aws_cloudwatch_metric_alarm',
+                    name, values, None, actions=['delete']))
+                creation['resource_changes'].append(resource(address, 'aws_cloudwatch_metric_alarm',
+                    name, None, values, actions=['create']))
+                self.gate(document, expected, cleanup=group_manifest(document, creation, [address]))
+
     def test_full_destroy_needs_manifest_for_group(self):
         document = self.fixture('tofu-1.12-group-full-destroy.json')
         creation = self.fixture('tofu-1.12-group-create.json')

@@ -8,12 +8,25 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/cloudwatch/types"
+	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/groupadmission"
 )
+
+var processSuspectHolders atomic.Pointer[activator.ExecBackend]
+
+func suspectsFrom(p *atomic.Pointer[activator.ExecBackend]) func(time.Time) int {
+	return func(now time.Time) int {
+		if backend := p.Load(); backend != nil {
+			return backend.SuspectHolderHosts(now)
+		}
+		return 0
+	}
+}
 
 type admissionMetrics struct {
 	admitted           func() bool
@@ -21,6 +34,7 @@ type admissionMetrics struct {
 	group              string
 	state              *groupadmission.State
 	clock              func(context.Context) (time.Duration, error)
+	suspects           func(time.Time) int
 }
 
 func admissionMetricsFromEnv(getenv func(string) string, a *fixedAdmission, readRegion func(string, string) (roleRegionConfig, error), clock func(context.Context) (time.Duration, error)) *admissionMetrics {
@@ -44,6 +58,7 @@ func admissionMetricsFromEnv(getenv func(string) string, a *fixedAdmission, read
 		if m.group == "" {
 			return nil
 		}
+		m.suspects = suspectsFrom(&processSuspectHolders)
 	}
 	return m
 }
@@ -52,6 +67,9 @@ func (m *admissionMetrics) observe(ctx context.Context, now time.Time) (groupadm
 	o := groupadmission.Observation{At: now, Deployment: m.deployment, Region: m.region, Admitted: m.state.Admitted()}
 	if m.admitted != nil {
 		o.Admitted = m.admitted()
+	}
+	if m.suspects != nil {
+		o.SuspectHolderHosts = m.suspects(now)
 	}
 	offset, err := m.clock(ctx)
 	if err == nil {
@@ -178,5 +196,6 @@ func groupMetricData(o groupadmission.Observation, group, iid string, memory flo
 	if o.ClockOffset != nil {
 		data = append(data, datum("ClockOffsetSeconds", o.ClockOffset.Seconds(), types.StandardUnitSeconds, dims), datum("ClockOffsetSeconds", o.ClockOffset.Seconds(), types.StandardUnitSeconds, member))
 	}
+	data = append(data, datum("SuspectHolderHosts", float64(o.SuspectHolderHosts), types.StandardUnitCount, dims))
 	return data
 }

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/cgroup"
+	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
@@ -69,6 +70,7 @@ func (b *ExecBackend) sameBoxEmpty(ctx context.Context, rt registry.Route) func(
 	return func() (bool, error) {
 		if err := b.sameBoxProven(rt); err != nil {
 			b.sameBox.alarm(rt.Host, err)
+			b.note(rt.Host, lease.CurrentSelf().IID, true, b.suspectHolders.clock())
 			return false, err
 		}
 		log.Printf("activator: %s: same-box recovery: the startup sweep proved every unit stopped and the host's slice reads empty", rt.Host)
@@ -167,4 +169,7 @@ func (s *sameBoxState) alarm(host string, why error) {
 
 // markAcquiredHere records that this process acquired host (any acquire,
 // HA or legacy). Nothing removes it: see sameBoxEmpty, 3.
-func markAcquiredHere(b *ExecBackend, host string) { b.sameBox.markAcquired(host) }
+func markAcquiredHere(b *ExecBackend, host string) {
+	b.sameBox.markAcquired(host)
+	b.suspectHolders.clear(host)
+}

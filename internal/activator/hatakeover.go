@@ -49,6 +49,9 @@ func (b *ExecBackend) reportTakeover(ctx context.Context, rt registry.Route, iid
 			err = termfence.ErrTerminationProof
 		}
 		b.takeover.alarm(rt.Host, iid, cause, err)
+		if cause == "visitor" {
+			b.note(rt.Host, iid, false, b.suspectHolders.clock())
+		}
 		if finalizer && b.Page != nil && b.takeover.claimPage(rt.Host, time.Now()) {
 			if ref == "" {
 				ref = iid
@@ -64,6 +67,7 @@ func (b *ExecBackend) reportTakeover(ctx context.Context, rt registry.Route, iid
 		}
 		return
 	}
+	b.suspectHolders.clear(rt.Host)
 	if cause == "departure-finalize" {
 		log.Printf("ha_takeover host=%s iid=%s cause=departure-finalize confirmed=%t error=%t", rt.Host, iid, gone, err != nil)
 		return

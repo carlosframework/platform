@@ -123,6 +123,9 @@ func TestAdmissionMetricFlagshipUnchanged(t *testing.T) {
 				}
 				return parseRoleRegionConfig([]byte(`{"v":1,"region_code":"ie","placement":"ie"}`), placement)
 			}, func(context.Context) (time.Duration, error) { calls++; return 1250 * time.Millisecond, clockErr })
+			if w.admission != nil {
+				w.admission.suspects = func(time.Time) int { return 2 }
+			}
 			now := time.Unix(1793745600, 0)
 			for step := 0; step < 3; step++ {
 				if enabled && step == 1 {
@@ -244,6 +247,7 @@ func testGroupMetricsBatch(t *testing.T) {
 	if m == nil {
 		t.Fatal("group metrics were not armed")
 	}
+	m.suspects = func(time.Time) int { return 2 }
 	put := &fakePutter{}
 	w := memwatch{admission: m, put: put, instanceID: "i-group", mem: func() (*int64, *int64) { a, b := int64(1000), int64(140); return &a, &b }, pressure: func() (string, error) { return "some avg60=7.5", nil }, logf: func(string, ...any) {}}
 	now := time.Unix(1793745600, 0)
@@ -288,6 +292,7 @@ func testGroupMetricsBatch(t *testing.T) {
 			"MemAvailablePercent:AutoScalingGroupName=carlos-dev-uk-group":                   memory,
 			"Admitted:AutoScalingGroupName=carlos-dev-uk-group":                              admitted,
 			"ClockSamplePresent:AutoScalingGroupName=carlos-dev-uk-group":                    1,
+			"SuspectHolderHosts:AutoScalingGroupName=carlos-dev-uk-group":                    2,
 			"ClockSamplePresent:AutoScalingGroupName=carlos-dev-uk-group,InstanceId=i-group": 1,
 		}
 		if step == 2 {
@@ -312,7 +317,7 @@ func TestGroupAlarmProducers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{`"group_capacity"`, `"group_memory"`, `"group_clock"`, `"group_clock_missing"`, `"group_launch_failed"`} {
+	for _, name := range []string{`"group_capacity"`, `"group_memory"`, `"group_clock"`, `"group_clock_missing"`, `"group_suspect_holder"`, `"group_launch_failed"`} {
 		if !strings.Contains(string(b), name) {
 			t.Errorf("missing producer-backed alarm %s", name)
 		}
@@ -375,5 +380,52 @@ func TestGroupMemberDiagnosticEvidence(t *testing.T) {
 		if _, exists := memberPresence["i-silent"]; exists {
 			t.Fatal("fabricated silent member evidence")
 		}
+	}
+}
+
+func TestGroupMetricSuspectHolder(t *testing.T) {
+	now := time.Unix(1793745600, 0)
+	offset := time.Second
+	for _, clock := range []*time.Duration{nil, &offset} {
+		o := groupadmission.Observation{At: now, Admitted: true, ClockOffset: clock, SuspectHolderHosts: 2}
+		got := groupMetricData(o, "test-group", "i-test", 25)
+		wantCount := 5
+		if clock != nil {
+			wantCount += 2
+		}
+		if len(got) != wantCount {
+			t.Fatalf("got %d datums, want %d", len(got), wantCount)
+		}
+		want := types.MetricDatum{MetricName: aws.String("SuspectHolderHosts"), Value: aws.Float64(2), Unit: types.StandardUnitCount, Timestamp: aws.Time(now), Dimensions: []types.Dimension{{Name: aws.String("AutoScalingGroupName"), Value: aws.String("test-group")}}}
+		if !reflect.DeepEqual(got[len(got)-1], want) {
+			t.Fatalf("suspect datum = %+v", got[len(got)-1])
+		}
+		fixed := admissionMetricData(o)
+		o.SuspectHolderHosts = 0
+		if !reflect.DeepEqual(fixed, admissionMetricData(o)) {
+			t.Fatal("suspects changed fixed-box datums")
+		}
+	}
+}
+
+func TestAdmissionMetricSuspectObservation(t *testing.T) {
+	now := time.Unix(1793745600, 0)
+	clockErr := errors.New("clock unavailable")
+	m := &admissionMetrics{state: &groupadmission.State{}, clock: func(context.Context) (time.Duration, error) { return 0, clockErr }}
+	o, err := m.observe(t.Context(), now)
+	if o.SuspectHolderHosts != 0 || !errors.Is(err, clockErr) {
+		t.Fatalf("nil suspects: %+v %v", o, err)
+	}
+	calls := 0
+	m.suspects = func(at time.Time) int {
+		calls++
+		if !at.Equal(now) {
+			t.Fatalf("suspect time = %v", at)
+		}
+		return 2
+	}
+	o, err = m.observe(t.Context(), now)
+	if o.SuspectHolderHosts != 2 || calls != 1 || !errors.Is(err, clockErr) {
+		t.Fatalf("suspects: %+v calls=%d err=%v", o, calls, err)
 	}
 }

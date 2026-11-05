@@ -62,7 +62,7 @@ override_resource {
 run "termination_alarm_default_off" {
   command = plan
   assert {
-    condition     = length(aws_ssm_parameter.group_ingress) == 0 && length(aws_sns_topic_policy.group_launch_failed) == 0 && length(aws_cloudwatch_metric_alarm.termination_queue_age) == 0 && length(aws_cloudwatch_metric_alarm.group_capacity) == 0 && length(aws_cloudwatch_metric_alarm.group_memory) == 0 && length(aws_cloudwatch_metric_alarm.group_clock) == 0 && length(aws_cloudwatch_metric_alarm.group_clock_missing) == 0 && length(aws_cloudwatch_event_rule.group_launch_failed) == 0
+    condition     = length(aws_ssm_parameter.group_ingress) == 0 && length(aws_sns_topic_policy.group_launch_failed) == 0 && length(aws_cloudwatch_metric_alarm.termination_queue_age) == 0 && length(aws_cloudwatch_metric_alarm.group_capacity) == 0 && length(aws_cloudwatch_metric_alarm.group_memory) == 0 && length(aws_cloudwatch_metric_alarm.group_clock) == 0 && length(aws_cloudwatch_metric_alarm.group_clock_missing) == 0 && length(aws_cloudwatch_metric_alarm.group_suspect_holder) == 0 && length(aws_cloudwatch_event_rule.group_launch_failed) == 0
     error_message = "fixed plans must not gain a termination queue alarm by default"
   }
 }
@@ -220,6 +220,10 @@ run "group_alarm_producers" {
     error_message = "missing group data must breach and notify the regional topic"
   }
   assert {
+    condition     = aws_cloudwatch_metric_alarm.group_suspect_holder[0].treat_missing_data == "notBreaching" && aws_cloudwatch_metric_alarm.group_suspect_holder[0].alarm_actions == toset([aws_sns_topic.alerts[0].arn]) && aws_cloudwatch_metric_alarm.group_suspect_holder[0].ok_actions == aws_cloudwatch_metric_alarm.group_suspect_holder[0].alarm_actions
+    error_message = "suspect-holder missing data or actions changed"
+  }
+  assert {
     condition     = aws_cloudwatch_metric_alarm.group_capacity[0].threshold == 0 && aws_cloudwatch_metric_alarm.group_capacity[0].comparison_operator == "LessThanThreshold" && aws_cloudwatch_metric_alarm.group_capacity[0].evaluation_periods == 1 && aws_cloudwatch_metric_alarm.group_capacity[0].datapoints_to_alarm == 1 && one([for q in aws_cloudwatch_metric_alarm.group_capacity[0].metric_query : q.expression if q.id == "deficit"]) == "IF(FILL(desired, -1) < 0, -1, FILL(inservice, -1) - desired)" && alltrue([for q in aws_cloudwatch_metric_alarm.group_capacity[0].metric_query : length(q.metric) == 0 ? true : q.metric[0].period == 60 && q.metric[0].namespace == "AWS/AutoScaling" && q.metric[0].dimensions == tomap({ AutoScalingGroupName = aws_autoscaling_group.group[0].name })])
     error_message = "capacity uses actual desired membership including approved Standby"
   }
@@ -228,11 +232,15 @@ run "group_alarm_producers" {
     error_message = "one low-memory member must breach for three consecutive minutes"
   }
   assert {
+    condition     = aws_cloudwatch_metric_alarm.group_suspect_holder[0].metric_name == "SuspectHolderHosts" && aws_cloudwatch_metric_alarm.group_suspect_holder[0].statistic == "Maximum" && aws_cloudwatch_metric_alarm.group_suspect_holder[0].period == 60 && aws_cloudwatch_metric_alarm.group_suspect_holder[0].evaluation_periods == 1 && aws_cloudwatch_metric_alarm.group_suspect_holder[0].datapoints_to_alarm == 1 && aws_cloudwatch_metric_alarm.group_suspect_holder[0].threshold == 0 && aws_cloudwatch_metric_alarm.group_suspect_holder[0].comparison_operator == "GreaterThanThreshold"
+    error_message = "suspect-holder alarm contract changed"
+  }
+  assert {
     condition     = aws_cloudwatch_metric_alarm.group_clock[0].metric_name == "ClockOffsetSeconds" && aws_cloudwatch_metric_alarm.group_clock[0].statistic == "Maximum" && aws_cloudwatch_metric_alarm.group_clock[0].period == 60 && aws_cloudwatch_metric_alarm.group_clock[0].threshold == 1 && aws_cloudwatch_metric_alarm.group_clock[0].evaluation_periods == 1 && aws_cloudwatch_metric_alarm.group_clock[0].datapoints_to_alarm == 1 && aws_cloudwatch_metric_alarm.group_clock[0].comparison_operator == "GreaterThanThreshold" && aws_cloudwatch_metric_alarm.group_clock_missing[0].metric_name == "ClockSamplePresent" && aws_cloudwatch_metric_alarm.group_clock_missing[0].statistic == "Minimum" && aws_cloudwatch_metric_alarm.group_clock_missing[0].threshold == 1
     error_message = "unknown clock is not a zero offset"
   }
   assert {
-    condition     = one([for q in aws_cloudwatch_metric_alarm.group_capacity[0].metric_query : q.metric[0].metric_name if q.id == "inservice"]) == "GroupInServiceInstances" && one([for q in aws_cloudwatch_metric_alarm.group_capacity[0].metric_query : q.metric[0].metric_name if q.id == "desired"]) == "GroupDesiredCapacity" && alltrue([for a in [aws_cloudwatch_metric_alarm.group_memory[0], aws_cloudwatch_metric_alarm.group_clock[0], aws_cloudwatch_metric_alarm.group_clock_missing[0]] : a.namespace == "Carlos/Host" && a.dimensions == tomap({ AutoScalingGroupName = aws_autoscaling_group.group[0].name })])
+    condition     = one([for q in aws_cloudwatch_metric_alarm.group_capacity[0].metric_query : q.metric[0].metric_name if q.id == "inservice"]) == "GroupInServiceInstances" && one([for q in aws_cloudwatch_metric_alarm.group_capacity[0].metric_query : q.metric[0].metric_name if q.id == "desired"]) == "GroupDesiredCapacity" && alltrue([for a in [aws_cloudwatch_metric_alarm.group_memory[0], aws_cloudwatch_metric_alarm.group_clock[0], aws_cloudwatch_metric_alarm.group_clock_missing[0], aws_cloudwatch_metric_alarm.group_suspect_holder[0]] : a.namespace == "Carlos/Host" && a.dimensions == tomap({ AutoScalingGroupName = aws_autoscaling_group.group[0].name })])
     error_message = "alarm dimensions and metric names must match the actual producers"
   }
   assert {

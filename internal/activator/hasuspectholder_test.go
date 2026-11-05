@@ -1,0 +1,362 @@
+package activator
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/carlosframework/platform/internal/alerting"
+	"github.com/carlosframework/platform/internal/hafresh"
+	"github.com/carlosframework/platform/internal/lease"
+	"github.com/carlosframework/platform/internal/registry"
+)
+
+type suspectTestPage struct{ subject, body string }
+type suspectTestPages struct {
+	mu    sync.Mutex
+	pages []suspectTestPage
+}
+
+func (p *suspectTestPages) wire(t *testing.T, b *ExecBackend) {
+	t.Helper()
+	b.Page = func(ctx context.Context, level, subject, body string) error {
+		if ctx.Err() != nil {
+			t.Errorf("spent page context: %v", ctx.Err())
+		}
+		deadline, ok := ctx.Deadline()
+		if !ok || time.Until(deadline) <= 0 || time.Until(deadline) > 5*time.Second {
+			t.Errorf("page deadline: %v, %v", deadline, ok)
+		}
+		if level != alerting.LevelWarning {
+			t.Errorf("page level: %s", level)
+		}
+		// A page sink may read the metric; the tracker must release its lock first.
+		b.SuspectHolderHosts(time.Now())
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.pages = append(p.pages, suspectTestPage{subject, body})
+		return nil
+	}
+}
+func (p *suspectTestPages) snapshot() []suspectTestPage {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]suspectTestPage(nil), p.pages...)
+}
+func suspectRefuse(t *testing.T, b *ExecBackend, rt registry.Route) {
+	t.Helper()
+	_, err := b.Acquire(context.Background(), rt)
+	var refused *errLeaseRefused
+	if !errors.As(err, &refused) {
+		t.Fatalf("expected refused acquire, got %v", err)
+	}
+	if lockWrites(t, b, rt) != 0 {
+		t.Fatal("refused acquire wrote a lock")
+	}
+}
+
+func TestSuspectHolderThresholdAndHourly(t *testing.T) {
+	logs := captureLog(t)
+	b, rt, _ := takeoverBackend(t, time.Now().Add(-time.Minute), &terminatedOracle{})
+	now := time.Now()
+	start := now
+	b.suspectHolders.now = func() time.Time { return now }
+	var pages suspectTestPages
+	pages.wire(t, b)
+	suspectRefuse(t, b, rt)
+	now = start.Add(9*time.Minute + 59*time.Second)
+	suspectRefuse(t, b, rt)
+	if got := len(pages.snapshot()); got != 0 {
+		t.Fatalf("pages before 10 minutes=%d", got)
+	}
+	if n := b.SuspectHolderHosts(now); n != 0 {
+		t.Fatalf("early count=%d", n)
+	}
+	now = start.Add(10 * time.Minute)
+	suspectRefuse(t, b, rt)
+	if got := pages.snapshot(); len(got) != 1 || got[0].subject != "Instance i-b is holding hosts it does not serve." {
+		t.Fatalf("crossing pages=%+v", got)
+	}
+	if n := b.SuspectHolderHosts(now); n != 1 {
+		t.Fatalf("crossing count=%d", n)
+	}
+	if n := b.SuspectHolderHosts(now.Add(5*time.Minute - time.Nanosecond)); n != 1 {
+		t.Fatalf("fresh count=%d", n)
+	}
+	if n := b.SuspectHolderHosts(now.Add(5 * time.Minute)); n != 0 {
+		t.Fatalf("stale count=%d", n)
+	}
+	for _, d := range []time.Duration{20 * time.Minute, 40 * time.Minute, 60 * time.Minute, 70*time.Minute - time.Nanosecond} {
+		now = start.Add(d)
+		suspectRefuse(t, b, rt)
+	}
+	if got := len(pages.snapshot()); got != 1 {
+		t.Fatalf("pages within hour=%d", got)
+	}
+	now = start.Add(70 * time.Minute)
+	suspectRefuse(t, b, rt)
+	if got := len(pages.snapshot()); got != 2 {
+		t.Fatalf("hourly pages=%d", got)
+	}
+	if n := strings.Count(logs.String(), "(ha_suspect_holder)"); n != 1 {
+		t.Fatalf("crossing logs=%d", n)
+	}
+}
+
+func TestSuspectHolderGroupingAndLimit(t *testing.T) {
+	b := &ExecBackend{}
+	now := time.Now()
+	start := now
+	b.suspectHolders.now = func() time.Time { return now }
+	var pages suspectTestPages
+	pages.wire(t, b)
+	report := func(host, owner string) {
+		b.reportTakeover(context.Background(), registry.Route{Host: host}, owner, false, nil)
+	}
+	for i := 11; i >= 0; i-- {
+		report(fmt.Sprintf("host-%02d.example.com", i), "i-b")
+	}
+	now = start.Add(9 * time.Minute)
+	for i := 0; i < 12; i++ {
+		report(fmt.Sprintf("host-%02d.example.com", i), "i-b")
+	}
+	now = start.Add(10 * time.Minute)
+	report("host-00.example.com", "i-b")
+	got := pages.snapshot()
+	want := []string{}
+	for i := 0; i < 10; i++ {
+		want = append(want, fmt.Sprintf("host-%02d.example.com", i))
+	}
+	if len(got) != 1 || !strings.Contains(got[0].body, strings.Join(want, ", ")+" and 2 more") || strings.Contains(got[0].body, "host-10") {
+		t.Fatalf("group page=%+v", got)
+	}
+	report("other.example.com", "i-c")
+	now = now.Add(10 * time.Minute)
+	report("other.example.com", "i-c")
+	if got := pages.snapshot(); len(got) != 2 || !strings.Contains(got[1].subject, "i-c") {
+		t.Fatalf("owner pages=%+v", got)
+	}
+}
+
+func TestSuspectHolderRecoveryClears(t *testing.T) {
+	for _, mode := range []string{"terminated", "same-box"} {
+		t.Run(mode, func(t *testing.T) {
+			oracle := &terminatedOracle{yes: map[string]bool{}}
+			b, rt, _ := takeoverBackend(t, time.Now().Add(-time.Minute), oracle)
+			now := time.Now()
+			b.suspectHolders.now = func() time.Time { return now }
+			var pages suspectTestPages
+			pages.wire(t, b)
+			suspectRefuse(t, b, rt)
+			now = now.Add(10 * time.Minute)
+			suspectRefuse(t, b, rt)
+			switch mode {
+			case "terminated":
+				oracle.yes["i-b"] = true
+			case "same-box":
+				putLockFor(t, b, rt, leaseBody(t, hafresh.OwnerFor(lease.CurrentSelf(), 7, true), time.Now().Add(-time.Minute)))
+				sameBoxReady(b)
+			}
+			l, err := b.Acquire(context.Background(), rt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			releaseHALease(t, l)
+			if n := b.SuspectHolderHosts(now); n != 0 {
+				t.Fatalf("successful acquire retained %d suspects", n)
+			}
+			b.reportTakeover(context.Background(), rt, "i-c", false, nil)
+			now = now.Add(9*time.Minute + 59*time.Second)
+			b.reportTakeover(context.Background(), rt, "i-c", false, nil)
+			if got := len(pages.snapshot()); got != 1 {
+				t.Fatalf("new owner paged early: %d", got)
+			}
+		})
+	}
+}
+
+func TestSuspectHolderResetOwnerAndGap(t *testing.T) {
+	for _, changeOwner := range []bool{false, true} {
+		t.Run(fmt.Sprint(changeOwner), func(t *testing.T) {
+			b := &ExecBackend{}
+			now := time.Now()
+			start := now
+			b.suspectHolders.now = func() time.Time { return now }
+			var pages suspectTestPages
+			pages.wire(t, b)
+			rt := registry.Route{Host: "host.example.com"}
+			b.reportTakeover(context.Background(), rt, "i-b", false, nil)
+			owner := "i-b"
+			now = start.Add(30 * time.Minute)
+			if changeOwner {
+				owner = "i-c"
+				now = start.Add(9 * time.Minute)
+			}
+			b.reportTakeover(context.Background(), rt, owner, false, nil)
+			now = now.Add(9*time.Minute + 59*time.Second)
+			b.reportTakeover(context.Background(), rt, owner, false, nil)
+			if len(pages.snapshot()) != 0 {
+				t.Fatal("reset clock paged early")
+			}
+			now = now.Add(time.Second)
+			b.reportTakeover(context.Background(), rt, owner, false, nil)
+			if len(pages.snapshot()) != 1 {
+				t.Fatal("reset clock failed to page")
+			}
+		})
+	}
+}
+
+func TestSuspectHolderFinalizerExcludedAndConfirmedClear(t *testing.T) {
+	b := &ExecBackend{}
+	now := time.Now()
+	b.suspectHolders.now = func() time.Time { return now }
+	var pages suspectTestPages
+	pages.wire(t, b)
+	rt := registry.Route{Host: "host.example.com"}
+	ctx := context.WithValue(context.Background(), adoptionCauseKey{}, "b")
+	b.reportTakeover(ctx, rt, "i-b", false, nil)
+	now = now.Add(10 * time.Minute)
+	b.reportTakeover(ctx, rt, "i-b", false, nil)
+	if got := pages.snapshot(); len(got) != 1 || strings.Contains(got[0].body, "ha_suspect_holder") {
+		t.Fatalf("finalizer pages=%+v", got)
+	}
+	if b.SuspectHolderHosts(now) != 0 {
+		t.Fatal("finalizer tracked as suspect")
+	}
+	b.reportTakeover(context.Background(), rt, "i-b", false, nil)
+	now = now.Add(10 * time.Minute)
+	b.reportTakeover(context.Background(), rt, "i-b", false, nil)
+	if b.SuspectHolderHosts(now) != 1 {
+		t.Fatal("visitor not tracked")
+	}
+	b.reportTakeover(ctx, rt, "i-b", true, nil)
+	if b.SuspectHolderHosts(now) != 0 {
+		t.Fatal("confirmed termination not cleared")
+	}
+}
+
+func TestSuspectHolderSameBox(t *testing.T) {
+	logs := captureLog(t)
+	b, rt := haBackend(t, "host.example.com")
+	b.StartupSwept = func() bool { return false }
+	now := time.Now()
+	b.suspectHolders.now = func() time.Time { return now }
+	var pages suspectTestPages
+	pages.wire(t, b)
+	before := len(haFixOf(b).fx.Requests())
+	for _, d := range []time.Duration{0, 10 * time.Minute} {
+		now = now.Add(d)
+		if ok, err := b.sameBoxEmpty(context.Background(), rt)(); ok || err == nil {
+			t.Fatal("same-box refusal changed")
+		}
+	}
+	if got := pages.snapshot(); len(got) != 1 || got[0].subject != "Box i-a cannot recover hosts after a restart." || !strings.Contains(got[0].body, "ha_suspect_holder_same_box") {
+		t.Fatalf("same-box pages=%+v", got)
+	}
+	if len(haFixOf(b).fx.Requests()) != before || lockWrites(t, b, rt) != 0 {
+		t.Fatal("same-box tracking added storage requests")
+	}
+	if strings.Count(logs.String(), "(ha_suspect_holder_same_box)") != 1 {
+		t.Fatalf("same-box log: %s", logs)
+	}
+}
+
+func TestSuspectHolderConcurrentSpentContext(t *testing.T) {
+	b := &ExecBackend{}
+	now := time.Now()
+	b.suspectHolders.now = func() time.Time { return now }
+	var pages suspectTestPages
+	pages.wire(t, b)
+	rt := registry.Route{Host: "host.example.com"}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	b.reportTakeover(ctx, rt, "i-b", false, context.Canceled)
+	now = now.Add(10 * time.Minute)
+	var wg sync.WaitGroup
+	for range 20 {
+		wg.Go(func() { b.reportTakeover(ctx, rt, "i-b", false, context.Canceled); b.SuspectHolderHosts(now) })
+	}
+	wg.Wait()
+	if got := len(pages.snapshot()); got != 1 {
+		t.Fatalf("concurrent pages=%d", got)
+	}
+}
+
+func TestSuspectHolderNilPageStillCounts(t *testing.T) {
+	b := &ExecBackend{}
+	now := time.Now()
+	b.suspectHolders.now = func() time.Time { return now }
+	rt := registry.Route{Host: "host.example.com"}
+	b.reportTakeover(context.Background(), rt, "i-b", false, nil)
+	now = now.Add(10 * time.Minute)
+	b.reportTakeover(context.Background(), rt, "i-b", false, nil)
+	if b.SuspectHolderHosts(now) != 1 {
+		t.Fatal("nil page lost suspect")
+	}
+}
+
+func TestSuspectHolderAcquireBetweenRefusals(t *testing.T) {
+	b, rt, _ := takeoverBackend(t, time.Now().Add(-time.Minute), &terminatedOracle{})
+	now := time.Now()
+	start := now
+	b.suspectHolders.now = func() time.Time { return now }
+	var pages suspectTestPages
+	pages.wire(t, b)
+	suspectRefuse(t, b, rt)
+	now = start.Add(5 * time.Minute)
+	putLockFor(t, b, rt, leaseBody(t, hafresh.OwnerFor(lease.CurrentSelf(), 7, true), time.Now().Add(-time.Minute)))
+	sameBoxReady(b)
+	l, err := b.Acquire(context.Background(), rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	releaseHALease(t, l)
+	putLockFor(t, b, rt, leaseBody(t, heldByB, time.Now().Add(-time.Minute)))
+	writes := lockWrites(t, b, rt)
+	for _, d := range []time.Duration{5 * time.Minute, 10 * time.Minute} {
+		now = start.Add(d)
+		if _, err := b.Acquire(context.Background(), rt); err == nil {
+			t.Fatal("foreign owner was acquired")
+		}
+	}
+	if len(pages.snapshot()) != 0 {
+		t.Fatal("acquire between refusals did not reset clock")
+	}
+	now = start.Add(15 * time.Minute)
+	if _, err := b.Acquire(context.Background(), rt); err == nil {
+		t.Fatal("foreign owner was acquired")
+	}
+	if len(pages.snapshot()) != 1 {
+		t.Fatal("new refusal period did not page")
+	}
+	if lockWrites(t, b, rt) != writes {
+		t.Fatal("later refusals wrote a lock")
+	}
+}
+
+func TestSuspectHolderPageListsOnlySustainedRecentRefusals(t *testing.T) {
+	b := &ExecBackend{}
+	now := time.Now()
+	start := now
+	b.suspectHolders.now = func() time.Time { return now }
+	var pages suspectTestPages
+	pages.wire(t, b)
+	report := func(host string) {
+		b.reportTakeover(context.Background(), registry.Route{Host: host}, "i-b", false, nil)
+	}
+	report("stale.example.com")
+	report("active.example.com")
+	now = start.Add(9 * time.Minute)
+	report("young.example.com")
+	now = start.Add(10 * time.Minute)
+	report("active.example.com")
+	got := pages.snapshot()
+	if len(got) != 1 || !strings.Contains(got[0].body, "active.example.com") || strings.Contains(got[0].body, "stale.example.com") || strings.Contains(got[0].body, "young.example.com") {
+		t.Fatalf("page hosts=%+v", got)
+	}
+}

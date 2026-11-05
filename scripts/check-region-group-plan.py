@@ -62,6 +62,7 @@ GROUP_DISPOSABLE = {
     ('aws_cloudwatch_metric_alarm', 'group_capacity'), ('aws_cloudwatch_metric_alarm', 'group_memory'),
     ('aws_cloudwatch_metric_alarm', 'group_clock'),
     ('aws_cloudwatch_metric_alarm', 'group_clock_missing'),
+    ('aws_cloudwatch_metric_alarm', 'group_suspect_holder'),
     ('aws_cloudwatch_event_rule', 'group_launch_failed'),
     ('aws_cloudwatch_event_target', 'group_launch_failed'),
     ('aws_sns_topic_policy', 'group_launch_failed')}

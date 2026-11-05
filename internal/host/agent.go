@@ -548,6 +548,9 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// terminated and whose lease expired asks EC2 through one oracle.
 		confirmer := haOwnerConfirmer()
 		eb.OwnerTerminated = confirmer.Terminated
+		eb.Page = PageOperator
+		processSuspectHolders.Store(eb)
+		defer processSuspectHolders.CompareAndSwap(eb, nil)
 		if fs, err := newProductionFilesStore(agentCtx, cfg.Bucket, cfg.Region); err != nil {
 			log.Printf("agent: region HA: files store: %v (every HA restore that needs it fails)", err)
 		} else {

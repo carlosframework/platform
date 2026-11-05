@@ -125,6 +125,24 @@ resource "aws_cloudwatch_metric_alarm" "group_clock_missing" {
   dimensions          = { AutoScalingGroupName = aws_autoscaling_group.group[0].name }
 }
 
+resource "aws_cloudwatch_metric_alarm" "group_suspect_holder" {
+  count               = var.mode == "group" ? 1 : 0
+  alarm_name          = "${var.name}-group-suspect-holder"
+  alarm_description   = "A group member has refused a host for over 10 minutes because the lease belongs to an instance that is not confirmed terminated. Read the group's ha_suspect_holder lines, then terminate that instance in its group."
+  namespace           = "Carlos/Host"
+  metric_name         = "SuspectHolderHosts"
+  statistic           = "Maximum"
+  period              = 60
+  evaluation_periods  = 1
+  datapoints_to_alarm = 1
+  threshold           = 0
+  comparison_operator = "GreaterThanThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = local.group_alarm_actions
+  ok_actions          = local.group_alarm_actions
+  dimensions          = { AutoScalingGroupName = aws_autoscaling_group.group[0].name }
+}
+
 resource "aws_cloudwatch_event_rule" "group_launch_failed" {
   count       = var.mode == "group" ? 1 : 0
   name        = "${var.name}-launch-failed"

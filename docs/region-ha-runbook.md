@@ -71,3 +71,9 @@ A region-host role with SSM parameter scoping (`scope_ssm_parameter_reads`) can 
 Copy the value with an operator credential instead of the box role. This needs no change to the role.
 
 If the box role itself must read it, widen `ssm_parameter_arn` to include that one parameter, or turn `scope_ssm_parameter_reads` off, through the deployment's infrastructure root and with scoped approval. Copy the value, then put the setting back, and check with an IAM policy simulation that the read is denied again.
+
+## A box is holding hosts it does not serve (ha_suspect_holder)
+
+1. Confirm in EC2 that the instance is terminated or is still running.
+2. If it is a group member, terminate it in its group with `--no-should-decrement-desired-capacity`.
+3. Never terminate a fixed box without a separate decision. Check its storage access and its agent first.

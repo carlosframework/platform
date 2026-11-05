@@ -393,13 +393,14 @@ type ExecBackend struct {
 	// TerminationProofs replaces live-only takeover when the departure controller
 	// installs its verified identity resolver and shared durable proof cache.
 	TerminationProofs *lease.TerminationProofAdapter
-	// Page sends finalizer proof refusals through the host paging sinks. Nil disables paging.
+	// Page sends proof refusals through the host paging sinks. Nil disables paging.
 	Page func(ctx context.Context, level, subject, body string) error
 	// takeover is the takeover proof's log throttle (hatakeover.go).
 	takeover takeoverState
 	// sameBox is the same-box recovery's state (hasamebox.go): the hosts
 	// this process has acquired (acquiredHere).
-	sameBox sameBoxState
+	sameBox        sameBoxState
+	suspectHolders suspectHolderState
 	// haWakes is each host's last Acquire classification (hawake.go).
 	haWakes haWakes
 	// entryFiles is the Service's lookup of an awake entry's files
