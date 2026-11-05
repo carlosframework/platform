@@ -611,3 +611,98 @@ func testSystemLegGroupReaderRollbackPaths(t *testing.T) {
 		})
 	}
 }
+
+func TestSystemLegNames2ReleasePin(t *testing.T) {
+	const arm64Digest = "310ab5b97a52fa0d4c033393c3d2649adeda2c53e842fff81cd0c7ef57e16cd4"
+	const amd64Digest = "400d62739efe8994f93d0ca96dc3a6d0d499e6f4ea53db64069177dea8360176"
+	for _, tc := range []struct {
+		name, version, source, platform, digest string
+		emptyFloor, allow                       bool
+	}{
+		{name: "production-arm64", version: "v0.34.5", digest: arm64Digest, allow: true},
+		{name: "production-amd64", version: "v0.34.5", platform: "linux-amd64", digest: amd64Digest, allow: true},
+		{name: "release-at-floor", version: "v0.34.5", source: "release:v0.34.5", allow: true},
+		{name: "later-release", version: "v0.34.6", source: "release:v0.34.6", allow: true},
+		{name: "release-below-floor", version: "v0.34.4", source: "release:v0.34.4"},
+		{name: "file-unknown", version: "v0.34.9", source: "file"},
+		{name: "file-pinned", version: "v0.34.9", source: "file", digest: arm64Digest, allow: true},
+		{name: "empty-source", version: "v0.34.9"},
+		{name: "mismatched-source", version: "v0.36.0", source: "release:v0.35.0"},
+		{name: "mismatched-source-pinned", version: "v0.36.0", source: "release:v0.35.0", digest: arm64Digest, allow: true},
+		{name: "prerelease", version: "v0.35.0-rc1", source: "release:v0.35.0-rc1"},
+		{name: "missing-v", version: "0.35.0", source: "release:0.35.0"},
+		{name: "missing-patch", version: "v0.35", source: "release:v0.35"},
+		{name: "overflow", version: "v999999999999999999999999999999.0.0", source: "release:v999999999999999999999999999999.0.0"},
+		{name: "empty-floor-release", version: "v0.34.6", source: "release:v0.34.6", emptyFloor: true},
+		{name: "empty-floor-pinned", version: "v0.34.5", digest: arm64Digest, emptyFloor: true},
+		{name: "pinned-below-floor", version: "v0.34.4", digest: arm64Digest},
+		{name: "wrong-platform-pin", version: "v0.34.5", digest: amd64Digest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newLegFixture(t, "stable", "v0.34.0")
+			if tc.platform != "" {
+				f.leg.platform = tc.platform
+			}
+			if tc.emptyFloor {
+				f.leg.namesRelease.FirstRelease = ""
+			}
+			body := []byte("names-2 test artifact")
+			sum := sha256.Sum256(body)
+			digest := hex.EncodeToString(sum[:])
+			if tc.digest != "" {
+				digest = tc.digest
+			}
+			art := release.SystemArtifact{Key: release.SystemArtifactKey(tc.version, f.leg.platform), SHA256: digest}
+			rel := release.SystemRelease{Version: tc.version, Source: tc.source, Artifacts: map[string]release.SystemArtifact{f.leg.platform: art}}
+			if _, err := f.store.Put(t.Context(), art.Key, body, ""); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := release.PromoteSystem(t.Context(), f.store, release.RootSigner(f.priv), release.SystemComponentRouter, f.leg.channel, rel, release.SystemPromoteOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.store.Put(t.Context(), edgesfile.Key("g-01234567890123456789"), []byte(`{"v":1,"box":"g-01234567890123456789","box_role":"serve","admitted":true,"capabilities":["names-2"],"hosts":{}}`), ""); err != nil {
+				t.Fatal(err)
+			}
+			s := &readerStore{Store: f.store}
+			e := readerFold(t, s)
+			if !e.GroupReaderSnapshot().HasGroupNamespace() {
+				t.Fatal("fixture has no live group namespace")
+			}
+			f.leg.readers = e.GroupReaderSnapshot
+			if tc.digest != "" {
+				// Published release bytes are not a fixture. Stub only their fetch;
+				// observe still verifies the signed pointer carrying the real pin.
+				f.leg.fetchTo = func(_ context.Context, key, dst, sha string) error {
+					if key != art.Key || sha != digest {
+						t.Fatalf("fetch key=%q sha=%q", key, sha)
+					}
+					return os.WriteFile(dst, body, 0644)
+				}
+			}
+			fetches := f.countFetches()
+			f.now = time.Now()
+			f.leg.observe(t.Context())
+			if f.leg.pending == nil {
+				t.Fatal("signed target did not arm")
+			}
+			beforeGet, beforeList := s.gets, s.lists
+			f.leg.tick(t.Context(), f.now)
+			f.leg.tick(t.Context(), f.now.Add(10*time.Second))
+			request := f.request()
+			_, markerErr := f.marker()
+			if tc.allow {
+				if *fetches != 1 || request == nil || request.Version != tc.version || markerErr != nil {
+					t.Fatalf("permitted target: fetches=%d request=%+v marker=%v", *fetches, request, markerErr)
+				}
+			} else {
+				_, requestErr := os.Stat(systemRequestPath(f.dd))
+				if *fetches != 0 || !os.IsNotExist(requestErr) || !os.IsNotExist(markerErr) {
+					t.Fatalf("refused target: fetches=%d request=%+v requestErr=%v marker=%v", *fetches, request, requestErr, markerErr)
+				}
+			}
+			if s.gets != beforeGet || s.lists != beforeList {
+				t.Fatal("gate added store reads")
+			}
+		})
+	}
+}

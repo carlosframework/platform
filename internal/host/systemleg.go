@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/edgesfile"
+	"github.com/carlosframework/platform/internal/publicrelease"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/version"
 )
@@ -66,6 +67,7 @@ type systemLeg struct {
 // decided, and when tick may act on it.
 type systemPending struct {
 	version    string
+	source     string
 	promotedAt time.Time
 	noop       bool
 	artifact   release.SystemArtifact
@@ -158,7 +160,7 @@ func (l *systemLeg) observe(ctx context.Context) {
 	// its retry ladder starts at the base (same rule as noteRestartFailed's
 	// "a DIFFERENT version starts the hold fresh").
 	l.backoff, l.backoffUntil = 0, time.Time{}
-	l.pending = &systemPending{version: p.Current.Version, promotedAt: p.PromotedAt, noop: noop, artifact: art,
+	l.pending = &systemPending{version: p.Current.Version, source: p.Current.Source, promotedAt: p.PromotedAt, noop: noop, artifact: art,
 		deadline: now.Add(l.jitter(p.SpreadDuration()))}
 	if noop {
 		// Nothing to install and nothing to spread: root only needs to
@@ -326,16 +328,22 @@ func (l *systemLeg) forget(version string) {
 	}
 }
 
-// firstNames2Release is deliberately unprepared. Release preparation pins the
-// first tag and independently verified artifact SHA-256s by platform here.
-// Add verified later/local/upload artifacts explicitly; a caller-supplied
-// version, even above FirstRelease, never grants reader capability.
 type namesReleasePin struct {
 	FirstRelease string
 	Digests      map[string][]string
 }
 
-var firstNames2Release = namesReleasePin{}
+// firstNames2Release pins v0.34.5 from the public release SHA256SUMS.txt,
+// checked against the release build's local dist and the arm64 stable pointer.
+// Add a later local/upload build's independently verified SHA-256 to its
+// platform list; its version alone does not grant reader capability.
+var firstNames2Release = namesReleasePin{
+	FirstRelease: "v0.34.5",
+	Digests: map[string][]string{
+		"linux-arm64": {"310ab5b97a52fa0d4c033393c3d2649adeda2c53e842fff81cd0c7ef57e16cd4"},
+		"linux-amd64": {"400d62739efe8994f93d0ca96dc3a6d0d499e6f4ea53db64069177dea8360176"},
+	},
+}
 
 func (l *systemLeg) groupReaderTargetAllowed(p *systemPending, now time.Time) bool {
 	s := l.readers()
@@ -353,6 +361,12 @@ func (l *systemLeg) groupReaderTargetAllowed(p *systemPending, now time.Time) bo
 	floor, pinned := release.ParseReleaseVersion(l.namesRelease.FirstRelease)
 	if !pinned || release.BelowFloor(p.version, floor) {
 		return false
+	}
+	// The signed source names the console's checksum-verified public ingest.
+	if p.source == "release:"+p.version && publicrelease.TagRe.MatchString(p.version) {
+		if v, ok := release.ParseReleaseVersion(p.version); ok && v.Compare(floor) >= 0 {
+			return true
+		}
 	}
 	for _, digest := range l.namesRelease.Digests[l.platform] {
 		if len(digest) == 64 && digest == p.artifact.SHA256 {

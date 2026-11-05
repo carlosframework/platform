@@ -180,7 +180,7 @@ func (cmd *groupMaintenanceCommand) prepare(ctx context.Context, c *hostenv.Grou
 	// groupReaderTargetAllowed is the fixed-reader automatic-update gate. This
 	// group-only entry is the serialized operator's path; it has no cached fold
 	// and cannot manufacture the operator's deployment-wide retirement evidence.
-	pending := &systemPending{version: p.Current.Version, promotedAt: p.PromotedAt, artifact: art}
+	pending := &systemPending{version: p.Current.Version, source: p.Current.Source, promotedAt: p.PromotedAt, artifact: art}
 	prior, err := readSystemResult(a.optDir)
 	if err != nil {
 		return err
