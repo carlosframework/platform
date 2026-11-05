@@ -139,3 +139,40 @@ Open item for region HA plan 1b: the box role's `ec2:DescribeInstances`
 is unconditioned, because the infrastructure inventory reads every
 region. The HA spec asks for an `ec2:Region` condition on the call the
 placer makes. Decide there whether that is a second, narrower statement.
+
+## Attended group maintenance
+
+Group mode installs and starts `amazon-ssm-agent` before CARLOS bootstrap.
+If downloading, installing or starting it fails, boot stops before the edge
+starts. The initial launch hook then reaches its default `ABANDON` deadline.
+A running local agent does not prove that Session Manager can reach it. The
+roll operator must verify that the target is SSM-online before any AWS write.
+
+Attach `group_operator_policy_json` to the attended roll operator's identity.
+The module creates no operator IAM resource and returns an empty string in
+fixed mode. `group_operator_session_document_arn` selects one approved session
+document; its default is the regional AWS-managed
+`AWS-StartNonInteractiveCommand`. A custom document must belong to this
+account and region. The policy grants group-scoped maintenance actions and
+Session Manager access to this group's tagged instances. It grants no
+`CompleteLifecycleAction`. The tool never sends CompleteLifecycleAction or
+ABANDON. A return hook is provider divergence: the tool journals it, alerts,
+blocks further rolls and stops. Resume observes the outcome. Default ABANDON
+termination or replacement is recorded as FAIL. If AWS returns the member on
+its own, the tool holds it in Standby with decrement and verified deregistration.
+The policy grants no direct termination action, but `UpdateAutoScalingGroup`
+can still lower capacity or set lifetime limits. Only the operator command
+may use it, and only in the N-HA14 shape: minimum N-1 during Standby,
+restored to N after return.
+
+Do not associate `AWS-UpdateSSMAgent`, patch baselines, or automatic patch or
+reboot jobs with group members. This module creates no State Manager
+association. Keep package and agent updates inside the attended Standby
+transaction, with one member held out of service at a time.
+
+Use [`scripts/region-group-roll.py`](../../../scripts/region-group-roll.py)
+for group rolls. The [operator instructions](../../../docs/superpowers/notes/2026-11-05-region-ha-p3b2-operator.md)
+cover its config, IAM, commands, exit codes and recovery. The
+[Standby witness design](../../../docs/superpowers/notes/2026-11-05-region-ha-p3b2-standby-witness.md)
+sets out the later approved probe and outage checks. Neither note authorizes
+live work. Group operators use `carlos system group-maintenance apply`.

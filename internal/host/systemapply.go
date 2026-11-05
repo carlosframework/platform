@@ -128,27 +128,37 @@ func RunSystemApply(args []string) {
 	if invalidChannel != "" {
 		log.Printf("system apply: %s=%q is not a channel; this box follows %s", systemChannelEnv, invalidChannel, channel)
 	}
-	a := &systemApplier{
-		rootMoves: rootMovesFloorIdentity, ops: productionSysOps(), openStore: openSystemStore, channel: channel,
-		optDir: release.OptDir(), dataDir: dataDir(), etcDir: "/etc", build: version.Build,
-		platform: runtime.GOOS + "-" + runtime.GOARCH, soak: systemGateSoak,
-		handRun: systemApplyHandRun(os.Getenv), allowBelowRootfsFloor: *allowBelowRootfsFloor,
-	}
-	a.readEnvironment(os.Getenv)
-	a.floorHook = installFloorHook // decided under the apply lock, in Run
+	a := productionSystemApplier(channel)
+	a.allowBelowRootfsFloor = *allowBelowRootfsFloor
 	runErr := a.runWithRelease(ctx, *recover)
 	if runErr != nil {
 		log.Fatalf("%v", runErr)
 	}
 }
 
+func productionSystemApplier(channel string) *systemApplier {
+	a := &systemApplier{
+		rootMoves: rootMovesFloorIdentity, ops: productionSysOps(), openStore: openSystemStore, channel: channel,
+		optDir: release.OptDir(), dataDir: dataDir(), etcDir: "/etc", build: version.Build,
+		platform: runtime.GOOS + "-" + runtime.GOARCH, soak: systemGateSoak,
+		handRun: systemApplyHandRun(os.Getenv),
+	}
+	a.readEnvironment(os.Getenv)
+	a.floorHook = installFloorHook // decided under the apply lock, in Run
+	return a
+}
+
 func (a *systemApplier) runWithRelease(ctx context.Context, recover bool) error {
+	return a.withSystemRelease(ctx, func(ctx context.Context) error { return a.Run(ctx, recover) })
+}
+
+func (a *systemApplier) withSystemRelease(ctx context.Context, run func(context.Context) error) error {
 	if _, _, err := a.rootMoves.read(); err != nil {
 		return err
 	}
 	return a.participationDisk().WithParticipation(ctx, func(ctx context.Context, _ rootparticipation.Ledger) error {
-		return a.Run(ctx, recover)
-	}, func() error { return a.Run(ctx, recover) })
+		return run(ctx)
+	}, func() error { return run(ctx) })
 }
 
 // openSystemStore is the production openStore: the deploy store and the
@@ -330,6 +340,12 @@ func (a *systemApplier) Run(ctx context.Context, recover bool) (retErr error) {
 		a.ops.logf("system apply: another apply is running; leaving it to finish")
 		return nil
 	}
+	return a.runLocked(ctx, recover, nil)
+}
+
+// The attended rollback already holds the same lock through its command entry.
+// Keep recovery, participation settlement and staging cleanup shared with apply.
+func (a *systemApplier) runLocked(ctx context.Context, recover bool, operation func(context.Context) error) (retErr error) {
 	a.resetGroupMaintenance()
 	if err := a.requireGroupMaintenance("check"); err != nil {
 		return err
@@ -402,6 +418,9 @@ func (a *systemApplier) Run(ctx context.Context, recover bool) (retErr error) {
 		// restart the edge a second time. The agent re-touches the marker
 		// if it still wants the update, and by then it can read the result.
 		return nil
+	}
+	if operation != nil {
+		return operation(ctx)
 	}
 	req, err := a.readRequest()
 	if errors.Is(err, os.ErrNotExist) {
@@ -1919,7 +1938,7 @@ func (a *systemApplier) rollback(ctx context.Context, req systemRequest, reason 
 	if closeErr != nil {
 		return closeErr
 	}
-	return fmt.Errorf("system apply: %s rolled back: %s", j.Target, reason)
+	return &systemRollbackCompleted{target: j.Target, reason: reason}
 }
 
 // restoreFiles is the files-only half shared by rollback and recovery:

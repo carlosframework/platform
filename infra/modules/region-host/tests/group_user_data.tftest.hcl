@@ -118,6 +118,16 @@ variables {
 run "real_dev_user_data" {
   command = plan
   assert {
+    condition = (
+      strcontains(local.group_init_script, "https://s3.$AWS_REGION.amazonaws.com/amazon-ssm-$AWS_REGION/latest/debian_arm64/amazon-ssm-agent.deb") &&
+      strcontains(local.group_init_script, "dpkg -i /var/lib/carlos-group-boot/amazon-ssm-agent.deb") &&
+      strcontains(local.group_init_script, "systemctl enable --now amazon-ssm-agent") &&
+      strcontains(local.group_init_script, "systemctl is-active --quiet amazon-ssm-agent") &&
+      can(regex("(?s)50-group[.]conf.*Restart=no.*nft list table inet carlos_group_imds.*dpkg -i.*systemctl enable --now amazon-ssm-agent.*# fetch verified bootstrap.*systemctl start carlos-edge.service", local.group_init_script))
+    )
+    error_message = "group boot must install and start SSM after the restart guard and metadata fence, before verified bootstrap and edge startup"
+  }
+  assert {
     condition     = length(aws_launch_template.group[0].user_data) <= 13107
     error_message = "the encoded group user data must stay within 13107 characters"
   }

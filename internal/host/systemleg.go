@@ -79,6 +79,12 @@ func newSystemLeg(store release.Store, pub ed25519.PublicKey, getenv func(string
 	if groupReferenced(getenv) || groupMarkerPresent("/etc") {
 		return nil
 	}
+	return systemLegForPreparation(store, pub, getenv, dataDir, optDir)
+}
+
+// Construction is shared with the attended group command. Only newSystemLeg
+// arms automatic observation; group preparation never calls observe or tick.
+func systemLegForPreparation(store release.Store, pub ed25519.PublicKey, getenv func(string) string, dataDir, optDir string) *systemLeg {
 	channel, invalid := systemChannel(getenv)
 	l := &systemLeg{
 		store: store, pub: pub, channel: channel,

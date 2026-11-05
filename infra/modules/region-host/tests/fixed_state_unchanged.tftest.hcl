@@ -61,6 +61,10 @@ override_resource {
 run "fixed_state_unchanged" {
   command = plan
   assert {
+    condition     = output.group_operator_policy_json == ""
+    error_message = "fixed mode must not emit an operator policy"
+  }
+  assert {
     condition = (
       aws_instance.host[0].instance_type == "t4g.small" &&
       aws_instance.host[0].iam_instance_profile == "carlos-test-host" &&

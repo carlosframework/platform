@@ -100,14 +100,9 @@ func (a *systemApplier) requireGroupMaintenance(action string, alternatives ...s
 	if err != nil {
 		return errors.Join(errGroupMaintenance, err)
 	}
-	var p groupMaintenancePermit
-	if decodeMaintenancePermit(b, &p) != nil || p.V != 1 || p.Account != c.Account || p.Region != c.AWSRegion || p.Group != c.Group || p.Instance != c.InstanceID || p.BootID != c.BootID || p.ConfigDigest != c.ConfigDigest || !groupTransactionID.MatchString(p.Transaction) || p.Phase != "mutation" || !a.ops.now().Before(time.Unix(p.Expires, 0)) || !groupDigest(p.OldSHA256) || !groupDigest(p.NewSHA256) {
-		return errGroupMaintenance
-	}
-	switch p.Action {
-	case "apply", "rollback", "repair", "install":
-	default:
-		return errGroupMaintenance
+	p, err := a.validateMaintenancePermit(b, c)
+	if err != nil {
+		return err
 	}
 	if slices.Contains(alternatives, p.Action) {
 		action = p.Action
@@ -115,21 +110,11 @@ func (a *systemApplier) requireGroupMaintenance(action string, alternatives ...s
 	if action != "check" && action != p.Action && !(action == "rollback" && p.AllowRollback && p.Action == "apply") {
 		return errGroupMaintenance
 	}
-	if g.permit != nil && *g.permit != p {
-		return errGroupMaintenance
-	}
-	// The installed binary must still be one of the exact operator-authorized
-	// artifacts. The normal release verifier independently verifies new code.
-	if !groupArtifactHolds(systemBinaryPath(a.optDir), p.OldSHA256) && !groupArtifactHolds(systemBinaryPath(a.optDir), p.NewSHA256) {
-		return errGroupMaintenance
+	if err := a.validateMaintenanceArtifact(p); err != nil {
+		return err
 	}
 	if action == "check" {
-		if !g.used[p.Action] {
-			if _, err := os.Lstat(filepath.Join(g.dir, "used-"+p.Transaction+"-"+p.Action)); !errors.Is(err, os.ErrNotExist) {
-				return errGroupMaintenance
-			}
-		}
-		return nil
+		return a.maintenanceUnconsumed(p)
 	}
 	if g.used[action] {
 		return a.clearGroupHairpin()
@@ -144,6 +129,44 @@ func (a *systemApplier) requireGroupMaintenance(action string, alternatives ...s
 	g.permit = &p
 	return a.clearGroupHairpin()
 }
+
+// The operator writer and the mutation guard use the same field checks.
+func (a *systemApplier) validateMaintenancePermit(b []byte, c *hostenv.GroupConfig) (groupMaintenancePermit, error) {
+	var p groupMaintenancePermit
+	if decodeMaintenancePermit(b, &p) != nil || p.V != 1 || p.Account != c.Account || p.Region != c.AWSRegion || p.Group != c.Group || p.Instance != c.InstanceID || p.BootID != c.BootID || p.ConfigDigest != c.ConfigDigest || !groupTransactionID.MatchString(p.Transaction) || p.Phase != "mutation" || !a.ops.now().Before(time.Unix(p.Expires, 0)) || !groupDigest(p.OldSHA256) || !groupDigest(p.NewSHA256) {
+		return p, errGroupMaintenance
+	}
+	switch p.Action {
+	case "apply", "rollback", "repair", "install":
+	default:
+		return p, errGroupMaintenance
+	}
+	return p, nil
+}
+
+// The installed binary must be one of the exact operator-authorized artifacts.
+// The release verifier independently verifies new code before installation.
+func (a *systemApplier) validateMaintenanceArtifact(p groupMaintenancePermit) error {
+	g := a.maintenance()
+	if g.permit != nil && *g.permit != p {
+		return errGroupMaintenance
+	}
+	if !groupArtifactHolds(systemBinaryPath(a.optDir), p.OldSHA256) && !groupArtifactHolds(systemBinaryPath(a.optDir), p.NewSHA256) {
+		return errGroupMaintenance
+	}
+	return nil
+}
+
+func (a *systemApplier) maintenanceUnconsumed(p groupMaintenancePermit) error {
+	g := a.maintenance()
+	if !g.used[p.Action] {
+		if _, err := os.Lstat(filepath.Join(g.dir, "used-"+p.Transaction+"-"+p.Action)); !errors.Is(err, os.ErrNotExist) {
+			return errGroupMaintenance
+		}
+	}
+	return nil
+}
+
 func (a *systemApplier) groupTarget(path string, rollback bool) error {
 	if !groupMarkerPresent(a.etcDir) {
 		return nil

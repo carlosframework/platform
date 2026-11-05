@@ -96,7 +96,7 @@ for path, body in files.items():
 PY
 export NEEDRESTART_MODE=l
 apt-get -q update
-apt-get -y -q install nftables chrony awscli iproute2
+apt-get -y -q install nftables chrony awscli iproute2 curl
 getent passwd carlos >/dev/null || useradd --system --home-dir /data --shell /usr/sbin/nologin carlos
 CARLOS_UID=$(id -u carlos)
 export CARLOS_UID
@@ -138,6 +138,15 @@ PYCODE
 systemctl enable nftables.service
 systemctl restart nftables.service
 nft list table inet carlos_group_imds >/dev/null
+
+# install maintenance channel
+# Fail before edge startup if the attended maintenance channel cannot start.
+curl -fsSL --connect-timeout 5 --max-time 120 -o /var/lib/carlos-group-boot/amazon-ssm-agent.deb \
+  "https://s3.$AWS_REGION.amazonaws.com/amazon-ssm-$AWS_REGION/latest/debian_arm64/amazon-ssm-agent.deb"
+dpkg -i /var/lib/carlos-group-boot/amazon-ssm-agent.deb
+rm -f /var/lib/carlos-group-boot/amazon-ssm-agent.deb
+systemctl enable --now amazon-ssm-agent
+systemctl is-active --quiet amazon-ssm-agent
 
 # configure chrony
 printf '%s\n' 'server 169.254.169.123 prefer iburst minpoll 4 maxpoll 4' > /var/lib/carlos-group-boot/chrony.conf

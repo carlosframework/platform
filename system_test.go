@@ -423,3 +423,12 @@ func TestSystemPDFThroughTheBinary(t *testing.T) {
 		t.Fatalf("command = %v, output = %q; want %q", err, out, want)
 	}
 }
+
+func TestSystemGroupMaintenanceVerb(t *testing.T) {
+	for _, leaf := range []string{"status", "permit", "revoke"} {
+		verb, rest, _ := systemVerb([]string{"group-maintenance", leaf})
+		if verb != "group-maintenance" || len(rest) != 1 || rest[0] != leaf {
+			t.Fatalf("dispatch: %q %v", verb, rest)
+		}
+	}
+}
