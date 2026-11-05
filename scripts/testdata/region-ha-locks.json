@@ -1,0 +1,57 @@
+{
+  "_comment": "Synthetic lock bodies from internal/hafresh/lock.go:17-34,55-75 (Marker, Lock, MarkerBody), internal/hafresh/owner.go:32-111 (OwnerFor and strict ParseOwner), internal/lease/legacytake.go:109-115 (generation and expiry), and internal/lease/release.go:26-38,88-90 (release timestamp and unclean marker). The legacy host:pid owner follows github.com/benbjohnson/litestream@v0.5.14/s3/leaser.go:53-57. Null represents NoSuchKey, not a JSON null object. Classify relative to now. All identities are fixtures.",
+  "now": "2026-11-05T12:00:00Z",
+  "locks": {
+    "absent": null,
+    "legacy": {
+      "generation": 3,
+      "expires_at": "2026-11-05T12:15:00Z",
+      "owner": "fixture-box:2417"
+    },
+    "marker_clean": {
+      "generation": 7,
+      "expires_at": "1970-01-01T00:00:00Z",
+      "owner": "released/v1;ref=fixture-box;iid=i-0123456789abcdef0",
+      "carlos_release": {
+        "v": 1,
+        "box": "fixture-box",
+        "iid": "i-0123456789abcdef0",
+        "lifetime": "fixture-lifetime-7",
+        "txid": 42,
+        "files_gen": "8:0123456789abcdef",
+        "at": "2026-11-05T11:59:00Z",
+        "clean": true
+      }
+    },
+    "marker_unclean": {
+      "generation": 8,
+      "expires_at": "1970-01-01T00:00:00Z",
+      "owner": "released/v1;ref=fixture-box;iid=i-0123456789abcdef0",
+      "carlos_release": {
+        "v": 1,
+        "box": "fixture-box",
+        "iid": "i-0123456789abcdef0",
+        "lifetime": "fixture-lifetime-8",
+        "txid": 43,
+        "files_gen": "",
+        "at": "2026-11-05T11:59:30Z",
+        "clean": false
+      }
+    },
+    "held": {
+      "generation": 9,
+      "expires_at": "2026-11-05T12:15:00Z",
+      "owner": "box/v1;ref=fixture-box;iid=i-0123456789abcdef0;pid=2417;ha=1"
+    },
+    "expired": {
+      "generation": 9,
+      "expires_at": "2026-11-05T11:59:59Z",
+      "owner": "box/v1;ref=fixture-box;iid=i-0123456789abcdef0;pid=2417;ha=1"
+    },
+    "no_iid": {
+      "generation": 9,
+      "expires_at": "2026-11-05T12:15:00Z",
+      "owner": "box/v1;ref=fixture-box;pid=2417;ha=1"
+    }
+  }
+}

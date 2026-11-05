@@ -489,7 +489,7 @@ GOOS=windows go build -o /dev/null ./scripts/region-ha-g2/fixture
    - write the UTC time (`date -u +%FT%T.%NZ`) and the pid to the stamp with `set -o noclobber`.
 4. Then poll `/proc/<pid>/stat` once a second until the state is no longer `T` or the pid is gone. Then exit.
 5. `trap` on EXIT, INT and TERM: kill the `journalctl` child and `rm -f -- "$0"`. On timeout without a match, exit, remove itself and write no stamp.
-6. In the header, the delivery: `systemd-run --unit=g2-firstserve --collect /run/g2-firstserve.sh --fixture <host>`, so it outlives the SSM session. Record the sha256 in the window log.
+6. In the header, the delivery: `systemd-run --unit=g2-firstserve --collect /bin/bash /run/g2-firstserve.sh --fixture <host>`, so it outlives the SSM session and works when `/run` is mounted with `noexec`. Do not pass `--setenv` or `-E`; `PROC_ROOT` and `ID_CMD` are only for offline tests. Record the sha256 in the window log.
 
 **Refusals that must hold.**
 - It never restarts, kills or terminates anything. The only signal it sends is `-STOP`, once, to the verified `carlos-edge` MainPID.

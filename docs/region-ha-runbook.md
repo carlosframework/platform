@@ -77,3 +77,26 @@ If the box role itself must read it, widen `ssm_parameter_arn` to include that o
 1. Confirm in EC2 that the instance is terminated or is still running.
 2. If it is a group member, terminate it in its group with `--no-should-decrement-desired-capacity`.
 3. Never terminate a fixed box without a separate decision. Check its storage access and its agent first.
+
+## Install chrony on a fixed box
+
+Before G3 step 4 on the G3 card, install chrony on each named fixed box during an attended maintenance window. Use the reviewed `scripts/region-ha-g3/chrony-fixed-box.sh` through SSM as root, with approval for the named box. Group boxes already configure Amazon Time Sync at first boot.
+
+Run the script from the reviewed checkout or copy that exact script to the box:
+
+```sh
+bash scripts/region-ha-g3/chrony-fixed-box.sh
+bash scripts/region-ha-g3/chrony-fixed-box.sh --check
+```
+
+The install prints package states before and after replacing `systemd-timesyncd` with `chrony`. It refreshes the apt package lists and allows up to 120 seconds for the dpkg lock. Package installation runs without prompts and keeps existing conffiles. It writes `server 169.254.169.123 prefer iburst minpoll 4 maxpoll 4` to `/etc/chrony/conf.d/carlos-fixed.conf` and enables chrony. It restarts chrony on first installation or when that file changes. A second run with the same file still verifies synchronization. It leaves `carlos-edge` and `host.env` alone and does not reboot the box.
+
+Passing output includes a `^*` or `^+` source at `169.254.169.123`, a tracking CSV from `chronyc` running as `carlos` with the edge restrictions, and `Chrony checks passed.` The install also requires `chronyc waitsync 20 2` to succeed. Save the output with the G3 evidence. `--check` reads the package states, exact configuration and sources, reports service states, and requires chrony to be enabled and systemd-timesyncd to be inactive. It then runs the tracking witness in a transient systemd unit with a 30-second runtime limit and collection on success or failure. It does not install packages, write configuration, restart a service or print a rollback hint.
+
+If no matching source appears within 20 seconds, the script exits nonzero and leaves chrony installed. Synchronization or tracking witness failures also stop the script. Any failure after changes begin reports what failed, the current package and service states, and this rollback hint. Run the command only if you decide to restore the previous time daemon.
+
+To restore the previous time daemon, run NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get -y -q -o DPkg::Lock::Timeout=120 install systemd-timesyncd. This removes chrony.
+
+Do not continue to G3 step 4 after a failed check.
+
+For new fixed boxes, have the deployment's host-init copy the reviewed `scripts/region-ha-g3/chrony-fixed-box.sh` to the box and run it with `</dev/null` after the `carlos` account and `/etc/carlos` exist. Do not apply that user_data change to running boxes, and never re-run user_data on a live box. A user_data change in the flagship root can stop and start the box. Keep this first-boot change separate from the attended convergence above.
