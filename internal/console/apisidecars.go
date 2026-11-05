@@ -366,7 +366,7 @@ func (s *Server) handleAPISidecarCreate(w http.ResponseWriter, r *http.Request) 
 	// The shape rails, at the door — the same door the box's reconcile pass
 	// re-checks them at, because neither side trusts the other about what is
 	// in the bucket. The message is ValidateSidecarShape's own.
-	rec.HA = s.haRegion(rec.Region)
+	rec.HA = s.haCreate(rec.Region, rec.Pool)
 	if rec.HA && !m.HibernateOrDefault() {
 		jsonError(w, http.StatusBadRequest, "high availability sidecars must allow hibernation.")
 		return
@@ -415,7 +415,7 @@ func (s *Server) handleAPISidecarCreate(w http.ResponseWriter, r *http.Request) 
 		writeDoorRefusalJSON(w, r, ref)
 		return
 	}
-	if s.haRegion(region) && !s.leftoverCheckApplies(region, rec.Pool) {
+	if s.haCreate(region, rec.Pool) && !s.leftoverCheckApplies(region, rec.Pool) {
 		if _, err := provision.GetSidecarRecord(ctx, s.cfg.Releases, acct.Sqid, app, name); err == nil {
 			jsonError(w, http.StatusConflict, "sidecar "+name+" already exists")
 			return
@@ -444,6 +444,7 @@ func (s *Server) handleAPISidecarCreate(w http.ResponseWriter, r *http.Request) 
 		taken:      "the name " + name + " still holds data from a deleted sidecar. Choose another name, or ask an operator to purge it.",
 		unsure:     "could not check whether the name " + name + " is free. Try again.",
 	}); ref != nil {
+		setNoCapacityRetryAfter(w, ref)
 		jsonError(w, ref.Status, ref.Msg)
 		return
 	}

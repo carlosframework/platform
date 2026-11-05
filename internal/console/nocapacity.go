@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/alerting"
+	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/hostops"
 )
@@ -46,13 +47,25 @@ const haCapacityPoolRefusal = "Capacity for pool %s in %s could not be checked. 
 // requireHACreateCapacity reads the shared observation before a new create's
 // first mutation. It selects no executor and grants no runtime authority.
 func (s *Server) requireHACreateCapacity(ctx context.Context, region, pool string, sidecarPlacement ...string) *doorRefusal {
-	if !s.haRegion(region) {
+	if !s.haCreate(region, pool) {
 		return nil
 	}
 	name := s.homeRegionOut(region)
 	decision := HACapacityDecision{Kind: HACapacityUnknown}
-	if obs, available := s.HACapacity(); available {
-		decision = obs.Decide(name, pool, s.haCapacity.Load().clock.Now(), sidecarPlacement...)
+	if obs, available := s.HACapacity(); obs != nil {
+		if len(s.haPools[name]) > 0 {
+			if box, mixed := obs.MixedStorage(name); mixed {
+				log.Printf("console: HA create in %s: mixed storage in %s", name, edgesfile.Prefix+box+".json")
+				return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: fmt.Sprintf("%s has a box using different data storage: %s. Nothing was created. An operator must reconfigure or retire that box.", s.offlinePlace(region), box), haCapacityRetryAfter: 60}
+			}
+			if box, unproven := obs.StorageUnproven(); unproven {
+				log.Printf("console: HA create in %s: storage unproven: %s", name, edgesfile.Prefix+box+".json")
+				return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: fmt.Sprintf(haCapacityUnknownRefusal, s.offlinePlace(region)), haCapacityRetryAfter: 60}
+			}
+		}
+		if available {
+			decision = obs.Decide(name, pool, s.haCapacity.Load().clock.Now(), sidecarPlacement...)
+		}
 	}
 	switch decision.Kind {
 	case HACapacityAllow:
@@ -62,9 +75,9 @@ func (s *Server) requireHACreateCapacity(ctx context.Context, region, pool strin
 		ref.haCapacityRetryAfter = 60
 		return ref
 	default:
-		msg := fmt.Sprintf(haCapacityUnknownRefusal, name)
+		msg := fmt.Sprintf(haCapacityUnknownRefusal, s.offlinePlace(region))
 		if decision.MissingNamedPoolsOnly {
-			msg = fmt.Sprintf(haCapacityPoolRefusal, pool, name)
+			msg = fmt.Sprintf(haCapacityPoolRefusal, pool, s.offlinePlace(region))
 		}
 		return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: msg, haCapacityRetryAfter: 60}
 	}
@@ -169,7 +182,7 @@ func (s *Server) noRoom(ctx context.Context, region string) error {
 			}
 		}()
 	}
-	return &noCapacityError{Region: name}
+	return &noCapacityError{Region: s.offlinePlace(region)}
 }
 
 // placementChooser is the create door's chooser scoped as

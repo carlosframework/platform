@@ -37,6 +37,17 @@ func (s *Server) haRegion(region string) bool {
 	return region != "" && slices.Contains(s.cfg.HARegions, region)
 }
 
+func (s *Server) haCreate(region, pool string) bool {
+	if !s.haRegion(region) {
+		return false
+	}
+	if region == "" {
+		region = s.cfg.HomeRegion
+	}
+	pools := s.haPools[region]
+	return s.haScopeInvalid || len(pools) == 0 || slices.Contains(pools, pool)
+}
+
 // shouldStampHA is the one place a create decides a record is born HA: an
 // instance-kind record with no role, in an HA region. Static records and
 // replicas are never stamped: boxes ignore non-instance kinds, and a
@@ -45,7 +56,7 @@ func (s *Server) haRegion(region string) bool {
 // runs on one box (spec C7), even on a single-tenant deployment whose region
 // is in CONSOLE_HA_REGIONS.
 func (s *Server) shouldStampHA(rec provision.Record) bool {
-	return rec.KindOrDefault() == "instance" && rec.Role == "" && rec.Runtime == "" && s.haRegion(rec.Region)
+	return rec.KindOrDefault() == "instance" && rec.Role == "" && rec.Runtime == "" && s.haCreate(rec.Region, rec.Pool)
 }
 
 // haMoveSentence is RHA-P1a-C1 (approved): name is the host's region.

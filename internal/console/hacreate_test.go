@@ -205,7 +205,7 @@ func TestHACreateUninspectableRefusesBeforeWrites(t *testing.T) {
 				}
 				code, headers, out := haCreatePost(t, fx, body)
 				status := 503
-				want := "could not check this instance's data in ie. nothing was created. try again. persistent failures may require an operator to check home data access."
+				want := "could not check this instance's data in ie. nothing was created. try again. persistent failures may require an operator to check data access for this region."
 				if mode == "remote" || mode == "pool" {
 					status = 409
 					region := "ie"
@@ -461,7 +461,7 @@ func TestHACreateMoveStagingBudget(t *testing.T) {
 			}
 			control, data := haCreateTrack(fx)
 			code, _, out := haCreatePost(t, fx, leftoverDoors[0].body)
-			if code != 503 || errorText(out) != "could not check this instance's data in ie. nothing was created. try again. persistent failures may require an operator to check home data access." {
+			if code != 503 || errorText(out) != "could not check this instance's data in ie. nothing was created. try again. persistent failures may require an operator to check data access for this region." {
 				t.Fatalf("staging error=%d %s", code, out)
 			}
 			haCreateNoWrites(t, control, data)

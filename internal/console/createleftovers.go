@@ -164,11 +164,17 @@ func (s *Server) leftoverReplicaRefusal(parent context.Context, c leftoverCreate
 		if c.sidecar {
 			kind = "sidecar"
 		}
-		name := s.offlineName(c.region)
+		name := s.offlinePlace(c.region)
+		if s.haScopeInvalid {
+			return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: fmt.Sprintf(haCapacityUnknownRefusal, name), haCapacityRetryAfter: 60}
+		}
+		if len(s.haPools[s.homeRegionOut(c.region)]) > 0 {
+			return s.scopedHALeftoverRefusal(ctx, c, kind, name)
+		}
 		if s.homeRegionIn(c.region) != "" || c.pool != "" {
 			return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf("high availability data creation is not available yet in %s. use the console's home region without a pool.", name)}
 		}
-		unsure = fmt.Sprintf("could not check this %s's data in %s. nothing was created. try again. persistent failures may require an operator to check home data access.", kind, name)
+		unsure = fmt.Sprintf("could not check this %s's data in %s. nothing was created. try again. persistent failures may require an operator to check data access for this region.", kind, name)
 		if s.cfg.SeedData == nil || !s.leftoverCheckApplies(c.region, c.pool) {
 			return &doorRefusal{Status: http.StatusServiceUnavailable, Msg: unsure}
 		}
@@ -195,6 +201,29 @@ func (s *Server) leftoverReplicaRefusal(parent context.Context, c leftoverCreate
 	if held {
 		log.Printf("console: %s: refused: %s still holds replica data from a deleted record (#199); purge it to free the host", c.logTag, c.host)
 		return &doorRefusal{Status: http.StatusConflict, Msg: taken}
+	}
+	return nil
+}
+
+func (s *Server) scopedHALeftoverRefusal(ctx context.Context, c leftoverCreate, kind, name string) *doorRefusal {
+	unsure := &doorRefusal{Status: http.StatusServiceUnavailable,
+		Msg: fmt.Sprintf("could not check this %s's data in %s. nothing was created. try again. persistent failures may require an operator to check data access for this region.", kind, name), haCapacityRetryAfter: 60}
+	store := s.cfg.HADataStores[s.homeRegionOut(c.region)]
+	if s.cfg.HibernateBucket == "" || store == nil {
+		return unsure
+	}
+	for i, prefix := range []string{activator.HibernatePrefix(s.cfg.HibernatePrefix, c.host) + "/", activator.MovesPrefix(c.host)} {
+		class, err := firstHALeftover(ctx, store, prefix)
+		if err != nil {
+			log.Printf("console: %s: HA prefix check for %s: %v", c.logTag, c.host, err)
+			return unsure
+		}
+		if class != "" {
+			if i == 1 {
+				class = "replica"
+			}
+			return &doorRefusal{Status: http.StatusConflict, Msg: fmt.Sprintf("%s still holds %s from a deleted %s. choose another address, or ask an operator to purge it.", c.host, class, kind)}
+		}
 	}
 	return nil
 }

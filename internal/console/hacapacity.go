@@ -40,9 +40,10 @@ var (
 )
 
 type haCoordinates struct {
-	AWSRegion        string `json:"aws_region"`
-	DataBucket       string `json:"data_bucket"`
-	DataBucketRegion string `json:"data_bucket_region"`
+	HAPools          []string `json:"ha_pools,omitempty"`
+	AWSRegion        string   `json:"aws_region"`
+	DataBucket       string   `json:"data_bucket"`
+	DataBucketRegion string   `json:"data_bucket_region"`
 }
 type haFixedBox struct {
 	RegionCode string `json:"region_code"`
@@ -128,7 +129,20 @@ func parseHACapacityConfig(raw string, regions []string, home string) (*haCapaci
 		return nil, errHACapacity
 	}
 	for _, fields := range regionFields {
-		if !haOnlyFields(fields, "aws_region", "data_bucket", "data_bucket_region") {
+		if _, present := fields["ha_pools"]; present {
+			pools, ok := haField[[]string](fields, "ha_pools")
+			if !ok || len(pools) == 0 {
+				return nil, errHACapacity
+			}
+			seen := map[string]bool{}
+			for _, pool := range pools {
+				if pool == "" || !provision.ValidPool(pool) || seen[pool] {
+					return nil, errHACapacity
+				}
+				seen[pool] = true
+			}
+		}
+		if !haOnlyFields(fields, "aws_region", "data_bucket", "data_bucket_region", "ha_pools") {
 			return nil, errHACapacity
 		}
 	}
@@ -172,6 +186,24 @@ func parseHACapacityConfig(raw string, regions []string, home string) (*haCapaci
 	c.universe = slices.Compact(c.universe)
 	return &c, nil
 }
+
+// HADataStore is a scoped region's configured data bucket.
+type HADataStore struct{ Bucket, Region string }
+
+func HADataStoreRegions(cfg Config) (map[string]HADataStore, error) {
+	c, err := parseHACapacityConfig(cfg.HACapacityConfig, cfg.HARegions, cfg.HomeRegion)
+	if err != nil {
+		return nil, err
+	}
+	regions := make(map[string]HADataStore)
+	for region, coords := range c.Regions {
+		if len(coords.HAPools) > 0 {
+			regions[region] = HADataStore{Bucket: coords.DataBucket, Region: coords.DataBucketRegion}
+		}
+	}
+	return regions, nil
+}
+
 func haGroupReference(account, instance string) string {
 	sum := sha256.Sum256([]byte("carlos-box-ref-v1|" + account + "|" + instance))
 	return "g-" + hex.EncodeToString(sum[:])[:20]
@@ -269,6 +301,64 @@ type HACapacityDecision struct {
 // HACapacityBlocker identifies a file and its current machine-readable reason.
 // These storage keys belong only on operator diagnostics, never member pages.
 type HACapacityBlocker struct{ Key, Code string }
+
+func (o *HACapacityObservation) MixedStorage(region string) (box string, mixed bool) {
+	if o == nil || o.config == nil {
+		return "", false
+	}
+	coords, ok := o.config.Regions[region]
+	if !ok {
+		return "", false
+	}
+	wantPlacement := region
+	if region == o.config.home {
+		wantPlacement = ""
+	}
+	for _, f := range o.files {
+		if f.malformed {
+			continue
+		}
+		placement, valid := haField[string](f.fields, "placement")
+		if _, present := f.fields["placement"]; !present {
+			valid = true
+		}
+		if !valid || !provision.ValidRegion(placement) || placement != wantPlacement {
+			// StorageUnproven refuses files whose placement cannot be read.
+			continue
+		}
+		bucket, valid := haField[string](f.fields, "data_bucket")
+		if valid && objstore.ValidBucketName(bucket) && bucket != coords.DataBucket {
+			return f.ref, true
+		}
+		bucketRegion, valid := haField[string](f.fields, "data_bucket_region")
+		if valid && haAWSRegion.MatchString(bucketRegion) && bucketRegion != coords.DataBucketRegion {
+			return f.ref, true
+		}
+	}
+	return "", false
+}
+
+// StorageUnproven names a box whose edges file could not be read or parsed,
+// or whose placement is not a valid region: such a box could be placed in
+// any region on any bucket, so I-B10 cannot be proven for a scoped create.
+func (o *HACapacityObservation) StorageUnproven() (box string, unproven bool) {
+	if o == nil {
+		return "", false
+	}
+	for _, f := range o.files {
+		if f.malformed {
+			return f.ref, true
+		}
+		placement, valid := haField[string](f.fields, "placement")
+		if _, present := f.fields["placement"]; !present {
+			continue
+		}
+		if !valid || !provision.ValidRegion(placement) {
+			return f.ref, true
+		}
+	}
+	return "", false
+}
 
 func (o *HACapacityObservation) Regional(region string, now time.Time) HACapacityRegional {
 	n, complete, _ := o.project(region, "", false, now)

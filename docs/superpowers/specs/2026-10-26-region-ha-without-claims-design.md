@@ -1,6 +1,6 @@
 # Region HA without claims: N-box regions behind a load balancer
 
-Design, 2026-10-26, **rev 6.2**: rev 6 APPROVED by Paul on 2026-10-26, plus his ruling N-HA7 the same day (a scope ruling, not a redesign: §2.1, §8.4, §13, §19). Astra rounds 1 to 3 are complete, and the review budget is spent (AGENTS.md, stopping rules). Branch `design-region-ha-no-claims`, cut from `origin/main` at ddf3b929. Nothing here is built.
+Design, 2026-10-26, **rev 6.3** (§23 B10 addendum, 2026-11-05): rev 6 APPROVED by Paul on 2026-10-26, plus his ruling N-HA7 the same day (a scope ruling, not a redesign: §2.1, §8.4, §13, §19). Astra rounds 1 to 3 are complete, and the review budget is spent (AGENTS.md, stopping rules). Branch `design-region-ha-no-claims`, cut from `origin/main` at ddf3b929. Nothing here is built.
 
 This spec supersedes every claim-dependent part of "Region HA, spec 2: two-box regions" (`2026-10-15-region-ha-two-box-regions-design.md`, rev 21, cited **S2 §n**) and of spec 1 (`2026-10-04-region-ha-box-placement-design.md`, cited **S1 §n**). §16 lists what it reuses from S2, plan 2a (6834659c) and plan 2b (b1118925), and the removals this series owns. Line citations are to this worktree unless they name a module path.
 
@@ -781,3 +781,28 @@ One 3,000-seed sweep per revision, run serially at nice 19.
 ## 22. Open questions for Paul
 
 None.
+
+## 23. Addendum B10: born HA only in a named HA pool (2026-11-05)
+
+**Ruling.** Paul, 2026-11-05 ~18:00Z (G3-B10, via agent manager 8a3d302): in a region whose HA is scoped to named pools, only creates placed in one of those pools are born HA. Every other create in that region stays legacy on the old box and works exactly as it does in a non-HA region. Customers join the pool later, by choice; nobody is placed without consent. Born-HA creation works in a non-home region.
+
+**What it replaces.**
+- N-HA7's stamp rule, for scoped regions only: `CONSOLE_HA_REGIONS` alone no longer stamps every plain instance create there. Unscoped regions (dev IE today) keep N-HA7's rule unchanged.
+- P2a's F5 cut (plan `2026-11-01-region-ha-p2-console.md`, Rulings and P2-4/C3: "non-home and pool HA data creates stay refused for G3, 409"), for scoped regions only. Unscoped regions keep F5.
+
+**The switch.** A region's entry in `CONSOLE_HA_CAPACITY_CONFIG` may carry `"ha_pools": ["<pool>", ...]`: a non-empty list of distinct named pools (not the shared pool). A region with the key is **scoped**; a region without it is **unscoped**. The console parses the document once at start for this. An invalid or missing document is not "unscoped": while `CONSOLE_HA_REGIONS` is set, every create that would be HA data under either reading (an unscoped region's rule or a pool create) answers the existing capacity-unknown 503 (`Retry-After: 60`) before F5 or any proof, after the door's duplicate and read-error answers. Plain creates in that state follow today's unscoped rule.
+
+**The rule, per create door (instance, standalone sidecar, domain-attach first route).** Let `haCreate(region, pool)` be: the region is in `CONSOLE_HA_REGIONS`, and either it is unscoped or `pool` is in its `ha_pools`. Every create-path HA gate asks `haCreate` instead of `haRegion`: the stamp, the binary-socket shape refusal (F1), the HA capacity decision, the HA duplicate read, the placement-check ordering, the app-derived region's eligibility, and the standalone sidecar's HA flag. A create with `haCreate` false is a legacy create, gate for gate.
+
+**The proof in a scoped region (§11's leftover refusal).** A born-HA data create in a scoped region, home or not, proves the host's prefixes empty in **the data bucket the config names for that region** (`data_bucket`, `data_bucket_region`), not in the console's own data bucket, so the proof looks where the region's boxes write:
+- one bounded LIST (max one key) of `<hibernate prefix>/<host>/` and one of `moves/<host>/`, in that bucket. Any object refuses the create (409, names the class). No store for the region, a store without bounded listing, or a failed LIST refuses with 503 before any write;
+- the hibernate prefix is the console's own, from its activator configuration. If that configuration did not load (no `HibernateBucket`), the prefix is unknown and the create answers 503 before any LIST;
+- the console's role needs `s3:ListBucket` on that bucket for prefixes `instances/*` and `moves/*` (G3 card item 3; for a scoped home region, the existing grant on its own bucket). This build adds no IAM.
+
+**Invariant I-B10: the proof and every box that could run the record share one storage location.** The configured bucket is where the console looks; reconcile admits a record on any box of its region and pool. So a scoped HA create is refused (503, `Retry-After: 60`) while any well-formed edges file placed in that region, **whatever its age**, reports a valid `data_bucket` or `data_bucket_region` other than the config's (Astra round 3: a box whose publication has stopped may still reconcile and wake records). The block clears only when that file is rewritten matching, or deleted when the box retires. The refusal names the region by its label and the mismatched box, so an operator can find it. The check lives in one place (the capacity observation, consulted by the create door's capacity step). Plain creates and unscoped regions are untouched (agent manager 8a3d302 for Paul, 2026-11-05). Boxes do not report their hibernate prefix, so the prefix half of I-B10 is an operator precondition: the region's boxes use the console's hibernate prefix, and the G3 card checks it on the US box and in the group config. As in P2a, the proof reserves nothing and first wake still proves an empty prefix. Unscoped regions keep P2a's home proof and F5 unchanged.
+
+**Unchanged (N-HA4).** Offline moves, seed import and placement changes into or out of an HA region stay refused region-wide, scoped or not, for legacy hosts as well as HA ones. Seed `--from` keeps its existing rules (`seedPlacementRefusal`, never stamped), as on main.
+
+**Dev.** Dev's IE entry carries no `ha_pools`, so dev behaves exactly as today: plain home creates are born HA, pooled and non-home HA data creates get F5, and existing records (hapair-a1) keep their immutable flag.
+
+**Review budget.** One Astra review of this addendum with its plan, at most three rounds (stopping rules). Round 1 (A1-A5, NOT READY) is answered in this text: the scoped proof always uses the configured bucket (A2), needs the activator prefix (A1), `--from` is unchanged (A3), and an invalid config is a 503 (A4). Round 2 (A6, A7) adds I-B10's storage gate and the Retry-After header on the proof's 503s.

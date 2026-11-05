@@ -1836,7 +1836,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	if regionFrom == "app" {
 		// Active HA eligibility is checked from the shared observation after validation.
 		var cands []regionCandidate
-		if !s.haRegion(region) {
+		if !s.haCreate(region, m.Pool) {
 			snap, err := s.liveEdges(ctx)
 			if err != nil {
 				log.Printf("console: api instances create %s/%s: read edges: %v", acct.Sqid, app, err)
@@ -1954,7 +1954,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		if placed == "" && region != "" {
 			// Region HA (spec 2 §7, H27): a region with no box that has room is
 			// the no-room refusal, before this gate answers it as a 400.
-			if !s.haRegion(region) {
+			if !s.haCreate(region, m.Pool) {
 				if err := s.roomIn(ctx, region, m.Pool); err != nil {
 					writeClaimResponseError(w, err)
 					return false
@@ -2007,7 +2007,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		}
 		return true
 	}
-	if !s.haRegion(region) && !checkPlacement() {
+	if !s.haCreate(region, m.Pool) && !checkPlacement() {
 		return
 	}
 	channel := strings.TrimSpace(req.Channel)
@@ -2278,7 +2278,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	// Capacity must not hide a duplicate outside the leftover rail's scope.
-	if s.haRegion(region) && !s.leftoverCheckApplies(region, rec.Pool) && !(s.shouldStampHA(rec) && !seeded && rec.DerivesPaths()) {
+	if s.haCreate(region, rec.Pool) && !s.leftoverCheckApplies(region, rec.Pool) && !(s.shouldStampHA(rec) && !seeded && rec.DerivesPaths()) {
 		if _, _, err := s.readRecord(ctx, acct.Sqid, app, host); err == nil {
 			jsonError(w, http.StatusConflict, "instance "+host+" already exists")
 			return
@@ -2311,6 +2311,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		taken:      host + " still holds data from a deleted instance. Choose another address, or ask an operator to purge it.",
 		unsure:     "could not check whether " + host + " is free. Try again.",
 	}); ref != nil {
+		setNoCapacityRetryAfter(w, ref)
 		jsonError(w, ref.Status, ref.Msg)
 		return
 	}
@@ -2342,7 +2343,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		jsonError(w, ref.Status, ref.Msg)
 		return
 	}
-	if s.haRegion(region) && !checkPlacement() {
+	if s.haCreate(region, rec.Pool) && !checkPlacement() {
 		return
 	}
 	// Every ordinary check has passed: a seed door takes over from here, and

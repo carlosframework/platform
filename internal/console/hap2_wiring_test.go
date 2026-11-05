@@ -309,7 +309,7 @@ func TestHAP2ProductionDoors(t *testing.T) {
 							tr.setData("instances/" + fromHost + "/secret-key")
 						case "unreadable", "missing-home-wiring":
 							status = 503
-							want = "could not check this instance's data in ie. nothing was created. try again. persistent failures may require an operator to check home data access."
+							want = "could not check this instance's data in ie. nothing was created. try again. persistent failures may require an operator to check data access for this region."
 							if mode == "unreadable" {
 								tr.setFailure(func(a hap2Attempt) bool { return a.bucket == "data-test" })
 							} else {

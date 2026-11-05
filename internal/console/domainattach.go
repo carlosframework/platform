@@ -225,7 +225,7 @@ func (s *Server) attachDomainAs(ctx context.Context, acct *Account, app, host, k
 	if ref := s.heldElsewhere(ctx, host, acct.Sqid, app); ref != nil {
 		return attachResult{}, ref
 	}
-	if s.haRegion("") {
+	if s.haCreate("", "") {
 		// A standing first-route record is a reattachment, not a new create.
 		existing, _, readErr := s.readRecord(ctx, acct.Sqid, app, host)
 		if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {

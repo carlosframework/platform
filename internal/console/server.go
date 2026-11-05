@@ -558,6 +558,8 @@ type Config struct {
 	// import spools. Start-up removes the pool's own leftovers from it.
 	// Empty: the seed doors answer 507.
 	SeedScratchDir string
+	HADataStores   map[string]release.Store
+
 	// SeedData is the home region's data bucket, where seeds/ lives (the
 	// bucket HibernateBucket names, at its root). nil: the seed doors
 	// answer 503.
@@ -995,6 +997,8 @@ type Config struct {
 
 // Server is the console's http.Handler.
 type Server struct {
+	haPools         map[string][]string
+	haScopeInvalid  bool
 	capacityStart   sync.Once
 	capacityDone    chan struct{}
 	haCapacityStart sync.Once
@@ -1844,6 +1848,16 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 		perf:        cfg.Perf,
 		billing:     newBillingRuntime(cfg.Billing),
 		seen:        map[string]time.Time{},
+	}
+	if capacity, err := parseHACapacityConfig(cfg.HACapacityConfig, cfg.HARegions, cfg.HomeRegion); err != nil {
+		s.haScopeInvalid = len(cfg.HARegions) > 0
+	} else {
+		s.haPools = make(map[string][]string)
+		for region, coords := range capacity.Regions {
+			if len(coords.HAPools) > 0 {
+				s.haPools[region] = coords.HAPools
+			}
+		}
 	}
 	if cfg.Demo.Enabled {
 		// Seed the same cache requests use. Transient state refuses admission,

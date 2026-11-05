@@ -632,6 +632,7 @@ func serve() {
 		cfg.WakeRetryReset = console.NewProductionWakeRetryReset()
 	}
 	cfg.Perf = rec
+	cfg.HADataStores = buildHADataStores(context.Background(), cfg, rec, release.NewS3StoreIn)
 	srv, err := console.NewServer(cfg, st)
 	if err != nil {
 		log.Fatal(err)
@@ -2085,4 +2086,21 @@ func startHACapacity(ctx context.Context, srv *console.Server, cfg console.Confi
 	done := make(chan struct{})
 	close(done)
 	return done
+}
+
+func buildHADataStores(ctx context.Context, cfg console.Config, rec *perf.Recorder, open func(context.Context, string, string) (*release.S3Store, error)) map[string]release.Store {
+	regions, err := console.HADataStoreRegions(cfg)
+	if err != nil {
+		return nil
+	}
+	stores := make(map[string]release.Store)
+	for code, coords := range regions {
+		store, err := open(ctx, coords.Bucket, coords.Region)
+		if err != nil {
+			log.Printf("console: HA data store for %s: %v", code, err)
+			continue
+		}
+		stores[code] = console.TimeS3Store(store, rec)
+	}
+	return stores
 }
