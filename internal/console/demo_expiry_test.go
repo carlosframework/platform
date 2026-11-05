@@ -223,7 +223,7 @@ func (f *demoExpiryFault) Get(ctx context.Context, k string) ([]byte, string, er
 }
 
 func TestDemoPurgeRecoveryInterruptedWrites(t *testing.T) {
-	for _, fault := range []string{"marker before", "marker after", "row", "receipt", "purge marker after", "purge marker after analytics", "final row"} {
+	for _, fault := range []string{"marker before", "marker after", "row", "receipt", "purge marker after", "purge marker after analytics", "purge marker after logs", "purge marker after errors", "final row"} {
 		t.Run(fault, func(t *testing.T) {
 			s, d, _, _ := demoPublishFixture(t)
 			life, _ := s.store.AppLife(d.AccountID, d.App)
@@ -266,7 +266,7 @@ func TestDemoPurgeRecoveryInterruptedWrites(t *testing.T) {
 				t.Fatal(err)
 			}
 			switch fault {
-			case "purge marker after", "purge marker after analytics":
+			case "purge marker after", "purge marker after analytics", "purge marker after logs", "purge marker after errors":
 				f.deleteKey = release.AppTombstoneKey(d.AccountSqid, d.App)
 				f.after = true
 			case "final row":
@@ -276,8 +276,12 @@ func TestDemoPurgeRecoveryInterruptedWrites(t *testing.T) {
 			}
 			s.expiryPass(t.Context(), now.Add(2*time.Minute))
 			f.deleteKey = ""
-			if fault == "purge marker after analytics" {
-				key := release.AppPrefix(d.AccountSqid, d.App) + "analytics/box-1/days/2026-11-05.json"
+			for _, path := range demoStrayTestPaths {
+				family, _, _ := strings.Cut(path, "/")
+				if fault != "purge marker after "+family {
+					continue
+				}
+				key := release.AppPrefix(d.AccountSqid, d.App) + path
 				if _, err := original.Put(t.Context(), key, []byte("{}"), ""); err != nil {
 					t.Fatal(err)
 				}

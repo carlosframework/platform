@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -9,6 +10,28 @@ import (
 	"github.com/carlosframework/platform/internal/applog"
 	"github.com/carlosframework/platform/internal/release"
 )
+
+func TestErrshipFlushDropsDemoApps(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	sink := apperr.NewSink("box1", time.Now)
+	for _, app := range []string{"tmp-demo-plucky-coral-60", "tmp-demo-unknown", "web"} {
+		sink.Add("bab", app, apperr.Record{Source: apperr.SourceEdge, Kind: apperr.KindHTTP, Name: "500 GET /", Host: "app.example.com"})
+	}
+	pending := make(map[applog.AppKey][]apperr.Record)
+	errshipGather(sink, pending)
+	if known := errshipKnownApps(pending, sink); len(known) != 1 || known[0].App != "web" {
+		t.Fatalf("prune worklist should hold only the ordinary app: %v", known)
+	}
+	errshipFlush(t.Context(), failingStore{}, pending)
+	if len(pending) != 1 || len(pending[applog.AppKey{Acct: "bab", App: "web"}]) != 1 {
+		t.Fatalf("only ordinary app should remain pending: %v", pending)
+	}
+	errshipFlush(t.Context(), s, pending)
+	keys, err := s.List(t.Context(), "apps/")
+	if err != nil || len(keys) != 1 || !strings.HasPrefix(keys[0], "apps/bab/web/errors/") || len(pending) != 0 {
+		t.Fatalf("flush: keys %v, pending %v, err %v", keys, pending, err)
+	}
+}
 
 func TestErrshipFlushWritesOneChunkPerApp(t *testing.T) {
 	s := release.NewDirStore(t.TempDir())

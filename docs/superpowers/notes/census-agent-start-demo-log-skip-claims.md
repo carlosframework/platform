@@ -1,0 +1,6 @@
+internal/edge/analytics.go:Edge.analyticsEnabled	the demo refusal moves into demoUnrecorded(rt, nil): same rt.IsDemo() and reserved rt.Host checks over already-loaded demo config; can only disable analytics; no new read, open or follow
+internal/edge/analytics.go:Edge.observeAnalytics	the reserved r.Host refusal moves into demoUnrecorded(rt, r); same checks; only suppresses an observation; no new read
+internal/edge/analytics.go:Edge.demoUnrecorded	new, replaces demoAnalyticsRefused: true for rt.IsDemo(), or a route or request Host that demoAuthority/demoReserved name as a reserved demo host, compared against already-loaded demo config; pure predicate, opens, runs or follows nothing; its only effect at every caller is to skip recording
+internal/edge/edge.go:Edge.emitEdgeError	returns early when demoUnrecorded(rt, r): files no edge error record for a demo; only suppresses an in-memory record; no new read
+internal/edge/guard.go:Edge.noteBurst	skips only the in-memory Trip record when demoUnrecorded(rt, r); cooling, the limiter and peer notices are unchanged; no new read
+internal/edge/reqrecords.go:Edge.observeRecords	returns early when demoUnrecorded(rt, r): files no Response or Match for a demo; only suppresses an in-memory record; no new read

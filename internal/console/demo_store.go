@@ -464,6 +464,6 @@ func (s *Store) purgedDemoApp(ctx context.Context, cfg demo.Config, app string) 
 	}
 	var purged bool
 	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM demo_apps WHERE account_sqid=? AND app=? AND purged_at>0)
-OR EXISTS(SELECT 1 FROM demo_host_tombstones WHERE host=? AND purged_at>0)`, cfg.Account, app, name+"."+cfg.Domain).Scan(&purged)
+OR EXISTS(SELECT 1 FROM demo_host_tombstones WHERE substr(host,1,instr(host,'.')-1)=? AND purged_at>0)`, cfg.Account, app, name).Scan(&purged)
 	return purged, err
 }

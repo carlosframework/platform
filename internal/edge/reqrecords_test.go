@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/reqrec"
 	"github.com/carlosframework/platform/internal/tunnelclient"
@@ -16,6 +17,65 @@ type memRecorder struct {
 	resp  []reqrec.Response
 	match []reqrec.Match
 	trips []reqrec.Trip
+}
+
+func TestRecordsAndErrorsSkipServedDemo(t *testing.T) {
+	e, rt, c := demoTrafficFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	rec, sink := &memRecorder{}, &memErrSink{}
+	e.EnableRequestRecords(rec)
+	e.EnableErrors(sink)
+	w := httptest.NewRecorder()
+	e.ServeHTTP(w, httptest.NewRequest("GET", "https://"+rt.Host+"/", nil))
+	if w.Code != 500 || c.requests != 1 {
+		t.Fatalf("demo request was not served: %d, counted %d", w.Code, c.requests)
+	}
+	if len(rec.resp)+len(rec.match)+len(rec.trips) != 0 || len(sink.snap()) != 0 {
+		t.Fatalf("demo recorded: %+v, errors %+v", rec, sink.snap())
+	}
+}
+
+func TestRecordsAndErrorsDemoGuards(t *testing.T) {
+	e := &Edge{demo: demo.Config{Domain: "demo.example.com"}}
+	ordinary := registry.Route{Host: "app.example.com", App: "web", Account: "shop"}
+	check := func(rt registry.Route, host string, want int) {
+		t.Helper()
+		rec, sink := &memRecorder{}, &memErrSink{}
+		e.EnableRequestRecords(rec)
+		e.EnableErrors(sink)
+		r := httptest.NewRequest("GET", "https://"+host+"/", nil)
+		r.Host = host
+		e.observeRecords(rt, false, r, &countingWriter{status: 500}, nil)
+		e.emitEdgeError(rt, false, r, 500, "")
+		if len(rec.resp) != want || len(rec.match)+len(rec.trips) != 0 || len(sink.snap()) != want {
+			t.Fatalf("route %+v request host %q: records %+v, errors %+v; want %d each", rt, host, rec, sink.snap(), want)
+		}
+		e.burst, _ = burstTestLimiter()
+		r.RemoteAddr = "203.0.113.7:12345"
+		for i := 0; i < burstThreshold; i++ {
+			e.noteBurst(rt, r, 404, &outcome{guard: e.newGuardState(rt)})
+		}
+		if _, _, cooling := e.burst.cooling(burstClientA); !cooling || len(rec.trips) != want {
+			t.Fatalf("host %q: cooling=%v, trips=%d; want cooling with %d trips", host, cooling, len(rec.trips), want)
+		}
+	}
+	check(ordinary, ordinary.Host, 1)
+	for _, rt := range []registry.Route{
+		{Host: ordinary.Host, App: "web", Account: "shop", DemoID: "x"},
+		{Host: ordinary.Host, App: "web", Account: "shop", DemoHost: "h"},
+		{Host: ordinary.Host, App: "web", Account: "shop", DemoLifetime: "l"},
+		{Host: ordinary.Host, App: "web", Account: "shop", DemoExpiresAt: 1},
+	} {
+		check(rt, ordinary.Host, 0)
+	}
+	for _, host := range []string{"plucky-coral-60.demo.example.com", "Plucky-Coral-60.Demo.Example.com.", "plucky-coral-60.demo.example.com:443", "demo.example.com"} {
+		rt := ordinary
+		rt.Host = host
+		check(rt, ordinary.Host, 0)
+		check(ordinary, host, 0)
+	}
+	check(ordinary, ordinary.Host, 1)
 }
 
 func (m *memRecorder) Response(x reqrec.Response) { m.resp = append(m.resp, x) }

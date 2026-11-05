@@ -17,6 +17,27 @@ func logshipFixture(t *testing.T) (release.Store, *applog.Sink) {
 	return s, applog.NewSink("box1", func() time.Time { return now })
 }
 
+func TestLogshipFlushDropsDemoApps(t *testing.T) {
+	s, sink := logshipFixture(t)
+	for _, app := range []string{"tmp-demo-plucky-coral-60", "tmp-demo-unknown", "web"} {
+		sink.Edge("bab", app, "app.example.com", "warn", "not found", nil)
+	}
+	pending := make(map[applog.AppKey][]applog.Record)
+	logshipGather(sink, pending)
+	if known := logshipKnownApps(pending, sink); len(known) != 1 || known[0].App != "web" {
+		t.Fatalf("prune worklist should hold only the ordinary app: %v", known)
+	}
+	logshipFlush(t.Context(), failingStore{}, pending)
+	if len(pending) != 1 || len(pending[applog.AppKey{Acct: "bab", App: "web"}]) != 1 {
+		t.Fatalf("only ordinary app should remain pending: %v", pending)
+	}
+	logshipFlush(t.Context(), s, pending)
+	keys, err := s.List(t.Context(), "apps/")
+	if err != nil || len(keys) != 1 || !strings.HasPrefix(keys[0], "apps/bab/web/logs/") || len(pending) != 0 {
+		t.Fatalf("flush: keys %v, pending %v, err %v", keys, pending, err)
+	}
+}
+
 // TestLogshipFlushWritesOneChunkPerApp: a drain with two apps lands as two
 // immutable chunks, each under its own app prefix, decodable and complete.
 func TestLogshipFlushWritesOneChunkPerApp(t *testing.T) {

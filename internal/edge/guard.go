@@ -322,7 +322,7 @@ func (e *Edge) noteBurst(rt registry.Route, r *http.Request, status int, out *ou
 		return
 	}
 	ref := e.mintRef(reqrec.TierBurst, edgeguard.BurstRule.ID)
-	if rec := e.requestRecords.Load(); rec != nil {
+	if rec := e.requestRecords.Load(); rec != nil && !e.demoUnrecorded(rt, r) {
 		rec.Trip(reqrec.Trip{Response: requestResponse(rt, r, status), Until: until, Ref: ref})
 	}
 	e.sendBurstNotices(client, until, ref)

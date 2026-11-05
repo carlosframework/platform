@@ -209,7 +209,7 @@ func validateDemoAdmissionState(ctx context.Context, cfg Config, st *Store) erro
 			return fmt.Errorf("orphan objects lifecycle: %w", err)
 		}
 		if life == nil || life.DemoID == "" {
-			if life == nil && strings.HasPrefix(path, "analytics/") {
+			if life == nil && demoStrayPath(path) {
 				purged, err := st.purgedDemoApp(ctx, cfg.Demo, app)
 				if err != nil {
 					return err

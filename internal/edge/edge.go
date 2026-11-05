@@ -689,7 +689,7 @@ func (e *Edge) EnableErrors(s ErrorSink) {
 // from its socket (viaTunnel false) and files everything as usual.
 func (e *Edge) emitEdgeError(rt registry.Route, viaTunnel bool, r *http.Request, status int, cause string) {
 	ref := e.errSink.Load()
-	if ref == nil || cause == causeClientGone || (viaTunnel && cause == "") {
+	if ref == nil || e.demoUnrecorded(rt, r) || cause == causeClientGone || (viaTunnel && cause == "") {
 		return
 	}
 	path := apperr.SanitizePath(r.URL.Path)

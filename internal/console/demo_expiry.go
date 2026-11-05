@@ -211,7 +211,8 @@ func (s *Server) retireDemoLocked(ctx context.Context, d DemoRow, now time.Time,
 			return err
 		}
 		for _, key := range keys {
-			if !strings.HasPrefix(key, release.AppPrefix(d.AccountSqid, d.App)+"analytics/") {
+			path, ok := strings.CutPrefix(key, release.AppPrefix(d.AccountSqid, d.App))
+			if !ok || !demoStrayPath(path) {
 				return errNoMarker
 			}
 		}
@@ -321,7 +322,11 @@ func (s *Server) finishDemoPurge(ctx context.Context, d DemoRow, now time.Time) 
 	return nil
 }
 
-func (s *Server) sweepDemoAnalytics(ctx context.Context) error {
+func demoStrayPath(path string) bool {
+	return strings.HasPrefix(path, "analytics/") || strings.HasPrefix(path, "logs/") || strings.HasPrefix(path, "errors/")
+}
+
+func (s *Server) sweepDemoStrays(ctx context.Context) error {
 	if s.cfg.HostClaim || s.cfg.Releases == nil || s.cfg.Demo.Account == "" {
 		return nil
 	}
@@ -341,7 +346,7 @@ func (s *Server) sweepDemoAnalytics(ctx context.Context) error {
 			continue
 		}
 		app, path, ok := strings.Cut(rest, "/")
-		if ok && strings.HasPrefix(path, "analytics/") {
+		if ok && demoStrayPath(path) {
 			byApp[app] = append(byApp[app], key)
 		}
 	}

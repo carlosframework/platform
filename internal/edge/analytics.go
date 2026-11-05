@@ -51,15 +51,29 @@ func (e *Edge) SetAnalyticsOn(on map[string]bool) {
 	e.analyticsOn.Store(&cp)
 }
 
-// demoAnalyticsRefused reports whether host is a demo's reserved name. It
-// reads only the demo config, so no switch map or call site can undo it.
-func (e *Edge) demoAnalyticsRefused(host string) bool {
-	name, _ := demoAuthority(host)
-	return e.demoReserved(name)
+// demoUnrecorded reports whether a response is a demo's: a demo route, or a
+// route or request Host naming a reserved demo host. Analytics, request
+// records, burst trips and edge errors all skip it, so a demo leaves no keys
+// a late flush could ship after its purge (#527). It reads only the route and
+// the demo config, so no switch map or call site can undo it. r is nil when
+// only the route is known (analyticsEnabled).
+func (e *Edge) demoUnrecorded(rt registry.Route, r *http.Request) bool {
+	if rt.IsDemo() {
+		return true
+	}
+	host, _ := demoAuthority(rt.Host)
+	if e.demoReserved(host) {
+		return true
+	}
+	if r != nil {
+		host, _ = demoAuthority(r.Host)
+		return e.demoReserved(host)
+	}
+	return false
 }
 
 func (e *Edge) analyticsEnabled(rt registry.Route) bool {
-	if rt.IsDemo() || e.demoAnalyticsRefused(rt.Host) {
+	if e.demoUnrecorded(rt, nil) {
 		return false
 	}
 	m := e.analyticsOn.Load()
@@ -118,7 +132,7 @@ func isPrefetchPurpose(v string) bool {
 // wrapper is added for it and no path here can wake an instance.
 func (e *Edge) observeAnalytics(rt registry.Route, r *http.Request, ob *countingWriter, bytes int64) {
 	ref := e.analyticsMeter.Load()
-	if ref == nil || !e.analyticsEnabled(rt) || e.demoAnalyticsRefused(r.Host) {
+	if ref == nil || !e.analyticsEnabled(rt) || e.demoUnrecorded(rt, r) {
 		return
 	}
 	// One observation per served response (geoip spec §9, codex R4-1): the

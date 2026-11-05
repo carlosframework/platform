@@ -62,7 +62,7 @@ func requestResponse(rt registry.Route, r *http.Request, status int) reqrec.Resp
 // to see (WokeKnown).
 func (e *Edge) observeRecords(rt registry.Route, viaTunnel bool, r *http.Request, ob *countingWriter, out *outcome) {
 	ref := e.requestRecords.Load()
-	if ref == nil {
+	if ref == nil || e.demoUnrecorded(rt, r) {
 		return
 	}
 	// One record per served response, observeAnalytics's rule: the hub that

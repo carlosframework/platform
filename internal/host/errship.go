@@ -12,10 +12,12 @@ import (
 	"errors"
 	"log"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/apperr"
 	"github.com/carlosframework/platform/internal/applog"
+	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -71,7 +73,7 @@ func errshipGather(sink *apperr.Sink, pending map[applog.AppKey][]apperr.Record)
 // what landed; a failed app keeps its records for the next round.
 func errshipFlush(ctx context.Context, s release.Store, pending map[applog.AppKey][]apperr.Record) {
 	for k, recs := range pending {
-		if len(recs) == 0 {
+		if len(recs) == 0 || strings.HasPrefix(k.App, demo.AppPrefix) {
 			delete(pending, k)
 			continue
 		}
@@ -99,13 +101,13 @@ func errshipKnownApps(pending map[applog.AppKey][]apperr.Record, sink *apperr.Si
 	seen := make(map[applog.AppKey]bool)
 	var out []applog.AppKey
 	for k := range pending {
-		if !seen[k] {
+		if !seen[k] && !strings.HasPrefix(k.App, demo.AppPrefix) {
 			seen[k] = true
 			out = append(out, k)
 		}
 	}
 	for _, k := range sink.Known() {
-		if !seen[k] {
+		if !seen[k] && !strings.HasPrefix(k.App, demo.AppPrefix) {
 			seen[k] = true
 			out = append(out, k)
 		}

@@ -17,10 +17,12 @@ import (
 	"errors"
 	"log"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/carlosframework/platform/internal/applog"
+	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -115,7 +117,7 @@ func logshipGather(sink *applog.Sink, pending map[applog.AppKey][]applog.Record)
 // round; other apps' flushes proceed regardless.
 func logshipFlush(ctx context.Context, s release.Store, pending map[applog.AppKey][]applog.Record) {
 	for k, recs := range pending {
-		if len(recs) == 0 {
+		if len(recs) == 0 || strings.HasPrefix(k.App, demo.AppPrefix) {
 			delete(pending, k)
 			continue
 		}
@@ -140,18 +142,19 @@ func logshipFlush(ctx context.Context, s release.Store, pending map[applog.AppKe
 }
 
 // logshipKnownApps is the union of apps with pending records and apps the
-// sink has ever buffered for — the prune worklist.
+// sink has ever buffered for — the prune worklist. A demo app is left off:
+// its chunks are never shipped, so listing them would cost requests for nothing.
 func logshipKnownApps(pending map[applog.AppKey][]applog.Record, sink *applog.Sink) []applog.AppKey {
 	seen := make(map[applog.AppKey]bool)
 	var out []applog.AppKey
 	for k := range pending {
-		if !seen[k] {
+		if !seen[k] && !strings.HasPrefix(k.App, demo.AppPrefix) {
 			seen[k] = true
 			out = append(out, k)
 		}
 	}
 	for _, k := range sink.Known() {
-		if !seen[k] {
+		if !seen[k] && !strings.HasPrefix(k.App, demo.AppPrefix) {
 			seen[k] = true
 			out = append(out, k)
 		}
