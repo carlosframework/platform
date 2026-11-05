@@ -48,7 +48,10 @@ type groupMaintenance struct {
 	read    func(string, int, os.FileMode) ([]byte, error)
 	permit  *groupMaintenancePermit
 	used    map[string]bool
+	cleared map[string]bool
 	initial bool
+	// Tests can count clears without changing the host's network state.
+	clearHairpin func() error
 }
 
 func (a *systemApplier) maintenance() *groupMaintenance {
@@ -116,18 +119,29 @@ func (a *systemApplier) requireGroupMaintenance(action string, alternatives ...s
 	if action == "check" {
 		return a.maintenanceUnconsumed(p)
 	}
-	if g.used[action] {
-		return a.clearGroupHairpin()
+	if g.used[action] && g.cleared[action] {
+		return nil
 	}
-	if err := consumeGroupAction(g.dir, "used-"+p.Transaction+"-"+action, g.owner); err != nil {
-		return errors.Join(errGroupMaintenance, err)
+	if !g.used[action] {
+		if err := consumeGroupAction(g.dir, "used-"+p.Transaction+"-"+action, g.owner); err != nil {
+			return errors.Join(errGroupMaintenance, err)
+		}
+		if g.used == nil {
+			g.used = map[string]bool{}
+		}
+		g.used[action] = true
+		g.permit = &p
 	}
-	if g.used == nil {
-		g.used = map[string]bool{}
+	// Tombstone the process maintenance is about to stop, never its successor.
+	// Retry a failed clear before mutation; after success, only revalidate.
+	if err := a.clearGroupHairpin(); err != nil {
+		return err
 	}
-	g.used[action] = true
-	g.permit = &p
-	return a.clearGroupHairpin()
+	if g.cleared == nil {
+		g.cleared = map[string]bool{}
+	}
+	g.cleared[action] = true
+	return nil
 }
 
 // The operator writer and the mutation guard use the same field checks.
@@ -361,6 +375,7 @@ func (a *systemApplier) resetGroupMaintenance() {
 	if g := a.groupMaintenance; g != nil {
 		g.permit = nil
 		g.used = nil
+		g.cleared = nil
 		g.initial = false
 	}
 }

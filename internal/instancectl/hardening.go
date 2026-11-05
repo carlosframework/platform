@@ -303,6 +303,15 @@ func (s *Server) denyLocalAddrs(ctx context.Context) error {
 		return fmt.Errorf("this box's addresses: %v; the last deny stands", err)
 	}
 	local, hairpinErr := s.hairpinDeny(ctx, local)
+	if hairpinErr != nil {
+		return hairpinErr
+	}
+	return s.applyLocalDeny(ctx, local, false)
+}
+
+// The caller holds denyMu. A failed hairpin readback forces a full deny even
+// when the last successful application already contained these addresses.
+func (s *Server) applyLocalDeny(ctx context.Context, local []netip.Prefix, force bool) error {
 	deny := denySet(local)
 	if len(deny) == 0 {
 		return errors.New("this box's addresses: none read; the last deny stands")
@@ -310,7 +319,7 @@ func (s *Server) denyLocalAddrs(ctx context.Context) error {
 	l, group := ctx.Value(hairpinLeaseKey{}).(*hairpin.Lease)
 	s.mu.Lock()
 	unchanged := slices.Equal(deny, s.lastDeny)
-	if group && unchanged && hairpinErr == nil {
+	if group && unchanged && !force {
 		s.hairpinActive = l.State.Active
 		s.mu.Unlock()
 		return nil
@@ -328,7 +337,7 @@ func (s *Server) denyLocalAddrs(ctx context.Context) error {
 	s.lastDeny = deny
 	s.hairpinActive = group && l.State.Active
 	s.mu.Unlock()
-	return hairpinErr
+	return nil
 }
 
 // denySet is local sorted by its string form, each prefix once: the deny

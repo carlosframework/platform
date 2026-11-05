@@ -65,11 +65,16 @@ const (
 	// deployment and grows with the deployment's app count. A fixed 20 s
 	// rolled every update back, and its rollback too. The longer window
 	// comes with fail-fast (gateFailFast), so a build that crashes still
-	// rolls back in seconds. Claims-off boxes keep systemGateWait exactly.
+	// rolls back in seconds. Fixed claims-off boxes keep systemGateWait.
 	systemClaimsGateWait = 120 * time.Second
-	systemGateSoak       = 15 * time.Second
-	systemVersionWait    = 30 * time.Second
-	systemBootstrapWait  = 120 * time.Second
+	// systemGroupGateWait covers group maintenance startup: the listener
+	// bound at 40 s with S3 and SSM dropped. A member in Standby carries
+	// no traffic, so waiting costs no traffic and a shared-store outage
+	// must not read as a bad build. Failure still rolls back at the deadline.
+	systemGroupGateWait = 3 * time.Minute
+	systemGateSoak      = 15 * time.Second
+	systemVersionWait   = 30 * time.Second
+	systemBootstrapWait = 120 * time.Second
 
 	// How long --recover waits for the apply lock, and how often it asks.
 	// See waitForLock.
@@ -279,7 +284,7 @@ type systemApplier struct {
 	// unit's environment (carlos-system-update.service and
 	// carlos-system-recover.service both load host.env). It changes only the
 	// gate: the claims window and fail-fast (systemGateWaitFor,
-	// gateFailFast). Off, the gate is exactly the 20 s one.
+	// gateFailFast). Group maintenance selects its own window from the marker.
 	claims bool
 	// store is the deploy store verifyPointer opened, kept for armFloor.
 	// Nil on --recover, which reads no store.
@@ -1659,6 +1664,9 @@ func (a *systemApplier) gate(ctx context.Context, target string) error {
 	wait, soak := a.gateWait, a.soak
 	if wait <= 0 {
 		wait = systemGateWaitFor(a.claims)
+		if groupMarkerPresent(a.etcDir) {
+			wait = systemGroupGateWait
+		}
 	}
 	if soak <= 0 {
 		soak = systemGateSoak
@@ -1715,7 +1723,9 @@ func systemApplyGate(getenv func(string) string) (bool, time.Duration) {
 // the way production does. CARLOS_REGION_HA is not read here (region HA
 // P1a): it no longer changes how an update begins.
 func (a *systemApplier) readEnvironment(getenv func(string) string) {
-	a.claims, a.gateWait = systemApplyGate(getenv)
+	// Resolve the default window in gate, where the group marker is known.
+	// Leave an explicit gateWait intact for callers testing a shorter window.
+	a.claims, _ = systemApplyGate(getenv)
 }
 
 // systemGateWaitFor is the gate's window: systemClaimsGateWait with

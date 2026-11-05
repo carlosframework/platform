@@ -23,7 +23,9 @@ import (
 var armedFixedAdmission atomic.Pointer[fixedAdmission]
 
 type fixedAdmission struct {
+	hairpinRetryState
 	hairpin       func(bool) error
+	hairpinCancel context.CancelFunc
 	hairpinMu     sync.Mutex
 	hairpinReady  atomic.Bool
 	launchFailure string
@@ -145,7 +147,11 @@ func (a *fixedAdmission) tick(ctx context.Context) {
 		}
 	}
 	if a.state.Admitted() {
+		retry := a.hairpin != nil && !a.hairpinReady.Load()
 		a.mu.Unlock()
+		if retry {
+			a.enableGroupHairpin()
+		}
 		return
 	}
 	if !a.state.Ready() || !a.known || (a.group && (a.launch == nil || a.completer == nil || a.role != boxroles.Serve)) {
@@ -153,30 +159,25 @@ func (a *fixedAdmission) tick(ctx context.Context) {
 		a.mu.Unlock()
 		return
 	}
-	a.health.SetHosting(true)
+	if a.hairpin == nil {
+		a.health.SetHosting(true)
+	}
 	launch, complete := a.launch, a.completer
 	a.mu.Unlock()
 	// No orchestration lock spans the provider call. Close can win immediately.
 	if err := a.state.Admit(ctx, launch, complete, a.initialHealthy); err == nil {
+		if a.hairpin != nil {
+			a.enableGroupHairpin()
+			return
+		}
 		a.hairpinMu.Lock()
 		a.mu.Lock()
-		closed, change := a.closed, a.hairpin
-		a.mu.Unlock()
-		var hairpinErr error
-		if !closed && change != nil {
-			hairpinErr = change(true)
-		}
-		a.mu.Lock()
-		if !a.closed && hairpinErr == nil {
+		if !a.closed {
 			a.hairpinReady.Store(true)
 			a.openOnce.Do(func() { close(a.opened); log.Print("tenant admission is open. accepting tenant work") })
 		}
 		a.mu.Unlock()
 		a.hairpinMu.Unlock()
-		if hairpinErr != nil {
-			log.Printf("group hairpin activation failed: %v", hairpinErr)
-			a.Close()
-		}
 	} else {
 		a.mu.Lock()
 		if a.group && !errors.Is(err, groupadmission.ErrNotReady) {
@@ -191,7 +192,18 @@ func (a *fixedAdmission) tick(ctx context.Context) {
 	}
 }
 func (a *fixedAdmission) initialHealthy() bool {
-	return a.allowed.Load() && a.groupReadersReady(time.Now()) && len(a.health.Failing(time.Now())) == 0
+	now := a.admissionNow()
+	if !a.allowed.Load() || !a.groupReadersReady(now) {
+		return false
+	}
+	for _, failure := range a.health.Failing(now) {
+		// Hosting stays false until root enables hairpin. It is the result
+		// of this check, not a prerequisite for the first enable or a retry.
+		if failure != lbhealth.CondHosting || a.hairpin == nil {
+			return false
+		}
+	}
+	return true
 }
 func (a *fixedAdmission) Close() {
 	if a == nil {
@@ -212,6 +224,9 @@ func (a *fixedAdmission) Close() {
 		a.workCancel()
 	}
 	a.workMu.Unlock()
+	if a.hairpinCancel != nil {
+		a.hairpinCancel()
+	}
 	a.hairpinMu.Lock()
 	if a.hairpin != nil {
 		if err := a.hairpin(false); err != nil {
@@ -337,7 +352,13 @@ func (a *fixedAdmission) logWaitingLocked(now time.Time) {
 		missing = append(missing, "GroupReadersReady")
 	}
 	for _, failure := range a.health.Failing(now) {
+		if failure == lbhealth.CondHosting && a.hairpin != nil {
+			continue
+		}
 		missing = append(missing, string(failure))
+	}
+	if a.hairpin != nil && !a.hairpinReady.Load() {
+		missing = append(missing, groupHairpinWaitText)
 	}
 	log.Printf("tenant admission is still closed. waiting for: %s", strings.Join(missing, ", "))
 }

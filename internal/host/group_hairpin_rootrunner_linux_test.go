@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -21,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -40,7 +42,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func TestHairpinKernelAgentTenantSidecar(t *testing.T) { hairpinKernelWitness(t) }
+func TestHairpinKernelAgentTenantSidecar(t *testing.T) { hairpinKernelWitness(t, false) }
+
+func TestGroupHairpinMaintenanceRestart(t *testing.T) { hairpinKernelWitness(t, true) }
 
 // This witness permits IMDSv2 reads and traffic only to its own fixture. The
 // public-shaped EIPs have blackhole fallback routes, so closed-state probes
@@ -48,7 +52,7 @@ func TestHairpinKernelAgentTenantSidecar(t *testing.T) { hairpinKernelWitness(t)
 // than skips when root, systemd, nft or cgroup v2 is missing. The agent process
 // uses production edge, admission and authenticated root operations; lifecycle
 // completion and the app backend are local fixtures, with no ASG/S3/SSM calls.
-func hairpinKernelWitness(t *testing.T) {
+func hairpinKernelWitness(t *testing.T, maintenance bool) {
 	egressRootPrereqs(t)
 	for _, tool := range []string{"nft", "ip", "ss", "systemctl"} {
 		if _, err := exec.LookPath(tool); err != nil {
@@ -248,7 +252,12 @@ func hairpinKernelWitness(t *testing.T) {
 	hairpinRunnerUnit(t, agentUnit, unit)
 	hairpinCmd(t, "systemctl", "start", agentUnit)
 	control := hairpinAgentClient()
+	t.Cleanup(control.CloseIdleConnections)
 	hairpinAgentWait(t, control)
+	if maintenance {
+		hairpinMaintenanceRestart(t, control, scratch)
+		return
+	}
 	pid, err := strconv.Atoi(egressShow(t, agentUnit, "MainPID"))
 	if err != nil {
 		t.Fatal(err)
@@ -365,6 +374,155 @@ func hairpinKernelWitness(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Log("PASS: agent, root, tenant, sidecar and rootfs; both EIPs; HTTP/TLS/POST/upgrade; actual listeners fenced; metadata/private/UDP denied for sandbox callers; closure and replacement")
+}
+
+func hairpinMaintenanceRestart(t *testing.T, control *http.Client, scratch string) {
+	t.Helper()
+	if err := os.Mkdir(groupMaintenanceDir, 0700); err != nil {
+		t.Fatal("fixture maintenance directory must not exist", err)
+	}
+	t.Cleanup(func() { os.RemoveAll(groupMaintenanceDir) })
+	artifact := []byte("maintenance fixture artifact")
+	if err := os.WriteFile(systemBinaryPath(scratch), artifact, 0755); err != nil {
+		t.Fatal(err)
+	}
+	a := &systemApplier{etcDir: "/etc", optDir: scratch, ops: productionSysOps()}
+	c, err := a.maintenanceConfig()
+	if err != nil || c == nil {
+		t.Fatal("real maintenance marker", err)
+	}
+	digest := fmt.Sprintf("%x", sha256.Sum256(artifact))
+	p := groupMaintenancePermit{V: 1, Account: c.Account, Region: c.AWSRegion, Group: c.Group, Instance: c.InstanceID, BootID: c.BootID, ConfigDigest: c.ConfigDigest, Transaction: "hairpin-restart", Phase: "mutation", Action: "apply", OldSHA256: digest, NewSHA256: digest, Expires: time.Now().Add(time.Hour).Unix(), AllowRollback: true}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(groupMaintenanceDir, "permit.json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	identity := func() hairpin.Process {
+		t.Helper()
+		p, err := hairpin.MainProcess(t.Context())
+		if err != nil || p.PID == 0 {
+			t.Fatal("agent MainPID", p, err)
+		}
+		return p
+	}
+	assertState := func(p hairpin.Process, active bool) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		l, err := hairpin.Acquire(ctx)
+		if err != nil || l == nil {
+			t.Fatal("state readback", err)
+		}
+		defer l.Close()
+		if l.State.Process != p || l.State.Active != active || l.State.Closed == active {
+			t.Fatalf("state=%+v want process=%+v active=%v closed=%v", l.State, p, active, !active)
+		}
+		if err := l.CheckAddresses(ctx, active); err != nil {
+			t.Fatal("EIP readback", err)
+		}
+	}
+	refused := func(p hairpin.Process, status int, code string) {
+		t.Helper()
+		raw, err := json.Marshal(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := control.Get("http://fixture/hairpin-enable?process=" + url.QueryEscape(string(raw)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil || resp.StatusCode != status || strings.TrimSpace(string(body)) != code {
+			t.Fatalf("enable refusal: status=%d body=%s err=%v; want %d %s", resp.StatusCode, body, err, status, code)
+		}
+	}
+
+	p1 := identity()
+	arpPath := "/proc/sys/net/ipv4/conf/all/arp_ignore"
+	if err := os.WriteFile(arpPath, []byte("0"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.WriteFile(arpPath, []byte("1"), 0644) })
+	refused(p1, http.StatusServiceUnavailable, "group_hairpin_unavailable")
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	l, err := hairpin.Acquire(ctx)
+	if err != nil || l == nil {
+		t.Fatal("failed enable state", err)
+	}
+	failedState := l.State
+	addressErr := l.CheckAddresses(ctx, false)
+	l.Close()
+	if failedState != (hairpin.State{Process: p1}) || addressErr != nil {
+		t.Fatal("failed enable did not roll back to retryable state", failedState, addressErr)
+	}
+	if err := os.WriteFile(arpPath, []byte("1"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	refused(p1, http.StatusOK, "")
+	assertState(p1, true)
+	hairpinAgentCall(t, control, "/admit")
+	assertState(p1, true)
+	if err := a.requireGroupMaintenance("apply"); err != nil {
+		t.Fatal("first consumption", err)
+	}
+	assertState(p1, false)
+	if err := a.restartEdge(); err != nil {
+		t.Fatal("guarded restart", err)
+	}
+	hairpinAgentWait(t, control)
+	p2 := identity()
+	if p2 == p1 {
+		t.Fatal("restart did not replace agent", p1)
+	}
+	// restartRelay, activationGuard and arm all use this exact guard call.
+	for range 3 {
+		if err := a.requireGroupMaintenance("apply", "rollback"); err != nil {
+			t.Fatal("successor guard", err)
+		}
+	}
+	hairpinAgentCall(t, control, "/admit")
+	assertState(p2, true)
+	refused(p1, http.StatusForbidden, "group_hairpin_peer")
+	assertState(p2, true)
+
+	// A failed forward gate consumes rollback before stopping P2. This first
+	// consumption must still close P2, including its future enable requests.
+	if err := a.requireGroupMaintenance("rollback"); err != nil {
+		t.Fatal("first rollback consumption", err)
+	}
+	assertState(p2, false)
+	refused(p2, http.StatusConflict, "group_hairpin_closed")
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		journal := egressJournal("carlos-instance-control.service")
+		if strings.Contains(journal, fmt.Sprintf("step=closed code=group_hairpin_closed status=409: pid=%d:", p2.PID)) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("closed refusal did not log the process", journal)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if err := a.restartEdge(); err != nil {
+		t.Fatal("rollback restart", err)
+	}
+	hairpinAgentWait(t, control)
+	p3 := identity()
+	if p3 == p2 || p3 == p1 {
+		t.Fatal("rollback did not replace agent", p3)
+	}
+	for range 3 {
+		if err := a.requireGroupMaintenance("apply", "rollback"); err != nil {
+			t.Fatal("rollback successor guard", err)
+		}
+	}
+	hairpinAgentCall(t, control, "/admit")
+	assertState(p3, true)
+	t.Logf("guarded apply and rollback admitted successors: P1=%+v P2=%+v P3=%+v", p1, p2, p3)
 }
 
 func hairpinCmd(t *testing.T, args ...string) string {
@@ -622,6 +780,26 @@ func TestHairpinAgentPayload(t *testing.T) {
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/ping":
+		case "/hairpin-enable":
+			var p hairpin.Process
+			if err := json.Unmarshal([]byte(r.URL.Query().Get("process")), &p); err != nil {
+				http.Error(w, "invalid fixture identity", 400)
+				return
+			}
+			err := instancectl.NewClient(controlsock.Path).GroupHairpin(r.Context(), true, p)
+			if err != nil {
+				var failure *instancectl.GroupHairpinError
+				if errors.As(err, &failure) {
+					if failure.Code == "group_hairpin_closed" && !errors.Is(err, instancectl.ErrGroupHairpinClosed) {
+						http.Error(w, "closed sentinel missing", 500)
+						return
+					}
+					http.Error(w, failure.Code, failure.StatusCode)
+				} else {
+					http.Error(w, err.Error(), 500)
+				}
+				return
+			}
 		case "/admit":
 			admission.tick(context.Background())
 			if !admission.startAllowed() {
@@ -1011,11 +1189,11 @@ func TestHairpinRollbackPayload(t *testing.T) {
 		return err
 	}
 	injected := errors.New("injected post-assignment save failure")
-	ops := hairpin.Operations{Install: l.Install, Verify: l.Verify, Addresses: l.Addresses, Exempt: plainDeny, Save: func(on bool) error {
+	ops := hairpin.Operations{Install: l.Install, Verify: l.Verify, Addresses: l.Addresses, Exempt: plainDeny, Save: func(on, closed bool) error {
 		if on {
 			return injected
 		}
-		return l.Save(hairpin.State{Process: l.State.Process, Closed: true})
+		return l.Save(hairpin.State{Process: l.State.Process, Closed: closed})
 	}}
 	rollbackErr := ops.Enable(ctx)
 	l.Close()

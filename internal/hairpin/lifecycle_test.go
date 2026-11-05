@@ -3,8 +3,10 @@ package hairpin
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
+	"time"
 )
 
 func TestHairpinAdmissionLifecycle(t *testing.T) {
@@ -19,6 +21,7 @@ func TestHairpinAdmissionLifecycle(t *testing.T) {
 				return nil
 			}
 			fence, addresses, exempt := false, false, false
+			var savedActive, savedClosed bool
 			ops := Operations{
 				Install: func(context.Context) error {
 					err := op("install")
@@ -61,7 +64,8 @@ func TestHairpinAdmissionLifecycle(t *testing.T) {
 					}
 					return err
 				},
-				Save: func(on bool) error {
+				Save: func(on, closed bool) error {
+					savedActive, savedClosed = on, closed
 					n := "save-off"
 					if on {
 						n = "save-on"
@@ -78,22 +82,78 @@ func TestHairpinAdmissionLifecycle(t *testing.T) {
 					t.Fatal(calls)
 				}
 				calls = nil
-				if err := ops.Disable(context.Background()); err != nil {
+				if err := ops.Revoke(context.Background()); err != nil {
 					t.Fatal(err)
+				}
+				if savedActive || !savedClosed {
+					t.Fatal("disable did not tombstone")
 				}
 				if !reflect.DeepEqual(calls, []string{"save-off", "addresses-off", "exempt-off"}) {
 					t.Fatal(calls)
 				}
-			} else if err == nil || addresses || exempt {
+			} else if err == nil || addresses || exempt || savedActive || savedClosed {
 				t.Fatalf("rollback: %v %v addresses=%v exempt=%v", err, calls, addresses, exempt)
 			}
 		})
 	}
 	t.Run("failed-removal-keeps-fence-and-restores-deny", func(t *testing.T) {
 		var calls []string
-		ops := Operations{Save: func(bool) error { calls = append(calls, "save"); return nil }, Addresses: func(context.Context, bool) error { calls = append(calls, "remove"); return errors.New("ip") }, Exempt: func(context.Context, bool) error { calls = append(calls, "deny"); return nil }}
-		if ops.Disable(context.Background()) == nil || !reflect.DeepEqual(calls, []string{"save", "remove", "deny"}) {
+		ops := Operations{Save: func(bool, bool) error { calls = append(calls, "save"); return nil }, Addresses: func(context.Context, bool) error { calls = append(calls, "remove"); return errors.New("ip") }, Exempt: func(context.Context, bool) error { calls = append(calls, "deny"); return nil }}
+		if ops.Revoke(context.Background()) == nil || !reflect.DeepEqual(calls, []string{"save", "remove", "deny"}) {
 			t.Fatal(calls)
 		}
 	})
+}
+
+func TestHairpinDeactivationDetached(t *testing.T) {
+	for _, revoke := range []bool{false, true} {
+		for _, expired := range []bool{false, true} {
+			t.Run(fmt.Sprintf("revoke=%v/expired=%v", revoke, expired), func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				if expired {
+					cancel()
+					ctx, cancel = context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+				}
+				cancel()
+				var calls []string
+				cleanup := func(ctx context.Context, name string) error {
+					deadline, ok := ctx.Deadline()
+					if ctx.Err() != nil || !ok || time.Until(deadline) > 15*time.Second {
+						t.Fatalf("cleanup context: %v %v", ctx.Err(), deadline)
+					}
+					calls = append(calls, name)
+					return nil
+				}
+				ops := Operations{
+					Save: func(active, closed bool) error {
+						if active || closed != revoke {
+							t.Fatal(active, closed)
+						}
+						return errors.New("save")
+					},
+					Addresses: func(ctx context.Context, on bool) error {
+						if on {
+							t.Fatal("add")
+						}
+						return cleanup(ctx, "remove")
+					},
+					Exempt: func(ctx context.Context, on bool) error {
+						if on {
+							t.Fatal("exempt")
+						}
+						return cleanup(ctx, "deny")
+					},
+				}
+				var err error
+				if revoke {
+					err = ops.Revoke(ctx)
+				} else {
+					err = ops.Rollback(ctx)
+				}
+				if err == nil || !reflect.DeepEqual(calls, []string{"remove", "deny"}) {
+					t.Fatal(err, calls)
+				}
+			})
+		}
+	}
 }

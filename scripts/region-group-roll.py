@@ -26,8 +26,8 @@ rollback restores the recorded old artifact in Standby, using a new rollback
 permit in the same transaction. return performs only the return and cleanup
 steps. status prints the saved transaction without contacting AWS. abandon
 closes a transaction only before any group write intent was recorded.
-close-lost closes an active transaction after fresh group and EC2 reads prove
-the member is gone. It records failure and preserves any divergence flag.
+close-lost closes an active transaction after fresh group and EC2 reads confirm
+that the member is gone. It records failure and preserves any divergence flag.
 
 An uncertain consumed box action stays in Standby for operator investigation.
 The command never replays it, restarts a unit by hand, terminates a member,
@@ -93,8 +93,8 @@ TEXT = {
     "return": "Return an already restarted and admitted member.",
     "status": "Read the saved journal without contacting AWS.",
     "abandon": "Close a transaction that has no group write intent.",
-    "close-lost": "Close an active transaction whose member is confirmed gone, recording failure.",
-    "close_lost_refused": "The member must be absent from the exact group and terminated or absent in EC2",
+    "close-lost": "Close an active transaction after confirming that its member is gone. Record failure.",
+    "close_lost_refused": "The member must be absent from the exact group and either terminated or absent from EC2.",
     "lost_closed": "Transaction closed with outcome failed-member-lost. This does not record recovery.",
     "divergence_retained": "Provider divergence flag retained: {path}",
     "abandoned": "Transaction abandoned before any group write intent.",

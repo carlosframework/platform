@@ -37,18 +37,30 @@ func configureGroupHairpin(a *fixedAdmission) error {
 	if err != nil {
 		return err
 	}
-	client := instancectl.NewClient(controlsock.Path)
+	configureGroupHairpinClient(a, instancectl.NewClient(controlsock.Path), p)
+	return nil
+}
+
+func configureGroupHairpinClient(a *fixedAdmission, client *instancectl.Client, p hairpin.Process) {
+	enableCtx, cancelEnable := context.WithCancel(context.Background())
+	a.hairpinCancel = cancelEnable
 	a.hairpin = func(enable bool) error {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		parent := context.Background()
+		if enable {
+			parent = enableCtx
+		}
+		ctx, cancel := context.WithTimeout(parent, 60*time.Second)
 		defer cancel()
 		return client.GroupHairpin(ctx, enable, p)
 	}
-	return nil
 }
 
 // Task 4 calls this only after consuming its root maintenance permit, before
 // any edge stop or replacement. Staging trees have no live host interfaces.
 func (a *systemApplier) clearGroupHairpin() error {
+	if g := a.groupMaintenance; g != nil && g.clearHairpin != nil {
+		return g.clearHairpin()
+	}
 	if a.etcDir != "/etc" {
 		return nil
 	}

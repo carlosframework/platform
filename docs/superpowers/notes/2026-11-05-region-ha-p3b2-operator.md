@@ -138,19 +138,19 @@ access keys, profile selection and endpoint overrides from child commands.
 
 ## Refusal and recovery
 
-If a transaction's member has been lost, use `close-lost --transaction '<id>'`
-with the script that created its journal: `region-group-roll.py` for a roll
-or `region-group-probe.py` for a probe. Under the group lock, it requires an
-active, unfinished journal and fresh reads proving that the member is absent
-from the exact group ARN and is terminated or not found in EC2. Any other
-state or read error refuses closure.
+If a transaction's member is lost, use `close-lost --transaction '<id>'` with
+the matching script to close it: `region-group-roll.py` for a roll or
+`region-group-probe.py` for a probe. The script requires the group lock, an
+active unfinished journal, and fresh reads
+confirming that the member is absent from the exact group ARN and is terminated
+or not found in EC2. It refuses closure for any other state or read error.
 
-`close-lost` records `lost-member-closed` and finishes with outcome
-`failed-member-lost`. This records failure rather than recovery. It clears
-`active.json` without changing the group, a box or `provider-observation.json`.
-Any `provider-divergence.json` stays in place and is reported in the output;
-it continues to block rolls until the controller resolves it. The saved journal
-remains available through `status`. A second `close-lost` refuses.
+The `close-lost` operation records `lost-member-closed` and finishes as a
+`failed-member-lost` transaction. This records failure, not recovery. It clears
+`active.json` without changing the group, a box, or `provider-observation.json`.
+A `provider-divergence.json` record stays in place and is reported in the
+output. It continues to block rolls until the controller resolves it. The saved
+journal remains available through `status`. A second `close-lost` refuses.
 
 Before group writes, the tool requires min=desired=max=N with N at least two,
 all members SSM-online, healthy InService peers in both target groups, exact

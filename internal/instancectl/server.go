@@ -208,6 +208,7 @@ type Server struct {
 	// and deduplicated (denySet); denyLoop compares a fresh read with it.
 	lastDeny      []netip.Prefix
 	hairpinActive bool
+	hairpinWatch  groupHairpinWatch
 	// denyMu runs one denyLocalAddrs at a time (RunProbe's and denyLoop's),
 	// so an older read of the addresses is never applied over a newer one.
 	denyMu sync.Mutex

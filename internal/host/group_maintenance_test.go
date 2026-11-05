@@ -113,6 +113,125 @@ func writeMaintenancePermit(t *testing.T, f *applyFixture, p groupMaintenancePer
 		t.Fatal(err)
 	}
 }
+
+func TestGroupMaintenanceClearsHairpinOnce(t *testing.T) {
+	for _, action := range []string{"apply", "rollback"} {
+		t.Run(action, func(t *testing.T) {
+			f, p := maintenanceFixture(t)
+			p.Action = action
+			p.AllowRollback = true
+			writeMaintenancePermit(t, f, p)
+			clears := 0
+			f.a.maintenance().clearHairpin = func() error { clears++; return nil }
+			if err := f.a.requireGroupMaintenance("check"); err != nil || clears != 0 {
+				t.Fatalf("check: clears=%d err=%v", clears, err)
+			}
+			if err := f.a.requireGroupMaintenance(action); err != nil || clears != 1 {
+				t.Fatalf("first consumption: clears=%d err=%v", clears, err)
+			}
+			// These are the real restart entry and the guard used by the relay,
+			// activation finish and arm after it. None may tombstone the successor.
+			if err := f.a.restartEdge(); err != nil {
+				t.Fatal(err)
+			}
+			f.a.restartRelay()
+			for range 3 {
+				if err := f.a.requireGroupMaintenance("apply", "rollback"); err != nil || clears != 1 {
+					t.Fatalf("post-restart guard: clears=%d err=%v", clears, err)
+				}
+			}
+			if action == "apply" {
+				// A failed forward gate consumes rollback while the failed process
+				// still runs. Helpers continue selecting the permit's apply action.
+				if err := f.a.requireGroupMaintenance("rollback"); err != nil || clears != 2 {
+					t.Fatalf("rollback consumption: clears=%d err=%v", clears, err)
+				}
+				if err := f.a.restartEdge(); err != nil {
+					t.Fatal(err)
+				}
+				f.a.restartRelay()
+				for _, guard := range [][]string{{"rollback"}, {"apply", "rollback"}, {"apply", "rollback"}} {
+					if err := f.a.requireGroupMaintenance(guard[0], guard[1:]...); err != nil || clears != 2 {
+						t.Fatalf("rollback successor guard: clears=%d err=%v", clears, err)
+					}
+				}
+			}
+			before := clears
+			p.Expires = f.now.Unix()
+			writeMaintenancePermit(t, f, p)
+			if err := f.a.requireGroupMaintenance("apply", "rollback"); !errors.Is(err, errGroupMaintenance) || clears != before {
+				t.Fatalf("expired consumed permit: clears=%d err=%v", clears, err)
+			}
+		})
+	}
+}
+func TestGroupMaintenanceRetriesFailedHairpinClear(t *testing.T) {
+	for _, action := range []string{"apply", "rollback"} {
+		t.Run(action, func(t *testing.T) {
+			f, p := maintenanceFixture(t)
+			p.Action = action
+			writeMaintenancePermit(t, f, p)
+			clearErr := errors.New("hairpin clear failed")
+			clears := 0
+			f.a.maintenance().clearHairpin = func() error {
+				clears++
+				if clears == 1 {
+					return clearErr
+				}
+				return nil
+			}
+			if err := f.a.requireGroupMaintenance(action); !errors.Is(err, clearErr) || clears != 1 {
+				t.Fatalf("first guard: clears=%d err=%v", clears, err)
+			}
+			if err := f.a.requireGroupMaintenance(action); err != nil || clears != 2 {
+				t.Fatalf("retry: clears=%d err=%v", clears, err)
+			}
+			if err := f.a.restartEdge(); err != nil {
+				t.Fatal(err)
+			}
+			for range 3 {
+				if err := f.a.requireGroupMaintenance(action); err != nil || clears != 2 {
+					t.Fatalf("after success: clears=%d err=%v", clears, err)
+				}
+			}
+			f.a.resetGroupMaintenance()
+			p.Transaction = "tx-2"
+			writeMaintenancePermit(t, f, p)
+			if err := f.a.requireGroupMaintenance(action); err != nil || clears != 3 {
+				t.Fatalf("new run: clears=%d err=%v", clears, err)
+			}
+		})
+	}
+}
+
+func TestGroupMaintenanceFailedHairpinClearBlocksRestart(t *testing.T) {
+	f, _ := maintenanceFixture(t)
+	clearErr := errors.New("hairpin clear failed")
+	clears := 0
+	f.a.maintenance().clearHairpin = func() error {
+		clears++
+		return clearErr
+	}
+	if err := f.a.notePendingRearm([]string{"carlos-adopt.timer"}); err != nil {
+		t.Fatal(err)
+	}
+	f.a.rearmPending()
+	if clears != 1 || len(f.calls) != 0 {
+		t.Fatalf("pending rearm: clears=%d calls=%v", clears, f.calls)
+	}
+	for want := 2; want <= 3; want++ {
+		if err := f.a.restartEdge(); !errors.Is(err, clearErr) || clears != want {
+			t.Fatalf("restart: clears=%d want=%d err=%v", clears, want, err)
+		}
+		if len(f.calls) != 0 {
+			t.Fatalf("failed clear allowed systemctl: %v", f.calls)
+		}
+	}
+	if _, err := os.Stat(f.a.file(rearmPendingFile)); err != nil {
+		t.Fatalf("failed clear lost pending rearm: %v", err)
+	}
+}
+
 func TestGroupMaintenancePermit(t *testing.T) {
 	for _, bad := range []string{"valid", "missing", "account", "region", "group", "iid", "boot", "transaction", "old", "new", "digest", "expiry", "verify", "return", "revoked", "mode", "symlink", "hardlink", "directory", "oversize", "unknown", "trailing", "parent-mode", "marker-mode", "marker-corrupt", "agent-receipt"} {
 		t.Run(bad, func(t *testing.T) {
