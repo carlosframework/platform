@@ -89,6 +89,36 @@ class ProbeTests(unittest.TestCase):
         with self.path.open() as reader:
             return [json.loads(line) for line in reader]
 
+    def test_instance_health_casing_preflight(self):
+        for health, accepted in (("HEALTHY", True), ("UNHEALTHY", False)):
+            with self.subTest(health=health):
+                original = self.fake.request
+
+                def request(op, args):
+                    result = original(op, args)
+                    if op == "instance":
+                        result[0]["HealthStatus"] = health
+                    return result
+
+                with self.store.lock(), patch.object(self.fake, "request", request):
+                    journal = self.store.create(dict(
+                        kind="probe", transaction="probe-" + roll.uuid.uuid4().hex,
+                        config=self.config, iid=IID, attended_by="test operator"))
+                    try:
+                        engine = self.engine(journal)
+                        if accepted:
+                            engine.preflight(IID)
+                            self.assertIsNotNone(journal.last("validated"))
+                        else:
+                            with self.assertRaisesRegex(roll.Refusal, "Every peer"):
+                                engine.preflight(IID)
+                            self.assertIsNone(journal.last("validated"))
+                        self.assertEqual(self.fake.writes, [])
+                    finally:
+                        journal.add("done", outcome="preflight-test")
+                        journal.close()
+                        self.store.finish()
+
     def test_probe_pass_order(self):
         self.run_probe()
         self.assertEqual(self.fake.writes, ["minimum", "enter", "exit", "minimum"])

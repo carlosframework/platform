@@ -714,8 +714,9 @@ class AWS:
             result = []
             for row in rows:
                 description = row.get("Description", "")
+                # AWS documents "to Standby"; keep accepting "into Standby" too.
                 kind = "exit" if "out of Standby" in description else (
-                    "enter" if "into Standby" in description else None)
+                    "enter" if any(s in description for s in ("to Standby", "into Standby")) else None)
                 if re.search(r"\b" + re.escape(a["iid"]) + r"\b", description) and kind:
                     dt = datetime.fromisoformat(row["StartTime"].replace("Z", "+00:00"))
                     result.append(dict(id=row["ActivityId"], iid=a["iid"], time=dt.timestamp(), kind=kind))

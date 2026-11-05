@@ -1,0 +1,12 @@
+{
+    "LifecycleHooks": [
+        {
+            "LifecycleHookName": "example-launch",
+            "AutoScalingGroupName": "example-group",
+            "LifecycleTransition": "autoscaling:EC2_INSTANCE_LAUNCHING",
+            "HeartbeatTimeout": 900,
+            "GlobalTimeout": 90000,
+            "DefaultResult": "ABANDON"
+        }
+    ]
+}

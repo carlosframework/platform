@@ -1,0 +1,129 @@
+{
+    "AutoScalingGroups": [
+        {
+            "AutoScalingGroupName": "example-group",
+            "AutoScalingGroupARN": "arn:aws:autoscaling:eu-west-1:123456789012:autoScalingGroup:00000000-0000-0000-0000-000000000000:autoScalingGroupName/example-group",
+            "LaunchTemplate": {
+                "LaunchTemplateId": "lt-0123456789abcdef0",
+                "LaunchTemplateName": "example-group",
+                "Version": "1"
+            },
+            "MinSize": 2,
+            "MaxSize": 2,
+            "DesiredCapacity": 2,
+            "DefaultCooldown": 300,
+            "AvailabilityZones": [
+                "eu-west-1c",
+                "eu-west-1a"
+            ],
+            "AvailabilityZoneIds": [
+                "euw1-az1",
+                "euw1-az2"
+            ],
+            "LoadBalancerNames": [],
+            "TargetGroupARNs": [
+                "arn:aws:elasticloadbalancing:eu-west-1:123456789012:targetgroup/example-443/1111111111111111",
+                "arn:aws:elasticloadbalancing:eu-west-1:123456789012:targetgroup/example-80/2222222222222222"
+            ],
+            "HealthCheckType": "ELB",
+            "HealthCheckGracePeriod": 60,
+            "Instances": [
+                {
+                    "InstanceId": "i-0123456789abcdef0",
+                    "InstanceType": "t3.micro",
+                    "AvailabilityZone": "eu-west-1a",
+                    "AvailabilityZoneId": "euw1-az2",
+                    "LifecycleState": "InService",
+                    "HealthStatus": "Healthy",
+                    "LaunchTemplate": {
+                        "LaunchTemplateId": "lt-0123456789abcdef0",
+                        "LaunchTemplateName": "example-group",
+                        "Version": "1"
+                    },
+                    "ProtectedFromScaleIn": false
+                },
+                {
+                    "InstanceId": "i-0fedcba9876543210",
+                    "InstanceType": "t3.micro",
+                    "AvailabilityZone": "eu-west-1c",
+                    "AvailabilityZoneId": "euw1-az1",
+                    "LifecycleState": "InService",
+                    "HealthStatus": "Healthy",
+                    "LaunchTemplate": {
+                        "LaunchTemplateId": "lt-0123456789abcdef0",
+                        "LaunchTemplateName": "example-group",
+                        "Version": "1"
+                    },
+                    "ProtectedFromScaleIn": false
+                }
+            ],
+            "CreatedTime": "2026-11-05T15:18:15.266000+00:00",
+            "SuspendedProcesses": [
+                {
+                    "ProcessName": "AZRebalance",
+                    "SuspensionReason": "User suspended at 2026-11-05T15:18:15Z"
+                }
+            ],
+            "VPCZoneIdentifier": "subnet-0123456789abcdef0,subnet-0fedcba9876543210",
+            "EnabledMetrics": [
+                {
+                    "Metric": "GroupDesiredCapacity",
+                    "Granularity": "1Minute"
+                },
+                {
+                    "Metric": "GroupInServiceInstances",
+                    "Granularity": "1Minute"
+                }
+            ],
+            "Tags": [
+                {
+                    "ResourceId": "example-group",
+                    "ResourceType": "auto-scaling-group",
+                    "Key": "Name",
+                    "Value": "example-group",
+                    "PropagateAtLaunch": true
+                },
+                {
+                    "ResourceId": "example-group",
+                    "ResourceType": "auto-scaling-group",
+                    "Key": "carlos:deployment",
+                    "Value": "example",
+                    "PropagateAtLaunch": true
+                },
+                {
+                    "ResourceId": "example-group",
+                    "ResourceType": "auto-scaling-group",
+                    "Key": "carlos:region",
+                    "Value": "example-region",
+                    "PropagateAtLaunch": true
+                }
+            ],
+            "TerminationPolicies": [
+                "Default"
+            ],
+            "NewInstancesProtectedFromScaleIn": false,
+            "ServiceLinkedRoleARN": "arn:aws:iam::123456789012:role/aws-service-role/autoscaling.amazonaws.com/AWSServiceRoleForAutoScaling",
+            "TrafficSources": [
+                {
+                    "Identifier": "arn:aws:elasticloadbalancing:eu-west-1:123456789012:targetgroup/example-443/1111111111111111",
+                    "Type": "elbv2"
+                },
+                {
+                    "Identifier": "arn:aws:elasticloadbalancing:eu-west-1:123456789012:targetgroup/example-80/2222222222222222",
+                    "Type": "elbv2"
+                }
+            ],
+            "AvailabilityZoneDistribution": {
+                "CapacityDistributionStrategy": "balanced-best-effort"
+            },
+            "CapacityReservationSpecification": {
+                "CapacityReservationPreference": "default"
+            },
+            "InstanceLifecyclePolicy": {
+                "RetentionTriggers": {
+                    "TerminateHookAbandon": "terminate"
+                }
+            }
+        }
+    ]
+}

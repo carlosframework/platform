@@ -1,0 +1,34 @@
+{
+    "AutoScalingInstances": [
+        {
+            "InstanceId": "i-0123456789abcdef0",
+            "InstanceType": "t3.micro",
+            "AutoScalingGroupName": "example-group",
+            "AvailabilityZone": "eu-west-1a",
+            "AvailabilityZoneId": "euw1-az2",
+            "LifecycleState": "InService",
+            "HealthStatus": "HEALTHY",
+            "LaunchTemplate": {
+                "LaunchTemplateId": "lt-0123456789abcdef0",
+                "LaunchTemplateName": "example-group",
+                "Version": "1"
+            },
+            "ProtectedFromScaleIn": false
+        },
+        {
+            "InstanceId": "i-0fedcba9876543210",
+            "InstanceType": "t3.micro",
+            "AutoScalingGroupName": "example-group",
+            "AvailabilityZone": "eu-west-1c",
+            "AvailabilityZoneId": "euw1-az1",
+            "LifecycleState": "InService",
+            "HealthStatus": "HEALTHY",
+            "LaunchTemplate": {
+                "LaunchTemplateId": "lt-0123456789abcdef0",
+                "LaunchTemplateName": "example-group",
+                "Version": "1"
+            },
+            "ProtectedFromScaleIn": false
+        }
+    ]
+}

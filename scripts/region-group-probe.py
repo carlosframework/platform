@@ -46,7 +46,8 @@ class Probe(roll.Operator):
                 # Preserve the group membership; use the actual member lifecycle.
                 if iid in result["members"]:
                     result["members"][iid] = member["LifecycleState"]
-                    result["healthy"][iid] = member["HealthStatus"] == "Healthy"
+                    # DescribeAutoScalingInstances uses HEALTHY; DescribeAutoScalingGroups uses Healthy.
+                    result["healthy"][iid] = str(member.get("HealthStatus", "")).upper() == "HEALTHY"
             else:
                 result["members"].pop(iid, None)
             super().call("activities", iid=iid)

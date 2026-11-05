@@ -22,6 +22,7 @@ from types import SimpleNamespace
 
 from scripts.region_group_document_test import pattern
 from scripts import region_group_frames as frames
+from scripts import region_group_live_fixtures as live
 
 ROOT = Path(__file__).resolve().parents[1]
 DIR = ROOT / 'scripts/region-group-fault'
@@ -527,6 +528,35 @@ class StaticTests(unittest.TestCase):
             client.result(nonce + ':BEGIN\n{}\n' + nonce + ':END:1\n', nonce)
 
 
+class ClientFixtureTests(unittest.TestCase):
+    def test_client_parses_live_frame_and_refuses_nonzero_or_missing_end(self):
+        raw = live.frame()
+        self.assertEqual(json.loads(client.result(raw, live.NONCE)), live.status())
+        for broken in (raw.replace(':END:0', ':END:1'), raw.split(live.NONCE + ':END')[0],
+                       raw + raw):
+            with self.subTest(frame=broken):
+                with self.assertRaises(RuntimeError):
+                    client.result(broken, live.NONCE)
+
+    def test_client_send_preserves_live_frame_payload(self):
+        config = dict(profile='example', region='eu-west-1', document='example-document')
+        with patch.object(client.uuid, 'uuid4', return_value=SimpleNamespace(hex=live.NONCE)), \
+                patch.object(frames.roll.AWS, 'invoke', return_value=live.frame()) as invoke:
+            result = client.send(config, IID, 'status')
+        self.assertEqual(json.loads(result), live.status())
+        self.assertEqual(invoke.call_args.args[:2], ('ssm', 'start-session'))
+        self.assertEqual(invoke.call_args.kwargs, dict(timeout=120, raw=True))
+
+    def test_rehearsal_online_parses_live_ssm_shape(self):
+        api = rehearse.AWS(SimpleNamespace(profile='example', region='eu-west-1'))
+        raw = live.load('describe-instance-information.json')
+        raw['InstanceInformationList'] = [r for r in raw['InstanceInformationList'] if r['InstanceId'] == IID]
+        for ping, expected in (('Online', True), ('ConnectionLost', False), ('Inactive', False)):
+            raw['InstanceInformationList'][0]['PingStatus'] = ping
+            with patch.object(api, 'call', return_value=raw):
+                self.assertIs(api.online(IID), expected)
+
+
 class RehearsalAPI(rehearse.AWS):
     def __init__(self, args, evidence):
         super().__init__(args)
@@ -557,7 +587,10 @@ class RehearsalAPI(rehearse.AWS):
         if op == ('s3', 'presign'):
             return 'https://example.invalid/artifact'
         if op == ('ssm', 'describe-instance-information'):
-            return {'InstanceInformationList': [{'InstanceId': IID, 'PingStatus': 'Online'}]}
+            result = live.load('describe-instance-information.json')
+            result['InstanceInformationList'] = [r for r in result['InstanceInformationList']
+                                                  if r['InstanceId'] == IID]
+            return result
         if op == ('ssm', 'get-connection-status'):
             return {'Status': 'connected'}
         if op == ('ssm', 'send-command'):

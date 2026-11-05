@@ -1,0 +1,28 @@
+{
+    "Activities": [
+        {
+            "ActivityId": "11111111-1111-1111-1111-111111111111",
+            "AutoScalingGroupName": "example-group",
+            "Description": "Launching a new EC2 instance: i-0fedcba9876543210",
+            "Cause": "At 2026-11-05T15:18:15Z a user request update of AutoScalingGroup constraints to min: 2, max: 2, desired: 2 changing the desired capacity from 0 to 2.  At 2026-11-05T15:18:17Z an instance was started in response to a difference between desired and actual capacity, increasing the capacity from 0 to 2.",
+            "StartTime": "2026-11-05T15:18:18.824000+00:00",
+            "EndTime": "2026-11-05T15:19:40+00:00",
+            "StatusCode": "Successful",
+            "Progress": 100,
+            "Details": "{\"Availability Zone ID\":\"euw1-az1\",\"Subnet ID\":\"subnet-0fedcba9876543210\",\"Availability Zone\":\"eu-west-1c\"}",
+            "AutoScalingGroupARN": "arn:aws:autoscaling:eu-west-1:123456789012:autoScalingGroup:00000000-0000-0000-0000-000000000000:autoScalingGroupName/example-group"
+        },
+        {
+            "ActivityId": "22222222-2222-2222-2222-222222222222",
+            "AutoScalingGroupName": "example-group",
+            "Description": "Launching a new EC2 instance: i-0123456789abcdef0",
+            "Cause": "At 2026-11-05T15:18:15Z a user request update of AutoScalingGroup constraints to min: 2, max: 2, desired: 2 changing the desired capacity from 0 to 2.  At 2026-11-05T15:18:17Z an instance was started in response to a difference between desired and actual capacity, increasing the capacity from 0 to 2.",
+            "StartTime": "2026-11-05T15:18:18.762000+00:00",
+            "EndTime": "2026-11-05T15:19:42+00:00",
+            "StatusCode": "Successful",
+            "Progress": 100,
+            "Details": "{\"Availability Zone ID\":\"euw1-az2\",\"Subnet ID\":\"subnet-0123456789abcdef0\",\"Availability Zone\":\"eu-west-1a\"}",
+            "AutoScalingGroupARN": "arn:aws:autoscaling:eu-west-1:123456789012:autoScalingGroup:00000000-0000-0000-0000-000000000000:autoScalingGroupName/example-group"
+        }
+    ]
+}

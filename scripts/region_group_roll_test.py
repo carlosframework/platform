@@ -6,6 +6,7 @@ import io
 import json
 import os
 import random
+import re
 import time
 from collections import Counter
 from pathlib import Path
@@ -17,13 +18,15 @@ import types
 import unittest
 from unittest.mock import patch
 
+from scripts import region_group_live_fixtures as live
+
 SPEC = importlib.util.spec_from_file_location(
     "region_group_roll", Path(__file__).with_name("region-group-roll.py"))
 roll = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(roll)
 
 OLD, NEW = "a" * 64, "b" * 64
-IID, PEER = "i-" + "1" * 17, "i-" + "2" * 17
+IID, PEER = live.MEMBER, live.PEER
 
 
 def test_config(state_dir):
@@ -48,6 +51,8 @@ class ValidationError(Exception):
 
 
 class Fake:
+    parse_response = roll.AWS.request
+
     def __init__(self, config):
         self.c = config
         self.now = 1800000000.0
@@ -70,6 +75,7 @@ class Fake:
         self.continues = self.exits = self.launches = self.abandons = 0
         self.activity = []
         self.used = set()
+        self.permit_bodies = {}
         self.after = None
         self.launch_receipt = True
         self.publication_lag = 2
@@ -81,13 +87,13 @@ class Fake:
 
     def box(self, iid):
         boot = "boot-" + iid
-        return dict(v=1, iid=iid, boot_id=boot, account=self.c["account"],
-                    region=self.c["region"], group=self.c["group"],
-                    config_digest="c" * 64, box_ref="g-" + iid[2:],
-                    binary_sha256=OLD, permit={"state": "absent"},
-                    edge=dict(state="known", pid=100, start_time="100",
-                              identity=boot + ":100:100", started_at=roll.stamp(self.now - 60)),
-                    health=dict(state="healthy", code=200))
+        status = live.status()
+        status.update(iid=iid, boot_id=boot, account=self.c["account"],
+                      region=self.c["region"], group=self.c["group"],
+                      config_digest="c" * 64, box_ref="g-" + iid[2:], binary_sha256=OLD)
+        status["edge"].update(pid=100, start_time="100", identity=boot + ":100:100",
+                              started_at=roll.stamp(self.now - 60))
+        return status
 
     def sleep(self, seconds):
         self.now += seconds
@@ -121,44 +127,79 @@ class Fake:
                 raise roll.Uncertain(name)
         return copy.deepcopy(result)
 
-    def perform(self, op, a):
-        if op == "group":
-            return dict(name=self.c["group"], arn=self.c["group_arn"],
-                        deployment=self.c["deployment"], region=self.c["region"],
-                        minimum=self.minimum, desired=self.desired, maximum=self.maximum,
-                        members={i: v for i, v in self.states.items() if v != "Terminated"}, healthy={i: True for i in self.states},
-                        target_groups=self.c["target_groups"],
-                        template={"LaunchTemplateId": "lt-example", "Version": "1"})
-        if op == "instance":
-            iid = a["iid"]
-            if iid not in self.states or self.states[iid] == "Terminated":
-                return []
-            return [dict(InstanceId=iid, AutoScalingGroupName=self.c["group"],
-                         LifecycleState=self.states[iid], HealthStatus="Healthy",
-                         LaunchTemplate=self.perform("group", {})["template"],
-                         AvailabilityZone=self.c["region"] + "a", ProtectedFromScaleIn=False)]
-        if op == "targets":
+    def fixture(self, name):
+        return live.configured(name, self.c, IID, PEER)
+
+    def invoke(self, service, verb, args, **kwargs):
+        if verb == "describe-auto-scaling-groups":
+            result = self.fixture(verb + ".json")
+            group = result["AutoScalingGroups"][0]
+            group.update(MinSize=self.minimum, DesiredCapacity=self.desired, MaxSize=self.maximum)
+            member = group["Instances"][0]
+            members = {row["InstanceId"]: row for row in group["Instances"]}
+            group["Instances"] = [dict(copy.deepcopy(members.get(iid, member)), InstanceId=iid, LifecycleState=state)
+                                  for iid, state in self.states.items() if state != "Terminated"]
+            return result
+        if verb == "describe-auto-scaling-instances":
+            iid = args[args.index("--instance-ids") + 1]
+            result = self.fixture(verb + ".json")
+            member = next((r for r in result["AutoScalingInstances"] if r["InstanceId"] == iid),
+                          result["AutoScalingInstances"][0])
+            result["AutoScalingInstances"] = ([] if iid not in self.states or self.states[iid] == "Terminated"
+                else [dict(member, InstanceId=iid, LifecycleState=self.states[iid])])
+            return result
+        if verb == "describe-target-health":
             if (self.target_ready_at is not None and self.now >= self.target_ready_at
                     and self.states[IID] in {"InService", "PreInService", "Pending:Proceed"}):
                 self.tg[IID] = "healthy"
-            return dict(self.tg)
-        if op == "online":
-            return self.online
-        if op == "hooks":
-            return dict(name=self.c["hook"], timeout=900, default="ABANDON",
-                        transition="autoscaling:EC2_INSTANCE_LAUNCHING")
-        if op == "activities":
-            return self.activity
-        if op == "edges":
+            arn = args[args.index("--target-group-arn") + 1]
+            port = (443, 80)[self.c["target_groups"].index(arn)]
+            result = self.fixture(f"describe-target-health-example-{port}.json")
+            target = result["TargetHealthDescriptions"][0]
+            rows = []
+            for iid, state in self.tg.items():
+                row = copy.deepcopy(target)
+                row["Target"]["Id"] = iid
+                row["TargetHealth"]["State"] = state
+                rows.append(row)
+            result["TargetHealthDescriptions"] = rows
+            return result
+        if verb == "describe-instance-information":
+            iid = json.loads(args[args.index("--filters") + 1])[0]["Values"][0]
+            result = self.fixture(verb + ".json")
+            result["InstanceInformationList"] = [r for r in result["InstanceInformationList"]
+                                                  if r["InstanceId"] == iid]
+            for row in result["InstanceInformationList"]:
+                row["PingStatus"] = "Online" if self.online else "ConnectionLost"
+            return result
+        if verb == "describe-lifecycle-hooks":
+            return self.fixture(verb + ".json")
+        if verb == "describe-scaling-activities":
+            result = self.fixture(verb + ".json")
+            activity = result["Activities"][0]
+            # Transition states are synthetic; the captured activities are launches.
+            result["Activities"] = [dict(copy.deepcopy(activity), ActivityId=a["id"],
+                Description="Moving EC2 instance " + ("out of" if a["kind"] == "exit" else "to") +
+                            " Standby: " + a["iid"], StartTime=roll.stamp(a["time"])) for a in self.activity]
+            return result
+        if verb == "get-object":
             if self.outage:
                 raise roll.Uncertain("edges")
-            iid = next(i for i, s in self.boxes.items() if s["box_ref"] == a["box_ref"])
+            box_ref = Path(args[args.index("--key") + 1]).stem
+            iid = next(i for i, status in self.boxes.items() if status["box_ref"] == box_ref)
             started = roll.instant(self.boxes[iid]["edge"]["started_at"])
             lag = self.publication_lag if iid == IID else 2
             if self.now >= started + lag:
                 self.published[iid] = started + lag
-            return dict(v=1, box=a["box_ref"], generation=roll.stamp(self.published[iid]),
-                        admitted=self.admitted, box_role="serve")
+            result = live.load("edges-" + (live.BOX if iid == IID else live.PEER_BOX) + ".json")
+            result.update(box=box_ref, box_id=box_ref, generation=roll.stamp(self.published[iid]),
+                          admitted=self.admitted)
+            return result
+        raise AssertionError((service, verb, args, kwargs))
+
+    def perform(self, op, a):
+        if op in {"group", "instance", "targets", "online", "hooks", "activities", "edges"}:
+            return self.parse_response(op, a)
         if op == "minimum":
             self.minimum = a["value"]
             self.desired = max(self.desired, self.minimum)
@@ -218,23 +259,28 @@ class Fake:
                 assert self.states[IID] == "Standby" and self.tg[IID] == "unused"
                 assert self.desired == self.minimum == 1 and self.maximum == 2
                 assert (p["transaction"], p["action"]) not in self.used
-                s["permit"] = dict(p, state="present", accepted=True, consumed=False)
+                self.permit_bodies[a["iid"]] = copy.deepcopy(p)
+                s["permit"] = live.status()["permit"]
+                s["permit"].update({k: p[k] for k in ("transaction", "action", "expires")},
+                                   state="present", accepted=True, consumed=False, rollback_consumed=False)
                 return s
             if verb == "revoke":
-                s["permit"] = {"state": "absent"}
+                s["permit"] = live.status()["permit"]
+                self.permit_bodies.pop(a["iid"], None)
                 return {}
             if verb in ("apply", "rollback"):
                 p = s["permit"]
                 assert p["action"] == verb and p["accepted"] and not p["consumed"]
                 assert self.states[IID] == "Standby"
                 self.used.add((p["transaction"], verb))
-                s["binary_sha256"] = p["new_sha256"] if verb == "apply" else p["old_sha256"]
+                body = self.permit_bodies[a["iid"]]
+                s["binary_sha256"] = body["new_sha256"] if verb == "apply" else body["old_sha256"]
                 s["edge"].update(pid=101 if verb == "apply" else 102,
                                  identity=verb + "-process", started_at=roll.stamp(self.now))
                 self.now += 1
                 if self.outage:
                     self.admitted = False
-                    s["health"] = dict(state="unhealthy", code=503)
+                    s["health"].update(state="unhealthy", code=503)
                 return {}
         raise AssertionError((op, a))
 
@@ -1314,6 +1360,148 @@ class RoundTwoTests(unittest.TestCase):
                     self.assertEqual(self.fake.calls, calls)
 
 
+class LiveFixtureTests(unittest.TestCase):
+    def setUp(self):
+        self.group = live.load("describe-auto-scaling-groups.json")["AutoScalingGroups"][0]
+        self.config = dict(test_config("/unused"), account="123456789012",
+                           group_arn=self.group["AutoScalingGroupARN"],
+                           target_groups=self.group["TargetGroupARNs"])
+        self.adapter = roll.AWS(self.config)
+
+    def parse(self, op, name, **args):
+        raw = live.load(name)
+        with patch.object(self.adapter, "invoke", return_value=raw) as invoke:
+            result = self.adapter.request(op, args)
+        self.assertEqual(invoke.call_count, 1)
+        return result
+
+    def test_live_group_and_instance_parsing(self):
+        group = self.parse("group", "describe-auto-scaling-groups.json")
+        self.assertEqual(group, dict(name="example-group", arn=self.config["group_arn"],
+            deployment="example", region="eu-west-1", minimum=2, desired=2, maximum=2,
+            members={IID: "InService", PEER: "InService"}, healthy={IID: True, PEER: True},
+            target_groups=self.config["target_groups"], template={
+                "LaunchTemplateId": "lt-0123456789abcdef0",
+                "LaunchTemplateName": "example-group", "Version": "1"}))
+        rows = self.parse("instance", "describe-auto-scaling-instances.json", iid=IID)
+        self.assertEqual([r["InstanceId"] for r in rows], [IID, PEER])
+        for row in rows:
+            self.assertEqual(row["HealthStatus"], "HEALTHY")
+            self.assertEqual(row["LifecycleState"], "InService")
+            self.assertEqual(row["LaunchTemplate"], group["template"])
+        self.assertTrue(all(r["HealthStatus"] == "Healthy" for r in self.group["Instances"]))
+
+    def test_live_targets_both_ports_and_duplicate_registration(self):
+        expected = {IID: "healthy", PEER: "healthy",
+                    "i-11111111111111111": "healthy", "i-22222222222222222": "healthy"}
+        for port in (80, 443):
+            name = f"describe-target-health-example-{port}.json"
+            with self.subTest(port=port):
+                self.assertEqual(self.parse("targets", name, arn="example"), expected)
+                raw = live.load(name)
+                duplicate = copy.deepcopy(raw["TargetHealthDescriptions"][0])
+                duplicate["Target"]["Port"] += 1
+                duplicate["TargetHealth"].update(State="draining", Reason="Target.DeregistrationInProgress")
+                raw["TargetHealthDescriptions"].append(duplicate)
+                with patch.object(self.adapter, "invoke", return_value=raw):
+                    result = self.adapter.request("targets", {"arn": "example"})
+                self.assertEqual(result[duplicate["Target"]["Id"]], "unknown")
+
+    def test_live_online_and_hook_parsing(self):
+        raw = live.load("describe-instance-information.json")
+        for iid in (IID, PEER):
+            row = next(r for r in raw["InstanceInformationList"] if r["InstanceId"] == iid)
+            for ping, expected in (("Online", True), ("ConnectionLost", False), ("Inactive", False)):
+                with self.subTest(iid=iid, ping=ping):
+                    response = dict(raw, InstanceInformationList=[dict(row, PingStatus=ping)])
+                    with patch.object(self.adapter, "invoke", return_value=response):
+                        self.assertIs(self.adapter.request("online", {"iid": iid}), expected)
+        self.assertEqual(self.parse("hooks", "describe-lifecycle-hooks.json"),
+                         dict(name="example-launch", timeout=900, default="ABANDON",
+                              transition="autoscaling:EC2_INSTANCE_LAUNCHING"))
+        hook = live.load("describe-lifecycle-hooks.json")["LifecycleHooks"][0]
+        self.assertIs(type(hook["HeartbeatTimeout"]), int)
+
+    def test_live_activities_are_launches_only(self):
+        raw = live.load("describe-scaling-activities.json")
+        self.assertEqual(len(raw["Activities"]), 2)
+        for row in raw["Activities"]:
+            self.assertTrue(row["Description"].startswith("Launching a new EC2 instance: "))
+            self.assertEqual(row["StatusCode"], "Successful")
+            self.assertNotIn("ActivityStatusCode", row)
+        self.assertEqual(self.parse("activities", "describe-scaling-activities.json", iid=IID), [])
+
+    def test_documented_standby_activity_descriptions(self):
+        for wording, kind in (("to Standby", "enter"), ("into Standby", "enter"),
+                              ("out of Standby", "exit")):
+            for status in ("InProgress", "PreInService", "Successful"):
+                with self.subTest(wording=wording, status=status):
+                    raw = live.load("describe-scaling-activities.json")
+                    row = raw["Activities"][0]
+                    row.update(Description="Moving EC2 instance " + wording + ": " + IID,
+                               StatusCode=status)
+                    other = dict(row, Description="Moving EC2 instance " + wording + ": " + PEER)
+                    raw["Activities"] = [row, other, raw["Activities"][1]]
+                    with patch.object(self.adapter, "invoke", return_value=raw):
+                        result = self.adapter.request("activities", dict(iid=IID))
+                    self.assertEqual(result, [dict(id=row["ActivityId"], iid=IID,
+                        time=1793891898.824, kind=kind)])
+
+    def test_live_edges_and_root_frame(self):
+        for box in (live.BOX, live.PEER_BOX):
+            name = "edges-" + box + ".json"
+            result = self.parse("edges", name, box_ref=box)
+            self.assertEqual(result, live.load(name))
+            self.assertEqual((result["v"], result["box"], result["box_role"]), (1, box, "serve"))
+            self.assertIs(result["admitted"], True)
+            self.assertGreater(roll.instant(result["generation"]), 0)
+        with patch.object(roll.uuid, "uuid4", return_value=types.SimpleNamespace(hex=live.NONCE)), \
+                patch.object(self.adapter, "invoke", return_value=live.frame()):
+            status = self.adapter.request("session", dict(iid=IID, verb="status"))
+        self.assertEqual(status, live.status())
+        self.assertIsNone(status["permit"]["accepted"])
+        self.assertIsNone(status["edge"]["error"])
+        self.assertIs(type(status["edge"]["pid"]), int)
+        self.assertIs(type(status["edge"]["start_time"]), str)
+        operator = roll.Operator(self.config, self.adapter, None, clock=lambda: 0, output=io.StringIO())
+        edges = live.load("edges-" + live.BOX + ".json")
+        with patch.object(self.adapter, "request", side_effect=[status, edges, status]):
+            observation = operator.readiness(IID)
+        self.assertEqual(observation["status"], status)
+
+    def test_fake_status_preserves_live_permit_shape(self):
+        fake = Fake(self.config)
+        fake.states[IID], fake.tg[IID] = "Standby", "unused"
+        fake.minimum = fake.desired = 1
+        permit = dict(v=1, transaction="example", action="apply", expires=int(fake.now) + 3600,
+                      old_sha256=OLD, new_sha256=NEW, phase="mutation", allow_rollback=True)
+        expected = live.status()["permit"]
+        for verb, args in (("permit", dict(permit=permit)), ("apply", {}), ("revoke", {})):
+            with self.subTest(verb=verb):
+                fake.perform("session", dict(iid=IID, verb=verb, **args))
+                status = fake.perform("session", dict(iid=IID, verb="status"))
+                self.assertEqual(list(status["permit"]), list(expected))
+
+    def test_fixtures_contain_no_live_identifiers(self):
+        # Allow-list the placeholder shapes instead of naming real identifiers here.
+        forbidden = ("640012953448", "carlos-dev", "oncarlos.com", "172.31.", "fe80::")
+        instances = {"i-0123456789abcdef0", "i-0fedcba9876543210",
+                     "i-11111111111111111", "i-22222222222222222"}
+        boxes = {"g-00000000000000000000", "g-11111111111111111111"}
+        documentation = ("192.0.2.", "198.51.100.", "203.0.113.")
+        for path in live.DIRECTORY.rglob("*"):
+            if path.is_file():
+                body = path.name + path.read_text()
+                for value in forbidden:
+                    with self.subTest(file=path.name, forbidden=value):
+                        self.assertNotIn(value, body)
+                with self.subTest(file=path.name, kind="identifiers"):
+                    self.assertLessEqual(set(re.findall(r"\bi-[0-9a-f]{8,17}\b", body)), instances)
+                    self.assertLessEqual(set(re.findall(r"\bg-[0-9a-f]{20}\b", body)), boxes)
+                    for address in re.findall(r"\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b", body):
+                        self.assertTrue(address.startswith(documentation), address)
+
+
 class AdapterTests(unittest.TestCase):
     setUp = StandbyTests.setUp
 
@@ -1380,9 +1568,13 @@ class AdapterTests(unittest.TestCase):
         def invoke(service, verb, args, **kwargs):
             calls.append((service, verb, args, kwargs))
             if verb == "exit-standby":
-                return {"Activities": [{"ActivityId": "activity"}]}
+                result = live.load("describe-scaling-activities.json")
+                row = result["Activities"][0]
+                row.update(ActivityId="activity", Description="Moving EC2 instance out of Standby: " + IID)
+                result["Activities"] = [row]
+                return result
             if verb == "get-object":
-                return {"admitted": True}
+                return live.load("edges-" + live.BOX + ".json")
             if verb == "start-session":
                 params = json.loads(args[args.index("--parameters") + 1])
                 command = params["command"][0]
@@ -1391,7 +1583,7 @@ class AdapterTests(unittest.TestCase):
                 self.assertIn("/opt/carlos/carlos system", command)
                 self.assertNotIn("systemctl", command)
                 nonce = roll.re.search(r"([0-9a-f]{32}):BEGIN", command)[1]
-                return "Starting session\n" + nonce + ":BEGIN\n{}\n" + nonce + ":END:0\nExiting session\n"
+                return "Starting session\n" + live.frame().replace(live.NONCE, nonce) + "Exiting session\n"
             return {}
 
         with patch.object(adapter, "invoke", side_effect=invoke):
@@ -1737,7 +1929,7 @@ class SimulationState:
         assert path is self.observation
         c = self.sim.c
         return dict(v=1, group_arn=c["group_arn"], hook=c["hook"],
-                    template={"LaunchTemplateId": "lt-example", "Version": "1"}, documented_no_hook=True)
+                    template=self.sim.fake.perform("group", {})["template"], documented_no_hook=True)
 
     def write(self, path, value):
         assert path is self.blocked

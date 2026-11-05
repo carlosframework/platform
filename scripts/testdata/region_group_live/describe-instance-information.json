@@ -1,0 +1,34 @@
+{
+    "InstanceInformationList": [
+        {
+            "InstanceId": "i-0fedcba9876543210",
+            "PingStatus": "Online",
+            "LastPingDateTime": "2026-11-05T16:51:58.198000+01:00",
+            "AgentVersion": "3.3.5708.0",
+            "IsLatestVersion": true,
+            "PlatformType": "Linux",
+            "PlatformName": "Debian GNU/Linux",
+            "PlatformVersion": "13",
+            "ResourceType": "EC2Instance",
+            "IPAddress": "192.0.2.11",
+            "ComputerName": "example-peer",
+            "SourceId": "i-0fedcba9876543210",
+            "SourceType": "AWS::EC2::Instance"
+        },
+        {
+            "InstanceId": "i-0123456789abcdef0",
+            "PingStatus": "Online",
+            "LastPingDateTime": "2026-11-05T16:49:17.118000+01:00",
+            "AgentVersion": "3.3.5708.0",
+            "IsLatestVersion": true,
+            "PlatformType": "Linux",
+            "PlatformName": "Debian GNU/Linux",
+            "PlatformVersion": "13",
+            "ResourceType": "EC2Instance",
+            "IPAddress": "192.0.2.10",
+            "ComputerName": "example-member",
+            "SourceId": "i-0123456789abcdef0",
+            "SourceType": "AWS::EC2::Instance"
+        }
+    ]
+}
