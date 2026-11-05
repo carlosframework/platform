@@ -1,6 +1,6 @@
 """Offline witnesses for the attended group maintenance transaction."""
 import copy
-from contextlib import closing
+from contextlib import closing, redirect_stderr, redirect_stdout
 import importlib.util
 import io
 import json
@@ -283,6 +283,176 @@ class Fake:
                     s["health"].update(state="unhealthy", code=503)
                 return {}
         raise AssertionError((op, a))
+
+
+class CLIHarness:
+    def setUp(self):
+        base = os.environ.get("TMPDIR") or str(Path.home() / ".cache")
+        tmp = tempfile.TemporaryDirectory(prefix="region-argv-", dir=base)
+        self.addCleanup(tmp.cleanup)
+        self.config = test_config(tmp.name)
+        self.config["document"] = "example-document"
+        self.config_path = Path(tmp.name) / "config.json"
+        self.config_path.write_text(json.dumps(self.config))
+        self.store = self.roll_module.State(self.config, owner=os.getuid())
+        self.fake = Fake(self.config)
+        self.fake.now = time.time()
+        self.fake.boxes = {iid: self.fake.box(iid) for iid in (IID, PEER)}
+        self.fake.published = {iid: self.fake.now - 5 for iid in (IID, PEER)}
+        self.template = self.fake.fixture("describe-auto-scaling-groups.json")["AutoScalingGroups"][0]["LaunchTemplate"]
+        self.calls = []
+        self.stdout, self.stderr = io.StringIO(), io.StringIO()
+
+    def invoke(self, adapter, service, verb, args, **kwargs):
+        self.assertEqual(adapter.c, self.config)
+        self.calls.append((service, verb, copy.deepcopy(args), kwargs))
+        if (service, verb) == ("ssm", "start-session"):
+            iid = args[1]
+            self.assertIn(iid, (IID, PEER))
+            self.assertEqual(args[:4], ["--target", iid, "--document-name", "example-document"])
+            self.assertEqual(args[4], "--parameters")
+            self.assertEqual(len(args), 6)
+            command = json.loads(args[5])["command"][0]
+            nonce = re.search(r"([0-9a-f]{32}):BEGIN", command)[1]
+            if "group-maintenance prepare " in command:
+                self.assertEqual(iid, IID)
+                self.assertIn("group-maintenance prepare --sha256 " + NEW, shlex.split(command)[-1])
+                self.assertEqual(kwargs, dict(timeout=360, raw=True))
+                raise self.roll_module.Refusal(self.roll_module.TEXT["api"])
+            self.assertIn("group-maintenance status); result=$?;", shlex.split(command)[-1])
+            self.assertEqual(kwargs, dict(timeout=15, raw=True))
+            return live.frame().replace(live.NONCE, nonce).replace(
+                live.frame().splitlines()[1], json.dumps(self.fake.boxes[iid]))
+        if (service, verb) == ("autoscaling", "update-auto-scaling-group"):
+            self.assertEqual(args, ["--auto-scaling-group-name", self.config["group"], "--min-size", "1"])
+            raise self.roll_module.Refusal(self.roll_module.TEXT["api"])
+        self.assertIn((service, verb), {
+            ("autoscaling", "describe-auto-scaling-groups"),
+            ("autoscaling", "describe-auto-scaling-instances"),
+            ("autoscaling", "describe-lifecycle-hooks"),
+            ("autoscaling", "describe-scaling-activities"),
+            ("elbv2", "describe-target-health"),
+            ("ssm", "describe-instance-information"),
+            ("s3api", "get-object"),
+        })
+        return self.fake.invoke(service, verb, args, **kwargs)
+
+    def cli(self, *args):
+        state_class = self.roll_module.State
+        with patch.object(self.roll_module.os, "geteuid", return_value=0), \
+                patch.object(self.roll_module, "State", side_effect=lambda c, **kw:
+                             state_class(c, owner=os.getuid(), **kw)), \
+                patch.object(self.roll_module.AWS, "invoke", autospec=True, side_effect=self.invoke), \
+                redirect_stdout(self.stdout), redirect_stderr(self.stderr):
+            return self.entry.main(["--config", str(self.config_path),
+                                    "--attended-by", "argv operator", *args])
+
+    def seed(self, kind="roll", validated=True):
+        tx = "probe-argv-test" if kind == "probe" else "argv-test"
+        with self.store.lock(), closing(self.store.create(dict(
+                kind=kind, transaction=tx, config=self.config, iid=IID,
+                new=NEW, attended_by="argv operator"))) as journal:
+            if validated:
+                status = self.fake.boxes[IID]
+                journal.add("validated", old=OLD, new=OLD if kind == "probe" else NEW,
+                            n=2, members=sorted((IID, PEER)), template=self.template,
+                            original_process=status["edge"]["identity"],
+                            identity={k: status[k] for k in
+                                      ("iid", "boot_id", "account", "region", "group", "config_digest", "box_ref")})
+        return tx
+
+    def assert_first_group(self):
+        self.assertEqual(self.calls[0], ("autoscaling", "describe-auto-scaling-groups",
+            ["--auto-scaling-group-names", self.config["group"]], {}))
+
+    def assert_refusal(self, reason):
+        self.assertEqual(self.stderr.getvalue(),
+                         self.roll_module.TEXT["refused"].format(reason=self.roll_module.TEXT[reason]) + "\n")
+
+
+class RollArgvTests(CLIHarness, unittest.TestCase):
+    roll_module = entry = roll
+
+    def setUp(self):
+        super().setUp()
+        with self.store.lock():
+            self.store.write(self.store.observation, dict(v=1, group_arn=self.config["group_arn"],
+                hook=self.config["hook"], template=self.template, documented_no_hook=True))
+
+    def test_plan(self):
+        self.assertEqual(self.cli("plan", "--member", IID, "--to-sha256", NEW), 0)
+        self.assert_first_group()
+        self.assertEqual(self.stderr.getvalue(), "")
+        paths = list(self.store.directory.glob("plan-*.log"))
+        self.assertEqual(len(paths), 1)
+        with closing(roll.Journal(paths[0], os.getuid(), readonly=True)) as journal:
+            self.assertEqual(journal.last("done")["refusals"], [])
+            self.assertEqual(journal.events[0]["attended_by"], "argv operator")
+
+    def check_roll(self, transaction=None):
+        args = ["roll", "--member", IID, "--to-sha256", NEW]
+        if transaction is not None:
+            args += ["--transaction", transaction]
+        self.assertEqual(self.cli(*args), 1)
+        self.assert_first_group()
+        self.assert_refusal("api")
+        tx = self.store.active_id()
+        if transaction is None:
+            self.assertRegex(tx, r"^[0-9a-f]{32}$")
+        else:
+            self.assertEqual(tx, transaction)
+        with closing(self.store.load(tx, readonly=True)) as journal:
+            self.assertEqual(journal.events[0]["iid"], IID)
+            self.assertEqual(journal.events[0]["new"], NEW)
+            self.assertEqual(journal.events[0]["attended_by"], "argv operator")
+            self.assertIsNotNone(journal.last("validated"))
+            self.assertEqual(journal.last("intent")["args"], dict(iid=IID, verb="prepare", sha256=NEW))
+
+    def test_roll_generated_transaction(self):
+        self.check_roll()
+
+    def test_roll_chosen_transaction(self):
+        self.check_roll("B6_fault-2026_11_05")
+
+    def test_resume(self):
+        tx = self.seed()
+        self.assertEqual(self.cli("resume", "--transaction", tx), 1)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0][:2], ("ssm", "start-session"))
+        self.assert_refusal("api")
+
+    def test_status(self):
+        tx = self.seed()
+        before = {p.name: p.read_bytes() for p in self.store.directory.iterdir()}
+        with self.store.lock():
+            self.assertEqual(self.cli("status", "--transaction", tx), 0)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.stderr.getvalue(), "")
+        status = json.loads(self.stdout.getvalue())
+        self.assertEqual((status["transaction"], status["iid"], status["new_sha256"]), (tx, IID, NEW))
+        self.assertEqual(before, {p.name: p.read_bytes() for p in self.store.directory.iterdir()})
+
+    def test_return(self):
+        tx = self.seed()
+        self.assertEqual(self.cli("return", "--transaction", tx), 1)
+        self.assert_first_group()
+        self.assert_refusal("return_intent")
+
+    def test_rollback(self):
+        tx = self.seed()
+        self.assertEqual(self.cli("rollback", "--member", IID, "--transaction", tx), 1)
+        self.assertEqual(self.calls[0][:2], ("ssm", "start-session"))
+        self.assert_refusal("held")
+
+    def test_abandon(self):
+        tx = self.seed(validated=False)
+        self.assertEqual(self.cli("abandon", "--transaction", tx), 0)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.stderr.getvalue(), "")
+        self.assertIsNone(self.store.active_id())
+        with closing(self.store.load(tx, readonly=True)) as journal:
+            self.assertEqual(journal.last("done")["outcome"], "abandoned")
+            self.assertEqual(journal.last("abandoned")["attended_by"], "argv operator")
 
 
 class StandbyTests(unittest.TestCase):

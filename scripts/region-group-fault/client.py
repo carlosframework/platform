@@ -30,12 +30,12 @@ def result(output, nonce):
     return rows[0][0]
 
 
-def send(config, iid, verb, **fields):
+def send(config, target, verb, **fields):
     nonce = uuid.uuid4().hex
     cmd = command(verb, nonce, **fields)
     adapter = frames.roll.AWS(config)
     try:
-        output = adapter.invoke('ssm', 'start-session', ['--target', iid,
+        output = adapter.invoke('ssm', 'start-session', ['--target', target,
             '--document-name', config['document'], '--parameters', json.dumps({'command': [cmd]})],
             timeout=120, raw=True)
     except BaseException:

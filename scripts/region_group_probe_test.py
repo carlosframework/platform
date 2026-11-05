@@ -11,9 +11,9 @@ import textwrap
 import sys
 import unittest
 from unittest.mock import patch
-from contextlib import redirect_stdout, redirect_stderr
+from contextlib import closing, redirect_stdout, redirect_stderr
 
-from scripts.region_group_roll_test import Fake, Death, IID, PEER, OLD, NEW, test_config
+from scripts.region_group_roll_test import CLIHarness, Fake, Death, IID, PEER, OLD, NEW, test_config
 
 SPEC = importlib.util.spec_from_file_location(
     "region_group_probe", Path(__file__).with_name("region-group-probe.py"))
@@ -39,6 +39,55 @@ class ProbeFake(Fake):
             if type(exc).__name__ == "Refusal":
                 raise roll.Refusal(str(exc)) from exc
             raise
+
+
+class ProbeArgvTests(CLIHarness, unittest.TestCase):
+    roll_module = roll
+    entry = probe
+
+    def assert_minimum_refused(self, tx):
+        self.assert_first_group()
+        self.assert_refusal("api")
+        self.assertEqual(self.calls[-1][:2], ("autoscaling", "update-auto-scaling-group"))
+        with closing(self.store.load(tx, readonly=True)) as journal:
+            self.assertEqual(journal.events[0]["iid"], IID)
+            self.assertEqual(journal.events[0]["header"]["kind"], "probe")
+            self.assertEqual(journal.events[0]["attended_by"], "argv operator")
+            self.assertEqual(journal.last("intent")["args"], {"value": 1})
+            self.assertEqual(journal.last("validated")["old"], OLD)
+
+    def test_probe(self):
+        self.assertEqual(self.cli("probe", "--member", IID), 1)
+        tx = self.store.active_id()
+        self.assertRegex(tx, r"^probe-[0-9a-f]{32}$")
+        self.assert_minimum_refused(tx)
+
+    def test_resume(self):
+        tx = self.seed(kind="probe")
+        self.assertEqual(self.cli("resume", "--transaction", tx), 1)
+        self.assert_minimum_refused(tx)
+
+    def test_status(self):
+        tx = self.seed(kind="probe")
+        before = {p.name: p.read_bytes() for p in self.store.directory.iterdir()}
+        with self.store.lock():
+            self.assertEqual(self.cli("status", "--transaction", tx), 0)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.stderr.getvalue(), "")
+        status = json.loads(self.stdout.getvalue())
+        self.assertEqual((status["transaction"], status["iid"], status["new_sha256"]), (tx, IID, OLD))
+        self.assertEqual(before, {p.name: p.read_bytes() for p in self.store.directory.iterdir()})
+
+    def test_abandon(self):
+        tx = self.seed(kind="probe", validated=False)
+        self.assertEqual(self.cli("abandon", "--transaction", tx), 0)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.stderr.getvalue(), "")
+        self.assertIsNone(self.store.active_id())
+        with closing(self.store.load(tx, readonly=True)) as journal:
+            self.assertEqual(journal.last("done")["outcome"], "abandoned")
+            self.assertEqual(journal.last("abandoned")["attended_by"], "argv operator")
+        self.assertIn(roll.TEXT["abandoned"], self.stdout.getvalue())
 
 
 class ProbeTests(unittest.TestCase):

@@ -528,6 +528,120 @@ class StaticTests(unittest.TestCase):
             client.result(nonce + ':BEGIN\n{}\n' + nonce + ':END:1\n', nonce)
 
 
+class ClientArgvTests(unittest.TestCase):
+    def setUp(self):
+        base = os.environ.get('TMPDIR') or str(Path.home() / '.cache')
+        tmp = tempfile.TemporaryDirectory(prefix='fault-argv-', dir=base)
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.calls = self.root / 'calls.jsonl'
+        (self.root / 'frame.txt').write_text(live.frame())
+        aws = self.root / 'aws'
+        aws.write_text('#!' + sys.executable + '\n' + '''import os, pathlib, sys
+os.execv(str(pathlib.Path(__file__).with_name('session-manager-plugin')), sys.argv)
+''')
+        plugin = self.root / 'session-manager-plugin'
+        plugin.write_text('#!' + sys.executable + '\n' + r'''import json, pathlib, re, sys
+root = pathlib.Path(__file__).parent
+args = sys.argv[1:]
+with (root / 'calls.jsonl').open('a') as out:
+    out.write(json.dumps(args) + '\n')
+assert args[12:14] == ['ssm', 'start-session'], args
+command = json.loads(args[args.index('--parameters') + 1])['command'][0]
+nonce = re.search(r'([0-9a-f]{32}):BEGIN', command)[1]
+print((root / 'frame.txt').read_text().replace('0' * 32, nonce), end='')
+''')
+        aws.chmod(0o700)
+        plugin.chmod(0o700)
+        # A closed PATH cannot fall through to a real AWS CLI or plugin.
+        self.env = dict(os.environ, PATH=str(self.root), PYTHONDONTWRITEBYTECODE='1')
+        # -I omits the script directory; restore only that trusted path, as
+        # Python does for the card's ordinary script invocation.
+        launcher = ('import pathlib, runpy, sys; '
+                    'sys.argv = sys.argv[1:]; '
+                    'sys.path.insert(0, str(pathlib.Path(sys.argv[0]).parent)); '
+                    'runpy.run_path(sys.argv[0], run_name="__main__")')
+        self.argv = [sys.executable, '-I', '-B', '-c', launcher, str(DIR / 'client.py'),
+                     '--profile', 'example', '--region', 'eu-west-1',
+                     '--document', 'example-document', '--target', IID]
+        self.grammar = pattern(hashlib.sha256(bundle.build()).hexdigest())
+
+    def check_verb(self, verb, dry_run=False):
+        args = ARGS if verb in {'arm-fault', 'arm-pause', 'fault-now'} else []
+        result = subprocess.run(self.argv + [verb, *args] + (['--dry-run'] if dry_run else []),
+                                env=self.env, cwd=self.root, capture_output=True,
+                                text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, '')
+        if dry_run:
+            self.assertFalse(self.calls.exists())
+            command = result.stdout.rstrip('\n')
+        else:
+            self.assertEqual(result.stdout, live.frame().splitlines()[1] + '\n')
+            calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
+            self.assertEqual(len(calls), 1)
+            call = calls[0]
+            self.assertEqual(call[:14], ['--profile', 'example', '--region', 'eu-west-1',
+                '--output', 'json', '--no-cli-pager', '--no-paginate',
+                '--cli-connect-timeout', '2', '--cli-read-timeout', '2', 'ssm', 'start-session'])
+            self.assertEqual(call[14:18], ['--target', IID, '--document-name', 'example-document'])
+            self.assertEqual(call[18], '--parameters')
+            self.assertEqual(len(call), 20)
+            parameters = json.loads(call[19])
+            self.assertEqual(list(parameters), ['command'])
+            self.assertEqual(len(parameters['command']), 1)
+            command = parameters['command'][0]
+        self.assertIsNotNone(self.grammar.fullmatch(command), command[:200])
+        self.assertIsNone(pattern().fullmatch(command))
+        inner = '/bin/sh /usr/local/lib/carlos-p3b2-fault/fault.sh ' + verb
+        if args:
+            inner += ' ' + ' '.join(args)
+        self.assertIn(inner + '); result=$?;', shlex.split(command)[-1])
+
+    def test_install(self):
+        self.check_verb('install')
+
+    def test_status(self):
+        self.check_verb('status')
+
+    def test_arm_fault(self):
+        self.check_verb('arm-fault')
+
+    def test_arm_pause(self):
+        self.check_verb('arm-pause')
+
+    def test_fault_now(self):
+        self.check_verb('fault-now')
+
+    def test_disarm(self):
+        self.check_verb('disarm')
+
+    def test_remove(self):
+        self.check_verb('remove')
+
+    def test_uninstall(self):
+        self.check_verb('uninstall')
+
+    def test_every_verb_dry_run(self):
+        for verb in ('install', 'status', 'arm-fault', 'arm-pause', 'fault-now',
+                     'disarm', 'remove', 'uninstall'):
+            with self.subTest(verb=verb):
+                self.check_verb(verb, dry_run=True)
+
+    def test_target_must_match_iid(self):
+        for verb in ('arm-fault', 'arm-pause', 'fault-now'):
+            for dry_run in (False, True):
+                with self.subTest(verb=verb, dry_run=dry_run):
+                    args = ['--iid', 'i-11111111111111111', *ARGS[2:]]
+                    result = subprocess.run(self.argv + [verb, *args] +
+                        (['--dry-run'] if dry_run else []), env=self.env, cwd=self.root,
+                        capture_output=True, text=True, timeout=15)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertEqual(result.stdout, '')
+                    self.assertIn(client.TEXT['required'], result.stderr)
+                    self.assertFalse(self.calls.exists())
+
+
 class ClientFixtureTests(unittest.TestCase):
     def test_client_parses_live_frame_and_refuses_nonzero_or_missing_end(self):
         raw = live.frame()
