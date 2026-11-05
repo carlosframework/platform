@@ -480,11 +480,12 @@ func serve() {
 		log.Fatalf("%v: %v", console.DemoConfigError(), err)
 	}
 	cfg := console.Config{
-		Demo:     demoConfig,
-		Origin:   origin,
-		Keymail:  envOr("CONSOLE_KEYMAIL", "https://keymail.dev"),
-		Registry: envOr("CARLOS_REGISTRY", "/data/registry.db"),
-		Releases: rel,
+		DemoAPIOrigin: os.Getenv("CONSOLE_DEMO_API_ORIGIN"),
+		Demo:          demoConfig,
+		Origin:        origin,
+		Keymail:       envOr("CONSOLE_KEYMAIL", "https://keymail.dev"),
+		Registry:      envOr("CARLOS_REGISTRY", "/data/registry.db"),
+		Releases:      rel,
 		// The deployment bucket's NAME, from the same variable openStore()
 		// opens it with — /fleet/architecture draws the box -> bucket edge
 		// from it. Empty on a CARLOS_DEPLOYMENT_DIR deployment, which

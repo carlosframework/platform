@@ -175,3 +175,34 @@ func TestDepartureHostEnvRejectsUnsafeBindings(t *testing.T) {
 		t.Fatal("JSON exception escaped its key")
 	}
 }
+
+func TestDemoAPIHostEnvWrite(t *testing.T) {
+	root := withHostEnvRoot(t)
+	for _, present := range []bool{true, false} {
+		env := today()
+		if present {
+			env["CARLOS_DEMO_API_ORIGIN"] = "https://example.com"
+			env["CARLOS_DEMO_API_CONSOLE_ORIGIN"] = "https://console.example.com"
+		}
+		body, err := Render(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writeHostEnv(root, body); err != nil {
+			t.Fatal(err)
+		}
+		body, err = os.ReadFile(filepath.Join(root, "etc", "carlos", "host.env"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := Parse(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, k := range []string{"CARLOS_DEMO_API_ORIGIN", "CARLOS_DEMO_API_CONSOLE_ORIGIN"} {
+			if got[k] != env[k] {
+				t.Errorf("write round trip lost %s", k)
+			}
+		}
+	}
+}

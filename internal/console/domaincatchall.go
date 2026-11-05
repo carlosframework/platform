@@ -73,7 +73,7 @@ func (s *Server) catchallParentRefused(parent, account string) bool {
 	if under(s.cfg.AppsDomain) {
 		return true
 	}
-	entries := slices.Concat(s.consoleHosts(), s.reservedDomains(false), s.platformDomains(false))
+	entries := slices.Concat(s.consoleHosts(), s.reservedDomains(false), s.platformDomains(false), []string{strings.TrimPrefix(s.cfg.DemoAPIOrigin, "https://")})
 	return slices.ContainsFunc(entries, under)
 }
 

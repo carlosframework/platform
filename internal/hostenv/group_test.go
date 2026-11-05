@@ -122,3 +122,38 @@ func TestGroupBootRequestBudgetSSM(t *testing.T) {
 		})
 	}
 }
+
+func TestDemoAPIHostEnvGroup(t *testing.T) {
+	for _, present := range []bool{false, true} {
+		c, env := groupEnvFixture()
+		c.QueueURL = "group-queue"
+		if present {
+			env["CARLOS_DEMO_API_ORIGIN"] = "https://example.com"
+			env["CARLOS_DEMO_API_CONSOLE_ORIGIN"] = "https://console.example.com"
+		}
+		p := &fakeParams{vals: map[string]string{}}
+		shared, regional := Split(env)
+		for scope, values := range map[string]map[string]string{SharedScope: shared, c.Region: regional} {
+			prefix, err := Prefix(c.Deployment, scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for k, v := range values {
+				p.vals[prefix+k] = v
+			}
+		}
+		body, err := FetchGroup(t.Context(), p, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := Parse(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, k := range []string{"CARLOS_DEMO_API_ORIGIN", "CARLOS_DEMO_API_CONSOLE_ORIGIN"} {
+			if got[k] != env[k] {
+				t.Errorf("group round trip lost %s", k)
+			}
+		}
+	}
+}

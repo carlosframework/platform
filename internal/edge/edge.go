@@ -125,6 +125,7 @@ type Edge struct {
 	demoTrafficOnce  sync.Once
 	demoBox          string
 	demoReportOrigin string
+	demoAPIAlias     demoAPIAliasConfig
 	demo             demo.Config
 	demoNames        atomic.Pointer[map[string]bool] // includes marked routes refused by reload
 	devbox           bool                            // installs front-door proxy hooks on every reload
@@ -502,8 +503,9 @@ func WithEdgeDoor(path, publicAddr string) RunOption {
 // upstream is one served host: the handler for its backend, plus — when the
 // activator manages it — the route itself, so a request can trigger the wake.
 type upstream struct {
-	proxy http.Handler
-	route registry.Route
+	demoAPIProxy http.Handler
+	proxy        http.Handler
+	route        registry.Route
 	// hibernating marks an activator-managed instance: the edge itself knows
 	// whether its process is live (it's the edge's child), so "dead backend"
 	// detection is the activator's state table, not a failed dial.
@@ -573,7 +575,11 @@ func New(reg *registry.Registry, act Activator) (*Edge, error) {
 // newEdge is New with the local-upstream hold settings given, so a test can
 // shorten or turn off a hold on its own Edge without touching a global.
 func newEdge(reg *registry.Registry, act Activator, hold localHold) (*Edge, error) {
-	e := &Edge{demoReportOrigin: os.Getenv("CARLOS_DEMO_CONSOLE_URL"), demo: demoEdgeConfig(), reg: reg, act: act, hold: hold, gate: gate.New(), probers: newProberSet(hold), gzipOn: gzipEnabled(), guard: guardModeFromEnv(os.Getenv), steeringHost: steeringProbeHostFromEnv(), appsDomain: appsDomainFromEnv(),
+	demoAPI, err := parseDemoAPIAliasConfig(os.Getenv)
+	if err != nil {
+		return nil, err
+	}
+	e := &Edge{demoAPIAlias: demoAPI, demoReportOrigin: os.Getenv("CARLOS_DEMO_CONSOLE_URL"), demo: demoEdgeConfig(), reg: reg, act: act, hold: hold, gate: gate.New(), probers: newProberSet(hold), gzipOn: gzipEnabled(), guard: guardModeFromEnv(os.Getenv), steeringHost: steeringProbeHostFromEnv(), appsDomain: appsDomainFromEnv(),
 		lbHealth: lbHealthFromEnv(os.Getenv, act), rateMode: rateModeFromEnv(), rateLimiter: ratelimit.NewLimiter(time.Now, 100_000),
 		planLimiter: ratelimit.NewLimiter(time.Now, 100_000), burst: newBurstLimiter(time.Now), notices: newBurstNotices(),
 		held: newHeldSet(DefaultHeldConfig)}
@@ -1171,7 +1177,11 @@ func (e *Edge) Reload() error {
 		// writes through assetInformationalScrub, which strips it there.
 		// Wrapping the handler covers each way the proxy is reached: the
 		// ordinary path, the upgrade branch, the activator and a fill.
+		var demoAPIProxy http.Handler
 		if p, ok := proxy.(*httputil.ReverseProxy); ok {
+			if e.demoAPIAlias.ConsoleOrigin == "https://"+t.Host && demoAPIConsoleEligible(t.Host, upstream{route: t, viaTunnel: viaTunnel}) {
+				demoAPIProxy = newDemoAPIProxy(p, t.Version)
+			}
 			if t.IsDemo() {
 				p = e.demoProxy(p, t)
 			}
@@ -1247,7 +1257,7 @@ func (e *Edge) Reload() error {
 				"route %s is a hibernating instance but this box has no activator, so nothing here will create %s or start its process. If this box runs `carlos agent`, set CARLOS_HIBERNATE_BUCKET in /etc/carlos/host.env and restart carlos-edge; `carlos edge` on its own never runs instances.",
 				t.Host, t.Socket))
 		}
-		m[t.Host] = upstream{proxy: proxy, route: t, hibernating: hib, viaTunnel: viaTunnel, genManaged: genManaged,
+		m[t.Host] = upstream{demoAPIProxy: demoAPIProxy, proxy: proxy, route: t, hibernating: hib, viaTunnel: viaTunnel, genManaged: genManaged,
 			rate: e.parseRateSettings(t), tenancy: ten}
 	}
 	// Path routes, folded BEFORE aliases so an alias of a prefix-routed
@@ -1980,6 +1990,14 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	//
 	// On a request carrying no X-Carlos-Hop this is one Header.Get and
 	// nothing else.
+	// The selected API has no unsigned-hop rollout fallback. Inspect shape
+	// before acceptHop scrubs the headers, without changing ordinary hops.
+	demoHopPresent, demoHopWellFormed := hopPresent, true
+	if e.demoAPIAlias.Origin != "" {
+		markers, proofs := r.Header.Values(hopHeader), r.Header.Values(hopAuthHeader)
+		demoHopPresent = len(markers) != 0 || len(proofs) != 0
+		demoHopWellFormed = !demoHopPresent || (len(markers) == 1 && markers[0] == "1" && len(proofs) == 1 && proofs[0] != "")
+	}
 	r, hopped := e.acceptHop(r, host)
 	// A probe-burst notice from another edge (burst_notice.go) is answered
 	// here, ahead of every route, so it never reaches a tenant's app. Only a
@@ -2006,6 +2024,9 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r.Header.Del(tunnelclient.UpgradeHeader)
 	replicaProbe := replicaProbeAuthenticated(r) && !isDoor && !hopPresent
 	r.Header.Del(tunnelclient.ReplicaProbeHeader)
+	if e.serveDemoAPIAlias(w, r, host, hopped && demoHopWellFormed, demoHopPresent) {
+		return
+	}
 	up, ok := e.lookupUpstreamPath(host, r.URL.Path)
 	// Recheck the selected row: reload may have published since entry, and
 	// no marked route may enter ordinary dispatch even outside the demo zone.
@@ -4493,7 +4514,7 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	// injects the hibernation activator (edge + activator in one process).
 	e, err := New(reg, act)
 	if err != nil {
-		log.Fatalf("edge: load routes: %v", err)
+		log.Fatalf("edge: initialize: %v", err)
 	}
 	defer e.stopReplicaProbes()
 	for _, opt := range opts {

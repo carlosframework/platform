@@ -92,6 +92,9 @@ func (s *Server) domainHostPolicy(host, account string) hostPolicy {
 	if domains.HostDenied(host, s.reservedDomains(allowed)) {
 		return hostReserved
 	}
+	if s.cfg.DemoAPIOrigin != "" && host == strings.TrimPrefix(s.cfg.DemoAPIOrigin, "https://") {
+		return hostPlatform
+	}
 	if domains.HostDenied(host, s.platformDomains(allowed)) {
 		return hostPlatform
 	}

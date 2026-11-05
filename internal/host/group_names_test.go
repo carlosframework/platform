@@ -365,8 +365,9 @@ var groupNameProducerInventory = map[string]string{
 	"../edge/assetcatch.go:*Edge.AssetOwners":      "2b9ce5620a6defa16f12cb38d389ac59aa594049d37d84746f0a76419ab05b5f",
 	"../edge/assetcatch.go:*Edge.serveAssetFar":    "7d358ec272ae74c05764504550bad461096a09d0bfcc108dcbe5485f8f68d643",
 	// Demo protections wrap existing proxies and retain refusal-only names.
-	// They do not derive or publish a new group-name class.
-	"../edge/edge.go:*Edge.Reload":                        "1030be6dfba6a0737bc47a41d465376a03e5b3cd552dbbdb9026a1c60151d1b2",
+	// They do not derive or publish a new group-name class. The site demo API
+	// proxy is built over an existing exact console row and publishes no name.
+	"../edge/edge.go:*Edge.Reload":                        "0bb4a15d656cc7428b47ea3debfa33e29c311d6db1fabb03785e0d37c3b21c8e",
 	"../edge/platformalias.go:PlatformAliasFold":          "a18e4963cf88320ef3fb94b666b02838dc12cc3e9b2df3f2cbe2576ca682735f",
 	"../edge/regional.go:*Edge.foldRegional":              "b413fad6a8e17530ce0e99c79c521e0a6782b82c04d61d256442b8defe6a427b",
 	"../provision/forward.go:forwardRowFor":               "e7294d6a3c96e51646257200f5cedb26aaf491afea23be3d943b3e3f742c4db4",

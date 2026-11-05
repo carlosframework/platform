@@ -563,10 +563,11 @@ type Config struct {
 	// SeedData is the home region's data bucket, where seeds/ lives (the
 	// bucket HibernateBucket names, at its root). nil: the seed doors
 	// answer 503.
-	SeedData   release.Store
-	DBVersions lease.VersionedStore
-	Origin     string // the console's public origin — the OAuth client_id
-	Keymail    string // keymail base URL
+	SeedData      release.Store
+	DBVersions    lease.VersionedStore
+	Origin        string // the console's public origin — the OAuth client_id
+	DemoAPIOrigin string // optional public site origin for agent demo API links
+	Keymail       string // keymail base URL
 	// Registry is the path to the platform registry DB. Read-mostly (routes,
 	// domains, alerts), but fleets.go's fleet/box/placement doors (customer
 	// fleets plan, Task 7) genuinely write through it via openRegistry
@@ -1747,6 +1748,11 @@ func normalizeDelegationZone(raw string) string {
 // NewServer wires a server over an opened Store, loading (or minting) the
 // console's Keymail signing key.
 func NewServer(cfg Config, st *Store) (*Server, error) {
+	demoAPIOrigin, err := validateDemoAPIOrigin(cfg.DemoAPIOrigin)
+	if err != nil {
+		return nil, err
+	}
+	cfg.DemoAPIOrigin = demoAPIOrigin
 	if err := validateDemoConfig(cfg, st); err != nil {
 		return nil, err
 	}

@@ -304,6 +304,15 @@ func demoError(w http.ResponseWriter, err error) {
 }
 
 func (s *Server) handleDemoPublish(w http.ResponseWriter, r *http.Request) {
+	if !s.requireDemoAPIProof(w, r) {
+		return
+	}
+	clientIP := func() string { return s.clientIP(r) }
+	if s.cfg.DemoAPIOrigin != "" {
+		// Uploads can outlive the proof. Keep attribution fixed after admission.
+		ip := s.clientIP(r)
+		clientIP = func() string { return ip }
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	if !s.cfg.Demo.Enabled {
 		http.NotFound(w, r)
@@ -368,7 +377,7 @@ func (s *Server) handleDemoPublish(w http.ResponseWriter, r *http.Request) {
 			demoError(w, err)
 			return
 		}
-		if err := s.store.CheckDemoCreateBudget(r.Context(), s.clientIP(r), time.Now(), s.cfg.Demo); err != nil {
+		if err := s.store.CheckDemoCreateBudget(r.Context(), clientIP(), time.Now(), s.cfg.Demo); err != nil {
 			demoError(w, err)
 			return
 		}
@@ -380,7 +389,7 @@ func (s *Server) handleDemoPublish(w http.ResponseWriter, r *http.Request) {
 			demoError(w, err)
 			return
 		}
-		err = s.store.SpendDemoCreate(r.Context(), s.clientIP(r), time.Now(), s.cfg.Demo)
+		err = s.store.SpendDemoCreate(r.Context(), clientIP(), time.Now(), s.cfg.Demo)
 	}
 	if err != nil {
 		demoError(w, err)
@@ -433,7 +442,7 @@ func (s *Server) handleDemoPublish(w http.ResponseWriter, r *http.Request) {
 	var identity demo.Identity
 	if update == nil {
 		sum := sha256.Sum256(src.Archive)
-		in := DemoAdmission{Config: s.cfg.Demo, IP: s.clientIP(r), Now: time.Now(), SourceSHA256: sum, Client: r.Header.Get("X-Carlos-Client")}
+		in := DemoAdmission{Config: s.cfg.Demo, IP: clientIP(), Now: time.Now(), SourceSHA256: sum, Client: r.Header.Get("X-Carlos-Client")}
 		in.job = func(ctx context.Context, tx *sql.Tx, d DemoRow, life AppLife) error {
 			expiresAt = life.ExpiresAt
 			_, err := s.insertDemoJob(ctx, tx, d, life, src)
@@ -452,7 +461,7 @@ func (s *Server) handleDemoPublish(w http.ResponseWriter, r *http.Request) {
 		demoError(w, err)
 		return
 	}
-	response := map[string]any{"jobId": job.ID, "name": row.Name, "statusUrl": strings.TrimRight(s.cfg.Origin, "/") + "/api/demo/jobs/" + job.ID, "expiresAt": expiresAt}
+	response := map[string]any{"jobId": job.ID, "name": row.Name, "statusUrl": strings.TrimRight(s.demoAPIOrigin(), "/") + "/api/demo/jobs/" + job.ID, "expiresAt": expiresAt}
 	if update == nil {
 		response["claimAvailable"] = false
 		response["claimToken"] = identity.Token
@@ -512,6 +521,9 @@ func (l *demoStatusLimiter) allow(ip string, now time.Time) bool {
 	return true
 }
 func (s *Server) handleDemoStatus(w http.ResponseWriter, r *http.Request) {
+	if !s.requireDemoAPIProof(w, r) {
+		return
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Retry-After", "2")
 	ip, err := demo.CanonicalIP(s.clientIP(r))

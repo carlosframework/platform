@@ -445,3 +445,30 @@ func TestStatusNameRegionIsAllowed(t *testing.T) {
 		t.Fatal("STATUS_NAME_REGION is not allowed in host.env")
 	}
 }
+
+func TestDemoAPIHostEnv(t *testing.T) {
+	for _, present := range []bool{false, true} {
+		env := today()
+		if present {
+			env["CARLOS_DEMO_API_ORIGIN"] = "https://example.com"
+			env["CARLOS_DEMO_API_CONSOLE_ORIGIN"] = "https://console.example.com"
+		}
+		p := &fakeParams{vals: map[string]string{}}
+		if _, err := Seed(t.Context(), p, "shop", "ie", env); err != nil {
+			t.Fatal(err)
+		}
+		body, err := Fetch(t.Context(), p, "shop", "ie")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := Parse(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, k := range []string{"CARLOS_DEMO_API_ORIGIN", "CARLOS_DEMO_API_CONSOLE_ORIGIN"} {
+			if got[k] != env[k] {
+				t.Errorf("round trip lost %s", k)
+			}
+		}
+	}
+}
