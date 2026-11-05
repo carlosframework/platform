@@ -138,6 +138,20 @@ access keys, profile selection and endpoint overrides from child commands.
 
 ## Refusal and recovery
 
+If a transaction's member has been lost, use `close-lost --transaction '<id>'`
+with the script that created its journal: `region-group-roll.py` for a roll
+or `region-group-probe.py` for a probe. Under the group lock, it requires an
+active, unfinished journal and fresh reads proving that the member is absent
+from the exact group ARN and is terminated or not found in EC2. Any other
+state or read error refuses closure.
+
+`close-lost` records `lost-member-closed` and finishes with outcome
+`failed-member-lost`. This records failure rather than recovery. It clears
+`active.json` without changing the group, a box or `provider-observation.json`.
+Any `provider-divergence.json` stays in place and is reported in the output;
+it continues to block rolls until the controller resolves it. The saved journal
+remains available through `status`. A second `close-lost` refuses.
+
 Before group writes, the tool requires min=desired=max=N with N at least two,
 all members SSM-online, healthy InService peers in both target groups, exact
 identity, current-process admission and role publication. It also refuses a

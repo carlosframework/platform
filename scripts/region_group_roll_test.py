@@ -58,6 +58,7 @@ class Fake:
         self.now = 1800000000.0
         self.minimum = self.desired = self.maximum = 2
         self.states = {IID: "InService", PEER: "InService"}
+        self.ec2_state = "running"
         self.tg = {iid: "healthy" for iid in self.states}
         self.boxes = {iid: self.box(iid) for iid in self.states}
         self.online = True
@@ -131,6 +132,15 @@ class Fake:
         return live.configured(name, self.c, IID, PEER)
 
     def invoke(self, service, verb, args, **kwargs):
+        if (service, verb) == ("ec2", "describe-instances"):
+            result = self.fixture("describe-instances.json")
+            if self.ec2_state is None:
+                result["Reservations"] = []
+            else:
+                result["Reservations"][0]["Instances"][0]["State"] = dict(
+                    Name=self.ec2_state, Code={"pending": 0, "running": 16, "shutting-down": 32,
+                        "terminated": 48, "stopping": 64, "stopped": 80}.get(self.ec2_state, 0))
+            return result
         if verb == "describe-auto-scaling-groups":
             result = self.fixture(verb + ".json")
             group = result["AutoScalingGroups"][0]
@@ -327,6 +337,7 @@ class CLIHarness:
             self.assertEqual(args, ["--auto-scaling-group-name", self.config["group"], "--min-size", "1"])
             raise self.roll_module.Refusal(self.roll_module.TEXT["api"])
         self.assertIn((service, verb), {
+            ("ec2", "describe-instances"),
             ("autoscaling", "describe-auto-scaling-groups"),
             ("autoscaling", "describe-auto-scaling-instances"),
             ("autoscaling", "describe-lifecycle-hooks"),
@@ -453,6 +464,210 @@ class RollArgvTests(CLIHarness, unittest.TestCase):
         with closing(self.store.load(tx, readonly=True)) as journal:
             self.assertEqual(journal.last("done")["outcome"], "abandoned")
             self.assertEqual(journal.last("abandoned")["attended_by"], "argv operator")
+
+
+class CloseLostArgvChecks:
+    def seed_lost(self):
+        tx = self.seed(kind=self.kind)
+        self.fake.states[IID] = "Terminated"
+        self.fake.ec2_state = "terminated"
+        with self.store.lock(), closing(self.store.load(tx)) as journal:
+            journal.add("intent", op="exit", args=dict(iid=IID))
+        return tx
+
+    def assert_reads_only(self):
+        self.assertTrue(all((service, verb) in {
+            ("autoscaling", "describe-auto-scaling-groups"),
+            ("ec2", "describe-instances"),
+        } for service, verb, _, _ in self.calls), self.calls)
+        self.assertEqual(self.fake.writes, [])
+
+    def assert_still_active(self, tx):
+        self.assertEqual(self.store.active_id(), tx)
+        with closing(self.store.load(tx, readonly=True)) as journal:
+            self.assertIsNone(journal.last("lost-member-closed"))
+            self.assertIsNone(journal.last("done"))
+        self.assert_reads_only()
+
+    def check_closed(self, tx):
+        self.assertEqual(self.cli("close-lost", "--transaction", tx), 0)
+        self.assertEqual(self.stderr.getvalue(), "")
+        self.assertIsNone(self.store.active_id())
+        self.assertEqual(self.calls, [
+            ("autoscaling", "describe-auto-scaling-groups",
+             ["--auto-scaling-group-names", self.config["group"]], {}),
+            ("ec2", "describe-instances", ["--filters", "Name=instance-id,Values=" + IID], {}),
+        ])
+        self.assert_reads_only()
+        with closing(self.store.load(tx, readonly=True)) as journal:
+            self.assertEqual([r["kind"] for r in journal.events[-6:]],
+                             ["intent", "response", "intent", "response", "lost-member-closed", "done"])
+            closed = journal.last("lost-member-closed")
+            self.assertEqual(closed["iid"], IID)
+            self.assertEqual(closed["group"]["arn"], self.config["group_arn"])
+            self.assertNotIn(IID, closed["group"]["members"])
+            self.assertEqual(closed["describe"]["state"], self.fake.ec2_state or "not-found")
+            self.assertEqual(closed["describe"], journal.last("response", op="ec2_instance")["result"])
+            self.assertEqual(journal.last("done")["outcome"], "failed-member-lost")
+        self.assertIn(self.roll_module.TEXT["lost_closed"], self.stdout.getvalue())
+
+    def test_close_lost_terminated_preserves_flags_and_status(self):
+        tx = self.seed_lost()
+        with self.store.lock():
+            self.store.write(self.store.blocked, dict(transaction=tx, phase="Pending:Wait"))
+            self.store.write(self.store.observation, dict(evidence="preserve exactly"))
+        before = {p: p.read_bytes() for p in (self.store.blocked, self.store.observation)}
+        self.check_closed(tx)
+        self.assertEqual(before, {p: p.read_bytes() for p in before})
+        self.assertIn(str(self.store.blocked), self.stdout.getvalue())
+        self.stdout.seek(0)
+        self.stdout.truncate()
+        self.calls.clear()
+        self.assertEqual(self.cli("status", "--transaction", tx), 0)
+        self.assertEqual(json.loads(self.stdout.getvalue())["done"]["outcome"], "failed-member-lost")
+        self.assertEqual(self.calls, [])
+        saved = (self.store.directory / (tx + ".jsonl")).read_bytes()
+        self.assertEqual(self.cli("close-lost", "--transaction", tx), 1)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(saved, (self.store.directory / (tx + ".jsonl")).read_bytes())
+
+    def test_close_lost_not_found(self):
+        tx = self.seed_lost()
+        self.fake.ec2_state = None
+        self.check_closed(tx)
+
+    def test_close_lost_refuses_present_group_states(self):
+        tx = self.seed_lost()
+        for state in ("Standby", "InService", "Pending", "Pending:Wait", "Terminating", "Terminated"):
+            with self.subTest(state=state):
+                original = self.fake.invoke
+                def present(service, verb, args, **kwargs):
+                    result = original(service, verb, args, **kwargs)
+                    if verb == "describe-auto-scaling-groups":
+                        member = self.fake.fixture(verb + ".json")["AutoScalingGroups"][0]["Instances"][0]
+                        member.update(InstanceId=IID, LifecycleState=state)
+                        result["AutoScalingGroups"][0]["Instances"].append(member)
+                    return result
+                with patch.object(self.fake, "invoke", side_effect=present):
+                    self.assertEqual(self.cli("close-lost", "--transaction", tx), 1)
+                self.assert_still_active(tx)
+
+    def test_close_lost_refuses_nonterminal_ec2_states(self):
+        tx = self.seed_lost()
+        for state in ("pending", "running", "shutting-down", "stopping", "stopped", "unknown", "not-found"):
+            with self.subTest(state=state):
+                self.fake.ec2_state = state
+                self.assertEqual(self.cli("close-lost", "--transaction", tx), 1)
+                self.assert_still_active(tx)
+
+    def test_close_lost_refuses_read_errors(self):
+        tx = self.seed_lost()
+        for verb in ("describe-auto-scaling-groups", "describe-instances"):
+            with self.subTest(verb=verb):
+                original = self.fake.invoke
+                def fail(service, called, args, **kwargs):
+                    if called == verb:
+                        raise self.roll_module.Uncertain(self.roll_module.TEXT["api"])
+                    return original(service, called, args, **kwargs)
+                with patch.object(self.fake, "invoke", side_effect=fail):
+                    self.assertEqual(self.cli("close-lost", "--transaction", tx), 1)
+                self.assert_still_active(tx)
+
+    def test_close_lost_refuses_wrong_group_identity(self):
+        tx = self.seed_lost()
+        original = self.fake.invoke
+        def replaced(service, verb, args, **kwargs):
+            result = original(service, verb, args, **kwargs)
+            if verb == "describe-auto-scaling-groups":
+                result["AutoScalingGroups"][0]["AutoScalingGroupARN"] += "-recreated"
+            return result
+        with patch.object(self.fake, "invoke", side_effect=replaced):
+            self.assertEqual(self.cli("close-lost", "--transaction", tx), 1)
+        self.assert_still_active(tx)
+
+    def test_close_lost_refuses_invalid_ec2_evidence(self):
+        tx = self.seed_lost()
+        for fault in ("missing", "pagination", "owner", "iid", "duplicate", "state", "reservations"):
+            with self.subTest(fault=fault):
+                original = self.fake.invoke
+                def invalid(service, verb, args, **kwargs):
+                    result = original(service, verb, args, **kwargs)
+                    if verb == "describe-instances":
+                        reservation = result["Reservations"][0]
+                        instance = reservation["Instances"][0]
+                        if fault == "missing":
+                            result = {}
+                        elif fault == "pagination":
+                            result["NextToken"] = "more-results"
+                        elif fault == "owner":
+                            reservation["OwnerId"] = "999999999999"
+                        elif fault == "iid":
+                            instance["InstanceId"] = PEER
+                        elif fault == "duplicate":
+                            reservation["Instances"].append(copy.deepcopy(instance))
+                        elif fault == "state":
+                            instance.pop("State")
+                        elif fault == "reservations":
+                            result["Reservations"] = {}
+                    return result
+                with patch.object(self.fake, "invoke", side_effect=invalid):
+                    self.assertEqual(self.cli("close-lost", "--transaction", tx), 1)
+                self.assert_still_active(tx)
+
+    def test_close_lost_refuses_no_journal(self):
+        self.assertEqual(self.cli("close-lost", "--transaction", "missing"), 1)
+        self.assertEqual(self.calls, [])
+
+    def test_close_lost_refuses_finished_journal_even_with_active_pointer(self):
+        tx = self.seed_lost()
+        with self.store.lock(), closing(self.store.load(tx)) as journal:
+            journal.add("done", outcome="failed-member-lost")
+        self.assertEqual(self.cli("close-lost", "--transaction", tx), 1)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.store.active_id(), tx)
+
+    def test_close_lost_refuses_wrong_kind(self):
+        tx = self.seed(kind="probe" if self.kind == "roll" else "roll")
+        self.assertEqual(self.cli("close-lost", "--transaction", tx), 1)
+        self.assertEqual(self.calls, [])
+        self.assert_still_active(tx)
+
+    def test_close_lost_refuses_without_active_pointer(self):
+        tx = self.seed_lost()
+        self.store.active.unlink()
+        self.assertEqual(self.cli("close-lost", "--transaction", tx), 1)
+        self.assertEqual(self.calls, [])
+        with closing(self.store.load(tx, readonly=True)) as journal:
+            self.assertIsNone(journal.last("done"))
+
+    def test_close_lost_obeys_group_lock(self):
+        tx = self.seed_lost()
+        with self.store.lock():
+            self.assertEqual(self.cli("close-lost", "--transaction", tx), 1)
+        self.assertEqual(self.calls, [])
+        self.assert_still_active(tx)
+
+    def test_later_roll_can_start(self):
+        tx = self.seed_lost()
+        self.check_closed(tx)
+        self.fake.states[IID] = "InService"
+        with self.store.lock():
+            self.store.write(self.store.observation, dict(v=1, group_arn=self.config["group_arn"],
+                hook=self.config["hook"], template=self.template, documented_no_hook=True))
+        # The argv harness refuses prepare, after the new roll becomes active.
+        self.entry = self.roll_module
+        self.assertEqual(self.cli("roll", "--member", IID, "--to-sha256", NEW,
+                                  "--transaction", "after-loss"), 1)
+        self.assertEqual(self.store.active_id(), "after-loss")
+        with closing(self.store.load("after-loss", readonly=True)) as journal:
+            self.assertIsNotNone(journal.last("validated"))
+        self.assertFalse(any(service == "autoscaling" and not verb.startswith("describe-")
+                             for service, verb, _, _ in self.calls))
+
+
+class RollCloseLostArgvTests(CloseLostArgvChecks, CLIHarness, unittest.TestCase):
+    roll_module = entry = roll
+    kind = "roll"
 
 
 class StandbyTests(unittest.TestCase):

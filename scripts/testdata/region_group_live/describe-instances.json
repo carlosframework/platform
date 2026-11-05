@@ -1,0 +1,18 @@
+{
+  "Reservations": [
+    {
+      "Groups": [],
+      "Instances": [
+        {
+          "InstanceId": "i-0123456789abcdef0",
+          "State": {
+            "Code": 16,
+            "Name": "running"
+          }
+        }
+      ],
+      "OwnerId": "123456789012",
+      "ReservationId": "r-0123456789abcdef0"
+    }
+  ]
+}

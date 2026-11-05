@@ -152,7 +152,7 @@ def main(argv=None):
     parser.add_argument("--config", required=True, help=TEXT["config"])
     parser.add_argument("--attended-by", help=TEXT["attended"])
     sub = parser.add_subparsers(dest="command", required=True)
-    for verb in ("probe", "resume", "status", "abandon"):
+    for verb in ("probe", "resume", "status", "abandon", "close-lost"):
         p = sub.add_parser(verb, help=TEXT[verb])
         if verb == "probe":
             p.add_argument("--member", required=True, help=TEXT["member"])
@@ -184,6 +184,8 @@ def main(argv=None):
                 op.header = journal.events[0]
                 if args.command == "abandon":
                     op.abandon()
+                elif args.command == "close-lost":
+                    op.close_lost()
                 else:
                     op.resume()
         return 0

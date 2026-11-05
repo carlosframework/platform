@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import patch
 from contextlib import closing, redirect_stdout, redirect_stderr
 
-from scripts.region_group_roll_test import CLIHarness, Fake, Death, IID, PEER, OLD, NEW, test_config
+from scripts.region_group_roll_test import CLIHarness, CloseLostArgvChecks, Fake, Death, IID, PEER, OLD, NEW, test_config
 
 SPEC = importlib.util.spec_from_file_location(
     "region_group_probe", Path(__file__).with_name("region-group-probe.py"))
@@ -88,6 +88,12 @@ class ProbeArgvTests(CLIHarness, unittest.TestCase):
             self.assertEqual(journal.last("done")["outcome"], "abandoned")
             self.assertEqual(journal.last("abandoned")["attended_by"], "argv operator")
         self.assertIn(roll.TEXT["abandoned"], self.stdout.getvalue())
+
+
+class ProbeCloseLostArgvTests(CloseLostArgvChecks, CLIHarness, unittest.TestCase):
+    roll_module = roll
+    entry = probe
+    kind = "probe"
 
 
 class ProbeTests(unittest.TestCase):

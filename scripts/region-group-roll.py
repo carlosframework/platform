@@ -26,6 +26,8 @@ rollback restores the recorded old artifact in Standby, using a new rollback
 permit in the same transaction. return performs only the return and cleanup
 steps. status prints the saved transaction without contacting AWS. abandon
 closes a transaction only before any group write intent was recorded.
+close-lost closes an active transaction after fresh group and EC2 reads prove
+the member is gone. It records failure and preserves any divergence flag.
 
 An uncertain consumed box action stays in Standby for operator investigation.
 The command never replays it, restarts a unit by hand, terminates a member,
@@ -91,6 +93,10 @@ TEXT = {
     "return": "Return an already restarted and admitted member.",
     "status": "Read the saved journal without contacting AWS.",
     "abandon": "Close a transaction that has no group write intent.",
+    "close-lost": "Close an active transaction whose member is confirmed gone, recording failure.",
+    "close_lost_refused": "The member must be absent from the exact group and terminated or absent in EC2",
+    "lost_closed": "Transaction closed with outcome failed-member-lost. This does not record recovery.",
+    "divergence_retained": "Provider divergence flag retained: {path}",
     "abandoned": "Transaction abandoned before any group write intent.",
     "abandon_refused": "A write intent exists. Use resume, rollback or return.",
     "line": "{phase}: {detail}",
@@ -691,6 +697,31 @@ class AWS:
         if op == "instance":
             return self.invoke("autoscaling", "describe-auto-scaling-instances",
                                ["--instance-ids", a["iid"]])["AutoScalingInstances"]
+        if op == "ec2_instance":
+            require(isinstance(a["iid"], str) and IID.fullmatch(a["iid"]), "record")
+            # Filtering returns an empty successful response for an expired ID.
+            # Never interpret a CLI error as proof that an instance is absent.
+            r = self.invoke("ec2", "describe-instances",
+                            ["--filters", "Name=instance-id,Values=" + a["iid"]])
+            require(isinstance(r, dict) and not r.get("NextToken") and
+                    isinstance(r.get("Reservations"), list), "api")
+            instances = []
+            for reservation in r["Reservations"]:
+                require(isinstance(reservation, dict) and
+                        reservation.get("OwnerId") == self.c["account"] and
+                        isinstance(reservation.get("Instances"), list), "api")
+                instances.extend(reservation["Instances"])
+            require(len(instances) <= 1, "api")
+            state = "not-found"
+            if instances:
+                instance = instances[0]
+                require(isinstance(instance, dict) and instance.get("InstanceId") == a["iid"] and
+                        isinstance(instance.get("State"), dict) and
+                        isinstance(instance["State"].get("Name"), str), "api")
+                state = instance["State"]["Name"]
+                require(state in {"pending", "running", "shutting-down", "terminated", "stopping", "stopped"},
+                        "api")
+            return dict(iid=a["iid"], state=state, describe=r)
         if op == "targets":
             r = self.invoke("elbv2", "describe-target-health", ["--target-group-arn", a["arn"]])
             result = {}
@@ -1014,6 +1045,29 @@ class Operator:
             self.event("done", outcome="abandoned")
         self.state.finish()
         self.say("abandon", TEXT["abandoned"])
+
+    def close_lost(self):
+        self.check_journal_kind()
+        require(self.state.held and self.state.active_id() == self.j.path.stem and
+                not self.j.last("done"), "record")
+        self.header = self.j.events[0]
+        iid = self.header["iid"]
+        require(isinstance(iid, str) and IID.fullmatch(iid), "record")
+        # Probe.call reconciles group membership against another ASG read.
+        # Closure must check the group's own Instances, without that override.
+        group = Operator.call(self, "group")
+        require(group["name"] == self.c["group"] and group["arn"] == self.c["group_arn"], "scope")
+        require(iid not in group["members"], "close_lost_refused")
+        evidence = Operator.call(self, "ec2_instance", iid=iid)
+        require(evidence["iid"] == iid and evidence["state"] in {"terminated", "not-found"},
+                "close_lost_refused")
+        self.event("lost-member-closed", iid=iid, group=group, describe=evidence,
+                   attended_by=self.attended)
+        self.event("done", outcome="failed-member-lost")
+        self.state.finish()
+        self.say("close-lost", TEXT["lost_closed"])
+        if os.path.lexists(self.state.blocked):
+            self.say("close-lost", TEXT["divergence_retained"].format(path=self.state.blocked))
 
     def restore_header(self):
         self.check_journal_kind()
@@ -1394,7 +1448,7 @@ def main(argv=None):
     parser.add_argument("--config", required=True, help=TEXT["config"])
     parser.add_argument("--attended-by", help=TEXT["attended"])
     sub = parser.add_subparsers(dest="command", required=True)
-    for verb in ("plan", "roll", "rollback", "resume", "status", "return", "abandon"):
+    for verb in ("plan", "roll", "rollback", "resume", "status", "return", "abandon", "close-lost"):
         p = sub.add_parser(verb, help=TEXT[verb])
         if verb in {"plan", "roll", "rollback"}:
             p.add_argument("--member", required=True, help=TEXT["member"])
@@ -1402,7 +1456,7 @@ def main(argv=None):
             p.add_argument("--to-sha256", required=True, help=TEXT["sha"])
         if verb == "roll":
             p.add_argument("--transaction", help=TEXT["roll_transaction"])
-        if verb in {"rollback", "resume", "status", "return", "abandon"}:
+        if verb in {"rollback", "resume", "status", "return", "abandon", "close-lost"}:
             p.add_argument("--transaction", required=True, help=TEXT["transaction"])
     args = parser.parse_args(argv)
     journal = None
@@ -1420,7 +1474,7 @@ def main(argv=None):
             print(json.dumps(op.saved_status(), sort_keys=True))
             return 0
         with state.lock():
-            op = Operator(config, AWS(config), state, attended_by=args.attended_by)
+            op = Operator(config, AWS(config), state, attended_by=args.attended_by, output=sys.stdout)
             if args.command == "plan":
                 try:
                     return 0 if op.plan(args.member, args.to_sha256) else 1
@@ -1440,6 +1494,8 @@ def main(argv=None):
                     op.return_member()
                 elif args.command == "abandon":
                     op.abandon()
+                elif args.command == "close-lost":
+                    op.close_lost()
                 else:
                     op.resume()
         return 0
