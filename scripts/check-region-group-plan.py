@@ -466,6 +466,10 @@ def check(document, entries, manifest):
     rows = changes(document)
     groups = group_modules(document, rows)
     parsed = [parse_resource(row, groups) for row in rows]
+    drift_before = {}
+    for address, kind, _, change in parsed[len(document['resource_changes']):]:
+        if kind == 'aws_autoscaling_group' and change['before'] is not None:
+            drift_before.setdefault(address, []).append(change['before'])
     entries = allow_entries(entries)
     disposable = cleanup_entries(manifest, rows, groups)
     existing = [(address, kind, name, change['before'])
@@ -491,7 +495,7 @@ def check(document, entries, manifest):
                 for row, (address, kind, name, change) in zip(rows, parsed)
                 if row['mode'] == 'managed' and change['before'] is not None and change['after'] is not None]
     identities = fixed_identities(existing + planned, groups)
-    for row, (address, kind, name, change) in zip(rows, parsed):
+    for index, (row, (address, kind, name, change)) in enumerate(zip(rows, parsed)):
         if row['mode'] == 'data':
             continue
         before, after, actions = change['before'], change['after'], change['actions']
@@ -543,8 +547,15 @@ def check(document, entries, manifest):
                 old, new = before.get(key), after.get(key)
                 if (type(old) is not int or type(new) is not int or old < 0 or new < 0):
                     raise Refused(UNKNOWN % address)
-                if new < old:
+                if index < len(document['resource_changes']) and new < old:
                     raise Refused(DECREASE % address)
+                if index < len(document['resource_changes']):
+                    for baseline in drift_before.get(address, []):
+                        applied = baseline.get(key)
+                        if type(applied) is not int or applied < 0:
+                            raise Refused(UNKNOWN % address)
+                        if new < applied:
+                            raise Refused(DECREASE % address)
     # Stale exceptions do not silently carry into a different plan.
     for entry in entries:
         matches = [change for address, _, _, change in parsed if address == entry['address']]
