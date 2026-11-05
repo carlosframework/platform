@@ -130,3 +130,42 @@ func TestDemoConfigValidateOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestDemoTrafficConfig(t *testing.T) {
+	cfg, err := LoadConfig(func(string) string { return "" })
+	if err != nil || cfg.RequestCap != 2000 || cfg.BandwidthCapBytes != 200000000 || cfg.EdgeProtections {
+		t.Fatalf("defaults %+v %v", cfg, err)
+	}
+	for key, max := range map[string]string{"CARLOS_DEMO_REQUEST_CAP": "1000000", "CARLOS_DEMO_BANDWIDTH_CAP_BYTES": "10000000000"} {
+		for _, raw := range []string{"0", "-1", "9223372036854775808", "1.5", "10000000001"} {
+			if _, err := LoadConfig(func(k string) string {
+				if k == key {
+					return raw
+				}
+				return ""
+			}); err == nil {
+				t.Fatalf("accepted %s=%s", key, raw)
+			}
+		}
+		for _, raw := range []string{"1", max} {
+			if _, err := LoadConfig(func(k string) string {
+				if k == key {
+					return raw
+				}
+				return ""
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, raw := range []string{"0", "true", "false", "2"} {
+		if _, err := LoadConfig(func(k string) string {
+			if k == "CARLOS_DEMO_EDGE_PROTECTIONS" {
+				return raw
+			}
+			return ""
+		}); err == nil {
+			t.Fatalf("accepted switch %s", raw)
+		}
+	}
+}

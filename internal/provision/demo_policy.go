@@ -71,6 +71,9 @@ func stampDemoRoute(rt *registry.Route, rec Record) {
 	if rec.Demo == nil {
 		return
 	}
+	// Assigned is the assignment timestamp, not the box label. Retain the
+	// label as well so serving and retirement can verify the local owner.
+	rt.FleetBox = rec.FleetBox
 	rt.DemoID, rt.DemoHost, rt.DemoLifetime, rt.DemoExpiresAt = rec.Demo.ID, rec.Demo.Host, rec.Demo.Lifetime, rec.Demo.ExpiresAt
 }
 

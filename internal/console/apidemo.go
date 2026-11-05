@@ -261,6 +261,8 @@ func (s *Server) registerDemoRoutes() {
 	if !s.cfg.Demo.Enabled && !s.cfg.Demo.BoxMode() {
 		return
 	}
+	s.registerRoute("GET /demo/report", s.handleDemoReport)
+	s.registerRoute("POST /demo/report", s.handleDemoReport)
 	s.registerRoute("POST /api/box/demo-retirements/ack", s.handleDemoRetirementAck)
 	s.registerRoute("POST /api/demo/apps", s.handleDemoPublish)
 	s.registerRoute("GET /api/box/demo-builds", s.handleDemoBuildStream)
@@ -296,6 +298,11 @@ func (s *Server) handleDemoPublish(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if !s.cfg.Demo.Enabled {
 		http.NotFound(w, r)
+		return
+	}
+	setting, settingErr := s.demoServingSetting(r.Context())
+	if settingErr != nil || !setting.Enabled || !s.cfg.Demo.EdgeProtections || s.cfg.HostClaim {
+		jsonError(w, 503, demoCopy["DEMO-CONFIG"])
 		return
 	}
 	// Rejected uploads do not need a reusable connection. Keep the deadline

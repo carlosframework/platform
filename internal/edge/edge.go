@@ -121,9 +121,14 @@ type Edge struct {
 	replicaMu     sync.Mutex
 	replicaProbes *replicaProber
 
-	demo   demo.Config
-	devbox bool // installs front-door proxy hooks on every reload
-	reg    *registry.Registry
+	demoTraffic      *demoTrafficState
+	demoTrafficOnce  sync.Once
+	demoBox          string
+	demoReportOrigin string
+	demo             demo.Config
+	demoNames        atomic.Pointer[map[string]bool] // includes marked routes refused by reload
+	devbox           bool                            // installs front-door proxy hooks on every reload
+	reg              *registry.Registry
 	// hold is this Edge's local-upstream hold settings (localhold.go), set
 	// before the startup Reload and read by it.
 	hold      localHold
@@ -568,7 +573,7 @@ func New(reg *registry.Registry, act Activator) (*Edge, error) {
 // newEdge is New with the local-upstream hold settings given, so a test can
 // shorten or turn off a hold on its own Edge without touching a global.
 func newEdge(reg *registry.Registry, act Activator, hold localHold) (*Edge, error) {
-	e := &Edge{demo: demoEdgeConfig(), reg: reg, act: act, hold: hold, gate: gate.New(), probers: newProberSet(hold), gzipOn: gzipEnabled(), guard: guardModeFromEnv(os.Getenv), steeringHost: steeringProbeHostFromEnv(), appsDomain: appsDomainFromEnv(),
+	e := &Edge{demoReportOrigin: os.Getenv("CARLOS_DEMO_CONSOLE_URL"), demo: demoEdgeConfig(), reg: reg, act: act, hold: hold, gate: gate.New(), probers: newProberSet(hold), gzipOn: gzipEnabled(), guard: guardModeFromEnv(os.Getenv), steeringHost: steeringProbeHostFromEnv(), appsDomain: appsDomainFromEnv(),
 		lbHealth: lbHealthFromEnv(os.Getenv, act), rateMode: rateModeFromEnv(), rateLimiter: ratelimit.NewLimiter(time.Now, 100_000),
 		planLimiter: ratelimit.NewLimiter(time.Now, 100_000), burst: newBurstLimiter(time.Now), notices: newBurstNotices(),
 		held: newHeldSet(DefaultHeldConfig)}
@@ -1167,6 +1172,9 @@ func (e *Edge) Reload() error {
 		// Wrapping the handler covers each way the proxy is reached: the
 		// ordinary path, the upgrade branch, the activator and a fill.
 		if p, ok := proxy.(*httputil.ReverseProxy); ok {
+			if t.IsDemo() {
+				p = e.demoProxy(p, t)
+			}
 			if e.devbox {
 				socketPath := ""
 				if arm == ArmSocket {
@@ -1347,6 +1355,7 @@ func (e *Edge) Reload() error {
 		}
 	}
 	e.foldRegional(m, routes, regionalRows)
+	demoNames := demoRefusalNames(m, routes, aliases)
 	e.filterDemoRoutes(m, routes)
 	// Refusals hold through every fold above: last, so nothing re-adds them.
 	refusedHosts(m, verdict.Refused)
@@ -1389,6 +1398,7 @@ func (e *Edge) Reload() error {
 	// The one publication of the map (guarded by TestReloadIsTheOnlyPublisher),
 	// then at once the sweep: every open upgrade is judged against the map
 	// just published, under reloadMu, so no older map can replace it first.
+	e.demoNames.Store(&demoNames)
 	e.upstreams.Store(&m)
 	if h := e.hooks; h != nil && h.afterPublish != nil {
 		_ = h.afterPublish(id)
@@ -1888,6 +1898,9 @@ func firstSegmentClean(p string) string {
 }
 
 func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if e.handleDemoRequest(w, r, true) {
+		return
+	}
 	host := r.Host
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
@@ -1994,6 +2007,13 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	replicaProbe := replicaProbeAuthenticated(r) && !isDoor && !hopPresent
 	r.Header.Del(tunnelclient.ReplicaProbeHeader)
 	up, ok := e.lookupUpstreamPath(host, r.URL.Path)
+	// Recheck the selected row: reload may have published since entry, and
+	// no marked route may enter ordinary dispatch even outside the demo zone.
+	if ok && up.route.IsDemo() {
+		e.serveDemoTraffic(w, r, up)
+		return
+	}
+
 	if ok && e.admissionRefuses(w, r, up.route) {
 		return
 	}
@@ -3220,6 +3240,9 @@ func (r *recordingResponseWriter) Flush() {
 // that this edge has not heard about yet, and a dead end for it strands the
 // visitor where a retry would have worked.
 func (e *Edge) unknownHost(w http.ResponseWriter, r *http.Request) {
+	if e.refuseDemoRequest(w, r) {
+		return
+	}
 	host := r.Host
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
@@ -3258,6 +3281,9 @@ func (e *Edge) unknownHost(w http.ResponseWriter, r *http.Request) {
 // handler, so a challenge request never reaches lookupUpstream at all.
 func (e *Edge) httpFallbackHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if e.redirectDemoRequest(w, r) {
+			return
+		}
 		host := r.Host
 		if h, _, err := net.SplitHostPort(host); err == nil {
 			host = h

@@ -1,0 +1,54 @@
+# Census claims: agent-start-demo-2
+# Author claims only. Independent cross-family verdicts are still required.
+# Base chain includes agent-start-demo-1-followups; no seal is hand-edited.
+# Claims below use current source line evidence. The tool decides classifications.
+#
+# Envelope review map (comments are not additional census rows):
+# .: system.go:56,65 adds dispatch; system_demos.go and system_demos_api.go use the
+# existing configured console and human credentials, with no local registry or AWS fallback.
+# internal/demo: config.go:24-90 adds protection switch and positive caps;
+# traffic.go:8-46 defines local counter and authenticated control contracts.
+# internal/demobuild: job.go:140-187 adds probe/ack/control fields. retirement.go:26
+# deliberately extends root-consumed authority: signed reason=operator permits a positive
+# tombstone before original expiry. Empty reason keeps the old signature wire shape;
+# unknown reasons and unsigned edits refuse. Reviewer must check instancectl/demo_cleanup.go
+# unchanged signature/binding/hold/stop-before-delete consumer, not assume edge-only risk.
+# internal/edge: demo_response.go:15-275 installs policy, cookies, redirect and trailer
+# refusals; demo_banner.go:26-310 streams bounded-prefix insertion and passive representations;
+# demo_traffic.go:39-650 installs one-time counters, drains and bounded output; demo.go:190
+# is an inert hook with no read, redirect target or claim authority. edge.go integration
+# is included below. Entire changed package/envelope remains subject to independent review.
+# internal/edge/demo_assets: embedded warning CSS only.
+# internal/host: agent wiring, authenticated demo_jobs.go:344-519 stream, demo_serving.go,
+# demo_traffic.go and demo_cleanup.go. No root control socket verb or deletion path added.
+# internal/provision: demo_policy.go:75 retains assigned FleetBox on the existing route.
+# Console SQL is outside the root binary: demo_reports refuses demo_id writes in claims
+# mode, demo_serving/demo_report_attempts are deployment-wide NonApp, and local traffic
+# rows are box-local. TestDemoProtectionsClaimsMode and TestDemoSQLClaimsRefuseBuildState
+# cover the separate operation and SQL refusal boundaries; inventories are not duplicated.
+#
+system.go:runSystem	system.go:62-66 adds the demos family dispatch to the console-only operator client (system_demos.go:19, system_demos_api.go:23); no direct read added and other root commands are unchanged.
+system.go:systemVerb	system.go:43-57 recognizes demos; parsing only, no direct read added.
+internal/edge/edge.go:Edge.Reload	edge.go:1175-1177 passes an already-listed demo Route to demoProxy; :1358 passes existing Route and RouteAlias slices to demoRefusalNames; :1401 publishes refusal names before upstreams. Adds whole-value uses only, no new registry query; retained names refuse fallback after filtering.
+internal/edge/edge.go:Edge.ServeHTTP	edge.go:1901 enters the protected demo path before ordinary exits; :2012-2015 rechecks the selected marked Route after lookup. Added whole Route use routes demos through serving checks, counters and policy; no new registry query or file open in this unit.
+internal/host/agent.go:runAgent	agent.go:309-329 opens demo-traffic.db beside the operator-configured registry when a demo domain exists, closes it at shutdown and wires drain-before-purge; :1010-1019 shares the worker and write gate; :1164-1177 installs the fleet identity and closed-until-worker serving callback. One added whole Route pass; the new indirect filesystem/SQL reads are claimed in openDemoTraffic and worker/store units. No request chooses the database pathname.
+internal/edge/demo.go:Edge.handleDemoRequest	demo.go:87-109 classifies request authority using the loaded refusal/upstream maps and checks the existing Route binding before protected dispatch. Five whole Route uses; malformed, unknown and expired names receive fixed policy-bearing refusals, never ordinary fallback. No new storage read.
+internal/edge/demo.go:demoRefusalNames	demo.go:57-78 reads Host/IsDemo from the already-listed routes and Host/Alias from already-listed aliases to retain refusal identities after reload filtering. These names only prevent fallback; no query, file or target authority added.
+internal/edge/demo_assets/banner.css:external	demo_assets/banner.css:1-31 is the fixed embedded warning layout, referenced by demo_banner.go:22 and served only under the reserved asset path at :91. No external imports, URLs, runtime path or app-selected content; stylesheet bytes are compiled into the edge.
+internal/edge/demo_banner.go:transformDemoHTMLResponse	demo_banner.go:212-282 transforms the app HTTP response stream. The new ReadAll at :228 is bounded to 512 bytes of response Body for sniffing, not a filesystem read. HTML is streamed through the bounded-prefix injector; unsupported active types/charsets/encodings refuse and stale representation metadata is removed.
+internal/edge/demo_traffic.go:Edge.demoProxy	demo_traffic.go:537-558 reads the supplied Route.Host and IsForward to install resident banner or forwarding transports before reload wrappers. No new registry lookup; resident content is transformed once, forwarded representations remain unchanged.
+internal/edge/demo_traffic.go:Edge.demoTrafficAllowed	demo_traffic.go:92-115 compares the current in-memory Route identity, ownership, expiry, assignment and hold against the dispatch snapshot. Local serving also requires the assigned fleet box, nonterminal identity, counter and authenticated worker callback. Field/whole Route reads only, no new storage query.
+internal/edge/demo_traffic.go:Edge.serveDemoTraffic	demo_traffic.go:128-334 reads the resolved Route and passes it to existing admission, metering, rate and activator helpers. Resident serving checks precede the inert moved hook (:143), retirement and durable request debit (:302); output debits use the writer below compression. Forwarders do not count or transform again. Existing expiry/control cancellations and five-second write bounds apply; no request-path console or bucket read.
+internal/edge/demo_traffic.go:demoTrafficID	demo_traffic.go:88-90 copies DemoID, DemoLifetime and Host from the supplied Route into the local counter key; no query or filesystem read.
+internal/host/demo_serving.go:demoWorker.applyDemoServing	demo_serving.go:108-218 validates a control from the authenticated worker stream against connection-local probes, revision, time, duplicate identities and the local registry row (:145-150). Reads the private demo_control SQL revision (:175). Initialize is allowed only for the console-issued flag; missing initialized counters refuse. Transient entry failures withhold acknowledgement, accepted peers remain independent, and replay/deadline bounds are retained. No root execution target is derived from controls.
+internal/host/demo_serving.go:demoWorker.beginDemoServing	demo_serving.go:35-55 closes memory permission first, then reads only demo_control.revision from the private traffic DB (:49). Stored control never reopens serving; a new authenticated session/probe is required.
+internal/host/demo_serving.go:demoWorker.demoHeartbeat	demo_serving.go:72-103 reads crypto/rand at :84 for a connection-local probe and keeps at most four monotonic send times. This Read is randomness, not an app-named file; heartbeat carries the current acknowledgement on the existing stream.
+internal/host/demo_serving.go:demoWorker.demoServingAllowed	demo_serving.go:221-235 reads only the supplied local Route fields and locked in-memory control state. Requires an unexpired exact assignment, matching fleet/account/box, no hold and an enabled connected snapshot; no file, bucket or console read.
+internal/host/demo_traffic.go:demoTrafficStore.Initialize	demo_traffic.go:102-129 adds parameterized reads of local assignment and counter rows (:110, :116) inside BEGIN IMMEDIATE. Identical initialization preserves totals; cap/host/terminal mismatch and missing counters under an existing assignment refuse. Sole production caller is applyDemoServing at demo_serving.go:155; no traffic request initializes a row.
+internal/host/demo_traffic.go:demoTrafficStore.Purge	demo_traffic.go:207-231 reads the local assignment host (:213), verifies it, marks terminal and deletes only the lifetime counter in one transaction. Missing legacy assignment creates a terminal refusal, not allowance. Called after signed retirement drains edge writers and root purge completes (demo_cleanup.go:72-88).
+internal/host/demo_traffic.go:demoTrafficStore.checkAssignment	demo_traffic.go:234-245 reads one joined assignment/counter by demo ID and lifetime (:238). Requires host and cap equality and nonterminal state; missing rows refuse and are never recreated here.
+internal/host/demo_traffic.go:demoTrafficStore.debit	demo_traffic.go:132-175 reads the private assignment/counter row (:147), checks host, caps, terminal and nonnegative totals, then commits the request or bounded remaining-byte debit before returning allowance. Transactions complete durably without caller cancellation; cancellation or unknown failure returns zero allowance. Storage faults poison admission, not retirement. No release-store read.
+internal/host/demo_traffic.go:openDemoTraffic	demo_traffic.go:25-71 opens/creates the absolute configured adjacent database (:29), chmods 0600, opens SQLite (:47), enables WAL/FULL/foreign keys and creates fixed control/assignment/counter schemas (:53). Scanner Open/Exec/Query sites are this local DB setup, not a root command execution. Production path is derived at agent.go:314 from the operator registry path; no tenant input selects it.
+internal/host/demo_cleanup.go:demoWorker.retireDemo	demo_cleanup.go:20-103 retains signature, assigned-box, stored receipt/tombstone and original lifetime checks. At :54 reads DemoExpiresAt and FleetBox instead of incorrectly comparing the Assigned timestamp to a label; an empty legacy FleetBox is accepted only under the signed matching receipt, conflicting labels refuse. Adds local serving fence/drain and counter purge before acknowledgements. Root purge method/path derivation is unchanged, but signed operator receipts now permit early retirement via demobuild/retirement.go:26.
+internal/provision/demo_policy.go:stampDemoRoute	demo_policy.go:70-78 additionally copies the provision record FleetBox into the demo Route for owner verification. Assigned remains its original timestamp; no new registry query, external read or placement authority.
+internal/edge/demo.go:Edge.redirectDemoRequest	demo.go:87-102 answers a plain-HTTP demo request with a 308 to the same host and path over HTTPS, with demo policy headers, only after the loaded Route, alias and serving checks pass; reads only the already-loaded Route (whole value), never dispatches, counts or opens anything.

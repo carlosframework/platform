@@ -49,7 +49,7 @@ func demoJobServer(t *testing.T) (*Server, *demoCountingStore) {
 	}
 	defer reg.Close()
 
-	s.demoJobs.peers = map[string]*demoPeer{"box": {name: "demo/box", token: "worker-token", ready: demobuild.WorkerReady{Capability: "anonymous-demo-v1", GOARCH: "arm64", BundleSHA256: hex.EncodeToString(make([]byte, 32)), Slots: 1}, wake: make(chan struct{}, 1), seen: time.Now()}}
+	s.demoJobs.peers = map[string]*demoPeer{"box": {name: "demo/box", token: "worker-token", ready: demobuild.WorkerReady{ServingProbe: 1, Capability: "anonymous-demo-v1", GOARCH: "arm64", BundleSHA256: hex.EncodeToString(make([]byte, 32)), Slots: 1}, wake: make(chan struct{}, 1), seen: time.Now()}}
 	return s, store
 }
 

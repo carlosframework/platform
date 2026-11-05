@@ -72,6 +72,16 @@ func TestDemoOfflineRetirementHTTP(t *testing.T) {
 					ws.Close()
 					t.Fatal(err)
 				}
+				if msg.Serving != nil {
+					for _, entry := range msg.Serving.Demos {
+						if entry.Identity.ID == d.ID {
+							t.Fatal("retiring demo retained serving authority")
+						}
+					}
+					if err := websocket.JSON.Receive(ws, &msg); err != nil {
+						t.Fatal(err)
+					}
+				}
 				if !bytes.Equal(msg.Retirement, receipt.Wire) || len(msg.Job) > 0 {
 					ws.Close()
 					t.Fatalf("first replay was not retirement: %+v", msg)

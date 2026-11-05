@@ -33,7 +33,7 @@ func demoTestServer(t *testing.T) *Server {
 }
 func demoTestWorker(t *testing.T, s *Server) {
 	t.Helper()
-	s.demoJobs.peers = map[string]*demoPeer{"box": {name: "demo/box", token: "worker-token", ready: demobuild.WorkerReady{Capability: "anonymous-demo-v1", GOARCH: "arm64", BundleSHA256: strings.Repeat("a", 64), Slots: 1}, seen: time.Now()}}
+	s.demoJobs.peers = map[string]*demoPeer{"box": {name: "demo/box", token: "worker-token", ready: demobuild.WorkerReady{ServingProbe: 1, Capability: "anonymous-demo-v1", GOARCH: "arm64", BundleSHA256: strings.Repeat("a", 64), Slots: 1}, seen: time.Now()}}
 	reg, err := openRegistry(s.cfg.Registry)
 	if err != nil {
 		t.Fatal(err)

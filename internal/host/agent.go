@@ -186,6 +186,7 @@ import (
 	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/controlsock"
+	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/edgesfile"
@@ -303,6 +304,27 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 			log.Fatalf("agent: open registry %s: %v\nagent: %s", regPath, err, hint)
 		}
 		log.Fatalf("agent: open registry %s: %v", regPath, err)
+	}
+
+	var traffic *demoTrafficStore
+	var demoEdge atomic.Pointer[edge.Edge]
+	var servingWorker atomic.Pointer[demoWorker]
+	var demoGate sync.RWMutex
+	if os.Getenv("CARLOS_DEMO_DOMAIN") != "" {
+		traffic, err = openDemoTraffic(filepath.Join(filepath.Dir(regPath), "demo-traffic.db"))
+		if err != nil {
+			log.Printf("agent: DEMO-UNAVAILABLE: %v", err)
+		}
+		if traffic != nil {
+			defer traffic.Close()
+		}
+	}
+	stopDemoTraffic := func(ctx context.Context, id demo.TrafficIdentity) error {
+		e := demoEdge.Load()
+		if e == nil {
+			return demo.ErrTrafficUnavailable
+		}
+		return e.StopDemoTraffic(ctx, id)
 	}
 
 	// Constructed once here so the activator's ExecBackend (purges) and the
@@ -985,7 +1007,15 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// box), before any loop that reconciles.
 		admission.armRoles(agentCtx, os.Getenv, metricsBoxLabel(os.Getenv, readMachineID()))
 		armPolicyCache()
-		startDemoWorker(agentCtx, reg, demoData, cfg.Prefix)
+		startDemoWorker(agentCtx, reg, demoData, cfg.Prefix, traffic, stopDemoTraffic, func(w *demoWorker) {
+			w.trafficGate = &demoGate
+			w.serving.cancel = func(ids ...demo.TrafficIdentity) {
+				if e := demoEdge.Load(); e != nil {
+					e.CancelDemoResponses(ids...)
+				}
+			}
+			servingWorker.Store(w)
+		})
 		go adoptLoop(reg, svc, sd, claims.Writes)
 		go fastConvergeLoop(reg, svc, sd, claims.Writes, serialClaims, bs, boxJudge, claims.Providers.Provision)
 		if logSink != nil {
@@ -1131,6 +1161,18 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 	var healthWG sync.WaitGroup
 	defer func() { healthCancel(); healthWG.Wait() }()
 	edge.RunWithActivatorReady(args, act, cache, func(e *edge.Edge) {
+		var counter demo.TrafficCounter
+		if traffic != nil {
+			counter = traffic
+		}
+		if identity, err := resolveFleetIdentity(os.Getenv); err == nil {
+			e.SetDemoBoxLabel(identity.Label)
+		}
+		e.SetDemoTraffic(counter, func(rt registry.Route, now time.Time) bool {
+			w := servingWorker.Load()
+			return w != nil && w.demoServingAllowed(rt, now)
+		}, &demoGate)
+		demoEdge.Store(e)
 		armedGroupReaders.Store(&groupReaderSource{snapshot: e.GroupReaderSnapshot})
 		// Read the current hub view on each private socket request.
 		readReplicaHealth := e.ReplicaSnapshots

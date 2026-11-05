@@ -39,11 +39,14 @@ func (s *retirementReadStore) Get(ctx context.Context, key string) ([]byte, stri
 
 func TestDemoRetirementStreamFailureIsolation(t *testing.T) {
 	for _, ready := range []bool{false, true} {
-		t.Run(fmt.Sprint(ready), func(t *testing.T) { testDemoRetirementStream(t, ready, false) })
+		t.Run(fmt.Sprint(ready), func(t *testing.T) { testDemoRetirementStream(t, ready, false, false) })
 	}
 }
-func TestDemoRetirementSlowStream(t *testing.T) { testDemoRetirementStream(t, true, true) }
-func testDemoRetirementStream(t *testing.T, builderReady, slow bool) {
+func TestDemoRetirementSlowStream(t *testing.T) { testDemoRetirementStream(t, true, true, false) }
+func TestDemoServingStreamRefusalStillRetires(t *testing.T) {
+	testDemoRetirementStream(t, true, false, true)
+}
+func testDemoRetirementStream(t *testing.T, builderReady, slow, refusedControl bool) {
 	t.Setenv("CARLOS_DEMO_ACCOUNT", "shop")
 	t.Setenv("CARLOS_DEMO_FLEET", "demo")
 	t.Setenv("CARLOS_DEMO_DOMAIN", "example.com")
@@ -55,7 +58,7 @@ func testDemoRetirementStream(t *testing.T, builderReady, slow bool) {
 	}
 	defer reg.Close()
 	store := &retirementReadStore{Store: release.NewDirStore(t.TempDir())}
-	cfg := demo.Config{Account: "shop", Fleet: "demo", Domain: "example.com", BuildConcurrency: 1}
+	cfg := demo.Config{EdgeProtections: true, Account: "shop", Fleet: "demo", Domain: "example.com", BuildConcurrency: 1}
 	var wires [][]byte
 	var ids []string
 	retirementCount := 2
@@ -78,7 +81,7 @@ func testDemoRetirementStream(t *testing.T, builderReady, slow bool) {
 		if err := release.TrashApp(t.Context(), store, "shop", id.App, "expiry", time.Unix(d.ExpiresAt, 0)); err != nil {
 			t.Fatal(err)
 		}
-		if err := reg.Upsert(registry.Route{Host: d.Host, Kind: "instance", Hibernate: true, Provisioned: true, Socket: provision.NestedSocket(d.Host), Account: "shop", App: id.App, Region: "fleet/demo", Assigned: "box", DemoID: d.ID, DemoHost: d.Host, DemoLifetime: d.Lifetime, DemoExpiresAt: d.ExpiresAt}); err != nil {
+		if err := reg.Upsert(registry.Route{Host: d.Host, Kind: "instance", Hibernate: true, Provisioned: true, Socket: provision.NestedSocket(d.Host), Account: "shop", App: id.App, Region: "fleet/demo", Assigned: time.Now().UTC().Format(time.RFC3339Nano), FleetBox: "box", DemoID: d.ID, DemoHost: d.Host, DemoLifetime: d.Lifetime, DemoExpiresAt: d.ExpiresAt}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -92,8 +95,15 @@ func testDemoRetirementStream(t *testing.T, builderReady, slow bool) {
 	var releaseOnce sync.Once
 	defer releaseOnce.Do(func() { close(releasePurge) })
 	var failed, completed atomic.Int32
+	completedRetirement := make(chan struct{}, retirementCount)
 	reached := make(chan struct{}, retirementCount*2)
-	w := &demoWorker{reg: reg, store: store, data: release.NewDirStore(t.TempDir()), cfg: cfg, pub: pub, box: "box", credentials: func() (string, string, bool) { return "demo/box", "token", true },
+	traffic, err := openDemoTraffic(filepath.Join(t.TempDir(), "demo-traffic.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer traffic.Close()
+	front.SetDemoTraffic(traffic, func(registry.Route, time.Time) bool { return false })
+	w := &demoWorker{traffic: traffic, stopTraffic: front.StopDemoTraffic, reg: reg, store: store, data: release.NewDirStore(t.TempDir()), cfg: cfg, pub: pub, box: "box", credentials: func() (string, string, bool) { return "demo/box", "token", true },
 		purge: func(ctx context.Context, in instancectl.DemoPurgeRequest) error {
 			row, err := reg.Get(in.Demo.Host)
 			if err != nil || row == nil || !registry.IsHold(row.Status) {
@@ -129,7 +139,7 @@ func testDemoRetirementStream(t *testing.T, builderReady, slow bool) {
 			}
 			return nil
 		},
-		acknowledge: func(context.Context, []byte) error { return nil }, complete: func(context.Context, []byte) error { completed.Add(1); return nil }, notify: func() { reached <- struct{}{} }}
+		acknowledge: func(context.Context, []byte) error { return nil }, complete: func(context.Context, []byte) error { completed.Add(1); completedRetirement <- struct{}{}; return nil }, notify: func() { reached <- struct{}{} }}
 	w.readiness = func(ctx context.Context) (demobuild.WorkerReady, error) {
 		if !builderReady {
 			<-ctx.Done()
@@ -163,6 +173,21 @@ func testDemoRetirementStream(t *testing.T, builderReady, slow bool) {
 					return
 				}
 			}
+		}
+		if refusedControl {
+			// A rejected envelope and a missing initialized counter must not
+			// prevent the same message's retirement or later stream work.
+			for _, control := range []demo.ServingControl{
+				{Revision: 1, Probe: 0},
+				{Revision: 1, Probe: ready.ServingProbe, ValidUntil: time.Now().Add(30 * time.Second).Unix(), Enabled: true, Demos: []demo.ServingDemo{{Identity: demo.TrafficIdentity{ID: "shop", Lifetime: "life", Host: "shop.example.com"}, Caps: demo.TrafficCaps{Requests: 2000, BodyBytes: 200000000}, ExpiresAt: time.Now().Add(time.Hour).Unix()}}},
+			} {
+				if websocket.JSON.Send(ws, demobuild.StreamMessage{Serving: &control, Retirement: wires[1]}) != nil {
+					return
+				}
+			}
+		}
+		if err := websocket.JSON.Send(ws, demobuild.StreamMessage{Serving: &demo.ServingControl{Enabled: true, Revision: 2, Probe: ready.ServingProbe, ValidUntil: time.Now().Add(30 * time.Second).Unix(), Demos: []demo.ServingDemo{{Identity: demo.TrafficIdentity{ID: jobDemo.ID, Host: jobDemo.Name + ".example.com", Lifetime: "life"}, Caps: demo.TrafficCaps{Requests: 2000, BodyBytes: 200000000}, ExpiresAt: time.Now().Add(time.Hour).Unix(), Initialize: true}}}}); err != nil {
+			return
 		}
 		for range 3 {
 			for _, wire := range wires {
@@ -213,6 +238,17 @@ func testDemoRetirementStream(t *testing.T, builderReady, slow bool) {
 			case <-picked:
 			case <-time.After(time.Second):
 				t.Error("failed retirement blocked build pickup")
+			}
+		}
+		if attempt == 0 {
+			for range retirementCount - 1 {
+				select {
+				case <-completedRetirement:
+				case <-time.After(5 * time.Second):
+					cancel()
+					<-done
+					t.Fatal("counter purge did not complete")
+				}
 			}
 		}
 		cancel()

@@ -1,0 +1,30 @@
+{{define "demo_report"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.Copy.title}}</title>
+<style>{{.Style}}</style>
+</head>
+<body>
+<main>
+<h1>{{.Copy.title}}</h1>
+{{if .Message}}<p role="status">{{.Message}}</p>{{else}}
+<form method="post" action="/demo/report">
+<input type="hidden" name="csrf" value="{{.Token}}">
+<p><label for="host">{{.Copy.host}}</label>
+<input id="host" name="host" value="{{.Host}}" readonly></p>
+<p><label for="category">{{.Copy.category}}</label>
+<select id="category" name="category" required>
+<option value="phishing">{{.Copy.phishing}}</option>
+<option value="harmful">{{.Copy.harmful}}</option>
+<option value="other">{{.Copy.other}}</option>
+</select></p>
+<p><label for="details">{{.Copy.details}}</label>
+<textarea id="details" name="details" maxlength="300" aria-describedby="details-hint"></textarea></p>
+<p id="details-hint">{{.Copy.hint}}</p>
+<button type="submit">{{.Copy.submit}}</button>
+</form>{{end}}
+</main>
+</body>
+</html>{{end}}

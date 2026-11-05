@@ -1001,17 +1001,20 @@ type Server struct {
 	haCapacity      atomic.Pointer[haObserver]
 	demoTransport   http.RoundTripper
 
-	demoAdmission  demoAdmissionCache
-	demoStatus     demoStatusLimiter
-	demoJobs       demoJobHub
-	managed        managedConfigState
-	managedWorker  managedWorkerState
-	managedExtra   managedExtraChecks
-	pdfTimeout     time.Duration
-	pdfIdleTimeout time.Duration
-	pdfLimiter     *pdfLimiter
-	recordPDF      func(context.Context, pdfRenderRow)
-	purchaseWake   chan struct{}
+	demoAdmission     demoAdmissionCache
+	demoStatus        demoStatusLimiter
+	demoControlMu     sync.RWMutex
+	demoStopMu        sync.Mutex
+	demoStopDeadlines map[int64]time.Time
+	demoJobs          demoJobHub
+	managed           managedConfigState
+	managedWorker     managedWorkerState
+	managedExtra      managedExtraChecks
+	pdfTimeout        time.Duration
+	pdfIdleTimeout    time.Duration
+	pdfLimiter        *pdfLimiter
+	recordPDF         func(context.Context, pdfRenderRow)
+	purchaseWake      chan struct{}
 
 	// manifestSeen is the sqids whose accounts/<sqid>/account.json this
 	// process has seen exist (read, or written by the backfill), so an app

@@ -392,6 +392,17 @@ func TestRunDoorsTakeOnlyTheRunRole(t *testing.T) {
 	}
 }
 
+// Demo operators are recorded even without demo configuration. Host-claim
+// consoles cannot run demos and must not register these doors.
+var demoOperatorDoors = []string{
+	"GET /api/cli/system/demos",
+	"PUT /api/cli/system/demos/serving",
+	"POST /api/cli/system/demos/takedown",
+	"GET /api/cli/system/demos/takedown",
+	"GET /api/cli/system/demos/reports",
+	"POST /api/cli/system/demos/reports/{id}/resolve",
+}
+
 // TestEveryCLIDoorNamesItsRoles is the default-deny guarantee for the
 // /api/cli/ half. A door registered with plain mux.HandleFunc would not
 // appear in cliRoles at all; a door registered with an accidental empty Set
@@ -451,6 +462,9 @@ func TestEveryCLIDoorNamesItsRoles(t *testing.T) {
 				}
 			}
 			wantClosed := append([]string(nil), closedDoors...)
+			if !tc.hostClaim {
+				wantClosed = append(wantClosed, demoOperatorDoors...)
+			}
 			roles := tc.hostClaim && tc.regionHA
 			if tc.hostClaim {
 				wantClosed = append(wantClosed, hostClaimDoors...)
@@ -505,6 +519,18 @@ func TestEveryCLIDoorNamesItsRoles(t *testing.T) {
 				set, present := s.cliRoles[pattern]
 				if present != tc.moves || (present && set.Empty()) {
 					t.Errorf("%s: present=%v empty=%v, want present=%v and a role set", pattern, present, set.Empty(), tc.moves)
+				}
+			}
+			for _, pattern := range demoOperatorDoors {
+				if !wantRegistered[pattern] {
+					t.Errorf("demo operator route missing from source: %s", pattern)
+				}
+				if tc.hostClaim {
+					delete(wantRegistered, pattern)
+				}
+				set, present := s.cliRoles[pattern]
+				if present == tc.hostClaim || (present && !set.Empty()) {
+					t.Errorf("%s: present=%v empty=%v, want present=%v and no service roles", pattern, present, set.Empty(), !tc.hostClaim)
 				}
 			}
 			for pattern := range wantRegistered {

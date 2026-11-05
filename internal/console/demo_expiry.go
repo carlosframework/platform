@@ -17,13 +17,14 @@ import (
 )
 
 type demoRetirementRow struct {
+	FencedAt                                           int64
 	Wire                                               []byte
 	Delivered, Acknowledged, Purging, InitializedClean bool
 }
 
 func (s *Server) demoRetirement(ctx context.Context, id string) (demoRetirementRow, error) {
 	var r demoRetirementRow
-	err := s.store.db.QueryRowContext(ctx, `SELECT wire,delivered,acknowledged,purging,initialized_clean FROM demo_retirements WHERE demo_id=?`, id).Scan(&r.Wire, &r.Delivered, &r.Acknowledged, &r.Purging, &r.InitializedClean)
+	err := s.store.db.QueryRowContext(ctx, `SELECT wire,delivered,acknowledged,purging,initialized_clean,fenced_at FROM demo_retirements WHERE demo_id=?`, id).Scan(&r.Wire, &r.Delivered, &r.Acknowledged, &r.Purging, &r.InitializedClean, &r.FencedAt)
 	return r, err
 }
 
@@ -63,7 +64,13 @@ func (s *Server) expireDemos(ctx context.Context, now time.Time, evidence bool) 
 			if d.State == "anonymous" && !evidence {
 				return
 			}
-			if err := s.expireDemoLocked(ctx, d, now); err != nil {
+			var retireErr error
+			if d.State == "retiring" {
+				retireErr = s.retireDemoLocked(ctx, d, now, "expired")
+			} else {
+				retireErr = s.expireDemoLocked(ctx, d, now)
+			}
+			if err := retireErr; err != nil {
 				log.Printf("console: DEMO-EXPIRED: %s demo=%s host=%s box=%s: %v", demoCopy["DEMO-EXPIRED-CLEANUP"], d.ID, d.Host, d.AssignedBox, err)
 				jobFailed(ctx, err)
 			}
@@ -74,6 +81,30 @@ func (s *Server) expireDemos(ctx context.Context, now time.Time, evidence bool) 
 // expireDemoLocked shares publication's app mutex. The SQL fence commits
 // before any retirement object; retries retain its original signed lifetime.
 func (s *Server) expireDemoLocked(ctx context.Context, d DemoRow, now time.Time) error {
+	life, err := s.store.AppLife(d.AccountID, d.App)
+	if err != nil {
+		return err
+	}
+	if life == nil {
+		current, err := s.store.demoByID(ctx, d.ID)
+		if err != nil {
+			return err
+		}
+		if current.PurgedAt != 0 {
+			return nil
+		}
+		return demo.ErrPolicy
+	}
+	if now.Unix() < life.ExpiresAt {
+		return nil
+	}
+	return s.retireDemoLocked(ctx, d, now, "expired")
+}
+
+func (s *Server) retireDemoLocked(ctx context.Context, d DemoRow, now time.Time, reason string) error {
+	if reason != "expired" && reason != "operator" {
+		return demo.ErrPolicy
+	}
 	var err error
 	d, err = s.store.demoByID(ctx, d.ID)
 	if err != nil {
@@ -89,12 +120,22 @@ func (s *Server) expireDemoLocked(ctx context.Context, d DemoRow, now time.Time)
 	if life == nil || life.DemoID != d.ID || life.ControlPlane || life.Restoring {
 		return demo.ErrPolicy
 	}
-	if now.Unix() < life.ExpiresAt {
+	if d.State != "retiring" && reason == "expired" && now.Unix() < life.ExpiresAt {
 		return nil
 	}
+	s.demoControlMu.Lock()
+	fenced := false
+	defer func() {
+		if !fenced {
+			s.demoControlMu.Unlock()
+		}
+	}()
 	r, err := s.demoRetirement(ctx, d.ID)
 	if errors.Is(err, sql.ErrNoRows) {
 		receipt := demobuild.Retirement{Demo: demo.Descriptor{ID: d.ID, Host: d.Host, Lifetime: life.Lifetime, ExpiresAt: life.ExpiresAt}, Account: d.AccountSqid, App: d.App, Fleet: d.Fleet, Box: d.AssignedBox, Tombstone: now.Unix()}
+		if reason == "operator" {
+			receipt.Reason = "operator"
+		}
 		jobs, err := s.store.db.QueryContext(ctx, `SELECT id FROM demo_jobs WHERE demo_id=? ORDER BY id`, d.ID)
 		if err != nil {
 			return err
@@ -119,7 +160,8 @@ func (s *Server) expireDemoLocked(ctx context.Context, d DemoRow, now time.Time)
 			return err
 		}
 		defer tx.Rollback()
-		if _, err = tx.ExecContext(ctx, `INSERT INTO demo_retirements(demo_id,wire,acknowledged,initialized_clean) VALUES(?,?,?,?)`, d.ID, r.Wire, d.AssignedBox == "", d.AssignedBox == ""); err != nil {
+		r.FencedAt = max(now.UnixNano(), time.Now().UnixNano())
+		if _, err = tx.ExecContext(ctx, `INSERT INTO demo_retirements(demo_id,wire,acknowledged,initialized_clean,fenced_at) VALUES(?,?,?,?,?)`, d.ID, r.Wire, d.AssignedBox == "", d.AssignedBox == "", r.FencedAt); err != nil {
 			return err
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE demo_apps SET state='retiring',generation=generation+1,claim_token_hash=NULL,active_job_id='' WHERE demo_id=? AND state='anonymous'`, d.ID); err != nil {
@@ -131,20 +173,27 @@ func (s *Server) expireDemoLocked(ctx context.Context, d DemoRow, now time.Time)
 		if _, err = tx.ExecContext(ctx, `DELETE FROM demo_job_outbox WHERE job_id IN (SELECT id FROM demo_jobs WHERE demo_id=?)`, d.ID); err != nil {
 			return err
 		}
+		if _, err = tx.ExecContext(ctx, `UPDATE demo_serving SET revision=revision+1 WHERE id=1`); err != nil {
+			return err
+		}
 		if err = tx.Commit(); err != nil {
 			return err
 		}
+		s.recordDemoStopFence(r.FencedAt)
 		s.audit(&Account{ID: d.AccountID, Sqid: d.AccountSqid}, d.App, expiryActor, "demo-retire", demoCopy["DEMO-EXPIRED"])
 		r.Acknowledged = d.AssignedBox == ""
 		r.InitializedClean = r.Acknowledged
 	} else if err != nil {
 		return err
 	}
+	fenced = true
+	s.demoControlMu.Unlock()
+	s.wakeDemoBox(d.AssignedBox)
 	receipt, err := demobuild.VerifyRetirement(s.cfg.ReleasePub, r.Wire)
 	if err != nil {
 		return err
 	}
-	if receipt.Demo.Lifetime != life.Lifetime || receipt.Demo.ID != d.ID || receipt.Demo.Host != d.Host {
+	if receipt.Demo.ExpiresAt != life.ExpiresAt || receipt.Account != d.AccountSqid || receipt.App != d.App || receipt.Fleet != d.Fleet || receipt.Box != d.AssignedBox || receipt.Demo.Lifetime != life.Lifetime || receipt.Demo.ID != d.ID || receipt.Demo.Host != d.Host {
 		return demo.ErrPolicy
 	}
 	if err = s.cleanDemoSpools(ctx, false); err != nil {

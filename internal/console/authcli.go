@@ -498,6 +498,10 @@ func (s *Server) cliGateRefused(allow svcrole.Set, h http.HandlerFunc, refused f
 			s.noteSeen(p.Address, now)
 		}
 		if p.Kind == PrincipalService && !allow.Permits(p.Role) {
+			if demoOperatorPath(r.URL.Path) {
+				http.NotFound(w, r)
+				return
+			}
 			if refused != nil {
 				refused(r, p, http.StatusForbidden)
 			}
@@ -1043,6 +1047,7 @@ func (s *Server) registerCLIRoutes() {
 	// instances may reach. The operator gate (apiSystemRoller: an ops account
 	// owner or CARLOS_SYSTEM_OPERATORS) is in the handlers, because a person
 	// always passes cliRoute's Set.
+	s.registerDemoOperatorRoutes()
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/policy", svcrole.Set{}, s.handleAPIPolicyGet)
 	s.cliRoute("PUT /api/cli/apps/{account}/{app}/policy", svcrole.Set{}, s.handleAPIPolicyPut)
 	// The object-storage API (apistore.go, issue #55) — declare a store, read
@@ -1193,6 +1198,12 @@ func (s *Server) registerCLIRoutes() {
 // appends its own view of the peer with SetXForwarded, so everything before
 // it may have been supplied by the client.
 func (s *Server) clientIP(r *http.Request) string {
+	return s.clientIPWithProof(r, s.forwardedByEdge)
+}
+
+// clientIPWithProof shares proxy selection while letting reports require a proof
+// even before login has closed its unsigned-forwarding rollout window.
+func (s *Server) clientIPWithProof(r *http.Request, verify func(*http.Request, string) bool) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
@@ -1206,7 +1217,7 @@ func (s *Server) clientIP(r *http.Request) string {
 	if xff == "" {
 		return host
 	}
-	if isLoopbackPeer(host) && !s.forwardedByEdge(r, xff) {
+	if isLoopbackPeer(host) && !verify(r, xff) {
 		return host
 	}
 	parts := strings.Split(xff, ",")

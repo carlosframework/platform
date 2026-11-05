@@ -2742,6 +2742,39 @@ platform's own release channel, and the deployment-wide settings an operator
 owns.
 
 <!-- COPY: managed fleet settings text awaits controller copy review. -->
+#### carlos system demos
+
+Manage anonymous demos through your configured console. Ops account owners and
+listed system operators can stop serving or remove an exact public demo host.
+Check serving confirmation and cleanup separately. A protected worker can take up to
+35 seconds to confirm a stop. Cleanup stays pending until the box acknowledges
+its purge. Old workers must be drained and upgraded before activation.
+
+```sh
+carlos system demos status
+carlos system demos serving off
+carlos system demos takedown --host shop.example.com
+carlos system demos takedown-status --host shop.example.com
+carlos system demos serving on
+carlos system demos reports --limit 50
+carlos system demos reports --after <id> --limit 50
+carlos system demos reports resolve --id <id>
+```
+
+Caps apply to one lifetime: 2,000 requests and 200,000,000 body bytes by default.
+Changing the configured caps affects new demos. Turning serving on preserves
+existing counters and never restores a retired demo. Remove old Plan 1 demos
+before activation. They cannot be given a fresh allowance.
+
+Reports are listed oldest first, including resolved reports. Use `--after` with
+an ID from the preceding page and `--limit` from 1 to 100. Resolving a report does
+not take its demo down. Recheck the first page when reviewing new arrivals.
+Pagination is not a fixed snapshot.
+
+`status`, `serving`, `takedown`, and `takedown-status` accept `--console` to choose
+a console. `--host` requires the exact public demo hostname. Successful commands
+and pending operations exit 0. Remote failures exit 1. Invalid arguments exit 2.
+
 #### carlos system managed-fleets show
 
 Read the deployment's managed fleet settings through the console:

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/demobuild"
 	"github.com/carlosframework/platform/internal/interactive"
 	"golang.org/x/net/websocket"
@@ -18,6 +19,9 @@ import (
 const demoBuildStreamPath = "/api/box/demo-builds"
 
 type demoPeer struct {
+	serving     *demo.ServingControl
+	issued      []demo.ServingControl
+	servingAck  int64
 	name, token string
 	ready       demobuild.WorkerReady
 	seen        time.Time
@@ -42,7 +46,7 @@ func (s *Server) demoEligiblePeers() []demoPeer {
 	defer s.demoJobs.mu.Unlock()
 	var out []demoPeer
 	for _, p := range s.demoJobs.peers {
-		if !s.demoPeerOK(p) || !p.ready.Valid() {
+		if !s.demoPeerOK(p) || (!p.ready.Valid() || p.ready.ServingProbe == 0) {
 			continue
 		}
 		reg, err := openRegistry(s.cfg.Registry)
@@ -117,7 +121,10 @@ func (s *Server) handleDemoBuildStream(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var ready demobuild.WorkerReady
-		if demobuild.DecodeMessage(raw, &ready) != nil || (!ready.Valid() && ready != (demobuild.WorkerReady{})) {
+		if demobuild.DecodeMessage(raw, &ready) != nil || (!ready.Valid() && !ready.EmptyBuild()) {
+			return
+		}
+		if ready.ServingAck != 0 {
 			return
 		}
 		p := &demoPeer{name: name, token: token, ready: ready, seen: time.Now(), wake: make(chan struct{}, 1), ws: ws}
@@ -155,7 +162,10 @@ func (s *Server) handleDemoBuildStream(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				var next demobuild.WorkerReady
-				if demobuild.DecodeMessage(b, &next) != nil || (!next.Valid() && next != (demobuild.WorkerReady{})) {
+				if demobuild.DecodeMessage(b, &next) != nil || (!next.Valid() && !next.EmptyBuild()) {
+					return
+				}
+				if err := s.ackDemoServing(ctx, p, next.ServingAck); err != nil {
 					return
 				}
 				s.demoJobs.mu.Lock()
@@ -166,6 +176,7 @@ func (s *Server) handleDemoBuildStream(w http.ResponseWriter, r *http.Request) {
 				if !valid {
 					return
 				}
+				s.wakeDemoBox(p.box())
 			}
 		}()
 		defer func() { ws.Close(); <-received }()
@@ -202,6 +213,10 @@ func (s *Server) sendDemoPending(ctx context.Context, p *demoPeer, replayRetirem
 		_ = p.ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
 		return websocket.JSON.Send(p.ws, m)
 	}
+	controlled, err := s.sendDemoServing(ctx, p)
+	if err != nil {
+		return err
+	}
 	if replayRetirements {
 		retirements, err := s.pendingDemoRetirements(ctx, p.name)
 		if err != nil {
@@ -216,7 +231,7 @@ func (s *Server) sendDemoPending(ctx context.Context, p *demoPeer, replayRetirem
 	if err := send(demobuild.StreamMessage{Reconcile: hint}); err != nil {
 		return err
 	}
-	if !s.cfg.Demo.Enabled || !ready.Valid() {
+	if !controlled || !s.demoServingOn(ctx) || !ready.Valid() {
 		return nil
 	}
 	rows, err := s.store.db.QueryContext(ctx, `SELECT j.id FROM demo_jobs j WHERE j.box=? AND j.state='queued' AND NOT EXISTS (SELECT 1 FROM demo_job_outbox o WHERE o.job_id=j.id) ORDER BY j.deadline LIMIT ?`, p.box(), demobuild.QueueLimit)

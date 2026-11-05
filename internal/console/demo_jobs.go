@@ -91,7 +91,7 @@ func demoSourceKey(j demobuild.Job) string {
 // placement load and the global queue check. No store write happens here.
 func (s *Server) insertDemoJob(ctx context.Context, tx *sql.Tx, d DemoRow, life AppLife, src demobuild.Source) (demobuild.Job, error) {
 	var j demobuild.Job
-	if !s.cfg.Demo.Enabled || s.cfg.HostClaim || len(s.cfg.Key) != ed25519.PrivateKeySize || !demoLifeValid(d, &life, time.Now()) || d.ActiveJobID != "" {
+	if !s.cfg.Demo.EdgeProtections || !demoServingEnabled(ctx, tx) || !s.cfg.Demo.Enabled || s.cfg.HostClaim || len(s.cfg.Key) != ed25519.PrivateKeySize || !demoLifeValid(d, &life, time.Now()) || d.ActiveJobID != "" {
 		return j, errDemoJob
 	}
 	sum := sha256.Sum256(src.Archive)
@@ -149,6 +149,11 @@ func (s *Server) insertDemoJob(ctx context.Context, tx *sql.Tx, d DemoRow, life 
 	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO demo_job_outbox(job_id,source) VALUES(?,?)`, id, src.Archive); err != nil {
 		return j, err
+	}
+	if best != d.AssignedBox {
+		if _, err = tx.ExecContext(ctx, `UPDATE demo_serving SET revision=revision+1 WHERE id=1`); err != nil {
+			return j, err
+		}
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE demo_apps SET assigned_box=?,active_job_id=?,source_sha256=? WHERE demo_id=?`, best, id, sum[:], d.ID)
 	return j, err

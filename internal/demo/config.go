@@ -21,6 +21,8 @@ var ErrConfig = errors.New("DEMO-CONFIG")
 
 type Config struct {
 	Enabled                                  bool
+	EdgeProtections                          bool
+	RequestCap, BandwidthCapBytes            int64
 	Account, Fleet, Domain                   string
 	CreatePerIPDay, CreateGlobalDay, MaxLive int
 	BuildWorker                              bool
@@ -29,8 +31,8 @@ type Config struct {
 }
 
 func LoadConfig(getenv func(string) string) (Config, error) {
-	c := Config{CreatePerIPDay: 30, CreateGlobalDay: 100, MaxLive: 20, BuildConcurrency: 1}
-	for key, dst := range map[string]*bool{"CARLOS_DEMO_APPS": &c.Enabled, "CARLOS_DEMO_BUILD_WORKER": &c.BuildWorker} {
+	c := Config{CreatePerIPDay: 30, CreateGlobalDay: 100, MaxLive: 20, BuildConcurrency: 1, RequestCap: DefaultRequestCap, BandwidthCapBytes: DefaultBandwidthCapBytes}
+	for key, dst := range map[string]*bool{"CARLOS_DEMO_EDGE_PROTECTIONS": &c.EdgeProtections, "CARLOS_DEMO_APPS": &c.Enabled, "CARLOS_DEMO_BUILD_WORKER": &c.BuildWorker} {
 		switch getenv(key) {
 		case "":
 		case "1":
@@ -50,6 +52,21 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 				return Config{}, fmt.Errorf("%w: %s must be a positive integer", ErrConfig, key)
 			}
 			*dst = n
+		}
+	}
+	for key, setting := range map[string]struct {
+		dst *int64
+		max int64
+	}{
+		"CARLOS_DEMO_REQUEST_CAP":         {&c.RequestCap, MaxRequestCap},
+		"CARLOS_DEMO_BANDWIDTH_CAP_BYTES": {&c.BandwidthCapBytes, MaxBandwidthCapBytes},
+	} {
+		if raw := getenv(key); raw != "" {
+			n, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil || n < 1 || n > setting.max {
+				return Config{}, fmt.Errorf("%w: %s", ErrConfig, key)
+			}
+			*setting.dst = n
 		}
 	}
 	if err := c.Validate(); err != nil {

@@ -19,7 +19,7 @@ import (
 
 func demoTestConfig(t *testing.T) demo.Config {
 	t.Helper()
-	env := map[string]string{"CARLOS_DEMO_APPS": "1", "CARLOS_DEMO_ACCOUNT": "shop", "CARLOS_DEMO_FLEET": "demo", "CARLOS_DEMO_DOMAIN": "demo.example.com"}
+	env := map[string]string{"CARLOS_DEMO_EDGE_PROTECTIONS": "1", "CARLOS_DEMO_APPS": "1", "CARLOS_DEMO_ACCOUNT": "shop", "CARLOS_DEMO_FLEET": "demo", "CARLOS_DEMO_DOMAIN": "demo.example.com"}
 	cfg, err := demo.LoadConfig(func(k string) string { return env[k] })
 	if err != nil {
 		t.Fatal(err)
@@ -34,6 +34,9 @@ func demoTestStore(t *testing.T) (*Store, string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
+	if _, err := st.db.Exec(`UPDATE demo_serving SET enabled=1`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := st.EnsureAccount(42, "shop", "shop", time.Now()); err != nil {
 		t.Fatal(err)
 	}
@@ -202,7 +205,7 @@ func TestDemoUpdateAuthorityStore(t *testing.T) {
 	if err := st.SpendDemoUpdate(t.Context(), row.ID, in.Now); !errors.Is(err, ErrDemoBusy) {
 		t.Fatalf("active job: %v", err)
 	}
-	srv := &Server{store: st}
+	srv := &Server{store: st, cfg: Config{Demo: in.Config}}
 	called := false
 	if err := srv.withDemoLocked(context.Background(), row.ID, func(got DemoRow, l AppLife) error {
 		called = true

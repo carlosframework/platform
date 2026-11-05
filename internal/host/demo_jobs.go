@@ -39,6 +39,10 @@ type demoRootBuilder interface {
 }
 
 type demoWorker struct {
+	serving     demoServingState
+	trafficGate *sync.RWMutex
+	traffic     *demoTrafficStore
+	stopTraffic func(context.Context, demo.TrafficIdentity) error
 	reg         *registry.Registry
 	data        release.Store
 	dataPrefix  string
@@ -60,7 +64,7 @@ type demoWorker struct {
 	notify      func()
 }
 
-func startDemoWorker(ctx context.Context, reg *registry.Registry, data release.Store, dataPrefix string) {
+func startDemoWorker(ctx context.Context, reg *registry.Registry, data release.Store, dataPrefix string, traffic *demoTrafficStore, stopTraffic func(context.Context, demo.TrafficIdentity) error, installed func(*demoWorker)) {
 	if os.Getenv("CARLOS_DEMO_BUILD_WORKER") != "1" {
 		return
 	}
@@ -96,14 +100,15 @@ func startDemoWorker(ctx context.Context, reg *registry.Registry, data release.S
 		log.Printf("agent: demo worker: console origin unavailable")
 		return
 	}
-	w := &demoWorker{reg: reg, data: data, dataPrefix: dataPrefix, purge: instancectl.NewClient(controlsock.Path).PurgeDemo, cfg: cfg, pub: pub, box: identity.Label, base: base, store: store, credentials: fleetCredential(os.Getenv), build: root.BuildDemo, notify: func() { backstopFullDue.Store(true) }}
+	w := &demoWorker{traffic: traffic, stopTraffic: stopTraffic, reg: reg, data: data, dataPrefix: dataPrefix, purge: instancectl.NewClient(controlsock.Path).PurgeDemo, cfg: cfg, pub: pub, box: identity.Label, base: base, store: store, credentials: fleetCredential(os.Getenv), build: root.BuildDemo, notify: func() { backstopFullDue.Store(true) }}
 	w.http = &http.Client{Timeout: demobuild.ResultGrace, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	w.readiness = root.DemoBuildReadiness
 	w.pickup = w.pickupHTTP
 	w.acknowledge = w.acknowledgeDemoHTTP
 	w.complete = func(ctx context.Context, b []byte) error { return w.acknowledgeDemoPhaseHTTP(ctx, b, true) }
+	installed(w)
 	go func() {
-		delay := time.Second
+		var delay time.Duration
 		for {
 			err := w.Connect(ctx)
 			if ctx.Err() != nil {
@@ -111,15 +116,13 @@ func startDemoWorker(ctx context.Context, reg *registry.Registry, data release.S
 			} else if err != nil {
 				log.Printf("agent: demo stream: %v", err)
 			}
+			delay = w.demoReconnectDelay(delay)
 			timer := time.NewTimer(delay)
 			select {
 			case <-ctx.Done():
 				timer.Stop()
 				return
 			case <-timer.C:
-			}
-			if delay < 15*time.Second {
-				delay = min(delay*2, 15*time.Second)
 			}
 		}
 	}()
@@ -147,6 +150,9 @@ func (w *demoWorker) Accept(ctx context.Context, signedJob []byte) error {
 	if err != nil {
 		return err
 	}
+	if !w.demoJobAllowed(j, time.Now()) {
+		return demobuild.ErrJob
+	}
 	wire, err := w.pickup(ctx, j)
 	if err != nil {
 		return err
@@ -162,6 +168,9 @@ func (w *demoWorker) Accept(ctx context.Context, signedJob []byte) error {
 	}
 	buildCtx, cancel := context.WithDeadline(ctx, minDemoDeadline(picked.Deadline))
 	defer cancel()
+	if !w.demoJobAllowed(j, time.Now()) {
+		return demobuild.ErrJob
+	}
 	src, err := w.readSource(buildCtx, j)
 	var out demobuild.BuildOutput
 	if err == nil {
@@ -333,6 +342,8 @@ func (w *demoWorker) drain(ctx context.Context, in <-chan []byte) {
 }
 
 func (w *demoWorker) Connect(ctx context.Context) error {
+	w.beginDemoServing()
+	defer w.closeDemoServing()
 	w.clearReady()
 	defer w.clearReady()
 	h, err := w.headers()
@@ -369,6 +380,9 @@ func (w *demoWorker) Connect(ctx context.Context) error {
 	queueRetirement := func(wire []byte) {
 		receipt, err := demobuild.VerifyRetirement(w.pub, wire)
 		if err != nil || receipt.Box != w.box || w.cfg.ValidateBinding(receipt.Demo, receipt.Account, receipt.App, receipt.Demo.Host, receipt.Demo.Lifetime, receipt.Fleet) != nil {
+			return
+		}
+		if err := w.fenceDemoServing(ctx, demo.TrafficIdentity{ID: receipt.Demo.ID, Lifetime: receipt.Demo.Lifetime, Host: receipt.Demo.Host}); err != nil {
 			return
 		}
 		retirementMu.Lock()
@@ -447,7 +461,7 @@ func (w *demoWorker) Connect(ctx context.Context) error {
 		for {
 			_ = ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
 
-			if err := websocket.JSON.Send(ws, w.buildReady()); err != nil {
+			if err := websocket.JSON.Send(ws, w.demoHeartbeat(time.Now())); err != nil {
 				cancel()
 				ws.Close()
 				return
@@ -461,6 +475,7 @@ func (w *demoWorker) Connect(ctx context.Context) error {
 		}
 	}()
 	defer func() {
+		w.closeDemoServing()
 		cancel()
 		ws.Close()
 		<-done
@@ -478,6 +493,10 @@ func (w *demoWorker) Connect(ctx context.Context) error {
 		if demobuild.DecodeMessage(raw, &msg) != nil {
 			return errors.New("demo-build: malformed stream")
 		}
+		if msg.Serving != nil {
+			// Refusal closes serving, but retirement delivery must keep running.
+			_ = w.applyDemoServing(*msg.Serving, time.Now())
+		}
 		if len(msg.Retirement) > 0 {
 			// Keep one pending or running receipt per signed demo ID. Cleanup
 			// cannot block the stream, and repeated delivery cannot fill its queue.
@@ -486,7 +505,7 @@ func (w *demoWorker) Connect(ctx context.Context) error {
 		if msg.Reconcile && w.notify != nil {
 			w.notify()
 		}
-		if len(msg.Job) > 0 {
+		if len(msg.Job) > 0 && w.demoControlInstalled() {
 			select {
 			case in <- msg.Job:
 			case <-ctx.Done():

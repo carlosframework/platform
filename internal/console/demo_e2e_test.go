@@ -101,7 +101,7 @@ func TestDemoSourceToLiveAndUpdate(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ws.Close()
-	ready := demobuild.WorkerReady{Capability: "anonymous-demo-v1", GOARCH: "arm64", BundleSHA256: strings.Repeat("a", 64), Slots: 1}
+	ready := demobuild.WorkerReady{ServingProbe: 1, Capability: "anonymous-demo-v1", GOARCH: "arm64", BundleSHA256: strings.Repeat("a", 64), Slots: 1}
 	if err := websocket.JSON.Send(ws, ready); err != nil {
 		t.Fatal(err)
 	}
@@ -123,6 +123,7 @@ func TestDemoSourceToLiveAndUpdate(t *testing.T) {
 			case <-ctx.Done():
 				return
 			case <-tick.C:
+				ready.ServingProbe++
 				if websocket.JSON.Send(ws, ready) != nil {
 					return
 				}
@@ -174,6 +175,7 @@ func TestDemoSourceToLiveAndUpdate(t *testing.T) {
 	var token, host, firstVersion string
 	var expires, createdBefore, createdAfter int64
 	var lastJob demobuild.Job
+	counter := new(demoLiveCounter)
 	for generation := 0; generation < 2; generation++ {
 		if generation == 0 {
 			createdBefore = time.Now().Unix()
@@ -353,6 +355,12 @@ func TestDemoSourceToLiveAndUpdate(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		// This Plan 1 release/data witness supplies admitted traffic. Task 4
+		// tests stream authority separately; Task 6 owns the combined witness.
+		localEdge.SetDemoBoxLabel(j.Box)
+		localEdge.SetDemoTraffic(counter, func(rt registry.Route, now time.Time) bool {
+			return rt.DemoID == j.DemoID && rt.DemoLifetime == j.Lifetime && rt.DemoExpiresAt > now.Unix()
+		})
 		serving.Store(localEdge)
 		var status map[string]any
 		deadline = time.Now().Add(15 * time.Second)
@@ -663,6 +671,7 @@ func demoE2EEdge(t *testing.T, component string, cfg demo.Config, reg *registry.
 	var e *edge.Edge
 	var err error
 	t.Run(component+"-environment", func(t *testing.T) {
+		t.Setenv("CARLOS_DEMO_EDGE_PROTECTIONS", "1")
 		t.Setenv("CARLOS_DEMO_ACCOUNT", cfg.Account)
 		t.Setenv("CARLOS_DEMO_FLEET", cfg.Fleet)
 		t.Setenv("CARLOS_DEMO_DOMAIN", cfg.Domain)

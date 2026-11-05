@@ -45,7 +45,7 @@ func TestDemoDomainRouting(t *testing.T) {
 	cfg := ReconcileConfig{Region: rec.Region, FleetBox: rec.FleetBox, DataDir: data}
 	mustPass(t, store, local, cfg)
 	rt := getRow(t, local, rec.Host)
-	if rt == nil || rt.DemoID != id.ID || rt.Socket != NestedSocket(rec.Host) || rt.Assigned == "" {
+	if rt == nil || rt.DemoID != id.ID || rt.Socket != NestedSocket(rec.Host) || rt.Assigned != rec.FleetBoxAt || rt.FleetBox != rec.FleetBox {
 		t.Fatalf("local route: %+v", rt)
 	}
 	rt.Provisioned = false

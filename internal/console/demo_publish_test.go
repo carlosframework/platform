@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -420,5 +421,54 @@ func TestDemoPublishResultStartsDeadline(t *testing.T) {
 	remaining := time.Until(time.Unix(0, until))
 	if remaining <= 0 || remaining > demoStartWindow {
 		t.Fatalf("ready result has no bounded starting deadline: %v", remaining)
+	}
+}
+
+func TestDemoProbeStillChecksApp(t *testing.T) {
+	s, d, _, _ := demoPublishFixture(t)
+	for _, tt := range []struct {
+		name, version, body string
+		status              int
+		want                bool
+	}{
+		{"app", "v1", "<body>shop</body>", 200, true},
+		{"empty", "v1", "", 200, true},
+		{"no-content", "v1", "", 204, true},
+		{"wrong-version", "v0", "<body>shop</body>", 200, false},
+		{"redirect", "v1", "<body>shop</body>", 302, false},
+		{"app-failure", "v1", "<body>shop</body>", 500, false},
+		{"reserved-stylesheet", "", "body{}", 200, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			calls := 0
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				if r.Method != "GET" || r.URL.Path != "/" || r.Host != d.Host || r.Header.Get("Cache-Control") != "no-cache" {
+					t.Error("probe changed")
+				}
+				w.Header().Set("X-Carlos-Version", tt.version)
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				if tt.status == 302 {
+					w.Header().Set("Location", "/next")
+				}
+				w.WriteHeader(tt.status)
+				if tt.status != 204 {
+					_, _ = io.WriteString(w, tt.body)
+				}
+			}))
+			defer server.Close()
+			base := server.Client().Transport
+			s.demoTransport = demoReadyTransport(func(r *http.Request) (*http.Response, error) {
+				// Change only the test dial target. The production probe and HTTP Host
+				// still use the canonical demo identity and never follow a redirect.
+				q := r.Clone(r.Context())
+				q.URL.Host = strings.TrimPrefix(server.URL, "https://")
+				return base.RoundTrip(q)
+			})
+			ready, err := s.demoReady(t.Context(), d, "v1")
+			if err != nil || ready != tt.want || calls != 1 {
+				t.Fatalf("ready=%v err=%v requests=%d", ready, err, calls)
+			}
+		})
 	}
 }

@@ -6,12 +6,14 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"github.com/carlosframework/platform/internal/demo"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -48,6 +50,7 @@ func (*demoLiveProcess) OnGenRetired(func(string, string)) {}
 
 func TestDemoUsesRealReleasePathGET(t *testing.T) {
 	s, d, j, out := demoPublishFixture(t)
+	t.Setenv("CARLOS_DEMO_EDGE_PROTECTIONS", "1")
 	t.Setenv("CARLOS_DEMO_DOMAIN", s.cfg.Demo.Domain)
 	t.Setenv("CARLOS_DEMO_ACCOUNT", s.cfg.Demo.Account)
 	t.Setenv("CARLOS_DEMO_FLEET", s.cfg.Demo.Fleet)
@@ -169,6 +172,13 @@ func TestDemoUsesRealReleasePathGET(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// This release-path fixture supplies an already-admitted resident. The
+	// serving-stream and durable counter contracts have separate witnesses.
+	counter := new(demoLiveCounter)
+	box.SetDemoBoxLabel(j.Box)
+	box.SetDemoTraffic(counter, func(rt registry.Route, now time.Time) bool {
+		return rt.DemoID == d.ID && rt.DemoLifetime == j.Lifetime && rt.DemoExpiresAt > now.Unix()
+	})
 	hub, err := edge.New(hubReg, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -224,6 +234,9 @@ func TestDemoUsesRealReleasePathGET(t *testing.T) {
 	s.demoTransport = transport
 	if ok, err := s.demoReady(t.Context(), d, version); err != nil || !ok {
 		t.Fatalf("exact demo GET not live: %v %v", ok, err)
+	}
+	if counter.requests.Load() != 1 {
+		t.Fatal("readiness did not cross resident admission")
 	}
 	if ok, err := s.demoReady(t.Context(), d, "v0.0.0-demo.2"); err != nil || ok {
 		t.Fatalf("wrong version ready: %v %v", ok, err)
@@ -305,4 +318,14 @@ func TestDemoPublishReadinessRefusesRedirectAndErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+type demoLiveCounter struct{ requests atomic.Int64 }
+
+func (c *demoLiveCounter) Admit(context.Context, demo.TrafficIdentity) error {
+	c.requests.Add(1)
+	return nil
+}
+func (c *demoLiveCounter) DebitBytes(_ context.Context, _ demo.TrafficIdentity, n int64) (int64, error) {
+	return n, nil
 }

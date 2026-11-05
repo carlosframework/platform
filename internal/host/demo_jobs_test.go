@@ -46,6 +46,7 @@ func TestDemoJobsWorkerFencing(t *testing.T) {
 		picked.Add(1)
 		return nil, errors.New("not picked")
 	}}
+	allowDemoWorkerJob(t, w, j)
 	if err := w.Accept(t.Context(), wire); err == nil {
 		t.Fatal("failed pickup accepted")
 	}
@@ -107,6 +108,7 @@ func TestDemoJobsWorkerPendingDrains(t *testing.T) {
 		}
 		return nil, errors.New("stop at pickup")
 	}}
+	allowDemoWorkerJob(t, w, demobuild.Job{DemoID: identity.ID, Host: identity.Name + ".demo.example.com", Lifetime: "life"})
 	in := make(chan []byte, 16)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
@@ -254,7 +256,7 @@ func TestDemoJobsWorkerDelivery(t *testing.T) {
 					}
 				}
 
-				if err := websocket.JSON.Send(ws, demobuild.StreamMessage{Job: wire}); err != nil {
+				if err := websocket.JSON.Send(ws, demobuild.StreamMessage{Serving: &demo.ServingControl{Revision: 1, Probe: ready.ServingProbe, ValidUntil: time.Now().Add(30 * time.Second).Unix(), Enabled: true, Demos: []demo.ServingDemo{{Identity: demo.TrafficIdentity{ID: j.DemoID, Host: j.Host, Lifetime: j.Lifetime}, Caps: demo.TrafficCaps{Requests: 2000, BodyBytes: 200000000}, ExpiresAt: time.Now().Add(time.Hour).Unix(), Initialize: true}}}, Job: wire}); err != nil {
 					return
 				}
 				var next []byte
@@ -362,6 +364,7 @@ func TestDemoJobsWorkerDelivery(t *testing.T) {
 		return demobuild.WorkerReady{Capability: "anonymous-demo-v1", GOARCH: "arm64", Slots: 1, BundleSHA256: j.BundleSHA256}, nil
 	}
 	w.pickup = w.pickupHTTP
+	allowDemoWorkerJob(t, w, j)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	done := make(chan struct{})
 	go func() { defer close(done); _ = w.Connect(ctx) }()
@@ -374,6 +377,7 @@ func TestDemoJobsWorkerDelivery(t *testing.T) {
 	// A stream completion result is followed by shutdown, which joins the build.
 	cancel()
 	<-done
+	allowDemoWorkerJob(t, w, j)
 	if err := w.Accept(t.Context(), wire); err == nil {
 		t.Fatal("duplicate pickup succeeded")
 	}
@@ -398,5 +402,24 @@ func TestDemoWorkerConsoleOrigin(t *testing.T) {
 		if got, err := demoConsoleOrigin(os.Getenv); err == nil {
 			t.Errorf("accepted origin %q as %q", bad, got)
 		}
+	}
+}
+
+func allowDemoWorkerJob(t *testing.T, w *demoWorker, j demobuild.Job) {
+	t.Helper()
+	if w.traffic == nil {
+		var err error
+		w.traffic, err = openDemoTraffic(filepath.Join(t.TempDir(), "demo-traffic.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { w.traffic.Close() })
+	}
+	w.cfg.EdgeProtections = true
+	w.beginDemoServing()
+	now := time.Now()
+	c := demo.ServingControl{Revision: 1, Probe: w.demoHeartbeat(now).ServingProbe, ValidUntil: now.Add(30 * time.Second).Unix(), Enabled: true, Demos: []demo.ServingDemo{{Identity: demo.TrafficIdentity{ID: j.DemoID, Lifetime: j.Lifetime, Host: j.Host}, Caps: demo.TrafficCaps{Requests: 2000, BodyBytes: 200000000}, ExpiresAt: now.Add(time.Hour).Unix(), Initialize: true}}}
+	if err := w.applyDemoServing(c, now); err != nil {
+		t.Fatal(err)
 	}
 }

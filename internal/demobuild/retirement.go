@@ -11,6 +11,7 @@ import (
 // Retirement is console authority to stop and purge one permanently reserved
 // host. It has no expiry: an offline assigned box must still consume it.
 type Retirement struct {
+	Reason    string          `json:"reason,omitempty"`
 	Demo      demo.Descriptor `json:"demo"`
 	Account   string          `json:"account"`
 	App       string          `json:"app"`
@@ -23,7 +24,7 @@ type Retirement struct {
 const retirementDomain = "carlos-demo-retirement-v1\x00"
 
 func (r Retirement) valid() bool {
-	if demo.ValidateBinding(r.Demo, r.Account, r.App, r.Demo.Host, r.Demo.Lifetime, r.Fleet) != nil || r.Tombstone < r.Demo.ExpiresAt || len(r.Jobs) > 61 {
+	if demo.ValidateBinding(r.Demo, r.Account, r.App, r.Demo.Host, r.Demo.Lifetime, r.Fleet) != nil || r.Tombstone <= 0 || (r.Reason != "" && r.Reason != "expired" && r.Reason != "operator") || (r.Reason != "operator" && r.Tombstone < r.Demo.ExpiresAt) || len(r.Jobs) > 61 {
 		return false
 	}
 	for _, id := range r.Jobs {

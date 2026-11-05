@@ -80,6 +80,12 @@ CREATE TABLE IF NOT EXISTS demo_retirements(demo_id TEXT PRIMARY KEY, wire BLOB 
 	if err != nil {
 		return err
 	}
+	if err := s.migrateDemoServing(); err != nil {
+		return err
+	}
+	if err := s.migrateDemoReports(); err != nil {
+		return err
+	}
 	return s.migrateDemoJobs()
 }
 
@@ -201,7 +207,7 @@ func (s *Store) ReserveDemo(ctx context.Context, in DemoAdmission) (DemoRow, err
 	}
 	hash := sha256.Sum256(raw)
 	id, err := base64.RawURLEncoding.Strict().DecodeString(in.Identity.ID)
-	if err != nil || len(id) != 16 || !c.Enabled || c.Validate() != nil || in.AccountID == OpsAccountID || in.AccountSqid != c.Account || in.Fleet != c.Fleet || in.Host != in.Identity.Name+"."+c.Domain || !demo.ValidPublicName(in.Identity.Name) || in.Identity.App != demo.AppPrefix+in.Identity.Name || subtle.ConstantTimeCompare(hash[:], in.Identity.TokenHash[:]) != 1 || in.Now.IsZero() {
+	if err != nil || len(id) != 16 || !c.Enabled || !c.EdgeProtections || c.Validate() != nil || in.AccountID == OpsAccountID || in.AccountSqid != c.Account || in.Fleet != c.Fleet || in.Host != in.Identity.Name+"."+c.Domain || !demo.ValidPublicName(in.Identity.Name) || in.Identity.App != demo.AppPrefix+in.Identity.Name || subtle.ConstantTimeCompare(hash[:], in.Identity.TokenHash[:]) != 1 || in.Now.IsZero() {
 		return zero, demo.ErrConfig
 	}
 	tx, err := s.demoTx(ctx)
@@ -209,6 +215,9 @@ func (s *Store) ReserveDemo(ctx context.Context, in DemoAdmission) (DemoRow, err
 		return zero, err
 	}
 	defer tx.Rollback()
+	if !demoServingEnabled(ctx, tx) {
+		return zero, demo.ErrTrafficUnavailable
+	}
 	var account string
 	if err = tx.QueryRowContext(ctx, `SELECT sqid FROM accounts WHERE id=? AND deleted_at=0`, in.AccountID).Scan(&account); err != nil {
 		return zero, err
@@ -255,6 +264,16 @@ func (s *Store) ReserveDemo(ctx context.Context, in DemoAdmission) (DemoRow, err
 	}
 	row, err := scanDemo(tx.QueryRowContext(ctx, `SELECT `+demoCols+` FROM demo_apps WHERE demo_id=?`, in.Identity.ID))
 	if err != nil {
+		return zero, err
+	}
+	caps := demo.TrafficCaps{Requests: c.RequestCap, BodyBytes: c.BandwidthCapBytes}
+	if !caps.Valid() {
+		return zero, demo.ErrConfig
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO demo_caps(demo_id,lifetime,request_cap,byte_cap) SELECT demo_id,lifetime,?,? FROM apps WHERE account_id=? AND app=?`, caps.Requests, caps.BodyBytes, row.AccountID, row.App); err != nil {
+		return zero, err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE demo_serving SET revision=revision+1 WHERE id=1`); err != nil {
 		return zero, err
 	}
 	if in.job != nil {
@@ -346,6 +365,9 @@ func (s *Store) SpendDemoUpdate(ctx context.Context, id string, now time.Time) e
 	if err != nil {
 		return err
 	}
+	if !demoServingEnabled(ctx, tx) {
+		return demo.ErrTrafficUnavailable
+	}
 	if !demoLifeValid(row, &life, now) {
 		return ErrDemoToken
 	}
@@ -391,6 +413,15 @@ func (s *Server) withDemoLocked(ctx context.Context, id string, fn func(DemoRow,
 	if err = ctx.Err(); err != nil {
 		return err
 	}
+	s.demoControlMu.RLock()
+	defer s.demoControlMu.RUnlock()
+	if !s.demoServingOn(ctx) {
+		return demo.ErrTrafficUnavailable
+	}
+	var snapshot int
+	if err := s.store.db.QueryRowContext(ctx, `SELECT 1 FROM demo_caps WHERE demo_id=? AND lifetime=?`, row.ID, life.Lifetime).Scan(&snapshot); err != nil {
+		return ErrDemoToken
+	}
 	return fn(row, *life)
 }
 
@@ -404,11 +435,20 @@ func (s *Store) WipeDemoAbuse(ctx context.Context, now time.Time) error {
 	}
 	defer tx.Rollback()
 	cutoff := now.Add(-7 * 24 * time.Hour).Unix()
+	if _, err = tx.ExecContext(ctx, `DELETE FROM demo_report_attempts WHERE attempted_at<=?`, now.Add(-24*time.Hour).UnixNano()); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM demo_reports WHERE demo_id IN (SELECT demo_id FROM demo_apps WHERE purged_at>0 AND purged_at<=?)`, cutoff); err != nil {
+		return err
+	}
 	if _, err = tx.ExecContext(ctx, `UPDATE demo_apps SET creating_ip='',source_sha256=X'',client='' WHERE purged_at>0 AND purged_at<=? AND (creating_ip!='' OR length(source_sha256)>0 OR client!='')`, cutoff); err != nil {
 		return err
 	}
 	const expired = `SELECT d.demo_id FROM demo_apps d JOIN demo_host_tombstones t ON t.demo_id=d.demo_id AND t.host=d.host WHERE d.purged_at>0 AND d.purged_at<=? AND NOT EXISTS (SELECT 1 FROM demo_retirements r WHERE r.demo_id=d.demo_id)`
 	if _, err = tx.ExecContext(ctx, `DELETE FROM demo_jobs WHERE demo_id IN (`+expired+`)`, cutoff); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM demo_caps WHERE demo_id IN (`+expired+`)`, cutoff); err != nil {
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, `DELETE FROM demo_apps WHERE demo_id IN (`+expired+`)`, cutoff); err != nil {

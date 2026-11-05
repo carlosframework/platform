@@ -137,6 +137,8 @@ func strictJobJSON(b []byte, v any) error {
 // WorkerReady is reported over an authenticated box stream only after root
 // verifies its bundle and isolation contract. Slots is the root build budget.
 type WorkerReady struct {
+	ServingProbe uint64 `json:"servingProbe,omitempty"`
+	ServingAck   int64  `json:"servingAck,omitempty"`
 	Capability   string `json:"capability"`
 	GOARCH       string `json:"goarch"`
 	BundleSHA256 string `json:"bundle_sha256"`
@@ -158,9 +160,10 @@ type BuildOutput struct {
 // StreamMessage carries signed work or a reconciliation hint. Hints grant no
 // authority: the existing pass verifies the policies and records it reads.
 type StreamMessage struct {
-	Retirement []byte `json:"retirement,omitempty"`
-	Job        []byte `json:"job,omitempty"`
-	Reconcile  bool   `json:"reconcile,omitempty"`
+	Serving    *demo.ServingControl `json:"serving,omitempty"`
+	Retirement []byte               `json:"retirement,omitempty"`
+	Job        []byte               `json:"job,omitempty"`
+	Reconcile  bool                 `json:"reconcile,omitempty"`
 }
 
 // DecodeMessage bounds and strictly decodes transport metadata, rejecting
@@ -176,3 +179,9 @@ func DecodeMessage(b []byte, v any) error {
 var demoLockJSON string
 
 func DefaultLock() (Lock, error) { return ReadLock(strings.NewReader(demoLockJSON)) }
+
+func (r WorkerReady) EmptyBuild() bool {
+	r.ServingProbe = 0
+	r.ServingAck = 0
+	return r == (WorkerReady{})
+}

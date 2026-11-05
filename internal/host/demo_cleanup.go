@@ -25,6 +25,9 @@ func (w *demoWorker) retireDemo(ctx context.Context, wire []byte) error {
 	if r.Box != w.box || w.cfg.ValidateBinding(r.Demo, r.Account, r.App, r.Demo.Host, r.Demo.Lifetime, r.Fleet) != nil || w.reg == nil || w.purge == nil || w.acknowledge == nil || w.complete == nil || w.data == nil {
 		return demo.ErrPolicy
 	}
+	if err := w.fenceDemoServing(ctx, demo.TrafficIdentity{ID: r.Demo.ID, Lifetime: r.Demo.Lifetime, Host: r.Demo.Host}); err != nil {
+		return err
+	}
 	if w.store == nil {
 		return demo.ErrPolicy
 	}
@@ -48,7 +51,7 @@ func (w *demoWorker) retireDemo(ctx context.Context, wire []byte) error {
 	}
 	op := "demo-retire/" + r.Demo.ID
 	if rt != nil {
-		if rt.DemoID != r.Demo.ID || rt.DemoLifetime != r.Demo.Lifetime || rt.DemoHost != r.Demo.Host || rt.Account != r.Account || rt.App != r.App || rt.Assigned != w.box || rt.Region != "fleet/"+r.Fleet {
+		if rt.DemoExpiresAt != r.Demo.ExpiresAt || rt.DemoID != r.Demo.ID || rt.DemoLifetime != r.Demo.Lifetime || rt.DemoHost != r.Demo.Host || rt.Account != r.Account || rt.App != r.App || (rt.FleetBox != "" && rt.FleetBox != w.box) || rt.Region != "fleet/"+r.Fleet {
 			return demo.ErrPolicy
 		}
 		ok, err := w.reg.SetHoldIf(rt.Host, "releasing", op, rt.HoldOp)
@@ -62,6 +65,13 @@ func (w *demoWorker) retireDemo(ctx context.Context, wire []byte) error {
 			w.notify()
 		}
 	}
+	id := demo.TrafficIdentity{ID: r.Demo.ID, Lifetime: r.Demo.Lifetime, Host: r.Demo.Host}
+	if w.traffic == nil || w.stopTraffic == nil {
+		return demo.ErrTrafficUnavailable
+	}
+	if err = w.stopTraffic(ctx, id); err != nil {
+		return err
+	}
 	if err = w.purge(ctx, instancectl.DemoPurgeRequest{Demo: r.Demo, Jobs: r.Jobs}); err != nil {
 		return err
 	}
@@ -74,6 +84,9 @@ func (w *demoWorker) retireDemo(ctx context.Context, wire []byte) error {
 	}
 	if w.notify != nil {
 		w.notify()
+	}
+	if err = w.traffic.Purge(ctx, id); err != nil {
+		return err
 	}
 	if err = w.acknowledge(ctx, wire); err != nil {
 		return err

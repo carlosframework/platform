@@ -1,7 +1,11 @@
 package edge
 
 import (
+	"net"
+	"net/http"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -10,8 +14,120 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 )
 
+// demoAuthority returns a classification name even for malformed authorities.
+// Only a valid authority can select a route. Ordinary requests keep their
+// existing host handling; this normalization is solely for demo refusal.
+func demoAuthority(authority string) (host string, valid bool) {
+	name := authority
+	if h, _, err := net.SplitHostPort(name); err == nil {
+		name = h
+	}
+	name = strings.ToLower(strings.TrimSpace(name))
+	if i := strings.LastIndexByte(name, '@'); i >= 0 {
+		name = name[i+1:]
+	}
+	// Also classify bracketed names without a valid host:port split. DNS
+	// names in brackets cannot match either valid raw spelling below.
+	name = strings.TrimPrefix(name, "[")
+	if i := strings.IndexAny(name, "]:/\\?#"); i >= 0 {
+		name = name[:i]
+	}
+	host = strings.TrimRight(name, ".")
+	if !demo.ValidDomain(host) {
+		return host, false
+	}
+	raw := strings.ToLower(authority)
+	if raw == host {
+		return host, true
+	}
+	if port, ok := strings.CutPrefix(raw, host+":"); ok && port != "" {
+		for i := range len(port) {
+			if port[i] < '0' || port[i] > '9' {
+				return host, false
+			}
+		}
+		n, err := strconv.Atoi(port)
+		return host, err == nil && n > 0 && n <= 65535
+	}
+	return host, false
+}
+
+// demoRefusalNames retains marked identities even when reload drops their
+// routes. Otherwise a malformed descriptor outside the reserved domain could
+// reach an ordinary fallback, or an alias could reach a parent's catch-all.
+func demoRefusalNames(m map[string]upstream, routes []registry.Route, aliases []registry.RouteAlias) map[string]bool {
+	names := make(map[string]bool)
+	for _, route := range routes {
+		if route.IsDemo() {
+			host, _ := demoAuthority(route.Host)
+			names[host] = true
+		}
+	}
+	for host, up := range m {
+		if up.route.IsDemo() {
+			name, _ := demoAuthority(host)
+			names[name] = true
+		}
+	}
+	for _, alias := range aliases {
+		source, _ := demoAuthority(alias.Host)
+		if up, exists := m[alias.Alias]; names[source] && (!exists || up.route.IsDemo()) {
+			name, _ := demoAuthority(alias.Alias)
+			names[name] = true
+		}
+	}
+	return names
+}
+
+// refuseDemoRequest runs before ordinary fallback responses.
+func (e *Edge) refuseDemoRequest(w http.ResponseWriter, r *http.Request) bool {
+	return e.handleDemoRequest(w, r, false)
+}
+
+// Port 80 never dispatches or debits demo traffic. HTTPS checks the serving
+// gate again when the visitor follows the redirect.
+func (e *Edge) redirectDemoRequest(w http.ResponseWriter, r *http.Request) bool {
+	host, valid := demoAuthority(r.Host)
+	up, ok := e.lookupUpstreamPath(host, r.URL.Path)
+	if !valid || !ok || !up.route.IsDemo() || !e.demoRouteOK(host, up.route) || up.alias || up.platformAlias || !e.demo.EdgeProtections || !e.demoTrafficAllowed(up.route) {
+		return e.refuseDemoRequest(w, r)
+	}
+	r = r.Clone(r.Context())
+	r.Host = host
+	w = e.beginDemoResponse(w, r)
+	target := url.URL{Scheme: "https", Host: host, Path: r.URL.Path, RawPath: r.URL.RawPath, RawQuery: r.URL.RawQuery, ForceQuery: r.URL.ForceQuery}
+	w.Header().Set("Location", target.String())
+	w.WriteHeader(http.StatusPermanentRedirect)
+	return true
+}
+
+func (e *Edge) handleDemoRequest(w http.ResponseWriter, r *http.Request, serve bool) bool {
+	host, valid := demoAuthority(r.Host)
+	marked := false
+	if names := e.demoNames.Load(); names != nil {
+		marked = (*names)[host]
+	}
+	up, ok := e.lookupUpstreamPath(host, r.URL.Path)
+	if !e.demoReserved(host) && !marked && !(ok && up.route.IsDemo()) {
+		return false
+	}
+	if serve && valid && ok && up.route.IsDemo() && e.demoRouteOK(host, up.route) && !up.alias && !up.platformAlias {
+		e.serveDemoTraffic(w, r, up)
+		return true
+	}
+	w = e.beginDemoResponse(w, r)
+	if !valid {
+		serveDemoPlain(w, r, http.StatusBadRequest, "DEMO-GONE")
+	} else if !ok || !up.route.IsDemo() || !e.demoRouteOK(host, up.route) || up.alias || up.platformAlias {
+		serveDemoPlain(w, r, http.StatusNotFound, "DEMO-GONE")
+	} else {
+		serveDemoPlain(w, r, http.StatusServiceUnavailable, "DEMO-UNAVAILABLE")
+	}
+	return true
+}
+
 func demoEdgeConfig() demo.Config {
-	return demo.Config{Account: os.Getenv("CARLOS_DEMO_ACCOUNT"), Fleet: os.Getenv("CARLOS_DEMO_FLEET"), Domain: os.Getenv("CARLOS_DEMO_DOMAIN")}
+	return demo.Config{EdgeProtections: os.Getenv("CARLOS_DEMO_EDGE_PROTECTIONS") == "1", Account: os.Getenv("CARLOS_DEMO_ACCOUNT"), Fleet: os.Getenv("CARLOS_DEMO_FLEET"), Domain: os.Getenv("CARLOS_DEMO_DOMAIN")}
 }
 
 // demoHost recognizes one direct label independently of the route table.
@@ -84,4 +200,10 @@ func (e *Edge) lookupDemoAware(m map[string]upstream, host string) (upstream, bo
 		return up, ok && e.demoRouteOK(host, up.route)
 	}
 	return lookupIn(m, host)
+}
+
+// Plan 3 must authenticate lifecycle evidence before this can serve moved
+// content. App headers and routes grant no claim or redirect authority here.
+func (e *Edge) demoMovedPage(w http.ResponseWriter, r *http.Request, host string) bool {
+	return false
 }

@@ -1,0 +1,4 @@
+main { max-width: 48rem; margin: 1rem auto; padding: 1rem; }
+input, button { font: inherit; max-width: 100%; }
+
+#revision { overflow-wrap: anywhere; }
