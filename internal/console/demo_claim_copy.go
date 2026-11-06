@@ -74,7 +74,7 @@ const (
 	// CLAIM-RESULT: result URL label.
 	demoClaimURLLabel = "Open app"
 	// CLAIM-RESULT: next workflow.
-	demoClaimCLINext = "To deploy changes, sign in with the CLI: carlos login"
+	demoClaimCLINext = "To deploy changes, sign in with the CLI: carlos auth login --console %s"
 	// CLAIM-RETIRED: unsuccessful operation.
 	demoClaimAborted = "This claim did not finish. Open the original demo link to try again if the demo has not expired."
 )

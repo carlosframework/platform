@@ -94,6 +94,7 @@ func (s *Server) handleDemoClaimPage(w http.ResponseWriter, r *http.Request) {
 	}
 	address, session, _ := s.session(r)
 	p := demoClaimPageData{Copy: demoClaimBrowserCopy(), Nonce: demoClaimNonce(cookie, session), CSRF: session, Address: address, State: "missing"}
+	p.Copy["next"] = fmt.Sprintf(demoClaimCLINext, s.cfg.Origin)
 	hash, err := s.store.demoClaimBrowserHash(r.Context(), cookie, time.Now())
 	if err == nil {
 		if op, opErr := s.store.demoClaimOpForFlow(r.Context(), hash); opErr == nil {
@@ -466,7 +467,7 @@ func (s *Server) demoClaimSessionIdentity(raw, person string) (string, string, b
 }
 
 func demoClaimBrowserCopy() map[string]string {
-	return map[string]string{"back": demoClaimBack, "noAccounts": demoClaimNoEligibleAccount, "title": demoClaimPageTitle, "missing": demoClaimIntentExpired, "failed": demoClaimExchangeFailed, "noscript": demoClaimNeedsScript, "identity": demoClaimIdentityLabel, "email": demoClaimEmailLabel, "continue": demoClaimEmailContinue, "code": demoClaimCodeLabel, "prove": demoClaimCodeConfirm, "sent": demoClaimEmailSent, "signin": demoClaimSignin, "account": demoClaimAccountLabel, "choose": demoClaimChooseAccount, "new": demoClaimNewAccount, "confirm": demoClaimConfirm, "working": demoClaimWorking, "reload": demoClaimReload, "complete": demoClaimComplete, "app": demoClaimAppLabel, "url": demoClaimURLLabel, "next": demoClaimCLINext, "aborted": demoClaimAborted, "disabled": demoClaimUnavailable}
+	return map[string]string{"back": demoClaimBack, "noAccounts": demoClaimNoEligibleAccount, "title": demoClaimPageTitle, "missing": demoClaimIntentExpired, "failed": demoClaimExchangeFailed, "noscript": demoClaimNeedsScript, "identity": demoClaimIdentityLabel, "email": demoClaimEmailLabel, "continue": demoClaimEmailContinue, "code": demoClaimCodeLabel, "prove": demoClaimCodeConfirm, "sent": demoClaimEmailSent, "signin": demoClaimSignin, "account": demoClaimAccountLabel, "choose": demoClaimChooseAccount, "new": demoClaimNewAccount, "confirm": demoClaimConfirm, "working": demoClaimWorking, "reload": demoClaimReload, "complete": demoClaimComplete, "app": demoClaimAppLabel, "url": demoClaimURLLabel, "aborted": demoClaimAborted, "disabled": demoClaimUnavailable}
 }
 
 func demoClaimCanCreate(a Account) bool { return a.Role == RoleOwner || a.Role == RoleMember }

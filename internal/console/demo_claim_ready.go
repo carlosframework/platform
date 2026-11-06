@@ -33,9 +33,9 @@ func (s *Server) demoClaimReady(ctx context.Context) error {
 
 func (s *Server) checkDemoClaimReady(ctx context.Context) error {
 	refuse := func() error { return errors.New(demoClaimUnavailable) }
-	// Keymail discovery has its existing email fallback. Do not probe a person's
-	// identity or add provider polling: require the OAuth path and ready mailer.
-	if !s.mailReady(ctx) || s.km == nil || s.km.Host() == "" || s.cfg.AppsDomain == "" ||
+	// Readiness means the browser Keymail path can complete. Email-code starts
+	// are refused per request when no mailer is ready.
+	if s.km == nil || s.km.Host() == "" || s.cfg.AppsDomain == "" ||
 		len(s.cfg.Key) != ed25519.PrivateKeySize || len(s.cfg.ReleasePub) != ed25519.PublicKeySize ||
 		s.cfg.Releases == nil || s.cfg.SeedData == nil || !s.leftoverCheckApplies(s.cfg.Region, "") {
 		return refuse()

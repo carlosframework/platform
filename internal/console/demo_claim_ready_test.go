@@ -34,7 +34,7 @@ func claimActivationFixture(t *testing.T, s *Server) {
 }
 
 func TestDemoClaimReadiness(t *testing.T) {
-	for _, missing := range []string{"", "mail", "keymail", "worker", "seed", "moved", "policy", "delivery", "data", "placement"} {
+	for _, missing := range []string{"", "mail", "keymail", "mailAndKeymail", "keymailHost", "worker", "seed", "moved", "policy", "delivery", "data", "placement"} {
 		t.Run(missing, func(t *testing.T) {
 			s, _, _ := claimTestServer(t)
 			claimActivationFixture(t, s)
@@ -43,6 +43,11 @@ func TestDemoClaimReadiness(t *testing.T) {
 				s.consoleMail = nil
 			case "keymail":
 				s.km = nil
+			case "mailAndKeymail":
+				s.consoleMail = nil
+				s.km = nil
+			case "keymailHost":
+				s.km = NewKeymail("", s.cfg.Origin)
 			case "worker":
 				s.demoJobs.peers["box"].ready.ClaimCapability = ""
 			case "seed":
@@ -62,10 +67,11 @@ func TestDemoClaimReadiness(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
 			err := s.demoClaimReady(ctx)
-			if (err != nil) != (missing != "") {
+			ready := missing == "" || missing == "mail"
+			if (err == nil) != ready {
 				t.Fatalf("readiness %q: %v", missing, err)
 			}
-			if s.demoClaimEnabled() != (missing == "") {
+			if s.demoClaimEnabled() != ready {
 				t.Fatal("enabled ignores readiness")
 			}
 		})
@@ -81,7 +87,8 @@ func TestDemoClaimReadinessCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	gets, lists := counted.gets.Load(), counted.lists.Load()
-	s.consoleMail = nil
+	km := s.km
+	s.km = nil
 	for range 3 {
 		if err := s.demoClaimReady(t.Context()); err != nil {
 			t.Fatal(err)
@@ -97,7 +104,7 @@ func TestDemoClaimReadinessCache(t *testing.T) {
 	if s.demoClaimReady(t.Context()) == nil {
 		t.Fatal("stale success")
 	}
-	s.consoleMail = &fakeConsoleMail{ready: true}
+	s.km = km
 	if s.demoClaimReady(t.Context()) == nil {
 		t.Fatal("failure not cached")
 	}
@@ -124,13 +131,14 @@ func TestDemoClaimRecoveryRoutes(t *testing.T) {
 	}
 }
 
-func TestDemoClaimAvailabilityResponse(t *testing.T) {
+func TestDemoClaimReadinessAvailabilityResponse(t *testing.T) {
 	for _, ready := range []bool{false, true} {
 		t.Run(map[bool]string{false: "notReady", true: "ready"}[ready], func(t *testing.T) {
 			s, _ := demoJobServer(t)
 			claimActivationFixture(t, s)
+			s.consoleMail = nil
 			if !ready {
-				s.consoleMail = nil
+				s.km = nil
 			}
 			r := httptest.NewRequest("POST", "/api/demo/apps", bytes.NewReader(demoHTTPSource(t)))
 			r.RemoteAddr = "192.0.2.1:1"
@@ -148,27 +156,33 @@ func TestDemoClaimAvailabilityResponse(t *testing.T) {
 	}
 }
 
-type claimDeadlineMail struct {
-	*fakeConsoleMail
-	t *testing.T
+type claimDeadlineStore struct {
+	release.Store
+	t       *testing.T
+	checked bool
 }
 
-func (m claimDeadlineMail) Ready(ctx context.Context) bool {
-	m.t.Helper()
+func (s *claimDeadlineStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	s.t.Helper()
 	deadline, ok := ctx.Deadline()
 	if !ok || time.Until(deadline) > 10*time.Second || time.Until(deadline) < 9*time.Second || ctx.Err() != nil {
-		m.t.Fatal("readiness did not receive its own ten-second context")
+		s.t.Fatal("readiness did not receive its own ten-second context")
 	}
-	return true
+	s.checked = true
+	return s.Store.Get(ctx, key)
 }
 func TestDemoClaimReadinessDeadline(t *testing.T) {
 	s, _, _ := claimTestServer(t)
 	claimActivationFixture(t, s)
-	s.consoleMail = claimDeadlineMail{fakeConsoleMail: &fakeConsoleMail{ready: true}, t: t}
+	store := &claimDeadlineStore{Store: s.cfg.Releases, t: t}
+	s.cfg.Releases = store
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	if err := s.demoClaimReady(ctx); err != nil {
 		t.Fatal(err)
+	}
+	if !store.checked {
+		t.Fatal("readiness did not check the deployment store")
 	}
 }
 
