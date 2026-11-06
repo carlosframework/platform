@@ -405,7 +405,7 @@ func TestLateRenewalCannotResurrect(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	rn := startRenewer(leaser, lock, started, 30*time.Millisecond)
+	rn := startRenewer(backend, leaser, lock, started, 30*time.Millisecond)
 	await(t, entered)
 	await(t, rn.ctx.Done())
 	if !errors.Is(rn.Err(), ErrLost) {
@@ -550,7 +550,7 @@ func TestRenewDeadlineStartsBeforeRemoteRequest(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	rn := startRenewer(leaser, lock, started, 100*time.Millisecond)
+	rn := startRenewer(backend, leaser, lock, started, 100*time.Millisecond)
 	defer func() { leaser.ReleaseLease(context.Background(), rn.stop()) }()
 	initial, e := rn.SafeUntil()
 	if e != nil {

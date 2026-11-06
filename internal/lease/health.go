@@ -3,6 +3,8 @@ package lease
 import (
 	"context"
 	"errors"
+	"fmt"
+	"log"
 	"sync"
 	"time"
 
@@ -14,7 +16,50 @@ var (
 	ErrLost  = errors.New("lease safety deadline elapsed")
 	ErrSpent = errors.New("lease handle is spent")
 	ErrBusy  = errors.New("lease operation already running")
+	// ErrPaused is ErrLost (errors.Is) reached early: the process went
+	// longer than the pause limit without running, so it renews no more.
+	ErrPaused = fmt.Errorf("lease given up, this process was paused for longer than the pause limit: %w", ErrLost)
 )
+
+// pauseLimit is how long a holder may go without running before it gives
+// its lease up instead of renewing it. G2 drill 2 (2026-11-05) is why: the
+// holder's edge was SIGSTOPped, missed its renewal, and the load balancer
+// and the group replaced the box. systemd's stop sends SIGTERM and then
+// SIGCONT, and the moment the process ran again its overdue renewal fired,
+// before the shutdown reached the lease. The lock's expiry moved a whole
+// TTL past the bound the takeover is planned around, and the replacement
+// waited it out. The conditional write kept a single writer; it was the
+// outage that grew.
+//
+// A renewal is a claim that the holder is alive. After a pause that claim
+// is stale: the box has been out of the load balancer for most of it (its
+// health checks fail within about 30 s) and is presumed to be being
+// replaced. So the renewer samples its own liveness (watch, below) and
+// latches ErrPaused when the gap since the last sample exceeds this limit.
+// The lock keeps the expiry its last live renewal wrote, so a takeover
+// (proof AND expiry, unchanged) waits no longer than it would for a hard
+// crash at the moment the pause began.
+//
+// 30 s is the load balancer's exclusion bound. A healthy process never
+// goes that long without a timer running; a holder that does is not
+// serving anyway, and standing down costs it a re-wake on its next
+// request.
+const pauseLimit = 30 * time.Second
+
+// pauseLimitForTTL is the pause limit for a lease of term ttl: pauseLimit
+// at production terms, off (0) below six of them, where only tests run
+// (their short TTLs would make a scheduling hiccup on a loaded CI worker
+// look like a pause). Tests that want pause detection set their own.
+func pauseLimitForTTL(ttl time.Duration) time.Duration {
+	if ttl < 6*pauseLimit {
+		return 0
+	}
+	return pauseLimit
+}
+
+// pauseLimitFor is pauseLimitForTTL; a test seam for the child process
+// TestPausedHolderDoesNotRenewOnResume runs, which has a short TTL.
+var pauseLimitFor = pauseLimitForTTL
 
 const terminationMargin = 5 * time.Second
 
@@ -33,24 +78,42 @@ func marginForTTL(ttl time.Duration) time.Duration {
 }
 
 type renewer struct {
-	ctx       context.Context
-	leaser    *lss3.Leaser
-	mu        sync.Mutex
-	lease     *litestream.Lease
-	err       error
-	until     time.Time
-	margin    time.Duration
-	stopped   bool
-	cancel    context.CancelFunc
-	done      chan struct{}
-	watchDone chan struct{}
-	changed   chan struct{}
-	lost      chan struct{}
+	ctx    context.Context
+	client lss3.S3API // the leaser's own client: renewals write through renewLease
+	leaser *lss3.Leaser
+	mu     sync.Mutex
+	lease  *litestream.Lease
+	err    error
+	until  time.Time
+	margin time.Duration
+	// pause is the pause limit (0 = off) and seen the last time this
+	// process was observed running (checkLocked); watch samples at least
+	// every pause/pauseSamples while pause is on.
+	pause   time.Duration
+	seen    time.Time
+	stopped bool
+	// beforeWrite, when set, runs between a renewal's check and its write
+	// (a test seam for a pause landing there; nil in production).
+	beforeWrite func()
+	cancel      context.CancelFunc
+	done        chan struct{}
+	watchDone   chan struct{}
+	changed     chan struct{}
+	lost        chan struct{}
 }
 
-func startRenewer(leaser *lss3.Leaser, lease *litestream.Lease, started time.Time, margin time.Duration) *renewer {
+// pauseSamples is how many liveness samples watch takes per pause limit.
+const pauseSamples = 6
+
+// startRenewer renews lease through client, the S3 client leaser was given.
+func startRenewer(client lss3.S3API, leaser *lss3.Leaser, lease *litestream.Lease, started time.Time, margin time.Duration) *renewer {
+	return startRenewerPause(client, leaser, lease, started, margin, pauseLimitFor(leaser.TTL), nil)
+}
+
+// startRenewerPause is startRenewer with the pause limit given (0 = off).
+func startRenewerPause(client lss3.S3API, leaser *lss3.Leaser, lease *litestream.Lease, started time.Time, margin, pause time.Duration, beforeWrite func()) *renewer {
 	ctx, cancel := context.WithCancel(context.Background())
-	rn := &renewer{ctx: ctx, leaser: leaser, lease: lease, until: started.Add(leaser.TTL - margin), margin: margin, cancel: cancel, done: make(chan struct{}), watchDone: make(chan struct{}), changed: make(chan struct{}, 1), lost: make(chan struct{})}
+	rn := &renewer{ctx: ctx, client: client, leaser: leaser, beforeWrite: beforeWrite, lease: lease, until: started.Add(leaser.TTL - margin), margin: margin, pause: pause, seen: time.Now(), cancel: cancel, done: make(chan struct{}), watchDone: make(chan struct{}), changed: make(chan struct{}, 1), lost: make(chan struct{})}
 	go rn.watch(ctx)
 	go rn.renew(ctx)
 	return rn
@@ -72,10 +135,32 @@ func (rn *renewer) checkLocked() error {
 	if rn.stopped {
 		return ErrSpent
 	}
-	if !time.Now().Before(rn.until) {
+	now := time.Now()
+	// The pause check comes first and every caller makes it, the renewal
+	// included: after a resume, whichever goroutine runs first finds the
+	// gap, so an overdue tick cannot renew ahead of the sampler. Only a
+	// check that finds no gap counts as a new sample.
+	if rn.pause > 0 && now.Sub(rn.seen) > rn.pause {
+		log.Printf("lease: %s: this process did not run for %s (pause limit %s): giving the lease up unrenewed; it expires %s", rn.leaser.Path,
+			now.Sub(rn.seen).Round(time.Millisecond), rn.pause, rn.expiresLocked())
+		rn.loseLocked(ErrPaused)
+		return rn.err
+	}
+	if !now.Before(rn.until) {
 		rn.loseLocked(ErrLost)
 	}
+	if rn.err == nil {
+		rn.seen = now
+	}
 	return rn.err
+}
+
+// expiresLocked names the expiry the lock keeps, for the journal.
+func (rn *renewer) expiresLocked() string {
+	if rn.lease == nil || rn.lease.ExpiresAt.IsZero() {
+		return "at its last renewal's expiry"
+	}
+	return "at " + rn.lease.ExpiresAt.UTC().Format(time.RFC3339)
 }
 func (rn *renewer) Err() error {
 	rn.mu.Lock()
@@ -98,7 +183,11 @@ func (rn *renewer) watch(ctx context.Context) {
 			rn.cancel()
 			return
 		}
-		timer := time.NewTimer(time.Until(until))
+		wait := time.Until(until)
+		if sample := rn.pause / pauseSamples; rn.pause > 0 && wait > sample {
+			wait = sample
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -125,13 +214,21 @@ func (rn *renewer) renew(ctx context.Context) {
 			rn.mu.Lock()
 			err := rn.checkLocked()
 			cur := rn.lease
+			// The check just sampled liveness (seen); the renewal's
+			// expiry and deadline both start there, never later. A pause
+			// after the check, before or during the write, so cannot give
+			// the lock a post-resume expiry, and the check after the write
+			// latches the loss.
+			started := rn.seen
 			rn.mu.Unlock()
 			if err != nil {
 				rn.cancel()
 				return
 			}
-			started := time.Now()
-			renewed, err := rn.leaser.RenewLease(ctx, cur)
+			if rn.beforeWrite != nil {
+				rn.beforeWrite()
+			}
+			renewed, err := renewLease(ctx, rn.client, rn.leaser, cur, started.Add(rn.leaser.TTL))
 			rn.mu.Lock()
 			health := rn.checkLocked()
 			// Retain the newest ETag solely for conditional cleanup, including a late

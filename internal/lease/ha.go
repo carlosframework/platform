@@ -140,7 +140,7 @@ func acquireHARestricted(ctx context.Context, bucket, prefix, region string, bas
 		base.IID = me.IID
 	}
 	base.V = 1
-	rn := startRenewer(leaser, lease, started, marginForTTL(ttl))
+	rn := startRenewer(client, leaser, lease, started, marginForTTL(ttl))
 	if err := rn.Err(); err != nil {
 		// A late acknowledgement: the lock is ours, the deadline is not.
 		// Let it go through the marker, on its own budget.

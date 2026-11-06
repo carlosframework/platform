@@ -75,7 +75,7 @@ func heldAgainst(t *testing.T, srv *httptest.Server, etag string) *Held {
 	leaser.Path = "p"
 	leaser.TTL = time.Hour
 	rec := &litestream.Lease{Generation: 1, ETag: etag, Owner: "test", ExpiresAt: time.Now().Add(time.Hour)}
-	return &Held{leaser: leaser, rn: startRenewer(leaser, rec, time.Now(), marginForTTL(time.Hour))}
+	return &Held{leaser: leaser, rn: startRenewer(client, leaser, rec, time.Now(), marginForTTL(time.Hour))}
 }
 
 // A failed release leaves a conditional obligation that RetryRelease

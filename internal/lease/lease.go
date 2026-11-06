@@ -229,7 +229,7 @@ func AcquireAs(ctx context.Context, bucket, prefix, region string, ttl time.Dura
 	if err != nil {
 		return nil, fmt.Errorf("acquire lease: %w", err)
 	}
-	rn := startRenewer(leaser, lease, started, marginForTTL(ttl))
+	rn := startRenewer(client, leaser, lease, started, marginForTTL(ttl))
 	if err := rn.Err(); err != nil {
 		cur := rn.stop()
 		relCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

@@ -57,6 +57,49 @@ func createLease(ctx context.Context, client *awss3.Client, l *lss3.Leaser) (*li
 	return lease, nil
 }
 
+// renewLease is litestream's RenewLease with the expiry given rather than
+// stamped at the moment of the write: the same JSON, owner, generation and
+// If-Match on cur's ETag, and a lost condition is litestream.ErrLeaseNotHeld
+// as there. The renewer passes its last liveness sample plus the TTL, so a
+// pause anywhere between that sample and the PUT (or in an SDK retry, which
+// resends this same body) cannot carry a post-resume expiry to S3. G2 drill
+// 2 is the case: an overdue renewal resumed by SIGCONT must not move the
+// lock's expiry past the moment the holder stopped running.
+func renewLease(ctx context.Context, client lss3.S3API, l *lss3.Leaser, cur *litestream.Lease, expires time.Time) (*litestream.Lease, error) {
+	if cur == nil {
+		return nil, lss3.ErrLeaseRequired
+	}
+	if cur.ETag == "" {
+		return nil, lss3.ErrLeaseETagRequired
+	}
+	next := &litestream.Lease{Generation: cur.Generation, ExpiresAt: expires, Owner: l.Owner}
+	data, err := json.Marshal(next)
+	if err != nil {
+		return nil, fmt.Errorf("marshal lock file: %w", err)
+	}
+	key := lss3.DefaultLeasePath
+	if l.Path != "" {
+		key = l.Path + "/" + lss3.DefaultLeasePath
+	}
+	out, err := client.PutObject(ctx, &awss3.PutObjectInput{
+		Bucket:      aws.String(l.Bucket),
+		Key:         aws.String(key),
+		Body:        bytes.NewReader(data),
+		ContentType: aws.String("application/json"),
+		IfMatch:     aws.String(cur.ETag),
+	})
+	if err != nil {
+		if preconditionFailed(err) {
+			return nil, litestream.ErrLeaseNotHeld
+		}
+		return nil, fmt.Errorf("put lock file: %w", err)
+	}
+	if out.ETag != nil {
+		next.ETag = *out.ETag
+	}
+	return next, nil
+}
+
 // preconditionFailed is litestream's isPreconditionFailed (unexported
 // there), plus the 409 S3 answers when two conditional writes of one key
 // race: either way a lock is, or is about to be, present.
