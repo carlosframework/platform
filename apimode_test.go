@@ -1651,21 +1651,40 @@ func TestShipAPIStaticCleansUpTempFileOnServerError(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// A private TMPDIR: os.CreateTemp("", ...) in runShipAPI lands here, and
+	// nothing else (a concurrent package run, another CI job on the runner)
+	// can drop its own carlos-ship-* file into it. Scanning the shared temp
+	// dir made this test flaky (#645).
+	tmpParent := t.TempDir()
+	t.Setenv("TMPDIR", tmpParent)
+
+	shipTemps := func() []string {
+		entries, err := os.ReadDir(tmpParent)
+		if err != nil {
+			t.Error(err)
+			return nil
+		}
+		var names []string
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), "carlos-ship-") {
+				names = append(names, e.Name())
+			}
+		}
+		return names
+	}
+
+	// The server notes whether the temp file existed while a request was in
+	// flight, so a pass below means "created, then cleaned up", never "the
+	// ship failed before it made one" or "it wrote somewhere else".
+	var sawTemp atomic.Bool
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if len(shipTemps()) > 0 {
+			sawTemp.Store(true)
+		}
 		io.Copy(io.Discard, r.Body)
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer ts.Close()
-
-	tmpParent := os.TempDir()
-	before, err := os.ReadDir(tmpParent)
-	if err != nil {
-		t.Fatal(err)
-	}
-	beforeNames := map[string]bool{}
-	for _, e := range before {
-		beforeNames[e.Name()] = true
-	}
 
 	sess := newTestSession(ts.URL)
 	fs, acctRaw, acctIDRaw := newShipFlagSet(t, apiTestAccount, siteDir)
@@ -1673,17 +1692,11 @@ func TestShipAPIStaticCleansUpTempFileOnServerError(t *testing.T) {
 		t.Fatal("runShipAPI against a failing server must error")
 	}
 
-	after, err := os.ReadDir(tmpParent)
-	if err != nil {
-		t.Fatal(err)
+	if !sawTemp.Load() {
+		t.Fatalf("no carlos-ship-* temp file in %s while the ship was in flight; the test no longer exercises the cleanup", tmpParent)
 	}
-	for _, e := range after {
-		if beforeNames[e.Name()] {
-			continue
-		}
-		if strings.HasPrefix(e.Name(), "carlos-ship-") {
-			t.Fatalf("temp file %s leaked after a failed ship", e.Name())
-		}
+	if leaked := shipTemps(); len(leaked) > 0 {
+		t.Fatalf("temp file %s leaked after a failed ship", leaked[0])
 	}
 	checkNoRegistry()
 }
