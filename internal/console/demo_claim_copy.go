@@ -55,22 +55,16 @@ const (
 	demoClaimEmailSent = "Check your email for a code or confirmation link."
 	// CLAIM-KEYMAIL: ordinary sign-in action.
 	demoClaimSignin = "Sign in to continue"
-	// CLAIM-ACCOUNT: account selector label.
-	demoClaimAccountLabel = "Account"
 	// CLAIM-ACCOUNT: empty picker choice.
 	demoClaimChooseAccount = "Choose an account"
-	// CLAIM-ACCOUNT: zero membership confirmation.
-	demoClaimNewAccount = "Create a personal account and keep this demo in it. Your plan limits apply."
+	// CLAIM-ACCOUNT-NEW: zero membership confirmation.
+	demoClaimNewAccount = "You don't have an account yet. We will create a personal one and keep this demo in it."
 	// CLAIM-ACCOUNT: explicit claim action.
 	demoClaimConfirm = "Keep this demo"
-	// CLAIM-RESULT: in-progress status.
-	demoClaimWorking = "Your demo is being copied. Reload this page to check its progress."
 	// CLAIM-RESULT: reload action.
 	demoClaimReload = "Check progress"
 	// CLAIM-RESULT: completed claim.
 	demoClaimComplete = "Your demo is now a permanent app."
-	// CLAIM-RESULT: result app label.
-	demoClaimAppLabel = "App"
 	// CLAIM-RESULT: result URL label.
 	demoClaimURLLabel = "Open app"
 	// CLAIM-RESULT: next workflow.
@@ -82,11 +76,44 @@ const (
 const (
 	// CLAIM-ERROR-BACK: return from a browser form refusal.
 	demoClaimBack = "Back to your claim"
-	// CLAIM-ACCOUNT-NONE: memberships exist but none allow app creation.
-	demoClaimNoEligibleAccount = "You cannot create apps in any of your accounts. Ask an account owner for access."
+	// CLAIM-ACCOUNT-NONE: memberships exist but none can take the claim.
+	demoClaimNoEligibleAccount = "None of your accounts can take this demo right now."
 	// CLAIM-ACCOUNT-CAP: plan cap refusal during browser reservation.
 	demoClaimAccountCap = "This account has reached its plan limit. Choose another account or free up capacity."
 )
 
 // CLAIM-RESUME-SUBMITTING: the previously confirmed selection is being posted.
 const demoClaimResuming = "Keeping your demo in the account you chose…"
+
+const (
+	// CLAIM-UNAVAILABLE-ACCOUNTS: the disabled account list.
+	demoClaimUnavailableAccounts = "Unavailable accounts"
+	// CLAIM-SAVED: what the person keeps.
+	demoClaimSaved = "Its saved data comes with it."
+	// CLAIM-PERMANENT: domain only; the eventual name may need a suffix.
+	demoClaimPermanent = "It gets a permanent address on %s."
+	// CLAIM-DESTINATION: the only eligible account.
+	demoClaimDestination = "This goes into %s."
+	// CLAIM-KEEP-IN: action after choosing an account.
+	demoClaimKeepIn = "Keep in %s"
+	// CLAIM-ROOM-AVAILABLE: the account has room for the app and its instance.
+	demoClaimHasRoom = "Has room"
+	// CLAIM-ROOM-FULL: current use is at or above the catalog cap.
+	demoClaimFull = "Full: %d of %d apps and instances in use"
+	// CLAIM-ROOM-INSUFFICIENT: one slot remains, but the claim needs two.
+	demoClaimNoRoom = "Not enough room: %d of %d apps and instances in use. This demo needs room for one app and its instance."
+	// CLAIM-ROLE-DENIED: membership cannot create apps.
+	demoClaimRoleDenied = "Your role cannot create apps in this account."
+	// CLAIM-STEP-COPYING: first progress step.
+	demoClaimCopying = "Copying your data"
+	// CLAIM-STEP-STARTING: second progress step.
+	demoClaimStarting = "Starting your app"
+	// CLAIM-STEP-DONE: final progress step.
+	demoClaimDone = "Done"
+	// CLAIM-STOPPING: undoing an unfinished claim.
+	demoClaimStopping = "The claim did not finish. The demo is not serving its pages while we undo the claim. When this finishes, the demo resumes if its 24 hours have not ended."
+	// CLAIM-POLL-FAILED: repeated status failures, with a reload link.
+	demoClaimPollFailed = "Progress could not be checked. Reload to try again."
+	// CLAIM-OLD-ADDRESS: notice lifetime, without a redirect promise.
+	demoClaimOldAddress = "The old address shows a short notice with a link to this app until the demo's original 24 hours end."
+)

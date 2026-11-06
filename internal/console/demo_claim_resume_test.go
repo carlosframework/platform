@@ -83,7 +83,7 @@ func TestDemoClaimSelectStepUpRoundTrip(t *testing.T) {
 				t.Fatal("resume must consume stash without claiming")
 			}
 			w = b.request("GET", "/demo/claim", nil)
-			if !strings.Contains(w.Body.String(), `data-auto-submit`) || !strings.Contains(w.Body.String(), `value="`+a.Sqid+`" selected`) {
+			if !strings.Contains(w.Body.String(), `data-auto-submit`) || !strings.Contains(w.Body.String(), `value="`+a.Sqid+`" checked`) {
 				t.Fatalf("selected account was not resumed: %s", w.Body)
 			}
 			if claimBrowserCount(t, s, "demo_claim_ops") != 0 {
@@ -104,7 +104,7 @@ func TestDemoClaimSelectStepUpRoundTrip(t *testing.T) {
 				t.Fatalf("wrong destination: %+v %v", op, err)
 			}
 			w = b.request("GET", "/demo/claim", nil)
-			if !strings.Contains(w.Body.String(), demoClaimWorking) {
+			if !strings.Contains(w.Body.String(), demoClaimCopying) {
 				t.Fatal("no claiming state")
 			}
 			b.post("/demo/claim/select", url.Values{"accountId": {a.Sqid}})

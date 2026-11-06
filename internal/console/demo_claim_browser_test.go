@@ -321,7 +321,7 @@ func TestDemoClaimBrowserStatus(t *testing.T) {
 		if w.Code != 200 {
 			t.Fatalf("%s status: %d", phase, w.Code)
 		}
-		if phase == "done" && (!strings.Contains(w.Body.String(), op.Target.Host) || !strings.Contains(w.Body.String(), op.Target.App) || !strings.Contains(w.Body.String(), op.Target.Sqid) || !strings.Contains(w.Body.String(), "carlos auth login --console "+s.cfg.Origin)) {
+		if phase == "done" && (!strings.Contains(w.Body.String(), op.Target.Host) || !strings.Contains(w.Body.String(), op.Target.App) || !strings.Contains(w.Body.String(), "carlos auth login --console "+s.cfg.Origin)) {
 			t.Fatalf("result missing: %s", w.Body.String())
 		}
 	}

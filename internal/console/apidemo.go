@@ -286,6 +286,7 @@ func (s *Server) registerDemoRoutes() {
 	s.registerRoute("POST /api/box/demo-claims/{operationID}/snapshot", s.handleDemoClaimSnapshot)
 	s.registerRoute("POST /api/box/demo-claims/{operationID}/ack", s.handleDemoClaimAck)
 	s.registerRoute("GET /demo/claim", s.handleDemoClaimPage)
+	s.registerRoute("GET /demo/claim/status", s.handleDemoClaimBrowserStatus)
 	s.registerRoute("POST /demo/claim/intent", s.handleDemoClaimBrowserIntent)
 	s.registerRoute("POST /demo/claim/prove", s.handleDemoClaimBrowserProof)
 	s.registerRoute("POST /demo/claim/select", s.handleDemoClaimBrowserSelect)

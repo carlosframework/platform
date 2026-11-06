@@ -2,6 +2,7 @@ package console
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
@@ -33,13 +34,17 @@ var demoClaimStyleHash = func() string {
 }()
 
 type demoClaimPageData struct {
-	AutoSubmit                                              bool
-	SelectedAccount                                         string
-	Chrome                                                  page
-	Copy                                                    map[string]string
-	Nonce, CSRF, Address, State, AccountID, App, URL, Error string
-	Accounts                                                []Account
-	CanClaim, HasIntent, EmailPending                       bool
+	AutoSubmit                                   bool
+	SelectedAccount                              string
+	Chrome                                       page
+	Copy                                         map[string]string
+	Nonce, CSRF, Address, State, App, URL, Error string
+	Accounts                                     []demoClaimAccountChoice
+	Single                                       *demoClaimAccountChoice
+	Eligible                                     int
+	DemoName, DemoHost, Permanent                string
+	Step                                         int
+	CanClaim, HasIntent, EmailPending            bool
 }
 
 func demoClaimPageHeaders(w http.ResponseWriter, keymailOrigin string) {
@@ -124,10 +129,9 @@ func (s *Server) handleDemoClaimPage(w http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		if op, opErr := s.store.demoClaimOpForFlow(r.Context(), hash); opErr == nil {
 			setDemoClaimCookie(w, cookie, demoClaimResultExpiry(op))
-			p.State = "claiming"
+			p.State, p.Step = demoClaimProgressStep(op.Phase)
 			if op.Phase == "done" {
 				p.State = "claimed"
-				p.AccountID = op.Target.Sqid
 				p.App = op.Target.App
 				p.URL = "https://" + op.Target.Host
 			}
@@ -138,6 +142,13 @@ func (s *Server) handleDemoClaimPage(w http.ResponseWriter, r *http.Request) {
 			s.demoClaimBrowserError(w, 503, demoClaimUnavailable)
 			return
 		} else if f, ferr := s.store.demoClaimFlowByHash(r.Context(), hash, time.Now()); ferr == nil {
+			d, derr := s.store.demoByID(r.Context(), f.DemoID)
+			if derr != nil {
+				s.demoClaimBrowserError(w, 503, demoClaimUnavailable)
+				return
+			}
+			p.DemoName, p.DemoHost = d.Name, d.Host
+			p.Permanent = fmt.Sprintf(demoClaimPermanent, s.cfg.AppsDomain)
 			p.HasIntent = true
 			p.State = "proof"
 			p.CanClaim = s.demoClaimEnabled()
@@ -150,27 +161,41 @@ func (s *Server) handleDemoClaimPage(w http.ResponseWriter, r *http.Request) {
 				if f.Person != "" && f.Person != address {
 					p.State = "missing"
 					p.HasIntent = false
+					p.DemoName, p.DemoHost, p.Permanent = "", "", ""
 					p.CanClaim = false
-				} else {
+				} else if p.CanClaim {
 					var accounts []Account
 					accounts, err = s.store.AccountsFor(address)
 					if err != nil {
 						s.demoClaimBrowserError(w, 503, demoClaimUnavailable)
 						return
 					}
-					for _, a := range accounts {
-						if demoClaimCanCreate(a) {
+					roomCtx, cancelRoom := context.WithTimeout(r.Context(), 2*time.Second)
+					defer cancelRoom()
+					for i, a := range accounts {
+						choice := s.demoClaimAccountView(roomCtx, a, r.Method == http.MethodGet && i < 20)
+						p.Accounts = append(p.Accounts, choice)
+						if choice.Reason == "" {
+							p.Eligible++
 							if resume && !selection.Create && selection.Account == a.Sqid {
 								p.AutoSubmit = p.CanClaim
 								p.SelectedAccount = a.Sqid
 							}
-							p.Accounts = append(p.Accounts, a)
+						}
+					}
+					if p.Eligible == 1 {
+						for i := range p.Accounts {
+							if p.Accounts[i].Reason == "" {
+								p.Single = &p.Accounts[i]
+								p.Copy["destination"] = fmt.Sprintf(demoClaimDestination, p.Single.Name)
+								p.Copy["confirm"] = p.Single.Button
+							}
 						}
 					}
 					if resume && selection.Create && len(accounts) == 0 {
 						p.AutoSubmit = p.CanClaim
 					}
-					if len(accounts) > 0 && len(p.Accounts) == 0 {
+					if len(accounts) > 0 && p.Eligible == 0 {
 						p.State, p.CanClaim = "no_accounts", false
 					}
 				}
@@ -499,7 +524,37 @@ func (s *Server) demoClaimSessionIdentity(raw, person string) (string, string, b
 }
 
 func demoClaimBrowserCopy() map[string]string {
-	return map[string]string{"resuming": demoClaimResuming, "back": demoClaimBack, "noAccounts": demoClaimNoEligibleAccount, "title": demoClaimPageTitle, "missing": demoClaimIntentExpired, "failed": demoClaimExchangeFailed, "noscript": demoClaimNeedsScript, "identity": demoClaimIdentityLabel, "email": demoClaimEmailLabel, "continue": demoClaimEmailContinue, "code": demoClaimCodeLabel, "prove": demoClaimCodeConfirm, "sent": demoClaimEmailSent, "signin": demoClaimSignin, "account": demoClaimAccountLabel, "choose": demoClaimChooseAccount, "new": demoClaimNewAccount, "confirm": demoClaimConfirm, "working": demoClaimWorking, "reload": demoClaimReload, "complete": demoClaimComplete, "app": demoClaimAppLabel, "url": demoClaimURLLabel, "aborted": demoClaimAborted, "disabled": demoClaimUnavailable}
+	return map[string]string{
+		"unavailableAccounts": demoClaimUnavailableAccounts,
+		"saved":               demoClaimSaved,
+		"oldAddress":          demoClaimOldAddress,
+		"copying":             demoClaimCopying,
+		"starting":            demoClaimStarting,
+		"done":                demoClaimDone,
+		"pollFailed":          demoClaimPollFailed,
+		"resuming":            demoClaimResuming,
+		"back":                demoClaimBack,
+		"noAccounts":          demoClaimNoEligibleAccount,
+		"title":               demoClaimPageTitle,
+		"missing":             demoClaimIntentExpired,
+		"failed":              demoClaimExchangeFailed,
+		"noscript":            demoClaimNeedsScript,
+		"identity":            demoClaimIdentityLabel,
+		"email":               demoClaimEmailLabel,
+		"continue":            demoClaimEmailContinue,
+		"code":                demoClaimCodeLabel,
+		"prove":               demoClaimCodeConfirm,
+		"sent":                demoClaimEmailSent,
+		"signin":              demoClaimSignin,
+		"choose":              demoClaimChooseAccount,
+		"new":                 demoClaimNewAccount,
+		"confirm":             demoClaimConfirm,
+		"reload":              demoClaimReload,
+		"complete":            demoClaimComplete,
+		"stopping":            demoClaimStopping,
+		"aborted":             demoClaimAborted,
+		"disabled":            demoClaimUnavailable,
+	}
 }
 
 func demoClaimCanCreate(a Account) bool { return a.Role == RoleOwner || a.Role == RoleMember }
@@ -537,4 +592,46 @@ func (s *Server) continueDemoClaimKeymail(w http.ResponseWriter, r *http.Request
 		return
 	}
 	s.continueKeymailSignin(w, r, flow, "/demo/claim")
+}
+
+// Room is a GET-only hint. Reservation still checks under its account lock.
+type demoClaimAccountChoice struct {
+	Sqid, Name, Plan, Room, Reason, Button string
+}
+
+func (s *Server) demoClaimAccountView(ctx context.Context, a Account, count bool) demoClaimAccountChoice {
+	c := demoClaimAccountChoice{Sqid: a.Sqid, Name: a.Name, Button: fmt.Sprintf(demoClaimKeepIn, a.Name)}
+	if !demoClaimCanCreate(a) {
+		c.Reason = demoClaimRoleDenied
+	}
+	if cat := s.cfg.PlanCatalog; cat != nil && !s.store.planExempt(a.ID) {
+		name := cat.DefaultPlan
+		row, err := s.store.AccountPlan(a.ID)
+		if err == nil {
+			if row != nil {
+				name = row.Plan
+			}
+			c.Plan = planLabel(name)
+		}
+	}
+	if !count || c.Reason != "" || ctx.Err() != nil {
+		return c
+	}
+	limits, err := s.EffectiveLimits(&a)
+	if err != nil || limits == nil {
+		return c
+	}
+	n, err := s.runningThings(ctx, &a)
+	if err != nil || ctx.Err() != nil {
+		return c
+	}
+	switch {
+	case n >= limits.RunningThings:
+		c.Reason = fmt.Sprintf(demoClaimFull, n, limits.RunningThings)
+	case n+2 > limits.RunningThings:
+		c.Reason = fmt.Sprintf(demoClaimNoRoom, n, limits.RunningThings)
+	default:
+		c.Room = demoClaimHasRoom
+	}
+	return c
 }

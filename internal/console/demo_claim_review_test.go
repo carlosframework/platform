@@ -237,8 +237,8 @@ func TestDemoClaimBrowserPickerPermission(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := b.request("GET", "/demo/claim", nil)
-	if strings.Contains(w.Body.String(), denied.Sqid) || !strings.Contains(w.Body.String(), allowed.Sqid) {
-		t.Error("picker includes a role that cannot create apps")
+	if !strings.Contains(w.Body.String(), `value="`+denied.Sqid+`" disabled`) || !strings.Contains(w.Body.String(), allowed.Sqid) {
+		t.Error("picker must show the denied role disabled")
 	}
 	if w = b.post("/demo/claim/select", url.Values{"accountId": {denied.Sqid}}); w.Code != 404 {
 		t.Fatal("forbidden membership accepted")
