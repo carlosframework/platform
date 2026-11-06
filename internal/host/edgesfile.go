@@ -17,14 +17,16 @@ import (
 
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/boxroles"
+	"github.com/carlosframework/platform/internal/demo"
+	"github.com/carlosframework/platform/internal/democlaim"
+	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
-
-	"github.com/carlosframework/platform/internal/domains"
+	"github.com/carlosframework/platform/internal/seeds"
 )
 
 // The multi-region ingress spec (2026-08-20, Part 3, closes the design half
@@ -198,10 +200,18 @@ const capLifetimes1 = "lifetimes-1"
 // when CARLOS_REGION_HA is set to something other than "" or "0".
 // offline-move-1 is added per pass by withOfflineCapability.
 func edgesFileCapabilities(getenv func(string) string) []string {
-	if !regionHAEnabled(getenv) {
-		return []string{capLifetimes1, edgesfile.NamesCapability}
+	caps := []string{capLifetimes1}
+	if regionHAEnabled(getenv) {
+		caps = append(caps, capRegionHA1)
 	}
-	return []string{capLifetimes1, capRegionHA1, edgesfile.NamesCapability}
+	caps = append(caps, edgesfile.NamesCapability)
+	if getenv("CARLOS_DEMO_CLAIM") == "1" {
+		caps = append(caps, seeds.DemoClaimCapability)
+	}
+	if demo.ValidDomain(getenv("CARLOS_DEMO_DOMAIN")) && changeIndexArmed(getenv) && armedChangeWatch.Load() != nil && armedDemoMovedReader.Load() {
+		caps = append(caps, democlaim.MovedCapability)
+	}
+	return caps
 }
 
 // withOfflineCapability is caps with offline-move-1 and offline-stage-1 when

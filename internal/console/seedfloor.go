@@ -189,7 +189,7 @@ func (s *Server) handleAPISystemSeedsFloor(w http.ResponseWriter, r *http.Reques
 		jsonError(w, http.StatusBadRequest, "min_release must be a release such as v0.27.0")
 		return
 	}
-	err := seeds.PublishFloor(r.Context(), s.cfg.Releases, seeds.Floor{Min: seeds.RequiredProtocol, MinRelease: req.MinRelease})
+	err := seeds.PublishFloor(r.Context(), s.cfg.Releases, seeds.Floor{Min: seeds.ProtocolVersion, MinRelease: req.MinRelease})
 	var lower *seeds.FloorLowerError
 	switch {
 	case errors.As(err, &lower):

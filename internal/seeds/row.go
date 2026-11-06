@@ -1,6 +1,7 @@
 package seeds
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 )
@@ -9,11 +10,12 @@ import (
 // seed_source): enough for the activator to place the snapshot on first
 // wake (spec §3.4) without reading the record.
 type RowSeed struct {
-	ID     string `json:"id"`
-	Kind   string `json:"kind"`
-	SHA256 string `json:"sha256,omitempty"`
-	Bytes  int64  `json:"bytes,omitempty"`
-	State  string `json:"state"`
+	ID      string `json:"id"`
+	ClaimID string `json:"claim_id,omitempty"`
+	Kind    string `json:"kind"`
+	SHA256  string `json:"sha256,omitempty"`
+	Bytes   int64  `json:"bytes,omitempty"`
+	State   string `json:"state"`
 }
 
 // Encode is the column's value: compact JSON in field order.
@@ -33,6 +35,17 @@ func ParseRowSeed(s string) (*RowSeed, error) {
 	}
 	if !ValidID(r.ID) {
 		return nil, fmt.Errorf("seeds: seed_source column: id %q is not a seed id", r.ID)
+	}
+	if r.Kind == KindDemoClaim {
+		claim, err := base64.RawURLEncoding.Strict().DecodeString(r.ClaimID)
+		if err != nil || len(claim) != 32 {
+			return nil, fmt.Errorf("seeds: invalid claim id")
+		}
+		switch r.State {
+		case StateReady, StatePlaced, StateCommitted, StateReserving, StateAborted, StateRolledBack:
+		default:
+			return nil, fmt.Errorf("seeds: invalid claim state %q", r.State)
+		}
 	}
 	return &r, nil
 }

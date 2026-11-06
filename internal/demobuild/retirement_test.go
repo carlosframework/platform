@@ -178,3 +178,22 @@ func TestDemoOperatorRetirementWire(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestDemoClaimRetirementWire(t *testing.T) {
+	w, j, key, _ := workerFixture(t)
+	r := Retirement{Reason: "claimed", Demo: demo.Descriptor{ID: j.DemoID, Host: j.Host, Lifetime: j.Lifetime, ExpiresAt: j.Deadline.Unix()}, Account: j.Account, App: j.App, Fleet: j.Fleet, Box: j.Box, Tombstone: j.Deadline.Unix() - 1}
+	wire, err := SignRetirement(key, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := VerifyRetirement(w.pub, wire)
+	if err != nil || got.Reason != "claimed" {
+		t.Fatal("claim receipt refused", err)
+	}
+	for _, reason := range []string{"", "expired", "unknown"} {
+		r.Reason = reason
+		if _, err := SignRetirement(key, r); err == nil {
+			t.Fatal("early unsigned reason accepted")
+		}
+	}
+}

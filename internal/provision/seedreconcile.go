@@ -99,6 +99,31 @@ func seedAction(rec Record, row *registry.Route, cfg ReconcileConfig, nested fun
 		log.Printf("provision: %s: import %s left alone this pass: the import journal could not be read", rec.Host, src.ID)
 		return seedSkip
 	}
+	if src.DemoClaim() {
+		if validateDemoClaimSeed(rec) != nil {
+			return seedSkip
+		}
+		if src.State == seeds.StateCommitted && (row == nil || row.ImportGate == "") {
+			return seedOrdinary
+		}
+		if cfg.ClaimEnabled {
+			return seedSkip
+		}
+		if row != nil && !demoClaimSeedRow(rec, *row) {
+			return seedSkip
+		}
+		if src.State == seeds.StateRolledBack && row != nil {
+			return seedFinishAbort
+		}
+		if src.State == seeds.StateReady || src.State == seeds.StatePlaced {
+			if row != nil && row.ImportGate != src.VerifyHash {
+				return seedSkip
+			}
+			if ok, err := nested(); err != nil || !ok {
+				return seedSkip
+			}
+		}
+	}
 	hasRow := row != nil
 	switch src.State {
 	case seeds.StateAborted:
@@ -390,6 +415,11 @@ func journalPass(ctx context.Context, s release.Store, reg *registry.Registry, c
 		rec, inPass, known := journalRecord(ctx, s, j, recs, readFailed, protect, cfg.Judge)
 		if !known {
 			log.Printf("provision: %s: import %s left alone this pass: its record could not be read", j.Host, j.SeedID)
+			continue
+		}
+		// A fresh claim never lends authority to an import journal, even
+		// when corrupted state reuses its seed id. Keep both untouched.
+		if rec != nil && rec.Seed.DemoClaim() {
 			continue
 		}
 		// journalRecord answers only with the journal's own record; this

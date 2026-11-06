@@ -5,10 +5,15 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/demo"
+	"github.com/carlosframework/platform/internal/demobuild"
+	"github.com/carlosframework/platform/internal/democlaim"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
 func validateDemoRecord(rec Record) error {
+	if rec.DemoClaim != nil && (rec.Demo == nil || !demobuild.ValidJobID(rec.DemoClaim.ID) || rec.DemoClaim.Generation == 0) {
+		return democlaim.ErrWork
+	}
 	if rec.Demo == nil {
 		return nil
 	}
@@ -29,13 +34,17 @@ func validateDemoRecord(rec Record) error {
 // Ordinary read/modify/write operations must retain it, including tombstones.
 func demoFixed(before, after []byte) error {
 	var oldMark, newMark struct {
-		Demo *demo.Descriptor `json:"demo"`
+		Demo      *demo.Descriptor `json:"demo"`
+		DemoClaim *democlaim.Hold  `json:"demo_claim"`
 	}
 	if err := json.Unmarshal(before, &oldMark); err != nil {
 		return err
 	}
 	if err := json.Unmarshal(after, &newMark); err != nil {
 		return err
+	}
+	if (oldMark.DemoClaim == nil) != (newMark.DemoClaim == nil) || (oldMark.DemoClaim != nil && *oldMark.DemoClaim != *newMark.DemoClaim) {
+		return democlaim.ErrWork
 	}
 	if oldMark.Demo == nil && newMark.Demo == nil {
 		return nil
@@ -83,7 +92,7 @@ func (c *PolicyCache) AssertDemoRoute(cfg demo.Config, rt registry.Route, claims
 	if !cfg.BoxMode() && !rt.IsDemo() {
 		return nil
 	}
-	if !cfg.BoxMode() || claims || !rt.IsDemo() || rt.Runtime != "" || rt.Kind != "instance" || rt.Unit != "" || rt.Replica || rt.Replicas != "" || rt.Seed != "" || rt.SeedSource != "" || rt.Socket != NestedSocket(rt.Host) || rt.Moved {
+	if !cfg.BoxMode() || claims || rt.HoldOp != "" || registry.IsHold(rt.Status) || !rt.IsDemo() || rt.Runtime != "" || rt.Kind != "instance" || rt.Unit != "" || rt.Replica || rt.Replicas != "" || rt.Seed != "" || rt.SeedSource != "" || rt.Socket != NestedSocket(rt.Host) || rt.Moved {
 		return demo.ErrPolicy
 	}
 	fleet, ok := registry.FleetPlacement(rt.Region)
@@ -108,4 +117,20 @@ func (c *PolicyCache) AssertDemoRoute(cfg demo.Config, rt registry.Route, claims
 		return demo.ErrPolicy
 	}
 	return nil
+}
+
+// A record hold is always considered, including on a box without move workers.
+// Removing it from the record never releases a local hold: abort must do that.
+func withDemoClaimHolds(cfg ReconcileConfig) ReconcileConfig {
+	prior := cfg.Hold
+	cfg.Hold = func(rec Record) (string, string, bool) {
+		if rec.Demo != nil && rec.DemoClaim != nil {
+			return "moving", "demo-claim/" + rec.DemoClaim.ID, true
+		}
+		if prior != nil {
+			return prior(rec)
+		}
+		return "", "", false
+	}
+	return cfg
 }

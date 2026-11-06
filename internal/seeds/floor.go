@@ -24,7 +24,8 @@ import (
 // door opens (preflight M9). Plan 8 built them, and its Task 6 raised it
 // to 1. Raising it opens nothing alone: a door opens only once an
 // operator publishes the seeds floor (spec §10 step 2).
-const ProtocolVersion = 1
+// 2 adds fresh demo-claim seeds. The ordinary doors still accept protocol 1.
+const ProtocolVersion = 2
 
 // RequiredProtocol is what the console requires every box in the region to
 // report before it writes any seed state (spec §3.3).

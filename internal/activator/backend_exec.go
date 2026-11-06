@@ -258,6 +258,9 @@ type ExecBackend struct {
 	// OnSeedPlaced records a seed placed (Task 4): the record's CAS to
 	// placed, then the snapshot's delete. Nil: not recorded here.
 	OnSeedPlaced func(ctx context.Context, account, app, host, id string) error
+	// OnDemoClaimSeedWake rechecks the durable claim after taking the lease,
+	// before restore or exec. A stale row cannot restart an aborted target.
+	OnDemoClaimSeedWake func(context.Context, registry.Route, *seeds.RowSeed) error
 	// ConfigGate answers whether this box can provide rt's config (amadan
 	// #213): nil means yes, an error means refuse. Acquire asks it BEFORE
 	// lease.Acquire, so a box that would start the instance without its

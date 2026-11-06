@@ -183,6 +183,14 @@ type claimWindow struct {
 // every writer is reached. A new boundary method or gated table fails the
 // coverage step until a door reaches it or a reason is written here.
 var claimWriterReasons = map[string]string{
+	"sql/demo_claim_progress": "demo claim coordination refuses claims mode; TestDemoClaimTransferSQLGate proves writes are denied",
+	"sql/demo_claim_commits":  "demo claim coordination refuses claims mode; TestDemoClaimTransferSQLGate proves writes are denied",
+	"sql/demo_claim_outbox":   "demo claim coordination refuses claims mode; TestDemoClaimTransferSQLGate proves writes are denied",
+	"sql/demo_moved_notices":  "demo claim coordination refuses claims mode; TestDemoClaimTransferSQLGate proves writes are denied",
+
+	"sql/demo_claim_ops":       "demo claim reservations refuse claims mode; TestDemoClaimReservationSQLGate proves writes are denied",
+	"sql/demo_claim_browsers":  "browser claim credentials refuse claims mode; TestDemoClaimBrowserSQLGate proves every write is denied",
+	"sql/demo_claim_flows":     "demo claim proof refuses claims mode; TestDemoClaimProofSQLGate proves every write is denied even with an app permit",
 	"sql/demo_reports":         "demo reports refuse claims mode; TestDemoSQLClaimsRefuseBuildState proves every write is denied even with an app permit",
 	"sql/demo_caps":            "demo caps refuse claims mode; TestDemoSQLClaimsRefuseBuildState proves every write is denied",
 	"sql/demo_retirements":     "anonymous demo retirement refuses claims mode; TestDemoSQLClaimsRefuseBuildState proves every write is denied even with an app permit",

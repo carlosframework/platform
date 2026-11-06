@@ -21,6 +21,7 @@ var ErrConfig = errors.New("DEMO-CONFIG")
 
 type Config struct {
 	Enabled                                  bool
+	ClaimEnabled                             bool
 	EdgeProtections                          bool
 	RequestCap, BandwidthCapBytes            int64
 	Account, Fleet, Domain                   string
@@ -32,7 +33,7 @@ type Config struct {
 
 func LoadConfig(getenv func(string) string) (Config, error) {
 	c := Config{CreatePerIPDay: 30, CreateGlobalDay: 100, MaxLive: 20, BuildConcurrency: 1, RequestCap: DefaultRequestCap, BandwidthCapBytes: DefaultBandwidthCapBytes}
-	for key, dst := range map[string]*bool{"CARLOS_DEMO_EDGE_PROTECTIONS": &c.EdgeProtections, "CARLOS_DEMO_APPS": &c.Enabled, "CARLOS_DEMO_BUILD_WORKER": &c.BuildWorker} {
+	for key, dst := range map[string]*bool{"CARLOS_DEMO_CLAIM": &c.ClaimEnabled, "CARLOS_DEMO_EDGE_PROTECTIONS": &c.EdgeProtections, "CARLOS_DEMO_APPS": &c.Enabled, "CARLOS_DEMO_BUILD_WORKER": &c.BuildWorker} {
 		switch getenv(key) {
 		case "":
 		case "1":

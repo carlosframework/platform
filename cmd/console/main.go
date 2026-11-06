@@ -714,7 +714,7 @@ func serve() {
 	if recoveryErr != nil {
 		log.Fatalf("console: demo job recovery: %v", recoveryErr)
 	}
-	if demoView != nil || cfg.Demo.Enabled {
+	if demoView != nil || cfg.Demo.Enabled || cfg.Demo.BoxMode() {
 		go recordViewBackstopLoop(context.Background(), demoView, srv)
 	}
 	go srv.RunDemoJobs(context.Background(), edgesWatch)

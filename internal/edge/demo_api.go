@@ -41,11 +41,14 @@ func demoAPIPath(r *http.Request) (reserved, allowed bool) {
 	if !reserved || r.RequestURI != p || r.URL.RawPath != "" || r.URL.EscapedPath() != p || path.Clean(p) != p || r.URL.RawQuery != "" || r.URL.ForceQuery || isUpgradeRequest(r) || len(r.Header.Values("Upgrade")) != 0 {
 		return reserved, false
 	}
-	if r.Method == http.MethodPost && p == "/api/demo/apps" {
+	if r.Method == http.MethodPost && (p == "/api/demo/apps" || p == "/api/demo/claims" || p == "/api/demo/claims/verify" || p == "/api/demo/claims/select") {
 		return true, true
 	}
 	if r.Method != http.MethodGet {
 		return true, false
+	}
+	if p == "/api/demo/claims/status" {
+		return true, true
 	}
 	id, ok := strings.CutPrefix(p, "/api/demo/jobs/")
 	if !ok || id == "" {
@@ -180,7 +183,7 @@ func (e *Edge) serveDemoAPIAlias(w http.ResponseWriter, r *http.Request, host st
 
 func demoAPIFilterRequest(r *http.Request, hopped bool) {
 	h := make(http.Header)
-	for _, name := range []string{"Authorization", "X-Carlos-Client", "Content-Type", "Content-Encoding", "Accept", "User-Agent", "Origin"} {
+	for _, name := range []string{"Authorization", "X-Carlos-Client", "Content-Type", "Content-Encoding", "Accept", "User-Agent", "Origin", "Sec-Fetch-Site"} {
 		if values, ok := r.Header[name]; ok {
 			h[name] = append([]string(nil), values...)
 		}

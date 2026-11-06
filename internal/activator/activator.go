@@ -82,6 +82,7 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/replicas"
+	"github.com/carlosframework/platform/internal/seeds"
 )
 
 // SidecarHeader marks every request a co-spawned sidecar makes to its own
@@ -3282,6 +3283,10 @@ func (a *Service) doWakeOnce(ctx context.Context, e *actEntry) (*wokenInstance, 
 	// the placed file, and the next wake records it (finishPlacement).
 	if p, ok := a.backend.(seedPlacer); ok && !rt.IsDemo() {
 		if err := p.SeedPlaced(ctx, rt, rep); err != nil {
+			if src, parseErr := seeds.ParseRowSeed(rt.SeedSource); parseErr != nil || (src != nil && src.Kind == seeds.KindDemoClaim) {
+				a.cleanupFailedWake(ctx, e, rt, w, lease)
+				return w, err
+			}
 			log.Printf("activator: %s: seed placement not recorded yet: %v", host, err)
 		}
 	}

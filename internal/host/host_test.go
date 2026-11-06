@@ -42,6 +42,7 @@ var expectedUnits = []string{
 	"carlos-dbread@.service",
 	"carlos-demo-build@.service",
 	"carlos-demo-builds.slice",
+	"carlos-demo-snapshot@.service",
 	"carlos-edge.service",
 	"carlos-hibernate-verify.service",
 	"carlos-hibernate-verify.timer",

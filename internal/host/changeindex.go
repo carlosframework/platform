@@ -179,7 +179,8 @@ func backstopEvery() time.Duration {
 
 // indexScopes is the scopes of obs whose generation differs from acted's,
 // sorted, kept to the scopes a pass acts on (apps/<a>/<b> and accounts/<a>).
-// The control/ scopes belong to other readers.
+// The control/ scopes belong to other readers, including demoMovedReader
+// on the same fast tick. They must not trigger app reconciliation.
 func indexScopes(acted, obs map[string]uint64) []string {
 	var moved []string
 	for scope, gen := range obs {

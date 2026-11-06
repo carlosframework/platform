@@ -42,7 +42,11 @@ func (e *Edge) importGateAdmit(w http.ResponseWriter, r *http.Request, host stri
 	if rt.ImportGate == "" && front.ImportGate == "" {
 		return true
 	}
-	if front.Host == rt.Host && r.Method == http.MethodGet && seeds.TokenMatches(rt.ImportGate, token) {
+	claimExact := true
+	if src, err := seeds.ParseRowSeed(rt.SeedSource); err != nil || (src != nil && src.Kind == seeds.KindDemoClaim && host != rt.Host) {
+		claimExact = false
+	}
+	if claimExact && front.Host == rt.Host && r.Method == http.MethodGet && seeds.TokenMatches(rt.ImportGate, token) {
 		return true
 	}
 	w.Header().Set("Retry-After", "5")

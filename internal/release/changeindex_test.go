@@ -196,3 +196,19 @@ func TestSystemManagedChangeScope(t *testing.T) {
 		}
 	}
 }
+
+func TestDemoMovedChangeScope(t *testing.T) {
+	s := NewDirStore(t.TempDir())
+	for range 2 {
+		if err := BumpChangeIndex(t.Context(), s, "control/demo-moved.json"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	idx, _, err := ReadChangeIndex(t.Context(), s)
+	if err != nil || idx.Entries["control/demo-moved.json"] != 2 {
+		t.Fatal(idx, err)
+	}
+	if _, ok := ChangeScope("control/demo-moved.json/other"); ok {
+		t.Fatal("overbroad moved scope")
+	}
+}

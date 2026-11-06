@@ -18,6 +18,9 @@ func (s *Server) demoDomainReserved(host string) bool {
 }
 
 func (s *Server) demoMutationRefusal(acct *Account, app string) *doorRefusal {
+	if ref := s.demoClaimMutationRefusal(context.Background(), acct.ID, app); ref != nil {
+		return ref
+	}
 	life, err := s.store.AppLife(acct.ID, app)
 	if err != nil {
 		log.Printf("console: demo mutation %s/%s: app life: %v", acct.Sqid, app, err)
@@ -34,6 +37,16 @@ func (s *Server) demoMutationRefusal(acct *Account, app string) *doorRefusal {
 type demoRecordCreateKey struct{}
 
 func (s *Server) demoRecordReservation(ctx context.Context, rec provision.Record) error {
+	acct, err := s.store.AccountBySqid(rec.Account)
+	if err != nil {
+		return err
+	}
+	if acct != nil {
+		if ref := s.demoClaimMutationRefusal(ctx, acct.ID, rec.App); ref != nil {
+			return &hostsUsedError{*ref}
+		}
+	}
+
 	if !s.demoDomainReserved(rec.Host) {
 		return nil
 	}

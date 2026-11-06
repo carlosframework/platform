@@ -32,14 +32,18 @@ import (
 	"os"
 	"time"
 
+	"github.com/carlosframework/platform/internal/democlaim"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/replicas"
+	"github.com/carlosframework/platform/internal/seeds"
 )
 
 // Probes carries everything CollectBox may not read from the registry —
 // each nil means "unknown", and unknown publishes as null, never a guess.
 type Probes struct {
+	DemoClaimSeedReady      bool
+	DemoMovedReady          bool
 	ConsoleProcesses        []ConsoleProcess
 	ActivationID            string
 	ActivationComplete      bool
@@ -536,6 +540,7 @@ type SystemState struct {
 // publicly served fleet.json keeps the banded-words-only commitment. See the
 // package doc comment for why this block is safe to exist at all.
 type BoxMetrics struct {
+	Capabilities            []string         `json:"capabilities,omitempty"`
 	ConsoleProcesses        []ConsoleProcess `json:"console_processes,omitempty"`
 	ActivationID            string           `json:"activation_id,omitempty"`
 	ActivationComplete      bool             `json:"activation_complete,omitempty"`
@@ -1169,8 +1174,16 @@ func CollectBox(routes []registry.Route, p Probes, now time.Time) Box {
 		len(routeVersions) > 0 || len(routeServing) > 0 || len(aliasReadings) > 0 || p.AliasesRead || len(p.Upstreams) > 0 || len(p.ReplicaCopies) > 0 ||
 		len(routeDBBytes) > 0 || p.Layout != nil || len(p.ConfigRefusals) > 0 || len(p.ReleaseRefusals) > 0 || len(p.ProofWaits) > 0 || p.Rollout != nil || p.ConfigGuard != "" ||
 		p.Alerts != nil || p.GeoIP != nil || p.HeldStreams != nil || len(p.BuildStates) > 0 || p.BuildStatesErr != "" ||
-		p.UpdateSettings != 0 || len(p.Updates) > 0 || len(p.Egress) > 0 || p.SizeCommittedMiB != nil {
+		p.DemoClaimSeedReady || p.DemoMovedReady || p.UpdateSettings != 0 || len(p.Updates) > 0 || len(p.Egress) > 0 || p.SizeCommittedMiB != nil {
+		var capabilities []string
+		if p.DemoClaimSeedReady {
+			capabilities = append(capabilities, seeds.DemoClaimCapability)
+		}
+		if p.DemoMovedReady {
+			capabilities = append(capabilities, democlaim.MovedCapability)
+		}
 		box.Metrics = &BoxMetrics{
+			Capabilities:     capabilities,
 			ConsoleProcesses: p.ConsoleProcesses,
 			ActivationID:     p.ActivationID, ActivationComplete: p.ActivationComplete,
 			Enrollment:              p.Enrollment,

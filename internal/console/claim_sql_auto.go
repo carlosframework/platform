@@ -12,6 +12,11 @@ import (
 // mutation methods. Direct db writes remain refused. A future Store method
 // receives no adapter until its scope and route fixture are reviewed.
 func (s *Store) withAutoAppSQL(ctx context.Context, accountID int64, app, action string, call func(*Store) error) error {
+	if app != "" {
+		if ref := s.demoClaimMutationRefusal(ctx, accountID, app); ref != nil {
+			return errors.New(ref.Msg)
+		}
+	}
 	if app == "" || s.gate == nil || s.bound != nil {
 		return call(s)
 	}

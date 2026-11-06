@@ -254,7 +254,7 @@ func TestGroupNameClassCensus(t *testing.T) {
 		fields string
 	}{
 		{registry.Route{}, "DemoID DemoHost DemoLifetime DemoExpiresAt ClaimOwnership WakeIncarnation Host Slug Kind Socket Addr Addrs Health Status HoldOp Incarnation ServingSeq SeedSource ImportGate AssetsOff AssetGen LastError Stateless FleetBoxes Copies ReplicaRevision ReplicaIncarnation DBPath Version PrevVersion GoodVersion GoodDigest GoodDemand ServingVersion App Pool Region Channel Environment Tunnel FleetBox FleetLabel Assigned Moved Caps Hibernate HA Runtime Gate RateLimit Canary Replication NextDue StatusNamed Backing Unit Platform Provisioned Seed Args IdleSeconds MaxRunSeconds DNSStatus DNSCheckedAt CertExpiresAt Account Steering UpdateSettings EgressAllow Size PolicyExpiresAt BuildState Replicas Replica CreatedAt"},
-		{provision.Record{}, "Demo ReplicaAssignment Coordinator ReplicaDeploy RecordSeq Acquisition Maintenance Schema Host Slug App Account Pool Region Channel CreatedAt CreatedBy FleetBox FleetBoxAt FleetBoxMoved HA Move LastMove ActiveRun Interactive RunKeys Seed Kind Addr Unit Hibernate Runtime Environment StatusNamed Addrs Health Steering Assets AssetGen Gate Incarnation IncarnationMigrating MoveSeq Retired RateLimit Role Replicas Updates Major Pin InstallRequest"},
+		{provision.Record{}, "DemoClaim Demo ReplicaAssignment Coordinator ReplicaDeploy RecordSeq Acquisition Maintenance Schema Host Slug App Account Pool Region Channel CreatedAt CreatedBy FleetBox FleetBoxAt FleetBoxMoved HA Move LastMove ActiveRun Interactive RunKeys Seed Kind Addr Unit Hibernate Runtime Environment StatusNamed Addrs Health Steering Assets AssetGen Gate Incarnation IncarnationMigrating MoveSeq Retired RateLimit Role Replicas Updates Major Pin InstallRequest"},
 		{edgeHost{}, "Role Platform Alias Replica Wildcard Account App Stamp Incarnation ServingSeq TargetHost Assets"},
 		{domains.Claim{}, "Acquisition RecordIncarnation OwnershipState Schema Host Account App Route CreatedAt CreatedBy Wildcard Catchall Paths Instances Placements Pending PendingUntil"},
 		{registry.RouteAlias{}, "Alias Host Account App DNSStatus DNSCheckedAt CertExpiresAt CreatedAt"},
@@ -356,23 +356,31 @@ func unrelated() { println("before") }
 	}
 }
 
+// Demo claims retain exact-route names. RouteFor changes only hold/seed gate
+// columns; Reconcile creates that exact destination atomically with its gate.
+// abortDemoClaimSeed uses rec.Host for fenced cleanup, never an alias or a new
+// name. DemoClaim on Record is a hold descriptor, not a naming input. Reload
+// preserves held source names as refusal-only entries. Existing exact-route
+// and alias cases remain the name classes; claim gate witnesses live alongside
+// the seed and moved implementations.
 var groupNameProducerInventory = map[string]string{
-	"../domains/aliases.go:ReconcileAliasesReport": "c022beb479d23f0be5f0cb1c591daf9f479507bb7acd2fb9262c1392357c0c61",
-	"../domains/aliases.go:deriveInstanceAliases":  "47b40b392927d9c50cab6c350083af24565e4e148cd1b5ddc257e9803153c0c2",
-	"../domains/aliases.go:deriveRegional":         "79fd7c432e6b0a9ffd945312851e52af2c450769416ef44ff9a4bea681b44cde",
-	"../domains/reconcile.go:Reconcile":            "8b2848535d0a15117d578ac28c7486997c6ad8960b58b6dca5d4b35cde14eed0",
-	"../domains/reconcile.go:mintedRoute":          "dbd2211f62fc606661c6d8258ecfbf18f0b3c865e775522c5b363d01c442fca9",
-	"../edge/assetcatch.go:*Edge.AssetOwners":      "2b9ce5620a6defa16f12cb38d389ac59aa594049d37d84746f0a76419ab05b5f",
-	"../edge/assetcatch.go:*Edge.serveAssetFar":    "7d358ec272ae74c05764504550bad461096a09d0bfcc108dcbe5485f8f68d643",
+	"../provision/demo_claim_seed.go:abortDemoClaimSeed": "e010b4e6b026a0744b7eacf6ffdb09647de6e1541e33ce73e71e7c99964a9f7a",
+	"../domains/aliases.go:ReconcileAliasesReport":       "c022beb479d23f0be5f0cb1c591daf9f479507bb7acd2fb9262c1392357c0c61",
+	"../domains/aliases.go:deriveInstanceAliases":        "47b40b392927d9c50cab6c350083af24565e4e148cd1b5ddc257e9803153c0c2",
+	"../domains/aliases.go:deriveRegional":               "79fd7c432e6b0a9ffd945312851e52af2c450769416ef44ff9a4bea681b44cde",
+	"../domains/reconcile.go:Reconcile":                  "8b2848535d0a15117d578ac28c7486997c6ad8960b58b6dca5d4b35cde14eed0",
+	"../domains/reconcile.go:mintedRoute":                "dbd2211f62fc606661c6d8258ecfbf18f0b3c865e775522c5b363d01c442fca9",
+	"../edge/assetcatch.go:*Edge.AssetOwners":            "2b9ce5620a6defa16f12cb38d389ac59aa594049d37d84746f0a76419ab05b5f",
+	"../edge/assetcatch.go:*Edge.serveAssetFar":          "7d358ec272ae74c05764504550bad461096a09d0bfcc108dcbe5485f8f68d643",
 	// Demo protections wrap existing proxies and retain refusal-only names.
 	// They do not derive or publish a new group-name class. The site demo API
 	// proxy is built over an existing exact console row and publishes no name.
-	"../edge/edge.go:*Edge.Reload":                        "0bb4a15d656cc7428b47ea3debfa33e29c311d6db1fabb03785e0d37c3b21c8e",
+	"../edge/edge.go:*Edge.Reload":                        "ab3ad32da2ce50fe852366c42a07496c0748cfb93daa1c7ad68708e73fdfcbbd",
 	"../edge/platformalias.go:PlatformAliasFold":          "a18e4963cf88320ef3fb94b666b02838dc12cc3e9b2df3f2cbe2576ca682735f",
 	"../edge/regional.go:*Edge.foldRegional":              "b413fad6a8e17530ce0e99c79c521e0a6782b82c04d61d256442b8defe6a427b",
 	"../provision/forward.go:forwardRowFor":               "e7294d6a3c96e51646257200f5cedb26aaf491afea23be3d943b3e3f742c4db4",
-	"../provision/reconcile.go:Reconcile":                 "d4b6447577c170d4d0999caced11931cdf13fef135da2c9a3331a5dda275c030",
-	"../provision/reconcile.go:RouteFor":                  "cc7d8bccdf858e21d39f9b1275f7cf673a4ce8015b62bb7885d5cf52e28cb770",
+	"../provision/reconcile.go:Reconcile":                 "cda911d2c5634ea58aafa86e9469a0412ebe70a87588d045b73d67d55f347042",
+	"../provision/reconcile.go:RouteFor":                  "304e92d9123c1cc7d756319756c4311ee235266cd6b2290f058c91e45fbe0cc1",
 	"../provision/reconcile.go:mintHeld":                  "9fe4ad876c727af36cc06bd0105baf344748c61e6f21ced48e5288a323851344",
 	"../provision/seedreconcile.go:purgeAbortedFromLocal": "889e93e6fbd74adf614ba184bcd2f554196eccc4506829c65326a3502e98d89a",
 	"../provision/seedrollback.go:removeOrphanedLocal":    "6dd05836ac1d346de23ad555d50bb6c8fcd574cf05b6dfbf916eb0b220d88586",

@@ -162,6 +162,8 @@ type writerCase struct {
 	// refuses: on a forward host the writer answers ErrForwardRow. Otherwise
 	// it answers no error and reports no change.
 	refuses bool
+	// A conditional writer can report a stale identity without changing a row.
+	forwardError error
 	// moves is a host whose row the forward arm may change (the carry
 	// entries' non-forward source); every other row must stay.
 	moves string
@@ -317,6 +319,8 @@ func replicaWriterCase(name string) writerCase {
 func routeWriterCases() []writerCase {
 	ctx := context.Background()
 	cases := []writerCase{
+		demoClaimSeedWriterCase("CompareSeedGate"),
+		demoClaimSeedWriterCase("DeleteSeedRoute"),
 		replicaWriterCase("SetReplicaAssignment"),
 		replicaWriterCase("SeedReplicaAssignment"),
 		replicaWriterCase("DeleteReplicaAssignment"),
@@ -570,6 +574,7 @@ func routeWriterCases() []writerCase {
 // boolWriters are the cases whose writer answers with a bool: the positive
 // arm must see true.
 var boolWriters = map[string]bool{
+	"DeleteSeedRoute":         true,
 	"DeleteReplicaAssignment": true, "ReplaceReplicaAssignment": true,
 	"InstallLifetimeIf": true, "SetHoldIf": true, "SetHoldIfSeq": true, "HandHold": true, "ReleaseHold": true,
 	"ReleaseHoldSeq": true, "DeleteIfHold": true, "DeleteIfHoldWithTimers": true, "DeleteIfUnchanged": true,
@@ -623,6 +628,10 @@ func TestEveryRouteWriterRefusesAForwardRow(t *testing.T) {
 			if c.refuses {
 				if !errors.Is(err, ErrForwardRow) {
 					t.Errorf("on a forward row: err = %v, want ErrForwardRow", err)
+				}
+			} else if c.forwardError != nil {
+				if !errors.Is(err, c.forwardError) || changed {
+					t.Errorf("on a forward row: changed %v, err %v; want %v", changed, err, c.forwardError)
 				}
 			} else if err != nil || changed {
 				t.Errorf("on a forward row: changed %v, err %v; want no change and no error", changed, err)
@@ -842,4 +851,27 @@ func TestBulkSettersCheckEveryHostBeforeTheirFirstWrite(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Both writers must change a matching instance and leave a forward row byte
+// identical, even when every owner, lifetime and seed column still matches.
+func demoClaimSeedWriterCase(name string) writerCase {
+	c := writerCase{name: name, encloses: []string{name}}
+	if name == "CompareSeedGate" {
+		c.forwardError = ErrHostHeld
+	}
+	c.setup = func(t *testing.T, r *Registry) (string, writerCall) {
+		host := plainRow(t, r, func(rt *Route) {
+			rt.Kind, rt.Provisioned = "instance", true
+			rt.SeedSource, rt.ImportGate = "seed", ImportGateClosed
+		})
+		listed := mustRoute(t, r, host)
+		return host, func(bool) (bool, error) {
+			if name == "CompareSeedGate" {
+				return false, r.CompareSeedGate(listed, "next-seed", "verify-hash")
+			}
+			return r.DeleteSeedRoute(listed)
+		}
+	}
+	return c
 }

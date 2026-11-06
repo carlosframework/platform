@@ -148,8 +148,6 @@
 package host
 
 import (
-	"github.com/carlosframework/platform/internal/cliflag"
-
 	"context"
 	"crypto/ecdh"
 	"crypto/ed25519"
@@ -186,6 +184,7 @@ import (
 	"github.com/carlosframework/platform/internal/boxchoice"
 	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/cgroup"
+	"github.com/carlosframework/platform/internal/cliflag"
 	"github.com/carlosframework/platform/internal/controlsock"
 	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/domains"
@@ -1012,6 +1011,8 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		admission.armRoles(agentCtx, os.Getenv, metricsBoxLabel(os.Getenv, readMachineID()))
 		armPolicyCache()
 		startDemoWorker(agentCtx, reg, demoData, cfg.Prefix, traffic, stopDemoTraffic, func(w *demoWorker) {
+			w.claimActivator = svc
+			w.wireDemoClaimSnapshot(instancectl.NewClient(controlsock.Path), dd)
 			w.trafficGate = &demoGate
 			w.serving.cancel = func(ids ...demo.TrafficIdentity) {
 				if e := demoEdge.Load(); e != nil {
@@ -1033,7 +1034,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// sees them (cfg.HostWrites.Enabled, set by configureWakeClaims).
 		buildStateClaims := cfg != nil && cfg.HostWrites.Enabled
 		collectBuildStates := func() (map[string]status.BuildStatePins, error) { return buildStatePins(reg, buildStateClaims) }
-		go statusLoop(reg, svc, collectBuildStates, egressStatus, boxJudge)
+		go statusLoop(reg, svc, collectBuildStates, egressStatus, boxJudge, func() bool { return demoEdge.Load().DemoMovedReady() })
 		// The memory early-warning (memory-pressure spec §2.4): per box, gated
 		// by CARLOS_HOST_METRICS — one log line and nothing else where unset.
 		go memwatchLoop()
@@ -2610,6 +2611,7 @@ const (
 // fastDeps is one fastConvergeLoop's state and seams — a struct so the tick
 // is testable without goroutines, env vars, or sleeps.
 type fastDeps struct {
+	movedReader  *demoMovedReader
 	coordinator  interface{ SignalTick() }
 	reg          *registry.Registry
 	store        release.Store
@@ -2985,7 +2987,7 @@ func convergeAdopted(drifted func() map[string]string, get func(host string) (*r
 		}
 		live := stale[host]
 		rt, err := get(host)
-		if err != nil || rt == nil || rt.Version != live || !execBounceable(*rt) {
+		if err != nil || rt == nil || rt.Version != live || rt.HoldOp != "" || registry.IsHold(rt.Status) || !execBounceable(*rt) {
 			continue
 		}
 		if converge(host, live) {
@@ -3108,6 +3110,9 @@ func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 	// The index is observed BEFORE any pass this tick runs, so a pass covers
 	// at least what was observed and indexActed can take it afterwards.
 	obs, indexOK := d.observeIndex(ctx)
+	if err := d.movedReader.pass(ctx, d.store, d.reg, d.pub, now); err != nil {
+		log.Printf("agent: demo moved: %v", err)
+	}
 	armedBoxRoleReader.Load().pass(ctx, now)
 	// Before the serial read, on every tick: an app this box gained since the
 	// agent armed gets its restart baseline now, while nobody has asked for
@@ -3529,6 +3534,8 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	// both on this loop's goroutine. Nil watch: the tick is as before.
 	if watch := armedChangeWatch.Load(); watch != nil {
 		d.watch = watch
+		d.movedReader = newDemoMovedReader(watch)
+		armedDemoMovedReader.Store(true)
 		d.scopedPass = legs.scoped
 		d.fullDue = &backstopFullDue
 		// The sweep's canary pointer reads are gated on the same watch
@@ -4637,7 +4644,7 @@ func upstreamStates() map[string][]status.UpstreamState {
 // logging that every 5 minutes forever would bury the log in noise. Any
 // OTHER acquire error (a real S3/credential problem) is logged, same as any
 // other tick failure.
-func statusLoop(reg *registry.Registry, svc *activator.Service, buildStates func() (map[string]status.BuildStatePins, error), egressStatus egressStatusReader, judge *provision.LifetimeJudge) {
+func statusLoop(reg *registry.Registry, svc *activator.Service, buildStates func() (map[string]status.BuildStatePins, error), egressStatus egressStatusReader, judge *provision.LifetimeJudge, movedReady func() bool) {
 	// The status tick runs under the box's judge like every other pass.
 	ctx := provision.WithLifetimes(context.Background(), judge)
 	// bucket is read for the lease key alone (lease.Acquire below), which a
@@ -4753,13 +4760,15 @@ func statusLoop(reg *registry.Registry, svc *activator.Service, buildStates func
 
 		memTotal, memAvail := readMemBytes()
 		p := status.Probes{
-			MachineID:  readMachineID(),
-			InstanceID: cachedInstanceID(),
-			Region:     boxRegion,
-			NameRegion: nameRegion,
-			MemFrac:    readMemFrac(),
-			DiskFrac:   readDiskFrac(),
-			Listening:  wrapListeningProbe(unitBackedSockets(routes), statusSocketProbe(routes, svc)),
+			DemoMovedReady:     movedReady(),
+			DemoClaimSeedReady: os.Getenv("CARLOS_DEMO_CLAIM") == "1",
+			MachineID:          readMachineID(),
+			InstanceID:         cachedInstanceID(),
+			Region:             boxRegion,
+			NameRegion:         nameRegion,
+			MemFrac:            readMemFrac(),
+			DiskFrac:           readDiskFrac(),
+			Listening:          wrapListeningProbe(unitBackedSockets(routes), statusSocketProbe(routes, svc)),
 			// One systemctl call per 5-minute tick, asking the only question
 			// that catches an enabled-but-never-armed adoption timer — the
 			// flagship's silent no-adopt state, which nothing on any page

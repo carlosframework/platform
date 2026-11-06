@@ -1,5 +1,7 @@
 package console
 
+import "context"
+
 // Record writes and the canary retire (#407). The canary retire re-lists the
 // app's records just before it deletes the channel pointer, and refuses if
 // anything changed since its follower check (recordStamps). It holds the
@@ -17,5 +19,8 @@ package console
 // body, so the record-write census still sees it there.
 func (s *Server) withRecordLock(acct, app string, write func() error) error {
 	defer s.lockApp(acct, app)()
+	if err := s.demoClaimAppMutationError(context.Background(), acct, app); err != nil {
+		return err
+	}
 	return write()
 }

@@ -21,9 +21,8 @@ import (
 	"strings"
 	"time"
 
-	"modernc.org/sqlite"
-
 	"github.com/carlosframework/platform/internal/controlname"
+	"modernc.org/sqlite"
 )
 
 type Registry struct {
@@ -783,6 +782,9 @@ func addedRouteColumnDefaults() map[string]string {
 // over an existing registry is always safe. New columns go in the ALTER list —
 // the "duplicate column" error is swallowed so the list stays idempotent.
 func (r *Registry) migrate() error {
+	if _, err := r.sql.Exec(`CREATE TABLE IF NOT EXISTS demo_moved_snapshot(id INTEGER PRIMARY KEY CHECK(id=1), wire BLOB NOT NULL)`); err != nil {
+		return err
+	}
 	if _, err := r.sql.Exec(`
 CREATE TABLE IF NOT EXISTS routes (
   host         TEXT PRIMARY KEY,
@@ -4229,6 +4231,13 @@ FROM route_paths ORDER BY host, prefix`)
 		return "", err
 	}
 
+	var moved []byte
+	if err := db.QueryRow(`SELECT wire FROM demo_moved_snapshot WHERE id=1`).Scan(&moved); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	if len(moved) > 0 {
+		fmt.Fprintf(h, "\x1ddemo_moved_snapshot\x1e%x", moved)
+	}
 	return fmt.Sprintf("%d:%x", n, h.Sum(nil)), nil
 }
 
@@ -4515,6 +4524,13 @@ FROM fleet_boxes ORDER BY fleet, label`)
 		return "", err
 	}
 
+	var moved []byte
+	if err := db.QueryRow(`SELECT wire FROM demo_moved_snapshot WHERE id=1`).Scan(&moved); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	if len(moved) > 0 {
+		fmt.Fprintf(h, "\x1ddemo_moved_snapshot\x1e%x", moved)
+	}
 	return fmt.Sprintf("%d:%x", n, h.Sum(nil)), nil
 }
 
@@ -4545,4 +4561,45 @@ func (r *Registry) SnapshotTo(path string) error {
 	defer db.Close()
 	_, err = db.Exec("VACUUM INTO ?", path)
 	return err
+}
+
+// DemoMoved returns opaque signed bytes. Readers must verify the signature.
+func (r *Registry) DemoMoved() ([]byte, error) {
+	if r.remote != nil {
+		return nil, errors.New("registry: moved snapshot requires local registry")
+	}
+	var wire []byte
+	err := r.sql.QueryRow(`SELECT wire FROM demo_moved_snapshot WHERE id=1`).Scan(&wire)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return wire, err
+}
+
+// CompareDemoMoved installs already verified bytes without losing a concurrent update.
+func (r *Registry) CompareDemoMoved(old, next []byte) error {
+	if r.remote != nil {
+		return errors.New("registry: moved snapshot requires local registry")
+	}
+	if len(next) == 0 || len(next) > 1<<20 {
+		return errors.New("registry: invalid moved snapshot size")
+	}
+	var res sql.Result
+	var err error
+	if len(old) == 0 {
+		res, err = r.sql.Exec(`INSERT INTO demo_moved_snapshot(id,wire) VALUES(1,?) ON CONFLICT(id) DO NOTHING`, next)
+	} else {
+		res, err = r.sql.Exec(`UPDATE demo_moved_snapshot SET wire=? WHERE id=1 AND wire=?`, next, old)
+	}
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return errors.New("registry: moved snapshot changed")
+	}
+	return nil
 }

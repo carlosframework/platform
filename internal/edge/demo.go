@@ -88,6 +88,9 @@ func (e *Edge) refuseDemoRequest(w http.ResponseWriter, r *http.Request) bool {
 // gate again when the visitor follows the redirect.
 func (e *Edge) redirectDemoRequest(w http.ResponseWriter, r *http.Request) bool {
 	host, valid := demoAuthority(r.Host)
+	if valid && e.demoMovedPage(w, r, host) {
+		return true
+	}
 	up, ok := e.lookupUpstreamPath(host, r.URL.Path)
 	if !valid || !ok || !up.route.IsDemo() || !e.demoRouteOK(host, up.route) || up.alias || up.platformAlias || !e.demo.EdgeProtections || !e.demoTrafficAllowed(up.route) {
 		return e.refuseDemoRequest(w, r)
@@ -103,6 +106,9 @@ func (e *Edge) redirectDemoRequest(w http.ResponseWriter, r *http.Request) bool 
 
 func (e *Edge) handleDemoRequest(w http.ResponseWriter, r *http.Request, serve bool) bool {
 	host, valid := demoAuthority(r.Host)
+	if valid && e.demoHost(host) && e.demoMovedPage(w, r, host) {
+		return true
+	}
 	marked := false
 	if names := e.demoNames.Load(); names != nil {
 		marked = (*names)[host]
@@ -202,8 +208,7 @@ func (e *Edge) lookupDemoAware(m map[string]upstream, host string) (upstream, bo
 	return lookupIn(m, host)
 }
 
-// Plan 3 must authenticate lifecycle evidence before this can serve moved
-// content. App headers and routes grant no claim or redirect authority here.
+// Only independently verified lifecycle evidence can serve a moved notice.
 func (e *Edge) demoMovedPage(w http.ResponseWriter, r *http.Request, host string) bool {
-	return false
+	return e.serveDemoMoved(w, r, host)
 }

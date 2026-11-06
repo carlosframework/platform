@@ -348,7 +348,7 @@ func TestSeedsFloorDoorIsForSystemOperators(t *testing.T) {
 		t.Fatalf("a lower floor = %d %v, want 409 naming v0.27.0", st, out)
 	}
 	f, err := seeds.ReadFloor(context.Background(), fx.rel)
-	if err != nil || f == nil || f.MinRelease != "v0.27.0" || f.Min != seeds.RequiredProtocol {
+	if err != nil || f == nil || f.MinRelease != "v0.27.0" || f.Min != seeds.ProtocolVersion {
 		t.Fatalf("floor = %+v, %v", f, err)
 	}
 }

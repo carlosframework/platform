@@ -1,17 +1,21 @@
 package console
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/demobuild"
+	"github.com/carlosframework/platform/internal/democlaim"
 	"github.com/carlosframework/platform/internal/interactive"
 	"golang.org/x/net/websocket"
 )
@@ -19,6 +23,8 @@ import (
 const demoBuildStreamPath = "/api/box/demo-builds"
 
 type demoPeer struct {
+	movedWire   []byte
+	movedError  string
 	serving     *demo.ServingControl
 	issued      []demo.ServingControl
 	servingAck  int64
@@ -204,6 +210,7 @@ func (s *Server) sendDemoPending(ctx context.Context, p *demoPeer, replayRetirem
 	ok := s.demoPeerOK(p)
 	hint := p.reconcile
 	ready := p.ready
+	movedWire, movedError := p.movedWire, p.movedError
 	p.reconcile = false
 	s.demoJobs.mu.Unlock()
 	if !ok {
@@ -212,6 +219,29 @@ func (s *Server) sendDemoPending(ctx context.Context, p *demoPeer, replayRetirem
 	send := func(m demobuild.StreamMessage) error {
 		_ = p.ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
 		return websocket.JSON.Send(p.ws, m)
+	}
+	if replayRetirements && ready.MovedCapability == democlaim.MovedCapability {
+		wire, err := s.demoMovedSnapshot(ctx)
+		if err != nil {
+			if message := err.Error(); message != movedError {
+				log.Printf("console: demo moved snapshot: %s", message)
+				s.demoJobs.mu.Lock()
+				p.movedError = message
+				s.demoJobs.mu.Unlock()
+			}
+		} else {
+			s.demoJobs.mu.Lock()
+			p.movedError = ""
+			s.demoJobs.mu.Unlock()
+			if !bytes.Equal(movedWire, wire) {
+				if err = send(demobuild.StreamMessage{Moved: wire}); err != nil {
+					return err
+				}
+				s.demoJobs.mu.Lock()
+				p.movedWire = wire
+				s.demoJobs.mu.Unlock()
+			}
+		}
 	}
 	controlled, err := s.sendDemoServing(ctx, p)
 	if err != nil {
@@ -224,6 +254,17 @@ func (s *Server) sendDemoPending(ctx context.Context, p *demoPeer, replayRetirem
 		}
 		for _, wire := range retirements {
 			if err := send(demobuild.StreamMessage{Retirement: wire}); err != nil {
+				return err
+			}
+		}
+	}
+	if replayRetirements && ready.ClaimCapability == democlaim.Capability {
+		claims, err := s.pendingDemoClaims(ctx, p.box())
+		if err != nil {
+			return err
+		}
+		for _, wire := range claims {
+			if err = send(demobuild.StreamMessage{Claim: wire}); err != nil {
 				return err
 			}
 		}
@@ -382,4 +423,178 @@ func (s *Server) handleDemoResult(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// Box claim requests use the existing fleet identity and the operation's
+// immutable assigned box. Request bodies never name a source path or host.
+func (s *Server) authenticatedDemoClaim(w http.ResponseWriter, r *http.Request) (claimOp, bool) {
+	w.Header().Set("Cache-Control", "no-store")
+	if s.cfg.HostClaim || s.store.claimGated() {
+		jsonError(w, 503, demoClaimUnavailable)
+		return claimOp{}, false
+	}
+	name, _, ok := s.demoBoxAuth(r)
+	id := r.PathValue("operationID")
+	if !ok || !demobuild.ValidJobID(id) {
+		http.NotFound(w, r)
+		return claimOp{}, false
+	}
+	op, err := s.store.demoClaimOp(r.Context(), id)
+	if err != nil || name != s.cfg.Demo.Fleet+"/"+op.SourceBox {
+		http.NotFound(w, r)
+		return claimOp{}, false
+	}
+	return op, true
+}
+func (s *Server) demoClaimPickup(ctx context.Context, id, action string, generation uint64) (democlaim.PickupResponse, error) {
+	op, err := s.store.demoClaimOp(ctx, id)
+	if err != nil {
+		return democlaim.PickupResponse{}, err
+	}
+	p, err := s.claimProgress(ctx, id)
+	if err != nil {
+		return democlaim.PickupResponse{}, err
+	}
+	valid := action == "freeze" && op.Phase == "freezing" && p.HoldReady || action == "export" && (op.Phase == "copying" || op.Phase == "verifying") && p.HoldAck || action == "abort" && op.Phase == "aborting" && p.Cleanup
+	if !valid || generation != uint64(op.Generation) || p.Action != action {
+		return democlaim.PickupResponse{}, ErrDemoToken
+	}
+	work, err := democlaim.VerifyWork(s.cfg.ReleasePub, p.Wire, time.Now())
+	if err != nil {
+		return democlaim.PickupResponse{}, err
+	}
+	d, err := s.store.demoByID(ctx, op.DemoID)
+	if err != nil {
+		return democlaim.PickupResponse{}, err
+	}
+	life, err := s.store.AppLife(d.AccountID, d.App)
+	if err != nil {
+		return democlaim.PickupResponse{}, err
+	}
+	if !demoClaimSourceMatches(op, d, life) || work.ID != id || work.Action != action || work.Generation != generation {
+		return democlaim.PickupResponse{}, ErrDemoToken
+	}
+	if action != "abort" && !time.Now().Before(op.Deadline) {
+		return democlaim.PickupResponse{}, ErrDemoToken
+	}
+	return democlaim.PickupResponse{Work: p.Wire, RollbackProven: action == "abort" && p.Cleanup}, nil
+}
+func (s *Server) handleDemoClaimPickup(w http.ResponseWriter, r *http.Request) {
+	op, ok := s.authenticatedDemoClaim(w, r)
+	if !ok {
+		return
+	}
+	defer r.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 1025))
+	var in democlaim.PickupRequest
+	if err != nil || len(raw) > 1024 || demobuild.DecodeMessage(raw, &in) != nil {
+		jsonError(w, 409, demoClaimUnavailable)
+		return
+	}
+	defer s.acctLocks.lock("demo-claim:" + op.ID)()
+	out, err := s.demoClaimPickup(r.Context(), op.ID, in.Action, in.Generation)
+	if err != nil {
+		jsonError(w, 409, demoClaimUnavailable)
+		return
+	}
+	demoClaimReply(w, 200, out)
+}
+func (s *Server) ackDemoClaim(ctx context.Context, id, action string, generation uint64) error {
+	defer s.acctLocks.lock("demo-claim:" + id)()
+	if _, err := s.demoClaimPickup(ctx, id, action, generation); err != nil {
+		return err
+	}
+	switch action {
+	case "freeze":
+		_, err := s.store.db.ExecContext(ctx, `UPDATE demo_claim_progress SET hold_ack=1,retry_at=0,retry_delay=0 WHERE operation_id=? AND hold_ack=0`, id)
+		if err != nil {
+			return err
+		}
+	case "export": // Successful snapshot receipt already advanced the operation.
+	case "abort":
+		_, err := s.store.db.ExecContext(ctx, `UPDATE demo_claim_progress SET abort_ack=1,retry_at=0,retry_delay=0 WHERE operation_id=? AND cleanup=1 AND abort_ack=0`, id)
+		if err != nil {
+			return err
+		}
+	default:
+		return ErrDemoToken
+	}
+	s.signalDemoJobs()
+	return nil
+}
+func (s *Server) handleDemoClaimAck(w http.ResponseWriter, r *http.Request) {
+	op, ok := s.authenticatedDemoClaim(w, r)
+	if !ok {
+		return
+	}
+	defer r.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 1025))
+	var in democlaim.AckRequest
+	if err != nil || len(raw) > 1024 || demobuild.DecodeMessage(raw, &in) != nil || s.ackDemoClaim(r.Context(), op.ID, in.Action, in.Generation) != nil {
+		jsonError(w, 409, demoClaimUnavailable)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+func (s *Server) handleDemoClaimSnapshot(w http.ResponseWriter, r *http.Request) {
+	op, ok := s.authenticatedDemoClaim(w, r)
+	if !ok {
+		return
+	}
+	defer r.Body.Close()
+	sha := r.Header.Get(democlaim.SnapshotSHA256Header)
+	size, err := strconv.ParseInt(r.Header.Get(democlaim.SnapshotBytesHeader), 10, 64)
+	if err != nil || size <= 0 || size > democlaim.MaxSnapshotBytes || r.ContentLength != size || r.Header.Get("Content-Type") != "application/vnd.sqlite3" || len(r.Header.Values(democlaim.SnapshotSHA256Header)) != 1 || len(r.Header.Values(democlaim.SnapshotBytesHeader)) != 1 {
+		jsonError(w, 409, demoClaimUnavailable)
+		return
+	}
+	deadline := time.Now().Add(democlaim.SnapshotWindow)
+	if op.Deadline.Before(deadline) {
+		deadline = op.Deadline
+	}
+	if err = http.NewResponseController(w).SetReadDeadline(deadline); err != nil {
+		jsonError(w, 503, demoClaimUnavailable)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, democlaim.MaxSnapshotBytes)
+	if err = s.acceptDemoClaimSnapshot(r.Context(), op.ID, r.Body, sha, size); err != nil {
+		jsonError(w, 409, demoClaimUnavailable)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) pendingDemoClaims(ctx context.Context, box string) ([][]byte, error) {
+	rows, err := s.store.db.QueryContext(ctx, `SELECT o.id FROM demo_claim_ops o JOIN demo_claim_progress p ON p.operation_id=o.id WHERE o.source_box=? AND (o.phase='freezing' AND p.hold_ready=1 AND p.hold_ack=0 OR o.phase='copying' OR o.phase='aborting' AND p.cleanup=1 AND p.abort_ack=0) ORDER BY o.id LIMIT ?`, box, demobuild.QueueLimit)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err = rows.Scan(&id); err != nil {
+			break
+		}
+		ids = append(ids, id)
+	}
+	err = errors.Join(err, rows.Err(), rows.Close())
+	if err != nil {
+		return nil, err
+	}
+	var out [][]byte
+	for _, id := range ids {
+		op, err := s.store.demoClaimOp(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		p, err := s.claimProgress(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		response, err := s.demoClaimPickup(ctx, id, p.Action, uint64(op.Generation))
+		if err == nil {
+			out = append(out, response.Work)
+		}
+	}
+	return out, nil
 }

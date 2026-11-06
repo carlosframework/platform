@@ -88,7 +88,7 @@ func ownsReplica(src *seeds.RowSeed) bool {
 // seedRestores reports a row Restore sends through seededRestore: a seed
 // still to place, or one whose own replica exists.
 func seedRestores(src *seeds.RowSeed) bool {
-	return src != nil && (src.Placeable() || ownsReplica(src))
+	return src != nil && (src.Kind == seeds.KindDemoClaim || src.Placeable() || ownsReplica(src))
 }
 
 // seededRestore is the plain-path seed fallback (spec §3.4). It never
@@ -107,8 +107,19 @@ func (b *ExecBackend) seededRestore(ctx context.Context, rt registry.Route, src 
 		}
 		return false, err
 	}
+	if src.Kind == seeds.KindDemoClaim && (!src.Placeable() && !ownsReplica(src)) {
+		return fail(fmt.Errorf("claim seed %s is not ready", src.ID))
+	}
 	if err := seeds.Check(host, src.ID); err != nil {
 		return fail(fmt.Errorf("seed fallback for %s: %w", host, err))
+	}
+	if src.Kind == seeds.KindDemoClaim && src.State != seeds.StateCommitted {
+		if b.OnDemoClaimSeedWake == nil {
+			return fail(fmt.Errorf("claim seed %s has no admission check", src.ID))
+		}
+		if err := b.OnDemoClaimSeedWake(ctx, rt, src); err != nil {
+			return fail(err)
+		}
 	}
 	// restoreOwn restores the host's own lineage, the staging fallback
 	// included, and never reports fresh: a host that has (or was listed as
@@ -530,7 +541,7 @@ func (e *readErrs) Read(p []byte) (int, error) {
 // cannot be asked for its first upload records nothing.
 func (b *ExecBackend) SeedPlaced(ctx context.Context, rt registry.Route, rep Rep) error {
 	src, err := seeds.ParseRowSeed(rt.SeedSource)
-	if err != nil || src == nil || !src.Placeable() || src.State == seeds.StatePlaced {
+	if err != nil || src == nil || !src.Placeable() || (src.State == seeds.StatePlaced && src.Kind != seeds.KindDemoClaim) {
 		return err
 	}
 	s, ok := rep.(interface{ SyncAndWait(context.Context) error })

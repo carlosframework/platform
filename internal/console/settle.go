@@ -76,6 +76,12 @@ func (s *Server) doorEvidence(ctx context.Context) bool {
 //
 // An unreadable marker is an error and changes nothing.
 func (s *Server) settleApp(ctx context.Context, accountID int64, sqid, app string, now time.Time, evidence evidenceFunc) error {
+	if ref := s.demoClaimMutationRefusal(ctx, accountID, app); ref != nil {
+		if ref.Status == 409 {
+			return nil // Claim recovery owns pending destinations.
+		}
+		return fmt.Errorf("%s", ref.Msg)
+	}
 	if s.cfg.Releases == nil {
 		return nil
 	}

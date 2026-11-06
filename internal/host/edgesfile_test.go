@@ -2545,3 +2545,23 @@ func TestEdgesFileNeverPublishesRegionalNames(t *testing.T) {
 		}
 	})
 }
+
+func TestDemoClaimSeedCapabilityRequiresConfiguration(t *testing.T) {
+	for _, flag := range []string{"", "0", "invalid", "1"} {
+		caps := edgesFileCapabilities(func(k string) string {
+			if k == "CARLOS_DEMO_CLAIM" {
+				return flag
+			}
+			return ""
+		})
+		found := false
+		for _, c := range caps {
+			if c == "demo-claim-seed-v1" {
+				found = true
+			}
+		}
+		if found != (flag == "1") {
+			t.Fatalf("flag %q: %v", flag, caps)
+		}
+	}
+}

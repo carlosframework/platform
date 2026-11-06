@@ -1,6 +1,7 @@
 package host
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -9,6 +10,7 @@ import (
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/provision"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -20,6 +22,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/demobuild"
+	"github.com/carlosframework/platform/internal/democlaim"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/interactive"
 	"github.com/carlosframework/platform/internal/registry"
@@ -46,7 +49,7 @@ func TestDemoRetirementSlowStream(t *testing.T) { testDemoRetirementStream(t, tr
 func TestDemoServingStreamRefusalStillRetires(t *testing.T) {
 	testDemoRetirementStream(t, true, false, true)
 }
-func testDemoRetirementStream(t *testing.T, builderReady, slow, refusedControl bool) {
+func testDemoRetirementStream(t *testing.T, builderReady, slow, refusedControl bool, movedFault ...string) {
 	t.Setenv("CARLOS_DEMO_ACCOUNT", "shop")
 	t.Setenv("CARLOS_DEMO_FLEET", "demo")
 	t.Setenv("CARLOS_DEMO_DOMAIN", "example.com")
@@ -161,6 +164,23 @@ func testDemoRetirementStream(t *testing.T, builderReady, slow, refusedControl b
 		picked <- struct{}{}
 		return nil, errors.New("stop at pickup")
 	}
+	var moved []byte
+	if len(movedFault) > 0 {
+		prior, _ := democlaim.SignMoved(key, []democlaim.Moved{{DemoID: "AAAAAAAAAAAAAAAAAAAAAA", Host: "shop.example.com", TargetHost: "shop.bab.apps.example.com", ExpiresAt: time.Now().Add(time.Hour).Unix()}})
+		if err := reg.CompareDemoMoved(nil, prior); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			got, err := reg.DemoMoved()
+			if err != nil || !bytes.Equal(got, prior) {
+				t.Error("moved fault replaced prior mapping", err)
+			}
+		}()
+		moved = []byte(`{}`)
+		if movedFault[0] == "monotonic" {
+			moved, _ = democlaim.SignMoved(key, []democlaim.Moved{})
+		}
+	}
 	server := httptest.NewServer(interactive.NewServer(func(ws *websocket.Conn) {
 		defer ws.Close()
 		var ready demobuild.WorkerReady
@@ -173,6 +193,9 @@ func testDemoRetirementStream(t *testing.T, builderReady, slow, refusedControl b
 					return
 				}
 			}
+		}
+		if len(moved) > 0 {
+			_ = websocket.JSON.Send(ws, demobuild.StreamMessage{Moved: moved})
 		}
 		if refusedControl {
 			// A rejected envelope and a missing initialized counter must not
@@ -316,5 +339,20 @@ func TestDemoConnectClearsReadiness(t *testing.T) {
 	_ = w.Connect(ctx)
 	if w.buildReady().Valid() {
 		t.Error("failed dial retained readiness")
+	}
+}
+
+func TestDemoMovedFaultStillServesAndRetires(t *testing.T) {
+	for _, fault := range []string{"signature", "monotonic"} {
+		t.Run(fault, func(t *testing.T) {
+			var logs bytes.Buffer
+			old := log.Writer()
+			log.SetOutput(&logs)
+			defer log.SetOutput(old)
+			testDemoRetirementStream(t, true, false, false, fault)
+			if n := strings.Count(logs.String(), "agent: demo moved: "); n != 1 {
+				t.Fatalf("repeated fault across reconnect logged %d times, want 1", n)
+			}
+		})
 	}
 }

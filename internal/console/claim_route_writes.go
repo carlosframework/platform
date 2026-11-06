@@ -2,6 +2,7 @@ package console
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/carlosframework/platform/internal/release"
@@ -20,6 +21,9 @@ import (
 // write below it is checked against. A caller that already holds a permitted
 // context for the same app joins it rather than opening a second operation.
 func (s *Server) appMutation(ctx context.Context, acct *Account, app, action string, fn func(context.Context) error) error {
+	if ref := s.demoClaimMutationRefusal(ctx, acct.ID, app); ref != nil {
+		return errors.New(ref.Msg)
+	}
 	return release.WithAppMutation(ctx, s.cfg.Releases, acct.Sqid, app, action, fn)
 }
 

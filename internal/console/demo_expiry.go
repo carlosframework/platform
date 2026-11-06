@@ -59,6 +59,18 @@ func (s *Server) expireDemos(ctx context.Context, now time.Time, evidence bool) 
 			jobFailed(ctx, err)
 			continue
 		}
+		var pending string
+		if e := s.store.db.QueryRowContext(ctx, `SELECT id FROM demo_claim_ops WHERE demo_id=? AND phase NOT IN ('done','committed','aborted') AND source_expires_at<=?`, d.ID, now.Unix()).Scan(&pending); e == nil {
+			unlock, ok := s.acctLocks.tryLock("demo-claim:" + pending)
+			if !ok {
+				continue
+			}
+			e = s.abortDemoClaimLocked(ctx, pending, "expired")
+			unlock()
+			if e != nil {
+				jobFailed(ctx, e)
+			}
+		}
 		func() {
 			defer s.lockApp(d.AccountSqid, d.App)()
 			if d.State == "anonymous" && !evidence {
@@ -102,8 +114,42 @@ func (s *Server) expireDemoLocked(ctx context.Context, d DemoRow, now time.Time)
 }
 
 func (s *Server) retireDemoLocked(ctx context.Context, d DemoRow, now time.Time, reason string) error {
-	if reason != "expired" && reason != "operator" {
+	if reason != "expired" && reason != "operator" && reason != "claimed" {
 		return demo.ErrPolicy
+	}
+	var committed int
+	if err := s.store.db.QueryRowContext(ctx, `SELECT count(*) FROM demo_claim_commits WHERE demo_id=?`, d.ID).Scan(&committed); err != nil {
+		return err
+	}
+	if reason == "claimed" && committed != 1 {
+		return demo.ErrPolicy
+	}
+	var pending int
+	if err := s.store.db.QueryRowContext(ctx, `SELECT count(*) FROM demo_claim_ops o LEFT JOIN demo_claim_progress p ON p.operation_id=o.id WHERE o.demo_id=? AND o.phase NOT IN ('done','committed','aborted') AND coalesce(p.cleanup,0)=0`, d.ID).Scan(&pending); err != nil {
+		return err
+	}
+	if pending != 0 {
+		if reason == "operator" {
+			tx, err := s.store.demoTx(ctx)
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback()
+			if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO demo_claim_progress(operation_id) SELECT id FROM demo_claim_ops WHERE demo_id=? AND phase NOT IN ('committed','done','aborted')`, d.ID); err != nil {
+				return err
+			}
+			if _, err = tx.ExecContext(ctx, `UPDATE demo_claim_progress SET reason='operator',retry_at=0,retry_delay=0 WHERE operation_id IN (SELECT id FROM demo_claim_ops WHERE demo_id=? AND phase NOT IN ('committed','done','aborted'))`, d.ID); err != nil {
+				return err
+			}
+			if _, err = tx.ExecContext(ctx, `UPDATE demo_claim_ops SET phase='aborting' WHERE demo_id=? AND phase NOT IN ('committed','done','aborted')`, d.ID); err != nil {
+				return err
+			}
+			if err = tx.Commit(); err != nil {
+				return err
+			}
+			s.signalDemoJobs()
+		}
+		return ErrDemoBusy
 	}
 	var err error
 	d, err = s.store.demoByID(ctx, d.ID)
@@ -133,8 +179,8 @@ func (s *Server) retireDemoLocked(ctx context.Context, d DemoRow, now time.Time,
 	r, err := s.demoRetirement(ctx, d.ID)
 	if errors.Is(err, sql.ErrNoRows) {
 		receipt := demobuild.Retirement{Demo: demo.Descriptor{ID: d.ID, Host: d.Host, Lifetime: life.Lifetime, ExpiresAt: life.ExpiresAt}, Account: d.AccountSqid, App: d.App, Fleet: d.Fleet, Box: d.AssignedBox, Tombstone: now.Unix()}
-		if reason == "operator" {
-			receipt.Reason = "operator"
+		if reason == "operator" || reason == "claimed" {
+			receipt.Reason = reason
 		}
 		jobs, err := s.store.db.QueryContext(ctx, `SELECT id FROM demo_jobs WHERE demo_id=? ORDER BY id`, d.ID)
 		if err != nil {
@@ -386,6 +432,15 @@ func (s *Server) ackDemoRetirement(ctx context.Context, name string, wire []byte
 	if err != nil {
 		return err
 	}
+	// Match coordinator lock order so its retry write cannot overwrite this wake.
+	var operation string
+	err = s.store.db.QueryRowContext(ctx, `SELECT operation_id FROM demo_claim_commits WHERE demo_id=?`, d.ID).Scan(&operation)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if operation != "" {
+		defer s.acctLocks.lock("demo-claim:" + operation)()
+	}
 	defer s.lockApp(d.AccountSqid, d.App)()
 	r, err := s.demoRetirement(ctx, d.ID)
 	if err != nil {
@@ -395,6 +450,13 @@ func (s *Server) ackDemoRetirement(ctx context.Context, name string, wire []byte
 		return demo.ErrPolicy
 	}
 	_, err = s.store.db.ExecContext(ctx, `UPDATE demo_retirements SET acknowledged=1 WHERE demo_id=?`, d.ID)
+	if err != nil {
+		return err
+	}
+	_, err = s.store.db.ExecContext(ctx, `UPDATE demo_claim_progress SET retry_at=0,retry_delay=0 WHERE operation_id IN (SELECT id FROM demo_claim_ops WHERE demo_id=? AND phase='committed')`, d.ID)
+	if err == nil {
+		s.signalDemoJobs()
+	}
 	return err
 }
 func (s *Server) handleDemoRetirementAck(w http.ResponseWriter, r *http.Request) {

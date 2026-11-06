@@ -27,6 +27,7 @@ import (
 	"github.com/carlosframework/platform/internal/controlname"
 	"github.com/carlosframework/platform/internal/controlsock"
 	"github.com/carlosframework/platform/internal/demo"
+	"github.com/carlosframework/platform/internal/democlaim"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/ratelimit"
 	"github.com/carlosframework/platform/internal/registry"
@@ -41,6 +42,8 @@ import (
 // Account vs the key's segments); GetRecord and ListRecords enforce that, a
 // record that lies about identity is never guessed at (design §3.2).
 type Record struct {
+	// DemoClaim is console-owned. Ordinary writers must retain it.
+	DemoClaim         *democlaim.Hold       `json:"demo_claim,omitempty"`
 	Demo              *demo.Descriptor      `json:"demo,omitempty"`
 	ReplicaAssignment *replicas.Assignment  `json:"replica_assignment,omitempty"`
 	Coordinator       *replicas.Coordinator `json:"coordinator,omitempty"`
@@ -674,6 +677,9 @@ const MaxUpstreams = 16
 // value that reaches the row unvalidated is discovered months later as an
 // adopt pass that restarted nothing (the `-backing unti` incident, cli.go).
 func ValidateShape(rec Record) error {
+	if err := validateDemoClaimSeed(rec); err != nil {
+		return err
+	}
 	if err := validateDemoRecord(rec); err != nil {
 		return err
 	}

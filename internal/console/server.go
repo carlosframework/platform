@@ -1006,20 +1006,22 @@ type Server struct {
 	haCapacity      atomic.Pointer[haObserver]
 	demoTransport   http.RoundTripper
 
-	demoAdmission     demoAdmissionCache
-	demoStatus        demoStatusLimiter
-	demoControlMu     sync.RWMutex
-	demoStopMu        sync.Mutex
-	demoStopDeadlines map[int64]time.Time
-	demoJobs          demoJobHub
-	managed           managedConfigState
-	managedWorker     managedWorkerState
-	managedExtra      managedExtraChecks
-	pdfTimeout        time.Duration
-	pdfIdleTimeout    time.Duration
-	pdfLimiter        *pdfLimiter
-	recordPDF         func(context.Context, pdfRenderRow)
-	purchaseWake      chan struct{}
+	demoAdmission      demoAdmissionCache
+	demoClaimAdmission demoAdmissionCache
+	demoStatus         demoStatusLimiter
+	demoControlMu      sync.RWMutex
+	demoStopMu         sync.Mutex
+	demoStopDeadlines  map[int64]time.Time
+	demoJobs           demoJobHub
+	demoMoved          demoMovedCache
+	managed            managedConfigState
+	managedWorker      managedWorkerState
+	managedExtra       managedExtraChecks
+	pdfTimeout         time.Duration
+	pdfIdleTimeout     time.Duration
+	pdfLimiter         *pdfLimiter
+	recordPDF          func(context.Context, pdfRenderRow)
+	purchaseWake       chan struct{}
 
 	// manifestSeen is the sqids whose accounts/<sqid>/account.json this
 	// process has seen exist (read, or written by the backfill), so an app
@@ -1256,7 +1258,9 @@ type Server struct {
 	// memory, one console process per deployment.
 	limits emailLimits
 	// flowLocks serialise /auth/continue per sign-in flow (flowLock).
-	flowLocks [256]sync.Mutex
+	flowLocks            [256]sync.Mutex
+	demoClaimBoundary    func(string) error // Test-only crash injection after durable boundaries.
+	demoClaimTestEnabled bool               // Test-only readiness bypass.
 	// challengeSem bounds the sign-in and step-up sends in flight
 	// (sendChallengeAsync). challengeSent, when non-nil, is signalled after
 	// each one finishes or is dropped. Tests only, as cliNotified.
@@ -3834,12 +3838,7 @@ func (s *Server) handleContinue(w http.ResponseWriter, r *http.Request) {
 		log.Printf("console: sign-in submissions from %s over the hourly cap; no lookup, no send", ip)
 	}
 	if s.keymailAddress(r.Context(), addr, underCap) {
-		s.setFlow(w, flow)
-		target := "/auth/signin"
-		if next != "" {
-			target += "?next=" + url.QueryEscape(next)
-		}
-		http.Redirect(w, r, target, http.StatusSeeOther)
+		s.continueKeymailSignin(w, r, flow, next)
 		return
 	}
 	if !s.mailReady(r.Context()) {
@@ -3860,6 +3859,21 @@ func (s *Server) handleContinue(w http.ResponseWriter, r *http.Request) {
 				"link", s.cfg.Origin+"/auth/email/link?t="+link, "code", code))
 	}
 	s.renderCheck(w, flow, addr, next)
+}
+
+// continueKeymailSignin is shared by ordinary discovery and browser claims.
+// Neither the typed address nor the claim credential enters OAuth state.
+func (s *Server) continueKeymailSignin(w http.ResponseWriter, r *http.Request, flow, next string) {
+	if flow == "" {
+		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not start the sign-in flow. Please try again.")
+		return
+	}
+	s.setFlow(w, flow)
+	target := "/auth/signin"
+	if n := safeNext(next); n != "" {
+		target += "?next=" + url.QueryEscape(n)
+	}
+	http.Redirect(w, r, target, http.StatusSeeOther)
 }
 
 // signinChallenge is the front door's limits and challenge write for one
@@ -5370,6 +5384,71 @@ func (s *Server) claimNamePrefixes(ctx context.Context, acct *Account, name stri
 	return claimOK, adoptingExistingApp
 }
 
+// validateClaimAppName shares the fresh-name checks across ordinary creates and demo claims.
+func (s *Server) validateClaimAppName(ctx context.Context, acct *Account, name, placement string, ownerClaim bool, expiresAt time.Time) (claimOutcome, bool, *apexHold) {
+	if s.cfg.Demo.Account != "" && acct.Sqid == s.cfg.Demo.Account || s.cfg.Demo.Fleet != "" && placement == "fleet/"+s.cfg.Demo.Fleet {
+		return claimReserved, false, nil
+	}
+	if !release.ValidApp(name) {
+		return claimInvalid, false, nil
+	}
+	// Reserved before any store write, same as an invalid name.
+	if reservedAppName(acct, name) {
+		return claimReserved, false, nil
+	}
+	temporary := !expiresAt.IsZero()
+	if release.IsTemporaryName(name) != temporary {
+		if temporary {
+			return claimInvalid, false, nil
+		}
+		return claimTemporaryReserved, false, nil
+	}
+	if temporary {
+		ownerClaim = false
+	}
+	// Taken means taken IN THIS ACCOUNT — app names are unique per account,
+	// never globally, so another account's "blog" is not a conflict.
+	if has, err := s.store.HasAppIn(acct.ID, name); err != nil {
+		log.Printf("console: claim check failed: account=%q app=%q op=%q err=%v", acct.Sqid, name, "HasAppIn", err)
+		return claimCheckFailed, false, nil
+	} else if has {
+		return claimTaken, false, nil
+	}
+	// The pre-accounts checks still apply to the OPS account, where every
+	// CLI-granted and pre-accounts app lives: a name with grants or bucket
+	// objects there stays claim-proof.
+	if acct.ID == OpsAccountID {
+		if has, err := s.store.HasOwners(name); err != nil {
+			log.Printf("console: claim check failed: account=%q app=%q op=%q err=%v", acct.Sqid, name, "HasOwners", err)
+			return claimCheckFailed, false, nil
+		} else if has {
+			return claimTaken, false, nil
+		}
+	}
+	// The release-store deadline lives HERE, not in the doors, so both doors
+	// give the bucket the same ten seconds the browser form always has —
+	// and the database checks above stay outside it, as they always were.
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	// A name whose platform apex another app of the account already holds is
+	// not free either, whatever the tables say: the new app would never get
+	// its own URL (apex.go).
+	if hold, err := s.apexHolder(ctx, acct, name); err != nil {
+		if apexBucketFailure(err) {
+			return claimStoreFailed, false, nil
+		}
+		log.Printf("console: claim check failed: account=%q app=%q op=%q err=%v", acct.Sqid, name, "apexHolder", err)
+		return claimCheckFailed, false, nil
+	} else if hold != nil {
+		return claimApexHeld, false, hold
+	}
+	outcome, adoptingExistingApp := s.claimNamePrefixes(ctx, acct, name, ownerClaim)
+	if outcome != claimOK {
+		return outcome, false, nil
+	}
+	return claimOK, adoptingExistingApp, nil
+}
+
 // claimAppWith claims an app name for acct — once, ever. A name is refused when
 // the apps table has it, when ANY owner exists for it (CLI-granted apps stay
 // claim-proof), or when the release store already holds anything under
@@ -5438,66 +5517,13 @@ func (s *Server) claimNamePrefixes(ctx context.Context, acct *Account, name stri
 // §3, so any object under the prefix refuses), and inserts the row with its
 // expiry in the same statement that claims the name.
 func (s *Server) claimAppWith(ctx context.Context, acct *Account, name, addr, placement string, ownerClaim bool, rq regionReq, expiresAt time.Time) (outcome claimOutcome, placed string, held *apexHold) {
-	if s.cfg.Demo.Account != "" && acct.Sqid == s.cfg.Demo.Account || s.cfg.Demo.Fleet != "" && placement == "fleet/"+s.cfg.Demo.Fleet {
-		return claimReserved, "", nil
-	}
-	if !release.ValidApp(name) {
-		return claimInvalid, "", nil
-	}
-	// Reserved before any store write, same as an invalid name.
-	if reservedAppName(acct, name) {
-		return claimReserved, "", nil
-	}
-	temporary := !expiresAt.IsZero()
-	if release.IsTemporaryName(name) != temporary {
-		if temporary {
-			return claimInvalid, "", nil
-		}
-		return claimTemporaryReserved, "", nil
-	}
-	if temporary {
-		ownerClaim = false
-	}
-	// Taken means taken IN THIS ACCOUNT — app names are unique per account,
-	// never globally, so another account's "blog" is not a conflict.
-	if has, err := s.store.HasAppIn(acct.ID, name); err != nil {
-		log.Printf("console: claim check failed: account=%q app=%q op=%q err=%v", acct.Sqid, name, "HasAppIn", err)
-		return claimCheckFailed, "", nil
-	} else if has {
-		return claimTaken, "", nil
-	}
-	// The pre-accounts checks still apply to the OPS account, where every
-	// CLI-granted and pre-accounts app lives: a name with grants or bucket
-	// objects there stays claim-proof.
-	if acct.ID == OpsAccountID {
-		if has, err := s.store.HasOwners(name); err != nil {
-			log.Printf("console: claim check failed: account=%q app=%q op=%q err=%v", acct.Sqid, name, "HasOwners", err)
-			return claimCheckFailed, "", nil
-		} else if has {
-			return claimTaken, "", nil
-		}
-	}
-	// The release-store deadline lives HERE, not in the doors, so both doors
-	// give the bucket the same ten seconds the browser form always has —
-	// and the database checks above stay outside it, as they always were.
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	// A name whose platform apex another app of the account already holds is
-	// not free either, whatever the tables say: the new app would never get
-	// its own URL (apex.go).
-	if hold, err := s.apexHolder(ctx, acct, name); err != nil {
-		if apexBucketFailure(err) {
-			return claimStoreFailed, "", nil
-		}
-		log.Printf("console: claim check failed: account=%q app=%q op=%q err=%v", acct.Sqid, name, "apexHolder", err)
-		return claimCheckFailed, "", nil
-	} else if hold != nil {
-		return claimApexHeld, "", hold
-	}
-	outcome, adoptingExistingApp := s.claimNamePrefixes(ctx, acct, name, ownerClaim)
+	outcome, adoptingExistingApp, held := s.validateClaimAppName(ctx, acct, name, placement, ownerClaim, expiresAt)
 	if outcome != claimOK {
-		return outcome, "", nil
+		return outcome, "", held
 	}
+	temporary := !expiresAt.IsZero()
 	// Adopting an app whose objects already exist onto a placement is a move
 	// of its sealed values (spec §5.5): refused before the row is written,
 	// the same check carlos apps place makes. A create with no objects has

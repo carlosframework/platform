@@ -84,6 +84,31 @@ func (s *Server) finishSeedOnce(ctx context.Context, sqid, app, host, seedID str
 	if rec.Seed == nil || rec.Seed.ID != seedID || rec.Seed.State != seeds.StateRolledBack {
 		return nil
 	}
+	if rec.Seed.DemoClaim() {
+		defer s.lockApp(sqid, app)()
+		defer s.lockHostname(host)()
+		rec, etag, err = s.readRecord(ctx, sqid, app, host)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if rec.Seed == nil || rec.Seed.ID != seedID || rec.Seed.State != seeds.StateRolledBack || !rec.Seed.DemoClaim() {
+			return ErrDemoToken
+		}
+		op, err := scanDemoClaimOp(s.store.db.QueryRowContext(ctx, `SELECT `+demoClaimOpColumns+` FROM demo_claim_ops WHERE id=?`, rec.Seed.ClaimID))
+		if err != nil {
+			return err
+		}
+		if !demoClaimRecordMatches(rec, op) || op.Phase != "aborting" {
+			return ErrDemoToken
+		}
+		if _, err = s.demoClaimSeedOperation(ctx, op); err != nil {
+			return err
+		}
+		ctx = withDemoClaimOperation(ctx, op.ID)
+	}
 	// Checked before anything is destroyed: without it the store would be
 	// torn down and every later finish fail with the record holding the
 	// host.
@@ -96,7 +121,7 @@ func (s *Server) finishSeedOnce(ctx context.Context, sqid, app, host, seedID str
 	if err := s.cfg.SeedData.Delete(ctx, seeds.SnapshotKey(host, seedID)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("delete the snapshot of seed %s of %s: %w", seedID, host, err)
 	}
-	if rec.Seed.Kind == seeds.KindReplica {
+	if rec.Seed.Kind == seeds.KindReplica || rec.Seed.DemoClaim() {
 		var gone bool
 		if etag, gone, err = s.deleteSeedReplica(ctx, rec, etag); err != nil {
 			return err
@@ -110,7 +135,11 @@ func (s *Server) finishSeedOnce(ctx context.Context, sqid, app, host, seedID str
 		// Admitted on: the record retires through its tombstone, bound to
 		// the last read that saw this seed (lifetimes_retire.go). A CAS
 		// conflict is finishSeed's one re-read.
-		if err := s.retireRecordWithLifetime(ctx, sqid, app, host, retireExpectETag(etag)); err != nil {
+		retire := s.retireRecordWithLifetime
+		if rec.Seed.DemoClaim() {
+			retire = s.retireRecordWithLifetimeLocked
+		}
+		if err := retire(ctx, sqid, app, host, retireExpectETag(etag)); err != nil {
 			return fmt.Errorf("retire the record of %s: %w", host, err)
 		}
 	} else if err := release.DeleteIfMatch(ctx, s.cfg.Releases, provision.RecordKey(sqid, app, host), etag); err != nil && !errors.Is(err, os.ErrNotExist) {

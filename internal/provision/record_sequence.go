@@ -143,7 +143,7 @@ func WriteRecord(ctx context.Context, s release.Store, key string, before, body 
 	if err := replicaFieldsFixed(ctx, before, body); err != nil {
 		return "", 0, err
 	}
-	if err := demoFixed(before, body); err != nil {
+	if err := demoFixedForWrite(ctx, before, body); err != nil {
 		return "", 0, err
 	}
 	if err := runtimeFixed(before, body); err != nil {
@@ -171,7 +171,7 @@ func WriteRecord(ctx context.Context, s release.Store, key string, before, body 
 		}
 		p.body, p.seq, p.sequenced = append([]byte(nil), body...), base+1, true
 	}
-	if err := demoFixed(before, body); err != nil {
+	if err := demoFixedForWrite(ctx, before, body); err != nil {
 		return "", 0, err
 	}
 	if err := runtimeFixed(before, body); err != nil {

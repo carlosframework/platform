@@ -58,10 +58,11 @@ func TestSwitcherChromeIsInlineSVGNotTextGlyphs(t *testing.T) {
 // inline and its icons inline, and that is the whole of it. Vendoring the
 // icons is what keeps this true.
 //
-// One template is allowed subresources: the operator shell (opshell.html)
+// The operator shell (opshell.html) is allowed subresources. It
 // loads Rastrillo's stylesheets and scripts, and it loads them from this
 // origin only, through the {{asset "..."}} template func (/static/{hash}/...).
-// sameOriginAssetTags is the exact shape it may use; nothing else passes.
+// sameOriginAssetTags is the exact shape it may use. The demo claim page
+// may load only its embedded demo_claim.js through the same asset helper.
 func TestConsoleTemplatesFetchNothingOffOrigin(t *testing.T) {
 	err := fs.WalkDir(tmplFS, ".", func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
@@ -83,7 +84,7 @@ func TestConsoleTemplatesFetchNothingOffOrigin(t *testing.T) {
 
 // The allowance for opshell.html is narrow: a literal off-origin URL in the
 // same tags still fails, as does an {{asset}} tag carrying a second,
-// URL-shaped attribute, and no other template gets the allowance at all.
+// URL-shaped attribute. No other template gets the shell's general asset allowance.
 func TestConsoleTemplatesOffOriginCheckRefusesLiteralURLsInTheShell(t *testing.T) {
 	shell, err := tmplFS.ReadFile("templates/opshell.html")
 	if err != nil {
@@ -127,6 +128,9 @@ func offOriginFetches(path, src string) []string {
 	}
 	if path == "templates/opshell.html" {
 		src = sameOriginAssetTags.ReplaceAllString(src, "")
+	}
+	if path == "templates/demo_claim.html" {
+		src = strings.ReplaceAll(src, `<script src="{{asset "demo_claim.js"}}"></script>`, "")
 	}
 	var found []string
 	for _, bad := range banned {
@@ -213,6 +217,26 @@ func TestVendoredIconsAreSelfContained(t *testing.T) {
 		}
 		if strings.Contains(opening, " width=") || strings.Contains(opening, " height=") {
 			t.Errorf("icon %q hardcodes a size instead of sizing from the text: %s", slug, s)
+		}
+	}
+}
+
+func TestDemoClaimTemplateRefusesOtherSubresources(t *testing.T) {
+	const path = "templates/demo_claim.html"
+	const allowed = `<script src="{{asset "demo_claim.js"}}"></script>`
+	if got := offOriginFetches(path, allowed); len(got) != 0 {
+		t.Fatal(got)
+	}
+	for _, tag := range []string{
+		`<script src="https://example.com/demo_claim.js"></script>`,
+		`<script src="//example.com/demo_claim.js"></script>`,
+		`<script src="{{asset "https://example.com/demo_claim.js"}}"></script>`,
+		`<script src="{{asset "demo_claim.js"}}" data-url="https://example.com"></script>`,
+		`<script src="{{asset "other.js"}}"></script>`,
+		`<img src="https://example.com/image.png">`,
+	} {
+		if got := offOriginFetches(path, allowed+tag); len(got) == 0 {
+			t.Errorf("allowed %s", tag)
 		}
 	}
 }

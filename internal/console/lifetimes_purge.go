@@ -38,6 +38,9 @@ import (
 // error leaves the marker: errLifetimePending and errLifetimeSettling stop
 // the purge for a later run, and every step is idempotent.
 func (s *Server) purgeAppWithLifetimes(ctx context.Context, sqid, app string, want, now time.Time, keepMarker ...bool) error {
+	if err := s.demoClaimAppMutationError(ctx, sqid, app); err != nil {
+		return err
+	}
 	s.noteRecordDeletion(sqid, app, time.Now()) // the canary-retire guard's evidence, first
 	if err := release.PurgeAppGuards(ctx, s.cfg.Releases, s.cfg.ReleasePub, sqid, app, want, now); err != nil {
 		return err
@@ -191,6 +194,9 @@ type trashSweepState struct {
 
 func (s *Server) sweepTrashedApp(ctx context.Context, a release.TrashedApp, now time.Time) {
 	defer s.lockApp(a.Account, a.App)()
+	if err := s.demoClaimAppMutationError(ctx, a.Account, a.App); err != nil {
+		return
+	}
 	tomb, err := release.ReadAppTombstone(ctx, s.cfg.Releases, a.Account, a.App)
 	if err != nil || tomb == nil || now.Sub(tomb.DeletedAt) < release.TrashCooloff {
 		if err != nil {

@@ -243,6 +243,12 @@ func (s *Server) handleAPIServiceCreate(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	}
+	if app != "" {
+		if ref := s.demoClaimMutationRefusal(r.Context(), acct.ID, app); ref != nil {
+			jsonError(w, ref.Status, ref.Msg)
+			return
+		}
+	}
 	actor := auditActor(p, acct)
 	// Not trimmed: the stored form is the typed form, and a padded scope is
 	// refused by the grammar rather than quietly repaired (teamscope.go).

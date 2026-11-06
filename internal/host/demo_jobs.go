@@ -21,6 +21,7 @@ import (
 	"github.com/carlosframework/platform/internal/controlsock"
 	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/demobuild"
+	"github.com/carlosframework/platform/internal/democlaim"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/interactive"
@@ -39,29 +40,34 @@ type demoRootBuilder interface {
 }
 
 type demoWorker struct {
-	serving     demoServingState
-	trafficGate *sync.RWMutex
-	traffic     *demoTrafficStore
-	stopTraffic func(context.Context, demo.TrafficIdentity) error
-	reg         *registry.Registry
-	data        release.Store
-	dataPrefix  string
-	purge       func(context.Context, instancectl.DemoPurgeRequest) error
-	acknowledge func(context.Context, []byte) error
-	complete    func(context.Context, []byte) error
-	cfg         demo.Config
-	pub         ed25519.PublicKey
-	box, base   string
-	ready       demobuild.WorkerReady
-	readyMu     sync.RWMutex
-	readiness   func(context.Context) (demobuild.WorkerReady, error)
-	retirements map[string]demoRetirementRetry
-	store       release.Store
-	credentials func() (string, string, bool)
-	http        *http.Client
-	build       func(context.Context, []byte, io.Reader) (demobuild.BuildOutput, error)
-	pickup      func(context.Context, demobuild.Job) ([]byte, error)
-	notify      func()
+	movedError     string
+	claimMu        sync.Mutex
+	claimActivator demoClaimActivator
+	claimFreeze    func(context.Context, demo.Descriptor, string) error
+	claimSnapshot  func(context.Context, democlaim.Work, registry.Route) (demoClaimSnapshot, error)
+	serving        demoServingState
+	trafficGate    *sync.RWMutex
+	traffic        *demoTrafficStore
+	stopTraffic    func(context.Context, demo.TrafficIdentity) error
+	reg            *registry.Registry
+	data           release.Store
+	dataPrefix     string
+	purge          func(context.Context, instancectl.DemoPurgeRequest) error
+	acknowledge    func(context.Context, []byte) error
+	complete       func(context.Context, []byte) error
+	cfg            demo.Config
+	pub            ed25519.PublicKey
+	box, base      string
+	ready          demobuild.WorkerReady
+	readyMu        sync.RWMutex
+	readiness      func(context.Context) (demobuild.WorkerReady, error)
+	retirements    map[string]demoRetirementRetry
+	store          release.Store
+	credentials    func() (string, string, bool)
+	http           *http.Client
+	build          func(context.Context, []byte, io.Reader) (demobuild.BuildOutput, error)
+	pickup         func(context.Context, demobuild.Job) ([]byte, error)
+	notify         func()
 }
 
 func startDemoWorker(ctx context.Context, reg *registry.Registry, data release.Store, dataPrefix string, traffic *demoTrafficStore, stopTraffic func(context.Context, demo.TrafficIdentity) error, installed func(*demoWorker)) {
@@ -102,10 +108,17 @@ func startDemoWorker(ctx context.Context, reg *registry.Registry, data release.S
 	}
 	w := &demoWorker{traffic: traffic, stopTraffic: stopTraffic, reg: reg, data: data, dataPrefix: dataPrefix, purge: instancectl.NewClient(controlsock.Path).PurgeDemo, cfg: cfg, pub: pub, box: identity.Label, base: base, store: store, credentials: fleetCredential(os.Getenv), build: root.BuildDemo, notify: func() { backstopFullDue.Store(true) }}
 	w.http = &http.Client{Timeout: demobuild.ResultGrace, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	w.claimFreeze = instancectl.NewClient(controlsock.Path).FreezeDemo
 	w.readiness = root.DemoBuildReadiness
 	w.pickup = w.pickupHTTP
 	w.acknowledge = w.acknowledgeDemoHTTP
 	w.complete = func(ctx context.Context, b []byte) error { return w.acknowledgeDemoPhaseHTTP(ctx, b, true) }
+	recovery, stopRecovery := context.WithTimeout(ctx, 30*time.Second)
+	err = w.restoreDemoClaimHolds(recovery)
+	stopRecovery()
+	if err != nil {
+		log.Printf("agent: DEMO-CLAIM-WORK: %v", err)
+	}
 	installed(w)
 	go func() {
 		var delay time.Duration
@@ -342,7 +355,16 @@ func (w *demoWorker) drain(ctx context.Context, in <-chan []byte) {
 }
 
 func (w *demoWorker) Connect(ctx context.Context) error {
+	recoveryOK := true
+	if w.reg != nil {
+		recovery, stop := context.WithTimeout(ctx, 30*time.Second)
+		recoveryOK = w.restoreDemoClaimHolds(recovery) == nil
+		stop()
+	}
 	w.beginDemoServing()
+	if !recoveryOK {
+		w.closeDemoServing()
+	}
 	defer w.closeDemoServing()
 	w.clearReady()
 	defer w.clearReady()
@@ -360,7 +382,7 @@ func (w *demoWorker) Connect(ctx context.Context) error {
 		return err
 	}
 	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	ws, err := interactive.DialFrame(dialCtx, wsURL, u.Scheme+"://"+u.Host, h, demobuild.MaxJobWire*2)
+	ws, err := interactive.DialFrame(dialCtx, wsURL, u.Scheme+"://"+u.Host, h, democlaim.MaxMovedWire*2)
 	cancel()
 	if err != nil {
 		return err
@@ -423,6 +445,19 @@ func (w *demoWorker) Connect(ctx context.Context) error {
 		}
 	}()
 
+	claims := make(chan []byte, demobuild.QueueLimit)
+	claimDone := make(chan struct{})
+	go func() {
+		defer close(claimDone)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case wire := <-claims:
+				_ = w.claimDemo(ctx, wire)
+			}
+		}
+	}()
 	in := make(chan []byte, demobuild.QueueLimit)
 	done := make(chan struct{})
 	go func() { defer close(done); w.drain(ctx, in) }()
@@ -442,6 +477,9 @@ func (w *demoWorker) Connect(ctx context.Context) error {
 			stop()
 			if err != nil || !ready.Valid() || ready.Slots != w.cfg.BuildConcurrency {
 				ready = demobuild.WorkerReady{}
+			}
+			if !recoveryOK {
+				ready.ClaimCapability = ""
 			}
 			w.readyMu.Lock()
 			w.ready = ready
@@ -475,13 +513,14 @@ func (w *demoWorker) Connect(ctx context.Context) error {
 		}
 	}()
 	defer func() {
-		w.closeDemoServing()
 		cancel()
+		w.closeDemoServing()
 		ws.Close()
 		<-done
 		<-stopped
 		<-readinessDone
 		<-retirementDone
+		<-claimDone
 	}()
 	for {
 		_ = ws.SetReadDeadline(time.Now().Add(30 * time.Second))
@@ -490,8 +529,18 @@ func (w *demoWorker) Connect(ctx context.Context) error {
 			return err
 		}
 		var msg demobuild.StreamMessage
-		if demobuild.DecodeMessage(raw, &msg) != nil {
+		if demobuild.DecodeMessageLimit(raw, &msg, democlaim.MaxMovedWire*2) != nil {
 			return errors.New("demo-build: malformed stream")
+		}
+		if len(msg.Moved) > 0 {
+			if err := installDemoMoved(w.reg, w.pub, msg.Moved, time.Now()); err != nil {
+				if message := err.Error(); message != w.movedError {
+					log.Printf("agent: demo moved: %s", message)
+					w.movedError = message
+				}
+			} else {
+				w.movedError = ""
+			}
 		}
 		if msg.Serving != nil {
 			// Refusal closes serving, but retirement delivery must keep running.
@@ -501,6 +550,14 @@ func (w *demoWorker) Connect(ctx context.Context) error {
 			// Keep one pending or running receipt per signed demo ID. Cleanup
 			// cannot block the stream, and repeated delivery cannot fill its queue.
 			queueRetirement(msg.Retirement)
+		}
+		if len(msg.Claim) > 0 {
+			// Bounded, serial execution does not delay serving heartbeats or
+			// retirement. The console replays work dropped by a full queue.
+			select {
+			case claims <- msg.Claim:
+			default:
+			}
 		}
 		if msg.Reconcile && w.notify != nil {
 			w.notify()

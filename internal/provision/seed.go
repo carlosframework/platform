@@ -14,17 +14,18 @@ import (
 // SeedSource is a record's seed (seeded-instances spec §3.2). The run series
 // declared its Kind and State; those keep their json tags.
 type SeedSource struct {
-	ID     string    `json:"id"`             // random, minted with the seed; never reused
-	Kind   string    `json:"kind"`           // seeds.KindReplica | seeds.KindImport
-	From   string    `json:"from,omitempty"` // replica: the source host
-	TXID   string    `json:"txid,omitempty"` // replica: the TXID actually restored
-	SHA256 string    `json:"sha256"`         // of snapshot.db
-	Bytes  int64     `json:"bytes"`
-	State  string    `json:"state"`            // seeds.State*
-	Reason string    `json:"reason,omitempty"` // set with refused, and with aborted when the abort names why
-	By     string    `json:"by"`               // the caller
-	At     time.Time `json:"at"`
-	// import only:
+	ClaimID string    `json:"claim_id,omitempty"`
+	ID      string    `json:"id"`             // random, minted with the seed; never reused
+	Kind    string    `json:"kind"`           // seeds.KindReplica | seeds.KindImport | seeds.KindDemoClaim
+	From    string    `json:"from,omitempty"` // replica: the source host
+	TXID    string    `json:"txid,omitempty"` // replica: the TXID actually restored
+	SHA256  string    `json:"sha256"`         // of snapshot.db
+	Bytes   int64     `json:"bytes"`
+	State   string    `json:"state"`            // seeds.State*
+	Reason  string    `json:"reason,omitempty"` // set with refused, and with aborted when the abort names why
+	By      string    `json:"by"`               // the caller
+	At      time.Time `json:"at"`
+	// Replaces is import-only. VerifyHash also gates a fresh demo claim.
 	Replaces   string `json:"replaces,omitempty"`    // the addr the swap replaces
 	VerifyHash string `json:"verify_hash,omitempty"` // sha256 of the verify token (§5.4)
 }
@@ -69,13 +70,15 @@ func (s *SeedSource) Unfinished() bool {
 		return false
 	}
 	finished := (s.Kind == seeds.KindReplica && s.State == seeds.StatePlaced) ||
-		(s.Kind == seeds.KindImport && s.State == seeds.StateCommitted)
+		((s.Import() || s.DemoClaim()) && s.State == seeds.StateCommitted)
 	return !finished
 }
 
 // BlocksRun is run admission's predicate (run spec §5.1 step 9, codex
 // R2-2): an import that is not committed refuses carlos run.
-func (s *SeedSource) BlocksRun() bool { return s.Import() && s.State != seeds.StateCommitted }
+func (s *SeedSource) BlocksRun() bool {
+	return (s.Import() || s.DemoClaim()) && s.State != seeds.StateCommitted
+}
 
 // MoveBlock is the move doors' and workers' predicate (spec §5.8): a
 // --from seed moves only once placed, an import only once committed.
@@ -83,7 +86,7 @@ func (s *SeedSource) MoveBlock() string {
 	switch {
 	case s == nil:
 		return ""
-	case s.Import():
+	case s.Import() || s.DemoClaim():
 		if s.State != seeds.StateCommitted {
 			return SeedMoveUncommitted
 		}
@@ -186,6 +189,9 @@ func SeedSwapped(id string) func(*Record) error {
 func SeedPlace(id string) func(*Record) error {
 	return func(rec *Record) error {
 		from := seeds.StateReady
+		if rec.Seed.DemoClaim() && (rec.Seed.State == seeds.StatePlaced || rec.Seed.State == seeds.StateCommitted) {
+			return seedIn(rec, id, seeds.KindDemoClaim, seeds.StatePlaced, seeds.StateCommitted)
+		}
 		if rec.Seed.Import() {
 			from = seeds.StateSwapped
 		}
@@ -231,6 +237,9 @@ func SeedAbort(id string) func(*Record) error { return SeedAbortBecause(id, "") 
 func SeedAbortBecause(id, reason string) func(*Record) error {
 	return func(rec *Record) error {
 		from := []string{seeds.StateReserving, seeds.StateReady}
+		if rec.Seed.DemoClaim() {
+			from = append(from, seeds.StatePlaced)
+		}
 		if rec.Seed.Import() {
 			from = []string{seeds.StateAwaitingUpload, seeds.StateUploaded, seeds.StateReady,
 				seeds.StateSwapped, seeds.StatePlaced, seeds.StateRefused}
@@ -238,10 +247,10 @@ func SeedAbortBecause(id, reason string) func(*Record) error {
 		if err := seedIn(rec, id, "", from...); err != nil {
 			return err
 		}
-		if rec.Seed.Import() && rec.ActiveRun.Open() {
+		if (rec.Seed.Import() || rec.Seed.DemoClaim()) && rec.ActiveRun.Open() {
 			return &RunOpenError{Run: *rec.ActiveRun}
 		}
-		if rec.Seed.Import() && rec.Interactive != nil {
+		if (rec.Seed.Import() || rec.Seed.DemoClaim()) && rec.Interactive != nil {
 			return &InteractiveOpenError{State: *rec.Interactive}
 		}
 		rec.Seed.State = seeds.StateAborted
@@ -308,7 +317,7 @@ func SeedColumn(rec Record) string {
 	if rec.Seed == nil {
 		return ""
 	}
-	return seeds.RowSeed{ID: rec.Seed.ID, Kind: rec.Seed.Kind, SHA256: rec.Seed.SHA256,
+	return seeds.RowSeed{ID: rec.Seed.ID, ClaimID: rec.Seed.ClaimID, Kind: rec.Seed.Kind, SHA256: rec.Seed.SHA256,
 		Bytes: rec.Seed.Bytes, State: rec.Seed.State}.Encode()
 }
 

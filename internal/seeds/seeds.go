@@ -22,8 +22,11 @@ import (
 
 // The two kinds of seed (spec §3.2).
 const (
-	KindReplica = "replica" // --from: a sibling's replica
-	KindImport  = "import"  // an uploaded snapshot
+	KindDemoClaim       = "demo-claim"
+	DemoClaimCapability = "demo-claim-seed-v1"
+	DemoClaimProtocol   = 2
+	KindReplica         = "replica" // --from: a sibling's replica
+	KindImport          = "import"  // an uploaded snapshot
 )
 
 // The states of spec §3.2.

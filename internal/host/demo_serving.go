@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"database/sql"
 	"encoding/binary"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/demobuild"
+	"github.com/carlosframework/platform/internal/democlaim"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
@@ -26,6 +28,7 @@ type demoServingState struct {
 	probes                  map[uint64]time.Time
 	demos                   map[demo.TrafficIdentity]demo.ServingDemo
 	retired                 map[demo.TrafficIdentity]bool
+	claimHeld               map[demo.TrafficIdentity]string
 	enabled                 bool
 	cancel                  func(...demo.TrafficIdentity)
 	wallNow                 func() time.Time
@@ -71,6 +74,10 @@ func (w *demoWorker) closeDemoServing() {
 
 func (w *demoWorker) demoHeartbeat(now time.Time) demobuild.WorkerReady {
 	ready := w.buildReady()
+	if w.reg != nil && len(w.pub) == ed25519.PublicKeySize {
+		ready.MovedCapability = democlaim.MovedCapability
+	}
+	ready.ClaimCapability = w.demoClaimCapability()
 	s := &w.serving
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -232,7 +239,7 @@ func (w *demoWorker) demoServingAllowed(rt registry.Route, now time.Time) bool {
 	}
 	id := demo.TrafficIdentity{ID: rt.DemoID, Lifetime: rt.DemoLifetime, Host: rt.Host}
 	d, ok := s.demos[id]
-	return s.connected && s.enabled && now.Before(s.until) && now.Unix() < s.deadline && ok && !s.retired[id] && d.ExpiresAt == rt.DemoExpiresAt && now.Unix() < d.ExpiresAt && rt.FleetBox == w.box && rt.FleetBox != "" && rt.Region == "fleet/"+w.cfg.Fleet && rt.Account == w.cfg.Account && rt.HoldOp == "" && !registry.IsHold(rt.Status)
+	return s.connected && s.enabled && now.Before(s.until) && now.Unix() < s.deadline && ok && !s.retired[id] && s.claimHeld[id] == "" && d.ExpiresAt == rt.DemoExpiresAt && now.Unix() < d.ExpiresAt && rt.FleetBox == w.box && rt.FleetBox != "" && rt.Region == "fleet/"+w.cfg.Fleet && rt.Account == w.cfg.Account && rt.HoldOp == "" && !registry.IsHold(rt.Status)
 }
 
 func (w *demoWorker) fenceDemoServing(ctx context.Context, id demo.TrafficIdentity) error {
@@ -269,6 +276,12 @@ func (w *demoWorker) demoServingGate() *sync.RWMutex {
 }
 
 func (w *demoWorker) demoJobAllowed(j demobuild.Job, now time.Time) bool {
+	if w.reg != nil {
+		rt, err := w.reg.Get(j.Host)
+		if err != nil || (rt != nil && (rt.HoldOp != "" || registry.IsHold(rt.Status))) {
+			return false
+		}
+	}
 	entered := time.Now()
 	s := &w.serving
 	s.mu.Lock()
@@ -279,7 +292,7 @@ func (w *demoWorker) demoJobAllowed(j demobuild.Job, now time.Time) bool {
 	if !s.observeClock() {
 		return false
 	}
-	return s.connected && s.enabled && s.ack > 0 && now.Before(s.until) && now.Unix() < s.deadline && ok && !s.retired[id] && now.Unix() < d.ExpiresAt
+	return s.connected && s.enabled && s.ack > 0 && now.Before(s.until) && now.Unix() < s.deadline && ok && !s.retired[id] && s.claimHeld[id] == "" && now.Unix() < d.ExpiresAt
 }
 
 // Sample the wall clock under mu, so scheduling cannot reorder observations.

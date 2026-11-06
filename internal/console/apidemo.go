@@ -278,10 +278,17 @@ func (s *Server) registerDemoRoutes() {
 	s.registerRoute("POST /api/box/demo-builds/{jobID}/pickup", s.handleDemoPickup)
 	s.registerRoute("POST /api/box/demo-builds/{jobID}/result", s.handleDemoResult)
 	s.registerRoute("GET /api/demo/jobs/{jobID}", s.handleDemoStatus)
-	s.registerRoute("GET /demo/claim", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
-		jsonError(w, http.StatusServiceUnavailable, demoCopy["DEMO-CLAIM-LATER"])
-	})
+	s.registerRoute("POST /api/demo/claims", s.handleDemoClaimStart)
+	s.registerRoute("POST /api/demo/claims/verify", s.handleDemoClaimVerify)
+	s.registerRoute("POST /api/demo/claims/select", s.handleDemoClaimSelect)
+	s.registerRoute("GET /api/demo/claims/status", s.handleDemoClaimStatus)
+	s.registerRoute("POST /api/box/demo-claims/{operationID}/pickup", s.handleDemoClaimPickup)
+	s.registerRoute("POST /api/box/demo-claims/{operationID}/snapshot", s.handleDemoClaimSnapshot)
+	s.registerRoute("POST /api/box/demo-claims/{operationID}/ack", s.handleDemoClaimAck)
+	s.registerRoute("GET /demo/claim", s.handleDemoClaimPage)
+	s.registerRoute("POST /demo/claim/intent", s.handleDemoClaimBrowserIntent)
+	s.registerRoute("POST /demo/claim/prove", s.handleDemoClaimBrowserProof)
+	s.registerRoute("POST /demo/claim/select", s.handleDemoClaimBrowserSelect)
 }
 func demoError(w http.ResponseWriter, err error) {
 	switch {
@@ -463,7 +470,7 @@ func (s *Server) handleDemoPublish(w http.ResponseWriter, r *http.Request) {
 	}
 	response := map[string]any{"jobId": job.ID, "name": row.Name, "statusUrl": strings.TrimRight(s.demoAPIOrigin(), "/") + "/api/demo/jobs/" + job.ID, "expiresAt": expiresAt}
 	if update == nil {
-		response["claimAvailable"] = false
+		response["claimAvailable"] = s.demoClaimEnabled()
 		response["claimToken"] = identity.Token
 		response["claimUrl"] = strings.TrimRight(s.cfg.Origin, "/") + "/demo/claim#" + identity.Token
 	}

@@ -91,6 +91,9 @@ func demoSourceKey(j demobuild.Job) string {
 // placement load and the global queue check. No store write happens here.
 func (s *Server) insertDemoJob(ctx context.Context, tx *sql.Tx, d DemoRow, life AppLife, src demobuild.Source) (demobuild.Job, error) {
 	var j demobuild.Job
+	if err := demoClaimSourceGuard(ctx, tx, d.ID); err != nil {
+		return j, err
+	}
 	if !s.cfg.Demo.EdgeProtections || !demoServingEnabled(ctx, tx) || !s.cfg.Demo.Enabled || s.cfg.HostClaim || len(s.cfg.Key) != ed25519.PrivateKeySize || !demoLifeValid(d, &life, time.Now()) || d.ActiveJobID != "" {
 		return j, errDemoJob
 	}
@@ -374,6 +377,9 @@ func (s *Server) pickupDemo(ctx context.Context, id string, attempt uint32, flee
 // ReconcileDemoJobs uses SQL, including apps without routes. Restart fails
 // picked work lacking a committed result; ready bytes remain for Task 7.
 func (s *Server) ReconcileDemoJobs(ctx context.Context, restart bool) error {
+	if err := s.ReconcileDemoClaims(ctx, restart); err != nil {
+		log.Printf("console: %s: %v", demoClaimPending, err)
+	}
 	if !s.cfg.Demo.Enabled {
 		return nil
 	}
@@ -419,7 +425,7 @@ func (s *Server) ReconcileDemoJobs(ctx context.Context, restart bool) error {
 // ObserveDemoJobs reads only the existing watch's memory. Failed dispatches
 // retain their old generation. It adds no Poll or object-store timer.
 func (s *Server) ObserveDemoJobs(ctx context.Context, watch *release.ChangeWatch) error {
-	if !s.cfg.Demo.Enabled || watch == nil {
+	if watch == nil {
 		return nil
 	}
 	s.demoJobs.dispatch.Lock()
@@ -439,6 +445,9 @@ func (s *Server) ObserveDemoJobs(ctx context.Context, watch *release.ChangeWatch
 	}
 	sort.Strings(scopes)
 	for _, scope := range scopes {
+		if err := s.dispatchDemoClaimChanges(ctx, scope, obs[scope]); err != nil {
+			return err
+		}
 		if err := s.DispatchDemoChanges(ctx, []string{scope}); err != nil {
 			return err
 		}
@@ -450,7 +459,7 @@ func (s *Server) ObserveDemoJobs(ctx context.Context, watch *release.ChangeWatch
 // RunDemoJobs observes the existing watch and schedules only pending deadlines.
 // Outbox retry/recovery belongs to the existing console backstop.
 func (s *Server) RunDemoJobs(ctx context.Context, watch *release.ChangeWatch) {
-	if !s.cfg.Demo.Enabled {
+	if !s.cfg.Demo.Enabled && !s.cfg.Demo.BoxMode() {
 		return
 	}
 	defer s.closeDemoPeers()
@@ -463,11 +472,24 @@ func (s *Server) RunDemoJobs(ctx context.Context, watch *release.ChangeWatch) {
 		if err := s.ObserveDemoJobs(ctx, watch); err != nil {
 			log.Printf("console: demo changes: %v", err)
 		}
-		if err := s.publishReadyDemos(ctx); err != nil {
-			log.Printf("console: demo publication: %v", err)
+		if s.cfg.Demo.Enabled {
+			if err := s.publishReadyDemos(ctx); err != nil {
+				log.Printf("console: demo publication: %v", err)
+			}
 		}
-		var next sql.NullInt64
-		err := s.store.db.QueryRowContext(ctx, `SELECT min(CASE state WHEN 'queued' THEN deadline WHEN 'ready' THEN ? ELSE result_by END) FROM demo_jobs WHERE state IN ('queued','picked','ready')`, time.Now().Add(time.Second).UnixNano()).Scan(&next)
+		if err := s.ReconcileDemoClaims(ctx, false); err != nil {
+			log.Printf("console: %s: %v", demoClaimPending, err)
+		}
+		var claimNext sql.NullInt64
+		_ = s.store.db.QueryRowContext(ctx, `SELECT min(max(coalesce(p.retry_at,0),?)) FROM demo_claim_ops o LEFT JOIN demo_claim_progress p ON p.operation_id=o.id WHERE o.phase NOT IN ('done','aborted')`, time.Now().Add(time.Second).UnixNano()).Scan(&claimNext)
+		if claimNext.Valid {
+			// A busy upload may leave an overdue operation for the next pass.
+			claimNext.Int64 = max(claimNext.Int64, time.Now().Add(time.Second).UnixNano())
+		}
+		next, err := s.nextDemoJobDeadline(ctx)
+		if claimNext.Valid && (!next.Valid || claimNext.Int64 < next.Int64) {
+			next = claimNext
+		}
 		var timer *time.Timer
 		var due <-chan time.Time
 		if err == nil && next.Valid {
@@ -491,6 +513,16 @@ func (s *Server) RunDemoJobs(ctx context.Context, watch *release.ChangeWatch) {
 			timer.Stop()
 		}
 	}
+}
+
+// Admission controls build publication and its timer; claim recovery has its own timer.
+func (s *Server) nextDemoJobDeadline(ctx context.Context) (sql.NullInt64, error) {
+	var next sql.NullInt64
+	if !s.cfg.Demo.Enabled {
+		return next, nil
+	}
+	err := s.store.db.QueryRowContext(ctx, `SELECT min(CASE state WHEN 'queued' THEN deadline WHEN 'ready' THEN ? ELSE result_by END) FROM demo_jobs WHERE state IN ('queued','picked','ready')`, time.Now().Add(time.Second).UnixNano()).Scan(&next)
+	return next, err
 }
 
 func (s *Server) demoJobsWake() chan struct{} {

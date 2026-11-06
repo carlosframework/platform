@@ -188,6 +188,13 @@ var claimAppsTerminal = map[string][]string{
 // cannot silently ship ungated. There is deliberately no exemption class:
 // audit and mail telemetry are app-scoped and are gated like the rest.
 var claimSQLTables = map[string]claimSQLTable{
+	"demo_claim_progress":  {App: "operation_id", Refuse: "anonymous demo claims require claims mode off"},
+	"demo_claim_commits":   {App: "operation_id", Refuse: "anonymous demo claims require claims mode off"},
+	"demo_claim_outbox":    {App: "operation_id", Refuse: "anonymous demo claims require claims mode off"},
+	"demo_moved_notices":   {App: "demo_id", Refuse: "anonymous demo claims require claims mode off"},
+	"demo_claim_ops":       {Account: "account_id", App: "app", Refuse: "anonymous demo claims require claims mode off"},
+	"demo_claim_browsers":  {App: "flow_hash", Refuse: "anonymous demo browser claims require claims mode off"},
+	"demo_claim_flows":     {App: "demo_id", Refuse: "anonymous demo claim flows require claims mode off"},
 	"demo_reports":         {App: "demo_id", Refuse: "anonymous demo reports require claims mode off"},
 	"demo_report_attempts": {NonApp: "deployment report attempt budget keyed by salted IP hash and time; names no app"},
 	"demo_serving":         {NonApp: "deployment-wide serving switch and revision; names no app; demo handlers refuse claims mode"},

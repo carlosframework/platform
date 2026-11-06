@@ -8,6 +8,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/carlosframework/platform/internal/demo"
 )
 
 func TestClaimStagingBootstrapIgnoresUnreadableLiveEnvironment(t *testing.T) {
@@ -303,5 +305,25 @@ func TestPlan14RootRetryUnitDirectoryScope(t *testing.T) {
 	}
 	if got := claimUnitContent(claimControlUnit, raw, claimUnitSettings{rootRetry: true}); !bytes.Equal(got, raw) {
 		t.Fatal("disabled claims changed the unit")
+	}
+}
+
+func TestDemoSnapshotDirectoryOnlyOnDemoBoxes(t *testing.T) {
+	base, err := unitsFS.ReadFile("units/" + claimControlUnit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, claims := range []bool{false, true} {
+		for _, demoBox := range []bool{false, true} {
+			cfg := claimUnitSettings{enabled: claims, data: "/data", opt: "/opt/carlos"}
+			if demoBox {
+				cfg.demo = demo.Config{Account: "demo", Fleet: "demo", Domain: "demo.example.com"}
+			}
+			body := claimUnitContent(claimControlUnit, base, cfg)
+			count := bytes.Count(body, []byte("StateDirectory=carlos-demo-snapshots\n"))
+			if (count == 1) != demoBox || count > 1 {
+				t.Fatalf("claims=%v demo=%v snapshot directories=%d", claims, demoBox, count)
+			}
+		}
 	}
 }

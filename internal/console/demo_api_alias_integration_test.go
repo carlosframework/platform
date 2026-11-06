@@ -6,12 +6,15 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/carlosframework/platform/internal/demo"
+	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/edgeproof"
+	"github.com/carlosframework/platform/internal/registry"
 )
 
 func TestDemoAPIAliasBudgetIdentity(t *testing.T) {
@@ -96,5 +99,85 @@ func TestDemoAPIAliasBudgetIdentity(t *testing.T) {
 	var apps int
 	if err := s.store.db.QueryRow(`SELECT count(*) FROM demo_apps`).Scan(&apps); err != nil || apps != 0 {
 		t.Fatal("invalid archives created an app")
+	}
+}
+
+func TestDemoClaimAPIOrigin(t *testing.T) {
+	s, _, _ := claimTestServer(t)
+	s.cfg.DemoAPIOrigin = "https://example.com"
+	for _, path := range []string{"/api/demo/claims", "/api/demo/claims/verify", "/api/demo/claims/select", "/api/demo/claims/status"} {
+		for _, origin := range []string{"", s.cfg.Origin, s.cfg.DemoAPIOrigin, "https://other.example.com", "https://example.com/", "null"} {
+			method := "POST"
+			if strings.HasSuffix(path, "/status") {
+				method = "GET"
+			}
+			r := httptest.NewRequest(method, s.cfg.Origin+path, strings.NewReader(`{}`))
+			r.RemoteAddr = "192.0.2.1:1234"
+			r.Header.Set("Origin", origin)
+			w := httptest.NewRecorder()
+			s.mux.ServeHTTP(w, r)
+			want := 403
+			if origin == "" || origin == s.cfg.Origin || origin == s.cfg.DemoAPIOrigin {
+				want = 401
+				if path == "/api/demo/claims" {
+					want = 400
+				}
+			}
+			if w.Code != want || w.Header().Get("Cache-Control") != "no-store" || len(w.Result().Cookies()) != 0 {
+				t.Errorf("%s origin %q: status=%d want=%d", path, origin, w.Code, want)
+			}
+			r.Header.Set("Origin", s.cfg.DemoAPIOrigin)
+			r.Header.Set("Sec-Fetch-Site", "cross-site")
+			if s.demoClaimOrigin(r) {
+				t.Errorf("%s accepted cross-site fetch", path)
+			}
+		}
+	}
+	for _, path := range []string{"/demo/claim", "/demo/claim/intent", "/demo/claim/prove", "/demo/claim/select"} {
+		r := httptest.NewRequest("POST", s.cfg.Origin+path, nil)
+		r.Header.Set("Origin", s.cfg.DemoAPIOrigin)
+		if s.demoClaimOrigin(r) {
+			t.Errorf("browser claim accepted site origin: %s", path)
+		}
+	}
+}
+
+func TestDemoClaimAliasDispatch(t *testing.T) {
+	t.Setenv("CARLOS_DEMO_API_ORIGIN", "https://example.com")
+	t.Setenv("CARLOS_DEMO_API_CONSOLE_ORIGIN", "https://console.example.com")
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { reg.Close() })
+	e, err := edge.New(reg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An allowed alias reaches the missing-key refusal. Unknown operations
+	// must stop at the namespace's 404, before any proxy is selected.
+	for _, host := range []string{"example.com", "console.example.com"} {
+		for _, route := range []struct{ method, path string }{
+			{"POST", "/api/demo/apps"}, {"GET", "/api/demo/jobs/unknown"},
+			{"POST", "/api/demo/claims"}, {"POST", "/api/demo/claims/verify"},
+			{"POST", "/api/demo/claims/select"}, {"GET", "/api/demo/claims/status"},
+		} {
+			r := httptest.NewRequest(route.method, route.path, nil)
+			r.Host = host
+			w := httptest.NewRecorder()
+			e.ServeHTTP(w, r)
+			if w.Code != 503 || w.Header().Get("Retry-After") != "2" || w.Header().Get("Cache-Control") != "no-store, private" {
+				t.Errorf("%s %s on %s: status=%d headers=%v", route.method, route.path, host, w.Code, w.Header())
+			}
+		}
+	}
+	for _, path := range []string{"/api/demo/claims/unknown", "/api/demo/claims/", "/api/demo/claims?token=secret", "/api/demo/%63laims"} {
+		r := httptest.NewRequest("POST", path, nil)
+		r.Host = "example.com"
+		w := httptest.NewRecorder()
+		e.ServeHTTP(w, r)
+		if w.Code != 404 || w.Body.Len() != 0 {
+			t.Errorf("noncanonical claim route %s: status=%d", path, w.Code)
+		}
 	}
 }

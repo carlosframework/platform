@@ -104,6 +104,8 @@ const (
 func decideForward(rec Record, owners map[string]string, disputed map[string]bool, trash trashState) (forwardDecision, string) {
 	fleet, placed := registry.FleetPlacement(rec.Region)
 	switch {
+	case rec.Seed.DemoClaim() && rec.Seed.BlocksRun():
+		return forwardRefuse, "claim seeds cannot be forwarded"
 	case !placed:
 		return forwardRefuse, fmt.Sprintf("region %q is not a fleet placement", rec.Region)
 	case rec.Role == "replica":

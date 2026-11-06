@@ -99,10 +99,10 @@ func TestDemoAPIProofRequired(t *testing.T) {
 			}
 			for _, peer := range []string{"127.0.0.1:1234", "[::1]:1234", "198.51.100.9:1234"} {
 				for _, bad := range []string{"missing", "duplicate", "invalid", "rotation-mismatch", "wrong-host", "replayed-app-host", "expired", "missing-xff", "duplicate-xff", "chain", "whitespace", "noncanonical", "zone"} {
-					for _, path := range []string{"/api/demo/apps", "/api/demo/jobs/" + strings.Repeat("A", 43)} {
+					for _, path := range []string{"/api/demo/apps", "/api/demo/jobs/" + strings.Repeat("A", 43), "/api/demo/claims", "/api/demo/claims/verify", "/api/demo/claims/select", "/api/demo/claims/status"} {
 						body := &demoUnreadBody{}
 						method := "GET"
-						if path == "/api/demo/apps" {
+						if path == "/api/demo/apps" || path == "/api/demo/claims" || path == "/api/demo/claims/verify" || path == "/api/demo/claims/select" {
 							method = "POST"
 						}
 						r := httptest.NewRequest(method, "https://console.example.com"+path, body)

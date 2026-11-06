@@ -160,6 +160,7 @@ func wireSeedPlacement(eb *activator.ExecBackend, claimArmed bool, openData, ope
 	}
 	eb.Seeds = storeSeedObjects{data}
 	eb.OnSeedPlaced = seedPlacedHook(deploy, data, box.Judge)
+	eb.OnDemoClaimSeedWake = claimSeedWakeHook(deploy, box.Judge)
 	h := &provision.SeedHooks{Data: data}
 	if !claimArmed {
 		h.NestedOK = eb.NestedOK
@@ -254,5 +255,25 @@ func deleteReplica(data release.Store, prefix string) func(ctx context.Context, 
 			}
 		}
 		return nil
+	}
+}
+
+// The caller holds the destination lease before this read. Abort cleanup
+// cannot delete its replica while that lease is held, and a wake that takes
+// the lease after an abort observes the terminal record before any exec.
+func claimSeedWakeHook(deploy release.Store, judge *provision.LifetimeJudge) func(context.Context, registry.Route, *seeds.RowSeed) error {
+	return func(ctx context.Context, rt registry.Route, src *seeds.RowSeed) error {
+		rec, err := judgedRecord(ctx, deploy, judge, rt.Account, rt.App, rt.Host)
+		if err != nil {
+			return err
+		}
+		if rec == nil || rec.Seed == nil || !rec.Seed.DemoClaim() || rec.Seed.ID != src.ID || rec.Seed.ClaimID != src.ClaimID || rec.Incarnation != rt.Incarnation || rec.MoveSeq != rt.ServingSeq {
+			return provision.ErrSeedConflict
+		}
+		switch rec.Seed.State {
+		case seeds.StateReady, seeds.StatePlaced, seeds.StateCommitted:
+			return nil
+		}
+		return provision.ErrSeedConflict
 	}
 }

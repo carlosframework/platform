@@ -137,12 +137,14 @@ func strictJobJSON(b []byte, v any) error {
 // WorkerReady is reported over an authenticated box stream only after root
 // verifies its bundle and isolation contract. Slots is the root build budget.
 type WorkerReady struct {
-	ServingProbe uint64 `json:"servingProbe,omitempty"`
-	ServingAck   int64  `json:"servingAck,omitempty"`
-	Capability   string `json:"capability"`
-	GOARCH       string `json:"goarch"`
-	BundleSHA256 string `json:"bundle_sha256"`
-	Slots        int    `json:"slots"`
+	MovedCapability string `json:"movedCapability,omitempty"`
+	ClaimCapability string `json:"claimCapability,omitempty"`
+	ServingProbe    uint64 `json:"servingProbe,omitempty"`
+	ServingAck      int64  `json:"servingAck,omitempty"`
+	Capability      string `json:"capability"`
+	GOARCH          string `json:"goarch"`
+	BundleSHA256    string `json:"bundle_sha256"`
+	Slots           int    `json:"slots"`
 }
 
 func (r WorkerReady) Valid() bool {
@@ -160,6 +162,8 @@ type BuildOutput struct {
 // StreamMessage carries signed work or a reconciliation hint. Hints grant no
 // authority: the existing pass verifies the policies and records it reads.
 type StreamMessage struct {
+	Moved      []byte               `json:"moved,omitempty"`
+	Claim      []byte               `json:"claim,omitempty"`
 	Serving    *demo.ServingControl `json:"serving,omitempty"`
 	Retirement []byte               `json:"retirement,omitempty"`
 	Job        []byte               `json:"job,omitempty"`
@@ -169,7 +173,13 @@ type StreamMessage struct {
 // DecodeMessage bounds and strictly decodes transport metadata, rejecting
 // duplicate keys and paths or execution options absent from the schema.
 func DecodeMessage(b []byte, v any) error {
-	if len(b) > 64*1024 {
+	return DecodeMessageLimit(b, v, 64*1024)
+}
+
+// DecodeMessageLimit retains strict JSON decoding for a separately bounded
+// signed snapshot. Ordinary work metadata keeps DecodeMessage's smaller cap.
+func DecodeMessageLimit(b []byte, v any, limit int) error {
+	if limit <= 0 || len(b) > limit {
 		return ErrJob
 	}
 	return strictJobJSON(b, v)
@@ -181,6 +191,8 @@ var demoLockJSON string
 func DefaultLock() (Lock, error) { return ReadLock(strings.NewReader(demoLockJSON)) }
 
 func (r WorkerReady) EmptyBuild() bool {
+	r.MovedCapability = ""
+	r.ClaimCapability = ""
 	r.ServingProbe = 0
 	r.ServingAck = 0
 	return r == (WorkerReady{})

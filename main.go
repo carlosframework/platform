@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"log"
@@ -10,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/carlosframework/platform/internal/cgroup"
+	"github.com/carlosframework/platform/internal/democlaim"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/host"
 	"github.com/carlosframework/platform/internal/instanceexec"
@@ -34,6 +36,15 @@ func main() {
 		os.Exit(2)
 	}
 	cmd, args := os.Args[1], os.Args[2:]
+	if cmd == "__demo-snapshot" {
+		if len(args) != 0 {
+			log.Fatal(democlaim.ErrSnapshot)
+		}
+		if err := democlaim.RunSnapshotWorker(context.Background()); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if cmd == "__registry-child" {
 		if err := host.RunRegistryChild(args); err != nil {
 			log.Fatal(err)

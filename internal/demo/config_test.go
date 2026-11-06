@@ -169,3 +169,21 @@ func TestDemoTrafficConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestDemoClaimConfig(t *testing.T) {
+	for _, raw := range []string{"", "1", "0", "true", " 1", "1 "} {
+		cfg, err := LoadConfig(func(k string) string {
+			if k == "CARLOS_DEMO_CLAIM" {
+				return raw
+			}
+			return ""
+		})
+		valid := raw == "" || raw == "1"
+		if (err == nil) != valid {
+			t.Fatalf("claim %q: %v", raw, err)
+		}
+		if valid && cfg.ClaimEnabled != (raw == "1") {
+			t.Fatalf("claim %q: %+v", raw, cfg)
+		}
+	}
+}

@@ -53,7 +53,7 @@ var dataPrefixes = map[string]bool{
 // control/certs, control/edges and the exact system/managed-fleets.json key;
 // every other key reports ok=false.
 func ChangeScope(key string) (scope string, ok bool) {
-	if key == "system/managed-fleets.json" {
+	if key == "system/managed-fleets.json" || key == "control/demo-moved.json" {
 		return key, true
 	}
 	parts := strings.Split(key, "/")
@@ -195,4 +195,15 @@ func bumpAfterMutation(ctx context.Context, enabled bool, key string,
 	if err := bumpChangeIndex(bctx, get, put, scope); err != nil {
 		log.Printf("release: change index bump %s: %v", scope, err)
 	}
+}
+
+// BumpChangeIndex confirms delivery for a writer whose readers refresh only on
+// changed generations. Ordinary store hooks remain best effort; this caller
+// retries its outbox if the index cannot be advanced.
+func BumpChangeIndex(ctx context.Context, s Store, key string) error {
+	scope, ok := ChangeScope(key)
+	if !ok {
+		return fmt.Errorf("release: key has no change scope: %s", key)
+	}
+	return bumpChangeIndex(ctx, s.Get, s.Put, scope)
 }

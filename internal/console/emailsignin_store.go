@@ -100,7 +100,7 @@ func (s *Store) migrateEmailSignin() error {
 // (session_hash). Fixed names only, so it is safe to build into SQL.
 func challengeBinding(purpose string) (column string, ok bool) {
 	switch purpose {
-	case ChallengeSignIn:
+	case ChallengeSignIn, ChallengeDemoClaim:
 		return "flow_hash", true
 	case ChallengeStepUp:
 		return "session_hash", true

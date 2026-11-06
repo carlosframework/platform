@@ -556,6 +556,14 @@ func (s *Server) handleAPIPolicyPut(w http.ResponseWriter, r *http.Request) {
 		ran     bool
 	)
 	errRefused := errors.New("console: app policy: refused")
+	// Check the holding before mutation admission reads SQL. A lapsed
+	// writer must retain the lease refusal even if its request expired.
+	_, done, ref := s.policyAttempt(ctx, hold)
+	done()
+	if ref != nil {
+		jsonError(w, ref.Status, ref.Msg)
+		return
+	}
 	err = s.appMutation(ctx, acct, app, policyAuditAction, func(ctx context.Context) error {
 		ran = true
 		reply, refusal = s.writePolicy(ctx, acct, app, addr, hold, pol, next, etag, detail)

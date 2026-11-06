@@ -2,6 +2,7 @@ package console
 
 import (
 	"context"
+	"errors"
 
 	"github.com/carlosframework/platform/internal/hostops"
 	"github.com/carlosframework/platform/internal/release"
@@ -23,6 +24,9 @@ import (
 // PrepareRestore, CompleteRestore, RecoverMutation).
 func claimAppCall[T any](s *Server, ctx context.Context, acct *Account, app, action string, call func(context.Context) (T, error)) (T, error) {
 	var result T
+	if ref := s.demoClaimMutationRefusal(ctx, acct.ID, app); ref != nil {
+		return result, errors.New(ref.Msg)
+	}
 	if !s.cfg.HostClaim {
 		return call(ctx)
 	}

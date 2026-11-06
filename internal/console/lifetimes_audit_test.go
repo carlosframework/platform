@@ -117,6 +117,9 @@ var unjudgedReadPermitted = map[string]string{
 	"github.com/carlosframework/platform/internal/provision.updateRecordSeeding":          "judges through JudgeFrom(ctx) before the mutation runs",
 	"github.com/carlosframework/platform/internal/provision.claimRawUpdateRecord":         "judges its re-read through JudgeFrom(ctx)",
 	"github.com/carlosframework/platform/internal/provision.WriteRecord":                  "the one record writer: reads the exact bytes it replaces",
+	"github.com/carlosframework/platform/internal/provision.SetDemoClaimHold":             "claim-hold CAS writer: reads the exact record bytes and ETag it passes to WriteRecord; preserves identity and changes only the hold",
+	"github.com/carlosframework/platform/internal/provision.abortDemoClaimSeed":           "abort cleanup: re-reads the source of seed authority after stop to match incarnation, claim and seed IDs and aborted/rolled-back state even when the lifetime is stale",
+	"github.com/carlosframework/platform/internal/provision.removeDemoClaimOrphan":        "orphan cleanup: must see any record after stop, including tombstones, to refuse a live record or mismatched incarnation/seed/claim instead of treating a filtered record as absent",
 	"github.com/carlosframework/platform/internal/provision.TombstoneBody":                "builds a tombstone from bytes its caller observed",
 	"github.com/carlosframework/platform/internal/provision.GetRecordRaw":                 "the raw primitive the judge reads through",
 	// The legacy unjudged getters and listings: the claims-on readers, and
@@ -142,6 +145,7 @@ var unjudgedReadPermitted = map[string]string{
 	"(*github.com/carlosframework/platform/internal/console.Server).refreshClaimRetireRecord":  "claims-on: refreshes the record a retire claim holds",
 	"(*github.com/carlosframework/platform/internal/console.Server).claimAliasUnbacked":        "claims-on: the alias path's presence check of a record key",
 	"github.com/carlosframework/platform/internal/host.relocationRecord":                       "claims-on: region-HA relocation reads the record a claim holder names",
+	"(*github.com/carlosframework/platform/internal/host.demoWorker).claimRecord":              "demo claim source check: agent-side equality checks against Ed25519-signed claim work that binds account, app, host, lifetime and generation; acts only on this box's own held route; the fleet door cannot read lifetime slot keys",
 	// The catch-all label count: under a nil observer (claims on, or before
 	// the cutover) the judged counter is the key count.
 	"github.com/carlosframework/platform/internal/domains.InstanceLabelCountsJudged": "judged counter; a nil observer is InstanceLabelCounts",

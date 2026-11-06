@@ -119,70 +119,8 @@ func (s *Server) purgeDemoWithJobs(ctx context.Context, d demo.Descriptor, jobs 
 	}
 	ctx, cancel := context.WithTimeout(ctx, s.waitBudget())
 	defer cancel()
-	out, err := s.Systemctl(ctx, "list-units", "--all", "--plain", "--no-legend", "--no-pager")
+	units, err := s.stopDemoUnits(ctx, d.Host)
 	if err != nil {
-		return err
-	}
-	units := map[string]bool{UnitName(RoleRun, d.Host): true}
-	for _, line := range strings.Split(out, "\n") {
-		f := strings.Fields(line)
-		if len(f) == 0 {
-			continue
-		}
-		_, esc, ok := ParseUnitName(f[0])
-		if ok && esc == Escape(id) {
-			units[f[0]] = true
-		}
-	}
-	// A stopped unit may have been garbage-collected by systemd while its
-	// generation files remain. Discover only canonical keys of this host.
-	for _, root := range []string{s.ExeRoot, s.DropInDir} {
-		if root == "" {
-			continue
-		}
-		entries, err := os.ReadDir(root)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		for _, e := range entries {
-			if root == s.ExeRoot {
-				if iid, n, ok := ParseGenKey(e.Name()); ok && iid == id {
-					units[GenUnitName(d.Host, n)] = true
-				}
-			}
-			if root == s.DropInDir {
-				unit := strings.TrimSuffix(e.Name(), ".d")
-				if esc, _, ok := ParseGenUnitName(unit); ok && esc == Escape(id) {
-					units[unit] = true
-				}
-			}
-		}
-	}
-	for unit := range units {
-		if _, err = s.Systemctl(ctx, "stop", unit); err != nil {
-			return err
-		}
-	}
-	if _, err = s.Systemctl(ctx, "stop", SliceName(d.Host)); err != nil {
-		return err
-	}
-	for unit := range units {
-		out, err = s.Systemctl(ctx, "show", unit, "-p", "ActiveState")
-		if err != nil {
-			return err
-		}
-		state := parseShow(out)["ActiveState"]
-		if state != "inactive" && state != "failed" {
-			return demo.ErrPolicy
-		}
-		if err = WaitCgroupEmpty(ctx, s.CgroupRoot, SliceName(d.Host), unit, time.Millisecond); err != nil {
-			return err
-		}
-	}
-	if err = WaitCgroupEmpty(ctx, s.CgroupRoot, SliceName(d.Host), "", time.Millisecond); err != nil {
 		return err
 	}
 	// Every path is a derived direct child. RemoveAllBeneath holds directory
@@ -224,4 +162,79 @@ func (s *Server) purgeDemoWithJobs(ctx context.Context, d demo.Descriptor, jobs 
 		}
 	}
 	return s.purgeDemoVersions(ctx, d)
+}
+
+// stopDemoUnits is shared by reversible claim freeze and permanent purge.
+// Callers hold lockDemo and validate their own operation's persistent hold.
+func (s *Server) stopDemoUnits(ctx context.Context, host string) (map[string]bool, error) {
+	id := provision.InstanceID(host)
+	ctx, cancel := context.WithTimeout(ctx, s.waitBudget())
+	defer cancel()
+	out, err := s.Systemctl(ctx, "list-units", "--all", "--plain", "--no-legend", "--no-pager")
+	if err != nil {
+		return nil, err
+	}
+	units := map[string]bool{UnitName(RoleRun, host): true}
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Fields(line)
+		if len(f) == 0 {
+			continue
+		}
+		_, esc, ok := ParseUnitName(f[0])
+		if ok && esc == Escape(id) {
+			units[f[0]] = true
+		}
+	}
+	// A stopped unit may have been garbage-collected by systemd while its
+	// generation files remain. Discover only canonical keys of this host.
+	for _, root := range []string{s.ExeRoot, s.DropInDir} {
+		if root == "" {
+			continue
+		}
+		entries, err := os.ReadDir(root)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range entries {
+			if root == s.ExeRoot {
+				if iid, n, ok := ParseGenKey(e.Name()); ok && iid == id {
+					units[GenUnitName(host, n)] = true
+				}
+			}
+			if root == s.DropInDir {
+				unit := strings.TrimSuffix(e.Name(), ".d")
+				if esc, _, ok := ParseGenUnitName(unit); ok && esc == Escape(id) {
+					units[unit] = true
+				}
+			}
+		}
+	}
+	for unit := range units {
+		if _, err = s.Systemctl(ctx, "stop", unit); err != nil {
+			return nil, err
+		}
+	}
+	if _, err = s.Systemctl(ctx, "stop", SliceName(host)); err != nil {
+		return nil, err
+	}
+	for unit := range units {
+		out, err = s.Systemctl(ctx, "show", unit, "-p", "ActiveState")
+		if err != nil {
+			return nil, err
+		}
+		state := parseShow(out)["ActiveState"]
+		if state != "inactive" && state != "failed" {
+			return nil, demo.ErrPolicy
+		}
+		if err = WaitCgroupEmpty(ctx, s.CgroupRoot, SliceName(host), unit, time.Millisecond); err != nil {
+			return nil, err
+		}
+	}
+	if err = WaitCgroupEmpty(ctx, s.CgroupRoot, SliceName(host), "", time.Millisecond); err != nil {
+		return nil, err
+	}
+	return units, nil
 }

@@ -79,10 +79,11 @@ var allowedBoxKeys = map[string][]string{
 	// Safe on the identical structural ground: BuildFleet's field-by-field
 	// copy never names "metrics", so no hostname here can reach FleetBox or
 	// fleet.json regardless of what this map holds.
-	"":                       {"generated_at", "label", "name", "region", "routes", "load", "capacity", "replication", "adoption_running", "config_path_running", "restart_path_running", "expired_canaries", "metrics"},
-	"routes":                 {"static", "resident", "hibernating", "awake", "asleep"},
-	"replication":            {"healthy", "lag_seconds"},
-	"metrics":                {"mem_total_bytes", "mem_avail_bytes", "load1", "disk_free_bytes", "release", "tunnel", "route_versions", "upstreams", "layout", "config_refusals", "config_refusals_total", "release_refusals", "proof_waits", "config_guard", "build_states", "build_states_err", "update_settings", "updates", "egress", "size_committed_mib"},
+	"":            {"generated_at", "label", "name", "region", "routes", "load", "capacity", "replication", "adoption_running", "config_path_running", "restart_path_running", "expired_canaries", "metrics"},
+	"routes":      {"static", "resident", "hibernating", "awake", "asleep"},
+	"replication": {"healthy", "lag_seconds"},
+	// capabilities names supported protocols only, in the bucket-private metrics.
+	"metrics":                {"capabilities", "mem_total_bytes", "mem_avail_bytes", "load1", "disk_free_bytes", "release", "tunnel", "route_versions", "upstreams", "layout", "config_refusals", "config_refusals_total", "release_refusals", "proof_waits", "config_guard", "build_states", "build_states_err", "update_settings", "updates", "egress", "size_committed_mib"},
 	"metrics.route_versions": {wildcardAnyKey},
 	"metrics.upstreams":      {wildcardAnyKey},
 	"metrics.upstreams.*[]":  {"addr", "up", "since", "fails", "last_error"},
@@ -342,10 +343,12 @@ func fixtureProbes() status.Probes {
 	}
 
 	return status.Probes{
-		MachineID: "test-machine-id",
-		Region:    "us-west-1",
-		Upstreams: upstreams,
-		Layout:    layoutReport,
+		DemoClaimSeedReady: true,
+		DemoMovedReady:     true,
+		MachineID:          "test-machine-id",
+		Region:             "us-west-1",
+		Upstreams:          upstreams,
+		Layout:             layoutReport,
 		// One refusal so metrics.config_refusals is exercised by the
 		// allowlist walk and not merely permitted by it.
 		ConfigRefusals: []status.ConfigRefusal{

@@ -151,7 +151,8 @@ func (s *Server) sendChallengeAsync(to, subject, body string) {
 			return
 		}
 		if err := mailer.Send(ctx, to, subject, body); err != nil {
-			log.Printf("console: sign-in email to %s: %v", to, err)
+			// A provider error can echo the message, including its proof secrets.
+			log.Printf("console: sign-in email to %s failed (%T)", to, err)
 		}
 	}()
 }
@@ -254,34 +255,58 @@ func safeNext(raw string) string {
 // remembers its method row, set the cookies, then land. An email sign-in also
 // records a step-up at the moment of use, the same proof a step-up would ask
 // for minutes later. The current account is resolved (minted for a new user)
-// before any redirect, so onboarding runs before next.
+// before ordinary redirects. The exact claim return skips account landing;
+// its explicit confirmation uses the claim person lock and account cap.
 func (s *Server) finishSignin(w http.ResponseWriter, r *http.Request, proved, keymailToken, method, next string) {
+	person, ok := s.completeSigninSession(w, r, proved, keymailToken, method)
+	if !ok {
+		return
+	}
+	if n := safeNext(next); n != "" {
+		if n == "/demo/claim" {
+			http.Redirect(w, r, n, http.StatusSeeOther)
+			return
+		}
+		if _, err := s.currentAccount(r.Context(), person); err != nil {
+			log.Printf("console: landing for %s: %v", person, err)
+			s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not open your account. Please try again.")
+			return
+		}
+		http.Redirect(w, r, n, http.StatusSeeOther)
+		return
+	}
+	s.redirectToCurrentAccount(w, r, person, http.StatusSeeOther)
+}
+
+// completeSigninSession records identity and opens the browser session without
+// choosing or creating an account. Landing policy belongs to the caller.
+func (s *Server) completeSigninSession(w http.ResponseWriter, r *http.Request, proved, keymailToken, method string) (string, bool) {
 	fresh, err := s.store.PersonWouldBeNew(method, proved)
 	if err != nil {
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not record your account. Please try again.")
-		return
+		return "", false
 	}
 	if fresh && !s.limits.newPerson(s.clientIP(r)) {
 		s.renderMessage(w, r, http.StatusTooManyRequests, copyText("signup.busy_title"), copyText("signup.busy"))
-		return
+		return "", false
 	}
 	now := time.Now()
 	m, created, err := s.store.ResolveSignIn(method, proved, now)
 	if err != nil {
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not record your account. Please try again.")
-		return
+		return "", false
 	}
 	person := m.Address
 	if keymailToken != "" {
 		if err := s.store.SetGrantToken(proved, keymailToken, now); err != nil {
 			s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not store your sign-in grant. Please try again.")
-			return
+			return "", false
 		}
 	}
 	raw, err := s.store.CreateSessionVia(person, keymailToken, method, m.ID, now)
 	if err != nil {
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not create your session. Please try again.")
-		return
+		return "", false
 	}
 	s.noteSeen(person, now)
 	s.auditSignInRow(person, created)
@@ -297,16 +322,7 @@ func (s *Server) finishSignin(w http.ResponseWriter, r *http.Request, proved, ke
 			log.Printf("console: step-up record for %s: %v", person, err)
 		}
 	}
-	if n := safeNext(next); n != "" {
-		if _, err := s.currentAccount(r.Context(), person); err != nil {
-			log.Printf("console: landing for %s: %v", person, err)
-			s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not open your account. Please try again.")
-			return
-		}
-		http.Redirect(w, r, n, http.StatusSeeOther)
-		return
-	}
-	s.redirectToCurrentAccount(w, r, person, http.StatusSeeOther)
+	return person, true
 }
 
 // renderLinkExpired is the answer to an unknown, expired or spent link.
@@ -319,6 +335,7 @@ func (s *Server) renderLinkExpired(w http.ResponseWriter, r *http.Request) {
 // page naming the address, whose form POSTs the token with a fresh nonce that
 // is also set in linkConfirmCookie.
 func (s *Server) handleEmailLinkPage(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	link := r.URL.Query().Get("t")
 	c, ok := s.store.PeekEmailLink(link, time.Now())
 	if link == "" || !ok {
@@ -326,6 +343,9 @@ func (s *Server) handleEmailLinkPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch c.Purpose {
+	case ChallengeDemoClaim:
+		s.demoClaimLinkPage(w, r, link, c)
+		return
 	case ChallengeSignIn:
 	case ChallengeStepUp:
 		s.stepUpLinkPage(w, r, link, c)
@@ -353,6 +373,7 @@ func (s *Server) handleEmailLinkPage(w http.ResponseWriter, r *http.Request) {
 // request must be same-origin and carry linkConfirmCookie equal to the form's
 // nonce.
 func (s *Server) handleEmailLink(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	nonce := r.PostFormValue("nonce")
 	ck, err := r.Cookie(linkConfirmCookie)
 	if !s.sameOrigin(r) || err != nil || ck.Value == "" || nonce == "" ||
@@ -369,6 +390,9 @@ func (s *Server) handleEmailLink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch peek.Purpose {
+	case ChallengeDemoClaim:
+		s.demoClaimLink(w, r, link, peek, now)
+		return
 	case ChallengeSignIn:
 	case ChallengeStepUp:
 		// Never a sign-in: a step-up link only confirms the session it was

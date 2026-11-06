@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -42,6 +43,54 @@ type neverRead struct{ t *testing.T }
 func (r neverRead) Read([]byte) (int, error) {
 	r.t.Fatal("read source before grant refusal")
 	return 0, io.EOF
+}
+
+func TestDemoBuildSnapshotRecoveryAdmission(t *testing.T) {
+	for _, initialPoison := range []bool{false, true} {
+		t.Run(fmt.Sprintf("initialPoison=%t", initialPoison), func(t *testing.T) {
+			fakeUnitController(t)
+			systemctl = func(context.Context, ...string) (string, error) {
+				return "MemoryMax=1073741824\nMemorySwapMax=0\nTasksMax=128\nCPUQuotaPerSecUSec=500ms\n", nil
+			}
+			w, j, key, src := workerFixture(t)
+			w.snapshotPoisoned = initialPoison
+			wire, err := SignJob(key, j)
+			if err != nil {
+				t.Fatal(err)
+			}
+			refuse := func() {
+				t.Helper()
+				if w.available() {
+					t.Fatal("builds available before successful snapshot recovery")
+				}
+				if _, err := w.Readiness(t.Context()); err == nil {
+					t.Fatal("advertised before successful snapshot recovery")
+				}
+				if _, err := w.Build(t.Context(), wire, neverRead{t}); err == nil {
+					t.Fatal("build admitted before successful snapshot recovery")
+				}
+			}
+			if initialPoison {
+				refuse()
+			}
+			if err := w.RecoverSnapshots(t.Context(), func(context.Context) error { return ErrBuild }); !errors.Is(err, ErrBuild) {
+				t.Fatalf("recovery error = %v", err)
+			}
+			refuse()
+			if err := w.RecoverSnapshots(t.Context(), func(context.Context) error {
+				refuse()
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.Readiness(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.Build(t.Context(), wire, bytes.NewReader(src)); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
 }
 
 func TestDemoBuildWrongGrant(t *testing.T) {

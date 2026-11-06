@@ -604,6 +604,13 @@ func RouteFor(rec Record, dataDir, seed string, nested bool, policy *UpdatePolic
 	}
 	projectReplicaAssignment(&rt, rec)
 	stampDemoRoute(&rt, rec)
+	if rec.Seed.DemoClaim() {
+		rt.ImportGate = demoClaimSeedGate(rec)
+		rt.Seed = ""
+	}
+	if rec.Demo != nil && rec.DemoClaim != nil {
+		rt.Status, rt.HoldOp = "moving", "demo-claim/"+rec.DemoClaim.ID
+	}
 	if rec.DerivesPaths() {
 		rt.Socket = DefaultSocket(rec.Host)
 		rt.DBPath = DefaultDBPath(dataDir, rec.Host)
@@ -1110,6 +1117,7 @@ func convergeOwned(reg *registry.Registry, existing registry.Route, rec Record, 
 // never mass-retire a fleet. Minting is additive and always safe, so it
 // proceeds regardless.
 func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg ReconcileConfig) error {
+	cfg = withDemoClaimHolds(cfg)
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
@@ -1876,6 +1884,10 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				swapImport(ctx, s, reg, cfg, rec, row, mintLayout, p, policies.cols(rec))
 				continue
 			case seedFinishAbort:
+				if rec.Seed.DemoClaim() {
+					abortDemoClaimSeed(ctx, s, reg, cfg, rec, row)
+					continue
+				}
 				// A --from seed this box minted is still running: its row
 				// goes first, and a later pass that finds no row rolls the
 				// seed back (seedreconcile.go).
@@ -2030,7 +2042,11 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 						nr.Kind, rec.Host, rec.App, rec.Account, rec.Channel)
 					return nil
 				}
-				if replacing != nil {
+				if rec.Seed.DemoClaim() {
+					if err := reg.CreateSeedRoute(nr); err != nil {
+						return err
+					}
+				} else if replacing != nil {
 					changed, err := reg.ReplaceReplicaAssignment(*replacing, nr)
 					if err != nil {
 						log.Printf("provision: replace retired %s route %s: %v", replacing.Kind, rec.Host, err)
@@ -2156,6 +2172,15 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				// source write failed and the command cleared anyway, the row
 				// would hold neither, and a wake then could boot it empty.
 				sourceConverged := true
+				if rec.Seed.DemoClaim() && (existing.SeedSource != SeedColumn(rec) || existing.ImportGate != demoClaimSeedGate(rec)) {
+					if !cfg.DryRun {
+						if err := reg.CompareSeedGate(existing, SeedColumn(rec), demoClaimSeedGate(rec)); err != nil {
+							log.Printf("provision: converge claim seed %s: %v", rec.Host, err)
+							return err
+						}
+						existing.SeedSource, existing.ImportGate = SeedColumn(rec), demoClaimSeedGate(rec)
+					}
+				}
 				if col := SeedColumn(rec); existing.SeedSource != col {
 					if cfg.DryRun {
 						log.Printf("provision: dry-run: would converge %s seed source", rec.Host)
@@ -2524,6 +2549,14 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				log.Printf("provision: dry-run: would remove retired %s route %s (%s)", rt.Kind, rt.Host, why)
 				continue
 			}
+			if handled, err := removeDemoClaimOrphan(ctx, s, reg, cfg, rt); handled || err != nil {
+				if err != nil {
+					pr.fail(rt.Account, rt.App)
+				} else {
+					removed[rt.Host] = true
+				}
+				continue
+			}
 			// A held row whose own record is gone is held by an op that
 			// record does not carry: it is deleted only while that op still
 			// holds it, with the move's timers, so a row a new hold took
@@ -2559,6 +2592,7 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 				log.Printf("provision: removed retired %s route %s (%s)", rt.Kind, rt.Host, why)
 				continue
 			}
+
 			if err := cfg.claimRetire(ctx, reg, rt); err != nil {
 				log.Printf("provision: remove retired %s route %s: %v", rt.Kind, rt.Host, err)
 				pr.fail(rt.Account, rt.App)

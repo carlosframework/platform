@@ -118,6 +118,10 @@ func claimUnitContent(name string, content []byte, cfg claimUnitSettings) []byte
 	if name != claimControlUnit {
 		return content
 	}
+	if cfg.demo.BoxMode() {
+		// Retain snapshot recovery on demo boxes even with admission off.
+		content = bytes.Replace(content, []byte("[Service]\n"), []byte("[Service]\nStateDirectory=carlos-demo-snapshots\nStateDirectoryMode=0700\n"), 1)
+	}
 	if !cfg.enabled {
 		if cfg.demo.BoxMode() {
 			// systemd creates this root-owned directory before mounting writable

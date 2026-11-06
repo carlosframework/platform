@@ -412,3 +412,38 @@ func TestSnapshotCarriesHeldStreams(t *testing.T) {
 		t.Fatalf("nil HeldStreams published: %s", raw)
 	}
 }
+
+func TestDemoMovedCapabilityConfigured(t *testing.T) {
+	for _, ready := range []bool{false, true} {
+		b := CollectBox(nil, Probes{Release: "test", DemoMovedReady: ready}, time.Now())
+		found := false
+		for _, c := range b.Metrics.Capabilities {
+			if c == "demo-moved-v1" {
+				found = true
+			}
+		}
+		if found != ready {
+			t.Fatalf("ready=%v advertised=%v", ready, found)
+		}
+	}
+}
+
+func TestDemoClaimSeedCapabilityConfigured(t *testing.T) {
+	for _, ready := range []bool{false, true} {
+		b := CollectBox(nil, Probes{DemoClaimSeedReady: ready}, time.Now())
+		if !ready {
+			if b.Metrics != nil {
+				t.Fatal("dormant claim added metrics")
+			}
+			continue
+		}
+		if b.Metrics == nil || !reflect.DeepEqual(b.Metrics.Capabilities, []string{"demo-claim-seed-v1"}) {
+			t.Fatalf("configured claim missing capability: %+v", b.Metrics)
+		}
+	}
+	b := CollectBox(nil, Probes{Release: "test"}, time.Now())
+	raw, _ := json.Marshal(b)
+	if strings.Contains(string(raw), `"capabilities"`) {
+		t.Fatal("dormant claim changed status JSON")
+	}
+}

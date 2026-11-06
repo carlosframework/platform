@@ -72,7 +72,8 @@ func (s *Server) runningThings(ctx context.Context, acct *Account) (int, error) 
 		liveSet[a] = true
 	}
 	if s.cfg.Releases == nil {
-		return apps, nil
+		extra, err := s.store.demoClaimReservedThings(ctx, acct.ID, liveSet, nil)
+		return apps + extra, err
 	}
 	counted := slices.Sorted(maps.Keys(liveSet))
 	type listed struct {
@@ -86,6 +87,7 @@ func (s *Server) runningThings(ctx context.Context, acct *Account) (int, error) 
 	})
 	known := map[string]bool{acct.Sqid: true}
 	instances := 0
+	records := map[string]bool{}
 	for i, app := range counted {
 		if lists[i].err != nil {
 			return 0, lists[i].err
@@ -93,12 +95,14 @@ func (s *Server) runningThings(ctx context.Context, acct *Account) (int, error) 
 		// The same parse the whole-prefix count made, so a key is counted
 		// exactly when it was: a record of this app, one level down.
 		for _, k := range lists[i].keys {
-			if _, keyApp, _, ok := provision.ParseRecordKey(k, known); ok && keyApp == app {
+			if _, keyApp, host, ok := provision.ParseRecordKey(k, known); ok && keyApp == app {
+				records[app+"/"+host] = true
 				instances++
 			}
 		}
 	}
-	return apps + instances, nil
+	extra, err := s.store.demoClaimReservedThings(ctx, acct.ID, liveSet, records)
+	return apps + instances + extra, err
 }
 
 // checkRunningThings refuses when adding more running things would pass

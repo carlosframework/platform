@@ -11,6 +11,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/demobuild"
+	"github.com/carlosframework/platform/internal/democlaim"
 )
 
 type demoBuilder interface {
@@ -92,10 +93,17 @@ func (s *Server) handleDemoBuildReady(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, demobuild.ErrBuild.Error(), http.StatusServiceUnavailable)
 		return
 	}
+	if s.snapshots != nil {
+		s.snapshots.ensureReady(r.Context())
+	}
 	ready, err := s.DemoBuilder.Readiness(r.Context())
 	if err != nil {
 		http.Error(w, demobuild.ErrBuild.Error(), http.StatusServiceUnavailable)
 		return
+	}
+	ready.ClaimCapability = ""
+	if _, ok := s.DemoBuilder.(snapshotSlot); ok && s.snapshots != nil && s.snapshots.ready.Load() {
+		ready.ClaimCapability = democlaim.Capability
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(ready)

@@ -20,6 +20,12 @@ import (
 // The plaintext is reused for that fleet's preparation/enrolment; it never
 // reaches UserData or an app-scoped record. Covered by TestManagedFleetCredentials
 // and TestManagedFleetCredentialsLostSealWrite.
+// publishDemoClaimSeed opens only the console-created private seed scratch
+// file handed over by acceptDemoClaimSnapshotLocked after size, digest and SQLite
+// checks. It rechecks regular-file shape, size and digest on the descriptor
+// and uploads to the durable operation's exact snapshot key. No request path
+// selects this file. TestDemoClaimFreshSeed and the snapshot refusal tests
+// cover this boundary; the open adds no root or bucket-constructor authority.
 func claimAuthoritySites(t *testing.T) []string {
 	t.Helper()
 	selected := map[string]bool{

@@ -95,6 +95,10 @@ func (s *Server) seedsIteration(ctx context.Context) {
 // about 8 minutes, and an overrun costs a copy, never data.
 func seedStale(seed *provision.SeedSource, now time.Time) bool {
 	switch {
+	// Claim expiry belongs to the operation coordinator: it records aborting
+	// before the seed changes, and never resumes a source after commit.
+	case seed != nil && seed.DemoClaim():
+		return false
 	case seed == nil:
 		return false
 	case seed.Kind == seeds.KindReplica && seed.State == seeds.StateReserving:

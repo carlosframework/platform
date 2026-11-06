@@ -30,8 +30,8 @@ After=data-instances.mount run-carlos-instances.mount run-carlos-logs.mount
 [Service]
 ExecStart=/opt/carlos/carlos instance-control
 ProtectSystem=strict
-# /run/systemd/system: the per-generation runtime drop-in (zero-downtime
-# deploys, plan 2 D1); nothing else is written there.
+# /run/systemd/system: per-generation runtime drop-ins (zero-downtime
+# deploys, plan 2 D1) and escaped .mount units for demo snapshot disks.
 ReadWritePaths=/run/carlos-control /run/systemd/system
 ProtectHome=yes
 PrivateTmp=yes

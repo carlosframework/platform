@@ -9,11 +9,13 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/demobuild"
 	"github.com/carlosframework/platform/internal/instancectl"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -54,11 +56,20 @@ func (w *demoWorker) retireDemo(ctx context.Context, wire []byte) error {
 		if rt.DemoExpiresAt != r.Demo.ExpiresAt || rt.DemoID != r.Demo.ID || rt.DemoLifetime != r.Demo.Lifetime || rt.DemoHost != r.Demo.Host || rt.Account != r.Account || rt.App != r.App || (rt.FleetBox != "" && rt.FleetBox != w.box) || rt.Region != "fleet/"+r.Fleet {
 			return demo.ErrPolicy
 		}
-		ok, err := w.reg.SetHoldIf(rt.Host, "releasing", op, rt.HoldOp)
+		var held bool
+		provision.WithHostHoldLock(rt.Host, func() {
+			// The verified retirement and durable tombstone above supersede a
+			// reversible claim hold. No other operation's hold may be taken.
+			if strings.HasPrefix(rt.HoldOp, "demo-claim/") {
+				held, err = w.reg.HandHold(rt.Host, "releasing", op, rt.HoldOp)
+			} else {
+				held, err = w.reg.SetHoldIf(rt.Host, "releasing", op, rt.HoldOp)
+			}
+		})
 		if err != nil {
 			return err
 		}
-		if !ok {
+		if !held {
 			return demo.ErrPolicy
 		}
 		if w.notify != nil {

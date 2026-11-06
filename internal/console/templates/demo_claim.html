@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="origin">
+<title>{{.Copy.title}}</title>
+</head>
+<body>
+<main id="claim" data-failed="{{.Copy.failed}}">
+<h1>{{.Copy.title}}</h1>
+{{if .Error}}<p role="alert">{{.Error}}</p><p><a href="/demo/claim">{{.Copy.back}}</a></p>{{end}}
+{{if eq .State "no_accounts"}}<p>{{.Copy.noAccounts}}</p>{{end}}
+<input type="hidden" name="nonce" value="{{.Nonce}}">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<p id="claim-error" role="alert" tabindex="-1" hidden></p>
+{{if eq .State "missing"}}<p>{{.Copy.missing}}</p>{{end}}
+{{if eq .State "disabled"}}<p>{{.Copy.disabled}}</p>{{end}}
+{{if eq .State "claiming"}}<p role="status">{{.Copy.working}}</p><a href="/demo/claim">{{.Copy.reload}}</a>{{end}}
+{{if eq .State "aborted"}}<p>{{.Copy.aborted}}</p>{{end}}
+{{if eq .State "claimed"}}
+<p role="status">{{.Copy.complete}}</p>
+<dl><dt>{{.Copy.account}}</dt><dd>{{.AccountID}}</dd><dt>{{.Copy.app}}</dt><dd>{{.App}}</dd></dl>
+<p><a href="{{.URL}}" rel="noreferrer">{{.Copy.url}}</a></p><p>{{.Copy.next}}</p>
+{{end}}
+{{if and .HasIntent .CanClaim}}
+{{if .Address}}
+<p>{{.Copy.identity}} <strong>{{.Address}}</strong></p>
+<form method="post" action="/demo/claim/select">
+<input type="hidden" name="nonce" value="{{.Nonce}}"><input type="hidden" name="csrf" value="{{.CSRF}}">
+{{if .Accounts}}
+<label for="account">{{.Copy.account}}</label>
+<select id="account" name="accountId" required>
+{{if gt (len .Accounts) 1}}<option value="" selected disabled>{{.Copy.choose}}</option>{{end}}
+{{range .Accounts}}<option value="{{.Sqid}}">{{.Name}} ({{.Sqid}})</option>{{end}}
+</select>
+{{else}}<p>{{.Copy.new}}</p><input type="hidden" name="create" value="1">{{end}}
+<button type="submit">{{.Copy.confirm}}</button>
+</form>
+{{else}}
+<form method="post" action="/demo/claim/prove">
+<input type="hidden" name="nonce" value="{{.Nonce}}"><input type="hidden" name="csrf" value="{{.CSRF}}">
+<label for="email">{{.Copy.email}}</label><input id="email" name="email" type="email" autocomplete="email" required>
+<button type="submit">{{.Copy.continue}}</button>
+</form>
+{{if .EmailPending}}
+<p>{{.Copy.sent}}</p>
+<form method="post" action="/demo/claim/prove">
+<input type="hidden" name="nonce" value="{{.Nonce}}"><input type="hidden" name="csrf" value="{{.CSRF}}">
+<label for="code">{{.Copy.code}}</label><input id="code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" required>
+<button type="submit">{{.Copy.prove}}</button>
+</form>
+{{end}}
+<p><a href="/?next=%2Fdemo%2Fclaim">{{.Copy.signin}}</a></p>
+{{end}}
+{{end}}
+<noscript><p>{{.Copy.noscript}}</p></noscript>
+</main>
+<script src="{{asset "demo_claim.js"}}"></script>
+</body>
+</html>

@@ -23,7 +23,8 @@ import (
 
 func TestDemoOfflineRetirement(t *testing.T)        { testDemoRetirement(t, false) }
 func TestDemoOperatorRetirementLegacy(t *testing.T) { testDemoRetirement(t, true) }
-func testDemoRetirement(t *testing.T, legacy bool) {
+func TestDemoClaimFreezeRetirement(t *testing.T)    { testDemoRetirement(t, false, true) }
+func testDemoRetirement(t *testing.T, legacy bool, claimHeld ...bool) {
 	pub, key, _ := ed25519.GenerateKey(rand.Reader)
 	id, _ := demo.NewIdentity(rand.Reader)
 	cfg := demo.Config{Account: "shop", Fleet: "demo", Domain: "example.com"}
@@ -50,6 +51,12 @@ func testDemoRetirement(t *testing.T, legacy bool) {
 	}
 	if err = reg.Upsert(rt); err != nil {
 		t.Fatal(err)
+	}
+	if len(claimHeld) > 0 && claimHeld[0] {
+		op, _ := demobuild.NewJobID()
+		if err := reg.SetHold(rt.Host, "moving", "demo-claim/"+op); err != nil {
+			t.Fatal(err)
+		}
 	}
 	store := release.NewDirStore(t.TempDir())
 	if _, err = store.Put(t.Context(), release.AppPrefix(receipt.Account, receipt.App)+"demo-retire.json", wire, ""); err != nil {

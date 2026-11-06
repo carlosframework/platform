@@ -12,12 +12,13 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/demobuild"
+	"github.com/carlosframework/platform/internal/democlaim"
 	"github.com/carlosframework/platform/internal/interactive"
 	"golang.org/x/net/websocket"
 )
 
 func TestDemoOfflineRetirementHTTP(t *testing.T) {
-	for _, mode := range []string{"ready", "admission-off", "builder-not-ready"} {
+	for _, mode := range []string{"ready", "admission-off", "builder-not-ready", "moved-fault"} {
 		t.Run(mode, func(t *testing.T) {
 			s, d, _, _ := demoPublishFixture(t)
 			life, _ := s.store.AppLife(d.AccountID, d.App)
@@ -49,6 +50,12 @@ func TestDemoOfflineRetirementHTTP(t *testing.T) {
 			}
 			if mode == "builder-not-ready" {
 				ready = demobuild.WorkerReady{}
+			}
+			if mode == "moved-fault" {
+				ready.MovedCapability = democlaim.MovedCapability
+				if _, err := s.store.db.Exec(`ALTER TABLE demo_moved_notices RENAME TO unavailable_notices`); err != nil {
+					t.Fatal(err)
+				}
 			}
 			server := httptest.NewServer(s.mux)
 			defer server.Close()
@@ -95,7 +102,7 @@ func TestDemoOfflineRetirementHTTP(t *testing.T) {
 					ws.Close()
 					t.Fatal("expected hint after retirement")
 				}
-				if mode == "ready" {
+				if mode == "ready" || mode == "moved-fault" {
 					if err := websocket.JSON.Receive(ws, &after); err != nil {
 						ws.Close()
 						t.Fatal(err)
@@ -106,7 +113,7 @@ func TestDemoOfflineRetirementHTTP(t *testing.T) {
 						t.Fatalf("queued job did not follow retirement: %v", err)
 					}
 				}
-				if mode != "ready" {
+				if mode != "ready" && mode != "moved-fault" {
 					ws.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
 					var extra demobuild.StreamMessage
 					if err := websocket.JSON.Receive(ws, &extra); err == nil {
@@ -120,7 +127,7 @@ func TestDemoOfflineRetirementHTTP(t *testing.T) {
 			first.Close()
 			second := connect()
 			defer second.Close()
-			if mode == "ready" {
+			if mode == "ready" || mode == "moved-fault" {
 				// The existing ten-second heartbeat must keep jobs flowing without
 				// replaying a delivered retirement. Connect and wake still replay it.
 				second.SetReadDeadline(time.Now().Add(12 * time.Second))

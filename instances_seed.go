@@ -14,14 +14,15 @@ import (
 // apiSeed is the record's seed as the CLI renders it
 // (provision.SeedSource's wire shape).
 type apiSeed struct {
-	ID     string `json:"id"`
-	Kind   string `json:"kind"`
-	From   string `json:"from,omitempty"`
-	TXID   string `json:"txid,omitempty"`
-	SHA256 string `json:"sha256"`
-	Bytes  int64  `json:"bytes"`
-	State  string `json:"state"`
-	Reason string `json:"reason,omitempty"`
+	ID      string `json:"id"`
+	ClaimID string `json:"claim_id,omitempty"`
+	Kind    string `json:"kind"`
+	From    string `json:"from,omitempty"`
+	TXID    string `json:"txid,omitempty"`
+	SHA256  string `json:"sha256"`
+	Bytes   int64  `json:"bytes"`
+	State   string `json:"state"`
+	Reason  string `json:"reason,omitempty"`
 }
 
 // seedCell is the list's SEED column (seeded-instances spec §7).
@@ -29,6 +30,9 @@ func seedCell(r apiInstanceRecord) string {
 	s := r.Seed
 	if s == nil {
 		return "-"
+	}
+	if s.Kind == "demo-claim" {
+		return s.Kind + " " + s.State
 	}
 	switch s.State {
 	case "reserving":

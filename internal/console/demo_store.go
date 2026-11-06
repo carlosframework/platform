@@ -86,6 +86,9 @@ CREATE TABLE IF NOT EXISTS demo_retirements(demo_id TEXT PRIMARY KEY, wire BLOB 
 	if err := s.migrateDemoReports(); err != nil {
 		return err
 	}
+	if err := s.migrateDemoClaims(); err != nil {
+		return err
+	}
 	return s.migrateDemoJobs()
 }
 
@@ -371,6 +374,9 @@ func (s *Store) SpendDemoUpdate(ctx context.Context, id string, now time.Time) e
 	if !demoLifeValid(row, &life, now) {
 		return ErrDemoToken
 	}
+	if err = demoClaimSourceGuard(ctx, tx, id); err != nil {
+		return err
+	}
 	if row.ActiveJobID != "" {
 		return ErrDemoBusy
 	}
@@ -422,6 +428,9 @@ func (s *Server) withDemoLocked(ctx context.Context, id string, fn func(DemoRow,
 	if err := s.store.db.QueryRowContext(ctx, `SELECT 1 FROM demo_caps WHERE demo_id=? AND lifetime=?`, row.ID, life.Lifetime).Scan(&snapshot); err != nil {
 		return ErrDemoToken
 	}
+	if err = demoClaimSourceGuard(ctx, s.store.db, id); err != nil {
+		return err
+	}
 	return fn(row, *life)
 }
 
@@ -444,7 +453,7 @@ func (s *Store) WipeDemoAbuse(ctx context.Context, now time.Time) error {
 	if _, err = tx.ExecContext(ctx, `UPDATE demo_apps SET creating_ip='',source_sha256=X'',client='' WHERE purged_at>0 AND purged_at<=? AND (creating_ip!='' OR length(source_sha256)>0 OR client!='')`, cutoff); err != nil {
 		return err
 	}
-	const expired = `SELECT d.demo_id FROM demo_apps d JOIN demo_host_tombstones t ON t.demo_id=d.demo_id AND t.host=d.host WHERE d.purged_at>0 AND d.purged_at<=? AND NOT EXISTS (SELECT 1 FROM demo_retirements r WHERE r.demo_id=d.demo_id)`
+	const expired = `SELECT d.demo_id FROM demo_apps d JOIN demo_host_tombstones t ON t.demo_id=d.demo_id AND t.host=d.host WHERE d.purged_at>0 AND d.purged_at<=? AND NOT EXISTS (SELECT 1 FROM demo_retirements r WHERE r.demo_id=d.demo_id) AND NOT EXISTS (SELECT 1 FROM demo_claim_ops o WHERE o.demo_id=d.demo_id)`
 	if _, err = tx.ExecContext(ctx, `DELETE FROM demo_jobs WHERE demo_id IN (`+expired+`)`, cutoff); err != nil {
 		return err
 	}

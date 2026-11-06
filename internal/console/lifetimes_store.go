@@ -371,6 +371,7 @@ type appExecer interface {
 
 // newAppRow is the data of one new apps row.
 type newAppRow struct {
+	DemoClaimOp  string
 	AccountID    int64
 	App          string
 	CreatedBy    string
@@ -397,11 +398,11 @@ func insertAppRow(ex appExecer, r newAppRow) (bool, error) {
 	if r.UnclaimedEverywhere {
 		unclaimed = 1
 	}
-	res, err := ex.Exec(`INSERT INTO apps (app, account_id, created_by, created_at, region, region_source, expires_at, lifetime)
-SELECT ?, ?, ?, ?, ?, ?, ?, ?
+	res, err := ex.Exec(`INSERT INTO apps (app, account_id, created_by, created_at, region, region_source, expires_at, lifetime, demo_claim_op)
+SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
 WHERE ? = 0 OR NOT EXISTS (SELECT 1 FROM apps WHERE app = ?)
 ON CONFLICT(account_id, app) DO NOTHING`,
-		r.App, r.AccountID, r.CreatedBy, r.CreatedAt, r.Region, r.RegionSource, r.ExpiresAt, id, unclaimed, r.App)
+		r.App, r.AccountID, r.CreatedBy, r.CreatedAt, r.Region, r.RegionSource, r.ExpiresAt, id, r.DemoClaimOp, unclaimed, r.App)
 	if err != nil {
 		return false, err
 	}

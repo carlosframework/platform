@@ -47,6 +47,8 @@ type Worker struct {
 	ready        bool
 	initMu       sync.Mutex
 	initDone     bool
+
+	snapshotPoisoned bool
 }
 
 func NewWorker(getenv func(string) string, proof func(context.Context) error) (*Worker, error) {
@@ -93,7 +95,9 @@ func NewWorker(getenv func(string) string, proof func(context.Context) error) (*
 	if err != nil {
 		return nil, err
 	}
-	w := &Worker{cfg: cfg, box: box, pub: pub, lock: lock, root: BuildRoot, slots: make(chan struct{}, cfg.BuildConcurrency), proof: proof, processLock: guard}
+	// A snapshot helper can outlive instance-control. Only snapshot recovery
+	// proves that a previous process left no helper running.
+	w := &Worker{cfg: cfg, box: box, pub: pub, lock: lock, root: BuildRoot, slots: make(chan struct{}, cfg.BuildConcurrency), proof: proof, processLock: guard, snapshotPoisoned: true}
 	w.retryCleanup = w.recover
 	w.prepare = w.prepareUnit
 	w.run = w.runUnit
@@ -144,7 +148,7 @@ func (w *Worker) available() bool {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.ready && !w.poisoned
+	return w.ready && !w.poisoned && !w.snapshotPoisoned
 }
 
 func (w *Worker) Close() error {

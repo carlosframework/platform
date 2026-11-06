@@ -463,6 +463,12 @@ func (s *Server) resume(w http.ResponseWriter, r *http.Request, p *pendingAction
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not resume that action. Please try it again.")
 		return
 	}
+	// The claim-only cookie cannot reach /auth. Return to its path after
+	// proof, where the person confirms with that cookie and a fresh nonce.
+	if p.Path == "/demo/claim/select" {
+		http.Redirect(w, r, "/demo/claim", http.StatusSeeOther)
+		return
+	}
 	// Put back the one field the stash refuses to hold (see requireFreshAuth):
 	// the resumed request must satisfy the same CSRF check as any other, and
 	// the token it satisfies it with is this browser's own, read from its

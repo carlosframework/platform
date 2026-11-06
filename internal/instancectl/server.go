@@ -51,6 +51,7 @@ type Server struct {
 	DemoRoutes     func() ([]registry.Route, error)
 	DemoPurgeGuard func(context.Context, func() error) error
 	demoLocks      sync.Map
+	snapshots      *demoSnapshotSupervisor
 
 	ClaimStop http.Handler
 	// ClaimHeldRelease is the moves held-release route's handler (moves
@@ -357,6 +358,9 @@ func runWithClaim(args []string, claim, heldRelease http.Handler, view RegistryV
 	if builder != nil {
 		s.DemoBuilder = builder
 	}
+	if s.DemoBox {
+		s.snapshots = newDemoSnapshotSupervisor(s)
+	}
 	go s.probeLoop(ctx, firstProbe)
 	go s.diskLoop(ctx)
 	go s.Egress.Loop(ctx, s.DiskEvery)
@@ -371,6 +375,9 @@ func runWithClaim(args []string, claim, heldRelease http.Handler, view RegistryV
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	if s.snapshots != nil {
+		s.snapshots.ensureReady(ctx)
+	}
 	if s.DemoBuilder != nil {
 		done := make(chan struct{})
 		go func() {
@@ -472,6 +479,9 @@ func (s *Server) peerOK(c net.Conn) error { return s.PeerOK(c) }
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	if s.DemoBox {
+		mux.HandleFunc("POST /demo-freeze", s.handleDemoFreeze)
+		mux.HandleFunc("POST /demo-snapshot", s.handleDemoSnapshot)
+		mux.HandleFunc("POST /demo-snapshot/close", s.handleDemoSnapshotClose)
 		mux.HandleFunc("POST /demo-purge", s.handleDemoPurge)
 		mux.HandleFunc("POST /demo-build", s.handleDemoBuild)
 		mux.HandleFunc("GET /demo-build/ready", s.handleDemoBuildReady)

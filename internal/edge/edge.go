@@ -17,9 +17,6 @@
 package edge
 
 import (
-	"github.com/carlosframework/platform/internal/cliflag"
-	"github.com/carlosframework/platform/internal/demo"
-
 	"bufio"
 	"bytes"
 	"context"
@@ -50,9 +47,10 @@ import (
 	"syscall"
 	"time"
 
-	"golang.org/x/crypto/acme/autocert"
-
 	"github.com/carlosframework/platform/internal/apperr"
+	"github.com/carlosframework/platform/internal/cliflag"
+	"github.com/carlosframework/platform/internal/demo"
+	"github.com/carlosframework/platform/internal/democlaim"
 	"github.com/carlosframework/platform/internal/edgeguard"
 	"github.com/carlosframework/platform/internal/edgeproof"
 	"github.com/carlosframework/platform/internal/edgesfile"
@@ -68,6 +66,7 @@ import (
 	"github.com/carlosframework/platform/internal/replicas"
 	"github.com/carlosframework/platform/internal/reqrec"
 	"github.com/carlosframework/platform/internal/tunnelclient"
+	"golang.org/x/crypto/acme/autocert"
 )
 
 // Default cache sizing for EnableCache: 4096 entries is comfortably above a
@@ -184,6 +183,8 @@ type Edge struct {
 	// waiting on a lock, so a wedged lock costs one goroutine, not one a
 	// tick.
 	probing atomic.Bool
+	// demoMoved is independent of live routes and retains only verified notices.
+	demoMoved atomic.Pointer[map[string]democlaim.Moved]
 	// appsDomain is the platform apps domain (PLATFORM_APPS_DOMAIN,
 	// normalized), read once in New; cookieLogged is the set of route hosts
 	// whose cookie rewrite has been logged. Both serve cookiescope.go. ""
@@ -854,6 +855,7 @@ func (e *Edge) Reload() error {
 	}
 	e.reloadMu.Lock()
 	defer e.reloadMu.Unlock()
+	e.loadDemoMoved()
 	routes, err := e.reg.List()
 	if err != nil {
 		return err

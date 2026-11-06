@@ -66,8 +66,11 @@ func (w *Worker) PurgeDemo(ctx context.Context, demoID, host string, ids []strin
 // cannot make a poisoned worker available while any build is still active.
 func (w *Worker) recoverPurge(ctx context.Context) error {
 	w.mu.Lock()
-	poisoned := w.poisoned
+	poisoned, snapshotPoisoned := w.poisoned, w.snapshotPoisoned
 	w.mu.Unlock()
+	if snapshotPoisoned {
+		return ErrBuild
+	}
 	if !poisoned {
 		return nil
 	}

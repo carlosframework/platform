@@ -165,7 +165,7 @@ func TestDemoAPIAliasBoundary(t *testing.T) {
 			{"GET", "/api/demo", 404}, {"GET", "/api/demo/", 404}, {"GET", "/api/demo/apps", 404}, {"PUT", "/api/demo/apps", 404},
 			{"HEAD", "/api/demo/jobs/a", 404}, {"OPTIONS", "/api/demo/apps", 404}, {"DELETE", "/api/demo/jobs/a", 404}, {"POST", "/api/demo/jobs/a", 404},
 			{"GET", "/api/demo/jobs/", 404}, {"GET", "/api/demo/jobs/a/b", 404}, {"GET", "/api/demo/jobs/a.b", 404}, {"GET", "/api/demo/jobs/a/", 404},
-			{"POST", "/api/demo/claims", 404}, {"POST", "/api/demo/claims/verify", 404}, {"POST", "/api/demo/claims/select", 404}, {"GET", "/api/demo/claims/status", 404}, {"POST", "/api/demo/reports", 404},
+			{"POST", "/api/demo/claims", 202}, {"POST", "/api/demo/claims/verify", 202}, {"POST", "/api/demo/claims/select", 202}, {"GET", "/api/demo/claims/status", 202}, {"POST", "/api/demo/reports", 404},
 			{"POST", "http://example.com/api/demo/apps", 404}, {"POST", "https://example.com/api/demo/apps", 404}, {"POST", "/api/demo/apps?", 404}, {"POST", "/api/demo/apps?a=b", 404},
 			{"POST", "/api/%64emo/apps", 404}, {"POST", "/api/demo%2fapps", 404}, {"POST", "/api/demo/%2e%2e/demo/apps", 404},
 			{"POST", "/x/../api/demo/apps", 404}, {"POST", "//api//demo/apps", 404}, {"POST", "/api/demo/../apps", 404}, {"POST", "/api/demo/apps/", 404}, {"GET", "/api/demo/jobs/a%5cb", 404}, {"GET", "/api/demo/jobs/a%2fb", 404},
