@@ -1,8 +1,11 @@
 package console
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"html/template"
@@ -14,26 +17,46 @@ import (
 
 const demoClaimBrowserCookie = "carlos_demo_claim_flow"
 
-var demoClaimPageTemplate = template.Must(template.New("demo_claim.html").Funcs(template.FuncMap{"asset": assetURL}).ParseFS(tmplFS, "templates/demo_claim.html"))
+var demoClaimPageTemplate = template.Must(template.New("demo_claim.html").Funcs(template.FuncMap{"asset": assetURL, "icon": icon}).ParseFS(tmplFS, "templates/demo_claim.html", "templates/console_chrome.html", "templates/fiesta.html"))
+
+var demoClaimStyleHash = func() string {
+	// Hash the style in its HTML context: html/template removes CSS comments
+	// inside <style>, so the standalone template's bytes are not the sent bytes.
+	var rendered bytes.Buffer
+	if err := demoClaimPageTemplate.ExecuteTemplate(&rendered, "demo_claim.html", demoClaimPageData{}); err != nil {
+		panic(err)
+	}
+	_, rest, _ := strings.Cut(rendered.String(), "<style>")
+	css, _, _ := strings.Cut(rest, "</style>")
+	sum := sha256.Sum256([]byte(css))
+	return "'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"
+}()
 
 type demoClaimPageData struct {
+	AutoSubmit                                              bool
+	SelectedAccount                                         string
+	Chrome                                                  page
 	Copy                                                    map[string]string
 	Nonce, CSRF, Address, State, AccountID, App, URL, Error string
 	Accounts                                                []Account
 	CanClaim, HasIntent, EmailPending                       bool
 }
 
-func demoClaimPageHeaders(w http.ResponseWriter) {
+func demoClaimPageHeaders(w http.ResponseWriter, keymailOrigin string) {
+	formAction := "'self'"
+	if keymailOrigin != "" {
+		formAction += " " + keymailOrigin
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "origin")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; connect-src 'self'; style-src "+demoClaimStyleHash+"; form-action "+formAction+"; frame-ancestors 'none'; base-uri 'none'")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 }
 
-func demoClaimBrowserError(w http.ResponseWriter, status int, message string) {
-	demoClaimPageHeaders(w)
+func (s *Server) demoClaimBrowserError(w http.ResponseWriter, status int, message string) {
+	demoClaimPageHeaders(w, "")
 	w.WriteHeader(status)
-	_ = demoClaimPageTemplate.ExecuteTemplate(w, "demo_claim.html", demoClaimPageData{Copy: demoClaimBrowserCopy(), Error: message})
+	_ = demoClaimPageTemplate.ExecuteTemplate(w, "demo_claim.html", demoClaimPageData{Chrome: page{Brand: s.brandName()}, Copy: demoClaimBrowserCopy(), Error: message})
 }
 
 func setDemoClaimCookie(w http.ResponseWriter, raw string, expiry time.Time) {
@@ -60,14 +83,14 @@ func (s *Server) attachDemoClaimBrowser(w http.ResponseWriter, r *http.Request, 
 		err = s.store.attachDemoClaimBrowser(r.Context(), raw, f)
 	}
 	if err != nil {
-		demoClaimBrowserError(w, 503, demoClaimUnavailable)
+		s.demoClaimBrowserError(w, 503, demoClaimUnavailable)
 		return false
 	}
 	expiry := f.ExpiresAt
 	if op, err := s.store.demoClaimOpForFlow(r.Context(), f.Hash); err == nil {
 		expiry = demoClaimResultExpiry(op)
 	} else if !errors.Is(err, sql.ErrNoRows) {
-		demoClaimBrowserError(w, 503, demoClaimUnavailable)
+		s.demoClaimBrowserError(w, 503, demoClaimUnavailable)
 		return false
 	}
 	setDemoClaimCookie(w, raw, expiry)
@@ -77,9 +100,9 @@ func (s *Server) attachDemoClaimBrowser(w http.ResponseWriter, r *http.Request, 
 // A render may read existing work with admission off. It never proves identity,
 // chooses an account, or starts a reservation, including on OAuth return.
 func (s *Server) handleDemoClaimPage(w http.ResponseWriter, r *http.Request) {
-	demoClaimPageHeaders(w)
+	demoClaimPageHeaders(w, s.km.Origin())
 	if s.cfg.HostClaim || s.store.claimGated() {
-		demoClaimBrowserError(w, 503, demoClaimUnavailable)
+		s.demoClaimBrowserError(w, 503, demoClaimUnavailable)
 		return
 	}
 	cookie := demoClaimCookie(r)
@@ -87,13 +110,15 @@ func (s *Server) handleDemoClaimPage(w http.ResponseWriter, r *http.Request) {
 		var err error
 		cookie, err = randomToken()
 		if err != nil {
-			demoClaimBrowserError(w, 503, demoClaimUnavailable)
+			s.demoClaimBrowserError(w, 503, demoClaimUnavailable)
 			return
 		}
 		setDemoClaimCookie(w, cookie, time.Now().Add(15*time.Minute))
 	}
 	address, session, _ := s.session(r)
-	p := demoClaimPageData{Copy: demoClaimBrowserCopy(), Nonce: demoClaimNonce(cookie, session), CSRF: session, Address: address, State: "missing"}
+	p := demoClaimPageData{Chrome: s.basePage(r), Copy: demoClaimBrowserCopy(), Nonce: demoClaimNonce(cookie, session), CSRF: session, Address: address, State: "missing"}
+	selection, resume := s.takeDemoClaimSelection(w, r, session, p.Nonce)
+	s.chrome(&p.Chrome)
 	p.Copy["next"] = fmt.Sprintf(demoClaimCLINext, s.cfg.Origin)
 	hash, err := s.store.demoClaimBrowserHash(r.Context(), cookie, time.Now())
 	if err == nil {
@@ -110,7 +135,7 @@ func (s *Server) handleDemoClaimPage(w http.ResponseWriter, r *http.Request) {
 				p.State = "aborted"
 			}
 		} else if !errors.Is(opErr, sql.ErrNoRows) {
-			demoClaimBrowserError(w, 503, demoClaimUnavailable)
+			s.demoClaimBrowserError(w, 503, demoClaimUnavailable)
 			return
 		} else if f, ferr := s.store.demoClaimFlowByHash(r.Context(), hash, time.Now()); ferr == nil {
 			p.HasIntent = true
@@ -130,13 +155,20 @@ func (s *Server) handleDemoClaimPage(w http.ResponseWriter, r *http.Request) {
 					var accounts []Account
 					accounts, err = s.store.AccountsFor(address)
 					if err != nil {
-						demoClaimBrowserError(w, 503, demoClaimUnavailable)
+						s.demoClaimBrowserError(w, 503, demoClaimUnavailable)
 						return
 					}
 					for _, a := range accounts {
 						if demoClaimCanCreate(a) {
+							if resume && !selection.Create && selection.Account == a.Sqid {
+								p.AutoSubmit = p.CanClaim
+								p.SelectedAccount = a.Sqid
+							}
 							p.Accounts = append(p.Accounts, a)
 						}
+					}
+					if resume && selection.Create && len(accounts) == 0 {
+						p.AutoSubmit = p.CanClaim
 					}
 					if len(accounts) > 0 && len(p.Accounts) == 0 {
 						p.State, p.CanClaim = "no_accounts", false
@@ -160,14 +192,14 @@ func (s *Server) demoClaimBrowserGate(w http.ResponseWriter, r *http.Request) bo
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 4096)
 	if r.ParseForm() != nil {
-		demoClaimBrowserError(w, 400, demoClaimBadRequest)
+		s.demoClaimBrowserError(w, 400, demoClaimBadRequest)
 		return false
 	}
 	cookie := demoClaimCookie(r)
 	_, session, _ := s.session(r)
 	nonce := r.PostForm.Get("nonce")
 	if cookie == "" || nonce == "" || subtle.ConstantTimeCompare([]byte(nonce), []byte(demoClaimNonce(cookie, session))) != 1 || (session != "" && subtle.ConstantTimeCompare([]byte(r.PostForm.Get("csrf")), []byte(session)) != 1) {
-		demoClaimBrowserError(w, 403, demoClaimWrongSite)
+		s.demoClaimBrowserError(w, 403, demoClaimWrongSite)
 		return false
 	}
 	// Intent uses the posted demo token and rotates the cookie. Other actions
@@ -175,10 +207,10 @@ func (s *Server) demoClaimBrowserGate(w http.ResponseWriter, r *http.Request) bo
 	hash, err := s.store.demoClaimBrowserHash(r.Context(), cookie, time.Now())
 	if err == nil && r.URL.Path != "/demo/claim/intent" {
 		if _, err = s.store.demoClaimOpForFlow(r.Context(), hash); err == nil {
-			demoClaimBrowserError(w, 401, demoClaimIntentExpired)
+			s.demoClaimBrowserError(w, 401, demoClaimIntentExpired)
 			return false
 		} else if !errors.Is(err, sql.ErrNoRows) {
-			demoClaimBrowserError(w, 503, demoClaimUnavailable)
+			s.demoClaimBrowserError(w, 503, demoClaimUnavailable)
 			return false
 		}
 	}
@@ -187,11 +219,11 @@ func (s *Server) demoClaimBrowserGate(w http.ResponseWriter, r *http.Request) bo
 func (s *Server) demoClaimBrowserAdmission(w http.ResponseWriter, r *http.Request) bool {
 	w.Header().Set("Cache-Control", "no-store")
 	if !s.demoClaimEnabled() {
-		demoClaimBrowserError(w, 503, demoClaimUnavailable)
+		s.demoClaimBrowserError(w, 503, demoClaimUnavailable)
 		return false
 	}
 	if !s.demoClaimOrigin(r) {
-		demoClaimBrowserError(w, 403, demoClaimWrongSite)
+		s.demoClaimBrowserError(w, 403, demoClaimWrongSite)
 		return false
 	}
 	return true
@@ -203,7 +235,7 @@ func (s *Server) browserDemoClaimFlow(w http.ResponseWriter, r *http.Request) (c
 		f, err = s.store.demoClaimFlowByHash(r.Context(), hash, time.Now())
 	}
 	if err != nil {
-		demoClaimBrowserError(w, 401, demoClaimIntentExpired)
+		s.demoClaimBrowserError(w, 401, demoClaimIntentExpired)
 		return claimFlow{}, false
 	}
 	return f, true
@@ -218,13 +250,13 @@ func (s *Server) handleDemoClaimBrowserIntent(w http.ResponseWriter, r *http.Req
 		return
 	}
 	if !s.limits.submit(s.clientIP(r)) {
-		demoClaimBrowserError(w, 429, demoClaimUnavailable)
+		s.demoClaimBrowserError(w, 429, demoClaimUnavailable)
 		return
 	}
 	// Rotate instead of rebinding an existing cookie, so old forms fail closed.
 	raw, err := randomToken()
 	if err != nil {
-		demoClaimBrowserError(w, 503, demoClaimUnavailable)
+		s.demoClaimBrowserError(w, 503, demoClaimUnavailable)
 		return
 	}
 	var f claimFlow
@@ -252,7 +284,7 @@ func (s *Server) handleDemoClaimBrowserProof(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	if f.Person != "" {
-		demoClaimBrowserError(w, 401, demoClaimBadProof)
+		s.demoClaimBrowserError(w, 401, demoClaimBadProof)
 		return
 	}
 	now := time.Now()
@@ -260,22 +292,22 @@ func (s *Server) handleDemoClaimBrowserProof(w http.ResponseWriter, r *http.Requ
 	if code := strings.TrimSpace(r.PostForm.Get("code")); code != "" {
 		c, ok := s.store.LiveEmailChallenge(ChallengeDemoClaim, f.Hash, now)
 		if !ok || c.Address != f.Address {
-			demoClaimBrowserError(w, 401, demoClaimBadProof)
+			s.demoClaimBrowserError(w, 401, demoClaimBadProof)
 			return
 		}
 		done, ok := s.limits.reserveGuess(c.Address, ip)
 		if !ok {
-			demoClaimBrowserError(w, 401, demoClaimBadProof)
+			s.demoClaimBrowserError(w, 401, demoClaimBadProof)
 			return
 		}
 		got, result := s.store.TakeEmailCode(c, code, now)
 		done(result == CodeOK)
 		if result != CodeOK || got.FlowHash != f.Hash || got.Purpose != ChallengeDemoClaim || got.Address != f.Address {
-			demoClaimBrowserError(w, 401, demoClaimBadProof)
+			s.demoClaimBrowserError(w, 401, demoClaimBadProof)
 			return
 		}
 		if _, err := s.proveDemoClaim(r.Context(), f, MethodEmail, got.Address, ip, now); err != nil {
-			demoClaimBrowserProofError(w, err)
+			s.demoClaimBrowserProofError(w, err)
 			return
 		}
 		s.finishSignin(w, r, got.Address, "", MethodEmail, "/demo/claim")
@@ -283,13 +315,13 @@ func (s *Server) handleDemoClaimBrowserProof(w http.ResponseWriter, r *http.Requ
 	}
 	address, ok := canonicalAddress(r.PostForm.Get("email"))
 	if !ok {
-		demoClaimBrowserError(w, 400, demoClaimBadRequest)
+		s.demoClaimBrowserError(w, 400, demoClaimBadRequest)
 		return
 	}
 	underCap := s.limits.submit(ip)
 	keymail := s.keymailAddress(r.Context(), address, underCap)
 	if !keymail && !s.mailReady(r.Context()) {
-		demoClaimBrowserError(w, 503, demoClaimUnavailable)
+		s.demoClaimBrowserError(w, 503, demoClaimUnavailable)
 		return
 	}
 	if !underCap {
@@ -342,7 +374,7 @@ func (s *Server) handleDemoClaimBrowserProof(w http.ResponseWriter, r *http.Requ
 	})
 	mu.Unlock()
 	if err != nil {
-		demoClaimBrowserError(w, 401, demoClaimBadProof)
+		s.demoClaimBrowserError(w, 401, demoClaimBadProof)
 		return
 	}
 	if keymail {
@@ -377,7 +409,7 @@ func (s *Server) handleDemoClaimBrowserSelect(w http.ResponseWriter, r *http.Req
 	}
 	accounts, err := s.store.AccountsFor(person)
 	if err != nil {
-		demoClaimBrowserError(w, 503, demoClaimUnavailable)
+		s.demoClaimBrowserError(w, 503, demoClaimUnavailable)
 		return
 	}
 	selected := r.PostForm.Get("accountId")
@@ -403,7 +435,7 @@ func (s *Server) handleDemoClaimBrowserSelect(w http.ResponseWriter, r *http.Req
 		}
 		f, err = s.proveDemoClaim(r.Context(), f, method, subject, s.clientIP(r), time.Now())
 		if err != nil {
-			demoClaimBrowserProofError(w, err)
+			s.demoClaimBrowserProofError(w, err)
 			return
 		}
 		if f.Person != person {
@@ -413,7 +445,7 @@ func (s *Server) handleDemoClaimBrowserSelect(w http.ResponseWriter, r *http.Req
 	}
 	acct, choices, err := s.chooseDemoClaimAccountForBrowser(r.Context(), f, selected, len(accounts) == 0)
 	if err != nil {
-		demoClaimBrowserAccountError(w, r, err)
+		s.demoClaimBrowserAccountError(w, r, err)
 		return
 	}
 	// A concurrent membership addition requires another explicit selection.
@@ -423,12 +455,12 @@ func (s *Server) handleDemoClaimBrowserSelect(w http.ResponseWriter, r *http.Req
 	}
 	rq, ref := s.newAppRegionReq(r, "", "")
 	if ref != nil {
-		demoClaimBrowserError(w, ref.Status, ref.Msg)
+		s.demoClaimBrowserError(w, ref.Status, ref.Msg)
 		return
 	}
 	op, err := s.reserveDemoClaim(r.Context(), f, acct, rq)
 	if err != nil {
-		demoClaimBrowserAccountError(w, r, err)
+		s.demoClaimBrowserAccountError(w, r, err)
 		return
 	}
 	setDemoClaimCookie(w, demoClaimCookie(r), demoClaimResultExpiry(op))
@@ -467,33 +499,33 @@ func (s *Server) demoClaimSessionIdentity(raw, person string) (string, string, b
 }
 
 func demoClaimBrowserCopy() map[string]string {
-	return map[string]string{"back": demoClaimBack, "noAccounts": demoClaimNoEligibleAccount, "title": demoClaimPageTitle, "missing": demoClaimIntentExpired, "failed": demoClaimExchangeFailed, "noscript": demoClaimNeedsScript, "identity": demoClaimIdentityLabel, "email": demoClaimEmailLabel, "continue": demoClaimEmailContinue, "code": demoClaimCodeLabel, "prove": demoClaimCodeConfirm, "sent": demoClaimEmailSent, "signin": demoClaimSignin, "account": demoClaimAccountLabel, "choose": demoClaimChooseAccount, "new": demoClaimNewAccount, "confirm": demoClaimConfirm, "working": demoClaimWorking, "reload": demoClaimReload, "complete": demoClaimComplete, "app": demoClaimAppLabel, "url": demoClaimURLLabel, "aborted": demoClaimAborted, "disabled": demoClaimUnavailable}
+	return map[string]string{"resuming": demoClaimResuming, "back": demoClaimBack, "noAccounts": demoClaimNoEligibleAccount, "title": demoClaimPageTitle, "missing": demoClaimIntentExpired, "failed": demoClaimExchangeFailed, "noscript": demoClaimNeedsScript, "identity": demoClaimIdentityLabel, "email": demoClaimEmailLabel, "continue": demoClaimEmailContinue, "code": demoClaimCodeLabel, "prove": demoClaimCodeConfirm, "sent": demoClaimEmailSent, "signin": demoClaimSignin, "account": demoClaimAccountLabel, "choose": demoClaimChooseAccount, "new": demoClaimNewAccount, "confirm": demoClaimConfirm, "working": demoClaimWorking, "reload": demoClaimReload, "complete": demoClaimComplete, "app": demoClaimAppLabel, "url": demoClaimURLLabel, "aborted": demoClaimAborted, "disabled": demoClaimUnavailable}
 }
 
 func demoClaimCanCreate(a Account) bool { return a.Role == RoleOwner || a.Role == RoleMember }
 
-func demoClaimBrowserProofError(w http.ResponseWriter, err error) {
+func (s *Server) demoClaimBrowserProofError(w http.ResponseWriter, err error) {
 	if errors.Is(err, errDemoClaimSignupBusy) {
-		demoClaimBrowserError(w, 429, demoClaimSignupBusy)
+		s.demoClaimBrowserError(w, 429, demoClaimSignupBusy)
 		return
 	}
-	demoClaimBrowserError(w, 401, demoClaimBadProof)
+	s.demoClaimBrowserError(w, 401, demoClaimBadProof)
 }
 
-func demoClaimBrowserAccountError(w http.ResponseWriter, r *http.Request, err error) {
+func (s *Server) demoClaimBrowserAccountError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, ErrDemoToken):
-		demoClaimBrowserError(w, 401, demoClaimIntentExpired)
+		s.demoClaimBrowserError(w, 401, demoClaimIntentExpired)
 	case errors.Is(err, errDemoClaimAccount):
 		http.NotFound(w, r)
 	case isPlanCap(err):
-		demoClaimBrowserError(w, 409, demoClaimAccountCap)
+		s.demoClaimBrowserError(w, 409, demoClaimAccountCap)
 	case errors.Is(err, errDemoClaimPlacement):
-		demoClaimBrowserError(w, 409, demoClaimPlacement)
+		s.demoClaimBrowserError(w, 409, demoClaimPlacement)
 	case errors.Is(err, ErrDemoBusy):
-		demoClaimBrowserError(w, 409, demoClaimPending)
+		s.demoClaimBrowserError(w, 409, demoClaimPending)
 	default:
-		demoClaimBrowserError(w, 503, demoClaimReserveFailed)
+		s.demoClaimBrowserError(w, 503, demoClaimReserveFailed)
 	}
 }
 
@@ -501,7 +533,7 @@ func (s *Server) continueDemoClaimKeymail(w http.ResponseWriter, r *http.Request
 	// Discovery is not proof; the OAuth session supplies the actual identity.
 	flow := s.requestFlow(r)
 	if flow == "" {
-		demoClaimBrowserError(w, 503, demoClaimUnavailable)
+		s.demoClaimBrowserError(w, 503, demoClaimUnavailable)
 		return
 	}
 	s.continueKeymailSignin(w, r, flow, "/demo/claim")

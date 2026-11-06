@@ -21,6 +21,7 @@ type claimBrowser struct {
 	t                      *testing.T
 	s                      *Server
 	cookie, session, nonce string
+	cookies                map[string]*http.Cookie
 }
 
 func (b *claimBrowser) request(method, path string, form url.Values) *httptest.ResponseRecorder {
@@ -30,7 +31,12 @@ func (b *claimBrowser) request(method, path string, form url.Values) *httptest.R
 	if method == "POST" {
 		r.Header.Set("Origin", b.s.cfg.Origin)
 	}
-	if b.cookie != "" {
+	for _, c := range b.cookies {
+		if strings.HasPrefix(r.URL.Path, c.Path) {
+			r.AddCookie(c)
+		}
+	}
+	if b.cookie != "" && strings.HasPrefix(r.URL.Path, "/demo/claim") {
 		r.AddCookie(&http.Cookie{Name: browserClaimCookieName, Value: b.cookie})
 	}
 	if b.session != "" {
@@ -38,7 +44,17 @@ func (b *claimBrowser) request(method, path string, form url.Values) *httptest.R
 	}
 	w := httptest.NewRecorder()
 	b.s.mux.ServeHTTP(w, r)
+	if b.cookies == nil {
+		b.cookies = make(map[string]*http.Cookie)
+	}
 	for _, c := range w.Result().Cookies() {
+		if c.Name != browserClaimCookieName && c.Name != sessionCookie {
+			if c.MaxAge < 0 {
+				delete(b.cookies, c.Name)
+			} else {
+				b.cookies[c.Name] = c
+			}
+		}
 		if c.Name == browserClaimCookieName {
 			b.cookie = c.Value
 		}

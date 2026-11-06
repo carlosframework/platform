@@ -1259,6 +1259,7 @@ type Server struct {
 	limits emailLimits
 	// flowLocks serialise /auth/continue per sign-in flow (flowLock).
 	flowLocks            [256]sync.Mutex
+	demoClaimSelections  demoClaimSelectionReceipts
 	demoClaimBoundary    func(string) error // Test-only crash injection after durable boundaries.
 	demoClaimTestEnabled bool               // Test-only readiness bypass.
 	// challengeSem bounds the sign-in and step-up sends in flight

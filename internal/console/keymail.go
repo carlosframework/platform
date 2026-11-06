@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -67,6 +68,39 @@ func NewKeymail(baseURL, origin string) *Keymail {
 		origin: strings.TrimSuffix(origin, "/"),
 		httpc:  &http.Client{Timeout: 15 * time.Second},
 	}
+}
+
+// Origin is the configured redirect origin, including its explicit port.
+func (k *Keymail) Origin() string {
+	if k == nil {
+		return ""
+	}
+	u, err := url.Parse(k.base)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return ""
+	}
+	host := u.Hostname()
+	if host == "" {
+		return ""
+	}
+	if strings.HasPrefix(u.Host, "[") {
+		ip, err := netip.ParseAddr(host)
+		if err != nil || !ip.Is6() || ip.Zone() != "" {
+			return ""
+		}
+	} else {
+		for _, c := range host {
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '.') {
+				return ""
+			}
+		}
+	}
+	for _, c := range u.Port() {
+		if c < '0' || c > '9' {
+			return ""
+		}
+	}
+	return u.Scheme + "://" + u.Host
 }
 
 // Host is the hostname of the configured Keymail deployment (keymail.dev for

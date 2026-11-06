@@ -155,7 +155,7 @@ func TestDemoClaimBrowserRecovery(t *testing.T) {
 			t.Fatalf("signin minted account: %v %v", as, err)
 		}
 		w = b.request("GET", "/demo/claim", nil)
-		if w.Code != 200 || b.cookie != cookie || !strings.Contains(w.Body.String(), "actual@example.com") {
+		if w.Code != 200 || b.cookie != cookie || !strings.Contains(w.Body.String(), "actual@example.com") || strings.Contains(w.Body.String(), "data-auto-submit") {
 			t.Fatal("intent lost")
 		}
 	})

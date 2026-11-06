@@ -87,3 +87,6 @@ const (
 	// CLAIM-ACCOUNT-CAP: plan cap refusal during browser reservation.
 	demoClaimAccountCap = "This account has reached its plan limit. Choose another account or free up capacity."
 )
+
+// CLAIM-RESUME-SUBMITTING: the previously confirmed selection is being posted.
+const demoClaimResuming = "Keeping your demo in the account you chose…"

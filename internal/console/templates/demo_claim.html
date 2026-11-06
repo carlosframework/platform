@@ -5,8 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="origin">
 <title>{{.Copy.title}}</title>
+<style>{{template "console_styles" .}}</style>
 </head>
 <body>
+{{template "console_header" .Chrome}}
 <main id="claim" data-failed="{{.Copy.failed}}">
 <h1>{{.Copy.title}}</h1>
 {{if .Error}}<p role="alert">{{.Error}}</p><p><a href="/demo/claim">{{.Copy.back}}</a></p>{{end}}
@@ -26,15 +28,16 @@
 {{if and .HasIntent .CanClaim}}
 {{if .Address}}
 <p>{{.Copy.identity}} <strong>{{.Address}}</strong></p>
-<form method="post" action="/demo/claim/select">
+<form method="post" action="/demo/claim/select"{{if .AutoSubmit}} data-auto-submit{{end}}>
 <input type="hidden" name="nonce" value="{{.Nonce}}"><input type="hidden" name="csrf" value="{{.CSRF}}">
 {{if .Accounts}}
 <label for="account">{{.Copy.account}}</label>
 <select id="account" name="accountId" required>
-{{if gt (len .Accounts) 1}}<option value="" selected disabled>{{.Copy.choose}}</option>{{end}}
-{{range .Accounts}}<option value="{{.Sqid}}">{{.Name}} ({{.Sqid}})</option>{{end}}
+{{if gt (len .Accounts) 1}}<option value=""{{if not .SelectedAccount}} selected{{end}} disabled>{{.Copy.choose}}</option>{{end}}
+{{range .Accounts}}<option value="{{.Sqid}}"{{if eq .Sqid $.SelectedAccount}} selected{{end}}>{{.Name}} ({{.Sqid}})</option>{{end}}
 </select>
 {{else}}<p>{{.Copy.new}}</p><input type="hidden" name="create" value="1">{{end}}
+<p id="claim-resuming" role="status" hidden>{{.Copy.resuming}}</p>
 <button type="submit">{{.Copy.confirm}}</button>
 </form>
 {{else}}
@@ -47,7 +50,7 @@
 <p>{{.Copy.sent}}</p>
 <form method="post" action="/demo/claim/prove">
 <input type="hidden" name="nonce" value="{{.Nonce}}"><input type="hidden" name="csrf" value="{{.CSRF}}">
-<label for="code">{{.Copy.code}}</label><input id="code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" required>
+<label for="code">{{.Copy.code}}</label><input type="text" id="code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" required>
 <button type="submit">{{.Copy.prove}}</button>
 </form>
 {{end}}

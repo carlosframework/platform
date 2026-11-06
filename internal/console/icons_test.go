@@ -63,6 +63,7 @@ func TestSwitcherChromeIsInlineSVGNotTextGlyphs(t *testing.T) {
 // origin only, through the {{asset "..."}} template func (/static/{hash}/...).
 // sameOriginAssetTags is the exact shape it may use. The demo claim page
 // may load only its embedded demo_claim.js through the same asset helper.
+// Its shared console styles are inline and covered by an exact CSP hash.
 func TestConsoleTemplatesFetchNothingOffOrigin(t *testing.T) {
 	err := fs.WalkDir(tmplFS, ".", func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
@@ -234,6 +235,9 @@ func TestDemoClaimTemplateRefusesOtherSubresources(t *testing.T) {
 		`<script src="{{asset "demo_claim.js"}}" data-url="https://example.com"></script>`,
 		`<script src="{{asset "other.js"}}"></script>`,
 		`<img src="https://example.com/image.png">`,
+		`<link rel="stylesheet" href="{{asset "ops.css"}}">`,
+		`<link rel="stylesheet" href="https://example.com/theme.css">`,
+		`<link rel="preload" href="https://example.com/font.woff2">`,
 	} {
 		if got := offOriginFetches(path, allowed+tag); len(got) == 0 {
 			t.Errorf("allowed %s", tag)

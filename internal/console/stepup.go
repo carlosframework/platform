@@ -464,8 +464,12 @@ func (s *Server) resume(w http.ResponseWriter, r *http.Request, p *pendingAction
 		return
 	}
 	// The claim-only cookie cannot reach /auth. Return to its path after
-	// proof, where the person confirms with that cookie and a fresh nonce.
+	// proof with the explicit selection already confirmed before step-up.
+	// Only this consumed select stash can request a browser POST; OAuth alone cannot.
 	if p.Path == "/demo/claim/select" {
+		if p.Method == http.MethodPost {
+			s.setDemoClaimSelection(w, raw, form)
+		}
 		http.Redirect(w, r, "/demo/claim", http.StatusSeeOther)
 		return
 	}
