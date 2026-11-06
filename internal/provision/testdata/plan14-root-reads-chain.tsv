@@ -108,3 +108,4 @@ plan14-root-reads-agent-start-demo-3.tsv	ebeaa693941f5592cd7bc3458effc2a333a8d12
 plan14-root-reads-lease-renew-after-pause.tsv	ebeaa693941f5592cd7bc3458effc2a333a8d12ba4f192a93d0aa32589048939
 plan14-root-reads-demo-api-claim-paths.tsv	ebeaa693941f5592cd7bc3458effc2a333a8d12ba4f192a93d0aa32589048939
 plan14-root-reads-demo-moved-capability.tsv	ebeaa693941f5592cd7bc3458effc2a333a8d12ba4f192a93d0aa32589048939
+plan14-root-reads-demo-snapshot-unit-check.tsv	1e83ce23d7d1306e3963f802fecf8c914a2624726255e3bc30382104e568adde

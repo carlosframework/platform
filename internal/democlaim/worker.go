@@ -38,7 +38,7 @@ func RunSnapshotWorkerIn(ctx context.Context, dir string) (err error) {
 			_ = os.Remove(filepath.Join(dir, "result.json"))
 		}
 	}()
-	source, err := OpenSource(dir, "snapshot.db")
+	source, err := OpenWorkerSource(dir, "snapshot.db")
 	if err != nil {
 		return err
 	}

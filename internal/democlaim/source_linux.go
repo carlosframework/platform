@@ -20,17 +20,46 @@ type Source struct {
 	dir               *os.File
 	base              string
 	dbStat, walStat   unix.Stat_t
+	openFile          func(int, string) (int, error)
 }
 
-func OpenSource(dir, base string) (s *Source, err error) {
+func OpenSource(dir, base string) (*Source, error) {
+	return openSource(dir, base, func(dir string) (*os.File, error) {
+		return instancefs.OpenDirBeneath(dir, ".")
+	}, func(fd int, name string) (int, error) {
+		return unix.Openat2(fd, name, &unix.OpenHow{Flags: unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NONBLOCK, Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS})
+	})
+}
+
+// OpenWorkerSource is only for fixed names in the worker's private /work.
+// DynamicUser's seccomp filter blocks openat2. A single component opened
+// with O_NOFOLLOW cannot escape the held directory or follow a symlink.
+func OpenWorkerSource(dir, base string) (*Source, error) {
+	return openSource(dir, base, func(dir string) (*os.File, error) {
+		fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return nil, err
+		}
+		return os.NewFile(uintptr(fd), dir), nil
+	}, openWorkerFile)
+}
+
+func openWorkerFile(fd int, name string) (int, error) {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\\x00") {
+		return -1, ErrSnapshot
+	}
+	return unix.Openat(fd, name, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NONBLOCK|unix.O_NOFOLLOW, 0)
+}
+
+func openSource(dir, base string, openDir func(string) (*os.File, error), openFile func(int, string) (int, error)) (s *Source, err error) {
 	if !filepath.IsAbs(dir) || base == "" || base == "." || base == ".." || strings.ContainsAny(base, "/\\\x00") {
 		return nil, ErrSnapshot
 	}
-	d, err := instancefs.OpenDirBeneath(dir, ".")
+	d, err := openDir(dir)
 	if err != nil {
 		return nil, err
 	}
-	s = &Source{dir: d, base: base}
+	s = &Source{dir: d, base: base, openFile: openFile}
 	defer func() {
 		if err != nil {
 			s.Close()
@@ -63,7 +92,7 @@ func OpenSource(dir, base string) (s *Source, err error) {
 
 func (s *Source) open(name string) (*os.File, unix.Stat_t, error) {
 	var st unix.Stat_t
-	fd, err := unix.Openat2(int(s.dir.Fd()), name, &unix.OpenHow{Flags: unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NONBLOCK, Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS})
+	fd, err := s.openFile(int(s.dir.Fd()), name)
 	if err != nil {
 		return nil, st, err
 	}

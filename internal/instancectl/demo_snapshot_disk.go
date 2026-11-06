@@ -130,9 +130,9 @@ func (p *demoSnapshotSupervisor) checkUnit(ctx context.Context, id string) error
 		"MemoryDenyWriteExecute": "yes", "NetworkNamespacePath": "", "JoinsNamespaceOf": "", "IPAddressAllow": "",
 		"ProtectKernelTunables": "yes", "ProtectKernelModules": "yes", "ProtectKernelLogs": "yes", "ProtectClock": "yes", "ProtectHostname": "yes",
 		"RemoveIPC": "yes", "LockPersonality": "yes", "RestrictRealtime": "yes", "Slice": "system.slice",
-		"StandardInput": "null", "StandardOutput": "null", "StandardError": "null", "PassEnvironment": "", "EnvironmentFiles": "",
+		"StandardInput": "null", "StandardOutput": "null", "StandardError": "null", "PassEnvironment": "",
 	}
-	keys := []string{"BindPaths", "BindReadOnlyPaths", "TemporaryFileSystem", "Environment", "ExecStart", "IPAddressDeny", "RootDirectory", "RootImage", "ReadWritePaths"}
+	keys := []string{"BindPaths", "BindReadOnlyPaths", "TemporaryFileSystem", "Environment", "EnvironmentFiles", "ExecStart", "IPAddressDeny", "RootDirectory", "RootImage", "ReadWritePaths"}
 	for k := range want {
 		keys = append(keys, k)
 	}
@@ -152,7 +152,7 @@ func (p *demoSnapshotSupervisor) checkUnit(ctx context.Context, id string) error
 	if !binds(actual["BindPaths"], filepath.Join(p.root, id, "work")+":/work") || !binds(actual["BindReadOnlyPaths"], "/opt/carlos/carlos:/snapshot-worker") {
 		return democlaim.ErrSnapshot
 	}
-	if actual["RootDirectory"] != "" || actual["RootImage"] != "" || actual["ReadWritePaths"] != "" {
+	if actual["RootDirectory"] != "" || actual["RootImage"] != "" || actual["ReadWritePaths"] != "" || actual["EnvironmentFiles"] != "" {
 		return democlaim.ErrSnapshot
 	}
 	if strings.Join(strings.Fields(actual["Environment"]), " ") != "HOME=/work TMPDIR=/work GOMEMLIMIT=192MiB" {

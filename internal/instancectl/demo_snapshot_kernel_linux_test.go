@@ -4,6 +4,7 @@ package instancectl
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,6 +29,57 @@ type snapshotWitnessInput struct {
 	Mode   string
 	Files  []string
 	Socket string
+}
+
+func TestDemoClaimSnapshotRealWorker(t *testing.T) {
+	if os.Getenv("CARLOS_SNAPSHOT_WITNESS_HELPER") != "1" {
+		t.Skip("private snapshot witness helper")
+	}
+	if err := democlaim.RunSnapshotWorker(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func prepareSnapshotWorkerWAL(t *testing.T, work string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "source.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	for _, query := range []string{"PRAGMA journal_mode=WAL", "PRAGMA wal_autocheckpoint=0", "CREATE TABLE items(value TEXT)", "PRAGMA wal_checkpoint(TRUNCATE)", "INSERT INTO items VALUES ('committed in WAL')"} {
+		if _, err = db.ExecContext(t.Context(), query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Copy before closing SQLite: its last connection checkpoints the source WAL.
+	for _, suffix := range []string{"", "-wal"} {
+		raw, err := os.ReadFile(path + suffix)
+		if err != nil || len(raw) == 0 {
+			t.Fatal("missing fixture bytes", suffix, err)
+		}
+		f, err := os.OpenFile(filepath.Join(work, "snapshot.db"+suffix), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, writeErr := f.Write(raw)
+		err = errors.Join(writeErr, f.Chmod(0666), f.Sync(), f.Close())
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Immutable mode ignores the WAL, proving that the copied DB lacks the row.
+	base, err := sql.Open("sqlite", "file:"+filepath.Join(work, "snapshot.db")+"?immutable=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer base.Close()
+	var count int
+	if err = base.QueryRowContext(t.Context(), "SELECT count(*) FROM items").Scan(&count); err != nil || count != 0 {
+		t.Fatal("fixture row is not WAL-only", count, err)
+	}
 }
 
 // This hostile replacement for SQLite uses the already-built test binary.
@@ -193,7 +245,7 @@ func TestDemoClaimSnapshotRuntimeDevWitness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, mode := range []string{"isolation", "memory", "duration"} {
+	for _, mode := range []string{"realWorker", "isolation", "memory", "duration"} {
 		t.Run(mode, func(t *testing.T) {
 			id, e := demobuild.NewJobID()
 			if e != nil {
@@ -214,6 +266,11 @@ func TestDemoClaimSnapshotRuntimeDevWitness(t *testing.T) {
 			}
 			if e = p.prepareDisk(ctx, id); e != nil {
 				t.Fatal(e)
+			}
+			helper := "TestDemoClaimSnapshotHostileHelper"
+			if mode == "realWorker" {
+				helper = "TestDemoClaimSnapshotRealWorker"
+				prepareSnapshotWorkerWAL(t, filepath.Join(dir, "work"))
 			}
 			input := snapshotWitnessInput{Mode: mode}
 			for _, base := range []string{"/data", "/etc/carlos", "/var/lib"} {
@@ -249,7 +306,8 @@ func TestDemoClaimSnapshotRuntimeDevWitness(t *testing.T) {
 				os.Remove(drop)
 				ctl(context.Background(), "daemon-reload")
 			}()
-			text := "[Service]\nExecStart=\nExecStart=/snapshot-worker -test.run=^TestDemoClaimSnapshotHostileHelper$\nBindReadOnlyPaths=\nBindReadOnlyPaths=" + filepath.Join(fixture, "worker") + ":/snapshot-worker\nEnvironment=CARLOS_SNAPSHOT_WITNESS_HELPER=1\n"
+			// An empty BindReadOnlyPaths= clears every bind mount, BindPaths too.
+			text := "[Service]\nExecStart=\nExecStart=/snapshot-worker -test.run=^" + helper + "$\nBindReadOnlyPaths=\nBindPaths=" + filepath.Join(dir, "work") + ":/work\nBindReadOnlyPaths=" + filepath.Join(fixture, "worker") + ":/snapshot-worker\nEnvironment=CARLOS_SNAPSHOT_WITNESS_HELPER=1\n"
 			if e = os.WriteFile(filepath.Join(drop, "90-witness.conf"), []byte(text), 0644); e != nil {
 				t.Fatal(e)
 			}
@@ -263,6 +321,43 @@ func TestDemoClaimSnapshotRuntimeDevWitness(t *testing.T) {
 			oldAssert := p.assertUnit
 			p.assertUnit = func(context.Context, string) error { return nil }
 			defer func() { p.assertUnit = oldAssert }()
+			if mode == "realWorker" {
+				if e = p.run(ctx, id); e != nil {
+					t.Fatal("real worker failed", e)
+				}
+				// Match exportDemoSnapshot: reap before trusting the result files.
+				if e = p.stop(id); e != nil {
+					t.Fatal("real worker did not stop", e)
+				}
+				source, meta, e := p.result(ctx, id)
+				if e != nil {
+					t.Fatal("real worker result rejected", e)
+				}
+				if e = source.Close(); e != nil {
+					t.Fatal(e)
+				}
+				if meta.Bytes <= 0 || meta.SHA256 == "" {
+					t.Fatal("empty snapshot metadata", meta)
+				}
+				// Read the DB alone as root; the worker must have checkpointed the WAL.
+				db, e := sql.Open("sqlite", "file:"+filepath.Join(dir, "work/snapshot.db")+"?immutable=1")
+				if e != nil {
+					t.Fatal(e)
+				}
+				var value string
+				e = db.QueryRowContext(ctx, "SELECT value FROM items").Scan(&value)
+				e = errors.Join(e, db.Close())
+				if e != nil || value != "committed in WAL" {
+					t.Fatal("committed WAL row missing", value, e)
+				}
+				if e = p.cleanup(id); e != nil {
+					t.Fatal(e)
+				}
+				if _, e = os.Stat(dir); !os.IsNotExist(e) {
+					t.Fatal("scratch survived", e)
+				}
+				return
+			}
 			runCtx, stop := context.WithTimeout(ctx, democlaim.SnapshotWindow)
 			defer stop()
 			watcherDone := make(chan struct{})
