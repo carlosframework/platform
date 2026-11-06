@@ -50,6 +50,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"time"
@@ -939,11 +940,29 @@ func restartSeed(ctx context.Context, reg *registry.Registry, store release.Stor
 		log.Printf("agent: restart baseline: list routes: %v (the first request may need a second try)", err)
 		return
 	}
+	restartBaseline(ctx, routes, store, dd, mem)
+}
+
+// restartBaseline is restartSeed's sweep over a given route set, and every
+// rule in restartSeed's comment is this function's: record what every app's
+// two objects say, cycle nothing, apply retry grants, and give the root pass
+// its baseline (or ask it to complete one). restartGainSeed runs it again,
+// later, over just the apps a box gained after arming.
+func restartBaseline(ctx context.Context, routes []registry.Route, store release.Store, dd string, mem *restartMemory) {
 	_, readErrs := restartGenPass(ctx, routes, store, mem.gen)
 	// A first sight cycles nothing, but it hands over the retry grants in
 	// both logs: they are not seed-skipped (Astra plan 9), so a grant
 	// written before this agent started, and not yet applied, is applied
 	// now. A grant spent or made stale since clears nothing.
+	//
+	// Which apps this pass is FIRST to see is taken before it runs: a
+	// position the memory already held is not a first sight, even when the
+	// pass reports its retries as history because that position fell out of
+	// the log. That case is the restart leg's (Astra fix check, 2026-11-06).
+	known := make(map[[2]string]bool, len(mem.scope))
+	for k := range mem.scope {
+		known[k] = true
+	}
 	scoped, scopeErrs := restartScopePass(ctx, routes, store, mem.scope)
 	readErrs = append(readErrs, scopeErrs...)
 	grants, grantErrs := hostRetryPass(ctx, routes, store, mem)
@@ -957,7 +976,20 @@ func restartSeed(ctx context.Context, reg *registry.Registry, store release.Stor
 		// A box with nothing that could clear a hold reads every legacy
 		// retry at its start as history, silently, as it always has: its
 		// line would only say, at every start, that nothing is held.
-		applyRetries(routes, scoped, mem)
+		//
+		// First sights only: a baseline hands over what an app it has
+		// never seen holds. At arming every app is a first sight;
+		// restartGainSeed's scratch memory carries the positions the
+		// agent already holds, and anything past one of those (movement,
+		// or a position lost from the log) is the restart leg's to
+		// handle, once, on its serial move.
+		var history []scopedRestart
+		for _, w := range scoped {
+			if w.history && !known[w.app] {
+				history = append(history, w)
+			}
+		}
+		applyRetries(routes, history, mem)
 	}
 	if len(readErrs) > 0 {
 		log.Printf("agent: restart baseline: %d apps unreadable: %v", len(readErrs), readErrs[0])
@@ -978,5 +1010,134 @@ func restartSeed(ctx context.Context, reg *registry.Registry, store release.Stor
 		return
 	}
 	log.Printf("agent: restart baseline: the root pass has no narrowed-restart mark for at least one app on this box " +
-		"(a marks file written before narrowed restarts existed) — asked for one root pass to record it")
+		"(a marks file written before narrowed restarts existed, or an app the root pass has not seen yet) — asked for one root pass to record it")
+}
+
+// restartGainRetry is how long restartGainSeed leaves an app alone after one
+// of its objects could not be read: long enough that a bucket refusing every
+// read costs a few GETs a minute per app rather than a few every tick, short
+// enough that a blip is over before anybody types `carlos restart`.
+const restartGainRetry = time.Minute
+
+// restartGainSeed baselines every app this box serves that the agent's memory
+// has no entry for yet: the apps whose first route landed AFTER restartSeed
+// ran. fastTick runs it on every tick, and on almost every tick it reads
+// nothing, because the memory already holds every app in the route set.
+//
+// The case it exists for is a fresh box. Its agent arms before reconcile has
+// minted a single route (the G2 replacement box on dev, 2026-11-05, logged
+// "reloaded (0 route(s))" at arming and minted its instance two seconds
+// later), so restartSeed sees no apps and records nothing. The restart leg
+// runs only on a serial MOVE, so on a quiet fleet the first time that box
+// ever reads the app's objects is the move a `carlos restart` makes, and a
+// first sight is a seed. The console answered "restart requested", every
+// other box cycled, and the new box took the request as its baseline and did
+// nothing. Any other serial bump in between closes the gap by luck; a quiet
+// fleet leaves it open for as long as it stays quiet.
+//
+// Seeding when the route appears applies the seed-don't-replay rule at the
+// right moment rather than changing it: whatever the objects say when a box
+// gains an app is history its freshly started process does not owe anybody,
+// and anything recorded after that is movement. A request that lands inside
+// the one tick between a route's mint and this sweep is still taken as the
+// baseline: the same window restartSeed leaves at boot, now a couple of
+// seconds wide instead of open-ended.
+//
+// The sweep is restartBaseline over the gained apps' routes, into a scratch
+// memory, merged back only where the memory has no entry. An entry the
+// memory already holds is never overwritten, because a later value there is
+// exactly the movement the leg exists to see. An app with an object that did
+// not read keeps what did read and is tried again after restartGainRetry.
+func restartGainSeed(ctx context.Context, routes []registry.Route, store release.Store, dd string, mem *restartMemory, now time.Time) (seeded int) {
+	gained := map[[2]string]bool{}
+	for _, k := range restartApps(routes) {
+		_, haveGen := mem.gen[k]
+		_, haveScope := mem.scope[k]
+		if (haveGen && haveScope) || now.Before(mem.notBefore[k]) {
+			continue
+		}
+		gained[k] = true
+	}
+	if len(gained) == 0 {
+		return 0
+	}
+	var sub []registry.Route
+	for _, rt := range routes {
+		if gained[[2]string{release.RouteAccount(rt), rt.App}] {
+			sub = append(sub, rt)
+		}
+	}
+	// The scratch memory starts from what the agent already holds for these
+	// apps, so a retry with one half unreadable handles nothing twice: a
+	// known narrowed position is not a first sight (its legacy retries are
+	// not handed over again), and host-retry ids already handled stay
+	// handled. Only an app's missing halves are first sights.
+	scratch := newRestartMemory()
+	scratch.retryHost, scratch.pub = mem.retryHost, mem.pub
+	for k := range gained {
+		if v, ok := mem.gen[k]; ok {
+			scratch.gen[k] = v
+		}
+		if v, ok := mem.scope[k]; ok {
+			scratch.scope[k] = v
+		}
+		if ids, ok := mem.retries[k]; ok {
+			scratch.retries[k] = maps.Clone(ids)
+		}
+	}
+	restartBaseline(ctx, sub, store, dd, scratch)
+	for k := range gained {
+		gen, genRead := scratch.gen[k]
+		if _, have := mem.gen[k]; !have && genRead {
+			mem.gen[k] = gen
+		}
+		id, scopeRead := scratch.scope[k]
+		if _, have := mem.scope[k]; !have && scopeRead {
+			mem.scope[k] = id
+		}
+		if ids, ok := scratch.retries[k]; ok {
+			if mem.retries[k] == nil {
+				mem.retries[k] = map[string]bool{}
+			}
+			for id := range ids {
+				mem.retries[k][id] = true
+			}
+		}
+		if !genRead || !scopeRead {
+			mem.notBefore[k] = now.Add(restartGainRetry)
+			continue
+		}
+		delete(mem.notBefore, k)
+		seeded++
+	}
+	return seeded
+}
+
+// armRestartLegs builds the agent's two restart hooks over ONE memory: gain,
+// which fastTick runs on every tick (restartGainSeed), and leg, which it runs
+// on a serial move (restartRequestLeg). The memory is passed in already
+// seeded (restartSeed), because fastConvergeLoop arms more than this file
+// knows about on it first. fastConvergeLoop takes both hooks from here, and
+// so do the tests, so the wiring a test exercises is the wiring production
+// runs.
+func armRestartLegs(reg *registry.Registry, store release.Store, dd string, mem *restartMemory,
+	bounce func(host string) bool, wake func(rt registry.Route) error) (gain func(ctx context.Context, now time.Time), leg func(ctx context.Context)) {
+	gain = func(ctx context.Context, now time.Time) {
+		routes, err := reg.List()
+		if err != nil {
+			return // the leg reports a registry it cannot list; once is enough
+		}
+		if n := restartGainSeed(ctx, routes, store, dd, mem, now); n > 0 {
+			log.Printf("agent: restart baseline: recorded %d app(s) this box gained since arming", n)
+		}
+	}
+	leg = func(ctx context.Context) {
+		routes, err := reg.List()
+		if err != nil {
+			log.Printf("agent: restart check: list routes: %v", err)
+			return
+		}
+		restartRequestLeg(ctx, routes, store, dd, bounce, wake, mem)
+	}
+	return gain, leg
 }

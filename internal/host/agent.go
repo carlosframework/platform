@@ -2652,6 +2652,11 @@ type fastDeps struct {
 	// read returned (canaryHeads). nil: every pointer is read, as before.
 	canaryGate  *release.ReadGate
 	canaryHeads map[[3]string]canaryRead // (account, app, channel) -> its group's last good read
+
+	// restartGain baselines, on every tick, the apps this box gained since
+	// the agent armed (restartGainSeed), so the first restart request after
+	// a fresh box comes up is acted on. nil = not armed.
+	restartGain func(ctx context.Context, now time.Time)
 }
 
 // canaryRead is one canary group's last good pointer read: the head it
@@ -3104,6 +3109,14 @@ func fastTick(ctx context.Context, d *fastDeps, now time.Time) {
 	// at least what was observed and indexActed can take it afterwards.
 	obs, indexOK := d.observeIndex(ctx)
 	armedBoxRoleReader.Load().pass(ctx, now)
+	// Before the serial read, on every tick: an app this box gained since the
+	// agent armed gets its restart baseline now, while nobody has asked for
+	// anything, rather than on the serial move that carries the first request
+	// (restartGainSeed). It reads the store only for an app it has no entry
+	// for.
+	if d.restartGain != nil {
+		d.restartGain(ctx, now)
+	}
 	fullRan := false
 	doc, _, err := release.ReadSerial(ctx, d.store)
 	switch {
@@ -3433,8 +3446,8 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	// The restart check's memory (issue #113, narrowed requests added by
 	// discussion #16), seeded ONCE here — two reads per app at arming (the
 	// app-wide generation and the narrowed request log) and never again except
-	// on a serial move, which is what keeps an idle box at exactly one serial
-	// GET per tick. See restartSeed for why the baseline cannot wait for the
+	// on a serial move or for an app the box gains later (restartGainSeed),
+	// which is what keeps an idle box at exactly one serial GET per tick. See restartSeed for why the baseline cannot wait for the
 	// first request to establish itself.
 	restartMem := newRestartMemory()
 	// `carlos instances retry` (zero-downtime spec §8.4) reaches the rollout
@@ -3456,8 +3469,13 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 		})
 	}
 	restartSeed(ctx, reg, store, dd, restartMem)
-	restartBounce := bounceFn(svc)
-	restartWake := wakeFn(svc)
+	// The seed alone is not enough on a fresh box: its agent arms before
+	// reconcile has minted a route, so the seed sees no apps, and the leg
+	// runs only on a serial move. The gain hook baselines each app as its
+	// first route appears (restartGainSeed), so the first `carlos restart`
+	// after a replacement box comes up is acted on, not taken as the
+	// baseline.
+	restartGain, restartLeg := armRestartLegs(reg, store, dd, restartMem, bounceFn(svc), wakeFn(svc))
 	// The sidecar wake leg's own memory, seeded the same way and for the
 	// same reason: one silent read per served sidecar at arming so the
 	// FIRST wake request after a boot is acted on rather than swallowed as
@@ -3520,14 +3538,8 @@ func fastConvergeLoop(reg *registry.Registry, svc *activator.Service, sd *schedu
 	// The restart leg: this process's own children bounced here, everything
 	// unit-shaped relayed to a root pass. Deliberately NOT inside fullPass
 	// above — see fastTick's comment for both reasons.
-	d.restartLeg = func(ctx context.Context) {
-		routes, err := reg.List()
-		if err != nil {
-			log.Printf("agent: restart check: list routes: %v", err)
-			return
-		}
-		restartRequestLeg(ctx, routes, store, dd, restartBounce, restartWake, restartMem)
-	}
+	d.restartLeg = restartLeg
+	d.restartGain = restartGain
 	// The sidecar wake leg: apps/<acct>/<app>/sidecar-wake/<name>.json
 	// (release.SidecarWakeKey) compared and dispatched here, riding the
 	// same serial move as the restart leg immediately above it — see

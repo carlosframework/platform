@@ -70,10 +70,15 @@ type restartMemory struct {
 	// every retry's grant is verified against (spec §11). Nil drops every
 	// retry: a box that cannot tell a grant from a forgery clears nothing.
 	pub ed25519.PublicKey
+	// notBefore throttles restartGainSeed's retries after a read error, per
+	// app, so an object that will not read is not asked for on every tick.
+	// Nothing else reads it.
+	notBefore map[[2]string]time.Time
 }
 
 func newRestartMemory() *restartMemory {
-	return &restartMemory{gen: map[[2]string]string{}, scope: map[[2]string]string{}, retries: map[[2]string]map[string]bool{}}
+	return &restartMemory{gen: map[[2]string]string{}, scope: map[[2]string]string{}, retries: map[[2]string]map[string]bool{},
+		notBefore: map[[2]string]time.Time{}}
 }
 
 // scopedRestart is one app's outstanding narrowed work: the requests this box
