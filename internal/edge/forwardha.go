@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"sync"
 	"time"
 
@@ -77,7 +78,7 @@ type ForwardDecision struct {
 	Gen uint64
 }
 
-// ForwardOutcome is how one forward ended.
+// ForwardOutcome describes a forward's result or an in-flight observation.
 type ForwardOutcome int
 
 const (
@@ -89,13 +90,14 @@ const (
 	// (answerHolderUnreachable).
 	ForwardUnreachable
 	// ForwardDone: the request went to the named box and its answer, whatever
-	// it was, was relayed, or this box refused the hop itself (Status 0), or
-	// a Holder request was cancelled or waited out its dial queue (Status 0).
+	// it was, was relayed, or this box refused the hop itself (Status 0).
 	ForwardDone
-	// ForwardCanceled: a Placement or Recovery request's client left, or its
-	// dial timed out in the queue without reaching the target. Neither is
-	// evidence of target reachability. Holder keeps P1b-2's ForwardDone.
+	// ForwardCanceled: the client left before final headers, or the dial
+	// timed out in the queue. Neither is evidence of target reachability.
 	ForwardCanceled
+	// ForwardSilent: a connected holder sent no final headers within
+	// holderHeaderSuspectAfter. The original request is still running.
+	ForwardSilent
 )
 
 // ForwardResult is what NoteForward is told. Ref and Gen are the decision's:
@@ -213,9 +215,7 @@ func (e *Edge) frontForwardHA(w http.ResponseWriter, r *http.Request, host strin
 		d = fw.ForwardTarget(r.Context(), up.route, snapshot)
 	}
 	if d.Unavailable {
-		w.Header().Set("Retry-After", "10")
-		MarkAnswered(r)
-		http.Error(w, "This instance cannot wake right now. Please try again shortly.", http.StatusServiceUnavailable)
+		HAUnavailableResponse(w, r)
 		return true
 	}
 	if d.Refuse {
@@ -225,23 +225,36 @@ func (e *Edge) frontForwardHA(w http.ResponseWriter, r *http.Request, host strin
 	if d.Ref == "" {
 		return false
 	}
-	var observation *forwardDialObservation
-	if d.Kind != Holder {
-		observation = &forwardDialObservation{report: func() {
-			fw.NoteForward(up.route.Host, ForwardResult{Outcome: ForwardUnreachable, Ref: d.Ref, Gen: d.Gen, Kind: d.Kind, PeerGen: d.PeerGen})
-		}}
-		r = r.WithContext(context.WithValue(r.Context(), forwardDialObservationKey{}, observation))
-	}
-	res := e.forwardHA(w, r, host, d)
-	fw.NoteForward(up.route.Host, res)
-	if observation != nil {
-		observation.update(false, res.Outcome == ForwardCanceled)
+	res := e.forwardHAAndNote(w, r, host, up.route, fw, d)
+	if res.Outcome == ForwardNotInView && !e.localPoolEligible(up.route) {
+		HAUnavailableResponse(w, r)
+		return true
 	}
 	if res.Outcome == ForwardNotInView && d.Kind == Placement {
 		answerHolderUnreachable(w, r)
 		return true
 	}
 	return res.Outcome != ForwardNotInView
+}
+
+func (e *Edge) forwardHAAndNote(w http.ResponseWriter, r *http.Request, host string, rt registry.Route, fw HAForwarder, d ForwardDecision) ForwardResult {
+	var observation *forwardDialObservation
+	if d.Kind != Holder {
+		observation = &forwardDialObservation{report: func() {
+			fw.NoteForward(rt.Host, ForwardResult{Outcome: ForwardUnreachable, Ref: d.Ref, Gen: d.Gen, Kind: d.Kind, PeerGen: d.PeerGen})
+		}}
+		r = r.WithContext(context.WithValue(r.Context(), forwardDialObservationKey{}, observation))
+	}
+	res := e.forwardHAObserved(w, r, host, d, func(res ForwardResult) {
+		fw.NoteForward(rt.Host, res)
+	})
+	if d.Kind != Holder || res.Status == 0 {
+		fw.NoteForward(rt.Host, res)
+	}
+	if observation != nil {
+		observation.update(false, res.Outcome == ForwardCanceled)
+	}
+	return res
 }
 
 // forwardHA sends r to the box labelled d.Ref over a signed hop for host. A
@@ -254,6 +267,10 @@ func (e *Edge) frontForwardHA(w http.ResponseWriter, r *http.Request, host strin
 // It repeats the arrived-hop guard: a verified hop is never forwarded, so a
 // forwarding loop needs this line and frontForwardHA's to be wrong at once.
 func (e *Edge) forwardHA(w http.ResponseWriter, r *http.Request, host string, d ForwardDecision) ForwardResult {
+	return e.forwardHAObserved(w, r, host, d, nil)
+}
+
+func (e *Edge) forwardHAObserved(w http.ResponseWriter, r *http.Request, host string, d ForwardDecision, note func(ForwardResult)) ForwardResult {
 	ref := d.Ref
 	res := ForwardResult{Outcome: ForwardNotInView, Ref: ref, Gen: d.Gen, Kind: d.Kind, PeerGen: d.PeerGen}
 	m := e.homes.Load()
@@ -270,8 +287,17 @@ func (e *Edge) forwardHA(w http.ResponseWriter, r *http.Request, host string, d 
 		return res
 	}
 	res.Outcome = ForwardDone
+	stopObservation := func() {}
+	if d.Kind == Holder && note != nil {
+		silent := res
+		silent.Outcome = ForwardSilent
+		var ctx context.Context
+		ctx, stopObservation = observeHolderHeaders(r.Context(), func() { note(silent) })
+		r = r.WithContext(ctx)
+		defer stopObservation()
+	}
 	onError := func(w http.ResponseWriter, r *http.Request, err error) {
-		if res.Kind != Holder && (r.Context().Err() != nil || errors.Is(err, errForwardDialQueued)) {
+		if res.Status == 0 && (r.Context().Err() != nil || errors.Is(err, errForwardDialQueued)) {
 			res.Outcome = ForwardCanceled
 		}
 		var connect *forwardConnectError
@@ -291,11 +317,58 @@ func (e *Edge) forwardHA(w http.ResponseWriter, r *http.Request, host string, d 
 		w.WriteHeader(http.StatusBadGateway)
 	}
 	onResponse := func(resp *http.Response) {
+		// ModifyResponse sees final headers, including 101; 100/103 bypass it.
+		stopObservation()
 		res.Status = resp.StatusCode
 		res.Holder = resp.Header.Get(holderHeader)
+		if d.Kind == Holder && note != nil {
+			note(res)
+		}
 	}
 	e.hopTo(w, r, host, dial, ref, key, "forward", e.forwardTransport(dial), onError, onResponse)
 	return res
+}
+
+const holderHeaderSuspectAfter = 3 * time.Second
+
+// Observation never cancels the transport. Joining at final headers orders
+// their confirmation after any suspicion already being reported. Joining on
+// completion also covers proxy panics when a streaming client disconnects.
+func observeHolderHeaders(ctx context.Context, report func()) (context.Context, func()) {
+	connected := make(chan struct{})
+	var connectedOnce sync.Once
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) {
+		connectedOnce.Do(func() { close(connected) })
+	}})
+	stop, done := make(chan struct{}), make(chan struct{})
+	timer := time.NewTimer(holderHeaderSuspectAfter)
+	go func() {
+		defer close(done)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return
+		case <-stop:
+			return
+		case <-timer.C:
+		}
+		// Time spent waiting for a connection says nothing about the target.
+		select {
+		case <-ctx.Done():
+			return
+		case <-stop:
+			return
+		case <-connected:
+		}
+		if ctx.Err() == nil {
+			report()
+		}
+	}()
+	var stopOnce sync.Once
+	return ctx, func() {
+		stopOnce.Do(func() { close(stop) })
+		<-done
+	}
 }
 
 // answerHolderUnreachable is the answer to a request whose holder could not

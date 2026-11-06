@@ -13,23 +13,23 @@ func TestDecideAcquireTable(t *testing.T) {
 	self := Self{Ref: "a", IID: "i-a"}
 	exp := now.Add(-time.Minute)
 	other, mine := OwnerFor(Self{Ref: "b", IID: "i-b"}, 9, true), OwnerFor(self, 9, true)
-	yes := Proofs{SameBoxEmpty: func() (bool, error) { return true, nil }}
-	no := Proofs{SameBoxEmpty: func() (bool, error) { return false, nil }}
-	broken := Proofs{SameBoxEmpty: func() (bool, error) { return true, errors.New("cgroup unreadable") }}
-	terminated := Proofs{OwnerTerminated: func(string) (bool, error) { return true, nil }}
-	terminatedErr := Proofs{OwnerTerminated: func(string) (bool, error) { return true, errors.New("ec2 unreachable") }}
+	yes := Proofs{LocalEligible: func() bool { return true }, SameBoxEmpty: func() (bool, error) { return true, nil }}
+	no := Proofs{LocalEligible: func() bool { return true }, SameBoxEmpty: func() (bool, error) { return false, nil }}
+	broken := Proofs{LocalEligible: func() bool { return true }, SameBoxEmpty: func() (bool, error) { return true, errors.New("cgroup unreadable") }}
+	terminated := Proofs{LocalEligible: func() bool { return true }, OwnerTerminated: func(string) (bool, error) { return true, nil }}
+	terminatedErr := Proofs{LocalEligible: func() bool { return true }, OwnerTerminated: func(string) (bool, error) { return true, errors.New("ec2 unreachable") }}
 	noIIDOther := OwnerFor(Self{Ref: "c"}, 9, true)
 	for i, c := range []struct {
 		v    View
 		p    Proofs
 		want Action
 	}{
-		{View{Absent: true}, Proofs{}, ActCreate},
-		{View{Lock: Lock{ExpiresAt: exp, Owner: "ip-10-0-0-1:77"}}, Proofs{}, ActRefuse},
-		{View{Lock: Lock{Owner: "released/v1;ref=b;iid=i-b", Release: &Marker{Box: "b"}}}, Proofs{}, ActTake},
-		{View{Lock: Lock{ExpiresAt: now.Add(time.Minute), Owner: other}}, Proofs{}, ActHeld},
+		{View{Absent: true}, Proofs{LocalEligible: func() bool { return true }}, ActCreate},
+		{View{Lock: Lock{ExpiresAt: exp, Owner: "ip-10-0-0-1:77"}}, Proofs{LocalEligible: func() bool { return true }}, ActRefuse},
+		{View{Lock: Lock{Owner: "released/v1;ref=b;iid=i-b", Release: &Marker{Box: "b"}}}, Proofs{LocalEligible: func() bool { return true }}, ActTake},
+		{View{Lock: Lock{ExpiresAt: now.Add(time.Minute), Owner: other}}, Proofs{LocalEligible: func() bool { return true }}, ActHeld},
 		{View{Lock: Lock{ExpiresAt: exp, Owner: other}}, yes, ActRefuse},
-		{View{Lock: Lock{ExpiresAt: exp, Owner: mine}}, Proofs{}, ActRefuse},
+		{View{Lock: Lock{ExpiresAt: exp, Owner: mine}}, Proofs{LocalEligible: func() bool { return true }}, ActRefuse},
 		{View{Lock: Lock{ExpiresAt: exp, Owner: mine}}, yes, ActTake},
 		// Beyond the plan's table: a proof that says "not empty", or that
 		// fails, refuses; an unexpired lock of this very box is held; a
@@ -40,7 +40,7 @@ func TestDecideAcquireTable(t *testing.T) {
 		{View{Lock: Lock{ExpiresAt: now.Add(time.Minute), Owner: mine}}, yes, ActHeld},
 		{View{Lock: Lock{ExpiresAt: exp, Owner: OwnerFor(self, 9, false)}}, yes, ActRefuse},
 		{View{Lock: Lock{ExpiresAt: exp, Owner: "released/v1;ref=b"}}, yes, ActRefuse},
-		{View{Lock: Lock{ExpiresAt: exp, Owner: other}}, Proofs{}, ActRefuse},
+		{View{Lock: Lock{ExpiresAt: exp, Owner: other}}, Proofs{LocalEligible: func() bool { return true }}, ActRefuse},
 		// Another box's lock, EC2 confirming it terminated: taken only
 		// once expired; a failed confirmation or an iid-less owner refuses.
 		{View{Lock: Lock{ExpiresAt: exp, Owner: other}}, terminated, ActTake},
@@ -58,10 +58,10 @@ func TestDecideAcquireTable(t *testing.T) {
 		p    Proofs
 		want string
 	}{
-		{View{Lock: Lock{ExpiresAt: exp, Owner: "ip-10-0-0-1:77"}}, Proofs{}, ReasonLeftoverLock},
+		{View{Lock: Lock{ExpiresAt: exp, Owner: "ip-10-0-0-1:77"}}, Proofs{LocalEligible: func() bool { return true }}, ReasonLeftoverLock},
 		{View{Lock: Lock{ExpiresAt: exp, Owner: other}}, yes, ReasonOtherExpired},
-		{View{Lock: Lock{ExpiresAt: exp, Owner: mine}}, Proofs{}, ReasonSameBoxUnsure},
-		{View{Lock: Lock{ExpiresAt: now.Add(time.Minute), Owner: other}}, Proofs{}, other},
+		{View{Lock: Lock{ExpiresAt: exp, Owner: mine}}, Proofs{LocalEligible: func() bool { return true }}, ReasonSameBoxUnsure},
+		{View{Lock: Lock{ExpiresAt: now.Add(time.Minute), Owner: other}}, Proofs{LocalEligible: func() bool { return true }}, other},
 		{View{Lock: Lock{ExpiresAt: exp, Owner: other}}, terminated, ReasonTerminated},
 		{View{Lock: Lock{ExpiresAt: exp, Owner: mine}}, yes, ReasonSameBox},
 	} {
@@ -84,11 +84,11 @@ func TestDecideAcquireReasons(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	self := Self{Ref: "a", IID: "i-a"}
 	v := View{Lock: Lock{ExpiresAt: now.Add(-time.Minute), Owner: OwnerFor(Self{Ref: "b", IID: "i-b"}, 9, true)}}
-	d := DecideAcquire(v, self, now, Proofs{OwnerTerminated: func(string) (bool, error) { return true, nil }})
+	d := DecideAcquire(v, self, now, Proofs{LocalEligible: func() bool { return true }, OwnerTerminated: func(string) (bool, error) { return true, nil }})
 	if d.Action != ActTake || d.Reason != ReasonTerminated {
 		t.Fatalf("terminated take: %+v", d)
 	}
-	d = DecideAcquire(v, self, now, Proofs{OwnerTerminated: func(string) (bool, error) { return false, errors.New("throttled") }})
+	d = DecideAcquire(v, self, now, Proofs{LocalEligible: func() bool { return true }, OwnerTerminated: func(string) (bool, error) { return false, errors.New("throttled") }})
 	if d.Action != ActRefuse || d.Reason != ReasonOtherExpired+": throttled" {
 		t.Fatalf("proof error: %+v", d)
 	}
@@ -115,7 +115,7 @@ func TestDecideAcquireProofScope(t *testing.T) {
 	} {
 		var term []string
 		same := 0
-		p := Proofs{
+		p := Proofs{LocalEligible: func() bool { return true },
 			SameBoxEmpty:    func() (bool, error) { same++; return true, nil },
 			OwnerTerminated: func(iid string) (bool, error) { term = append(term, iid); return true, nil },
 		}
@@ -131,7 +131,7 @@ func TestDecideAcquireProofScope(t *testing.T) {
 func TestDecideAcquireStoppedOwnerIsNotTaken(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	v := View{Lock: Lock{ExpiresAt: now.Add(-time.Minute), Owner: OwnerFor(Self{Ref: "b", IID: "i-b"}, 9, true)}}
-	d := DecideAcquire(v, Self{Ref: "a", IID: "i-a"}, now, Proofs{OwnerTerminated: func(string) (bool, error) { return false, nil }})
+	d := DecideAcquire(v, Self{Ref: "a", IID: "i-a"}, now, Proofs{LocalEligible: func() bool { return true }, OwnerTerminated: func(string) (bool, error) { return false, nil }})
 	if d.Action != ActRefuse || d.Reason != ReasonOtherExpired {
 		t.Fatalf("%+v", d)
 	}

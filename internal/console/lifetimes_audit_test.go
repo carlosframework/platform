@@ -102,6 +102,7 @@ func TestNoUnjudgedRecordReads(t *testing.T) {
 // unjudgedReadPermitted is the pinned allowlist: the only functions, by
 // resolved symbol, in which a forbidden read may appear, each with why.
 var unjudgedReadPermitted = map[string]string{
+	"(*github.com/carlosframework/platform/internal/provision.ViewSnapshot).HAIngressRoutes": "routing-only snapshot: retains retired names as refusals; projects host, owner, pool and lifetime without a local path or provisioning authority; the receiver must match its own admitted route before serving",
 	// The judged readers themselves: under a nil judge each delegates to its
 	// unjudged sibling, which is the claims-on behaviour.
 	"github.com/carlosframework/platform/internal/provision.ReadRecordJudged":             "judged reader; a nil judge is GetRecordETag",

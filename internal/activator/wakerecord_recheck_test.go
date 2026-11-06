@@ -42,7 +42,7 @@ func TestAnExecGateRefusingDuringTheRecordStartsNothing(t *testing.T) {
 			if seam == "runExecGate" {
 				err = runExecGate(ctx)
 			} else {
-				err = (&ExecBackend{}).launchGate(ctx, "one.example.com")()
+				err = (&ExecBackend{ServedPools: eligibleSharedPools}).launchGate(ctx, "one.example.com")()
 			}
 			if !errors.Is(err, superseding) {
 				t.Fatalf("%s = %v, want the gate's refusal after the record", seam, err)

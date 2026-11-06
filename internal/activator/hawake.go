@@ -399,7 +399,12 @@ func (b *ExecBackend) acquireClassified(ctx context.Context, rt registry.Route) 
 		}
 	}
 
-	proofs := hafresh.Proofs{SameBoxEmpty: b.sameBoxEmpty(ctx, rt), OwnerTerminated: b.ownerTerminated(ctx, rt)}
+	proofs := hafresh.Proofs{
+		LocalEligible:   func() bool { return b.poolEligible(rt) },
+		SameBoxEmpty:    b.sameBoxEmpty(ctx, rt),
+		OwnerTerminated: b.ownerTerminated(ctx, rt),
+		ObserveRefusal:  b.observeHARefusal(ctx, rt),
+	}
 	if b.TerminationProofs != nil {
 		adapter := *b.TerminationProofs
 		adapter.Observe = func(iid string, gone bool, err error) { b.reportTakeover(ctx, rt, iid, gone, err) }
@@ -436,6 +441,9 @@ func (b *ExecBackend) haAcquired(host string) (haWake, bool) {
 // co-spawned sidecar, a seed): a layout change mid-life refuses the next
 // spawn instead of running it uncontained.
 func (b *ExecBackend) haSpawnGate(rt registry.Route) error {
+	if (rt.HA || rt.Provisioned) && !b.poolEligible(rt) {
+		return &errLeaseRefused{reason: hafresh.ReasonPoolIneligible}
+	}
 	if err := b.tenantStartRefusal(rt); err != nil {
 		return err
 	}

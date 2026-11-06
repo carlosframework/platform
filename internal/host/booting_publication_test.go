@@ -64,7 +64,7 @@ func TestAdmissionBootingKeepsLegacyRows(t *testing.T) {
 	}
 
 	svc := activator.New(activator.Config{}, nil, nil)
-	opt := wireAgentAdmission(a, svc, &activator.ExecBackend{}, nil)
+	opt := wireAgentAdmission(a, svc, &activator.ExecBackend{ServedPools: testSharedPoolEvidence}, nil)
 	e, err := edge.New(reg, svc)
 	if err != nil {
 		t.Fatal(err)

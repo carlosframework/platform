@@ -10,16 +10,19 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/alerting"
+	"github.com/carlosframework/platform/internal/hafresh"
 	"github.com/carlosframework/platform/internal/lease"
+	"github.com/carlosframework/platform/internal/registry"
 )
 
 const suspectHolderAfter = 10 * time.Minute
 const suspectHolderFresh = 5 * time.Minute
 
 type suspectHolder struct {
-	first, last time.Time
-	ownerIID    string
-	crossed     bool
+	expiresAt, last time.Time
+	ownerIID        string
+	generation      int64
+	crossed         bool
 }
 
 type suspectHolderState struct {
@@ -42,7 +45,37 @@ func (s *suspectHolderState) clear(host string) {
 	delete(s.hosts, host)
 }
 
-func (b *ExecBackend) note(host, ownerIID string, sameBox bool, now time.Time) {
+func (b *ExecBackend) observeHARefusal(ctx context.Context, rt registry.Route) func(hafresh.View, hafresh.Decision) {
+	if _, finalizer := ctx.Value(adoptionCauseKey{}).(string); finalizer {
+		return nil
+	}
+	return func(v hafresh.View, d hafresh.Decision) {
+		owner, ok := hafresh.ParseOwner(v.Lock.Owner)
+		if !ok || !owner.HA || owner.IID == "" || v.Absent || v.Lock.Release != nil {
+			return
+		}
+		if d.Action == hafresh.ActHeld {
+			b.suspectHolders.clear(rt.Host)
+			return
+		}
+		if d.Action != hafresh.ActRefuse {
+			return
+		}
+		sameBox := owner.IID == lease.CurrentSelf().IID
+		reason := hafresh.ReasonOtherExpired
+		if sameBox {
+			reason = hafresh.ReasonSameBoxUnsure
+		} else if b.OwnerTerminated == nil && b.TerminationProofs == nil {
+			return
+		}
+		if d.Reason != reason && !strings.HasPrefix(d.Reason, reason+": ") {
+			return
+		}
+		b.note(rt.Host, owner.IID, sameBox, v.Lock.ExpiresAt, v.Lock.Generation, b.suspectHolders.clock())
+	}
+}
+
+func (b *ExecBackend) note(host, ownerIID string, sameBox bool, expiresAt time.Time, generation int64, now time.Time) {
 	if ownerIID == "" {
 		return
 	}
@@ -62,12 +95,17 @@ func (b *ExecBackend) note(host, ownerIID string, sameBox bool, now time.Time) {
 			delete(s.paged, iid)
 		}
 	}
+	if expiresAt.IsZero() || !expiresAt.Before(now) {
+		delete(s.hosts, host)
+		s.mu.Unlock()
+		return
+	}
 	entry, seen := s.hosts[host]
-	if !seen || entry.ownerIID != ownerIID {
-		entry = suspectHolder{first: now, ownerIID: ownerIID}
+	if !seen || entry.ownerIID != ownerIID || entry.generation != generation || !entry.expiresAt.Equal(expiresAt) {
+		entry = suspectHolder{expiresAt: expiresAt, ownerIID: ownerIID, generation: generation}
 	}
 	entry.last = now
-	eligible := now.Sub(entry.first) >= suspectHolderAfter
+	eligible := now.Sub(entry.expiresAt) >= suspectHolderAfter
 	crossing := eligible && !entry.crossed
 	entry.crossed = entry.crossed || crossing
 	s.hosts[host] = entry
@@ -79,7 +117,7 @@ func (b *ExecBackend) note(host, ownerIID string, sameBox bool, now time.Time) {
 			}
 			s.paged[ownerIID] = now
 			for h, candidate := range s.hosts {
-				if candidate.ownerIID == ownerIID && now.Sub(candidate.first) >= suspectHolderAfter && now.Sub(candidate.last) < suspectHolderFresh {
+				if candidate.ownerIID == ownerIID && now.Sub(candidate.expiresAt) >= suspectHolderAfter && now.Sub(candidate.last) < suspectHolderFresh {
 					hosts = append(hosts, h)
 				}
 			}
@@ -120,7 +158,7 @@ func (b *ExecBackend) SuspectHolderHosts(now time.Time) int {
 	defer s.mu.Unlock()
 	n := 0
 	for _, entry := range s.hosts {
-		if now.Sub(entry.first) >= suspectHolderAfter && now.Sub(entry.last) < suspectHolderFresh {
+		if now.Sub(entry.expiresAt) >= suspectHolderAfter && now.Sub(entry.last) < suspectHolderFresh {
 			n++
 		}
 	}
@@ -130,6 +168,6 @@ func (b *ExecBackend) SuspectHolderHosts(now time.Time) int {
 const suspectHolderLog = "activator: ALERT %s: the host has been refused for over 10 minutes. Its lease belongs to instance %s, which is not confirmed terminated. (ha_suspect_holder)"
 const suspectHolderSameBoxLog = "activator: ALERT %s: the host has been refused for over 10 minutes. This box could not prove its earlier processes for it have stopped. (ha_suspect_holder_same_box)"
 const suspectHolderSubject = "Instance %s is holding hosts it does not serve."
-const suspectHolderBody = "Instance %s let its leases expire and is not confirmed terminated. These hosts have been down for over 10 minutes: %s. If the instance is in an Auto Scaling group, terminate it in its group. The hosts then move to a surviving box. If it is a fixed box, check its storage access and its agent first. This page repeats every hour while the hosts stay down. (ha_suspect_holder)"
+const suspectHolderBody = "Instance %s has an expired lease. EC2 has not confirmed that this instance terminated. The leases for these hosts expired at least 10 minutes ago: %s. If the instance is in an Auto Scaling group, terminate it in that group. If it is a fixed box, check its access to S3 and its agent first. This page repeats every hour while takeover remains refused. (ha_suspect_holder)"
 const suspectHolderSameBoxSubject = "Box %s cannot recover hosts after a restart."
-const suspectHolderSameBoxBody = "This box could not prove that its earlier processes for these hosts have stopped: %s. No other box may take them, so they have been down for over 10 minutes. If the box is in an Auto Scaling group, terminate it in its group. If it is a fixed box, check the agent's startup sweep and cgroup delegation. This page repeats every hour while the hosts stay down. (ha_suspect_holder_same_box)"
+const suspectHolderSameBoxBody = "This box could not prove that its earlier processes for these hosts have stopped: %s. Their leases expired at least 10 minutes ago. No other box may take them without proof. If this box is in an Auto Scaling group, terminate it in that group. If it is a fixed box, check the agent's startup sweep and cgroup delegation. This page repeats every hour while takeover remains refused. (ha_suspect_holder_same_box)"

@@ -116,7 +116,7 @@ Each is the author's or the coordinator's. Paul can overturn any of them.
 
 ## 3. Model
 
-Every box in a region adopts every tenant host record of its region, as today (`internal/provision/reconcile.go:443-457`), except records the serving boxes must not run (§6.1). An instance has no home box. It runs on whichever box holds its Litestream lease, and only there. A box that receives a request for a host it is not running either takes the lease and wakes the host, or forwards the request once to the box that holds it. A cold wake goes where the release marker proves a reusable copy, or else to the roomiest eligible box. A graceful sleep leaves a release marker in the lease object, naming the box and the exact state it released. Only that box, with that state untouched, may reuse its local copy. Every other wake restores from S3 into a clean tree. Another box may take a lease only from a release marker, or from an owner EC2 has confirmed terminated. Expiry alone is never enough. A hung box therefore keeps its instances down until its group terminates it. A sleeping instance's timers stay in the local registry of the box that released it, as today. When that box leaves, one scan of the region's locks imports them elsewhere from the wake state in S3.
+Every box in a region adopts the tenant host records of its region whose pools the box serves, as today (`internal/provision/reconcile.go:443-457`), except records the serving boxes must not run (§6.1). An instance has no home box. It runs on whichever box holds its Litestream lease, and only there. A box that receives a request for a host it is not running either takes the lease and wakes the host, or forwards the request once to the box that holds it. A cold wake goes where the release marker proves a reusable copy, or else to the roomiest eligible box. A graceful sleep leaves a release marker in the lease object, naming the box and the exact state it released. Only that box, with that state untouched, may reuse its local copy. Every other wake restores from S3 into a clean tree. Another box may take a lease only from a release marker, or from an owner EC2 has confirmed terminated. Expiry alone is never enough. A hung box therefore keeps its instances down until its group terminates it. A sleeping instance's timers stay in the local registry of the box that released it, as today. When that box leaves, one scan of the region's locks imports them elsewhere from the wake state in S3.
 
 ### 3.1 Invariants
 
@@ -124,7 +124,7 @@ Each invariant is enforced in one place and checked by the seeded N-box simulati
 
 | # | Invariant | Enforced only in | Checked by |
 |---|---|---|---|
-| I1 | **Single writer.** At most one box runs an instance. Another box acquires its lease only from a release marker written by the previous holder, or after EC2 confirms the owner terminated. A box re-takes its own expired lease only with a cgroup-empty proof. | The HA acquire, one function (§9.4). | Sim I1 and I3. Mutations: expiry authorizes; `shutting-down` accepted; same-box without proof. |
+| I1 | **Single writer.** At most one box runs an instance. A box must serve the instance's pool before it may acquire its lease; §6.2 and §6.3 apply within this precondition. Another box acquires its lease only from a release marker written by the previous holder, or after EC2 confirms the owner terminated. A box re-takes its own expired lease only with a cgroup-empty proof. | The HA acquire, one function (§9.4). | Sim I1 and I3. Mutations: expiry authorizes; `shutting-down` accepted; same-box without proof. |
 | I2 | **Positive-proof local copy.** A box uses a local DB or files only when a clean release marker names it, its lifetime matches, the publish was complete, and the local state is unchanged since. The only other path that publishes local state is the one-time migration (§8.4), under its own three conditions. | The keep decision, one function (§5.3), and the migration gate (§8.4). | Sim I2 and I8. Mutations: keep without a marker; keep after an incomplete publish; migrate with two copies. |
 | I3 | **Duty coverage.** An instance's duties run from the local registry of the box that holds its lease, or of the box that released or adopted it. When a box leaves, every host it held or released has its wake state imported by a live box. The loss is bounded by the ~1 s wake-state sync (N-HA5), as H3 states it for files. | The import function, one place, called by the termination scan and by drain completion (§7.4). | Sim I6. Mutations: skip the scan; match owners but not releasers; delete the edges file before the scan finishes. Witness: a box dies before any wake-state sync of a new timer. |
 | I4 | **Failover bound.** A terminated or hung box's instances serve again within §9.8's bound. | Not by prose: the drills are G2's acceptance gate (§19, §21.2). | Dev drills, timed. Sim I5 for the logic. Witness: a hang just after first service reached by direct backhaul. |
@@ -227,6 +227,12 @@ The batched and daily classes keep their 5-minute and 24-hour sync intervals (`a
 
 ### 6.1 What serving boxes run (astra-1.11)
 
+Pool membership is a tenancy boundary: a box may host only instances in pools it serves. An ingress box outside the host's pool forwards to an eligible peer or refuses the request; it never hosts the instance. The decisions in §6.2 and §6.3 apply within this boundary, including A20's low-headroom fallback and N-HA7's switch-off fallback. Local configuration supplies this membership through `ReconcileConfig.ServedPools()` and `PoolEvidence.Serves`: unconfigured pools mean only the shared pool (`""`), while invalid-only configuration means no pools. Missing or malformed remote pool evidence does not grant membership.
+
+Ingress forwarding survives deletion of the local registry row. The existing record-view refresh publishes routing metadata for valid HA instance records in this region. With the change index off, the existing instance scan supplies the same projection before its pool filter. The projection contains no local path or provisioning authority. A failed refresh retains known names as unavailable; a complete deletion removes them. Existing name, retirement, hold and import decisions still apply before forwarding.
+
+Custom aliases must agree with the primary record's owner, target and lifetime through the existing name resolver. Regional names use the accepted target from the existing alias pass, held in memory and checked against this region's record projection. An ineligible ingress forwards once or refuses; a verified receiver serves only through its own eligible local row. A foreign-region target never causes a lock read in the ingress box's data bucket. This adds no wire field or poll.
+
 A box with role `serve` in an HA region never routes locally:
 - a record carrying `Unit` (copied by `RouteFor`, `reconcile.go:478-483`);
 - a platform record;
@@ -237,7 +243,7 @@ Those records are not minted there, so a request for one misses locally and is b
 ### 6.2 The invariant and the decision
 
 An awake instance runs only on its lease holder. At box A, for a request to tenant host H:
-1. **Awake or waking on A:** serve.
+1. **Healthy, eligible and awake or waking on A:** serve.
 2. **A's holder cache names B in view(H's region):** forward to B.
 3. **Otherwise A runs the HA acquire (§9.4)**, if A would wake H here (§6.3). If A would not, it runs `LockState`, one GET (`lockstate.go:47-79`).
 4. **The outcome:**

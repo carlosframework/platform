@@ -4,13 +4,22 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/ec2"
+	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	"github.com/carlosframework/platform/internal/boxid"
+	"github.com/carlosframework/platform/internal/boxid/boxidtest"
 	"github.com/carlosframework/platform/internal/hafresh"
+	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/termfence"
 )
 
 // Region HA P1b-1: a born-HA host whose holder box is terminated, and
@@ -167,4 +176,87 @@ func TestNoTakeoverWithoutTheOracle(t *testing.T) {
 	if lockWrites(t, b, rt) != 0 || !bytes.Equal(lockBodyOf(b, rt), body) {
 		t.Fatal("the refused wake wrote the lock")
 	}
+}
+
+type takeoverDiagnosticEC2 struct {
+	calls int
+	state ec2types.InstanceStateName
+}
+
+func (a *takeoverDiagnosticEC2) DescribeInstances(_ context.Context, in *ec2.DescribeInstancesInput, _ ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error) {
+	a.calls++
+	return &ec2.DescribeInstancesOutput{Reservations: []ec2types.Reservation{{OwnerId: aws.String("111122223333"), Instances: []ec2types.Instance{{InstanceId: aws.String(in.InstanceIds[0]), State: &ec2types.InstanceState{Name: a.state}}}}}}, nil
+}
+
+func TestTakeoverLiveOwnerDiagnostic(t *testing.T) {
+	t.Run("legacy boolean", func(t *testing.T) {
+		logs := captureLog(t)
+		b, rt, body := takeoverBackend(t, time.Now().Add(-time.Minute), &terminatedOracle{})
+		for range 3 {
+			held, err := b.Acquire(t.Context(), rt)
+			if held != nil || err == nil {
+				t.Fatalf("held=%v err=%v", held, err)
+			}
+		}
+		if !strings.Contains(logs.String(), "not terminated") || strings.Contains(logs.String(), "still running") || strings.Contains(logs.String(), "EC2 did not answer") {
+			t.Fatalf("legacy diagnostic: %s", logs)
+		}
+		if strings.Count(logs.String(), "activator: ALERT") != 1 || lockWrites(t, b, rt) != 0 || !bytes.Equal(lockBodyOf(b, rt), body) {
+			t.Fatalf("refusal/throttle: %s", logs)
+		}
+	})
+	t.Run("proof cache", func(t *testing.T) {
+		logs := captureLog(t)
+		b, rt := haBackend(t, "shop.example.com")
+		me := hafresh.Self{Ref: "a", IID: "i-0123456789abcdef0", Account: "111122223333", Region: "eu-west-1"}
+		lease.SetSelf(me)
+		b.Cfg.Region = me.Region
+		iid := "i-1123456789abcdef0"
+		signer := boxidtest.NewSigner(t)
+		_, raw := signer.Record(t, "b", me.Account, me.Region, iid)
+		binding, err := termfence.VerifyProofIdentity(boxid.Verifier{Account: me.Account, Certs: signer.Certs()}, raw, boxid.Expect{Box: "b", AWSRegion: me.Region, TofuInstanceID: iid}, b.Cfg.Bucket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		at := time.Now()
+		now := func() time.Time { return at }
+		api := &takeoverDiagnosticEC2{state: ec2types.InstanceStateNameRunning}
+		confirmer := &termfence.Confirmer{Now: now, Self: func() boxid.Cloud {
+			return boxid.Cloud{Provider: "aws", Account: me.Account, Region: me.Region, InstanceID: me.IID}
+		}, API: func(context.Context, string) (termfence.EC2, error) { return api, nil }, Logf: func(string, ...any) {}}
+		b.TerminationProofs = &lease.TerminationProofAdapter{Cache: &termfence.ProofCache{Now: now}, Confirmer: confirmer, Resolve: func(context.Context, string, string) (termfence.ProofIdentity, error) { return binding, nil }, Lifetime: func(context.Context, string, string, string) (string, error) { return haFixOf(b).lifetime, nil }}
+		body := leaseBody(t, hafresh.OwnerFor(hafresh.Self{Ref: "b", IID: iid}, 7, true), at.Add(-time.Minute))
+		putLockFor(t, b, rt, body)
+		for range 3 {
+			held, err := b.Acquire(t.Context(), rt)
+			if held != nil || err == nil {
+				t.Fatalf("held=%v err=%v", held, err)
+			}
+		}
+		if api.calls != 1 || strings.Count(logs.String(), "EC2 says "+iid+" is still running") != 1 || !strings.Contains(logs.String(), "ha_owner_not_terminated") || strings.Contains(logs.String(), "EC2 did not answer") {
+			t.Fatalf("calls=%d logs=%s", api.calls, logs)
+		}
+		at = at.Add(termfence.ConfirmNegativeTTL)
+		api.state = ec2types.InstanceStateNameStopped
+		b.takeover.mu.Lock()
+		b.takeover.alarmed[rt.Host] = time.Now().Add(-takeoverAlarmEvery)
+		b.takeover.mu.Unlock()
+		held, err := b.Acquire(t.Context(), rt)
+		if held != nil || err == nil || api.calls != 2 || !strings.Contains(logs.String(), "stopped") || strings.Count(logs.String(), "activator: ALERT") != 2 {
+			t.Fatalf("re-observation: held=%v err=%v calls=%d logs=%s", held, err, api.calls, logs)
+		}
+		if !bytes.Equal(lockBodyOf(b, rt), body) {
+			t.Fatal("refusal changed lease")
+		}
+		w := httptest.NewRecorder()
+		(&Service{}).serveWakeError(w, httptest.NewRequest("GET", "/", nil), rt, err)
+		if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") != "10" || strings.Contains(w.Body.String(), "ha_owner_not_terminated") || strings.Contains(w.Body.String(), "EC2") {
+			t.Fatalf("HTTP refusal exposed diagnostic: status=%d body=%s", w.Code, w.Body.String())
+		}
+		for _, request := range haFixOf(b).fx.Requests() {
+			if strings.HasPrefix(request, "PUT ") {
+				t.Fatal("refusal wrote proof or lease:", request)
+			}
+		}
+	})
 }

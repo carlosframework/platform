@@ -1,0 +1,17 @@
+locals {
+  alert_publish_topic_arns = setunion(var.alert_publish_topic_arns, toset(aws_sns_topic.alerts[*].arn))
+}
+
+resource "aws_iam_role_policy" "alert_publish" {
+  count = var.alerts_email != "" || length(var.alert_publish_topic_arns) > 0 ? 1 : 0
+  name  = "${var.iam_name}-alert-publish"
+  role  = aws_iam_role.host.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["sns:Publish"]
+      Resource = sort(tolist(local.alert_publish_topic_arns))
+    }]
+  })
+}

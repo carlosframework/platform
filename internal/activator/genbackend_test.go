@@ -241,7 +241,7 @@ func TestExecBackendStartStagedClearsALeftoverCanonicalLink(t *testing.T) {
 // the column still wins over the live tier.
 func TestGenTierPrefersTheSizeColumnOverTheBuild(t *testing.T) {
 	t.Parallel()
-	b := &ExecBackend{
+	b := &ExecBackend{ServedPools: eligibleSharedPools,
 		Tier:   func(registry.Route) cgroup.Limit { return cgroup.TierChildren },
 		TierOf: func(registry.Route, string) cgroup.Limit { return cgroup.TierDefault },
 	}

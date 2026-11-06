@@ -89,7 +89,7 @@ func departureArmFixtureBucket(t *testing.T, bucket string) (departureArm, *depa
 	}}
 	env := map[string]string{"CARLOS_REGION_HA": "true", "CARLOS_DEPLOYMENT_BUCKET": "deployment-in-us-east-1", departureBindingsEnv: `{"dead":"i-1123456789abcdef0"}`}
 	cfg := activator.Config{Bucket: bucket, Region: "eu-west-1", Prefix: "instances"}
-	return departureArm{Getenv: func(k string) string { return env[k] }, Registry: reg, Service: &activator.Service{}, Backend: &activator.ExecBackend{Cfg: cfg}, Confirmer: confirmer, Inventory: &provision.DepartureInventory{}, OpenStore: func(context.Context) (release.Store, error) { return store, nil }, MakeQueue: func(context.Context) (hadeparture.Queue, error) { return &departureEmptyQueue{}, nil }, ProofStore: func(_ context.Context, b, r string) (termfence.ProofStore, error) {
+	return departureArm{Getenv: func(k string) string { return env[k] }, Registry: reg, Service: &activator.Service{}, Backend: &activator.ExecBackend{ServedPools: (provision.ReconcileConfig{}).ServedPools, Cfg: cfg}, Confirmer: confirmer, Inventory: &provision.DepartureInventory{}, OpenStore: func(context.Context) (release.Store, error) { return store, nil }, MakeQueue: func(context.Context) (hadeparture.Queue, error) { return &departureEmptyQueue{}, nil }, ProofStore: func(_ context.Context, b, r string) (termfence.ProofStore, error) {
 		if b != cfg.Bucket || r != cfg.Region {
 			t.Errorf("proof scope %s %s", b, r)
 		}
@@ -261,7 +261,7 @@ func TestTerminationProductionLifetimeIncompleteInventory(t *testing.T) {
 	for _, life := range []string{"wrong", "life"} {
 		body, _ := json.Marshal(hafresh.Lock{Generation: 1, Owner: hafresh.OwnerFor(hafresh.Self{Ref: "dead", IID: o.Box.InstanceID}, 1, true), ExpiresAt: time.Now().Add(-time.Hour)})
 		fx.PutLock("instances/shop.example.com", body)
-		held, e := lease.AcquireHA(lease.WithTerminationProof(ctx, a.Backend.TerminationProofs), fx.Bucket, "instances/shop.example.com", a.Self.Scope.CloudRegion, hafresh.Marker{Lifetime: life}, hafresh.Proofs{})
+		held, e := lease.AcquireHA(lease.WithTerminationProof(ctx, a.Backend.TerminationProofs), fx.Bucket, "instances/shop.example.com", a.Self.Scope.CloudRegion, hafresh.Marker{Lifetime: life}, hafresh.Proofs{LocalEligible: func() bool { return true }})
 		if life == "wrong" {
 			if e == nil {
 				_ = held.Release(ctx)
@@ -606,7 +606,7 @@ func TestTerminationUnboundFixedPeerFallback(t *testing.T) {
 	}
 	body, _ := json.Marshal(hafresh.Lock{Generation: 1, Owner: hafresh.OwnerFor(hafresh.Self{Ref: "dead", IID: "i-1123456789abcdef0"}, 1, true), ExpiresAt: time.Now().Add(-time.Hour)})
 	fx.PutLock("instances/shop.example.com", body)
-	held, err := lease.AcquireHA(lease.WithTerminationProof(ctx, a.Backend.TerminationProofs), fx.Bucket, "instances/shop.example.com", a.Self.Scope.CloudRegion, hafresh.Marker{Lifetime: "life"}, hafresh.Proofs{OwnerTerminated: func(iid string) (bool, error) { return a.Backend.OwnerTerminated(ctx, iid) }})
+	held, err := lease.AcquireHA(lease.WithTerminationProof(ctx, a.Backend.TerminationProofs), fx.Bucket, "instances/shop.example.com", a.Self.Scope.CloudRegion, hafresh.Marker{Lifetime: "life"}, hafresh.Proofs{LocalEligible: func() bool { return true }, OwnerTerminated: func(iid string) (bool, error) { return a.Backend.OwnerTerminated(ctx, iid) }})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -19,7 +19,7 @@ import (
 func TestEnsureClaimAdminTokenSyncsAPresentKeyBeforeItAnswers(t *testing.T) {
 	probe := probeInstanceKeySync(t)
 	const host = "claim-key.example"
-	b := &ExecBackend{DataDir: t.TempDir()}
+	b := &ExecBackend{ServedPools: eligibleSharedPools, DataDir: t.TempDir()}
 	rt := registry.Route{Host: host, Socket: "/run/carlos/claim-key.sock", DBPath: "/data/claim-key.db"}
 	envPath := filepath.Join(b.DataDir, host+".env")
 	body := "CARLOS_ADMIN_TOKEN=" + strings.Repeat("d", 64) + "\n" + InstanceKeyVar + "=" + strings.Repeat("A", 43) + "=\n"
@@ -64,7 +64,7 @@ func TestEnsureClaimAdminTokenSyncsAPresentKeyBeforeItAnswers(t *testing.T) {
 // authorizer, and no file created.
 func TestEnsureClaimAdminTokenProceedsWithNoOwnEnvFileWhenConfigSuppliesBoth(t *testing.T) {
 	const host = "claim-cfg.example"
-	b := &ExecBackend{DataDir: t.TempDir()}
+	b := &ExecBackend{ServedPools: eligibleSharedPools, DataDir: t.TempDir()}
 	rt := registry.Route{Host: host, Socket: "/run/carlos/claim-cfg.sock", DBPath: "/data/claim-cfg.db"}
 	cfg := "CARLOS_ADMIN_TOKEN=" + strings.Repeat("d", 64) + "\n" + InstanceKeyVar + "=configured\n"
 	if err := os.WriteFile(filepath.Join(b.DataDir, host+".config.env"), []byte(cfg), 0o600); err != nil {
@@ -87,7 +87,7 @@ func TestEnsureClaimAdminTokenProceedsWithNoOwnEnvFileWhenConfigSuppliesBoth(t *
 // function has always promised.
 func TestEnsureClaimAdminTokenMintsOnlyTheKeyWhenConfigSuppliesTheToken(t *testing.T) {
 	const host = "claim-cfgtok.example"
-	b := &ExecBackend{DataDir: t.TempDir()}
+	b := &ExecBackend{ServedPools: eligibleSharedPools, DataDir: t.TempDir()}
 	rt := registry.Route{Host: host, Socket: "/run/carlos/claim-cfgtok.sock", DBPath: "/data/claim-cfgtok.db"}
 	tok := strings.Repeat("d", 64)
 	if err := os.WriteFile(filepath.Join(b.DataDir, host+".config.env"), []byte("CARLOS_ADMIN_TOKEN="+tok+"\n"), 0o600); err != nil {

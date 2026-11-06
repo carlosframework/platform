@@ -210,6 +210,13 @@ func (a *Service) releaseHAClean(ctx context.Context, e *actEntry) error {
 	// The marker's PUT gets its own budget too, as Close's release does:
 	// a final sync that ran long must not leave it a dead context.
 	mctx, mcancel := context.WithTimeout(context.WithoutCancel(ctx), haMarkerBudget)
+	a.mu.Lock()
+	if haUnexpectedLoss(e, servingError(e)) {
+		a.latchHALossLocked(e)
+	}
+	// After this point ErrSpent is the normal marker release's own result.
+	e.haReleasing = true
+	a.mu.Unlock()
 	merr := hr.ReleaseMarker(mctx, m)
 	mcancel()
 	if merr == nil {

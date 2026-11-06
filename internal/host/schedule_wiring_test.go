@@ -252,7 +252,7 @@ func TestScheduleTokenErrorCarriesNoAbsolutePath(t *testing.T) {
 func escrowedTickBox(t *testing.T, dd string, reg *registry.Registry, store release.Store, key *ecdh.PrivateKey) *activator.Service {
 	t.Helper()
 	cfg := activator.Config{Bucket: "hib", Idle: time.Hour}
-	eb := &activator.ExecBackend{Cfg: cfg, OptDir: t.TempDir(), DataDir: dd, FilesStore: store, EscrowKey: key, Registry: reg}
+	eb := &activator.ExecBackend{ServedPools: testSharedPoolEvidence, Cfg: cfg, OptDir: t.TempDir(), DataDir: dd, FilesStore: store, EscrowKey: key, Registry: reg}
 	return activator.New(cfg, &activator.SplitBackend{Exec: eb, Unit: &activator.UnitBackend{OptDir: t.TempDir()}}, reg)
 }
 

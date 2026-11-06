@@ -133,7 +133,7 @@ func TestClaimBoundSnapshotCarriesTheSizeColumn(t *testing.T) {
 	}
 	unit := &hostbox.UnitLaunchInputs{Unit: "console.service", Addr: "127.0.0.1:9000", DBPath: filepath.Join(provision.InstanceDir("/data", host), "app.db"), Program: strings.Repeat("ab", 32)}
 	read := func(context.Context, registry.Route) (*hostbox.UnitLaunchInputs, error) { return unit, nil }
-	backend := &activator.ExecBackend{OptDir: opt, Tier: func(registry.Route) cgroup.Limit { return cgroup.TierChildren }}
+	backend := &activator.ExecBackend{ServedPools: testSharedPoolEvidence, OptDir: opt, Tier: func(registry.Route) cgroup.Limit { return cgroup.TierChildren }}
 	xlarge, _ := cgroup.SizeByName("xlarge")
 	for _, c := range []struct {
 		size string

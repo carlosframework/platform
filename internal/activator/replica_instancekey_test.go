@@ -401,7 +401,7 @@ func TestReplicaGateNamesWhyItRefused(t *testing.T) {
 		}, "the bucket's configuration could not be read: bucket unreachable"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			b := &ExecBackend{DataDir: t.TempDir(), ReplicaHomeKeys: tc.homes, ConfiguredKey: tc.bucket}
+			b := &ExecBackend{ServedPools: eligibleSharedPools, DataDir: t.TempDir(), ReplicaHomeKeys: tc.homes, ConfiguredKey: tc.bucket}
 			err := b.replicaKeyGate(rt, env, instancekey.LayerConfig, false)
 			if !errors.Is(err, ErrReplicaKey) || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("gate = %v; want ErrReplicaKey naming %q", err, tc.want)
@@ -417,7 +417,7 @@ func TestReplicaGateNamesWhyItRefused(t *testing.T) {
 // fixed reason.
 func TestReplicaGateLogsARefusalOncePerHostAndReason(t *testing.T) {
 	buf := captureLog(t)
-	b := &ExecBackend{DataDir: t.TempDir()}
+	b := &ExecBackend{ServedPools: eligibleSharedPools, DataDir: t.TempDir()}
 	rt := registry.Route{Host: "ratelimit-au.example.com", Kind: "instance", Replica: true}
 	for i := 0; i < 3; i++ {
 		if err := b.replicaKeyGate(rt, map[string]string{}, instancekey.LayerNone, false); !errors.Is(err, ErrReplicaKey) {

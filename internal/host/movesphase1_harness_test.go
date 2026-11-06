@@ -566,7 +566,7 @@ func newPhase1Harness(t *testing.T, opts ...p1Option) *phase1Harness {
 	h.cfg.SecretsKey, h.cfg.SecretsPriv, h.cfg.SecretsPub = privB64, priv, priv.PublicKey()
 	h.cfg.LaunchEnv = func(string) (map[string]string, map[string]bool, error) { return h.env, nil, nil }
 	if h.realEnv {
-		src := &activator.ExecBackend{DataDir: h.cfg.DataDir, Region: h.src}
+		src := &activator.ExecBackend{ServedPools: testSharedPoolEvidence, DataDir: h.cfg.DataDir, Region: h.src}
 		h.cfg.LaunchEnv = func(string) (map[string]string, map[string]bool, error) {
 			env, instance, _, err := src.LaunchLayers(h.route)
 			return env, instance, err

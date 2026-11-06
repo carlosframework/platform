@@ -124,16 +124,35 @@ var _ edge.HAForwarderFromMemory = (*Service)(nil)
 // forwardTarget is ForwardTarget; with memoryOnly, a holder-cache miss
 // answers ok false instead of reading the lock.
 func (a *Service) forwardTarget(ctx context.Context, rt registry.Route, snapshot func() boxchoice.WakeSnapshot, memoryOnly bool) (edge.ForwardDecision, bool) {
+	eligible := a.LocalEligible(rt)
+	a.mu.Lock()
+	refusal := a.haLeaseRefusalLocked(rt)
+	e := a.entries[rt.Host]
+	here := eligible && samePoolRoute(e, rt) && !e.retired && !e.probeHeld && e.err == nil && a.fences[rt.Host] == 0 && !a.shuttingDown && (e.state == actWaking || (e.state == actAwake && e.proc != nil && !e.proc.Exited() && servingError(e) == nil))
+	// Health can fail between the first check and the shortcut's own read.
+	if !here && refusal == nil {
+		refusal = a.haLeaseRefusalLocked(rt)
+	}
+	l := a.haLoss.hosts[rt.Host]
+	foreign := l != nil && l.foreign
+	a.mu.Unlock()
+	if refusal != nil {
+		a.retryHALostHost(rt)
+		if foreign {
+			if resolved, ok := a.holders.peek(rt.Host); ok && resolved.Ref != "" && !resolved.Refuse {
+				token, _ := a.peers.holderToken(resolved.Ref, a.holders.clock())
+				return edge.ForwardDecision{Ref: resolved.Ref, Gen: resolved.Gen, PeerGen: token}, true
+			}
+		}
+		return edge.ForwardDecision{Unavailable: true}, true
+	}
 	if !rt.HA {
-		return edge.ForwardDecision{}, true
+		return edge.ForwardDecision{Unavailable: !eligible}, true
 	}
 	r := holderReaderFor(a.backend, rt)
 	if r == nil {
-		return edge.ForwardDecision{}, true
+		return edge.ForwardDecision{Unavailable: !eligible}, true
 	}
-	a.mu.Lock()
-	here := a.entries[rt.Host] != nil
-	a.mu.Unlock()
 	if here {
 		return edge.ForwardDecision{}, true
 	}
@@ -187,7 +206,7 @@ func (a *Service) decideForward(rt registry.Route, r holderLockReader, resolved 
 	// cannot turn a selected peer suspect between the rule and admission.
 	a.peers.mu.Lock()
 	pv := a.peers.snapshotForLocked(now, s.Serving)
-	d := DecidePlacement(rt, r.self(), resolved.View, s, pv, now)
+	d := DecidePlacement(rt, r.self(), resolved.View, s, a.LocalEligible(rt), pv, now)
 	var token uint64
 	if (d.Kind == Recovery || d.Kind == Place) && d.Ref != s.Self {
 		token, _ = a.peers.beginLocked(d.Ref, now)
@@ -209,7 +228,7 @@ func (a *Service) decideForward(rt registry.Route, r holderLockReader, resolved 
 	if gen == 0 {
 		// A concurrent observation or acquire won. This loser may return
 		// 503 when local service is denied; log that final rule decision.
-		fallback := DecidePlacement(rt, r.self(), nil, s, pv, now)
+		fallback := DecidePlacement(rt, r.self(), nil, s, a.LocalEligible(rt), pv, now)
 		a.observePlacement(rt.Host, fallback, s, nil, now)
 		return edge.ForwardDecision{Unavailable: fallback.Kind == Refuse}
 	}
@@ -235,19 +254,23 @@ func otherHolder(v hafresh.View, self hafresh.Self, now time.Time) string {
 // NoteForward follows a forward's outcome for host: a named box out of
 // view, an answer of "none", and a 503 that names nobody drop the entry; an
 // answer naming a box sets it, unless the box is this one, which drops it
-// (this box is never forwarded to). A box that could not be connected to
+// (this box is never forwarded to). An unreachable or silent holder
 // is suspect for holderSuspectTTL, unless the forward's generation is
 // older than the entry's; any other answer from a box clears a suspect
 // entry: that box is the holder.
 func (a *Service) NoteForward(host string, res edge.ForwardResult) {
+	if res.Outcome == edge.ForwardCanceled {
+		return
+	}
 	self, _ := boxSelfRef(a.backend)
 	accepted := false
 	note := func() {
 		peerResult := res
-		if res.Kind == edge.Holder && res.Outcome == edge.ForwardUnreachable {
+		if res.Kind == edge.Holder && (res.Outcome == edge.ForwardUnreachable || res.Outcome == edge.ForwardSilent) {
 			// N-HA15: a release found by the suspect re-read must not send
 			// placement back to this failed box. Reuse N-HA12's classifier.
 			peerResult.Kind = edge.Placement
+			peerResult.Outcome = edge.ForwardUnreachable
 		}
 		a.peers.note(peerResult, a.holders.clock())
 		accepted = true
@@ -257,8 +280,16 @@ func (a *Service) NoteForward(host string, res edge.ForwardResult) {
 		// entry was dropped. Keep this check and the note under the service
 		// mutex so a new wake cannot enter between them.
 		a.mu.Lock()
+		entry := a.entries[host]
+		var rt registry.Route
+		if entry != nil {
+			rt = entry.route
+		}
+		a.mu.Unlock()
+		eligible := entry != nil && a.LocalEligible(rt)
+		a.mu.Lock()
 		defer a.mu.Unlock()
-		if a.entries[host] == nil {
+		if a.entries[host] == entry && (!eligible || entry == nil) {
 			a.holders.hintResult(host, self, res, note)
 		}
 		return
@@ -308,4 +339,21 @@ func noteNoHolder(w http.ResponseWriter, r *http.Request, rt registry.Route, err
 // diagnostic: r is a verified hop for an HA route, and was not cancelled.
 func forwardedHA(r *http.Request, rt registry.Route, err error) bool {
 	return rt.HA && forwardedHop(r) && !errors.Is(err, context.Canceled)
+}
+
+// LocalEligible reads the configured pool boundary, independently of peer evidence.
+func (a *Service) LocalEligible(rt registry.Route) bool {
+	if !rt.HA && !rt.Provisioned {
+		return true
+	}
+	if gate, ok := a.backend.(interface{ poolEligible(registry.Route) bool }); ok {
+		return gate.poolEligible(rt)
+	}
+	return true
+}
+
+const reasonRouteIdentityChanged = "ha_route_identity_changed"
+
+func samePoolRoute(e *actEntry, rt registry.Route) bool {
+	return e != nil && e.route.Host == rt.Host && e.route.Account == rt.Account && e.route.App == rt.App && e.route.Pool == rt.Pool && e.route.Region == rt.Region && e.route.Incarnation == rt.Incarnation && e.route.ServingSeq == rt.ServingSeq
 }

@@ -85,7 +85,7 @@ func TestDemoDatabaseSurvivesLocalRestart(t *testing.T) {
 	}
 	// Separate backends model sleep/wake, an agent restart and a binary update.
 	for i := 0; i < 3; i++ {
-		next := &ExecBackend{Cfg: b.Cfg, DataDir: b.DataDir, OptDir: b.OptDir, FilesStore: spy}
+		next := &ExecBackend{ServedPools: eligibleSharedPools, Cfg: b.Cfg, DataDir: b.DataDir, OptDir: b.OptDir, FilesStore: spy}
 		rt.Version = "v2"
 		if fresh, err = next.Restore(ctx, rt); err != nil || fresh {
 			t.Fatalf("restart %d: fresh=%v err=%v", i, fresh, err)
@@ -608,7 +608,7 @@ func TestDemoDatabaseInitializationRetry(t *testing.T) {
 				t.Errorf("pending initialization lost: %v", err)
 			}
 			// A new backend has no attempt-local memory from the failed boot.
-			next := &ExecBackend{Cfg: b.Cfg, DataDir: b.DataDir, OptDir: b.OptDir, FilesStore: store}
+			next := &ExecBackend{ServedPools: eligibleSharedPools, Cfg: b.Cfg, DataDir: b.DataDir, OptDir: b.OptDir, FilesStore: store}
 			fresh, err := next.Restore(ctx, rt)
 			if err != nil || !fresh {
 				t.Fatalf("retry: fresh=%v err=%v", fresh, err)

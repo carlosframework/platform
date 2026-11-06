@@ -25,6 +25,49 @@ def plan(*resources):
 
 
 class GateTests(unittest.TestCase):
+    def test_alert_publish_disposable(self):
+        address = GROUP + 'aws_iam_role_policy.alert_publish[0]'
+        values = {'name': 'carlos-dev-ie-group-alert-publish', 'role': 'carlos-dev-ie-group',
+                  'policy': json.dumps({'Version': '2012-10-17', 'Statement': [{
+                      'Effect': 'Allow', 'Action': ['sns:Publish'],
+                      'Resource': ['arn:aws:sns:eu-west-1:123456789012:carlos-dev-ie-group-alerts']}]})}
+        creation = self.fixture('tofu-1.12-group-create.json')
+        creation['resource_changes'].append(resource(address, 'aws_iam_role_policy',
+            'alert_publish', None, values, actions=['create']))
+        self.gate(creation, 0)
+        deletion = self.fixture('tofu-1.12-group-partial-destroy.json')
+        deletion['resource_changes'].append(resource(address, 'aws_iam_role_policy',
+            'alert_publish', values, None, actions=['delete']))
+        self.gate(deletion, 0)
+        self.gate(deletion, 0, cleanup=group_manifest(deletion, creation, [address]))
+        for prefix in [FIXED_MODULE, 'module.host_ie_group_other.',
+                       GROUP + 'module.child.', '']:
+            with self.subTest(prefix=prefix):
+                born, gone = copy.deepcopy(creation), copy.deepcopy(deletion)
+                for doc in [born, gone]:
+                    doc['resource_changes'][-1]['address'] = prefix + 'aws_iam_role_policy.alert_publish[0]'
+                self.gate(gone, 1, cleanup=group_manifest(
+                    gone, born, [gone['resource_changes'][-1]['address']]))
+
+    def test_alert_publish_cannot_modify_fixed_role(self):
+        for prefix in [GROUP, FIXED_MODULE, 'module.other.', '']:
+            for actions in [['create'], ['update'], ['delete']]:
+                with self.subTest(prefix=prefix, actions=actions):
+                    document = self.fixture('tofu-1.12-group-create.json')
+                    before = {'name': 'alert-publish', 'role': 'carlos-dev-ie', 'policy': '{}'}
+                    after = dict(before, policy='{"Statement": []}')
+                    document['resource_changes'] = [resource(
+                        prefix + 'aws_iam_role_policy.alert_publish[0]', 'aws_iam_role_policy',
+                        'alert_publish', None if actions == ['create'] else before,
+                        None if actions == ['delete'] else after, actions=actions)]
+                    self.assertIn('fixed box resources cannot be changed', self.gate(document, 1).stderr)
+        document = self.fixture('tofu-1.12-group-create.json')
+        document['resource_changes'] = [resource(
+            FIXED_MODULE + 'aws_iam_role_policy.alert_publish[0]', 'aws_iam_role_policy',
+            'alert_publish', after={'role': 'carlos-dev-ie', 'policy': '{}'}, actions=['create'])]
+        self.gate(document, 1, allow=[{'address': '*', 'attribute': '*',
+                  'before': None, 'after': '*', 'purpose': 'alert grant', 'approval': 'test'}])
+
     def test_unknown_foreign_identity(self):
         for kind, field in [('aws_ec2_instance_state', 'instance_id'),
                             ('aws_volume_attachment', 'instance_id'),

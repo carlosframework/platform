@@ -741,6 +741,13 @@ func (a *Service) RunCmd(ctx context.Context, rt registry.Route, spec CmdSpec) (
 	defer cancel()
 	var release func()
 	for {
+		a.mu.Lock()
+		e := a.entries[rt.Host]
+		wrongLifetime := e != nil && sessionIncarnationLocked(e, spec)
+		a.mu.Unlock()
+		if wrongLifetime {
+			return refuse(ErrCmdIncarnation)
+		}
 		r, err := a.begin(wctx, rt, true, nil)
 		if err == nil {
 			release = r

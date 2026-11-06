@@ -132,7 +132,7 @@ func TestRenewalExpiryStartsAtItsCheck(t *testing.T) {
 	}
 	var once sync.Once
 	entered := make(chan time.Time, 1)
-	stall := 700 * time.Millisecond
+	stall := 200 * time.Millisecond
 	rn := startRenewerPause(backend, leaser, lock, time.Now(), ttl/10, 0, func() {
 		once.Do(func() {
 			entered <- time.Now()

@@ -11,6 +11,7 @@ import (
 	"github.com/carlosframework/platform/internal/boxchoice"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/lease/locktest"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -38,7 +39,7 @@ func testColdPlacementFoldBudget(t *testing.T) {
 	reg, _, svc, _ := wakeFixture(t, coldPlacementHost, time.Hour, nil)
 	for _, ref := range []string{"leo", "sophie"} {
 		var last []byte
-		ident := edgesFile{Box: ref, Region: "eu-west-1", Placement: "ie", DataBucket: fixture.Bucket, SecretsKeyFP: "shared", HibernationConfigured: true, Capabilities: []string{capRegionHA1}, Headroom: &edgeHeadroom{MemFreeMiB: 300, MemTotalMiB: 1000, DiskFreeMiB: 300, DiskTotalMiB: 1000}}
+		ident := edgesFile{ServedPools: (provision.ReconcileConfig{}).ServedPools(), Box: ref, Region: "eu-west-1", Placement: "ie", DataBucket: fixture.Bucket, SecretsKeyFP: "shared", HibernationConfigured: true, Capabilities: []string{capRegionHA1}, Headroom: &edgeHeadroom{MemFreeMiB: 300, MemTotalMiB: 1000, DiskFreeMiB: 300, DiskTotalMiB: 1000}}
 		if err := edgesFileWrite(t.Context(), store, reg, ident, "127.0.0.1", &last, true); err != nil {
 			t.Fatal(err)
 		}

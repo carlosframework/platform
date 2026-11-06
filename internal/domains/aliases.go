@@ -289,6 +289,14 @@ func ReconcileAliases(ctx context.Context, s release.Store, reg *registry.Regist
 // behaviour is unchanged (a failed claim listing is still an error, and an
 // errored pass is never complete).
 type AliasReport struct {
+	// HAIngressRoutes is routing-only input from the existing instance scan.
+	// AliasIngress pins accepted names to that target's owner and lifetime.
+	HAIngressRoutes map[string]registry.Route
+	AliasIngress    map[string]registry.Route
+
+	// RegionalIngress retains accepted regional targets for routing only.
+	RegionalIngress map[string]registry.RegionalDomain
+
 	// Complete is the pass's answer; written by ReconcileAliasesReport.
 	Complete bool
 	// DeploymentRoutesPartial is an INPUT, set by the caller before the pass:
@@ -390,6 +398,8 @@ func relevantDropped(dropped []droppedClaim, routes []registry.Route, aliases []
 func ReconcileAliasesReport(ctx context.Context, s release.Store, reg *registry.Registry, now func() time.Time, deploymentRoutes map[string]bool, cache *ClaimCache, rep *AliasReport) error {
 	if rep != nil {
 		rep.Complete = false // any early error return leaves it so
+		rep.RegionalIngress = map[string]registry.RegionalDomain{}
+		rep.AliasIngress = map[string]registry.Route{}
 	}
 	// incomplete is set at every point that logs a failure and carries on;
 	// the report is written once, at the end.
@@ -447,6 +457,17 @@ func ReconcileAliasesReport(ctx context.Context, s release.Store, reg *registry.
 		// continues, so the plain-alias, paths and catch-all halves below
 		// never see it.
 		if c.Regional() {
+			if rep != nil {
+				if n, ok := NormalizeAliasHost(c.Host); ok && n == c.Host && !strings.HasSuffix(c.Host, sidecarSuffix) {
+					keys := []string{c.Host}
+					if c.Wildcard && c.Catchall {
+						keys = append(keys, "*."+c.Host)
+					}
+					for _, k := range keys {
+						rep.RegionalIngress[k] = registry.RegionalDomain{Host: k, Target: c.PlacementFor(boxRegion), Account: c.Account, App: c.App, Region: boxRegion}
+					}
+				}
+			}
 			if deriveRegional(c, byHost, boxRegion, desiredRegional, now) && c.Wildcard {
 				if wildCount >= maxWildcardDomains {
 					log.Printf("domains: wildcard %s dropped: per-box cap %d reached", c.Host, maxWildcardDomains)
@@ -459,6 +480,7 @@ func ReconcileAliasesReport(ctx context.Context, s release.Store, reg *registry.
 			}
 			continue
 		}
+		deriveHAIngressAliases(c, byHost, deploymentRoutes, rep)
 		// Plain alias derivation (#164): a routeless (first-route) claim is
 		// not an alias — that skip is scoped to THIS half only, so a
 		// routeless Wildcard claim still falls through to the wildcard
@@ -965,4 +987,51 @@ func regionalSetEqual(a, b []registry.RegionalDomain) bool {
 		}
 	}
 	return true
+}
+
+// deriveHAIngressAliases uses this pass's accepted claims and the instance
+// scan's metadata. These names never become registry or certificate rows.
+func deriveHAIngressAliases(c Claim, local map[string]registry.Route, deployment map[string]bool, rep *AliasReport) {
+	if rep == nil || c.Pending || c.Instances || c.Regional() {
+		return
+	}
+	if n, ok := NormalizeAliasHost(c.Host); !ok || n != c.Host || strings.HasSuffix(c.Host, sidecarSuffix) {
+		return
+	}
+	target := c.Route
+	if target == "" {
+		target = c.Host
+	}
+	rt, ok := rep.HAIngressRoutes[target]
+	if !ok || strings.HasSuffix(target, sidecarSuffix) {
+		return
+	}
+	if rt.Host == "" || !rt.HA {
+		// The record scan still knows the target, but cannot authorize it.
+		// Keep accepted names unavailable until that scan recovers.
+		rt = registry.Route{}
+	} else if rt.Host != target || rt.Account != c.Account || rt.App != c.App {
+		return
+	}
+	add := func(name string) {
+		if _, taken := local[name]; taken || deployment[name] {
+			return
+		}
+		if _, taken := rep.HAIngressRoutes[name]; taken {
+			return
+		}
+		rep.AliasIngress[name] = rt
+	}
+	if c.Route != "" {
+		add(c.Host)
+	}
+	if c.Wildcard && c.Catchall {
+		if owner, taken := local[c.Host]; taken && (release.RouteAccount(owner) != c.Account || owner.App != c.App) {
+			return
+		}
+		if owner, taken := rep.HAIngressRoutes[c.Host]; taken && (owner.Account != c.Account || owner.App != c.App) {
+			return
+		}
+		add("*." + c.Host)
+	}
 }

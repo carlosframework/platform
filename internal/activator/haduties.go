@@ -44,13 +44,16 @@ type DutyInput struct {
 }
 
 func DecideDuty(i DutyInput) DutyDecision {
+	if i.LocalDenied {
+		return Defer
+	}
 	if !i.HA {
 		return DutyAttempt
 	}
 	if i.OwnedAwake {
 		return DutyAttempt
 	}
-	if i.LocalDenied || i.Lifetime == "" || i.Self.Ref == "" || i.Self.IID == "" {
+	if i.Lifetime == "" || i.Self.Ref == "" || i.Self.IID == "" {
 		return Defer
 	}
 	if i.Suppressed {
@@ -195,6 +198,10 @@ func (a *Service) saveDuty(ctx context.Context, host, life string, old DutyState
 
 func (a *Service) dutyInput(ctx context.Context, rt registry.Route) (DutyInput, DutyState, error) {
 	i := DutyInput{Host: rt.Host}
+	if !a.LocalEligible(rt) {
+		i.LocalDenied = true
+		return i, DutyState{}, nil
+	}
 	if haLegacyRoute(rt) {
 		return i, DutyState{}, nil
 	}

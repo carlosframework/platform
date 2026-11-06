@@ -61,7 +61,7 @@ func TestReplicaGateDecidesOnTheLaunchesOwnRead(t *testing.T) {
 // captured, it decides the same with the files gone.
 func TestReplicaGateReadsNoEnvFile(t *testing.T) {
 	keyA := strings.Repeat("A", 43) + "="
-	b := &ExecBackend{DataDir: t.TempDir()}
+	b := &ExecBackend{ServedPools: eligibleSharedPools, DataDir: t.TempDir()}
 	rt := registry.Route{Host: "shop-au.example.com", Kind: "instance", Replica: true}
 	if err := os.WriteFile(filepath.Join(b.DataDir, rt.Host+".config.env"), []byte(InstanceKeyVar+"="+keyA+"\n"), 0o600); err != nil {
 		t.Fatal(err)

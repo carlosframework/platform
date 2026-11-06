@@ -13,7 +13,7 @@ import (
 // cgroup.events as the unit's. The wait refuses instead of reading.
 func TestWaitRoleCgroupEmptyRefusesAWorker(t *testing.T) {
 	t.Parallel()
-	b := &ExecBackend{CgroupEvents: func(slice, unit string) (bool, bool, error) {
+	b := &ExecBackend{ServedPools: eligibleSharedPools, CgroupEvents: func(slice, unit string) (bool, bool, error) {
 		t.Errorf("cgroup.events read for slice %q unit %q", slice, unit)
 		return false, false, nil
 	}}
@@ -35,7 +35,7 @@ func TestUnitNameRefusesAWorker(t *testing.T) {
 	if u := runUnitName("shop.example.com", 7); u != instancectl.GenUnitName("shop.example.com", 7) {
 		t.Fatalf("runUnitName(7) = %q", u)
 	}
-	b := &ExecBackend{}
+	b := &ExecBackend{ServedPools: eligibleSharedPools}
 	if up, err := b.newUnitProcFor(registry.Route{Host: "shop.example.com"}, instancectl.RoleWorker, 0, instancePaths{}, "inv", nil, nil); err == nil || up != nil {
 		t.Fatalf("newUnitProcFor(worker) = %v, %v; want a refusal", up, err)
 	}

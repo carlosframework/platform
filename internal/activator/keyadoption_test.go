@@ -30,7 +30,7 @@ func newAdoptionFixture(t *testing.T, rt registry.Route, tok, key, source string
 		Publish: func(rec []byte) { f.published = append(f.published, rec) },
 	}
 	f.mux = http.NewServeMux()
-	(&ExecBackend{}).MountInstanceKeyAdoption(f.mux, rt, func() (string, error) { return tok, nil },
+	(&ExecBackend{ServedPools: eligibleSharedPools}).MountInstanceKeyAdoption(f.mux, rt, func() (string, error) { return tok, nil },
 		func() (AdoptionLaunch, bool) { return f.launch, f.hasLaunch })
 	return f
 }

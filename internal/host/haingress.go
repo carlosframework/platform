@@ -1,0 +1,234 @@
+package host
+
+import (
+	"context"
+	"errors"
+	"log"
+	"os"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
+)
+
+type haIngressProjection struct {
+	routes   atomic.Pointer[map[string]registry.Route]
+	regional atomic.Pointer[map[string]registry.RegionalDomain]
+	aliases  atomic.Pointer[map[string]registry.Route]
+	mu       sync.Mutex
+	epoch    uint64
+}
+
+func (p *haIngressProjection) lookup(host string) (registry.Route, bool) {
+	m := p.routes.Load()
+	if m != nil {
+		if rt, ok := (*m)[host]; ok {
+			return rt, true
+		}
+	}
+	if names := p.aliases.Load(); names != nil {
+		if bound, known := (*names)[host]; known {
+			if m != nil {
+				rt, ok := (*m)[bound.Host]
+				if ok && rt.HA && rt.Host == bound.Host && rt.Account == bound.Account && rt.App == bound.App && rt.Region == bound.Region && rt.Pool == bound.Pool && rt.Incarnation == bound.Incarnation && rt.ServingSeq == bound.ServingSeq {
+					return rt, true
+				}
+			}
+			return registry.Route{}, true
+		}
+	}
+	names := p.regional.Load()
+	if names == nil {
+		return registry.Route{}, false
+	}
+	name, known := (*names)[host]
+	if !known {
+		return registry.Route{}, false
+	}
+	if name.Host == "" {
+		return registry.Route{}, true
+	}
+	if m != nil {
+		if rt, ok := (*m)[name.Target]; ok {
+			if rt.HA && rt.Account == name.Account && rt.App == name.App && rt.Region == name.Region {
+				return rt, true
+			}
+			return registry.Route{}, true
+		}
+	}
+	return registry.Route{}, false
+}
+
+func (p *haIngressProjection) publishRegional(names map[string]registry.RegionalDomain, complete bool) {
+	next := map[string]registry.RegionalDomain{}
+	if !complete {
+		if old := p.regional.Load(); old != nil {
+			for name := range *old {
+				if _, known := p.lookup(name); known {
+					next[name] = registry.RegionalDomain{}
+				}
+			}
+		}
+		if routes := p.routes.Load(); routes != nil {
+			for name, row := range names {
+				if _, known := (*routes)[row.Target]; known {
+					next[name] = registry.RegionalDomain{}
+				}
+			}
+		}
+	} else {
+		for name, row := range names {
+			next[name] = row
+		}
+	}
+	p.regional.Store(&next)
+}
+
+func (p *haIngressProjection) publish(routes map[string]registry.Route, err error) {
+	next := make(map[string]registry.Route, len(routes))
+	if err != nil {
+		if old := p.routes.Load(); old != nil {
+			for host := range *old {
+				next[host] = registry.Route{}
+			}
+		}
+		for host := range routes {
+			next[host] = registry.Route{}
+		}
+	} else {
+		for host, rt := range routes {
+			next[host] = rt
+		}
+	}
+	p.routes.Store(&next)
+}
+
+var boxHAIngress haIngressProjection
+
+func publishHAIngressSnapshot(sn *provision.ViewSnapshot, err error) {
+	boxHAIngress.mu.Lock()
+	defer boxHAIngress.mu.Unlock()
+	if sn != nil {
+		if sn.Epoch < boxHAIngress.epoch {
+			return
+		}
+		boxHAIngress.epoch = sn.Epoch
+	}
+	if err != nil {
+		boxHAIngress.publish(nil, err)
+		return
+	}
+	routes, err := sn.HAIngressRoutes(provisionTickConfig(os.Getenv).Region)
+	boxHAIngress.publish(routes, err)
+}
+
+func wireHAIngressScan(ctx context.Context, s release.Store, cfg *provision.ReconcileConfig) {
+	cfg.HAIngress = func(records []provision.Record, err error) {
+		if err != nil {
+			boxHAIngress.publish(nil, err)
+			return
+		}
+		routes, err := provision.HAIngressRoutesFromRecords(ctx, s, records, cfg.Region)
+		boxHAIngress.publish(routes, err)
+	}
+}
+
+// runHAIngressStartup finishes after success or three retries. The existing
+// instances and record-view loops own every later refresh.
+func runHAIngressStartup(ctx context.Context, open func(context.Context) (release.Store, error), judge *provision.LifetimeJudge, reg *registry.Registry) {
+	for _, delay := range []time.Duration{0, 2 * time.Second, 5 * time.Second, 10 * time.Second} {
+		if delay != 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
+		attempt = provision.WithLifetimes(attempt, judge)
+		err := refreshHAIngressAtStart(attempt, open, judge)
+		if err == nil {
+			var store release.Store
+			store, err = open(attempt)
+			if err == nil {
+				var complete bool
+				complete, err = aliasPassReportingComplete(attempt, store, reg, &aliasClaimCache, boxAssetAuthority, provisionTickConfig(os.Getenv).Region)
+				if !complete {
+					err = errors.Join(err, errors.New("HA ingress: incomplete startup alias pass"))
+				}
+			}
+		}
+		cancel()
+		if err == nil {
+			return
+		}
+		log.Printf("agent: startup HA ingress: %v", err)
+	}
+}
+
+func refreshHAIngressAtStart(ctx context.Context, open func(context.Context) (release.Store, error), judge *provision.LifetimeJudge) error {
+	// Share the instance pass's publication order without waiting beyond the
+	// startup attempt's deadline for a pass already in flight.
+	for !reconcileMu.TryLock() {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	defer reconcileMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if v := armedRecordView.Load(); v != nil {
+		err := v.Refresh(ctx)
+		sn := v.Snapshot()
+		if sn == nil || !sn.Complete {
+			err = errors.Join(err, errors.New("HA ingress: incomplete record view"))
+		}
+		publishHAIngressSnapshot(sn, err)
+		return err
+	}
+	s, err := open(ctx)
+	if err != nil {
+		boxHAIngress.publish(nil, err)
+		return err
+	}
+	cfg := provisionTickConfig(os.Getenv)
+	cfg.Judge = judge
+	records, err := provision.ScanHAIngress(ctx, s, cfg)
+	if err != nil {
+		boxHAIngress.publish(nil, err)
+		return err
+	}
+	routes, err := provision.HAIngressRoutesFromRecords(ctx, s, records, cfg.Region)
+	err = errors.Join(err, ctx.Err())
+	boxHAIngress.publish(routes, err)
+	return err
+}
+
+func (p *haIngressProjection) publishAliases(names map[string]registry.Route, complete bool) {
+	next := make(map[string]registry.Route, len(names))
+	if !complete {
+		if old := p.aliases.Load(); old != nil {
+			for name := range *old {
+				next[name] = registry.Route{}
+			}
+		}
+	}
+	for name, rt := range names {
+		if !complete {
+			rt = registry.Route{}
+		}
+		next[name] = rt
+	}
+	p.aliases.Store(&next)
+}

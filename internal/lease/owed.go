@@ -173,6 +173,8 @@ func ProcessStateForTest() (restore func()) {
 	}
 }
 
+func ObligationStoreReady() bool { return obligationStoreSet() }
+
 func obligationStoreSet() bool {
 	owed.mu.Lock()
 	defer owed.mu.Unlock()

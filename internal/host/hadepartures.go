@@ -449,7 +449,7 @@ func (c *Controller) step(ctx context.Context) error {
 			c.logf("ha_departure_pending code=%s sample_iid=%s", code, h.IID)
 			if c.cfg.PageIdentity != nil {
 				if e = c.cfg.PageIdentity(ctx, h, code); e != nil {
-					c.logf("ha_departure_page code=failed")
+					c.logf("ha_departure_page code=failed iid=%s error=%v", h.IID, e)
 				}
 			}
 		}
@@ -465,7 +465,7 @@ func (c *Controller) step(ctx context.Context) error {
 			c.logf("ha_departure_pending code=%s sample_iid=%s", code, iid)
 			if c.cfg.PageIdentity != nil {
 				if e = c.cfg.PageIdentity(ctx, h, code); e != nil {
-					c.logf("ha_departure_page code=failed")
+					c.logf("ha_departure_page code=failed ref=%s iid=%s error=%v", ref, iid, e)
 				}
 			}
 		}
@@ -527,7 +527,7 @@ func (c *Controller) step(ctx context.Context) error {
 			c.logf("ha_departure_blocked id=%s code=legacy_sidecar", d.ID)
 			if c.cfg.Page != nil {
 				if err = c.cfg.Page(ctx, d, blockers); err != nil {
-					c.logf("ha_departure_page code=failed")
+					c.logf("ha_departure_page code=failed id=%s iid=%s error=%v", d.ID, d.Box.InstanceID, err)
 				}
 			}
 		}

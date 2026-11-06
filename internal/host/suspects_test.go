@@ -24,10 +24,7 @@ import (
 func withSuspectMetricBackend(t *testing.T, check func(*testing.T, *activator.ExecBackend, time.Time)) {
 	t.Helper()
 	const host = "shop.example.com"
-	body, err := json.Marshal(hafresh.Lock{Generation: 9, Owner: "box/v1;ref=b;iid=i-b;pid=7;ha=1", ExpiresAt: time.Unix(0, 0).UTC()})
-	if err != nil {
-		t.Fatal(err)
-	}
+	var body atomic.Pointer[[]byte]
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Connection", "close")
 		if r.Method != http.MethodGet || r.URL.Path != "/locks/"+activator.HibernatePrefix("", host)+"/lock.json" {
@@ -36,7 +33,7 @@ func withSuspectMetricBackend(t *testing.T, check func(*testing.T, *activator.Ex
 			return
 		}
 		w.Header().Set("ETag", `"held-by-b"`)
-		_, _ = w.Write(body)
+		_, _ = w.Write(*body.Load())
 	}))
 	t.Cleanup(srv.Close)
 	for k, v := range map[string]string{
@@ -53,8 +50,14 @@ func withSuspectMetricBackend(t *testing.T, check func(*testing.T, *activator.Ex
 	}
 	root := t.TempDir()
 	synctest.Test(t, func(t *testing.T) {
+		expiresAt := time.Now().Add(-time.Minute)
+		payload, err := json.Marshal(hafresh.Lock{Generation: 9, Owner: "box/v1;ref=b;iid=i-b;pid=7;ha=1", ExpiresAt: expiresAt})
+		if err != nil {
+			t.Fatal(err)
+		}
+		body.Store(&payload)
 		proofs := 0
-		b := &activator.ExecBackend{
+		b := &activator.ExecBackend{ServedPools: testSharedPoolEvidence,
 			Cfg:     activator.Config{Bucket: "locks", Region: "eu-west-1"},
 			DataDir: filepath.Join(root, "data"), RunDirOverride: filepath.Join(root, "run"),
 			Control: instancectl.NewClient(filepath.Join(root, "unused-control.sock")),
@@ -76,7 +79,7 @@ func withSuspectMetricBackend(t *testing.T, check func(*testing.T, *activator.Ex
 			}
 		}
 		refuse()
-		time.Sleep(11 * time.Minute)
+		time.Sleep(9 * time.Minute)
 		refuse()
 		if proofs != 2 {
 			t.Fatalf("termination proof calls=%d, want 2", proofs)
@@ -96,13 +99,13 @@ func TestSuspectsFrom(t *testing.T) {
 		if got := count(now); got != 1 {
 			t.Fatalf("sustained refusal: count=%d, want 1", got)
 		}
-		if got := count(now.Add(-2 * time.Minute)); got != 0 {
+		if got := count(now.Add(-time.Nanosecond)); got != 0 {
 			t.Fatalf("before ten minutes: count=%d, want 0", got)
 		}
 		if got := count(now.Add(5 * time.Minute)); got != 0 {
 			t.Fatalf("stale refusal: count=%d, want 0", got)
 		}
-		p.Store(&activator.ExecBackend{})
+		p.Store(&activator.ExecBackend{ServedPools: testSharedPoolEvidence})
 		if got := count(now); got != 0 {
 			t.Fatalf("replacement backend: count=%d, want 0", got)
 		}

@@ -246,7 +246,7 @@ func (ProductionClaimOwnerProvider) OpenClaimOwners(ctx context.Context, store r
 // could mint before the configuration was delivered; the agent's backend
 // is wired from the same pair.
 func claimExecBackend(r ClaimRuntimeResources, keys instanceKeyReaders) *activator.ExecBackend {
-	eb := &activator.ExecBackend{DataDir: r.DataDir, OptDir: r.OptDir, Cgroups: r.Manager, RawInstanceDir: layout.RawInstanceDir}
+	eb := &activator.ExecBackend{ServedPools: provisionTickConfig(os.Getenv).ServedPools, DataDir: r.DataDir, OptDir: r.OptDir, Cgroups: r.Manager, RawInstanceDir: layout.RawInstanceDir}
 	keys.wire(eb)
 	return eb
 }

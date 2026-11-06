@@ -999,6 +999,9 @@ func (a *Service) residentLeaseLostLocked(e *actEntry, err error) (gens []uint64
 	if a.entries[e.host] != e {
 		return nil, nil
 	}
+	if haUnexpectedLoss(e, err) {
+		a.latchHALossLocked(e)
+	}
 	oneShots = a.stopOneShotsAtLeaseLocked(e, e.route, true)
 	if !e.route.Resident() {
 		if len(oneShots) > 0 {

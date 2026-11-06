@@ -911,7 +911,7 @@ func TestInteractiveSessionRefusedWhenTheAppDisallows(t *testing.T) {
 	if _, err := appconfig.SetInteractive(context.Background(), wd.store.Store, ixAcct, ixrApps[ixrHostA], false); err != nil {
 		t.Fatal(err)
 	}
-	eb := &activator.ExecBackend{DataDir: "/data", OptDir: "/opt/carlos", Control: instancectl.NewClient(controlsock.Path)}
+	eb := &activator.ExecBackend{ServedPools: testSharedPoolEvidence, DataDir: "/data", OptDir: "/opt/carlos", Control: instancectl.NewClient(controlsock.Path)}
 	svc := activator.New(activator.Config{}, &activator.SplitBackend{Exec: eb, Unit: &activator.UnitBackend{OptDir: "/opt/carlos"}}, b.reg)
 	wd.w = newInteractiveWorker(wd.store, b.reg.Get, svc, wd.pub, "runner")
 	wd.w.events = wd.events
@@ -1086,7 +1086,7 @@ func ixrSessions(rep *ixrAgentReport, fail func(string, ...any)) {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
 	ctl := &ixrIntruderControl{Client: instancectl.NewClient(controlsock.Path), host: ixrHostA, got: &rep.Intruder}
-	eb := &activator.ExecBackend{DataDir: "/data", OptDir: "/opt/carlos", Control: ctl}
+	eb := &activator.ExecBackend{ServedPools: testSharedPoolEvidence, DataDir: "/data", OptDir: "/opt/carlos", Control: ctl}
 	staged := func(h string) *instancectl.StagedExe {
 		sum := sha256.New()
 		f, err := os.Open(release.VersionPath("/opt/carlos", ixAcct, ixrVersion, ixrApps[h]))
@@ -1196,7 +1196,7 @@ func ixrRootfsRun(rep *ixrAgentReport, fail func(string, ...any)) {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
 	ctl := instancectl.NewClient(controlsock.Path)
-	eb := &activator.ExecBackend{DataDir: "/data", OptDir: "/opt/carlos", Control: ctl}
+	eb := &activator.ExecBackend{ServedPools: testSharedPoolEvidence, DataDir: "/data", OptDir: "/opt/carlos", Control: ctl}
 	eb.NestedOK = nestedGate(func() error { return instancefs.SelfCheck("/data") }, instancefs.MountNoSymfollow, ctl.Ready)
 	// A dev box: single tenant here, and overlap deploys on (CARLOS_SWAP=overlap).
 	rf := &agentRootfs{nested: eb.NestedOK, control: ctl, single: true, overlap: true}

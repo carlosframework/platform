@@ -252,7 +252,7 @@ func TestWireSeedPlacement(t *testing.T) {
 
 	t.Run("armed", func(t *testing.T) {
 		resetArmedSeedHooks(t)
-		eb := &activator.ExecBackend{}
+		eb := &activator.ExecBackend{ServedPools: testSharedPoolEvidence}
 		wireSeedPlacement(eb, true, ok(data), ok(deploy), seedBox{})
 		if !eb.ClaimArmed || eb.Seeds == nil || eb.OnSeedPlaced == nil {
 			t.Fatalf("ClaimArmed %v Seeds %v OnSeedPlaced set %v", eb.ClaimArmed, eb.Seeds, eb.OnSeedPlaced != nil)
@@ -264,7 +264,7 @@ func TestWireSeedPlacement(t *testing.T) {
 	})
 	t.Run("claims off", func(t *testing.T) {
 		resetArmedSeedHooks(t)
-		eb := &activator.ExecBackend{ClaimArmed: true}
+		eb := &activator.ExecBackend{ServedPools: testSharedPoolEvidence, ClaimArmed: true}
 		wireSeedPlacement(eb, false, ok(data), ok(deploy), seedBox{})
 		if eb.ClaimArmed {
 			t.Fatal("ClaimArmed set with claim control off")
@@ -276,7 +276,7 @@ func TestWireSeedPlacement(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			resetArmedSeedHooks(t)
-			eb := &activator.ExecBackend{}
+			eb := &activator.ExecBackend{ServedPools: testSharedPoolEvidence}
 			wireSeedPlacement(eb, true, opens[0], opens[1], seedBox{})
 			if !eb.ClaimArmed {
 				t.Fatal("ClaimArmed not set when a store failed")
@@ -376,7 +376,7 @@ func storeOpener(s release.Store) func() (release.Store, error) {
 func wiredSeedHooks(t *testing.T, f layout.Fence, reg *registry.Registry, data, deploy release.Store) *provision.SeedHooks {
 	t.Helper()
 	resetArmedSeedHooks(t)
-	eb := &activator.ExecBackend{NestedOK: func() error { return nil }}
+	eb := &activator.ExecBackend{ServedPools: testSharedPoolEvidence, NestedOK: func() error { return nil }}
 	wireSeedPlacement(eb, false, storeOpener(data), storeOpener(deploy), seedBox{
 		Fence: f, Prefix: "instances", Swept: func() bool { return true }, NextFenceGen: fenceGenerations(reg)})
 	h := armedSeedHooks.Load()
@@ -517,7 +517,7 @@ func TestWireSeedPlacementArmsTheSwapAndTheRollback(t *testing.T) {
 
 	t.Run("armed", func(t *testing.T) {
 		resetArmedSeedHooks(t)
-		eb := &activator.ExecBackend{NestedOK: func() error { return nestedErr }}
+		eb := &activator.ExecBackend{ServedPools: testSharedPoolEvidence, NestedOK: func() error { return nestedErr }}
 		wireSeedPlacement(eb, false, storeOpener(data), storeOpener(deploy), box)
 		h := armedSeedHooks.Load()
 		if h == nil || h.Data != release.Store(data) {
@@ -555,7 +555,7 @@ func TestWireSeedPlacementArmsTheSwapAndTheRollback(t *testing.T) {
 	})
 	t.Run("claim control on", func(t *testing.T) {
 		resetArmedSeedHooks(t)
-		eb := &activator.ExecBackend{NestedOK: func() error { return nil }}
+		eb := &activator.ExecBackend{ServedPools: testSharedPoolEvidence, NestedOK: func() error { return nil }}
 		wireSeedPlacement(eb, true, storeOpener(data), storeOpener(deploy), box)
 		h := armedSeedHooks.Load()
 		if h == nil || h.Data != release.Store(data) {
@@ -572,7 +572,7 @@ func TestWireSeedPlacementArmsTheSwapAndTheRollback(t *testing.T) {
 	})
 	t.Run("no activator fence", func(t *testing.T) {
 		resetArmedSeedHooks(t)
-		wireSeedPlacement(&activator.ExecBackend{}, false, storeOpener(data), storeOpener(deploy), seedBox{Prefix: "instances"})
+		wireSeedPlacement(&activator.ExecBackend{ServedPools: testSharedPoolEvidence}, false, storeOpener(data), storeOpener(deploy), seedBox{Prefix: "instances"})
 		h := armedSeedHooks.Load()
 		if h == nil {
 			t.Fatal("no hooks")

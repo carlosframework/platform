@@ -40,20 +40,25 @@ type Decision struct {
 // terminated (a stopped or unknown instance is not); nil, false or an
 // error refuses the takeover of another box's expired lock.
 type Proofs struct {
+	// LocalEligible proves this box serves the host pool; nil refuses.
+	LocalEligible   func() bool
 	SameBoxEmpty    func() (bool, error)
 	OwnerTerminated func(iid string) (bool, error)
+	// ObserveRefusal receives the classified view after an acquire round refuses.
+	ObserveRefusal func(View, Decision)
 }
 
 // Refusal reasons, matched by callers and tests.
 const (
-	ReasonAbsent        = "absent"
-	ReasonMarker        = "release marker"
-	ReasonLeftoverLock  = "leftover lock"
-	ReasonBadMarker     = "malformed release marker"
-	ReasonSameBoxUnsure = "same box without emptiness proof"
-	ReasonOtherExpired  = "another box's expired lease"
-	ReasonSameBox       = "same box, proven empty"
-	ReasonTerminated    = "holder terminated"
+	ReasonPoolIneligible = "ha_pool_ineligible"
+	ReasonAbsent         = "absent"
+	ReasonMarker         = "release marker"
+	ReasonLeftoverLock   = "leftover lock"
+	ReasonBadMarker      = "malformed release marker"
+	ReasonSameBoxUnsure  = "same box without emptiness proof"
+	ReasonOtherExpired   = "another box's expired lease"
+	ReasonSameBox        = "same box, proven empty"
+	ReasonTerminated     = "holder terminated"
 )
 
 // DecideAcquire is the HA acquire's one table (I1), for HA hosts only:
@@ -70,6 +75,9 @@ const (
 //     terminated owner's lock is not taken before it expires (N-HA9);
 //   - expired, owned by a box with no instance id: refuse.
 func DecideAcquire(v View, self Self, now time.Time, p Proofs) Decision {
+	if p.LocalEligible == nil || !p.LocalEligible() {
+		return Decision{ActRefuse, ReasonPoolIneligible}
+	}
 	if v.Absent {
 		return Decision{ActCreate, ReasonAbsent}
 	}

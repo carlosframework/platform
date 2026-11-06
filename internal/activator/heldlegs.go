@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/hafresh"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
@@ -86,8 +87,18 @@ func (a *Service) AdmitHeldLeg(ctx context.Context, rt registry.Route) (edge.Hel
 // without waiting (spec §3.5). In memory, under a.mu.
 func (a *Service) HeldAdmissible(host string) bool {
 	a.mu.Lock()
+	e := a.entries[host]
+	var rt registry.Route
+	if e != nil {
+		rt = e.route
+	}
+	a.mu.Unlock()
+	if e == nil || !a.LocalEligible(rt) {
+		return false
+	}
+	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.heldAdmissibleLocked(a.entries[host])
+	return a.entries[host] == e && samePoolRoute(e, rt) && a.heldAdmissibleLocked(e)
 }
 
 // SetHeldWakeHook sets the function called, outside a.mu, when a host may
@@ -224,14 +235,24 @@ func (a *Service) cancelHeldLegsLocked(e *actEntry, gen uint64) {
 // re-wake), a waking entry is joined, and everything else is refused with
 // no wake.
 func (a *Service) admitPassThrough(ctx context.Context, rt registry.Route, onAdmit func(*actEntry) error) error {
+	if !a.LocalEligible(rt) {
+		return &errLeaseRefused{reason: hafresh.ReasonPoolIneligible}
+	}
 	deadline := time.NewTimer(wakeWaitBound)
 	defer deadline.Stop()
 	if err := a.awaitStartup(ctx, deadline.C); err != nil {
 		return err
 	}
 	for {
+		if !a.LocalEligible(rt) {
+			return &errLeaseRefused{reason: hafresh.ReasonPoolIneligible}
+		}
 		a.mu.Lock()
 		e := a.entries[rt.Host]
+		if e != nil && !samePoolRoute(e, rt) {
+			a.mu.Unlock()
+			return &errLeaseRefused{reason: reasonRouteIdentityChanged}
+		}
 		if a.passThroughAdmissibleLocked(e) {
 			var err error
 			if onAdmit != nil {

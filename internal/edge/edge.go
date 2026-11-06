@@ -114,6 +114,8 @@ type Activator interface {
 // its backend. The host→backend map is swapped atomically, so reloads and
 // zero-downtime deploys never drop a live connection.
 type Edge struct {
+	haIngress        atomic.Pointer[haIngressLookup]
+	haIngressBlocked atomic.Pointer[map[string]bool]
 	// ReplicaProbe is configured before the first syncReplicaProbes call.
 	// Nil uses the private box landing over the existing tunnel transport.
 	ReplicaProbe  func(context.Context, string, string) (replicas.Copy, error)
@@ -504,9 +506,11 @@ func WithEdgeDoor(path, publicAddr string) RunOption {
 // upstream is one served host: the handler for its backend, plus — when the
 // activator manages it — the route itself, so a request can trigger the wake.
 type upstream struct {
-	demoAPIProxy http.Handler
-	proxy        http.Handler
-	route        registry.Route
+	regionalClaim    registry.RegionalDomain
+	regionalConflict bool
+	demoAPIProxy     http.Handler
+	proxy            http.Handler
+	route            registry.Route
 	// hibernating marks an activator-managed instance: the edge itself knows
 	// whether its process is live (it's the edge's child), so "dead backend"
 	// detection is the activator's state table, not a failed dial.
@@ -1410,6 +1414,16 @@ func (e *Edge) Reload() error {
 	// The one publication of the map (guarded by TestReloadIsTheOnlyPublisher),
 	// then at once the sweep: every open upgrade is judged against the map
 	// just published, under reloadMu, so no older map can replace it first.
+	blockedIngress := map[string]bool{}
+	for _, rt := range routes {
+		if rt.Status != "ready" || rt.HoldOp != "" || rt.ImportGate != "" || rt.IsSidecar() {
+			blockedIngress[rt.Host] = true
+		}
+	}
+	for host := range verdict.Refused {
+		blockedIngress[host] = true
+	}
+	e.haIngressBlocked.Store(&blockedIngress)
 	e.demoNames.Store(&demoNames)
 	e.upstreams.Store(&m)
 	if h := e.hooks; h != nil && h.afterPublish != nil {
@@ -2062,6 +2076,9 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// backhaul and far asset catch, and the miss arm's door dial, far asset
 	// catch and backhaul. Door callers pass through this same line.
 	if e.regionalGate(w, r, host, up, ok, hopped) {
+		return
+	}
+	if e.routeHAIngress(w, r, host, up, ok) {
 		return
 	}
 	// Resolve local aliases and catch-alls against peer ownership before

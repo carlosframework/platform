@@ -152,7 +152,7 @@ func TestOlderTargetCannotMatchANewerPin(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Setenv("HOSTNAME", "b")
-			env, _, err := (&activator.ExecBackend{DataDir: h.tdir, Region: h.dst}).LaunchEnvironment(h.route)
+			env, _, err := (&activator.ExecBackend{ServedPools: testSharedPoolEvidence, DataDir: h.tdir, Region: h.dst}).LaunchEnvironment(h.route)
 			if err != nil {
 				t.Fatal(err)
 			}

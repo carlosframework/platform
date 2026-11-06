@@ -49,7 +49,7 @@ func (w *world) decideAcquire(b *box, h string, v hafresh.View) hafresh.Decision
 			}
 		}
 	}
-	d := hafresh.DecideAcquire(v, b.Self, w.now(), hafresh.Proofs{SameBoxEmpty: proof, OwnerTerminated: w.ownerTerminated})
+	d := hafresh.DecideAcquire(v, b.Self, w.now(), hafresh.Proofs{LocalEligible: func() bool { return true }, SameBoxEmpty: proof, OwnerTerminated: w.ownerTerminated})
 	if !on("expiry-authorizes") && d.Action == hafresh.ActRefuse && d.Reason == hafresh.ReasonOtherExpired {
 		d = hafresh.Decision{Action: hafresh.ActTake, Reason: "expired"}
 	}
@@ -1249,7 +1249,7 @@ func (w *world) requestPlacedAt(b *box, h string, hopped bool, depth int) {
 		observation = nil
 		delete(p.Observations, h)
 	}
-	d := activator.DecidePlacement(placedRoute(h), b.Self, observation, s, peers, w.now())
+	d := activator.DecidePlacement(placedRoute(h), b.Self, observation, s, true, peers, w.now())
 	// Caller regressions: incorrectly require placement capability or folded
 	// membership before honoring the production rule's local/Base answer.
 	if !on("placement-ignores-switch") && !s.Enabled && d.Kind == activator.Base {

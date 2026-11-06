@@ -318,7 +318,7 @@ func (w *fleetWorld) newBox(label string) *fleetBox {
 func (b *fleetBox) start() {
 	cfg := activator.Config{Bucket: fleetBucket, Region: fleetRegion, Prefix: fleetPrefix}
 	id := b.self
-	b.eb = &activator.ExecBackend{Cfg: cfg, DataDir: b.dd, OptDir: b.w.t.TempDir(), LeaseIdentity: &id, LeaseTTL: fleetTTL}
+	b.eb = &activator.ExecBackend{ServedPools: testSharedPoolEvidence, Cfg: cfg, DataDir: b.dd, OptDir: b.w.t.TempDir(), LeaseIdentity: &id, LeaseTTL: fleetTTL}
 	b.awake = map[string]activator.Rep{}
 }
 

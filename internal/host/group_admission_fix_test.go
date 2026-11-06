@@ -89,7 +89,7 @@ func testPreAdmissionAgentWiring(t *testing.T, group bool) {
 		})
 		a.tick(t.Context())
 	}
-	eb := &activator.ExecBackend{ConfigGate: func(context.Context, registry.Route) error { return errors.New("unexpected backend work") }}
+	eb := &activator.ExecBackend{ServedPools: testSharedPoolEvidence, ConfigGate: func(context.Context, registry.Route) error { return errors.New("unexpected backend work") }}
 	opt := wireAgentAdmission(a, svc, eb, func() hadeparture.Lifecycle {
 		if svc.TenantAdmitted() {
 			t.Error("consumer armed before service gate")
@@ -129,7 +129,7 @@ func TestPreAdmissionAgentRetainedRespawn(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := newFixedAdmission(admissionEnv, admissionHealth())
-	wireAgentAdmission(a, svc, &activator.ExecBackend{}, nil)
+	wireAgentAdmission(a, svc, &activator.ExecBackend{ServedPools: testSharedPoolEvidence}, nil)
 	result := svc.ReplaceWorker(t.Context(), activator.Attempt{Host: rt.Host, Cause: activator.CauseRelease, Build: "v2", Mode: activator.ModeOverlap, SchedRev: 1}, nil, func(string) uint64 { return 1 })
 	if result.Executed || b.starts.Load() != 1 || !strings.Contains(result.Reason, activator.ErrTenantAdmission.Error()) {
 		t.Fatalf("closed retained-lease respawn: %+v, starts=%d", result, b.starts.Load())
@@ -138,7 +138,7 @@ func TestPreAdmissionAgentRetainedRespawn(t *testing.T) {
 func TestAdmissionAgentWorkerRestart(t *testing.T) {
 	reg, svc, b, rt := admissionWorkerFixture(t)
 	a := newFixedAdmission(admissionEnv, admissionHealth())
-	wireAgentAdmission(a, svc, &activator.ExecBackend{}, nil)
+	wireAgentAdmission(a, svc, &activator.ExecBackend{ServedPools: testSharedPoolEvidence}, nil)
 	done := make(chan struct{})
 	go func() { defer close(done); runWorkerBootPassAfterAdmission(t.Context(), a, reg.List, svc.WakeWorker) }()
 	select {
@@ -174,7 +174,7 @@ func TestAdmissionAgentScheduleDeferred(t *testing.T) {
 	const host = "shop.example.com"
 	reg, inst, svc, dd := wakeFixture(t, host, time.Hour, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })
 	a := newFixedAdmission(admissionEnv, admissionHealth())
-	wireAgentAdmission(a, svc, &activator.ExecBackend{}, nil)
+	wireAgentAdmission(a, svc, &activator.ExecBackend{ServedPools: testSharedPoolEvidence}, nil)
 	sd := armSchedule(reg, nil, errors.New("local only"), svc, nil, dd)
 	now := time.Now().UTC()
 	due := now.Unix() - 1
@@ -224,7 +224,7 @@ func TestAdmissionAgentResponsePhase(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := newFixedAdmission(admissionEnv, admissionHealth())
-	opt := wireAgentAdmission(a, svc, &activator.ExecBackend{}, nil)
+	opt := wireAgentAdmission(a, svc, &activator.ExecBackend{ServedPools: testSharedPoolEvidence}, nil)
 	e, err := edge.New(reg, svc)
 	if err != nil {
 		t.Fatal(err)

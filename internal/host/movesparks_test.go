@@ -670,7 +670,7 @@ func newProdWake(t *testing.T, h *phase1Harness, side prodSide) *prodProbe {
 		// release, and the env report made from that same composition, whose
 		// digest is the launch's move-portable pin.
 		Launch: func(_ context.Context, rt registry.Route) (ClaimServingLaunch, moves.EnvReport, error) {
-			composed, supplied, _, err := (&activator.ExecBackend{DataDir: side.dataDir, Region: side.code}).LaunchLayers(rt)
+			composed, supplied, _, err := (&activator.ExecBackend{ServedPools: testSharedPoolEvidence, DataDir: side.dataDir, Region: side.code}).LaunchLayers(rt)
 			if err != nil {
 				return ClaimServingLaunch{}, moves.EnvReport{}, err
 			}

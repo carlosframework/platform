@@ -369,7 +369,7 @@ func TestRootfsWorkerIdentity(t *testing.T) {
 			t.Errorf("record %s gone = %v, want %v", name, gone, cleared)
 		}
 	}
-	if got, want := (&ExecBackend{}).workerLogSocket(rt.Host, "jobs"), instancectl.WorkerLogSocket(rt.Host, "jobs"); got != want {
+	if got, want := (&ExecBackend{ServedPools: eligibleSharedPools}).workerLogSocket(rt.Host, "jobs"), instancectl.WorkerLogSocket(rt.Host, "jobs"); got != want {
 		t.Errorf("workerLogSocket = %q, want root's %q (WorkerDropIn's StandardOutput=)", got, want)
 	}
 

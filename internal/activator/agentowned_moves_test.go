@@ -41,15 +41,15 @@ func TestAgentOwnedVarsAreMovesBoxOwned(t *testing.T) {
 		control bool
 		want    map[string]string
 	}{
-		{"everything on", &ExecBackend{Region: "uk", Cache: cache}, true,
+		{"everything on", &ExecBackend{ServedPools: eligibleSharedPools, Region: "uk", Cache: cache}, true,
 			map[string]string{"CARLOS_CONTROL_SOCKET": control, "CARLOS_PURGE": "header", "CARLOS_REGION": "uk", "CARLOS_HOST": rt.Host}},
-		{"everything off", &ExecBackend{}, false,
+		{"everything off", &ExecBackend{ServedPools: eligibleSharedPools}, false,
 			map[string]string{"CARLOS_CONTROL_SOCKET": absent, "CARLOS_PURGE": absent, "CARLOS_REGION": absent, "CARLOS_HOST": rt.Host}},
-		{"no control channel", &ExecBackend{Region: "uk", Cache: cache}, false,
+		{"no control channel", &ExecBackend{ServedPools: eligibleSharedPools, Region: "uk", Cache: cache}, false,
 			map[string]string{"CARLOS_CONTROL_SOCKET": absent, "CARLOS_PURGE": "header", "CARLOS_REGION": "uk", "CARLOS_HOST": rt.Host}},
-		{"no cache", &ExecBackend{Region: "uk"}, true,
+		{"no cache", &ExecBackend{ServedPools: eligibleSharedPools, Region: "uk"}, true,
 			map[string]string{"CARLOS_CONTROL_SOCKET": control, "CARLOS_PURGE": absent, "CARLOS_REGION": "uk", "CARLOS_HOST": rt.Host}},
-		{"a home box, no region", &ExecBackend{Cache: cache}, true,
+		{"a home box, no region", &ExecBackend{ServedPools: eligibleSharedPools, Cache: cache}, true,
 			map[string]string{"CARLOS_CONTROL_SOCKET": control, "CARLOS_PURGE": "header", "CARLOS_REGION": absent, "CARLOS_HOST": rt.Host}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -97,7 +97,7 @@ func TestAgentOwnedVarsAreMovesBoxOwned(t *testing.T) {
 // instance file sets is one of them; one inherited from the agent's
 // process is not, and neither is anything the agent adds.
 func TestLaunchLayersNamesTheInstanceLayers(t *testing.T) {
-	b := &ExecBackend{DataDir: t.TempDir(), Region: "ie"}
+	b := &ExecBackend{ServedPools: eligibleSharedPools, DataDir: t.TempDir(), Region: "ie"}
 	rt := registry.Route{Host: "a.go.example.com", Socket: filepath.Join(b.DataDir, "a.sock")}
 	t.Setenv("PWD", "/inherited")
 	if err := os.WriteFile(filepath.Join(b.DataDir, rt.Host+".env"), []byte("MINE=1\nHOSTNAME=instance\nCARLOS_REGION=fake\n"), 0o600); err != nil {

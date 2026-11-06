@@ -13,6 +13,7 @@ import (
 	"github.com/carlosframework/platform/internal/hafresh"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/lease/locktest"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
@@ -41,7 +42,7 @@ func (a *placementAcquire) ServeHTTP(w http.ResponseWriter, r *http.Request, rt 
 	defer a.mu.Unlock()
 	if a.held == nil {
 		a.acquires++
-		h, err := lease.AcquireHA(r.Context(), a.bucket, a.prefix, "eu-west-1", hafresh.Marker{}, hafresh.Proofs{})
+		h, err := lease.AcquireHA(r.Context(), a.bucket, a.prefix, "eu-west-1", hafresh.Marker{}, hafresh.Proofs{LocalEligible: func() bool { return true }})
 		if err != nil {
 			http.Error(w, err.Error(), 503)
 			return true
@@ -88,7 +89,7 @@ func testFrontPlacementPausedPeer(t *testing.T, previousHolder, stillHeld bool) 
 	}
 	fx.PutLock(prefix, body)
 	cfg := activator.Config{Bucket: fx.Bucket, Idle: time.Hour, Self: func() hafresh.Self { return self }}
-	a := &placementAcquire{Service: activator.New(cfg, &activator.ExecBackend{Cfg: cfg}, nil), bucket: fx.Bucket, prefix: prefix}
+	a := &placementAcquire{Service: activator.New(cfg, &activator.ExecBackend{ServedPools: (provision.ReconcileConfig{}).ServedPools, Cfg: cfg}, nil), bucket: fx.Bucket, prefix: prefix}
 	t.Cleanup(func() {
 		a.Service.Shutdown(context.Background())
 		if a.held != nil {
@@ -211,7 +212,7 @@ func TestPlacementCanceledDialRealWiring(t *testing.T) {
 			}
 			fx.PutLock(prefix, body)
 			cfg := activator.Config{Bucket: fx.Bucket, Idle: time.Hour, Self: func() hafresh.Self { return self }}
-			a := &placementAcquire{Service: activator.New(cfg, &activator.ExecBackend{Cfg: cfg}, nil), bucket: fx.Bucket, prefix: prefix}
+			a := &placementAcquire{Service: activator.New(cfg, &activator.ExecBackend{ServedPools: (provision.ReconcileConfig{}).ServedPools, Cfg: cfg}, nil), bucket: fx.Bucket, prefix: prefix}
 			t.Cleanup(func() {
 				a.Service.Shutdown(context.Background())
 				if a.held != nil {
@@ -317,7 +318,7 @@ func TestPlacementCanceledDialRealWiring(t *testing.T) {
 func TestForwardTLSFailureIsHostLocalRealWiring(t *testing.T) {
 	fx := locktest.NewLockFixture(t)
 	cfg := activator.Config{Bucket: fx.Bucket, Idle: time.Hour, Self: func() hafresh.Self { return hafresh.Self{Ref: "annie", IID: "i-a"} }}
-	a := &placementAcquire{Service: activator.New(cfg, &activator.ExecBackend{Cfg: cfg}, nil)}
+	a := &placementAcquire{Service: activator.New(cfg, &activator.ExecBackend{ServedPools: (provision.ReconcileConfig{}).ServedPools, Cfg: cfg}, nil)}
 	t.Cleanup(func() { a.Service.Shutdown(context.Background()) })
 	// A is a true holder; its own failure must not change B's placement peer.
 	held, err := json.Marshal(hafresh.Lock{Generation: 9, ExpiresAt: time.Now().Add(time.Minute), Owner: hafresh.OwnerFor(hafresh.Self{Ref: "betty", IID: "i-b"}, 7, true)})

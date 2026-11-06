@@ -21,7 +21,7 @@ import (
 )
 
 func TestStatelessBinaryArguments(t *testing.T) {
-	b := &ExecBackend{}
+	b := &ExecBackend{ServedPools: eligibleSharedPools}
 	rt := testRoute("shop.example.com")
 	rt.DBPath = "/data/old.db"
 	if got, want := b.statelessArgv(rt, "/opt/shop", "/run/shop.sock"), []string{"/opt/shop", "--socket", "/run/shop.sock"}; !slices.Equal(got, want) {
@@ -215,7 +215,7 @@ func TestStatelessWakeHasNoDatabaseWork(t *testing.T) {
 }
 
 func TestStatelessEveryEnvironment(t *testing.T) {
-	b := &ExecBackend{Region: "region"}
+	b := &ExecBackend{ServedPools: eligibleSharedPools, Region: "region"}
 	rt := testRoute("shop.example.com")
 	rt.Stateless = true
 	env := map[string]string{"CARLOS_DB": "user-override", "KEEP": "yes"}

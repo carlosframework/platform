@@ -47,20 +47,21 @@ type PlacementPeerView struct {
 
 // DecidePlacement supplies routing advice only. The selected box still acquires
 // through AcquireHA, including its emptiness and termination proofs.
-func DecidePlacement(rt registry.Route, self hafresh.Self, view *hafresh.View, s boxchoice.WakeSnapshot, peers PlacementPeerView, now time.Time) PlacementDecision {
+func DecidePlacement(rt registry.Route, self hafresh.Self, view *hafresh.View, s boxchoice.WakeSnapshot, localEligible bool, peers PlacementPeerView, now time.Time) PlacementDecision {
 	base := func(reason string) PlacementDecision {
-		if s.Enabled && s.LocalDenied {
+		if !localEligible || (s.Enabled && s.LocalDenied) {
 			return PlacementDecision{Kind: Refuse, Reason: reason}
 		}
 		return PlacementDecision{Reason: reason}
 	}
 	if !s.Enabled {
-		return PlacementDecision{Reason: "base-switch-off"}
+		return base("base-switch-off")
 	}
 	if view == nil {
 		return base("base-no-observation")
 	}
 	clean := ""
+	recoveryReceiver := false
 	if !view.Absent {
 		if m := view.Lock.Release; m != nil {
 			if !view.HAOn() || m.V != 1 || m.Box == "" {
@@ -74,23 +75,27 @@ func DecidePlacement(rt registry.Route, self hafresh.Self, view *hafresh.View, s
 			if !ok || !owner.HA {
 				return base("base-unknown-owner")
 			}
-			if owner.Ref == self.Ref || (self.IID != "" && owner.IID == self.IID) {
+			if localEligible && (owner.Ref == self.Ref || (self.IID != "" && owner.IID == self.IID)) {
 				return base("base-self-owner")
 			}
 			if !now.After(view.Lock.ExpiresAt) {
 				return base("base-held-owner")
 			}
-			if peers.Suspect[owner.Ref] {
+			if localEligible && peers.Suspect[owner.Ref] {
 				return base("peer-suspect")
 			}
-			if !peers.Saturated && s.Usable {
+			if !peers.Saturated && s.Usable && !peers.Suspect[owner.Ref] {
 				for _, c := range s.Serving {
-					if c.BoxID == owner.Ref && boxchoice.HeadroomFresh(c.Generation, now) {
+					if c.BoxID == owner.Ref && (localEligible || c.BoxID != s.Self) && boxchoice.HeadroomFresh(c.Generation, now) {
 						return PlacementDecision{Kind: Recovery, Ref: owner.Ref, Reason: "owner-recovery"}
 					}
 				}
 			}
-			return base("base-owner-outside-view")
+			if localEligible {
+				return base("base-owner-outside-view")
+			}
+			// The receiver still needs expiry and the existing termination proof.
+			recoveryReceiver = true
 		}
 	}
 	if !s.Usable || s.Self == "" {
@@ -107,7 +112,7 @@ func DecidePlacement(rt registry.Route, self hafresh.Self, view *hafresh.View, s
 			excluded = true
 			continue
 		}
-		if s.LocalDenied && c.BoxID == s.Self {
+		if (!localEligible || s.LocalDenied) && c.BoxID == s.Self {
 			continue
 		}
 		filtered.Serving = append(filtered.Serving, c)
@@ -126,7 +131,12 @@ func DecidePlacement(rt registry.Route, self hafresh.Self, view *hafresh.View, s
 	if choice.OverCapacity {
 		reason = "over-capacity"
 	}
-	return PlacementDecision{Kind: Place, Ref: choice.Ref, OverCapacity: choice.OverCapacity, Reason: reason}
+	kind := Place
+	if recoveryReceiver {
+		kind = Recovery
+		reason = "expired-owner-receiver"
+	}
+	return PlacementDecision{Kind: kind, Ref: choice.Ref, OverCapacity: choice.OverCapacity, Reason: reason}
 }
 
 type placementDiagnostics struct {

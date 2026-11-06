@@ -15,6 +15,7 @@ import (
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/hafresh"
 	"github.com/carlosframework/platform/internal/lease/locktest"
+	"github.com/carlosframework/platform/internal/provision"
 )
 
 const unreachableBody = "instance is waking elsewhere; retry shortly\n"
@@ -48,7 +49,7 @@ func deadHolderGuard(t *testing.T, blackholed bool) {
 	fx.PutLock(prefix, body)
 	cfg := activator.Config{Bucket: fx.Bucket, Idle: time.Hour,
 		Self: func() hafresh.Self { return hafresh.Self{Ref: "annie", IID: "i-a"} }}
-	svc := activator.New(cfg, &activator.ExecBackend{Cfg: cfg}, nil)
+	svc := activator.New(cfg, &activator.ExecBackend{ServedPools: (provision.ReconcileConfig{}).ServedPools, Cfg: cfg}, nil)
 	x := edge.NewHAForwardScene(t, svc)
 
 	// The holder serves one forward.

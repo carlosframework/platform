@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -107,7 +108,7 @@ func TestTerminationFinalizerPagesThroughWiring(t *testing.T) {
 				return nil, errors.New("unavailable")
 			}
 			a.Backend.OwnerTerminated = a.Confirmer.Terminated
-			body, _ := json.Marshal(hafresh.Lock{Generation: 5, Owner: hafresh.OwnerFor(hafresh.Self{Ref: "dead", IID: "i-1123456789abcdef0"}, 1, true), ExpiresAt: time.Now().Add(-time.Hour)})
+			body, _ := json.Marshal(hafresh.Lock{Generation: 5, Owner: hafresh.OwnerFor(hafresh.Self{Ref: "dead", IID: "i-1123456789abcdef0"}, 1, true), ExpiresAt: time.Now().Add(-time.Minute)})
 			fx.PutLock("instances/"+rt.Host, body)
 			type page struct{ Level, Subject, Body string }
 			var pages []page
@@ -155,6 +156,65 @@ func TestTerminationFinalizerPagesThroughWiring(t *testing.T) {
 				if request == "PUT instances/"+rt.Host+"/lock.json" {
 					t.Fatal("refused finalizer wrote lock")
 				}
+			}
+		})
+	}
+}
+
+func TestDeparturePageFailureIncludesCause(t *testing.T) {
+	for _, site := range []string{"pending-identity", "replacement", "departure"} {
+		t.Run(site, func(t *testing.T) {
+			x := newScanRig(t, 0)
+			repo := bindScanIdentity(t, x, "fixed", x.d.Box.InstanceID)
+			repo.Now = func() time.Time { return x.now }
+			x.c.cfg.Identities = repo
+			x.c.cfg.NewReader = nil
+			var lines []string
+			x.c.cfg.Logf = func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+			cause := errors.New("operation error SNS: Publish, AuthorizationError: no identity-based policy allows SNS:Publish")
+			calls := 0
+			x.c.cfg.PageIdentity = func(context.Context, registry.HAPendingTermination, string) error { calls++; return cause }
+			x.c.cfg.Page = func(context.Context, registry.HADeparture, []provision.DepartureHost) error { calls++; return cause }
+			iid := "i-2123456789abcdef0"
+			if site == "departure" {
+				iid = x.d.Box.InstanceID
+				x.inv.Records = []provision.DepartureHost{{Host: "side.example.com", Kind: "sidecar"}}
+			} else {
+				repo.Fixed["fixed"] = iid
+				obs, ok, err := repo.Resolve(t.Context(), "fixed", "")
+				if err != nil || !ok {
+					t.Fatalf("identity: %v %v", ok, err)
+				}
+				obs.PublishedAt = time.Time{}
+				x.c.view.Peers = []hadeparture.BoxObservation{obs}
+				if site == "pending-identity" {
+					h := registry.HAPendingTermination{Account: x.d.Box.Account, Region: repo.Region, IID: iid, ReceivedAt: x.now}
+					if err := x.r.ParkTermination(t.Context(), h, ""); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if err := x.c.step(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if calls != 1 {
+				t.Fatalf("page calls=%d logs=%v", calls, lines)
+			}
+			var failures []string
+			for _, line := range lines {
+				if strings.HasPrefix(line, "ha_departure_page code=failed") {
+					failures = append(failures, line)
+				}
+			}
+			if len(failures) != 1 || !strings.Contains(failures[0], "error="+cause.Error()) || !strings.Contains(failures[0], "iid="+iid) || site == "departure" && !strings.Contains(failures[0], "id="+x.d.ID) {
+				t.Fatalf("failure lost cause or identity: %v", failures)
+			}
+			x.now = x.now.Add(30 * time.Second)
+			if err := x.c.step(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if calls != 1 {
+				t.Fatalf("page failure changed throttle: calls=%d", calls)
 			}
 		})
 	}

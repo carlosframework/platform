@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/boxchoice"
+	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -21,7 +22,7 @@ func wakeFile(ref string) map[string]any {
 		"v": 1, "box": ref, "box_id": "i-" + ref, "eip": "203.0.113.10",
 		"region": "ie", "placement": "hapair", "data_bucket": "data", "secrets_key_fp": "fp",
 		"generation": wakeNow.Format(time.RFC3339Nano), "capabilities": []string{boxchoice.Capability},
-		"hibernation_configured": true, "serves_shared_pool": false,
+		"hibernation_configured": true, "serves_shared_pool": false, "served_pools": []string{""},
 		"hosts":    map[string]any{wakeRoute.Host: map[string]any{"role": "home", "account": wakeRoute.Account, "app": wakeRoute.App}},
 		"headroom": map[string]any{"mem_free_mib": 50, "mem_total_mib": 100, "disk_free_mib": 50, "disk_total_mib": 100, "awake": 2, "apps": map[string]any{release.OpsAccount + "/shop": 2}},
 	}
@@ -437,5 +438,40 @@ func TestWakeSnapshotNoIO(t *testing.T) {
 	}
 	if store.calls != 0 {
 		t.Fatalf("projection made %d store calls", store.calls)
+	}
+}
+
+func TestWakePlacementFiltersEveryPool(t *testing.T) {
+	for _, sidecar := range []bool{false, true} {
+		for _, pool := range []string{"", "ha"} {
+			for _, evidence := range []any{nil, "absent", "bad", []string{}, []string{""}, []string{"ha"}, []any{"ha", nil}} {
+				own, peer := wakeFile("self"), wakeFile("peer")
+				own["served_pools"], peer["served_pools"] = evidence, evidence
+				if text, ok := evidence.(string); ok && text == "absent" {
+					delete(own, "served_pools")
+					delete(peer, "served_pools")
+				}
+				rt := wakeRoute
+				rt.Pool = pool
+				placement := ""
+				if sidecar {
+					rt.Host = provision.SidecarHost("bot", rt.App, rt.Account)
+					rt.Kind = provision.SidecarKind
+					rt.Provisioned = true
+					rt.Region = "hapair"
+					placement = provision.PlacementAny
+				}
+				s := wakeMap(t, own, peer).dutySnapshot(rt, wakeNow, placement)
+				valid := false
+				if pools, ok := evidence.([]string); ok {
+					for _, p := range pools {
+						valid = valid || p == pool
+					}
+				}
+				if s.LocalDenied == valid || (len(s.Serving) > 0) != valid {
+					t.Fatalf("sidecar=%v pool=%q evidence=%v snapshot=%+v", sidecar, pool, evidence, s)
+				}
+			}
+		}
 	}
 }

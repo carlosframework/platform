@@ -14,7 +14,7 @@ import (
 )
 
 func TestClaimFirstWakeCreatesAuthorizedInstanceDirectory(t *testing.T) {
-	b := &activator.ExecBackend{DataDir: t.TempDir()}
+	b := &activator.ExecBackend{ServedPools: testSharedPoolEvidence, DataDir: t.TempDir()}
 	host := "first-claim.example"
 	rt := registry.Route{Host: host, DBPath: provision.NestedDBPath(b.DataDir, host), Socket: provision.NestedSocket(host)}
 	parent := filepath.Join(b.DataDir, "instances")

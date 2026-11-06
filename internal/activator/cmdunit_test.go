@@ -32,7 +32,7 @@ func (s *syncBuffer) Write(p []byte) (int, error) {
 func (s *syncBuffer) String() string { s.mu.Lock(); defer s.mu.Unlock(); return s.b.String() }
 
 func TestCmdVarsComposeTheRunEnvironment(t *testing.T) {
-	b := &ExecBackend{Region: "ie"}
+	b := &ExecBackend{ServedPools: eligibleSharedPools, Region: "ie"}
 	rt := registry.Route{Host: "h.example.com"}
 	file := map[string]string{
 		"APP_KEY": "k", "CARLOS_ADMIN_TOKEN": "tok", "CARLOS_CONTROL_SOCKET": "/x", "CARLOS_PURGE": "header",

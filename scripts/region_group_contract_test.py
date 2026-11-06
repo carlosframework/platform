@@ -4,6 +4,7 @@ Pass region-host's event file. The fixed snapshot was generated from the
 Task 2 base commit using fixed_state_unchanged, with the same mock region.
 """
 import ast
+import copy
 import re
 import base64
 import gzip
@@ -68,13 +69,27 @@ SSM_CORE = {
 }
 
 
+def audit_alert_publish(plan, role, topics):
+    rows = [r for r in plan['planned_values']['root_module']['resources']
+            if r['type'] == 'aws_iam_role_policy' and r['name'] == 'alert_publish']
+    assert len(rows) == bool(topics), rows
+    if topics:
+        assert rows[0]['address'] == 'aws_iam_role_policy.alert_publish[0]'
+        assert rows[0]['values']['role'] == role
+        assert json.loads(rows[0]['values']['policy']) == {
+            'Version': '2012-10-17', 'Statement': [
+                {'Effect': 'Allow', 'Action': ['sns:Publish'], 'Resource': sorted(set(topics))}]}
+
+
 def audit_group(plan, dns):
     rows = plan['planned_values']['root_module']['resources']
     resources = {r['address']: r['values'] for r in rows if r['mode'] == 'managed'}
     policies = {r['name']: json.loads(r['values']['policy'])['Statement'] for r in rows
                 if r['type'] == 'aws_iam_role_policy'}
     expected = {'group', 'host_buckets', 'host_metrics', 'host_terminations',
-                'host_ssm_parameter_scope', 'host_release_key_deny'}
+                'host_ssm_parameter_scope', 'host_release_key_deny', 'alert_publish'}
+    topic = 'arn:aws:sns:eu-west-1:123456789012:carlos-dev-ie-group-alerts'
+    audit_alert_publish(plan, 'carlos-dev-ie-group', [topic])
     if dns:
         expected |= {'host_route53', 'host_steering'}
     assert set(policies) == expected, set(policies)
@@ -90,7 +105,7 @@ def audit_group(plan, dns):
     statements.append({'Effect': 'Allow', 'Action': sorted(SSM_CORE), 'Resource': '*'})
     actions = {a for s in statements if s['Effect'] == 'Allow' for a in seq(s['Action'])}
     expected_actions = SSM_CORE | {
-        'ssm:GetParameterHistory', 'ssm:GetParametersByPath', 'kms:Decrypt',
+        'sns:Publish', 'ssm:GetParameterHistory', 'ssm:GetParametersByPath', 'kms:Decrypt',
         'autoscaling:CompleteLifecycleAction', 'ec2:DescribeInstances',
         's3:GetObject', 's3:PutObject', 's3:DeleteObject', 's3:GetObjectVersion',
         's3:ListBucket', 's3:GetBucketLocation', 's3:DeleteObjectVersion',
@@ -108,6 +123,7 @@ def audit_group(plan, dns):
     parameter_resources = ['arn:aws:ssm:eu-west-1:123456789012:parameter/carlos/dev/' + p
                            for p in ['ie', 'ie/*', 'shared', 'shared/*']]
     groups = [
+        (['sns:Publish'], [topic]),
         (['ssm:GetParameter', 'ssm:GetParameters', 'ssm:GetParameterHistory', 'ssm:GetParametersByPath'], parameter_resources),
         (['kms:Decrypt'], ['arn:aws:kms:eu-west-1:123456789012:key/00000000-0000-0000-0000-000000000001']),
         (['autoscaling:CompleteLifecycleAction'], ['arn:aws:autoscaling:eu-west-1:123456789012:autoScalingGroup:*:autoScalingGroupName/carlos-dev-ie-group']),
@@ -228,13 +244,29 @@ def audit_group(plan, dns):
 
 def main(path):
     seen = set()
+    fixed_alert_plans = {}
+    topic = 'arn:aws:sns:eu-west-1:123456789012:carlos-dev-ie-group-alerts'
+    alert_cases = {
+        'ha_alert_publish_scope': ('carlos-dev-ie-group', [topic]),
+        'ha_alert_publish_both': ('carlos-dev-ie-group', [topic, 'arn:aws:sns:eu-west-1:123456789012:explicit-group-alerts']),
+        'ha_alert_publish_group_none': ('carlos-dev-ie-group', []),
+        'ha_alert_publish_fixed_none': ('carlos-test-fixed', []),
+        'ha_alert_publish_fixed_explicit': ('carlos-test-fixed', [topic]),
+    }
     for line in Path(path).read_text().splitlines():
         event = json.loads(line)
         plan = event.get('test_plan')
         run = event.get('@testrun')
         if plan is None:
             continue
-        if run == 'fixed_state_unchanged':
+        if run in alert_cases:
+            audit_alert_publish(plan, *alert_cases[run])
+            if run.startswith('ha_alert_publish_fixed_'):
+                fixed_alert_plans[run] = {r['address']: r['change']['after']
+                    for r in plan['resource_changes'] if r['mode'] == 'managed'
+                    and r['address'] != 'aws_iam_role_policy.alert_publish[0]'}
+            seen.add(run)
+        elif run == 'fixed_state_unchanged':
             actual = {r['address'].replace('[0]', ''): r['change']['after'] for r in plan['resource_changes'] if r['mode'] == 'managed'}
             expected = json.loads((Path(__file__).parent / 'testdata/region-group-plan/fixed-resource-contract.json').read_text())
             assert actual == expected, 'fixed resource attributes changed from Task 2 base'
@@ -265,10 +297,39 @@ def main(path):
         elif run in {'group_iam_exact_scope', 'group_dns_duties_enabled'}:
             audit_group(plan, run == 'group_dns_duties_enabled')
             seen.add(run)
-    assert seen == {'fixed_state_unchanged', 'group_iam_exact_scope', 'group_dns_duties_enabled', 'group_boot_quotes', 'real_dev_user_data'}, seen
+    assert seen == {'fixed_state_unchanged', 'group_iam_exact_scope', 'group_dns_duties_enabled', 'group_boot_quotes', 'real_dev_user_data'} | set(alert_cases), seen
+    assert fixed_alert_plans['ha_alert_publish_fixed_none'] == fixed_alert_plans['ha_alert_publish_fixed_explicit'], 'explicit fixed alert grant changed unrelated resources'
 
 
 class ContractTests(unittest.TestCase):
+    def test_alert_publish_exact_policy(self):
+        topic = 'arn:aws:sns:eu-west-1:123456789012:carlos-dev-ie-group-alerts'
+        policy = {'Version': '2012-10-17', 'Statement': [
+            {'Effect': 'Allow', 'Action': ['sns:Publish'], 'Resource': [topic]}]}
+        row = {'address': 'aws_iam_role_policy.alert_publish[0]', 'type': 'aws_iam_role_policy',
+               'mode': 'managed', 'name': 'alert_publish',
+               'values': {'role': 'carlos-dev-ie-group', 'policy': json.dumps(policy)}}
+        plan = {'planned_values': {'root_module': {'resources': [row]}}}
+        audit_alert_publish(plan, 'carlos-dev-ie-group', [topic])
+        audit_alert_publish({'planned_values': {'root_module': {'resources': []}}}, 'unused', [])
+        mutations = {
+            'wildcard': lambda r: r['values'].update(policy=json.dumps(dict(policy, Statement=[
+                dict(policy['Statement'][0], Resource=['*'])]))),
+            'unrelated role': lambda r: r['values'].update(role='carlos-other'),
+            'subscription': lambda r: r['values'].update(policy=json.dumps(dict(policy, Statement=[
+                dict(policy['Statement'][0], Action=['sns:Publish', 'sns:Subscribe'])]))),
+            'extra statement': lambda r: r['values'].update(policy=json.dumps(dict(policy, Statement=
+                policy['Statement'] + [{'Effect': 'Allow', 'Action': ['kms:Decrypt'], 'Resource': ['*']}]))),
+        }
+        for label, mutate in mutations.items():
+            with self.subTest(label=label):
+                bad = copy.deepcopy(plan)
+                mutate(bad['planned_values']['root_module']['resources'][0])
+                with self.assertRaises(AssertionError):
+                    audit_alert_publish(bad, 'carlos-dev-ie-group', [topic])
+        with self.assertRaises(AssertionError):
+            audit_alert_publish(plan, 'carlos-dev-ie-group', [])
+
     def test_ssm_core_inheritance_and_explicit_deny(self):
         resource = 'arn:aws:ssm:eu-west-1:123456789012:parameter/carlos/release-key'
         statements = [{'Effect': 'Allow', 'Action': sorted(SSM_CORE), 'Resource': '*'}]

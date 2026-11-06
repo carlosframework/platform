@@ -132,7 +132,7 @@ func (m *homeMap) dutySnapshot(rt registry.Route, now time.Time, sidecarPlacemen
 		return out
 	}
 	p := decodeWakePlacement(own)
-	out.LocalDenied = p.localDenied
+	out.LocalDenied = p.localDenied || !own.ServedPools.Serves(rt.Pool)
 	if rt.IsSidecar() {
 		out.LocalDenied = out.LocalDenied || !sidecarBoxEligible(own, rt, sidecarPlacement)
 	}
@@ -171,7 +171,7 @@ func (m *homeMap) dutySnapshot(rt registry.Route, now time.Time, sidecarPlacemen
 			continue
 		}
 		out.Peers[ref] = true
-		if fields.localDenied {
+		if fields.localDenied || !f.ServedPools.Serves(rt.Pool) {
 			continue
 		}
 		if rt.IsSidecar() {

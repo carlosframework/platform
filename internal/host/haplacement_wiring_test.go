@@ -375,7 +375,7 @@ func TestColdPlacementProcess(t *testing.T) {
 	if err := reg.Upsert(rt); err != nil {
 		t.Fatal(err)
 	}
-	backend := &activator.ExecBackend{Cfg: cfg, Registry: reg, DataDir: data, RunDirOverride: run, Control: instancectl.NewClient(filepath.Join(root, "unused-control.sock"))}
+	backend := &activator.ExecBackend{ServedPools: (provision.ReconcileConfig{}).ServedPools, Cfg: cfg, Registry: reg, DataDir: data, RunDirOverride: run, Control: instancectl.NewClient(filepath.Join(root, "unused-control.sock"))}
 	svc := activator.New(cfg, &activator.SplitBackend{Exec: backend, Unit: &activator.UnitBackend{}}, reg)
 	if _, err := edge.New(reg, svc); err != nil {
 		t.Fatal(err)

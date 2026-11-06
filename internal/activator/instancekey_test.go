@@ -175,7 +175,7 @@ func TestEnsureInstanceKeyDefersToTheRenderedConfiguration(t *testing.T) {
 }
 
 func TestBackfillInstanceKeyAppendsOnlyToAnExistingEnvFile(t *testing.T) {
-	b := &ExecBackend{DataDir: t.TempDir()}
+	b := &ExecBackend{ServedPools: eligibleSharedPools, DataDir: t.TempDir()}
 	fresh := registry.Route{Host: "new.example.com", Socket: "/run/carlos/new.sock"}
 	got, err := b.BackfillInstanceKey(t.Context(), fresh)
 	if err != nil || got != InstanceKeyNoEnvFile {
@@ -324,7 +324,7 @@ func TestEnsureInstanceKeyRedoesAFailedSyncBeforeReportingSuccess(t *testing.T) 
 // Ruling 26: a replica row is never minted a key, on any path; the only
 // key it may hold is its home's (replicaKeyGate).
 func TestReplicaRowsGetNoPlatformKey(t *testing.T) {
-	b := &ExecBackend{DataDir: t.TempDir()}
+	b := &ExecBackend{ServedPools: eligibleSharedPools, DataDir: t.TempDir()}
 	rt := registry.Route{Host: "shop-au.example.com", Kind: "instance", Socket: "/run/carlos/shop-au.sock", Replica: true}
 	envPath := filepath.Join(b.DataDir, rt.Host+".env")
 	if err := os.WriteFile(envPath, []byte("CARLOS_ADMIN_TOKEN=t\n"), 0o600); err != nil {
@@ -374,7 +374,7 @@ func TestEnsureInstanceKeyRefusesToFollowASymlink(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			b := &ExecBackend{DataDir: t.TempDir()}
+			b := &ExecBackend{ServedPools: eligibleSharedPools, DataDir: t.TempDir()}
 			rt := registry.Route{Host: "shop.example.com", Socket: "/run/carlos/shop.sock"}
 			target := filepath.Join(t.TempDir(), "someone-elses-file")
 			if err := os.WriteFile(target, []byte(tc.target), tc.mode); err != nil {
@@ -577,7 +577,7 @@ func TestEnsureInstanceKeyOpenRefusesALinkSwappedInAfterTheRead(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			b := &ExecBackend{DataDir: t.TempDir()}
+			b := &ExecBackend{ServedPools: eligibleSharedPools, DataDir: t.TempDir()}
 			rt := registry.Route{Host: "shop.example.com", Socket: "/run/carlos/shop.sock"}
 			path := filepath.Join(b.DataDir, rt.Host+".env")
 			if err := os.WriteFile(path, []byte(tc.own), 0o600); err != nil {
@@ -1013,7 +1013,7 @@ func TestBackfillAndAStartsMintRacingOnOneHostWriteOneKey(t *testing.T) {
 	const rounds = 40
 	tok := "CARLOS_ADMIN_TOKEN=" + strings.Repeat("b", 64) + "\n"
 	for i := range rounds {
-		b := &ExecBackend{DataDir: t.TempDir()}
+		b := &ExecBackend{ServedPools: eligibleSharedPools, DataDir: t.TempDir()}
 		b.ConfiguredKey = func(ctx context.Context, _ registry.Route) (string, error) {
 			select {
 			case <-time.After(5 * time.Millisecond): // a slow bucket that sets no key

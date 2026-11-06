@@ -151,7 +151,7 @@ func cgroupInode(t *testing.T, path string) uint64 {
 // the tier written again, and stays up.
 func killHostRespawn(t *testing.T, manager *cgroup.Manager, build func() *exec.Cmd) {
 	const host = "killhost.claimspawn.example"
-	b := &ExecBackend{Cgroups: manager}
+	b := &ExecBackend{ServedPools: eligibleSharedPools, Cgroups: manager}
 	rt := registry.Route{Host: host}
 	dir := filepath.Join(manager.Root(), cgroup.ExecName(host))
 	var last uint64
@@ -191,7 +191,7 @@ func killHostRespawn(t *testing.T, manager *cgroup.Manager, build func() *exec.C
 // delegated, and g1 is untouched by every kill.
 func killSidecarRespawn(t *testing.T, manager *cgroup.Manager, build func() *exec.Cmd) {
 	const host = "killsidecar.claimspawn.example"
-	b := &ExecBackend{Cgroups: manager, GenContainment: true, DataDir: t.TempDir(), OptDir: t.TempDir()}
+	b := &ExecBackend{ServedPools: eligibleSharedPools, Cgroups: manager, GenContainment: true, DataDir: t.TempDir(), OptDir: t.TempDir()}
 	rt := registry.Route{Host: host, Kind: "instance", DBPath: provision.DefaultDBPath(b.DataDir, host),
 		Socket: filepath.Join(provision.SocketDir, host+".sock")}
 	parent := filepath.Join(manager.Root(), cgroup.ExecName(host))

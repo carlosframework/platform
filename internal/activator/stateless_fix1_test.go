@@ -312,7 +312,7 @@ func TestStatelessFinalRecordRunsAfterPendingWrite(t *testing.T) {
 			ctx = a.withStatelessFinalCheck(ctx, rt)
 			launch := func() error { return runExecGate(ctx) }
 			if seam == "launchGate" {
-				launch = (&ExecBackend{}).launchGate(ctx, rt.Host)
+				launch = (&ExecBackend{ServedPools: eligibleSharedPools}).launchGate(ctx, rt.Host)
 			}
 			for i := 0; i < 3; i++ {
 				if err := launch(); err != nil {

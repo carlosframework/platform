@@ -19,7 +19,7 @@ func TestReplicaRetirementRequiresBothLayoutsEmpty(t *testing.T) {
 			{name: "empty", ok: true}, {name: "nested-process", nested: true}, {name: "flat-process", flat: true}, {name: "unreadable", readErr: errors.New("unreadable")},
 		} {
 			t.Run(runtime+"/"+tc.name, func(t *testing.T) {
-				b := &ExecBackend{CgroupEvents: func(string, string) (bool, bool, error) { return true, tc.nested, tc.readErr }}
+				b := &ExecBackend{ServedPools: eligibleSharedPools, CgroupEvents: func(string, string) (bool, bool, error) { return true, tc.nested, tc.readErr }}
 				b.openHostCleanup = func(string) (hostCleanup, error) { return &goldenHostCgroup{populated: tc.flat}, nil }
 				err := b.ReplicaRetirementEmpty(registry.Route{Host: "shop.example.com", Kind: "instance", Runtime: runtime})
 				if (err == nil) != tc.ok {
@@ -28,7 +28,7 @@ func TestReplicaRetirementRequiresBothLayoutsEmpty(t *testing.T) {
 			})
 		}
 	}
-	b := &ExecBackend{CgroupEvents: func(string, string) (bool, bool, error) { return false, false, nil }}
+	b := &ExecBackend{ServedPools: eligibleSharedPools, CgroupEvents: func(string, string) (bool, bool, error) { return false, false, nil }}
 	b.openHostCleanup = func(string) (hostCleanup, error) { return nil, cgroup.ErrNoDelegation }
 	if b.ReplicaRetirementEmpty(registry.Route{Host: "shop.example.com"}) == nil {
 		t.Fatal("no delegation proves nothing")

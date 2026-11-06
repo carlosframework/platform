@@ -44,7 +44,7 @@ func TestExecBackendLeaseIdentityDefaultsToTheProcess(t *testing.T) {
 	defer ref.Release(ctx)
 	wantOwner, refExpiry := lockOf(t, fx, "ref.example.com")
 
-	plain := &ExecBackend{Cfg: cfg, DataDir: t.TempDir(), OptDir: t.TempDir()}
+	plain := &ExecBackend{ServedPools: eligibleSharedPools, Cfg: cfg, DataDir: t.TempDir(), OptDir: t.TempDir()}
 	l, err := plain.Acquire(ctx, registry.Route{Host: "shop.example.com", Kind: "instance"})
 	if err != nil {
 		t.Fatal(err)
@@ -62,7 +62,7 @@ func TestExecBackendLeaseIdentityDefaultsToTheProcess(t *testing.T) {
 	}
 
 	id := hafresh.Self{Ref: "pi-1", IID: "i-pi-1", Account: "123456789012", Region: "eu-west-1", Boot: "boot-pi-1"}
-	named := &ExecBackend{Cfg: cfg, DataDir: t.TempDir(), OptDir: t.TempDir(), LeaseIdentity: &id, LeaseTTL: 30 * time.Second}
+	named := &ExecBackend{ServedPools: eligibleSharedPools, Cfg: cfg, DataDir: t.TempDir(), OptDir: t.TempDir(), LeaseIdentity: &id, LeaseTTL: 30 * time.Second}
 	before := time.Now()
 	l2, err := named.Acquire(ctx, registry.Route{Host: "cafe.example.com", Kind: "instance"})
 	if err != nil {

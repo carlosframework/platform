@@ -58,7 +58,7 @@ func TestEnsureInstanceKeyAsksTheBucketBeforeItMints(t *testing.T) {
 		{"an own key: present, nothing asked", tok + InstanceKeyVar + "=" + strings.Repeat("K", 43) + "=\n", "", &bucketKey{key: "key-A"}, InstanceKeyPresent, false, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			b := &ExecBackend{DataDir: t.TempDir()}
+			b := &ExecBackend{ServedPools: eligibleSharedPools, DataDir: t.TempDir()}
 			if tc.bucket != nil {
 				b.ConfiguredKey = tc.bucket.read
 			}
@@ -104,7 +104,7 @@ func TestEnsureInstanceKeyAsksTheBucketBeforeItMints(t *testing.T) {
 // The mint's bucket read is bounded by configReadTimeout and by the
 // launch's own context, whichever ends first.
 func TestEnsureInstanceKeyBoundsTheBucketRead(t *testing.T) {
-	b := &ExecBackend{DataDir: t.TempDir()}
+	b := &ExecBackend{ServedPools: eligibleSharedPools, DataDir: t.TempDir()}
 	var deadline time.Time
 	b.ConfiguredKey = func(ctx context.Context, _ registry.Route) (string, error) {
 		deadline, _ = ctx.Deadline()
@@ -190,7 +190,7 @@ func TestFirstStartWaitsForTheConfiguredKey(t *testing.T) {
 // lock every other row's mint waits on. Host A's read blocks until the
 // test releases it; host B mints meanwhile; A then mints too.
 func TestASlowBucketReadForOneHostDoesNotBlockAnothersMint(t *testing.T) {
-	b := &ExecBackend{DataDir: t.TempDir()}
+	b := &ExecBackend{ServedPools: eligibleSharedPools, DataDir: t.TempDir()}
 	release := make(chan struct{})
 	entered := make(chan struct{})
 	b.ConfiguredKey = func(ctx context.Context, rt registry.Route) (string, error) {
@@ -283,7 +283,7 @@ func TestAKeyThatAppearsDuringTheBucketReadIsKept(t *testing.T) {
 		}, InstanceKeyFromConfig},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			b := &ExecBackend{DataDir: t.TempDir()}
+			b := &ExecBackend{ServedPools: eligibleSharedPools, DataDir: t.TempDir()}
 			rt := registry.Route{Host: "shop.example.com", Kind: "instance"}
 			own := filepath.Join(b.DataDir, rt.Host+".env")
 			if err := os.WriteFile(own, []byte("X=1\n"), 0o600); err != nil {
@@ -329,7 +329,7 @@ func TestAMintThatLooksNextOnlyUnderTheLockDefers(t *testing.T) {
 		{"a keyless file appears after the backfill's first read", "", "X=1\n", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			b := &ExecBackend{DataDir: t.TempDir()}
+			b := &ExecBackend{ServedPools: eligibleSharedPools, DataDir: t.TempDir()}
 			bucket := &bucketKey{}
 			b.ConfiguredKey = bucket.read
 			rt := registry.Route{Host: "shop.example.com", Kind: "instance"}

@@ -140,7 +140,7 @@ func newLandWorldWith(t *testing.T, opts landOpts) *landWorld {
 	lw.bundle(landStore)
 	lw.uk.env["CARLOS_HIBERNATE_REGION"] = sealUKRegion
 	lw.uk.env["CARLOS_RELEASE_PUBKEY"] = pub
-	lw.ukEB = &activator.ExecBackend{DataDir: lw.uk.dd, OptDir: lw.uk.opt, Region: "uk"}
+	lw.ukEB = &activator.ExecBackend{ServedPools: testSharedPoolEvidence, DataDir: lw.uk.dd, OptDir: lw.uk.opt, Region: "uk"}
 	lw.arm(lw.uk)
 
 	// The source at rest, as a box that has served it.
@@ -162,7 +162,7 @@ func newLandWorldWith(t *testing.T, opts landOpts) *landWorld {
 		// mount: the same two files, composed by the same code.
 		ie.w.cfg.LaunchLayers = func(rt registry.Route) (map[string]string, map[string]bool, []string, error) {
 			rt.DBPath, rt.Socket = provision.DefaultDBPath(raw, rt.Host), filepath.Join(provision.SocketDir, rt.Host+".sock")
-			return (&activator.ExecBackend{DataDir: raw}).LaunchLayers(rt)
+			return (&activator.ExecBackend{ServedPools: testSharedPoolEvidence, DataDir: raw}).LaunchLayers(rt)
 		}
 	}
 	if opts.configKey != "" {
@@ -848,7 +848,7 @@ func TestOfflineLandOpenReleasesOnlyWhenEveryItemVerifies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	eb := &activator.ExecBackend{Cfg: activator.Config{Bucket: "data-uk", Region: "eu-west-2", Prefix: "instances"}, DataDir: lw.uk.dd, OptDir: lw.uk.opt, Mirror: m}
+	eb := &activator.ExecBackend{ServedPools: testSharedPoolEvidence, Cfg: activator.Config{Bucket: "data-uk", Region: "eu-west-2", Prefix: "instances"}, DataDir: lw.uk.dd, OptDir: lw.uk.opt, Mirror: m}
 	fresh, err := eb.Restore(ctx, *rt)
 	if err != nil || fresh {
 		t.Fatalf("restore: fresh %v, %v", fresh, err)

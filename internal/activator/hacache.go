@@ -52,11 +52,14 @@ type holderCache struct {
 }
 
 type holderEntry struct {
-	host      string
-	ref       string // "" for a negative entry
-	suspect   bool   // ref did not answer a forward
-	rechecked bool   // the suspect window has spent its N-HA15 read
-	expires   time.Time
+	host          string
+	ref           string    // "" for a negative entry
+	suspect       bool      // ref did not answer a forward
+	rechecked     bool      // the suspect window has spent its N-HA15 read
+	silent        bool      // headers are late; forwarding remains allowed
+	silentUntil   time.Time // suppress repeated silence reads within this window
+	silentExpires time.Time // last confirmed holder expiry, retained on read errors
+	expires       time.Time
 	// gen is the entry's generation, new with every put and every answer
 	// from ref: a forward's failure counts only under it.
 	gen     uint64
@@ -69,16 +72,19 @@ type holderEntry struct {
 // the host's entry is set or dropped while the read runs: the read began
 // before that news, so its answer is not cached and its callers look
 // again. suspect is the ref of the suspect entry the read replaces: if
-// the read fails, the box stays suspect and every caller is refused. cached is whether the read's answer was cached.
+// the read fails after a dial failure, callers are refused. Silence alone
+// keeps the previous forwarding hint. cached says the answer was cached.
 type holderFlight struct {
-	done    chan struct{}
-	ref     string
-	view    *hafresh.View
-	suspect string
-	until   time.Time // nonzero for a re-read within the original suspect window
-	refuse  bool
-	cached  bool
-	stale   bool
+	done          chan struct{}
+	ref           string
+	view          *hafresh.View
+	suspect       string
+	silent        bool
+	fallbackUntil time.Time
+	until         time.Time // nonzero for a re-read within the original suspect window
+	refuse        bool
+	cached        bool
+	stale         bool
 }
 
 func (c *holderCache) clock() time.Time {
@@ -196,6 +202,11 @@ func (c *holderCache) putLocked(host, ref string, suspect bool, ttl time.Duratio
 	expires := c.clock().Add(ttl)
 	if el := c.holders[host]; el != nil {
 		e := el.Value.(*holderEntry)
+		if e.ref != ref || suspect {
+			e.silentUntil = time.Time{}
+		}
+		e.silent = false
+		e.silentExpires = time.Time{}
 		e.ref, e.suspect, e.expires, e.gen = ref, suspect, expires, c.seq
 		e.view, e.attempt = nil, ""
 		e.rechecked = false
@@ -250,7 +261,7 @@ func (c *holderCache) peek(host string) (_ holderResolution, hit bool) {
 	if !c.clock().Before(e.expires) {
 		return holderResolution{}, false
 	}
-	if e.suspect {
+	if e.suspect && !e.silent {
 		return holderResolution{Refuse: true}, true
 	}
 	return holderResolution{Ref: e.ref, Gen: e.gen, View: e.view}, true
@@ -264,12 +275,13 @@ func (c *holderCache) resolve(ctx context.Context, host string, read func() hold
 		}
 		c.mu.Lock()
 		suspect := ""
-		var until time.Time
+		silent := false
+		var until, fallbackUntil time.Time
 		if el := c.holders[host]; el != nil {
 			e := el.Value.(*holderEntry)
 			if c.clock().Before(e.expires) {
-				if !e.suspect || e.rechecked {
-					r := holderResolution{Ref: e.ref, Refuse: e.suspect, Gen: e.gen, View: e.view}
+				if !e.suspect || e.rechecked && !(e.silent && c.flights[host] != nil) {
+					r := holderResolution{Ref: e.ref, Refuse: e.suspect && !e.silent, Gen: e.gen, View: e.view}
 					c.mu.Unlock()
 					if r.Refuse {
 						return holderResolution{Refuse: true}
@@ -278,15 +290,24 @@ func (c *holderCache) resolve(ctx context.Context, host string, read func() hold
 				}
 				if c.flights[host] == nil && len(c.flights) >= holderCacheMax {
 					// Keep the suspect entry when no read can be admitted.
+					r := holderResolution{Ref: e.ref, Gen: e.gen, View: e.view, Refuse: !e.silent}
 					c.mu.Unlock()
-					return holderResolution{Refuse: true}
+					return r
 				}
 				until = e.expires
 			}
 			if e.suspect {
 				suspect = e.ref
+				silent = e.silent
+				fallbackUntil = e.silentExpires
 			}
-			c.removeLocked(el)
+			// Keep the forwarding hint available to memory-only callers while
+			// ordinary requests join the bounded re-read.
+			if silent && !until.IsZero() {
+				e.rechecked = true
+			} else {
+				c.removeLocked(el)
+			}
 		}
 		f := c.flights[host]
 		if f == nil {
@@ -295,7 +316,7 @@ func (c *holderCache) resolve(ctx context.Context, host string, read func() hold
 				c.mu.Unlock()
 				return holderResolution{}
 			}
-			f = &holderFlight{done: make(chan struct{}), suspect: suspect, until: until}
+			f = &holderFlight{done: make(chan struct{}), suspect: suspect, silent: silent, until: until, fallbackUntil: fallbackUntil}
 			if c.flights == nil {
 				c.flights = map[string]*holderFlight{}
 			}
@@ -325,7 +346,16 @@ func (c *holderCache) runRead(host string, f *holderFlight, read func() holderRe
 	delete(c.flights, host)
 	switch {
 	case f.stale:
-	case !f.until.IsZero() && !(r.Err == nil && r.View != nil && (r.View.Absent || r.View.Lock.Release != nil)):
+	case f.silent && (r.Err != nil || r.View == nil):
+		// An unreadable lock supplies no new evidence about the holder.
+		if c.clock().Before(f.fallbackUntil) {
+			c.putLocked(host, f.suspect, false, f.fallbackUntil.Sub(c.clock()))
+			c.holders[host].Value.(*holderEntry).silentUntil = f.until
+			f.cached = true
+		} else if el := c.holders[host]; el != nil {
+			c.removeLocked(el)
+		}
+	case !f.silent && !f.until.IsZero() && !(r.Err == nil && r.View != nil && (r.View.Absent || r.View.Lock.Release != nil)):
 		// N-HA15: only a release or absence ends backoff early. Keep the
 		// original deadline, including on read errors and live owners.
 		c.putLocked(host, f.suspect, true, f.until.Sub(c.clock()))
@@ -338,6 +368,9 @@ func (c *holderCache) runRead(host string, f *holderFlight, read func() holderRe
 		}
 		c.putLocked(host, r.Ref, false, ttl)
 		c.holders[host].Value.(*holderEntry).view = r.View
+		if f.silent && r.Ref == f.suspect {
+			c.holders[host].Value.(*holderEntry).silentUntil = f.until
+		}
 		f.cached = true
 	case f.suspect != "":
 		c.putLocked(host, f.suspect, true, holderSuspectTTL)
@@ -436,11 +469,20 @@ func (c *holderCache) holderResult(host, self string, res edge.ForwardResult, ac
 	switch {
 	case res.Outcome == edge.ForwardNotInView:
 		drop()
-	case res.Outcome == edge.ForwardUnreachable:
+	case res.Outcome == edge.ForwardUnreachable || res.Outcome == edge.ForwardSilent:
 		if el != nil && res.Gen != 0 {
 			e := el.Value.(*holderEntry)
-			if e.ref != "" && !e.suspect {
+			if res.Outcome == edge.ForwardSilent && c.clock().Before(e.silentUntil) {
+				return
+			}
+			if e.ref != "" && (!e.suspect || e.silent && res.Outcome == edge.ForwardUnreachable) {
+				expires := e.expires
 				c.putLocked(host, e.ref, true, holderSuspectTTL)
+				if res.Outcome == edge.ForwardSilent {
+					e.silentExpires = expires
+					e.silent = true
+					e.silentUntil = e.expires
+				}
 			}
 		}
 	case res.Holder == holderNone:

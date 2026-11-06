@@ -536,7 +536,7 @@ func TestDeclinedBoxRefusesAHeldBuildAtLaunch(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFailureBook(t, env.dataDir, []rollout.FailureRecord{{Account: release.RouteAccount(rt), App: "fastapp", Build: "v2", Host: "sibling.test"}}, nil)
-	eb := &activator.ExecBackend{Cfg: activator.Config{Bucket: "test-bucket", Idle: time.Hour},
+	eb := &activator.ExecBackend{ServedPools: testSharedPoolEvidence, Cfg: activator.Config{Bucket: "test-bucket", Idle: time.Hour},
 		OptDir: env.optDir, DataDir: t.TempDir(), RunDirOverride: run}
 	backend := &liveLaunchBackend{eb: eb}
 	svc := activator.New(activator.Config{Bucket: "test-bucket", Idle: time.Hour}, backend, env.reg)
@@ -719,7 +719,7 @@ func TestNoLiveExecGateUnlessADeclinedBoxHonoursSomething(t *testing.T) {
 	for name, env := range map[string]func(string) string{"flag off": noEnv, "declined, empty book": nil} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv("CARLOS_OPT_DIR", t.TempDir())
-			eb := &activator.ExecBackend{}
+			eb := &activator.ExecBackend{ServedPools: testSharedPoolEvidence}
 			svc, reg, dd := rolloutFixtureWith(t, false, &activator.SplitBackend{Exec: eb})
 			if env == nil {
 				declineWithBook(t, svc, reg, dd)
@@ -734,7 +734,7 @@ func TestNoLiveExecGateUnlessADeclinedBoxHonoursSomething(t *testing.T) {
 	}
 	t.Run("declined, a record", func(t *testing.T) {
 		t.Setenv("CARLOS_OPT_DIR", t.TempDir())
-		eb := &activator.ExecBackend{}
+		eb := &activator.ExecBackend{ServedPools: testSharedPoolEvidence}
 		svc, reg, dd := rolloutFixtureWith(t, false, &activator.SplitBackend{Exec: eb})
 		writeFailureBook(t, dd, []rollout.FailureRecord{{Account: "a", App: "blog", Build: "v2", Host: "sib.example.com"}}, nil)
 		declineWithBook(t, svc, reg, dd)

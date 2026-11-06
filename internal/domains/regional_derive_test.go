@@ -465,3 +465,18 @@ func TestRegionalWildcardParentKeptWhileClaimUnreadable(t *testing.T) {
 		})
 	}
 }
+
+func TestHAIngressRegionalClaimWithoutLocalRow(t *testing.T) {
+	s, reg := release.NewDirStore(t.TempDir()), aliasRegWith(t)
+	c := regionalCatchall()
+	putRegional(t, s, c)
+	rep := regionalPass(t, s, reg, "", nil)
+	if !rep.Complete || rep.RegionalIngress[rdApex].Target != rdIE || rep.RegionalIngress[rdStar].Target != rdIE {
+		t.Fatalf("routing projection: %+v", rep)
+	}
+	for _, row := range regionalRows(t, reg) {
+		if row.Target != "" {
+			t.Fatal("routing hint granted local target", row)
+		}
+	}
+}

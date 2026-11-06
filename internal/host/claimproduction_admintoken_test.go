@@ -70,7 +70,7 @@ func newAdminTokenFixture(t *testing.T, execBox string) *adminTokenFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { reg.Close() })
-	f := &adminTokenFixture{t: t, claims: st, data: data, backend: &activator.ExecBackend{DataDir: data, OptDir: opt}, actor: hostbox.Actor{Box: "box-1", Region: "ie", Enrollment: "enr-1"}}
+	f := &adminTokenFixture{t: t, claims: st, data: data, backend: &activator.ExecBackend{ServedPools: testSharedPoolEvidence, DataDir: data, OptDir: opt}, actor: hostbox.Actor{Box: "box-1", Region: "ie", Enrollment: "enr-1"}}
 	f.rt = registry.Route{Host: adminTokenHost, Socket: filepath.Join(root, "run", "app.sock"), DBPath: filepath.Join(data, adminTokenHost+".db")}
 	local := &productionClaimLocal{legacyParticipation: true, Resources: ClaimRuntimeResources{Mode: "agent", DataDir: data}, slots: map[string]*claimParticipation{}}
 	f.tokens = claimAdminTokens{

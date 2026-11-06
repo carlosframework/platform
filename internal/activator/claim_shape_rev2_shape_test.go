@@ -39,7 +39,7 @@ func TestRev2ShapeIsolatedArgv(t *testing.T) {
 }
 
 func TestRev2ShapeClaimLaunchRoles(t *testing.T) {
-	b := &ExecBackend{DataDir: t.TempDir()}
+	b := &ExecBackend{ServedPools: eligibleSharedPools, DataDir: t.TempDir()}
 	if got, err := b.ClaimLaunchRoles(registry.Route{Host: "h.example"}); err != nil || len(got) != 1 || got[0] != "main" {
 		t.Fatalf("roles=%v err=%v", got, err)
 	}

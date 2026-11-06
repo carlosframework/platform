@@ -35,6 +35,8 @@ var ErrNoSelf = errors.New("lease: this box's identity (reference, instance id, 
 // AcquireHA is the acquire for HA hosts, and the only one: it never falls
 // back to litestream's AcquireLease or to the legacy path.
 //
+// Local pool eligibility is required before any client or obligation work.
+//
 //  0. A pending obligation for this key is retried first (one PUT). If it
 //     fails, that *ObligationError is returned and nothing is read.
 //  1. The lock is read with its ETag and classified (hafresh.DecideAcquire).
@@ -71,6 +73,9 @@ func acquireHATTL(ctx context.Context, bucket, prefix, region string, base hafre
 }
 
 func acquireHARestricted(ctx context.Context, bucket, prefix, region string, base hafresh.Marker, p hafresh.Proofs, ttl time.Duration, allow func(hafresh.View) error) (*Held, error) {
+	if p.LocalEligible == nil || !p.LocalEligible() {
+		return nil, &RefusedError{Reason: hafresh.ReasonPoolIneligible}
+	}
 	if !obligationStoreSet() {
 		return nil, ErrNoObligationStore
 	}
@@ -104,6 +109,9 @@ func acquireHARestricted(ctx context.Context, bucket, prefix, region string, bas
 	// won is the last round's decision: the one whose write landed.
 	var won hafresh.Decision
 	lease, view, started, err := classifyAndTake(ctx, client, bucket, key, leaser.Owner, ttl, func(v hafresh.View) error {
+		if p.LocalEligible == nil || !p.LocalEligible() {
+			return &RefusedError{Reason: hafresh.ReasonPoolIneligible}
+		}
 		if allow != nil {
 			if err := allow(v); err != nil {
 				return err
@@ -112,6 +120,9 @@ func acquireHARestricted(ctx context.Context, bucket, prefix, region string, bas
 		proofs := bindTerminationProof(ctx, client, bucket, loc, region, base, me, v, p)
 		d := hafresh.DecideAcquire(v, me, time.Now(), proofs)
 		won = d
+		if p.ObserveRefusal != nil && (d.Action == hafresh.ActRefuse || d.Action == hafresh.ActHeld) {
+			p.ObserveRefusal(v, d)
+		}
 		switch d.Action {
 		case hafresh.ActCreate:
 			empty, err := prefixEmpty(ctx, client, bucket, loc)

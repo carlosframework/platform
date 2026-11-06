@@ -69,7 +69,12 @@ override_resource {
   target = aws_iam_role.host
   values = { id = "carlos-dev-ie-group", arn = "arn:aws:iam::123456789012:role/carlos-dev-ie-group" }
 }
+override_resource {
+  target = aws_sns_topic.alerts
+  values = { arn = "arn:aws:sns:eu-west-1:123456789012:carlos-dev-ie-group-alerts" }
+}
 variables {
+  alerts_email          = "ops@example.com"
   mode                  = "group"
   name                  = "carlos-dev-ie-group"
   iam_name              = "carlos-dev-ie-group"
@@ -108,6 +113,13 @@ variables {
 
 run "group_iam_exact_scope" {
   command = plan
+  assert {
+    condition = length(aws_iam_role_policy.alert_publish) == 1 && aws_iam_role_policy.alert_publish[0].role == "carlos-dev-ie-group" && aws_iam_role_policy.alert_publish[0].policy == jsonencode({
+      Version   = "2012-10-17"
+      Statement = [{ Effect = "Allow", Action = ["sns:Publish"], Resource = ["arn:aws:sns:eu-west-1:123456789012:carlos-dev-ie-group-alerts"] }]
+    })
+    error_message = "group alerts must grant only sns:Publish on the configured topic to the group role"
+  }
   assert {
     condition = toset(flatten([
       for statement in jsondecode(aws_iam_role_policy.host_buckets.policy).Statement :

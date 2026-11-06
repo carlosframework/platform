@@ -324,7 +324,7 @@ func TestCoordinatorHeldAuthorityLookup(t *testing.T) {
 		return replicas.CoordinatorReply{Lease: replicas.Coordinator{Term: "term", Box: "box", BootID: "boot"}, RemainingMS: replicas.CoordinatorTTL.Milliseconds()}, nil
 	}, nil)
 	c.now = func() time.Time { return now }
-	b := &ExecBackend{Coordination: c}
+	b := &ExecBackend{ServedPools: eligibleSharedPools, Coordination: c}
 	id := replicas.Identity{Account: "a", App: "shop", Host: "shop.example.com", Incarnation: "one"}
 	if c.Held(id) != nil || b.coordinationAuthority(id.Host) != nil || calls != 0 {
 		t.Fatal("lookup acquired authority")
@@ -363,7 +363,7 @@ func TestCoordinatorHeldAuthorityLookup(t *testing.T) {
 	if c.Held(id) != nil || b.coordinationAuthority(id.Host) != nil {
 		t.Fatal("closed client handed off authority")
 	}
-	if (&ExecBackend{}).coordinationAuthority(id.Host) != nil {
+	if (&ExecBackend{ServedPools: eligibleSharedPools}).coordinationAuthority(id.Host) != nil {
 		t.Fatal("unwired backend granted authority")
 	}
 }

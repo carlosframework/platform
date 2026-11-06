@@ -27,6 +27,7 @@ import (
 	"github.com/carlosframework/platform/internal/applog"
 	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/hafresh"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/instancekey"
@@ -76,6 +77,7 @@ const quarantineSuffix = ".corrupt"
 // binary a systemd unit would run — `<OptDir>/live/<host>` with the
 // `<DataDir>/<host>.env` EnvironmentFile.
 type ExecBackend struct {
+	ServedPools        func() edgesfile.PoolEvidence
 	TenantStartAllowed func(registry.Route) bool
 	workerAPI          http.Handler
 	// Coordination is the agent-owned client; serving never acquires through it.
@@ -814,6 +816,9 @@ func (b *ExecBackend) LiveVersion(host string) (string, error) {
 func (b *ExecBackend) Acquire(ctx context.Context, rt registry.Route) (Lease, error) {
 	if err := b.tenantStartRefusal(rt); err != nil {
 		return nil, err
+	}
+	if (rt.HA || rt.Provisioned) && !b.poolEligible(rt) {
+		return nil, &errLeaseRefused{reason: hafresh.ReasonPoolIneligible}
 	}
 	// Admission before the lease: the instance's config has to be
 	// providable from THIS box, or it must not be the one that starts it.
@@ -3909,4 +3914,9 @@ func dropWorkers(m lease.MirrorStore, n int) int {
 		w = max(c.MirrorWorkers(), 1)
 	}
 	return min(w, n)
+}
+
+// poolEligible reads local configuration, never a published peer snapshot.
+func (b *ExecBackend) poolEligible(rt registry.Route) bool {
+	return b.ServedPools != nil && b.ServedPools().Serves(rt.Pool)
 }

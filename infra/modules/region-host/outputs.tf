@@ -23,6 +23,11 @@ output "role_name" {
   value       = aws_iam_role.host.name
 }
 
+output "alerts_topic_arn" {
+  description = "ARN of this module's alerts topic. Null when alerts_email is empty."
+  value       = one(aws_sns_topic.alerts[*].arn)
+}
+
 output "ami_id" {
   description = "AMI ID selected for this host or group."
   value       = var.mode == "fixed" ? data.aws_ami.debian_arm64[0].id : var.group_config.ami_id

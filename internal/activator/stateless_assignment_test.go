@@ -93,7 +93,7 @@ func TestStatelessAssignmentNeverSetsAsideLocalDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	rt := registry.Route{Host: "shop.example.com", DBPath: path, Assigned: "new", FleetBoxes: `["a"]`, Stateless: true}
-	b := &ExecBackend{DataDir: dir}
+	b := &ExecBackend{ServedPools: eligibleSharedPools, DataDir: dir}
 	for _, f := range []func() error{func() error { return b.reconcileAssignment(rt, path) }, func() error { return b.startAllowed(rt, true, false) }, func() error { return b.establishAssignment(rt, path) }} {
 		if f() == nil {
 			t.Fatal("set entered the SQLite assignment path")

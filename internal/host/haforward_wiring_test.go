@@ -40,7 +40,7 @@ func TestAgentActivatorForwards(t *testing.T) {
 
 	// What the agent assigns: a Service over a SplitBackend.
 	svc := activator.New(activator.Config{Bucket: "hib", Idle: time.Hour}, &activator.SplitBackend{
-		Exec: &activator.ExecBackend{},
+		Exec: &activator.ExecBackend{ServedPools: testSharedPoolEvidence},
 		Unit: &activator.UnitBackend{},
 	}, nil)
 	var act edge.Activator = svc

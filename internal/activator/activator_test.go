@@ -37,6 +37,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
@@ -4670,9 +4671,10 @@ func TestConfigFromEnv(t *testing.T) {
 func testExecBackend(t *testing.T) *ExecBackend {
 	t.Helper()
 	return &ExecBackend{
-		Cfg:     Config{Bucket: "test-bucket", Idle: time.Minute},
-		OptDir:  t.TempDir(),
-		DataDir: t.TempDir(),
+		ServedPools: func() edgesfile.PoolEvidence { return edgesfile.PoolEvidence(`[""]`) },
+		Cfg:         Config{Bucket: "test-bucket", Idle: time.Minute},
+		OptDir:      t.TempDir(),
+		DataDir:     t.TempDir(),
 	}
 }
 
@@ -7347,3 +7349,5 @@ func TestAPendingFlagOffStopProvesTheHostCgroupBeforeTheLeaseGoes(t *testing.T) 
 		return rep.isClosed() && a.entryCount() == 0
 	})
 }
+
+func (b *fakeBackend) poolEligible(registry.Route) bool { return true }

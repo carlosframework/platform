@@ -57,7 +57,7 @@ func TestAdmissionFixedOptIn(t *testing.T) {
 		}
 		a := newFixedAdmission(get, admissionHealth())
 		svc := activator.New(activator.Config{}, nil, nil)
-		eb := &activator.ExecBackend{}
+		eb := &activator.ExecBackend{ServedPools: testSharedPoolEvidence}
 		a.bind(svc, eb)
 		if a == nil || a.refusal == "" || svc.TenantAdmitted() || svc.TenantStartAllowed() {
 			t.Fatal(v)
@@ -96,7 +96,7 @@ func TestAdmissionFlagshipUnchanged(t *testing.T) {
 			}
 			svc := activator.New(activator.Config{}, nil, nil)
 			var a *fixedAdmission
-			a.bind(svc, &activator.ExecBackend{})
+			a.bind(svc, &activator.ExecBackend{ServedPools: testSharedPoolEvidence})
 			if svc.TenantStartAllowed != nil || svc.TenantAdmittedFunc != nil || !svc.TenantAdmitted() {
 				t.Fatal("switch-off callbacks")
 			}

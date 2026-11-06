@@ -22,7 +22,7 @@ import (
 func TestExecBackendAcquireRefusesBeforeTheLease(t *testing.T) {
 	var asked []registry.Route
 	boom := errors.New("cannot open sealed config")
-	b := &ExecBackend{ConfigGate: func(_ context.Context, rt registry.Route) error {
+	b := &ExecBackend{ServedPools: eligibleSharedPools, ConfigGate: func(_ context.Context, rt registry.Route) error {
 		asked = append(asked, rt)
 		return boom
 	}}
@@ -197,7 +197,7 @@ func TestWorkerRespawnProceedsWhenTheConfigGateAllows(t *testing.T) {
 // is exempt.
 func TestSplitBackendGatesWhatDispatchSendsToExec(t *testing.T) {
 	var asked []string
-	exec := &ExecBackend{ConfigGate: func(_ context.Context, rt registry.Route) error {
+	exec := &ExecBackend{ServedPools: eligibleSharedPools, ConfigGate: func(_ context.Context, rt registry.Route) error {
 		asked = append(asked, rt.Host)
 		return errors.New("no key")
 	}}

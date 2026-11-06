@@ -92,7 +92,7 @@ func TestArmedRootfsGatesRefuseARootfsStartOnASharedBox(t *testing.T) {
 	t.Cleanup(func() { os.RemoveAll(run) })
 	ctl := &rootfsWireControl{}
 	nestedAsked := 0
-	eb := &activator.ExecBackend{Cfg: activator.Config{Bucket: "test-bucket", Idle: time.Hour},
+	eb := &activator.ExecBackend{ServedPools: testSharedPoolEvidence, Cfg: activator.Config{Bucket: "test-bucket", Idle: time.Hour},
 		OptDir: t.TempDir(), DataDir: t.TempDir(), RunDirOverride: run, Control: ctl,
 		NestedOK: func() error { nestedAsked++; return nil }}
 	rf := &agentRootfs{nested: eb.NestedOK, control: ctl, overlap: true}

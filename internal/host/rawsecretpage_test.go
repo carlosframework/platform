@@ -17,7 +17,7 @@ func TestARawSecretReportPagesAnOperator(t *testing.T) {
 	type page struct{ level, subject, body string }
 	got := make(chan page, 1)
 	release := make(chan struct{})
-	eb := &activator.ExecBackend{}
+	eb := &activator.ExecBackend{ServedPools: testSharedPoolEvidence}
 	wireRawSecretPages(eb, func(ctx context.Context, level, subject, body string) error {
 		<-release // a slow sink
 		if _, ok := ctx.Deadline(); !ok {

@@ -27,7 +27,7 @@ func TestStatelessRuntimeUsesDurableFailureBook(t *testing.T) {
 	target := replicas.Build{Version: "v1", Digest: "manifest"}
 	var first string
 	for restart := 0; restart < 2; restart++ {
-		svc := activator.New(activator.Config{}, &activator.ExecBackend{}, reg)
+		svc := activator.New(activator.Config{}, &activator.ExecBackend{ServedPools: testSharedPoolEvidence}, reg)
 		armRolloutAndRelay(context.Background(), func(string) string { return "" }, svc, reg, dir, nil, nil)
 		if svc.ReplicaDeployID == nil {
 			t.Fatal("runtime has no durable deploy ID carrier")

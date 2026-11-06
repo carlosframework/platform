@@ -42,7 +42,7 @@ func newCgroupSidecarBackend(t *testing.T, fb *fakeSwapBackend) *cgroupSidecarBa
 		t.Fatal(err)
 	}
 	return &cgroupSidecarBackend{fakeSwapBackend: fb, root: root, t: t,
-		eb: &ExecBackend{Cgroups: m, Tier: func(registry.Route) cgroup.Limit { return cgroup.TierDefault }}}
+		eb: &ExecBackend{ServedPools: eligibleSharedPools, Cgroups: m, Tier: func(registry.Route) cgroup.Limit { return cgroup.TierDefault }}}
 }
 
 func (b *cgroupSidecarBackend) spawn(rt registry.Route) {

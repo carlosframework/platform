@@ -19,7 +19,7 @@ func TestStatelessStatefulWakeHashesOneCapture(t *testing.T) {
 	r.rt.Runtime = ""
 	r.routes.set(r.rt)
 	r.a.Planner = nil
-	eb := &ExecBackend{OptDir: t.TempDir()}
+	eb := &ExecBackend{ServedPools: eligibleSharedPools, OptDir: t.TempDir()}
 	path := release.VersionPath(eb.OptDir, r.rt.Account, "v1", r.rt.App)
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		t.Fatal(err)

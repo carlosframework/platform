@@ -2,12 +2,14 @@ package activator
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/boxchoice"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/hafresh"
 )
@@ -634,5 +636,229 @@ func TestSuspectWindowRevalidationTimeout(t *testing.T) {
 	}
 	if d := s.decide(); !d.Refuse || reads.Load() != 1 || s.wokeHere() {
 		t.Fatalf("after timeout: %+v, reads=%d, local wake=%v", d, reads.Load(), s.wokeHere())
+	}
+}
+
+func TestCanceledHolderDoesNotConfirm(t *testing.T) {
+	s := haHeldByB(t)
+	d := s.decide()
+	s.note(d, edge.ForwardResult{Outcome: edge.ForwardUnreachable})
+	s.a.holders.mu.Lock()
+	before := *s.a.holders.holders[s.rt.Host].Value.(*holderEntry)
+	s.a.holders.mu.Unlock()
+	var departures atomic.Int32
+	s.a.OnDepartureSuspect = func(string) { departures.Add(1) }
+	for _, gen := range []uint64{d.Gen, before.gen} {
+		for _, result := range []edge.ForwardResult{
+			{Outcome: edge.ForwardCanceled, Ref: d.Ref, Gen: gen},
+			{Outcome: edge.ForwardCanceled, Ref: d.Ref, Gen: gen, Status: 200, Holder: d.Ref},
+		} {
+			s.a.NoteForward(s.rt.Host, result)
+		}
+	}
+	s.a.holders.mu.Lock()
+	after := *s.a.holders.holders[s.rt.Host].Value.(*holderEntry)
+	s.a.holders.mu.Unlock()
+	if before != after || departures.Load() != 0 || s.wokeHere() {
+		t.Fatalf("cancellation changed suspect: before=%+v after=%+v departures=%d", before, after, departures.Load())
+	}
+	s.a.holders.set(s.rt.Host, "c")
+	s.note(d, edge.ForwardResult{Outcome: edge.ForwardCanceled})
+	if ref, positive, _ := s.a.holders.get(s.rt.Host); ref != "c" || !positive {
+		t.Fatal("cancellation replaced newer holder")
+	}
+}
+
+func TestSilentHolderRevalidatesOnce(t *testing.T) {
+	for _, answer := range []string{"held", "absent", "released", "expired", "error", "new owner"} {
+		t.Run(answer, func(t *testing.T) {
+			s := haHeldByB(t)
+			d := s.decide()
+			var departures atomic.Int32
+			s.a.OnDepartureSuspect = func(string) { departures.Add(1) }
+			s.a.NoteForward(s.rt.Host, edge.ForwardResult{Outcome: edge.ForwardSilent, Ref: d.Ref, Gen: d.Gen, PeerGen: d.PeerGen})
+			if got, hit := s.a.holders.peek(s.rt.Host); !hit || got.Refuse || got.Ref != d.Ref {
+				t.Fatalf("silence alone changed routing: %+v", got)
+			}
+			if !s.a.peers.snapshot(time.Now()).Suspect[d.Ref] || departures.Load() != 0 {
+				t.Fatal("silence must exclude placement without departure evidence")
+			}
+			old := readHolderLock
+			var reads atomic.Int32
+			readHolderLock = func(ctx context.Context, bucket, prefix, region string) (hafresh.View, error) {
+				reads.Add(1)
+				if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > holderReadTimeout {
+					t.Error("unbounded suspect read")
+				}
+				switch answer {
+				case "new owner":
+					return hafresh.DecodeLock(leaseBody(t, hafresh.OwnerFor(hafresh.Self{Ref: "c", IID: "i-c"}, 2, true), time.Now().Add(time.Hour)), "new")
+				case "absent":
+					return hafresh.View{Absent: true}, nil
+				case "released":
+					return hafresh.DecodeLock(markerBody(t, "b", "i-b", haFixOf(s.b).lifetime, 5, true), "released")
+				case "expired":
+					return hafresh.DecodeLock(leaseBody(t, heldByB, time.Now().Add(-time.Minute)), "expired")
+				case "error":
+					<-ctx.Done()
+					return hafresh.View{}, ctx.Err()
+				default:
+					return old(ctx, bucket, prefix, region)
+				}
+			}
+			t.Cleanup(func() { readHolderLock = old })
+			out := s.concurrently(50)
+			free := answer == "absent" || answer == "released"
+			for range 50 {
+				got := recv(t, out)
+				want := ""
+				if answer == "held" || answer == "error" {
+					want = d.Ref
+				}
+				if answer == "new owner" {
+					want = "c"
+				}
+				if got.Refuse || got.Ref != want {
+					t.Fatalf("after silence: %+v, want %s", got, want)
+				}
+			}
+			if reads.Load() != 1 || s.wokeHere() {
+				t.Fatalf("reads=%d local wake=%v", reads.Load(), s.wokeHere())
+			}
+			if free {
+				got := s.a.ForwardTarget(t.Context(), s.rt, func() boxchoice.WakeSnapshot { return placementSnapshot(time.Now()) })
+				if got.Ref != "" || got.Refuse || got.Unavailable {
+					t.Fatalf("eligible local placement not available: %+v", got)
+				}
+			}
+		})
+	}
+}
+
+func TestSlowHolderResponseIsNotAbortedCacheGeneration(t *testing.T) {
+	for _, change := range []string{"same holder", "new holder", "acquire", "revalidation"} {
+		t.Run(change, func(t *testing.T) {
+			s := haHeldByB(t)
+			d := s.decide()
+			s.note(d, edge.ForwardResult{Outcome: edge.ForwardSilent})
+			if change == "new holder" {
+				s.a.holders.set(s.rt.Host, "c")
+			}
+			if change == "acquire" {
+				s.a.holders.drop(s.rt.Host)
+			}
+			if change == "revalidation" {
+				s.a.holders.mu.Lock()
+				s.a.holders.removeLocked(s.a.holders.holders[s.rt.Host])
+				s.a.holders.flights[s.rt.Host] = &holderFlight{suspect: d.Ref}
+				s.a.holders.mu.Unlock()
+			}
+			s.note(d, edge.ForwardResult{Outcome: edge.ForwardDone, Status: 201})
+			ref, positive, found := s.a.holders.get(s.rt.Host)
+			switch change {
+			case "same holder", "revalidation":
+				if !positive || ref != d.Ref {
+					t.Fatalf("valid headers did not clear own suspicion: %q", ref)
+				}
+			case "new holder":
+				if !positive || ref != "c" {
+					t.Fatal("old response replaced new holder")
+				}
+			case "acquire":
+				if found {
+					t.Fatal("old response resurrected acquired host")
+				}
+			}
+		})
+	}
+}
+
+func TestSilentHolderExpiredLeaseStillRequiresProof(t *testing.T) {
+	for _, terminated := range []bool{false, true} {
+		t.Run(fmt.Sprint(terminated), func(t *testing.T) {
+			s := haHeldByB(t)
+			clk := &fakeClock{t: time.Now()}
+			s.a.holders.now = clk.now
+			d := s.decide()
+			s.note(d, edge.ForwardResult{Outcome: edge.ForwardSilent})
+			oracle := &terminatedOracle{yes: map[string]bool{"i-b": terminated}}
+			s.b.OwnerTerminated = oracle.terminated
+			putLockFor(t, s.b, s.rt, leaseBody(t, heldByB, time.Now().Add(-time.Minute)))
+			if d := s.decide(); d.Refuse || d.Ref != "" || s.wokeHere() || len(oracle.calls()) != 0 {
+				t.Fatal("silence granted takeover")
+			}
+			clk.advance(holderSuspectTTL + time.Millisecond)
+			if d := s.decide(); d.Refuse || d.Ref != "" {
+				t.Fatalf("expired window: %+v", d)
+			}
+			served := false
+			rec := httptest.NewRecorder()
+			s.a.ServeHTTP(rec, httptest.NewRequest("GET", "http://"+s.rt.Host+"/", nil), s.rt, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { served = true; w.WriteHeader(http.StatusOK) }))
+			if served != terminated || (!terminated && rec.Code != http.StatusServiceUnavailable) {
+				t.Fatalf("terminated=%v served=%v status=%d", terminated, served, rec.Code)
+			}
+			if got := oracle.calls(); len(got) != 1 || got[0] != "i-b" {
+				t.Fatalf("termination proof calls: %v", got)
+			}
+			v, err := hafresh.DecodeLock(lockBodyOf(s.b, s.rt), "x")
+			if err != nil {
+				t.Fatal(err)
+			}
+			owner, ok := hafresh.ParseOwner(v.Lock.Owner)
+			want := "b"
+			if terminated {
+				want = "a"
+			}
+			if !ok || owner.Ref != want {
+				t.Fatalf("lock owner %q, want %s", owner.Ref, want)
+			}
+		})
+	}
+}
+
+func TestSilentHolderOneReadPerWindowWhileForwarding(t *testing.T) {
+	s := haHeldByB(t)
+	clk := &fakeClock{t: time.Now()}
+	s.a.holders.now = clk.now
+	d := s.decide()
+	before := lockGets(s.b, s.rt)
+	for window := range 2 {
+		for range 20 {
+			s.note(d, edge.ForwardResult{Outcome: edge.ForwardSilent})
+			d = s.decide()
+			if d.Refuse || d.Ref != "b" {
+				t.Fatalf("slow healthy holder refused: %+v", d)
+			}
+		}
+		if got := lockGets(s.b, s.rt) - before; got != window+1 {
+			t.Fatalf("window %d: reads=%d", window, got)
+		}
+		clk.advance(holderSuspectTTL + time.Millisecond)
+	}
+	s.note(d, edge.ForwardResult{Outcome: edge.ForwardUnreachable})
+	if d := s.decide(); !d.Refuse {
+		t.Fatalf("dial failure did not refuse: %+v", d)
+	}
+}
+
+func TestSilentHolderReadErrorDoesNotConfirmHolder(t *testing.T) {
+	s := haHeldByB(t)
+	clk := &fakeClock{t: time.Now()}
+	s.a.holders.now = clk.now
+	d := s.decide()
+	s.a.holders.mu.Lock()
+	expires := s.a.holders.holders[s.rt.Host].Value.(*holderEntry).expires
+	s.a.holders.mu.Unlock()
+	clk.advance(time.Minute)
+	s.note(d, edge.ForwardResult{Outcome: edge.ForwardSilent})
+	got := s.a.holders.resolve(t.Context(), s.rt.Host, func() holderRead { return holderRead{Err: context.DeadlineExceeded} })
+	if got.Refuse || got.Ref != "b" {
+		t.Fatalf("read error changed routing: %+v", got)
+	}
+	s.a.holders.mu.Lock()
+	after := s.a.holders.holders[s.rt.Host].Value.(*holderEntry).expires
+	s.a.holders.mu.Unlock()
+	if !after.Equal(expires) {
+		t.Fatalf("failed read refreshed expiry by %s", after.Sub(expires))
 	}
 }

@@ -44,7 +44,7 @@ func TestExecBackendTierSeam(t *testing.T) {
 // before, and a name this box does not know falls back to the build's tier.
 func TestTierSeamPrefersTheSizeColumn(t *testing.T) {
 	t.Parallel()
-	b := &ExecBackend{Tier: func(registry.Route) cgroup.Limit { return cgroup.TierChildren }}
+	b := &ExecBackend{ServedPools: eligibleSharedPools, Tier: func(registry.Route) cgroup.Limit { return cgroup.TierChildren }}
 	for _, c := range []struct {
 		size string
 		want int64
@@ -64,7 +64,7 @@ func TestTierSeamPrefersTheSizeColumn(t *testing.T) {
 		}
 	}
 	// With no Tier seam the fallback is the default tier.
-	if got := (&ExecBackend{}).tier(registry.Route{Host: "tierseam-size.example.com", Size: "large"}); got != cgroup.TierChildren {
+	if got := (&ExecBackend{ServedPools: eligibleSharedPools}).tier(registry.Route{Host: "tierseam-size.example.com", Size: "large"}); got != cgroup.TierChildren {
 		t.Fatalf("nil Tier, size large: %+v, want large", got)
 	}
 }
@@ -118,7 +118,7 @@ func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 // delegates an exec row and answers TierDefault for a unit-backed row.
 func TestEffectiveSizeThroughExecAndSplitBackends(t *testing.T) {
 	t.Parallel()
-	eb := &ExecBackend{
+	eb := &ExecBackend{ServedPools: eligibleSharedPools,
 		Tier:   func(registry.Route) cgroup.Limit { return cgroup.TierDefault },
 		TierOf: func(registry.Route, string) cgroup.Limit { return cgroup.TierChildren },
 	}
@@ -175,7 +175,7 @@ func TestSpawnInCgroupAppliesTheTier(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := ExecBackend{Cgroups: m, Tier: func(registry.Route) cgroup.Limit { return cgroup.TierChildren }}
+	b := ExecBackend{ServedPools: eligibleSharedPools, Cgroups: m, Tier: func(registry.Route) cgroup.Limit { return cgroup.TierChildren }}
 	rt := registry.Route{Host: "h.example.com"}
 	cmd, _, err := b.spawnInCgroup(rt, func() *exec.Cmd { return exec.Command("/bin/true") })
 	if err != nil {
@@ -492,7 +492,7 @@ func writeMinimalSQLite(dbPath string) error {
 }
 
 func TestLaunchEnvironmentComposesTheSpawnEnvironment(t *testing.T) {
-	b := &ExecBackend{DataDir: t.TempDir(), Region: "ie"} // Cache nil: no purge channel on this box
+	b := &ExecBackend{ServedPools: eligibleSharedPools, DataDir: t.TempDir(), Region: "ie"} // Cache nil: no purge channel on this box
 	rt := registry.Route{Host: "a.go.example.com", Socket: filepath.Join(b.DataDir, "a.sock")}
 	if err := os.WriteFile(filepath.Join(b.DataDir, rt.Host+".env"), []byte("MINE=1\nCARLOS_ADMIN_TOKEN=t\nCARLOS_PURGE=header\nCARLOS_REGION=fake\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -549,7 +549,7 @@ func TestEmptyOwnInstanceKeyShadowsNothing(t *testing.T) {
 	if got := mergeEnv(cfg, map[string]string{"CARLOS_INSTANCE_KEY": ""}); got["CARLOS_INSTANCE_KEY"] != "cfg" {
 		t.Fatalf("mergeEnv with an empty own key: CARLOS_INSTANCE_KEY = %q, want the configured key", got["CARLOS_INSTANCE_KEY"])
 	}
-	b := &ExecBackend{DataDir: t.TempDir(), Region: "ie"}
+	b := &ExecBackend{ServedPools: eligibleSharedPools, DataDir: t.TempDir(), Region: "ie"}
 	rt := registry.Route{Host: "k.go.example.com", Socket: filepath.Join(b.DataDir, "k.sock")}
 	write := func(name, body string) {
 		t.Helper()
@@ -575,7 +575,7 @@ func TestEmptyOwnInstanceKeyShadowsNothing(t *testing.T) {
 // With neither file present the composition is the agent-owned layer over
 // the agent's own environment, no error and nothing shadowed.
 func TestLaunchEnvironmentNoFiles(t *testing.T) {
-	b := &ExecBackend{DataDir: t.TempDir(), Region: "ie"}
+	b := &ExecBackend{ServedPools: eligibleSharedPools, DataDir: t.TempDir(), Region: "ie"}
 	rt := registry.Route{Host: "b.go.example.com", Socket: filepath.Join(b.DataDir, "b.sock")}
 	env, shadowed, err := b.LaunchEnvironment(rt)
 	if err != nil || len(shadowed) != 0 || env["CARLOS_REGION"] != "ie" {
@@ -797,7 +797,7 @@ func TestNextSpawnStrict(t *testing.T) {
 			if tc.preflight == nil && runtime.GOOS != "linux" {
 				t.Skip("the real preflight answers unsupported off Linux")
 			}
-			b := &ExecBackend{Strict: tc.strict, Cgroups: tc.cg, strictPreflight: tc.preflight}
+			b := &ExecBackend{ServedPools: eligibleSharedPools, Strict: tc.strict, Cgroups: tc.cg, strictPreflight: tc.preflight}
 			c := b.NextSpawnStrict(host)
 			if c.OK != tc.ok || (!c.OK && !strings.Contains(c.Reason, tc.inWords)) || (c.OK && c.Reason != "") {
 				t.Fatalf("NextSpawnStrict = %+v, want ok=%v naming %q", c, tc.ok, tc.inWords)

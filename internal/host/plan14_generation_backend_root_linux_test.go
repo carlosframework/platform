@@ -134,7 +134,7 @@ func TestPlan14GenerationBackendUnitPayload(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(opt, "write-probe"), nil, 0600); !errors.Is(err, syscall.EROFS) {
 		t.Fatalf("installed agent version namespace is writable: %v", err)
 	}
-	b := &activator.ExecBackend{OptDir: opt, DataDir: filepath.Join(dir, "data")}
+	b := &activator.ExecBackend{ServedPools: testSharedPoolEvidence, OptDir: opt, DataDir: filepath.Join(dir, "data")}
 	b.Cfg.HostWrites.Enabled = mode == "on"
 	rt := registry.Route{Host: "worker.example", Kind: "worker", Args: `["run"]`}
 	id, err := release.ResolveLive(opt, rt.Host)

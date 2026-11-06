@@ -72,9 +72,6 @@ func (f coldRootEC2) DescribeInstances(_ context.Context, in *ec2.DescribeInstan
 //go:linkname coldRootHomeRefreshKeys github.com/carlosframework/platform/internal/edge.(*homeMap).refreshKeys
 func coldRootHomeRefreshKeys(unsafe.Pointer, context.Context) error
 
-//go:linkname coldRootDial github.com/carlosframework/platform/internal/edge.forwardDial
-var coldRootDial func(context.Context, string, string) (net.Conn, error)
-
 func coldRootIP(ref string) string {
 	if ref == "leo" {
 		return "127.0.0.1"

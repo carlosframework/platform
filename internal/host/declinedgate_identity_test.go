@@ -66,7 +66,7 @@ func TestDeclinedBoxRefusesAHeldCapturedIdentityAtLaunch(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFailureBook(t, env.dataDir, []rollout.FailureRecord{{Account: release.RouteAccount(rt), App: "fastapp", Build: "v2", Host: "sibling.test"}}, nil)
-	eb := &activator.ExecBackend{Cfg: activator.Config{Bucket: "test-bucket", Idle: time.Hour},
+	eb := &activator.ExecBackend{ServedPools: testSharedPoolEvidence, Cfg: activator.Config{Bucket: "test-bucket", Idle: time.Hour},
 		OptDir: env.optDir, DataDir: t.TempDir(), RunDirOverride: run}
 	backend := &liveIdentityBackend{liveLaunchBackend{eb: eb}}
 	svc := activator.New(activator.Config{Bucket: "test-bucket", Idle: time.Hour}, backend, env.reg)

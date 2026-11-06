@@ -16,7 +16,7 @@ func TestClaimSnapshotCarriesTheEffectiveSize(t *testing.T) {
 	t.Parallel()
 	const host = "snapshot-size.example.com"
 	data, opt := t.TempDir(), t.TempDir()
-	b := &ExecBackend{DataDir: data, OptDir: opt, Tier: func(registry.Route) cgroup.Limit { return cgroup.TierChildren }}
+	b := &ExecBackend{ServedPools: eligibleSharedPools, DataDir: data, OptDir: opt, Tier: func(registry.Route) cgroup.Limit { return cgroup.TierChildren }}
 	stageLiveUnderAccount(t, opt, host, "bab", "v1", "jam")
 	if err := os.WriteFile(filepath.Join(data, host+".env"), []byte("CARLOS_ADMIN_TOKEN="+strings.Repeat("ab", 32)+"\n"), 0o600); err != nil {
 		t.Fatal(err)

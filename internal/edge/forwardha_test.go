@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -1187,8 +1188,8 @@ func TestForwardHAQueuedPastTheDeadlineIsNotUnreachable(t *testing.T) {
 		t.Fatalf("GET = %d Retry-After %q %q, want the unreachable 503", resp.StatusCode, resp.Header.Get("Retry-After"), body)
 	}
 	notes := x.aAct.noted()
-	if len(notes) == 0 || notes[len(notes)-1] != (fwNote{fwHost, ForwardResult{Outcome: ForwardDone, Ref: "betty"}}) {
-		t.Fatalf("notes = %+v, want ForwardDone with no status last (not ForwardUnreachable)", notes)
+	if len(notes) == 0 || notes[len(notes)-1] != (fwNote{fwHost, ForwardResult{Outcome: ForwardCanceled, Ref: "betty"}}) {
+		t.Fatalf("notes = %+v, want ForwardCanceled with no status last (not ForwardUnreachable)", notes)
 	}
 	if n := x.bApp.n.Load(); n != 0 {
 		t.Fatalf("betty's app saw %d requests", n)
@@ -1369,9 +1370,7 @@ func TestForwardHAClientCanceledOutcome(t *testing.T) {
 				if mode == "connect failure" {
 					want, wantStatus = ForwardUnreachable, http.StatusServiceUnavailable
 				} else if mode != "target hang" {
-					if kind != Holder {
-						want = ForwardCanceled
-					}
+					want = ForwardCanceled
 					if mode == "queued" {
 						wantStatus = http.StatusServiceUnavailable
 					}
@@ -1403,5 +1402,261 @@ func TestForwardDialObservationCompletionOrder(t *testing.T) {
 				t.Fatalf("reports=%d", reports.Load())
 			}
 		})
+	}
+}
+
+// ResponseRecorder treats the first 1xx as final; a real HTTP server does not.
+type fwFinalRecorder struct{ *httptest.ResponseRecorder }
+
+func (w fwFinalRecorder) WriteHeader(status int) {
+	if status >= 100 && status < 200 && status != http.StatusSwitchingProtocols {
+		return
+	}
+	w.ResponseRecorder.WriteHeader(status)
+}
+
+// ForwardHolderForTest keeps the real signed-hop proxy and callback path while
+// redirecting its TLS transport to a loopback test server. The external-package
+// witness uses this to connect the edge to the real activator without a cycle.
+func ForwardHolderForTest(t *testing.T, fw HAForwarder, handler http.Handler, checks ...func(*httptest.ResponseRecorder)) func(context.Context, ForwardDecision) ForwardResult {
+	t.Helper()
+	x := newFwScene(t, fwOpts{})
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	tr := srv.Client().Transport.(*http.Transport).Clone()
+	tr.TLSClientConfig.ServerName = "example.com"
+	tr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
+	}
+	t.Cleanup(tr.CloseIdleConnections)
+	dial, ok := x.a.homes.boxInView("betty", time.Now())
+	if !ok {
+		t.Fatal("betty out of view")
+	}
+	x.a.edge.forwardTransports.Store(dial, tr)
+	return func(ctx context.Context, d ForwardDecision) ForwardResult {
+		r := httptest.NewRequest(http.MethodPost, "https://"+fwHost+"/write", strings.NewReader("one write")).WithContext(ctx)
+		rec := httptest.NewRecorder()
+		result := x.a.edge.forwardHAAndNote(fwFinalRecorder{rec}, r, fwHost, registry.Route{Host: fwHost}, fw, d)
+		if ctx.Err() == nil {
+			for _, check := range checks {
+				check(rec)
+			}
+		}
+		return result
+	}
+}
+
+func TestCanceledHolderDoesNotConfirm(t *testing.T) {
+	x := newFwScene(t, fwOpts{})
+	dial, _ := x.a.homes.boxInView("betty", time.Now())
+	for _, mode := range []string{"before dial", "queue", "queue deadline", "after connect"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if mode == "before dial" {
+				cancel()
+			}
+			tr := &http.Transport{}
+			tr.RegisterProtocol("https", fwRoundTripFunc(func(*http.Request) (*http.Response, error) {
+				if mode == "queue deadline" {
+					return nil, &forwardConnectError{errForwardDialQueued}
+				}
+				cancel()
+				if mode == "queue" {
+					return nil, &forwardConnectError{fmt.Errorf("%w: %w", errForwardDialQueued, ctx.Err())}
+				}
+				return nil, ctx.Err()
+			}))
+			x.a.edge.forwardTransports.Store(dial, tr)
+			fw := &fwAct{}
+			r := httptest.NewRequest(http.MethodPost, "https://"+fwHost+"/write", strings.NewReader("one write")).WithContext(ctx)
+			d := ForwardDecision{Ref: "betty", Gen: 7, PeerGen: 11}
+			got := x.a.edge.forwardHAAndNote(httptest.NewRecorder(), r, fwHost, registry.Route{Host: fwHost}, fw, d)
+			if got.Outcome != ForwardCanceled || got.Status != 0 {
+				t.Fatalf("canceled holder result: %+v", got)
+			}
+			if notes := fw.noted(); len(notes) != 1 || notes[0].res != got {
+				t.Fatalf("synthetic reachability evidence: %+v", notes)
+			}
+		})
+	}
+}
+
+func TestSlowHolderResponseIsNotAborted(t *testing.T) {
+	for _, informational := range []bool{false, true} {
+		t.Run(fmt.Sprint(informational), func(t *testing.T) {
+			fw := &fwAct{}
+			started, headers, body := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			var writes atomic.Int32
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			forward := ForwardHolderForTest(t, fw, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				writes.Add(1)
+				if informational {
+					w.WriteHeader(http.StatusEarlyHints)
+				}
+				close(started)
+				select {
+				case <-headers:
+				case <-r.Context().Done():
+					return
+				}
+				w.WriteHeader(http.StatusCreated)
+				w.(http.Flusher).Flush()
+				select {
+				case <-body:
+				case <-r.Context().Done():
+					return
+				}
+				io.WriteString(w, "original response")
+			}), func(rec *httptest.ResponseRecorder) {
+				if rec.Code != http.StatusCreated || rec.Body.String() != "original response" {
+					t.Errorf("original response not delivered: %d %q", rec.Code, rec.Body.String())
+				}
+			})
+			done := make(chan ForwardResult, 1)
+			go func() { done <- forward(ctx, ForwardDecision{Ref: "betty", Gen: 7, PeerGen: 11}) }()
+			select {
+			case <-started:
+			case got := <-done:
+				t.Fatalf("request ended before reaching server: %+v", got)
+			case <-time.After(5 * time.Second):
+				t.Fatal("server never received request")
+			}
+			time.Sleep(3200 * time.Millisecond)
+			notes := fw.noted()
+			if len(notes) != 1 || notes[0].res.Outcome != ForwardSilent || notes[0].res.Gen != 7 || notes[0].res.Ref != "betty" || notes[0].host != fwHost {
+				cancel()
+				<-done
+				t.Fatalf("no final headers must report silence once: %+v", notes)
+			}
+			select {
+			case got := <-done:
+				t.Fatalf("slow request aborted: %+v", got)
+			default:
+			}
+			if !informational {
+				// The three-second observation must still allow a twenty-second app.
+				time.Sleep(17 * time.Second)
+			}
+			close(headers)
+			deadline := time.Now().Add(time.Second)
+			for len(fw.noted()) < 2 && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+			notes = fw.noted()
+			if len(notes) != 2 || notes[1].res.Status != http.StatusCreated || notes[1].res.Outcome != ForwardDone {
+				cancel()
+				<-done
+				t.Fatalf("final headers not observed before body: %+v", notes)
+			}
+			select {
+			case got := <-done:
+				t.Fatalf("stream interrupted: %+v", got)
+			default:
+			}
+			close(body)
+			if got := <-done; got.Status != http.StatusCreated || got.Outcome != ForwardDone || writes.Load() != 1 {
+				t.Fatalf("original POST: %+v, writes=%d", got, writes.Load())
+			}
+			if len(fw.noted()) != 2 {
+				t.Fatalf("duplicate observation: %+v", fw.noted())
+			}
+		})
+	}
+}
+
+func TestCanceledHolderDoesNotConfirmNearThreshold(t *testing.T) {
+	fw := &fwAct{}
+	started := make(chan struct{})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	forward := ForwardHolderForTest(t, fw, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-r.Context().Done()
+	}))
+	done := make(chan ForwardResult, 1)
+	go func() { done <- forward(ctx, ForwardDecision{Ref: "betty", Gen: 7}) }()
+	select {
+	case <-started:
+	case got := <-done:
+		t.Fatalf("forward failed: %+v", got)
+	case <-time.After(5 * time.Second):
+		t.Fatal("no request")
+	}
+	time.Sleep(holderHeaderSuspectAfter - 200*time.Millisecond)
+	cancel()
+	if got := <-done; got.Outcome != ForwardCanceled {
+		t.Fatalf("canceled: %+v", got)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if notes := fw.noted(); len(notes) != 1 || notes[0].res.Outcome != ForwardCanceled {
+		t.Fatalf("callback after cancellation: %+v", notes)
+	}
+}
+
+func TestSlowHolderResponseIsNotAbortedAfterHeaderDisconnect(t *testing.T) {
+	fw := &fwAct{}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	forward := ForwardHolderForTest(t, fw, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	done := make(chan ForwardResult, 1)
+	go func() { done <- forward(ctx, ForwardDecision{Ref: "betty", Gen: 7}) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for len(fw.noted()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	if got := <-done; got.Status != 201 || got.Outcome != ForwardDone {
+		t.Fatalf("disconnect lost observed headers: %+v", got)
+	}
+	if notes := fw.noted(); len(notes) != 1 || notes[0].res.Status != 201 {
+		t.Fatalf("synthetic status-zero note: %+v", notes)
+	}
+}
+
+func TestSilentHolderObservationJoinsCallback(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	ctx, stop := observeHolderHeaders(t.Context(), func() {
+		calls.Add(1)
+		close(started)
+		<-release
+	})
+	httptrace.ContextClientTrace(ctx).GotConn(httptrace.GotConnInfo{})
+	select {
+	case <-started:
+	case <-time.After(4 * time.Second):
+		close(release)
+		stop()
+		t.Fatal("no silent callback")
+	}
+	joined := make(chan struct{})
+	go func() { stop(); close(joined) }()
+	select {
+	case <-joined:
+		close(release)
+		t.Fatal("disposed an active callback")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-joined:
+	case <-time.After(time.Second):
+		t.Fatal("callback not joined")
+	}
+	stop()
+	if calls.Load() != 1 {
+		t.Fatal("duplicate silent callback")
 	}
 }

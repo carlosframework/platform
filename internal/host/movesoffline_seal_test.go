@@ -125,7 +125,7 @@ func (sw *sealWorld) arm(b *offBox) {
 		sw.fake.Put(bucket, prefix+"/build-state.json", []byte(`{"request":"carried"}`))
 		return nil
 	}
-	c.LaunchLayers = (&activator.ExecBackend{DataDir: b.dd}).LaunchLayers
+	c.LaunchLayers = (&activator.ExecBackend{ServedPools: testSharedPoolEvidence, DataDir: b.dd}).LaunchLayers
 	c.Page = func(_ context.Context, level, subject, body string) error {
 		sw.pages = append(sw.pages, level+": "+subject)
 		sw.bodies = append(sw.bodies, body)

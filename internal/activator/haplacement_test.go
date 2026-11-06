@@ -44,7 +44,7 @@ func TestPlacementExpiredOwner(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			v := &hafresh.View{Lock: hafresh.Lock{Owner: tc.owner, ExpiresAt: tc.expiry}}
-			d := DecidePlacement(rt, self, v, s, PlacementPeerView{}, now)
+			d := DecidePlacement(rt, self, v, s, true, PlacementPeerView{}, now)
 			if d.Kind != tc.want {
 				t.Fatalf("%+v want %v", d, tc.want)
 			}
@@ -55,15 +55,15 @@ func TestPlacementExpiredOwner(t *testing.T) {
 		if low {
 			s.Serving[1].MemFreeMiB = 0
 		}
-		if d := DecidePlacement(rt, self, v, s, PlacementPeerView{}, now); d.Kind != Recovery || d.Ref != "b" {
+		if d := DecidePlacement(rt, self, v, s, true, PlacementPeerView{}, now); d.Kind != Recovery || d.Ref != "b" {
 			t.Fatalf("recovery %+v", d)
 		}
 	}
-	if d := DecidePlacement(rt, self, v, s, PlacementPeerView{Suspect: map[string]bool{"b": true}}, now); d.Kind != Base {
+	if d := DecidePlacement(rt, self, v, s, true, PlacementPeerView{Suspect: map[string]bool{"b": true}}, now); d.Kind != Base {
 		t.Fatal(d)
 	}
 	s.Serving = s.Serving[:1]
-	if d := DecidePlacement(rt, self, v, s, PlacementPeerView{}, now); d.Kind != Base {
+	if d := DecidePlacement(rt, self, v, s, true, PlacementPeerView{}, now); d.Kind != Base {
 		t.Fatal(d)
 	}
 }
@@ -90,7 +90,7 @@ func TestPlacementApplicability(t *testing.T) {
 			s := placementSnapshot(now)
 			tc.mutate(&s)
 			p := PlacementPeerView{Saturated: tc.name == "saturation"}
-			d := DecidePlacement(rt, self, tc.v, s, p, now)
+			d := DecidePlacement(rt, self, tc.v, s, true, p, now)
 			if d.Kind != tc.want {
 				t.Fatalf("%+v want %v", d, tc.want)
 			}
@@ -208,9 +208,9 @@ func TestPlacementSnapshotIsLazy(t *testing.T) {
 					t.Cleanup(func() { readHolderLock = old })
 				}
 			case "awake":
-				s.a.entries[s.rt.Host] = &actEntry{state: actAwake}
+				s.a.entries[s.rt.Host] = &actEntry{route: s.rt, state: actAwake, proc: &fakeProc{}, rep: &fakeRep{}}
 			case "waking":
-				s.a.entries[s.rt.Host] = &actEntry{state: actWaking}
+				s.a.entries[s.rt.Host] = &actEntry{route: s.rt, state: actWaking}
 			case "legacy":
 				s.rt.HA = false
 			}
@@ -418,7 +418,7 @@ func TestPlacementSuspectBox(t *testing.T) {
 	}
 	s := placementSnapshot(now)
 	v := &hafresh.View{Lock: hafresh.Lock{Release: &hafresh.Marker{V: 1, Box: "b", Clean: true}}}
-	if d := DecidePlacement(registry.Route{Host: "shop.example.com"}, hafresh.Self{Ref: "a"}, v, s, p.snapshot(now), now); d.Ref != "a" {
+	if d := DecidePlacement(registry.Route{Host: "shop.example.com"}, hafresh.Self{Ref: "a"}, v, s, true, p.snapshot(now), now); d.Ref != "a" {
 		t.Fatalf("suspect releaser chosen %+v", d)
 	}
 	token, _ = p.holderToken("b", now)
@@ -578,16 +578,16 @@ func TestPlacementPrefersCleanReleaser(t *testing.T) {
 	snap := placementSnapshot(now)
 	rt := registry.Route{Host: "shop.example.com"}
 	v := &hafresh.View{Lock: hafresh.Lock{Release: &hafresh.Marker{V: 1, Box: "a", Clean: true}}}
-	if d := DecidePlacement(rt, hafresh.Self{Ref: "a"}, v, snap, PlacementPeerView{}, now); d.Ref != "a" || d.Reason != "clean-releaser" {
+	if d := DecidePlacement(rt, hafresh.Self{Ref: "a"}, v, snap, true, PlacementPeerView{}, now); d.Ref != "a" || d.Reason != "clean-releaser" {
 		t.Fatal(d)
 	}
 	v.Lock.Release.Clean = false
-	if d := DecidePlacement(rt, hafresh.Self{Ref: "a"}, v, snap, PlacementPeerView{}, now); d.Ref != "b" || d.Reason != "roomiest" {
+	if d := DecidePlacement(rt, hafresh.Self{Ref: "a"}, v, snap, true, PlacementPeerView{}, now); d.Ref != "b" || d.Reason != "roomiest" {
 		t.Fatal(d)
 	}
 	snap.LocalDenied = true
 	v.Lock.Release.Clean = true
-	if d := DecidePlacement(rt, hafresh.Self{Ref: "a"}, v, snap, PlacementPeerView{}, now); d.Ref != "b" {
+	if d := DecidePlacement(rt, hafresh.Self{Ref: "a"}, v, snap, true, PlacementPeerView{}, now); d.Ref != "b" {
 		t.Fatalf("non-serving self chosen %+v", d)
 	}
 }
@@ -595,11 +595,11 @@ func TestPlacementChoosesRoomiest(t *testing.T) {
 	now := time.Now()
 	snap := placementSnapshot(now)
 	rt := registry.Route{Host: "shop.example.com", Account: "acct", App: "shop"}
-	if d := DecidePlacement(rt, hafresh.Self{Ref: "a"}, &hafresh.View{Absent: true}, snap, PlacementPeerView{}, now); d.Ref != "b" {
+	if d := DecidePlacement(rt, hafresh.Self{Ref: "a"}, &hafresh.View{Absent: true}, snap, true, PlacementPeerView{}, now); d.Ref != "b" {
 		t.Fatal(d)
 	}
 	snap.Running["b"] = boxchoice.Load{Apps: map[string]int{"acct/shop": 1}}
-	if d := DecidePlacement(rt, hafresh.Self{Ref: "a"}, &hafresh.View{Absent: true}, snap, PlacementPeerView{}, now); d.Ref != "a" {
+	if d := DecidePlacement(rt, hafresh.Self{Ref: "a"}, &hafresh.View{Absent: true}, snap, true, PlacementPeerView{}, now); d.Ref != "a" {
 		t.Fatal(d)
 	}
 }

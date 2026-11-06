@@ -61,9 +61,10 @@ func suspectRefuse(t *testing.T, b *ExecBackend, rt registry.Route) {
 
 func TestSuspectHolderThresholdAndHourly(t *testing.T) {
 	logs := captureLog(t)
-	b, rt, _ := takeoverBackend(t, time.Now().Add(-time.Minute), &terminatedOracle{})
-	now := time.Now()
-	start := now
+	startExpiry := time.Now().Add(-time.Hour).Truncate(time.Second)
+	b, rt, _ := takeoverBackend(t, startExpiry, &terminatedOracle{})
+	now := startExpiry.Add(time.Second)
+	start := startExpiry
 	b.suspectHolders.now = func() time.Time { return now }
 	var pages suspectTestPages
 	pages.wire(t, b)
@@ -78,7 +79,8 @@ func TestSuspectHolderThresholdAndHourly(t *testing.T) {
 	}
 	now = start.Add(10 * time.Minute)
 	suspectRefuse(t, b, rt)
-	if got := pages.snapshot(); len(got) != 1 || got[0].subject != "Instance i-b is holding hosts it does not serve." {
+	wantBody := fmt.Sprintf("Instance %s has an expired lease. EC2 has not confirmed that this instance terminated. The leases for these hosts expired at least 10 minutes ago: %s. If the instance is in an Auto Scaling group, terminate it in that group. If it is a fixed box, check its access to S3 and its agent first. This page repeats every hour while takeover remains refused. (ha_suspect_holder)", "i-b", rt.Host)
+	if got := pages.snapshot(); len(got) != 1 || got[0].subject != "Instance i-b is holding hosts it does not serve." || got[0].body != wantBody {
 		t.Fatalf("crossing pages=%+v", got)
 	}
 	if n := b.SuspectHolderHosts(now); n != 1 {
@@ -108,14 +110,14 @@ func TestSuspectHolderThresholdAndHourly(t *testing.T) {
 }
 
 func TestSuspectHolderGroupingAndLimit(t *testing.T) {
-	b := &ExecBackend{}
+	b := &ExecBackend{ServedPools: eligibleSharedPools}
 	now := time.Now()
 	start := now
 	b.suspectHolders.now = func() time.Time { return now }
 	var pages suspectTestPages
 	pages.wire(t, b)
 	report := func(host, owner string) {
-		b.reportTakeover(context.Background(), registry.Route{Host: host}, owner, false, nil)
+		b.note(host, owner, false, start, 1, now)
 	}
 	for i := 11; i >= 0; i-- {
 		report(fmt.Sprintf("host-%02d.example.com", i), "i-b")
@@ -169,9 +171,10 @@ func TestSuspectHolderRecoveryClears(t *testing.T) {
 			if n := b.SuspectHolderHosts(now); n != 0 {
 				t.Fatalf("successful acquire retained %d suspects", n)
 			}
-			b.reportTakeover(context.Background(), rt, "i-c", false, nil)
+			expiry := now
+			b.note(rt.Host, "i-c", false, expiry, 1, now)
 			now = now.Add(9*time.Minute + 59*time.Second)
-			b.reportTakeover(context.Background(), rt, "i-c", false, nil)
+			b.note(rt.Host, "i-c", false, expiry, 1, now)
 			if got := len(pages.snapshot()); got != 1 {
 				t.Fatalf("new owner paged early: %d", got)
 			}
@@ -182,28 +185,29 @@ func TestSuspectHolderRecoveryClears(t *testing.T) {
 func TestSuspectHolderResetOwnerAndGap(t *testing.T) {
 	for _, changeOwner := range []bool{false, true} {
 		t.Run(fmt.Sprint(changeOwner), func(t *testing.T) {
-			b := &ExecBackend{}
+			b := &ExecBackend{ServedPools: eligibleSharedPools}
 			now := time.Now()
 			start := now
 			b.suspectHolders.now = func() time.Time { return now }
 			var pages suspectTestPages
 			pages.wire(t, b)
 			rt := registry.Route{Host: "host.example.com"}
-			b.reportTakeover(context.Background(), rt, "i-b", false, nil)
+			b.note(rt.Host, "i-b", false, start.Add(-time.Second), 1, now)
 			owner := "i-b"
 			now = start.Add(30 * time.Minute)
 			if changeOwner {
 				owner = "i-c"
 				now = start.Add(9 * time.Minute)
 			}
-			b.reportTakeover(context.Background(), rt, owner, false, nil)
+			expiry := now
+			b.note(rt.Host, owner, false, expiry, 2, now)
 			now = now.Add(9*time.Minute + 59*time.Second)
-			b.reportTakeover(context.Background(), rt, owner, false, nil)
+			b.note(rt.Host, owner, false, expiry, 2, now)
 			if len(pages.snapshot()) != 0 {
 				t.Fatal("reset clock paged early")
 			}
 			now = now.Add(time.Second)
-			b.reportTakeover(context.Background(), rt, owner, false, nil)
+			b.note(rt.Host, owner, false, expiry, 2, now)
 			if len(pages.snapshot()) != 1 {
 				t.Fatal("reset clock failed to page")
 			}
@@ -212,7 +216,7 @@ func TestSuspectHolderResetOwnerAndGap(t *testing.T) {
 }
 
 func TestSuspectHolderFinalizerExcludedAndConfirmedClear(t *testing.T) {
-	b := &ExecBackend{}
+	b := &ExecBackend{ServedPools: eligibleSharedPools}
 	now := time.Now()
 	b.suspectHolders.now = func() time.Time { return now }
 	var pages suspectTestPages
@@ -228,9 +232,10 @@ func TestSuspectHolderFinalizerExcludedAndConfirmedClear(t *testing.T) {
 	if b.SuspectHolderHosts(now) != 0 {
 		t.Fatal("finalizer tracked as suspect")
 	}
-	b.reportTakeover(context.Background(), rt, "i-b", false, nil)
+	expiry := now
+	b.note(rt.Host, "i-b", false, expiry, 1, now)
 	now = now.Add(10 * time.Minute)
-	b.reportTakeover(context.Background(), rt, "i-b", false, nil)
+	b.note(rt.Host, "i-b", false, expiry, 1, now)
 	if b.SuspectHolderHosts(now) != 1 {
 		t.Fatal("visitor not tracked")
 	}
@@ -244,21 +249,22 @@ func TestSuspectHolderSameBox(t *testing.T) {
 	logs := captureLog(t)
 	b, rt := haBackend(t, "host.example.com")
 	b.StartupSwept = func() bool { return false }
-	now := time.Now()
+	expiry := time.Now().Add(-time.Hour).Truncate(time.Second)
+	now := expiry.Add(time.Second)
+	putLockFor(t, b, rt, leaseBody(t, hafresh.OwnerFor(lease.CurrentSelf(), 7, true), expiry))
 	b.suspectHolders.now = func() time.Time { return now }
 	var pages suspectTestPages
 	pages.wire(t, b)
 	before := len(haFixOf(b).fx.Requests())
 	for _, d := range []time.Duration{0, 10 * time.Minute} {
 		now = now.Add(d)
-		if ok, err := b.sameBoxEmpty(context.Background(), rt)(); ok || err == nil {
-			t.Fatal("same-box refusal changed")
-		}
+		suspectRefuse(t, b, rt)
 	}
-	if got := pages.snapshot(); len(got) != 1 || got[0].subject != "Box i-a cannot recover hosts after a restart." || !strings.Contains(got[0].body, "ha_suspect_holder_same_box") {
+	wantBody := fmt.Sprintf("This box could not prove that its earlier processes for these hosts have stopped: %s. Their leases expired at least 10 minutes ago. No other box may take them without proof. If this box is in an Auto Scaling group, terminate it in that group. If it is a fixed box, check the agent's startup sweep and cgroup delegation. This page repeats every hour while takeover remains refused. (ha_suspect_holder_same_box)", rt.Host)
+	if got := pages.snapshot(); len(got) != 1 || got[0].subject != "Box i-a cannot recover hosts after a restart." || got[0].body != wantBody {
 		t.Fatalf("same-box pages=%+v", got)
 	}
-	if len(haFixOf(b).fx.Requests()) != before || lockWrites(t, b, rt) != 0 {
+	if len(haFixOf(b).fx.Requests()) != before+2 || lockWrites(t, b, rt) != 0 {
 		t.Fatal("same-box tracking added storage requests")
 	}
 	if strings.Count(logs.String(), "(ha_suspect_holder_same_box)") != 1 {
@@ -267,7 +273,7 @@ func TestSuspectHolderSameBox(t *testing.T) {
 }
 
 func TestSuspectHolderConcurrentSpentContext(t *testing.T) {
-	b := &ExecBackend{}
+	b := &ExecBackend{ServedPools: eligibleSharedPools}
 	now := time.Now()
 	b.suspectHolders.now = func() time.Time { return now }
 	var pages suspectTestPages
@@ -275,11 +281,17 @@ func TestSuspectHolderConcurrentSpentContext(t *testing.T) {
 	rt := registry.Route{Host: "host.example.com"}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	b.reportTakeover(ctx, rt, "i-b", false, context.Canceled)
+	b.OwnerTerminated = func(context.Context, string) (bool, error) { return false, context.Canceled }
+	view := hafresh.View{Lock: hafresh.Lock{Owner: heldByB, Generation: 1, ExpiresAt: now}}
+	observe := b.observeHARefusal(ctx, rt)
+	observe(view, hafresh.Decision{Action: hafresh.ActRefuse, Reason: hafresh.ReasonOtherExpired})
 	now = now.Add(10 * time.Minute)
 	var wg sync.WaitGroup
 	for range 20 {
-		wg.Go(func() { b.reportTakeover(ctx, rt, "i-b", false, context.Canceled); b.SuspectHolderHosts(now) })
+		wg.Go(func() {
+			observe(view, hafresh.Decision{Action: hafresh.ActRefuse, Reason: hafresh.ReasonOtherExpired})
+			b.SuspectHolderHosts(now)
+		})
 	}
 	wg.Wait()
 	if got := len(pages.snapshot()); got != 1 {
@@ -288,21 +300,23 @@ func TestSuspectHolderConcurrentSpentContext(t *testing.T) {
 }
 
 func TestSuspectHolderNilPageStillCounts(t *testing.T) {
-	b := &ExecBackend{}
+	b := &ExecBackend{ServedPools: eligibleSharedPools}
 	now := time.Now()
+	expiry := now
 	b.suspectHolders.now = func() time.Time { return now }
 	rt := registry.Route{Host: "host.example.com"}
-	b.reportTakeover(context.Background(), rt, "i-b", false, nil)
+	b.note(rt.Host, "i-b", false, expiry, 1, now)
 	now = now.Add(10 * time.Minute)
-	b.reportTakeover(context.Background(), rt, "i-b", false, nil)
+	b.note(rt.Host, "i-b", false, expiry, 1, now)
 	if b.SuspectHolderHosts(now) != 1 {
 		t.Fatal("nil page lost suspect")
 	}
 }
 
 func TestSuspectHolderAcquireBetweenRefusals(t *testing.T) {
-	b, rt, _ := takeoverBackend(t, time.Now().Add(-time.Minute), &terminatedOracle{})
-	now := time.Now()
+	startExpiry := time.Now().Add(-time.Hour).Truncate(time.Second)
+	b, rt, _ := takeoverBackend(t, startExpiry, &terminatedOracle{})
+	now := startExpiry.Add(time.Second)
 	start := now
 	b.suspectHolders.now = func() time.Time { return now }
 	var pages suspectTestPages
@@ -316,7 +330,7 @@ func TestSuspectHolderAcquireBetweenRefusals(t *testing.T) {
 		t.Fatal(err)
 	}
 	releaseHALease(t, l)
-	putLockFor(t, b, rt, leaseBody(t, heldByB, time.Now().Add(-time.Minute)))
+	putLockFor(t, b, rt, leaseBody(t, heldByB, start.Add(5*time.Minute)))
 	writes := lockWrites(t, b, rt)
 	for _, d := range []time.Duration{5 * time.Minute, 10 * time.Minute} {
 		now = start.Add(d)
@@ -340,14 +354,18 @@ func TestSuspectHolderAcquireBetweenRefusals(t *testing.T) {
 }
 
 func TestSuspectHolderPageListsOnlySustainedRecentRefusals(t *testing.T) {
-	b := &ExecBackend{}
+	b := &ExecBackend{ServedPools: eligibleSharedPools}
 	now := time.Now()
 	start := now
 	b.suspectHolders.now = func() time.Time { return now }
 	var pages suspectTestPages
 	pages.wire(t, b)
 	report := func(host string) {
-		b.reportTakeover(context.Background(), registry.Route{Host: host}, "i-b", false, nil)
+		expiry := start.Add(-time.Nanosecond)
+		if host == "young.example.com" {
+			expiry = now.Add(-time.Nanosecond)
+		}
+		b.note(host, "i-b", false, expiry, 1, now)
 	}
 	report("stale.example.com")
 	report("active.example.com")
@@ -358,5 +376,179 @@ func TestSuspectHolderPageListsOnlySustainedRecentRefusals(t *testing.T) {
 	got := pages.snapshot()
 	if len(got) != 1 || !strings.Contains(got[0].body, "active.example.com") || strings.Contains(got[0].body, "stale.example.com") || strings.Contains(got[0].body, "young.example.com") {
 		t.Fatalf("page hosts=%+v", got)
+	}
+}
+
+func TestSuspectHolderUsesObservedExpiry(t *testing.T) {
+	for _, adapter := range []bool{false, true} {
+		for _, late := range []bool{false, true} {
+			t.Run(fmt.Sprintf("adapter=%t/late=%t", adapter, late), func(t *testing.T) {
+				expiry := time.Now().Add(-time.Hour).Truncate(time.Second)
+				oracle := &terminatedOracle{}
+				b, rt, _ := takeoverBackend(t, expiry, oracle)
+				if adapter {
+					b.TerminationProofs = &lease.TerminationProofAdapter{}
+				}
+				before := len(haFixOf(b).fx.Requests())
+				now := expiry.Add(4*time.Minute + 13*time.Second)
+				b.suspectHolders.now = func() time.Time { return now }
+				var pages suspectTestPages
+				pages.wire(t, b)
+				if late {
+					now = expiry.Add(14 * time.Minute)
+				} else {
+					suspectRefuse(t, b, rt)
+					now = expiry.Add(9*time.Minute + 59*time.Second)
+					suspectRefuse(t, b, rt)
+					if len(pages.snapshot()) != 0 || b.SuspectHolderHosts(now) != 0 {
+						t.Fatal("paged before expiry + 10 minutes")
+					}
+					now = expiry.Add(10 * time.Minute)
+				}
+				suspectRefuse(t, b, rt)
+				if len(pages.snapshot()) != 1 || b.SuspectHolderHosts(now) != 1 {
+					t.Fatalf("expiry-based threshold: pages=%d count=%d", len(pages.snapshot()), b.SuspectHolderHosts(now))
+				}
+				probes := 3
+				if late {
+					probes = 1
+				}
+				if len(haFixOf(b).fx.Requests())-before != probes {
+					t.Fatal("tracker added storage reads")
+				}
+				if !adapter && len(oracle.calls()) != probes {
+					t.Fatal("tracker added termination reads")
+				}
+			})
+		}
+	}
+}
+
+func TestSuspectHolderUsesObservedExpiryChanges(t *testing.T) {
+	for _, change := range []string{"owner", "generation", "renewal", "zero", "future"} {
+		t.Run(change, func(t *testing.T) {
+			b := &ExecBackend{}
+			var pages suspectTestPages
+			pages.wire(t, b)
+			expiry := time.Now().Add(-time.Hour)
+			now := expiry.Add(9 * time.Minute)
+			b.note("host", "i-b", false, expiry, 1, now)
+			owner, gen, next := "i-b", int64(1), expiry.Add(8*time.Minute)
+			switch change {
+			case "owner":
+				owner = "i-c"
+			case "generation":
+				gen = 2
+			case "zero":
+				next = time.Time{}
+			case "future":
+				next = now.Add(time.Hour)
+			}
+			b.note("host", owner, false, next, gen, now)
+			now = expiry.Add(10 * time.Minute)
+			b.note("host", owner, false, next, gen, now)
+			if len(pages.snapshot()) != 0 || b.SuspectHolderHosts(now) != 0 {
+				t.Fatal("earlier lease deadline survived")
+			}
+			if change == "zero" || change == "future" {
+				if len(b.suspectHolders.hosts) != 0 {
+					t.Fatal("invalid/future expiry retained")
+				}
+				return
+			}
+			now = next.Add(10 * time.Minute)
+			b.note("host", owner, false, next, gen, now)
+			if len(pages.snapshot()) != 1 || b.SuspectHolderHosts(now) != 1 {
+				t.Fatal("replacement lease did not page at its expiry + 10m")
+			}
+			if entry := b.suspectHolders.hosts["host"]; entry.ownerIID != owner || entry.generation != gen || !entry.expiresAt.Equal(next) {
+				t.Fatalf("entry=%+v", entry)
+			}
+		})
+	}
+}
+
+func TestSuspectHolderUsesObservedExpiryExclusions(t *testing.T) {
+	for _, mode := range []string{"pool", "capacity", "legacy", "malformed-marker", "missing-iid", "zero-expiry", "held", "no-proof", "finalizer"} {
+		t.Run(mode, func(t *testing.T) {
+			expiry := time.Now().Add(-time.Hour).Truncate(time.Second)
+			oracle := &terminatedOracle{}
+			b, rt, _ := takeoverBackend(t, expiry, oracle)
+			now := expiry.Add(14 * time.Minute)
+			b.suspectHolders.now = func() time.Time { return now }
+			var pages suspectTestPages
+			pages.wire(t, b)
+			ctx := context.Background()
+			switch mode {
+			case "pool":
+				b.ServedPools = nil
+				rt.Pool = "hapair"
+			case "capacity":
+				ctx = context.WithValue(ctx, dutyContextKey{}, dutyRestriction{allow: func(hafresh.View) error { return errors.New("capacity refused") }})
+			case "legacy":
+				putLockFor(t, b, rt, leaseBody(t, "old:123", expiry))
+			case "malformed-marker":
+				putLockFor(t, b, rt, leaseBody(t, "released/v1;ref=b;iid=i-b", expiry))
+			case "missing-iid":
+				putLockFor(t, b, rt, leaseBody(t, "box/v1;ref=b;pid=7;ha=1", expiry))
+			case "zero-expiry":
+				putLockFor(t, b, rt, leaseBody(t, heldByB, time.Time{}))
+			case "held":
+				putLockFor(t, b, rt, leaseBody(t, heldByB, time.Now().Add(time.Hour)))
+			case "no-proof":
+				b.OwnerTerminated = nil
+			case "finalizer":
+				ctx = context.WithValue(ctx, adoptionCauseKey{}, "b")
+			}
+			for range 2 {
+				if l, err := b.Acquire(ctx, rt); err == nil {
+					releaseHALease(t, l)
+					t.Fatal("excluded refusal acquired")
+				}
+				now = now.Add(11 * time.Minute)
+			}
+			if len(b.suspectHolders.hosts) != 0 || b.SuspectHolderHosts(now) != 0 {
+				t.Fatal("excluded refusal entered visitor tracker")
+			}
+			wantPages := 0
+			if mode == "finalizer" {
+				wantPages = 1
+			}
+			if len(pages.snapshot()) != wantPages {
+				t.Fatalf("pages=%+v", pages.snapshot())
+			}
+			if lockWrites(t, b, rt) != 0 {
+				t.Fatal("refusal wrote lease")
+			}
+		})
+	}
+}
+
+func TestSuspectHolderIdleEvictionAndHeldRenewal(t *testing.T) {
+	b := &ExecBackend{}
+	expiry := time.Now().Add(-time.Hour)
+	b.note("idle", "i-b", false, expiry, 1, expiry.Add(time.Second))
+	b.note("active", "i-c", false, expiry, 1, expiry.Add(30*time.Minute+time.Second))
+	if _, ok := b.suspectHolders.hosts["idle"]; ok {
+		t.Fatal("idle entry retained")
+	}
+	view := hafresh.View{Lock: hafresh.Lock{Owner: heldByB, Generation: 2, ExpiresAt: time.Now().Add(time.Hour)}}
+	b.observeHARefusal(context.Background(), registry.Route{Host: "active"})(view, hafresh.Decision{Action: hafresh.ActHeld, Reason: heldByB})
+	if len(b.suspectHolders.hosts) != 0 {
+		t.Fatal("renewed held lease retained expired suspicion")
+	}
+}
+
+func TestSuspectHolderGenerationChangesWithoutExpiryChange(t *testing.T) {
+	b := &ExecBackend{}
+	expiry := time.Now().Add(-time.Hour)
+	now := expiry.Add(9 * time.Minute)
+	b.note("host", "i-b", false, expiry, 1, now)
+	b.note("host", "i-b", false, expiry, 2, now)
+	if entry := b.suspectHolders.hosts["host"]; entry.generation != 2 || !entry.expiresAt.Equal(expiry) {
+		t.Fatalf("entry=%+v", entry)
+	}
+	if b.SuspectHolderHosts(now) != 0 {
+		t.Fatal("generation change caused early count")
 	}
 }

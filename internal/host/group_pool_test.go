@@ -43,6 +43,13 @@ func TestGroupPoolIsolation(t *testing.T) {
 	for _, peer := range peers {
 		reg := edgesTestRegistry(t)
 		t.Run(peer.name, func(t *testing.T) {
+			configured := append([]string(nil), peer.pools...)
+			for i, pool := range configured {
+				if pool == "" {
+					configured[i] = "@shared"
+				}
+			}
+			t.Setenv("CARLOS_POOLS", strings.Join(configured, ","))
 			regs[peer.name] = reg
 			if err := provision.Reconcile(t.Context(), store, reg, provision.ReconcileConfig{Region: "ie", Pools: peer.pools, DataDir: t.TempDir()}); err != nil {
 				t.Fatal(err)
@@ -63,7 +70,7 @@ func TestGroupPoolIsolation(t *testing.T) {
 			var last []byte
 			yes, no := true, false
 
-			ident := edgesFile{Box: peer.name, Region: "eu-west-1", Placement: "ie", DataBucket: "data", SecretsKeyFP: "shared", HibernationConfigured: true, Capabilities: []string{capRegionHA1}, BoxRole: "serve", Admitted: &yes, Drained: &no, Headroom: &edgeHeadroom{MemFreeMiB: 300, MemTotalMiB: 1000, DiskFreeMiB: 300, DiskTotalMiB: 1000}}
+			ident := edgesFile{ServedPools: (provision.ReconcileConfig{Pools: peer.pools}).ServedPools(), Box: peer.name, Region: "eu-west-1", Placement: "ie", DataBucket: "data", SecretsKeyFP: "shared", HibernationConfigured: true, Capabilities: []string{capRegionHA1}, BoxRole: "serve", Admitted: &yes, Drained: &no, Headroom: &edgeHeadroom{MemFreeMiB: 300, MemTotalMiB: 1000, DiskFreeMiB: 300, DiskTotalMiB: 1000}}
 			if err := edgesFileWrite(t.Context(), store, reg, ident, "127.0.0.1", &last, true); err != nil {
 				t.Fatal(err)
 			}

@@ -1460,7 +1460,7 @@ func TestArmInteractivePassNeedsItsInputs(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { reg.Close() })
-	svc := activator.New(activator.Config{Bucket: "test-bucket", Idle: time.Minute}, &activator.ExecBackend{DataDir: t.TempDir()}, reg)
+	svc := activator.New(activator.Config{Bucket: "test-bucket", Idle: time.Minute}, &activator.ExecBackend{ServedPools: testSharedPoolEvidence, DataDir: t.TempDir()}, reg)
 	t.Setenv("CARLOS_DEPLOYMENT_BUCKET", "")
 	t.Setenv("CARLOS_FLEET", "")
 	t.Setenv("CARLOS_DEPLOYMENT_DIR", t.TempDir())

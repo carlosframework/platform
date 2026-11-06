@@ -41,7 +41,7 @@ func TestTakeoverPageHourlyPerHost(t *testing.T) {
 // send gets a fresh, bounded context of its own.
 func TestTakeoverPageSurvivesSpentScanContext(t *testing.T) {
 	var got []string
-	b := &ExecBackend{Page: func(ctx context.Context, level, subject, body string) error {
+	b := &ExecBackend{ServedPools: eligibleSharedPools, Page: func(ctx context.Context, level, subject, body string) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}

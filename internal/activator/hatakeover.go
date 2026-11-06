@@ -2,6 +2,7 @@ package activator
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"sync"
@@ -26,7 +27,7 @@ import (
 
 // ownerTerminated is the takeover proof for rt's acquire: nil (no
 // takeover) when OwnerTerminated is not wired. A confirmed termination is
-// logged; a failed describe is logged at most once a minute per host.
+// logged; a refused proof is logged at most once a minute per host.
 func (b *ExecBackend) ownerTerminated(ctx context.Context, rt registry.Route) func(iid string) (bool, error) {
 	if b.OwnerTerminated == nil {
 		return nil
@@ -45,13 +46,7 @@ func (b *ExecBackend) reportTakeover(ctx context.Context, rt registry.Route, iid
 		cause = "departure-finalize"
 	}
 	if !gone || err != nil {
-		if err == nil {
-			err = termfence.ErrTerminationProof
-		}
 		b.takeover.alarm(rt.Host, iid, cause, err)
-		if cause == "visitor" {
-			b.note(rt.Host, iid, false, b.suspectHolders.clock())
-		}
 		if finalizer && b.Page != nil && b.takeover.claimPage(rt.Host, time.Now()) {
 			if ref == "" {
 				ref = iid
@@ -86,7 +81,7 @@ type takeoverState struct {
 	paged   map[string]time.Time
 }
 
-// alarm logs a takeover refused because EC2 could not be asked, at most
+// alarm logs a takeover whose termination proof was refused, at most
 // once a minute per host (the twin of sameBoxState.alarm).
 func (s *takeoverState) alarm(host, iid, cause string, why error) {
 	s.mu.Lock()
@@ -101,8 +96,15 @@ func (s *takeoverState) alarm(host, iid, cause string, why error) {
 	}
 	s.alarmed[host] = now
 	s.mu.Unlock()
-	log.Printf("ha_takeover host=%s iid=%s cause=%s confirmed=false error=true", host, iid, cause)
-	log.Printf("activator: ALERT %s: the takeover of %s's expired HA lock is refused: EC2 did not answer whether it is terminated: %v (the host stays down until EC2 confirms the holder terminated)", host, iid, why)
+	diagnostic := fmt.Sprintf("termination could not be proven: %v", why)
+	switch {
+	case why == nil:
+		diagnostic = fmt.Sprintf("owner %s is not terminated", iid)
+	case errors.Is(why, termfence.ErrOwnerNotTerminated):
+		diagnostic = why.Error()
+	}
+	log.Printf("ha_takeover host=%s iid=%s cause=%s confirmed=false error=%t", host, iid, cause, why != nil)
+	log.Printf("activator: ALERT %s: the takeover of %s's expired HA lock is refused: %s (the host stays down until EC2 confirms the holder terminated)", host, iid, diagnostic)
 }
 
 // Operator page copy (approved by delegation, one Luna pass, 2026-11-03).

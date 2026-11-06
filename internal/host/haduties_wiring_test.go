@@ -200,7 +200,7 @@ func peerHeldDutyService(t *testing.T, reg *registry.Registry, rt *registry.Rout
 		t.Fatal(err)
 	}
 	index.Merge(map[string]provision.Record{rt.Host: rec})
-	b := &activator.ExecBackend{Cfg: activator.Config{Bucket: fx.Bucket}, Registry: reg, Lifetimes: index, DataDir: dataDir, RunDirOverride: dir, Control: dutyNoControl{}, StartupSwept: func() bool { return true }}
+	b := &activator.ExecBackend{ServedPools: (provision.ReconcileConfig{}).ServedPools, Cfg: activator.Config{Bucket: fx.Bucket}, Registry: reg, Lifetimes: index, DataDir: dataDir, RunDirOverride: dir, Control: dutyNoControl{}, StartupSwept: func() bool { return true }}
 	body, err := json.Marshal(hafresh.Lock{Generation: 1, Owner: hafresh.OwnerFor(hafresh.Self{Ref: "b", IID: "i-b"}, 1, true), ExpiresAt: time.Now().Add(time.Hour)})
 	if err != nil {
 		t.Fatal(err)

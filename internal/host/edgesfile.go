@@ -603,6 +603,7 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 		withheld[host] = true
 	}
 	forwards := map[string]bool{}
+	pools := provisionTickConfig(os.Getenv).ServedPools()
 	for _, r := range routes {
 		// edge.Reload (internal/edge/edge.go) is the deployment's own
 		// definition of "serves": it skips any row whose Status != "ready"
@@ -635,6 +636,9 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 		// and a reader that cannot tell (a remote edge, reading JSON) is
 		// not a reader that can make the split.
 		if r.IsSidecar() {
+			continue
+		}
+		if _, alias := platformSources[r.Host]; !alias && !r.IsForward() && !pools.Serves(r.Pool) {
 			continue
 		}
 		if withheld[r.Host] {
@@ -1098,14 +1102,13 @@ func edgesFileRegion(getenv func(string) string, probedRegion string) string {
 func edgesFileEligibility(getenv func(string) string) (sharedPool, inbound bool, namedPools []string) {
 	cfg := provisionTickConfig(getenv)
 	sharedPool, inbound = cfg.SharedInstanceEligibility()
-	namedPools = make([]string, 0, len(cfg.Pools))
-	for _, pool := range cfg.Pools {
-		if pool != "" && provision.ValidPool(pool) {
+	pools, _ := cfg.ServedPools().Pools()
+	namedPools = make([]string, 0, len(pools))
+	for _, pool := range pools {
+		if pool != "" {
 			namedPools = append(namedPools, pool)
 		}
 	}
-	slices.Sort(namedPools)
-	namedPools = slices.Compact(namedPools)
 	return
 }
 
@@ -1411,16 +1414,5 @@ func (s *edgesFileSchedule) done(now time.Time, ok bool) {
 var aliasClaimCache domains.ClaimCache
 
 func edgesFileServedPools(cfg provision.ReconcileConfig) edgesfile.PoolEvidence {
-	pools := make([]string, 0, len(cfg.Pools))
-	if len(cfg.Pools) == 0 {
-		pools = append(pools, "")
-	}
-	for _, p := range cfg.Pools {
-		if p == "" || provision.ValidPool(p) {
-			pools = append(pools, p)
-		}
-	}
-	slices.Sort(pools)
-	body, _ := json.Marshal(slices.Compact(pools))
-	return edgesfile.PoolEvidence(body)
+	return cfg.ServedPools()
 }

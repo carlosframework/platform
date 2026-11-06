@@ -323,7 +323,7 @@ func (d *dutyWorld) adopt(b *dutyBox, s *dutyScan, hi int) bool {
 	if !on("take-before-expiry") || !on("proof-before-expiry") {
 		now = v.Lock.ExpiresAt.Add(time.Nanosecond)
 	}
-	p := hafresh.Proofs{OwnerTerminated: func(iid string) (bool, error) {
+	p := hafresh.Proofs{LocalEligible: func() bool { return true }, OwnerTerminated: func(iid string) (bool, error) {
 		if !b.proofs[s.dead] {
 			d.proofReads++
 			if !d.storeDown && d.proofs[s.dead] {

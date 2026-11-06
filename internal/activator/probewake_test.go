@@ -310,11 +310,11 @@ func TestRetireExceptKeepsTheHeldProbeEntry(t *testing.T) {
 	t.Parallel()
 	a, _, _, reg := testActivator(t, time.Hour)
 	a.Routes = reg
-	held := registry.Route{Host: "one.example.com", Kind: "instance", Socket: "/tmp/nope.sock", DBPath: "/tmp/one.example.com.db", Hibernate: true}
+	held := testRoute("one.example.com")
 	if err := reg.Upsert(held); err != nil {
 		t.Fatal(err)
 	}
-	release, err := a.beginRequest(context.Background(), testRoute("one.example.com"))
+	release, err := a.beginRequest(context.Background(), held)
 	if err != nil {
 		t.Fatal(err)
 	}

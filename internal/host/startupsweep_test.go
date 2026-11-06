@@ -92,8 +92,8 @@ func TestStartupSweepMarksOnlyWhenClean(t *testing.T) {
 
 // Arming the overlap scheduler opens the rootfs admission's armed half
 // (ArmRootfs) and a refused arming does not: an unarmed box's refusal is
-// the member's RFS-3-C12 event with RFS-3-C14, an armed box's refusal for
-// another reason (here, no exec backend) is the operator's log alone.
+// the member's RFS-3-C12 event with RFS-3-C14, an armed box's refusal at
+// a later rootfs gate is the operator's log alone.
 func TestArmingOpensRootfsAdmission(t *testing.T) {
 	_, pub, err := release.GenerateKey()
 	if err != nil {
@@ -113,7 +113,7 @@ func TestArmingOpensRootfsAdmission(t *testing.T) {
 		"unavailable": {func(context.Context) (release.Store, error) { return nil, errors.New("no deployment store") }, false},
 	} {
 		t.Run(name, func(t *testing.T) {
-			svc, reg, dd := rolloutFixture(t, true)
+			svc, reg, dd := rolloutFixtureWith(t, true, &activator.SplitBackend{Exec: &activator.ExecBackend{ServedPools: testSharedPoolEvidence}})
 			svc.GenerationsFile = release.GenerationsPath(dd)
 			sink := &armSink{}
 			svc.Logs = sink

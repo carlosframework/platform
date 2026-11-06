@@ -488,6 +488,10 @@ const (
 )
 
 type actEntry struct {
+	haRecovery        *haLeaseLoss
+	haRefused         chan struct{}
+	haReleasing       bool
+	haAcquireUntil    time.Time
 	duty              bool
 	statelessPrepared *statelessPreparation
 	claimResult       *wokenInstance
@@ -1366,6 +1370,7 @@ type Service struct {
 	// markers is the sweep's retry of owed region HA release markers
 	// (retryOwedMarkers).
 	markers markerRetry
+	haLoss  haLossState
 
 	mu      sync.Mutex
 	entries map[string]*actEntry
@@ -1420,6 +1425,7 @@ type Service struct {
 	fenceOwners       map[string]string
 	tokenPreparations map[string]chan struct{}
 	stopHistory       map[string]*stopObservation
+	poolWithdrawals   map[string]*poolWithdrawal
 	// straySidecars are legacy sidecars whose termination is unproven, per
 	// host (zero-downtime spec §7.4). Task 7 tracks into it; a stop keeps
 	// its lease while its host has one (releasable). Under a.mu.
@@ -1637,6 +1643,7 @@ func New(cfg Config, backend Backend, due DueStore) *Service {
 		entries: make(map[string]*actEntry),
 		gens:    GenerationsEnabled(),
 	}
+	a.initHALosses()
 	a.wakeSlots = make(chan struct{}, wakeSlotCount(cfg.WakeSlots))
 	// The resident listing (Plan 3 Task 8): the registry in production. A
 	// DueStore without it (a test double) has no residents.
@@ -1728,6 +1735,9 @@ func (a *Service) awaitStartup(ctx context.Context, deadline <-chan time.Time) e
 // request that starts a wake is marked (edge.MarkWoke) so its record can say
 // it woke the app.
 func (a *Service) begin(ctx context.Context, rt registry.Route, stamp bool, req *http.Request) (release func(), err error) {
+	if !a.LocalEligible(rt) {
+		return nil, &errLeaseRefused{reason: hafresh.ReasonPoolIneligible}
+	}
 	if !a.TenantAdmitted() && !a.TenantAdmissionExempt(rt) {
 		return nil, ErrTenantAdmission
 	}
@@ -1743,7 +1753,15 @@ func (a *Service) begin(ctx context.Context, rt registry.Route, stamp bool, req 
 	// may make the entry. Spent on that pass, whatever it finds.
 	gated := ""
 	for {
+		if !a.LocalEligible(rt) {
+			return nil, &errLeaseRefused{reason: hafresh.ReasonPoolIneligible}
+		}
 		a.mu.Lock()
+		if err := a.haLeaseRefusalLocked(rt); err != nil {
+			a.mu.Unlock()
+			a.retryHALostHost(rt)
+			return nil, err
+		}
 		if a.fences[rt.Host] != 0 {
 			a.mu.Unlock()
 			return nil, ErrFenced
@@ -1760,6 +1778,10 @@ func (a *Service) begin(ctx context.Context, rt registry.Route, stamp bool, req 
 			return nil, errShuttingDown
 		}
 		e := a.entries[rt.Host]
+		if e != nil && !samePoolRoute(e, rt) {
+			a.mu.Unlock()
+			return nil, &errLeaseRefused{reason: reasonRouteIdentityChanged}
+		}
 		if !a.TenantAdmitted() && !a.TenantAdmissionExempt(rt) {
 			a.mu.Unlock()
 			return nil, ErrTenantAdmission
@@ -1884,8 +1906,14 @@ func (a *Service) begin(ctx context.Context, rt registry.Route, stamp bool, req 
 
 		case actStopping:
 			stopped := e.stopped
+			if e.haRefused == nil {
+				e.haRefused = make(chan struct{})
+			}
+			refused := e.haRefused
 			a.mu.Unlock()
 			select {
+			case <-refused:
+				continue
 			case <-stopped:
 				continue // entry is gone; loop wakes it fresh
 			case <-ctx.Done():
@@ -2003,6 +2031,11 @@ func (a *Service) consumeDueTime(e *actEntry) {
 // agent shutting down, the entry retired, or its route turned off. wake asks
 // at its start and again once it holds a wake slot.
 func (a *Service) refuseWakeLocked(e *actEntry, cancel context.CancelFunc) {
+	_ = a.haLeaseRefusalLocked(e.route)
+	if l := a.haLoss.hosts[e.host]; l != nil && (e.haRecovery != l || l.recovery != e) {
+		cancel()
+	}
+
 	// A wake that starts after Shutdown began is cancelled before its
 	// lease, whatever CARLOS_SWAP says (#292): with swaps off it used to run
 	// on, and take a lease the exiting agent never gave back.
@@ -2026,6 +2059,9 @@ func (a *Service) wake(e *actEntry) {
 		defer a.wakeEnded(e.host)
 	}
 	parent := context.Background()
+	if e.haRecovery != nil {
+		parent = a.life()
+	}
 	if e.probe != nil && e.probe.parent != nil {
 		// A probe's wake ends with its caller (ProbeWake).
 		parent = e.probe.parent
@@ -2793,7 +2829,13 @@ func (a *Service) doWakeOnce(ctx context.Context, e *actEntry) (*wokenInstance, 
 		return w, err
 	}
 	*w.stopOutcome = stopObservation{}
-	lease, err := a.backend.Acquire(ctx, rt)
+	acquireCtx := ctx
+	cancelAcquire := func() {}
+	if !e.haAcquireUntil.IsZero() {
+		acquireCtx, cancelAcquire = context.WithDeadline(ctx, e.haAcquireUntil)
+	}
+	lease, err := a.backend.Acquire(acquireCtx, rt)
+	cancelAcquire()
 	if err == nil {
 		// This box holds the host now: no holder elsewhere to forward to.
 		a.holders.drop(host)
@@ -3359,6 +3401,10 @@ func (a *Service) beginStopLocked(e *actEntry, why string) {
 	// stop goroutine starts (edge-held streams spec §3.2): a leg is either
 	// registered now and cancelled here, or admitted later and refused.
 	a.cancelHeldLegsLocked(e, 0)
+	if why == StopLeaseLost || (e.state == actAwake && servingError(e) != nil) {
+		a.latchHALossLocked(e)
+	}
+
 	// A hold canary's settle ends with an intentional stop, before anything
 	// is stopped (zero-downtime spec §6.4). A process that already exited
 	// died of its build, and its stop must not hide that.
@@ -3986,6 +4032,11 @@ func (a *Service) WakeWorker(rt registry.Route) error {
 	extended := false
 	for {
 		a.mu.Lock()
+		if err := a.haLeaseRefusalLocked(rt); err != nil {
+			a.mu.Unlock()
+			a.retryHALostHost(rt)
+			return err
+		}
 		// Refused once a shutdown has announced itself. Shutdown sets the flag
 		// BEFORE it snapshots the entry map, so a wake dispatched after that
 		// point — a sidecar-wake leg tick, a boot pass, an operator command
@@ -5227,6 +5278,10 @@ func (a *Service) finishStop(e *actEntry, outcome *stopObservation) {
 		log.Printf("activator: final checkpoint %s: %v", e.host, repErr)
 	}
 	a.mu.Lock()
+	var owed *lease.ObligationError
+	if errors.As(repErr, &owed) {
+		a.latchHALossLocked(e)
+	}
 	outcome.uncertain = !outcome.complete()
 	e.stopOutcome = outcome
 	a.rememberStopLocked(e.host, outcome)
@@ -5378,6 +5433,8 @@ func (a *Service) sweepOnce() {
 	// Owed release markers (region HA P1a): lease retries each on its own
 	// spacing; one retry pass at a time, off a.mu.
 	a.retryOwedMarkers()
+	a.retryHALostHosts()
+	a.ReapPoolWithdrawals()
 	// The due query runs before the lock — it's a registry read, and nothing
 	// under a.mu should wait on SQLite.
 	dueRoutes, err := a.due.DueInstances(now.Unix())
@@ -6084,6 +6141,12 @@ func (a *Service) Shutdown(ctx context.Context) {
 	// (legacyRunGone, #292): none may outlive Shutdown.
 	a.shutdownCtx = ctx
 	sweepStop, sweepDone := a.sweepStop, a.sweepDone
+	var discoveries []chan struct{}
+	for _, l := range a.haLoss.hosts {
+		if l.running {
+			discoveries = append(discoveries, l.discovery)
+		}
+	}
 	a.mu.Unlock()
 	// …and those already running end with it too (Astra, round 3).
 	context.AfterFunc(ctx, a.cancelProofs)
@@ -6099,6 +6162,14 @@ func (a *Service) Shutdown(ctx context.Context) {
 	// respawnDone, so stop()'s wait falls through immediately.
 	if a.lifeStop != nil {
 		a.lifeStop()
+	}
+	// Recovery entries are stopped by the normal pass below. Only discovery
+	// is joined here, within the shutdown budget.
+	for _, done := range discoveries {
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
 	}
 	if sweepStop != nil {
 		close(sweepStop)
@@ -6270,6 +6341,10 @@ func (a *Service) logUnresolvedAtExit() {
 // it); false means "not activator-managed — proxy straight", so the edge can
 // call it unconditionally.
 func (a *Service) ServeHTTP(w http.ResponseWriter, r *http.Request, rt registry.Route, proxy http.Handler) bool {
+	if rt.ActivatorOwned() && !a.LocalEligible(rt) {
+		edge.HAUnavailableResponse(w, r)
+		return true
+	}
 	return a.serve(w, r, rt, proxy, true)
 }
 
@@ -6327,6 +6402,16 @@ func (a *Service) ServeScheduled(w http.ResponseWriter, r *http.Request, rt regi
 }
 
 func (a *Service) serve(w http.ResponseWriter, r *http.Request, rt registry.Route, proxy http.Handler, stamp bool) bool {
+	if rt.ActivatorOwned() {
+		a.mu.Lock()
+		refusal := a.haLeaseRefusalLocked(rt)
+		a.mu.Unlock()
+		if refusal != nil {
+			a.retryHALostHost(rt)
+			return a.serveWakeError(w, r, rt, refusal)
+		}
+	}
+
 	if rt.ActivatorOwned() && a.Startup != nil {
 		deadline := time.NewTimer(wakeWaitBound)
 		err := a.awaitStartup(r.Context(), deadline.C)
@@ -6416,6 +6501,16 @@ func (a *Service) serve(w http.ResponseWriter, r *http.Request, rt registry.Rout
 }
 
 func (a *Service) serveWakeError(w http.ResponseWriter, r *http.Request, rt registry.Route, err error) bool {
+	if errors.Is(err, ErrHALeaseUnavailable) {
+		edge.HAUnavailableResponse(w, r)
+		return true
+	}
+
+	var poolRefusal *errLeaseRefused
+	if errors.As(err, &poolRefusal) && poolRefusal.reason == hafresh.ReasonPoolIneligible {
+		edge.HAUnavailableResponse(w, r)
+		return true
+	}
 	if errors.Is(err, ErrTenantAdmission) {
 		if a.TenantAdmissionStarting() {
 			edge.AdmissionResponse(w, r)

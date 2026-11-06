@@ -79,7 +79,7 @@ func startIntoHomeT3(t *testing.T, h *phase1Harness) {
 // fixture sets CARLOS_REGION=uk and would have hidden that.
 func TestHomeTargetT3FromTheRealComposition(t *testing.T) {
 	h := newPhase1Harness(t)
-	src := &activator.ExecBackend{DataDir: h.cfg.DataDir, Region: h.src}
+	src := &activator.ExecBackend{ServedPools: testSharedPoolEvidence, DataDir: h.cfg.DataDir, Region: h.src}
 	h.cfg.LaunchEnv = func(string) (map[string]string, map[string]bool, error) {
 		env, instance, _, err := src.LaunchLayers(h.route)
 		return env, instance, err
@@ -111,7 +111,7 @@ func TestHomeTargetT3FromTheRealComposition(t *testing.T) {
 // same production composer given a region.
 func TestHomeTargetT3RefusesABoxThatSetsARegion(t *testing.T) {
 	h := newPhase1Harness(t)
-	src := &activator.ExecBackend{DataDir: h.cfg.DataDir, Region: h.src}
+	src := &activator.ExecBackend{ServedPools: testSharedPoolEvidence, DataDir: h.cfg.DataDir, Region: h.src}
 	h.cfg.LaunchEnv = func(string) (map[string]string, map[string]bool, error) {
 		env, instance, _, err := src.LaunchLayers(h.route)
 		return env, instance, err
@@ -806,7 +806,7 @@ func intoHomeMovesOutAgain(t *testing.T, r *intoHomeRun) {
 	// and launch environment.
 	c := h.landingCfg(t)
 	c.LaunchEnv = func(string) (map[string]string, map[string]bool, error) {
-		env, instance, _, err := (&activator.ExecBackend{DataDir: h.tdir, Region: ""}).LaunchLayers(h.landingHarness.route)
+		env, instance, _, err := (&activator.ExecBackend{ServedPools: testSharedPoolEvidence, DataDir: h.tdir, Region: ""}).LaunchLayers(h.landingHarness.route)
 		return env, instance, err
 	}
 	c.ReadyProbe, c.StrictNext = h.cfg.ReadyProbe, h.cfg.StrictNext

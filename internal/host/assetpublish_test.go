@@ -669,7 +669,7 @@ func TestPublishesNothingUnderAnExclusion(t *testing.T) {
 // Not acceptance: the clocks are fed reports directly (the authority table
 // runs the real passes); the writer and the reader are the production ones.
 func TestPooledRouteCatchesLocallyOnly(t *testing.T) {
-	t.Parallel()
+	t.Setenv("CARLOS_POOLS", "team")
 	w := newAssetWorld(t)
 	w.ship("v1", "/assets/")
 	w.instance("shop.example.com", assetGen1, "v1", func(r *registry.Route) { r.Pool = "team" })

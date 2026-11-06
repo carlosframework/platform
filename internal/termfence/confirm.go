@@ -237,7 +237,7 @@ func (c *Confirmer) ask(ctx context.Context, self boxid.Cloud, iid string) confi
 		}
 		return confirmed{yes: true, observation: o, observedAt: c.now()}
 	case errors.Is(err, ErrNotEvidence):
-		return confirmed{}
+		return confirmed{observation: o, observedAt: c.now()}
 	default:
 		return confirmed{err: err}
 	}

@@ -40,11 +40,14 @@ func adoptionPair(rt registry.Route) registry.Pair {
 }
 
 func (b *ExecBackend) adoptionCurrent(ctx context.Context, rt registry.Route, req Adoption) error {
+	if !b.poolEligible(rt) {
+		return &errLeaseRefused{reason: hafresh.ReasonPoolIneligible}
+	}
 	cur, err := b.Registry.Get(rt.Host)
 	if err != nil {
 		return err
 	}
-	if cur == nil || adoptionPair(*cur) != req.Pair || cur.Account != rt.Account || cur.App != rt.App || cur.DBPath != rt.DBPath || cur.Kind != rt.Kind || cur.HoldOp != "" || cur.ImportGate != "" || cur.Replica || cur.Tunnel != "" || cur.Status != "ready" {
+	if cur == nil || adoptionPair(*cur) != req.Pair || cur.Account != rt.Account || cur.Pool != rt.Pool || cur.App != rt.App || cur.DBPath != rt.DBPath || cur.Kind != rt.Kind || cur.HoldOp != "" || cur.ImportGate != "" || cur.Replica || cur.Tunnel != "" || cur.Status != "ready" {
 		return registry.ErrHAChanged
 	}
 	e, ha, err := b.isHA(ctx, *cur)
@@ -113,6 +116,9 @@ func (b *ExecBackend) adoptionWake(ctx context.Context, host string, cached ...r
 // ordinary wakes; no activator mutex is held during registry or object I/O.
 func (a *Service) AdoptHost(ctx context.Context, rt registry.Route, req Adoption) (AdoptResult, error) {
 	b := adoptionBackend(a.backend, rt)
+	if b != nil && !b.poolEligible(rt) {
+		return Deferred, &errLeaseRefused{reason: hafresh.ReasonPoolIneligible}
+	}
 	if b == nil || b.Registry == nil || haLegacyRoute(rt) || req.Departure == "" || req.Lifetime == "" || req.Ref == "" || req.IID == "" || !b.self().Complete() {
 		return Deferred, registry.ErrHAChanged
 	}
@@ -297,7 +303,7 @@ func (a *Service) AdoptHost(ctx context.Context, rt registry.Route, req Adoption
 		return Deferred, err
 	}
 	ctx = context.WithValue(ctx, adoptionCauseKey{}, req.Ref)
-	proofs := hafresh.Proofs{SameBoxEmpty: b.sameBoxEmpty(ctx, rt), OwnerTerminated: b.ownerTerminated(ctx, rt)}
+	proofs := hafresh.Proofs{LocalEligible: func() bool { return b.poolEligible(rt) }, SameBoxEmpty: b.sameBoxEmpty(ctx, rt), OwnerTerminated: b.ownerTerminated(ctx, rt)}
 	if b.TerminationProofs != nil {
 		adapter := *b.TerminationProofs
 		adapter.Observe = func(iid string, gone bool, err error) { b.reportTakeover(ctx, rt, iid, gone, err) }

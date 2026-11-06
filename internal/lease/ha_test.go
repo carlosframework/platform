@@ -91,7 +91,7 @@ func TestAcquireHAMarkerCostsOneGetOnePut(t *testing.T) {
 	fx := leasetest.NewLockFixture(t)
 	body, _ := hafresh.MarkerBody(3, hafresh.Marker{V: 1, Box: "b", IID: "i-b", Clean: true})
 	fx.PutLock("instances/h", body)
-	h, err := lease.AcquireHA(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{V: 1, Box: "a", IID: "i-a"}, hafresh.Proofs{})
+	h, err := lease.AcquireHA(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{V: 1, Box: "a", IID: "i-a"}, hafresh.Proofs{LocalEligible: func() bool { return true }})
 	if err != nil || !h.HA() {
 		t.Fatal(err)
 	}
@@ -113,7 +113,7 @@ func TestAcquireHAMarkerCostsOneGetOnePut(t *testing.T) {
 func TestAcquireHAFirstWakeCostsOneGetOneListOnePut(t *testing.T) {
 	haBox(t)
 	fx := leasetest.NewLockFixture(t)
-	h, err := lease.AcquireHA(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{V: 1}, hafresh.Proofs{})
+	h, err := lease.AcquireHA(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{V: 1}, hafresh.Proofs{LocalEligible: func() bool { return true }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +139,7 @@ func TestAcquireHAReclassifiesOnConflict(t *testing.T) {
 	fx.BeforeWrite(func(m, k string) {
 		fx.PutLock("instances/h", leaseBody(hafresh.OwnerFor(hafresh.Self{Ref: "c", IID: "i-c"}, 1, true), time.Now().Add(time.Hour)))
 	})
-	_, err := lease.AcquireHA(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{V: 1}, hafresh.Proofs{})
+	_, err := lease.AcquireHA(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{V: 1}, hafresh.Proofs{LocalEligible: func() bool { return true }})
 	var held *lease.HeldError
 	if !errors.As(err, &held) || !strings.Contains(held.Owner, "ref=c") {
 		t.Fatalf("did not reclassify: %v", err)
@@ -162,7 +162,7 @@ func TestAcquireHAGivesUpAfterThreeRounds(t *testing.T) {
 	}
 	fx.PutLock("instances/h", marker())
 	fx.BeforeWrite(func(m, k string) { fx.PutLock("instances/h", marker()) })
-	if _, err := lease.AcquireHA(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{V: 1}, hafresh.Proofs{}); err == nil {
+	if _, err := lease.AcquireHA(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{V: 1}, hafresh.Proofs{LocalEligible: func() bool { return true }}); err == nil {
 		t.Fatal("acquired a lock that never held still")
 	}
 	want := slices.Repeat([]string{"GET instances/h/lock.json", "PUT instances/h/lock.json"}, 3)
@@ -175,7 +175,7 @@ func TestAcquireHAFirstWakeRefusesLeftovers(t *testing.T) {
 	haBox(t)
 	fx := leasetest.NewLockFixture(t)
 	fx.PutObject("instances/h/files/0/manifest.json", []byte(`{}`))
-	_, err := lease.AcquireHA(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{V: 1}, hafresh.Proofs{})
+	_, err := lease.AcquireHA(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{V: 1}, hafresh.Proofs{LocalEligible: func() bool { return true }})
 	var r *lease.RefusedError
 	if !errors.As(err, &r) || r.Reason != lease.ReasonLeftoverData || slices.ContainsFunc(fx.Requests(), func(s string) bool { return strings.HasPrefix(s, "PUT") }) {
 		t.Fatal(err)
@@ -188,7 +188,7 @@ func TestAcquireHARefusesWithoutWriting(t *testing.T) {
 	other := hafresh.OwnerFor(hafresh.Self{Ref: "b", IID: "i-b"}, 9, true)
 	mine := hafresh.OwnerFor(hafresh.Self{Ref: "a", IID: "i-a", Account: "111122223333", Region: "eu-west-1"}, 9, true)
 	empty := func(ok bool) hafresh.Proofs {
-		return hafresh.Proofs{SameBoxEmpty: func() (bool, error) { return ok, nil }}
+		return hafresh.Proofs{LocalEligible: func() bool { return true }, SameBoxEmpty: func() (bool, error) { return ok, nil }}
 	}
 	for _, c := range []struct {
 		name   string
@@ -236,7 +236,7 @@ func TestAcquireHARefusesWithoutSelf(t *testing.T) {
 		t.Fatal(err)
 	}
 	fx := leasetest.NewLockFixture(t)
-	if _, err := lease.AcquireHA(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{V: 1}, hafresh.Proofs{}); !errors.Is(err, lease.ErrNoSelf) || len(fx.Requests()) != 0 {
+	if _, err := lease.AcquireHA(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{V: 1}, hafresh.Proofs{LocalEligible: func() bool { return true }}); !errors.Is(err, lease.ErrNoSelf) || len(fx.Requests()) != 0 {
 		t.Fatal(err)
 	}
 }
@@ -256,7 +256,7 @@ func TestAcquireHARefusesWithoutInstanceID(t *testing.T) {
 			t.Fatal(err)
 		}
 		fx := leasetest.NewLockFixture(t)
-		if _, err := lease.AcquireHA(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{V: 1}, hafresh.Proofs{}); !errors.Is(err, lease.ErrNoSelf) || len(fx.Requests()) != 0 {
+		if _, err := lease.AcquireHA(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{V: 1}, hafresh.Proofs{LocalEligible: func() bool { return true }}); !errors.Is(err, lease.ErrNoSelf) || len(fx.Requests()) != 0 {
 			t.Fatalf("%+v: %v after %v", self, err, fx.Requests())
 		}
 	}
@@ -269,7 +269,7 @@ func TestAcquireHALateAckWritesUncleanMarker(t *testing.T) {
 	haBox(t)
 	fx := leasetest.NewLockFixture(t)
 	delayPutAck(t, fx, 4*time.Second)
-	if _, err := lease.AcquireHATTL(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{V: 1, Box: "a", IID: "i-a"}, hafresh.Proofs{}, 3*time.Second); err == nil {
+	if _, err := lease.AcquireHATTL(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{V: 1, Box: "a", IID: "i-a"}, hafresh.Proofs{LocalEligible: func() bool { return true }}, 3*time.Second); err == nil {
 		t.Fatal("late ack accepted")
 	}
 	v, _ := hafresh.DecodeLock(fx.LockBody("instances/h"), "")
@@ -352,7 +352,7 @@ func TestHAAcquireRefusedWithoutObligationStore(t *testing.T) {
 	t.Cleanup(lease.ResetForTest)
 	lease.SetSelf(hafresh.Self{Ref: "a", IID: "i-a", Account: "111122223333", Region: "eu-west-1"})
 	fx := leasetest.NewLockFixture(t)
-	if _, err := lease.AcquireHA(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{V: 1}, hafresh.Proofs{}); !errors.Is(err, lease.ErrNoObligationStore) || len(fx.Requests()) != 0 {
+	if _, err := lease.AcquireHA(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{V: 1}, hafresh.Proofs{LocalEligible: func() bool { return true }}); !errors.Is(err, lease.ErrNoObligationStore) || len(fx.Requests()) != 0 {
 		t.Fatal(err)
 	}
 }
@@ -370,7 +370,7 @@ func TestAcquireCleanupObligationSurvivesRestart(t *testing.T) {
 	delayPutAck(t, fx, 4*time.Second) // the acquire's PUT
 	// The marker's PUT fails with an error the SDK does not retry.
 	fx.FailNextMatching(http.MethodPut, http.StatusForbidden, func(_ string, b []byte) bool { return bytes.Contains(b, []byte("carlos_release")) })
-	_, err := lease.AcquireHATTL(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{V: 1, Box: "a", IID: "i-a"}, hafresh.Proofs{}, 3*time.Second)
+	_, err := lease.AcquireHATTL(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{V: 1, Box: "a", IID: "i-a"}, hafresh.Proofs{LocalEligible: func() bool { return true }}, 3*time.Second)
 	var oe *lease.ObligationError
 	if !errors.As(err, &oe) || len(dirFiles(t, dir)) != 1 {
 		t.Fatalf("not persisted: %v", err)
@@ -380,7 +380,7 @@ func TestAcquireCleanupObligationSurvivesRestart(t *testing.T) {
 	if err := lease.SetObligationDir(dir); err != nil || len(lease.PendingObligations()) != 1 {
 		t.Fatalf("not loaded: %v", err)
 	}
-	h, err := lease.AcquireHA(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{V: 1, Box: "a", IID: "i-a"}, hafresh.Proofs{})
+	h, err := lease.AcquireHA(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{V: 1, Box: "a", IID: "i-a"}, hafresh.Proofs{LocalEligible: func() bool { return true }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -403,12 +403,12 @@ func TestAcquireHAWithAFailingObligationReadsNothing(t *testing.T) {
 	fx := leasetest.NewLockFixture(t)
 	delayPutAck(t, fx, 2*time.Second)
 	fx.FailNextMatching(http.MethodPut, http.StatusForbidden, func(_ string, b []byte) bool { return bytes.Contains(b, []byte("carlos_release")) })
-	if _, err := lease.AcquireHATTL(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{V: 1}, hafresh.Proofs{}, time.Second); err == nil {
+	if _, err := lease.AcquireHATTL(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{V: 1}, hafresh.Proofs{LocalEligible: func() bool { return true }}, time.Second); err == nil {
 		t.Fatal("late ack accepted")
 	}
 	fx.FailNextMatching(http.MethodPut, http.StatusForbidden, func(_ string, b []byte) bool { return bytes.Contains(b, []byte("carlos_release")) })
 	before := len(fx.Requests())
-	_, err := lease.AcquireHA(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{V: 1}, hafresh.Proofs{})
+	_, err := lease.AcquireHA(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{V: 1}, hafresh.Proofs{LocalEligible: func() bool { return true }})
 	var oe *lease.ObligationError
 	if !errors.As(err, &oe) {
 		t.Fatal(err)
@@ -452,7 +452,7 @@ func TestAcquireHALogsTheWinningRule(t *testing.T) {
 	other := hafresh.OwnerFor(hafresh.Self{Ref: "b", IID: "i-b"}, 7, true)
 	clean, _ := hafresh.MarkerBody(3, hafresh.Marker{V: 1, Box: "b", IID: "i-b", Clean: true})
 	unclean, _ := hafresh.MarkerBody(3, hafresh.Marker{V: 1, Box: "b", IID: "i-b"})
-	proofs := hafresh.Proofs{
+	proofs := hafresh.Proofs{LocalEligible: func() bool { return true },
 		SameBoxEmpty:    func() (bool, error) { return true, nil },
 		OwnerTerminated: func(iid string) (bool, error) { return iid == "i-b", nil },
 	}

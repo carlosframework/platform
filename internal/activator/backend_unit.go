@@ -303,6 +303,9 @@ func (b *SplitBackend) pick(rt registry.Route) Backend {
 }
 
 func (b *SplitBackend) Acquire(ctx context.Context, rt registry.Route) (Lease, error) {
+	if (rt.HA || rt.Provisioned) && !b.poolEligible(rt) {
+		return nil, &errLeaseRefused{reason: hafresh.ReasonPoolIneligible}
+	}
 	// A unit-backed row never reaches ExecBackend.Acquire, where the region
 	// HA classification lives: a born-HA host there is refused (it is not
 	// contained), asked of the exec half before the unit's own acquire.
@@ -470,6 +473,9 @@ func (b *SplitBackend) Seed(ctx context.Context, rt registry.Route) error {
 	return b.pick(rt).Seed(ctx, rt)
 }
 func (b *SplitBackend) Start(ctx context.Context, rt registry.Route) (Proc, string, error) {
+	if (rt.HA || rt.Provisioned) && !b.poolEligible(rt) {
+		return nil, "", &errLeaseRefused{reason: hafresh.ReasonPoolIneligible}
+	}
 	return b.pick(rt).Start(ctx, rt)
 }
 func (b *SplitBackend) NextDue(ctx context.Context, rt registry.Route) (int64, error) {
@@ -481,6 +487,9 @@ func (b *SplitBackend) HasSidecar(rt registry.Route) bool { return b.pick(rt).Ha
 // unit side: systemd binds a unit tenant's canonical socket) is started
 // with Start and gets the canonical handle.
 func (b *SplitBackend) StartGen(ctx context.Context, rt registry.Route, n uint64, perGen bool) (Proc, Gen, error) {
+	if (rt.HA || rt.Provisioned) && !b.poolEligible(rt) {
+		return nil, Gen{}, &errLeaseRefused{reason: hafresh.ReasonPoolIneligible}
+	}
 	if g, ok := b.pick(rt).(GenBackend); ok {
 		return g.StartGen(ctx, rt, n, perGen)
 	}
@@ -602,4 +611,11 @@ func (b *SplitBackend) LiveVersion(host string) (string, error) {
 		return lv.LiveVersion(host)
 	}
 	return "", nil
+}
+
+func (b *SplitBackend) poolEligible(rt registry.Route) bool {
+	if gate, ok := b.Exec.(interface{ poolEligible(registry.Route) bool }); ok {
+		return gate.poolEligible(rt)
+	}
+	return false
 }

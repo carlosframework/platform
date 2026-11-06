@@ -143,7 +143,7 @@ func TestPhase1IsInertWithTheSwitchOff(t *testing.T) {
 			v = "on"
 		}
 		t.Setenv(moves.SwitchEnv, v)
-		eb := &activator.ExecBackend{}
+		eb := &activator.ExecBackend{ServedPools: testSharedPoolEvidence}
 		armMovesPass(activator.Config{}, t.TempDir(), nil, nil, eb, hostwrite.Config{}, ClaimProviders{}, nil, nil, nil)
 		if (eb.Strict != nil) != on {
 			t.Fatalf("switch %v: eb.Strict set = %v", on, eb.Strict != nil)

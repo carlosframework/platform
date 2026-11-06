@@ -148,7 +148,7 @@ func expectCappedGen(t *testing.T, host, parent, child string, cmd *exec.Cmd) {
 // raised, as a swap's overlap does.
 func genParentSiblingControl(t *testing.T, manager *cgroup.Manager) {
 	const host = "genparent-ok.example"
-	b := &ExecBackend{Cgroups: manager, GenContainment: true, DataDir: t.TempDir(), OptDir: t.TempDir()}
+	b := &ExecBackend{ServedPools: eligibleSharedPools, Cgroups: manager, GenContainment: true, DataDir: t.TempDir(), OptDir: t.TempDir()}
 	rt := registry.Route{Host: host, Kind: "instance", DBPath: provision.DefaultDBPath(b.DataDir, host),
 		Socket: filepath.Join(provision.SocketDir, host+".sock")}
 	parent := filepath.Join(manager.Root(), cgroup.ExecName(host))

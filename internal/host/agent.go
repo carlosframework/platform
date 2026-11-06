@@ -497,9 +497,10 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// gate is still the hibernate bucket env even though unit tenants
 		// never touch the bucket — one opt-in switch for the whole activator.
 		eb := &activator.ExecBackend{
-			Cfg:     *cfg,
-			OptDir:  release.OptDir(),
-			DataDir: dd,
+			ServedPools: provisionTickConfig(os.Getenv).ServedPools,
+			Cfg:         *cfg,
+			OptDir:      release.OptDir(),
+			DataDir:     dd,
 			// The box's placement code, into every exec child's env
 			// (issue #329) — same env the reconcile pass scopes by.
 			Region:      strings.TrimSpace(os.Getenv("CARLOS_REGION")),
@@ -664,6 +665,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// (design §6.8). The registry satisfies RouteLookup with its own
 		// Get, exactly as DueStore above.
 		svc.Routes = reg
+		armedPoolWithdrawal.Store(svc)
 		// The box's fleet state for a labelled wake's check under the lease
 		// (managed fleets 1b, fleetWakeFor): a fleet box checks the record,
 		// a box on a fleet with an invalid identity refuses every labelled
@@ -1002,9 +1004,13 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// The change index (S3 change-index design §4): armed before the
 		// loops that read through it, with its backstop running from here.
 		// Unset CARLOS_CHANGE_INDEX, or a fleet box: nothing.
-		if v := armChangeIndex(agentCtx, os.Getenv, openDeployStore); v != nil {
-			go recordViewBackstopLoop(agentCtx, v)
-		}
+		v := armChangeIndex(agentCtx, os.Getenv, openDeployStore)
+		go func() {
+			runHAIngressStartup(agentCtx, openDeployStore, boxJudge, reg)
+			if v != nil && agentCtx.Err() == nil {
+				recordViewBackstopLoop(agentCtx, v)
+			}
+		}()
 		// The app policy cache (#328, #329), built once the index is armed
 		// so it follows the watch just armed (nil on a fleet or disarmed
 		// box), before any loop that reconciles.
@@ -1178,6 +1184,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 			return w != nil && w.demoServingAllowed(rt, now)
 		}, &demoGate)
 		demoEdge.Store(e)
+		e.SetHAIngressLookup(boxHAIngress.lookup)
 		armedGroupReaders.Store(&groupReaderSource{snapshot: e.GroupReaderSnapshot})
 		// Read the current hub view on each private socket request.
 		readReplicaHealth := e.ReplicaSnapshots
@@ -1358,8 +1365,8 @@ func servingBuildOf(svc *activator.Service) servingBuild {
 	}
 }
 
-// aliasPassMu serializes the two alias legs (the fast converge pass and the
-// five-minute instances pass). They read and rewrite the same three tables,
+// aliasPassMu serializes startup, fast convergence and the five-minute
+// instances alias pass. They read and rewrite the same three tables,
 // and the domain confirmed time assumes passes finish in the order they
 // started: an older pass finishing after a newer one could write rows older
 // than the time the newer one recorded.
@@ -1378,12 +1385,31 @@ var aliasPassMu sync.Mutex
 // home): a regional claim (#447) derives its regional_domains rows for this
 // region's placement.
 func aliasPassReporting(ctx context.Context, store release.Store, reg *registry.Registry, cache *domains.ClaimCache, auth *assetAuthority, region string) error {
-	aliasPassMu.Lock()
+	_, err := aliasPassReportingComplete(ctx, store, reg, cache, auth, region)
+	return err
+}
+
+// aliasPassReportingComplete also returns completeness so startup retries a
+// partial fold even when reconciliation kept rows without returning an error.
+func aliasPassReportingComplete(ctx context.Context, store release.Store, reg *registry.Registry, cache *domains.ClaimCache, auth *assetAuthority, region string) (bool, error) {
+	for !aliasPassMu.TryLock() {
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
 	defer aliasPassMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	start := auth.passBegin()
 	defer auth.passEnd()
 	deploymentRoutes, routesWhole := edgesfile.DeploymentRoutesComplete(ctx, store, time.Now())
 	rep := domains.AliasReport{DeploymentRoutesPartial: deploymentRoutes != nil && !routesWhole, Region: region}
+	if routes := boxHAIngress.routes.Load(); routes != nil {
+		rep.HAIngressRoutes = *routes
+	}
 	// The edge's fleet-arm refusal (fleet public routes §4.4): a Wildcard
 	// claim on a primary the edge refuses derives no wildcard parent. When
 	// the fleets table cannot be read the pass does not run (incomplete),
@@ -1391,12 +1417,20 @@ func aliasPassReporting(ctx context.Context, store release.Store, reg *registry.
 	refused, err := fleetRefusedFor(reg, os.Getenv)
 	if err != nil {
 		auth.aliasPass(start, rep)
-		return fmt.Errorf("alias pass: %w", err)
+		boxHAIngress.publishRegional(nil, false)
+		boxHAIngress.publishAliases(nil, false)
+		return false, fmt.Errorf("alias pass: %w", err)
 	}
 	rep.FleetRefused = refused
 	err = domains.ReconcileAliasesReport(ctx, store, reg, time.Now, deploymentRoutes, cache, &rep)
+	if ctx.Err() != nil {
+		err = errors.Join(err, ctx.Err())
+		rep.Complete = false
+	}
 	auth.aliasPass(start, rep)
-	return err
+	boxHAIngress.publishRegional(rep.RegionalIngress, err == nil && rep.Complete)
+	boxHAIngress.publishAliases(rep.AliasIngress, err == nil && rep.Complete)
+	return rep.Complete && err == nil, err
 }
 
 // statusSocketProbe is the kernel-table probe the status loop hands
@@ -2026,6 +2060,13 @@ func reconcileSerializedWith(ctx context.Context, s release.Store, reg *registry
 func reconcileSerializedAuth(ctx context.Context, s release.Store, reg *registry.Registry, cfg provision.ReconcileConfig, w *movesWorker, auth *assetAuthority) error {
 	reconcileMu.Lock()
 	defer reconcileMu.Unlock()
+	if cfg.WithdrawPool == nil {
+		cfg.WithdrawPool = preparePoolWithdrawal
+		cfg.PoolWithdrawn = finishPoolWithdrawal
+		if cfg.WithdrawalBackoff == nil {
+			cfg.WithdrawalBackoff = &poolWithdrawalBackoff
+		}
+	}
 	start := auth.passBegin()
 	defer auth.passEnd() // after the sidecar pass's writes too
 	// Claims off, the pass judges every record by the box's judge and its
@@ -2097,6 +2138,9 @@ func reconcileSerializedAuth(ctx context.Context, s release.Store, reg *registry
 	var rep provision.ReconcileReport
 	instances := cfg
 	instances.Report = &rep
+	if armedRecordView.Load() == nil {
+		wireHAIngressScan(ctx, rs, &instances)
+	}
 	err := provision.Reconcile(ctx, rs, reg, instances)
 	auth.recordsPass(start, rep)
 	err = errors.Join(err, provision.ReconcileSidecars(ctx, rs, reg, cfg))

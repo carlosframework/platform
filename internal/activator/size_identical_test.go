@@ -41,7 +41,7 @@ func TestNoSizeColumnSendsNoLiveCall(t *testing.T) {
 			{cgroup.TierChildren, cgroup.TierDefault},
 			{cgroup.Limit{MemoryMax: 3 << 30}, cgroup.Limit{MemoryMax: 3 << 30}},
 		} {
-			eb := &ExecBackend{
+			eb := &ExecBackend{ServedPools: eligibleSharedPools,
 				Tier:   func(registry.Route) cgroup.Limit { return c.live },
 				TierOf: func(registry.Route, string) cgroup.Limit { return c.build },
 			}
@@ -111,7 +111,7 @@ func TestNoSizeColumnSendsNoLiveCall(t *testing.T) {
 			var wb *wakeTierBackend
 			sf := newSwapFixtureOn(t, func(b *fakeSwapBackend) Backend {
 				b.tiers = map[string]cgroup.Limit{"v1": c.live, "v2": c.succ}
-				wb = &wakeTierBackend{fakeSwapBackend: b, eb: &ExecBackend{
+				wb = &wakeTierBackend{fakeSwapBackend: b, eb: &ExecBackend{ServedPools: eligibleSharedPools,
 					Tier:   func(registry.Route) cgroup.Limit { return c.live },
 					TierOf: func(_ registry.Route, build string) cgroup.Limit { return b.tiers[build] },
 				}}
@@ -220,7 +220,7 @@ func spawnCgroupFiles(t *testing.T, tier cgroup.Limit) []string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := ExecBackend{Cgroups: m, Tier: func(registry.Route) cgroup.Limit { return tier }}
+	b := ExecBackend{ServedPools: eligibleSharedPools, Cgroups: m, Tier: func(registry.Route) cgroup.Limit { return tier }}
 	cmd, _, err := b.spawnInCgroup(registry.Route{Host: "shop-a.example.com"}, func() *exec.Cmd { return exec.Command("/bin/true") })
 	if err != nil {
 		t.Fatal(err)

@@ -335,7 +335,7 @@ func newE2EWorld(t *testing.T, opts landOpts) *e2eWorld {
 	shipVersion(t, rs, wd.acct, "app", "v2")
 	lw.promote(sealVersion)
 	lw.bundle(landStore)
-	lw.ukEB = &activator.ExecBackend{DataDir: lw.uk.dd, OptDir: lw.uk.opt, Region: "uk"}
+	lw.ukEB = &activator.ExecBackend{ServedPools: testSharedPoolEvidence, DataDir: lw.uk.dd, OptDir: lw.uk.opt, Region: "uk"}
 	lw.arm(lw.uk)
 	w := &e2eWorld{landWorld: lw, t: t, rs: rs, base: ts.URL + "/api/cli/apps/" + wd.acct + "/app/instances/" + offHost + "/move/offline", token: token}
 
@@ -346,7 +346,7 @@ func newE2EWorld(t *testing.T, opts landOpts) *e2eWorld {
 	ie.w.cfg.CarryRequest = moveCarry(bs, bsErr)
 	ie.w.cfg.LaunchLayers = withAgentEnv(e2eIEAgentEnv, ie.w.cfg.LaunchLayers)
 	lw.uk.w.cfg.LaunchLayers = withAgentEnv(e2eUKAgentEnv, lw.ukEB.LaunchLayers)
-	w.ieEB = &activator.ExecBackend{Cfg: activator.Config{Bucket: sealIE, Region: sealIERegion, Prefix: sealPrefix}, DataDir: ie.dd, OptDir: ie.opt}
+	w.ieEB = &activator.ExecBackend{ServedPools: testSharedPoolEvidence, Cfg: activator.Config{Bucket: sealIE, Region: sealIERegion, Prefix: sealPrefix}, DataDir: ie.dd, OptDir: ie.opt}
 
 	// The source at rest, as a box that has served it: rows replicated in
 	// two sessions, then a tail the stop never checkpointed.
@@ -366,7 +366,7 @@ func newE2EWorld(t *testing.T, opts landOpts) *e2eWorld {
 		// the same code, from the raw instance directory.
 		ie.w.cfg.LaunchLayers = withAgentEnv(e2eIEAgentEnv, func(rt registry.Route) (map[string]string, map[string]bool, []string, error) {
 			rt.DBPath, rt.Socket = provision.DefaultDBPath(raw, rt.Host), filepath.Join(provision.SocketDir, rt.Host+".sock")
-			return (&activator.ExecBackend{DataDir: raw}).LaunchLayers(rt)
+			return (&activator.ExecBackend{ServedPools: testSharedPoolEvidence, DataDir: raw}).LaunchLayers(rt)
 		})
 	}
 	if opts.noFiles {
@@ -924,7 +924,7 @@ func (w *e2eWorld) firstWake() {
 		t.Fatal(err)
 	}
 	rt := w.uk.row(offHost)
-	eb := &activator.ExecBackend{Cfg: activator.Config{Bucket: sealUK, Region: sealUKRegion, Prefix: sealPrefix}, DataDir: w.uk.dd, OptDir: w.uk.opt, Mirror: m}
+	eb := &activator.ExecBackend{ServedPools: testSharedPoolEvidence, Cfg: activator.Config{Bucket: sealUK, Region: sealUKRegion, Prefix: sealPrefix}, DataDir: w.uk.dd, OptDir: w.uk.opt, Mirror: m}
 	l, err := eb.Acquire(ctx, *rt)
 	if err != nil {
 		t.Fatalf("the first wake's lease on data-uk: %v", err)

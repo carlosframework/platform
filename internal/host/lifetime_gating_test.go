@@ -416,7 +416,7 @@ func TestHostConsumersIgnoreAFieldlessRecordBesideASlot(t *testing.T) {
 			if judged {
 				judge = newBoxJudge(claimsOffEnv)
 			}
-			eb := &activator.ExecBackend{}
+			eb := &activator.ExecBackend{ServedPools: testSharedPoolEvidence}
 			wireSeedPlacement(eb, false, storeOpener(data), storeOpener(deploy), seedBox{Judge: judge})
 			err := eb.OnSeedPlaced(context.Background(), rec.Account, rec.App, rec.Host, rec.Seed.ID)
 			if judged {

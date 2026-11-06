@@ -132,6 +132,7 @@ func viewStore(ctx context.Context, live release.Store) (s release.Store, epoch 
 	}
 	err := v.Refresh(ctx)
 	sn := v.Snapshot()
+	publishHAIngressSnapshot(sn, err)
 	switch {
 	case err != nil:
 		noteViewUse(false, fmt.Sprintf("refresh failed (%v)", err))
@@ -165,7 +166,9 @@ func recordViewBackstopLoop(ctx context.Context, v *provision.RecordView) {
 // for a full pass, whether or not the rebuild succeeded (a failed one
 // leaves the view unable to vouch, so that pass walks).
 func recordViewBackstop(ctx context.Context, v *provision.RecordView, due *atomic.Bool) {
-	if err := v.Rebuild(ctx); err != nil {
+	err := v.Rebuild(ctx)
+	publishHAIngressSnapshot(v.Snapshot(), err)
+	if err != nil {
 		log.Printf("agent: record view backstop: %v", err)
 	}
 	due.Store(true)

@@ -24,18 +24,35 @@ import (
 type proofEC2 struct {
 	calls   int
 	running bool
+	state   ec2types.InstanceStateName
+	account string
+	missing bool
+	err     error
 }
 
 func (p *proofEC2) DescribeInstances(ctx context.Context, in *ec2.DescribeInstancesInput, opts ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error) {
 	p.calls++
+	if p.err != nil {
+		return nil, p.err
+	}
+	if p.missing {
+		return &ec2.DescribeInstancesOutput{}, nil
+	}
 	state := ec2types.InstanceStateNameTerminated
 	if p.running {
 		state = ec2types.InstanceStateNameRunning
 	}
-	return &ec2.DescribeInstancesOutput{Reservations: []ec2types.Reservation{{OwnerId: aws.String("111122223333"), Instances: []ec2types.Instance{{InstanceId: aws.String(in.InstanceIds[0]), State: &ec2types.InstanceState{Name: state}}}}}}, nil
+	if p.state != "" {
+		state = p.state
+	}
+	account := p.account
+	if account == "" {
+		account = "111122223333"
+	}
+	return &ec2.DescribeInstancesOutput{Reservations: []ec2types.Reservation{{OwnerId: aws.String(account), Instances: []ec2types.Instance{{InstanceId: aws.String(in.InstanceIds[0]), State: &ec2types.InstanceState{Name: state}}}}}}, nil
 }
 func TestTerminationProofAcquireOnly(t *testing.T) {
-	for _, mode := range []string{"expired", "unexpired", "equality", "unbound", "unbound equality", "same box", "malformed", "wrong lifetime", "lifetime changes during proof", "owner CAS", "bucket", "region", "restart"} {
+	for _, mode := range []string{"expired", "unexpired", "equality", "unbound", "unbound equality", "same box", "malformed", "wrong lifetime", "lifetime changes during proof", "owner CAS", "bucket", "region", "restart", "running", "stopped", "shutting-down", "unknown", "account mismatch", "missing instance", "API error", "malformed proof with live owner"} {
 		t.Run(mode, func(t *testing.T) {
 			ResetForTest()
 			t.Cleanup(ResetForTest)
@@ -59,11 +76,37 @@ func TestTerminationProofAcquireOnly(t *testing.T) {
 				t.Fatal(err)
 			}
 			api := &proofEC2{}
+			liveState := ""
+			switch mode {
+			case "running", "stopped", "shutting-down", "unknown":
+				liveState = mode
+				api.state = ec2types.InstanceStateName(mode)
+			case "account mismatch":
+				api.account = "999999999999"
+			case "missing instance":
+				api.missing = true
+			case "API error":
+				api.err = errors.New("RequestLimitExceeded")
+			case "malformed proof with live owner":
+				liveState = "running"
+				api.running = true
+				fx.PutObject(binding.Key(), []byte("{}"))
+			}
 			confirm := &termfence.Confirmer{Self: func() boxid.Cloud {
 				return boxid.Cloud{Provider: "aws", Account: me.Account, Region: me.Region, InstanceID: me.IID}
 			}, API: func(context.Context, string) (termfence.EC2, error) { return api, nil }, Logf: func(string, ...any) {}}
 			lifetimeReads := 0
-			adapter := &TerminationProofAdapter{Cache: &termfence.ProofCache{}, Confirmer: confirm, Resolve: func(ctx context.Context, ref, iid string) (termfence.ProofIdentity, error) {
+			adapter := &TerminationProofAdapter{Observe: func(_ string, gone bool, err error) {
+				if liveState != "" {
+					var live *termfence.OwnerNotTerminatedError
+					if gone || !errors.Is(err, termfence.ErrOwnerNotTerminated) || !errors.As(err, &live) || live.State != liveState {
+						t.Errorf("live refusal lost: gone=%v err=%v", gone, err)
+					}
+					if mode == "malformed proof with live owner" && !errors.Is(err, termfence.ErrTerminationProof) {
+						t.Errorf("malformed proof error lost: %v", err)
+					}
+				}
+			}, Cache: &termfence.ProofCache{}, Confirmer: confirm, Resolve: func(ctx context.Context, ref, iid string) (termfence.ProofIdentity, error) {
 				if strings.HasPrefix(mode, "unbound") || ref != "departed" || iid != "i-1123456789abcdef0" {
 					return termfence.ProofIdentity{}, termfence.ErrProofUnbound
 				}
@@ -103,7 +146,7 @@ func TestTerminationProofAcquireOnly(t *testing.T) {
 			body, _ := json.Marshal(hafresh.Lock{Generation: 1, Owner: owner, ExpiresAt: expiry})
 			fx.PutLock("instances/shop", body)
 			fallback := 0
-			p := hafresh.Proofs{OwnerTerminated: func(iid string) (bool, error) { fallback++; return iid == "i-1123456789abcdef0", nil }}
+			p := hafresh.Proofs{LocalEligible: func() bool { return true }, OwnerTerminated: func(iid string) (bool, error) { fallback++; return iid == "i-1123456789abcdef0", nil }}
 			ctx := WithTerminationProof(context.Background(), adapter)
 			if mode == "equality" || mode == "unbound equality" {
 				v, err := readView(ctx, client, fx.Bucket, "instances/shop/lock.json")
@@ -143,6 +186,14 @@ func TestTerminationProofAcquireOnly(t *testing.T) {
 			if mode == "expired" || mode == "owner CAS" || mode == "restart" || mode == "lifetime changes during proof" {
 				wantDescribe = 1
 			}
+			if liveState != "" || mode == "account mismatch" || mode == "missing instance" || mode == "API error" {
+				wantDescribe = 1
+				for _, request := range fx.Requests() {
+					if strings.HasPrefix(request, "PUT ") {
+						t.Fatal("refusal wrote proof or lease:", request)
+					}
+				}
+			}
 			if api.calls != wantDescribe {
 				t.Fatalf("describes %d want %d", api.calls, wantDescribe)
 			}
@@ -179,7 +230,12 @@ func TestTerminationProofRequestBudget(t *testing.T) {
 		return boxid.Cloud{Provider: "aws", Account: me.Account, Region: me.Region, InstanceID: me.IID}
 	}
 	confirmer := &termfence.Confirmer{Self: self, Now: now, API: func(context.Context, string) (termfence.EC2, error) { return api, nil }, Logf: func(string, ...any) {}}
-	adapter := &TerminationProofAdapter{Cache: &termfence.ProofCache{Now: now}, Confirmer: confirmer, Resolve: func(context.Context, string, string) (termfence.ProofIdentity, error) { return binding, nil }, Lifetime: func(context.Context, string, string, string) (string, error) { return "life", nil }}
+	adapter := &TerminationProofAdapter{Observe: func(_ string, gone bool, err error) {
+		var live *termfence.OwnerNotTerminatedError
+		if !gone && (!errors.Is(err, termfence.ErrOwnerNotTerminated) || !errors.As(err, &live) || live.State != "running") {
+			t.Errorf("joined diagnostic lost: gone=%v err=%v", gone, err)
+		}
+	}, Cache: &termfence.ProofCache{Now: now}, Confirmer: confirmer, Resolve: func(context.Context, string, string) (termfence.ProofIdentity, error) { return binding, nil }, Lifetime: func(context.Context, string, string, string) (string, error) { return "life", nil }}
 	ctx := WithTerminationProof(context.Background(), adapter)
 	for i := 0; i < 20; i++ {
 		body, _ := json.Marshal(hafresh.Lock{Generation: 1, Owner: hafresh.OwnerFor(hafresh.Self{Ref: "departed", IID: binding.Evidence().Cloud.InstanceID}, 1, true), ExpiresAt: time.Now().Add(-time.Hour)})
@@ -188,7 +244,7 @@ func TestTerminationProofRequestBudget(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := 0; i < 20; i++ {
 		wg.Go(func() {
-			held, err := AcquireHA(ctx, fx.Bucket, fmt.Sprintf("instances/shop-%d", i), me.Region, hafresh.Marker{Lifetime: "life"}, hafresh.Proofs{})
+			held, err := AcquireHA(ctx, fx.Bucket, fmt.Sprintf("instances/shop-%d", i), me.Region, hafresh.Marker{Lifetime: "life"}, hafresh.Proofs{LocalEligible: func() bool { return true }})
 			if held != nil {
 				_ = held.Release(context.Background())
 			}
@@ -225,7 +281,7 @@ func TestTerminationProofRequestBudget(t *testing.T) {
 	}
 	seconds.Store(10)
 	for i := 0; i < 20; i++ {
-		held, err := AcquireHA(ctx, fx.Bucket, fmt.Sprintf("instances/shop-%d", i), me.Region, hafresh.Marker{Lifetime: "life"}, hafresh.Proofs{})
+		held, err := AcquireHA(ctx, fx.Bucket, fmt.Sprintf("instances/shop-%d", i), me.Region, hafresh.Marker{Lifetime: "life"}, hafresh.Proofs{LocalEligible: func() bool { return true }})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -267,7 +323,7 @@ func TestRequestConfirmationEnqueuesFromAcquire(t *testing.T) {
 		t.Fatal(err)
 	}
 	view := hafresh.View{Lock: hafresh.Lock{Owner: hafresh.OwnerFor(hafresh.Self{Ref: "departed", IID: "i-1123456789abcdef0"}, 1, true), ExpiresAt: time.Now().Add(-time.Hour)}}
-	p := bindTerminationProof(WithTerminationProof(t.Context(), adapter), client, fx.Bucket, "instances/shop", me.Region, hafresh.Marker{Lifetime: "life"}, me, view, hafresh.Proofs{})
+	p := bindTerminationProof(WithTerminationProof(t.Context(), adapter), client, fx.Bucket, "instances/shop", me.Region, hafresh.Marker{Lifetime: "life"}, me, view, hafresh.Proofs{LocalEligible: func() bool { return true }})
 	if yes, err := p.OwnerTerminated("i-1123456789abcdef0"); yes || err == nil || notified != 1 {
 		t.Fatalf("journal failure yes=%v err=%v notifications=%d", yes, err, notified)
 	}

@@ -50,6 +50,7 @@ GROUP_DISPOSABLE = {
     ('aws_iam_role_policy', 'host_buckets'), ('aws_iam_role_policy', 'host_route53'),
     ('aws_iam_role_policy', 'host_steering'), ('aws_iam_role_policy', 'host_metrics'),
     ('aws_iam_role_policy', 'host_ssm_parameter_scope'),
+    ('aws_iam_role_policy', 'alert_publish'),
     ('aws_iam_role_policy', 'host_release_key_deny'), ('aws_iam_role_policy', 'host_terminations'),
     ('aws_iam_role_policy', 'group'), ('aws_iam_role_policy_attachment', 'host_ssm'),
     ('aws_sns_topic', 'alerts'), ('aws_sns_topic_subscription', 'alerts_email'),

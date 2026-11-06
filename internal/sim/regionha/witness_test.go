@@ -785,13 +785,13 @@ func TestPlacementPublicOrdering(t *testing.T) {
 	s := w.coldSnapshot(A, sh)
 	v := hafresh.View{Absent: true}
 	s.Running[B.Self.Ref] = boxchoice.Load{Apps: map[string]int{"bab/shop": 1}}
-	d := activator.DecidePlacement(rt, A.Self, &v, s, activator.PlacementPeerView{}, w.now())
+	d := activator.DecidePlacement(rt, A.Self, &v, s, true, activator.PlacementPeerView{}, w.now())
 	if d.Ref != A.Self.Ref {
 		t.Fatal("app spread must precede free memory", d)
 	}
 	s.Running = nil
 	s.Serving[0].MemFreeMiB = 149
-	d = activator.DecidePlacement(rt, A.Self, &v, s, activator.PlacementPeerView{}, w.now())
+	d = activator.DecidePlacement(rt, A.Self, &v, s, true, activator.PlacementPeerView{}, w.now())
 	if d.Ref != B.Self.Ref {
 		t.Fatal("ineligible memory candidate chosen", d)
 	}
@@ -803,7 +803,7 @@ func TestPlacementPublicBoundaries(t *testing.T) {
 	s := w.coldSnapshot(A, sh)
 	v := hafresh.View{Absent: true}
 	decide := func(s boxchoice.WakeSnapshot) activator.PlacementDecision {
-		return activator.DecidePlacement(placedRoute(sh), A.Self, &v, s, activator.PlacementPeerView{}, w.now())
+		return activator.DecidePlacement(placedRoute(sh), A.Self, &v, s, true, activator.PlacementPeerView{}, w.now())
 	}
 	for _, boundary := range []struct {
 		age    time.Duration
@@ -962,8 +962,8 @@ func TestPlacementCompetingFoldCAS(t *testing.T) {
 	own.Free = 900
 	A.Placement.Fold[A.Self.Ref] = own
 	av, bv := w.view(sh), w.view(sh)
-	da := activator.DecidePlacement(placedRoute(sh), A.Self, &av, w.coldSnapshot(A, sh), activator.PlacementPeerView{}, w.now())
-	db := activator.DecidePlacement(placedRoute(sh), B.Self, &bv, w.coldSnapshot(B, sh), activator.PlacementPeerView{}, w.now())
+	da := activator.DecidePlacement(placedRoute(sh), A.Self, &av, w.coldSnapshot(A, sh), true, activator.PlacementPeerView{}, w.now())
+	db := activator.DecidePlacement(placedRoute(sh), B.Self, &bv, w.coldSnapshot(B, sh), true, activator.PlacementPeerView{}, w.now())
 	if da.Ref != A.Self.Ref || db.Ref != B.Self.Ref {
 		t.Fatal("setup needs divergent preferences", da, db)
 	}

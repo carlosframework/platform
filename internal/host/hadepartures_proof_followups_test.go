@@ -90,7 +90,7 @@ func TestTerminationProofIdentityRefusals(t *testing.T) {
 					t.Errorf("refusal observation gone=%t err=%v", gone, err)
 				}
 			}
-			held, err := lease.AcquireHA(lease.WithTerminationProof(t.Context(), a.Backend.TerminationProofs), fx.Bucket, "instances/shop.example.com", a.Self.Scope.CloudRegion, hafresh.Marker{Lifetime: "life"}, hafresh.Proofs{OwnerTerminated: func(iid string) (bool, error) { return a.Confirmer.Terminated(t.Context(), iid) }})
+			held, err := lease.AcquireHA(lease.WithTerminationProof(t.Context(), a.Backend.TerminationProofs), fx.Bucket, "instances/shop.example.com", a.Self.Scope.CloudRegion, hafresh.Marker{Lifetime: "life"}, hafresh.Proofs{LocalEligible: func() bool { return true }, OwnerTerminated: func(iid string) (bool, error) { return a.Confirmer.Terminated(t.Context(), iid) }})
 			if held != nil {
 				defer held.Release(context.Background())
 			}

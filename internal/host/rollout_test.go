@@ -114,7 +114,7 @@ func armableBackend(t *testing.T) *activator.ExecBackend {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &activator.ExecBackend{Cgroups: cgm, Control: instancectl.NewClient(filepath.Join(t.TempDir(), "ctl.sock"))}
+	return &activator.ExecBackend{ServedPools: testSharedPoolEvidence, Cgroups: cgm, Control: instancectl.NewClient(filepath.Join(t.TempDir(), "ctl.sock"))}
 }
 
 func unusedStore(context.Context) (release.Store, error) { return nil, errors.New("unused") }
@@ -517,7 +517,7 @@ func TestNoDelegationDeclinesTheFlag(t *testing.T) {
 	}
 	resetRollout(t)
 	forbidPlacementCheck(t)
-	eb := &activator.ExecBackend{Control: instancectl.NewClient(filepath.Join(t.TempDir(), "ctl.sock"))}
+	eb := &activator.ExecBackend{ServedPools: testSharedPoolEvidence, Control: instancectl.NewClient(filepath.Join(t.TempDir(), "ctl.sock"))}
 	if swapArming(overlapEnv(pub), eb) {
 		t.Fatal("armed generations with no delegated cgroup subtree")
 	}
@@ -668,7 +668,7 @@ func TestSwapArmingDeclinesWhenHostClaimsAreOn(t *testing.T) {
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 	// No cgroups either: the claims check must come first, so the code
 	// says claims, not delegation.
-	eb := &activator.ExecBackend{Cfg: activator.Config{HostWrites: hostwrite.Config{Enabled: true}}}
+	eb := &activator.ExecBackend{ServedPools: testSharedPoolEvidence, Cfg: activator.Config{HostWrites: hostwrite.Config{Enabled: true}}}
 	if swapArming(overlapEnv(""), eb) {
 		t.Fatal("armed a box with host claims on")
 	}
@@ -687,7 +687,7 @@ func TestSwapArmingDeclinesWhenHostClaimsAreOn(t *testing.T) {
 func TestSwapArmingIgnoresClaimsWithTheFlagOff(t *testing.T) {
 	resetRollout(t)
 	forbidPlacementCheck(t)
-	eb := &activator.ExecBackend{Cfg: activator.Config{HostWrites: hostwrite.Config{Enabled: true}}}
+	eb := &activator.ExecBackend{ServedPools: testSharedPoolEvidence, Cfg: activator.Config{HostWrites: hostwrite.Config{Enabled: true}}}
 	if swapArming(noEnv, eb) || rolloutUnarmed() != "" {
 		t.Fatal("flag off: a claims box must say nothing")
 	}

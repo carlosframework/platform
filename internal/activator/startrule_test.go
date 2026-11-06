@@ -352,7 +352,7 @@ func TestNothingToRestoreRefusesEveryTime(t *testing.T) {
 	for i, eb := range []*ExecBackend{
 		b, // the first wake sets the copy aside
 		b, // a second wake finds it set aside
-		{Cfg: b.Cfg, OptDir: b.OptDir, DataDir: b.DataDir}, // an agent restart
+		{ServedPools: eligibleSharedPools, Cfg: b.Cfg, OptDir: b.OptDir, DataDir: b.DataDir}, // an agent restart
 	} {
 		rb, err := wakeOn(t, eb, rt, nil)
 		if !errors.Is(err, ErrNothingToRestore) {

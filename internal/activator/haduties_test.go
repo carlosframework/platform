@@ -41,7 +41,7 @@ func TestHADutyOwnerTable(t *testing.T) {
 		{"peer suppressed", func(i *DutyInput) { i.Suppressed = true }, Defer},
 		{"HA switch off", func(i *DutyInput) { i.ViewKnown = false; i.Basis = DutyAdopted }, DutyAttempt},
 		{"missing lifetime", func(i *DutyInput) { i.Lifetime = "" }, Defer},
-		{"legacy", func(i *DutyInput) { i.HA = false; i.LocalDenied = true }, DutyAttempt},
+		{"legacy local denied", func(i *DutyInput) { i.HA = false; i.LocalDenied = true }, Defer},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			in := base
@@ -133,7 +133,7 @@ func TestHADutyNeverWokenPool(t *testing.T) {
 		if ref == "a" {
 			hosts[s.rt.Host] = map[string]any{"role": "home", "account": release.RouteAccount(s.rt), "app": s.rt.App}
 		}
-		body, _ := json.Marshal(map[string]any{"v": 1, "box": ref, "box_id": "i-" + ref, "eip": "203.0.113.10", "region": "eu-west-1", "placement": "hapair", "data_bucket": "data", "secrets_key_fp": "fp", "generation": time.Now().UTC().Format(time.RFC3339Nano), "capabilities": []string{boxchoice.Capability}, "hibernation_configured": true, "hosts": hosts})
+		body, _ := json.Marshal(map[string]any{"v": 1, "box": ref, "box_id": "i-" + ref, "eip": "203.0.113.10", "region": "eu-west-1", "placement": "hapair", "data_bucket": "data", "secrets_key_fp": "fp", "generation": time.Now().UTC().Format(time.RFC3339Nano), "capabilities": []string{boxchoice.Capability}, "hibernation_configured": true, "served_pools": []string{""}, "hosts": hosts})
 		if _, err := store.Put(context.Background(), "control/edges/"+ref+".json", body, ""); err != nil {
 			t.Fatal(err)
 		}
@@ -392,7 +392,7 @@ func TestDutyAcquireRestrictionOnlyExpiryEquality(t *testing.T) {
 	life := haFixOf(s.b).lifetime
 	putLockFor(t, s.b, s.rt, leaseBody(t, hafresh.OwnerFor(hafresh.Self{Ref: "a", IID: "i-a"}, 1, true), now))
 	proofs, calls := 0, 0
-	p := hafresh.Proofs{SameBoxEmpty: func() (bool, error) { proofs++; return true, nil }}
+	p := hafresh.Proofs{LocalEligible: func() bool { return true }, SameBoxEmpty: func() (bool, error) { proofs++; return true, nil }}
 	acquire := func() (*lease.Held, error) {
 		return lease.AcquireHAForDuty(context.Background(), s.fx.Bucket, s.b.Cfg.hibernatePrefix(s.rt.Host), "", hafresh.Marker{Lifetime: life}, p, func(v hafresh.View) error {
 			calls++

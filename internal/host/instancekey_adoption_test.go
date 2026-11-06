@@ -53,7 +53,7 @@ func TestAdoptionSurvivesBoxLossWithoutAnotherAdmissionOrRelease(t *testing.T) {
 	tok := strings.Repeat("f", 64)
 	launch := activator.AdoptionLaunch{Writer: writer, KeySHA256: instancekey.Digest(key), Source: instancekey.SourcePlatform, Dir: envDir, Publish: relay.Publish}
 	mux := http.NewServeMux()
-	(&activator.ExecBackend{}).MountInstanceKeyAdoption(mux, registry.Route{Host: writer.Host, Kind: "instance"},
+	(&activator.ExecBackend{ServedPools: testSharedPoolEvidence}).MountInstanceKeyAdoption(mux, registry.Route{Host: writer.Host, Kind: "instance"},
 		func() (string, error) { return tok, nil }, func() (activator.AdoptionLaunch, bool) { return launch, true })
 	req := httptest.NewRequest(http.MethodPut, "/instance-key/adoption", strings.NewReader(`{"sha256":"`+instancekey.Digest(key)+`","source":"platform"}`))
 	req.Header.Set("Authorization", "Bearer "+tok)

@@ -389,7 +389,11 @@ func testDepartureTwoQueueImporters(t *testing.T) {
 		cfg := activator.Config{Bucket: "data", Region: "eu-west-1", Prefix: "instances", Record: func(context.Context, registry.Route) (activator.RecordFacts, error) {
 			return activator.RecordFacts{LifetimeEntry: provision.LifetimeEntry{ID: "life", HA: true}}, nil
 		}}
-		eb := &activator.ExecBackend{Cfg: cfg, Registry: x.r, DataDir: filepath.Join(t.TempDir(), "data"), RunDirOverride: filepath.Join(t.TempDir(), "run"), FilesStore: files, Control: instancectl.NewClient("/unused/control.sock")}
+		pools := []string{""}
+		if x == c {
+			pools = append(pools, "hapair")
+		}
+		eb := &activator.ExecBackend{ServedPools: (provision.ReconcileConfig{Pools: pools}).ServedPools, Cfg: cfg, Registry: x.r, DataDir: filepath.Join(t.TempDir(), "data"), RunDirOverride: filepath.Join(t.TempDir(), "run"), FilesStore: files, Control: instancectl.NewClient("/unused/control.sock")}
 		svc := activator.New(cfg, eb, x.r)
 		svc.DutyStore = x.r
 		if err = lease.SetObligationDir(t.TempDir()); err != nil {

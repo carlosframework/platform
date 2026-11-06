@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"regexp"
 	"strings"
@@ -23,6 +24,22 @@ const MaxTerminationProofBytes = 2048
 var ErrProofUnbound = errors.New("ha_termination_proof_unbound")
 
 var ErrTerminationProof = errors.New("ha_termination_proof_invalid")
+var ErrOwnerNotTerminated = errors.New("ha_owner_not_terminated")
+
+type OwnerNotTerminatedError struct {
+	IID   string
+	State string
+}
+
+func (e *OwnerNotTerminatedError) Error() string {
+	if e.State == "running" {
+		return fmt.Sprintf("%s: EC2 says %s is still running", ErrOwnerNotTerminated, e.IID)
+	}
+	return fmt.Sprintf("%s: EC2 says %s is %q", ErrOwnerNotTerminated, e.IID, e.State)
+}
+
+func (e *OwnerNotTerminatedError) Unwrap() error { return ErrOwnerNotTerminated }
+
 var proofIID = regexp.MustCompile(`^i-([0-9a-f]{8}|[0-9a-f]{17})$`)
 var proofAccount = regexp.MustCompile(`^[0-9]{12}$`)
 var proofRegion = regexp.MustCompile(`^[a-z]{2}(-[a-z]+)+-[0-9]+$`)
@@ -318,12 +335,16 @@ func (c *Confirmer) persistTermination(ctx context.Context, api ProofStore, b Pr
 	if err != nil {
 		return TerminationProof{}, err
 	}
-	if !yes {
-		return TerminationProof{}, ErrTerminationProof
-	}
 	c.mu.Lock()
 	observation := c.cache[e.Cloud.InstanceID]
 	c.mu.Unlock()
+	if !yes {
+		o := observation.observation
+		if !observation.observedAt.IsZero() && o.Via == ViaDescribe && o.Found && o.InstanceID == e.Cloud.InstanceID && o.Account == self.Account && o.Region == self.Region && o.State != "" && o.State != stateTerminated {
+			return TerminationProof{}, &OwnerNotTerminatedError{IID: o.InstanceID, State: o.State}
+		}
+		return TerminationProof{}, ErrTerminationProof
+	}
 	if !observation.yes || observation.observedAt.IsZero() || SameAccountTerminated(self, e.Cloud.InstanceID, observation.observation) != nil {
 		return TerminationProof{}, ErrTerminationProof
 	}

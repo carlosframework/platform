@@ -77,6 +77,21 @@ func marginForTTL(ttl time.Duration) time.Duration {
 	return terminationMargin
 }
 
+func renewAttemptDeadline(started, safeUntil time.Time, ttl time.Duration) time.Time {
+	budget := ttl / 3
+	if budget > 30*time.Second {
+		budget = 30 * time.Second
+	}
+	if budget <= 0 {
+		budget = time.Nanosecond
+	}
+	deadline := started.Add(budget)
+	if safeUntil.Before(deadline) {
+		return safeUntil
+	}
+	return deadline
+}
+
 type renewer struct {
 	ctx    context.Context
 	client lss3.S3API // the leaser's own client: renewals write through renewLease
@@ -220,24 +235,49 @@ func (rn *renewer) renew(ctx context.Context) {
 			// the lock a post-resume expiry, and the check after the write
 			// latches the loss.
 			started := rn.seen
+			until := rn.until
 			rn.mu.Unlock()
 			if err != nil {
 				rn.cancel()
 				return
 			}
+			deadline := renewAttemptDeadline(started, until, rn.leaser.TTL)
+			attemptCtx, cancel := context.WithDeadline(ctx, deadline)
 			if rn.beforeWrite != nil {
 				rn.beforeWrite()
 			}
-			renewed, err := renewLease(ctx, rn.client, rn.leaser, cur, started.Add(rn.leaser.TTL))
 			rn.mu.Lock()
 			health := rn.checkLocked()
+			err = attemptCtx.Err()
+			if err == nil && !time.Now().Before(deadline) {
+				err = context.DeadlineExceeded
+			}
+			if health == nil && err != nil {
+				rn.loseLocked(err)
+			}
+			rn.mu.Unlock()
+			if health != nil || err != nil {
+				cancel()
+				rn.cancel()
+				return
+			}
+			renewed, err := renewLease(attemptCtx, rn.client, rn.leaser, cur, started.Add(rn.leaser.TTL))
+			attemptErr := attemptCtx.Err()
+			cancel()
+			rn.mu.Lock()
+			health = rn.checkLocked()
 			// Retain the newest ETag solely for conditional cleanup, including a late
 			// success. It never repairs a latched loss or extends a stopped handle.
 			if err == nil {
 				rn.lease = renewed
 			}
 			if health == nil {
-				if err != nil {
+				if attemptErr == nil && !time.Now().Before(deadline) {
+					attemptErr = context.DeadlineExceeded
+				}
+				if attemptErr != nil {
+					rn.loseLocked(attemptErr)
+				} else if err != nil {
 					rn.loseLocked(err)
 				} else {
 					rn.until = started.Add(rn.leaser.TTL - rn.margin)

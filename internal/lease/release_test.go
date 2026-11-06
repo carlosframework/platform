@@ -34,7 +34,7 @@ func haHeld(t *testing.T, fx *leasetest.LockFixture, prefix string) *lease.Held 
 
 func haHeldTTL(t *testing.T, fx *leasetest.LockFixture, prefix string, ttl time.Duration) *lease.Held {
 	t.Helper()
-	h, err := lease.AcquireHATTL(ctx, fx.Bucket, prefix, "", hafresh.Marker{V: 1, Box: "a", IID: "i-a", Lifetime: "L1"}, hafresh.Proofs{}, ttl)
+	h, err := lease.AcquireHATTL(ctx, fx.Bucket, prefix, "", hafresh.Marker{V: 1, Box: "a", IID: "i-a", Lifetime: "L1"}, hafresh.Proofs{LocalEligible: func() bool { return true }}, ttl)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -412,7 +412,7 @@ func TestMarkerPutIsOneRequestPerAttempt(t *testing.T) {
 	now = t0.Add(time.Minute)
 	attempt("RetryPending", func() error { return lease.RetryPending(ctx) })
 	attempt("AcquireHA's settle", func() error {
-		_, err := lease.AcquireHA(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{V: 1}, hafresh.Proofs{})
+		_, err := lease.AcquireHA(ctx, fx.Bucket, "instances/h", "", hafresh.Marker{V: 1}, hafresh.Proofs{LocalEligible: func() bool { return true }})
 		return err
 	})
 }

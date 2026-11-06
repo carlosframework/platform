@@ -46,7 +46,7 @@ func TestPreAdmissionNonHTTP(t *testing.T) {
 	if b.acquires != 0 || b.restores != 0 || len(b.events()) != 0 {
 		t.Fatalf("work happened: %+v", b.events())
 	}
-	eb := &ExecBackend{TenantStartAllowed: func(registry.Route) bool { return false }, ConfigGate: func(context.Context, registry.Route) error { return errors.New("unexpected config access") }}
+	eb := &ExecBackend{ServedPools: eligibleSharedPools, TenantStartAllowed: func(registry.Route) bool { return false }, ConfigGate: func(context.Context, registry.Route) error { return errors.New("unexpected config access") }}
 	if _, err := eb.Acquire(t.Context(), rt); !errors.Is(err, ErrTenantAdmission) {
 		t.Fatalf("backend acquire %v", err)
 	}
@@ -111,7 +111,7 @@ func TestDrainHealthHeldReuse(t *testing.T) {
 
 func TestAdmissionLaunchRecheck(t *testing.T) {
 	allowed := true
-	b := &ExecBackend{TenantStartAllowed: func(registry.Route) bool { return allowed }}
+	b := &ExecBackend{ServedPools: eligibleSharedPools, TenantStartAllowed: func(registry.Route) bool { return allowed }}
 	rt := testRoute("shop.example.com")
 	ctx := withTenantAdmission(t.Context(), func() error { return b.tenantStartRefusal(rt) })
 	g := b.launchGate(ctx, rt.Host)

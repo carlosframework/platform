@@ -16,6 +16,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	"github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/carlosframework/platform/internal/boxid"
@@ -368,5 +369,66 @@ func TestDepartureProofInternalTimeoutCached(t *testing.T) {
 	}
 	if api.calls != 1 {
 		t.Fatalf("proof calls = %d, want 1", api.calls)
+	}
+}
+
+func TestTerminationProofDistinguishesLiveOwner(t *testing.T) {
+	b := proofIdentity(t)
+	apiErr := errors.New("RequestLimitExceeded")
+	for _, tc := range []struct {
+		name       string
+		out        *ec2.DescribeInstancesOutput
+		apiErr     error
+		state      string
+		terminated bool
+	}{
+		{name: "running", out: describe("111122223333", b.Evidence().Cloud.InstanceID, types.InstanceStateNameRunning), state: "running"},
+		{name: "stopped", out: describe("111122223333", b.Evidence().Cloud.InstanceID, types.InstanceStateNameStopped), state: "stopped"},
+		{name: "shutting-down", out: describe("111122223333", b.Evidence().Cloud.InstanceID, types.InstanceStateNameShuttingDown), state: "shutting-down"},
+		{name: "unknown state", out: describe("111122223333", b.Evidence().Cloud.InstanceID, "unknown"), state: "unknown"},
+		{name: "missing state", out: describe("111122223333", b.Evidence().Cloud.InstanceID, "")},
+		{name: "account mismatch", out: describe("999999999999", b.Evidence().Cloud.InstanceID, types.InstanceStateNameRunning)},
+		{name: "instance mismatch", out: describe("111122223333", "i-2123456789abcdef0", types.InstanceStateNameRunning)},
+		{name: "missing instance", out: &ec2.DescribeInstancesOutput{}},
+		{name: "API error", apiErr: apiErr},
+		{name: "terminated", out: describe("111122223333", b.Evidence().Cloud.InstanceID, types.InstanceStateNameTerminated), terminated: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := proofConfirmer()
+			r.f.out, r.f.err = tc.out, tc.apiErr
+			store := &proofTransport{}
+			cache := &ProofCache{Now: func() time.Time { return r.at }}
+			for range 2 {
+				proof, err := r.c.PersistTermination(t.Context(), store.client(), b, "survivor", cache)
+				if tc.terminated {
+					if err != nil || proof.State != "terminated" || store.puts != 1 {
+						t.Fatalf("proof=%+v err=%v puts=%d", proof, err, store.puts)
+					}
+					continue
+				}
+				if err == nil || store.puts != 0 {
+					t.Fatalf("refusal err=%v puts=%d", err, store.puts)
+				}
+				if tc.state != "" {
+					var live *OwnerNotTerminatedError
+					joined := errors.Join(errors.New("proof read failed"), err)
+					if !errors.Is(joined, ErrOwnerNotTerminated) || !errors.As(joined, &live) || live.IID != b.Evidence().Cloud.InstanceID || live.State != tc.state || errors.Is(err, ErrTerminationProof) {
+						t.Errorf("live owner classified as %v", err)
+					}
+				} else if tc.apiErr != nil {
+					if errors.Is(err, ErrOwnerNotTerminated) {
+						t.Errorf("API failure classified as live: %v", err)
+					}
+					if !errors.Is(err, apiErr) {
+						t.Errorf("API error lost: %v", err)
+					}
+				} else if !errors.Is(err, ErrTerminationProof) || errors.Is(err, ErrOwnerNotTerminated) {
+					t.Errorf("invalid observation classified as %v", err)
+				}
+			}
+			if len(r.f.ids) != 1 {
+				t.Fatalf("describes=%d", len(r.f.ids))
+			}
+		})
 	}
 }

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/boxchoice"
+	"github.com/carlosframework/platform/internal/registry"
 )
 
 // The forward scene (forwardha_test.go) for forwardha_wiring_test.go, the
@@ -106,7 +107,7 @@ func (s *HAForwardScene) EnablePlacement(t *testing.T, otherHosts ...string) {
 	s.x.a.homes.privateDial = true
 	for _, ref := range []string{"annie", "betty"} {
 		putJSON(t, s.x.seed, "control/edges/"+ref+".json", fmt.Sprintf(
-			`{"v":1,"box":%q,"eip":"127.0.0.1","region":"ie","generation":%q,"data_bucket":"bkt","secrets_key_fp":"fp","capabilities":["region-ha-1"],"hibernation_configured":true,"headroom":{"mem_free_mib":50,"mem_total_mib":100,"disk_free_mib":50,"disk_total_mib":100},"hosts":{%s}}`,
+			`{"v":1,"box":%q,"eip":"127.0.0.1","region":"ie","generation":%q,"data_bucket":"bkt","secrets_key_fp":"fp","capabilities":["region-ha-1"],"hibernation_configured":true,"served_pools":[""],"headroom":{"mem_free_mib":50,"mem_total_mib":100,"disk_free_mib":50,"disk_total_mib":100},"hosts":{%s}}`,
 			ref, time.Now().UTC().Format(time.RFC3339Nano), strings.Join(hosts, ",")))
 	}
 	s.x.converge(t)
@@ -230,4 +231,107 @@ func (s *HAForwardScene) HoldBadHostHandshake(t *testing.T) (<-chan struct{}, fu
 	}
 	t.Cleanup(func() { resume(); s.CloseIdleForwards(); server.Close(); forwardDial = old })
 	return started, resume
+}
+
+func (s *HAForwardScene) Ingress(t *testing.T, lookup func(string) (registry.Route, bool), mode string) {
+	t.Helper()
+	s.x.a.edge.SetHAIngressLookup(lookup)
+	br, _ := s.x.b.reg.Get(fwHost)
+	br.Account = "bab"
+	br.Pool = "ha"
+	if err := s.x.b.reg.Upsert(*br); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.x.b.edge.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := s.x.a.reg.Get(fwHost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode == "withdrawn" {
+		rt.Pool, rt.Account, rt.App, rt.Kind, rt.Status = "ha", "bab", "shop", "instance", "ready"
+		rt.Provisioned, rt.Hibernate = true, true
+		if err := s.x.a.reg.Upsert(*rt); err != nil {
+			t.Fatal(err)
+		}
+		expected, err := s.x.a.reg.Get(fwHost)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if deleted, err := s.x.a.reg.DeleteWithdrawnRoute(t.Context(), *expected); err != nil || !deleted {
+			t.Fatalf("withdrawal deletion: %v %v", deleted, err)
+		}
+	} else if mode == "missing" {
+		if err := s.x.a.reg.Delete(fwHost); err != nil {
+			t.Fatal(err)
+		}
+	} else if rt != nil {
+		rt.Pool = "ha"
+		rt.HA = true
+		rt.Account = "bab"
+		if mode == "stale legacy" {
+			if err := s.x.a.reg.Delete(fwHost); err != nil {
+				t.Fatal(err)
+			}
+			rt.HA = false
+			rt.Pool = ""
+		}
+		if err := s.x.a.reg.Upsert(*rt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.x.a.edge.Reload(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (s *HAForwardScene) IngressPools(t *testing.T, mode string) {
+	t.Helper()
+	s.x.a.homes.privateDial = true
+	for _, ref := range []string{"annie", "betty"} {
+		pools := `["ha"]`
+		if ref == "annie" || mode == "no peer" {
+			pools = `[""]`
+		}
+		gen := time.Now().UTC().Format(time.RFC3339Nano)
+		if mode == "stale" {
+			gen = time.Now().Add(-time.Hour).Format(time.RFC3339Nano)
+		}
+		free := 50
+		if mode == "low peer" {
+			free = 0
+		}
+		putJSON(t, s.x.seed, "control/edges/"+ref+".json", fmt.Sprintf(`{"v":1,"box":%q,"eip":"127.0.0.1","region":"ie","generation":%q,"data_bucket":"bkt","secrets_key_fp":"fp","capabilities":["region-ha-1"],"hibernation_configured":true,"served_pools":%s,"headroom":{"mem_free_mib":%d,"mem_total_mib":100,"disk_free_mib":50,"disk_total_mib":100},"hosts":{%q:{"role":"home","account":"bab","app":"shop"}}}`, ref, gen, pools, free, fwHost))
+	}
+	s.x.converge(t)
+	if mode == "no key" {
+		s.x.a.homes.keyCurrent = nil
+		s.x.a.homes.keyNext = nil
+	}
+	if mode == "off" {
+		s.x.a.homes.privateDial = false
+	}
+}
+
+func (s *HAForwardScene) IngressRequest(t *testing.T, method, host, path, body string, hopped bool) *httptest.ResponseRecorder {
+	t.Helper()
+	r := httptest.NewRequest(method, "https://"+host+path, strings.NewReader(body))
+	if hopped {
+		r = r.WithContext(context.WithValue(r.Context(), hopVerifiedKey{}, true))
+	}
+	w := httptest.NewRecorder()
+	s.x.a.edge.ServeHTTP(w, r)
+	return w
+}
+
+func (s *HAForwardScene) IngressCounts() (int64, int64) {
+	return s.x.aApp.n.Load(), s.x.bApp.n.Load()
+}
+
+func (s *HAForwardScene) SetIngressReceiver(t *testing.T, act Activator) {
+	s.x.b.edge.act = act
+	if err := s.x.b.edge.Reload(); err != nil {
+		t.Fatal(err)
+	}
 }

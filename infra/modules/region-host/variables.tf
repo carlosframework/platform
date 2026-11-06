@@ -212,6 +212,19 @@ variable "alerts_email" {
   default     = ""
 }
 
+variable "alert_publish_topic_arns" {
+  description = "Additional SNS topic ARNs the host may publish alerts to. This grant does not configure CARLOS_ALERT_SNS_TOPIC_ARN."
+  type        = set(string)
+  default     = []
+  nullable    = false
+  validation {
+    condition = alltrue([for arn in var.alert_publish_topic_arns : can(regex(
+      "^arn:aws(-[a-z]+)*:sns:[a-z]{2}(-[a-z]+)+-[0-9]+:[0-9]{12}:([A-Za-z0-9_-]{1,256}|[A-Za-z0-9_-]{1,251}\\.fifo)$", arn
+    ))])
+    error_message = "alert_publish_topic_arns must contain concrete SNS topic ARNs without wildcards or subscription suffixes"
+  }
+}
+
 variable "sibling_staging_arns" {
   description = "Sibling regions' data-bucket ARNs this host may STAGE residence-moves into (instance-move spec, issue #331). The grant is moves/*-scoped push-only: Put/Delete on the staging objects and a prefix-conditioned ListBucket — never instances/*, never GetObject, so residency-at-rest holds while a move's delta rounds run. Empty (the default): no cross-bucket statement at all."
   type        = list(string)

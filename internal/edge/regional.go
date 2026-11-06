@@ -73,6 +73,12 @@ func (e *Edge) regionalGate(w http.ResponseWriter, r *http.Request, host string,
 			}
 		}
 	}
+	if e.regionalHAIngress(w, r, host, up) {
+		return true
+	}
+	if hopped && e.regionalHALocal(host, up) {
+		return false
+	}
 	switch {
 	case hopped:
 		e.regionalRefuse(w, up, "a hop")
@@ -117,8 +123,9 @@ func (e *Edge) foldRegional(m map[string]upstream, routes []registry.Route, rows
 		byHost[rt.Host] = rt
 	}
 	for _, row := range rows {
-		deny := upstream{alias: true, regional: regionalDeny, regionalKey: row.Host}
+		deny := upstream{alias: true, regional: regionalDeny, regionalKey: row.Host, regionalClaim: row}
 		if cur, present := m[row.Host]; present && !cur.alias {
+			deny.regionalConflict = true
 			e.logThrottled("regional-over-route "+row.Host, fmt.Sprintf(
 				"route %s is not served: a regional domain holds that name, so it answers 503 on this box (the route's row is left as it is)", row.Host))
 			m[row.Host] = deny
@@ -141,6 +148,49 @@ func (e *Edge) foldRegional(m map[string]upstream, routes []registry.Route, rows
 		tu.paths = nil
 		tu.alias, tu.platformAlias = true, false
 		tu.regional, tu.regionalKey = regionalServe, row.Host
+		tu.regionalClaim = row
 		m[row.Host] = tu
 	}
+}
+
+// The existing regional claim selects only this region's primary. The
+// projection carries no local upstream; a receiver still needs its own row.
+func (e *Edge) regionalHAIngress(w http.ResponseWriter, r *http.Request, host string, up upstream) bool {
+	if up.regionalConflict {
+		return false
+	}
+	rt, known := e.ingressRoute(up.regionalKey)
+	if (!known || rt.Host == "" || !rt.HA) && e.regionalHALocal(host, up) {
+		return false
+	}
+	if !known {
+		return false
+	}
+	c := up.regionalClaim
+	if rt.Host == "" || !rt.HA || rt.Host == host || rt.Account != c.Account || rt.App != c.App || rt.Region != c.Region {
+		HAUnavailableResponse(w, r)
+		return true
+	}
+	if e.admissionRefuses(w, r, rt) {
+		return true
+	}
+	if blocked := e.haIngressBlocked.Load(); blocked != nil && ((*blocked)[host] || (*blocked)[rt.Host]) {
+		HAUnavailableResponse(w, r)
+		return true
+	}
+	if e.regionalHALocal(host, up) {
+		return false
+	}
+	return e.frontForwardHAIngress(w, r, host, rt)
+}
+
+func (e *Edge) regionalHALocal(host string, up upstream) bool {
+	if up.regionalConflict || up.regional != regionalServe || !up.route.HA || !e.localPoolEligible(up.route) {
+		return false
+	}
+	rt, ok := e.ingressRoute(up.regionalKey)
+	if !ok || rt.Host == "" || !rt.HA {
+		return true
+	}
+	return rt.Host != host && rt.Host == up.route.Host && rt.Account == up.route.Account && rt.App == up.route.App && rt.Region == up.route.Region && rt.Incarnation == up.route.Incarnation && rt.ServingSeq == up.route.ServingSeq && rt.Pool == up.route.Pool && e.localPoolEligible(rt)
 }
