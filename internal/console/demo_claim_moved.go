@@ -44,10 +44,18 @@ func (s *Server) demoClaimMovedReady(ctx context.Context) error {
 		seen[b.Label] = true
 		capable[b.Label] = !status.BoxStale(b, time.Now(), status.SnapshotPeriod) && b.Metrics != nil && slices.Contains(b.Metrics.Capabilities, democlaim.MovedCapability)
 	}
+	counted := 0
 	for _, f := range snap.Files {
+		if !demoClaimEdge(f) {
+			continue
+		}
+		counted++
 		if !capable[f.Box] || !slices.Contains(f.Capabilities, democlaim.MovedCapability) {
 			return errors.New(demoClaimUnavailable)
 		}
+	}
+	if counted == 0 {
+		return errors.New(demoClaimUnavailable)
 	}
 	return nil
 }

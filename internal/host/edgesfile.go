@@ -198,7 +198,7 @@ const capLifetimes1 = "lifetimes-1"
 
 // edgesFileCapabilities publishes lifetimes-1 always, and region-ha-1 only
 // when CARLOS_REGION_HA is set to something other than "" or "0".
-// offline-move-1 is added per pass by withOfflineCapability.
+// Worker capabilities are added per pass after their readers arm.
 func edgesFileCapabilities(getenv func(string) string) []string {
 	caps := []string{capLifetimes1}
 	if regionHAEnabled(getenv) {
@@ -208,8 +208,14 @@ func edgesFileCapabilities(getenv func(string) string) []string {
 	if getenv("CARLOS_DEMO_CLAIM") == "1" {
 		caps = append(caps, seeds.DemoClaimCapability)
 	}
+	return caps
+}
+
+// withDemoMovedCapability observes readers that may arm after the edges loop starts.
+// caps is not modified.
+func withDemoMovedCapability(caps []string, getenv func(string) string) []string {
 	if demo.ValidDomain(getenv("CARLOS_DEMO_DOMAIN")) && changeIndexArmed(getenv) && armedChangeWatch.Load() != nil && armedDemoMovedReader.Load() {
-		caps = append(caps, democlaim.MovedCapability)
+		return append(slices.Clone(caps), democlaim.MovedCapability)
 	}
 	return caps
 }
@@ -1217,7 +1223,8 @@ func edgesFileLoop(reg *registry.Registry, lifetimes bool, assets *assetPolicy) 
 	}
 	// The total is read once at arm; the disk half is not needed.
 	ident.BoxMemTotalMiB, _ = capacityMiB(readMemBytes, func() (uint64, uint64, error) { return 0, 0, errors.ErrUnsupported })
-	// The flag-derived capabilities; offline-move-1 joins them on each pass
+	// The flag-derived capabilities; demo-moved-v1 joins them after its
+	// watch and reader arm. offline-move-1 joins them on each pass
 	// once the moves worker is armed and capable, and db-read-1 joins them
 	// on each pass while the armed db-reads loop's last readiness probe
 	// passed (db region forward spec §7.1). The db-reads agent's draining
@@ -1286,7 +1293,7 @@ func edgesFileLoop(reg *registry.Registry, lifetimes bool, assets *assetPolicy) 
 		if state.timed() {
 			eip = readPublicIP()
 		}
-		ident.Capabilities = withDBReadCapability(withOfflineCapability(baseCaps, armedOfflineCapable()), dbReadsCapable())
+		ident.Capabilities = withDemoMovedCapability(withDBReadCapability(withOfflineCapability(baseCaps, armedOfflineCapable()), dbReadsCapable()), os.Getenv)
 		dbReadsDraining.Store(ident.Draining)
 		ident.Headroom = headroomFor(headroomCapabilities(ident.Capabilities), dataDir, reg)
 		ident = withMovesFields(ident, dataDir, optDir)

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -99,22 +100,11 @@ func TestDemoMovedRequiresWatch(t *testing.T) {
 	oldReady := armedDemoMovedReader.Swap(false)
 	defer armedChangeWatch.Store(oldWatch)
 	defer armedDemoMovedReader.Store(oldReady)
-	env := func(k string) string {
-		if k == "CARLOS_DEMO_DOMAIN" {
-			return "demo.example.com"
-		}
-		if k == "CARLOS_CHANGE_INDEX" {
-			return "read"
-		}
-		return ""
-	}
+	env := map[string]string{"CARLOS_DEMO_DOMAIN": "demo.example.com", "CARLOS_CHANGE_INDEX": "read"}
+	getenv := func(k string) string { return env[k] }
+	baseCaps := edgesFileCapabilities(getenv)
 	has := func() bool {
-		for _, c := range edgesFileCapabilities(env) {
-			if c == democlaim.MovedCapability {
-				return true
-			}
-		}
-		return false
+		return slices.Contains(withDemoMovedCapability(baseCaps, getenv), democlaim.MovedCapability)
 	}
 	if has() {
 		t.Fatal("unarmed capability")
@@ -125,17 +115,33 @@ func TestDemoMovedRequiresWatch(t *testing.T) {
 	}
 	armedDemoMovedReader.Store(true)
 	if !has() {
-		t.Fatal("armed capability absent")
+		t.Fatal("first pass after arming did not publish capability")
 	}
-	for _, c := range edgesFileCapabilities(func(k string) string {
-		if k == "CARLOS_DEMO_DOMAIN" {
-			return ""
+	if slices.Contains(baseCaps, democlaim.MovedCapability) || slices.Contains(edgesFileCapabilities(getenv), democlaim.MovedCapability) {
+		t.Fatal("dynamic capability frozen into startup configuration")
+	}
+	for _, domain := range []string{"", "bad_domain.example.com", "DEMO.example.com", "demo.example.com:443", "demo.example.com/path"} {
+		env["CARLOS_DEMO_DOMAIN"] = domain
+		if has() {
+			t.Fatalf("invalid demo domain %q advertised capability", domain)
 		}
-		return env(k)
-	}) {
-		if c == democlaim.MovedCapability {
-			t.Fatal("unconfigured demo domain advertised moved capability")
+	}
+	env["CARLOS_DEMO_DOMAIN"] = "demo.example.com"
+	for _, mode := range []string{"", "0", "write"} {
+		env["CARLOS_CHANGE_INDEX"] = mode
+		if has() {
+			t.Fatalf("change index mode %q advertised capability", mode)
 		}
+	}
+	env["CARLOS_CHANGE_INDEX"] = "read"
+	armedChangeWatch.Store(nil)
+	if has() {
+		t.Fatal("reader without watch advertised capability")
+	}
+	armedChangeWatch.Store(release.NewChangeWatch(cs))
+	armedDemoMovedReader.Store(false)
+	if has() {
+		t.Fatal("stopped reader retained capability")
 	}
 }
 

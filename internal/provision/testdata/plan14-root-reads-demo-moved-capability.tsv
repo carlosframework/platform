@@ -1,0 +1,5 @@
+# Census overlay demo-moved-capability, written by census-propose (#369). census-ruling-demo-moved-capability, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-demo-moved-capability.md.
+# 0 body, 0 sites, 3 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+@coverage	internal/democlaim	593978caf6561c684ecb94b80245973b37865589d8616aff4fb9f00686d46fd6
+@coverage	internal/edge	4d7c05e78166ea2cfce4c096e4736def2a47e59cf652134140826d8c7ccfebcd
+@coverage	internal/host	65233f7f6a757ada19b69aab6e4ca02b9513c11a4dede6dfd8374a17e41fa622

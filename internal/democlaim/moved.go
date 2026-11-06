@@ -105,3 +105,17 @@ func MovedDomains(r Moved, demoDomain, appsDomain string) bool {
 	target, ok := strings.CutSuffix(r.TargetHost, "."+appsDomain)
 	return ok && len(strings.Split(target, ".")) == 2 && demo.ValidDomain(r.TargetHost)
 }
+
+// MovedEdgeDomains checks a signed notice without the console's apps-domain
+// configuration. The release signer authorizes the destination; it must be a
+// DNS name outside the demo domain with room for app and account labels.
+func MovedEdgeDomains(r Moved, demoDomain string) bool {
+	if !demo.ValidDomain(demoDomain) || !demo.ValidDomain(r.Host) || !demo.ValidDomain(r.TargetHost) {
+		return false
+	}
+	source, ok := strings.CutSuffix(r.Host, "."+demoDomain)
+	if !ok || source == "" || strings.Contains(source, ".") {
+		return false
+	}
+	return r.TargetHost != demoDomain && !strings.HasSuffix(r.TargetHost, "."+demoDomain) && strings.Count(r.TargetHost, ".") >= 2
+}

@@ -10,6 +10,11 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
+// Older writers do not declare pool membership, so they still count.
+func demoClaimEdge(f edgesFilePlacementView) bool {
+	return f.ServesSharedPool == nil || *f.ServesSharedPool
+}
+
 // Readiness shares one bounded verdict across callers, including failures.
 // Switching off bypasses the cache and performs no deployment reads.
 func (s *Server) demoClaimReady(ctx context.Context) error {

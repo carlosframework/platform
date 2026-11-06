@@ -92,3 +92,33 @@ func TestDemoMovedLargeSnapshot(t *testing.T) {
 		t.Fatal("wrong signing context")
 	}
 }
+
+func TestDemoMovedEdgeDomains(t *testing.T) {
+	for _, tc := range []struct {
+		name, source, target, domain string
+		want                         bool
+	}{
+		{"apps target", "shop.demos.example.com", "shop.bab.apps.example.com", "demos.example.com", true},
+		{"three labels", "shop.demos.example.com", "shop.bab.example", "demos.example.com", true},
+		{"suffix lookalike", "shop.demos.example.com", "shop.bab.notdemos.example.com", "demos.example.com", true},
+		{"demo target", "shop.demos.example.com", "other.demos.example.com", "demos.example.com", false},
+		{"nested demo target", "shop.demos.example.com", "other.bab.demos.example.com", "demos.example.com", false},
+		{"demo apex target", "shop.demos.example.com", "demos.example.com", "demos.example.com", false},
+		{"two labels", "shop.demos.example.com", "shop.example", "demos.example.com", false},
+		{"port", "shop.demos.example.com", "shop.bab.example:443", "demos.example.com", false},
+		{"path", "shop.demos.example.com", "shop.bab.example/path", "demos.example.com", false},
+		{"scheme", "shop.demos.example.com", "https://shop.bab.example", "demos.example.com", false},
+		{"uppercase", "shop.demos.example.com", "SHOP.bab.example", "demos.example.com", false},
+		{"source apex", "demos.example.com", "shop.bab.example", "demos.example.com", false},
+		{"deep source", "deep.shop.demos.example.com", "shop.bab.example", "demos.example.com", false},
+		{"foreign source", "shop.other.example.com", "shop.bab.example", "demos.example.com", false},
+		{"invalid source", "bad_name.demos.example.com", "shop.bab.example", "demos.example.com", false},
+		{"invalid domain", "shop.demos.example.com", "shop.bab.example", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := MovedEdgeDomains(Moved{Host: tc.source, TargetHost: tc.target}, tc.domain); got != tc.want {
+				t.Fatalf("MovedEdgeDomains = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

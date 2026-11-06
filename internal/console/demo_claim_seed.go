@@ -38,7 +38,7 @@ func (s *Server) demoClaimSeedReady(ctx context.Context, region string) error {
 	if s.cfg.HostClaim || s.store.claimGated() || s.cfg.Releases == nil || region != s.cfg.Region || s.haRegion(region) {
 		return refuse()
 	}
-	if ref := s.seedRegionReady(ctx, region, false); ref != nil {
+	if ref := s.seedRegionReadyForEdges(ctx, region, false, demoClaimEdge); ref != nil {
 		return refuse()
 	}
 	floor, err := seeds.ReadFloor(ctx, s.cfg.Releases)
@@ -49,12 +49,20 @@ func (s *Server) demoClaimSeedReady(ctx context.Context, region string) error {
 	if err != nil || !snap.EvidenceComplete() || len(snap.Files) == 0 {
 		return refuse()
 	}
+	counted := 0
 	for _, f := range snap.Files {
+		if !demoClaimEdge(f) {
+			continue
+		}
+		counted++
 		if !slices.Contains(f.Capabilities, seeds.DemoClaimCapability) || f.SeedsProtocol < seeds.DemoClaimProtocol ||
 			f.SeedsFloorMinRelease != floor.MinRelease || (f.PrevRelease != "none" && f.PrevSeedsAllowedFor != floor.MinRelease) ||
 			((f.SeedsFloorState != "" || f.SeedsFloorGeneration != 0) && (f.SeedsFloorState != "accepted" || f.SeedsFloorGeneration == 0)) {
 			return refuse()
 		}
+	}
+	if counted == 0 {
+		return refuse()
 	}
 	boxes, err := status.LoadBoxes(ctx, s.cfg.Releases)
 	if err != nil {
@@ -69,6 +77,9 @@ func (s *Server) demoClaimSeedReady(ctx context.Context, region string) error {
 		byLabel[b.Label] = b
 	}
 	for _, f := range snap.Files {
+		if !demoClaimEdge(f) {
+			continue
+		}
 		b, ok := byLabel[f.Box]
 		if !ok || dup[f.Box] || status.BoxStale(b, time.Now(), status.SnapshotPeriod) || b.Metrics == nil || !slices.Contains(b.Metrics.Capabilities, seeds.DemoClaimCapability) {
 			return refuse()

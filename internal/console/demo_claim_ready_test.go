@@ -12,6 +12,7 @@ import (
 	"github.com/carlosframework/platform/internal/democlaim"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/status"
 )
 
 func claimActivationFixture(t *testing.T, s *Server) {
@@ -204,6 +205,104 @@ func TestDemoClaimReadinessWithPurgedStrays(t *testing.T) {
 			}
 			if err := s.demoClaimReady(t.Context()); err != nil {
 				t.Fatalf("purged stray blocked claim readiness: %v", err)
+			}
+		})
+	}
+}
+
+func TestDemoClaimReadinessSharedPool(t *testing.T) {
+	for _, tc := range []struct {
+		name, membership, fault string
+		seedReady, movedReady   bool
+	}{
+		{"named edge without capabilities", "named", "capabilities", true, true},
+		{"named edge old protocol", "named", "protocol", true, true},
+		{"named edge old rollback", "named", "previous", true, true},
+		{"named edge unaccepted floor", "named", "floor", true, true},
+		{"named edge unready heartbeat", "named", "heartbeat", true, true},
+		{"shared edge without capabilities", "shared", "capabilities", false, false},
+		{"shared edge old protocol", "shared", "protocol", false, true},
+		{"shared edge old rollback", "shared", "previous", false, true},
+		{"shared edge unaccepted floor", "shared", "floor", false, true},
+		{"shared edge unready heartbeat", "shared", "heartbeat", false, false},
+		{"legacy edge without capabilities", "absent", "capabilities", false, false},
+		{"legacy edge ready", "absent", "", true, true},
+		{"shared edge ready", "shared", "", true, true},
+		{"only named edges", "only-named", "", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, _ := claimTestServer(t)
+			claimActivationFixture(t, s)
+			ctx := t.Context()
+			key := "control/edges/box-a.json"
+			raw, tag, err := s.cfg.Releases.Get(ctx, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var f map[string]any
+			if err = json.Unmarshal(raw, &f); err != nil {
+				t.Fatal(err)
+			}
+			f["serves_shared_pool"] = tc.membership != "only-named"
+			// Inbound acceptance does not decide whether an edge serves claims.
+			f["accepts_inbound"] = false
+			raw, err = json.Marshal(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = s.cfg.Releases.Put(ctx, key, raw, tag); err != nil {
+				t.Fatal(err)
+			}
+			if tc.membership != "only-named" {
+				f["box"] = "box-b"
+				f["eip"] = "192.0.2.11"
+				f["accepts_inbound"] = tc.membership == "named"
+				if tc.membership == "absent" {
+					delete(f, "serves_shared_pool")
+				} else {
+					f["serves_shared_pool"] = tc.membership == "shared"
+				}
+				switch tc.fault {
+				case "capabilities":
+					f["capabilities"] = []string{"lifetimes-1"}
+				case "protocol":
+					f["seeds_protocol"] = 1
+				case "previous":
+					f["prev_seeds_allowed_for"] = ""
+				case "floor":
+					f["seeds_floor_state"] = "refused"
+					f["seeds_floor_generation"] = 1
+				}
+				raw, err = json.Marshal(f)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err = s.cfg.Releases.Put(ctx, "control/edges/box-b.json", raw, ""); err != nil {
+					t.Fatal(err)
+				}
+				b := status.CollectBox(nil, status.Probes{DemoClaimSeedReady: tc.fault != "heartbeat", DemoMovedReady: tc.fault != "heartbeat", Release: "v1.0.0", Platform: "linux-arm64", Layout: &status.LayoutReport{Mode: "nested"}}, time.Now())
+				b.Label = "box-b"
+				if tc.fault == "heartbeat" {
+					b.Metrics.Platform = "linux-amd64"
+					b.Metrics.Layout.Mode = "flat"
+				}
+				if err = status.WriteBox(ctx, s.cfg.Releases, b); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := s.demoClaimSeedReady(ctx, s.cfg.Region); (err == nil) != tc.seedReady {
+				t.Fatalf("seed readiness = %v, want ready %v", err, tc.seedReady)
+			}
+			if err := s.demoClaimMovedReady(ctx); (err == nil) != tc.movedReady {
+				t.Fatalf("moved readiness = %v, want ready %v", err, tc.movedReady)
+			}
+			if err := s.checkDemoClaimReady(ctx); (err == nil) != (tc.seedReady && tc.movedReady) {
+				t.Fatalf("claim readiness = %v", err)
+			}
+			if tc.membership == "named" && (tc.fault == "protocol" || tc.fault == "previous" || tc.fault == "floor" || tc.fault == "heartbeat") {
+				if s.seedRegionReady(ctx, s.cfg.Region, false) == nil {
+					t.Fatal("ordinary seed operation skipped an unready named-pool box")
+				}
 			}
 		})
 	}

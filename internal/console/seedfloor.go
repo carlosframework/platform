@@ -33,6 +33,12 @@ import (
 // box whose own local floor is unreadable publishes "" for its floor, and
 // must never be read as ready.
 func (s *Server) seedRegionReady(ctx context.Context, region string, oneBox bool) *doorRefusal {
+	return s.seedRegionReadyForEdges(ctx, region, oneBox, nil)
+}
+
+// Demo claims only use shared-pool edges. Other seed operations pass nil and
+// retain the region-wide checks, including layout and host-claim readiness.
+func (s *Server) seedRegionReadyForEdges(ctx context.Context, region string, oneBox bool, include func(edgesFilePlacementView) bool) *doorRefusal {
 	region = s.homeRegionIn(region)
 	if s.cfg.HostClaim {
 		return seedClaimConsoleRefusal()
@@ -68,6 +74,9 @@ func (s *Server) seedRegionReady(ctx context.Context, region string, oneBox bool
 	}
 	var inRegion, below []string
 	for _, f := range snap.Files {
+		if include != nil && !include(f) {
+			continue
+		}
 		if s.homeRegionIn(f.Placement) != region {
 			continue
 		}

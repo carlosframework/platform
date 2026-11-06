@@ -3,6 +3,8 @@ package edge
 import (
 	"bytes"
 	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,7 +18,7 @@ import (
 func movedEdgeFixture(t *testing.T, expiry int64) (*Edge, *registry.Registry) {
 	t.Helper()
 	t.Setenv("CARLOS_DEMO_DOMAIN", "demos.example.com")
-	t.Setenv("PLATFORM_APPS_DOMAIN", "apps.example.com")
+	t.Setenv("PLATFORM_APPS_DOMAIN", "")
 	reg := openReg(t)
 	key := ed25519.NewKeyFromSeed(make([]byte, 32))
 	wire, err := democlaim.SignMoved(key, []democlaim.Moved{{DemoID: "AAAAAAAAAAAAAAAAAAAAAA", Host: "shop.demos.example.com", TargetHost: "shop.bab.apps.example.com", ExpiresAt: expiry}})
@@ -163,7 +165,7 @@ func TestDemoMovedRevalidatesRegistry(t *testing.T) {
 
 func TestDemoMovedCapabilityConfiguration(t *testing.T) {
 	key := ed25519.NewKeyFromSeed(make([]byte, 32)).Public().(ed25519.PublicKey)
-	for _, missing := range []string{"none", "key", "short-key", "demo-domain", "apps-domain"} {
+	for _, missing := range []string{"none", "key", "short-key", "demo-domain", "invalid-demo-domain", "apps-domain"} {
 		t.Run(missing, func(t *testing.T) {
 			e := &Edge{staticPub: key, appsDomain: "apps.example.com"}
 			e.demo.Domain = "demos.example.com"
@@ -174,10 +176,12 @@ func TestDemoMovedCapabilityConfiguration(t *testing.T) {
 				e.staticPub = []byte{1}
 			case "demo-domain":
 				e.demo.Domain = ""
+			case "invalid-demo-domain":
+				e.demo.Domain = "bad_domain.example.com"
 			case "apps-domain":
 				e.appsDomain = ""
 			}
-			if got := e.DemoMovedReady(); got != (missing == "none") {
+			if got := e.DemoMovedReady(); got != (missing == "none" || missing == "apps-domain") {
 				t.Fatalf("configured=%v with missing %s", got, missing)
 			}
 		})
@@ -185,5 +189,74 @@ func TestDemoMovedCapabilityConfiguration(t *testing.T) {
 	var e *Edge
 	if e.DemoMovedReady() {
 		t.Fatal("absent edge advertised capability")
+	}
+}
+
+func TestDemoMovedSignedDomainsWithoutAppsDomain(t *testing.T) {
+	for _, tc := range []struct {
+		name, target, signature string
+		want                    bool
+	}{
+		{"valid", "shop.bab.apps.example.com", "valid", true},
+		{"demo target", "other.demos.example.com", "valid", false},
+		{"demo apex", "demos.example.com", "valid", false},
+		{"two labels", "shop.example", "valid", false},
+		{"port", "shop.bab.apps.example.com:443", "valid", false},
+		{"path", "shop.bab.apps.example.com/path", "valid", false},
+		{"scheme", "https://shop.bab.apps.example.com", "valid", false},
+		{"uppercase", "SHOP.bab.apps.example.com", "valid", false},
+		{"unsigned", "shop.bab.apps.example.com", "unsigned", false},
+		{"wrong key", "shop.bab.apps.example.com", "wrong", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("CARLOS_DEMO_DOMAIN", "demos.example.com")
+			t.Setenv("PLATFORM_APPS_DOMAIN", "")
+			key := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
+			row := democlaim.Moved{DemoID: "AAAAAAAAAAAAAAAAAAAAAA", Host: "shop.demos.example.com", TargetHost: tc.target, ExpiresAt: time.Now().Add(time.Hour).Unix()}
+			// Sign the raw payload to exercise receiver validation even when the
+			// normal signer would refuse a malformed target.
+			payload, err := json.Marshal([]democlaim.Moved{row})
+			if err != nil {
+				t.Fatal(err)
+			}
+			encoded := base64.StdEncoding.EncodeToString(payload)
+			signer := key
+			if tc.signature == "wrong" {
+				seed := make([]byte, ed25519.SeedSize)
+				seed[0] = 1
+				signer = ed25519.NewKeyFromSeed(seed)
+			}
+			sig := base64.StdEncoding.EncodeToString(ed25519.Sign(signer, []byte("carlos demo moved v1\n"+encoded)))
+			if tc.signature == "unsigned" {
+				sig = ""
+			}
+			wire, err := json.Marshal(map[string]string{"payload": encoded, "sig": sig})
+			if err != nil {
+				t.Fatal(err)
+			}
+			reg := openReg(t)
+			if err = reg.CompareDemoMoved(nil, wire); err != nil {
+				t.Fatal(err)
+			}
+			e, err := New(reg, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(e.probers.Stop)
+			e.staticPub = key.Public().(ed25519.PublicKey)
+			if e.appsDomain != "" || !e.DemoMovedReady() {
+				t.Fatal("moved reader requires apps-domain configuration")
+			}
+			if err = e.Reload(); err != nil {
+				t.Fatal(err)
+			}
+			w := httptest.NewRecorder()
+			if got := e.demoMovedPage(w, httptest.NewRequest("GET", "https://"+row.Host, nil), row.Host); got != tc.want {
+				t.Fatalf("served = %v, want %v", got, tc.want)
+			}
+			if tc.want && (w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `href="https://`+tc.target+`"`)) {
+				t.Fatalf("wrong notice: %d %s", w.Code, w.Body.String())
+			}
+		})
 	}
 }

@@ -107,3 +107,4 @@ plan14-root-reads-restart-new-box-gap.tsv	18e4df5f599a48a881526fc2f85a9b591e3ea8
 plan14-root-reads-agent-start-demo-3.tsv	ebeaa693941f5592cd7bc3458effc2a333a8d12ba4f192a93d0aa32589048939
 plan14-root-reads-lease-renew-after-pause.tsv	ebeaa693941f5592cd7bc3458effc2a333a8d12ba4f192a93d0aa32589048939
 plan14-root-reads-demo-api-claim-paths.tsv	ebeaa693941f5592cd7bc3458effc2a333a8d12ba4f192a93d0aa32589048939
+plan14-root-reads-demo-moved-capability.tsv	ebeaa693941f5592cd7bc3458effc2a333a8d12ba4f192a93d0aa32589048939

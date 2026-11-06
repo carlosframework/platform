@@ -14,7 +14,7 @@ var movedPage = template.Must(template.New("moved").Parse(`<!doctype html><html 
 
 // DemoMovedReady reports whether this edge can verify and serve moved notices.
 func (e *Edge) DemoMovedReady() bool {
-	return e != nil && len(e.staticPub) == ed25519.PublicKeySize && demo.ValidDomain(e.demo.Domain) && demo.ValidDomain(e.appsDomain)
+	return e != nil && len(e.staticPub) == ed25519.PublicKeySize && demo.ValidDomain(e.demo.Domain)
 }
 
 func (e *Edge) loadDemoMoved() {
@@ -28,7 +28,7 @@ func (e *Edge) loadDemoMoved() {
 	}
 	next := make(map[string]democlaim.Moved, len(rows))
 	for _, r := range rows {
-		if !democlaim.MovedDomains(r, e.demo.Domain, e.appsDomain) {
+		if !democlaim.MovedEdgeDomains(r, e.demo.Domain) {
 			return
 		}
 		next[r.Host] = r
