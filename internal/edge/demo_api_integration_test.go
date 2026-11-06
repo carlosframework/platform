@@ -82,7 +82,7 @@ func TestDemoAPIAliasClientIP(t *testing.T) {
 	before := releases.reads.Load()
 	for i := 0; i < 61; i++ {
 		r, _ := http.NewRequest("GET", "https://example.com/api/demo/jobs/"+strings.Repeat("A", 43), nil)
-		r.Header.Set("X-Forwarded-For", "203.0.113.9")
+		r.Header.Set("X-Forwarded-For", fmt.Sprintf("203.0.113.%d", i+1))
 		r.Header.Set("Forwarded", "for=203.0.113.9")
 		r.Header.Set("X-Carlos-Forwarded-Proof", "forged")
 		want := 404
@@ -570,5 +570,80 @@ func TestDemoAPIAliasJourney(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != 200 {
 		t.Fatal("disabled reconstruction lost site")
+	}
+}
+
+func TestDemoAPIAliasClaimPaths(t *testing.T) {
+	var scene *edge.DemoAPITestIngress
+	var calls atomic.Int64
+	const responseBody = "{\"state\":\"claiming\"}\n\x00"
+	const requestBody = "{\"flowToken\":\"test-flow\"}\n"
+	statuses := map[string]int{
+		"/api/demo/claims": 202, "/api/demo/claims/verify": 401,
+		"/api/demo/claims/select": 429, "/api/demo/claims/status": 503,
+	}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Host != "console.example.com" || !scene.VerifyRequest(r) || r.Header.Get("X-Forwarded-For") != "127.0.0.2" {
+			t.Error("console host or verified client changed")
+		}
+		if r.Header.Get("Forwarded") != "" || r.Header.Get("Cookie") != "" {
+			t.Error("client headers survived filtering")
+		}
+		if !reflect.DeepEqual(r.Header.Values("Authorization"), []string{"Bearer test-flow", ""}) {
+			t.Error("authorization values changed")
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		wantBody, wantMethod := requestBody, "POST"
+		if strings.HasSuffix(r.URL.Path, "/status") {
+			wantBody, wantMethod = "", "GET"
+		}
+		if string(body) != wantBody || r.Method != wantMethod {
+			t.Error("request changed")
+		}
+		status, ok := statuses[r.URL.Path]
+		if !ok {
+			t.Error("unexpected path")
+			status = 500
+		}
+		w.Header().Set("Set-Cookie", "session=private")
+		w.Header().Set("Cache-Control", "public, max-age=3600")
+		w.Header()["Retry-After"] = []string{"7", "11"}
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, responseBody)
+	})
+	scene = edge.NewDemoAPITestIngress(t, handler, release.NewDirStore(t.TempDir()))
+	// Ingress 0 has a local console; ingress 1 must reach its separate home.
+	scene.ConsoleRoute(1, false)
+	for _, ingress := range []int{0, 1} {
+		for _, path := range []string{"/api/demo/claims", "/api/demo/claims/verify", "/api/demo/claims/select", "/api/demo/claims/status"} {
+			t.Run(fmt.Sprintf("ingress=%d%s", ingress, path), func(t *testing.T) {
+				client, origin := scene.Client(ingress, "127.0.0.2")
+				method, body := "POST", requestBody
+				if strings.HasSuffix(path, "/status") {
+					method, body = "GET", ""
+				}
+				r, err := http.NewRequest(method, origin+path, strings.NewReader(body))
+				if err != nil {
+					t.Fatal(err)
+				}
+				r.Header["Authorization"] = []string{"Bearer test-flow", ""}
+				r.Header.Set("Cookie", "session=private")
+				r.Header.Set("X-Forwarded-For", "203.0.113.9")
+				r.Header.Set("Forwarded", "for=203.0.113.9")
+				r.Header.Set("X-Carlos-Forwarded-Proof", "forged")
+				before, homeBefore := calls.Load(), scene.HomeCalls()
+				b, h := demoAliasRead(t, client, r, statuses[path])
+				if string(b) != responseBody || !reflect.DeepEqual(h.Values("Retry-After"), []string{"7", "11"}) {
+					t.Fatal("console response changed")
+				}
+				if calls.Load() != before+1 || scene.HomeCalls() != homeBefore+int64(ingress) {
+					t.Fatal("console delivery was skipped or repeated")
+				}
+			})
+		}
 	}
 }

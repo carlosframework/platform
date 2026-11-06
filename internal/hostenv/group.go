@@ -132,6 +132,9 @@ func AssembleGroup(shared, regional map[string]string, c GroupConfig, queue stri
 	}
 	env["CARLOS_TERMINATION_QUEUE_URL"] = queue
 	env[BoxReference] = GroupReference
+	if err := validateDemoAPIOrigins(env); err != nil {
+		return nil, err
+	}
 	if _, err := Render(env); err != nil {
 		return nil, err
 	}

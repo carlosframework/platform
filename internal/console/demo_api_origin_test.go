@@ -384,7 +384,19 @@ func TestDemoAPIProofRequiredRefusesStalledBody(t *testing.T) {
 	srv := &httptest.Server{Listener: ln, Config: &http.Server{Handler: s.mux}}
 	srv.Start()
 	defer srv.Close()
-	conn, err := net.Dial("tcp", ln.Addr().String())
+	for _, path := range []string{"/api/demo/apps", "/api/demo/claims", "/api/demo/claims/verify", "/api/demo/claims/select"} {
+		t.Run(path, func(t *testing.T) {
+			resp, body := demoStalledReply(t, ln.Addr().String(), path)
+			if resp.StatusCode != 503 || len(body) != 0 || !resp.Close || resp.Header.Get("Cache-Control") != "no-store" || resp.Header.Get("Retry-After") != "2" {
+				t.Fatal("stalled upload did not receive empty no-store 503 and connection close")
+			}
+		})
+	}
+}
+
+func demoStalledReply(t *testing.T, addr, path string) (*http.Response, []byte) {
+	t.Helper()
+	conn, err := net.Dial("tcp", addr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -392,7 +404,7 @@ func TestDemoAPIProofRequiredRefusesStalledBody(t *testing.T) {
 	if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := io.WriteString(conn, "POST /api/demo/apps HTTP/1.1\r\nHost: console.example.com\r\nContent-Length: 10\r\n\r\n"); err != nil {
+	if _, err := io.WriteString(conn, "POST "+path+" HTTP/1.1\r\nHost: console.example.com\r\nContent-Length: 10\r\n\r\n"); err != nil {
 		t.Fatal(err)
 	}
 	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
@@ -404,7 +416,31 @@ func TestDemoAPIProofRequiredRefusesStalledBody(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resp.StatusCode != 503 || len(body) != 0 || !resp.Close || resp.Header.Get("Cache-Control") != "no-store" || resp.Header.Get("Retry-After") != "2" {
-		t.Fatal("stalled upload did not receive empty no-store 503 and connection close")
+	return resp, body
+}
+
+func TestDemoPublishEarlyRefusesStalledBody(t *testing.T) {
+	for _, mode := range []string{"off", "config"} {
+		t.Run(mode, func(t *testing.T) {
+			s := demoTestServer(t)
+			want := 503
+			if mode == "off" {
+				s.cfg.Demo.Enabled = false
+				want = 404
+			} else {
+				s.cfg.Demo.EdgeProtections = false
+			}
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := &httptest.Server{Listener: ln, Config: NewHTTPServer(s.mux)}
+			srv.Start()
+			defer srv.Close()
+			resp, body := demoStalledReply(t, ln.Addr().String(), "/api/demo/apps")
+			if resp.StatusCode != want || !resp.Close || len(body) == 0 || resp.Header.Get("Cache-Control") != "no-store" {
+				t.Fatal("early refusal changed or failed to close connection")
+			}
+		})
 	}
 }

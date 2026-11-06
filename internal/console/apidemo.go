@@ -321,6 +321,14 @@ func (s *Server) handleDemoPublish(w http.ResponseWriter, r *http.Request) {
 		clientIP = func() string { return ip }
 	}
 	w.Header().Set("Cache-Control", "no-store")
+	// Rejected uploads do not need a reusable connection. Keep the deadline
+	// through Body.Close too, since net/http may drain unread request bytes.
+	w.Header().Set("Connection", "close")
+	controller := http.NewResponseController(w)
+	if err := controller.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
+		demoError(w, err)
+		return
+	}
 	if !s.cfg.Demo.Enabled {
 		http.NotFound(w, r)
 		return
@@ -328,14 +336,6 @@ func (s *Server) handleDemoPublish(w http.ResponseWriter, r *http.Request) {
 	setting, settingErr := s.demoServingSetting(r.Context())
 	if settingErr != nil || !setting.Enabled || !s.cfg.Demo.EdgeProtections || s.cfg.HostClaim {
 		jsonError(w, 503, demoCopy["DEMO-CONFIG"])
-		return
-	}
-	// Rejected uploads do not need a reusable connection. Keep the deadline
-	// through Body.Close too, since net/http may drain unread request bytes.
-	w.Header().Set("Connection", "close")
-	controller := http.NewResponseController(w)
-	if err := controller.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
-		demoError(w, err)
 		return
 	}
 	var err error

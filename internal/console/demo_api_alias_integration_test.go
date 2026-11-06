@@ -4,7 +4,9 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -105,31 +107,39 @@ func TestDemoAPIAliasBudgetIdentity(t *testing.T) {
 func TestDemoClaimAPIOrigin(t *testing.T) {
 	s, _, _ := claimTestServer(t)
 	s.cfg.DemoAPIOrigin = "https://example.com"
-	for _, path := range []string{"/api/demo/claims", "/api/demo/claims/verify", "/api/demo/claims/select", "/api/demo/claims/status"} {
-		for _, origin := range []string{"", s.cfg.Origin, s.cfg.DemoAPIOrigin, "https://other.example.com", "https://example.com/", "null"} {
-			method := "POST"
-			if strings.HasSuffix(path, "/status") {
-				method = "GET"
-			}
-			r := httptest.NewRequest(method, s.cfg.Origin+path, strings.NewReader(`{}`))
-			r.RemoteAddr = "192.0.2.1:1234"
-			r.Header.Set("Origin", origin)
-			w := httptest.NewRecorder()
-			s.mux.ServeHTTP(w, r)
-			want := 403
-			if origin == "" || origin == s.cfg.Origin || origin == s.cfg.DemoAPIOrigin {
-				want = 401
-				if path == "/api/demo/claims" {
-					want = 400
+	key := []byte(strings.Repeat("k", 32))
+	if _, err := s.cfg.Releases.Put(t.Context(), edgeproof.MeshKeyObject, []byte(hex.EncodeToString(key)), ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, peer := range []string{"192.0.2.1:1234", "127.0.0.1:1234"} {
+		for _, path := range []string{"/api/demo/claims", "/api/demo/claims/verify", "/api/demo/claims/select", "/api/demo/claims/status"} {
+			for _, origin := range []string{"", s.cfg.Origin, s.cfg.DemoAPIOrigin, "https://other.example.com", "https://example.com/", "null"} {
+				method := "POST"
+				if strings.HasSuffix(path, "/status") {
+					method = "GET"
 				}
-			}
-			if w.Code != want || w.Header().Get("Cache-Control") != "no-store" || len(w.Result().Cookies()) != 0 {
-				t.Errorf("%s origin %q: status=%d want=%d", path, origin, w.Code, want)
-			}
-			r.Header.Set("Origin", s.cfg.DemoAPIOrigin)
-			r.Header.Set("Sec-Fetch-Site", "cross-site")
-			if s.demoClaimOrigin(r) {
-				t.Errorf("%s accepted cross-site fetch", path)
+				r := httptest.NewRequest(method, s.cfg.Origin+path, strings.NewReader(`{}`))
+				r.RemoteAddr = peer
+				r.Header.Set("X-Forwarded-For", "192.0.2.1")
+				r.Header.Set(edgeproof.Header, edgeproof.Sign(key, r.Host, "192.0.2.1", time.Now()))
+				r.Header.Set("Origin", origin)
+				w := httptest.NewRecorder()
+				s.mux.ServeHTTP(w, r)
+				want := 403
+				if origin == "" || origin == s.cfg.Origin || origin == s.cfg.DemoAPIOrigin {
+					want = 401
+					if path == "/api/demo/claims" {
+						want = 400
+					}
+				}
+				if w.Code != want || w.Header().Get("Cache-Control") != "no-store" || len(w.Result().Cookies()) != 0 {
+					t.Errorf("%s origin %q: status=%d want=%d", path, origin, w.Code, want)
+				}
+				r.Header.Set("Origin", s.cfg.DemoAPIOrigin)
+				r.Header.Set("Sec-Fetch-Site", "cross-site")
+				if s.demoClaimOrigin(r) {
+					t.Errorf("%s accepted cross-site fetch", path)
+				}
 			}
 		}
 	}
@@ -178,6 +188,104 @@ func TestDemoClaimAliasDispatch(t *testing.T) {
 		e.ServeHTTP(w, r)
 		if w.Code != 404 || w.Body.Len() != 0 {
 			t.Errorf("noncanonical claim route %s: status=%d", path, w.Code)
+		}
+	}
+}
+
+func TestDemoAPIProofRequiredClaimExpiry(t *testing.T) {
+	s, mail, token := claimTestServer(t)
+	s.cfg.DemoAPIOrigin = "https://example.com"
+	key := []byte(strings.Repeat("k", 32))
+	if _, err := s.cfg.Releases.Put(t.Context(), edgeproof.MeshKeyObject, []byte(hex.EncodeToString(key)), ""); err != nil {
+		t.Fatal(err)
+	}
+	s.markEdgeProofSeen()
+	const client, peer, forged = "192.0.2.1", "127.0.0.1", "203.0.113.9"
+	send := func(path string, fields map[string]string) *httptest.ResponseRecorder {
+		b, err := json.Marshal(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest("POST", s.cfg.Origin+path, &demoAPIExpiryBody{Reader: strings.NewReader(string(b)), delay: 3 * time.Second})
+		r.RemoteAddr = peer + ":1234"
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Forwarded", "for="+forged)
+		r.Header.Set("X-Real-IP", forged)
+		r.Header.Set("X-Forwarded-For", client)
+		r.Header.Set(edgeproof.Header, edgeproof.Sign(key, r.Host, client, time.Now().Add(-29*time.Second)))
+		w := httptest.NewRecorder()
+		s.mux.ServeHTTP(w, r)
+		if edgeproof.Verify(key, nil, r.Host, client, r.Header.Get(edgeproof.Header), time.Now()) {
+			t.Fatal("proof did not expire during body read")
+		}
+		if strings.Contains(w.Body.String(), "console.example.com") {
+			t.Fatal("agent reply names console host")
+		}
+		return w
+	}
+	check := func(name string, window *keyedWindow, want int) {
+		t.Helper()
+		s.limits.mu.Lock()
+		defer s.limits.mu.Unlock()
+		for _, ip := range []string{client, peer, forged} {
+			n := 0
+			if ip == client {
+				n = want
+			}
+			if got := window.count(ip, time.Now().Add(-time.Hour)); got != n {
+				t.Errorf("%s for %s = %d, want %d", name, ip, got, n)
+			}
+		}
+	}
+	w := send("/api/demo/claims", map[string]string{"claimToken": token, "email": "shop@example.com"})
+	if w.Code != 202 {
+		t.Fatalf("start status = %d", w.Code)
+	}
+	var start struct {
+		Flow string `json:"flowToken"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &start); err != nil || start.Flow == "" {
+		t.Fatal("missing claim flow")
+	}
+	code, _ := claimMail(t, s, mail)
+	check("submit", &s.limits.submits, 1)
+	check("send", &s.limits.ipSends, 1)
+	w = send("/api/demo/claims/verify", map[string]string{"flowToken": start.Flow, "code": "wrong"})
+	if w.Code != 401 {
+		t.Fatalf("wrong-code status = %d", w.Code)
+	}
+	check("guess", &s.limits.ipWrong, 1)
+	w = send("/api/demo/claims/verify", map[string]string{"flowToken": start.Flow, "code": code})
+	if w.Code != 202 {
+		t.Fatalf("verify status = %d", w.Code)
+	}
+	check("signup", &s.limits.ipNewPeople, 1)
+	check("guess", &s.limits.ipWrong, 1)
+	op, err := s.store.demoClaimOpForFlow(t.Context(), hashToken(start.Flow))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The proved flow can poll and select without a browser Origin.
+	for _, path := range []string{"/api/demo/claims/status", "/api/demo/claims/select"} {
+		method, body := "GET", ""
+		if strings.HasSuffix(path, "/select") {
+			method = "POST"
+			b, _ := json.Marshal(map[string]string{"flowToken": start.Flow, "accountId": op.Target.Sqid})
+			body = string(b)
+		}
+		r := httptest.NewRequest(method, s.cfg.Origin+path, strings.NewReader(body))
+		r.RemoteAddr = peer + ":1234"
+		r.Header.Set("Authorization", "Bearer "+start.Flow)
+		r.Header.Set("X-Forwarded-For", client)
+		r.Header.Set(edgeproof.Header, edgeproof.Sign(key, r.Host, client, time.Now()))
+		w := httptest.NewRecorder()
+		s.mux.ServeHTTP(w, r)
+		want := http.StatusAccepted
+		if w.Code != want {
+			t.Fatalf("%s status = %d", path, w.Code)
+		}
+		if strings.Contains(w.Body.String(), "console.example.com") {
+			t.Fatal("agent reply names console host")
 		}
 	}
 }

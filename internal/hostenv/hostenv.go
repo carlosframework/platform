@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/carlosframework/platform/internal/controlname"
+	"github.com/carlosframework/platform/internal/demo"
 	"regexp"
 	"slices"
 	"sort"
@@ -225,7 +226,21 @@ func Assemble(shared, regional map[string]string) (map[string]string, error) {
 	if missing := Missing(env); len(missing) > 0 {
 		return nil, fmt.Errorf("%w: %s", ErrMissing, strings.Join(missing, ", "))
 	}
+	if err := validateDemoAPIOrigins(env); err != nil {
+		return nil, err
+	}
 	return env, nil
+}
+
+func validateDemoAPIOrigins(env map[string]string) error {
+	site, console := env["CARLOS_DEMO_API_ORIGIN"], env["CARLOS_DEMO_API_CONSOLE_ORIGIN"]
+	if site == "" && console == "" {
+		return nil
+	}
+	if site == console || !demo.ValidAPIOrigin(site) || !demo.ValidAPIOrigin(console) {
+		return ErrValue
+	}
+	return nil
 }
 
 // Missing lists the Required variables env has no value for, sorted.

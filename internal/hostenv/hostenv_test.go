@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -468,6 +469,56 @@ func TestDemoAPIHostEnv(t *testing.T) {
 		for _, k := range []string{"CARLOS_DEMO_API_ORIGIN", "CARLOS_DEMO_API_CONSOLE_ORIGIN"} {
 			if got[k] != env[k] {
 				t.Errorf("round trip lost %s", k)
+			}
+		}
+	}
+}
+
+func TestDemoAPIOriginPair(t *testing.T) {
+	const siteKey, consoleKey = "CARLOS_DEMO_API_ORIGIN", "CARLOS_DEMO_API_CONSOLE_ORIGIN"
+	for _, group := range []bool{false, true} {
+		for _, layout := range []string{"regional", "shared", "split", "reverse"} {
+			for _, pair := range []struct {
+				name, site, console string
+				valid               bool
+			}{
+				{"disabled", "", "", true},
+				{"enabled", "https://example.com", "https://console.example.com", true},
+				{"siteOnly", "https://example.com", "", false},
+				{"consoleOnly", "", "https://console.example.com", false},
+				{"equal", "https://example.com", "https://example.com", false},
+				{"badSite", "http://example.com", "https://console.example.com", false},
+				{"badConsole", "https://example.com", "https://console.example.com/path", false},
+			} {
+				t.Run(fmt.Sprintf("group=%t/%s/%s", group, layout, pair.name), func(t *testing.T) {
+					c, regional := groupEnvFixture()
+					if !group {
+						regional = today()
+					}
+					shared := map[string]string{}
+					siteScope, consoleScope := regional, regional
+					if layout == "shared" || layout == "reverse" {
+						siteScope = shared
+					}
+					if layout == "shared" || layout == "split" {
+						consoleScope = shared
+					}
+					siteScope[siteKey], consoleScope[consoleKey] = pair.site, pair.console
+					var env map[string]string
+					var err error
+					if group {
+						env, err = AssembleGroup(shared, regional, c, "queue")
+					} else {
+						env, err = Assemble(shared, regional)
+					}
+					if pair.valid {
+						if err != nil || env[siteKey] != pair.site || env[consoleKey] != pair.console {
+							t.Fatalf("valid pair: %v", err)
+						}
+					} else if !errors.Is(err, ErrValue) || env != nil {
+						t.Fatalf("invalid pair: %v", err)
+					}
+				})
 			}
 		}
 	}

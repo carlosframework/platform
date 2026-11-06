@@ -123,6 +123,11 @@ func (s *Server) handleDemoClaimStart(w http.ResponseWriter, r *http.Request) {
 	if !s.requireDemoAPIProof(w, r) {
 		return
 	}
+	var ip string
+	if s.cfg.DemoAPIOrigin != "" {
+		// The body can outlive the proof; keep its admitted attribution.
+		ip = s.clientIP(r)
+	}
 	if !s.demoClaimGate(w, r) {
 		return
 	}
@@ -149,7 +154,9 @@ func (s *Server) handleDemoClaimStart(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	ip := s.clientIP(r)
+	if s.cfg.DemoAPIOrigin == "" {
+		ip = s.clientIP(r)
+	}
 	underCap := s.limits.submit(ip)
 	if s.keymailAddress(r.Context(), address, underCap) {
 		demoClaimReply(w, 200, map[string]any{"state": "browser_required", "claimUrl": s.cfg.Origin + "/demo/claim#" + fields["claimToken"]})
@@ -216,6 +223,11 @@ func (s *Server) handleDemoClaimVerify(w http.ResponseWriter, r *http.Request) {
 	if !s.requireDemoAPIProof(w, r) {
 		return
 	}
+	var ip string
+	if s.cfg.DemoAPIOrigin != "" {
+		// The body can outlive the proof; keep its admitted attribution.
+		ip = s.clientIP(r)
+	}
 	if !s.demoClaimGate(w, r) {
 		return
 	}
@@ -234,7 +246,9 @@ func (s *Server) handleDemoClaimVerify(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, 401, demoClaimBadProof)
 		return
 	}
-	ip := s.clientIP(r)
+	if s.cfg.DemoAPIOrigin == "" {
+		ip = s.clientIP(r)
+	}
 	done, ok := s.limits.reserveGuess(c.Address, ip)
 	if !ok {
 		jsonError(w, 401, demoClaimBadProof)

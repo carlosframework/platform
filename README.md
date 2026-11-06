@@ -659,9 +659,9 @@ Take down every existing Plan 1 demo through `carlos system demos takedown --hos
 <!-- DEMO-API-SITE-ROUTE: approved by delegation, Luna copy pass, 2026-11-05. -->
 #### Serve the demo API on the site origin
 
-The site can serve anonymous demo requests for create, update and status operations on its own hostname. The alias is off by default. Confirm that the site host is already claimed by the intended account before enabling it. Once the console setting is enabled, only operators can change that host's claim.
+The site host can serve demo requests for create, update, status and claim operations. The alias is off by default. Confirm that the site host is already claimed by the intended account before enabling it. Once the console setting is enabled, only operators can change that host's claim.
 
-Set `CARLOS_DEMO_API_ORIGIN` to the site's HTTPS origin and `CARLOS_DEMO_API_CONSOLE_ORIGIN` to the canonical `CONSOLE_ORIGIN`. Set both on every public ingress that can receive the site, including regions without a local console, and on the console's home edge. Both must be canonical HTTPS DNS origins without ports, paths, credentials, queries or fragments. They must differ. With valid, different values, setting both enables the alias. Setting only one, using an invalid value, or setting equal values prevents edge startup.
+Set `CARLOS_DEMO_API_ORIGIN` to the site's HTTPS origin and `CARLOS_DEMO_API_CONSOLE_ORIGIN` to the canonical `CONSOLE_ORIGIN`. Set both on every public ingress that can receive the site, including regions without a local console, and on the console's home edge. Both must be canonical HTTPS DNS origins without ports, paths, credentials, queries or fragments. They must differ. With valid, different values, setting both enables the alias. Setting only one, using a value that is not a valid origin, or setting equal values makes the host-env writer refuse the pair. An edge started with such values by another route also refuses to start.
 
 Deliver both settings through root-owned `/etc/carlos/host.env`. For group boxes, update the operator parameters in every participating region and use the existing `system host-env write --group` workflow without `--install`. Confirm replacement bootstrap releases recognize both names first. Fixed boxes keep their existing host.env workflow. Do not rewrite a fixed box with the group writer.
 
