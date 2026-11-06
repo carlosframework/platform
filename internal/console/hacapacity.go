@@ -204,6 +204,32 @@ func HADataStoreRegions(cfg Config) (map[string]HADataStore, error) {
 	return regions, nil
 }
 
+// provenGroupMember reports whether this generation proved ref a box its
+// region's group launched, in region (the record-vocabulary placement code,
+// "" for the home): ref's edges file was read within region's scope, its
+// signed identity verified, ref is haGroupReference of that identity's
+// account and instance, and no other file conflicts with it. The hostname
+// history's coverage check excuses only such a box's box: target (Paul's
+// ruling on #421, 2026-11-06); the caller checks the observation is
+// available.
+func (o *HACapacityObservation) provenGroupMember(region, ref string) bool {
+	if o == nil || o.config == nil {
+		return false
+	}
+	if region == "" {
+		region = o.config.home
+	}
+	if _, pinned := o.config.FixedBoxes[ref]; pinned {
+		return false // the operator declared it fixed
+	}
+	for _, f := range o.files {
+		if f.ref == ref {
+			return f.group && f.region == region && !f.malformed && f.identityCode == "" && f.instance != ""
+		}
+	}
+	return false
+}
+
 func haGroupReference(account, instance string) string {
 	sum := sha256.Sum256([]byte("carlos-box-ref-v1|" + account + "|" + instance))
 	return "g-" + hex.EncodeToString(sum[:])[:20]
@@ -248,6 +274,11 @@ type haCapacityFile struct {
 	instance     string
 	report       *status.Box
 	statusCode   string
+	// region is the configured region whose scope admitted the file, and
+	// group that its signed identity derives its reference
+	// (haGroupReference): set by observe, read by provenGroupMember.
+	region string
+	group  bool
 }
 
 // HACapacityObservation retains producer evidence. Its fields and collections

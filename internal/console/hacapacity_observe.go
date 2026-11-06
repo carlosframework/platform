@@ -424,6 +424,8 @@ func (o *haObserver) observe(ctx context.Context, start time.Time) *HACapacityOb
 			continue
 		}
 		f.instance = ev.Cloud.InstanceID
+		f.region = region
+		f.group = strings.HasPrefix(f.ref, "g-") && f.ref == haGroupReference(ev.Cloud.Account, f.instance)
 		instances[f.instance] = append(instances[f.instance], i)
 		if strings.HasPrefix(f.ref, "g-") && f.ref != haGroupReference(ev.Cloud.Account, f.instance) {
 			f.identityCode = "instance_conflict"

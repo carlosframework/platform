@@ -8,10 +8,12 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/carlosframework/platform/internal/alerting"
+	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/geo"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
@@ -221,7 +223,9 @@ func (s *Server) hostsTargetRefusal(ctx context.Context, region string) *doorRef
 // region's target set is fixed once recorded). A box added to a fleet
 // since is refused at its own door (addFleetBoxRecorded); a box that joins
 // a region does so from infra, so a create there is refused here until
-// the history is completed again. Targets that cannot be read refuse (S5).
+// the history is completed again, unless the HA capacity observation
+// proved it a group member (provenGroupTarget; its data bucket is still
+// checked). Targets that cannot be read refuse (S5).
 // It reads the edges files (one snapshot, which also names the place), or
 // the registry for a fleet, once per data-kind create while the history is
 // active.
@@ -258,6 +262,7 @@ func (s *Server) hostsCoverageRefusal(ctx context.Context, region string) *doorR
 		}
 		now, recorded = rosterRegions(snap)["region:"+region], st.RegionTargets
 		place = snapshotPlaceName(snap, region, s.homeRegionOut(region))
+		now = slices.DeleteFunc(now, func(t string) bool { return s.provenGroupTarget(snap, region, t) })
 	}
 	for _, t := range now {
 		if !slices.Contains(recorded, t) {
@@ -269,6 +274,30 @@ func (s *Server) hostsCoverageRefusal(ctx context.Context, region string) *doorR
 		}
 	}
 	return nil
+}
+
+// provenGroupTarget reports whether t is the box: target of a box the
+// current HA capacity observation proved its region's group launched
+// (provenGroupMember): such a box is not a target the history waits for
+// (Paul's ruling on #421, 2026-11-06). Every replacement mints a new
+// reference, and a group box starts from the launch template with a fresh
+// disk, is never restored onto (durability §3.1 item 3), and holds only
+// copies of state in its region's data bucket, which stays a target
+// checked here. No observation, or one that is stale, proves nothing. Every
+// file in snap naming the box must be the box's own (its key and box_id
+// are its reference), so another file cannot hide behind a proven name.
+func (s *Server) provenGroupTarget(snap edgesSnapshot, region, t string) bool {
+	ref, ok := strings.CutPrefix(t, "box:")
+	if !ok || !edgesfile.IsGroupReference(ref) {
+		return false
+	}
+	for _, f := range snap.Files {
+		if f.Box == ref && (f.Key != edgesfile.Key(ref) || f.BoxID != ref) {
+			return false
+		}
+	}
+	obs, ok := s.HACapacity()
+	return ok && obs.provenGroupMember(region, ref)
 }
 
 // snapshotPlaceName is a region's place name from the snapshot already
