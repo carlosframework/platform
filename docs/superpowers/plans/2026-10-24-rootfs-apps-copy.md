@@ -300,6 +300,12 @@ From the plan: Placeholders: `<app>` an app; `<fleet>` a fleet name; `<region>` 
 | RFS-4-C55 | docs/site/rootfs.md (fact, R11) | Memory is never writable and executable at once, unless the release is shipped with carlos ship --jit. A JIT compiler needs that: Node, Bun and Deno, the JVM, Ruby's YJIT and PHP's opcache JIT. Ruby, PHP and Python run well without one. | approved |
 | RFS-4-C56 | docs/site/rootfs.md | Network | approved |
 | RFS-4-C57 | docs/site/rootfs.md | An instance can reach public addresses, such as an object store or a managed database's public endpoint. It cannot reach a private address unless a system operator allows it for the app with carlos apps set --egress-allow, and it never reaches the box it runs on or the cloud's metadata service. | approved |
+| RFS-4-C148 | docs/site/rootfs.md (rails-guide-run-console) | Commands and consoles | approved |
+| RFS-4-C149 | docs/site/rootfs.md (rails-guide-run-console) | carlos run runs a one-off command on an instance: a data fix, a rake task, an artisan or manage.py command. It runs inside the instance's image, in web's working_dir, with web's environment and the same database. Its output comes back to your terminal, and carlos exits with the command's own status. | approved |
+| RFS-4-C150 | docs/site/rootfs.md (rails-guide-run-console) | A command with a slash in it, like bin/rails, is found from web's working_dir. A bare name, like php, is found along the image's PATH. Commands are not run through a shell, so for a pipe or a variable, run sh -c with the line in quotes. | approved |
+| RFS-4-C151 | docs/site/rootfs.md (rails-guide-run-console) | A console runs the same way, in a terminal session. Sessions are off until an owner turns them on for the app. Then carlos console starts the app's console process, and carlos run -it starts any other command, such as a shell. | approved |
+| RFS-4-C152 | docs/site/rootfs.md (rails-guide-run-console) | carlos ship fills in console when a release declares none: bin/rails console for Rails, php artisan tinker for Laravel and python manage.py shell for Django. Any other app declares its own in processes.json. | approved |
+| RFS-4-C153 | docs/site/rootfs.md (rails-guide-run-console) | A session can read and change everything the instance can. It ends after 30 minutes without a keystroke, and a deploy or a restart ends it too. [carlos run](/docs/cli#carlos-run) has the limits, the exit statuses and how to run commands from CI. | approved |
 | RFS-4-C58 | docs/site/rootfs.md | Deployments run for one customer | approved |
 | RFS-4-C59 | docs/site/rootfs.md | A deployment whose boxes all belong to one customer says so with CARLOS_DEPLOYMENT_SINGLE_TENANT=1, in the console's environment and in every box's host.env. A rootfs app can then run on any of its boxes, not only on a fleet. Leave it unset on a deployment that runs apps for other people. The console does not start if the value is anything but 0 or 1. | approved |
 | RFS-4-C60 | docs/site/rootfs.md | Dedicated pools do not count as a customer's own boxes yet, because nothing ties a pool to one account. On a deployment that runs apps for other people, a rootfs app cannot run in one. | approved |
@@ -347,7 +353,8 @@ From the plan: Placeholders: `<app>` an app; `<fleet>` a fleet name; `<region>` 
 | RFS-4-C97 | docs/site/rails.md | Create the app on your fleet, give it instances, a bucket and a secret key base. Then ship the image, promote it, and create the instance. | approved |
 | RFS-4-C98 | docs/site/rails.md | Ship before you create the instance. An app's first release makes it a rootfs app, and an instance takes that, and whether it hibernates, from the release when it is created. | approved |
 | RFS-4-C99 | docs/site/rails.md | The first start runs release, which migrates the empty database, then starts web, then the worker once web answers. carlos instances list shows the instance's runtime and its workers, and carlos logs shows all three processes. | approved |
-| RFS-4-C100 | docs/site/rails.md (fact, D8) | carlos run does not reach rootfs instances yet. | approved |
+| RFS-4-C100 | docs/site/rails.md (fact, D8; struck 2026-11-06: Plan 6 brought carlos run and sessions to rootfs instances, and RFS-4-C154 replaces it) | carlos run does not reach rootfs instances yet. | struck |
+| RFS-4-C154 | docs/site/rails.md (rails-guide-run-console) | To run a rake task or open a Rails console on an instance, see [Commands and consoles](/docs/rootfs#commands-and-consoles). | approved |
 | RFS-4-C101 | docs/site/rails.md | Deploys and migrations | approved |
 | RFS-4-C102 | docs/site/rails.md | A deploy starts the new web beside the old one and moves traffic once the new one answers. release runs first, from the new image, while the old version is still serving. So a migration has to work with the code that is already running: add a column, deploy, use it, and remove the old one in a later deploy. | approved |
 | RFS-4-C103 | docs/site/rails.md | When a migration cannot work that way, ship that release with --swap hold. The old version stops, release runs, and the new version starts. Requests wait for a few seconds while that happens. | approved |
@@ -593,6 +600,11 @@ were struck by the Plan 4 pre-flight (row 4.4).
 RFS-1-C15 is live until Plan 5 Task 2a strikes it (Astra R2 finding 5).
 RFS-3-C28 was struck on 2026-10-31 by Plan 6 Task 16 (runs reach fleet
 boxes, ruling R7); it was never built.
+RFS-4-C100 was struck on 2026-11-06 (rails-guide-run-console): Plan 6
+brought carlos run and terminal sessions to rootfs instances, so the line
+was wrong. RFS-4-C148 to C154 replace it with a Commands and consoles
+section on the Rootfs page and a pointer in the Rails guide; Paul approved
+all seven unchanged in his copy review on 2026-11-06.
 
 Recounted from the rows on 2026-10-30 (Plan 6 amendment, Astra R1 P2-7);
 the earlier counts had not followed Plans 1 and 4's later rows.
@@ -600,7 +612,7 @@ the earlier counts had not followed Plans 1 and 4's later rows.
 - Plan 1: 99 live, 0 struck, 99 rows
 - Plan 2: 12 live, 0 struck, 12 rows
 - Plan 3: 32 live, 3 struck, 35 rows
-- Plan 4: 144 live, 2 struck, 146 rows
+- Plan 4: 150 live, 3 struck, 153 rows (RFS-4-C100 struck and RFS-4-C148 to C154 added on 2026-11-06)
 - Plan 5: 44 live, 0 struck, 44 rows
 - Plan 6: 75 live, 0 struck, 75 rows (RFS-6-C47 revised and RFS-6-C65 added and approved on 2026-10-30; RFS-6-C66 to C75 added and approved on 2026-10-31)
-- Total: 406 live, 5 struck, 411 rows
+- Total: 412 live, 6 struck, 418 rows

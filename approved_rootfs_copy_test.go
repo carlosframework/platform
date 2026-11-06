@@ -96,6 +96,7 @@ var rootfsCopyIDs = []string{
 	"RFS-4-C89", "RFS-4-C90", "RFS-4-C91", "RFS-4-C92",
 	"RFS-4-C93", "RFS-4-C94", "RFS-4-C95", "RFS-4-C96",
 	"RFS-4-C97", "RFS-4-C98", "RFS-4-C99", "RFS-4-C100",
+	"RFS-4-C148", "RFS-4-C149", "RFS-4-C150", "RFS-4-C151", "RFS-4-C152", "RFS-4-C153", "RFS-4-C154",
 	"RFS-4-C101", "RFS-4-C102", "RFS-4-C103", "RFS-4-C104",
 	"RFS-4-C105", "RFS-4-C106", "RFS-4-C107", "RFS-4-C108",
 	"RFS-4-C109", "RFS-4-C110", "RFS-4-C111", "RFS-4-C112",
@@ -155,9 +156,11 @@ var rootfsCopyIDs = []string{
 // 4.4): Paul's Task 13 ruling refuses every rootfs place with RFS-3-C24, so
 // the plan's own place refusal was never built. RFS-3-C28 by Plan 6 Task 16
 // (2026-10-31): runs reach fleet boxes over the console's run door (ruling
-// R7), and RFS-6-C62 says so; it was never built. RFS-1-C15 is live until
+// R7), and RFS-6-C62 says so; it was never built. RFS-4-C100 on 2026-11-06
+// (rails-guide-run-console): Plan 6 brought carlos run to rootfs rows, and
+// RFS-4-C148 to C154 replace it. RFS-1-C15 is live until
 // Plan 5 Task 2a strikes it.
-var rootfsCopyStruck = []string{"RFS-3-C13", "RFS-3-C25", "RFS-3-C28", "RFS-4-C03", "RFS-4-C04"}
+var rootfsCopyStruck = []string{"RFS-3-C13", "RFS-3-C25", "RFS-3-C28", "RFS-4-C03", "RFS-4-C04", "RFS-4-C100"}
 
 // rootfsCopyStatuses are the statuses the deck may carry. struck is the
 // rootfs deck's own: a struck row is never reviewed, never built and never
@@ -251,12 +254,15 @@ var rootfsCopyBuilt = []string{
 	"RFS-4-C141", "RFS-4-C142", "RFS-4-C143", "RFS-4-C144", "RFS-4-C146",
 	// rootfs-default-home (2026-11-01): HOME is /tmp unless set (docs/site/rootfs.md)
 	"RFS-4-C147",
+	// rails-guide-run-console (2026-11-06): Commands and consoles on the
+	// Rootfs page and the Rails guide's pointer; RFS-4-C100 struck
+	"RFS-4-C148", "RFS-4-C149", "RFS-4-C150", "RFS-4-C151", "RFS-4-C152", "RFS-4-C153", "RFS-4-C154",
 	// Plan 4 Task 9: the Rails guide, the Laravel and Django notes, and the Guides nav (docs/site/rails.md, laravel-and-django.md, nav.json)
 	"RFS-4-C63", "RFS-4-C64", "RFS-4-C65", "RFS-4-C66", "RFS-4-C67", "RFS-4-C68", "RFS-4-C69", "RFS-4-C70",
 	"RFS-4-C71", "RFS-4-C72", "RFS-4-C73", "RFS-4-C74", "RFS-4-C75", "RFS-4-C76", "RFS-4-C77", "RFS-4-C78",
 	"RFS-4-C79", "RFS-4-C80", "RFS-4-C81", "RFS-4-C82", "RFS-4-C83", "RFS-4-C84", "RFS-4-C85", "RFS-4-C86",
 	"RFS-4-C87", "RFS-4-C88", "RFS-4-C89", "RFS-4-C90", "RFS-4-C91", "RFS-4-C92", "RFS-4-C93", "RFS-4-C94",
-	"RFS-4-C95", "RFS-4-C96", "RFS-4-C97", "RFS-4-C98", "RFS-4-C99", "RFS-4-C100", "RFS-4-C101", "RFS-4-C102",
+	"RFS-4-C95", "RFS-4-C96", "RFS-4-C97", "RFS-4-C98", "RFS-4-C99", "RFS-4-C101", "RFS-4-C102",
 	"RFS-4-C103", "RFS-4-C104", "RFS-4-C105", "RFS-4-C106", "RFS-4-C107", "RFS-4-C108", "RFS-4-C109", "RFS-4-C110",
 	"RFS-4-C111", "RFS-4-C112", "RFS-4-C113", "RFS-4-C114", "RFS-4-C115", "RFS-4-C116", "RFS-4-C117", "RFS-4-C118",
 	"RFS-4-C119", "RFS-4-C120", "RFS-4-C121", "RFS-4-C122", "RFS-4-C123", "RFS-4-C124", "RFS-4-C125", "RFS-4-C126",

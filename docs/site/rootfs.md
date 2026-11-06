@@ -73,6 +73,30 @@ carlos ship --check warns when a process runs Node, Bun or Deno and the release 
 
 An instance can reach public addresses, such as an object store or a managed database's public endpoint. It cannot reach a private address unless a system operator allows it for the app with carlos apps set --egress-allow, and it never reaches the box it runs on or the cloud's metadata service.
 
+## Commands and consoles
+
+carlos run runs a one-off command on an instance: a data fix, a rake task, an artisan or manage.py command. It runs inside the instance's image, in web's working_dir, with web's environment and the same database. Its output comes back to your terminal, and carlos exits with the command's own status.
+
+```sh
+carlos run --app shop --instance shop.example.com -- bin/rails db:seed
+carlos run --app shop --instance shop.example.com -- php artisan cache:clear
+carlos run --app shop --instance shop.example.com -- python manage.py clearsessions
+```
+
+A command with a slash in it, like bin/rails, is found from web's working_dir. A bare name, like php, is found along the image's PATH. Commands are not run through a shell, so for a pipe or a variable, run sh -c with the line in quotes.
+
+A console runs the same way, in a terminal session. Sessions are off until an owner turns them on for the app. Then carlos console starts the app's console process, and carlos run -it starts any other command, such as a shell.
+
+```sh
+carlos apps set shop --interactive on
+carlos console --app shop --instance shop.example.com
+carlos run -it --app shop --instance shop.example.com -- sh
+```
+
+carlos ship fills in console when a release declares none: bin/rails console for Rails, php artisan tinker for Laravel and python manage.py shell for Django. Any other app declares its own in processes.json.
+
+A session can read and change everything the instance can. It ends after 30 minutes without a keystroke, and a deploy or a restart ends it too. [carlos run](/docs/cli#carlos-run) has the limits, the exit statuses and how to run commands from CI.
+
 ## Deployments run for one customer
 
 A deployment whose boxes all belong to one customer says so with CARLOS_DEPLOYMENT_SINGLE_TENANT=1, in the console's environment and in every box's host.env. A rootfs app can then run on any of its boxes, not only on a fleet. Leave it unset on a deployment that runs apps for other people. The console does not start if the value is anything but 0 or 1.

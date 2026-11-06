@@ -188,7 +188,11 @@ carlos logs --app shop -f
 
 If `carlos secrets set` or `carlos store create` says the fleet has no secrets key, register it with `carlos fleets secrets-key <fleet> <pubkey>` and run the command again. If `carlos instances list` shows a config refusal, its REASON column says what to do.
 
-carlos run does not reach rootfs instances yet.
+To run a rake task or open a Rails console on an instance, see [Commands and consoles](/docs/rootfs#commands-and-consoles).
+
+```sh
+carlos run --app shop --instance shop.k3x.example.com -- bin/rails db:seed
+```
 
 ## Deploys and migrations
 
