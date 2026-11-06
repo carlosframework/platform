@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"sort"
@@ -44,19 +45,27 @@ func (s *Server) claimBoundary(at string) error {
 }
 
 func (s *Server) demoClaimCapabilitiesReady(ctx context.Context, op claimOp) error {
+	_, err := s.demoClaimCapabilityGates(ctx, op)
+	return err
+}
+
+func (s *Server) demoClaimCapabilityGates(ctx context.Context, op claimOp) (demoClaimGates, error) {
+	var gates demoClaimGates
 	found := false
 	for _, p := range s.demoEligiblePeers() {
 		if p.box() == op.SourceBox && p.ready.ClaimCapability == democlaim.Capability && p.ready.MovedCapability == democlaim.MovedCapability {
 			found = true
 		}
 	}
-	if !found {
-		return errors.New(demoClaimUnavailable)
+	gates.check("worker-peer", found)
+	if err := gates.err(); err != nil {
+		return gates, err
 	}
-	if err := s.demoClaimSeedReady(ctx, op.Target.Region); err != nil {
-		return err
+	gates = s.demoClaimSeedGates(ctx, op.Target.Region)
+	if err := gates.err(); err != nil {
+		return gates, err
 	}
-	return s.demoClaimMovedReady(ctx)
+	return s.demoClaimMovedGates(ctx)
 }
 
 // The operation mutex serializes pickup, upload, abort and recovery. It is
@@ -102,8 +111,8 @@ func (s *Server) advanceDemoClaimLocked(ctx context.Context, id string) error {
 			if !s.demoClaimEnabled() {
 				return s.beginDemoClaimAbort(ctx, op, "disabled")
 			}
-			if err = s.demoClaimCapabilitiesReady(ctx, op); err != nil {
-				return s.beginDemoClaimAbort(ctx, op, "capability")
+			if gates, err := s.demoClaimCapabilityGates(ctx, op); err != nil {
+				return s.beginDemoClaimAbort(ctx, op, "capability", gates...)
 			}
 			if err = s.pinDemoClaim(ctx, &op); err != nil {
 				return s.beginDemoClaimAbort(ctx, op, "source_unready")
@@ -773,7 +782,7 @@ func (s *Server) abortDemoClaimLocked(ctx context.Context, id, reason string) er
 		return s.beginDemoClaimAbort(ctx, op, reason)
 	})
 }
-func (s *Server) beginDemoClaimAbort(ctx context.Context, op claimOp, reason string) error {
+func (s *Server) beginDemoClaimAbort(ctx context.Context, op claimOp, reason string, gates ...string) error {
 	if op.Phase == "committed" || op.Phase == "done" {
 		return ErrDemoToken
 	}
@@ -796,6 +805,9 @@ func (s *Server) beginDemoClaimAbort(ctx context.Context, op claimOp, reason str
 	}
 	if err = tx.Commit(); err != nil {
 		return err
+	}
+	if op.Phase == "reserved" && reason == "capability" {
+		log.Printf("console: demo claim capability: refusing: %s", demoClaimGates(gates).names())
 	}
 	op.Phase = "aborting"
 	return s.continueDemoClaimAbort(ctx, op)

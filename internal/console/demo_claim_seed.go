@@ -34,40 +34,53 @@ func (s *Server) demoClaimVerifyToken(id string) (string, error) {
 // Admission requires every ingress reader as well as every destination.
 // Protocol 2's existing seeds floor excludes an older rollback binary.
 func (s *Server) demoClaimSeedReady(ctx context.Context, region string) error {
-	refuse := func() error { return errors.New(demoClaimUnavailable) }
-	if s.cfg.HostClaim || s.store.claimGated() || s.cfg.Releases == nil || region != s.cfg.Region || s.haRegion(region) {
-		return refuse()
+	return s.demoClaimSeedGates(ctx, region).err()
+}
+
+func (s *Server) demoClaimSeedGates(ctx context.Context, region string) demoClaimGates {
+	var gates demoClaimGates
+	gates.check("host-claim", !s.cfg.HostClaim)
+	gates.check("claim-gated", s.store == nil || !s.store.claimGated())
+	gates.check("releases", s.cfg.Releases != nil)
+	gates.check("seed-region", region == s.cfg.Region)
+	gates.check("ha-region", !s.haCreate(region, ""))
+	if s.cfg.Releases == nil {
+		return gates
 	}
-	if ref := s.seedRegionReadyForEdges(ctx, region, false, demoClaimEdge); ref != nil {
-		return refuse()
-	}
+	gates.check("seed-region", s.seedRegionReadyForEdges(ctx, region, false, demoClaimEdge) == nil)
 	floor, err := seeds.ReadFloor(ctx, s.cfg.Releases)
-	if err != nil || floor == nil || floor.Min < seeds.DemoClaimProtocol {
-		return refuse()
+	gates.check("seed-floor", err == nil && floor != nil && floor.Min >= seeds.DemoClaimProtocol)
+	if floor != nil {
+		ok, err := seeds.ReleaseAtOrAbove(floor.MinRelease, floor.MinRelease)
+		gates.check("seed-floor-release", ok && err == nil)
 	}
 	snap, err := s.liveEdges(ctx)
-	if err != nil || !snap.EvidenceComplete() || len(snap.Files) == 0 {
-		return refuse()
-	}
-	counted := 0
+	gates.check("edges-evidence", err == nil && snap.EvidenceComplete() && len(snap.Files) != 0)
+	counted, inRegion := 0, 0
 	for _, f := range snap.Files {
 		if !demoClaimEdge(f) {
 			continue
 		}
 		counted++
-		if !slices.Contains(f.Capabilities, seeds.DemoClaimCapability) || f.SeedsProtocol < seeds.DemoClaimProtocol ||
-			f.SeedsFloorMinRelease != floor.MinRelease || (f.PrevRelease != "none" && f.PrevSeedsAllowedFor != floor.MinRelease) ||
-			((f.SeedsFloorState != "" || f.SeedsFloorGeneration != 0) && (f.SeedsFloorState != "accepted" || f.SeedsFloorGeneration == 0)) {
-			return refuse()
+		if s.homeRegionIn(f.Placement) == s.homeRegionIn(region) {
+			inRegion++
+			if floor != nil {
+				gates.check("seed-floor-protocol", f.SeedsProtocol >= max(seeds.RequiredProtocol, floor.Min))
+			}
+			gates.check("edge-moves-floor:"+f.Box, (f.MovesFloorState == "" && f.MovesFloorGeneration == 0) || (f.SeedsFloorState == "accepted" && f.SeedsFloorGeneration != 0))
 		}
+		gates.check("edge-capability:"+f.Box, slices.Contains(f.Capabilities, seeds.DemoClaimCapability))
+		gates.check("edge-protocol:"+f.Box, f.SeedsProtocol >= seeds.DemoClaimProtocol)
+		if floor != nil {
+			gates.check("edge-floor:"+f.Box, f.SeedsFloorMinRelease == floor.MinRelease)
+			gates.check("edge-prev:"+f.Box, f.PrevRelease == "none" || f.PrevSeedsAllowedFor == floor.MinRelease)
+		}
+		gates.check("edge-floor-state:"+f.Box, (f.SeedsFloorState == "" && f.SeedsFloorGeneration == 0) || (f.SeedsFloorState == "accepted" && f.SeedsFloorGeneration != 0))
 	}
-	if counted == 0 {
-		return refuse()
-	}
+	gates.check("no-shared-edges", counted != 0)
+	gates.check("seed-region-edges", inRegion != 0)
 	boxes, err := status.LoadBoxes(ctx, s.cfg.Releases)
-	if err != nil {
-		return refuse()
-	}
+	gates.check("box-status", err == nil)
 	byLabel := map[string]status.Box{}
 	dup := map[string]bool{}
 	for _, b := range boxes {
@@ -81,14 +94,16 @@ func (s *Server) demoClaimSeedReady(ctx context.Context, region string) error {
 			continue
 		}
 		b, ok := byLabel[f.Box]
-		if !ok || dup[f.Box] || status.BoxStale(b, time.Now(), status.SnapshotPeriod) || b.Metrics == nil || !slices.Contains(b.Metrics.Capabilities, seeds.DemoClaimCapability) {
-			return refuse()
-		}
-		if s.homeRegionIn(f.Placement) == s.homeRegionIn(region) && b.Metrics.Platform != "linux-arm64" {
-			return refuse()
+		gates.check("box-status:"+f.Box, ok && !dup[f.Box] && !status.BoxStale(b, time.Now(), status.SnapshotPeriod) && b.Metrics != nil && slices.Contains(b.Metrics.Capabilities, seeds.DemoClaimCapability))
+		if s.homeRegionIn(f.Placement) == s.homeRegionIn(region) {
+			gates.check("box-layout:"+f.Box, b.Metrics != nil && b.Metrics.Layout != nil && b.Metrics.Layout.Mode == "nested")
+			if b.Metrics != nil {
+				gates.check("box-claim-control:"+f.Box, !b.Metrics.HostClaimEnabled)
+				gates.check("box-platform:"+f.Box, b.Metrics.Platform == "linux-arm64")
+			}
 		}
 	}
-	return nil
+	return gates
 }
 
 // Call while holding the app lock. Stored identity, not a caller's target,

@@ -26,13 +26,23 @@ type demoMovedCache struct {
 }
 
 func (s *Server) demoClaimMovedReady(ctx context.Context) error {
-	snap, err := s.liveEdges(ctx)
-	if err != nil || !snap.EvidenceComplete() || len(snap.Files) == 0 {
-		return errors.New(demoClaimUnavailable)
+	_, err := s.demoClaimMovedGates(ctx)
+	return err
+}
+
+func (s *Server) demoClaimMovedGates(ctx context.Context) (demoClaimGates, error) {
+	var gates demoClaimGates
+	gates.check("releases", s.cfg.Releases != nil)
+	if s.cfg.Releases == nil {
+		return gates, gates.err()
 	}
+	snap, err := s.liveEdges(ctx)
+	gates.check("edges-evidence", err == nil && snap.EvidenceComplete() && len(snap.Files) != 0)
+	firstErr := gates.err()
 	boxes, err := status.LoadBoxes(ctx, s.cfg.Releases)
-	if err != nil {
-		return err
+	gates.check("box-status", err == nil)
+	if firstErr == nil {
+		firstErr = err
 	}
 	capable := map[string]bool{}
 	seen := map[string]bool{}
@@ -50,14 +60,14 @@ func (s *Server) demoClaimMovedReady(ctx context.Context) error {
 			continue
 		}
 		counted++
-		if !capable[f.Box] || !slices.Contains(f.Capabilities, democlaim.MovedCapability) {
-			return errors.New(demoClaimUnavailable)
-		}
+		gates.check("moved-box:"+f.Box, capable[f.Box])
+		gates.check("moved-edge:"+f.Box, slices.Contains(f.Capabilities, democlaim.MovedCapability))
 	}
-	if counted == 0 {
-		return errors.New(demoClaimUnavailable)
+	gates.check("no-shared-edges", counted != 0)
+	if firstErr != nil {
+		return gates, firstErr
 	}
-	return nil
+	return gates, gates.err()
 }
 
 // Pending operations reserve their eventual wire size in the same writer

@@ -139,7 +139,7 @@ func (s *Server) reserveDemoClaim(ctx context.Context, f claimFlow, acct *Accoun
 	}
 	region, source := s.resolveNewAppRegion(ctx, rq, false)
 	// Never silently replace an incompatible normal placement with the home.
-	if region != s.cfg.Region || s.haRegion(region) || s.cfg.HostClaim || s.cfg.AppsDomain == "" {
+	if region != s.cfg.Region || s.haCreate(region, "") || s.cfg.HostClaim || s.cfg.AppsDomain == "" {
 		return claimOp{}, errDemoClaimPlacement
 	}
 	if err = s.roomIn(ctx, region, ""); err != nil {

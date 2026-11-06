@@ -1007,7 +1007,7 @@ type Server struct {
 	demoTransport   http.RoundTripper
 
 	demoAdmission      demoAdmissionCache
-	demoClaimAdmission demoAdmissionCache
+	demoClaimAdmission demoClaimAdmissionCache
 	demoStatus         demoStatusLimiter
 	demoControlMu      sync.RWMutex
 	demoStopMu         sync.Mutex
