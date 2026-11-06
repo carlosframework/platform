@@ -78,3 +78,34 @@ func TestNavNamingAMissingPageFails(t *testing.T) {
 		t.Fatal("Load succeeded on a nav.json naming a page that does not exist")
 	}
 }
+
+// specSections is the docs site's section order (spec
+// docs/superpowers/specs/2026-11-06-docs-site-design.md §5). A section may
+// be missing until its first page lands, but never empty and never out of
+// order.
+var specSections = []string{"Start here", "Tutorials", "Guides", "Operating a deployment", "CLI reference", "API reference"}
+
+func TestNavSectionsInSpecOrder(t *testing.T) {
+	site, err := Load(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := 0
+	for _, sec := range site.Sections {
+		at := -1
+		for i := next; i < len(specSections); i++ {
+			if specSections[i] == sec.Title {
+				at = i
+				break
+			}
+		}
+		if at < 0 {
+			t.Errorf("section %q is not one of %q, or is out of order", sec.Title, specSections)
+			continue
+		}
+		next = at + 1
+		if len(sec.Pages) == 0 {
+			t.Errorf("section %q is empty", sec.Title)
+		}
+	}
+}

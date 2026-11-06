@@ -24,6 +24,8 @@ var knownFenceLangs = map[string]bool{
 	// word (rails_sample_test.go holds it to that), and the Laravel notes
 	// show the one line of config/database.php that differs.
 	"dockerfile": true, "ruby": true, "php": true,
+	// Rendered as figures by the website; gated by CheckDiagrams.
+	"diagram": true, "stepper": true,
 }
 
 func TestFenceLanguagesAreDeclared(t *testing.T) {

@@ -1,7 +1,7 @@
 {
   "sections": [
     {
-      "title": "Guides",
+      "title": "Tutorials",
       "pages": [
         {
           "slug": "rails",
@@ -16,22 +16,12 @@
       ]
     },
     {
-      "title": "Reference",
+      "title": "Guides",
       "pages": [
-        {
-          "slug": "cli",
-          "label": "The CLI",
-          "blurb": "Every carlos command, grouped by whether you are shipping an app, running a deployment, or on a box."
-        },
         {
           "slug": "rootfs",
           "label": "Rootfs apps",
           "blurb": "What a rootfs app's image is started with, what it can write, and where it may run."
-        },
-        {
-          "slug": "scan-callbacks",
-          "label": "Receiving scan results",
-          "blurb": "Ask for one object to be scanned, read the verdict, and verify the callback that tells you it is done."
         },
         {
           "slug": "pdfs",
@@ -39,9 +29,9 @@
           "blurb": "Render an invoice, attach it to an email, and use Gotenberg from your app."
         },
         {
-          "slug": "plans",
-          "label": "Plans",
-          "blurb": "Give accounts limits, packs and sponsorship. Plans stay off until you configure a catalog."
+          "slug": "scan-callbacks",
+          "label": "Receiving scan results",
+          "blurb": "Ask for one object to be scanned, read the verdict, and verify the callback that tells you it is done."
         },
         {
           "slug": "domains-buying",
@@ -52,6 +42,31 @@
           "slug": "rate-limits",
           "label": "Rate limits",
           "blurb": "Stop one visitor taking over an instance, set limits per instance, and roll them out safely."
+        },
+        {
+          "slug": "plans",
+          "label": "Plans",
+          "blurb": "Give accounts limits, packs and sponsorship. Plans stay off until you configure a catalog."
+        }
+      ]
+    },
+    {
+      "title": "CLI reference",
+      "pages": [
+        {
+          "slug": "cli",
+          "label": "The CLI",
+          "blurb": "Every carlos command, grouped by whether you are shipping an app, running a deployment, or on a box."
+        }
+      ]
+    },
+    {
+      "title": "API reference",
+      "pages": [
+        {
+          "slug": "api",
+          "label": "API reference",
+          "blurb": "The public API is not available yet. Use the CLI for now."
         }
       ]
     }
