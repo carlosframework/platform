@@ -1,0 +1,24 @@
+:root { color-scheme: light dark; }
+* { box-sizing: border-box; }
+body { margin: 0; background: #fbfbfd; color: #14161b; font: 400 1.02rem/1.55 system-ui, sans-serif; }
+.moved { min-height: 100vh; display: grid; align-content: center; padding: 2.5rem clamp(1.25rem, 6vw, 3rem); }
+.moved-in { max-width: 30rem; margin: 0 auto; width: 100%; min-width: 0; }
+.arrow { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 0.6rem; margin: 0 0 1.75rem; font: 400 0.82rem/1.35 ui-monospace, monospace; }
+.arrow del { color: #6b7080; text-align: right; overflow-wrap: anywhere; }
+.arrow span { overflow-wrap: anywhere; }
+.arrow svg { width: 22px; height: 22px; fill: none; stroke: #6f2c65; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+h1 { font-size: clamp(1.7rem, 7vw, 2.3rem); line-height: 1.12; letter-spacing: -0.02em; margin: 0 0 1.5rem; }
+p { margin: 0 0 1.25rem; color: #4a5060; }
+.go { display: flex; align-items: center; justify-content: center; min-height: 52px; padding: 0.75rem; border-radius: 10px; background: #14161b; color: #fff; font-weight: 650; text-decoration: none; margin: 0 0 1rem; }
+.go:focus-visible { outline: 3px solid #6f2c65; outline-offset: 3px; }
+.addr { font: 400 0.85rem/1.4 ui-monospace, monospace; text-align: center; overflow-wrap: anywhere; color: #6b7080; margin: 0 0 2rem; }
+.until { font-size: 0.88rem; border-top: 1px solid #e3e4ea; padding-top: 1rem; }
+@media (prefers-color-scheme: dark) {
+  body { background: #0c0d10; color: #e9ebf0; }
+  .arrow del, .addr { color: #9097a6; }
+  .arrow svg { stroke: #d7a0cd; }
+  p { color: #b0b6c3; }
+  .go { background: #e9ebf0; color: #0c0d10; }
+  .go:focus-visible { outline-color: #d7a0cd; }
+  .until { border-color: #23252b; }
+}

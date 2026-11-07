@@ -552,7 +552,7 @@ func (e *Edge) demoProxy(p *httputil.ReverseProxy, rt registry.Route) *httputil.
 			base = http.DefaultTransport
 		}
 		if _, wrapped := base.(demoBannerTransport); !wrapped {
-			cp.Transport = demoBannerTransport{base: base, host: rt.Host, reportOrigin: e.demoReportOrigin}
+			cp.Transport = demoBannerTransport{base: base, host: rt.Host, reportOrigin: e.demoReportOrigin, expiresAt: rt.DemoExpiresAt}
 		}
 	}
 	return &cp

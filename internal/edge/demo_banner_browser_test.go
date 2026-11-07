@@ -196,22 +196,24 @@ func TestDemoBannerBrowser(t *testing.T) {
 	}
 	navigate("/?foreign=" + url.QueryEscape(foreign.URL))
 	cdp.check(`document.querySelectorAll('#carlos-demo-warning').length===1 && document.querySelectorAll('link[href="/.carlos/demo/banner.css"]').length===1`)
-	cdp.check(`document.querySelector('#carlos-demo-warning').textContent.includes(` + demoJSON(demoCopy["DEMO-BANNER"]) + `) && getComputedStyle(document.querySelector('#carlos-demo-warning')).position==='fixed'`)
+	cdp.check(`document.querySelector('#carlos-demo-warning').textContent.includes(` + demoJSON(strings.TrimSuffix(demoUXCopy["BANNER-UX-01"], " {hours} h left")) + `) && getComputedStyle(document.querySelector('#carlos-demo-warning')).position==='sticky'`)
 	cdp.check(`window.externalRan===true && window.inlineRan!==true && document.querySelector('#fetched').textContent==='shop' && document.cookie.includes('shop_script=1') && document.cookie.includes('shop_server=1')`)
 	cdp.check(`document.querySelector('#carlos-demo-warning a').href==='https://console.example.com/demo/report?host=` + rt.Host + `' && document.querySelector('#carlos-demo-warning a').rel==='noopener noreferrer'`)
-	t.Log("Chromium DOM: one fixed warning and stylesheet; external same-origin script, self fetch, server cookie and script cookie work; inline script did not run; report URL contains only canonical host.")
+	t.Log("Chromium DOM: one sticky warning and stylesheet; external same-origin script, self fetch, server cookie and script cookie work; inline script did not run; report URL contains only canonical host.")
 	cdp.eval(`document.querySelector('#self-form').submit(); true`)
 	cdp.wait(`location.pathname==='/shop' && window.demoReady===true && document.querySelector('#count').textContent==='1'`)
 	t.Log("Chromium form: same-origin POST succeeded; SQLite count is 1.")
 	cdp.eval(`document.querySelector('#deep').click(); true`)
 	cdp.wait(`location.pathname==='/shop/deep' && window.demoReady===true && !!document.querySelector('#carlos-demo-warning')`)
 	navigate("/shop/direct?foreign=" + url.QueryEscape(foreign.URL))
+	cdp.eval(`document.querySelector("#carlos-demo-warning").open=true; true`)
 	// At a 320px viewport, doubling CSS pixel sizes exercises 200% zoom's
 	// reflow rather than merely enlarging a screenshot with pinch zoom.
 	cdp.call("Emulation.setDeviceMetricsOverride", map[string]any{"width": 320, "height": 900, "deviceScaleFactor": 1, "mobile": true})
 	for _, zoom := range []int{1, 2} {
 		cdp.eval(fmt.Sprintf("document.documentElement.style.zoom=%d; true", zoom))
-		cdp.check(`(()=>{const b=document.querySelector('#carlos-demo-warning'),a=b.querySelector('a'),r=b.getBoundingClientRect(),q=a.getBoundingClientRect();return r.left>=0 && r.right<=innerWidth+1 && q.left>=r.left && q.right<=r.right+1 && q.bottom<=r.bottom+1 && document.querySelector('main').getBoundingClientRect().top>=r.bottom && r.height>0 && getComputedStyle(b).fontSize==='16px'})()`)
+		t.Logf("Zoom geometry: %s", cdp.eval(`(()=>{const b=document.querySelector("#carlos-demo-warning");return {banner:b.getBoundingClientRect().toJSON(),link:b.querySelector("a").getBoundingClientRect().toJSON(),main:document.querySelector("main").getBoundingClientRect().toJSON()}})()`))
+		cdp.check(`(()=>{const b=document.querySelector('#carlos-demo-warning'),a=b.querySelector('a'),r=b.getBoundingClientRect(),q=a.getBoundingClientRect();return r.left>=0 && r.right<=innerWidth+1 && q.left>=r.left && q.right<=r.right+1 && q.bottom<=r.bottom+1 && document.querySelector('main').getBoundingClientRect().top>=r.bottom && r.height>0 && getComputedStyle(b).fontSize==='14.72px'})()`)
 		t.Logf("Chromium layout: 320px width, %d%% CSS zoom, banner and report link fit; geometry=%s", zoom*100, cdp.eval(`(()=>{const r=document.querySelector('#carlos-demo-warning').getBoundingClientRect();return {width:r.width,height:r.height,viewport:innerWidth,zoom:document.documentElement.style.zoom}})()`))
 	}
 	cdp.eval(`document.documentElement.style.zoom=1; true`)
@@ -287,9 +289,10 @@ func demoBrowserProcess(t *testing.T, cmd *exec.Cmd, logPath string) {
 }
 
 type demoCDP struct {
-	t  *testing.T
-	ws *websocket.Conn
-	id int
+	t        *testing.T
+	ws       *websocket.Conn
+	id       int
+	security []string
 }
 
 func (c *demoCDP) call(method string, params any) json.RawMessage {
@@ -301,12 +304,19 @@ func (c *demoCDP) call(method string, params any) json.RawMessage {
 	}
 	for {
 		var msg struct {
+			Method string `json:"method"`
+			Params struct {
+				Entry struct{ Source, Text string } `json:"entry"`
+			} `json:"params"`
 			ID     int             `json:"id"`
 			Result json.RawMessage `json:"result"`
 			Error  json.RawMessage `json:"error"`
 		}
 		if err := websocket.JSON.Receive(c.ws, &msg); err != nil {
 			c.t.Fatal(err)
+		}
+		if msg.Method == "Log.entryAdded" && msg.Params.Entry.Source == "security" && (strings.Contains(msg.Params.Entry.Text, "Content Security Policy") || strings.Contains(msg.Params.Entry.Text, "Content-Security-Policy") || strings.Contains(msg.Params.Entry.Text, "Blocked script execution")) {
+			c.security = append(c.security, msg.Params.Entry.Text)
 		}
 		if msg.ID == c.id {
 			if len(msg.Error) > 0 {

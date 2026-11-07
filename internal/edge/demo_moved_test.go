@@ -120,7 +120,7 @@ func TestDemoMovedExpiry(t *testing.T) {
 
 func TestDemoMovedEscapedLink(t *testing.T) {
 	var out bytes.Buffer
-	if err := movedPage.Execute(&out, struct{ Title, Body, Host, Link string }{"<title>", "<body>", `shop.example.com" onclick="alert(1)`, "<link>"}); err != nil {
+	if err := movedPage.Execute(&out, demoMovedView{Title: "<title>", OldHost: "<old>", Host: `shop.example.com" onclick="alert(1)`, Link: "<link>", Until: "<until>"}); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(out.String(), ` onclick="`) || strings.Contains(out.String(), "<title><title>") || strings.Contains(out.String(), "<body><main><h1><title>") {
