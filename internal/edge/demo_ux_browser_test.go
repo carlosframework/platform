@@ -70,7 +70,7 @@ func TestDemoUXBrowser(t *testing.T) {
 						cdp.check(`document.documentElement.scrollWidth<=innerWidth`)
 						demoUXScreenshot(t, cdp, fmt.Sprintf("moved-%d-%s-%s", width, theme, motion))
 					} else {
-						cdp.check(`document.querySelector('#carlos-demo-warning').open===false && getComputedStyle(document.querySelector('#carlos-demo-warning summary')).display==='flex'`)
+						cdp.check(`document.querySelector('#carlos-demo-warning').open===false && document.querySelector('#carlos-demo-warning summary').getBoundingClientRect().height>=44`)
 						cdp.check(`(()=>{const b=document.querySelector('#carlos-demo-warning'), r=b.getBoundingClientRect();return r.height<=90 && document.querySelector('main').getBoundingClientRect().top>=r.bottom && document.documentElement.scrollWidth<=innerWidth})()`)
 						if page == "plain" {
 							demoUXScreenshot(t, cdp, fmt.Sprintf("banner-closed-%d-%s-%s", width, theme, motion))

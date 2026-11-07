@@ -84,11 +84,40 @@
   const clock = claim.querySelector("time[datetime]");
   if (clock) {
     const expiry = Date.parse(clock.dateTime);
-    const timer = setInterval(() => {
-      if (claim.dataset.state === "claimed") { clearInterval(timer); return; }
-      const seconds = Math.max(0, Math.floor((expiry - Date.now()) / 1000));
-      if (Number.isFinite(seconds)) clock.textContent = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60].map(n => String(n).padStart(2, "0")).join(":");
-    }, 1000);
+    const visible = clock.querySelector("[aria-hidden]");
+    const accessible = clock.querySelector(".claim-sr-only");
+    const unit = (n, name) => `${n} ${name}${n === 1 ? "" : "s"}`;
+    const tick = () => {
+      if (claim.dataset.state === "claimed") return;
+      const remaining = expiry - Date.now();
+      if (!Number.isFinite(remaining)) return;
+      const seconds = Math.max(0, Math.floor(remaining / 1000));
+      const h = Math.floor(seconds / 3600), m = Math.floor(seconds / 60) % 60, s = seconds % 60;
+      let words, spoken;
+      if (seconds <= 0) {
+        words = spoken = "Expired";
+      } else if (seconds >= 3600) {
+        words = `${h} h ${m} m left`;
+        spoken = `${unit(h, "hour")} ${unit(m, "minute")} left`;
+      } else if (seconds >= 300) {
+        words = `${m} min left`;
+        spoken = `${unit(m, "minute")} left`;
+      } else if (seconds >= 60) {
+        words = `${m} min ${s} s left`;
+        spoken = `${unit(m, "minute")} ${unit(s, "second")} left`;
+      } else {
+        words = `${s} s left`;
+        spoken = `${unit(s, "second")} left`;
+      }
+      visible.textContent = words;
+      accessible.textContent = spoken;
+      if (seconds <= 0) return;
+      // Floor changes just after the remaining minute/second boundary.
+      // Recalculate from the deadline after throttled or delayed callbacks.
+      const interval = seconds >= 300 ? 60000 : 1000;
+      setTimeout(tick, remaining % interval + 1);
+    };
+    tick();
   }
   const progress = document.getElementById("claim-progress");
   if (progress && !token) {

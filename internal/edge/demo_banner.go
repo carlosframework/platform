@@ -7,7 +7,6 @@ import (
 	"errors"
 	stdhtml "html"
 	"io"
-	"math"
 	"mime"
 	"net/http"
 	"net/url"
@@ -33,12 +32,12 @@ func demoBannerMarkup(host, reportOrigin string, expiresAt int64) (string, error
 	origin.Path = "/demo/report"
 	origin.RawPath = ""
 	origin.RawQuery = url.Values{"host": {host}}.Encode()
-	summary := strings.TrimSuffix(demoUXCopy["BANNER-UX-01"], " {hours} h left")
+	summary := strings.TrimSuffix(demoUXCopy["BANNER-UX-01"], " {time}")
 	details := demoUXCopy["BANNER-UX-05"]
 	remaining := ""
 	if expiresAt > 0 {
-		hours := max(1, int(math.Ceil(time.Unix(expiresAt, 0).Sub(time.Now()).Hours())))
-		remaining = ` <span class="carlos-demo-left">` + strconv.Itoa(hours) + ` h left</span>`
+		seconds := int64(time.Until(time.Unix(expiresAt, 0)) / time.Second)
+		remaining = ` <span class="carlos-demo-left">` + stdhtml.EscapeString(demoBannerCountdown(seconds)) + `</span>`
 		details = strings.ReplaceAll(demoUXCopy["BANNER-UX-02"], "{date}", demoNoticeDate(expiresAt))
 	}
 	return `<link rel="stylesheet" href="/.carlos/demo/banner.css"><details id="carlos-demo-warning"><summary><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 4 2.8 19.5h18.4z M12 10v4 M12 17v.01"/></svg><span class="carlos-demo-line">` + stdhtml.EscapeString(summary) + `</span>` + remaining + `<span class="carlos-demo-chevron" aria-hidden="true"></span></summary><div class="carlos-demo-more"><p>` + stdhtml.EscapeString(details) + `</p><p>` + stdhtml.EscapeString(demoUXCopy["BANNER-UX-03"]) + ` <a href="` + stdhtml.EscapeString(origin.String()) + `" target="_blank" rel="noopener noreferrer">` + stdhtml.EscapeString(demoUXCopy["BANNER-UX-04"]) + `</a></p></div></details>`, nil

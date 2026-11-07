@@ -44,7 +44,7 @@ type demoClaimPageData struct {
 	Eligible                                     int
 	DemoName, DemoHost, Permanent                string
 	ExpiresAt                                    int64
-	TimeLeft, EndTime                            string
+	TimeLeft, TimeLeftAccessible, EndTime        string
 	Step                                         int
 	CanClaim, HasIntent, EmailPending            bool
 }
@@ -226,8 +226,8 @@ func (s *Server) handleDemoClaimPage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if p.ExpiresAt > 0 {
-		remaining := max(0, p.ExpiresAt-time.Now().Unix())
-		p.TimeLeft = fmt.Sprintf("%02d:%02d:%02d", remaining/3600, remaining/60%60, remaining%60)
+		remaining := int64(time.Until(time.Unix(p.ExpiresAt, 0)) / time.Second)
+		p.TimeLeft, p.TimeLeftAccessible = demoClaimCountdown(remaining)
 		p.EndTime = time.Unix(p.ExpiresAt, 0).UTC().Format(time.RFC3339)
 	}
 	p.Copy["completeHeading"] = strings.ReplaceAll(demoClaimUX43, "{app}", p.App)

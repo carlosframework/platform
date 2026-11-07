@@ -20,9 +20,9 @@ func TestDemoBannerUX(t *testing.T) {
 		remaining int64
 		want      string
 	}{
-		{"missing", 0, ""}, {"partial hour", 90, "1 h left"},
-		{"round up", 3660, "2 h left"}, {"whole hour", 3600, "1 h left"},
-		{"minimum", -60, "1 h left"},
+		{"missing", 0, ""}, {"partial hour", 90, "less than 5 min left"},
+		{"hours and minutes", 3690, "1 h 1 m left"}, {"whole hour", 3630, "1 h 0 m left"},
+		{"expired", -60, "Expired"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			expiry := int64(0)

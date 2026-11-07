@@ -196,7 +196,7 @@ func TestDemoBannerBrowser(t *testing.T) {
 	}
 	navigate("/?foreign=" + url.QueryEscape(foreign.URL))
 	cdp.check(`document.querySelectorAll('#carlos-demo-warning').length===1 && document.querySelectorAll('link[href="/.carlos/demo/banner.css"]').length===1`)
-	cdp.check(`document.querySelector('#carlos-demo-warning').textContent.includes(` + demoJSON(strings.TrimSuffix(demoUXCopy["BANNER-UX-01"], " {hours} h left")) + `) && getComputedStyle(document.querySelector('#carlos-demo-warning')).position==='sticky'`)
+	cdp.check(`document.querySelector('#carlos-demo-warning').textContent.includes(` + demoJSON(strings.TrimSuffix(demoUXCopy["BANNER-UX-01"], " {time}")) + `) && getComputedStyle(document.querySelector('#carlos-demo-warning')).position==='sticky'`)
 	cdp.check(`window.externalRan===true && window.inlineRan!==true && document.querySelector('#fetched').textContent==='shop' && document.cookie.includes('shop_script=1') && document.cookie.includes('shop_server=1')`)
 	cdp.check(`document.querySelector('#carlos-demo-warning a').href==='https://console.example.com/demo/report?host=` + rt.Host + `' && document.querySelector('#carlos-demo-warning a').rel==='noopener noreferrer'`)
 	t.Log("Chromium DOM: one sticky warning and stylesheet; external same-origin script, self fetch, server cookie and script cookie work; inline script did not run; report URL contains only canonical host.")

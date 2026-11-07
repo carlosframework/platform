@@ -1,5 +1,7 @@
 package console
 
+import "fmt"
+
 const (
 	// CLAIM-PROOF: new-person signup budget exhausted after proof consumption.
 	demoClaimSignupBusy = "Too many new accounts have been made from here in the last hour. Try again later."
@@ -181,3 +183,28 @@ const (
 	demoClaimPlan    = "%s plan"
 	demoClaimOpening = "Opening your demo…"
 )
+
+// COUNTDOWN-01..14, with the controller's singular-unit ruling.
+func demoClaimCountdown(seconds int64) (visible, accessible string) {
+	unit := func(n int64, name string) string {
+		if n != 1 {
+			name += "s"
+		}
+		return fmt.Sprintf("%d %s", n, name)
+	}
+	switch {
+	case seconds <= 0:
+		return "Expired", "Expired"
+	case seconds >= 3600:
+		h, m := seconds/3600, seconds/60%60
+		return fmt.Sprintf("%d h %d m left", h, m), unit(h, "hour") + " " + unit(m, "minute") + " left"
+	case seconds >= 300:
+		m := seconds / 60
+		return fmt.Sprintf("%d min left", m), unit(m, "minute") + " left"
+	case seconds >= 60:
+		m, s := seconds/60, seconds%60
+		return fmt.Sprintf("%d min %d s left", m, s), unit(m, "minute") + " " + unit(s, "second") + " left"
+	default:
+		return fmt.Sprintf("%d s left", seconds), unit(seconds, "second") + " left"
+	}
+}
