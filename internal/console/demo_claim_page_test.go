@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -196,7 +197,7 @@ func TestDemoClaimBrowserHeadless(t *testing.T) {
 	s.cfg.Origin = ts.URL
 	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, node, "testdata/demo_claim_browser.mjs", chromium, t.TempDir(), ts.URL+"/demo/claim#"+token)
+	cmd := exec.CommandContext(ctx, node, "testdata/demo_claim_browser.mjs", chromium, t.TempDir(), ts.URL+"/demo/claim#"+token, os.Getenv("CARLOS_DEMO_CLAIM_SCREENSHOTS"))
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		mu.Lock()

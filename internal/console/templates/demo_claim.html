@@ -23,7 +23,18 @@
 #claim .claim-single p { margin-bottom: 0.35rem; }
 #claim .claim-unavailable { font-size: 0.9rem; }
 #claim button, #claim .btn { box-shadow: none; }
-#claim button[type=submit] { margin-top: 0.5rem; }
+#claim button[type=submit] { margin-top: 0.75rem; min-height: 44px; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+#claim .claim-proof label { display: block; font-weight: 600; margin-bottom: 0.4rem; }
+#claim .claim-proof input:not([type=hidden]) { display: block; width: 100%; min-height: 44px; font-size: 1rem; padding: 0.65rem 0.75rem; }
+#claim .claim-intro { margin: 0 0 1.25rem; }
+#claim .claim-signin, #claim .claim-email-change { margin-top: 1.5rem; }
+#claim .claim-signin { color: var(--muted); font-size: 0.9rem; }
+#claim .claim-email-change summary { color: var(--accent); cursor: pointer; padding: 0.5rem 0; }
+#claim .claim-email-change[open] summary { margin-bottom: 0.75rem; }
+#claim .claim-command { margin-top: 1.5rem; }
+#claim .claim-command pre { max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; margin: 0.65rem 0; }
+#claim .claim-command code { font-size: 1em; }
+@media (max-width: 40rem) { #claim button[type=submit] { width: 100%; } }
 #claim .claim-steps { list-style: decimal; padding-left: 1.6rem; margin: 1.5rem 0; }
 #claim .claim-steps li { padding: 0.6rem 0 0.6rem 0.4rem; color: var(--muted); }
 #claim .claim-steps [aria-current=step] { color: var(--ink); font-weight: 600; }
@@ -63,7 +74,12 @@
 {{if eq .State "aborted"}}<p>{{.Copy.aborted}}</p>{{end}}
 {{if eq .State "claimed"}}
 <p class="claim-result"><a class="btn" href="{{.URL}}" rel="noreferrer">{{.URL}}</a></p>
-<p><strong>{{.App}}</strong></p><p>{{.Copy.oldAddress}}</p><p>{{.Copy.next}}</p>
+<p><strong>{{.App}}</strong></p><p>{{.Copy.oldAddress}}</p>
+<div class="claim-command">
+<p>{{.Copy.cliCommandLabel}}</p>
+<pre><code id="claim-cli-command">{{.Copy.next}}</code></pre>
+<button id="claim-copy" class="btn-sm btn-secondary" type="button" data-copy="{{.Copy.copy}}" data-copied="{{.Copy.copied}}" aria-live="polite" hidden>{{.Copy.copy}}</button>
+</div>
 {{end}}
 {{if and .HasIntent .CanClaim}}
 {{if .Address}}
@@ -85,20 +101,23 @@
 <button type="submit" data-neutral="{{.Copy.confirm}}">{{.Copy.confirm}}</button>
 </form>
 {{else}}
-<form method="post" action="/demo/claim/prove">
-<input type="hidden" name="nonce" value="{{.Nonce}}"><input type="hidden" name="csrf" value="{{.CSRF}}">
-<label for="email">{{.Copy.email}}</label><input id="email" name="email" type="email" autocomplete="email" required>
-<button type="submit">{{.Copy.continue}}</button>
-</form>
 {{if .EmailPending}}
-<p>{{.Copy.sent}}</p>
-<form method="post" action="/demo/claim/prove">
+<p class="claim-intro">{{.Copy.codeIntro}}</p>
+<form class="claim-proof" method="post" action="/demo/claim/prove">
 <input type="hidden" name="nonce" value="{{.Nonce}}"><input type="hidden" name="csrf" value="{{.CSRF}}">
 <label for="code">{{.Copy.code}}</label><input type="text" id="code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" required>
 <button type="submit">{{.Copy.prove}}</button>
 </form>
+<details class="claim-email-change"><summary>{{.Copy.email}}</summary>
 {{end}}
-<p><a href="/?next=%2Fdemo%2Fclaim">{{.Copy.signin}}</a></p>
+<p class="claim-intro">{{.Copy.emailIntro}}</p>
+<form class="claim-proof" method="post" action="/demo/claim/prove">
+<input type="hidden" name="nonce" value="{{.Nonce}}"><input type="hidden" name="csrf" value="{{.CSRF}}">
+<label for="email">{{.Copy.email}}</label><input id="email" name="email" type="email" autocomplete="email" autocapitalize="off" spellcheck="false" inputmode="email" required>
+<button type="submit"{{if .EmailPending}} class="btn-secondary"{{end}}>{{.Copy.continue}}</button>
+</form>
+{{if .EmailPending}}</details>{{end}}
+<p class="claim-signin">{{.Copy.signinPrompt}} <a href="/?next=%2Fdemo%2Fclaim">{{.Copy.signin}}</a></p>
 {{end}}
 {{end}}
 {{if eq .State "missing"}}<noscript><p>{{.Copy.noscript}}</p></noscript>{{end}}

@@ -9,6 +9,22 @@
       }
     });
   }
+  const copy = document.getElementById("claim-copy");
+  const command = document.getElementById("claim-cli-command");
+  if (copy && command && typeof navigator.clipboard?.writeText === "function") {
+    copy.hidden = false;
+    let reset;
+    copy.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(command.textContent);
+        copy.textContent = copy.dataset.copied;
+        clearTimeout(reset);
+        reset = setTimeout(() => { copy.textContent = copy.dataset.copy; }, 2000);
+      } catch (_) {
+        copy.hidden = true;
+      }
+    });
+  }
   const choice = document.querySelector('form[action="/demo/claim/select"]');
   if (choice) {
     const radios = choice.querySelectorAll('input[type="radio"]:not(:disabled)');

@@ -41,10 +41,14 @@ const (
 	demoClaimNeedsScript = "JavaScript is needed to open the private claim link."
 	// CLAIM-PROOF: identity confirmation.
 	demoClaimIdentityLabel = "You are signed in as"
+	// CLAIM-EMAIL-INTRO: signed-out email explanation.
+	demoClaimEmailIntro = "To keep this demo, enter your email. We’ll send a six-digit code, or send you to Keymail to sign in."
 	// CLAIM-EMAIL: email field label.
 	demoClaimEmailLabel = "Email address"
 	// CLAIM-EMAIL: discovery action.
 	demoClaimEmailContinue = "Continue"
+	// CLAIM-CODE-INTRO: pending code explanation.
+	demoClaimCodeIntro = "Enter the six-digit code from your email."
 	// CLAIM-EMAIL: code field label.
 	demoClaimCodeLabel = "Email code"
 	// CLAIM-EMAIL: code action.
@@ -54,7 +58,9 @@ const (
 	// CLAIM-EMAIL: awaiting proof.
 	demoClaimEmailSent = "Check your email for a code or confirmation link."
 	// CLAIM-KEYMAIL: ordinary sign-in action.
-	demoClaimSignin = "Sign in to continue"
+	demoClaimSignin = "Sign in"
+	// CLAIM-SIGNIN-PROMPT: secondary console sign-in.
+	demoClaimSigninPrompt = "Already have a console account?"
 	// CLAIM-ACCOUNT: empty picker choice.
 	demoClaimChooseAccount = "Choose an account"
 	// CLAIM-ACCOUNT-NEW: zero membership confirmation.
@@ -67,8 +73,14 @@ const (
 	demoClaimComplete = "Your demo is now a permanent app."
 	// CLAIM-RESULT: result URL label.
 	demoClaimURLLabel = "Open app"
-	// CLAIM-RESULT: next workflow.
-	demoClaimCLINext = "To deploy changes, sign in with the CLI: carlos auth login --console %s"
+	// CLAIM-CLI-LABEL: next workflow.
+	demoClaimCLICommandLabel = "To deploy changes, sign in with the CLI:"
+	// CLAIM-RESULT: command format consumed by the existing page renderer.
+	demoClaimCLINext = "carlos auth login --console %s"
+	// CLAIM-COPY: command clipboard action.
+	demoClaimCopy = "Copy"
+	// CLAIM-COPIED: clipboard confirmation.
+	demoClaimCopied = "Copied"
 	// CLAIM-RETIRED: unsuccessful operation.
 	demoClaimAborted = "This claim did not finish. Open the original demo link to try again if the demo has not expired."
 )

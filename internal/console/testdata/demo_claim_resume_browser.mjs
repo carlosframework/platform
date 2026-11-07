@@ -1,6 +1,6 @@
 import {spawn} from 'node:child_process';
 import assert from 'node:assert/strict';
-import {writeFile} from 'node:fs/promises';
+import {captureClaim, watchClaimCSP} from './demo_claim_layout.mjs';
 
 const [binary, profile, target, sessionToken, flowCookie, account, screenshots, singleJSON] = process.argv.slice(2);
 const chrome = spawn(binary, ['--headless', '--no-sandbox', '--disable-gpu',
@@ -51,21 +51,9 @@ async function key(key, code, number) {
   await call('Input.dispatchKeyEvent', {type:'keyUp', key, code, windowsVirtualKeyCode:number});
 }
 async function capture(state) {
-  for (const width of [360,1100]) {
-    await call('Emulation.setDeviceMetricsOverride',{width,height:900,deviceScaleFactor:1,mobile:false});
-    for (const scheme of ['light','dark']) {
-      await call('Emulation.setEmulatedMedia',{features:[{name:'prefers-color-scheme',value:scheme},{name:'prefers-reduced-motion',value:'reduce'}]});
-      await new Promise(r=>setTimeout(r,150));
-      assert.equal(await evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth'),true,state+' overflows at '+width);
-      if (state === 'done') {
-        assert.equal(await evaluate('(() => { const link = document.querySelector(".claim-result a"); const rect = link.getBoundingClientRect(); return rect.left >= 0 && rect.right <= innerWidth && link.scrollWidth <= link.clientWidth; })()'),true,'result address overflows at '+width);
-      }
-      if (screenshots) {
-        const shot=await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:true});
-        await writeFile(screenshots+'/'+state+'-'+scheme+'-'+width+'.png',Buffer.from(shot.data,'base64'));
-      }
-    }
-  }
+  await captureClaim(call, evaluate, screenshots, state);
+  await captureClaim(call, evaluate, '', state, [1100]);
+  assert.equal(security.length, 0, JSON.stringify(security));
 }
 const timer = setTimeout(() => { chrome.kill('SIGKILL'); process.exitCode = 1; }, 115000);
 try {
@@ -75,6 +63,12 @@ try {
   await call('Runtime.enable');
   await call('Log.enable');
   await call('Network.enable');
+  await call('Page.addScriptToEvaluateOnNewDocument', {source:watchClaimCSP});
+  const clipboardStub = await call('Page.addScriptToEvaluateOnNewDocument', {source:`
+    Object.defineProperty(navigator, 'clipboard', {configurable:true, value:{
+      writeText:async text => { window.claimClipboard = text; }
+    }});
+  `});
   await call('Runtime.addBinding', {name:'claimSubmitted'});
   await call('Page.addScriptToEvaluateOnNewDocument', {source:`
     window.addEventListener('submit', event => {
@@ -191,6 +185,27 @@ try {
   assert.equal(await evaluate('document.querySelector("#claim").innerText.split("Your demo is now a permanent app.").length-1'),1);
   assert.equal(security.length,0,JSON.stringify(security));
   process.stdout.write('progress: polled to step 2 and done automatically; no CSP violations\n');
+  assert.equal(await evaluate('document.getElementById("claim-copy").hidden'), false);
+  await evaluate('document.getElementById("claim-copy").click()');
+  await until('document.getElementById("claim-copy").textContent === "Copied"');
+  assert.equal(await evaluate('window.claimClipboard'), 'carlos auth login --console '+target);
+  await until('document.getElementById("claim-copy").textContent === "Copy"');
+  await call('Page.removeScriptToEvaluateOnNewDocument', {identifier:clipboardStub.identifier});
+  const noClipboard = await call('Page.addScriptToEvaluateOnNewDocument', {source:
+    "Object.defineProperty(navigator, 'clipboard', {value:undefined})"});
+  await call('Page.navigate', {url:target+'/demo/claim'});
+  await until('document.readyState === "complete" && !!document.getElementById("claim-copy")');
+  assert.equal(await evaluate('document.getElementById("claim-copy").getBoundingClientRect().height'), 0);
+  assert.equal(await evaluate('document.getElementById("claim-cli-command").textContent'), 'carlos auth login --console '+target);
+  await call('Page.removeScriptToEvaluateOnNewDocument', {identifier:noClipboard.identifier});
+  await call('Network.setBlockedURLs', {urls:['*demo_claim.js*']});
+  await call('Page.navigate', {url:target+'/demo/claim'});
+  await until('document.readyState === "complete" && !!document.getElementById("claim-copy")');
+  assert.equal(await evaluate('document.getElementById("claim-copy").getBoundingClientRect().height'), 0);
+  assert.equal(await evaluate('document.getElementById("claim-cli-command").textContent'), 'carlos auth login --console '+target);
+  await call('Network.setBlockedURLs', {urls:[]});
+  assert.deepEqual(await evaluate('window.claimCSPViolations'), []);
+  process.stdout.write('clipboard: copied command, reset label, hidden without clipboard or script\n');
   const requestsAtDone=statusRequests;
   await new Promise(r=>setTimeout(r,3500));
   assert.equal(statusRequests,requestsAtDone,'done kept polling');

@@ -80,3 +80,76 @@ func TestDemoClaimPageRejectsUnsafeFormOrigin(t *testing.T) {
 		}
 	}
 }
+
+func TestDemoClaimMobileMarkup(t *testing.T) {
+	s, _, token := claimTestServer(t)
+	b := newClaimBrowser(t, s, token)
+	check := func(body string) {
+		t.Helper()
+		for _, want := range []string{
+			demoClaimEmailIntro, demoClaimSigninPrompt,
+			`<label for="email">Email address</label>`,
+			`id="email" name="email" type="email" autocomplete="email" autocapitalize="off" spellcheck="false" inputmode="email" required`,
+			`<a href="/?next=%2Fdemo%2Fclaim">Sign in</a>`,
+		} {
+			if !strings.Contains(body, want) {
+				t.Errorf("missing %q", want)
+			}
+		}
+		if strings.Contains(body, "Sign in to continue") || strings.Contains(body, " style=") || strings.Count(body, "<script") != 1 {
+			t.Error("old sign-in copy, inline styles or extra script")
+		}
+	}
+	check(b.request("GET", "/demo/claim", nil).Body.String())
+	if w := b.post("/demo/claim/prove", url.Values{"email": {"reader@example.com"}}); w.Code != 303 {
+		t.Fatalf("email proof: %d", w.Code)
+	}
+	w := b.request("GET", "/demo/claim", nil)
+	body := w.Body.String()
+	check(body)
+	for _, want := range []string{
+		demoClaimCodeIntro,
+		`<label for="code">Email code</label>`,
+		`id="code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" required`,
+		`<details class="claim-email-change"><summary>Email address</summary>`,
+		`<button type="submit" class="btn-secondary">Continue</button>`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("pending code missing %q", want)
+		}
+	}
+	if strings.Count(body, `action="/demo/claim/prove"`) != 2 || strings.Index(body, `id="code"`) > strings.Index(body, `id="email"`) {
+		t.Error("code must precede the reachable secondary email form")
+	}
+	_, rest, _ := strings.Cut(body, "<style>")
+	css, _, _ := strings.Cut(rest, "</style>")
+	sum := sha256.Sum256([]byte(css))
+	if !strings.Contains(w.Header().Get("Content-Security-Policy"), "style-src 'sha256-"+base64.StdEncoding.EncodeToString(sum[:])+"';") {
+		t.Error("pending code style hash does not match rendered bytes")
+	}
+}
+
+func TestDemoClaimCommandMarkup(t *testing.T) {
+	p := demoClaimPageData{State: "claimed", Copy: demoClaimBrowserCopy()}
+	p.Copy["next"] = "carlos auth login --console https://console.example.com"
+	var body strings.Builder
+	if err := demoClaimPageTemplate.ExecuteTemplate(&body, "demo_claim.html", p); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`<p>To deploy changes, sign in with the CLI:</p>`,
+		`<pre><code id="claim-cli-command">` + p.Copy["next"] + `</code></pre>`,
+		`data-copy="Copy" data-copied="Copied" aria-live="polite" hidden>Copy</button>`,
+	} {
+		if !strings.Contains(body.String(), want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	js, err := staticFS.ReadFile("static/demo_claim.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(js), "innerHTML") || strings.Index(string(js), "history.replaceState") > strings.Index(string(js), "navigator.clipboard") {
+		t.Error("clipboard must follow fragment clearing and use textContent")
+	}
+}
