@@ -11,6 +11,7 @@ Branch `region-ha-g3-fixes` (2026-11-07). These are the P3s and deferred items f
 6. The simulation's churn never mutates records that carry duties. (T2 review)
 7. The journal `Visited` map grows with the deployment: about 40 KB per save at 300 records. (T2 review)
 8. Retiring a group member leaves its `status/boxes`, `alerts/boxes` and `metrics/boxes` objects behind until they age out (24 h). This branch makes the readers that page or block ignore a proven member with no edges file. The departure itself should delete these objects on their ETags after the edges file. That is a new delete on the termination path, so it needs its own review and census row. (8a3d302 finding, inv/status-rows.md)
+   DR-2 (2026-11-07) does the `status/boxes` part: a group member's departure deletes that snapshot on its ETag after the edges file, best-effort. `alerts/boxes` stays: deleting it would clear a firing alert as gone, which wants its own decision. `metrics/boxes` stays: it is history under many keys and blocks nothing.
 
 ## Steering
 9. Bisecting a refused chunk is not paced against Route 53's 5 requests per second. Known foreign latency records in the same region are not filtered out up front, and the shrink guard can refuse a whole pass after a large drop. (T1 review)

@@ -669,6 +669,7 @@ func (c *Controller) complete(ctx context.Context, id string) (result error) {
 			return err
 		}
 	}
+	c.retireStatusSnapshot(ctx, store, d)
 	if err = save("complete"); err != nil {
 		return err
 	}
@@ -677,6 +678,51 @@ func (c *Controller) complete(ctx context.Context, id string) (result error) {
 	c.telemetry.mu.Unlock()
 	c.logf("Recovered duties for %d instances from box %s.", len(s.Hosts), d.Box.Ref)
 	return c.ackDeparture(ctx, d)
+}
+
+// retireStatusSnapshot deletes a departed group member's status snapshot once
+// its edges file is gone (DR-2). The snapshot stays fresh for three status
+// periods after the box's last write, and edgesfile.JoinLive reads a fresh
+// snapshot with no edges file as incomplete evidence, which refuses every
+// automatic create outside the home region until it ages out.
+//
+// Only a group reference qualifies: it names one account and instance
+// forever, and that instance is proven terminated, so nothing else writes
+// this key. A fixed reference is reused by its replacement, whose snapshot
+// this must never take. The delete is conditional on the revision read here,
+// and it is a cleanup: any failure leaves the snapshot to age out as before
+// and never holds the departure.
+// snapshotRetireReserve is the time retireStatusSnapshot leaves for the
+// durable completion save that follows it.
+const snapshotRetireReserve = 2 * time.Second
+
+func (c *Controller) retireStatusSnapshot(ctx context.Context, store release.Store, d registry.HADeparture) {
+	if d.Box.Ref != groupReferenceOf(d.Box.Account, d.Box.InstanceID) {
+		return
+	}
+	key := "status/boxes/" + d.Box.Ref + ".json"
+	// Leave the step the time it needs to record completion (Astra R1 P2):
+	// a hung read here must not fail save("complete") and page.
+	budget := 5 * time.Second
+	if deadline, ok := ctx.Deadline(); ok {
+		budget = min(budget, time.Until(deadline)-snapshotRetireReserve)
+	}
+	if budget <= 0 {
+		c.logf("Box %s left its status report %s behind (no time left in this pass). It stops counting as fresh within 15 minutes.", d.Box.Ref, key)
+		return
+	}
+	call, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	_, tag, err := store.Get(call, key)
+	if errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	if err == nil {
+		err = release.DeleteIfMatch(call, store, key, tag)
+	}
+	if err != nil {
+		c.logf("Box %s left its status report %s behind (%v). It stops counting as fresh within 15 minutes.", d.Box.Ref, key, err)
+	}
 }
 
 func (c *Controller) bindDepartureEdges(ctx context.Context, d registry.HADeparture, raw []byte, tag string) error {
