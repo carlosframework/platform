@@ -320,6 +320,22 @@ type AliasReport struct {
 	// refused route must not drive a certificate order anywhere, and this
 	// table is the box's own wildcard manager's source. Nil refuses nothing.
 	FleetRefused func(routes []registry.Route) map[string]string
+	// StartupNoRemoval is an INPUT, set by the caller before the pass, and
+	// ONLY by the agent's startup HA ingress pass (runHAIngressStartup). The
+	// pass derives and writes as usual, but removes nothing from
+	// route_aliases, wildcard_domains or route_paths: each row it would have
+	// removed is left as it is, and the pass is incomplete. The removal rules
+	// themselves are unchanged; the next ordinary pass applies them.
+	//
+	// Why: removal is only safe on a pass that read every claim, and the
+	// startup pass runs under a short deadline with a cold claim cache, so
+	// it routinely cannot. On 2026-11-07 (v0.34.14, flagship) it timed out
+	// on 75 claim GETs and removed every custom domain those claims had
+	// derived; the next pass re-inserted them with a blank dns_status, and
+	// the edges file withheld them for about a minute. Before that pass
+	// existed (v0.34.4) a restarted box made no removal until its first
+	// ordinary pass, which is the behaviour this restores.
+	StartupNoRemoval bool
 }
 
 // relevantDropped returns the hosts of the listed-but-unread claims that the
@@ -771,8 +787,13 @@ func ReconcileAliasesReport(ctx context.Context, s release.Store, reg *registry.
 		}, reg, now) {
 		incomplete = true
 	}
+	noRemoval := rep != nil && rep.StartupNoRemoval
 	for _, a := range existing {
 		if !desired[a.Alias] {
+			if noRemoval {
+				incomplete = true // left for the next ordinary pass
+				continue
+			}
 			if err := reg.DeleteAlias(a.Alias); err != nil {
 				log.Printf("domains: remove alias %s: %v", a.Alias, err)
 				incomplete = true
@@ -848,6 +869,10 @@ func ReconcileAliasesReport(ctx context.Context, s release.Store, reg *registry.
 	}
 	for _, e := range existingWild {
 		if _, ok := desiredWild[e.Host]; !ok {
+			if noRemoval {
+				incomplete = true // left for the next ordinary pass
+				continue
+			}
 			if err := reg.DeleteWildcardDomain(e.Host); err != nil {
 				log.Printf("domains: remove wildcard %s: %v", e.Host, err)
 				incomplete = true
@@ -872,6 +897,10 @@ func ReconcileAliasesReport(ctx context.Context, s release.Store, reg *registry.
 	}
 	for _, p := range existingPaths {
 		if _, ok := desiredPaths[p.Host+"\x00"+p.Prefix]; !ok {
+			if noRemoval {
+				incomplete = true // left for the next ordinary pass
+				continue
+			}
 			if err := reg.DeletePath(p.Host, p.Prefix); err != nil {
 				log.Printf("domains: remove path %s/%s: %v", p.Host, p.Prefix, err)
 				incomplete = true

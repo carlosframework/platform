@@ -388,6 +388,9 @@ func (p *haIngressProjection) publishAliases(names map[string]Route) { p.aliases
 //   - ReconcileSidecars withdraws synthetic sidecar names by the same proof.
 //   - ReconcileAliasesReport retains regional exact and catchall claim names and
 //     their region-selected target; it creates no locally runnable route.
+//   - ReconcileAliasesReport with StartupNoRemoval (the startup HA ingress
+//     pass only) removes no alias, wildcard or path row and is incomplete;
+//     it mints no name and changes no class (fix-incomplete-domains-pass).
 //   - Reload blocks ingress for held, unready, import-gated and sidecar names.
 //   - foldRegional preserves the regional claim and marks exact-route conflicts.
 //   - edgesFileWriteClaims omits local hosts outside the configured pool; it
@@ -410,7 +413,7 @@ var groupNameProducerInventory = map[string]string{
 
 	"../provision/haingress.go:HAIngressRoutesFromRecords": "731822d67daf83884aa037e2a42e0dd3358edc9a31cecba45a609672a88dc7c3",
 	"../provision/demo_claim_seed.go:abortDemoClaimSeed":   "e010b4e6b026a0744b7eacf6ffdb09647de6e1541e33ce73e71e7c99964a9f7a",
-	"../domains/aliases.go:ReconcileAliasesReport":         "845b0a1b0c3ddd5a161a5ba5fae1e4bad3c80a9be2079e4ee3de67078af54ee1",
+	"../domains/aliases.go:ReconcileAliasesReport":         "7e8b5d72f23f5e540fc9504666b05098c78fbd3b1c77a84654898f8a121df459",
 	"../domains/aliases.go:deriveInstanceAliases":          "47b40b392927d9c50cab6c350083af24565e4e148cd1b5ddc257e9803153c0c2",
 	"../domains/aliases.go:deriveRegional":                 "79fd7c432e6b0a9ffd945312851e52af2c450769416ef44ff9a4bea681b44cde",
 	"../domains/reconcile.go:Reconcile":                    "8b2848535d0a15117d578ac28c7486997c6ad8960b58b6dca5d4b35cde14eed0",

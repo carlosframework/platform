@@ -1385,13 +1385,16 @@ var aliasPassMu sync.Mutex
 // home): a regional claim (#447) derives its regional_domains rows for this
 // region's placement.
 func aliasPassReporting(ctx context.Context, store release.Store, reg *registry.Registry, cache *domains.ClaimCache, auth *assetAuthority, region string) error {
-	_, err := aliasPassReportingComplete(ctx, store, reg, cache, auth, region)
+	_, err := aliasPassReportingComplete(ctx, store, reg, cache, auth, region, false)
 	return err
 }
 
 // aliasPassReportingComplete also returns completeness so startup retries a
 // partial fold even when reconciliation kept rows without returning an error.
-func aliasPassReportingComplete(ctx context.Context, store release.Store, reg *registry.Registry, cache *domains.ClaimCache, auth *assetAuthority, region string) (bool, error) {
+// startup is true only for the startup HA ingress pass (runHAIngressStartup):
+// it sets domains.AliasReport.StartupNoRemoval, so a pass that could not read
+// every claim under the startup deadline never removes a row.
+func aliasPassReportingComplete(ctx context.Context, store release.Store, reg *registry.Registry, cache *domains.ClaimCache, auth *assetAuthority, region string, startup bool) (bool, error) {
 	for !aliasPassMu.TryLock() {
 		select {
 		case <-ctx.Done():
@@ -1406,7 +1409,7 @@ func aliasPassReportingComplete(ctx context.Context, store release.Store, reg *r
 	start := auth.passBegin()
 	defer auth.passEnd()
 	deploymentRoutes, routesWhole := edgesfile.DeploymentRoutesComplete(ctx, store, time.Now())
-	rep := domains.AliasReport{DeploymentRoutesPartial: deploymentRoutes != nil && !routesWhole, Region: region}
+	rep := domains.AliasReport{DeploymentRoutesPartial: deploymentRoutes != nil && !routesWhole, Region: region, StartupNoRemoval: startup}
 	if routes := boxHAIngress.routes.Load(); routes != nil {
 		rep.HAIngressRoutes = *routes
 	}

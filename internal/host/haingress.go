@@ -136,6 +136,10 @@ func wireHAIngressScan(ctx context.Context, s release.Store, cfg *provision.Reco
 	}
 }
 
+// haIngressStartupAttempt bounds each startup attempt, its alias pass
+// included.
+const haIngressStartupAttempt = 5 * time.Second
+
 // runHAIngressStartup finishes after success or three retries. The existing
 // instances and record-view loops own every later refresh.
 func runHAIngressStartup(ctx context.Context, open func(context.Context) (release.Store, error), judge *provision.LifetimeJudge, reg *registry.Registry) {
@@ -152,7 +156,7 @@ func runHAIngressStartup(ctx context.Context, open func(context.Context) (releas
 		if ctx.Err() != nil {
 			return
 		}
-		attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
+		attempt, cancel := context.WithTimeout(ctx, haIngressStartupAttempt)
 		attempt = provision.WithLifetimes(attempt, judge)
 		err := refreshHAIngressAtStart(attempt, open, judge)
 		if err == nil {
@@ -160,7 +164,7 @@ func runHAIngressStartup(ctx context.Context, open func(context.Context) (releas
 			store, err = open(attempt)
 			if err == nil {
 				var complete bool
-				complete, err = aliasPassReportingComplete(attempt, store, reg, &aliasClaimCache, boxAssetAuthority, provisionTickConfig(os.Getenv).Region)
+				complete, err = aliasPassReportingComplete(attempt, store, reg, &aliasClaimCache, boxAssetAuthority, provisionTickConfig(os.Getenv).Region, true)
 				if !complete {
 					err = errors.Join(err, errors.New("HA ingress: incomplete startup alias pass"))
 				}
