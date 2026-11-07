@@ -3935,15 +3935,40 @@ func (s *Server) handleSignin(w http.ResponseWriter, r *http.Request) {
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not start the sign-in flow. Please try again.")
 		return
 	}
-	s.setCookie(w, authCookie, state+"."+verifier, int(authFlowTTL.Seconds()))
+	next := safeNext(r.URL.Query().Get("next"))
+	auth := state + "." + verifier
+	target := s.km.AuthorizeURL(state, ChallengeS256(verifier))
+	// The claim sign-in asks for a fresh gesture so the claim's own step-up
+	// is satisfied by this one ceremony. Only a deployment that advertises
+	// re-authentication is asked (as stepUpGate does); any other gets the
+	// ordinary sign-in and the claim's step-up asks as before. The asking is
+	// not the proof: handleCallback records presence only from a reported
+	// auth_time inside the step-up window.
+	if next == "/demo/claim" && s.claimSigninCanAskFresh(r) {
+		auth += ".f"
+		target = s.km.FreshSigninURL(state, ChallengeS256(verifier), StepUpWindow)
+	}
+	s.setCookie(w, authCookie, auth, int(authFlowTTL.Seconds()))
 	// Where to land afterwards. Only a safe local path is kept; a stale one
 	// from an earlier attempt must not leak into this one.
-	if n := safeNext(r.URL.Query().Get("next")); n != "" {
-		s.setCookie(w, nextCookie, n, int(authFlowTTL.Seconds()))
+	if next != "" {
+		s.setCookie(w, nextCookie, next, int(authFlowTTL.Seconds()))
 	} else {
 		s.clearCookie(w, nextCookie)
 	}
-	http.Redirect(w, r, s.km.AuthorizeURL(state, ChallengeS256(verifier)), http.StatusSeeOther)
+	http.Redirect(w, r, target, http.StatusSeeOther)
+}
+
+// claimSigninCanAskFresh is the capability check before a fresh-gesture
+// sign-in. An error or a "no" falls back to the ordinary sign-in.
+func (s *Server) claimSigninCanAskFresh(r *http.Request) bool {
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	ok, err := s.km.SupportsStepUp(ctx)
+	if err != nil {
+		log.Printf("console: claim sign-in capability check: %v", err)
+	}
+	return err == nil && ok
 }
 
 // handleCallback finishes the ceremony: verify state, exchange the code
@@ -3962,9 +3987,10 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 			"This sign-in attempt is stale or was started elsewhere. Please start again.")
 		return
 	}
-	state, verifier, ok := strings.Cut(c.Value, ".")
-	if !ok || state == "" ||
-		subtle.ConstantTimeCompare([]byte(state), []byte(q.Get("state"))) != 1 {
+	parts := strings.Split(c.Value, ".")
+	fresh := len(parts) == 3 && parts[2] == "f"
+	if (len(parts) != 2 && !fresh) || parts[0] == "" || parts[1] == "" ||
+		subtle.ConstantTimeCompare([]byte(parts[0]), []byte(q.Get("state"))) != 1 {
 		s.renderMessage(w, r, http.StatusBadRequest, "Sign-in flow mismatch",
 			"The sign-in response didn't match this browser's sign-in attempt. Please start again.")
 		return
@@ -3976,7 +4002,7 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	address, token, err := s.km.Exchange(ctx, code, verifier)
+	grant, err := s.km.ExchangeGrant(ctx, code, parts[1], false)
 	if err != nil {
 		log.Printf("console: token exchange: %v", err)
 		s.renderMessage(w, r, http.StatusBadGateway, "Sign-in failed",
@@ -3988,7 +4014,11 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 		next = nc.Value
 	}
 	s.clearCookie(w, nextCookie)
-	s.finishSignin(w, r, address, token, MethodKeymail, next)
+	var authTime time.Time
+	if fresh && usableStepUpAuthTime(grant.AuthTime, time.Now()) {
+		authTime = grant.AuthTime
+	}
+	s.finishSignin(w, r, grant.Address, grant.Token, MethodKeymail, next, authTime)
 }
 
 // handleConfirm is the retired Apps-inbox confirmation link (spec 11):

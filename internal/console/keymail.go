@@ -146,13 +146,18 @@ func (k *Keymail) redirectURI() string { return k.origin + "/auth/callback" }
 
 // stepUpRedirectURI is where a re-authentication lands. A separate route from
 // the sign-in callback on purpose: a code minted for a step-up must not be
-// spendable as a sign-in, and a sign-in must never be able to satisfy a
-// step-up — the two flows never share a landing pad or a state cookie.
+// spendable as a sign-in. Claim sign-in can also request a fresh gesture,
+// but the two flows never share a landing pad or a state cookie.
 func (k *Keymail) stepUpRedirectURI() string { return k.origin + "/auth/stepup/callback" }
 
 // AuthorizeURL is where the browser goes to approve the console.
 func (k *Keymail) AuthorizeURL(state, challenge string) string {
 	return k.authorizeURL(state, challenge, k.redirectURI(), 0)
+}
+
+// FreshSigninURL requests a fresh gesture while keeping the sign-in callback.
+func (k *Keymail) FreshSigninURL(state, challenge string, window time.Duration) string {
+	return k.authorizeURL(state, challenge, k.redirectURI(), window)
 }
 
 // StepUpURL is the same ceremony with one extra demand: a FRESH authenticator
@@ -198,8 +203,7 @@ func (k *Keymail) SupportsStepUp(ctx context.Context) (bool, error) {
 }
 
 // Grant is one completed ceremony: who the user is, the console's access
-// token, and — for a step-up — when the authenticator gesture behind it
-// happened.
+// token, and when the authenticator gesture behind it happened, if proved.
 type Grant struct {
 	Address string
 	Token   string

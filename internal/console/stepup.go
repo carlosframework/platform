@@ -150,6 +150,11 @@ ON CONFLICT(session_hash) DO UPDATE SET
 	return err
 }
 
+func usableStepUpAuthTime(authTime, now time.Time) bool {
+	age := now.Sub(authTime)
+	return !authTime.IsZero() && age >= -stepUpSkew && age <= StepUpWindow
+}
+
 // FreshStepUp is the gate's one question. Both the session AND the address must
 // match, and the gesture must be inside the window; anything else — no row, a
 // stale row, a row belonging to another identity — is false.
@@ -414,9 +419,8 @@ func (s *Server) handleStepUpCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	// Fail closed on a missing or stale auth_time. An IdP that did not report
 	// when the gesture happened has not proved that one did.
-	age := now.Sub(grant.AuthTime)
-	if grant.AuthTime.IsZero() || age > StepUpWindow || age < -stepUpSkew {
-		log.Printf("console: step-up produced no usable auth_time (zero=%v age=%s)", grant.AuthTime.IsZero(), age)
+	if !usableStepUpAuthTime(grant.AuthTime, now) {
+		log.Printf("console: step-up produced no usable auth_time (zero=%v age=%s)", grant.AuthTime.IsZero(), now.Sub(grant.AuthTime))
 		s.renderMessage(w, r, http.StatusForbidden, "Can't confirm it's you", stepUpUnavailable)
 		return
 	}

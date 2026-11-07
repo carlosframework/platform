@@ -257,8 +257,17 @@ func safeNext(raw string) string {
 // for minutes later. The current account is resolved (minted for a new user)
 // before ordinary redirects. The exact claim return skips account landing;
 // its explicit confirmation uses the claim person lock and account cap.
-func (s *Server) finishSignin(w http.ResponseWriter, r *http.Request, proved, keymailToken, method, next string) {
-	person, ok := s.completeSigninSession(w, r, proved, keymailToken, method)
+// freshAuthTime carries the claim callback's validated Keymail gesture, if any.
+// Like an email sign-in's, the presence it records is not scoped to the claim:
+// for StepUpWindow it satisfies every step-up gated action of this new session,
+// exactly as a step-up just after sign-in would. A Keymail address mapped to
+// another person records against that person, the session's own address.
+func (s *Server) finishSignin(w http.ResponseWriter, r *http.Request, proved, keymailToken, method, next string, freshAuthTime ...time.Time) {
+	var authTime time.Time
+	if len(freshAuthTime) > 0 {
+		authTime = freshAuthTime[0]
+	}
+	person, ok := s.completeSigninSession(w, r, proved, keymailToken, method, authTime)
 	if !ok {
 		return
 	}
@@ -280,7 +289,8 @@ func (s *Server) finishSignin(w http.ResponseWriter, r *http.Request, proved, ke
 
 // completeSigninSession records identity and opens the browser session without
 // choosing or creating an account. Landing policy belongs to the caller.
-func (s *Server) completeSigninSession(w http.ResponseWriter, r *http.Request, proved, keymailToken, method string) (string, bool) {
+// A zero authTime records no Keymail step-up; email proves presence at use.
+func (s *Server) completeSigninSession(w http.ResponseWriter, r *http.Request, proved, keymailToken, method string, authTime time.Time) (string, bool) {
 	fresh, err := s.store.PersonWouldBeNew(method, proved)
 	if err != nil {
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not record your account. Please try again.")
@@ -316,7 +326,10 @@ func (s *Server) completeSigninSession(w http.ResponseWriter, r *http.Request, p
 		s.setCookie(w, welcomeCookie, "1", 300)
 	}
 	if method == MethodEmail {
-		if err := s.store.RecordStepUp(raw, person, now, now); err != nil {
+		authTime = now
+	}
+	if !authTime.IsZero() {
+		if err := s.store.RecordStepUp(raw, person, authTime, now); err != nil {
 			// Not fatal: the session is good, and the first sensitive action
 			// will ask for a fresh proof.
 			log.Printf("console: step-up record for %s: %v", person, err)
