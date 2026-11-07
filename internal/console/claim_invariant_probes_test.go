@@ -217,9 +217,15 @@ func claimTripwireProblems(t *testing.T, cx *claimCase, m int, before map[claimA
 
 // claimSessionEnd are the entries whose success IS the redirect to the front
 // page: ending a session sends the person there, and so does a request that
-// never had one. Their effect witness is the session itself, which is why a
-// probe of one of these may name "/" and no other probe may.
-var claimSessionEnd = map[string]bool{"route POST /auth/signout": true}
+// never had one; a sign-in sends the new session there too, where the GET
+// lands it (and mints a first account) so a re-tap cannot spend the sign-in
+// twice. Their effect witness is the session itself, which is why a probe of
+// one of these may name "/" and no other probe may.
+var claimSessionEnd = map[string]bool{
+	"route POST /auth/signout":    true,
+	"route GET /auth/callback":    true,
+	"route POST /auth/email/code": true,
+}
 
 // claimProbeCensus checks the probe table against the fixture table, exactly:
 // every read and nonApp entry has a probe, no other entry has one, a nonApp

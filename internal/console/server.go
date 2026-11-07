@@ -1258,7 +1258,9 @@ type Server struct {
 	// memory, one console process per deployment.
 	limits emailLimits
 	// flowLocks serialise /auth/continue per sign-in flow (flowLock).
-	flowLocks            [256]sync.Mutex
+	flowLocks [256]sync.Mutex
+	// landingLocks serialise a first landing's mint per person (landingLock).
+	landingLocks         [256]sync.Mutex
 	demoClaimSelections  demoClaimSelectionReceipts
 	demoClaimBoundary    func(string) error // Test-only crash injection after durable boundaries.
 	demoClaimTestEnabled bool               // Test-only readiness bypass.
@@ -3079,8 +3081,22 @@ func (s *Server) takeFlash(w http.ResponseWriter, r *http.Request) (flash, flash
 
 // ---- auth handlers ----------------------------------------------------------
 
+// handleHome lands a signed-in person: on next when it is a safe local path,
+// else on their current account. Either way the current account is resolved
+// first, minting a personal account on a first sign-in, so every sign-in door
+// can redirect here the moment the session exists and leave the slow part to
+// a GET a reload can safely repeat.
 func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 	if addr, _, ok := s.session(r); ok {
+		if n := safeNext(r.URL.Query().Get("next")); n != "" {
+			if _, err := s.currentAccount(r.Context(), addr); err != nil {
+				log.Printf("console: landing for %s: %v", addr, err)
+				s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not open your account. Please try again.")
+				return
+			}
+			http.Redirect(w, r, n, http.StatusFound)
+			return
+		}
 		s.redirectToCurrentAccount(w, r, addr, http.StatusFound)
 		return
 	}
@@ -3112,6 +3128,12 @@ func (s *Server) redirectToCurrentAccount(w http.ResponseWriter, r *http.Request
 // currentAccount resolves the three landing cases in order: MRU history (only
 // if still a member — an account you were removed from must not strand you),
 // first membership, or mint.
+//
+// The mint is serialised per person and re-checks membership under the lock,
+// so two landings at once (a double tap, a reload while the first is still
+// minting) give one personal account, not two. It runs detached from the
+// request's cancellation, bounded by landingMintTimeout: a browser that gives
+// up mid-mint must not leave a manifest in the bucket with no console row.
 func (s *Server) currentAccount(ctx context.Context, addr string) (string, error) {
 	a, err := s.memberAccount(addr)
 	if err != nil {
@@ -3120,12 +3142,26 @@ func (s *Server) currentAccount(ctx context.Context, addr string) (string, error
 	if a != nil {
 		return a.Sqid, nil
 	}
-	m, err := s.mintAccount(ctx, addr, addr)
+	mu := s.landingLock(addr)
+	mu.Lock()
+	defer mu.Unlock()
+	if a, err := s.memberAccount(addr); err != nil {
+		return "", err
+	} else if a != nil {
+		return a.Sqid, nil
+	}
+	mctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), landingMintTimeout)
+	defer cancel()
+	m, err := s.mintAccount(mctx, addr, addr)
 	if err != nil {
 		return "", err
 	}
 	return m.Sqid, nil
 }
+
+// landingMintTimeout bounds a landing's mint once it no longer follows the
+// request's cancellation.
+const landingMintTimeout = 30 * time.Second
 
 // memberAccount is currentAccount's first two cases WITHOUT the mint: the MRU
 // account if the viewer is still a member of it, else their first membership

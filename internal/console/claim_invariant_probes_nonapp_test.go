@@ -114,10 +114,14 @@ func claimCallbackProbe() claimProbe {
 			c = newBrowser(t)
 			return cx.signInReply(t, c, "code-claim-callback-probe")
 		},
-		status: http.StatusSeeOther, loc: "/a/",
+		status: http.StatusSeeOther, loc: "/",
 		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
 			if !cx.signedInAs(c, claimFxOwner) {
 				return "no live session for " + claimFxOwner + " came out of the callback"
+			}
+			// The front page's GET is where the session lands.
+			if status, loc, _ := get(t, c, cx.ts.URL+"/"); status != http.StatusFound || !strings.HasPrefix(loc, "/a/") {
+				return fmt.Sprintf("the landing after the callback = %d -> %q, want 302 into an account", status, loc)
 			}
 			return ""
 		},
@@ -209,10 +213,14 @@ func claimEmailCodeProbe() claimProbe {
 			status, loc, body := postForm(t, c, cx.ts.URL+"/auth/email/code", url.Values{"code": {cx.vars["code"]}})
 			return cx.browserReply(c, status, loc, body)
 		},
-		status: http.StatusSeeOther, loc: "/a/",
+		status: http.StatusSeeOther, loc: "/",
 		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
 			if !cx.signedInAs(c, claimFxOwner) {
 				return "the emailed code opened no session"
+			}
+			// The front page's GET is where the session lands.
+			if status, loc, _ := get(t, c, cx.ts.URL+"/"); status != http.StatusFound || !strings.HasPrefix(loc, "/a/") {
+				return fmt.Sprintf("the landing after the code = %d -> %q, want 302 into an account", status, loc)
 			}
 			if _, ok := cx.st.LiveEmailChallenge(ChallengeSignIn, hashToken(cx.vars["flow"]), time.Now()); ok {
 				return "the challenge is still standing after its code was used"

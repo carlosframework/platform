@@ -188,6 +188,14 @@ func (s *Server) flowLock(flow string) *sync.Mutex {
 	return &s.flowLocks[sum[0]]
 }
 
+// landingLock serialises currentAccount's mint for one person. Striped by the
+// address's hash, like flowLock: bounded memory, and two people rarely share
+// a stripe (when they do, one waits for the other's mint).
+func (s *Server) landingLock(addr string) *sync.Mutex {
+	sum := sha256.Sum256([]byte(addr))
+	return &s.landingLocks[sum[0]]
+}
+
 // homeForm is what the front page's one form starts with. flow, when set, is
 // the flow the caller already holds for this request.
 type homeForm struct {
@@ -254,9 +262,14 @@ func safeNext(raw string) string {
 // the person, store the Keymail grant (Keymail only), open a session that
 // remembers its method row, set the cookies, then land. An email sign-in also
 // records a step-up at the moment of use, the same proof a step-up would ask
-// for minutes later. The current account is resolved (minted for a new user)
-// before ordinary redirects. The exact claim return skips account landing;
-// its explicit confirmation uses the claim person lock and account cap.
+// for minutes later. Landing is NOT resolved here: the answer is a redirect to
+// the front page (with next), whose GET resolves the current account, minting
+// one for a new person. Minting can take seconds, and a sign-in POST has
+// already spent its link or code: a person who taps again, or whose browser
+// gives up, must find a signed-in session on the retry, not a spent link
+// (2026-11-07, a first sign-in on a phone). The exact claim return skips
+// account landing; its explicit confirmation uses the claim person lock and
+// account cap.
 // freshAuthTime carries the claim callback's validated Keymail gesture, if any.
 // Like an email sign-in's, the presence it records is not scoped to the claim:
 // for StepUpWindow it satisfies every step-up gated action of this new session,
@@ -267,24 +280,18 @@ func (s *Server) finishSignin(w http.ResponseWriter, r *http.Request, proved, ke
 	if len(freshAuthTime) > 0 {
 		authTime = freshAuthTime[0]
 	}
-	person, ok := s.completeSigninSession(w, r, proved, keymailToken, method, authTime)
-	if !ok {
+	if _, ok := s.completeSigninSession(w, r, proved, keymailToken, method, authTime); !ok {
 		return
 	}
-	if n := safeNext(next); n != "" {
-		if n == "/demo/claim" {
-			http.Redirect(w, r, n, http.StatusSeeOther)
-			return
-		}
-		if _, err := s.currentAccount(r.Context(), person); err != nil {
-			log.Printf("console: landing for %s: %v", person, err)
-			s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not open your account. Please try again.")
-			return
-		}
+	n := safeNext(next)
+	switch n {
+	case "/demo/claim":
 		http.Redirect(w, r, n, http.StatusSeeOther)
-		return
+	case "":
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+	default:
+		http.Redirect(w, r, "/?next="+url.QueryEscape(n), http.StatusSeeOther)
 	}
-	s.redirectToCurrentAccount(w, r, person, http.StatusSeeOther)
 }
 
 // completeSigninSession records identity and opens the browser session without

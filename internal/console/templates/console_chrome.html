@@ -71,6 +71,13 @@
     border: 1px solid var(--rst-line-strong); border-radius: var(--rst-radius-sm); padding: 0.3rem 0.5rem;
     box-shadow: var(--shadow-inset);
   }
+  /* iOS Safari zooms the page in when it focuses a field whose text is under
+     16px, and never zooms back out: the page is left cut off at the right.
+     Touch screens get 16px fields so focusing one leaves the page alone. */
+  @media (pointer: coarse) {
+    select, textarea, input[type=text], input[type=search], input[type=email], input[type=number],
+    input[type=password], input[type=url], input[type=tel] { font-size: max(16px, 1rem); }
+  }
   select:disabled, input:disabled {
     background: var(--rst-surface-2); color: var(--muted); box-shadow: none; cursor: not-allowed;
   }
@@ -538,6 +545,13 @@
   form.signin { display: flex; gap: 0.6rem; flex-wrap: wrap; margin: 0 0 1rem; }
   form.signin input[type=text], form.signin input[type=email] { padding: 0.55rem 0.8rem; min-width: 16rem; }
   form.signin label { flex-basis: 100%; font-weight: 600; }
+  /* On a phone the sign-in field and its button share the column's full
+     width, so the form reads as one block instead of a short box over a
+     shorter button. */
+  @media (max-width: 40rem) {
+    form.signin input[type=text], form.signin input[type=email] { flex: 1 1 100%; min-width: 0; }
+    form.signin button { flex: 1 1 100%; }
+  }
   /* A button is a small raised module: a fill, a hairline edge in its own
      darker tone, a short lip under it that it sinks into when pressed. The
      variants below only swap the --btn-* tones, so hover, press and busy

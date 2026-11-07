@@ -50,7 +50,7 @@ func keymailWalk(t *testing.T, fx *consoleFixture, c *http.Client, signinQuery, 
 	fx.fk.expectCode = code
 	fx.fk.mu.Unlock()
 	status, loc, _ = get(t, c, fx.ts.URL+"/auth/callback?code="+url.QueryEscape(code)+"&state="+url.QueryEscape(q.Get("state")))
-	return status, loc
+	return followLanding(t, fx, c, status, loc)
 }
 
 func browserCookie(t *testing.T, fx *consoleFixture, c *http.Client, name string) string {
@@ -122,7 +122,8 @@ func TestFinishSigninEmailRecordsStepUp(t *testing.T) {
 	r := httptest.NewRequest(http.MethodGet, "/", nil)
 	fx.srv.finishSignin(w, r, "bob@example.com", "", MethodEmail, "/invite/abc")
 	res := w.Result()
-	if res.StatusCode != http.StatusSeeOther || res.Header.Get("Location") != "/invite/abc" {
+	// Landing (and a first sign-in's mint) waits for the front page's GET.
+	if res.StatusCode != http.StatusSeeOther || res.Header.Get("Location") != "/?next=%2Finvite%2Fabc" {
 		t.Fatalf("finishSignin = %d -> %q", res.StatusCode, res.Header.Get("Location"))
 	}
 	var raw string
@@ -147,6 +148,18 @@ func TestFinishSigninEmailRecordsStepUp(t *testing.T) {
 	}
 	if g, _ := fx.st.GrantToken("bob@example.com"); g != "" {
 		t.Fatalf("an email sign-in stored a grant token %q", g)
+	}
+	// The sign-in POST mints nothing; the front page's GET does, then follows
+	// next.
+	if accts, err := fx.st.AccountsFor("bob@example.com"); err != nil || len(accts) != 0 {
+		t.Fatalf("the sign-in itself minted: %v, %v", accts, err)
+	}
+	hw := httptest.NewRecorder()
+	hr := httptest.NewRequest(http.MethodGet, res.Header.Get("Location"), nil)
+	hr.AddCookie(&http.Cookie{Name: sessionCookie, Value: raw})
+	fx.srv.handleHome(hw, hr)
+	if hw.Code != http.StatusFound || hw.Header().Get("Location") != "/invite/abc" {
+		t.Fatalf("landing = %d -> %q, want 302 -> /invite/abc", hw.Code, hw.Header().Get("Location"))
 	}
 	if accts, err := fx.st.AccountsFor("bob@example.com"); err != nil || len(accts) == 0 {
 		t.Fatalf("no personal account minted: %v, %v", accts, err)
@@ -715,13 +728,17 @@ func openLink(t *testing.T, fx *consoleFixture, c *http.Client, link string) (in
 // postLink submits the confirm page's form from the console's own origin.
 func postLink(t *testing.T, fx *consoleFixture, c *http.Client, link, nonce string) (int, string, string) {
 	t.Helper()
-	return postFrom(t, fx, c, "/auth/email/link", fx.ts.URL, url.Values{"t": {link}, "nonce": {nonce}})
+	status, loc, body := postFrom(t, fx, c, "/auth/email/link", fx.ts.URL, url.Values{"t": {link}, "nonce": {nonce}})
+	status, loc = followLanding(t, fx, c, status, loc)
+	return status, loc, body
 }
 
 // postCode submits the check page's code form from the console's own origin.
 func postCode(t *testing.T, fx *consoleFixture, c *http.Client, code string) (int, string, string) {
 	t.Helper()
-	return postFrom(t, fx, c, "/auth/email/code", fx.ts.URL, url.Values{"code": {code}})
+	status, loc, body := postFrom(t, fx, c, "/auth/email/code", fx.ts.URL, url.Values{"code": {code}})
+	status, loc = followLanding(t, fx, c, status, loc)
+	return status, loc, body
 }
 
 // emailSession asserts browser c holds a live email-method session for addr

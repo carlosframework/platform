@@ -292,11 +292,28 @@ func signUp(t *testing.T, fx *consoleFixture, c *http.Client, code string) {
 	fx.fk.expectCode = code
 	fx.fk.mu.Unlock()
 	status, loc, _ = get(t, c, fx.ts.URL+"/auth/callback?code="+url.QueryEscape(code)+"&state="+url.QueryEscape(q.Get("state")))
+	status, loc = followLanding(t, fx, c, status, loc)
 	// Signing in lands you in an account — the MRU one, your first membership,
 	// or one minted on the spot.
 	if status != http.StatusSeeOther || !strings.HasPrefix(loc, "/a/") {
 		t.Fatalf("callback = %d -> %q, want 303 into an account", status, loc)
 	}
+}
+
+// followLanding follows a sign-in's redirect to the front page, where the
+// landing (and a first sign-in's mint) now happens, and returns the sign-in's
+// own status with the Location the front page then gave. Any other answer is
+// returned as it came.
+func followLanding(t *testing.T, fx *consoleFixture, c *http.Client, status int, loc string) (int, string) {
+	t.Helper()
+	if status != http.StatusSeeOther || (loc != "/" && !strings.HasPrefix(loc, "/?next=")) {
+		return status, loc
+	}
+	hs, hloc, _ := get(t, c, fx.ts.URL+loc)
+	if hs != http.StatusFound {
+		t.Fatalf("landing %s = %d -> %q, want 302", loc, hs, hloc)
+	}
+	return status, hloc
 }
 
 func sessionToken(t *testing.T, fx *consoleFixture, c *http.Client) string {

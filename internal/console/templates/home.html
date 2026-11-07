@@ -12,7 +12,7 @@
   <label for="address">{{.SigninCopy.EmailLabel}}</label>
   <input id="address" type="email" name="address" value="{{.Prefill}}" placeholder="{{.SigninCopy.EmailPlaceholder}}" autocomplete="email" required autofocus>
   {{if .Next}}<input type="hidden" name="next" value="{{.Next}}">{{end}}
-  <button type="submit">{{.SigninCopy.EmailButton}}</button>
+  <button type="submit" data-busy>{{.SigninCopy.EmailButton}}</button>
 </form>
 <p class="small">{{.SigninCopy.Small}}</p>
 {{template "bottom" .}}{{end}}

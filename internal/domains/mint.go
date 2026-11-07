@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/carlosframework/platform/internal/release"
@@ -142,28 +143,57 @@ func NextAccountID(ctx context.Context, s release.Store) (int64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("domains: list accounts: %w", err)
 	}
-	max := int64(ReservedAccountID)
+	var manifests []string
 	for _, key := range keys {
-		if _, ok := AccountManifestSqid(key); !ok {
-			continue
+		if _, ok := AccountManifestSqid(key); ok {
+			manifests = append(manifests, key)
 		}
-		body, _, err := s.Get(ctx, key)
-		if err != nil {
-			// Unreadable is not "free": an id we cannot see is an id we must
-			// not reuse, so a read failure fails the mint rather than risking
-			// a collision.
-			return 0, fmt.Errorf("domains: read %s: %w", key, err)
+	}
+	// Every manifest is read, because a manifest's body (not its key) says
+	// which id it claims. The reads run nextIDReaders at a time: one after
+	// another they took about 25 ms each, so a deployment with a hundred
+	// accounts made every new person's first sign-in wait nearly three
+	// seconds (2026-11-07).
+	ids := make([]int64, len(manifests))
+	errs := make([]error, len(manifests))
+	sem := make(chan struct{}, nextIDReaders)
+	var wg sync.WaitGroup
+	for i, key := range manifests {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			body, _, err := s.Get(ctx, key)
+			if err != nil {
+				// Unreadable is not "free": an id we cannot see is an id we
+				// must not reuse, so a read failure fails the mint rather
+				// than risking a collision.
+				errs[i] = fmt.Errorf("domains: read %s: %w", key, err)
+				return
+			}
+			var m AccountManifest
+			if err := json.Unmarshal(body, &m); err != nil {
+				return // unparseable: claims no id we can honour
+			}
+			ids[i] = m.ID
+		}()
+	}
+	wg.Wait()
+	max := int64(ReservedAccountID)
+	for i := range manifests {
+		if errs[i] != nil {
+			return 0, errs[i]
 		}
-		var m AccountManifest
-		if err := json.Unmarshal(body, &m); err != nil {
-			continue // unparseable: claims no id we can honour
-		}
-		if m.ID > max {
-			max = m.ID
+		if ids[i] > max {
+			max = ids[i]
 		}
 	}
 	return skipReservedIDs(max + 1), nil
 }
+
+// nextIDReaders is how many account manifests NextAccountID reads at once.
+const nextIDReaders = 16
 
 // MintAccount allocates the next free account id and publishes its manifest,
 // returning the id and its frozen sqid.

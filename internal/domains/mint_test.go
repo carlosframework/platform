@@ -3,6 +3,7 @@ package domains_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -247,4 +248,38 @@ type racingStore struct {
 func (r *racingStore) Put(ctx context.Context, key string, body []byte, ifMatch string) (string, error) {
 	r.beforePut(key)
 	return r.Store.Put(ctx, key, body, ifMatch)
+}
+
+// failingGetStore refuses to read one key.
+type failingGetStore struct {
+	release.Store
+	bad string
+}
+
+func (f failingGetStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if key == f.bad {
+		return nil, "", errors.New("synthetic read failure")
+	}
+	return f.Store.Get(ctx, key)
+}
+
+// The manifests are read several at a time; the answer is still the highest
+// claim over all of them, and one unreadable manifest still fails the mint
+// (an id nobody can see must not be handed out).
+func TestNextAccountIDReadsEveryManifest(t *testing.T) {
+	ctx := t.Context()
+	s := release.NewDirStore(t.TempDir())
+	for id := int64(2); id <= 60; id++ {
+		writeManifest(t, s, id, domains.Sqid(id))
+	}
+	// A manifest whose body claims more than its key says still counts.
+	writeManifest(t, s, 90, domains.Sqid(30)+"x")
+	got, err := domains.NextAccountID(ctx, s)
+	if err != nil || got != 91 {
+		t.Fatalf("NextAccountID = %d (%v), want 91", got, err)
+	}
+	bad := failingGetStore{Store: s, bad: domains.AccountManifestKey(domains.Sqid(41))}
+	if got, err := domains.NextAccountID(ctx, bad); err == nil {
+		t.Fatalf("NextAccountID with an unreadable manifest = %d, want an error", got)
+	}
 }
