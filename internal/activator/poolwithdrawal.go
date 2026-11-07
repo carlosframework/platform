@@ -41,7 +41,7 @@ func (a *Service) PreparePoolWithdrawal(ctx context.Context, rt registry.Route) 
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if err != nil || current == nil || !samePoolWithdrawalRoute(*current, withdrawalRow(rt)) || eligible {
-		return pending("changed")
+		return pending("changed", err)
 	}
 	if a.shuttingDown {
 		return pending("shutdown")
@@ -92,7 +92,7 @@ func (a *Service) provePoolWithdrawal(b *ExecBackend, job *poolWithdrawal) {
 	job.err, job.done = err, true
 	a.mu.Unlock()
 	if err != nil {
-		log.Printf("ha_pool_withdrawal_proof_finish host=%s result=error error=%v", job.route.Host, err)
+		log.Printf("ha_pool_withdrawal_proof_finish host=%s result=error error=%v cause=%v", job.route.Host, err, errors.Unwrap(err))
 	} else {
 		log.Printf("ha_pool_withdrawal_proof_finish host=%s result=success", job.route.Host)
 	}
@@ -105,7 +105,7 @@ func (a *Service) poolWithdrawalProof(ctx context.Context, b *ExecBackend, job *
 	evidence, err := a.FenceAndStopAs(stopCtx, rt.Host, 1, job.owner)
 	stopCancel()
 	if err != nil && !errors.Is(err, ErrStopUnproven) {
-		return pending("stop")
+		return pending("stop", err)
 	}
 	a.mu.Lock()
 	busy := a.entries[rt.Host] != nil || a.unprovenWakes[rt.Host] != nil || len(a.straySidecars[rt.Host]) != 0 || a.releaseOps[rt.Host] != nil
@@ -123,7 +123,7 @@ func (a *Service) poolWithdrawalProof(ctx context.Context, b *ExecBackend, job *
 		}
 	}
 	if err := b.poolWithdrawalEmpty(rt); err != nil {
-		return pending("cgroup")
+		return pending("cgroup", err)
 	}
 	if rt.Kind == "static" && (history != nil || rt.Hibernate || rt.Socket != "" || rt.Addr != "" || rt.Addrs != "" || rt.DBPath != "" || rt.Runtime != "" || rt.Args != "") {
 		return pending("ownership")
@@ -137,7 +137,7 @@ func (a *Service) poolWithdrawalProof(ctx context.Context, b *ExecBackend, job *
 	if rt.Kind != "static" {
 		facts, err := b.Cfg.Record(ctx, rt)
 		if err != nil {
-			return pending("record")
+			return pending("record", err)
 		}
 		ha = ha || facts.HA
 		if b.Lifetimes != nil {
@@ -147,7 +147,7 @@ func (a *Service) poolWithdrawalProof(ctx context.Context, b *ExecBackend, job *
 		}
 		view, err = b.readHolderView(ctx, rt)
 		if err != nil {
-			return pending("release")
+			return pending("release", err)
 		}
 		ha = ha || view.HAOn()
 		if !ha && evidence == nil && !view.Absent {
@@ -168,7 +168,7 @@ func (a *Service) poolWithdrawalProof(ctx context.Context, b *ExecBackend, job *
 	}
 	if ha {
 		if err := b.haContained(rt); err != nil {
-			return pending("cgroup")
+			return pending("cgroup", err)
 		}
 		if life == "" {
 			return pending("lifetime")
@@ -180,12 +180,12 @@ func (a *Service) poolWithdrawalProof(ctx context.Context, b *ExecBackend, job *
 		}
 		if errors.Is(rerr, fs.ErrNotExist) && b.StartupSwept != nil && b.StartupSwept() && !b.sameBox.acquiredHere(rt.Host) {
 			if _, err := statFileID(b.pathsFor(rt).dbPath); !errors.Is(err, fs.ErrNotExist) {
-				return pending("release")
+				return pending("release", err)
 			}
 		} else {
 			m, self := rec.Marker, b.self()
 			if rerr != nil || view.Absent || m.FilesGen == "" || !m.Clean || m.V != 1 || m.Box != self.Ref || m.IID != self.IID || m.Lifetime != life {
-				return pending("release")
+				return pending("release", rerr)
 			}
 			if view.Lock.Release != nil && *view.Lock.Release == m {
 				if view.Lock.Owner != hafresh.MarkerOwner(m) {
@@ -208,11 +208,11 @@ func (a *Service) poolWithdrawalProof(ctx context.Context, b *ExecBackend, job *
 	}
 	timers, err := b.Registry.TimersFor(rt.Host)
 	if err != nil {
-		return pending("duties")
+		return pending("duties", err)
 	}
 	current, err := b.Registry.Get(rt.Host)
 	if err != nil || current == nil || !samePoolWithdrawalRoute(*current, withdrawalRow(rt)) || b.poolEligible(rt) {
-		return pending("changed")
+		return pending("changed", err)
 	}
 	if current.NextDue != 0 || len(timers) != 0 {
 		return pending("duties")

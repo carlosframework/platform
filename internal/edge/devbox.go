@@ -188,7 +188,7 @@ func serveDevbox(ctx context.Context, cfg DevboxConfig, seams devboxSeams) error
 	// No issuer gate (e.issuer is nil, so ungated): a devbox is a deployment
 	// of one, and its manager is the only thing that orders.
 	w := newWildcardFromEnv(e, certCache)
-	if w == nil {
+	if w == nil || w.dns == nil {
 		// newWildcardFromEnv has logged why (no DNS provider, or its config
 		// failed to load).
 		return errors.New("edge: devbox: wildcard certificates are off; devbox mode needs CARLOS_DNS_PROVIDER and its credential")

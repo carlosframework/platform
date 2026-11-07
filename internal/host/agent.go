@@ -1003,11 +1003,11 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		startRelocationPass(agentCtx, claimCtx, claims, reg, svc)
 		// The change index (S3 change-index design §4): armed before the
 		// loops that read through it, with its backstop running from here.
-		// Unset CARLOS_CHANGE_INDEX, or a fleet box: nothing.
+		// Without an index the backstop loop handles early full-pass requests.
 		v := armChangeIndex(agentCtx, os.Getenv, openDeployStore)
 		go func() {
 			runHAIngressStartup(agentCtx, openDeployStore, boxJudge, reg)
-			if v != nil && agentCtx.Err() == nil {
+			if agentCtx.Err() == nil {
 				recordViewBackstopLoop(agentCtx, v)
 			}
 		}()

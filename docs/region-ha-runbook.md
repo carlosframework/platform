@@ -39,6 +39,20 @@ CARLOS_HA_FIXED_BOX_IDENTITIES='{"box-a":"i-0123456789abcdef0","box-b":"i-0fedcb
 
 To roll back, restore the previous host.env and restart `carlos-edge.service`.
 
+### Group members: regional SSM settings
+
+Set `/carlos/<env>/<region>/CARLOS_WILDCARD_DOMAINS` for group members to the same value as the region's fixed boxes. This is a required regional SSM parameter for serving their mirrored wildcards. It is not derived because no allowed source lists the region's static wildcard parents without bypassing the current-set limit.
+
+Group members never contend for the housekeeper lease. At least one fixed box must contend. The platform box always does. Members do not need `CARLOS_DNS_PROVIDER` or a DNS token. After this release reaches the members, remove the hand-set `/carlos/dev/ie/CARLOS_DNS_PROVIDER`. Each member logs `agent: housekeeper: never (group member: deployment-wide duties stay on fixed boxes)` once at startup.
+
+Once this branch is released, group members need neither `CARLOS_DNS_PROVIDER` nor a DNS token to serve the mirrored wildcard. Ordering stays with the issuer. In a member's `carlos-edge` journal, look for this serve-only line from `internal/edge/wildcard.go`. Its exact format is:
+
+```text
+edge: wildcard certs on, serve only (%s); this box cannot order wildcards
+```
+
+With neither provider nor token configured, `%s` is `CARLOS_DNSIMPLE_TOKEN missing`.
+
 ## A fixed box has been terminated: remove its edges file
 
 When a fixed box is terminated, a surviving box recovers its duties. It takes over the box's hosts, timers and due wakes. It does not delete the departed box's edges file (`control/edges/<box>.json`) because the platform cannot prove which instance of a fixed box an edges file belongs to.

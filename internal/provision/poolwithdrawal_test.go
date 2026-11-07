@@ -206,7 +206,7 @@ func TestPoolWithdrawalPendingBackoffBeforeReads(t *testing.T) {
 				t.Fatalf("reads=%d proofs=%d", before, proofs)
 			}
 			for i := 0; i < 4; i++ {
-				now = now.Add(time.Minute)
+				now = now.Add(7 * time.Second)
 				rt.BuildState = fmt.Sprintf(`{"read_at":"%d","version":"v1"}`, i)
 				if err := reg.Upsert(rt); err != nil {
 					t.Fatal(err)
@@ -216,7 +216,7 @@ func TestPoolWithdrawalPendingBackoffBeforeReads(t *testing.T) {
 			if s.reads != before || proofs != 1 {
 				t.Fatalf("backoff read S3: reads=%d -> %d proofs=%d", before, s.reads, proofs)
 			}
-			now = now.Add(time.Minute)
+			now = now.Add(2 * time.Second)
 			cfg.withdrawPools(ctx, s, reg, false)
 			if proofs != 2 {
 				t.Fatalf("expiry proofs=%d", proofs)

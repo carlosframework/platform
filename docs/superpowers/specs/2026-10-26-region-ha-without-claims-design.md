@@ -310,7 +310,7 @@ A box acts on a duty only after an HA acquire, which every duty needs anyway, si
 | **Co-spawn sidecars** (`activator.go:17-25`) | Start on the box that woke the instance. | Unchanged: the holder. |
 | **`carlos run`:** the record names one picking box (`runexec.go:109-119`) | Any box may pick. | Only the duty owner picks. |
 | **WebSockets** | Held on the waking box. | On the holder. A forwarded upgrade rides the backhaul; the plan confirms it does. |
-| **Static sites** and **housekeeper duties** | Every box, and one election. | Unchanged. |
+| **Static sites** and **housekeeper duties** | Every box, and one election. | Static sites are unchanged. Group members never contend for the housekeeper lease. The election runs among fixed boxes. At least one fixed box must contend. The platform box is always fixed (§12.5). Paul's ruling 2026-11-07 (W2b). |
 
 ### 7.3 Keys and tokens (astra-1.6)
 
@@ -639,7 +639,7 @@ Every other claim package stays inert with claims off, and is left to opportunis
 - **`db pull`, `db query --at` and the cross-region db forward:** unchanged. They read the replica, so any box of the region serves them.
 - **Litestream #284** (`origin/litestream-oom-284`): restores get more frequent, so land slice A before small group instances.
 - **The change index (#336):** one new scope, `control/box-roles`. Edges deletions ride `control/edges`.
-- **The housekeeper election and certificates:** unchanged (S2 §6).
+- **The housekeeper election and certificates:** group members never contend. The election runs among fixed boxes. At least one fixed box must contend per deployment. The platform box is always fixed (§12.5). Certificate serving is unchanged (S2 §6). Paul's ruling 2026-11-07 (W2b).
 
 ## 18. Request budget (astra-1.16, astra-1.16 r2)
 

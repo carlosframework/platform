@@ -145,6 +145,7 @@ func (cfg ReconcileConfig) withdrawPools(ctx context.Context, s release.Store, r
 				code = "changed"
 				break
 			}
+			cfg.WithdrawalBackoff.succeeded(rt.Host)
 			if cfg.PoolWithdrawn != nil {
 				cfg.PoolWithdrawn()
 			}
@@ -165,16 +166,21 @@ func (cfg ReconcileConfig) withdrawPools(ctx context.Context, s release.Store, r
 
 var errPoolWithdrawalPending = errors.New("ha_pool_withdrawal_pending")
 
-type poolWithdrawalPendingError struct{ code string }
+type poolWithdrawalPendingError struct {
+	code  string
+	cause error
+}
 
 func (e *poolWithdrawalPendingError) Error() string {
 	return fmt.Sprintf("%s code=%s", errPoolWithdrawalPending, e.code)
 }
 
-func (e *poolWithdrawalPendingError) Unwrap() error { return errPoolWithdrawalPending }
+func (e *poolWithdrawalPendingError) Unwrap() error { return e.cause }
 
-func PoolWithdrawalPending(code string) error {
-	return &poolWithdrawalPendingError{code: code}
+func (e *poolWithdrawalPendingError) Is(target error) bool { return target == errPoolWithdrawalPending }
+
+func PoolWithdrawalPending(code string, cause ...error) error {
+	return &poolWithdrawalPendingError{code: code, cause: errors.Join(cause...)}
 }
 
 type PoolWithdrawalBackoff struct {
@@ -186,6 +192,7 @@ type poolWithdrawalRetry struct {
 	row   registry.Route
 	pools string
 	after time.Time
+	delay time.Duration
 }
 
 func poolWithdrawalRetryRow(rt registry.Route) registry.Route {
@@ -235,5 +242,19 @@ func (b *PoolWithdrawalBackoff) pending(rt registry.Route, pools string, now tim
 	if b.hosts == nil {
 		b.hosts = make(map[string]poolWithdrawalRetry)
 	}
-	b.hosts[rt.Host] = poolWithdrawalRetry{row: poolWithdrawalRetryRow(rt), pools: pools, after: now.Add(5 * time.Minute)}
+	row := poolWithdrawalRetryRow(rt)
+	delay := 30 * time.Second
+	if previous, ok := b.hosts[rt.Host]; ok && previous.row == row && previous.pools == pools {
+		delay = min(previous.delay*2, 5*time.Minute)
+	}
+	b.hosts[rt.Host] = poolWithdrawalRetry{row: row, pools: pools, after: now.Add(delay), delay: delay}
+}
+
+func (b *PoolWithdrawalBackoff) succeeded(host string) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.hosts, host)
 }

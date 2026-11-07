@@ -362,6 +362,7 @@ type Edge struct {
 	// backhaul target, and keying per host would let a stranger's stream of
 	// invented hostnames grow this map without limit.
 	backhaulTransports sync.Map
+	backhaulHolders    backhaulHolderCache
 	// forwardTransports is the same for region HA forwards (forwardha.go),
 	// keyed by the holder's dial address: their own cache, with their own
 	// 2 s connect bound, so backhaulTo's transports never change.
@@ -2114,7 +2115,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				e.unknownHost(w, r)
 				return
 			}
-			if e.serveAssetFar(w, r, host) || e.backhaulTo(w, r, host, resolved.Serving.Dial, resolved.Serving.Box) {
+			if e.serveAssetFar(w, r, host) || e.backhaulTo(w, r, host, resolved.Serving.Dial, resolved.Serving.Box, backhaulOwnerOf(resolved.Authority)) {
 				return
 			}
 			// A known remote owner must not fall through to another local app
@@ -2144,14 +2145,12 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			e.homes.Load().staleHopRefusal(w, host)
 			return
 		}
-		// A door caller reaches a host served elsewhere only when the owner
-		// its home box published is the caller's app, and is dialled at
-		// exactly the box that same Owner read named, so the check and the
-		// dial cannot disagree. A hostname split between apps publishes no
-		// owner and is refused here. The far edge sees an ordinary hop.
+		// A door caller can backhaul only to its own app. Carry the checked
+		// name, class and target through every holder or fallback choice;
+		// a snapshot refresh must not change the owner of the signed call.
 		if isDoor {
-			if acct, app, eip, box, ok := e.homes.Load().Owner(host); ok && acct == door.Account && app == door.App {
-				if e.backhaulTo(w, r, host, eip, box) {
+			if owner, ok := e.homes.Load().Owner(host); ok && owner.Account == door.Account && owner.App == door.App {
+				if e.backhaulTo(w, r, host, owner.Dial, owner.Box, backhaulOwnerOf(owner)) {
 					return
 				}
 			}
@@ -4186,19 +4185,18 @@ func (e *Edge) backhaul(w http.ResponseWriter, r *http.Request, host string) boo
 		m.staleHopRefusal(w, host)
 		return true
 	}
-	eip, box, ok := m.Home(host)
-	if !ok {
+	resolved := m.resolveName(host, nil, false)
+	if resolved.State == edgesfile.NameAbsent {
 		return false
 	}
-	return e.backhaulTo(w, r, host, eip, box)
+	observeRegional("home", host)
+	return e.backhaulTo(w, r, host, resolved.Serving.Dial, resolved.Serving.Box, backhaulOwnerOf(resolved.Authority))
 }
 
-// backhaulTo is backhaul's dial half: sign, contain, and forward to the box at
-// eip. Split out so the edge-local door dials exactly the target its own
-// Owner read returned (door.go); backhaul is Home plus this, unchanged. It
-// answers false only when no mesh key is mirrored, and it repeats backhaul's
-// arrived-hop guard so neither caller can forward a hop onward.
-func (e *Edge) backhaulTo(w http.ResponseWriter, r *http.Request, host, eip, box string) bool {
+// backhaulTo signs and forwards to the checked owner's box or a substitute
+// with the same owner. The arrived-hop guard prevents onward forwarding.
+// It answers false only when no mesh key is mirrored.
+func (e *Edge) backhaulTo(w http.ResponseWriter, r *http.Request, host, eip, box string, owner backhaulOwner) bool {
 	m := e.homes.Load()
 	if hopVerified(r.Context()) {
 		m.staleHopRefusal(w, host)
@@ -4220,7 +4218,8 @@ func (e *Edge) backhaulTo(w http.ResponseWriter, r *http.Request, host, eip, box
 		e.logThrottled("backhaul-no-mesh-key", fmt.Sprintf("%s is homed on %s but no mesh key is mirrored — not dialling (the request gets the unknown-host answer until the key lands)", host, box))
 		return false
 	}
-	e.hopTo(w, r, host, eip, box, key, "backhaul", e.backhaulTransport(eip), nil, nil)
+	eip, box = e.backhaulTarget(host, eip, box, owner)
+	e.backhaulAttempt(w, r, host, eip, box, key, owner, true)
 	return true
 }
 
@@ -4350,7 +4349,11 @@ func (e *Edge) backhaulTransport(eip string) *http.Transport {
 		// authority, which is the HOST (for SNI, verification and pooling) and
 		// never where the bytes go. The home edge is at its EIP.
 		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			return dialer.DialContext(ctx, network, net.JoinHostPort(eip, backhaulPort))
+			conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(eip, backhaulPort))
+			if err != nil {
+				return nil, &forwardConnectError{err}
+			}
+			return conn, nil
 		},
 		// No ServerName: the stdlib fills it from the outbound URL's authority,
 		// which is exactly the host being asked for. RootCAs nil is the system

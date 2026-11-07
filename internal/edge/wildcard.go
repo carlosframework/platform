@@ -110,9 +110,9 @@ type wildcardManager struct {
 	// is never gated — that is the whole point of the shared cache.
 	issuer IssuerGate
 
-	// lastNotIssuerLog rate-limits the one line a non-issuer prints when it
-	// stands down from a pass. Read/written under mu.
+	// Stand-down diagnostics repeat at most hourly. Read/written under mu.
 	lastNotIssuerLog time.Time
+	lastNoDNSLog     time.Time
 }
 
 func newWildcardManager(staticDomains []string, appsDomain string, hosts func() []string, delegated func() []string, delegationZone string, cache autocert.Cache, dns dnsProvider) *wildcardManager {
@@ -521,6 +521,10 @@ func (w *wildcardManager) passWithClock(now func() time.Time) time.Duration {
 		if !w.needsObtain(p, now()) {
 			continue
 		}
+		if w.dns == nil {
+			standDowns++
+			continue
+		}
 		// The order gate (certsync.go): one elected issuer talks to the CA.
 		// A non-issuer stands down HERE, after the cache load and before the
 		// CA — so it still picks up the issuer's wildcard, and never arms the
@@ -559,7 +563,11 @@ func (w *wildcardManager) passWithClock(now func() time.Time) time.Duration {
 		log.Printf("edge: wildcard *.%s obtained (valid until %s)", p, cert.Leaf.NotAfter.Format(time.RFC3339))
 	}
 	if standDowns > 0 {
-		w.logStandDown(standDowns)
+		if w.dns == nil {
+			w.logNoDNSStandDown(standDowns, now())
+		} else {
+			w.logStandDown(standDowns)
+		}
 		// Come back in an hour, not twelve. A non-issuer's next pass is what
 		// LOADS the wildcard the issuer has meanwhile minted into this box's
 		// cache — certFor serves from the in-memory map loadCached fills — and
@@ -613,6 +621,23 @@ func (w *wildcardManager) logStandDown(parents int) {
 		return
 	}
 	log.Printf("edge: wildcard: %d parent(s) need issuance but this box is not the deployment's certificate issuer — serving what the issuer publishes", parents)
+}
+
+func (w *wildcardManager) logNoDNSStandDown(parents int, now time.Time) {
+	w.mu.Lock()
+	quiet := now.Sub(w.lastNoDNSLog) < time.Hour
+	if !quiet {
+		w.lastNoDNSLog = now
+	}
+	w.mu.Unlock()
+	if quiet {
+		return
+	}
+	if _, held := w.issuerGate(); held {
+		log.Printf("edge: wildcard: warning: this box holds the issuer lease but cannot renew wildcards (no DNS provider); %d parent(s) need issuance", parents)
+		return
+	}
+	log.Printf("edge: wildcard: %d parent(s) need issuance but this box has no DNS provider; serving what the issuer publishes", parents)
 }
 
 // noZoneRetry is how long a parent whose challenge zone the DNS provider
@@ -799,9 +824,9 @@ func (w *wildcardManager) accountKey(ctx context.Context) (*ecdsa.PrivateKey, er
 // newWildcardFromEnv builds the manager from the environment, or returns nil
 // when wildcards are off: no CARLOS_WILDCARD_DOMAINS and no
 // PLATFORM_APPS_DOMAIN (nothing to cover — silent, the historical default),
-// or no DNS provider configured (logged: half a config deserves a reason in
-// the journal). nil means RunWithActivator wires nothing and the edge
-// behaves exactly as before this feature existed.
+// or no DNS provider configured on an ungated box (logged). A gated box
+// without a provider still serves mirrored wildcards. nil means
+// RunWithActivator wires nothing and the edge keeps its per-host behaviour.
 func newWildcardFromEnv(e *Edge, cache autocert.Cache) *wildcardManager {
 	static := demoWildcardDomains(os.Getenv)
 	appsDomain := strings.ToLower(strings.TrimSpace(os.Getenv("PLATFORM_APPS_DOMAIN")))
@@ -876,8 +901,11 @@ func newWildcardFromEnv(e *Edge, cache autocert.Cache) *wildcardManager {
 	}
 	dns, reason := dnsProviderFromEnv()
 	if dns == nil {
-		log.Printf("edge: wildcard certs off (%s) — per-host issuance continues", reason)
-		return nil
+		if e.issuer == nil {
+			log.Printf("edge: wildcard certs off (%s) — per-host issuance continues", reason)
+			return nil
+		}
+		log.Printf("edge: wildcard certs on, serve only (%s); this box cannot order wildcards", reason)
 	}
 	// Delegated parents (spec §4): the SOURCE is claim-derived and lands
 	// with the claim-derivation pass (Plan C); until then the zone is

@@ -270,8 +270,8 @@ func TestOldFileWithoutAssetsParses(t *testing.T) {
 	if eip, box, ok := m.Home("shop.example.com"); !ok || eip != "2.2.2.2" || box != "betty" {
 		t.Fatalf("Home = %s %s %v", eip, box, ok)
 	}
-	if acct, app, _, _, ok := m.Owner("shop.example.com"); !ok || acct != "abc" || app != "shop" {
-		t.Fatalf("Owner = %s %s %v", acct, app, ok)
+	if owner, ok := m.Owner("shop.example.com"); !ok || owner.Account != "abc" || owner.App != "shop" {
+		t.Fatalf("Owner = %s %s %v", owner.Account, owner.App, ok)
 	}
 	if _, ok := m.AssetsFor("shop.example.com", goldenAt); ok {
 		t.Fatal("a host with no block answered")

@@ -136,6 +136,7 @@ func (c *Controller) ScanPass(ctx context.Context) (bool, error) {
 		d.Phase = "scanning"
 	}
 	if !inv.FreshAfter(d.ObservedAt) {
+		c.requestInventory(ctx, d.ObservedAt)
 		return false, c.retryScan(ctx, d, nil, "inventory", c.now().Sub(d.ObservedAt) > release.ChangeIndexBackstop+release.ChangeIndexBackstop/10)
 	}
 	if c.cfg.NewReader == nil || c.cfg.Prefix == nil {
@@ -433,6 +434,9 @@ func (c *Controller) complete(ctx context.Context, id string) (result error) {
 		}
 		inv := c.cfg.Inventory()
 		if !inv.FreshAfter(d.ObservedAt) || departureInventoryDigest(inv) != s.Generation {
+			if !inv.FreshAfter(d.ObservedAt) {
+				c.requestInventory(ctx, d.ObservedAt)
+			}
 			s.Cursor = 0
 			s.Rescan = false
 			s.Generation = ""
@@ -532,6 +536,14 @@ func (c *Controller) complete(ctx context.Context, id string) (result error) {
 	c.telemetry.mu.Unlock()
 	c.logf("Recovered duties for %d instances from box %s.", len(s.Hosts), d.Box.Ref)
 	return c.ackDeparture(ctx, d)
+}
+
+// requestInventory runs under scanMu; the hook only queues a backstop round.
+// FreshAfter still requires the resulting full walk before scanning proceeds.
+func (c *Controller) requestInventory(ctx context.Context, observed time.Time) {
+	if c.cfg.RequestInventory != nil {
+		c.cfg.RequestInventory(ctx, observed)
+	}
 }
 func defaultDepartureReader(ctx context.Context, region string) (DepartureLockReader, error) {
 	return lease.NewLockReader(ctx, region)

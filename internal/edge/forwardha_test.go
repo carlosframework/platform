@@ -1134,7 +1134,7 @@ func TestForwardHADialFailureIs503RetryTen(t *testing.T) {
 		r := httptest.NewRequest(http.MethodGet, "https://"+fwHost+"/hopped", nil)
 		r.RemoteAddr = "203.0.113.9:4000"
 		rec := httptest.NewRecorder()
-		if !x.a.edge.backhaulTo(rec, r, fwHost, dial, "betty") {
+		if !x.a.edge.backhaulTo(rec, r, fwHost, dial, "betty", backhaulOwner{}) {
 			t.Fatal("backhaulTo did not answer")
 		}
 		if rec.Code != http.StatusOK || rec.Body.String() != "annie|"+fwHost+"|/hopped" {

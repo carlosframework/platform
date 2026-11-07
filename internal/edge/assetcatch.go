@@ -1122,7 +1122,7 @@ func (e *Edge) serveAssetFar(w http.ResponseWriter, r *http.Request, host string
 	// The regional test hook (regional.go): the far catch has taken the
 	// request, so a fill or a forward to the home may follow.
 	observeRegional("asset-fill", host)
-	forward := func() { e.farForward(w, r, host, eip, box) }
+	forward := func() { e.farForward(w, r, host) }
 	if !canonicalAssetPath(r.URL) {
 		forward()
 		return true
@@ -1207,7 +1207,7 @@ func (e *Edge) serveAssetFar(w http.ResponseWriter, r *http.Request, host string
 				WroteHeaders: func() { hopped.Store(true) },
 			}))
 		}
-		e.farForward(cw, fr, host, eip, box)
+		e.farForward(cw, fr, host)
 	}
 	var judged, admitted bool
 	throttle := func() bool {
@@ -1328,13 +1328,14 @@ func assetAcknowledged(h http.Header, key []byte, assertion string) (expires int
 }
 
 // farForward is the far catch's uncached fallback: the ordinary backhaul,
-// answered Carlos-Cache: bypass. backhaulTo answers false only when the mesh
-// key went away after farAssetCatch read it; the client is then told to come
-// back shortly rather than given an answer for a host this box does not
-// serve. The backhaul itself keeps the asset vocabulary off the response
+// answered Carlos-Cache: bypass. The owner and destination are resolved together
+// again so a refresh cannot label an old box's holder hint with a new owner.
+// If the home or mesh key went away after farAssetCatch read it, the client
+// is told to come back shortly rather than given an answer for a host this
+// box does not serve. The backhaul itself keeps the asset vocabulary off the response
 // (scrubBackhaulResponse, assetInformationalScrub).
-func (e *Edge) farForward(w http.ResponseWriter, r *http.Request, host, eip, box string) {
-	if !e.backhaulTo(&assetResultWriter{ResponseWriter: w, result: "bypass"}, r, host, eip, box) {
+func (e *Edge) farForward(w http.ResponseWriter, r *http.Request, host string) {
+	if !e.backhaul(&assetResultWriter{ResponseWriter: w, result: "bypass"}, r, host) {
 		w.Header().Set("Retry-After", "2")
 		http.Error(w, "temporarily busy", http.StatusServiceUnavailable)
 	}

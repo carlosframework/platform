@@ -187,6 +187,9 @@ func newHousekeeper(getenv func(string) string, acquire leaseAcquirer) *housekee
 	case shouldSkipPublisherElection(getenv):
 		hk.mode = housekeeperNever
 		hk.reason = "fleet box — deployment-global duties are a platform-box job; never contending"
+	case groupReferenced(getenv):
+		hk.mode = housekeeperNever
+		hk.reason = "never (group member: deployment-wide duties stay on fixed boxes)"
 	case getenv("CARLOS_DEPLOYMENT_BUCKET") != "":
 		// The bucket openDeployStore already adopts from — the duties act on
 		// its contents, so the lock guarding them belongs in it.

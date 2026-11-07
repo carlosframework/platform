@@ -76,6 +76,7 @@ type DepartureConfig struct {
 	Self              hadeparture.Box
 	DeploymentBucket  string
 	Inventory         func() provision.InventorySnapshot
+	RequestInventory  func(context.Context, time.Time)
 	Policy            func() LocalPolicy
 	Invalidate        func(string, string)
 	Now               func() time.Time

@@ -70,6 +70,13 @@ func testPoolWithdrawalLiveAgentTicks(t *testing.T, during, failing bool) {
 	if err := provision.CreateRecord(t.Context(), store, rec); err != nil {
 		t.Fatal(err)
 	}
+	view := provision.NewRecordView(store, release.NewChangeWatch(store))
+	if err := view.Rebuild(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !view.Snapshot().Complete {
+		t.Fatal("incomplete record view")
+	}
 	b := armableBackend(t)
 	b.Cfg = activator.Config{Bucket: fx.Bucket, Region: "eu-west-1", Prefix: "instances", Idle: time.Hour, Record: haRecordFacts(func(context.Context) (release.Store, error) { return store, nil }, nil)}
 	b.Registry, b.DataDir, b.RunDirOverride = reg, pcfg.DataDir, t.TempDir()
@@ -117,7 +124,7 @@ func testPoolWithdrawalLiveAgentTicks(t *testing.T, during, failing bool) {
 	defer log.SetOutput(prior)
 	tick := func() {
 		t.Helper()
-		if err := reconcileSerializedAuth(t.Context(), store, reg, pcfg, nil, newAssetAuthority(nil)); err != nil {
+		if err := reconcileSerializedAuth(t.Context(), view.Snapshot().Store(store), reg, pcfg, nil, newAssetAuthority(nil)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -161,43 +168,47 @@ func testPoolWithdrawalLiveAgentTicks(t *testing.T, during, failing bool) {
 		if reads == 0 {
 			t.Fatal("no record reads observed before backoff")
 		}
-		for range 4 {
-			clock = clock.Add(time.Minute)
+		for i, delay := range []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 4 * time.Minute, 5 * time.Minute, 5 * time.Minute} {
+			started := clock
+			proofs := int32(i + 1)
+			for _, elapsed := range []time.Duration{0, delay - time.Nanosecond} {
+				clock = started.Add(elapsed)
+				bs.refreshAll(t.Context())
+				tick()
+				if got := store.reads.Load(); got != reads {
+					t.Fatalf("backoff %s at %s read the store: before=%d after=%d starts=%d", delay, elapsed, reads, got, logs.starts.Load())
+				}
+				if logs.starts.Load() != proofs || logs.cgroups.Load() != proofs {
+					t.Fatalf("backoff %s at %s restarted proof: starts=%d pending=%d", delay, elapsed, logs.starts.Load(), logs.cgroups.Load())
+				}
+				if row, err := reg.Get(rt.Host); err != nil || row == nil || !svc.Fenced(rt.Host) {
+					t.Fatalf("failed proof lost row or fence: row=%+v err=%v", row, err)
+				}
+			}
+			clock = started.Add(delay)
 			bs.refreshAll(t.Context())
 			tick()
-			if got := store.reads.Load(); got != reads {
-				t.Fatalf("backoff read the store: before=%d after=%d starts=%d", reads, got, logs.starts.Load())
+			select {
+			case line := <-logs.done:
+				if !strings.Contains(line, "code=cgroup") {
+					t.Fatal(line)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("reported failure prevented retry after %s backoff", delay)
 			}
-			if row, err := reg.Get(rt.Host); err != nil || row == nil || !svc.Fenced(rt.Host) {
-				t.Fatalf("failed proof lost row or fence: row=%+v err=%v", row, err)
+			if logs.starts.Load() != proofs+1 || logs.cgroups.Load() != proofs {
+				t.Fatalf("expiry after %s did not start one new proof: starts=%d pending=%d", delay, logs.starts.Load(), logs.cgroups.Load())
 			}
-		}
-		if logs.starts.Load() != 1 {
-			t.Fatalf("backoff restarted proof: starts=%d", logs.starts.Load())
-		}
-		clock = clock.Add(time.Minute)
-		tick()
-		select {
-		case line := <-logs.done:
-			if !strings.Contains(line, "code=cgroup") {
-				t.Fatal(line)
+			if got := store.reads.Load(); got <= reads {
+				t.Fatalf("retry after %s did not read fresh record: before=%d after=%d", delay, reads, got)
 			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("reported failure prevented retry after backoff")
-		}
-		if logs.starts.Load() != 2 || logs.cgroups.Load() != 1 {
-			t.Fatalf("expiry did not start one new proof: starts=%d pending=%d", logs.starts.Load(), logs.cgroups.Load())
-		}
-		time.Sleep(1100 * time.Millisecond)
-		tick()
-		if logs.cgroups.Load() != 2 {
-			t.Fatalf("next tick did not consume retry failure: pending=%d", logs.cgroups.Load())
-		}
-		reads = store.reads.Load()
-		clock = clock.Add(time.Minute)
-		tick()
-		if store.reads.Load() != reads || logs.starts.Load() != 2 {
-			t.Fatalf("retry failure did not back off: before=%d after=%d starts=%d", reads, store.reads.Load(), logs.starts.Load())
+			t.Logf("backoff=%s: no reads before deadline; retried at deadline, starts=%d", delay, logs.starts.Load())
+			time.Sleep(1100 * time.Millisecond)
+			tick()
+			if logs.cgroups.Load() != proofs+1 {
+				t.Fatalf("next tick did not consume retry failure: pending=%d", logs.cgroups.Load())
+			}
+			reads = store.reads.Load()
 		}
 		return
 	}

@@ -150,28 +150,107 @@ func viewStore(ctx context.Context, live release.Store) (s release.Store, epoch 
 // unrestricted full pass, so every leg is re-run over everything at least
 // that often. The full pass runs on the fast converge loop's goroutine
 // (backstopFullDue); on a box where that loop is not armed only the
-// rebuild runs.
+// rebuild runs. With no view, only early requests run; the existing live-store
+// reconcile loops retain their normal cadence.
 func recordViewBackstopLoop(ctx context.Context, v *provision.RecordView) {
-	for {
+	var timer *time.Timer
+	var tick <-chan time.Time
+	if v != nil {
 		recordViewBackstop(ctx, v, &backstopFullDue)
+		timer = time.NewTimer(backstopEvery())
+		defer timer.Stop()
+		tick = timer.C
+	}
+	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(backstopEvery()):
+		case <-departureInventoryNudges.wake:
+			if ctx.Err() == nil && departureInventoryNudges.begin() {
+				recordViewBackstop(ctx, v, &backstopFullDue)
+			}
+		case <-tick:
+			recordViewBackstop(ctx, v, &backstopFullDue)
+			timer.Reset(backstopEvery())
 		}
 	}
 }
 
 // recordViewBackstop is one backstop round: the rebuild, then the request
-// for a full pass, whether or not the rebuild succeeded (a failed one
-// leaves the view unable to vouch, so that pass walks).
+// for a full pass, whether or not the rebuild succeeded. Without an index,
+// the full pass walks the live store and publishes the departure inventory.
 func recordViewBackstop(ctx context.Context, v *provision.RecordView, due *atomic.Bool) {
-	err := v.Rebuild(ctx)
-	publishHAIngressSnapshot(v.Snapshot(), err)
-	if err != nil {
-		log.Printf("agent: record view backstop: %v", err)
+	if v != nil {
+		err := v.Rebuild(ctx)
+		publishHAIngressSnapshot(v.Snapshot(), err)
+		if err != nil {
+			log.Printf("agent: record view backstop: %v", err)
+		}
 	}
 	due.Store(true)
+}
+
+// Three start times cover every departure observed before those rounds began.
+// Keeping only those times bounds memory even when another path abandons or
+// acknowledges a departure. A new controller does not reset the process budget.
+type inventoryNudger struct {
+	mu      sync.Mutex
+	wake    chan struct{}
+	now     func() time.Time
+	starts  [3]time.Time
+	pending time.Time
+}
+
+func newInventoryNudger(now func() time.Time) *inventoryNudger {
+	return &inventoryNudger{wake: make(chan struct{}, 1), now: now}
+}
+
+var departureInventoryNudges = newInventoryNudger(time.Now)
+
+func (n *inventoryNudger) eligible(observed, now time.Time) bool {
+	return now.After(observed) && !n.starts[0].After(observed) && (n.starts[2].IsZero() || now.Sub(n.starts[2]) >= time.Minute)
+}
+
+func (n *inventoryNudger) request(observed time.Time) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if !n.eligible(observed, n.now()) {
+		return
+	}
+	if observed.After(n.pending) {
+		n.pending = observed
+	}
+	select {
+	case n.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (n *inventoryNudger) begin() bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	now := n.now()
+	observed := n.pending
+	n.pending = time.Time{}
+	if observed.IsZero() || !n.eligible(observed, now) {
+		return false
+	}
+	n.starts[0], n.starts[1], n.starts[2] = n.starts[1], n.starts[2], now
+	return true
+}
+
+// requestDepartureInventory only signals the agent-lifetime backstop loop.
+// Early rounds are globally spaced by at least 60 s, with at most three after
+// any given departure evidence. One round serves all evidence predating its
+// start, even departures not scanned yet. Exhausted evidence waits for the
+// regular backstop; early rounds do not postpone that backstop.
+// Each indexed round costs one index GET and a full record walk: paginated
+// LISTs of accounts, apps, instances and sidecars, account and app metadata
+// GETs, and GETs for changed record bodies. Unchanged ETags reuse bodies.
+// The requested full converge pass has its usual additional reads. Without
+// an index, only that live-store full pass is requested.
+func requestDepartureInventory(_ context.Context, observed time.Time) {
+	departureInventoryNudges.request(observed)
 }
 
 // backstopEvery is release.ChangeIndexBackstop jittered by +-10%.

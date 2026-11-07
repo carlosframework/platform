@@ -20,7 +20,7 @@ package edge
 //   - the tunnel and steering-probe hostnames are unknown hosts to a door
 //     caller, in any spelling, and their handlers never run;
 //   - a host this box does not serve is dialled only when the owner its home
-//     box published is the caller's app, and only at the box Owner named;
+//     box published is the caller's app; substitutions keep that owner;
 //   - a host this box serves is checked against the FINAL upstream, after
 //     the gate's login re-resolution, before the gate, the cache and the
 //     dispatch.

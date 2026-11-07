@@ -1592,7 +1592,8 @@ func TestOwnerFoldsThroughExactAndWildcardLookup(t *testing.T) {
 		{"acme.go.tito.io", "titogo"},
 		{"ti.classic.tito.io", "classic"},
 	} {
-		acct, app, eip, box, ok := m.Owner(c.host)
+		owner, ok := m.Owner(c.host)
+		acct, app, eip, box := owner.Account, owner.App, owner.Dial, owner.Box
 		if !ok || acct != "bae" || app != c.app {
 			t.Fatalf("Owner(%s) = %s/%s %v, want bae/%s", c.host, acct, app, ok, c.app)
 		}
@@ -1601,7 +1602,7 @@ func TestOwnerFoldsThroughExactAndWildcardLookup(t *testing.T) {
 			t.Fatalf("Owner(%s) dials %s/%s, Home dials %s/%s", c.host, eip, box, heip, hbox)
 		}
 	}
-	if _, _, _, _, ok := m.Owner("a.b.classic.tito.io"); ok {
+	if _, ok := m.Owner("a.b.classic.tito.io"); ok {
 		t.Fatal("a two-label host must miss the one-label wildcard, as Home does")
 	}
 }
@@ -1619,8 +1620,8 @@ func TestOwnerIsFalseWithoutAnOwnerOrADialTarget(t *testing.T) {
 	m := newHomeMap(s, "annie")
 	refreshHomeMap(t, m)
 	for _, host := range []string{"mixed.test", "halfowned.test", "x.certonly.test", "own.test", "nowhere.test"} {
-		if acct, app, eip, box, ok := m.Owner(host); ok || acct != "" || app != "" || eip != "" || box != "" {
-			t.Errorf("Owner(%s) = %q/%q %q/%q %v, want zeros and false", host, acct, app, eip, box, ok)
+		if owner, ok := m.Owner(host); ok || owner.Account != "" || owner.App != "" || owner.Dial != "" || owner.Box != "" {
+			t.Errorf("Owner(%s) = %q/%q %q/%q %v, want zeros and false", host, owner.Account, owner.App, owner.Dial, owner.Box, ok)
 		}
 	}
 	// An exact entry with no owner is the winner: the lookup does not fall
@@ -1628,11 +1629,11 @@ func TestOwnerIsFalseWithoutAnOwnerOrADialTarget(t *testing.T) {
 	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{`+
 		`"exact.wild.test":{"role":"home"},"*.wild.test":{"role":"home","account":"bae","app":"titogo"}}}`)
 	refreshHomeMap(t, m)
-	if _, _, _, _, ok := m.Owner("exact.wild.test"); ok {
+	if _, ok := m.Owner("exact.wild.test"); ok {
 		t.Error("an ownerless exact entry borrowed the wildcard's owner")
 	}
 	var nilMap *homeMap
-	if acct, app, eip, box, ok := nilMap.Owner("acme.go.tito.io"); ok || acct != "" || app != "" || eip != "" || box != "" {
+	if owner, ok := nilMap.Owner("acme.go.tito.io"); ok || owner.Account != "" || owner.App != "" || owner.Dial != "" || owner.Box != "" {
 		t.Error("a nil map answered an owner")
 	}
 }
@@ -1647,14 +1648,15 @@ func TestOwnerOfARouteReplacingAnAliasIsTheRoutes(t *testing.T) {
 		`"ownerless.test":{"role":"home"}}}`)
 	m := newHomeMap(s, "annie")
 	refreshHomeMap(t, m)
-	acct, app, eip, box, ok := m.Owner("shared.test")
+	owner, ok := m.Owner("shared.test")
+	acct, app, eip, box := owner.Account, owner.App, owner.Dial, owner.Box
 	if !ok || acct != "bae" || app != "titogo" || eip != "3.3.3.3" || box != "carol" {
 		t.Fatalf("Owner(shared.test) = %s/%s %s/%s %v, want the route's bae/titogo on carol", acct, app, eip, box, ok)
 	}
 	// The ownerless route on carol replaces betty's owned alias: its lack of
 	// an owner is not filled in from the alias it beat.
-	if _, _, _, box, ok := m.Owner("ownerless.test"); ok {
-		t.Fatalf("Owner(ownerless.test) = %s, true; the losing alias's owner leaked into the winner", box)
+	if owner, ok := m.Owner("ownerless.test"); ok {
+		t.Fatalf("Owner(ownerless.test) = %s, true; the losing alias's owner leaked into the winner", owner.Box)
 	}
 	if _, box, _ := m.Home("ownerless.test"); box != "carol" {
 		t.Fatalf("Home(ownerless.test) = %s, want carol", box)

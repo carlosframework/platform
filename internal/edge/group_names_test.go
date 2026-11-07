@@ -123,7 +123,7 @@ func TestGroupNamesClosedCatchallChildren(t *testing.T) {
 			if got := m.resolveName("new.example.com", nil, false); got.State != edgesfile.NameHeld {
 				t.Errorf("child = %+v, want held", got)
 			}
-			if _, _, _, _, ok := m.Owner("new.example.com"); ok {
+			if _, ok := m.Owner("new.example.com"); ok {
 				t.Error("closed child has dial owner")
 			}
 			w := httptest.NewRecorder()
@@ -209,7 +209,7 @@ func TestGroupNamesBeforeAdmission(t *testing.T) {
 					if !ok || ip != "" || box != "" {
 						t.Errorf("ExactHome = %q %q %v; want held", ip, box, ok)
 					}
-					if _, _, _, _, ok := m.Owner(tc.key); ok {
+					if _, ok := m.Owner(tc.key); ok {
 						t.Error("closed owner authorized a dial")
 					}
 					if _, ok := m.AssetsFor(tc.key, time.Now()); ok {
@@ -279,7 +279,7 @@ func TestGroupNamesBeforeAdmission(t *testing.T) {
 			if !exact || (ip != "") != tc.want || (tc.want && box != "z-open") {
 				t.Fatalf("ExactHome %q %q %v", ip, box, exact)
 			}
-			_, _, _, _, owned := m.Owner("a.example.com")
+			_, owned := m.Owner("a.example.com")
 			if owned != tc.want {
 				t.Fatalf("Owner eligible=%v", owned)
 			}
@@ -299,7 +299,8 @@ func TestGroupNamesBeforeAdmission(t *testing.T) {
 		putJSON(t, s, edgesfile.Key("z-open"), `{"v":1,"box":"z-open","eip":"192.0.2.2","hosts":{"*.example.com":{"role":"home","alias":true,"account":"b","app":"shop","target_host":"b.other.net"}}}`)
 		m := newHomeMap(s, "observer")
 		refreshHomeMap(t, m)
-		acct, _, ip, box, ok := m.Owner("new.example.com")
+		owner, ok := m.Owner("new.example.com")
+		acct, ip, box := owner.Account, owner.Dial, owner.Box
 		if !ok || acct != "b" || ip != "192.0.2.2" || box != "z-open" {
 			t.Fatalf("peer catchall %s %s %s %v", acct, ip, box, ok)
 		}

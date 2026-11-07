@@ -69,7 +69,8 @@ func TestAdmissionExactNameStopsPeerWildcard(t *testing.T) {
 				for label, m := range map[string]*homeMap{"peer": s.b.homes, "observer": observer} {
 					entry, held := m.lookupHome(host)
 					eip, box, exact := m.ExactHome(host)
-					acct, _, _, _, owned := m.Owner(host)
+					owner, owned := m.Owner(host)
+					acct := owner.Account
 					if state.closed {
 						if !held || entry.dial || entry.eip != "" || entry.box != "" {
 							t.Errorf("%s lookupHome = %+v, %v; want held with no dial target", label, entry, held)

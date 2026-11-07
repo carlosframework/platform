@@ -206,7 +206,7 @@ func TestBackhaulShareDoorExempt(t *testing.T) {
 	req.RemoteAddr = net.JoinHostPort(shareClientA, "40000")
 	req = req.WithContext(context.WithValue(req.Context(), doorCallerKey{}, doorCaller{Account: "shop", App: "web"}))
 	rec := httptest.NewRecorder()
-	if !s.e.backhaulTo(rec, req, "example.com", s.eip, "betty") {
+	if !s.e.backhaulTo(rec, req, "example.com", s.eip, "betty", backhaulOwner{}) {
 		t.Fatal("backhaulTo declined the request")
 	}
 	if rec.Code != http.StatusOK || rec.Body.String() != homeEdgeBody {

@@ -1,8 +1,10 @@
 package edge
 
 import (
+	"encoding/json"
 	"time"
 
+	"github.com/carlosframework/platform/internal/boxchoice"
 	"github.com/carlosframework/platform/internal/edgesfile"
 )
 
@@ -55,5 +57,47 @@ func (m *homeMap) boxInView(ref string, now time.Time) (dial string, ok bool) {
 	}
 	reader := edgesfile.Reader{Box: m.self, Self: own.dialPoint(), SelfKnown: true, PrivateDial: m.privateDial}
 	dial = reader.Dial(peer.dialPoint())
+	return dial, dial != ""
+}
+
+// boxInRegionView validates a holder against the destination box's region.
+// The sender's file chooses public or private dialing; it does not define
+// the destination's placement or data store.
+func (m *homeMap) boxInRegionView(ref, destination string, now time.Time) (string, bool) {
+	if m == nil || ref == "" || ref == "none" || ref == m.self {
+		return "", false
+	}
+	return m.boxInRegionSnapshot(m.snapshot(), ref, destination, now)
+}
+
+func (m *homeMap) boxInRegionSnapshot(snap *homeSnapshot, ref, destination string, now time.Time) (string, bool) {
+	if ref == "" || ref == "none" || ref == m.self {
+		return "", false
+	}
+	var own, target, peer edgesFileView
+	var ownKnown, targetKnown, peerKnown bool
+	for _, f := range snap.files {
+		if f.Box == m.self {
+			own, ownKnown = f, true
+		}
+		if f.Box == destination {
+			target, targetKnown = f, true
+		}
+		if f.Box == ref {
+			peer, peerKnown = f, true
+		}
+	}
+	if !targetKnown || !peerKnown || target.Region == "" || peer.Region != target.Region || peer.Placement != target.Placement || peer.placementNull || target.placementNull {
+		return "", false
+	}
+	if peer.DataBucket == "" || peer.DataBucket != target.DataBucket || peer.SecretsKeyFP != target.SecretsKeyFP || !peer.HomeEligible() {
+		return "", false
+	}
+	var generation string
+	if json.Unmarshal(peer.Generation, &generation) != nil || !boxchoice.HeadroomFresh(generation, now) {
+		return "", false
+	}
+	reader := edgesfile.Reader{Box: m.self, Self: own.dialPoint(), SelfKnown: ownKnown, PrivateDial: m.privateDial}
+	dial := reader.Dial(peer.dialPoint())
 	return dial, dial != ""
 }

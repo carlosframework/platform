@@ -337,6 +337,9 @@ type homeMap struct {
 	// logThrottled to inherit the cap from, so it gets its own.
 	staleHopN map[string]int
 
+	// Backhaul suspicion changes preference only; it never removes a claim.
+	backhaulSuspects map[string]time.Time // guarded by mu
+
 	// The mirrored mesh keys, read on the same refresh. Replaced only on a
 	// SUCCESSFUL load: a bucket blip leaves the last good key verifying hops,
 	// exactly as a blip leaves the last good host map routing them.
@@ -1080,8 +1083,7 @@ func (m *homeMap) ExactHome(host string) (eip, box string, ok bool) {
 }
 
 // lookupHome is Home's lookup, answering the whole winning entry from one
-// snapshot read. Home and Owner both go through it, so they can never pick
-// different entries for the same host.
+// snapshot read. Home and Owner use the same namespace resolver.
 func (m *homeMap) lookupHome(host string) (homeEntry, bool) {
 	if m == nil || m.self == "" {
 		return homeEntry{}, false
@@ -1140,23 +1142,17 @@ func resolveHomeName(host string, local []edgesfile.NameClaim, exact bool, hosts
 	return edgesfile.ResolveNameAuthority(host, local, peers)
 }
 
-// Owner answers, from one read of one snapshot, both whom the edge-local
-// door must check and where it would dial (#175 P7), so the check and the
-// dial cannot disagree. The lookup is Home's, one-label wildcard included,
-// and eip and box are exactly what Home returns for the same host.
-//
-// ok is false, and everything else zero, when the winning entry is not a
-// dial target or published no owner: a hostname split between apps, or a
-// publisher that predates the field. An ownerless exact entry does not fall
-// through to a wildcard that names one, because the exact entry is the one
-// Home dials. A nil map, or one with no self label, answers nothing, as Home
-// does.
-func (m *homeMap) Owner(host string) (account, app, eip, box string, ok bool) {
-	h, found := m.lookupHome(host)
-	if !found || h.account == "" || h.app == "" {
-		return "", "", "", "", false
+// Owner returns the serving claim and its owner from one snapshot (#175 P7).
+// The door checks its account and app, then passes the full name, class and
+// target identity to backhaulTo. A substitute must match that identity even
+// if the snapshot changes before the dial. Without one, dial this claim's box.
+// An ownerless or held exact name cannot borrow a wildcard's owner.
+func (m *homeMap) Owner(host string) (edgesfile.NameClaim, bool) {
+	r := m.resolveName(host, nil, false)
+	if r.State != edgesfile.NameDialable || r.Serving.Account == "" || r.Serving.App == "" {
+		return edgesfile.NameClaim{}, false
 	}
-	return h.account, h.app, h.eip, h.box, true
+	return r.Serving, true
 }
 
 // assetsFreshFor is how old a host's authority time may be and still be

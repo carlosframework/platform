@@ -323,8 +323,8 @@ func TestDoorRemoteHostChecksThePublishedOwner(t *testing.T) {
 	m := newHomeMap(s.store, "annie")
 	refreshHomeMap(t, m)
 	s.e.homes.Store(m)
-	if acct, app, gotEIP, box, ok := m.Owner("example.com"); !ok || acct != "bae" || app != "titogo" || gotEIP != eip || box != doorHomeEdgeKey {
-		t.Fatalf("precondition: Owner = %q %q %q %q %v", acct, app, gotEIP, box, ok)
+	if owner, ok := m.Owner("example.com"); !ok || owner.Account != "bae" || owner.App != "titogo" || owner.Dial != eip || owner.Box != doorHomeEdgeKey {
+		t.Fatalf("precondition: Owner = %q %q %q %q %v", owner.Account, owner.App, owner.Dial, owner.Box, ok)
 	}
 
 	r := s.do(t, http.MethodGet, "example.com", "/", s.key, nil, nil)
