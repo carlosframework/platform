@@ -29,7 +29,7 @@ func (f *fakeFS) setFree(v uint64) {
 	f.mu.Unlock()
 }
 
-const worstReserve = 2*MaxBody + metaReserve
+var worstReserve = 2*MaxBody + metaReserve
 
 // fillStore opens a Store over a real temporary directory with a fake FS that
 // has plenty of room, and a budget big enough for many worst-case fills.
@@ -98,7 +98,7 @@ func TestReserveRefusesTooLarge(t *testing.T) {
 func TestReserveRefusesBelowTheFloor(t *testing.T) {
 	s, fs, _ := fillStore(t)
 	fs.total = 8 << 30
-	fs.free = 8<<30*15/100 + worstReserve // exactly one reservation above the floor
+	fs.free = 8<<30*15/100 + uint64(worstReserve) // exactly one reservation above the floor
 	first, err := s.Reserve(testKey("shop", "/a"), -1)
 	if err != nil {
 		t.Fatalf("first reservation: %v", err)
@@ -257,7 +257,7 @@ func TestWritePastMaxBodyFails(t *testing.T) {
 	}
 	defer f.Abort()
 	chunk := make([]byte, 1<<20)
-	for i := 0; i < MaxBody>>20; i++ {
+	for i := int64(0); i < MaxBody>>20; i++ {
 		if _, err := f.Write(chunk); err != nil {
 			t.Fatalf("chunk %d: %v", i, err)
 		}
@@ -418,7 +418,7 @@ func TestReserveResamplesWhenACommitLandsAfterItsSample(t *testing.T) {
 	floor := uint64(total) * floorPercent / 100
 	body := make([]byte, 1<<20)
 	onDisk := uint64(len(body)) + 4096 // what the fake disk loses when a commits
-	start := floor + worstReserve + onDisk/2
+	start := floor + uint64(worstReserve) + onDisk/2
 	fs.total = total
 	fs.setFree(start)
 

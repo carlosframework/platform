@@ -13,10 +13,10 @@ import (
 	"sync"
 )
 
-const (
-	// MaxBody is the largest identity body the store will hold.
-	MaxBody = 32 << 20
+// MaxBody is the largest identity body the store will hold. A variable only so a test can shorten it.
+var MaxBody int64 = 32 << 20
 
+const (
 	// metaReserve is the disk a reservation sets aside for the .meta file.
 	metaReserve = 64 << 10
 

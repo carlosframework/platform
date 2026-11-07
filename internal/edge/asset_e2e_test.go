@@ -1321,8 +1321,14 @@ func TestAssetE2EFarCatchBehindALocalWildcard(t *testing.T) {
 	}
 }
 
+// The cap is shortened to 1 MiB for the test: past the cap an unsized body
+// has been written to disk on both edges up to the cap, and at the real
+// 32 MiB that is 64 MiB of writes a loaded CI runner's disk took longer to
+// absorb than the client's 30 s (main 80385b81). The paths under test are
+// the production ones; only the number is smaller.
 func TestAssetE2EOversizedResponseIsStoredNowhere(t *testing.T) {
-	big := strings.Repeat("x", 33<<20)
+	shortenAssetMaxBody(t, 1<<20)
+	big := strings.Repeat("x", int(assetcache.MaxBody)+512<<10)
 	x := newAssetE2E(t, assetE2EOpts{handler: func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/javascript")
 		w.Header().Set("Cache-Control", "public, max-age=3600")
@@ -1355,6 +1361,16 @@ func TestAssetE2EOversizedResponseIsStoredNowhere(t *testing.T) {
 			}
 		})
 	}
+}
+
+// shortenAssetMaxBody sets the store's body cap to n until the test ends.
+// Call it before building a scene: cleanups run last-in first-out, so the
+// cap comes back after the scene's servers have stopped reading it.
+func shortenAssetMaxBody(t *testing.T, n int64) {
+	t.Helper()
+	old := assetcache.MaxBody
+	assetcache.MaxBody = n
+	t.Cleanup(func() { assetcache.MaxBody = old })
 }
 
 // The far edge's published view names a generation, then an owner, that the

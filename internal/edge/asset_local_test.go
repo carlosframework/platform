@@ -276,7 +276,7 @@ func TestLocalFillSendsNoCookieOrAuthorization(t *testing.T) {
 }
 
 func TestLocalRefusedResponseServedNotStored(t *testing.T) {
-	big := strings.Repeat("x", assetcache.MaxBody+1)
+	big := strings.Repeat("x", int(assetcache.MaxBody)+1)
 	cases := []struct {
 		name string
 		h    http.HandlerFunc
