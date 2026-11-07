@@ -303,7 +303,7 @@ func TestDemoClaimBrowserCorrectionLimits(t *testing.T) {
 					t.Fatal("send limit preserved old proof after correction")
 				}
 				// A withheld challenge must not be distinguishable from a sent one on the page.
-				if w := b.request("GET", "/demo/claim", nil); !strings.Contains(w.Body.String(), demoClaimCodeIntro) || !strings.Contains(w.Body.String(), `id="code"`) {
+				if w := b.request("GET", "/demo/claim", nil); !strings.Contains(w.Body.String(), "We sent a six-digit code to ") || !strings.Contains(w.Body.String(), `id="code"`) {
 					t.Fatal("withheld challenge missing")
 				}
 			}

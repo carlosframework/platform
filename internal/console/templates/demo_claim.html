@@ -17,7 +17,7 @@
 #claim .claim-card:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
 #claim .claim-card:has(:disabled) { color: var(--muted); background: var(--rst-surface-2); cursor: not-allowed; }
 #claim .claim-card input { flex: none; width: 1.1rem; height: 1.1rem; margin-top: 0.25rem; accent-color: var(--accent); }
-#claim .claim-card strong, #claim .claim-card span span { display: block; }
+#claim .claim-card strong, #claim .claim-card .claim-detail { display: block; }
 #claim .claim-detail { color: var(--muted); font-size: 0.9rem; }
 #claim .claim-single { margin: 1.5rem 0; }
 #claim .claim-single p { margin-bottom: 0.35rem; }
@@ -43,43 +43,142 @@
 #claim .claim-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
 #claim .claim-result { margin: 1.5rem 0; }
 #claim .claim-result .btn { display: inline-block; max-width: 100%; white-space: normal; overflow-wrap: anywhere; padding: 0.65rem 1.25rem; }
+#claim { max-width: 38rem; padding-top: 2.5rem; --claim-good: light-dark(#1f7a4d,#6fd3a0); --claim-warn: light-dark(#8a5a12,#f0b34a); }
+#claim [hidden] { display: none !important; }
+#claim h1 { font-size: clamp(1.75rem,5vw,2.25rem); line-height: 1.15; }
+#claim .claim-ticket { position: relative; display: grid; grid-template-columns: auto minmax(0,1fr); gap: .9rem; align-items: center; padding: 1rem; margin: 0 0 1.75rem; border: 1px solid var(--rack-edge); border-radius: 14px; background: var(--panel-cool); box-shadow: var(--shadow-module); }
+#claim .claim-tile { display: grid; place-items: center; width: 3.25rem; height: 3.25rem; border-radius: 12px; background: var(--rst-accent-fill); color: white; }
+#claim .claim-tile svg { width: 26px; height: 26px; }
+#claim .claim-ticket-body { min-width: 0; display: grid; gap: .2rem; }
+#claim .claim-address { display: grid; font: .84rem/1.5 ui-monospace,monospace; }
+#claim .claim-address a { grid-area: 1/1; color: var(--muted); text-decoration: none; }
+#claim .claim-life { display: flex; align-items: center; gap: .4rem; font-size: .85rem; color: var(--muted); }
+#claim .claim-clock { width: 16px; height: 16px; fill: none; stroke: var(--accent); stroke-width: 1.8; }
+#claim .claim-tick, #claim .claim-new { display: none; }
+#claim .is-settled .claim-new { display: block; color: var(--claim-good); }
+#claim .is-settled .claim-old, #claim .is-settled .claim-clock circle, #claim .is-settled .claim-hands { display: none; }
+#claim .is-settled .claim-tick { display: block; stroke: var(--claim-good); }
+#claim .claim-proof input:not([type=hidden]) { border-radius: 10px; min-height: 50px; }
+#claim #code { font-size: 1.6rem; letter-spacing: .3em; text-align: center; }
+#claim .claim-keymail { margin: 1rem 0; padding: 1rem 0; border-block: 1px solid var(--rule); font-size: .9rem; }
+#claim .claim-keymail p { color: var(--muted); margin: .4rem 0 0; }
+#claim .claim-single { display: block; }
+#claim .claim-slots { display: flex; gap: 3px; flex-wrap: wrap; margin: .5rem 0; }
+#claim .claim-slots i { width: 18px; height: 5px; border-radius: 3px; background: var(--rule); }
+#claim .claim-slots i.used { background: var(--accent); }
+#claim .claim-card:has(:disabled) .used { background: var(--claim-warn); }
+#claim button[type=submit] { min-height: 50px; border-radius: 10px; }
+#claim button.is-working { color: var(--rst-on-accent-fill); opacity: 1; }
+#claim button.btn-secondary.is-working { color: var(--accent); }
+#claim button.is-working::after { display: none; }
+#claim .claim-spinner, #claim button.is-working::before { content: ""; display: inline-block; width: 1rem; height: 1rem; margin-right: .6rem; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; vertical-align: -.15em; animation: claim-spin .7s linear infinite; }
+#claim .claim-transit { display: grid; grid-template-columns: 3.25rem 1fr 3.25rem; align-items: center; gap: .75rem; margin: 2rem 0; }
+#claim .claim-transit > span:not(.claim-track) { display: grid; place-items: center; height: 3.25rem; border: 1px dashed var(--muted); border-radius: 12px; }
+#claim .claim-transit svg { width: 24px; height: 24px; }
+#claim .claim-transit .claim-home { color: white; background: var(--rst-accent-fill); border-style: solid; }
+#claim .claim-track { position: relative; height: 2px; border-top: 2px dashed var(--rule); }
+#claim .claim-track i { position: absolute; top: -5px; left: 0; width: 7px; height: 7px; border-radius: 2px; background: var(--accent); opacity: 0; }
+#claim [data-stage="1"] .claim-track i { animation: claim-travel 1.8s ease-in-out infinite; }
+#claim .claim-track i:nth-child(2) { animation-delay: .25s; }
+#claim .claim-track i:nth-child(3) { animation-delay: .5s; }
+#claim [data-stage="2"] .claim-home { animation: claim-breathe 1.6s ease-in-out infinite; }
+#claim .claim-steps { list-style: none; padding: 0; }
+#claim .claim-steps li { position: relative; min-height: 3rem; padding: 0 0 1.5rem 2.5rem; }
+#claim .claim-step-detail { display: block; font-weight: 400; font-size: .95rem; margin-top: .25rem; }
+#claim .claim-node { position: absolute; left: 0; top: 0; width: 26px; height: 26px; border: 2px solid var(--muted); border-radius: 50%; display: grid; place-items: center; }
+#claim .claim-node svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; opacity: 0; }
+#claim [aria-current=step] .claim-node { border-color: var(--accent); }
+#claim [aria-current=step] .claim-node::before { content: ""; position: absolute; inset: -2px; border: 2px solid transparent; border-top-color: var(--accent); border-radius: 50%; animation: claim-spin .7s linear infinite; }
+#claim [aria-current=step] .claim-node::after { content: ""; position: absolute; inset: 7px; background: var(--accent); border-radius: 50%; }
+#claim .claim-steps .is-done .claim-node { color: var(--claim-good); border-color: var(--claim-good); }
+#claim .claim-steps .is-done svg { opacity: 1; }
+#claim .claim-steps .is-failed { color: var(--claim-warn); }
+#claim .claim-steps .is-failed .claim-node { border-color: var(--claim-warn); }
+#claim .claim-result .claim-open { display: block; width: 100%; text-align: center; font-size: 2rem; font-weight: 700; padding: 1.25rem; border-radius: 12px; }
+#claim .claim-result-address { text-align: center; font: .85rem/1.5 ui-monospace,monospace; color: var(--muted); }
+#claim .claim-next { margin-top: 2rem; padding-top: 1.5rem; border-top: 1px solid var(--rule); }
+#claim .claim-next h2 { font-size: 1.15rem; }
+#claim .claim-next h3 { font-size: 1rem; margin-bottom: .3rem; }
+#claim .claim-next p { color: var(--muted); }
+#claim .claim-paste { display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: center; gap: .75rem; border: 1px solid var(--rule); padding: .6rem; border-radius: 10px; background: var(--rst-surface-2); }
+#claim .claim-paste code { background: transparent; padding: 0; white-space: normal; overflow-wrap: anywhere; font-size: .84rem; }
+#claim .claim-paste button { min-height: 44px; }
+#claim .claim-command { border-top: 1px solid var(--rule); padding-top: 1rem; }
+#claim .claim-command summary { cursor: pointer; min-height: 44px; font-weight: 600; }
+#claim .claim-burst { position: absolute; left: 2.6rem; top: 2.6rem; pointer-events: none; }
+#claim .claim-burst i { position: absolute; width: 7px; height: 7px; border-radius: 2px; background: var(--accent); opacity: 0; }
+#claim .claim-burst i:nth-child(1) { --a: -110deg; --d: 70px; }
+#claim .claim-burst i:nth-child(2) { --a: -70deg; --d: 105px; background: light-dark(#067a68,#2fd4ac); }
+#claim .claim-burst i:nth-child(3) { --a: -40deg; --d: 90px; }
+#claim .claim-burst i:nth-child(4) { --a: -10deg; --d: 140px; background: #e7a7d9; }
+#claim .claim-burst i:nth-child(5) { --a: 20deg; --d: 120px; }
+#claim .claim-burst i:nth-child(6) { --a: 50deg; --d: 90px; background: #e7a7d9; }
+#claim .claim-burst i:nth-child(7) { --a: 90deg; --d: 65px; }
+#claim .claim-burst i:nth-child(8) { --a: -150deg; --d: 45px; }
+#claim.is-celebrating .claim-burst i { animation: claim-burst 1.1s ease-out .3s both; }
+#claim.is-celebrating .claim-address .claim-new { animation: claim-wipe-in .7s ease-out .3s both; }
+#claim.is-celebrating .claim-address .claim-old { display: block; animation: claim-wipe-out .45s ease-out both; }
+#claim.is-celebrating .claim-tick { stroke-dasharray: 20; animation: claim-tick .45s ease-out .55s both; }
+#claim.is-celebrating #claim-finished { animation: claim-fade .5s ease .8s both; }
+@keyframes claim-spin { to { transform: rotate(1turn); } }
+@keyframes claim-travel { 0% { left: 0; opacity: 0; } 20%,80% { opacity: 1; } 100% { left: 100%; opacity: 0; } }
+@keyframes claim-breathe { 50% { box-shadow: 0 0 0 6px var(--accent-soft); } }
+@keyframes claim-wipe-in { from { clip-path: inset(0 100% 0 0); } to { clip-path: inset(0); } }
+@keyframes claim-wipe-out { to { clip-path: inset(0 0 0 100%); opacity: 0; } }
+@keyframes claim-tick { from { stroke-dashoffset: 20; } to { stroke-dashoffset: 0; } }
+@keyframes claim-fade { from { opacity: .15; } to { opacity: 1; } }
+@keyframes claim-burst { 0% { opacity: 1; transform: rotate(var(--a)) translateX(6px) scale(.4); } 70% { opacity: 1; } 100% { opacity: 0; transform: rotate(var(--a)) translateX(var(--d)) rotate(90deg); } }
+@media (prefers-reduced-motion: reduce) {
+ #claim *, #claim *::before, #claim *::after { animation: none !important; transition: none !important; }
+ #claim .claim-track i, #claim .claim-burst, #claim.is-celebrating .claim-address .claim-old { display: none; }
+ #claim.is-celebrating #claim-finished { animation: claim-fade .2s ease both !important; }
+}
 </style>
 </head>
 <body>
 {{template "console_header" .Chrome}}
-<main id="claim" data-failed="{{.Copy.failed}}" data-expired="{{.Copy.expired}}" data-kept="{{.Copy.kept}}" data-taken-down="{{.Copy.takenDown}}" data-invalid="{{.Copy.invalid}}">
-<h1>{{if eq .State "claimed"}}{{.Copy.complete}}{{else}}{{.Copy.title}}{{end}}</h1>
-{{if .DemoName}}<div class="claim-summary">
-<strong>{{.DemoName}}</strong><a href="https://{{.DemoHost}}" rel="noreferrer">{{.DemoHost}}</a>
-<p>{{.Copy.saved}} {{.Permanent}}</p>
+<main id="claim" data-title="{{.Copy.title}}" data-state="{{.State}}" data-complete-heading="{{.Copy.completeHeading}}" data-expired-heading="{{.Copy.expiredHeading}}" data-kept-heading="{{.Copy.keptHeading}}" data-failed="{{.Copy.failed}}" data-expired="{{.Copy.expired}}" data-kept="{{.Copy.kept}}" data-taken-down="{{.Copy.takenDown}}" data-invalid="{{.Copy.invalid}}">
+{{if .DemoName}}<div class="claim-ticket{{if eq .State "claimed"}} is-settled{{end}}">
+<span class="claim-tile" aria-hidden="true">{{icon "layers"}}</span>
+<div class="claim-ticket-body"><strong>{{.DemoName}}</strong>
+<span class="claim-address"><a class="claim-old" href="https://{{.DemoHost}}" rel="noreferrer">{{.DemoHost}}</a><a class="claim-new" href="{{.URL}}" rel="noreferrer">{{.URL}}</a></span>
+<span class="claim-life"><svg class="claim-clock" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path class="claim-hands" d="M8 4v4l3 2"/><path class="claim-tick" d="M4 8l3 3 5-6"/></svg><time class="claim-old" datetime="{{.EndTime}}" title="{{.EndTime}}">{{.TimeLeft}}</time><span class="claim-new">{{.Copy.done}}</span></span></div>
+<span class="claim-burst" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>
 </div>{{end}}
+<h1 id="claim-heading">{{if eq .State "claimed"}}{{.Copy.completeHeading}}{{else if or (eq .State "stopping") (eq .State "aborted")}}{{.Copy.failureHeading}}{{else if .EmailPending}}{{.Copy.codeHeading}}{{else if and .Address (gt .Eligible 1)}}{{.Copy.accountsHeading}}{{else if eq .State "proof"}}{{.Copy.heading}}{{else}}{{.Copy.title}}{{end}}</h1>
 {{if .Error}}<p role="alert">{{.Error}}</p><p><a href="/demo/claim">{{.Copy.back}}</a></p>{{end}}
 {{if eq .State "no_accounts"}}<p>{{.Copy.identity}} <strong>{{.Address}}</strong></p><p>{{.Copy.noAccounts}}</p>
-<fieldset class="claim-unavailable"><legend>{{.Copy.unavailableAccounts}}</legend>{{range .Accounts}}{{template "claim_card" .}}{{end}}</fieldset>{{end}}
+<fieldset class="claim-unavailable"><legend>{{.Copy.accountsLabel}}</legend>{{range .Accounts}}{{template "claim_card" .}}{{end}}</fieldset>{{end}}
 <input type="hidden" name="nonce" value="{{.Nonce}}">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <p id="claim-error" role="alert" tabindex="-1" hidden></p>
-{{if eq .State "missing"}}<p>{{.Copy.missing}}</p>{{end}}
+<p id="claim-opening" role="status"{{if ne .State "missing"}} hidden{{end}}><span class="claim-spinner" aria-hidden="true"></span>{{.Copy.opening}}</p>{{if eq .State "missing"}}<p id="claim-missing" hidden>{{.Copy.missing}}</p>{{end}}
+<div id="claim-expired-next" hidden><p>{{.Copy.newDemo}}</p><div class="claim-paste"><code id="claim-new-demo">{{.Copy.newDemoLine}}</code><button class="btn-sm btn-secondary" type="button" data-copy-target="claim-new-demo" data-copy="{{.Copy.copy}}" data-copied="{{.Copy.copied}}" hidden>{{.Copy.copy}}</button></div></div>
+<p id="claim-kept-next" hidden><a href="/?next=%2Fdemo%2Fclaim">{{.Copy.consoleSignin}}</a></p>
 {{if eq .State "disabled"}}<p>{{.Copy.disabled}}</p>{{end}}
 {{if or (eq .State "claiming") (eq .State "stopping")}}
-<div id="claim-progress" data-neutral="{{.Copy.title}}" data-stopping="{{.Copy.stopping}}" data-copying="{{.Copy.copying}}" data-starting="{{.Copy.starting}}" data-done="{{.Copy.done}}" data-aborted="{{.Copy.aborted}}" data-poll-failed="{{.Copy.pollFailed}}">
+<div id="claim-progress" data-stage="{{.Step}}" data-failure-heading="{{.Copy.failureHeading}}" data-neutral="{{.Copy.resuming}}" data-stopping="{{.Copy.stopping}}" data-copying="{{.Copy.copying}}" data-starting="{{.Copy.starting}}" data-done="{{.Copy.done}}" data-aborted="{{.Copy.aborted}}" data-poll-failed="{{.Copy.pollFailed}}">
+<p id="claim-status"{{if gt .Step 0}} class="claim-sr-only"{{end}} role="status" aria-live="polite">{{if eq .State "stopping"}}{{.Copy.stopping}}{{else if eq .Step 2}}{{.Copy.starting}}{{else if eq .Step 1}}{{.Copy.copying}}{{else}}<span class="claim-spinner" aria-hidden="true"></span>{{.Copy.resuming}}{{end}}</p>
+<div class="claim-transit" aria-hidden="true"><span>{{icon "layers"}}</span><span class="claim-track"><i></i><i></i><i></i></span><span class="claim-home">{{icon "server"}}</span></div>
 <ol class="claim-steps">
-<li data-step="1"{{if eq .Step 1}} aria-current="step"{{end}}>{{.Copy.copying}}</li>
-<li data-step="2"{{if eq .Step 2}} aria-current="step"{{end}}>{{.Copy.starting}}</li>
-<li data-step="3"{{if eq .Step 3}} aria-current="step"{{end}}>{{.Copy.done}}</li>
+<li data-step="1"{{if gt .Step 1}} class="is-done"{{end}}{{if eq .Step 1}} aria-current="step"{{end}}><span class="claim-node" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M3 8l3 3 7-7"/></svg></span><strong>{{.Copy.copying}}</strong><span class="claim-step-detail">{{.Copy.copyingDetail}}</span></li>
+<li data-step="2"{{if gt .Step 2}} class="is-done"{{end}}{{if eq .Step 2}} aria-current="step"{{end}}><span class="claim-node" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M3 8l3 3 7-7"/></svg></span><strong>{{.Copy.starting}}</strong><span class="claim-step-detail">{{.Copy.startingDetail}}</span></li>
+<li data-step="3"{{if eq .Step 3}} aria-current="step"{{end}}><span class="claim-node" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M3 8l3 3 7-7"/></svg></span><strong>{{.Copy.done}}</strong></li>
 </ol>
-<p id="claim-status"{{if gt .Step 0}} class="claim-sr-only"{{end}} role="status" aria-live="polite">{{if eq .State "stopping"}}{{.Copy.stopping}}{{else if eq .Step 2}}{{.Copy.starting}}{{else if eq .Step 1}}{{.Copy.copying}}{{else}}{{.Copy.title}}{{end}}</p>
+
 <a id="claim-reload" href="/demo/claim">{{.Copy.reload}}</a>
 </div>{{end}}
 {{if eq .State "aborted"}}<p>{{.Copy.aborted}}</p>{{end}}
-{{if eq .State "claimed"}}
-<p class="claim-result"><a class="btn" href="{{.URL}}" rel="noreferrer">{{.URL}}</a></p>
-<p><strong>{{.App}}</strong></p><p>{{.Copy.oldAddress}}</p>
-<div class="claim-command">
-<p>{{.Copy.cliCommandLabel}}</p>
-<pre><code id="claim-cli-command">{{.Copy.next}}</code></pre>
-<button id="claim-copy" class="btn-sm btn-secondary" type="button" data-copy="{{.Copy.copy}}" data-copied="{{.Copy.copied}}" aria-live="polite" hidden>{{.Copy.copy}}</button>
-</div>
+{{if or (eq .State "claimed") (eq .State "claiming") (eq .State "stopping")}}
+<div id="claim-finished"{{if ne .State "claimed"}} hidden{{end}}>
+<p>{{.Copy.completeDetail}}</p>
+<p class="claim-result"><a class="btn claim-open" href="{{.URL}}" rel="noreferrer">{{.Copy.open}}</a></p><p class="claim-result-address">{{.URL}}</p>
+<section class="claim-next"><h2>{{.Copy.keepGoing}}</h2><h3>{{.Copy.agentHeading}}</h3><p>{{.Copy.agentDetail}}</p>
+<div class="claim-paste"><code id="claim-agent-command">{{.Copy.agentLine}}</code><button class="btn-sm btn-secondary" type="button" data-copy-target="claim-agent-command" data-copy="{{.Copy.copy}}" data-copied="{{.Copy.copied}}" hidden>{{.Copy.copy}}</button></div>
+<details class="claim-command"><summary>{{.Copy.cliHeading}}</summary>
+<p>{{.Copy.cliCommandLabel}}</p><pre><code id="claim-cli-command">{{.Copy.next}}</code></pre>
+<button id="claim-copy" data-copy-target="claim-cli-command" class="btn-sm btn-secondary" type="button" data-copy="{{.Copy.copy}}" data-copied="{{.Copy.copied}}" aria-live="polite" hidden>{{.Copy.copy}}</button>
+</details><p class="claim-detail">{{.Copy.oldAddress}}</p></section></div>
 {{end}}
 {{if and .HasIntent .CanClaim}}
 {{if .Address}}
@@ -87,18 +186,18 @@
 <form method="post" action="/demo/claim/select"{{if .AutoSubmit}} data-auto-submit{{end}}>
 <input type="hidden" name="nonce" value="{{.Nonce}}"><input type="hidden" name="csrf" value="{{.CSRF}}">
 {{if .Single}}
-<div class="claim-single"><p><strong>{{.Copy.destination}}</strong></p>{{with .Single.Plan}}<p class="claim-detail">{{.}}</p>{{end}}{{with .Single.Room}}<p class="claim-detail">{{.}}</p>{{end}}</div>
+<fieldset><legend>{{.Copy.accountsLabel}}</legend><div class="claim-single claim-card"><p><strong>{{.Copy.destination}}</strong></p>{{with .Single.Plan}}<p class="claim-detail">{{.}}</p>{{end}}{{template "claim_slots" .Single}}{{with .Single.Room}}<p class="claim-detail">{{.}}</p>{{end}}</div>
 <input type="hidden" name="accountId" value="{{.Single.Sqid}}">
-{{if gt (len .Accounts) 1}}<fieldset class="claim-unavailable"><legend>{{.Copy.unavailableAccounts}}</legend>{{range .Accounts}}{{if .Reason}}{{template "claim_card" .}}{{end}}{{end}}</fieldset>{{end}}
+{{range .Accounts}}{{if .Reason}}{{template "claim_card" .}}{{end}}{{end}}</fieldset>
 {{else if .Accounts}}
-<fieldset><legend>{{.Copy.choose}}</legend>
+<p>{{.Copy.accountsIntro}}</p><fieldset><legend>{{.Copy.accountsLabel}}</legend>
 {{range .Accounts}}
 <label class="claim-card"><input type="radio" name="accountId" value="{{.Sqid}}"{{if eq .Sqid $.SelectedAccount}} checked{{end}}{{if .Reason}} disabled{{else}} required{{end}} data-button="{{.Button}}">
-<span><strong>{{.Name}}</strong>{{with .Plan}}<span class="claim-detail">{{.}}</span>{{end}}{{with .Room}}<span class="claim-detail">{{.}}</span>{{end}}{{with .Reason}}<span class="claim-detail">{{.}}</span>{{end}}</span></label>
+<span><strong>{{.Name}}</strong>{{with .Plan}}<span class="claim-detail">{{.}}</span>{{end}}{{template "claim_slots" .}}{{with .Room}}<span class="claim-detail">{{.}}</span>{{end}}{{with .Reason}}<span class="claim-detail">{{.}}</span>{{end}}</span></label>
 {{end}}</fieldset>
 {{else}}<p>{{.Copy.new}}</p><input type="hidden" name="create" value="1">{{end}}
 <p id="claim-resuming" role="status" hidden>{{.Copy.resuming}}</p>
-<button type="submit" data-neutral="{{.Copy.confirm}}">{{.Copy.confirm}}</button>
+<button type="submit" data-working="{{.Copy.selectWorking}}" data-neutral="{{.Copy.choose}}">{{.Copy.confirm}}</button>
 </form>
 {{else}}
 {{if .EmailPending}}
@@ -106,15 +205,16 @@
 <form class="claim-proof" method="post" action="/demo/claim/prove">
 <input type="hidden" name="nonce" value="{{.Nonce}}"><input type="hidden" name="csrf" value="{{.CSRF}}">
 <label for="code">{{.Copy.code}}</label><input type="text" id="code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" required>
-<button type="submit">{{.Copy.prove}}</button>
+<button type="submit" data-working="{{.Copy.codeWorking}}">{{.Copy.prove}}</button>
 </form>
-<details class="claim-email-change"><summary>{{.Copy.email}}</summary>
+<p>{{.Copy.codeRecovery}}</p><details class="claim-email-change"><summary>{{.Copy.changeAddress}}</summary>
 {{end}}
 <p class="claim-intro">{{.Copy.emailIntro}}</p>
 <form class="claim-proof" method="post" action="/demo/claim/prove">
 <input type="hidden" name="nonce" value="{{.Nonce}}"><input type="hidden" name="csrf" value="{{.CSRF}}">
 <label for="email">{{.Copy.email}}</label><input id="email" name="email" type="email" autocomplete="email" autocapitalize="off" spellcheck="false" inputmode="email" required>
-<button type="submit"{{if .EmailPending}} class="btn-secondary"{{end}}>{{.Copy.continue}}</button>
+<p class="claim-detail">{{.Copy.emailHint}}</p><div class="claim-keymail"><strong>{{.Copy.keymailHeading}}</strong><p>{{.Copy.keymailDetail}}</p></div>
+<button type="submit" data-working="{{.Copy.emailWorking}}"{{if .EmailPending}} class="btn-secondary"{{end}}>{{.Copy.continue}}</button>
 </form>
 {{if .EmailPending}}</details>{{end}}
 <p class="claim-signin">{{.Copy.signinPrompt}} <a href="/?next=%2Fdemo%2Fclaim">{{.Copy.signin}}</a></p>
@@ -128,5 +228,7 @@
 
 {{define "claim_card"}}
 <label class="claim-card"><input type="radio" name="accountId" value="{{.Sqid}}" disabled>
-<span><strong>{{.Name}}</strong>{{with .Plan}}<span class="claim-detail">{{.}}</span>{{end}}{{with .Room}}<span class="claim-detail">{{.}}</span>{{end}}<span class="claim-detail">{{.Reason}}</span></span></label>
+<span><strong>{{.Name}}</strong>{{with .Plan}}<span class="claim-detail">{{.}}</span>{{end}}{{template "claim_slots" .}}{{with .Room}}<span class="claim-detail">{{.}}</span>{{end}}<span class="claim-detail">{{.Reason}}</span></span></label>
 {{end}}
+
+{{define "claim_slots"}}{{if gt .Limit 0}}{{if .Slots}}<span class="claim-slots" aria-hidden="true">{{range .Slots}}<i{{if .}} class="used"{{end}}></i>{{end}}</span>{{else}}<meter min="0" max="{{.Limit}}" value="{{.Used}}" aria-label="{{.Room}}">{{.Used}} / {{.Limit}}</meter>{{end}}<span class="claim-detail">{{.Used}} / {{.Limit}}</span>{{end}}{{end}}

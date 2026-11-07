@@ -2,16 +2,60 @@
   "use strict";
   let token = location.hash.slice(1);
   history.replaceState(null, "", "/demo/claim");
-  for (const form of document.querySelectorAll("form")) {
-    form.addEventListener("submit", () => {
+  const claim = document.getElementById("claim");
+  const minimum = 650;
+  const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const paint = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  const opening = document.getElementById("claim-opening");
+  const missing = document.getElementById("claim-missing");
+  const heading = document.getElementById("claim-heading");
+
+  if (token) {
+    // A fragment may name a different demo from the existing cookie. Keep
+    // only the exchange shell, so a refusal cannot display the previous app.
+    const shell = new Set(["claim-heading", "claim-error", "claim-opening", "claim-expired-next", "claim-kept-next"]);
+    for (const child of [...claim.children]) {
+      if (!shell.has(child.id) && child.tagName !== "INPUT") child.remove();
+    }
+    heading.textContent = claim.dataset.title;
+    claim.dataset.state = "missing";
+    opening.hidden = false;
+  }
+  // One guard for the page: two forms (the code and a different address)
+  // must not both go inside the working window.
+  let submitted = false;
+  const working = [];
+  addEventListener("pageshow", event => {
+    if (!event.persisted) return;
+    submitted = false;
+    for (const [button, label] of working) {
+      button.disabled = false;
+      button.classList.remove("is-working");
+      button.removeAttribute("aria-busy");
+      button.textContent = label;
+    }
+    working.length = 0;
+  });
+  for (const form of document.querySelectorAll("#claim form")) {
+    form.addEventListener("submit", async event => {
+      event.preventDefault();
+      if (submitted) return;
+      submitted = true;
       for (const button of form.querySelectorAll('button[type="submit"]')) {
+        working.push([button, button.textContent]);
         button.disabled = true;
+        button.classList.add("is-working");
+        button.setAttribute("aria-busy", "true");
+        button.textContent = button.dataset.working;
       }
+      await paint();
+      await wait(minimum);
+      HTMLFormElement.prototype.submit.call(form);
     });
   }
-  const copy = document.getElementById("claim-copy");
-  const command = document.getElementById("claim-cli-command");
-  if (copy && command && typeof navigator.clipboard?.writeText === "function") {
+  for (const copy of document.querySelectorAll("[data-copy-target]")) {
+    const command = document.getElementById(copy.dataset.copyTarget);
+    if (!command || typeof navigator.clipboard?.writeText !== "function") continue;
     copy.hidden = false;
     let reset;
     copy.addEventListener("click", async () => {
@@ -20,37 +64,73 @@
         copy.textContent = copy.dataset.copied;
         clearTimeout(reset);
         reset = setTimeout(() => { copy.textContent = copy.dataset.copy; }, 2000);
-      } catch (_) {
-        copy.hidden = true;
-      }
+      } catch (_) { copy.hidden = true; }
     });
   }
   const choice = document.querySelector('form[action="/demo/claim/select"]');
   if (choice) {
     const radios = choice.querySelectorAll('input[type="radio"]:not(:disabled)');
     const button = choice.querySelector('button[type="submit"]');
-    let submitted = false;
-    choice.addEventListener("submit", () => { submitted = true; });
     const update = () => {
-      if (submitted) return;
+      if (button.classList.contains("is-working")) return;
       const selected = choice.querySelector('input[type="radio"]:checked:not(:disabled)');
       button.disabled = !selected;
       button.textContent = selected ? selected.dataset.button : button.dataset.neutral;
     };
-    if (radios.length) {
-      choice.addEventListener("change", update);
-      update();
-    }
+    if (radios.length) { choice.addEventListener("change", update); update(); }
+  }
+  const clock = claim.querySelector("time[datetime]");
+  if (clock) {
+    const expiry = Date.parse(clock.dateTime);
+    const timer = setInterval(() => {
+      if (claim.dataset.state === "claimed") { clearInterval(timer); return; }
+      const seconds = Math.max(0, Math.floor((expiry - Date.now()) / 1000));
+      if (Number.isFinite(seconds)) clock.textContent = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60].map(n => String(n).padStart(2, "0")).join(":");
+    }, 1000);
   }
   const progress = document.getElementById("claim-progress");
   if (progress && !token) {
     const status = document.getElementById("claim-status");
     const reload = document.getElementById("claim-reload");
     const labels = [progress.dataset.neutral, progress.dataset.copying, progress.dataset.starting, progress.dataset.done];
-    const setStatus = text => {
-      if (status.textContent !== text) status.textContent = text;
+    let stage = Number(progress.dataset.stage), since = performance.now(), failures = 0;
+    const setStatus = text => { if (status.textContent !== text) status.textContent = text; };
+    const hold = async () => { await wait(Math.max(0, minimum - (performance.now() - since))); };
+    const setStage = async n => {
+      stage = n;
+      progress.dataset.stage = String(n);
+      for (const step of progress.querySelectorAll("[data-step]")) {
+        const k = Number(step.dataset.step);
+        step.classList.toggle("is-done", k < n);
+        if (k === n) step.setAttribute("aria-current", "step");
+        else step.removeAttribute("aria-current");
+      }
+      status.classList.toggle("claim-sr-only", n > 0);
+      setStatus(labels[n]);
+      await paint();
+      since = performance.now();
     };
-    let failures = 0;
+    const advance = async target => {
+      // A successful later phase proves these preceding phases completed.
+      // Never advance beyond the server's last reported stage.
+      while (stage < target) { await hold(); await setStage(stage + 1); }
+    };
+    const finish = result => {
+      const url = new URL(result.url);
+      if (url.protocol !== "https:" || url.username || url.password) throw new Error();
+      const finished = document.getElementById("claim-finished");
+      for (const link of claim.querySelectorAll("a.claim-new, .claim-open")) link.href = url.href;
+      const address = claim.querySelector(".claim-address .claim-new");
+      if (address) address.textContent = url.host;
+      claim.querySelector(".claim-result-address").textContent = url.href;
+      heading.textContent = claim.dataset.completeHeading;
+      claim.dataset.state = "claimed";
+      claim.querySelector(".claim-ticket")?.classList.add("is-settled");
+      claim.classList.add("is-celebrating");
+      finished.hidden = false;
+      progress.hidden = true;
+      setTimeout(() => claim.classList.remove("is-celebrating"), 1500);
+    };
     reload.hidden = true;
     const poll = async () => {
       try {
@@ -60,24 +140,21 @@
         });
         if (!response.ok) throw new Error();
         const result = await response.json();
-        if (result.state === "aborted" && result.step === 0) {
-          for (const step of progress.querySelectorAll("[data-step]")) step.removeAttribute("aria-current");
-          status.classList.remove("claim-sr-only");
-          setStatus(progress.dataset.aborted);
-          return;
-        }
         if (!((result.state === "claiming" && [0, 1, 2].includes(result.step)) ||
-              (result.state === "stopping" && result.step === 0) ||
+              (["stopping", "aborted"].includes(result.state) && result.step === 0) ||
               (result.state === "claimed" && result.step === 3))) throw new Error();
-        for (const step of progress.querySelectorAll("[data-step]")) {
-          if (Number(step.dataset.step) === result.step) step.setAttribute("aria-current", "step");
-          else step.removeAttribute("aria-current");
-        }
-        status.classList.toggle("claim-sr-only", result.step > 0);
-        setStatus(result.state === "stopping" ? progress.dataset.stopping : labels[result.step]);
-        if (result.state === "claimed") {
-          location.replace("/demo/claim");
-          return;
+        if (result.state === "stopping" || result.state === "aborted") {
+          await hold();
+          const failed = progress.querySelector('[aria-current="step"]');
+          if (failed) { failed.classList.add("is-failed"); failed.removeAttribute("aria-current"); }
+          progress.dataset.stage = "0";
+          status.classList.remove("claim-sr-only");
+          setStatus(result.state === "stopping" ? progress.dataset.stopping : progress.dataset.aborted);
+          heading.textContent = progress.dataset.failureHeading;
+          if (result.state === "aborted") return;
+        } else {
+          await advance(result.step);
+          if (result.state === "claimed") { await hold(); finish(result); return; }
         }
         failures = 0;
       } catch (_) {
@@ -90,21 +167,19 @@
       }
       setTimeout(poll, 3000);
     };
-    setTimeout(poll, 3000);
+    // The initial stage is already painted by the server.
+    paint().then(() => { since = performance.now(); setTimeout(poll, minimum); });
   }
   if (!token) {
+    if (opening) opening.hidden = true;
+    if (missing) missing.hidden = false;
     const selection = document.querySelector("form[data-auto-submit]");
     if (selection) {
       selection.removeAttribute("data-auto-submit");
       const status = document.getElementById("claim-resuming");
       try {
-        if (selection.checkValidity()) {
-          status.hidden = false;
-          selection.requestSubmit();
-        }
-      } catch (_) {
-        status.hidden = true;
-      }
+        if (selection.checkValidity()) { status.hidden = false; selection.requestSubmit(); }
+      } catch (_) { status.hidden = true; }
     }
     return;
   }
@@ -115,32 +190,40 @@
   });
   token = "";
   const showError = reason => {
-    const copy = document.getElementById("claim").dataset;
+    const copy = claim.dataset;
     const messages = new Map([
       ["expired", copy.expired], ["kept", copy.kept],
       ["taken-down", copy.takenDown], ["invalid", copy.invalid]
     ]);
+    if (opening) opening.hidden = true;
+    if (missing) missing.hidden = true;
+    if (reason === "expired") {
+      heading.textContent = copy.expiredHeading;
+      document.getElementById("claim-expired-next").hidden = false;
+    } else if (reason === "kept") {
+      heading.textContent = copy.keptHeading;
+      document.getElementById("claim-kept-next").hidden = false;
+    }
     const error = document.getElementById("claim-error");
     error.textContent = messages.get(reason) || copy.failed;
     error.hidden = false;
     error.focus();
   };
+  const visible = paint().then(() => wait(minimum));
   fetch("/demo/claim/intent", {
-    method: "POST",
-    credentials: "same-origin",
-    mode: "same-origin",
-    cache: "no-store",
-    body: form
+    method: "POST", credentials: "same-origin", mode: "same-origin", cache: "no-store", body: form
   }).then(async response => {
     form.delete("claimToken");
+    await visible;
     if (!response.ok) {
       const result = await response.json();
       showError(result && typeof result === "object" ? result.reason : undefined);
       return;
     }
     location.replace("/demo/claim");
-  }).catch(() => {
+  }).catch(async () => {
     form.delete("claimToken");
+    await visible;
     showError();
   });
 })();

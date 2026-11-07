@@ -97,7 +97,7 @@ try {
   await call('Page.navigate',{url:single.target+'/demo/claim?long=1'});
   await until('document.readyState === "complete" && document.querySelectorAll(".claim-card").length === 2');
   assert.equal(await evaluate('document.querySelector(".claim-card strong").textContent.length > 100'), true);
-  assert.equal(await evaluate('document.querySelector(".claim-summary a").textContent.length > 100'), true);
+  assert.equal(await evaluate('document.querySelector(".claim-address .claim-old").textContent.length > 100'), true);
   await evaluate('document.querySelector(".claim-card input").click()');
   await capture('long-name');
   await call('Network.setCookies', {cookies:[
@@ -134,7 +134,7 @@ try {
   await call('Page.navigate', {url:target+'/demo/claim'});
   await until('document.readyState === "complete" && !!document.querySelector("input[type=radio][name=accountId]")');
   assert.equal(await evaluate('document.querySelector("#claim button[type=submit]").disabled'),true);
-  assert.equal(await evaluate('document.querySelector("#claim button[type=submit]").textContent'),'Keep this demo');
+  assert.equal(await evaluate('document.querySelector("#claim button[type=submit]").textContent'),'Choose an account');
   await evaluate('document.querySelector("#claim input[type=radio]:not(:disabled)").focus()');
   await key(' ', 'Space', 32);
   await until('!!document.querySelector("#claim input[type=radio]:checked")');
@@ -148,7 +148,7 @@ try {
   assert.equal(await evaluate('document.querySelectorAll("script").length'),1);
   assert.equal(await evaluate('document.querySelector("#claim button[type=submit]").textContent'), 'Keep in Personal projects');
   assert.equal(await evaluate('Array.from(document.querySelectorAll(".claim-card:has(input:not(:disabled))")).every(card => card.innerText.includes("Has room") && !card.innerText.includes("apps and instances"))'),true);
-  assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".claim-card:has(input:disabled) .claim-detail")).map(el => el.textContent)'),['Free', 'Your role cannot create apps in this account.']);
+  assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".claim-card:has(input:disabled) .claim-detail")).map(el => el.textContent)'),['Free plan', 'You can view this account but not add apps. Ask one of its owners.']);
   await capture('many');
   await evaluate(`const form = document.querySelector('form[action="/demo/claim/select"]'); form.addEventListener('submit', event => event.preventDefault(), {once:true}); form.requestSubmit(); document.querySelector('#claim input[type=radio]:not(:disabled)').click()`);
   assert.equal(await evaluate('document.querySelector("#claim button[type=submit]").disabled'),true,'radio change re-enabled submitted button');
@@ -178,11 +178,12 @@ try {
   for (let i=0; i<40 && statusRequests === repeatedPoll; i++) await new Promise(r=>setTimeout(r,100));
   await new Promise(r=>setTimeout(r,200));
   assert.equal(await evaluate('window.liveWrites'),0,'unchanged poll rewrote live region');
-  await until('!!document.querySelector(".claim-result a")');
+  await until('document.getElementById("claim").dataset.state === "claimed"');
   await capture('done');
-  assert.equal(await evaluate('document.querySelector(".claim-result a").textContent.replace(/^https:\\/\\//, "")'),await evaluate('document.querySelector(".claim-result a").getAttribute("href").replace(/^https:\\/\\//, "")'));
-  assert.equal(await evaluate('document.querySelector("#claim h1").textContent'),'Your demo is now a permanent app.');
-  assert.equal(await evaluate('document.querySelector("#claim").innerText.split("Your demo is now a permanent app.").length-1'),1);
+  assert.equal(await evaluate('document.querySelector(".claim-result a").textContent'),'Open your app');
+  assert.equal(await evaluate('document.querySelector("#claim h1").textContent.endsWith(" is yours")'),true);
+  assert.equal(await evaluate('document.querySelector(".claim-command").open'),false);
+  await evaluate('document.querySelector(".claim-command").open = true');
   assert.equal(security.length,0,JSON.stringify(security));
   process.stdout.write('progress: polled to step 2 and done automatically; no CSP violations\n');
   assert.equal(await evaluate('document.getElementById("claim-copy").hidden'), false);
@@ -238,14 +239,15 @@ try {
   await until('document.getElementById("claim-status")?.textContent === document.getElementById("claim-progress")?.dataset.stopping');
   assert.equal(await evaluate('document.querySelectorAll("[aria-current=step]").length'),0);
   assert.equal(await evaluate('getComputedStyle(document.getElementById("claim-status")).clipPath'),'none');
-  await capture('stopping');
+  assert.equal(await evaluate('!!document.querySelector(".claim-steps .is-failed")'),true);
+  await capture('stopping-live');
   await until('document.getElementById("claim-status")?.textContent === document.getElementById("claim-progress")?.dataset.aborted');
   await call('Page.navigate',{url:target+'/demo/claim?testProgress=unknown'});
   await until('!!document.getElementById("claim-progress") && document.querySelectorAll("[aria-current=step]").length === 0');
   const unknownPolls = statusRequests;
   await new Promise(r=>setTimeout(r,6500));
   assert(statusRequests >= unknownPolls + 2, 'neutral progress stopped polling');
-  assert.equal(await evaluate('document.getElementById("claim-status").textContent'),'Keep your demo');
+  assert.equal(await evaluate('document.getElementById("claim-status").textContent'),'Keeping your demo in the account you chose…');
   assert.equal(await evaluate('document.querySelectorAll("[aria-current=step]").length'),0);
   process.stdout.write('fallback: stopped after three failures, retained no-script reload, stopped on abort; no CSP violations\n');
 } finally {

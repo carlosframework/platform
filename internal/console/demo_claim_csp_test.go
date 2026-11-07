@@ -88,7 +88,7 @@ func TestDemoClaimMobileMarkup(t *testing.T) {
 		t.Helper()
 		for _, want := range []string{
 			demoClaimEmailIntro, demoClaimSigninPrompt,
-			`<label for="email">Email address</label>`,
+			`<label for="email">Your email address</label>`,
 			`id="email" name="email" type="email" autocomplete="email" autocapitalize="off" spellcheck="false" inputmode="email" required`,
 			`<a href="/?next=%2Fdemo%2Fclaim">Sign in</a>`,
 		} {
@@ -108,11 +108,11 @@ func TestDemoClaimMobileMarkup(t *testing.T) {
 	body := w.Body.String()
 	check(body)
 	for _, want := range []string{
-		demoClaimCodeIntro,
-		`<label for="code">Email code</label>`,
+		"We sent a six-digit code to reader@example.com. It works for 15 minutes.",
+		`<label for="code">Code</label>`,
 		`id="code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" required`,
-		`<details class="claim-email-change"><summary>Email address</summary>`,
-		`<button type="submit" class="btn-secondary">Continue</button>`,
+		`<details class="claim-email-change"><summary>use a different address</summary>`,
+		`<button type="submit" data-working="Checking your email address…" class="btn-secondary">Continue</button>`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("pending code missing %q", want)
@@ -137,7 +137,7 @@ func TestDemoClaimCommandMarkup(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		`<p>To deploy changes, sign in with the CLI:</p>`,
+		`<p>Sign in once, then send changes with carlos deploy.</p>`,
 		`<pre><code id="claim-cli-command">` + p.Copy["next"] + `</code></pre>`,
 		`data-copy="Copy" data-copied="Copied" aria-live="polite" hidden>Copy</button>`,
 	} {

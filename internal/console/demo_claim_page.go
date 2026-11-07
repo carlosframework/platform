@@ -43,6 +43,8 @@ type demoClaimPageData struct {
 	Single                                       *demoClaimAccountChoice
 	Eligible                                     int
 	DemoName, DemoHost, Permanent                string
+	ExpiresAt                                    int64
+	TimeLeft, EndTime                            string
 	Step                                         int
 	CanClaim, HasIntent, EmailPending            bool
 }
@@ -130,6 +132,11 @@ func (s *Server) handleDemoClaimPage(w http.ResponseWriter, r *http.Request) {
 		if op, opErr := s.store.demoClaimOpForFlow(r.Context(), hash); opErr == nil {
 			setDemoClaimCookie(w, cookie, demoClaimResultExpiry(op))
 			p.State, p.Step = demoClaimProgressStep(op.Phase)
+			p.ExpiresAt = op.SourceExpiresAt
+			p.App = op.Target.App
+			if d, err := s.store.demoByID(r.Context(), op.DemoID); err == nil {
+				p.DemoName, p.DemoHost = d.Name, d.Host
+			}
 			if op.Phase == "done" {
 				p.State = "claimed"
 				p.App = op.Target.App
@@ -148,6 +155,10 @@ func (s *Server) handleDemoClaimPage(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			p.DemoName, p.DemoHost = d.Name, d.Host
+			if life, err := s.store.AppLife(d.AccountID, d.App); err == nil && life != nil {
+				p.ExpiresAt = life.ExpiresAt
+			}
+			p.Copy["codeIntro"] = strings.ReplaceAll(demoClaimUX17, "{address}", f.Address)
 			p.Permanent = fmt.Sprintf(demoClaimPermanent, s.cfg.AppsDomain)
 			p.HasIntent = true
 			p.State = "proof"
@@ -202,6 +213,14 @@ func (s *Server) handleDemoClaimPage(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if p.ExpiresAt > 0 {
+		remaining := max(0, p.ExpiresAt-time.Now().Unix())
+		p.TimeLeft = fmt.Sprintf("%02d:%02d:%02d", remaining/3600, remaining/60%60, remaining%60)
+		p.EndTime = time.Unix(p.ExpiresAt, 0).UTC().Format(time.RFC3339)
+	}
+	p.Copy["completeHeading"] = strings.ReplaceAll(demoClaimUX43, "{app}", p.App)
+	p.Copy["agentLine"] = strings.ReplaceAll(demoClaimUX50, "{app}", p.App)
+	p.Copy["accountsIntro"] = strings.ReplaceAll(demoClaimUX25, "{used}", fmt.Sprint(len(p.Accounts)))
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err = demoClaimPageTemplate.ExecuteTemplate(w, "demo_claim.html", p); err != nil {
 		return
@@ -530,6 +549,17 @@ func (s *Server) demoClaimSessionIdentity(raw, person string) (string, string, b
 
 func demoClaimBrowserCopy() map[string]string {
 	return map[string]string{
+		"heading": demoClaimUX02, "emailHint": demoClaimUX05, "emailWorking": demoClaimUX07,
+		"keymailHeading": demoClaimUX10, "keymailIntro": demoClaimUX11, "keymailDetail": demoClaimUX12,
+		"keymailContinue": demoClaimUX13, "keymailWorking": demoClaimUX14, "changeEmail": demoClaimUX15,
+		"codeHeading": demoClaimUX16, "codeWorking": demoClaimUX20, "codeRecovery": demoClaimUX21, "changeAddress": demoClaimUX22,
+		"accountsHeading": demoClaimUX24, "accountsLabel": demoClaimUX26, "selectWorking": demoClaimUX34,
+		"copyingDetail": demoClaimUX38, "startingDetail": demoClaimUX40,
+		"completeDetail": demoClaimUX44, "open": demoClaimUX45,
+		"keepGoing": demoClaimUX47, "agentHeading": demoClaimUX48, "agentDetail": demoClaimUX49,
+		"cliHeading": demoClaimUX52, "failureHeading": demoClaimUX61,
+		"expiredHeading": demoClaimUX72, "newDemo": demoClaimUX74, "newDemoLine": demoClaimUX75,
+		"keptHeading": demoClaimUX77, "consoleSignin": demoClaimUX80, "opening": demoClaimOpening,
 		"expired":             demoClaimExpired,
 		"kept":                demoClaimAlreadyKept,
 		"takenDown":           demoClaimTakenDown,
@@ -612,6 +642,8 @@ func (s *Server) continueDemoClaimKeymail(w http.ResponseWriter, r *http.Request
 // Room is a GET-only hint. Reservation still checks under its account lock.
 type demoClaimAccountChoice struct {
 	Sqid, Name, Plan, Room, Reason, Button string
+	Slots                                  []bool
+	Used, Limit                            int
 }
 
 func (s *Server) demoClaimAccountView(ctx context.Context, a Account, count bool) demoClaimAccountChoice {
@@ -626,7 +658,7 @@ func (s *Server) demoClaimAccountView(ctx context.Context, a Account, count bool
 			if row != nil {
 				name = row.Plan
 			}
-			c.Plan = planLabel(name)
+			c.Plan = fmt.Sprintf(demoClaimPlan, planLabel(name))
 		}
 	}
 	if !count || c.Reason != "" || ctx.Err() != nil {
@@ -639,6 +671,13 @@ func (s *Server) demoClaimAccountView(ctx context.Context, a Account, count bool
 	n, err := s.runningThings(ctx, &a)
 	if err != nil || ctx.Err() != nil {
 		return c
+	}
+	c.Used, c.Limit = n, limits.RunningThings
+	// Keep the drawing bounded for large plans; the numeric ratio stays exact.
+	if c.Limit <= 100 {
+		for i := 0; i < c.Limit; i++ {
+			c.Slots = append(c.Slots, i < n)
+		}
 	}
 	switch {
 	case n >= limits.RunningThings:

@@ -42,17 +42,17 @@ const (
 	// CLAIM-PROOF: identity confirmation.
 	demoClaimIdentityLabel = "You are signed in as"
 	// CLAIM-EMAIL-INTRO: signed-out email explanation.
-	demoClaimEmailIntro = "To keep this demo, enter your email. We’ll send a six-digit code, or send you to Keymail to sign in."
+	demoClaimEmailIntro = "It moves to a permanent address, and everything saved in it comes along."
 	// CLAIM-EMAIL: email field label.
-	demoClaimEmailLabel = "Email address"
+	demoClaimEmailLabel = "Your email address"
 	// CLAIM-EMAIL: discovery action.
 	demoClaimEmailContinue = "Continue"
 	// CLAIM-CODE-INTRO: pending code explanation.
 	demoClaimCodeIntro = "Enter the six-digit code from your email."
 	// CLAIM-EMAIL: code field label.
-	demoClaimCodeLabel = "Email code"
+	demoClaimCodeLabel = "Code"
 	// CLAIM-EMAIL: code action.
-	demoClaimCodeConfirm = "Confirm email"
+	demoClaimCodeConfirm = "Confirm"
 	// CLAIM-EMAIL: browser email body; code and nonce-confirmed link.
 	demoClaimBrowserEmailBody = "To keep your demo, enter this code where you started: %s\n\nOr confirm your email here: %s\n\nThis proof expires within 15 minutes. It signs you in so you can choose where to keep your demo.\n"
 	// CLAIM-EMAIL: awaiting proof.
@@ -60,7 +60,7 @@ const (
 	// CLAIM-KEYMAIL: ordinary sign-in action.
 	demoClaimSignin = "Sign in"
 	// CLAIM-SIGNIN-PROMPT: secondary console sign-in.
-	demoClaimSigninPrompt = "Already have a console account?"
+	demoClaimSigninPrompt = "Already have an account?"
 	// CLAIM-ACCOUNT: empty picker choice.
 	demoClaimChooseAccount = "Choose an account"
 	// CLAIM-ACCOUNT-NEW: zero membership confirmation.
@@ -72,9 +72,9 @@ const (
 	// CLAIM-RESULT: completed claim.
 	demoClaimComplete = "Your demo is now a permanent app."
 	// CLAIM-RESULT: result URL label.
-	demoClaimURLLabel = "Open app"
+	demoClaimURLLabel = "Open your app"
 	// CLAIM-CLI-LABEL: next workflow.
-	demoClaimCLICommandLabel = "To deploy changes, sign in with the CLI:"
+	demoClaimCLICommandLabel = "Sign in once, then send changes with carlos deploy."
 	// CLAIM-RESULT: command format consumed by the existing page renderer.
 	demoClaimCLINext = "carlos auth login --console %s"
 	// CLAIM-COPY: command clipboard action.
@@ -115,15 +115,15 @@ const (
 	// CLAIM-ROOM-INSUFFICIENT: one slot remains, but the claim needs two.
 	demoClaimNoRoom = "Not enough room: %d of %d apps and instances in use. This demo needs room for one app and its instance."
 	// CLAIM-ROLE-DENIED: membership cannot create apps.
-	demoClaimRoleDenied = "Your role cannot create apps in this account."
+	demoClaimRoleDenied = "You can view this account but not add apps. Ask one of its owners."
 	// CLAIM-STEP-COPYING: first progress step.
 	demoClaimCopying = "Copying your data"
 	// CLAIM-STEP-STARTING: second progress step.
 	demoClaimStarting = "Starting your app"
 	// CLAIM-STEP-DONE: final progress step.
-	demoClaimDone = "Done"
+	demoClaimDone = "Ready"
 	// CLAIM-STOPPING: undoing an unfinished claim.
-	demoClaimStopping = "The claim did not finish. The demo is not serving its pages while we undo the claim. When this finishes, the demo resumes if its 24 hours have not ended."
+	demoClaimStopping = "Nothing is lost. We’re putting your demo back the way it was. While we do, it’s paused for a moment."
 	// CLAIM-POLL-FAILED: repeated status failures, with a reload link.
 	demoClaimPollFailed = "Progress could not be checked. Reload to try again."
 	// CLAIM-OLD-ADDRESS: notice lifetime, without a redirect promise.
@@ -139,4 +139,45 @@ const (
 	demoClaimTakenDown = "The platform operator took down this demo. Nothing can be recovered."
 	// CLAIM-LINK-BROKEN
 	demoClaimLinkBroken = "This link is wrong or incomplete. Copy the whole link again from where your agent gave it to you."
+)
+
+// Approved claim journey deck; placeholders are replaced by the renderer.
+const (
+	demoClaimUX02    = "Keep this app"
+	demoClaimUX05    = "We’ll send a code, or take you to Keymail if you use it."
+	demoClaimUX07    = "Checking your email address…"
+	demoClaimUX10    = "Finish with Keymail"
+	demoClaimUX11    = "Your address uses Keymail, so you’ll confirm it there."
+	demoClaimUX12    = "One sign-in, then straight back. Keymail confirms it’s you and signs you in to the console at the same time. You won’t be asked again."
+	demoClaimUX13    = "Continue with Keymail"
+	demoClaimUX14    = "Opening Keymail"
+	demoClaimUX15    = "Use a different email"
+	demoClaimUX16    = "Check your email"
+	demoClaimUX17    = "We sent a six-digit code to {address}. It works for 15 minutes."
+	demoClaimUX20    = "Checking the code…"
+	demoClaimUX21    = "No email? Check your spam folder, or"
+	demoClaimUX22    = "use a different address"
+	demoClaimUX24    = "Where should it go?"
+	demoClaimUX25    = "You have {used} accounts. Choose one with room for it."
+	demoClaimUX26    = "Accounts"
+	demoClaimUX34    = "Starting"
+	demoClaimUX38    = "Everything saved in your demo comes with it."
+	demoClaimUX40    = "Getting it ready at its permanent address."
+	demoClaimUX43    = "{app} is yours"
+	demoClaimUX44    = "It has a permanent address now, and everything saved in it came along."
+	demoClaimUX45    = "Open your app"
+	demoClaimUX47    = "Keep going"
+	demoClaimUX48    = "Keep building with your agent"
+	demoClaimUX49    = "Paste this into your agent to keep changing the app the proper way."
+	demoClaimUX50    = "Help me keep working on {app}. Follow the directions on https://carlosframework.com/start"
+	demoClaimUX52    = "Prefer the command line?"
+	demoClaimUX61    = "That didn’t finish"
+	demoClaimUX65    = "Your demo is back"
+	demoClaimUX72    = "This demo has ended"
+	demoClaimUX74    = "You can make a new one any time. Paste this into your coding agent:"
+	demoClaimUX75    = "Follow the directions on https://carlosframework.com/start"
+	demoClaimUX77    = "This app has already been kept"
+	demoClaimUX80    = "Sign in to the console"
+	demoClaimPlan    = "%s plan"
+	demoClaimOpening = "Opening your demo…"
 )

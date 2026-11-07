@@ -36,7 +36,7 @@ func TestDemoClaimChoiceRendering(t *testing.T) {
 				t.Fatal(err)
 			}
 			body := b.request("GET", "/demo/claim", nil).Body.String()
-			for _, want := range []string{d.Name, d.Host, "Its saved data comes with it", "a permanent address on apps.example.com"} {
+			for _, want := range []string{d.Name, d.Host, `class="claim-ticket`, `class="claim-clock"`} {
 				if !strings.Contains(body, want) {
 					t.Errorf("missing %q", want)
 				}
@@ -110,7 +110,7 @@ func TestDemoClaimStatusDoor(t *testing.T) {
 				t.Errorf("%s lost polling", tc.phase)
 			}
 		}
-		if tc.state == "stopping" && !strings.Contains(page, "The claim did not finish. The demo is not serving its pages while we undo the claim.") {
+		if tc.state == "stopping" && !strings.Contains(page, demoClaimStopping) {
 			t.Error("missing stopping explanation")
 		}
 		want := 2
@@ -239,7 +239,7 @@ func TestDemoClaimChoiceRoom(t *testing.T) {
 				t.Error("plans off or role-disabled account read store")
 			}
 			if tc.plans && !tc.fail && tc.role != "viewer" {
-				if !strings.Contains(body, ">Free<") {
+				if !strings.Contains(body, ">Free plan<") {
 					t.Error("missing plan")
 				}
 				if isPlanCap(s.checkRunningThings(t.Context(), a, 2)) != (tc.instances >= 1) {
@@ -384,7 +384,9 @@ func TestDemoClaimProgressAndOutcome(t *testing.T) {
 		t.Run(state, func(t *testing.T) {
 			var rendered bytes.Buffer
 			address := "https://a-long-permanent-app-name.account.apps.example.com"
-			if err := demoClaimPageTemplate.ExecuteTemplate(&rendered, "demo_claim.html", demoClaimPageData{Copy: demoClaimBrowserCopy(), State: state, Step: 2, URL: address}); err != nil {
+			copy := demoClaimBrowserCopy()
+			copy["completeHeading"] = "example is yours"
+			if err := demoClaimPageTemplate.ExecuteTemplate(&rendered, "demo_claim.html", demoClaimPageData{Copy: copy, State: state, Step: 2, URL: address}); err != nil {
 				t.Fatal(err)
 			}
 			body := rendered.String()
@@ -392,15 +394,15 @@ func TestDemoClaimProgressAndOutcome(t *testing.T) {
 				if !strings.Contains(body, `id="claim-status" class="claim-sr-only" role="status" aria-live="polite"`) || !strings.Contains(body, "#claim .claim-sr-only") {
 					t.Error("live status must use the scoped screen-reader-only class")
 				}
-				if !strings.Contains(body, `data-step="2" aria-current="step">Starting your app</li>`) {
+				if !strings.Contains(body, `data-step="2" aria-current="step">`) || !strings.Contains(body, `<strong>Starting your app</strong>`) {
 					t.Error("current step is not marked")
 				}
 			} else {
-				if !strings.Contains(body, "<h1>"+demoClaimComplete+"</h1>") || strings.Count(body, demoClaimComplete) != 1 {
+				if !strings.Contains(body, `<h1 id="claim-heading">example is yours</h1>`) || strings.Contains(body, demoClaimComplete) {
 					t.Error("outcome must appear once, as the heading")
 				}
-				link := regexp.MustCompile(`<a class="btn" href="([^"]+)" rel="noreferrer">([^<]+)</a>`).FindStringSubmatch(body)
-				if len(link) != 3 || link[1] != address || strings.TrimPrefix(link[2], "https://") != strings.TrimPrefix(address, "https://") {
+				link := regexp.MustCompile(`<a class="btn claim-open" href="([^"]+)" rel="noreferrer">([^<]+)</a>`).FindStringSubmatch(body)
+				if len(link) != 3 || link[1] != address || link[2] != demoClaimUX45 || !strings.Contains(body, `<p class="claim-result-address">`+address+`</p>`) {
 					t.Error("result link must display the permanent address")
 				}
 			}
@@ -503,7 +505,7 @@ func TestDemoClaimChoiceAdmissionAndExemption(t *testing.T) {
 			if spy.calls.Load() != 0 {
 				t.Error("counted unavailable or exempt account")
 			}
-			if strings.Contains(body, ">Free<") {
+			if strings.Contains(body, ">Free plan<") {
 				t.Error("false plan label")
 			}
 			if !exempt && (!strings.Contains(body, "<p>unavailable</p>") || strings.Contains(body, demoClaimNoEligibleAccount)) {

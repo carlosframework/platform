@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {writeFile} from 'node:fs/promises';
 
-export async function captureClaim(call, evaluate, screenshots, state, widths = [360, 390]) {
+export async function captureClaim(call, evaluate, screenshots, state, widths = [390, 1280]) {
   for (const width of widths) {
     await call('Emulation.setDeviceMetricsOverride', {width, height:900, deviceScaleFactor:1, mobile:false});
     for (const theme of ['light', 'dark']) {
@@ -58,6 +58,26 @@ export async function captureClaim(call, evaluate, screenshots, state, widths = 
 
 export const watchClaimCSP = `
   window.claimCSPViolations = [];
+  window.claimStageTimes = [];
+  window.claimBlankFrames = 0;
+  document.addEventListener('DOMContentLoaded', () => {
+    const claim = document.getElementById('claim');
+    const progress = document.getElementById('claim-progress');
+    if (!progress) return;
+    let last;
+    const record = () => {
+      const stage = claim.dataset.state === 'claimed' ? 4 : Number(progress.dataset.stage);
+      if (stage !== last) { window.claimStageTimes.push({stage,time:performance.now()}); last=stage; }
+    };
+    record();
+    new MutationObserver(record).observe(claim,{attributes:true,subtree:true,attributeFilter:['data-stage','data-state']});
+    const frame = () => {
+      const finished = document.getElementById('claim-finished');
+      if (progress.getBoundingClientRect().height === 0 && (!finished || finished.getBoundingClientRect().height === 0)) window.claimBlankFrames++;
+      if (claim.dataset.state !== 'claimed') requestAnimationFrame(frame);
+    };
+    requestAnimationFrame(frame);
+  });
   document.addEventListener('securitypolicyviolation', event => {
     window.claimCSPViolations.push(event.violatedDirective);
   });

@@ -1,5 +1,6 @@
 import {spawn} from 'node:child_process';
 import assert from 'node:assert/strict';
+import {writeFile} from 'node:fs/promises';
 import {captureClaim, watchClaimCSP} from './demo_claim_layout.mjs';
 
 const [binary, profile, target, screenshots, expectedError] = process.argv.slice(2);
@@ -44,12 +45,15 @@ async function key(key, code, number) {
   await call('Input.dispatchKeyEvent', {type:key === 'Enter' ? 'keyDown' : 'rawKeyDown', key, code, windowsVirtualKeyCode:number, ...(key === 'Enter' ? {text:'\r', unmodifiedText:'\r'} : {})});
   await call('Input.dispatchKeyEvent', {type:'keyUp', key, code, windowsVirtualKeyCode:number});
 }
-const timer = setTimeout(() => { chrome.kill('SIGKILL'); process.exitCode = 1; }, 25000);
+const timer = setTimeout(() => { chrome.kill('SIGKILL'); process.exitCode = 1; }, target.startsWith("[") ? 230000 : 40000);
 try {
   const created = await call('Target.createTarget', {url:'about:blank'}, false);
   session = (await call('Target.attachToTarget', {targetId:created.targetId, flatten:true}, false)).sessionId;
   await call('Page.enable');
   await call('Page.addScriptToEvaluateOnNewDocument', {source:watchClaimCSP});
+  if (target.startsWith('[')) {
+    await runUX(JSON.parse(target));
+  } else {
   await call('Page.navigate', {url:target});
   if (expectedError) {
     await until('location.hash === "" && document.getElementById("claim-error")?.hidden === false');
@@ -61,7 +65,7 @@ try {
     process.stdout.write('expired message, fragment cleared, zero CSP violations passed\n');
   } else {
   await until('location.hash === "" && !!document.getElementById("email")');
-  await captureClaim(call, evaluate, screenshots, 'email', [360, 390, 1100]);
+  await captureClaim(call, evaluate, screenshots, 'email', [390, 1280]);
   const history = await call('Page.getNavigationHistory');
   assert(history.entries.every(entry => !entry.url.includes('#') && !entry.url.includes('claimToken')));
   assert(!String(await evaluate('document.referrer')).includes('#'));
@@ -75,7 +79,7 @@ try {
   await key('Enter','Enter',13);
   await until('!!document.getElementById("code")');
   assert.equal(await evaluate('document.querySelector("label[for=code]") !== null'), true);
-  await captureClaim(call, evaluate, screenshots, 'code', [360, 390, 1100]);
+  await captureClaim(call, evaluate, screenshots, 'code', [390, 1280]);
   assert.equal(await evaluate('document.querySelectorAll("#claim button[type=submit]:not(.btn-secondary)").length'), 1);
   assert.equal(await evaluate('document.querySelector(".claim-email-change").open'), false);
   await evaluate('document.querySelector(".claim-email-change summary").click(); document.getElementById("email").focus()');
@@ -88,7 +92,7 @@ try {
   await call('Input.insertText', {text:'123456'});
   assert.equal(await evaluate('document.getElementById("code").form.checkValidity()'), true);
   await key('Tab','Tab',9);
-  assert.equal(await evaluate('document.activeElement.textContent'), 'Confirm email');
+  assert.equal(await evaluate('document.activeElement.textContent'), 'Confirm');
   await evaluate(`document.getElementById('code').form.addEventListener('submit', event => {
     event.preventDefault();
     const form = event.target;
@@ -110,9 +114,114 @@ try {
   process.stdout.write('email/code mobile layouts, secondary email and code submissions, CSP passed\n');
   process.stdout.write('fragment_cleared post_exchange keyboard_email_submit passed\n');
   }
+  }
 } finally {
   clearTimeout(timer);
   const closed = new Promise(resolve => chrome.once('exit', resolve));
   chrome.kill('SIGTERM');
   await closed;
+}
+
+async function runUX(scenes) {
+  await call('Network.enable');
+  for (const scene of scenes) {
+    await call('Network.clearBrowserCookies');
+    const origin = new URL(scene.URL).origin;
+    const cookies = [];
+    if (scene.Cookie) cookies.push({name:'carlos_demo_claim_flow',value:scene.Cookie,url:origin,path:'/demo/claim',secure:true,httpOnly:true});
+    if (scene.Session) cookies.push({name:'carlos_console_session',value:scene.Session,url:origin,path:'/',httpOnly:true});
+    await call('Network.setCookies',{cookies});
+    if (scene.Name === 'missing') await call('Network.setBlockedURLs',{urls:['*demo_claim.js*']});
+    await call('Page.navigate',{url:scene.URL});
+    await until('document.readyState === "complete" && !!document.getElementById("claim")');
+    assert.equal(await evaluate('document.getElementById("claim").dataset.state'),scene.State,scene.Name);
+    if (scene.Text) {
+      await until('document.getElementById("claim-error").hidden === false');
+      assert.equal(await evaluate('document.getElementById("claim-error").textContent'),scene.Text);
+      assert.equal(await evaluate('!document.getElementById("claim-missing") || document.getElementById("claim-missing").hidden'),true);
+      assert.equal(await evaluate('document.querySelector(".claim-ticket")'),null,'spent token disclosed a ticket');
+      if (scene.Name === 'expired') {
+        assert.equal(await evaluate('document.getElementById("claim-heading").textContent'),'This demo has ended');
+        assert.equal(await evaluate('document.getElementById("claim-expired-next").hidden'),false);
+      }
+      if (scene.Name === 'kept') {
+        assert.equal(await evaluate('document.getElementById("claim-heading").textContent'),'This app has already been kept');
+        assert.equal(await evaluate('document.getElementById("claim-kept-next").hidden'),false);
+      }
+    }
+    if (scene.Name === 'missing') {
+      assert.equal(await evaluate('document.getElementById("claim-opening").getBoundingClientRect().height > 0'),true,'loader depends on script');
+    }
+    if (scene.Name === 'fast') {
+      await until('document.getElementById("claim").dataset.state === "claimed"');
+      const stages = await evaluate('window.claimStageTimes');
+      for (const stage of [1,2,3]) {
+        const a = stages.find(row => row.stage === stage);
+        const b = stages.find(row => row.stage === stage+1);
+        assert(a && b,JSON.stringify(stages));
+        assert(b.time-a.time >= 650,JSON.stringify(stages));
+      }
+      assert.equal(await evaluate('window.claimBlankFrames'),0,'blank progress frame');
+      await captureClaim(call,evaluate,screenshots,'live-done',[390,1280]);
+      await call('Page.reload');
+      await until('document.readyState === "complete" && document.getElementById("claim")?.dataset.state === "claimed"');
+      assert.equal(await evaluate('document.getElementById("claim").classList.contains("is-celebrating")'),false);
+      assert.equal(await evaluate('document.querySelector(".claim-command").open'),false);
+    }
+    await captureClaim(call,evaluate,screenshots,scene.Name,[390,1280]);
+    if (scene.Name === 'fast') await liveMotion(scene);
+    assert.equal(await evaluate(`Array.from(document.getAnimations()).some(a => a.playState === 'running' && a.animationName !== 'claim-fade')`),false,'reduced motion travels');
+    if (['email','code','one','many'].includes(scene.Name)) {
+      await evaluate(`(() => {
+        const form = document.querySelector('#claim form');
+        if (document.getElementById('email') && !document.getElementById('code')) document.getElementById('email').value='reader@example.com';
+        if (document.getElementById('code')) document.getElementById('code').value='123456';
+        const radio = form.querySelector('input[type=radio]:not(:disabled)');
+        if (radio) radio.click();
+        HTMLFormElement.prototype.submit = function() { window.claimSubmitEnd=performance.now(); };
+        window.claimSubmitStart=performance.now(); form.requestSubmit();
+      })()`);
+      assert.equal(await evaluate('!!document.querySelector("button.is-working[aria-busy=true]")'),true);
+      assert.notEqual(await evaluate('getComputedStyle(document.querySelector("button.is-working")).color'),'rgba(0, 0, 0, 0)','working label is transparent');
+      assert.equal(await evaluate('getComputedStyle(document.querySelector("button.is-working"),"::after").display'),'none','shared spinner covers the working label');
+      assert.equal(await evaluate('document.querySelector("button.is-working").textContent === document.querySelector("button.is-working").dataset.working'),true);
+      await new Promise(resolve=>setTimeout(resolve,500));
+      assert.equal(await evaluate('window.claimSubmitEnd === undefined'),true,'button submitted before 650ms');
+      await until('window.claimSubmitEnd !== undefined');
+      assert(await evaluate('window.claimSubmitEnd-window.claimSubmitStart >= 650'));
+      await captureClaim(call,evaluate,screenshots,scene.Name+'-working',[390,1280]);
+    }
+    await call('Network.setBlockedURLs',{urls:[]});
+    process.stdout.write(scene.Name+' screenshots and CSP passed\n');
+  }
+}
+
+async function liveMotion(scene) {
+  for (const width of [390,1280]) for (const theme of ['light','dark']) for (const motion of ['no-preference','reduce']) {
+    await call('Emulation.setDeviceMetricsOverride',{width,height:900,deviceScaleFactor:1,mobile:false});
+    await call('Emulation.setEmulatedMedia',{features:[{name:'prefers-color-scheme',value:theme},{name:'prefers-reduced-motion',value:motion}]});
+    await call('Page.navigate',{url:scene.URL+'?replay=1'});
+    await until('document.readyState === "complete" && document.getElementById("claim")?.dataset.state === "claiming"');
+    await until('document.getElementById("claim")?.dataset.state === "claimed"');
+    assert.equal(await evaluate('document.getElementById("claim").classList.contains("is-celebrating")'),true);
+    if (motion === 'reduce') {
+      assert.equal(await evaluate('getComputedStyle(document.querySelector(".claim-burst")).display'),'none');
+      assert.equal(await evaluate(`document.getAnimations().some(a=>a.animationName==='claim-burst'||a.animationName==='claim-wipe-in')`),false);
+    } else {
+      assert.equal(await evaluate(`document.getAnimations().some(a=>a.animationName==='claim-burst')`),true);
+    }
+    const stages = await evaluate('window.claimStageTimes');
+    for (const n of [1,2,3]) assert(stages.find(s=>s.stage===n+1).time-stages.find(s=>s.stage===n).time>=650,JSON.stringify(stages));
+    assert.equal(await evaluate('window.claimBlankFrames'),0);
+    await new Promise(resolve=>setTimeout(resolve,450));
+    if (screenshots) {
+      const shot=await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:true});
+      await writeFile(screenshots+'/reveal-'+motion+'-'+theme+'-'+width+'.png',Buffer.from(shot.data,'base64'));
+    }
+    assert.deepEqual(await evaluate('window.claimCSPViolations'),[]);
+    await call('Page.reload');
+    await until('document.readyState === "complete" && document.getElementById("claim")?.dataset.state === "claimed"');
+    assert.equal(await evaluate('document.getElementById("claim").classList.contains("is-celebrating")'),false);
+    assert.equal(await evaluate('document.getAnimations().length'),0);
+  }
 }
