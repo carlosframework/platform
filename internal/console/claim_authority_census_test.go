@@ -8,6 +8,7 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -128,5 +129,66 @@ func TestClaimAuthoritySourceCensus(t *testing.T) {
 				t.Errorf("stale authority fixture: %s", s)
 			}
 		}
+	}
+}
+
+// Keep the exchange secret out of general operation loaders, JSON responses,
+// status polls and exports. Only migration, creation and exchange may name it.
+// It matches the literal column name kept_hash, so a query that reaches the
+// column another way (a renamed alias, a SELECT * the wildcard rule misses)
+// must be added here by hand.
+func TestClaimKeptHashReadCensus(t *testing.T) {
+	readsAll := regexp.MustCompile(`(?i)\bselect\s+(?:[a-z_][a-z0-9_]*\.)?\*`)
+	allowed := map[string]bool{
+		"demo_claim_store.go:migrateDemoClaims":    true,
+		"demo_claim_store.go:reserveDemoClaimRows": true,
+		"demo_claim_kept.go:exchangeDemoClaimKept": true,
+	}
+	seen := map[string]bool{}
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs := token.NewFileSet()
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fs, name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, decl := range f.Decls {
+			owner := name + ":declaration"
+			if fn, ok := decl.(*ast.FuncDecl); ok {
+				owner = name + ":" + fn.Name.Name
+			}
+			ast.Inspect(decl, func(n ast.Node) bool {
+				lit, ok := n.(*ast.BasicLit)
+				if !ok || lit.Kind != token.STRING {
+					return true
+				}
+				text := strings.ToLower(lit.Value)
+				if strings.Contains(text, "kept_hash") {
+					seen[owner] = true
+					if !allowed[owner] {
+						t.Errorf("kept hash outside exchange inventory: %s", owner)
+					}
+				}
+				// Wildcards, including aliased reads, expose the secret column too.
+				if strings.Contains(text, "demo_claim_ops") && readsAll.MatchString(text) {
+					t.Errorf("whole operation read: %s", owner)
+				}
+				return true
+			})
+		}
+	}
+	for owner := range allowed {
+		if !seen[owner] {
+			t.Errorf("stale kept hash inventory: %s", owner)
+		}
+	}
+	if strings.Contains(demoClaimOpColumns, "kept") {
+		t.Fatal("kept hash in ordinary operation projection")
 	}
 }

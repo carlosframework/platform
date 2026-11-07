@@ -286,7 +286,7 @@ func TestDemoClaimReservationSQLGate(t *testing.T) {
 	defer gated.Close()
 	seedGateApp(t, gated)
 	if err = gated.withClaimSQL(t.Context(), []claimSQLScope{gateScope}, allowAllClaimSQL, func(v *Store) error {
-		for _, q := range []string{`UPDATE demo_claim_ops SET phase='done'`, `DELETE FROM demo_claim_ops`, `INSERT INTO demo_claim_ops SELECT * FROM demo_claim_ops`} {
+		for _, q := range []string{`UPDATE demo_claim_ops SET kept_hash='forged'`, `UPDATE demo_claim_ops SET phase='done'`, `DELETE FROM demo_claim_ops`, `INSERT INTO demo_claim_ops SELECT * FROM demo_claim_ops`} {
 			_, err := v.db.Exec(q)
 			requireDenied(t, q, err)
 		}

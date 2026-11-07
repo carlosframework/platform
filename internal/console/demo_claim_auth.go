@@ -373,9 +373,14 @@ func (s *Server) demoClaimAccountChoice(w http.ResponseWriter, r *http.Request, 
 		jsonError(w, ref.Status, ref.Msg)
 		return
 	}
-	op, err := s.reserveDemoClaim(r.Context(), flow, acct, rq)
+	op, err := s.reserveDemoClaimWithKept(r.Context(), flow, acct, rq, true)
 	if err != nil {
 		s.demoClaimAccountError(w, r, err)
+		return
+	}
+	if op.keptToken != "" {
+		demoClaimReply(w, 202, map[string]any{"state": "claiming", "phase": op.Phase, "retryAfter": 2, "recoveryPending": false,
+			"kept_url": strings.TrimRight(s.cfg.Origin, "/") + "/demo/claim/kept#k=" + op.keptToken})
 		return
 	}
 	s.demoClaimStatusReply(w, r, op)

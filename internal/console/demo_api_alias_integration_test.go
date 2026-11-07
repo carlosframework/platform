@@ -143,7 +143,7 @@ func TestDemoClaimAPIOrigin(t *testing.T) {
 			}
 		}
 	}
-	for _, path := range []string{"/demo/claim", "/demo/claim/intent", "/demo/claim/prove", "/demo/claim/select"} {
+	for _, path := range []string{"/demo/claim", "/demo/claim/kept", "/demo/claim/intent", "/demo/claim/prove", "/demo/claim/select"} {
 		r := httptest.NewRequest("POST", s.cfg.Origin+path, nil)
 		r.Header.Set("Origin", s.cfg.DemoAPIOrigin)
 		if s.demoClaimOrigin(r) {
@@ -218,8 +218,25 @@ func TestDemoAPIProofRequiredClaimExpiry(t *testing.T) {
 		if edgeproof.Verify(key, nil, r.Host, client, r.Header.Get(edgeproof.Header), time.Now()) {
 			t.Fatal("proof did not expire during body read")
 		}
-		if strings.Contains(w.Body.String(), "console.example.com") {
-			t.Fatal("agent reply names console host")
+		var response map[string]json.RawMessage
+		if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+			t.Fatal(err)
+		}
+		if raw, ok := response["kept_url"]; ok {
+			// This browser-only handoff is the sole console-origin exception.
+			var link string
+			prefix := s.cfg.Origin + "/demo/claim/kept#k="
+			if json.Unmarshal(raw, &link) != nil || path != "/api/demo/claims/verify" || w.Code != 202 || !strings.HasPrefix(link, prefix) || len(link) != len(prefix)+43 {
+				t.Fatal("invalid browser handoff")
+			}
+			delete(response, "kept_url")
+		}
+		rest, err := json.Marshal(response)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(rest), "console.example.com") {
+			t.Fatal("ordinary agent reply names console host")
 		}
 		return w
 	}
@@ -258,6 +275,9 @@ func TestDemoAPIProofRequiredClaimExpiry(t *testing.T) {
 	w = send("/api/demo/claims/verify", map[string]string{"flowToken": start.Flow, "code": code})
 	if w.Code != 202 {
 		t.Fatalf("verify status = %d", w.Code)
+	}
+	if !strings.Contains(w.Body.String(), `"kept_url":`) {
+		t.Fatal("creation omitted browser handoff")
 	}
 	check("signup", &s.limits.ipNewPeople, 1)
 	check("guess", &s.limits.ipWrong, 1)

@@ -698,6 +698,8 @@ For an agent, use these JSON endpoints on the console:
 
 Keep both tokens private. All responses are `no-store`. Proof lasts at most 15 minutes and never beyond the original demo expiry. Resending does not extend it. After reservation, the flow token can only read that operation's status, until the original expiry plus 24 hours. Successful commitment consumes the demo token. It does not issue a CLI or account credential. Use `carlos auth login --console <console URL>` and the ordinary account workflow to deploy subsequent changes.
 
+The response that creates a claim operation also includes `kept_url`, a one-time link to its browser progress and completion page; retries and status polls do not repeat it. Give this link to the person who kept the app.
+
 A claim counts as an app plus an instance against the chosen account's limits. It briefly stops the source to copy committed SQLite data, including WAL contents. The destination stays gated until verification and commitment. DB plus WAL and the final snapshot each have a 256 MiB limit. Unsupported placement, a full plan or a failed copy cannot create a permanent serving app. Before commitment, recovery must confirm that the destination stopped before releasing the source. If that confirmation is missing, the source stays held. No retry extends the demo's original 24 hours.
 
 After success, the old URL displays a link to the permanent app until the original demo expiry. It never forwards requests automatically. The original hostname is never reused. Generic move, copy and import tools still cannot transfer a demo, and demos have no backup.

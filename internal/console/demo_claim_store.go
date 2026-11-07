@@ -50,6 +50,9 @@ func (s *Store) migrateDemoClaims() error {
 		return err
 	}
 	for _, stmt := range []string{
+		`ALTER TABLE demo_claim_ops ADD COLUMN kept_hash TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE demo_claim_browsers ADD COLUMN operation_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE demo_claim_browsers ADD COLUMN reveal INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE demo_claim_progress ADD COLUMN hold_cleared INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE demo_claim_progress ADD COLUMN retry_delay INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE demo_claim_progress ADD COLUMN target_generation INTEGER NOT NULL DEFAULT 0`,
@@ -58,7 +61,8 @@ func (s *Store) migrateDemoClaims() error {
 			return err
 		}
 	}
-	return nil
+	_, err = s.db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS demo_claim_kept ON demo_claim_ops(kept_hash) WHERE kept_hash!=''`)
+	return err
 }
 
 func (s *Store) demoClaimFlow(ctx context.Context, raw string, now time.Time) (claimFlow, error) {
@@ -208,6 +212,11 @@ func (s *Store) reserveDemoClaimRows(ctx context.Context, f claimFlow, op claimO
 	_, err = tx.ExecContext(ctx, `INSERT INTO demo_claim_ops (`+demoClaimOpColumns+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, op.ID, op.FlowHash, op.DemoID, op.SourceLifetime, op.SourceBox, op.Person, op.Version, op.ArtifactSHA256, op.Phase, op.Generation, op.Target.AccountID, op.Target.Sqid, op.Target.App, op.Target.Host, op.Target.Lifetime, op.Target.Region, op.Target.SeedID, op.Deadline.Unix(), op.SourceExpiresAt)
 	if err != nil {
 		return claimOp{}, err
+	}
+	if op.keptToken != "" {
+		if _, err = tx.ExecContext(ctx, `UPDATE demo_claim_ops SET kept_hash=? WHERE id=?`, hashToken(op.keptToken), op.ID); err != nil {
+			return claimOp{}, err
+		}
 	}
 	// Reservation atomically replaces browser proof authority with one-operation
 	// status authority. The proof flow's deadline remains unchanged.

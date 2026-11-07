@@ -137,7 +137,7 @@
 </head>
 <body>
 {{template "console_header" .Chrome}}
-<main id="claim" data-title="{{.Copy.title}}" data-state="{{.State}}" data-complete-heading="{{.Copy.completeHeading}}" data-expired-heading="{{.Copy.expiredHeading}}" data-kept-heading="{{.Copy.keptHeading}}" data-failed="{{.Copy.failed}}" data-expired="{{.Copy.expired}}" data-kept="{{.Copy.kept}}" data-taken-down="{{.Copy.takenDown}}" data-invalid="{{.Copy.invalid}}">
+<main id="claim" data-title="{{.Copy.title}}" data-state="{{.State}}"{{if .Reveal}} data-reveal="true"{{end}} data-complete-heading="{{.Copy.completeHeading}}" data-expired-heading="{{.Copy.expiredHeading}}" data-kept-heading="{{.Copy.keptHeading}}" data-failed="{{.Copy.failed}}" data-expired="{{.Copy.expired}}" data-kept="{{.Copy.kept}}" data-taken-down="{{.Copy.takenDown}}" data-invalid="{{.Copy.invalid}}">
 {{if .DemoName}}<div class="claim-ticket{{if eq .State "claimed"}} is-settled{{end}}">
 <span class="claim-tile" aria-hidden="true">{{icon "layers"}}</span>
 <div class="claim-ticket-body"><strong>{{.DemoName}}</strong>

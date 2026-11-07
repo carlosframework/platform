@@ -34,7 +34,7 @@ var demoClaimStyleHash = func() string {
 }()
 
 type demoClaimPageData struct {
-	AutoSubmit                                   bool
+	Reveal, AutoSubmit                           bool
 	SelectedAccount                              string
 	Chrome                                       page
 	Copy                                         map[string]string
@@ -128,9 +128,21 @@ func (s *Server) handleDemoClaimPage(w http.ResponseWriter, r *http.Request) {
 	s.chrome(&p.Chrome)
 	p.Copy["next"] = fmt.Sprintf(demoClaimCLINext, s.cfg.Origin)
 	hash, err := s.store.demoClaimBrowserHash(r.Context(), cookie, time.Now())
-	if err == nil {
-		if op, opErr := s.store.demoClaimOpForFlow(r.Context(), hash); opErr == nil {
-			setDemoClaimCookie(w, cookie, demoClaimResultExpiry(op))
+	keptOp, keptExpiry, keptErr := s.store.demoClaimKeptOperation(r.Context(), cookie, time.Now())
+	if err == nil || keptErr == nil {
+		op, opErr := keptOp, keptErr
+		if keptErr != nil {
+			op, opErr = s.store.demoClaimOpForFlow(r.Context(), hash)
+		}
+		if opErr == nil {
+			expiry := demoClaimResultExpiry(op)
+			if keptErr == nil {
+				expiry = keptExpiry
+				if r.Method == http.MethodGet {
+					p.Reveal = s.store.takeDemoClaimKeptReveal(r.Context(), cookie, op.ID) && op.Phase == "done"
+				}
+			}
+			setDemoClaimCookie(w, cookie, expiry)
 			p.State, p.Step = demoClaimProgressStep(op.Phase)
 			p.ExpiresAt = op.SourceExpiresAt
 			p.App = op.Target.App
@@ -438,6 +450,10 @@ func (s *Server) handleDemoClaimBrowserProof(w http.ResponseWriter, r *http.Requ
 
 func (s *Server) handleDemoClaimBrowserSelect(w http.ResponseWriter, r *http.Request) {
 	if !s.demoClaimBrowserAdmission(w, r) {
+		return
+	}
+	if _, _, err := s.store.demoClaimKeptOperation(r.Context(), demoClaimCookie(r), time.Now()); err == nil {
+		s.demoClaimBrowserError(w, 401, demoClaimIntentExpired)
 		return
 	}
 	person, session, ok := s.session(r)

@@ -1,6 +1,8 @@
 (() => {
   "use strict";
+  const kept = location.pathname === "/demo/claim/kept";
   let token = location.hash.slice(1);
+  if (kept) token = token.startsWith("k=") && token.length > 2 ? token.slice(2) : "invalid";
   history.replaceState(null, "", "/demo/claim");
   const claim = document.getElementById("claim");
   const minimum = 650;
@@ -171,6 +173,13 @@
     paint().then(() => { since = performance.now(); setTimeout(poll, minimum); });
   }
   if (!token) {
+    if (claim.dataset.reveal === "true" && claim.dataset.state === "claimed") {
+      claim.removeAttribute("data-reveal");
+      paint().then(() => {
+        claim.classList.add("is-celebrating");
+        setTimeout(() => claim.classList.remove("is-celebrating"), 1500);
+      });
+    }
     if (opening) opening.hidden = true;
     if (missing) missing.hidden = false;
     const selection = document.querySelector("form[data-auto-submit]");
@@ -184,7 +193,7 @@
     return;
   }
   const form = new URLSearchParams({
-    claimToken: token,
+    [kept ? "keptToken" : "claimToken"]: token,
     nonce: document.querySelector('input[name="nonce"]').value,
     csrf: document.querySelector('input[name="csrf"]').value
   });
@@ -210,11 +219,14 @@
     error.focus();
   };
   const visible = paint().then(() => wait(minimum));
-  fetch("/demo/claim/intent", {
-    method: "POST", credentials: "same-origin", mode: "same-origin", cache: "no-store", body: form
+  fetch(kept ? "/demo/claim/kept" : "/demo/claim/intent", {
+    method: "POST", credentials: "same-origin", mode: "same-origin", cache: "no-store",
+    // Fetch must not render the result offscreen and spend its reveal marker.
+    redirect: kept ? "manual" : "follow", body: form
   }).then(async response => {
-    form.delete("claimToken");
+    form.delete(kept ? "keptToken" : "claimToken");
     await visible;
+    if (kept && response.type === "opaqueredirect") { location.replace("/demo/claim"); return; }
     if (!response.ok) {
       const result = await response.json();
       showError(result && typeof result === "object" ? result.reason : undefined);
@@ -222,7 +234,7 @@
     }
     location.replace("/demo/claim");
   }).catch(async () => {
-    form.delete("claimToken");
+    form.delete(kept ? "keptToken" : "claimToken");
     await visible;
     showError();
   });

@@ -280,7 +280,7 @@ func TestDemoClaimBrowserSQLGate(t *testing.T) {
 	defer gated.Close()
 	seedGateApp(t, gated)
 	err = gated.withClaimSQL(t.Context(), []claimSQLScope{gateScope}, allowAllClaimSQL, func(v *Store) error {
-		for _, q := range []string{`INSERT INTO demo_claim_browsers(hash,flow_hash,purpose,expires_at) VALUES('other','flow','demo-claim-browser',1)`, `UPDATE demo_claim_browsers SET purpose='other'`, `DELETE FROM demo_claim_browsers`} {
+		for _, q := range []string{`UPDATE demo_claim_browsers SET operation_id='other',reveal=1`, `INSERT INTO demo_claim_browsers(hash,flow_hash,purpose,expires_at) VALUES('other','flow','demo-claim-browser',1)`, `UPDATE demo_claim_browsers SET purpose='other'`, `DELETE FROM demo_claim_browsers`} {
 			_, err := v.db.Exec(q)
 			requireDenied(t, q, err)
 		}

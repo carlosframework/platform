@@ -23,6 +23,7 @@ type claimTarget struct {
 	Sqid, App, Host, Lifetime, Region, SeedID string
 }
 type claimOp struct {
+	keptToken                                                                               string // Creation response only; never loaded from SQL.
 	ID, FlowHash, DemoID, SourceLifetime, SourceBox, Person, Version, ArtifactSHA256, Phase string
 	Generation                                                                              int64
 	Target                                                                                  claimTarget
@@ -84,6 +85,10 @@ func (s *Server) chooseDemoClaimAccountForBrowser(ctx context.Context, f claimFl
 // Reservation writes only a fresh, private destination. Transfer and publication
 // are owned by the later coordinator. The account lock shares normal create caps.
 func (s *Server) reserveDemoClaim(ctx context.Context, f claimFlow, acct *Account, rq regionReq) (claimOp, error) {
+	return s.reserveDemoClaimWithKept(ctx, f, acct, rq, false)
+}
+
+func (s *Server) reserveDemoClaimWithKept(ctx context.Context, f claimFlow, acct *Account, rq regionReq, kept bool) (claimOp, error) {
 	if !s.demoClaimEnabled() {
 		return claimOp{}, errors.New(demoClaimUnavailable)
 	}
@@ -208,6 +213,12 @@ func (s *Server) reserveDemoClaim(ctx context.Context, f claimFlow, acct *Accoun
 				}
 				op.Version = ptr.Version
 				op.ArtifactSHA256 = m.Artifacts["linux-arm64"].SHA256
+			}
+			if kept {
+				op.keptToken, e = randomToken()
+				if e != nil {
+					return claimOp{}, e
+				}
 			}
 			created, e := s.createClaimAppRow(ctx, acct, name, func(st *Store) (bool, error) {
 				var e error

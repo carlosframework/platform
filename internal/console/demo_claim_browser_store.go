@@ -44,7 +44,7 @@ func (s *Store) demoClaimBrowserHash(ctx context.Context, raw string, now time.T
 		return "", ErrDemoToken
 	}
 	var hash string
-	err := s.db.QueryRowContext(ctx, `SELECT b.flow_hash FROM demo_claim_browsers b WHERE b.hash=? AND b.expires_at>?
+	err := s.db.QueryRowContext(ctx, `SELECT b.flow_hash FROM demo_claim_browsers b WHERE b.hash=? AND b.operation_id='' AND b.expires_at>?
  AND (b.purpose=? OR (b.purpose=? AND EXISTS (SELECT 1 FROM demo_claim_ops o WHERE o.flow_hash=b.flow_hash AND o.source_expires_at+86400>?)))`, hashToken(raw), now.Unix(), demoClaimBrowserPurpose, demoClaimBrowserStatusPurpose, now.Unix()).Scan(&hash)
 	if err != nil {
 		return "", ErrDemoToken

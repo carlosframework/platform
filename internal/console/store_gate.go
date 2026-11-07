@@ -187,6 +187,7 @@ var claimAppsTerminal = map[string][]string{
 // creates. An unlisted table refuses arming (claimSQLCensus), so a new table
 // cannot silently ship ungated. There is deliberately no exemption class:
 // audit and mail telemetry are app-scoped and are gated like the rest.
+// Demo operation rows include kept_hash; browser rows include operation_id and reveal.
 var claimSQLTables = map[string]claimSQLTable{
 	"demo_claim_progress":  {App: "operation_id", Refuse: "anonymous demo claims require claims mode off"},
 	"demo_claim_commits":   {App: "operation_id", Refuse: "anonymous demo claims require claims mode off"},

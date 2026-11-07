@@ -22,17 +22,19 @@ func (s *Server) handleDemoClaimBrowserStatus(w http.ResponseWriter, r *http.Req
 		return
 	}
 	raw := demoClaimCookie(r)
-	var hash string
-	now := time.Now().Unix()
-	err := s.store.db.QueryRowContext(r.Context(), `SELECT flow_hash FROM demo_claim_browsers WHERE hash=? AND purpose=? AND expires_at>?`, hashToken(raw), demoClaimBrowserStatusPurpose, now).Scan(&hash)
-	if raw == "" || err != nil {
-		jsonError(w, http.StatusUnauthorized, demoClaimIntentExpired)
-		return
-	}
-	op, err := s.store.demoClaimOpForFlow(r.Context(), hash)
-	if err != nil || !demoClaimResultExpiry(op).After(time.Now()) {
-		jsonError(w, http.StatusUnauthorized, demoClaimIntentExpired)
-		return
+	op, _, err := s.store.demoClaimKeptOperation(r.Context(), raw, time.Now())
+	if err != nil {
+		var hash string
+		err = s.store.db.QueryRowContext(r.Context(), `SELECT flow_hash FROM demo_claim_browsers WHERE hash=? AND operation_id='' AND purpose=? AND expires_at>?`, hashToken(raw), demoClaimBrowserStatusPurpose, time.Now().Unix()).Scan(&hash)
+		if raw == "" || err != nil {
+			jsonError(w, http.StatusUnauthorized, demoClaimIntentExpired)
+			return
+		}
+		op, err = s.store.demoClaimOpForFlow(r.Context(), hash)
+		if err != nil || !demoClaimResultExpiry(op).After(time.Now()) {
+			jsonError(w, http.StatusUnauthorized, demoClaimIntentExpired)
+			return
+		}
 	}
 	state, step := demoClaimProgressStep(op.Phase)
 	body := map[string]any{"state": state, "step": step}

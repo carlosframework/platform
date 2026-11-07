@@ -372,7 +372,7 @@ func TestDemoMovedSnapshotSkipsBadRow(t *testing.T) {
 	claimToVerify(t, s, op, data)
 	claimAdvance(t, s, op)
 	// A second committed operation has a corrupt notice; the first stays publishable.
-	_, err := s.store.db.Exec(`INSERT INTO demo_claim_ops SELECT 'other-op','',?,source_lifetime,source_box,person,version,artifact_sha256,phase,generation,account_id,target_sqid,app,host,target_lifetime,region,seed_id,deadline,source_expires_at FROM demo_claim_ops WHERE id=?`, "AAAAAAAAAAAAAAAAAAAAAA", op.ID)
+	_, err := s.store.db.Exec(`INSERT INTO demo_claim_ops SELECT 'other-op','',?,source_lifetime,source_box,person,version,artifact_sha256,phase,generation,account_id,target_sqid,app,host,target_lifetime,region,seed_id,deadline,source_expires_at,'' FROM demo_claim_ops WHERE id=?`, "AAAAAAAAAAAAAAAAAAAAAA", op.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
