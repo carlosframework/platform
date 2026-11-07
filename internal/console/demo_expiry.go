@@ -113,6 +113,9 @@ func (s *Server) expireDemoLocked(ctx context.Context, d DemoRow, now time.Time)
 	return s.retireDemoLocked(ctx, d, now, "expired")
 }
 
+// retireDemoLocked's reason is "expired", "operator" or "claimed". Any other
+// reason must first be added to demo_spent_tokens' CHECK (demo_store.go), or
+// the spent-token insert fails the whole retirement transaction.
 func (s *Server) retireDemoLocked(ctx context.Context, d DemoRow, now time.Time, reason string) error {
 	if reason != "expired" && reason != "operator" && reason != "claimed" {
 		return demo.ErrPolicy
@@ -209,6 +212,11 @@ func (s *Server) retireDemoLocked(ctx context.Context, d DemoRow, now time.Time,
 		r.FencedAt = max(now.UnixNano(), time.Now().UnixNano())
 		if _, err = tx.ExecContext(ctx, `INSERT INTO demo_retirements(demo_id,wire,acknowledged,initialized_clean,fenced_at) VALUES(?,?,?,?,?)`, d.ID, r.Wire, d.AssignedBox == "", d.AssignedBox == "", r.FencedAt); err != nil {
 			return err
+		}
+		if reason != "claimed" {
+			if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO demo_spent_tokens(hash,reason,spent_at) SELECT claim_token_hash,?,? FROM demo_apps WHERE demo_id=? AND state='anonymous' AND claim_token_hash IS NOT NULL`, reason, now.Unix(), d.ID); err != nil {
+				return err
+			}
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE demo_apps SET state='retiring',generation=generation+1,claim_token_hash=NULL,active_job_id='' WHERE demo_id=? AND state='anonymous'`, d.ID); err != nil {
 			return err

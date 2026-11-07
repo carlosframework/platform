@@ -677,6 +677,7 @@ func (s *Server) commitDemoClaim(ctx context.Context, op claimOp) error {
 	}{
 		{`INSERT INTO demo_claim_commits(operation_id,demo_id,committed_at) VALUES(?,?,?)`, []any{op.ID, op.DemoID, time.Now().Unix()}},
 		{`UPDATE demo_claim_ops SET phase='committed' WHERE id=?`, []any{op.ID}},
+		{`INSERT INTO demo_spent_tokens(hash,reason,spent_at) SELECT claim_token_hash,'kept',? FROM demo_apps WHERE demo_id=? AND claim_token_hash IS NOT NULL`, []any{time.Now().Unix(), op.DemoID}},
 		{`UPDATE demo_apps SET claim_token_hash=NULL WHERE demo_id=?`, []any{op.DemoID}},
 		{`DELETE FROM demo_claim_flows WHERE demo_id=?`, []any{op.DemoID}},
 		{`INSERT INTO demo_moved_notices(demo_id,host,target_host,expires_at) VALUES(?,?,?,?)`, []any{op.DemoID, d.Host, op.Target.Host, op.SourceExpiresAt}},

@@ -204,12 +204,13 @@ var claimSQLTables = map[string]claimSQLTable{
 	// Jobs carry demo identity and durable spool metadata; source outbox rows
 	// carry only a job ID. Neither is safe to write with an ordinary app permit.
 	// The opaque IDs below are refusal-only scopes, never matched to a permit.
-	"demo_jobs":       {App: "demo_id", Refuse: "anonymous demo jobs require claims mode off"},
-	"demo_job_outbox": {App: "job_id", Refuse: "anonymous demo source outbox requires claims mode off"},
-	"demo_apps":       {Account: "account_id", App: "app", Refuse: "anonymous demos require claims mode off"},
-	"demo_admissions": {NonApp: "anonymous attempt budget, keyed by salted IP hash and time; names no app"},
-	"demo_settings":   {NonApp: "deployment salt for anonymous admission; names no app"},
-	"app_stars":       {NonApp: "personal bookmarks keyed by account, address and app lifetime; grants no app authority"},
+	"demo_jobs":         {App: "demo_id", Refuse: "anonymous demo jobs require claims mode off"},
+	"demo_job_outbox":   {App: "job_id", Refuse: "anonymous demo source outbox requires claims mode off"},
+	"demo_apps":         {Account: "account_id", App: "app", Refuse: "anonymous demos require claims mode off"},
+	"demo_admissions":   {NonApp: "anonymous attempt budget, keyed by salted IP hash and time; names no app"},
+	"demo_spent_tokens": {NonApp: "spent credential hashes, refusal reasons and retention times only; names no app and grants no authority"},
+	"demo_settings":     {NonApp: "deployment salt for anonymous admission; names no app"},
+	"app_stars":         {NonApp: "personal bookmarks keyed by account, address and app lifetime; grants no app authority"},
 	// ---- app-scoped: gated ----
 	"apps": {Account: "account_id", App: "app", AppID: "app_id", Terminal: claimAppsTerminal},
 	// Legacy per-app grants carry no account column, so a permit for app

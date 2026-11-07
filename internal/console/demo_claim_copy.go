@@ -129,3 +129,14 @@ const (
 	// CLAIM-OLD-ADDRESS: notice lifetime, without a redirect promise.
 	demoClaimOldAddress = "The old address shows a short notice with a link to this app until the demo's original 24 hours end."
 )
+
+const (
+	// CLAIM-LINK-EXPIRED
+	demoClaimExpired = "This demo has expired and been deleted. Nothing can be recovered. Ask your agent to build it again. The new demo will have a new link."
+	// CLAIM-LINK-KEPT
+	demoClaimAlreadyKept = "Someone has already kept this demo as a permanent app. If that was you, you can find it in your console account. This link can no longer be used."
+	// CLAIM-LINK-TAKEN-DOWN
+	demoClaimTakenDown = "The platform operator took down this demo. Nothing can be recovered."
+	// CLAIM-LINK-BROKEN
+	demoClaimLinkBroken = "This link is wrong or incomplete. Copy the whole link again from where your agent gave it to you."
+)

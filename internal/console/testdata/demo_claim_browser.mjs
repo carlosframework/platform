@@ -2,7 +2,7 @@ import {spawn} from 'node:child_process';
 import assert from 'node:assert/strict';
 import {captureClaim, watchClaimCSP} from './demo_claim_layout.mjs';
 
-const [binary, profile, target, screenshots] = process.argv.slice(2);
+const [binary, profile, target, screenshots, expectedError] = process.argv.slice(2);
 const chrome = spawn(binary, ['--headless', '--no-sandbox', '--disable-gpu',
   '--disable-dev-shm-usage', '--disable-background-networking', '--disable-component-update',
   '--disable-default-apps', '--disable-extensions', '--disable-sync', '--no-proxy-server',
@@ -51,6 +51,15 @@ try {
   await call('Page.enable');
   await call('Page.addScriptToEvaluateOnNewDocument', {source:watchClaimCSP});
   await call('Page.navigate', {url:target});
+  if (expectedError) {
+    await until('location.hash === "" && document.getElementById("claim-error")?.hidden === false');
+    assert.equal(await evaluate('document.getElementById("claim-error").textContent'), expectedError);
+    assert.equal(await evaluate('document.activeElement.id'), 'claim-error');
+    assert.deepEqual(await evaluate('window.claimCSPViolations'), []);
+    const history = await call('Page.getNavigationHistory');
+    assert(history.entries.every(entry => !entry.url.includes('#')));
+    process.stdout.write('expired message, fragment cleared, zero CSP violations passed\n');
+  } else {
   await until('location.hash === "" && !!document.getElementById("email")');
   await captureClaim(call, evaluate, screenshots, 'email', [360, 390, 1100]);
   const history = await call('Page.getNavigationHistory');
@@ -100,6 +109,7 @@ try {
   assert.deepEqual(await evaluate('window.claimCSPViolations'), []);
   process.stdout.write('email/code mobile layouts, secondary email and code submissions, CSP passed\n');
   process.stdout.write('fragment_cleared post_exchange keyboard_email_submit passed\n');
+  }
 } finally {
   clearTimeout(timer);
   const closed = new Promise(resolve => chrome.once('exit', resolve));

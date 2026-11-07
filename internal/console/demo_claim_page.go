@@ -271,7 +271,12 @@ func (s *Server) handleDemoClaimBrowserIntent(w http.ResponseWriter, r *http.Req
 	}
 	d, err := s.store.LookupDemoToken(r.Context(), r.PostForm.Get("claimToken"))
 	if err != nil {
-		demoError(w, ErrDemoToken)
+		if errors.Is(err, ErrDemoToken) {
+			reason, _ := demoTokenRefusal(err)
+			demoClaimReply(w, http.StatusUnauthorized, map[string]string{"reason": reason})
+		} else {
+			demoError(w, ErrDemoToken)
+		}
 		return
 	}
 	if !s.limits.submit(s.clientIP(r)) {
@@ -525,6 +530,10 @@ func (s *Server) demoClaimSessionIdentity(raw, person string) (string, string, b
 
 func demoClaimBrowserCopy() map[string]string {
 	return map[string]string{
+		"expired":             demoClaimExpired,
+		"kept":                demoClaimAlreadyKept,
+		"takenDown":           demoClaimTakenDown,
+		"invalid":             demoClaimLinkBroken,
 		"unavailableAccounts": demoClaimUnavailableAccounts,
 		"saved":               demoClaimSaved,
 		"oldAddress":          demoClaimOldAddress,

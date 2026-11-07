@@ -114,21 +114,33 @@
     csrf: document.querySelector('input[name="csrf"]').value
   });
   token = "";
+  const showError = reason => {
+    const copy = document.getElementById("claim").dataset;
+    const messages = new Map([
+      ["expired", copy.expired], ["kept", copy.kept],
+      ["taken-down", copy.takenDown], ["invalid", copy.invalid]
+    ]);
+    const error = document.getElementById("claim-error");
+    error.textContent = messages.get(reason) || copy.failed;
+    error.hidden = false;
+    error.focus();
+  };
   fetch("/demo/claim/intent", {
     method: "POST",
     credentials: "same-origin",
     mode: "same-origin",
     cache: "no-store",
     body: form
-  }).then(response => {
+  }).then(async response => {
     form.delete("claimToken");
-    if (!response.ok) throw new Error();
+    if (!response.ok) {
+      const result = await response.json();
+      showError(result && typeof result === "object" ? result.reason : undefined);
+      return;
+    }
     location.replace("/demo/claim");
   }).catch(() => {
     form.delete("claimToken");
-    const error = document.getElementById("claim-error");
-    error.textContent = document.getElementById("claim").dataset.failed;
-    error.hidden = false;
-    error.focus();
+    showError();
   });
 })();

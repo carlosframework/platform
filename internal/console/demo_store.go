@@ -9,16 +9,22 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/demo"
 )
 
+const demoSpentTokenRetention = 30 * 24 * time.Hour
+
 var (
 	ErrDemoCreateLimit = errors.New("demo: create budget exhausted")
 	ErrDemoLiveLimit   = errors.New("demo: live ceiling reached")
 	ErrDemoToken       = errors.New("demo: unavailable credential")
+	ErrDemoExpired     = fmt.Errorf("%w: expired", ErrDemoToken)
+	ErrDemoKept        = fmt.Errorf("%w: kept", ErrDemoToken)
+	ErrDemoTakenDown   = fmt.Errorf("%w: taken down", ErrDemoToken)
 	ErrDemoUpdateLimit = errors.New("demo: update budget exhausted")
 	ErrDemoBusy        = errors.New("demo: job already active")
 	ErrDemoNameTaken   = errors.New("demo: name already reserved")
@@ -67,6 +73,7 @@ CREATE TABLE IF NOT EXISTS demo_apps (
  purged_at INTEGER NOT NULL DEFAULT 0,
  UNIQUE(account_id, app)
 );
+CREATE TABLE IF NOT EXISTS demo_spent_tokens(hash BLOB PRIMARY KEY CHECK(length(hash)=32), reason TEXT NOT NULL CHECK(reason IN('expired','operator','kept')), spent_at INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS demo_host_tombstones(host TEXT PRIMARY KEY, demo_id TEXT NOT NULL, purged_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS demo_retirements(demo_id TEXT PRIMARY KEY, wire BLOB NOT NULL, delivered INTEGER NOT NULL DEFAULT 0, acknowledged INTEGER NOT NULL DEFAULT 0, purging INTEGER NOT NULL DEFAULT 0, initialized_clean INTEGER NOT NULL DEFAULT 0, wait_logged_at INTEGER NOT NULL DEFAULT 0);`)
 	if err != nil {
@@ -321,7 +328,7 @@ func (s *Store) LookupDemoToken(ctx context.Context, token string) (DemoRow, err
 	var stored []byte
 	err = s.db.QueryRowContext(ctx, `SELECT demo_id,claim_token_hash FROM demo_apps WHERE claim_token_hash=?`, hash[:]).Scan(&id, &stored)
 	if errors.Is(err, sql.ErrNoRows) {
-		return DemoRow{}, ErrDemoToken
+		return DemoRow{}, s.spentDemoTokenError(ctx, hash[:])
 	}
 	if err != nil {
 		return DemoRow{}, err
@@ -338,10 +345,40 @@ func (s *Store) LookupDemoToken(ctx context.Context, token string) (DemoRow, err
 		return DemoRow{}, err
 	}
 	if !demoLifeValid(row, life, time.Now()) {
+		if row.State == "anonymous" && life != nil && life.DemoID == row.ID && life.ExpiresAt > 0 && life.ExpiresAt <= time.Now().Unix() {
+			return DemoRow{}, ErrDemoExpired
+		}
 		return DemoRow{}, ErrDemoToken
 	}
 	return row, nil
 }
+
+// Spent hashes explain a refusal only; this path never returns a demo row.
+func (s *Store) spentDemoTokenError(ctx context.Context, hash []byte) error {
+	var stored []byte
+	var reason string
+	err := s.db.QueryRowContext(ctx, `SELECT hash,reason FROM demo_spent_tokens WHERE hash=?`, hash).Scan(&stored, &reason)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrDemoToken
+	}
+	if err != nil {
+		return err
+	}
+	if subtle.ConstantTimeCompare(hash, stored) != 1 {
+		return ErrDemoToken
+	}
+	switch reason {
+	case "kept":
+		return ErrDemoKept
+	case "expired":
+		return ErrDemoExpired
+	case "operator":
+		return ErrDemoTakenDown
+	default:
+		return ErrDemoToken
+	}
+}
+
 func demoLifeValid(row DemoRow, life *AppLife, now time.Time) bool {
 	return life != nil && life.DemoID == row.ID && life.Lifetime != "" && life.DeletedAt == 0 && !life.Restoring && life.ExpiresAt > now.Unix() && row.State == "anonymous" && row.PurgedAt == 0
 }
@@ -461,6 +498,9 @@ func (s *Store) WipeDemoAbuse(ctx context.Context, now time.Time) error {
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, `DELETE FROM demo_apps WHERE demo_id IN (`+expired+`)`, cutoff); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM demo_spent_tokens WHERE spent_at<?`, now.Add(-demoSpentTokenRetention).Unix()); err != nil {
 		return err
 	}
 	return tx.Commit()

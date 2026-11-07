@@ -142,7 +142,11 @@ func (s *Server) handleDemoClaimStart(w http.ResponseWriter, r *http.Request) {
 	}
 	d, err := s.store.LookupDemoToken(r.Context(), fields["claimToken"])
 	if err != nil {
-		demoError(w, ErrDemoToken)
+		if errors.Is(err, ErrDemoToken) {
+			demoTokenError(w, err)
+		} else {
+			demoError(w, ErrDemoToken)
+		}
 		return
 	}
 	now := time.Now()

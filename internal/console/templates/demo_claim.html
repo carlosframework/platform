@@ -47,7 +47,7 @@
 </head>
 <body>
 {{template "console_header" .Chrome}}
-<main id="claim" data-failed="{{.Copy.failed}}">
+<main id="claim" data-failed="{{.Copy.failed}}" data-expired="{{.Copy.expired}}" data-kept="{{.Copy.kept}}" data-taken-down="{{.Copy.takenDown}}" data-invalid="{{.Copy.invalid}}">
 <h1>{{if eq .State "claimed"}}{{.Copy.complete}}{{else}}{{.Copy.title}}{{end}}</h1>
 {{if .DemoName}}<div class="claim-summary">
 <strong>{{.DemoName}}</strong><a href="https://{{.DemoHost}}" rel="noreferrer">{{.DemoHost}}</a>

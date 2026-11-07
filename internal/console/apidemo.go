@@ -291,6 +291,28 @@ func (s *Server) registerDemoRoutes() {
 	s.registerRoute("POST /demo/claim/prove", s.handleDemoClaimBrowserProof)
 	s.registerRoute("POST /demo/claim/select", s.handleDemoClaimBrowserSelect)
 }
+func demoTokenRefusal(err error) (reason, message string) {
+	switch {
+	case errors.Is(err, ErrDemoExpired):
+		return "expired", demoClaimExpired
+	case errors.Is(err, ErrDemoKept):
+		return "kept", demoClaimAlreadyKept
+	case errors.Is(err, ErrDemoTakenDown):
+		return "taken-down", demoClaimTakenDown
+	default:
+		return "invalid", demoCopy["DEMO-TOKEN"]
+	}
+}
+
+func demoTokenError(w http.ResponseWriter, err error) {
+	if !errors.Is(err, ErrDemoToken) {
+		demoError(w, err)
+		return
+	}
+	reason, message := demoTokenRefusal(err)
+	demoClaimReply(w, http.StatusUnauthorized, map[string]string{"error": message, "reason": reason})
+}
+
 func demoError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, ErrDemoCreateLimit):
@@ -356,7 +378,7 @@ func (s *Server) handleDemoPublish(w http.ResponseWriter, r *http.Request) {
 		}
 		row, lookupErr := s.store.LookupDemoToken(r.Context(), parts[1])
 		if lookupErr != nil {
-			demoError(w, lookupErr)
+			demoTokenError(w, lookupErr)
 			return
 		}
 		if row.ActiveJobID != "" {
