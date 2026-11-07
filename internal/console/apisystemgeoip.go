@@ -260,6 +260,9 @@ func (s *Server) geoipInventory(ctx context.Context) (geoipInventoryRead, error)
 		if !complete {
 			inv.heartbeatsComplete = false
 		}
+		if fleet == "" {
+			boxes = s.activeStatusRows(ctx, boxes)
+		}
 		for _, b := range boxes {
 			inv.boxes[geoipBoxKey{fleet, b.Label}] = b
 		}

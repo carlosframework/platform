@@ -1,9 +1,12 @@
 locals {
-  alert_publish_topic_arns = setunion(var.alert_publish_topic_arns, toset(aws_sns_topic.alerts[*].arn))
+  alerts_enabled           = var.alerts_topic_arn != "" || var.alerts_email != ""
+  alerts_topic_arn         = var.alerts_topic_arn != "" ? var.alerts_topic_arn : one(aws_sns_topic.alerts[*].arn)
+  alerts_actions           = local.alerts_enabled ? [local.alerts_topic_arn] : []
+  alert_publish_topic_arns = setunion(var.alert_publish_topic_arns, toset(local.alerts_actions))
 }
 
 resource "aws_iam_role_policy" "alert_publish" {
-  count = var.alerts_email != "" || length(var.alert_publish_topic_arns) > 0 ? 1 : 0
+  count = local.alerts_enabled || length(var.alert_publish_topic_arns) > 0 ? 1 : 0
   name  = "${var.iam_name}-alert-publish"
   role  = aws_iam_role.host.id
   policy = jsonencode({

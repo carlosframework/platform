@@ -18,8 +18,8 @@ resource "aws_cloudwatch_metric_alarm" "termination_queue_age" {
   threshold           = 600
   comparison_operator = "GreaterThanThreshold"
   treat_missing_data  = "notBreaching"
-  alarm_actions       = var.alerts_email != "" ? [aws_sns_topic.alerts[0].arn] : []
-  ok_actions          = var.alerts_email != "" ? [aws_sns_topic.alerts[0].arn] : []
+  alarm_actions       = local.alerts_actions
+  ok_actions          = local.alerts_actions
   dimensions          = { QueueName = aws_sqs_queue.terminations.name }
 }
 
@@ -28,7 +28,7 @@ resource "aws_cloudwatch_metric_alarm" "termination_queue_age" {
 # EligibleBoxes stays unarmed until P2b supplies its real producer. NLB alarms
 # belong to ingress. All actions notify; none replaces or scales a member.
 locals {
-  group_alarm_actions = var.alerts_email != "" ? [aws_sns_topic.alerts[0].arn] : []
+  group_alarm_actions = local.alerts_actions
 }
 
 resource "aws_cloudwatch_metric_alarm" "group_capacity" {
@@ -155,9 +155,9 @@ resource "aws_cloudwatch_event_rule" "group_launch_failed" {
 }
 
 resource "aws_cloudwatch_event_target" "group_launch_failed" {
-  count = var.mode == "group" && var.alerts_email != "" ? 1 : 0
+  count = var.mode == "group" && local.alerts_enabled ? 1 : 0
   rule  = aws_cloudwatch_event_rule.group_launch_failed[0].name
-  arn   = aws_sns_topic.alerts[0].arn
+  arn   = local.alerts_topic_arn
 }
 
 resource "aws_sns_topic_policy" "group_launch_failed" {

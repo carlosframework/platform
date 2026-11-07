@@ -149,7 +149,7 @@ func (w *arWorld) box(name, placement, eip, serves string) *arBox {
 		w.t.Fatal(err)
 	}
 	var last []byte
-	if err := edgesFileWrite(context.Background(), w.s, reg, edgesFile{Box: name, Region: "eu-west-1", Placement: placement}, eip, &last, false); err != nil {
+	if err := edgesFileWrite(context.Background(), w.s, reg, edgesFile{Box: name, Region: "eu-west-1", Placement: placement, ServesSharedPool: true}, eip, &last, false); err != nil {
 		w.t.Fatal(err)
 	}
 	return b
@@ -300,7 +300,7 @@ func TestFailedAliasReadIsIncompleteEvidence(t *testing.T) {
 	}
 	// Republished with the row in place: not pointing, so withheld.
 	var last []byte
-	if err := edgesFileWrite(context.Background(), w.s, w.betty.reg, edgesFile{Box: "betty", Region: "eu-west-1", Placement: "uk"}, w.betty.eip, &last, false); err != nil {
+	if err := edgesFileWrite(context.Background(), w.s, w.betty.reg, edgesFile{Box: "betty", Region: "eu-west-1", Placement: "uk", ServesSharedPool: true}, w.betty.eip, &last, false); err != nil {
 		t.Fatal(err)
 	}
 	if raw, _, err := w.s.Get(context.Background(), edgesFileKey("betty")); err != nil || strings.Contains(string(raw), `"`+arHost+`"`) {

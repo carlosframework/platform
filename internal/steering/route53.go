@@ -15,8 +15,10 @@ package steering
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"os"
 	"regexp"
 	"sort"
@@ -161,7 +163,7 @@ func SteeringZoneID() string {
 // internal/edge/route53dns.go's newRoute53DNS. Route53 is a global service
 // but the SDK still needs a signing region, so default to us-east-1 when the
 // environment names none; an explicit AWS_REGION still wins.
-func NewClient(ctx context.Context) (route53API, error) {
+func NewClient(ctx context.Context, optFns ...func(*route53.Options)) (route53API, error) {
 	var opts []func(*awsconfig.LoadOptions) error
 	if strings.TrimSpace(os.Getenv("AWS_REGION")) == "" && strings.TrimSpace(os.Getenv("AWS_DEFAULT_REGION")) == "" {
 		opts = append(opts, awsconfig.WithRegion("us-east-1"))
@@ -170,7 +172,7 @@ func NewClient(ctx context.Context) (route53API, error) {
 	if err != nil {
 		return nil, fmt.Errorf("steering: load aws config: %w", err)
 	}
-	return newRoute53Methods(route53.NewFromConfig(cfg)), nil
+	return newRoute53Methods(route53.NewFromConfig(cfg, optFns...)), nil
 }
 
 // ownedCheck is one Route53 health check this deployment owns: tagged
@@ -194,14 +196,12 @@ type ownedCheck struct {
 //     what the pass would delete — BOTH REFUSALS RUN BEFORE THE FIRST WRITE,
 //     so a refused pass is genuinely zero-write, not merely zero-delete;
 //  4. CREATE any missing health check — capacity before records need it;
-//  5. UPSERT wanted records, DELETE managed-but-unwanted ones;
+//  5. DELETE managed-but-unwanted records, then UPSERT wanted ones;
 //  6. GC health checks nothing references any more — after the records that
 //     referenced them are gone, never before.
 //
-// A failure at any step returns loudly and leaves the rest of the pass
-// undone; the housekeeper's next tick re-runs the whole thing from a fresh
-// read. Every step is individually idempotent, so a half-applied pass is a
-// state this function converges from, not a state it gets stuck in.
+// Record failures are returned after trying the remaining changes and cleanup.
+// The next tick reads the zone again and retries what remains.
 func converge(ctx context.Context, client route53API, zoneID string, want []desiredRecord) error {
 	if !steeringZonePattern.MatchString(strings.TrimSpace(zoneID)) {
 		return fmt.Errorf("steering: refusing to converge: %q is not a bare hosted-zone id", zoneID)
@@ -246,6 +246,8 @@ func converge(ctx context.Context, client route53API, zoneID string, want []desi
 	if err != nil {
 		return err
 	}
+
+	want = oneTargetPerRegion(want, existing)
 
 	// 3a. names Route53 forbids us from writing at all.
 	conflicted := conflictedNames(want, existing)
@@ -309,12 +311,30 @@ func converge(ctx context.Context, client route53API, zoneID string, want []desi
 	if err != nil {
 		return err
 	}
-	if err := applyChanges(ctx, client, zoneID, changes); err != nil {
-		return err
-	}
+	applyErr := applyChanges(ctx, client, zoneID, changes)
 
-	// 6. GC. Runs only once the record batches have landed.
-	return gcHealthChecks(ctx, client, owned, want, existing, changes)
+	// A failed request may have reached Route 53. Read the surviving records
+	// before collecting checks; if that read fails, keep every check.
+	surviving, readErr := listRecords(ctx, client, zoneID)
+	if readErr != nil {
+		return errors.Join(applyErr, readErr)
+	}
+	if applyErr != nil {
+		// A timed-out write may land after this read. Keep the selected checks
+		// for desired records, also avoiding create/delete churn on refusals.
+		collectible := make([]ownedCheck, 0, len(owned))
+		wanted := make(map[string]bool)
+		for _, rec := range want {
+			wanted[checkByEIP[rec.EIP]] = true
+		}
+		for _, c := range owned {
+			if !wanted[c.id] {
+				collectible = append(collectible, c)
+			}
+		}
+		owned = collectible
+	}
+	return errors.Join(applyErr, gcHealthChecks(ctx, client, owned, want, surviving))
 }
 
 // shrinkLimit is how many managed records one pass may delete, given how many
@@ -503,13 +523,11 @@ func createHealthCheck(ctx context.Context, client route53API, zoneID, eip, fqdn
 //     tool, or a person.
 //   - no record SURVIVING this pass references it: not one of the records we
 //     just wrote, and not one of the zone's records we left alone (which
-//     includes every static and foreign record). Route53 would refuse a
-//     delete of an in-use check anyway, but failing the whole pass on that
-//     is worse than skipping the one check and saying so.
+//     includes every static and foreign record). Route53 permits deleting
+//     an in-use check, so this gate must protect those references itself.
 //
-// A delete that fails is logged, not fatal: the records are already correct,
-// and next tick will try again.
-func gcHealthChecks(ctx context.Context, client route53API, owned []ownedCheck, want []desiredRecord, existing []r53types.ResourceRecordSet, applied []r53types.Change) error {
+// A cleanup delete that fails is logged; the next tick tries it again.
+func gcHealthChecks(ctx context.Context, client route53API, owned []ownedCheck, want []desiredRecord, existing []r53types.ResourceRecordSet) error {
 	if len(owned) == 0 {
 		return nil
 	}
@@ -519,27 +537,11 @@ func gcHealthChecks(ctx context.Context, client route53API, owned []ownedCheck, 
 		wantedEIP[rec.EIP] = true
 	}
 
-	// Every check id still referenced once this pass has landed.
-	deleted := make(map[string]bool)
-	for _, c := range applied {
-		if c.Action == r53types.ChangeActionDelete && c.ResourceRecordSet != nil {
-			deleted[recordKey(*c.ResourceRecordSet)] = true
-		}
-	}
+	// This is a fresh zone read, including records from failed or uncertain writes.
 	referenced := make(map[string]bool)
 	for _, rr := range existing {
-		if deleted[recordKey(rr)] {
-			continue
-		}
 		if id := aws.ToString(rr.HealthCheckId); id != "" {
 			referenced[id] = true
-		}
-	}
-	for _, c := range applied {
-		if c.Action == r53types.ChangeActionUpsert && c.ResourceRecordSet != nil {
-			if id := aws.ToString(c.ResourceRecordSet.HealthCheckId); id != "" {
-				referenced[id] = true
-			}
 		}
 	}
 
@@ -871,8 +873,8 @@ func firstValue(rr r53types.ResourceRecordSet) string {
 // already, by partitionManaged, and are passed in — this function only turns
 // them into changes.
 //
-// UPSERTs come first in the returned slice and DELETEs last, so that when the
-// changes are chunked, capacity is added before any is taken away.
+// DELETEs precede UPSERTs. applyChanges keeps each name's changes together
+// so withdrawing a target and installing its replacement are atomic.
 //
 // A wanted key that already holds a record we do NOT manage (a foreign
 // latency record at exactly the (name, SetIdentifier) we would create) is
@@ -915,39 +917,161 @@ func recordChanges(want []desiredRecord, existing []r53types.ResourceRecordSet, 
 		deletes = append(deletes, r53types.Change{Action: r53types.ChangeActionDelete, ResourceRecordSet: &set})
 	}
 
-	return append(upserts, deletes...), nil
+	return append(deletes, upserts...), nil
 }
 
-// applyChanges submits the changes in chunks.
-//
-// Partial failure is explicit: chunk N lands, chunk N+1 fails, the pass
-// returns the error and stops. That is safe because each chunk is
-// independently valid — an UPSERT is idempotent and a DELETE is of a record
-// nothing wants — so the next housekeeper tick re-reads the zone and issues
-// exactly the changes still outstanding. The one thing that must NOT happen
-// after a failed batch is the health-check GC, and converge returns before
-// reaching it.
+// applyChanges packs whole names into batches and bisects only between names.
+// A replacement must never lose its DELETE/UPSERT atomicity. Only confirmed
+// InvalidChangeBatch errors are split; uncertain writes are not retried here.
 func applyChanges(ctx context.Context, client route53API, zoneID string, changes []r53types.Change) error {
-	if len(changes) == 0 {
-		return nil
-	}
-	for start := 0; start < len(changes); start += changeBatchLimit {
-		end := start + changeBatchLimit
-		if end > len(changes) {
-			end = len(changes)
+	var groups [][]r53types.Change
+	byName := make(map[string]int)
+	for _, c := range changes {
+		name := strings.ToLower(aws.ToString(c.ResourceRecordSet.Name))
+		i, ok := byName[name]
+		if !ok {
+			i = len(groups)
+			byName[name] = i
+			groups = append(groups, nil)
 		}
-		chunk := changes[start:end]
-		if _, err := client.ChangeResourceRecordSets(ctx, &route53.ChangeResourceRecordSetsInput{
+		groups[i] = append(groups[i], c)
+	}
+	for _, group := range groups {
+		sort.SliceStable(group, func(i, j int) bool {
+			return group[i].Action == r53types.ChangeActionDelete && group[j].Action != r53types.ChangeActionDelete
+		})
+	}
+	var apply func([][]r53types.Change) error
+	apply = func(batch [][]r53types.Change) error {
+		var chunk []r53types.Change
+		for _, group := range batch {
+			chunk = append(chunk, group...)
+		}
+		_, err := client.ChangeResourceRecordSets(ctx, &route53.ChangeResourceRecordSetsInput{
 			HostedZoneId: aws.String(zoneID),
 			ChangeBatch:  &r53types.ChangeBatch{Changes: chunk},
-		}); err != nil {
-			return fmt.Errorf("steering: change batch %d-%d of %d in %s: %w", start, end, len(changes), zoneID, err)
+		})
+		if err != nil {
+			var invalid *r53types.InvalidChangeBatch
+			if !errors.As(err, &invalid) {
+				slog.Error("steering: change request failed", "count", len(chunk), "error", err)
+				return err
+			}
+			if len(batch) > 1 {
+				mid := len(batch) / 2
+				leftErr := apply(batch[:mid])
+				rightErr := apply(batch[mid:])
+				return errors.Join(leftErr, rightErr)
+			}
+			if len(invalid.Messages) > 0 {
+				err = fmt.Errorf("%w: %s", err, strings.Join(invalid.Messages, "; "))
+			}
+			for _, c := range chunk {
+				slog.Error("steering: refused change", "name", aws.ToString(c.ResourceRecordSet.Name), "set", aws.ToString(c.ResourceRecordSet.SetIdentifier), "action", c.Action, "error", err)
+			}
+			return err
 		}
 		for _, c := range chunk {
 			log.Printf("steering: %s %s (set %s)", c.Action, aws.ToString(c.ResourceRecordSet.Name), aws.ToString(c.ResourceRecordSet.SetIdentifier))
 		}
+		return nil
 	}
-	return nil
+	var failures []error
+	for start := 0; start < len(groups); {
+		end, count := start, 0
+		for end < len(groups) && count+len(groups[end]) <= changeBatchLimit {
+			count += len(groups[end])
+			end++
+		}
+		if end == start {
+			// Refuse an oversized name intact; splitting could withdraw it.
+			err := fmt.Errorf("steering: change group for %s exceeds batch limit %d", aws.ToString(groups[start][0].ResourceRecordSet.Name), changeBatchLimit)
+			slog.Error("steering: change request failed", "count", len(groups[start]), "error", err)
+			failures = append(failures, err)
+			start++
+			continue
+		}
+		if err := apply(groups[start:end]); err != nil {
+			failures = append(failures, fmt.Errorf("steering: change groups %d-%d of %d in %s: %w", start, end, len(groups), zoneID, err))
+		}
+		start = end
+	}
+	return errors.Join(failures...)
+}
+
+// oneTargetPerRegion ranks boxes once, with incumbents before new targets,
+// then by box ref. Each name takes its highest-ranked eligible box per region;
+// a box excluded by that name's replica mark cannot displace its home.
+func oneTargetPerRegion(want []desiredRecord, existing []r53types.ResourceRecordSet) []desiredRecord {
+	type target struct{ region, box, eip string }
+	current := make(map[target]bool)
+	for _, rr := range existing {
+		if rr.Type == r53types.RRTypeA && rr.Region != "" {
+			current[target{string(rr.Region), aws.ToString(rr.SetIdentifier), firstValue(rr)}] = true
+		}
+	}
+	rank := make(map[target]int)
+	var targets []target
+	for _, rec := range want {
+		candidate := target{rec.Region, rec.Box, rec.EIP}
+		if _, ok := rank[candidate]; !ok {
+			rank[candidate] = 0
+			targets = append(targets, candidate)
+		}
+	}
+	sort.Slice(targets, func(i, j int) bool {
+		a, b := targets[i], targets[j]
+		if a.region != b.region {
+			return a.region < b.region
+		}
+		if current[a] != current[b] {
+			return current[a]
+		}
+		if a.box != b.box {
+			return a.box < b.box
+		}
+		return a.eip < b.eip
+	})
+	for i, candidate := range targets {
+		rank[candidate] = i
+	}
+	type nameRegion struct{ name, region string }
+	winners := make(map[nameRegion]target)
+	for _, rec := range want {
+		candidate := target{rec.Region, rec.Box, rec.EIP}
+		key := nameRegion{rec.Name, rec.Region}
+		kept, ok := winners[key]
+		if !ok || rank[candidate] < rank[kept] {
+			winners[key] = candidate
+		}
+	}
+	type drop struct{ region, kept, dropped string }
+	drops := make(map[drop]map[string]bool)
+	var order []drop
+	out := make([]desiredRecord, 0, len(want))
+	for _, rec := range want {
+		candidate := target{rec.Region, rec.Box, rec.EIP}
+		kept := winners[nameRegion{rec.Name, rec.Region}]
+		if candidate != kept {
+			key := drop{rec.Region, kept.box, rec.Box}
+			if drops[key] == nil {
+				drops[key] = make(map[string]bool)
+				order = append(order, key)
+			}
+			drops[key][rec.Name] = true
+			continue
+		}
+		out = append(out, rec)
+	}
+	for _, key := range order {
+		names := make([]string, 0, len(drops[key]))
+		for name := range drops[key] {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		slog.Error("steering: dropped duplicate region target", "region", key.region, "kept", key.kept, "dropped", key.dropped, "name_count", len(names), "examples", names[:min(3, len(names))])
+	}
+	return out
 }
 
 // ---------------------------------------------------------------------------

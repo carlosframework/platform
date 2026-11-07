@@ -87,7 +87,7 @@ func checkSizes(t *testing.T, s *Server, acct *Account, recs []provision.Record,
 	t.Helper()
 	out := map[string]*doorRefusal{}
 	for _, n := range names {
-		_, ref := s.sizeCapacityCheck(context.Background(), acct, recs, mustSize(t, n))
+		_, ref := s.sizeCapacityCheck(context.Background(), acct, recs, mustSize(t, n), nil)
 		out[n] = ref
 	}
 	return out
@@ -167,7 +167,7 @@ func TestSizeCapacityRefusesAboveStandardWhenATotalIsMissing(t *testing.T) {
 	}
 
 	putSizeEdges(t, fx.rel, "betty", 0, 16384) // region HA's headroom only
-	boxes, complete, err := fx.srv.sizeBoxes(context.Background(), acct, recs)
+	boxes, complete, err := fx.srv.sizeBoxes(context.Background(), acct, recs, nil)
 	if err != nil || !complete {
 		t.Fatalf("sizeBoxes = %v, %v", complete, err)
 	}
@@ -245,7 +245,7 @@ func TestSizeCapacityReadsATotalFromTheBoxsStatusReport(t *testing.T) {
 		t.Fatalf("large with no report from bx-1 = %+v, want 409 naming bx-1", r)
 	}
 	putSizeReport(t, fleet, "bx-1", "", time.Now(), fresh)
-	boxes, complete, err := fx.srv.sizeBoxes(context.Background(), acct, recs)
+	boxes, complete, err := fx.srv.sizeBoxes(context.Background(), acct, recs, nil)
 	if err != nil || !complete {
 		t.Fatalf("sizeBoxes = %v, %v", complete, err)
 	}
@@ -270,7 +270,7 @@ func TestSizeBoxesComeFromTheListingsNotTheEdgesFiles(t *testing.T) {
 	putSizeEdges(t, fx.rel, "annie", 3884, 0)
 	putSizeReport(t, fx.rel, "ivy", "ie", now, nil) // another region, serving nothing
 	putSizeEdges(t, fx.rel, "ivy", 3884, 0)
-	putSizeReport(t, fx.rel, "iris", "ie", now.Add(-time.Hour), nil) // stale, but serving the host
+	putSizeReport(t, fx.rel, "iris", "ie", now.Add(-time.Hour), nil) // stale host claims no longer count
 	putSizeEdges(t, fx.rel, "iris", 7820, 0, shopHost)
 	putSizeEdges(t, fx.rel, "ghost", 1024, 0, shopHost) // an edges file with no box listing
 	reg, err := registry.Open(fx.regPath)
@@ -295,18 +295,18 @@ func TestSizeBoxesComeFromTheListingsNotTheEdgesFiles(t *testing.T) {
 	reg.Close()
 	recs := []provision.Record{sizeRecord(t, fx.rel, fx.sqid, "shop", shopHost, "")}
 
-	boxes, complete, err := fx.srv.sizeBoxes(context.Background(), acct, recs)
+	boxes, complete, err := fx.srv.sizeBoxes(context.Background(), acct, recs, nil)
 	if err != nil || !complete {
 		t.Fatalf("sizeBoxes = %v, %v", complete, err)
 	}
-	want := []sizeBox{{Box: "annie", TotalMiB: 3884}, {Box: "bx-1", fleet: "fx"}, {Box: "iris", Region: "ie", TotalMiB: 7820}}
+	want := []sizeBox{{Box: "annie", TotalMiB: 3884}, {Box: "bx-1", fleet: "fx"}}
 	if !reflect.DeepEqual(noReports(boxes), want) {
 		t.Fatalf("boxes = %+v, want %+v", boxes, want)
 	}
 
 	// With no records (an app default before any instance), every
 	// non-stale platform box and the account's active fleet boxes.
-	boxes, complete, err = fx.srv.sizeBoxes(context.Background(), acct, nil)
+	boxes, complete, err = fx.srv.sizeBoxes(context.Background(), acct, nil, nil)
 	if err != nil || !complete {
 		t.Fatalf("sizeBoxes with no records = %v, %v", complete, err)
 	}
@@ -324,7 +324,7 @@ func TestSizeCapacityRefusesAboveStandardWhenTheBoxListingIsIncomplete(t *testin
 	putFixtureObject(t, fx.rel, "status/boxes/zed.json", []byte("{not json"))
 	recs := []provision.Record{sizeRecord(t, fx.rel, fx.sqid, "shop", shopHost, "")}
 
-	if _, complete, _ := fx.srv.sizeBoxes(context.Background(), acct, recs); complete {
+	if _, complete, _ := fx.srv.sizeBoxes(context.Background(), acct, recs, nil); complete {
 		t.Fatal("sizeBoxes says complete with an unreadable status report")
 	}
 	got := checkSizes(t, fx.srv, acct, recs, "large", "standard")
@@ -348,7 +348,7 @@ func TestSizeCommittedReportsEachBox(t *testing.T) {
 	putSizeReport(t, release.NewPrefixStore(fx.rel, "fleets/fx/"), "bx-1", "", time.Now(),
 		&status.BoxMetrics{SizeCommittedMiB: &fc, MemTotalBytes: &ft, MemAvailBytes: &fa})
 
-	boxes, complete, err := fx.srv.sizeBoxes(context.Background(), acct, nil)
+	boxes, complete, err := fx.srv.sizeBoxes(context.Background(), acct, nil, nil)
 	if err != nil || !complete {
 		t.Fatalf("sizeBoxes = %v, %v", complete, err)
 	}

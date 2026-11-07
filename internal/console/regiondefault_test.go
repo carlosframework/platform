@@ -19,6 +19,39 @@ import (
 func regionsURL(fx *consoleFixture) string { return fx.ts.URL + "/api/cli/apps/bab/titogo/regions" }
 func guessURL(fx *consoleFixture) string   { return regionsURL(fx) + "/guess" }
 
+func TestAppDefaultPooledHARegion(t *testing.T) {
+	for _, tc := range []struct {
+		name, pool, effective, reason string
+		scoped                        bool
+	}{
+		{"HA pool", "ha", "us", "", true},
+		{"other pool", "other", "ie", "pooled", true},
+		{"no pool list", "ha", "ie", "pooled", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := haPoolWorldNew(t, "us", tc.pool, func(c *Config) {
+				c.HACapacityConfig = haPoolRaw("us", tc.scoped)
+			})
+			w.edge(t, "mismatch", nil)
+			w.refresh()
+			if _, err := w.st.db.Exec(`UPDATE apps SET region = 'us', region_source = 'chosen' WHERE app = 'titogo'`); err != nil {
+				t.Fatal(err)
+			}
+			code, _, out := rawReq(t, http.MethodGet, regionsURL(w.consoleFixture), w.token, "")
+			var response struct {
+				Default appDefaultView `json:"app_default"`
+			}
+			if err := json.Unmarshal([]byte(out), &response); err != nil || code != http.StatusOK {
+				t.Fatalf("regions = %d %s, decode error = %v", code, out, err)
+			}
+			d := response.Default
+			if d.Region != "us" || d.Effective != tc.effective || d.Reason != tc.reason || d.Available == nil || !*d.Available {
+				t.Fatalf("app_default = %+v, want effective %q reason %q available true", d, tc.effective, tc.reason)
+			}
+		})
+	}
+}
+
 // corruptManifest replaces the manifest with unparsable bytes, under its
 // current etag (Put with "" is create-only and would not replace it).
 func corruptManifest(t *testing.T, fx *consoleFixture) {

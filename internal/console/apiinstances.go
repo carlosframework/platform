@@ -1805,14 +1805,14 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	}
 	// The app's region is the default for a create that names none
 	// (nearest-region spec §7, R2). It runs BEFORE every check an explicit
-	// region meets, and never for a fleet-placed app, a pooled manifest, a
-	// replica, or anything but a socket-backed instance.
+	// region meets, and never for a fleet-placed app, a replica, or anything
+	// but a socket-backed instance. Named pools need explicit HA membership.
 	raw := strings.TrimSpace(req.Region)
 	regionFrom := ""
 	if raw != "" {
 		regionFrom = "request"
 	}
-	if raw == "" && placed == "" && m.Pool == "" && strings.TrimSpace(req.Role) == "" &&
+	if raw == "" && placed == "" && strings.TrimSpace(req.Role) == "" &&
 		(provision.Record{Kind: strings.TrimSpace(req.Kind), Addrs: req.Addrs}).DerivesPaths() {
 		appRegion, _, err := s.appRegion(acct.ID, app)
 		if err != nil {
@@ -1820,7 +1820,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 			jsonError(w, http.StatusBadGateway, msgAppRegionUnreadable)
 			return
 		}
-		if appRegion != "" {
+		if appRegion != "" && (m.Pool == "" || s.poolInHAPools(appRegion, m.Pool)) {
 			raw, regionFrom = appRegion, "app"
 		}
 	}

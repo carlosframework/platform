@@ -1638,7 +1638,7 @@ func (s *Server) dnsTargets(ctx context.Context) DNSTargets {
 // edgeIPs is the DNS address union. Configured ingress is deployment-wide:
 // it suppresses every box file, including non-HA regions. Agents must already
 // recognize this public set through PLATFORM_EDGE_IPS before it is enabled.
-// Unset ingress preserves the legacy fold and its shared cache.
+// Unset ingress folds only stable DNS targets, using the shared cache.
 func (s *Server) edgeIPs(ctx context.Context) []string {
 	if len(s.cfg.RegionIngress) > 0 {
 		var out []string
@@ -1661,10 +1661,10 @@ func (s *Server) edgeIPs(ctx context.Context) []string {
 // foldedEdgeIPs answers the cached fold, refreshing it when it has aged past
 // edgeFoldTTL.
 //
-// A refresh that comes back with NOTHING leaves the previous answer standing:
-// an empty fold is a bucket that could not be read this minute far more often
-// than it is a deployment that lost every edge, and emptying the set would
-// silently narrow the guidance every member is shown. The timestamp still
+// A failed refresh (nil) leaves the previous answer standing:
+// a failed read cannot establish that the deployment lost every edge.
+// A complete empty fold clears the cache, including addresses that are now
+// excluded by pool or membership evidence. The timestamp still
 // moves, so a persistent outage costs one bounded attempt per TTL rather than
 // one per request.
 //
@@ -1688,7 +1688,7 @@ func (s *Server) foldedEdgeIPs(ctx context.Context) []string {
 	defer cancel()
 	ips := fold(fctx)
 	c.at = time.Now()
-	if len(ips) > 0 {
+	if ips != nil {
 		c.ips = ips
 	}
 	return c.ips
@@ -1697,21 +1697,32 @@ func (s *Server) foldedEdgeIPs(ctx context.Context) []string {
 // realFoldEdgeIPs folds the deployment bucket's edges files. env is nil here,
 // not cfg.EdgeIPs: edgeIPs above does the union, so the configured list is
 // added exactly once and the cache holds only what was actually read from the
-// bucket — which is what lets an empty fold be recognised as a failed read.
+// bucket. A nil result means the fold could not establish an address set.
 // Sorted so a listing's guidance sentence does not reshuffle between calls on
 // the store's arbitrary iteration order.
 func (s *Server) realFoldEdgeIPs(ctx context.Context) []string {
 	if s.cfg.Releases == nil {
 		return nil
 	}
-	// The box reports and the edges files are read concurrently
-	// (readConcurrently). The dry pass's body is a live box report and a
-	// versioned edges file for one made-up box at once, which EdgeIPs
-	// accepts for either without logging.
+	// Keep the existing concurrent-read budget for reports and edges files.
 	now := time.Now()
 	dry := []byte(`{"v":1,"box":"-","label":"-","generated_at":"` + now.UTC().Format(time.RFC3339) + `"}`)
 	ips := readConcurrently(ctx, s.cfg.Releases, dry, boxReportKeyLimit, func(st release.Store) []string {
-		return edgesfile.EdgeIPs(ctx, st, nil, now)
+		snap, err := readLiveEdgesSnapshot(ctx, st, now)
+		if err != nil {
+			return nil
+		}
+		snap = s.dnsAddressSnapshot(snap)
+		out := make([]string, 0)
+		for _, f := range snap.Files {
+			if f.Fresh && f.EIP != "" && !slices.Contains(out, f.EIP) {
+				out = append(out, f.EIP)
+			}
+		}
+		if len(out) == 0 && !snap.EvidenceComplete() {
+			return nil
+		}
+		return out
 	})
 	slices.Sort(ips)
 	return ips

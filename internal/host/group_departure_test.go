@@ -171,6 +171,11 @@ func TestGroupDepartureStepAndComplete(t *testing.T) {
 					t.Fatal(err)
 				}
 				scan.Generation = departureInventoryDigest(x.inv)
+				scan.Rescan = true
+				scan.Visited = map[string]registry.HADepartureVisit{}
+				for _, h := range x.inv.Records {
+					scan.Visited[h.Host] = registry.HADepartureVisit{RecordDigest: scanDigest(h)}
+				}
 				if err := x.r.SaveDepartureScan(t.Context(), x.d.ID, "scanning", scan); err != nil {
 					t.Fatal(err)
 				}

@@ -207,9 +207,27 @@ variable "enable_cost_explorer" {
 }
 
 variable "alerts_email" {
-  description = "Email that receives this host's memory alarm (memory-pressure spec §2.4). A CloudWatch alarm can only notify an SNS topic in its own region, so the module creates a regional topic + subscription per host rather than taking a topic ARN. Empty: no topic, no alarm; the PutMetricData grant is unconditional so the agent's memwatch duty can publish either way."
+  description = "Email address for a regional alerts topic created by this module. Leave empty when using alerts_topic_arn. If both inputs are empty, alarm notifications are disabled."
   type        = string
   default     = ""
+}
+
+variable "alerts_topic_arn" {
+  description = "Existing SNS topic ARN for alarm notifications and host alert publishing. The topic must be in this module's AWS region. Manage its policy and subscriptions outside this module. Leave alerts_email empty. This input does not configure CARLOS_ALERT_SNS_TOPIC_ARN."
+  type        = string
+  default     = ""
+  nullable    = false
+  validation {
+    condition     = var.alerts_topic_arn == "" || var.alerts_email == ""
+    error_message = "Set only one of alerts_topic_arn and alerts_email."
+  }
+  validation {
+    condition = var.alerts_topic_arn == "" || (
+      can(regex("^arn:aws(-[a-z]+)*:sns:[a-z]{2}(-[a-z]+)+-[0-9]+:[0-9]{12}:([A-Za-z0-9_-]{1,256}|[A-Za-z0-9_-]{1,251}\\.fifo)$", var.alerts_topic_arn)) &&
+      try(split(":", var.alerts_topic_arn)[3] == data.aws_region.current.region, false)
+    )
+    error_message = "alerts_topic_arn must be a concrete SNS topic ARN in this module's AWS region, without wildcards or a subscription suffix."
+  }
 }
 
 variable "alert_publish_topic_arns" {

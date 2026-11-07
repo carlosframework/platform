@@ -100,6 +100,23 @@ func haCreatePost(t *testing.T, fx *leftoverFx, body string) (int, http.Header, 
 	return rawReq(t, http.MethodPost, instancesURL(fx.consoleFixture, "bab", "titogo"), fx.token, body)
 }
 
+func TestHACreateAppRegionChecksRegionalLeftovers(t *testing.T) {
+	w := haPoolWorldNew(t, "us", "ha", nil)
+	if _, err := w.st.db.Exec(`UPDATE apps SET region = 'us', region_source = 'chosen' WHERE app = 'titogo'`); err != nil {
+		t.Fatal(err)
+	}
+	haPut(t, w.data.Store, "custom/acme.go.tito.io/lock.json", []byte(`{"owner":"old"}`))
+	code, _, out := w.post(t, false, `{"host":"acme.go.tito.io"}`)
+	if code != http.StatusConflict || !strings.Contains(out, "still holds lock from a deleted instance") {
+		t.Fatalf("create = %d %s, want regional leftover refusal", code, out)
+	}
+	w.noWrites(t)
+	_, pages := w.data.counts()
+	if !reflect.DeepEqual(pages, []string{"custom/acme.go.tito.io/||1"}) {
+		t.Fatalf("regional LISTs = %v", pages)
+	}
+}
+
 func TestHACreatePrefixObjects(t *testing.T) {
 	objects := []struct{ key, body, class string }{
 		{"lock.json", `{"release":{"lifetime":"old-secret-lifetime"}}`, "lock"},

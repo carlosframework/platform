@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/service/route53"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -179,6 +180,24 @@ func steeringDuty(zoneID string, pass func(context.Context) error) housekeeperDu
 	}}
 }
 
+type steeringClient interface {
+	ListResourceRecordSets(ctx context.Context, in *route53.ListResourceRecordSetsInput, optFns ...func(*route53.Options)) (*route53.ListResourceRecordSetsOutput, error)
+	ChangeResourceRecordSets(ctx context.Context, in *route53.ChangeResourceRecordSetsInput, optFns ...func(*route53.Options)) (*route53.ChangeResourceRecordSetsOutput, error)
+	ListHealthChecks(ctx context.Context, in *route53.ListHealthChecksInput, optFns ...func(*route53.Options)) (*route53.ListHealthChecksOutput, error)
+	ListTagsForResources(ctx context.Context, in *route53.ListTagsForResourcesInput, optFns ...func(*route53.Options)) (*route53.ListTagsForResourcesOutput, error)
+	CreateHealthCheck(ctx context.Context, in *route53.CreateHealthCheckInput, optFns ...func(*route53.Options)) (*route53.CreateHealthCheckOutput, error)
+	DeleteHealthCheck(ctx context.Context, in *route53.DeleteHealthCheckInput, optFns ...func(*route53.Options)) (*route53.DeleteHealthCheckOutput, error)
+	ChangeTagsForResource(ctx context.Context, in *route53.ChangeTagsForResourceInput, optFns ...func(*route53.Options)) (*route53.ChangeTagsForResourceOutput, error)
+}
+
+func steeringPassFor(store release.Store, client steeringClient, zoneID, appsDomain string, judge *provision.LifetimeJudge) func(context.Context) error {
+	return func(ctx context.Context) error {
+		return steeringPass(provision.WithLifetimes(ctx, judge), store, func(ctx context.Context, routes []registry.Route, edges [][]byte) error {
+			return steering.ConvergeDeployment(ctx, client, zoneID, routes, edges, appsDomain)
+		})
+	}
+}
+
 // steeringLoop converges the deployment's steering zone every 5 minutes +
 // jitter, on the one box holding the housekeeper lease.
 //
@@ -234,11 +253,7 @@ func steeringLoop(judge *provision.LifetimeJudge) {
 			return
 		}
 		appsDomain := strings.TrimSpace(os.Getenv("PLATFORM_APPS_DOMAIN"))
-		pass = func(ctx context.Context) error {
-			return steeringPass(provision.WithLifetimes(ctx, judge), store, func(ctx context.Context, routes []registry.Route, edges [][]byte) error {
-				return steering.ConvergeDeployment(ctx, client, zoneID, routes, edges, appsDomain)
-			})
-		}
+		pass = steeringPassFor(store, client, zoneID, appsDomain, judge)
 		log.Printf("agent: steering loop armed (5min + jitter), zone %s, apps domain %q — converges only while this box holds the housekeeper lease", zoneID, appsDomain)
 	}
 

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/alerting"
+	"github.com/carlosframework/platform/internal/edgesfile"
 	"github.com/carlosframework/platform/internal/hafresh"
 	"github.com/carlosframework/platform/internal/lease"
 	"github.com/carlosframework/platform/internal/provision"
@@ -23,6 +25,10 @@ import (
 
 type DepartureLockReader interface {
 	ReadLock(context.Context, string, string) (hafresh.View, error)
+}
+
+type departureLockLister interface {
+	ListLocks(context.Context, string, string) (map[string]bool, error)
 }
 
 var errDeparturePending = errors.New("ha_departure_pending")
@@ -122,14 +128,21 @@ func (c *Controller) ScanPass(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, errors.Join(err, c.retryScan(ctx, d, nil, "journal", true))
 	}
-	// A process restart requires a new qualifying inventory and a new full scan.
+	// Reobserved departures start a fresh walk; inventory publications retain
+	// visits for unchanged records within the current walk.
 	generation := departureInventoryDigest(inv)
 	s.InventoryGeneration = inv.Generation
-	if d.Phase == "pending" || s.Generation != generation {
+	// Older binaries interpret Cursor as a prefix position, never a visit count.
+	s.Cursor = 0
+	if d.Phase == "pending" || s.Visited == nil {
 		s.Generation = generation
 		s.Cursor = 0
 		s.Rescan = false
 		s.Unresolved = 0
+		s.Waiting = 0
+		s.NotBefore = time.Time{}
+		s.Visited = map[string]registry.HADepartureVisit{}
+		delete(c.lockListings, d.ID)
 		if s.Hosts == nil {
 			s.Hosts = map[string]registry.HADepartureHostScan{}
 		}
@@ -146,12 +159,41 @@ func (c *Controller) ScanPass(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, errors.Join(err, c.retryScan(ctx, d, nil, "reader", true))
 	}
+	if d.LastError == "blocked" {
+		delete(c.lockListings, d.ID)
+	}
+	prefixes := c.departureLockPrefixes(ctx, d, inv, reader)
+	limit := 32
+	if prefixes != nil {
+		limit = 128
+	}
 	blockers := []provision.DepartureHost{}
 	count := 0
-	for s.Cursor < len(inv.Records) && count < 32 && ctx.Err() == nil {
-		h := inv.Records[s.Cursor]
-		s.Cursor++
-		count++
+	for _, h := range inv.Records {
+		digest := scanDigest(h)
+		if visit, ok := s.Visited[h.Host]; ok && visit.RecordDigest == digest {
+			continue
+		}
+		_, previouslySeen := s.Hosts[h.Host]
+		// After termination proof, the dead member cannot create another lock.
+		// Keep reading known duties even if their lock disappears from the list.
+		absent := prefixes != nil && !prefixes[c.cfg.Prefix(h.Host)] && !previouslySeen
+		if count == limit && !absent || ctx.Err() != nil {
+			break
+		}
+		if !absent {
+			count++
+		}
+		visit := registry.HADepartureVisit{RecordDigest: digest}
+		s.Visited[h.Host] = visit
+		block := func() {
+			visit.Unresolved = true
+			s.Visited[h.Host] = visit
+		}
+		wait := func(until time.Time) {
+			visit.NotBefore = until
+			s.Visited[h.Host] = visit
+		}
 		old, seen := s.Hosts[h.Host]
 		if seen && old.Lifetime != h.Lifetime {
 			delete(s.Hosts, h.Host)
@@ -159,12 +201,15 @@ func (c *Controller) ScanPass(ctx context.Context) (bool, error) {
 			old = registry.HADepartureHostScan{}
 		}
 		if h.Lifetime == "" || !provision.ValidHostShape(h.Host) || departureCoverageGap(h, d.Box.Scope) {
-			s.Unresolved++
+			block()
 			blockers = append(blockers, h)
 			continue
 		}
+		if absent {
+			continue
+		}
 		if !s.Rescan && seen && old.RecordDigest == scanDigest(h) && !old.NotBefore.IsZero() && !c.now().After(old.NotBefore) {
-			s.Unresolved++
+			wait(old.NotBefore)
 			continue
 		}
 		call, done := context.WithTimeout(ctx, 5*time.Second)
@@ -172,12 +217,12 @@ func (c *Controller) ScanPass(ctx context.Context) (bool, error) {
 		v, e := reader.ReadLock(call, d.Box.Scope.DataBucket, c.cfg.Prefix(h.Host))
 		done()
 		if e != nil {
-			s.Unresolved++
+			block()
 			continue
 		}
 		if v.Absent {
 			if seen {
-				s.Unresolved++
+				block()
 			}
 			continue
 		}
@@ -186,7 +231,7 @@ func (c *Controller) ScanPass(ctx context.Context) (bool, error) {
 		}
 		ref, iid, valid := departureLockIdentity(v, h.Lifetime)
 		if !valid {
-			s.Unresolved++
+			block()
 			blockers = append(blockers, h)
 			continue
 		}
@@ -198,34 +243,34 @@ func (c *Controller) ScanPass(ctx context.Context) (bool, error) {
 			if seen && ref == c.cfg.Self.Ref && iid == c.cfg.Self.InstanceID {
 				receipt, present, e := c.cfg.Registry.HAAdoption(ctx, h.Host, h.Lifetime, d.ID)
 				if e != nil {
-					s.Unresolved++
+					block()
 					continue
 				}
 				if present && receipt.Phase != "adopted" {
 					// Our marker cannot discharge our unfinished local commit.
 					// Resume the one importer using its original departure view.
 					if s.Rescan || c.cfg.Adopt == nil {
-						s.Unresolved++
+						block()
 						continue
 					}
 					result, e := c.adoptMeasured(ctx, h, d, old.Observed)
 					if e != nil || result == activator.Deferred {
-						s.Unresolved++
+						block()
 						continue
 					}
 				}
 			}
 			if seen && v.Lock.Generation <= old.Observed.Lock.Generation {
-				s.Unresolved++
+				block()
 				continue
 			}
 			if c.cfg.ValidateSuccessor == nil {
-				s.Unresolved++
+				block()
 				continue
 			}
 			ok, e := c.cfg.ValidateSuccessor(ctx, ref, iid)
 			if e != nil || !ok {
-				s.Unresolved++
+				block()
 				continue
 			}
 			if seen {
@@ -246,33 +291,34 @@ func (c *Controller) ScanPass(ctx context.Context) (bool, error) {
 		old.Result = "pending"
 		old.NotBefore = time.Time{}
 		s.Hosts[h.Host] = old
-		if s.Rescan {
-			s.Unresolved++
-			continue
-		}
 		if !CanAdopt(h, c.cfg.Policy()) || !h.HA {
-			s.Unresolved++
+			block()
 			blockers = append(blockers, h)
 			continue
 		}
 		if v.Lock.Release == nil && !readStarted.After(v.Lock.ExpiresAt) {
 			old.NotBefore = v.Lock.ExpiresAt
 			s.Hosts[h.Host] = old
-			s.Unresolved++
+			wait(old.NotBefore)
+			continue
+		}
+		if s.Rescan {
+			block()
 			continue
 		}
 		// Save the source authority before the importer may transfer it.
+		block()
 		if e = c.cfg.Registry.SaveDepartureScan(ctx, d.ID, "scanning", s); e != nil {
 			return true, errors.Join(e, c.retryScan(ctx, d, nil, "journal", true))
 		}
 		s.Version++
 		if c.cfg.Adopt == nil {
-			s.Unresolved++
+			block()
 			continue
 		}
 		result, e := c.adoptMeasured(ctx, h, d, v)
 		if e != nil || result == activator.Deferred {
-			s.Unresolved++
+			block()
 			if errors.Is(e, registry.ErrHAWake) {
 				blockers = append(blockers, h)
 			}
@@ -280,36 +326,119 @@ func (c *Controller) ScanPass(ctx context.Context) (bool, error) {
 		}
 		old.Result = fmt.Sprint(result)
 		s.Hosts[h.Host] = old
+		visit.Unresolved = false
+		s.Visited[h.Host] = visit
 	}
 	if ctx.Err() != nil {
 		return true, errors.Join(ctx.Err(), c.retryScan(ctx, d, nil, "scan_timeout", true))
 	}
-	// A changed or incomplete published inventory invalidates the entire pass.
-	if departureInventoryDigest(c.cfg.Inventory()) != generation {
-		s.Generation = ""
-		s.Cursor = 0
-		s.Rescan = false
-		s.Unresolved++
-	}
+	// Finalize promptly after lease expiry unless blocked; retain edges until
+	// all current dead-owned hosts are adopted or superseded.
+	// Keep visits across inventory publications. A changed or added record must
+	// be read at its current revision; unrelated writes cannot restart the walk.
+	inv = c.cfg.Inventory()
+	finished := departureScanCoverage(&s, inv)
+	s.Generation = departureInventoryDigest(inv)
 	blocked := s.Unresolved > 0
 	phase := "scanning"
-	if s.Cursor == len(inv.Records) && s.Generation == generation {
-		if s.Rescan && CanCompleteDeparture(RescanResult{Inventory: inv, EvidenceAt: d.ObservedAt, Finished: true, Unresolved: s.Unresolved}) {
+	next := c.now().Add(30 * time.Second)
+	if finished && inv.FreshAfter(d.ObservedAt) {
+		if s.Rescan && CanCompleteDeparture(RescanResult{Inventory: inv, EvidenceAt: d.ObservedAt, Finished: true, Unresolved: s.Unresolved + s.Waiting}) {
 			phase = "authority_complete"
 		} else {
+			if !blocked && s.Waiting > 0 && s.NotBefore.Add(time.Second).After(next) {
+				next = s.NotBefore.Add(time.Second)
+			}
 			// A clean adoption pass is followed by an independent full lock walk.
-			s.Rescan = s.Unresolved == 0
+			s.Rescan = s.Unresolved == 0 && s.Waiting == 0
 			s.Cursor = 0
 			s.Unresolved = 0
+			s.Waiting = 0
+			s.NotBefore = time.Time{}
+			s.Visited = map[string]registry.HADepartureVisit{}
+			delete(c.lockListings, d.ID)
 		}
 	}
 	if err = c.cfg.Registry.SaveDepartureScan(ctx, d.ID, phase, s); err != nil {
 		return true, errors.Join(err, c.retryScan(ctx, d, nil, "journal", true))
 	}
 	if phase == "authority_complete" {
+		delete(c.lockListings, d.ID)
 		return true, c.complete(ctx, d.ID)
 	}
-	return true, c.retryScan(ctx, d, blockers, "scan", len(blockers) > 0 || blocked)
+	return true, c.retryScanAt(ctx, d, blockers, "scan", blocked, next)
+}
+
+type departureLockListing struct {
+	root     string
+	prefixes map[string]bool
+}
+
+// Check every current record before using absence from the listing, including
+// records added between pages. The cache belongs to this walk under scanMu.
+func (c *Controller) departureLockPrefixes(ctx context.Context, d registry.HADeparture, inv provision.InventorySnapshot, reader DepartureLockReader) map[string]bool {
+	lister, ok := reader.(departureLockLister)
+	if !ok {
+		return nil
+	}
+	root := path.Dir(c.cfg.Prefix("ha-departure-prefix-probe.invalid"))
+	valid := root != "" && root != "."
+	for _, h := range inv.Records {
+		if c.cfg.Prefix(h.Host) != root+"/"+h.Host {
+			valid = false
+			break
+		}
+	}
+	if !valid {
+		root = ""
+	}
+	if cached, ok := c.lockListings[d.ID]; ok && cached.root == root {
+		return cached.prefixes
+	}
+	var prefixes map[string]bool
+	var err error
+	if root == "" {
+		err = errors.New("prefix_shape")
+	} else {
+		call, cancel := context.WithTimeout(ctx, 15*time.Second)
+		prefixes, err = lister.ListLocks(call, d.Box.Scope.DataBucket, root)
+		cancel()
+	}
+	if err != nil {
+		prefixes = nil
+		c.logf("ha_departure_lock_list_fallback departure=%s bucket=%s error=%v", d.ID, d.Box.Scope.DataBucket, err)
+	}
+	if c.lockListings == nil {
+		c.lockListings = map[string]departureLockListing{}
+	}
+	c.lockListings[d.ID] = departureLockListing{root: root, prefixes: prefixes}
+	return prefixes
+}
+
+// departureScanCoverage drops removed and changed revisions, retaining all other
+// visits. Counts describe only the current inventory, including catch-up reads.
+func departureScanCoverage(s *registry.HADepartureScan, inv provision.InventorySnapshot) bool {
+	current := make(map[string]registry.HADepartureVisit, len(inv.Records))
+	s.Cursor, s.Unresolved, s.Waiting = 0, 0, 0
+	s.NotBefore = time.Time{}
+	for _, h := range inv.Records {
+		v, ok := s.Visited[h.Host]
+		if !ok || v.RecordDigest != scanDigest(h) {
+			continue
+		}
+		current[h.Host] = v
+		if v.Unresolved {
+			s.Unresolved++
+		}
+		if !v.NotBefore.IsZero() {
+			s.Waiting++
+			if s.NotBefore.IsZero() || v.NotBefore.Before(s.NotBefore) {
+				s.NotBefore = v.NotBefore
+			}
+		}
+	}
+	s.Visited = current
+	return len(current) == len(inv.Records)
 }
 
 // Operator text for two departure faults (copy approved by delegation, one
@@ -323,12 +452,16 @@ const (
 )
 
 func (c *Controller) retryScan(ctx context.Context, d registry.HADeparture, hosts []provision.DepartureHost, code string, page bool) error {
+	return c.retryScanAt(ctx, d, hosts, code, page, c.now().Add(30*time.Second))
+}
+
+func (c *Controller) retryScanAt(ctx context.Context, d registry.HADeparture, hosts []provision.DepartureHost, code string, page bool, next time.Time) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if code == "scan" && page {
 		code = "blocked"
 	}
-	claimed, err := c.cfg.Registry.RetryDeparture(ctx, d.ID, c.now(), c.now().Add(30*time.Second), code, page)
+	claimed, err := c.cfg.Registry.RetryDeparture(ctx, d.ID, c.now(), next, code, page)
 	if err != nil {
 		return err
 	}
@@ -433,21 +566,23 @@ func (c *Controller) complete(ctx context.Context, id string) (result error) {
 			return errDeparturePending
 		}
 		inv := c.cfg.Inventory()
-		if !inv.FreshAfter(d.ObservedAt) || departureInventoryDigest(inv) != s.Generation {
+		if !inv.FreshAfter(d.ObservedAt) || !departureScanCoverage(&s, inv) {
 			if !inv.FreshAfter(d.ObservedAt) {
 				c.requestInventory(ctx, d.ObservedAt)
 			}
-			s.Cursor = 0
-			s.Rescan = false
-			s.Generation = ""
 			return save("scanning")
 		}
 		s.InventoryGeneration = inv.Generation
-		tag := d.EdgesETag
+		tag := s.EdgesETag
+		if tag == "" {
+			tag = d.EdgesETag
+		}
 		fixed := d.Box.Ref != groupReferenceOf(d.Box.Account, d.Box.InstanceID)
-		if fixed || s.DeleteUncertain || tag == "" {
+		// Re-read group revisions too: a late publication needs a verified
+		// binding before delete, without first causing a paging CAS failure.
+		{
 			call, cancel := context.WithTimeout(ctx, 5*time.Second)
-			_, newTag, e := store.Get(call, d.EdgesKey)
+			raw, newTag, e := store.Get(call, d.EdgesKey)
 			cancel()
 			code = "edges_read"
 			if pe := permission(e); pe != nil {
@@ -463,21 +598,27 @@ func (c *Controller) complete(ctx context.Context, id string) (result error) {
 			} else if fixed || tag == "" || newTag != tag {
 				code = "replacement_binding"
 				if !fixed {
-					return errDepartureIdentity
-				}
-				code = "ha_departure_edges_retained"
-				if c.cfg.Identities == nil {
-					return errDepartureIdentity
-				}
-				// P18: a reused fixed ref cannot attribute any edges ETag to an iid.
-				// Only absence or a verified newer incarnation discharges this phase.
-				o, known, e := c.cfg.Identities.Resolve(ctx, d.Box.Ref, "")
-				if e != nil || !known || !o.Known || o.PlacementNull || o.Box.Ref != d.Box.Ref || o.Box.InstanceID == "" || o.Box.InstanceID == d.Box.InstanceID || o.Box.Account != d.Box.Account || o.Box.Scope != d.Box.Scope {
-					return errors.Join(e, errDepartureIdentity)
-				}
-				s.PermissionAlerted = false
-				if err = save("edges_deleted_or_absent"); err != nil {
-					return err
+					// A group ref names one account/iid forever. Rebind a late
+					// publication only with that verified identity and exact scope.
+					if e := c.bindDepartureEdges(ctx, d, raw, newTag); e != nil {
+						return e
+					}
+					tag, s.EdgesETag = newTag, newTag
+				} else {
+					code = "ha_departure_edges_retained"
+					if c.cfg.Identities == nil {
+						return errDepartureIdentity
+					}
+					// P18: a reused fixed ref cannot attribute any edges ETag to an iid.
+					// Only absence or a verified newer incarnation discharges this phase.
+					o, known, e := c.cfg.Identities.Resolve(ctx, d.Box.Ref, "")
+					if e != nil || !known || !o.Known || o.PlacementNull || o.Box.Ref != d.Box.Ref || o.Box.InstanceID == "" || o.Box.InstanceID == d.Box.InstanceID || o.Box.Account != d.Box.Account || o.Box.Scope != d.Box.Scope {
+						return errors.Join(e, errDepartureIdentity)
+					}
+					s.PermissionAlerted = false
+					if err = save("edges_deleted_or_absent"); err != nil {
+						return err
+					}
 				}
 			}
 		}
@@ -536,6 +677,24 @@ func (c *Controller) complete(ctx context.Context, id string) (result error) {
 	c.telemetry.mu.Unlock()
 	c.logf("Recovered duties for %d instances from box %s.", len(s.Hosts), d.Box.Ref)
 	return c.ackDeparture(ctx, d)
+}
+
+func (c *Controller) bindDepartureEdges(ctx context.Context, d registry.HADeparture, raw []byte, tag string) error {
+	if tag == "" || c.cfg.Identities == nil || d.Box.Ref != groupReferenceOf(d.Box.Account, d.Box.InstanceID) {
+		return errDepartureIdentity
+	}
+	o, known, err := c.cfg.Identities.Resolve(ctx, d.Box.Ref, d.Box.InstanceID)
+	if err != nil || !known || !o.Known || o.PlacementNull || o.Box != d.Box {
+		return errors.Join(err, errDepartureIdentity)
+	}
+	var view edgesfile.PlacementView
+	var placement struct {
+		Placement json.RawMessage `json:"placement"`
+	}
+	if json.Unmarshal(raw, &view) != nil || json.Unmarshal(raw, &placement) != nil || strings.TrimSpace(string(placement.Placement)) == "null" || view.V != 1 || view.Box != d.Box.Ref || view.BoxID != d.Box.Ref || view.Region != d.Box.Scope.CloudRegion || view.Placement != d.Box.Scope.Placement || view.DataBucket != d.Box.Scope.DataBucket || view.SecretsKeyFP != d.Box.Scope.SecretsKeyFP {
+		return errDepartureIdentity
+	}
+	return nil
 }
 
 // requestInventory runs under scanMu; the hook only queues a backstop round.

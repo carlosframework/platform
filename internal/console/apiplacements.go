@@ -131,7 +131,8 @@ func (s *Server) handleAPIDomainPlacementsGet(w http.ResponseWriter, r *http.Req
 	writeJSON(w, http.StatusOK, s.placementsView(*c, snap, boxes, now))
 }
 
-// placementsView is the GET body from one claim and one joined snapshot. Pure.
+// placementsView is the GET body from one claim and one joined snapshot.
+// Address filtering uses the existing capacity observation without store reads.
 //
 // Single mode has one entry, the route's: every fresh box publishing the
 // target under home is listed, whatever its placement, and counts when it
@@ -139,6 +140,7 @@ func (s *Server) handleAPIDomainPlacementsGet(w http.ResponseWriter, r *http.Req
 // claim, which every release serves (controller ruling). A regional claim
 // answers regionalPlacementsView.
 func (s *Server) placementsView(c domains.Claim, snap edgesfile.Snapshot, boxes []status.Box, now time.Time) placementsAnswer {
+	snap = s.dnsAddressSnapshot(snap)
 	if c.Regional() {
 		return s.regionalPlacementsView(c, snap, boxes, now)
 	}

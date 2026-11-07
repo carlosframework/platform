@@ -492,6 +492,41 @@ func TestAPIInstanceCreateInheritsRouteLessPlacedApp(t *testing.T) {
 	}
 }
 
+func TestAPIInstanceCreatePooledAppRegion(t *testing.T) {
+	for _, tc := range []struct {
+		name, pool, requestRegion, wantRegion, wantFrom string
+		scoped, wantHA                                  bool
+	}{
+		{"HA default", "ha", "", "us", "app", true, true},
+		{"other pool", "other", "", "", "", true, false},
+		{"no pool list", "ha", "", "", "", false, false},
+		{"explicit home", "ha", "ie", "", "request", true, false},
+		{"explicit US", "ha", "us", "us", "request", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := haPoolWorldNew(t, "us", tc.pool, func(c *Config) {
+				c.HACapacityConfig = haPoolRaw("us", tc.scoped)
+			})
+			if _, err := w.st.db.Exec(`UPDATE apps SET region = 'us', region_source = 'chosen' WHERE app = 'titogo'`); err != nil {
+				t.Fatal(err)
+			}
+			body := fmt.Sprintf(`{"host":"acme.go.tito.io","region":%q}`, tc.requestRegion)
+			code, _, out := w.post(t, false, body)
+			var response fillRec
+			if err := json.Unmarshal([]byte(out), &response); err != nil || code != http.StatusCreated {
+				t.Fatalf("create = %d %s, decode error = %v", code, out, err)
+			}
+			if response.Region != tc.wantRegion || response.RegionFrom != tc.wantFrom || response.HA != tc.wantHA {
+				t.Fatalf("response = %+v, want region %q from %q HA %v", response, tc.wantRegion, tc.wantFrom, tc.wantHA)
+			}
+			rec, err := provision.GetRecord(t.Context(), w.evidence, "bab", "titogo", "acme.go.tito.io")
+			if err != nil || rec.Region != tc.wantRegion || rec.HA != tc.wantHA || rec.Pool != tc.pool {
+				t.Fatalf("persisted record = %+v, err = %v", rec, err)
+			}
+		})
+	}
+}
+
 // TestAPIInstanceCreateUnplacedHonorsBodyRegion is the regression guard for
 // the inheritance check above: without a placement, the existing contract
 // is unchanged — the body's region is validated against the manifest's

@@ -67,14 +67,15 @@ func (f *fakeR53) writes() int {
 	return f.nChangeRecords + f.nCreateCheck + f.nDeleteCheck + f.nChangeTags
 }
 
-// validateZone enforces the three Route53 rules this converger can violate,
+// validateZone enforces the Route53 rules this converger can violate,
 // each of which rejects the WHOLE batch:
 //
 //  1. a name+type holds either one simple record OR a routing-policy record
 //     set, never both;
 //  2. a name holding a CNAME holds no other record type;
 //  3. one routing policy per name+type — a weighted set and a latency set
-//     cannot share a name.
+//     cannot share a name;
+//  4. one latency record per name, type and region.
 //
 // Modelled on the projected post-batch state, so a batch is judged by what it
 // would produce, atomically.
@@ -83,9 +84,17 @@ func validateZone(recs []r53types.ResourceRecordSet) error {
 	plain, policy := map[nt]bool{}, map[nt]bool{}
 	policies := map[nt]map[string]bool{}
 	names := map[string]map[string]bool{} // name -> set of types
+	latency := map[string]bool{}
 	for _, rr := range recs {
 		name := strings.ToLower(aws.ToString(rr.Name))
 		k := nt{name, string(rr.Type)}
+		if rr.Region != "" {
+			key := name + "|" + string(rr.Type) + "|" + string(rr.Region)
+			if latency[key] {
+				return &r53types.InvalidChangeBatch{Messages: []string{"second latency RRSet for " + key}}
+			}
+			latency[key] = true
+		}
 		if names[name] == nil {
 			names[name] = map[string]bool{}
 		}
@@ -102,20 +111,24 @@ func validateZone(recs []r53types.ResourceRecordSet) error {
 	}
 	for k := range plain {
 		if policy[k] {
-			return fmt.Errorf("fake: InvalidChangeBatch: RRSet with DNS name %s and type %s cannot be both a simple record and a routing-policy record set", k.name, k.typ)
+			return invalidBatch("fake: InvalidChangeBatch: RRSet with DNS name %s and type %s cannot be both a simple record and a routing-policy record set", k.name, k.typ)
 		}
 	}
 	for name, types := range names {
 		if types["CNAME"] && len(types) > 1 {
-			return fmt.Errorf("fake: InvalidChangeBatch: RRSet with DNS name %s has a CNAME, which cannot coexist with any other record type", name)
+			return invalidBatch("fake: InvalidChangeBatch: RRSet with DNS name %s has a CNAME, which cannot coexist with any other record type", name)
 		}
 	}
 	for k, kinds := range policies {
 		if len(kinds) > 1 {
-			return fmt.Errorf("fake: InvalidChangeBatch: RRSet with DNS name %s and type %s mixes routing policies (%v) — only one policy per name and type", k.name, k.typ, sortedKeys(kinds))
+			return invalidBatch("fake: InvalidChangeBatch: RRSet with DNS name %s and type %s mixes routing policies (%v) — only one policy per name and type", k.name, k.typ, sortedKeys(kinds))
 		}
 	}
 	return nil
+}
+
+func invalidBatch(format string, args ...any) error {
+	return &r53types.InvalidChangeBatch{Messages: []string{fmt.Sprintf(format, args...)}}
 }
 
 func fakePolicyKind(rr r53types.ResourceRecordSet) string {
@@ -189,7 +202,7 @@ func (f *fakeR53) ChangeResourceRecordSets(ctx context.Context, in *route53.Chan
 	if f.failChange != nil {
 		return nil, f.failChange
 	}
-	if in.ChangeBatch == nil || len(in.ChangeBatch.Changes) == 0 {
+	if in.ChangeBatch == nil || len(in.ChangeBatch.Changes) == 0 || len(in.ChangeBatch.Changes) > changeBatchLimit {
 		return nil, errors.New("fake: empty change batch")
 	}
 
@@ -215,7 +228,7 @@ func (f *fakeR53) ChangeResourceRecordSets(ctx context.Context, in *route53.Chan
 			}
 		case r53types.ChangeActionDelete:
 			if idx < 0 {
-				return nil, fmt.Errorf("fake: InvalidChangeBatch: no such record %s", key)
+				return nil, invalidBatch("fake: InvalidChangeBatch: no such record %s", key)
 			}
 			projected = append(projected[:idx], projected[idx+1:]...)
 		default:
@@ -743,7 +756,8 @@ func TestFakeRejectsConflictingBatches(t *testing.T) {
 			if err == nil {
 				t.Fatalf("the fake accepted the batch — it is more permissive than Route53")
 			}
-			if !strings.Contains(err.Error(), "InvalidChangeBatch") || !strings.Contains(err.Error(), tt.wantErr) {
+			var invalid *r53types.InvalidChangeBatch
+			if !errors.As(err, &invalid) || !strings.Contains(strings.Join(invalid.Messages, "; "), tt.wantErr) {
 				t.Errorf("wrong error: %v", err)
 			}
 			// atomic: the innocent change did NOT land either
@@ -1079,18 +1093,26 @@ func TestConvergeTagFailureRemovesTheOrphan(t *testing.T) {
 // TestConvergeChangeFailureIsLoud: a failed batch fails the pass. The
 // housekeeper retries next tick; it must not be swallowed.
 func TestConvergeChangeFailureIsLoud(t *testing.T) {
-	f := newFake()
-	f.failChange = errors.New("InvalidChangeBatch")
-	err := converge(context.Background(), f, testZone, []desiredRecord{dublinRec})
-	if err == nil {
-		t.Fatalf("a failed change batch did not fail the pass")
-	}
-	if !strings.Contains(err.Error(), "InvalidChangeBatch") {
-		t.Errorf("the underlying error was not wrapped: %v", err)
-	}
-	// nothing may be GC'd on a pass whose record changes did not land
-	if len(f.deletedChecks) != 0 {
-		t.Errorf("checks GC'd after a failed record batch: %v", f.deletedChecks)
+	for _, failure := range []error{errors.New("request timed out before write completed"), invalidBatch("record refused")} {
+		t.Run(failure.Error(), func(t *testing.T) {
+			f := newFake()
+			f.failChange = failure
+			for pass := 0; pass < 2; pass++ {
+				err := converge(context.Background(), f, testZone, []desiredRecord{dublinRec})
+				if !errors.Is(err, failure) {
+					t.Fatalf("underlying failure lost: %v", err)
+				}
+				if f.nCreateCheck != 1 || len(f.checks) != 1 || f.nDeleteCheck != 0 {
+					t.Fatalf("pass %d: checks=%v created=%d deleted=%v", pass, f.checks, f.nCreateCheck, f.deletedChecks)
+				}
+			}
+			// A late write or the next successful pass must use the retained check.
+			f.failChange = nil
+			mustConverge(t, f, []desiredRecord{dublinRec})
+			if f.nCreateCheck != 1 || len(f.records) != 1 || aws.ToString(f.records[0].HealthCheckId) != "hc-1" {
+				t.Fatalf("retry did not reuse check: records=%v created=%d", f.records, f.nCreateCheck)
+			}
+		})
 	}
 }
 

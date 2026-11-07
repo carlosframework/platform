@@ -268,6 +268,10 @@ func (s *Server) systemFeed() publicrelease.Feed {
 // cannot be opened, or one whose fleets cannot be listed, is a fleet set this
 // console cannot see.
 func (s *Server) systemBoxes(ctx context.Context, strict bool) ([]status.Box, bool, error) {
+	return s.systemBoxesFiltered(ctx, strict, false)
+}
+
+func (s *Server) systemBoxesFiltered(ctx context.Context, strict, skipRetiredGroups bool) ([]status.Box, bool, error) {
 	_, fleets, fleetsErr := s.systemFleets()
 	// The platform's heartbeats and each fleet's are read at once, then
 	// taken in the order they were always taken: the platform's, then the
@@ -290,6 +294,9 @@ func (s *Server) systemBoxes(ctx context.Context, strict bool) ([]status.Box, bo
 	boxes, err := reads[0].boxes, reads[0].err
 	if err != nil {
 		return nil, false, err
+	}
+	if skipRetiredGroups {
+		boxes = s.activeStatusRows(ctx, boxes)
 	}
 	if fleetsErr != nil {
 		return s.systemFleetsUnreadable(boxes, strict, fleetsErr)

@@ -116,9 +116,10 @@ func viewScope(scope string) bool {
 // unusable (no index support, a denied or malformed index) runs Rebuild
 // instead, which is the walk every pass ran before the index (§3.4).
 //
-// A scope that fails to re-read keeps its applied generation, is retried on
-// the next Refresh even when the index answers 304, and is published with the
-// failure cached, so the snapshot is not Complete and a strict reader over it
+// A scope that fails to re-read is retried once while ctx is live. If it still
+// fails, it keeps its applied generation, is retried on the next Refresh even
+// when the index answers 304, and is published with the failure cached, so
+// the snapshot is not Complete and a strict reader over it
 // fails as it would on the bucket. A refresh whose ctx ends mid-read still
 // publishes, with the reads that died cached as failures, and returns the
 // ctx error. A refresh that walks and fails publishes the walk's failure
@@ -164,6 +165,23 @@ func (v *RecordView) Refresh(ctx context.Context) error {
 		results[scope] = r
 		mu.Unlock()
 	})
+	var retry []string
+	for _, scope := range due {
+		if !results[scope].ok {
+			retry = append(retry, scope)
+		}
+	}
+	if ctx.Err() == nil {
+		forEach(retry, func(scope string) {
+			if ctx.Err() != nil {
+				return
+			}
+			r := v.readScope(ctx, prev, scope)
+			mu.Lock()
+			results[scope] = r
+			mu.Unlock()
+		})
+	}
 	next := prev.clone()
 	for _, scope := range due {
 		r := results[scope]

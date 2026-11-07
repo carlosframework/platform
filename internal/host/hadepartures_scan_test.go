@@ -167,7 +167,7 @@ func TestDepartureWaitsExpiry(t *testing.T) {
 	if x.imports != 0 || x.locks.reads != 1 {
 		t.Fatal(x.imports, x.locks.reads)
 	}
-	x.now = v.Lock.ExpiresAt.Add(time.Nanosecond)
+	x.now = v.Lock.ExpiresAt.Add(time.Second)
 	x.pass(t)
 	if x.imports != 1 {
 		t.Fatal(x.imports)
@@ -341,22 +341,35 @@ func TestDepartureDeletionRace(t *testing.T) {
 	}
 }
 func TestDepartureRequestBudget(t *testing.T) {
-	x := newScanRig(t, 65)
-	constructs := 0
-	x.c.cfg.NewReader = func(context.Context, string) (DepartureLockReader, error) { constructs++; return x.locks, nil }
-	for range 6 {
-		before := x.locks.reads
-		x.pass(t)
-		if x.locks.reads-before > 32 {
-			t.Fatal("page exceeded", x.locks.reads-before)
-		}
-	}
-	if x.locks.reads != 130 || constructs != 6 || x.imports != 65 {
-		t.Fatal(x.locks.reads, constructs, x.imports)
-	}
-	x.pass(t)
-	if constructs != 6 {
-		t.Fatal("idle opened reader")
+	for _, listed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("listed=%v", listed), func(t *testing.T) {
+			limit := 32
+			if listed {
+				limit = 128
+			}
+			n := 2*limit + 1
+			x := newScanRig(t, n)
+			var reader DepartureLockReader = x.locks
+			if listed {
+				reader = listedRig(x, "instances")
+			}
+			constructs := 0
+			x.c.cfg.NewReader = func(context.Context, string) (DepartureLockReader, error) { constructs++; return reader, nil }
+			for range 6 {
+				before := x.locks.reads
+				x.pass(t)
+				if x.locks.reads-before > limit {
+					t.Fatal("page exceeded", x.locks.reads-before, limit)
+				}
+			}
+			if x.locks.reads != 2*n || constructs != 6 || x.imports != n {
+				t.Fatal(x.locks.reads, constructs, x.imports)
+			}
+			x.pass(t)
+			if constructs != 6 {
+				t.Fatal("idle opened reader")
+			}
+		})
 	}
 }
 func TestDepartureFairScheduling(t *testing.T) {
@@ -382,8 +395,8 @@ func TestDepartureFairScheduling(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a.Cursor != 64 || b.Cursor != 64 {
-		t.Fatal(a.Cursor, b.Cursor)
+	if a.Cursor != 0 || b.Cursor != 0 || len(a.Visited) != 64 || len(b.Visited) != 64 {
+		t.Fatal(a.Cursor, b.Cursor, len(a.Visited), len(b.Visited))
 	}
 }
 
@@ -671,27 +684,29 @@ func TestDepartureProductionImporter(t *testing.T) {
 		constructors++
 		return reader(ctx, region)
 	}
-	for page, want := range []struct{ gets, puts int }{{193, 64}, {6, 2}, {32, 0}, {1, 0}} {
+	for page, want := range []struct{ gets, puts, lists int }{{199, 66, 1}, {33, 0, 1}} {
 		before := len(fx.Requests())
 		if _, err = c.ScanPass(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		gets, puts := 0, 0
+		gets, puts, lists := 0, 0, 0
 		for _, request := range fx.Requests()[before:] {
 			if strings.HasPrefix(request, "GET ") {
 				gets++
 			} else if strings.HasPrefix(request, "PUT ") {
 				puts++
+			} else if request == "LIST instances/" {
+				lists++
 			} else {
 				t.Fatal("unexpected request", request)
 			}
 		}
-		if gets != want.gets || puts != want.puts {
-			t.Fatalf("page %d: GET=%d PUT=%d want %+v", page, gets, puts, want)
+		if gets != want.gets || puts != want.puts || lists != want.lists {
+			t.Fatalf("page %d: GET=%d PUT=%d LIST=%d want %+v", page, gets, puts, lists, want)
 		}
 		now = now.Add(31 * time.Second)
 	}
-	if constructors != 4 {
+	if constructors != 2 {
 		t.Fatal("scan reader clients", constructors)
 	}
 

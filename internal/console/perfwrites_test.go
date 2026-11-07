@@ -293,9 +293,9 @@ func TestPerfWriteRoutesTrace(t *testing.T) {
 }
 
 // perfWriteLimit is one write door's lock: the most S3 requests any of its
-// measured requests may make, and the most its median may take after the
-// body, with the walk's 25 ms per S3 request. Budget is perfWriteBudget
-// unless Over says why the door is still above it.
+// measured requests may make, and its target time after the body, with
+// the walk's 25 ms per S3 request. Budget is perfWriteBudget unless Over
+// says why the door is still above it. The test allows scheduling headroom.
 type perfWriteLimit struct {
 	Calls  int
 	Budget time.Duration
@@ -343,10 +343,13 @@ func perfWriteLimits() map[string]perfWriteLimit {
 }
 
 // TestPerfWriteRoutesMeetTheBudget: each write door makes at most its
-// recorded S3 requests on every request, and (in CI, as the walk's timing
-// is) its median over three requests answers within its budget after the
-// body is read. A first request runs before the three, since a door's
-// first use in a process can read a remembered object once.
+// recorded S3 requests on every request. In CI its median over three
+// requests must fit a ceiling 50% above the target after the body is read.
+// Shared workers can exceed the target without a code change (ship reached
+// 544 ms against 500 ms). Keep the timing guard: ship's old serial reads
+// made the same 32 S3 calls but took about 975 ms, above the 750 ms ceiling.
+// A first request runs before the three, since a door's first use in a
+// process can read a remembered object once.
 func TestPerfWriteRoutesMeetTheBudget(t *testing.T) {
 	w := newPerfWritesFx(t)
 	limits := perfWriteLimits()
@@ -377,16 +380,17 @@ func TestPerfWriteRoutesMeetTheBudget(t *testing.T) {
 		}
 		slices.Sort(times)
 		median := times[len(times)/2]
-		table = append(table, fmt.Sprintf("%s\t%d S3 at most\tmedian %s ms after the body\tbudget %v", rt.Name, most, ms(median), lim.Budget))
-		if median > lim.Budget {
+		ceiling := lim.Budget + lim.Budget/2
+		table = append(table, fmt.Sprintf("%s\t%d S3 at most\tmedian %s ms after the body\ttarget %v\tceiling %v", rt.Name, most, ms(median), lim.Budget, ceiling))
+		if median > ceiling {
 			if enforce {
-				t.Errorf("%s: median %s ms after the body, over its budget of %v", rt.Name, ms(median), lim.Budget)
+				t.Errorf("%s: median %s ms after the body, over its ceiling of %v (target %v)", rt.Name, ms(median), ceiling, lim.Budget)
 			} else {
-				t.Logf("(not enforced locally) %s: median %s ms after the body, over its budget of %v", rt.Name, ms(median), lim.Budget)
+				t.Logf("(not enforced locally) %s: median %s ms after the body, over its ceiling of %v (target %v)", rt.Name, ms(median), ceiling, lim.Budget)
 			}
 		}
 	}
-	t.Logf("door\tS3\ttime\tbudget\n%s", strings.Join(table, "\n"))
+	t.Logf("door\tS3\ttime\ttarget\tceiling\n%s", strings.Join(table, "\n"))
 	t.Run("claim instance create", perfClaimInstanceCreate)
 }
 

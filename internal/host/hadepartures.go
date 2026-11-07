@@ -100,6 +100,8 @@ type Controller struct {
 	evidence   map[string]bool
 	suspects   map[string]bool
 	notices    map[string]time.Time
+
+	lockListings map[string]departureLockListing
 }
 
 func NewController(cfg DepartureConfig) (*Controller, error) {

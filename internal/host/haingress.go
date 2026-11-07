@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -136,9 +137,35 @@ func wireHAIngressScan(ctx context.Context, s release.Store, cfg *provision.Reco
 	}
 }
 
-// haIngressStartupAttempt bounds each startup attempt, its alias pass
-// included.
+// haIngressStartupAttempt is the base budget, including the alias pass.
 const haIngressStartupAttempt = 5 * time.Second
+
+func haIngressStartupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	start := time.Now()
+	scopes := 0
+	if v := armedRecordView.Load(); v != nil {
+		watch := v.Watch()
+		observed, usable := watch.Observed()
+		if !usable {
+			// A cold watch has no count yet. Charge this bounded index read
+			// to the attempt, before taking reconcileMu.
+			poll, cancel := context.WithTimeout(ctx, haIngressStartupAttempt)
+			_, _ = watch.Poll(poll)
+			cancel()
+			observed, _ = watch.Observed()
+		}
+		for scope := range observed {
+			_, _, app := provision.ScopeApp(scope)
+			account, acct := strings.CutPrefix(scope, "accounts/")
+			if app || (acct && account != "" && !strings.Contains(account, "/")) {
+				scopes++
+			}
+		}
+	}
+	// At 300 scopes the budget reaches its 20-second cap.
+	budget := haIngressStartupAttempt + time.Duration(min(scopes, 300))*50*time.Millisecond
+	return context.WithDeadline(ctx, start.Add(budget))
+}
 
 // runHAIngressStartup finishes after success or three retries. The existing
 // instances and record-view loops own every later refresh.
@@ -156,7 +183,7 @@ func runHAIngressStartup(ctx context.Context, open func(context.Context) (releas
 		if ctx.Err() != nil {
 			return
 		}
-		attempt, cancel := context.WithTimeout(ctx, haIngressStartupAttempt)
+		attempt, cancel := haIngressStartupContext(ctx)
 		attempt = provision.WithLifetimes(attempt, judge)
 		err := refreshHAIngressAtStart(attempt, open, judge)
 		if err == nil {

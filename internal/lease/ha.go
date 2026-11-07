@@ -193,14 +193,17 @@ func (h *Held) View() hafresh.View { return h.view }
 
 // ReadLock reads s3://bucket/<prefix>/lock.json with its ETag, through the
 // client Acquire builds. Only S3's NoSuchKey is Absent.
-type LockReader struct{ client lss3.S3API }
+type LockReader struct {
+	client lss3.S3API
+	lister lister
+}
 
 func NewLockReader(ctx context.Context, region string) (*LockReader, error) {
 	client, _, err := newLeaserClient(ctx, region)
 	if err != nil {
 		return nil, err
 	}
-	return &LockReader{client: client}, nil
+	return &LockReader{client: client, lister: client}, nil
 }
 func (r *LockReader) ReadLock(ctx context.Context, bucket, prefix string) (hafresh.View, error) {
 	key, err := lockKey(bucket, prefix)
@@ -210,6 +213,23 @@ func (r *LockReader) ReadLock(ctx context.Context, bucket, prefix string) (hafre
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	return readView(ctx, r.client, bucket, key)
+}
+
+// ListLocks returns host directories, including those with only non-lock objects.
+// Any failed page discards the set; a partial list cannot prove absence.
+func (r *LockReader) ListLocks(ctx context.Context, bucket, root string) (map[string]bool, error) {
+	locks := map[string]bool{}
+	pager := awss3.NewListObjectsV2Paginator(r.lister, &awss3.ListObjectsV2Input{Bucket: aws.String(bucket), Prefix: aws.String(root + "/"), Delimiter: aws.String("/")})
+	for pager.HasMorePages() {
+		page, err := pager.NextPage(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, dir := range page.CommonPrefixes {
+			locks[strings.TrimSuffix(aws.ToString(dir.Prefix), "/")] = true
+		}
+	}
+	return locks, nil
 }
 func ReadLock(ctx context.Context, bucket, prefix, region string) (hafresh.View, error) {
 	if _, err := lockKey(bucket, prefix); err != nil {

@@ -71,10 +71,11 @@ type edgeHostView struct {
 }
 
 type edgesFileView struct {
-	V      int    `json:"v"`
-	Box    string `json:"box"`
-	EIP    string `json:"eip"`
-	Region string `json:"region,omitempty"`
+	V                int    `json:"v"`
+	Box              string `json:"box"`
+	EIP              string `json:"eip"`
+	Region           string `json:"region,omitempty"`
+	ServesSharedPool *bool  `json:"serves_shared_pool"`
 	// Hosts is the per-host map the file publishes (the writer's
 	// internal/host/edgeHost shape; see edgeHostView for what survives the
 	// decode). The mark rides the ENTRY (edgeHost.Replica on the writer
@@ -119,6 +120,10 @@ var awsRegionPattern = regexp.MustCompile(`^[a-z]{2}(-[a-z]+)+-\d$`)
 func armedEdges(edges []edgesFileView) []edgesFileView {
 	out := make([]edgesFileView, 0, len(edges))
 	for _, e := range edges {
+		if e.ServesSharedPool != nil && !*e.ServesSharedPool {
+			log.Printf("steering: edge %s unarmed: does not serve the shared pool", e.Box)
+			continue
+		}
 		if e.EIP == "" {
 			log.Printf("steering: edge %s unarmed: no EIP", e.Box)
 			continue

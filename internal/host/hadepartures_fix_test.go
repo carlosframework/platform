@@ -65,6 +65,10 @@ func TestDepartureReplacementRevision(t *testing.T) {
 				t.Fatal(err)
 			}
 			s.Generation = departureInventoryDigest(x.inv)
+			// This completion-only fixture supplies a finished rescan.
+			for _, h := range x.inv.Records {
+				s.Visited[h.Host] = registry.HADepartureVisit{RecordDigest: scanDigest(h)}
+			}
 			s.DeleteUncertain = true
 			if err = x.r.SaveDepartureScan(t.Context(), x.d.ID, "authority_complete", s); err != nil {
 				t.Fatal(err)

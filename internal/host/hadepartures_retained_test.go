@@ -273,7 +273,11 @@ func TestDepartureGroupRetainsExactDeletion(t *testing.T) {
 			} else if _, _, err = x.store.Get(t.Context(), x.d.EdgesKey); !errors.Is(err, os.ErrNotExist) {
 				t.Fatal("exact group revision not removed", err)
 			}
-			if store.deletes != 1 {
+			wantDeletes := 1
+			if changed {
+				wantDeletes = 0 // Refuse the unverified replacement before deleting.
+			}
+			if store.deletes != wantDeletes {
 				t.Fatal("group delete attempts", store.deletes)
 			}
 		})

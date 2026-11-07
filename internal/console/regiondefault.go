@@ -67,9 +67,9 @@ func (s *Server) appDefault(ctx context.Context, acct *Account, app string) appD
 			v.Effective = pol.Placed
 		}
 		return v
-	case pol.pooled():
-		// A no-region pooled create lands on the home, so it is available
-		// only when the home passes the allow-list (codex plan-R3 2). R9a
+	case pol.pooled() && (rerr != nil || stored == "" || !s.poolInHAPools(stored, pol.M.Pool)):
+		// Without an explicit HA pool in a stored region, a pooled create
+		// lands on the home, which must pass the allow-list (codex plan-R3 2). R9a
 		// again: nothing about effective is stated when the region is unread.
 		v.Reason = "pooled"
 		if rerr == nil {

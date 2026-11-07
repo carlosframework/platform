@@ -48,6 +48,11 @@ func (s *Server) haCreate(region, pool string) bool {
 	return s.haScopeInvalid || len(pools) == 0 || slices.Contains(pools, pool)
 }
 
+func (s *Server) poolInHAPools(region, pool string) bool {
+	pools := s.haPools[s.homeRegionOut(region)]
+	return len(pools) > 0 && slices.Contains(pools, pool)
+}
+
 // shouldStampHA is the one place a create decides a record is born HA: an
 // instance-kind record with no role, in an HA region. Static records and
 // replicas are never stamped: boxes ignore non-instance kinds, and a

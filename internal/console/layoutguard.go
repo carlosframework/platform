@@ -28,7 +28,7 @@ func (s *Server) layoutDowngradeBlocked(ctx context.Context, target string) stri
 	// Every fleet's boxes, the union carlos system status reads. Strict:
 	// a fleet whose heartbeats cannot be read is a fleet whose rows are
 	// unknown, and unknown blocks.
-	boxes, _, err := s.systemBoxes(ctx, true)
+	boxes, _, err := s.systemBoxesFiltered(ctx, true, true)
 	if err != nil {
 		return target + " predates the instance layout and the fleet's layout is unknown: could not read the boxes' snapshots: " + err.Error()
 	}
@@ -77,7 +77,7 @@ func (s *Server) layoutDowngradeBlocked(ctx context.Context, target string) stri
 // A named box that no snapshot knows is refused too: an intent for a box
 // nobody can see is one nobody can check.
 func (s *Server) layoutMigrateBlocked(ctx context.Context, box string) string {
-	boxes, _, err := s.systemBoxes(ctx, true)
+	boxes, _, err := s.systemBoxesFiltered(ctx, true, true)
 	if err != nil {
 		return "layout migrate refused: could not read the boxes' snapshots: " + err.Error()
 	}

@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -68,10 +69,11 @@ type sizeCommittedBox struct {
 // Eligible are the platform boxes of status.LoadBoxesComplete and the
 // active roster rows of every fleet the account owns. With records, a
 // platform box counts when it is not stale and in the region of one of
-// them (homeRegionIn on both sides), or when its edges file lists one of
-// their hosts, stale or not; a fleet box of the account always counts.
-// With no records (an app default before any instance), every non-stale
-// platform box and every active fleet box of the account.
+// them (homeRegionIn on both sides) and its known served_pools do not
+// exclude that record, or when its edges file lists one of their hosts.
+// Both paths require fresh status. With no records, defaultPool applies
+// across regions; nil means the pool is unknown and excludes no box.
+// Every active fleet box of the account counts.
 //
 // A box's total is, in order: its edges file's box_mem_total_mib; region
 // HA's headroom mem_total_mib (ruling C3); its own status report's
@@ -81,7 +83,7 @@ type sizeCommittedBox struct {
 // or a fleet's roster could not be read, or an edges file could not be read
 // or parsed. A failed listing of the status reports or of control/edges/ is
 // the error, and no boxes.
-func (s *Server) sizeBoxes(ctx context.Context, acct *Account, recs []provision.Record) (boxes []sizeBox, complete bool, err error) {
+func (s *Server) sizeBoxes(ctx context.Context, acct *Account, recs []provision.Record, defaultPool *string) (boxes []sizeBox, complete bool, err error) {
 	if s.cfg.Releases == nil {
 		return nil, false, errors.New("no deployment bucket")
 	}
@@ -99,10 +101,12 @@ func (s *Server) sizeBoxes(ctx context.Context, acct *Account, recs []provision.
 	for _, f := range snap.Files {
 		files[f.Box] = files[f.Box].join(f)
 	}
-	hosts, regions := map[string]bool{}, map[string]bool{}
+	hosts := map[string]bool{}
+	regions := map[string][]string{}
 	for _, r := range recs {
 		hosts[r.Host] = true
-		regions[s.homeRegionIn(r.Region)] = true
+		region := s.homeRegionIn(r.Region)
+		regions[region] = append(regions[region], r.Pool)
 	}
 	now := time.Now()
 	seen := map[string]bool{}
@@ -112,12 +116,21 @@ func (s *Server) sizeBoxes(ctx context.Context, acct *Account, recs []provision.
 		}
 		stale := status.BoxStale(b, now, status.SnapshotPeriod)
 		f := files[b.Label]
+		if stale {
+			continue
+		}
 		if len(recs) == 0 {
-			if stale {
+			if defaultPool != nil && !f.mayServe(*defaultPool) {
 				continue
 			}
-		} else if !(!stale && regions[s.homeRegionIn(b.Region)]) && !f.servesAny(hosts) {
-			continue
+		} else {
+			eligible := f.servesAny(hosts)
+			for _, pool := range regions[s.homeRegionIn(b.Region)] {
+				eligible = eligible || f.mayServe(pool)
+			}
+			if !eligible {
+				continue
+			}
 		}
 		seen[b.Label] = true
 		boxes = append(boxes, sizeBox{Box: b.Label, Region: b.Region, TotalMiB: f.total, report: &reports[i]})
@@ -183,12 +196,14 @@ func (s *Server) sizeBoxes(ctx context.Context, acct *Account, recs []provision.
 }
 
 // sizeEdges is what the size check takes from a box's edges files: its
-// total and the hosts it serves. Two files naming one box (a stray copy)
-// join conservatively: an unknown total, or the smaller one.
+// total, served pools and the hosts it serves. Two files naming one box
+// join conservatively: an unknown total, or the smaller one; either file
+// may keep the box eligible for a pool.
 type sizeEdges struct {
 	listed bool
 	total  int64
 	hosts  map[string]bool
+	pools  []edgesfile.PoolEvidence
 }
 
 func (e sizeEdges) join(f edgesfile.PlacementView) sizeEdges {
@@ -205,6 +220,7 @@ func (e sizeEdges) join(f edgesfile.PlacementView) sizeEdges {
 	default:
 		e.total = min(e.total, t)
 	}
+	e.pools = append(e.pools, f.ServedPools)
 	e.listed = true
 	if e.hosts == nil {
 		e.hosts = map[string]bool{}
@@ -213,6 +229,21 @@ func (e sizeEdges) join(f edgesfile.PlacementView) sizeEdges {
 		e.hosts[h] = true
 	}
 	return e
+}
+
+// Unknown or conflicting files keep a box eligible. Only unanimous positive
+// pool exclusions can remove a box from a size check.
+func (e sizeEdges) mayServe(pool string) bool {
+	if !e.listed {
+		return true
+	}
+	for _, evidence := range e.pools {
+		pools, known := evidence.Pools()
+		if !known || slices.Contains(pools, pool) {
+			return true
+		}
+	}
+	return false
 }
 
 func (e sizeEdges) servesAny(hosts map[string]bool) bool {
@@ -231,8 +262,8 @@ func (e sizeEdges) servesAny(hosts map[string]bool) bool {
 // any size: 409 (string 1) when the size's MemoryMax is more than a quarter
 // of the smallest known total, naming that box. small and standard are
 // never refused for an unknown total or an incomplete read.
-func (s *Server) sizeCapacityCheck(ctx context.Context, acct *Account, recs []provision.Record, size cgroup.Size) ([]sizeBox, *doorRefusal) {
-	boxes, complete, err := s.sizeBoxes(ctx, acct, recs)
+func (s *Server) sizeCapacityCheck(ctx context.Context, acct *Account, recs []provision.Record, size cgroup.Size, defaultPool *string) ([]sizeBox, *doorRefusal) {
+	boxes, complete, err := s.sizeBoxes(ctx, acct, recs, defaultPool)
 	if err != nil {
 		s.policyLogf("console: size check: %v", err)
 		complete = false
@@ -329,9 +360,22 @@ func (s *Server) policySizeCheck(ctx context.Context, acct *Account, app string,
 		if !ok && sizeAboveStandard(c.size) {
 			return nil, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: sizeUnreadMsg}
 		}
-		// An unread record set is checked against every box (recs nil):
-		// more boxes, never fewer.
-		boxes, ref := s.sizeCapacityCheck(ctx, acct, recs, c.size)
+		// Only a complete empty record set may use the app's default pool.
+		// Unread records or manifests retain the conservative all-box check.
+		var defaultPool *string
+		if ok && len(recs) == 0 {
+			manifest, err := provision.GetManifest(ctx, s.cfg.Releases, acct.Sqid, app)
+			switch {
+			case err == nil:
+				defaultPool = &manifest.Pool
+			case errors.Is(err, os.ErrNotExist):
+				pool := ""
+				defaultPool = &pool
+			case sizeAboveStandard(c.size):
+				return nil, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: sizeUnreadMsg}
+			}
+		}
+		boxes, ref := s.sizeCapacityCheck(ctx, acct, recs, c.size, defaultPool)
 		if ref != nil {
 			return nil, ref
 		}

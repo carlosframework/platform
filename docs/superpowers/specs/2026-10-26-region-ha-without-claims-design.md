@@ -812,3 +812,113 @@ None.
 **Dev.** Dev's IE entry carries no `ha_pools`, so dev behaves exactly as today: plain home creates are born HA, pooled and non-home HA data creates get F5, and existing records (hapair-a1) keep their immutable flag.
 
 **Review budget.** One Astra review of this addendum with its plan, at most three rounds (stopping rules). Round 1 (A1-A5, NOT READY) is answered in this text: the scoped proof always uses the configured bucket (A2), needs the activator prefix (A1), `--from` is unchanged (A3), and an invalid config is a 503 (A4). Round 2 (A6, A7) adds I-B10's storage gate and the Retry-After header on the proof's 503s.
+
+## 24. Readers of edges files
+
+Every platform box writes `control/edges/<ref>.json` through
+`internal/host/edgesfile.go`. Readers must distinguish routing evidence
+from evidence that a box is a stable DNS target or can run a particular
+record. The G3 audit found readers treating members as steering targets,
+permanent hostname-history targets, DNS addresses and size limits for
+unrelated pools. Housekeeper candidacy had the same membership fault,
+though its inputs are local configuration rather than edges files.
+
+### 24.1 What a member's file is
+
+A group member may publish hosts, including platform hosts, or no hosts.
+Aliases and wildcards appear only when it serves them. Its `eip` is an
+auto-assigned public address used for box traffic, not a stable ingress
+address. Replacement releases that address. After termination the file
+stays unchanged until the departure removes it (§9.3). Liveness comes from
+status reports, bounded generation age where required, and failed dials.
+
+The `g-` name shape does not prove membership. A fixed label may have that
+shape. The capacity observation verifies the signed identity and binds the
+reference to its account and instance, rejecting conflicting files. Readers
+that need membership reuse that proof. Pool evidence answers a different
+question: whether a box can run a record in a given pool.
+
+A member must publish `serves_shared_pool:false`. The group boot constructor
+(`hostenv.AssembleGroup`) requires named pools and refuses an empty pool or
+`@shared`; the writer derives eligibility from the same reconcile
+configuration. A console region being unscoped under §23 does not change
+this box-side boot rule. The writer guard test runs the boot constructor,
+eligibility parser and actual publication pass together.
+
+Steering currently has no cached identity evidence in its pass. Proving
+membership there would need additional identity reads. It therefore relies
+on the publication rule above and excludes files that say
+`serves_shared_pool:false`. Supporting shared-pool group boot would require
+changing steering to exclude proven members or use stable ingress before
+relaxing that rule. It must never infer membership from the name alone.
+
+### 24.2 The readers
+
+The IDs match the G3 edges-reader audit. A member-aware reader uses pool or
+identity evidence to treat members differently. A member-blind reader has
+the same rule for every box.
+
+| ID | Reader | Rule and stale-file behavior |
+|---|---|---|
+| E1 | Edge home map poll (`internal/edge/homemap.go`) | Blind mirror, including last-good files after failed reads. |
+| E2 | Name fold, routing and backhaul | Blind: member hosts are real routes. A dead holder fails its dial; retries and the holder cache select alternatives until departure removes the file. |
+| E3 | Wildcard parents, served names and certificate warming | Blind: derive names from the published hosts. Names may linger until retirement. |
+| E4 | View and holder checks (`holderview.go`) | Blind: members are serving peers (§4.3); generation freshness bounds stale evidence. |
+| E5 | Cold-wake and duty placement (`wakeplacement.go`) | Aware through pool evidence and fresh headroom. Only a box serving the route's pool may wake it. |
+| E6 | Probe-burst notices | Blind: notify published non-wildcard hosts. Failed dials have a bounded queue. |
+| E7 | Certificate settle peer check | Blind: a member is a peer. |
+| E8 | Group reader inventory and names-2 latch | Aware through name shape only in the restrictive direction: a false positive raises the release floor. A stale file counts until retired. |
+| E9 | Departure observations | Aware through identity, termination proof, exact key and ETag. Delete only after the required scan (§9.3). |
+| H1 | Steering (`internal/steering`) | Aware through shared-pool exclusion, with one target per AWS region. Depends on §24.1's publication rule, including for stale files. |
+| H2 | Host alias pass (`DeploymentRoutesComplete`) | Blind: live member routes reserve names. Stale status removes them from this fold. |
+| H3 | Agent and edge “pointing at us” (`EdgeIPs`) | Blind: member addresses widen accepted destinations while status is fresh. This is not DNS advice. |
+| H4 | Move targets, fleet report and T8 | Blind: members make the one-box check refuse. HA regions refuse moves (N-HA4). |
+| H5 | Relocation chooser | Aware through shared-pool eligibility and freshness. Named-pool members are excluded. |
+| H6 | Enrollment reference reuse | Blind: any file reserves its reference, regardless of liveness. |
+| C1 | Console capacity observation and EligibleBoxes metric | Aware through identity, pool and status. Stale boxes are excluded from capacity but remain evidence for the storage gate (§23). |
+| C2 | Hostname history and hosts-used activation roster | Aware through the observation's membership proof. A proven member's disposable disk is not a permanent history target. |
+| C3 | Automatic region eligibility | Aware through `serves_shared_pool`: members neither admit nor veto a shared-pool region; stale boxes are skipped. |
+| C4 | Explicit-region gate and move placements | Must become pool-aware in §13's plan. Today it ignores `serves_shared_pool:false`; a region containing only members can wrongly admit a shared-pool create. A fixed shared-pool box currently masks this defect. |
+| C5 | Instance list “served by” | Blind display: lists member hosts, including dead members until retirement. |
+| C6 | Claims executor chooser | Aware through shared-pool eligibility and freshness, as H5. |
+| C7 | Move selection and release floor | Blind: every file must meet the floor, including stale members. HA regions refuse moves. |
+| C8 | Offline moves | Aware through shared-pool exclusion. HA regions also refuse moves. |
+| C9 | Seeds readiness and demo claims | Seeds count every box toward the release floor and one-box rule; stale boxes leave readiness unconfirmed. Demo claims use shared-pool boxes. HA regions refuse imports. |
+| C10 | Database read forwarding | Blind: requires the published capability, whoever serves it. |
+| C11 | Instance size door (`policysize.go`) | Aware through `served_pools`. Fresh boxes count when region and pool match a record, or they publish its host. A stale host claim never counts. With no records, use the app manifest's pool across regions. Unknown or malformed pool evidence retains inclusion. |
+| C12 | Lifetimes cutover and watch | Blind: every file needs the release floor and fresh status. A stale member blocks until retired. |
+| C13 | GeoIP readiness | Members with edges files serve traffic and need GeoIP. Ignore a retained status row only with verified group identity and an absent edges file; unavailable proof retains the existing readiness checks. The remedy text suggesting manual deletion is deferred; member files require the departure protocol. |
+| C14 | Egress grants and fleet-address report | Blind: all published addresses conservatively refuse an allow, including stale files. |
+| C15 | DNS guidance, domain placements and purchased-zone apex | Aware: suppress addresses from files publishing `serves_shared_pool:false` in HA regions or bound to proven members by the capacity observation. Reuse the proof without new identity reads. Configured ingress still replaces box-derived DNS addresses. Status freshness excludes dead boxes; a complete empty refresh clears cached addresses. |
+| C16 | Console and CLI region names | Blind: any member can name its AWS region. |
+| C17 | Asset status home election | Blind, with the same member routing rules as E2. |
+| C18 | Domain attach conflict check | Blind: live member routes reserve names, as H2. |
+| Scripts | Group roll and boot witness | Aware operator tools: inspect members by reference and check that a completed witness left no member files. |
+
+For C11, actual fresh host publication keeps a box in the size check even
+when its declared pool excludes the record. Missing or unreadable record
+sets retain the all-box check. An unreadable app manifest cannot narrow the
+set. Fleet roster handling is unchanged.
+
+For C15, proof unavailable means there is no identity-based exclusion;
+explicit shared-pool exclusion still applies in HA regions. An unproven `g-` label alone
+never removes a fixed address. The configured public ingress and explicit
+edge-address lists remain operator-owned stable address inputs.
+
+The alert engine heartbeat pass, GeoIP readiness and layout downgrade/migrate guards ignore a platform status row only when its signed identity binds its reference to a group member and its edges file is absent; fixed boxes, fleet rows and unavailable proof retain the existing checks.
+
+### 24.3 The rule for a new reader
+
+A new reader states in its doc comment and this table whether it is
+member-aware or member-blind, and why. It must not assume that an edges file
+carries hosts, aliases or wildcards, that its box is a steering target or a
+stable ingress address, that its box contends for the housekeeper lease,
+or that it serves the shared pool. It must not use the `g-` name shape to
+grant authority or to exclude a fixed box from DNS.
+
+The reader states what happens to a terminated member's unchanged file.
+Its tests include member and stale-member files beside fixed boxes, through
+the production constructor and handler or pass. Pool-specific readers also
+exercise unknown evidence so old writers retain their behavior. DNS
+readers exercise missing configured ingress; configuration alone must not
+be the protection against publishing disposable member addresses.

@@ -331,6 +331,7 @@ type listResult struct {
 	IsTruncated           bool
 	NextContinuationToken string `xml:",omitempty"`
 	Contents              []listContents
+	CommonPrefixes        []struct{ Prefix string }
 }
 
 // listLocked is ListObjectsV2: keys under prefix in order, at most
@@ -351,11 +352,25 @@ func (f *LockFixture) listLocked(w http.ResponseWriter, q url.Values) {
 	if c := q.Get("continuation-token"); c != "" {
 		after = c
 	}
-	var keys []string
+	entries := map[string]bool{}
 	for k := range f.objects {
-		if strings.HasPrefix(k, prefix) && k > after {
-			keys = append(keys, k)
+		if !strings.HasPrefix(k, prefix) {
+			continue
 		}
+		dir := false
+		if delimiter := q.Get("delimiter"); delimiter != "" {
+			if i := strings.Index(strings.TrimPrefix(k, prefix), delimiter); i >= 0 {
+				k = k[:len(prefix)+i+len(delimiter)]
+				dir = true
+			}
+		}
+		if k > after {
+			entries[k] = dir
+		}
+	}
+	var keys []string
+	for k := range entries {
+		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 	res := listResult{Name: f.Bucket, Prefix: prefix, MaxKeys: max}
@@ -366,10 +381,14 @@ func (f *LockFixture) listLocked(w http.ResponseWriter, q url.Values) {
 		}
 	}
 	for _, k := range keys {
+		if entries[k] {
+			res.CommonPrefixes = append(res.CommonPrefixes, struct{ Prefix string }{k})
+			continue
+		}
 		o := f.objects[k]
 		res.Contents = append(res.Contents, listContents{Key: k, LastModified: o.modified.Format(time.RFC3339), ETag: o.etag, Size: len(o.body)})
 	}
-	res.KeyCount = len(res.Contents)
+	res.KeyCount = len(res.Contents) + len(res.CommonPrefixes)
 	w.Header().Set("Content-Type", "application/xml")
 	io.WriteString(w, xml.Header)
 	xml.NewEncoder(w).Encode(res)

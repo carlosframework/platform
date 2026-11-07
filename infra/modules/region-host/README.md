@@ -140,6 +140,30 @@ is unconditioned, because the infrastructure inventory reads every
 region. The HA spec asks for an `ec2:Region` condition on the call the
 placer makes. Decide there whether that is a second, narrower statement.
 
+## Alert notifications
+
+Set `alerts_topic_arn` to use an existing SNS topic in the module's AWS region.
+In fixed and group mode, the module sends alarm notifications to that topic
+and grants the host role `sns:Publish` on it. Group launch-failure events
+also target it. The module creates no topic, subscription or topic policy
+for this input. Destroying the group leaves the external topic in place.
+
+Manage the topic policy and subscriptions outside this module. Allow
+CloudWatch to publish alarms from your account and region. In group mode,
+also allow EventBridge to publish from the rule named `${name}-launch-failed`.
+Confirm any email subscriptions before relying on delivery.
+
+Leave `alerts_email` empty when setting `alerts_topic_arn`. Setting both is
+refused. To keep the module-managed topic and email subscription, set only
+`alerts_email`. If both are empty, alarm notifications stay disabled. The
+`alerts_topic_arn` output returns the ARN in use, or null when neither input
+is set.
+
+`alert_publish_topic_arns` still grants publish access to additional topics.
+Neither input configures the process alert destination. Set
+`CARLOS_ALERT_SNS_TOPIC_ARN` in the host configuration to send in-process
+alerts to the chosen topic.
+
 ## Attended group maintenance
 
 Group mode installs and starts `amazon-ssm-agent` before CARLOS bootstrap.

@@ -629,13 +629,13 @@ resource "aws_cloudwatch_metric_alarm" "host_auto_recover" {
 # On 2026-08-28 the flagship thrashed for 15 minutes with EC2 status ok/ok;
 # MemAvailable would have crossed 15% minutes earlier. Missing data is
 # BREACHING: a box that stops reporting is a box in trouble (or an agent
-# rolled without CARLOS_HOST_METRICS — either way, look). Which is also
-# why the caller should set alerts_email only once the box is publishing
-# (spec §4): wiring it first buys days of ALARM mail about nothing.
+# rolled without CARLOS_HOST_METRICS). Set alerts_email or alerts_topic_arn
+# only once the box is publishing (spec §4). Otherwise, missing metrics
+# trigger alarms before the box is ready.
 #
-# The topic lives here, in the host's region, because an alarm can only
-# notify a same-region topic — one account-wide topic passed to four
-# regional hosts would apply and then never deliver for three of them.
+# An alarm can only notify a topic in its own region. alerts_email creates
+# that topic here. alerts_topic_arn selects an existing topic and validates
+# its region. The caller manages that topic's policy and subscriptions.
 resource "aws_sns_topic" "alerts" {
   count = var.alerts_email != "" ? 1 : 0
   name  = "${var.name}-alerts"
@@ -649,7 +649,7 @@ resource "aws_sns_topic_subscription" "alerts_email" {
 }
 
 resource "aws_cloudwatch_metric_alarm" "host_memory_low" {
-  count               = var.mode == "fixed" && var.alerts_email != "" ? 1 : 0
+  count               = var.mode == "fixed" && local.alerts_enabled ? 1 : 0
   alarm_name          = "${var.name}-memory-low"
   alarm_description   = "MemAvailable below 15% for 3 minutes on ${var.name} — a tenant is eating the box; see the memory-pressure spec §4 for what to look at."
   namespace           = "Carlos/Host"
@@ -661,8 +661,8 @@ resource "aws_cloudwatch_metric_alarm" "host_memory_low" {
   threshold           = 15
   comparison_operator = "LessThanThreshold"
   treat_missing_data  = "breaching"
-  alarm_actions       = [aws_sns_topic.alerts[0].arn]
-  ok_actions          = [aws_sns_topic.alerts[0].arn]
+  alarm_actions       = local.alerts_actions
+  ok_actions          = local.alerts_actions
   dimensions = {
     InstanceId = aws_instance.host[0].id
   }

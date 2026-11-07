@@ -16,6 +16,12 @@ type HADepartureHostScan struct {
 	Result                 string
 	NotBefore              time.Time
 }
+type HADepartureVisit struct {
+	RecordDigest string
+	Unresolved   bool
+	NotBefore    time.Time
+}
+
 type HADepartureScan struct {
 	Version             uint64
 	Generation          string
@@ -23,6 +29,9 @@ type HADepartureScan struct {
 	Cursor              int
 	Rescan              bool
 	Unresolved          int
+	Waiting             int
+	NotBefore           time.Time
+	Visited             map[string]HADepartureVisit
 	Hosts               map[string]HADepartureHostScan
 	DeleteUncertain     bool
 	EdgesETag           string

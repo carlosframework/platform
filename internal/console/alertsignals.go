@@ -1,10 +1,12 @@
 package console
 
-// The alert engine's reads and signals (fleet alerts spec §7, §9). Every
-// bucket read the engine makes goes through engineReads, its own ETag cache:
+// The alert engine's reads and signals (fleet alerts spec §7, §9). Alert
+// source reads go through engineReads, its own ETag cache:
 // after an object's first read, each read is a conditional GET, so an
 // unchanged object costs a 304. LIST calls are alerts/boxes/ every pass and
-// status/boxes/ every 5th pass, nothing else (spec §9).
+// status/boxes/ every 5th pass, nothing else (spec §9). The heartbeat pass
+// also checks retained group rows against identity and edges records through
+// the bounded HA reader before deriving signals.
 //
 // A pass turns what it read into alertSignals: one signal per (scope, rule,
 // subject) a source reported this pass, and, for each source it read, which
@@ -365,7 +367,7 @@ func (s *Server) heartbeatSignals(ctx context.Context, settings map[string]alert
 	if boxes, err := r.boxes(ctx, s.cfg.Releases, now); err != nil {
 		alertReadFailed(ctx, fmt.Errorf("list %s: %w", alertStatusBoxesPrefix, err))
 	} else {
-		heartbeatBoxSignals(boxes, r.unreadBoxes, settings, now, sig)
+		heartbeatBoxSignals(s.activeStatusRows(ctx, boxes), r.unreadBoxes, settings, now, sig)
 	}
 	if f, err := r.fleet(ctx, s.cfg.Releases); err != nil {
 		alertReadFailed(ctx, fmt.Errorf("read %s: %w", alertFleetKey, err))
@@ -384,9 +386,9 @@ func alertReadFailed(ctx context.Context, err error) {
 	jobFailed(ctx, err)
 }
 
-// heartbeatBoxSignals adds, for each box with a heartbeat object, box_silent
-// (Review Focus 3: every box with an object is a member, whether or not it
-// ever fired anything) and alert_delivery_broken, and cert_expiring for
+// heartbeatBoxSignals adds, for each retained heartbeat row, box_silent
+// (including boxes that never fired anything) and alert_delivery_broken,
+// and cert_expiring for
 // every host the fresh boxes serve. Certificates are judged only when every
 // heartbeat was read. While a listed box is stale, the fresh boxes' hosts
 // are still judged, but a host missing from their readings does not go

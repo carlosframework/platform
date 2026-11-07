@@ -24,8 +24,8 @@ output "role_name" {
 }
 
 output "alerts_topic_arn" {
-  description = "ARN of this module's alerts topic. Null when alerts_email is empty."
-  value       = one(aws_sns_topic.alerts[*].arn)
+  description = "ARN used for alert notifications. Null when both alerts_email and alerts_topic_arn are empty."
+  value       = local.alerts_topic_arn
 }
 
 output "ami_id" {
