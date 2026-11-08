@@ -12,6 +12,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/carlosframework/platform/internal/instancectl"
 	"log"
 	"os"
 	"path/filepath"
@@ -533,6 +534,7 @@ func alertTick(ctx context.Context, s release.Store, box string, rules metrics.R
 	st *metrics.AlertState, latest metrics.Sample, extra alertReadings, statePath string,
 	sinks *alertSinks, trend *diskTrend, beat *engineBeatWatch) error {
 
+	rules.DiskFrac = diskAlertFrac(rules.DiskFrac, extra.diskTotal, extra.staticTree)
 	obs := metrics.Observation{
 		At:       latest.At,
 		CPUFrac:  latest.Host.CPUFrac,
@@ -600,6 +602,29 @@ func alertTick(ctx context.Context, s release.Store, box string, rules metrics.R
 // leaves every rule they feed exactly as it was.
 type alertReadings struct {
 	restarts map[string]metrics.UnitRestarts // see restartWatch.tick
+	// diskTotal is the data disk's size and staticTree the largest static
+	// tree the edge keeps (Edge.LargestStaticTree): the disk rule's line is
+	// lowered to leave room for two trees above the cold-wake floor
+	// (diskAlertFrac). Zero total leaves the configured line.
+	diskTotal  uint64
+	staticTree int64
+}
+
+// diskAlertFrac is the disk rule's line on a disk of total bytes: the
+// configured one, or lower, so the rule fires while the box still has
+// instancectl.DiskFloor free plus room for two of its largest static trees
+// (a release being extracted while the previous one is kept). The default
+// line, 90 percent, is the floor itself on any disk over 10 GiB, so on
+// 2026-11-08 annie's alert and its refused cold wakes began together.
+func diskAlertFrac(configured float64, total uint64, staticTree int64) float64 {
+	if total == 0 {
+		return configured
+	}
+	room := instancectl.DiskFloor(total) + 2*uint64(max(staticTree, 0))
+	if room >= total {
+		return 0
+	}
+	return min(configured, 1-float64(room)/float64(total))
 }
 
 // persistAlertState writes st to path as indented JSON via the repo's
@@ -932,6 +957,9 @@ func metricsLoop(execRoot string, src unitSources, owners func() map[string]metr
 	restarts := watchFile.load()
 	restartTick := func(at time.Time) alertReadings {
 		extra := alertReadings{restarts: restarts.tick(at, probes.restarts())}
+		if _, total, ok := probes.diskBytes(); ok {
+			extra.diskTotal, extra.staticTree = total, largestStaticTree()
+		}
 		if err := watchFile.save(restarts); err != nil {
 			log.Printf("agent: restart watch: save %s: %v", watchFile.path, err)
 		}

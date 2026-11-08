@@ -207,8 +207,10 @@ type Edge struct {
 	// routes are served from instead of staticStore. See localstatic.go.
 	localStaticRoot string
 	// staticLock is this process's shared hold on the static cache
-	// (sweepStaticCache): a starting edge sweeps only when it is alone.
+	// (sweepStaticCache): an edge sweeps only when it is alone. staticTrees
+	// is the process's record of that cache (static_trees.go).
 	staticLock    *os.File
+	staticTrees   *staticTrees
 	staticRecheck time.Duration
 	// staticRatchet is #253's ratchet for static pointer reads: marks under
 	// <dataDir>/pointer-digests, root's under /opt read too.
@@ -625,8 +627,11 @@ func (e *Edge) EnableStatic(store release.Store, pub ed25519.PublicKey, cacheDir
 	// Before any static handler exists: old extracted trees go if this is
 	// the only edge using the cache (static_sweep_unix.go). The lock is
 	// held, shared, for the process's life.
-	if cacheDir != "" && e.staticLock == nil {
-		e.staticLock, _ = sweepStaticCache(cacheDir)
+	if cacheDir != "" && e.staticTrees == nil {
+		e.staticTrees, _ = sweepStaticCache(cacheDir)
+		e.staticLock = e.staticTrees.lock
+		// Then again after every swap and every hour, for the process's life.
+		go e.staticTrees.run(staticSweepEvery, staticSweepSettle)
 	}
 	e.armStoreDoor()
 }
@@ -807,6 +812,11 @@ func (e *Edge) fleetAccount(fleet string) (string, bool) {
 // EnableStatic and before Reload; handlers built on the next reload use it.
 func (e *Edge) SetStaticRecheck(d time.Duration) { e.staticRecheck = d }
 
+// LargestStaticTree is the byte count of the largest extracted static tree
+// this edge keeps on disk, 0 when it serves none. The disk alert leaves
+// room for two more above the cold-wake floor (internal/host).
+func (e *Edge) LargestStaticTree() int64 { return e.staticTrees.Largest() }
+
 // staticHandlerFor builds the handler for one static route: the real serving
 // class when EnableStatic has configured it, else the pre-config 404 (the
 // route exists — and its cert can be minted — before the bytes can flow).
@@ -825,6 +835,8 @@ func (e *Edge) staticHandlerFor(rt registry.Route) http.Handler {
 	if ss, ok := h.(*staticSite); ok {
 		ss.recheck = e.staticRecheck
 		ss.ratchet = e.staticRatchet
+		ss.trees = e.staticTrees
+		e.staticTrees.register(ss)
 	}
 	return h
 }

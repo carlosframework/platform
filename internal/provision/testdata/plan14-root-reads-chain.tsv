@@ -122,3 +122,4 @@ plan14-root-reads-dr1-left-link.tsv	160744b3062d0ab9a0cb3c7be3a391ae38cf89ffe410
 plan14-root-reads-claim-source.tsv	9cdff432a5de2ffeaa147fdafd6a486c61c27a0c38f77466bddc86b149332c7d
 plan14-root-reads-region-ha-graceful-terminate-t1.tsv	3273ecae03559a8d450027f4cdf4dff24af9c54705231bc4f7c77b72582b517c
 plan14-root-reads-region-ha-graceful-terminate-t2.tsv	687cf7744aecdf8a238dcdb80562b0ef191b3e247c28851de44c01866dbeca13
+plan14-root-reads-static-sweep-periodic.tsv	3dc3f6657527133a251c028772315bdd333b04c318fbbc6d90ef5047f15408ed

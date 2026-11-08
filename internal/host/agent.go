@@ -1227,6 +1227,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		geoIPSource.Store(e.GeoIPState)
 		heldStreamsSource.Store(e.HeldStreamsForStatus)
 		geoIPAlertSource.Store(e.GeoIPAlertCode)
+		staticTreeSource.Store(e.LargestStaticTree)
 		// The layout pass reloads routing through this as soon as a move
 		// commits, instead of waiting for the 2s registry poll.
 		reload := func() { _ = e.Reload() }
@@ -4601,6 +4602,19 @@ var geoIPAlertSource atomic.Value // func(time.Time) (float64, bool)
 
 // geoIPAlertReading is the rule's reading, or nil before the edge is ready
 // (no data never fires and never clears).
+// staticTreeSource is the edge's Edge.LargestStaticTree, published once the
+// edge exists, for the disk rule's line (diskAlertFrac).
+var staticTreeSource atomic.Value // func() int64
+
+// largestStaticTree reads it, 0 before the edge is ready.
+func largestStaticTree() int64 {
+	fn, _ := staticTreeSource.Load().(func() int64)
+	if fn == nil {
+		return 0
+	}
+	return fn()
+}
+
 func geoIPAlertReading(now time.Time) *float64 {
 	fn, _ := geoIPAlertSource.Load().(func(time.Time) (float64, bool))
 	if fn == nil {

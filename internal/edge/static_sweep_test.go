@@ -9,6 +9,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // tree is a cache entry name as ensureExtracted makes it.
@@ -42,6 +43,17 @@ func seenLock(t *testing.T, cache string) {
 	}
 }
 
+// madeCurrentAt dates a tree the way pointCurrent does: its mtime is when it
+// last became an app's current tree.
+func madeCurrentAt(t *testing.T, cache, acct, app, name string, at time.Time) {
+	t.Helper()
+	if err := os.Chtimes(filepath.Join(cache, acct, app, name), at, at); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func joined(t *testing.T, dir string) string { return strings.Join(entries(t, dir), "|") }
+
 func entries(t *testing.T, dir string) []string {
 	t.Helper()
 	es, err := os.ReadDir(dir)
@@ -58,7 +70,8 @@ func entries(t *testing.T, dir string) []string {
 
 func sweep(t *testing.T, cache string) {
 	t.Helper()
-	lock, done := sweepStaticCache(cache)
+	tr, done := sweepStaticCache(cache)
+	lock := tr.lock
 	if lock == nil {
 		t.Fatal("no serving lock")
 	}
@@ -67,15 +80,16 @@ func sweep(t *testing.T, cache string) {
 }
 
 // With no other edge holding the cache, every release tree but each app's
-// current one goes, and so does the edge's own debris (a temp extraction,
+// current one and the one current before it (the newest other by mtime) goes, and so does the edge's own debris (a temp extraction,
 // an earlier sweep's leftovers) and pre-#253 bare-version trees. Anything
 // the sweep does not recognise as its own (an operator's directory, a
 // file, a link) is left alone.
-func TestStaticStartupSweepKeepsOnlyEachAppsCurrentTree(t *testing.T) {
+func TestStaticStartupSweepKeepsEachAppsCurrentAndPreviousTree(t *testing.T) {
 	cache := t.TempDir()
 	seenLock(t, cache)
-	for _, v := range []string{"v1", "v2", "v3"} {
+	for i, v := range []string{"v1", "v2", "v3"} {
 		cacheTree(t, cache, "bab", "apt", tree(v))
+		madeCurrentAt(t, cache, "bab", "apt", tree(v), time.Now().Add(time.Duration(i-10)*time.Minute))
 	}
 	pointAt(t, cache, "bab", "apt", tree("v3"))
 	cacheTree(t, cache, "bab", "apt", ".extract-123")
@@ -88,18 +102,20 @@ func TestStaticStartupSweepKeepsOnlyEachAppsCurrentTree(t *testing.T) {
 	}
 	cacheTree(t, cache, "bac", "docs", tree("v7"))
 	pointAt(t, cache, "bac", "docs", tree("v7"))
-	cacheTree(t, cache, "bac", "nolink", tree("v1")) // no current link: no tree is kept
+	cacheTree(t, cache, "bac", "nolink", tree("v1")) // no current link: the newest tree is the previous one
+	cacheTree(t, cache, "bac", "nolink", tree("v0"))
+	madeCurrentAt(t, cache, "bac", "nolink", tree("v0"), time.Now().Add(-time.Hour))
 
 	sweep(t, cache)
 
-	if got, want := entries(t, filepath.Join(cache, "bab", "apt")), []string{"backup 2026", "current", "note.txt", "v0.5.0-1", tree("v3")}; strings.Join(got, "|") != strings.Join(want, "|") {
+	if got, want := entries(t, filepath.Join(cache, "bab", "apt")), []string{"backup 2026", "current", "note.txt", "v0.5.0-1", tree("v2"), tree("v3")}; strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Errorf("bab/apt = %v, want %v", got, want)
 	}
 	if got, want := entries(t, filepath.Join(cache, "bac", "docs")), []string{"current", tree("v7")}; strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Errorf("bac/docs = %v, want %v", got, want)
 	}
-	if got := entries(t, filepath.Join(cache, "bac", "nolink")); len(got) != 0 {
-		t.Errorf("bac/nolink = %v, want empty", got)
+	if got := joined(t, filepath.Join(cache, "bac", "nolink")); got != tree("v1") {
+		t.Errorf("bac/nolink = %v, want only the newest tree", got)
 	}
 	if got := entries(t, filepath.Join(cache, "Not An Account", "apt")); len(got) != 1 {
 		t.Errorf("an invalid account's directory was entered: %v", got)
@@ -116,11 +132,13 @@ func TestStaticStartupSweepNeverTakesAReleaseForDebris(t *testing.T) {
 	cacheTree(t, cache, "bab", "a", tree(".sweep-x-1"))
 	pointAt(t, cache, "bab", "a", tree(".sweep-x-1"))
 	cacheTree(t, cache, "bab", "b", tree(".extract-9"))
+	madeCurrentAt(t, cache, "bab", "b", tree(".extract-9"), time.Now().Add(-time.Hour))
+	cacheTree(t, cache, "bab", "b", tree("v1")) // the previous tree
 	cacheTree(t, cache, "bab", "b", tree("v2"))
 	pointAt(t, cache, "bab", "b", tree("v2"))
 
-	lock, done := sweepStaticCache(cache)
-	defer lock.Close()
+	tr, done := sweepStaticCache(cache)
+	defer tr.lock.Close()
 	// Before the background removal ends, the non-current release is
 	// already gone from its own name: nothing can select it.
 	if _, err := os.Stat(filepath.Join(cache, "bab", "b", tree(".extract-9"))); !os.IsNotExist(err) {
@@ -130,7 +148,7 @@ func TestStaticStartupSweepNeverTakesAReleaseForDebris(t *testing.T) {
 	if got := entries(t, filepath.Join(cache, "bab", "a")); strings.Join(got, "|") != tree(".sweep-x-1")+"|current" {
 		t.Errorf("bab/a = %v, want the current release kept", got)
 	}
-	if got := entries(t, filepath.Join(cache, "bab", "b")); strings.Join(got, "|") != "current|"+tree("v2") {
+	if got := entries(t, filepath.Join(cache, "bab", "b")); strings.Join(got, "|") != "current|"+tree("v1")+"|"+tree("v2") {
 		t.Errorf("bab/b = %v", got)
 	}
 }
@@ -141,11 +159,12 @@ func TestStaticStartupSweepNeverTakesAReleaseForDebris(t *testing.T) {
 // cache is known to take it.
 func TestStaticStartupSweepFirstStartOnlyCreatesTheLock(t *testing.T) {
 	cache := t.TempDir()
+	cacheTree(t, cache, "bab", "apt", tree("v0"))
 	cacheTree(t, cache, "bab", "apt", tree("v1"))
 	cacheTree(t, cache, "bab", "apt", tree("v2"))
 	pointAt(t, cache, "bab", "apt", tree("v2"))
 	sweep(t, cache)
-	if got := entries(t, filepath.Join(cache, "bab", "apt")); len(got) != 3 {
+	if got := entries(t, filepath.Join(cache, "bab", "apt")); len(got) != 4 {
 		t.Errorf("bab/apt = %v, want nothing swept on the first lock-aware start", got)
 	}
 	if _, err := os.Stat(filepath.Join(cache, staticLockName)); err != nil {
@@ -157,6 +176,7 @@ func TestStaticStartupSweepFirstStartOnlyCreatesTheLock(t *testing.T) {
 // sweep does nothing, and still returns a shared lock for this process.
 func TestStaticStartupSweepSkipsWhileAnotherEdgeServes(t *testing.T) {
 	cache := t.TempDir()
+	cacheTree(t, cache, "bab", "apt", tree("v0"))
 	cacheTree(t, cache, "bab", "apt", tree("v1"))
 	cacheTree(t, cache, "bab", "apt", tree("v2"))
 	pointAt(t, cache, "bab", "apt", tree("v2"))
@@ -170,7 +190,7 @@ func TestStaticStartupSweepSkipsWhileAnotherEdgeServes(t *testing.T) {
 		t.Fatal(err)
 	}
 	sweep(t, cache)
-	if got := entries(t, filepath.Join(cache, "bab", "apt")); len(got) != 3 {
+	if got := entries(t, filepath.Join(cache, "bab", "apt")); len(got) != 4 {
 		t.Errorf("bab/apt = %v, want everything kept while another edge serves", got)
 	}
 }

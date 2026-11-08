@@ -17,34 +17,48 @@ import (
 
 // Every version of a static site a box served stayed extracted under
 // <cacheDir>/<acct>/<app>/ forever: annie-welding held 51 copies of the apt
-// site, 20 GB of 59 (2026-10-25). Sweeping on the serving path races the
-// handlers that pick trees (Astra review of static-sweep), so the sweep
-// runs once, at startup, before any handler exists, and only when no other
-// edge process can be serving from this cache:
+// site, 20 GB of 59 (2026-10-25). The sweep that fixed that ran only at
+// startup, before any handler existed, and annie filled to the cold-wake
+// floor again on 2026-11-08 between two restarts. A running edge now sweeps
+// too (staticTrees.run). Who may sweep is decided across processes by a
+// lock:
 //   - Every running edge holds a shared flock on staticLockName for its
 //     life. A starting edge sweeps only if it can take it exclusively.
-//   - An edge from before this change takes no lock, so the first edge to
-//     create the lock file sweeps nothing: from its next start on, every
-//     edge using the cache is known to take the lock. That rests on the
+//   - A running edge cannot ask that again without letting go of its own
+//     hold, which flock(2) does on a refused conversion (Astra review of
+//     this change). So every edge also holds a shared record lock on the
+//     file's first byte (recordLock, Linux only), taken before its startup
+//     check, and a running sweep converts that one to exclusive, which
+//     either succeeds or leaves the shared lock as it was. Only an edge
+//     whose startup check found it alone sweeps while running: an edge from
+//     before the record lock holds only the flock.
+//   - An edge from before the lock takes none, so the first edge to create
+//     the lock file never sweeps, at start or later: from the next start on,
+//     every edge using the cache is known to take the lock. That rests on the
 //     edge only running as carlos-edge.service, which systemd stops before
 //     it starts the next (Paul's ruling, 2026-10-25, on Astra round 3).
 //   - An edge that cannot hold the lock serves anyway and raises an ALERT
 //     (Paul's ruling, same day): a lock-file fault must not take static
 //     sites down, and the exposure needs a second edge starting beside it.
 //
+// Inside the process, staticTrees says what the handlers need: a sweep
+// keeps every tree a live handler serves and leaves alone an app directory
+// a handler is choosing a tree in (begin). In each app it also keeps the
+// tree current names and the previous one, the newest other tree by mtime,
+// which pointCurrent sets when a tree becomes current, and every tree a
+// request is still being answered from (staticTrees.pin).
+//
 // Only entries the edge itself made are touched, recognised by name:
 // release trees (<version>@<digest>, siteDirName), temp extractions
 // (.extract-<n>, os.MkdirTemp's) and an earlier sweep's leftovers
 // (.sweep-<name>-<n>), under account and app directories whose names are
-// valid ones. Each app keeps the tree
-// its current link names. Every other release tree is renamed to a .sweep-
-// name before the sweep returns, so no handler built after it can select
-// it (ensureExtracted then extracts a fresh, verified copy if a pointer
-// names that version), and is removed in the background with the debris.
+// valid ones. Every release tree the sweep does not keep is renamed to a
+// .sweep- name while the sweep holds the app directory, so no handler can
+// select it afterwards (ensureExtracted then extracts a fresh, verified copy
+// if a pointer names that version), and is removed with the debris.
 const staticLockName = ".edge.lock"
 
 var (
-	siteTreeName   = regexp.MustCompile(`^(.+)@[0-9a-f]{64}$`)
 	extractTmpName = regexp.MustCompile(`^\.extract-[0-9]+$`)
 	sweptName      = regexp.MustCompile(`^\.sweep-.+-[0-9]+$`)
 )
@@ -70,21 +84,23 @@ func classifyStaticEntry(name string) staticEntry {
 	return entryUnknown
 }
 
-// sweepStaticCache sweeps cacheDir if no other edge can be using it, and
-// returns this process's lock on it, held shared until the process exits
-// (nil when no lock could be held), and a channel closed once the
-// background removal is done. A lock it cannot hold is an ALERT, not a
-// refusal to serve: static sites stay up, and the only exposure is a second
-// edge starting beside this one while it serves.
-func sweepStaticCache(cacheDir string) (*os.File, <-chan struct{}) {
+// sweepStaticCache takes this process's lock on cacheDir, sweeps it if no
+// other edge can be using it, and returns the process's staticTrees (its
+// lock held shared until the process exits, nil when none could be held)
+// and a channel closed once the startup removal is done and the trees left
+// are measured. A lock it cannot hold is an ALERT, not a refusal to serve:
+// static sites stay up, and the only exposure is a second edge starting
+// beside this one while it serves.
+func sweepStaticCache(cacheDir string) (*staticTrees, <-chan struct{}) {
+	t := newStaticTrees(cacheDir)
 	done := make(chan struct{})
-	fail := func(f *os.File, err error) (*os.File, <-chan struct{}) {
+	fail := func(f *os.File, err error) (*staticTrees, <-chan struct{}) {
 		log.Printf("ALERT: edge: static cache %s: no lock held (%v): not swept, and a second edge starting beside this one could sweep trees it serves", cacheDir, err)
 		if f != nil {
 			f.Close()
 		}
-		close(done)
-		return nil, done
+		go func() { defer close(done); t.measure() }()
+		return t, done
 	}
 	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
 		return fail(nil, err)
@@ -100,69 +116,151 @@ func sweepStaticCache(cacheDir string) (*os.File, <-chan struct{}) {
 	if err != nil {
 		return fail(nil, err)
 	}
+	// Before the startup check, so a running edge's sweep sees this one
+	// from here on. It waits out a sweep in progress, which is brief.
+	recorded := recordLock(lock, true, true) == nil
 	fd := int(lock.Fd())
-	shared := func() error {
-		var err error
-		for range 5 {
-			if err = syscall.Flock(fd, syscall.LOCK_SH); err == nil {
-				return nil
-			}
-			time.Sleep(200 * time.Millisecond)
-		}
-		return err
+	measured := func() (*staticTrees, <-chan struct{}) {
+		t.lock = lock
+		go func() { defer close(done); t.measure() }()
+		return t, done
 	}
 	if first {
 		log.Printf("edge: static cache %s: first start with the lock; sweeping from the next start", cacheDir)
-		if err := shared(); err != nil {
+		if err := reshare(fd); err != nil {
 			return fail(lock, err)
 		}
-		close(done)
-		return lock, done
+		return measured()
 	}
 	if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		log.Printf("edge: static cache %s: another edge process serves from it; not swept this start", cacheDir)
-		if err := shared(); err != nil {
+		if err := reshare(fd); err != nil {
 			return fail(lock, err)
 		}
-		close(done)
-		return lock, done
+		return measured()
 	}
-	doomed := setAside(cacheDir)
-	if err := shared(); err != nil {
+	t.periodic = recorded
+	doomed := setAside(t)
+	if err := reshare(fd); err != nil {
 		return fail(lock, err)
 	}
+	t.lock = lock
 	go func() {
 		defer close(done)
-		removed := 0
-		for _, p := range doomed {
-			if err := os.RemoveAll(p); err != nil {
-				log.Printf("edge: static cache: remove %s: %v", p, err)
-				continue
-			}
-			removed++
+		if removed := removeAll(doomed); removed > 0 {
+			log.Printf("edge: static cache %s: swept %d entr(ies) at start", cacheDir, removed)
 		}
-		if removed > 0 {
-			log.Printf("edge: static cache %s: swept %d entr(ies) no app's current link names", cacheDir, removed)
-		}
+		t.measure()
 	}()
-	return lock, done
+	return t, done
+}
+
+// reshare takes (or takes back) the process's shared hold on the lock.
+func reshare(fd int) error {
+	var err error
+	for range 5 {
+		if err = syscall.Flock(fd, syscall.LOCK_SH); err == nil {
+			return nil
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	return err
+}
+
+func removeAll(doomed []string) int {
+	removed := 0
+	for _, p := range doomed {
+		if err := os.RemoveAll(p); err != nil {
+			log.Printf("edge: static cache: remove %s: %v", p, err)
+			continue
+		}
+		removed++
+	}
+	return removed
+}
+
+// sweepCache is a running edge's sweep: only while no other edge holds the
+// record lock, and only if this edge's startup check found it alone. It
+// reports how many entries it removed.
+func (t *staticTrees) sweepCache() int {
+	if t.lock == nil || !t.periodic {
+		return 0
+	}
+	if err := recordLock(t.lock, false, false); err != nil {
+		log.Printf("edge: static cache %s: another edge process serves from it; not swept (%v)", t.cacheDir, err)
+		return 0
+	}
+	doomed := setAside(t)
+	if err := recordLock(t.lock, true, false); err != nil {
+		log.Printf("ALERT: edge: static cache %s: record lock not made shared again (%v): no other edge can start a sweep check until this one exits", t.cacheDir, err)
+	}
+	return removeAll(doomed)
 }
 
 // setAside renames, in every <acct>/<app> directory, each release tree the
-// current link does not name to a .sweep- name, and returns those paths and
-// the edge's debris for removal. It touches nothing it does not recognise.
-func setAside(cacheDir string) []string {
+// sweep does not keep to a .sweep- name, and returns those paths and the
+// edge's debris for removal. It holds t.mu for each app directory, so no
+// handler can begin choosing a tree there meanwhile, and skips a directory
+// a handler is already choosing in. It touches nothing it does not
+// recognise.
+func setAside(t *staticTrees) []string {
 	var doomed []string
-	accts, err := os.ReadDir(cacheDir)
+	accts, err := os.ReadDir(t.cacheDir)
 	if err != nil {
 		return nil
 	}
 	stamp := time.Now().UnixNano()
+	app := func(appDir string) []string {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		keep, busy := t.keepLocked(appDir)
+		if busy {
+			return nil
+		}
+		cur, _ := os.Readlink(filepath.Join(appDir, "current"))
+		names, err := os.ReadDir(appDir)
+		if err != nil {
+			return nil
+		}
+		var trees, doomed []string
+		var prev string
+		var prevAt time.Time
+		for _, n := range names {
+			name := n.Name()
+			path := filepath.Join(appDir, name)
+			fi, err := os.Lstat(path)
+			if err != nil || !fi.IsDir() || name == cur {
+				continue
+			}
+			switch classifyStaticEntry(name) {
+			case entryDebris:
+				doomed = append(doomed, path)
+			case entryTree:
+				trees = append(trees, name)
+				if prev == "" || fi.ModTime().After(prevAt) {
+					prev, prevAt = name, fi.ModTime()
+				}
+			}
+		}
+		for _, name := range trees {
+			if name == prev || keep[name] {
+				continue
+			}
+			path := filepath.Join(appDir, name)
+			to := filepath.Join(appDir, fmt.Sprintf(".sweep-%s-%d", name, stamp))
+			if err := os.Rename(path, to); err != nil {
+				log.Printf("edge: static cache: set aside %s: %v", path, err)
+				continue
+			}
+			doomed = append(doomed, to)
+		}
+		return doomed
+	}
 	for _, a := range accts {
 		if !a.IsDir() || !release.ValidAccount(a.Name()) {
 			continue
 		}
-		apps, err := os.ReadDir(filepath.Join(cacheDir, a.Name()))
+		apps, err := os.ReadDir(filepath.Join(t.cacheDir, a.Name()))
 		if err != nil {
 			continue
 		}
@@ -170,34 +268,7 @@ func setAside(cacheDir string) []string {
 			if !ap.IsDir() || !release.ValidApp(ap.Name()) {
 				continue
 			}
-			appDir := filepath.Join(cacheDir, a.Name(), ap.Name())
-			cur, _ := os.Readlink(filepath.Join(appDir, "current"))
-			names, err := os.ReadDir(appDir)
-			if err != nil {
-				continue
-			}
-			for _, n := range names {
-				name := n.Name()
-				path := filepath.Join(appDir, name)
-				if name == cur {
-					continue
-				}
-				fi, err := os.Lstat(path)
-				if err != nil || !fi.IsDir() {
-					continue
-				}
-				switch classifyStaticEntry(name) {
-				case entryDebris:
-					doomed = append(doomed, path)
-				case entryTree:
-					to := filepath.Join(appDir, fmt.Sprintf(".sweep-%s-%d", name, stamp))
-					if err := os.Rename(path, to); err != nil {
-						log.Printf("edge: static cache: set aside %s: %v", path, err)
-						continue
-					}
-					doomed = append(doomed, to)
-				}
-			}
+			doomed = append(doomed, app(filepath.Join(t.cacheDir, a.Name(), ap.Name()))...)
 		}
 	}
 	return doomed

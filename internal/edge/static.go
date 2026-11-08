@@ -153,6 +153,12 @@ type staticSite struct {
 	// ratchet is #253's per-box ratchet for this process's pointer reads
 	// (Edge.staticRatchet); nil admits every verified pointer.
 	ratchet *release.DigestRatchet
+
+	// trees is the edge's record of the static cache (static_trees.go): a
+	// sweep keeps the tree serving names, and leaves the app directory alone
+	// while this handler chooses a tree there. nil records nothing.
+	trees   *staticTrees
+	serving atomic.Pointer[string]
 }
 
 // newStaticHandler builds the serving handler for one static route. The
@@ -175,6 +181,7 @@ func newStaticHandler(rt registry.Route, store release.Store, pub ed25519.Public
 
 func (s *staticSite) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	tree, err := s.currentDir(r.Context())
+	defer tree.release()
 	if err != nil {
 		// Nothing has ever resolved here, so there is no version to name:
 		// this 502 stays unstamped rather than claiming a build it isn't
@@ -219,6 +226,15 @@ type servedTree struct {
 	dir, version string
 	redirects    *redirectRules
 	headers      *headerRules
+	// unpin ends the tree's hold against the sweep (staticTrees.pin).
+	unpin func()
+}
+
+// release ends the tree's hold against the sweep, once the request is done.
+func (t servedTree) release() {
+	if t.unpin != nil {
+		t.unpin()
+	}
 }
 
 // dir is where the tree named name lives once extracted.
@@ -250,9 +266,21 @@ func (s *staticSite) appDir() string {
 // without the window in between, where a concurrent resolve could swap
 // s.version and make the header describe a different tree than the one served).
 // The tree's redirect rules come back with it for the same reason.
+//
+// The tree comes back pinned against the sweep, taken while mu is held so
+// it is one this handler still names; the caller releases it when done.
 func (s *staticSite) currentDir(ctx context.Context) (servedTree, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	tree, err := s.resolveLocked(ctx)
+	if err == nil {
+		tree.unpin = s.trees.pin(tree.dir)
+	}
+	return tree, err
+}
+
+// resolveLocked is currentDir's work. The caller holds mu.
+func (s *staticSite) resolveLocked(ctx context.Context) (servedTree, error) {
 	if s.version != "" && s.recheck > 0 && time.Since(s.checkedAt) < s.recheck {
 		// Inside the trust window: this request is answered from the cached
 		// version, and stamping that version is honest by construction — the
@@ -268,14 +296,22 @@ func (s *staticSite) currentDir(ctx context.Context) (servedTree, error) {
 		return s.stale(err)
 	}
 	if want := cp.Digest; cp.Version != s.version || (want != "" && want != s.digest) {
+		// From the check of what is on disk to the record of what is served,
+		// no sweep touches this app's directory.
+		done := s.trees.begin(s.appDir())
 		name, digest, err := s.ensureExtracted(ctx, cp.Version, want)
 		if err != nil {
+			done()
 			return s.stale(fmt.Errorf("stage %s: %w", cp.Version, err))
 		}
 		if err := s.pointCurrent(name); err != nil {
+			done()
 			return s.stale(fmt.Errorf("swap current -> %s: %w", name, err))
 		}
 		s.version, s.digest, s.name = cp.Version, digest, name
+		s.serving.Store(&name)
+		done()
+		s.trees.swapped()
 		s.redirects = s.loadRedirects(s.dir(name), cp.Version)
 		s.headers = s.loadHeaders(s.dir(name), cp.Version)
 	}
@@ -485,7 +521,12 @@ func (s *staticSite) ensureExtracted(ctx context.Context, version, want string) 
 // pointCurrent atomically swaps the app's `current` symlink to the tree named name
 // (temp symlink + rename — the same swap versions.go's PointLive uses), so
 // anything looking at the cache dir sees the version flip as one atomic step.
+//
+// The tree's mtime is set to now first: it records when the tree last
+// became current, which is how the sweep tells the previous tree.
 func (s *staticSite) pointCurrent(name string) error {
+	now := time.Now()
+	_ = os.Chtimes(s.dir(name), now, now)
 	link := filepath.Join(s.appDir(), "current")
 	tmp := link + ".tmp"
 	_ = os.Remove(tmp) // a leftover from a crashed swap
