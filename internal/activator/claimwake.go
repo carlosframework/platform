@@ -399,6 +399,14 @@ func (a *Service) doClaimWake(ctx context.Context, e *actEntry) (*wokenInstance,
 // can shrink it.
 var claimStartBackoff = time.Second
 
+// claimBackoffTimer starts one of startAdmitted's waits between starts and
+// returns its fire channel and its stop. Production is a real time.Timer; a
+// var so a test can record the waits asked for instead of sleeping them.
+var claimBackoffTimer = func(d time.Duration) (<-chan time.Time, func() bool) {
+	timer := time.NewTimer(d)
+	return timer.C, timer.Stop
+}
+
 func (a *Service) startAdmitted(ctx context.Context, e *actEntry, admitted hostclaim.Observed, policy startPolicy) (result error) {
 	r := a.cfg.Claims
 	if !a.cfg.HostWrites.Enabled || r == nil || r.Read == nil || r.Prepare == nil || e == nil || admitted.Host != e.host || policy.MaxStarts < 1 || policy.MaxStarts > 5 || policy.Window <= 0 || policy.Window > 30*time.Second {
@@ -706,13 +714,13 @@ func (a *Service) startAdmitted(ctx context.Context, e *actEntry, admitted hostc
 			if policy.Probe && !budget.opened.IsZero() {
 				waitCtx, cancelWait = context.WithDeadline(ctx, budget.opened.Add(policy.Window))
 			}
-			timer := time.NewTimer(claimStartBackoff << attempt)
+			fired, stopTimer := claimBackoffTimer(claimStartBackoff << attempt)
 			select {
 			case <-waitCtx.Done():
-				timer.Stop()
+				stopTimer()
 				cancelWait()
 				return budget.result(waitCtx.Err())
-			case <-timer.C:
+			case <-fired:
 				cancelWait()
 			}
 		}

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"os/exec"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -34,6 +35,30 @@ type loopRun struct {
 	mu       sync.Mutex
 	reserved []time.Time
 	failed   int
+	// events is the loop's order of starts and backoff waits, as "start"
+	// and "wait <d>"; waits are logged only under recordClaimBackoff.
+	events []string
+}
+
+func (r *loopRun) log(event string) {
+	r.mu.Lock()
+	r.events = append(r.events, event)
+	r.mu.Unlock()
+}
+
+// recordClaimBackoff replaces startAdmitted's backoff timer for one test:
+// each wait asked for is logged on run and fires at once, so the schedule
+// is read exactly, with no real time in it.
+func recordClaimBackoff(t *testing.T, run *loopRun) {
+	t.Helper()
+	old := claimBackoffTimer
+	claimBackoffTimer = func(d time.Duration) (<-chan time.Time, func() bool) {
+		run.log("wait " + d.String())
+		fired := make(chan time.Time, 1)
+		fired <- time.Now()
+		return fired, func() bool { return false }
+	}
+	t.Cleanup(func() { claimBackoffTimer = old })
 }
 
 func (r *loopRun) starts() []time.Time {
@@ -44,7 +69,11 @@ func (r *loopRun) starts() []time.Time {
 
 func driveLoop(t *testing.T, policy startPolicy) (*loopRun, error) {
 	t.Helper()
-	run := &loopRun{}
+	return driveLoopWith(t, &loopRun{}, policy)
+}
+
+func driveLoopWith(t *testing.T, run *loopRun, policy startPolicy) (*loopRun, error) {
+	t.Helper()
 	obs := hostclaim.Observed{Host: "x.example", ETag: "one", Claim: &hostclaim.Claim{Holder: &hostclaim.Holder{Location: "instances/x.example/inc", Session: 1, Generation: "one"}, Op: hostclaim.Op{Kind: "landing", ID: "op", Phase: "probing", Exec: "box"}}}
 	work, _ := (hostwrite.Config{}).Select(t.Context(), obs.Host, "spawn")
 	a := &Service{cfg: Config{HostWrites: hostwrite.Config{Enabled: true}, Claims: &ClaimRuntime{Box: "box", Read: func(context.Context, string) (hostclaim.Observed, error) { return obs, nil }, Prepare: func(context.Context, registry.Route, hostclaim.Observed, startPolicy) (ClaimStart, error) {
@@ -63,6 +92,7 @@ func driveLoop(t *testing.T, policy startPolicy) (*loopRun, error) {
 			Reserve: func(context.Context, int) error {
 				run.mu.Lock()
 				run.reserved = append(run.reserved, time.Now())
+				run.events = append(run.events, "start")
 				run.mu.Unlock()
 				return nil
 			},
@@ -76,37 +106,41 @@ func driveLoop(t *testing.T, policy startPolicy) (*loopRun, error) {
 	return run, a.startAdmitted(t.Context(), &actEntry{host: obs.Host}, obs, policy)
 }
 
-// Five starts, then the loop gives up, with the delay between starts
-// doubling: 1, 2, 4 and 8 seconds. The loop's backoff is time.NewTimer
-// inline (claimwake.go), with no clock or sleeper to substitute, so this
-// reads real time. It runs on a quarter of the production base
-// (claimStartBackoff), so 0.25, 0.5, 1 and 2 s, each delay checked to
-// within 200 ms, which keeps every step apart from its neighbours: the
-// doubling is what is proven, on 3.75 s of waiting rather than 15.
+// Five starts, then the loop gives up, with the wait between starts
+// doubling: 1, 2, 4 and 8 seconds, the production schedule. The backoff
+// timer is recorded rather than slept (recordClaimBackoff), so each wait
+// is checked exactly, in its place between two starts, with no real time
+// to drift on a loaded machine (discussion 662).
 func TestStartAdmittedLoopStopsAfterFiveStartsWithDoublingBackoff(t *testing.T) {
 	if claimStartBackoff != time.Second {
 		t.Fatalf("claimStartBackoff = %v: the production schedule is 1, 2, 4, 8 s", claimStartBackoff)
 	}
-	base := 250 * time.Millisecond
-	shrinkClaimStartBackoff(t, base)
-	run, err := driveLoop(t, startPolicy{MaxStarts: 5, Window: 30 * time.Second, Deadline: time.Now().Add(time.Hour), Probe: true})
+	run := &loopRun{}
+	recordClaimBackoff(t, run)
+	_, err := driveLoopWith(t, run, startPolicy{MaxStarts: 5, Window: 30 * time.Second, Deadline: time.Now().Add(time.Hour), Probe: true})
 	if !errors.Is(err, ErrClaimIsolationUnavailable) || errors.Is(err, ErrAttemptOver) {
 		t.Fatalf("the last start's refusal should end the loop: %v", err)
 	}
-	at := run.starts()
-	if len(at) != 5 || run.failed != 5 {
-		t.Fatalf("starts=%d failed=%d, want 5 and 5", len(at), run.failed)
+	if n := len(run.starts()); n != 5 || run.failed != 5 {
+		t.Fatalf("starts=%d failed=%d, want 5 and 5", n, run.failed)
 	}
-	for i, want := range []time.Duration{base, 2 * base, 4 * base, 8 * base} {
-		if gap := at[i+1].Sub(at[i]); gap < want || gap > want+200*time.Millisecond {
-			t.Errorf("delay before start %d = %v, want %v", i+2, gap, want)
-		}
+	want := []string{"start", "wait 1s", "start", "wait 2s", "start", "wait 4s", "start", "wait 8s", "start"}
+	run.mu.Lock()
+	got := append([]string(nil), run.events...)
+	run.mu.Unlock()
+	if !slices.Equal(got, want) {
+		t.Fatalf("loop = %q, want %q", got, want)
 	}
 }
 
 // The cut deadline ends the attempt while it waits between starts: one
-// start, then ErrAttemptOver at the deadline, not after the 1 s backoff.
+// start, then ErrAttemptOver at the deadline, not when the backoff fires.
+// This one runs the real timer, since a real wait being cut is what it
+// proves. The backoff is stretched to 30 s so the bound can be generous:
+// ending within 10 s of a deadline 300 ms out is only possible if the
+// deadline, not the timer, ended the wait.
 func TestStartAdmittedLoopCutDeadlineEndsTheBackoffWait(t *testing.T) {
+	shrinkClaimStartBackoff(t, 30*time.Second)
 	deadline := time.Now().Add(300 * time.Millisecond)
 	run, err := driveLoop(t, startPolicy{MaxStarts: 5, Window: 30 * time.Second, Deadline: deadline, Probe: true})
 	if !errors.Is(err, ErrAttemptOver) {
@@ -115,7 +149,7 @@ func TestStartAdmittedLoopCutDeadlineEndsTheBackoffWait(t *testing.T) {
 	if n := len(run.starts()); n != 1 {
 		t.Fatalf("starts=%d, want 1", n)
 	}
-	if late := time.Since(deadline); late > 500*time.Millisecond {
+	if late := time.Since(deadline); late > 10*time.Second {
 		t.Fatalf("the attempt ended %v after the deadline", late)
 	}
 }
