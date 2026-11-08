@@ -114,6 +114,7 @@ type Activator interface {
 // its backend. The host→backend map is swapped atomically, so reloads and
 // zero-downtime deploys never drop a live connection.
 type Edge struct {
+	shutdownStarted  func(time.Time)
 	haIngress        atomic.Pointer[haIngressLookup]
 	haIngressBlocked atomic.Pointer[map[string]bool]
 	// ReplicaProbe is configured before the first syncReplicaProbes call.
@@ -4634,7 +4635,7 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 			}
 		}()
 		<-stop
-		e.closeTenantAdmission()
+		e.beginShutdown()
 		log.Printf("edge: draining and shutting down")
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -4834,7 +4835,7 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	// accepting and drain in-flight HTTP before exiting. Proxied WebSockets are
 	// hijacked (not drained); they reconnect through the new edge.
 	<-stop
-	e.closeTenantAdmission()
+	e.beginShutdown()
 	log.Printf("edge: draining and shutting down")
 	if e.closeDoor != nil {
 		e.closeDoor()

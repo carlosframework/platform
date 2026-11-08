@@ -9,7 +9,12 @@ Description=carlos edge (TLS terminator, host router, activator, release adoptio
 # requirements: an edge that starts without them would start unprotected,
 # so it does not start at all.
 Requires=data-instances.mount run-carlos-instances.mount run-carlos-logs.mount
-After=network-online.target data-instances.mount run-carlos-instances.mount run-carlos-logs.mount
+# systemd stops units in reverse start order. Keep root control, its socket
+# and D-Bus available until the edge has stopped: their RPCs and reads prove
+# termination before HA leases can be released (region HA T1/DR-4).
+After=network-online.target data-instances.mount run-carlos-instances.mount run-carlos-logs.mount carlos-instance-control.socket carlos-instance-control.service dbus.service
+# Control's start probe needs the edge's cgroup. Let the agent's first
+# request socket-activate control after the edge starts (region HA T1/DR-4).
 Wants=network-online.target
 
 [Service]
@@ -22,6 +27,9 @@ ExecStart=/opt/carlos/carlos agent
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=1
+# Allow stop proofs and HA release to finish before systemd's forced kill;
+# this is the process-stop backstop, not a release guarantee (region HA T1/DR-4).
+TimeoutStopSec=120
 
 # --- hardening (ported from lchat-router.service; see Eleven's
 # docs/instance-router.md § Hardening) ---

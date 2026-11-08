@@ -491,6 +491,7 @@ type actEntry struct {
 	haRecovery        *haLeaseLoss
 	haRefused         chan struct{}
 	haReleasing       bool
+	haReleased        bool
 	haAcquireUntil    time.Time
 	duty              bool
 	statelessPrepared *statelessPreparation
@@ -6140,6 +6141,11 @@ func (a *Service) Shutdown(ctx context.Context) {
 	// Proofs that start or run from here end with this budget too
 	// (legacyRunGone, #292): none may outlive Shutdown.
 	a.shutdownCtx = ctx
+	var shutdownEntries []*actEntry
+	for _, e := range a.entries {
+		shutdownEntries = append(shutdownEntries, e)
+	}
+	defer a.logHAUnreleasedAtExit(shutdownEntries)
 	sweepStop, sweepDone := a.sweepStop, a.sweepDone
 	var discoveries []chan struct{}
 	for _, l := range a.haLoss.hosts {
@@ -6154,7 +6160,7 @@ func (a *Service) Shutdown(ctx context.Context) {
 	// already past that check rather than letting the stop below wait it out.
 	// The wait is right for a Bounce or an idle sleep — no deadline, and
 	// letting the exec finish is tidier — but a shutdown has a deadline it
-	// does not control: systemd's TimeoutStopSec is 90s by default, and
+	// does not control: the agent unit's TimeoutStopSec is 120s, and
 	// workerSpawnTimeout alone is 2 minutes. An agent that blocks on one
 	// host's bucket materialize gets SIGKILLed mid-shutdown, which strands
 	// leases and sockets for EVERY host on the box — far worse than
@@ -6295,6 +6301,29 @@ func (a *Service) Shutdown(ctx context.Context) {
 			a.logUnresolvedAtExit()
 			return
 		}
+	}
+}
+
+func (a *Service) logHAUnreleasedAtExit(entries []*actEntry) {
+	a.mu.Lock()
+	var unresolved []string
+	for _, e := range entries {
+		if _, ha := haEntryRep(e); !ha || e.haReleased {
+			continue
+		}
+		state := "waking"
+		switch e.state {
+		case actAwake:
+			state = "awake"
+		case actStopping:
+			state = "stopping"
+		}
+		unresolved = append(unresolved, fmt.Sprintf("activator: shutdown: %s: HA lease not released (%s); it frees at expiry", e.host, state))
+	}
+	a.mu.Unlock()
+	slices.Sort(unresolved)
+	for _, line := range unresolved {
+		log.Print(line)
 	}
 }
 

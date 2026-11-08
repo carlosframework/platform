@@ -1123,7 +1123,9 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 	// The ready hook fires synchronously before listening, so
 	// tunnelLoop is handed off to its own goroutine rather than called here —
 	// calling it directly would block the front door forever.
+	var shutdownDeadline time.Time
 	edgeOpts := append([]edge.RunOption{
+		edge.WithShutdownStarted(func(at time.Time) { shutdownDeadline = at.Add(agentShutdownBudget) }),
 		// Certificate issuance is a deployment-global duty, so it runs where
 		// the housekeeper runs (housekeeper.go). The gate goes DOWN into the
 		// edge as a func — this package imports internal/edge and never the
@@ -1289,14 +1291,16 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 
 	admission.Close()
 	if departureLife != nil {
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		stopBase, stopBaseCancel := context.WithDeadline(context.Background(), shutdownDeadline)
+		stopCtx, stopCancel := context.WithTimeout(stopBase, 5*time.Second)
 		if err := departureLife.Stop(stopCtx); err != nil {
 			log.Printf("ha_departure_stop code=deadline")
 		}
 		stopCancel()
+		stopBaseCancel()
 	}
 	var seedErr error
-	shutdownCtx, shutdownCancel, seedErr = joinAgentShutdown(seedCtx, seedCancel, seedServer, cancelStartup, startupDone, dutiesDone)
+	shutdownCtx, shutdownCancel, seedErr = joinAgentShutdown(shutdownDeadline, seedCtx, seedCancel, seedServer, cancelStartup, startupDone, dutiesDone)
 	if seedErr != nil {
 		safeClaimClose = false
 		log.Printf("Files seed failed: %s.", seedErr)

@@ -1,6 +1,6 @@
 # Region HA without claims: N-box regions behind a load balancer
 
-Design, 2026-10-26, **rev 6.3** (§23 B10 addendum, 2026-11-05): rev 6 APPROVED by Paul on 2026-10-26, plus his ruling N-HA7 the same day (a scope ruling, not a redesign: §2.1, §8.4, §13, §19). Astra rounds 1 to 3 are complete, and the review budget is spent (AGENTS.md, stopping rules). Branch `design-region-ha-no-claims`, cut from `origin/main` at ddf3b929. Nothing here is built.
+Design, 2026-10-26, **rev 6.4** (§9.9 T1/DR-4, 2026-11-08): rev 6 APPROVED by Paul on 2026-10-26, plus his ruling N-HA7 the same day (a scope ruling, not a redesign: §2.1, §8.4, §13, §19). Astra rounds 1 to 3 are complete, and the review budget is spent (AGENTS.md, stopping rules). Branch `design-region-ha-no-claims`, cut from `origin/main` at ddf3b929. Nothing here is built.
 
 This spec supersedes every claim-dependent part of "Region HA, spec 2: two-box regions" (`2026-10-15-region-ha-two-box-regions-design.md`, rev 21, cited **S2 §n**) and of spec 1 (`2026-10-04-region-ha-box-placement-design.md`, cited **S1 §n**). §16 lists what it reuses from S2, plan 2a (6834659c) and plan 2b (b1118925), and the removals this series owns. Line citations are to this worktree unless they name a module path.
 
@@ -11,6 +11,7 @@ This spec supersedes every claim-dependent part of "Region HA, spec 2: two-box r
 - **Rev 5** applied round 3 (`docs/superpowers/notes/reviews/ASTRA-FINDINGS-region-ha-no-claims-r3.md`, 11ad7337, **astra-3.N**) directly, with Paul's approval of 2026-10-26.
 - **Rev 6** is a scope cut Paul approved on 2026-10-26. Duty handoff drew a P1 in all three rounds, so the duty-file transfer protocol is deleted, not fixed again (stopping rule 2). Duties stay in local registries, as today. One scan-and-import moves them when a box leaves (§7.4).
 - **Rev 6.2** adds the approved N-HA14 serialized operator ASG Standby maintenance exception to §12.1 (Paul, 2026-11-01).
+- **Rev 6.4** records T1/DR-4 planned termination: shutdown ordering, release budgets and the real-terminate witness (§9.9, 2026-11-08).
 
 Under stopping rule 2, the families I2, I3 and I4 drew findings two rounds running. I2 and I4 are now stated as invariants, enforced in one place and checked by the simulation (§3.1). I3 drew a P1 in all three rounds, so rev 6 cuts its transfer protocol and restates I3 over the scan alone.
 
@@ -463,6 +464,82 @@ These are estimates; dev measures each one (§21).
 - **A hang just after first service** (astra-1.9 r2). The launch lifecycle hook (§12.1) keeps a booting box out of service until it is healthy, so the group's health-check grace is only 60 s. A box that hangs right after its first service is replaced within the same bound, plus at most that minute.
 - **A box that has lost S3** waits for the alarm and the runbook (§9.5).
 - **A graceful termination** needs no takeover: the shutdown sleeps every instance and writes markers (`activator.go:5186-5194`).
+
+### 9.9 Planned termination
+
+T1/DR-4 makes a planned shutdown write a release marker when stop proofs,
+final durability and marker publication finish within the shutdown budget.
+The baseline could stop instance-control and D-Bus in parallel with the edge.
+With generations enabled, the required `StopGen` proof then failed and release
+was never reached. Separately, release's independent budgets could outlast
+the agent's 60 s wait, leaving release abandoned at process exit.
+
+`carlos-edge.service` now has `After=carlos-instance-control.socket
+carlos-instance-control.service dbus.service` and `TimeoutStopSec=120`.
+The 120 s timeout applies to every box's edge, whether or not it runs HA.
+Reverse stop ordering keeps those active dependencies available until the
+edge stops. There is no `Wants=` on control: its start probe needs the edge's
+cgroup, so the agent socket-activates it after the edge starts. Starting
+control first in run `20261108T034728-f08de2` left the box not ready for five
+minutes. Control has `After=nftables.service` for startup hairpin recovery.
+Instance templates retain `BindsTo=` and `After=carlos-edge.service`, stopping
+before the edge; reversing that order would put blocking `systemctl stop`
+behind the edge's own stop job.
+
+The agent sets its deadline to receipt of SIGTERM + 90 s, before admission
+closure and HTTP drain. Existing shorter waits remain. For the effective
+shutdown deadline D, release uses these cutoffs:
+
+| Phase | Cutoff | Existing cap |
+|---|---|---|
+| Files `Final` | D - 40 s | 2 min |
+| Replica `Finish` | D - 10 s | 30 s |
+| Marker PUT | D | 10 s |
+
+Each phase gets the smaller of its cap and the time to its cutoff, floored
+at 1 s. Outside shutdown the existing caps apply. Contexts are cooperative;
+admission closure, publisher/sweeper joins and local release-record work can
+overrun D. The 120 s systemd timeout is the process-stop backstop, not a
+marker guarantee.
+
+The single-writer rule holds on timeout too: no marker until every host
+writer is proven stopped, the publisher is joined, and `Final` and `Finish`
+have returned. Bounded completion with a durability error can produce an
+unclean marker. A stuck finalizer produces no marker; takeover still needs
+lease expiry plus owner termination proof (§9.4 unchanged). A deadline is
+never proof that storage writes have stopped.
+
+`TestRootHATerminateRelease` (`internal/host/haterminate_rootrunner_linux_test.go`)
+uses the real agent, embedded units, systemd poweroff and EC2
+`TerminateInstances`. Lease S3 is a loopback fixture whose writes are mirrored
+to real S3 off-box; this is not a real-S3 lease latency measurement.
+The ledger records these UTC timelines on 2026-11-08:
+
+- Baseline main, run `20261108T033846-e40376`: no marker; control stopped at
+  +4.6 s, before the edge, and the stop RPC failed with broken pipe.
+- Fixed `a434b157`, run `20261108T040905-1fa711`, acceptance PASS:
+  terminate at 04:11:02.207; generation stop at 04:11:04.770; edge SIGTERM at
+  04:11:05.292; clean release logged at 04:11:05.446; edge stopped at
+  04:11:05.456; control stopped at 04:11:05.471. The mirrored clean marker
+  arrived +3.21 s after `TerminateInstances`.
+- Earlier fixed run `20261108T035758-9ef70e` had a clean marker at +3.13 s,
+  but was INVALID because the observer lost the journal/unit-stop evidence.
+
+No ASG termination lifecycle hook is used (T1/DR-4 ruling). Revisit it only
+if EC2 cuts OS shutdown short; the witness did not show that. Cancellation
+and joining of Litestream work remains open as G2 F-A. Control now has
+`Restart=on-failure` and `RestartSec=1`: with the edge ordered after control,
+a socket-activated start of a dead control queues behind the edge's stop
+job and stalls the agent's shutdown proofs. Restarting on failure keeps
+control available. If control still cannot run, shutdown cannot prove
+termination and writes no marker. That failure remains safe.
+
+On group members, the hairpin drop-in's `ExecStop` runs
+`systemctl start carlos-hairpin-reset.service` before the edge receives
+SIGTERM. The reset service has `TimeoutStartSec=70`, and this stop command
+counts against the edge's `TimeoutStopSec=120`. The witness does not cover
+this group-member path. A dev group-member terminate check after release
+will close that coverage gap.
 
 ## 10. Load balancer health
 

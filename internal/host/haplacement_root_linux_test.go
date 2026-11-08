@@ -116,6 +116,10 @@ func TestColdPlacementRootGuardArm(t *testing.T) {
 }
 
 func TestColdPlacementRootAgent(t *testing.T) {
+	if os.Getenv("COLD_ROOT_MODE") == "terminate" {
+		terminateRootAgent(t)
+		return
+	}
 	ref := os.Getenv("COLD_ROOT_BOX")
 	if ref == "" {
 		t.Skip("installed edge child payload")
@@ -593,9 +597,13 @@ type coldRootHarness struct {
 	sophieEndpoint  string
 }
 
-func newColdRootHarness(t *testing.T, mode string) *coldRootHarness {
+func newColdRootHarness(t *testing.T, mode string, wrapS3 ...func(http.Handler) http.Handler) *coldRootHarness {
 	egressRootPrereqs(t)
 	uid, gid := generationRunnerRegistryUser(t)
+	deploymentDir := lifecycleHome + "/deployment"
+	if mode == "terminate" {
+		deploymentDir = "/data/terminate-deployment"
+	}
 	for _, path := range []string{lifecycleHome, "/data", "/opt/carlos", "/run/carlos", "/run/carlos-control", "/etc/carlos", "/var/lib/carlos-claims", "/var/lib/carlos-release"} {
 		lifecycleCheck(t, "exclusive root "+path, os.Mkdir(path, 0755))
 		t.Cleanup(func() { lifecycleCheck(t, "remove owned root "+path, os.RemoveAll(path)) })
@@ -613,12 +621,12 @@ func newColdRootHarness(t *testing.T, mode string) *coldRootHarness {
 		t.Logf("root fixture journal:\n%s", out)
 	})
 	lifecycleCheck(t, "private root authority", os.Chmod("/var/lib/carlos-claims", 0700))
-	for _, path := range []string{lifecycleHome + "/deployment", "/data/.instances", "/data/instances", "/run/carlos/.instances", "/run/carlos/instances", "/run/carlos/.logs", "/run/carlos/logs", "/opt/carlos/versions"} {
+	for _, path := range []string{deploymentDir, "/data/.instances", "/data/instances", "/run/carlos/.instances", "/run/carlos/instances", "/run/carlos/.logs", "/run/carlos/logs", "/opt/carlos/versions"} {
 		lifecycleCheck(t, "tree", os.MkdirAll(path, 0755))
 	}
 	// openServiceRegistry creates the database as carlos. Match bootstrap and
 	// the lifecycle fixture before that first open, not only after staging.
-	for _, path := range []string{lifecycleHome, lifecycleHome + "/deployment", "/data", "/data/.instances", "/data/instances", "/run/carlos", "/run/carlos/.instances", "/run/carlos/instances", "/run/carlos/.logs", "/run/carlos/logs"} {
+	for _, path := range []string{lifecycleHome, deploymentDir, "/data", "/data/.instances", "/data/instances", "/run/carlos", "/run/carlos/.instances", "/run/carlos/instances", "/run/carlos/.logs", "/run/carlos/logs"} {
 		lifecycleCheck(t, "bootstrap service owner "+path, os.Chown(path, uid, gid))
 	}
 	for _, path := range []string{"/data/.instances", "/data/instances", "/run/carlos/.logs", "/run/carlos/logs"} {
@@ -628,6 +636,9 @@ func newColdRootHarness(t *testing.T, mode string) *coldRootHarness {
 	model.AddBucket("data")
 	s3, _ := leasetest.NewS3Server(model)
 	var s3Handler http.Handler = lifecycleS3(s3, model)
+	for _, wrap := range wrapS3 {
+		s3Handler = wrap(s3Handler)
+	}
 	if mode == "competing" {
 		s3Handler = coldRootRaceS3(s3Handler)
 	}
@@ -637,12 +648,13 @@ func newColdRootHarness(t *testing.T, mode string) *coldRootHarness {
 	t.Cleanup(receiverServer.Close)
 	t.Cleanup(server.Close)
 	lifecycleEnvironment(t, server.URL)
+	t.Setenv("CARLOS_DEPLOYMENT_DIR", deploymentDir)
 	t.Setenv("CARLOS_HOST_CLAIM", "")
 	t.Setenv("CARLOS_REGION_HA", "true")
 	t.Setenv("AWS_REGION", "eu-west-1")
 	t.Setenv("AWS_DEFAULT_REGION", "eu-west-1")
 	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, ed25519.SeedSize))
-	store := release.NewDirStore(lifecycleHome + "/deployment")
+	store := release.NewDirStore(deploymentDir)
 	identity := handoverRecoveryIdentity(t, hostbox.Actor{Box: "box", Enrollment: strings.Repeat("a", 32), Revision: 1, Binding: "1", Region: "ie", FleetHomeRegion: "ie", ControlBucket: "deployment"})
 	identity.HomeRegion = "ie"
 	actor, err := identity.Verify(t.Context())
@@ -693,7 +705,11 @@ func newColdRootHarness(t *testing.T, mode string) *coldRootHarness {
 		out, err := exec.Command("systemctl", args...).CombinedOutput()
 		return string(out), err
 	}
-	for _, name := range []string{"carlos-edge.service", "carlos-instance-probe.service"} {
+	units := []string{"carlos-edge.service", "carlos-instance-probe.service"}
+	if mode == "terminate" {
+		units = append(units, "carlos-instance-gen@.service")
+	}
+	for _, name := range units {
 		raw, err := unitsFS.ReadFile("units/" + name)
 		lifecycleCheck(t, "production unit", err)
 		path := filepath.Join("/etc/systemd/system", name)
@@ -709,7 +725,7 @@ func newColdRootHarness(t *testing.T, mode string) *coldRootHarness {
 	coldRootCertificate(t, store, caFile)
 	_, err = store.Put(t.Context(), "control/edge-mesh-key", []byte(strings.Repeat("a", 64)), "")
 	lifecycleCheck(t, "mesh key", err)
-	env := map[string]string{"COLD_ROOT_SHARED": lifecycleHome, "RHASIM_MUTATE": os.Getenv("RHASIM_MUTATE"), "COLD_ROOT_MODE": mode, "COLD_ROOT_BOX": "leo", "COLD_ROOT_HTTPS": "127.0.0.1:443", "PLAN14_LIFECYCLE_GUARD": "1", "CARLOS_HOST_CLAIM": "", "CARLOS_REGION_HA": "true", "CARLOS_HIBERNATE_BUCKET": "data", "CARLOS_HIBERNATE_REGION": "eu-west-1", "CARLOS_HIBERNATE_PREFIX": "instances", "CARLOS_DATA_DIR": "/data", "CARLOS_OPT_DIR": "/opt/carlos", "CARLOS_DEPLOYMENT_DIR": lifecycleHome + "/deployment", "CARLOS_DEPLOYMENT_BUCKET": actor.ControlBucket, "CARLOS_RELEASE_PUBKEY": base64.StdEncoding.EncodeToString(key.Public().(ed25519.PublicKey)), "CARLOS_SECRETS_KEY": secret, "CARLOS_S3_ENDPOINT": activationS3Fixture(t, store), "COLD_ROOT_DATA_ENDPOINT": server.URL, "AWS_ACCESS_KEY_ID": "test-key", "AWS_SECRET_ACCESS_KEY": "test-secret", "AWS_EC2_METADATA_DISABLED": "true", "AWS_CONFIG_FILE": "/nonexistent", "AWS_SHARED_CREDENTIALS_FILE": "/nonexistent", "AWS_REGION": "eu-west-1", "SSL_CERT_FILE": caFile, "TMPDIR": "/run/carlos", "PATH": os.Getenv("PATH")}
+	env := map[string]string{"COLD_ROOT_SHARED": lifecycleHome, "RHASIM_MUTATE": os.Getenv("RHASIM_MUTATE"), "COLD_ROOT_MODE": mode, "COLD_ROOT_BOX": "leo", "COLD_ROOT_HTTPS": "127.0.0.1:443", "PLAN14_LIFECYCLE_GUARD": "1", "CARLOS_HOST_CLAIM": "", "CARLOS_REGION_HA": "true", "CARLOS_HIBERNATE_BUCKET": "data", "CARLOS_HIBERNATE_REGION": "eu-west-1", "CARLOS_HIBERNATE_PREFIX": "instances", "CARLOS_DATA_DIR": "/data", "CARLOS_OPT_DIR": "/opt/carlos", "CARLOS_DEPLOYMENT_DIR": deploymentDir, "CARLOS_DEPLOYMENT_BUCKET": actor.ControlBucket, "CARLOS_RELEASE_PUBKEY": base64.StdEncoding.EncodeToString(key.Public().(ed25519.PublicKey)), "CARLOS_SECRETS_KEY": secret, "CARLOS_S3_ENDPOINT": activationS3Fixture(t, store), "COLD_ROOT_DATA_ENDPOINT": server.URL, "AWS_ACCESS_KEY_ID": "test-key", "AWS_SECRET_ACCESS_KEY": "test-secret", "AWS_EC2_METADATA_DISABLED": "true", "AWS_CONFIG_FILE": "/nonexistent", "AWS_SHARED_CREDENTIALS_FILE": "/nonexistent", "AWS_REGION": "eu-west-1", "SSL_CERT_FILE": caFile, "TMPDIR": "/run/carlos", "PATH": os.Getenv("PATH")}
 	var lines []string
 	for name, value := range env {
 		lines = append(lines, name+"="+value)
@@ -745,6 +761,17 @@ func newColdRootHarness(t *testing.T, mode string) *coldRootHarness {
 	lifecycleCheck(t, "stage signed app", err)
 	lifecycleCheck(t, "point live", release.PointLive("/opt/carlos", lifecycleHost, "bab", "v1", "lifecycle"))
 	lifecycleCheck(t, "point sibling live", release.PointLive("/opt/carlos", lifecycleSibling, "bab", "v1", "lifecycle"))
+	if mode == "terminate" {
+		for _, host := range []string{lifecycleHost, lifecycleSibling} {
+			lifecycleCheck(t, "install managed fixture build", release.MaterializeHost(t.Context(), reg, store, key.Public().(ed25519.PublicKey), "/opt/carlos", "/data", host))
+			row, err := reg.Get(host)
+			lifecycleCheck(t, "installed fixture row", err)
+			if row == nil || row.Version != "v1" {
+				t.Fatalf("fixture build was not adopted: %+v", row)
+			}
+		}
+	}
+
 	if mode == "departure-sidecar" {
 		lifecycleCheck(t, "point sidecar live", release.PointLive("/opt/carlos", departureSidecarHost, "bab", "v1", "lifecycle"))
 	}
@@ -797,7 +824,7 @@ func newColdRootHarness(t *testing.T, mode string) *coldRootHarness {
 	if strings.HasPrefix(mode, "departure-") {
 		departureRootIdentities(t, store)
 	}
-	lifecycleCheck(t, "fault publication owner", filepath.Walk(lifecycleHome+"/deployment/control", func(path string, _ os.FileInfo, err error) error {
+	lifecycleCheck(t, "fault publication owner", filepath.Walk(deploymentDir+"/control", func(path string, _ os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
@@ -816,6 +843,11 @@ func newColdRootHarness(t *testing.T, mode string) *coldRootHarness {
 	lifecycleCheck(t, "scenario environment", os.WriteFile("/etc/carlos/host.env", []byte(strings.Join(envLines, "\n")+"\n"), 0600))
 	out, err = ctl("start", "carlos-edge.service")
 	lifecycleCheck(t, out, err)
+	if mode == "terminate" {
+		f := &coldRootHarness{t: t, model: model, store: store, reg: reg, ctl: ctl, env: env}
+		f.waitLeo()
+		return f
+	}
 	ingress := "/data/cold-sophie"
 	lifecycleCheck(t, "ingress dir", os.Mkdir(ingress, 0755))
 	lifecycleCheck(t, "ingress owner", os.Chown(ingress, uid, gid))

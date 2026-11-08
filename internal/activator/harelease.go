@@ -34,6 +34,9 @@ const (
 	haFinalFilesBudget = 2 * time.Minute
 	haFinalSyncBudget  = 30 * time.Second
 	haMarkerBudget     = 10 * time.Second
+
+	haShutdownSyncReserve   = 30 * time.Second
+	haShutdownMarkerReserve = 10 * time.Second
 )
 
 // haReleaser is the backend half of an HA release (ExecBackend's;
@@ -186,7 +189,7 @@ func (a *Service) releaseHAClean(ctx context.Context, e *actEntry) error {
 	if f != nil {
 		// A budget of its own: a large tree's final read must not eat the
 		// final sync's.
-		fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), haFinalFilesBudget)
+		fctx, cancel := a.haReleaseContext(ctx, haFinalFilesBudget, haShutdownSyncReserve+haShutdownMarkerReserve)
 		gen, complete, ferr = f.Final(fctx)
 		cancel()
 		files = f.baseline()
@@ -194,7 +197,7 @@ func (a *Service) releaseHAClean(ctx context.Context, e *actEntry) error {
 	// The final sync's budget starts now, never before the files publish:
 	// a long one must not leave it a spent context, and the database's
 	// last writes unsynced.
-	sctx, scancel := context.WithTimeout(context.WithoutCancel(ctx), haFinalSyncBudget)
+	sctx, scancel := a.haReleaseContext(ctx, haFinalSyncBudget, haShutdownMarkerReserve)
 	txid, finErr := hr.Finish(sctx)
 	scancel()
 	m := hb.haReleaseBase(rt)
@@ -209,7 +212,7 @@ func (a *Service) releaseHAClean(ctx context.Context, e *actEntry) error {
 	}
 	// The marker's PUT gets its own budget too, as Close's release does:
 	// a final sync that ran long must not leave it a dead context.
-	mctx, mcancel := context.WithTimeout(context.WithoutCancel(ctx), haMarkerBudget)
+	mctx, mcancel := a.haReleaseContext(ctx, haMarkerBudget, 0)
 	a.mu.Lock()
 	if haUnexpectedLoss(e, servingError(e)) {
 		a.latchHALossLocked(e)
@@ -220,6 +223,9 @@ func (a *Service) releaseHAClean(ctx context.Context, e *actEntry) error {
 	merr := hr.ReleaseMarker(mctx, m)
 	mcancel()
 	if merr == nil {
+		a.mu.Lock()
+		e.haReleased = true
+		a.mu.Unlock()
 		a.rememberDutyRelease(ctx, rt, m)
 		log.Printf("activator: %s: released with a marker (clean %v, txid %d, files %s)", rt.Host, m.Clean, txid, gen)
 	}
@@ -230,6 +236,28 @@ func (a *Service) releaseHAClean(ctx context.Context, e *actEntry) error {
 		finErr = fmt.Errorf("final sync: %w", finErr)
 	}
 	return errors.Join(ferr, finErr, rerr, merr)
+}
+
+func (a *Service) haReleaseContext(ctx context.Context, cap, reserve time.Duration) (context.Context, context.CancelFunc) {
+	a.mu.Lock()
+	shutdown := a.shutdownCtx
+	shuttingDown := a.shuttingDown
+	a.mu.Unlock()
+	now := time.Now()
+	deadline := now.Add(cap)
+	if shuttingDown && shutdown != nil {
+		if d, ok := shutdown.Deadline(); ok {
+			cutoff := d.Add(-reserve)
+			floor := now.Add(time.Second)
+			if cutoff.Before(floor) {
+				cutoff = floor
+			}
+			if cutoff.Before(deadline) {
+				deadline = cutoff
+			}
+		}
+	}
+	return context.WithDeadline(context.WithoutCancel(ctx), deadline)
 }
 
 // retryPendingMarkers is the sweep's retry of every owed release marker

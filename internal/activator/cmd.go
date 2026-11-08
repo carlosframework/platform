@@ -83,9 +83,9 @@ var cmdWakeBound = 60 * time.Second
 // cmdStopBound bounds finishStop's wait for a run: the start in flight
 // (cmdStartBound), the stop (DeadlineControl), the cgroup (actStopTimeout)
 // and both streams (cmdAcceptGrace + cmdDrainBound each), with room.
-// Shutdown runs inside systemd's 90 s TimeoutStopSec for the agent: a
-// settle (about 62 s) fits; a start in flight on top may not, and an agent
-// killed mid-stop leaves the lease to its TTL.
+// Shutdown runs inside the agent unit's 120 s TimeoutStopSec. A settle
+// (about 62 s) fits, but other shutdown phases share that budget. An agent
+// killed mid-stop can leave the lease without a release marker.
 const cmdStopBound = 2 * time.Minute
 
 // cmdStartBound bounds RunCmd's StartCmd, well below cmdStopBound, so a

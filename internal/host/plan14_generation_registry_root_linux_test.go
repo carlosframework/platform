@@ -5,6 +5,7 @@ package host
 import (
 	"flag"
 	"fmt"
+	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/instanceexec"
 	"github.com/carlosframework/platform/internal/version"
 	"os"
@@ -16,6 +17,7 @@ import (
 
 // The test binary must take the same private registry entrypoint as carlos.
 func TestMain(m *testing.M) {
+	cgroup.RunShimIfRequested()
 	// The installed carlos-dbread@ unit runs this binary as
 	// /opt/carlos/carlos system db-worker (dbreads_rootrunner_linux_test.go).
 	if len(os.Args) == 3 && os.Args[1] == "system" && os.Args[2] == "db-worker" {

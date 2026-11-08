@@ -481,7 +481,7 @@ func TestRunAgentStartupWiring(t *testing.T) {
 		if calleeName(call) != "joinAgentShutdown" {
 			continue
 		}
-		want := []string{"seedCtx", "seedCancel", "seedServer", "cancelStartup", "startupDone", "dutiesDone"}
+		want := []string{"shutdownDeadline", "seedCtx", "seedCancel", "seedServer", "cancelStartup", "startupDone", "dutiesDone"}
 		if len(call.Args) != len(want) {
 			t.Fatal("shutdown helper argument count", len(call.Args))
 		}
