@@ -285,6 +285,17 @@ anything.
   GOPROXY=off`; go commands may need the sandbox disabled ("read-only file
   system" from the toolchain is the tell).
 
+## Console mockups use the kit (Paul, 2026-11-08)
+
+Console mockups and new console UI are drawn in the real console, not in
+hand-rolled wireframes: start from `docs/console-mockup-kit/shell.html`
+(how: `docs/console-mockup-kit/README.md`) and build from the components in
+`docs/console-styleguide.md`, which also holds the console's house rules.
+A mockup in its own CSS looks like a prototype and is not acceptable for
+review. `TestConsoleStyleguideClassesExist` fails when the guide names a
+class the console CSS no longer defines; regenerate the shell with
+`make console-mockup-kit` when the console's CSS or header changes.
+
 ## The census: the reviewer decides (Paul, #369 2026-10-24; #280 2026-10-25 and 2026-10-26)
 
 `TestPlan14RootReadCensus` (`internal/provision`) fails when a branch

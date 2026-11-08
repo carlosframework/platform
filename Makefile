@@ -7,7 +7,7 @@ LDFLAGS := -s -w -X github.com/carlosframework/platform/internal/version.Build=$
 GOOS ?=
 GOARCH ?=
 
-.PHONY: test build build-console fmt census-card census-propose
+.PHONY: test build build-console fmt census-card census-propose console-mockup-kit
 
 # The build gate: vet, format, tests. `.amadan/ci.d/10-gate` runs this same
 # target, so what CI checks and what you check are one definition.
@@ -31,6 +31,12 @@ build-console:
 
 fmt:
 	gofmt -w .
+
+# Regenerates docs/console-mockup-kit/shell.html: a signed-in console page
+# from the real templates with every stylesheet inlined and an empty
+# <main> to draw a mockup in (docs/console-mockup-kit/README.md).
+console-mockup-kit:
+	CONSOLE_MOCKUP_KIT_DIR="$(CURDIR)/docs/console-mockup-kit" go test ./internal/console/ -run '^TestConsoleMockupKit$$' -count=1
 
 # The root-read census as an approval (#369, AGENTS.md "The census"):
 # census-card prints what changed and writes nothing; census-propose writes
