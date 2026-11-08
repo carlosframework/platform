@@ -216,6 +216,10 @@ route POST /a/{sqid}/fleets/{fleet}/detach
 route POST /a/{sqid}/fleets/{fleet}/place
 route POST /a/{sqid}/fleets/{fleet}/rotate
 route POST /a/{sqid}/fleets/{fleet}/tags
+route POST /a/{sqid}/getting-started/done
+route POST /a/{sqid}/getting-started/hide
+route POST /a/{sqid}/getting-started/show
+route POST /a/{sqid}/getting-started/skip
 route POST /a/{sqid}/invite
 route POST /a/{sqid}/invite/revoke
 route POST /a/{sqid}/members/remove

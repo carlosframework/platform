@@ -7,6 +7,7 @@
 {{if .Apps}}
   <h1>Apps</h1>
 </div>
+{{template "getting_started" .}}
 <form class="app-filter" method="get" action="{{.Base}}/">
 <label for="app-filter">{{.AppListCopy.Filter}}</label>
 <input id="app-filter" name="q" type="search" value="{{.AppFilter}}" placeholder="{{.AppListCopy.FilterPlaceholder}}" autocomplete="off" aria-controls="app-lists">
@@ -67,10 +68,12 @@
 {{else}}
   <h1>Welcome to {{.ConsoleName}}</h1>
 </div>
+{{template "getting_started" .}}
 <p>The account <strong>{{.Account.Name}}</strong> is ready. No apps live here yet — claim a name below and it's yours.</p>
 {{end}}
 {{if .TrashN}}<p class="small"><a href="{{.Nav}}/trash">Trash ({{.TrashN}})</a>: deleted apps you can still
   restore, each until the date shown there.</p>{{end}}
+{{template "getting_started_show" .}}
 <p><a class="btn" href="{{.Nav}}/apps/new">Create app</a></p>
 
 <style>

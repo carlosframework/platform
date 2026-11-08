@@ -1057,6 +1057,10 @@ var claimFixtures = map[string]claimFixture{
 	"route POST /a/{sqid}/apps/{app}/star":       claimNonApp("the viewer's own bookmark in app_stars, keyed by account, person and app lifetime; reads the app row, writes nothing of the app's"),
 	"route POST /a/{sqid}/delete":                claimNonApp("deletes an account only when it holds no app: AppCount is re-checked before the step-up and DeleteAccount refuses otherwise"),
 	"route POST /a/{sqid}/errors/level":          claimNonApp("the account-level error log level (telemetry account record)"),
+	"route POST /a/{sqid}/getting-started/done":  claimNonApp("the viewer's own Getting started mark in getting_started_marks, keyed by account and person; touches no app"),
+	"route POST /a/{sqid}/getting-started/hide":  claimNonApp("the viewer's own Getting started mark in getting_started_marks, keyed by account and person; touches no app"),
+	"route POST /a/{sqid}/getting-started/show":  claimNonApp("clears the viewer's own Getting started marks in getting_started_marks; touches no app"),
+	"route POST /a/{sqid}/getting-started/skip":  claimNonApp("the viewer's own Getting started mark in getting_started_marks, keyed by account and person; touches no app"),
 	"route POST /a/{sqid}/fleets/{fleet}/detach": claimNonApp("detaches a fleet box in the registry; places no app"),
 	"route POST /a/{sqid}/fleets/{fleet}/place": {door: &claimDoor{
 		apps:  claimRefs("bab/titogo"),

@@ -668,6 +668,10 @@ var claimNonAppProbes = map[string]claimProbe{
 			return ""
 		},
 	},
+	"route POST /a/{sqid}/getting-started/hide": claimGettingStartedProbe("hide", nil, gsHidden, true),
+	"route POST /a/{sqid}/getting-started/skip": claimGettingStartedProbe("skip", []string{"step", "secrets"}, gsSecretsSkip, true),
+	"route POST /a/{sqid}/getting-started/done": claimGettingStartedProbe("done", []string{"step", "domain"}, gsDomainDone, true),
+	"route POST /a/{sqid}/getting-started/show": claimGettingStartedProbe("show", nil, gsHidden, false),
 	"route POST /a/{sqid}/errors/level": {
 		do:     claimFormReply("/a/bab/errors/level", "level", "warn"),
 		status: http.StatusSeeOther, loc: "/a/bab/settings",
@@ -1512,5 +1516,34 @@ func claimBillingProblemWorld(t *testing.T, cx *claimCase) {
 	fake.Subs["sub_old"] = testPersonalSub("sub_old", "cus_claim", "bab", "canceled", nil)
 	if _, err := cx.srv.store.OpenBillingProblem(acct.ID, "sub_old", problemUnrecognised, "census", time.Now()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// claimGettingStartedProbe drives one Getting started preference POST as the
+// owner. want says whether mark must be present afterwards; Show (want
+// false) is staged with mark already set, so its effect is the deletion.
+func claimGettingStartedProbe(action string, kv []string, mark gsMark, want bool) claimProbe {
+	form := append([]string{}, kv...)
+	return claimProbe{
+		setup: func(t *testing.T, cx *claimCase) {
+			if want {
+				return
+			}
+			if err := cx.st.SetGettingStartedMark(OpsAccountID, claimFxOwner, mark, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+		},
+		do:     claimFormReply("/a/bab/getting-started/"+action, form...),
+		status: http.StatusSeeOther, loc: "/a/bab/",
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			marks, err := cx.st.GettingStartedMarks(OpsAccountID, claimFxOwner)
+			if err != nil {
+				return err.Error()
+			}
+			if marks[mark] != want {
+				return fmt.Sprintf("getting started %s: the owner's %s mark is %v, want %v", action, mark, marks[mark], want)
+			}
+			return ""
+		},
 	}
 }

@@ -1545,6 +1545,9 @@ type Server struct {
 	// the follower check and the final record comparison, holding the app
 	// lock. Tests only.
 	retireBeforeDeleteHook func()
+	// gsBeforeCompleteHook, when set, runs on the account home between the
+	// Getting started marks read and the completion write. Tests only.
+	gsBeforeCompleteHook func()
 	// startedAt overrides when this console started (zero: the process
 	// start, processStart; tests set it), and deletions is when it last
 	// began deleting an instance or sidecar record of each app (acct + "/"
@@ -2128,6 +2131,12 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// (owners) (applist.go).
 	s.registerRoute("POST /a/{sqid}/apps/{app}/star", s.handleAppStar)
 	s.registerRoute("POST /a/{sqid}/apps/{app}/extend", s.handleAppExtend)
+	// The Getting started card's preferences (any member, the viewer's own)
+	// (gettingstarted_handlers.go).
+	s.registerRoute("POST /a/{sqid}/getting-started/hide", s.handleGettingStartedHide)
+	s.registerRoute("POST /a/{sqid}/getting-started/show", s.handleGettingStartedShow)
+	s.registerRoute("POST /a/{sqid}/getting-started/skip", s.handleGettingStartedSkip)
+	s.registerRoute("POST /a/{sqid}/getting-started/done", s.handleGettingStartedDone)
 	s.registerRoute("POST /a/{sqid}/apps/{app}/delete", s.handleAppDelete)
 	s.registerRoute("POST /a/{sqid}/apps/{app}/move", s.handleAppMoveAccount)
 	// The control-plane flag's two directions, both browser-only and both
@@ -2641,6 +2650,15 @@ type page struct {
 	// the link entirely — an empty trash is not a place worth sending anyone.
 	Trashed []TrashedAppView
 	TrashN  int
+
+	// The account home's Getting started card (gettingstarted.go), nil when
+	// it does not show; ShowGettingStarted offers the link that brings back
+	// a card the viewer hid or completed.
+	GettingStarted     *gettingStartedView
+	ShowGettingStarted bool
+	// GettingStartedCopy is the card's strings, {console} filled in, for
+	// the Show link the page offers when there is no card to carry them.
+	GettingStartedCopy gettingStartedCopy
 
 	// ExpiresAt is when a temporary app moves to the Trash; zero for a
 	// permanent one. appnav shows it with the Keep button.
@@ -4261,6 +4279,8 @@ func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
 		s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read your apps. Please try again.")
 		return
 	}
+	// live is the apps appIsLive calls live, over every app.
+	live := map[string]bool{}
 	if len(apps) > 0 {
 		views, err := s.assembleAppsNamed(r.Context(), acct.Sqid, acct.Name, apps)
 		if err != nil {
@@ -4274,6 +4294,10 @@ func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
 			row.Region = s.regionFactsFor(acct, v.App, v.routeFleet, true)
 			row.Elsewhere = elsewhereCounts(v.Routes, acct.Sqid, row.Region)
 			p.Apps = append(p.Apps, row)
+			// Over every app, before the q filter narrows the lists.
+			if appIsLive(row, v, acct.Sqid) {
+				live[v.App] = true
+			}
 		}
 		// The viewer's stars, the expiries and the q filter (applist.go).
 		if err := s.fillAppLists(&p, acct, addr, r.URL.Query().Get("q")); err != nil {
@@ -4289,6 +4313,7 @@ func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
 	} else {
 		p.TrashN = len(trashed)
 	}
+	s.fillGettingStarted(&p, acct, addr, role, live)
 	s.render(w, http.StatusOK, "apps", p)
 }
 

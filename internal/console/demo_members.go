@@ -110,6 +110,9 @@ func removeDemoHoldingMemberWrite(accountID int64, address string, cfg demo.Conf
 		if _, err := tx.Exec(`DELETE FROM app_stars WHERE account_id = ? AND address = ?`, accountID, address); err != nil {
 			return err
 		}
+		if _, err := tx.Exec(`DELETE FROM getting_started_marks WHERE account_id = ? AND address = ?`, accountID, address); err != nil {
+			return err
+		}
 		_, err = tx.Exec(`DELETE FROM memberships WHERE account_id = ? AND address = ?`, accountID, address)
 		return err
 	}

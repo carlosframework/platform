@@ -1,0 +1,69 @@
+{{define "getting_started"}}{{with .GettingStarted}}{{$c := .Copy}}
+<section class="confirm-card gs-card" id="getting-started" aria-labelledby="gs-title">
+<div class="sectionhead"><h2 id="gs-title">{{$c.Title}}</h2>
+<form method="post" action="{{$.Base}}/getting-started/hide"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button class="linkish" type="submit">{{$c.Hide}}</button></form></div>
+<ol class="gs-steps">
+{{range .Steps}}<li class="gs-step" data-gs-step="{{.Key}}" data-gs-state="{{.State}}"{{if eq .State "open"}} aria-current="step"{{end}}>
+{{if eq .State "done"}}<span class="chip chip-health-ok">{{$c.Done}}</span> <span class="gs-title">{{.Title}}</span>
+{{else if eq .State "skipped"}}<span class="chip chip-env">{{$c.Skipped}}</span> <span class="gs-title">{{.Title}}</span>
+{{else if eq .State "muted"}}<span class="gs-title small">{{.Title}}</span>
+{{else}}<strong class="gs-title">{{.Title}}</strong>
+<p>{{.Body}}</p>
+{{if .Prompt}}<div class="gs-paste"><code id="gs-prompt-{{.Key}}">{{.Prompt}}</code><button class="btn-sm btn-secondary" type="button" data-copy-target="gs-prompt-{{.Key}}" data-copy="{{$c.Copy}}" data-copied="{{$c.Copied}}" aria-live="polite" hidden>{{$c.Copy}}</button></div>{{end}}
+{{if .CLI}}<div class="gs-paste"><code id="gs-cli-{{.Key}}">{{.CLI}}</code><button class="btn-sm btn-secondary" type="button" data-copy-target="gs-cli-{{.Key}}" data-copy="{{$c.Copy}}" data-copied="{{$c.Copied}}" aria-live="polite" hidden>{{$c.Copy}}</button></div>{{end}}
+{{if or (and (eq .Key "deploy") $.GettingStarted.CanCreate) (eq .Key "secrets") (eq .Key "domain")}}<div class="gs-actions">
+{{if and (eq .Key "deploy") $.GettingStarted.CanCreate}}<a class="btn btn-sm btn-secondary" href="{{$.Nav}}/apps/new">{{$c.DeployCreate}}</a>{{end}}
+{{if and (eq .Key "domain") $.GettingStarted.IsOwner $.GettingStarted.DomainApp}}<a class="btn btn-sm btn-secondary" href="{{$.Base}}/apps/{{$.GettingStarted.DomainApp}}/settings/domains">{{$c.DomainLink}}</a>{{end}}
+{{if or (eq .Key "secrets") (eq .Key "domain")}}<form method="post" action="{{$.Base}}/getting-started/done"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="step" value="{{.Key}}"><button class="btn-sm" type="submit">{{$c.MarkDone}}</button></form>
+<form method="post" action="{{$.Base}}/getting-started/skip"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="step" value="{{.Key}}"><button class="btn-sm btn-secondary" type="submit">{{$c.Skip}}</button></form>{{end}}
+</div>{{end}}
+{{end}}</li>
+{{end}}</ol>
+</section>
+<style>
+.gs-card { margin: 1rem 0 1.5rem; }
+.gs-card .sectionhead { margin: 0; }
+.gs-card .sectionhead form { margin: 0; }
+.gs-card .sectionhead button.linkish { min-height: 40px; min-width: 40px; }
+.gs-steps { margin: 0.5rem 0 0; padding-left: 1.5rem; }
+.gs-steps > li { padding: 0.6rem 0; }
+.gs-steps > li + li { border-top: 1px solid var(--rule); }
+.gs-steps .chip { margin: 0 0.4rem 0 0; }
+.gs-steps strong.gs-title { display: block; }
+.gs-steps p { margin: 0.35rem 0 0.75rem; }
+.gs-paste { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 0.75rem; margin: 0 0 0.6rem; padding: 0.6rem; border: 1px solid var(--rule); border-radius: var(--rst-radius-sm); background: var(--rst-surface-2); }
+.gs-paste code { background: transparent; padding: 0; white-space: normal; overflow-wrap: anywhere; font-size: 0.84rem; }
+.gs-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; }
+.gs-actions form { margin: 0; }
+.gs-card .btn-sm { display: inline-flex; align-items: center; min-height: 40px; font-size: 0.85rem; }
+@media (max-width: 30rem) {
+.gs-paste { grid-template-columns: minmax(0, 1fr); }
+.gs-paste button { justify-self: start; }
+}
+</style>
+<script>
+// The card's Copy buttons: hidden until this runs, so with JavaScript off
+// the prompt is plain, selectable text and no dead button shows.
+(function () {
+  "use strict";
+  var card = document.getElementById("getting-started");
+  if (!card || !navigator.clipboard || typeof navigator.clipboard.writeText !== "function") return;
+  card.querySelectorAll("[data-copy-target]").forEach(function (copy) {
+    var command = document.getElementById(copy.dataset.copyTarget);
+    if (!command || !card.contains(command)) return;
+    copy.hidden = false;
+    var reset;
+    copy.addEventListener("click", function () {
+      navigator.clipboard.writeText(command.textContent).then(function () {
+        copy.textContent = copy.dataset.copied;
+        clearTimeout(reset);
+        reset = setTimeout(function () { copy.textContent = copy.dataset.copy; }, 2000);
+      }, function () { copy.hidden = true; });
+    });
+  });
+})();
+</script>
+{{end}}{{end}}
+
+{{define "getting_started_show"}}{{if .ShowGettingStarted}}<form class="gs-show small" method="post" action="{{.Base}}/getting-started/show"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="linkish" type="submit">{{.GettingStartedCopy.Show}}</button></form>
+<style>.gs-show { margin: 0 0 1rem; }.gs-show button.linkish { min-height: 40px; }</style>{{end}}{{end}}

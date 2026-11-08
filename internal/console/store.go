@@ -704,6 +704,10 @@ func (s *Store) migrate() error {
 	if err := s.migrateAppStars(); err != nil {
 		return err
 	}
+	// The Getting started checklist's personal marks (gettingstarted_store.go).
+	if err := s.migrateGettingStarted(); err != nil {
+		return err
+	}
 	// Plans 6b's seat count on the plan row (planmembers.go).
 	if err := s.migratePlanSeats(); err != nil {
 		return err
@@ -1559,6 +1563,9 @@ func removeMemberTx(tx *sql.Tx, accountID int64, address string) error {
 	if _, err := tx.Exec(`DELETE FROM app_stars WHERE account_id = ? AND address = ?`, accountID, address); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`DELETE FROM getting_started_marks WHERE account_id = ? AND address = ?`, accountID, address); err != nil {
+		return err
+	}
 	_, err := tx.Exec(`DELETE FROM memberships WHERE account_id = ? AND address = ?`,
 		accountID, address)
 	return err
@@ -1809,6 +1816,7 @@ func (s *Store) ReapAccount(accountID int64, now time.Time) error {
 	defer tx.Rollback()
 	for _, stmt := range []string{
 		`DELETE FROM app_stars WHERE account_id = ?`,
+		`DELETE FROM getting_started_marks WHERE account_id = ?`,
 		`DELETE FROM memberships WHERE account_id = ?`,
 		`DELETE FROM invites WHERE account_id = ?`,
 		`DELETE FROM apps WHERE account_id = ?`,

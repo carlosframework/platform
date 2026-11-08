@@ -834,6 +834,7 @@ func (s *Store) DeleteAccount(accountID int64, now time.Time) error {
 	}
 	for _, stmt := range []string{
 		`DELETE FROM app_stars WHERE account_id = ?`,
+		`DELETE FROM getting_started_marks WHERE account_id = ?`,
 		`DELETE FROM memberships WHERE account_id = ?`,
 		`DELETE FROM invites WHERE account_id = ?`,
 	} {
