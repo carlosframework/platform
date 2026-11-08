@@ -76,8 +76,17 @@ func TestMain(m *testing.M) {
 		case "instance-exit":
 			instanceexec.RunExit(os.Args[2:])
 			return
+		case "instance-stop":
+			instanceexec.RunStop(os.Args[2:])
+			return
 		case "plan14-tenant":
 			plan14InstalledTenant()
+			return
+		case instanceStopTenantArg:
+			instanceStopTenant()
+			return
+		case execStopProbeArg:
+			execStopProbe(os.Args[2:])
 			return
 		}
 	}

@@ -219,6 +219,8 @@ func main() {
 		instanceexec.RunExec(args)
 	case "instance-exit":
 		instanceexec.RunExit(args)
+	case "instance-stop":
+		instanceexec.RunStop(args)
 	case "instance-probe":
 		instanceexec.RunProbe(args)
 	case "vet":

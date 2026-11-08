@@ -18,6 +18,13 @@ After=carlos-edge.service data-instances.mount run-carlos-instances.mount run-ca
 [Service]
 Type=simple
 ExecStart=/opt/carlos/carlos instance-exec sidecar %I
+# #528 (Paul's option 2): under PrivatePIDs= systemd sometimes takes the
+# main process for "not our child", and a mixed stop then SIGKILLs it right
+# after its SIGTERM. This runs first, as root ("+": host PID namespace, so
+# $MAINPID is right): one SIGTERM to the main process through a pidfd, a
+# wait, SIGKILL at its 18 s budget. The "-" makes a binary without the verb
+# (a rollback window) fall back to the stop below, as before.
+ExecStop=-+/opt/carlos/carlos instance-stop $MAINPID
 # Runs inside the same namespace, as carlos, after this invocation's
 # processes have been signalled: leaves an ADVISORY exit record in the
 # instance's own run directory (§6.5). Not "+": the "+" prefix drops User=
@@ -38,6 +45,9 @@ Restart=no
 # TimeoutStopSec; the activator's stop budget is 20s.
 KillMode=mixed
 TimeoutStopSec=20
+# A stop that outlives TimeoutStopSec while the helper runs goes straight
+# to SIGKILL, never to a second SIGTERM.
+TimeoutStopFailureMode=kill
 # The main process is the trampoline, which stays as the namespace's init
 # and runs the app as its child (#126): it forwards the SIGTERM and exits
 # 128+n when the app dies by signal n. These are SIGHUP, SIGINT, SIGPIPE

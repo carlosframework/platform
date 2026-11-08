@@ -27,7 +27,7 @@ func agentStartDemo3WriteCensusInventory() []censusEntry {
 	for _, next := range []censusEntry{
 		{"internal/release/changeindex.go", "BumpChangeIndex", "nonrecord", "sel:Put", "857da9ea14d535d0362ab1b5878efc577e45f4bbf655a33e59baa1a40b8ff132"},
 		{"internal/console/demo_claim_moved.go", "Server.publishDemoMoved", "nonrecord", "sel:Put", "f229655ba4a335ab5c48bea6132270f1c3ab1fc1cbe1fa8c220894b860e02c74"},
-		{"main.go", "main", "key-site", "lit:instances,lit:sidecars", "10fd9b177a6bfbf46dac51134a3b1db2212c234ff9e35035c08de329bf505545"},
+		{"main.go", "main", "key-site", "lit:instances,lit:sidecars", "e55ddb4789e94b01b2d2cf001d2904cbacdfdf6cd4e5bb560ed849033db4c4cf"},
 		{"internal/provision/reconcile.go", "Reconcile", "key-site", "key:ParseRecordKey,key:RecordKey,lit:instances", "e31dcb19a6022bbaf69e69736666a2f48991db5d5bfd1c8ed5b4680f0c738ed1"},
 		{"internal/console/plancaps.go", "Server.runningThings", "key-site", "key:ParseRecordKey,key:RecordsPrefix", "5079fd758e620905ab39fdfe6b44ac1214ab155abb988b0edfa395a2a6d83aab"},
 		{"internal/console/seedfinish.go", "Server.finishSeedOnce", "key-site", "key:RecordKey", "a6b0b3fa6002e4266dda8d97338fd087b48bb405a437ce0b43f8f72a5b580772"},

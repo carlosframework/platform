@@ -3288,6 +3288,13 @@ exit record in the instance's run directory from the four variables
 systemd provides; the agent proves termination from the unit's state and
 its cgroup, not from this file.
 
+### carlos instance-stop
+
+`ExecStop=` of the run, generation and sidecar templates, run as root. It
+sends the unit's main process one SIGTERM, waits up to 18 seconds for it to
+exit, then sends SIGKILL. systemd passes it `$MAINPID`, and it signals only
+a process in the unit's own cgroup.
+
 ### carlos instance-probe
 
 The isolation probe, run under the same namespace text as the instance

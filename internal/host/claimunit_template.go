@@ -8,6 +8,7 @@ After=data-instances.mount run-carlos-instances.mount run-carlos-logs.mount
 [Service]
 Type=simple
 ExecStart=/opt/carlos/carlos instance-exec run %I
+ExecStop=-+/opt/carlos/carlos instance-stop $MAINPID
 ExecStopPost=/opt/carlos/carlos instance-exit run %I
 User=carlos
 Group=carlos
@@ -15,6 +16,7 @@ Slice=carlos-instances-%i.slice
 Restart=no
 KillMode=mixed
 TimeoutStopSec=20
+TimeoutStopFailureMode=kill
 SuccessExitStatus=129 130 141 143
 StandardOutput=file:/run/carlos/logs/%I.run.sock
 StandardError=inherit
