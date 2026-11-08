@@ -2,6 +2,7 @@ import {spawn} from 'node:child_process';
 import assert from 'node:assert/strict';
 import {writeFile} from 'node:fs/promises';
 import {captureClaim, watchClaimCSP} from './demo_claim_layout.mjs';
+import {checkClaimMotion} from './demo_claim_motion.mjs';
 
 const [binary, profile, target, screenshots, expectedError] = process.argv.slice(2);
 const chrome = spawn(binary, ['--headless', '--no-sandbox', '--disable-gpu',
@@ -58,7 +59,9 @@ try {
   if (expectedError) {
     await until('location.hash === "" && document.getElementById("claim-error")?.hidden === false');
     assert.equal(await evaluate('document.getElementById("claim-error").textContent'), expectedError);
-    assert.equal(await evaluate('document.activeElement.id'), 'claim-error');
+    assert.equal(await evaluate('document.activeElement.id'), 'claim-heading');
+    assert.equal(await evaluate('getComputedStyle(document.activeElement).outlineStyle'), 'none');
+    assert.equal(await evaluate('document.getElementById("claim-error").hasAttribute("tabindex")'), false);
     assert.deepEqual(await evaluate('window.claimCSPViolations'), []);
     const history = await call('Page.getNavigationHistory');
     assert(history.entries.every(entry => !entry.url.includes('#')));
@@ -135,6 +138,11 @@ async function runUX(scenes) {
     await call('Page.navigate',{url:scene.URL});
     await until('document.readyState === "complete" && !!document.getElementById("claim")');
     assert.equal(await evaluate('document.getElementById("claim").dataset.state'),scene.State,scene.Name);
+    if (scene.Name === 'motion') {
+      await checkClaimMotion(call, evaluate, until, screenshots, scene.URL);
+      process.stdout.write('live progress: centred rings/dots/ticks, spin, flowing path, calm breathe, zero CSP violations; 390/1280 light/dark passed\n');
+      continue;
+    }
     if (scene.Text) {
       await until('document.getElementById("claim-error").hidden === false');
       assert.equal(await evaluate('document.getElementById("claim-error").textContent'),scene.Text);
@@ -170,7 +178,7 @@ async function runUX(scenes) {
     }
     await captureClaim(call,evaluate,screenshots,scene.Name,[390,1280]);
     if (scene.Name === 'fast') await liveMotion(scene);
-    assert.equal(await evaluate(`Array.from(document.getAnimations()).some(a => a.playState === 'running' && a.animationName !== 'claim-fade')`),false,'reduced motion travels');
+    assert.equal(await evaluate(`Array.from(document.getAnimations()).some(a => a.playState === 'running' && !['claim-fade','claim-dot-breathe'].includes(a.animationName))`),false,'reduced motion travels');
     if (['email','code','one','many'].includes(scene.Name)) {
       await evaluate(`(() => {
         const form = document.querySelector('#claim form');

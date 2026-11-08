@@ -398,7 +398,7 @@ func TestDemoClaimProgressAndOutcome(t *testing.T) {
 					t.Error("current step is not marked")
 				}
 			} else {
-				if !strings.Contains(body, `<h1 id="claim-heading">example is yours</h1>`) || strings.Contains(body, demoClaimComplete) {
+				if !strings.Contains(body, `<h1 id="claim-heading" tabindex="-1">example is yours</h1>`) || strings.Contains(body, demoClaimComplete) {
 					t.Error("outcome must appear once, as the heading")
 				}
 				link := regexp.MustCompile(`<a class="btn claim-open" href="([^"]+)" rel="noreferrer">([^<]+)</a>`).FindStringSubmatch(body)

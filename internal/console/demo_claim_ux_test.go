@@ -120,7 +120,7 @@ func TestDemoClaimUXHeadless(t *testing.T) {
 	}
 	type scene struct{ Name, URL, Cookie, Session, State, Text string }
 	var scenes []scene
-	for _, name := range []string{"email", "code", "one", "many", "no-accounts", "new-account", "missing", "missing-link", "disabled", "copying", "starting", "unknown", "stopping", "aborted", "done", "fast", "expired", "kept", "taken-down", "invalid"} {
+	for _, name := range []string{"email", "code", "one", "many", "no-accounts", "new-account", "missing", "missing-link", "disabled", "copying", "starting", "unknown", "stopping", "aborted", "done", "fast", "motion", "expired", "kept", "taken-down", "invalid"} {
 		s, _, b := claimSigninFixture(t)
 		s.consoleMail = &fakeConsoleMail{ready: true}
 		state := "proof"
@@ -129,7 +129,7 @@ func TestDemoClaimUXHeadless(t *testing.T) {
 				t.Fatal(w.Code)
 			}
 		}
-		phase := map[string]string{"copying": "copying", "starting": "verifying", "unknown": "future-phase", "stopping": "aborting", "aborted": "aborted", "done": "done", "fast": "copying"}[name]
+		phase := map[string]string{"copying": "copying", "starting": "verifying", "unknown": "future-phase", "stopping": "aborting", "aborted": "aborted", "done": "done", "fast": "copying", "motion": "future-phase"}[name]
 		if phase != "" || name == "one" || name == "many" || name == "no-accounts" {
 			b.login("shop@example.com", MethodEmail, true)
 			role := RoleOwner
@@ -191,6 +191,22 @@ func TestDemoClaimUXHeadless(t *testing.T) {
 		}
 		fast := name == "fast"
 		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if name == "motion" && r.Method == http.MethodPost && r.URL.Path == "/__test_claim_phase" {
+				phase := r.URL.Query().Get("phase")
+				switch phase {
+				case "future-phase", "copying", "verifying", "aborting":
+				default:
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				if _, err := s.store.db.Exec(`UPDATE demo_claim_ops SET phase=?`, phase); err != nil {
+					t.Error(err)
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
 			if fast && r.URL.Path == "/demo/claim" && r.URL.Query().Has("replay") {
 				if _, err := s.store.db.Exec(`UPDATE demo_claim_ops SET phase='copying'`); err != nil {
 					t.Error(err)

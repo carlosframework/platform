@@ -259,7 +259,9 @@
     const error = document.getElementById("claim-error");
     error.textContent = messages.get(reason) || copy.failed;
     error.hidden = false;
-    error.focus();
+    // The heading takes focus (tabindex=-1); the message is announced by its
+    // alert role, and plain text never shows a focus ring.
+    heading.focus();
   };
   const visible = paint().then(() => wait(minimum));
   fetch(kept ? "/demo/claim/kept" : "/demo/claim/intent", {

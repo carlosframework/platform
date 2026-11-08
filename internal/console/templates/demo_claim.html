@@ -15,6 +15,7 @@
 #claim .claim-card { display: flex; align-items: flex-start; gap: 0.75rem; border: 1px solid var(--rule); border-radius: var(--rst-radius-sm); padding: 1rem; margin: 0 0 0.65rem; cursor: pointer; }
 #claim .claim-card:has(:checked) { background: var(--accent-soft); border-color: var(--accent); }
 #claim .claim-card:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+#claim [tabindex="-1"]:focus { outline: none; }
 #claim .claim-card:has(:disabled) { color: var(--muted); background: var(--rst-surface-2); cursor: not-allowed; }
 #claim .claim-card input { flex: none; width: 1.1rem; height: 1.1rem; margin-top: 0.25rem; accent-color: var(--accent); }
 #claim .claim-card strong, #claim .claim-card .claim-detail { display: block; }
@@ -76,7 +77,8 @@
 #claim .claim-transit > span:not(.claim-track) { display: grid; place-items: center; height: 3.25rem; border: 1px dashed var(--muted); border-radius: 12px; }
 #claim .claim-transit svg { width: 24px; height: 24px; }
 #claim .claim-transit .claim-home { color: white; background: var(--rst-accent-fill); border-style: solid; }
-#claim .claim-track { position: relative; height: 2px; border-top: 2px dashed var(--rule); }
+#claim .claim-track { position: relative; height: 2px; background: repeating-linear-gradient(90deg, var(--rule) 0 6px, transparent 6px 12px); background-size: 12px 2px; }
+#claim [data-stage="1"] .claim-track, #claim [data-stage="2"] .claim-track { background-image: repeating-linear-gradient(90deg, var(--accent) 0 6px, transparent 6px 12px); animation: claim-flow .8s linear infinite; }
 #claim .claim-track i { position: absolute; top: -5px; left: 0; width: 7px; height: 7px; border-radius: 2px; background: var(--accent); opacity: 0; }
 #claim [data-stage="1"] .claim-track i { animation: claim-travel 1.8s ease-in-out infinite; }
 #claim .claim-track i:nth-child(2) { animation-delay: .25s; }
@@ -85,11 +87,13 @@
 #claim .claim-steps { list-style: none; padding: 0; }
 #claim .claim-steps li { position: relative; min-height: 3rem; padding: 0 0 1.5rem 2.5rem; }
 #claim .claim-step-detail { display: block; font-weight: 400; font-size: .95rem; margin-top: .25rem; }
-#claim .claim-node { position: absolute; left: 0; top: 0; width: 26px; height: 26px; border: 2px solid var(--muted); border-radius: 50%; display: grid; place-items: center; }
-#claim .claim-node svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; opacity: 0; }
-#claim [aria-current=step] .claim-node { border-color: var(--accent); }
-#claim [aria-current=step] .claim-node::before { content: ""; position: absolute; inset: -2px; border: 2px solid transparent; border-top-color: var(--accent); border-radius: 50%; animation: claim-spin .7s linear infinite; }
-#claim [aria-current=step] .claim-node::after { content: ""; position: absolute; inset: 7px; background: var(--accent); border-radius: 50%; }
+#claim .claim-node { position: absolute; left: 0; top: 0; box-sizing: border-box; width: 26px; height: 26px; border: 2px solid var(--muted); border-radius: 50%; }
+#claim .claim-node::before { content: ""; position: absolute; inset: -2px; box-sizing: border-box; width: 26px; height: 26px; border: 2px solid transparent; border-radius: 50%; transform-origin: center; }
+#claim .claim-node::after { content: ""; position: absolute; inset: 0; margin: auto; width: 8px; height: 8px; background: var(--accent); border-radius: 50%; opacity: 0; }
+#claim .claim-node svg { position: absolute; inset: 0; margin: auto; width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; opacity: 0; }
+#claim [aria-current=step] .claim-node { border-color: var(--accent-soft); }
+#claim [aria-current=step] .claim-node::before { border-top-color: var(--accent); border-right-color: var(--accent); animation: claim-spin .9s linear infinite; }
+#claim [aria-current=step] .claim-node::after { animation: claim-dot-breathe 1.2s ease-in-out infinite; }
 #claim .claim-steps .is-done .claim-node { color: var(--claim-good); border-color: var(--claim-good); }
 #claim .claim-steps .is-done svg { opacity: 1; }
 #claim .claim-steps .is-failed { color: var(--claim-warn); }
@@ -121,6 +125,8 @@
 #claim.is-celebrating .claim-tick { stroke-dasharray: 20; animation: claim-tick .45s ease-out .55s both; }
 #claim.is-celebrating #claim-finished { animation: claim-fade .5s ease .8s both; }
 @keyframes claim-spin { to { transform: rotate(1turn); } }
+@keyframes claim-flow { to { background-position: 12px 0; } }
+@keyframes claim-dot-breathe { 0%,100% { opacity: 1; } 50% { opacity: .4; } }
 @keyframes claim-travel { 0% { left: 0; opacity: 0; } 20%,80% { opacity: 1; } 100% { left: 100%; opacity: 0; } }
 @keyframes claim-breathe { 50% { box-shadow: 0 0 0 6px var(--accent-soft); } }
 @keyframes claim-wipe-in { from { clip-path: inset(0 100% 0 0); } to { clip-path: inset(0); } }
@@ -130,6 +136,9 @@
 @keyframes claim-burst { 0% { opacity: 1; transform: rotate(var(--a)) translateX(6px) scale(.4); } 70% { opacity: 1; } 100% { opacity: 0; transform: rotate(var(--a)) translateX(var(--d)) rotate(90deg); } }
 @media (prefers-reduced-motion: reduce) {
  #claim *, #claim *::before, #claim *::after { animation: none !important; transition: none !important; }
+ #claim [aria-current=step] .claim-node { border-color: var(--accent); }
+ #claim [aria-current=step] .claim-node::before { border-color: transparent; }
+ #claim [aria-current=step] .claim-node::after { animation: claim-dot-breathe 2s ease-in-out infinite !important; }
  #claim .claim-track i, #claim .claim-burst, #claim.is-celebrating .claim-address .claim-old { display: none; }
  #claim.is-celebrating #claim-finished { animation: claim-fade .2s ease both !important; }
 }
@@ -145,13 +154,13 @@
 <span class="claim-life"><svg class="claim-clock" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path class="claim-hands" d="M8 4v4l3 2"/><path class="claim-tick" d="M4 8l3 3 5-6"/></svg><time class="claim-old" datetime="{{.EndTime}}" title="{{.EndTime}}"><span aria-hidden="true">{{.TimeLeft}}</span><span class="claim-sr-only">{{.TimeLeftAccessible}}</span></time><span class="claim-new">{{.Copy.done}}</span></span></div>
 <span class="claim-burst" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>
 </div>{{end}}
-<h1 id="claim-heading">{{if eq .State "claimed"}}{{.Copy.completeHeading}}{{else if or (eq .State "stopping") (eq .State "aborted")}}{{.Copy.failureHeading}}{{else if .EmailPending}}{{.Copy.codeHeading}}{{else if and .Address (gt .Eligible 1)}}{{.Copy.accountsHeading}}{{else if eq .State "proof"}}{{.Copy.heading}}{{else}}{{.Copy.title}}{{end}}</h1>
+<h1 id="claim-heading" tabindex="-1">{{if eq .State "claimed"}}{{.Copy.completeHeading}}{{else if or (eq .State "stopping") (eq .State "aborted")}}{{.Copy.failureHeading}}{{else if .EmailPending}}{{.Copy.codeHeading}}{{else if and .Address (gt .Eligible 1)}}{{.Copy.accountsHeading}}{{else if eq .State "proof"}}{{.Copy.heading}}{{else}}{{.Copy.title}}{{end}}</h1>
 {{if .Error}}<p role="alert">{{.Error}}</p><p><a href="/demo/claim">{{.Copy.back}}</a></p>{{end}}
 {{if eq .State "no_accounts"}}<p>{{.Copy.identity}} <strong>{{.Address}}</strong></p><p>{{.Copy.noAccounts}}</p>
 <fieldset class="claim-unavailable"><legend>{{.Copy.accountsLabel}}</legend>{{range .Accounts}}{{template "claim_card" .}}{{end}}</fieldset>{{end}}
 <input type="hidden" name="nonce" value="{{.Nonce}}">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
-<p id="claim-error" role="alert" tabindex="-1" hidden></p>
+<p id="claim-error" role="alert" hidden></p>
 <p id="claim-opening" role="status"{{if ne .State "missing"}} hidden{{end}}><span class="claim-spinner" aria-hidden="true"></span>{{.Copy.opening}}</p>{{if eq .State "missing"}}<p id="claim-missing" hidden>{{.Copy.missing}}</p>{{end}}
 <div id="claim-expired-next" hidden><p>{{.Copy.newDemo}}</p><div class="claim-paste"><code id="claim-new-demo">{{.Copy.newDemoLine}}</code><button class="btn-sm btn-secondary" type="button" data-copy-target="claim-new-demo" data-copy="{{.Copy.copy}}" data-copied="{{.Copy.copied}}" hidden>{{.Copy.copy}}</button></div></div>
 <p id="claim-kept-next" hidden><a href="/?next=%2Fdemo%2Fclaim">{{.Copy.consoleSignin}}</a></p>
