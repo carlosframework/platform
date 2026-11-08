@@ -24,6 +24,9 @@ import (
 
 var errDepartureScope = errors.New("ha_departure_scope_invalid")
 
+// departuresPerStep bounds the scan passes one step runs (DR-5).
+const departuresPerStep = 8
+
 type LocalPolicy struct {
 	Scope   hadeparture.Scope
 	Pools   []string
@@ -474,8 +477,28 @@ func (c *Controller) step(ctx context.Context) error {
 		}
 	}
 	if c.cfg.NewReader != nil {
-		_, err := c.ScanPass(ctx)
-		return err
+		// DR-5: scan every due departure in this step (at most
+		// departuresPerStep), so departures never take turns across steps.
+		// Each pass reserves its departure first, so the loop advances.
+		// One departure's error does not hold the others. A pass that
+		// reserved its departure (even one that then waits, say for
+		// inventory) moves its next attempt; a pass that did not reserve
+		// (not admitted) leaves the same row due, and the loop stops.
+		var errs error
+		var last registry.HADeparture
+		for i := range departuresPerStep {
+			due, err := c.cfg.Registry.PendingDepartures(ctx, c.now(), 1)
+			if err != nil || len(due) == 0 || ctx.Err() != nil {
+				return errors.Join(errs, err)
+			}
+			if i > 0 && due[0].ID == last.ID && due[0].NextAttempt.Equal(last.NextAttempt) {
+				break
+			}
+			last = due[0]
+			_, err = c.ScanPass(ctx)
+			errs = errors.Join(errs, err)
+		}
+		return errs
 	}
 	pending, err := c.cfg.Registry.PendingDepartures(ctx, c.now(), 1)
 	if err != nil {

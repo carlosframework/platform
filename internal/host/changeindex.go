@@ -193,16 +193,21 @@ func recordViewBackstop(ctx context.Context, v *provision.RecordView, due *atomi
 // Three start times cover every departure observed before those rounds began.
 // Keeping only those times bounds memory even when another path abandons or
 // acknowledges a departure. A new controller does not reset the process budget.
+// A request inside the 60 s spacing is kept and started when the spacing ends
+// (DR-5), so departure evidence arriving just after a round still gets one;
+// the spacing and the three-round limit are unchanged.
 type inventoryNudger struct {
 	mu      sync.Mutex
 	wake    chan struct{}
 	now     func() time.Time
+	after   func(time.Duration, func())
 	starts  [3]time.Time
 	pending time.Time
+	armed   bool
 }
 
 func newInventoryNudger(now func() time.Time) *inventoryNudger {
-	return &inventoryNudger{wake: make(chan struct{}, 1), now: now}
+	return &inventoryNudger{wake: make(chan struct{}, 1), now: now, after: func(d time.Duration, f func()) { time.AfterFunc(d, f) }}
 }
 
 var departureInventoryNudges = newInventoryNudger(time.Now)
@@ -211,19 +216,48 @@ func (n *inventoryNudger) eligible(observed, now time.Time) bool {
 	return now.After(observed) && !n.starts[0].After(observed) && (n.starts[2].IsZero() || now.Sub(n.starts[2]) >= time.Minute)
 }
 
+// spaced reports a request refused only by the 60 s spacing.
+func (n *inventoryNudger) spaced(observed, now time.Time) bool {
+	return now.After(observed) && !n.starts[0].After(observed) && !n.starts[2].IsZero() && now.Sub(n.starts[2]) < time.Minute
+}
+
+func (n *inventoryNudger) signal() {
+	select {
+	case n.wake <- struct{}{}:
+	default:
+	}
+}
+
+// deferLocked arms one timer for the end of the spacing. Callers hold mu.
+func (n *inventoryNudger) deferLocked(now time.Time) {
+	if n.armed {
+		return
+	}
+	n.armed = true
+	n.after(n.starts[2].Add(time.Minute).Sub(now), func() {
+		n.mu.Lock()
+		n.armed = false
+		n.mu.Unlock()
+		n.signal()
+	})
+}
+
 func (n *inventoryNudger) request(observed time.Time) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if !n.eligible(observed, n.now()) {
+	now := n.now()
+	eligible := n.eligible(observed, now)
+	if !eligible && !n.spaced(observed, now) {
 		return
 	}
 	if observed.After(n.pending) {
 		n.pending = observed
 	}
-	select {
-	case n.wake <- struct{}{}:
-	default:
+	if eligible {
+		n.signal()
+		return
 	}
+	n.deferLocked(now)
 }
 
 func (n *inventoryNudger) begin() bool {
@@ -231,10 +265,18 @@ func (n *inventoryNudger) begin() bool {
 	defer n.mu.Unlock()
 	now := n.now()
 	observed := n.pending
-	n.pending = time.Time{}
-	if observed.IsZero() || !n.eligible(observed, now) {
+	if observed.IsZero() {
 		return false
 	}
+	if !n.eligible(observed, now) {
+		if n.spaced(observed, now) {
+			n.deferLocked(now)
+			return false
+		}
+		n.pending = time.Time{}
+		return false
+	}
+	n.pending = time.Time{}
 	n.starts[0], n.starts[1], n.starts[2] = n.starts[1], n.starts[2], now
 	return true
 }

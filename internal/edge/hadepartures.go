@@ -28,6 +28,8 @@ func (m *homeMap) departureView() DepartureView {
 		_ = json.Unmarshal(f.Generation, &gen)
 		at, _ := time.Parse(time.RFC3339Nano, gen)
 		o := hadeparture.BoxObservation{Box: hadeparture.Box{Ref: f.Box, Scope: hadeparture.Scope{CloudRegion: f.Region, Placement: f.Placement, DataBucket: f.DataBucket, SecretsKeyFP: f.SecretsKeyFP}}, Known: true, PlacementNull: f.placementNull, EdgesKey: key, EdgesETag: f.etag, Generation: gen, PublishedAt: at}
+		pools, known := f.ServedPools.Pools()
+		o.ServedPools, o.PoolsKnown = hadeparture.EncodePools(pools), known
 		if f.Box == m.self {
 			v.Self = o
 		} else {

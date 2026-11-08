@@ -1,6 +1,6 @@
 # Region HA without claims: N-box regions behind a load balancer
 
-Design, 2026-10-26, **rev 6.4** (§9.9 T1/DR-4, 2026-11-08): rev 6 APPROVED by Paul on 2026-10-26, plus his ruling N-HA7 the same day (a scope ruling, not a redesign: §2.1, §8.4, §13, §19). Astra rounds 1 to 3 are complete, and the review budget is spent (AGENTS.md, stopping rules). Branch `design-region-ha-no-claims`, cut from `origin/main` at ddf3b929. Nothing here is built.
+Design, 2026-10-26, **rev 6.5** (§7.5 DR-5, 2026-11-08): rev 6 APPROVED by Paul on 2026-10-26, plus his ruling N-HA7 the same day (a scope ruling, not a redesign: §2.1, §8.4, §13, §19). Astra rounds 1 to 3 are complete, and the review budget is spent (AGENTS.md, stopping rules). Branch `design-region-ha-no-claims`, cut from `origin/main` at ddf3b929. Nothing here is built.
 
 This spec supersedes every claim-dependent part of "Region HA, spec 2: two-box regions" (`2026-10-15-region-ha-two-box-regions-design.md`, rev 21, cited **S2 §n**) and of spec 1 (`2026-10-04-region-ha-box-placement-design.md`, cited **S1 §n**). §16 lists what it reuses from S2, plan 2a (6834659c) and plan 2b (b1118925), and the removals this series owns. Line citations are to this worktree unless they name a module path.
 
@@ -12,6 +12,7 @@ This spec supersedes every claim-dependent part of "Region HA, spec 2: two-box r
 - **Rev 6** is a scope cut Paul approved on 2026-10-26. Duty handoff drew a P1 in all three rounds, so the duty-file transfer protocol is deleted, not fixed again (stopping rule 2). Duties stay in local registries, as today. One scan-and-import moves them when a box leaves (§7.4).
 - **Rev 6.2** adds the approved N-HA14 serialized operator ASG Standby maintenance exception to §12.1 (Paul, 2026-11-01).
 - **Rev 6.4** records T1/DR-4 planned termination: shutdown ordering, release budgets and the real-terminate witness (§9.9, 2026-11-08).
+- **Rev 6.5** records DR-5: a departure finishes when no surviving box serves a departed box's pool, and departures finish within 3 minutes of proof (§7.5, 2026-11-08).
 
 Under stopping rule 2, the families I2, I3 and I4 drew findings two rounds running. I2 and I4 are now stated as invariants, enforced in one place and checked by the simulation (§3.1). I3 drew a P1 in all three rounds, so rev 6 cuts its transfer protocol and restates I3 over the scan alone.
 
@@ -335,6 +336,34 @@ No duty files exist, and nothing is published for transfer. The wake state (time
 - A scanner that dies part way leaves the dead box's edges file in place, so the next confirmation repeats the scan. A drain scan repeats on the next fold while `drained: true` is still published.
 
 **What can be lost.** A timer registered in the last second before a crash, before its wake state synced. The edges files' existing due entries for cross-box wake routing stay as they are, but failover does not depend on them.
+
+### 7.5 A pool nobody serves any more (DR-5)
+
+**The fault.** Dev rehearsal N6 (2026-11-08) destroyed the whole UK group. The fixed box dennis serves no named pool. Both members' departures were proven, but g-428c05c1 was the last releaser of both pool `ha` locks. §7.4 finishes a departure only when every host whose lock names the dead box is adopted or superseded. dennis may not adopt a pool `ha` host, and no other box could, so the departure never finished. Its edges file and status snapshot stayed, and the scan paged every retry. Flagship has the same shape: a US group plus the fixed box adi with no HA pool. Any switch-off or aborted bring-up would leave the same residue.
+
+**The rule.** A host whose lock names the departed box is **unserved** when all of these hold, and the scanning box then records it as discharged without importing it:
+1. The lock is a release marker naming the departed box, clean or not, or a held lock whose expiry the scanning box has seen pass. The scan already waits for expiry before any adoption (§9.4); it waits the same way here.
+2. The scanning box could adopt the host if it served the host's pool: same placement, an HA record with a lifetime, an instance or a sidecar whose placement rule this box meets, and this box is not denied. Every other refusal keeps blocking, as today.
+3. No box that could adopt it remains. The scanning box's departure view is complete, and every box in it with the same region, placement, data bucket and secrets key fingerprint either publishes known `served_pools` without the host's pool, or is a group member with a departure enrolled in this box's journal (its termination is proven). Only a group reference can be proven gone: it names one instance forever. A fixed reference is reused by its replacement, which an earlier incarnation's proof says nothing about, so a fixed box that serves or may serve the pool always keeps the departure blocked, including when the departing box is itself fixed (Astra DR-5 R1 P1). A box whose `served_pools` is missing or malformed counts as a possible server, so it keeps the departure blocked.
+
+An unserved discharge holds only while the rule does. One finalization gate, immediately before the conditional edges delete and after every other step of the finalize, rechecks every unserved host against the box's current view and policy; one that no longer qualifies sends the departure back to a fresh walk before anything is deleted (Astra DR-5 R2 and R3 P1, ruling option A by agent manager 8a3d302). The residual window, a server whose edges file the view has not folded yet, is the publication race below: the view lags publication by up to a fold period, so no local check can close it, and its outcome is the accepted one. An unserved host gets no import, and its lock is not touched. The departure then finishes as §9.3 says: edges file, index, status snapshot (DR-2) and queue message. The scan logs one diagnostic per host (`ha_departure_unserved`). It sends no page, because the operator removed the pool's last server.
+
+**Who finalizes.** Every HA box that enrolled the departure, as today; no new role. The departure controller already runs on every HA box, holds the termination proof and does the scan. Finalizing is idempotent: the deletes are conditional, and a box that finds the edges file gone moves on. The deployment housekeeper was considered and rejected. It is one elected fixed box and would add a dependency to every departure for a case the scan rule covers. A fixed-box-only rule was rejected too: a surviving member that does not serve the pool is in the same position as dennis.
+
+**Prerequisite: a fixed box that finishes departures.** The rule runs only on a box whose termination recovery is running. A fixed box needs, in `host.env`: `CARLOS_REGION_HA=1`; `CARLOS_TERMINATION_QUEUE_URL` (the region's terminations queue, same account and region as the box); `CARLOS_DEPLOYMENT_BUCKET`; `CARLOS_HIBERNATE_BUCKET` and `CARLOS_HIBERNATE_REGION` (the region's data bucket, in the box's own AWS region); a parseable `CARLOS_SECRETS_KEY` (its fingerprint is the scope); `CARLOS_REGION` as the members have it (empty in the home region); and `CARLOS_HA_FIXED_BOX_IDENTITIES` naming every other fixed box of the region. Its role needs the region-host grants: receive and delete on the queue, `ec2:DescribeInstances`, read and list under the hibernate prefix, put and get on `control/terminations/`, and delete on `control/edges/*` and `status/boxes/*`. The journal line "Termination recovery is running." confirms it. A fixed box without these (dennis after U1) finishes nothing, and DR-5 cannot help it.
+
+**What this does not change.**
+- **Takeover.** No box acquires, renews or rewrites the lease of an unserved host. A later server of the pool acquires it as §9.4 says: a release marker is open to any box, and an expired lock needs the persisted termination proof (N-HA16). "Takeover only after proof and expiry" stands.
+- **Serving.** Nothing here makes a box serve a pool it does not serve. Requests for the host keep failing until a box serving its pool exists, as they did the moment the pool's last server left.
+- **Duties.** The host's scheduled duties (due wakes, timers, ticks) stay in its wake state in S3 (§7.2). They run again when a box serving the pool wakes the host, which imports the wake state at restore (§5.3). Until then they do not run; nothing could run them. A box that later starts serving the pool does not scan for unserved hosts. That is a follow-up, not part of DR-5.
+- **The race.** A new server of the pool that has not yet published its edges file is invisible to rule 3. The departure can then finish without it; the new server still wakes the host on its first request, and the duties wait for that wake.
+
+**Timing.** N6 also took 5 min 44 s to retire g-2d46d1d5, which had nothing to adopt; the target was 5 minutes. Three delays added up:
+- each 30-second step scanned one departure, so two departures took turns;
+- an inventory round asked for inside the 60-second spacing was dropped rather than deferred, so a departure whose evidence came 30 seconds after another's waited for a later round;
+- the full lock rescan after a clean adoption pass waited a further 30 seconds.
+
+DR-5 changes all three. A step scans every due departure (up to 8, within the step's budget); a departure that waits, for inventory or a lease, does not stop the next one. An inventory request inside the spacing is kept and starts when the spacing ends; the spacing and the limit of three rounds per piece of evidence stay. The rescan is due as soon as the adoption pass is saved. The bound is **3 minutes from termination proof to edges file and status snapshot gone, under record churn**, with a production-wired test of the N6 shape (whole group gone, a fixed box with no named pools, churn writes) asserting it and asserting Route 53 steering unchanged.
 
 ## 8. Per-instance files (H6)
 

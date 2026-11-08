@@ -168,6 +168,7 @@ func (c *Controller) ScanPass(ctx context.Context) (bool, error) {
 		limit = 128
 	}
 	blockers := []provision.DepartureHost{}
+	departed := map[string]bool{}
 	count := 0
 	for _, h := range inv.Records {
 		digest := scanDigest(h)
@@ -291,15 +292,26 @@ func (c *Controller) ScanPass(ctx context.Context) (bool, error) {
 		old.Result = "pending"
 		old.NotBefore = time.Time{}
 		s.Hosts[h.Host] = old
+		unserved := false
 		if !CanAdopt(h, c.cfg.Policy()) || !h.HA {
-			block()
-			blockers = append(blockers, h)
-			continue
+			// DR-5 (spec §7.5): a host no surviving box could adopt does not
+			// hold the departure. It is neither imported nor touched.
+			if unserved = c.unserved(ctx, d, h, departed); !unserved {
+				block()
+				blockers = append(blockers, h)
+				continue
+			}
 		}
 		if v.Lock.Release == nil && !readStarted.After(v.Lock.ExpiresAt) {
 			old.NotBefore = v.Lock.ExpiresAt
 			s.Hosts[h.Host] = old
 			wait(old.NotBefore)
+			continue
+		}
+		if unserved {
+			old.Result = departureUnserved
+			s.Hosts[h.Host] = old
+			c.logf("ha_departure_unserved departure=%s box=%s host=%s pool=%q generation=%d", d.ID, d.Box.Ref, h.Host, h.Pool, v.Lock.Generation)
 			continue
 		}
 		if s.Rescan {
@@ -351,6 +363,10 @@ func (c *Controller) ScanPass(ctx context.Context) (bool, error) {
 			}
 			// A clean adoption pass is followed by an independent full lock walk.
 			s.Rescan = s.Unresolved == 0 && s.Waiting == 0
+			if s.Rescan {
+				// DR-5: the independent rescan is due at once, not a step later.
+				next = c.now()
+			}
 			s.Cursor = 0
 			s.Unresolved = 0
 			s.Waiting = 0
@@ -367,6 +383,94 @@ func (c *Controller) ScanPass(ctx context.Context) (bool, error) {
 		return true, c.complete(ctx, d.ID)
 	}
 	return true, c.retryScanAt(ctx, d, blockers, "scan", blocked, next)
+}
+
+// departureUnserved marks a host discharged under spec §7.5: no box that
+// could adopt it remains, so the departure finishes without an import.
+const departureUnserved = "unserved"
+
+// unserved applies spec §7.5 rules 2 and 3 (rule 1, the release marker or
+// the passed expiry, is the scan's own wait). It reads only this box's
+// departure view and local journal: no S3 request. departed memoizes the
+// proven-departure answer per reference for one pass.
+func (c *Controller) unserved(ctx context.Context, d registry.HADeparture, h provision.DepartureHost, departed map[string]bool) bool {
+	p := c.cfg.Policy()
+	if !h.HA || p.Denied {
+		return false
+	}
+	// Rule 2: this box would adopt the host if it served the host's pool.
+	p.Pools = []string{h.Pool}
+	if !CanAdopt(h, p) {
+		return false
+	}
+	c.mu.Lock()
+	v := c.view
+	c.mu.Unlock()
+	if !v.Complete || !v.Self.Known || v.Self.Box.Ref != c.cfg.Self.Ref {
+		return false
+	}
+	// Rule 3: every other box in scope is a known non-server or proven gone.
+	for _, o := range v.Peers {
+		if o.Box.Ref == c.cfg.Self.Ref {
+			continue
+		}
+		if !o.Known || o.PlacementNull {
+			return false
+		}
+		if o.Box.Scope != c.cfg.Self.Scope {
+			continue
+		}
+		if o.PoolsKnown && !o.Serves(h.Pool) {
+			continue
+		}
+		if !c.provenDeparted(ctx, d, o.Box.Ref, departed) {
+			return false
+		}
+	}
+	return true
+}
+
+// unservedRevoked reports the first current host recorded unserved that no
+// longer meets spec §7.5: this box could now adopt it, or a possible server
+// is in view. It reads only the view, the policy and the local journal.
+func (c *Controller) unservedRevoked(ctx context.Context, d registry.HADeparture, s registry.HADepartureScan, inv provision.InventorySnapshot) (string, bool) {
+	departed := map[string]bool{}
+	for _, h := range inv.Records {
+		if hs, ok := s.Hosts[h.Host]; !ok || hs.Result != departureUnserved || hs.Lifetime != h.Lifetime {
+			continue
+		}
+		if (CanAdopt(h, c.cfg.Policy()) && h.HA) || !c.unserved(ctx, d, h, departed) {
+			return h.Host, true
+		}
+	}
+	return "", false
+}
+
+// provenDeparted reports a departure enrolled in this box's journal for the
+// box named ref. Enrollment requires termination proof. Only a group
+// reference qualifies: it names one account and instance forever, so its
+// proof covers every edges file published under it. A fixed reference is
+// reused by its replacement, which a proof about an earlier incarnation
+// says nothing about (Astra DR-5 R1 P1), so a fixed box that may serve the
+// pool always keeps the departure blocked.
+func (c *Controller) provenDeparted(ctx context.Context, d registry.HADeparture, ref string, memo map[string]bool) bool {
+	if known, ok := memo[ref]; ok {
+		return known
+	}
+	memo[ref] = false
+	if ref == d.Box.Ref {
+		memo[ref] = ref == groupReferenceOf(d.Box.Account, d.Box.InstanceID)
+		return memo[ref]
+	}
+	o, ok, err := c.cfg.Identities.Resolve(ctx, ref, "")
+	if err != nil || !ok || !o.Known || o.PlacementNull || o.Box.Ref != ref || ref != groupReferenceOf(o.Box.Account, o.Box.InstanceID) {
+		return false
+	}
+	if _, err = c.cfg.Registry.Departure(ctx, departureID(c.cfg.DeploymentBucket, o.Box)); err != nil {
+		return false
+	}
+	memo[ref] = true
+	return true
 }
 
 type departureLockListing struct {
@@ -629,6 +733,21 @@ func (c *Controller) complete(ctx context.Context, id string) (result error) {
 			if err = save("authority_complete"); err != nil {
 				return err
 			}
+			// DR-5 finalization gate (spec §7.5, Astra R2/R3 P1, 8a3d302
+			// option A): an unserved discharge is evidence only while it
+			// still holds. This is the one recheck, against the current view
+			// and policy, with nothing between it and the delete but the
+			// call itself. One that no longer holds sends the departure back
+			// to a fresh walk before anything is deleted. A server the view
+			// has not folded yet is the publication race §7.5 accepts.
+			if host, revoked := c.unservedRevoked(ctx, d, s, inv); revoked {
+				c.logf("ha_departure_unserved_revoked departure=%s box=%s host=%s", d.ID, d.Box.Ref, host)
+				s.DeleteUncertain = false
+				s.Rescan = false
+				s.Visited = map[string]registry.HADepartureVisit{}
+				delete(c.lockListings, id)
+				return save("scanning")
+			}
 			call, cancel := context.WithTimeout(ctx, 5*time.Second)
 			err = indexed.DeleteRevision(call, d.EdgesKey, tag)
 			cancel()
@@ -676,7 +795,13 @@ func (c *Controller) complete(ctx context.Context, id string) (result error) {
 	c.telemetry.mu.Lock()
 	c.telemetry.sample.Completions++
 	c.telemetry.mu.Unlock()
-	c.logf("Recovered duties for %d instances from box %s.", len(s.Hosts), d.Box.Ref)
+	recovered := 0
+	for _, h := range s.Hosts {
+		if h.Result != departureUnserved {
+			recovered++
+		}
+	}
+	c.logf("Recovered duties for %d instances from box %s.", recovered, d.Box.Ref)
 	return c.ackDeparture(ctx, d)
 }
 

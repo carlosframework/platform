@@ -35,6 +35,9 @@ type departureSQSTransport struct {
 	attrs, receives, deletes int
 	ready                    chan struct{}
 	redeliver                bool
+	// extra receipts accepted by DeleteMessage, and deletes per receipt.
+	extra   map[string]bool
+	deleted map[string]int
 }
 
 func (q *departureSQSTransport) Do(r *http.Request) (*http.Response, error) {
@@ -67,10 +70,15 @@ func (q *departureSQSTransport) Do(r *http.Request) (*http.Response, error) {
 			return nil, r.Context().Err()
 		}
 	case "AmazonSQS.DeleteMessage":
-		if in["ReceiptHandle"] != q.queue {
+		handle, _ := in["ReceiptHandle"].(string)
+		if handle != q.queue && !q.extra[handle] {
 			return nil, fmt.Errorf("wrong_queue_receipt")
 		}
 		q.deletes++
+		if q.deleted == nil {
+			q.deleted = map[string]int{}
+		}
+		q.deleted[handle]++
 	default:
 		return nil, fmt.Errorf("unexpected_queue_request")
 	}

@@ -621,14 +621,24 @@ func TestDepartureG3EdgesRebindRefusals(t *testing.T) {
 				t.Fatal(e)
 			}
 			x.now = x.expiry.Add(30 * time.Second)
-			if e = x.c.step(t.Context()); e != nil {
-				t.Fatal(e)
-			}
-			x.now = x.now.Add(30 * time.Second)
+			// DR-5: the adoption pass, the rescan and the finalize run in one
+			// step. step itself needs identities, so the unbound case drives
+			// the same passes through ScanPass.
 			if mode == "unbound" {
+				// step needs identities; drive the same passes through
+				// ScanPass, with the confirmer's hook (which resolves
+				// identities) detached.
 				x.c.cfg.Identities = nil
+				x.a.Confirmer.OnConfirmed = nil
+				for range 3 {
+					if _, e = x.c.ScanPass(t.Context()); e != nil {
+						break
+					}
+				}
+			} else {
+				e = x.c.step(t.Context())
 			}
-			if _, e = x.c.ScanPass(t.Context()); !errors.Is(e, errDepartureIdentity) {
+			if !errors.Is(e, errDepartureIdentity) {
 				t.Fatalf("unsafe rebind: %v", e)
 			}
 			if _, current, e := x.store.Get(t.Context(), x.edgesKey); e != nil || current != tag {
@@ -655,10 +665,9 @@ func TestDepartureG3LateEdges(t *testing.T) {
 	entry, _ := provision.LifetimeEntryOf(x.records[0])
 	raw, _ := hafresh.MarkerBody(5, hafresh.Marker{V: 1, Box: x.dead.Ref, IID: x.dead.InstanceID, Lifetime: entry.ID})
 	x.fx.PutLock("instances/"+x.records[0].Host, raw)
-	if e = x.c.step(t.Context()); e != nil {
-		t.Fatal(e)
-	}
-	x.now = x.now.Add(30 * time.Second)
+	// DR-5: a released host finishes in the first step, so the late
+	// publication lands after enrollment and before that step.
+	x.now = x.now.Add(time.Millisecond)
 	x.writeEdges(t)
 	if e = x.c.step(t.Context()); e != nil {
 		t.Fatal("late publication stuck", e)
