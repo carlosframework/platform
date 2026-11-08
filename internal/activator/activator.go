@@ -6540,6 +6540,15 @@ func (a *Service) serveWakeError(w http.ResponseWriter, r *http.Request, rt regi
 		edge.HAUnavailableResponse(w, r)
 		return true
 	}
+	// A shutdown (errShuttingDown, #292) is a closed admission, not a wake
+	// failure: today's "unavailable" answer, with its Retry-After and no
+	// holder, and no wake log line. Checked before answerForwarded, so a
+	// forwarded hop names no holder either; the first box drops its cache
+	// entry, as for any 503 without a holder (region HA spec §25.1).
+	if errors.Is(err, errShuttingDown) {
+		edge.AdmissionUnavailableResponse(w, r)
+		return true
+	}
 	if errors.Is(err, ErrTenantAdmission) {
 		if a.TenantAdmissionStarting() {
 			edge.AdmissionResponse(w, r)
