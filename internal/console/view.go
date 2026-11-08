@@ -160,7 +160,8 @@ func (d DomainView) Explain() string {
 // only on a deployment that STEERS (multi-region ingress spec, Part 4) —
 // the steering hostname a non-apex host may CNAME to instead.
 type DNSTargets struct {
-	// ConfiguredIngress suppresses legacy steering and names the public union.
+	// ConfiguredIngress names the public union for A records. Beside it a
+	// subdomain still gets the steering CNAME (see Server.dnsTargets).
 	ConfiguredIngress bool
 	// EdgeIPs is the DNS-only union chosen by Server.edgeIPs: static public
 	// ingress when configured, otherwise PLATFORM_EDGE_IPS plus live boxes.
@@ -173,10 +174,11 @@ type DNSTargets struct {
 	SteeringHost string
 }
 
-// domainGuidance is shared by routed and claim-only custom domains. Ingress
-// mode uses only the configured public A-record union; legacy steering still
-// offers a CNAME for subdomains. The public suffix list decides apexes, where
-// a CNAME cannot coexist with the zone's SOA and NS records.
+// domainGuidance is shared by routed and claim-only custom domains. Where the
+// deployment steers, a subdomain is offered the CNAME at the steering
+// hostname, configured ingress or not; ingress mode names only the configured
+// public union for A records. The public suffix list decides apexes, where a
+// CNAME cannot coexist with the zone's SOA and NS records.
 func domainGuidance(host string, t DNSTargets) string {
 	target := "this deployment's edge IP"
 	if len(t.EdgeIPs) > 0 {
@@ -184,7 +186,7 @@ func domainGuidance(host string, t DNSTargets) string {
 	}
 	aRecord := "Point an A record for " + host + " at " + target + "."
 	switch {
-	case t.ConfiguredIngress:
+	case t.ConfiguredIngress && (isApexDomain(host) || t.SteeringHost == ""):
 		if isApexDomain(host) {
 			return fmt.Sprintf("%s is an apex domain and cannot use a CNAME. Point its A record at the configured public ingress addresses: %s. Checks run every few minutes.", host, target)
 		}
@@ -196,6 +198,17 @@ func domainGuidance(host string, t DNSTargets) string {
 		aRecord = fmt.Sprintf("Point a CNAME for %s at %s. The steering service chooses a healthy edge. An A record for %s at %s also works. It distributes requests across the listed edges without choosing by location.", host, t.SteeringHost, host, target)
 	}
 	return aRecord + " Checks run every few minutes."
+}
+
+// cnameTarget is the name a host is told to CNAME at, or "" when the advice
+// is A records only: the steering hostname, for a subdomain. domainGuidance
+// and domainRecords both read it, so the sentence, the records and the
+// domains door's cname_target never name two different targets.
+func cnameTarget(host string, t DNSTargets) string {
+	if isApexDomain(host) {
+		return ""
+	}
+	return t.SteeringHost
 }
 
 // isApexDomain reports whether host is the registrable domain itself — the

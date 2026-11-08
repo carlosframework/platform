@@ -363,6 +363,7 @@ func (s *Server) catchallListItems(ctx context.Context, acct *Account, app strin
 		// guidance for "*.<parent>" says exactly that.
 		head.Guidance = domainGuidance(c.Host, targets)
 		head.Records = domainRecords(c.Host, targets, false, "")
+		head.CNAMETarget = cnameTarget(c.Host, targets)
 	}
 	// Whether the catch-all reserves every label, or only its instances'
 	// (catchallInstanceName). Said on every listing, with the record to

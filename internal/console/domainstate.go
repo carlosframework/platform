@@ -219,10 +219,9 @@ const domainRecordTTL = 300
 // with no records behind it.
 func domainRecords(host string, t DNSTargets, wildcard bool, delegationZone string) []dnsRecord {
 	var out []dnsRecord
-	steering := t.SteeringHost != "" && !isApexDomain(host)
-	if steering {
+	if target := cnameTarget(host, t); target != "" {
 		out = append(out, dnsRecord{
-			Type: "CNAME", Name: host, Value: t.SteeringHost,
+			Type: "CNAME", Name: host, Value: target,
 			TTL: domainRecordTTL, Set: "cname",
 		})
 	}

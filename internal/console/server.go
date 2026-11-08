@@ -1634,7 +1634,18 @@ func (s *Server) chrome(p *page) {
 // counted against that request (see foldedEdgeIPs).
 func (s *Server) dnsTargets(ctx context.Context) DNSTargets {
 	if len(s.cfg.RegionIngress) > 0 {
-		return DNSTargets{EdgeIPs: s.edgeIPs(ctx), ConfiguredIngress: true}
+		// Configured ingress replaces the A-record set, not the steering
+		// CNAME. A subdomain still CNAMEs at the steering hostname where the
+		// deployment steers (8a3d302 ruling, 2026-11-08): the converger keeps
+		// it, it holds fixed boxes only (group members are never steering
+		// targets, G3-F4), and until the load balancer becomes the public
+		// front door (G5) its records are the same fixed addresses the
+		// ingress set names. A records go to the ingress union, as before.
+		var steer string
+		if strings.TrimSpace(s.cfg.AppsDomain) != "" {
+			steer = s.steeringHost
+		}
+		return DNSTargets{EdgeIPs: s.edgeIPs(ctx), ConfiguredIngress: true, SteeringHost: steer}
 	}
 	return DNSTargets{EdgeIPs: s.edgeIPs(ctx), SteeringHost: s.steeringHost}
 }

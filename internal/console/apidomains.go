@@ -1266,6 +1266,12 @@ type domainListItem struct {
 	DNSStatus     string `json:"dns_status,omitempty"`
 	CertExpiresAt int64  `json:"cert_expires_at,omitempty"`
 	Guidance      string `json:"guidance,omitempty"`
+	// CNAMETarget is the name Guidance tells the member to CNAME this host
+	// at (cnameTarget, view.go): the deployment's steering hostname, set
+	// exactly when Records carries the CNAME alternative. Omitted for an
+	// apex, for A-record-only advice and when there is nothing to do.
+	// Additive.
+	CNAMETarget string `json:"cname_target,omitempty"`
 	// Wildcard and Catchall (Task 5) copy the claim's own capability bits
 	// verbatim — always present, true or false, the same "known state"
 	// convention Created/Removed use on the attach/detach answers (never
@@ -1462,6 +1468,7 @@ func (s *Server) domainItem(ctx context.Context, c domains.Claim, readings map[s
 		// same condition so the two can never disagree about whether there is
 		// anything for the member to do.
 		item.Records = domainRecords(c.Host, targets, c.Wildcard, s.delegationZone)
+		item.CNAMETarget = cnameTarget(c.Host, targets)
 	}
 	if c.Pending {
 		// The proof record, in BOTH forms, under the same lockstep rule as
