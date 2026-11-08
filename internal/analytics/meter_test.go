@@ -1,6 +1,7 @@
 package analytics
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -42,7 +43,23 @@ func TestIsPageviewRule(t *testing.T) {
 
 func TestMeterCountsAndDrains(t *testing.T) {
 	now := time.Date(2026, 9, 7, 9, 30, 0, 0, time.UTC)
-	m := NewMeter(t.TempDir(), "box1", func() time.Time { return now })
+	dir := t.TempDir()
+	// Pin the day salt. DaySalt makes a random one per directory, and with
+	// 2^HLLPrecision registers two visitors share a register about once in
+	// 2,048 runs; the small-range estimate then reads 1, not 2 (CI flake,
+	// discussion 663). The all-zero salt puts this test's two visitors in
+	// different registers, which the guard below checks.
+	salt := make([]byte, 32)
+	if err := os.WriteFile(filepath.Join(dir, saltPrefix+"2026-09-07"), salt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reg := func(ip string) uint64 {
+		return mix64(VisitorHash(salt, "h1", ip, "Mozilla/5.0 Safari")) >> (64 - HLLPrecision)
+	}
+	if reg("203.0.113.5") == reg("198.51.100.9") {
+		t.Fatal("the pinned salt puts both visitors in one register: pick another")
+	}
+	m := NewMeter(dir, "box1", func() time.Time { return now })
 	m.Observe(obs("GET", 200, "text/html"))
 	m.Observe(obs("GET", 200, "text/html"))
 	o := obs("GET", 200, "text/html")

@@ -71,7 +71,10 @@ func TestDemoJobSpoolRecoveryInvalidPath(t *testing.T) {
 				if err := s.ReconcileDemoJobs(t.Context(), true); err != nil {
 					t.Fatal(err)
 				}
-				if logs.Len() != 0 {
+				// Only this job's own lines count: the logger is process-wide,
+				// and a goroutine left by another test (an edge tunnel ping,
+				// CI 2026-11-08) can log into the buffer meanwhile.
+				if strings.Contains(logs.String(), j.ID) {
 					t.Fatalf("recovery was not durable: %s", logs.String())
 				}
 			})
