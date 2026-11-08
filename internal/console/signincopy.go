@@ -47,6 +47,29 @@ var signinCopy = map[string]string{
 	"team.bad_address":        "That doesn't look like an email address.",
 }
 
+// agentLoginCopy holds the approval page's strings for agent login by link
+// (2026-11-07-agent-login-link-design.md §3, §5). DRAFTS, awaiting copy
+// review (the plan's Task 5 applies the approved text verbatim). Kept apart
+// from signinCopy, which TestSigninCopyMatchesApproved pins to approved copy
+// byte for byte. cli.signin_prompt replaces home.cli_prompt on the front
+// page; the approved home.cli_prompt stays in signinCopy until that review
+// retires it.
+var agentLoginCopy = map[string]string{
+	"cli.title":         "Approve a sign-in",
+	"cli.lede":          "A machine calling itself {label} is asking to use {console} as you.",
+	"cli.unnamed":       "An unnamed agent or terminal",
+	"cli.check":         "Does your agent or terminal show this code?",
+	"cli.not_me":        "If you didn't just ask an agent or terminal to log in, press That wasn't me.",
+	"cli.started":       "Started {ago} ago.",
+	"cli.started_now":   "Started just now.",
+	"cli.link_unknown":  "That link's code has expired or was already used. Start the login again from your agent or terminal.",
+	"cli.signin_prompt": "Sign in to connect your agent or terminal.",
+	"cli.approved":      "Connected. Go back to {label}. It carries on by itself.",
+	"cli.open_apps":     "Open your apps",
+	"cli.denied":        "Nothing was issued. That sign-in can't be approved now; if it wasn't yours, whoever started it got nothing.",
+	"cli.settings_link": "agents and terminals",
+}
+
 // copyText returns the approved string for id with each {key} placeholder
 // replaced by its value (kv is key, value, key, value, ...). An unknown id is
 // a programming error and panics, so a typo cannot ship blank copy.
@@ -54,6 +77,9 @@ func copyText(id string, kv ...string) string {
 	text, ok := signinCopy[id]
 	if !ok {
 		text, ok = socialSigninCopy[id]
+	}
+	if !ok {
+		text, ok = agentLoginCopy[id]
 	}
 	if !ok {
 		panic("console: unknown copy id " + id)

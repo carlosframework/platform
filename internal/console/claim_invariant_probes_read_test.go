@@ -217,7 +217,7 @@ var claimReadProbes = map[string]claimProbe{
 	"route GET /a/{sqid}/{$}":             claimPageRead(nil, "/a/bab/", "kass"),
 	"route GET /accounts/new":             claimPageRead(nil, "/accounts/new", "<h1>New account</h1>"),
 	"route GET /settings":                 claimPageRead(nil, "/settings", "<h1>Your settings</h1>"),
-	"route GET /auth/cli":                 claimPageRead(nil, "/auth/cli", "<h1>Approve a terminal</h1>"),
+	"route GET /auth/cli":                 claimPageRead(claimDeviceLogin, "/auth/cli?code=<usercode>", "<h1>Approve a sign-in</h1>", "census terminal", `value="approve"`),
 	"route GET /invite/{token}":           claimInvitePageProbe(),
 	"route GET /fleet":                    claimPageRead(nil, "/fleet", "<h1>Dashboard</h1>"),
 	"route GET /fleet/activity":           claimPageRead(nil, "/fleet/activity", "<h1>Activity</h1>"),

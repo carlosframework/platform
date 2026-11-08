@@ -7,12 +7,14 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/geo"
 	"github.com/carlosframework/platform/internal/svcrole"
 )
 
@@ -101,8 +103,9 @@ func TestCLILoginEndToEnd(t *testing.T) {
 		t.Fatalf("poll before approval = %v, want pending", poll)
 	}
 
-	// Typing the code is what produces a described terminal — following a
-	// link never does (see TestCLIApprovalPageNeverApprovesFromALink).
+	// Typing the code still produces a described terminal (the fallback for a
+	// code read off a screen); following the link does too (see
+	// TestCLIApprovalPageResolvesTheLinkCode).
 	csrf := sessionToken(t, fx, browser)
 	code, _, body := postForm(t, browser, fx.ts.URL+"/auth/cli/approve",
 		url.Values{"code": {userCode}, "action": {"continue"}, "csrf": {csrf}})
@@ -197,47 +200,254 @@ func TestCLILoginEndToEnd(t *testing.T) {
 	}
 }
 
-// The device-code phishing attack, refused. An attacker starts a login, sends
-// the victim the ready-made verification_uri_complete with a pretext, and the
-// victim clicks it while signed in. If that page rendered an Approve button
-// for the attacker's code, one click would bind a 90-day credential — held by
-// the attacker — to the victim's identity. This is the campaign that has been
-// run against Microsoft tenants at scale, so the page must not do it: no
-// lookup, no description, no Approve button, and an EMPTY input the human has
-// to type into off their own screen.
-func TestCLIApprovalPageNeverApprovesFromALink(t *testing.T) {
+// The link an agent prints carries its code, and following it while signed
+// in now describes that login and offers Approve (spec §3, Paul's R1): the
+// person checks the code against the one their agent shows. GET only looks,
+// so the login is still pending afterwards.
+func TestCLIApprovalPageResolvesTheLinkCode(t *testing.T) {
 	fx := newConsoleFixture(t)
-	victim := newBrowser(t)
-	signUp(t, fx, victim, "code-phish")
-
-	// The attacker's terminal, started from somewhere else entirely.
-	_, start := postJSON(t, fx.ts.URL+"/auth/cli/start", map[string]string{"label": "attacker@vps"}, "")
+	browser := newBrowser(t)
+	signUp(t, fx, browser, "code-link")
+	_, start := postJSON(t, fx.ts.URL+"/auth/cli/start", map[string]string{"label": "Claude Code on box"}, "")
 	userCode := str(t, start, "user_code")
 
-	status, _, body := get(t, victim, fx.ts.URL+"/auth/cli?code="+url.QueryEscape(userCode))
+	status, _, body := get(t, browser, fx.ts.URL+"/auth/cli?code="+url.QueryEscape(userCode))
 	if status != http.StatusOK {
 		t.Fatalf("approval page = %d", status)
 	}
-	// The code is echoed to be CHECKED against the terminal's screen…
-	if !strings.Contains(body, userCode) {
-		t.Fatalf("the page hides the code the link carried, so it cannot be checked:\n%s", body)
+	for _, want := range []string{userCode, "Claude Code on box", `value="approve"`, `value="deny"`,
+		esc(copyText("cli.check")), esc(copyText("cli.not_me")),
+		esc(copyText("cli.lede", "label", "Claude Code on box", "console", fx.srv.brandName()))} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("approval page missing %q:\n%s", want, body)
+		}
 	}
-	// …but never described (that would also make this an enumeration oracle)…
-	if strings.Contains(body, "attacker@vps") {
-		t.Fatalf("the page resolved a code from a URL:\n%s", body)
+	if !strings.Contains(body, `<a href="/settings">agents and terminals</a>`) || strings.Contains(body, "command-line access") {
+		t.Fatalf("approval page settings link is not \"agents and terminals\":\n%s", body)
 	}
-	// …and never one click from approval.
-	if strings.Contains(body, `value="approve"`) {
-		t.Fatalf("the page rendered an Approve button for a code from a URL:\n%s", body)
+	// The code is the one the approve form submits, not one typed again.
+	if !strings.Contains(body, `name="code" value="`+userCode+`"`) {
+		t.Fatalf("the approve form does not carry the link's code:\n%s", body)
 	}
-	if strings.Contains(body, `name="code" value="`+userCode) {
-		t.Fatalf("the page prefilled the typed-code field from the URL:\n%s", body)
-	}
-	// The request really is still pending — the page did not consume it, it
-	// simply refused to act on it.
 	_, poll := postJSON(t, fx.ts.URL+"/auth/cli/poll", map[string]string{"device_code": str(t, start, "device_code")}, "")
 	if str(t, poll, "status") != CLIAuthPending {
 		t.Fatalf("poll = %v, want the request untouched and pending", poll)
+	}
+}
+
+// A link whose code is no longer pending (approved, denied, or never issued)
+// says so and offers the typed-code box, never an Approve button.
+func TestCLIApprovalPageStaleCodeShowsTheBox(t *testing.T) {
+	fx := newConsoleFixture(t)
+	browser := newBrowser(t)
+	signUp(t, fx, browser, "code-stale")
+	now := time.Now()
+	approved, _, err := fx.st.NewCLIAuth("approved@box", "192.0.2.1", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.ApproveCLIAuth(approved, "paul@keymail.dev", now); err != nil {
+		t.Fatal(err)
+	}
+	denied, _, err := fx.st.NewCLIAuth("denied@box", "192.0.2.1", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.st.DenyCLIAuth(denied, now); err != nil {
+		t.Fatal(err)
+	}
+	for name, code := range map[string]string{"approved": approved, "denied": denied, "unknown": "ZZZZ-ZZZZ"} {
+		status, _, body := get(t, browser, fx.ts.URL+"/auth/cli?code="+url.QueryEscape(code))
+		if status != http.StatusOK {
+			t.Fatalf("%s: approval page = %d", name, status)
+		}
+		if strings.Contains(body, `value="approve"`) {
+			t.Fatalf("%s: a stale code rendered an Approve button:\n%s", name, body)
+		}
+		if !strings.Contains(body, `name="code" value=""`) || !strings.Contains(body, `value="continue"`) {
+			t.Fatalf("%s: no typed-code box:\n%s", name, body)
+		}
+		if !strings.Contains(body, esc(copyText("cli.link_unknown"))) {
+			t.Fatalf("%s: the page does not say the link's code is spent:\n%s", name, body)
+		}
+		if strings.Contains(body, name+"@box") {
+			t.Fatalf("%s: a stale code was described:\n%s", name, body)
+		}
+	}
+}
+
+// GET lookups that find nothing spend their own budget, and past it a VALID
+// code is refused exactly like a wrong one: the page is not an oracle.
+func TestCLIApprovalPageLookupBudget(t *testing.T) {
+	fx := newConsoleFixture(t)
+	browser := newBrowser(t)
+	signUp(t, fx, browser, "code-look")
+	refusedBody := ""
+	for i := 0; i < cliGuessBurst+3 && refusedBody == ""; i++ {
+		status, _, body := get(t, browser, fx.ts.URL+"/auth/cli?code=ZZZZ-ZZZZ")
+		switch status {
+		case http.StatusOK:
+		case http.StatusTooManyRequests:
+			refusedBody = body
+		default:
+			t.Fatalf("bad code %d = %d", i, status)
+		}
+	}
+	if refusedBody == "" {
+		t.Fatalf("bad link codes were never rate-limited in %d lookups", cliGuessBurst+3)
+	}
+	_, start := postJSON(t, fx.ts.URL+"/auth/cli/start", map[string]string{"label": "look@laptop"}, "")
+	userCode := str(t, start, "user_code")
+	status, _, body := get(t, browser, fx.ts.URL+"/auth/cli?code="+url.QueryEscape(userCode))
+	if status != http.StatusTooManyRequests {
+		t.Fatalf("valid code past the lookup budget = %d, want 429", status)
+	}
+	if strings.Contains(body, "look@laptop") || strings.Contains(body, userCode) {
+		t.Fatalf("a refused lookup described the login:\n%s", body)
+	}
+	if body != refusedBody {
+		t.Fatalf("the refusal differs for a valid code:\nbad:\n%s\nvalid:\n%s", refusedBody, body)
+	}
+	// The bare page, with no code to look up, is never refused.
+	if status, _, _ := get(t, browser, fx.ts.URL+"/auth/cli"); status != http.StatusOK {
+		t.Fatalf("bare approval page past the lookup budget = %d, want 200", status)
+	}
+}
+
+// A signed-in top-level navigation carries no CSRF token, so forcing GETs to
+// bad codes must never spend the decision budget: Approve still works.
+func TestCLIForcedLookupsLeaveDecisionsWorking(t *testing.T) {
+	fx := newConsoleFixture(t)
+	browser := newBrowser(t)
+	signUp(t, fx, browser, "code-forced")
+	limited := false
+	for i := 0; i < cliGuessBurst+3; i++ {
+		if status, _, _ := get(t, browser, fx.ts.URL+"/auth/cli?code=ZZZZ-ZZZZ"); status == http.StatusTooManyRequests {
+			limited = true
+		}
+	}
+	if !limited {
+		t.Fatal("precondition: the lookup budget was never spent")
+	}
+	_, start := postJSON(t, fx.ts.URL+"/auth/cli/start", map[string]string{"label": "forced@laptop"}, "")
+	code, _, body := postGated(t, fx, browser, fx.ts.URL+"/auth/cli/approve",
+		url.Values{"code": {str(t, start, "user_code")}, "action": {"approve"}, "csrf": {sessionToken(t, fx, browser)}})
+	if code != http.StatusOK || !strings.Contains(body, "Approved") {
+		t.Fatalf("approve after forced lookups = %d:\n%s", code, body)
+	}
+}
+
+// dbipReader is the apigeo tests' GeoIP2-City fixture relabelled as a DB-IP
+// database: the metadata's database_type is rewritten in place (same length),
+// so the source the snapshot reports is one AttributionFor credits.
+func dbipReader(t *testing.T) *geo.Swappable {
+	t.Helper()
+	raw, err := os.ReadFile("../geo/testdata/GeoIP2-City-Test.mmdb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta := bytes.LastIndex(raw, []byte("\xab\xcd\xefMaxMind.com"))
+	if meta < 0 || bytes.Count(raw[meta:], []byte("GeoIP2-City")) != 1 {
+		t.Fatal("fixture metadata not as expected")
+	}
+	raw = append(raw[:meta:meta], bytes.Replace(raw[meta:], []byte("GeoIP2-City"), []byte("DBIP-City-L"), 1)...)
+	path := filepath.Join(t.TempDir(), "dbip.mmdb")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db, err := geo.OpenMMDB(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sw := geo.NewSwappable()
+	sw.Swap(db)
+	t.Cleanup(func() { sw.Swap(nil) })
+	return sw
+}
+
+// Where a login dialled from: the platform GeoIP answer, with the credit its
+// database's licence asks for from the same snapshot, and nothing at all
+// when there is no answer.
+func TestCLIPlaceAttribution(t *testing.T) {
+	fx := newConsoleFixture(t)
+	if got := fx.srv.cliPlaceFor("81.2.69.142"); got != (cliPlace{}) {
+		t.Fatalf("nil reader = %+v, want nothing", got)
+	}
+	empty := geo.NewSwappable()
+	fx.srv.cfg.GeoIPReader = empty
+	if got := fx.srv.cliPlaceFor("81.2.69.142"); got != (cliPlace{}) {
+		t.Fatalf("empty reader = %+v, want nothing", got)
+	}
+	fx.srv.cfg.GeoIPReader = dbipReader(t)
+	want := cliPlace{Text: "United Kingdom (GB-ENG)", Attribution: "IP Geolocation by DB-IP", AttributionURL: "https://db-ip.com"}
+	for _, addr := range []string{"81.2.69.142", "81.2.69.142:52114"} {
+		if got := fx.srv.cliPlaceFor(addr); got != want {
+			t.Fatalf("cliPlaceFor(%q) = %+v, want %+v", addr, got, want)
+		}
+	}
+	for _, addr := range []string{"10.0.0.1", "", "not-an-ip"} {
+		if got := fx.srv.cliPlaceFor(addr); got != (cliPlace{}) {
+			t.Fatalf("cliPlaceFor(%q) = %+v, want nothing", addr, got)
+		}
+	}
+
+	// And the page shows it beside the address.
+	browser := newBrowser(t)
+	signUp(t, fx, browser, "code-place")
+	userCode, _, err := fx.st.NewCLIAuth("place@laptop", "81.2.69.142", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, _, body := get(t, browser, fx.ts.URL+"/auth/cli?code="+url.QueryEscape(userCode))
+	if status != http.StatusOK {
+		t.Fatalf("approval page = %d", status)
+	}
+	for _, want := range []string{"81.2.69.142", "United Kingdom (GB-ENG)", `<a href="https://db-ip.com">IP Geolocation by DB-IP</a>`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("approval page missing %q:\n%s", want, body)
+		}
+	}
+}
+
+// The place line names the country, with the subdivision code in brackets
+// when there is one, and falls back to the code for a country it cannot name.
+func TestCLIPlaceText(t *testing.T) {
+	for _, tc := range []struct{ country, sub, want string }{
+		{"GB", "GB-ENG", "United Kingdom (GB-ENG)"},
+		{"GB", "", "United Kingdom"},
+		{"QQ", "", "QQ"},
+		{"QQ", "QQ-1", "QQ (QQ-1)"},
+	} {
+		if got := cliPlaceText(tc.country, tc.sub); got != tc.want {
+			t.Errorf("cliPlaceText(%q, %q) = %q, want %q", tc.country, tc.sub, got, tc.want)
+		}
+	}
+}
+
+// The typed-code path describes a login exactly as the link does: its age
+// and where it dialled from, not "just now" and no place.
+func TestCLITypedCodeDescribesAgeAndPlace(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fx.srv.cfg.GeoIPReader = dbipReader(t)
+	browser := newBrowser(t)
+	signUp(t, fx, browser, "code-typed-age")
+	userCode, _, err := fx.st.NewCLIAuth("typed@laptop", "81.2.69.142", time.Now().Add(-3*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, _, body := postForm(t, browser, fx.ts.URL+"/auth/cli/approve",
+		url.Values{"code": {userCode}, "action": {"continue"}, "csrf": {sessionToken(t, fx, browser)}})
+	if status != http.StatusOK || !strings.Contains(body, "typed@laptop") {
+		t.Fatalf("continue = %d:\n%s", status, body)
+	}
+	if strings.Contains(body, esc(copyText("cli.started_now"))) {
+		t.Fatalf("a three-minute-old login reads as just started:\n%s", body)
+	}
+	for _, want := range []string{esc(copyText("cli.started", "ago", "3m")), "United Kingdom (GB-ENG)",
+		`<a href="https://db-ip.com">IP Geolocation by DB-IP</a>`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("continue page missing %q:\n%s", want, body)
+		}
 	}
 }
 
@@ -366,6 +576,26 @@ func TestCleanLabelIsPrintableASCII(t *testing.T) {
 }
 
 // A denied login is final and tells the terminal so.
+func TestCLIApprovedPagePointsBack(t *testing.T) {
+	fx := newConsoleFixture(t)
+	browser := newBrowser(t)
+	signUp(t, fx, browser, "code-approved-back")
+	_, start := postJSON(t, fx.ts.URL+"/auth/cli/start", map[string]string{"label": "Claude Code on box"}, "")
+	status, _, body := postGated(t, fx, browser, fx.ts.URL+"/auth/cli/approve",
+		url.Values{"code": {str(t, start, "user_code")}, "action": {"approve"}, "csrf": {sessionToken(t, fx, browser)}})
+	if status != http.StatusOK {
+		t.Fatalf("approve = %d:\n%s", status, body)
+	}
+	for _, want := range []string{"Claude Code on box", `href="/"`, esc(copyText("cli.open_apps"))} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("approved page missing %q:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, "terminal") {
+		t.Fatalf("approved page still says terminal:\n%s", body)
+	}
+}
+
 func TestCLILoginDeny(t *testing.T) {
 	fx := newConsoleFixture(t)
 	browser := newBrowser(t)
@@ -445,6 +675,41 @@ func TestCLIApproveRateLimitsWrongCodes(t *testing.T) {
 			}
 			if !limited {
 				t.Fatalf("wrong codes were never rate-limited in %d attempts", cliGuessBurst+3)
+			}
+		})
+	}
+}
+
+// The decision budget is checked BEFORE a code is resolved, so a caller past
+// the limit cannot learn whether a code is live: the VALID code is refused
+// exactly like a wrong one.
+func TestCLIDecisionBudgetRefusesValidCodeOnceSpent(t *testing.T) {
+	for _, action := range []string{"continue", "approve", "deny"} {
+		t.Run(action, func(t *testing.T) {
+			fx := newConsoleFixture(t)
+			browser := newBrowser(t)
+			signUp(t, fx, browser, "code-budget-"+action)
+			csrf := sessionToken(t, fx, browser)
+			for i := 0; i < cliGuessBurst; i++ {
+				status, _, _ := postForm(t, browser, fx.ts.URL+"/auth/cli/approve",
+					url.Values{"code": {"AAAA-AAAA"}, "action": {"continue"}, "csrf": {csrf}})
+				if status != http.StatusOK {
+					t.Fatalf("wrong code %d = %d, want 200 inside the budget", i, status)
+				}
+			}
+			_, start := postJSON(t, fx.ts.URL+"/auth/cli/start", map[string]string{"label": "budget@laptop"}, "")
+			userCode := str(t, start, "user_code")
+			code, _, body := postGated(t, fx, browser, fx.ts.URL+"/auth/cli/approve",
+				url.Values{"code": {userCode}, "action": {action}, "csrf": {csrf}})
+			if code != http.StatusTooManyRequests {
+				t.Fatalf("valid code past the budget = %d, want 429", code)
+			}
+			if strings.Contains(body, "budget@laptop") {
+				t.Fatalf("a refused lookup described the terminal:\n%s", body)
+			}
+			_, poll := postJSON(t, fx.ts.URL+"/auth/cli/poll", map[string]string{"device_code": str(t, start, "device_code")}, "")
+			if str(t, poll, "status") != CLIAuthPending {
+				t.Fatalf("poll = %v, want the request untouched and pending", poll)
 			}
 		})
 	}

@@ -289,17 +289,14 @@ func TestAuthLoginStoresACredential(t *testing.T) {
 	if err := authLogin(&out, []string{"-console", fc.ts.URL, "-label", "paul@laptop"}); err != nil {
 		t.Fatalf("authLogin: %v\n%s", err, out.String())
 	}
-	// The human is told where to go and what to TYPE — that IS the flow.
-	for _, want := range []string{fc.ts.URL + "/auth/cli", "type this code", "WXYZ-4823", "paul@keymail.dev"} {
+	// The human is given the approval link and the code to check against it.
+	for _, want := range []string{fc.ts.URL + "/auth/cli?code=WXYZ-4823", "WXYZ-4823", "paul@keymail.dev"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("login output missing %q:\n%s", want, out.String())
 		}
 	}
-	// And never the ready-made ?code= link. Printing that would teach people
-	// that following a link somebody sent them is how this works, which is
-	// precisely the habit device-code phishing needs.
-	if strings.Contains(out.String(), "?code=") {
-		t.Fatalf("login printed a one-click approval link:\n%s", out.String())
+	if strings.Contains(out.String(), "type this code") {
+		t.Fatalf("login still asks to type the code:\n%s", out.String())
 	}
 	if got, _ := fc.label.Load().(string); got != "paul@laptop" {
 		t.Fatalf("label sent = %q, want paul@laptop", got)

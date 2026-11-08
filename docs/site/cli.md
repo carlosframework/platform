@@ -51,17 +51,23 @@ the platform holds itself to, and a command that broke it would be a bug.
 
 ### carlos auth
 
-Logs this terminal in to a console. `carlos auth login` prints a short code
-that you approve in a browser already signed in to that console, and the
-browser does not have to be on this machine, so this works over SSH. The
-token lands in `~/.carlos/credentials` at mode 0600, one entry per console,
-so a laptop can hold credentials for the flagship and your own deployment at
-once.
+Signs the agent or terminal in to a console. `carlos auth login` prints a link to
+open and a short code. Open the link in a browser already signed in to that
+console, check that the page shows the same code, and approve. The browser
+does not have to be on this machine, so this works over SSH. The token lands
+in `~/.carlos/credentials` at mode 0600, one entry per console, so a laptop
+can hold credentials for the flagship and your own deployment at once.
 
 ```sh
 carlos auth login
 carlos auth whoami
 ```
+
+Some agents, Claude Code among them, only show you a command's output when
+the command ends. For those, run `carlos auth login --no-wait`. It prints the
+link and the code, then exits. Show the link to the person, and once they
+have approved it, run `carlos auth login --wait` to finish. A code lasts ten
+minutes. If it runs out, start again with `--no-wait`.
 
 Do not do this on a box. A box has no browser and no human, and the
 long-lived token you would leave behind is a standing credential nobody is

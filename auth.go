@@ -697,61 +697,52 @@ func loginConsole(flagValue string) (string, error) {
 	return normalizeConsole(base)
 }
 
-func authLogin(out io.Writer, args []string) error {
-	fs := flag.NewFlagSet("auth login", flag.ContinueOnError)
-	fs.SetOutput(out)
-	console := consoleOption(fs, "the console to log in to (default: the configured default, else "+defaultConsole+")")
-	label := fs.String("label", "", "what to call this terminal on the console (default: user@host)")
-	fs.Usage = flagUsage(fs, "")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	base, err := loginConsole(*console)
-	if err != nil {
-		return err
-	}
-	if *label == "" {
-		*label = defaultLabel()
-	}
-	ctx := context.Background()
-	c := newConsoleClient(base, "")
-	var start startResponse
-	if _, err := c.do(ctx, http.MethodPost, "/auth/cli/start", map[string]string{"label": *label}, &start); err != nil {
-		return fmt.Errorf("starting the login at %s: %w", base, err)
-	}
-	if start.DeviceCode == "" || start.UserCode == "" {
-		return fmt.Errorf("%s did not return a login code — is that a CARLOS console?", base)
-	}
-	// The BARE verification URI plus the code, never the ready-made
-	// ?code=… link, even though the console offers one.
-	//
-	// A link that lands one click from an Approve button is the whole
-	// device-code phishing attack: an attacker starts this flow, sends you
-	// their link, and one click hands them a 90-day credential that acts as
-	// you. The console refuses to approve from a prefilled code for that
-	// reason, and printing the complete URL here would teach people that
-	// following such a link is the normal way to do this — which is exactly
-	// the habit the attack needs. Type the code.
-	link := start.VerifyURI
-	if link == "" {
-		link = base + "/auth/cli"
-	}
-	// Printed, never opened: this frequently runs over SSH, where opening a
-	// browser would open it on the wrong machine.
-	pal := colorFor(out)
-	fmt.Fprintf(out, "\nOpen this in a browser signed in to %s:\n\n    %s\n\n", base, pal.link(link))
-	// The code is the one thing here a person has to read off the screen and
-	// type somewhere else, so it is the one thing given weight.
-	fmt.Fprintf(out, "and type this code:\n\n    %s\n\n", pal.head(start.UserCode))
-	mutedf(out, "Waiting for approval (this code expires in %d minutes)…", start.ExpiresIn/60)
+// Copy for the login screen. Plain words, no dashes.
+const (
+	loginOpenLink  = "Open this link to approve this login:"
+	loginCheckCode = "The page will show the code %s. Approve only if it matches."
+)
 
-	deadline := loginDeadline(time.Now(), start.ExpiresIn)
-	wait := pollWait(start.Interval)
+// agentLabel names a terminal that is an AI agent, so the approval page and
+// the token list say what asked rather than user@host. CLAUDECODE=1 is set by
+// Claude Code in every command it runs.
+func agentLabel(env func(string) string, fallback string) string {
+	if env("CLAUDECODE") != "1" {
+		return fallback
+	}
+	host, err := os.Hostname()
+	if err != nil || host == "" {
+		host = "unknown-host"
+	}
+	return "Claude Code on " + host
+}
+
+// loginWaitCap bounds one --wait whatever the pending file says. A variable
+// only so a test can cut a wait short without reaching the code's expiry.
+var loginWaitCap = maxLoginWait
+
+// errLoginGaveUp is pollLogin running out of time, not the console's verdict.
+var errLoginGaveUp = errors.New("gave up waiting for approval. run this again when you're at a browser")
+
+// loginExpiredMsg is the draft copy for a code that ran out its own life.
+const loginExpiredMsg = "that login code expired before it was approved; start again with carlos auth login --no-wait"
+
+// terminalLoginError marks a poll outcome after which the login can never be
+// approved (denied, expired, unknown), as opposed to a failure worth retrying.
+type terminalLoginError struct{ error }
+
+func (e terminalLoginError) Unwrap() error { return e.error }
+
+// pollLogin waits for the console to approve deviceCode and stores the
+// credential. Terminal outcomes come back as terminalLoginError.
+func pollLogin(ctx context.Context, c *consoleClient, base, deviceCode, label string, interval int, deadline time.Time, out io.Writer) error {
+	pal := colorFor(out)
+	wait := pollWait(interval)
 	for time.Now().Before(deadline) {
 		time.Sleep(wait)
 		var poll pollResponse
 		if _, err := c.do(ctx, http.MethodPost, "/auth/cli/poll",
-			map[string]string{"device_code": start.DeviceCode}, &poll); err != nil {
+			map[string]string{"device_code": deviceCode}, &poll); err != nil {
 			// A hiccup mid-poll is not a failed login: keep waiting, the
 			// human is mid-approval.
 			continue
@@ -763,14 +754,14 @@ func authLogin(out io.Writer, args []string) error {
 		case "pending":
 			continue
 		case "denied":
-			return errors.New("the console says that login was denied — nothing was issued")
+			return terminalLoginError{errors.New("the console says that login was denied. nothing was issued")}
 		case "expired":
-			return errors.New("that login code expired before it was approved — run this again")
+			return terminalLoginError{errors.New("that login code expired before it was approved. run this again")}
 		case "unknown":
-			return errors.New("the console does not recognise this login — run this again")
+			return terminalLoginError{errors.New("the console does not recognise this login. run this again")}
 		case "approved":
 			if poll.Token == "" {
-				return errors.New("the console approved the login but returned no token")
+				return terminalLoginError{errors.New("the console approved the login but returned no token. run carlos auth login again")}
 			}
 			now := time.Now().UTC()
 			expires := now.Add(90 * 24 * time.Hour)
@@ -779,14 +770,16 @@ func authLogin(out io.Writer, args []string) error {
 					expires = t
 				}
 			}
+			// From here the console has consumed the attempt: a retry would be
+			// told "unknown". So a storage failure ends the attempt too.
 			f, err := loadCredentials()
 			if err != nil {
-				return err
+				return terminalLoginError{fmt.Errorf("the console approved this login but the token could not be saved (%w). start a new login with carlos auth login", err)}
 			}
 			f.put(credential{Console: base, Address: poll.Address, Token: poll.Token,
-				Label: *label, CreatedAt: now, ExpiresAt: expires})
+				Label: label, CreatedAt: now, ExpiresAt: expires})
 			if err := f.save(); err != nil {
-				return fmt.Errorf("storing the credential: %w", err)
+				return terminalLoginError{fmt.Errorf("the console approved this login but the token could not be saved (%w). start a new login with carlos auth login", err)}
 			}
 			// Checked here as well as in whoami: this is the moment a bearer
 			// token first exists on this machine, and a pre-existing file with
@@ -803,7 +796,108 @@ func authLogin(out io.Writer, args []string) error {
 			return fmt.Errorf("the console answered with an unknown status %q", poll.Status)
 		}
 	}
-	return errors.New("gave up waiting for approval — run this again when you're at a browser")
+	return errLoginGaveUp
+}
+
+func authLogin(out io.Writer, args []string) error {
+	fs := flag.NewFlagSet("auth login", flag.ContinueOnError)
+	fs.SetOutput(out)
+	console := consoleOption(fs, "the console to log in to (default: the configured default, else "+defaultConsole+")")
+	label := fs.String("label", "", "what to call this terminal on the console (default: user@host)")
+	noWait := fs.Bool("no-wait", false, "print the approval link and exit; finish with --wait (for agents that only see output when a command ends)")
+	wait := fs.Bool("wait", false, "finish a login started with --no-wait")
+	fs.Usage = flagUsage(fs, "")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *noWait && *wait {
+		return errors.New("--no-wait and --wait cannot be used together")
+	}
+	ctx := context.Background()
+	if *wait {
+		p, err := loadPendingLogin()
+		if err != nil {
+			return err
+		}
+		if p == nil {
+			return errors.New("no login waiting: run carlos auth login --no-wait first")
+		}
+		// The console comes from the file, not -console or the defaults: the
+		// code in it only means something there.
+		now := time.Now()
+		deadline := now.Add(loginWaitCap)
+		if !p.ExpiresAt.IsZero() && p.ExpiresAt.Before(deadline) {
+			deadline = p.ExpiresAt
+		}
+		if !p.ExpiresAt.IsZero() && !now.Before(p.ExpiresAt) {
+			// Already past its life: nothing to poll for.
+			if cerr := clearPendingLoginIf(p.DeviceCode); cerr != nil {
+				warnf(out, "Could not remove %s: %v", pendingLoginPath(), cerr)
+			}
+			return errors.New(loginExpiredMsg)
+		}
+		err = pollLogin(ctx, newConsoleClient(p.Console, ""), p.Console, p.DeviceCode, p.Label, p.Interval, deadline, out)
+		if errors.Is(err, errLoginGaveUp) && !p.ExpiresAt.IsZero() && !time.Now().Before(p.ExpiresAt) {
+			// The wait ended at the code's own expiry, which ends the attempt.
+			err = terminalLoginError{errors.New(loginExpiredMsg)}
+		}
+		var term terminalLoginError
+		if err == nil || errors.As(err, &term) {
+			if cerr := clearPendingLoginIf(p.DeviceCode); cerr != nil {
+				warnf(out, "Could not remove %s: %v", pendingLoginPath(), cerr)
+			}
+		}
+		return err
+	}
+	base, err := loginConsole(*console)
+	if err != nil {
+		return err
+	}
+	if *label == "" {
+		*label = agentLabel(os.Getenv, defaultLabel())
+	}
+	c := newConsoleClient(base, "")
+	var start startResponse
+	if _, err := c.do(ctx, http.MethodPost, "/auth/cli/start", map[string]string{"label": *label}, &start); err != nil {
+		return fmt.Errorf("starting the login at %s: %w", base, err)
+	}
+	if start.DeviceCode == "" || start.UserCode == "" {
+		return fmt.Errorf("%s did not return a login code. is it the right console?", base)
+	}
+	// The ready-made ?code= link is printed (Paul's ruling R1). Typing a code
+	// into a bare page is no help to an agent, whose human often reads the
+	// link out of a transcript, and the link is only a convenience: it
+	// approves nothing by itself. The controls that remain are on the
+	// console. The page shows the code, to be checked against this screen,
+	// and says what is asking. Approving needs a signed-in session plus a
+	// step-up on the Approve button. The account owner gets an email when a
+	// credential is issued, with a "That wasn't me" link that revokes it. And
+	// the code lapses after 10 minutes.
+	link := start.VerifyURIFull
+	if link == "" {
+		link = start.VerifyURI
+	}
+	if link == "" {
+		link = base + "/auth/cli"
+	}
+	// Printed, never opened: this frequently runs over SSH, where opening a
+	// browser would open it on the wrong machine.
+	pal := colorFor(out)
+	fmt.Fprintf(out, "\n%s\n\n    %s\n\n", loginOpenLink, pal.link(link))
+	// The code is the one thing a person compares against the page, so it is
+	// the one thing given weight.
+	fmt.Fprintf(out, loginCheckCode+"\n\n", pal.head(start.UserCode))
+	deadline := loginDeadline(time.Now(), start.ExpiresIn)
+	if *noWait {
+		if err := savePendingLogin(pendingLogin{Console: base, DeviceCode: start.DeviceCode,
+			UserCode: start.UserCode, Label: *label, ExpiresAt: deadline, Interval: start.Interval}); err != nil {
+			return fmt.Errorf("saving the pending login: %w", err)
+		}
+		mutedf(out, "Once it is approved, run: carlos auth login --wait")
+		return nil
+	}
+	mutedf(out, "Waiting for approval (this code expires in %d minutes)…", start.ExpiresIn/60)
+	return pollLogin(ctx, c, base, start.DeviceCode, *label, start.Interval, deadline, out)
 }
 
 func authWhoami(out io.Writer, args []string) error {

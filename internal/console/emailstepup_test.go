@@ -401,7 +401,7 @@ func TestCLILoginByEmailUserOneEmail(t *testing.T) {
 	c := newBrowser(t)
 
 	status, _, body := get(t, c, fx.ts.URL+"/auth/cli")
-	if status != http.StatusOK || !strings.Contains(body, esc(copyText("home.cli_prompt"))) ||
+	if status != http.StatusOK || !strings.Contains(body, esc(copyText("cli.signin_prompt"))) ||
 		!strings.Contains(body, `name="next" value="/auth/cli"`) {
 		t.Fatalf("signed-out /auth/cli = %d:\n%s", status, body)
 	}

@@ -333,8 +333,8 @@ func retryAfter(w http.ResponseWriter, d time.Duration) {
 // cliLimits is the set of limiters the CLI endpoints share, hung off the
 // Server so a test gets a fresh set per fixture.
 type cliLimits struct {
-	managedEnrolIP, managedEnrolGlobal                                      *rateLimiter
-	start, poll, pollIP, guessAddr, guessIP, write, ship, instances, create *rateLimiter
+	managedEnrolIP, managedEnrolGlobal                                                        *rateLimiter
+	start, poll, pollIP, guessAddr, guessIP, lookAddr, lookIP, write, ship, instances, create *rateLimiter
 	// db is the `carlos db` door's own budget, keyed by token (cliDBBurst,
 	// apidb.go): a restore is dozens of reads, a different shape from the
 	// instance verbs.
@@ -377,8 +377,12 @@ func newCLILimits() *cliLimits {
 		// Wrong codes are counted against the signed-in ADDRESS and the client
 		// IP, never the session token: a session is re-minted by signing in
 		// again, so a token-keyed counter is one the attacker resets at will.
+		// guessAddr/guessIP are the DECISION budget (the POST that resolves a
+		// typed code); lookAddr/lookIP are the GET lookup budget.
 		guessAddr: newRateLimiter(cliGuessBurst, cliRateWindow),
 		guessIP:   newRateLimiter(cliGuessBurst, cliRateWindow),
+		lookAddr:  newRateLimiter(cliGuessBurst, cliRateWindow),
+		lookIP:    newRateLimiter(cliGuessBurst, cliRateWindow),
 		write:     newRateLimiter(cliWriteBurst, cliRateWindow),
 		// Ship gets its own budget, on its own window, keyed by token rather
 		// than address (see handleAPIShip) — an upload is a different shape
@@ -1548,16 +1552,19 @@ type methodRow struct {
 // shared chrome ("top"/"bottom") keeps working unchanged.
 type cliPage struct {
 	page
-	Code string // the code the human typed, echoed back into the form
-	// LinkCode is the code carried by the ?code= in the URL they followed.
-	// Shown ONLY as something to check against the terminal's screen — never
-	// prefilled into the form, never resolved. See handleCLIApprovePage.
-	LinkCode string
-	Console  string // this deployment's origin — the -console the CLI needs
-	Request  *CLIAuthRequest
-	Tokens   []CLIToken
-	Methods  []methodRow
-	Days     int
+	Code    string // the code the human typed, echoed back into the form
+	Console string // this deployment's origin — the -console the CLI needs
+	Request *CLIAuthRequest
+	// Place is where Request dialled from, by GeoIP (cliplace.go), and
+	// Started how long ago it began; both only beside a described Request.
+	Place   cliPlace
+	Started time.Duration
+	// Label names the agent or terminal a decision was made about, for the
+	// decided page.
+	Label   string
+	Tokens  []CLIToken
+	Methods []methodRow
+	Days    int
 	// ServiceAccounts maps a service credential's account id to that
 	// account's sqid, so the read-only mirror can say WHERE a row is managed
 	// and link there. Built here rather than hung on CLIToken because the
@@ -1572,6 +1579,39 @@ func (p cliPage) MethodsText(id string) string {
 	return copyText("methods."+id, "address", p.Address)
 }
 
+// CLIText is the approval page's copy by id (signincopy.go).
+func (p cliPage) CLIText(id string) string { return copyText(id) }
+
+// Lede names what is asking and the console it is asking to use, by the
+// same name the page's header gives it (Brand, filled by chrome).
+func (p cliPage) Lede() string {
+	label := ""
+	if p.Request != nil {
+		label = p.Request.Label
+	}
+	if label == "" {
+		label = copyText("cli.unnamed")
+	}
+	return copyText("cli.lede", "label", label, "console", p.Brand)
+}
+
+// ApprovedText sends the person back to the agent that asked.
+func (p cliPage) ApprovedText() string {
+	label := p.Label
+	if label == "" {
+		label = copyText("cli.unnamed")
+	}
+	return copyText("cli.approved", "label", label)
+}
+
+// StartedText says how long ago the described login began.
+func (p cliPage) StartedText() string {
+	if p.Started < time.Minute {
+		return copyText("cli.started_now")
+	}
+	return copyText("cli.started", "ago", humanAge(p.Started))
+}
+
 func (s *Server) renderCLI(w http.ResponseWriter, status int, name string, p cliPage) {
 	s.chrome(&p.page)
 	_ = s.writeTemplate(w, status, name, p)
@@ -1579,36 +1619,94 @@ func (s *Server) renderCLI(w http.ResponseWriter, status int, name string, p cli
 
 // handleCLIApprovePage is where the printed link lands. A signed-out visitor
 // gets the front page, asked to sign in, with next set back here (spec 8). A
-// code-shaped ?code= rides along in next only so it can be shown again for
-// comparison; the console never carries a pending approval through an
-// authentication it has not finished.
+// code-shaped ?code= rides along in next; the console never carries a
+// pending approval through an authentication it has not finished.
 //
-// IT DELIBERATELY DOES NOT ACT ON ?code=. Not to resolve it, not to look it
-// up, and above all not to render an Approve button for it. A prefilled code
-// that arrives one click from approval is the device-code phishing attack that
-// has been run at scale against Microsoft tenants: the attacker starts the
-// flow, sends the victim the ready-made link with a plausible pretext, and one
-// click binds a 90-day credential — held by the attacker — to the victim's
-// identity. Requiring the code to be TYPED is what breaks it: to type it you
-// have to be reading it off a terminal you started, and a code you cannot see
-// is one you cannot transcribe. The value from the URL is shown only as
-// something to check against your screen, never as something to submit.
+// SIGNED IN, IT ACTS ON ?code=: it looks the code up and, for a live login,
+// describes it and offers Approve. This reverses the old rule that nothing is
+// approved by following a link (Paul's ruling R1, agent login by link spec
+// §3). An agent can relay a link but cannot make a person type a code, and
+// the check that matters, "does your agent show this code?", is one the
+// person can still make by eye. GitHub and Google accept the same risk. What
+// stands between a phished link and a credential:
+//
+//   - a session: a signed-out visitor gets the front page and nothing more;
+//   - Approve and Deny are POSTs carrying the session's CSRF token, so this
+//     GET only ever describes;
+//   - Approve needs a fresh step-up (requireFreshAuth); Deny stays ungated;
+//   - the page shows the code, the self-reported label with its caveat,
+//     where the login dialled from and when, and asks the check question;
+//   - issuance tells the person (notifyCLIIssued), "That wasn't me" kills
+//     the request, and a request lives only CLIAuthTTL;
+//   - a GET lookup budget per signed-in address and per IP, checked BEFORE
+//     the lookup and spent only by lookups that find nothing, so past it a
+//     valid code gets the same 429 as a wrong one. It is separate from the
+//     decision budget the POSTs spend: a top-level navigation carries no
+//     CSRF token, so forced GETs must never lock a person out of Approve.
+//
+// Looking up writes nothing but that budget.
 func (s *Server) handleCLIApprovePage(w http.ResponseWriter, r *http.Request) {
+	code := NormalizeUserCode(r.URL.Query().Get("code"))
+	codeShaped := len(code) == userCodeLen+1
 	addr, raw, ok := s.session(r)
 	if !ok {
 		next := "/auth/cli"
-		if c := NormalizeUserCode(r.URL.Query().Get("code")); len(c) == userCodeLen+1 {
-			next += "?code=" + url.QueryEscape(c)
+		if codeShaped {
+			next += "?code=" + url.QueryEscape(code)
 		}
-		s.renderHome(w, r, homeForm{Next: next, Banner: copyText("home.cli_prompt")})
+		s.renderHome(w, r, homeForm{Next: next, Banner: copyText("cli.signin_prompt")})
 		return
 	}
-	p := cliPage{page: page{Title: "Approve a terminal", Address: addr, CSRF: raw},
+	p := cliPage{page: page{Title: copyText("cli.title"), Address: addr, CSRF: raw},
 		Days: int(CLITokenTTL / (24 * time.Hour))}
-	// Echoed for comparison only — no store lookup, which also means this page
-	// is not an oracle for enumerating live codes.
-	p.LinkCode = NormalizeUserCode(r.URL.Query().Get("code"))
+	switch {
+	case code == "":
+		// The bare page: the typed-code box, nothing to look up.
+	case !codeShaped:
+		// No code has this shape, so there is nothing to look up and nothing
+		// to guess: say the link's code is no good.
+		p.Error = copyText("cli.link_unknown")
+	default:
+		now := time.Now()
+		ip := s.clientIP(r)
+		if !s.cliBudgetOpen(s.cli.lookAddr, s.cli.lookIP, addr, ip, now) {
+			s.renderMessage(w, r, http.StatusTooManyRequests, "Too many attempts",
+				"Too many bad login codes. Wait a minute, then try again.")
+			return
+		}
+		req, err := s.store.CLIAuthByUserCode(code, now)
+		if err != nil {
+			s.cliBudgetSpend(s.cli.lookAddr, s.cli.lookIP, addr, ip, now)
+			p.Error = copyText("cli.link_unknown")
+			break
+		}
+		s.describeCLI(&p, req, now)
+	}
 	s.renderCLI(w, http.StatusOK, "cli_approve", p)
+}
+
+// describeCLI fills everything the approval page says about a live login,
+// for both ways of reaching it (the link's GET and the typed code's POST
+// continue), so neither can describe a login less truthfully than the other.
+func (s *Server) describeCLI(p *cliPage, req *CLIAuthRequest, now time.Time) {
+	p.Request = req
+	p.Place = s.cliPlaceFor(req.RemoteAddr)
+	p.Started = now.Sub(req.CreatedAt)
+}
+
+// cliBudgetOpen reports whether neither key is over its guess budget. It is
+// read-only (rateLimiter.tripped), so asking never spends: callers check it
+// BEFORE resolving a code and spend only on a miss with cliBudgetSpend.
+// The check-then-spend gap lets a burst of concurrent requests overshoot the
+// budget by at most the number in flight, which is acceptable here.
+func (s *Server) cliBudgetOpen(addrL, ipL *rateLimiter, addr, ip string, now time.Time) bool {
+	return !addrL.tripped(addr, now) && !ipL.tripped(ip, now)
+}
+
+// cliBudgetSpend records one miss against both keys.
+func (s *Server) cliBudgetSpend(addrL, ipL *rateLimiter, addr, ip string, now time.Time) {
+	addrL.allow(addr, now)
+	ipL.allow(ip, now)
 }
 
 // handleCLIApprove is both steps a human takes, distinguished by action:
@@ -1635,7 +1733,7 @@ func (s *Server) handleCLIApprove(w http.ResponseWriter, r *http.Request) {
 	code := NormalizeUserCode(r.FormValue("code"))
 	action := r.FormValue("action")
 	now := time.Now()
-	p := cliPage{page: page{Title: "Approve a terminal", Address: addr, CSRF: raw},
+	p := cliPage{page: page{Title: copyText("cli.title"), Address: addr, CSRF: raw},
 		Code: code, Days: int(CLITokenTTL / (24 * time.Hour))}
 
 	// Wrong codes are counted wherever a code is resolved, and against both
@@ -1644,15 +1742,18 @@ func (s *Server) handleCLIApprove(w http.ResponseWriter, r *http.Request) {
 	// binds THEIR terminal to YOUR address, which is the inverted-payoff half
 	// of this flow and the reason the counter has to exist even though ~39
 	// bits in ten minutes is not findable.
-	badCode := func() bool {
-		ip := s.clientIP(r)
-		okAddr := s.cli.guessAddr.allow(addr, now)
-		okIP := s.cli.guessIP.allow(ip, now)
-		return okAddr && okIP
-	}
+	//
+	// The budget is checked BEFORE any resolution, so a caller past the limit
+	// is refused whether or not the code is live and learns nothing.
+	ip := s.clientIP(r)
 	tooMany := func() {
 		s.renderMessage(w, r, http.StatusTooManyRequests, "Too many attempts",
 			"Too many bad login codes. Wait a minute, then try again.")
+	}
+
+	if !s.cliBudgetOpen(s.cli.guessAddr, s.cli.guessIP, addr, ip, now) {
+		tooMany()
+		return
 	}
 
 	switch action {
@@ -1668,6 +1769,12 @@ func (s *Server) handleCLIApprove(w http.ResponseWriter, r *http.Request) {
 		if action == "approve" && !s.requireFreshAuth(w, r, addr, raw) {
 			return
 		}
+		// Read the label first so the decided page can name the agent. A
+		// failed read changes nothing: the decision below reports the error
+		// and spends the budget exactly as before.
+		if req, lerr := s.store.CLIAuthByUserCode(code, now); lerr == nil {
+			p.Label = req.Label
+		}
 		var err error
 		if action == "deny" {
 			err = s.store.DenyCLIAuth(code, now)
@@ -1675,10 +1782,7 @@ func (s *Server) handleCLIApprove(w http.ResponseWriter, r *http.Request) {
 			err = s.store.ApproveCLIAuth(code, addr, now)
 		}
 		if err != nil {
-			if !badCode() {
-				tooMany()
-				return
-			}
+			s.cliBudgetSpend(s.cli.guessAddr, s.cli.guessIP, addr, ip, now)
 			p.Error = "That code has expired or was already used. Run carlos auth login again for a fresh one."
 			s.renderCLI(w, http.StatusOK, "cli_approve", p)
 			return
@@ -1692,16 +1796,13 @@ func (s *Server) handleCLIApprove(w http.ResponseWriter, r *http.Request) {
 		// "continue": describe the terminal, then let the human decide.
 		req, err := s.store.CLIAuthByUserCode(code, now)
 		if err != nil {
-			if !badCode() {
-				tooMany()
-				return
-			}
+			s.cliBudgetSpend(s.cli.guessAddr, s.cli.guessIP, addr, ip, now)
 			p.Error = "No login is waiting on that code — check what your terminal printed. " +
 				"Codes last ten minutes."
 			s.renderCLI(w, http.StatusOK, "cli_approve", p)
 			return
 		}
-		p.Request = req
+		s.describeCLI(&p, req, now)
 		s.renderCLI(w, http.StatusOK, "cli_approve", p)
 	}
 }

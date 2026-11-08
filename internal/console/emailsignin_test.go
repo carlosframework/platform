@@ -616,7 +616,7 @@ func TestInvitePageSignedOutPrefills(t *testing.T) {
 func TestCLIPageSignedOutBanner(t *testing.T) {
 	fx := newConsoleFixture(t)
 	status, _, body := get(t, newBrowser(t), fx.ts.URL+"/auth/cli")
-	if status != http.StatusOK || !strings.Contains(body, esc(copyText("home.cli_prompt"))) ||
+	if status != http.StatusOK || !strings.Contains(body, esc(copyText("cli.signin_prompt"))) ||
 		!strings.Contains(body, `name="next" value="/auth/cli"`) || !strings.Contains(body, `action="/auth/continue"`) {
 		t.Fatalf("signed-out /auth/cli = %d:\n%s", status, body)
 	}
