@@ -597,18 +597,27 @@ const (
 	markConflict                       // a mark was there already, and the history is active
 )
 
+// markObservation is what one mark step saw: its result, whether
+// MarkHostUsed wrote the mark (fresh), and whether the mode it read was
+// active. The two observations are the restore origin's evidence
+// (restore_origin.go); result alone decides the create, as it always has.
+type markObservation struct {
+	result        markResult
+	fresh, active bool
+}
+
 // markHost is the mark step: the mode, then the create-only mark. A refusal
-// is the door's answer; otherwise it reports whether the create may go on.
-// A conflict once active is the caller's to judge (markForCreate,
-// markBeforeCreate).
-func (s *Server) markHost(ctx context.Context, u provision.HostUse) (markResult, *doorRefusal) {
+// is the door's answer (and a zero observation); otherwise it reports
+// whether the create may go on, and what it observed. A conflict once
+// active is the caller's to judge (markForCreate, markBeforeCreate).
+func (s *Server) markHost(ctx context.Context, u provision.HostUse) (markObservation, *doorRefusal) {
 	mode, err := s.hostsMode(ctx)
 	if err != nil {
 		log.Printf("console: hosts used: read the mode for %s: %v", u.Host, err)
-		return 0, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: msgHostUnchecked(u.Host)}
+		return markObservation{}, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: msgHostUnchecked(u.Host)}
 	}
 	if mode == provision.HostsModeInvalidated {
-		return 0, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: msgHostsInvalidated}
+		return markObservation{}, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: msgHostsInvalidated}
 	}
 	if u.At.IsZero() {
 		u.At = time.Now().UTC()
@@ -616,27 +625,29 @@ func (s *Server) markHost(ctx context.Context, u provision.HostUse) (markResult,
 	fresh, err := provision.MarkHostUsed(ctx, s.cfg.Releases, u)
 	if err != nil {
 		log.Printf("console: hosts used: mark %s: %v", u.Host, err)
-		return 0, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: msgHostUnchecked(u.Host)}
+		return markObservation{}, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: msgHostUnchecked(u.Host)}
 	}
+	obs := markObservation{result: markConflict, fresh: fresh, active: mode == provision.HostsModeActive}
 	if fresh || mode != provision.HostsModeActive {
-		return markPass, nil
+		obs.result = markPass
 	}
-	return markConflict, nil
+	return obs, nil
 }
 
 // markForCreate marks u.Host for a create whose door has already settled
 // that no record of its own stands under the key (the lifetime create's
 // step 2). A mark already there refuses once the history is active (S1),
-// whoever wrote it: an earlier record's, or a concurrent create's.
-func (s *Server) markForCreate(ctx context.Context, u provision.HostUse) *doorRefusal {
-	res, ref := s.markHost(ctx, u)
+// whoever wrote it: an earlier record's, or a concurrent create's. It hands
+// back what the mark step observed, for the restore origin.
+func (s *Server) markForCreate(ctx context.Context, u provision.HostUse) (markObservation, *doorRefusal) {
+	obs, ref := s.markHost(ctx, u)
 	if ref != nil {
-		return ref
+		return markObservation{}, ref
 	}
-	if res == markConflict {
-		return &doorRefusal{Status: http.StatusConflict, Msg: msgHostUsed(u.Host)}
+	if obs.result == markConflict {
+		return markObservation{}, &doorRefusal{Status: http.StatusConflict, Msg: msgHostUsed(u.Host)}
 	}
-	return nil
+	return obs, nil
 }
 
 // markBeforeCreate is the mark for a create-only writer that has not read
@@ -646,11 +657,11 @@ func (s *Server) markForCreate(ctx context.Context, u provision.HostUse) *doorRe
 // landed gets the door's ordinary answer and not S1. Anything else is S1. A
 // failed read refuses (S2). The read costs nothing until a mark conflicts.
 func (s *Server) markBeforeCreate(ctx context.Context, u provision.HostUse, key string) error {
-	res, ref := s.markHost(ctx, u)
+	obs, ref := s.markHost(ctx, u)
 	if ref != nil {
 		return &hostsUsedError{*ref}
 	}
-	if res != markConflict {
+	if obs.result != markConflict {
 		return nil
 	}
 	_, _, err := s.cfg.Releases.Get(ctx, key)

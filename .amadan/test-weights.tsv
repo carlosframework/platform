@@ -76,6 +76,7 @@ github.com/carlosframework/platform	TestSeededWiredCopyIsApplied	0.25
 github.com/carlosframework/platform	TestRegionLabelsCreateLinesThroughTheConsole	0.25
 github.com/carlosframework/platform/internal/console	TestALapsedWriterCannotOverwriteTheNextWritersRevoke	60.5
 github.com/carlosframework/platform/internal/console	TestClaimConsoleMutationInvariant	60.1
+github.com/carlosframework/platform/internal/console	TestRestoreProvenanceSimulation	36.00
 github.com/carlosframework/platform/internal/console	TestPolicyWriterLeaseIsOneConsolePerBucket	30.4
 github.com/carlosframework/platform/internal/console	TestClaimConsoleMutationInvariantWitnesses	12.3
 github.com/carlosframework/platform/internal/console	TestConsoleScreensMeetTheBudget	4.2

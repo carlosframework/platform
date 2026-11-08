@@ -658,3 +658,157 @@ func elsewhere() { _ = ("INSERT INTO " + "apps") + suffix }
 		t.Fatalf("SQL declarations = %q, want %q", got, want)
 	}
 }
+
+func TestAllocationRestoreColumns(t *testing.T) {
+	s := openTestStore(t)
+	plain := testAllocation("a2", "h.example", 2)
+	restored := testAllocation("a3", "h.example", 3)
+	restored.RestoreOrigin, restored.RestoreOf = true, "r-1"
+	void := testAllocation("a4", "h.example", 4)
+	first := testAllocation("a1", "h.example", 1)
+	other := testAllocation("x1", "other.example", 1)
+	// Insert out of incarnation order.
+	for _, a := range []Allocation{restored, void, plain, first, other} {
+		if err := s.BeginAllocation(a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.SetAllocationState("a4", lifetimeVoid); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.HostLineage("h.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ops []string
+	for _, a := range got {
+		ops = append(ops, a.OpID)
+	}
+	if !reflect.DeepEqual(ops, []string{"a1", "a2", "a3"}) {
+		t.Fatalf("lineage = %v, want a1 a2 a3 (void excluded, by incarnation)", ops)
+	}
+	if got[0].RestoreOrigin || got[0].RestoreOf != "" || got[1].RestoreOrigin {
+		t.Fatalf("plain rows read as restore: %+v %+v", got[0], got[1])
+	}
+	if !got[2].RestoreOrigin || got[2].RestoreOf != "r-1" || got[2].Incarnation != 3 || string(got[2].Body) != `{"app":"shop"}` {
+		t.Fatalf("restore row did not round-trip: %+v", got[2])
+	}
+	pend, err := s.PendingAllocations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range pend {
+		if a.OpID == "a3" && (!a.RestoreOrigin || a.RestoreOf != "r-1") {
+			t.Fatalf("pending scan lost restore columns: %+v", a)
+		}
+	}
+}
+
+func TestRetirementEvidence(t *testing.T) {
+	s := openTestStore(t)
+	if r, err := s.NewestRetirement("h.example"); err != nil || r != nil {
+		t.Fatalf("empty host: %v, %v", r, err)
+	}
+	ret := func(op, kind string, inc uint64, body []byte) Retirement {
+		return Retirement{OpID: op, Kind: kind, Account: "bab", App: "shop", Host: "h.example", Incarnation: inc,
+			RecordETag: `"r"`, SlotETag: `"s"`, SlotIntent: "i", RecordBody: body}
+	}
+	if err := s.BeginRetirement(ret("n1", retireNormal, 1, []byte(`{"b":1}`))); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.BeginRetirement(ret("n2", retireNormal, 2, nil)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.NewestRetirement("h.example")
+	if err != nil || got == nil || got.OpID != "n2" || got.RecordBody != nil || got.Restorable {
+		t.Fatalf("newest = %+v, %v", got, err)
+	}
+	if err := s.BeginRetirement(ret("o0", retireOrphan, 0, nil)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.BeginRetirement(ret("c0", retireCleanup, 0, nil)); err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range []string{"o0", "c0", "missing"} {
+		if err := s.MarkRetirementRestorable(op); err == nil {
+			t.Fatalf("MarkRetirementRestorable(%s) = nil, want error", op)
+		}
+	}
+	// Body round-trips through the older row via a direct read.
+	var body []byte
+	if err := s.db.QueryRow(`SELECT record_body FROM record_retirements WHERE op_id = 'n1'`).Scan(&body); err != nil || string(body) != `{"b":1}` {
+		t.Fatalf("body = %q, %v", body, err)
+	}
+	// Marking is state-blind and idempotent.
+	for i := 0; i < 2; i++ {
+		if err := s.MarkRetirementRestorable("n2"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The flag stayed off the cleanup/orphan rows.
+	var n int
+	if err := s.db.QueryRow(`SELECT count(*) FROM record_retirements WHERE restorable = 1 AND kind <> 'normal'`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("non-normal restorable rows: %d, %v", n, err)
+	}
+
+	// Same incarnation and created_at, opposite restorable: the later insert wins.
+	for _, restorableFirst := range []bool{true, false} {
+		host := "tie-" + strconv.FormatBool(restorableFirst)
+		a, b := ret("t-a-"+host, retireNormal, 5, nil), ret("t-b-"+host, retireNormal, 5, nil)
+		a.Host, b.Host = host, host
+		if err := s.BeginRetirement(a); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.BeginRetirement(b); err != nil {
+			t.Fatal(err)
+		}
+		first, second := a.OpID, b.OpID
+		if err := s.MarkRetirementRestorable(map[bool]string{true: first, false: second}[restorableFirst]); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.db.Exec(`UPDATE record_retirements SET created_at = 1000 WHERE host = ?`, host); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.NewestRetirement(host)
+		if err != nil || got == nil {
+			t.Fatal(got, err)
+		}
+		if got.OpID != second || got.Restorable == restorableFirst {
+			t.Fatalf("restorableFirst=%v: newest = %s restorable=%v, want the later insert %s", restorableFirst, got.OpID, got.Restorable, second)
+		}
+	}
+}
+
+func TestRestoreColumnsMigrateOldRows(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "console.db")
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`CREATE TABLE host_allocations (op_id TEXT PRIMARY KEY, account TEXT, app TEXT, host TEXT, incarnation INTEGER, state TEXT, body BLOB, predecessor_etag TEXT, stale_etag TEXT, app_lifetime TEXT, prev_owner_key TEXT NOT NULL DEFAULT '', created_at INTEGER)`,
+		`CREATE TABLE record_retirements (op_id TEXT PRIMARY KEY, kind TEXT, account TEXT, app TEXT, host TEXT, incarnation INTEGER, record_etag TEXT, slot_etag TEXT, slot_intent TEXT, cancels TEXT, state TEXT, created_at INTEGER)`,
+		`INSERT INTO host_allocations VALUES ('a1','bab','shop','h.example',1,'committed',x'7b7d','p','s','l','',1)`,
+		`INSERT INTO record_retirements VALUES ('r1','normal','bab','shop','h.example',1,'e','s','i','','committed',1)`,
+	} {
+		if _, err := raw.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw.Close()
+	for pass := 1; pass <= 2; pass++ {
+		s, err := Open(path)
+		if err != nil {
+			t.Fatalf("pass %d: %v", pass, err)
+		}
+		lin, err := s.HostLineage("h.example")
+		if err != nil || len(lin) != 1 || lin[0].RestoreOrigin || lin[0].RestoreOf != "" {
+			t.Fatalf("pass %d: lineage %+v, %v", pass, lin, err)
+		}
+		r, err := s.NewestRetirement("h.example")
+		if err != nil || r == nil || r.OpID != "r1" || r.RecordBody != nil || r.Restorable {
+			t.Fatalf("pass %d: retirement %+v, %v", pass, r, err)
+		}
+		s.Close()
+	}
+}

@@ -522,6 +522,13 @@ func (s *Store) migrate() error {
 		// the create removes and recovery removes if the create could not.
 		// "" for none.
 		`ALTER TABLE host_allocations ADD COLUMN prev_owner_key TEXT NOT NULL DEFAULT '';`,
+		// Instance restore (#658): an allocation made by a restore, and the
+		// retirement op it restores; a retirement's record body (for the
+		// restore to put back) and whether it may be restored.
+		`ALTER TABLE host_allocations ADD COLUMN restore_origin INTEGER NOT NULL DEFAULT 0;`,
+		`ALTER TABLE host_allocations ADD COLUMN restore_of TEXT NOT NULL DEFAULT '';`,
+		`ALTER TABLE record_retirements ADD COLUMN record_body BLOB;`,
+		`ALTER TABLE record_retirements ADD COLUMN restorable INTEGER NOT NULL DEFAULT 0;`,
 		// Plans 4c: the account's throttle, JSON, "" for none.
 		`ALTER TABLE account_plans ADD COLUMN throttle TEXT NOT NULL DEFAULT '';`,
 		// Plans 4d: when the account's limits last fell from a paid

@@ -68,6 +68,9 @@ const (
 	// instanceCreateAfterClaimCheck: the door's holder and claim checks
 	// have been judged and admitted the host; no lock is held.
 	instanceCreateAfterClaimCheck = "after-claim-check"
+	// instanceCreateAfterRestoreProof: a restore's early restoreProof was
+	// eligible (instance restore #658); no lock is held.
+	instanceCreateAfterRestoreProof = "after-restore-proof"
 	// instanceCreateAfterRecordWrite: the record write returned with the
 	// record written, still inside the app lock and the host exclusion
 	// (createRecordMarked, createRecordWithLifetime).
@@ -1458,6 +1461,10 @@ type apiRecordView struct {
 	// RegionLabel is the record's region label (region labels spec §4),
 	// on every create, a fleet-placed one included ("fleet <name>").
 	RegionLabel string `json:"region_label,omitempty"`
+	// Restore says the create door accepted this record as a restore
+	// (instance restore #658, spec §3). It does not claim data came back:
+	// the first wake finds whatever the replica holds.
+	Restore bool `json:"restore,omitempty"`
 }
 
 func recordView(rec provision.Record) apiRecordView {
@@ -1618,6 +1625,10 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		// naming it. Ignored for an unowned environment. A team credential
 		// sends none; the scoped registration already decided its reach.
 		Scope string `json:"scope"`
+		// Restore brings a deleted instance back over its own hostname
+		// (instance restore #658, spec §3): the same create, decided by
+		// restoreProof at the door and again under the core's locks.
+		Restore bool `json:"restore"`
 	}
 	if !readJSON(w, r, &req) {
 		return
@@ -1663,6 +1674,60 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		jsonError(w, http.StatusBadRequest,
 			"invalid host — an instance host is one DNS label followed by ."+m.Domain)
 		return
+	}
+	// The app's placement, read once: a restore's early proof needs it, and
+	// every create's region resolution below.
+	var (
+		reg    consoleRegistry
+		placed string
+	)
+	readPlacement := func() bool {
+		var err error
+		if reg, err = openRegistry(s.cfg.Registry); err != nil {
+			log.Printf("console: api instances create %s/%s: open registry: %v", acct.Sqid, app, err)
+			jsonError(w, http.StatusBadGateway, "could not check this app's placement")
+			return false
+		}
+		if placed, err = s.appPlacement(reg, acct, app); err != nil {
+			log.Printf("console: api instances create %s/%s: check placement: %v", acct.Sqid, app, err)
+			jsonError(w, http.StatusBadGateway, "could not check this app's placement")
+			return false
+		}
+		return true
+	}
+	// A restore (instance restore #658, spec §3 item 1): ownership, then
+	// eligibility, right after the host is validated and the app's own
+	// placement and pool are read, and before the sibling, holder and claim
+	// checks or anything else that could name another owner, region
+	// resolution, the leftover rail or any history-dependent check. Another
+	// owner is answered S1 whatever else is wrong with the request. Every
+	// check below still runs once ownership has passed. This call holds no
+	// lock and is advisory: the deciding one runs under the create core's
+	// locks (createRecordWithLifetimeLocked), and its verdict alone decides.
+	// An ordinary create keeps its order exactly.
+	var restore *restoreAsk
+	restoreRegion := ""
+	if req.Restore {
+		if !readPlacement() {
+			return
+		}
+		ask := restoreAsk{Account: acct.Sqid, App: app, Lifetime: lifetime, Host: host,
+			Region: s.homeRegionIn(strings.TrimSpace(req.Region)), RegionSpecified: strings.TrimSpace(req.Region) != "",
+			AccountID: acct.ID, Kind: strings.TrimSpace(req.Kind), Role: strings.TrimSpace(req.Role),
+			Placement: placed, Pool: m.Pool, Addrs: req.Addrs, From: req.From != nil, Import: req.Import != nil}
+		v := s.restoreProof(ctx, ask)
+		if v.Refusal != nil {
+			writeDoorRefusalJSON(w, r, v.Refusal)
+			return
+		}
+		// Row 5 as this request was admitted: a unit admitted before the
+		// cutover never reaches the lifetime create, so it cannot restore.
+		if !lifetimesUnit(r.Context()) {
+			jsonError(w, http.StatusConflict, msgRestoreUnavailable(host))
+			return
+		}
+		restore, restoreRegion = &ask, v.Region
+		instanceCreateStage(instanceCreateAfterRestoreProof, host)
 	}
 	if err := s.demoRecordReservation(r.Context(), provision.Record{Host: host}); err != nil {
 		jsonError(w, http.StatusConflict, demoCopy["DEMO-POLICY"])
@@ -1787,16 +1852,8 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// "fleet/<name>" value would fail provision.ValidRegion's shape anyway
 	// (no "/"), which is exactly why this has to be a check made BEFORE
 	// that validation, not alongside it.
-	reg, err := openRegistry(s.cfg.Registry)
-	if err != nil {
-		log.Printf("console: api instances create %s/%s: open registry: %v", acct.Sqid, app, err)
-		jsonError(w, http.StatusBadGateway, "could not check this app's placement")
-		return
-	}
-	placed, err := s.appPlacement(reg, acct, app)
-	if err != nil {
-		log.Printf("console: api instances create %s/%s: check placement: %v", acct.Sqid, app, err)
-		jsonError(w, http.StatusBadGateway, "could not check this app's placement")
+	// A restore read it already, before its early proof.
+	if restore == nil && !readPlacement() {
 		return
 	}
 	if s.cfg.Demo.Fleet != "" && placed == "fleet/"+s.cfg.Demo.Fleet {
@@ -1807,12 +1864,16 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// (nearest-region spec §7, R2). It runs BEFORE every check an explicit
 	// region meets, and never for a fleet-placed app, a replica, or anything
 	// but a socket-backed instance. Named pools need explicit HA membership.
+	// A restore takes the stored body's region instead (spec §3 item 2) and
+	// meets every check after this one unchanged.
 	raw := strings.TrimSpace(req.Region)
 	regionFrom := ""
 	if raw != "" {
 		regionFrom = "request"
 	}
-	if raw == "" && placed == "" && strings.TrimSpace(req.Role) == "" &&
+	if restore != nil {
+		raw = restoreRegion
+	} else if raw == "" && placed == "" && strings.TrimSpace(req.Role) == "" &&
 		(provision.Record{Kind: strings.TrimSpace(req.Kind), Addrs: req.Addrs}).DerivesPaths() {
 		appRegion, _, err := s.appRegion(acct.ID, app)
 		if err != nil {
@@ -2292,28 +2353,34 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// the new record cannot inherit that database. Last of the checks, after
 	// every validation above, and BEFORE the store walk below, so a refused
 	// create never provisions a bucket either.
-	if ref := s.leftoverReplicaRefusal(r.Context(), leftoverCreate{
-		HAData: s.shouldStampHA(rec) && !seeded && rec.DerivesPaths(),
-		logTag: "api instances create " + acct.Sqid + "/" + app,
-		host:   host, region: region, pool: rec.Pool,
-		exists: func(ctx context.Context) (bool, error) {
-			// Judged when admitted on (a nil judge is GetRecord): a stale
-			// body is no record, and the create replaces it.
-			_, _, err := s.readRecord(ctx, acct.Sqid, app, host)
-			if errors.Is(err, os.ErrNotExist) {
-				return false, nil
-			}
-			return err == nil, err
-		},
-		// The same two answers the CreateRecord call below gives.
-		duplicate:  doorRefusal{Status: http.StatusConflict, Msg: "instance " + host + " already exists"},
-		readFailed: doorRefusal{Status: http.StatusBadGateway, Msg: "could not create the instance — try again"},
-		taken:      host + " still holds data from a deleted instance. Choose another address, or ask an operator to purge it.",
-		unsure:     "could not check whether " + host + " is free. Try again.",
-	}); ref != nil {
-		setNoCapacityRetryAfter(w, ref)
-		jsonError(w, ref.Status, ref.Msg)
-		return
+	//
+	// A restore never asks it (spec §3 item 4): the replica under its own
+	// hostname is the data it brings back, and its duplicate and staging
+	// answers are restoreProof's (the admission table's rows 4 and 12).
+	if restore == nil {
+		if ref := s.leftoverReplicaRefusal(r.Context(), leftoverCreate{
+			HAData: s.shouldStampHA(rec) && !seeded && rec.DerivesPaths(),
+			logTag: "api instances create " + acct.Sqid + "/" + app,
+			host:   host, region: region, pool: rec.Pool,
+			exists: func(ctx context.Context) (bool, error) {
+				// Judged when admitted on (a nil judge is GetRecord): a stale
+				// body is no record, and the create replaces it.
+				_, _, err := s.readRecord(ctx, acct.Sqid, app, host)
+				if errors.Is(err, os.ErrNotExist) {
+					return false, nil
+				}
+				return err == nil, err
+			},
+			// The same two answers the CreateRecord call below gives.
+			duplicate:  doorRefusal{Status: http.StatusConflict, Msg: "instance " + host + " already exists"},
+			readFailed: doorRefusal{Status: http.StatusBadGateway, Msg: "could not create the instance — try again"},
+			taken:      host + " still holds data from a deleted instance. Choose another address, or ask an operator to purge it.",
+			unsure:     "could not check whether " + host + " is free. Try again.",
+		}); ref != nil {
+			setNoCapacityRetryAfter(w, ref)
+			jsonError(w, ref.Status, ref.Msg)
+			return
+		}
 	}
 	// Plain, seeded and imported creates hold the account lock even without
 	// plans: fleet key replacement checks their records under the same lock.
@@ -2508,9 +2575,20 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		}
 	case lifetimesUnit(ctx):
 		// Dispatch by the admitted unit (lifetimes.go): the lifetime
-		// create, which answers the record as written.
+		// create, which answers the record as written. A seeded or imported
+		// create left this handler above; this plain one may record a
+		// restore origin (restore_origin.go), and only for this call. A
+		// restore carries its intent instead, never the origin: the core
+		// decides it again under its locks (restore_door.go).
 		var created *provision.Record
-		if created, recordWriteErr = s.createRecordWithLifetime(ctx, rec, lifetime); recordWriteErr == nil {
+		originCtx := ctx
+		switch {
+		case restore != nil:
+			originCtx = withRestore(ctx, *restore)
+		case req.From == nil && req.Import == nil:
+			originCtx = withOriginEligible(ctx)
+		}
+		if created, recordWriteErr = s.createRecordWithLifetime(originCtx, rec, lifetime); recordWriteErr == nil {
 			rec = *created
 		}
 	default:
@@ -2594,6 +2672,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	out := recordView(rec)
 	out.PrivateStoreBucket = privateBucket
 	out.RegionFrom = regionFrom
+	out.Restore = restore != nil
 	// Every non-fleet placement is named, replicas included (codex
 	// plan-R3 6); a fleet-placed record's Region is the fleet itself.
 	if placed == "" {

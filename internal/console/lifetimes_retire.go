@@ -1,6 +1,7 @@
 package console
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -139,6 +140,10 @@ func (s *Server) retireRecordWithLifetimeLocked(ctx context.Context, acct, app, 
 		return s.retireStaleLocked(ctx, acct, app, host, obs, liveOwned)
 	}
 	rec, etag, slotETag := obs.Rec, obs.ETag, obs.SlotETag
+	// The candidate for restore evidence (#658): the exact bytes at
+	// RecordETag. A record migrated in this call keeps none (its migrated
+	// bytes are not to hand, and it has no allocation at its incarnation).
+	body := obs.Raw
 	if rec.Incarnation == 0 && slot == nil { // (e): legacy, bound to this read
 		mrec, _, metag, state, err := s.migrateHostLifetimeLocked(ctx, acct, app, host, obs.ETag)
 		switch {
@@ -154,7 +159,7 @@ func (s *Server) retireRecordWithLifetimeLocked(ctx context.Context, acct, app, 
 		if slot, slotETag, err = provision.ReadHostIncarnation(ctx, s.cfg.Releases, host); err != nil {
 			return fmt.Errorf("console: lifetimes: retire %s: read the migrated slot: %w", key, err)
 		}
-		rec, etag = mrec, metag
+		rec, etag, body = mrec, metag, nil
 		liveOwned = slotOwnedBy(slot, acct, app) && slot.State == provision.SlotLive
 	}
 	// (f)
@@ -169,7 +174,7 @@ func (s *Server) retireRecordWithLifetimeLocked(ctx context.Context, acct, app, 
 		return err
 	}
 	r := Retirement{OpID: opID, Kind: retireNormal, Account: acct, App: app, Host: host, Incarnation: rec.Incarnation,
-		RecordETag: etag, SlotETag: slotETag, SlotIntent: slot.Intent, State: lifetimePending}
+		RecordETag: etag, SlotETag: slotETag, SlotIntent: slot.Intent, State: lifetimePending, RecordBody: body}
 	if err := s.store.BeginRetirement(r); err != nil {
 		return fmt.Errorf("console: lifetimes: begin the retirement of %s: %w", host, err)
 	}
@@ -227,6 +232,13 @@ func (s *Server) retireStaleLocked(ctx context.Context, acct, app, host string, 
 //     captured bytes → N1; another ETag at N → fence, refused.
 //
 // A failed write or re-read is pending, never a terminal branch.
+//
+// A normal row with a captured body is marked restorable (#658, spec §5)
+// once its tombstone is proven, and the mark is durable before N2 or N3:
+// N1's own write landed, or a tombstone observed at the key (the pred
+// branch before N2, the retired branch before N3) is the one written over
+// exactly that body (provenTombstone). A failed mark is pending, so the
+// tombstone stays for the next pass to prove.
 func (s *Server) retirementStepsLocked(ctx context.Context, r Retirement) error {
 	// The canary-retire guard's evidence, first: N1 turns the record into
 	// its tombstone, which every reader takes as gone, and recovery enters
@@ -250,6 +262,17 @@ func (s *Server) retirementStepsLocked(ctx context.Context, r Retirement) error 
 		return errLifetimePending
 	}
 	ctx = provision.WithLifetimes(ctx, s.judge)
+	marked := false
+	mark := func() error {
+		if marked || r.Kind != retireNormal || r.RecordBody == nil {
+			return nil
+		}
+		if err := s.store.MarkRetirementRestorable(r.OpID); err != nil {
+			return pending("record the restore evidence", err)
+		}
+		marked = true
+		return nil
+	}
 	for round := 0; round < retireRounds; round++ {
 		obs, err := s.classifyLocked(ctx, r.Account, r.App, r.Host)
 		if err != nil {
@@ -265,6 +288,11 @@ func (s *Server) retirementStepsLocked(ctx context.Context, r Retirement) error 
 			return s.settleRetirement(ctx, r, lifetimeVoid, nil)
 		case retired:
 			if obs.Present {
+				if provenTombstone(r, obs) {
+					if err := mark(); err != nil {
+						return err
+					}
+				}
 				if err := s.deleteUnderRetiredSlot(ctx, r, true); err != nil {
 					return pending("remove the body under the retired slot", err)
 				}
@@ -298,8 +326,13 @@ func (s *Server) retirementStepsLocked(ctx context.Context, r Retirement) error 
 			if err := s.store.ConvertRetirementKind(r.OpID, retireCleanup, obs.ETag); err != nil {
 				return pending("convert to a cleanup", err)
 			}
-			r.Kind, r.RecordETag = retireCleanup, obs.ETag
+			r.Kind, r.RecordETag, r.RecordBody = retireCleanup, obs.ETag, nil
 		case rec.Retired && rec.Incarnation == r.Incarnation:
+			if provenTombstone(r, obs) {
+				if err := mark(); err != nil {
+					return err
+				}
+			}
 			if done, err := s.retireSlotStep(ctx, r, logf); done { // N2, then N3 from the retired branch
 				return err
 			}
@@ -324,6 +357,12 @@ func (s *Server) retirementStepsLocked(ctx context.Context, r Retirement) error 
 			if err != nil && !errors.Is(err, release.ErrCASConflict) {
 				return pending("write the tombstone", err)
 			}
+			if err == nil && bytes.Equal(obs.Raw, r.RecordBody) {
+				// N1's own CAS on the captured bytes landed: proven.
+				if err := mark(); err != nil {
+					return err
+				}
+			}
 			// Landed or lost: on from what is there now.
 		default:
 			// The same lifetime under another ETag: changed in its lifetime.
@@ -341,6 +380,24 @@ func (s *Server) retirementStepsLocked(ctx context.Context, r Retirement) error 
 	}
 	logf("no settled step after %d rounds (pending)", retireRounds)
 	return errLifetimePending
+}
+
+// provenTombstone reports whether obs is the tombstone N1 writes over r's
+// captured body (#658, spec §5): a normal row with a body, a retired record
+// at the key with the row's incarnation, and a record_seq exactly one past
+// the body's (TombstoneBody keeps record_seq and WriteRecord advances it by
+// one; a body with no counter reads as 0). Anything unreadable is no proof.
+func provenTombstone(r Retirement, obs provision.Observation) bool {
+	if r.Kind != retireNormal || r.RecordBody == nil || !obs.Present || obs.Rec == nil ||
+		!obs.Rec.Retired || obs.Rec.Incarnation != r.Incarnation {
+		return false
+	}
+	_, base, err := provision.RecordSequence(r.RecordBody)
+	if err != nil || base == ^uint64(0) {
+		return false
+	}
+	_, seq, err := provision.RecordSequence(obs.Raw)
+	return err == nil && seq == base+1
 }
 
 // retireSlotStep is N2, O1 and C1's slot write. done reports that the caller

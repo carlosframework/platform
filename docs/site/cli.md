@@ -1248,6 +1248,37 @@ would reach that quota between them.
 `--private-storage=false` turns the policy off. Instances created before it
 keep the bindings and buckets they already have.
 
+#### Bringing back a deleted instance
+
+Deleting an instance keeps its database. To bring the instance back with
+that data, create it again on the same host with `--restore`:
+
+```sh
+carlos instances delete --app jam --host acme.jam.bab.oncarlos.com
+carlos instances create --app jam --host acme.jam.bab.oncarlos.com --restore
+```
+
+A service credential with the `instance` role does the same through the
+create door, with `"restore": true` in the body. The instance wakes with
+whatever data it kept when it was deleted. `"restore": true` in the answer
+means the restore was accepted, not that the data is already back.
+
+Without `--restore`, a create on a host that has held data is refused, as it
+always has been. The refusal often says when `--restore` would work, but not
+every time, so if the instance was yours, try `--restore`.
+
+A restore works only when all of these are true:
+
+- The same app in the same account deleted the instance. An app deleted and
+  created again under the same name counts as a different app.
+- The instance was created after restore became available, and deleted after
+  that too.
+- It is a plain instance: no seed, import, pool, fleet placement or high
+  availability.
+- You restore it from the console in the region it lived in.
+
+Anything else is refused with the reason, and nothing is written.
+
 **The edge-local door.** Some apps run their own processes on a box beside their instances: a router that serves many customers under one domain, a relay, a sync loop. Dialling each instance's socket directly stops working when an instance sleeps, moves to another box, or changes where its socket lives. The edge-local door is one socket those processes dial instead, wherever the instance is.
 
 ```sh

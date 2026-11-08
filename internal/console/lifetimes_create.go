@@ -95,6 +95,33 @@ func (s *Server) createRecordWithLifetimeLocked(ctx context.Context, rec provisi
 	if err := s.regionalRecheck(ctx, rec); err != nil {
 		return nil, err
 	}
+	// A restore's deciding evaluation (instance restore #658, spec §3 items
+	// 1 and 5): both stages again, under the app lock and the hostname
+	// exclusion held here, about the record about to be written, and before
+	// anything below may answer for it, whatever the record's kind. Its
+	// verdict alone decides the restore for the rest of this hold.
+	ask, restoring := restoreFrom(ctx)
+	var restored restoreVerdict
+	if restoring {
+		// The history's admission (S5, S4) first, and only here for a
+		// restore: nothing between the deciding evaluation and the mark may
+		// answer for it but a store or bucket error. Both stay fail-closed.
+		if rec.DataKind() {
+			if ref := s.gateDataCreate(ctx, rec.Host, rec.Region); ref != nil {
+				return nil, &hostsUsedError{*ref}
+			}
+		}
+		ask.Account, ask.App, ask.Host, ask.AccountID, ask.Lifetime = rec.Account, rec.App, host, acct.ID, life.Lifetime
+		shape := rec
+		ask.Shape = &shape
+		restored = s.restoreProof(ctx, ask)
+		switch {
+		case restored.Duplicate:
+			return nil, fmt.Errorf("console: lifetimes: restore %s: a record of this lifetime exists: %w", host, release.ErrCASConflict)
+		case restored.Refusal != nil:
+			return nil, &hostsUsedError{*restored.Refusal}
+		}
+	}
 	// Step 1.
 	if err := s.admit(host, ""); err != nil {
 		return nil, err
@@ -135,13 +162,37 @@ func (s *Server) createRecordWithLifetimeLocked(ctx context.Context, rec provisi
 	// (gateDataCreate) and marks its hostname after every check above,
 	// step 2's record read among them, and before anything is persisted. Nothing is durable yet, so a refusal leaves
 	// nothing behind.
+	var obs markObservation
 	if rec.DataKind() {
-		if ref := s.gateDataCreate(ctx, rec.Host, rec.Region); ref != nil {
+		if !restoring { // a restore was admitted before its deciding evaluation
+			if ref := s.gateDataCreate(ctx, rec.Host, rec.Region); ref != nil {
+				return nil, &hostsUsedError{*ref}
+			}
+		}
+		var ref *doorRefusal
+		obs, ref = s.markForCreate(ctx, recordUse(rec))
+		switch {
+		case ref == nil:
+		case markConflicted(ref, host) && restoring:
+			// The mark is this lineage's own: the deciding evaluation read
+			// it naming this account and app, and found the restore
+			// eligible. Nothing else passes a conflicting mark.
+		case markConflicted(ref, host):
+			// C2: S1, unless a restore of this same request would pass.
+			return nil, &hostsUsedError{s.restoreHint(ctx, rec, acct.ID, life.Lifetime, *ref)}
+		default:
 			return nil, &hostsUsedError{*ref}
 		}
-		if ref := s.markForCreate(ctx, recordUse(rec)); ref != nil {
-			return nil, &hostsUsedError{*ref}
-		}
+	}
+	// The restore origin (restore_origin.go; #658 spec §4 stage 2 item 3):
+	// only the instance door's plain create, and only when this create's own
+	// mark step read the history active and wrote the mark fresh, with
+	// lifetimes on. The record's own seed and demo markers are a second
+	// check, never the first. A restore never sets it (it sets RestoreOf).
+	a.RestoreOrigin = originEligible(ctx) && rec.DataKind() && obs.fresh && obs.active && s.lifetimesOn() &&
+		rec.Seed == nil && rec.Demo == nil && rec.DemoClaim == nil
+	if restoring {
+		a.RestoreOf = restored.RetirementOp
 	}
 	if err := s.store.BeginAllocation(a); err != nil {
 		return nil, fmt.Errorf("console: lifetimes: begin allocation of %s: %w", host, err)

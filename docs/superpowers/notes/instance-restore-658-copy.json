@@ -1,0 +1,81 @@
+{
+  "approved_by": "Paul",
+  "approved_on": "2026-11-08",
+  "review": "3gv22ytvaciobldxlhzysfgk4y",
+  "revised_on": "2026-11-08",
+  "revised_review": "67scetqmflhf6wwczzdhtwwnsq",
+  "strings": [
+    {
+      "id": "docs.restore.heading",
+      "text": "Bringing back a deleted instance"
+    },
+    {
+      "id": "docs.restore.intro",
+      "text": "Deleting an instance keeps its database. To bring the instance back with that data, create it again on the same host with `--restore`:"
+    },
+    {
+      "id": "docs.restore.service",
+      "text": "A service credential with the `instance` role does the same through the create door, with `\"restore\": true` in the body. The instance wakes with whatever data it kept when it was deleted. `\"restore\": true` in the answer means the restore was accepted, not that the data is already back."
+    },
+    {
+      "id": "docs.restore.without",
+      "text": "Without `--restore`, a create on a host that has held data is refused, as it always has been. The refusal often says when `--restore` would work, but not every time, so if the instance was yours, try `--restore`."
+    },
+    {
+      "id": "docs.restore.conditions",
+      "text": "A restore works only when all of these are true:"
+    },
+    {
+      "id": "docs.restore.cond.owner",
+      "text": "The same app in the same account deleted the instance. An app deleted and created again under the same name counts as a different app."
+    },
+    {
+      "id": "docs.restore.cond.age",
+      "text": "The instance was created after restore became available, and deleted after that too."
+    },
+    {
+      "id": "docs.restore.cond.plain",
+      "text": "It is a plain instance: no seed, import, pool, fleet placement or high availability."
+    },
+    {
+      "id": "docs.restore.cond.region",
+      "text": "You restore it from the console in the region it lived in."
+    },
+    {
+      "id": "docs.restore.closing",
+      "text": "Anything else is refused with the reason, and nothing is written."
+    },
+    {
+      "id": "restore.R1",
+      "text": "Could not check whether <host> can be restored. Try again."
+    },
+    {
+      "id": "restore.R2",
+      "text": "<host> can't be restored on this platform yet. Ask an operator."
+    },
+    {
+      "id": "restore.R4",
+      "text": "<host> belonged to an earlier app named <app>, so it can't be restored into this one."
+    },
+    {
+      "id": "restore.R5",
+      "text": "<host> can only be restored from the console in <region>."
+    },
+    {
+      "id": "restore.R6",
+      "text": "<host> has a move's copy waiting, so it can't be restored. Ask an operator."
+    },
+    {
+      "id": "restore.R7",
+      "text": "<host> can't be restored: restore works for plain instances only."
+    },
+    {
+      "id": "restore.R8",
+      "text": "<host> was created or deleted before restore was available, so it can't be restored."
+    },
+    {
+      "id": "restore.C2",
+      "text": "<host> held this app's data before. To bring it back, create it with --restore."
+    }
+  ]
+}

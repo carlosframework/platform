@@ -58,6 +58,12 @@ type Allocation struct {
 	// removes it at step 5; recovery removes it, observed afresh, before
 	// it commits the allocation.
 	PrevOwnerKey string
+	// RestoreOrigin marks the allocation of a fresh create a later instance
+	// restore may build on (restore_origin.go; the create core sets it).
+	// RestoreOf is, on a restore's own allocation, the op id of the
+	// retirement it restores, "" otherwise.
+	RestoreOrigin bool
+	RestoreOf     string
 }
 
 // Retirement is one pending retirement of a record or a slot. Cancels names
@@ -67,6 +73,16 @@ type Retirement struct {
 	Incarnation                    uint64
 	RecordETag, SlotETag           string
 	SlotIntent, Cancels, State     string
+	// RecordBody is the record's body as retired, kept for a restore; nil
+	// for none.
+	RecordBody []byte
+}
+
+// RetirementEvidence is a retirement row with its restorable flag. The
+// record body is the embedded Retirement's RecordBody.
+type RetirementEvidence struct {
+	Retirement
+	Restorable bool
 }
 
 // Migration is one pending migration of a record into the lifetime shape.
@@ -101,9 +117,9 @@ func (s *Store) BeginAllocation(a Allocation) error {
 		return err
 	}
 	_, err = s.db.Exec(`INSERT INTO host_allocations
-  (op_id, account, app, host, incarnation, state, body, predecessor_etag, stale_etag, app_lifetime, prev_owner_key, created_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		a.OpID, a.Account, a.App, a.Host, inc, lifetimePending, a.Body, a.PredecessorETag, a.StaleETag, a.AppLifetime, a.PrevOwnerKey, time.Now().Unix())
+  (op_id, account, app, host, incarnation, state, body, predecessor_etag, stale_etag, app_lifetime, prev_owner_key, restore_origin, restore_of, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		a.OpID, a.Account, a.App, a.Host, inc, lifetimePending, a.Body, a.PredecessorETag, a.StaleETag, a.AppLifetime, a.PrevOwnerKey, a.RestoreOrigin, a.RestoreOf, time.Now().Unix())
 	return err
 }
 
@@ -149,10 +165,14 @@ func (s *Store) SetAllocationState(opID, state string) error {
 	return s.setState("host_allocations", opID, state)
 }
 
-const allocationCols = `op_id, account, app, host, incarnation, state, body, predecessor_etag, stale_etag, app_lifetime, prev_owner_key`
+const allocationCols = `op_id, account, app, host, incarnation, state, body, predecessor_etag, stale_etag, app_lifetime, prev_owner_key, restore_origin, restore_of`
 
 func (s *Store) allocations(where string, args ...any) ([]Allocation, error) {
-	rows, err := s.db.Query(`SELECT `+allocationCols+` FROM host_allocations WHERE `+where+` ORDER BY rowid`, args...)
+	return s.allocationsOrdered(`rowid`, where, args...)
+}
+
+func (s *Store) allocationsOrdered(order, where string, args ...any) ([]Allocation, error) {
+	rows, err := s.db.Query(`SELECT `+allocationCols+` FROM host_allocations WHERE `+where+` ORDER BY `+order, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -161,7 +181,7 @@ func (s *Store) allocations(where string, args ...any) ([]Allocation, error) {
 	for rows.Next() {
 		var a Allocation
 		var inc int64
-		if err := rows.Scan(&a.OpID, &a.Account, &a.App, &a.Host, &inc, &a.State, &a.Body, &a.PredecessorETag, &a.StaleETag, &a.AppLifetime, &a.PrevOwnerKey); err != nil {
+		if err := rows.Scan(&a.OpID, &a.Account, &a.App, &a.Host, &inc, &a.State, &a.Body, &a.PredecessorETag, &a.StaleETag, &a.AppLifetime, &a.PrevOwnerKey, &a.RestoreOrigin, &a.RestoreOf); err != nil {
 			return nil, err
 		}
 		if a.Incarnation, err = storedIncarnation(inc); err != nil {
@@ -200,8 +220,8 @@ func retirementKindKnown(k string) bool {
 }
 
 const retirementInsert = `INSERT INTO record_retirements
-  (op_id, kind, account, app, host, incarnation, record_etag, slot_etag, slot_intent, cancels, state, created_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  (op_id, kind, account, app, host, incarnation, record_etag, slot_etag, slot_intent, cancels, state, record_body, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
 // BeginRetirement records a retirement intent. It never sets Cancels: only
 // BeginCancellingRetirement does, together with voiding what it cancels.
@@ -217,7 +237,7 @@ func (s *Store) BeginRetirement(r Retirement) error {
 		return err
 	}
 	_, err = s.db.Exec(retirementInsert, r.OpID, r.Kind, r.Account, r.App, r.Host, inc,
-		r.RecordETag, r.SlotETag, r.SlotIntent, "", lifetimePending, time.Now().Unix())
+		r.RecordETag, r.SlotETag, r.SlotIntent, "", lifetimePending, r.RecordBody, time.Now().Unix())
 	return err
 }
 
@@ -242,7 +262,7 @@ func (s *Store) BeginCancellingRetirement(r Retirement, voidAllocation string) e
 	}
 	defer tx.Rollback()
 	if _, err := tx.Exec(retirementInsert, r.OpID, r.Kind, r.Account, r.App, r.Host, inc,
-		r.RecordETag, r.SlotETag, r.SlotIntent, voidAllocation, lifetimePending, time.Now().Unix()); err != nil {
+		r.RecordETag, r.SlotETag, r.SlotIntent, voidAllocation, lifetimePending, r.RecordBody, time.Now().Unix()); err != nil {
 		return err
 	}
 	res, err := tx.Exec(`UPDATE host_allocations SET state = ? WHERE op_id = ? AND state = ?`,
@@ -257,14 +277,51 @@ func (s *Store) BeginCancellingRetirement(r Retirement, voidAllocation string) e
 // into a cleanup one, carrying the corrupt body's ETag (self-serve moves plan
 // 1, Task 4): the body that was to be tombstoned turned out corrupt, so the
 // slot retires first and the body is removed on that ETag. Only normal ->
-// cleanup is allowed, and only while the row is pending.
+// cleanup is allowed, and only while the row is pending. The same UPDATE
+// drops the restore evidence (restorable and record_body, #658): a cleanup
+// row never keeps any.
 func (s *Store) ConvertRetirementKind(opID, kind, recordETag string) error {
 	if kind != retireCleanup {
 		return fmt.Errorf("console: a retirement converts only to %s, not %q", retireCleanup, kind)
 	}
-	res, err := s.db.Exec(`UPDATE record_retirements SET kind = ?, record_etag = ? WHERE op_id = ? AND state = ? AND kind = ?`,
+	res, err := s.db.Exec(`UPDATE record_retirements SET kind = ?, record_etag = ?, restorable = 0, record_body = NULL WHERE op_id = ? AND state = ? AND kind = ?`,
 		kind, recordETag, opID, lifetimePending, retireNormal)
 	return oneRow(res, err, "pending normal record_retirements", opID)
+}
+
+// MarkRetirementRestorable flags a normal retirement as restorable. It
+// judges the kind only, not the state: a restore later requires normal,
+// committed and restorable together. Idempotent; any other kind or a
+// missing row is an error.
+func (s *Store) MarkRetirementRestorable(opID string) error {
+	res, err := s.db.Exec(`UPDATE record_retirements SET restorable = 1 WHERE op_id = ? AND kind = ?`, opID, retireNormal)
+	return oneRow(res, err, "normal record_retirements", opID)
+}
+
+// NewestRetirement is the latest retirement row of host: highest
+// incarnation, then newest created_at, then last inserted. nil for none.
+func (s *Store) NewestRetirement(host string) (*RetirementEvidence, error) {
+	var e RetirementEvidence
+	var inc int64
+	err := s.db.QueryRow(`SELECT op_id, kind, account, app, host, incarnation, record_etag, slot_etag, slot_intent, cancels, state, record_body, restorable
+FROM record_retirements WHERE host = ? ORDER BY incarnation DESC, created_at DESC, rowid DESC LIMIT 1`, host).
+		Scan(&e.OpID, &e.Kind, &e.Account, &e.App, &e.Host, &inc, &e.RecordETag, &e.SlotETag, &e.SlotIntent, &e.Cancels, &e.State, &e.RecordBody, &e.Restorable)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if e.Incarnation, err = storedIncarnation(inc); err != nil {
+		return nil, err
+	}
+	return &e, nil
+}
+
+// HostLineage lists every non-void allocation of host, lowest incarnation
+// first.
+func (s *Store) HostLineage(host string) ([]Allocation, error) {
+	return s.allocationsOrdered(`incarnation, rowid`, `host = ? AND state <> ?`, host, lifetimeVoid)
 }
 
 func (s *Store) SetRetirementState(opID, state string) error {
@@ -272,7 +329,7 @@ func (s *Store) SetRetirementState(opID, state string) error {
 }
 
 func (s *Store) pendingRetirements(order string) ([]Retirement, error) {
-	rows, err := s.db.Query(`SELECT op_id, kind, account, app, host, incarnation, record_etag, slot_etag, slot_intent, cancels, state
+	rows, err := s.db.Query(`SELECT op_id, kind, account, app, host, incarnation, record_etag, slot_etag, slot_intent, cancels, state, record_body
 FROM record_retirements WHERE state = ? ORDER BY `+order, lifetimePending)
 	if err != nil {
 		return nil, err
@@ -282,7 +339,7 @@ FROM record_retirements WHERE state = ? ORDER BY `+order, lifetimePending)
 	for rows.Next() {
 		var r Retirement
 		var inc int64
-		if err := rows.Scan(&r.OpID, &r.Kind, &r.Account, &r.App, &r.Host, &inc, &r.RecordETag, &r.SlotETag, &r.SlotIntent, &r.Cancels, &r.State); err != nil {
+		if err := rows.Scan(&r.OpID, &r.Kind, &r.Account, &r.App, &r.Host, &inc, &r.RecordETag, &r.SlotETag, &r.SlotIntent, &r.Cancels, &r.State, &r.RecordBody); err != nil {
 			return nil, err
 		}
 		if r.Incarnation, err = storedIncarnation(inc); err != nil {
