@@ -1485,7 +1485,7 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 			return
 		}
 	}
-	if cur == ver {
+	if cur == ver && !unstampedPlannedRow(rt, cur) {
 		cfg.proof.clear(rt.Host) // live on its target: nothing left to wait for
 		// A refusal that no longer blocks the pointer is stale even though
 		// nothing moves: v2 was refused and rolled back to v1, then the
@@ -1686,8 +1686,13 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 		// The live binary is what the route is running, so its program belongs
 		// in the history whatever the file already says: a history of [A] on a
 		// route that is live on B (a change made before this check existed, or
-		// a record lost) must not refuse the next B build.
-		if cur != "" && !cfg.requireRootHistory {
+		// a record lost) must not refuse the next B build. Not for an
+		// unstamped row's repair (cur == ver, unstampedPlannedRow): the
+		// program at that path is the candidate just staged, and a link
+		// left by an earlier row is no evidence it was ever admitted here,
+		// so the candidate is judged on the history alone, as a first
+		// install is (Astra R2).
+		if cur != "" && cur != ver && !cfg.requireRootHistory {
 			if live := FileProgram(VersionPath(optDir, RouteAccount(rt), cur, rt.App)); live != "" && !slices.Contains(hist, live) {
 				_ = RecordProgram(cfg.bakeDir, rt.Host, live)
 				hist = append(slices.Clone(hist), live)
@@ -2148,14 +2153,25 @@ func adoptHost(ctx context.Context, work hostwrite.Work, reg *registry.Registry,
 			return
 		}
 	}
-	if err := withReleaseWork(ctx, work, id, func() error { return reg.SetVersions(rt.Host, ver, cur) }); err != nil {
+	stampPrev := cur
+	if cur == ver { // an unstamped row's repair (unstampedPlannedRow)
+		stampPrev = rt.PrevVersion
+	}
+	if err := withReleaseWork(ctx, work, id, func() error { return reg.SetVersions(rt.Host, ver, stampPrev) }); err != nil {
 		fmt.Printf("  %s: repointed but recording the version failed: %v\n", rt.Host, err)
 		return
 	}
 	// A record left from an older promotion is stale once a build is live.
 	// Best-effort: the agent cannot remove root's file, the root pass can.
+	// An unstamped row's repair installed what was already live, so it
+	// clears only what the up-to-date return above would: a record that
+	// blocks neither the selected build nor the head.
 	if cfg.bakeDir != "" {
-		_ = ClearRefusal(cfg.bakeDir, rt.Host)
+		if cur != ver {
+			_ = ClearRefusal(cfg.bakeDir, rt.Host)
+		} else if r, err := ReadRefusal(cfg.bakeDir, rt.Host); err == nil && r != nil && !r.Blocks(sel) && !r.Blocks(ptr) {
+			_ = ClearRefusal(cfg.bakeDir, rt.Host)
+		}
 	}
 	if rt.IsSidecar() {
 		fmt.Printf("  %s: repointed %s -> %s (%s; sidecar, its worker moves onto it on the agent's drift check)\n", rt.Host, cur, ver, channel)
@@ -2843,4 +2859,19 @@ func retainedRootfsAuthorised(optDir, acct, app, ver string, m *Manifest, author
 		return fmt.Errorf("stage manifest sibling: %w: it is not the manifest the promotion record authorises", errArtifactMismatch)
 	}
 	return nil
+}
+
+// unstampedPlannedRow reports whether rt is a row the rollout planner wakes
+// (exec-backed, the activator's) that records no installed build while its
+// live link names cur (DR-1, 2026-11-07). A box keeps a host's link after
+// the host's row goes, and the row minted when the host comes back has no
+// Version; the up-to-date return left it unstamped for good, and the
+// planner refuses every wake of such a row. It takes the whole install
+// instead, every gate included, as a first install does: a link alone is
+// no evidence that its build was admitted (Astra R1). A named unit, or an
+// always-awake instance, execs its link without the planner, so its row is
+// left as it was and nothing restarts it.
+func unstampedPlannedRow(rt registry.Route, cur string) bool {
+	return rt.Version == "" && cur != "" && rt.Unit == "" && rt.Backing != registry.BackingUnit &&
+		!rt.IsSidecar() && rt.ActivatorOwned()
 }

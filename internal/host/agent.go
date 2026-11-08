@@ -1664,7 +1664,12 @@ func materializeHook(reg *registry.Registry, dd string) func(context.Context, st
 		log.Printf("agent: cold-wake materialize disabled: %v", err)
 		return nil
 	}
-	optDir := release.OptDir()
+	return coldWakeInstall(reg, store, pub, release.OptDir(), dd)
+}
+
+// coldWakeInstall is the install a planned wake runs before it plans
+// (rollout.Deps.Materialize): one host's pass, with this process's options.
+func coldWakeInstall(reg *registry.Registry, store release.Store, pub ed25519.PublicKey, optDir, dd string) func(context.Context, string) error {
 	stageReq := stageRequester(dd)
 	return func(ctx context.Context, host string) error {
 		// The process's one proof gate (proofask.go), so a cold wake cannot
