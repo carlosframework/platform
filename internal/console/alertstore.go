@@ -486,7 +486,7 @@ func insertAlertIncidentTx(tx *sql.Tx, in alertIncident) (int64, error) {
 // alertSeenFiring is the watcher's delivery history the cutover imports:
 // for each (box, rule), the addresses alert_seen says were last told it is
 // firing. Only box alert rows: the claim-SQL receipt rows, geoip's per
-// reason rows and the no-mailbox stand-in are not box alerts anyone was told.
+// reason rows, demo notices and the no-mailbox stand-in are not box alerts.
 func alertSeenFiring(tx *sql.Tx) (map[[2]string][]string, error) {
 	rows, err := tx.Query(`SELECT box, rule, address FROM alert_seen WHERE firing != 0 ORDER BY box, rule, address`)
 	if err != nil {
@@ -499,7 +499,7 @@ func alertSeenFiring(tx *sql.Tx) (map[[2]string][]string, error) {
 		if err := rows.Scan(&box, &rule, &addr); err != nil {
 			return nil, err
 		}
-		if box == sqlReceiptAlertBox || addr == noMailboxAddress || strings.Contains(rule, "@") {
+		if box == sqlReceiptAlertBox || box == demoAlertSeenBox || addr == noMailboxAddress || strings.Contains(rule, "@") {
 			continue
 		}
 		k := [2]string{box, rule}

@@ -479,7 +479,12 @@ func serve() {
 	if err != nil {
 		log.Fatalf("%v: %v", console.DemoConfigError(), err)
 	}
+	demoAlerts, err := console.LoadDemoAlertConfig(os.Getenv)
+	if err != nil {
+		log.Fatal(err)
+	}
 	cfg := console.Config{
+		DemoAlerts:    demoAlerts,
 		DemoAPIOrigin: os.Getenv("CONSOLE_DEMO_API_ORIGIN"),
 		Demo:          demoConfig,
 		Origin:        origin,

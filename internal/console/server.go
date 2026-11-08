@@ -532,6 +532,7 @@ const (
 // Config is everything the server reads its world through.
 type Config struct {
 	Demo          demo.Config
+	DemoAlerts    DemoAlertConfig
 	Registrar     registrar.Registrar
 	ZoneHost      zonehost.Host
 	DomainApex    zonehost.ApexSource
@@ -1011,6 +1012,7 @@ type Server struct {
 	demoClaimAdmission demoClaimAdmissionCache
 	demoStatus         demoStatusLimiter
 	demoControlMu      sync.RWMutex
+	demoAlertMu        sync.Mutex
 	demoStopMu         sync.Mutex
 	demoStopDeadlines  map[int64]time.Time
 	demoJobs           demoJobHub

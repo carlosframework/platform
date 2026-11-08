@@ -360,6 +360,9 @@ func (s *Server) handleDemoPublish(w http.ResponseWriter, r *http.Request) {
 	}
 	setting, settingErr := s.demoServingSetting(r.Context())
 	if settingErr != nil || !setting.Enabled || !s.cfg.Demo.EdgeProtections || s.cfg.HostClaim {
+		if _, isUpdate := r.Header["Authorization"]; !isUpdate {
+			s.recordDemoAdmissionRefusal(r.Context())
+		}
 		jsonError(w, 503, demoCopy["DEMO-CONFIG"])
 		return
 	}
@@ -406,24 +409,31 @@ func (s *Server) handleDemoPublish(w http.ResponseWriter, r *http.Request) {
 		})
 	} else {
 		if err := s.store.CheckDemoLiveCeiling(r.Context(), s.cfg.Demo); err != nil {
+			s.recordDemoAdmissionRefusal(r.Context())
 			demoError(w, err)
 			return
 		}
 		if err := s.store.CheckDemoCreateBudget(r.Context(), clientIP(), time.Now(), s.cfg.Demo); err != nil {
+			s.recordDemoAdmissionRefusal(r.Context())
 			demoError(w, err)
 			return
 		}
 		if err := s.demoAdmissionReady(r.Context()); err != nil {
+			s.recordDemoAdmissionRefusal(r.Context())
 			jsonError(w, 503, demoCopy["DEMO-CONFIG"])
 			return
 		}
 		if err := s.demoPublishReady(r.Context(), ""); err != nil {
+			s.recordDemoAdmissionRefusal(r.Context())
 			demoError(w, err)
 			return
 		}
 		err = s.store.SpendDemoCreate(r.Context(), clientIP(), time.Now(), s.cfg.Demo)
 	}
 	if err != nil {
+		if update == nil {
+			s.recordDemoAdmissionRefusal(r.Context())
+		}
 		demoError(w, err)
 		return
 	}
@@ -463,10 +473,16 @@ func (s *Server) handleDemoPublish(w http.ResponseWriter, r *http.Request) {
 	// Check writer authority and a connected, root-ready worker before reserving
 	// the anonymous name. No weaker fallback is available.
 	if len(s.demoEligiblePeers()) == 0 {
+		if update == nil {
+			s.recordDemoAdmissionRefusal(r.Context())
+		}
 		demoError(w, errDemoJob)
 		return
 	}
 	if _, ref := s.policyWriter(r.Context()); ref != nil {
+		if update == nil {
+			s.recordDemoAdmissionRefusal(r.Context())
+		}
 		demoError(w, errDemoJob)
 		return
 	}
@@ -485,6 +501,9 @@ func (s *Server) handleDemoPublish(w http.ResponseWriter, r *http.Request) {
 		row = *update
 	}
 	if err != nil {
+		if update == nil && (errors.Is(err, ErrDemoLiveLimit) || errors.Is(err, ErrDemoCreateLimit)) {
+			s.recordDemoAdmissionRefusal(r.Context())
+		}
 		demoError(w, err)
 		return
 	}

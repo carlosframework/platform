@@ -99,6 +99,9 @@ func (s *Server) StartAlertEngine(ctx context.Context) {
 		if err := s.jobs.Run(ctx, "StartAlertEngine", s.alertEnginePass); err != nil {
 			log.Printf("console: alert engine: %v", err)
 		}
+		if err := s.demoAlertPass(ctx); err != nil {
+			log.Printf(demoAlertPassLog, err)
+		}
 		select {
 		case <-ctx.Done():
 			return

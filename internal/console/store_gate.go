@@ -189,19 +189,21 @@ var claimAppsTerminal = map[string][]string{
 // audit and mail telemetry are app-scoped and are gated like the rest.
 // Demo operation rows include kept_hash; browser rows include operation_id and reveal.
 var claimSQLTables = map[string]claimSQLTable{
-	"demo_claim_progress":  {App: "operation_id", Refuse: "anonymous demo claims require claims mode off"},
-	"demo_claim_commits":   {App: "operation_id", Refuse: "anonymous demo claims require claims mode off"},
-	"demo_claim_outbox":    {App: "operation_id", Refuse: "anonymous demo claims require claims mode off"},
-	"demo_moved_notices":   {App: "demo_id", Refuse: "anonymous demo claims require claims mode off"},
-	"demo_claim_ops":       {Account: "account_id", App: "app", Refuse: "anonymous demo claims require claims mode off"},
-	"demo_claim_browsers":  {App: "flow_hash", Refuse: "anonymous demo browser claims require claims mode off"},
-	"demo_claim_flows":     {App: "demo_id", Refuse: "anonymous demo claim flows require claims mode off"},
-	"demo_reports":         {App: "demo_id", Refuse: "anonymous demo reports require claims mode off"},
-	"demo_report_attempts": {NonApp: "deployment report attempt budget keyed by salted IP hash and time; names no app"},
-	"demo_serving":         {NonApp: "deployment-wide serving switch and revision; names no app; demo handlers refuse claims mode"},
-	"demo_caps":            {App: "demo_id", Refuse: "anonymous demo caps require claims mode off"},
-	"demo_retirements":     {App: "demo_id", Refuse: "anonymous demo retirement requires claims mode off"},
-	"demo_host_tombstones": {App: "demo_id", Refuse: "anonymous demo host reservations require claims mode off"},
+	"demo_claim_progress":     {App: "operation_id", Refuse: "anonymous demo claims require claims mode off"},
+	"demo_claim_commits":      {App: "operation_id", Refuse: "anonymous demo claims require claims mode off"},
+	"demo_claim_outbox":       {App: "operation_id", Refuse: "anonymous demo claims require claims mode off"},
+	"demo_moved_notices":      {App: "demo_id", Refuse: "anonymous demo claims require claims mode off"},
+	"demo_claim_ops":          {Account: "account_id", App: "app", Refuse: "anonymous demo claims require claims mode off"},
+	"demo_claim_browsers":     {App: "flow_hash", Refuse: "anonymous demo browser claims require claims mode off"},
+	"demo_claim_flows":        {App: "demo_id", Refuse: "anonymous demo claim flows require claims mode off"},
+	"demo_reports":            {App: "demo_id", Refuse: "anonymous demo reports require claims mode off"},
+	"demo_admission_refusals": {NonApp: "deployment admission refusal counts by minute; names no app"},
+	"demo_alert_digests":      {NonApp: "operator digest receipt by recipient and opaque report IDs; grants no app authority"},
+	"demo_report_attempts":    {NonApp: "deployment report attempt budget keyed by salted IP hash and time; names no app"},
+	"demo_serving":            {NonApp: "deployment-wide serving switch and revision; names no app; demo handlers refuse claims mode"},
+	"demo_caps":               {App: "demo_id", Refuse: "anonymous demo caps require claims mode off"},
+	"demo_retirements":        {App: "demo_id", Refuse: "anonymous demo retirement requires claims mode off"},
+	"demo_host_tombstones":    {App: "demo_id", Refuse: "anonymous demo host reservations require claims mode off"},
 	// Jobs carry demo identity and durable spool metadata; source outbox rows
 	// carry only a job ID. Neither is safe to write with an ordinary app permit.
 	// The opaque IDs below are refusal-only scopes, never matched to a permit.

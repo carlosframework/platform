@@ -63,11 +63,12 @@ type sesConsoleMailer struct {
 	// lock is a one-slot mutex a waiter can give up on: an ensure stalled
 	// inside an AWS call must not hold a Send past its own deadline.
 	// Everything below it is guarded by it.
-	lock      chan struct{}
-	ensured   bool
-	verified  bool
-	configSet string
-	checkedAt time.Time
+	lock             chan struct{}
+	ensured          bool
+	verified         bool
+	configSet        string
+	ensuredConfigSet string
+	checkedAt        time.Time
 }
 
 func newSESConsoleMailer(from string, s release.Store, p mail.Provisioner, w dnsrec.Writer, d mail.Deployment, ses mail.EmailSender) *sesConsoleMailer {
@@ -118,13 +119,18 @@ func (m *sesConsoleMailer) ensureLocked(ctx context.Context) error {
 	if m.ensured {
 		return nil
 	}
-	_, pending, err := mail.EnsureDomain(ctx, m.store, m.prov, m.dns, m.dep,
+	rec, pending, err := mail.EnsureDomain(ctx, m.store, m.prov, m.dns, m.dep,
 		release.OpsAccount, consoleMailApp, m.domain, m.now())
 	if err != nil {
 		return fmt.Errorf("console mail: ensure %s: %w", m.domain, err)
 	}
 	for _, r := range pending {
 		log.Printf("console mail: publish %s %s %s so %s can verify", r.Type, r.Name, strings.Join(r.Values, " "), m.domain)
+	}
+	// Reuse the record returned by the existing startup ensure. Demo alerts
+	// can send after a restart without making another control-store read.
+	if st := rec.Regions[m.dep.Region]; st != nil && st.Status == mail.StatusVerified {
+		m.ensuredConfigSet = st.ConfigSet
 	}
 	m.ensured = true
 	return nil
@@ -156,10 +162,12 @@ func (m *sesConsoleMailer) ready(ctx context.Context) (string, error) {
 		// recheck (after consoleMailPendingRecheck) re-runs EnsureDomain
 		// instead.
 		m.ensured = false
+		m.ensuredConfigSet = ""
 		return "", fmt.Errorf("%w: %v", ErrConsoleMailNotReady, err)
 	}
 	st := rec.Regions[m.dep.Region]
 	if st == nil || st.Status != mail.StatusVerified {
+		m.ensuredConfigSet = ""
 		return "", ErrConsoleMailNotReady
 	}
 	m.verified, m.configSet = true, st.ConfigSet
@@ -185,7 +193,31 @@ func (m *sesConsoleMailer) Send(ctx context.Context, to, subject, body string) e
 	if err != nil {
 		return err
 	}
-	_, err = m.ses.SendEmail(ctx, mail.SimpleEmailInput(m.from, to, subject, body,
+	return m.sendVerified(ctx, configSet, to, subject, body)
+}
+
+// SendReady never provisions or verifies an identity. Callers that must avoid
+// control-store reads use the existing startup ensure or ordinary mail cache.
+func (m *sesConsoleMailer) SendReady(ctx context.Context, to, subject, body string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := m.acquire(ctx); err != nil {
+		return err
+	}
+	verified, configSet := m.verified, m.configSet
+	if !verified && m.ensuredConfigSet != "" {
+		verified, configSet = true, m.ensuredConfigSet
+	}
+	m.unlock()
+	if !verified {
+		return ErrConsoleMailNotReady
+	}
+	return m.sendVerified(ctx, configSet, to, subject, body)
+}
+
+func (m *sesConsoleMailer) sendVerified(ctx context.Context, configSet, to, subject, body string) error {
+	_, err := m.ses.SendEmail(ctx, mail.SimpleEmailInput(m.from, to, subject, body,
 		mail.TenantName(release.OpsAccount), configSet))
 	if err != nil {
 		return fmt.Errorf("console mail: send to %s: %w", to, err)

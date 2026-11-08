@@ -93,6 +93,12 @@ CREATE TABLE IF NOT EXISTS demo_retirements(demo_id TEXT PRIMARY KEY, wire BLOB 
 	if err := s.migrateDemoReports(); err != nil {
 		return err
 	}
+	if err := s.migrateDemoAlertAdmissions(); err != nil {
+		return err
+	}
+	if err := s.migrateDemoAlerts(); err != nil {
+		return err
+	}
 	if err := s.migrateDemoClaims(); err != nil {
 		return err
 	}
@@ -142,7 +148,11 @@ func (s *Store) SpendDemoCreate(ctx context.Context, ip string, now time.Time, c
 	if err != nil {
 		return err
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO demo_admissions(ip_hash,attempted_at) VALUES(?,?)`, hash, now.UnixNano()); err != nil {
+	prefix, err := demoAdmissionPrefixHash(ctx, tx, ip)
+	if err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO demo_admissions(ip_hash,attempted_at,prefix_hash) VALUES(?,?,?)`, hash, now.UnixNano(), prefix); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -482,6 +492,9 @@ func (s *Store) WipeDemoAbuse(ctx context.Context, now time.Time) error {
 	defer tx.Rollback()
 	cutoff := now.Add(-7 * 24 * time.Hour).Unix()
 	if _, err = tx.ExecContext(ctx, `DELETE FROM demo_report_attempts WHERE attempted_at<=?`, now.Add(-24*time.Hour).UnixNano()); err != nil {
+		return err
+	}
+	if err = pruneDemoAlertAdmissions(ctx, tx, now); err != nil {
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, `DELETE FROM demo_reports WHERE demo_id IN (SELECT demo_id FROM demo_apps WHERE purged_at>0 AND purged_at<=?)`, cutoff); err != nil {
