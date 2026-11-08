@@ -3363,6 +3363,9 @@ func (s *apiSession) instancesEnable(ctx context.Context, a apiAcct, app string,
 // rather than imported because this client renders records, never writes
 // them, and the fields it renders are the contract worth pinning.
 type apiInstanceRecord struct {
+	// Restore is true when the create door accepted the request as a restore
+	// (#658); false from an older console that ignored the field.
+	Restore   bool   `json:"restore"`
 	Host      string `json:"host"`
 	Slug      string `json:"slug"`
 	Pool      string `json:"pool"`
@@ -3603,13 +3606,15 @@ func (rq *instanceReplicaReq) set() []string {
 // probe nil means unprobed — the same "absent, not zero" contract the wire
 // carries for every optional field on this door.
 func (s *apiSession) instanceCreate(ctx context.Context, a apiAcct, app, host, region, channel, kind, environment string, addrs []string, probe *instanceProbeReq, replicas *instanceReplicaReq, messages ...string) (apiInstanceRecord, error) {
-	return s.instanceCreateScoped(ctx, a, app, host, region, channel, kind, environment, "", addrs, probe, replicas, messages...)
+	return s.instanceCreateScoped(ctx, a, app, host, region, channel, kind, environment, "", addrs, probe, replicas, false, messages...)
 }
 
 // instanceCreateScoped is instanceCreate with the person's explicit scope
 // for binding into an environment a team scope owns (`--scope`,
-// team-scoped credentials §3); "" for every other create.
-func (s *apiSession) instanceCreateScoped(ctx context.Context, a apiAcct, app, host, region, channel, kind, environment, scope string, addrs []string, probe *instanceProbeReq, replicas *instanceReplicaReq, messages ...string) (apiInstanceRecord, error) {
+// team-scoped credentials §3); "" for every other create. restore asks the
+// console to bring back a deleted instance on host (#658) and is omitted from
+// the body when false.
+func (s *apiSession) instanceCreateScoped(ctx context.Context, a apiAcct, app, host, region, channel, kind, environment, scope string, addrs []string, probe *instanceProbeReq, replicas *instanceReplicaReq, restore bool, messages ...string) (apiInstanceRecord, error) {
 	message := firstMutationMessage(messages)
 	in := struct {
 		Host        string            `json:"host"`
@@ -3623,7 +3628,8 @@ func (s *apiSession) instanceCreateScoped(ctx context.Context, a apiAcct, app, h
 		Role        string            `json:"role,omitempty"`
 		Replicas    []string          `json:"replicas,omitempty"`
 		Message     string            `json:"message,omitempty"`
-	}{host, region, channel, kind, environment, scope, addrs, probe, replicas.role(), replicas.set(), message}
+		Restore     bool              `json:"restore,omitempty"`
+	}{host, region, channel, kind, environment, scope, addrs, probe, replicas.role(), replicas.set(), message, restore}
 	status, body, err := s.postJSON(ctx, apiPath(a, app, "/instances"), in)
 	if err != nil {
 		return apiInstanceRecord{}, err

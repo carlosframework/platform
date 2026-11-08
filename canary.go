@@ -589,7 +589,7 @@ func runCanaryDeploy(args []string) {
 	case canaryPlanTaken:
 		log.Fatalf("canary: %s", canaryHostTaken(host, canaryHostChannel(pre, recs, host)))
 	case canaryPlanCreate:
-		rec, cerr := sess.instanceCreateScoped(ctx, acct, app2, host, strings.TrimSpace(*regionFlag), channel, recKind, env, strings.TrimSpace(*scopeFlag), nil, nil, nil)
+		rec, cerr := sess.instanceCreateScoped(ctx, acct, app2, host, strings.TrimSpace(*regionFlag), channel, recKind, env, strings.TrimSpace(*scopeFlag), nil, nil, nil, false)
 		if cerr != nil {
 			log.Fatalf("canary: create %s: %v", host, cerr)
 		}

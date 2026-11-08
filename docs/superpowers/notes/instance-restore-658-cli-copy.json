@@ -1,0 +1,23 @@
+{
+  "approved_by": "Paul",
+  "approved_on": "2026-11-08",
+  "review": "quvrxpwioc7x3stkg5zt3xyxre",
+  "strings": [
+    {
+      "id": "cli.restore.flag",
+      "text": "bring back a deleted instance on this host with the data it kept: the same app's plain instance, created and deleted after restore was available"
+    },
+    {
+      "id": "cli.restore.done",
+      "text": "restore accepted"
+    },
+    {
+      "id": "cli.restore.wakes",
+      "text": "it wakes with whatever data it kept when it was deleted"
+    },
+    {
+      "id": "cli.restore.plainonly",
+      "text": "a restore is a plain instance. Drop --from, --kind, --addr and --role."
+    }
+  ]
+}

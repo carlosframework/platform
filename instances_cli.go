@@ -327,6 +327,7 @@ func runInstancesCreate(args []string) {
 	from := fs.String("from", "", "copy this instance's database into the new one. The source must be an instance of the same app, in this console's region")
 	at := fs.Int64("at", 0, "with --from, the transaction id to copy at (default: the latest)")
 	replicas := fs.String("replicas", "", "comma-separated placement codes the account's replicas live in (the HOME record's opt-in; e.g. ie,uk) — this instance's own replica must be --role replica with --region")
+	restore := fs.Bool("restore", false, "bring back a deleted instance on this host with the data it kept: the same app's plain instance, created and deleted after restore was available")
 	fs.Usage = flagUsage(fs, instancesRecordsUsage)
 	fs.Parse(args)
 	if *host == "" {
@@ -336,6 +337,9 @@ func runInstancesCreate(args []string) {
 	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
 	addrs := parseAddrList(*addr, set["addr"])
 	probe := parseProbeFlags(*healthPath, *healthStatus, set["health-path"], set["health-status"])
+	if *restore && (*from != "" || *kind != "" || set["addr"] || *role != "") {
+		log.Fatalf("instances create: %s", "a restore is a plain instance. Drop --from, --kind, --addr and --role.")
+	}
 	if set["at"] && (*at <= 0 || *from == "") {
 		log.Fatalf("instances create: %s", "at must be a transaction id, a whole number above 0")
 	}
@@ -360,17 +364,26 @@ func runInstancesCreate(args []string) {
 	rec, err := sess.instanceCreateScoped(context.Background(), acct, app2,
 		strings.TrimSpace(*host), strings.TrimSpace(*region), strings.TrimSpace(*channel),
 		strings.TrimSpace(*kind), strings.TrimSpace(*environment), strings.TrimSpace(*scope), addrs, probe,
-		replicaReqFromFlags(*role, *replicas, set["region"]), message)
+		replicaReqFromFlags(*role, *replicas, set["region"]), *restore, message)
 	if err != nil {
 		log.Fatalf("instances create: %v", err)
 	}
-	fmt.Fprintf(stdout, "%s %s\n", colorFor(stdout).ok("created instance"),
+	// Only the answer's own word says a restore was accepted: an older
+	// console ignores the field and made an ordinary instance.
+	accepted := "created instance"
+	if *restore && rec.Restore {
+		accepted = "restore accepted"
+	}
+	fmt.Fprintf(stdout, "%s %s\n", colorFor(stdout).ok(accepted),
 		instanceCreatedLine(rec, environmentSuffix(rec.Environment)))
 	if rec.PrivateStoreBucket != "" {
 		mutedf(stdout, "  private storage: bucket %s\n", rec.PrivateStoreBucket)
 	}
 	if line := instanceRuntimeLine(rec); line != "" {
 		mutedf(stdout, "  %s", line)
+	}
+	if *restore && rec.Restore {
+		mutedf(stdout, "  it wakes with whatever data it kept when it was deleted\n")
 	}
 	mutedf(stdout, "  the host comes live on the next reconcile pass on its box")
 }
