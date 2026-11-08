@@ -571,6 +571,13 @@ const (
 // (rootfs Plan 6, Task 5 fix round 1). The rootfs probe always enforces.
 const ProbePtsPrivateEnv = "CARLOS_PROBE_PTS_PRIVATE"
 
+// ProbeSyscallFilterEnv is both probe units' advertisement that they carry
+// the tenant syscall filter (#527 Q5): Environment=CARLOS_PROBE_SYSCALL_FILTER=1,
+// outside the shared blocks. As with ProbePtsPrivateEnv, a roll can run a
+// new probe under an old unit, so the syscall-filter line is enforced only
+// when the unit says "1" and is unverified otherwise.
+const ProbeSyscallFilterEnv = "CARLOS_PROBE_SYSCALL_FILTER"
+
 // RootfsProbeMarker is the file at the root of the probe image
 // (BuildProbeImage): the rootfs probe's root-image line finds it there
 // when its root is that image and not the host's or another's.

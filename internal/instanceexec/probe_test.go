@@ -103,6 +103,11 @@ func goodEnv(t *testing.T) probeEnv {
 		// MemoryDenyWriteExecute=yes as systemd 257 sets it on a 6.3+
 		// kernel (PR_SET_MDWE).
 		mmapWX: func() error { return syscall.EACCES },
+		// The tenant syscall filter (#527 Q5), advertised by the unit and
+		// answering ENOSYS for io_uring and the keyring.
+		syscallFilterEnforced: true,
+		ioUringSetup:          func() error { return syscall.ENOSYS },
+		keyctl:                func() error { return syscall.ENOSYS },
 	}
 }
 
@@ -131,7 +136,7 @@ func TestProbePassesOnAnIsolatedNamespace(t *testing.T) {
 		t.Fatalf("not ready: %+v", r.Lines)
 	}
 	for _, c := range []string{"data-tree", "run-tree", "var-empty", "pid1", "cgroup-ro", "cgroup-ro-mount", "control-unreachable", "etc-carlos", "shm-private", "symlink-eloop", "nosymfollow", "imds-v4", "imds-v6", "imds-tcp",
-		"opt-own-build", "dns", "resolver-ports", "loopback-v4", "loopback-v6", "private-v4", "private-v6", "box-addr", "mdwe", "ipc-private", "abstract-unix", "cpu-limits", "io-weight", "pts-private"} {
+		"opt-own-build", "dns", "resolver-ports", "loopback-v4", "loopback-v6", "private-v4", "private-v6", "box-addr", "mdwe", "ipc-private", "abstract-unix", "cpu-limits", "io-weight", "pts-private", "syscall-filter"} {
 		if v := verdict(r, c); v != "ok" {
 			t.Errorf("%s = %s", c, v)
 		}
@@ -529,5 +534,49 @@ func TestProductionProbeEnvReadsThePtsAdvertisement(t *testing.T) {
 	}
 	if instancectl.ProbePtsPrivateEnv != "CARLOS_PROBE_PTS_PRIVATE" {
 		t.Errorf("ProbePtsPrivateEnv = %q", instancectl.ProbePtsPrivateEnv)
+	}
+}
+
+// The syscall-filter line (#527 Q5): io_uring_setup and keyctl both answer
+// ENOSYS inside the unit. keyctl is the presence check (it works for any
+// unprivileged process on a kernel with keys), so io_uring refused by
+// kernel.io_uring_disabled alone, a call that reaches the kernel, or any
+// other errno fails. A unit that does not advertise the filter, an old one
+// mid-roll, is unverified, never a pass.
+func TestProbeSyscallFilterLine(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		enforced      bool
+		ioUring, keys error
+		want          string
+	}{
+		{"held", true, syscall.ENOSYS, syscall.ENOSYS, "ok"},
+		{"io_uring reached the kernel", true, syscall.EINVAL, syscall.ENOSYS, "fail"},
+		{"io_uring only sysctl-disabled", true, syscall.EPERM, nil, "fail"},
+		{"keyring open", true, syscall.ENOSYS, nil, "fail"},
+		{"keyring other errno", true, syscall.ENOSYS, syscall.ENOKEY, "fail"},
+		{"unsupported platform", true, errors.ErrUnsupported, errors.ErrUnsupported, "fail"},
+		{"old unit mid-roll", false, syscall.EINVAL, nil, "unverified"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := goodEnv(t)
+			e.syscallFilterEnforced = tc.enforced
+			e.ioUringSetup = func() error { return tc.ioUring }
+			e.keyctl = func() error { return tc.keys }
+			r := runChecks(e)
+			if got := verdict(r, "syscall-filter"); got != tc.want {
+				t.Fatalf("binary probe syscall-filter = %s (%s), want %s", got, detail(r, "syscall-filter"), tc.want)
+			}
+			if tc.want == "fail" && r.Ready {
+				t.Fatal("a failed syscall-filter line left the probe ready")
+			}
+			re := goodRootfsEnv(t)
+			re.syscallFilterEnforced = tc.enforced
+			re.ioUringSetup = e.ioUringSetup
+			re.keyctl = e.keyctl
+			if got := verdict(runRootfsChecks(re), "syscall-filter"); got != tc.want {
+				t.Fatalf("rootfs probe syscall-filter = %s, want %s", got, tc.want)
+			}
+		})
 	}
 }

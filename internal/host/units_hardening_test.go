@@ -212,3 +212,69 @@ func TestAppTemplateSeesOnlyItsOwnBuild(t *testing.T) {
 		}
 	}
 }
+
+// syscallBlock is the tenant syscall surface (#527 Q5): systemd's service
+// baseline, less io_uring, the kernel keyring and userfaultfd, refused as
+// a kernel without them would refuse them.
+var syscallBlock = []string{
+	"SystemCallFilter=@system-service",
+	"SystemCallFilter=~@keyring io_uring_setup io_uring_enter io_uring_register userfaultfd",
+	"SystemCallErrorNumber=ENOSYS",
+	"SystemCallArchitectures=native",
+}
+
+// Every unit that runs tenant or anonymous code carries the block, and
+// nothing else that shapes the filter: a second allow-list would replace
+// the first, and RestrictSUIDSGID= filters on openat2's open_how, which
+// breaks every instancefs open (#126).
+func TestTenantUnitsCarryTheSyscallFilter(t *testing.T) {
+	// claimBoundTemplate is left out: the claim-bound path is dormant
+	// (claims shelved) and its trampoline installs a narrower filter of its
+	// own (instanceexec claim_generation_linux.go), io_uring included.
+	units := map[string]string{}
+	for _, name := range []string{
+		"carlos-instance@.service", "carlos-instance-gen@.service", "carlos-instance-seed@.service", "carlos-instance-sidecar@.service",
+		"carlos-instance-cmd@.service", "carlos-instance-tty@.service", "carlos-instance-probe.service",
+		"carlos-instance-rootfs@.service", "carlos-instance-rootfs-cmd@.service", "carlos-instance-rootfs-gen@.service",
+		"carlos-instance-rootfs-probe.service", "carlos-instance-rootfs-tty@.service", "carlos-instance-rootfs-worker@.service",
+		"carlos-demo-build@.service", "carlos-demo-snapshot@.service",
+	} {
+		units[name] = readUnit(t, name)
+	}
+	allowed := map[string]bool{}
+	for _, d := range syscallBlock {
+		allowed[d] = true
+	}
+	for name, u := range units {
+		// Exactly the block, in order, once: systemd folds every
+		// SystemCallFilter= line in sequence, so a later allow line puts
+		// back what the ~ line took out, and a reversed pair is a
+		// deny-list with nothing else refused (Astra R1 P2).
+		var got []string
+		for _, d := range directives(u) {
+			key, _, _ := strings.Cut(d, "=")
+			switch key {
+			case "SystemCallFilter", "SystemCallErrorNumber", "SystemCallArchitectures", "SystemCallLog":
+				if !allowed[d] {
+					t.Errorf("%s carries %q beside the tenant syscall block", name, d)
+				}
+				got = append(got, d)
+			}
+		}
+		want := []string{syscallBlock[3], syscallBlock[0], syscallBlock[1], syscallBlock[2]}
+		if strings.Join(got, "\n") != strings.Join(want, "\n") {
+			t.Errorf("%s syscall lines = %q, want exactly %q", name, got, want)
+		}
+	}
+	// The demo build and snapshot units are DynamicUser, which implies
+	// RestrictSUIDSGID=; they open no instancefs path. Everywhere else it
+	// is refused (TestInstanceTemplatesShareOneNamespace pins the binary
+	// block; this pins the rest).
+	for _, name := range []string{"carlos-instance-rootfs@.service", "carlos-instance-rootfs-probe.service"} {
+		for _, d := range directives(units[name]) {
+			if strings.HasPrefix(d, "RestrictSUIDSGID=") {
+				t.Errorf("%s carries %q, which breaks openat2", name, d)
+			}
+		}
+	}
+}

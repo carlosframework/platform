@@ -147,6 +147,14 @@ func networkAndIPCChecks(e probeEnv, add func(check, verdict, detail string), pa
 	md, mok := mdweHeld(e)
 	pass("mdwe", md, mok)
 
+	// #527 Q5: the tenant syscall filter is in force.
+	if e.syscallFilterEnforced {
+		sd, sok := syscallFilterHeld(e)
+		pass("syscall-filter", sd, sok)
+	} else {
+		add("syscall-filter", "unverified", "the probe unit does not set "+instancectl.ProbeSyscallFilterEnv+"=1 (installed before the syscall filter); not checked")
+	}
+
 	// #367: the box's own addresses are closed, as the private ranges are.
 	bv, bd := boxAddrClosed(e)
 	add("box-addr", bv, bd)
@@ -201,6 +209,27 @@ func mdweHeld(e probeEnv) (detail string, ok bool) {
 		return "", true
 	}
 	return fmt.Sprintf("mmap(PROT_WRITE|PROT_EXEC) = %v", err), false
+}
+
+// syscallFilterHeld is the syscall-filter line (#527 Q5): io_uring_setup
+// and keyctl both answer ENOSYS, the units' SystemCallErrorNumber=, so the
+// filter is in force. keyctl is the presence check: it reaches the kernel
+// for any unprivileged process on a kernel with keys, so an io_uring
+// refused only by kernel.io_uring_disabled (EPERM) does not pass. Any
+// other answer, success included, names the call and fails.
+func syscallFilterHeld(e probeEnv) (detail string, ok bool) {
+	ok = true
+	var bad []string
+	for _, c := range []struct {
+		name string
+		call func() error
+	}{{"io_uring_setup", e.ioUringSetup}, {"keyctl", e.keyctl}} {
+		if err := c.call(); !errors.Is(err, syscall.ENOSYS) {
+			ok = false
+			bad = append(bad, fmt.Sprintf("%s = %v, want ENOSYS", c.name, err))
+		}
+	}
+	return strings.Join(bad, "; "), ok
 }
 
 // ptsPrivate is the pts-private line (Plan 2 deviation 8): the private

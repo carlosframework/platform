@@ -17,6 +17,7 @@ func TestDemoClaimSnapshotUnitContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	props := map[string]string{}
+	var filters []string
 	section := ""
 	for _, line := range strings.Split(string(b), "\n") {
 		line = strings.TrimSpace(line)
@@ -32,6 +33,12 @@ func TestDemoClaimSnapshotUnitContract(t *testing.T) {
 			t.Fatalf("bad unit line %q", line)
 		}
 		key := section + "/" + k
+		// The one list-valued key: an allow-list, then what it takes back
+		// out (#527 Q5). Checked in order below.
+		if key == "[Service]/SystemCallFilter" {
+			filters = append(filters, v)
+			continue
+		}
 		if _, exists := props[key]; exists {
 			t.Fatalf("duplicate %s", key)
 		}
@@ -54,6 +61,10 @@ func TestDemoClaimSnapshotUnitContract(t *testing.T) {
 		"ProtectControlGroups": "yes", "ProtectProc": "invisible", "ProcSubset": "pid",
 		"ProtectKernelTunables": "yes", "ProtectKernelModules": "yes", "ProtectKernelLogs": "yes", "ProtectClock": "yes", "ProtectHostname": "yes",
 		"RemoveIPC": "yes", "LockPersonality": "yes", "RestrictRealtime": "yes", "MemoryDenyWriteExecute": "yes", "SystemCallArchitectures": "native",
+		"SystemCallErrorNumber": "ENOSYS",
+	}
+	if strings.Join(filters, "\n") != "@system-service\n~@keyring io_uring_setup io_uring_enter io_uring_register userfaultfd" {
+		t.Errorf("SystemCallFilter lines = %q", filters)
 	}
 	for key := range props {
 		if name, ok := strings.CutPrefix(key, "[Service]/"); ok {

@@ -512,6 +512,36 @@ func TestOnlyTheBinaryProbeAdvertisesPtsPrivate(t *testing.T) {
 	}
 }
 
+// Both probes advertise the tenant syscall filter (#527 Q5), outside their
+// shared blocks, and carry it; no tenant unit advertises anything.
+func TestBothProbesAdvertiseTheSyscallFilter(t *testing.T) {
+	want := "Environment=" + instancectl.ProbeSyscallFilterEnv + "=1"
+	for name, marks := range map[string][2]string{
+		"carlos-instance-probe.service":        {"# --- the namespace", "# --- per-service resources"},
+		"carlos-instance-rootfs-probe.service": {rootfsBlockStart, "# --- per-service resources"},
+	} {
+		u := readUnit(t, name)
+		if n := strings.Count("\n"+u, "\n"+want+"\n"); n != 1 {
+			t.Errorf("%s carries %q %d times, want 1", name, want, n)
+		}
+		start, end := strings.Index(u, marks[0]), strings.Index(u, marks[1])
+		if i := strings.Index(u, want); start < 0 || end < 0 || (i > start && i < end) {
+			t.Errorf("%s: the advertisement is inside the shared block", name)
+		}
+		for _, d := range syscallBlock {
+			if !hasDirective(u, d) {
+				t.Errorf("%s advertises the syscall filter and lacks %q", name, d)
+			}
+		}
+	}
+	for _, name := range []string{"carlos-instance@.service", "carlos-instance-gen@.service", "carlos-instance-seed@.service", "carlos-instance-sidecar@.service", "carlos-instance-cmd@.service", "carlos-instance-tty@.service",
+		"carlos-instance-rootfs@.service", "carlos-instance-rootfs-gen@.service", "carlos-instance-rootfs-worker@.service", "carlos-instance-rootfs-cmd@.service", "carlos-instance-rootfs-tty@.service"} {
+		if strings.Contains(readUnit(t, name), instancectl.ProbeSyscallFilterEnv) {
+			t.Errorf("%s carries %s; only the probes advertise it", name, instancectl.ProbeSyscallFilterEnv)
+		}
+	}
+}
+
 // unitDirectives is a unit's directives in order: comments and blank lines
 // dropped, each line trimmed.
 func unitDirectives(t *testing.T, name string) []string {

@@ -90,6 +90,13 @@ type probeEnv struct {
 	// once (R11): MemoryDenyWriteExecute=yes must refuse it, in both
 	// probes, which never get the jit drop-in.
 	mmapWX func() error
+	// syscallFilterEnforced is the probe unit's advertisement that it
+	// carries the tenant syscall filter (instancectl.ProbeSyscallFilterEnv,
+	// #527 Q5); ioUringSetup and keyctl make the two calls the
+	// syscall-filter line asks about, each returning the bare errno.
+	syscallFilterEnforced bool
+	ioUringSetup          func() error
+	keyctl                func() error
 }
 
 // cgroupMountpoint is the fixed system path the cgroup-ro-mount check
@@ -157,6 +164,10 @@ func productionProbeEnv() probeEnv {
 
 		boxAddrs: instancectl.BoxAddrsPath,
 		mmapWX:   realMmapWX,
+
+		syscallFilterEnforced: os.Getenv(instancectl.ProbeSyscallFilterEnv) == "1",
+		ioUringSetup:          realIOUringSetup,
+		keyctl:                realKeyctl,
 	}
 }
 

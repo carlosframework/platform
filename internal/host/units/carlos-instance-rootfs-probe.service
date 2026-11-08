@@ -24,6 +24,11 @@ Slice=carlos-instances.slice
 StandardOutput=truncate:/run/carlos-control/rootfs-probe.out
 StandardError=journal
 TimeoutStartSec=30
+# This unit carries the tenant syscall filter (below) and says so: a roll
+# replaces the binary before it installs the units, so a new probe can run
+# under an old probe unit, and it enforces its syscall-filter line only
+# when this is set (instancectl.ProbeSyscallFilterEnv, #527 Q5).
+Environment=CARLOS_PROBE_SYSCALL_FILTER=1
 # The instance's own two directories, the only writable data paths.
 BindPaths=/data/instances/_probe /run/carlos/instances/_probe
 ReadWritePaths=/data/instances/_probe /run/carlos/instances/_probe
@@ -225,6 +230,18 @@ RestrictRealtime=yes
 # seccomp fallback).
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
+# The tenant's syscall surface (#527 Q5): systemd's baseline for an
+# ordinary service, less io_uring, the kernel keyring and userfaultfd,
+# which no supported runtime needs and which carry most of the recent
+# local privilege escalations. A refused call answers ENOSYS, as a kernel
+# without it would, so runtimes take the fallback they already have
+# (libuv's thread pool for io_uring) rather than being killed. openat2 is
+# in @system-service and an allow-list never reads arguments, so instancefs
+# is untouched (unlike RestrictSUIDSGID=, above). The probes' syscall-filter
+# line checks it from inside.
+SystemCallFilter=@system-service
+SystemCallFilter=~@keyring io_uring_setup io_uring_enter io_uring_register userfaultfd
+SystemCallErrorNumber=ENOSYS
 
 # --- per-service resources; the tier lives on the host slice (§4.3) ---
 TasksMax=64
