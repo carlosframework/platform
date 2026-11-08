@@ -452,7 +452,11 @@ func (s *Server) cliRoute(pattern string, allow svcrole.Set, h http.HandlerFunc)
 		s.cliRoles = map[string]svcrole.Set{}
 	}
 	s.cliRoles[pattern] = allow
-	s.registerRoute(pattern, s.cliGate(allow, h))
+	gate := s.cliGate(allow, h)
+	if pattern == "GET /api/cli/apps/{account}/{app}/source" {
+		gate = s.sourceAdmission(gate, true)
+	}
+	s.registerRoute(pattern, gate)
 }
 
 // cliRouteJournaled is cliRoute whose role gate, when it refuses a service
@@ -594,6 +598,7 @@ func (s *Server) registerCLIRoutes() {
 	// The app's region, the default for its NEW instances (appregionset.go).
 	// A person only: an account owner or a deployment operator may change
 	// it, so no service role reaches either door.
+	s.cliRoute("GET /api/cli/apps/{account}/{app}/source", svcrole.Set{}, s.handleAPIAppSource)
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/region", svcrole.Set{}, s.handleAPIAppRegionGet)
 	s.cliRoute("PUT /api/cli/apps/{account}/{app}/region", svcrole.Set{}, s.handleAPIAppRegionSet)
 	s.cliRoute("GET /api/cli/apps/{account}/{app}/channels", svcrole.Allow(svcrole.Publish, svcrole.Deploy), s.handleAPIChannels)

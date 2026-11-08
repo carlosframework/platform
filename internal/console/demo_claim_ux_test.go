@@ -43,7 +43,7 @@ func TestDemoClaimUXProductionPages(t *testing.T) {
 				t.Error("ticket lost after selection")
 			}
 			if phase == "done" {
-				for _, want := range []string{"Open your app", "Keep building with your agent", `<details class="claim-command">`, `data-state="claimed"`} {
+				for _, want := range []string{"Open your app", "Still in the chat where you built it?", "No saved source for this app.", `data-state="claimed"`} {
 					if !strings.Contains(body, want) {
 						t.Errorf("result missing %q", want)
 					}

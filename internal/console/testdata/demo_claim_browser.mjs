@@ -166,7 +166,7 @@ async function runUX(scenes) {
       await call('Page.reload');
       await until('document.readyState === "complete" && document.getElementById("claim")?.dataset.state === "claimed"');
       assert.equal(await evaluate('document.getElementById("claim").classList.contains("is-celebrating")'),false);
-      assert.equal(await evaluate('document.querySelector(".claim-command").open'),false);
+      assert.equal(await evaluate('document.querySelector(".claim-command")?.open ?? false'),false);
     }
     await captureClaim(call,evaluate,screenshots,scene.Name,[390,1280]);
     if (scene.Name === 'fast') await liveMotion(scene);

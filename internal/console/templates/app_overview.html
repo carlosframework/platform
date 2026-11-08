@@ -2,6 +2,8 @@
 {{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
 {{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
 {{template "appnav" .}}
+{{if .HasClaimedSource}}<section class="card"><p><a class="btn btn-secondary" href="/a/{{.Account.Sqid}}/apps/{{.AppName}}/source">Download source</a></p><p>Download the source saved when you kept this app. Later deployments do not update it.</p></section>{{end}}
+
 {{template "accountreviewbanner" .}}
 {{with .Overview}}
 <section class="pagehead" aria-label="App status">

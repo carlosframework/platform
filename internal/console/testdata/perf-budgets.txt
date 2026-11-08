@@ -35,6 +35,7 @@
 GET /auth/callback skip: needs a live OAuth state and makes a token POST to Keymail
 GET /auth/stepup/callback skip: needs a live OAuth state and makes a token POST to Keymail
 GET /auth/cli/whoami skip: a bearer-token JSON door, not a screen; timed in production
+GET /a/{sqid}/apps/{app}/source skip: an authenticated archive download, not a screen; covered by TestAppSource
 GET /fleet/protection/data skip: the operator Protection page's JSON door, not a screen; the page makes the same reads (protectionview.go)
 GET /static/{hash}/{file...} skip: static asset, not a screen; consolePerfSkip leaves it unmeasured
 /fleet/architecture/refresh skip: POST-only door; a GET answers 404 on its first line by design (archpage.go)

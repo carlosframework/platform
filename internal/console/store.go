@@ -2399,6 +2399,13 @@ func (s *Store) moveApp(app string, from, to int64) error {
 	if atSrc == 0 {
 		return fmt.Errorf("console: account %d does not claim %q", from, app)
 	}
+	var savedSource string
+	if err := tx.QueryRow(`SELECT claimed_source FROM apps WHERE account_id=? AND app=?`, from, app).Scan(&savedSource); err != nil {
+		return err
+	}
+	if savedSource != "" {
+		return errors.New(sourceMoveRefused)
+	}
 	var srcExpires int64
 	if err := tx.QueryRow(`SELECT expires_at FROM apps WHERE app = ? AND account_id = ?`, app, from).Scan(&srcExpires); err != nil {
 		return err
@@ -2543,13 +2550,17 @@ func (s *Store) renameAppIn(accountID int64, from, to string, undo bool) error {
 		return err
 	}
 	defer tx.Rollback()
+	var savedSource string
 	var createdAt, expiresAt int64
-	err = tx.QueryRow(`SELECT created_at, expires_at FROM apps WHERE account_id = ? AND app = ? AND deleted_at = 0`,
-		accountID, from).Scan(&createdAt, &expiresAt)
+	err = tx.QueryRow(`SELECT created_at, expires_at, claimed_source FROM apps WHERE account_id = ? AND app = ? AND deleted_at = 0`,
+		accountID, from).Scan(&createdAt, &expiresAt, &savedSource)
 	if err == sql.ErrNoRows {
 		return fmt.Errorf("console: this account does not claim %q", from)
 	} else if err != nil {
 		return err
+	}
+	if savedSource != "" {
+		return errors.New("This app has shipped — its name is baked into its releases' bucket keys, so renaming it is not supported. Create a new app and ship there instead.")
 	}
 	if expiresAt > 0 {
 		return ErrTemporaryApp

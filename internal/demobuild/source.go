@@ -44,18 +44,27 @@ type SourceFile struct {
 	SHA256 string
 }
 
+func ValidateArchive(r io.Reader) (Source, error) {
+	src, _, err := validateSource(r, Lock{}, true)
+	return src, err
+}
+
 // ValidateSource never extracts files or executes tools. Archive contains the
 // accepted original gzip bytes. Files is a sorted inventory of regular files;
 // consumers must revalidate stored bytes before extracting in their sandbox.
 // Extraction must use fixed safe modes and ownership, ignoring tar metadata.
 func ValidateSource(r io.Reader, lock Lock) (Source, []Diagnostic, error) {
+	return validateSource(r, lock, false)
+}
+
+func validateSource(r io.Reader, lock Lock, archiveOnly bool) (Source, []Diagnostic, error) {
 	refuse := func(file string, line int) (Source, []Diagnostic, error) {
 		if !safeDiagnosticFile(file) {
 			file, line = "", 0
 		}
 		return Source{}, []Diagnostic{{File: file, Line: line, Message: "DEMO-SOURCE"}}, ErrSource
 	}
-	if err := lock.validate(); err != nil {
+	if err := lock.validate(); !archiveOnly && err != nil {
 		return Source{}, nil, ErrLock
 	}
 	original, err := io.ReadAll(io.LimitReader(r, demo.SourceMaxBytes+1))
@@ -101,7 +110,7 @@ func ValidateSource(r io.Reader, lock Lock) (Source, []Diagnostic, error) {
 			return refuse(name, 0)
 		}
 		isDir := h.Typeflag == tar.TypeDir
-		if forbiddenFile(name, isDir) {
+		if !archiveOnly && forbiddenFile(name, isDir) {
 			return refuse(name, 0)
 		}
 		entries[name] = isDir
@@ -128,6 +137,10 @@ func ValidateSource(r io.Reader, lock Lock) (Source, []Diagnostic, error) {
 				return refuse(name, 0)
 			}
 		}
+	}
+	if archiveOnly {
+		digest := sha256.Sum256(original)
+		return Source{Archive: original, SHA256: hex.EncodeToString(digest[:])}, nil, nil
 	}
 	if !validModule(files["go.mod"], files["go.sum"], lock) {
 		return refuse("go.mod", 0)

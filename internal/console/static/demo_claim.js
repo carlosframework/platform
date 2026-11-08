@@ -55,20 +55,23 @@
       HTMLFormElement.prototype.submit.call(form);
     });
   }
-  for (const copy of document.querySelectorAll("[data-copy-target]")) {
-    const command = document.getElementById(copy.dataset.copyTarget);
-    if (!command || typeof navigator.clipboard?.writeText !== "function") continue;
-    copy.hidden = false;
-    let reset;
-    copy.addEventListener("click", async () => {
-      try {
-        await navigator.clipboard.writeText(command.textContent);
-        copy.textContent = copy.dataset.copied;
-        clearTimeout(reset);
-        reset = setTimeout(() => { copy.textContent = copy.dataset.copy; }, 2000);
-      } catch (_) { copy.hidden = true; }
-    });
-  }
+  const bindCopies = root => {
+    for (const copy of root.querySelectorAll("[data-copy-target]")) {
+      const command = document.getElementById(copy.dataset.copyTarget);
+      if (!command || typeof navigator.clipboard?.writeText !== "function") continue;
+      copy.hidden = false;
+      let reset;
+      copy.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(command.textContent);
+          copy.textContent = copy.dataset.copied;
+          clearTimeout(reset);
+          reset = setTimeout(() => { copy.textContent = copy.dataset.copy; }, 2000);
+        } catch (_) { copy.hidden = true; }
+      });
+    }
+  };
+  bindCopies(document);
   const choice = document.querySelector('form[action="/demo/claim/select"]');
   if (choice) {
     const radios = choice.querySelectorAll('input[type="radio"]:not(:disabled)');
@@ -146,7 +149,18 @@
       // Never advance beyond the server's last reported stage.
       while (stage < target) { await hold(); await setStage(stage + 1); }
     };
-    const finish = result => {
+    const finish = async result => {
+      const response = await fetch("/demo/claim", {credentials:"same-origin", mode:"same-origin", cache:"no-store", signal:AbortSignal.timeout(10000)});
+      if (!response.ok) throw new Error();
+      const page = new DOMParser().parseFromString(await response.text(), "text/html");
+      if (page.getElementById("claim")?.dataset.state !== "claimed") throw new Error();
+      const next = page.querySelector(".claim-next");
+      const previous = claim.querySelector(".claim-next");
+      if (next) {
+        if (previous) previous.replaceWith(next);
+        else document.getElementById("claim-finished").append(next);
+        bindCopies(next);
+      } else previous?.remove();
       const url = new URL(result.url);
       if (url.protocol !== "https:" || url.username || url.password) throw new Error();
       const finished = document.getElementById("claim-finished");
@@ -185,7 +199,7 @@
           if (result.state === "aborted") return;
         } else {
           await advance(result.step);
-          if (result.state === "claimed") { await hold(); finish(result); return; }
+          if (result.state === "claimed") { await hold(); await finish(result); return; }
         }
         failures = 0;
       } catch (_) {

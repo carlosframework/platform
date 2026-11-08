@@ -78,6 +78,9 @@ func TestDemoClaimSelectStepUpHeadless(t *testing.T) {
 			if _, err := s.store.db.Exec(`UPDATE demo_claim_ops SET phase=?`, phase); err != nil {
 				t.Error(err)
 			}
+			if phase == "done" {
+				stampSourcePageFixture(t, s)
+			}
 		}
 		if strings.HasPrefix(r.URL.Path, "/auth/") {
 			if _, err := r.Cookie(browserClaimCookieName); err == nil {

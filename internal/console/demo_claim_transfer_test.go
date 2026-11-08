@@ -19,6 +19,7 @@ import (
 	"time"
 
 	lsfile "github.com/benbjohnson/litestream/file"
+	"github.com/carlosframework/platform/internal/demobuild"
 	"github.com/carlosframework/platform/internal/democlaim"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
@@ -26,6 +27,10 @@ import (
 )
 
 func claimTransferFixture(t *testing.T, flowOut ...*string) (*Server, claimOp, []byte) {
+	t.Helper()
+	return claimTransferFixtureBefore(t, nil, flowOut...)
+}
+func claimTransferFixtureBefore(t *testing.T, before func(*Server, DemoRow, demobuild.Job, demobuild.Result), flowOut ...*string) (*Server, claimOp, []byte) {
 	t.Helper()
 	s, d, j, out := demoPublishFixture(t)
 	s.demoClaimTestEnabled = true
@@ -39,6 +44,14 @@ func claimTransferFixture(t *testing.T, flowOut ...*string) (*Server, claimOp, [
 	}
 	if _, err := s.store.db.Exec(`UPDATE demo_apps SET active_job_id='' WHERE demo_id=?`, d.ID); err != nil {
 		t.Fatal(err)
+	}
+	if before != nil {
+		before(s, d, j, out)
+		var err error
+		d, err = s.store.demoByID(t.Context(), d.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	raw, _ := randomToken()
 	if len(flowOut) > 0 {

@@ -1038,6 +1038,11 @@ func (s *Server) appPolicyState(ctx context.Context, acct *Account, name string)
 // behind, and the moved app, which no create clears for, would take up an
 // earlier app's at the destination. "" means the move may go ahead.
 func (s *Server) movePolicyRefusal(ctx context.Context, from, to *Account, app string) string {
+	if has, err := s.store.hasClaimedSource(from.ID, app); err != nil {
+		return sourceUnavailable
+	} else if has {
+		return sourceMoveRefused
+	}
 	for _, acct := range []*Account{from, to} {
 		present, err := s.appPolicyState(ctx, acct, app)
 		switch {

@@ -130,15 +130,14 @@ func TestDemoClaimMobileMarkup(t *testing.T) {
 }
 
 func TestDemoClaimCommandMarkup(t *testing.T) {
-	p := demoClaimPageData{State: "claimed", Copy: demoClaimBrowserCopy()}
-	p.Copy["next"] = "carlos auth login --console https://console.example.com"
+	p := demoClaimPageData{State: "claimed", Copy: demoClaimBrowserCopy(), AccountSqid: "byv", SourceSteps: claimSourceSteps("kept", "byv", "https://console.example.com")}
 	var body strings.Builder
 	if err := demoClaimPageTemplate.ExecuteTemplate(&body, "demo_claim.html", p); err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		`<p>Sign in once, then send changes with carlos deploy.</p>`,
-		`<pre><code id="claim-cli-command">` + p.Copy["next"] + `</code></pre>`,
+		`<p>Sign in to the console with the CLI.</p>`,
+		`<pre><code id="claim-cli-command">` + strings.ReplaceAll(p.SourceSteps[0].Command, "'", "&#39;") + `</code></pre>`,
 		`data-copy="Copy" data-copied="Copied" aria-live="polite" hidden>Copy</button>`,
 	} {
 		if !strings.Contains(body.String(), want) {

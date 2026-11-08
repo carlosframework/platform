@@ -731,6 +731,8 @@ func (cx *claimCase) crashedRestore(t *testing.T) {
 // ---- the table ----------------------------------------------------------------
 
 var claimFixtures = map[string]claimFixture{
+	"route GET /a/{sqid}/apps/{app}/source":                             claimSourceDownloadFixture(true),
+	"route GET /api/cli/apps/{account}/{app}/source":                    claimSourceDownloadFixture(false),
 	"route POST /api/fleet/replicas/{account}/{app}/{host}/coordinator": {door: claimReplicaDoor("coordinator")},
 	"route POST /api/fleet/replicas/{account}/{app}/{host}/release":     {door: claimReplicaDoor("release")},
 	"route GET /accounts": claimRead("renders only the signed-in person’s account memberships"),

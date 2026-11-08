@@ -42,6 +42,7 @@ route GET /a/{sqid}/apps/{app}/releases
 route GET /a/{sqid}/apps/{app}/settings
 route GET /a/{sqid}/apps/{app}/settings/index
 route GET /a/{sqid}/apps/{app}/settings/{section}
+route GET /a/{sqid}/apps/{app}/source
 route GET /a/{sqid}/billing
 route GET /a/{sqid}/billing/continue
 route GET /a/{sqid}/billing/done
@@ -109,6 +110,7 @@ route GET /api/cli/apps/{account}/{app}/routes
 route GET /api/cli/apps/{account}/{app}/schedules
 route GET /api/cli/apps/{account}/{app}/sidecars
 route GET /api/cli/apps/{account}/{app}/sidecars/{name}
+route GET /api/cli/apps/{account}/{app}/source
 route GET /api/cli/apps/{account}/{app}/store
 route GET /api/cli/apps/{account}/{app}/store/scan
 route GET /api/cli/apps/{account}/{app}/store/scan/object

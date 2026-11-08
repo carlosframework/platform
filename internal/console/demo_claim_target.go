@@ -23,6 +23,8 @@ type claimTarget struct {
 	Sqid, App, Host, Lifetime, Region, SeedID string
 }
 type claimOp struct {
+	SourceJobID, SourceSHA256                                                               string
+	SourceBytes                                                                             int64
 	keptToken                                                                               string // Creation response only; never loaded from SQL.
 	ID, FlowHash, DemoID, SourceLifetime, SourceBox, Person, Version, ArtifactSHA256, Phase string
 	Generation                                                                              int64

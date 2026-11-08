@@ -3284,3 +3284,12 @@ carlos ops restore-verify
 Prints the command list, grouped the way this page is. It goes to stdout and
 exits 0, so `carlos help | less` works. A bare `carlos` with no arguments
 prints the same text on stderr and exits 2, because that one is a mistake.
+
+## carlos apps source pull
+
+Download the source saved when you kept this app. Later deployments do not update it.
+
+```sh
+carlos apps source pull --console '<console-origin>' --account-id '<sqid>' --app '<app>'
+carlos apps source pull --console '<console-origin>' --account '<name-or-sqid>' --app '<app>' --output '<path>'
+```

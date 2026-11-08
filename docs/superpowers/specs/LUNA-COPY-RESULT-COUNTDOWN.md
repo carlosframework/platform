@@ -21,3 +21,4 @@
 - Keep the approved mixed style: `{h} h {m} m` for hours and minutes, then `min` below an hour, matching Paul’s examples.
 - Use `{m} min {s} s left` in the final five minutes because the explicit units are clear and avoid a clock-like format.
 - Make the static banner conservative in its final five minutes and under one minute so its text does not overstate the time remaining.
+Controller ruling (2026-11-07, applied in code): Paul asked for the same wording on the ticket and the banner, so the banner at 1 h or more shows "{h} h {m} m left", not COUNTDOWN-02's "{h} h left". Do not "correct" the code back to that row.

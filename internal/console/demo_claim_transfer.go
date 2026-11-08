@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"log"
@@ -23,6 +24,7 @@ import (
 )
 
 type demoClaimProgress struct {
+	SourceCopied                                               bool
 	Wire                                                       []byte
 	Action, SHA, Reason                                        string
 	HoldReady, HoldAck, Copied, Cleanup, AbortAck, HoldCleared bool
@@ -34,7 +36,7 @@ func (s *Store) demoClaimOp(ctx context.Context, id string) (claimOp, error) {
 }
 func (s *Server) claimProgress(ctx context.Context, id string) (demoClaimProgress, error) {
 	var p demoClaimProgress
-	err := s.store.db.QueryRowContext(ctx, `SELECT work,action,hold_ready,hold_ack,snapshot_sha,snapshot_bytes,copied,cleanup,abort_ack,reason,retry_at,phase_until,hold_cleared FROM demo_claim_progress WHERE operation_id=?`, id).Scan(&p.Wire, &p.Action, &p.HoldReady, &p.HoldAck, &p.SHA, &p.Bytes, &p.Copied, &p.Cleanup, &p.AbortAck, &p.Reason, &p.RetryAt, &p.Until, &p.HoldCleared)
+	err := s.store.db.QueryRowContext(ctx, `SELECT work,action,hold_ready,hold_ack,snapshot_sha,snapshot_bytes,copied,cleanup,abort_ack,reason,retry_at,phase_until,hold_cleared,source_copied FROM demo_claim_progress WHERE operation_id=?`, id).Scan(&p.Wire, &p.Action, &p.HoldReady, &p.HoldAck, &p.SHA, &p.Bytes, &p.Copied, &p.Cleanup, &p.AbortAck, &p.Reason, &p.RetryAt, &p.Until, &p.HoldCleared, &p.SourceCopied)
 	return p, err
 }
 func (s *Server) claimBoundary(at string) error {
@@ -106,6 +108,10 @@ func (s *Server) advanceDemoClaimLocked(ctx context.Context, id string) error {
 		bounded, cancel := context.WithDeadline(ctx, op.Deadline)
 		defer cancel()
 		ctx = bounded
+		// Older in-flight claims must not cross the new commit prerequisite.
+		if op.Phase != "reserved" && !p.SourceCopied {
+			return s.beginDemoClaimAbort(ctx, op, "source_unready")
+		}
 		switch op.Phase {
 		case "reserved":
 			if !s.demoClaimEnabled() {
@@ -116,6 +122,17 @@ func (s *Server) advanceDemoClaimLocked(ctx context.Context, id string) error {
 			}
 			if err = s.pinDemoClaim(ctx, &op); err != nil {
 				return s.beginDemoClaimAbort(ctx, op, "source_unready")
+			}
+			if err = s.claimBoundary("source-pin"); err != nil {
+				return err
+			}
+			if !p.SourceCopied {
+				if err = s.copyDemoClaimSource(ctx, &op); err != nil {
+					if errors.Is(err, errClaimSourceInvalid) || errors.Is(err, os.ErrNotExist) {
+						return s.beginDemoClaimAbort(ctx, op, "source_unready")
+					}
+					return err
+				}
 			}
 			if _, err = release.SetPipeline(ctx, s.cfg.Releases, s.cfg.Key, op.Target.Sqid, op.Target.App, release.DefaultPipelineChannels(), op.Person); err != nil {
 				return err
@@ -256,22 +273,46 @@ func (s *Server) pinDemoClaim(ctx context.Context, op *claimOp) error {
 	if m.Kind != "binary" || len(m.Artifacts) != 1 || !demobuild.ValidDigest(art.SHA256) || art.Size <= 0 || art.Size > demobuild.BinaryMaxBytes {
 		return ErrDemoToken
 	}
-	var published int
-	if err = s.store.db.QueryRowContext(ctx, `SELECT count(*) FROM demo_jobs WHERE demo_id=? AND state='published' AND binary_sha256=?`, d.ID, art.SHA256).Scan(&published); err != nil {
-		return err
-	}
-	if published == 0 {
-		return ErrDemoToken
-	}
-	p, err := s.claimProgress(ctx, op.ID)
+	rows, err := s.store.db.QueryContext(ctx, `SELECT id,job FROM demo_jobs WHERE demo_id=? AND state='published' AND binary_sha256=? AND ('v0.0.0-demo.' || generation)=?`, d.ID, art.SHA256, ptr.Version)
 	if err != nil {
 		return err
 	}
-	if p.Copied && (op.Version != ptr.Version || op.ArtifactSHA256 != art.SHA256) {
+	var selected demobuild.Job
+	count := 0
+	for rows.Next() {
+		var id string
+		var raw []byte
+		if err = rows.Scan(&id, &raw); err != nil {
+			break
+		}
+		var j demobuild.Job
+		if json.Unmarshal(raw, &j) != nil || j.ID != id || j.DemoID != d.ID || j.Account != d.AccountSqid || j.App != d.App || j.Lifetime != op.SourceLifetime || demoVersion(j) != ptr.Version || !demobuild.ValidJobID(j.ID) || !demobuild.ValidDigest(j.SourceSHA256) {
+			err = ErrDemoToken
+			break
+		}
+		selected = j
+		count++
+	}
+	err = errors.Join(err, rows.Err(), rows.Close())
+	if err != nil {
+		return err
+	}
+	if count != 1 {
+		return ErrDemoToken
+	}
+	var artifactCopied bool
+	if err = s.store.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM demo_claim_progress WHERE operation_id=? AND copied=1)`, op.ID).Scan(&artifactCopied); err != nil {
+		return err
+	}
+	if artifactCopied && (op.Version != ptr.Version || op.ArtifactSHA256 != art.SHA256) {
+		return ErrDemoToken
+	}
+	if op.SourceJobID != "" && (op.SourceJobID != selected.ID || op.SourceSHA256 != selected.SourceSHA256 || op.Version != ptr.Version || op.ArtifactSHA256 != art.SHA256) {
 		return ErrDemoToken
 	}
 	op.Version, op.ArtifactSHA256 = ptr.Version, art.SHA256
-	_, err = s.store.db.ExecContext(ctx, `UPDATE demo_claim_ops SET version=?,artifact_sha256=? WHERE id=? AND phase='reserved'`, op.Version, op.ArtifactSHA256, op.ID)
+	op.SourceJobID, op.SourceSHA256 = selected.ID, selected.SourceSHA256
+	_, err = s.store.db.ExecContext(ctx, `UPDATE demo_claim_ops SET version=?,artifact_sha256=?,source_job_id=?,source_sha256=? WHERE id=? AND phase='reserved'`, op.Version, op.ArtifactSHA256, op.SourceJobID, op.SourceSHA256, op.ID)
 	return err
 }
 func demoClaimSourceMatches(op claimOp, d DemoRow, life *AppLife) bool {
@@ -653,7 +694,7 @@ func (s *Server) commitDemoClaim(ctx context.Context, op claimOp) error {
  JOIN accounts c ON c.id=o.account_id
  JOIN demo_apps d ON d.demo_id=o.demo_id JOIN apps src ON src.account_id=d.account_id AND src.app=d.app
  WHERE o.id=? AND o.phase='verifying' AND o.deadline>? AND o.source_expires_at>?
- AND p.hold_ack=1 AND p.snapshot_sha!='' AND p.phase_until>?
+ AND p.source_copied=1 AND o.source_job_id!='' AND o.source_sha256!='' AND o.source_bytes>0 AND p.hold_ack=1 AND p.snapshot_sha!='' AND p.phase_until>?
  AND a.demo_claim_op=o.id AND a.lifetime=o.target_lifetime AND a.deleted_at=0 AND a.expires_at=0 AND a.demo_id='' AND a.restoring=0
  AND c.deleted_at=0 AND c.sqid=o.target_sqid AND m.role IN ('owner','member')
  AND d.state='anonymous' AND d.purged_at=0 AND d.active_job_id='' AND d.claim_token_hash IS NOT NULL
@@ -671,11 +712,20 @@ func (s *Server) commitDemoClaim(ctx context.Context, op claimOp) error {
 	if err = reserveDemoMovedCapacity(ctx, tx, nil, time.Now()); err != nil {
 		return err
 	}
+	snapshot := claimedSource{Schema: 1, Operation: op.ID, Lifetime: op.Target.Lifetime, Job: op.SourceJobID, SHA256: op.SourceSHA256, Bytes: op.SourceBytes, Version: op.Version, ClaimedAt: time.Now().UTC().Truncate(time.Second)}
+	if !snapshot.valid() {
+		return ErrDemoToken
+	}
+	descriptor, err := json.Marshal(snapshot)
+	if err != nil {
+		return err
+	}
 	for _, q := range []struct {
 		sql  string
 		args []any
 	}{
-		{`INSERT INTO demo_claim_commits(operation_id,demo_id,committed_at) VALUES(?,?,?)`, []any{op.ID, op.DemoID, time.Now().Unix()}},
+		{`UPDATE apps SET claimed_source=? WHERE account_id=? AND app=? AND demo_claim_op=?`, []any{string(descriptor), op.Target.AccountID, op.Target.App, op.ID}},
+		{`INSERT INTO demo_claim_commits(operation_id,demo_id,committed_at) VALUES(?,?,?)`, []any{op.ID, op.DemoID, snapshot.ClaimedAt.Unix()}},
 		{`UPDATE demo_claim_ops SET phase='committed' WHERE id=?`, []any{op.ID}},
 		{`INSERT INTO demo_spent_tokens(hash,reason,spent_at) SELECT claim_token_hash,'kept',? FROM demo_apps WHERE demo_id=? AND claim_token_hash IS NOT NULL`, []any{time.Now().Unix(), op.DemoID}},
 		{`UPDATE demo_apps SET claim_token_hash=NULL WHERE demo_id=?`, []any{op.DemoID}},

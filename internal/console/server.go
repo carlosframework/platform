@@ -998,6 +998,7 @@ type Config struct {
 
 // Server is the console's http.Handler.
 type Server struct {
+	sourceDownloads sourceDownloads
 	haPools         map[string][]string
 	haScopeInvalid  bool
 	capacityStart   sync.Once
@@ -2047,6 +2048,7 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.registerRoute("GET /a/{sqid}/apps/new", s.handleNewAppForm)
 	s.registerRoute("POST /a/{sqid}/apps/new", s.handleNewApp)
 	s.registerRoute("POST /a/{sqid}/apps/new/region", s.handleNewAppRegion)
+	s.registerRoute("GET /a/{sqid}/apps/{app}/source", s.handleBrowserAppSource)
 	s.registerRoute("GET /a/{sqid}/apps/{app}", s.handleApp)
 	s.registerRoute("GET /a/{sqid}/apps/{app}/index", s.handleAppIndex)
 	s.registerRoute("GET /a/{sqid}/apps/{app}/releases", s.handleAppReleases)
@@ -2450,7 +2452,8 @@ func normalizeHost(host string) string {
 
 // page is the one bag every template reads from; unused fields are ignored.
 type page struct {
-	RegionPicker *regionPickerView // new-app page: nil = no picker
+	HasClaimedSource bool
+	RegionPicker     *regionPickerView // new-app page: nil = no picker
 	// NewAppAnalytics is the new-app page's analytics checkbox: nil = no
 	// checkbox, and the app follows the account (analyticsonramp.go).
 	NewAppAnalytics *newAppAnalyticsView
@@ -4455,6 +4458,9 @@ func (s *Server) appPage(w http.ResponseWriter, r *http.Request, tab string) (pa
 	p := s.accountPage(w, r, addr, raw, acct, role)
 	p.Title = app
 	p.AppName = app
+	if role == RoleOwner || role == RoleMember {
+		p.HasClaimedSource, _ = s.store.hasClaimedSource(acct.ID, app)
+	}
 	p.ActiveTab = tab
 	p.ActiveNav = "apps"
 	p.Detail = &views[0]

@@ -53,6 +53,11 @@ func (s *Store) migrateDemoClaims() error {
 		`ALTER TABLE demo_claim_ops ADD COLUMN kept_hash TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE demo_claim_browsers ADD COLUMN operation_id TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE demo_claim_browsers ADD COLUMN reveal INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE apps ADD COLUMN claimed_source TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE demo_claim_ops ADD COLUMN source_job_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE demo_claim_ops ADD COLUMN source_sha256 TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE demo_claim_ops ADD COLUMN source_bytes INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE demo_claim_progress ADD COLUMN source_copied INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE demo_claim_progress ADD COLUMN hold_cleared INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE demo_claim_progress ADD COLUMN retry_delay INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE demo_claim_progress ADD COLUMN target_generation INTEGER NOT NULL DEFAULT 0`,
@@ -136,12 +141,12 @@ func newDemoClaimFlow(raw, address string, d DemoRow, life AppLife, now time.Tim
 	return f
 }
 
-const demoClaimOpColumns = `id,flow_hash,demo_id,source_lifetime,source_box,person,version,artifact_sha256,phase,generation,account_id,target_sqid,app,host,target_lifetime,region,seed_id,deadline,source_expires_at`
+const demoClaimOpColumns = `id,flow_hash,demo_id,source_lifetime,source_box,person,version,artifact_sha256,phase,generation,account_id,target_sqid,app,host,target_lifetime,region,seed_id,deadline,source_expires_at,source_job_id,source_sha256,source_bytes`
 
 func scanDemoClaimOp(row interface{ Scan(...any) error }) (claimOp, error) {
 	var op claimOp
 	var deadline int64
-	err := row.Scan(&op.ID, &op.FlowHash, &op.DemoID, &op.SourceLifetime, &op.SourceBox, &op.Person, &op.Version, &op.ArtifactSHA256, &op.Phase, &op.Generation, &op.Target.AccountID, &op.Target.Sqid, &op.Target.App, &op.Target.Host, &op.Target.Lifetime, &op.Target.Region, &op.Target.SeedID, &deadline, &op.SourceExpiresAt)
+	err := row.Scan(&op.ID, &op.FlowHash, &op.DemoID, &op.SourceLifetime, &op.SourceBox, &op.Person, &op.Version, &op.ArtifactSHA256, &op.Phase, &op.Generation, &op.Target.AccountID, &op.Target.Sqid, &op.Target.App, &op.Target.Host, &op.Target.Lifetime, &op.Target.Region, &op.Target.SeedID, &deadline, &op.SourceExpiresAt, &op.SourceJobID, &op.SourceSHA256, &op.SourceBytes)
 	op.Deadline = time.Unix(deadline, 0)
 	return op, err
 }
@@ -209,7 +214,7 @@ func (s *Store) reserveDemoClaimRows(ctx context.Context, f claimFlow, op claimO
 	if err = tx.QueryRowContext(ctx, `SELECT lifetime FROM apps WHERE account_id=? AND app=?`, op.Target.AccountID, op.Target.App).Scan(&op.Target.Lifetime); err != nil {
 		return claimOp{}, err
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO demo_claim_ops (`+demoClaimOpColumns+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, op.ID, op.FlowHash, op.DemoID, op.SourceLifetime, op.SourceBox, op.Person, op.Version, op.ArtifactSHA256, op.Phase, op.Generation, op.Target.AccountID, op.Target.Sqid, op.Target.App, op.Target.Host, op.Target.Lifetime, op.Target.Region, op.Target.SeedID, op.Deadline.Unix(), op.SourceExpiresAt)
+	_, err = tx.ExecContext(ctx, `INSERT INTO demo_claim_ops (`+demoClaimOpColumns+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, op.ID, op.FlowHash, op.DemoID, op.SourceLifetime, op.SourceBox, op.Person, op.Version, op.ArtifactSHA256, op.Phase, op.Generation, op.Target.AccountID, op.Target.Sqid, op.Target.App, op.Target.Host, op.Target.Lifetime, op.Target.Region, op.Target.SeedID, op.Deadline.Unix(), op.SourceExpiresAt, op.SourceJobID, op.SourceSHA256, op.SourceBytes)
 	if err != nil {
 		return claimOp{}, err
 	}

@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/carlosframework/platform/internal/demo"
 )
@@ -366,4 +367,77 @@ func TestDemoImports(t *testing.T) {
 			t.Fatal(src.Files)
 		}
 	})
+}
+
+func TestClaimedSourceArchive(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		entries []archiveEntry
+		ok      bool
+	}{
+		{"no-current-lock", []archiveEntry{{"go.mod", "module old.example/app\ngo 1.22\n", tar.TypeReg}, {".env", "TOKEN=exact-source-secret", tar.TypeReg}}, true},
+		{"traversal", []archiveEntry{{"../escape", "bad", tar.TypeReg}}, false},
+		{"absolute", []archiveEntry{{"/escape", "bad", tar.TypeReg}}, false},
+		{"windows", []archiveEntry{{"C:/escape", "bad", tar.TypeReg}}, false},
+		{"link", []archiveEntry{{"link", "", tar.TypeSymlink}}, false},
+		{"hardlink", []archiveEntry{{"link", "", tar.TypeLink}}, false},
+		{"fifo", []archiveEntry{{"fifo", "", tar.TypeFifo}}, false},
+		{"duplicate", []archiveEntry{{"file", "a", tar.TypeReg}, {"file", "b", tar.TypeReg}}, false},
+		{"parent-file", []archiveEntry{{"file", "a", tar.TypeReg}, {"file/child", "b", tar.TypeReg}}, false},
+		{"file-cap", []archiveEntry{{"big", strings.Repeat("x", FileMaxBytes+1), tar.TypeReg}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := gzipBytes(t, tarBytes(t, tc.entries))
+			src, err := ValidateArchive(bytes.NewReader(b))
+			if (err == nil) != tc.ok {
+				t.Fatal(err)
+			}
+			if tc.ok && !bytes.Equal(src.Archive, b) {
+				t.Fatal("archive changed")
+			}
+		})
+	}
+	b := gzipBytes(t, tarBytes(t, []archiveEntry{{"a", "b", tar.TypeReg}}))
+	for _, bad := range [][]byte{append(append([]byte{}, b...), b...), append(append([]byte{}, b...), 1), b[:len(b)-1]} {
+		if _, err := ValidateArchive(bytes.NewReader(bad)); err == nil {
+			t.Fatal("gzip framing accepted")
+		}
+	}
+}
+
+func TestClaimedSourcePublishedStructure(t *testing.T) {
+	for _, header := range []gzip.Header{{}, {Extra: []byte("legal extra")}, {Name: "source.tar", Comment: "source", ModTime: time.Unix(123, 0), OS: 3}, {Extra: []byte("extra"), Name: "source.tar", Comment: "source"}} {
+		var b bytes.Buffer
+		gz := gzip.NewWriter(&b)
+		gz.Header = header
+		if _, err := gz.Write(tarBytes(t, starter(t))); err != nil {
+			t.Fatal(err)
+		}
+		if err := gz.Close(); err != nil {
+			t.Fatal(err)
+		}
+		published, _, err := ValidateSource(bytes.NewReader(b.Bytes()), testLock(t))
+		if err != nil {
+			t.Fatal("publish", err)
+		}
+		claimed, err := ValidateArchive(bytes.NewReader(published.Archive))
+		if err != nil || claimed.SHA256 != published.SHA256 || !bytes.Equal(claimed.Archive, published.Archive) {
+			t.Errorf("published gzip header %+v rejected or changed: %v", header, err)
+		}
+	}
+}
+
+func TestClaimedSourceIgnoresPublishFilePolicy(t *testing.T) {
+	for _, name := range []string{"vendor/old.go", ".git/config", "go.work", "nested/go.mod", "native.c"} {
+		t.Run(name, func(t *testing.T) {
+			b := gzipBytes(t, tarBytes(t, append(starter(t), archiveEntry{name, "historical source", tar.TypeReg})))
+			if _, _, err := ValidateSource(bytes.NewReader(b), testLock(t)); err == nil {
+				t.Fatal("publish policy not exercised")
+			}
+			got, err := ValidateArchive(bytes.NewReader(b))
+			if err != nil || !bytes.Equal(got.Archive, b) {
+				t.Fatal("historical snapshot rejected by publish policy", err)
+			}
+		})
+	}
 }

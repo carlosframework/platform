@@ -34,6 +34,8 @@ var demoClaimStyleHash = func() string {
 }()
 
 type demoClaimPageData struct {
+	SourceSteps                                  []claimSourceStep
+	AccountName, AccountSqid                     string
 	Reveal, AutoSubmit                           bool
 	SelectedAccount                              string
 	Chrome                                       page
@@ -153,6 +155,28 @@ func (s *Server) handleDemoClaimPage(w http.ResponseWriter, r *http.Request) {
 				p.State = "claimed"
 				p.App = op.Target.App
 				p.URL = "https://" + op.Target.Host
+				canContinue := keptErr != nil && err == nil && hash == op.FlowHash && op.Person != ""
+				if !canContinue && address != "" {
+					role, roleErr := s.store.Role(op.Target.AccountID, address)
+					canContinue = roleErr == nil && (role == RoleOwner || role == RoleMember)
+				}
+				if canContinue {
+					if acct, err := s.store.AccountByID(op.Target.AccountID); err == nil && acct != nil && acct.Sqid == op.Target.Sqid {
+						p.AccountName, p.AccountSqid = acct.Name, acct.Sqid
+						p.Copy["sameChat"] = "Still in the chat where you built it?"
+						p.Copy["sameChatLine"] = fmt.Sprintf("Tell your agent: “I kept %s. It now lives at %s in my account %s.”", p.App, p.URL, acct.Name)
+						p.Copy["agentHeading"] = "Starting fresh, in a new chat or with another agent?"
+						p.Copy["agentDetail"] = "Give your agent this prompt so it can help you sign in, fetch the source, and deploy changes to this app."
+						p.Copy["agentLine"] = fmt.Sprintf("Continue app %s in account %s (ID %s) on console %s. Follow https://carlosframework.com/start#after-you-keep-it to help me sign in, fetch its claimed source, then build and deploy my changes to that existing app.", p.App, acct.Name, acct.Sqid, s.cfg.Origin)
+						p.Copy["sourceNote"] = "Source was saved when you kept this app. Later deployments do not update it."
+						if has, err := s.store.hasClaimedSource(acct.ID, p.App); err == nil && has {
+							p.SourceSteps = claimSourceSteps(p.App, acct.Sqid, s.cfg.Origin)
+						} else {
+							p.Copy["sourceNote"] = "No saved source for this app."
+							p.Copy["agentLine"] = ""
+						}
+					}
+				}
 			}
 			if op.Phase == "aborted" {
 				p.State = "aborted"
@@ -231,7 +255,7 @@ func (s *Server) handleDemoClaimPage(w http.ResponseWriter, r *http.Request) {
 		p.EndTime = time.Unix(p.ExpiresAt, 0).UTC().Format(time.RFC3339)
 	}
 	p.Copy["completeHeading"] = strings.ReplaceAll(demoClaimUX43, "{app}", p.App)
-	p.Copy["agentLine"] = strings.ReplaceAll(demoClaimUX50, "{app}", p.App)
+
 	p.Copy["accountsIntro"] = strings.ReplaceAll(demoClaimUX25, "{used}", fmt.Sprint(len(p.Accounts)))
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err = demoClaimPageTemplate.ExecuteTemplate(w, "demo_claim.html", p); err != nil {
@@ -704,4 +728,16 @@ func (s *Server) demoClaimAccountView(ctx context.Context, a Account, count bool
 		c.Room = demoClaimHasRoom
 	}
 	return c
+}
+
+type claimSourceStep struct{ ID, Label, Instruction, Command string }
+
+func sourceShellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'" }
+func claimSourceSteps(app, sqid, origin string) []claimSourceStep {
+	a, c, o := sourceShellQuote(app), sourceShellQuote(sqid), sourceShellQuote(origin)
+	return []claimSourceStep{
+		{"claim-cli-command", "Sign in", "Sign in to the console with the CLI.", "carlos auth login --console " + o},
+		{"claim-source-command", "Fetch the source", "Download the saved source and unpack it into a new folder.", "carlos apps source pull --console " + o + " --account-id " + c + " --app " + a + "\nmkdir " + a + "\ntar --no-same-owner --no-same-permissions -xzf " + sourceShellQuote(app+"-source.tar.gz") + " -C " + a + "\ncd " + a},
+		{"claim-deploy-command", "Deploy changes", "Inspect and edit the source, then build and deploy changes to this app.", "CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false -o app .\ncarlos deploy --console " + o + " --account-id " + c + " --app " + a + " --channel edge --kind binary --target linux-arm64 --version v1 --swap hold --no-assets ./app"},
+	}
 }

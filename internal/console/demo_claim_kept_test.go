@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -25,7 +26,10 @@ func keptFixture(t *testing.T) (*Server, string, string, claimOp) {
 	}
 	s.demoClaimTestEnabled = true
 	f, flow := claimProved(t, s, demoToken, "kept-person@example.com")
-	a := claimAccount(t, s, 801, f.Person, RoleOwner)
+	a, _, err := s.chooseDemoClaimAccount(t.Context(), f, "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	w := claimPost(s, "/api/demo/claims/select", map[string]string{"flowToken": flow, "accountId": a.Sqid})
 	if w.Code != 202 {
 		t.Fatalf("create: %d %s", w.Code, w.Body)
@@ -47,6 +51,10 @@ func keptFixture(t *testing.T) (*Server, string, string, claimOp) {
 	op, err := s.store.demoClaimOpForFlow(t.Context(), f.Hash)
 	if err != nil {
 		t.Fatal(err)
+	}
+	acct, err := s.store.AccountByID(op.Target.AccountID)
+	if err != nil || acct == nil || acct.Name != f.Person {
+		t.Fatal("fixture must mint an account named by the claimant email", err)
 	}
 	return s, token, flow, op
 }
@@ -103,6 +111,14 @@ func TestDemoClaimKeptExchange(t *testing.T) {
 		page = b.request("GET", "/demo/claim", nil).Body.String()
 		if !strings.Contains(page, `data-state="claimed"`) || strings.Contains(page, `data-reveal="true"`) {
 			t.Fatal("reload must be settled after progress")
+		}
+		if keptPageHasAccountID(page, op) {
+			t.Fatal("status cookie leaked account ID outside public app URL")
+		}
+		for _, private := range []string{op.Person, `class="claim-next"`, `id="claim-agent-command"`, `id="claim-source-command"`} {
+			if strings.Contains(page, private) {
+				t.Fatalf("status cookie that did not complete the claim leaked %q", private)
+			}
 		}
 	}
 	replay := claimPost(s, "/api/demo/claims/select", map[string]string{"flowToken": flow, "accountId": op.Target.Sqid})
@@ -249,7 +265,10 @@ func TestDemoClaimKeptDoneAndAtomic(t *testing.T) {
 		if !strings.Contains(page, `data-state="claimed"`) || strings.Contains(page, `data-reveal="true"`) != (i == 0) {
 			t.Fatal("reveal not once")
 		}
-		for _, secret := range []string{token, op.Person, `action="/demo/claim/select"`} {
+		if keptPageHasAccountID(page, op) {
+			t.Fatal("kept page leaked account ID outside public app URL")
+		}
+		for _, secret := range []string{token, op.Person, `class="claim-next"`, `id="claim-agent-command"`, `id="claim-source-command"`, `action="/demo/claim/select"`} {
 			if strings.Contains(page, secret) {
 				t.Fatal("status page leaked authority/identity")
 			}
@@ -504,4 +523,46 @@ func TestDemoClaimKeptExchangeRollback(t *testing.T) {
 	if err := s.store.db.QueryRow(`SELECT count(*) FROM demo_claim_browsers WHERE hash='expired'`).Scan(&expired); err != nil || expired != 0 {
 		t.Fatal("expired status credential retained")
 	}
+}
+
+func TestDemoClaimKeptContinuationMembership(t *testing.T) {
+	s, token, _, op := keptFixture(t)
+	stampSourcePageFixture(t, s)
+	if _, err := s.store.db.Exec(`UPDATE demo_claim_ops SET phase='done' WHERE id=?`, op.ID); err != nil {
+		t.Fatal(err)
+	}
+	b := &claimBrowser{t: t, s: s}
+	b.request("GET", "/demo/claim/kept", nil)
+	if w := b.post("/demo/claim/kept", url.Values{"keptToken": {token}}); w.Code != 303 {
+		t.Fatal(w.Code)
+	}
+	for _, role := range []string{"", RoleMember, RoleOwner, "unknown"} {
+		person := "viewer@example.com"
+		if role != "" {
+			if err := s.store.AddMember(op.Target.AccountID, person, RoleMember, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.store.db.Exec(`UPDATE memberships SET role=? WHERE account_id=? AND address=?`, role, op.Target.AccountID, person); err != nil {
+				t.Fatal(err)
+			}
+		}
+		b.login(person, MethodEmail, false)
+		page := b.request("GET", "/demo/claim", nil).Body.String()
+		authorized := role == RoleOwner || role == RoleMember
+		if keptPageHasAccountID(page, op) != authorized {
+			t.Errorf("role %q: account ID visibility outside public app URL", role)
+		}
+		for _, private := range []string{op.Person, `class="claim-next"`, `id="claim-agent-command"`, `id="claim-source-command"`} {
+			if strings.Contains(page, private) != authorized {
+				t.Errorf("role %q: private continuation visibility for %q", role, private)
+			}
+		}
+	}
+}
+
+// The public app URL already contains the sqid. Check all other occurrences
+// as identifiers, so a short sqid such as "bac" does not match CSS "background".
+func keptPageHasAccountID(page string, op claimOp) bool {
+	page = strings.ReplaceAll(page, op.Target.Host, "public-app-host")
+	return regexp.MustCompile(`\b` + regexp.QuoteMeta(op.Target.Sqid) + `\b`).MatchString(page)
 }

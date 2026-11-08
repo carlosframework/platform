@@ -71,8 +71,16 @@ func (s *demoCountingStore) Put(ctx context.Context, key string, b []byte, tag s
 	}
 	return s.Store.Put(ctx, key, b, tag)
 }
-func demoJobSource() demobuild.Source {
-	b := []byte("validated test source")
+func demoJobSource(extra ...string) demobuild.Source {
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	body := []byte("package main\nfunc main() {}\n" + strings.Join(extra, ""))
+	_ = tw.WriteHeader(&tar.Header{Name: "main.go", Mode: 0600, Size: int64(len(body))})
+	_, _ = tw.Write(body)
+	_ = tw.Close()
+	_ = gz.Close()
+	b := buf.Bytes()
 	hash := sha256.Sum256(b)
 	return demobuild.Source{Archive: b, SHA256: hex.EncodeToString(hash[:])}
 }

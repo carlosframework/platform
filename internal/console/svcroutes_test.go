@@ -100,6 +100,9 @@ var (
 // Only an equality catches both; "no empty Sets" catches neither, and "these
 // are empty" catches only the first.
 var closedDoors = []string{
+	// Claimed app source: people (owners and members) only; no service or
+	// app credential may fetch an app's source.
+	"GET /api/cli/apps/{account}/{app}/source",
 	"GET /api/cli/fleets/{account}/{fleet}",
 	"GET /api/cli/system/managed-fleets",
 	"PUT /api/cli/system/managed-fleets",
@@ -1144,8 +1147,11 @@ func TestServiceRoleReachesTheDoorItNames(t *testing.T) {
 //
 // The credential holds ADMIN, the role most likely to slip through, and it is
 // account-scoped so no app binding can be doing the refusing instead of the
-// role gate. Every answer must be the closed-door 403, whose body is the same
-// bytes at every door (TestClosedDoorRefusalIsItsOwnMessage).
+// role gate. Answers use the closed-door 403, whose body is constant
+// (TestClosedDoorRefusalIsItsOwnMessage), except for the claimed source door.
+// Its admission wrapper requires the same 404 for service/app credentials
+// and non-members; TestAppSourceDoors proves that no
+// storage read precedes these refusals. The walk checks its exact 404 too.
 func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 	fx := newConsoleFixture(t)
 	tok := serviceToken(t, fx.st, OpsAccountID, "root", "", svcrole.Admin)
@@ -1178,16 +1184,22 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 			body = `{}`
 		}
 		status, _, out := rawReq(t, method, fx.ts.URL+u, tok, body)
-		if status != http.StatusForbidden {
-			t.Errorf("%s = %d %s, want the closed-door 403", pattern, status, out)
-		}
-		if !strings.Contains(out, "closed to service credentials") {
-			t.Errorf("%s body = %s, want the closed-door refusal", pattern, out)
+		if pattern == "GET /api/cli/apps/{account}/{app}/source" {
+			if status != http.StatusNotFound || out != "404 page not found\n" {
+				t.Errorf("%s = %d %q, want the claimed source door's identical 404", pattern, status, out)
+			}
+		} else {
+			if status != http.StatusForbidden {
+				t.Errorf("%s = %d %s, want the closed-door 403", pattern, status, out)
+			}
+			if !strings.Contains(out, "closed to service credentials") {
+				t.Errorf("%s body = %s, want the closed-door refusal", pattern, out)
+			}
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 86 {
-		t.Errorf("walked %d closed doors, want all %d (and 86 today: three domain purchase doors, two managed admission doors, the fleet show door, two managed configuration doors, three environment ownership doors, instance-token, three door-key doors, the routes door, the regional placements write, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, the forwarded db read, seven fleets, the fleet secrets key door, four services, two email credentials, email pause, the build probe, the swap policy, the copy count, the interactive setting, the interactive session door, two app policy doors, two app region doors, the live tenancy read, the layout read, the activation-cancel door, ten system doors, three deployment-wide antivirus, the PDF status door, three platform geoip doors, two pointer digest doors, the hostname history status, the channel resign, two release authorize doors, four store-entitlement doors, two account plan doors, two billing problem doors, and the billing house door)",
+	if seen != len(closedDoors) || seen != 87 {
+		t.Errorf("walked %d closed doors, want all %d (and 87 today: three domain purchase doors, two managed admission doors, the fleet show door, two managed configuration doors, three environment ownership doors, instance-token, three door-key doors, the routes door, the regional placements write, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, the forwarded db read, seven fleets, the fleet secrets key door, four services, two email credentials, email pause, the build probe, the swap policy, the copy count, the interactive setting, the interactive session door, two app policy doors, two app region doors, the live tenancy read, the layout read, the activation-cancel door, ten system doors, three deployment-wide antivirus, the PDF status door, three platform geoip doors, two pointer digest doors, the hostname history status, the channel resign, two release authorize doors, four store-entitlement doors, two account plan doors, two billing problem doors, the billing house door, and the claimed source door)",
 			seen, len(closedDoors))
 	}
 }

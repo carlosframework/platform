@@ -173,12 +173,15 @@
 <div id="claim-finished"{{if ne .State "claimed"}} hidden{{end}}>
 <p>{{.Copy.completeDetail}}</p>
 <p class="claim-result"><a class="btn claim-open" href="{{.URL}}" rel="noreferrer">{{.Copy.open}}</a></p><p class="claim-result-address">{{.URL}}</p>
-<section class="claim-next"><h2>{{.Copy.keepGoing}}</h2><h3>{{.Copy.agentHeading}}</h3><p>{{.Copy.agentDetail}}</p>
-<div class="claim-paste"><code id="claim-agent-command">{{.Copy.agentLine}}</code><button class="btn-sm btn-secondary" type="button" data-copy-target="claim-agent-command" data-copy="{{.Copy.copy}}" data-copied="{{.Copy.copied}}" hidden>{{.Copy.copy}}</button></div>
-<details class="claim-command"><summary>{{.Copy.cliHeading}}</summary>
-<p>{{.Copy.cliCommandLabel}}</p><pre><code id="claim-cli-command">{{.Copy.next}}</code></pre>
-<button id="claim-copy" data-copy-target="claim-cli-command" class="btn-sm btn-secondary" type="button" data-copy="{{.Copy.copy}}" data-copied="{{.Copy.copied}}" aria-live="polite" hidden>{{.Copy.copy}}</button>
-</details><p class="claim-detail">{{.Copy.oldAddress}}</p></section></div>
+{{if .AccountSqid}}<section class="claim-next"><h2>{{.Copy.keepGoing}}</h2>
+{{if .AccountSqid}}<h3>{{.Copy.sameChat}}</h3><p>{{.Copy.sameChatLine}}</p>
+{{if .SourceSteps}}<h3>{{.Copy.agentHeading}}</h3><p>{{.Copy.agentDetail}}</p>
+<div class="claim-paste"><code id="claim-agent-command">{{.Copy.agentLine}}</code><button class="btn-sm btn-secondary" type="button" data-copy-target="claim-agent-command" data-copy="{{.Copy.copy}}" data-copied="{{.Copy.copied}}" hidden>{{.Copy.copy}}</button></div>{{end}}
+<p class="claim-detail">{{.Copy.sourceNote}}</p>
+{{if .SourceSteps}}<details class="claim-command"><summary>{{.Copy.cliHeading}}</summary>
+{{range .SourceSteps}}<h3>{{.Label}}</h3><p>{{.Instruction}}</p><pre><code id="{{.ID}}">{{.Command}}</code></pre>
+<button data-copy-target="{{.ID}}" class="btn-sm btn-secondary" type="button" data-copy="{{$.Copy.copy}}" data-copied="{{$.Copy.copied}}" aria-live="polite" hidden>{{$.Copy.copy}}</button>{{end}}
+</details>{{end}}{{end}}<p class="claim-detail">{{.Copy.oldAddress}}</p></section>{{end}}</div>
 {{end}}
 {{if and .HasIntent .CanClaim}}
 {{if .Address}}

@@ -36,6 +36,8 @@ import (
 
 const appsUsage = `usage: carlos apps <create|place|build-probe|set|show|delete|restore|ttl|keep|list> [flags] <app>
 
+  source pull --app <app> [--account <name-or-sqid> | --account-id <sqid>] --console <origin> [--output <path>]
+
   create --app <name> [flags]   claim a new app name in an account, through
                   the console API — the same claim the console's New app
                   form makes, so a name the form would refuse is refused
@@ -152,6 +154,8 @@ func RunApps(args []string) {
 		os.Exit(1)
 	}
 	switch args[0] {
+	case "source":
+		runAppsSource(args[1:])
 	case "create":
 		runAppsCreate(args[1:])
 	case "place":
