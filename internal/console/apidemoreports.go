@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/edgeproof"
-	"github.com/carlosframework/platform/internal/svcrole"
 )
 
 const demoReportCookie = "__Host-carlos-demo-report"
@@ -29,11 +28,6 @@ var demoReportCopy = map[string]string{
 	"submit": "Send report", "sent": "Your report was sent to the operator.",
 	"refused": "We could not accept this report. Reload the form and try again.",
 	"busy":    "Reports are temporarily limited. Try again later.",
-}
-
-func (s *Server) registerDemoReportOperatorRoutes() {
-	s.cliRoute("GET /api/cli/system/demos/reports", svcrole.Set{}, s.handleAPIDemoReports)
-	s.cliRoute("POST /api/cli/system/demos/reports/{id}/resolve", svcrole.Set{}, s.handleAPIDemoReportResolve)
 }
 
 func (s *Server) demoReportMAC(ctx context.Context, payload string) ([]byte, error) {

@@ -1,0 +1,12 @@
+# Work packages that close gap rows in parity/parity.tsv. discussion is the
+# amadan discussion number, empty until it is filed.
+id	title	discussion
+wp-instances	Instances in the console: create, delete, channel, environment, assets, steering and region moves	734
+wp-settings	Small settings forms over existing CLI doors	735
+wp-schedules-sidecars	Schedules and sidecars in the console	736
+wp-email-storage	Email and storage self-serve in the console	737
+wp-cli-verbs	CLI verbs for console-only actions: team, activity, rename and account defaults	738
+wp-fleets-relay	Fleets and relay self-serve in the console	739
+wp-db-run	Database query and pull, non-interactive run, and door keys in the console	740
+wp-terminal	A browser terminal for run -it and console	741
+wp-import	Instance import through the console	742

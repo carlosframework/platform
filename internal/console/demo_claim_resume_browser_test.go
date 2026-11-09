@@ -27,7 +27,7 @@ func TestDemoClaimSelectStepUpHeadless(t *testing.T) {
 	}
 	s, _, token := claimTestServer(t)
 	fk := claimStepUpStub(t, s)
-	s.registerRoute("GET /static/{hash}/{file...}", s.handleStatic)
+	s.registerRoute(routeDecl{Pattern: "GET /static/{hash}/{file...}"}, s.handleStatic)
 	var polls, mode atomic.Int32
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/demo/claim" && r.URL.Query().Has("testProgress") {
@@ -122,7 +122,7 @@ func TestDemoClaimSelectStepUpHeadless(t *testing.T) {
 	// A second real flow renders the one-account state without changing the
 	// multi-account flow used for the keyboard and fresh-auth round trip.
 	single, _, singleToken := claimTestServer(t)
-	single.registerRoute("GET /static/{hash}/{file...}", single.handleStatic)
+	single.registerRoute(routeDecl{Pattern: "GET /static/{hash}/{file...}"}, single.handleStatic)
 	singleServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Has("long") {
 			if _, err := single.store.db.Exec(`UPDATE accounts SET name=? WHERE id=601`, strings.Repeat("LongAccountName", 10)); err != nil {
@@ -143,7 +143,7 @@ func TestDemoClaimSelectStepUpHeadless(t *testing.T) {
 	claimAccount(t, single, 601, "shop@example.com", RoleOwner)
 	single.cfg.PlanCatalog = examplePlanCatalog(t)
 	capacity, _, capacityToken := claimTestServer(t)
-	capacity.registerRoute("GET /static/{hash}/{file...}", capacity.handleStatic)
+	capacity.registerRoute(routeDecl{Pattern: "GET /static/{hash}/{file...}"}, capacity.handleStatic)
 	capacityServer := httptest.NewServer(capacity.mux)
 	defer capacityServer.Close()
 	capacity.cfg.Origin = capacityServer.URL

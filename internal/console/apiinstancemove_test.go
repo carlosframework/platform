@@ -346,7 +346,7 @@ func operatorInstanceFixture(t *testing.T, code string) (*consoleFixture, string
 // the config field, and the routes NewServer registers only when it is on.
 func enableMovesPhase1(fx *consoleFixture) {
 	fx.srv.cfg.MovesEnabled = true
-	fx.srv.registerMovesPhase1Routes()
+	fx.srv.registerDecls(func(d routeDecl) bool { return d.Gate == gateMoves })
 }
 
 // errorText is a JSON error body's sentence, "" when the body is not one.

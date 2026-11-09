@@ -29,7 +29,6 @@ import (
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
-	"github.com/carlosframework/platform/internal/svcrole"
 )
 
 // The residence-move doors (issue #331, instance-move spec): the console
@@ -1312,13 +1311,6 @@ func claimConsoleMoveFailed(w http.ResponseWriter, acct *Account, app, host stri
 		log.Printf("console: api instance move %s/%s/%s: typed move write: %v", acct.Sqid, app, host, err)
 		jsonError(w, http.StatusBadGateway, "could not write the move. try again")
 	}
-}
-
-// registerMovesPhase1Routes adds the routes that exist only with the switch
-// on. The Instance role stays on resolve only so a service token meets the
-// family's 404 rather than the role gate's 403.
-func (s *Server) registerMovesPhase1Routes() {
-	s.cliRoute("POST /api/cli/apps/{account}/{app}/instances/{host}/move/resolve", svcrole.Allow(svcrole.Instance), s.handleAPIInstanceMoveResolve)
 }
 
 // errMoveChanged refuses a write whose move is no longer the one the door

@@ -1,0 +1,6 @@
+# Review brief: parity guard slice 3, check of the final fix diff
+
+Repo carlos/platform, branch `design-parity-guard`. Under review: `git diff 924969c2..162cc203` only.
+This is not a new review round. AGENTS.md stopping rule 1: a P2 fix diff that changes security behaviour is still checked inside the same budget. Context: Task 2 rounds T2, T2-R2, T2-R3 and the whole-branch round (`docs/superpowers/reviews/CODEX-FINDINGS-parity-guard-*.md`). The coordinator's ruling under stopping rule 2: the registrar guard's scope is ordinary drift, not deliberately evasive code; R3's P1s are parked with that ruling, so do not re-raise evasion techniques.
+
+Check only: (1) the whole-branch P2s (canary-list; apps-show and email-pause as operator) are resolved and the table rows match the code; (2) the new registrar checks (fresh mux at construction, perf resolves to the import, one s.handler assignment, no embedded ServeMux/Handler) are correct, have negative fixtures, and produce no false positive on today's tree; (3) nothing in the diff weakens a check that existed at 924969c2. Report P1/P2 only with file:line evidence, then one verdict: READY or NOT READY. Do not edit files, spawn subagents or run full suites.

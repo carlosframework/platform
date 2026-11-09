@@ -351,7 +351,7 @@ func TestReqMemoOnlyOnViews(t *testing.T) {
 		t.Run(tc.method+" "+tc.pattern, func(t *testing.T) {
 			s := &Server{mux: http.NewServeMux()}
 			held := map[string]bool{}
-			s.registerRoute(tc.pattern, func(w http.ResponseWriter, r *http.Request) {
+			s.registerRoute(routeDecl{Pattern: tc.pattern}, func(w http.ResponseWriter, r *http.Request) {
 				for _, key := range []string{"edges", boxesMemoKey(""), boxesMemoKey("fleets/f/"), "instances-manifest:bab/kass", "k"} {
 					held[key] = memoOf(r.Context(), key) != nil
 				}

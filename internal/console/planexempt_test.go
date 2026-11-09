@@ -5,12 +5,10 @@ import (
 	"database/sql"
 	"errors"
 	"go/ast"
-	"go/token"
 	"net/http"
 	"net/url"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -582,37 +580,16 @@ func TestPlanExemptBillingHoldRefused(t *testing.T) {
 	}
 }
 
-// billingDoorRoutes is every route registered under /a/{sqid}/billing/ in
-// server.go, with its handler's name.
-func billingDoorRoutes(t *testing.T, files map[string]*ast.File) map[string]string {
+// billingDoorRoutes is every plain declaration under /a/{sqid}/billing/ in
+// routeDecls, with its handler method's name.
+func billingDoorRoutes(t *testing.T) map[string]string {
 	t.Helper()
 	out := map[string]string{}
-	f := files["server.go"]
-	if f == nil {
-		t.Fatal("no server.go")
+	for _, d := range scanCLISource(t).decls {
+		if d.Kind == "kindPlain" && d.Handler != "" && strings.Contains(d.Pattern, "/a/{sqid}/billing/") {
+			out[d.Pattern] = d.Handler
+		}
 	}
-	ast.Inspect(f, func(n ast.Node) bool {
-		call, ok := n.(*ast.CallExpr)
-		if !ok || len(call.Args) != 2 {
-			return true
-		}
-		sel, ok := call.Fun.(*ast.SelectorExpr)
-		if !ok || sel.Sel.Name != "registerRoute" {
-			return true
-		}
-		lit, ok := call.Args[0].(*ast.BasicLit)
-		if !ok || lit.Kind != token.STRING {
-			return true
-		}
-		pattern, err := strconv.Unquote(lit.Value)
-		if err != nil || !strings.Contains(pattern, "/a/{sqid}/billing/") {
-			return true
-		}
-		if h, ok := call.Args[1].(*ast.SelectorExpr); ok {
-			out[pattern] = h.Sel.Name
-		}
-		return true
-	})
 	return out
 }
 
@@ -621,7 +598,7 @@ func billingDoorRoutes(t *testing.T, files map[string]*ast.File) map[string]stri
 // and never through owner or account directly.
 func TestBillingDoorsEnterThroughBillingOwner(t *testing.T) {
 	_, files := parsePackageSources(t)
-	routes := billingDoorRoutes(t, files)
+	routes := billingDoorRoutes(t)
 	if len(routes) < 8 {
 		t.Fatalf("found %d billing door routes, want at least 8: %v", len(routes), routes)
 	}

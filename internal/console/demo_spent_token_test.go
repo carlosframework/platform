@@ -277,7 +277,7 @@ func TestDemoSpentTokenBrowserHeadless(t *testing.T) {
 	if err = s.retireDemoLocked(t.Context(), d, time.Unix(d.CreatedAt+86400, 0), "expired"); err != nil {
 		t.Fatal(err)
 	}
-	s.registerRoute("GET /static/{hash}/{file...}", s.handleStatic)
+	s.registerRoute(routeDecl{Pattern: "GET /static/{hash}/{file...}"}, s.handleStatic)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.URL.String(), token) || strings.Contains(r.Header.Get("Referer"), token) {
 			t.Error("token leaked in URL or referrer")

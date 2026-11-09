@@ -266,33 +266,6 @@ func (s *Server) demoAdmissionReady(ctx context.Context) error {
 	return nil
 }
 
-func (s *Server) registerDemoRoutes() {
-	if !s.cfg.Demo.Enabled && !s.cfg.Demo.BoxMode() {
-		return
-	}
-	s.registerRoute("GET /demo/report", s.handleDemoReport)
-	s.registerRoute("POST /demo/report", s.handleDemoReport)
-	s.registerRoute("POST /api/box/demo-retirements/ack", s.handleDemoRetirementAck)
-	s.registerRoute("POST /api/demo/apps", s.handleDemoPublish)
-	s.registerRoute("GET /api/box/demo-builds", s.handleDemoBuildStream)
-	s.registerRoute("POST /api/box/demo-builds/{jobID}/pickup", s.handleDemoPickup)
-	s.registerRoute("POST /api/box/demo-builds/{jobID}/result", s.handleDemoResult)
-	s.registerRoute("GET /api/demo/jobs/{jobID}", s.handleDemoStatus)
-	s.registerRoute("POST /api/demo/claims", s.handleDemoClaimStart)
-	s.registerRoute("POST /api/demo/claims/verify", s.handleDemoClaimVerify)
-	s.registerRoute("POST /api/demo/claims/select", s.handleDemoClaimSelect)
-	s.registerRoute("GET /api/demo/claims/status", s.handleDemoClaimStatus)
-	s.registerRoute("POST /api/box/demo-claims/{operationID}/pickup", s.handleDemoClaimPickup)
-	s.registerRoute("POST /api/box/demo-claims/{operationID}/snapshot", s.handleDemoClaimSnapshot)
-	s.registerRoute("POST /api/box/demo-claims/{operationID}/ack", s.handleDemoClaimAck)
-	s.registerRoute("GET /demo/claim", s.handleDemoClaimPage)
-	s.registerRoute("GET /demo/claim/kept", s.handleDemoClaimKeptPage)
-	s.registerRoute("POST /demo/claim/kept", s.handleDemoClaimKept)
-	s.registerRoute("GET /demo/claim/status", s.handleDemoClaimBrowserStatus)
-	s.registerRoute("POST /demo/claim/intent", s.handleDemoClaimBrowserIntent)
-	s.registerRoute("POST /demo/claim/prove", s.handleDemoClaimBrowserProof)
-	s.registerRoute("POST /demo/claim/select", s.handleDemoClaimBrowserSelect)
-}
 func demoTokenRefusal(err error) (reason, message string) {
 	switch {
 	case errors.Is(err, ErrDemoExpired):

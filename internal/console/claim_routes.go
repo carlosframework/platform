@@ -65,8 +65,19 @@ func claimHandlerName(h any) string {
 // Every GET and HEAD request gets a request memo of its own (reqmemo.go),
 // so one page view reads each box report set, the edges files and the
 // app's instances.json at most once. Other requests get none.
-func (s *Server) registerRoute(pattern string, h http.HandlerFunc) {
-	e := claimEntry{Kind: "route", Pattern: pattern, Handler: claimHandlerName(h)}
+//
+// It takes its pattern only from a declaration: registerDecls and the cli
+// helpers forwarding to it are its only callers, and it is the only mux
+// registration in the package (TestClaimConsoleMuxHasOneRegistrar). A
+// plain declaration's provenance names its method expression, since the
+// h registerDecls hands over is a closure around it.
+func (s *Server) registerRoute(d routeDecl, h http.HandlerFunc) {
+	pattern := d.Pattern
+	name := claimHandlerName(h)
+	if d.Kind == kindPlain && d.Handler != nil {
+		name = claimHandlerName(d.Handler)
+	}
+	e := claimEntry{Kind: "route", Pattern: pattern, Handler: name}
 	s.claimEntries.add(e)
 	h = withReqMemoOnViews(s.withFrameClear(pattern, h))
 	if !s.cfg.HostClaim {

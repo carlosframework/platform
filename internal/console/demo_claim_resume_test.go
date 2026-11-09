@@ -27,8 +27,8 @@ func claimStepUpStub(t *testing.T, s *Server) *fakeKeymail {
 	})
 	s.km = NewKeymail(fk.srv.URL, s.cfg.Origin)
 	s.km.SetSigningKey(testSigningKey(t))
-	s.registerRoute("GET /auth/stepup/callback", s.handleStepUpCallback)
-	s.registerRoute("POST /auth/email/stepup/code", s.handleStepUpEmailCode)
+	s.registerRoute(routeDecl{Pattern: "GET /auth/stepup/callback"}, s.handleStepUpCallback)
+	s.registerRoute(routeDecl{Pattern: "POST /auth/email/stepup/code"}, s.handleStepUpEmailCode)
 	return fk
 }
 

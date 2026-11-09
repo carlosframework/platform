@@ -151,10 +151,10 @@ func TestCLIRouteRefusesATeamSet(t *testing.T) {
 		f    func()
 	}{
 		{"cliRoute", func() {
-			s.cliRoute("GET /api/cli/probe-team", svcrole.Scoped(svcrole.Allow(svcrole.Operate)), func(http.ResponseWriter, *http.Request) {})
+			s.cliRoute(routeDecl{Pattern: "GET /api/cli/probe-team", Kind: kindCLI, Allow: svcrole.Scoped(svcrole.Allow(svcrole.Operate))}, func(http.ResponseWriter, *http.Request) {})
 		}},
 		{"cliScopedRoute", func() {
-			s.cliScopedRoute("GET /api/cli/probe-team-2", svcrole.Scoped(svcrole.Allow(svcrole.Operate)), scopeList, func(http.ResponseWriter, *http.Request) {})
+			s.cliScopedRoute(routeDecl{Pattern: "GET /api/cli/probe-team-2", Kind: kindCLIScoped, Allow: svcrole.Scoped(svcrole.Allow(svcrole.Operate)), Target: scopeList}, func(http.ResponseWriter, *http.Request) {})
 		}},
 	} {
 		func() {

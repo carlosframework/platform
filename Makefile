@@ -7,7 +7,7 @@ LDFLAGS := -s -w -X github.com/carlosframework/platform/internal/version.Build=$
 GOOS ?=
 GOARCH ?=
 
-.PHONY: test build build-console fmt census-card census-propose console-mockup-kit
+.PHONY: test build build-console fmt census-card census-propose console-mockup-kit parity-doc
 
 # The build gate: vet, format, tests. `.amadan/ci.d/10-gate` runs this same
 # target, so what CI checks and what you check are one definition.
@@ -37,6 +37,11 @@ fmt:
 # <main> to draw a mockup in (docs/console-mockup-kit/README.md).
 console-mockup-kit:
 	CONSOLE_MOCKUP_KIT_DIR="$(CURDIR)/docs/console-mockup-kit" go test ./internal/console/ -run '^TestConsoleMockupKit$$' -count=1
+
+# Regenerates docs/parity.md from parity/parity.tsv and parity/packages.tsv.
+# It writes nothing while the table breaks a rule (internal/parity).
+parity-doc:
+	go run ./internal/parity/cmd/parity-doc
 
 # The root-read census as an approval (#369, AGENTS.md "The census"):
 # census-card prints what changed and writes nothing; census-propose writes

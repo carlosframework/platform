@@ -10,19 +10,8 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/demobuild"
-	"github.com/carlosframework/platform/internal/svcrole"
 )
 
-func (s *Server) registerDemoOperatorRoutes() {
-	if s.cfg.HostClaim {
-		return
-	}
-	s.registerDemoReportOperatorRoutes()
-	s.cliRoute("GET /api/cli/system/demos", svcrole.Set{}, s.handleAPIDemosStatus)
-	s.cliRoute("PUT /api/cli/system/demos/serving", svcrole.Set{}, s.handleAPIDemosServing)
-	s.cliRoute("POST /api/cli/system/demos/takedown", svcrole.Set{}, s.handleAPIDemosTakedown)
-	s.cliRoute("GET /api/cli/system/demos/takedown", svcrole.Set{}, s.handleAPIDemosTakedownStatus)
-}
 func (s *Server) demoOperator(w http.ResponseWriter, r *http.Request) (string, bool) {
 	actor, _, ok := s.apiSystemRoller(w, r)
 	if !ok {

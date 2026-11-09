@@ -428,6 +428,16 @@ unchanged.
   a prefix of `routes`, and a substring check let a deleted section pass. The
   corpus is rendered by `carlosframework/website`, which vendors a copy — so a
   change here reaches the site only after that repo re-syncs and ships.
+- **A new CLI command, subcommand or console route declaration is not done
+  until `parity/parity.tsv` has its row.** This covers a new `carlos` command
+  or subcommand and a new `routeDecls` entry in
+  `internal/console/routedecls.go`; the row lands in the same branch. When a
+  branch closes a gap, move its row to `both`.
+  `TestParityTableCoversConsoleRoutes`, `TestParityCLITopLevel`,
+  `TestParityTableIsValid` and `TestParityPageIsCurrent` enforce this. Run
+  `make parity-doc` after editing the table. `TestParityCLITopLevel` checks
+  only top-level CLI commands against main.go. Keep subcommand rows by hand
+  until slice 4's registry.
 - **Wire-shape changes are additive**: live pointers/manifests exist in
   production buckets; anything written before your change must still parse.
 - **Production channel names are pinned in tests**

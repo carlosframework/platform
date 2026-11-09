@@ -29,7 +29,7 @@ func TestClaimProbeDetectsSQLMutationOutsideDefaultApps(t *testing.T) {
 	const path = "/claim-witness/third-app"
 	p := claimProbe{setup: func(t *testing.T, cx *claimCase) {
 		id := cx.enroll(t, "bab", "third")
-		cx.srv.registerRoute("POST "+path, claimWitnessHandler(cx, func(r *http.Request) error {
+		cx.srv.registerRoute(routeDecl{Pattern: "POST " + path}, claimWitnessHandler(cx, func(r *http.Request) error {
 			scopes := []claimSQLScope{{AccountID: OpsAccountID, App: "third", AppID: id, Mode: claimModeEffect}}
 			return cx.st.withClaimSQL(gateCtx(t), scopes, allowAllClaimSQL, func(st *Store) error {
 				_, err := st.db.Exec(`UPDATE apps SET claim_op='ungated' WHERE account_id=? AND app=?`, OpsAccountID, "third")
@@ -109,7 +109,7 @@ func TestClaimProbeDetectsOrphanSQLMutation(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		cx.srv.registerRoute("POST "+path, claimWitnessHandler(cx, func(r *http.Request) error {
+		cx.srv.registerRoute(routeDecl{Pattern: "POST " + path}, claimWitnessHandler(cx, func(r *http.Request) error {
 			return cx.st.withClaimSQL(gateCtx(t), scopes, allowAllClaimSQL, func(st *Store) error { _, err := st.db.Exec(`DELETE FROM audit WHERE app='orphan'`); return err })
 		}))
 	}, do: claimAPIReply(http.MethodPost, path, `{}`), effect: func(*testing.T, *claimCase, claimReply) string { return "" }}

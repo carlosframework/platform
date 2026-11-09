@@ -28,7 +28,7 @@ func demoTestServer(t *testing.T) *Server {
 	st, _ := demoTestStore(t)
 	s := &Server{store: st, cfg: demoTestDeploymentConfig(t), mux: http.NewServeMux()}
 	demoTestWorker(t, s)
-	s.registerDemoRoutes()
+	s.registerDecls(func(d routeDecl) bool { return d.Gate == gateDemo })
 	return s
 }
 func demoTestWorker(t *testing.T, s *Server) {

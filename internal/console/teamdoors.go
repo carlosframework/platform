@@ -73,7 +73,8 @@ const teamScopeBodyMax = configPutMaxBytes + 1
 // principal after the role gate and the app binding, before the handler.
 // It is the only registration that admits Team: cliRoute panics on a Set
 // that permits it, and svcrole.Allow and Exactly refuse to build one.
-func (s *Server) cliScopedRoute(pattern string, allow svcrole.Set, target scopeTarget, h http.HandlerFunc) {
+func (s *Server) cliScopedRoute(d routeDecl, h http.HandlerFunc) {
+	pattern, allow, target := d.Pattern, d.Allow, d.Target
 	if allow.Permits(svcrole.Team) {
 		panic("console: cliScopedRoute " + pattern + ": allow already permits team; pass the non-team set")
 	}
@@ -82,7 +83,7 @@ func (s *Server) cliScopedRoute(pattern string, allow svcrole.Set, target scopeT
 		s.cliRoles = map[string]svcrole.Set{}
 	}
 	s.cliRoles[pattern] = set
-	s.registerRoute(pattern, s.cliGate(set, func(w http.ResponseWriter, r *http.Request) {
+	s.registerRoute(d, s.cliGate(set, func(w http.ResponseWriter, r *http.Request) {
 		p, _ := principalFrom(r.Context())
 		if p.Kind == PrincipalService && p.Role == svcrole.Team {
 			tv, ok := s.teamInScope(w, r, p, target)

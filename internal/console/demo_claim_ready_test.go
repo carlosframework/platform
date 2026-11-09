@@ -123,7 +123,7 @@ func TestDemoClaimRecoveryRoutes(t *testing.T) {
 	// Register on a fresh mux, as after a console restart with admission off.
 	s.mux = http.NewServeMux()
 	s.claimEntries = claimInventory{}
-	s.registerDemoRoutes()
+	s.registerDecls(func(d routeDecl) bool { return d.Gate == gateDemo })
 	for _, route := range []struct{ method, path string }{{"GET", "/api/demo/claims/status"}, {"GET", "/demo/claim"}, {"GET", "/demo/claim/status"}, {"POST", "/api/box/demo-claims/AAAAAAAAAAAAAAAAAAAAAA/pickup"}, {"POST", "/api/box/demo-claims/AAAAAAAAAAAAAAAAAAAAAA/snapshot"}, {"POST", "/api/box/demo-claims/AAAAAAAAAAAAAAAAAAAAAA/ack"}, {"POST", "/api/box/demo-retirements/ack"}, {"GET", demoBuildStreamPath}} {
 		r := httptest.NewRequest(route.method, route.path, nil)
 		if _, p := s.mux.Handler(r); p == "" {

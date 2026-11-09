@@ -848,7 +848,7 @@ func claimWitnessDoor(path string, write func(cx *claimCase) func(r *http.Reques
 	return &claimDoor{
 		apps: claimWitnessApps,
 		setup: func(t *testing.T, cx *claimCase) {
-			cx.srv.registerRoute("POST "+path, claimWitnessHandler(cx, write(cx)))
+			cx.srv.registerRoute(routeDecl{Pattern: "POST " + path}, claimWitnessHandler(cx, write(cx)))
 		},
 		do: func(t *testing.T, cx *claimCase) int {
 			token := ""
@@ -871,7 +871,7 @@ func TestClaimConsoleMutationInvariantWitnesses(t *testing.T) {
 
 	t.Run("missing fixture", func(t *testing.T) {
 		cx := newClaimCase(t)
-		cx.srv.registerRoute("POST /claim-witness/missing", cx.srv.handleHome)
+		cx.srv.registerRoute(routeDecl{Pattern: "POST /claim-witness/missing"}, cx.srv.handleHome)
 		problems := claimFixtureCensus(cx.srv.claimEntries.snapshot(), claimFixtures)
 		if !slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, "route POST /claim-witness/missing") }) {
 			t.Fatalf("a route with no fixture passed the census: %v", problems)
@@ -967,7 +967,7 @@ func TestClaimConsoleMutationInvariantWitnesses(t *testing.T) {
 				if write != nil {
 					w = write(cx)
 				}
-				cx.srv.registerRoute("POST "+path, claimWitnessRefusalHandler(cx, w))
+				cx.srv.registerRoute(routeDecl{Pattern: "POST " + path}, claimWitnessRefusalHandler(cx, w))
 			},
 			do: func(t *testing.T, cx *claimCase) (int, string) {
 				token := ""
@@ -1032,7 +1032,7 @@ func TestClaimConsoleMutationInvariantWitnesses(t *testing.T) {
 		stage := d.setup
 		d.setup = func(t *testing.T, cx *claimCase) {
 			stage(t, cx)
-			cx.srv.registerRoute("POST "+path, claimWitnessHandler(cx, func(r *http.Request) error {
+			cx.srv.registerRoute(routeDecl{Pattern: "POST " + path}, claimWitnessHandler(cx, func(r *http.Request) error {
 				return cx.st.claimRawRevokeCLIToken(claimFxOwner, cx.vars["apptok"])
 			}))
 		}
@@ -1054,7 +1054,7 @@ func TestClaimConsoleMutationInvariantWitnesses(t *testing.T) {
 		stage := d.setup
 		d.setup = func(t *testing.T, cx *claimCase) {
 			stage(t, cx)
-			cx.srv.registerRoute("POST "+path, claimWitnessHandler(cx, func(r *http.Request) error {
+			cx.srv.registerRoute(routeDecl{Pattern: "POST " + path}, claimWitnessHandler(cx, func(r *http.Request) error {
 				// Deliberately simulate a forgotten gate that reaches raw SQL.
 				// This test-only bypass proves the census detects a LANDED
 				// mutation independently of the production SQL trigger.

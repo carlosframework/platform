@@ -15,6 +15,7 @@ package console
 
 import (
 	"context"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -407,14 +408,14 @@ var demoOperatorDoors = []string{
 }
 
 // TestEveryCLIDoorNamesItsRoles is the default-deny guarantee for the
-// /api/cli/ half. A door registered with plain mux.HandleFunc would not
-// appear in cliRoles at all; a door registered with an accidental empty Set
+// /api/cli/ half. A door declared plain would not appear in cliRoles at
+// all (and the scan refuses it); a door declared with an accidental empty Set
 // is unreachable by every service principal. Both are failures worth catching
 // at build time rather than in production.
 func TestEveryCLIDoorNamesItsRoles(t *testing.T) {
-	// Doors registered only behind a switch. Each is in the source (the
-	// default-deny scan sees it) and may be absent from cliRoles only while
-	// its switch is off. The host claim's are closed doors (the zero Set);
+	// Doors registered only behind a switch. Each is declared with its
+	// switch's gate (the default-deny scan sees it) and may be absent from
+	// cliRoles only while that gate is off. The host claim's are closed doors (the zero Set);
 	// CARLOS_MOVES_PHASE1's resolve keeps the Instance role so a service
 	// token meets the family's 404 rather than the role gate's 403.
 	hostClaimDoors := []string{
@@ -430,7 +431,57 @@ func TestEveryCLIDoorNamesItsRoles(t *testing.T) {
 	movesDoors := []string{
 		"POST /api/cli/apps/{account}/{app}/instances/{host}/move/resolve",
 	}
-	registered := scanCLISource(t).gated
+	src := scanCLISource(t)
+	// gateNamed maps each gate's identifier to the gate, so a declaration's
+	// Gate as the source spells it can be evaluated against a Config.
+	gateNamed := map[string]*routeGate{
+		"gateDemo":        gateDemo,
+		"gateHostClaim":   gateHostClaim,
+		"gateNoHostClaim": gateNoHostClaim,
+		"gateRegionHA":    gateRegionHA,
+		"gateMoves":       gateMoves,
+	}
+	named := map[*routeGate]bool{}
+	for _, g := range gateNamed {
+		named[g] = true
+	}
+	for _, g := range routeGates {
+		if !named[g] {
+			t.Fatalf("gate %q is in routeGates but not named here", g.name)
+		}
+	}
+	if len(gateNamed) != len(routeGates) {
+		t.Fatalf("this test names %d gates, routeGates holds %d", len(gateNamed), len(routeGates))
+	}
+	cliGate := map[string]string{}
+	for _, d := range src.decls {
+		if d.Kind == "kindPlain" {
+			continue
+		}
+		if d.Gate != "" && gateNamed[d.Gate] == nil {
+			t.Errorf("%s: declared with gate %s, which is not a named gate", d.Pattern, d.Gate)
+		}
+		cliGate[d.Pattern] = d.Gate
+	}
+	// The switch-only doors carry the gates of their switches.
+	for _, c := range []struct {
+		doors []string
+		gate  string
+	}{
+		{hostClaimDoors, "gateHostClaim"},
+		{regionHADoors, "gateRegionHA"},
+		{movesDoors, "gateMoves"},
+		{demoOperatorDoors, "gateNoHostClaim"},
+	} {
+		for _, pattern := range c.doors {
+			g, ok := cliGate[pattern]
+			if !ok {
+				t.Errorf("%s: no cli declaration in routeDecls", pattern)
+			} else if g != c.gate {
+				t.Errorf("%s: declared with gate %q, want %s", pattern, g, c.gate)
+			}
+		}
+	}
 	for _, tc := range []struct {
 		name      string
 		hostClaim bool
@@ -481,68 +532,51 @@ func TestEveryCLIDoorNamesItsRoles(t *testing.T) {
 				t.Errorf("doors registered with an empty role set: got %q, want %q", empty, wantClosed)
 			}
 
-			// Only these named routes may be absent with their switch off.
-			// All source registrations remain subject to the default-deny
-			// scan.
+			// The doors the server recorded are exactly the cli
+			// declarations whose gate holds for this configuration: a door
+			// may be absent only while its gate is off.
 			wantRegistered := make(map[string]bool)
-			for _, pattern := range registered {
-				wantRegistered[pattern] = true
+			for pattern, g := range cliGate {
+				if g == "" || gateNamed[g] != nil && gateNamed[g].holds(s.cfg) {
+					wantRegistered[pattern] = true
+				}
 			}
-			for _, pattern := range hostClaimDoors {
+			for pattern := range wantRegistered {
+				if _, ok := s.cliRoles[pattern]; !ok {
+					t.Errorf("%s: declared, its gate holds, and the server did not record it", pattern)
+				}
+			}
+			for pattern := range s.cliRoles {
 				if !wantRegistered[pattern] {
-					t.Errorf("host claim route missing from source: %s", pattern)
+					t.Errorf("%s: the server recorded it, but no cli declaration whose gate holds here names it", pattern)
 				}
-				if !tc.hostClaim {
-					delete(wantRegistered, pattern)
-				}
+			}
+
+			// The switches by hand, independent of the gates' own
+			// predicates: present exactly while the switch is on.
+			for _, pattern := range hostClaimDoors {
 				set, present := s.cliRoles[pattern]
 				if present != tc.hostClaim || (present && !set.Empty()) {
 					t.Errorf("%s: present=%v empty=%v, want present=%v and no service roles", pattern, present, set.Empty(), tc.hostClaim)
 				}
 			}
 			for _, pattern := range regionHADoors {
-				if !wantRegistered[pattern] {
-					t.Errorf("region HA route missing from source: %s", pattern)
-				}
-				if !roles {
-					delete(wantRegistered, pattern)
-				}
 				set, present := s.cliRoles[pattern]
 				if present != roles || (present && !set.Empty()) {
 					t.Errorf("%s: present=%v empty=%v, want present=%v and no service roles", pattern, present, set.Empty(), roles)
 				}
 			}
 			for _, pattern := range movesDoors {
-				if !wantRegistered[pattern] {
-					t.Errorf("moves route missing from source: %s", pattern)
-				}
-				if !tc.moves {
-					delete(wantRegistered, pattern)
-				}
 				set, present := s.cliRoles[pattern]
 				if present != tc.moves || (present && set.Empty()) {
 					t.Errorf("%s: present=%v empty=%v, want present=%v and a role set", pattern, present, set.Empty(), tc.moves)
 				}
 			}
 			for _, pattern := range demoOperatorDoors {
-				if !wantRegistered[pattern] {
-					t.Errorf("demo operator route missing from source: %s", pattern)
-				}
-				if tc.hostClaim {
-					delete(wantRegistered, pattern)
-				}
 				set, present := s.cliRoles[pattern]
 				if present == tc.hostClaim || (present && !set.Empty()) {
 					t.Errorf("%s: present=%v empty=%v, want present=%v and no service roles", pattern, present, set.Empty(), !tc.hostClaim)
 				}
-			}
-			for pattern := range wantRegistered {
-				if _, ok := s.cliRoles[pattern]; !ok {
-					t.Errorf("%s: the source registers it, the server did not record it", pattern)
-				}
-			}
-			if len(s.cliRoles) != len(wantRegistered) {
-				t.Errorf("cliRoles holds %d doors, want %d for this flag state", len(s.cliRoles), len(wantRegistered))
 			}
 		})
 	}
@@ -797,41 +831,84 @@ func TestInstanceRoleMatchesTodaysAppTokenReach(t *testing.T) {
 //
 // http.ServeMux cannot be enumerated: there is no way to ask a live server
 // which patterns it holds, so a test that wants to prove EVERY door is gated
-// has to read the source that registers them. That is an unusual shape for a
-// test and it earns its place — it is the only thing that catches a door
-// added tomorrow with plain mux.HandleFunc, which is the exact way
-// default-deny would be lost.
+// has to read the source that declares them. That is an unusual shape for a
+// test and it earns its place: it is the only thing that catches a door
+// added tomorrow as a plain declaration, or registered outside the list
+// altogether, which are the exact ways default-deny would be lost.
 //
-// It is one go/ast pass over every non-test file in the package, not a scan
-// of one file's lines. Both parts of that matter. Package-wide, because the
-// services API arrives in a file of its own with a registration function of
-// its own, and those are the doors that MINT credentials: a scanner that read
-// only authcli.go would report 47 gated doors out of 47 and be silent about
-// them. And AST rather than strings, because a registration split across two
-// lines escapes a substring match, and because a line scanner keying on
-// "s.mux.HandleFunc(" fails the build for any COMMENT that happens to quote
-// it — a standing tax on the wording of the most heavily commented function
-// in the file.
+// Every route is one element of routeDecls (routedecls.go), registered by
+// registerDecls through its kind's helper. So the scan reads that composite
+// literal: each element's Pattern, Kind, Gate, Allow and handler. And it is
+// still one go/ast pass over every non-test file in the package, because
+// the list is only the whole story if nothing registers around it: any call
+// of registerRoute, cliRoute, cliRouteJournaled or cliScopedRoute outside
+// registerDecls and the helpers forwarding to registerRoute, any mux
+// registration outside registerRoute, and any routeDecl literal outside
+// routeDecls is reported with its position (registrarViolations). AST rather
+// than strings, because a declaration split across lines escapes a
+// substring match, and because a line scanner keying on "s.mux.HandleFunc("
+// fails the build for any COMMENT that happens to quote it.
 
-// muxDoor is one pattern registered straight onto the mux, with the handler
-// expression it was given.
+// muxDoor is one plain declaration: its pattern and the handler expression
+// the scan can read, a method expression's selector or the function literal
+// a Build returns. handler is nil when the declaration's handler is in
+// neither shape, which TestAuthCLIFamilyResolvesOnlyPersons refuses.
 type muxDoor struct {
 	pattern string
 	handler ast.Expr
+}
+
+// scannedDecl is one element of routeDecls as the source spells it.
+type scannedDecl struct {
+	Pattern string
+	Kind    string // the kind constant's name; kindPlain when unnamed
+	Gate    string // the gate variable's name; "" when unnamed
+	Handler string // the method a Handler: (*Server).X names, else ""
 }
 
 // cliSource is what that single pass yields.
 type cliSource struct {
 	fset  *token.FileSet
 	funcs map[string]*ast.FuncDecl // by bare name
-	gated []string                 // patterns registered through cliRoute
-	plain []muxDoor                // patterns registered outside /api/cli/
+	gated []string                 // patterns of cli-kind declarations
+	plain []muxDoor                // plain declarations
+	decls []scannedDecl            // every declaration, in order
 }
 
-// scanCLISource parses the package and classifies every route registration in
-// it. Anything it cannot classify is an error rather than a silent skip: a
-// registration this test cannot read is a registration it cannot vouch for.
+// routeKindNames are the kinds a declaration may name.
+var routeKindNames = map[string]bool{"kindPlain": true, "kindCLI": true, "kindCLIJournaled": true, "kindCLIScoped": true}
+
+// scanCLISource parses the package and classifies every route declaration
+// in it. Anything it cannot classify is an error rather than a silent skip:
+// a declaration this test cannot read is a declaration it cannot vouch for.
+// A scan that finds no declarations at all fails before anything else.
 func scanCLISource(t *testing.T) *cliSource {
+	t.Helper()
+	fset, files := parseConsoleSource(t)
+	src := &cliSource{fset: fset, funcs: map[string]*ast.FuncDecl{}}
+	for _, f := range files {
+		for _, d := range f.Decls {
+			if fd, ok := d.(*ast.FuncDecl); ok && fd.Name != nil && fd.Body != nil {
+				src.funcs[fd.Name.Name] = fd
+			}
+		}
+	}
+	violations, _ := registrarViolations(fset, files)
+	for _, v := range violations {
+		t.Error(v)
+	}
+	lit := findRouteDecls(t, fset, files)
+	for _, el := range lit.Elts {
+		src.readDecl(t, el)
+	}
+	if len(src.decls) == 0 {
+		t.Fatal("routeDecls holds no declarations; the scan has nothing to vouch for")
+	}
+	return src
+}
+
+// parseConsoleSource parses every non-test file of the package.
+func parseConsoleSource(t *testing.T) (*token.FileSet, []*ast.File) {
 	t.Helper()
 	fset := token.NewFileSet()
 	pkgs, err := parser.ParseDir(fset, ".", func(fi os.FileInfo) bool {
@@ -844,103 +921,475 @@ func scanCLISource(t *testing.T) *cliSource {
 	if !ok {
 		t.Fatal("package console not found by the parser")
 	}
-	src := &cliSource{fset: fset, funcs: map[string]*ast.FuncDecl{}}
-	for _, f := range pkg.Files {
+	names := make([]string, 0, len(pkg.Files))
+	for name := range pkg.Files {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	files := make([]*ast.File, 0, len(names))
+	for _, name := range names {
+		files = append(files, pkg.Files[name])
+	}
+	return fset, files
+}
+
+// findRouteDecls returns the routeDecls composite literal. It fails if
+// there is none, if there are two, if anything assigns to routeDecls or
+// takes its address, or if a routeDecl literal appears anywhere else: a
+// declaration outside the list is a route the scan would not see.
+func findRouteDecls(t *testing.T, fset *token.FileSet, files []*ast.File) *ast.CompositeLit {
+	t.Helper()
+	var lit *ast.CompositeLit
+	for _, f := range files {
 		for _, d := range f.Decls {
-			if fd, ok := d.(*ast.FuncDecl); ok && fd.Name != nil && fd.Body != nil {
-				src.funcs[fd.Name.Name] = fd
+			gd, ok := d.(*ast.GenDecl)
+			if !ok || gd.Tok != token.VAR {
+				continue
+			}
+			for _, spec := range gd.Specs {
+				vs := spec.(*ast.ValueSpec)
+				for i, name := range vs.Names {
+					if name.Name != "routeDecls" {
+						continue
+					}
+					if lit != nil {
+						t.Fatalf("routeDecls declared twice, again at %s", fset.Position(name.Pos()))
+					}
+					if i >= len(vs.Values) {
+						t.Fatalf("routeDecls at %s has no literal value", fset.Position(name.Pos()))
+					}
+					cl, ok := vs.Values[i].(*ast.CompositeLit)
+					if !ok {
+						t.Fatalf("routeDecls at %s is not a composite literal, so this test cannot read it", fset.Position(name.Pos()))
+					}
+					lit = cl
+				}
 			}
 		}
 	}
-	for _, f := range pkg.Files {
+	if lit == nil {
+		t.Fatal("no routeDecls composite literal in the package; every route is declared there")
+	}
+	elements := map[ast.Node]bool{lit: true}
+	for _, el := range lit.Elts {
+		elements[el] = true
+	}
+	for _, f := range files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.CompositeLit:
+				if !elements[n] && n.Type != nil && mentionsIdent(n.Type, "routeDecl") {
+					t.Errorf("a routeDecl literal outside routeDecls at %s; every route is declared in routeDecls", fset.Position(n.Pos()))
+				}
+			case *ast.AssignStmt:
+				for _, lhs := range n.Lhs {
+					if mentionsIdent(lhs, "routeDecls") {
+						t.Errorf("routeDecls is assigned at %s; it is written once, by its declaration", fset.Position(n.Pos()))
+					}
+				}
+			case *ast.UnaryExpr:
+				if n.Op == token.AND && mentionsIdent(n.X, "routeDecls") {
+					t.Errorf("routeDecls has its address taken at %s", fset.Position(n.Pos()))
+				}
+			}
+			return true
+		})
+	}
+	return lit
+}
+
+// mentionsIdent reports whether name appears as an identifier in e.
+func mentionsIdent(e ast.Node, name string) bool {
+	found := false
+	ast.Inspect(e, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok && id.Name == name {
+			found = true
+		}
+		return !found
+	})
+	return found
+}
+
+// readDecl classifies one element of routeDecls.
+func (src *cliSource) readDecl(t *testing.T, el ast.Expr) {
+	t.Helper()
+	at := src.fset.Position(el.Pos())
+	cl, ok := el.(*ast.CompositeLit)
+	if !ok {
+		t.Errorf("routeDecls element at %s is not a literal, so this test cannot classify it", at)
+		return
+	}
+	fields := map[string]ast.Expr{}
+	for _, e := range cl.Elts {
+		kv, ok := e.(*ast.KeyValueExpr)
+		if !ok {
+			t.Errorf("routeDecls element at %s has an unkeyed field, so this test cannot classify it", at)
+			return
+		}
+		id, ok := kv.Key.(*ast.Ident)
+		if !ok {
+			t.Errorf("routeDecls element at %s has a field key this test cannot read", at)
+			return
+		}
+		fields[id.Name] = kv.Value
+	}
+	pattern, ok := stringLit(fields["Pattern"])
+	if !ok {
+		t.Errorf("routeDecls element at %s: pattern is not a string literal, so this test cannot classify it", at)
+		return
+	}
+	d := scannedDecl{Pattern: pattern, Kind: "kindPlain"}
+	if k, ok := fields["Kind"]; ok {
+		id, isIdent := k.(*ast.Ident)
+		if !isIdent || !routeKindNames[id.Name] {
+			t.Errorf("%s at %s: Kind is not one of the route kinds, so this test cannot classify it", pattern, at)
+			return
+		}
+		d.Kind = id.Name
+	}
+	if g, ok := fields["Gate"]; ok {
+		id, isIdent := g.(*ast.Ident)
+		if !isIdent {
+			t.Errorf("%s at %s: Gate is not a named gate, so this test cannot classify it", pattern, at)
+			return
+		}
+		d.Gate = id.Name
+	}
+	var handler ast.Expr
+	h, hasHandler := fields["Handler"]
+	b, hasBuild := fields["Build"]
+	if hasHandler == hasBuild {
+		t.Errorf("%s at %s: sets %s of Handler and Build; a declaration sets exactly one", pattern, at, map[bool]string{true: "both", false: "neither"}[hasHandler])
+	}
+	if hasHandler {
+		if sel, ok := h.(*ast.SelectorExpr); ok && isServerMethodExpr(sel.X) {
+			handler = sel
+			d.Handler = sel.Sel.Name
+		}
+	}
+	if hasBuild && !hasHandler {
+		handler = buildLiteral(b)
+	}
+	cli := d.Kind != "kindPlain"
+	_, hasAllow := fields["Allow"]
+	_, hasTarget := fields["Target"]
+	_, hasRefused := fields["Refused"]
+	if cli {
+		src.gated = append(src.gated, pattern)
+		if !strings.Contains(pattern, "/api/cli/") {
+			t.Errorf("%s: declared %s but is not under /api/cli/", pattern, d.Kind)
+		}
+		if !hasAllow {
+			t.Errorf("%s at %s: a %s door names no roles; write Allow (svcrole.Set{} for a closed door)", pattern, at, d.Kind)
+		}
+		if hasTarget != (d.Kind == "kindCLIScoped") {
+			t.Errorf("%s at %s: Target belongs to kindCLIScoped doors only, and every one of them names it", pattern, at)
+		}
+		if hasRefused != (d.Kind == "kindCLIJournaled") {
+			t.Errorf("%s at %s: Refused belongs to kindCLIJournaled doors only, and every one of them names it", pattern, at)
+		}
+	} else {
+		// The bypass guard: an /api/cli/ door declared plain names no roles
+		// and is therefore gated by nothing at all.
+		if strings.Contains(pattern, "/api/cli/") {
+			t.Errorf("%s at %s: declared kindPlain, bypassing the role gate", pattern, at)
+		}
+		if hasAllow || hasTarget || hasRefused {
+			t.Errorf("%s at %s: a plain declaration with Allow, Target or Refused, which only cli kinds read", pattern, at)
+		}
+		src.plain = append(src.plain, muxDoor{pattern: pattern, handler: handler})
+	}
+	src.decls = append(src.decls, d)
+}
+
+// isServerMethodExpr reports whether x is (*Server), the receiver of a
+// method expression.
+func isServerMethodExpr(x ast.Expr) bool {
+	p, ok := x.(*ast.ParenExpr)
+	if !ok {
+		return false
+	}
+	star, ok := p.X.(*ast.StarExpr)
+	if !ok {
+		return false
+	}
+	id, ok := star.X.(*ast.Ident)
+	return ok && id.Name == "Server"
+}
+
+// buildLiteral returns the function literal a Build returns, when the
+// Build is exactly `func(s *Server) http.HandlerFunc { return func(...) {...} }`,
+// and nil otherwise.
+func buildLiteral(b ast.Expr) ast.Expr {
+	fl, ok := b.(*ast.FuncLit)
+	if !ok || len(fl.Body.List) != 1 {
+		return nil
+	}
+	ret, ok := fl.Body.List[0].(*ast.ReturnStmt)
+	if !ok || len(ret.Results) != 1 {
+		return nil
+	}
+	inner, ok := ret.Results[0].(*ast.FuncLit)
+	if !ok {
+		return nil
+	}
+	return inner
+}
+
+// registrationHelpers are the functions that put a route on the mux.
+var registrationHelpers = map[string]bool{"registerRoute": true, "cliRoute": true, "cliRouteJournaled": true, "cliScopedRoute": true}
+
+// registrarSites is where each helper may be named: registerDecls calls
+// every helper (THE loop), and the cli helpers forward to registerRoute.
+// These are the only exemptions; they are the mechanism the scans assert
+// ABOUT, and reading them as doors would be reading the lock as a way in.
+var registrarSites = map[string]map[string]bool{
+	"registerDecls":     {"registerRoute": true, "cliRoute": true, "cliRouteJournaled": true, "cliScopedRoute": true},
+	"cliRoute":          {"registerRoute": true},
+	"cliRouteJournaled": {"registerRoute": true},
+	"cliScopedRoute":    {"registerRoute": true},
+}
+
+// registrarViolations is the registration-completeness guard: it reports,
+// with its position, every way it knows of to put a route on what the
+// console serves without passing registerRoute (and so routeDecls, the
+// scanners and claimEntries).
+//
+// Scope. It catches a route added outside routeDecls by any ordinary
+// means: a registration helper named outside registrarSites (a call, a
+// method value or a method expression alike); a selector named Handle or
+// HandleFunc anywhere outside registerRoute, whatever its receiver (s.mux,
+// an alias, http's default mux, a method value); any reference to the mux
+// outside the boundary below; a mux at construction that is not a fresh
+// http.NewServeMux(); a middleware wrap that is not the imported perf
+// package; a second assignment of the served handler; and an embedded
+// routing field in Server. It does not defend against code inside the
+// package written to evade it (shadowing tricks it does not model,
+// reflection, unsafe); code review covers that.
+//
+// The boundary: the console's mux is reached only through registerRoute.
+// A selector named mux is allowed inside registerRoute and as the argument
+// of the one perf.Middleware(...)(s.mux) that NewServer assigns to
+// s.handler; the field is set only by NewServer's literal, to exactly
+// http.NewServeMux(); s.handler is assigned exactly once, there; and no
+// identifier perf is declared in the package, so perf can only be the
+// import. muxSites counts registerRoute's Handle/HandleFunc selectors, so
+// a caller can tell an empty walk from a clean one.
+func registrarViolations(fset *token.FileSet, files []*ast.File) (violations []string, muxSites int) {
+	const muxBoundary = "the console's mux is reached only through registerRoute"
+	report := func(format string, args ...any) { violations = append(violations, fmt.Sprintf(format, args...)) }
+	handlerAssigns := 0
+	for _, f := range files {
+		var enclosing *ast.FuncDecl
+		wrapped := map[*ast.SelectorExpr]bool{}
 		for _, d := range f.Decls {
 			fd, ok := d.(*ast.FuncDecl)
-			if !ok || fd.Body == nil {
+			if !ok || fd.Recv != nil || fd.Name.Name != "NewServer" || fd.Body == nil {
 				continue
 			}
-			// cliRoute is the gate itself. Its own mux.HandleFunc call is
-			// the one registration in the package whose pattern is a
-			// variable rather than a literal, and it is the mechanism these
-			// tests are asserting ABOUT — reading it as a door would be
-			// reading the lock as a way in. It is the only exemption.
-			if fd.Name != nil && (fd.Name.Name == "cliRoute" || fd.Name.Name == "cliScopedRoute" || fd.Name.Name == "cliRouteJournaled" || fd.Name.Name == "registerRoute") {
+			if !importsPerf(f) {
+				report("%s: NewServer's file does not import internal/perf as perf, so the middleware wrap is not the reviewed one", fset.Position(f.Package))
+			}
+			ast.Inspect(fd.Body, func(n ast.Node) bool {
+				as, ok := n.(*ast.AssignStmt)
+				if !ok || len(as.Lhs) != 1 || len(as.Rhs) != 1 || !isSelectorNamed(as.Lhs[0], "handler") {
+					return true
+				}
+				if sel, ok := perfWrappedMux(as.Rhs[0]); ok {
+					wrapped[sel] = true
+				}
+				return true
+			})
+		}
+		var visit func(n ast.Node) bool
+		visit = func(n ast.Node) bool {
+			site, onServer := "", false
+			inNewServer := enclosing != nil && enclosing.Recv == nil && enclosing.Name.Name == "NewServer"
+			if enclosing != nil {
+				site, onServer = enclosing.Name.Name, receiverIsServer(enclosing)
+			}
+			switch n := n.(type) {
+			case *ast.KeyValueExpr:
+				id, ok := n.Key.(*ast.Ident)
+				if !ok {
+					return true
+				}
+				switch {
+				case id.Name == "mux" && !inNewServer:
+					report("mux set outside NewServer at %s: %s", fset.Position(n.Pos()), muxBoundary)
+				case id.Name == "mux" && !isFreshServeMux(n.Value):
+					report("mux set at %s to something other than a fresh http.NewServeMux(): %s", fset.Position(n.Pos()), muxBoundary)
+				case id.Name == "handler":
+					report("handler set in a literal at %s; the served handler is assigned once, in NewServer", fset.Position(n.Pos()))
+				}
+				return true
+			case *ast.AssignStmt:
+				for _, lhs := range n.Lhs {
+					if isSelectorNamed(lhs, "handler") {
+						handlerAssigns++
+						if !inNewServer {
+							report("the served handler assigned at %s; it is assigned once, in NewServer", fset.Position(n.Pos()))
+						}
+					}
+				}
+				if n.Tok == token.DEFINE {
+					for _, lhs := range n.Lhs {
+						if id, ok := lhs.(*ast.Ident); ok && id.Name == "perf" {
+							report("perf declared at %s; perf names only the imported package", fset.Position(id.Pos()))
+						}
+					}
+				}
+				return true
+			case *ast.ValueSpec:
+				for _, id := range n.Names {
+					if id.Name == "perf" {
+						report("perf declared at %s; perf names only the imported package", fset.Position(id.Pos()))
+					}
+				}
+				return true
+			case *ast.FuncType:
+				for _, fl := range []*ast.FieldList{n.Params, n.Results} {
+					if fl == nil {
+						continue
+					}
+					for _, fld := range fl.List {
+						for _, id := range fld.Names {
+							if id.Name == "perf" {
+								report("perf declared at %s; perf names only the imported package", fset.Position(id.Pos()))
+							}
+						}
+					}
+				}
+				return true
+			case *ast.TypeSpec:
+				if n.Name.Name == "perf" {
+					report("perf declared at %s; perf names only the imported package", fset.Position(n.Name.Pos()))
+				}
+				if st, ok := n.Type.(*ast.StructType); ok && n.Name.Name == "Server" {
+					for _, fld := range st.Fields.List {
+						if len(fld.Names) == 0 && isRoutingType(fld.Type) {
+							report("Server embeds a routing field at %s: %s", fset.Position(fld.Pos()), muxBoundary)
+						}
+					}
+				}
+				return true
+			case *ast.SelectorExpr:
+				name := n.Sel.Name
+				if name == "mux" && !(onServer && site == "registerRoute") && !wrapped[n] {
+					report("mux referenced at %s: %s", fset.Position(n.Pos()), muxBoundary)
+				}
+				if registrationHelpers[name] && !(onServer && registrarSites[site][name]) {
+					report("%s outside registerDecls and the helpers forwarding to registerRoute: %s", name, fset.Position(n.Pos()))
+				}
+				if name == "Handle" || name == "HandleFunc" {
+					if onServer && site == "registerRoute" {
+						muxSites++
+					} else {
+						report("mux registration outside registerRoute: %s", fset.Position(n.Pos()))
+					}
+				}
+			}
+			return true
+		}
+		for _, d := range f.Decls {
+			enclosing = nil
+			if fd, ok := d.(*ast.FuncDecl); ok {
+				enclosing = fd
+				if fd.Name.Name == "perf" {
+					report("perf declared at %s; perf names only the imported package", fset.Position(fd.Name.Pos()))
+				}
+				ast.Inspect(fd.Type, visit)
+				if fd.Body != nil {
+					ast.Inspect(fd.Body, visit)
+				}
 				continue
 			}
-			src.inspect(t, fd.Body)
+			ast.Inspect(d, visit)
 		}
 	}
-	return src
+	if handlerAssigns != 1 {
+		report("the served handler is assigned %d times; it is assigned exactly once, in NewServer", handlerAssigns)
+	}
+	return violations, muxSites
 }
 
-func (src *cliSource) inspect(t *testing.T, body *ast.BlockStmt) {
-	t.Helper()
-	ast.Inspect(body, func(n ast.Node) bool {
-		call, ok := n.(*ast.CallExpr)
-		if !ok {
-			return true
-		}
-		sel, ok := call.Fun.(*ast.SelectorExpr)
-		if !ok {
-			return true
-		}
-		switch sel.Sel.Name {
-		case "cliRoute", "cliScopedRoute", "cliRouteJournaled":
-			// cliScopedRoute (teamdoors.go) is the team role's registration:
-			// the same gate with a scope target between the Set and the
-			// handler. cliRouteJournaled is cliRoute with a hook told of
-			// each service credential the gate refuses (the interactive
-			// door's journal line). All are gated doors to this scan.
-			want := 3
-			if sel.Sel.Name != "cliRoute" {
-				want = 4
-			}
-			if len(call.Args) != want {
-				t.Errorf("%s at %s takes %d arguments; this test expects %d",
-					sel.Sel.Name, src.fset.Position(call.Pos()), len(call.Args), want)
-				return true
-			}
-			pattern, ok := stringLit(call.Args[0])
-			if !ok {
-				t.Errorf("%s at %s: pattern is not a string literal, so this test cannot classify it",
-					sel.Sel.Name, src.fset.Position(call.Pos()))
-				return true
-			}
-			src.gated = append(src.gated, pattern)
-			if !strings.Contains(pattern, "/api/cli/") {
-				t.Errorf("%s: registered through %s but is not under /api/cli/", pattern, sel.Sel.Name)
-			}
-		case "Handle", "HandleFunc", "registerRoute":
-			pattern, isLit := stringLit(call.Args[0])
-			// The bypass guard, and the reason this pass is package-wide: an
-			// /api/cli/ door registered anywhere but cliRoute names no roles
-			// and is therefore gated by nothing at all.
-			if isLit && strings.Contains(pattern, "/api/cli/") {
-				t.Errorf("%s at %s: registered with %s, bypassing the role gate",
-					pattern, src.fset.Position(call.Pos()), sel.Sel.Name)
-				return true
-			}
-			if sel.Sel.Name != "registerRoute" && !isMuxRegistration(sel) {
-				return true
-			}
-			if !isLit {
-				t.Errorf("mux.%s at %s: pattern is not a string literal, so this test cannot classify it",
-					sel.Sel.Name, src.fset.Position(call.Pos()))
-				return true
-			}
-			if len(call.Args) == 2 {
-				src.plain = append(src.plain, muxDoor{pattern: pattern, handler: call.Args[1]})
-			}
-		}
-		return true
-	})
+// isSelectorNamed reports whether e is a selector x.name.
+func isSelectorNamed(e ast.Expr, name string) bool {
+	sel, ok := e.(*ast.SelectorExpr)
+	return ok && sel.Sel.Name == name
 }
 
-// isMuxRegistration reports whether a selector is a call on something's `mux`
-// field — s.mux.HandleFunc and friends — as opposed to any other method that
-// happens to share the name.
-func isMuxRegistration(sel *ast.SelectorExpr) bool {
-	recv, ok := sel.X.(*ast.SelectorExpr)
-	return ok && recv.Sel.Name == "mux"
+// isFreshServeMux reports whether e is exactly http.NewServeMux().
+func isFreshServeMux(e ast.Expr) bool {
+	call, ok := e.(*ast.CallExpr)
+	if !ok || len(call.Args) != 0 {
+		return false
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "NewServeMux" {
+		return false
+	}
+	pkg, ok := sel.X.(*ast.Ident)
+	return ok && pkg.Name == "http"
+}
+
+// isRoutingType reports whether t is http.ServeMux, *http.ServeMux or
+// http.Handler.
+func isRoutingType(t ast.Expr) bool {
+	if star, ok := t.(*ast.StarExpr); ok {
+		t = star.X
+	}
+	sel, ok := t.(*ast.SelectorExpr)
+	return ok && (sel.Sel.Name == "ServeMux" || sel.Sel.Name == "Handler")
+}
+
+// importsPerf reports whether f imports internal/perf under the name perf.
+func importsPerf(f *ast.File) bool {
+	for _, imp := range f.Imports {
+		path, err := strconv.Unquote(imp.Path.Value)
+		if err != nil || path != "github.com/carlosframework/platform/internal/perf" {
+			continue
+		}
+		return imp.Name == nil || imp.Name.Name == "perf"
+	}
+	return false
+}
+
+// perfWrappedMux matches perf.Middleware(...)(x.mux) and returns x.mux.
+func perfWrappedMux(n ast.Node) (*ast.SelectorExpr, bool) {
+	call, ok := n.(*ast.CallExpr)
+	if !ok || len(call.Args) != 1 {
+		return nil, false
+	}
+	inner, ok := call.Fun.(*ast.CallExpr)
+	if !ok {
+		return nil, false
+	}
+	fn, ok := inner.Fun.(*ast.SelectorExpr)
+	if !ok || fn.Sel.Name != "Middleware" {
+		return nil, false
+	}
+	if pkg, ok := fn.X.(*ast.Ident); !ok || pkg.Name != "perf" {
+		return nil, false
+	}
+	sel, ok := call.Args[0].(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "mux" {
+		return nil, false
+	}
+	return sel, true
+}
+
+// receiverIsServer reports whether fd is a method on *Server.
+func receiverIsServer(fd *ast.FuncDecl) bool {
+	if fd.Recv == nil || len(fd.Recv.List) != 1 {
+		return false
+	}
+	star, ok := fd.Recv.List[0].Type.(*ast.StarExpr)
+	if !ok {
+		return false
+	}
+	id, ok := star.X.(*ast.Ident)
+	return ok && id.Name == "Server"
 }
 
 // stringLit unwraps an argument that is a plain quoted string.
@@ -964,8 +1413,8 @@ func stringLit(e ast.Expr) (string, bool) {
 // construction; this makes it true by test, so the day someone reaches for
 // CLIPrincipal over there the build says so.
 //
-// It asserts over EVERY door the package registers outside /api/cli/, not
-// just the CLI family, because the property is the same one everywhere: a
+// It asserts over EVERY plain declaration in routeDecls, not just the CLI
+// family, because the property is the same one everywhere: a
 // handler the role gate does not stand in front of must not be resolving a
 // service credential. A browser page passes it trivially, which is the
 // correct answer for a browser page.
@@ -975,12 +1424,10 @@ func TestAuthCLIFamilyResolvesOnlyPersons(t *testing.T) {
 		switch h := d.handler.(type) {
 		case *ast.SelectorExpr:
 			assertResolvesOnlyPersons(t, src, d.pattern, src.funcs[h.Sel.Name])
-		case *ast.Ident:
-			assertResolvesOnlyPersons(t, src, d.pattern, src.funcs[h.Name])
 		case *ast.FuncLit:
 			assertBodyResolvesOnlyPersons(t, src, d.pattern, h.Body)
 		default:
-			t.Errorf("%s: handler is neither a named function nor a literal; this test cannot see inside it", d.pattern)
+			t.Errorf("%s: handler is neither a (*Server) method expression nor a Build returning a function literal; this test cannot see inside it", d.pattern)
 		}
 	}
 
@@ -1006,7 +1453,7 @@ func TestAuthCLIFamilyResolvesOnlyPersons(t *testing.T) {
 		"POST /auth/cli/accounts",
 	} {
 		if !seen[pattern] {
-			t.Errorf("%s: not found as a plain mux registration; either it moved or the walker is broken", pattern)
+			t.Errorf("%s: not found as a plain declaration; either it moved or the walker is broken", pattern)
 		}
 	}
 
@@ -1040,21 +1487,23 @@ func assertResolvesOnlyPersons(t *testing.T, src *cliSource, what string, fd *as
 // a bearer by any route other than cliUser. CLIPrincipal answers for a
 // SERVICE credential and CLITokenAddress is the raw resolver cliUser wraps;
 // a handler over here calling either one has stopped being person-only, and
-// that is precisely the drift this catches.
+// that is precisely the drift this catches. It matches identifiers, not
+// only selectors: principalFrom is a package function, so a call of it is
+// a bare name that a selector-only match would never see.
 func assertBodyResolvesOnlyPersons(t *testing.T, src *cliSource, what string, body *ast.BlockStmt) {
 	t.Helper()
 	if body == nil {
 		return
 	}
 	ast.Inspect(body, func(n ast.Node) bool {
-		sel, ok := n.(*ast.SelectorExpr)
+		id, ok := n.(*ast.Ident)
 		if !ok {
 			return true
 		}
-		switch sel.Sel.Name {
+		switch id.Name {
 		case "CLIPrincipal", "CLITokenAddress", "principalFrom":
 			t.Errorf("%s: resolves a bearer through %s at %s — the /auth/cli/ family must go through cliUser, which answers only for a person",
-				what, sel.Sel.Name, src.fset.Position(sel.Pos()))
+				what, id.Name, src.fset.Position(id.Pos()))
 		}
 		return true
 	})
@@ -1329,15 +1778,14 @@ func TestCLIRouteUnauthorizedMatchesCLIUser(t *testing.T) {
 func TestPrincipalReachesTheHandler(t *testing.T) {
 	fx := newConsoleFixture(t)
 	got := make(chan Principal, 1)
-	fx.srv.cliRoute("GET /api/cli/probe", svcrole.Allow(svcrole.Publish),
-		func(w http.ResponseWriter, r *http.Request) {
-			p, ok := principalFrom(r.Context())
-			if !ok {
-				t.Error("principalFrom: no principal on a cliRoute request")
-			}
-			got <- p
-			w.WriteHeader(http.StatusNoContent)
-		})
+	fx.srv.cliRoute(routeDecl{Pattern: "GET /api/cli/probe", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Publish)}, func(w http.ResponseWriter, r *http.Request) {
+		p, ok := principalFrom(r.Context())
+		if !ok {
+			t.Error("principalFrom: no principal on a cliRoute request")
+		}
+		got <- p
+		w.WriteHeader(http.StatusNoContent)
+	})
 
 	tok := serviceToken(t, fx.st, OpsAccountID, "shipper", "kass", svcrole.Publish)
 	if status, body := getRaw(t, fx.ts.URL+"/api/cli/probe", tok); status != http.StatusNoContent {

@@ -1415,8 +1415,8 @@ func TestDeclaredLostIsLoggedByTheConsole(t *testing.T) {
 func j4HostDoor(t *testing.T, fx *consoleFixture) string {
 	t.Helper()
 	fx.srv.cfg.Bucket = moveTestBucket
-	fx.srv.cliRoute("POST /api/cli/ops/hosts/{host}/resolve/inspect", svcrole.Set{}, fx.srv.handleAPIHostResolveInspect)
-	fx.srv.cliRoute("POST /api/cli/ops/hosts/{host}/resolve", svcrole.Set{}, fx.srv.handleAPIHostResolve)
+	fx.srv.cliRoute(routeDecl{Pattern: "POST /api/cli/ops/hosts/{host}/resolve/inspect", Kind: kindCLI, Allow: svcrole.Set{}}, fx.srv.handleAPIHostResolveInspect)
+	fx.srv.cliRoute(routeDecl{Pattern: "POST /api/cli/ops/hosts/{host}/resolve", Kind: kindCLI, Allow: svcrole.Set{}}, fx.srv.handleAPIHostResolve)
 	if err := hostfloor.Publish(context.Background(), fx.rel, release.RootSigner(fx.priv), moveTestBucket, hostfloor.Floor{Min: 1, MinRelease: "v1.0.0"}); err != nil {
 		t.Fatal(err)
 	}

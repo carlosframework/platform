@@ -106,7 +106,7 @@ func TestDemoClaimCountdownBrowser(t *testing.T) {
 		if _, err := s.store.db.Exec(`UPDATE apps SET expires_at=? WHERE demo_id<>''`, expiry); err != nil {
 			t.Fatal(err)
 		}
-		s.registerRoute("GET /static/{hash}/{file...}", s.handleStatic)
+		s.registerRoute(routeDecl{Pattern: "GET /static/{hash}/{file...}"}, s.handleStatic)
 		ts := httptest.NewServer(s.mux)
 		defer ts.Close()
 		s.cfg.Origin = ts.URL

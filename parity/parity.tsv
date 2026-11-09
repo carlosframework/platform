@@ -1,0 +1,248 @@
+# The CLI and console parity table: one row per capability.
+# Rules, statuses and the column format: parity/README.md and internal/parity.
+# After editing, run make parity-doc to regenerate docs/parity.md.
+id	area	status	cli	console	package	mcp	note
+
+# apps
+apps-list	apps	both	apps list	GET /a/{sqid}/{$} ; GET /a/{sqid}/apps/{app}			
+apps-create	apps	partial	apps create	GET /a/{sqid}/apps/new ; POST /a/{sqid}/apps/new ; POST /a/{sqid}/apps/new/region			The new app form has no place, control-plane or build-probe choice at create.
+apps-place	apps	both	apps place	POST /a/{sqid}/apps/{app}/place ; POST /a/{sqid}/fleets/{fleet}/place ; GET /a/{sqid}/apps/{app}/settings/{section}			
+apps-region	apps	both	apps region	GET /a/{sqid}/apps/{app}/settings ; GET /a/{sqid}/apps/{app}/settings/{section} ; POST /a/{sqid}/apps/{app}/region			
+apps-build-probe	apps	gap	apps build-probe		wp-settings		
+apps-swap	apps	both	apps set [--swap,--swap-concurrency]	POST /a/{sqid}/apps/{app}/swap ; GET /a/{sqid}/apps/{app}/settings/{section}			
+apps-interactive	apps	gap	apps set [--interactive]		wp-settings		
+apps-copies	apps	gap	apps set [--copies]		wp-settings		The overview shows copy counts only.
+apps-update-defaults	apps	gap	apps set [--instance-control,--default-updates,--default-major,--default-channel]		wp-settings		Instance pages set updates one instance at a time.
+apps-show	apps	operator	apps show				Operator only: the policy read needs a system operator (apiSystemRoller). Reads the instance policy (egress, size).
+apps-delete	apps	both	apps delete	POST /a/{sqid}/apps/{app}/delete			
+apps-restore	apps	both	apps restore	GET /a/{sqid}/trash ; POST /a/{sqid}/trash/restore			
+apps-ttl	apps	partial	apps ttl	POST /a/{sqid}/apps/{app}/extend			The console extends by 1, 7 or 30 days; it cannot set any duration or shorten.
+apps-keep	apps	both	apps keep	POST /a/{sqid}/apps/{app}/keep			
+apps-source	apps	both	apps source pull	GET /a/{sqid}/apps/{app}/source			
+apps-rename	apps	gap		POST /a/{sqid}/apps/{app}/rename	wp-cli-verbs		Rename before the first ship.
+apps-control-plane-set	apps	gap		POST /a/{sqid}/apps/{app}/control-plane/set	wp-cli-verbs		The CLI sets it only at apps create.
+apps-control-plane-clear	apps	console-only		POST /a/{sqid}/apps/{app}/control-plane/clear			Needs a passkey.
+apps-move-account	apps	console-only		POST /a/{sqid}/apps/{app}/move			Moving an app to another account needs a passkey.
+apps-purge	apps	console-only		POST /a/{sqid}/trash/delete			Deleting from Trash now needs a passkey.
+apps-production	apps	console-only		POST /a/{sqid}/apps/{app}/production			Turning the production flag on or off needs a passkey.
+apps-star	apps	console-only		POST /a/{sqid}/apps/{app}/star			A browser list preference.
+apps-account-review	apps	console-only		GET /a/{sqid}/apps/{app}/account-review			A page that explains an account mismatch to the person in the browser.
+
+# releases
+ship	releases	cli-only	ship				Builds and uploads from this machine.
+deploy	releases	cli-only	deploy				Builds on this machine, then ships and promotes.
+promote	releases	both	promote	GET /a/{sqid}/apps/{app}/releases ; POST /a/{sqid}/apps/{app}/promote			
+rollback	releases	both	rollback	GET /a/{sqid}/apps/{app}/releases ; POST /a/{sqid}/apps/{app}/rollback			
+canary-deploy	releases	partial	canary deploy	POST /a/{sqid}/apps/{app}/canary			The console points a canary at a shipped version but gives it no host of its own.
+canary-list	releases	both	canary ls	GET /a/{sqid}/apps/{app}/releases			
+canary-rm	releases	gap	canary rm		wp-instances		Deletes the canary's instance and leaves its channel. The console has no instance delete (instances-delete); its Retire is a different operation (canary-retire).
+canary-retire	releases	console-only		POST /a/{sqid}/apps/{app}/canary/retire			Retires the canary's channel and refuses while any host follows it. No CLI verb retires a channel: canary rm deletes the instance and leaves the channel.
+channels	releases	both	channels	GET /a/{sqid}/apps/{app}/releases			
+channels-resign	releases	gap	channels resign		wp-settings		
+channels-digests	releases	gap	channels digests		wp-settings		Shows whether channel pointers are digest-signed.
+pipeline	releases	both	pipeline show ; pipeline init ; pipeline set ; pipeline add ; pipeline remove	GET /a/{sqid}/apps/{app}/pipeline ; POST /a/{sqid}/apps/{app}/pipeline ; GET /a/{sqid}/apps/{app}/settings/{section}			
+releases	releases	both	releases	GET /a/{sqid}/apps/{app}/releases ; GET /a/{sqid}/apps/{app}/deployments			
+releases-retention	releases	partial	releases retention	GET /a/{sqid}/apps/{app}/releases			The console shows the keep count only; it cannot set it or do a dry run.
+version-target	releases	gap	version target		wp-settings		
+fast-track	releases	console-only		POST /a/{sqid}/apps/{app}/fasttrack			Needs a passkey; instances update --fast-track covers one instance.
+pending-confirm	releases	console-only		POST /a/{sqid}/apps/{app}/pending/{id}/confirm ; POST /a/{sqid}/apps/{app}/pending/{id}/reject			A passkey quorum by design; pipeline show lists what is waiting.
+
+# config
+env	config	both	env set [--environment, existing bundle] ; env unset ; env list	GET /a/{sqid}/apps/{app}/settings/{section} ; POST /a/{sqid}/apps/{app}/settings/environments			
+env-new-bundle	config	gap	env set [--environment, new bundle]		wp-settings		The form edits bundles that already exist.
+env-environments	config	both	env environments	GET /a/{sqid}/apps/{app}/settings/{section}			
+env-exec-delivery	config	gap	env exec-delivery		wp-settings		
+env-sync	config	gap	env sync		wp-settings		
+env-ownership	config	gap	env adopt ; env release ; env fork		wp-settings		
+secrets	config	both	secrets set ; secrets unset ; secrets list	GET /a/{sqid}/apps/{app}/settings/{section} ; POST /a/{sqid}/apps/{app}/settings/environments			The browser seals the value before it is sent.
+secrets-genkey	config	cli-only	secrets genkey				The private key must stay on this machine.
+secrets-fingerprint	config	cli-only	secrets fingerprint				Reads a key file on this machine.
+features-list	config	both	features list	GET /a/{sqid}/apps/{app}/settings/{section}			
+features-set	config	gap	features set		wp-settings		The Features section prints the CLI command.
+
+# instances
+instances-list	instances	both	instances list	GET /a/{sqid}/apps/{app}/instances ; GET /a/{sqid}/apps/{app}/instances/{host}			
+instances-enable	instances	gap	instances enable		wp-instances		
+instances-create	instances	gap	instances create [host, channel, environment, region, role, --from, --at, --restore]		wp-instances		The empty Running page prints the CLI command.
+instances-delete	instances	gap	instances delete		wp-instances		
+instances-set-channel	instances	gap	instances set-channel		wp-instances		
+instances-set-environment	instances	gap	instances set-environment		wp-instances		
+instances-set-assets	instances	gap	instances set-assets		wp-instances		
+instances-set-pages	instances	gap	instances set-pages		wp-instances		Page caching on or off for one instance.
+instances-updates	instances	both	instances set [--updates,--major,--pin]	POST /a/{sqid}/apps/{app}/instances/{host}/updates			
+instances-update	instances	both	instances update	POST /a/{sqid}/apps/{app}/instances/{host}/updates/install			
+instances-retry	instances	both	instances retry	POST /a/{sqid}/apps/{app}/instances/{host}/retry			
+steering	instances	gap	steering latency ; steering off		wp-instances		
+routes	instances	partial	routes	GET /a/{sqid}/apps/{app}/instances ; GET /a/{sqid}/apps/{app}/settings/{section}			The console shows host and channel but no environment or replication column.
+restart	instances	partial	restart	POST /a/{sqid}/apps/{app}/restart ; POST /a/{sqid}/apps/{app}/instances/{host}/restart			The console has no environment scope and no dry-run list.
+move	instances	gap	move ; move status ; move cut ; move abort ; move resolve [--retry] ; move offline stage ; move offline start ; move offline seal ; move offline flip ; move offline open ; move offline finish ; move offline abort ; move offline status		wp-instances		Region moves; the instance page shows only that a move is running.
+
+# domains
+domains-list	domains	both	domains list	GET /a/{sqid}/apps/{app}/settings/{section}			
+domains-attach	domains	both	domains attach ; domains detach	POST /a/{sqid}/apps/{app}/domains/attach ; POST /a/{sqid}/apps/{app}/domains/detach			
+domains-verify	domains	partial	domains verify	POST /a/{sqid}/apps/{app}/domains/attach			There is no Verify button; attaching again verifies.
+domains-buy	domains	both	domains check ; domains buy	GET /a/{sqid}/apps/{app}/domains/buy ; POST /a/{sqid}/apps/{app}/domains/check ; POST /a/{sqid}/apps/{app}/domains/buy ; GET /a/{sqid}/apps/{app}/domains/purchases/{id} ; GET /a/{sqid}/apps/{app}/domains/purchases/{id}/status			
+domains-paths	domains	gap	domains paths		wp-settings		
+domains-placements	domains	gap	domains placements		wp-settings		
+gate	domains	both	gate set ; gate clear ; gate list	POST /a/{sqid}/apps/{app}/gate ; GET /a/{sqid}/apps/{app}/settings/{section}			
+ratelimit	domains	both	ratelimit show ; ratelimit set ; ratelimit clear	POST /a/{sqid}/apps/{app}/ratelimit ; GET /a/{sqid}/apps/{app}/settings/{section}			
+assets	domains	gap	assets status ; assets purge		wp-settings		
+
+# observe
+logs	observe	both	logs	GET /a/{sqid}/apps/{app}/logs ; GET /a/{sqid}/apps/{app}/logs/data			
+errors	observe	both	errors	GET /a/{sqid}/apps/{app}/errors ; POST /a/{sqid}/apps/{app}/errors/level			
+availability	observe	both	availability	GET /a/{sqid}/apps/{app}/availability			
+analytics	observe	both	analytics	GET /a/{sqid}/apps/{app}/analytics ; POST /a/{sqid}/apps/{app}/analytics/setting			
+analytics-live	observe	console-only		GET /a/{sqid}/apps/{app}/analytics/live			A live view that updates in the page.
+protection	observe	both	protection	GET /a/{sqid}/apps/{app}/protection ; POST /a/{sqid}/apps/{app}/protection/setting			
+protection-events	observe	gap		GET /a/{sqid}/apps/{app}/protection ; GET /a/{sqid}/apps/{app}/protection/data	wp-cli-verbs		What the guard did; the CLI shows only the mode.
+activity	observe	gap		GET /a/{sqid}/apps/{app}/activity	wp-cli-verbs		The audit trail; logs has platform events, not this.
+geo	observe	gap	geo		wp-settings		
+explain	observe	gap	explain		wp-settings		
+account-error-level	observe	gap		POST /a/{sqid}/errors/level	wp-cli-verbs		The account default error level.
+account-analytics	observe	gap		POST /a/{sqid}/analytics/setting	wp-cli-verbs		The account default for analytics.
+
+# schedules, sidecars
+schedule	schedules	gap	schedule ls ; schedule set ; schedule rm ; schedule run		wp-schedules-sidecars		No console page shows schedules.
+sidecars	sidecars	gap	sidecars enable ; sidecars create ; sidecars ls ; sidecars wake ; sidecars rm ; sidecars logs		wp-schedules-sidecars		
+
+# data
+run	data	gap	run [without -it]		wp-db-run		
+run-interactive	data	gap	run [-it] ; console		wp-terminal		An interactive terminal needs a browser terminal design first.
+db-query	data	gap	db query		wp-db-run		
+db-pull	data	gap	db pull		wp-db-run		
+door-keys	data	gap	instances door-key create ; instances door-key list ; instances door-key revoke		wp-db-run		
+instances-import	data	gap	instances import ; instances import commit ; instances import abort		wp-import		
+ledger-read	data	gap	ledger list ; ledger head		wp-settings		
+ledger-publish	data	gap	ledger publish		wp-settings		
+ledger-write	data	cli-only	ledger append ; ledger blob				Programmatic writes by the app or CI.
+ledger-verify	data	cli-only	ledger verify				Verification runs on the client, by design.
+
+# storage
+store-create	storage	gap	store create		wp-email-storage		The Storage section prints the CLI command.
+store-status	storage	both	store status	GET /a/{sqid}/apps/{app}/settings/{section}			
+store-apply	storage	both	store apply	GET /a/{sqid}/settings ; POST /a/{sqid}/store/apply			
+store-rotate	storage	gap	store rotate		wp-email-storage		
+store-scan	storage	gap	store scan request ; store scan status ; store scan grant ; store scan revoke ; store scan sweep ; store scan enforce ; store scan rotate-webhook-key		wp-email-storage		
+store-destroy	storage	console-only		POST /a/{sqid}/apps/{app}/store/destroy			Needs a passkey.
+
+# email
+email-enable	email	gap	email enable		wp-email-storage		The Email section prints the CLI command.
+email-status	email	both	email status	GET /a/{sqid}/apps/{app}/settings/{section}			
+email-domains	email	gap	email domains add ; email domains rm		wp-email-storage		add waits for the domain to verify.
+email-test	email	gap	email test		wp-email-storage		
+email-events	email	gap	email events ; email events push		wp-email-storage		
+email-credentials	email	partial	email credentials create ; email credentials list ; email credentials revoke	GET /a/{sqid}/apps/{app}/settings/{section}			The console lists credentials read-only; it cannot create or revoke them.
+email-rotate	email	gap	email rotate		wp-email-storage		
+email-pause	email	operator	email pause ; email resume				Operator only: pause and resume need a console operator on the mail-operator allowlist (CARLOS_MAIL_OPERATORS).
+
+# relay
+relay	relay	gap	relay enable ; relay status ; relay disable ; relay adopted		wp-fleets-relay		
+
+# fleets
+fleets-ls	fleets	both	fleets ls	GET /a/{sqid}/fleet ; GET /a/{sqid}/fleet/byo			
+fleets-show	fleets	partial	fleets show	GET /a/{sqid}/fleets/{fleet}			The fleet page has no managed-operation progress.
+fleets-create-byo	fleets	gap	fleets create [--bucket]		wp-fleets-relay		The bring-your-own page prints the CLI command.
+fleets-create-managed	fleets	gap	fleets create [--managed]		wp-fleets-relay		
+fleets-add-box	fleets	gap	fleets add-box		wp-fleets-relay		The fleet page prints the CLI command.
+fleets-boxes-add	fleets	gap	fleets boxes add		wp-fleets-relay		Managed boxes.
+fleets-rotate-token	fleets	both	fleets rotate-token	POST /a/{sqid}/fleets/{fleet}/rotate			
+fleets-tag-box	fleets	both	fleets tag-box	POST /a/{sqid}/fleets/{fleet}/tags			
+fleets-detach-box	fleets	both	fleets detach-box	POST /a/{sqid}/fleets/{fleet}/detach			
+fleets-drain	fleets	gap	fleets drain		wp-fleets-relay		
+fleets-secrets-key	fleets	gap	fleets secrets-key		wp-fleets-relay		The fleet page shows the fingerprint and prints the CLI command.
+
+# team
+team-list	team	gap		GET /a/{sqid}/team	wp-cli-verbs		The CLI cannot list members.
+team-invite	team	gap		POST /a/{sqid}/invite ; POST /a/{sqid}/invite/revoke	wp-cli-verbs		
+team-accept	team	console-only		GET /invite/{token} ; POST /invite/{token}			The invite arrives as an email link and is accepted in the browser.
+team-remove	team	gap		POST /a/{sqid}/members/remove	wp-cli-verbs		
+team-transfer	team	console-only		POST /a/{sqid}/members/transfer			Transferring ownership needs a passkey.
+
+# account
+accounts-create	account	both	accounts create	GET /accounts/new ; POST /accounts/new			
+accounts-list	account	both	accounts list	GET /accounts			
+services	account	both	services create ; services ls ; services rotate ; services revoke	GET /a/{sqid}/settings ; POST /a/{sqid}/services/new ; POST /a/{sqid}/services/rotate ; POST /a/{sqid}/services/revoke			
+cli-tokens	account	gap		GET /settings ; GET /auth/cli/tokens ; POST /auth/cli/tokens/revoke	wp-cli-verbs		The CLI can only log itself out.
+auth-login	account	cli-only	auth login				Signs this terminal in; the browser half is an auth row.
+auth-identity	account	cli-only	auth whoami ; auth logout ; auth default				This terminal's own identity and default console.
+account-delete	account	console-only		POST /a/{sqid}/delete			Deleting an account needs a passkey.
+plan-keep	account	gap		GET /a/{sqid}/plan/keep ; POST /a/{sqid}/plan/keep	wp-cli-verbs		Choosing which apps to keep when a plan lapses.
+getting-started	account	console-only		POST /a/{sqid}/getting-started/hide ; POST /a/{sqid}/getting-started/show ; POST /a/{sqid}/getting-started/skip ; POST /a/{sqid}/getting-started/done			A checklist in the page.
+nav-index	account	console-only		GET /a/{sqid}/index ; GET /a/{sqid}/apps/{app}/index ; GET /a/{sqid}/apps/{app}/settings/index			Phone navigation pages that list sections.
+
+# billing
+billing	billing	console-only		GET /a/{sqid}/billing ; GET /upgrade ; POST /a/{sqid}/billing/confirm ; POST /a/{sqid}/billing/checkout ; GET /a/{sqid}/billing/continue ; GET /a/{sqid}/billing/done ; POST /a/{sqid}/billing/change ; POST /a/{sqid}/billing/renewal ; POST /a/{sqid}/billing/seats ; POST /a/{sqid}/billing/portal ; POST /a/{sqid}/billing/card			Payment goes through the Stripe pages in a browser.
+
+# tooling
+config-destinations	tooling	cli-only	config destinations list ; config destinations add ; config destinations set ; config destinations default ; config destinations remove ; config destinations rename				Named deploy targets in a local file.
+devbox	tooling	cli-only	devbox share ; devbox unshare ; devbox list				Publishes a dev server running on this machine.
+vet	tooling	cli-only	vet				Checks a local release against the contract.
+update	tooling	cli-only	update				Updates this binary.
+skills	tooling	cli-only	skills				Prints the public agent skills for an agent to read.
+version	tooling	cli-only	version				Prints this binary's build.
+help	tooling	cli-only	help				Prints usage.
+
+# operator
+op-pages	operator	operator		GET /fleet ; GET /fleet/activity ; GET /fleet/index ; GET /fleet/people ; GET /fleet/people/{address} ; GET /fleet/metrics			Operator pages with no CLI read.
+op-alerts	operator	operator		GET /fleet/alerts ; GET /fleet/alerts/history ; /fleet/alerts/connectors ; /fleet/alerts/connectors/{id}/test ; /fleet/alerts/connectors/{id}/confirm-link ; /fleet/alerts/connectors/{id}/delete ; /fleet/alerts/rules/{rule}			Fleet alert connectors and rules, operator pages only.
+op-alert-links	operator	operator		GET /alerts/confirm/{token} ; POST /alerts/confirm/{token} ; GET /alerts/unsubscribe/{token} ; POST /alerts/unsubscribe/{token} ; GET /alerts/snooze/{token} ; POST /alerts/snooze/{token}			Links in fleet alert emails; the token is the credential.
+op-protection	operator	operator		GET /fleet/protection ; GET /fleet/protection/data			The fleet-wide protection view.
+op-architecture	operator	operator	status [--instances,--layout]	GET /fleet/boxes ; /fleet/architecture ; /fleet/architecture/refresh			The console shows counts and the map, not one row per instance.
+op-status-live	operator	operator	status [--live]	GET /fleet/boxes			What every box reported.
+op-store-approvals	operator	operator	store approvals ; store approve ; store decline	GET /fleet/store ; POST /fleet/store/{account}/{decision}			Deciding storage applications.
+op-store-grant	operator	operator	store grant				A per-app storage override; no ops page.
+op-economics	operator	operator	economics bill ; economics backhaul	GET /fleet/economics ; /fleet/economics/bill ; /api/economics/bill ; /api/economics/backhaul ; /fleet/economics/scenarios			The bill and backhaul inputs; the CLI posts to the /api/economics doors.
+op-accounts-plan	operator	operator	accounts plan	GET /fleet/economics/accounts ; /fleet/economics/tier			The console sets the pool tier only.
+op-accounts-migrate	operator	operator	accounts migrate				A one-off migration of an app's objects.
+op-billing	operator	operator	billing problems ; billing close ; billing house				Billing problems and house accounts.
+op-instance-policy	operator	operator	apps set [--egress-allow,--size] ; instances set [--size]				Instance policy is set by an operator.
+op-upstreams	operator	operator	instances set-upstreams ; instances create [--addr]				TCP backends are set by an operator.
+op-digests	operator	operator	channels digests on ; channels digests off				The digest signing switch.
+op-releases-authorize	operator	operator	releases authorize				Signs a promotion record for an old build.
+op-relay-rotate	operator	operator	relay rotate				Rotates a region's relay master.
+op-move-lost	operator	operator	move resolve [--declare-lost]				Declares a box lost in the middle of a move.
+op-host-resolve	operator	operator	ops host resolve				Host-claim resolution for a lost host.
+op-system-update	operator	operator	system update ; system status ; system rollback ; system cancel-activation				Platform self-update.
+op-system-antivirus	operator	operator	system antivirus status ; system antivirus enable ; system antivirus disable ; system antivirus rotate-webhook-key				Deployment-wide scanning.
+op-system-pdf	operator	operator	system pdf status				The PDF service.
+op-system-layout	operator	operator	system layout status ; system layout migrate ; system layout revert				Instance layout; the Architecture page reads it.
+op-system-geoip	operator	operator	system geoip publish ; system geoip status ; system geoip off				The platform GeoIP database.
+op-system-cutovers	operator	operator	system seeds-floor publish ; system legacy-routes assign ; system lifetimes cutover ; system hosts-used status				One-off cutovers and floors.
+op-system-roles	operator	operator	system box role ; system group role				Box and group roles.
+op-system-demos	operator	operator	system demos status ; system demos serving ; system demos takedown ; system demos takedown-status ; system demos reports ; system demos reports resolve				Demo serving, takedowns and reports.
+op-system-managed-fleets	operator	operator	system managed-fleets show ; system managed-fleets set				The managed-fleet catalog.
+
+# box
+bootstrap	box	box-local	bootstrap				Prepares a host, as root.
+box-routes	box	box-local	add ; remove ; route ; instances				This box's own registry routes.
+box-daemons	box	box-local	edge ; agent ; adopt				Run under systemd on a box.
+box-instance	box	box-local	instance-control ; instance-exec ; instance-exit ; instance-stop ; instance-probe				Instance plumbing run under systemd.
+box-ops	box	box-local	ops litestream ; ops restore-verify ; ops hibernate-verify				Checks run on a box.
+release-keygen	box	box-local	release-keygen				Mints signing keys; the private key stays local.
+proof	box	box-local	proof keygen ; proof get ; proof put ; proof history				Dev proofs a box needs to adopt.
+relay-box	box	box-local	relay serve ; relay keygen				Runs the relay, or mints a region master key.
+system-box	box	box-local	system apply ; system files ; system guard-arm ; system guard-exec ; system floor-allows-prev ; system install-channel ; system host-env ; system named-units ; system db-worker ; system journal-migrate ; system group-maintenance ; system box publish-record				Root oneshots and units on a box.
+status-dry-run	box	box-local	status [--dry-run]				A leak check against a fixture fleet, run locally.
+devbox-serve	box	box-local	devbox serve				The devbox service under systemd.
+
+# auth
+browser-signin	auth	auth		GET /{$} ; POST /auth/continue ; GET /auth/email/link ; POST /auth/email/link ; POST /auth/email/code ; GET /auth/signin ; GET /auth/callback ; GET /auth/confirm ; POST /auth/signout			Browser sign-in and sign-out.
+step-up	auth	auth		GET /auth/stepup/callback ; POST /auth/email/stepup/code			Re-authentication before a passkey action.
+cli-auth-doors	auth	auth		POST /auth/cli/start ; POST /auth/cli/poll ; GET /auth/cli ; POST /auth/cli/approve ; GET /auth/cli/whoami ; POST /auth/cli/revoke ; POST /auth/cli/accounts			The browser half of auth login and the identity doors the CLI calls (whoami, logout, accounts create).
+
+# demo
+demo-claim	demo	demo		GET /demo/claim ; GET /demo/claim/kept ; POST /demo/claim/kept ; GET /demo/claim/status ; POST /demo/claim/intent ; POST /demo/claim/prove ; POST /demo/claim/select			The browser claim flow for a demo app.
+demo-api	demo	demo		POST /api/demo/apps ; GET /api/demo/jobs/{jobID} ; POST /api/demo/claims ; POST /api/demo/claims/verify ; POST /api/demo/claims/select ; GET /api/demo/claims/status			The demo API agents call.
+demo-box	demo	demo		POST /api/box/demo-retirements/ack ; GET /api/box/demo-builds ; POST /api/box/demo-builds/{jobID}/pickup ; POST /api/box/demo-builds/{jobID}/result ; POST /api/box/demo-claims/{operationID}/pickup ; POST /api/box/demo-claims/{operationID}/snapshot ; POST /api/box/demo-claims/{operationID}/ack			Doors the demo box calls.
+demo-report	demo	demo		GET /demo/report ; POST /demo/report			The public form to report a demo.
+
+# platform
+static	platform	asset		GET /static/{hash}/{file...}			Hashed static files for the pages.
+healthz	platform	internal		GET /healthz			Health check for the load balancer.
+alert-signing-key	platform	internal		GET /alerts/signing-key			The public key alert webhook receivers fetch.
+legacy-apps	platform	internal		GET /apps ; GET /apps/{app}			Old URLs kept as redirects into the account.
+billing-webhook	platform	internal		POST /billing/webhook			Stripe calls it.
+ses-events	platform	internal		POST /api/ses/events			Amazon SES delivery events.
+box-doors	platform	internal		POST /api/fleet/enrol ; GET /api/box/interactive/{id} ; GET /api/box/runs/{id} ; POST /api/fleet/replicas/{account}/{app}/{host}/coordinator ; POST /api/fleet/replicas/{account}/{app}/{host}/release			Doors boxes and managed fleets call, not people.
+plumbing	platform	internal	__demo-snapshot ; __registry-child ; __rootfs-check-probe ; __rootfs-check-prepare ; __cgexec ; __cgprobe				Words the binary runs itself as, dispatched before the command switch.

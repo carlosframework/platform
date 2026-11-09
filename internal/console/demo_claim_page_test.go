@@ -79,8 +79,8 @@ func (b *claimBrowser) post(path string, form url.Values) *httptest.ResponseReco
 func newClaimBrowser(t *testing.T, s *Server, token string) *claimBrowser {
 	t.Helper()
 	if _, pattern := s.mux.Handler(httptest.NewRequest("GET", "/auth/email/link", nil)); pattern == "" {
-		s.registerRoute("GET /auth/email/link", s.handleEmailLinkPage)
-		s.registerRoute("POST /auth/email/link", s.handleEmailLink)
+		s.registerRoute(routeDecl{Pattern: "GET /auth/email/link"}, s.handleEmailLinkPage)
+		s.registerRoute(routeDecl{Pattern: "POST /auth/email/link"}, s.handleEmailLink)
 	}
 	b := &claimBrowser{t: t, s: s}
 	if w := b.request("GET", "/demo/claim", nil); w.Code != 200 {
@@ -176,7 +176,7 @@ func TestDemoClaimBrowserHeadless(t *testing.T) {
 		t.Skip("no installed node for browser protocol")
 	}
 	s, m, token := claimTestServer(t)
-	s.registerRoute("GET /static/{hash}/{file...}", s.handleStatic)
+	s.registerRoute(routeDecl{Pattern: "GET /static/{hash}/{file...}"}, s.handleStatic)
 	var mu sync.Mutex
 	var leaked bool
 	var exchange int

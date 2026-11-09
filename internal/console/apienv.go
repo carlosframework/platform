@@ -20,16 +20,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
-	"github.com/carlosframework/platform/internal/svcrole"
 )
-
-// registerEnvironmentRoutes wires the three doors. Called from
-// registerCLIRoutes.
-func (s *Server) registerEnvironmentRoutes() {
-	s.cliRoute("POST /api/cli/apps/{account}/{app}/environments/{name}/adopt", svcrole.Set{}, s.handleAPIEnvironmentAdopt)
-	s.cliRoute("POST /api/cli/apps/{account}/{app}/environments/{name}/release", svcrole.Set{}, s.handleAPIEnvironmentRelease)
-	s.cliRoute("POST /api/cli/apps/{account}/{app}/environments/fork", svcrole.Set{}, s.handleAPIEnvironmentFork)
-}
 
 // environmentOwnerGate is the three doors' shared front: the account for
 // this principal (the membership-hiding 404), the owner check (403), the

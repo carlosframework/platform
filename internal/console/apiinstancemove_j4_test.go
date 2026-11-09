@@ -217,8 +217,8 @@ func TestJ4HostDoorRoutesOnlyMoveKinds(t *testing.T) {
 	fx, token, _ := j4LandingMove(t, "code-j4-hostdoor")
 	fx.srv.cfg.Bucket = moveTestBucket
 	// NewServer registers the host routes only with HostClaim on at build.
-	fx.srv.cliRoute("POST /api/cli/ops/hosts/{host}/resolve/inspect", svcrole.Set{}, fx.srv.handleAPIHostResolveInspect)
-	fx.srv.cliRoute("POST /api/cli/ops/hosts/{host}/resolve", svcrole.Set{}, fx.srv.handleAPIHostResolve)
+	fx.srv.cliRoute(routeDecl{Pattern: "POST /api/cli/ops/hosts/{host}/resolve/inspect", Kind: kindCLI, Allow: svcrole.Set{}}, fx.srv.handleAPIHostResolveInspect)
+	fx.srv.cliRoute(routeDecl{Pattern: "POST /api/cli/ops/hosts/{host}/resolve", Kind: kindCLI, Allow: svcrole.Set{}}, fx.srv.handleAPIHostResolve)
 	if err := hostfloor.Publish(ctx, fx.rel, release.RootSigner(fx.priv), moveTestBucket, hostfloor.Floor{Min: 1, MinRelease: "v1.0.0"}); err != nil {
 		t.Fatal(err)
 	}

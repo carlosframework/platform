@@ -105,7 +105,7 @@ func TestDemoProtectionsSQLScopes(t *testing.T) {
 func TestDemoProtectionsClaimsMode(t *testing.T) {
 	fx := newConsoleFixture(t)
 	fx.srv.cfg.Demo = demoTestConfig(t)
-	fx.srv.registerDemoRoutes()
+	fx.srv.registerDecls(func(d routeDecl) bool { return d.Gate == gateDemo })
 	fx.srv.cfg.SystemOperators = []string{"operator@example.com"}
 	token := cliToken(t, fx, "operator@example.com", "demo-claims")
 	if code, _, body := rawReq(t, "GET", fx.ts.URL+"/api/cli/system/demos", token, ""); code != 200 {

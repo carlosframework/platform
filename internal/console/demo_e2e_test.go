@@ -615,7 +615,7 @@ func TestDemoDisabledCompatibility(t *testing.T) {
 	_, beforePattern := s.mux.Handler(request)
 	before := httptest.NewRecorder()
 	s.mux.ServeHTTP(before, request)
-	s.registerDemoRoutes()
+	s.registerDecls(func(d routeDecl) bool { return d.Gate == gateDemo })
 	_, afterPattern := s.mux.Handler(request)
 	after := httptest.NewRecorder()
 	s.mux.ServeHTTP(after, request)

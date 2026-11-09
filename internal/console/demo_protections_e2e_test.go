@@ -175,7 +175,7 @@ func TestDemoProtectionsSourceToLimitAndTakedown(t *testing.T) {
 	s.cfg.Demo.BandwidthCapBytes = 100000
 	s.cfg.Demo.RequestCap = 100
 	s.cfg.SystemOperators = []string{"operator@example.com"}
-	s.registerDemoOperatorRoutes()
+	s.registerDecls(func(d routeDecl) bool { return d.Gate == gateNoHostClaim })
 	bucket := filepath.Join(dir, "bucket")
 	storage.Store = release.NewDirStore(bucket)
 	if _, err = s.store.db.Exec(`UPDATE accounts SET sqid=? WHERE id=42`, s.cfg.Demo.Account); err != nil {
