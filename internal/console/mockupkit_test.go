@@ -52,6 +52,7 @@ func TestConsoleMockupKit(t *testing.T) {
 var (
 	stylesheetLink = regexp.MustCompile(`<link rel="stylesheet" href="/static/[0-9a-f]+/([^"]+)">`)
 	mainContent    = regexp.MustCompile(`(?s)<main>.*</main>`)
+	trailingSpace  = regexp.MustCompile(`(?m)[ \t]+$`)
 )
 
 // mockupShell turns a rendered console page into the kit's shell: each
@@ -82,5 +83,8 @@ func mockupShell(page string) (string, error) {
 	// file's diff to real template changes.
 	page = regexp.MustCompile(`name="csrf" value="[^"]*"`).ReplaceAllLiteralString(page, `name="csrf" value="mockup"`)
 	page = regexp.MustCompile(`<title>[^<]*</title>`).ReplaceAllLiteralString(page, "<title>Mockup</title>")
+	// Stylesheets and templates carry trailing spaces on blank lines; the
+	// kit is committed, and `git diff --check` rejects them.
+	page = trailingSpace.ReplaceAllString(page, "")
 	return page, nil
 }
