@@ -90,7 +90,7 @@ func (e *deployRefusal) Error() string { return e.msg }
 // times per write: early in the handler for the message, and by the release
 // primitives on their own pipeline reads (Task 7). For every principal that
 // is not a deploy credential it returns nil and changes nothing.
-func deployScopeAllows(p Principal, pipelined bool, channel string, hotfix bool) error {
+func deployScopeAllows(p Principal, pipe *release.Pipeline, channel string, hotfix bool) error {
 	if p.Kind != PrincipalService || p.Role != svcrole.Deploy {
 		return nil
 	}
@@ -114,7 +114,8 @@ func deployScopeAllows(p Principal, pipelined bool, channel string, hotfix bool)
 	if !inScope {
 		return &deployRefusal{fmt.Sprintf("deploy credential %s may move %s only, and %s is not one of them.", p.Name, held, channel)}
 	}
-	if pipelined && rung != release.RungCanary {
+	defaultEdge := pipe != nil && len(pipe.Channels) == 1 && pipe.Channels[0] == (release.PipelineChannel{Name: release.RungEdge})
+	if pipe != nil && !defaultEdge && rung != release.RungCanary {
 		return &deployRefusal{fmt.Sprintf("%s has a pipeline, so deploy credential %s may move canary/<name> channels only.", p.App, p.Name)}
 	}
 	return nil

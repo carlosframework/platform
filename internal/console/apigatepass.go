@@ -124,7 +124,7 @@ func (s *Server) handleAPIInstanceGatePass(w http.ResponseWriter, r *http.Reques
 // pipeline: the channels a deploy credential ships its own build straight
 // onto, with nothing in between.
 func deployGatePassAllowed(p Principal, pipe *release.Pipeline, channel string) bool {
-	if deployScopeAllows(p, pipe != nil, channel, false) != nil {
+	if deployScopeAllows(p, pipe, channel, false) != nil {
 		return false
 	}
 	if rung, _ := release.Rung(channel); rung == release.RungBeta {

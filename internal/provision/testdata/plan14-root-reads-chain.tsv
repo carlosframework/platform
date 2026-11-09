@@ -140,3 +140,4 @@ plan14-root-reads-gvisor-update-dirs.tsv	1f1b2fdb569b7be42e75e10d1943d7e51270829
 plan14-root-reads-region-ha-held-build.tsv	beb085e4c6cdb3d430d12a8dc3c93f25cc3faf1aa7d62be37698ff9c9c82ecce
 plan14-root-reads-fixedbox-health-alarms.tsv	0f7153571df8c1b4b50c31f57efcfdf60c71a12c80fd935fb3ea202fa0201dd5
 plan14-root-reads-fixed-host-ignore-user-data.tsv	250e3ba91e1bc5fcd6be5cc2bafce4c7d6645d2d2f0c080913b99f01b1d19129
+plan14-root-reads-deploy-edge-718.tsv	250e3ba91e1bc5fcd6be5cc2bafce4c7d6645d2d2f0c080913b99f01b1d19129

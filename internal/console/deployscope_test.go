@@ -38,7 +38,11 @@ func TestDeployScopeAllows(t *testing.T) {
 		{"publish untouched", pub, true, "stable", true, true},
 		{"person untouched", person, true, "stable", true, true},
 	} {
-		err := deployScopeAllows(tc.p, tc.pipelined, tc.channel, tc.hotfix)
+		var pipe *release.Pipeline
+		if tc.pipelined {
+			pipe = &release.Pipeline{Channels: []release.PipelineChannel{{Name: "edge"}, {Name: "stable"}}}
+		}
+		err := deployScopeAllows(tc.p, pipe, tc.channel, tc.hotfix)
 		if (err == nil) != tc.ok {
 			t.Errorf("%s: err = %v, want ok=%v", tc.name, err, tc.ok)
 		}
@@ -179,4 +183,83 @@ func TestDeployRollbackOfStableIsD22(t *testing.T) {
 		t.Errorf("person refusal lost its console_url: %v", out)
 	}
 	stableAbsent()
+}
+
+func TestDeployScopeSingleChannel(t *testing.T) {
+	p := Principal{Kind: PrincipalService, Role: svcrole.Deploy, Name: "ci", App: "hello", Rungs: []string{"canary", "edge", "beta"}}
+	for _, tc := range []struct {
+		name     string
+		channels []release.PipelineChannel
+		allowed  bool
+	}{
+		{"default", release.DefaultPipelineChannels(), true},
+		{"empty", nil, false},
+		{"beta", []release.PipelineChannel{{Name: "beta"}}, false},
+		{"custom", []release.PipelineChannel{{Name: "production"}}, false},
+		{"bake", []release.PipelineChannel{{Name: "edge", Bake: "1h"}}, false},
+		{"explicit zero bake", []release.PipelineChannel{{Name: "edge", Bake: "0s"}}, false},
+		{"passkey", []release.PipelineChannel{{Name: "edge", Rules: release.ChannelRules{Passkey: true}}}, false},
+		{"promote approvals", []release.PipelineChannel{{Name: "edge", Rules: release.ChannelRules{PromoteApprovals: 1}}}, false},
+		{"change approvals", []release.PipelineChannel{{Name: "edge", Rules: release.ChannelRules{ChangeApprovals: 1}}}, false},
+		{"multiple", []release.PipelineChannel{{Name: "edge"}, {Name: "beta"}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pipe := &release.Pipeline{Channels: tc.channels}
+			if err := deployScopeAllows(p, pipe, "edge", false); (err == nil) != tc.allowed {
+				t.Fatalf("edge: %v, want allowed=%v", err, tc.allowed)
+			}
+			if err := deployScopeAuthorize(p, "edge")(pipe); (err == nil) != tc.allowed {
+				t.Fatalf("write authorization: %v, want allowed=%v", err, tc.allowed)
+			}
+			if got := deployGatePassAllowed(p, pipe, "edge"); got != tc.allowed {
+				t.Fatalf("gate pass: %v, want %v", got, tc.allowed)
+			}
+			if err := deployScopeAllows(p, pipe, "edge", true); err == nil {
+				t.Fatal("hotfix allowed")
+			}
+			if err := deployScopeAllows(p, pipe, "stable", false); err == nil {
+				t.Fatal("stable allowed")
+			}
+			if err := deployScopeAllows(p, pipe, "canary/test", false); err != nil {
+				t.Fatal(err)
+			}
+			restricted := p
+			restricted.Rungs = []string{"canary"}
+			if err := deployScopeAllows(restricted, pipe, "edge", false); err == nil {
+				t.Fatal("edge allowed without edge grant")
+			}
+		})
+	}
+}
+
+func TestDeployDefaultPipelinePromoteAndRollback(t *testing.T) {
+	fx, _, deploy := deployFixture(t)
+	ctx := context.Background()
+	if _, err := release.SetPipeline(ctx, fx.rel, fx.priv, "bab", "hello", release.DefaultPipelineChannels(), "paul@keymail.dev"); err != nil {
+		t.Fatal(err)
+	}
+	fx.forgetFrame("hello")
+	for _, version := range []string{"v1", "v2"} {
+		status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/hello/promote", map[string]any{"version": version, "channel": "edge"}, deploy)
+		if status != http.StatusOK || str(t, out, "result") != "promoted" {
+			t.Fatalf("promote %s: %d %v", version, status, out)
+		}
+		if g := pointerGrant(t, fx, "edge"); g == nil || g["name"] != "deploy.ci" {
+			t.Fatalf("grant: %v", g)
+		}
+	}
+	status, out := postJSON(t, fx.ts.URL+"/api/cli/apps/bab/hello/rollback", map[string]any{"channel": "edge"}, deploy)
+	if status != http.StatusOK || str(t, out, "result") != "rolled back" {
+		t.Fatalf("rollback: %d %v", status, out)
+	}
+	cp, err := release.Channel(ctx, fx.rel, fx.pub, "bab", "hello", "edge")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cp.Version != "v1" {
+		t.Fatalf("version: %s", cp.Version)
+	}
+	if g := pointerGrant(t, fx, "edge"); g == nil || g["name"] != "deploy.ci" {
+		t.Fatalf("rollback grant: %v", g)
+	}
 }

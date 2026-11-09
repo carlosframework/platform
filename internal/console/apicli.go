@@ -988,7 +988,7 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadGateway, "could not read the pipeline for "+app)
 		return
 	}
-	if err := deployScopeAllows(p, pipe != nil, channel, req.Hotfix); err != nil {
+	if err := deployScopeAllows(p, pipe, channel, req.Hotfix); err != nil {
 		s.writeDeployRefusal(w, err)
 		return
 	}
@@ -1129,7 +1129,7 @@ func (s *Server) handleAPIPromote(w http.ResponseWriter, r *http.Request) {
 		}
 		signer = sg
 		authorize = func(pp *release.Pipeline) error {
-			return deployScopeAllows(p, pp != nil, channel, req.Hotfix)
+			return deployScopeAllows(p, pp, channel, req.Hotfix)
 		}
 	}
 	res, err := signer.PromoteOnLadder(ctx, s.cfg.Releases, acct.Sqid, app, channel, version,
@@ -1305,7 +1305,7 @@ func (s *Server) handleAPIRollback(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadGateway, "could not read the pipeline for "+app)
 		return
 	}
-	if err := deployScopeAllows(p, pipe != nil, channel, false); err != nil {
+	if err := deployScopeAllows(p, pipe, channel, false); err != nil {
 		s.writeDeployRefusal(w, err)
 		return
 	}
@@ -1437,7 +1437,7 @@ func (s *Server) refuseStableOverAPI(w http.ResponseWriter, p Principal, acct *A
 	if rung, _ := release.Rung(channel); rung != release.RungStable {
 		return false
 	}
-	if err := deployScopeAllows(p, false, channel, false); err != nil {
+	if err := deployScopeAllows(p, nil, channel, false); err != nil {
 		s.writeDeployRefusal(w, err)
 		return true
 	}
@@ -1458,7 +1458,7 @@ func (s *Server) writePasskeyRefusal(w http.ResponseWriter, acct *Account, app, 
 // inside its admitted mutation, of the pipeline read there.
 func deployScopeAuthorize(p Principal, channel string) func(*release.Pipeline) error {
 	return func(pp *release.Pipeline) error {
-		return deployScopeAllows(p, pp != nil, channel, false)
+		return deployScopeAllows(p, pp, channel, false)
 	}
 }
 

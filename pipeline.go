@@ -260,12 +260,7 @@ func runPipelineShow(args []string) {
 		log.Fatal(err)
 	}
 	channels := pipelineOrDefault(p)
-	// A single-channel pipeline (the "no pipeline.json" default, or a real
-	// one-channel pipeline someone composed down to that) is not shown as a
-	// one-row ladder table — there is no order or rule to tabulate yet, and
-	// a table with one row reads as ceremony around nothing (Task 10
-	// controller ruling 5). The hint names the one command that grows it.
-	if len(channels) == 1 {
+	if len(channels) == 1 && channels[0] == (apiPipelineChannel{Name: "edge"}) {
 		fmt.Fprintf(stdout, "%s — one channel, no pipeline set (carlos pipeline init --template edge-production|full-ladder adds more)\n",
 			channels[0].Name)
 	} else {

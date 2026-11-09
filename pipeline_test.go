@@ -547,3 +547,43 @@ func TestPipelineDirectModeRefused(t *testing.T) {
 		t.Fatal("want direct mode (nil session) with CARLOS_DEPLOYMENT_DIR set")
 	}
 }
+
+func TestPipelineShowSingleChannelRules(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		channel         apiPipelineChannel
+		defaultPipeline bool
+	}{
+		{"default", apiPipelineChannel{Name: "edge"}, true},
+		{"passkey", apiPipelineChannel{Name: "edge", Passkey: true}, false},
+		{"promote approvals", apiPipelineChannel{Name: "edge", PromoteApprovals: 1}, false},
+		{"change approvals", apiPipelineChannel{Name: "edge", ChangeApprovals: 1}, false},
+		{"bake", apiPipelineChannel{Name: "edge", Bake: "1h"}, false},
+		{"zero bake", apiPipelineChannel{Name: "edge", Bake: "0s"}, false},
+		{"custom", apiPipelineChannel{Name: "production"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useTempCredentials(t)
+			clearDeploymentEnv(t)
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/titogo/pipeline", func(w http.ResponseWriter, r *http.Request) {
+				json.NewEncoder(w).Encode(map[string]any{"pipeline": apiPipeline{Channels: []apiPipelineChannel{tc.channel}}})
+			})
+			mux.HandleFunc("GET /api/cli/apps/"+apiTestAccount+"/titogo/pending", func(w http.ResponseWriter, r *http.Request) {
+				json.NewEncoder(w).Encode(map[string]any{"pending": []map[string]any{}})
+			})
+			ts := httptest.NewServer(mux)
+			defer ts.Close()
+			loginTo(t, ts.URL, "vicky@keymail.dev")
+			buf := captureStdout(t)
+			runPipeline([]string{"show", "-app", "titogo", "-account", apiTestAccount})
+			out := buf.String()
+			if strings.Contains(out, "no pipeline set") != tc.defaultPipeline {
+				t.Fatalf("unexpected description: %s", out)
+			}
+			if strings.Contains(out, "RULES") == tc.defaultPipeline {
+				t.Fatalf("unexpected table: %s", out)
+			}
+		})
+	}
+}
