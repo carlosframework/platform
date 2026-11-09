@@ -104,8 +104,17 @@ func (f appFrame) clone() appFrame {
 // pipelineStoreTimeout, as it always was). The three are independent and
 // run at once, and the channels are read readConcurrency at a time, kept in
 // name order.
+//
+// A console without a deployment bucket (Config.Releases nil) has none of
+// these objects, so its frame is the empty one: no channels, no production
+// flag, no pipeline. Every app page reads the frame, so this is the one
+// place a bucketless console must stop; the pages then say "no deployment
+// bucket" where a section needs one (#720).
 func loadAppFrame(ctx context.Context, st release.Store, pub ed25519.PublicKey, acct, app string) appFrame {
 	var f appFrame
+	if st == nil {
+		return f
+	}
 	runConcurrently(
 		func() { f.Channels, f.ChannelsErr = loadFrameChannels(ctx, st, pub, acct, app) },
 		func() {

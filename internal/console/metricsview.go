@@ -299,7 +299,14 @@ type metricsCache struct {
 //     own context still governs WAITING in the blocking case (a cancelled
 //     waiter gives up rather than hanging), it just never governs the sweep
 //     itself.
+//
+// A console with no deployment bucket has no metrics to read: LoadMetrics
+// answers errMetricsNoBucket before the cache or any sweep, and every caller
+// shows metrics as unavailable through its ordinary error path (#720).
 func (s *Server) LoadMetrics(ctx context.Context) ([]BoxMetricsView, []AlertRow, error) {
+	if s.cfg.Releases == nil {
+		return nil, nil, errMetricsNoBucket
+	}
 	c := &s.metricsCache
 	for {
 		c.mu.Lock()
@@ -434,6 +441,10 @@ func (s *Server) startBackgroundSweep(c *metricsCache) {
 		boxes, alerts, err = s.sweepAll(context.Background())
 	}()
 }
+
+// errMetricsNoBucket is LoadMetrics' answer on a console with no
+// deployment bucket.
+var errMetricsNoBucket = errors.New("console: no deployment bucket, so no metrics to read")
 
 // sweepAll is the bucket half of LoadMetrics: discovery, every box's 48h raw
 // sweep (metricsSweepBoxes of them at a time), then the alerts pass, on a

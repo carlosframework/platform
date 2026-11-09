@@ -206,6 +206,10 @@ func (s *Server) loadBoxes(ctx context.Context, st release.Store, prefix string)
 	return l.boxes[:len(l.boxes):len(l.boxes)], l.complete, err
 }
 
+// errLiveEdgesNoBucket is liveEdges' answer on a console with no
+// deployment bucket.
+var errLiveEdgesNoBucket = errors.New("console: no deployment bucket, so no edges to read")
+
 // liveEdges is the one read every automatic-eligibility caller makes: the
 // edges files joined with box liveness as of now (F1), once per request.
 // The edges files and the box reports are read at once, each fan-out
@@ -214,7 +218,13 @@ func (s *Server) loadBoxes(ctx context.Context, st release.Store, prefix string)
 // (console-slow-writes). Only the box reports are read when the edges
 // files would not list, as that read made them after; the answer is still
 // the listing's error.
+//
+// A console with no deployment bucket has no edges files to read: the
+// answer is errLiveEdgesNoBucket, which every caller treats as unread (#720).
 func (s *Server) liveEdges(ctx context.Context) (edgesSnapshot, error) {
+	if s.cfg.Releases == nil {
+		return edgesSnapshot{}, errLiveEdgesNoBucket
+	}
 	return memoize(ctx, "edges", func() (edgesSnapshot, error) {
 		now := time.Now()
 		var (

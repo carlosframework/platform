@@ -257,22 +257,82 @@ func TestEnvSectionDefaultFirst(t *testing.T) {
 	check(true)
 }
 
-// A console without a deployment bucket cannot assemble an app page at
-// all, so the section's no-bucket branch is drawn straight from the
-// template, as assembleSettings leaves the view: NoBucket and no editing.
-// The POST door says 409 for the same console shape (handleEnvForm).
-func TestEnvSectionReadOnlyForNoBucket(t *testing.T) {
+// A console without a deployment bucket (Config.Releases nil) renders every
+// app page through the real handlers (#720: they used to panic in the app
+// frame's bucket reads). The overview and each settings section answer 200,
+// the sections that need the bucket say so, the pipeline section shows no
+// form, and the environments section is read-only; its POST door refuses
+// with 409 and writes nothing. Every other app POST: TestNoBucketAppPostsRefuse.
+func TestNoBucketAppPagesRender(t *testing.T) {
 	fx := newConsoleFixture(t)
-	p := page{Nav: "/a/shop", SettingsSection: "environments", Detail: &AppView{App: "sprout"}, Account: &Account{Name: "shop", Sqid: "bab"}, AppName: "sprout",
-		Settings: &SettingsView{NoBucket: true}}
-	rec := httptest.NewRecorder()
-	fx.srv.render(rec, http.StatusOK, "app_settings", p)
-	body := rec.Body.String()
-	if rec.Code != http.StatusOK {
-		t.Fatalf("render = %d:\n%s", rec.Code, body)
+	freshApp(t, fx, "sprout")
+	fx.srv.cfg.Releases = nil
+	c := signInPaul(t, fx)
+
+	banners := map[string]string{
+		"environments": "no deployment bucket on this host — this console cannot read config",
+		"storage":      "no deployment bucket on this host — this console cannot serve object storage",
+		"email":        "no deployment bucket on this host — this console cannot serve email",
+		"features":     "no deployment bucket on this host — this console cannot read features",
+		"general":      "No deployment bucket on this host, so the never-shipped check cannot run.",
 	}
-	mustContain(t, body, "no deployment bucket on this host", "No named environments", "carlos env set --app sprout")
-	mustNotContain(t, body, `/settings/environments"`, "data-secret-input", `class="savebar"`)
+	paths := map[string]string{"overview": "/apps/sprout", "releases": "/apps/sprout/releases", "instances": "/apps/sprout/instances"}
+	for section := range appSettingsSections {
+		paths[section] = "/apps/sprout/settings/" + section
+	}
+	// sprout has no routes; kass (the fixture's) has owned routes, so its
+	// pages also reach the metrics reader.
+	for _, app := range []string{"sprout", "kass"} {
+		for name, path := range paths {
+			path = strings.Replace(path, "/apps/sprout", "/apps/"+app, 1)
+			status, _, body := get(t, c, fx.u(path))
+			if status != http.StatusOK {
+				t.Fatalf("%s %s on a bucketless console = %d:\n%s", app, name, status, body)
+			}
+			if want := banners[name]; want != "" {
+				mustContain(t, body, want)
+			}
+		}
+	}
+
+	_, _, pipeBody := get(t, c, fx.u("/apps/sprout/settings/pipeline"))
+	mustContain(t, pipeBody, banners["environments"])
+	mustNotContain(t, pipeBody, `value="save"`, `/apps/sprout/pipeline"`, "template-edge-production")
+
+	_, _, envBody := get(t, c, fx.u("/apps/sprout/settings/environments"))
+	mustContain(t, envBody, "No named environments", "carlos env set --app sprout")
+	mustNotContain(t, envBody, "/settings/environments#after-save", "data-env-form", "data-secret-input", `class="savebar"`)
+
+	f := url.Values{"csrf": {sessionToken(t, fx, c)}, "op": {"add:default"},
+		"add.default.name": {"MODE"}, "add.default.value": {"fast"}}
+	status, _, body := postForm(t, c, fx.u("/apps/sprout/settings/environments"), f)
+	if status != http.StatusConflict {
+		t.Fatalf("env form POST on a bucketless console = %d, want 409:\n%s", status, body)
+	}
+	mustContain(t, body, banners["environments"])
+	mustNotContain(t, body, "MODE", "fast", `class="savebar"`)
+}
+
+// TestNoBucketRoutedAppMetricsPages: the three app pages that read box
+// metrics for an app's owned routes (Overview, Instances, one instance)
+// render on a bucketless console with a cold metrics cache, LoadMetrics
+// answering unavailable rather than listing a nil store (#720 round 2).
+func TestNoBucketRoutedAppMetricsPages(t *testing.T) {
+	fx := newConsoleFixture(t)
+	fx.srv.cfg.Releases = nil
+	c := signInPaul(t, fx)
+	for name, path := range map[string]string{
+		"overview":  "/apps/kass",
+		"instances": "/apps/kass/instances",
+		"instance":  "/apps/kass/instances/kass.carlosapp.dev",
+	} {
+		t.Run(name, func(t *testing.T) {
+			status, _, body := get(t, c, fx.u(path))
+			if status != http.StatusOK {
+				t.Fatalf("%s = %d:\n%s", path, status, body)
+			}
+		})
+	}
 }
 
 func TestEnvFormCSRF(t *testing.T) {

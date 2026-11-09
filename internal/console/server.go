@@ -2632,6 +2632,10 @@ type page struct {
 
 	// The pipeline settings page (pipelinepage.go), GET
 	// /a/{sqid}/apps/{app}/settings/pipeline and POST .../pipeline:
+	// PipelineNoBucket: the console has no deployment bucket, so the
+	// pipeline cannot be read or saved; the section shows the no-bucket
+	// banner and no form (#720).
+	PipelineNoBucket bool
 	// PipelineRows is the current (or mid-edit draft) channel list as
 	// editable form rows, indexed ch.<i>.*; PipelineIsDefault is whether
 	// it's still the untouched one-channel default a fresh app is created
@@ -4480,6 +4484,24 @@ func (s *Server) accountApp(w http.ResponseWriter, r *http.Request) (addr, raw s
 	return addr, raw, acct, role, app, true
 }
 
+// refuseAppNoBucket is the one no-bucket refusal for a browser app action
+// that reads or writes the deployment bucket (#720). A console running
+// without one (Config.Releases nil) has none of the objects such an action
+// touches, so the action is refused with 503 and nothing is read or written.
+//
+// Callers place it after their session, membership (accountApp or appPage)
+// and CSRF gates and before their first store access; at a door that also
+// asks for a fresh passkey, before requireFreshAuth, which needs no store
+// either. It reports whether it refused. TestNoBucketAppPostsRefuse walks
+// every app POST route to hold the rule.
+func (s *Server) refuseAppNoBucket(w http.ResponseWriter, r *http.Request) bool {
+	if s.cfg.Releases != nil {
+		return false
+	}
+	s.renderMessage(w, r, http.StatusServiceUnavailable, "Refused", doorKeyNoBucketMsg)
+	return true
+}
+
 // appPage gates an app page, assembles its platform view, and fills the
 // chrome every app tab shares. Callers add their own tab's data on top.
 func (s *Server) appPage(w http.ResponseWriter, r *http.Request, tab string) (page, *Account, bool) {
@@ -4686,12 +4708,17 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 		}
 		traffic <- &win
 	}()
-	versions, err := Versions(r.Context(), s.cfg.Releases, acct.Sqid, app)
-	if err != nil {
-		log.Printf("console: versions %s: %v", app, err)
-		p.FlashErr = "Could not list this app's releases."
+	// No deployment bucket (#720): no releases to list, and nothing failed.
+	var versions []VersionView
+	if s.cfg.Releases != nil {
+		var err error
+		versions, err = Versions(r.Context(), s.cfg.Releases, acct.Sqid, app)
+		if err != nil {
+			log.Printf("console: versions %s: %v", app, err)
+			p.FlashErr = "Could not list this app's releases."
+		}
+		p.Versions = versions
 	}
-	p.Versions = versions
 	metrics := s.appResourceMetrics(r.Context(), p.Detail, acct)
 	// The Database tile's sizes are best-effort: a slow status read costs the
 	// tile its number (the em-dash), never the page.
@@ -4785,48 +4812,52 @@ func (s *Server) handleAppReleases(w http.ResponseWriter, r *http.Request) {
 	p.ReleaseSummary = assembleReleaseSummary(p.Detail.Channels, p.Detail.Routes, acct.Sqid)
 	p.PromoteChannels = promoteChannelOptions(p.Detail.Channels, p.Detail.Pipeline)
 	p.VersionsPageNum = versionsPageParam(r)
-	versions, newest, more, err := versionsPage(r.Context(), s.cfg.Releases, acct.Sqid, p.AppName, p.VersionsPageNum)
-	if err != nil {
-		log.Printf("console: versions %s: %v", p.AppName, err)
-		p.FlashErr = "Could not list this app's releases."
-	}
-	p.VersionsMore = more
-	p.CanaryVersions = newest
-	// Versions itself never reads ListTags (view.go), and neither does
-	// assembleChannels any more — a full tag sweep thrown away by every
-	// OTHER app-page tab and the account home page's whole app list would
-	// be a needless read on every one of those renders (release versioning
-	// spec, 2026-08-08; view.go's tagByRelease doc comment has the full
-	// story). This tab is the one place that sweep pays for itself: ONE
-	// ListTags read serves the Tags section below (raw records, changelog
-	// and all, capped at tagsCap — ListTags' own semver-descending order),
-	// the Releases table's pill (view.go's tagIndex, the pure fold with no
-	// read of its own), and the Channels table's pill, backfilled onto
-	// Assemble's already-built ChannelView rows since assembleChannels
-	// itself leaves Tag "". A failed read degrades this tab's tag
-	// decoration only; the page still renders.
-	if tags, terr := release.ListTags(r.Context(), s.cfg.Releases, acct.Sqid, p.AppName); terr != nil {
-		log.Printf("console: tags %s: %v", p.AppName, terr)
-	} else {
-		byRelease := tagIndex(tags)
-		for i := range versions {
-			versions[i].Tag = byRelease[versions[i].Version]
+	// No deployment bucket (#720): no versions, tags or retention to read,
+	// and nothing failed, so the tab draws its empty states.
+	if s.cfg.Releases != nil {
+		versions, newest, more, err := versionsPage(r.Context(), s.cfg.Releases, acct.Sqid, p.AppName, p.VersionsPageNum)
+		if err != nil {
+			log.Printf("console: versions %s: %v", p.AppName, err)
+			p.FlashErr = "Could not list this app's releases."
 		}
-		for i := range p.Detail.Channels {
-			p.Detail.Channels[i].Tag = byRelease[p.Detail.Channels[i].Version]
+		p.VersionsMore = more
+		p.CanaryVersions = newest
+		// Versions itself never reads ListTags (view.go), and neither does
+		// assembleChannels any more — a full tag sweep thrown away by every
+		// OTHER app-page tab and the account home page's whole app list would
+		// be a needless read on every one of those renders (release versioning
+		// spec, 2026-08-08; view.go's tagByRelease doc comment has the full
+		// story). This tab is the one place that sweep pays for itself: ONE
+		// ListTags read serves the Tags section below (raw records, changelog
+		// and all, capped at tagsCap — ListTags' own semver-descending order),
+		// the Releases table's pill (view.go's tagIndex, the pure fold with no
+		// read of its own), and the Channels table's pill, backfilled onto
+		// Assemble's already-built ChannelView rows since assembleChannels
+		// itself leaves Tag "". A failed read degrades this tab's tag
+		// decoration only; the page still renders.
+		if tags, terr := release.ListTags(r.Context(), s.cfg.Releases, acct.Sqid, p.AppName); terr != nil {
+			log.Printf("console: tags %s: %v", p.AppName, terr)
+		} else {
+			byRelease := tagIndex(tags)
+			for i := range versions {
+				versions[i].Tag = byRelease[versions[i].Version]
+			}
+			for i := range p.Detail.Channels {
+				p.Detail.Channels[i].Tag = byRelease[p.Detail.Channels[i].Version]
+			}
+			if len(tags) > tagsCap {
+				tags = tags[:tagsCap]
+			}
+			p.Tags = tags
 		}
-		if len(tags) > tagsCap {
-			tags = tags[:tagsCap]
+		p.Versions = versions
+		// Read-only in v1: the policy is set via `carlos releases retention`;
+		// this line just keeps the page honest about why old versions vanish.
+		if ret, err := release.GetRetention(r.Context(), s.cfg.Releases, acct.Sqid, p.AppName); err != nil {
+			log.Printf("console: retention %s: %v", p.AppName, err)
+		} else if ret != nil {
+			p.RetentionKeep = ret.Keep
 		}
-		p.Tags = tags
-	}
-	p.Versions = versions
-	// Read-only in v1: the policy is set via `carlos releases retention`;
-	// this line just keeps the page honest about why old versions vanish.
-	if ret, err := release.GetRetention(r.Context(), s.cfg.Releases, acct.Sqid, p.AppName); err != nil {
-		log.Printf("console: retention %s: %v", p.AppName, err)
-	} else if ret != nil {
-		p.RetentionKeep = ret.Keep
 	}
 	// The "how do I give this a URL" copy — not shared chrome (it's computed
 	// per app page, not carried by appPage), but the same fill the Instances
@@ -5916,6 +5947,9 @@ func (s *Server) handlePromote(w http.ResponseWriter, r *http.Request) {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
 		return
 	}
+	if s.refuseAppNoBucket(w, r) {
+		return
+	}
 	if s.cfg.Key == nil {
 		s.renderMessage(w, r, http.StatusServiceUnavailable, "Promotions disabled",
 			"No signing key on this host — the console is running read-only.")
@@ -6186,6 +6220,9 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
 		return
 	}
+	if s.refuseAppNoBucket(w, r) {
+		return
+	}
 	if s.cfg.Key == nil {
 		s.renderMessage(w, r, http.StatusServiceUnavailable, "Promotions disabled",
 			"No signing key on this host — the console is running read-only.")
@@ -6366,6 +6403,9 @@ func (s *Server) handleProduction(w http.ResponseWriter, r *http.Request) {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
 		return
 	}
+	if s.refuseAppNoBucket(w, r) {
+		return
+	}
 	if s.cfg.Key == nil {
 		s.renderMessage(w, r, http.StatusServiceUnavailable, "Promotions disabled",
 			"No signing key on this host — the console is running read-only.")
@@ -6433,6 +6473,9 @@ func (s *Server) handleFastTrack(w http.ResponseWriter, r *http.Request) {
 	}
 	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+	if s.refuseAppNoBucket(w, r) {
 		return
 	}
 	if s.cfg.Key == nil {
@@ -6677,6 +6720,9 @@ func (s *Server) handleNewCanary(w http.ResponseWriter, r *http.Request) {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
 		return
 	}
+	if s.refuseAppNoBucket(w, r) {
+		return
+	}
 	if s.cfg.Key == nil {
 		s.renderMessage(w, r, http.StatusServiceUnavailable, "Promotions disabled",
 			"No signing key on this host — the console is running read-only.")
@@ -6788,6 +6834,9 @@ func (s *Server) handleNewCanary(w http.ResponseWriter, r *http.Request) {
 // of a transient bucket error sends them at a door that will refuse them.
 // Unreadable therefore renders the neutral form, never the enable step.
 func (s *Server) instanceDomainFor(ctx context.Context, sqid, app string) (domain string, absent bool) {
+	if s.cfg.Releases == nil {
+		return "", false // no bucket (#720): nothing read, so nothing proven absent
+	}
 	m, err := s.instancesManifest(ctx, sqid, app)
 	switch {
 	case err == nil:
@@ -6841,6 +6890,9 @@ func (s *Server) handleRetireCanary(w http.ResponseWriter, r *http.Request) {
 	}
 	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(raw)) != 1 {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+	if s.refuseAppNoBucket(w, r) {
 		return
 	}
 	if s.cfg.Key == nil {

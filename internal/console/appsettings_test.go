@@ -1117,13 +1117,9 @@ func TestSettingsPageShowsChannelFieldWhenOnlyRouteIsPlatform(t *testing.T) {
 // would vanish from Settings.Domains the moment there was no bucket to
 // check the never-shipped rename gate against.
 //
-// This calls assembleSettings directly rather than through the HTTP page:
-// a bucketless console panics inside Assemble itself (assembleChannels,
-// view.go, calls release.Store.List on every app-page tab, Settings
-// included, with no nil guard) — a real, pre-existing gap, but one that
-// reaches every app page and is not Task 5's Settings-only bug. Fixing
-// assembleSettings's own early return is; isolating it here proves that fix
-// without the unit test tripping over the wider, separate one.
+// This calls assembleSettings directly, isolating its own early return.
+// The whole page on a bucketless console is TestNoBucketAppPagesRender
+// (envform_test.go; #720 fixed the app-frame panic it once hit).
 func TestAssembleSettingsListsRoutedDomainsWithoutABucket(t *testing.T) {
 	fx := newConsoleFixture(t)
 	fx.srv.cfg.Releases = nil

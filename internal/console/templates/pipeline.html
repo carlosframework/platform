@@ -14,6 +14,8 @@
 to confirm before a promotion onto it, or an edit to it, lands. One channel needs none of
 this at all — the vocabulary only shows up once you add a second.</p>
 
+{{if .PipelineNoBucket}}<p class="banner error">no deployment bucket on this host — this console cannot read config</p>
+{{else}}
 {{if .PipelineIsDefault}}
 <div class="tiles">
   <form method="post" action="{{.Base}}/apps/{{.AppName}}/pipeline" class="inline">
@@ -58,6 +60,7 @@ from scratch with the row below. Nothing is written until you press Save.</p>
   <button type="submit" name="action" value="add" class="btn-sm">Add channel</button>
   <button type="submit" name="action" value="save" class="btn">Save</button>
 </form>
+{{end}}
 <p class="small">Promoting into a channel with rules follows the order above; <code>-hotfix</code>
 bypasses the order but never the rules. An edit that touches a channel the SAVED pipeline
 already guards with change approvals becomes a proposal here too, at the quorum that channel

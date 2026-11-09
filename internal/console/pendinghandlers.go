@@ -716,6 +716,9 @@ func (s *Server) handlePendingConfirm(w http.ResponseWriter, r *http.Request) {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
 		return
 	}
+	if s.refuseAppNoBucket(w, r) {
+		return
+	}
 	if s.cfg.Key == nil {
 		s.renderMessage(w, r, http.StatusServiceUnavailable, "Confirmations disabled",
 			"No signing key on this host — the console is running read-only.")

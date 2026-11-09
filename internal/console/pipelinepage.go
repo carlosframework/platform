@@ -217,6 +217,12 @@ func (s *Server) writePipeline(ctx context.Context, acct *Account, app string, c
 // same as the rest of the app's settings tab.
 func (s *Server) handlePipelineSettingsPage(w http.ResponseWriter, r *http.Request, p page, acct *Account) {
 	setAppSettingsSection(&p, "pipeline")
+	if s.cfg.Releases == nil {
+		// No bucket (#720): nothing to read and nowhere to save, so no form.
+		p.PipelineNoBucket = true
+		s.render(w, http.StatusOK, "pipeline_settings", p)
+		return
+	}
 	channels := release.DefaultPipelineChannels()
 	if p.Detail.PipelineErr != "" {
 		log.Printf("console: pipeline settings %s/%s: %s", acct.Sqid, p.AppName, p.Detail.PipelineErr)
@@ -266,6 +272,9 @@ func (s *Server) handlePipelineSettingsSave(w http.ResponseWriter, r *http.Reque
 	}
 	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(p.CSRF)) != 1 {
 		s.renderMessage(w, r, http.StatusForbidden, "Refused", "Cross-site request blocked.")
+		return
+	}
+	if s.refuseAppNoBucket(w, r) {
 		return
 	}
 	addr, raw, app := p.Address, p.CSRF, p.AppName
