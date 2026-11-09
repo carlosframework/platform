@@ -107,10 +107,10 @@ console-minted names on their own line.
 |---|---|---|---|
 | FSK-C37 | internal/console/sealkey.go (the message of errFleetNoSecretsKey; Task 5) | <fleet> has no secrets key, so apps placed on it cannot hold secrets. run carlos fleets secrets-key <fleet> <pubkey> with a key from carlos secrets genkey | approved |
 | FSK-C38 | internal/console/sealkey.go (Task 5) | no app called <app> in this account. check the name with carlos apps list | approved |
-| FSK-C39 | internal/console/apiconfig.go (Task 5) | <var> cannot be checked, because the carlos CLI that sealed it did not say which key it used, and <app> is placed on <fleet>. upgrade the carlos CLI and set <var> again | approved |
-| FSK-C40 | internal/console/apiconfig.go (Task 5) | <var> was sealed to a key that <fleet>'s boxes do not hold. unset CARLOS_SECRETS_PUBKEY in your terminal and set <var> again | approved |
-| FSK-C41 | internal/console/apiconfig.go (Task 5) | <var> was sealed to a key that this app's boxes do not hold. unset CARLOS_SECRETS_PUBKEY in your terminal and set <var> again | approved |
-| FSK-C42 | internal/console/apiconfig.go (Task 5) | <var> was sealed in an older format that <fleet>'s boxes do not accept. upgrade the carlos CLI and set <var> again | approved |
+| FSK-C39 | internal/console/configwrite.go (Task 5) | <var> cannot be checked, because the carlos CLI that sealed it did not say which key it used, and <app> is placed on <fleet>. upgrade the carlos CLI and set <var> again | approved |
+| FSK-C40 | internal/console/configwrite.go (Task 5) | <var> was sealed to a key that <fleet>'s boxes do not hold. unset CARLOS_SECRETS_PUBKEY in your terminal and set <var> again | approved |
+| FSK-C41 | internal/console/configwrite.go (Task 5) | <var> was sealed to a key that this app's boxes do not hold. unset CARLOS_SECRETS_PUBKEY in your terminal and set <var> again | approved |
+| FSK-C42 | internal/console/configwrite.go (Task 5) | <var> was sealed in an older format that <fleet>'s boxes do not accept. upgrade the carlos CLI and set <var> again | approved |
 | FSK-C43 | appconfig_cli.go (replaces the no-key refusal in secretsPubKeyAPI; Task 5) | the console serves no secrets key for <app>. if <app> is placed on a fleet, run carlos fleets secrets-key <fleet> <pubkey>. otherwise set CARLOS_SECRETS_PUBKEY in your terminal | approved |
 
 ## Task 6: console-minted credentials
