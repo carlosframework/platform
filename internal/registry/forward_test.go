@@ -657,3 +657,37 @@ func TestForwardCallsOverRemote(t *testing.T) {
 		t.Fatalf("remote DeleteForward left %+v, %v", got, err)
 	}
 }
+
+// TestForwardRowRefusesPagesOff: pages_off is forbidden on a forward row. A
+// row carrying it is not inert, and PutForward over a corrupted row writes it
+// back to zero.
+func TestForwardRowRefusesPagesOff(t *testing.T) {
+	rt := validForward("shop.example.com", "home")
+	if !rt.InertForward() {
+		t.Fatalf("a valid forward row is not inert: %+v", rt)
+	}
+	rt.PagesOff = true
+	if rt.InertForward() {
+		t.Error("InertForward() true with PagesOff set")
+	}
+	if forwardShape["PagesOff"] != "forbidden" {
+		t.Errorf("forwardShape[PagesOff] = %q, want forbidden", forwardShape["PagesOff"])
+	}
+
+	reg := openTestRegistry(t)
+	if err := reg.PutForward(validForward("shop.example.com", "home")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.sql.Exec(`UPDATE routes SET pages_off = 1 WHERE host = ?`, "shop.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := reg.Get("shop.example.com"); err != nil || got == nil || got.InertForward() {
+		t.Fatalf("a forward row with pages_off=1 reads as inert: %+v (%v)", got, err)
+	}
+	if err := reg.PutForward(validForward("shop.example.com", "home")); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := reg.Get("shop.example.com"); err != nil || got == nil || got.PagesOff || !got.InertForward() {
+		t.Fatalf("PutForward left %+v (%v), want pages_off cleared", got, err)
+	}
+}

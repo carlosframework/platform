@@ -5739,6 +5739,36 @@ func (s *apiSession) instanceSetAssets(ctx context.Context, a apiAcct, app, host
 	return out, nil
 }
 
+// instanceSetPages turns one instance's page caching on or off through the
+// console, as instanceSetAssets does for asset copying. A console older than
+// the field answers 400 "nothing to update" to a body of only this key,
+// reported as EPC-5.
+func (s *apiSession) instanceSetPages(ctx context.Context, a apiAcct, app, host string, on bool, messages ...string) (apiInstanceRecord, error) {
+	word := "off"
+	if on {
+		word = "on"
+	}
+	in := struct {
+		Pages   string `json:"pages"`
+		Message string `json:"message,omitempty"`
+	}{word, firstMutationMessage(messages)}
+	status, body, err := s.patchJSON(ctx, apiPath(a, app, "/instances/"+url.PathEscape(host)), in)
+	if err != nil {
+		return apiInstanceRecord{}, err
+	}
+	if status != http.StatusOK {
+		if status == http.StatusBadRequest && strings.Contains(string(body), "nothing to update") {
+			return apiInstanceRecord{}, fmt.Errorf("this console predates `carlos instances set-pages` (deploy a console built from current main)")
+		}
+		return apiInstanceRecord{}, apiErrorFromBody(status, body)
+	}
+	var out apiInstanceRecord
+	if err := json.Unmarshal(body, &out); err != nil {
+		return apiInstanceRecord{}, fmt.Errorf("set-pages: unreadable response: %w", err)
+	}
+	return out, nil
+}
+
 // apiAssetsPurgeResult mirrors the purge door's reply (internal/console
 // handleAPIAssetsPurge): one line per instance, and Complete true only when
 // every write landed.

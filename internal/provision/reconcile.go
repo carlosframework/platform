@@ -585,6 +585,7 @@ func RouteFor(rec Record, dataDir, seed string, nested bool, policy *UpdatePolic
 		Steering:    rec.Steering,
 		AssetsOff:   !rec.AssetsOn(),
 		AssetGen:    rec.AssetGen,
+		PagesOff:    !rec.PagesOn(),
 		Replicas:    replicaSet(rec.Replicas),
 		Replica:     rec.Role == "replica",
 		Gate:        rec.Gate,
@@ -1012,6 +1013,18 @@ func convergeOwned(reg *registry.Registry, existing registry.Route, rec Record, 
 		} else {
 			log.Printf("provision: converged %s assets off %v -> %v, generation %q -> %q",
 				rec.Host, existing.AssetsOff, want, existing.AssetGen, rec.AssetGen)
+		}
+	}
+	// The page-cache opt-out converges from the record, both ways.
+	if want := !rec.PagesOn(); existing.PagesOff != want {
+		if dryRun {
+			log.Printf("provision: dry-run: would converge %s pages off %v -> %v",
+				rec.Host, existing.PagesOff, want)
+		} else if err := reg.SetPages(rec.Host, want); err != nil {
+			log.Printf("provision: converge pages on %s: %v", rec.Host, err)
+			errs = append(errs, fmt.Errorf("converge pages on %s: %w", rec.Host, err))
+		} else {
+			log.Printf("provision: converged %s pages off %v -> %v", rec.Host, existing.PagesOff, want)
 		}
 	}
 	// Replicas CONVERGES, where steering merely repoints: the bucket's value

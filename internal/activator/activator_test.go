@@ -6617,7 +6617,7 @@ func TestChildProcStopKeepsTheControlSocketUpUntilTheChildExits(t *testing.T) {
 	}
 
 	ctlSock := tmpSock(t)
-	ctl, err := edge.ListenControl(ctlSock, "drain.example.com", nil, func(mux *http.ServeMux) {
+	ctl, err := edge.ListenControl(ctlSock, registry.Route{Host: "drain.example.com"}, nil, func(mux *http.ServeMux) {
 		mux.HandleFunc("GET /schedule", func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 		})
@@ -6695,7 +6695,7 @@ func TestChildProcStopKeepsTheControlSocketUpUntilTheChildExits(t *testing.T) {
 func TestChildProcStopClosesTheControlSocketWhenTheChildIsAlreadyGone(t *testing.T) {
 	requireUnixSockets(t)
 	ctlSock := tmpSock(t)
-	ctl, err := edge.ListenControl(ctlSock, "gone.example.com", nil, nil)
+	ctl, err := edge.ListenControl(ctlSock, registry.Route{Host: "gone.example.com"}, nil, nil)
 	if err != nil {
 		t.Fatalf("ListenControl: %v", err)
 	}

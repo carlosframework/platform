@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"strings"
 )
 
 // Key identifies one cached response: which app generation served it, on
@@ -28,4 +29,13 @@ func (k Key) ID() string {
 // AppScope names the app this key belongs to, for per-app accounting.
 func (k Key) AppScope() string {
 	return k.Account + "/" + k.App
+}
+
+// PageGenPrefix starts the Gen of every key the page index owns. Page keys
+// are not tied to an asset generation, so the asset sweep leaves them alone.
+const PageGenPrefix = "page:"
+
+// IsPageKey reports whether k belongs to the page index.
+func IsPageKey(k Key) bool {
+	return strings.HasPrefix(k.Gen, PageGenPrefix)
 }

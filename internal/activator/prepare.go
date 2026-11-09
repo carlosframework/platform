@@ -287,7 +287,7 @@ func (b *ExecBackend) listenControl(rt registry.Route, control, envPath string, 
 			}
 		}
 	}
-	ctl, err := edge.ListenControl(control, rt.Host, b.Cache, mount)
+	ctl, err := edge.ListenControl(control, rt, b.Cache, mount)
 	if err != nil {
 		log.Printf("activator: control listener for %s: %v (continuing without it)", rt.Host, err)
 		return nil

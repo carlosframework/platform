@@ -3,12 +3,15 @@ package assetcache
 import (
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -526,5 +529,126 @@ func TestOpenOverBudgetRefusesFillsUntilBackUnder(t *testing.T) {
 	defer f.Abort()
 	if st := s.Stats(); st.Bytes+st.Reserved > s.cfg.Budget {
 		t.Fatalf("Stats = %+v, want within the budget %d", st, s.cfg.Budget)
+	}
+}
+
+func TestDeleteDropsEntryAndFiles(t *testing.T) {
+	dir := t.TempDir()
+	s := openStore(t, dir)
+	k := testKey("shop", "/a.css")
+	commit(t, s, k, []byte("body"), cssHeader("1"), false)
+	if !s.Delete(k) {
+		t.Fatal("Delete = false for a stored entry")
+	}
+	if _, ok := s.Get(k); ok {
+		t.Fatal("Get hit after Delete")
+	}
+	if got := listDir(t, dir); len(got) != 0 {
+		t.Fatalf("files left after Delete: %v", got)
+	}
+	if s.Delete(k) {
+		t.Fatal("second Delete = true")
+	}
+}
+
+// TestDeleteConcurrentWithGet races Get, Open and Delete on the SAME keys:
+// each round commits every key, then two readers and two deleters per key
+// start together. A hit's body is the committed one or cannot be opened,
+// never other bytes; exactly one Delete per key per round reports an entry;
+// and once every reader has closed, the store holds no entry, no bytes and
+// no file.
+func TestDeleteConcurrentWithGet(t *testing.T) {
+	dir := t.TempDir()
+	s := openStore(t, dir)
+	keys := make([]Key, 4)
+	for i := range keys {
+		keys[i] = testKey("shop", fmt.Sprintf("/f%d.css", i))
+	}
+	const rounds = 50
+	var bad atomic.Value
+	fail := func(msg string) { bad.CompareAndSwap(nil, msg) }
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for round := 0; round < rounds && bad.Load() == nil; round++ {
+			for _, k := range keys {
+				f, err := s.Reserve(k, 4)
+				if err != nil {
+					fail(fmt.Sprintf("round %d: reserve: %v", round, err))
+					return
+				}
+				if _, err := f.Write([]byte("body")); err != nil {
+					fail(fmt.Sprintf("round %d: write: %v", round, err))
+					return
+				}
+				if err := f.Commit(Meta{Header: cssHeader("1"), Lifetime: time.Hour, Expires: testNow.Add(time.Hour)}, false); err != nil {
+					fail(fmt.Sprintf("round %d: commit: %v", round, err))
+					return
+				}
+			}
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			deleted := make([]atomic.Int32, len(keys))
+			for i, k := range keys {
+				for r := 0; r < 2; r++ {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						<-start
+						for n := 0; n < 10; n++ {
+							e, ok := s.Get(k)
+							if !ok {
+								continue
+							}
+							rd, err := e.Open(false)
+							if err != nil {
+								continue // deleted between the Get and the Open
+							}
+							b, err := io.ReadAll(rd)
+							rd.Close()
+							if err != nil || string(b) != "body" {
+								fail(fmt.Sprintf("a hit on %s read %q, %v", k.Path, b, err))
+							}
+						}
+					}()
+				}
+				for d := 0; d < 2; d++ {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						<-start
+						for n := 0; n < 3; n++ {
+							if s.Delete(k) {
+								deleted[i].Add(1)
+							}
+						}
+					}()
+				}
+			}
+			close(start)
+			wg.Wait()
+			for i, k := range keys {
+				if n := deleted[i].Load(); n != 1 {
+					fail(fmt.Sprintf("round %d: %d Deletes of %s reported an entry, want 1", round, n, k.Path))
+				}
+				if _, ok := s.Get(k); ok {
+					fail(fmt.Sprintf("round %d: Get hit %s after its Delete", round, k.Path))
+				}
+			}
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("Get, Open and Delete did not finish within 30s: deadlock")
+	}
+	if msg := bad.Load(); msg != nil {
+		t.Fatal(msg)
+	}
+	if st := s.Stats(); st.Entries != 0 || st.Bytes != 0 || st.Retired != 0 || st.Reserved != 0 {
+		t.Fatalf("after every Delete the store holds %+v", st)
+	}
+	if got := listDir(t, dir); len(got) != 0 {
+		t.Fatalf("files left after every Delete: %v", got)
 	}
 }

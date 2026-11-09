@@ -944,7 +944,7 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 				hosts[host] = h
 			}
 		}
-		assets.manifests.prune(assets.keepBuilds(routes))
+		assets.manifests.Load().prune(assets.keepBuilds(routes))
 		// The home's own catch (For, Declared) answers from the last
 		// settled decision; only a settled pass replaces it.
 		if settled {

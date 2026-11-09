@@ -92,10 +92,17 @@ func (a *Service) CacheGen(host string) (uint64, bool) {
 	return v.(*atomic.Uint64).Load(), true
 }
 
-// noteCurrent records that generation n of host has become current.
-func (a *Service) noteCurrent(host string, n uint64) {
-	v, _ := a.cacheGens.LoadOrStore(host, new(atomic.Uint64))
-	v.(*atomic.Uint64).Store(n)
+// noteCurrent records that e's generation has become current: its number
+// for the cache's generation tag, and the inputs its process was started
+// from for the page cache (inputs.go), published here and never at
+// staging. A process whose inputs are not known withdraws the host's. The
+// caller holds a.mu; the publish takes only the cache's own inputs lock.
+func (a *Service) noteCurrent(e *actEntry) {
+	v, _ := a.cacheGens.LoadOrStore(e.host, new(atomic.Uint64))
+	v.(*atomic.Uint64).Store(e.gen.N)
+	if ip, ok := a.backend.(inputsPublisher); ok {
+		ip.publishLaunchInputs(e.route, e.proc)
+	}
 }
 
 // OnGenRetired registers fn for every generation that stops being current

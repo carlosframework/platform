@@ -228,6 +228,7 @@ var instancesRecordsUsage = `usage: carlos instances create --app <a> --host <h>
        carlos instances set-channel     --app <a> --host <h> --channel <c>
        carlos instances set-environment --app <a> --host <h> --environment <e> [--scope <s>]
        carlos instances set-assets      --app <a> <host> on|off
+       carlos instances set-pages       --app <a> <host> on|off
        carlos instances retry           --app <a> <host>
 ` + updatewords.Text("settings.cli.instances-usage-lines") + `
 

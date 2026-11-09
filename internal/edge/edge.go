@@ -58,6 +58,7 @@ import (
 	"github.com/carlosframework/platform/internal/geo"
 	"github.com/carlosframework/platform/internal/geoip"
 	"github.com/carlosframework/platform/internal/lbhealth"
+	"github.com/carlosframework/platform/internal/pageindex"
 	"github.com/carlosframework/platform/internal/plans"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/ratelimit"
@@ -311,6 +312,20 @@ type Edge struct {
 	// which runs while the tunnel loop may already be serving, hence the
 	// atomic. Once armed it is never set back to nil.
 	assets atomic.Pointer[assetState]
+	// pages, when non-nil, is the home box's page index (pagecache.go),
+	// stored by EnablePageCache. Nil serves no page and stores none; the
+	// page diagnostics still run.
+	pages atomic.Pointer[pageindex.Index]
+	// pageRoutes is every row the last successful Reload read from the
+	// registry, before it left out sidecars, rows that are not ready and
+	// every other row it does not serve; pageRoutesRead says one has. The
+	// page cache's reload hook (applyPageRoutes) judges a departure from it,
+	// never from the live table. Both are guarded by reloadMu.
+	pageRoutes     []registry.Route
+	pageRoutesRead bool
+	// pageHookOnce registers applyPageRoutes with OnReload once, however
+	// often EnablePageCache runs.
+	pageHookOnce sync.Once
 	// gzipOn is the CARLOS_EDGE_GZIP kill switch, read once in New. When
 	// false, ServeHTTP never constructs a gzipWriter and the writer stack is
 	// byte-for-byte what it was before compression existed (compress.go).
@@ -437,6 +452,10 @@ type Edge struct {
 	hooks     *reloadHooks
 	reloadSeq atomic.Uint64
 	watchTick <-chan time.Time
+	// pageMarkSeen is a test seam, nil in production: responseModifier
+	// hands it each response once takePageMark has read it, so a test can
+	// see which proxied requests carried a page mark holder.
+	pageMarkSeen func(*http.Response)
 }
 
 // reloadHooks are Reload's and Watch's test hooks (#471 spec §8.2 case
@@ -641,6 +660,11 @@ func (e *Edge) EnableStatic(store release.Store, pub ed25519.PublicKey, cacheDir
 // existing nil-means-disabled convention for Activator.
 func (e *Edge) EnableCache(cache *Cache) {
 	e.cache = cache
+	// The control socket is handed the Cache, not the Edge: this is how its
+	// purges reach the page index (purgeBridge).
+	if cache != nil {
+		cache.setBridge(e)
+	}
 	// The generation guard (spec §7.2), only with generations on: e.gens is
 	// nil otherwise and the cache stays untagged, exactly as before.
 	if cache != nil && e.gens != nil {
@@ -1466,6 +1490,7 @@ func (e *Edge) Reload() error {
 			}
 		}
 	}
+	e.pageRoutes, e.pageRoutesRead = routes, true
 	e.runReloadHooks()
 	return nil
 }
@@ -2369,6 +2394,19 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !e.planDisabledAdmit(w, r, host, up.route) {
 		return
 	}
+	// Every proxied request to an instance route carries a page mark holder
+	// (pagemark.go), whatever its method: here, once the final upstream is
+	// settled (the login re-resolution, the door's scope), and before every
+	// branch below that proxies (the hop's asset fill, the hold branch, the
+	// upgrade branch, the local asset catch, the activator and the plain
+	// proxy). The response hook records the app's Carlos-Page-Cache in it,
+	// and a marked response never enters the LRU (maybeStore). Every
+	// context below derives from this request's, so the holder rides each
+	// proxied request; a held stream's legs, which may overlap, get one
+	// each (legRequest).
+	if up.route.Kind == "instance" {
+		r = withPageMarkHolder(r)
+	}
 
 	// Observe every route this box serves except the platform's own status
 	// host (not billable, and not a member's app) — wrapping w here, once,
@@ -2540,6 +2578,8 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			defer release()
 			w = &slotWriter{ResponseWriter: w, release: release}
 		}
+		// The page diagnostics (pagerecord.go), as at the LRU point.
+		w = e.pageDiagnostics(r, host, up).wrap(w)
 		e.serveHeld(w, r, up.route, up.proxy)
 		return
 	}
@@ -2577,6 +2617,10 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			defer release()
 			w = &slotWriter{ResponseWriter: w, release: release}
 		}
+		// The page diagnostics (pagerecord.go) for an upgrade answered with a
+		// final status; a 101 passes untouched, and the hijack reaches the
+		// writers beneath through Unwrap.
+		w = e.pageDiagnostics(r, host, up).wrap(w)
 		// The admission (#471 spec §4.4): a tunnel arm's upgrade carries
 		// what this branch admitted it under, and the hub's transport sends
 		// an upgrade down a channel only with it, re-checked against the map
@@ -2660,6 +2704,14 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !e.planThrottleAdmit(w, r, up) {
 		return
 	}
+	// The page cache (pagecache.go): a hit is answered here, after the plan
+	// throttle and before the LRU, the rate limit and the activator, so it
+	// never wakes an instance. page is the request's page state (nil when
+	// the route is not an instance); its writer goes on below.
+	page, pageHit := e.servePage(w, r, host, up)
+	if pageHit {
+		return
+	}
 	// A forward row is never cached here (fleet public routes spec §4.8): the
 	// hub cannot see the fleet edge's gate, so a gated page stored here would
 	// be served without the cookie, and an app's Carlos-Purge stops at its
@@ -2670,9 +2722,13 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// (edge-held streams spec §3.8, r2 P2-7): a hub or hop that stored a
 	// finished stream would replay it instead of connecting the browser to
 	// the edge that holds it.
+	//
+	// An instance opted into the page cache never uses the LRU, in either
+	// direction, whatever this request, the route's eligibility or its inputs
+	// (page cache design §5.3). This is the one place that rule is checked.
 	cacheable := e.cache != nil && (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
 		up.route.Kind != "status" && up.route.Kind != "static" && up.route.ImportGate == "" &&
-		!up.route.IsForward() && !markedRequest(r)
+		!up.route.IsForward() && !markedRequest(r) && !e.pagesOptedIn(up)
 	var key CacheKey
 	if cacheable {
 		key = CacheKey{Host: host, Method: r.Method, Path: r.URL.Path, RawQuery: r.URL.RawQuery}
@@ -2703,6 +2759,11 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer release()
 		w = &slotWriter{ResponseWriter: w, release: release}
 	}
+	// The page writer (pagerecord.go): Carlos-Cache for opted-in and marked
+	// responses, and the recorder of a storable miss, under every branch
+	// below. end publishes or abandons the recording once they return.
+	w = page.wrap(w)
+	defer page.end()
 
 	if up.hibernating {
 		// Wake (or join an in-progress wake) before proxying; the activator
@@ -2711,23 +2772,28 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// The response is always recorded (even when not cacheable, in which
 		// case maybeStore is a no-op on rec.cacheable) so this branch stays a
 		// single shape regardless of method.
+		//
+		// Each writer handed on below is wrapped in assetInformationalScrub
+		// (as hopTo's is), outside the recorder so the recorder's Flush and
+		// Hijack still find the writers beneath it: a 1xx the activator or
+		// the proxy writes loses the client scrub vocabulary on every path.
 		rec := &recordingResponseWriter{ResponseWriter: w, request: r, cacheable: cacheable, genManaged: up.genManaged, maxBody: e.cacheMaxBody()}
-		if e.act.ServeHTTP(rec, r, up.route, up.proxy) {
+		if e.act.ServeHTTP(assetInformationalScrub{rec}, r, up.route, up.proxy) {
 			e.maybeStore(key, rec)
 			return
 		}
-		up.proxy.ServeHTTP(rec, r)
+		up.proxy.ServeHTTP(assetInformationalScrub{rec}, r)
 		e.maybeStore(key, rec)
 		return
 	}
 
 	if cacheable {
 		rec := &recordingResponseWriter{ResponseWriter: w, request: r, cacheable: true, maxBody: e.cacheMaxBody()}
-		up.proxy.ServeHTTP(rec, r)
+		up.proxy.ServeHTTP(assetInformationalScrub{rec}, r)
 		e.maybeStore(key, rec)
 		return
 	}
-	up.proxy.ServeHTTP(w, r)
+	up.proxy.ServeHTTP(assetInformationalScrub{w}, r)
 }
 
 // isUpgradeRequest reports whether r is a protocol-upgrade request (e.g. a
@@ -2906,6 +2972,13 @@ func (e *Edge) cacheMaxBody() int {
 // why.
 func (e *Edge) maybeStore(key CacheKey, rec *recordingResponseWriter) {
 	if e.cache == nil || !rec.cacheable || rec.truncated {
+		return
+	}
+	// A response that opted into the page cache (Carlos-Page-Cache: on, read
+	// by takePageMark) is the page cache's, never this LRU's: its lifetime
+	// may be a year, and it is cleared by the page cache's rules, not by a
+	// five-minute ceiling (page cache design §5.3).
+	if m := pageMarkOf(rec.request); m != nil && m.Marked {
 		return
 	}
 	if rec.status < 200 || rec.status >= 300 {

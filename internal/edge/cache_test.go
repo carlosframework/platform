@@ -6,6 +6,8 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/carlosframework/platform/internal/registry"
 )
 
 func TestCacheGetMissOnEmpty(t *testing.T) {
@@ -541,5 +543,60 @@ func TestCachePurgeURLRemovesAllVaryVariants(t *testing.T) {
 	}
 	if _, ok := c.get(other); !ok {
 		t.Fatal("expected unrelated URL to survive purge")
+	}
+}
+
+// The published inputs table (page cache Task 6): a round trip, an unknown
+// host, an empty publish that withdraws a host's inputs, and the current
+// side's hook, which answers false until it is set.
+func TestCacheProcessInputs(t *testing.T) {
+	c := NewCache(10, 1<<20)
+	if got, ok := c.ProcessInputs("a.example.com"); ok || got != "" {
+		t.Fatalf("unknown host: ProcessInputs = %q, %v; want \"\", false", got, ok)
+	}
+	c.NoteProcessInputs("a.example.com", "in-1")
+	c.NoteProcessInputs("b.example.com", "in-2")
+	if got, ok := c.ProcessInputs("a.example.com"); !ok || got != "in-1" {
+		t.Fatalf("after a publish: ProcessInputs = %q, %v; want in-1", got, ok)
+	}
+	c.NoteProcessInputs("a.example.com", "in-3")
+	if got, ok := c.ProcessInputs("a.example.com"); !ok || got != "in-3" {
+		t.Fatalf("after a second publish: ProcessInputs = %q, %v; want in-3", got, ok)
+	}
+	// A process that became current with unknown inputs withdraws the
+	// host's: nothing it answers may be stored.
+	c.NoteProcessInputs("a.example.com", "")
+	if got, ok := c.ProcessInputs("a.example.com"); ok {
+		t.Fatalf("after an empty publish: ProcessInputs = %q, true; want false", got)
+	}
+	if got, ok := c.ProcessInputs("b.example.com"); !ok || got != "in-2" {
+		t.Fatalf("another host: ProcessInputs = %q, %v; want in-2", got, ok)
+	}
+
+	rt := registry.Route{Host: "a.example.com", Version: "v1"}
+	if got, ok := c.CurrentInputs(rt); ok || got != "" {
+		t.Fatalf("no hook: CurrentInputs = %q, %v; want \"\", false", got, ok)
+	}
+	var asked []string
+	c.SetCurrentInputs(func(r registry.Route) (string, bool) {
+		asked = append(asked, r.Host)
+		return "cur-" + r.Version, r.Version != ""
+	})
+	if got, ok := c.CurrentInputs(rt); !ok || got != "cur-v1" {
+		t.Fatalf("hook set: CurrentInputs = %q, %v; want cur-v1", got, ok)
+	}
+	if _, ok := c.CurrentInputs(registry.Route{Host: "c.example.com"}); ok {
+		t.Fatal("hook's false was answered as known")
+	}
+	if len(asked) != 2 || asked[0] != "a.example.com" {
+		t.Fatalf("the hook was asked for %v", asked)
+	}
+
+	var nilCache *Cache
+	if _, ok := nilCache.ProcessInputs("a.example.com"); ok {
+		t.Fatal("a nil cache answered process inputs")
+	}
+	if _, ok := nilCache.CurrentInputs(rt); ok {
+		t.Fatal("a nil cache answered current inputs")
 	}
 }

@@ -410,6 +410,18 @@ func (s *Store) drop(e *entry) bool {
 	return true
 }
 
+// Delete drops the entry stored for k and reports whether there was one. It
+// takes s.mu only to find the entry, then lets drop do the work without it.
+func (s *Store) Delete(k Key) bool {
+	s.mu.Lock()
+	e := s.entries[k.ID()]
+	s.mu.Unlock()
+	if e == nil || e.meta.Key != k {
+		return false
+	}
+	return s.drop(e)
+}
+
 // Entry is a cache hit: the metadata as stored, and the means to open its
 // bodies. Its Header is the caller's own copy.
 type Entry struct {

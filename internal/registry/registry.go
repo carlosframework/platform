@@ -125,6 +125,13 @@ type Route struct {
 	// provision.Record.AssetGen. IN Fingerprint, folded in only when set,
 	// for AssetsOff's reason.
 	AssetGen string
+	// PagesOff is the instance's page-cache opt-out (edge page cache design):
+	// true means the home box publishes no page index for this host.
+	// Inverted from the record's Pages *bool so the zero value is the
+	// default, on. Converged from provision.Record.Pages by RouteFor and
+	// convergeOwned through SetPages. IN Fingerprint and SnapshotFingerprint,
+	// folded in only when set, for AssetsOff's reason.
+	PagesOff bool
 
 	LastError string
 	// Stateless projects the serving generation mode; it never authorizes a launch.
@@ -746,6 +753,7 @@ var routeAddedColumns = []addedColumn{
 	{Name: "rate_limit", Type: "TEXT", Default: "''"},
 	{Name: "assets_off", Type: "INTEGER", Default: "0"},
 	{Name: "asset_gen", Type: "TEXT", Default: "''"},
+	{Name: "pages_off", Type: "INTEGER", Default: "0"},
 	{Name: "incarnation", Type: "INTEGER", Default: "0"},
 	{Name: "serving_seq", Type: "INTEGER", Default: "0"},
 	// The app policy's converge (#328, #329; Route.EgressAllow): '' = none.
@@ -1108,11 +1116,11 @@ dns_checked_at, cert_expires_at, account, environment, caps, tunnel,
 provisioned, seed, unit, fleet_box, addrs, health, steering, gate, created_at,
 args, idle_seconds, max_run_seconds, replicas, replica, claim_incarnation, claim_stamp, claim_owner, claim_row_id, hold_op,
 good_version, good_digest, good_demand, serving_version, update_settings, build_state,
-seed_source, import_gate, runtime, rate_limit, assets_off, asset_gen, incarnation, serving_seq,
+seed_source, import_gate, runtime, rate_limit, assets_off, asset_gen, pages_off, incarnation, serving_seq,
 egress_allow, size, policy_expires_at, ha, fleet_assigned, fleet_moved, fleet_label, stateless, fleet_boxes, copies, replica_revision, replica_incarnation, demo_id, demo_host, demo_lifetime, demo_expires_at`
 
 // routeColCount is the number of names in routeCols.
-const routeColCount = 77
+const routeColCount = 78
 
 // placeholders is n comma-joined bind parameters.
 func placeholders(n int) string {
@@ -1121,7 +1129,7 @@ func placeholders(n int) string {
 
 func scanRoute(scan func(...any) error) (Route, error) {
 	var t Route
-	var hib, can, sn, plat, prov, rep, assetsOff, ha, moved, stateless int
+	var hib, can, sn, plat, prov, rep, assetsOff, pagesOff, ha, moved, stateless int
 	err := scan(&t.Host, &t.Slug, &t.Kind, &t.Socket, &t.Addr, &t.Status,
 		&t.LastError, &t.DBPath, &t.Version, &t.PrevVersion, &t.App, &t.Pool,
 		&t.Region, &t.Channel, &hib, &can, &t.Replication, &t.NextDue, &t.Backing,
@@ -1130,12 +1138,13 @@ func scanRoute(scan func(...any) error) (Route, error) {
 		&t.Addrs, &t.Health, &t.Steering, &t.Gate, &t.CreatedAt,
 		&t.Args, &t.IdleSeconds, &t.MaxRunSeconds, &t.Replicas, &rep, &t.ClaimIncarnation, &t.ClaimStamp, &t.ClaimOwner, &t.ClaimRowID, &t.HoldOp,
 		&t.GoodVersion, &t.GoodDigest, &t.GoodDemand, &t.ServingVersion, &t.UpdateSettings, &t.BuildState,
-		&t.SeedSource, &t.ImportGate, &t.Runtime, &t.RateLimit, &assetsOff, &t.AssetGen, &t.Incarnation, &t.ServingSeq,
+		&t.SeedSource, &t.ImportGate, &t.Runtime, &t.RateLimit, &assetsOff, &t.AssetGen, &pagesOff, &t.Incarnation, &t.ServingSeq,
 		&t.EgressAllow, &t.Size, &t.PolicyExpiresAt, &ha, &t.Assigned, &moved, &t.FleetLabel, &stateless, &t.FleetBoxes, &t.Copies, &t.ReplicaRevision, &t.ReplicaIncarnation, &t.DemoID, &t.DemoHost, &t.DemoLifetime, &t.DemoExpiresAt)
 	t.Stateless = stateless != 0
 	t.HA = ha != 0
 	t.Moved = moved != 0
 	t.AssetsOff = assetsOff != 0
+	t.PagesOff = pagesOff != 0
 	t.Hibernate = hib != 0
 	t.Canary = can != 0
 	t.StatusNamed = sn != 0
@@ -1621,6 +1630,8 @@ ON CONFLICT(host) DO UPDATE SET
     WHEN excluded.asset_gen = '' THEN routes.assets_off ELSE excluded.assets_off END,
   asset_gen=CASE WHEN `+tenantChangedSQL+` THEN excluded.asset_gen
     WHEN excluded.asset_gen = '' THEN routes.asset_gen ELSE excluded.asset_gen END,
+  pages_off=CASE WHEN `+tenantChangedSQL+` THEN excluded.pages_off
+    ELSE routes.pages_off END,
   incarnation=routes.incarnation, serving_seq=routes.serving_seq,
   egress_allow=CASE WHEN `+tenantChangedSQL+` THEN excluded.egress_allow
     WHEN excluded.egress_allow = '' THEN routes.egress_allow ELSE excluded.egress_allow END,
@@ -1705,7 +1716,7 @@ func routeArgs(t Route) []any {
 		t.Steering, t.Gate, t.CreatedAt, t.Args, t.IdleSeconds, t.MaxRunSeconds,
 		t.Replicas, b2iDB(t.Replica), t.ClaimIncarnation, t.ClaimStamp, t.ClaimOwner, t.ClaimRowID, t.HoldOp,
 		t.GoodVersion, t.GoodDigest, t.GoodDemand, t.ServingVersion, t.UpdateSettings, t.BuildState,
-		t.SeedSource, t.ImportGate, t.Runtime, t.RateLimit, b2iDB(t.AssetsOff), t.AssetGen, t.Incarnation, t.ServingSeq,
+		t.SeedSource, t.ImportGate, t.Runtime, t.RateLimit, b2iDB(t.AssetsOff), t.AssetGen, b2iDB(t.PagesOff), t.Incarnation, t.ServingSeq,
 		t.EgressAllow, t.Size, t.PolicyExpiresAt, b2iDB(t.HA), t.Assigned, b2iDB(t.Moved), t.FleetLabel, b2iDB(t.Stateless), t.FleetBoxes, t.Copies, t.ReplicaRevision, t.ReplicaIncarnation, t.DemoID, t.DemoHost, t.DemoLifetime, t.DemoExpiresAt,
 	}
 }
@@ -2524,6 +2535,30 @@ func (r *Registry) SetAssets(host string, off bool, gen string) error {
 	}
 
 	res, err := r.sql.Exec(`UPDATE routes SET assets_off = ?, asset_gen = ? WHERE host = ? AND kind <> 'forward'`, b2iDB(off), gen, host)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return noRoute(r.sql, host)
+	}
+	return nil
+}
+
+// SetPages converges a route's page-cache opt-out as one narrow UPDATE: off
+// true means the home box publishes no page index for the host. It moves in
+// both directions, down to false too. Errors on an unmatched host, like
+// SetAssets.
+func (r *Registry) SetPages(host string, off bool) error {
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetPages", Host: host, PagesOff: off}, nil)
+		return err
+	}
+
+	res, err := r.sql.Exec(`UPDATE routes SET pages_off = ? WHERE host = ? AND kind <> 'forward'`, b2iDB(off), host)
 	if err != nil {
 		return err
 	}
@@ -3970,7 +4005,7 @@ func (r *Registry) Fingerprint() (string, error) {
 SELECT rowid, status, socket, addr, version, hibernate, channel, backing, tunnel,
        db_path, region, fleet_box, addrs, health, gate, hold_op, import_gate, rate_limit,
        claim_incarnation, claim_stamp, claim_owner, claim_row_id,
-       assets_off, asset_gen, incarnation, serving_seq,
+       assets_off, asset_gen, pages_off, incarnation, serving_seq,
        host, kind, account, app, platform, fleet_label, stateless, fleet_boxes, copies, replica_revision, replica_incarnation, demo_id, demo_host, demo_lifetime, demo_expires_at,
        ` + fingerprintForwardInert + `
 FROM routes ORDER BY rowid`)
@@ -3981,7 +4016,7 @@ FROM routes ORDER BY rowid`)
 	h := sha256.New()
 	n := 0
 	for rows.Next() {
-		var rowid, hibernate, assetsOff, platform, forwardInert, stateless int64
+		var rowid, hibernate, assetsOff, pagesOff, platform, forwardInert, stateless int64
 		var fleetBoxes, replicaIncarnation string
 		var copies int
 		var replicaRevision uint64
@@ -3994,7 +4029,7 @@ FROM routes ORDER BY rowid`)
 		if err := rows.Scan(&rowid, &status, &socket, &addr, &version, &hibernate,
 			&channel, &backing, &tunnel, &dbPath, &region, &fleetBox, &addrs, &health, &gate, &holdOp, &importGate, &rateLimit,
 			&claim.ClaimIncarnation, &claim.ClaimStamp, &claim.ClaimOwner, &claim.ClaimRowID,
-			&assetsOff, &assetGen, &pair.Incarnation, &pair.ServingSeq,
+			&assetsOff, &assetGen, &pagesOff, &pair.Incarnation, &pair.ServingSeq,
 			&host, &kind, &account, &app, &platform, &fleetLabel, &stateless, &fleetBoxes, &copies, &replicaRevision, &replicaIncarnation, &demoID, &demoHost, &demoLifetime, &demoExpiresAt, &forwardInert); err != nil {
 			return "", err
 		}
@@ -4059,6 +4094,10 @@ FROM routes ORDER BY rowid`)
 		// set either digests as it did before the columns existed.
 		if assetsOff != 0 {
 			fmt.Fprint(h, "\x1fassets_off=1")
+		}
+		// pages_off follows the same rule, for the same reason.
+		if pagesOff != 0 {
+			fmt.Fprint(h, "\x1fpages_off=1")
 		}
 		if assetGen != "" {
 			fmt.Fprintf(h, "\x1fasset_gen=%q", assetGen)
@@ -4407,9 +4446,9 @@ func (r *Registry) SnapshotFingerprint() (string, error) {
 			// assets_off and asset_gen follow the same rule: a registry that
 			// never set either digests exactly as it did before the columns
 			// existed, so upgrading does not force a snapshot on every box.
-			if cols[i] == "assets_off" {
+			if cols[i] == "assets_off" || cols[i] == "pages_off" {
 				if v.Valid && v.String != "" && v.String != "0" {
-					fmt.Fprintf(h, "assets_off=%s\x1f", v.String)
+					fmt.Fprintf(h, "%s=%s\x1f", cols[i], v.String)
 				}
 				continue
 			}

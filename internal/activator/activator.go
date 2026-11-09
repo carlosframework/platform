@@ -2242,7 +2242,7 @@ func (a *Service) wake(e *actEntry) {
 		// transitions below can stop it (Plan 3 Task 8, C7).
 		a.installProcLocked(e, w.rep, w.proc, g)
 		if e.gen.N != 0 {
-			a.noteCurrent(e.host, e.gen.N)
+			a.noteCurrent(e)
 		}
 		// An instance's current generation is in the generations file from
 		// here (spec §8.5). A worker's build was published at its install.

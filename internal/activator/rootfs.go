@@ -423,6 +423,10 @@ func (b *ExecBackend) spawnRootfs(ctx context.Context, rt registry.Route, sock s
 	// layer, kept on the handle as spawnUnitFrom keeps them (merge ruling
 	// M3, instance-key ruling 29).
 	up.launchEnv, up.launchKeyLayer = maps.Clone(fileEnv), keyLayer
+	// The page cache's launch inputs (inputs.go): the image's version and
+	// the env this spawn read, before the agent-owned and rootfs
+	// variables. Published when the generation becomes current.
+	up.inputs = launchInputs(id.Version, fileEnv)
 	if b.Cache != nil {
 		if n := b.Cache.PurgeHost(rt.Host); n > 0 {
 			log.Printf("activator: purged %d cached response(s) for %s on spawn", n, rt.Host)

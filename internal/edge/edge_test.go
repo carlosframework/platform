@@ -1410,7 +1410,7 @@ func TestCacheBeforeWakeFullCycleOverPurgeSocket(t *testing.T) {
 	// The control socket the activator would create for this instance and
 	// hand it as CARLOS_CONTROL_SOCKET.
 	controlSocket := filepath.Join(t.TempDir(), "instance.sock.control")
-	pl, err := ListenPurge(controlSocket, "sock-cycle.example.com", cache)
+	pl, err := ListenPurge(controlSocket, registry.Route{Host: "sock-cycle.example.com"}, cache)
 	if err != nil {
 		if errors.Is(err, syscall.EPERM) || strings.Contains(err.Error(), "operation not permitted") {
 			t.Skipf("unix-socket listeners not permitted in this environment: %v", err)

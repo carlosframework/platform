@@ -696,7 +696,7 @@ func TestALiveExecGateGatesTheFlatLiveLinkSpawn(t *testing.T) {
 		// Root repoints at held v2 after the gate has been asked about v1 and
 		// before the exec.
 		b.launchHook = onCall(1, func() { repointLive(t, b, rt.Host, v2) })
-		p, ver, err := b.spawnChildFrom(context.Background(), rt, rt.Socket, 0, "", cgroup.Limit{})
+		p, ver, err := b.spawnChildFrom(context.Background(), rt, rt.Socket, 0, "", "", cgroup.Limit{})
 		if err != nil {
 			t.Fatalf("spawn = %v", err)
 		}
@@ -713,7 +713,7 @@ func TestALiveExecGateGatesTheFlatLiveLinkSpawn(t *testing.T) {
 		repointLive(t, b, rt.Host, v2)
 		g := &liveGate{refuse: map[string]bool{"v2": true}}
 		b.LiveExecGate = g.gate
-		p, _, err := b.spawnChildFrom(context.Background(), rt, rt.Socket, 0, "", cgroup.Limit{})
+		p, _, err := b.spawnChildFrom(context.Background(), rt, rt.Socket, 0, "", "", cgroup.Limit{})
 		if p != nil {
 			_ = p.Stop(context.Background())
 		}
@@ -733,7 +733,7 @@ func TestALiveExecGateGatesTheFlatLiveLinkSpawn(t *testing.T) {
 	})
 	t.Run("no gate is today's spawn", func(t *testing.T) {
 		b, rt, _, _, out := flatLiveFixture(t)
-		p, ver, err := b.spawnChildFrom(context.Background(), rt, rt.Socket, 0, "", cgroup.Limit{})
+		p, ver, err := b.spawnChildFrom(context.Background(), rt, rt.Socket, 0, "", "", cgroup.Limit{})
 		if err != nil {
 			t.Fatalf("spawn = %v", err)
 		}

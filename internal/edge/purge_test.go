@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/carlosframework/platform/internal/registry"
 )
 
 func dialPurgeSocket(t *testing.T, socketPath string) *http.Client {
@@ -31,7 +33,7 @@ func TestListenPurgeRemovesCachedEntry(t *testing.T) {
 		StatusCode: 200, Header: http.Header{}, Body: []byte("hi"), StoredAt: time.Now(), TTL: time.Minute,
 	})
 
-	pl, err := ListenPurge(sock, "a.example", cache)
+	pl, err := ListenPurge(sock, registry.Route{Host: "a.example"}, cache)
 	if err != nil {
 		t.Fatalf("ListenPurge: %v", err)
 	}
@@ -61,7 +63,7 @@ func TestListenPurgeCannotAffectAnotherHost(t *testing.T) {
 		StatusCode: 200, Header: http.Header{}, Body: []byte("hi"), StoredAt: time.Now(), TTL: time.Minute,
 	})
 
-	pl, err := ListenPurge(sock, "a.example", cache) // bound to a.example, not other.example
+	pl, err := ListenPurge(sock, registry.Route{Host: "a.example"}, cache) // bound to a.example, not other.example
 	if err != nil {
 		t.Fatalf("ListenPurge: %v", err)
 	}
@@ -80,7 +82,7 @@ func TestListenPurgeCannotAffectAnotherHost(t *testing.T) {
 func TestListenPurgeSocketFileIsOwnerOnly(t *testing.T) {
 	dir := t.TempDir()
 	sock := filepath.Join(dir, "instance.sock")
-	pl, err := ListenPurge(sock, "a.example", NewCache(10, 1<<20))
+	pl, err := ListenPurge(sock, registry.Route{Host: "a.example"}, NewCache(10, 1<<20))
 	if err != nil {
 		t.Fatalf("ListenPurge: %v", err)
 	}
@@ -109,7 +111,7 @@ func TestListenPurgeSocketFileIsOwnerOnly(t *testing.T) {
 func TestListenPurgeCloseImmediatelyAfterOpenRemovesSocketFile(t *testing.T) {
 	dir := shortPurgeSocketDir(t)
 	sock := filepath.Join(dir, "instance.sock")
-	pl, err := ListenPurge(sock, "a.example", NewCache(10, 1<<20))
+	pl, err := ListenPurge(sock, registry.Route{Host: "a.example"}, NewCache(10, 1<<20))
 	if err != nil {
 		t.Fatalf("ListenPurge: %v", err)
 	}
@@ -139,7 +141,7 @@ func TestListenPurgeCloseRefusesRequestsOnAlreadyEstablishedConnections(t *testi
 		StatusCode: 200, Header: http.Header{}, Body: []byte("hi"), StoredAt: time.Now(), TTL: time.Minute,
 	})
 
-	pl, err := ListenPurge(sock, "a.example", cache)
+	pl, err := ListenPurge(sock, registry.Route{Host: "a.example"}, cache)
 	if err != nil {
 		t.Fatalf("ListenPurge: %v", err)
 	}
@@ -177,7 +179,7 @@ func TestListenPurgeRemovesStaleSocketFile(t *testing.T) {
 	if err := os.WriteFile(sock, []byte("stale"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	pl, err := ListenPurge(sock, "a.example", NewCache(10, 1<<20))
+	pl, err := ListenPurge(sock, registry.Route{Host: "a.example"}, NewCache(10, 1<<20))
 	if err != nil {
 		t.Fatalf("ListenPurge should clean up a stale socket file, got: %v", err)
 	}
@@ -200,7 +202,7 @@ func TestListenPurgeStarPurgesTheWholeHost(t *testing.T) {
 	mine := []CacheKey{put("a.example", "/one", ""), put("a.example", "/two", "q=1")}
 	other := put("other.example", "/one", "")
 
-	pl, err := ListenPurge(sock, "a.example", cache)
+	pl, err := ListenPurge(sock, registry.Route{Host: "a.example"}, cache)
 	if err != nil {
 		t.Fatalf("ListenPurge: %v", err)
 	}
@@ -236,7 +238,7 @@ func TestListenPurgeStarWithAQueryIsRefused(t *testing.T) {
 		StatusCode: 200, Header: http.Header{}, Body: []byte("hi"), StoredAt: time.Now(), TTL: time.Minute,
 	})
 
-	pl, err := ListenPurge(sock, "a.example", cache)
+	pl, err := ListenPurge(sock, registry.Route{Host: "a.example"}, cache)
 	if err != nil {
 		t.Fatalf("ListenPurge: %v", err)
 	}

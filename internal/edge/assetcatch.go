@@ -897,7 +897,7 @@ func (fw *assetFillWriter) finish(brokeOff bool) (*assetcache.Entry, error) {
 	if teeBody && len(trailers) > 0 {
 		h := fw.w.Header()
 		for k, vs := range trailers {
-			if vs != nil && !isAssetVocabulary(strings.TrimPrefix(k, http.TrailerPrefix)) {
+			if vs != nil && !isClientScrubVocabulary(strings.TrimPrefix(k, http.TrailerPrefix)) {
 				h[k] = vs
 			}
 		}
@@ -960,14 +960,21 @@ func assetTrailers(snap, final http.Header) http.Header {
 	return t
 }
 
-// assetVocabulary is the asset cache's header vocabulary: the fill,
-// acknowledgement and expiry headers and Carlos-Cache are the platform's to
-// set, never the app's (§5.3).
-var assetVocabulary = []string{assetFillHeader, assetAckHeader, assetExpiresHeader, assetCacheHeader}
+// clientScrubVocabulary is the client boundary's one header list: names the
+// platform sets or reads, never the app's to send a visitor. The asset
+// cache's fill, acknowledgement and expiry headers and Carlos-Cache (§5.3),
+// and the page cache's marker, Carlos-Page-Cache (page cache design §4.1),
+// which this edge reads (takePageMark) and never passes on. Every scrub
+// iterates this list, keeping only what an explicit keep set names
+// (stripVocabularyExcept); none keeps a list of its own. A new entry is
+// scrubbed everywhere at once, and scrub_guard_test.go fails on a scrub
+// that names one by itself.
+var clientScrubVocabulary = []string{assetFillHeader, assetAckHeader, assetExpiresHeader, assetCacheHeader, pageCacheHeader}
 
-// isAssetVocabulary reports whether name is one of assetVocabulary.
-func isAssetVocabulary(name string) bool {
-	for _, v := range assetVocabulary {
+// isClientScrubVocabulary reports whether name is one of
+// clientScrubVocabulary.
+func isClientScrubVocabulary(name string) bool {
+	for _, v := range clientScrubVocabulary {
 		if strings.EqualFold(strings.TrimSpace(name), v) {
 			return true
 		}
@@ -975,32 +982,45 @@ func isAssetVocabulary(name string) bool {
 	return false
 }
 
-// stripAssetResponseHeaders deletes the asset cache's vocabulary from an
-// app's response headers.
-func stripAssetResponseHeaders(h http.Header) {
-	for _, v := range assetVocabulary {
-		h.Del(v)
+// stripVocabularyExcept deletes every clientScrubVocabulary entry from h
+// except those keep names.
+func stripVocabularyExcept(h http.Header, keep map[string]bool) {
+	for _, v := range clientScrubVocabulary {
+		if !keep[v] {
+			h.Del(v)
+		}
 	}
 }
 
-// stripAssetTrailers keeps the vocabulary out of an app's trailers, announced
-// or not. A ModifyResponse hook sees only the announced names (keys of
-// resp.Trailer without values), from which httputil.ReverseProxy builds the
-// Trailer header it sends on; the values, and any unannounced trailer, land
-// in resp.Trailer at EOF, and the proxy copies them out after closing the
-// body. So the names go now and the values when the body closes. A 101
-// keeps its body untouched: httputil needs it to be the raw connection.
+// backhaulFillKeep is what a far edge's own fill keeps on the home's
+// response for fillFromHome: the acknowledgement and the expiry.
+var backhaulFillKeep = map[string]bool{assetAckHeader: true, assetExpiresHeader: true}
+
+// fillVocabularyKeep is what stripAssetFillVocabulary keeps: Carlos-Cache,
+// which this edge set.
+var fillVocabularyKeep = map[string]bool{assetCacheHeader: true}
+
+// stripAssetResponseHeaders deletes the client scrub vocabulary from an
+// app's response headers.
+func stripAssetResponseHeaders(h http.Header) {
+	stripVocabularyExcept(h, nil)
+}
+
+// stripAssetTrailers keeps the client scrub vocabulary out of an app's
+// trailers, announced or not. A ModifyResponse hook sees only the announced
+// names (keys of resp.Trailer without values), from which
+// httputil.ReverseProxy builds the Trailer header it sends on; the values,
+// and any unannounced trailer, land in resp.Trailer at EOF, and the proxy
+// copies them out after closing the body. So the names go now and the
+// values when the body closes. A 101 keeps its body untouched: httputil
+// needs it to be the raw connection.
 func stripAssetTrailers(resp *http.Response) {
-	for _, v := range assetVocabulary {
-		resp.Trailer.Del(v)
-	}
+	stripVocabularyExcept(resp.Trailer, nil)
 	if resp.StatusCode == http.StatusSwitchingProtocols || resp.Body == nil {
 		return
 	}
 	resp.Body = &trailerCookieBody{ReadCloser: resp.Body, close: func() {
-		for _, v := range assetVocabulary {
-			resp.Trailer.Del(v)
-		}
+		stripVocabularyExcept(resp.Trailer, nil)
 	}}
 }
 
@@ -1341,31 +1361,29 @@ func (e *Edge) farForward(w http.ResponseWriter, r *http.Request, host string) {
 	}
 }
 
-// stripAssetFillVocabulary deletes a far fill's assertion, acknowledgement
-// and expiry from the header map about to be written to the client, once
-// fillFromHome has read them (backhaulProxy keeps the acknowledgement and
-// expiry on a fill's response for exactly that). Carlos-Cache, set by this
-// edge, stays.
+// stripAssetFillVocabulary deletes the client scrub vocabulary from a far
+// fill's header map about to be written to the client, once fillFromHome
+// has read the acknowledgement and expiry (backhaulProxy keeps them on a
+// fill's response for exactly that). Carlos-Cache, set by this edge, stays
+// (fillVocabularyKeep).
 func stripAssetFillVocabulary(h http.Header) {
-	h.Del(assetFillHeader)
-	h.Del(assetAckHeader)
-	h.Del(assetExpiresHeader)
+	stripVocabularyExcept(h, fillVocabularyKeep)
 }
 
 // scrubBackhaulResponse is the client boundary of every backhauled response
-// (backhaulProxy's ModifyResponse): the asset cache's vocabulary comes off
+// (backhaulProxy's ModifyResponse): the client scrub vocabulary comes off
 // its headers and its trailers, announced or not, whatever version the home
 // box runs, so an app's own values never reach a client through a hop
-// (design §5.3). Carlos-Cache goes too: the far edge sets its own on what it
-// catches. A far edge's own fill (assetFill) keeps the acknowledgement and
-// expiry headers for fillFromHome, which verifies and then deletes them.
+// (design §5.3), Carlos-Page-Cache from an older home among them.
+// Carlos-Cache goes too: the far edge sets its own on what it catches. A far
+// edge's own fill (assetFill) keeps the acknowledgement and expiry headers
+// (backhaulFillKeep) for fillFromHome, which verifies and then deletes them.
 func scrubBackhaulResponse(resp *http.Response, assetFill bool) {
-	resp.Header.Del(assetFillHeader)
-	resp.Header.Del(assetCacheHeader)
-	if !assetFill {
-		resp.Header.Del(assetAckHeader)
-		resp.Header.Del(assetExpiresHeader)
+	var keep map[string]bool
+	if assetFill {
+		keep = backhaulFillKeep
 	}
+	stripVocabularyExcept(resp.Header, keep)
 	stripAssetTrailers(resp)
 }
 

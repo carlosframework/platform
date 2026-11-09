@@ -401,8 +401,8 @@ const (
 	heldLegEnd
 )
 
-// heldLegMsg is what a leg's reader hands the task. attr is set on the
-// head.
+// heldLegMsg is what a leg's reader hands the task. attr and mark are set
+// on the head.
 type heldLegMsg struct {
 	run    *heldLegRun
 	kind   heldLegMsgKind
@@ -410,6 +410,7 @@ type heldLegMsg struct {
 	header http.Header
 	sse    bool
 	attr   heldLegAttr
+	mark   pageMark // what the leg's own holder said of its head
 	block  sseBlock
 	chunk  []byte
 	err    error
@@ -606,7 +607,7 @@ func (t *heldTask) openLeg(leg HeldLeg, exempt bool) {
 	t.leg, t.lastLegStart = run, run.start
 	req, out := t.legRequest(ctx)
 	pr, pw := io.Pipe()
-	lw := &heldLegWriter{hdr: make(http.Header), headC: make(chan heldLegHeadMsg, 1), pw: pw, out: out}
+	lw := &heldLegWriter{hdr: make(http.Header), headC: make(chan heldLegHeadMsg, 1), pw: pw, out: out, mark: pageMarkOf(req)}
 	proxy := t.proxy
 	go func() {
 		defer lw.finish()
@@ -633,6 +634,13 @@ func (t *heldTask) legRequest(ctx context.Context) (*http.Request, *outcome) {
 	req.Body, req.GetBody, req.ContentLength = http.NoBody, nil, 0
 	req.URL.RawQuery, _ = stripHoldMarker(t.r.URL.RawQuery)
 	req.RequestURI = req.URL.RequestURI()
+	// Each leg gets its own page mark holder (pagemark.go). Its context
+	// derives from the browser request's, which carries one from ServeHTTP;
+	// sharing that one would let a retired leg, still finishing, write the
+	// holder its replacement is writing.
+	if t.rt.Kind == "instance" {
+		req = withPageMarkHolder(req)
+	}
 	removeHeldHopHeaders(req.Header)
 	req.Header.Del("X-Carlos-Sidecar")
 	req.Header.Set("Accept-Encoding", "identity")
@@ -687,7 +695,7 @@ func (t *heldTask) onLeg(m heldLegMsg) (heldCloseReason, bool) {
 		}
 		switch {
 		case m.sse:
-			if err := t.writeFirstHead(http.StatusOK, m.header, true); err != nil {
+			if err := t.writeFirstHead(http.StatusOK, m.header, true, m.mark); err != nil {
 				return heldCloseWriteFailed, true
 			}
 		case m.status >= 300 && m.status < 400:
@@ -703,7 +711,7 @@ func (t *heldTask) onLeg(m heldLegMsg) (heldCloseReason, bool) {
 			}
 			return heldCloseBadGateway, true
 		default:
-			if err := t.writeFirstHead(m.status, m.header, false); err != nil {
+			if err := t.writeFirstHead(m.status, m.header, false, m.mark); err != nil {
 				return heldCloseWriteFailed, true
 			}
 			t.passThrough = true
@@ -800,8 +808,13 @@ func (t *heldTask) commit() error {
 
 // writeFirstHead writes the first leg's status and headers as the
 // browser's. For an event stream the framing headers go and Cache-Control
-// is no-store (§3.3 step 3).
-func (t *heldTask) writeFirstHead(status int, src http.Header, sse bool) error {
+// is no-store (§3.3 step 3). The leg's page mark becomes the browser
+// request's (pagemark.go): this head is the response the browser gets, so
+// the page diagnostics see the app's marker on it.
+func (t *heldTask) writeFirstHead(status int, src http.Header, sse bool, mark pageMark) error {
+	if m := pageMarkOf(t.r); m != nil {
+		*m = mark
+	}
 	h := src.Clone()
 	removeHeldHopHeaders(h)
 	// No first-leg answer redirects the browser (§3.3 step 3).
@@ -904,6 +917,7 @@ type heldLegHeadMsg struct {
 	status int
 	header http.Header
 	attr   heldLegAttr
+	mark   pageMark
 }
 
 // heldLegWriter is the response writer a leg's proxy run writes into: it
@@ -916,6 +930,7 @@ type heldLegWriter struct {
 	headC chan heldLegHeadMsg
 	pw    *io.PipeWriter
 	out   *outcome
+	mark  *pageMark // the leg request's holder; nil off an instance route
 }
 
 // attr reads the leg's outcome, on the proxy goroutine that writes it.
@@ -933,7 +948,11 @@ func (lw *heldLegWriter) WriteHeader(code int) {
 		return // informational answers are not the leg's head
 	}
 	lw.sent = true
-	lw.headC <- heldLegHeadMsg{status: code, header: lw.hdr.Clone(), attr: lw.attr()}
+	var mark pageMark
+	if lw.mark != nil {
+		mark = *lw.mark
+	}
+	lw.headC <- heldLegHeadMsg{status: code, header: lw.hdr.Clone(), attr: lw.attr(), mark: mark}
 }
 
 func (lw *heldLegWriter) Write(b []byte) (int, error) {
@@ -983,7 +1002,7 @@ func readHeldLeg(run *heldLegRun, pr *io.PipeReader, headC <-chan heldLegHeadMsg
 		return
 	}
 	sse := isHeldSSE(hd.status, hd.header)
-	if !send(heldLegMsg{kind: heldLegHead, status: hd.status, header: hd.header, sse: sse, attr: hd.attr}) {
+	if !send(heldLegMsg{kind: heldLegHead, status: hd.status, header: hd.header, sse: sse, attr: hd.attr, mark: hd.mark}) {
 		return
 	}
 	if sse {

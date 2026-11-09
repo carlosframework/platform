@@ -52,7 +52,7 @@ func serveAssetEntry(w http.ResponseWriter, r *http.Request, e *assetcache.Entry
 	h.Del("X-Carlos-Version")
 	h.Del("Content-Length")
 	h.Set("Age", strconv.FormatInt(int64(e.Meta.Age(now)/time.Second), 10))
-	h.Set("Carlos-Cache", result)
+	h.Set(assetCacheHeader, result)
 	if hasGzip && !varyNamesAcceptEncoding(h) {
 		h.Add("Vary", "Accept-Encoding")
 	}

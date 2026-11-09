@@ -2,12 +2,14 @@ package edge
 
 import (
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"slices"
 	"strings"
 
+	"github.com/carlosframework/platform/internal/pageindex"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -59,7 +61,20 @@ import (
 //     TestPurgeHeaderListedInConnectionIsEatenBeforeTheHook.
 //   - It is never read from a REQUEST, and is scrubbed off every proxied
 //     request before the app sees it (scrubInboundPurgeHeader).
+//   - It clears PAGES too (edge page cache plan 1, Task 8): every target
+//     clears the page index's matching pages of each host it reaches, as it
+//     purges that host's LRU entries. With no Carlos-Purge-Host, the host the
+//     request was asked on is cleared as well as the serving route's, so a
+//     write served on an alias clears that alias's pages.
+//   - The bare target "all" reaches every host of the instance: the LRU
+//     entries of its primary and every alias, and every page of the
+//     instance. With Carlos-Purge-Host it applies to each named host's
+//     instance. It subsumes every other target, "*" included.
 const PurgeHeader = "Carlos-Purge"
+
+// purgeInstanceTarget is the Carlos-Purge target (and the control socket
+// path) that clears every host of the instance.
+const purgeInstanceTarget = "all"
 
 // PurgeHostHeader lets one response redirect its whole Carlos-Purge
 // declaration at one or more SIBLING routes of the same app and account —
@@ -300,7 +315,11 @@ func scrubInboundPurgeHeader(pr *httputil.ProxyRequest) {
 // this hook needs no lock and cannot tear against a concurrent Reload.
 func (e *Edge) purgeModifier(rt registry.Route) func(*http.Response) error {
 	return func(resp *http.Response) error {
-		e.applyPurgeHeader(rt, resp.Header)
+		asked := ""
+		if resp.Request != nil {
+			asked = resp.Request.Host
+		}
+		e.applyPurgeHeader(rt, asked, resp.Header)
 		return nil
 	}
 }
@@ -314,7 +333,11 @@ func (e *Edge) purgeModifier(rt registry.Route) func(*http.Response) error {
 // box with a cache does. Carlos-Purge-Host is stripped even when there is no
 // Carlos-Purge beside it: a response that names a sibling host and asks for
 // nothing is a no-op purge, not a header a client may see.
-func (e *Edge) applyPurgeHeader(rt registry.Route, h http.Header) {
+//
+// asked is the Host the request was sent to, port and all (resp.Request: every
+// tenant proxy's Rewrite sets Out.Host = In.Host). It widens the PAGE half of
+// a declaration with no Carlos-Purge-Host: see pageHostsFor.
+func (e *Edge) applyPurgeHeader(rt registry.Route, asked string, h http.Header) {
 	// joinHeader, never h.Get: Carlos-Purge is legitimately list-valued and
 	// may arrive on several lines (RFC 9110 §5.3 — one comma-joined line and
 	// several lines mean the same thing, and http.Header.Add produces the
@@ -333,11 +356,60 @@ func (e *Edge) applyPurgeHeader(rt registry.Route, h http.Header) {
 	if joined == "" || e.cache == nil {
 		return
 	}
-	hosts, ok := e.resolvePurgeHosts(rt, declared)
+	// ONE snapshot of the route table for the whole declaration: the hosts
+	// it reaches, the instance each acts for, and the hosts "all" expands to
+	// are all judged against the same table.
+	cur := e.current()
+	owned, ok := e.resolvePurgeOwnersIn(cur, rt, declared)
 	if !ok {
 		return
 	}
-	e.applyPurgeTargets(rt.Host, hosts, joined)
+	pages := owned
+	if len(declared) == 0 {
+		pages = pageHostsFor(cur, rt, asked)
+	}
+	e.applyPurgeTargets(cur, rt.Host, owned, pages, joined)
+}
+
+// purgeHost is one host a purge declaration reaches, with the instance it
+// acts for there: owner is the route whose cache the purge may clear. The
+// serving route rt is the owner of its own host and its aliases. A host a
+// valid Carlos-Purge-Host names is owned by the route it was validated
+// against, in the same snapshot, or by rt when it was admitted only because
+// it path-routes to rt (the pages rt produces under it are rt's).
+type purgeHost struct {
+	host  string
+	owner registry.Route
+}
+
+// pageHostsFor is the hosts whose pages a declaration with no
+// Carlos-Purge-Host clears: the serving route's own host, as for the LRU,
+// and the host the request was asked on when that is another host of the
+// same instance (an alias, or a name served through a wildcard alias).
+//
+// The LRU keeps today's single host. Pages differ because they are keyed by
+// the host asked for and live for up to a year, so a write served on an
+// alias that cleared only the primary would leave the alias's page stale for
+// that long. A host that routes elsewhere (a path-routed front host, whose
+// pages are never stored) is not added: the default never reaches beyond the
+// instance that answered.
+//
+// Both are owned by rt: the clear is of rt's own pages, whatever m says the
+// hostname is now.
+func pageHostsFor(m map[string]upstream, rt registry.Route, asked string) []purgeHost {
+	own := []purgeHost{{rt.Host, rt}}
+	host := asked
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	if host == "" || host == rt.Host {
+		return own
+	}
+	up, ok := lookupIn(m, host)
+	if !ok || !sameInstance(up.route, rt) {
+		return own
+	}
+	return append(own, purgeHost{host, rt})
 }
 
 // resolvePurgeHosts decides which hosts this response's purge targets apply
@@ -349,8 +421,22 @@ func (e *Edge) applyPurgeHeader(rt registry.Route, h http.Header) {
 //
 // declared is every Carlos-Purge-Host LINE, already removed from the response.
 func (e *Edge) resolvePurgeHosts(rt registry.Route, declared []string) ([]string, bool) {
+	owned, ok := e.resolvePurgeOwnersIn(e.current(), rt, declared)
+	if !ok {
+		return nil, false
+	}
+	hosts := make([]string, len(owned))
+	for i, o := range owned {
+		hosts[i] = o.host
+	}
+	return hosts, true
+}
+
+// resolvePurgeOwnersIn is resolvePurgeHosts against the snapshot cur, with
+// the instance each accepted host acts for (purgeHost).
+func (e *Edge) resolvePurgeOwnersIn(cur map[string]upstream, rt registry.Route, declared []string) ([]purgeHost, bool) {
 	if len(declared) == 0 {
-		return []string{rt.Host}, true
+		return []purgeHost{{rt.Host, rt}}, true
 	}
 	// The byte cap first, so that nothing below it — the split, the dedupe,
 	// the log lines — does work proportional to a header the app made huge.
@@ -399,11 +485,11 @@ func (e *Edge) resolvePurgeHosts(rt registry.Route, declared []string) ([]string
 			return nil, false
 		}
 	}
-	// e.current(), not a captured map: the route table is live, and a sibling
-	// added after this proxy was built must still validate. ONE snapshot for
-	// the whole list, so every entry is judged against the same table.
-	cur := e.current()
-	hosts := make([]string, 0, len(vals))
+	// cur is e.current(), not a captured map: the route table is live, and a
+	// sibling added after this proxy was built must still validate. ONE
+	// snapshot for the whole list, so every entry is judged against the same
+	// table.
+	hosts := make([]purgeHost, 0, len(vals))
 	var unserved []string
 	servingChecked := false
 	for _, host := range vals {
@@ -411,7 +497,7 @@ func (e *Edge) resolvePurgeHosts(rt registry.Route, declared []string) ([]string
 			// Naming your own host is trivially in-tenancy and needs no lookup,
 			// so an app can emit the header unconditionally from shared code
 			// even on the route whose pages it is already allowed to purge.
-			hosts = append(hosts, host)
+			hosts = append(hosts, purgeHost{host, rt})
 			continue
 		}
 		// lookupIn, not cur[host]: a host served through a wildcard key
@@ -455,7 +541,13 @@ func (e *Edge) resolvePurgeHosts(rt registry.Route, declared []string) ([]string
 				rt.Host, rt.App, rt.Account, truncateForLog(host), up.route.App, up.route.Account, truncateForLog(host)))
 			return nil, false
 		}
-		hosts = append(hosts, host)
+		owner := up.route
+		if owner.App != rt.App {
+			// Admitted by the path-routing exception: the pages rt serves
+			// under host are rt's, and nothing of the other app's is.
+			owner = rt
+		}
+		hosts = append(hosts, purgeHost{host, owner})
 	}
 	if len(unserved) > 0 {
 		// One line per response, not one per entry, and only after the whole
@@ -594,8 +686,20 @@ func validPurgeOverrideHost(h string) bool {
 }
 
 // applyPurgeTargets parses one response's joined Carlos-Purge value once and
-// applies it to every host in hosts. from is the serving route's host, and
-// keys the log lines: it is the route whose response declared the purge.
+// applies it to every host in hosts: the LRU calls first, then the same
+// targets to the page index (clearPages) for every host in pageHosts. from is
+// the serving route's host, and keys the log lines: it is the route whose
+// response declared the purge.
+//
+// pageHosts is hosts, or with no Carlos-Purge-Host, hosts plus the alias the
+// request was asked on (pageHostsFor). The target "all" ignores it: for each
+// host in hosts it purges the LRU of every host of that host's instance and
+// clears the instance's every page.
+//
+// This runs in the response modifier, before the response is considered for
+// either cache. A page recording of this very response took its ticket before
+// the proxy ran, so a clear that matches it here fences it, and the response
+// that declared the clear is never stored.
 //
 // hosts has already been decided by resolvePurgeHosts — the serving route's
 // own host, or the hosts a valid Carlos-Purge-Host listed. Everything below,
@@ -603,14 +707,33 @@ func validPurgeOverrideHost(h string) bool {
 // construction: degrading to the SERVING host instead would be the worst of
 // both, wiping a host nobody asked about while leaving the stale pages the app
 // was trying to invalidate.
-func (e *Edge) applyPurgeTargets(from string, hosts []string, joined string) {
+//
+// Every LRU purge is of a host its owner still owns in cur (purgeOwns, ledger
+// R10): a response whose hostname moved to another instance while it was in
+// flight purges nothing of that instance's from the LRU, its primary host
+// included. Page clears need no such test: they are pinned to the owner's
+// own scope (clearPages).
+func (e *Edge) applyPurgeTargets(cur map[string]upstream, from string, hosts, pageHosts []purgeHost, joined string) {
 	if len(hosts) == 0 {
 		return
 	}
-	purgeHosts := func() {
-		for _, host := range hosts {
-			e.cache.PurgeHost(host)
+	clearPages := func(targets []pageindex.Target) {
+		for _, p := range pageHosts {
+			e.clearPages(p.owner, p.host, pageindex.Clear{Targets: targets})
 		}
+	}
+	// lru is the hosts whose LRU entries this declaration may purge.
+	lru := make([]purgeHost, 0, len(hosts))
+	for _, p := range hosts {
+		if purgeOwns(cur, p.owner, p.host) {
+			lru = append(lru, p)
+		}
+	}
+	purgeHosts := func() {
+		for _, p := range lru {
+			e.cache.PurgeHost(p.host)
+		}
+		clearPages([]pageindex.Target{{Kind: pageindex.TargetHost}})
 	}
 	if len(joined) > maxPurgeHeaderBytes {
 		e.logPurgeIssue("oversize", from, fmt.Sprintf(
@@ -630,6 +753,30 @@ func (e *Edge) applyPurgeTargets(from string, hosts []string, joined string) {
 			"%s declared %d Carlos-Purge targets (max %d) — purging the whole of %d host(s) instead",
 			from, len(targets), maxPurgeTargets, len(hosts)))
 		purgeHosts()
+		return
+	}
+	// "all" anywhere subsumes every other target, "*" included, so it is
+	// looked for first: before "*" returns, and before validPurgeTarget, which
+	// would refuse a target that is not a path.
+	//
+	// Each host is purged as "*" would purge it, and the expansion is to the
+	// hosts cur serves as that host's OWNER (purgeHost), never to whatever
+	// instance holds the hostname now: a response still in flight when its
+	// hostname moved to another instance cannot reach that instance's
+	// aliases or pages.
+	if slices.Contains(targets, purgeInstanceTarget) {
+		cached := e.cache.cachedHosts()
+		for _, p := range hosts {
+			if purgeOwns(cur, p.owner, p.host) {
+				e.cache.PurgeHost(p.host)
+			}
+			for _, h := range instanceHostsIn(cur, p.owner, cached) {
+				if h != p.host {
+					e.cache.PurgeHost(h)
+				}
+			}
+			e.clearPages(p.owner, p.host, pageindex.Clear{})
+		}
 		return
 	}
 	// Parse every target before touching the cache, so the list is parsed once
@@ -657,14 +804,25 @@ func (e *Edge) applyPurgeTargets(from string, hosts []string, joined string) {
 		}
 		keys = append(keys, key{path, rawQuery, exact})
 	}
-	for _, host := range hosts {
+	for _, p := range lru {
 		for _, k := range keys {
 			if k.exact {
-				e.cache.PurgeURL(host, k.path, k.rawQuery)
+				e.cache.PurgeURL(p.host, k.path, k.rawQuery)
 			} else {
-				e.cache.PurgePath(host, k.path)
+				e.cache.PurgePath(p.host, k.path)
 			}
 		}
+	}
+	if len(keys) > 0 {
+		pt := make([]pageindex.Target, 0, len(keys))
+		for _, k := range keys {
+			if k.exact {
+				pt = append(pt, pageindex.Target{Kind: pageindex.TargetURL, Path: k.path, RawQuery: k.rawQuery})
+			} else {
+				pt = append(pt, pageindex.Target{Kind: pageindex.TargetPath, Path: k.path})
+			}
+		}
+		clearPages(pt)
 	}
 	if rejected > 0 {
 		// One line per response, not one per target: a hostile app could
@@ -672,9 +830,33 @@ func (e *Edge) applyPurgeTargets(from string, hosts []string, joined string) {
 		// signal; the first offender is the diagnostic. %q quotes any control
 		// bytes rather than emitting them into the journal.
 		e.logPurgeIssue("malformed", from, fmt.Sprintf(
-			"%s: ignored %d malformed Carlos-Purge target(s), first %q — a target must be an absolute path or \"*\", and may never carry a host",
+			"%s: ignored %d malformed Carlos-Purge target(s), first %q: a target must be an absolute path, \"*\" or \"all\", and may never carry a host",
 			from, rejected, truncateForLog(firstBad)))
 	}
+}
+
+// purgeOwns reports whether a purge acting for owner may touch the LRU
+// entries cached under host, judged in the one routing snapshot m (ledger
+// R10, purge authority): m resolves host (lookupIn) to owner's instance, or
+// host path-routes to owner while m still serves owner's primary host as
+// owner's instance (the path-routing exception: the pages owner serves
+// under host are its own). A hostname that has moved to another instance is
+// that instance's, so a purge still on its way from the old one, by a
+// response or a control listener built before the move, leaves its LRU
+// entries alone.
+func purgeOwns(m map[string]upstream, owner registry.Route, host string) bool {
+	up, ok := lookupIn(m, host)
+	if !ok {
+		return false
+	}
+	if sameInstance(up.route, owner) {
+		return true
+	}
+	if !pathRoutesTo(up, owner.Host) {
+		return false
+	}
+	primary, ok := m[owner.Host]
+	return ok && sameInstance(primary.route, owner)
 }
 
 // logPurgeIssue rate-limits one class of purge complaint for one host, using

@@ -419,6 +419,7 @@ func routeWriterCases() []writerCase {
 		errCase("SetUpstreams", true, nil, func(r *Registry, h string) error { return r.SetUpstreams(h, "127.0.0.1:9000", "", "") }),
 		errCase("SetSteering", true, nil, func(r *Registry, h string) error { return r.SetSteering(h, "latency") }),
 		errCase("SetAssets", true, nil, func(r *Registry, h string) error { return r.SetAssets(h, true, "g1") }),
+		errCase("SetPages", true, nil, func(r *Registry, h string) error { return r.SetPages(h, true) }),
 		errCase("SetUpdateSettings", true, nil, func(r *Registry, h string) error { return r.SetUpdateSettings(h, `{"x":1}`) }),
 		errCase("SetPolicy", true, nil, func(r *Registry, h string) error {
 			return r.SetPolicy(h, "api.example.com", "small", "2026-12-01T00:00:00Z")

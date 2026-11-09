@@ -793,7 +793,7 @@ func (a *Service) swapOverlap(ctx context.Context, gb SwapBackend, at Attempt, n
 		a.addMemberLocked(e, retiring) // swapsim:M2
 		a.installProcLocked(e, nil, m.proc, m.gen)
 		e.spawnVersion, e.staleSince, e.spawnedAt = m.gen.Build, time.Time{}, a.now()
-		a.noteCurrent(e.host, m.gen.N) // plan 1's cache generation (C4)
+		a.noteCurrent(e) // plan 1's cache generation (C4), and the page cache's inputs
 		// Runs admitted against the retiring generation are interrupted
 		// with it, as a scheduled restart's stop interrupts them (merge
 		// ruling M2): a command never outlives the build it was started

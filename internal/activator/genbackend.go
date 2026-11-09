@@ -271,7 +271,7 @@ func (b *ExecBackend) StartStaged(ctx context.Context, rt registry.Route, g Gen)
 		if err := clearOwnGenSocket(sock); err != nil {
 			return g, nil, fmt.Errorf("%s: generation socket: %w", rt.Host, err)
 		}
-		proc, _, err := b.spawnChildFrom(ctx, rt, sock, g.N, g.StagedPath, g.Tier)
+		proc, _, err := b.spawnChildFrom(ctx, rt, sock, g.N, g.StagedPath, g.Build, g.Tier)
 		if err != nil {
 			return g, proc, err
 		}
@@ -283,7 +283,7 @@ func (b *ExecBackend) StartStaged(ctx context.Context, rt registry.Route, g Gen)
 		if err := clearLeftoverCanonicalLink(rt.Socket); err != nil {
 			return g, nil, fmt.Errorf("%s: leftover canonical link: %w", rt.Host, err)
 		}
-		proc, _, err := b.spawnChildFrom(ctx, rt, rt.Socket, g.N, g.StagedPath, g.Tier)
+		proc, _, err := b.spawnChildFrom(ctx, rt, rt.Socket, g.N, g.StagedPath, g.Build, g.Tier)
 		if err != nil {
 			return g, proc, err
 		}

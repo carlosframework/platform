@@ -3935,3 +3935,58 @@ func TestMintedRowCarriesTheAssignment(t *testing.T) {
 		t.Fatalf("an unchanged pass wrote the row %d times", n)
 	}
 }
+
+// TestConvergeAppliesPagesSwitch: the record's Pages opt-out reaches the
+// owned row through RouteFor and convergeOwned, both ways, touching nothing
+// else.
+func TestConvergeAppliesPagesSwitch(t *testing.T) {
+	s, sqid := shopSetup(t)
+	rec := shopRecord(sqid)
+	if got := RouteFor(rec, "/data", "", false, nil); got.PagesOff {
+		t.Fatal("RouteFor: absent Pages must leave PagesOff false")
+	}
+	off := false
+	rec.Pages = &off
+	if got := RouteFor(rec, "/data", "", false, nil); !got.PagesOff {
+		t.Fatal("RouteFor: Pages=false must set PagesOff")
+	}
+	on := true
+	rec.Pages = &on
+	if !rec.PagesOn() || RouteFor(rec, "/data", "", false, nil).PagesOff {
+		t.Fatal("Pages=true must read as on")
+	}
+	rec.Pages = nil
+	if err := CreateRecord(ctx, s, rec); err != nil {
+		t.Fatal(err)
+	}
+	reg := regWith(t)
+	cfg := ReconcileConfig{Region: "ie", DataDir: "/data"}
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	before := *mustGet(t, reg, "a.shop.example.com")
+	if before.PagesOff {
+		t.Fatal("minted PagesOff = true, want false")
+	}
+	rec.Pages = &off
+	putReplace(t, s, RecordKey(sqid, "shop", rec.Host), mustJSON(t, rec))
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	after := *mustGet(t, reg, "a.shop.example.com")
+	if !after.PagesOff {
+		t.Fatal("PagesOff not converged on")
+	}
+	after.PagesOff = false
+	if after != before {
+		t.Errorf("converging pages touched another column:\n before %+v\n after  %+v", before, after)
+	}
+	rec.Pages = nil
+	putReplace(t, s, RecordKey(sqid, "shop", rec.Host), mustJSON(t, rec))
+	if err := Reconcile(ctx, s, reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if mustGet(t, reg, "a.shop.example.com").PagesOff {
+		t.Error("PagesOff not converged back off")
+	}
+}

@@ -355,6 +355,14 @@ type ExecBackend struct {
 	// review F1).
 	launchHook func(host string)
 
+	// inputsMu guards inputsCache, CurrentInputs' per-route read of the
+	// two env layers (inputs.go), and nothing else.
+	inputsMu    sync.Mutex
+	inputsCache map[string]*currentInputsEntry
+	// currentInputsRead, when set, replaces instanceEnvParts as
+	// CurrentInputs' read. Test-only: it counts reads.
+	currentInputsRead func(rt registry.Route) (cfgEnv, ownEnv map[string]string, err error)
+
 	// Registry is the box's registry, which an HA host's restore imports its
 	// published wake state into (hostfiles.ImportWake). Nil: an HA restore
 	// whose manifest carries wake state fails.
@@ -2114,7 +2122,7 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 	case LayoutFenced, LayoutConflict:
 		return nil, "", fmt.Errorf("%s: refusing to wake: %s", rt.Host, p.reason)
 	}
-	return b.startChildAt(ctx, rt, rt.Socket, 0, "", cgroup.Limit{})
+	return b.startChildAt(ctx, rt, rt.Socket, 0, "", "", cgroup.Limit{})
 }
 
 // StartGen is Start for generation n (zero-downtime spec §7.1). perGen false
@@ -2191,11 +2199,11 @@ func (b *ExecBackend) startGenFrom(ctx context.Context, rt registry.Route, n uin
 		return nil, Gen{}, err
 	}
 	var (
-		flatExe string
-		unitExe *instancectl.StagedExe
+		flatExe, flatBuild string
+		unitExe            *instancectl.StagedExe
 	)
 	if id != nil {
-		flatExe, unitExe = id.StagedPath, stagedExeOf(*id)
+		flatExe, flatBuild, unitExe = id.StagedPath, id.Version, stagedExeOf(*id)
 	}
 	p := b.pathsFor(rt)
 	sock := rt.Socket
@@ -2241,7 +2249,7 @@ func (b *ExecBackend) startGenFrom(ctx context.Context, rt registry.Route, n uin
 				return nil, Gen{}, fmt.Errorf("%s: generation socket: %w", rt.Host, err)
 			}
 		}
-		proc, ver, err = b.startChildAt(ctx, rt, sock, n, flatExe, tier)
+		proc, ver, err = b.startChildAt(ctx, rt, sock, n, flatExe, flatBuild, tier)
 	}
 	g := Gen{N: n, Socket: sock, Control: sock + ".control", Stateless: rt.Stateless}
 	if err != nil {
@@ -2288,9 +2296,10 @@ func clearOwnGenSocket(sock string) error {
 // (StartGenExe). spawnChildFrom leaves a staged spawn's cache purge to the
 // swap's switch, but a wake's staged spawn is the host's only process, so
 // its purge happens here, at the same moment, before the health wait.
-// tier is exe's own; zero is the live tier (b.tier).
-func (b *ExecBackend) startChildAt(ctx context.Context, rt registry.Route, sock string, n uint64, exe string, tier cgroup.Limit) (Proc, string, error) {
-	p, spawnVer, err := b.spawnChildFrom(ctx, rt, sock, n, exe, tier)
+// tier is exe's own; zero is the live tier (b.tier). build is exe's
+// version, "" for the live link.
+func (b *ExecBackend) startChildAt(ctx context.Context, rt registry.Route, sock string, n uint64, exe, build string, tier cgroup.Limit) (Proc, string, error) {
+	p, spawnVer, err := b.spawnChildFrom(ctx, rt, sock, n, exe, build, tier)
 	if err != nil {
 		return p, "", err
 	}
@@ -2347,8 +2356,12 @@ func (b *ExecBackend) killGenAfterFailedStart(ctx context.Context, rt registry.R
 // root does to the live link meanwhile, with the caller owning the health
 // deadline and the termination. tier is that artifact's own tier; zero is
 // the live tier (b.tier). n is the generation number plan 2's containment
-// places the child by.
-func (b *ExecBackend) spawnChildFrom(ctx context.Context, rt registry.Route, sock string, n uint64, exe string, tier cgroup.Limit) (Proc, string, error) {
+// places the child by. build is the version a staged exe is (its
+// generation's Build). The process carries its launch inputs
+// (launchInputs) over the build it runs and the env read below, unknown
+// for an exec of the unpinned live link, and a live-link spawn publishes
+// them at once, as it purges.
+func (b *ExecBackend) spawnChildFrom(ctx context.Context, rt registry.Route, sock string, n uint64, exe, build string, tier cgroup.Limit) (Proc, string, error) {
 	host := rt.Host
 	paths := b.pathsFor(rt)
 	dbPath := paths.dbPath
@@ -2435,7 +2448,7 @@ func (b *ExecBackend) spawnChildFrom(ctx context.Context, rt registry.Route, soc
 			}
 		}
 	}
-	ctl, err := edge.ListenControl(controlSocket, rt.Host, b.Cache, mount)
+	ctl, err := edge.ListenControl(controlSocket, rt, b.Cache, mount)
 	if err != nil {
 		log.Printf("activator: control listener for %s: %v (continuing without it)", rt.Host, err)
 		ctl = nil
@@ -2504,6 +2517,11 @@ func (b *ExecBackend) spawnChildFrom(ctx context.Context, rt registry.Route, soc
 	// cannot be resolved fails the wake, as a missing one does. With the gate
 	// nil this is today's read and today's exec of the link.
 	spawnVer := ""
+	// pinnedVer is the build this spawn execs by a path it resolved once:
+	// the gate's resolved file below. "" when the spawn execs the mutable
+	// live link, whose spawnVer read can name a build other than the one
+	// the kernel resolves at the exec.
+	pinnedVer := ""
 	var liveGate func() error
 	if exe == "" && b.LiveExecGate != nil {
 		id, err := release.ResolveLivePath(b.OptDir, host)
@@ -2513,11 +2531,27 @@ func (b *ExecBackend) spawnChildFrom(ctx context.Context, rt registry.Route, soc
 			}
 			return nil, "", fmt.Errorf("%s: %w", host, err)
 		}
-		bin, spawnVer = id.StagedPath, id.Version
+		bin, spawnVer, pinnedVer = id.StagedPath, id.Version, id.Version
 		liveGate = func() error { return b.LiveExecGate(rt, id.Version) }
 	} else if exe == "" {
 		spawnVer, _ = b.LiveVersion(host)
 	}
+	// The page cache's launch inputs (inputs.go): computed once, here,
+	// from the env this spawn read (fileEnv, before any agent-owned
+	// variable) and the build it is about to exec. They must name the
+	// build that actually runs, since they authorize page storage: a
+	// staged spawn's is the build its caller named for the file it execs
+	// by path, and a gated live-link spawn's is the file it resolved once
+	// and execs by path. An unpinned live-link spawn (no gate) execs the
+	// link itself, which root can repoint between the spawnVer read and
+	// the exec, so its inputs are unknown (""): its host's pages bypass.
+	// Never recomputed: a file rewritten after this read is not what the
+	// process was handed.
+	ranBuild := build
+	if exe == "" {
+		ranBuild = pinnedVer
+	}
+	inputs := launchInputs(ranBuild, fileEnv)
 	// Spawned through the cgroup manager (nil-tolerant: no delegation means
 	// a plain start, exactly as before) so the child lands in
 	// carlos-exec@<host> and the sampler can account it. build may run
@@ -2561,10 +2595,16 @@ func (b *ExecBackend) spawnChildFrom(ctx context.Context, rt registry.Route, soc
 		return nil, "", err
 	}
 
-	p := &childProc{cmd: cmd, done: make(chan struct{}), ctl: ctl}
+	p := &childProc{cmd: cmd, done: make(chan struct{}), ctl: ctl, inputs: inputs}
 	// A staged successor spawns while the incumbent still serves, and its
-	// purge happens at the switch (GenSwitched), not here.
+	// purge happens at the switch (GenSwitched), not here. So does the
+	// publish of its inputs: a staged process's are published only when it
+	// becomes current (noteCurrent).
 	if b.Cache != nil && exe == "" {
+		// The live link's process is the host's only one: it is current
+		// from here, so the inputs it was started from are the host's. An
+		// unpinned exec's are unknown, which withdraws the host's.
+		b.Cache.NoteProcessInputs(rt.Host, inputs)
 		// A fresh process for this host is exactly the moment its cached
 		// content becomes suspect: a deploy/redeploy means new code and
 		// potentially new pages, and nothing else would invalidate them until
@@ -2757,6 +2797,17 @@ func (b *ExecBackend) spawnUnitFrom(ctx context.Context, rt registry.Route, sock
 	if spawnVer == "" {
 		spawnVer, _ = b.LiveVersion(rt.Host)
 	}
+	// The page cache's launch inputs (inputs.go), once, from this read's
+	// env and the build root is asked to bind: a staged or pinned exe's
+	// own version, which root validates and binds in place of the link.
+	// With no exe root binds the mutable live link, which can move after
+	// the spawnVer read above, so the inputs are unknown ("") and the
+	// host's pages bypass.
+	ranBuild := ""
+	if exe != nil {
+		ranBuild = exe.Version
+	}
+	inputs := launchInputs(ranBuild, fileEnv)
 	// The caller's exec gate (final review F1), right before root is asked
 	// to start the unit: the config read, the listeners and the launch file
 	// above all take time. A refusal starts nothing; the generation's own
@@ -2846,6 +2897,7 @@ func (b *ExecBackend) spawnUnitFrom(ctx context.Context, rt registry.Route, sock
 	// kept with it, decided by the same read (instance-key ruling 29), so
 	// a run's command passes the replica gate on exactly what it is given.
 	up.launchEnv, up.launchKeyLayer = maps.Clone(fileEnv), keyLayer
+	up.inputs = inputs
 	if b.Cache != nil {
 		// A fresh process for this host is exactly the moment its cached
 		// content becomes suspect, same rule as startChild.
@@ -3724,7 +3776,12 @@ type childProc struct {
 	done chan struct{}
 	err  error
 	ctl  *edge.ControlListener // nil only if the pre-spawn bind failed
+	// inputs is the page cache's launch inputs (launchInputs), set at the
+	// spawn and never again; "" when the spawn did not know its build.
+	inputs string
 }
+
+func (p *childProc) launchedFrom() string { return p.inputs }
 
 func (p *childProc) Exited() bool {
 	select {

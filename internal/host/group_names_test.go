@@ -253,8 +253,8 @@ func TestGroupNameClassCensus(t *testing.T) {
 		value  any
 		fields string
 	}{
-		{registry.Route{}, "DemoID DemoHost DemoLifetime DemoExpiresAt ClaimOwnership WakeIncarnation Host Slug Kind Socket Addr Addrs Health Status HoldOp Incarnation ServingSeq SeedSource ImportGate AssetsOff AssetGen LastError Stateless FleetBoxes Copies ReplicaRevision ReplicaIncarnation DBPath Version PrevVersion GoodVersion GoodDigest GoodDemand ServingVersion App Pool Region Channel Environment Tunnel FleetBox FleetLabel Assigned Moved Caps Hibernate HA Runtime Gate RateLimit Canary Replication NextDue StatusNamed Backing Unit Platform Provisioned Seed Args IdleSeconds MaxRunSeconds DNSStatus DNSCheckedAt CertExpiresAt Account Steering UpdateSettings EgressAllow Size PolicyExpiresAt BuildState Replicas Replica CreatedAt"},
-		{provision.Record{}, "DemoClaim Demo ReplicaAssignment Coordinator ReplicaDeploy RecordSeq Acquisition Maintenance Schema Host Slug App Account Pool Region Channel CreatedAt CreatedBy FleetBox FleetBoxAt FleetBoxMoved HA Move LastMove ActiveRun Interactive RunKeys Seed Kind Addr Unit Hibernate Runtime Environment StatusNamed Addrs Health Steering Assets AssetGen Gate Incarnation IncarnationMigrating MoveSeq Retired RateLimit Role Replicas Updates Major Pin InstallRequest"},
+		{registry.Route{}, "DemoID DemoHost DemoLifetime DemoExpiresAt ClaimOwnership WakeIncarnation Host Slug Kind Socket Addr Addrs Health Status HoldOp Incarnation ServingSeq SeedSource ImportGate AssetsOff AssetGen PagesOff LastError Stateless FleetBoxes Copies ReplicaRevision ReplicaIncarnation DBPath Version PrevVersion GoodVersion GoodDigest GoodDemand ServingVersion App Pool Region Channel Environment Tunnel FleetBox FleetLabel Assigned Moved Caps Hibernate HA Runtime Gate RateLimit Canary Replication NextDue StatusNamed Backing Unit Platform Provisioned Seed Args IdleSeconds MaxRunSeconds DNSStatus DNSCheckedAt CertExpiresAt Account Steering UpdateSettings EgressAllow Size PolicyExpiresAt BuildState Replicas Replica CreatedAt"},
+		{provision.Record{}, "DemoClaim Demo ReplicaAssignment Coordinator ReplicaDeploy RecordSeq Acquisition Maintenance Schema Host Slug App Account Pool Region Channel CreatedAt CreatedBy FleetBox FleetBoxAt FleetBoxMoved HA Move LastMove ActiveRun Interactive RunKeys Seed Kind Addr Unit Hibernate Runtime Environment StatusNamed Addrs Health Steering Assets AssetGen Pages Gate Incarnation IncarnationMigrating MoveSeq Retired RateLimit Role Replicas Updates Major Pin InstallRequest"},
 		{edgeHost{}, "Role Platform Alias Replica Wildcard Account App Stamp Incarnation ServingSeq TargetHost Assets"},
 		{domains.Claim{}, "Acquisition RecordIncarnation OwnershipState Schema Host Account App Route CreatedAt CreatedBy Wildcard Catchall Paths Instances Placements Pending PendingUntil"},
 		{registry.RouteAlias{}, "Alias Host Account App DNSStatus DNSCheckedAt CertExpiresAt CreatedAt"},
@@ -402,6 +402,16 @@ func (p *haIngressProjection) publishAliases(names map[string]Route) { p.aliases
 //     Incomplete evidence retains refusal names; lookup binds aliases to the
 //     primary's owner, pool, region and lifetime. No local route is created.
 //
+// Edge page cache slice 1 keeps the existing name classes:
+//   - RouteFor sets the route's PagesOff from the record's optional Pages
+//     switch (registry.Route.PagesOff, provision.Record.Pages); a column of
+//     the same exact-route row. It mints, renames or publishes no name.
+//   - edgesFileWriteClaims prunes the manifest cache through its new atomic
+//     pointer; the hosts it publishes and their classes are unchanged.
+//   - Reload keeps the rows it read for the page reload hook, which resets
+//     pages and opt-in marks by scope; nothing is added to the route table.
+//   - routeScope reads a route's page scope; it produces no name.
+//
 // TestHAIngressNamesWithoutLocalRow, TestHAIngressAliasBinding and
 // TestHAIngressStartupNames exercise these existing name classes end to end.
 var groupNameProducerInventory = map[string]string{
@@ -424,12 +434,18 @@ var groupNameProducerInventory = map[string]string{
 	// Demo protections wrap existing proxies and retain refusal-only names.
 	// They do not derive or publish a new group-name class. The site demo API
 	// proxy is built over an existing exact console row and publishes no name.
-	"../edge/edge.go:*Edge.Reload":                        "9df3a40130a4c26edc728e67e4cec2788ea8be1fe28eb495013bfeba1154f3e0",
+	// Edge page cache slice 1: Reload also keeps the rows it read
+	// (pageRoutes) for the page reload hook; no entry is added or renamed.
+	"../edge/edge.go:*Edge.Reload": "6c745d037af79adfccc1de8254c7f8fd2eba7e549287a4359d1ba0b3da55437d",
+	// Edge page cache slice 1: routeScope builds an in-memory upstream only to
+	// read the route's page scope (account, app, primary host). It publishes,
+	// registers and routes no name; no name class.
+	"../edge/pagecache.go:routeScope":                     "0d0ce1202034e50490832377c0d1568abaf1ee363d38b6763781906f8f1cf5ac",
 	"../edge/platformalias.go:PlatformAliasFold":          "a18e4963cf88320ef3fb94b666b02838dc12cc3e9b2df3f2cbe2576ca682735f",
 	"../edge/regional.go:*Edge.foldRegional":              "2c52d0d9147ab4b426649a78573a8550e0ba1073e2f5e5ef10e894f2570e9a8d",
 	"../provision/forward.go:forwardRowFor":               "e7294d6a3c96e51646257200f5cedb26aaf491afea23be3d943b3e3f742c4db4",
 	"../provision/reconcile.go:Reconcile":                 "b2bc85f6ea8218fe4114a2847c7f4b828daa28181562f104bd5023179c03b9d0",
-	"../provision/reconcile.go:RouteFor":                  "304e92d9123c1cc7d756319756c4311ee235266cd6b2290f058c91e45fbe0cc1",
+	"../provision/reconcile.go:RouteFor":                  "0a490d02aefdc829fe1b5bfd82314fd8984afbeceb01e31264920777203964f9",
 	"../provision/reconcile.go:mintHeld":                  "9fe4ad876c727af36cc06bd0105baf344748c61e6f21ced48e5288a323851344",
 	"../provision/seedreconcile.go:purgeAbortedFromLocal": "889e93e6fbd74adf614ba184bcd2f554196eccc4506829c65326a3502e98d89a",
 	"../provision/seedrollback.go:removeOrphanedLocal":    "6dd05836ac1d346de23ad555d50bb6c8fcd574cf05b6dfbf916eb0b220d88586",
@@ -442,7 +458,7 @@ var groupNameProducerInventory = map[string]string{
 	"claimunit_binding.go:claimUnitShape.route":                 "f38fd6e10aba680354ee908c255fd34e731fe2d1a22fffd41ac449e8b763dd2c",
 	"claimunit_policy.go:claimUnitShapeCheck":                   "45f16830e5ed834995ca573a710f1e390a504b7eb78c3c0465ac70e7f306e50c",
 	"claimunit_policy.go:rootClaimRestartShape":                 "1d0370516c32482b1784f4bd4ab0deb042c31120d81f4dc8c417f52b24ef76ac",
-	"edgesfile.go:edgesFileWriteClaims":                         "db2cee40a66e82362acf832cf4dddef95cf29451cdc3b1b6f1910b392540e95e",
+	"edgesfile.go:edgesFileWriteClaims":                         "bfdf99a3df3d23a0f0548f0cefd5b5f0d6e46bc658fd675ab0fd8c5977f3a953",
 	"movesheldenv.go:composeHeldEnv":                            "17ad3714758d1c07a71375734c125496855a16ca800eb814bde58283d3a5318b",
 	"movesheldrelease_root.go:heldReleaseRoute":                 "10bf824edc963319a38a47b91877b865977b1dc4a27c6e7680c46704289a7df7",
 	"movesstage.go:heldReleasePublished":                        "edad51c04a01657b77a9fc469404db5fde51cff1f2c61e243d6a717fb6224e85",

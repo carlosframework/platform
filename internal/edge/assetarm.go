@@ -55,6 +55,13 @@ func (e *Edge) assetSweepLoop(st *assetState, every time.Duration, done <-chan s
 			if n := e.sweepAssets(st.clock()); n > 0 {
 				log.Printf("edge: asset cache sweep dropped %d entries no longer current", n)
 			}
+			// The page index's records whose objects the store no longer
+			// has (EnablePageCache), on the same tick.
+			if x := e.pages.Load(); x != nil {
+				if n := x.Sweep(); n > 0 {
+					log.Printf("edge: page cache sweep dropped %d pages the store no longer holds", n)
+				}
+			}
 		}
 	}
 }
@@ -94,6 +101,9 @@ func (e *Edge) sweepAssets(now time.Time) int {
 		return a.Account == k.Account && a.App == k.App && a.Gen == k.Gen
 	}
 	return st.store.Retain(func(k assetcache.Key) bool {
+		if assetcache.IsPageKey(k) {
+			return true
+		}
 		if st.local != nil {
 			if a, ok := st.local.For(k.Host); ok && same(a, k) {
 				return true

@@ -91,6 +91,7 @@ func TestUpsertRoundTripsAllColumns(t *testing.T) {
 		Runtime:        RuntimeRootfsV1,
 		AssetsOff:      true,
 		AssetGen:       "0123456789abcdef",
+		PagesOff:       true,
 		Incarnation:    31, ServingSeq: 32,
 		EgressAllow:     "10.0.5.20 fd00:5::20",
 		Size:            "large",
@@ -3667,5 +3668,91 @@ func TestUpsertAssetColumnsDoNotSurviveTenantChange(t *testing.T) {
 	}
 	if !got.AssetsOff || got.AssetGen != "0123456789abcdef" {
 		t.Fatalf("AssetsOff = %v, AssetGen = %q, want the same tenant's values kept", got.AssetsOff, got.AssetGen)
+	}
+}
+
+// TestSetPagesRoundTripsAndMovesFingerprint: SetPages writes only pages_off,
+// the digest moves with it in both fingerprints, and clearing it returns the
+// original digest.
+func TestSetPagesRoundTripsAndMovesFingerprint(t *testing.T) {
+	reg := openTestRegistry(t)
+	if err := reg.Upsert(Route{Host: "shop.example.com", Kind: "instance", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	fp := func() (string, string) {
+		t.Helper()
+		v, err := reg.Fingerprint()
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := reg.SnapshotFingerprint()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v, s
+	}
+	baseF, baseS := fp()
+	if err := reg.SetPages("shop.example.com", true); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Get("shop.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.PagesOff || got.AssetsOff || got.AssetGen != "" {
+		t.Fatalf("PagesOff = %v, AssetsOff = %v, AssetGen = %q, want true, false, empty", got.PagesOff, got.AssetsOff, got.AssetGen)
+	}
+	offF, offS := fp()
+	if offF == baseF || offS == baseS {
+		t.Fatal("a fingerprint did not move on pages_off")
+	}
+	if err := reg.SetPages("shop.example.com", false); err != nil {
+		t.Fatal(err)
+	}
+	if got, err = reg.Get("shop.example.com"); err != nil || got.PagesOff {
+		t.Fatalf("PagesOff after clearing = %v (%v), want false", got.PagesOff, err)
+	}
+	if f, s := fp(); f != baseF || s != baseS {
+		t.Fatal("clearing pages_off did not return the original digests")
+	}
+	if err := reg.SetPages("nope.example.com", true); err == nil {
+		t.Fatal("SetPages on an unmatched host: want error, got nil")
+	}
+	// The same through the remote transport.
+	remote, _ := remoteTestRegistry(t)
+	if err := remote.Upsert(Route{Host: "shop.example.com", Kind: "instance", Status: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.SetPages("shop.example.com", true); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := remote.Get("shop.example.com"); err != nil || !got.PagesOff {
+		t.Fatalf("remote PagesOff = %v (%v), want true", got != nil && got.PagesOff, err)
+	}
+}
+
+// TestUpsertKeepsPagesOffUnlessTheTenantChanges: a bare re-add keeps the
+// opt-out; a replacement tenant never inherits it.
+func TestUpsertKeepsPagesOffUnlessTheTenantChanges(t *testing.T) {
+	reg := openTestRegistry(t)
+	base := Route{Host: "shop.example.com", Kind: "instance", Status: "ready", Account: "abc", App: "shop", PagesOff: true}
+	if err := reg.Upsert(base); err != nil {
+		t.Fatal(err)
+	}
+	same := base
+	same.PagesOff = false
+	if err := reg.Upsert(same); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := reg.Get("shop.example.com"); !got.PagesOff {
+		t.Fatal("same tenant: PagesOff cleared by an Upsert, want kept")
+	}
+	other := same
+	other.App = "other"
+	if err := reg.Upsert(other); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := reg.Get("shop.example.com"); got.PagesOff {
+		t.Fatal("replacement tenant inherited PagesOff")
 	}
 }

@@ -71,12 +71,14 @@ func appsDomainFromEnv() string {
 }
 
 // responseModifier is the ModifyResponse hook for a tenant route's reverse
-// proxy: the Carlos-Purge channel (purgeModifier), the removal of any asset
-// cache header or trailer the app set (stripAssetResponseHeaders,
-// stripAssetTrailers: the edge's own are set after this, never inherited
-// from the app), the removal of any X-Carlos-Holder the app set, as a
-// header or a trailer (stripAppHolder), and the
-// cookie scoping above, in that order. None depends on another.
+// proxy: the Carlos-Purge channel (purgeModifier), the page cache marker
+// read into the request's holder (takePageMark), the removal of every
+// client scrub vocabulary header or trailer the app set
+// (stripAssetResponseHeaders, stripAssetTrailers: the edge's own are set
+// after this, never inherited from the app), the removal of any
+// X-Carlos-Holder the app set, as a header or a trailer (stripAppHolder),
+// and the cookie scoping above, in that order. Only the marker depends on
+// order: it is read before the scrub deletes it.
 //
 // X-Carlos-Holder names the box holding an HA host's lease (forwardha.go),
 // and a forwarding box's holder cache follows it, so only the platform may
@@ -87,6 +89,10 @@ func (e *Edge) responseModifier(rt registry.Route) func(*http.Response) error {
 	return func(resp *http.Response) error {
 		if err := purge(resp); err != nil {
 			return err
+		}
+		takePageMark(resp)
+		if e.pageMarkSeen != nil {
+			e.pageMarkSeen(resp)
 		}
 		stripAssetResponseHeaders(resp.Header)
 		stripAssetTrailers(resp)

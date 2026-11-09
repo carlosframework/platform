@@ -343,7 +343,7 @@ func (a *Service) reviewRecoveryHold(e *actEntry) {
 		}
 		log.Printf("activator: %s source opened on the recovery probe's session; serving", e.host)
 		if e.gen.N != 0 {
-			a.noteCurrent(e.host, e.gen.N)
+			a.noteCurrent(e)
 		}
 		if a.gens && linksCanonical(e.route, e.gen) {
 			if err := swapCanonicalLink(e.route.Socket, e.gen.Socket); err != nil {

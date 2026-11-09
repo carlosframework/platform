@@ -322,6 +322,16 @@ func (e *Edge) serveDemoTraffic(dst http.ResponseWriter, r *http.Request, up ups
 		serveDemoPlain(policy, r, 503, "DEMO-UNAVAILABLE")
 		return
 	}
+	// The page mark holder every proxied instance request carries
+	// (pagemark.go), as ServeHTTP attaches it on the ordinary path, and the
+	// page diagnostics (pagerecord.go) around the app's writer, so a marked
+	// response says Carlos-Cache: bypass here too. Diagnostic only: a demo
+	// response is never recorded into either cache. Platform refusals go to
+	// refusal, beside it, and carry no diagnostic.
+	if up.route.Kind == "instance" {
+		r = withPageMarkHolder(r)
+		appWriter = e.pageDiagnostics(r, host, up).wrap(appWriter)
+	}
 	if up.hibernating && e.act != nil {
 		// The activator's own answers are platform refusals. A successful wake
 		// invokes the app proxy with the normal counted writer instead.

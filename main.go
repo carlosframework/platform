@@ -298,7 +298,7 @@ Your apps — ship and run software on a CARLOS deployment
   env             plain per-app config vars: set | unset | list
   secrets         sealed per-app secrets: set | unset | list | genkey
   instances       an app's instances: enable | create | list | delete |
-                   set-upstreams | set-channel | set-assets — set-channel is
+                   set-upstreams | set-channel | set-assets | set-pages — set-channel is
                    the only door onto which channel a route follows
   sidecars        a process nothing dials, one per enrolled member: enable |
                    create | ls | wake | rm | logs

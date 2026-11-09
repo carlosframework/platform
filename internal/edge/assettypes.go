@@ -41,3 +41,15 @@ type LocalAssets interface {
 	For(host string) (HostAssets, bool)
 	Declared(host, build, path string) bool
 }
+
+// assetDeclarations is an optional LocalAssets method for the page cache
+// (edge page cache plan 1 Task 7, P2-9 and R2-5): whether build of
+// account/app (the serving route's owner and build, as the edge's route
+// snapshot holds them) declares an asset prefix of path, whatever the
+// route's AssetsOff says. known is false when the answer is not held yet;
+// the page cache then bypasses. It never reads storage on the caller's goroutine.
+// internal/host's policy implements it; a LocalAssets that does not leaves
+// every declaration unknown, and so no page eligible.
+type assetDeclarations interface {
+	DeclaresPrefix(account, app, build, path string) (declared, known bool)
+}

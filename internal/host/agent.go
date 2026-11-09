@@ -557,6 +557,11 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 			eb.FilesStore = fs
 			demoData = fs
 		}
+		// The page cache asks the exec backend for a route's current inputs
+		// (edge page cache slice 1). On a box with no activator the hook
+		// stays unset, and the edge's pageRouteEligible treats unknown
+		// inputs as not eligible, so every request bypasses the page cache.
+		wireCurrentInputs(cache, eb)
 		// Durability 3a: an HA host's secrets publish sealed to this
 		// box's own key, and nothing publishes without one.
 		eb.EscrowKey = haEscrowKey(os.Getenv("CARLOS_SECRETS_KEY"))
@@ -1287,7 +1292,10 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// anything: with CARLOS_ASSET_CACHE=1, the disk store under the data
 		// dir and the policy the edges file loop fills. Unarmed, or when the
 		// store will not open, the edge forwards as today.
-		armEdgeAssetCache(os.Getenv, dataDir(), assetcache.Statfs, boxAssets, e.EnableAssetCache)
+		assetStore := armEdgeAssetCache(os.Getenv, dataDir(), assetcache.Statfs, boxAssets, e.EnableAssetCache)
+		// The page cache rides on the asset store, and is called from the
+		// ready hook because EnablePageCache reloads the edge.
+		armEdgePageCache(os.Getenv, dataDir(), assetStore, e.EnablePageCache)
 	}, edgeOpts...)
 
 	admission.Close()

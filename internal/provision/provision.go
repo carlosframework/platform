@@ -221,6 +221,11 @@ type Record struct {
 	// (a record from before the field) publishes nothing. Converged onto
 	// the route row beside Assets.
 	AssetGen string `json:"asset_gen,omitempty"`
+	// Pages is the instance's page-cache opt-out, shaped like Assets: absent
+	// means on, false means the home box publishes no page index. A POINTER
+	// for the same reason. PagesOn is the accessor. Converged onto the route
+	// row (PagesOff) with no generation of its own.
+	Pages *bool `json:"pages,omitempty"`
 
 	// Replica is NOT a separate record field: Role carries the role
 	// vocabulary alone (ValidRole's door), and every reader derives the
@@ -562,6 +567,12 @@ func (r Record) StatusNamedOrDefault() bool {
 		return *r.StatusNamed
 	}
 	return false
+}
+
+// PagesOn reports whether this instance takes part in the page cache: true
+// unless Pages is present and false.
+func (r Record) PagesOn() bool {
+	return r.Pages == nil || *r.Pages
 }
 
 // AssetsOn reports whether this instance follows the release's asset

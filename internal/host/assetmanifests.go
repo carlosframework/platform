@@ -38,8 +38,12 @@ func assetManifestKey(acct, app, version string) string {
 // paths answers build version of acct/app's declared asset paths, reading the
 // bucket if it has not been read yet. False when the read fails; a build that
 // declares nothing answers no paths and true. An empty version names no build
-// and answers no paths without a read.
+// and answers no paths without a read. A nil cache (not bound yet) reads
+// nothing and answers false.
 func (c *assetManifestCache) paths(ctx context.Context, acct, app, version string) ([]string, bool) {
+	if c == nil {
+		return nil, false
+	}
 	if version == "" {
 		return nil, true
 	}
@@ -60,16 +64,24 @@ func (c *assetManifestCache) paths(ctx context.Context, acct, app, version strin
 	return slices.Clone(p), true
 }
 
-// cached is paths without a read: false when the build has not been read.
+// cached is paths without a read: false when the build has not been read,
+// or the cache is nil.
 func (c *assetManifestCache) cached(acct, app, version string) ([]string, bool) {
+	if c == nil {
+		return nil, false
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	p, ok := c.byKey[assetManifestKey(acct, app, version)]
 	return slices.Clone(p), ok
 }
 
-// prune drops every build whose assetManifestKey is not in keep.
+// prune drops every build whose assetManifestKey is not in keep. A nil
+// cache holds nothing to drop.
 func (c *assetManifestCache) prune(keep map[string]bool) {
+	if c == nil {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for k := range c.byKey {
@@ -79,8 +91,12 @@ func (c *assetManifestCache) prune(keep map[string]bool) {
 	}
 }
 
-// all is a copy of every build held, by assetManifestKey.
+// all is a copy of every build held, by assetManifestKey; nil for a nil
+// cache.
 func (c *assetManifestCache) all() map[string][]string {
+	if c == nil {
+		return nil
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	out := make(map[string][]string, len(c.byKey))

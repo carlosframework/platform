@@ -334,3 +334,33 @@ func TestServesNothingBeforeTheFirstHomeMapRead(t *testing.T) {
 		t.Fatalf("home saw n=%d fill=%q, want the uncaught path forwarded as a plain hop", seen.n, seen.fill)
 	}
 }
+
+func TestSweepAssetsKeepsPageKeys(t *testing.T) {
+	s := newLAScene(t, assetOK(laBody))
+	armForTest(t, s.e, s.store, s.local)
+	// Both authorities are ready and name neither key below.
+	asset := assetcache.Key{Account: "abc", App: "shop", Gen: "oldgen", Host: laHost, Path: "/assets/old.js"}
+	page := assetcache.Key{Account: "abc", App: "shop", Gen: "page:x:1:a", Host: laHost, Path: "/"}
+	for _, k := range []assetcache.Key{asset, page} {
+		f, err := s.store.Reserve(k, 4)
+		if err != nil {
+			t.Fatalf("Reserve: %v", err)
+		}
+		if _, err := f.Write([]byte("body")); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		m := assetcache.Meta{Header: serveHeader(), Lifetime: time.Hour, Expires: time.Now().Add(time.Hour)}
+		if err := f.Commit(m, false); err != nil {
+			t.Fatalf("Commit: %v", err)
+		}
+	}
+	if n := s.e.sweepAssets(time.Now()); n != 1 {
+		t.Fatalf("sweep dropped %d entries, want only the asset key", n)
+	}
+	if _, ok := s.store.Get(asset); ok {
+		t.Fatal("the asset key survived the sweep")
+	}
+	if _, ok := s.store.Get(page); !ok {
+		t.Fatal("the page key was swept")
+	}
+}

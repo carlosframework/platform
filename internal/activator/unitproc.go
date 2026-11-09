@@ -83,6 +83,11 @@ type unitProc struct {
 	// from, decided by the read that composed launchEnv (instance-key
 	// ruling 29). Written with launchEnv, never again.
 	launchKeyLayer instancekey.Layer
+	// inputs is the page cache's launch inputs (launchInputs) of a run
+	// role's unit: its build and launchEnv, set with launchEnv and never
+	// again. "" for every other role, and for a spawn that did not know
+	// its build.
+	inputs string
 	// worker is the rootfs worker this handle watches (rootfs apps Plan 3,
 	// W1), "" for every other handle. A worker's unit is its own
 	// (rootfsUnitFor), its stop names it, and observe tells the member
@@ -119,6 +124,8 @@ type launchEnvProc interface {
 // when it kept none. The map is the handle's own: callers must not write
 // it.
 func (p *unitProc) LaunchEnv() map[string]string { return p.launchEnv }
+
+func (p *unitProc) launchedFrom() string { return p.inputs }
 
 // launchKeyLayerProc is a generation handle that also kept where its
 // launch environment's instance key came from.

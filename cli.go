@@ -615,6 +615,9 @@ func runInstances(args []string) {
 		case "set-assets":
 			runInstancesSetAssets(args[1:])
 			return
+		case "set-pages":
+			runInstancesSetPages(args[1:])
+			return
 		case "retry":
 			runInstancesRetry(args[1:])
 			return

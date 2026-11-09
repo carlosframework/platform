@@ -4,7 +4,11 @@ import (
 	"container/list"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/carlosframework/platform/internal/pageindex"
+	"github.com/carlosframework/platform/internal/registry"
 )
 
 // Admission caps that bound how much of the cache any single URL or path can
@@ -77,6 +81,79 @@ type Cache struct {
 	// (SetGenerations); nil with generations off. Called under mu, so it
 	// must take no lock its own side holds while calling into the cache.
 	genOf func(route string) (uint64, bool)
+
+	// inputsMu guards the page cache's two inputs (page cache Task 6),
+	// and nothing else: it is never held with mu, and never while a hook
+	// runs, so the activator can publish under its own lock.
+	inputsMu sync.Mutex
+	// inputs is host -> the inputs the host's current process was started
+	// from (NoteProcessInputs). A host with none has no known inputs.
+	inputs map[string]string
+	// currentInputs answers a route's current inputs (SetCurrentInputs);
+	// nil answers none.
+	currentInputs func(registry.Route) (string, bool)
+	// retainInputs is handed the hosts to keep at each reload
+	// (SetRetainInputs, RetainInputs); nil when none is installed.
+	retainInputs func(keep func(host string) bool)
+
+	// bridge reaches the edge's page index from the control socket, which
+	// is handed this Cache and not the Edge (setBridge). Nil: no edge set
+	// it, and the socket clears the LRU only.
+	bridge atomic.Pointer[purgeBridgeRef]
+}
+
+// purgeBridge is what the control socket's POST /purge needs of the edge
+// beyond the LRU (page cache plan 1, Task 8). The Edge implements it, and
+// EnableCache installs it. Only the socket handler and the Carlos-Purge
+// header reach it: Cache.PurgeHost, which every process start calls, never
+// does, so a wake never clears a page.
+//
+// Every call names the instance it acts for (owner), never a host to be
+// resolved afresh: a hostname can move to another instance while a purge
+// is on its way, and a purge must never clear another instance's cache.
+type purgeBridge interface {
+	// clearPages applies c to owner's pages, with host as the one host of
+	// a per-host clear (c with targets). An edge with no page cache clears
+	// nothing.
+	clearPages(owner registry.Route, host string, c pageindex.Clear)
+	// instanceHosts is every host the live table routes to owner's
+	// instance (its primary and every alias) together with every host in
+	// cached that the table serves as that instance (a name served through
+	// a wildcard alias).
+	instanceHosts(owner registry.Route, cached []string) []string
+	// ownsHost reports whether owner still owns host in the live table, so
+	// a purge acting for owner may touch host's LRU entries (purgeOwns).
+	ownsHost(owner registry.Route, host string) bool
+}
+
+type purgeBridgeRef struct{ b purgeBridge }
+
+// setBridge installs b (nil removes it).
+func (c *Cache) setBridge(b purgeBridge) {
+	if b == nil {
+		c.bridge.Store(nil)
+		return
+	}
+	c.bridge.Store(&purgeBridgeRef{b})
+}
+
+// cachedHosts lists every host the LRU holds an entry for.
+func (c *Cache) cachedHosts() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]string, 0, len(c.byHost))
+	for h := range c.byHost {
+		out = append(out, h)
+	}
+	return out
+}
+
+// purgeBridgeOf is the installed bridge, or nil.
+func (c *Cache) purgeBridgeOf() purgeBridge {
+	if r := c.bridge.Load(); r != nil {
+		return r.b
+	}
+	return nil
 }
 
 type cacheURLKey struct {
@@ -151,7 +228,96 @@ func NewCache(maxEntries, maxBodyBytes int) *Cache {
 		byURL:        make(map[cacheURLKey]map[cacheFullKey]*list.Element),
 		byPath:       make(map[cachePathKey]map[cacheFullKey]*list.Element),
 		byHost:       make(map[string]map[cacheFullKey]*list.Element),
+		inputs:       make(map[string]string),
 	}
+}
+
+// NoteProcessInputs records that host's current process was started from
+// inputs: the activator calls it when a process becomes current, never at
+// staging. An empty inputs withdraws the host's: a process whose inputs
+// are not known answers nothing that may be stored.
+func (c *Cache) NoteProcessInputs(host, inputs string) {
+	if c == nil {
+		return
+	}
+	c.inputsMu.Lock()
+	defer c.inputsMu.Unlock()
+	if inputs == "" {
+		delete(c.inputs, host)
+		return
+	}
+	if c.inputs == nil {
+		c.inputs = make(map[string]string)
+	}
+	c.inputs[host] = inputs
+}
+
+// ProcessInputs is the inputs host's current process was started from, as
+// last published by NoteProcessInputs. false: none are known.
+func (c *Cache) ProcessInputs(host string) (string, bool) {
+	if c == nil {
+		return "", false
+	}
+	c.inputsMu.Lock()
+	defer c.inputsMu.Unlock()
+	in, ok := c.inputs[host]
+	return in, ok
+}
+
+// SetCurrentInputs installs the answer to a route's current inputs: the
+// host wires the exec backend's CurrentInputs here.
+func (c *Cache) SetCurrentInputs(f func(registry.Route) (string, bool)) {
+	c.inputsMu.Lock()
+	defer c.inputsMu.Unlock()
+	c.currentInputs = f
+}
+
+// SetRetainInputs installs the hook RetainInputs hands the hosts to keep:
+// the host wires the exec backend's RetainInputs here, so its cached reads
+// of departed instances' env files are dropped.
+func (c *Cache) SetRetainInputs(f func(keep func(host string) bool)) {
+	c.inputsMu.Lock()
+	defer c.inputsMu.Unlock()
+	c.retainInputs = f
+}
+
+// RetainInputs keeps the page inputs state of the hosts keep reports and
+// drops every other host's: the process inputs NoteProcessInputs recorded,
+// and, through the installed hook, the current-inputs reads behind
+// CurrentInputs. The edge calls it after each reload with the hosts the
+// registry has rows for, so the state is bounded by the instances on the
+// box, not by its history. The hook runs with no lock of the cache's held.
+func (c *Cache) RetainInputs(keep func(host string) bool) {
+	if c == nil {
+		return
+	}
+	c.inputsMu.Lock()
+	for h := range c.inputs {
+		if !keep(h) {
+			delete(c.inputs, h)
+		}
+	}
+	f := c.retainInputs
+	c.inputsMu.Unlock()
+	if f != nil {
+		f(keep)
+	}
+}
+
+// CurrentInputs is rt's current inputs from the installed hook, asked with
+// no lock of the cache's held. false with no hook, or when the hook does
+// not know them.
+func (c *Cache) CurrentInputs(rt registry.Route) (string, bool) {
+	if c == nil {
+		return "", false
+	}
+	c.inputsMu.Lock()
+	f := c.currentInputs
+	c.inputsMu.Unlock()
+	if f == nil {
+		return "", false
+	}
+	return f(rt)
 }
 
 // SetGenerations arms the generation guard (spec §7.2): a tagged entry is

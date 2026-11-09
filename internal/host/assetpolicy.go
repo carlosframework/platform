@@ -6,8 +6,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -96,9 +98,13 @@ func edgesChangeKey(fp, servingDigest string) string {
 // edge.LocalAssets. The writer's own state (written, knownAt) is touched only
 // by the edges file loop's goroutine.
 type assetPolicy struct {
-	reg       *registry.Registry
-	auth      *assetAuthority
-	manifests *assetManifestCache
+	reg  *registry.Registry
+	auth *assetAuthority
+	// manifests is the manifest cache, published once by bindManifests (or
+	// at construction). Nil until then: the agent hands the policy to the
+	// edge before the edges file loop has opened its store, so requests may
+	// ask DeclaresPrefix before the bind (R3-6).
+	manifests atomic.Pointer[assetManifestCache]
 	serving   servingBuild
 
 	// written is the block this process last wrote for each host, with the
@@ -121,6 +127,15 @@ type assetPolicy struct {
 	// snap is the last settled decision For and Declared answer from, stored
 	// only by the edges file writer.
 	snap atomic.Pointer[assetSnapshot]
+
+	// The page cache's background declaration reads (DeclaresPrefix,
+	// WantDeclarations): the builds waiting to be read, keyed by
+	// assetManifestKey; when each failed read may be tried again; and
+	// whether the loader goroutine is running. All under wantMu.
+	wantMu      sync.Mutex
+	wantQueue   map[string]wantedBuild
+	wantFailed  map[string]time.Time
+	wantRunning bool
 
 	// publishing gates the whole policy for the writer (active): false until
 	// the ready hook has opened this box's asset store and armed its edge
@@ -146,7 +161,11 @@ func armAssetPolicy(getenv func(string) string, reg *registry.Registry, auth *as
 	if sb == nil {
 		sb = noServingBuild
 	}
-	return &assetPolicy{reg: reg, auth: auth, manifests: manifests, serving: sb, written: map[string]writtenAssets{}}
+	p := &assetPolicy{reg: reg, auth: auth, serving: sb, written: map[string]writtenAssets{}}
+	if manifests != nil {
+		p.manifests.Store(manifests)
+	}
+	return p
 }
 
 // allowPublication opens the writer's gate (active): the box's asset store
@@ -173,12 +192,13 @@ func (p *assetPolicy) active() *assetPolicy {
 // edges file loop reads through its own store handle. The agent builds the
 // one policy before that loop has opened the store, and hands it to both the
 // loop and the edge (drift D12); the loop binds it once, before its first
-// pass. Like written and knownAt, manifests is the writer's alone: For,
-// Declared and AssetsReady never touch it, so the edge may already be
-// calling them. A policy that already has a cache keeps it.
+// pass. For, Declared and AssetsReady never touch it; DeclaresPrefix and
+// the background declaration loader read it through the atomic pointer, so
+// the edge may already be calling them, and answers unknown until the bind
+// (R3-6). A policy that already has a cache keeps it.
 func (p *assetPolicy) bindManifests(c *assetManifestCache) {
-	if p != nil && p.manifests == nil {
-		p.manifests = c
+	if p != nil && c != nil {
+		p.manifests.CompareAndSwap(nil, c)
 	}
 }
 
@@ -335,7 +355,7 @@ func (p *assetPolicy) decide(ctx context.Context, in assetInputs, clocks assetCl
 	}
 	var paths []string
 	for _, b := range builds {
-		bp, ok := p.manifests.paths(ctx, acct, app, b)
+		bp, ok := p.manifests.Load().paths(ctx, acct, app, b)
 		if !ok {
 			continue // that build publishes no paths until it can be read
 		}
@@ -418,6 +438,137 @@ func (p *assetPolicy) Declared(host, build, path string) bool {
 	return slices.ContainsFunc(paths, func(prefix string) bool { return strings.HasPrefix(path, prefix) })
 }
 
+// assetDeclarationsQueueMax bounds the builds waiting for a background
+// declaration read; a build asked for while it is full is asked again by a
+// later request.
+const assetDeclarationsQueueMax = 64
+
+// assetDeclarationsRetry is how long a build whose declaration read failed
+// waits before a request may queue it again, so a missing manifest is not
+// read at the request rate.
+const assetDeclarationsRetry = time.Minute
+
+// assetDeclarationsReadTimeout bounds one background manifest read.
+const assetDeclarationsReadTimeout = 30 * time.Second
+
+// wantedBuild is one build waiting for a background declaration read.
+type wantedBuild struct{ acct, app, build string }
+
+var _ interface {
+	DeclaresPrefix(account, app, build, path string) (declared, known bool)
+} = (*assetPolicy)(nil)
+
+// DeclaresPrefix reports whether build of account/app, the serving route's
+// own owner and build as the edge holds them, declares an asset prefix of
+// path (the page cache's rule, edge page cache plan 1 Task 7, P2-9 and
+// R2-5): declared prefixes belong to the asset cache, so a page under one is
+// never stored. The owner comes from the caller, never from a snapshot, so
+// the answer is always the serving app's manifest, even just after a route
+// changed owner. known is false when the answer is not held: the manifest
+// cache is not bound yet (R3-6), an argument is empty, or the build's
+// manifest has not been read. In the last case it queues a background read
+// (WantDeclarations), so a later request knows. It reads only the manifest
+// cache, never the bucket, and AssetsOff does not change its answer. Safe
+// for concurrent calls.
+func (p *assetPolicy) DeclaresPrefix(account, app, build, path string) (declared, known bool) {
+	if p == nil || account == "" || app == "" || build == "" {
+		return false, false
+	}
+	c := p.manifests.Load()
+	if c == nil {
+		return false, false
+	}
+	paths, ok := c.cached(account, app, build)
+	if !ok {
+		p.WantDeclarations(account, app, build)
+		return false, false
+	}
+	return slices.ContainsFunc(paths, func(prefix string) bool { return prefix != "" && strings.HasPrefix(path, prefix) }), true
+}
+
+// WantDeclarations queues a background read of acct/app build's manifest
+// into the manifest cache, on the policy's own goroutine, never the caller's.
+// A build already held, already queued, or whose last read failed within
+// assetDeclarationsRetry is not queued again, and the queue holds at most
+// assetDeclarationsQueueMax builds.
+func (p *assetPolicy) WantDeclarations(acct, app, build string) {
+	if p == nil || acct == "" || app == "" || build == "" {
+		return
+	}
+	c := p.manifests.Load()
+	if c == nil {
+		return
+	}
+	if _, ok := c.cached(acct, app, build); ok {
+		return
+	}
+	k := assetManifestKey(acct, app, build)
+	now := time.Now()
+	p.wantMu.Lock()
+	defer p.wantMu.Unlock()
+	if until, ok := p.wantFailed[k]; ok {
+		if now.Before(until) {
+			return
+		}
+		delete(p.wantFailed, k)
+	}
+	if _, ok := p.wantQueue[k]; ok || len(p.wantQueue) >= assetDeclarationsQueueMax {
+		return
+	}
+	if p.wantQueue == nil {
+		p.wantQueue = map[string]wantedBuild{}
+	}
+	p.wantQueue[k] = wantedBuild{acct: acct, app: app, build: build}
+	if !p.wantRunning {
+		p.wantRunning = true
+		go p.loadDeclarations(c)
+	}
+}
+
+// loadDeclarations reads the queued builds' manifests into c one at a time,
+// and returns when the queue is empty. A build stays in the queue while it
+// is read, so it is not queued twice; a failed read is remembered for
+// assetDeclarationsRetry.
+func (p *assetPolicy) loadDeclarations(c *assetManifestCache) {
+	for {
+		p.wantMu.Lock()
+		var k string
+		var w wantedBuild
+		for k, w = range p.wantQueue {
+			break
+		}
+		if k == "" {
+			p.wantRunning = false
+			p.wantMu.Unlock()
+			return
+		}
+		p.wantMu.Unlock()
+
+		ctx, cancel := context.WithTimeout(context.Background(), assetDeclarationsReadTimeout)
+		_, ok := c.paths(ctx, w.acct, w.app, w.build)
+		cancel()
+
+		now := time.Now()
+		p.wantMu.Lock()
+		delete(p.wantQueue, k)
+		if !ok {
+			if p.wantFailed == nil {
+				p.wantFailed = map[string]time.Time{}
+			}
+			for fk, until := range p.wantFailed {
+				if !now.Before(until) {
+					delete(p.wantFailed, fk)
+				}
+			}
+			p.wantFailed[k] = now.Add(assetDeclarationsRetry)
+		}
+		p.wantMu.Unlock()
+		if !ok {
+			log.Printf("agent: page cache: could not read the asset declarations of %s %s build %s; its pages are not cached until a later read works", w.acct, w.app, w.build)
+		}
+	}
+}
+
 // assetSnapshot is one settled decision for every hostname this box could
 // catch for itself: For's answers (pooled routes included, aliases whatever
 // their DNS) and the declared paths of every build the manifest cache held.
@@ -458,7 +609,7 @@ func (p *assetPolicy) buildSnapshot(ctx context.Context, in assetInputs, clocks 
 	for alias := range in.aliasOf {
 		consider(alias)
 	}
-	s.builds = p.manifests.all()
+	s.builds = p.manifests.Load().all()
 	return s
 }
 

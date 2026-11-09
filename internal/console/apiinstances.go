@@ -2947,6 +2947,10 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 		// Absent leaves the record alone. assetsSwitch (apiassets.go) reads
 		// it and holds the refusal for anything else.
 		Assets *string `json:"assets"`
+		// Pages is the instance's page-cache opt-out, shaped like Assets:
+		// "on" takes part, "off" publishes no page index. pagesSwitch
+		// (apipages.go) reads it and holds the refusal for anything else.
+		Pages *string `json:"pages"`
 		// Message is the caller's optional reason for the change, recorded on
 		// the audit row (checkedActivityMessage owns its refusal).
 		Message string `json:"message"`
@@ -2962,7 +2966,7 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if req.Addrs == nil && req.Probe == nil && req.Steering == nil && req.Environment == nil && req.Gate == nil &&
-		req.RateLimit == nil && req.Assets == nil {
+		req.RateLimit == nil && req.Assets == nil && req.Pages == nil {
 		jsonError(w, http.StatusBadRequest,
 			"nothing to update — send addrs, probe, steering, environment, gate, or a combination")
 		return
@@ -2989,6 +2993,10 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 	// Before the record is read: a value that is neither on nor off is
 	// refused with nothing read or written.
 	assets, ok := assetsSwitch(w, req.Assets)
+	if !ok {
+		return
+	}
+	pages, ok := pagesSwitch(w, req.Pages)
 	if !ok {
 		return
 	}
@@ -3095,6 +3103,9 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 	}
 	if req.Assets != nil {
 		rec.Assets = assets
+	}
+	if req.Pages != nil {
+		rec.Pages = pages
 	}
 	// Checked here rather than left to ValidateShape so that a value above
 	// the account's plan ceiling is refused in the plan's terms (approved
@@ -3240,6 +3251,9 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 	}
 	if req.Assets != nil {
 		changed = append(changed, "assets")
+	}
+	if req.Pages != nil {
+		changed = append(changed, "pages")
 	}
 	if req.RateLimit != nil {
 		changed = append(changed, "rate_limit")

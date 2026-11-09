@@ -113,7 +113,7 @@ var forwardShape = map[string]string{
 	"Socket": "forbidden", "Addr": "forbidden", "Addrs": "forbidden", "Health": "forbidden",
 	"HoldOp": "forbidden", "Incarnation": "forbidden", "ServingSeq": "forbidden",
 	"SeedSource": "forbidden", "ImportGate": "forbidden", "AssetsOff": "forbidden",
-	"AssetGen": "forbidden", "LastError": "forbidden", "DBPath": "forbidden",
+	"AssetGen": "forbidden", "PagesOff": "forbidden", "LastError": "forbidden", "DBPath": "forbidden",
 	"Version": "forbidden", "PrevVersion": "forbidden", "GoodVersion": "forbidden",
 	"GoodDigest": "forbidden", "GoodDemand": "forbidden", "ServingVersion": "forbidden",
 	"Pool": "forbidden", "Environment": "forbidden", "Tunnel": "forbidden",
@@ -153,6 +153,7 @@ var ForwardForbidden = []ForwardColumn{
 	{"ImportGate", "import_gate", "TEXT"},
 	{"AssetsOff", "assets_off", "INTEGER"},
 	{"AssetGen", "asset_gen", "TEXT"},
+	{"PagesOff", "pages_off", "INTEGER"},
 	{"LastError", "last_error", "TEXT"},
 	{"DBPath", "db_path", "TEXT"},
 	{"Version", "version", "TEXT"},
@@ -213,6 +214,7 @@ func (t Route) InertForward() bool {
 		t.ImportGate == "" &&
 		!t.AssetsOff &&
 		t.AssetGen == "" &&
+		!t.PagesOff &&
 		t.LastError == "" &&
 		t.DBPath == "" &&
 		t.Version == "" &&
