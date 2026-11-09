@@ -3795,6 +3795,14 @@ func domainsTickConfig(getenv func(string) string, publicIP string) (domains.Con
 		AcmeDir: filepath.Join(dd, "acme"),
 		Now:     time.Now,
 		Resolve: resolveHost,
+		// #724: the uncached second look, for a customer hostname the
+		// cached answer says does not point here yet. The cached resolver
+		// still finds the zone's nameservers and our own CNAME target.
+		ResolveFresh: (&domains.FreshResolver{
+			LookupNS:    net.DefaultResolver.LookupNS,
+			LookupHost:  net.DefaultResolver.LookupHost,
+			LookupCNAME: net.DefaultResolver.LookupCNAME,
+		}).Resolve,
 	}
 	// EdgeIPs is deliberately left nil here — a Config out of this function
 	// alone stamps nothing. domainsLoop installs the fold once it has a

@@ -4,3 +4,15 @@ package domains
 // row through the edge (rootfs_apex_test.go): package edge imports this one,
 // so only an external test package can import both.
 var MintedRoute = mintedRoute
+
+// SetFreshPassMax shrinks the per-pass fresh-lookup bound for a test and
+// returns the restore.
+func SetFreshPassMax(n int) (restore func()) {
+	old := freshPassMax
+	freshPassMax = n
+	return func() { freshPassMax = old }
+}
+
+// PublicNameserver is publicNameserver, the fresh lookup's destination
+// policy.
+var PublicNameserver = publicNameserver

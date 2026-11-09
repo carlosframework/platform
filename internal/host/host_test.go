@@ -770,6 +770,11 @@ func TestDomainsTickConfig(t *testing.T) {
 	if got.Resolve == nil || got.Now == nil {
 		t.Error("Resolve/Now seams not populated on a configured deployment")
 	}
+	// #724: the uncached second look for a customer's hostname is wired in
+	// production, not only in the domains tests.
+	if got.ResolveFresh == nil {
+		t.Error("ResolveFresh not populated on a configured deployment")
+	}
 
 	// No explicit edge IPs: the box's own public IP (IMDS) is the default.
 	got, envIPs, _ = domainsTickConfig(env(map[string]string{"PLATFORM_APPS_DOMAIN": "oncarlos.test"}), "9.9.9.9")

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"net"
 	"os"
 	"path/filepath"
@@ -41,6 +42,9 @@ type Config struct {
 	// Resolve is the DNS seam (net resolver in production, a fake in
 	// tests); nil skips DNS stamping entirely.
 	Resolve func(host string) ([]string, error)
+	// ResolveFresh asks without any cache (#724); see freshUpgrade. nil
+	// leaves every verdict to Resolve alone.
+	ResolveFresh func(host string) ([]string, error)
 	// AcmeDir is the edge's autocert DirCache directory; "" skips TLS
 	// stamping entirely.
 	AcmeDir string
@@ -493,8 +497,24 @@ func StampHealth(ctx context.Context, reg *registry.Registry, cfg Config, routes
 			// gone. A customer who deletes their record must stop reading
 			// "pointing" — refusing that news would be the same lie in the
 			// opposite direction.
-			for _, rt := range routes {
-				status := dnsStatus(cfg.Resolve, rt.Host, edge)
+			routeStatus := make([]string, len(routes))
+			for i, rt := range routes {
+				routeStatus[i] = dnsStatus(cfg.Resolve, rt.Host, edge)
+			}
+			aliasStatus := make([]string, len(aliases))
+			for i, a := range aliases {
+				aliasStatus[i] = dnsStatus(cfg.Resolve, a.Alias, edge)
+			}
+			var candidates []freshCandidate
+			for i, rt := range routes {
+				candidates = append(candidates, freshCandidate{rt.Host, &routeStatus[i]})
+			}
+			for i, a := range aliases {
+				candidates = append(candidates, freshCandidate{a.Alias, &aliasStatus[i]})
+			}
+			freshUpgrade(cfg, edge, candidates)
+			for i, rt := range routes {
+				status := routeStatus[i]
 				if status == unresolvedDNS && rt.DNSStatus != "" {
 					continue
 				}
@@ -502,8 +522,8 @@ func StampHealth(ctx context.Context, reg *registry.Registry, cfg Config, routes
 					log.Printf("domains: stamp dns on %s: %v", rt.Host, err)
 				}
 			}
-			for _, a := range aliases {
-				status := dnsStatus(cfg.Resolve, a.Alias, edge)
+			for i, a := range aliases {
+				status := aliasStatus[i]
 				if status == unresolvedDNS && a.DNSStatus != "" {
 					continue
 				}
@@ -565,6 +585,80 @@ func dnsStatus(resolve func(host string) ([]string, error), host string, edge ma
 		}
 	}
 	return "elsewhere"
+}
+
+// freshCandidate is one name section 4 stamps and the verdict the cached
+// lookup gave it, which freshUpgrade may raise in place.
+type freshCandidate struct {
+	host   string
+	status *string
+}
+
+// The per-pass bound on fresh lookups (#724). Each costs at most the
+// FreshResolver's Timeout, and a deployment can carry any number of names
+// that do not point here (abandoned attaches stay that way forever), so
+// without a bound the pass would grow with them. Variables so tests can
+// shrink them.
+var (
+	freshPassMax  = 64
+	freshPassTime = 30 * time.Second
+)
+
+// freshUpgrade gives a customer hostname that does not point here yet a
+// second, uncached look (#724).
+//
+// The cached answer is the box's resolver's, and that resolver holds a
+// "no such name" for the zone's SOA minimum: a customer who attaches a
+// hostname and then adds the record (the order attach prints) is read as
+// "" for 30 minutes to a day after the record went live, and the alias stays
+// unpublished all that time. A customer moving a name from another host has
+// the same wait on the old record's TTL ("elsewhere").
+//
+// The fresh answer may only UPGRADE a verdict to "pointing". Every other
+// fresh result (no record, another address, a failure) leaves the cached
+// verdict as it was, so this path can never unpublish anything or turn an
+// answer into "unresolved". A cached lookup that FAILED is left alone too:
+// that is our resolver's fault, handled by section 4's hold-last-verdict
+// rule. Names under the apps domain are the platform's own zone, and names
+// with no possible public zone (sidecar hosts under .internal) have nothing
+// to ask; neither is eligible, so neither takes a share of the budget.
+//
+// Eligible names are visited in a random order and the pass stops after
+// freshPassMax lookups or freshPassTime, so a large backlog is worked
+// through across passes instead of stretching any one of them.
+func freshUpgrade(cfg Config, edge map[string]bool, candidates []freshCandidate) {
+	if cfg.ResolveFresh == nil {
+		return
+	}
+	apps := strings.ToLower(cfg.AppsDomain)
+	var eligible []freshCandidate
+	for _, c := range candidates {
+		if *c.status != "" && *c.status != "elsewhere" {
+			continue
+		}
+		h := strings.ToLower(strings.TrimSuffix(c.host, "."))
+		if !freshPublicName(h) || (apps != "" && (h == apps || strings.HasSuffix(h, "."+apps))) {
+			continue
+		}
+		eligible = append(eligible, c)
+	}
+	rand.Shuffle(len(eligible), func(i, j int) { eligible[i], eligible[j] = eligible[j], eligible[i] })
+	start := time.Now()
+	for n, c := range eligible {
+		if n >= freshPassMax || time.Since(start) >= freshPassTime {
+			return
+		}
+		ips, err := cfg.ResolveFresh(c.host)
+		if err != nil {
+			continue
+		}
+		for _, ip := range ips {
+			if edge[ip] {
+				*c.status = "pointing"
+				break
+			}
+		}
+	}
 }
 
 // OpsSqid is the built-in ops account's frozen sqid (registry id 1). Every
