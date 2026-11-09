@@ -47,7 +47,7 @@ type Config struct {
 	// leaves every verdict to Resolve alone.
 	ResolveFresh func(host string) ([]string, error)
 	// ResolveUpgrade is the fresh look for a published name's upgrade: the
-	// name's nearest zone first, then ResolveFresh's walk (FreshResolver's
+	// name's nearest zones first, then ResolveFresh's walk (FreshResolver's
 	// ResolveUpgrade); nil uses ResolveFresh. Never used for a new name.
 	ResolveUpgrade func(host string) ([]string, error)
 	// FreshForget ends ResolveFresh's failure backoff for a host (the same
@@ -58,6 +58,10 @@ type Config struct {
 	// new name whose fresh look failed (see dnsVerdicts). nil takes the
 	// cached look on the first failure.
 	FreshStrike func(host string) (second bool)
+	// FreshRetain is the same resolver's Retain: dnsVerdicts hands it the
+	// pass's hostnames, so the resolver drops what it remembers about
+	// names the deployment no longer carries. nil skips that.
+	FreshRetain func(hosts []string)
 	// AcmeDir is the edge's autocert DirCache directory; "" skips TLS
 	// stamping entirely.
 	AcmeDir string
@@ -634,6 +638,11 @@ var (
 // the same pass and take the cached look the first had just held. A host is
 // treated as published if any of its rows was "pointing", and as checked
 // when its least recently checked row was.
+//
+// The pass's hostnames go to cfg.FreshRetain first: these are every route
+// and alias the box carries, so whatever the resolver remembers about any
+// other name (a failure backoff, a pending strike) belongs to a name that
+// has been removed, and is dropped.
 func dnsVerdicts(cfg Config, edge map[string]bool, candidates []freshCandidate) {
 	key := func(host string) string { return strings.ToLower(strings.TrimSuffix(host, ".")) }
 	var hosts []freshCandidate
@@ -651,6 +660,13 @@ func dnsVerdicts(cfg Config, edge map[string]bool, candidates []freshCandidate) 
 		if c.checked < hosts[i].checked {
 			hosts[i].checked = c.checked
 		}
+	}
+	if cfg.FreshRetain != nil {
+		names := make([]string, len(hosts))
+		for i, h := range hosts {
+			names[i] = h.host
+		}
+		cfg.FreshRetain(names)
 	}
 	hostVerdicts(cfg, edge, hosts)
 	for _, c := range candidates {
@@ -687,8 +703,8 @@ func dnsVerdicts(cfg Config, edge map[string]bool, candidates []freshCandidate) 
 // decides the verdict only for names that were not "pointing" before this
 // pass, and a published name stays decided by the cached path plus that
 // upgrade, as before. The upgrade look is ResolveUpgrade: the name's
-// nearest zone first, as on main, then top-down from the registrable
-// domain if that gives no answer. A cached lookup that FAILED is not
+// nearest zones first, as on main, then top-down from the registrable
+// domain if they give no answer. A cached lookup that FAILED is not
 // upgraded either: that is our resolver's fault, handled by section 4's
 // hold-last-verdict rule.
 //
