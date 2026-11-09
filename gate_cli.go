@@ -15,6 +15,8 @@ import (
 	"log"
 	"os"
 	"strings"
+
+	"github.com/carlosframework/platform/internal/clireg"
 )
 
 const gateUsage = `usage: carlos gate <set|clear|list> [flags]
@@ -36,21 +38,22 @@ clearing the password signs everyone out at once. The box picks the change
 up within seconds of the next converge tick.
 `
 
-func runGate(args []string) {
-	if len(args) > 0 {
-		switch args[0] {
-		case "set":
-			runGateSet(args[1:])
-			return
-		case "clear":
-			runGateClear(args[1:])
-			return
-		case "list":
-			runGateList(args[1:])
-			return
-		}
+// gateCommand is `carlos gate`: set, clear and list, and
+// log.Fatal(gateUsage) bare or for any other word.
+func gateCommand() *clireg.Node {
+	const cust = clireg.Customer
+	return &clireg.Node{
+		Name:     "gate",
+		Audience: cust,
+		Children: []*clireg.Node{
+			raw("set", cust, runGateSet),
+			raw("clear", cust, runGateClear),
+			raw("list", cust, runGateList),
+		},
+		Fallback: func(args, consumed []string) {
+			log.Fatal(gateUsage)
+		},
 	}
-	log.Fatal(gateUsage)
 }
 
 func requireGateAPISession(consoleFlag string) *apiSession {

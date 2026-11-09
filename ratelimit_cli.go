@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/carlosframework/platform/internal/clireg"
 	"github.com/carlosframework/platform/internal/ratelimit"
 )
 
@@ -76,21 +77,22 @@ func ratelimitCopy(text string, pairs ...string) string {
 	return text
 }
 
-func runRatelimit(args []string) {
-	if len(args) > 0 {
-		switch args[0] {
-		case "show":
-			runRatelimitShow(args[1:])
-			return
-		case "set":
-			runRatelimitSet(args[1:])
-			return
-		case "clear":
-			runRatelimitClear(args[1:])
-			return
-		}
+// ratelimitCommand is `carlos ratelimit`: show, set and clear, and
+// log.Fatal(ratelimitUsage) bare or for any other word.
+func ratelimitCommand() *clireg.Node {
+	const cust = clireg.Customer
+	return &clireg.Node{
+		Name:     "ratelimit",
+		Audience: cust,
+		Children: []*clireg.Node{
+			raw("show", cust, runRatelimitShow),
+			raw("set", cust, runRatelimitSet),
+			raw("clear", cust, runRatelimitClear),
+		},
+		Fallback: func(args, consumed []string) {
+			log.Fatal(ratelimitUsage)
+		},
 	}
-	log.Fatal(ratelimitUsage)
 }
 
 func requireRatelimitAPISession(consoleFlag string) *apiSession {

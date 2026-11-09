@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/carlosframework/platform/internal/clireg"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -41,20 +42,21 @@ const featuresSetUsage = `usage: carlos features set -app <a> [-account <a>] [-a
 const featuresListUsage = `usage: carlos features list -app <a> [-account <a>] [-account-id <id>] [-console <origin>]
 `
 
-// runFeatures dispatches the sub-verbs. set/list are positional words, not
-// flags, and must never reach fs.Parse — runDomains' shape.
-func runFeatures(args []string) {
-	if len(args) > 0 {
-		switch args[0] {
-		case "set":
-			runFeaturesSet(args[1:])
-			return
-		case "list":
-			runFeaturesList(args[1:])
-			return
-		}
+// featuresCommand is `carlos features`: set and list, and
+// log.Fatal(featuresUsage) bare or for any other word.
+func featuresCommand() *clireg.Node {
+	const cust = clireg.Customer
+	return &clireg.Node{
+		Name:     "features",
+		Audience: cust,
+		Children: []*clireg.Node{
+			raw("set", cust, runFeaturesSet),
+			raw("list", cust, runFeaturesList),
+		},
+		Fallback: func(args, consumed []string) {
+			log.Fatal(featuresUsage)
+		},
 	}
-	log.Fatal(featuresUsage)
 }
 
 // parseFeatureArgs turns the positional key=value words into the door's

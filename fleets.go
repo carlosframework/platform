@@ -28,6 +28,7 @@ import (
 	"text/tabwriter"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/clireg"
 	"github.com/carlosframework/platform/internal/registry"
 )
 
@@ -127,39 +128,41 @@ Every verb here is signed-in only (carlos auth login) — fleets are
 console-tracked state, with no bucket-direct fallback.
 `
 
-// RunFleets dispatches the fleets sub-verbs.
+// RunFleets runs `carlos fleets` from its subtree; tests call it directly.
 func RunFleets(args []string) {
-	if len(args) == 0 {
-		fmt.Fprint(os.Stderr, fleetsUsage)
-		os.Exit(1)
-	}
-	switch args[0] {
-	case "create":
-		runFleetsCreate(args[1:])
-	case "boxes":
-		if len(args) < 2 || args[1] != "add" {
-			log.Fatal("usage: carlos fleets boxes add --boxes <count> <fleet>")
-		} // COPY
-		runFleetsManagedAdd(args[2:])
-	case "add-box":
-		runFleetsAddBox(args[1:])
-	case "rotate-token":
-		runFleetsRotateToken(args[1:])
-	case "tag-box":
-		runFleetsTagBox(args[1:])
-	case "drain":
-		runFleetsDrain(args[1:])
-	case "detach-box":
-		runFleetsDetachBox(args[1:])
-	case "secrets-key":
-		runFleetsSecretsKey(args[1:])
-	case "show":
-		runFleetsShow(args[1:])
-	case "ls":
-		runFleetsList(args[1:])
-	default:
-		fmt.Fprint(os.Stderr, fleetsUsage)
-		os.Exit(1)
+	clireg.Dispatch(fleetsCommand(), args)
+}
+
+// fleetsCommand is `carlos fleets`: its sub-verbs (boxes with its one
+// word, add), and fleetsUsage (stderr, exit 1) bare or for any other word.
+func fleetsCommand() *clireg.Node {
+	const cust = clireg.Customer
+	return &clireg.Node{
+		Name:     "fleets",
+		Audience: cust,
+		Children: []*clireg.Node{
+			raw("create", cust, runFleetsCreate),
+			{
+				Name:     "boxes",
+				Audience: cust,
+				Children: []*clireg.Node{raw("add", cust, runFleetsManagedAdd)},
+				Fallback: func(args, consumed []string) {
+					log.Fatal("usage: carlos fleets boxes add --boxes <count> <fleet>") // COPY
+				},
+			},
+			raw("add-box", cust, runFleetsAddBox),
+			raw("rotate-token", cust, runFleetsRotateToken),
+			raw("tag-box", cust, runFleetsTagBox),
+			raw("drain", cust, runFleetsDrain),
+			raw("detach-box", cust, runFleetsDetachBox),
+			raw("secrets-key", cust, runFleetsSecretsKey),
+			raw("show", cust, runFleetsShow),
+			raw("ls", cust, runFleetsList),
+		},
+		Fallback: func(args, consumed []string) {
+			fmt.Fprint(os.Stderr, fleetsUsage)
+			os.Exit(1)
+		},
 	}
 }
 

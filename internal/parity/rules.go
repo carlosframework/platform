@@ -13,8 +13,12 @@ type Problem struct {
 	RowID, Msg string
 }
 
-// String names the file, line and row, then says what to fix.
+// String names the file, line and row, then says what to fix. A problem
+// with no row is against the command projection, parity/cli.tsv.
 func (p Problem) String() string {
+	if p.RowID == "" {
+		return fmt.Sprintf("%s:%d: %s", cliFile, p.Line, p.Msg)
+	}
 	return fmt.Sprintf("parity/parity.tsv:%d: row %s: %s", p.Line, p.RowID, p.Msg)
 }
 

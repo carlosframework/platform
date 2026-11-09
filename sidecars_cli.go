@@ -40,6 +40,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/clireg"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -520,28 +521,30 @@ func runSidecarsLogs(args []string) {
 	runLogs(logsArgs)
 }
 
-// runSidecars dispatches carlos sidecars' subcommand words BEFORE any flag
-// parsing — runInstances' own contract (cli.go): a subcommand word is not
-// a flag. Unlike instances, every word here is required; there is no bare
-// box-local listing form for a sidecar (it has no route to list).
-func runSidecars(args []string) {
-	if len(args) == 0 {
-		log.Fatal(sidecarsEnableUsage)
-	}
-	switch args[0] {
-	case "enable":
-		runSidecarsEnable(args[1:])
-	case "create":
-		runSidecarsCreate(args[1:])
-	case "ls":
-		runSidecarsList(args[1:])
-	case "wake":
-		runSidecarsWake(args[1:])
-	case "rm":
-		runSidecarsRm(args[1:])
-	case "logs":
-		runSidecarsLogs(args[1:])
-	default:
-		log.Fatalf("carlos sidecars: unknown subcommand %q\n%s", args[0], sidecarsEnableUsage)
+// sidecarsCommand is `carlos sidecars`: its subcommand words, taken
+// BEFORE any flag parsing — instancesCommand's own contract (cli.go): a
+// subcommand word is not a flag. Unlike instances, every word here is
+// required; there is no bare box-local listing form for a sidecar (it has
+// no route to list): bare is log.Fatal(sidecarsEnableUsage), any other
+// word an unknown subcommand.
+func sidecarsCommand() *clireg.Node {
+	const cust = clireg.Customer
+	return &clireg.Node{
+		Name:     "sidecars",
+		Audience: cust,
+		Children: []*clireg.Node{
+			raw("enable", cust, runSidecarsEnable),
+			raw("create", cust, runSidecarsCreate),
+			raw("ls", cust, runSidecarsList),
+			raw("wake", cust, runSidecarsWake),
+			raw("rm", cust, runSidecarsRm),
+			raw("logs", cust, runSidecarsLogs),
+		},
+		Fallback: func(args, consumed []string) {
+			if len(args) == 0 {
+				log.Fatal(sidecarsEnableUsage)
+			}
+			log.Fatalf("carlos sidecars: unknown subcommand %q\n%s", args[0], sidecarsEnableUsage)
+		},
 	}
 }

@@ -32,6 +32,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/carlosframework/platform/internal/clireg"
 )
 
 const storeScanUsage = `usage: carlos store scan <request|status|grant|revoke|sweep|enforce|rotate-webhook-key> [flags]
@@ -58,29 +60,32 @@ const storeScanUsage = `usage: carlos store scan <request|status|grant|revoke|sw
 Flags: --account/--account-id to disambiguate, --console to pick a console.
 `
 
-func runStoreScan(args []string) {
-	if len(args) == 0 {
-		fmt.Fprint(os.Stderr, storeScanUsage)
-		os.Exit(1)
+// storeScanCommand is `carlos store scan`: grant, revoke, sweep and
+// rotate-webhook-key share runStoreScanSimple, each passing its word;
+// enforce is one raw leaf (its on|off is an enum positional read from
+// anywhere in its arguments). Bare or any other word is storeScanUsage on
+// stderr, exit 1.
+func storeScanCommand() *clireg.Node {
+	const cust = clireg.Customer
+	simple := func(verb string) *clireg.Node {
+		return raw(verb, cust, func(args []string) { runStoreScanSimple(args, verb) })
 	}
-	switch args[0] {
-	case "request":
-		runStoreScanRequest(args[1:])
-	case "status":
-		runStoreScanStatus(args[1:])
-	case "grant":
-		runStoreScanSimple(args[1:], "grant")
-	case "revoke":
-		runStoreScanSimple(args[1:], "revoke")
-	case "sweep":
-		runStoreScanSimple(args[1:], "sweep")
-	case "enforce":
-		runStoreScanEnforce(args[1:])
-	case "rotate-webhook-key":
-		runStoreScanSimple(args[1:], "rotate-webhook-key")
-	default:
-		fmt.Fprint(os.Stderr, storeScanUsage)
-		os.Exit(1)
+	return &clireg.Node{
+		Name:     "scan",
+		Audience: cust,
+		Children: []*clireg.Node{
+			raw("request", cust, runStoreScanRequest),
+			raw("status", cust, runStoreScanStatus),
+			simple("grant"),
+			simple("revoke"),
+			simple("sweep"),
+			raw("enforce", cust, runStoreScanEnforce),
+			simple("rotate-webhook-key"),
+		},
+		Fallback: func(args, consumed []string) {
+			fmt.Fprint(os.Stderr, storeScanUsage)
+			os.Exit(1)
+		},
 	}
 }
 

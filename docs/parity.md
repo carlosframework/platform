@@ -6,16 +6,16 @@ This page is generated from `parity/parity.tsv` and `parity/packages.tsv` by `ma
 
 Only customer rows are counted. Rows outside customer parity appear at the end.
 
-Only top-level CLI commands are checked against main.go. Subcommand rows stay hand-maintained until slice 4's registry.
+CLI rows are checked against the command registry (`parity/cli.tsv`).
 
 | Status | Rows |
 |---|---:|
 | both | 42 |
 | partial | 9 |
-| gap | 63 |
+| gap | 62 |
 | cli-only | 15 |
 | console-only | 17 |
-| Total | 146 |
+| Total | 145 |
 
 ## account
 
@@ -153,7 +153,7 @@ Only top-level CLI commands are checked against main.go. Subcommand rows stay ha
 | instances-updates | both | `instances set [--updates,--major,--pin]` | `POST /a/{sqid}/apps/{app}/instances/{host}/updates` |  |  |
 | instances-update | both | `instances update` | `POST /a/{sqid}/apps/{app}/instances/{host}/updates/install` |  |  |
 | instances-retry | both | `instances retry` | `POST /a/{sqid}/apps/{app}/instances/{host}/retry` |  |  |
-| steering | gap | `steering latency`<br>`steering off` |  | [wp-instances](#wp-instances) |  |
+| steering | gap | `steering` |  | [wp-instances](#wp-instances) |  |
 | routes | partial | `routes` | `GET /a/{sqid}/apps/{app}/instances`<br>`GET /a/{sqid}/apps/{app}/settings/{section}` |  | The console shows host and channel but no environment or replication column. |
 | restart | partial | `restart` | `POST /a/{sqid}/apps/{app}/restart`<br>`POST /a/{sqid}/apps/{app}/instances/{host}/restart` |  | The console has no environment scope and no dry-run list. |
 | move | gap | `move`<br>`move status`<br>`move cut`<br>`move abort`<br>`move resolve [--retry]`<br>`move offline stage`<br>`move offline start`<br>`move offline seal`<br>`move offline flip`<br>`move offline open`<br>`move offline finish`<br>`move offline abort`<br>`move offline status` |  | [wp-instances](#wp-instances) | Region moves; the instance page shows only that a move is running. |
@@ -195,7 +195,6 @@ Only top-level CLI commands are checked against main.go. Subcommand rows stay ha
 | canary-retire | console-only |  | `POST /a/{sqid}/apps/{app}/canary/retire` |  | Retires the canary's channel and refuses while any host follows it. No CLI verb retires a channel: canary rm deletes the instance and leaves the channel. |
 | channels | both | `channels` | `GET /a/{sqid}/apps/{app}/releases` |  |  |
 | channels-resign | gap | `channels resign` |  | [wp-settings](#wp-settings) |  |
-| channels-digests | gap | `channels digests` |  | [wp-settings](#wp-settings) | Shows whether channel pointers are digest-signed. |
 | pipeline | both | `pipeline show`<br>`pipeline init`<br>`pipeline set`<br>`pipeline add`<br>`pipeline remove` | `GET /a/{sqid}/apps/{app}/pipeline`<br>`POST /a/{sqid}/apps/{app}/pipeline`<br>`GET /a/{sqid}/apps/{app}/settings/{section}` |  |  |
 | releases | both | `releases` | `GET /a/{sqid}/apps/{app}/releases`<br>`GET /a/{sqid}/apps/{app}/deployments` |  |  |
 | releases-retention | partial | `releases retention` | `GET /a/{sqid}/apps/{app}/releases` |  | The console shows the keep count only; it cannot set it or do a dry run. |
@@ -264,7 +263,7 @@ Discussion #734.
 - `instances-set-environment` (instances), CLI has `instances set-environment`
 - `instances-set-assets` (instances), CLI has `instances set-assets`
 - `instances-set-pages` (instances), CLI has `instances set-pages`
-- `steering` (instances), CLI has `steering latency`, `steering off`
+- `steering` (instances), CLI has `steering`
 - `move` (instances), CLI has `move`, `move status`, `move cut`, `move abort`, `move resolve [--retry]`, `move offline stage`, `move offline start`, `move offline seal`, `move offline flip`, `move offline open`, `move offline finish`, `move offline abort`, `move offline status`
 
 <a id="wp-settings"></a>
@@ -278,7 +277,6 @@ Discussion #735.
 - `apps-copies` (apps), CLI has `apps set [--copies]`
 - `apps-update-defaults` (apps), CLI has `apps set [--instance-control,--default-updates,--default-major,--default-channel]`
 - `channels-resign` (releases), CLI has `channels resign`
-- `channels-digests` (releases), CLI has `channels digests`
 - `version-target` (releases), CLI has `version target`
 - `env-new-bundle` (config), CLI has `env set [--environment, new bundle]`
 - `env-exec-delivery` (config), CLI has `env exec-delivery`
@@ -398,7 +396,8 @@ Discussion #742.
 | op-billing | operator | `billing problems`<br>`billing close`<br>`billing house` |  | Billing problems and house accounts. |
 | op-instance-policy | operator | `apps set [--egress-allow,--size]`<br>`instances set [--size]` |  | Instance policy is set by an operator. |
 | op-upstreams | operator | `instances set-upstreams`<br>`instances create [--addr]` |  | TCP backends are set by an operator. |
-| op-digests | operator | `channels digests on`<br>`channels digests off` |  | The digest signing switch. |
+| op-digests | operator | `channels digests [on, off]` |  | The digest signing switch. |
+| channels-digests | operator | `channels digests [report]` |  | Operator only: the report needs a system operator (apiSystemRoller). Shows which channel pointers are digest-signed. |
 | op-releases-authorize | operator | `releases authorize` |  | Signs a promotion record for an old build. |
 | op-relay-rotate | operator | `relay rotate` |  | Rotates a region's relay master. |
 | op-move-lost | operator | `move resolve [--declare-lost]` |  | Declares a box lost in the middle of a move. |
@@ -425,7 +424,7 @@ Discussion #742.
 | release-keygen | box | `release-keygen` |  | Mints signing keys; the private key stays local. |
 | proof | box | `proof keygen`<br>`proof get`<br>`proof put`<br>`proof history` |  | Dev proofs a box needs to adopt. |
 | relay-box | box | `relay serve`<br>`relay keygen` |  | Runs the relay, or mints a region master key. |
-| system-box | box | `system apply`<br>`system files`<br>`system guard-arm`<br>`system guard-exec`<br>`system floor-allows-prev`<br>`system install-channel`<br>`system host-env`<br>`system named-units`<br>`system db-worker`<br>`system journal-migrate`<br>`system group-maintenance`<br>`system box publish-record` |  | Root oneshots and units on a box. |
+| system-box | box | `system apply`<br>`system files`<br>`system guard-arm`<br>`system guard-exec`<br>`system floor-allows-prev`<br>`system exec-sandbox-allows-prev`<br>`system runsc-ensure`<br>`system install-channel`<br>`system host-env`<br>`system named-units`<br>`system db-worker`<br>`system journal-migrate`<br>`system group-maintenance`<br>`system box publish-record` |  | Root oneshots and units on a box. |
 | status-dry-run | box | `status [--dry-run]` |  | A leak check against a fixture fleet, run locally. |
 | devbox-serve | box | `devbox serve` |  | The devbox service under systemd. |
 

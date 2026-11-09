@@ -46,10 +46,10 @@ func TestRenderCountsCustomerOnly(t *testing.T) {
 	if strings.Contains(counts, "auth") || strings.Contains(counts, "internal") {
 		t.Errorf("counts include a non-customer status:\n%s", counts)
 	}
-	line := "Only top-level CLI commands are checked against main.go. Subcommand rows stay hand-maintained until slice 4's registry."
+	line := "CLI rows are checked against the command registry (`parity/cli.tsv`)."
 	i, j := strings.Index(counts, line), strings.Index(counts, "| Status |")
 	if i < 0 || j < 0 || i > j {
-		t.Errorf("the slice 4 line is not above the counts table:\n%s", counts)
+		t.Errorf("the registry line is not above the counts table:\n%s", counts)
 	}
 }
 

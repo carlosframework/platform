@@ -19,6 +19,7 @@ import (
 	"strings"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/clireg"
 	"github.com/carlosframework/platform/internal/moves"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -302,34 +303,28 @@ is configured; the store env vars win outright when set (direct-bucket
 mode, unchanged).
 `
 
-// RunEnv is the `carlos env` verb.
-func RunEnv(args []string) {
-	if len(args) == 0 {
-		fmt.Fprint(os.Stderr, envUsage)
-		os.Exit(1)
-	}
-	switch args[0] {
-	case "set":
-		runEnvSet(args[1:])
-	case "unset":
-		runEnvUnset(args[1:])
-	case "list":
-		runEnvList(args[1:])
-	case "environments":
-		runEnvEnvironments(args[1:])
-	case "exec-delivery":
-		runEnvExecDelivery(args[1:])
-	case "sync":
-		runEnvSync(args[1:])
-	case "adopt":
-		runEnvAdopt(args[1:])
-	case "release":
-		runEnvRelease(args[1:])
-	case "fork":
-		runEnvFork(args[1:])
-	default:
-		fmt.Fprint(os.Stderr, envUsage)
-		os.Exit(1)
+// envCommand is `carlos env`: its sub-verbs, and envUsage (stderr, exit
+// 1) bare or for any other word.
+func envCommand() *clireg.Node {
+	const cust = clireg.Customer
+	return &clireg.Node{
+		Name:     "env",
+		Audience: cust,
+		Children: []*clireg.Node{
+			raw("set", cust, runEnvSet),
+			raw("unset", cust, runEnvUnset),
+			raw("list", cust, runEnvList),
+			raw("environments", cust, runEnvEnvironments),
+			raw("exec-delivery", cust, runEnvExecDelivery),
+			raw("sync", cust, runEnvSync),
+			raw("adopt", cust, runEnvAdopt),
+			raw("release", cust, runEnvRelease),
+			raw("fork", cust, runEnvFork),
+		},
+		Fallback: func(args, consumed []string) {
+			fmt.Fprint(os.Stderr, envUsage)
+			os.Exit(1)
+		},
 	}
 }
 
@@ -886,26 +881,30 @@ for an app placed on a fleet the console serves the fleet's own key, so leave
 CARLOS_SECRETS_PUBKEY unset. register that key with "carlos fleets secrets-key".
 `
 
-// RunSecrets is the `carlos secrets` verb.
+// RunSecrets runs `carlos secrets` from its subtree; tests call it
+// directly.
 func RunSecrets(args []string) {
-	if len(args) == 0 {
-		fmt.Fprint(os.Stderr, secretsUsage)
-		os.Exit(1)
-	}
-	switch args[0] {
-	case "set":
-		runSecretsSet(args[1:])
-	case "unset":
-		runSecretsUnset(args[1:])
-	case "list":
-		runSecretsList(args[1:])
-	case "genkey":
-		runSecretsGenkey(args[1:])
-	case "fingerprint":
-		runSecretsFingerprint(args[1:])
-	default:
-		fmt.Fprint(os.Stderr, secretsUsage)
-		os.Exit(1)
+	clireg.Dispatch(secretsCommand(), args)
+}
+
+// secretsCommand is `carlos secrets`: its sub-verbs, and secretsUsage
+// (stderr, exit 1) bare or for any other word.
+func secretsCommand() *clireg.Node {
+	const cust = clireg.Customer
+	return &clireg.Node{
+		Name:     "secrets",
+		Audience: cust,
+		Children: []*clireg.Node{
+			raw("set", cust, runSecretsSet),
+			raw("unset", cust, runSecretsUnset),
+			raw("list", cust, runSecretsList),
+			skipGolden(raw("genkey", cust, runSecretsGenkey), "prints a freshly generated key pair: no two runs agree"),
+			raw("fingerprint", cust, runSecretsFingerprint),
+		},
+		Fallback: func(args, consumed []string) {
+			fmt.Fprint(os.Stderr, secretsUsage)
+			os.Exit(1)
+		},
 	}
 }
 

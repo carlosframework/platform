@@ -1,32 +1,41 @@
 package docsite
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
-// mainFile is the CLI's dispatch, relative to this package.
-const mainFile = "../../main.go"
+// cliFile is the projection of the CLI's command tree, relative to this
+// package (package main's TestCLIProjection writes it).
+const cliFile = "../../parity/cli.tsv"
 
 // cliPage is the page that must document all of it.
 const cliPage = "cli"
 
-// TestTopLevelCommandsReadsTheDispatch checks the scanner before the
-// gate that depends on it. A scanner that silently returns nothing
-// turns the gate below into a test that always passes.
-func TestTopLevelCommandsReadsTheDispatch(t *testing.T) {
-	cmds, err := TopLevelCommands(mainFile)
+// TestTopLevelNamesReadsTheProjection checks the reader before the gate
+// that depends on it. A reader that silently returns nothing turns the
+// gate below into a test that always passes.
+func TestTopLevelNamesReadsTheProjection(t *testing.T) {
+	cmds, err := TopLevelNames(cliFile)
 	if err != nil {
-		t.Fatalf("scan: %v", err)
+		t.Fatalf("read: %v", err)
 	}
 	if len(cmds) < 20 {
-		t.Fatalf("found %d commands (%v) — the scanner is broken, not the docs", len(cmds), cmds)
+		t.Fatalf("found %d commands (%v) — the reader is broken, not the docs", len(cmds), cmds)
 	}
 	for _, want := range []string{"ship", "promote", "deploy", "domains", "logs", "fleets"} {
 		if !contains(cmds, want) {
-			t.Errorf("scanner missed the %q command", want)
+			t.Errorf("reader missed the %q command", want)
 		}
 	}
 	for _, unwanted := range []string{"-h", "--help", ""} {
 		if contains(cmds, unwanted) {
-			t.Errorf("scanner kept %q, which is not a command", unwanted)
+			t.Errorf("reader kept %q, which is not a command", unwanted)
+		}
+	}
+	for _, c := range cmds {
+		if strings.HasPrefix(c, "__") {
+			t.Errorf("reader kept the internal word %q", c)
 		}
 	}
 }
@@ -40,10 +49,10 @@ func contains(xs []string, s string) bool {
 	return false
 }
 
-// TestCLICommandsAreDocumented is the gate. It reads the dispatch
-// switch rather than the usage text on purpose: usage text is prose
+// TestCLICommandsAreDocumented is the gate. It reads the command tree's
+// projection rather than the usage text on purpose: usage text is prose
 // someone can forget to update, so gating against it would only prove
-// the docs match a second copy of the docs. The switch is the CLI.
+// the docs match a second copy of the docs. The tree is the CLI.
 //
 // It asks for a HEADING, not a substring of the body, and that is not
 // a stylistic preference. A substring check is defeated by prefixes:
@@ -64,9 +73,9 @@ func TestCLICommandsAreDocumented(t *testing.T) {
 	if !ok {
 		t.Fatalf("no %s page — every command has to be documented somewhere", cliPage)
 	}
-	cmds, err := TopLevelCommands(mainFile)
+	cmds, err := TopLevelNames(cliFile)
 	if err != nil {
-		t.Fatalf("scan: %v", err)
+		t.Fatalf("read: %v", err)
 	}
 	for _, cmd := range cmds {
 		if !hasAnchor(page, Anchor("carlos "+cmd)) {

@@ -1,11 +1,11 @@
 package main
 
 import (
-	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/clireg"
 	"github.com/carlosframework/platform/internal/controlname"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
@@ -278,34 +278,40 @@ func TestCanaryNameOfChannel(t *testing.T) {
 	}
 }
 
-// The whole point of the change: main.go's canary case dispatches instead of
-// exiting "not implemented". internal/docsite's TopLevelCommands scan already
-// insists the verb has a doc heading, but it cannot tell a real dispatch from
-// a stub — and a stub with a heading is exactly the state that made a session
-// conclude the platform could not canary at all.
+// The whole point of the change: canary dispatches instead of exiting "not
+// implemented". internal/docsite insists the verb has a doc heading, but it
+// cannot tell a real dispatch from a stub, and a stub with a heading is
+// exactly the state that made a session conclude the platform could not
+// canary at all. The tree holds canary as something that runs.
 func TestCanaryIsDispatchedNotStubbed(t *testing.T) {
-	src, err := os.ReadFile("main.go")
-	if err != nil {
-		t.Fatalf("read main.go: %v", err)
+	var canary *clireg.Node
+	for _, c := range commandRoot().Children {
+		if c.Name == "canary" {
+			canary = c
+		}
 	}
-	_, after, ok := strings.Cut(string(src), "case \"canary\":")
-	if !ok {
-		t.Fatal("main.go no longer dispatches on \"canary\"")
+	if canary == nil {
+		t.Fatal("the command tree has no canary")
 	}
-	body, _, _ := strings.Cut(after, "case \"")
-	if !strings.Contains(body, "runCanary(args)") {
-		t.Errorf("the canary case does not call runCanary: %q", body)
+	if canary.Default != "deploy" || canary.DefaultOn != clireg.OnAbsent|clireg.OnFlag|clireg.OnWord {
+		t.Errorf("canary: Default %q, DefaultOn %b; want deploy on absent, flag and word", canary.Default, canary.DefaultOn)
 	}
-	if strings.Contains(body, "not implemented") {
-		t.Error("the canary case still exits \"not implemented\"")
+	var deploy *clireg.Node
+	for _, c := range canary.Children {
+		if c.Name == "deploy" {
+			deploy = c
+		}
+	}
+	if deploy == nil || deploy.Run == nil {
+		t.Error("canary has no deploy leaf that runs")
 	}
 }
 
 // canary is a member verb now, not a reserved word, so it takes the
 // once-a-day update hint like deploy and ship do.
 func TestCanaryTakesTheUpdateHint(t *testing.T) {
-	if noHintVerbs["canary"] {
-		t.Error("canary is still in noHintVerbs — it was listed there while it was a stub")
+	if pathSkipsHint(pathFor("canary")) {
+		t.Error("carlos canary's path skips the update hint: it was kept out while it was a stub")
 	}
 }
 

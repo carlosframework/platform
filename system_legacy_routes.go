@@ -14,19 +14,15 @@ import (
 // legacy-routes assign verb.
 const systemLegacyRoutesVerb = "say which account and app the routes an operator filed by hand belong to"
 
-// runSystemLegacyRoutesVerb is `carlos system legacy-routes assign`
+// runSystemLegacyRoutesAssign is `carlos system legacy-routes assign`
 // (seeded-instances spec §6.4): which account and app the routes an
 // operator filed by hand under the operator account belong to.
-func runSystemLegacyRoutesVerb(rest []string) {
-	if len(rest) == 0 || rest[0] != "assign" {
-		systemUsage()
-		os.Exit(2)
-	}
+func runSystemLegacyRoutesAssign(args []string) {
 	fs := flag.NewFlagSet("system legacy-routes assign", flag.ExitOnError)
 	consoleFlag := consoleOption(fs, "console origin (default: the only logged-in one)")
 	name := fs.String("name", "", "the app name the legacy routes are filed under, in the operator account")
 	to := fs.String("to", "", "the account and app they belong to, as <account>/<app>")
-	fs.Parse(rest[1:])
+	fs.Parse(args)
 	if *name == "" || *to == "" || fs.NArg() != 0 {
 		fs.Usage()
 		os.Exit(2)

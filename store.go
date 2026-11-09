@@ -41,6 +41,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/clireg"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/objstore"
 )
@@ -105,36 +106,29 @@ verbs.
 
 `
 
-// runStore dispatches the store sub-verbs, mirroring RunApps's arg slicing
-// (apps.go): args[0] is the sub-verb, the rest is that sub-verb's own flag
-// set.
-func runStore(args []string) {
-	if len(args) == 0 {
-		fmt.Fprint(os.Stderr, storeUsage)
-		os.Exit(1)
-	}
-	switch args[0] {
-	case "create":
-		runStoreCreate(args[1:])
-	case "status":
-		runStoreStatus(args[1:])
-	case "grant":
-		runStoreGrant(args[1:])
-	case "rotate":
-		runStoreRotate(args[1:])
-	case "apply":
-		runStoreApply(args[1:])
-	case "approvals":
-		runStoreApprovals(args[1:])
-	case "approve":
-		runStoreApprove(args[1:])
-	case "decline":
-		runStoreDecline(args[1:])
-	case "scan":
-		runStoreScan(args[1:])
-	default:
-		fmt.Fprint(os.Stderr, storeUsage)
-		os.Exit(1)
+// storeCommand is `carlos store`: args[0] is the sub-verb, the rest is
+// that sub-verb's own flag set; bare or any other word is storeUsage on
+// stderr, exit 1.
+func storeCommand() *clireg.Node {
+	const cust, op = clireg.Customer, clireg.Operator
+	return &clireg.Node{
+		Name:     "store",
+		Audience: cust,
+		Children: []*clireg.Node{
+			raw("create", cust, runStoreCreate),
+			raw("status", cust, runStoreStatus),
+			raw("grant", op, runStoreGrant),
+			raw("rotate", cust, runStoreRotate),
+			raw("apply", cust, runStoreApply),
+			raw("approvals", op, runStoreApprovals),
+			raw("approve", op, runStoreApprove),
+			raw("decline", op, runStoreDecline),
+			storeScanCommand(),
+		},
+		Fallback: func(args, consumed []string) {
+			fmt.Fprint(os.Stderr, storeUsage)
+			os.Exit(1)
+		},
 	}
 }
 

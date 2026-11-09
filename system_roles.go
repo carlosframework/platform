@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 
+	"github.com/carlosframework/platform/internal/clireg"
 	"github.com/carlosframework/platform/internal/host"
 )
 
@@ -75,15 +76,16 @@ func setGroupRole(ctx context.Context, post rolePost, region, role string) ([]st
 	return lines, nil
 }
 
-// roleArgs reads `role <name> <role>` with an optional --console flag
-// after them, and exits with the usage on anything else.
+// roleArgs reads `<name> <role>`, the arguments after `role`, with an
+// optional --console flag after them, and exits with the usage on anything
+// else.
 func roleArgs(rest []string) (name, role, console string) {
-	if len(rest) < 3 || rest[0] != "role" {
+	if len(rest) < 2 {
 		systemUsage()
 		os.Exit(2)
 	}
-	name, role = rest[1], rest[2]
-	tail := rest[3:]
+	name, role = rest[0], rest[1]
+	tail := rest[2:]
 	switch {
 	case len(tail) == 0:
 	case len(tail) == 2 && (tail[0] == "--console" || tail[0] == "-console"):
@@ -95,13 +97,39 @@ func roleArgs(rest []string) (name, role, console string) {
 	return name, role, console
 }
 
-func runSystemBoxVerb(rest []string) {
-	if len(rest) > 0 && rest[0] == "publish-record" {
-		// On the box itself, not through the console (internal/host
-		// boxpublish.go).
-		host.RunSystemBoxPublishRecord(rest[1:])
-		return
+// systemRolesFallback is `carlos system box` and `carlos system group`
+// with no word they know: the usage, exit 2, as roleArgs did.
+func systemRolesFallback(args, _ []string) {
+	systemUsage()
+	os.Exit(2)
+}
+
+// systemBoxCommand is `carlos system box role|publish-record`.
+func systemBoxCommand() *clireg.Node {
+	return &clireg.Node{
+		Name:     "box",
+		Audience: clireg.Operator,
+		Children: []*clireg.Node{
+			raw("role", clireg.Operator, runSystemBoxRole),
+			// On the box itself, not through the console (internal/host
+			// boxpublish.go).
+			raw("publish-record", clireg.BoxLocal, host.RunSystemBoxPublishRecord),
+		},
+		Fallback: systemRolesFallback,
 	}
+}
+
+// systemGroupCommand is `carlos system group role`.
+func systemGroupCommand() *clireg.Node {
+	return &clireg.Node{
+		Name:     "group",
+		Audience: clireg.Operator,
+		Children: []*clireg.Node{raw("role", clireg.Operator, runSystemGroupRole)},
+		Fallback: systemRolesFallback,
+	}
+}
+
+func runSystemBoxRole(rest []string) {
 	box, role, consoleFlag := roleArgs(rest)
 	sess := requireDeployAPISession(consoleFlag)
 	printUsing(stdout, sess)
@@ -112,7 +140,7 @@ func runSystemBoxVerb(rest []string) {
 	fmt.Fprintln(stdout, line)
 }
 
-func runSystemGroupVerb(rest []string) {
+func runSystemGroupRole(rest []string) {
 	region, role, consoleFlag := roleArgs(rest)
 	sess := requireDeployAPISession(consoleFlag)
 	printUsing(stdout, sess)

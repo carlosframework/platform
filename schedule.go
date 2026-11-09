@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/clireg"
 	"github.com/carlosframework/platform/internal/schedule"
 )
 
@@ -61,27 +62,25 @@ const scheduleRmUsage = `usage: carlos schedule rm --app <a> --name <n> [--accou
 const scheduleRunUsage = `usage: carlos schedule run --app <a> --name <n> [--account <a>] [--account-id <id>] [--console <origin>]
 `
 
-// runSchedule dispatches the schedule sub-verbs. ls/set/rm/run are
-// positional words, not flags, and must never reach fs.Parse — the same
-// shape runDomains and runInstances use for their own sub-verbs.
-func runSchedule(args []string) {
-	if len(args) > 0 {
-		switch args[0] {
-		case "ls":
-			runScheduleLs(args[1:])
-			return
-		case "set":
-			runScheduleSet(args[1:])
-			return
-		case "rm":
-			runScheduleRm(args[1:])
-			return
-		case "run":
-			runScheduleRun(args[1:])
-			return
-		}
+// scheduleCommand is `carlos schedule`. ls/set/rm/run are positional
+// words, not flags, and must never reach fs.Parse — the same shape
+// domainsCommand and instancesCommand use for their own sub-verbs. Bare or
+// any other word is log.Fatal(scheduleUsage).
+func scheduleCommand() *clireg.Node {
+	const cust = clireg.Customer
+	return &clireg.Node{
+		Name:     "schedule",
+		Audience: cust,
+		Children: []*clireg.Node{
+			raw("ls", cust, runScheduleLs),
+			raw("set", cust, runScheduleSet),
+			raw("rm", cust, runScheduleRm),
+			raw("run", cust, runScheduleRun),
+		},
+		Fallback: func(args, consumed []string) {
+			log.Fatal(scheduleUsage)
+		},
 	}
-	log.Fatal(scheduleUsage)
 }
 
 // requireScheduleAPISession refuses direct-bucket mode with schedule's OWN

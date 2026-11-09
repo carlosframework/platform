@@ -34,6 +34,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/carlosframework/platform/internal/clireg"
 	"github.com/carlosframework/platform/internal/devbox"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/launchd"
@@ -240,6 +241,30 @@ type devboxCLI struct {
 
 func newDevboxCLI(stdout, stderr io.Writer) *devboxCLI {
 	return &devboxCLI{stdout: stdout, stderr: stderr, socket: devboxSocketPath(), branch: gitCurrentBranch, now: time.Now, goos: runtime.GOOS, uid: os.Geteuid(), serviceUID: devboxServiceUID, grantACL: grantDevboxSocketACL}
+}
+
+// devboxCommand is `carlos devbox`. runDevbox and its devboxCLI.run keep
+// their word switches and exit-code table until devbox's args step, so
+// each leaf re-prepends its word and calls runDevbox whole (spec A5's
+// whole-function dispatchers), and so does the fallback: bare (usage on
+// stderr, 2), help words (usage on stdout, 0) and an unknown word (2) are
+// run's own answers.
+func devboxCommand() *clireg.Node {
+	const cust = clireg.Customer
+	verb := func(name string, aud clireg.Audience) *clireg.Node {
+		return raw(name, aud, func(args []string) { runDevbox(append([]string{name}, args...)) })
+	}
+	return &clireg.Node{
+		Name:     "devbox",
+		Audience: cust,
+		Children: []*clireg.Node{
+			verb("serve", clireg.BoxLocal),
+			verb("share", cust),
+			verb("unshare", cust),
+			verb("list", cust),
+		},
+		Fallback: func(args, consumed []string) { runDevbox(args) },
+	}
 }
 
 func runDevbox(args []string) {

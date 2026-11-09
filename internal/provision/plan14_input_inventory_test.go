@@ -371,6 +371,13 @@ var inputExemptions = map[string]inputExemption{
 	"internal/hostclaim/relocation.go:StartRelocation":                                       {Ruling: "R-E2a"},
 	"internal/hostrelocate/participant.go:Participant.Sweep":                                 {Ruling: "R-E2a"},
 	"internal/hostrelocate/worker.go:Worker.Start":                                           {Ruling: "R-E2a"},
+	// cli-registry-words: `carlos system` dispatch moved into the command
+	// tree (systemCommand, reached from main through buildCommandRoot).
+	// These two keep their exact signatures for their tests only (plan
+	// constraint 5) and have no production caller. The census reviewer
+	// rules on them with the census-ruling-cli-registry-words card.
+	"system.go:runSystem":  {Ruling: "census-ruling-cli-registry-words: test-only shim; production dispatch is systemCommand via buildCommandRoot"},
+	"system.go:systemVerb": {Ruling: "census-ruling-cli-registry-words: test-only reader of systemCommand's children; production dispatch is clireg.Dispatch"},
 	// internal/host/claimservinghandover.go:servingPriorRevision was
 	// exempt here (census-ruling-roster-binding: deleted, renamed
 	// servingPriorBinding) because this inventory stops at activation-tools.

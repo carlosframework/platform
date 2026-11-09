@@ -24,6 +24,7 @@ import (
 	"strings"
 	"text/tabwriter"
 
+	"github.com/carlosframework/platform/internal/clireg"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/runs"
 	"github.com/carlosframework/platform/internal/svcrole"
@@ -83,24 +84,29 @@ rotate or revoke any credential, not even itself, not even an admin one.
 Service credentials are console-tracked state with no bucket-direct fallback.
 `
 
-// RunServices dispatches the services sub-verbs.
+// RunServices runs `carlos services` from its subtree; tests call it
+// directly.
 func RunServices(args []string) {
-	if len(args) == 0 {
-		fmt.Fprint(os.Stderr, servicesUsage)
-		os.Exit(1)
-	}
-	switch args[0] {
-	case "create":
-		runServicesCreate(args[1:])
-	case "ls":
-		runServicesList(args[1:])
-	case "rotate":
-		runServicesRotate(args[1:])
-	case "revoke":
-		runServicesRevoke(args[1:])
-	default:
-		fmt.Fprint(os.Stderr, servicesUsage)
-		os.Exit(1)
+	clireg.Dispatch(servicesCommand(), args)
+}
+
+// servicesCommand is `carlos services`: its sub-verbs, and servicesUsage
+// (stderr, exit 1) bare or for any other word.
+func servicesCommand() *clireg.Node {
+	const cust = clireg.Customer
+	return &clireg.Node{
+		Name:     "services",
+		Audience: cust,
+		Children: []*clireg.Node{
+			raw("create", cust, runServicesCreate),
+			raw("ls", cust, runServicesList),
+			raw("rotate", cust, runServicesRotate),
+			raw("revoke", cust, runServicesRevoke),
+		},
+		Fallback: func(args, consumed []string) {
+			fmt.Fprint(os.Stderr, servicesUsage)
+			os.Exit(1)
+		},
 	}
 }
 

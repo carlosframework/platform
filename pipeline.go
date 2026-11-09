@@ -21,6 +21,8 @@ import (
 	"io"
 	"log"
 	"strings"
+
+	"github.com/carlosframework/platform/internal/clireg"
 )
 
 const pipelineUsage = `usage: carlos pipeline <command>
@@ -60,33 +62,33 @@ into a proposal instead (0 confirmations; finish with the printed console
 URL), exactly as it does for a guarded promote or rollback.
 `
 
-// runPipeline dispatches `carlos pipeline`'s subcommands. Unlike RunEnv/
-// RunFleets/RunLedger, an unrecognized first word is not itself an error —
-// it falls through to runPipelineShow's own flag parsing, which is where
-// "show" lives as the DEFAULT (bare `carlos pipeline`, or `carlos pipeline
-// --app foo` with no subcommand word at all) — the same shape runInstances
-// (cli.go) gives its own bare-listing default.
+// runPipeline runs `carlos pipeline` from its subtree; tests call it
+// directly.
 func runPipeline(args []string) {
-	if len(args) > 0 {
-		switch args[0] {
-		case "init":
-			runPipelineInit(args[1:])
-			return
-		case "set":
-			runPipelineSet(args[1:])
-			return
-		case "add":
-			runPipelineAdd(args[1:])
-			return
-		case "remove":
-			runPipelineRemove(args[1:])
-			return
-		case "show":
-			runPipelineShow(args[1:])
-			return
-		}
+	clireg.Dispatch(pipelineCommand(), args)
+}
+
+// pipelineCommand is `carlos pipeline`'s subcommands. Unlike RunEnv/
+// RunFleets/ledgerCommand, an unrecognized first word is not itself an error —
+// it goes to runPipelineShow's own flag parsing, which is where "show"
+// lives as the DEFAULT (bare `carlos pipeline`, or `carlos pipeline --app
+// foo` with no subcommand word at all) — the same shape instancesCommand
+// (cli.go) gives its own bare-listing default.
+func pipelineCommand() *clireg.Node {
+	const cust = clireg.Customer
+	return &clireg.Node{
+		Name:     "pipeline",
+		Audience: cust,
+		Children: []*clireg.Node{
+			raw("init", cust, runPipelineInit),
+			raw("set", cust, runPipelineSet),
+			raw("add", cust, runPipelineAdd),
+			raw("remove", cust, runPipelineRemove),
+			raw("show", cust, runPipelineShow),
+		},
+		Default:   "show",
+		DefaultOn: clireg.OnAbsent | clireg.OnFlag | clireg.OnWord,
 	}
-	runPipelineShow(args)
 }
 
 // pipelineSignedInSession resolves API mode and fatals with a

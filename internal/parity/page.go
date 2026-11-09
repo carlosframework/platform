@@ -27,7 +27,7 @@ func Render(rows []Row, pkgs []Package) []byte {
 	}
 	p("## Counts\n\n")
 	p("Only customer rows are counted. Rows outside customer parity appear at the end.\n\n")
-	p("Only top-level CLI commands are checked against main.go. Subcommand rows stay hand-maintained until slice 4's registry.\n\n")
+	p("CLI rows are checked against the command registry (`parity/cli.tsv`).\n\n")
 	p("| Status | Rows |\n|---|---:|\n")
 	for _, s := range customerStatuses {
 		p("| %s | %d |\n", s, counts[s])

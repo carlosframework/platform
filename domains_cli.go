@@ -17,6 +17,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/carlosframework/platform/internal/clireg"
 )
 
 const domainsUsage = `usage: carlos domains <check|buy|attach|verify|detach|list|paths|placements> [flags]
@@ -89,39 +91,33 @@ const domainsPathsUsage = `usage: carlos domains paths --app <a> [--account <a>]
 const domainsPlacementsUsage = `usage: carlos domains placements --app <a> [--set <region>=<instance>]... [--wildcard] [--catchall] [--account <a>] [--account-id <id>] [--console <origin>] <hostname>
 `
 
-// runDomains dispatches the domains sub-verbs. attach/detach/list are
-// positional words, not flags, and must never reach fs.Parse — the same
-// shape runInstances uses for its own sub-verbs.
+// runDomains runs `carlos domains` from its subtree; tests call it
+// directly.
 func runDomains(args []string) {
-	if len(args) > 0 {
-		switch args[0] {
-		case "check":
-			runDomainsCheck(args[1:])
-			return
-		case "buy":
-			runDomainsBuy(args[1:])
-			return
-		case "attach":
-			runDomainsAttach(args[1:])
-			return
-		case "verify":
-			runDomainsVerify(args[1:])
-			return
-		case "detach":
-			runDomainsDetach(args[1:])
-			return
-		case "list":
-			runDomainsList(args[1:])
-			return
-		case "paths":
-			runDomainsPaths(args[1:])
-			return
-		case "placements":
-			runDomainsPlacements(args[1:])
-			return
-		}
+	clireg.Dispatch(domainsCommand(), args)
+}
+
+// domainsCommand is `carlos domains`: its sub-verbs, and
+// log.Fatal(domainsUsage) bare or for any other word.
+func domainsCommand() *clireg.Node {
+	const cust = clireg.Customer
+	return &clireg.Node{
+		Name:     "domains",
+		Audience: cust,
+		Children: []*clireg.Node{
+			raw("check", cust, runDomainsCheck),
+			raw("buy", cust, runDomainsBuy),
+			raw("attach", cust, runDomainsAttach),
+			raw("verify", cust, runDomainsVerify),
+			raw("detach", cust, runDomainsDetach),
+			raw("list", cust, runDomainsList),
+			raw("paths", cust, runDomainsPaths),
+			raw("placements", cust, runDomainsPlacements),
+		},
+		Fallback: func(args, consumed []string) {
+			log.Fatal(domainsUsage)
+		},
 	}
-	log.Fatal(domainsUsage)
 }
 
 func runDomainsAttach(args []string) {

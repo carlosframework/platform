@@ -10,6 +10,8 @@ import (
 	"log"
 	"net/http"
 	"os"
+
+	"github.com/carlosframework/platform/internal/clireg"
 )
 
 const systemManagedPath = "/api/cli/system/managed-fleets"
@@ -21,28 +23,43 @@ const systemManagedUsage = `usage: carlos system managed-fleets show
 show or replace managed fleet settings. requires a configured system operator.
 `
 
-func runSystemManagedFleets(args []string) {
-	if len(args) == 0 {
-		fmt.Fprint(os.Stderr, systemManagedUsage)
-		os.Exit(2)
+// systemManagedFleetsCommand is `carlos system managed-fleets <show|set>`.
+// Bare is the usage on stderr, exit 2; a help word the usage on stdout,
+// exit 0; any other word log.Fatal with the usage, exit 1.
+func systemManagedFleetsCommand() *clireg.Node {
+	verb := func(name string) *clireg.Node {
+		return raw(name, clireg.Operator, func(args []string) { runSystemManagedFleets(name, args) })
 	}
-	if args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
-		fmt.Fprint(stdout, systemManagedUsage)
-		return
+	return &clireg.Node{
+		Name:     "managed-fleets",
+		Audience: clireg.Operator,
+		Children: []*clireg.Node{verb("show"), verb("set")},
+		Fallback: func(args, _ []string) {
+			if len(args) == 0 {
+				fmt.Fprint(os.Stderr, systemManagedUsage)
+				os.Exit(2)
+			}
+			if args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+				fmt.Fprint(stdout, systemManagedUsage)
+				return
+			}
+			log.Fatal(systemManagedUsage)
+		},
 	}
-	if args[0] != "show" && args[0] != "set" {
-		log.Fatal(systemManagedUsage)
-	}
-	fs := flag.NewFlagSet("system managed-fleets "+args[0], flag.ExitOnError)
+}
+
+// runSystemManagedFleets runs show or set (verb) with the arguments after it.
+func runSystemManagedFleets(verb string, args []string) {
+	fs := flag.NewFlagSet("system managed-fleets "+verb, flag.ExitOnError)
 	console := consoleOption(fs, "console origin (default: the only logged-in one)")
 	file := fs.String("file", "", "JSON settings file (required for set)")
 	fs.Usage = flagUsage(fs, systemManagedUsage)
-	fs.Parse(args[1:])
-	if fs.NArg() != 0 || (args[0] == "set" && *file == "") || (args[0] == "show" && *file != "") {
+	fs.Parse(args)
+	if fs.NArg() != 0 || (verb == "set" && *file == "") || (verb == "show" && *file != "") {
 		log.Fatal(systemManagedUsage)
 	}
 	var config json.RawMessage
-	if args[0] == "set" {
+	if verb == "set" {
 		b, err := os.ReadFile(*file)
 		if err != nil {
 			log.Fatal(err)

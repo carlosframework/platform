@@ -141,7 +141,8 @@ func lines(r io.Reader, header string, fn func(n int, line string) error) error 
 }
 
 // Parse reads a parity table. It checks syntax only (columns, id and area
-// shape, member syntax, an empty mcp column); Check applies the rules.
+// shape, member syntax); Check applies the rules, and CheckMCPColumn holds
+// the mcp column to the command projection.
 func Parse(r io.Reader) ([]Row, error) {
 	var rows []Row
 	err := lines(r, tableHeader, func(n int, line string) error {
@@ -155,9 +156,6 @@ func Parse(r io.Reader) ([]Row, error) {
 		}
 		if !areaRE.MatchString(row.Area) {
 			return fmt.Errorf("row %s: area %q must be lower-case letters and hyphens, starting with a letter", row.ID, row.Area)
-		}
-		if row.MCP != "" {
-			return fmt.Errorf("row %s: the mcp column must be empty for now", row.ID)
 		}
 		var err error
 		if row.CLI, err = parseMembers(f[3]); err != nil {

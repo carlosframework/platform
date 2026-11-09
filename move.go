@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/awsinv"
+	"github.com/carlosframework/platform/internal/clireg"
 	"github.com/carlosframework/platform/internal/hostfence"
 	"github.com/carlosframework/platform/internal/hostresolve"
 	"github.com/carlosframework/platform/internal/moves"
@@ -104,6 +105,45 @@ func saySpoken(out io.Writer, t serverText) {
 	fmt.Fprintln(out, t.spoken)
 }
 
+// moveCommand is `carlos move`. parseMoveArgs keeps its word switch (the
+// word picks the flag set) until move's args step, so each leaf re-prepends
+// its words and calls runMove whole (spec A5's whole-function
+// dispatchers). No word, a flag or any other word is the request, runMove
+// with the arguments unchanged. `move offline` with no verb or another
+// word is parseMoveArgs's own usage answer (stdout, exit 2).
+func moveCommand() *clireg.Node {
+	const cust = clireg.Customer
+	verb := func(name string, words ...string) *clireg.Node {
+		return raw(name, cust, func(args []string) {
+			runMove(append(append(append([]string{}, words...), name), args...))
+		})
+	}
+	var offline []*clireg.Node
+	for _, name := range []string{"stage", "start", "seal", "flip", "open", "finish", "abort", "status"} {
+		offline = append(offline, verb(name, "offline"))
+	}
+	return &clireg.Node{
+		Name:     "move",
+		Audience: cust,
+		Children: []*clireg.Node{
+			verb("status"),
+			verb("cut"),
+			verb("abort"),
+			verb("resolve"),
+			{
+				Name:     "offline",
+				Audience: cust,
+				Children: offline,
+				Fallback: func(args, consumed []string) {
+					runMove(append([]string{"offline"}, args...))
+				},
+			},
+		},
+		DefaultLeaf: &clireg.Node{Audience: cust, Run: clireg.RawArgs(runMove)},
+		DefaultOn:   clireg.OnAbsent | clireg.OnFlag | clireg.OnWord,
+	}
+}
+
 func runMove(args []string) {
 	deps := moveDeps{session: resolveMode, euid: os.Geteuid, poll: 2 * time.Second, stdin: os.Stdin, ec2: awsinv.NewEC2Reader}
 	os.Exit(moveMain(context.Background(), args, os.Stdout, deps))
@@ -142,7 +182,7 @@ func parseMoveArgs(args []string, out io.Writer) (moveArgs, error) {
 		case "status", "cut", "abort", "resolve":
 			a.verb, args = args[0], args[1:]
 		case "offline":
-			if len(args) < 2 || !slices.Contains(offlineVerbs, args[1]) {
+			if len(args) < 2 || !slices.Contains(moveOfflineVerbs(), args[1]) {
 				moveSay(out, moveOfflineUsage)
 				return moveArgs{}, errors.New("no offline verb")
 			}
@@ -1001,8 +1041,20 @@ func (m *mover) refusal(r moveReply) int {
 // or the move waits for the operator, 5 the console refused, 1 an error.
 // Refusals are the console's own sentences (serverText); the CLI invents none.
 
-// offlineVerbs are the eight verbs after `carlos move offline`.
-var offlineVerbs = []string{"stage", "start", "seal", "flip", "open", "finish", "abort", "status"}
+// moveOfflineVerbs are the eight verbs after `carlos move offline`: the
+// children of moveCommand's offline node.
+func moveOfflineVerbs() []string {
+	var out []string
+	for _, c := range moveCommand().Children {
+		if c.Name != "offline" {
+			continue
+		}
+		for _, v := range c.Children {
+			out = append(out, v.Name)
+		}
+	}
+	return out
+}
 
 // offlineView is the offline status view (GET) and the 202 every mutating
 // door answers with.

@@ -1,0 +1,277 @@
+# Every command the carlos binary runs, from its command tree (commands.go).
+# Generated: make parity-doc. Do not edit by hand.
+id	audience	effect	scope	tool	flags	enums
+__cgexec	internal	-	-	-	-	-
+__cgprobe	internal	-	-	-	-	-
+__demo-snapshot	internal	-	-	-	-	-
+__drain-call	internal	-	-	-	-	-
+__registry-child	internal	-	-	-	-	-
+__rootfs-check-prepare	internal	-	-	-	-	-
+__rootfs-check-probe	internal	-	-	-	-	-
+accounts create	customer	-	-	-	-	-
+accounts list	customer	-	-	-	-	-
+accounts migrate	operator	-	-	-	-	-
+accounts plan	operator	-	-	-	-	-
+add	box-local	-	-	-	-	-
+adopt	box-local	-	-	-	-	-
+agent	box-local	-	-	-	-	-
+analytics	customer	-	-	-	-	-
+apps build-probe	customer	-	-	-	-	-
+apps create	customer	-	-	-	-	-
+apps delete	customer	-	-	-	-	-
+apps keep	customer	-	-	-	-	-
+apps list	customer	-	-	-	-	-
+apps place	customer	-	-	-	-	-
+apps region	customer	-	-	-	-	-
+apps restore	customer	-	-	-	-	-
+apps set	customer	-	-	-	-	-
+apps show	operator	-	-	-	-	-
+apps source pull	customer	-	-	-	-	-
+apps ttl	customer	-	-	-	-	-
+assets purge	customer	-	-	-	-	-
+assets status	customer	-	-	-	-	-
+auth default	customer	-	-	-	-	-
+auth login	customer	-	-	-	-	-
+auth logout	customer	-	-	-	-	-
+auth whoami	customer	-	-	-	-	-
+availability	customer	-	-	-	-	-
+billing close	operator	-	-	-	-	-
+billing house	operator	-	-	-	-	-
+billing problems	operator	-	-	-	-	-
+bootstrap	box-local	-	-	-	-	-
+canary deploy	customer	-	-	-	-	-
+canary ls	customer	-	-	-	-	-
+canary rm	customer	-	-	-	-	-
+channels	customer	-	-	-	-	-
+channels digests	operator	-	-	-	-	-
+channels resign	customer	-	-	-	-	-
+config destinations add	customer	-	-	-	-	-
+config destinations default	customer	-	-	-	-	-
+config destinations list	customer	-	-	-	-	-
+config destinations remove	customer	-	-	-	-	-
+config destinations rename	customer	-	-	-	-	-
+config destinations set	customer	-	-	-	-	-
+console	customer	-	-	-	-	-
+db pull	customer	-	-	-	-	-
+db query	customer	-	-	-	-	-
+deploy	customer	-	-	-	-	-
+devbox list	customer	-	-	-	-	-
+devbox serve	box-local	-	-	-	-	-
+devbox share	customer	-	-	-	-	-
+devbox unshare	customer	-	-	-	-	-
+domains attach	customer	-	-	-	-	-
+domains buy	customer	-	-	-	-	-
+domains check	customer	-	-	-	-	-
+domains detach	customer	-	-	-	-	-
+domains list	customer	-	-	-	-	-
+domains paths	customer	-	-	-	-	-
+domains placements	customer	-	-	-	-	-
+domains verify	customer	-	-	-	-	-
+economics backhaul	operator	-	-	-	-	-
+economics bill	operator	-	-	-	-	-
+edge	box-local	-	-	-	-	-
+email credentials create	customer	-	-	-	-	-
+email credentials list	customer	-	-	-	-	-
+email credentials revoke	customer	-	-	-	-	-
+email domains add	customer	-	-	-	-	-
+email domains rm	customer	-	-	-	-	-
+email enable	customer	-	-	-	-	-
+email events	customer	-	-	-	-	-
+email events push	customer	-	-	-	-	-
+email pause	operator	-	-	-	-	-
+email resume	operator	-	-	-	-	-
+email rotate	customer	-	-	-	-	-
+email status	customer	-	-	-	-	-
+email test	customer	-	-	-	-	-
+env adopt	customer	-	-	-	-	-
+env environments	customer	-	-	-	-	-
+env exec-delivery	customer	-	-	-	-	-
+env fork	customer	-	-	-	-	-
+env list	customer	-	-	-	-	-
+env release	customer	-	-	-	-	-
+env set	customer	-	-	-	-	-
+env sync	customer	-	-	-	-	-
+env unset	customer	-	-	-	-	-
+errors	customer	-	-	-	-	-
+explain	customer	-	-	-	-	-
+features list	customer	-	-	-	-	-
+features set	customer	-	-	-	-	-
+fleets add-box	customer	-	-	-	-	-
+fleets boxes add	customer	-	-	-	-	-
+fleets create	customer	-	-	-	-	-
+fleets detach-box	customer	-	-	-	-	-
+fleets drain	customer	-	-	-	-	-
+fleets ls	customer	-	-	-	-	-
+fleets rotate-token	customer	-	-	-	-	-
+fleets secrets-key	customer	-	-	-	-	-
+fleets show	customer	-	-	-	-	-
+fleets tag-box	customer	-	-	-	-	-
+gate clear	customer	-	-	-	-	-
+gate list	customer	-	-	-	-	-
+gate set	customer	-	-	-	-	-
+geo	customer	-	-	-	-	-
+help	customer	-	-	-	-	-
+instance-control	box-local	-	-	-	-	-
+instance-exec	box-local	-	-	-	-	-
+instance-exit	box-local	-	-	-	-	-
+instance-probe	box-local	-	-	-	-	-
+instance-stop	box-local	-	-	-	-	-
+instances	box-local	-	-	-	-	-
+instances create	customer	-	-	-	-	-
+instances delete	customer	-	-	-	-	-
+instances door-key create	customer	-	-	-	-	-
+instances door-key list	customer	-	-	-	-	-
+instances door-key revoke	customer	-	-	-	-	-
+instances enable	customer	-	-	-	-	-
+instances import	customer	-	-	-	-	-
+instances import abort	customer	-	-	-	-	-
+instances import commit	customer	-	-	-	-	-
+instances list	customer	-	-	-	-	-
+instances retry	customer	-	-	-	-	-
+instances set	customer	-	-	-	-	-
+instances set-assets	customer	-	-	-	-	-
+instances set-channel	customer	-	-	-	-	-
+instances set-environment	customer	-	-	-	-	-
+instances set-pages	customer	-	-	-	-	-
+instances set-upstreams	operator	-	-	-	-	-
+instances update	customer	-	-	-	-	-
+ledger append	customer	-	-	-	-	-
+ledger blob	customer	-	-	-	-	-
+ledger head	customer	-	-	-	-	-
+ledger list	customer	-	-	-	-	-
+ledger publish	customer	-	-	-	-	-
+ledger verify	customer	-	-	-	-	-
+logs	customer	-	-	-	-	-
+move	customer	-	-	-	-	-
+move abort	customer	-	-	-	-	-
+move cut	customer	-	-	-	-	-
+move offline abort	customer	-	-	-	-	-
+move offline finish	customer	-	-	-	-	-
+move offline flip	customer	-	-	-	-	-
+move offline open	customer	-	-	-	-	-
+move offline seal	customer	-	-	-	-	-
+move offline stage	customer	-	-	-	-	-
+move offline start	customer	-	-	-	-	-
+move offline status	customer	-	-	-	-	-
+move resolve	customer	-	-	-	-	-
+move status	customer	-	-	-	-	-
+ops hibernate-verify	box-local	-	-	-	-	-
+ops host resolve	operator	-	-	-	-	-
+ops litestream	box-local	-	-	-	-	-
+ops restore-verify	box-local	-	-	-	-	-
+pipeline add	customer	-	-	-	-	-
+pipeline init	customer	-	-	-	-	-
+pipeline remove	customer	-	-	-	-	-
+pipeline set	customer	-	-	-	-	-
+pipeline show	customer	-	-	-	-	-
+promote	customer	-	-	-	-	-
+proof get	box-local	-	-	-	-	-
+proof history	box-local	-	-	-	-	-
+proof keygen	box-local	-	-	-	-	-
+proof put	box-local	-	-	-	-	-
+protection	customer	-	-	-	-	-
+ratelimit clear	customer	-	-	-	-	-
+ratelimit set	customer	-	-	-	-	-
+ratelimit show	customer	-	-	-	-	-
+relay adopted	customer	-	-	-	-	-
+relay disable	customer	-	-	-	-	-
+relay enable	customer	-	-	-	-	-
+relay keygen	box-local	-	-	-	-	-
+relay rotate	operator	-	-	-	-	-
+relay serve	box-local	-	-	-	-	-
+relay status	customer	-	-	-	-	-
+release-keygen	box-local	-	-	-	-	-
+releases	customer	-	-	-	-	-
+releases authorize	operator	-	-	-	-	-
+releases retention	customer	-	-	-	-	-
+remove	box-local	-	-	-	-	-
+restart	customer	-	-	-	-	-
+rollback	customer	-	-	-	-	-
+route	box-local	-	-	-	-	-
+routes	customer	-	-	-	-	-
+run	customer	-	-	-	-	-
+schedule ls	customer	-	-	-	-	-
+schedule rm	customer	-	-	-	-	-
+schedule run	customer	-	-	-	-	-
+schedule set	customer	-	-	-	-	-
+secrets fingerprint	customer	-	-	-	-	-
+secrets genkey	customer	-	-	-	-	-
+secrets list	customer	-	-	-	-	-
+secrets set	customer	-	-	-	-	-
+secrets unset	customer	-	-	-	-	-
+services create	customer	-	-	-	-	-
+services ls	customer	-	-	-	-	-
+services revoke	customer	-	-	-	-	-
+services rotate	customer	-	-	-	-	-
+ship	customer	-	-	-	-	-
+sidecars create	customer	-	-	-	-	-
+sidecars enable	customer	-	-	-	-	-
+sidecars logs	customer	-	-	-	-	-
+sidecars ls	customer	-	-	-	-	-
+sidecars rm	customer	-	-	-	-	-
+sidecars wake	customer	-	-	-	-	-
+skills	customer	-	-	-	-	-
+status	operator	-	-	-	-	-
+steering	customer	-	-	-	-	-
+store apply	customer	-	-	-	-	-
+store approvals	operator	-	-	-	-	-
+store approve	operator	-	-	-	-	-
+store create	customer	-	-	-	-	-
+store decline	operator	-	-	-	-	-
+store grant	operator	-	-	-	-	-
+store rotate	customer	-	-	-	-	-
+store scan enforce	customer	-	-	-	-	-
+store scan grant	customer	-	-	-	-	-
+store scan request	customer	-	-	-	-	-
+store scan revoke	customer	-	-	-	-	-
+store scan rotate-webhook-key	customer	-	-	-	-	-
+store scan status	customer	-	-	-	-	-
+store scan sweep	customer	-	-	-	-	-
+store status	customer	-	-	-	-	-
+system antivirus disable	operator	-	-	-	-	-
+system antivirus enable	operator	-	-	-	-	-
+system antivirus rotate-webhook-key	operator	-	-	-	-	-
+system antivirus status	operator	-	-	-	-	-
+system apply	box-local	-	-	-	-	-
+system box publish-record	box-local	-	-	-	-	-
+system box role	operator	-	-	-	-	-
+system cancel-activation	operator	-	-	-	-	-
+system db-worker	box-local	-	-	-	-	-
+system demos reports	operator	-	-	-	-	-
+system demos reports resolve	operator	-	-	-	-	-
+system demos serving	operator	-	-	-	-	-
+system demos status	operator	-	-	-	-	-
+system demos takedown	operator	-	-	-	-	-
+system demos takedown-status	operator	-	-	-	-	-
+system exec-sandbox-allows-prev	box-local	-	-	-	-	-
+system files	box-local	-	-	-	-	-
+system floor-allows-prev	box-local	-	-	-	-	-
+system geoip off	operator	-	-	-	-	-
+system geoip publish	operator	-	-	-	-	-
+system geoip status	operator	-	-	-	-	-
+system group role	operator	-	-	-	-	-
+system group-maintenance	box-local	-	-	-	-	-
+system guard-arm	box-local	-	-	-	-	-
+system guard-exec	box-local	-	-	-	-	-
+system host-env	box-local	-	-	-	-	-
+system hosts-used status	operator	-	-	-	-	-
+system install-channel	box-local	-	-	-	-	-
+system journal-migrate	box-local	-	-	-	-	-
+system layout migrate	operator	-	-	-	-	-
+system layout revert	operator	-	-	-	-	-
+system layout status	operator	-	-	-	-	-
+system legacy-routes assign	operator	-	-	-	-	-
+system lifetimes cutover	operator	-	-	-	-	-
+system managed-fleets set	operator	-	-	-	-	-
+system managed-fleets show	operator	-	-	-	-	-
+system named-units	box-local	-	-	-	-	-
+system pdf status	operator	-	-	-	-	-
+system rollback	operator	-	-	-	-	-
+system runsc-ensure	box-local	-	-	-	-	-
+system seeds-floor publish	operator	-	-	-	-	-
+system status	operator	-	-	-	-	-
+system update	operator	-	-	-	-	-
+update	customer	-	-	-	-	-
+version	customer	-	-	-	-	-
+version target	customer	-	-	-	-	-
+vet	customer	-	-	-	-	-

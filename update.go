@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/clireg"
 	"github.com/carlosframework/platform/internal/publicrelease"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/version"
@@ -67,17 +68,6 @@ func newerVersion(latest, current string) bool {
 	return lok && cok && l.Compare(c) > 0
 }
 
-// noHintVerbs are the box/daemon/plumbing verbs the update hint stays out
-// of — either they run where updates are the platform's job, or their
-// output is parsed (version: the tap formula's test asserts on it).
-var noHintVerbs = map[string]bool{
-	"edge": true, "agent": true, "adopt": true, "bootstrap": true,
-	"add": true, "remove": true, "route": true, "ops": true,
-	"status": true, "vet": true, "release-keygen": true,
-	"version": true, "help": true, "-h": true, "--help": true,
-	"update": true, "system": true,
-}
-
 type updateCache struct {
 	CheckedAt time.Time `json:"checked_at"`
 	Latest    string    `json:"latest"`
@@ -112,9 +102,16 @@ func fetchLatest(timeout time.Duration) (string, error) {
 // the hint share the cache window), and only where a hint can possibly be
 // wanted: a human at a terminal, running a release build, off-box, not
 // opted out. Every failure is silence; this must never make a working
-// command look broken.
-func maybeUpdateHint(cmd string) {
-	if noHintVerbs[cmd] || !interactiveTerminal() || !releaseBuild(version.Build) {
+// command look broken. ran is the path clireg.Dispatch took: a node on it with
+// NoUpdateHint (box, daemon and plumbing verbs, or output that is parsed:
+// the tap formula's test asserts on `carlos version`) keeps the hint out.
+func maybeUpdateHint(ran []*clireg.Node) {
+	for _, n := range ran {
+		if n.NoUpdateHint {
+			return
+		}
+	}
+	if !interactiveTerminal() || !releaseBuild(version.Build) {
 		return
 	}
 	if os.Getenv("CARLOS_DEPLOYMENT_BUCKET") != "" || os.Getenv("CARLOS_DEPLOYMENT_DIR") != "" {

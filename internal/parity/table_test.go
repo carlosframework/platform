@@ -99,8 +99,11 @@ func TestParseBadMembers(t *testing.T) {
 	}
 }
 
-func TestParseMCPMustBeEmpty(t *testing.T) {
-	parseErr(t, tsv(row("x", "apps", "cli-only", "apps", "", "", "apps_list", "why")), "mcp")
+func TestParseKeepsMCP(t *testing.T) {
+	rows := mustParse(t, tsv(row("x", "apps", "cli-only", "apps", "", "", "apps_list", "why")))
+	if rows[0].MCP != "apps_list" {
+		t.Fatalf("MCP = %q, want apps_list", rows[0].MCP)
+	}
 }
 
 func TestParseBadIDAndArea(t *testing.T) {

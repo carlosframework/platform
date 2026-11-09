@@ -17,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/carlosframework/platform/internal/clireg"
 )
 
 // billingProblemReply mirrors the console door's wire shape.
@@ -32,8 +34,37 @@ type billingProblemReply struct {
 	Note         string     `json:"note,omitempty"`
 }
 
-func runBilling(args []string) {
-	if err := runBillingWithSession(context.Background(), nil, args, stdout); err != nil {
+// billingCommand is `carlos billing`. runBillingWithSession registers
+// --console before it reads its verb, so each leaf re-prepends its word and
+// calls it whole (spec A5's whole-function dispatchers); its switch splits
+// in billing's args step. Bare or any other word is its usage error. The
+// error mapping (billingError, moved from runBilling): -h's ErrHelp returns
+// (usage on stdout, exit 0), anything else is log.Fatalf.
+func billingCommand() *clireg.Node {
+	const op = clireg.Operator
+	verb := func(name string) *clireg.Node {
+		return &clireg.Node{
+			Name:     name,
+			Audience: op,
+			Run: func(inv *clireg.Invocation) error {
+				return runBillingWithSession(context.Background(), nil, append([]string{name}, inv.Raw...), stdout)
+			},
+		}
+	}
+	return &clireg.Node{
+		Name:     "billing",
+		Audience: op,
+		Children: []*clireg.Node{verb("problems"), verb("close"), verb("house")},
+		Fallback: func(args, consumed []string) {
+			billingError(runBillingWithSession(context.Background(), nil, args, stdout))
+		},
+		OnError: func(path []string, err error) { billingError(err) },
+	}
+}
+
+// billingError is how `carlos billing` ends on an error.
+func billingError(err error) {
+	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return
 		}

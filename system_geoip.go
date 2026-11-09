@@ -15,25 +15,31 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/carlosframework/platform/internal/clireg"
 )
 
-func runSystemGeoipVerb(rest []string) {
-	if len(rest) == 0 {
-		fmt.Fprint(os.Stderr, "system geoip: no verb given\n\n")
-		systemUsage()
-		os.Exit(2)
-	}
-	switch rest[0] {
-	case "publish":
-		runSystemGeoipPublish(rest[1:])
-	case "status":
-		runSystemGeoipStatus(rest[1:])
-	case "off":
-		runSystemGeoipOff(rest[1:])
-	default:
-		fmt.Fprintf(os.Stderr, "system geoip: unknown verb %q\n\n", rest[0])
-		systemUsage()
-		os.Exit(2)
+// systemGeoipCommand is `carlos system geoip <publish|status|off>`.
+func systemGeoipCommand() *clireg.Node {
+	const op = clireg.Operator
+	return &clireg.Node{
+		Name:     "geoip",
+		Audience: op,
+		Children: []*clireg.Node{
+			raw("publish", op, runSystemGeoipPublish),
+			raw("status", op, runSystemGeoipStatus),
+			raw("off", op, runSystemGeoipOff),
+		},
+		Fallback: func(args, _ []string) {
+			if len(args) == 0 {
+				fmt.Fprint(os.Stderr, "system geoip: no verb given\n\n")
+				systemUsage()
+				os.Exit(2)
+			}
+			fmt.Fprintf(os.Stderr, "system geoip: unknown verb %q\n\n", args[0])
+			systemUsage()
+			os.Exit(2)
+		},
 	}
 }
 

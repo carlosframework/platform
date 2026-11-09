@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/carlosframework/platform/internal/awsinv"
+	"github.com/carlosframework/platform/internal/clireg"
 	"github.com/carlosframework/platform/internal/hostfence"
 	"github.com/carlosframework/platform/internal/hostresolve"
 	"io"
@@ -29,15 +30,33 @@ type hostResolveOptions struct {
 	Console string
 }
 
-// runOps leaves the existing box-side ops surface byte-for-byte alone while
-// the claim feature is off. The remote host family only exists behind the
-// explicit deployment flag.
-func runOps(args []string) {
-	if hostClaimEnabled(os.Getenv("CARLOS_HOST_CLAIM")) && len(args) > 0 && args[0] == "host" {
-		runOpsHost(args[1:])
-		return
+// opsCommand is `carlos ops`: internal/ops's box-side verbs, and the
+// remote host family, which exists only behind the explicit deployment flag
+// (`ops host` with CARLOS_HOST_CLAIM unset reaches ops's fallback, "unknown
+// verb", as before). The box-side surface is byte-for-byte unchanged while
+// the claim feature is off.
+func opsCommand() *clireg.Node {
+	host := &clireg.Node{
+		Name:     "host",
+		Audience: clireg.Operator,
+		When:     func() bool { return hostClaimEnabled(os.Getenv("CARLOS_HOST_CLAIM")) },
+		Children: []*clireg.Node{{
+			Name:     "resolve",
+			Audience: clireg.Operator,
+			// parseHostResolve still reads its own verb word; the
+			// walk has already chosen it.
+			Run: clireg.RawArgs(func(args []string) { runOpsHost(append([]string{"resolve"}, args...)) }),
+		}},
+		// Any word but resolve, or none: parseHostResolve's usage, exit 1.
+		Fallback: func(args, consumed []string) { runOpsHost(args) },
 	}
-	boxops.Run(args)
+	return &clireg.Node{
+		Name:         "ops",
+		Audience:     clireg.Operator,
+		NoUpdateHint: true,
+		Children:     append([]*clireg.Node{host}, boxops.Commands()...),
+		Fallback:     boxops.Fallback,
+	}
 }
 
 func parseHostResolve(args []string) (hostResolveOptions, error) {

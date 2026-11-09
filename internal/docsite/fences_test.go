@@ -72,9 +72,9 @@ func TestFencedCarlosCommandsAreReal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	cmds, err := TopLevelCommands(mainFile)
+	cmds, err := TopLevelNames(cliFile)
 	if err != nil {
-		t.Fatalf("scan: %v", err)
+		t.Fatalf("read: %v", err)
 	}
 	real := map[string]bool{}
 	for _, c := range cmds {

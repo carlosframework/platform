@@ -78,15 +78,11 @@ func printHostsUsedStatus(w io.Writer, st hostsUsedStatusView) {
 	}
 }
 
-// runSystemHostsUsedVerb is `carlos system hosts-used status`.
-func runSystemHostsUsedVerb(rest []string) {
-	if len(rest) == 0 || rest[0] != "status" {
-		systemUsage()
-		os.Exit(2)
-	}
+// runSystemHostsUsedStatus is `carlos system hosts-used status`.
+func runSystemHostsUsedStatus(args []string) {
 	fs := flag.NewFlagSet("system hosts-used status", flag.ExitOnError)
 	consoleFlag := consoleOption(fs, "console origin (default: the only logged-in one)")
-	fs.Parse(rest[1:])
+	fs.Parse(args)
 	if fs.NArg() != 0 {
 		fs.Usage()
 		os.Exit(2)

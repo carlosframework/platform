@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/clireg"
 	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/demobuild"
 )
@@ -23,10 +24,20 @@ const sourceTemporary = "Source download is temporarily unavailable. Try again."
 const sourceExists = "Output already exists. Choose another `--output` path."
 const sourcePullUsage = "carlos apps source pull --app <app> [--account <name-or-sqid> | --account-id <sqid>] --console <origin> [--output <path>]"
 
-func runAppsSource(args []string) {
-	if len(args) == 0 || args[0] != "pull" {
-		log.Fatal(sourcePullUsage)
+// appsSourceCommand is `carlos apps source`: pull is its one word;
+// anything else, bare and -h included, is sourcePullUsage, exit 1.
+func appsSourceCommand() *clireg.Node {
+	return &clireg.Node{
+		Name:     "source",
+		Audience: clireg.Customer,
+		Children: []*clireg.Node{raw("pull", clireg.Customer, runAppsSourcePull)},
+		Fallback: func(args, consumed []string) {
+			log.Fatal(sourcePullUsage)
+		},
 	}
+}
+
+func runAppsSourcePull(args []string) {
 	fs := flag.NewFlagSet("apps source pull", flag.ExitOnError)
 	app := appFlag(fs, "app name")
 	account := fs.String("account", "", "account (sqid or name)")
@@ -34,7 +45,7 @@ func runAppsSource(args []string) {
 	console := consoleOption(fs, "console origin")
 	output := fs.String("output", "", "<path>")
 	fs.Usage = flagUsage(fs, sourcePullUsage)
-	fs.Parse(args[1:])
+	fs.Parse(args)
 	if fs.NArg() != 0 || strings.TrimSpace(*app) == "" {
 		log.Fatal(sourcePullUsage)
 	}

@@ -18,6 +18,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/carlosframework/platform/internal/clireg"
 )
 
 const (
@@ -112,12 +114,25 @@ type importJob struct {
 	verifyClient                                            *http.Client // nil: a client with a 2-minute timeout
 }
 
+// instancesImportCommand is `carlos instances import`: commit and abort
+// are words; anything else (bare, a flag, any other word) is the import
+// itself, runInstancesImport.
+func instancesImportCommand() *clireg.Node {
+	const cust = clireg.Customer
+	verb := func(name string) *clireg.Node {
+		return raw(name, cust, func(args []string) { runInstancesImportVerb(name, args) })
+	}
+	return &clireg.Node{
+		Name:        "import",
+		Audience:    cust,
+		Children:    []*clireg.Node{verb("commit"), verb("abort")},
+		DefaultLeaf: &clireg.Node{Audience: cust, Run: clireg.RawArgs(runInstancesImport)},
+		DefaultOn:   clireg.OnAbsent | clireg.OnFlag | clireg.OnWord,
+	}
+}
+
 // runInstancesImport is `carlos instances import` (seeded-instances spec §5).
 func runInstancesImport(args []string) {
-	if len(args) > 0 && (args[0] == "commit" || args[0] == "abort") {
-		runInstancesImportVerb(args[0], args[1:])
-		return
-	}
 	fs := flag.NewFlagSet("instances import", flag.ExitOnError)
 	messageFlags := addMutationMessageFlags(fs)
 	app := appFlag(fs, "app the instance belongs to")

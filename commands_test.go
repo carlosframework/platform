@@ -1,0 +1,113 @@
+package main
+
+import (
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/carlosframework/platform/internal/clireg"
+)
+
+// TestCommandTreeIsValid is spec A8: Validate runs here, never at init
+// or dispatch.
+func TestCommandTreeIsValid(t *testing.T) {
+	for _, err := range clireg.Validate(commandRoot()) {
+		t.Error(err)
+	}
+}
+
+// TestTopLevelWordsUnchanged pins the words main dispatched on before the
+// tree (the switch's cases, the five __ words checked before it, and the
+// cgroup shim's two words), written out so a word cannot appear or vanish
+// without this list changing too.
+func TestTopLevelWordsUnchanged(t *testing.T) {
+	want := []string{
+		// The __ plumbing words main.go checked before its switch.
+		"__demo-snapshot", "__drain-call", "__registry-child",
+		"__rootfs-check-probe", "__rootfs-check-prepare",
+		// cgroup.RunShimIfRequested's words.
+		"__cgexec", "__cgprobe",
+		// The switch.
+		"help", "-h", "--help", "version", "edge", "devbox", "add", "remove",
+		"route", "instances", "sidecars", "routes", "domains", "features",
+		"assets", "gate", "ratelimit", "ship", "promote", "deploy", "restart",
+		"db", "run", "console", "steering", "schedule", "economics", "store",
+		"relay", "email", "logs", "errors", "availability", "geo", "explain",
+		"analytics", "protection", "channels", "pipeline", "skills",
+		"releases", "rollback", "ledger", "auth", "config", "accounts",
+		"billing", "apps", "fleets", "services", "env", "secrets",
+		"release-keygen", "proof", "ops", "system", "move", "status", "agent",
+		"bootstrap", "adopt", "instance-control", "instance-exec",
+		"instance-exit", "instance-stop", "instance-probe", "vet", "update",
+		"canary",
+	}
+	var got []string
+	for _, c := range commandRoot().Children {
+		got = append(got, c.Name)
+		got = append(got, c.Aliases...)
+	}
+	sort.Strings(want)
+	sort.Strings(got)
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("top-level words changed\n got: %v\nwant: %v", got, want)
+	}
+}
+
+// inertTree copies n with every Run and Fallback replaced by one that does
+// nothing, so a test can ask Dispatch which path a command line takes
+// without running it.
+func inertTree(n *clireg.Node) *clireg.Node {
+	if n == nil {
+		return nil
+	}
+	c := *n
+	if c.Run != nil {
+		c.Run = func(*clireg.Invocation) error { return nil }
+	}
+	if c.Fallback != nil {
+		c.Fallback = func(args, consumed []string) {}
+	}
+	c.Children = nil
+	for _, ch := range n.Children {
+		c.Children = append(c.Children, inertTree(ch))
+	}
+	c.DefaultLeaf = inertTree(n.DefaultLeaf)
+	return &c
+}
+
+// pathFor is the path Dispatch takes for args, nothing run.
+func pathFor(args ...string) []*clireg.Node {
+	return clireg.Dispatch(inertTree(commandRoot()), args)
+}
+
+func pathSkipsHint(path []*clireg.Node) bool {
+	for _, n := range path {
+		if n.NoUpdateHint {
+			return true
+		}
+	}
+	return false
+}
+
+// TestUpdateHintSkippedPerPath is spec A7: the words in the old
+// noHintVerbs map, and the __ words that returned from main before the
+// hint, carry NoUpdateHint on their path; member verbs do not.
+func TestUpdateHintSkippedPerPath(t *testing.T) {
+	for _, line := range [][]string{
+		{"edge"}, {"agent"}, {"adopt"}, {"bootstrap"}, {"add"}, {"remove"},
+		{"route"}, {"ops"}, {"status"}, {"vet"}, {"release-keygen"},
+		{"version"}, {"version", "target"}, {"help"}, {"-h"}, {"--help"},
+		{"update"}, {"system"}, {"__demo-snapshot"}, {"__registry-child"},
+		{"channels", "resign"}, {"channels", "digests"},
+		{"releases", "retention"}, {"releases", "authorize"},
+	} {
+		if !pathSkipsHint(pathFor(line...)) {
+			t.Errorf("carlos %s: path has no NoUpdateHint node", strings.Join(line, " "))
+		}
+	}
+	for _, line := range [][]string{{"ship"}, {"apps", "list"}, {"canary"}, {"channels"}, {"releases"}, {"channels", "zz"}, {"releases", "--app", "x"}} {
+		if pathSkipsHint(pathFor(line...)) {
+			t.Errorf("carlos %s: path skips the update hint", strings.Join(line, " "))
+		}
+	}
+}

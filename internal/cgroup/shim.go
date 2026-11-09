@@ -24,6 +24,14 @@ const ShimVerb = "__cgexec"
 // arm-time placement check (VerifyPlacement) execs through the shim.
 const ProbeVerb = "__cgprobe"
 
+// Shims are the words RunShimIfRequested dispatches on, each to the code
+// that serves it and returns the exit code. Package main declares its
+// early words from this map's keys, so the two cannot drift apart.
+var Shims = map[string]func([]string) int{
+	ShimVerb:  runShim,
+	ProbeVerb: func([]string) int { return runProbe() },
+}
+
 var shimHooked atomic.Bool
 
 // shimForcedForTest makes shimAvailable answer true while
@@ -41,11 +49,8 @@ func RunShimIfRequested() {
 	if len(os.Args) < 2 {
 		return
 	}
-	switch os.Args[1] {
-	case ShimVerb:
-		os.Exit(runShim(os.Args[2:]))
-	case ProbeVerb:
-		os.Exit(runProbe())
+	if run, ok := Shims[os.Args[1]]; ok {
+		os.Exit(run(os.Args[2:]))
 	}
 }
 

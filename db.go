@@ -32,6 +32,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/carlosframework/platform/internal/clireg"
 	"github.com/carlosframework/platform/internal/dbdoor"
 	"github.com/carlosframework/platform/internal/dbquery"
 	"github.com/carlosframework/platform/internal/dbreads"
@@ -55,21 +56,36 @@ the app's instances to read; it may be left out when the app has one. The
 usual --account / --account-id / --console / --destination apply.
 `
 
+// runDB runs `carlos db` from its subtree; tests call it directly.
 func runDB(args []string) {
-	if len(args) == 0 {
-		fmt.Fprint(os.Stderr, dbUsage)
-		os.Exit(2)
-	}
-	switch args[0] {
-	case "pull":
-		runDBPull(args[1:])
-	case "query":
-		runDBQuery(args[1:])
-	case "-h", "--help", "help":
-		fmt.Fprint(stdout, dbUsage)
-	default:
-		fmt.Fprintf(os.Stderr, "carlos db: unknown verb %q\n%s", args[0], dbUsage)
-		os.Exit(2)
+	clireg.Dispatch(dbCommand(), args)
+}
+
+// dbCommand is `carlos db`: pull and query; bare is dbUsage on stderr,
+// exit 2; -h, --help and help print dbUsage on stdout (exit 0); any other
+// word is an unknown verb, exit 2.
+func dbCommand() *clireg.Node {
+	const cust = clireg.Customer
+	return &clireg.Node{
+		Name:     "db",
+		Audience: cust,
+		Children: []*clireg.Node{
+			raw("pull", cust, runDBPull),
+			raw("query", cust, runDBQuery),
+		},
+		Fallback: func(args, consumed []string) {
+			if len(args) == 0 {
+				fmt.Fprint(os.Stderr, dbUsage)
+				os.Exit(2)
+			}
+			switch args[0] {
+			case "-h", "--help", "help":
+				fmt.Fprint(stdout, dbUsage)
+			default:
+				fmt.Fprintf(os.Stderr, "carlos db: unknown verb %q\n%s", args[0], dbUsage)
+				os.Exit(2)
+			}
+		},
 	}
 }
 

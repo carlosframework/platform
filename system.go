@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/carlosframework/platform/internal/clireg"
 	"github.com/carlosframework/platform/internal/dbreads"
 	"github.com/carlosframework/platform/internal/host"
 	"github.com/carlosframework/platform/internal/hostenv"
@@ -40,6 +41,90 @@ import (
 
 const systemComponentRouter = "router"
 
+// systemCommand is `carlos system`: one child list, the words systemVerb's
+// case list and runSystem's arms used to hold in two places (registry spec
+// A6). `router` is transparent: `carlos system router <verb>` is `carlos
+// system <verb>`, the component dropped once. The box plumbing dispatchers
+// (guard-exec, group-maintenance, files, host-env, named-units) stay one
+// leaf each with all their arguments (spec A0).
+func systemCommand() *clireg.Node {
+	const (
+		op  = clireg.Operator
+		box = clireg.BoxLocal
+	)
+	return noHint(&clireg.Node{
+		Name:     "system",
+		Audience: op,
+		Children: []*clireg.Node{
+			{Name: systemComponentRouter, Transparent: true},
+			raw("runsc-ensure", box, host.RunSystemRunscEnsure),
+			raw("exec-sandbox-allows-prev", box, host.RunSystemExecSandboxAllowsPrev),
+			raw("group-maintenance", box, func(args []string) {
+				os.Exit(host.RunGroupMaintenance(args, os.Stdin, os.Stdout, os.Stderr))
+			}),
+			systemDemosCommand(),
+			systemManagedFleetsCommand(),
+			raw("files", box, host.RunSystemFiles),
+			raw("guard-arm", box, host.RunSystemGuardArm),
+			raw("guard-exec", box, host.RunSystemGuardExec),
+			raw("journal-migrate", box, host.RunSystemJournalMigrate),
+			// Root's floor gate for the system units; not for operators.
+			raw("floor-allows-prev", box, host.RunSystemFloorAllowsPrev),
+			raw("update", op, runSystemUpdate),
+			raw("status", op, runSystemStatus),
+			raw("rollback", op, runSystemRollback),
+			raw("cancel-activation", op, runSystemCancelActivation),
+			raw("apply", box, host.RunSystemApply),
+			systemAntivirusCommand(),
+			systemPDFCommand(),
+			systemLayoutCommand(),
+			systemGeoipCommand(),
+			systemOneVerbCommand("seeds-floor", "publish", runSystemSeedsFloorPublish),
+			systemOneVerbCommand("legacy-routes", "assign", runSystemLegacyRoutesAssign),
+			systemOneVerbCommand("lifetimes", "cutover", runSystemLifetimesCutover),
+			systemOneVerbCommand("hosts-used", "status", runSystemHostsUsedStatus),
+			systemBoxCommand(),
+			systemGroupCommand(),
+			// A joining box's own release (region HA spec 2 §5 step 3); root.
+			raw("install-channel", box, host.RunSystemInstallChannel),
+			// host.env from and into the deployment's parameters (§5 step 2).
+			raw("host-env", box, hostenv.RunSystemHostEnv),
+			raw("named-units", box, host.RunSystemNamedUnits),
+			// The db-read worker (db region forward spec §8.3): systemd starts
+			// it per connection to carlos-dbread.socket. Never run by hand.
+			raw("db-worker", box, dbreads.RunWorker),
+		},
+		Fallback: systemFallback,
+	})
+}
+
+// systemFallback is runSystem's old default and help arms: help on stderr
+// and exit 0; otherwise the message systemUnknownVerbMessage chooses, the
+// usage, exit 2. consumed ends with the component when `router` was typed
+// and dropped, which is what tells `carlos system router` (no verb given)
+// from bare `carlos system` (nothing said).
+func systemFallback(args, consumed []string) {
+	if len(args) > 0 {
+		switch args[0] {
+		case "help", "-h", "--help":
+			systemUsage()
+			return
+		}
+	}
+	typed := args
+	if len(consumed) > 0 && consumed[len(consumed)-1] == systemComponentRouter {
+		typed = append([]string{systemComponentRouter}, args...)
+	}
+	if msg := systemUnknownVerbMessage(typed, args); msg != "" {
+		fmt.Fprintf(os.Stderr, "%s\n\n", msg)
+	}
+	systemUsage()
+	os.Exit(2)
+}
+
+// systemVerb reads `carlos system [router] <verb> ...` the way the walk
+// does, from systemCommand's children: the verb, what follows it, and the
+// component. An unmatched word is verb "" with rest = what was left.
 func systemVerb(args []string) (verb string, rest []string, component string) {
 	component = systemComponentRouter
 	if len(args) > 0 && args[0] == systemComponentRouter {
@@ -49,91 +134,33 @@ func systemVerb(args []string) (verb string, rest []string, component string) {
 		return "", nil, component
 	}
 	switch args[0] {
-	// antivirus is a FAMILY, not a leaf: its own sub-verbs come back
-	// untouched in rest for runSystemAntivirusVerb to read.
-	// layout is a family too: migrate|revert|status stay in rest for
-	// runSystemLayout.
-	case "runsc-ensure", "exec-sandbox-allows-prev", "group-maintenance", "demos", "managed-fleets", "files", "guard-arm", "guard-exec", "journal-migrate", "floor-allows-prev", "update", "status", "rollback", "cancel-activation", "apply", "antivirus", "pdf", "layout", "geoip", "seeds-floor", "legacy-routes", "lifetimes", "hosts-used", "box", "group", "install-channel", "host-env", "db-worker", "named-units", "help", "-h", "--help":
+	case "help", "-h", "--help":
 		return args[0], args[1:], component
+	}
+	for _, c := range systemCommand().Children {
+		if !c.Transparent && c.Name == args[0] {
+			return args[0], args[1:], component
+		}
 	}
 	return "", args, component
 }
 
 func runSystem(args []string) {
-	verb, rest, _ := systemVerb(args)
-	switch verb {
-	case "runsc-ensure":
-		host.RunSystemRunscEnsure(rest)
-	case "exec-sandbox-allows-prev":
-		host.RunSystemExecSandboxAllowsPrev(rest)
-	case "group-maintenance":
-		os.Exit(host.RunGroupMaintenance(rest, os.Stdin, os.Stdout, os.Stderr))
-	case "demos":
-		runSystemDemos(rest)
-	case "managed-fleets":
-		runSystemManagedFleets(rest)
-	case "files":
-		host.RunSystemFiles(rest)
-	case "guard-arm":
-		host.RunSystemGuardArm(rest)
-	case "guard-exec":
-		host.RunSystemGuardExec(rest)
-	case "journal-migrate":
-		host.RunSystemJournalMigrate(rest)
-	case "floor-allows-prev":
-		// Root's floor gate for the system units; not for operators.
-		host.RunSystemFloorAllowsPrev(rest)
+	clireg.Dispatch(systemCommand(), args)
+}
 
-	case "apply":
-		host.RunSystemApply(rest)
-	case "update":
-		runSystemUpdate(rest)
-	case "status":
-		runSystemStatus(rest)
-	case "rollback":
-		runSystemRollback(rest)
-	case "cancel-activation":
-		runSystemCancelActivation(rest)
-	case "antivirus":
-		runSystemAntivirusVerb(rest)
-	case "pdf":
-		runSystemPDFVerb(rest)
-	case "layout":
-		runSystemLayout(rest)
-	case "geoip":
-		runSystemGeoipVerb(rest)
-	case "seeds-floor":
-		runSystemSeedsFloorVerb(rest)
-	case "legacy-routes":
-		runSystemLegacyRoutesVerb(rest)
-	case "lifetimes":
-		runSystemLifetimesVerb(rest)
-	case "hosts-used":
-		runSystemHostsUsedVerb(rest)
-	case "box":
-		runSystemBoxVerb(rest)
-	case "group":
-		runSystemGroupVerb(rest)
-	case "install-channel":
-		// A joining box's own release (region HA spec 2 §5 step 3); root.
-		host.RunSystemInstallChannel(rest)
-	case "host-env":
-		// host.env from and into the deployment's parameters (§5 step 2).
-		hostenv.RunSystemHostEnv(rest)
-	case "named-units":
-		host.RunSystemNamedUnits(rest)
-	case "db-worker":
-		// The db-read worker (db region forward spec §8.3): systemd starts
-		// it per connection to carlos-dbread.socket. Never run by hand.
-		dbreads.RunWorker(rest)
-	case "help", "-h", "--help":
-		systemUsage()
-	default:
-		if msg := systemUnknownVerbMessage(args, rest); msg != "" {
-			fmt.Fprintf(os.Stderr, "%s\n\n", msg)
-		}
-		systemUsage()
-		os.Exit(2)
+// systemOneVerbCommand is a family with a single sub-verb (seeds-floor
+// publish, legacy-routes assign, lifetimes cutover, hosts-used status):
+// any other word, or none, is the usage and exit 2.
+func systemOneVerbCommand(name, verb string, run func([]string)) *clireg.Node {
+	return &clireg.Node{
+		Name:     name,
+		Audience: clireg.Operator,
+		Children: []*clireg.Node{raw(verb, clireg.Operator, run)},
+		Fallback: func(args, _ []string) {
+			systemUsage()
+			os.Exit(2)
+		},
 	}
 }
 
@@ -643,24 +670,36 @@ func runSystemRollback(args []string) {
 	fmt.Fprintf(stdout, "%s %s → %s\n", colorFor(stdout).ok("rolled back"), *channel, out.Version)
 }
 
-func runSystemPDFVerb(rest []string) {
-	if len(rest) == 0 {
-		systemUsage()
-		os.Exit(2)
+// systemPDFCommand is `carlos system pdf status`. Bare is the usage and
+// exit 2, a help word the usage and exit 0, any other word the usage and
+// exit 2, as runSystemPDFVerb's switch did.
+func systemPDFCommand() *clireg.Node {
+	return &clireg.Node{
+		Name:     "pdf",
+		Audience: clireg.Operator,
+		Children: []*clireg.Node{raw("status", clireg.Operator, runSystemPDFStatus)},
+		Fallback: func(args, _ []string) {
+			if len(args) == 0 {
+				systemUsage()
+				os.Exit(2)
+			}
+			switch args[0] {
+			case "help", "-h", "--help":
+				systemUsage()
+				return
+			default:
+				systemUsage()
+				os.Exit(2)
+			}
+		},
 	}
-	switch rest[0] {
-	case "help", "-h", "--help":
-		systemUsage()
-		return
-	case "status":
-	default:
-		systemUsage()
-		os.Exit(2)
-	}
+}
+
+func runSystemPDFStatus(args []string) {
 	fs := flag.NewFlagSet("system pdf status", flag.ExitOnError)
 	consoleFlag := consoleOption(fs, "console to act through (default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, "")
-	fs.Parse(rest[1:])
+	fs.Parse(args)
 	if fs.NArg() != 0 {
 		fs.Usage()
 		os.Exit(2)
@@ -697,22 +736,27 @@ func printSystemPDF(w io.Writer, st systemPDFStatus) {
 
 // ---- carlos system antivirus -------------------------------------------
 
-// runSystemAntivirusVerb reads the sub-verb off rest. systemVerb hands the
-// family through whole, so the shape of `carlos system antivirus <verb>` is
-// decided in one place rather than smeared across the dispatch.
-func runSystemAntivirusVerb(rest []string) {
-	if len(rest) == 0 {
-		fmt.Fprint(os.Stderr, "system antivirus: no verb given\n\n")
-		systemUsage()
-		os.Exit(2)
+// systemAntivirusCommand is `carlos system antivirus <verb>`: one child per
+// sub-verb, each passing its word to runSystemAntivirus, which takes it.
+// Every other word, help words included, is an unknown verb.
+func systemAntivirusCommand() *clireg.Node {
+	verb := func(name string) *clireg.Node {
+		return raw(name, clireg.Operator, func(args []string) { runSystemAntivirus(args, name) })
 	}
-	switch rest[0] {
-	case "status", "enable", "disable", "rotate-webhook-key":
-		runSystemAntivirus(rest[1:], rest[0])
-	default:
-		fmt.Fprintf(os.Stderr, "system antivirus: unknown verb %q\n\n", rest[0])
-		systemUsage()
-		os.Exit(2)
+	return &clireg.Node{
+		Name:     "antivirus",
+		Audience: clireg.Operator,
+		Children: []*clireg.Node{verb("status"), verb("enable"), verb("disable"), verb("rotate-webhook-key")},
+		Fallback: func(args, _ []string) {
+			if len(args) == 0 {
+				fmt.Fprint(os.Stderr, "system antivirus: no verb given\n\n")
+				systemUsage()
+				os.Exit(2)
+			}
+			fmt.Fprintf(os.Stderr, "system antivirus: unknown verb %q\n\n", args[0])
+			systemUsage()
+			os.Exit(2)
+		},
 	}
 }
 
@@ -804,27 +848,40 @@ func printSystemAntivirus(w io.Writer, res apiSystemAntivirusReply) {
 
 // ---- carlos system layout ----------------------------------------------
 
-// runSystemLayout is `carlos system layout migrate|revert|status`
+// systemLayoutCommand is `carlos system layout migrate|revert|status`
 // (isolated-exec design §8.2). migrate and revert record an intent through
 // the console's layout door and return at once: the boxes in scope
 // converge on their next serial move, and `carlos status --layout` is the
 // view of that. --force maps to the intent's Force field: an awake
 // instance is stopped for its move now instead of waiting out its grace.
-func runSystemLayout(args []string) {
-	if len(args) == 0 {
-		fmt.Fprint(os.Stderr, systemLayoutUsage)
-		os.Exit(2)
+func systemLayoutCommand() *clireg.Node {
+	verb := func(name string) *clireg.Node {
+		return raw(name, clireg.Operator, func(args []string) { runSystemLayout(name, args) })
 	}
-	sub, rest := args[0], args[1:]
-	switch sub {
-	case "help", "-h", "--help":
-		fmt.Fprint(os.Stderr, systemLayoutUsage)
-		return
-	case "status", "migrate", "revert":
-	default:
-		fmt.Fprintf(os.Stderr, "system layout: unknown verb %q\n\n%s", sub, systemLayoutUsage)
-		os.Exit(2)
+	return &clireg.Node{
+		Name:     "layout",
+		Audience: clireg.Operator,
+		Children: []*clireg.Node{verb("status"), verb("migrate"), verb("revert")},
+		Fallback: func(args, _ []string) {
+			if len(args) == 0 {
+				fmt.Fprint(os.Stderr, systemLayoutUsage)
+				os.Exit(2)
+			}
+			switch sub := args[0]; sub {
+			case "help", "-h", "--help":
+				fmt.Fprint(os.Stderr, systemLayoutUsage)
+				return
+			default:
+				fmt.Fprintf(os.Stderr, "system layout: unknown verb %q\n\n%s", sub, systemLayoutUsage)
+				os.Exit(2)
+			}
+		},
 	}
+}
+
+// runSystemLayout runs one of status, migrate and revert (sub), with the
+// arguments after it.
+func runSystemLayout(sub string, rest []string) {
 	fs := flag.NewFlagSet("system layout "+sub, flag.ExitOnError)
 	consoleFlag := consoleOption(fs, "console origin (default: the only logged-in one)")
 	box := fs.String("box", "", "one box's label; the default is every box")

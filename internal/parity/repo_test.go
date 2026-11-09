@@ -3,10 +3,7 @@ package parity
 import (
 	"bytes"
 	"os"
-	"strings"
 	"testing"
-
-	"github.com/carlosframework/platform/internal/docsite"
 )
 
 // The checked-in table, its packages and its page, read by the tests
@@ -16,7 +13,7 @@ const (
 	repoTable    = "../../parity/parity.tsv"
 	repoPackages = "../../parity/packages.tsv"
 	repoPage     = "../../docs/parity.md"
-	repoMain     = "../../main.go"
+	repoCLI      = "../../parity/cli.tsv" // the command tree's projection
 )
 
 func loadRepo(t *testing.T) ([]Row, []Package) {
@@ -50,40 +47,45 @@ func TestParityTableIsValid(t *testing.T) {
 	}
 }
 
-// TestParityCLITopLevel is spec C5: every command main.go dispatches
-// starts some row's CLI member, and every CLI member starts with a command
-// main.go dispatches, except the __ plumbing words dispatched before the
-// switch, which Check holds to shape only.
-func TestParityCLITopLevel(t *testing.T) {
-	rows, _ := loadRepo(t)
-	words, err := docsite.TopLevelCommands(repoMain)
+func loadRepoCLI(t *testing.T) []CLIEntry {
+	t.Helper()
+	es, err := LoadCLI(repoCLI)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(words) == 0 {
-		t.Fatal("docsite.TopLevelCommands found no commands in main.go")
+	if len(es) < 100 {
+		t.Fatalf("parity/cli.tsv lists %d commands, want at least 100; run make parity-doc", len(es))
 	}
-	dispatched := map[string]bool{}
-	for _, w := range words {
-		dispatched[w] = true
+	return es
+}
+
+// TestParityCLIPaths is registry spec D2 and D3: every command the binary
+// runs (parity/cli.tsv, internal ones aside) is some row's CLI member,
+// every CLI member is a command it runs, and flags in qualifiers are
+// flags the command declares.
+func TestParityCLIPaths(t *testing.T) {
+	rows, _ := loadRepo(t)
+	for _, p := range CheckCLIPaths(rows, loadRepoCLI(t)) {
+		t.Error(p)
 	}
-	first := map[string]bool{}
-	for _, r := range rows {
-		for _, m := range r.CLI {
-			w, _, _ := strings.Cut(m.Text, " ")
-			first[w] = true
-			if strings.HasPrefix(w, "__") {
-				continue
-			}
-			if !dispatched[w] {
-				t.Errorf("parity/parity.tsv:%d: row %s: `%s` is not a command main.go dispatches", r.Line, r.ID, w)
-			}
-		}
+}
+
+// TestParityCLIAudience is registry spec D5: customer commands are in a
+// customer row, operator, box-local and internal ones only in outside
+// rows.
+func TestParityCLIAudience(t *testing.T) {
+	rows, _ := loadRepo(t)
+	for _, p := range CheckCLIAudience(rows, loadRepoCLI(t)) {
+		t.Error(p)
 	}
-	for _, w := range words {
-		if !first[w] {
-			t.Errorf("main.go dispatches `%s` but no row's CLI member starts with it: add a row", w)
-		}
+}
+
+// TestParityMCPColumn is registry spec D4: each row's mcp column is the
+// tools of its CLI members.
+func TestParityMCPColumn(t *testing.T) {
+	rows, _ := loadRepo(t)
+	for _, p := range CheckMCPColumn(rows, loadRepoCLI(t)) {
+		t.Error(p)
 	}
 }
 

@@ -46,6 +46,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/carlosframework/platform/internal/clireg"
 )
 
 const authUsage = `usage: carlos auth <login|whoami|logout|default>
@@ -80,29 +82,36 @@ Pass --owner <address> to "carlos accounts create" instead — that is the
 documented path, and it needs no identity of its own.
 `
 
-// RunAuth dispatches the auth sub-verbs.
-func RunAuth(args []string) {
-	if len(args) == 0 {
-		fmt.Fprint(os.Stderr, authUsage)
-		os.Exit(1)
+// authCommand is `carlos auth`: its sub-verbs, authUsage (stderr, exit 1)
+// bare or for any other word, and the one error mapping every sub-verb
+// shares: `carlos auth <word>: <err>` on stderr, exit 1 (-h's ErrHelp
+// included).
+func authCommand() *clireg.Node {
+	const cust = clireg.Customer
+	leaf := func(name string, f func(io.Writer, []string) error) *clireg.Node {
+		return &clireg.Node{
+			Name:     name,
+			Audience: cust,
+			Run:      func(inv *clireg.Invocation) error { return f(os.Stdout, inv.Raw) },
+		}
 	}
-	var err error
-	switch args[0] {
-	case "login":
-		err = authLogin(os.Stdout, args[1:])
-	case "whoami":
-		err = authWhoami(os.Stdout, args[1:])
-	case "logout":
-		err = authLogout(os.Stdout, args[1:])
-	case "default":
-		err = authDefault(os.Stdout, args[1:])
-	default:
-		fmt.Fprint(os.Stderr, authUsage)
-		os.Exit(1)
-	}
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s %v\n", colorFor(os.Stderr).bad("carlos auth "+args[0]+":"), err)
-		os.Exit(1)
+	return &clireg.Node{
+		Name:     "auth",
+		Audience: cust,
+		Children: []*clireg.Node{
+			leaf("login", authLogin),
+			leaf("whoami", authWhoami),
+			leaf("logout", authLogout),
+			leaf("default", authDefault),
+		},
+		Fallback: func(args, consumed []string) {
+			fmt.Fprint(os.Stderr, authUsage)
+			os.Exit(1)
+		},
+		OnError: func(path []string, err error) {
+			fmt.Fprintf(os.Stderr, "%s %v\n", colorFor(os.Stderr).bad("carlos auth "+path[1]+":"), err)
+			os.Exit(1)
+		},
 	}
 }
 

@@ -30,6 +30,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/clireg"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -147,40 +148,36 @@ passkey step-up. Headless deployments wait out the window: 30 days, or 3 for a
 temporary app.
 `
 
-// RunApps dispatches the apps sub-verbs.
+// RunApps runs `carlos apps` from its subtree; tests call it directly.
 func RunApps(args []string) {
-	if len(args) == 0 {
-		fmt.Fprint(os.Stderr, appsUsage)
-		os.Exit(1)
-	}
-	switch args[0] {
-	case "source":
-		runAppsSource(args[1:])
-	case "create":
-		runAppsCreate(args[1:])
-	case "place":
-		runAppsPlace(args[1:])
-	case "region":
-		runAppsRegion(args[1:])
-	case "build-probe":
-		runAppsBuildProbe(args[1:])
-	case "set":
-		runAppsSet(args[1:])
-	case "show":
-		runAppsShow(args[1:])
-	case "delete":
-		runAppsDelete(args[1:])
-	case "restore":
-		runAppsRestore(args[1:])
-	case "ttl":
-		runAppsTTL(args[1:])
-	case "keep":
-		runAppsKeep(args[1:])
-	case "list":
-		runAppsList(args[1:])
-	default:
-		fmt.Fprint(os.Stderr, appsUsage)
-		os.Exit(1)
+	clireg.Dispatch(appsCommand(), args)
+}
+
+// appsCommand is `carlos apps`: its sub-verbs, and appsUsage (stderr,
+// exit 1) bare or for any other word.
+func appsCommand() *clireg.Node {
+	const cust, op = clireg.Customer, clireg.Operator
+	return &clireg.Node{
+		Name:     "apps",
+		Audience: cust,
+		Children: []*clireg.Node{
+			appsSourceCommand(),
+			raw("create", cust, runAppsCreate),
+			raw("place", cust, runAppsPlace),
+			raw("region", cust, runAppsRegion),
+			raw("build-probe", cust, runAppsBuildProbe),
+			raw("set", cust, runAppsSet),
+			raw("show", op, runAppsShow),
+			raw("delete", cust, runAppsDelete),
+			raw("restore", cust, runAppsRestore),
+			raw("ttl", cust, runAppsTTL),
+			raw("keep", cust, runAppsKeep),
+			raw("list", cust, runAppsList),
+		},
+		Fallback: func(args, consumed []string) {
+			fmt.Fprint(os.Stderr, appsUsage)
+			os.Exit(1)
+		},
 	}
 }
 

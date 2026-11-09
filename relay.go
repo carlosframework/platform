@@ -37,6 +37,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/carlosframework/platform/internal/clireg"
 	"github.com/carlosframework/platform/internal/host"
 	"github.com/carlosframework/platform/internal/relay"
 )
@@ -80,31 +81,36 @@ enable, status, disable, adopted and rotate are signed-in only
 holds and sealed with the deployment's secrets key, so there is no
 direct-bucket equivalent.`
 
-func runRelay(args []string) {
-	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, relayUsage)
-		os.Exit(2)
-	}
-	switch args[0] {
-	case "enable":
-		runRelayEnable(args[1:])
-	case "status":
-		runRelayStatus(args[1:])
-	case "disable":
-		runRelayDisable(args[1:])
-	case "adopted":
-		runRelayAdopted(args[1:])
-	case "rotate":
-		runRelayRotate(args[1:])
-	case "serve":
-		runRelayServe(args[1:])
-	case "keygen":
-		runRelayKeygen(args[1:])
-	case "-h", "--help", "help":
-		fmt.Println(relayUsage)
-	default:
-		fmt.Fprintln(os.Stderr, relayUsage)
-		os.Exit(2)
+// relayCommand is `carlos relay`: bare is relayUsage on stderr, exit 2;
+// -h, --help and help print it on stdout (exit 0); any other word is
+// relayUsage on stderr, exit 2.
+func relayCommand() *clireg.Node {
+	const cust, op, box = clireg.Customer, clireg.Operator, clireg.BoxLocal
+	return &clireg.Node{
+		Name:     "relay",
+		Audience: cust,
+		Children: []*clireg.Node{
+			raw("enable", cust, runRelayEnable),
+			raw("status", cust, runRelayStatus),
+			raw("disable", cust, runRelayDisable),
+			raw("adopted", cust, runRelayAdopted),
+			raw("rotate", op, runRelayRotate),
+			skipGolden(raw("serve", box, runRelayServe), "starts the relay server; it reads no arguments, -h included"),
+			skipGolden(raw("keygen", box, runRelayKeygen), "mints a fresh key on every run; it reads no arguments, -h included"),
+		},
+		Fallback: func(args, consumed []string) {
+			if len(args) == 0 {
+				fmt.Fprintln(os.Stderr, relayUsage)
+				os.Exit(2)
+			}
+			switch args[0] {
+			case "-h", "--help", "help":
+				fmt.Println(relayUsage)
+			default:
+				fmt.Fprintln(os.Stderr, relayUsage)
+				os.Exit(2)
+			}
+		},
 	}
 }
 

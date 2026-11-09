@@ -1,0 +1,280 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"os"
+	"sort"
+	"sync"
+
+	"github.com/carlosframework/platform/internal/cgroup"
+	"github.com/carlosframework/platform/internal/clireg"
+	"github.com/carlosframework/platform/internal/democlaim"
+	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/host"
+	"github.com/carlosframework/platform/internal/instanceexec"
+	"github.com/carlosframework/platform/internal/version"
+	"github.com/carlosframework/platform/internal/vet"
+)
+
+// The command tree: every word the carlos binary dispatches on is a node
+// (spec docs/superpowers/specs/2026-11-09-cli-registry-design.md, A).
+// main() walks it with clireg.Dispatch. It is built on first use, never at
+// init: commandRoot is first called after rootaws.ScrubEnvironment (A8).
+var (
+	commandRootOnce sync.Once
+	commandRootNode *clireg.Node
+)
+
+func commandRoot() *clireg.Node {
+	commandRootOnce.Do(func() { commandRootNode = buildCommandRoot() })
+	return commandRootNode
+}
+
+// raw is a leaf that hands its arguments, unparsed, to a handler that
+// takes them: the shape of every leaf in this step.
+func raw(name string, aud clireg.Audience, f func([]string)) *clireg.Node {
+	return &clireg.Node{Name: name, Audience: aud, Run: clireg.RawArgs(f)}
+}
+
+// noHint marks n as one of the words the update hint stays out of: box,
+// daemon and plumbing verbs, and verbs whose output is parsed.
+func noHint(n *clireg.Node) *clireg.Node {
+	n.NoUpdateHint = true
+	return n
+}
+
+// skipBare keeps the golden corpus from running n bare: it starts a daemon
+// or touches the box.
+func skipBare(n *clireg.Node, reason string) *clireg.Node {
+	n.Golden.SkipBare = reason
+	return n
+}
+
+// skipGolden keeps the golden corpus from running n at all, not even
+// with -h: it acts before it reads its arguments.
+func skipGolden(n *clireg.Node, reason string) *clireg.Node {
+	n.Golden.Skip = reason
+	return n
+}
+
+// plumbing is an internal __ word: never typed, no corpus cases.
+func plumbing(name string, f func([]string)) *clireg.Node {
+	n := raw(name, clireg.Internal, f)
+	n.Golden.Skip = "plumbing"
+	return n
+}
+
+func buildCommandRoot() *clireg.Node {
+	const (
+		cust = clireg.Customer
+		op   = clireg.Operator
+		box  = clireg.BoxLocal
+	)
+	const daemon = "starts a daemon or touches the box"
+
+	children := []*clireg.Node{
+		// The plumbing words main.go checked before its switch.
+		noHint(plumbing("__demo-snapshot", runDemoSnapshot)),
+		// The drain verbs' agent call, run as the agent's user
+		// (internal/host/hadrain_call.go): plumbing, never typed.
+		plumbing("__drain-call", runDrainCallTop),
+		noHint(plumbing("__registry-child", runRegistryChildTop)),
+		// carlos ship --check's health probe, run inside the web container
+		// (ship_check_probe.go): plumbing, not a command anyone types.
+		plumbing("__rootfs-check-probe", func(args []string) { os.Exit(runRootfsCheckProbe(args)) }),
+		// And the container that makes the check's data volume its user's.
+		plumbing("__rootfs-check-prepare", func(args []string) { os.Exit(runRootfsCheckPrepare(args)) }),
+	}
+	children = append(children, shimNodes()...)
+	children = append(children,
+		// Asking for help is not an error: it prints on stdout and exits 0,
+		// so `carlos help | less` works. A bare `carlos` still fails
+		// (stderr, 2).
+		noHint(&clireg.Node{
+			Name:     "help",
+			Aliases:  []string{"-h", "--help"},
+			Audience: cust,
+			Run:      func(*clireg.Invocation) error { usage(os.Stdout); return nil },
+		}),
+		versionCommand(),
+		noHint(skipBare(raw("edge", box, edge.Run), daemon)),
+		devboxCommand(),
+		noHint(raw("add", box, runAdd)),
+		noHint(raw("remove", box, runRemove)),
+		noHint(raw("route", box, runRoute)),
+		instancesCommand(),
+		sidecarsCommand(),
+		raw("routes", cust, runRoutes),
+		domainsCommand(),
+		featuresCommand(),
+		assetsCommand(),
+		gateCommand(),
+		ratelimitCommand(),
+		raw("ship", cust, runShip),
+		raw("promote", cust, runPromote),
+		raw("deploy", cust, runDeploy),
+		raw("restart", cust, runRestart),
+		dbCommand(),
+		raw("run", cust, runRun),
+		raw("console", cust, runConsole),
+		raw("steering", cust, runSteering),
+		scheduleCommand(),
+		economicsCommand(),
+		storeCommand(),
+		relayCommand(),
+		emailCommand(),
+		raw("logs", cust, runLogs),
+		raw("errors", cust, runErrors),
+		raw("availability", cust, runAvailability),
+		raw("geo", cust, runGeo),
+		raw("explain", cust, runExplain),
+		raw("analytics", cust, runAnalytics),
+		raw("protection", cust, runProtection),
+		channelsCommand(),
+		pipelineCommand(),
+		raw("skills", cust, runSkills),
+		releasesCommand(),
+		raw("rollback", cust, runRollback),
+		ledgerCommand(),
+		authCommand(),
+		configCommand(),
+		accountsCommand(),
+		billingCommand(),
+		appsCommand(),
+		fleetsCommand(),
+		servicesCommand(),
+		envCommand(),
+		secretsCommand(),
+		noHint(raw("release-keygen", box, runKeygen)),
+		proofCommand(),
+		opsCommand(),
+		systemCommand(),
+		moveCommand(),
+		noHint(raw("status", op, RunStatus)),
+		noHint(skipGolden(raw("agent", box, host.RunAgent), "starts the agent before reading its arguments, -h included (lease lock, box identity with its pid, registry open)")),
+		noHint(skipBare(raw("bootstrap", box, host.RunBootstrap), daemon)),
+		noHint(skipGolden(raw("adopt", box, host.RunAdopt), "opens root's release state and claims before reading its arguments, -h included")),
+		skipBare(raw("instance-control", box, host.RunInstanceControl), daemon),
+		skipBare(raw("instance-exec", box, instanceexec.RunExec), daemon),
+		skipBare(raw("instance-exit", box, instanceexec.RunExit), daemon),
+		skipBare(raw("instance-stop", box, instanceexec.RunStop), daemon),
+		skipBare(raw("instance-probe", box, instanceexec.RunProbe), daemon),
+		noHint(raw("vet", cust, vet.Run)),
+		noHint(raw("update", cust, runUpdate)),
+		canaryCommand(),
+	)
+	return &clireg.Node{
+		Children: children,
+		Fallback: func(args, consumed []string) {
+			usage(os.Stderr)
+			os.Exit(2)
+		},
+	}
+}
+
+// shimNodes declares cgroup's early words from cgroup.Shims itself, so the
+// tree cannot miss one. RunShimIfRequested serves them and exits before
+// main reaches the tree.
+func shimNodes() []*clireg.Node {
+	names := make([]string, 0, len(cgroup.Shims))
+	for name := range cgroup.Shims {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var out []*clireg.Node
+	for _, name := range names {
+		out = append(out, &clireg.Node{
+			Name:     name,
+			Audience: clireg.Internal,
+			Golden:   clireg.Golden{Skip: "the cgroup shim, dispatched before main"},
+			Run: func(*clireg.Invocation) error {
+				panic("clireg: " + name + " is dispatched by cgroup before main")
+			},
+		})
+	}
+	return out
+}
+
+// versionCommand: `carlos version` on its own is the build id and nothing
+// else, unchanged, because every install script and support request in
+// existence types it. `carlos version target ...` is the only string that
+// dispatches anywhere new (release versioning spec, 2026-08-08): a sub-verb
+// rather than a top-level `carlos target`, because what it sets IS the
+// app's version, and it reads that way at the terminal. Any other word or
+// flag after `version` still prints the build id.
+func versionCommand() *clireg.Node {
+	return noHint(&clireg.Node{
+		Name:     "version",
+		Audience: clireg.Customer,
+		Children: []*clireg.Node{raw("target", clireg.Customer, runVersionTarget)},
+		DefaultLeaf: &clireg.Node{
+			Audience: clireg.Customer,
+			Run: func(*clireg.Invocation) error {
+				fmt.Printf("carlos %s\n", version.Build)
+				return nil
+			},
+		},
+		DefaultOn: clireg.OnAbsent | clireg.OnFlag | clireg.OnWord,
+	})
+}
+
+func runDemoSnapshot(args []string) {
+	if len(args) != 0 {
+		log.Fatal(democlaim.ErrSnapshot)
+	}
+	if err := democlaim.RunSnapshotWorker(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func runDrainCallTop(args []string) {
+	os.Exit(host.RunDrainCall(args, os.Stdout))
+}
+
+func runRegistryChildTop(args []string) {
+	if err := host.RunRegistryChild(args); err != nil {
+		log.Fatal(err)
+	}
+}
+
+// channelsCommand is `carlos channels`, moved from main's switch: two
+// sub-verbs, resign and digests (#253), and bare `carlos channels` (any
+// other word or flag too) still lists, the `carlos releases retention`
+// precedent. The sub-verbs returned from main() before the update hint, so
+// they skip it.
+func channelsCommand() *clireg.Node {
+	const cust = clireg.Customer
+	return &clireg.Node{
+		Name:     "channels",
+		Audience: cust,
+		Children: []*clireg.Node{
+			noHint(raw("resign", cust, runChannelsResign)),
+			// digests' on|off counts only as its first argument
+			// (runChannelsDigests): an enum positional of this raw leaf.
+			noHint(raw("digests", clireg.Operator, runChannelsDigests)),
+		},
+		DefaultLeaf: &clireg.Node{Audience: cust, Run: clireg.RawArgs(runChannels)},
+		DefaultOn:   clireg.OnAbsent | clireg.OnFlag | clireg.OnWord,
+	}
+}
+
+// releasesCommand is `carlos releases`, moved from main's switch. Two
+// sub-verbs, `retention` and `authorize`: the `carlos version target`
+// judgment call: flags-only verbs stay flat until a word genuinely names a
+// different action, and a policy write or a signature is not a listing.
+// Anything else lists. The sub-verbs skip the update hint, as channels'.
+func releasesCommand() *clireg.Node {
+	const cust = clireg.Customer
+	return &clireg.Node{
+		Name:     "releases",
+		Audience: cust,
+		Children: []*clireg.Node{
+			noHint(raw("retention", cust, runReleasesRetention)),
+			noHint(raw("authorize", clireg.Operator, runReleasesAuthorize)),
+		},
+		DefaultLeaf: &clireg.Node{Audience: cust, Run: clireg.RawArgs(runReleases)},
+		DefaultOn:   clireg.OnAbsent | clireg.OnFlag | clireg.OnWord,
+	}
+}

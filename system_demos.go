@@ -10,28 +10,52 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/carlosframework/platform/internal/clireg"
 	"github.com/carlosframework/platform/internal/demo"
 )
 
 const systemDemosHelp = "Manage anonymous demos: status, serving on or off, takedown, takedown-status, and reports. Commands use your configured console."
 const systemDemosInvalid = "Check the command arguments. Run carlos system demos help."
 
-func runSystemDemos(args []string) {
+// systemDemosCommand is `carlos system demos` (registry spec B6). Every
+// leaf runs the manual loop below for the arguments after its word, and
+// every error, an unknown verb included, is systemDemosInvalid with exit
+// 2; a help word as the only argument is the help on stdout, exit 0.
+func systemDemosCommand() *clireg.Node {
+	const op = clireg.Operator
+	verb := func(name string) *clireg.Node {
+		return raw(name, op, func(args []string) { runSystemDemos(name, args) })
+	}
+	return &clireg.Node{
+		Name:     "demos",
+		Audience: op,
+		Children: []*clireg.Node{
+			verb("status"), verb("serving"), verb("takedown"), verb("takedown-status"),
+			{
+				Name:     "reports",
+				Audience: op,
+				Children: []*clireg.Node{raw("resolve", op, func(args []string) { runSystemDemosReports(true, args) })},
+				DefaultLeaf: &clireg.Node{Audience: op, Run: clireg.RawArgs(func(args []string) {
+					runSystemDemosReports(false, args)
+				})},
+				DefaultOn: clireg.OnAbsent | clireg.OnFlag | clireg.OnWord,
+			},
+		},
+		Fallback: func(args, _ []string) {
+			if len(args) == 1 && (args[0] == "help" || args[0] == "--help" || args[0] == "-h") {
+				fmt.Fprintln(stdout, systemDemosHelp)
+				return
+			}
+			fmt.Fprintln(os.Stderr, systemDemosInvalid)
+			os.Exit(2)
+		},
+	}
+}
+
+// runSystemDemos runs status, serving, takedown or takedown-status (verb)
+// with the arguments after it.
+func runSystemDemos(verb string, rest []string) {
 	invalid := func() { fmt.Fprintln(os.Stderr, systemDemosInvalid); os.Exit(2) }
-	if len(args) == 1 && (args[0] == "help" || args[0] == "--help" || args[0] == "-h") {
-		fmt.Fprintln(stdout, systemDemosHelp)
-		return
-	}
-	if len(args) == 0 {
-		invalid()
-		return
-	}
-	if args[0] == "reports" {
-		runSystemDemosReports(args[1:])
-		return
-	}
-	verb := args[0]
-	rest := args[1:]
 	host, console := "", ""
 	enabled := false
 	if verb == "serving" {
@@ -159,12 +183,12 @@ func demoReportCLIKey(s string) bool {
 	}
 	return true
 }
-func runSystemDemosReports(args []string) {
+
+// runSystemDemosReports is `carlos system demos reports` (the list) or,
+// with resolve, `carlos system demos reports resolve`, given the arguments
+// after the word.
+func runSystemDemosReports(resolve bool, args []string) {
 	invalid := func() { fmt.Fprintln(os.Stderr, systemDemosInvalid); os.Exit(2) }
-	resolve := len(args) > 0 && args[0] == "resolve"
-	if resolve {
-		args = args[1:]
-	}
 	values := map[string]string{}
 	for len(args) > 0 {
 		if len(args) < 2 {

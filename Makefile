@@ -38,9 +38,11 @@ fmt:
 console-mockup-kit:
 	CONSOLE_MOCKUP_KIT_DIR="$(CURDIR)/docs/console-mockup-kit" go test ./internal/console/ -run '^TestConsoleMockupKit$$' -count=1
 
-# Regenerates docs/parity.md from parity/parity.tsv and parity/packages.tsv.
+# Regenerates parity/cli.tsv from the command tree (TestCLIProjection), then
+# docs/parity.md from parity/parity.tsv and parity/packages.tsv.
 # It writes nothing while the table breaks a rule (internal/parity).
 parity-doc:
+	go test -run '^TestCLIProjection$$' -update .
 	go run ./internal/parity/cmd/parity-doc
 
 # The root-read census as an approval (#369, AGENTS.md "The census"):

@@ -26,6 +26,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/carlosframework/platform/internal/clireg"
 )
 
 const economicsUsage = `usage: carlos economics bill --month <YYYY-MM> --total <usd> [--line Service=usd ...] [--console <origin>]
@@ -107,26 +109,26 @@ func validMonth(month string) error {
 	return nil
 }
 
-// runEconomics dispatches the `economics` verb's sub-verbs — today just
-// `bill` — the same judgment call `carlos version target` makes (main.go):
-// a word that names a different action earns a sub-verb rather than staying
-// a bare flag, but an unknown or absent one is a usage error, not a silent
-// no-op — mirroring main()'s own unknown-command handling (usage to stderr,
-// exit 2), not the flag-validation log.Fatal (exit 1) every verb below this
+// economicsCommand is the `economics` verb's sub-verbs — bill and
+// backhaul — the same judgment call `carlos version target` makes: a word
+// that names a different action earns a sub-verb rather than staying a bare
+// flag, but an unknown or absent one is a usage error, not a silent no-op —
+// mirroring main()'s own unknown-command handling (usage to stderr, exit
+// 2), not the flag-validation log.Fatal (exit 1) every verb below this
 // dispatch uses for its OWN bad arguments.
-func runEconomics(args []string) {
-	if len(args) == 0 {
-		fmt.Fprint(os.Stderr, economicsUsage)
-		os.Exit(2)
-	}
-	switch args[0] {
-	case "bill":
-		runEconomicsBill(args[1:])
-	case "backhaul":
-		runEconomicsBackhaul(args[1:])
-	default:
-		fmt.Fprint(os.Stderr, economicsUsage)
-		os.Exit(2)
+func economicsCommand() *clireg.Node {
+	const op = clireg.Operator
+	return &clireg.Node{
+		Name:     "economics",
+		Audience: op,
+		Children: []*clireg.Node{
+			raw("bill", op, runEconomicsBill),
+			raw("backhaul", op, runEconomicsBackhaul),
+		},
+		Fallback: func(args, consumed []string) {
+			fmt.Fprint(os.Stderr, economicsUsage)
+			os.Exit(2)
+		},
 	}
 }
 

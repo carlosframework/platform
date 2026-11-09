@@ -9,17 +9,13 @@ import (
 	"os"
 )
 
-// runSystemSeedsFloorVerb is `carlos system seeds-floor publish`
+// runSystemSeedsFloorPublish is `carlos system seeds-floor publish`
 // (seeded-instances spec §3.3, §10 step 2).
-func runSystemSeedsFloorVerb(rest []string) {
-	if len(rest) == 0 || rest[0] != "publish" {
-		systemUsage()
-		os.Exit(2)
-	}
+func runSystemSeedsFloorPublish(args []string) {
 	fs := flag.NewFlagSet("system seeds-floor publish", flag.ExitOnError)
 	consoleFlag := consoleOption(fs, "console origin (default: the only logged-in one)")
 	minRelease := fs.String("min-release", "", "the first release whose boxes can place a seed, such as v0.27.0")
-	fs.Parse(rest[1:])
+	fs.Parse(args)
 	if *minRelease == "" || fs.NArg() != 0 {
 		fs.Usage()
 		os.Exit(2)

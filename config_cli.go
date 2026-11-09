@@ -20,6 +20,8 @@ import (
 	"strings"
 	"text/tabwriter"
 	"time"
+
+	"github.com/carlosframework/platform/internal/clireg"
 )
 
 const configUsage = `usage: carlos config <subcommand>
@@ -48,20 +50,27 @@ directory (creating ./.carlos/config when there is none); --global works on
 of the file.
 `
 
-// RunConfig is `carlos config`.
-func RunConfig(args []string) {
-	if len(args) == 0 {
-		fmt.Fprint(os.Stderr, configUsage)
-		os.Exit(1)
+// configCommand is `carlos config`: configUsage (stderr, exit 1) bare
+// or for any word but destinations, and RunConfig's error mapping as its
+// OnError (configError).
+func configCommand() *clireg.Node {
+	return &clireg.Node{
+		Name:     "config",
+		Audience: clireg.Customer,
+		Children: []*clireg.Node{configDestinationsCommand(os.Stdout, nil)},
+		Fallback: func(args, consumed []string) {
+			fmt.Fprint(os.Stderr, configUsage)
+			os.Exit(1)
+		},
+		OnError: func(path []string, err error) { configError(path[1], err) },
 	}
-	var err error
-	switch args[0] {
-	case "destinations":
-		err = configDestinations(os.Stdout, args[1:])
-	default:
-		fmt.Fprint(os.Stderr, configUsage)
-		os.Exit(1)
-	}
+}
+
+// configError is how `carlos config <word>` ends on an error: -h's ErrHelp
+// returns (the flag set printed its usage), a flag error exits 2 (the flag
+// set printed it), anything else prints `carlos config <word>: <err>` and
+// exits 1.
+func configError(word string, err error) {
 	if errors.Is(err, flag.ErrHelp) {
 		return // the flag set already printed its usage
 	}
@@ -69,36 +78,65 @@ func RunConfig(args []string) {
 		os.Exit(2) // the flag set already printed the error and its usage
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s %v\n", colorFor(os.Stderr).bad("carlos config "+args[0]+":"), err)
+		fmt.Fprintf(os.Stderr, "%s %v\n", colorFor(os.Stderr).bad("carlos config "+word+":"), err)
 		os.Exit(1)
 	}
 }
 
-// configDestinations dispatches `carlos config destinations <verb>`. No
-// verb, or a flag first, is list.
+// configDestinations runs `carlos config destinations <verb>` writing to
+// out and returns its error; tests call it directly.
 func configDestinations(out io.Writer, args []string) error {
-	verb := "list"
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		verb, args = args[0], args[1:]
+	var err error
+	clireg.Dispatch(configDestinationsCommand(out, &err), args)
+	return err
+}
+
+// configDestinationsCommand is `carlos config destinations`: no verb, or a
+// flag first, is list; help prints destinationsUsage to out; any other
+// word is a "no verb" error. With errp set, every error (a verb's or the
+// fallback's) is stored in *errp and nothing exits; with errp nil, a
+// verb's error goes to the parent's OnError and the fallback's to
+// configError, as RunConfig mapped both.
+func configDestinationsCommand(out io.Writer, errp *error) *clireg.Node {
+	const cust = clireg.Customer
+	leaf := func(name string, aliases []string, f func(io.Writer, []string) error) *clireg.Node {
+		return &clireg.Node{
+			Name:     name,
+			Aliases:  aliases,
+			Audience: cust,
+			Run:      func(inv *clireg.Invocation) error { return f(out, inv.Raw) },
+		}
 	}
-	switch verb {
-	case "list", "ls":
-		return destinationsList(out, args)
-	case "add":
-		return destinationsAdd(out, args)
-	case "set":
-		return destinationsSet(out, args)
-	case "default":
-		return destinationsDefault(out, args)
-	case "remove", "rm":
-		return destinationsRemove(out, args)
-	case "rename":
-		return destinationsRename(out, args)
-	case "help":
-		fmt.Fprint(out, destinationsUsage)
-		return nil
+	n := &clireg.Node{
+		Name:     "destinations",
+		Audience: cust,
+		Children: []*clireg.Node{
+			leaf("list", []string{"ls"}, destinationsList),
+			leaf("add", nil, destinationsAdd),
+			leaf("set", nil, destinationsSet),
+			leaf("default", nil, destinationsDefault),
+			leaf("remove", []string{"rm"}, destinationsRemove),
+			leaf("rename", nil, destinationsRename),
+		},
+		Default:   "list",
+		DefaultOn: clireg.OnAbsent | clireg.OnFlag,
+		Fallback: func(args, consumed []string) {
+			if args[0] == "help" {
+				fmt.Fprint(out, destinationsUsage)
+				return
+			}
+			err := fmt.Errorf("no verb %q\n%s", args[0], destinationsUsage)
+			if errp != nil {
+				*errp = err
+				return
+			}
+			configError("destinations", err)
+		},
 	}
-	return fmt.Errorf("no verb %q\n%s", verb, destinationsUsage)
+	if errp != nil {
+		n.OnError = func(path []string, err error) { *errp = err }
+	}
+	return n
 }
 
 // destinationKeys are the keys a destination block can set — cliConfig's
@@ -171,7 +209,7 @@ func applyDestinationFlags(fs *flag.FlagSet, vals map[string]*string, block map[
 }
 
 // flagParseError is a flag the flag set refused. It has printed the error
-// and its usage already, so RunConfig exits without a second copy.
+// and its usage already, so configError exits without a second copy.
 type flagParseError struct{ error }
 
 func (e flagParseError) Unwrap() error { return e.error }

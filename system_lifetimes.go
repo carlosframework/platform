@@ -106,16 +106,12 @@ func waitLifetimesCutover(ctx context.Context, post rolePost, w io.Writer, wait 
 	}
 }
 
-// runSystemLifetimesVerb is `carlos system lifetimes cutover [--no-wait]`.
-func runSystemLifetimesVerb(rest []string) {
-	if len(rest) == 0 || rest[0] != "cutover" {
-		systemUsage()
-		os.Exit(2)
-	}
+// runSystemLifetimesCutover is `carlos system lifetimes cutover [--no-wait]`.
+func runSystemLifetimesCutover(args []string) {
 	fs := flag.NewFlagSet("system lifetimes cutover", flag.ExitOnError)
 	consoleFlag := consoleOption(fs, "console origin (default: the only logged-in one)")
 	noWait := fs.Bool("no-wait", false, "print the console's state once and return, rather than waiting until lifetimes are on")
-	fs.Parse(rest[1:])
+	fs.Parse(args)
 	if fs.NArg() != 0 {
 		fs.Usage()
 		os.Exit(2)

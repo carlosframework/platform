@@ -93,3 +93,15 @@ func TestShimSpecRefusesBadSigIgnAndTheOldEncoding(t *testing.T) {
 		}
 	}
 }
+
+// TestShimsMapIsTheSwitch: RunShimIfRequested dispatches from Shims, and
+// Shims holds exactly the two early words (spec A9).
+func TestShimsMapIsTheSwitch(t *testing.T) {
+	if len(Shims) != 2 || Shims[ShimVerb] == nil || Shims[ProbeVerb] == nil {
+		keys := make([]string, 0, len(Shims))
+		for k := range Shims {
+			keys = append(keys, k)
+		}
+		t.Errorf("Shims keys = %v, want exactly [%s %s]", keys, ShimVerb, ProbeVerb)
+	}
+}

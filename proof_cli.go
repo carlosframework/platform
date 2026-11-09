@@ -25,62 +25,81 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/clireg"
 	"github.com/carlosframework/platform/internal/release"
 )
 
 const proofUsage = "usage: carlos proof history <status|reconstruct|retire|resume> [flags] | keygen [--out <file>] | get --app <a> --sha256 <hex> [--prover <name>] | put --app <a> <file>"
 
-func runProof(args []string) {
-	if len(args) == 0 {
+// proofCommand is `carlos proof`: bare or any other word (-h and help
+// included) is log.Fatal(proofUsage). history is one raw leaf: its verb
+// (status|reconstruct|retire|resume) is read with its flags by
+// historyCommandWithSave, which validates them together.
+func proofCommand() *clireg.Node {
+	const box = clireg.BoxLocal
+	return &clireg.Node{
+		Name:     "proof",
+		Audience: box,
+		Children: []*clireg.Node{
+			raw("history", box, runHistory),
+			raw("keygen", box, runProofKeygen),
+			raw("get", box, runProofGet),
+			raw("put", box, runProof),
+		},
+		Fallback: func(args, consumed []string) {
+			log.Fatal(proofUsage)
+		},
+	}
+}
+
+func runProofKeygen(args []string) {
+	fs := flag.NewFlagSet("proof keygen", flag.ExitOnError)
+	out := fs.String("out", "/etc/carlos/proving.key", "where to write the private key (root only, mode 0600)")
+	fs.Usage = flagUsage(fs, "")
+	fs.Parse(args)
+	if fs.NArg() != 0 {
 		log.Fatal(proofUsage)
 	}
+	if err := proofKeygen(*out, stdout); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func runProofGet(args []string) {
 	ctx := context.Background()
-	switch args[0] {
-	case "history":
-		runHistory(args[1:])
-	case "keygen":
-		fs := flag.NewFlagSet("proof keygen", flag.ExitOnError)
-		out := fs.String("out", "/etc/carlos/proving.key", "where to write the private key (root only, mode 0600)")
-		fs.Usage = flagUsage(fs, "")
-		fs.Parse(args[1:])
-		if fs.NArg() != 0 {
-			log.Fatal(proofUsage)
-		}
-		if err := proofKeygen(*out, stdout); err != nil {
-			log.Fatal(err)
-		}
-	case "get":
-		fs := flag.NewFlagSet("proof get", flag.ExitOnError)
-		app := appFlag(fs, "")
-		sha := fs.String("sha256", "", "the artifact's sha256, hex")
-		prover := fs.String("prover", "", "whose proof (default: the only one)")
-		_, _, acctOf := accountFlags(fs)
-		fs.Usage = flagUsage(fs, "")
-		fs.Parse(args[1:])
-		if *app == "" || *sha == "" || fs.NArg() != 0 {
-			log.Fatal(proofUsage)
-		}
-		if err := proofGet(ctx, openStore(), acctOf(), *app, *sha, *prover, stdout); err != nil {
-			log.Fatal(err)
-		}
-	case "put":
-		fs := flag.NewFlagSet("proof put", flag.ExitOnError)
-		app := appFlag(fs, "")
-		_, _, acctOf := accountFlags(fs)
-		fs.Usage = flagUsage(fs, "")
-		fs.Parse(args[1:])
-		if *app == "" || fs.NArg() != 1 {
-			log.Fatal(proofUsage)
-		}
-		raw, err := os.ReadFile(fs.Arg(0))
-		if err != nil {
-			log.Fatal(err)
-		}
-		if err := proofPut(ctx, openStore(), acctOf(), *app, raw, stdout); err != nil {
-			log.Fatal(err)
-		}
-	default:
+	fs := flag.NewFlagSet("proof get", flag.ExitOnError)
+	app := appFlag(fs, "")
+	sha := fs.String("sha256", "", "the artifact's sha256, hex")
+	prover := fs.String("prover", "", "whose proof (default: the only one)")
+	_, _, acctOf := accountFlags(fs)
+	fs.Usage = flagUsage(fs, "")
+	fs.Parse(args)
+	if *app == "" || *sha == "" || fs.NArg() != 0 {
 		log.Fatal(proofUsage)
+	}
+	if err := proofGet(ctx, openStore(), acctOf(), *app, *sha, *prover, stdout); err != nil {
+		log.Fatal(err)
+	}
+}
+
+// runProof is `carlos proof put`, kept under its old name so the census
+// unit keeps its authority disposition.
+func runProof(args []string) {
+	ctx := context.Background()
+	fs := flag.NewFlagSet("proof put", flag.ExitOnError)
+	app := appFlag(fs, "")
+	_, _, acctOf := accountFlags(fs)
+	fs.Usage = flagUsage(fs, "")
+	fs.Parse(args)
+	if *app == "" || fs.NArg() != 1 {
+		log.Fatal(proofUsage)
+	}
+	raw, err := os.ReadFile(fs.Arg(0))
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := proofPut(ctx, openStore(), acctOf(), *app, raw, stdout); err != nil {
+		log.Fatal(err)
 	}
 }
 

@@ -1709,7 +1709,7 @@ func TestMoveDocsOfflineParagraph(t *testing.T) {
 		}
 		seen[got.offline] = true
 	}
-	for _, v := range offlineVerbs {
+	for _, v := range moveOfflineVerbs() {
 		if !seen[v] {
 			t.Errorf("the page has no example of carlos move offline %s", v)
 		}

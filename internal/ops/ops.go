@@ -6,6 +6,7 @@ package ops
 
 import (
 	"github.com/carlosframework/platform/internal/cliflag"
+	"github.com/carlosframework/platform/internal/clireg"
 
 	"context"
 	"errors"
@@ -28,20 +29,33 @@ const (
 	defaultDataDir    = "/data"
 )
 
-// Run dispatches `carlos ops <verb>`.
+// Run dispatches `carlos ops <verb>` from Commands and Fallback, the
+// words the command tree declares under `ops`.
 func Run(args []string) {
+	clireg.Dispatch(&clireg.Node{Children: Commands(), Fallback: Fallback}, args)
+}
+
+// Commands are `carlos ops`'s verbs, as command-tree nodes: box-side
+// leaves, each handed its arguments unparsed.
+func Commands() []*clireg.Node {
+	leaf := func(name string, f func([]string)) *clireg.Node {
+		return &clireg.Node{Name: name, Audience: clireg.BoxLocal, Run: clireg.RawArgs(f)}
+	}
+	return []*clireg.Node{
+		leaf("litestream", runLitestream),
+		leaf("restore-verify", runRestoreVerify),
+		leaf("hibernate-verify", runHibernateVerify),
+	}
+}
+
+// Fallback is `carlos ops` with no verb, a help word, or a word that names
+// no verb: usage on stderr, exit 2 except for help (exit 0).
+func Fallback(args, consumed []string) {
 	verb := ""
 	if len(args) > 0 {
 		verb = args[0]
-		args = args[1:]
 	}
 	switch verb {
-	case "litestream":
-		runLitestream(args)
-	case "restore-verify":
-		runRestoreVerify(args)
-	case "hibernate-verify":
-		runHibernateVerify(args)
 	case "", "-h", "--help", "help":
 		usage()
 		if verb == "" {

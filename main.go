@@ -3,7 +3,6 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"io"
 	"log"
@@ -12,14 +11,9 @@ import (
 	"strings"
 
 	"github.com/carlosframework/platform/internal/cgroup"
-	"github.com/carlosframework/platform/internal/democlaim"
-	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/clireg"
 	"github.com/carlosframework/platform/internal/execsandbox"
-	"github.com/carlosframework/platform/internal/host"
-	"github.com/carlosframework/platform/internal/instanceexec"
 	"github.com/carlosframework/platform/internal/rootaws"
-	"github.com/carlosframework/platform/internal/version"
-	"github.com/carlosframework/platform/internal/vet"
 )
 
 func main() {
@@ -38,213 +32,12 @@ func main() {
 		usage(os.Stderr)
 		os.Exit(2)
 	}
-	cmd, args := os.Args[1], os.Args[2:]
-	if cmd == "__demo-snapshot" {
-		if len(args) != 0 {
-			log.Fatal(democlaim.ErrSnapshot)
-		}
-		if err := democlaim.RunSnapshotWorker(context.Background()); err != nil {
-			log.Fatal(err)
-		}
-		return
-	}
-	// The drain verbs' agent call, run as the agent's user
-	// (internal/host/hadrain_call.go): plumbing, never typed.
-	if cmd == "__drain-call" {
-		os.Exit(host.RunDrainCall(args, os.Stdout))
-	}
-	if cmd == "__registry-child" {
-		if err := host.RunRegistryChild(args); err != nil {
-			log.Fatal(err)
-		}
-		return
-	}
-	// carlos ship --check's health probe, run inside the web container
-	// (ship_check_probe.go): plumbing, not a command anyone types.
-	if cmd == "__rootfs-check-probe" {
-		os.Exit(runRootfsCheckProbe(args))
-	}
-	// And the container that makes the check's data volume its user's.
-	if cmd == "__rootfs-check-prepare" {
-		os.Exit(runRootfsCheckPrepare(args))
-	}
-	switch cmd {
-	// Asking for help is not an error: it prints on stdout and exits 0, so
-	// `carlos help | less` works. A bare `carlos` still fails (stderr, 2).
-	case "help", "-h", "--help":
-		usage(os.Stdout)
-	case "version":
-		// `carlos version` on its own is the build id and nothing else —
-		// unchanged, because every install script and support request in
-		// existence types it. `carlos version target ...` is the only string
-		// that dispatches anywhere new (release versioning spec, 2026-08-08):
-		// a sub-verb rather than a top-level `carlos target`, because what it
-		// sets IS the app's version, and it reads that way at the terminal.
-		if len(args) > 0 && args[0] == "target" {
-			runVersionTarget(args[1:])
-		} else {
-			fmt.Printf("carlos %s\n", version.Build)
-		}
-	case "edge":
-		edge.Run(args)
-	case "devbox":
-		runDevbox(args)
-	case "add":
-		runAdd(args)
-	case "remove":
-		runRemove(args)
-	case "route":
-		runRoute(args)
-	case "instances":
-		runInstances(args)
-	case "sidecars":
-		runSidecars(args)
-	case "routes":
-		runRoutes(args)
-	case "domains":
-		runDomains(args)
-	case "features":
-		runFeatures(args)
-	case "assets":
-		runAssets(args)
-	case "gate":
-		runGate(args)
-	case "ratelimit":
-		runRatelimit(args)
-	case "ship":
-		runShip(args)
-	case "promote":
-		runPromote(args)
-	case "deploy":
-		runDeploy(args)
-	case "restart":
-		runRestart(args)
-	case "db":
-		runDB(args)
-	case "run":
-		runRun(args)
-	case "console":
-		runConsole(args)
-	case "steering":
-		runSteering(args)
-	case "schedule":
-		runSchedule(args)
-	case "economics":
-		runEconomics(args)
-	case "store":
-		runStore(args)
-	case "relay":
-		runRelay(args)
-	case "email":
-		runEmail(args)
-	case "logs":
-		runLogs(args)
-	case "errors":
-		runErrors(args)
-	case "availability":
-		runAvailability(args)
-	case "geo":
-		runGeo(args)
-	case "explain":
-		runExplain(args)
-	case "analytics":
-		runAnalytics(args)
-	case "protection":
-		runProtection(args)
-	case "channels":
-		// Two sub-verbs, resign and digests (#253); bare `carlos channels`
-		// still lists, the `carlos releases retention` precedent.
-		if len(args) > 0 && args[0] == "resign" {
-			runChannelsResign(args[1:])
-			return
-		}
-		if len(args) > 0 && args[0] == "digests" {
-			runChannelsDigests(args[1:])
-			return
-		}
-		runChannels(args)
-	case "pipeline":
-		runPipeline(args)
-	case "skills":
-		runSkills(args)
-	case "releases":
-		// Two sub-verbs, `retention` and `authorize` — the `carlos version
-		// target` judgment call: flags-only verbs stay flat until a word
-		// genuinely names a different action, and a policy write or a
-		// signature is not a listing.
-		if len(args) > 0 && args[0] == "retention" {
-			runReleasesRetention(args[1:])
-			return
-		}
-		if len(args) > 0 && args[0] == "authorize" {
-			runReleasesAuthorize(args[1:])
-			return
-		}
-		runReleases(args)
-	case "rollback":
-		runRollback(args)
-	case "ledger":
-		RunLedger(args)
-	case "auth":
-		RunAuth(args)
-	case "config":
-		RunConfig(args)
-	case "accounts":
-		RunAccounts(args)
-	case "billing":
-		runBilling(args)
-	case "apps":
-		RunApps(args)
-	case "fleets":
-		RunFleets(args)
-	case "services":
-		RunServices(args)
-	case "env":
-		RunEnv(args)
-	case "secrets":
-		RunSecrets(args)
-	case "release-keygen":
-		runKeygen(args)
-	case "proof":
-		runProof(args)
-	case "ops":
-		runOps(args)
-	case "system":
-		runSystem(args)
-	case "move":
-		runMove(args)
-	case "status":
-		RunStatus(args)
-	case "agent":
-		host.RunAgent(args)
-	case "bootstrap":
-		host.RunBootstrap(args)
-	case "adopt":
-		host.RunAdopt(args)
-	case "instance-control":
-		host.RunInstanceControl(args)
-	case "instance-exec":
-		instanceexec.RunExec(args)
-	case "instance-exit":
-		instanceexec.RunExit(args)
-	case "instance-stop":
-		instanceexec.RunStop(args)
-	case "instance-probe":
-		instanceexec.RunProbe(args)
-	case "vet":
-		vet.Run(args)
-	case "update":
-		runUpdate(args)
-	case "canary":
-		runCanary(args)
-	default:
-		usage(os.Stderr)
-		os.Exit(2)
-	}
+	path := clireg.Dispatch(commandRoot(), os.Args[1:])
 	// After a verb that ran to success: the once-a-day newer-release hint
-	// (#161). Verbs that fail never reach here — log.Fatal exits — so a
-	// broken command is never followed by an upsell.
-	maybeUpdateHint(cmd)
+	// (#161). Verbs that fail never reach here (log.Fatal exits), so a
+	// broken command is never followed by an upsell. Paths through a
+	// NoUpdateHint node skip it (maybeUpdateHint).
+	maybeUpdateHint(path)
 }
 
 // usage prints the top-level command list, grouped by the role you are in

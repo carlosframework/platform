@@ -12,6 +12,8 @@ import (
 	"log"
 	"os"
 	"strings"
+
+	"github.com/carlosframework/platform/internal/clireg"
 )
 
 const assetsUsage = `usage: carlos assets <purge|status> [flags]
@@ -45,20 +47,21 @@ const assetsStatusText = "HOST\tFOLDERS\tASSETS\tGENERATION\tPUBLISHED GENERATIO
 	"servers that can reach the platform pick up a new generation within a minute. " +
 	"a server that cannot stops serving the app's saved asset files within an hour."
 
-// runAssets dispatches the sub-verbs. purge and status are positional words,
-// not flags, and must never reach fs.Parse.
-func runAssets(args []string) {
-	if len(args) > 0 {
-		switch args[0] {
-		case "purge":
-			runAssetsPurge(args[1:])
-			return
-		case "status":
-			runAssetsStatus(args[1:])
-			return
-		}
+// assetsCommand is `carlos assets`: purge and status, and
+// log.Fatal(assetsUsage) bare or for any other word.
+func assetsCommand() *clireg.Node {
+	const cust = clireg.Customer
+	return &clireg.Node{
+		Name:     "assets",
+		Audience: cust,
+		Children: []*clireg.Node{
+			raw("purge", cust, runAssetsPurge),
+			raw("status", cust, runAssetsStatus),
+		},
+		Fallback: func(args, consumed []string) {
+			log.Fatal(assetsUsage)
+		},
 	}
-	log.Fatal(assetsUsage)
 }
 
 // requireAssetsAPISession refuses direct-bucket mode with assets' own

@@ -421,10 +421,10 @@ unchanged.
 - **When a storage shape changes, the consumer list is everything that PARSES
   the shape** — not everything that calls the API. (Learned three times.)
 - **A new `carlos` command is not done until `docs/site/cli.md` names it.**
-  `internal/docsite` reads main.go's dispatch switch and fails the gate over a
-  command with no heading on the CLI page, over a fenced example running a verb
-  that no longer exists, and over a `/docs` link whose page or `#fragment` does
-  not resolve. The check is a heading and not a substring on purpose: `route` is
+  `internal/docsite` reads the command tree's projection (`parity/cli.tsv`)
+  and fails the gate over a command with no heading on the CLI page, over a
+  fenced example running a verb that no longer exists, and over a `/docs`
+  link whose page or `#fragment` does not resolve. The check is a heading and not a substring on purpose: `route` is
   a prefix of `routes`, and a substring check let a deleted section pass. The
   corpus is rendered by `carlosframework/website`, which vendors a copy — so a
   change here reaches the site only after that repo re-syncs and ships.
@@ -433,11 +433,15 @@ unchanged.
   or subcommand and a new `routeDecls` entry in
   `internal/console/routedecls.go`; the row lands in the same branch. When a
   branch closes a gap, move its row to `both`.
-  `TestParityTableCoversConsoleRoutes`, `TestParityCLITopLevel`,
-  `TestParityTableIsValid` and `TestParityPageIsCurrent` enforce this. Run
-  `make parity-doc` after editing the table. `TestParityCLITopLevel` checks
-  only top-level CLI commands against main.go. Keep subcommand rows by hand
-  until slice 4's registry.
+  `TestParityTableCoversConsoleRoutes`, `TestParityCLIPaths`,
+  `TestParityCLIAudience`, `TestParityMCPColumn`, `TestParityTableIsValid`
+  and `TestParityPageIsCurrent` enforce this. Run `make parity-doc` after
+  editing the table or the command tree. The CLI tests check every command
+  in the registry's projection, `parity/cli.tsv`.
+- **A word that selects code is a `clireg` node** in `commands.go` or its
+  package's subtree, with its `parity/parity.tsv` row in the same branch. A
+  leaf compares arguments only to its declared enum values, flag spellings
+  or ordinary value checks, never to a word that picks different behaviour.
 - **Wire-shape changes are additive**: live pointers/manifests exist in
   production buckets; anything written before your change must still parse.
 - **Production channel names are pinned in tests**

@@ -80,13 +80,13 @@ func TestUpdateHintShowsOncePerDay(t *testing.T) {
 	useVersion(t, "v0.7.0")
 	hits := latestServer(t, "v0.8.0")
 
-	maybeUpdateHint("ship")
+	maybeUpdateHint(pathFor("ship"))
 	if !strings.Contains(out.String(), "carlos v0.8.0 is available (you have v0.7.0) — run: carlos update") {
 		t.Fatalf("no hint:\n%s", out.String())
 	}
 	// Within the cache window: no second fetch, no second hint.
 	out.Reset()
-	maybeUpdateHint("ship")
+	maybeUpdateHint(pathFor("ship"))
 	if *hits != 1 || out.String() != "" {
 		t.Fatalf("second run: hits=%d out=%q, want cached silence", *hits, out.String())
 	}
@@ -96,7 +96,7 @@ func TestUpdateHintShowsOncePerDay(t *testing.T) {
 	if err := os.WriteFile(path, []byte(stale), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	maybeUpdateHint("ship")
+	maybeUpdateHint(pathFor("ship"))
 	if *hits != 2 {
 		t.Fatalf("hits after stale cache = %d, want 2", *hits)
 	}
@@ -112,27 +112,27 @@ func TestUpdateHintGates(t *testing.T) {
 
 	// Each gate must keep the network untouched, not merely the output.
 	t.Setenv("CARLOS_DEPLOYMENT_BUCKET", "some-box-bucket")
-	maybeUpdateHint("ship")
+	maybeUpdateHint(pathFor("ship"))
 	t.Setenv("CARLOS_DEPLOYMENT_BUCKET", "")
 
 	t.Setenv("CARLOS_NO_UPDATE_CHECK", "1")
-	maybeUpdateHint("ship")
+	maybeUpdateHint(pathFor("ship"))
 	t.Setenv("CARLOS_NO_UPDATE_CHECK", "")
 
 	writeConfig(t, ".", `{"update_check": "off"}`)
-	maybeUpdateHint("ship")
+	maybeUpdateHint(pathFor("ship"))
 	os.RemoveAll(".carlos")
 
-	maybeUpdateHint("edge")    // box verb
-	maybeUpdateHint("version") // parsed output
-	maybeUpdateHint("update")  // the verb itself
+	maybeUpdateHint(pathFor("edge"))    // box verb
+	maybeUpdateHint(pathFor("version")) // parsed output
+	maybeUpdateHint(pathFor("update"))  // the verb itself
 
 	forceTerminal(t, false)
-	maybeUpdateHint("ship")
+	maybeUpdateHint(pathFor("ship"))
 	forceTerminal(t, true)
 
 	useVersion(t, "dev")
-	maybeUpdateHint("ship")
+	maybeUpdateHint(pathFor("ship"))
 
 	if *hits != 0 || out.String() != "" {
 		t.Fatalf("gated runs: hits=%d out=%q, want zero of both", *hits, out.String())
@@ -147,7 +147,7 @@ func TestUpdateHintUpToDateIsSilent(t *testing.T) {
 	useVersion(t, "v0.8.0")
 	hits := latestServer(t, "v0.8.0")
 
-	maybeUpdateHint("ship")
+	maybeUpdateHint(pathFor("ship"))
 	if *hits != 1 || out.String() != "" {
 		t.Fatalf("up to date: hits=%d out=%q, want one silent check", *hits, out.String())
 	}

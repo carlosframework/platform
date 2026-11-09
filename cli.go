@@ -26,6 +26,7 @@ import (
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/caps"
+	"github.com/carlosframework/platform/internal/clireg"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/edgesfile"
@@ -571,58 +572,42 @@ func runRemove(args []string) {
 	fmt.Printf("%s %s\n", colorFor(os.Stdout).ok("removed"), fs.Arg(0))
 }
 
-func runInstances(args []string) {
-	// The subcommands are positional words, not flags, and must never reach
-	// fs.Parse: enable is the app's provisioning opt-in (instances_cli.go),
-	// create/list/delete are the console-API record fronts (issue #66).
-	// Every other invocation is the bare listing form below — THIS box's
-	// registry routes, operator-side — unchanged.
-	if len(args) > 0 {
-		switch args[0] {
-		case "enable":
-			runInstancesEnable(args[1:])
-			return
-		case "create":
-			runInstancesCreate(args[1:])
-			return
-		case "import":
-			runInstancesImport(args[1:])
-			return
-		case "list":
-			runInstancesList(args[1:])
-			return
-		case "delete":
-			runInstancesDelete(args[1:])
-			return
-		case "door-key":
-			runInstancesDoorKey(args[1:])
-			return
-		case "set":
-			runInstancesSet(args[1:])
-			return
-		case "update":
-			runInstancesUpdate(args[1:])
-			return
-		case "set-upstreams":
-			runInstancesSetUpstreams(args[1:])
-			return
-		case "set-channel":
-			runInstancesSetChannel(args[1:])
-			return
-		case "set-environment":
-			runInstancesSetEnvironment(args[1:])
-			return
-		case "set-assets":
-			runInstancesSetAssets(args[1:])
-			return
-		case "set-pages":
-			runInstancesSetPages(args[1:])
-			return
-		case "retry":
-			runInstancesRetry(args[1:])
-			return
-		}
+// instancesCommand is `carlos instances`. The subcommands are positional
+// words, not flags, and must never reach fs.Parse: enable is the app's
+// provisioning opt-in (instances_cli.go), create/list/delete are the
+// console-API record fronts (issue #66). Every other invocation (bare, a
+// flag, any other word) is the bare listing form, runInstances —
+// THIS box's registry routes, operator-side — unchanged.
+func instancesCommand() *clireg.Node {
+	const cust = clireg.Customer
+	return &clireg.Node{
+		Name:     "instances",
+		Audience: cust,
+		Children: []*clireg.Node{
+			raw("enable", cust, runInstancesEnable),
+			raw("create", cust, runInstancesCreate),
+			instancesImportCommand(),
+			raw("list", cust, runInstancesList),
+			raw("delete", cust, runInstancesDelete),
+			instancesDoorKeyCommand(),
+			raw("set", cust, runInstancesSet),
+			raw("update", cust, runInstancesUpdate),
+			raw("set-upstreams", clireg.Operator, runInstancesSetUpstreams),
+			raw("set-channel", cust, runInstancesSetChannel),
+			raw("set-environment", cust, runInstancesSetEnvironment),
+			raw("set-assets", cust, runInstancesSetAssets),
+			raw("set-pages", cust, runInstancesSetPages),
+			raw("retry", cust, runInstancesRetry),
+		},
+		DefaultLeaf: &clireg.Node{Audience: clireg.BoxLocal, Run: clireg.RawArgs(runInstances)},
+		DefaultOn:   clireg.OnAbsent | clireg.OnFlag | clireg.OnWord,
 	}
+}
+
+// runInstances is bare `carlos instances`: this box's registry
+// routes. A word that is no subcommand is ignored, as the flag set stops
+// at it.
+func runInstances(args []string) {
 	fs := flag.NewFlagSet("instances", flag.ExitOnError)
 	reg := fs.String("registry", defaultRegistry(), "registry database")
 	fs.Usage = flagUsage(fs, "")
@@ -3510,28 +3495,25 @@ spec §2.3). [--console
 <origin>] picks which logged-in console when more than one is configured.
 `
 
-// RunLedger dispatches the ledger sub-verbs.
-func RunLedger(args []string) {
-	if len(args) == 0 {
-		fmt.Fprint(os.Stderr, ledgerUsage)
-		os.Exit(1)
-	}
-	switch args[0] {
-	case "append":
-		runLedgerAppend(args[1:])
-	case "head":
-		runLedgerHead(args[1:])
-	case "list":
-		runLedgerList(args[1:])
-	case "publish":
-		runLedgerPublish(args[1:])
-	case "blob":
-		runLedgerBlob(args[1:])
-	case "verify":
-		runLedgerVerify(args[1:])
-	default:
-		fmt.Fprint(os.Stderr, ledgerUsage)
-		os.Exit(1)
+// ledgerCommand is `carlos ledger`: its sub-verbs, and ledgerUsage
+// (stderr, exit 1) bare or for any other word.
+func ledgerCommand() *clireg.Node {
+	const cust = clireg.Customer
+	return &clireg.Node{
+		Name:     "ledger",
+		Audience: cust,
+		Children: []*clireg.Node{
+			raw("append", cust, runLedgerAppend),
+			raw("head", cust, runLedgerHead),
+			raw("list", cust, runLedgerList),
+			raw("publish", cust, runLedgerPublish),
+			raw("blob", cust, runLedgerBlob),
+			raw("verify", cust, runLedgerVerify),
+		},
+		Fallback: func(args, consumed []string) {
+			fmt.Fprint(os.Stderr, ledgerUsage)
+			os.Exit(1)
+		},
 	}
 }
 

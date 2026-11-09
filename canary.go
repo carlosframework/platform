@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/clireg"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -71,25 +72,23 @@ shows what is left of it.`
 // than the thing being watched can change.
 const canaryWatchEvery = 2 * time.Second
 
-// runCanary dispatches the sub-verbs. They are positional words that must
-// never reach fs.Parse, the same shape runInstances uses (cli.go) — and the
-// bare form is deploy, so `carlos canary --app jam ./jam` works without the
-// word.
-func runCanary(args []string) {
-	if len(args) > 0 {
-		switch args[0] {
-		case "ls", "list":
-			runCanaryList(args[1:])
-			return
-		case "rm", "delete":
-			runCanaryRemove(args[1:])
-			return
-		case "deploy":
-			runCanaryDeploy(args[1:])
-			return
-		}
+// canaryCommand is `carlos canary`. The sub-verbs are positional words that
+// must never reach fs.Parse, the same shape instancesCommand uses (cli.go)
+// — and the default is deploy, so `carlos canary --app jam ./jam` (bare, a
+// flag, or any other word, a path included) works without the word.
+func canaryCommand() *clireg.Node {
+	const cust = clireg.Customer
+	list := raw("ls", cust, runCanaryList)
+	list.Aliases = []string{"list"}
+	remove := raw("rm", cust, runCanaryRemove)
+	remove.Aliases = []string{"delete"}
+	return &clireg.Node{
+		Name:      "canary",
+		Audience:  cust,
+		Children:  []*clireg.Node{list, remove, raw("deploy", cust, runCanaryDeploy)},
+		Default:   "deploy",
+		DefaultOn: clireg.OnAbsent | clireg.OnFlag | clireg.OnWord,
 	}
-	runCanaryDeploy(args)
 }
 
 // ---- names, channels and hosts -------------------------------------------

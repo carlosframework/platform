@@ -24,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/clireg"
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -72,24 +73,24 @@ the qualified keys with the fallback disabled, and one adopt pass must be a
 no-op, first.
 `
 
-// RunAccounts dispatches the accounts sub-verbs.
-func RunAccounts(args []string) {
-	if len(args) == 0 {
-		fmt.Fprint(os.Stderr, accountsUsage)
-		os.Exit(1)
-	}
-	switch args[0] {
-	case "create":
-		runAccountsCreate(args[1:])
-	case "list":
-		runAccountsList(args[1:])
-	case "migrate":
-		runAccountsMigrate(args[1:])
-	case "plan":
-		runAccountsPlan(args[1:])
-	default:
-		fmt.Fprint(os.Stderr, accountsUsage)
-		os.Exit(1)
+// accountsCommand is `carlos accounts`: its sub-verbs, and accountsUsage
+// (stderr, exit 1) bare or for any other word. plan maps its own errors
+// (runAccountsPlan), so the branch has no OnError.
+func accountsCommand() *clireg.Node {
+	const cust, op = clireg.Customer, clireg.Operator
+	return &clireg.Node{
+		Name:     "accounts",
+		Audience: cust,
+		Children: []*clireg.Node{
+			raw("create", cust, runAccountsCreate),
+			raw("list", cust, runAccountsList),
+			raw("migrate", op, runAccountsMigrate),
+			raw("plan", op, runAccountsPlan),
+		},
+		Fallback: func(args, consumed []string) {
+			fmt.Fprint(os.Stderr, accountsUsage)
+			os.Exit(1)
+		},
 	}
 }
 

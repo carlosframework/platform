@@ -20,6 +20,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/carlosframework/platform/internal/clireg"
 )
 
 const doorKeyUsage = `usage: carlos instances door-key create --app <a> [--label <text>]
@@ -121,24 +123,29 @@ func (s *apiSession) doorKeyRevoke(ctx context.Context, a apiAcct, app, id strin
 
 // ---- verbs --------------------------------------------------------------
 
-// runInstancesDoorKey dispatches the door-key sub-verbs — create/list/revoke
-// are positional words, not flags, and must never reach fs.Parse, the same
-// shape runInstances and runDomains use for their own sub-verbs.
+// runInstancesDoorKey runs `carlos instances door-key` from its subtree;
+// tests call it directly.
 func runInstancesDoorKey(args []string) {
-	if len(args) > 0 {
-		switch args[0] {
-		case "create":
-			runInstancesDoorKeyCreate(args[1:])
-			return
-		case "list":
-			runInstancesDoorKeyList(args[1:])
-			return
-		case "revoke":
-			runInstancesDoorKeyRevoke(args[1:])
-			return
-		}
+	clireg.Dispatch(instancesDoorKeyCommand(), args)
+}
+
+// instancesDoorKeyCommand is `carlos instances door-key`: create/list/revoke
+// are positional words, not flags, and must never reach fs.Parse; bare or
+// any other word is log.Fatal(doorKeyUsage).
+func instancesDoorKeyCommand() *clireg.Node {
+	const cust = clireg.Customer
+	return &clireg.Node{
+		Name:     "door-key",
+		Audience: cust,
+		Children: []*clireg.Node{
+			raw("create", cust, runInstancesDoorKeyCreate),
+			raw("list", cust, runInstancesDoorKeyList),
+			raw("revoke", cust, runInstancesDoorKeyRevoke),
+		},
+		Fallback: func(args, consumed []string) {
+			log.Fatal(doorKeyUsage)
+		},
 	}
-	log.Fatal(doorKeyUsage)
 }
 
 func runInstancesDoorKeyCreate(args []string) {

@@ -58,6 +58,8 @@ import (
 	"strings"
 	"text/tabwriter"
 	"time"
+
+	"github.com/carlosframework/platform/internal/clireg"
 )
 
 const emailUsage = `usage: carlos email <enable|domains|status|test|credentials|rotate|pause|resume> [flags]
@@ -141,34 +143,58 @@ deployment bucket and every verb here calls out to it; there is no
 direct-bucket equivalent.
 `
 
-// runEmail dispatches the email sub-verbs, mirroring runStore's arg slicing.
-func runEmail(args []string) {
-	if len(args) == 0 {
+// emailCommand is `carlos email`: its sub-verbs (pause and resume share
+// runEmailPause), and emailUsage (stderr, exit 1) bare or for any other
+// word, at every level.
+func emailCommand() *clireg.Node {
+	const cust, op = clireg.Customer, clireg.Operator
+	usage := func(args, consumed []string) {
 		fmt.Fprint(os.Stderr, emailUsage)
 		os.Exit(1)
 	}
-	switch args[0] {
-	case "enable":
-		runEmailEnable(args[1:])
-	case "domains":
-		runEmailDomains(args[1:])
-	case "status":
-		runEmailStatus(args[1:])
-	case "events":
-		runEmailEvents(args[1:])
-	case "test":
-		runEmailTest(args[1:])
-	case "credentials":
-		runEmailCredentials(args[1:])
-	case "rotate":
-		runEmailRotate(args[1:])
-	case "pause":
-		runEmailPause(args[1:], true)
-	case "resume":
-		runEmailPause(args[1:], false)
-	default:
-		fmt.Fprint(os.Stderr, emailUsage)
-		os.Exit(1)
+	domainsRemove := raw("rm", cust, runEmailDomainsRemove)
+	// "remove" is accepted alongside "rm" because this is the one verb in
+	// the family whose effect is irreversible for other people — a domain
+	// released is a domain a stranger may claim — and a member who spells
+	// it out in full should not be answered with a usage block.
+	domainsRemove.Aliases = []string{"remove"}
+	return &clireg.Node{
+		Name:     "email",
+		Audience: cust,
+		Children: []*clireg.Node{
+			raw("enable", cust, runEmailEnable),
+			{
+				Name:     "domains",
+				Audience: cust,
+				Children: []*clireg.Node{raw("add", cust, runEmailDomainsAdd), domainsRemove},
+				Fallback: usage,
+			},
+			raw("status", cust, runEmailStatus),
+			{
+				// Any word but push (or none, or a flag) is the events
+				// listing, whose flag set stops at a word and ignores it.
+				Name:        "events",
+				Audience:    cust,
+				Children:    []*clireg.Node{raw("push", cust, runEmailEventsPush)},
+				DefaultLeaf: &clireg.Node{Audience: cust, Run: clireg.RawArgs(runEmailEvents)},
+				DefaultOn:   clireg.OnAbsent | clireg.OnFlag | clireg.OnWord,
+			},
+			raw("test", cust, runEmailTest),
+			{
+				Name:     "credentials",
+				Audience: cust,
+				Children: []*clireg.Node{
+					raw("create", cust, runEmailCredentialsCreate),
+					raw("list", cust, runEmailCredentialsList),
+					raw("revoke", cust, runEmailCredentialsRevoke),
+				},
+				Fallback: usage,
+			},
+			raw("rotate", cust, runEmailRotate),
+			raw("pause", op, func(args []string) { runEmailPause(args, true) }),
+			raw("resume", op, func(args []string) { runEmailPause(args, false) }),
+		},
+		Fallback: usage,
 	}
 }
 
@@ -784,26 +810,6 @@ func runEmailEnableFlow(ctx context.Context, w io.Writer, sess *apiSession, acct
 
 // ---- domains add ------------------------------------------------------------
 
-func runEmailDomains(args []string) {
-	if len(args) == 0 {
-		fmt.Fprint(os.Stderr, emailUsage)
-		os.Exit(1)
-	}
-	switch args[0] {
-	case "add":
-		runEmailDomainsAdd(args[1:])
-	// "remove" is accepted alongside "rm" because this is the one verb in
-	// the family whose effect is irreversible for other people — a domain
-	// released is a domain a stranger may claim — and a member who spells
-	// it out in full should not be answered with a usage block.
-	case "rm", "remove":
-		runEmailDomainsRemove(args[1:])
-	default:
-		fmt.Fprint(os.Stderr, emailUsage)
-		os.Exit(1)
-	}
-}
-
 func runEmailDomainsAdd(args []string) {
 	fs := flag.NewFlagSet("email domains add", flag.ExitOnError)
 	app := appFlag(fs, "app to add the domain for")
@@ -1057,11 +1063,8 @@ func sinceParam(raw string, now time.Time) (string, error) {
 	return "", fmt.Errorf("--since %q is neither a duration (24h) nor a time (2026-09-15T08:00:00Z)", raw)
 }
 
+// runEmailEvents is `carlos email events` without push: the listing.
 func runEmailEvents(args []string) {
-	if len(args) > 0 && args[0] == "push" {
-		runEmailEventsPush(args[1:])
-		return
-	}
 	fs := flag.NewFlagSet("email events", flag.ExitOnError)
 	app := appFlag(fs, "app whose email events to show")
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
@@ -1675,24 +1678,6 @@ func buildTestMessage(from, to string) []byte {
 }
 
 // ---- credentials ------------------------------------------------------------
-
-func runEmailCredentials(args []string) {
-	if len(args) == 0 {
-		fmt.Fprint(os.Stderr, emailUsage)
-		os.Exit(1)
-	}
-	switch args[0] {
-	case "create":
-		runEmailCredentialsCreate(args[1:])
-	case "list":
-		runEmailCredentialsList(args[1:])
-	case "revoke":
-		runEmailCredentialsRevoke(args[1:])
-	default:
-		fmt.Fprint(os.Stderr, emailUsage)
-		os.Exit(1)
-	}
-}
 
 func runEmailCredentialsCreate(args []string) {
 	fs := flag.NewFlagSet("email credentials create", flag.ExitOnError)

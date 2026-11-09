@@ -39,7 +39,6 @@ canary-rm	releases	gap	canary rm		wp-instances		Deletes the canary's instance an
 canary-retire	releases	console-only		POST /a/{sqid}/apps/{app}/canary/retire			Retires the canary's channel and refuses while any host follows it. No CLI verb retires a channel: canary rm deletes the instance and leaves the channel.
 channels	releases	both	channels	GET /a/{sqid}/apps/{app}/releases			
 channels-resign	releases	gap	channels resign		wp-settings		
-channels-digests	releases	gap	channels digests		wp-settings		Shows whether channel pointers are digest-signed.
 pipeline	releases	both	pipeline show ; pipeline init ; pipeline set ; pipeline add ; pipeline remove	GET /a/{sqid}/apps/{app}/pipeline ; POST /a/{sqid}/apps/{app}/pipeline ; GET /a/{sqid}/apps/{app}/settings/{section}			
 releases	releases	both	releases	GET /a/{sqid}/apps/{app}/releases ; GET /a/{sqid}/apps/{app}/deployments			
 releases-retention	releases	partial	releases retention	GET /a/{sqid}/apps/{app}/releases			The console shows the keep count only; it cannot set it or do a dry run.
@@ -72,7 +71,7 @@ instances-set-pages	instances	gap	instances set-pages		wp-instances		Page cachin
 instances-updates	instances	both	instances set [--updates,--major,--pin]	POST /a/{sqid}/apps/{app}/instances/{host}/updates			
 instances-update	instances	both	instances update	POST /a/{sqid}/apps/{app}/instances/{host}/updates/install			
 instances-retry	instances	both	instances retry	POST /a/{sqid}/apps/{app}/instances/{host}/retry			
-steering	instances	gap	steering latency ; steering off		wp-instances		
+steering	instances	gap	steering		wp-instances		
 routes	instances	partial	routes	GET /a/{sqid}/apps/{app}/instances ; GET /a/{sqid}/apps/{app}/settings/{section}			The console shows host and channel but no environment or replication column.
 restart	instances	partial	restart	POST /a/{sqid}/apps/{app}/restart ; POST /a/{sqid}/apps/{app}/instances/{host}/restart			The console has no environment scope and no dry-run list.
 move	instances	gap	move ; move status ; move cut ; move abort ; move resolve [--retry] ; move offline stage ; move offline start ; move offline seal ; move offline flip ; move offline open ; move offline finish ; move offline abort ; move offline status		wp-instances		Region moves; the instance page shows only that a move is running.
@@ -198,7 +197,8 @@ op-accounts-migrate	operator	operator	accounts migrate				A one-off migration of
 op-billing	operator	operator	billing problems ; billing close ; billing house				Billing problems and house accounts.
 op-instance-policy	operator	operator	apps set [--egress-allow,--size] ; instances set [--size]				Instance policy is set by an operator.
 op-upstreams	operator	operator	instances set-upstreams ; instances create [--addr]				TCP backends are set by an operator.
-op-digests	operator	operator	channels digests on ; channels digests off				The digest signing switch.
+op-digests	operator	operator	channels digests [on, off]				The digest signing switch.
+channels-digests	operator	operator	channels digests [report]				Operator only: the report needs a system operator (apiSystemRoller). Shows which channel pointers are digest-signed.
 op-releases-authorize	operator	operator	releases authorize				Signs a promotion record for an old build.
 op-relay-rotate	operator	operator	relay rotate				Rotates a region's relay master.
 op-move-lost	operator	operator	move resolve [--declare-lost]				Declares a box lost in the middle of a move.
@@ -222,7 +222,7 @@ box-ops	box	box-local	ops litestream ; ops restore-verify ; ops hibernate-verify
 release-keygen	box	box-local	release-keygen				Mints signing keys; the private key stays local.
 proof	box	box-local	proof keygen ; proof get ; proof put ; proof history				Dev proofs a box needs to adopt.
 relay-box	box	box-local	relay serve ; relay keygen				Runs the relay, or mints a region master key.
-system-box	box	box-local	system apply ; system files ; system guard-arm ; system guard-exec ; system floor-allows-prev ; system install-channel ; system host-env ; system named-units ; system db-worker ; system journal-migrate ; system group-maintenance ; system box publish-record				Root oneshots and units on a box.
+system-box	box	box-local	system apply ; system files ; system guard-arm ; system guard-exec ; system floor-allows-prev ; system exec-sandbox-allows-prev ; system runsc-ensure ; system install-channel ; system host-env ; system named-units ; system db-worker ; system journal-migrate ; system group-maintenance ; system box publish-record				Root oneshots and units on a box.
 status-dry-run	box	box-local	status [--dry-run]				A leak check against a fixture fleet, run locally.
 devbox-serve	box	box-local	devbox serve				The devbox service under systemd.
 
