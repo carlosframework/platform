@@ -81,7 +81,7 @@ func TestClaimControlUnitInstallers(t *testing.T) {
 					"EnvironmentFile":         {"-/etc/carlos/host.env"},
 					"StateDirectory":          {"carlos-claims"},
 					"StateDirectoryMode":      {"0700"},
-					"ReadWritePaths":          {"/run/carlos-control /run/carlos /var/lib/carlos-claims /var/lib/carlos-release/private /run/systemd/system /data /opt/carlos /etc/systemd/system /sys/fs/cgroup", "/var/lib/carlos/oci-rootfs"},
+					"ReadWritePaths":          {"/run/carlos-control /run/carlos /var/lib/carlos-claims /var/lib/carlos-release/private /run/systemd/system /data /opt/carlos /etc/systemd/system /sys/fs/cgroup", "-/var/lib/carlos/oci-rootfs"},
 					"RestrictAddressFamilies": {"AF_UNIX AF_INET AF_INET6"},
 					"ProtectSystem":           {"strict"},
 					"ProtectHome":             {"yes"},

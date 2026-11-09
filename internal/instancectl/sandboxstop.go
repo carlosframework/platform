@@ -59,6 +59,9 @@ func runInactive(m map[string]string) bool {
 		m["MainPID"] == "0" && m["ControlPID"] == "0" && (m["Job"] == "" || m["Job"] == "0")
 }
 func (s *Server) stopAndProveRun(ctx context.Context, host, unit string) error {
+	if s.gvisorUnitNeverLoaded(ctx, host, unit) {
+		return nil
+	}
 	if strings.HasPrefix(unit, UnitPrefixRun) && s.effectiveSandbox() == execsandbox.EffectiveSystemd {
 		if _, err := s.Systemctl(ctx, "stop", unit); err != nil {
 			return fmt.Errorf("%s: %w", unit, err)
@@ -81,6 +84,9 @@ func (s *Server) stopAndProveRun(ctx context.Context, host, unit string) error {
 }
 
 func (s *Server) proveRunGone(ctx context.Context, host, unit string) error {
+	if s.gvisorUnitNeverLoaded(ctx, host, unit) {
+		return nil
+	}
 	out, err := s.Systemctl(ctx, "show", "-p", runProofProperties, unit)
 	if err != nil {
 		return fmt.Errorf("%s: %w", unit, err)
@@ -147,4 +153,48 @@ func (s *Server) sandboxRunFilesPresent(host string) (bool, error) {
 		return true, nil
 	}
 	return false, nil
+}
+
+// gvisorUnitNeverLoaded proves a carlos-instance-gvisor@ instance gone
+// without naming it to systemd. The template ships an empty ExecStart= that
+// only a per-start drop-in fills, so `systemctl show` or `stop` of a name
+// that was never started makes systemd load it and log "Service has no
+// ExecStart=... Refusing" on every stop of a systemd-mode box. The proof
+// here: no cgroup directory, no drop-in directory a start could have used,
+// and systemd does not list the name among the units it holds (a running
+// unit, or one with a queued job, is always loaded). The listing asks for
+// the family glob, never the escaped name: fnmatch would read the \x2d
+// backslashes as escapes. Anything else, including any error, is false and
+// the caller runs the existing show/stop proof.
+func (s *Server) gvisorUnitNeverLoaded(ctx context.Context, host, unit string) bool {
+	if !strings.HasPrefix(unit, UnitPrefixGVisor) || s.Systemctl == nil || s.CgroupRoot == "" || s.DropInDir == "" {
+		return false
+	}
+	for _, path := range []string{
+		filepath.Join(s.CgroupRoot, parentSlices, SliceName(host), unit),
+		filepath.Join(s.DropInDir, unit+".d"),
+	} {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+	}
+	out, err := s.Systemctl(ctx, "list-units", "--all", "--plain", "--no-legend", "--no-pager", UnitPrefixGVisor+"*.service")
+	if err != nil {
+		return false
+	}
+	return !unitListed(out, unit)
+}
+
+// unitListed reads list-units output loosely: any field equal to the name
+// counts, so a marker column systemd may add can only turn the answer into
+// "listed", which keeps the full proof.
+func unitListed(out, unit string) bool {
+	for _, line := range strings.Split(out, "\n") {
+		for _, f := range strings.Fields(line) {
+			if f == unit {
+				return true
+			}
+		}
+	}
+	return false
 }

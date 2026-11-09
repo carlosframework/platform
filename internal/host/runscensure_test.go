@@ -256,7 +256,7 @@ func TestRunscUnitsAndDirectories(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "[Unit]\nDescription=carlos pinned runsc installation\nBefore=carlos-instance-control.service\n[Service]\nType=oneshot\nUser=root\nGroup=root\nExecStart=/opt/carlos/carlos system runsc-ensure\nEnvironmentFile=-/etc/carlos/host.env\nTimeoutStartSec=120\nProtectSystem=strict\nReadWritePaths=/opt/carlos/runsc\nProtectHome=yes\nPrivateDevices=yes\nNoNewPrivileges=yes\nRestrictAddressFamilies=AF_UNIX AF_INET AF_INET6\nUMask=0077\n"
+	want := "[Unit]\nDescription=carlos pinned runsc installation\nBefore=carlos-instance-control.service\n[Service]\nType=oneshot\nUser=root\nGroup=root\nExecStart=/opt/carlos/carlos system runsc-ensure\nEnvironmentFile=-/etc/carlos/host.env\nTimeoutStartSec=120\nProtectSystem=strict\nReadWritePaths=-/opt/carlos/runsc\nProtectHome=yes\nPrivateDevices=yes\nNoNewPrivileges=yes\nRestrictAddressFamilies=AF_UNIX AF_INET AF_INET6\nUMask=0077\n"
 	if string(raw) != want {
 		t.Fatal("installer unit differs from contract")
 	}
@@ -266,7 +266,7 @@ func TestRunscUnitsAndDirectories(t *testing.T) {
 	}
 	for _, settings := range []claimUnitSettings{{}, {enabled: true, data: "/data", opt: "/opt/carlos"}} {
 		rendered := string(claimUnitContent(claimControlUnit, control, settings))
-		for _, line := range []string{"EnvironmentFile=-/etc/carlos/host.env\n", "Wants=carlos-runsc.service\n", "After=data-instances.mount run-carlos-instances.mount run-carlos-logs.mount carlos-runsc.service\n", "ReadWritePaths=/var/lib/carlos/oci-rootfs\n"} {
+		for _, line := range []string{"EnvironmentFile=-/etc/carlos/host.env\n", "Wants=carlos-runsc.service\n", "After=data-instances.mount run-carlos-instances.mount run-carlos-logs.mount carlos-runsc.service\n", "ReadWritePaths=-/var/lib/carlos/oci-rootfs\n"} {
 			if strings.Count(rendered, line) != 1 {
 				t.Fatalf("control lacks exactly one %q", line)
 			}

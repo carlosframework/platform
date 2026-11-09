@@ -483,10 +483,12 @@ func (a *systemApplier) runLocked(ctx context.Context, recover bool, operation f
 		return err
 	}
 	if req.NoOp {
+		a.migrateSandboxDirectories()
 		return a.writeResult(req, systemOutcomeNoted, "")
 	}
 	installed := a.onDiskBuild(ctx)
 	if p.Current.Version == installed {
+		a.migrateSandboxDirectories()
 		return a.writeResult(req, systemOutcomeNoted, "")
 	}
 	// The rootfs floor is the console's (console/rootfsfloor.go): it judges
@@ -1457,6 +1459,23 @@ func layoutReversalIncomplete(reg *registry.Registry, dataDir string) []string {
 
 func (a *systemApplier) journal(j systemJournal) error {
 	return writeJSONDurable(a.file("journal.json"), j, 0o600)
+}
+
+// migrateSandboxDirectories gives an apply that installs nothing (a no-op
+// request, or the build already on disk) the live sandbox directories
+// installUnits would have created: after an update by a build that never
+// made them (v0.34.33), the new build's first pass may be exactly such an
+// apply. A group member needs its maintenance permit, as installUnits
+// does. Failure is logged and leaves the outcome alone; the next adopt
+// pass tries again.
+func (a *systemApplier) migrateSandboxDirectories() {
+	if err := a.requireGroupMaintenance("apply", "rollback"); err != nil {
+		a.ops.logf("system apply: sandbox directories wait for a maintenance permit: %v", err)
+		return
+	}
+	if err := ensureSandboxDirectories(filepath.Dir(a.etcDir), a.optDir); err != nil {
+		a.ops.logf("system apply: sandbox directories: %v", err)
+	}
 }
 
 // installUnits removes what the target build dropped, copies its units in,

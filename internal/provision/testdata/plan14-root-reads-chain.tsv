@@ -136,3 +136,4 @@ plan14-root-reads-edge-page-cache-1.tsv	2774b43ac5970e4340339b859204bce5eb9f83d4
 plan14-root-reads-cli-default-console-carloku.tsv	2774b43ac5970e4340339b859204bce5eb9f83d4c2551f0984e919a2853d0216
 plan14-root-reads-gvisor-demos.tsv	f05716181a82721b38cba9b2d89c47925dc2ca426e5c4876ebf1df7b45895ee3
 plan14-root-reads-dns-fresh-lookup-724.tsv	7ac2bde8301c37c7546e9aa19d375f1468fc8061876a618fa8f93dd4543c5652
+plan14-root-reads-gvisor-update-dirs.tsv	1f1b2fdb569b7be42e75e10d1943d7e512708299364f912c2f72dccf1bd5b678

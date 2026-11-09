@@ -239,6 +239,14 @@ type ExecBackend struct {
 	// processes are in the group systemd reports, not under the host
 	// slice. Nil: systemctlControlGroup.
 	ControlGroup ControlGroupOf
+	// UnitsListed answers `systemctl list-units --all ... <glob>` for the
+	// legacy proof's gVisor sibling (gvisorSiblingNeverLoaded). Nil:
+	// systemctlUnitsListed, unless UnitState is a fake, in which case no
+	// listing is asked and the full proof runs.
+	UnitsListed UnitsListed
+	// GVisorDropInDir is where root writes gVisor drop-ins. Empty:
+	// /run/systemd/system.
+	GVisorDropInDir string
 	// NestedOK gates a nested wake on the box facts a unit test can't see:
 	// the isolation mounts, the control service's own /ready. Nil: no
 	// gate (every unit test and any box that predates the check). Wired in
@@ -3036,8 +3044,8 @@ func (b *ExecBackend) LegacyRunGone(ctx context.Context, rt registry.Route) erro
 		return fmt.Errorf("stop %s: %w", unit, err)
 	}
 	units := []string{unit}
-	if !rt.Rootfs() {
-		units = append(units, instancectl.GVisorUnitName(rt.Host))
+	if sibling := instancectl.GVisorUnitName(rt.Host); !rt.Rootfs() && !b.gvisorSiblingNeverLoaded(ctx, rt, sibling) {
+		units = append(units, sibling)
 	}
 	for _, unit := range units {
 		if err := b.waitLegacyRunGone(ctx, rt, unit); err != nil {
@@ -3046,6 +3054,46 @@ func (b *ExecBackend) LegacyRunGone(ctx context.Context, rt registry.Route) erro
 	}
 	return nil
 }
+
+// gvisorSiblingNeverLoaded proves the gVisor sibling gone without naming it
+// to systemd: its template's empty ExecStart= is filled only by a per-start
+// drop-in, so a `systemctl show` of a name never started makes systemd load
+// it and log "Service has no ExecStart=... Refusing" on every proof of a
+// systemd-mode box. Proof: no cgroup, no drop-in directory, and systemd does
+// not list the name among the units it holds (asked by family glob, never
+// by the escaped name). Any doubt or error is false: the full proof runs.
+func (b *ExecBackend) gvisorSiblingNeverLoaded(ctx context.Context, rt registry.Route, unit string) bool {
+	listed := b.UnitsListed
+	if listed == nil {
+		if b.UnitState != nil {
+			return false
+		}
+		listed = systemctlUnitsListed
+	}
+	dir := b.GVisorDropInDir
+	if dir == "" {
+		dir = "/run/systemd/system"
+	}
+	if _, err := os.Lstat(filepath.Join(dir, unit+".d")); !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	if exists, _, err := b.unitEvents(ctx, rt, unit); err != nil || exists {
+		return false
+	}
+	out, err := listed(ctx, instancectl.UnitPrefixGVisor+"*.service")
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(out, "\n") {
+		for _, f := range strings.Fields(line) {
+			if f == unit {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (b *ExecBackend) waitLegacyRunGone(ctx context.Context, rt registry.Route, unit string) error {
 	state := b.UnitState
 	if state == nil {

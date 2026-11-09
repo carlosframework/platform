@@ -159,7 +159,15 @@ func TestGVisorBuildRecoveryBothFamilies(t *testing.T) {
 				removed = true
 				return nil
 			}
+			gvisor, lerr := layoutFor(w.root, dir, execsandbox.FamilyGVisor)
+			if lerr != nil {
+				t.Fatal(lerr)
+			}
 			systemctl = func(_ context.Context, args ...string) (string, error) {
+				if args[0] == "list-units" {
+					// Running, or holding a queued stop job: loaded either way.
+					return gvisor.unit + " loaded active running x\n", nil
+				}
 				if args[0] == "stop" && strings.HasSuffix(args[len(args)-1], ".service") {
 					stops[args[len(args)-1]] = true
 				}
@@ -348,6 +356,10 @@ func TestGVisorBuildStopProof(t *testing.T) {
 			systemctl = func(ctx context.Context, args ...string) (string, error) {
 				if args[0] == "kill" {
 					t.Fatal("extra kill could terminate runtime deletion")
+				}
+				if args[0] == "list-units" {
+					// A unit with a job or a process is loaded.
+					return l.unit + " loaded active running x\n", nil
 				}
 				out, err := ctl(ctx, args...)
 				if fault == "missing-job" {

@@ -88,11 +88,15 @@ var systemctl = func(ctx context.Context, args ...string) (string, error) {
 	return string(b.b), err
 }
 
+// systemctlCaptureLimit caps what the systemctl wrapper keeps of its
+// output. Output of exactly this length may have been cut short.
+const systemctlCaptureLimit = 128 * 1024
+
 type limitedLog struct{ b []byte }
 
 func (b *limitedLog) Write(p []byte) (int, error) {
 	n := len(p)
-	if room := 128*1024 - len(b.b); room > 0 {
+	if room := systemctlCaptureLimit - len(b.b); room > 0 {
 		b.b = append(b.b, p[:min(room, len(p))]...)
 	}
 	return n, nil
@@ -343,6 +347,9 @@ func stopBuild(l buildLayout) error {
 }
 
 func stopBuildContext(ctx context.Context, l buildLayout) error {
+	if l.family == execsandbox.FamilyGVisor && gvisorBuildNeverLoaded(ctx, l.unit) {
+		return nil
+	}
 	out, err := systemctl(ctx, "show", l.unit, "-p", "ActiveState,SubState,MainPID,ControlPID,LoadState,Job")
 	if err != nil {
 		return fmt.Errorf("show %s: %w: %s", l.unit, err, out)
@@ -379,6 +386,37 @@ func stopBuildContext(ctx context.Context, l buildLayout) error {
 		case <-tick.C:
 		}
 	}
+}
+
+// gvisorBuildNeverLoaded proves a carlos-demo-build-gvisor@ unit gone without
+// naming it to systemd: its template's empty ExecStart= is filled only by the
+// job drop-in, so a show or stop of a name never started makes systemd load
+// it and log "Service has no ExecStart=... Refusing" (cleanUnit stops both
+// families, so every build on a systemd-mode box did). The proof: no cgroup
+// directory (the path emptyBuildCgroup reads), no job drop-in directory, and
+// no listing among the units systemd holds, asked by family glob rather than
+// by name. Any error, or a listing that may be truncated, is false and the
+// full proof runs.
+func gvisorBuildNeverLoaded(ctx context.Context, unit string) bool {
+	for _, path := range []string{filepath.Join(buildCgroupRoot, unit), filepath.Join(unitRoot, unit+".d")} {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+	}
+	out, err := systemctl(ctx, "list-units", "--all", "--plain", "--no-legend", "--no-pager", "carlos-demo-build-gvisor@*.service")
+	// Absence needs the whole inventory: a listing the capture may have cut
+	// at its limit keeps the full proof.
+	if err != nil || len(out) >= systemctlCaptureLimit {
+		return false
+	}
+	for _, line := range strings.Split(out, "\n") {
+		for _, f := range strings.Fields(line) {
+			if f == unit {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func buildInactive(m map[string]string) bool {

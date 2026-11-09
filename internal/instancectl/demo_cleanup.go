@@ -246,6 +246,9 @@ func (s *Server) stopDemoUnits(ctx context.Context, host string) (map[string]boo
 		return nil, err
 	}
 	for unit := range units {
+		if unit == GVisorUnitName(host) && s.gvisorUnitNeverLoaded(ctx, host, unit) {
+			continue
+		}
 		out, err = s.Systemctl(ctx, "show", unit, "-p", "ActiveState")
 		if err != nil {
 			return nil, err

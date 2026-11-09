@@ -2,6 +2,10 @@ package activator
 
 import (
 	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -103,6 +107,75 @@ func TestLegacyRunGoneRefusesWhileTheUnitRuns(t *testing.T) {
 			defer cancel()
 			if err := b.LegacyRunGone(ctx, rt); err == nil {
 				t.Fatal("LegacyRunGone proved a unit that still runs")
+			}
+		})
+	}
+}
+
+// The legacy proof's gVisor sibling is never named to systemctl on a box
+// where systemd does not hold it and it has no cgroup or drop-in: a
+// `systemctl show` would load its commandless template and log "Refusing".
+// Listed, or with a drop-in, it keeps the full proof.
+func TestLegacyRunGoneSkipsAnUnloadedGVisorSibling(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		listed    bool
+		dropIn    bool
+		listErr   bool
+		wantNamed bool
+	}{
+		{name: "unlisted"},
+		{name: "listed", listed: true, wantNamed: true},
+		{name: "drop-in", dropIn: true, wantNamed: true},
+		{name: "listing error", listErr: true, wantNamed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			unit := &fakeUnit{}
+			unit.set("inactive", "", false, false)
+			b, rt := nestedBackend(t, &fakeControl{}, unit)
+			sibling := instancectl.GVisorUnitName(rt.Host)
+			b.GVisorDropInDir = t.TempDir()
+			if tc.dropIn {
+				if err := os.Mkdir(filepath.Join(b.GVisorDropInDir, sibling+".d"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var globs []string
+			b.UnitsListed = func(_ context.Context, glob string) (string, error) {
+				globs = append(globs, glob)
+				if tc.listErr {
+					return "", errors.New("bus")
+				}
+				if tc.listed {
+					return sibling + " loaded inactive dead x\n", nil
+				}
+				return "", nil
+			}
+			var mu sync.Mutex
+			var asked []string
+			b.UnitState = func(ctx context.Context, u string) (string, string, error) {
+				mu.Lock()
+				asked = append(asked, u)
+				mu.Unlock()
+				return unit.state(ctx, u)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if err := b.LegacyRunGone(ctx, rt); err != nil {
+				t.Fatal(err)
+			}
+			named := slices.Contains(asked, sibling)
+			if named != tc.wantNamed {
+				t.Fatalf("gVisor sibling asked = %v, want %v (asked %v)", named, tc.wantNamed, asked)
+			}
+			if !slices.Contains(asked, instancectl.UnitName(instancectl.RoleRun, rt.Host)) {
+				t.Fatalf("native run not proven: %v", asked)
+			}
+			for _, g := range globs {
+				if g != instancectl.UnitPrefixGVisor+"*.service" {
+					t.Fatalf("listing asked %q, not the family glob", g)
+				}
 			}
 		})
 	}

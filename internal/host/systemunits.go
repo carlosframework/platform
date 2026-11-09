@@ -59,7 +59,19 @@ func ensureSystemUnits(etcDir, lockPath string, systemctl, probe func(args ...st
 	ensureSystemUnitsWithGuard(etcDir, lockPath, systemctl, probe, logf, a)
 }
 func ensureSystemUnitsWithGuard(etcDir, lockPath string, systemctl, probe func(args ...string) (string, error), logf func(string, ...any), a *systemApplier) {
-
+	// The live sandbox directories come first, before the apply lock and
+	// every early return below. The first update from a build without them
+	// (v0.34.33) leaves both absent: its updater installs and restarts the
+	// units but cannot create what it does not know. Any pass of this
+	// build, including one that meets that update's apply still holding the
+	// lock (a stage request during its soak), creates them. They touch no
+	// unit file, so the lock has nothing to protect here. A group member
+	// still waits for its maintenance permit below.
+	var dirsErr error
+	early := !groupMarkerPresent(etcDir)
+	if early {
+		dirsErr = ensureSandboxDirectories(filepath.Dir(etcDir), a.optDir)
+	}
 	if err := os.MkdirAll(filepath.Dir(lockPath), 0o755); err != nil {
 		logf("adopt: system units: %v", err)
 		return
@@ -98,6 +110,9 @@ func ensureSystemUnitsWithGuard(etcDir, lockPath string, systemctl, probe func(a
 			logf("%v", err)
 			return
 		}
+	}
+	if !early {
+		dirsErr = ensureSandboxDirectories(filepath.Dir(etcDir), a.optDir)
 	}
 
 	claimSettings, settingsErr := readClaimUnitSettings(filepath.Join(etcDir, "carlos", "host.env"))
@@ -160,10 +175,11 @@ func ensureSystemUnitsWithGuard(etcDir, lockPath string, systemctl, probe func(a
 		logf("adopt: retired units this build no longer ships: %s", strings.Join(retiredUnits, ", "))
 	}
 	isEnabled := parseIsEnabled(enabled)
-	if err := ensureSandboxDirectories(filepath.Dir(etcDir), a.optDir); err != nil {
-		logf("adopt: sandbox directories: %v", err)
+	if dirsErr != nil {
+		logf("adopt: sandbox directories: %v", dirsErr)
 		return
 	}
+	refreshControlSandboxRootfs(etcDir, a, systemctl, probe, logf)
 	missing := false
 	for _, u := range systemUnitFiles {
 		if group && groupAutomaticUnit(u) {

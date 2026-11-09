@@ -96,7 +96,7 @@ func sandboxSystemctlViolations(file *ast.File) []string {
 			verb, constant := call.Args[arg+1].(*ast.BasicLit)
 			if constant {
 				switch verb.Value {
-				case `"show"`, `"stop"`, `"reset-failed"`, `"daemon-reload"`:
+				case `"show"`, `"stop"`, `"reset-failed"`, `"daemon-reload"`, `"list-units"`:
 					return true
 				}
 			}
@@ -131,6 +131,7 @@ var sandboxSpawnInventory = map[string]int{
 	"control.go:systemctlControlGroup:Output":               1,
 	"control.go:systemctlUnitMainExit:Output":               1,
 	"control.go:systemctlUnitState:Output":                  1,
+	"control.go:systemctlUnitsListed:Output":                1,
 	"genbackend.go:StartStaged:spawnChildFrom":              2,
 	"genbackend.go:StartStaged:spawnUnitFrom":               1,
 	"genservice.go:startGen:Start":                          1,

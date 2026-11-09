@@ -67,6 +67,10 @@ func TestGVisorBuildExitDiagnosticsOnly(t *testing.T) {
 				}
 				ctl := systemctl
 				systemctl = func(ctx context.Context, args ...string) (string, error) {
+					if args[0] == "list-units" && fault == "termination" {
+						// A unit with a main process is loaded.
+						return "carlos-demo-build-gvisor@test.service loaded active running x\n", nil
+					}
 					out, err := ctl(ctx, args...)
 					if fault == "termination" {
 						out = strings.ReplaceAll(out, "MainPID=0", "MainPID=12")

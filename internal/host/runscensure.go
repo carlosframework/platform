@@ -58,7 +58,7 @@ func ensureRunsc(ctx context.Context, getenv func(string) string, store release.
 	}
 	root := filepath.Dir(execsandbox.RunscDir(pin))
 	if err := execsandbox.CheckRootDir(root); err != nil {
-		return err
+		return fmt.Errorf("%w: %v", execsandbox.ErrRunsc, err)
 	}
 	// The oneshot and any manual retry share one lock under the only writable root.
 	lock, err := openRunscLock(filepath.Join(root, ".install.lock"))

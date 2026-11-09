@@ -136,6 +136,18 @@ func systemctlUnitState(ctx context.Context, unit string) (string, string, error
 	return active, inv, nil
 }
 
+// UnitsListed answers `systemctl list-units --all --plain --no-legend
+// --no-pager <glob>`: the units systemd holds in memory, read-only.
+type UnitsListed func(ctx context.Context, glob string) (string, error)
+
+func systemctlUnitsListed(ctx context.Context, glob string) (string, error) {
+	out, err := exec.CommandContext(ctx, "systemctl", "list-units", "--all", "--plain", "--no-legend", "--no-pager", glob).Output()
+	if err != nil {
+		return "", unitStateError(err)
+	}
+	return string(out), nil
+}
+
 // UnitMainExit answers `systemctl show -p
 // InvocationID,ExecMainCode,ExecMainStatus,SuccessExitStatus <unit>`, which
 // needs no privilege: how systemd recorded the end of the unit's main
