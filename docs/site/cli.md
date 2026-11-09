@@ -2699,7 +2699,7 @@ Records one month's AWS bill so the console's economics dashboard has a real
 number to divide by.
 
 ```sh
-carlos economics bill --month 2026-08 --total 412.55 --line AmazonEC2=55.00
+carlos economics bill --month 2026-08 --total 412.55 --line AmazonEC2=55.00 --basis account
 ```
 
 Operator only, and the console answers everyone else with the same bare 404

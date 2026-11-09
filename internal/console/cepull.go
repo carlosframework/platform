@@ -39,18 +39,18 @@ import (
 // rather than a mutex because billPass only ever runs from
 // StartEconomicsPass's single-goroutine hourly ticker (economicspass.go) —
 // there is no concurrent caller for these fields to race against.
-func (s *Server) resolveCECosts(ctx context.Context, start, end time.Time) (map[string]float64, error) {
+func (s *Server) resolveCECosts(ctx context.Context, q ceQuery) (map[string]float64, error) {
 	if s.ceCosts != nil {
-		return s.ceCosts(ctx, start, end)
+		return s.ceCosts(ctx, q)
 	}
-	return s.realCECosts(ctx, start, end)
+	return s.realCECosts(ctx, q)
 }
 
 // realCECosts builds the Cost Explorer client once (s.ceClientOnce) and
 // reuses it for the life of the process. See the package doc comment above
 // for which failures latch s.ceDisabled (auth-shaped, permanent) versus
 // which just fail this one tick (everything else, retried next hour).
-func (s *Server) realCECosts(ctx context.Context, start, end time.Time) (map[string]float64, error) {
+func (s *Server) realCECosts(ctx context.Context, q ceQuery) (map[string]float64, error) {
 	if s.ceDisabled {
 		return nil, fmt.Errorf("console: cost explorer disabled for this process")
 	}
@@ -95,8 +95,8 @@ func (s *Server) realCECosts(ctx context.Context, start, end time.Time) (map[str
 			{Type: cetypes.GroupDefinitionTypeDimension, Key: aws.String("SERVICE")},
 		},
 		TimePeriod: &cetypes.DateInterval{
-			Start: aws.String(start.Format("2006-01-02")),
-			End:   aws.String(end.Format("2006-01-02")),
+			Start: aws.String(q.Start.Format("2006-01-02")),
+			End:   aws.String(q.End.Format("2006-01-02")),
 		},
 	})
 	if err != nil {

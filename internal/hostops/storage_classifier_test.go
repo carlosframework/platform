@@ -54,6 +54,8 @@ func TestReviewedStorageBodiesBindIdentityAndScope(t *testing.T) {
 		{"status/consoles/console-a.json", `{"component":"console","actor":"console-b","instance_id":"console-b"}`, false},
 		{"control/moves-console.json", `{"v":99,"protocol":1}`, false},
 		{"economics/bills/2026-10.json", `{"schema":1,"month":"2026-09","source":"manual"}`, false},
+		{"economics/bills/2026-10.json", "{\"schema\":1,\"month\":\"2026-10\",\"source\":\"costexplorer\",\"basis\":\"account\"}", true},
+		{"economics/bills/2026-10.json", "{\"schema\":1,\"month\":\"2026-10\",\"source\":\"costexplorer\"}", true},
 	} {
 		t.Run(tc.key+tc.body, func(t *testing.T) {
 			_, _, err := classifyDeploymentFamily(nil, MutationTarget{Method: "Put", Key: tc.key, After: []byte(tc.body)})

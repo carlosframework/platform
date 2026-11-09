@@ -1068,17 +1068,19 @@ func (s *Server) billPass(ctx context.Context, now time.Time) error {
 // $14/mo (2 months × 24 ticks/day × 30 days) pulling data that, most hours,
 // hasn't changed since the last pull. shouldSkipCEPull enforces "at most
 // once per UTC day" for both months, plus the day-3-of-next-month
-// settle-and-stop rule for closedMonth.
+// settle-and-stop rule for closedMonth, except that a stored bill whose
+// basis differs from the one billBasisFor gives now is re-pulled once.
 func (s *Server) pullBillMonth(ctx context.Context, month string, start, end, now time.Time, closedMonth bool) error {
+	q, basis := s.billBasisFor(start, end)
 	existing, err := s.getBill(ctx, month)
 	if err != nil {
 		return fmt.Errorf("read existing bill: %w", err)
 	}
-	if shouldSkipCEPull(existing, closedMonth, now) {
+	if shouldSkipCEPull(existing, closedMonth, now, basis) {
 		return nil
 	}
 
-	costs, err := s.resolveCECosts(ctx, start, end)
+	costs, err := s.resolveCECosts(ctx, q)
 	if err != nil {
 		return fmt.Errorf("cost explorer: %w", err)
 	}
@@ -1093,6 +1095,7 @@ func (s *Server) pullBillMonth(ctx context.Context, month string, start, end, no
 		Services: costs,
 		Source:   economics.SourceCostExplorer,
 		PulledAt: now,
+		Basis:    basis,
 	}
 	return s.upsertBill(ctx, bill, true)
 }
@@ -1103,8 +1106,16 @@ func (s *Server) pullBillMonth(ctx context.Context, month string, start, end, no
 // ever consults a SourceCostExplorer bill: a SourceManual bill is a
 // different caller's business (upsertBill's manualWins check handles it at
 // write time), not a reason to skip a pull here.
-func shouldSkipCEPull(existing *economics.Bill, closedMonth bool, now time.Time) bool {
+//
+// basis is the basis a pull made now would be stamped with. A stored bill
+// with a different basis was pulled under a different cost scope, so it is
+// re-pulled whatever the settle and same-day rules say. The re-pull stamps
+// the new basis, so this fires once per change, not every tick.
+func shouldSkipCEPull(existing *economics.Bill, closedMonth bool, now time.Time, basis string) bool {
 	if existing == nil || existing.Source != economics.SourceCostExplorer {
+		return false
+	}
+	if existing.Basis != basis {
 		return false
 	}
 	if closedMonth && usage.MonthOf(existing.PulledAt) > existing.Month && existing.PulledAt.Day() >= billCEDayGrace {
@@ -1387,6 +1398,30 @@ func parseBillLines(text string) (map[string]float64, error) {
 	return services, nil
 }
 
+// errManualBillBasis is both manual-bill doors' refusal of a basis other
+// than account or whole. "tagged" is refused too: it is a value a later
+// version may write, never one an operator types today.
+var errManualBillBasis = errors.New("basis must be account or whole")
+
+// manualBillBasis is the stored basis for a hand-entered bill. An explicit
+// account or whole is stored as written, whatever the console's CostScope
+// says. An absent basis (an older CLI, a form without the field) is
+// account when the account is declared CARLOS-only and otherwise left
+// unstated, the same stamp billBasisFor gives a pulled bill.
+func (s *Server) manualBillBasis(raw string) (string, error) {
+	switch raw {
+	case "":
+		if s.cfg.CostScope.AccountCarlosOnly {
+			return economics.BasisAccount, nil
+		}
+		return economics.BasisUnstated, nil
+	case economics.BasisAccount, economics.BasisWhole:
+		return raw, nil
+	default:
+		return "", errManualBillBasis
+	}
+}
+
 // handleEconomicsBillSave writes a manually-entered bill for one month —
 // SourceManual, always overwriting whatever is there (upsertBill's
 // manualWins=false). Same gate shape as handleEconomicsScenarioSave,
@@ -1436,6 +1471,11 @@ func (s *Server) handleEconomicsBillSave(w http.ResponseWriter, r *http.Request)
 		s.renderMessage(w, r, http.StatusBadRequest, "Invalid bill", err.Error())
 		return
 	}
+	basis, err := s.manualBillBasis(r.FormValue("basis"))
+	if err != nil {
+		s.renderMessage(w, r, http.StatusBadRequest, "Invalid bill", err.Error())
+		return
+	}
 
 	bill := economics.Bill{
 		Schema:   1,
@@ -1443,6 +1483,7 @@ func (s *Server) handleEconomicsBillSave(w http.ResponseWriter, r *http.Request)
 		TotalUSD: total,
 		Services: services,
 		Source:   economics.SourceManual,
+		Basis:    basis,
 	}
 	if err := s.upsertBill(r.Context(), bill, false); err != nil {
 		if errors.Is(err, release.ErrCASConflict) {
@@ -1569,12 +1610,18 @@ func (s *Server) handleAPIEconomicsBill(w http.ResponseWriter, r *http.Request) 
 		Month    string             `json:"month"`
 		TotalUSD float64            `json:"total_usd"`
 		Services map[string]float64 `json:"services"`
+		Basis    string             `json:"basis,omitempty"`
 	}
 	if !readJSON(w, r, &req) {
 		return
 	}
 	if _, err := time.Parse("2006-01", req.Month); err != nil {
 		jsonError(w, http.StatusBadRequest, "month must be formatted YYYY-MM")
+		return
+	}
+	basis, err := s.manualBillBasis(req.Basis)
+	if err != nil {
+		jsonError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -1584,6 +1631,7 @@ func (s *Server) handleAPIEconomicsBill(w http.ResponseWriter, r *http.Request) 
 		TotalUSD: req.TotalUSD,
 		Services: req.Services,
 		Source:   economics.SourceManual,
+		Basis:    basis,
 	}
 	if err := s.upsertBill(r.Context(), bill, false); err != nil {
 		if errors.Is(err, release.ErrCASConflict) {

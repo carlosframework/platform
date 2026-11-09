@@ -210,7 +210,7 @@
 {{$delta := sub $billChecked $modelTotal}}
 <div rst-card class="co-table-wrap">
 <table co-table>
-  <tr><th>Bill service ({{$curBill.Month}}, {{$curBill.Source}})</th><th>USD</th><th>Counts as CARLOS</th></tr>
+  <tr><th>Bill service ({{$curBill.Month}}, {{$curBill.Source}}) {{index .Economics.BillBasisLabels $curBill.Month}}</th><th>USD</th><th>Counts as CARLOS</th></tr>
   {{range $svc, $amt := $curBill.Services}}
   <tr>
     <td>{{$svc}}</td>
@@ -221,23 +221,33 @@
   <tr><th>Bill total (counted)</th><th id="bill-total-checked">{{usd $billChecked}}</th><th></th></tr>
 </table>
 </div>
+{{with index .Economics.BillBasisHints $curBill.Month}}<p co-note>{{.}}</p>{{end}}
 <p>Delta, bill minus model: <strong id="breakdown-delta">{{usd $delta}}</strong></p>
 {{else}}
-<p co-note>No bill on file for {{periodMonth .Economics.Period}} — enter one manually.</p>
-<form rst-card co-pad co-knobs method="post" action="/fleet/economics/bill">
+<p co-note>{{printf "No AWS bill on file for %s yet. Enter it below." (periodMonth .Economics.Period)}}</p>
+<form rst-card co-pad co-billform method="post" action="/fleet/economics/bill">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
-  <div co-knob>
-    <label for="bill-month">Month</label>
-    <input rst-input type="text" id="bill-month" name="month" pattern="\d{4}-\d{2}" value="{{periodMonth .Economics.Period}}" required>
+  <div rst-field-row>
+    <div rst-field>
+      <label rst-field-label for="bill-month">Month</label>
+      <input rst-input type="text" id="bill-month" name="month" pattern="\d{4}-\d{2}" value="{{periodMonth .Economics.Period}}" size="8" required>
+    </div>
+    <div rst-field class="rst-grow">
+      <label rst-field-label for="bill-total">Total USD</label>
+      <input rst-input type="number" step="0.01" min="0" id="bill-total" name="total" required>
+    </div>
   </div>
-  <div co-knob>
-    <label for="bill-total">Total USD</label>
-    <input rst-input type="number" step="0.01" min="0" id="bill-total" name="total" required>
+  <div rst-field>
+    <label rst-field-label for="bill-basis">What this bill covers</label>
+    <select rst-input id="bill-basis" name="basis">
+      <option value="account"{{if eq .Economics.BillFormBasis "account"}} selected{{end}}>The whole account, which runs only CARLOS</option>
+      <option value="whole"{{if eq .Economics.BillFormBasis "whole"}} selected{{end}}>The whole account, CARLOS and other things</option>
+    </select>
   </div>
-  <div co-knob>
-    <label for="bill-lines">Services, one "Service=USD" per line</label>
+  <div rst-field>
+    <label rst-field-label for="bill-lines">Services, one "Service=USD" per line</label>
+    <textarea rst-textarea id="bill-lines" name="lines" rows="5" placeholder="EC2=120.50&#10;S3=42.10"></textarea>
   </div>
-  <p><textarea rst-textarea id="bill-lines" name="lines" rows="6" cols="48" placeholder="EC2=120.50&#10;S3=42.10"></textarea></p>
   <button rst-btn type="submit">Save bill</button>
 </form>
 {{end}}

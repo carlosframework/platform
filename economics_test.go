@@ -8,6 +8,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -94,7 +95,7 @@ func TestAPISessionEconomicsBillWireShape(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	res, err := newTestSession(ts.URL).economicsBill(context.Background(), "2026-08", 123.45, map[string]float64{"AmazonEC2": 55.0})
+	res, err := newTestSession(ts.URL).economicsBill(context.Background(), "2026-08", 123.45, map[string]float64{"AmazonEC2": 55.0}, "")
 	if err != nil {
 		t.Fatalf("economicsBill: %v", err)
 	}
@@ -115,6 +116,56 @@ func TestAPISessionEconomicsBillWireShape(t *testing.T) {
 	}
 }
 
+// TestAPISessionEconomicsBillBasisWireShape: a basis rides as "basis" in
+// the request and comes back in the echoed bill; no basis sends no key at
+// all, so an older console sees exactly the body it always did.
+func TestAPISessionEconomicsBillBasisWireShape(t *testing.T) {
+	for _, tc := range []struct {
+		basis string
+		want  string // substring the raw body must carry, "" for none
+	}{
+		{"account", `"basis":"account"`},
+		{"", ""},
+	} {
+		var raw []byte
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ = io.ReadAll(r.Body)
+			out := map[string]any{"month": "2026-08", "total_usd": 1, "source": "manual"}
+			if tc.basis != "" {
+				out["basis"] = tc.basis
+			}
+			json.NewEncoder(w).Encode(out)
+		}))
+		res, err := newTestSession(ts.URL).economicsBill(context.Background(), "2026-08", 1, nil, tc.basis)
+		ts.Close()
+		if err != nil {
+			t.Fatalf("economicsBill(basis %q): %v", tc.basis, err)
+		}
+		if tc.want != "" && !strings.Contains(string(raw), tc.want) {
+			t.Fatalf("basis %q: body %s, want %s", tc.basis, raw, tc.want)
+		}
+		if tc.want == "" && strings.Contains(string(raw), `"basis"`) {
+			t.Fatalf("no basis: body %s carries a basis key", raw)
+		}
+		if res.Basis != tc.basis {
+			t.Fatalf("result basis = %q, want %q", res.Basis, tc.basis)
+		}
+	}
+}
+
+func TestValidBillBasis(t *testing.T) {
+	for _, good := range []string{"", "account", "whole"} {
+		if err := validBillBasis(good); err != nil {
+			t.Errorf("validBillBasis(%q) = %v, want nil", good, err)
+		}
+	}
+	for _, bad := range []string{"tagged", "Account", "bogus", " whole"} {
+		if err := validBillBasis(bad); err == nil {
+			t.Errorf("validBillBasis(%q) = nil, want an error", bad)
+		}
+	}
+}
+
 // TestAPISessionEconomicsBillNotFoundNamesOperatorBit: handleAPIEconomicsBill
 // answers a non-operator's token with the same bare 404 an unknown route
 // gets — notFoundErr's own "-account and -app" text does not fit this
@@ -125,7 +176,7 @@ func TestAPISessionEconomicsBillNotFoundNamesOperatorBit(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	_, err := newTestSession(ts.URL).economicsBill(context.Background(), "2026-08", 1, nil)
+	_, err := newTestSession(ts.URL).economicsBill(context.Background(), "2026-08", 1, nil, "")
 	if err == nil {
 		t.Fatal("a 404 must error")
 	}
@@ -147,7 +198,7 @@ func TestAPISessionEconomicsBillServerErrorSurfacesVerbatim(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	_, err := newTestSession(ts.URL).economicsBill(context.Background(), "2026-08", 1, nil)
+	_, err := newTestSession(ts.URL).economicsBill(context.Background(), "2026-08", 1, nil, "")
 	if err == nil || !strings.Contains(err.Error(), "try again") {
 		t.Fatalf("economicsBill 409 = %v, want the console's own text", err)
 	}
@@ -205,6 +256,14 @@ func TestEconomicsVerbRefusals(t *testing.T) {
 		t.Fatalf("bill with no -total = %q, want the usage string", out)
 	}
 
+	out, err = run(nil, "economics", "bill", "-month", "2026-08", "-total", "1", "-basis", "tagged")
+	if err == nil {
+		t.Fatalf("bill with --basis tagged exited 0:\n%s", out)
+	}
+	if !strings.Contains(out, "basis must be account or whole") {
+		t.Fatalf("bill with --basis tagged = %q, want the basis refusal", out)
+	}
+
 	out, err = run(nil, "economics", "bill", "-month", "2026-8", "-total", "1")
 	if err == nil {
 		t.Fatalf("bill with a malformed --month exited 0:\n%s", out)
@@ -248,10 +307,15 @@ func TestEconomicsBillCLIHappyPath(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
+		var in struct {
+			Basis string `json:"basis"`
+		}
+		json.NewDecoder(r.Body).Decode(&in)
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{
 			"month": "2026-08", "total_usd": 123.45,
 			"services": map[string]float64{"AmazonEC2": 55.0}, "source": "manual",
+			"basis": in.Basis,
 		})
 	}))
 	defer ts.Close()
@@ -259,7 +323,7 @@ func TestEconomicsBillCLIHappyPath(t *testing.T) {
 	env := carlosTestEnv(t)
 	writeTestCredential(t, envSliceValue(env, "CARLOS_CREDENTIALS"), ts.URL)
 
-	cmd := exec.Command(bin, "economics", "bill", "-month", "2026-08", "-total", "123.45", "-line", "AmazonEC2=55.00")
+	cmd := exec.Command(bin, "economics", "bill", "-month", "2026-08", "-total", "123.45", "-line", "AmazonEC2=55.00", "-basis", "whole")
 	cmd.Env = env
 	cmd.Dir = scratch
 	out, err := cmd.CombinedOutput()
@@ -272,6 +336,9 @@ func TestEconomicsBillCLIHappyPath(t *testing.T) {
 	}
 	if !strings.Contains(got, "123.45") {
 		t.Fatalf("stdout = %q, want the total", got)
+	}
+	if !strings.Contains(got, "basis: whole\n") {
+		t.Fatalf("stdout = %q, want the stored basis line", got)
 	}
 }
 

@@ -949,3 +949,69 @@ func TestEconomicsAccountsPageTierFormOnlyForConsoleRows(t *testing.T) {
 		t.Fatalf("console-row account %q (untiered) row must still render the tier-set form:\n%s", fixtureAcct, fixtureRow)
 	}
 }
+
+// TestEconomicsPageShowsBillBasis: the bill table says what the AWS bill
+// covers, with the label after the heading's closing parenthesis. An
+// unstated bill on a console declared CARLOS-only reads "CARLOS only" with
+// no hint; under the zero scope it reads "not only CARLOS" and the hint says
+// how to declare the account. A bill stated as "whole" reads "not only
+// CARLOS" even on a CARLOS-only console, and its hint says it does not
+// count. The bill is this month's: the page reads bills against the real
+// clock (loadRecentBills), so a fixed month would fall off it.
+func TestEconomicsPageShowsBillBasis(t *testing.T) {
+	const (
+		c1 = "AWS, whole account: CARLOS only"
+		c2 = "AWS, whole account: not only CARLOS"
+		c3 = "This bill covers the whole AWS account, which may hold more than CARLOS. If the account runs only CARLOS, set CONSOLE_COST_ACCOUNT_CARLOS_ONLY=true on the console."
+		c7 = "This bill was entered as covering the whole AWS account, CARLOS and other things, so it does not count as CARLOS cost."
+	)
+	month := usage.MonthOf(time.Now().UTC())
+	for _, tc := range []struct {
+		name  string
+		scope CostScope
+		basis string
+		label string
+		hint  string // "" when the page shows none
+		deny  []string
+	}{
+		{"account", CostScope{AccountCarlosOnly: true}, economics.BasisUnstated, c1, "", []string{c2, c3, c7}},
+		{"zero", CostScope{}, economics.BasisUnstated, c2, c3, []string{c1, c7}},
+		{"whole under account", CostScope{AccountCarlosOnly: true}, economics.BasisWhole, c2, c7, []string{c1, c3}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newConsoleFixture(t)
+			fx.srv.cfg.CostScope = tc.scope
+			putStoreJSON(t, fx.rel, economics.BillKey(month), economics.Bill{
+				Schema: 1, Month: month, TotalUSD: 12, Basis: tc.basis,
+				Services: map[string]float64{"AmazonEC2": 12}, Source: economics.SourceCostExplorer,
+			})
+			c := signInPaul(t, fx)
+			if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+				t.Fatal(err)
+			}
+			status, _, body := get(t, c, fx.ts.URL+"/fleet/economics?period=mtd")
+			if status != 200 {
+				t.Fatalf("/fleet/economics = %d, want 200:\n%s", status, body)
+			}
+			heading := "Bill service (" + month + ", " + economics.SourceCostExplorer + ") " + tc.label + "</th>"
+			if !strings.Contains(body, heading) {
+				t.Fatalf("bill heading missing %q in:\n%s", heading, body)
+			}
+			if tc.hint != "" {
+				note := "<p co-note>" + tc.hint + "</p>"
+				i := strings.Index(body, note)
+				if i < 0 {
+					t.Fatalf("page missing hint %q in:\n%s", note, body)
+				}
+				if j := strings.Index(body, heading); i < strings.Index(body[j:], "</table>")+j {
+					t.Fatalf("hint %q is not under the bill table:\n%s", tc.hint, body)
+				}
+			}
+			for _, deny := range tc.deny {
+				if strings.Contains(body, deny) {
+					t.Fatalf("page shows %q, want it absent:\n%s", deny, body)
+				}
+			}
+		})
+	}
+}
