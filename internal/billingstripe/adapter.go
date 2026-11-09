@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -145,6 +146,11 @@ func liveOf(status string) bool {
 	}
 }
 
+// billableOf is whether Stripe counts a subscription in this status as
+// running and charging: active, or past due while it retries a renewal.
+// A trial, an incomplete first payment and every ended status are not.
+func billableOf(status string) bool { return status == "active" || status == "past_due" }
+
 // collectingOf is whether Stripe is still trying to collect money on a
 // subscription: it is past due, unpaid or incomplete (an open invoice it
 // retries or awaits), its latest invoice is open, or a charged change is
@@ -184,6 +190,12 @@ func (p *Provider) ParseEvent(raw []byte, header http.Header, now time.Time) (bi
 		if ev.Type == "checkout.session.completed" {
 			out.Kind = billing.EventCheckout
 		}
+	case "charge.succeeded", "charge.captured", "charge.refunded":
+		if err := json.Unmarshal(ev.Object, &obj); err != nil || !validID(obj.ID) {
+			return billing.Event{}, fmt.Errorf("%w: %s has no usable charge id", billing.ErrBadEvent, ev.Type)
+		}
+		out.Object = obj.ID
+		out.Kind = billing.EventPayment
 	case "invoice.paid", "invoice.payment_failed":
 		if err := json.Unmarshal(ev.Object, &obj); err != nil {
 			return billing.Event{}, fmt.Errorf("%w: %s object does not decode", billing.ErrBadEvent, ev.Type)
@@ -206,7 +218,11 @@ func notFound(err error) bool {
 	return errors.As(err, &e) && e.Code == CodeAPIError && e.HTTPStatus == http.StatusNotFound
 }
 
-// Subscription reads one subscription.
+// Subscription reads one subscription. Each discount's coupon is read
+// again on its own, as only that read carries the products the coupon is
+// limited to. A coupon read that fails leaves the yearly amount unknown and
+// is logged; the subscription read still succeeds, so entitlement never
+// waits on a coupon.
 func (p *Provider) Subscription(ctx context.Context, id string) (*billing.Subscription, error) {
 	s, date, err := p.client.getSubscription(ctx, id)
 	if notFound(err) {
@@ -215,11 +231,33 @@ func (p *Provider) Subscription(ctx context.Context, id string) (*billing.Subscr
 	if err != nil {
 		return nil, err
 	}
-	return subscriptionOf(s, date), nil
+	couponsRead := true
+	read := map[string]*Coupon{}
+	for i := range s.Discounts {
+		cid := s.Discounts[i].Coupon.ID
+		cp, ok := read[cid]
+		if !ok {
+			cp, err = p.client.GetCoupon(ctx, cid)
+			if err != nil {
+				log.Printf("billingstripe: subscription %s: reading coupon %q: %v; its yearly amount is unknown", s.ID, cid, err)
+				couponsRead = false
+				break
+			}
+			read[cid] = cp
+		}
+		s.Discounts[i].Coupon = *cp
+	}
+	out := subscriptionOf(s, date)
+	if !couponsRead {
+		out.Annual, out.AnnualKnown = 0, false
+	}
+	out.FreshRead = true
+	return out, nil
 }
 
 // subscriptionOf maps a Stripe subscription, read at provider time date,
-// onto the neutral one.
+// onto the neutral one. It is a mapping only: a write's answer goes through
+// it too, so it never sets FreshRead.
 func subscriptionOf(s *Subscription, date time.Time) *billing.Subscription {
 	out := &billing.Subscription{
 		ID:                s.ID,
@@ -228,6 +266,8 @@ func subscriptionOf(s *Subscription, date time.Time) *billing.Subscription {
 		ProviderStatus:    s.Status,
 		State:             stateOf(s.Status),
 		Live:              liveOf(s.Status),
+		Billable:          billableOf(s.Status),
+		RenewalFailing:    s.Status == "past_due",
 		Currency:          s.Currency,
 		LiveMode:          s.LiveMode,
 		PeriodEnd:         s.CurrentPeriodEnd,
@@ -241,6 +281,7 @@ func subscriptionOf(s *Subscription, date time.Time) *billing.Subscription {
 	for _, it := range s.Items {
 		out.Items = append(out.Items, billing.Item{ItemID: it.ID, PriceID: it.PriceID, Quantity: it.Quantity, Currency: it.PriceCurrency})
 	}
+	out.Annual, out.AnnualKnown = annualOf(s)
 	return out
 }
 

@@ -100,6 +100,28 @@ func TestBillingStateRoundTrips(t *testing.T) {
 	}
 }
 
+func TestBillingAccountAnnualRoundTrip(t *testing.T) {
+	st, ids := planStore(t, "bab")
+	if err := st.SetBillingCustomer(ids["bab"], "cus_1", billingNow); err != nil {
+		t.Fatal(err)
+	}
+	b, err := st.BillingAccount(ids["bab"])
+	if err != nil || b == nil || b.Annual != -1 || !b.FactsReadAt.IsZero() {
+		t.Fatalf("fresh row = %+v, %v; want Annual -1 and no facts read", b, err)
+	}
+	if b.Billable || b.RenewalFailing {
+		t.Fatalf("fresh row = %+v; want not billable, no failing renewal", b)
+	}
+	b.Annual, b.FactsReadAt, b.Billable, b.RenewalFailing = 2400, billingNow, true, true
+	if err := st.PutBillingState(*b); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.BillingAccount(ids["bab"])
+	if err != nil || got.Annual != 2400 || !got.FactsReadAt.Equal(billingNow) || !got.Billable || !got.RenewalFailing {
+		t.Fatalf("after put = %+v, %v; want Annual 2400 read at %v", got, err, billingNow)
+	}
+}
+
 func TestLiveBillingAccountsPagesAndSkipsDeleted(t *testing.T) {
 	st, ids := planStore(t, "bab", "bdk", "bdm")
 	for i, sqid := range []string{"bab", "bdk", "bdm"} {

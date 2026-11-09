@@ -19,3 +19,11 @@ const (
 	// Plans 6b draft (Task 14), for the house door.
 	billingCopyHouseNote = "say why with -note"
 )
+
+// Door errors for the payments door (apibilling.go). Approved by Paul,
+// 2026-11-09: docs/superpowers/plans/2026-11-09-billing-dashboard-1-copy.md
+// (BDC-30, BDC-31). Apply later edits through a copy pass, not by hand.
+const (
+	billingCopyMonth = "month must be YYYY-MM, for example 2026-11"
+	billingCopyKind  = "kind must be subscription, once_off, refund, fee or unmatched"
+)

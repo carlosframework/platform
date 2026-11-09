@@ -63,7 +63,9 @@ func liveState(s billing.State) bool { return s == billing.StatePaid || s == bil
 //     default plan, packs and team fields cleared.
 //
 // Every saved decision carries the read's provider facts (Live,
-// Collecting, PendingUpdate, PendingExpires).
+// Collecting, PendingUpdate, PendingExpires) and, from a fresh read only,
+// its yearly amount (-1 when the read could not tell); a write's answer
+// keeps the stored amount.
 func decideBilling(in billingInput) billingDecision {
 	sub, prev := in.Sub, in.Prev
 	if sub.LiveMode != in.LiveMode {
@@ -93,7 +95,14 @@ func decideBilling(in billingInput) billingDecision {
 	next.CancelAtPeriodEnd = sub.CancelAtPeriodEnd
 	// The provider facts of this read (plans 6b), whatever its state.
 	next.Live, next.Collecting = sub.Live, sub.Collecting
+	next.Billable, next.RenewalFailing = sub.Billable, sub.RenewalFailing
 	next.PendingUpdate, next.PendingExpires = sub.PendingUpdate, sub.PendingExpires
+	if sub.FreshRead {
+		next.Annual = -1
+		if sub.AnnualKnown {
+			next.Annual = sub.Annual
+		}
+	}
 	if other {
 		// A new subscription after the old one ended: nothing of the old
 		// period carries over, its seats included.
@@ -362,6 +371,9 @@ func (s *Server) applyBillingRead(ctx context.Context, acct *Account, prev *bill
 	var next *billingAccount
 	if d.Save {
 		d.Next.SyncedAt = now
+		if sub.FreshRead {
+			d.Next.FactsReadAt = now
+		}
 		next = &d.Next
 	}
 	_, owned, err := s.applyBillingPlan(ctx, acct, next, d.Plan, now)

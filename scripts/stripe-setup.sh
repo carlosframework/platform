@@ -110,6 +110,9 @@ readonly WEBHOOK_EVENTS=(
   customer.subscription.deleted
   invoice.paid
   invoice.payment_failed
+  charge.succeeded
+  charge.captured
+  charge.refunded
 )
 readonly WEBHOOK_PATH="/billing/webhook"
 
@@ -408,7 +411,7 @@ readonly WEBHOOK_PROBLEM='
   elif .livemode != '"$live"' then "not in '"$mode_word"' mode"
   elif .status != "enabled" then "not enabled"
   elif .api_version != $version then "its API version is not \($version)"
-  elif (.enabled_events | sort) != ($events | sort) then "its events are not the six the console reads"
+  elif (.enabled_events | sort) != ($events | sort) then "its events are not the nine the console reads"
   else "" end'
 
 # ---------------------------------------------------------------------------

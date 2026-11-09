@@ -51,7 +51,7 @@ var jobPassFuncs = map[string][]string{
 	"StartPlanGracePass": {"planGracePass", "planGraceAccountLocked", "notifyPlanOwners",
 		"convergeStoreDeny", "dropStaleLapseItem", "resumeStaleCapPause"},
 	"StartDomainPurchasePass": {"domainPurchasePass", "advancePurchase", "advancePurchaseStep", "advancePurchaseEffects", "reconcileRegisteringPurchase", "purchaseMutation", "purchaseCheckout", "purchaseCheckoutStep", "registerPurchase", "registeredPurchase", "failPurchase", "purchaseAlert", "purchaseOwnerNotice"},
-	"StartBillingSyncPass":    {"billingSyncPass", "billingDiscoveryPass", "discoverCustomer", "transitionAccountPlan"},
+	"StartBillingSyncPass":    {"billingSyncPass", "billingDiscoveryPass", "discoverCustomer", "transitionAccountPlan", "billingMoneyPass", "reconcilePayments", "recordCharge", "recordChargeMovements", "billingRatesPass", "billingSnapshotPass"},
 	"PublishPlansMarker":      {"publishPlansMarkerOnce"},
 	"StartRunSweep": {"runSweepPass", "sweepExpireQueued", "sweepLostRun", "sweepTerminalRun", "sweepOrphanRuns",
 		"orphanCandidates", "orphanConfirmed", "orphanRunEnd", "auditRunEnd",

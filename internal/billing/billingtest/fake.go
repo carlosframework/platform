@@ -115,6 +115,8 @@ type Fake struct {
 
 	// Subs is the provider's subscriptions by id. Reads return copies.
 	// Items seeded without an ItemID get a stable one when first served.
+	// Tests set every fact, Billable and RenewalFailing included; the Fake
+	// keeps them on its own transitions (a checkout runs, a cancel ends).
 	Subs map[string]*billing.Subscription
 	// Checkouts maps a checkout id to the subscription it made (6a's
 	// CheckoutSubscription); Sessions is consulted when absent.
@@ -141,11 +143,22 @@ type Fake struct {
 	Invoices        map[string]*Invoice
 	paymentSessions map[string]*paymentSession
 
+	// Movements is the provider's balance movements and Charges its
+	// charges with their refunds by charge id (see fake_money.go).
+	Movements []billing.Movement
+	Charges   map[string]billing.ChargeRecord
+	// MoneyErr fails only the two money reads (MoneyMovements and
+	// ChargePayments): a key without their permissions.
+	MoneyErr error
+	// ChargeErr fails ChargePayments for one charge only.
+	ChargeErr map[string]error
+
 	// CallsBy counts requests by method name: "Subscription",
 	// "CheckoutSubscription", "Check", "Send", "Checkout", "PortalURL",
 	// "ClockProbe", and one per list page under
 	// "LiveSubscriptions", "CustomerCheckouts", "RenewalInvoice" (invoice
-	// pages) and "RenewalInvoiceLines" (line pages). A request that fails
+	// pages), "RenewalInvoiceLines" (line pages) and "MoneyMovements".
+	// "ChargePayments" counts one each. A request that fails
 	// still counts; a CrashBeforeSend does not (nothing was sent).
 	CallsBy map[string]int
 	// Sent is every Prepared Send received, in order (not those stopped by
@@ -278,6 +291,9 @@ func (f *Fake) init() {
 	}
 	if f.Invoices == nil {
 		f.Invoices = map[string]*Invoice{}
+	}
+	if f.Charges == nil {
+		f.Charges = map[string]billing.ChargeRecord{}
 	}
 	if f.CallsBy == nil {
 		f.CallsBy = map[string]int{}
@@ -541,7 +557,7 @@ func (f *Fake) ParseEvent(raw []byte, header http.Header, _ time.Time) (billing.
 		return billing.Event{}, billing.ErrBadEvent
 	}
 	switch billing.EventKind(e.Kind) {
-	case billing.EventSubscription, billing.EventCheckout, billing.EventIgnored:
+	case billing.EventSubscription, billing.EventCheckout, billing.EventIgnored, billing.EventPayment:
 	default:
 		return billing.Event{}, billing.ErrBadEvent
 	}
@@ -583,6 +599,7 @@ func (f *Fake) Subscription(ctx context.Context, id string) (*billing.Subscripti
 	}
 	c := snapshot(s)
 	c.ProviderTime = d
+	c.FreshRead = true // a read, as the real adapter marks it; write answers stay false
 	return c, nil
 }
 
@@ -1339,6 +1356,7 @@ func (f *Fake) Renew(subscription string) error {
 	}
 	if s.CancelAtPeriodEnd {
 		s.Live, s.State, s.ProviderStatus = false, billing.StateEnded, "canceled"
+		s.Billable, s.RenewalFailing = false, false
 	} else {
 		old := s.PeriodEnd
 		s.PeriodEnd = old.AddDate(1, 0, 0)
@@ -1405,7 +1423,7 @@ func (f *Fake) CompleteCheckout(sessionID string) (string, error) {
 	}
 	sub := &billing.Subscription{
 		ID: f.nextID("sub"), Customer: s.Customer, Account: s.Request.AccountSqid, ProviderStatus: "active",
-		State: billing.StatePaid, Live: true, Currency: s.Request.Currency, PeriodEnd: f.ProviderClock.AddDate(1, 0, 0),
+		State: billing.StatePaid, Live: true, Billable: true, Currency: s.Request.Currency, PeriodEnd: f.ProviderClock.AddDate(1, 0, 0),
 		ItemsComplete: true,
 	}
 	for _, it := range s.Request.Items {

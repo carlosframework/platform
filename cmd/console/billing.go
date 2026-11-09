@@ -7,6 +7,7 @@ import (
 	"github.com/carlosframework/platform/internal/billing"
 	"github.com/carlosframework/platform/internal/billingstripe"
 	"github.com/carlosframework/platform/internal/console"
+	"github.com/carlosframework/platform/internal/fxrate"
 	"github.com/carlosframework/platform/internal/plans"
 )
 
@@ -98,5 +99,7 @@ func billingConfig(getenv func(string) string, cat *plans.Catalog) (*console.Bil
 	if err != nil {
 		return nil, billingConfigError("CARLOS_STRIPE_SECRET_KEY")
 	}
-	return &console.BillingConfig{LiveMode: live, Book: book, Prices: prices, Provider: provider, HouseCoupon: coupon}, nil
+	return &console.BillingConfig{LiveMode: live, Book: book, Prices: prices, Provider: provider, HouseCoupon: coupon,
+		Rates: fxrate.ECB{URL: fxrate.ECBDailyURL},
+	}, nil
 }

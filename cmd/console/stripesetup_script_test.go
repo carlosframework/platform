@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -369,6 +370,9 @@ func TestStripeSetupLiveApply(t *testing.T) {
 	if we := fw.Objects["webhook_endpoints"][0]; we["url"] != "https://console.example.com/billing/webhook" || we["api_version"] != "2025-02-24.acacia" {
 		t.Errorf("webhook endpoint %v at %v", we["url"], we["api_version"])
 	}
+	if got := fw.Objects["webhook_endpoints"][0]["enabled_events"]; !reflect.DeepEqual(got, webhookEvents) {
+		t.Errorf("webhook endpoint events %v, want %v", got, webhookEvents)
+	}
 	for _, want := range []string{"CARLOS_BILLING=live", `"2026-11-01-v1/pack/apps/gbp":"price_`, "rk_live_"} {
 		if !strings.Contains(stdout, want) {
 			t.Errorf("stdout lacks %q:\n%s", want, stdout)
@@ -538,14 +542,19 @@ func TestStripeSetupRefusesBashX(t *testing.T) {
 	}
 }
 
+// webhookEvents is every event the console's endpoint subscribes to, in
+// the script's order.
+var webhookEvents = []any{"checkout.session.completed", "customer.subscription.created", "customer.subscription.updated",
+	"customer.subscription.deleted", "invoice.paid", "invoice.payment_failed",
+	"charge.succeeded", "charge.captured", "charge.refunded"}
+
 // A Connect application's endpoint at the console's URL is not the
 // account's endpoint: it is ignored, and the account's own is made.
 func TestStripeSetupIgnoresConnectEndpoint(t *testing.T) {
 	w := newStripeWorld(t, sandboxAccount, false)
 	connect := map[string]any{"id": "we_Connect", "object": "webhook_endpoint", "livemode": false, "status": "enabled",
 		"application": "ca_Other", "url": "https://console.example.com/billing/webhook", "api_version": "2025-02-24.acacia",
-		"enabled_events": []any{"checkout.session.completed", "customer.subscription.created", "customer.subscription.updated",
-			"customer.subscription.deleted", "invoice.paid", "invoice.payment_failed"}}
+		"enabled_events": webhookEvents}
 	w.save(fakeStripeWorld{Account: sandboxAccount, Objects: map[string][]map[string]any{"webhook_endpoints": {connect}}})
 	if stdout, stderr, code := w.run(nil, "--apply"); code != 0 {
 		t.Fatalf("apply failed (%d):\n%s\n%s", code, stdout, stderr)

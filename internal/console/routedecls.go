@@ -932,6 +932,8 @@ var routeDecls = []routeDecl{
 	{Pattern: "GET /api/cli/accounts/{account}/plan", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIAccountPlanGet},
 	{Pattern: "POST /api/cli/accounts/{account}/plan", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIAccountPlanSet},
 	{Pattern: "GET /api/cli/billing/problems", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIBillingProblems},
+	{Pattern: "GET /api/cli/billing/revenue", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIBillingRevenue},
+	{Pattern: "GET /api/cli/billing/payments", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIBillingPayments},
 	{Pattern: "POST /api/cli/billing/problems/{id}/close", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIBillingProblemClose},
 	// Plans 6b (Task 14): an operator marks an account as a house account.
 	{Pattern: "POST /api/cli/billing/house", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIBillingHouse},

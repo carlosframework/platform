@@ -118,7 +118,9 @@ route GET /api/cli/apps/{account}/{app}/tags
 route GET /api/cli/apps/{account}/{app}/tags/{version}
 route GET /api/cli/apps/{account}/{app}/telemetry
 route GET /api/cli/apps/{account}/{app}/version-target
+route GET /api/cli/billing/payments
 route GET /api/cli/billing/problems
+route GET /api/cli/billing/revenue
 route GET /api/cli/fleets/{account}
 route GET /api/cli/fleets/{account}/{fleet}
 route GET /api/cli/services/{account}
