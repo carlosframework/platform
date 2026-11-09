@@ -628,8 +628,12 @@ func RouteFor(rec Record, dataDir, seed string, nested bool, policy *UpdatePolic
 		// flat in every release (design §8.2 step 1). A born-HA row is
 		// nested whatever nested says (#446): it wakes only nested (region
 		// HA P1a), and a fresh box mints before its first nested-default
-		// decision, so a flat mint could never wake on it.
-		if (nested || rec.HA || rec.Demo != nil) && rt.Hibernate {
+		// decision, so a flat mint could never wake on it. A row the
+		// replica assignment projects stateless (projectReplicaAssignment,
+		// above) is a platform-managed resident the tick starts, not an
+		// external process: it is nested on the same terms as a
+		// hibernating row.
+		if (nested || rec.HA || rec.Demo != nil) && (rt.Hibernate || rt.Stateless) {
 			rt.Socket = NestedSocket(rec.Host)
 			rt.DBPath = NestedDBPath(dataDir, rec.Host)
 		}

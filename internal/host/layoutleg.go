@@ -824,13 +824,18 @@ func mintLayoutIntent(ctx context.Context, store release.Store) (string, error) 
 
 // mintLayoutIntentWith is mintLayoutIntent with the box's own rows in hand
 // (nil: no registry to ask). With no intent recorded and the deployment's
-// default nested, the default's gate is asked; and when the gate has not
-// yet answered (the first reconcile after an agent restart runs before the
-// control service's first probe) a box whose registry already holds an
-// activator-managed row at the nested paths counts as nested for mints
-// all the same: the box has evidently moved, and a flat row minted beside
-// nested siblings is the exposure the default exists to end. The gate
-// still guards every wake, so a nested row minted this way waits for it.
+// default nested, the default's gate is asked. A box that could wake
+// nested (an activator armed, at or above the floor) whose gate has not
+// answered yet, or answers not ready, still mints nested: the first
+// reconcile after an agent restart runs before the control service's
+// first probe, and a box short of a mount is fixed, not downgraded. A new
+// tenant minted flat there would run with the agent's uid beside its
+// nested siblings, the exposure the default exists to end; minted nested
+// it waits, with the gate's reason in status, until the box is ready or
+// an operator records flat. The gate still guards every wake. A box that
+// can never wake nested (no activator, below the floor) mints flat, as
+// under CARLOS_LAYOUT_DEFAULT=flat, unless its registry already holds an
+// activator-managed row at the nested paths: the box has evidently moved.
 func mintLayoutIntentWith(ctx context.Context, store release.Store, routes func() ([]registry.Route, error)) (string, error) {
 	in, found, err := release.LoadLayoutIntent(ctx, store, BoxLabel())
 	switch {
@@ -841,13 +846,18 @@ func mintLayoutIntentWith(ctx context.Context, store release.Store, routes func(
 		if mode == release.LayoutModeNested {
 			return mode, nil
 		}
-		if def, invalid := layoutDefault(os.Getenv); def == release.LayoutModeNested && invalid == "" && routes != nil {
-			rows, err := routes()
-			if err != nil {
-				return "", fmt.Errorf("layout default: list routes: %w", err)
-			}
-			if nestedRowsPresent(rows) {
+		if def, invalid := layoutDefault(os.Getenv); def == release.LayoutModeNested && invalid == "" {
+			if layoutDefaultGate.Load() != nil && !release.BelowFloor(layoutBuild(), release.LayoutFloor) {
 				return release.LayoutModeNested, nil
+			}
+			if routes != nil {
+				rows, err := routes()
+				if err != nil {
+					return "", fmt.Errorf("layout default: list routes: %w", err)
+				}
+				if nestedRowsPresent(rows) {
+					return release.LayoutModeNested, nil
+				}
 			}
 		}
 		return release.LayoutModeNone, nil
@@ -855,4 +865,22 @@ func mintLayoutIntentWith(ctx context.Context, store release.Store, routes func(
 		return "", fmt.Errorf("layout intent %s names mode %q, which this binary does not know", in.ID, in.Mode)
 	}
 	return in.Mode, nil
+}
+
+// flatLayoutChosen reports whether this box runs flat on purpose: the
+// intent last converged or read at startup is a recorded flat, or no
+// recorded intent has been seen (none, which is also "" before the leg's
+// first read) and CARLOS_LAYOUT_DEFAULT=flat. Nested, none on a
+// nested-default deployment (a box that is not ready yet), an invalid
+// default and unreadable all answer false: a box that has not said flat
+// does not start a new resident flat (activator.ExecBackend.FlatLayoutChosen).
+func flatLayoutChosen() bool {
+	switch lastLayoutIntent() {
+	case release.LayoutModeFlat:
+		return true
+	case release.LayoutModeNone:
+		def, invalid := layoutDefault(os.Getenv)
+		return def == release.LayoutModeFlat && invalid == ""
+	}
+	return false
 }

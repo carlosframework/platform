@@ -252,6 +252,13 @@ type ExecBackend struct {
 	// gate (every unit test and any box that predates the check). Wired in
 	// production by Task 6.
 	NestedOK func() error
+	// FlatLayoutChosen reports whether this box chose the flat layout on
+	// purpose (a recorded flat intent, or CARLOS_LAYOUT_DEFAULT=flat): the
+	// one case a new always-on binary row at the flat paths may start as
+	// an exec child (residentLayoutRefusal). Nil, and every box that never
+	// said flat, refuses that start; the layout pass moves the row nested
+	// and it starts there. Wired by internal/host from the box's intent.
+	FlatLayoutChosen func() bool
 	// RootfsOK reports whether the control service's rootfs probe passed
 	// on this boot (GET /ready/rootfs). RootfsPlacement is
 	// host.RootfsPlacementAllowed with the box's facts: every rule a
@@ -2158,6 +2165,34 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 	return b.startChildAt(ctx, rt, rt.Socket, 0, "", "", cgroup.Limit{})
 }
 
+// residentLayoutRefusal refuses the flat exec child for a binary resident
+// (statelessResident: stateless, not hibernating, no runtime) that has
+// never served (no serving or good build), at the flat or foreign paths,
+// on a box that did not choose flat (FlatLayoutChosen). Such a row is a
+// new tenant whose stateless mark arrived after its mint (SeedStateless at
+// staging, or a replica assignment), so its paths were minted as an
+// unflagged socket route's; started flat it would run with the agent's
+// uid beside its nested siblings. Refused, it is asleep, so the layout pass
+// can move it nested without an awake grace, after which it starts as a
+// unit; that needs the row's database to exist on this box, so a row with
+// no database (or a foreign one) stays refused until an operator acts. A
+// resident that has served (every row that ran before this rule, and its
+// restarts) is not touched. It uses the existing maintenance-fence refusal,
+// marked launchRefused: the refusal is before any exec, so the Service
+// records "not started", not an uncertain stop that would defer the move.
+func (b *ExecBackend) residentLayoutRefusal(rt registry.Route, l Layout) error {
+	if !statelessResident(rt) || rt.ServingVersion != "" || rt.GoodVersion != "" {
+		return nil
+	}
+	if l != LayoutFlat && l != LayoutForeign {
+		return nil
+	}
+	if b.FlatLayoutChosen != nil && b.FlatLayoutChosen() {
+		return nil
+	}
+	return launchRefused{ErrFenced}
+}
+
 // StartGen is Start for generation n (zero-downtime spec §7.1). perGen false
 // is Start exactly: the canonical socket, the canonical control socket, the
 // same argv. perGen true binds the generation's own socket: GenSocketPath
@@ -2415,6 +2450,11 @@ func (b *ExecBackend) spawnChildFrom(ctx context.Context, rt registry.Route, soc
 	}
 	host := rt.Host
 	paths := b.pathsFor(rt)
+	// Every flat or foreign instance start reaches this function, including
+	// StartStaged. Refuse before preparing its files or executing its binary.
+	if err := b.residentLayoutRefusal(rt, paths.layout); err != nil {
+		return nil, "", err
+	}
 	dbPath := paths.dbPath
 	child, ownTier, err := b.placeFor(spawnInstance, n)
 	if err != nil {

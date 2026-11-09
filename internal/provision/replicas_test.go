@@ -2,6 +2,7 @@ package provision
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -441,6 +442,38 @@ func TestReplicaAssignmentAdmissionFromRecord(t *testing.T) {
 			}
 			if rt != nil && (rt.ReplicaRevision != rec.ReplicaAssignment.Revision || rt.Region != rec.Region || rt.ReplicaIncarnation == "") {
 				t.Fatalf("record binding lost: %+v", rt)
+			}
+		})
+	}
+}
+
+// A record whose replica assignment projects it stateless is a resident the
+// activator's tick starts, so on a nested box it is minted at the nested
+// paths exactly as a hibernating row is; on a flat box it stays flat.
+func TestReplicaResidentMintsNestedUnderANestedIntent(t *testing.T) {
+	for _, mode := range []string{release.LayoutModeNested, release.LayoutModeFlat} {
+		t.Run(mode, func(t *testing.T) {
+			s, rec, cfg := replicaReconcileFixture(t)
+			cfg.FleetBox = "a"
+			cfg.Layout = func(context.Context, release.Store) (string, error) { return mode, nil }
+			reg := regWith(t)
+			defer reg.Close()
+			if err := Reconcile(ctx, s, reg, cfg); err != nil {
+				t.Fatal(err)
+			}
+			got := *mustGet(t, reg, rec.Host)
+			if !got.Stateless || got.Hibernate {
+				t.Fatalf("minted row stateless %v hibernate %v, want a stateless resident", got.Stateless, got.Hibernate)
+			}
+			wantDB, wantSock := DefaultDBPath(cfg.DataDir, rec.Host), DefaultSocket(rec.Host)
+			if mode == release.LayoutModeNested {
+				wantDB, wantSock = NestedDBPath(cfg.DataDir, rec.Host), NestedSocket(rec.Host)
+			}
+			if got.DBPath != wantDB || got.Socket != wantSock {
+				t.Fatalf("%s box minted the resident at db %q socket %q, want %q, %q", mode, got.DBPath, got.Socket, wantDB, wantSock)
+			}
+			if NestedPaths(cfg.DataDir, got) != (mode == release.LayoutModeNested) {
+				t.Fatalf("NestedPaths = %v under %s", NestedPaths(cfg.DataDir, got), mode)
 			}
 		})
 	}

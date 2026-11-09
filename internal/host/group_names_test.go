@@ -440,12 +440,13 @@ var groupNameProducerInventory = map[string]string{
 	// Edge page cache slice 1: routeScope builds an in-memory upstream only to
 	// read the route's page scope (account, app, primary host). It publishes,
 	// registers and routes no name; no name class.
-	"../edge/pagecache.go:routeScope":                     "0d0ce1202034e50490832377c0d1568abaf1ee363d38b6763781906f8f1cf5ac",
-	"../edge/platformalias.go:PlatformAliasFold":          "a18e4963cf88320ef3fb94b666b02838dc12cc3e9b2df3f2cbe2576ca682735f",
-	"../edge/regional.go:*Edge.foldRegional":              "2c52d0d9147ab4b426649a78573a8550e0ba1073e2f5e5ef10e894f2570e9a8d",
-	"../provision/forward.go:forwardRowFor":               "e7294d6a3c96e51646257200f5cedb26aaf491afea23be3d943b3e3f742c4db4",
-	"../provision/reconcile.go:Reconcile":                 "b2bc85f6ea8218fe4114a2847c7f4b828daa28181562f104bd5023179c03b9d0",
-	"../provision/reconcile.go:RouteFor":                  "0a490d02aefdc829fe1b5bfd82314fd8984afbeceb01e31264920777203964f9",
+	"../edge/pagecache.go:routeScope":            "0d0ce1202034e50490832377c0d1568abaf1ee363d38b6763781906f8f1cf5ac",
+	"../edge/platformalias.go:PlatformAliasFold": "a18e4963cf88320ef3fb94b666b02838dc12cc3e9b2df3f2cbe2576ca682735f",
+	"../edge/regional.go:*Edge.foldRegional":     "2c52d0d9147ab4b426649a78573a8550e0ba1073e2f5e5ef10e894f2570e9a8d",
+	"../provision/forward.go:forwardRowFor":      "e7294d6a3c96e51646257200f5cedb26aaf491afea23be3d943b3e3f742c4db4",
+	"../provision/reconcile.go:Reconcile":        "b2bc85f6ea8218fe4114a2847c7f4b828daa28181562f104bd5023179c03b9d0",
+	// Resident replicas use nested local paths; exact-route names and owners do not change.
+	"../provision/reconcile.go:RouteFor":                  "f42827f4faca3572837e627a694c72928048e245573c50a75c357a44be28bb8d",
 	"../provision/reconcile.go:mintHeld":                  "9fe4ad876c727af36cc06bd0105baf344748c61e6f21ced48e5288a323851344",
 	"../provision/seedreconcile.go:purgeAbortedFromLocal": "889e93e6fbd74adf614ba184bcd2f554196eccc4506829c65326a3502e98d89a",
 	"../provision/seedrollback.go:removeOrphanedLocal":    "6dd05836ac1d346de23ad555d50bb6c8fcd574cf05b6dfbf916eb0b220d88586",

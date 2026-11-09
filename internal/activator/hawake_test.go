@@ -72,7 +72,9 @@ func haBackendEmptyIndex(t *testing.T, host string) (*ExecBackend, registry.Rout
 	// obligation store) go back as they were after the test (final review
 	// F5).
 	t.Cleanup(lease.ProcessStateForTest())
-	if err := lease.SetObligationDir(t.TempDir()); err != nil {
+	// Restart, not SetObligationDir (which merges): a prior fixture's
+	// pending obligation names another store and must not carry over.
+	if err := lease.RestartObligationsForTest(t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
 	lease.SetSelf(hafresh.Self{Ref: "a", IID: "i-a", Account: "111122223333", Region: "eu-west-1"})
@@ -352,6 +354,31 @@ func publishManifest(t *testing.T, b *ExecBackend, rt registry.Route, files map[
 	if _, err := p.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// A fresh HA fixture starts with no obligations: one still pending for an
+// earlier fixture's store is never retried against the new fixture's
+// independent S3 endpoint (it would fail NoSuchKey there).
+func TestHAFixtureIgnoresPriorFixtureObligation(t *testing.T) {
+	s, e := haServiceEntry(t, "shop.example.com")
+	s.unit.set(func(u *haUnit) { u.slicePop = false })
+	s.failMarkerPuts(1)
+	var oe *lease.ObligationError
+	if err := s.a.releaseHAClean(context.Background(), e); !errors.As(err, &oe) {
+		t.Fatalf("release: %v, want the persisted obligation", err)
+	}
+	if n := len(lease.PendingObligations()); n != 1 {
+		t.Fatalf("%d obligations pending, want the old store's one", n)
+	}
+	b, rt := haBackend(t, "shop.example.com")
+	if n := len(lease.PendingObligations()); n != 0 {
+		t.Fatalf("fresh fixture inherited %d obligations", n)
+	}
+	l, err := b.Acquire(context.Background(), rt)
+	if err != nil {
+		t.Fatalf("acquire against the fresh store: %v", err)
+	}
+	releaseHALease(t, l)
 }
 
 func releaseHALease(t *testing.T, l Lease) {

@@ -2,7 +2,6 @@ package host
 
 import (
 	"context"
-	"errors"
 	"log"
 	"os"
 	"path/filepath"
@@ -376,7 +375,7 @@ func TestLayoutLegIsQuietAboutKeptRootfsRows(t *testing.T) {
 }
 
 // TestMintEvidenceIgnoresRootfsRows (task 5 fix round 1): with no intent,
-// the nested default and its gate not yet passed, a binary row is minted
+// the nested default and no activator armed, a binary row is minted
 // flat unless a binary managed row already sits at the nested paths. A
 // resident or an unknown runtime there is no such proof: rootfs rows are
 // nested by construction. Not parallel: it sets env and the layout globals.
@@ -387,7 +386,10 @@ func TestMintEvidenceIgnoresRootfsRows(t *testing.T) {
 	t.Cleanup(func() { layoutBuild = prev })
 	layoutBuild = func() string { return "v0.25.0" }
 	t.Setenv("CARLOS_DATA_DIR", "/data")
-	armDefaultGate(t, errors.New("not yet run"))
+	// No activator armed: the one case the mint still asks the registry
+	// for a nested sibling (an armed box mints nested whatever the gate
+	// says, TestStartupAndMintReadTheDefault).
+	layoutDefaultGate.Store(nil)
 	ctx := context.Background()
 	s := release.NewDirStore(t.TempDir())
 	nested := func(host, runtime string, hib bool) registry.Route {
@@ -405,7 +407,7 @@ func TestMintEvidenceIgnoresRootfsRows(t *testing.T) {
 	} {
 		rows := func() ([]registry.Route, error) { return []registry.Route{c.rt}, nil }
 		if mode, err := mintLayoutIntentWith(ctx, s, rows); err != nil || mode != c.want {
-			t.Errorf("mint, gate not ready, only %s as evidence = %q, %v; want %q", name, mode, err, c.want)
+			t.Errorf("mint, no activator, only %s as evidence = %q, %v; want %q", name, mode, err, c.want)
 		}
 	}
 }

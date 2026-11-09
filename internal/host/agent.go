@@ -630,6 +630,9 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 			log.Printf("agent: %v (nested wakes and the layout pass refuse until the unit is fixed)", err)
 		}
 		eb.NestedOK = nestedGate(selfCheck, instancefs.MountNoSymfollow, eb.Control.Ready)
+		// A new always-on binary row at the flat paths starts as an exec
+		// child only on a box that chose flat (ExecBackend.FlatLayoutChosen).
+		eb.FlatLayoutChosen = flatLayoutChosen
 		// CARLOS_SWAP=overlap turns on generations (plan 1), and with them
 		// plan 3's Swap, before the Service exists, which reads the switch
 		// once in New. Plan 2's per-generation containment goes on with

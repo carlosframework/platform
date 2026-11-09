@@ -2087,6 +2087,7 @@ func (s *Server) geoipPass(ctx context.Context) {
 // ordering rule concerns account-existence leaks; a host-level redirect
 // reveals nothing).
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.browserSecurityHeaders(w.Header())
 	if s.redirects[normalizeHost(r.Host)] {
 		code := http.StatusMovedPermanently
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {

@@ -241,6 +241,7 @@ func TestStatelessEveryEnvironment(t *testing.T) {
 func TestStatelessBinaryArgumentsAtExec(t *testing.T) {
 	t.Run("flat", func(t *testing.T) {
 		b := testExecBackend(t)
+		b.FlatLayoutChosen = func() bool { return true }
 		b.RunDirOverride = t.TempDir()
 		host := "shop.example.com"
 		stageLive(t, b, host, "v1")
