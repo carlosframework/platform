@@ -43,6 +43,24 @@ func TestLiveOf(t *testing.T) {
 	}
 }
 
+// Billable is running and charging: a trial, an incomplete first payment
+// and every ended status are not. RenewalFailing is past due alone.
+func TestBillableAndRenewalFailing(t *testing.T) {
+	for status, want := range map[string][2]bool{
+		"active": {true, false}, "past_due": {true, true},
+		"trialing": {false, false}, "incomplete": {false, false}, "unpaid": {false, false},
+		"canceled": {false, false}, "incomplete_expired": {false, false}, "paused": {false, false}, "weird": {false, false},
+	} {
+		sub := subscriptionOf(&Subscription{ID: "sub_1", Status: status, Currency: "usd"}, time.Time{})
+		if got := [2]bool{sub.Billable, sub.RenewalFailing}; got != want {
+			t.Errorf("%q: Billable, RenewalFailing = %v, want %v", status, got, want)
+		}
+		if billableOf(status) != want[0] {
+			t.Errorf("billableOf(%q) = %v, want %v", status, !want[0], want[0])
+		}
+	}
+}
+
 func testProvider(t *testing.T, base string, live bool, secrets ...string) *Provider {
 	t.Helper()
 	key := "rk_test_abc"
@@ -121,7 +139,10 @@ func TestParseEventKinds(t *testing.T) {
 		{"invoice.paid", `{"id":"in_4","subscription":null}`, billing.EventIgnored, ""},
 		{"invoice.payment_failed", `{"id":"in_5"}`, billing.EventIgnored, ""},
 		{"checkout.session.completed", `{"id":"cs_1"}`, billing.EventCheckout, "cs_1"},
-		{"charge.refunded", `{"id":"ch_1"}`, billing.EventIgnored, ""},
+		{"charge.succeeded", `{"id":"ch_1","object":"charge"}`, billing.EventPayment, "ch_1"},
+		{"charge.captured", `{"id":"ch_2","object":"charge","invoice":"in_1"}`, billing.EventPayment, "ch_2"},
+		{"charge.refunded", `{"id":"py_3","object":"charge"}`, billing.EventPayment, "py_3"},
+		{"charge.failed", `{"id":"ch_4"}`, billing.EventIgnored, ""},
 	}
 	for _, tc := range cases {
 		raw, h := signedEvent(t, "whsec_primary", now, tc.typ, false, tc.object)
@@ -158,6 +179,12 @@ func TestParseEventKinds(t *testing.T) {
 		},
 		"subscription with no id": func() ([]byte, http.Header) {
 			return signedEvent(t, "whsec_primary", now, "customer.subscription.updated", false, `{"object":"subscription"}`)
+		},
+		"charge with a bad id": func() ([]byte, http.Header) {
+			return signedEvent(t, "whsec_primary", now, "charge.refunded", false, `{"id":"ch/1"}`)
+		},
+		"charge with no id": func() ([]byte, http.Header) {
+			return signedEvent(t, "whsec_primary", now, "charge.succeeded", false, `{"object":"charge"}`)
 		},
 		"checkout with a bad id": func() ([]byte, http.Header) {
 			return signedEvent(t, "whsec_primary", now, "checkout.session.completed", false, `{"id":"cs 1"}`)
@@ -203,8 +230,11 @@ func TestSubscriptionMapsFields(t *testing.T) {
 	want := billing.Subscription{
 		ID: "sub_1", Customer: "cus_1", Account: "bab", ProviderStatus: "past_due", State: billing.StatePaid, Live: true,
 		Currency: "usd", LiveMode: false, PeriodEnd: end, CancelAtPeriodEnd: true, ItemsComplete: true,
-		Items:      []billing.Item{{ItemID: "si_1", PriceID: "price_p", Quantity: 1, Currency: "usd"}, {ItemID: "si_2", PriceID: "price_a", Quantity: 3, Currency: "usd"}},
-		Collecting: true, // past due: still collecting
+		Items:          []billing.Item{{ItemID: "si_1", PriceID: "price_p", Quantity: 1, Currency: "usd"}, {ItemID: "si_2", PriceID: "price_a", Quantity: 3, Currency: "usd"}},
+		Collecting:     true, // past due: still collecting
+		Billable:       true, // past due: still running and charging
+		RenewalFailing: true, // past due: the renewal is failing
+		FreshRead:      true, // a read; the prices carry no unit_amount, so Annual is unknown
 	}
 	if sub.ProviderTime.IsZero() {
 		t.Error("ProviderTime not set from the response's Date")

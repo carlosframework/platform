@@ -154,7 +154,7 @@ var claimWorkerProbes = map[string]claimProbe{
 	"worker StartEconomicsPass": {
 		setup: func(t *testing.T, cx *claimCase) {
 			// The bill pull is the one stage that would reach AWS: a seam answers it.
-			cx.srv.ceCosts = func(context.Context, time.Time, time.Time) (map[string]float64, error) {
+			cx.srv.ceCosts = func(context.Context, ceQuery) (map[string]float64, error) {
 				return map[string]float64{"AmazonEC2": 1}, nil
 			}
 		},

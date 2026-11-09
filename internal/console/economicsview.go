@@ -98,6 +98,18 @@ type EconomicsView struct {
 	Names map[string]string
 	// Pool is this period's fleet-pool ledger (Task 5) — see PoolLedger.
 	Pool PoolLedger
+	// BillBasisLabels names what each bill in Bills covers, keyed by
+	// month (costBasisLabel of the bill's effective basis under the
+	// console's CostScope). BillBasisHints carries the one-line
+	// explanation for a bill whose cost does not count as CARLOS cost,
+	// keyed by month and absent when there is none. Both are shared,
+	// read-only, like Bills; see copyEconomicsView.
+	BillBasisLabels map[string]string
+	BillBasisHints  map[string]string
+	// BillFormBasis is the option the bill-entry form's "what this bill
+	// covers" select starts on: account when the console declares the AWS
+	// account CARLOS-only, otherwise whole.
+	BillFormBasis string
 }
 
 // PoolLedger is one period's fleet-pool revenue-sharing standing: how much
@@ -645,6 +657,20 @@ func (s *Server) buildEconomicsView(ctx context.Context, period string) (*Econom
 	if billsErr != nil {
 		return nil, fmt.Errorf("console: load economics: %w", billsErr)
 	}
+	billBasisLabels := make(map[string]string, len(bills))
+	billBasisHints := make(map[string]string, len(bills))
+	for _, b := range bills {
+		basis := effectiveBillBasis(b, s.cfg.CostScope)
+		billBasisLabels[b.Month] = costBasisLabel(basis, "")
+		if hint := costBasisHint(s.cfg.CostScope, basis, b.Month); hint != "" {
+			billBasisHints[b.Month] = hint
+		}
+	}
+
+	billFormBasis := economics.BasisWhole
+	if s.cfg.CostScope.AccountCarlosOnly {
+		billFormBasis = economics.BasisAccount
+	}
 
 	payload := economicsPayload{
 		Scenario:             sc,
@@ -682,6 +708,9 @@ func (s *Server) buildEconomicsView(ctx context.Context, period string) (*Econom
 		Tiers:           tiers,
 		Names:           names,
 		Pool:            pool,
+		BillBasisLabels: billBasisLabels,
+		BillBasisHints:  billBasisHints,
+		BillFormBasis:   billFormBasis,
 	}, nil
 }
 

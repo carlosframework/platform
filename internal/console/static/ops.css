@@ -205,8 +205,8 @@
    economics knob drawer's parts. */
 [co-h3] { font-size: var(--rst-fs-base); margin: var(--rst-sp-5) 0 var(--rst-sp-2); }
 
-/* The economics knob drawer and the bill form: one row per number, its
-   label then its control. The drawer is a card that opens. */
+/* The economics knob drawer: one row per number, its label then its
+   control. The drawer is a card that opens. */
 [co-knobs] > summary { cursor: pointer; font-weight: 600; }
 [co-knobs] > summary + * { margin-block-start: var(--rst-sp-4); }
 [co-knob] { align-items: center; display: flex; flex-wrap: wrap; gap: var(--rst-sp-2) var(--rst-sp-3); margin: 0 0 var(--rst-sp-2); }
@@ -215,6 +215,10 @@
 [co-knobs] input[type=range] { inline-size: 12rem; }
 [co-knobs] [rst-textarea] { max-inline-size: 32rem; }
 [co-knobs] .co-table-wrap { border: 1px solid var(--rst-line); border-radius: var(--rst-radius-sm); }
+
+/* The economics bill-entry form: Rastrillo fields, kept to a readable
+   width. */
+[co-billform] { max-inline-size: 34rem; }
 
 /* The economics accounts page's tier form, under the tier's pill. */
 [co-tier] { align-items: center; display: flex; flex-wrap: wrap; gap: var(--rst-sp-2); margin-block-start: var(--rst-sp-2); }

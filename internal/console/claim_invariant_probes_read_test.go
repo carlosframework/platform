@@ -357,6 +357,8 @@ var claimReadProbes = map[string]claimProbe{
 	"route GET /api/cli/accounts/{account}/plan": claimAPIRead(func(t *testing.T, cx *claimCase) { cx.srv.cfg.PlanCatalog = examplePlanCatalog(t) },
 		"/api/cli/accounts/bab/plan", `"plan":"free"`),
 	"route GET /api/cli/billing/problems":         claimAPIRead(claimBillingProblemWorld, "/api/cli/billing/problems", `"reason":"unrecognised"`),
+	"route GET /api/cli/billing/revenue":          claimAPIRead(claimBillingWorld, "/api/cli/billing/revenue", `"accounts":`, `"arr":`),
+	"route GET /api/cli/billing/payments":         claimAPIRead(claimBillingWorld, "/api/cli/billing/payments", `"available":`, `"test_mode":`),
 	"route GET /api/cli/fleets/{account}/{fleet}": claimAPIRead(claimWorldFleet, "/api/cli/fleets/bab/pi", `"name":"pi"`),
 	"route GET /api/cli/system/managed-fleets":    claimAPIRead(nil, "/api/cli/system/managed-fleets", `"enabled":false`),
 	"route GET /api/cli/system/antivirus":         claimAPIRead(nil, "/api/cli/system/antivirus", `"wired":true`),

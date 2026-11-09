@@ -50,13 +50,19 @@ type Subscription struct {
 	// trialing, past due, incomplete, unpaid). An unpaid subscription has
 	// lost paid limits (State ended) but is still live, so a billing problem
 	// on it cannot be closed until it is cancelled at the provider.
-	Live              bool
-	Currency          string
-	LiveMode          bool
-	PeriodEnd         time.Time
-	CancelAtPeriodEnd bool
-	Items             []Item
-	ItemsComplete     bool // false when the provider said there are more items than it sent
+	Live bool
+	// Billable is the provider counting the subscription as running and
+	// charging (the billing dashboard's paying, with a payment received):
+	// not a trial, not waiting for its first payment, not ended.
+	// RenewalFailing is a renewal charge failing while the provider
+	// retries; the subscription stays Billable meanwhile.
+	Billable, RenewalFailing bool
+	Currency                 string
+	LiveMode                 bool
+	PeriodEnd                time.Time
+	CancelAtPeriodEnd        bool
+	Items                    []Item
+	ItemsComplete            bool // false when the provider said there are more items than it sent
 	// PendingUpdate is a charged change waiting for its payment (provider
 	// fact 8): its items are not applied, and it is dropped at
 	// PendingExpires unless paid first.
@@ -68,6 +74,14 @@ type Subscription struct {
 	// ProviderTime is the read's Date header; zero when the response had
 	// none.
 	ProviderTime time.Time
+	// Annual is what the next year will charge: after discounts, before
+	// tax, in minor units of Currency. AnnualKnown is false when the
+	// adapter could not tell, and Annual is then 0.
+	Annual      int64
+	AnnualKnown bool
+	// FreshRead is true only on a Provider.Subscription read. A write's
+	// answer leaves it false, and the sync then keeps the stored Annual.
+	FreshRead bool
 }
 
 // Renewing is a live subscription that will renew at its period end.
@@ -80,13 +94,16 @@ const (
 	EventSubscription EventKind = "subscription"
 	EventCheckout     EventKind = "checkout"
 	EventIgnored      EventKind = "ignored"
+	// EventPayment says money moved on a charge: Event.Object is the
+	// charge id.
+	EventPayment EventKind = "payment"
 )
 
 // Event is a verified provider event, reduced to what to read next.
 type Event struct {
 	ID       string
 	Kind     EventKind
-	Object   string // the subscription or checkout id
+	Object   string // the subscription, checkout or charge id
 	LiveMode bool
 }
 
@@ -352,6 +369,14 @@ type Provider interface {
 	// ClockProbe is one cheap read whose only purpose is the response's
 	// Date header, observed into ctx's ClockRecorder.
 	ClockProbe(ctx context.Context) error
+
+	// MoneyMovements is every balance movement created in [from, to),
+	// oldest first. Exhaustive: ErrIncomplete past MaxListPages pages.
+	MoneyMovements(ctx context.Context, from, to time.Time) ([]Movement, error)
+	// ChargePayments reads a charge and its refunds: one Payment per
+	// balance movement they made. ErrNotFound when the provider has no
+	// such charge; Captured false, and nothing else, when no money moved.
+	ChargePayments(ctx context.Context, charge string) (ChargeRecord, error)
 }
 
 // FindItem is the subscription's item whose price is for kind and name

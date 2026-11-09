@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/carlosframework/platform/internal/billing"
 )
@@ -175,5 +176,57 @@ func TestStaleEventAppliesTheFreshRead(t *testing.T) {
 	}
 	if b, _ := bf.st.BillingAccount(bf.acct.ID); b.State != billing.StateEnded {
 		t.Errorf("billing state = %q", b.State)
+	}
+}
+
+func TestWebhookPaymentEventRecords(t *testing.T) {
+	bf := newBillingFixture(t)
+	bf.ready(t)
+	bf.seedCharge("ch_1", billingNow.Add(-time.Minute), 1200)
+	if got := billingDeliver(t, bf.consoleFixture, "payment", "ch_1", false); got != http.StatusNoContent {
+		t.Fatalf("payment event: %d, want 204", got)
+	}
+	r, ok := paymentRows(t, bf.st)["mv_ch_1"]
+	if !ok || r.AccountID != bf.acct.ID {
+		t.Fatalf("row = %+v, %v; want the charge on the account", r, ok)
+	}
+	// A charge the provider does not have: nothing to record.
+	if got := billingDeliver(t, bf.consoleFixture, "payment", "ch_none", false); got != http.StatusNoContent {
+		t.Fatalf("unknown charge: %d, want 204", got)
+	}
+}
+
+func TestWebhookPaymentEventTransient(t *testing.T) {
+	bf := newBillingFixture(t)
+	bf.ready(t)
+	bf.seedCharge("ch_1", billingNow.Add(-time.Minute), 1200)
+	bf.fake.Lock()
+	bf.fake.Err = errors.New("timeout")
+	bf.fake.Unlock()
+	if got := billingDeliver(t, bf.consoleFixture, "payment", "ch_1", false); got != http.StatusServiceUnavailable {
+		t.Fatalf("transient: %d, want 503", got)
+	}
+	if rows := paymentRows(t, bf.st); len(rows) != 0 {
+		t.Fatalf("rows = %v; want none", rows)
+	}
+}
+
+func TestWebhookThenReconcileOneRow(t *testing.T) {
+	bf := newBillingFixture(t)
+	bf.ready(t)
+	now := billingNow
+	bf.seedCharge("ch_1", now.Add(-30*time.Minute), 1200)
+	if got := billingDeliver(t, bf.consoleFixture, "payment", "ch_1", false); got != http.StatusNoContent {
+		t.Fatalf("payment event: %d, want 204", got)
+	}
+	setCursor(t, bf.st, now.Add(-2*time.Hour))
+	if err := bf.srv.reconcilePayments(context.Background(), now); err != nil {
+		t.Fatal(err)
+	}
+	if rows := paymentRows(t, bf.st); len(rows) != 1 {
+		t.Fatalf("rows = %v; want one", rows)
+	}
+	if n := bf.chargeReads(); n != 1 {
+		t.Fatalf("charge read %d times; the reconcile should skip a recorded movement", n)
 	}
 }

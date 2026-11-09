@@ -936,9 +936,10 @@ func TestCollectingOf(t *testing.T) {
 			t.Errorf("collectingOf(%q, %q, %v) = %v, want %v", tc.status, tc.invoice, tc.pending, got, tc.want)
 		}
 	}
-	// End to end: the read expands latest_invoice and maps pending_update.
+	// End to end: the read expands latest_invoice and discounts, and maps
+	// pending_update.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("expand[]") != "latest_invoice" {
+		if got := r.URL.Query()["expand[]"]; len(got) != 2 || got[0] != "latest_invoice" || got[1] != "discounts" {
 			t.Errorf("read query %q", r.URL.RawQuery)
 		}
 		fmt.Fprint(w, `{"id":"sub_1","customer":"cus_1","status":"active","livemode":false,"currency":"usd",

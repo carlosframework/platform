@@ -144,6 +144,14 @@ func (s *Store) migrateBilling6b() error {
 		`customer_attempt INTEGER NOT NULL DEFAULT 0`,
 		`customer_prepared BLOB`,
 		`customer_first_sent_at INTEGER NOT NULL DEFAULT 0`,
+		// The billing dashboard: the subscription's yearly amount (-1
+		// unknown) and when a subscription read last succeeded.
+		`annual_amount INTEGER NOT NULL DEFAULT -1`,
+		`facts_read_at INTEGER NOT NULL DEFAULT 0`,
+		// The provider's neutral running facts (billing.Subscription):
+		// counted as running and charging, and a renewal failing.
+		`billable INTEGER NOT NULL DEFAULT 0`,
+		`renewal_failing INTEGER NOT NULL DEFAULT 0`,
 	} {
 		if _, err := s.db.Exec(`ALTER TABLE billing_accounts ADD COLUMN ` + col); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
@@ -249,7 +257,7 @@ CREATE INDEX IF NOT EXISTS billing_operations_invite ON billing_operations(invit
 	if _, err := s.db.Exec(`ALTER TABLE billing_operations ADD COLUMN start_quantity INTEGER NOT NULL DEFAULT -1`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 		return err
 	}
-	return nil
+	return s.migrateBillingMoney()
 }
 
 // billingAccount is one account's billing state.
@@ -287,6 +295,17 @@ type billingAccount struct {
 	CustomerAttempt     int
 	CustomerPrepared    *billing.Prepared
 	CustomerFirstSentAt time.Time
+
+	// The billing dashboard. Annual is what the subscription will charge
+	// for its next year, after discounts and before tax, in minor units of
+	// Currency; -1 when unknown. FactsReadAt is when a subscription read
+	// last succeeded and was saved: a write's answer, a failed read and a
+	// read that opened a problem instead leave it.
+	Annual      int64
+	FactsReadAt time.Time
+	// Billable and RenewalFailing are the last read's
+	// billing.Subscription facts of the same names.
+	Billable, RenewalFailing bool
 }
 
 // billingRenewing is a subscription the provider will charge again at its
@@ -297,18 +316,20 @@ func billingRenewing(b *billingAccount) bool { return b.Live && !b.CancelAtPerio
 const billingAccountColumns = `b.account_id, b.customer, b.subscription, b.provider_status, b.state, b.book, b.currency,
  b.period_end, b.cancel_at_period_end, b.paid_packs, b.paid_period_end, b.synced_at,
  b.plan, b.seats, b.paid_seats, b.live, b.collecting, b.pending_update, b.pending_expires,
- b.seats_checked_at, b.seat_drift_at, b.seat_drift_members, b.customer_attempt, b.customer_prepared, b.customer_first_sent_at`
+ b.seats_checked_at, b.seat_drift_at, b.seat_drift_members, b.customer_attempt, b.customer_prepared, b.customer_first_sent_at,
+ b.annual_amount, b.facts_read_at, b.billable, b.renewal_failing`
 
 func scanBillingAccount(sc interface{ Scan(...any) error }) (*billingAccount, error) {
 	var b billingAccount
 	var state, packs string
-	var periodEnd, paidEnd, synced, pendingExpires, checked, drift, firstSent int64
-	var cancel, live, collecting, pending int
+	var periodEnd, paidEnd, synced, pendingExpires, checked, drift, firstSent, factsRead int64
+	var cancel, live, collecting, pending, billable, failing int
 	var prepared []byte
 	if err := sc.Scan(&b.AccountID, &b.Customer, &b.Subscription, &b.ProviderStatus, &state, &b.Book, &b.Currency,
 		&periodEnd, &cancel, &packs, &paidEnd, &synced,
 		&b.Plan, &b.Seats, &b.PaidSeats, &live, &collecting, &pending, &pendingExpires,
-		&checked, &drift, &b.SeatDriftMembers, &b.CustomerAttempt, &prepared, &firstSent); err != nil {
+		&checked, &drift, &b.SeatDriftMembers, &b.CustomerAttempt, &prepared, &firstSent,
+		&b.Annual, &factsRead, &billable, &failing); err != nil {
 		return nil, err
 	}
 	b.State = billing.State(state)
@@ -316,7 +337,8 @@ func scanBillingAccount(sc interface{ Scan(...any) error }) (*billingAccount, er
 	b.CancelAtPeriodEnd = cancel != 0
 	b.Live, b.Collecting, b.PendingUpdate = live != 0, collecting != 0, pending != 0
 	b.PendingExpires, b.SeatsCheckedAt, b.SeatDriftAt = timeOrZero(pendingExpires), timeOrZero(checked), timeOrZero(drift)
-	b.CustomerFirstSentAt = timeOrZero(firstSent)
+	b.CustomerFirstSentAt, b.FactsReadAt = timeOrZero(firstSent), timeOrZero(factsRead)
+	b.Billable, b.RenewalFailing = billable != 0, failing != 0
 	if err := json.Unmarshal([]byte(packs), &b.PaidPacks); err != nil {
 		return nil, err
 	}
@@ -440,8 +462,9 @@ func putBillingState(e sqlExecer, b billingAccount) error {
 	_, err = e.Exec(`INSERT INTO billing_accounts
  (account_id, subscription, provider_status, state, book, currency, period_end, cancel_at_period_end, paid_packs, paid_period_end, synced_at,
   plan, seats, paid_seats, live, collecting, pending_update, pending_expires,
-  seats_checked_at, seat_drift_at, seat_drift_members, customer_attempt, customer_prepared, customer_first_sent_at)
- VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  seats_checked_at, seat_drift_at, seat_drift_members, customer_attempt, customer_prepared, customer_first_sent_at,
+  annual_amount, facts_read_at, billable, renewal_failing)
+ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
  ON CONFLICT(account_id) DO UPDATE SET subscription = excluded.subscription, provider_status = excluded.provider_status,
   state = excluded.state, book = excluded.book, currency = excluded.currency, period_end = excluded.period_end,
   cancel_at_period_end = excluded.cancel_at_period_end, paid_packs = excluded.paid_packs,
@@ -450,12 +473,15 @@ func putBillingState(e sqlExecer, b billingAccount) error {
   collecting = excluded.collecting, pending_update = excluded.pending_update, pending_expires = excluded.pending_expires,
   seats_checked_at = excluded.seats_checked_at, seat_drift_at = excluded.seat_drift_at,
   seat_drift_members = excluded.seat_drift_members, customer_attempt = excluded.customer_attempt,
-  customer_prepared = excluded.customer_prepared, customer_first_sent_at = excluded.customer_first_sent_at`,
+  customer_prepared = excluded.customer_prepared, customer_first_sent_at = excluded.customer_first_sent_at,
+  annual_amount = excluded.annual_amount, facts_read_at = excluded.facts_read_at,
+  billable = excluded.billable, renewal_failing = excluded.renewal_failing`,
 		b.AccountID, b.Subscription, b.ProviderStatus, string(b.State), b.Book, b.Currency, unixOrZero(b.PeriodEnd),
 		boolInt(b.CancelAtPeriodEnd), packs, unixOrZero(b.PaidPeriodEnd), unixOrZero(b.SyncedAt),
 		b.Plan, b.Seats, b.PaidSeats, boolInt(b.Live), boolInt(b.Collecting), boolInt(b.PendingUpdate), unixOrZero(b.PendingExpires),
 		unixOrZero(b.SeatsCheckedAt), unixOrZero(b.SeatDriftAt), b.SeatDriftMembers, b.CustomerAttempt, prepared,
-		unixOrZero(b.CustomerFirstSentAt))
+		unixOrZero(b.CustomerFirstSentAt), b.Annual, unixOrZero(b.FactsReadAt),
+		boolInt(b.Billable), boolInt(b.RenewalFailing))
 	return err
 }
 

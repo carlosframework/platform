@@ -1,0 +1,7 @@
+# Billing dashboard Plan 3 (branch billing-dash-3-cost). One line per changed root-read unit: <file>:<unit><TAB><what changed>.
+# Task 1 changes no unit; it re-pins the internal/economics envelope only, which census-propose takes without a claim. The brief's claim, kept here for the reviewer:
+# internal/economics/bill.go:Bill: one additive string field and two consts; no read added
+# Task 4 changes no unit; it re-pins the root (.) envelope only. The brief's claims, kept here for the reviewer:
+# economics.go:economicsBill: request gains optional basis; no read added
+# economics.go:runEconomicsBill: request gains optional basis; no read added
+# economics.go:economicsBillResult: request gains optional basis; no read added

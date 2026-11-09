@@ -483,6 +483,10 @@ func serve() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	costScope, err := costScopeFromEnv(os.Getenv)
+	if err != nil {
+		log.Fatal(err)
+	}
 	cfg := console.Config{
 		DemoAlerts:    demoAlerts,
 		DemoAPIOrigin: os.Getenv("CONSOLE_DEMO_API_ORIGIN"),
@@ -505,6 +509,9 @@ func serve() {
 		// The deployment's AWS account id, the trust anchor of the Phase 1
 		// move door's box identity check (unset: no box verifies).
 		AWSAccount: strings.TrimSpace(os.Getenv("CARLOS_AWS_ACCOUNT")),
+		// What the operator declares that AWS account holds: the bill pull
+		// stamps each bill's basis from it.
+		CostScope:  costScope,
 		AppRegions: appRegionsSwitch(os.Getenv("CONSOLE_APP_REGIONS")),
 		// Region HA P1a: hosts created in these regions are born HA.
 		HARegions:           haRegionsList(os.Getenv("CONSOLE_HA_REGIONS")),

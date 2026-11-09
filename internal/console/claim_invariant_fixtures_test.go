@@ -898,6 +898,8 @@ var claimFixtures = map[string]claimFixture{
 	"route GET /api/cli/store/approvals":                     claimRead("operator entitlement queue"),
 	"route GET /api/cli/accounts/{account}/plan":             claimRead("operator view of an account's plan and limits"),
 	"route GET /api/cli/billing/problems":                    claimRead("operator view of billing problems; names no app"),
+	"route GET /api/cli/billing/revenue":                     claimRead("operator view of billing revenue; names no app"),
+	"route GET /api/cli/billing/payments":                    claimRead("operator view of billing payments; names no app"),
 	"route GET /api/cli/fleets/{account}/{fleet}":            claimRead("reads the owned fleet and its boxes; writes nothing"),
 	"route GET /api/cli/system/managed-fleets":               claimRead("reads operator managed fleet configuration; writes nothing"),
 	"route PUT /api/cli/system/managed-fleets":               claimNonApp("operator configuration at system/managed-fleets.json; no app record write"),

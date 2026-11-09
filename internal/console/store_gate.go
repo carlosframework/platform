@@ -285,6 +285,13 @@ var claimSQLTables = map[string]claimSQLTable{
 	"managed_fleet_storage":    {NonApp: "fleet storage and sealed credentials; no app identity"},
 	"billing_operations":       {NonApp: "an account's billing operations, each one prepared provider request and its outcome, keyed by subscription; names no app"},
 
+	// The billing dashboard's money record (billingpayments_store.go).
+	"billing_payments":       {NonApp: "money received, refunded or kept as fees, one row per provider balance movement, with the account; names no app"},
+	"billing_payment_cursor": {NonApp: "how far the payment reconcile has read; names no app"},
+	"billing_eur_rates":      {NonApp: "daily euro reference rates; names no app"},
+	"billing_arr_daily":      {NonApp: "daily recurring revenue totals; names no app"},
+	"billing_account_daily":  {NonApp: "each account's yearly amount per day; names no app"},
+
 	"managed_fleet_delivered_keys": {NonApp: "fleet access key IDs ever delivered to boxes; no app identity"},
 
 	// The alert engine's tables (alertstore.go). A scope is "fleet" or an

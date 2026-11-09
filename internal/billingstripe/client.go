@@ -76,7 +76,13 @@ type Error struct {
 	// earlier request under the same idempotency key (its
 	// Idempotent-Replayed header), and ran nothing now.
 	Replayed bool
+	// Cause is why a CodeDecodeError was refused, when the decoder said:
+	// a list object that did not decode, naming what it was.
+	Cause error
 }
+
+// Unwrap is the decode refusal's cause, nil when there is none.
+func (e *Error) Unwrap() error { return e.Cause }
 
 // RefusedParam reports whether Stripe refused the request outright as
 // invalid because of the named parameter. Such a request was not executed.
@@ -94,6 +100,9 @@ func (e *Error) Error() string {
 	}
 	if e.StripeCode != "" {
 		parts = append(parts, "stripe_code="+e.StripeCode)
+	}
+	if e.Cause != nil {
+		parts = append(parts, "cause="+e.Cause.Error())
 	}
 	return strings.Join(parts, " ")
 }
@@ -463,15 +472,28 @@ type SubscriptionItem struct {
 	// PriceCurrency is the currency of the item's price, lower case, as
 	// Stripe reports it ("" when the response carried none).
 	PriceCurrency string
+	// UnitAmount is the price's unit_amount, nil when the response carried
+	// none (a tiered or decimal price).
+	UnitAmount *int64
+	// HasDiscounts is the item carrying discounts of its own.
+	HasDiscounts bool
+	// Interval is the price's recurring interval ("year", "month", ...),
+	// "" when the response carried none.
+	Interval string
 }
 
 func (it *SubscriptionItem) UnmarshalJSON(b []byte) error {
 	var raw struct {
-		ID       string `json:"id"`
-		Quantity int64  `json:"quantity"`
-		Price    struct {
-			ID       string `json:"id"`
-			Currency string `json:"currency"`
+		ID        string            `json:"id"`
+		Quantity  int64             `json:"quantity"`
+		Discounts []json.RawMessage `json:"discounts"`
+		Price     struct {
+			ID         string `json:"id"`
+			Currency   string `json:"currency"`
+			UnitAmount *int64 `json:"unit_amount"`
+			Recurring  *struct {
+				Interval string `json:"interval"`
+			} `json:"recurring"`
 		} `json:"price"`
 	}
 	if err := json.Unmarshal(b, &raw); err != nil {
@@ -481,6 +503,56 @@ func (it *SubscriptionItem) UnmarshalJSON(b []byte) error {
 	it.Quantity = raw.Quantity
 	it.PriceID = raw.Price.ID
 	it.PriceCurrency = raw.Price.Currency
+	it.UnitAmount = raw.Price.UnitAmount
+	it.HasDiscounts = len(raw.Discounts) > 0
+	it.Interval = ""
+	if raw.Price.Recurring != nil {
+		it.Interval = raw.Price.Recurring.Interval
+	}
+	return nil
+}
+
+// Discount is one discount on a subscription: its coupon and when it stops
+// applying (zero End: it has no end).
+type Discount struct {
+	Coupon Coupon
+	End    time.Time
+}
+
+// UnmarshalJSON decodes an expanded discount or a bare discount id. A bare
+// id, or a coupon that does not decode, leaves a Coupon with no amount:
+// whatever reads it cannot tell what it takes off, and must say so rather
+// than fail the subscription it came with.
+func (d *Discount) UnmarshalJSON(b []byte) error {
+	var v idOrExpanded
+	if err := json.Unmarshal(b, &v); err != nil {
+		return err
+	}
+	*d = Discount{}
+	if v.Object == nil {
+		return nil
+	}
+	var raw struct {
+		Coupon json.RawMessage `json:"coupon"`
+		End    *int64          `json:"end"`
+	}
+	if err := json.Unmarshal(v.Object, &raw); err != nil {
+		return err
+	}
+	if raw.End != nil && *raw.End > 0 {
+		d.End = time.Unix(*raw.End, 0).UTC()
+	}
+	var cp Coupon
+	if err := json.Unmarshal(raw.Coupon, &cp); err == nil {
+		d.Coupon = cp
+		return nil
+	}
+	var id struct {
+		ID string `json:"id"`
+	}
+	if json.Unmarshal(raw.Coupon, &id) == nil {
+		d.Coupon.ID = id.ID
+	}
 	return nil
 }
 
@@ -507,6 +579,10 @@ type Subscription struct {
 	// LatestInvoiceStatus is the latest invoice's status ("open", "paid",
 	// ...), "" unless the read expanded latest_invoice.
 	LatestInvoiceStatus string
+	// Discounts are the subscription's own discounts, in the order Stripe
+	// lists them. Each carries its coupon only when the read expanded
+	// discounts.
+	Discounts []Discount
 }
 
 // UnmarshalJSON decodes a Subscription strictly enough that a null response
@@ -534,6 +610,7 @@ func (s *Subscription) UnmarshalJSON(b []byte) error {
 			ExpiresAt int64 `json:"expires_at"`
 		} `json:"pending_update"`
 		LatestInvoice idOrExpanded `json:"latest_invoice"`
+		Discounts     []Discount   `json:"discounts"`
 	}
 	if err := json.Unmarshal(b, &raw); err != nil {
 		return err
@@ -556,6 +633,7 @@ func (s *Subscription) UnmarshalJSON(b []byte) error {
 	s.Items = raw.Items.Data
 	s.LiveMode, s.ItemsHasMore = *raw.LiveMode, raw.Items.HasMore
 	s.Currency = raw.Currency
+	s.Discounts = raw.Discounts
 	if raw.PendingUpdate != nil {
 		s.PendingUpdate = true
 		if raw.PendingUpdate.ExpiresAt > 0 {
@@ -782,7 +860,8 @@ func (c *Client) CreatePortal(ctx context.Context, customerID, returnURL, config
 }
 
 // GetSubscription reads one subscription, with its latest invoice
-// expanded so whether it is still being collected is in the same read.
+// expanded so whether it is still being collected is in the same read, and
+// its discounts expanded so their coupons are too.
 func (c *Client) GetSubscription(ctx context.Context, id string) (*Subscription, error) {
 	sub, _, err := c.getSubscription(ctx, id)
 	return sub, err
@@ -794,7 +873,7 @@ func (c *Client) getSubscription(ctx context.Context, id string) (*Subscription,
 		return nil, time.Time{}, &Error{Code: CodeInvalidID}
 	}
 	var sub Subscription
-	meta, err := c.call(ctx, http.MethodGet, "/v1/subscriptions/"+id, url.Values{"expand[]": {"latest_invoice"}}, "", &sub)
+	meta, err := c.call(ctx, http.MethodGet, "/v1/subscriptions/"+id, url.Values{"expand[]": {"latest_invoice", "discounts"}}, "", &sub)
 	if err != nil {
 		return nil, meta.Date, err
 	}
@@ -988,8 +1067,9 @@ type listPage struct {
 // errListDone to stop with success once what it looks for is found. A
 // list longer than billing.MaxListPages pages is billing.ErrIncomplete; a
 // page that says there is more but holds nothing, or repeats an id, is
-// broken pagination. Either way nothing is returned for the caller to act
-// on.
+// broken pagination. An object each refuses is a CodeDecodeError carrying
+// each's error as its Cause. Either way nothing is returned for the caller
+// to act on.
 func (c *Client) listAll(ctx context.Context, path string, query url.Values, each func(raw json.RawMessage) (string, error)) error {
 	seen := map[string]bool{}
 	after := ""
@@ -1012,7 +1092,7 @@ func (c *Client) listAll(ctx context.Context, path string, query url.Values, eac
 				return nil
 			}
 			if err != nil {
-				return &Error{Code: CodeDecodeError, HTTPStatus: http.StatusOK}
+				return &Error{Code: CodeDecodeError, HTTPStatus: http.StatusOK, Cause: err}
 			}
 			if !validID(id) || seen[id] {
 				return &Error{Code: CodeBrokenPagination}

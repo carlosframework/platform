@@ -451,7 +451,7 @@ func (s *Server) ensureCustomerLocked(h billingHold, ctx context.Context, acct *
 		return "", err
 	}
 	if b == nil {
-		b = &billingAccount{AccountID: acct.ID, PaidPacks: map[string]int{}}
+		b = &billingAccount{AccountID: acct.ID, PaidPacks: map[string]int{}, Annual: -1}
 	}
 	if b.Customer != "" {
 		if currency != "" {

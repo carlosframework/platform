@@ -60,8 +60,8 @@ func (s *Server) billingReadyCheck(ctx context.Context) error {
 // StartBillingSyncPass is the billing worker (plans 6a). With billing off
 // it returns at once. Otherwise it retries the readiness check, backing off
 // per billingCheckDelay, until it passes, logging a failure only when its
-// text changes, then syncs every live subscription now and every
-// billingSyncInterval.
+// text changes, then runs billingRound (the subscription sync, then the
+// money pass) now and every billingSyncInterval.
 func (s *Server) StartBillingSyncPass(ctx context.Context) {
 	if s.billing == nil {
 		return
@@ -90,13 +90,22 @@ func (s *Server) StartBillingSyncPass(ctx context.Context) {
 	t := time.NewTicker(billingSyncInterval)
 	defer t.Stop()
 	for {
-		_ = s.jobs.Run(ctx, "StartBillingSyncPass", func(ctx context.Context) error { s.billingSyncPass(ctx, time.Now()); return nil })
+		_ = s.jobs.Run(ctx, "StartBillingSyncPass", func(ctx context.Context) error { return s.billingRound(ctx, time.Now()) })
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 		}
 	}
+}
+
+// billingRound is one run of the billing worker: the subscription sync,
+// then the money pass, whose failures fail the job but never undo or stop
+// the sync.
+func (s *Server) billingRound(ctx context.Context, now time.Time) error {
+	s.billingSyncPass(ctx, now)
+	s.billingMoneyPass(ctx, now)
+	return nil
 }
 
 // billingSyncPass re-reads every live subscription, serially, paging by

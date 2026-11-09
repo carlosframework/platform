@@ -25,7 +25,9 @@ const billingWebhookMaxBody = 1 << 20
 //   - a body over 1 MiB, a refused signature or shape, or the other mode: 400;
 //   - an ignored kind, or a checkout that made no subscription: 204;
 //   - a subscription (or a checkout's subscription) synced: 204, or 503 on
-//     a transient error.
+//     a transient error;
+//   - a payment: the charge read and its balance movements recorded
+//     (recordCharge): 204, or 503 on an error, and the provider redelivers.
 func (s *Server) handleBillingWebhook(w http.ResponseWriter, r *http.Request) {
 	if s.billing == nil {
 		w.WriteHeader(http.StatusNotFound)
@@ -57,6 +59,14 @@ func (s *Server) handleBillingWebhook(w http.ResponseWriter, r *http.Request) {
 	switch ev.Kind {
 	case billing.EventSubscription:
 		subscription = ev.Object
+	case billing.EventPayment:
+		if err := s.recordCharge(s.billingClock(r.Context()), ev.Object, now); err != nil {
+			log.Printf("console: billing webhook: event %s: recording charge %s: %v", ev.ID, ev.Object, err)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
 	case billing.EventCheckout:
 		purchases, readErr := s.store.LiveDomainPurchases()
 		if readErr != nil {

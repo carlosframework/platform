@@ -228,11 +228,14 @@ func (c *Client) ActiveTaxRegistrations(ctx context.Context) ([]TaxRegistration,
 // the house account at renewal (a "once" duration, or a percent below 100)
 // slip through unnoticed.
 type Coupon struct {
-	ID                string
-	Valid             bool
-	LiveMode          bool
-	PercentOff        *float64
-	AmountOff         *int64
+	ID         string
+	Valid      bool
+	LiveMode   bool
+	PercentOff *float64
+	AmountOff  *int64
+	// Currency is AmountOff's currency, lower case ("" for a percent-off
+	// coupon).
+	Currency          string
 	Duration          string
 	AppliesToProducts []string
 	// MaxRedemptions and RedeemBy are limits after which the coupon stops
@@ -248,6 +251,7 @@ func (cp *Coupon) UnmarshalJSON(b []byte) error {
 		LiveMode   *bool    `json:"livemode"`
 		PercentOff *float64 `json:"percent_off"`
 		AmountOff  *int64   `json:"amount_off"`
+		Currency   string   `json:"currency"`
 		Duration   string   `json:"duration"`
 		MaxRedeem  *int64   `json:"max_redemptions"`
 		RedeemBy   *int64   `json:"redeem_by"`
@@ -270,6 +274,7 @@ func (cp *Coupon) UnmarshalJSON(b []byte) error {
 	cp.LiveMode = *raw.LiveMode
 	cp.PercentOff = raw.PercentOff
 	cp.AmountOff = raw.AmountOff
+	cp.Currency = raw.Currency
 	cp.Duration = raw.Duration
 	cp.MaxRedemptions = raw.MaxRedeem
 	cp.RedeemBy = raw.RedeemBy

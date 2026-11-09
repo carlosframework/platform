@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/billing"
+	"github.com/carlosframework/platform/internal/fxrate"
 	"github.com/carlosframework/platform/internal/plans"
 )
 
@@ -22,6 +23,9 @@ type BillingConfig struct {
 	// (CARLOS_STRIPE_HOUSE_COUPON), "" for none. The console copies it into
 	// CheckoutRequest.Coupon, so it is frozen in the prepared bytes.
 	HouseCoupon string
+	// Rates is where the daily euro reference rates come from
+	// (billingRatesPass); nil fetches none.
+	Rates fxrate.Source
 }
 
 // billingRuntime is a server's billing state. ready is set once the

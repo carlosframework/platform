@@ -758,6 +758,11 @@ type Config struct {
 	// record against (boxid.Verifier.Account). Unset, no box verifies and
 	// no region can take a move. Only the Phase 1 move door reads it.
 	AWSAccount string
+	// CostScope (CONSOLE_COST_ACCOUNT_CARLOS_ONLY) is what the operator
+	// declares the AWS account holds. The hourly bill pull stamps each bill
+	// with the basis it implies (billBasisFor) and re-pulls a stored bill
+	// once when that basis changes. The zero value declares nothing.
+	CostScope CostScope
 	// DomainProof (CONSOLE_DOMAIN_PROOF) is the opt-in for proof of control
 	// on custom hostnames (#215). With it set, a member's attach is stored
 	// pending until a TXT record at _carlos-challenge.<host> carries the
@@ -1332,7 +1337,7 @@ type Server struct {
 	// economicspass.go): nil means "use the real, lazily-built CE client"
 	// (s.realCECosts); tests inject a fake so a pull can be proven to
 	// succeed, or to degrade quietly, without live AWS billing IAM.
-	ceCosts func(ctx context.Context, start, end time.Time) (map[string]float64, error)
+	ceCosts func(ctx context.Context, q ceQuery) (map[string]float64, error)
 	// ceClientOnce/ceClient/ceWarnOnce/ceDisabled cache s.realCECosts'
 	// Cost Explorer client and its process-lifetime disabled state — see
 	// cepull.go's doc comment for why a mutex isn't needed here.

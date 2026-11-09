@@ -30,7 +30,7 @@ import (
 	"github.com/carlosframework/platform/internal/clireg"
 )
 
-const economicsUsage = `usage: carlos economics bill --month <YYYY-MM> --total <usd> [--line Service=usd ...] [--console <origin>]
+const economicsUsage = `usage: carlos economics bill --month <YYYY-MM> --total <usd> [--line Service=usd ...] [--basis account|whole] [--console <origin>]
        carlos economics backhaul [--period mtd|last|7d] [--console <origin>]
 
 Records one month's AWS bill for the economics dashboard. Operator only: the
@@ -41,6 +41,18 @@ means your account lacks the fleet-operator bit.
 A manual entry always overwrites whatever the console already holds for that
 month — a previous Cost Explorer pull or an earlier manual entry alike.
 `
+
+// validBillBasis accepts what --basis may say: account, whole, or nothing
+// (the console then stamps the bill from its own CostScope). It is checked
+// here so a typo stops before any request is built; the console refuses
+// the same values with the same words.
+func validBillBasis(s string) error {
+	switch s {
+	case "", "account", "whole":
+		return nil
+	}
+	return errors.New("basis must be account or whole")
+}
 
 // serviceLines is a repeatable -line Service=usd flag collector
 // (flag.Value): every -line adds one entry to the map, the way a single
@@ -236,6 +248,9 @@ type economicsBillResult struct {
 	TotalUSD float64            `json:"total_usd"`
 	Services map[string]float64 `json:"services"`
 	Source   string             `json:"source"`
+	// Basis is what the stored bill covers: account, whole, or "" when it
+	// is unstated (or the console predates the field).
+	Basis string `json:"basis,omitempty"`
 }
 
 // economicsBill posts one month's manual bill entry to the console
@@ -249,12 +264,16 @@ type economicsBillResult struct {
 // ("check --account and --app") does not fit here at all (this door has
 // neither flag), so this is the one call in the package that writes its own
 // 404 message rather than reusing it.
-func (s *apiSession) economicsBill(ctx context.Context, month string, total float64, services map[string]float64) (economicsBillResult, error) {
+//
+// basis "" sends no basis key at all, so an older console sees exactly the
+// body it always did.
+func (s *apiSession) economicsBill(ctx context.Context, month string, total float64, services map[string]float64, basis string) (economicsBillResult, error) {
 	in := struct {
 		Month    string             `json:"month"`
 		TotalUSD float64            `json:"total_usd"`
 		Services map[string]float64 `json:"services,omitempty"`
-	}{month, total, services}
+		Basis    string             `json:"basis,omitempty"`
+	}{month, total, services, basis}
 	status, body, err := s.postJSON(ctx, "/api/economics/bill", in)
 	if err != nil {
 		return economicsBillResult{}, err
@@ -280,6 +299,7 @@ func runEconomicsBill(args []string) {
 	total := fs.Float64("total", 0, "invoice total in US dollars (required)")
 	lines := serviceLines{}
 	fs.Var(lines, "line", "one line item, repeatable: Service=usd")
+	basis := fs.String("basis", "", "what the total covers: account (the whole account, which runs only CARLOS) or whole (the whole account, CARLOS and other things)")
 	consoleFlag := consoleOption(fs, "console to record through (default: the only logged-in one)")
 	fs.Usage = flagUsage(fs, economicsUsage)
 	fs.Parse(args)
@@ -295,6 +315,9 @@ func runEconomicsBill(args []string) {
 	if err := validAmount(*total); err != nil {
 		log.Fatalf("economics bill: --total %v", err)
 	}
+	if err := validBillBasis(*basis); err != nil {
+		log.Fatalf("economics bill: --%v", err)
+	}
 
 	sess, err := resolveMode(*consoleFlag)
 	if err != nil {
@@ -307,7 +330,7 @@ func runEconomicsBill(args []string) {
 	}
 
 	printUsing(stdout, sess)
-	res, err := sess.economicsBill(context.Background(), *month, *total, map[string]float64(lines))
+	res, err := sess.economicsBill(context.Background(), *month, *total, map[string]float64(lines), *basis)
 	if err != nil {
 		log.Fatalf("economics bill: %v", err)
 	}
@@ -326,4 +349,7 @@ func runEconomicsBill(args []string) {
 		w.Flush()
 	}
 	fmt.Fprintf(stdout, "%s %s: $%.2f\n", colorFor(stdout).ok("recorded bill for"), res.Month, res.TotalUSD)
+	if res.Basis != "" {
+		fmt.Fprintf(stdout, "basis: %s\n", res.Basis)
+	}
 }

@@ -1,0 +1,350 @@
+{
+  "action": "approve",
+  "guidance": null,
+  "strings": [
+    {
+      "id": "BDC-1",
+      "text": "usage: carlos billing problems [-all] | revenue | payments [-month YYYY-MM] [-kind K] | close -id N -note \"...\" | house -account A -on|-off -note \"...\"",
+      "original": "usage: carlos billing problems [-all] | revenue | payments [-month YYYY-MM] [-kind K] | close -id N -note \"...\" | house -account A -on|-off -note \"...\"",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDC-2",
+      "text": "only payments in this month (UTC), as YYYY-MM",
+      "original": "only payments in this month (UTC), as YYYY-MM",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDC-3",
+      "text": "only this kind: subscription, once-off, refund, fee or unmatched",
+      "original": "only this kind: subscription, once-off, refund, fee or unmatched",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDC-4",
+      "text": "arr",
+      "original": "arr",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDC-5",
+      "text": "<eur> a year before tax (<amounts>)",
+      "original": "<eur> a year before tax (<amounts>)",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDC-6",
+      "text": ", at ecb rates of <day>",
+      "original": ", at ecb rates of <day>",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDC-7",
+      "text": "mrr",
+      "original": "mrr",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDC-8",
+      "text": "<eur> a month before tax",
+      "original": "<eur> a month before tax",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDC-9",
+      "text": "paying",
+      "original": "paying",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDC-10",
+      "text": "<n> of <all> accounts",
+      "original": "<n> of <all> accounts",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDC-11",
+      "text": "needs attention",
+      "original": "needs attention",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDC-12",
+      "text": "<n> paying accounts with a failing renewal or a cancellation",
+      "original": "<n> paying accounts with a failing renewal or a cancellation",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDC-13",
+      "text": "not available yet: <reason>",
+      "original": "not available yet: <reason>",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDC-14",
+      "text": "groups",
+      "original": "groups",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDC-15",
+      "text": "<n> paying, <n> free, <n> sponsored, <n> house, <n> ours",
+      "original": "<n> paying, <n> free, <n> sponsored, <n> house, <n> ours",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDC-16",
+      "text": "test mode: these come from stripe test payments, not real money",
+      "original": "test mode: these come from stripe test payments, not real money",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDC-17",
+      "text": "the hourly read of subscriptions from stripe is more than two hours old",
+      "original": "the hourly read of subscriptions from stripe is more than two hours old",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDC-18",
+      "text": "the payment record has not caught up with stripe in the last two hours",
+      "original": "the payment record has not caught up with stripe in the last two hours",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDC-19",
+      "text": "there is no current ecb rate for one of the currencies",
+      "original": "there is no current ecb rate for one of the currencies",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDC-20",
+      "text": "a paying account's yearly amount is not known yet",
+      "original": "a paying account's yearly amount is not known yet",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDC-21",
+      "text": "when (utc)  account  kind  reason  charged  tax  settled  fee  detail",
+      "original": "when (utc)  account  kind  reason  charged  tax  settled  fee  detail",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDC-22",
+      "text": "no payments to show",
+      "original": "no payments to show",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDC-23",
+      "text": "unmatched",
+      "original": "unmatched",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDC-24",
+      "text": "subscription",
+      "original": "subscription",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDC-25",
+      "text": "once-off",
+      "original": "once-off",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDC-26",
+      "text": "refund",
+      "original": "refund",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDC-27",
+      "text": "fee",
+      "original": "fee",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDC-28",
+      "text": "give -month as YYYY-MM, for example 2026-11",
+      "original": "give -month as YYYY-MM, for example 2026-11",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDC-29",
+      "text": "give -kind as subscription, once-off, refund, fee or unmatched",
+      "original": "give -kind as subscription, once-off, refund, fee or unmatched",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDC-30",
+      "text": "month must be YYYY-MM, for example 2026-11",
+      "original": "month must be YYYY-MM, for example 2026-11",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDC-31",
+      "text": "kind must be subscription, once_off, refund, fee or unmatched",
+      "original": "kind must be subscription, once_off, refund, fee or unmatched",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDC-32",
+      "text": "carlos billing revenue",
+      "original": "carlos billing revenue",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDC-33",
+      "text": "carlos billing payments -month 2026-11",
+      "original": "carlos billing payments -month 2026-11",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDC-34",
+      "text": "carlos billing payments -kind unmatched",
+      "original": "carlos billing payments -kind unmatched",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDC-35",
+      "text": "`revenue` prints what the paying accounts bring in, before tax: ARR and MRR in euros at the ECB rates of the day it names, with each currency's own total beside ARR, for example `arr  €2,400.00 a year before tax (€2,400.00), at ecb rates of 2026-11-06`. Then it prints how many accounts pay, how many of those have a failing renewal or are cancelling, and how many accounts are paying, free, sponsored, house and ours. A figure the console can't stand behind yet, because a read from Stripe is behind or a rate is missing, says `not available yet` and why, instead of a wrong number. In test mode it says so.",
+      "original": "`revenue` prints what the paying accounts bring in, before tax: ARR and MRR in euros at the ECB rates of the day it names, with each currency's own total beside ARR, for example `arr  €2,400.00 a year before tax (€2,400.00), at ecb rates of 2026-11-06`. Then it prints how many accounts pay, how many of those have a failing renewal or are cancelling, and how many accounts are paying, free, sponsored, house and ours. A figure the console can't stand behind yet, because a read from Stripe is behind or a rate is missing, says `not available yet` and why, instead of a wrong number. In test mode it says so.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDC-36",
+      "text": "`payments` lists the money Stripe has taken and paid back, newest first, up to 500 lines: when it happened (UTC), the account, the kind, the amount charged, the tax, what settled in euros and Stripe's fee. `-month 2026-11` keeps one month. `-kind` keeps one of `subscription`, `once-off`, `refund`, `fee` or `unmatched`, a payment from a Stripe customer the console can't match to an account.",
+      "original": "`payments` lists the money Stripe has taken and paid back, newest first, up to 500 lines: when it happened (UTC), the account, the kind, the amount charged, the tax, what settled in euros and Stripe's fee. `-month 2026-11` keeps one month. `-kind` keeps one of `subscription`, `once-off`, `refund`, `fee` or `unmatched`, a payment from a Stripe customer the console can't match to an account.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDC-37",
+      "text": "The restricted key also needs read access to Balance, Charges and Refunds, and the webhook also needs `charge.succeeded`, `charge.captured` and `charge.refunded`, so the console can record the money it receives.",
+      "original": "The restricted key also needs read access to Balance, Charges and Refunds, and the webhook also needs `charge.succeeded`, `charge.captured` and `charge.refunded`, so the console can record the money it receives.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDC-38",
+      "text": "its events are not the nine the console reads",
+      "original": "its events are not the nine the console reads",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    }
+  ],
+  "review": "il22ckkydvo2n7onrbwviz3sfq",
+  "generation": 1
+}

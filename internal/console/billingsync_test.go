@@ -32,6 +32,10 @@ func billingLiveFor(status string) bool {
 	return false
 }
 
+// billingBillableFor mirrors the Stripe adapter's billableOf for test
+// fixtures.
+func billingBillableFor(status string) bool { return status == "active" || status == "past_due" }
+
 // billingStateFor mirrors the Stripe adapter's mapping for test fixtures.
 func billingStateFor(status string) billing.State {
 	switch status {
@@ -253,7 +257,7 @@ func testPersonalSub(id, customer, sqid, status string, packs map[string]int64) 
 		items = append(items, billing.Item{PriceID: testPriceID("example-v1/pack/" + name + "/usd"), Quantity: q, Currency: "usd"})
 	}
 	return &billing.Subscription{ID: id, Customer: customer, Account: sqid, ProviderStatus: status, State: billingStateFor(status),
-		Live: billingLiveFor(status), Currency: "usd", PeriodEnd: periodEnd, ItemsComplete: true, Items: items}
+		Live: billingLiveFor(status), Billable: billingBillableFor(status), RenewalFailing: status == "past_due", Currency: "usd", PeriodEnd: periodEnd, ItemsComplete: true, Items: items}
 }
 
 // newBillingFixture is a console with billing on (enableBilling) and one
@@ -482,16 +486,22 @@ func TestDecideSavesFacts(t *testing.T) {
 	expires := periodEnd.Add(-48 * time.Hour)
 	prev := &billingAccount{AccountID: 7, Customer: "cus_1", Subscription: "sub_1", State: billing.StatePaid, PaidPacks: map[string]int{},
 		Live: true, Collecting: true, PendingUpdate: true, PendingExpires: expires}
+	prev.Billable, prev.RenewalFailing = true, true
 	sub := paidSub("sub_1", "active", nil)
-	sub.Live = true
+	sub.Live, sub.Billable = true, true
 	d := decideBilling(decideIn(prev, sub, nil))
+	if !d.Next.Billable || d.Next.RenewalFailing {
+		t.Fatalf("running facts not saved: %+v", d.Next)
+	}
 	if !d.Save || !d.Next.Live || d.Next.Collecting || d.Next.PendingUpdate || !d.Next.PendingExpires.IsZero() {
 		t.Fatalf("cleared facts not saved: %+v", d.Next)
 	}
 	sub.Collecting, sub.PendingUpdate, sub.PendingExpires = true, true, expires
 	sub.ProviderStatus, sub.State = "past_due", billing.StatePaid
+	sub.RenewalFailing = true
 	d = decideBilling(decideIn(prev, sub, nil))
-	if !d.Next.Live || !d.Next.Collecting || !d.Next.PendingUpdate || !d.Next.PendingExpires.Equal(expires) {
+	if !d.Next.Live || !d.Next.Collecting || !d.Next.PendingUpdate || !d.Next.PendingExpires.Equal(expires) ||
+		!d.Next.Billable || !d.Next.RenewalFailing {
 		t.Fatalf("paid facts: %+v", d.Next)
 	}
 	// Pending and ended reads save their facts too.
@@ -509,8 +519,90 @@ func TestDecideSavesFacts(t *testing.T) {
 	}
 	ended := paidSub("sub_1", "canceled", nil)
 	d = decideBilling(decideIn(prev, ended, nil))
-	if d.Next.Live || d.Next.Collecting || d.Next.PendingUpdate {
+	if d.Next.Live || d.Next.Collecting || d.Next.PendingUpdate || d.Next.Billable || d.Next.RenewalFailing {
 		t.Fatalf("canceled facts: %+v", d.Next)
+	}
+}
+
+func TestDecideBillingStoresAnnual(t *testing.T) {
+	prev := &billingAccount{AccountID: 7, Customer: "cus_1", Subscription: "sub_1", State: billing.StatePaid, PaidPacks: map[string]int{},
+		Annual: 5200}
+	read := paidSub("sub_1", "active", nil)
+	read.FreshRead, read.Annual, read.AnnualKnown = true, 2400, true
+	if d := decideBilling(decideIn(prev, read, nil)); !d.Save || d.Next.Annual != 2400 {
+		t.Errorf("known read: Annual = %d, want 2400", d.Next.Annual)
+	}
+	unknown := paidSub("sub_1", "active", nil)
+	unknown.FreshRead = true
+	if d := decideBilling(decideIn(prev, unknown, nil)); !d.Save || d.Next.Annual != -1 {
+		t.Errorf("unknown read: Annual = %d, want -1", d.Next.Annual)
+	}
+	answer := paidSub("sub_1", "active", nil)
+	answer.Annual, answer.AnnualKnown = 2400, true // a write's answer: FreshRead false
+	if d := decideBilling(decideIn(prev, answer, nil)); !d.Save || d.Next.Annual != 5200 {
+		t.Errorf("write answer: Annual = %d, want the stored 5200", d.Next.Annual)
+	}
+}
+
+func TestFactsReadAt(t *testing.T) {
+	bf := newBillingFixture(t)
+	ctx := context.Background()
+	bf.put(bf.personalSub("sub_1", "active", nil))
+	if err := bf.srv.syncSubscription(ctx, "sub_1", billingNow); err != nil {
+		t.Fatal(err)
+	}
+	factsReadAt := func() time.Time {
+		t.Helper()
+		b, err := bf.st.BillingAccount(bf.acct.ID)
+		if err != nil || b == nil {
+			t.Fatalf("billing row = %+v, %v", b, err)
+		}
+		return b.FactsReadAt
+	}
+	if got := factsReadAt(); !got.Equal(billingNow) {
+		t.Fatalf("after a sync: FactsReadAt = %v, want %v", got, billingNow)
+	}
+
+	// A failed read leaves it.
+	bf.fake.Lock()
+	bf.fake.SubErr = map[string]error{"sub_1": errors.New("network down")}
+	bf.fake.Unlock()
+	if err := bf.srv.syncSubscription(ctx, "sub_1", billingNow.Add(time.Hour)); err == nil {
+		t.Fatal("failed read: no error")
+	}
+	if got := factsReadAt(); !got.Equal(billingNow) {
+		t.Errorf("after a failed read: FactsReadAt = %v, want %v", got, billingNow)
+	}
+	bf.fake.Lock()
+	bf.fake.SubErr = nil
+	bf.fake.Unlock()
+
+	// A read whose decision opens a problem instead of saving leaves it.
+	other := bf.personalSub("sub_1", "active", nil)
+	other.Account = "zzzzzz"
+	bf.put(other)
+	if err := bf.srv.syncSubscription(ctx, "sub_1", billingNow.Add(2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if open, _ := bf.st.BillingProblems(false); len(open) != 1 || open[0].Reason != problemAccountMismatch {
+		t.Fatalf("problems = %+v", open)
+	}
+	if got := factsReadAt(); !got.Equal(billingNow) {
+		t.Errorf("after an account mismatch: FactsReadAt = %v, want %v", got, billingNow)
+	}
+
+	// A write's answer applied through applyBillingRead leaves it.
+	prev, err := bf.st.BillingAccount(bf.acct.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	answer := bf.personalSub("sub_1", "active", nil) // FreshRead false
+	if err := bf.srv.applyBillingRead(ctx, bf.acct, prev, answer, billingNow.Add(3*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := bf.st.BillingAccount(bf.acct.ID)
+	if !b.SyncedAt.Equal(billingNow.Add(3*time.Hour)) || !b.FactsReadAt.Equal(billingNow) {
+		t.Errorf("after a write answer: SyncedAt %v FactsReadAt %v; want the answer saved and FactsReadAt %v", b.SyncedAt, b.FactsReadAt, billingNow)
 	}
 }
 
