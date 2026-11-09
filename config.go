@@ -45,7 +45,7 @@ import (
 // defaultConsole is where `carlos auth login` lands when nothing — flag,
 // env, project config, global config — names a console: the flagship. Login
 // only; no other verb ever assumes it.
-const defaultConsole = "https://platform.carlosframework.com"
+const defaultConsole = "https://console.carloku.com"
 
 // cliConfig is the whole file. Unknown fields are ignored on read and — since
 // the account key landed — PRESERVED on rewrite (writeConfigKeys): the file

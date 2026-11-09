@@ -8,7 +8,7 @@
 //
 // The flow, and why it is shaped this way:
 //
-//	carlos auth login --console https://platform.carlosframework.com
+//	carlos auth login --console https://console.carloku.com
 //	  → POST /auth/cli/start          the console mints a short typed code
 //	                                  for the human and a long device code
 //	                                  for this process
@@ -52,7 +52,7 @@ const authUsage = `usage: carlos auth <login|whoami|logout|default>
 
   login  [--console <url>]  log this terminal in to a deployment's console
                            (default: the configured default console, else
-                           https://platform.carlosframework.com). Prints a
+                           https://console.carloku.com). Prints a
                            code; you approve it in a browser that is already
                            signed in to that console. No browser on this
                            machine is needed — the code travels.
