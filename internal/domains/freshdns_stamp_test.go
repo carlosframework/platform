@@ -16,8 +16,10 @@ import (
 // attach output tells them to. The box's caching resolver has already
 // answered NXDOMAIN for the name and holds that for the zone's SOA minimum,
 // so every pass inside that window reads "" and the alias stays unpublished.
-// ResolveFresh asks without the cache and may only UPGRADE a verdict to
-// "pointing"; it never makes a verdict worse.
+// ResolveFresh asks without the cache. For a name that was not "pointing"
+// before the pass it decides the verdict, so the cache is never asked about
+// a name that may not exist yet; for a name that was "pointing" it may only
+// UPGRADE the cached verdict back to "pointing", never make it worse.
 
 const edgeIP = "203.0.113.7"
 
@@ -467,6 +469,56 @@ func TestStampHealthIneligibleNamesStayCached(t *testing.T) {
 	for _, h := range []string{"app.acct.oncarlos.test", "bot.app.acct.sidecar.internal"} {
 		if asked[h] != 1 {
 			t.Fatalf("cached resolver asked about %s %d times, want 1", h, asked[h])
+		}
+	}
+}
+
+// Astra R1 P1 on #724 follow-up: new names must not spend the fresh budget
+// a published name needs. A "pointing" alias whose cache has gone stale
+// (NXDOMAIN) but whose record still points here is re-checked before any
+// fresh-first name, so it stays published; new names past the budget get
+// the cached look.
+func TestStampHealthUpgradesBeforeFreshFirst(t *testing.T) {
+	defer domains.SetFreshPassMax(2)()
+	newNames := []string{"a.example.com", "b.example.com", "c.example.com", "d.example.com", "e.example.com"}
+	for pass := 0; pass < 20; pass++ {
+		reg := regWithAlias(t, "live.example.com")
+		stampAlias(t, reg, "live.example.com", "pointing")
+		for _, n := range newNames {
+			if err := reg.UpsertAlias(registry.RouteAlias{Alias: n, Host: "app.acct.oncarlos.test", Account: "acct", App: "app"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		asked := map[string]int{}
+		var calls []string
+		cfg := freshCfg(counted(func(h string) ([]string, error) {
+			if h == "live.example.com" {
+				return nxdomain(h)
+			}
+			return pointingAt(h)
+		}, asked), func(h string) ([]string, error) {
+			if h == "live.example.com" {
+				return pointingAt(h)
+			}
+			return []string{"198.51.100.9"}, nil
+		}, &calls)
+		if err := domains.StampHealth(context.Background(), reg, cfg, nil); err != nil {
+			t.Fatal(err)
+		}
+		if got := aliasStatus(t, reg, "live.example.com"); got != "pointing" {
+			t.Fatalf("pass %d: published alias = %q, want pointing (fresh calls %v)", pass, got, calls)
+		}
+		if len(calls) != 2 || calls[0] != "live.example.com" {
+			t.Fatalf("pass %d: fresh lookups = %v, want live.example.com then one new name", pass, calls)
+		}
+		for _, n := range newNames {
+			want, cached := "pointing", 1
+			if n == calls[1] {
+				want, cached = "elsewhere", 0
+			}
+			if got := aliasStatus(t, reg, n); got != want || asked[n] != cached {
+				t.Fatalf("pass %d: %s = %q with %d cached queries, want %q with %d", pass, n, got, asked[n], want, cached)
+			}
 		}
 	}
 }

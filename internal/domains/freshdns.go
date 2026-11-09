@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
+	"golang.org/x/net/publicsuffix"
 )
 
 // FreshResolver answers "what does this hostname resolve to right now"
@@ -68,8 +69,9 @@ const (
 	// freshMaxServers bounds the nameserver addresses tried per zone, so a
 	// zone of silent servers leaves time for the next zone up.
 	freshMaxServers = 2
-	// freshMaxZones bounds the parent zones tried, nearest first; the name
-	// itself, tried last, is not counted. More than one, because a cached
+	// freshMaxZones bounds the parent zones tried, nearest first; the
+	// registrable domain tried before them and the name itself tried last
+	// are not counted. More than one, because a cached
 	// CNAME at a parent level can make its NS set belong to the CNAME
 	// target's zone, which then refuses, and a delegated sub-zone's parent
 	// only refers down.
@@ -161,25 +163,42 @@ func isNotFound(err error) bool {
 	return errors.As(err, &dnsErr) && dnsErr.IsNotFound
 }
 
-// resolve walks the zones ABOVE name, nearest first, and asks each zone's
+// resolve finds the zone that holds name WITHOUT the cached resolver ever
+// hearing about a level that may not exist yet, and asks that zone's
 // nameservers until one gives a definitive authoritative answer (the
-// addresses, or "no such name"). It stops below the top level: a TLD's
-// servers only refer back down. Only when no parent zone gave a definitive
-// answer is the name ITSELF tried as a zone, last.
+// addresses, or "no such name"). In order:
 //
-// Why parents first: the cached resolver (systemd-resolved, then the VPC
-// resolver) caches a "no such name" for the NAME, whatever type was asked
-// (RFC 2308 section 5), for the zone's SOA minimum. A customer attaches a
-// hostname before adding its record, so a cached LookupCNAME or LookupNS on
-// the name itself would plant exactly that negative entry, and the cert
-// issuer reading the same caches would wait it out. Asking the parent
-// zone's servers directly needs no cached query for the name at all, and
-// the parent is where an ordinary customer hostname lives. The name-itself
-// attempt covers a name that is its own zone (an apex, or a delegated
-// sub-zone, whose parent only refers down); such a name exists before
-// anyone attaches it, so asking about it primes nothing. freshMaxZones
-// bounds the parents only; the name-itself attempt always gets its turn,
-// inside the same Timeout.
+//  1. the name's registrable domain (example.com for shop.eu.example.com),
+//     when it is neither the name nor its immediate parent;
+//  2. the zones above name, nearest first, skipping the level step 1
+//     tried, and stopping below the top level (a TLD's servers only refer
+//     back down);
+//  3. the name ITSELF, last, only when nothing above gave a definitive
+//     answer.
+//
+// Why: the cached resolver (systemd-resolved, then the VPC resolver) caches
+// a "no such name" for a NAME, whatever type was asked (RFC 2308 section
+// 5), for the zone's SOA minimum, and a resolver doing NXDOMAIN cuts (RFC
+// 8020) denies every name below it too. A customer attaches a hostname
+// before adding its record, so a cached LookupCNAME or LookupNS on the
+// name, or on a label between it and the registrable domain that does not
+// exist (eu.example.com), would plant exactly that negative entry, and the
+// cert issuer reading the same caches would wait it out. The registrable
+// domain exists before anyone can attach a name under it, so asking the
+// cache for its NS set primes nothing.
+//
+// The guarantee, precisely: for a name under a registrable domain whose
+// servers answer it definitively, no cached query carries the name or any
+// label between it and the registrable domain. What can still prime: a
+// delegated child zone under the registrable domain (its referral sends the
+// walk through the intermediate labels, one of which may not exist),
+// parents whose servers do not answer (the walk then reaches the name
+// itself), and, in section 4, names past the per-pass budget, which get the
+// cached look. The name-itself attempt covers a name that is its own zone
+// (an apex, or a delegated sub-zone whose parent only refers down); such a
+// name exists before anyone attaches it. freshMaxZones bounds step 2 only:
+// steps 1 and 3 each have their own allowance, and step 3 gets its turn
+// unless the overall deadline (Timeout) has already expired.
 //
 // A zone is only used once it is VERIFIED: the server about to be asked
 // answers, with authority, an SOA record owned by exactly that name. The
@@ -205,14 +224,27 @@ func (r *FreshResolver) resolve(ctx context.Context, name string) ([]string, err
 		}
 		return ctx.Err() != nil, nil, last
 	}
+	parent := name[strings.Index(name, ".")+1:]
+	registrable, err := publicsuffix.EffectiveTLDPlusOne(name)
+	if err != nil || registrable == name || registrable == parent {
+		registrable = ""
+	}
+	if registrable != "" {
+		if stop, ips, err := try(registrable, new(int)); stop {
+			return ips, err
+		}
+	}
 	zones := 0
-	for zone := name[strings.Index(name, ".")+1:]; strings.Contains(zone, ".") && zones < freshMaxZones; zone = zone[strings.Index(zone, ".")+1:] {
+	for zone := parent; strings.Contains(zone, ".") && zones < freshMaxZones; zone = zone[strings.Index(zone, ".")+1:] {
+		if zone == registrable {
+			continue
+		}
 		if stop, ips, err := try(zone, &zones); stop {
 			return ips, err
 		}
 	}
-	// The parent walk is over with no definitive answer. Now the name
-	// itself, with its own allowance outside freshMaxZones.
+	// Nothing above gave a definitive answer. Now the name itself, with
+	// its own allowance outside freshMaxZones.
 	_, ips, err := try(name, new(int))
 	return ips, err
 }

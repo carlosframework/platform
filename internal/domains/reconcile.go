@@ -632,7 +632,9 @@ var (
 // no possible public zone (sidecar hosts under .internal) have nothing to
 // ask; neither is eligible, so neither takes a share of the budget, and
 // both are stamped by the cached path alone. Eligible names share one
-// budget, visited in a random order: the pass stops looking fresh after
+// budget, published names' upgrades first, each group in a random order
+// (Astra R1 on the #724 follow-up: new names must not starve a published
+// name's re-check and so unpublish it). The pass stops looking fresh after
 // freshPassMax lookups or freshPassTime, so a large backlog is worked
 // through across passes instead of stretching any one of them. A
 // not-pointing name past the budget gets the cached look, as before #724.
@@ -645,8 +647,10 @@ func dnsVerdicts(cfg Config, edge map[string]bool, candidates []freshCandidate) 
 	}
 	// Fresh-first names wait for the budget loop; everything else gets its
 	// cached verdict now, and a published name the cache does not read as
-	// pointing joins the loop for an upgrade.
-	var pending []freshCandidate
+	// pointing joins the loop for an upgrade. Upgrades go FIRST: a backlog
+	// of new names must never spend the budget a published name needs to
+	// stay published. Random order within each group.
+	var upgrades, firsts []freshCandidate
 	for _, c := range candidates {
 		if !eligible(c.host) {
 			*c.status = dnsStatus(cfg.Resolve, c.host, edge)
@@ -654,15 +658,17 @@ func dnsVerdicts(cfg Config, edge map[string]bool, candidates []freshCandidate) 
 		}
 		if c.prev != "pointing" {
 			*c.status = unresolvedDNS
-			pending = append(pending, c)
+			firsts = append(firsts, c)
 			continue
 		}
 		*c.status = dnsStatus(cfg.Resolve, c.host, edge)
 		if *c.status == "" || *c.status == "elsewhere" {
-			pending = append(pending, c)
+			upgrades = append(upgrades, c)
 		}
 	}
-	rand.Shuffle(len(pending), func(i, j int) { pending[i], pending[j] = pending[j], pending[i] })
+	rand.Shuffle(len(upgrades), func(i, j int) { upgrades[i], upgrades[j] = upgrades[j], upgrades[i] })
+	rand.Shuffle(len(firsts), func(i, j int) { firsts[i], firsts[j] = firsts[j], firsts[i] })
+	pending := append(upgrades, firsts...)
 	start := time.Now()
 	for n, c := range pending {
 		if n >= freshPassMax || time.Since(start) >= freshPassTime {

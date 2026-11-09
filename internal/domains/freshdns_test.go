@@ -776,3 +776,251 @@ func TestFreshResolverSkipsAnAliasedParent(t *testing.T) {
 		}
 	}
 }
+
+// referral answers every non-SOA query like a parent that has delegated the
+// name away: no authority, an NS record in the authority section.
+func referral(child string) func(dnsmessage.Question, *dnsmessage.Message) bool {
+	return func(_ dnsmessage.Question, r *dnsmessage.Message) bool {
+		r.Authorities = []dnsmessage.Resource{{
+			Header: dnsmessage.ResourceHeader{Name: dnsmessage.MustNewName(child + "."), Type: dnsmessage.TypeNS, Class: dnsmessage.ClassINET, TTL: 300},
+			Body:   &dnsmessage.NSResource{NS: dnsmessage.MustNewName("ns." + child + ".")},
+		}}
+		return true
+	}
+}
+
+// Astra R1 P2-1 on #724 follow-up: a nonexistent INTERMEDIATE label is
+// primed just like the name (RFC 8020 NXDOMAIN cuts deny every descendant).
+// The registrable domain is asked first, so neither shop.eu.example.com nor
+// eu.example.com reaches the cache when example.com answers.
+func TestFreshResolverNestedNameAsksTheRegistrableDomainFirst(t *testing.T) {
+	cases := map[string]struct {
+		answer func(dnsmessage.Question, *dnsmessage.Message) bool
+		found  bool
+	}{
+		"record absent": {func(_ dnsmessage.Question, r *dnsmessage.Message) bool {
+			r.Authoritative = true
+			r.RCode = dnsmessage.RCodeNameError
+			return true
+		}, false},
+		"record present": {authoritative(cnameRecord("shop.eu.example.com.", "edge.oncarlos.test.")), true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			fa := startAuthority(t, "example.com", tc.answer)
+			w := oneZone(fa)
+			ips, err := w.resolver(clock()).Resolve("shop.eu.example.com")
+			if tc.found && (err != nil || len(ips) != 1 || ips[0] != edgeIP) {
+				t.Fatalf("Resolve = %v, %v; want [%s]", ips, err, edgeIP)
+			}
+			if !tc.found && !isNotFoundErr(err) {
+				t.Fatalf("Resolve error = %v, want the authoritative not-found", err)
+			}
+			for _, n := range []string{"shop.eu.example.com", "eu.example.com"} {
+				if c := w.cachedFor(n); c != 0 {
+					t.Fatalf("cached resolver asked about %s %d times (%v), want 0", n, c, w.cached)
+				}
+			}
+		})
+	}
+}
+
+// eu.example.com is a delegated child zone: the registrable domain only
+// refers down, and the walk finds the child.
+func TestFreshResolverNestedNameInADelegatedChildZone(t *testing.T) {
+	parent := startAuthority(t, "example.com", referral("eu.example.com"))
+	child := startAuthority(t, "eu.example.com", authoritative(aRecord("shop.eu.example.com.", edgeIP)))
+	w := &world{
+		ns: map[string][]string{
+			"example.com":    {"ns1.example.com."},
+			"eu.example.com": {"ns.eu.example.com."},
+		},
+		hosts: map[string][]string{
+			"ns1.example.com":    {"192.0.2.53"},
+			"ns.eu.example.com":  {"192.0.2.40"},
+			"edge.oncarlos.test": {edgeIP},
+		},
+		routes: map[string]*fakeAuthority{"192.0.2.53:53": parent, "192.0.2.40:53": child},
+	}
+	ips, err := w.resolver(clock()).Resolve("shop.eu.example.com")
+	if err != nil || len(ips) != 1 || ips[0] != edgeIP {
+		t.Fatalf("Resolve = %v, %v; want the child zone's answer", ips, err)
+	}
+	if w.cachedFor("shop.eu.example.com") != 0 {
+		t.Fatalf("cached resolver asked about the name: %v", w.cached)
+	}
+}
+
+// The registrable domain's servers are silent: the lookup falls through to
+// the walk, which does not ask the registrable domain a second time, and
+// stays inside Timeout.
+func TestFreshResolverSilentRegistrableDomainFallsThrough(t *testing.T) {
+	silent := startAuthority(t, "example.com", nil)
+	child := startAuthority(t, "eu.example.com", authoritative(aRecord("shop.eu.example.com.", edgeIP)))
+	w := &world{
+		ns: map[string][]string{
+			"example.com":    {"ns1.example.com."},
+			"eu.example.com": {"ns.eu.example.com."},
+		},
+		hosts: map[string][]string{
+			"ns1.example.com":   {"192.0.2.53"},
+			"ns.eu.example.com": {"192.0.2.40"},
+		},
+		routes: map[string]*fakeAuthority{"192.0.2.53:53": silent, "192.0.2.40:53": child},
+	}
+	r := w.resolver(clock())
+	start := time.Now()
+	ips, err := r.Resolve("shop.eu.example.com")
+	if took := time.Since(start); took > r.Timeout+500*time.Millisecond {
+		t.Fatalf("Resolve took %s, past Timeout %s", took, r.Timeout)
+	}
+	if err != nil || len(ips) != 1 || ips[0] != edgeIP {
+		t.Fatalf("Resolve = %v, %v; want the child zone's answer", ips, err)
+	}
+	if n := silent.queries.Load(); n != 1 {
+		t.Fatalf("the registrable domain's server got %d queries, want 1 (asked once, not again by the walk)", n)
+	}
+}
+
+// Where the walk already starts at the registrable domain (the name is an
+// apex, a name under a public suffix like co.uk, or a direct child of its
+// registrable domain) there is no separate first step: each level is asked
+// once, nearest parent first.
+func TestFreshResolverRegistrableStepSkippedWhereTheWalkCoversIt(t *testing.T) {
+	t.Run("apex", func(t *testing.T) {
+		silent := startAuthority(t, "example.com", nil)
+		w := oneZone(silent)
+		if _, err := w.resolver(clock()).Resolve("example.com"); err == nil {
+			t.Fatal("Resolve against a silent apex succeeded")
+		}
+		if n := silent.queries.Load(); n != 1 {
+			t.Fatalf("apex server got %d queries, want 1", n)
+		}
+	})
+	t.Run("under a public suffix", func(t *testing.T) {
+		suffix := startAuthority(t, "co.uk", nil)
+		apex := startAuthority(t, "shop.co.uk", authoritative(aRecord("shop.co.uk.", edgeIP)))
+		w := &world{
+			ns: map[string][]string{
+				"co.uk":      {"ns.co.uk."},
+				"shop.co.uk": {"ns.shop.co.uk."},
+			},
+			hosts: map[string][]string{
+				"ns.co.uk":      {"192.0.2.60"},
+				"ns.shop.co.uk": {"192.0.2.61"},
+			},
+			routes: map[string]*fakeAuthority{"192.0.2.60:53": suffix, "192.0.2.61:53": apex},
+		}
+		ips, err := w.resolver(clock()).Resolve("shop.co.uk")
+		if err != nil || len(ips) != 1 || ips[0] != edgeIP {
+			t.Fatalf("Resolve = %v, %v; want [%s]", ips, err, edgeIP)
+		}
+		if len(w.dialed) == 0 || w.dialed[0] != "192.0.2.60:53" {
+			t.Fatalf("dialled %v, want co.uk's server first", w.dialed)
+		}
+		nameAfterParents(t, w, "shop.co.uk")
+	})
+	t.Run("direct child", func(t *testing.T) {
+		silent := startAuthority(t, "example.com", nil)
+		w := oneZone(silent)
+		if _, err := w.resolver(clock()).Resolve("shop.example.com"); err == nil {
+			t.Fatal("Resolve against a silent zone succeeded")
+		}
+		if n := silent.queries.Load(); n != 1 {
+			t.Fatalf("example.com's server got %d queries, want 1", n)
+		}
+	})
+}
+
+// finalAttemptWorld has example.com only refer down, so shop.example.com is
+// decided by the last, name-itself attempt, whose NS set leads to hostile.
+func finalAttemptWorld(t *testing.T, hostile *fakeAuthority) *world {
+	t.Helper()
+	parent := startAuthority(t, "example.com", referral("shop.example.com"))
+	return &world{
+		ns: map[string][]string{
+			"example.com":      {"ns1.example.com."},
+			"shop.example.com": {"ns.oldprovider.net."},
+		},
+		hosts: map[string][]string{
+			"ns1.example.com":    {"192.0.2.53"},
+			"ns.oldprovider.net": {"192.0.2.9"},
+		},
+		routes: map[string]*fakeAuthority{"192.0.2.53:53": parent, "192.0.2.9:53": hostile},
+	}
+}
+
+// Astra R1 P2-2 on #724 follow-up: the name-itself attempt is where a
+// cached CNAME can hand LookupNS another zone's servers. It must verify the
+// zone like every other attempt: an authoritative-looking positive answer
+// from a server that does not hold the name is refused.
+func TestFreshResolverFinalAttemptNeverTrustsAWrongZoneServer(t *testing.T) {
+	wrong := startAuthority(t, "oldprovider.net", authoritative(aRecord("shop.example.com.", edgeIP)))
+	w := finalAttemptWorld(t, wrong)
+	if ips, err := w.resolver(clock()).Resolve("shop.example.com"); err == nil {
+		t.Fatalf("Resolve = %v, want a refusal of the wrong zone's answer", ips)
+	}
+	if wrong.queries.Load() == 0 {
+		t.Fatal("the final attempt never reached the wrong-zone server")
+	}
+}
+
+// The same, for a server whose SOA is owned by another name.
+func TestFreshResolverFinalAttemptVerifiesTheSOAOwner(t *testing.T) {
+	sloppy := startAuthority(t, "", func(q dnsmessage.Question, r *dnsmessage.Message) bool {
+		r.Authoritative = true
+		if q.Type == dnsmessage.TypeSOA {
+			r.Answers = []dnsmessage.Resource{soaRecord("example.com")}
+			return true
+		}
+		r.Answers = []dnsmessage.Resource{aRecord("shop.example.com.", edgeIP)}
+		return true
+	})
+	w := finalAttemptWorld(t, sloppy)
+	if ips, err := w.resolver(clock()).Resolve("shop.example.com"); err == nil {
+		t.Fatalf("Resolve = %v, want a refusal: the SOA is not shop.example.com's", ips)
+	}
+	if sloppy.queries.Load() == 0 {
+		t.Fatal("the final attempt never reached the sloppy server")
+	}
+}
+
+// A name the cache knows to be an alias is not a zone, on the final attempt
+// too: its servers are never dialled.
+func TestFreshResolverFinalAttemptSkipsAnAliasedName(t *testing.T) {
+	hostile := startAuthority(t, "oldprovider.net", authoritative(aRecord("shop.example.com.", edgeIP)))
+	w := finalAttemptWorld(t, hostile)
+	w.cnames = map[string]string{"shop.example.com": "old-provider.net."}
+	if ips, err := w.resolver(clock()).Resolve("shop.example.com"); err == nil {
+		t.Fatalf("Resolve = %v, want an error", ips)
+	}
+	if hostile.queries.Load() != 0 {
+		t.Fatalf("dialled the aliased name's servers: %v", w.dialed)
+	}
+}
+
+// The registrable domain is silent and the intermediate label is not a
+// zone: the walk passes over the registrable domain rather than spend the
+// deadline asking it again, and the name's own zone answers.
+func TestFreshResolverWalkDoesNotReaskTheRegistrableDomain(t *testing.T) {
+	silent := startAuthority(t, "example.com", nil)
+	apex := startAuthority(t, "shop.eu.example.com", authoritative(aRecord("shop.eu.example.com.", edgeIP)))
+	w := &world{
+		ns: map[string][]string{
+			"example.com":         {"ns1.example.com."},
+			"shop.eu.example.com": {"ns.shop.example.net."},
+		},
+		hosts: map[string][]string{
+			"ns1.example.com":     {"192.0.2.53"},
+			"ns.shop.example.net": {"192.0.2.41"},
+		},
+		routes: map[string]*fakeAuthority{"192.0.2.53:53": silent, "192.0.2.41:53": apex},
+	}
+	ips, err := w.resolver(clock()).Resolve("shop.eu.example.com")
+	if err != nil || len(ips) != 1 || ips[0] != edgeIP {
+		t.Fatalf("Resolve = %v, %v; want the name's own zone's answer", ips, err)
+	}
+	if n := silent.queries.Load(); n != 1 {
+		t.Fatalf("the registrable domain's server got %d queries, want 1", n)
+	}
+}
