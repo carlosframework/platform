@@ -3,6 +3,7 @@ package host
 import (
 	"bytes"
 	"errors"
+	"github.com/carlosframework/platform/internal/instancectl"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -33,7 +34,7 @@ var ensureSystemArmed = []string{systemUpdatePathUnit, systemRecoverUnit, instan
 // carlos-dbread.socket and its service template are the db-read worker's
 // (db region forward spec §8.3): installed and the socket armed here, the
 // template never started.
-var systemUnitFiles = []string{"carlos-system-update.path", "carlos-system-update.service", systemRecoverUnit, instanceControlSocket, "carlos-instance-control.service", dbReadSocketUnit, "carlos-dbread@.service", "carlos-demo-build@.service", "carlos-demo-builds.slice"}
+var systemUnitFiles = []string{"carlos-runsc.service", instancectl.UnitPrefixGVisor + ".service", "carlos-instance-gvisor-probe.service", "carlos-demo-build-gvisor@.service", "carlos-system-update.path", "carlos-system-update.service", systemRecoverUnit, instanceControlSocket, "carlos-instance-control.service", dbReadSocketUnit, "carlos-dbread@.service", "carlos-demo-build@.service", "carlos-demo-builds.slice"}
 
 // ensureSystemUnits is the second belt of spec §7: a box the roll script
 // forgot to arm is armed within the hour by the root adopt pass. It
@@ -159,6 +160,10 @@ func ensureSystemUnitsWithGuard(etcDir, lockPath string, systemctl, probe func(a
 		logf("adopt: retired units this build no longer ships: %s", strings.Join(retiredUnits, ", "))
 	}
 	isEnabled := parseIsEnabled(enabled)
+	if err := ensureSandboxDirectories(filepath.Dir(etcDir), a.optDir); err != nil {
+		logf("adopt: sandbox directories: %v", err)
+		return
+	}
 	missing := false
 	for _, u := range systemUnitFiles {
 		if group && groupAutomaticUnit(u) {
@@ -178,7 +183,7 @@ func ensureSystemUnitsWithGuard(etcDir, lockPath string, systemctl, probe func(a
 		logf("adopt: instance-control unit: %v", err)
 		return
 	}
-	controlChanged := settingsErr == nil && (claimSettings.enabled || claimSettings.demo.BoxMode() || bytes.Contains(installed, []byte(claimControlEnvironment))) && (err != nil || !bytes.Equal(installed, claimUnitContent(claimControlUnit, control, claimSettings)))
+	controlChanged := settingsErr == nil && (claimSettings.enabled || claimSettings.demo.BoxMode() || claimControlRendered(installed)) && (err != nil || !bytes.Equal(installed, claimUnitContent(claimControlUnit, control, claimSettings)))
 	dbrEnabled := parseIsEnabled(dbrEnabledOut)
 	// Dark: neither listening nor enabled for the next boot.
 	dbrDark := !*dbrActive && (dbrEnabled == nil || !*dbrEnabled)
@@ -204,7 +209,7 @@ func ensureSystemUnitsWithGuard(etcDir, lockPath string, systemctl, probe func(a
 		}
 		// A host.env this pass cannot parse says nothing about the claim
 		// (6b-N2): a control unit rendered for an enabled box stays as it is.
-		if u == claimControlUnit && settingsErr != nil && bytes.Contains(installed, []byte(claimControlEnvironment)) {
+		if u == claimControlUnit && settingsErr != nil && claimControlRendered(installed) {
 			continue
 		}
 		b, err := unitsFS.ReadFile("units/" + u)

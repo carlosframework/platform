@@ -117,9 +117,17 @@ func RunProbe(args []string) {
 	fs := flag.NewFlagSet("instance-probe", flag.ExitOnError)
 	fs.Usage = cliflag.Usage(fs, "usage: carlos instance-probe [--rootfs]")
 	rootfs := fs.Bool("rootfs", false, "the rootfs probe's checks, from inside the probe image (carlos-instance-rootfs-probe.service)")
+	sandbox := fs.String("sandbox", "", "guest sandbox mode")
 	_ = fs.Parse(args)
 	var r instancectl.ProbeReport
-	if *rootfs {
+	if *sandbox != "" {
+		_, err := guestSandbox(*sandbox, *rootfs, "", instancectl.RoleRun, "probe")
+		if err != nil {
+			r.Lines = []instancectl.VerdictLine{{Check: "sandbox", Verdict: "fail", Detail: err.Error()}}
+		} else {
+			r = gvisorProbeChecks()
+		}
+	} else if *rootfs {
 		r = runRootfsChecks(productionRootfsProbeEnv())
 	} else {
 		r = runChecks(productionProbeEnv())

@@ -58,6 +58,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/cgroup"
+	"github.com/carlosframework/platform/internal/execsandbox"
 	"github.com/carlosframework/platform/internal/hafresh"
 	"github.com/carlosframework/platform/internal/hostfiles"
 	"github.com/carlosframework/platform/internal/instancectl"
@@ -79,6 +80,9 @@ func ExecName(host string) string { return cgroup.ExecName(host) }
 
 // UnitBackend is the Backend for routes with Backing == registry.BackingUnit.
 type UnitBackend struct {
+	SandboxEffective execsandbox.Effective
+	SandboxConfigErr error
+
 	// Systemctl runs one systemctl verb against a unit — the Proc-style seam
 	// wrapping systemctl that keeps hibernation tests systemd-free. Nil = the
 	// real systemctl binary.
@@ -96,6 +100,11 @@ type UnitBackend struct {
 var _ Backend = (*UnitBackend)(nil)
 
 func (b *UnitBackend) systemctl(ctx context.Context, verb, unit string) error {
+	if verb != "show" && verb != "stop" && verb != "reset-failed" && verb != "daemon-reload" {
+		if err := b.sandboxLaunch(registry.Route{}); err != nil {
+			return err
+		}
+	}
 	if b.Systemctl != nil {
 		return b.Systemctl(ctx, verb, unit)
 	}
@@ -144,6 +153,9 @@ func (b *UnitBackend) Seed(context.Context, registry.Route) error { return nil }
 // binary is missing the unit's exec fails, the health wait times out, and
 // the stop below puts the unit back down.
 func (b *UnitBackend) Start(ctx context.Context, rt registry.Route) (Proc, string, error) {
+	if err := b.sandboxLaunch(rt); err != nil {
+		return nil, "", err
+	}
 	unit := UnitName(rt.Host)
 	// Read the symlink before the start, same fail-safe direction as
 	// ExecBackend: a concurrent repoint at worst records the older version
@@ -473,6 +485,11 @@ func (b *SplitBackend) Seed(ctx context.Context, rt registry.Route) error {
 	return b.pick(rt).Seed(ctx, rt)
 }
 func (b *SplitBackend) Start(ctx context.Context, rt registry.Route) (Proc, string, error) {
+	if eb, ok := b.Exec.(*ExecBackend); ok {
+		if err := eb.sandboxLaunch(rt, "run", 0, rt.Backing != registry.BackingUnit); err != nil {
+			return nil, "", err
+		}
+	}
 	if (rt.HA || rt.Provisioned) && !b.poolEligible(rt) {
 		return nil, "", &errLeaseRefused{reason: hafresh.ReasonPoolIneligible}
 	}
@@ -487,6 +504,11 @@ func (b *SplitBackend) HasSidecar(rt registry.Route) bool { return b.pick(rt).Ha
 // unit side: systemd binds a unit tenant's canonical socket) is started
 // with Start and gets the canonical handle.
 func (b *SplitBackend) StartGen(ctx context.Context, rt registry.Route, n uint64, perGen bool) (Proc, Gen, error) {
+	if eb, ok := b.Exec.(*ExecBackend); ok {
+		if err := eb.sandboxLaunch(rt, "run", sandboxGeneration(n, perGen), rt.Backing != registry.BackingUnit); err != nil {
+			return nil, Gen{}, err
+		}
+	}
 	if (rt.HA || rt.Provisioned) && !b.poolEligible(rt) {
 		return nil, Gen{}, &errLeaseRefused{reason: hafresh.ReasonPoolIneligible}
 	}

@@ -47,7 +47,7 @@ func TestCmdStartMountsTheServingStagedExe(t *testing.T) {
 	app := filepath.Join(exeRoot, provision.InstanceID(genHost), CmdExeApp)
 
 	arm("inv-1")
-	if inv, err := c.CmdExe(ctx, genHost, cgroup.TierDefault.MemoryMax, good); err != nil || inv != "inv-1" {
+	if inv, err := c.CmdExe(ctx, genHost, cgroup.TierDefault.MemoryMax, good); err != nil || inv.InvocationID != "inv-1" {
 		t.Fatalf("CmdExe = %q, %v; want inv-1", inv, err)
 	}
 	if got, err := os.Readlink(app); err != nil || got != staged {

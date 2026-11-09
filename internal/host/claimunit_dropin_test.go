@@ -29,3 +29,22 @@ func TestClaimDropinUnitRefusesRootfsUnits(t *testing.T) {
 		}
 	}
 }
+
+func TestGVisorClaimConsumers(t *testing.T) {
+	host := "demo.example"
+	unit := instancectl.GVisorUnitName(host)
+	if claimDropinUnit(unit) {
+		t.Fatal("gVisor acquired claim drop-in authority")
+	}
+	if claimPreflightSkipDropin("agent", "/run/systemd/system", unit+".d") {
+		t.Fatal("claims preflight hides gVisor leftovers")
+	}
+	for _, native := range []string{instancectl.UnitName(instancectl.RoleRun, host), instancectl.GenUnitName(host, 3)} {
+		if !claimDropinUnit(native) || !claimPreflightSkipDropin("agent", "/run/systemd/system", native+".d") {
+			t.Fatal("native claim behavior changed", native)
+		}
+	}
+	if _, ok := instancectl.ParseRole(string(instancectl.RoleGVisorRun)); ok {
+		t.Fatal("discovery kind became a request role")
+	}
+}

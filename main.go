@@ -8,11 +8,13 @@ import (
 	"io"
 	"log"
 	"os"
+	"runtime"
 	"strings"
 
 	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/democlaim"
 	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/execsandbox"
 	"github.com/carlosframework/platform/internal/host"
 	"github.com/carlosframework/platform/internal/instanceexec"
 	"github.com/carlosframework/platform/internal/rootaws"
@@ -21,6 +23,7 @@ import (
 )
 
 func main() {
+	runtime.KeepAlive(execsandbox.ProtocolMarker)
 	// The placement shim (internal/cgroup, #272) must run before anything
 	// else touches the environment or the logger: a shim process carries
 	// none of the tenant's settings and exits from inside this call.

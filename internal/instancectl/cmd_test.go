@@ -239,10 +239,10 @@ func TestClientCmdAndCmdStatus(t *testing.T) {
 	ctl.onStart = func() { ctl.set("show -p InvocationID --value", "new\n") }
 	_, cl := newClient(t, ctl, fastCmd)
 	inv, err := cl.Cmd(context.Background(), "h.example.com", 536870912)
-	if err != nil || inv != "new" {
+	if err != nil || inv.InvocationID != "new" {
 		t.Fatalf("Cmd = %q, %v", inv, err)
 	}
-	st, err := cl.CmdStatus(context.Background(), "h.example.com", inv)
+	st, err := cl.CmdStatus(context.Background(), "h.example.com", inv.InvocationID)
 	if err != nil || st.State != CmdDone || st.Status != "2" {
 		t.Fatalf("CmdStatus = %+v, %v", st, err)
 	}
@@ -538,18 +538,18 @@ func TestClientTTYAndTTYStatus(t *testing.T) {
 	newUnitModel(ctl)
 	_, cl := newClient(t, ctl, fastCmd)
 	inv, err := cl.TTY(context.Background(), "h.example.com", 536870912)
-	if err != nil || inv == "" {
+	if err != nil || inv.InvocationID == "" {
 		t.Fatalf("TTY = %q, %v", inv, err)
 	}
 	if !strings.Contains(ctl.joined(), "start --no-block "+ttyUnit) {
 		t.Fatalf("TTY did not start the tty unit:\n%s", ctl.joined())
 	}
-	ctl.set(cmdShowAll+" "+ttyUnit, "InvocationID="+inv+"\nActiveState=failed\nSubState=failed\nResult=exit-code\nExecMainStatus=2\nExecMainCode=1\n")
-	st, err := cl.TTYStatus(context.Background(), "h.example.com", inv)
+	ctl.set(cmdShowAll+" "+ttyUnit, "InvocationID="+inv.InvocationID+"\nActiveState=failed\nSubState=failed\nResult=exit-code\nExecMainStatus=2\nExecMainCode=1\n")
+	st, err := cl.TTYStatus(context.Background(), "h.example.com", inv.InvocationID)
 	if err != nil || st.State != CmdDone || st.Status != "2" {
 		t.Fatalf("TTYStatus = %+v, %v", st, err)
 	}
-	if st, err := cl.CmdStatus(context.Background(), "h.example.com", inv); err != nil || st.State != CmdGone {
+	if st, err := cl.CmdStatus(context.Background(), "h.example.com", inv.InvocationID); err != nil || st.State != CmdGone {
 		t.Fatalf("CmdStatus of a tty invocation = %+v, %v, want gone", st, err)
 	}
 }

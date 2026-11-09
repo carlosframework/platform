@@ -25,7 +25,7 @@ func TestClientStartCarriesTierAndReturnsInvocation(t *testing.T) {
 	ctl := &fakeCtl{answers: map[string]string{"show -p InvocationID --value": "inv1\n"}}
 	_, c := newClient(t, ctl)
 	inv, err := c.Start(context.Background(), "h.example.com", RoleRun, 536870912)
-	if err != nil || inv != "inv1" {
+	if err != nil || inv.InvocationID != "inv1" || inv.Unit != UnitName(RoleRun, "h.example.com") || inv.Sandbox != "systemd" {
 		t.Fatalf("Start = %q, %v", inv, err)
 	}
 	if !strings.Contains(ctl.joined(), "MemoryMax=536870912") {
@@ -42,7 +42,7 @@ func TestClientSeedStopResetSweep(t *testing.T) {
 	}}
 	_, c := newClient(t, ctl)
 	res, err := c.Seed(context.Background(), "h.example.com", 536870912)
-	if err != nil || res.Result != "success" || res.InvocationID != "s1" || res.Status != "0" || res.Code != "exited" {
+	if err != nil || res.Result != "success" || res.InvocationID != "s1" || res.Status != "0" || res.Code != "exited" || res.Unit != UnitName(RoleSeed, "h.example.com") || res.Sandbox != "systemd" {
 		t.Fatalf("Seed = %+v, %v", res, err)
 	}
 	if err := c.Stop(context.Background(), "h.example.com", RoleSidecar); err != nil {

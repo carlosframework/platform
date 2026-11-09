@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/carlosframework/platform/internal/execsandbox"
 	"github.com/carlosframework/platform/internal/instancefs"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
@@ -117,10 +118,27 @@ func (s *Server) ensureGenExeAt(host string, n uint64, x StagedExe) error {
 // (ensureCmdExeAt), so none of these starts can repoint the source a
 // command is about to bind.
 func (s *Server) ensureHostExeAt(host string, x StagedExe) error {
-	if x.Path == "" {
-		return s.ensureHostExe(host)
+	if s.SandboxEffective == execsandbox.EffectiveGVisor {
+		if _, err := GVisorID(host, RoleRun, 0); err != nil {
+			return err
+		}
+		s.gvisorStaged.Delete(host)
+		if x.Path != "" {
+			if err := s.validateStagedExe(host, x); err != nil {
+				return err
+			}
+		}
 	}
-	return ensureExe(s.ExeRoot, provision.InstanceID(host), x.Path, host)
+	var err error
+	if x.Path == "" {
+		err = s.ensureHostExe(host)
+	} else {
+		err = ensureExe(s.ExeRoot, provision.InstanceID(host), x.Path, host)
+	}
+	if err == nil && x.Path != "" && s.SandboxEffective == execsandbox.EffectiveGVisor {
+		s.gvisorStaged.Store(host, x)
+	}
+	return err
 }
 
 // ensureCmdExeAt lays out a one-shot role's executable mount, apart from

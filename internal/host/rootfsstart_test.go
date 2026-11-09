@@ -30,17 +30,17 @@ func (c *rootfsWireControl) list() []string {
 	defer c.mu.Unlock()
 	return append([]string(nil), c.calls...)
 }
-func (c *rootfsWireControl) Start(_ context.Context, host string, role instancectl.Role, _ int64) (string, error) {
+func (c *rootfsWireControl) Start(_ context.Context, host string, role instancectl.Role, _ int64) (instancectl.StartResponse, error) {
 	c.rec("start " + host + " " + string(role))
-	return "", errors.New("not in this test")
+	return instancectl.StartResponse{Unit: instancectl.UnitName(role, host), Sandbox: "systemd", InvocationID: ""}, errors.New("not in this test")
 }
 func (c *rootfsWireControl) Seed(context.Context, string, int64) (instancectl.SeedResponse, error) {
 	c.rec("seed")
 	return instancectl.SeedResponse{}, errors.New("not in this test")
 }
-func (c *rootfsWireControl) Cmd(context.Context, string, int64) (string, error) {
+func (c *rootfsWireControl) Cmd(_ context.Context, host string, _ int64) (instancectl.StartResponse, error) {
 	c.rec("cmd")
-	return "", errors.New("not in this test")
+	return instancectl.StartResponse{Unit: instancectl.UnitName(instancectl.RoleCmd, host), Sandbox: "systemd", InvocationID: ""}, errors.New("not in this test")
 }
 func (c *rootfsWireControl) CmdStatus(context.Context, string, string) (instancectl.CmdStatus, error) {
 	c.rec("cmdstatus")
@@ -55,21 +55,21 @@ func (c *rootfsWireControl) Sweep(context.Context) (instancectl.SweepResponse, e
 	return instancectl.SweepResponse{}, nil
 }
 func (c *rootfsWireControl) Ready(context.Context) error { c.rec("ready"); return nil }
-func (c *rootfsWireControl) StartRootfs(_ context.Context, host string, gen uint64, _ int64, _ instancectl.StagedImage) (string, error) {
+func (c *rootfsWireControl) StartRootfs(_ context.Context, host string, gen uint64, _ int64, _ instancectl.StagedImage) (instancectl.StartResponse, error) {
 	c.rec(fmt.Sprintf("start-rootfs %s gen=%d", host, gen))
-	return "", errors.New("not in this test")
+	return instancectl.StartResponse{Unit: rootfsTestUnit(host, gen), Sandbox: "systemd", InvocationID: ""}, errors.New("not in this test")
 }
-func (c *rootfsWireControl) StartRootfsWorker(context.Context, string, string, int64, instancectl.StagedImage) (string, error) {
+func (c *rootfsWireControl) StartRootfsWorker(_ context.Context, host string, name string, _ int64, _ instancectl.StagedImage) (instancectl.StartResponse, error) {
 	c.rec("start-rootfs-worker")
-	return "", errors.New("not in this test")
+	return instancectl.StartResponse{Unit: instancectl.WorkerUnitName(host, name), Sandbox: "systemd", InvocationID: ""}, errors.New("not in this test")
 }
 func (c *rootfsWireControl) StopRootfs(context.Context, string, instancectl.Role, uint64, string, bool) error {
 	c.rec("stop-rootfs")
 	return nil
 }
-func (c *rootfsWireControl) CmdRootfs(context.Context, string, int64, instancectl.StagedImage) (string, error) {
+func (c *rootfsWireControl) CmdRootfs(_ context.Context, host string, _ int64, _ instancectl.StagedImage) (instancectl.StartResponse, error) {
 	c.rec("cmd-rootfs")
-	return "", errors.New("not in this test")
+	return instancectl.StartResponse{Unit: instancectl.RootfsUnitName(instancectl.RoleCmd, host), Sandbox: "systemd", InvocationID: ""}, errors.New("not in this test")
 }
 func (c *rootfsWireControl) CmdStatusRootfs(context.Context, string, string) (instancectl.CmdStatus, error) {
 	c.rec("cmdstatus-rootfs")

@@ -50,7 +50,7 @@ func (w *Worker) PurgeDemo(ctx context.Context, demoID, host string, ids []strin
 			err = w.purgeUnit(ctx, dir)
 		} else {
 			var l buildLayout
-			l, err = layoutIn(w.root, dir)
+			l, err = layoutFor(w.root, dir, w.SandboxFamily())
 			if err == nil {
 				err = w.cleanUnit(ctx, l)
 			}

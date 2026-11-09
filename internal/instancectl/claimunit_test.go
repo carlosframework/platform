@@ -47,12 +47,28 @@ func (u *unitCtl) run(ctx context.Context, args ...string) (string, error) {
 	case "stop":
 		if !u.stopLeavesActive {
 			u.state = "inactive"
+			u.pid = 0
 			u.setPopulated(false)
 		}
 	case "show":
+		if strings.HasPrefix(args[len(args)-1], UnitPrefixGVisor) {
+			return systemd257GVisorAbsent, nil
+		}
 		var out []string
 		for _, p := range strings.Split(args[2], ",") {
 			switch p {
+			case "LoadState":
+				out = append(out, "LoadState=loaded")
+			case "SubState":
+				state := "running"
+				if u.state == "inactive" {
+					state = "dead"
+				}
+				out = append(out, "SubState="+state)
+			case "ControlPID":
+				out = append(out, "ControlPID=0")
+			case "Job":
+				out = append(out, "Job=")
 			case "ActiveState":
 				out = append(out, "ActiveState="+u.state)
 			case "InvocationID":

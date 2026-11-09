@@ -1,0 +1,59 @@
+{
+  "release": "release-20261102.0",
+  "platforms": {
+    "linux-amd64": {
+      "tarball_url": "https://storage.googleapis.com/gvisor/releases/release/20261102.0/x86_64/gvisor.tar.zstd",
+      "tarball_sha512": "3c400f72be459b57b99b1c4f69be96bcd67eef3caf2078e595fc98e688b6b9a3af7802646b3dde7da8a9aba96d34f86be303e0430c7868ab2d13becdd403c0c1",
+      "sha256": "c5a5a7ba1209b605d08874fdd4429035f95afcb2d482bc95ed3fb13d31a25098",
+      "files": [
+        {
+          "path": "gvisor-bin/gvisor-proc-umounter",
+          "sha256": "b3bbbaef5ddc62084e5febd19d3acca14f3d42b2a25d8552fb40def699467019"
+        },
+        {
+          "path": "gvisor-bin/gvisor-sentry-prewarmer",
+          "sha256": "046e3ec1de3aa7b7ec7ce53b4f0d1e08db15987847606a8e361133d5c5bd3d73"
+        },
+        {
+          "path": "gvisor-bin/gvisor_sentry",
+          "sha256": "6dfd3af65e664663f332d0e4b9fb82452496e34ebc6cb568ae49f5b1ac9d8166"
+        },
+        {
+          "path": "gvisor-bin/runsc-fd-parking",
+          "sha256": "03af90d07ea466c10ecc3e3ba839b2a59540959dd3286aea3886917cba850c11"
+        },
+        {
+          "path": "runsc",
+          "sha256": "c5a5a7ba1209b605d08874fdd4429035f95afcb2d482bc95ed3fb13d31a25098"
+        }
+      ]
+    },
+    "linux-arm64": {
+      "tarball_url": "https://storage.googleapis.com/gvisor/releases/release/20261102.0/aarch64/gvisor.tar.zstd",
+      "tarball_sha512": "e829ca32eef36f4e960460a6dcb094d7945ab507e9bfe0275f09467ab9bfeb846528fddfd42349ad64bb4f5b02148e1065c06e573feb8f6a8b3f47efa30a7d2e",
+      "sha256": "cbca2f059fdbfd3563d7d7c10b4d77d534aaaa1f524ddb47d76b36285acc6499",
+      "files": [
+        {
+          "path": "gvisor-bin/gvisor-proc-umounter",
+          "sha256": "8ddecb8894b332be68e84faa073c073bbf1d6f046974d411fc02db03a73fde90"
+        },
+        {
+          "path": "gvisor-bin/gvisor-sentry-prewarmer",
+          "sha256": "6916df96d23f2248b6566f4c9033d636f5d867c0ac8e497ea52147b30e5b920b"
+        },
+        {
+          "path": "gvisor-bin/gvisor_sentry",
+          "sha256": "c394ae17b4a1ccf9d07085f17de9c11bc3de3958410e620f5f8138f6887e424e"
+        },
+        {
+          "path": "gvisor-bin/runsc-fd-parking",
+          "sha256": "e41db2da554154f282f2829a664a2c4234c163b9da74fc9b4388126223c7090c"
+        },
+        {
+          "path": "runsc",
+          "sha256": "cbca2f059fdbfd3563d7d7c10b4d77d534aaaa1f524ddb47d76b36285acc6499"
+        }
+      ]
+    }
+  }
+}

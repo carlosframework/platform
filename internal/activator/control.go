@@ -16,11 +16,11 @@ import (
 // channel (design §5.3). instancectl.Client is the production
 // implementation; tests use a fake.
 type Control interface {
-	Start(ctx context.Context, host string, role instancectl.Role, memoryMax int64) (string, error)
+	Start(ctx context.Context, host string, role instancectl.Role, memoryMax int64) (instancectl.StartResponse, error)
 	Seed(ctx context.Context, host string, memoryMax int64) (instancectl.SeedResponse, error)
 	// Cmd starts host's cmd unit and returns its invocation; CmdStatus
 	// long-polls it (run spec §5.4).
-	Cmd(ctx context.Context, host string, memoryMax int64) (string, error)
+	Cmd(ctx context.Context, host string, memoryMax int64) (instancectl.StartResponse, error)
 	CmdStatus(ctx context.Context, host, invocation string) (instancectl.CmdStatus, error)
 	Stop(ctx context.Context, host string, role instancectl.Role) error
 	Reset(ctx context.Context, host string, role instancectl.Role) error
@@ -37,9 +37,9 @@ var _ Control = (*instancectl.Client)(nil)
 // still satisfies Control. The backend asks for it only while
 // GenContainment is on.
 type GenControl interface {
-	StartGen(ctx context.Context, host string, n uint64, memoryMax int64) (string, error)
-	StartGenExe(ctx context.Context, host string, n uint64, memoryMax int64, x instancectl.StagedExe) (string, error)
-	StartSidecarExe(ctx context.Context, host string, memoryMax int64, x instancectl.StagedExe) (string, error)
+	StartGen(ctx context.Context, host string, n uint64, memoryMax int64) (instancectl.StartResponse, error)
+	StartGenExe(ctx context.Context, host string, n uint64, memoryMax int64, x instancectl.StagedExe) (instancectl.StartResponse, error)
+	StartSidecarExe(ctx context.Context, host string, memoryMax int64, x instancectl.StagedExe) (instancectl.StartResponse, error)
 	StopGen(ctx context.Context, host string, n uint64, kill bool) error
 	ResetGen(ctx context.Context, host string, n uint64) error
 	Parent(ctx context.Context, host string, memoryMax int64) error
@@ -64,12 +64,12 @@ var _ SizeControl = (*instancectl.Client)(nil)
 // runs from the image's own staged manifest. A Control without it refuses
 // every rootfs start (errNoRootfsControl), never a binary start instead.
 type RootfsControl interface {
-	StartRootfs(ctx context.Context, host string, gen uint64, memoryMax int64, img instancectl.StagedImage) (string, error)
-	StartRootfsWorker(ctx context.Context, host, name string, memoryMax int64, img instancectl.StagedImage) (string, error)
+	StartRootfs(ctx context.Context, host string, gen uint64, memoryMax int64, img instancectl.StagedImage) (instancectl.StartResponse, error)
+	StartRootfsWorker(ctx context.Context, host, name string, memoryMax int64, img instancectl.StagedImage) (instancectl.StartResponse, error)
 	// StopRootfs stops one rootfs unit; kill (a generation, or a one-shot
 	// cmd or tty unit) kills it outright, as GenControl.StopGen's does.
 	StopRootfs(ctx context.Context, host string, role instancectl.Role, gen uint64, worker string, kill bool) error
-	CmdRootfs(ctx context.Context, host string, memoryMax int64, img instancectl.StagedImage) (string, error)
+	CmdRootfs(ctx context.Context, host string, memoryMax int64, img instancectl.StagedImage) (instancectl.StartResponse, error)
 	// CmdStatusRootfs long-polls the rootfs cmd unit, as CmdStatus does the
 	// binary one.
 	CmdStatusRootfs(ctx context.Context, host, invocation string) (instancectl.CmdStatus, error)
@@ -88,10 +88,10 @@ var _ RootfsControl = (*instancectl.Client)(nil)
 // listened on or started. Rootfs code never names the binary three
 // (rootfsBinaryVerbs).
 type TTYControl interface {
-	TTY(ctx context.Context, host string, memoryMax int64) (string, error)
-	TTYExe(ctx context.Context, host string, memoryMax int64, x instancectl.StagedExe) (string, error)
+	TTY(ctx context.Context, host string, memoryMax int64) (instancectl.StartResponse, error)
+	TTYExe(ctx context.Context, host string, memoryMax int64, x instancectl.StagedExe) (instancectl.StartResponse, error)
 	TTYStatus(ctx context.Context, host, invocation string) (instancectl.CmdStatus, error)
-	TTYRootfs(ctx context.Context, host string, memoryMax int64, img instancectl.StagedImage) (string, error)
+	TTYRootfs(ctx context.Context, host string, memoryMax int64, img instancectl.StagedImage) (instancectl.StartResponse, error)
 	TTYStatusRootfs(ctx context.Context, host, invocation string) (instancectl.CmdStatus, error)
 }
 
@@ -106,7 +106,7 @@ var _ TTYControl = (*instancectl.Client)(nil)
 // the backend asks for it only when it has a file to name, and refuses
 // the start without it (stagedExeControl), never binding the link instead.
 type StagedExeControl interface {
-	StartExe(ctx context.Context, host string, role instancectl.Role, memoryMax int64, x instancectl.StagedExe) (string, error)
+	StartExe(ctx context.Context, host string, role instancectl.Role, memoryMax int64, x instancectl.StagedExe) (instancectl.StartResponse, error)
 	SeedExe(ctx context.Context, host string, memoryMax int64, x instancectl.StagedExe) (instancectl.SeedResponse, error)
 }
 

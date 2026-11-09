@@ -11,6 +11,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/demo"
+	"github.com/carlosframework/platform/internal/execsandbox"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 )
@@ -19,7 +20,7 @@ import (
 // DemoBox comes only from this root service's environment, never a request.
 func (s *Server) demoHandler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.DemoBox && (strings.HasPrefix(r.URL.Path, "/claim/") || r.Method == "POST" && (r.URL.Path == "/cmd" || r.URL.Path == "/tty" || r.URL.Path == "/seed")) {
+		if s.DemoBox && (s.ClaimStop == nil && strings.HasPrefix(r.URL.Path, "/claim/") || r.Method == "POST" && (r.URL.Path == "/cmd" || r.URL.Path == "/tty" || r.URL.Path == "/seed")) {
 			http.Error(w, demo.ErrPolicy.Error(), http.StatusForbidden)
 			return
 		}
@@ -43,6 +44,9 @@ func (s *Server) demoHandler(next http.Handler) http.Handler {
 func (s *Server) assertDemoUnit(ctx context.Context, host, unit string) error {
 	if !s.DemoBox {
 		return nil
+	}
+	if family, ok := sandboxUnitFamily(unit); ok && family == execsandbox.FamilyGVisor {
+		return s.assertGVisorUnit(ctx, host, unit)
 	}
 	out, err := s.Systemctl(ctx, "show", unit, "-p", "PrivateNetwork,NetworkNamespacePath,JoinsNamespaceOf,TemporaryFileSystem,RestrictAddressFamilies,IPAddressDeny,IPAddressAllow,MemoryMax,CPUWeight,CPUQuotaPerSecUSec,IOWeight,Slice")
 	if err != nil {
@@ -85,20 +89,30 @@ func (s *Server) assertDemoUnit(ctx context.Context, host, unit string) error {
 	if m["Slice"] != SliceName(host) {
 		return fmt.Errorf("%w: unit slice", demo.ErrPolicy)
 	}
-	if err := demoSizeShown(out); err != nil {
+	if err := demoSizeShown(out, execsandbox.FamilySystemd); err != nil {
 		return err
 	}
 	out, err = s.Systemctl(ctx, "show", SliceName(host), "-p", "MemoryMax,CPUWeight,CPUQuotaPerSecUSec,IOWeight")
 	if err != nil {
 		return fmt.Errorf("%w: slice readback: %v", demo.ErrPolicy, err)
 	}
-	return demoSizeShown(out)
+	return demoSizeShown(out, execsandbox.FamilySystemd)
 }
 
-func demoSizeShown(out string) error {
+func demoSizeShown(out string, family execsandbox.Family) error {
 	small, _ := cgroup.SizeByName("small")
+	physical := small.Limit
+	if family == execsandbox.FamilyGVisor {
+		physical = execsandbox.Physical(physical)
+		m := parseShow(out)
+		for k, w := range map[string]string{"MemoryHigh": strconv.FormatInt(cgroup.HighOf(physical.MemoryMax), 10), "MemorySwapMax": strconv.FormatInt(physical.MemoryMax, 10), "TasksMax": "320"} {
+			if m[k] != w {
+				return fmt.Errorf("%w: %s", demo.ErrPolicy, k)
+			}
+		}
+	}
 	rb := parseSizeShow(out)
-	if rb.SliceMemoryMax != small.Limit.MemoryMax || rb.CPUWeight != small.Shares.CPUWeight || rb.CPUQuotaPercent != small.Shares.CPUQuotaPercent || rb.IOWeight != small.Shares.IOWeight {
+	if rb.SliceMemoryMax != physical.MemoryMax || rb.CPUWeight != small.Shares.CPUWeight || rb.CPUQuotaPercent != small.Shares.CPUQuotaPercent || rb.IOWeight != small.Shares.IOWeight {
 		return fmt.Errorf("%w: size readback", demo.ErrPolicy)
 	}
 	return nil
@@ -106,7 +120,9 @@ func demoSizeShown(out string) error {
 
 // demoCgroup checks kernel values after launch, before reporting success.
 // Paths are derived from validated platform unit names, never systemd output.
-func (s *Server) demoCgroup(host, unit string) error {
+func (s *Server) demoCgroup(host, unit string) error { return s.demoCgroupReadback(host, unit, false) }
+
+func (s *Server) demoCgroupReadback(host, unit string, allowAbsent bool) error {
 	if !s.DemoBox {
 		return nil
 	}
@@ -114,15 +130,38 @@ func (s *Server) demoCgroup(host, unit string) error {
 		return demo.ErrPolicy
 	}
 	small, _ := cgroup.SizeByName("small")
+	family, ok := sandboxUnitFamily(unit)
+	_, esc, valid := ParseUnitName(unit)
+	if !valid || esc != Escape(provision.InstanceID(host)) {
+		return demo.ErrPolicy
+	}
+	if !ok || family == execsandbox.FamilyGVisor && unit != GVisorUnitName(host) {
+		return demo.ErrPolicy
+	}
+	limits := map[string]string{"memory.max": strconv.FormatInt(small.Limit.MemoryMax, 10), "cpu.weight": strconv.Itoa(small.Shares.CPUWeight), "io.weight": "default " + strconv.Itoa(small.Shares.IOWeight)}
+	if family == execsandbox.FamilyGVisor {
+		physical := execsandbox.Physical(small.Limit)
+		limits["memory.max"] = strconv.FormatInt(physical.MemoryMax, 10)
+		limits["memory.high"] = strconv.FormatInt(execsandbox.KernelMemoryHigh(cgroup.HighOf(physical.MemoryMax)), 10)
+		limits["memory.swap.max"] = limits["memory.max"]
+		limits["pids.max"] = "320"
+	}
 	for _, dir := range []string{filepath.Join(s.CgroupRoot, parentSlices, SliceName(host)), filepath.Join(s.CgroupRoot, parentSlices, SliceName(host), unit)} {
+		if allowAbsent {
+			if _, err := os.Stat(dir); os.IsNotExist(err) {
+				continue
+			} else if err != nil {
+				return err
+			}
+		}
 		read := func(name string) (string, error) {
 			b, e := os.ReadFile(filepath.Join(dir, name))
 			return strings.TrimSpace(string(b)), e
 		}
-		for name, want := range map[string]string{"memory.max": strconv.FormatInt(small.Limit.MemoryMax, 10), "cpu.weight": strconv.Itoa(small.Shares.CPUWeight), "io.weight": "default " + strconv.Itoa(small.Shares.IOWeight)} {
+		for name, want := range limits {
 			got, err := read(name)
 			if err != nil || got != want {
-				return fmt.Errorf("%w: %s kernel readback", demo.ErrPolicy, name)
+				return fmt.Errorf("%w: %s kernel readback got %q want %q (read: %v)", demo.ErrPolicy, name, got, want, err)
 			}
 		}
 		raw, err := read("cpu.max")

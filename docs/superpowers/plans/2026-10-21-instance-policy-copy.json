@@ -83,7 +83,7 @@
     {"id": "GAP-1", "file": "internal/updatewords/words_surfaces.go", "text": "usage: carlos instances set <host> [--app <a>] [--updates auto|manual] [--channel <c>] [--major <n>] [--pin <build>] [--size small|standard|large|xlarge|default] (an empty value clears an update setting)"},
     {"id": "GAP-2", "file": "apps_swap.go", "text": "usage: carlos apps set <app> [--copies <n>] [--swap overlap|hold] [--swap-concurrency <n>] [--interactive on|off] [--account <sqid|name>] [--account-id <sqid>] [--console <origin>] [--egress-allow <ip,...>] [--size <size>]\n", "superseded_by": "SR-2-C13", "note": "Replaced verbatim by SR-2-C13 in the stateless replicas copy deck for Plan 2 slice 1a."},
     {"id": "GAP-3", "file": "apps_swap.go", "text": "app whose swap or instance policy to set"},
-    {"id": "IP3-04", "file": "status_instances.go", "text": "BOX  REGION  HOST  LAYOUT  SIZE  EGRESS  REASON"},
+    {"id": "IP3-04", "file": "status_instances.go", "text": "BOX  REGION  HOST  LAYOUT  INSTANCE-SANDBOX  SIZE  EGRESS  REASON"},
     {"id": "IP3-08", "file": "status_instances.go", "text": "-"},
     {"id": "IP3-12", "file": "status_instances.go", "text": "-"},
     {"id": "IP3-09", "file": "status_instances.go", "text": "A size after > is the wanted size. A larger size takes effect at the instance's next start or deploy; a smaller size waits for a cold start. Restart the instance to apply the new memory size now."},

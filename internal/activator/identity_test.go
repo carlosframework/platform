@@ -296,34 +296,36 @@ func exeLine(verb, host, what string, x instancectl.StagedExe) string {
 	return fmt.Sprintf("%s %s %s %s %s %s", verb, host, what, x.Path, x.Version, x.Digest)
 }
 
-func (c identityControl) StartExe(_ context.Context, host string, role instancectl.Role, max int64, x instancectl.StagedExe) (string, error) {
+func (c identityControl) StartExe(_ context.Context, host string, role instancectl.Role, max int64, x instancectl.StagedExe) (instancectl.StartResponse, error) {
 	c.rec(exeLine("startexe", host, string(role), x))
 	c.rec(fmt.Sprintf("tier startexe %d", max))
 	if c.onStart != nil {
 		c.onStart()
 	}
-	return c.inv, c.startErr
+	return instancectl.StartResponse{Unit: instancectl.UnitName(role, host), Sandbox: "systemd", InvocationID: c.inv}, c.startErr
 }
 func (c identityControl) SeedExe(_ context.Context, host string, max int64, x instancectl.StagedExe) (instancectl.SeedResponse, error) {
 	c.rec(exeLine("seedexe", host, "seed", x))
 	c.rec(fmt.Sprintf("tier seedexe %d", max))
-	return c.seed, nil
+	res := c.seed
+	res.Unit, res.Sandbox = instancectl.UnitName(instancectl.RoleSeed, host), "systemd"
+	return res, nil
 }
-func (c identityControl) StartGen(_ context.Context, host string, n uint64, _ int64) (string, error) {
+func (c identityControl) StartGen(_ context.Context, host string, n uint64, _ int64) (instancectl.StartResponse, error) {
 	c.rec(fmt.Sprintf("startgen %s %d", host, n))
-	return "", errors.New("test: the live-link generation start was used")
+	return instancectl.StartResponse{Unit: instancectl.GenUnitName(host, n), Sandbox: "systemd", InvocationID: ""}, errors.New("test: the live-link generation start was used")
 }
-func (c identityControl) StartGenExe(_ context.Context, host string, n uint64, max int64, x instancectl.StagedExe) (string, error) {
+func (c identityControl) StartGenExe(_ context.Context, host string, n uint64, max int64, x instancectl.StagedExe) (instancectl.StartResponse, error) {
 	c.rec(exeLine("startgenexe", host, fmt.Sprint(n), x))
 	c.rec(fmt.Sprintf("tier startgenexe %d", max))
 	if c.onStart != nil {
 		c.onStart()
 	}
-	return c.inv, c.startErr
+	return instancectl.StartResponse{Unit: instancectl.GenUnitName(host, n), Sandbox: "systemd", InvocationID: c.inv}, c.startErr
 }
-func (c identityControl) StartSidecarExe(_ context.Context, host string, _ int64, x instancectl.StagedExe) (string, error) {
+func (c identityControl) StartSidecarExe(_ context.Context, host string, _ int64, x instancectl.StagedExe) (instancectl.StartResponse, error) {
 	c.rec(exeLine("startsidecarexe", host, "sidecar", x))
-	return c.inv, nil
+	return instancectl.StartResponse{Unit: instancectl.UnitName(instancectl.RoleSidecar, host), Sandbox: "systemd", InvocationID: c.inv}, nil
 }
 func (c identityControl) StopGen(_ context.Context, host string, n uint64, kill bool) error {
 	c.rec(fmt.Sprintf("stopgen %s %d kill=%v", host, n, kill))

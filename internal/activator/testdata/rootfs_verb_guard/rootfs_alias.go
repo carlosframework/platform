@@ -17,7 +17,7 @@ func (b *ExecBackend) verbGuardAlias(ctx context.Context, rt registry.Route) err
 		return err
 	}
 	var starter interface {
-		Cmd(ctx context.Context, host string, memoryMax int64) (string, error)
+		Cmd(ctx context.Context, host string, memoryMax int64) (instancectl.StartResponse, error)
 	} = b.Control
 	_, err := starter.Cmd(ctx, rt.Host, 0)
 	return err

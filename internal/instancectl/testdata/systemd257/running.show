@@ -1,0 +1,11 @@
+MainPID=817
+ControlPID=0
+Result=success
+ExecMainStatus=0
+ControlGroup=/system.slice/cron.service
+Id=cron.service
+LoadState=loaded
+ActiveState=active
+SubState=running
+Job=
+InvocationID=2900ddbbe7194f11825014d76b6ba319

@@ -19,13 +19,13 @@ type queuingControl struct {
 	queued bool
 }
 
-func (q *queuingControl) Start(ctx context.Context, host string, role instancectl.Role, max int64) (string, error) {
+func (q *queuingControl) Start(ctx context.Context, host string, role instancectl.Role, max int64) (instancectl.StartResponse, error) {
 	q.rec("start " + host + " " + string(role))
 	q.mu.Lock()
 	q.queued = true
 	q.mu.Unlock()
 	<-ctx.Done()
-	return "", ctx.Err()
+	return instancectl.StartResponse{Unit: instancectl.UnitName(role, host), Sandbox: "systemd", InvocationID: ""}, ctx.Err()
 }
 
 func (q *queuingControl) Stop(ctx context.Context, host string, role instancectl.Role) error {

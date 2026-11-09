@@ -243,7 +243,7 @@ func TestDemoReadyReportsRootMode(t *testing.T) {
 		s := &Server{DemoBox: mode, probed: true, report: ProbeReport{Ready: true}}
 		w := httptest.NewRecorder()
 		s.handleReady(w, httptest.NewRequest("GET", "/ready", nil))
-		if w.Code != 204 || (w.Header().Get("Carlos-Demo-Box") == "1") != mode {
+		if w.Code != 200 || (w.Header().Get("Carlos-Demo-Box") == "1") != mode {
 			t.Fatalf("mode=%v status=%d headers=%v", mode, w.Code, w.Header())
 		}
 	}

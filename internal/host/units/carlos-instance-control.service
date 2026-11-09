@@ -26,12 +26,15 @@
 [Unit]
 Description=carlos instance control (root: start/stop carlos-instance*@ units for the agent)
 Requires=carlos-instance-control.socket data-instances.mount run-carlos-instances.mount run-carlos-logs.mount
-After=data-instances.mount run-carlos-instances.mount run-carlos-logs.mount
+Wants=carlos-runsc.service
+After=data-instances.mount run-carlos-instances.mount run-carlos-logs.mount carlos-runsc.service
 # Startup hairpin recovery may revoke or roll back saved rules, so wait for
 # nftables to load them. Ordering alone leaves non-group boxes unaffected.
 After=nftables.service
 
 [Service]
+EnvironmentFile=-/etc/carlos/host.env
+UnsetEnvironment=CARLOS_HOST_CLAIM
 ExecStart=/opt/carlos/carlos instance-control
 # The edge is ordered After= control (T1/DR-4), so a socket-activated start
 # of a dead control queues behind any edge stop job and stalls the agent's
@@ -42,6 +45,7 @@ ProtectSystem=strict
 # /run/systemd/system: per-generation runtime drop-ins (zero-downtime
 # deploys, plan 2 D1) and escaped .mount units for demo snapshot disks.
 ReadWritePaths=/run/carlos-control /run/systemd/system
+ReadWritePaths=/var/lib/carlos/oci-rootfs
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

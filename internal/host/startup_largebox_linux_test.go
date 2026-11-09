@@ -1129,14 +1129,22 @@ func writeLargeBoxCerts(t *testing.T, dir string, hosts []string) *x509.CertPool
 // behind its Systemctl seam: every call waits for warm, then the box's
 // leftover units are listed active and each stop takes largeBoxUnitStop.
 type largeBoxControl struct {
-	warm  chan struct{}
-	units string
-	stops atomic.Int32
+	inactive, gvisorAbsent string
+	warm                   chan struct{}
+	units                  string
+	stops                  atomic.Int32
 }
 
 func startLargeBoxControl(t *testing.T, path string, hosts []string) *largeBoxControl {
 	t.Helper()
 	c := &largeBoxControl{warm: make(chan struct{})}
+	for name, dst := range map[string]*string{"inactive.show": &c.inactive, "gvisor-not-found.show": &c.gvisorAbsent} {
+		raw, err := os.ReadFile(filepath.Join("..", "instancectl", "testdata", "systemd257", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		*dst = string(raw)
+	}
 	var units strings.Builder
 	for _, h := range hosts {
 		fmt.Fprintf(&units, "%s loaded active running carlos instance\n", instancectl.UnitName(instancectl.RoleRun, h))
@@ -1180,6 +1188,13 @@ func (c *largeBoxControl) systemctl(ctx context.Context, args ...string) (string
 		c.stops.Add(1)
 		return "", nil
 	case "show":
+		if strings.Contains(strings.Join(args, " "), "LoadState,ActiveState") {
+			unit := args[len(args)-1]
+			if strings.HasPrefix(unit, instancectl.UnitPrefixGVisor) {
+				return c.gvisorAbsent, nil
+			}
+			return strings.ReplaceAll(c.inactive, "systemd-tmpfiles-clean.service", unit), nil
+		}
 		return "inactive\n", nil
 	}
 	return "", fmt.Errorf("systemctl %v: not part of a sweep", args)

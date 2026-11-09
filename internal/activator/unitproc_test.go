@@ -64,23 +64,25 @@ type fakeControl struct {
 }
 
 func (f *fakeControl) rec(s string) { f.mu.Lock(); f.calls = append(f.calls, s); f.mu.Unlock() }
-func (f *fakeControl) Start(_ context.Context, host string, role instancectl.Role, max int64) (string, error) {
+func (f *fakeControl) Start(_ context.Context, host string, role instancectl.Role, max int64) (instancectl.StartResponse, error) {
 	f.rec("start " + host + " " + string(role))
 	if f.onStart != nil {
 		f.onStart()
 	}
-	return f.inv, f.startErr
+	return instancectl.StartResponse{Unit: instancectl.UnitName(role, host), Sandbox: "systemd", InvocationID: f.inv}, f.startErr
 }
 func (f *fakeControl) Seed(_ context.Context, host string, max int64) (instancectl.SeedResponse, error) {
 	f.rec("seed " + host)
 	if f.onSeed != nil {
 		f.onSeed()
 	}
-	return f.seed, nil
+	res := f.seed
+	res.Unit, res.Sandbox = instancectl.UnitName(instancectl.RoleSeed, host), "systemd"
+	return res, nil
 }
-func (f *fakeControl) Cmd(_ context.Context, host string, max int64) (string, error) {
+func (f *fakeControl) Cmd(_ context.Context, host string, max int64) (instancectl.StartResponse, error) {
 	f.rec("cmd " + host)
-	return f.cmdInv, f.cmdErr
+	return instancectl.StartResponse{Unit: instancectl.UnitName(instancectl.RoleCmd, host), Sandbox: "systemd", InvocationID: f.cmdInv}, f.cmdErr
 }
 func (f *fakeControl) CmdStatus(_ context.Context, host, inv string) (instancectl.CmdStatus, error) {
 	f.rec("cmdstatus " + host + " " + inv)
@@ -114,18 +116,18 @@ func (f *fakeControl) recImage(img instancectl.StagedImage) {
 	f.rootfsImages = append(f.rootfsImages, img)
 	f.mu.Unlock()
 }
-func (f *fakeControl) StartRootfs(_ context.Context, host string, gen uint64, max int64, img instancectl.StagedImage) (string, error) {
+func (f *fakeControl) StartRootfs(_ context.Context, host string, gen uint64, max int64, img instancectl.StagedImage) (instancectl.StartResponse, error) {
 	f.rec(fmt.Sprintf("start-rootfs %s gen=%d memory_max=%d process=%s version=%s", host, gen, max, img.Process, img.Version))
 	f.recImage(img)
 	if f.onStart != nil {
 		f.onStart()
 	}
-	return f.inv, f.startErr
+	return instancectl.StartResponse{Unit: rootfsTestUnit(host, gen), Sandbox: "systemd", InvocationID: f.inv}, f.startErr
 }
-func (f *fakeControl) StartRootfsWorker(_ context.Context, host, name string, max int64, img instancectl.StagedImage) (string, error) {
+func (f *fakeControl) StartRootfsWorker(_ context.Context, host, name string, max int64, img instancectl.StagedImage) (instancectl.StartResponse, error) {
 	f.rec(fmt.Sprintf("start-rootfs-worker %s %s memory_max=%d process=%s version=%s", host, name, max, img.Process, img.Version))
 	f.recImage(img)
-	return f.inv, f.startErr
+	return instancectl.StartResponse{Unit: instancectl.WorkerUnitName(host, name), Sandbox: "systemd", InvocationID: f.inv}, f.startErr
 }
 func (f *fakeControl) StopRootfs(_ context.Context, host string, role instancectl.Role, gen uint64, worker string, kill bool) error {
 	f.rec(fmt.Sprintf("stop-rootfs %s role=%s gen=%d worker=%s kill=%v", host, role, gen, worker, kill))
@@ -150,10 +152,10 @@ func (f *fakeControl) setStopRootfsErr(err error) {
 	f.stopRootfsErr = err
 	f.mu.Unlock()
 }
-func (f *fakeControl) CmdRootfs(_ context.Context, host string, max int64, img instancectl.StagedImage) (string, error) {
+func (f *fakeControl) CmdRootfs(_ context.Context, host string, max int64, img instancectl.StagedImage) (instancectl.StartResponse, error) {
 	f.rec(fmt.Sprintf("cmd-rootfs %s memory_max=%d process=%s version=%s", host, max, img.Process, img.Version))
 	f.recImage(img)
-	return f.cmdInv, f.cmdErr
+	return instancectl.StartResponse{Unit: instancectl.RootfsUnitName(instancectl.RoleCmd, host), Sandbox: "systemd", InvocationID: f.cmdInv}, f.cmdErr
 }
 func (f *fakeControl) CmdStatusRootfs(_ context.Context, host, inv string) (instancectl.CmdStatus, error) {
 	f.rec("cmdstatus-rootfs " + host + " " + inv)
@@ -164,22 +166,22 @@ func (f *fakeControl) ReadyRootfs(context.Context) error {
 	return f.readyRootfsErr
 }
 
-func (f *fakeControl) TTY(_ context.Context, host string, max int64) (string, error) {
+func (f *fakeControl) TTY(_ context.Context, host string, max int64) (instancectl.StartResponse, error) {
 	f.rec(fmt.Sprintf("tty %s memory_max=%d", host, max))
-	return f.ttyInv, f.ttyErr
+	return instancectl.StartResponse{Unit: instancectl.UnitName(instancectl.RoleTTY, host), Sandbox: "systemd", InvocationID: f.ttyInv}, f.ttyErr
 }
-func (f *fakeControl) TTYExe(_ context.Context, host string, max int64, x instancectl.StagedExe) (string, error) {
+func (f *fakeControl) TTYExe(_ context.Context, host string, max int64, x instancectl.StagedExe) (instancectl.StartResponse, error) {
 	f.rec(fmt.Sprintf("tty-exe %s memory_max=%d version=%s", host, max, x.Version))
-	return f.ttyInv, f.ttyErr
+	return instancectl.StartResponse{Unit: instancectl.UnitName(instancectl.RoleTTY, host), Sandbox: "systemd", InvocationID: f.ttyInv}, f.ttyErr
 }
 func (f *fakeControl) TTYStatus(_ context.Context, host, inv string) (instancectl.CmdStatus, error) {
 	f.rec("ttystatus " + host + " " + inv)
 	return f.ttyStatus, nil
 }
-func (f *fakeControl) TTYRootfs(_ context.Context, host string, max int64, img instancectl.StagedImage) (string, error) {
+func (f *fakeControl) TTYRootfs(_ context.Context, host string, max int64, img instancectl.StagedImage) (instancectl.StartResponse, error) {
 	f.rec(fmt.Sprintf("tty-rootfs %s memory_max=%d process=%s version=%s", host, max, img.Process, img.Version))
 	f.recImage(img)
-	return f.ttyInv, f.ttyErr
+	return instancectl.StartResponse{Unit: instancectl.RootfsUnitName(instancectl.RoleTTY, host), Sandbox: "systemd", InvocationID: f.ttyInv}, f.ttyErr
 }
 func (f *fakeControl) TTYStatusRootfs(_ context.Context, host, inv string) (instancectl.CmdStatus, error) {
 	f.rec("ttystatus-rootfs " + host + " " + inv)

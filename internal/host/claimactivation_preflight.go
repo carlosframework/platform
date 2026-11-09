@@ -137,11 +137,8 @@ func claimActivationLocalUnits(r ClaimRuntimeResources) error {
 				return hostwrite.ErrUnavailable
 			}
 			if entry.IsDir() {
-				if r.Mode == "agent" && filepath.Dir(path) == "/run/systemd/system" && strings.HasSuffix(name, ".d") {
-					role, _, ordinary := instancectl.ParseUnitName(strings.TrimSuffix(name, ".d"))
-					if ordinary && role == instancectl.RoleRun {
-						return fs.SkipDir
-					}
+				if claimPreflightSkipDropin(r.Mode, filepath.Dir(path), name) {
+					return fs.SkipDir
 				}
 				return nil
 			}
@@ -170,4 +167,12 @@ func claimActivationLocalUnits(r ClaimRuntimeResources) error {
 		}
 	}
 	return nil
+}
+
+func claimPreflightSkipDropin(mode, parent, name string) bool {
+	if mode != "agent" || parent != "/run/systemd/system" || !strings.HasSuffix(name, ".d") {
+		return false
+	}
+	role, _, ordinary := instancectl.ParseUnitName(strings.TrimSuffix(name, ".d"))
+	return ordinary && role == instancectl.RoleRun
 }

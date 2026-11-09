@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/cgroup"
+	"github.com/carlosframework/platform/internal/execsandbox"
 	"github.com/carlosframework/platform/internal/provision"
 )
 
@@ -22,6 +23,7 @@ import (
 // idle. Root calls it only after validating the reservation under the host
 // guard; it adds no request surface of its own.
 type ClaimUnits struct {
+	SandboxEffective     execsandbox.Effective
 	BoundHost, BoundUnit string
 	BoundAddr            string
 	Systemctl            func(context.Context, ...string) (string, error)
@@ -134,6 +136,9 @@ func (u ClaimUnits) StartChecked(ctx context.Context, in ClaimUnit, launch Launc
 }
 
 func (u ClaimUnits) start(ctx context.Context, in ClaimUnit, launch *Launch, check func() error, permit *ClaimExecPermit) (ClaimUnitStarted, error) {
+	if u.SandboxEffective == execsandbox.EffectiveGVisor {
+		return ClaimUnitStarted{}, execsandbox.ErrClaims
+	}
 	tier, ok := claimTier(in.MemoryMax)
 	if u.Systemctl == nil || u.CgroupRoot == "" || u.ExeRoot == "" || !ok || !provision.ValidHostShape(in.Host) ||
 		!filepath.IsAbs(in.Executable) || filepath.Clean(in.Executable) != in.Executable || in.Executable == SystemBinary || strings.HasPrefix(in.Executable, LiveDir+"/") {

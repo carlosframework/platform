@@ -128,17 +128,17 @@ func (g *goldenControl) record() string {
 	return strings.Join(g.verbs, "\n") + "\n--- fakeControl\n" + strings.Join(g.callList(), "\n") + "\n"
 }
 
-func (g *goldenControl) Cmd(ctx context.Context, host string, max int64) (string, error) {
+func (g *goldenControl) Cmd(ctx context.Context, host string, max int64) (instancectl.StartResponse, error) {
 	g.note(fmt.Sprintf("Cmd host=%s memory_max=%d", host, max))
 	return g.fakeControl.Cmd(ctx, host, max)
 }
 
-func (g *goldenControl) CmdExe(_ context.Context, host string, max int64, x instancectl.StagedExe) (string, error) {
+func (g *goldenControl) CmdExe(_ context.Context, host string, max int64, x instancectl.StagedExe) (instancectl.StartResponse, error) {
 	g.note(fmt.Sprintf("CmdExe host=%s memory_max=%d exe=%+v", host, max, x))
-	return g.cmdInv, g.cmdErr
+	return instancectl.StartResponse{Unit: instancectl.UnitName(instancectl.RoleCmd, host), Sandbox: "systemd", InvocationID: g.cmdInv}, g.cmdErr
 }
 
-func (g *goldenControl) StartGenExe(ctx context.Context, host string, n uint64, max int64, x instancectl.StagedExe) (string, error) {
+func (g *goldenControl) StartGenExe(ctx context.Context, host string, n uint64, max int64, x instancectl.StagedExe) (instancectl.StartResponse, error) {
 	g.note(fmt.Sprintf("StartGenExe host=%s gen=%d memory_max=%d exe=%+v", host, n, max, x))
 	return g.fakeGenControl.StartGenExe(ctx, host, n, max, x)
 }

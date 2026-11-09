@@ -66,9 +66,9 @@ func TestPlan14GenerationBackendDirectBoundary(t *testing.T) {
 
 type generationBackendControl struct{ identityControl }
 
-func (c generationBackendControl) StartGen(_ context.Context, host string, n uint64, max int64) (string, error) {
+func (c generationBackendControl) StartGen(_ context.Context, host string, n uint64, max int64) (instancectl.StartResponse, error) {
 	c.rec(fmt.Sprintf("startgen %s %d %d", host, n, max))
-	return c.inv, nil
+	return instancectl.StartResponse{Unit: instancectl.GenUnitName(host, n), Sandbox: "systemd", InvocationID: c.inv}, nil
 }
 
 func TestPlan14GenerationBackendControlBoundary(t *testing.T) {
@@ -86,10 +86,10 @@ func TestPlan14GenerationBackendControlBoundary(t *testing.T) {
 					}
 					inv, err := b.startRole(t.Context(), registry.Route{Host: "direct.example"}, instancectl.RoleRun, gen, exe, cgroup.Limit{})
 					if claimed {
-						if !errors.Is(err, ErrClaimIsolationUnavailable) || inv != "" || ctl.joined() != "" {
+						if !errors.Is(err, ErrClaimIsolationUnavailable) || inv.InvocationID != "" || ctl.joined() != "" {
 							t.Fatalf("unreserved control launch: inv=%q calls=%q err=%v", inv, ctl.joined(), err)
 						}
-					} else if err != nil || inv != "inv1" || ctl.joined() == "" {
+					} else if err != nil || inv.InvocationID != "inv1" || ctl.joined() == "" {
 						t.Fatalf("legacy control launch: inv=%q calls=%q err=%v", inv, ctl.joined(), err)
 					}
 				})

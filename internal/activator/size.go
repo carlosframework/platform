@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/cgroup"
+	"github.com/carlosframework/platform/internal/execsandbox"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/registry"
 )
@@ -104,7 +105,7 @@ func (a *Service) tierSource() genTierer {
 // a socket of its own, so startRole started it through GenControl), else 0,
 // the run template's slice alone. A canonical handle is numbered with
 // generations off too, but no unit has that number (Astra plan R1-8). The
-// agent's status reads the memory in force from that unit's cgroup.
+// size controller uses this generation number for live resizing.
 func genUnitOf(rt registry.Route, g Gen) uint64 {
 	if !g.Worker && linksCanonical(rt, g) {
 		return g.N
@@ -112,15 +113,19 @@ func genUnitOf(rt registry.Route, g Gen) uint64 {
 	return 0
 }
 
-// SizeState is an awake instance's size (#329): Gen is the generation unit
+// SizeState is an awake instance's size (#329): Unit is the observed unit,
+// Sandbox its family, and Gen is the generation unit
 // it serves from (0: the slice alone), Raised that a swap holds the parent,
 // and Want the size its route and build run at now. Memory reaches Want at
 // the next start or swap (spec §5.4 rev 10); until then the status shows
 // the change pending.
 type SizeState struct {
-	Gen    uint64
-	Raised bool
-	Want   cgroup.Size
+	// Unit and Sandbox come from the retained handle, never from box policy.
+	Unit    string
+	Sandbox execsandbox.Family
+	Gen     uint64
+	Raised  bool
+	Want    cgroup.Size
 }
 
 // SizeState answers for an awake instance that is not a worker.
@@ -132,6 +137,11 @@ func (a *Service) SizeState(host string) (SizeState, bool) {
 		return SizeState{}, false
 	}
 	st := SizeState{Gen: genUnitOf(e.route, e.gen), Raised: e.ops.raised}
+	if p, ok := e.proc.(interface {
+		UnitIdentity() (string, execsandbox.Family)
+	}); ok {
+		st.Unit, st.Sandbox = p.UnitIdentity()
+	}
 	rt, build := a.sizedRouteLocked(e), e.gen.Build
 	a.mu.Unlock()
 	st.Want = EffectiveSize(a.tierSource(), rt, build)

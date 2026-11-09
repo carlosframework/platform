@@ -15,6 +15,7 @@ package instancectl
 import (
 	"errors"
 	"fmt"
+	"github.com/carlosframework/platform/internal/execsandbox"
 	"path"
 	"path/filepath"
 	"strconv"
@@ -29,9 +30,11 @@ import (
 type Role string
 
 const (
-	RoleRun     Role = "run"
-	RoleSeed    Role = "seed"
-	RoleSidecar Role = "sidecar"
+	RoleRun Role = "run"
+	// RoleGVisorRun is a discovery kind, never an accepted request role.
+	RoleGVisorRun Role = "gvisor-run"
+	RoleSeed      Role = "seed"
+	RoleSidecar   Role = "sidecar"
 	// RoleCmd is one `carlos run` command (run spec §5.4). "run" is the
 	// serving role already, so the command's role is cmd.
 	RoleCmd Role = "cmd"
@@ -87,6 +90,7 @@ func Escape(s string) string {
 // platform's to start, stop and sweep; nothing else is (design §5.3).
 const (
 	UnitPrefixRun     = "carlos-instance@"
+	UnitPrefixGVisor  = "carlos-instance-gvisor@"
 	UnitPrefixSeed    = "carlos-instance-seed@"
 	UnitPrefixSidecar = "carlos-instance-sidecar@"
 	UnitPrefixCmd     = "carlos-instance-cmd@"
@@ -139,7 +143,7 @@ func prefixFor(role Role) string {
 		return UnitPrefixCmd
 	case RoleTTY:
 		return UnitPrefixTTY
-	case RoleWorker:
+	case RoleWorker, roleGen, roleProbe, roleBuild, RoleGVisorRun:
 		return ""
 	}
 	return UnitPrefixRun
@@ -462,7 +466,7 @@ func ParseUnitName(unit string) (Role, string, bool) {
 	}{
 		{UnitPrefixSeed, RoleSeed}, {UnitPrefixSidecar, RoleSidecar}, {UnitPrefixCmd, RoleCmd}, {UnitPrefixTTY, RoleTTY},
 		{UnitPrefixRootfsCmd, RoleCmd}, {UnitPrefixRootfsTTY, RoleTTY}, {UnitPrefixRootfs, RoleRun},
-		{UnitPrefixRun, RoleRun},
+		{UnitPrefixRun, RoleRun}, {UnitPrefixGVisor, RoleGVisorRun},
 	} {
 		if strings.HasPrefix(body, p.prefix) {
 			esc := strings.TrimPrefix(body, p.prefix)
@@ -643,8 +647,11 @@ type VerdictLine struct {
 
 // ProbeReport is what the probe prints and what /ready answers with.
 type ProbeReport struct {
-	Ready bool          `json:"ready"`
-	Lines []VerdictLine `json:"lines"`
+	Sandbox     execsandbox.Effective `json:"sandbox,omitempty"`
+	ExecSandbox *execsandbox.State    `json:"exec_sandbox,omitempty"`
+	Ready       bool                  `json:"ready"`
+	Lines       []VerdictLine         `json:"lines"`
+	Nonce       string                `json:"nonce,omitempty"`
 }
 
 // BuildHeader carries the control service's version.Build on every /ready
@@ -657,14 +664,18 @@ const BuildHeader = "X-Carlos-Build"
 
 // Responses of the control verbs (design §5.3).
 type StartResponse struct {
-	InvocationID string `json:"invocation_id"`
+	Unit         string                `json:"unit,omitempty"`
+	Sandbox      execsandbox.Effective `json:"sandbox,omitempty"`
+	InvocationID string                `json:"invocation_id"`
 }
 
 type SeedResponse struct {
-	InvocationID string `json:"invocation_id"`
-	Result       string `json:"result"`
-	Status       string `json:"status"`
-	Code         string `json:"code"`
+	Unit         string                `json:"unit,omitempty"`
+	Sandbox      execsandbox.Effective `json:"sandbox,omitempty"`
+	InvocationID string                `json:"invocation_id"`
+	Result       string                `json:"result"`
+	Status       string                `json:"status"`
+	Code         string                `json:"code"`
 }
 
 // CmdStatus is GET /cmd/{host}'s answer (run spec §5.4). State is running,

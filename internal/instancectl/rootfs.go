@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/cgroup"
+	"github.com/carlosframework/platform/internal/execsandbox"
 	"github.com/carlosframework/platform/internal/instancefs"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
@@ -626,6 +627,10 @@ func (s *Server) rootfsPreflight(w http.ResponseWriter, host string, role Role, 
 // and the post-start check of the unit's placement and its
 // MemoryDenyWriteExecute.
 func (s *Server) startRootfs(w http.ResponseWriter, r *http.Request, req request) {
+	if s.effectiveSandbox() == execsandbox.EffectiveGVisor {
+		http.Error(w, execsandbox.ErrRootfs.Error(), 503)
+		return
+	}
 	ctx := r.Context()
 	if req.role != RoleRun && req.role != RoleWorker {
 		http.Error(w, "role "+string(req.role)+" has no rootfs launch; the rootfs launch roles are run and worker", http.StatusBadRequest)
@@ -788,7 +793,7 @@ func (s *Server) startRootfs(w http.ResponseWriter, r *http.Request, req request
 	}
 	s.logf("instance-control: %s: started %s from %s memory.max=%d (prepared in %s, reload %s, start %s)", req.host, unit, launch.Version, req.tier.MemoryMax,
 		startAt.Sub(began).Round(time.Millisecond), reload, time.Since(startAt).Round(time.Millisecond))
-	writeJSON(w, http.StatusOK, StartResponse{InvocationID: inv})
+	writeJSON(w, http.StatusOK, StartResponse{Unit: unit, Sandbox: s.effectiveSandbox(), InvocationID: inv})
 }
 
 // rootfsStartFailure is the 502 text of a failed systemctl start: when
@@ -1018,6 +1023,10 @@ func (s *Server) reportedGroupEmpty(ctx, wait context.Context, unit string, ever
 // invocation. The jit drop-in, its reload and the effective-property check
 // are the same for both roles (R11).
 func (s *Server) startRootfsCmd(w http.ResponseWriter, r *http.Request, req request, role Role) {
+	if s.effectiveSandbox() == execsandbox.EffectiveGVisor {
+		http.Error(w, execsandbox.ErrRootfs.Error(), 503)
+		return
+	}
 	if !OneShot(role) {
 		http.Error(w, "role "+string(role)+" is not a one-shot role", http.StatusInternalServerError)
 		return
@@ -1118,7 +1127,7 @@ func (s *Server) startRootfsCmd(w http.ResponseWriter, r *http.Request, req requ
 				return
 			}
 			s.logf("instance-control: %s: started %s (%s) from %s memory.max=%d", req.host, unit, launch.Process, launch.Version, req.tier.MemoryMax)
-			writeJSON(w, http.StatusOK, StartResponse{InvocationID: inv})
+			writeJSON(w, http.StatusOK, StartResponse{Unit: unit, Sandbox: s.effectiveSandbox(), InvocationID: inv})
 			return
 		}
 		if time.Now().After(deadline) || ctx.Err() != nil {
@@ -1154,6 +1163,7 @@ func (s *Server) stopRootfs(w http.ResponseWriter, r *http.Request, req request)
 		defer release()
 		if err != nil {
 			_, _ = s.Systemctl(ctx, "stop", unit)
+			s.stopRunFamiliesBestEffort(ctx, req.host)
 			http.Error(w, "stop: "+err.Error(), http.StatusBadGateway)
 			return
 		}
@@ -1220,6 +1230,14 @@ func (s *Server) setRootfsReport(r ProbeReport) {
 // drop-in: it proves the default (R11). Whatever goes wrong is a failing
 // line, so readiness is never the default.
 func (s *Server) runRootfsProbe(ctx context.Context) {
+	if s.effectiveSandbox() == execsandbox.EffectiveGVisor {
+		s.setRootfsReport(sandboxReport(execsandbox.ErrRootfs))
+		return
+	}
+	if err := s.sandboxAdmission(ctx); err != nil {
+		s.setRootfsReport(sandboxReport(err))
+		return
+	}
 	if s.DemoBox {
 		s.setRootfsReport(ProbeReport{Lines: []VerdictLine{{Check: "demo", Verdict: "fail", Detail: "DEMO-POLICY"}}})
 		return
@@ -1325,6 +1343,9 @@ func fileSHA256(path string) (string, error) {
 // probe is the reason, a synthetic nested line naming its first failing
 // check is put first.
 func (s *Server) ReadyRootfs() (ProbeReport, bool) {
+	if s.effectiveSandbox() == execsandbox.EffectiveGVisor {
+		return s.withSandboxState(sandboxReport(execsandbox.ErrRootfs)), false
+	}
 	binary, nested := s.Ready()
 	s.mu.Lock()
 	rep, probed := s.rootfsReport, s.rootfsProbed
@@ -1345,7 +1366,7 @@ func (s *Server) ReadyRootfs() (ProbeReport, bool) {
 		out.Ready = false
 		out.Lines = append([]VerdictLine{{Check: "nested", Verdict: "fail", Detail: strings.TrimSpace(detail)}}, out.Lines...)
 	}
-	return out, out.Ready
+	return s.withSandboxState(out), out.Ready
 }
 
 // handleReadyRootfs is GET /ready/rootfs, handleReady's shape with the
@@ -1356,7 +1377,7 @@ func (s *Server) handleReadyRootfs(w http.ResponseWriter, r *http.Request) {
 	}
 	rep, ready := s.ReadyRootfs()
 	if ready {
-		w.WriteHeader(http.StatusNoContent)
+		writeJSON(w, http.StatusOK, rep)
 		return
 	}
 	writeJSON(w, http.StatusServiceUnavailable, rep)

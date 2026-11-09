@@ -23,9 +23,10 @@ import (
 // pass classified it — see status.RowLayout, which this mirrors on the
 // wire.
 type apiStatusLayoutRow struct {
-	Host   string `json:"host"`
-	Layout string `json:"layout"`
-	Reason string `json:"reason,omitempty"`
+	Sandbox string `json:"sandbox,omitempty"`
+	Host    string `json:"host"`
+	Layout  string `json:"layout"`
+	Reason  string `json:"reason,omitempty"`
 	// Note is the pass's last non-refusal event for the host (what a move
 	// quarantined or kept aside). Additive; an old CLI ignores it.
 	Note string `json:"note,omitempty"`
@@ -71,8 +72,9 @@ func egressView(h status.HostEgress, ok bool, conflicts map[string]string) *apiE
 // to, whether its snapshot is stale (status.BoxStale — the same rule every
 // other private reader of status/boxes/ uses), and its rows.
 type apiStatusLayoutBox struct {
-	Box  string `json:"box"`
-	Mode string `json:"mode"`
+	ExecSandbox *status.ExecSandbox `json:"exec_sandbox,omitempty"`
+	Box         string              `json:"box"`
+	Mode        string              `json:"mode"`
 	// Region and RegionName are the box's placement code and label from
 	// the console's cached name map (region labels spec §4, labels 4),
 	// both absent for a box the map does not know.
@@ -154,12 +156,13 @@ func (s *Server) handleAPIStatusLayout(w http.ResponseWriter, r *http.Request) {
 		for host, rl := range b.Metrics.Layout.Rows {
 			eg, ok := b.Metrics.Egress[host]
 			rows = append(rows, apiStatusLayoutRow{Host: host, Layout: rl.Layout, Reason: rl.Reason, Note: rl.Note,
-				Egress: egressView(eg, ok, conflicts), Size: rl.Size})
+				Egress: egressView(eg, ok, conflicts), Size: rl.Size, Sandbox: rl.Sandbox})
 		}
 		sort.Slice(rows, func(i, j int) bool { return rows[i].Host < rows[j].Host })
 		region, regionName := s.boxRegion(b.Label)
 		out = append(out, apiStatusLayoutBox{
 			Box:            b.Label,
+			ExecSandbox:    b.Metrics.Layout.ExecSandbox,
 			Region:         region,
 			RegionName:     regionName,
 			Mode:           b.Metrics.Layout.Mode,

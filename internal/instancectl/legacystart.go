@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/carlosframework/platform/internal/execsandbox"
+	"github.com/carlosframework/platform/internal/provision"
 	"net"
 	"time"
 )
@@ -72,10 +74,14 @@ var errLegacyFenced = errors.New("a stop of this host's run unit has run since t
 // accept order seq. Its context is parent's, cancellable by a /stop of the
 // host; finish must be called when the handler returns.
 func (s *Server) beginLegacyStart(parent context.Context, host string, seq uint64) (context.Context, func(), error) {
+	host = provision.InstanceID(host)
 	s.legacyMu.Lock()
 	defer s.legacyMu.Unlock()
 	if s.legacyStopping[host] > 0 || (seq != 0 && seq <= s.legacyBarrier[host]) {
 		return nil, nil, errLegacyFenced
+	}
+	if s.SandboxEffective == execsandbox.EffectiveGVisor && len(s.legacyStarts[host]) != 0 {
+		return nil, nil, execsandbox.ErrOverlap
 	}
 	ctx, cancel := context.WithCancel(parent)
 	a := &legacyAttempt{cancel: cancel, done: make(chan struct{})}
@@ -109,6 +115,7 @@ func (s *Server) beginLegacyStart(parent context.Context, host string, seq uint6
 // stay refused. An error means an attempt did not return in time and may
 // still submit.
 func (s *Server) fenceLegacyStarts(ctx context.Context, host string) (func(), error) {
+	host = provision.InstanceID(host)
 	s.legacyMu.Lock()
 	seq := s.connSeq.Load()
 	if s.legacyStopping == nil {
@@ -141,6 +148,8 @@ func (s *Server) fenceLegacyStarts(ctx context.Context, host string) (func(), er
 	defer timer.Stop()
 	for _, a := range inFlight {
 		a.cancel()
+	}
+	for _, a := range inFlight {
 		select {
 		case <-a.done:
 		case <-timer.C:

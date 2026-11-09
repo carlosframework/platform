@@ -124,6 +124,7 @@ func TestRootfsAdmissionWaitsForTheStartupProof(t *testing.T) {
 	if err := startupSweepFor(a, h); err == nil {
 		t.Fatal("the sweep proved a unit whose stop failed gone")
 	}
+	startupStops := len(h.callsLike("stop "))
 	a.Start()
 	sweeps := func(n int) {
 		t.Helper()
@@ -167,8 +168,11 @@ func TestRootfsAdmissionWaitsForTheStartupProof(t *testing.T) {
 	h.release(leftover)
 	sweeps(60)
 	refused("an hour after the leftover ended")
-	if sweeps := h.callsLike("list-units"); len(sweeps) != 1 {
-		t.Fatalf("the box swept %d times; a sweep after Start would stop this agent's own units", len(sweeps))
+	if sweeps := h.requested("POST /sweep"); sweeps != 1 {
+		t.Fatalf("the box swept %d times; a sweep after Start would stop this agent's own units", sweeps)
+	}
+	if stops := len(h.callsLike("stop ")); stops != startupStops {
+		t.Fatalf("stop calls grew from %d to %d after Start", startupStops, stops)
 	}
 
 	// The agent restarts and its startup sweep is clean.

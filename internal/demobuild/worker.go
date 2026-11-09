@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/demo"
+	"github.com/carlosframework/platform/internal/execsandbox"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/instancefs"
 	"github.com/carlosframework/platform/internal/registry"
@@ -29,31 +30,43 @@ const BuildRoot = "/var/lib/carlos-demo-builds"
 // Worker belongs to the root service, surviving agent disconnects and restarts.
 // An exclusive root-process lock and recovery precede any readiness response.
 type Worker struct {
-	retryCleanup func(context.Context) error
-	buildPurge   sync.RWMutex
-	purgeUnit    func(context.Context, string) error
-	cfg          demo.Config
-	box          string
-	pub          ed25519.PublicKey
-	lock         Lock
-	digest, root string
-	slots        chan struct{}
-	proof        func(context.Context) error
-	prepare      func(context.Context, string, Source) (func() error, error)
-	run          func(context.Context, string, Lock) (BuildOutput, error)
-	processLock  *os.File
-	mu           sync.Mutex
-	poisoned     bool
-	ready        bool
-	initMu       sync.Mutex
-	initDone     bool
+	family        execsandbox.Family
+	removeSandbox func(string) error
+	retryCleanup  func(context.Context) error
+	buildPurge    sync.RWMutex
+	purgeUnit     func(context.Context, string) error
+	cfg           demo.Config
+	box           string
+	pub           ed25519.PublicKey
+	lock          Lock
+	digest, root  string
+	slots         chan struct{}
+	proof         func(context.Context) error
+	prepare       func(context.Context, string, Source) (func() error, error)
+	run           func(context.Context, string, Lock) (BuildOutput, error)
+	processLock   *os.File
+	mu            sync.Mutex
+	poisoned      bool
+	ready         bool
+	initMu        sync.Mutex
+	initDone      bool
 
 	snapshotPoisoned bool
 }
 
-func NewWorker(getenv func(string) string, proof func(context.Context) error) (*Worker, error) {
+func NewWorker(getenv func(string) string, proof func(context.Context) error, family func() (execsandbox.Family, error)) (*Worker, error) {
 	if getenv("CARLOS_DEMO_BUILD_WORKER") == "" {
 		return nil, nil
+	}
+	if family == nil {
+		return nil, ErrBuild
+	}
+	selected, err := family()
+	if err != nil {
+		return nil, err
+	}
+	if selected != execsandbox.FamilySystemd && selected != execsandbox.FamilyGVisor {
+		return nil, ErrBuild
 	}
 	boxCfg, err := demo.BoxConfig(getenv)
 	if err != nil || !boxCfg.BoxMode() || hostwrite.Enabled(getenv) || runtime.GOOS != "linux" || runtime.GOARCH != "arm64" || os.Geteuid() != 0 {
@@ -97,7 +110,7 @@ func NewWorker(getenv func(string) string, proof func(context.Context) error) (*
 	}
 	// A snapshot helper can outlive instance-control. Only snapshot recovery
 	// proves that a previous process left no helper running.
-	w := &Worker{cfg: cfg, box: box, pub: pub, lock: lock, root: BuildRoot, slots: make(chan struct{}, cfg.BuildConcurrency), proof: proof, processLock: guard, snapshotPoisoned: true}
+	w := &Worker{family: selected, cfg: cfg, box: box, pub: pub, lock: lock, root: BuildRoot, slots: make(chan struct{}, cfg.BuildConcurrency), proof: proof, processLock: guard, snapshotPoisoned: true}
 	w.retryCleanup = w.recover
 	w.prepare = w.prepareUnit
 	w.run = w.runUnit
@@ -107,13 +120,13 @@ func NewWorker(getenv func(string) string, proof func(context.Context) error) (*
 // Initialize runs after the control server starts. Readiness and admission stay
 // closed until every startup check succeeds, including probe cleanup.
 func (w *Worker) Initialize(ctx context.Context) error {
-	return w.initialize(ctx, func(context.Context) error {
+	return w.initialize(ctx, w.recover, func(context.Context) error {
 		digest, err := CheckBundle(w.cfg.ToolchainDir, w.lock)
 		if err == nil {
 			w.digest = digest
 		}
 		return err
-	}, w.recover, w.probeBundle)
+	}, w.probeBundle)
 }
 
 func (w *Worker) initialize(ctx context.Context, stages ...func(context.Context) error) error {
@@ -336,4 +349,11 @@ func (w *Worker) expireMarkers() error {
 		}
 	}
 	return nil
+}
+
+func (w *Worker) SandboxFamily() execsandbox.Family {
+	if w.family == "" {
+		return execsandbox.FamilySystemd
+	}
+	return w.family
 }

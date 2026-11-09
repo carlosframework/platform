@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/carlosframework/platform/internal/execsandbox"
 	"github.com/carlosframework/platform/internal/version"
 )
 
@@ -37,6 +38,8 @@ const (
 // proxies to, and this socket is the one path they refuse, so the client
 // dials it directly.
 type Client struct {
+	expectedSandbox execsandbox.Effective
+
 	Path string
 	// Dial is the dialer; nil means net.Dialer. Tests do not need to override
 	// it, but a caller composing several clients may.
@@ -47,7 +50,19 @@ type Client struct {
 	Build string
 }
 
-func NewClient(path string) *Client { return &Client{Path: path, Build: version.Build} }
+func NewClient(path string, expected ...execsandbox.Effective) *Client {
+	mode := execsandbox.EffectiveSystemd
+	if len(expected) != 0 {
+		mode = expected[0]
+	}
+	return &Client{Path: path, Build: version.Build, expectedSandbox: mode}
+}
+func (c *Client) expectedMode() execsandbox.Effective {
+	if c.expectedSandbox == "" {
+		return execsandbox.EffectiveSystemd
+	}
+	return c.expectedSandbox
+}
 
 // StaleBuildError is Ready's answer to a control service running a build
 // other than the agent's own: the service outlived a binary change and
@@ -158,14 +173,14 @@ func hostRole(host string, role Role) url.Values {
 
 // Start starts the run or sidecar unit for host with the memory tier and
 // returns the invocation id the server read after the start.
-func (c *Client) Start(ctx context.Context, host string, role Role, memoryMax int64) (string, error) {
+func (c *Client) Start(ctx context.Context, host string, role Role, memoryMax int64) (StartResponse, error) {
 	q := hostRole(host, role)
 	q.Set("memory_max", strconv.FormatInt(memoryMax, 10))
 	var out StartResponse
 	if _, _, err := c.do(ctx, DeadlineControl, http.MethodPost, "/start", q, &out); err != nil {
-		return "", err
+		return StartResponse{}, err
 	}
-	return out.InvocationID, nil
+	return out, nil
 }
 
 // Seed runs the seed unit to completion and returns its retained result.
@@ -208,7 +223,7 @@ func (c *Client) Stop(ctx context.Context, host string, role Role) error {
 }
 
 // Cmd starts host's cmd unit and returns its invocation (run spec §5.4).
-func (c *Client) Cmd(ctx context.Context, host string, memoryMax int64) (string, error) {
+func (c *Client) Cmd(ctx context.Context, host string, memoryMax int64) (StartResponse, error) {
 	return c.cmdQuery(ctx, "/cmd", host, memoryMax, nil)
 }
 
@@ -216,24 +231,24 @@ func (c *Client) Cmd(ctx context.Context, host string, memoryMax int64) (string,
 // build, which root validates and mounts in place of the live link, as for
 // the legacy sidecar (zero-downtime spec §7.5). A 403 is root's refusal,
 // reported as ErrStagedExe.
-func (c *Client) CmdExe(ctx context.Context, host string, memoryMax int64, x StagedExe) (string, error) {
+func (c *Client) CmdExe(ctx context.Context, host string, memoryMax int64, x StagedExe) (StartResponse, error) {
 	return c.cmdQuery(ctx, "/cmd", host, memoryMax, &x)
 }
 
 // TTY starts host's tty unit, one interactive session (rootfs apps design
 // §5.10), and returns its invocation. It is Cmd on the tty role's unit.
-func (c *Client) TTY(ctx context.Context, host string, memoryMax int64) (string, error) {
+func (c *Client) TTY(ctx context.Context, host string, memoryMax int64) (StartResponse, error) {
 	return c.cmdQuery(ctx, "/tty", host, memoryMax, nil)
 }
 
 // TTYExe is CmdExe for a session: the staged build is laid out at the tty
 // role's own sources (TTYExeApp, TTYExeLive). A 403 is ErrStagedExe.
-func (c *Client) TTYExe(ctx context.Context, host string, memoryMax int64, x StagedExe) (string, error) {
+func (c *Client) TTYExe(ctx context.Context, host string, memoryMax int64, x StagedExe) (StartResponse, error) {
 	return c.cmdQuery(ctx, "/tty", host, memoryMax, &x)
 }
 
 // cmdQuery is the binary start of a one-shot role: path is /cmd or /tty.
-func (c *Client) cmdQuery(ctx context.Context, path, host string, memoryMax int64, x *StagedExe) (string, error) {
+func (c *Client) cmdQuery(ctx context.Context, path, host string, memoryMax int64, x *StagedExe) (StartResponse, error) {
 	q := hostRole(host, "")
 	q.Set("memory_max", strconv.FormatInt(memoryMax, 10))
 	if x != nil {
@@ -245,11 +260,11 @@ func (c *Client) cmdQuery(ctx context.Context, path, host string, memoryMax int6
 	status, _, err := c.do(ctx, DeadlineControl, http.MethodPost, path, q, &out)
 	if err != nil {
 		if status == http.StatusForbidden && x != nil {
-			return "", fmt.Errorf("%w: %v", ErrStagedExe, err)
+			return StartResponse{}, fmt.Errorf("%w: %v", ErrStagedExe, err)
 		}
-		return "", err
+		return StartResponse{}, err
 	}
-	return out.InvocationID, nil
+	return out, nil
 }
 
 // CmdStatus long-polls the named invocation of host's cmd unit.
@@ -289,14 +304,14 @@ func genValues(host string, n uint64) url.Values {
 // StartGen starts generation n's unit (zero-downtime spec §7.6) with its
 // tier and returns the invocation id the server read after the start. A
 // failure whose cleanup could not prove the unit gone wraps ErrGenUnproven.
-func (c *Client) StartGen(ctx context.Context, host string, n uint64, memoryMax int64) (string, error) {
+func (c *Client) StartGen(ctx context.Context, host string, n uint64, memoryMax int64) (StartResponse, error) {
 	return c.startUnitQuery(ctx, genValues(host, n), memoryMax, nil)
 }
 
 // StartGenExe is StartGen with the generation's executable named: the
 // staged build root validates and mounts in place of the live link. A 403
 // is root's refusal, reported as ErrStagedExe.
-func (c *Client) StartGenExe(ctx context.Context, host string, n uint64, memoryMax int64, x StagedExe) (string, error) {
+func (c *Client) StartGenExe(ctx context.Context, host string, n uint64, memoryMax int64, x StagedExe) (StartResponse, error) {
 	return c.startUnitQuery(ctx, genValues(host, n), memoryMax, &x)
 }
 
@@ -305,13 +320,13 @@ func (c *Client) StartGenExe(ctx context.Context, host string, n uint64, memoryM
 // template's run unit (the build a cold wake recorded, settings spec §4.2)
 // or the legacy sidecar. A 403 is root's refusal, reported as
 // ErrStagedExe.
-func (c *Client) StartExe(ctx context.Context, host string, role Role, memoryMax int64, x StagedExe) (string, error) {
+func (c *Client) StartExe(ctx context.Context, host string, role Role, memoryMax int64, x StagedExe) (StartResponse, error) {
 	return c.startUnitQuery(ctx, hostRole(host, role), memoryMax, &x)
 }
 
 // StartSidecarExe is StartExe for the legacy sidecar role: the serving
 // generation's staged build (zero-downtime spec §7.5).
-func (c *Client) StartSidecarExe(ctx context.Context, host string, memoryMax int64, x StagedExe) (string, error) {
+func (c *Client) StartSidecarExe(ctx context.Context, host string, memoryMax int64, x StagedExe) (StartResponse, error) {
 	return c.StartExe(ctx, host, RoleSidecar, memoryMax, x)
 }
 
@@ -319,7 +334,7 @@ func (c *Client) StartSidecarExe(ctx context.Context, host string, memoryMax int
 // a staged executable. One place maps root's two distinct refusals: 403 is
 // ErrStagedExe (nothing was mounted), and the generation verbs' unproven
 // status is ErrGenUnproven.
-func (c *Client) startUnitQuery(ctx context.Context, q url.Values, memoryMax int64, x *StagedExe) (string, error) {
+func (c *Client) startUnitQuery(ctx context.Context, q url.Values, memoryMax int64, x *StagedExe) (StartResponse, error) {
 	q.Set("memory_max", strconv.FormatInt(memoryMax, 10))
 	if x != nil {
 		setStagedExe(q, *x)
@@ -329,13 +344,13 @@ func (c *Client) startUnitQuery(ctx context.Context, q url.Values, memoryMax int
 	if err != nil {
 		switch {
 		case status == http.StatusForbidden && x != nil:
-			return "", fmt.Errorf("%w: %v", ErrStagedExe, err)
+			return StartResponse{}, fmt.Errorf("%w: %v", ErrStagedExe, err)
 		case status == statusGenUnproven && q.Has("gen"):
-			return "", fmt.Errorf("%w: %w", ErrGenUnproven, err)
+			return StartResponse{}, fmt.Errorf("%w: %w", ErrGenUnproven, err)
 		}
-		return "", err
+		return StartResponse{}, err
 	}
-	return out.InvocationID, nil
+	return out, nil
 }
 
 // StopGen stops generation n's unit only. kill kills it outright and
@@ -402,10 +417,9 @@ func (c *Client) Sweep(ctx context.Context) (SweepResponse, error) {
 	return out, err
 }
 
-// Ready is nil on 204 from a service of this agent's own build, a
-// *NotReadyError on 503, and a *StaleBuildError on a 204 whose BuildHeader
-// is missing or names another build (#256). The verdict is asked first:
-// a service that is both stale and not ready says why it is not ready.
+// Ready requires a ready JSON report with this agent's effective sandbox mode
+// and build. A missing or different mode is ErrMismatch; a 503 preserves the
+// report in NotReadyError. A stale build remains StaleBuildError.
 func (c *Client) Ready(ctx context.Context) error { return c.ready(ctx, "/ready", false) }
 
 // ReadyRootfs is Ready for the rootfs verdict (GET /ready/rootfs): both
@@ -417,17 +431,52 @@ func (c *Client) ReadyRootfs(ctx context.Context) error { return c.ready(ctx, Ro
 func (c *Client) ReadyDemo(ctx context.Context) error { return c.ready(ctx, "/ready", true) }
 
 func (c *Client) ready(ctx context.Context, path string, requireDemo bool) error {
-	_, hdr, err := c.do(ctx, DeadlineReady, http.MethodGet, path, nil, nil)
-	if err != nil {
-		return err
+	_, err := c.readyReport(ctx, path, requireDemo)
+	return err
+}
+func (c *Client) readyReport(ctx context.Context, path string, requireDemo bool) (ProbeReport, error) {
+	var rep ProbeReport
+	_, hdr, err := c.do(ctx, DeadlineReady, http.MethodGet, path, nil, &rep)
+	var nr *NotReadyError
+	if errors.As(err, &nr) {
+		rep = nr.Report
+	} else if err != nil {
+		return rep, err
 	}
 	if got := hdr.Get(BuildHeader); c.Build != "" && got != c.Build {
-		return &StaleBuildError{Running: got, Want: c.Build}
+		return rep, &StaleBuildError{Running: got, Want: c.Build}
+	}
+	if rep.Sandbox != c.expectedMode() || rep.ExecSandbox != nil && rep.ExecSandbox.Effective != rep.Sandbox {
+		return rep, execsandbox.ErrMismatch
+	}
+	if err != nil {
+		return rep, err
 	}
 	if requireDemo && hdr.Get("Carlos-Demo-Box") != "1" {
-		return demo.ErrPolicy
+		return rep, demo.ErrPolicy
 	}
-	return nil
+	if !rep.Ready {
+		return rep, &NotReadyError{Report: rep}
+	}
+	return rep, nil
+}
+func (c *Client) SandboxStatus(ctx context.Context) (execsandbox.State, error) {
+	rep, err := c.readyReport(ctx, "/ready", false)
+	state := execsandbox.State{Effective: rep.Sandbox}
+	if rep.ExecSandbox != nil {
+		state = *rep.ExecSandbox
+	}
+	if err != nil {
+		state.Ready = false
+		if state.Blocked == "" {
+			state.Blocked = err.Error()
+		}
+	}
+	if rep.ExecSandbox == nil && err == nil {
+		err = execsandbox.ErrMismatch
+		state.Blocked = err.Error()
+	}
+	return state, err
 }
 
 // Egress asks root to re-assert host's egress allow now (#328), after
@@ -483,7 +532,7 @@ func rootfsStopValues(host string, role Role, gen uint64, worker string, kill bo
 
 // StartRootfs starts the rootfs run unit of host (gen 0) or its generation
 // gen from the staged image, whose Process is web.
-func (c *Client) StartRootfs(ctx context.Context, host string, gen uint64, memoryMax int64, img StagedImage) (string, error) {
+func (c *Client) StartRootfs(ctx context.Context, host string, gen uint64, memoryMax int64, img StagedImage) (StartResponse, error) {
 	q := hostRole(host, RoleRun)
 	if gen != 0 {
 		q.Set("gen", strconv.FormatUint(gen, 10))
@@ -493,7 +542,7 @@ func (c *Client) StartRootfs(ctx context.Context, host string, gen uint64, memor
 
 // StartRootfsWorker starts the named worker of host from the staged image,
 // whose Process is the worker's name.
-func (c *Client) StartRootfsWorker(ctx context.Context, host, name string, memoryMax int64, img StagedImage) (string, error) {
+func (c *Client) StartRootfsWorker(ctx context.Context, host, name string, memoryMax int64, img StagedImage) (StartResponse, error) {
 	q := hostRole(host, RoleWorker)
 	q.Set("worker", name)
 	return c.startRootfsQuery(ctx, q, memoryMax, img)
@@ -522,7 +571,7 @@ func startRefused(status int) bool {
 	return false
 }
 
-func (c *Client) startRootfsQuery(ctx context.Context, q url.Values, memoryMax int64, img StagedImage) (string, error) {
+func (c *Client) startRootfsQuery(ctx context.Context, q url.Values, memoryMax int64, img StagedImage) (StartResponse, error) {
 	q.Set("memory_max", strconv.FormatInt(memoryMax, 10))
 	setStagedImage(q, img)
 	var out StartResponse
@@ -530,17 +579,17 @@ func (c *Client) startRootfsQuery(ctx context.Context, q url.Values, memoryMax i
 	if err != nil {
 		switch {
 		case status == http.StatusForbidden:
-			return "", fmt.Errorf("%w: %v", ErrStagedImage, err)
+			return StartResponse{}, fmt.Errorf("%w: %v", ErrStagedImage, err)
 		case startRefused(status):
-			return "", fmt.Errorf("%w: %v", ErrStartRefused, err)
+			return StartResponse{}, fmt.Errorf("%w: %v", ErrStartRefused, err)
 		case status == statusGenUnproven && (q.Has("gen") || q.Has("worker")):
 			// A generation or worker whose refused start could not be proven
 			// stopped: its files are kept and the unit may live.
-			return "", fmt.Errorf("%w: %w", ErrGenUnproven, err)
+			return StartResponse{}, fmt.Errorf("%w: %w", ErrGenUnproven, err)
 		}
-		return "", err
+		return StartResponse{}, err
 	}
-	return out.InvocationID, nil
+	return out, nil
 }
 
 // StopRootfs stops one rootfs unit of host: the run unit (gen 0), a
@@ -565,7 +614,7 @@ func (c *Client) StopRootfs(ctx context.Context, host string, role Role, gen uin
 // ErrStagedImage, and 400, 409, 501, 503 and 507 are ErrStartRefused.
 // Anything else, a 502 and a transport failure included, may follow a
 // start and stays plain.
-func (c *Client) CmdRootfs(ctx context.Context, host string, memoryMax int64, img StagedImage) (string, error) {
+func (c *Client) CmdRootfs(ctx context.Context, host string, memoryMax int64, img StagedImage) (StartResponse, error) {
 	return c.oneShotRootfs(ctx, "/cmd", host, memoryMax, img)
 }
 
@@ -573,13 +622,13 @@ func (c *Client) CmdRootfs(ctx context.Context, host string, memoryMax int64, im
 // /cmd's rootfs fields (D3): img.Process names a declared process (console
 // for carlos console) or img.Argv is the command of carlos run -it, never
 // both. Its errors are typed as CmdRootfs's.
-func (c *Client) TTYRootfs(ctx context.Context, host string, memoryMax int64, img StagedImage) (string, error) {
+func (c *Client) TTYRootfs(ctx context.Context, host string, memoryMax int64, img StagedImage) (StartResponse, error) {
 	return c.oneShotRootfs(ctx, "/tty", host, memoryMax, img)
 }
 
 // oneShotRootfs is the rootfs start of a one-shot role: path is /cmd or
 // /tty.
-func (c *Client) oneShotRootfs(ctx context.Context, path, host string, memoryMax int64, img StagedImage) (string, error) {
+func (c *Client) oneShotRootfs(ctx context.Context, path, host string, memoryMax int64, img StagedImage) (StartResponse, error) {
 	q := hostRole(host, "")
 	q.Set("memory_max", strconv.FormatInt(memoryMax, 10))
 	setStagedImage(q, img)
@@ -589,7 +638,7 @@ func (c *Client) oneShotRootfs(ctx context.Context, path, host string, memoryMax
 		if body, err = json.Marshal(struct {
 			Argv []string `json:"argv"`
 		}{img.Argv}); err != nil {
-			return "", err
+			return StartResponse{}, err
 		}
 	}
 	var out StartResponse
@@ -597,13 +646,13 @@ func (c *Client) oneShotRootfs(ctx context.Context, path, host string, memoryMax
 	if err != nil {
 		switch {
 		case status == http.StatusForbidden:
-			return "", fmt.Errorf("%w: %v", ErrStagedImage, err)
+			return StartResponse{}, fmt.Errorf("%w: %v", ErrStagedImage, err)
 		case startRefused(status):
-			return "", fmt.Errorf("%w: %v", ErrStartRefused, err)
+			return StartResponse{}, fmt.Errorf("%w: %v", ErrStartRefused, err)
 		}
-		return "", err
+		return StartResponse{}, err
 	}
-	return out.InvocationID, nil
+	return out, nil
 }
 
 // CmdStatusRootfs is CmdStatus for the rootfs cmd unit.

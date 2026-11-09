@@ -119,7 +119,7 @@ func testDemoRetirement(t *testing.T, legacy bool, claimHeld ...bool) {
 				if !stopped {
 					t.Error("state checked before stop")
 				}
-				return "ActiveState=inactive\n", nil
+				return "LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\nControlPID=0\nJob=\nControlGroup=\nInvocationID=\n", nil
 			}
 			return "", nil
 		}}

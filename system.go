@@ -53,7 +53,7 @@ func systemVerb(args []string) (verb string, rest []string, component string) {
 	// untouched in rest for runSystemAntivirusVerb to read.
 	// layout is a family too: migrate|revert|status stay in rest for
 	// runSystemLayout.
-	case "group-maintenance", "demos", "managed-fleets", "files", "guard-arm", "guard-exec", "journal-migrate", "floor-allows-prev", "update", "status", "rollback", "cancel-activation", "apply", "antivirus", "pdf", "layout", "geoip", "seeds-floor", "legacy-routes", "lifetimes", "hosts-used", "box", "group", "install-channel", "host-env", "db-worker", "named-units", "help", "-h", "--help":
+	case "runsc-ensure", "exec-sandbox-allows-prev", "group-maintenance", "demos", "managed-fleets", "files", "guard-arm", "guard-exec", "journal-migrate", "floor-allows-prev", "update", "status", "rollback", "cancel-activation", "apply", "antivirus", "pdf", "layout", "geoip", "seeds-floor", "legacy-routes", "lifetimes", "hosts-used", "box", "group", "install-channel", "host-env", "db-worker", "named-units", "help", "-h", "--help":
 		return args[0], args[1:], component
 	}
 	return "", args, component
@@ -62,6 +62,10 @@ func systemVerb(args []string) (verb string, rest []string, component string) {
 func runSystem(args []string) {
 	verb, rest, _ := systemVerb(args)
 	switch verb {
+	case "runsc-ensure":
+		host.RunSystemRunscEnsure(rest)
+	case "exec-sandbox-allows-prev":
+		host.RunSystemExecSandboxAllowsPrev(rest)
 	case "group-maintenance":
 		os.Exit(host.RunGroupMaintenance(rest, os.Stdin, os.Stdout, os.Stderr))
 	case "demos":

@@ -99,6 +99,9 @@ func (f *fakeCtl) run(ctx context.Context, args ...string) (string, error) {
 			return dyn, nil
 		}
 	}
+	if !answered && len(args) > 2 && args[0] == "show" && strings.Contains(strings.Join(args, " "), runProofProperties) {
+		return systemd257Stopped(args[len(args)-1]), nil
+	}
 	return out, nil
 }
 
@@ -152,13 +155,14 @@ func serveOnSocket(t *testing.T, ctl *fakeCtl, configure ...func(*Server)) (*Ser
 	t.Helper()
 	root := t.TempDir()
 	s := &Server{
-		Systemctl:  ctl.run,
-		PeerOK:     func(net.Conn) error { return nil },
-		CgroupRoot: filepath.Join(root, "cgroup"),
-		ProbeOut:   filepath.Join(root, "probe.out"),
-		FixtureOK:  func() error { return nil },
-		ProbeEvery: time.Hour,
-		Logf:       t.Logf,
+		Systemctl:     ctl.run,
+		removeSandbox: func(string) error { return nil },
+		PeerOK:        func(net.Conn) error { return nil },
+		CgroupRoot:    filepath.Join(root, "cgroup"),
+		ProbeOut:      filepath.Join(root, "probe.out"),
+		FixtureOK:     func() error { return nil },
+		ProbeEvery:    time.Hour,
+		Logf:          t.Logf,
 		// The same binary as the Client this test process is, as in
 		// production, where both are /opt/carlos/carlos.
 		Build: version.Build,
@@ -345,10 +349,11 @@ func TestSeedStopRunsDespiteACancelledClientContext(t *testing.T) {
 	}
 	root := t.TempDir()
 	s := &Server{
-		Systemctl:  ctl.run,
-		PeerOK:     func(net.Conn) error { return nil },
-		CgroupRoot: filepath.Join(root, "cgroup"),
-		Logf:       t.Logf,
+		Systemctl:     ctl.run,
+		removeSandbox: func(string) error { return nil },
+		PeerOK:        func(net.Conn) error { return nil },
+		CgroupRoot:    filepath.Join(root, "cgroup"),
+		Logf:          t.Logf,
 	}
 	s.cgroupWaitBudget = time.Second
 	ev := filepath.Join(s.CgroupRoot, "carlos.slice", "carlos-instances.slice", "carlos-instances-h.example.com.slice", "carlos-instance-seed@h.example.com.service", "cgroup.events")
@@ -584,7 +589,7 @@ func TestReadyReflectsTheProbeVerdict(t *testing.T) {
 	}
 	writeReport(ProbeReport{Ready: true, Lines: []VerdictLine{{Check: "pid1", Verdict: "ok"}}})
 	s.RunProbe(context.Background())
-	if resp, err := c.Get("http://unix/ready"); err != nil || resp.StatusCode != 204 {
+	if resp, err := c.Get("http://unix/ready"); err != nil || resp.StatusCode != 200 {
 		t.Fatalf("ready: %v %v", resp, err)
 	}
 	if !strings.Contains(ctl.joined(), "start carlos-instance-probe.service") {
@@ -658,8 +663,8 @@ func TestMountpointInspectionCleanIsReady(t *testing.T) {
 	s, c := newServer(t, &fakeCtl{}, func(s *Server) { s.Run = run.run })
 	s.InspectMountpoints(context.Background())
 	probeOK(t, s)
-	if resp, err := c.Get("http://unix/ready"); err != nil || resp.StatusCode != 204 {
-		t.Fatalf("ready = %v %v, want 204", resp, err)
+	if resp, err := c.Get("http://unix/ready"); err != nil || resp.StatusCode != 200 {
+		t.Fatalf("ready = %v %v, want 200", resp, err)
 	}
 	rep, ready := s.Ready()
 	if !ready || len(rep.Lines) != 3 || rep.Lines[0].Check != "mountpoint-data-instances" || rep.Lines[0].Verdict != "ok" || rep.Lines[1].Check != "mountpoint-run-carlos-instances" {
@@ -704,8 +709,8 @@ func TestMountpointInspectionUnverifiedDoesNotBlock(t *testing.T) {
 	s, c := newServer(t, &fakeCtl{}, func(s *Server) { s.Run = run.run })
 	s.InspectMountpoints(context.Background())
 	probeOK(t, s)
-	if resp, err := c.Get("http://unix/ready"); err != nil || resp.StatusCode != 204 {
-		t.Fatalf("ready = %v %v, want 204", resp, err)
+	if resp, err := c.Get("http://unix/ready"); err != nil || resp.StatusCode != 200 {
+		t.Fatalf("ready = %v %v, want 200", resp, err)
 	}
 	rep, _ := s.Ready()
 	if len(rep.Lines) != 3 || rep.Lines[0].Verdict != "unverified" || !strings.Contains(rep.Lines[0].Detail, "unshare") {
@@ -739,7 +744,7 @@ func TestReadyRefusesWhenTheRunningBinaryIsNotTheInstalledOne(t *testing.T) {
 	}
 	s.RunProbe(context.Background())
 	resp, err := c.Get("http://unix/ready")
-	if err != nil || resp.StatusCode != 204 {
+	if err != nil || resp.StatusCode != 200 {
 		t.Fatalf("current binary: %v %v", resp, err)
 	}
 	if got := resp.Header.Get(BuildHeader); got != "abc1234" {
@@ -769,7 +774,7 @@ func TestReadyRefusesWhenTheRunningBinaryIsNotTheInstalledOne(t *testing.T) {
 		t.Fatalf("second call = %+v, want the probe line and one binary line", got)
 	}
 	exeErr = nil
-	if resp, err := c.Get("http://unix/ready"); err != nil || resp.StatusCode != 204 {
+	if resp, err := c.Get("http://unix/ready"); err != nil || resp.StatusCode != 200 {
 		t.Fatalf("after the restart: %v %v", resp, err)
 	}
 }

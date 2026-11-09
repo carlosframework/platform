@@ -150,7 +150,7 @@ func TestNoSizeColumnIsByteIdenticalToMain(t *testing.T) {
 				ctl.answers["show -p Slice,NeedDaemonReload,MemoryMax,MemoryHigh,MemorySwapMax"] = path.show
 				_, sock, dropins := genServer(t, ctl)
 				inv, err := NewClient(sock).StartGen(context.Background(), identicalHost, 3, tc.tier.MemoryMax)
-				if err != nil || inv != "abc123" {
+				if err != nil || inv.InvocationID != "abc123" {
 					t.Fatalf("%s: StartGen = %q, %v; main (953b9fda) answers abc123", path.name, inv, err)
 				}
 				if got := ctl.joined(); got != path.want {

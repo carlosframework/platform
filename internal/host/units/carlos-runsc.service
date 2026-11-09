@@ -1,0 +1,17 @@
+[Unit]
+Description=carlos pinned runsc installation
+Before=carlos-instance-control.service
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/opt/carlos/carlos system runsc-ensure
+EnvironmentFile=-/etc/carlos/host.env
+TimeoutStartSec=120
+ProtectSystem=strict
+ReadWritePaths=/opt/carlos/runsc
+ProtectHome=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0077

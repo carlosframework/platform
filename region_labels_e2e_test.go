@@ -196,7 +196,7 @@ func TestRegionLabelsStatusThroughTheConsole(t *testing.T) {
 	if err := statusLayout(&out, ""); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "BOX  REGION  HOST  LAYOUT  SIZE  EGRESS  REASON") || !strings.Contains(out.String(), labelsUKBox+"  London (UK)  "+host) {
+	if !strings.Contains(out.String(), "BOX  REGION  HOST  LAYOUT  INSTANCE-SANDBOX  SIZE  EGRESS  REASON") || !strings.Contains(out.String(), labelsUKBox+"  London (UK)  "+host) {
 		t.Fatalf("status --layout:\n%s", out.String())
 	}
 }

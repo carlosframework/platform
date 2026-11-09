@@ -11,6 +11,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/cgroup"
+	"github.com/carlosframework/platform/internal/execsandbox"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/layout"
 	"github.com/carlosframework/platform/internal/provision"
@@ -106,7 +107,11 @@ func TestReadSizeInForcePrefersTheServingUnit(t *testing.T) {
 		{"no unit directory: the slice", 3, "xlarge", true},
 		{"no generation: the slice", 0, "xlarge", true},
 	} {
-		got, ok := readSizeInForce(root, host, c.gen)
+		unit := instancectl.GenUnitName(host, c.gen)
+		if c.gen == 0 {
+			unit = instancectl.UnitName(instancectl.RoleRun, host)
+		}
+		got, ok := readSizeInForce(root, host, unit, execsandbox.FamilySystemd)
 		if ok != c.ok || got.Name != c.want {
 			t.Errorf("%s: readSizeInForce(gen %d) = %q, %v; want %q, %v", c.name, c.gen, got.Name, ok, c.want, c.ok)
 		}
@@ -118,7 +123,7 @@ func TestReadSizeInForcePrefersTheServingUnit(t *testing.T) {
 	writeMemoryMax(t, filepath.Join(root, instancectl.SliceControlGroup(unlimited)), "max")
 	writeMemoryMax(t, filepath.Join(root, instancectl.SliceControlGroup(odd)), strconv.FormatInt(1536<<20, 10))
 	for _, h := range []string{unlimited, odd, "shop-d.example.com"} {
-		if got, ok := readSizeInForce(root, h, 0); ok {
+		if got, ok := readSizeInForce(root, h, instancectl.UnitName(instancectl.RoleRun, h), execsandbox.FamilySystemd); ok {
 			t.Errorf("%s: readSizeInForce = %q, true; want false", h, got.Name)
 		}
 	}
@@ -131,7 +136,7 @@ func TestReadSizeInForcePrefersTheServingUnit(t *testing.T) {
 	}
 	writeMemoryMax(t, filepath.Join(slice, instancectl.GenUnitName(host, 6)), "not-a-number")
 	for _, gen := range []uint64{5, 6} {
-		if got, ok := readSizeInForce(root, host, gen); ok {
+		if got, ok := readSizeInForce(root, host, instancectl.GenUnitName(host, gen), execsandbox.FamilySystemd); ok {
 			t.Errorf("unreadable unit gen %d: readSizeInForce = %q, true; want false, not the slice's size", gen, got.Name)
 		}
 	}
@@ -172,11 +177,12 @@ func TestLayoutReportCarriesSize(t *testing.T) {
 	writeMemoryMax(t, filepath.Join(root, instancectl.SliceControlGroup(serving)), "2147483648")
 	writeMemoryMax(t, filepath.Join(root, instancectl.SliceControlGroup(serving), instancectl.GenUnitName(serving, 2)), "1073741824")
 	writeMemoryMax(t, filepath.Join(root, instancectl.SliceControlGroup(growing)), "536870912")
+	writeMemoryMax(t, filepath.Join(root, instancectl.SliceControlGroup(growing), instancectl.UnitName(instancectl.RoleRun, growing)), "max")
 	writeMemoryMax(t, filepath.Join(root, instancectl.SliceControlGroup(swapped)), "1610612736")
 	large, xlarge, standard := mustSizeNamed(t, "large"), mustSizeNamed(t, "xlarge"), mustSizeNamed(t, "standard")
 	svc := &fakeSizeStater{states: map[string]activator.SizeState{
-		serving: {Gen: 2, Want: large},
-		growing: {Want: xlarge},
+		serving: {Gen: 2, Unit: instancectl.GenUnitName(serving, 2), Sandbox: execsandbox.FamilySystemd, Want: large},
+		growing: {Unit: instancectl.UnitName(instancectl.RoleRun, growing), Sandbox: execsandbox.FamilySystemd, Want: xlarge},
 		flat:    {Want: standard},
 		swapped: {Gen: 4, Raised: true, Want: standard},
 	}}

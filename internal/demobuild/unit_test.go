@@ -4,6 +4,7 @@ package demobuild
 
 import (
 	"context"
+	"github.com/carlosframework/platform/internal/execsandbox"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,7 +19,7 @@ func fakeUnitController(t *testing.T) {
 	buildCgroupRoot = t.TempDir()
 	systemctl = func(_ context.Context, args ...string) (string, error) {
 		if args[0] == "show" {
-			return "LoadState=not-found\nActiveState=inactive\nMainPID=0\nControlPID=0\n", nil
+			return "LoadState=not-found\nActiveState=inactive\nMainPID=0\nControlPID=0\nSubState=dead\nJob=\n", nil
 		}
 		return "", nil
 	}
@@ -107,7 +108,7 @@ func TestDemoBuildStartupSwitch(t *testing.T) {
 			t.Fatal("off switch read", k)
 		}
 		return ""
-	}, func(context.Context) error { called = true; return nil })
+	}, func(context.Context) error { called = true; return nil }, func() (execsandbox.Family, error) { return execsandbox.FamilySystemd, nil })
 	if w != nil || err != nil || called {
 		t.Fatal(w, err, called)
 	}
@@ -117,7 +118,7 @@ func TestDemoBuildStartupSwitch(t *testing.T) {
 				return value
 			}
 			return ""
-		}, func(context.Context) error { return nil }); err == nil {
+		}, func(context.Context) error { return nil }, func() (execsandbox.Family, error) { return execsandbox.FamilySystemd, nil }); err == nil {
 			t.Fatal("worker without root box tuple")
 		}
 	}

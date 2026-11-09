@@ -12,6 +12,7 @@ import (
 	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/demobuild"
 	"github.com/carlosframework/platform/internal/democlaim"
+	"github.com/carlosframework/platform/internal/execsandbox"
 )
 
 type demoBuilder interface {
@@ -89,6 +90,13 @@ func (c *Client) DemoBuildReadiness(ctx context.Context) (demobuild.WorkerReady,
 
 func (s *Server) handleDemoBuildReady(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set(BuildHeader, s.Build)
+	if !s.sandboxHTTP(w, r) {
+		return
+	}
+	if err := s.demoBuilderFamily(); err != nil {
+		http.Error(w, err.Error(), 503)
+		return
+	}
 	if s.DemoBuilder == nil {
 		http.Error(w, demobuild.ErrBuild.Error(), http.StatusServiceUnavailable)
 		return
@@ -110,6 +118,13 @@ func (s *Server) handleDemoBuildReady(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDemoBuild(w http.ResponseWriter, r *http.Request) {
+	if !s.sandboxHTTP(w, r) {
+		return
+	}
+	if err := s.demoBuilderFamily(); err != nil {
+		http.Error(w, err.Error(), 503)
+		return
+	}
 	if s.DemoBuilder == nil {
 		http.Error(w, demobuild.ErrBuild.Error(), http.StatusServiceUnavailable)
 		return
@@ -157,4 +172,31 @@ func (s *Server) handleDemoBuild(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnprocessableEntity)
 	}
 	json.NewEncoder(w).Encode(out)
+}
+
+func (s *Server) initializeDemoBuilder(ctx context.Context) error {
+	if _, err := s.unitFamily(s.effectiveSandbox(), roleBuild, nil); err != nil {
+		return err
+	}
+	if s.DemoBuilder == nil {
+		return demobuild.ErrBuild
+	}
+	if err := s.demoBuilderFamily(); err != nil {
+		return err
+	}
+	return s.DemoBuilder.Initialize(ctx)
+}
+
+func (s *Server) demoBuilderFamily() error {
+	if s.effectiveSandbox() != execsandbox.EffectiveGVisor {
+		return nil
+	}
+	if s.SandboxConfigErr != nil {
+		return s.SandboxConfigErr
+	}
+	b, ok := s.DemoBuilder.(interface{ SandboxFamily() execsandbox.Family })
+	if !ok || b.SandboxFamily() != execsandbox.FamilyGVisor {
+		return execsandbox.ErrRunsc
+	}
+	return nil
 }

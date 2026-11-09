@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/execsandbox"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/instancefs"
 	"github.com/carlosframework/platform/internal/instancekey"
@@ -34,6 +35,9 @@ var ErrStillRunning = errors.New("activator: stop unproven; processes remain")
 // a whole-app tenant's own systemd unit: this one is a nested exec
 // instance the activator spawns through the root instance-control channel.
 type unitProc struct {
+	sandbox      execsandbox.Effective
+	stopUnproven atomic.Bool
+
 	b           *ExecBackend
 	rt          registry.Route
 	role        instancectl.Role
@@ -136,21 +140,20 @@ type launchKeyLayerProc interface {
 // LaunchKeyLayer is the layer LaunchEnv's CARLOS_INSTANCE_KEY came from.
 func (p *unitProc) LaunchKeyLayer() instancekey.Layer { return p.launchKeyLayer }
 
-func (b *ExecBackend) newUnitProc(rt registry.Route, role instancectl.Role, p instancePaths, inv string, ctl *edge.ControlListener, logs *logListener) (*unitProc, error) {
-	return b.newUnitProcFor(rt, role, 0, p, inv, ctl, logs)
+func (b *ExecBackend) newUnitProc(rt registry.Route, role instancectl.Role, p instancePaths, started instancectl.StartResponse, ctl *edge.ControlListener, logs *logListener) (*unitProc, error) {
+	return b.newUnitProcFor(rt, role, 0, p, started, ctl, logs)
 }
 
-// newUnitProcFor starts observing the unit a role of rt runs as
-// (unitNameFor: a rootfs row's is the rootfs template's). A role with no
-// unit of the row's kind (a worker, rootfs apps plan 2) is refused before
-// anything watches "".
-func (b *ExecBackend) newUnitProcFor(rt registry.Route, role instancectl.Role, gen uint64, p instancePaths, inv string, ctl *edge.ControlListener, logs *logListener, extra ...io.Closer) (*unitProc, error) {
-	unit := unitNameFor(rt, role, gen)
-	if unit == "" {
-		return nil, fmt.Errorf("%s: role %s has no unit to observe", rt.Host, role)
+// newUnitProcFor validates root's response before observing the returned unit.
+// A missing identity or one that does not match the request cannot become a
+// handle: the caller must complete uncertain-start cleanup instead.
+func (b *ExecBackend) newUnitProcFor(rt registry.Route, role instancectl.Role, gen uint64, p instancePaths, started instancectl.StartResponse, ctl *edge.ControlListener, logs *logListener, extra ...io.Closer) (*unitProc, error) {
+	if err := instancectl.ValidateStartIdentity(started, b.SandboxEffective, rt.Host, role, gen, rt.Rootfs(), ""); err != nil {
+		return nil, err
 	}
+	unit := started.Unit
 	up := &unitProc{b: b, rt: rt, role: role, gen: gen, unit: unit, slice: instancectl.SliceName(rt.Host),
-		invocation: inv, runDir: p.runDir, dataDir: p.dataDir, ctl: ctl, logs: logs, extraListeners: extra, done: make(chan struct{})}
+		invocation: started.InvocationID, sandbox: started.Sandbox, runDir: p.runDir, dataDir: p.dataDir, ctl: ctl, logs: logs, extraListeners: extra, done: make(chan struct{})}
 	go b.observe(up)
 	return up, nil
 }
@@ -218,16 +221,19 @@ func rootfsUnitFor(rt registry.Route, role instancectl.Role, gen uint64, worker 
 // newUnitProcFor does a role's. The worker holds no control listener;
 // logs is its own log listener. A binary row or a name that is no
 // worker's is refused before anything watches.
-func (b *ExecBackend) newRootfsWorkerProc(rt registry.Route, name string, p instancePaths, inv string, logs *logListener) (*unitProc, error) {
+func (b *ExecBackend) newRootfsWorkerProc(rt registry.Route, name string, p instancePaths, started instancectl.StartResponse, logs *logListener) (*unitProc, error) {
 	if !rt.Rootfs() {
 		return nil, fmt.Errorf("%s: a worker unit is a rootfs instance's alone", rt.Host)
 	}
-	unit := rootfsUnitFor(rt, instancectl.RoleWorker, 0, name)
+	if err := instancectl.ValidateStartIdentity(started, b.SandboxEffective, rt.Host, instancectl.RoleWorker, 0, true, name); err != nil {
+		return nil, err
+	}
+	unit := started.Unit
 	if unit == "" {
 		return nil, fmt.Errorf("%s: %q is not a worker name", rt.Host, name)
 	}
 	up := &unitProc{b: b, rt: rt, role: instancectl.RoleWorker, worker: name, unit: unit, slice: instancectl.SliceName(rt.Host),
-		invocation: inv, runDir: p.runDir, dataDir: p.dataDir, logs: logs, done: make(chan struct{})}
+		invocation: started.InvocationID, sandbox: started.Sandbox, runDir: p.runDir, dataDir: p.dataDir, logs: logs, done: make(chan struct{})}
 	go b.observe(up)
 	return up, nil
 }
@@ -254,23 +260,36 @@ func (b *ExecBackend) stopRole(ctx context.Context, rt registry.Route, role inst
 	return gc.StopGen(ctx, rt.Host, gen, false)
 }
 
-func (p *unitProc) Exited() bool { return p.exited.Load() }
+func (p *unitProc) Exited() bool { return p.exited.Load() && !p.stopUnproven.Load() }
 
 // Stop asks the control service to stop the unit and waits for termination
 // to be proven. The control listener and the log listener are closed only
 // after that, preserving childProc's ordering (signal first, close the
 // listener after the process is gone).
 func (p *unitProc) Stop(ctx context.Context) error {
-	if !p.Exited() {
+	// Only gVisor handles need root's both-family proof after the observer
+	// has seen exit. Native handles keep main's wait-after-stop-error path.
+	gvisorRun := p.role == instancectl.RoleRun && p.gen == 0 &&
+		(p.sandbox == execsandbox.EffectiveGVisor || p.b != nil && p.b.SandboxEffective == execsandbox.EffectiveGVisor)
+	if !p.Exited() || gvisorRun {
 		// Set before the Control.Stop call, not after: observe polls
 		// concurrently, and a stop it cannot yet see as "requested" would
 		// still fire its own foreign-invocation stop for the same unit.
+		if gvisorRun {
+			p.stopUnproven.Store(true)
+		}
 		p.stopRequested.Store(true)
 		sctx, cancel := context.WithTimeout(ctx, instancectl.DeadlineControl)
 		err := p.stopUnit(sctx)
 		cancel()
+		if err == nil && gvisorRun {
+			p.stopUnproven.Store(false)
+		}
 		if err != nil {
 			log.Printf("activator: stop %s %s: %v", p.rt.Host, p.role, err)
+			if gvisorRun {
+				return fmt.Errorf("%w: %v", ErrStillRunning, err)
+			}
 		}
 	}
 	select {
@@ -307,7 +326,12 @@ func (p *unitProc) stopUnit(ctx context.Context) error {
 		}
 		return rc.StopRootfs(ctx, p.rt.Host, instancectl.RoleWorker, 0, p.worker, false)
 	}
-	err := p.b.stopRole(ctx, p.rt, p.role, p.gen)
+	rt := p.rt
+	rt.Runtime = ""
+	if strings.HasPrefix(p.unit, "carlos-instance-rootfs") {
+		rt.Runtime = registry.RuntimeRootfsV1
+	}
+	err := p.b.stopRole(ctx, rt, p.role, p.gen)
 	if err == nil && p.gen != 0 {
 		p.genFilesGone.Store(true)
 	}
@@ -389,7 +413,7 @@ func (b *ExecBackend) observe(p *unitProc) {
 	// and could not stop is never read as gone from the absent expected
 	// path.
 	evidence := func() (exists, populated bool, err error) {
-		if p.rt.Runtime == registry.RuntimeRootfsV1 {
+		if strings.HasPrefix(p.unit, "carlos-instance-rootfs") {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			return b.unitEvents(ctx, p.rt, p.unit)
@@ -432,7 +456,7 @@ func (b *ExecBackend) observe(p *unitProc) {
 			return
 		}
 
-		if foreign && !foreignStopped && !p.stopRequested.Load() && p.rt.Runtime == registry.RuntimeRootfsV1 {
+		if foreign && !foreignStopped && !p.stopRequested.Load() && strings.HasPrefix(p.unit, "carlos-instance-rootfs") {
 			// A rootfs handle (final review I3, merge prep N1): a foreign
 			// invocation root may have placed outside the slice. Not
 			// stopped means it may still run, so completion stays pending
@@ -447,7 +471,7 @@ func (b *ExecBackend) observe(p *unitProc) {
 					lastStopErr = time.Now()
 				}
 			} else {
-				log.Printf("activator: %s: unit restarted outside the activator (invocation %s, ours %s); stopped it", p.rt.Host, inv, p.invocation)
+				log.Printf("activator: %s: unit restarted outside the activator (invocation %s, ours %s); stop accepted, waiting for termination proof", p.rt.Host, inv, p.invocation)
 				foreignStopped = true
 			}
 		} else if foreign && !foreignStopped && !p.stopRequested.Load() {
@@ -492,7 +516,8 @@ func (b *ExecBackend) observe(p *unitProc) {
 						// the record is kept for it, never worded here.
 						p.workerExit, p.workerExitOK = rec, ok
 					} else {
-						emitEvent(b.Logs, p.rt, exitLevel(rec, ok), exitLine(rec, ok))
+						line := p.exitLine(rec, ok)
+						emitEvent(b.Logs, p.rt, exitLevel(rec, ok), line)
 					}
 					// The record is single-use (design §6.5): consumed
 					// exactly once into the member-facing line above, then
@@ -519,6 +544,16 @@ func (b *ExecBackend) observe(p *unitProc) {
 		}
 		time.Sleep(poll)
 	}
+}
+
+// exitLine attributes advisory gVisor exits without guessing whether the
+// application or runtime produced the status.
+func (p *unitProc) exitLine(rec instancectl.ExitRecord, ok bool) string {
+	line := exitLine(rec, ok)
+	if _, family := p.UnitIdentity(); family == execsandbox.FamilyGVisor {
+		line += " (exit status via gVisor)"
+	}
+	return line
 }
 
 // unitMainExitOf fills rec, an exit record with no code, from how systemd
@@ -720,4 +755,9 @@ func (p *unitProc) Crashed() bool {
 	<-p.done
 	code, known := workerExitStatus(p)
 	return known && code != 0
+}
+
+func (p *unitProc) UnitIdentity() (string, execsandbox.Family) {
+	family, _ := instancectl.UnitFamily(p.unit)
+	return p.unit, family
 }

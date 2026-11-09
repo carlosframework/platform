@@ -329,6 +329,9 @@ func (b *ExecBackend) startRootfs(ctx context.Context, rt registry.Route, sock s
 // caller that chose a limit (startStagedRootfs, a swap's successor) has it
 // kept, as spawnChildFrom and spawnUnitFrom keep theirs.
 func (b *ExecBackend) spawnRootfs(ctx context.Context, rt registry.Route, sock string, n uint64, id release.StagedIdentity, tier cgroup.Limit) (*unitProc, string, error) {
+	if err := b.sandboxLaunch(rt, "run", n, true); err != nil {
+		return nil, "", err
+	}
 	var steps wakeSteps
 	steps.begin(time.Now())
 	rc, err := b.rootfsControl()
@@ -381,6 +384,9 @@ func (b *ExecBackend) spawnRootfs(ctx context.Context, rt registry.Route, sock s
 	}
 	steps.mark(time.Now(), "gate")
 	inv, err := rc.StartRootfs(ctx, rt.Host, gen, tier.MemoryMax, img)
+	if err == nil {
+		err = instancectl.ValidateStartIdentity(inv, b.SandboxEffective, rt.Host, instancectl.RoleRun, gen, true, "")
+	}
 	steps.mark(time.Now(), "root start")
 	unit := unitNameFor(rt, instancectl.RoleRun, gen)
 	if errors.Is(err, instancectl.ErrStagedImage) || errors.Is(err, instancectl.ErrStartRefused) {
@@ -394,7 +400,7 @@ func (b *ExecBackend) spawnRootfs(ctx context.Context, rt registry.Route, sock s
 		removeGenLaunch()
 		return fail(refuseRootfs(fmt.Errorf("%s: start unit: %w", rt.Host, err)))
 	}
-	if gen != 0 && (err != nil || inv == "") {
+	if gen != 0 && (err != nil || inv.InvocationID == "") {
 		if err == nil {
 			err = exitedUnobserved{unit: unit}
 		}
@@ -411,8 +417,8 @@ func (b *ExecBackend) spawnRootfs(ctx context.Context, rt registry.Route, sock s
 		// proves it gone before the lease goes (#292, LegacyRunGone).
 		return fail(markLegacyStartUncertain(markStartUncertain(fmt.Errorf("%s: start unit: %w", rt.Host, err))))
 	}
-	if inv == "" {
-		return fail(markStartUncertain(fmt.Errorf("%s: %w", rt.Host, exitedUnobserved{unit: unit})))
+	if inv.InvocationID == "" {
+		return fail(markLegacyStartUncertain(markStartUncertain(fmt.Errorf("%s: %w", rt.Host, exitedUnobserved{unit: inv.Unit}))))
 	}
 	log.Printf("activator: %s: started %s memory.max=%d (%s)", rt.Host, unit, tier.MemoryMax, steps.String())
 	up, err := b.newUnitProcFor(rt, instancectl.RoleRun, gen, p, inv, ctl, logs)

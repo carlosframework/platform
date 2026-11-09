@@ -51,9 +51,10 @@ func newApplyFixture(t *testing.T, channel, build string) *applyFixture {
 		now: time.Date(2026, 9, 6, 11, 0, 0, 0, time.UTC), edgeUp: true, nrestarts: "0", activeEnter: "1000", edgeStartedThisBoot: true}
 	f.pub = pub
 	f.a = &systemApplier{
-		openStore: func(context.Context) (release.Store, ed25519.PublicKey, error) { return f.store, f.pub, nil },
-		channel:   channel,
-		optDir:    t.TempDir(), dataDir: t.TempDir(), etcDir: t.TempDir(), build: build,
+		sandboxEnvironment: func() (func(string) string, error) { return func(string) string { return "" }, nil },
+		openStore:          func(context.Context) (release.Store, ed25519.PublicKey, error) { return f.store, f.pub, nil },
+		channel:            channel,
+		optDir:             t.TempDir(), dataDir: t.TempDir(), etcDir: t.TempDir(), build: build,
 		platform: "linux-arm64",
 	}
 	f.a.ops = sysOps{

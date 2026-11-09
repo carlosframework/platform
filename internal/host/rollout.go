@@ -13,6 +13,7 @@ import (
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/appconfig"
 	"github.com/carlosframework/platform/internal/cgroup"
+	"github.com/carlosframework/platform/internal/execsandbox"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/rollout"
@@ -157,7 +158,8 @@ var placementCheck = func(m *cgroup.Manager) error {
 // swapArming decides, before the activator exists, whether CARLOS_SWAP=overlap
 // turns generations on (spec §15; plan 3's review: missing delegation must
 // fail closed, CODEX-FINDINGS-ZDD-IMPL-3.md:138). With the flag off it is
-// false and says nothing. With the flag on but host claims on, or no usable
+// false and says nothing, except that gVisor always publishes its refusal.
+// With the flag on but host claims on, or no usable
 // containment, it is false too (claims-on boxes get no swaps, the owner's
 // ruling, #272): generations, generation containment and the scheduler all stay
 // off, every leg keeps today's paths but for the failure records armRollout
@@ -166,7 +168,14 @@ var placementCheck = func(m *cgroup.Manager) error {
 // containment present it asks for one real placement last (placementCheck),
 // and declines the same way when it fails: an armed box whose generation
 // starts can never be placed fails every one of them (#272).
+const rolloutExecSandbox = "EXEC-SANDBOX-NO-OVERLAP"
+
 func swapArming(getenv func(string) string, eb *activator.ExecBackend) bool {
+	if eb != nil && eb.SandboxEffective == execsandbox.EffectiveGVisor {
+		declineRollout(rolloutExecSandbox)
+		log.Printf("agent: %s: gVisor updates use stop-then-wake", rolloutExecSandbox)
+		return false
+	}
 	if !rollout.Enabled(getenv) {
 		return false
 	}

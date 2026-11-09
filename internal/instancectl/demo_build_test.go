@@ -73,7 +73,7 @@ func TestDemoBuildStartupKeepsInstanceVerbsServed(t *testing.T) {
 	for _, outcome := range []string{"success", "failure", "unavailable", "cancel"} {
 		t.Run(outcome, func(t *testing.T) {
 			b := &startupBuilder{entered: make(chan struct{}), release: make(chan struct{}), done: make(chan struct{}), fail: outcome == "failure"}
-			s := &Server{DemoBox: true, PeerOK: func(net.Conn) error { return nil }, Systemctl: new(fakeCtl).run}
+			s := &Server{CgroupRoot: t.TempDir(), DropInDir: t.TempDir(), removeSandbox: func(string) error { return nil }, DemoBox: true, PeerOK: func(net.Conn) error { return nil }, Systemctl: new(fakeCtl).run}
 			if outcome != "unavailable" {
 				s.DemoBuilder = b
 			}

@@ -106,7 +106,7 @@ func TestRootEgressStartPathsPreClaim(t *testing.T) {
 	b.wantAllowed(t, "cmd")
 	var st instancectl.CmdStatus
 	for deadline := time.Now().Add(30 * time.Second); ; {
-		if st, err = b.client.CmdStatus(ctx, b.host, inv); err != nil {
+		if st, err = b.client.CmdStatus(ctx, b.host, inv.InvocationID); err != nil {
 			t.Fatal("GET /cmd:", err)
 		}
 		if st.State != instancectl.CmdRunning {
@@ -1187,7 +1187,7 @@ func egressNoPolicyStarts(t *testing.T, wired bool) map[string]map[string]string
 	}
 	var st instancectl.CmdStatus
 	for deadline := time.Now().Add(30 * time.Second); ; {
-		if st, err = b.client.CmdStatus(ctx, b.host, inv); err != nil {
+		if st, err = b.client.CmdStatus(ctx, b.host, inv.InvocationID); err != nil {
 			t.Fatal("GET /cmd:", err)
 		}
 		if st.State != instancectl.CmdRunning {

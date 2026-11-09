@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/demo"
+	"github.com/carlosframework/platform/internal/execsandbox"
 	"github.com/carlosframework/platform/internal/hairpin"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/instancectl"
@@ -46,8 +47,11 @@ func RunInstanceControl(args []string) {
 		}
 		return
 	}
-	cfg, err := demo.BoxConfig(os.Getenv)
-	if err != nil || cfg.BoxMode() && hostwrite.Enabled(os.Getenv) {
+	configured, effective, sandboxErr := execSandboxConfig(os.Getenv)
+	sandbox := instancectl.SandboxSettings{Configured: configured, Effective: effective, Err: sandboxErr}
+	wireSandboxReadiness(&sandbox)
+	cfg, claimsEnabled, err := instancectl.ControlConfig(os.Getenv, sandbox)
+	if err != nil {
 		log.Fatal("instance-control: demo box configuration refused")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -55,7 +59,11 @@ func RunInstanceControl(args []string) {
 	if err := registerProductionLaunchVerifier(); err != nil {
 		log.Fatal(err)
 	}
-	if hostwrite.Enabled(os.Getenv) {
+	if sandbox.Effective == execsandbox.EffectiveGVisor {
+		instancectl.RunWithRegistryView(args, instancectl.RegistryView{HostApp: instanceRegistryHostApp(nil), HostRuntime: instanceRegistryHostRuntime, HostDemo: instanceRegistryDemo, DemoRoutes: instanceRegistryDemoRoutes, DemoPurgeGuard: instanceDemoPurgeGuard}, nil, sandbox)
+		return
+	}
+	if claimsEnabled {
 		if err := claimRecoveryReady(rootparticipation.OpenForUpdate); err != nil {
 			log.Print(&ClaimDependencyError{Contracts: []string{"census", "registered verifier", "flag must stay off until Part 3 (G)"}})
 			return
@@ -72,7 +80,7 @@ func RunInstanceControl(args []string) {
 		if !cfg.BoxMode() {
 			egress = newEgressAsserter(registryEgressSource(dataDir(), time.Now), registryEgressHosts(dataDir()))
 		}
-		instancectl.RunWithRegistryView(args, instancectl.RegistryView{HostApp: instanceRegistryHostApp(nil), HostRuntime: instanceRegistryHostRuntime, HostDemo: instanceRegistryDemo, DemoRoutes: instanceRegistryDemoRoutes, DemoPurgeGuard: instanceDemoPurgeGuard}, egress)
+		instancectl.RunWithRegistryView(args, instancectl.RegistryView{HostApp: instanceRegistryHostApp(nil), HostRuntime: instanceRegistryHostRuntime, HostDemo: instanceRegistryDemo, DemoRoutes: instanceRegistryDemoRoutes, DemoPurgeGuard: instanceDemoPurgeGuard}, egress, sandbox)
 		return
 	}
 	reg, err := openServiceRegistry(filepath.Join(dataDir(), "registry.db"))
@@ -82,7 +90,9 @@ func RunInstanceControl(args []string) {
 	defer reg.Close()
 	// The egress asserter is in the resources before the assembly exists
 	// (Astra plan R1-5); RunWithClaim and the launch's units get the same one.
-	ctx = withClaimRuntimeResources(ctx, instanceControlClaimResources(reg, dataDir()))
+	resources := instanceControlClaimResources(reg, dataDir())
+	resources.Egress.RestartAllowed = func(context.Context) error { return sandbox.Err }
+	ctx = withClaimRuntimeResources(ctx, resources)
 	ctx, err = ensureProductionClaimAssembly(ctx)
 	if err != nil {
 		log.Fatal(err)
@@ -125,7 +135,9 @@ func RunInstanceControl(args []string) {
 	fenceDone := make(chan struct{})
 	go func() { defer close(fenceDone); runHostFencePass(ctx) }()
 	defer func() { cancel(); <-fenceDone }()
-	runClaimControl(ctx, args, handler, instancectl.RunWithClaim)
+	runClaimControl(ctx, args, handler, func(args []string, handler, heldRelease http.Handler, hostApp func(string) (string, string, error), egress *instancectl.EgressAsserter) {
+		instancectl.RunWithClaim(args, handler, heldRelease, hostApp, egress, sandbox)
+	})
 }
 
 // claimControlRunner is instancectl.RunWithClaim's shape.

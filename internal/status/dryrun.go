@@ -60,12 +60,15 @@ var dryRunFractionNeedles = []float64{dryRunMemFrac, dryRunDiskFrac}
 // reason to appear in a template or a fleet-wide aggregate) so a false
 // negative from an incidental digit collision is effectively impossible.
 var dryRunMetricsNeedles = []string{
-	"4242424242",    // fixture MemTotalBytes, verbatim
-	"4242424241",    // fixture MemAvailBytes, verbatim
-	"4242424240",    // fixture DiskFreeBytes, verbatim
-	"42.42",         // fixture Load1, verbatim
-	"dryrun4242sha", // fixture Release, verbatim
-	"reconnecting",  // fixture Tunnel, verbatim (a real, valid Tunnel value)
+	"4242424242",                       // fixture MemTotalBytes, verbatim
+	"4242424241",                       // fixture MemAvailBytes, verbatim
+	"4242424240",                       // fixture DiskFreeBytes, verbatim
+	"42.42",                            // fixture Load1, verbatim
+	"dryrun4242sha",                    // fixture Release, verbatim
+	"reconnecting",                     // fixture Tunnel, verbatim (a real, valid Tunnel value)
+	"dryrun-sandbox-host-4242.invalid", // private observed unit
+	"dryrun-sandbox-pin-4242",          // private runtime identity
+	"dryrun-sandbox-blocked-4242",      // private root refusal
 }
 
 // dryRunRouteVersionHost and dryRunRouteVersionVersion are Task 8's own
@@ -256,6 +259,11 @@ func dryRunFixtures() ([]registry.Route, Probes) {
 	load1 := 42.42
 
 	probes := Probes{
+		Layout: &LayoutReport{Mode: "nested", ExecSandbox: &ExecSandbox{
+			Configured: "gvisor", Effective: "gvisor", Ready: false,
+			Runsc:   &RunscStatus{Version: "release-20261102.0", SHA256: "dryrun-sandbox-pin-4242"},
+			Blocked: "dryrun-sandbox-blocked-4242",
+		}, Rows: map[string]RowLayout{"dryrun-sandbox-host-4242.invalid": {Layout: "nested", Sandbox: "gvisor"}}},
 		MachineID:          "ip-10-0-0-7",
 		Region:             "us-east-1",
 		MemFrac:            &memFrac,

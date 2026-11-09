@@ -17,6 +17,7 @@ import (
 	"strings"
 
 	"github.com/carlosframework/platform/internal/cliflag"
+	"github.com/carlosframework/platform/internal/execsandbox"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/instancefs"
 	"github.com/carlosframework/platform/internal/provision"
@@ -63,10 +64,11 @@ var errUsage = errors.New("usage")
 
 // execCommand is instance-exec's command line.
 type execCommand struct {
-	role   instancectl.Role
-	inst   string
-	rootfs bool   // --rootfs: a rootfs template, the two-file launch
-	claim  string // --claim-reservation: the binary run's claim launch
+	sandbox execsandbox.Effective
+	role    instancectl.Role
+	inst    string
+	rootfs  bool   // --rootfs: a rootfs template, the two-file launch
+	claim   string // --claim-reservation: the binary run's claim launch
 }
 
 // launcher is the command line's launch. The tenant is scoped (#178, see
@@ -77,6 +79,8 @@ type execCommand struct {
 // claim launch for anything but a binary run.
 func (c execCommand) launcher() func(argv0 string, argv, env []string) error {
 	switch {
+	case c.sandbox == execsandbox.EffectiveGVisor:
+		return gvisorLauncher(gvisorInit, os.Getenv)
 	case c.role == instancectl.RoleTTY:
 		return ttyLaunch
 	case c.claim != "":
@@ -94,6 +98,7 @@ func parseExecArgs(args []string) (execCommand, error) {
 	fs.Usage = cliflag.Usage(fs, "usage: carlos instance-exec [--rootfs] <run|seed|sidecar|cmd|worker|tty> <instance-id>")
 	claim := fs.String("claim-reservation", "", "root launch reservation")
 	rootfs := fs.Bool("rootfs", false, "rootfs launch: root's launch file names the command")
+	sandbox := fs.String("sandbox", "", "guest sandbox mode")
 	_ = fs.Parse(args)
 	if fs.NArg() != 2 {
 		fs.Usage()
@@ -107,6 +112,11 @@ func parseExecArgs(args []string) (execCommand, error) {
 		return execCommand{}, fmt.Errorf("instance-exec: role %q is not run, seed, sidecar or cmd (worker needs --rootfs)", fs.Arg(0))
 	}
 	c := execCommand{role: role, inst: fs.Arg(1), rootfs: *rootfs, claim: *claim}
+	var err error
+	c.sandbox, err = guestSandbox(*sandbox, c.rootfs, c.claim, c.role, c.inst)
+	if err != nil {
+		return execCommand{}, fmt.Errorf("instance-exec: %w", err)
+	}
 	if c.claim != "" {
 		if c.rootfs || c.claim != instancectl.ClaimExecSnapshot || role != instancectl.RoleRun || strings.Contains(c.inst, ":") {
 			return execCommand{}, errors.New("instance-exec: claim boundary refused")

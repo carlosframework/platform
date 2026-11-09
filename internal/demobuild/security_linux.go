@@ -4,6 +4,7 @@ package demobuild
 
 import (
 	"bufio"
+	"fmt"
 	"os"
 	"strings"
 	"syscall"
@@ -38,7 +39,7 @@ func verifyWorkMount(p string, max int64) error {
 		return err
 	}
 	if st.Type != unix.TMPFS_MAGIC || st.Blocks*uint64(st.Bsize) > uint64(max) || !mountedAt(p) {
-		return ErrBuild
+		return fmt.Errorf("%w: work mount %s type=%x bytes=%d max=%d", ErrBuild, p, st.Type, st.Blocks*uint64(st.Bsize), max)
 	}
 	return nil
 }

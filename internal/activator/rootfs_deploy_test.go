@@ -850,10 +850,21 @@ func TestRootfsWorkerStopKeepsALingeringHandle(t *testing.T) {
 		if s := r.strays(); !slices.Equal(s, []string{"jobs"}) {
 			t.Fatalf("strays %v, want the lingering jobs", s)
 		}
+		r.a.mu.Lock()
+		stopped := r.a.entries[r.host].stopped
+		r.a.mu.Unlock()
 		p.end()
 		r.clk.advance(actStopTimeout)
 		r.a.sweepOnce()
 		waitFor(t, "the stop to finish", func() bool { return !r.a.hasEntry(r.host) })
+		// Entry removal precedes the final generations write. Join that write
+		// before TempDir cleanup removes the publication directory.
+		select {
+		case <-stopped:
+		case <-time.After(5 * time.Second):
+			t.Fatal("stop publication did not finish")
+		}
+
 	}
 	t.Run("the running worker's handle", func(t *testing.T) {
 		r := newWorkerRig(t, workerHost(), "jobs")

@@ -1,0 +1,63 @@
+# /run/systemd/system/carlos-instance-gvisor-probe.service
+[Unit]
+Description=carlos gVisor instance probe
+Requires=data-instances.mount run-carlos-instances.mount
+After=data-instances.mount run-carlos-instances.mount
+[Service]
+Type=exec
+User=root
+Group=root
+Slice=carlos-instances.slice
+ExecStart=
+Restart=no
+KillMode=mixed
+# Let attached runsc wait for the guest after ExecStop sends TERM to guest init.
+KillSignal=SIGCONT
+RuntimeMaxSec=30
+TimeoutStopSec=20
+StandardOutput=append:/run/carlos-control/gvisor-probe.out
+StandardError=journal
+RuntimeDirectory=carlos-runsc
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+ReadWritePaths=/run/carlos-runsc /data/instances/_probe /run/carlos/instances/_probe
+MemoryMax=301989888
+MemoryHigh=271790892
+MemorySwapMax=301989888
+TasksMax=320
+CPUQuota=50%
+CPUWeight=50
+IOWeight=50
+OOMPolicy=kill
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+
+# /run/systemd/system/carlos-instance-gvisor-probe.service.d/50-carlos-gvisor.conf
+[Service]
+StandardOutput=append:/run/carlos-control/gvisor-probe.out
+StandardError=journal
+ExecStartPre=
+ExecStartPre=-/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc delete -force probe
+ExecStart=
+ExecStart=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc --ignore-cgroups --network=none --host-uds=create --overlay2=none run --bundle /run/carlos-control/oci/probe probe
+ExecStop=
+ExecStop=-/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc kill probe TERM
+ExecStopPost=
+ExecStopPost=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc delete -force probe
+MemoryMax=301989888
+MemoryHigh=271790892
+MemorySwapMax=301989888
+TasksMax=320
+CPUWeight=50
+CPUQuota=50%
+IOWeight=50

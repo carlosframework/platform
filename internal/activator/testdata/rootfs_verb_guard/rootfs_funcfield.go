@@ -14,7 +14,7 @@ type verbGuardStopper struct {
 }
 
 func verbGuardFuncField(ctx context.Context, rt registry.Route, s verbGuardStopper,
-	start func(context.Context, string, uint64, int64, instancectl.StagedExe) (string, error)) error {
+	start func(context.Context, string, uint64, int64, instancectl.StagedExe) (instancectl.StartResponse, error)) error {
 	if err := s.stopFn(ctx, rt.Host, instancectl.RoleRun); err != nil {
 		return err
 	}

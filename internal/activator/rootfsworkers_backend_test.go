@@ -428,11 +428,11 @@ func TestRootfsWorkerIdentity(t *testing.T) {
 	// The handle refuses a binary row and a name that is no worker's.
 	binary := rt
 	binary.Runtime = ""
-	if up, err := b.newRootfsWorkerProc(binary, "jobs", p, "inv1", nil); err == nil || up != nil {
+	if up, err := b.newRootfsWorkerProc(binary, "jobs", p, instancectl.StartResponse{InvocationID: "inv1"}, nil); err == nil || up != nil {
 		t.Errorf("newRootfsWorkerProc on a binary row = %v, %v", up, err)
 	}
 	for _, name := range []string{"", "web", "release", "../jobs", "Jobs", "jobs/x"} {
-		if up, err := b.newRootfsWorkerProc(rt, name, p, "inv1", nil); err == nil || up != nil {
+		if up, err := b.newRootfsWorkerProc(rt, name, p, instancectl.StartResponse{InvocationID: "inv1"}, nil); err == nil || up != nil {
 			t.Errorf("newRootfsWorkerProc(%q) = %v, %v", name, up, err)
 		}
 		before := len(ctl.callList())

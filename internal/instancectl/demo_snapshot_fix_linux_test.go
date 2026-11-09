@@ -326,6 +326,13 @@ func TestDemoClaimSnapshotSoftInitialization(t *testing.T) {
 			f.s.Logf = t.Logf
 			systemctl := f.s.Systemctl
 			f.s.Systemctl = func(ctx context.Context, args ...string) (string, error) {
+				if args[0] == "show" {
+					for _, arg := range args {
+						if arg == UnitName(RoleRun, f.d.Host) || arg == GVisorUnitName(f.d.Host) {
+							return systemd257Stopped(arg), nil
+						}
+					}
+				}
 				if args[0] == "stop" && !strings.HasPrefix(args[len(args)-1], "carlos-demo-snapshot@") {
 					return "", nil
 				}

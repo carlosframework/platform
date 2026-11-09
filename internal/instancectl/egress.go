@@ -110,12 +110,14 @@ type EgressReport struct {
 // slice (SliceName), so nothing from a request reaches systemctl as a
 // string. A nil *EgressAsserter does nothing.
 type EgressAsserter struct {
-	Systemctl  func(context.Context, ...string) (string, error)
-	Source     EgressSource
-	LocalAddrs func() ([]netip.Prefix, error)
-	CgroupRoot string                   // /sys/fs/cgroup; Sweep lists the populated host slices under it
-	Hosts      func() ([]string, error) // names for slices, read once when Loop starts
-	Logf       func(string, ...any)
+	// RestartAllowed gates native starts without blocking policy writes or revokes.
+	RestartAllowed func(context.Context) error
+	Systemctl      func(context.Context, ...string) (string, error)
+	Source         EgressSource
+	LocalAddrs     func() ([]netip.Prefix, error)
+	CgroupRoot     string                   // /sys/fs/cgroup; Sweep lists the populated host slices under it
+	Hosts          func() ([]string, error) // names for slices, read once when Loop starts
+	Logf           func(string, ...any)
 	// UnderClaims is set when host claims are on: every revoke then
 	// restarts the slice's running services and nothing is nudged (reach),
 	// the sweep's reset of a slice it cannot name included, where there is
@@ -491,6 +493,11 @@ func (e *EgressAsserter) restartRunning(ctx context.Context, slice string, rep *
 		if strings.HasPrefix(unit, "-") {
 			failed = append(failed, fmt.Sprintf("%q: not a unit name", unit))
 			continue
+		}
+		if e.RestartAllowed != nil {
+			if err := e.RestartAllowed(ctx); err != nil {
+				return keepDue(err)
+			}
 		}
 		inv, invErr := e.Systemctl(ctx, "show", "-p", "InvocationID", "--value", unit)
 		if out, err := e.Systemctl(ctx, "try-restart", unit); err != nil {

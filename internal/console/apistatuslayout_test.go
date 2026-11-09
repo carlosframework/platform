@@ -333,3 +333,39 @@ func TestStatusLayoutDoorCarriesSize(t *testing.T) {
 		}
 	}
 }
+
+func TestStatusLayoutSandbox(t *testing.T) {
+	fx := newConsoleFixture(t)
+	token := cliToken(t, fx, "paul@keymail.dev", "code-sandbox")
+	if err := fx.st.SetOperator("paul@keymail.dev", true); err != nil {
+		t.Fatal(err)
+	}
+	report := &status.LayoutReport{Mode: "nested", ExecSandbox: &status.ExecSandbox{Configured: "auto", Effective: "gvisor", Runsc: &status.RunscStatus{Version: "release-20261102.0", SHA256: "pin"}, Ready: false, Blocked: "probe-blocked"}, Rows: map[string]status.RowLayout{"demo.example.com": {Layout: "nested", Sandbox: "gvisor"}, "sleep.example.com": {Layout: "nested"}}}
+	seedLayoutBox(t, fx.rel, "fresh", time.Now(), report)
+	seedLayoutBox(t, fx.rel, "old", time.Now(), &status.LayoutReport{Mode: "nested"})
+	seedLayoutBox(t, fx.rel, "stale", time.Now().Add(-time.Hour), report)
+	code, body := getBearer(t, fx.ts.URL+"/api/cli/status/layout", token)
+	if code != http.StatusOK {
+		t.Fatalf("status=%d: %s", code, body)
+	}
+	var out struct {
+		Boxes []apiStatusLayoutBox `json:"boxes"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Boxes) != 3 {
+		t.Fatalf("boxes: %s", body)
+	}
+	for _, b := range out.Boxes {
+		if b.Box == "old" {
+			if b.ExecSandbox != nil {
+				t.Fatal("old box has guessed status")
+			}
+			continue
+		}
+		if b.ExecSandbox == nil || b.ExecSandbox.Ready || b.ExecSandbox.Runsc.SHA256 != "pin" || b.ExecSandbox.Blocked != "probe-blocked" || b.Rows[0].Sandbox != "gvisor" || b.Rows[1].Sandbox != "" || b.Stale != (b.Box == "stale") {
+			t.Fatalf("projection: %+v", b)
+		}
+	}
+}

@@ -1,0 +1,11 @@
+MainPID=0
+ControlPID=0
+Result=success
+ExecMainStatus=0
+ControlGroup=
+Id=systemd-tmpfiles-clean.service
+LoadState=loaded
+ActiveState=inactive
+SubState=dead
+Job=
+InvocationID=a4c5cd96f190462892666741e6423386

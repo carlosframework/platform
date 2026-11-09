@@ -399,7 +399,7 @@ func TestSizesThroughEveryStartPathRootRunner(t *testing.T) {
 		wantSliceRow(t, step, b.slice, row)
 		var st instancectl.CmdStatus
 		for deadline := time.Now().Add(30 * time.Second); ; {
-			if st, err = b.client.CmdStatus(ctx, b.host, inv); err != nil {
+			if st, err = b.client.CmdStatus(ctx, b.host, inv.InvocationID); err != nil {
 				t.Fatal(step, "GET /cmd:", err)
 			}
 			if st.State != instancectl.CmdRunning {

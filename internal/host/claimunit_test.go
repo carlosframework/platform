@@ -81,7 +81,7 @@ func TestClaimControlUnitInstallers(t *testing.T) {
 					"EnvironmentFile":         {"-/etc/carlos/host.env"},
 					"StateDirectory":          {"carlos-claims"},
 					"StateDirectoryMode":      {"0700"},
-					"ReadWritePaths":          {"/run/carlos-control /run/carlos /var/lib/carlos-claims /var/lib/carlos-release/private /run/systemd/system /data /opt/carlos /etc/systemd/system /sys/fs/cgroup"},
+					"ReadWritePaths":          {"/run/carlos-control /run/carlos /var/lib/carlos-claims /var/lib/carlos-release/private /run/systemd/system /data /opt/carlos /etc/systemd/system /sys/fs/cgroup", "/var/lib/carlos/oci-rootfs"},
 					"RestrictAddressFamilies": {"AF_UNIX AF_INET AF_INET6"},
 					"ProtectSystem":           {"strict"},
 					"ProtectHome":             {"yes"},
@@ -140,7 +140,7 @@ func TestClaimControlUnitInstallers(t *testing.T) {
 					t.Fatal(e)
 				}
 				if name == claimControlUnit && !enabled {
-					b = append(append([]byte{}, b...), []byte("\n[Service]\nEnvironmentFile=-/etc/carlos/host.env\n")...)
+					b = claimUnitContent(claimControlUnit, b, claimUnitSettings{enabled: true, data: "/data", opt: "/opt/carlos"})
 				}
 				if e = os.WriteFile(filepath.Join(units, name), b, 0644); e != nil {
 					t.Fatal(e)
@@ -325,5 +325,48 @@ func TestDemoSnapshotDirectoryOnlyOnDemoBoxes(t *testing.T) {
 				t.Fatalf("claims=%v demo=%v snapshot directories=%d", claims, demoBox, count)
 			}
 		}
+	}
+}
+
+func TestClaimUnitSettingsSandboxOnlyForBuildWorker(t *testing.T) {
+	for _, tc := range []struct {
+		name, raw string
+		refused   bool
+	}{
+		{"ordinary", "", false},
+		{"claim", "CARLOS_HOST_CLAIM=1\nCARLOS_DATA_DIR=/custom-data\nCARLOS_OPT_DIR=/custom-opt\n", false},
+		{"demo without worker", "CARLOS_DEMO_BOX=1\nCARLOS_DEMO_ACCOUNT=shop\nCARLOS_DEMO_FLEET=demo\nCARLOS_DEMO_DOMAIN=example.com\n", false},
+		{"demo worker", "CARLOS_DEMO_BOX=1\nCARLOS_DEMO_ACCOUNT=shop\nCARLOS_DEMO_FLEET=demo\nCARLOS_DEMO_DOMAIN=example.com\nCARLOS_DEMO_BUILD_WORKER=1\nCARLOS_DEMO_TOOLCHAIN_DIR=/opt/demo-toolchain\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "host.env")
+			if err := os.WriteFile(path, []byte(tc.raw), 0600); err != nil {
+				t.Fatal(err)
+			}
+			baseline, err := readClaimUnitSettings(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(tc.raw+"CARLOS_EXEC_SANDBOX=invalid\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			got, err := readClaimUnitSettings(path)
+			if tc.refused {
+				if err == nil {
+					t.Fatal("build worker accepted invalid sandbox mode")
+				}
+				return
+			}
+			if err != nil || !reflect.DeepEqual(got, baseline) {
+				t.Fatalf("settings = %+v, %v; want %+v", got, err, baseline)
+			}
+			raw, err := unitsFS.ReadFile("units/" + claimControlUnit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(claimUnitContent(claimControlUnit, raw, got), claimUnitContent(claimControlUnit, raw, baseline)) {
+				t.Fatal("invalid sandbox changed claim rendering")
+			}
+		})
 	}
 }

@@ -2,7 +2,6 @@ package host
 
 import (
 	"errors"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -11,6 +10,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/activator"
 	"github.com/carlosframework/platform/internal/cgroup"
+	"github.com/carlosframework/platform/internal/execsandbox"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/registry"
 )
@@ -58,20 +58,24 @@ func noteSizeChanged(host string) {
 	}
 }
 
-// readSizeInForce is the size host's cgroup holds (spec §5.4 "Read-back"):
-// memory.max of generation gen's unit when gen > 0 and the unit's cgroup
-// exists, else of the host's slice, matched to a size row on memory alone.
-// It reads cgroupfs, what systemd wrote and the kernel holds, and asks
-// root nothing. No slice, an unreadable file, "max" or a value that is no
-// row: false.
-func readSizeInForce(cgroupRoot, host string, gen uint64) (cgroup.Size, bool) {
-	dir := filepath.Join(cgroupRoot, instancectl.SliceControlGroup(host))
-	if gen > 0 {
-		unit := filepath.Join(dir, instancectl.GenUnitName(host, gen))
-		switch _, err := os.Stat(unit); {
-		case err == nil:
-			dir = unit
-		case !errors.Is(err, fs.ErrNotExist):
+// readSizeInForce reads gVisor limits from the retained unit. Native runs use
+// the slice unless a generation cgroup exists; that cgroup holds the serving
+// limit while the slice may hold a swap budget. Only gVisor adds overhead.
+func readSizeInForce(cgroupRoot, host, unit string, sandbox execsandbox.Family) (cgroup.Size, bool) {
+	family, valid := instancectl.UnitFamily(unit)
+	if !valid || family != sandbox {
+		return cgroup.Size{}, false
+	}
+	dir := filepath.Join(cgroupRoot, instancectl.SliceControlGroup(host), unit)
+	if sandbox == execsandbox.FamilySystemd {
+		slice := filepath.Dir(dir)
+		_, _, gen := instancectl.ParseGenUnitName(unit)
+		_, _, rootfsGen := instancectl.ParseRootfsGenUnitName(unit)
+		if !gen && !rootfsGen {
+			dir = slice
+		} else if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+			dir = slice
+		} else if err != nil {
 			return cgroup.Size{}, false
 		}
 	}
@@ -83,7 +87,16 @@ func readSizeInForce(cgroupRoot, host string, gen uint64) (cgroup.Size, bool) {
 	if err != nil {
 		return cgroup.Size{}, false
 	}
-	return cgroup.SizeOf(cgroup.Limit{MemoryMax: n})
+	for _, size := range cgroup.Sizes {
+		limit := size.Limit
+		if sandbox == execsandbox.FamilyGVisor {
+			limit = execsandbox.Physical(limit)
+		}
+		if limit.MemoryMax == n {
+			return size, true
+		}
+	}
+	return cgroup.Size{}, false
 }
 
 // sizeCell is an awake nested row's size cell (spec §5.6): "swap" while a
@@ -101,24 +114,24 @@ func sizeCell(inForce cgroup.Size, ok bool, st activator.SizeState) string {
 	return inForce.Name + ">" + st.Want.Name
 }
 
-// rowSizeCell is the size cell of an activator-managed row the layout pass
-// calls word: "" with no source armed (the report is as it was before
-// sizes), "-" for a row that is not nested (no live size there) or not an
-// awake instance (asleep, or a worker), else sizeCell over the cgroup's
-// read-back.
-func rowSizeCell(src *sizeSource, host string, word activator.Layout) string {
+// rowSizeCell reads size and sandbox from the same retained handle. Sleeping
+// instances have no observed sandbox; only nested instances have a size read-back.
+func rowSizeCell(src *sizeSource, host string, word activator.Layout) (size, sandbox string) {
 	if src == nil {
-		return ""
-	}
-	if word != activator.LayoutNested {
-		return "-"
+		return "", ""
 	}
 	st, awake := src.svc.SizeState(host)
 	if !awake {
-		return "-"
+		return "-", ""
 	}
-	inForce, ok := readSizeInForce(src.cgroupRoot, host, st.Gen)
-	return sizeCell(inForce, ok, st)
+	if st.Unit != "" {
+		sandbox = string(st.Sandbox)
+	}
+	if word != activator.LayoutNested {
+		return "-", sandbox
+	}
+	inForce, ok := readSizeInForce(src.cgroupRoot, host, st.Unit, st.Sandbox)
+	return sizeCell(inForce, ok, st), sandbox
 }
 
 // sizeCommittedMiB is the box's committed figure (spec §5.5): the sum, in

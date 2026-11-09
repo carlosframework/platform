@@ -2160,14 +2160,14 @@ func (b *rootfsLaunch) removeRootfsWorkerFiles(_ registry.Route, name string) {
 
 // StartRootfsWorker makes the worker's unit active and populated, as root
 // starting it would; its stop (StopRootfs) empties it.
-func (c *stagedRootfsCtl) StartRootfsWorker(ctx context.Context, host, name string, max int64, img instancectl.StagedImage) (string, error) {
+func (c *stagedRootfsCtl) StartRootfsWorker(ctx context.Context, host, name string, max int64, img instancectl.StagedImage) (instancectl.StartResponse, error) {
 	if _, err := c.fakeControl.StartRootfsWorker(ctx, host, name, max, img); err != nil {
-		return "", err
+		return instancectl.StartResponse{Unit: instancectl.WorkerUnitName(host, name), Sandbox: "systemd", InvocationID: ""}, err
 	}
 	c.umu.Lock()
 	defer c.umu.Unlock()
 	c.workerStarts++
 	inv := fmt.Sprintf("winv-%s-%d", name, c.workerStarts)
 	c.units[instancectl.WorkerUnitName(host, name)] = [3]string{"active", inv, "populated"}
-	return inv, nil
+	return instancectl.StartResponse{Unit: instancectl.WorkerUnitName(host, name), Sandbox: "systemd", InvocationID: inv}, nil
 }

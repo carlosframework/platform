@@ -15,8 +15,8 @@ var sumLine = regexp.MustCompile(`^([0-9a-f]{64})  (\S+)$`)
 
 // VerifySums checks a release's SHA256SUMS.txt against its .sig with pubKey
 // (base64 ed25519, over the raw sums bytes, as Feed.Sums checks it) and
-// returns asset name to sha256. Unlike Feed.Sums it is strict, because its
-// caller signs what it returns into deployment authority: every line must be
+// returns asset name to sha256. Its caller signs the result into deployment
+// authority, so it also requires exact line formatting: every line must be
 // sha256sum's text form, "<64 lowercase hex>  <name>", each name once, and a
 // list with no lines is refused. It reads nothing from the network.
 func VerifySums(pubKey string, sums []byte, sig string) (map[string]string, error) {

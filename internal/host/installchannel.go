@@ -413,7 +413,11 @@ func (in channelInstall) install(ctx context.Context) (channelInstalled, error) 
 		}
 	}
 	cache := systemCachePath(a.dataDir, p.Current.Version)
-	defer os.RemoveAll(a.stagingDir())
+	defer func() {
+		if !a.sandboxRefused {
+			os.RemoveAll(a.stagingDir())
+		}
+	}()
 	if err := in.cacheDir(p.Current.Version); err != nil {
 		return got, err
 	}

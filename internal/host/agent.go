@@ -262,6 +262,10 @@ func RunAgent(args []string) {
 }
 
 func runAgent(args []string, buildClaims ClaimFactory) {
+	_, sandboxEffective, sandboxErr := execSandboxConfig(os.Getenv)
+	if sandboxErr != nil {
+		log.Printf("agent: %v", sandboxErr)
+	}
 	agentCtx, cancelAgent := context.WithCancel(context.Background())
 	defer cancelAgent()
 	groupBoot, err := loadGroupConfiguration(os.Getenv)
@@ -586,9 +590,11 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// journal check and the peer list both read this SAME registry
 		// handle, so a nested row's classification here always agrees with
 		// what the rest of this process already knows about the box.
-		ctl := instancectl.NewClient(controlsock.Path)
+		ctl := instancectl.NewClient(controlsock.Path, sandboxEffective)
+		eb.SandboxEffective, eb.SandboxConfigErr = sandboxEffective, sandboxErr
 		eb.Control = ctl
 		egressStatus = ctl
+		armExecSandboxStatus(ctl.SandboxStatus)
 		// A grant or revoke the agent converged into the registry reaches
 		// root on the next 2 s beat rather than root's 30 s loop (#328).
 		go egressNudgeLoop(agentCtx, reg, ctl)
@@ -603,6 +609,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 			Journal: func(host string) bool { return layout.JournalPresent(dd, host) },
 			Peers:   reg.List,
 		}
+		eb.ConfigGate = sandboxRouteGate(sandboxEffective, sandboxErr, &eb.LayoutFacts, eb.ConfigGate)
 		// The layout pass is handed this same gate below, so it never makes
 		// a nested tenant this backend would refuse to start. The gate's
 		// first question is about this process itself: the probe of design
@@ -651,7 +658,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		rolloutMaterialize = eb.Materialize
 		svc = activator.New(*cfg, &activator.SplitBackend{
 			Exec: eb,
-			Unit: &activator.UnitBackend{OptDir: release.OptDir()},
+			Unit: &activator.UnitBackend{OptDir: release.OptDir(), SandboxEffective: sandboxEffective, SandboxConfigErr: sandboxErr},
 		}, reg) // the registry satisfies activator.DueStore directly
 		svc.DutyStore = reg
 		admissionOption = wireAgentAdmission(admission, svc, eb, func() hadeparture.Lifecycle {
@@ -705,7 +712,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// instance's database, the build state names it, under the lease. A
 		// store that failed to start refuses every spawn (never "run
 		// unrecorded"). Set before Start, like Routes.
-		svc.BeforeExec = demoPolicyHook(os.Getenv, reg, eb.Control, buildStateHook(bs, bsErr))
+		svc.BeforeExec = sandboxExecGate(sandboxEffective, sandboxErr, reg.Get, eb.ConfigGate, demoPolicyHook(os.Getenv, reg, eb.Control, buildStateHook(bs, bsErr)))
 		// The held wake check (settings spec §4.3 rule 3): a held instance
 		// never wakes on an installed build other than its target. The copy
 		// is refreshed before every wake that could be held (wakeTarget), and

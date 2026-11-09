@@ -973,12 +973,12 @@ func (c *ixrIntruderControl) intrude(host string) {
 	}
 }
 
-func (c *ixrIntruderControl) TTY(ctx context.Context, host string, memoryMax int64) (string, error) {
+func (c *ixrIntruderControl) TTY(ctx context.Context, host string, memoryMax int64) (instancectl.StartResponse, error) {
 	c.intrude(host)
 	return c.Client.TTY(ctx, host, memoryMax)
 }
 
-func (c *ixrIntruderControl) TTYExe(ctx context.Context, host string, memoryMax int64, x instancectl.StagedExe) (string, error) {
+func (c *ixrIntruderControl) TTYExe(ctx context.Context, host string, memoryMax int64, x instancectl.StagedExe) (instancectl.StartResponse, error) {
 	c.intrude(host)
 	return c.Client.TTYExe(ctx, host, memoryMax, x)
 }

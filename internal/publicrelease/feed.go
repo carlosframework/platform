@@ -60,7 +60,17 @@ func (f Feed) get(ctx context.Context, url string, limit int64) ([]byte, error) 
 	if res.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("%s: status %d", url, res.StatusCode)
 	}
-	return io.ReadAll(io.LimitReader(res.Body, limit))
+	if limit <= 0 || limit == int64(^uint64(0)>>1) {
+		return nil, errors.New("release download limit is invalid")
+	}
+	data, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("%s: exceeds download limit %d", url, limit)
+	}
+	return data, nil
 }
 
 // Latest is the newest release tag, and only a tag.
@@ -99,9 +109,20 @@ func (f Feed) Sums(ctx context.Context, tag string) (map[string]string, error) {
 	out := map[string]string{}
 	for _, line := range strings.Split(string(sums), "\n") {
 		fields := strings.Fields(line)
-		if len(fields) == 2 {
-			out[fields[1]] = fields[0]
+		if len(fields) == 0 {
+			continue
 		}
+		if len(fields) != 2 {
+			return nil, errors.New("release checksum list has a malformed line")
+		}
+		digest, err := hex.DecodeString(fields[0])
+		if err != nil || len(digest) != sha256.Size || fields[0] != strings.ToLower(fields[0]) {
+			return nil, errors.New("release checksum list has an invalid SHA256")
+		}
+		if _, exists := out[fields[1]]; exists {
+			return nil, errors.New("release checksum list has a duplicate asset")
+		}
+		out[fields[1]] = fields[0]
 	}
 	return out, nil
 }
@@ -109,10 +130,32 @@ func (f Feed) Sums(ctx context.Context, tag string) (map[string]string, error) {
 // Asset fetches one named asset for tag and refuses it unless its sha256
 // matches the signed checksum list.
 func (f Feed) Asset(ctx context.Context, tag, asset string, limit int64) ([]byte, string, error) {
-	sums, err := f.Sums(ctx, tag)
+	data, sha, present, err := f.OptionalAsset(ctx, tag, asset, limit)
 	if err != nil {
 		return nil, "", err
 	}
+	if !present {
+		return nil, "", fmt.Errorf("no %s in the release's checksum list", asset)
+	}
+	return data, sha, nil
+}
+
+// OptionalAsset treats only absence from verified signed sums as optional.
+func (f Feed) OptionalAsset(ctx context.Context, tag, asset string, limit int64) ([]byte, string, bool, error) {
+	sums, err := f.Sums(ctx, tag)
+	if err != nil {
+		return nil, "", false, err
+	}
+	if _, ok := sums[asset]; !ok {
+		return nil, "", false, nil
+	}
+	data, sha, err := f.AssetWithSums(ctx, tag, asset, limit, sums)
+	return data, sha, true, err
+}
+
+// AssetWithSums fetches an asset against a list already verified by Sums or
+// VerifySums. It hashes the downloaded bytes without fetching the list again.
+func (f Feed) AssetWithSums(ctx context.Context, tag, asset string, limit int64, sums map[string]string) ([]byte, string, error) {
 	want, ok := sums[asset]
 	if !ok {
 		return nil, "", fmt.Errorf("no %s in the release's checksum list", asset)
@@ -121,8 +164,8 @@ func (f Feed) Asset(ctx context.Context, tag, asset string, limit int64) ([]byte
 	if err != nil {
 		return nil, "", err
 	}
-	s := sha256.Sum256(data)
-	got := hex.EncodeToString(s[:])
+	sum := sha256.Sum256(data)
+	got := hex.EncodeToString(sum[:])
 	if got != want {
 		return nil, "", fmt.Errorf("%s does not match its signed checksum — refusing it", asset)
 	}

@@ -21,19 +21,19 @@ import (
 // fakeGenControl adds the generation verbs to fakeControl (unitproc_test.go).
 type fakeGenControl struct{ *fakeControl }
 
-func (f fakeGenControl) StartGen(_ context.Context, host string, n uint64, max int64) (string, error) {
+func (f fakeGenControl) StartGen(_ context.Context, host string, n uint64, max int64) (instancectl.StartResponse, error) {
 	f.rec(fmt.Sprintf("startgen %s %d %d", host, n, max))
 	if f.onStart != nil {
 		f.onStart()
 	}
-	return f.inv, f.startErr
+	return instancectl.StartResponse{Unit: instancectl.GenUnitName(host, n), Sandbox: "systemd", InvocationID: f.inv}, f.startErr
 }
-func (f fakeGenControl) StartGenExe(ctx context.Context, host string, n uint64, max int64, _ instancectl.StagedExe) (string, error) {
+func (f fakeGenControl) StartGenExe(ctx context.Context, host string, n uint64, max int64, _ instancectl.StagedExe) (instancectl.StartResponse, error) {
 	return f.StartGen(ctx, host, n, max)
 }
-func (f fakeGenControl) StartSidecarExe(_ context.Context, host string, max int64, _ instancectl.StagedExe) (string, error) {
+func (f fakeGenControl) StartSidecarExe(_ context.Context, host string, max int64, _ instancectl.StagedExe) (instancectl.StartResponse, error) {
 	f.rec(fmt.Sprintf("startsidecarexe %s %d", host, max))
-	return f.inv, f.startErr
+	return instancectl.StartResponse{Unit: instancectl.UnitName(instancectl.RoleSidecar, host), Sandbox: "systemd", InvocationID: f.inv}, f.startErr
 }
 func (f fakeGenControl) StopGen(_ context.Context, host string, n uint64, kill bool) error {
 	f.rec(fmt.Sprintf("stopgen %s %d kill=%v", host, n, kill))

@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/carlosframework/platform/internal/execsandbox"
 	"github.com/carlosframework/platform/internal/instancefs"
 )
 
@@ -27,10 +28,23 @@ const (
 var ErrBuild = errors.New("DEMO-BUILD")
 
 func SliceProperties(slots int) map[string]int64 {
+	return SlicePropertiesFor(slots, execsandbox.FamilySystemd)
+}
+
+func SlicePropertiesFor(slots int, family execsandbox.Family) map[string]int64 {
 	if slots < 1 || slots > 4 {
 		return nil
 	}
-	return map[string]int64{"MemoryMax": int64(slots) * MemoryMax, "MemorySwapMax": 0, "TasksMax": int64(slots) * TasksMax, "CPUQuota": int64(slots) * 50}
+	memory, tasks := MemoryMax, TasksMax
+	switch family {
+	case execsandbox.FamilySystemd:
+	case execsandbox.FamilyGVisor:
+		memory += execsandbox.GVisorOverhead
+		tasks = execsandbox.PhysicalTasks(tasks)
+	default:
+		return nil
+	}
+	return map[string]int64{"MemoryMax": int64(slots) * memory, "MemorySwapMax": 0, "TasksMax": int64(slots) * tasks, "CPUQuota": int64(slots) * 50}
 }
 
 func BuildEnvironment() []string {
@@ -128,6 +142,7 @@ func extractSource(dir string, src Source) error {
 
 type runContextKey struct{}
 type runInvocation struct {
+	family    execsandbox.Family
 	dir       string
 	startWait func(context.Context) error
 	stop      func() error
@@ -139,12 +154,12 @@ type runInvocation struct {
 func Run(ctx context.Context, workDir string, lock Lock) (BuildOutput, error) {
 	i, ok := ctx.Value(runContextKey{}).(*runInvocation)
 	if !ok || i.dir != workDir || lock.validate() != nil {
-		return BuildOutput{}, ErrBuild
+		return BuildOutput{}, buildFailure("runUnit.invocation", ErrBuild)
 	}
 	runErr := i.startWait(ctx)
 	// Stop must prove the entire cgroup empty, including after cancellation.
 	if err := i.stop(); err != nil {
-		return BuildOutput{}, err
+		return BuildOutput{}, buildFailure("runUnit.stop", err)
 	}
 	var out BuildOutput
 	d, err := instancefs.OpenBeneath(workDir, "diagnostics", os.O_RDONLY, 0)
@@ -152,22 +167,26 @@ func Run(ctx context.Context, workDir string, lock Lock) (BuildOutput, error) {
 		raw, e := io.ReadAll(io.LimitReader(d, diagnosticRawMax+1))
 		d.Close()
 		if e != nil {
-			return out, ErrBuild
+			return out, buildFailure("runUnit.read-diagnostics", e)
 		}
-		out.Diagnostics, out.DiagnosticsTruncated = TrimDiagnosticsWithStatus(raw)
+		if i.family == execsandbox.FamilyGVisor {
+			out.Diagnostics, out.DiagnosticsTruncated = trimGVisorBuildDiagnostics(raw)
+		} else {
+			out.Diagnostics, out.DiagnosticsTruncated = TrimDiagnosticsWithStatus(raw)
+		}
 	}
 	if runErr != nil {
-		return out, ErrBuild
+		return out, buildFailure("runUnit.start-wait", runErr)
 	}
 	f, err := instancefs.OpenBeneath(workDir, "out/app", os.O_RDONLY, 0)
 	if err != nil {
-		return out, ErrBuild
+		return out, buildFailure("runUnit.open-output", err)
 	}
 	defer f.Close()
 	validated, err := ValidateOutput(f)
 	validated.Diagnostics = out.Diagnostics
 	validated.DiagnosticsTruncated = out.DiagnosticsTruncated
-	return validated, err
+	return validated, buildFailure("runUnit.validate-output", err)
 }
 
 func showProperties(raw string) map[string]string {

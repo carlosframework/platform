@@ -167,6 +167,15 @@ func (s *Server) purgeDemoWithJobs(ctx context.Context, d demo.Descriptor, jobs 
 // stopDemoUnits is shared by reversible claim freeze and permanent purge.
 // Callers hold lockDemo and validate their own operation's persistent hold.
 func (s *Server) stopDemoUnits(ctx context.Context, host string) (map[string]bool, error) {
+	release, err := s.fenceLegacyStarts(ctx, host)
+	defer release()
+	if err != nil {
+		return nil, err
+	}
+	if err = s.stopRunFamilies(ctx, host); err != nil {
+		return nil, err
+	}
+
 	id := provision.InstanceID(host)
 	ctx, cancel := context.WithTimeout(ctx, s.waitBudget())
 	defer cancel()
@@ -174,7 +183,7 @@ func (s *Server) stopDemoUnits(ctx context.Context, host string) (map[string]boo
 	if err != nil {
 		return nil, err
 	}
-	units := map[string]bool{UnitName(RoleRun, host): true}
+	units := map[string]bool{UnitName(RoleRun, host): true, GVisorUnitName(host): true}
 	for _, line := range strings.Split(out, "\n") {
 		f := strings.Fields(line)
 		if len(f) == 0 {
@@ -185,6 +194,19 @@ func (s *Server) stopDemoUnits(ctx context.Context, host string) (map[string]boo
 			units[f[0]] = true
 		}
 	}
+	jobs, err := s.Systemctl(ctx, "list-jobs", "--no-legend", "--no-pager")
+	if err != nil {
+		return nil, err
+	}
+	for _, line := range strings.Split(jobs, "\n") {
+		f := strings.Fields(line)
+		if len(f) >= 2 {
+			if _, esc, ok := ParseUnitName(f[1]); ok && esc == Escape(id) {
+				units[f[1]] = true
+			}
+		}
+	}
+
 	// A stopped unit may have been garbage-collected by systemd while its
 	// generation files remain. Discover only canonical keys of this host.
 	for _, root := range []string{s.ExeRoot, s.DropInDir} {
@@ -213,6 +235,9 @@ func (s *Server) stopDemoUnits(ctx context.Context, host string) (map[string]boo
 		}
 	}
 	for unit := range units {
+		if unit == UnitName(RoleRun, host) || unit == GVisorUnitName(host) {
+			continue
+		}
 		if _, err = s.Systemctl(ctx, "stop", unit); err != nil {
 			return nil, err
 		}

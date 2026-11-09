@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/carlosframework/platform/internal/execsandbox"
 	"github.com/carlosframework/platform/internal/provision"
 )
 
@@ -47,6 +48,10 @@ func (s *Server) handleOneShot(role Role) http.HandlerFunc {
 }
 
 func (s *Server) startOneShot(w http.ResponseWriter, r *http.Request, role Role) {
+	if s.effectiveSandbox() == execsandbox.EffectiveGVisor {
+		http.Error(w, execsandbox.ErrRole.Error(), 503)
+		return
+	}
 	if !OneShot(role) {
 		http.Error(w, "role "+string(role)+" is not a one-shot role", http.StatusInternalServerError)
 		return
@@ -121,7 +126,7 @@ func (s *Server) startOneShot(w http.ResponseWriter, r *http.Request, role Role)
 	for {
 		if inv := s.showValue(ctx, "InvocationID", unit); inv != "" && inv != before {
 			s.logf("instance-control: %s: started %s memory.max=%d", req.host, unit, req.tier.MemoryMax)
-			writeJSON(w, http.StatusOK, StartResponse{InvocationID: inv})
+			writeJSON(w, http.StatusOK, StartResponse{Unit: unit, Sandbox: s.effectiveSandbox(), InvocationID: inv})
 			return
 		}
 		if time.Now().After(deadline) || ctx.Err() != nil {

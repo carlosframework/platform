@@ -35,18 +35,18 @@ type exeControl struct {
 	cmdExes    []instancectl.StagedExe // Cmd (a zero StagedExe: the live link) and CmdExe calls
 }
 
-func (c *exeControl) Start(_ context.Context, _ string, role instancectl.Role, _ int64) (string, error) {
+func (c *exeControl) Start(_ context.Context, host string, role instancectl.Role, _ int64) (instancectl.StartResponse, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.plainStarts = append(c.plainStarts, role)
-	return "inv", nil
+	return instancectl.StartResponse{Unit: instancectl.UnitName(role, host), Sandbox: "systemd", InvocationID: "inv"}, nil
 }
-func (c *exeControl) StartSidecarExe(_ context.Context, _ string, memoryMax int64, x instancectl.StagedExe) (string, error) {
+func (c *exeControl) StartSidecarExe(_ context.Context, host string, memoryMax int64, x instancectl.StagedExe) (instancectl.StartResponse, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.sidecarExes = append(c.sidecarExes, x)
 	c.sidecarTiers = append(c.sidecarTiers, memoryMax)
-	return "inv-sc", nil
+	return instancectl.StartResponse{Unit: instancectl.UnitName(instancectl.RoleSidecar, host), Sandbox: "systemd", InvocationID: "inv-sc"}, nil
 }
 func (c *exeControl) Seed(context.Context, string, int64) (instancectl.SeedResponse, error) {
 	return instancectl.SeedResponse{}, nil
@@ -57,23 +57,23 @@ func (c *exeControl) Sweep(context.Context) (instancectl.SweepResponse, error) {
 	return instancectl.SweepResponse{}, nil
 }
 func (c *exeControl) Ready(context.Context) error { return nil }
-func (c *exeControl) Cmd(context.Context, string, int64) (string, error) {
+func (c *exeControl) Cmd(_ context.Context, host string, _ int64) (instancectl.StartResponse, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.cmdExes = append(c.cmdExes, instancectl.StagedExe{})
-	return "inv-cmd", nil
+	return instancectl.StartResponse{Unit: instancectl.UnitName(instancectl.RoleCmd, host), Sandbox: "systemd", InvocationID: "inv-cmd"}, nil
 }
-func (c *exeControl) CmdExe(_ context.Context, _ string, _ int64, x instancectl.StagedExe) (string, error) {
+func (c *exeControl) CmdExe(_ context.Context, host string, _ int64, x instancectl.StagedExe) (instancectl.StartResponse, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.cmdExes = append(c.cmdExes, x)
-	return "inv-cmd", nil
+	return instancectl.StartResponse{Unit: instancectl.UnitName(instancectl.RoleCmd, host), Sandbox: "systemd", InvocationID: "inv-cmd"}, nil
 }
 func (c *exeControl) CmdStatus(context.Context, string, string) (instancectl.CmdStatus, error) {
 	return instancectl.CmdStatus{State: instancectl.CmdDone}, nil
 }
-func (c *exeControl) StartGen(context.Context, string, uint64, int64) (string, error) {
-	return "", errors.New("test: the live-link generation start was used")
+func (c *exeControl) StartGen(_ context.Context, host string, _ uint64, _ int64) (instancectl.StartResponse, error) {
+	return instancectl.StartResponse{Unit: instancectl.UnitName(instancectl.RoleRun, host), Sandbox: "systemd", InvocationID: ""}, errors.New("test: the live-link generation start was used")
 }
 func (c *exeControl) StopGen(context.Context, string, uint64, bool) error {
 	c.mu.Lock()
@@ -83,18 +83,19 @@ func (c *exeControl) StopGen(context.Context, string, uint64, bool) error {
 }
 func (c *exeControl) ResetGen(context.Context, string, uint64) error { return nil }
 func (c *exeControl) Parent(context.Context, string, int64) error    { return nil }
-func (c *exeControl) StartGenExe(_ context.Context, _ string, _ uint64, memoryMax int64, x instancectl.StagedExe) (string, error) {
+func (c *exeControl) StartGenExe(_ context.Context, host string, n uint64, memoryMax int64, x instancectl.StagedExe) (instancectl.StartResponse, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.got = append(c.got, x)
 	c.tiers = append(c.tiers, memoryMax)
 	if c.exeAnswer != nil {
-		return c.exeAnswer(x)
+		inv, err := c.exeAnswer(x)
+		return instancectl.StartResponse{Unit: instancectl.GenUnitName(host, n), Sandbox: "systemd", InvocationID: inv}, err
 	}
 	if c.exeErr != nil {
-		return "", c.exeErr
+		return instancectl.StartResponse{Unit: instancectl.GenUnitName(host, n), Sandbox: "systemd", InvocationID: ""}, c.exeErr
 	}
-	return "inv-7", nil
+	return instancectl.StartResponse{Unit: instancectl.GenUnitName(host, n), Sandbox: "systemd", InvocationID: "inv-7"}, nil
 }
 
 // A nested staged generation names its executable to root. Without one,
@@ -107,7 +108,7 @@ func TestStartRoleNamesTheStagedExe(t *testing.T) {
 	rt := registry.Route{Host: "n.example.com"}
 	x := instancectl.StagedExe{Path: "/opt/carlos/versions/v2/blog", Version: "v2", Digest: strings.Repeat("a", 64)}
 	inv, err := b.startRole(context.Background(), rt, instancectl.RoleRun, 7, &x, cgroup.Limit{})
-	if err != nil || inv != "inv-7" || len(ctl.got) != 1 || ctl.got[0] != x {
+	if err != nil || inv.InvocationID != "inv-7" || len(ctl.got) != 1 || ctl.got[0] != x {
 		t.Fatalf("startRole = %q, %v; root was sent %+v", inv, err, ctl.got)
 	}
 	if _, err := b.startRole(context.Background(), rt, instancectl.RoleRun, 7, nil, cgroup.Limit{}); err == nil || !strings.Contains(err.Error(), "live-link") {

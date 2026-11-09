@@ -277,8 +277,9 @@ type HostUpdates struct {
 // instancepage.go's handleAppInstance): a member sees the word, an operator
 // reading status/boxes/<label>.json sees the reason too.
 type RowLayout struct {
-	Layout string `json:"layout"`
-	Reason string `json:"reason,omitempty"`
+	Sandbox string `json:"sandbox,omitempty"`
+	Layout  string `json:"layout"`
+	Reason  string `json:"reason,omitempty"`
 	// Note is the last event the pass recorded for the host that was not
 	// a refusal: what a move quarantined out of the instance directory or
 	// kept aside, and when. Paths, so private like Reason.
@@ -291,6 +292,20 @@ type RowLayout struct {
 	Size string `json:"size,omitempty"`
 }
 
+// ExecSandbox is root's execution-sandbox report. A missing report is unknown.
+type ExecSandbox struct {
+	Configured string       `json:"configured"`
+	Effective  string       `json:"effective"`
+	Runsc      *RunscStatus `json:"runsc,omitempty"`
+	Ready      bool         `json:"ready"`
+	Blocked    string       `json:"blocked,omitempty"`
+}
+
+type RunscStatus struct {
+	Version string `json:"version"`
+	SHA256  string `json:"sha256"`
+}
+
 // LayoutReport is one box's whole layout picture: Mode is the intent the
 // box last converged to ("none" before any is recorded, "unreadable" when
 // the last read of it failed or named a mode this binary does not know,
@@ -298,8 +313,9 @@ type RowLayout struct {
 // the box, keyed by host. It carries real hostnames, so — like RowLayout
 // above — it is private: BoxMetrics.Layout, never a field on Box itself.
 type LayoutReport struct {
-	Mode string               `json:"mode"`
-	Rows map[string]RowLayout `json:"rows"`
+	ExecSandbox *ExecSandbox         `json:"exec_sandbox,omitempty"`
+	Mode        string               `json:"mode"`
+	Rows        map[string]RowLayout `json:"rows"`
 	// Default is set when Mode is nested by the deployment's default
 	// rather than by a recorded intent (design §8.6, "Nested by
 	// default"); DefaultBlocked is why the default is not in force on a

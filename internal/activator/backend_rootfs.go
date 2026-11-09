@@ -227,6 +227,9 @@ type oneShotSinks struct {
 // still be stopped and settled. The binary path (StartCmd's binary arm)
 // is a separate function and stays as it is (INV-6).
 func (b *ExecBackend) startRootfsCmd(ctx context.Context, rt registry.Route, role instancectl.Role, id release.StagedIdentity, l rootfsCmdLaunch, env map[string]string, sinks oneShotSinks) (CmdUnit, error) {
+	if err := b.sandboxLaunch(rt, string(role), 0, true); err != nil {
+		return nil, err
+	}
 	if !rt.Rootfs() {
 		return nil, refuseRootfs(fmt.Errorf("%s: a rootfs command runs only on a rootfs instance", rt.Host))
 	}
@@ -278,11 +281,14 @@ func (b *ExecBackend) startRootfsCmd(ctx context.Context, rt registry.Route, rol
 	unit := instancectl.RootfsUnitName(role, rt.Host)
 	memMax := b.tier(rt).MemoryMax
 	img := stagedImageOf(id, l.Process, l.Argv)
-	var inv string
+	var inv instancectl.StartResponse
 	if tc != nil {
 		inv, err = tc.TTYRootfs(ctx, rt.Host, memMax, img)
 	} else {
 		inv, err = rc.CmdRootfs(ctx, rt.Host, memMax, img)
+	}
+	if err == nil {
+		err = instancectl.ValidateStartIdentity(inv, b.SandboxEffective, rt.Host, role, 0, true, "")
 	}
 	if errors.Is(err, instancectl.ErrStagedImage) || errors.Is(err, instancectl.ErrStartRefused) {
 		// Answered before systemctl start: a refusal, never the build's
@@ -297,7 +303,7 @@ func (b *ExecBackend) startRootfsCmd(ctx context.Context, rt registry.Route, rol
 		return &cmdUnit{b: b, rt: rt, role: role, io: ios}, fmt.Errorf("%s: start %s: %w", rt.Host, process, err)
 	}
 	log.Printf("activator: %s: started %s (%s of build %s) memory.max=%d", rt.Host, unit, process, id.Version, memMax)
-	return &cmdUnit{b: b, rt: rt, role: role, inv: inv, io: ios}, nil
+	return &cmdUnit{b: b, rt: rt, role: role, inv: inv.InvocationID, unit: inv.Unit, io: ios}, nil
 }
 
 // startRootfsRun is StartCmd's rootfs arm, for a run (carlos run on a
@@ -494,6 +500,9 @@ var (
 // the unit: a handle comes back with the error and the files stay, for
 // the caller's RootfsWorkerGone.
 func (b *ExecBackend) LaunchRootfsWorker(ctx context.Context, rt registry.Route, name string, g Gen, web Proc) (Proc, error) {
+	if err := b.sandboxLaunch(rt, "worker", 0, true); err != nil {
+		return nil, err
+	}
 	ctx = b.admissionContext(ctx, rt)
 	if !rt.Rootfs() {
 		return nil, refuseRootfs(fmt.Errorf("%s: a worker runs only on a rootfs instance", rt.Host))
@@ -551,12 +560,15 @@ func (b *ExecBackend) LaunchRootfsWorker(ctx context.Context, rt registry.Route,
 	}
 	unit := rootfsUnitFor(rt, instancectl.RoleWorker, 0, name)
 	inv, err := rc.StartRootfsWorker(ctx, rt.Host, name, g.Tier.MemoryMax, img)
+	if err == nil {
+		err = instancectl.ValidateStartIdentity(inv, b.SandboxEffective, rt.Host, instancectl.RoleWorker, 0, true, name)
+	}
 	if errors.Is(err, instancectl.ErrStagedImage) || errors.Is(err, instancectl.ErrStartRefused) {
 		// Answered before systemctl start: nothing of the build ran
 		// (INV-4).
 		return fail(refuseRootfs(fmt.Errorf("%s: start %s: %w", rt.Host, unit, err)))
 	}
-	if err != nil || inv == "" {
+	if err != nil || inv.InvocationID == "" {
 		if err == nil {
 			err = exitedUnobserved{unit: unit}
 		}
@@ -565,7 +577,7 @@ func (b *ExecBackend) LaunchRootfsWorker(ctx context.Context, rt registry.Route,
 		log.Printf("activator: %s: start of %s (worker %s of build %s) failed, it may have begun: %v", rt.Host, unit, name, id.Version, err)
 		up, perr := b.newRootfsWorkerProc(rt, name, p, inv, logs)
 		if perr != nil {
-			return nil, markStartUncertain(fmt.Errorf("%s: start %s: %w; %v", rt.Host, unit, err, perr))
+			return &uncertainWorkerProc{b: b, rt: rt, name: name, logs: logs}, markStartUncertain(fmt.Errorf("%s: start %s: %w; %v", rt.Host, unit, err, perr))
 		}
 		return up, markStartUncertain(fmt.Errorf("%s: start %s: %w", rt.Host, unit, err))
 	}
@@ -634,4 +646,31 @@ func (b *ExecBackend) removeRootfsWorkerFiles(rt registry.Route, name string) {
 			_ = os.Remove(filepath.Join(p.runDir, e.Name()))
 		}
 	}
+}
+
+// An uncertain start has no root-selected identity to observe. It retains only
+// the cleanup request and listener until root proves that request's worker gone.
+type uncertainWorkerProc struct {
+	b    *ExecBackend
+	rt   registry.Route
+	name string
+	logs *logListener
+	mu   sync.Mutex
+	gone bool
+}
+
+func (p *uncertainWorkerProc) Exited() bool   { p.mu.Lock(); defer p.mu.Unlock(); return p.gone }
+func (p *uncertainWorkerProc) Released() bool { return p.Exited() }
+func (p *uncertainWorkerProc) Stop(ctx context.Context) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.gone {
+		return nil
+	}
+	if err := p.b.RootfsWorkerGone(ctx, p.rt, p.name); err != nil {
+		return err
+	}
+	p.logs.Close()
+	p.gone = true
+	return nil
 }

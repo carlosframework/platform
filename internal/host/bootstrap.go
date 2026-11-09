@@ -14,7 +14,6 @@ import (
 	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/hostenv"
 
-	"bytes"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -427,7 +426,7 @@ func bootstrapWithGroup(root string, consumers []string, planJSON, group bool) e
 	// (6b-N2). A control unit already rendered for an enabled box stays as
 	// it is, unrestarted, as adopt leaves it; a flag-off one is rendered as
 	// main renders it.
-	keepControl := settingsErr != nil && bytes.Contains(beforeControl, []byte(claimControlEnvironment))
+	keepControl := settingsErr != nil && claimControlRendered(beforeControl)
 	var afterControl []byte
 	out := io.Writer(os.Stdout)
 	if planJSON {
@@ -453,6 +452,8 @@ func bootstrapWithGroup(root string, consumers []string, planJSON, group bool) e
 		mode os.FileMode
 	}
 	dirs := []dir{
+		{filepath.Join(root, "var/lib/carlos/oci-rootfs"), 0700},
+		{filepath.Join(root, "opt/carlos/runsc"), 0755},
 		{dataDir, 0o750},
 		{filepath.Join(dataDir, "acme"), 0o750},
 		// The relay's one writable state dir (carlos-relay.service's

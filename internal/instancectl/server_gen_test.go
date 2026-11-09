@@ -71,7 +71,7 @@ func TestGenStartWritesTheDropInChecksItThenStartsWithoutAReload(t *testing.T) {
 	ctl := genCtl()
 	s, sock, dropins := genServer(t, ctl)
 	inv, err := NewClient(sock).StartGen(context.Background(), genHost, 7, cgroup.TierDefault.MemoryMax)
-	if err != nil || inv != "abc123" {
+	if err != nil || inv.InvocationID != "abc123" {
 		t.Fatalf("StartGen = %q, %v", inv, err)
 	}
 	raw, err := os.ReadFile(filepath.Join(dropins, genUnit+".d", DropInName))

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/cgroup"
+	"github.com/carlosframework/platform/internal/execsandbox"
 	"github.com/carlosframework/platform/internal/provision"
 )
 
@@ -82,6 +83,9 @@ func tierLines(tier cgroup.Limit) string {
 // writeGenDropIn writes the drop-in atomically: a temp file systemd never
 // reads (only *.conf is read), renamed into place.
 func (s *Server) writeGenDropIn(host string, n uint64, tier cgroup.Limit) error {
+	if s.effectiveSandbox() == execsandbox.EffectiveGVisor {
+		return execsandbox.ErrRole
+	}
 	return s.writeDropIn(GenUnitName(host, n), DropInName, GenDropIn(host, n, tier))
 }
 
@@ -135,10 +139,61 @@ func (s *Server) ensureGenExe(host string, n uint64) error {
 // removal only when it removed something (fix K1), and both are
 // best-effort: a leftover is a few bytes in /run, never a running unit.
 
-// removeGenFiles removes a BINARY generation unit's files, by the unit's
-// name as systemd reports it (the rule above). The sweep logs its error,
-// so a leftover it cannot remove says why (Task 15).
-func (s *Server) removeGenFiles(unit string) (removed bool, err error) {
+type gvisorRemoval uint8
+
+const (
+	gvisorRemoveDropIn gvisorRemoval = iota + 1
+	gvisorRemoveBundle
+	gvisorRemoveFixture
+	gvisorRemoveOutput
+)
+
+// removeGenFiles owns binary generation files and the explicitly selected
+// gVisor files. Callers retain their existing stop proof and start fence.
+func (s *Server) removeGenFiles(unit string, sandbox ...gvisorRemoval) (removed bool, err error) {
+	if len(sandbox) != 0 {
+		if len(sandbox) != 1 {
+			return false, execsandbox.ErrRole
+		}
+		id := "probe"
+		if unit != gvisorProbeUnit {
+			role, esc, ok := ParseUnitName(unit)
+			iid, decoded := Unescape(esc)
+			if !ok || role != RoleGVisorRun || !decoded || !validInstanceIDPart(iid) || !execsandbox.ValidID("run-"+iid) {
+				return false, execsandbox.ErrRole
+			}
+			id = "run-" + iid
+		}
+		switch sandbox[0] {
+		case gvisorRemoveDropIn:
+			if s.DropInDir == "" {
+				return false, nil
+			}
+			return removeEntry(filepath.Join(s.DropInDir, unit+".d", gvisorDropInName))
+		case gvisorRemoveBundle:
+			remove := s.removeSandbox
+			if remove == nil {
+				remove = execsandbox.RemoveRunFiles
+			}
+			return false, remove(id)
+		case gvisorRemoveFixture:
+			if unit != gvisorProbeUnit {
+				return false, execsandbox.ErrRole
+			}
+			_, _, fixture, err := s.gvisorProbeOperations().paths(s.gvisorProbeNonce)
+			if err != nil {
+				return false, err
+			}
+			return removeEntry(fixture)
+		case gvisorRemoveOutput:
+			if unit != gvisorProbeUnit {
+				return false, execsandbox.ErrRole
+			}
+			return removeEntry(s.gvisorProbeOperations().output)
+		default:
+			return false, execsandbox.ErrRole
+		}
+	}
 	esc, n, ok := ParseGenUnitName(unit)
 	if !ok {
 		if _, _, rootfs := ParseRootfsGenUnitName(unit); rootfs {
@@ -312,6 +367,10 @@ func cpuQuotaShown(pct int) string {
 // populated leaves it alone, because a swap raised it with /parent before
 // the successor's start.
 func (s *Server) startGen(w http.ResponseWriter, r *http.Request, req request) {
+	if s.SandboxEffective == execsandbox.EffectiveGVisor {
+		http.Error(w, execsandbox.ErrRole.Error(), http.StatusServiceUnavailable)
+		return
+	}
 	ctx := r.Context()
 	unit := GenUnitName(req.host, req.gen)
 	if s.DropInDir == "" {
@@ -412,7 +471,7 @@ func (s *Server) startGen(w http.ResponseWriter, r *http.Request, req request) {
 	ms := func(d time.Duration) time.Duration { return d.Round(time.Millisecond) }
 	s.logf("instance-control: %s: started %s memory.max=%d (prepared in %s: staged exe %s, layout %s, drop-in %s, check and tier %s; reload %s, start %s)", req.host, unit, req.tier.MemoryMax,
 		ms(startAt.Sub(began)), ms(checked.Sub(began)), ms(laidOut.Sub(checked)), ms(written.Sub(laidOut)), ms(startAt.Sub(written)), reload, ms(time.Since(startAt)))
-	writeJSON(w, http.StatusOK, StartResponse{InvocationID: strings.TrimSpace(inv)})
+	writeJSON(w, http.StatusOK, StartResponse{Unit: unit, Sandbox: s.effectiveSandbox(), InvocationID: strings.TrimSpace(inv)})
 }
 
 // abandonGen answers a generation start that failed after systemctl start
@@ -716,6 +775,13 @@ func (s *Server) handleParent(w http.ResponseWriter, r *http.Request) {
 	if s.DemoBox {
 		small, _ := cgroup.SizeByName("small")
 		n = small.Limit.MemoryMax
+	}
+	if s.effectiveSandbox() == execsandbox.EffectiveGVisor {
+		if _, err := s.requestFamily(request{host: host}, RoleRun); err != nil {
+			http.Error(w, err.Error(), 503)
+			return
+		}
+		n = execsandbox.Physical(cgroup.Limit{MemoryMax: n}).MemoryMax
 	}
 	max := strconv.FormatInt(n, 10)
 	defer s.lockSliceWrites(host)()

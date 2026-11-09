@@ -4,6 +4,7 @@ package host
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -150,4 +151,24 @@ func TestDemoBuildAllInstallers(t *testing.T) {
 	}
 	ensureSystemUnits(etc, filepath.Join(t.TempDir(), "lock"), ctl, probe, t.Logf)
 	check(etc, 4)
+}
+
+func TestGVisorBuildInstallation(t *testing.T) {
+	for n := 1; n <= 4; n++ {
+		path := filepath.Join(t.TempDir(), "host.env")
+		raw := fmt.Sprintf("CARLOS_EXEC_SANDBOX=gvisor\nCARLOS_DEMO_BOX=1\nCARLOS_DEMO_ACCOUNT=shop\nCARLOS_DEMO_FLEET=demo\nCARLOS_DEMO_DOMAIN=example.com\nCARLOS_DEMO_BUILD_WORKER=1\nCARLOS_DEMO_BUILD_CONCURRENCY=%d\nCARLOS_DEMO_TOOLCHAIN_DIR=/opt/demo-toolchain\n", n)
+		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := readClaimUnitSettings(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := string(claimUnitContent("carlos-demo-builds.slice", nil, cfg))
+		for _, line := range []string{fmt.Sprintf("MemoryMax=%d\n", n*1107296256), fmt.Sprintf("TasksMax=%d\n", n*192), fmt.Sprintf("CPUQuota=%d%%\n", n*50), "MemorySwapMax=0\n"} {
+			if !strings.Contains(got, line) {
+				t.Fatal(line, got)
+			}
+		}
+	}
 }

@@ -27,7 +27,7 @@ import (
 	"github.com/carlosframework/platform/internal/controlsock"
 	"github.com/carlosframework/platform/internal/demo"
 	"github.com/carlosframework/platform/internal/demobuild"
-	"github.com/carlosframework/platform/internal/hostwrite"
+	"github.com/carlosframework/platform/internal/execsandbox"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -42,6 +42,31 @@ import (
 // UnitName/SliceName, and every allowed address comes from the egress
 // source; nothing from a request reaches systemctl as a string.
 type Server struct {
+	removeSandbox func(string) error // private unprivileged cleanup seam
+
+	// Rechecked on bundle construction; starts retain these under the host fence.
+	gvisorStaged                   sync.Map
+	gvisorProbeNonce               string
+	gvisorRemovals, gvisorReloaded uint64
+	gvisorProbeMu                  sync.Mutex
+	gvisorVerified                 execsandbox.RunscVerifier
+	gvisorProbeIdentity            string
+	sandboxBundleRoot              string
+	sandboxRootfsRoot              string
+	gvisorSweepBlocked             sync.Map
+	gvisorIdentityTest             func() (string, error)
+	gvisorBundleTestOps            *gvisorBundleOps
+	gvisorProbeTestOps             *gvisorProbeOps
+
+	SandboxConfigured  execsandbox.Configured
+	SandboxEffective   execsandbox.Effective
+	SandboxConfigErr   error
+	SandboxReady       func(context.Context) error
+	SandboxBaseline    func() error
+	SandboxEnvironment func() error
+	SandboxRunsc       func(context.Context) error
+	HostClaims         bool
+
 	// DemoBox is fixed from root-owned environment at service startup.
 	DemoBox        bool
 	DemoBuilder    demoBuilder
@@ -247,40 +272,45 @@ const (
 )
 
 // Run is `carlos instance-control`.
-func Run(args []string) { runWithClaim(args, nil, nil, RegistryView{}, nil) }
+func Run(args []string) {
+	runWithClaim(args, nil, nil, RegistryView{}, nil, SandboxSettingsFromEnvironment(os.Getenv))
+}
 
 // RunWithRegistry is RunWithRegistryView with the account-and-app read only:
 // such a service refuses every rootfs start. egress is as for
 // RunWithRegistryView.
 func RunWithRegistry(args []string, hostApp func(string) (string, string, error), egress *EgressAsserter) {
-	RunWithRegistryView(args, RegistryView{HostApp: hostApp}, egress)
+	RunWithRegistryView(args, RegistryView{HostApp: hostApp}, egress, SandboxSettingsFromEnvironment(os.Getenv))
 }
 
 // RunWithRegistryView serves with view as the service's reads of the
 // registry, and with the egress asserter (#328): the start paths and POST
 // /egress assert through it, and its Loop re-asserts every populated host
 // slice every 30 s. A nil egress is off.
-func RunWithRegistryView(args []string, view RegistryView, egress *EgressAsserter) {
-	runWithClaim(args, nil, nil, view, egress)
+func RunWithRegistryView(args []string, view RegistryView, egress *EgressAsserter, sandbox SandboxSettings) {
+	runWithClaim(args, nil, nil, view, egress, sandbox)
 }
 
-func runWithClaim(args []string, claim, heldRelease http.Handler, view RegistryView, egress *EgressAsserter) {
+func runWithClaim(args []string, claim, heldRelease http.Handler, view RegistryView, egress *EgressAsserter, sandbox SandboxSettings) {
 	fs := flag.NewFlagSet("instance-control", flag.ExitOnError)
 	fs.Usage = cliflag.Usage(fs, "usage: carlos instance-control (socket-activated by carlos-instance-control.socket)")
 	_ = fs.Parse(args)
 	if os.Geteuid() != 0 {
 		log.Fatal("instance-control: this is the root service behind carlos-instance-control.socket; it is not for operators")
 	}
-	cfg, cfgErr := demo.BoxConfig(os.Getenv)
-	if cfgErr != nil || cfg.BoxMode() && hostwrite.Enabled(os.Getenv) {
+	settings := sandbox
+	cfg, claims, cfgErr := ControlConfig(os.Getenv, settings)
+	if cfgErr != nil {
 		log.Fatal("instance-control: demo box configuration refused")
 	}
-	if cfg.BoxMode() {
-		// Fixed demo unit restrictions need no registry-derived allow or restart sweep.
+	if cfg.BoxMode() && claim == nil {
 		egress = nil
 	}
 	s := &Server{
+		SandboxConfigured: settings.Configured, SandboxEffective: settings.Effective, SandboxConfigErr: settings.Err,
+		SandboxBaseline: settings.Baseline, SandboxRunsc: settings.Runsc, SandboxEnvironment: settings.Environment,
 		DemoBox:          cfg.BoxMode(),
+		HostClaims:       claims,
 		ClaimStop:        claim,
 		ClaimHeldRelease: heldRelease,
 		Systemctl: func(ctx context.Context, args ...string) (string, error) {
@@ -291,36 +321,39 @@ func runWithClaim(args []string, claim, heldRelease http.Handler, view RegistryV
 			out, err := exec.CommandContext(ctx, args[0], args[1:]...).CombinedOutput()
 			return string(out), err
 		},
-		PeerOK:         productionPeerOK(),
-		CgroupRoot:     "/sys/fs/cgroup",
-		ProbeOut:       filepath.Join(controlsock.Dir, "probe.out"),
-		FixtureOK:      ProbeFixturesOK,
-		ProbeEvery:     5 * time.Minute,
-		Logf:           log.Printf,
-		ExeRoot:        filepath.Join(controlsock.Dir, "exe"),
-		OptDir:         "/opt/carlos",
-		HostApp:        view.HostApp,
-		HostRuntime:    view.HostRuntime,
-		HostDemo:       view.HostDemo,
-		DemoConfig:     cfg,
-		DemoRoutes:     view.DemoRoutes,
-		DemoPurgeGuard: view.DemoPurgeGuard,
-		DemoRunRoot:    "/run/carlos/instances",
-		ProbeImage:     BuildProbeImage,
-		ProbeImageFile: ProbeImagePath,
-		RootfsProbeOut: filepath.Join(controlsock.Dir, "rootfs-probe.out"),
-		DropInDir:      "/run/systemd/system",
-		ResolvConf:     "/etc/resolv.conf",
-		ResolvedConf:   ResolvedConf,
-		LocalAddrs:     func() ([]netip.Prefix, error) { return localPrefixes(fibTriePath, ifInet6Path) },
-		DenyEvery:      10 * time.Second,
-		DataRoot:       "/data/instances",
-		Statfs:         statfsBytes,
-		DiskEvery:      30 * time.Second,
-		Build:          version.Build,
-		ExeCurrent:     installedBinaryCurrent,
-		Egress:         egress,
+		PeerOK:            productionPeerOK(),
+		CgroupRoot:        "/sys/fs/cgroup",
+		ProbeOut:          filepath.Join(controlsock.Dir, "probe.out"),
+		FixtureOK:         ProbeFixturesOK,
+		ProbeEvery:        5 * time.Minute,
+		Logf:              log.Printf,
+		ExeRoot:           filepath.Join(controlsock.Dir, "exe"),
+		OptDir:            "/opt/carlos",
+		HostApp:           view.HostApp,
+		HostRuntime:       view.HostRuntime,
+		HostDemo:          view.HostDemo,
+		DemoConfig:        cfg,
+		DemoRoutes:        view.DemoRoutes,
+		DemoPurgeGuard:    view.DemoPurgeGuard,
+		DemoRunRoot:       "/run/carlos/instances",
+		sandboxBundleRoot: "/run/carlos-control/oci",
+		sandboxRootfsRoot: "/var/lib/carlos/oci-rootfs",
+		ProbeImage:        BuildProbeImage,
+		ProbeImageFile:    ProbeImagePath,
+		RootfsProbeOut:    filepath.Join(controlsock.Dir, "rootfs-probe.out"),
+		DropInDir:         "/run/systemd/system",
+		ResolvConf:        "/etc/resolv.conf",
+		ResolvedConf:      ResolvedConf,
+		LocalAddrs:        func() ([]netip.Prefix, error) { return localPrefixes(fibTriePath, ifInet6Path) },
+		DenyEvery:         10 * time.Second,
+		DataRoot:          "/data/instances",
+		Statfs:            statfsBytes,
+		DiskEvery:         30 * time.Second,
+		Build:             version.Build,
+		ExeCurrent:        installedBinaryCurrent,
+		Egress:            egress,
 	}
+	s.bindSandboxEgress()
 	ln, activated, err := activatedListener()
 	if err != nil {
 		log.Fatalf("instance-control: %v", err)
@@ -340,17 +373,29 @@ func runWithClaim(args []string, claim, heldRelease http.Handler, view RegistryV
 	}
 	s.InspectMountpoints(ctx)
 	firstProbe := make(chan struct{})
-	builder, err := demobuild.NewWorker(os.Getenv, func(ctx context.Context) error {
+	builderEnv := os.Getenv
+	if settings.Err != nil {
+		builderEnv = func(k string) string {
+			if k == "CARLOS_DEMO_BUILD_WORKER" {
+				return ""
+			}
+			return os.Getenv(k)
+		}
+	}
+	builder, err := demobuild.NewWorker(builderEnv, func(ctx context.Context) error {
 		select {
 		case <-firstProbe:
 		case <-ctx.Done():
 			return ctx.Err()
 		}
+		if err := s.sandboxAdmission(ctx); err != nil {
+			return err
+		}
 		if _, ready := s.Ready(); !ready {
 			return demobuild.ErrBuild
 		}
 		return nil
-	})
+	}, func() (execsandbox.Family, error) { return s.unitFamily(s.effectiveSandbox(), roleBuild, nil) })
 	if err != nil {
 		log.Fatalf("instance-control: demo builder: %v", err)
 	}
@@ -383,7 +428,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		go func() {
 			defer close(done)
 			for {
-				if err := s.DemoBuilder.Initialize(ctx); err == nil {
+				if err := s.initializeDemoBuilder(ctx); err == nil {
 					return
 				} else {
 					s.logf("instance-control: demo builder: %v", err)
@@ -526,7 +571,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /egress", s.handleEgress)
 	mux.HandleFunc("GET /egress", s.handleEgressStatus)
 	mux.HandleFunc("GET "+RootfsReadyPath, s.handleReadyRootfs)
-	return s.demoHandler(mux)
+	return s.sandboxHandler(s.demoHandler(mux))
 }
 
 // handleEgress re-asserts one host's slice now (the agent's nudge after
@@ -776,7 +821,11 @@ func (s *Server) setTier(ctx context.Context, host string, tier cgroup.Limit) er
 		small, _ := cgroup.SizeByName("small")
 		tier = small.Limit
 	}
-	return sliceTier(ctx, s.Systemctl, host, tier)
+	family := execsandbox.FamilySystemd
+	if s.effectiveSandbox() == execsandbox.EffectiveGVisor {
+		family = execsandbox.FamilyGVisor
+	}
+	return sliceTierFor(ctx, s.Systemctl, host, tier, family)
 }
 
 // lockSliceWrites takes host's slice lock and returns its unlock. It is
@@ -793,13 +842,20 @@ func (s *Server) lockSliceWrites(host string) func() {
 
 // sliceTier is setTier's one systemctl call, shared with the claim launch.
 func sliceTier(ctx context.Context, systemctl func(context.Context, ...string) (string, error), host string, tier cgroup.Limit) error {
+	return sliceTierFor(ctx, systemctl, host, tier, execsandbox.FamilySystemd)
+}
+func sliceTierFor(ctx context.Context, systemctl func(context.Context, ...string) (string, error), host string, logical cgroup.Limit, family execsandbox.Family) error {
+	tier := logical
+	if family == execsandbox.FamilyGVisor {
+		tier = execsandbox.Physical(logical)
+	}
 	max := strconv.FormatInt(tier.MemoryMax, 10)
-	high := strconv.FormatInt(cgroup.HighOf(tier.MemoryMax), 10)
-	sh := cgroup.SharesOf(tier)
-	_, err := systemctl(ctx, "set-property", "--runtime", SliceName(host),
-		"MemoryMax="+max, "MemoryHigh="+high, "MemorySwapMax="+max,
-		"CPUWeight="+strconv.Itoa(sh.CPUWeight), "CPUQuota="+strconv.Itoa(sh.CPUQuotaPercent)+"%",
-		"IOWeight="+strconv.Itoa(sh.IOWeight))
+	sh := cgroup.SharesOf(logical)
+	args := []string{"set-property", "--runtime", SliceName(host), "MemoryMax=" + max, "MemoryHigh=" + strconv.FormatInt(cgroup.HighOf(tier.MemoryMax), 10), "MemorySwapMax=" + max, "CPUWeight=" + strconv.Itoa(sh.CPUWeight), "CPUQuota=" + strconv.Itoa(sh.CPUQuotaPercent) + "%", "IOWeight=" + strconv.Itoa(sh.IOWeight)}
+	if family == execsandbox.FamilyGVisor {
+		args = append(args, "TasksMax=320")
+	}
+	_, err := systemctl(ctx, args...)
 	return err
 }
 
@@ -815,6 +871,28 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	ctx := r.Context()
+	if req.role == RoleRun && req.gen == 0 && !req.rootfs() {
+		// An attempt a /stop of this host can cancel and join, and that a
+		// stop which has already run refuses (legacystart.go, #292).
+		attempt, finish, err := s.beginLegacyStart(ctx, req.host, requestSeq(ctx))
+		if err != nil {
+			http.Error(w, "start: "+err.Error(), http.StatusConflict)
+			return
+		}
+		defer finish()
+		ctx = attempt
+	}
+	role := req.role
+	if req.gen != 0 {
+		role = roleGen
+	}
+	family, err := s.requestFamily(req, role)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+
 	if s.DemoBox {
 		if req.rootfs() || req.role != RoleRun {
 			http.Error(w, demo.ErrPolicy.Error(), http.StatusForbidden)
@@ -831,25 +909,32 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 		s.startGen(w, r, req)
 		return
 	}
-	ctx := r.Context()
 	unit := UnitName(req.role, req.host)
+	if family == execsandbox.FamilyGVisor {
+		unit = GVisorUnitName(req.host)
+	}
 	if unit == "" {
 		// Only a worker has no binary unit, and parseRequest refused it
 		// above; this stands so no later role can reach systemctl as "".
 		http.Error(w, "role "+string(req.role)+" has no binary unit", http.StatusBadRequest)
 		return
 	}
-	if req.role == RoleRun {
-		// An attempt a /stop of this host can cancel and join, and that a
-		// stop which has already run refuses (legacystart.go, #292).
-		attempt, finish, err := s.beginLegacyStart(ctx, req.host, requestSeq(ctx))
-		if err != nil {
-			http.Error(w, "start: "+err.Error(), http.StatusConflict)
+	if family == execsandbox.FamilyGVisor {
+		if err := s.gvisorReady(ctx); err != nil {
+			http.Error(w, err.Error(), 503)
 			return
 		}
-		defer finish()
-		ctx = attempt
+		if err := s.assertGVisorIdle(ctx, req.host); err != nil {
+			http.Error(w, err.Error(), 409)
+			return
+		}
+		if err := s.finishPreviousGVisorRun(ctx, req.host, unit); err != nil {
+			http.Error(w, err.Error(), 502)
+			return
+		}
+
 	}
+
 	// A sidecar naming its generation's staged build, or a run unit naming
 	// the build its cold wake recorded, is validated before anything is
 	// laid out, under the generation rule (validateStagedExe).
@@ -883,6 +968,13 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "set-property: "+err.Error(), http.StatusBadGateway)
 		return
 	}
+	if family == execsandbox.FamilyGVisor {
+		if err := s.prepareGVisorUnit(ctx, req.host, RoleRun); err != nil {
+			http.Error(w, err.Error(), 502)
+			return
+		}
+	}
+
 	// The egress allow is asserted whether or not the tier was left to
 	// the generation owner (#328).
 	if err := s.Egress.AssertStart(ctx, req.host); err != nil {
@@ -899,12 +991,23 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
+	if err := ctx.Err(); err != nil {
+		http.Error(w, "start: "+err.Error(), http.StatusConflict)
+		return
+	}
 	if out, err := s.Systemctl(ctx, "start", unit); err != nil {
 		http.Error(w, "start: "+strings.TrimSpace(out+" "+err.Error()), http.StatusBadGateway)
 		return
 	}
 	if err := s.demoCgroup(req.host, unit); err != nil {
-		s.abandonUnit(ctx, w, req.host, unit, err.Error(), func(...string) error { return nil })
+		if family == execsandbox.FamilyGVisor {
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), DeadlineControl)
+			defer cancel()
+			stopErr := s.stopAndProveRun(cleanup, req.host, unit)
+			http.Error(w, errors.Join(err, stopErr).Error(), http.StatusBadGateway)
+		} else {
+			s.abandonUnit(ctx, w, req.host, unit, err.Error(), func(...string) error { return nil })
+		}
 		return
 	}
 	inv, err := s.Systemctl(ctx, "show", "-p", "InvocationID", "--value", unit)
@@ -913,7 +1016,7 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.logf("instance-control: %s: started %s memory.max=%d", req.host, unit, req.tier.MemoryMax)
-	writeJSON(w, http.StatusOK, StartResponse{InvocationID: strings.TrimSpace(inv)})
+	writeJSON(w, http.StatusOK, StartResponse{Unit: unit, Sandbox: s.effectiveSandbox(), InvocationID: strings.TrimSpace(inv)})
 }
 
 // parseShow reads systemctl show's KEY=value lines.
@@ -955,6 +1058,11 @@ func parseShow(out string) map[string]string {
 // a refusal, before anything is laid out or started) and binds the host's
 // app mount to it. Without one the mount is the live link, as before.
 func (s *Server) handleSeed(w http.ResponseWriter, r *http.Request) {
+	if s.effectiveSandbox() == execsandbox.EffectiveGVisor {
+		http.Error(w, execsandbox.ErrRole.Error(), 503)
+		return
+	}
+
 	req, err := parseRequest(r, verbShape{tier: true, exe: true, seed: true})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -991,6 +1099,10 @@ func (s *Server) handleSeed(w http.ResponseWriter, r *http.Request) {
 	invAfter := s.showValue(dctx, "InvocationID", unit)
 	if invBefore != "" && invBefore == invAfter {
 		s.stopUnit(dctx, unit)
+		if s.effectiveSandbox() == execsandbox.EffectiveGVisor {
+			http.Error(w, execsandbox.ErrRole.Error(), 503)
+			return
+		}
 		startOut, startErr = s.Systemctl(dctx, "start", unit)
 		if retry := s.showValue(dctx, "InvocationID", unit); retry == "" || retry == invAfter {
 			// Still this server's unit to clean up even though the request
@@ -1019,7 +1131,7 @@ func (s *Server) handleSeed(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "start: "+strings.TrimSpace(startOut+" "+startErr.Error()), http.StatusBadGateway)
 		return
 	}
-	writeJSON(w, http.StatusOK, SeedResponse{InvocationID: m["InvocationID"], Result: m["Result"], Status: m["ExecMainStatus"], Code: m["ExecMainCode"]})
+	writeJSON(w, http.StatusOK, SeedResponse{Unit: unit, Sandbox: s.effectiveSandbox(), InvocationID: m["InvocationID"], Result: m["Result"], Status: m["ExecMainStatus"], Code: m["ExecMainCode"]})
 }
 
 // showValue reads one systemd property's --value for unit, returning "" on
@@ -1071,13 +1183,39 @@ func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
 		// replaces any job a joined start had submitted.
 		release, err := s.fenceLegacyStarts(r.Context(), req.host)
 		defer release()
+		bothFamilies := s.effectiveSandbox() != execsandbox.EffectiveSystemd
+		if !bothFamilies {
+			var stateErr error
+			bothFamilies, stateErr = s.sandboxRunFilesPresent(req.host)
+			if stateErr != nil {
+				http.Error(w, "stop: "+stateErr.Error(), http.StatusBadGateway)
+				return
+			}
+		}
 		if err != nil {
 			// Stopped anyway, but not proven final: a start may follow.
-			_, _ = s.Systemctl(r.Context(), "stop", unit)
+			if bothFamilies {
+				s.stopRunFamiliesBestEffort(r.Context(), req.host)
+			} else {
+				_, _ = s.Systemctl(r.Context(), "stop", unit)
+			}
 			http.Error(w, "stop: "+err.Error(), http.StatusBadGateway)
 			return
 		}
+		if bothFamilies {
+			if err := s.stopRunFamilies(r.Context(), req.host); err != nil {
+				http.Error(w, "stop: "+err.Error(), http.StatusBadGateway)
+				return
+			}
+			if err := s.clearLegacyClaimLaunch(r.Context(), req.host); err != nil {
+				http.Error(w, "stop: "+err.Error(), http.StatusBadGateway)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 	}
+
 	if out, err := s.Systemctl(r.Context(), "stop", unit); err != nil {
 		http.Error(w, "stop: "+strings.TrimSpace(out+" "+err.Error()), http.StatusBadGateway)
 		return
@@ -1111,6 +1249,16 @@ func (s *Server) handleReset(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "role "+string(req.role)+" has no binary unit", http.StatusBadRequest)
 		return
 	}
+	if req.role == RoleRun && req.gen == 0 && !req.rootfs() {
+		for _, sibling := range []string{unit, GVisorUnitName(req.host)} {
+			if out, err := s.Systemctl(r.Context(), "reset-failed", sibling); err != nil && !strings.Contains(out+err.Error(), "not loaded") {
+				http.Error(w, "reset-failed: "+strings.TrimSpace(out+" "+err.Error()), http.StatusBadGateway)
+				return
+			}
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	if out, err := s.Systemctl(r.Context(), "reset-failed", unit); err != nil && !strings.Contains(out+err.Error(), "not loaded") {
 		http.Error(w, "reset-failed: "+strings.TrimSpace(out+" "+err.Error()), http.StatusBadGateway)
 		return
@@ -1126,7 +1274,7 @@ func (s *Server) handleSweep(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	targets := map[string]bool{}
 	out, err := s.Systemctl(ctx, "list-units", "--all", "--plain", "--no-legend", "--no-pager",
-		UnitPrefixRun+"*.service", UnitPrefixSeed+"*.service", UnitPrefixSidecar+"*.service", UnitPrefixCmd+"*.service", UnitPrefixTTY+"*.service", UnitPrefixGen+"*.service",
+		UnitPrefixGVisor+"*.service", UnitPrefixRun+"*.service", UnitPrefixSeed+"*.service", UnitPrefixSidecar+"*.service", UnitPrefixCmd+"*.service", UnitPrefixTTY+"*.service", UnitPrefixGen+"*.service",
 		UnitPrefixRootfs+"*.service", UnitPrefixRootfsGen+"*.service", UnitPrefixRootfsWorker+"*.service", UnitPrefixRootfsCmd+"*.service", UnitPrefixRootfsTTY+"*.service")
 	if err != nil {
 		http.Error(w, "list-units: "+err.Error(), http.StatusBadGateway)
@@ -1167,12 +1315,24 @@ func (s *Server) handleSweep(w http.ResponseWriter, r *http.Request) {
 	failed := map[string]string{}
 	for unit := range targets {
 		wctx, cancel := context.WithTimeout(ctx, s.waitBudget())
+		role, esc, _ := ParseUnitName(unit)
+		if role == RoleGVisorRun || strings.HasPrefix(unit, UnitPrefixRun) && s.effectiveSandbox() == execsandbox.EffectiveGVisor {
+			err := s.sweepOriginalRun(wctx, esc)
+			cancel()
+			if err != nil {
+				failed[unit] = err.Error()
+			} else {
+				stopped = append(stopped, unit)
+			}
+			continue
+		}
+
 		if _, err := s.Systemctl(ctx, "stop", unit); err != nil {
 			failed[unit] = "stop: " + err.Error()
 			cancel()
 			continue
 		}
-		_, esc, _ := ParseUnitName(unit)
+		_, esc, _ = ParseUnitName(unit)
 		slice := "carlos-instances-" + esc + ".slice"
 		if IsRootfsUnit(unit) {
 			// A rootfs unit's files go only through the one proof (task 11
@@ -1252,7 +1412,7 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 	}
 	rep, ready := s.Ready()
 	if ready {
-		w.WriteHeader(http.StatusNoContent)
+		writeJSON(w, http.StatusOK, rep)
 		return
 	}
 	writeJSON(w, http.StatusServiceUnavailable, rep)
@@ -1265,7 +1425,42 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 // rather than answering with an empty Lines (final review, plan 2, item
 // 6): a caller reading /ready during startup should see why, not a report
 // that looks like every check silently passed.
-func (s *Server) Ready() (ProbeReport, bool) {
+func (s *Server) Ready() (rep ProbeReport, ready bool) {
+	if s.SandboxEnvironment != nil {
+		if err := s.SandboxEnvironment(); err != nil {
+			if s.effectiveSandbox() != execsandbox.EffectiveSystemd {
+				return s.withSandboxState(sandboxReport(err)), false
+			}
+			// systemd already loaded this process's environment. An on-disk
+			// problem blocks updates, but must not block native wakes (R2 N1).
+			defer func() {
+				rep.ExecSandbox.Blocked = err.Error()
+				rep.ExecSandbox.Ready = false
+			}()
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), DeadlineReady)
+	defer cancel()
+	if err := s.sandboxAdmission(ctx); err != nil {
+		return s.withSandboxState(sandboxReport(err)), false
+	}
+	drain := s.effectiveSandbox() == execsandbox.EffectiveGVisor
+	if !drain {
+		var err error
+		drain, err = s.sandboxFilesPresent()
+		if err != nil {
+			return s.withSandboxState(sandboxReport(err)), false
+		}
+	}
+	if drain && s.Systemctl != nil && s.CgroupRoot != "" {
+		if err := s.assertSandboxDrain(ctx); err != nil {
+			return s.withSandboxState(sandboxReport(err)), false
+		}
+		if err := s.sweepGVisorBundles(ctx); err != nil {
+			return s.withSandboxState(sandboxReport(err)), false
+		}
+	}
+
 	s.mu.Lock()
 	rep, probed := s.report, s.probed
 	s.mu.Unlock()
@@ -1279,7 +1474,7 @@ func (s *Server) Ready() (ProbeReport, bool) {
 				VerdictLine{Check: "binary", Verdict: "fail", Detail: err.Error()})}
 		}
 	}
-	return rep, rep.Ready
+	return s.withSandboxState(rep), rep.Ready
 }
 
 // installedBinaryCurrent is ExeCurrent in production: /proc/self/exe
@@ -1363,6 +1558,25 @@ func (s *Server) probeLoop(ctx context.Context, firstProbe chan<- struct{}) {
 // could not be read all leave the box not ready, with the reason on a
 // verdict line; readiness is never the default.
 func (s *Server) RunProbe(ctx context.Context) {
+	if _, err := s.unitFamily(s.effectiveSandbox(), roleProbe, nil); err != nil {
+		s.mu.Lock()
+		s.report, s.probed = sandboxReport(err), true
+		s.mu.Unlock()
+		return
+	}
+
+	if s.effectiveSandbox() == execsandbox.EffectiveGVisor {
+		s.runGVisorProbe(ctx)
+		return
+	}
+
+	if err := s.sandboxAdmission(ctx); err != nil {
+		s.mu.Lock()
+		s.report, s.probed = sandboxReport(err), true
+		s.mu.Unlock()
+		return
+	}
+
 	ctx, unlock, lockErr := hairpinLocked(ctx)
 	defer unlock()
 	set := func(r ProbeReport) {
@@ -1518,7 +1732,8 @@ func (s *Server) withStartLines(r ProbeReport) ProbeReport {
 	if len(start) == 0 {
 		return r
 	}
-	out := ProbeReport{Ready: r.Ready, Lines: append(start, r.Lines...)}
+	out := r
+	out.Lines = append(start, r.Lines...)
 	for _, l := range start {
 		if l.Verdict == "fail" {
 			out.Ready = false

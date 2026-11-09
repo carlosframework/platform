@@ -53,9 +53,9 @@ type stagedRootfsStart struct {
 	img       instancectl.StagedImage
 }
 
-func (c *stagedRootfsCtl) StartRootfs(ctx context.Context, host string, gen uint64, max int64, img instancectl.StagedImage) (string, error) {
+func (c *stagedRootfsCtl) StartRootfs(ctx context.Context, host string, gen uint64, max int64, img instancectl.StagedImage) (instancectl.StartResponse, error) {
 	if _, err := c.fakeControl.StartRootfs(ctx, host, gen, max, img); err != nil {
-		return "", err
+		return instancectl.StartResponse{Unit: rootfsTestUnit(host, gen), Sandbox: "systemd", InvocationID: ""}, err
 	}
 	inv := fmt.Sprintf("inv-%d", gen)
 	c.umu.Lock()
@@ -66,7 +66,7 @@ func (c *stagedRootfsCtl) StartRootfs(ctx context.Context, host string, gen uint
 	if serve != nil {
 		serve(gen, img)
 	}
-	return inv, nil
+	return instancectl.StartResponse{Unit: rootfsTestUnit(host, gen), Sandbox: "systemd", InvocationID: inv}, nil
 }
 
 func (c *stagedRootfsCtl) StopRootfs(ctx context.Context, host string, role instancectl.Role, gen uint64, worker string, kill bool) error {
@@ -689,7 +689,7 @@ func TestCmdRootfsRefusalsAreTyped(t *testing.T) {
 		mu.Unlock()
 		inv, err := c.CmdRootfs(context.Background(), rootfsTestHost, 1<<20, img)
 		if c2.status == http.StatusOK {
-			if err != nil || inv != "inv-c" {
+			if err != nil || inv.InvocationID != "inv-c" {
 				t.Fatalf("200: %q, %v", inv, err)
 			}
 			continue

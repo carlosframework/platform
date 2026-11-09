@@ -163,10 +163,11 @@ var statusInstancesCopy = struct {
 // imported, the same wire-struct convention statusInstanceRow above
 // follows.
 type statusLayoutRow struct {
-	Host   string `json:"host"`
-	Layout string `json:"layout"`
-	Reason string `json:"reason"`
-	Note   string `json:"note"`
+	Sandbox string `json:"sandbox"`
+	Host    string `json:"host"`
+	Layout  string `json:"layout"`
+	Reason  string `json:"reason"`
+	Note    string `json:"note"`
 	// Egress is the host's egress read-back (#328); nil from an older
 	// console or when the box reports none.
 	Egress *apiEgress `json:"egress"`
@@ -176,19 +177,22 @@ type statusLayoutRow struct {
 	Size string `json:"size"`
 }
 
-// Copy for `carlos status --layout` (plan 3 IP3-04 and IP3-09, approved by delegation, Luna pass 2026-10-26).
+// Copy for `carlos status --layout`. The pending-size text is approved
+// (plan 3 IP3-04 and IP3-09); the sandbox copy follows the delegated Luna review.
 const (
-	statusLayoutHeading     = "BOX  REGION  HOST  LAYOUT  SIZE  EGRESS  REASON"
+	// Instance sandbox heading approved by the delegated Luna review.
+	statusLayoutHeading     = "BOX  REGION  HOST  LAYOUT  INSTANCE-SANDBOX  SIZE  EGRESS  REASON"
 	statusLayoutSizePending = "A size after > is the wanted size. A larger size takes effect at the instance's next start or deploy; a smaller size waits for a cold start. Restart the instance to apply the new memory size now."
 )
 
 // statusLayoutBox is one box's layout report.
 type statusLayoutBox struct {
-	Box   string            `json:"box"`
-	Mode  string            `json:"mode"`
-	Stale bool              `json:"stale"`
-	Rows  []statusLayoutRow `json:"rows"`
-	Mixed bool              `json:"mixed"`
+	ExecSandbox *statusExecSandbox `json:"exec_sandbox"`
+	Box         string             `json:"box"`
+	Mode        string             `json:"mode"`
+	Stale       bool               `json:"stale"`
+	Rows        []statusLayoutRow  `json:"rows"`
+	Mixed       bool               `json:"mixed"`
 	// Default: nested by the deployment's default, not a recorded intent;
 	// DefaultBlocked: why the default is not in force on this box.
 	Default        bool   `json:"default"`
@@ -244,13 +248,9 @@ func statusLayout(w io.Writer, consoleFlag string) error {
 
 // printStatusLayout renders the door's answer as one row per host, sorted
 // by box then host so two runs diff on the fleet rather than on request
-// order — the door itself sorts, but a caller's own render must not depend
-// on that staying true. The heading is the approved copy verbatim; rows are
-// laid out to match it rather than through a tabwriter, whose dynamic
-// column widths would drift the heading away from what was reviewed the
-// moment any cell is wider than its header word.
+// order. Box summaries include reports with no instance rows.
 func printStatusLayout(w io.Writer, boxes []statusLayoutBox) {
-	type line struct{ box, region, host, layout, size, egress, reason string }
+	type line struct{ box, region, host, layout, sandbox, size, egress, reason string }
 	pending := false
 	var lines []line
 	for _, b := range boxes {
@@ -290,10 +290,10 @@ func printStatusLayout(w io.Writer, boxes []statusLayoutBox) {
 			if region == "" {
 				region = "-"
 			}
-			lines = append(lines, line{name, region, r.Host, r.Layout, size, egressCell(r.Egress), reason})
+			lines = append(lines, line{name, region, r.Host, r.Layout, sandboxWord(r.Sandbox), size, egressCell(r.Egress), reason})
 		}
 	}
-	if len(lines) == 0 {
+	if len(boxes) == 0 {
 		mutedf(w, "no boxes have reported a layout yet")
 		return
 	}
@@ -309,8 +309,9 @@ func printStatusLayout(w io.Writer, boxes []statusLayoutBox) {
 		if reason == "" {
 			reason = "-"
 		}
-		fmt.Fprintf(w, "%s  %s  %s  %s  %s  %s  %s\n", l.box, l.region, l.host, l.layout, l.size, l.egress, reason)
+		fmt.Fprintf(w, "%s  %s  %s  %s  %s  %s  %s  %s\n", l.box, l.region, l.host, l.layout, l.sandbox, l.size, l.egress, reason)
 	}
+	printExecSandboxStatus(w, boxes)
 	// A size cell "in>want" is a new size waiting for a cold start (a
 	// populated slice is not shrunk live, and under host claims no size
 	// changes live). Said once, whatever the number of such rows.
@@ -341,6 +342,50 @@ func printStatusLayout(w io.Writer, boxes []statusLayoutBox) {
 	if nested, other := layoutModeSplit(boxes); len(nested) > 0 && len(other) > 0 {
 		fmt.Fprintf(w, "\nWARNING: %s nested while %s not: an instance placed or moved onto a box that is not nested starts flat there. Run carlos system layout migrate without --box once every box is ready.\n",
 			boxList(nested), boxList(other))
+	}
+}
+
+type statusExecSandbox struct {
+	Configured string       `json:"configured"`
+	Effective  string       `json:"effective"`
+	Runsc      *statusRunsc `json:"runsc"`
+	Ready      bool         `json:"ready"`
+	Blocked    string       `json:"blocked"`
+}
+
+type statusRunsc struct {
+	Version string `json:"version"`
+	SHA256  string `json:"sha256"`
+}
+
+// Empty instance observations follow the existing missing-value convention.
+func sandboxWord(value string) string {
+	if value == "" {
+		return "-"
+	}
+	return value
+}
+
+func printExecSandboxStatus(w io.Writer, boxes []statusLayoutBox) {
+	sorted := append([]statusLayoutBox(nil), boxes...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Box < sorted[j].Box })
+	for _, b := range sorted {
+		switch {
+		case b.Stale:
+			fmt.Fprintf(w, "%s exec-sandbox: unknown (stale report)\n", b.Box)
+		case b.ExecSandbox == nil:
+			fmt.Fprintf(w, "%s exec-sandbox: unknown\n", b.Box)
+		default:
+			s := b.ExecSandbox
+			fmt.Fprintf(w, "%s exec-sandbox: configured=%s effective=%s ready=%t", b.Box, sandboxWord(s.Configured), sandboxWord(s.Effective), s.Ready)
+			if s.Runsc != nil {
+				fmt.Fprintf(w, " runsc=%s sha256=%s", sandboxWord(s.Runsc.Version), sandboxWord(s.Runsc.SHA256))
+			}
+			if s.Blocked != "" {
+				fmt.Fprintf(w, " blocked=%s", s.Blocked)
+			}
+			fmt.Fprintln(w)
+		}
 	}
 }
 

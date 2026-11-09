@@ -49,7 +49,7 @@ func TestDemoLocalPurge(t *testing.T) {
 			}
 			os.WriteFile(filepath.Join(slice, "cgroup.events"), []byte(populated), 0600)
 			stopped := false
-			s := &Server{DemoConfig: demo.Config{Account: "shop", Fleet: "demo", Domain: "example.com"}, DemoBox: fault != "ordinary", DataRoot: data, DemoRunRoot: run, CgroupRoot: cg, cgroupWaitBudget: 5 * time.Millisecond,
+			s := &Server{removeSandbox: func(string) error { return nil }, DemoConfig: demo.Config{Account: "shop", Fleet: "demo", Domain: "example.com"}, DemoBox: fault != "ordinary", DataRoot: data, DemoRunRoot: run, CgroupRoot: cg, cgroupWaitBudget: 5 * time.Millisecond,
 				HostDemo: func(string) (*registry.Route, error) {
 					if fault == "absent" {
 						return nil, nil
@@ -76,6 +76,9 @@ func TestDemoLocalPurge(t *testing.T) {
 					if args[0] == "show" {
 						if fault == "live" {
 							return "ActiveState=active\n", nil
+						}
+						if strings.Contains(strings.Join(args, " "), runProofProperties) {
+							return systemd257Stopped(args[len(args)-1]), nil
 						}
 						return "ActiveState=inactive\n", nil
 					}

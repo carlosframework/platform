@@ -1,0 +1,58 @@
+# /run/systemd/system/carlos-instance-gvisor@.service
+[Unit]
+Description=carlos gVisor demo instance %I
+BindsTo=carlos-edge.service
+Requires=data-instances.mount run-carlos-instances.mount run-carlos-logs.mount
+After=carlos-edge.service data-instances.mount run-carlos-instances.mount run-carlos-logs.mount
+[Service]
+Type=exec
+User=root
+Group=root
+Slice=carlos-instances-%i.slice
+ExecStart=
+Restart=no
+KillMode=mixed
+# Let attached runsc wait for the guest after ExecStop sends TERM to guest init.
+KillSignal=SIGCONT
+TimeoutStopSec=20
+SuccessExitStatus=129 130 141 143
+StandardOutput=file:/run/carlos/logs/%I.run.sock
+StandardError=inherit
+RuntimeDirectory=carlos-runsc
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+ReadWritePaths=/run/carlos-runsc /data/instances/%I /run/carlos/instances/%I
+TasksMax=320
+OOMScoreAdjust=500
+OOMPolicy=kill
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+
+# /run/systemd/system/carlos-instance-gvisor@bright\x2dotter\x2d42.example.com.service.d/50-carlos-gvisor.conf
+[Service]
+ExecStartPre=
+ExecStartPre=-/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc delete -force run-bright-otter-42.example.com
+ExecStart=
+ExecStart=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc --ignore-cgroups --network=none --host-uds=create --overlay2=none run --bundle /run/carlos-control/oci/run-bright-otter-42.example.com run-bright-otter-42.example.com
+ExecStop=
+ExecStop=-/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc kill run-bright-otter-42.example.com TERM
+ExecStopPost=
+ExecStopPost=/opt/carlos/carlos instance-exit --sandbox=gvisor run bright-otter-42.example.com
+ExecStopPost=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc delete -force run-bright-otter-42.example.com
+MemoryMax=301989888
+MemoryHigh=271790892
+MemorySwapMax=301989888
+TasksMax=320
+CPUWeight=50
+CPUQuota=50%
+IOWeight=50

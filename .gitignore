@@ -14,3 +14,4 @@ infra/modules/**/.terraform.lock.hcl
 writing/
 .claude/settings.local.json
 .claude/HANDOFF.md
+/internal/host/gvisor_generated_rootrunner_linux_test.go

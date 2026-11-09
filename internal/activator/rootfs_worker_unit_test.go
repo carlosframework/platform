@@ -36,7 +36,7 @@ func TestUnitNameRefusesAWorker(t *testing.T) {
 		t.Fatalf("runUnitName(7) = %q", u)
 	}
 	b := &ExecBackend{ServedPools: eligibleSharedPools}
-	if up, err := b.newUnitProcFor(registry.Route{Host: "shop.example.com"}, instancectl.RoleWorker, 0, instancePaths{}, "inv", nil, nil); err == nil || up != nil {
+	if up, err := b.newUnitProcFor(registry.Route{Host: "shop.example.com"}, instancectl.RoleWorker, 0, instancePaths{}, instancectl.StartResponse{InvocationID: "inv"}, nil, nil); err == nil || up != nil {
 		t.Fatalf("newUnitProcFor(worker) = %v, %v; want a refusal", up, err)
 	}
 }

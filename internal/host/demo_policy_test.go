@@ -153,8 +153,8 @@ func TestDemoPolicyBoxInstallers(t *testing.T) {
 		}
 	}
 	raw, err := os.ReadFile(filepath.Join(etc, "systemd/system", claimControlUnit))
-	if err != nil || strings.Contains(string(raw), claimControlEnvironment) {
-		t.Fatalf("disabled box kept environment: %v", err)
+	if err != nil || claimControlRendered(raw) {
+		t.Fatalf("disabled box kept claim/demo rendering: %v", err)
 	}
 }
 

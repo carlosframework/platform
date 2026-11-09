@@ -529,10 +529,10 @@ type rootLikeControl struct{ identityControl }
 
 var errRootRefusesUnversioned = errors.New("instance-control: 403: the staged executable names no version")
 
-func (c rootLikeControl) StartExe(ctx context.Context, host string, role instancectl.Role, max int64, x instancectl.StagedExe) (string, error) {
+func (c rootLikeControl) StartExe(ctx context.Context, host string, role instancectl.Role, max int64, x instancectl.StagedExe) (instancectl.StartResponse, error) {
 	if x.Version == "" {
 		c.rec("refused startexe")
-		return "", errRootRefusesUnversioned
+		return instancectl.StartResponse{Unit: instancectl.UnitName(role, host), Sandbox: "systemd", InvocationID: ""}, errRootRefusesUnversioned
 	}
 	return c.identityControl.StartExe(ctx, host, role, max, x)
 }
@@ -543,17 +543,17 @@ func (c rootLikeControl) SeedExe(ctx context.Context, host string, max int64, x 
 	}
 	return c.identityControl.SeedExe(ctx, host, max, x)
 }
-func (c rootLikeControl) StartGenExe(ctx context.Context, host string, n uint64, max int64, x instancectl.StagedExe) (string, error) {
+func (c rootLikeControl) StartGenExe(ctx context.Context, host string, n uint64, max int64, x instancectl.StagedExe) (instancectl.StartResponse, error) {
 	if x.Version == "" {
 		c.rec("refused startgenexe")
-		return "", errRootRefusesUnversioned
+		return instancectl.StartResponse{Unit: instancectl.GenUnitName(host, n), Sandbox: "systemd", InvocationID: ""}, errRootRefusesUnversioned
 	}
 	return c.identityControl.StartGenExe(ctx, host, n, max, x)
 }
-func (c rootLikeControl) StartSidecarExe(ctx context.Context, host string, max int64, x instancectl.StagedExe) (string, error) {
+func (c rootLikeControl) StartSidecarExe(ctx context.Context, host string, max int64, x instancectl.StagedExe) (instancectl.StartResponse, error) {
 	if x.Version == "" {
 		c.rec("refused startsidecarexe")
-		return "", errRootRefusesUnversioned
+		return instancectl.StartResponse{Unit: instancectl.UnitName(instancectl.RoleSidecar, host), Sandbox: "systemd", InvocationID: ""}, errRootRefusesUnversioned
 	}
 	return c.identityControl.StartSidecarExe(ctx, host, max, x)
 }

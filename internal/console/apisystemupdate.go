@@ -565,6 +565,9 @@ func (s *Server) runSystemUpdate(ctx context.Context, id string, job *systemJob,
 					return err
 				}
 				rel.Artifacts[plat] = release.SystemArtifact{Key: release.SystemArtifactKey(tag, plat), SHA256: sha}
+				if err := s.mirrorRunscRelease(ctx, feed, tag, plat); err != nil {
+					return fmt.Errorf("%s runtime: %w", plat, err)
+				}
 			}
 		}
 		p, err := s.promoteHostUpdate(ctx, rel, in.Component, in.Channel,

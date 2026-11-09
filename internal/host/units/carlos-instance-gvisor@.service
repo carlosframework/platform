@@ -1,0 +1,38 @@
+[Unit]
+Description=carlos gVisor demo instance %I
+BindsTo=carlos-edge.service
+Requires=data-instances.mount run-carlos-instances.mount run-carlos-logs.mount
+After=carlos-edge.service data-instances.mount run-carlos-instances.mount run-carlos-logs.mount
+[Service]
+Type=exec
+User=root
+Group=root
+Slice=carlos-instances-%i.slice
+ExecStart=
+Restart=no
+KillMode=mixed
+# Let attached runsc wait for the guest after ExecStop sends TERM to guest init.
+KillSignal=SIGCONT
+TimeoutStopSec=20
+SuccessExitStatus=129 130 141 143
+StandardOutput=file:/run/carlos/logs/%I.run.sock
+StandardError=inherit
+RuntimeDirectory=carlos-runsc
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+ReadWritePaths=/run/carlos-runsc /data/instances/%I /run/carlos/instances/%I
+TasksMax=320
+OOMScoreAdjust=500
+OOMPolicy=kill
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native

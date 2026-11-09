@@ -1,11 +1,8 @@
 package host
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -249,11 +246,13 @@ func productionSysOps() sysOps {
 }
 
 type systemApplier struct {
-	groupMaintenance *groupMaintenance
-	floorAlerted     bool
-	rootMoves        rootFloorIdentitySource
-	participation    *rootparticipation.Ledger
-	floor            *hostfloor.Disk
+	sandboxEnvironment func() (func(string) string, error)
+	sandboxRefused     bool
+	groupMaintenance   *groupMaintenance
+	floorAlerted       bool
+	rootMoves          rootFloorIdentitySource
+	participation      *rootparticipation.Ledger
+	floor              *hostfloor.Disk
 	// floorHook, when set, decides legacy or floor-guarded state once Run
 	// holds the apply lock, so a concurrent run's marker write is never read.
 	floorHook func(*systemApplier) error
@@ -351,6 +350,7 @@ func (a *systemApplier) Run(ctx context.Context, recover bool) (retErr error) {
 // The attended rollback already holds the same lock through its command entry.
 // Keep recovery, participation settlement and staging cleanup shared with apply.
 func (a *systemApplier) runLocked(ctx context.Context, recover bool, operation func(context.Context) error) (retErr error) {
+	a.sandboxRefused = false
 	a.resetGroupMaintenance()
 	if err := a.requireGroupMaintenance("check"); err != nil {
 		return err
@@ -374,6 +374,9 @@ func (a *systemApplier) runLocked(ctx context.Context, recover bool, operation f
 		deferred = true
 	}
 	defer func() {
+		if a.sandboxRefused || errors.Is(retErr, errExecSandboxFloor) {
+			return
+		}
 		active, err := a.activeFloor()
 		if err != nil {
 			retErr = errors.Join(retErr, err)
@@ -425,6 +428,9 @@ func (a *systemApplier) runLocked(ctx context.Context, recover bool, operation f
 		return nil
 	}
 	if operation != nil {
+		if _, err := a.sandboxMode(); err != nil {
+			return err
+		}
 		return operation(ctx)
 	}
 	req, err := a.readRequest()
@@ -443,6 +449,9 @@ func (a *systemApplier) runLocked(ctx context.Context, recover bool, operation f
 		(r.Outcome == systemOutcomeRolledBack || r.Outcome == systemOutcomeRollbackFailed) {
 		a.ops.logf("system apply: %s %s was already %s on this box; not applying it again", a.channel, req.Version, r.Outcome)
 		return nil
+	}
+	if _, err := a.sandboxMode(); err != nil {
+		return a.record(req, err)
 	}
 	p, err := a.verifyPointer(ctx)
 	if err != nil {
@@ -505,6 +514,9 @@ func (a *systemApplier) runLocked(ctx context.Context, recover bool, operation f
 	}
 	staged, err := a.stageCandidate(ctx, p, req)
 	if err != nil {
+		if errors.Is(err, errExecSandboxFloor) {
+			return a.record(req, err)
+		}
 		return a.record(req, fmt.Errorf("%w: %v", errSystemRefused, err))
 	}
 	return a.install(ctx, req, p, staged)
@@ -590,6 +602,9 @@ func (a *systemApplier) install(ctx context.Context, req systemRequest, p *relea
 	if err := a.groupTarget(staged, false); err != nil {
 		return err
 	}
+	if err := a.sandboxAllows(staged); err != nil {
+		return a.record(req, err)
+	}
 	target := p.Current.Version
 	if err := a.guardImage(staged); err != nil {
 		return err
@@ -600,6 +615,9 @@ func (a *systemApplier) install(ctx context.Context, req systemRequest, p *relea
 	}
 	if !prevOK {
 		return a.record(req, fmt.Errorf("%w: no known-good carlos.prev to fall back to", errSystemRefused))
+	}
+	if err := a.sandboxAllows(systemPrevPath(a.optDir)); err != nil {
+		return a.record(req, err)
 	}
 	newDir, prevDir := filepath.Join(a.stagingDir(), "new"), filepath.Join(a.stagingDir(), "prev")
 	newPlan, newUnits, err := a.stagePlan(ctx, staged, newDir)
@@ -1304,6 +1322,10 @@ func (a *systemApplier) freezeHolds(fn func(held []registry.Route) error) error 
 }
 
 func (a *systemApplier) prevBuild(ctx context.Context) string {
+	if a.sandboxAllows(systemPrevPath(a.optDir)) != nil {
+		return ""
+	}
+
 	out, err := a.guardRun(ctx, systemVersionWait, systemPrevPath(a.optDir), "version")
 	if err != nil {
 		return ""
@@ -1316,6 +1338,10 @@ func (a *systemApplier) prevBuild(ctx context.Context) string {
 // in <dir>/plan.json next to them, so a later step can pick up the whole
 // staging (stagedPlan) without exec'ing the binary a second time.
 func (a *systemApplier) stagePlan(ctx context.Context, binary, dir string) (bootstrapPlan, []string, error) {
+	if err := a.sandboxAllows(binary); err != nil {
+		return bootstrapPlan{}, nil, err
+	}
+
 	if err := a.groupExecutable(binary); err != nil {
 		return bootstrapPlan{}, nil, err
 	}
@@ -1455,6 +1481,9 @@ func (a *systemApplier) installUnits(ctx context.Context, stagedRoot string, rem
 			return settingsErr
 		}
 	}
+	if err := ensureSandboxDirectories(filepath.Dir(a.etcDir), a.optDir); err != nil {
+		return err
+	}
 	unitDir := filepath.Join(a.etcDir, "systemd", "system")
 	if err := os.MkdirAll(unitDir, 0o755); err != nil {
 		return err
@@ -1473,7 +1502,7 @@ func (a *systemApplier) installUnits(ctx context.Context, stagedRoot string, rem
 	// (6b-N2). A control unit already rendered for an enabled box stays as
 	// it is, unrestarted, as adopt leaves it; a flag-off one is rendered as
 	// main renders it.
-	keepControl := settingsErr != nil && bytes.Contains(beforeControl, []byte(claimControlEnvironment))
+	keepControl := settingsErr != nil && claimControlRendered(beforeControl)
 	entries, err := os.ReadDir(filepath.Join(stagedRoot, "etc", "systemd", "system"))
 	if err != nil {
 		return err
@@ -1958,6 +1987,9 @@ func (a *systemApplier) rollback(ctx context.Context, req systemRequest, reason 
 // it comes up at the next boot. No restart, no start: what to do about the
 // running edge is the caller's, and at boot the answer is nothing.
 func (a *systemApplier) restoreFiles(ctx context.Context, j *systemJournal) (bootstrapPlan, error) {
+	if err := a.sandboxAllows(systemPrevPath(a.optDir)); err != nil {
+		return bootstrapPlan{}, err
+	}
 	if err := a.groupTarget(systemPrevPath(a.optDir), true); err != nil {
 		return bootstrapPlan{}, err
 	}
@@ -2002,6 +2034,9 @@ func (a *systemApplier) restoreFiles(ctx context.Context, j *systemJournal) (boo
 	}
 	renamed := false
 	if err := a.activationGuard(ctx, prevVersion, running, func(ctx context.Context) error {
+		if err := a.sandboxAllows(restore); err != nil {
+			return err
+		}
 		if err := a.rootProtocolAllowsBinary(restore); err != nil {
 			return err
 		}
@@ -2242,6 +2277,9 @@ func (a *systemApplier) recoverIfNeeded(ctx context.Context) (bool, error) {
 
 // record turns a refusal or deferral into result.json and a nil return.
 func (a *systemApplier) record(req systemRequest, err error) error {
+	if errors.Is(err, errExecSandboxFloor) {
+		a.sandboxRefused = true
+	}
 	outcome := systemOutcomeRefused
 	if errors.Is(err, errSystemDeferred) {
 		outcome = systemOutcomeDeferred
@@ -2346,13 +2384,36 @@ func carlosVersionOf(out string) string {
 // stageCandidate copies the agent's cache into staging/ (0700) as 0600,
 // verifies the copy's sha against the pointer, makes it executable, and
 // runs its `version`. Nothing under /data is read after the copy.
-func (a *systemApplier) stageCandidate(ctx context.Context, p *release.SystemPointer, req systemRequest) (string, error) {
+func (a *systemApplier) stageCandidate(ctx context.Context, p *release.SystemPointer, req systemRequest) (path string, retErr error) {
+	defer func() {
+		if errors.Is(retErr, errExecSandboxFloor) {
+			a.sandboxRefused = true
+		}
+	}()
 	if err := a.groupStageDigest(p.Current.Artifacts[a.platform].SHA256); err != nil {
 		return "", err
 	}
 	art, ok := p.Current.Artifacts[a.platform]
 	if !ok {
 		return "", fmt.Errorf("pointer names no artifact for %s", a.platform)
+	}
+	src, err := openBeneath(a.dataDir, systemCacheParts(req.Version)...)
+	if err != nil {
+		return "", fmt.Errorf("candidate: %w", err)
+	}
+	defer src.Close()
+	// openBeneath checked the inode before opening it for I/O.
+	st, err := src.Stat()
+	if err != nil || !st.Mode().IsRegular() {
+		return "", errors.New("candidate: not a regular file")
+	}
+	effective, err := a.sandboxMode()
+	if err != nil {
+		return "", err
+	}
+	raw, err := verifiedSandboxCandidate(src, st.Size(), art.SHA256, effective)
+	if err != nil {
+		return "", err
 	}
 	os.RemoveAll(a.stagingDir())
 	if err := os.MkdirAll(a.stagingDir(), 0o700); err != nil {
@@ -2361,35 +2422,11 @@ func (a *systemApplier) stageCandidate(ctx context.Context, p *release.SystemPoi
 	if err := os.Chmod(a.stagingDir(), 0o700); err != nil {
 		return "", err
 	}
-	src, err := openBeneath(a.dataDir, systemCacheParts(req.Version)...)
-	if err != nil {
-		return "", fmt.Errorf("candidate: %w", err)
-	}
-	defer src.Close()
-	// openBeneath checked the inode before opening it for I/O.
-	if st, err := src.Stat(); err != nil || !st.Mode().IsRegular() {
-		return "", errors.New("candidate: not a regular file")
-	}
 	staged := filepath.Join(a.stagingDir(), "carlos")
-	dst, err := os.OpenFile(staged, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
+	if err := writeDurable(staged, 0755, func(w io.Writer) error { _, err := w.Write(raw); return err }); err != nil {
 		return "", err
 	}
-	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(dst, h), io.LimitReader(src, systemArtifactLimit+1))
-	if cerr := dst.Close(); err == nil {
-		err = cerr // a close that fails is a copy that did not land
-	}
-	if err != nil {
-		return "", fmt.Errorf("candidate: copying into staging: %w", err)
-	}
-	if n > systemArtifactLimit {
-		return "", fmt.Errorf("candidate: larger than %d bytes", systemArtifactLimit)
-	}
-	if got := hex.EncodeToString(h.Sum(nil)); got != art.SHA256 {
-		return "", fmt.Errorf("candidate: sha256 %s does not match the signed %s", got, art.SHA256)
-	}
-	if err := os.Chmod(staged, 0o755); err != nil {
+	if err := a.sandboxAllows(staged); err != nil {
 		return "", err
 	}
 	out, err := a.guardRun(ctx, systemVersionWait, staged, "version")

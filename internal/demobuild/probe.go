@@ -11,7 +11,7 @@ import (
 	"strings"
 )
 
-// The readiness build proves the native compiler, offline dependency closure,
+// The readiness build proves the selected compiler family, offline dependency closure,
 // overlay support and actual namespace setup before advertising this bundle.
 // It imports the locked framework, never executes the resulting binary, and
 // uses the same resource, output and termination gates as submitted builds.

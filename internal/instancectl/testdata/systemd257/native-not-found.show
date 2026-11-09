@@ -1,0 +1,11 @@
+MainPID=0
+ControlPID=0
+Result=success
+ExecMainStatus=0
+ControlGroup=
+Id=carlos-instance@fix1-nonexistent.example.service
+LoadState=not-found
+ActiveState=inactive
+SubState=dead
+Job=
+InvocationID=

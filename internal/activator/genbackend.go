@@ -7,6 +7,7 @@ import (
 	"log"
 
 	"github.com/carlosframework/platform/internal/cgroup"
+	"github.com/carlosframework/platform/internal/execsandbox"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/schedule"
@@ -245,6 +246,12 @@ func (a *Service) SetLiveExecGate(gate func(rt registry.Route, build string) err
 // a runtime this agent does not know is refused. Neither ever reaches a
 // binary arm, where a flat row would exec its staged path as a program.
 func (b *ExecBackend) StartStaged(ctx context.Context, rt registry.Route, g Gen) (Gen, Proc, error) {
+	if err := b.sandboxLaunch(rt, "run", g.N, true); err != nil {
+		return g, nil, err
+	}
+	if b.SandboxEffective == execsandbox.EffectiveGVisor {
+		return g, nil, execsandbox.ErrRole
+	}
 	rt.Stateless = g.Stateless
 	if err := refuseUnknownRuntime(rt); err != nil {
 		return g, nil, err

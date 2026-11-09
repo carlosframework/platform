@@ -11,6 +11,8 @@ import (
 	"strings"
 
 	"github.com/carlosframework/platform/internal/demo"
+	"github.com/carlosframework/platform/internal/demobuild"
+	"github.com/carlosframework/platform/internal/execsandbox"
 	"github.com/carlosframework/platform/internal/hostwrite"
 )
 
@@ -20,8 +22,22 @@ var claimBootstrapHostEnv = "/etc/carlos/host.env"
 var readClaimUnitFile = os.ReadFile
 
 const claimControlEnvironment = "EnvironmentFile=-/etc/carlos/host.env\n"
+const claimControlMarker = "# Carlos claim/demo control rendering\n"
+const claimControlUnset = "UnsetEnvironment=CARLOS_HOST_CLAIM\n"
+
+// Older rendered units have state directories but no explicit marker.
+func claimControlRendered(content []byte) bool {
+	lines := append([]byte("\n"), content...)
+	for _, line := range []string{claimControlMarker, "StateDirectory=carlos-claims\n", "StateDirectory=carlos-demo-snapshots\n"} {
+		if bytes.Contains(lines, []byte("\n"+line)) {
+			return true
+		}
+	}
+	return false
+}
 
 type claimUnitSettings struct {
+	sandbox   execsandbox.Effective
 	demo      demo.Config
 	enabled   bool
 	rootRetry bool
@@ -29,7 +45,7 @@ type claimUnitSettings struct {
 }
 
 func readClaimUnitSettings(path string) (settings claimUnitSettings, readErr error) {
-	values := map[string]string{"CARLOS_HOST_CLAIM": "", "CARLOS_DATA_DIR": "", "CARLOS_OPT_DIR": "", "CARLOS_DEMO_BOX": "", "CARLOS_DEMO_ACCOUNT": "", "CARLOS_DEMO_FLEET": "", "CARLOS_DEMO_DOMAIN": "", "CARLOS_DEMO_BUILD_WORKER": "", "CARLOS_DEMO_BUILD_CONCURRENCY": "", "CARLOS_DEMO_TOOLCHAIN_DIR": ""}
+	values := map[string]string{"CARLOS_EXEC_SANDBOX": "", "CARLOS_HOST_CLAIM": "", "CARLOS_DATA_DIR": "", "CARLOS_OPT_DIR": "", "CARLOS_DEMO_BOX": "", "CARLOS_DEMO_ACCOUNT": "", "CARLOS_DEMO_FLEET": "", "CARLOS_DEMO_DOMAIN": "", "CARLOS_DEMO_BUILD_WORKER": "", "CARLOS_DEMO_BUILD_CONCURRENCY": "", "CARLOS_DEMO_TOOLCHAIN_DIR": ""}
 	raw, err := readClaimUnitFile(path)
 	defer func() {
 		if readErr != nil && demoBoxSettingPresent(raw) {
@@ -88,6 +104,12 @@ func readClaimUnitSettings(path string) (settings claimUnitSettings, readErr err
 			return claimUnitSettings{}, demo.ErrConfig
 		}
 		cfg.demo.BuildWorker, cfg.demo.BuildConcurrency, cfg.demo.ToolchainDir = worker.BuildWorker, worker.BuildConcurrency, worker.ToolchainDir
+		if cfg.demo.BuildWorker {
+			_, cfg.sandbox, err = execsandbox.ResolveFromEnv(func(k string) string { return values[k] })
+			if err != nil {
+				return claimUnitSettings{}, err
+			}
+		}
 	}
 	if cfg.data == "" {
 		cfg.data = "/data"
@@ -113,10 +135,21 @@ func readClaimUnitSettings(path string) (settings claimUnitSettings, readErr err
 
 func claimUnitContent(name string, content []byte, cfg claimUnitSettings) []byte {
 	if name == "carlos-demo-builds.slice" && cfg.demo.BuildWorker {
-		return []byte(fmt.Sprintf("[Unit]\nDescription=carlos offline demo build budget\n\n[Slice]\nMemoryMax=%d\nMemorySwapMax=0\nTasksMax=%d\nCPUQuota=%d%%\nCPUWeight=10\n", int64(cfg.demo.BuildConcurrency)*1073741824, cfg.demo.BuildConcurrency*128, cfg.demo.BuildConcurrency*50))
+		family := execsandbox.FamilySystemd
+		if cfg.sandbox == execsandbox.EffectiveGVisor {
+			family = execsandbox.FamilyGVisor
+		}
+		p := demobuild.SlicePropertiesFor(cfg.demo.BuildConcurrency, family)
+		return []byte(fmt.Sprintf("[Unit]\nDescription=carlos offline demo build budget\n\n[Slice]\nMemoryMax=%d\nMemorySwapMax=0\nTasksMax=%d\nCPUQuota=%d%%\nCPUWeight=10\n", p["MemoryMax"], p["TasksMax"], p["CPUQuota"]))
 	}
 	if name != claimControlUnit {
 		return content
+	}
+	if cfg.enabled || cfg.demo.BoxMode() {
+		content = bytes.Replace(content, []byte("[Service]\n"), []byte("[Service]\n"+claimControlMarker), 1)
+	}
+	if cfg.enabled {
+		content = bytes.ReplaceAll(content, []byte(claimControlUnset), nil)
 	}
 	if cfg.demo.BoxMode() {
 		// Retain snapshot recovery on demo boxes even with admission off.
@@ -128,7 +161,6 @@ func claimUnitContent(name string, content []byte, cfg claimUnitSettings) []byte
 			// paths, including on boxes that have never written release state.
 			content = bytes.Replace(content, []byte("[Service]\n"), []byte("[Service]\nStateDirectory=carlos-release/private\nStateDirectoryMode=0700\n"), 1)
 			content = bytes.Replace(content, []byte("[Service]\n"), []byte("[Service]\nReadWritePaths=/data /run/carlos/instances /opt/carlos/live /opt/carlos/versions /var/lib/carlos-release/private\n"), 1)
-			content = bytes.Replace(content, []byte("[Service]\n"), []byte("[Service]\n"+claimControlEnvironment), 1)
 			if cfg.demo.BuildWorker {
 				content = bytes.Replace(content, []byte("[Service]\n"), []byte("[Service]\nStateDirectory=carlos-demo-builds\nStateDirectoryMode=0700\nReadWritePaths=/var/lib/carlos-demo-builds\n"), 1)
 				content = bytes.Replace(content, []byte("MemoryMax=64M\n"), []byte("MemoryMax=1073741824\nEnvironment=GOMEMLIMIT=768MiB\n"), 1)
@@ -150,7 +182,7 @@ func claimUnitContent(name string, content []byte, cfg claimUnitSettings) []byte
 	for i, p := range roots {
 		roots[i] = quote(p)
 	}
-	content = bytes.Replace(content, []byte("[Service]\n"), []byte("[Service]\nStateDirectory=carlos-claims\nStateDirectoryMode=0700\n"+claimControlEnvironment), 1)
+	content = bytes.Replace(content, []byte("[Service]\n"), []byte("[Service]\nStateDirectory=carlos-claims\nStateDirectoryMode=0700\n"), 1)
 	content = bytes.Replace(content, []byte("ReadWritePaths=/run/carlos-control /run/systemd/system\n"), []byte("ReadWritePaths="+strings.Join(roots, " ")+"\n"), 1)
 	content = bytes.Replace(content, []byte("RestrictAddressFamilies=AF_UNIX\n"), []byte("RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6\n"), 1)
 	// Claim mode adds the root journal service, the offline legacy migration
@@ -161,7 +193,7 @@ func claimUnitContent(name string, content []byte, cfg claimUnitSettings) []byte
 }
 
 func claimControlChanged(before, after []byte) bool {
-	return !bytes.Equal(before, after) && (bytes.Contains(before, []byte(claimControlEnvironment)) || bytes.Contains(after, []byte(claimControlEnvironment)))
+	return !bytes.Equal(before, after) && (claimControlRendered(before) || claimControlRendered(after))
 }
 
 func restartClaimControl(path string, before, after []byte, systemctl func(...string) (string, error)) error {

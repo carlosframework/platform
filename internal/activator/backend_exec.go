@@ -28,6 +28,7 @@ import (
 	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/edge"
 	"github.com/carlosframework/platform/internal/edgesfile"
+	"github.com/carlosframework/platform/internal/execsandbox"
 	"github.com/carlosframework/platform/internal/hafresh"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/instancekey"
@@ -77,6 +78,9 @@ const quarantineSuffix = ".corrupt"
 // binary a systemd unit would run — `<OptDir>/live/<host>` with the
 // `<DataDir>/<host>.env` EnvironmentFile.
 type ExecBackend struct {
+	SandboxEffective execsandbox.Effective
+	SandboxConfigErr error
+
 	ServedPools        func() edgesfile.PoolEvidence
 	TenantStartAllowed func(registry.Route) bool
 	workerAPI          http.Handler
@@ -575,6 +579,9 @@ func (b *ExecBackend) spawnInCgroup(rt registry.Route, build func() *exec.Cmd) (
 // R-TIER); zero is b.tier(rt), the live link's, which is every caller but
 // a staged spawn.
 func (b *ExecBackend) spawnInCgroupGated(rt registry.Route, tier cgroup.Limit, build func() *exec.Cmd, before func() error) (*exec.Cmd, func(), error) {
+	if err := b.sandboxLaunch(rt, "run", 0, false); err != nil {
+		return nil, nil, err
+	}
 	before = b.admissionBefore(rt, before)
 	if b.Cfg.HostWrites.Enabled {
 		return nil, nil, ErrClaimIsolationUnavailable
@@ -1133,6 +1140,9 @@ var restoreReplica = lease.Restore
 // a runtime is refused before the token, the instance key or the seed's
 // obligation is written.
 func (b *ExecBackend) Seed(ctx context.Context, rt registry.Route) error {
+	if err := b.sandboxLaunch(rt, "seed", 0, true); err != nil {
+		return err
+	}
 	if rt.IsDemo() {
 		return errDemoData
 	}
@@ -1161,6 +1171,9 @@ func (b *ExecBackend) Seed(ctx context.Context, rt registry.Route) error {
 // whatever the live link names by then. A row with a runtime is refused
 // first, as Seed refuses it.
 func (b *ExecBackend) SeedExe(ctx context.Context, rt registry.Route, id release.StagedIdentity) error {
+	if err := b.sandboxLaunch(rt, "seed", 0, true); err != nil {
+		return err
+	}
 	if rt.IsDemo() {
 		return errDemoData
 	}
@@ -1225,6 +1238,9 @@ func removeSeedDB(dbPath string) error {
 // and the file it named is exec'd. tier is that file's own; zero is the
 // live tier (b.tier).
 func (b *ExecBackend) seedChild(ctx context.Context, rt registry.Route, exe string, tier cgroup.Limit) error {
+	if err := b.sandboxLaunch(rt, "seed", 0, false); err != nil {
+		return err
+	}
 	host := rt.Host
 	paths := b.pathsFor(rt)
 	argv, err := seedArgv(rt, paths.dbPath)
@@ -1731,6 +1747,9 @@ func (c *capBuffer) String() string {
 // seeds that file the same way. tier is that build's own (ruling R-TIER);
 // zero is the live tier.
 func (b *ExecBackend) seedUnit(ctx context.Context, rt registry.Route, exe *instancectl.StagedExe, tier cgroup.Limit) error {
+	if err := b.sandboxLaunch(rt, "seed", 0, true); err != nil {
+		return err
+	}
 	if b.Cfg.HostWrites.Enabled {
 		return ErrClaimIsolationUnavailable
 	}
@@ -1833,6 +1852,9 @@ func (b *ExecBackend) seedUnit(ctx context.Context, rt registry.Route, exe *inst
 	if err != nil {
 		return b.seedUnitFailed(ctx, rt, dbPath, seedOwnsDB, fmt.Errorf("seed for %s: %w", host, err))
 	}
+	if err := instancectl.ValidateStartIdentity(instancectl.StartResponse{Unit: res.Unit, Sandbox: res.Sandbox, InvocationID: res.InvocationID}, b.SandboxEffective, rt.Host, instancectl.RoleSeed, 0, false, ""); err != nil {
+		return b.seedUnitFailed(ctx, rt, dbPath, seedOwnsDB, err)
+	}
 	if res.Result != "success" {
 		return b.seedUnitFailed(ctx, rt, dbPath, seedOwnsDB, fmt.Errorf("seed for %s failed: exit %s (%s)", host, res.Status, res.Result))
 	}
@@ -1842,7 +1864,7 @@ func (b *ExecBackend) seedUnit(ctx context.Context, rt registry.Route, exe *inst
 	// seed process still holding the database. Unproven, the obligation
 	// written ahead stays.
 	wctx, wcancel := context.WithTimeout(context.WithoutCancel(ctx), actStopTimeout)
-	emptyErr := b.waitSeedCgroupEmpty(wctx, rt)
+	emptyErr := b.waitUnitCgroupEmpty(wctx, rt, res.Unit)
 	wcancel()
 	if emptyErr != nil {
 		return fmt.Errorf("seed for %s: %w: processes remain after a successful seed: %v", host, ErrSeedUnproven, emptyErr)
@@ -2098,6 +2120,9 @@ func (b *ExecBackend) BuildIdentity(rt registry.Route, build string) (release.St
 // after every refusal of rootfsGates, and never through the layout switch:
 // it is nested or it does not start.
 func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, string, error) {
+	if err := b.sandboxLaunch(rt, "run", 0, true); err != nil {
+		return nil, "", err
+	}
 	ctx = b.admissionContext(ctx, rt)
 	if err := b.tenantStartRefusal(rt); err != nil {
 		return nil, "", err
@@ -2142,6 +2167,9 @@ func (b *ExecBackend) Start(ctx context.Context, rt registry.Route) (Proc, strin
 // (left there by an earlier agent process, whose counter started at 1 like
 // this one's). A sibling generation's path is never touched.
 func (b *ExecBackend) StartGen(ctx context.Context, rt registry.Route, n uint64, perGen bool) (Proc, Gen, error) {
+	if err := b.sandboxLaunch(rt, "run", sandboxGeneration(n, perGen || b.GenContainment), true); err != nil {
+		return nil, Gen{}, err
+	}
 	if err := b.haSpawnGate(rt); err != nil {
 		return nil, Gen{}, err
 	}
@@ -2169,6 +2197,9 @@ func (b *ExecBackend) StartGen(ctx context.Context, rt registry.Route, n uint64,
 // asked, and root may have repointed the link since the record, which
 // would run A's bytes under B's limits.
 func (b *ExecBackend) StartGenExe(ctx context.Context, rt registry.Route, n uint64, perGen bool, id release.StagedIdentity) (Proc, Gen, error) {
+	if err := b.sandboxLaunch(rt, "run", sandboxGeneration(n, perGen || b.GenContainment), true); err != nil {
+		return nil, Gen{}, err
+	}
 	if err := b.haSpawnGate(rt); err != nil {
 		return nil, Gen{}, err
 	}
@@ -2194,6 +2225,12 @@ func (b *ExecBackend) StartGenExe(ctx context.Context, rt registry.Route, n uint
 // non-nil one is the verified file StartGenExe names. tier is that file's
 // own; zero is the live tier (b.tier).
 func (b *ExecBackend) startGenFrom(ctx context.Context, rt registry.Route, n uint64, perGen bool, id *release.StagedIdentity, tier cgroup.Limit) (Proc, Gen, error) {
+	if err := b.sandboxLaunch(rt, "run", sandboxGeneration(n, perGen || b.GenContainment), true); err != nil {
+		return nil, Gen{}, err
+	}
+	if b.SandboxEffective == execsandbox.EffectiveGVisor {
+		n = 0
+	}
 	ctx = b.admissionContext(ctx, rt)
 	if err := b.tenantStartRefusal(rt); err != nil {
 		return nil, Gen{}, err
@@ -2299,6 +2336,9 @@ func clearOwnGenSocket(sock string) error {
 // tier is exe's own; zero is the live tier (b.tier). build is exe's
 // version, "" for the live link.
 func (b *ExecBackend) startChildAt(ctx context.Context, rt registry.Route, sock string, n uint64, exe, build string, tier cgroup.Limit) (Proc, string, error) {
+	if err := b.sandboxLaunch(rt, "run", n, false); err != nil {
+		return nil, "", err
+	}
 	p, spawnVer, err := b.spawnChildFrom(ctx, rt, sock, n, exe, build, tier)
 	if err != nil {
 		return p, "", err
@@ -2362,6 +2402,9 @@ func (b *ExecBackend) killGenAfterFailedStart(ctx context.Context, rt registry.R
 // for an exec of the unpinned live link, and a live-link spawn publishes
 // them at once, as it purges.
 func (b *ExecBackend) spawnChildFrom(ctx context.Context, rt registry.Route, sock string, n uint64, exe, build string, tier cgroup.Limit) (Proc, string, error) {
+	if err := b.sandboxLaunch(rt, "run", n, false); err != nil {
+		return nil, "", err
+	}
 	host := rt.Host
 	paths := b.pathsFor(rt)
 	dbPath := paths.dbPath
@@ -2736,6 +2779,9 @@ func (b *ExecBackend) normalizeSocketMode(rt registry.Route, sock string, proc P
 // generation-keyed files (unitGen); otherwise it is ignored. A failure
 // whose kill could not prove the unit empty wraps errGenUnproven.
 func (b *ExecBackend) spawnUnitFrom(ctx context.Context, rt registry.Route, sock string, n uint64, exe *instancectl.StagedExe, tier cgroup.Limit) (Proc, string, error) {
+	if err := b.sandboxLaunch(rt, "run", sandboxGeneration(n, b.GenContainment), true); err != nil {
+		return nil, "", err
+	}
 	// The launch's own split, for the journal (wake latency, pass 2).
 	var steps wakeSteps
 	steps.begin(time.Now())
@@ -2826,6 +2872,9 @@ func (b *ExecBackend) spawnUnitFrom(ctx context.Context, rt registry.Route, sock
 	}
 	steps.mark(time.Now(), "gate")
 	inv, err := b.startRole(ctx, rt, instancectl.RoleRun, gen, exe, tier)
+	if err == nil {
+		err = instancectl.ValidateStartIdentity(inv, b.SandboxEffective, rt.Host, instancectl.RoleRun, gen, false, "")
+	}
 	steps.mark(time.Now(), "root start")
 	// Past this call root may have started the unit: every failure below
 	// but ErrStagedExe (root's refusal before it laid out or started
@@ -2853,7 +2902,7 @@ func (b *ExecBackend) spawnUnitFrom(ctx context.Context, rt registry.Route, sock
 		}
 		return fail(fmt.Errorf("%s: start unit: %w", rt.Host, err))
 	}
-	if gen != 0 && (err != nil || inv == "") {
+	if gen != 0 && (err != nil || inv.InvocationID == "") {
 		if err == nil {
 			// The unit ran and exited before root observed it: the build
 			// crashed at its start (errStartedThenExited, ruling 206).
@@ -2873,17 +2922,16 @@ func (b *ExecBackend) spawnUnitFrom(ctx context.Context, rt registry.Route, sock
 		// the unit and proves it gone before the lease goes (#292).
 		return fail(markLegacyStartUncertain(markStartUncertain(fmt.Errorf("%s: start unit: %w", rt.Host, err))))
 	}
-	if inv == "" {
-		// The server read the invocation after the start and found none:
-		// the unit already exited (plan 2 final review). Nothing is
-		// running, so there is nothing to stop; the wake failed.
-		return fail(markStartUncertain(fmt.Errorf("%s: %w", rt.Host, exitedUnobserved{unit: runUnitName(rt.Host, gen)})))
+	if inv.InvocationID == "" {
+		// No invocation was observed. Root must still fence and prove both
+		// families gone before this failed wake releases its lease.
+		return fail(markLegacyStartUncertain(markStartUncertain(fmt.Errorf("%s: %w", rt.Host, exitedUnobserved{unit: inv.Unit}))))
 	}
 	started := tier
 	if started == (cgroup.Limit{}) {
 		started = b.tier(rt)
 	}
-	log.Printf("activator: %s: started %s memory.max=%d (%s)", rt.Host, runUnitName(rt.Host, gen), started.MemoryMax, steps.String())
+	log.Printf("activator: %s: started %s memory.max=%d (%s)", rt.Host, inv.Unit, started.MemoryMax, steps.String())
 	up, err := b.newUnitProcFor(rt, instancectl.RoleRun, gen, p, inv, ctl, logs)
 	if err != nil {
 		// Root has started the unit by now, so the build may have run.
@@ -2917,6 +2965,9 @@ func (b *ExecBackend) spawnUnitFrom(ctx context.Context, rt registry.Route, sock
 // recorded (StartGenExe), which root binds in place of the link. tier is
 // exe's own; zero is the live tier (b.tier).
 func (b *ExecBackend) startUnitAt(ctx context.Context, rt registry.Route, sock string, n uint64, exe *instancectl.StagedExe, tier cgroup.Limit) (Proc, string, error) {
+	if err := b.sandboxLaunch(rt, "run", sandboxGeneration(n, b.GenContainment), true); err != nil {
+		return nil, "", err
+	}
 	began := time.Now()
 	p, spawnVer, err := b.spawnUnitFrom(ctx, rt, sock, n, exe, tier)
 	if err != nil {
@@ -2956,7 +3007,7 @@ func (b *ExecBackend) startUnitAt(ctx context.Context, rt registry.Route, sock s
 	}
 	// The spawn's own split, for the journal: the unit's launch (instance
 	// control's half included) and then the app's boot to its socket.
-	log.Printf("activator: %s: %s launched in %s, healthy %s later", rt.Host, runUnitName(rt.Host, n),
+	log.Printf("activator: %s: %s launched in %s, healthy %s later", rt.Host, up.unit,
 		launched.Sub(began).Round(time.Millisecond), time.Since(launched).Round(time.Millisecond))
 	b.normalizeSocketMode(rt, sock, up)
 	return up, spawnVer, nil
@@ -2984,6 +3035,18 @@ func (b *ExecBackend) LegacyRunGone(ctx context.Context, rt registry.Route) erro
 	if err := b.stopRole(ctx, rt, instancectl.RoleRun, 0); err != nil {
 		return fmt.Errorf("stop %s: %w", unit, err)
 	}
+	units := []string{unit}
+	if !rt.Rootfs() {
+		units = append(units, instancectl.GVisorUnitName(rt.Host))
+	}
+	for _, unit := range units {
+		if err := b.waitLegacyRunGone(ctx, rt, unit); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+func (b *ExecBackend) waitLegacyRunGone(ctx context.Context, rt registry.Route, unit string) error {
 	state := b.UnitState
 	if state == nil {
 		state = systemctlUnitState
@@ -3344,6 +3407,9 @@ func (b *ExecBackend) HasSidecar(rt registry.Route) bool {
 // a row with a runtime this agent does not know are refused on every
 // layout, before anything is prepared or root is asked.
 func (b *ExecBackend) StartSidecar(ctx context.Context, rt registry.Route) (Proc, error) {
+	if err := b.sandboxLaunch(rt, "sidecar", 0, true); err != nil {
+		return nil, err
+	}
 	ctx = b.admissionContext(ctx, rt)
 	if err := b.tenantStartRefusal(rt); err != nil {
 		return nil, err
@@ -3384,6 +3450,9 @@ func (b *ExecBackend) StartSidecar(ctx context.Context, rt registry.Route) (Proc
 // build beside it. A refusal starts nothing, and the supervisor's backoff
 // keeps the sidecar down. With the gate nil it is today's exec of the link.
 func (b *ExecBackend) startSidecarChild(ctx context.Context, rt registry.Route) (Proc, error) {
+	if err := b.sandboxLaunch(rt, "sidecar", 0, false); err != nil {
+		return nil, err
+	}
 	if b.LiveExecGate == nil {
 		return b.startSidecarChildFrom(ctx, rt, b.liveLink(rt.Host))
 	}
@@ -3404,6 +3473,9 @@ func (b *ExecBackend) startSidecarChild(ctx context.Context, rt registry.Route) 
 // limit of its own, under the generation parent's backstop (§7.3, plan 2
 // D4). The parent holds no process and keeps memory.oom.group=0.
 func (b *ExecBackend) startSidecarChildFrom(_ context.Context, rt registry.Route, bin string) (Proc, error) {
+	if err := b.sandboxLaunch(rt, "sidecar", 0, false); err != nil {
+		return nil, err
+	}
 	fileEnv, err := readEnvFile(b.pathsFor(rt).sidecarEnv)
 	if err != nil {
 		return nil, fmt.Errorf("read sidecar env: %w", err)
@@ -3447,6 +3519,9 @@ func (b *ExecBackend) startSidecarChildFrom(_ context.Context, rt registry.Route
 // StartWorker is StartWorkerStaged onto whatever live/<host> names now. Its
 // string result is that build's version, as it always was.
 func (b *ExecBackend) StartWorker(ctx context.Context, rt registry.Route, extra map[string]string) (Proc, string, error) {
+	if err := b.sandboxLaunch(rt, "sidecar", 0, true); err != nil {
+		return nil, "", err
+	}
 	p, id, err := b.StartWorkerStaged(ctx, rt, extra, nil)
 	return p, id.Version, err
 }
@@ -3483,6 +3558,9 @@ func (b *ExecBackend) StartWorker(ctx context.Context, rt registry.Route, extra 
 // control socket, before that hook: its home's key, verified, or nothing
 // runs (instance-key plan ruling 26). A worker never mints a key.
 func (b *ExecBackend) StartWorkerStaged(ctx context.Context, rt registry.Route, extra map[string]string, onto *release.StagedIdentity) (Proc, release.StagedIdentity, error) {
+	if err := b.sandboxLaunch(rt, "sidecar", 0, true); err != nil {
+		return nil, release.StagedIdentity{}, err
+	}
 	ctx = b.admissionContext(ctx, rt)
 	if err := b.tenantStartRefusal(rt); err != nil {
 		return nil, release.StagedIdentity{}, err
@@ -3627,6 +3705,9 @@ func (b *ExecBackend) startSidecarUnit(ctx context.Context, rt registry.Route) (
 // generation's captured build (zero-downtime spec §7.5), which root
 // validates before it lays out the mount, and tier that generation's own.
 func (b *ExecBackend) startSidecarUnitFrom(ctx context.Context, rt registry.Route, exe *instancectl.StagedExe, tier cgroup.Limit) (Proc, error) {
+	if err := b.sandboxLaunch(rt, "sidecar", 0, true); err != nil {
+		return nil, err
+	}
 	if b.Cfg.HostWrites.Enabled {
 		return nil, ErrClaimIsolationUnavailable
 	}
@@ -3659,7 +3740,7 @@ func (b *ExecBackend) startSidecarUnitFrom(ctx context.Context, rt registry.Rout
 		logs.Close()
 		return nil, err
 	}
-	var inv string
+	var inv instancectl.StartResponse
 	if exe != nil {
 		// The serving generation's captured staged build, which root
 		// validates before it lays out the mount, at that generation's own
@@ -3680,7 +3761,7 @@ func (b *ExecBackend) startSidecarUnitFrom(ctx context.Context, rt registry.Rout
 		logs.Close()
 		return nil, fmt.Errorf("%s: start sidecar unit: %w", rt.Host, err)
 	}
-	if inv == "" {
+	if inv.InvocationID == "" {
 		logs.Close()
 		return nil, fmt.Errorf("%s: %s exited before it was observed", rt.Host, instancectl.UnitName(instancectl.RoleSidecar, rt.Host))
 	}

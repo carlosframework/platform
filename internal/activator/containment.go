@@ -244,6 +244,9 @@ func (b *ExecBackend) spawnInCgroupAt(rt registry.Route, child string, ownTier b
 // spawnInCgroupGated are the only callers of the cgroup manager's launch
 // primitives (TestBinaryLaunchesAskTheRuntimeFirst).
 func (b *ExecBackend) spawnInCgroupAtTier(rt registry.Route, child string, ownTier bool, tier cgroup.Limit, build func() *exec.Cmd, before func() error) (*exec.Cmd, func(), error) {
+	if err := b.sandboxLaunch(rt, "run", 0, false); err != nil {
+		return nil, nil, err
+	}
 	before = b.admissionBefore(rt, before)
 	if err := refuseRuntimeBinaryLaunch(rt); err != nil {
 		return nil, nil, err
@@ -353,9 +356,12 @@ func (b *ExecBackend) unitGen(n uint64) (uint64, error) {
 // spec §4.2), started through StagedExeControl. A channel without it
 // refuses the start: dropping exe would bind the live link, a build
 // nobody recorded.
-func (b *ExecBackend) startRole(ctx context.Context, rt registry.Route, role instancectl.Role, gen uint64, exe *instancectl.StagedExe, tier cgroup.Limit) (string, error) {
+func (b *ExecBackend) startRole(ctx context.Context, rt registry.Route, role instancectl.Role, gen uint64, exe *instancectl.StagedExe, tier cgroup.Limit) (instancectl.StartResponse, error) {
+	if err := b.sandboxLaunch(rt, string(role), gen, true); err != nil {
+		return instancectl.StartResponse{}, err
+	}
 	if b.Cfg.HostWrites.Enabled {
-		return "", ErrClaimIsolationUnavailable
+		return instancectl.StartResponse{}, ErrClaimIsolationUnavailable
 	}
 	if gen == 0 {
 		if exe == nil {
@@ -363,7 +369,7 @@ func (b *ExecBackend) startRole(ctx context.Context, rt registry.Route, role ins
 		}
 		xc, err := b.stagedExeControl()
 		if err != nil {
-			return "", fmt.Errorf("%s: not started on %s: %w", rt.Host, exe.Version, err)
+			return instancectl.StartResponse{}, fmt.Errorf("%s: not started on %s: %w", rt.Host, exe.Version, err)
 		}
 		if tier == (cgroup.Limit{}) {
 			tier = b.tier(rt)
@@ -372,7 +378,7 @@ func (b *ExecBackend) startRole(ctx context.Context, rt registry.Route, role ins
 	}
 	gc, err := b.genControl()
 	if err != nil {
-		return "", err
+		return instancectl.StartResponse{}, err
 	}
 	if tier == (cgroup.Limit{}) {
 		tier = b.tier(rt)

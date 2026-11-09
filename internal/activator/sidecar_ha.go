@@ -73,7 +73,7 @@ func (b *ExecBackend) startHAWorker(ctx context.Context, rt registry.Route, extr
 		}
 		return fail(err)
 	}
-	if inv == "" {
+	if inv.InvocationID == "" {
 		return fail(markLegacyStartUncertain(fmt.Errorf("%s: worker exited before it was observed", rt.Host)))
 	}
 	up, err := b.newUnitProcFor(rt, instancectl.RoleRun, 0, p, inv, nil, logs, api)

@@ -21,8 +21,8 @@ func requestConnContext(ctx context.Context, c net.Conn) context.Context {
 // host passes it only with both flags on; nil leaves the route absent).
 // egress is as for RunWithRegistry; under claims its source writes no
 // allow (ruling 9).
-func RunWithClaim(args []string, handler, heldRelease http.Handler, hostApp func(string) (string, string, error), egress *EgressAsserter) {
+func RunWithClaim(args []string, handler, heldRelease http.Handler, hostApp func(string) (string, string, error), egress *EgressAsserter, sandbox SandboxSettings) {
 	// The claim root reads account and app only: under claim control no
 	// rootfs unit starts (RFS-2-C06), so the service needs no runtime view.
-	runWithClaim(args, handler, heldRelease, RegistryView{HostApp: hostApp}, egress)
+	runWithClaim(args, handler, heldRelease, RegistryView{HostApp: hostApp}, egress, sandbox)
 }

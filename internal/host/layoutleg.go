@@ -185,7 +185,9 @@ func noteLayoutDefault(mode, reason string) {
 func layoutStatusReport(routes []registry.Route) *status.LayoutReport {
 	pass := armedLayoutPass.Load()
 	if pass == nil {
-		return unmanagedLayoutReport(routes)
+		report := unmanagedLayoutReport(routes)
+		report.ExecSandbox = execSandboxStatusReport()
+		return report
 	}
 	mode := lastLayoutIntent()
 	if mode == "" {
@@ -212,8 +214,8 @@ func layoutStatusReport(routes []registry.Route) *status.LayoutReport {
 			}
 			// The size cell (#329, spec §5.6): the agent's own cgroupfs
 			// read against the activator's state, no root call.
-			rows[rt.Host] = status.RowLayout{Layout: string(word), Reason: reason, Note: pass.Note(rt.Host),
-				Size: rowSizeCell(sizes, rt.Host, word)}
+			size, sandbox := rowSizeCell(sizes, rt.Host, word)
+			rows[rt.Host] = status.RowLayout{Layout: string(word), Reason: reason, Note: pass.Note(rt.Host), Size: size, Sandbox: sandbox}
 		case rt.Platform && rt.Socket != "" && !rt.Hibernate:
 			rows[rt.Host] = aliasLayout(rt, liveSocket)
 		case rt.Socket != "" && !rt.Hibernate:
@@ -222,7 +224,7 @@ func layoutStatusReport(routes []registry.Route) *status.LayoutReport {
 			rows[rt.Host] = status.RowLayout{Layout: "external"}
 		}
 	}
-	return &status.LayoutReport{Mode: mode, Rows: rows, Default: def.Applied, DefaultBlocked: def.Blocked}
+	return &status.LayoutReport{Mode: mode, Rows: rows, Default: def.Applied, DefaultBlocked: def.Blocked, ExecSandbox: execSandboxStatusReport()}
 }
 
 // Copy for a platform alias's row in `carlos status --layout` (#338,

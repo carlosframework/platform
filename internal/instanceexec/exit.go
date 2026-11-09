@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/cliflag"
+	"github.com/carlosframework/platform/internal/execsandbox"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/instancefs"
 	"github.com/carlosframework/platform/internal/provision"
@@ -38,16 +39,22 @@ func RunExit(args []string) {
 		log.Print(err)
 		return
 	}
-	if err := writeExitRecord(c.runDir, c.role, c.inst, os.Getenv, time.Now()); err != nil {
+	if c.sandbox == execsandbox.EffectiveGVisor {
+		err = writeGVisorExitRecord(c, os.Getenv, time.Now())
+	} else {
+		err = writeExitRecord(c.runDir, c.role, c.inst, os.Getenv, time.Now())
+	}
+	if err != nil {
 		log.Printf("instance-exit: %v", err)
 	}
 }
 
 // exitCommand is instance-exit's command line.
 type exitCommand struct {
-	role   instancectl.Role
-	inst   string
-	runDir string
+	sandbox execsandbox.Effective
+	role    instancectl.Role
+	inst    string
+	runDir  string
 }
 
 // parseExitArgs is RunExit's flag and role parsing; its refusals carry
@@ -57,6 +64,7 @@ func parseExitArgs(args []string) (exitCommand, error) {
 	fs := flag.NewFlagSet("instance-exit", flag.ExitOnError)
 	runDir := fs.String("run-dir", provision.SocketDir, "run directory holding instances/<id>")
 	rootfs := fs.Bool("rootfs", false, "the unit is a rootfs template")
+	sandbox := fs.String("sandbox", "", "guest sandbox mode")
 	fs.Usage = cliflag.Usage(fs, "usage: carlos instance-exit [--rootfs] <run|seed|sidecar|cmd|worker|tty> <instance-id>")
 	_ = fs.Parse(args)
 	if fs.NArg() != 2 {
@@ -70,13 +78,21 @@ func parseExitArgs(args []string) (exitCommand, error) {
 	case role == instancectl.RoleWorker && !*rootfs:
 		return exitCommand{}, fmt.Errorf("instance-exit: role %q is not run, seed, sidecar or cmd (worker needs --rootfs)", fs.Arg(0))
 	}
-	return exitCommand{role: role, inst: fs.Arg(1), runDir: *runDir}, nil
+	mode, err := guestSandbox(*sandbox, *rootfs, "", role, fs.Arg(1))
+	if err != nil {
+		return exitCommand{}, fmt.Errorf("instance-exit: %w", err)
+	}
+	return exitCommand{sandbox: mode, role: role, inst: fs.Arg(1), runDir: *runDir}, nil
 }
 
 // writeExitRecord writes exit.<role>.<invocation>.json with O_EXCL into
 // <runDir>/instances/<iid>. A missing invocation id is a no-op (the
 // variables are systemd's to provide); a malformed one is an error.
 func writeExitRecord(runDir string, role instancectl.Role, inst string, env func(string) string, now time.Time) error {
+	return writeExitRecordAs(runDir, role, inst, env, now, nil)
+}
+
+func writeExitRecordAs(runDir string, role instancectl.Role, inst string, env func(string) string, now time.Time, own func(*os.File) error) error {
 	inv := env("INVOCATION_ID")
 	if inv == "" {
 		return nil
@@ -111,6 +127,12 @@ func writeExitRecord(runDir string, role instancectl.Role, inst string, env func
 			return fmt.Errorf("record for invocation %s already exists", inv)
 		}
 		return err
+	}
+	if own != nil {
+		if err := own(f); err != nil {
+			f.Close()
+			return err
+		}
 	}
 	if _, err := f.Write(raw); err != nil {
 		f.Close()

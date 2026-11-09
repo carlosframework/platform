@@ -32,6 +32,7 @@ import (
 // must be added here (and a removed one taken out) or TestUnitsEmbedComplete
 // fails, so the embed directive and the fleet's unit set can't drift apart.
 var expectedUnits = []string{
+	"carlos-runsc.service",
 	"carlos-adopt.path",
 	"carlos-adopt.service",
 	"carlos-adopt.timer",
@@ -40,6 +41,7 @@ var expectedUnits = []string{
 	"carlos-config-sync.service",
 	"carlos-dbread.socket",
 	"carlos-dbread@.service",
+	"carlos-demo-build-gvisor@.service",
 	"carlos-demo-build@.service",
 	"carlos-demo-builds.slice",
 	"carlos-demo-snapshot@.service",
@@ -50,6 +52,8 @@ var expectedUnits = []string{
 	"carlos-instance-control.service",
 	"carlos-instance-control.socket",
 	"carlos-instance-gen@.service",
+	"carlos-instance-gvisor-probe.service",
+	"carlos-instance-gvisor@.service",
 	"carlos-instance-probe.service",
 	"carlos-instance-rootfs-cmd@.service",
 	"carlos-instance-rootfs-gen@.service",

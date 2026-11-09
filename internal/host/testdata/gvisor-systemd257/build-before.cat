@@ -1,0 +1,63 @@
+# /run/systemd/system/carlos-demo-build-gvisor@.service
+[Unit]
+Description=carlos gVisor offline demo build
+BindsTo=carlos-instance-control.service
+After=carlos-instance-control.service
+[Service]
+Type=exec
+RemainAfterExit=yes
+User=root
+Group=root
+Slice=carlos-demo-builds.slice
+ExecStart=
+Restart=no
+KillMode=control-group
+RuntimeMaxSec=180
+TimeoutStopSec=5
+SendSIGKILL=yes
+OOMPolicy=kill
+MemoryMax=1107296256
+MemoryHigh=996566625
+MemorySwapMax=0
+TasksMax=192
+CPUQuota=50%
+CPUWeight=10
+UMask=0077
+StandardInput=null
+StandardOutput=null
+StandardError=null
+RuntimeDirectory=carlos-runsc
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+ReadWritePaths=/run/carlos-runsc
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+
+# /run/systemd/system/carlos-demo-build-gvisor@128b9abd4e5806edcbfd369ded6d19ab096587e3e32ddfbcf604170c4b3209a8_1.service.d/50-job.conf
+[Unit]
+BindsTo=var-lib-carlos\x2ddemo\x2dbuilds-EouavU5YBu3L_Tad7W0Zqwllh\x2dPjLd\x2d89gQXDEsyCag-1-work.mount var-lib-carlos\x2ddemo\x2dbuilds-EouavU5YBu3L_Tad7W0Zqwllh\x2dPjLd\x2d89gQXDEsyCag-1-work-cache.mount carlos-instance-control.service
+After=var-lib-carlos\x2ddemo\x2dbuilds-EouavU5YBu3L_Tad7W0Zqwllh\x2dPjLd\x2d89gQXDEsyCag-1-work.mount var-lib-carlos\x2ddemo\x2dbuilds-EouavU5YBu3L_Tad7W0Zqwllh\x2dPjLd\x2d89gQXDEsyCag-1-work-cache.mount carlos-instance-control.service
+[Service]
+StandardOutput=append:/var/lib/carlos-demo-builds/EouavU5YBu3L_Tad7W0Zqwllh-PjLd-89gQXDEsyCag/1/work/diagnostics
+StandardError=inherit
+ReadWritePaths=/var/lib/carlos-demo-builds/EouavU5YBu3L_Tad7W0Zqwllh-PjLd-89gQXDEsyCag/1/work/out /var/lib/carlos-demo-builds/EouavU5YBu3L_Tad7W0Zqwllh-PjLd-89gQXDEsyCag/1/work/tmp /var/lib/carlos-demo-builds/EouavU5YBu3L_Tad7W0Zqwllh-PjLd-89gQXDEsyCag/1/work/home /var/lib/carlos-demo-builds/EouavU5YBu3L_Tad7W0Zqwllh-PjLd-89gQXDEsyCag/1/work/cache
+ExecCondition=
+ExecStartPre=
+ExecStartPre=-/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc delete -force build-128b9abd4e5806edcbfd369ded6d19ab096587e3e32ddfbcf604170c4b3209a8_1
+ExecStart=
+ExecStart=/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc --ignore-cgroups --network=none --host-uds=create --overlay2=none run --bundle /run/carlos-control/oci/build-128b9abd4e5806edcbfd369ded6d19ab096587e3e32ddfbcf604170c4b3209a8_1 build-128b9abd4e5806edcbfd369ded6d19ab096587e3e32ddfbcf604170c4b3209a8_1
+ExecStartPost=
+ExecReload=
+ExecStop=
+ExecStopPost=
+ExecStopPost=-/opt/carlos/runsc/ef62daddb0405a6f30c3a23aea89d4c9b1f2dfe38a6bf59f8e8caad76bf1ff00/runsc --root=/run/carlos-runsc delete -force build-128b9abd4e5806edcbfd369ded6d19ab096587e3e32ddfbcf604170c4b3209a8_1

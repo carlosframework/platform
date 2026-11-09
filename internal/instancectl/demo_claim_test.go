@@ -86,7 +86,7 @@ func TestDemoClaimFreezeRecovery(t *testing.T) {
 				rt = nil
 			}
 			var stopped []string
-			s := &Server{DemoBox: true, DemoConfig: demo.Config{Account: "shop", Fleet: "demo", Domain: "example.com"}, HostDemo: func(string) (*registry.Route, error) { return rt, nil }, CgroupRoot: cg, cgroupWaitBudget: 10 * time.Millisecond, ExeRoot: t.TempDir(), DropInDir: t.TempDir()}
+			s := &Server{removeSandbox: func(string) error { return nil }, DemoBox: true, DemoConfig: demo.Config{Account: "shop", Fleet: "demo", Domain: "example.com"}, HostDemo: func(string) (*registry.Route, error) { return rt, nil }, CgroupRoot: cg, cgroupWaitBudget: 10 * time.Millisecond, ExeRoot: t.TempDir(), DropInDir: t.TempDir()}
 			if fault == "missingCgroupTree" {
 				s.CgroupRoot = filepath.Join(cg, "missing")
 			}
@@ -98,6 +98,8 @@ func TestDemoClaimFreezeRecovery(t *testing.T) {
 			}
 			s.Systemctl = func(ctx context.Context, args ...string) (string, error) {
 				switch args[0] {
+				case "list-jobs":
+					return "", nil
 				case "list-units":
 					return GenUnitName(d.Host, 6) + " loaded active running\n" + GenUnitName("sibling.example.com", 3) + " loaded active running\n", nil
 				case "stop":
@@ -107,6 +109,9 @@ func TestDemoClaimFreezeRecovery(t *testing.T) {
 					}
 					return "", nil
 				case "show":
+					if strings.Contains(strings.Join(args, " "), runProofProperties) {
+						return systemd257Stopped(args[len(args)-1]), nil
+					}
 					return "ActiveState=inactive\n", nil
 				}
 				t.Fatalf("unexpected command %v", args)

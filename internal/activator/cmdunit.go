@@ -170,7 +170,7 @@ var errNoGenEnv = errors.New("activator: the serving generation kept no launch e
 // A separate interface, like GenControl, so a Control without it still
 // satisfies Control; StartCmd asks for it only when a run names a build.
 type cmdExeStarter interface {
-	CmdExe(ctx context.Context, host string, memoryMax int64, x instancectl.StagedExe) (string, error)
+	CmdExe(ctx context.Context, host string, memoryMax int64, x instancectl.StagedExe) (instancectl.StartResponse, error)
 }
 
 var _ cmdExeStarter = (*instancectl.Client)(nil)
@@ -387,6 +387,13 @@ func (b *ExecBackend) cmdLayout(rt registry.Route) (Layout, string) {
 // nested gate, for startRootfsRun (backend_rootfs.go): its command runs in
 // the serving generation's image.
 func (b *ExecBackend) StartCmd(ctx context.Context, rt registry.Route, spec CmdSpec) (CmdUnit, error) {
+	role := instancectl.RoleCmd
+	if spec.TTY != nil {
+		role = instancectl.RoleTTY
+	}
+	if err := b.sandboxLaunch(rt, string(role), 0, true); err != nil {
+		return nil, err
+	}
 	ctx = b.admissionContext(ctx, rt)
 	if err := b.tenantStartRefusal(rt); err != nil {
 		return nil, err
@@ -402,10 +409,8 @@ func (b *ExecBackend) StartCmd(ctx context.Context, rt registry.Route, spec CmdS
 	if err := checkCmdLaunch(rt, spec); err != nil {
 		return nil, fmt.Errorf("%s: %w", rt.Host, err)
 	}
-	role := instancectl.RoleCmd
 	var tc TTYControl
 	if spec.TTY != nil {
-		role = instancectl.RoleTTY
 		var err error
 		if tc, err = b.ttyControl(); err != nil {
 			return nil, fmt.Errorf("%s: %w", rt.Host, err)
@@ -472,7 +477,7 @@ func (b *ExecBackend) StartCmd(ctx context.Context, rt registry.Route, spec CmdS
 		return fail(err)
 	}
 	memMax := b.tier(rt).MemoryMax
-	var inv string
+	var inv instancectl.StartResponse
 	switch {
 	case tc != nil && spec.serving != nil:
 		inv, err = tc.TTYExe(ctx, rt.Host, memMax, *spec.serving)
@@ -482,6 +487,9 @@ func (b *ExecBackend) StartCmd(ctx context.Context, rt registry.Route, spec CmdS
 		inv, err = exeStart.CmdExe(ctx, rt.Host, memMax, *spec.serving)
 	default:
 		inv, err = b.Control.Cmd(ctx, rt.Host, memMax)
+	}
+	if err == nil {
+		err = instancectl.ValidateStartIdentity(inv, b.SandboxEffective, rt.Host, role, 0, false, "")
 	}
 	if err != nil {
 		// The request may have reached systemd before it failed (a timeout,
@@ -495,7 +503,7 @@ func (b *ExecBackend) StartCmd(ctx context.Context, rt registry.Route, spec CmdS
 		what = "session"
 	}
 	log.Printf("activator: %s: started %s for %s %s", rt.Host, instancectl.UnitName(role, rt.Host), what, spec.RunID)
-	return &cmdUnit{b: b, rt: rt, role: role, inv: inv, io: ios}, nil
+	return &cmdUnit{b: b, rt: rt, role: role, inv: inv.InvocationID, unit: inv.Unit, io: ios}, nil
 }
 
 // cmdUnit is a started one-shot unit of role: a run's cmd unit, or a
@@ -505,6 +513,7 @@ type cmdUnit struct {
 	rt     registry.Route
 	role   instancectl.Role // RoleCmd or RoleTTY
 	inv    string
+	unit   string
 	io     oneShotIO
 	mu     sync.Mutex // serialises StopAndSettle's attempts
 	proven bool       // an attempt succeeded; under mu
@@ -529,7 +538,7 @@ func (u *cmdUnit) Terminal() Terminal {
 func (u *cmdUnit) Poll(ctx context.Context) (instancectl.CmdStatus, error) {
 	switch u.role {
 	case instancectl.RoleCmd:
-		if u.rt.Runtime == registry.RuntimeRootfsV1 {
+		if u.unit != "" && instancectl.IsRootfsUnit(u.unit) || u.unit == "" && u.rt.Rootfs() {
 			rc, err := u.b.rootfsControl()
 			if err != nil {
 				return instancectl.CmdStatus{}, fmt.Errorf("%s: %w", u.rt.Host, err)
@@ -542,7 +551,7 @@ func (u *cmdUnit) Poll(ctx context.Context) (instancectl.CmdStatus, error) {
 		if err != nil {
 			return instancectl.CmdStatus{}, fmt.Errorf("%s: %w", u.rt.Host, err)
 		}
-		if u.rt.Runtime == registry.RuntimeRootfsV1 {
+		if u.unit != "" && instancectl.IsRootfsUnit(u.unit) || u.unit == "" && u.rt.Rootfs() {
 			return tc.TTYStatusRootfs(ctx, u.rt.Host, u.inv)
 		}
 		return tc.TTYStatus(ctx, u.rt.Host, u.inv)
@@ -567,10 +576,22 @@ func (u *cmdUnit) StopAndSettle(ctx context.Context) error {
 		return fmt.Errorf("%s: role %q is no one-shot unit", u.rt.Host, u.role)
 	}
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), instancectl.DeadlineControl)
-	stopErr := u.b.stopRole(sctx, u.rt, u.role, 0)
+	rt := u.rt
+	if u.unit != "" {
+		rt.Runtime = ""
+		if instancectl.IsRootfsUnit(u.unit) {
+			rt.Runtime = registry.RuntimeRootfsV1
+		}
+	}
+	stopErr := u.b.stopRole(sctx, rt, u.role, 0)
 	cancel()
 	wctx, wcancel := context.WithTimeout(context.WithoutCancel(ctx), actStopTimeout)
-	emptyErr := u.b.waitRoleCgroupEmpty(wctx, u.rt, u.role)
+	var emptyErr error
+	if u.unit != "" {
+		emptyErr = u.b.waitUnitCgroupEmpty(wctx, rt, u.unit)
+	} else {
+		emptyErr = u.b.waitRoleCgroupEmpty(wctx, u.rt, u.role)
+	}
 	wcancel()
 	if err := errors.Join(stopErr, emptyErr); err != nil {
 		return err

@@ -2074,7 +2074,7 @@ func TestRootfsVerbsAnswer503UnderClaimControl(t *testing.T) {
 		t.Errorf("GET /cmd under claim control answered %d", status)
 	}
 	// /ready/rootfs is not claim-aware, like /ready.
-	if status := f.get(t, RootfsReadyPath, nil, nil); status != 204 {
+	if status := f.get(t, RootfsReadyPath, nil, nil); status != 200 {
 		t.Errorf("GET %s under claim control answered %d", RootfsReadyPath, status)
 	}
 	f.ctl.mustNotHaveCall(t, "start ")
@@ -2091,15 +2091,15 @@ func TestClientRootfsVerbsReachTheRealParser(t *testing.T) {
 	c := f.client(t)
 	ctx := context.Background()
 	inv, err := c.StartRootfs(ctx, f.host, 0, cgroup.TierChildren.MemoryMax, f.img(release.ProcessWeb))
-	if err != nil || len(inv) != 32 {
+	if err != nil || len(inv.InvocationID) != 32 {
 		t.Fatalf("StartRootfs: %q %v", inv, err)
 	}
 	f.ctl.mustHaveCall(t, "start "+RootfsUnitName(RoleRun, f.host))
-	if inv, err := c.StartRootfs(ctx, f.host, 3, cgroup.TierChildren.MemoryMax, f.img(release.ProcessWeb)); err != nil || len(inv) != 32 {
+	if inv, err := c.StartRootfs(ctx, f.host, 3, cgroup.TierChildren.MemoryMax, f.img(release.ProcessWeb)); err != nil || len(inv.InvocationID) != 32 {
 		t.Fatalf("StartRootfs gen 3: %q %v", inv, err)
 	}
 	f.ctl.mustHaveCall(t, "start "+RootfsGenUnitName(f.host, 3))
-	if inv, err := c.StartRootfsWorker(ctx, f.host, "jobs", cgroup.TierChildren.MemoryMax, f.img("jobs")); err != nil || len(inv) != 32 {
+	if inv, err := c.StartRootfsWorker(ctx, f.host, "jobs", cgroup.TierChildren.MemoryMax, f.img("jobs")); err != nil || len(inv.InvocationID) != 32 {
 		t.Fatalf("StartRootfsWorker: %q %v", inv, err)
 	}
 	f.ctl.mustHaveCall(t, "start "+WorkerUnitName(f.host, "jobs"))
@@ -2115,14 +2115,14 @@ func TestClientRootfsVerbsReachTheRealParser(t *testing.T) {
 		f.ctl.mustHaveCall(t, "stop "+c2.unit)
 	}
 	inv, err = c.CmdRootfs(ctx, f.host, cgroup.TierChildren.MemoryMax, StagedImage{Path: f.imagePath, Version: rootfsVer, Digest: f.digest, Argv: []string{"bin/rails", "db:migrate:status"}})
-	if err != nil || len(inv) != 32 {
+	if err != nil || len(inv.InvocationID) != 32 {
 		t.Fatalf("CmdRootfs: %q %v", inv, err)
 	}
-	f.ctl.set("show -p InvocationID,ActiveState,SubState,Result,ExecMainStatus,ExecMainCode "+RootfsUnitName(RoleCmd, f.host), "InvocationID="+inv+"\nActiveState=inactive\nSubState=dead\nResult=success\nExecMainStatus=0\nExecMainCode=exited\n")
-	if st, err := c.CmdStatusRootfs(ctx, f.host, inv); err != nil || st.State != CmdDone {
+	f.ctl.set("show -p InvocationID,ActiveState,SubState,Result,ExecMainStatus,ExecMainCode "+RootfsUnitName(RoleCmd, f.host), "InvocationID="+inv.InvocationID+"\nActiveState=inactive\nSubState=dead\nResult=success\nExecMainStatus=0\nExecMainCode=exited\n")
+	if st, err := c.CmdStatusRootfs(ctx, f.host, inv.InvocationID); err != nil || st.State != CmdDone {
 		t.Errorf("CmdStatusRootfs = %+v, %v", st, err)
 	}
-	if st, err := c.CmdStatus(ctx, f.host, inv); err != nil || st.State != CmdGone {
+	if st, err := c.CmdStatus(ctx, f.host, inv.InvocationID); err != nil || st.State != CmdGone {
 		t.Errorf("CmdStatus (the binary unit) = %+v, %v, want gone", st, err)
 	}
 	// Preflight 1.8: root's 403 is ErrStagedImage on the three launch verbs.
@@ -3275,7 +3275,7 @@ func TestClientTTYRootfsReachesTheRealParser(t *testing.T) {
 	ctx := context.Background()
 	img := f.img(release.ProcessConsole)
 	inv, err := c.TTYRootfs(ctx, f.host, cgroup.TierChildren.MemoryMax, img)
-	if err != nil || len(inv) != 32 {
+	if err != nil || len(inv.InvocationID) != 32 {
 		t.Fatalf("TTYRootfs: %q %v", inv, err)
 	}
 	f.ctl.mustHaveCall(t, "start --no-block "+RootfsUnitName(RoleTTY, f.host))
@@ -3283,7 +3283,7 @@ func TestClientTTYRootfsReachesTheRealParser(t *testing.T) {
 		t.Fatalf("StopRootfs(tty): %v", err)
 	}
 	f.ctl.mustHaveCall(t, "stop "+RootfsUnitName(RoleTTY, f.host))
-	if inv, err := c.TTYRootfs(ctx, f.host, cgroup.TierChildren.MemoryMax, StagedImage{Path: f.imagePath, Version: rootfsVer, Digest: f.digest, Argv: []string{"bin/rails", "console"}}); err != nil || len(inv) != 32 {
+	if inv, err := c.TTYRootfs(ctx, f.host, cgroup.TierChildren.MemoryMax, StagedImage{Path: f.imagePath, Version: rootfsVer, Digest: f.digest, Argv: []string{"bin/rails", "console"}}); err != nil || len(inv.InvocationID) != 32 {
 		t.Fatalf("TTYRootfs argv: %q %v", inv, err)
 	}
 	if err := c.StopRootfs(ctx, f.host, RoleTTY, 0, "", false); err != nil {
