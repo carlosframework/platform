@@ -16,3 +16,6 @@ func SetFreshPassMax(n int) (restore func()) {
 // PublicNameserver is publicNameserver, the fresh lookup's destination
 // policy.
 var PublicNameserver = publicNameserver
+
+// RegistrableDomain is registrableDomain, where the fresh walk starts.
+var RegistrableDomain = registrableDomain

@@ -17,18 +17,22 @@ import (
 
 // FreshResolver answers "what does this hostname resolve to right now"
 // without any cache in the way (#724). It finds the zone that holds the
-// name, asks that zone's own nameservers, and trusts only an authoritative
-// reply to the exact question it sent. Config.ResolveFresh is its Resolve.
+// name by asking authoritative servers top-down from the name's registrable
+// domain, asks that zone's own nameservers, and trusts only an
+// authoritative reply to the exact question it sent. Config.ResolveFresh is
+// its Resolve and Config.FreshForget its Forget.
 //
 // Why not just skip the box's cache: systemd-resolved is not the only
 // cache between us and the customer's zone. The upstream (VPC) resolver
 // behind it may hold a "no such name" for the same SOA minimum. Asking the
 // zone's own nameservers is the one answer no cache can hold back.
 //
-// The cached resolver (LookupNS, LookupHost) is still used for the names
-// around the answer that we are not waiting on: the zone's NS set, the
-// nameservers' own addresses, and a CNAME target outside the zone (in
-// practice the deployment's own edge name).
+// The cached resolver is still used, only for names that exist whatever
+// the customer has done yet: the registrable domain's NS set (LookupNS),
+// nameserver host addresses and a CNAME target outside the zone (in
+// practice the deployment's own edge name) (LookupHost). It is never asked
+// about the name or any label between it and the registrable domain; see
+// resolve.
 //
 // The nameservers are named by tenant DNS, so their addresses are tenant
 // input: every one passes publicNameserver before a socket is opened, and
@@ -37,10 +41,6 @@ import (
 type FreshResolver struct {
 	LookupNS   func(ctx context.Context, name string) ([]*net.NS, error)
 	LookupHost func(ctx context.Context, host string) ([]string, error)
-	// LookupCNAME is the cached resolver's canonical name, used only to
-	// skip a level that is an alias; nil skips that shortcut (verifyZone
-	// still refuses a wrong zone).
-	LookupCNAME func(ctx context.Context, host string) (string, error)
 	// Dial opens the UDP socket to a nameserver that has already passed
 	// publicNameserver; nil is a net.Dialer. A seam for tests, which point
 	// a public test address at a loopback server.
@@ -48,12 +48,13 @@ type FreshResolver struct {
 	// Timeout bounds one whole Resolve; 0 is 4 s: two silent servers at
 	// AttemptTimeout each, then a verified zone's two queries.
 	Timeout time.Duration
-	// AttemptTimeout bounds one nameserver inside it; 0 is 1 s, so a
-	// silent server leaves time for the next.
+	// AttemptTimeout bounds one exchange with one nameserver inside it; 0
+	// is 1 s, so a silent server leaves time for the next.
 	AttemptTimeout time.Duration
 	// Backoff is how long a name whose lookup FAILED is answered with the
 	// failure again without asking anyone; 0 is 30 minutes. A dead or lame
-	// nameserver would otherwise cost a full Timeout on every pass.
+	// nameserver would otherwise cost a full Timeout on every pass. Forget
+	// ends it early.
 	Backoff time.Duration
 	// Now is the clock seam; nil is time.Now.
 	Now func() time.Time
@@ -158,124 +159,138 @@ func (r *FreshResolver) Resolve(host string) ([]string, error) {
 	return ips, err
 }
 
+// Forget ends host's failure backoff, so the next Resolve asks again.
+// Section 4 calls it when a name it looked at fresh before publication is
+// published by any path: a failure recorded while the name was unpublished
+// must never stop the look that keeps it published (Astra R2 on #724).
+func (r *FreshResolver) Forget(host string) {
+	name := strings.ToLower(strings.TrimSuffix(host, "."))
+	r.mu.Lock()
+	delete(r.failedAt, name)
+	r.mu.Unlock()
+}
+
 func isNotFound(err error) bool {
 	var dnsErr *net.DNSError
 	return errors.As(err, &dnsErr) && dnsErr.IsNotFound
 }
 
-// resolve finds the zone that holds name WITHOUT the cached resolver ever
-// hearing about a level that may not exist yet, and asks that zone's
-// nameservers until one gives a definitive authoritative answer (the
-// addresses, or "no such name"). In order:
+// registrableDomain is name's ICANN registrable domain: the one label of
+// name below its ICANN public suffix (example.com for shop.eu.example.com,
+// github.io for shop.api.eu.github.io, shop.co.uk for itself). Private
+// public-suffix entries (eu.github.io's own rules) and wildcard rules are
+// climbed past until an ICANN entry is found: a private or wildcard
+// boundary does not prove the label below it exists, while a customer must
+// have registered the ICANN registrable domain for the name to resolve at
+// all. With no ICANN entry (an unlisted TLD) it is the last two labels.
+// false when name is itself a public suffix.
+func registrableDomain(name string) (string, bool) {
+	suffix := ""
+	for x := name; ; {
+		ps, icann := publicsuffix.PublicSuffix(x)
+		if icann {
+			suffix = ps
+			break
+		}
+		i := strings.Index(ps, ".")
+		if i < 0 {
+			break
+		}
+		x = ps[i+1:]
+	}
+	if suffix == "" {
+		labels := strings.Split(name, ".")
+		return strings.Join(labels[len(labels)-2:], "."), true
+	}
+	rest, ok := strings.CutSuffix(name, "."+suffix)
+	if !ok {
+		return "", false
+	}
+	return rest[strings.LastIndex(rest, ".")+1:] + "." + suffix, true
+}
+
+// resolve finds the zone that holds name and asks it, top-down from the
+// registrable domain, without the cached resolver ever hearing about the
+// name or any label between it and the registrable domain:
 //
-//  1. the name's registrable domain (example.com for shop.eu.example.com),
-//     when it is neither the name nor its immediate parent;
-//  2. the zones above name, nearest first, skipping the level step 1
-//     tried, and stopping below the top level (a TLD's servers only refer
-//     back down);
-//  3. the name ITSELF, last, only when nothing above gave a definitive
-//     answer.
+//  1. zone = registrableDomain(name). Its NS set comes from the cached
+//     LookupNS: the domain is registered, so the answer is positive and
+//     primes nothing. This is the ONLY cached NS (or any) query on the
+//     name's path.
+//  2. Each of up to freshMaxServers public addresses of the zone's servers
+//     is verified to hold zone (verifyZone: an authoritative SOA owned by
+//     exactly zone) and then asked for name (ask).
+//  3. A definitive answer (addresses, or an authoritative not-found) ends
+//     the lookup. A REFERRAL (no authority, NS records whose owner is
+//     strictly below zone and at or above name) is followed: the owner
+//     becomes zone, its servers come from the referral (glue only for
+//     nameservers inside the child zone, the cached LookupHost for the
+//     rest), and step 2 runs again, verifying the child before trusting
+//     it. At most freshMaxZones referrals. Anything else from a server
+//     (an error, a referral off the path, an unverified zone) moves on to
+//     the next server, and when none is left the lookup fails.
 //
 // Why: the cached resolver (systemd-resolved, then the VPC resolver) caches
 // a "no such name" for a NAME, whatever type was asked (RFC 2308 section
 // 5), for the zone's SOA minimum, and a resolver doing NXDOMAIN cuts (RFC
 // 8020) denies every name below it too. A customer attaches a hostname
-// before adding its record, so a cached LookupCNAME or LookupNS on the
-// name, or on a label between it and the registrable domain that does not
-// exist (eu.example.com), would plant exactly that negative entry, and the
-// cert issuer reading the same caches would wait it out. The registrable
-// domain exists before anyone can attach a name under it, so asking the
-// cache for its NS set primes nothing.
+// before adding its record, so a cached query for the name, or for a label
+// on the way to it that does not exist (eu.example.com), would plant
+// exactly that negative entry, and the cert issuer reading the same caches
+// would wait it out. Discovering the zone from authoritative servers
+// needs no such query. The remaining ways a name gets a cached query are
+// outside this function: section 4's cached fallback after a fresh failure
+// and for names past the per-pass budget.
 //
-// The guarantee, precisely: for a name under a registrable domain whose
-// servers answer it definitively, no cached query carries the name or any
-// label between it and the registrable domain. What can still prime: a
-// delegated child zone under the registrable domain (its referral sends the
-// walk through the intermediate labels, one of which may not exist),
-// parents whose servers do not answer (the walk then reaches the name
-// itself), and, in section 4, names past the per-pass budget, which get the
-// cached look. The name-itself attempt covers a name that is its own zone
-// (an apex, or a delegated sub-zone whose parent only refers down); such a
-// name exists before anyone attaches it. freshMaxZones bounds step 2 only:
-// steps 1 and 3 each have their own allowance, and step 3 gets its turn
-// unless the overall deadline (Timeout) has already expired.
+// Cost, worst case: 1 + freshMaxZones zones, each up to freshMaxServers
+// servers, each an SOA and an A exchange: 16 authoritative exchanges, all
+// inside Timeout (each also inside AttemptTimeout). Cached: one LookupNS,
+// LookupHost for nameserver hosts until freshMaxServers IPv4 addresses are
+// found per zone, and at most one LookupHost for an out-of-zone CNAME
+// target.
 //
-// A zone is only used once it is VERIFIED: the server about to be asked
-// answers, with authority, an SOA record owned by exactly that name. The
-// cached LookupNS cannot be trusted to name the zone on its own, because an
-// NS query follows a CNAME and Go drops the owner of the records it returns:
-// a cached "shop.example.com CNAME old-provider.net" hands back
-// old-provider.net's servers as if they were shop.example.com's. Verifying
-// at the server keeps every fresh answer, and the in-zone test on a CNAME
-// target, tied to the zone that really holds the name. A level the cached
-// resolver already knows to be an alias is skipped without asking anyone,
-// since a CNAME cannot sit at a zone apex.
+// Verification is what makes a referral or an NS set safe to follow: a
+// server only answers once it has shown, with authority, an SOA owned by
+// exactly the zone it was found for, so a lame or hostile server for some
+// other zone cannot supply the answer, and the in-zone test on a CNAME
+// target is tied to the zone that really holds the name.
 func (r *FreshResolver) resolve(ctx context.Context, name string) ([]string, error) {
-	last := fmt.Errorf("%w: no zone found for %s", errNoAuthority, name)
-	// try asks one level; stop is true at a definitive answer or once the
-	// deadline has passed.
-	try := func(zone string, zones *int) (stop bool, ips []string, err error) {
-		ips, err = r.tryZone(ctx, name, zone, zones)
-		if err == nil || isNotFound(err) {
-			return true, ips, err
-		}
-		if !errors.Is(err, errNotAZone) {
-			last = err
-		}
-		return ctx.Err() != nil, nil, last
-	}
-	parent := name[strings.Index(name, ".")+1:]
-	registrable, err := publicsuffix.EffectiveTLDPlusOne(name)
-	if err != nil || registrable == name || registrable == parent {
-		registrable = ""
-	}
-	if registrable != "" {
-		if stop, ips, err := try(registrable, new(int)); stop {
-			return ips, err
-		}
-	}
-	zones := 0
-	for zone := parent; strings.Contains(zone, ".") && zones < freshMaxZones; zone = zone[strings.Index(zone, ".")+1:] {
-		if zone == registrable {
-			continue
-		}
-		if stop, ips, err := try(zone, &zones); stop {
-			return ips, err
-		}
-	}
-	// Nothing above gave a definitive answer. Now the name itself, with
-	// its own allowance outside freshMaxZones.
-	_, ips, err := try(name, new(int))
-	return ips, err
-}
-
-// errNotAZone is a level tryZone skipped without asking anyone: a cached
-// alias, or no NS set.
-var errNotAZone = errors.New("fresh dns: not a zone")
-
-// tryZone asks zone's nameservers about name and returns the first
-// definitive answer (addresses, or an authoritative not-found), else the
-// last failure, or errNotAZone for a level that is not a zone. *zones
-// counts the levels that had an NS set.
-func (r *FreshResolver) tryZone(ctx context.Context, name, zone string, zones *int) ([]string, error) {
-	if r.aliased(ctx, zone) {
-		return nil, errNotAZone
+	zone, ok := registrableDomain(name)
+	if !ok {
+		return nil, fmt.Errorf("%w: %s is a public suffix", errNoAuthority, name)
 	}
 	nss, err := r.LookupNS(ctx, zone)
 	if err != nil || len(nss) == 0 {
-		return nil, errNotAZone
+		return nil, fmt.Errorf("%w: no NS set for %s", errNoAuthority, zone)
 	}
-	*zones++
-	servers := r.nameserverAddrs(ctx, nss)
-	if len(servers) == 0 {
-		return nil, fmt.Errorf("%w: no public address for any nameserver of %s", errNoAuthority, zone)
+	hosts := make([]string, len(nss))
+	for i, ns := range nss {
+		hosts[i] = ns.Host
 	}
-	var last error
+	servers := r.serverAddrs(ctx, zone, hosts, nil)
+	for referrals := 0; ; referrals++ {
+		ips, ref, err := r.askZone(ctx, servers, name, zone)
+		if ref == nil {
+			return ips, err
+		}
+		if referrals >= freshMaxZones {
+			return nil, fmt.Errorf("%w: delegation to %s is more than %d levels below the registrable domain", errNoAuthority, name, freshMaxZones)
+		}
+		zone = ref.zone
+		servers = r.serverAddrs(ctx, zone, ref.hosts, ref.glue)
+	}
+}
+
+// askZone asks servers, which the caller found for zone, about name, one
+// at a time: each is verified to hold zone first. It returns the first
+// definitive answer or valid referral, else the last failure.
+func (r *FreshResolver) askZone(ctx context.Context, servers []netip.AddrPort, name, zone string) ([]string, *referral, error) {
+	var last error = fmt.Errorf("%w: no public address for any nameserver of %s", errNoAuthority, zone)
 	for _, s := range servers {
 		if last = r.verifyZone(ctx, s, zone); last == nil {
-			ips, err := r.ask(ctx, s, name, zone)
-			if err == nil || isNotFound(err) {
-				return ips, err
+			ips, ref, err := r.ask(ctx, s, name, zone)
+			if ref != nil || err == nil || isNotFound(err) {
+				return ips, ref, err
 			}
 			last = err
 		}
@@ -283,36 +298,44 @@ func (r *FreshResolver) tryZone(ctx context.Context, name, zone string, zones *i
 			break
 		}
 	}
-	return nil, last
+	return nil, nil, last
 }
 
-// aliased reports whether the cached resolver says zone is a CNAME to some
-// other name. Only a definite answer counts; a failed lookup is not one.
-func (r *FreshResolver) aliased(ctx context.Context, zone string) bool {
-	if r.LookupCNAME == nil {
-		return false
-	}
-	canon, err := r.LookupCNAME(ctx, zone)
-	if err != nil || canon == "" {
-		return false
-	}
-	return !strings.EqualFold(strings.TrimSuffix(canon, "."), zone)
+// referral is a server's "ask the child zone": the child's apex, its NS
+// hosts, and glue addresses for the hosts inside it.
+type referral struct {
+	zone  string
+	hosts []string
+	glue  map[string][]netip.Addr
 }
 
-// nameserverAddrs resolves the NS hosts (in random order) through the
-// cached resolver and keeps up to freshMaxServers addresses that pass
-// publicNameserver, IPv4 first: a box without a working IPv6 route would
-// otherwise spend its attempts on silence.
-func (r *FreshResolver) nameserverAddrs(ctx context.Context, nss []*net.NS) []netip.AddrPort {
+// serverAddrs resolves zone's NS hosts (in random order) and keeps up to
+// freshMaxServers addresses that pass publicNameserver, IPv4 first: a box
+// without a working IPv6 route would otherwise spend its attempts on
+// silence. For a referred zone (glue non-nil) a host inside the zone is
+// taken from glue only, never the cache: the cache would be asked about a
+// name below the registrable domain. Other hosts go to the cached
+// LookupHost.
+func (r *FreshResolver) serverAddrs(ctx context.Context, zone string, hosts []string, glue map[string][]netip.Addr) []netip.AddrPort {
 	var v4, v6 []netip.AddrPort
-	for _, i := range rand.Perm(len(nss)) {
-		addrs, err := r.LookupHost(ctx, nss[i].Host)
-		if err != nil {
-			continue
+	for _, i := range rand.Perm(len(hosts)) {
+		host := strings.ToLower(strings.TrimSuffix(hosts[i], "."))
+		var addrs []netip.Addr
+		if glue != nil && (host == zone || strings.HasSuffix(host, "."+zone)) {
+			addrs = glue[host]
+		} else {
+			found, err := r.LookupHost(ctx, host)
+			if err != nil {
+				continue
+			}
+			for _, a := range found {
+				if ip, err := netip.ParseAddr(a); err == nil {
+					addrs = append(addrs, ip)
+				}
+			}
 		}
-		for _, a := range addrs {
-			ip, err := netip.ParseAddr(a)
-			if err != nil || !publicNameserver(ip) {
+		for _, ip := range addrs {
+			if !publicNameserver(ip) {
 				continue
 			}
 			ap := netip.AddrPortFrom(ip.Unmap(), 53)
@@ -367,10 +390,25 @@ func publicNameserver(ip netip.Addr) bool {
 	return true
 }
 
-// exchange sends one non-recursive IN query of type qtype for name to
-// server and returns the reply to exactly that question, which must carry
-// authority and not be truncated. The RCODE is the caller's to read.
+// exchange is query for a reply that must carry authority and not be
+// truncated. The RCODE is the caller's to read.
 func (r *FreshResolver) exchange(ctx context.Context, server netip.AddrPort, name string, qtype dnsmessage.Type) (*dnsmessage.Message, error) {
+	reply, err := r.query(ctx, server, name, qtype)
+	if err != nil {
+		return nil, err
+	}
+	if !reply.Authoritative {
+		return nil, fmt.Errorf("%w: %s is not authoritative for %s", errNoAuthority, server, name)
+	}
+	if reply.Truncated {
+		return nil, fmt.Errorf("%w: truncated reply from %s", errNoAuthority, server)
+	}
+	return reply, nil
+}
+
+// query sends one non-recursive IN query of type qtype for name to server
+// and returns the reply to exactly that question, whatever its flags.
+func (r *FreshResolver) query(ctx context.Context, server netip.AddrPort, name string, qtype dnsmessage.Type) (*dnsmessage.Message, error) {
 	if !publicNameserver(server.Addr()) {
 		return nil, fmt.Errorf("%w: refusing non-public nameserver %s", errNoAuthority, server)
 	}
@@ -423,12 +461,6 @@ func (r *FreshResolver) exchange(ctx context.Context, server netip.AddrPort, nam
 		}
 		// Not the reply to this question; keep reading until the deadline.
 	}
-	if !reply.Authoritative {
-		return nil, fmt.Errorf("%w: %s is not authoritative for %s", errNoAuthority, server, name)
-	}
-	if reply.Truncated {
-		return nil, fmt.Errorf("%w: truncated reply from %s", errNoAuthority, server)
-	}
 	return &reply, nil
 }
 
@@ -453,16 +485,80 @@ func (r *FreshResolver) verifyZone(ctx context.Context, server netip.AddrPort, z
 }
 
 // ask sends one non-recursive IN A query for name to server, which
-// verifyZone has shown holds zone, and reads the answer. A CNAME chain in
-// the reply is followed; if it ends outside zone with no address in the
-// reply, the target goes to the cached LookupHost. A chain that loops, runs
-// past freshMaxCNAMEs, or ends inside zone with no address is not an
-// answer.
-func (r *FreshResolver) ask(ctx context.Context, server netip.AddrPort, name, zone string) ([]string, error) {
-	reply, err := r.exchange(ctx, server, name, dnsmessage.TypeA)
+// verifyZone has shown holds zone, and reads the answer. A reply without
+// authority is only usable as a referral down the name's path (see
+// referralFrom). A CNAME chain in an authoritative reply is followed; if it
+// ends outside zone with no address in the reply, the target goes to the
+// cached LookupHost. A chain that loops, runs past freshMaxCNAMEs, or ends
+// inside zone with no address is not an answer.
+func (r *FreshResolver) ask(ctx context.Context, server netip.AddrPort, name, zone string) ([]string, *referral, error) {
+	reply, err := r.query(ctx, server, name, dnsmessage.TypeA)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	if reply.Truncated {
+		return nil, nil, fmt.Errorf("%w: truncated reply from %s", errNoAuthority, server)
+	}
+	if !reply.Authoritative {
+		ref, err := referralFrom(reply, name, zone)
+		if err != nil {
+			return nil, nil, fmt.Errorf("%w (from %s)", err, server)
+		}
+		return nil, ref, nil
+	}
+	ips, err := r.answer(ctx, reply, server, name, zone)
+	return ips, nil, err
+}
+
+// referralFrom reads a non-authoritative reply as a delegation. It must
+// carry no answer and only NS records, all owned by one child zone that is
+// strictly below zone and at or above name: a referral sideways, upward or
+// to itself (a loop) is refused. Glue is kept only for NS hosts inside the
+// child.
+func referralFrom(reply *dnsmessage.Message, name, zone string) (*referral, error) {
+	if reply.RCode != dnsmessage.RCodeSuccess || len(reply.Answers) != 0 {
+		return nil, fmt.Errorf("%w: no authority for %s", errNoAuthority, name)
+	}
+	ref := &referral{glue: map[string][]netip.Addr{}}
+	for _, rr := range reply.Authorities {
+		ns, ok := rr.Body.(*dnsmessage.NSResource)
+		if !ok || rr.Header.Class != dnsmessage.ClassINET {
+			continue
+		}
+		owner := strings.ToLower(strings.TrimSuffix(rr.Header.Name.String(), "."))
+		if ref.zone == "" {
+			ref.zone = owner
+		} else if owner != ref.zone {
+			return nil, fmt.Errorf("%w: referral for %s names more than one zone", errNoAuthority, name)
+		}
+		ref.hosts = append(ref.hosts, strings.ToLower(strings.TrimSuffix(ns.NS.String(), ".")))
+	}
+	if ref.zone == "" {
+		return nil, fmt.Errorf("%w: no authority and no referral for %s", errNoAuthority, name)
+	}
+	if !strings.HasSuffix(ref.zone, "."+zone) || (ref.zone != name && !strings.HasSuffix(name, "."+ref.zone)) {
+		return nil, fmt.Errorf("%w: referral to %s is not between %s and %s", errNoAuthority, ref.zone, zone, name)
+	}
+	for _, rr := range reply.Additionals {
+		if rr.Header.Class != dnsmessage.ClassINET {
+			continue
+		}
+		owner := strings.ToLower(strings.TrimSuffix(rr.Header.Name.String(), "."))
+		if owner != ref.zone && !strings.HasSuffix(owner, "."+ref.zone) {
+			continue
+		}
+		switch b := rr.Body.(type) {
+		case *dnsmessage.AResource:
+			ref.glue[owner] = append(ref.glue[owner], netip.AddrFrom4(b.A))
+		case *dnsmessage.AAAAResource:
+			ref.glue[owner] = append(ref.glue[owner], netip.AddrFrom16(b.AAAA))
+		}
+	}
+	return ref, nil
+}
+
+// answer reads an authoritative reply to name's A query from server.
+func (r *FreshResolver) answer(ctx context.Context, reply *dnsmessage.Message, server netip.AddrPort, name, zone string) ([]string, error) {
 	fqdn := name + "."
 	switch reply.RCode {
 	case dnsmessage.RCodeSuccess:

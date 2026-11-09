@@ -5,8 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/net/dns/dnsmessage"
 
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/registry"
@@ -520,5 +523,105 @@ func TestStampHealthUpgradesBeforeFreshFirst(t *testing.T) {
 				t.Fatalf("pass %d: %s = %q with %d cached queries, want %q with %d", pass, n, got, asked[n], want, cached)
 			}
 		}
+	}
+}
+
+// realFresh is one FreshResolver kept across passes, as in production,
+// for example.com served by a fake authority whose A answers can be
+// switched off (silent) and on (pointing here). cached is what the box's
+// cached resolver says about shop.example.com.
+type realFresh struct {
+	fa     *fakeAuthority
+	live   *atomic.Bool
+	cached *func(string) ([]string, error)
+	now    *time.Time
+	cfg    domains.Config
+}
+
+func newRealFresh(t *testing.T) *realFresh {
+	t.Helper()
+	live := &atomic.Bool{}
+	fa := startAuthority(t, "example.com", func(_ dnsmessage.Question, r *dnsmessage.Message) bool {
+		if !live.Load() {
+			return false
+		}
+		r.Authoritative = true
+		r.Answers = []dnsmessage.Resource{aRecord("shop.example.com.", edgeIP)}
+		return true
+	})
+	rf := &realFresh{fa: fa, live: live, now: clock()}
+	cached := nxdomain
+	rf.cached = &cached
+	fresh := oneZone(fa).resolver(rf.now)
+	rf.cfg = domains.Config{
+		AppsDomain: "oncarlos.test",
+		EdgeIPs:    func() []string { return []string{edgeIP} },
+		Resolve: func(h string) ([]string, error) {
+			if h == "shop.example.com" {
+				return (*rf.cached)(h)
+			}
+			return pointingAt(h)
+		},
+		ResolveFresh: fresh.Resolve,
+		FreshForget:  fresh.Forget,
+		Now:          func() time.Time { return *rf.now },
+	}
+	return rf
+}
+
+func (rf *realFresh) pass(t *testing.T, reg *registry.Registry, live bool, cached func(string) ([]string, error)) {
+	t.Helper()
+	rf.live.Store(live)
+	*rf.cached = cached
+	if err := domains.StampHealth(context.Background(), reg, rf.cfg, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// INVARIANT GUARD (Astra R2 P1-1 on #724): a fresh failure recorded while
+// a name was unpublished never suppresses a look after it is published.
+// Pass A: the new name's fresh look fails (silent zone, backoff recorded)
+// and the cache says pointing, so it is published. Pass B, inside the
+// backoff: the cache has gone negative while the record still points
+// here. The upgrade look must really be sent, and the name stays
+// published.
+func TestStampHealthPublicationClearsAnOnboardingBackoff(t *testing.T) {
+	rf := newRealFresh(t)
+	reg := regWithAlias(t, "shop.example.com")
+	rf.pass(t, reg, false, pointingAt)
+	if got := aliasStatus(t, reg, "shop.example.com"); got != "pointing" {
+		t.Fatalf("pass A: alias = %q, want pointing from the cached fallback", got)
+	}
+	sent := rf.fa.queries.Load()
+	*rf.now = rf.now.Add(10 * time.Minute)
+	rf.pass(t, reg, true, nxdomain)
+	if rf.fa.queries.Load() == sent {
+		t.Fatal("pass B: the upgrade look was suppressed by the onboarding failure's backoff")
+	}
+	if got := aliasStatus(t, reg, "shop.example.com"); got != "pointing" {
+		t.Fatalf("pass B: alias = %q, want pointing (unpublished by a stale backoff)", got)
+	}
+}
+
+// Control: a failure incurred while the name is published still backs off.
+// The published name's upgrade look fails (pass A, cache negative: the
+// record was really removed, so it stamps ""); inside the backoff no look
+// is sent, however the authority answers now.
+func TestStampHealthPublishedFailureStillBacksOff(t *testing.T) {
+	rf := newRealFresh(t)
+	reg := regWithAlias(t, "shop.example.com")
+	stampAlias(t, reg, "shop.example.com", "pointing")
+	rf.pass(t, reg, false, nxdomain)
+	if got := aliasStatus(t, reg, "shop.example.com"); got != "" {
+		t.Fatalf("pass A: alias = %q, want \"\" (cached removal stands)", got)
+	}
+	sent := rf.fa.queries.Load()
+	if sent == 0 {
+		t.Fatal("pass A sent no fresh look")
+	}
+	*rf.now = rf.now.Add(10 * time.Minute)
+	rf.pass(t, reg, true, nxdomain)
+	if rf.fa.queries.Load() != sent {
+		t.Fatalf("pass B asked inside the backoff (%d -> %d)", sent, rf.fa.queries.Load())
 	}
 }

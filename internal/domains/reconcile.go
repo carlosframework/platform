@@ -45,6 +45,10 @@ type Config struct {
 	// ResolveFresh asks without any cache (#724); see dnsVerdicts. nil
 	// leaves every verdict to Resolve alone.
 	ResolveFresh func(host string) ([]string, error)
+	// FreshForget ends ResolveFresh's failure backoff for a host (the same
+	// resolver's Forget); dnsVerdicts calls it when a name it looked at
+	// fresh before publication is published. nil skips that.
+	FreshForget func(host string)
 	// AcmeDir is the edge's autocert DirCache directory; "" skips TLS
 	// stamping entirely.
 	AcmeDir string
@@ -666,6 +670,22 @@ func dnsVerdicts(cfg Config, edge map[string]bool, candidates []freshCandidate) 
 			upgrades = append(upgrades, c)
 		}
 	}
+	// INVARIANT (Astra R2 on #724): a fresh failure recorded while a name
+	// was unpublished never suppresses a look after it is published. A
+	// fresh-first name that ends this pass "pointing", by the fresh look or
+	// the cached fallback, has its backoff cleared, so its next upgrade look
+	// is really sent. A failure recorded while the name is published (an
+	// upgrade look) still backs off as before.
+	defer func() {
+		if cfg.FreshForget == nil {
+			return
+		}
+		for _, c := range firsts {
+			if *c.status == "pointing" {
+				cfg.FreshForget(c.host)
+			}
+		}
+	}()
 	rand.Shuffle(len(upgrades), func(i, j int) { upgrades[i], upgrades[j] = upgrades[j], upgrades[i] })
 	rand.Shuffle(len(firsts), func(i, j int) { firsts[i], firsts[j] = firsts[j], firsts[i] })
 	pending := append(upgrades, firsts...)
