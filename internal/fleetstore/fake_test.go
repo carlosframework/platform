@@ -2,6 +2,7 @@ package fleetstore
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"testing"
 )
@@ -36,8 +37,8 @@ func TestFleetStorageFake(t *testing.T) {
 func TestFleetStorageFakeRotation(t *testing.T) {
 	ctx := context.Background()
 	f := NewFake()
-	other, _ := f.RotateFleetCredentials(ctx, "other", "")
-	first, err := f.RotateFleetCredentials(ctx, "fleet", "")
+	other, _ := f.RotateFleetCredentials(ctx, "other", "", nil)
+	first, err := f.RotateFleetCredentials(ctx, "fleet", "", nil)
 	if err != nil || first.ID == "" || len(first.Secret) == 0 {
 		t.Fatal(first, err)
 	}
@@ -45,11 +46,11 @@ func TestFleetStorageFakeRotation(t *testing.T) {
 	if err != nil || got.ID != first.ID || len(got.Secret) != 0 {
 		t.Fatal(got, err)
 	}
-	second, err := f.RotateFleetCredentials(ctx, "fleet", first.ID)
+	second, err := f.RotateFleetCredentials(ctx, "fleet", first.ID, []string{first.ID})
 	if err != nil || second.ID == first.ID || reflect.DeepEqual(second.Secret, first.Secret) {
 		t.Fatal(second, err)
 	}
-	third, err := f.RotateFleetCredentials(ctx, "fleet", first.ID)
+	third, err := f.RotateFleetCredentials(ctx, "fleet", first.ID, []string{first.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +60,7 @@ func TestFleetStorageFakeRotation(t *testing.T) {
 	if len(f.keys["other"]) != 1 || !f.keys["other"][other.ID] {
 		t.Fatal(f.keys)
 	}
-	if _, err = f.RotateFleetCredentials(ctx, "fleet", "unknown"); err == nil {
+	if _, err = f.RotateFleetCredentials(ctx, "fleet", "unknown", []string{"unknown"}); err == nil {
 		t.Fatal("unknown keep accepted")
 	}
 	if len(f.keys["fleet"]) != 2 || !f.keys["fleet"][first.ID] {
@@ -69,9 +70,9 @@ func TestFleetStorageFakeRotation(t *testing.T) {
 func TestFleetCredentialsDoubleLostRotation(t *testing.T) {
 	ctx := context.Background()
 	f := NewFake()
-	delivered, _ := f.RotateFleetCredentials(ctx, "fleet", "")
+	delivered, _ := f.RotateFleetCredentials(ctx, "fleet", "", nil)
 	for i := 0; i < 2; i++ {
-		if _, err := f.RotateFleetCredentials(ctx, "fleet", delivered.ID); err != nil {
+		if _, err := f.RotateFleetCredentials(ctx, "fleet", delivered.ID, []string{delivered.ID}); err != nil {
 			t.Fatal(err)
 		}
 		if len(f.keys["fleet"]) > 2 || !f.keys["fleet"][delivered.ID] {
@@ -81,5 +82,40 @@ func TestFleetCredentialsDoubleLostRotation(t *testing.T) {
 	got, _ := f.FleetCredentials(ctx, "fleet")
 	if len(got.Secret) != 0 {
 		t.Fatal("secret recovered")
+	}
+}
+
+// TestFleetCredentialsDeliveredGuard: a delivered key other than keep that is
+// still live refuses rotation before anything is reaped or minted. Only
+// its deletion (the operator's, in IAM) lets rotation continue.
+func TestFleetCredentialsDeliveredGuard(t *testing.T) {
+	ctx := context.Background()
+	f := NewFake()
+	k1, err := f.RotateFleetCredentials(ctx, "fleet", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k2, err := f.RotateFleetCredentials(ctx, "fleet", k1.ID, []string{k1.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	minted := f.nextKey
+	for _, delivered := range [][]string{{k1.ID, k2.ID}, {"gone-1", "gone-2", k2.ID, k1.ID}} {
+		if _, err = f.RotateFleetCredentials(ctx, "fleet", k2.ID, delivered); !errors.Is(err, ErrDeliveredKeyStillLive) {
+			t.Fatal("live delivered key not refused", delivered, err)
+		}
+		if f.nextKey != minted || len(f.keys["fleet"]) != 2 || !f.KeyLive("fleet", k1.ID) || !f.KeyLive("fleet", k2.ID) || f.latest["fleet"] != k2.ID {
+			t.Fatal("refusal reaped or minted", f.keys)
+		}
+	}
+	f.DeleteKey("fleet", k1.ID)
+	k3, err := f.RotateFleetCredentials(ctx, "fleet", k2.ID, []string{k1.ID, k2.ID})
+	if err != nil || k3.ID == k2.ID {
+		t.Fatal(k3, err)
+	}
+	// An undelivered key is never protected: the next rotation reaps it.
+	k4, err := f.RotateFleetCredentials(ctx, "fleet", k2.ID, []string{k1.ID, k2.ID})
+	if err != nil || f.KeyLive("fleet", k3.ID) || !f.KeyLive("fleet", k2.ID) || !f.KeyLive("fleet", k4.ID) {
+		t.Fatal("undelivered key survived", f.keys, err)
 	}
 }

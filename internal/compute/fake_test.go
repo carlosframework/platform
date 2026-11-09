@@ -23,9 +23,14 @@ func TestFakeClientToken(t *testing.T) {
 	if e != nil || a.CloudID != b.CloudID {
 		t.Fatalf("retry: %v %v", b, e)
 	}
+	// A changed request under a used token proves an instance may exist: it
+	// is a conflict, never a rejection that could release the reservation.
 	s.RootGB++
-	if _, e = f.Launch(ctx, s); e == nil {
-		t.Fatal("changed spec accepted")
+	if _, e = f.Launch(ctx, s); !errors.Is(e, ErrLaunchConflict) || errors.Is(e, ErrLaunchRejected) {
+		t.Fatalf("changed spec: %v", e)
+	}
+	if got, _ := f.Find(ctx, s.Region, s.Identity); len(got) != 1 || got[0].CloudID != a.CloudID {
+		t.Fatal("conflict hid the existing instance", got)
 	}
 	s.RootGB--
 	s.ClientToken = "two"

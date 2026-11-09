@@ -529,12 +529,14 @@ type consoleRegistry interface {
 	DeleteEmptyManagedFleet(string, string) (bool, error)
 	SetManagedFleetBucket(string, string, string) (bool, error)
 	GetFleet(string) (*registry.Fleet, error)
+	GetFleetContext(context.Context, string) (*registry.Fleet, error)
 	ListFleets() ([]registry.Fleet, error)
 	FleetOwners() (map[string]string, error)
 	SetFleetSecretsKey(name, pub, fp, by string, at int64) error
 	AddFleetBox(registry.FleetBox) error
 	AddManagedFleetBox(registry.FleetBox, int64) error
 	ListFleetBoxes(string) ([]registry.FleetBox, error)
+	ListFleetBoxesContext(context.Context, string) ([]registry.FleetBox, error)
 	SetFleetBoxToken(string, string, string) error
 	SetFleetBoxTags(string, string, string) error
 	SetFleetBoxStatus(string, string, string) error

@@ -77,3 +77,18 @@ output "group_boot_parameters" {
     termination_queue_url = aws_ssm_parameter.group_queue[0].name
   } : null
 }
+
+output "managed_fleet_user_boundary_arn" {
+  description = "ARN of the permissions boundary managed fleet users are created under: the same policy as store_user_boundary_arn, which holds the fleet statements while managed_fleets_enabled is true. Give it to the console as its fleet user boundary. Null when managed fleets are off."
+  value       = var.managed_fleets_enabled ? aws_iam_policy.store_user_boundary[0].arn : null
+}
+
+output "managed_fleet_user_path" {
+  description = "IAM path managed fleet users are created under, for the console's fleet user path setting. Null when managed fleets are off."
+  value       = var.managed_fleets_enabled ? var.managed_fleet_user_path : null
+}
+
+output "managed_fleet_bucket_prefix" {
+  description = "Bucket-name prefix managed fleet buckets are created under, for the console's fleet bucket prefix setting. Null when managed fleets are off."
+  value       = var.managed_fleets_enabled ? var.managed_fleet_bucket_prefix : null
+}

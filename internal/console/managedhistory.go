@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"slices"
 	"time"
@@ -16,9 +17,23 @@ import (
 
 // COPY: safe preparation codes and refusal messages await controller review.
 var errManagedPreparation = errors.New("managed_preparation_failed")
+
+// errManagedHistoryUnavailable is an admission failure that may pass on a
+// retry (the history store could not be read or written, or every CAS
+// attempt lost). Closed, invalidated or latched history is permanent.
+var errManagedHistoryUnavailable = fmt.Errorf("%w: history unavailable", errManagedPreparation)
 var errManagedJoiningDrain = errors.New("this managed box is still joining. wait until it is ready before draining it")
 
 const msgManagedBYO = "this action is unavailable for managed fleets"
+
+// COPY: the needs-operator state, its reason code and the add refusal await
+// controller review. A rotation found a delivered key other than keep still
+// live; only an operator deleting it in IAM resolves that.
+const managedNeedsOperator = "needs-operator"
+const managedReasonDeliveredKeyLive = "delivered_key_other_than_keep_still_live"
+const msgManagedNeedsOperator = "this fleet needs an operator (needs-operator): an access key delivered to an earlier box, other than the key boxes use now, is still live. an operator must delete that key in IAM before boxes can be added"
+
+var errManagedNeedsOperator = errors.New(managedReasonDeliveredKeyLive)
 
 // Caller holds the fleet lock. Holding the history mutex through the CAS
 // makes a local invalidation win regardless of which writer arrives first.
@@ -34,7 +49,7 @@ func (s *Server) admitManagedHistory(ctx context.Context, f registry.Fleet, labe
 	for attempts := 0; attempts < 8; attempts++ {
 		st, tag, e := provision.ReadHostsState(ctx, s.cfg.Releases)
 		if e != nil {
-			return errManagedPreparation
+			return errManagedHistoryUnavailable
 		}
 		if st.Mode == provision.HostsModeIncomplete {
 			return nil
@@ -63,12 +78,12 @@ func (s *Server) admitManagedHistory(ctx context.Context, f registry.Fleet, labe
 			continue
 		}
 		if e != nil {
-			return errManagedPreparation
+			return errManagedHistoryUnavailable
 		}
 		s.hosts.state, s.hosts.etag = st, next
 		return nil
 	}
-	return errManagedPreparation
+	return errManagedHistoryUnavailable
 }
 
 func validManagedRequest(r managedRequest) bool {
@@ -131,6 +146,10 @@ func (s *Server) reserveManagedFleet(ctx context.Context, r managedRequest) (man
 		cleanup()
 		return managedOp{}, nil, false, managedRefusal(503, "managed providers are unavailable", "")
 	}
+	if e = s.managedRecheckCredentials(ctx, r.Fleet, r.Account); e != nil {
+		cleanup()
+		return managedOp{}, nil, false, e
+	}
 	snap, e := s.managedSnapshot(ctx)
 	if e != nil {
 		cleanup()
@@ -151,10 +170,16 @@ func (s *Server) reserveManagedFleet(ctx context.Context, r managedRequest) (man
 	return op, bs, existing, e
 }
 
+// managedClearPreparationError clears only the transient preparation error
+// of the matching open operation; every other error survives.
+const managedClearPreparationError = `UPDATE managed_ops SET error='' WHERE id=? AND account=? AND fleet=? AND state='open' AND error=?`
+
 func (s *Server) prepareManagedFleet(ctx context.Context, op managedOp, boxes []managedBox) (result error) {
 	defer func() {
+		// Prepared storage is never newly marked with the transient error,
+		// e.g. by a pass cancelled after an earlier pass finished preparing.
 		if result != nil {
-			_, _ = s.store.db.ExecContext(context.WithoutCancel(ctx), `UPDATE managed_ops SET error=CASE WHEN error='' THEN 'managed_preparation_failed' ELSE error END WHERE id=? AND account=? AND fleet=? AND state='open'`, op.ID, op.Account, op.Fleet)
+			_, _ = s.store.db.ExecContext(context.WithoutCancel(ctx), `UPDATE managed_ops SET error=CASE WHEN error='' THEN ? ELSE error END WHERE id=? AND account=? AND fleet=? AND state='open' AND NOT EXISTS (SELECT 1 FROM managed_fleet_storage WHERE fleet=? AND account=? AND prepared=1)`, errManagedPreparation.Error(), op.ID, op.Account, op.Fleet, op.Fleet, op.Account)
 		}
 	}()
 	defer s.lockFleet(op.Fleet)()
@@ -167,13 +192,21 @@ func (s *Server) prepareManagedFleet(ctx context.Context, op managedOp, boxes []
 	if op.State != "open" {
 		return errManagedPreparation
 	}
-	if complete, err := s.store.managedPreparationComplete(ctx, op); err != nil || complete {
+	if complete, err := s.store.managedPreparationComplete(ctx, op); err != nil {
+		return err
+	} else if complete {
+		// Prepared storage still needs a usable credential: a lost seal is
+		// recovered here, before this operation's boxes launch.
+		if _, err = s.managedCredentialsHeld(ctx, op.Fleet, op.Account, false); err != nil {
+			return s.managedCredentialRefusal(ctx, op, err)
+		}
+		_, err = s.store.db.ExecContext(ctx, managedClearPreparationError, op.ID, op.Account, op.Fleet, errManagedPreparation.Error())
 		return err
 	}
 	deadline := op.PreparationStartedAt.Add(30 * time.Minute)
 	expired := func() error {
 		if !time.Now().Before(deadline) {
-			if e := s.store.failManagedPreparation(context.WithoutCancel(ctx), op); e != nil {
+			if e := s.store.failManagedPreparation(context.WithoutCancel(ctx), op, "managed_preparation_timeout"); e != nil {
 				return e
 			}
 			return errManagedPreparation
@@ -250,7 +283,7 @@ func (s *Server) prepareManagedFleet(ctx context.Context, op managedOp, boxes []
 		return errManagedPreparation
 	}
 	if _, e = s.managedCredentialsHeld(ctx, op.Fleet, op.Account, false); e != nil {
-		return e
+		return s.managedCredentialRefusal(ctx, op, e)
 	}
 	if e = expired(); e != nil {
 		return e
@@ -281,9 +314,21 @@ func (s *Server) prepareManagedFleet(ctx context.Context, op managedOp, boxes []
 		if _, err := c.ExecContext(ctx, `UPDATE managed_fleet_storage SET prepared=1 WHERE fleet=? AND account=?`, op.Fleet, op.Account); err != nil {
 			return err
 		}
-		_, err := c.ExecContext(ctx, `UPDATE managed_ops SET error='' WHERE id=? AND account=? AND fleet=? AND state='open' AND error='managed_preparation_failed'`, op.ID, op.Account, op.Fleet)
+		_, err := c.ExecContext(ctx, managedClearPreparationError, op.ID, op.Account, op.Fleet, errManagedPreparation.Error())
 		return err
 	})
+}
+
+// managedCredentialRefusal closes an operation whose credential rotation
+// stopped for an operator. Nothing has launched for it, so its reserved
+// boxes are released; every other error stays a retryable failure.
+func (s *Server) managedCredentialRefusal(ctx context.Context, op managedOp, err error) error {
+	if errors.Is(err, errManagedNeedsOperator) {
+		if e := s.store.failManagedPreparation(context.WithoutCancel(ctx), op, managedReasonDeliveredKeyLive); e != nil {
+			return e
+		}
+	}
+	return err
 }
 
 // The enrolment caller holds the fleet lock and persists the delivered ID
@@ -298,61 +343,118 @@ func (s *Server) managedCredentialsHeld(ctx context.Context, fleet, account stri
 	if e != nil {
 		return fleetstore.Credentials{}, e
 	}
-	seal, created, e := openConnectorSeal(s.cfg.AlertSealKeyPath)
+	seal, created, e := s.managedSeal()
 	if e != nil {
-		return fleetstore.Credentials{}, errManagedPreparation
-	}
-	info, statErr := os.Stat(s.cfg.AlertSealKeyPath)
-	if statErr != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
-		return fleetstore.Credentials{}, errManagedPreparation
+		return fleetstore.Credentials{}, e
 	}
 	var secret []byte
 	if !created && len(sealed) > 0 {
 		secret, e = seal.Open(sealed)
 	}
 	if created || e != nil || len(secret) == 0 || id == "" {
-		if s.cfg.ManagedStorage == nil {
-			return fleetstore.Credentials{}, errManagedPreparation
-		}
-		cred, e := s.cfg.ManagedStorage.RotateFleetCredentials(ctx, fleet, keep)
-		if e != nil || cred.ID == "" || len(cred.Secret) == 0 {
-			return fleetstore.Credentials{}, errManagedPreparation
-		}
-		sealed, e = seal.Seal(cred.Secret)
-		if e != nil {
-			return fleetstore.Credentials{}, errManagedPreparation
-		}
-		_, e = s.store.db.ExecContext(ctx, `UPDATE managed_fleet_storage SET credential_id=?,credential_sealed=? WHERE fleet=? AND account=?`, cred.ID, sealed, fleet, account)
+		cred, e := s.rotateManagedCredentials(ctx, fleet, account, keep, seal)
 		if e != nil {
 			return fleetstore.Credentials{}, e
 		}
 		id, secret = cred.ID, cred.Secret
 	}
 	if deliver {
-		_, e = s.store.db.ExecContext(ctx, `UPDATE managed_fleet_storage SET delivered_key_id=? WHERE fleet=? AND account=?`, id, fleet, account)
-		if e != nil {
+		if e = s.store.recordManagedDelivery(ctx, fleet, account, id); e != nil {
 			return fleetstore.Credentials{}, e
 		}
 	}
 	return fleetstore.Credentials{ID: id, Secret: secret}, nil
 }
 
+// managedSeal opens the connector seal for fleet credentials, which needs an
+// exact regular 0600 key file.
+func (s *Server) managedSeal() (*connectorSeal, bool, error) {
+	seal, created, e := openConnectorSeal(s.cfg.AlertSealKeyPath)
+	if e != nil {
+		return nil, false, errManagedPreparation
+	}
+	info, statErr := os.Stat(s.cfg.AlertSealKeyPath)
+	if statErr != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
+		return nil, false, errManagedPreparation
+	}
+	return seal, created, nil
+}
+
+// rotateManagedCredentials runs under the caller's fleet lock, outside any
+// SQL transaction. The provider sees every delivered ID; when one other than
+// keep is still live it reaps and mints nothing, and the fleet records
+// needs-operator. A completed rotation is the proof that clears it.
+func (s *Server) rotateManagedCredentials(ctx context.Context, fleet, account, keep string, seal *connectorSeal) (fleetstore.Credentials, error) {
+	if s.cfg.ManagedStorage == nil {
+		return fleetstore.Credentials{}, errManagedPreparation
+	}
+	delivered, e := s.store.managedDeliveredKeys(ctx, fleet, account)
+	if e != nil {
+		return fleetstore.Credentials{}, e
+	}
+	cred, e := s.cfg.ManagedStorage.RotateFleetCredentials(ctx, fleet, keep, delivered)
+	if errors.Is(e, fleetstore.ErrDeliveredKeyStillLive) {
+		if _, e = s.store.db.ExecContext(ctx, `UPDATE managed_fleet_storage SET credential_state=?,credential_reason=? WHERE fleet=? AND account=?`, managedNeedsOperator, managedReasonDeliveredKeyLive, fleet, account); e != nil {
+			return fleetstore.Credentials{}, e
+		}
+		return fleetstore.Credentials{}, errManagedNeedsOperator
+	}
+	if e != nil || cred.ID == "" || len(cred.Secret) == 0 {
+		return fleetstore.Credentials{}, errManagedPreparation
+	}
+	sealed, e := seal.Seal(cred.Secret)
+	if e != nil {
+		return fleetstore.Credentials{}, errManagedPreparation
+	}
+	_, e = s.store.db.ExecContext(ctx, `UPDATE managed_fleet_storage SET credential_id=?,credential_sealed=?,credential_state='',credential_reason='' WHERE fleet=? AND account=?`, cred.ID, sealed, fleet, account)
+	if e != nil {
+		return fleetstore.Credentials{}, e
+	}
+	return cred, nil
+}
+
+// managedRecheckCredentials runs under the fleet lock before an explicit add
+// reserves anything. A fleet that needs an operator re-runs the delivered-key
+// guard against the provider's complete key listing: still live is 409, a
+// completed rotation clears the state and admission continues. Nothing polls.
+func (s *Server) managedRecheckCredentials(ctx context.Context, fleet, account string) error {
+	var state, keep string
+	e := s.store.db.QueryRowContext(ctx, `SELECT credential_state,delivered_key_id FROM managed_fleet_storage WHERE fleet=? AND account=?`, fleet, account).Scan(&state, &keep)
+	if e == sql.ErrNoRows {
+		return nil
+	}
+	if e != nil || state != managedNeedsOperator {
+		return e
+	}
+	seal, _, e := s.managedSeal()
+	if e != nil {
+		return e
+	}
+	call, cancel := context.WithTimeout(ctx, managedCallTimeout)
+	defer cancel()
+	_, e = s.rotateManagedCredentials(call, fleet, account, keep, seal)
+	if errors.Is(e, errManagedNeedsOperator) {
+		return managedRefusal(409, msgManagedNeedsOperator, "")
+	}
+	return e
+}
+
 // Resolve lazily so an unavailable registry does not prevent console startup.
 type managedRegistryPath string
 
-func (p managedRegistryPath) GetFleet(name string) (*registry.Fleet, error) {
+func (p managedRegistryPath) GetFleetContext(ctx context.Context, name string) (*registry.Fleet, error) {
 	r, e := openRegistry(string(p))
 	if e != nil {
 		return nil, e
 	}
-	return r.GetFleet(name)
+	return r.GetFleetContext(ctx, name)
 }
-func (p managedRegistryPath) ListFleetBoxes(name string) ([]registry.FleetBox, error) {
+func (p managedRegistryPath) ListFleetBoxesContext(ctx context.Context, name string) ([]registry.FleetBox, error) {
 	r, e := openRegistry(string(p))
 	if e != nil {
 		return nil, e
 	}
-	return r.ListFleetBoxes(name)
+	return r.ListFleetBoxesContext(ctx, name)
 }
 
 // Enrolment only opens the current sealed credential. Recovery/rotation stays
@@ -371,7 +473,7 @@ func (s *Server) openManagedEnrolCredentials(ctx context.Context, fleet, account
 	if err != nil || len(secret) == 0 {
 		return fleetstore.Credentials{}, errManagedPreparation
 	}
-	if _, err = s.store.db.ExecContext(ctx, `UPDATE managed_fleet_storage SET delivered_key_id=? WHERE fleet=? AND account=?`, id, fleet, account); err != nil {
+	if err = s.store.recordManagedDelivery(ctx, fleet, account, id); err != nil {
 		return fleetstore.Credentials{}, errManagedPreparation
 	}
 	return fleetstore.Credentials{ID: id, Secret: secret}, nil

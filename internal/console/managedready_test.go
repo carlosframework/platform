@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/compute"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
@@ -49,10 +50,16 @@ func readyStable(t *testing.T, s *Server, v string) {
 }
 func readyBeat(t *testing.T, s *Server, b managedBox, beat status.Box) {
 	t.Helper()
+	readyBeatIn(t, s.cfg.Releases, b, beat)
+}
+
+// readyBeatIn writes a heartbeat without passing through a counting store.
+func readyBeatIn(t *testing.T, st release.Store, b managedBox, beat status.Box) {
+	t.Helper()
 	raw, _ := json.Marshal(beat)
 	key := "fleets/" + b.Fleet + "/status/boxes/" + b.Label + ".json"
-	_, etag, _ := s.cfg.Releases.Get(context.Background(), key)
-	if _, err := s.cfg.Releases.Put(context.Background(), key, raw, etag); err != nil {
+	_, etag, _ := st.Get(context.Background(), key)
+	if _, err := st.Put(context.Background(), key, raw, etag); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -504,6 +511,234 @@ func TestManagedReadinessExtraIndependence(t *testing.T) {
 			b = workerStep(t, s, now)
 			if b.State != "enrolled" {
 				t.Fatal(b.State)
+			}
+		})
+	}
+}
+
+// TestManagedDelayedPublicationFreshness: an absent ready object found long
+// after the checks passed is published only on six fresh passes, with the
+// original ready time. A matching object is authority already granted.
+func TestManagedDelayedPublicationFreshness(t *testing.T) {
+	for _, kind := range []string{"stale-heartbeat", "new-stable", "storage-failed", "router-pending", "pass", "pass-restart", "matching", "mismatch", "unreadable", "deadline-unpassed"} {
+		t.Run(kind, func(t *testing.T) {
+			s, b, now := readyFixture(t)
+			p := s.cfg.ManagedCompute.(*compute.Fake)
+			st := countReadiness(s)
+			st.failPut = true
+			b = workerStep(t, s, now)
+			st.failPut = false
+			if b.State != "publishing" || !b.ReadinessCheckedAt.Equal(now) || st.puts != 1 {
+				t.Fatalf("fixture: %+v", b)
+			}
+			readyAt, at := b.ReadyAt, now.Add(2*time.Minute)
+			beat := status.Box{Label: b.Label, GeneratedAt: at, Metrics: &status.BoxMetrics{Release: "v0.34.0", RootfsReady: true}}
+			switch kind {
+			case "stale-heartbeat", "deadline-unpassed":
+				beat.GeneratedAt = now.Add(-time.Hour)
+			case "new-stable":
+				readyStable(t, s, "v0.35.0")
+			case "storage-failed":
+				s.managedExtra = readyExtras{managedCheck{State: "fail"}, managedCheck{State: "pass"}}
+			case "router-pending":
+				s.managedExtra = readyExtras{managedCheck{State: "pass"}, managedCheck{State: "pending"}}
+			case "matching":
+				beat.GeneratedAt = now.Add(-time.Hour)
+				raw, _ := json.Marshal(managedReadyObject{b.Fleet, b.Label, b.ReadyAt, b.OpID})
+				if _, err := st.Store.Put(context.Background(), managedReadyKey(b), raw, ""); err != nil {
+					t.Fatal(err)
+				}
+			case "mismatch":
+				if _, err := st.Store.Put(context.Background(), managedReadyKey(b), []byte(`{"fleet":"foreign"}`), ""); err != nil {
+					t.Fatal(err)
+				}
+			case "unreadable":
+				st.failGet = true
+			}
+			readyBeat(t, s, b, beat)
+			if kind == "pass-restart" {
+				extra := s.managedExtra
+				s = restartManagedWorker(t, s)
+				s.managedExtra = extra
+			}
+			if kind == "deadline-unpassed" {
+				at = b.LaunchStartedAt.Add(20 * time.Minute)
+			}
+			beats := st.gets["fleets/"+b.Fleet+"/status/boxes/"+b.Label+".json"]
+			b = workerStep(t, s, at)
+			if !b.ReadyAt.Equal(readyAt) {
+				t.Fatal("ready time changed", b.ReadyAt)
+			}
+			switch kind {
+			case "pass", "pass-restart":
+				if st.puts != 2 || b.State != "ready" || !b.ReadinessCheckedAt.Equal(at) {
+					t.Fatalf("fresh passes did not publish: %d %+v", st.puts, b)
+				}
+				raw, _, err := s.cfg.Releases.Get(context.Background(), managedReadyKey(b))
+				var got managedReadyObject
+				if err != nil || json.Unmarshal(raw, &got) != nil || !got.ReadyAt.Equal(readyAt) || got.Op != b.OpID {
+					t.Fatal("published object", string(raw), err)
+				}
+			case "matching":
+				if b.State != "ready" || st.puts != 1 || st.gets["fleets/"+b.Fleet+"/status/boxes/"+b.Label+".json"] != beats {
+					t.Fatalf("matching object reconsidered: %+v", b)
+				}
+			case "mismatch", "unreadable":
+				if b.State != "publishing" || b.RecoveryReason != "uncertain" || st.puts != 1 || st.deletes != 0 {
+					t.Fatalf("uncertain object modified: %+v", b)
+				}
+				b = workerStep(t, s, b.LaunchStartedAt.Add(20*time.Minute))
+				if b.State != "publishing" || !b.NextCleanupAt.Equal(b.LaunchStartedAt.Add(80*time.Minute)) || st.puts != 1 || st.deletes != 0 || b.TokenRevoked {
+					t.Fatalf("post-deadline uncertainty: %+v", b)
+				}
+			case "deadline-unpassed":
+				if b.State != "failed" || b.LastError != "managed_publication_absent" || st.puts != 1 {
+					t.Fatalf("absent at deadline: %+v", b)
+				}
+				b = workerStep(t, s, at)
+				if !b.TokenRevoked || b.TerminateAttemptedAt.IsZero() {
+					t.Fatal("proven-unpublished cleanup missing", b)
+				}
+				return
+			default:
+				if b.State != "publishing" || st.puts != 1 || !b.ReadinessCheckedAt.Equal(at) {
+					t.Fatalf("degraded box published: %d %+v", st.puts, b)
+				}
+				if _, _, err := s.cfg.Releases.Get(context.Background(), managedReadyKey(b)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("ready object written", err)
+				}
+			}
+			if p.Calls()["Terminate"] != 0 || b.TokenRevoked {
+				t.Fatal("publication terminated or revoked")
+			}
+		})
+	}
+}
+
+// managedClockStore advances a controlled clock while a ready-object GET is
+// outstanding, as a slow store call would.
+type managedClockStore struct {
+	release.Store
+	clock *time.Time
+	slow  time.Duration
+}
+
+func (st *managedClockStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if strings.HasSuffix(key, "/ready.json") {
+		*st.clock = st.clock.Add(st.slow)
+	}
+	return st.Store.Get(ctx, key)
+}
+
+// TestManagedDelayedPublicationClock: freshness is judged on a clock reading
+// taken after the slow GET, not on the pass's start time. Checks 50 s old at
+// the start of the pass and 70 s old after the GET grant nothing.
+func TestManagedDelayedPublicationClock(t *testing.T) {
+	for _, kind := range []string{"crossing", "within"} {
+		t.Run(kind, func(t *testing.T) {
+			s, b, now := readyFixture(t)
+			clock := now
+			s.managedClock = func() time.Time { return clock }
+			st := countReadiness(s)
+			st.failPut = true
+			b = workerStep(t, s, now)
+			st.failPut = false
+			if b.State != "publishing" || !b.ReadinessCheckedAt.Equal(now) {
+				t.Fatalf("fixture: %+v", b)
+			}
+			// A refresh, if one runs, cannot authorize: the router check is pending.
+			s.managedExtra = readyExtras{managedCheck{State: "pass"}, managedCheck{State: "pending"}}
+			slow := 20 * time.Second
+			if kind == "within" {
+				slow = 5 * time.Second
+			}
+			s.cfg.Releases = &managedClockStore{Store: st, clock: &clock, slow: slow}
+			at := now.Add(50 * time.Second)
+			b = workerStep(t, s, at)
+			if kind == "crossing" {
+				if st.puts != 1 || b.State != "publishing" {
+					t.Fatalf("70 s old checks authorized a PUT: puts=%d %+v", st.puts, b)
+				}
+				if !b.ReadinessCheckedAt.Equal(at.Add(slow)) || !b.LastHeartbeatAt.Equal(at.Add(slow)) {
+					t.Fatalf("refresh not dated by the fresh reading: %+v", b)
+				}
+				return
+			}
+			if st.puts != 2 || b.State != "ready" || !b.ReadyAt.Equal(now) {
+				t.Fatalf("55 s old checks did not publish: puts=%d %+v", st.puts, b)
+			}
+		})
+	}
+}
+
+// blockingManagedRegistry parks one managed registry read until its context
+// ends.
+type blockingManagedRegistry struct {
+	inner interface {
+		GetFleetContext(context.Context, string) (*registry.Fleet, error)
+		ListFleetBoxesContext(context.Context, string) ([]registry.FleetBox, error)
+	}
+	park    string
+	entered chan struct{}
+}
+
+func (r *blockingManagedRegistry) block(ctx context.Context, call string) error {
+	if r.park != call {
+		return nil
+	}
+	select {
+	case r.entered <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+func (r *blockingManagedRegistry) GetFleetContext(ctx context.Context, name string) (*registry.Fleet, error) {
+	if err := r.block(ctx, "get"); err != nil {
+		return nil, err
+	}
+	return r.inner.GetFleetContext(ctx, name)
+}
+func (r *blockingManagedRegistry) ListFleetBoxesContext(ctx context.Context, name string) ([]registry.FleetBox, error) {
+	if err := r.block(ctx, "list"); err != nil {
+		return nil, err
+	}
+	return r.inner.ListFleetBoxesContext(ctx, name)
+}
+
+// TestManagedReadinessRegistryCancel: a blocked registry read during
+// readiness observation honours cancellation; the pass ends and the box does
+// not advance toward publication.
+func TestManagedReadinessRegistryCancel(t *testing.T) {
+	for _, park := range []string{"get", "list"} {
+		t.Run(park, func(t *testing.T) {
+			s, b, now := readyFixture(t)
+			reg := &blockingManagedRegistry{inner: s.store.managedRegistry, park: park, entered: make(chan struct{}, 1)}
+			s.store.managedRegistry = reg
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- s.RunManagedFleetsPass(ctx, now) }()
+			select {
+			case <-reg.entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("readiness did not read the managed registry")
+			}
+			cancel()
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatal("cancelled pass reported success")
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("cancellation did not reach the registry read")
+			}
+			got := workerBox(t, s)
+			if got.State != "enrolled" || !got.ReadyAt.IsZero() || !got.ReadinessCheckedAt.IsZero() {
+				t.Fatalf("cancelled observation advanced the box: %+v", got)
+			}
+			if _, _, err := s.cfg.Releases.Get(context.Background(), managedReadyKey(b)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("ready object written", err)
 			}
 		})
 	}

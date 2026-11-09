@@ -195,3 +195,35 @@ func TestManagedCLIFollowSuccessfulPreparationRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestFleetsShowCredentialState decodes the console's show reply for a fleet
+// waiting for an operator, with its operation closed, and renders the state.
+// A fleet with no credential state renders exactly as before.
+func TestFleetsShowCredentialState(t *testing.T) {
+	// The console's wire shape, pinned on the server side by
+	// TestManagedDeliveredKeySet.
+	needs := `{"name":"production","managed":true,"boxes":[{"label":"box-1","state":"ready","version":"v0.34.0","last_error":"","checks":{"owner_record":{"state":"pass","reason":""},"version":{"state":"pass","reason":""}}},{"label":"box-3","state":"terminated","version":"","last_error":"delivered_key_other_than_keep_still_live","checks":{}}],"operation":{"plan":{"region":"eu-west-1","size":"large","instance_type":"m7g.large","boxes":1},"id":"3b23fa442c2eb348f8df1d60ac1b07e9","kind":"add","state":"failed","outcome":"failed","error":"delivered_key_other_than_keep_still_live","requested":1},"credential_state":"needs-operator","credential_reason":"delivered_key_other_than_keep_still_live"}`
+	normal := `{"name":"production","managed":true,"boxes":[{"label":"box-1","state":"ready","version":"v0.34.0","last_error":"","checks":{"owner_record":{"state":"pass","reason":""},"version":{"state":"pass","reason":""}}},{"label":"box-3","state":"terminated","version":"","last_error":"managed_launch_rejected","checks":{}}],"operation":{"plan":{"region":"eu-west-1","size":"large","instance_type":"m7g.large","boxes":1},"id":"3b23fa442c2eb348f8df1d60ac1b07e9","kind":"add","state":"done","outcome":"failed","error":"managed_partial_failure","requested":2}}`
+	render := func(reply string) string {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, reply) }))
+		defer ts.Close()
+		out, err := newTestSession(ts.URL).showFleet(context.Background(), apiAcct{Seg: "chosen"}, "production")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		printFleetShow(&buf, out)
+		return buf.String()
+	}
+	got := render(needs)
+	if !strings.Contains(got, "production\n"+msgFleetNeedsOperator+"\n") || strings.Contains(got, "key-") {
+		t.Fatalf("needs-operator not shown: %s", got)
+	}
+	if got = render(strings.Replace(needs, `"operation":{"plan":{"region":"eu-west-1","size":"large","instance_type":"m7g.large","boxes":1},"id":"3b23fa442c2eb348f8df1d60ac1b07e9","kind":"add","state":"failed","outcome":"failed","error":"delivered_key_other_than_keep_still_live","requested":1},`, "", 1)); !strings.Contains(got, msgFleetNeedsOperator) {
+		t.Fatalf("needs-operator hidden without an operation: %s", got)
+	}
+	const want = "production\nOperation 3b23fa442c2eb348f8df1d60ac1b07e9: done failed managed_partial_failure\nPlan: 1 boxes, region eu-west-1, size large, instance type m7g.large\nBOX    STATE       VERSION  LAST ERROR\nbox-1  ready       v0.34.0  \nbox-3  terminated  unknown  managed_launch_rejected\n  box-1 owner_record: pass \n  box-1 version: pass \n"
+	if got = render(normal); got != want {
+		t.Fatalf("normal fleet render changed:\n%q\nwant\n%q", got, want)
+	}
+}

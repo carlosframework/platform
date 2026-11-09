@@ -628,7 +628,9 @@ func canonicalPrefix(raw string) (string, bool) {
 // every write on this wire is a CAS (read the etag, then Put with If-Match).
 // A write scope you cannot read is a write scope you cannot use — the
 // binding takeover guard and the heartbeat both read their own object first.
-// It grants access to nothing beyond what aclWrite already grants.
+// It grants access to nothing beyond what aclWrite already grants, with one
+// deliberate exception: a managed box's ready object, which the box reads
+// and only the console writes (managedReadyObjectKey).
 //
 // control/layout.json is not in F3's enumeration either, and is granted for
 // the same reason control/serial is: every box needs the fleet's layout
@@ -761,8 +763,13 @@ func aclDir(sqid, fleet, dir string) bool {
 // aclWrite is the write half of F3 — and DELETE's half too. Two scopes, and
 // only two:
 //
-//	fleets/<fleet>/**                  its own corner
+//	fleets/<fleet>/**                  its own corner, less its boxes' ready objects
 //	apps/<sqid>/<app>/<family>/**      its own account's app logs, errors, analytics (applog.Prefix)
+//
+// The one hole in the first scope is fleets/<fleet>/boxes/<label>/ready.json
+// (managedReadyObjectKey), refused before the prefix grant is consulted: it
+// is the console's word that a managed box may run workloads, published
+// through the console's own store handle, never this door.
 //
 // It can never write a release artifact, a channel pointer, or an instance
 // record, which is the tamper surface the whole spec exists to close (F6:
@@ -793,10 +800,30 @@ func aclWrite(sqid, fleet, key string) bool {
 	if fleet == "" {
 		return false
 	}
+	if managedReadyObjectKey(fleet, key) {
+		return false
+	}
 	if strings.HasPrefix(key, "fleets/"+fleet+"/") {
 		return true
 	}
 	return aclWriteAppFamily(sqid, key)
+}
+
+// managedReadyObjectKey reports whether key is a managed box's readiness
+// authority in fleet: exactly fleets/<fleet>/boxes/<label>/ready.json, five
+// segments, any non-empty label (internal/console's managedReadyKey). The
+// console publishes it create-only once the box passes its readiness checks,
+// and the box runs no workloads until it exists, so a box that could write
+// it would vouch for itself and one that could delete it could unseat a
+// sibling. Every label is matched, the caller's own included: aclWrite has
+// no authenticated label, and none is needed to refuse them all. Shape only,
+// no registry read. The key has already been through canonicalKey, so no
+// dot, empty or encoded segment reaches here, and a near name
+// ("ready.jsonx", a sixth segment) is an ordinary own-fleet object.
+func managedReadyObjectKey(fleet, key string) bool {
+	seg := strings.Split(key, "/")
+	return len(seg) == 5 && seg[0] == "fleets" && seg[1] == fleet &&
+		seg[2] == "boxes" && seg[3] != "" && seg[4] == "ready.json"
 }
 
 // chunkFamilies is the allow-list of app subtrees a box may write: the

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"sync"
 	"time"
 )
 
@@ -45,7 +44,9 @@ func setResponseError(out *remoteResponse, err error) {
 }
 
 type remoteClient struct {
-	mu      sync.Mutex
+	// slot is the one request in flight on the pipe: a one-place semaphore
+	// rather than a mutex, so a caller's context can end its wait for it.
+	slot    chan struct{}
 	enc     *gob.Encoder
 	dec     *gob.Decoder
 	input   io.WriteCloser
@@ -57,7 +58,7 @@ type remoteClient struct {
 
 // OpenRemote connects to an already privilege-dropped registry worker.
 func OpenRemote(path string, input io.WriteCloser, output io.ReadCloser, wait func() error) (*Registry, error) {
-	c := &remoteClient{}
+	c := &remoteClient{slot: make(chan struct{}, 1)}
 	if err := c.attach(input, output, wait); err != nil {
 		return nil, err
 	}
@@ -68,7 +69,7 @@ func OpenRemote(path string, input io.WriteCloser, output io.ReadCloser, wait fu
 // Failed or cancelled mutations are never retried; the next call reconnects.
 // Canceled does not mean not applied: cancellation can race a committed mutation.
 func OpenRemoteReconnect(path string, connect func() (io.WriteCloser, io.ReadCloser, func() error, error)) (*Registry, error) {
-	c := &remoteClient{connect: connect}
+	c := &remoteClient{slot: make(chan struct{}, 1), connect: connect}
 	if err := c.reconnect(context.Background()); err != nil {
 		return nil, err
 	}
@@ -129,15 +130,32 @@ func (c *remoteClient) stop() error {
 	return c.disconnect()
 }
 
+// acquire takes the request slot; a nil ctx waits as long as it takes.
+func (c *remoteClient) acquire(ctx context.Context) error {
+	if ctx == nil {
+		c.slot <- struct{}{}
+		return nil
+	}
+	select {
+	case c.slot <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+func (c *remoteClient) release() { <-c.slot }
+
 func (c *remoteClient) close() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.acquire(nil)
+	defer c.release()
 	return c.stop()
 }
 
 func (c *remoteClient) call(ctx context.Context, q remoteRequest, callback func(remoteResponse) error) (out remoteResponse, err error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	if err = c.acquire(ctx); err != nil {
+		return
+	}
+	defer c.release()
 	if c.closed {
 		return out, os.ErrClosed
 	}

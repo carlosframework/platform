@@ -6,8 +6,13 @@ import (
 	"time"
 )
 
+// ErrLaunchRejected is a definitive refusal of one request with no side
+// effect. It says nothing about an earlier dispatch of the same token.
+// ErrLaunchConflict means the client token was already used with other
+// parameters: an instance may exist, so it is ambiguity, never a rejection.
 var (
 	ErrLaunchRejected   = errors.New("launch rejected")
+	ErrLaunchConflict   = errors.New("launch conflict")
 	ErrIdentityMismatch = errors.New("instance identity mismatch")
 )
 

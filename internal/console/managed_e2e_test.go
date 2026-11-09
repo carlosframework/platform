@@ -6,6 +6,11 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +24,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/compute"
 	"github.com/carlosframework/platform/internal/fleetstore"
+	"github.com/carlosframework/platform/internal/objstore"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/status"
 )
@@ -412,5 +418,441 @@ func TestManagedSecretSurfaces(t *testing.T) {
 				t.Fatalf("secret in surface %d", i)
 			}
 		}
+	}
+}
+
+// managedProductionSources yields every non-test Go file in the module
+// outside the AWS adapter package itself.
+func managedProductionSources(t *testing.T, visit func(path string, src []byte)) {
+	t.Helper()
+	root := filepath.Join("..", "..")
+	adapter := filepath.Join(root, "internal", "awsmanaged")
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			switch d.Name() {
+			case ".git", "node_modules", "testdata", "vendor":
+				return filepath.SkipDir
+			}
+			if path == adapter {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		src, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		visit(path, src)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// managedAppStorePolicies pins object storage's per-user inline policy, the
+// one part of the app-store effective policy built in Go. The slice changes
+// no objstore source; the region-host tofu tests pin the host and boundary
+// halves byte for byte.
+var managedAppStorePolicies = []string{
+	`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:ListBucket"],"Resource":"arn:aws:s3:::carlos-store-shop-0123"},{"Effect":"Allow","Action":["s3:GetObject","s3:PutObject","s3:DeleteObject","s3:GetObjectTagging"],"Resource":"arn:aws:s3:::carlos-store-shop-0123/*"},{"Effect":"Deny","Action":["s3:PutObjectTagging","s3:DeleteObjectTagging","s3:PutObjectVersionTagging","s3:DeleteObjectVersionTagging"],"Resource":"arn:aws:s3:::carlos-store-shop-0123/*"},{"Effect":"Deny","Action":["s3:PutObject"],"Resource":"arn:aws:s3:::carlos-store-shop-0123/*","Condition":{"ForAnyValue:StringEquals":{"s3:RequestObjectTagKeys":["carlos-scan","carlos-scan-version","carlos-scan-at"]}}}]}`,
+	`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:ListBucket"],"Resource":"arn:aws:s3:::carlos-store-shop-0123"},{"Effect":"Allow","Action":["s3:GetObject","s3:PutObject","s3:DeleteObject","s3:GetObjectTagging"],"Resource":"arn:aws:s3:::carlos-store-shop-0123/*"},{"Effect":"Deny","Action":["s3:PutObjectTagging","s3:DeleteObjectTagging","s3:PutObjectVersionTagging","s3:DeleteObjectVersionTagging"],"Resource":"arn:aws:s3:::carlos-store-shop-0123/*"},{"Effect":"Deny","Action":["s3:PutObject"],"Resource":"arn:aws:s3:::carlos-store-shop-0123/*","Condition":{"ForAnyValue:StringEquals":{"s3:RequestObjectTagKeys":["carlos-scan","carlos-scan-version","carlos-scan-at"]}}},{"Effect":"Deny","Action":["s3:GetObject"],"Resource":"arn:aws:s3:::carlos-store-shop-0123/*","Condition":{"StringEquals":{"s3:ExistingObjectTag/carlos-scan":"infected"}}}]}`,
+	`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:ListBucket"],"Resource":"arn:aws:s3:::carlos-store-shop-0123"},{"Effect":"Allow","Action":["s3:GetObject","s3:PutObject","s3:DeleteObject","s3:GetObjectTagging"],"Resource":"arn:aws:s3:::carlos-store-shop-0123/*"},{"Effect":"Deny","Action":["s3:PutObjectTagging","s3:DeleteObjectTagging","s3:PutObjectVersionTagging","s3:DeleteObjectVersionTagging"],"Resource":"arn:aws:s3:::carlos-store-shop-0123/*"},{"Effect":"Deny","Action":["s3:PutObject"],"Resource":"arn:aws:s3:::carlos-store-shop-0123/*","Condition":{"ForAnyValue:StringEquals":{"s3:RequestObjectTagKeys":["carlos-scan","carlos-scan-version","carlos-scan-at"]}}},{"Effect":"Deny","Action":["s3:PutObject"],"Resource":"arn:aws:s3:::carlos-store-shop-0123/*"}]}`,
+}
+
+// TestManaged2B1Disabled: 2b-1 ships off. Production wires no provider,
+// off or missing providers refuse new work, reserved work stays recoverable
+// with injected fakes, a host-claim console refuses everything managed, and
+// BYO fleets and app stores behave the same either way.
+func TestManaged2B1Disabled(t *testing.T) {
+	t.Run("no production providers", func(t *testing.T) {
+		files := 0
+		managedProductionSources(t, func(path string, src []byte) {
+			files++
+			if bytes.Contains(src, []byte("internal/awsmanaged")) {
+				f, err := parser.ParseFile(token.NewFileSet(), path, src, parser.ImportsOnly)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, imp := range f.Imports {
+					if strings.Trim(imp.Path.Value, `"`) == "github.com/carlosframework/platform/internal/awsmanaged" {
+						t.Errorf("%s imports the AWS adapters", path)
+					}
+				}
+			}
+			if !bytes.Contains(src, []byte("ManagedCompute")) && !bytes.Contains(src, []byte("ManagedStorage")) {
+				return
+			}
+			f, err := parser.ParseFile(token.NewFileSet(), path, src, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			named := func(e ast.Expr) bool {
+				var name string
+				switch v := e.(type) {
+				case *ast.Ident:
+					name = v.Name
+				case *ast.SelectorExpr:
+					name = v.Sel.Name
+				}
+				return name == "ManagedCompute" || name == "ManagedStorage"
+			}
+			ast.Inspect(f, func(n ast.Node) bool {
+				switch v := n.(type) {
+				case *ast.KeyValueExpr:
+					if named(v.Key) {
+						t.Errorf("%s sets a managed provider", path)
+					}
+				case *ast.AssignStmt:
+					for _, lhs := range v.Lhs {
+						if named(lhs) {
+							t.Errorf("%s assigns a managed provider", path)
+						}
+					}
+				}
+				return true
+			})
+		})
+		if files < 1000 {
+			t.Fatalf("scanned only %d files", files)
+		}
+		var zero managedConfig
+		if zero.Enabled || (Config{}).ManagedCompute != nil || (Config{}).ManagedStorage != nil {
+			t.Fatal("managed fleets on by default")
+		}
+	})
+
+	t.Run("off refuses new reservations", func(t *testing.T) {
+		for _, mode := range []string{"no-config", "disabled", "no-compute", "no-storage"} {
+			t.Run(mode, func(t *testing.T) {
+				s := managedAPIFixture(t)
+				switch mode {
+				case "no-config":
+					s.managed.snapshot = managedConfigSnapshot{}
+				case "disabled":
+					s.managed.snapshot.Config.Enabled = false
+				case "no-compute":
+					s.cfg.ManagedCompute = nil
+				case "no-storage":
+					s.cfg.ManagedStorage = nil
+				}
+				for _, door := range []string{"plan", "create"} {
+					body := managedAPIBody("a", 2)
+					if door == "plan" {
+						body = strings.Replace(body, `"managed":true`, `"kind":"create"`, 1)
+					}
+					if w := managedAPICall(s, door, "abc", "", body); w.Code < 400 {
+						t.Fatalf("%s admitted: %d %s", door, w.Code, w.Body)
+					}
+				}
+				if managedCount(t, s, `SELECT count(*) FROM managed_ops`) != 0 || managedCount(t, s, `SELECT count(*) FROM managed_boxes`) != 0 {
+					t.Fatal("reserved while off")
+				}
+				reg, _ := openRegistry(s.cfg.Registry)
+				if f, _ := reg.GetFleet("production"); f != nil {
+					t.Fatal("claimed the fleet name while off")
+				}
+			})
+		}
+	})
+
+	t.Run("frozen operations stay recoverable", func(t *testing.T) {
+		s, p, now := managedE2E(t, 2)
+		p.LoseLaunchResponse = true
+		e2ePass(t, s, now)
+		p.LoseLaunchResponse = false
+		// Admission is switched off, the ceiling cut below what is held,
+		// and the compute provider removed.
+		s.managed.snapshot.Config.Enabled = false
+		s.managed.snapshot.Config.Ceiling = 1
+		s = restartManagedAPI(t, s)
+		s.cfg.ManagedCompute = nil
+		managedWokenPass(t, s, now.Add(10*time.Second))
+		for _, b := range e2eBoxes(t, s) {
+			if b.State != "launching" || b.CloudID != "" {
+				t.Fatalf("missing provider changed reserved work: %+v", b)
+			}
+		}
+		if managedHeld(t, s) != 2 || p.Calls()["Terminate"] != 0 {
+			t.Fatal("missing provider released or terminated reserved work")
+		}
+		if w := managedAPICall(s, "add", "abc", "production", `{"boxes":1,"request_id":"bbbbbbbbbbbbbbbbbbbbbb"}`); w.Code < 400 {
+			t.Fatalf("add admitted while off: %d %s", w.Code, w.Body)
+		}
+		// Injected again, the provider recovers the same instances under
+		// the frozen launch, and the operation completes while still off.
+		s.cfg.ManagedCompute = p
+		managedWokenPass(t, s, now.Add(20*time.Second))
+		for _, b := range e2eBoxes(t, s) {
+			if b.CloudID == "" {
+				t.Fatalf("not recovered: %+v", b)
+			}
+			e2eEnrol(t, s, b)
+		}
+		e2eReady(t, s, now.Add(time.Minute))
+		out := managedAPIReply(t, managedAPICall(s, "show", "abc", "production", ""))
+		if out.Operation.State != "done" || out.Operation.Outcome != "success" || p.Calls()["Launch"] != 2 {
+			t.Fatalf("frozen operation: %+v %v", out.Operation, p.Calls())
+		}
+		if w := managedAPICall(s, "add", "abc", "production", `{"boxes":1,"request_id":"cccccccccccccccccccccc"}`); w.Code < 400 {
+			t.Fatalf("add admitted while off: %d %s", w.Code, w.Body)
+		}
+		if managedHeld(t, s) != 2 {
+			t.Fatal("held quota changed")
+		}
+	})
+
+	t.Run("host claim", func(t *testing.T) {
+		s, p, now := managedE2E(t, 1)
+		s.cfg.HostClaim = true
+		if err := s.RunManagedFleetsPass(context.Background(), now); !errors.Is(err, errManagedHostClaim) {
+			t.Fatalf("host-claim pass: %v", err)
+		}
+		for _, door := range []string{"create", "plan"} {
+			body := managedAPIBody("b", 1)
+			if door == "plan" {
+				body = strings.Replace(body, `"managed":true`, `"kind":"create"`, 1)
+			}
+			if w := managedAPICall(s, door, "abc", "", body); w.Code != 409 || !strings.Contains(w.Body.String(), errManagedHostClaim.Error()) {
+				t.Fatalf("host-claim %s: %d %s", door, w.Code, w.Body)
+			}
+		}
+		if w := managedAPICall(s, "add", "abc", "production", `{"boxes":1,"request_id":"bbbbbbbbbbbbbbbbbbbbbb"}`); w.Code != 409 {
+			t.Fatalf("host-claim add: %d %s", w.Code, w.Body)
+		}
+		if w := enrolHTTP(s, enrolBody(strings.Repeat("a", 64))); w.Code != 409 {
+			t.Fatalf("host-claim enrolment: %d %s", w.Code, w.Body)
+		}
+		if len(p.Calls()) != 0 || managedCount(t, s, `SELECT count(*) FROM managed_ops`) != 1 {
+			t.Fatal("host-claim console reached a provider or reserved", p.Calls())
+		}
+		s.cfg.HostClaim = false
+		e2ePass(t, s, now)
+		if p.Calls()["Launch"] != 1 {
+			t.Fatal("reserved work lost across host claim", p.Calls())
+		}
+	})
+
+	t.Run("byo unchanged", func(t *testing.T) {
+		var replies []string
+		for _, on := range []bool{true, false} {
+			s := managedAPIFixture(t)
+			if !on {
+				s.managed.snapshot = managedConfigSnapshot{}
+				s.cfg.ManagedCompute, s.cfg.ManagedStorage = nil, nil
+			}
+			created := managedAPICall(s, "create", "abc", "", `{"name":"edge","bucket":"byo-bucket-example"}`)
+			shown := managedAPICall(s, "show", "abc", "edge", "")
+			if created.Code >= 300 || shown.Code != 200 {
+				t.Fatalf("BYO (managed on=%v): %d %s / %d %s", on, created.Code, created.Body, shown.Code, shown.Body)
+			}
+			if strings.Contains(shown.Body.String(), "credential_") || strings.Contains(shown.Body.String(), `"operation"`) || strings.Contains(shown.Body.String(), `"managed":true`) {
+				t.Fatalf("BYO show carries managed fields: %s", shown.Body)
+			}
+			replies = append(replies, fmt.Sprint(created.Code, created.Body.String(), shown.Body.String()))
+			if managedCount(t, s, `SELECT count(*) FROM managed_ops`) != 0 {
+				t.Fatal("BYO create reserved managed work")
+			}
+		}
+		if replies[0] != replies[1] {
+			t.Fatalf("BYO behaviour depends on managed fleets:\n%s\n%s", replies[0], replies[1])
+		}
+	})
+
+	t.Run("app store policy unchanged", func(t *testing.T) {
+		p := objstore.NewMemProvisioner("eu-west-1")
+		for i, v := range []struct {
+			deny       *objstore.DenyTag
+			denyWrites bool
+		}{{nil, false}, {&objstore.DenyTag{Key: objstore.TagVerdict, Value: "infected"}, false}, {nil, true}} {
+			user := fmt.Sprintf("store-user-%d", i)
+			if _, err := p.EnsureUser(context.Background(), user, "/carlos-store/", "arn:aws:s3:::carlos-store-shop-0123", v.deny, v.denyWrites); err != nil {
+				t.Fatal(err)
+			}
+			if got := p.PolicyFor(user); got != managedAppStorePolicies[i] {
+				t.Errorf("app store policy %d changed:\n%s", i, got)
+			}
+		}
+	})
+}
+
+// managedSecretStorage fails, while fail is set, with provider text that
+// carries secrets, as an SDK error can echo them.
+type managedSecretStorage struct {
+	*fleetstore.Fake
+	fail string
+}
+
+func (p *managedSecretStorage) EnsureFleetStorage(ctx context.Context, fleet, region string) (fleetstore.FleetStorage, error) {
+	if p.fail != "" {
+		return fleetstore.FleetStorage{}, errors.New("provider said: " + p.fail)
+	}
+	return p.Fake.EnsureFleetStorage(ctx, fleet, region)
+}
+func (p *managedSecretStorage) RotateFleetCredentials(ctx context.Context, fleet, keep string, delivered []string) (fleetstore.Credentials, error) {
+	if p.fail != "" {
+		return fleetstore.Credentials{}, errors.New("provider said: " + p.fail)
+	}
+	return p.Fake.RotateFleetCredentials(ctx, fleet, keep, delivered)
+}
+
+// TestManaged2B1SecretSurfaces is the console half of the slice's secret
+// proof (the adapter half is awsmanaged's TestAWSManagedSecretSurfaces):
+// provider errors that echo secrets, enrolment tokens, tunnel tokens and
+// every minted secret stay out of persisted progress, show, the fleet page,
+// refusals and logs; the enrolled credential stays exactly id/secret.
+func TestManaged2B1SecretSurfaces(t *testing.T) {
+	const providerSecret = "provider-SENTINEL-9b1e wJalrSECRETSENTINEL -----BEGIN PRIVATE KEY-----PRIVSENTINEL"
+	var logs bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&logs)
+	defer log.SetOutput(old)
+	ctx := context.Background()
+	s, p, now := managedE2E(t, 2)
+	storage := &managedSecretStorage{Fake: s.cfg.ManagedStorage.(*fleetstore.Fake), fail: providerSecret}
+	s.cfg.ManagedStorage = storage
+	launches, finds := 0, 0
+	s.cfg.ManagedCompute = &managedComputeScript{Fake: p,
+		launch: func(ctx context.Context, spec compute.LaunchSpec) (compute.Instance, error) {
+			if launches++; launches == 1 {
+				return compute.Instance{}, errors.New("provider said: " + providerSecret)
+			}
+			return p.Launch(ctx, spec)
+		},
+		find: func(ctx context.Context, region string, id compute.Identity) ([]compute.Instance, error) {
+			if finds++; finds == 1 {
+				return nil, errors.New("provider said: " + providerSecret)
+			}
+			return p.Find(ctx, region, id)
+		},
+	}
+	// Preparation fails with provider text, then succeeds; the first launch
+	// and the discovery after it fail the same way before recovering.
+	// Enrolment runs on the wall clock, so the passes do too.
+	s.wakeManagedFleets()
+	_ = s.RunManagedFleetsPass(ctx, now)
+	storage.fail = ""
+	for i := 1; i <= 12; i++ {
+		s.wakeManagedFleets()
+		_ = s.RunManagedFleetsPass(ctx, time.Now().UTC())
+		done := true
+		for _, b := range e2eBoxes(t, s) {
+			done = done && b.CloudID != ""
+		}
+		if done {
+			break
+		}
+	}
+	var secrets [][]byte
+	keep := ""
+	for _, b := range e2eBoxes(t, s) {
+		if b.CloudID == "" {
+			t.Fatalf("not launched: %+v", b)
+		}
+		key, _, err := openManagedEnrolKey(s.cfg.AlertSealKeyPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		token, _ := deriveManagedEnrolToken(key, b.ClientToken)
+		w := enrolHTTP(s, enrolBody(token))
+		if w.Code != 200 {
+			t.Fatalf("enrol: %d %s", w.Code, w.Body)
+		}
+		var raw struct {
+			Credentials map[string]json.RawMessage `json:"credentials"`
+		}
+		var reply managedEnrolReply
+		if json.Unmarshal(w.Body.Bytes(), &raw) != nil || json.Unmarshal(w.Body.Bytes(), &reply) != nil {
+			t.Fatal("enrol reply")
+		}
+		if len(raw.Credentials) != 2 || raw.Credentials["id"] == nil || raw.Credentials["secret"] == nil {
+			t.Fatalf("enrolled credential shape: %s", w.Body)
+		}
+		keep = reply.Credentials.ID
+		secrets = append(secrets, []byte(token), []byte(reply.TunnelToken), reply.Credentials.Secret, []byte(base64.StdEncoding.EncodeToString(reply.Credentials.Secret)))
+	}
+	e2eReady(t, s, time.Now().UTC().Add(time.Minute))
+	// Both boxes published: every surface the scan names must exist.
+	for _, b := range e2eBoxes(t, s) {
+		if b.State != "ready" || b.ReadyAt.IsZero() {
+			t.Fatalf("box not ready before the scan: %+v", b)
+		}
+	}
+	// Another delivered key is still live: an add refuses for an operator,
+	// naming no key.
+	extra, err := storage.Fake.RotateFleetCredentials(ctx, "production", keep, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secrets = append(secrets, extra.Secret, []byte(base64.StdEncoding.EncodeToString(extra.Secret)))
+	if _, err = s.store.db.Exec(`INSERT INTO managed_fleet_delivered_keys(fleet,account,key_id) VALUES('production','abc',?)`, extra.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.store.db.Exec(`UPDATE managed_fleet_storage SET credential_state=?,credential_reason=?`, managedNeedsOperator, managedReasonDeliveredKeyLive); err != nil {
+		t.Fatal(err)
+	}
+	refused := managedAPICall(s, "add", "abc", "production", `{"boxes":1,"request_id":"bbbbbbbbbbbbbbbbbbbbbb"}`)
+	if refused.Code != 409 || strings.Contains(refused.Body.String(), extra.ID) || strings.Contains(refused.Body.String(), keep) {
+		t.Fatalf("needs-operator refusal: %d %s", refused.Code, refused.Body)
+	}
+	show := managedAPICall(s, "show", "abc", "production", "")
+	shown := managedAPIReply(t, show)
+	if show.Code != 200 || shown.Name != "production" || !shown.Managed || len(shown.Boxes) != 2 || shown.Operation == nil ||
+		shown.CredentialState != managedNeedsOperator || shown.CredentialReason != managedReasonDeliveredKeyLive {
+		t.Fatalf("show before the scan: %d %s", show.Code, show.Body)
+	}
+	for _, b := range shown.Boxes {
+		if b.State != "ready" {
+			t.Fatalf("show box before the scan: %+v", b)
+		}
+	}
+	if strings.Contains(show.Body.String(), extra.ID) || strings.Contains(show.Body.String(), keep) {
+		t.Fatalf("show names a key: %s", show.Body)
+	}
+	surfaces := map[string][]byte{"show": show.Body.Bytes(), "page": e2ePage(t, s), "refusal": refused.Body.Bytes()}
+	var seq int
+	var name, path string
+	if err = s.store.db.QueryRow(`PRAGMA database_list`).Scan(&seq, &name, &path); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{path, path + "-wal", path + "-shm"} {
+		raw, err := os.ReadFile(f)
+		// Only the SQLite sidecars may be absent; the database itself must
+		// be read.
+		if err != nil && (f == path || !os.IsNotExist(err)) {
+			t.Fatal(err)
+		}
+		surfaces[f] = raw
+	}
+	for _, b := range e2eBoxes(t, s) {
+		raw, _ := json.Marshal(b)
+		surfaces["box "+b.Label] = raw
+		obj, _, err := s.cfg.Releases.Get(ctx, managedReadyKey(b))
+		var ready managedReadyObject
+		if err != nil || json.Unmarshal(obj, &ready) != nil || ready.Fleet != b.Fleet || ready.Label != b.Label || ready.ReadyAt.IsZero() {
+			t.Fatalf("ready object for %s: %q %v", b.Label, obj, err)
+		}
+		surfaces["ready "+b.Label] = obj
+	}
+	surfaces["logs"] = logs.Bytes()
+	secrets = append(secrets, []byte("SENTINEL"))
+	for _, secret := range secrets {
+		if len(secret) == 0 {
+			t.Fatal("empty secret")
+		}
+		for where, raw := range surfaces {
+			if bytes.Contains(raw, secret) {
+				t.Errorf("%q in %s", secret, where)
+			}
+		}
+	}
+	if launches < 3 || finds < 2 {
+		t.Fatalf("the provider failure paths did not run: %d launches, %d finds", launches, finds)
 	}
 }

@@ -253,12 +253,25 @@ variable "store_bucket_prefix" {
   description = "Bucket-name prefix this deployment mints object stores under (CARLOS_STORE_BUCKET_PREFIX, e.g. \"carlos-\"). Set it and the host role gains the object-storage provisioning grant: bucket lifecycle plus the IAM user lifecycle, both scoped to this prefix and to the store user path, and the module creates the permissions boundary those users are made under. Empty (the default): no store grant and no boundary, which is every deployment that has not switched object storage on."
   type        = string
   default     = ""
+  # Only with managed fleets on: an IAM wildcard or policy variable here (or
+  # in store_user_path) would reach fleet buckets or users through the store
+  # grant, whatever the literal comparisons in managed_fleet_bucket_prefix and
+  # managed_fleet_user_path say. The managed prefix and path already admit no
+  # such character. Object-storage-only plans are unchanged.
+  validation {
+    condition     = !var.managed_fleets_enabled || var.store_bucket_prefix == "" || !can(regex("[*?]|\\$\\{", var.store_bucket_prefix))
+    error_message = "With managed fleets on, store_bucket_prefix must be a literal prefix: no *, ? or $${ (IAM reads them as wildcards or policy variables, which could reach fleet buckets)."
+  }
 }
 
 variable "store_user_path" {
   description = "IAM path every store principal lives under (objstore.UserPath). It is what scopes the role's user-lifecycle grant to store users and nothing else, so it must match the platform constant exactly — change it here without changing it there and the console can create a user it then cannot give a key to."
   type        = string
   default     = "/carlos-store/"
+  validation {
+    condition     = !var.managed_fleets_enabled || var.store_bucket_prefix == "" || !can(regex("[*?]|\\$\\{", var.store_user_path))
+    error_message = "With managed fleets on, store_user_path must be a literal IAM path: no *, ? or $${ (IAM reads them as wildcards or policy variables, which could reach fleet users)."
+  }
 }
 
 variable "store_scanning" {
@@ -396,5 +409,119 @@ variable "group_transaction_open" {
   validation {
     condition     = !var.group_transaction_open
     error_message = "finish the open group maintenance transaction before planning or applying infrastructure"
+  }
+}
+
+# ---- managed fleets (issue #457 phase 2b-1) ---------------------------------
+#
+# Off by default. Switching it on is a live IAM change on the console host
+# and needs its own approved plan; see managed_fleets.tf for the grant.
+
+variable "managed_fleets_enabled" {
+  description = "Let this host's role launch and terminate managed fleet boxes and make each fleet's bucket and bounded IAM user (managed_fleets.tf). Off by default: without it the role gets no managed fleet grant at all. Set it only on the box that runs the console, in fixed mode, and only for a scoped, approved rollout."
+  type        = bool
+  default     = false
+  nullable    = false
+  validation {
+    condition     = !var.managed_fleets_enabled || var.mode == "fixed"
+    error_message = "managed_fleets_enabled is for the console host in fixed mode. A region group's boxes never launch managed fleet boxes."
+  }
+}
+
+variable "managed_fleets_deployment" {
+  description = "Deployment name managed fleet boxes are tagged with (carlos:deployment), the same value the console runs as. The grant only launches boxes carrying it and only terminates or reads boxes that already carry it. Required when managed_fleets_enabled is true."
+  type        = string
+  default     = ""
+  nullable    = false
+  validation {
+    condition     = !var.managed_fleets_enabled || can(regex("^[a-z][a-z0-9-]{0,31}$", var.managed_fleets_deployment))
+    error_message = "managed_fleets_deployment must be this deployment's name: lowercase letters, digits and hyphens, starting with a letter, at most 32 characters, with no wildcards."
+  }
+}
+
+variable "managed_fleets_regions" {
+  description = "Regions managed fleet boxes may launch in, keyed by AWS region name. Each names the one approved arm64 image, the subnets and dedicated security groups a box may use, and the instance types allowed there. The grant names exactly these and nothing else. Required when managed_fleets_enabled is true."
+  type = map(object({
+    image           = string
+    subnets         = set(string)
+    security_groups = set(string)
+    instance_types  = set(string)
+  }))
+  default  = {}
+  nullable = false
+  validation {
+    condition     = !var.managed_fleets_enabled || length(var.managed_fleets_regions) > 0
+    error_message = "managed_fleets_regions must name at least one region when managed_fleets_enabled is true."
+  }
+  validation {
+    condition = !var.managed_fleets_enabled || alltrue([
+      for region, cfg in var.managed_fleets_regions :
+      can(regex("^[a-z]{2}(-[a-z]+)+-[0-9]{1,2}$", region)) &&
+      can(regex("^ami-([0-9a-f]{8}|[0-9a-f]{17})$", cfg.image)) &&
+      length(cfg.subnets) > 0 && alltrue([for s in cfg.subnets : can(regex("^subnet-([0-9a-f]{8}|[0-9a-f]{17})$", s))]) &&
+      length(cfg.security_groups) > 0 && length(cfg.security_groups) <= 16 &&
+      alltrue([for g in cfg.security_groups : can(regex("^sg-([0-9a-f]{8}|[0-9a-f]{17})$", g))]) &&
+      length(cfg.instance_types) > 0 &&
+      alltrue([for t in cfg.instance_types : can(regex("^([a-z]+[0-9]+(g|gd|gn|gen))\\.(nano|micro|small|medium|large|xlarge|(2|4|8|12|16|24|32|48|64|96|112)xlarge|metal)$", t))])
+    ])
+    error_message = "Each managed_fleets_regions entry needs an AWS region name as its key, one image ID (ami-...), at least one subnet ID (subnet-...), one to 16 security group IDs (sg-...) and at least one arm64 Graviton instance type. Wildcards are refused."
+  }
+  validation {
+    condition = !var.managed_fleets_enabled || (
+      length(flatten([for cfg in values(var.managed_fleets_regions) : tolist(cfg.subnets)])) == length(distinct(flatten([for cfg in values(var.managed_fleets_regions) : tolist(cfg.subnets)]))) &&
+      length(flatten([for cfg in values(var.managed_fleets_regions) : tolist(cfg.security_groups)])) == length(distinct(flatten([for cfg in values(var.managed_fleets_regions) : tolist(cfg.security_groups)])))
+    )
+    error_message = "A subnet or security group belongs to one region, so the same ID cannot appear under two regions in managed_fleets_regions."
+  }
+}
+
+variable "managed_fleet_bucket_prefix" {
+  description = "Bucket-name prefix reserved for managed fleet buckets (each bucket is this prefix plus 24 hex characters), the console's fleet bucket prefix setting. The grant creates and configures buckets under it only. It must not cover the deployment or data buckets and must not overlap store_bucket_prefix. Required when managed_fleets_enabled is true."
+  type        = string
+  default     = ""
+  nullable    = false
+  validation {
+    condition = !var.managed_fleets_enabled || (
+      can(regex("^[a-z0-9][a-z0-9-]{0,23}$", var.managed_fleet_bucket_prefix)) &&
+      !startswith(var.managed_fleet_bucket_prefix, "xn--") &&
+      !startswith(var.managed_fleet_bucket_prefix, "sthree-") &&
+      !startswith(var.managed_fleet_bucket_prefix, "amzn-s3-demo-")
+    )
+    error_message = "managed_fleet_bucket_prefix must be 1 to 24 lowercase letters, digits or hyphens, starting with a letter or digit, with no wildcards and no reserved S3 prefix. The cap keeps each fleet user's inline policy inside IAM's 2,048-character limit."
+  }
+  validation {
+    condition = !var.managed_fleets_enabled || var.managed_fleet_bucket_prefix == "" || !anytrue([
+      for arn in concat([var.deployment_bucket_arn, var.data_bucket_arn], var.sibling_staging_arns) :
+      startswith(trimprefix(arn, "arn:aws:s3:::"), var.managed_fleet_bucket_prefix)
+    ])
+    error_message = "managed_fleet_bucket_prefix covers this deployment's own deployment, data or staging bucket. Choose a prefix none of them starts with."
+  }
+  validation {
+    condition = !var.managed_fleets_enabled || var.store_bucket_prefix == "" || var.managed_fleet_bucket_prefix == "" || !(
+      startswith(var.store_bucket_prefix, var.managed_fleet_bucket_prefix) ||
+      startswith(var.managed_fleet_bucket_prefix, var.store_bucket_prefix)
+    )
+    error_message = "managed_fleet_bucket_prefix and store_bucket_prefix overlap. Neither may start with the other, so fleet buckets and object stores never share a name space."
+  }
+}
+
+variable "managed_fleet_user_path" {
+  description = "IAM path every managed fleet user lives under, the console's fleet user path setting. It scopes the role's user grant to fleet users only. It must differ from store_user_path and sit outside it."
+  type        = string
+  default     = "/carlos-managed-fleet/"
+  nullable    = false
+  validation {
+    condition = !var.managed_fleets_enabled || (
+      length(var.managed_fleet_user_path) <= 512 &&
+      can(regex("^/([A-Za-z0-9+=,.@_-]+/)+$", var.managed_fleet_user_path))
+    )
+    error_message = "managed_fleet_user_path must be an IAM path below the root, such as /carlos-managed-fleet/, with no wildcards."
+  }
+  validation {
+    condition = !var.managed_fleets_enabled || !(
+      startswith(var.managed_fleet_user_path, var.store_user_path) ||
+      startswith(var.store_user_path, var.managed_fleet_user_path)
+    )
+    error_message = "managed_fleet_user_path overlaps store_user_path. Neither may contain the other, so object storage users and fleet users never share a grant."
   }
 }

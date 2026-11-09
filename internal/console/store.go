@@ -45,8 +45,8 @@ type Store struct {
 	demoSpoolDir string
 	// Set on a request/worker Store copy with its borrowed registry handle.
 	managedRegistry interface {
-		GetFleet(string) (*registry.Fleet, error)
-		ListFleetBoxes(string) ([]registry.FleetBox, error)
+		GetFleetContext(context.Context, string) (*registry.Fleet, error)
+		ListFleetBoxesContext(context.Context, string) ([]registry.FleetBox, error)
 	}
 	claimBucket   release.Store
 	claimSQLAdmit func(context.Context, string, string, string, func(context.Context) error) error

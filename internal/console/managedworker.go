@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -118,8 +119,47 @@ func (s *Server) RunManagedFleetsPass(ctx context.Context, now time.Time) error 
 	}
 	return result
 }
+
+// managedClockKey anchors a pass's time, now, to a clock reading taken when
+// the pass began. managedCurrentTime adds the clock time elapsed since, so
+// decisions that depend on age see slow calls earlier in the pass.
+type managedClockKey struct{}
+type managedClockAnchor struct{ now, started time.Time }
+
+func (s *Server) managedClockNow() time.Time {
+	if s.managedClock != nil {
+		return s.managedClock()
+	}
+	return time.Now()
+}
+
+// managedPassClock anchors ctx once; a step inside a pass keeps the pass's.
+func (s *Server) managedPassClock(ctx context.Context, now time.Time) context.Context {
+	if _, ok := ctx.Value(managedClockKey{}).(managedClockAnchor); ok {
+		return ctx
+	}
+	return context.WithValue(ctx, managedClockKey{}, managedClockAnchor{now: now, started: s.managedClockNow()})
+}
+
+// managedCurrentTime is the pass time plus the clock time elapsed since the
+// pass began: a fresh reading in the pass's own time frame. Deadlines keep
+// using the persisted ReadyAt and launch times.
+func (s *Server) managedCurrentTime(ctx context.Context, now time.Time) time.Time {
+	a, ok := ctx.Value(managedClockKey{}).(managedClockAnchor)
+	if !ok {
+		return now
+	}
+	return a.now.Add(s.managedClockNow().Sub(a.started))
+}
+
+// managedUnpreparedKey carries the operations whose preparation failed in
+// this pass; their never-dispatched reservations do not launch in it.
+type managedUnpreparedKey struct{}
+
 func (s *Server) managedFleetsPass(ctx context.Context, now time.Time) error {
 	ctx = context.WithValue(ctx, managedReadinessPassKey{}, &managedReadinessPass{})
+	ctx = s.managedPassClock(ctx, now)
+	unprepared := map[string]bool{}
 	ops, boxes, err := s.store.ManagedWork(ctx)
 	if err != nil {
 		return errManagedWorker
@@ -144,7 +184,7 @@ func (s *Server) managedFleetsPass(ctx context.Context, now time.Time) error {
 				return errManagedWorker
 			}
 			if !complete || len(owned) == 0 {
-				if e = s.store.failManagedPreparation(ctx, op); e != nil {
+				if e = s.store.failManagedPreparation(ctx, op, "managed_preparation_timeout"); e != nil {
 					return errManagedWorker
 				}
 				continue
@@ -154,6 +194,9 @@ func (s *Server) managedFleetsPass(ctx context.Context, now time.Time) error {
 		e = s.prepareManagedFleet(call, op, owned)
 		cancel()
 		if e != nil {
+			// Credentials, for one, may be unusable: no reservation of this
+			// operation dispatches until a later preparation succeeds.
+			unprepared[op.ID] = true
 			continue
 		}
 		if len(owned) == 0 {
@@ -165,13 +208,18 @@ func (s *Server) managedFleetsPass(ctx context.Context, now time.Time) error {
 			if e != nil {
 				continue
 			}
+			// The fleet lock covers the bounded registry snapshot and the
+			// allocation, as it does for a member's reservation.
+			unlock := s.lockFleet(op.Fleet)
 			_, _ = s.store.AllocatePreparedManaged(ctx, op.ID, snap, s.cfg.ManagedDeployment, now, func(token string) (string, error) { _, hash := deriveManagedEnrolToken(key, token); return hash, nil })
+			unlock()
 		}
 	}
 	_, boxes, err = s.store.ManagedWork(ctx)
 	if err != nil {
 		return errManagedWorker
 	}
+	ctx = context.WithValue(ctx, managedUnpreparedKey{}, unprepared)
 	for _, b := range boxes {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -199,6 +247,10 @@ func (s *Server) managedFleetsPass(ctx context.Context, now time.Time) error {
 		earlier(now.Add(10 * time.Second))
 	}
 	for _, b := range boxes {
+		// A retry schedule never postpones the readiness deadline.
+		if (b.State == "launching" || b.State == "booting" || b.State == "enrolled") && !b.LaunchStartedAt.IsZero() {
+			earlier(b.LaunchStartedAt.Add(20 * time.Minute))
+		}
 		switch {
 		case !b.NextCleanupAt.IsZero():
 			earlier(b.NextCleanupAt)
@@ -208,7 +260,6 @@ func (s *Server) managedFleetsPass(ctx context.Context, now time.Time) error {
 				due = now.Add(10 * time.Second)
 			}
 			earlier(due)
-			earlier(b.LaunchStartedAt.Add(20 * time.Minute))
 		default:
 			earlier(now.Add(10 * time.Second))
 		}
@@ -256,15 +307,80 @@ func (s *Server) managedLaunchRequest(b managedBox) (compute.LaunchSpec, error) 
 	spec.UserData = string(data)
 	return spec, nil
 }
+
+// managedHeldLock is the fleet lock a worker step holds. Slow provider and
+// observation calls give it up through managedOutsideLock.
+type managedHeldLockKey struct{}
+type managedHeldLock struct {
+	fleet  string
+	unlock func()
+}
+
+// errManagedStale reports that the box changed while the fleet lock was
+// released. The step discards what it learned; another pass is woken.
+var errManagedStale = errors.New("managed box changed during an unlocked call")
+
+// managedOutsideLock runs call without the step's fleet lock and without an
+// SQL transaction, under the provider timeout, then takes the lock back and
+// reloads b. Any error ends the step: a changed envelope (errManagedStale),
+// cancellation or SQL. call reports its own result through its closure.
+func (s *Server) managedOutsideLock(ctx context.Context, b managedBox, call func(context.Context)) error {
+	func() {
+		if held, ok := ctx.Value(managedHeldLockKey{}).(*managedHeldLock); ok {
+			held.unlock()
+			defer func() { held.unlock = s.lockFleet(held.fleet) }()
+		}
+		c, cancel := context.WithTimeout(ctx, managedCallTimeout)
+		defer cancel()
+		call(c)
+	}()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	current, err := s.loadManagedBox(ctx, b)
+	if err != nil {
+		return err
+	}
+	if current.storedLaunch != b.storedLaunch || current.State != b.State || current.CloudID != b.CloudID || !current.EnrolUsedAt.Equal(b.EnrolUsedAt) {
+		s.wakeManagedFleets()
+		return errManagedStale
+	}
+	return nil
+}
+
+// stepManagedBox holds the fleet lock to reload, validate and commit, and
+// for registry authority changes. Compute, readiness and ready-object I/O
+// run outside it; their results apply only to an unchanged envelope.
 func (s *Server) stepManagedBox(ctx context.Context, b managedBox, now time.Time) error {
 	if s.cfg.HostClaim {
 		return errManagedHostClaim
 	}
-	defer s.lockFleet(b.Fleet)()
+	held := &managedHeldLock{fleet: b.Fleet, unlock: s.lockFleet(b.Fleet)}
+	defer func() { held.unlock() }()
+	ctx = s.managedPassClock(ctx, now)
+	err := s.stepManagedBoxHeld(context.WithValue(ctx, managedHeldLockKey{}, held), b, now)
+	if errors.Is(err, errManagedStale) {
+		return nil
+	}
+	return err
+}
+func (s *Server) stepManagedBoxHeld(ctx context.Context, b managedBox, now time.Time) error {
 	var err error
 	b, err = s.loadManagedBox(ctx, b)
 	if err != nil {
 		return err
+	}
+	// Deadlines precede every retry schedule: an hourly backoff never
+	// postpones or renews them. Publishing and ready boxes have none.
+	switch b.State {
+	case "reserved":
+		if !now.Before(b.CreatedAt.Add(30 * time.Minute)) {
+			return s.failManagedBoxHeld(ctx, b, "managed_preparation_timeout", now)
+		}
+	case "launching", "booting", "enrolled":
+		if !b.LaunchStartedAt.IsZero() && !now.Before(b.LaunchStartedAt.Add(20*time.Minute)) {
+			return s.failManagedBoxHeld(ctx, b, "managed_readiness_timeout", now)
+		}
 	}
 	if !b.NextCleanupAt.IsZero() && now.Before(b.NextCleanupAt) {
 		return nil
@@ -282,11 +398,16 @@ func (s *Server) stepManagedBox(ctx context.Context, b managedBox, now time.Time
 		return s.cleanupManagedBox(ctx, b, now)
 	}
 	if b.State == "reserved" {
-		if !now.Before(b.CreatedAt.Add(30 * time.Minute)) {
-			return s.failManagedBoxHeld(ctx, b, "managed_preparation_timeout", now)
-		}
 		if s.cfg.ManagedCompute == nil || b.Storage.Bucket == "" || b.Storage.Region == "" {
 			return nil
+		}
+		// Nothing launches after this pass failed to prepare the operation,
+		// nor for a fleet waiting for an operator.
+		if unprepared, _ := ctx.Value(managedUnpreparedKey{}).(map[string]bool); unprepared[b.OpID] {
+			return nil
+		}
+		if waiting, err := s.managedFleetNeedsOperator(ctx, b); err != nil || waiting {
+			return err
 		}
 		// Validate before recording an attempt: a changed key on a never-launched
 		// reservation is positive evidence that no cloud instance exists.
@@ -304,16 +425,14 @@ func (s *Server) stepManagedBox(ctx context.Context, b managedBox, now time.Time
 		if err != nil {
 			return err
 		}
-		return s.launchManagedBox(ctx, b, now)
+		// Only this call follows the durable launching commit directly.
+		return s.launchManagedBox(ctx, b, now, true)
 	}
 	if !b.EnrolUsedAt.IsZero() && (b.State == "launching" || b.State == "booting") {
 		return s.failManagedBoxHeld(ctx, b, "managed_enrolment_incomplete", now)
 	}
 	if b.LaunchStartedAt.IsZero() {
 		return s.failManagedBoxHeld(ctx, b, "managed_launch_time_missing", now)
-	}
-	if !now.Before(b.LaunchStartedAt.Add(20 * time.Minute)) {
-		return s.failManagedBoxHeld(ctx, b, "managed_readiness_timeout", now)
 	}
 	if b.State == "enrolled" {
 		if !b.LastHeartbeatAt.IsZero() && now.Before(b.LastHeartbeatAt.Add(time.Minute)) {
@@ -324,8 +443,12 @@ func (s *Server) stepManagedBox(ctx context.Context, b managedBox, now time.Time
 	if s.cfg.ManagedCompute == nil {
 		return nil
 	}
-	found, err := s.findManagedBox(ctx, b)
-	if err != nil {
+	var found []compute.Instance
+	var findErr error
+	if err = s.managedOutsideLock(ctx, b, func(c context.Context) { found, findErr = s.findManagedBox(c, b) }); err != nil {
+		return err
+	}
+	if findErr != nil {
 		return s.managedRetry(ctx, b, "managed_find_failed", now, false)
 	}
 	if len(found) > 1 {
@@ -339,23 +462,42 @@ func (s *Server) stepManagedBox(ctx context.Context, b managedBox, now time.Time
 		return s.observeManagedInstance(ctx, b, a, now)
 	}
 	if b.State == "launching" && b.CloudID == "" {
-		return s.launchManagedBox(ctx, b, now)
+		// A recovery call, including one after a restart between the
+		// launching commit and dispatch: an earlier request may have landed.
+		return s.launchManagedBox(ctx, b, now, false)
 	}
 	return s.managedRetry(ctx, b, "managed_instance_missing", now, false)
+}
+
+// managedFleetNeedsOperator reads the fleet's credential state from SQL.
+func (s *Server) managedFleetNeedsOperator(ctx context.Context, b managedBox) (bool, error) {
+	var state string
+	err := s.store.db.QueryRowContext(ctx, `SELECT credential_state FROM managed_fleet_storage WHERE fleet=? AND account=?`, b.Fleet, b.Account).Scan(&state)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	return state == managedNeedsOperator, err
 }
 func managedInstanceMatches(b managedBox, a compute.Instance) bool {
 	return a.CloudID != "" && a.Identity == b.Launch.Identity && a.Region == b.Launch.Region && a.Region == b.Region
 }
+
+// findManagedBox is the provider call alone; callers run it through
+// managedOutsideLock.
 func (s *Server) findManagedBox(ctx context.Context, b managedBox) ([]compute.Instance, error) {
-	call, cancel := context.WithTimeout(ctx, managedCallTimeout)
-	defer cancel()
-	found, err := s.cfg.ManagedCompute.Find(call, b.Launch.Region, b.Launch.Identity)
+	found, err := s.cfg.ManagedCompute.Find(ctx, b.Launch.Region, b.Launch.Identity)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
 	return found, err
 }
-func (s *Server) launchManagedBox(ctx context.Context, b managedBox, now time.Time) error {
+
+// launchManagedBox dispatches the frozen request outside the fleet lock.
+// firstDispatch is true only for the call that directly follows the live
+// reserved-to-launching commit: there alone ErrLaunchRejected proves that
+// nothing launched. After any possible earlier dispatch a rejection, like a
+// token conflict, leaves quota held for identity-checked cleanup.
+func (s *Server) launchManagedBox(ctx context.Context, b managedBox, now time.Time, firstDispatch bool) error {
 	spec, err := s.managedLaunchRequest(b)
 	if err != nil {
 		return s.failManagedBoxHeld(ctx, b, "enrolment key changed", now)
@@ -363,16 +505,22 @@ func (s *Server) launchManagedBox(ctx context.Context, b managedBox, now time.Ti
 	if s.cfg.ManagedCompute == nil {
 		return nil
 	}
-	call, cancel := context.WithTimeout(ctx, managedCallTimeout)
-	a, err := s.cfg.ManagedCompute.Launch(call, spec)
-	cancel()
-	if errors.Is(err, compute.ErrLaunchRejected) {
+	var a compute.Instance
+	var launchErr error
+	if err = s.managedOutsideLock(ctx, b, func(c context.Context) { a, launchErr = s.cfg.ManagedCompute.Launch(c, spec) }); err != nil {
+		return err
+	}
+	switch {
+	case errors.Is(launchErr, compute.ErrLaunchConflict):
+		return s.failManagedBoxHeld(ctx, b, "managed_launch_conflict", now)
+	case errors.Is(launchErr, compute.ErrLaunchRejected) && firstDispatch:
 		next := b
 		next.State = "terminated"
 		next.LastError = "managed_launch_rejected"
 		return s.saveManagedBox(ctx, b, next, now)
-	}
-	if err != nil {
+	case errors.Is(launchErr, compute.ErrLaunchRejected):
+		return s.failManagedBoxHeld(ctx, b, "managed_launch_uncertain", now)
+	case launchErr != nil:
 		return s.managedRetry(ctx, b, "managed_launch_uncertain", now, false)
 	}
 	if !managedInstanceMatches(b, a) {
@@ -481,8 +629,12 @@ func (s *Server) cleanupManagedBox(ctx context.Context, b managedBox, now time.T
 	if s.cfg.ManagedCompute == nil {
 		return s.managedRetry(ctx, b, "managed_provider_unavailable", now, true)
 	}
-	found, err := s.findManagedBox(ctx, b)
-	if err != nil {
+	var found []compute.Instance
+	var findErr error
+	if err = s.managedOutsideLock(ctx, b, func(c context.Context) { found, findErr = s.findManagedBox(c, b) }); err != nil {
+		return err
+	}
+	if findErr != nil {
 		return s.managedRetry(ctx, b, "managed_find_failed", now, true)
 	}
 	if len(found) > 1 {
@@ -494,9 +646,11 @@ func (s *Server) cleanupManagedBox(ctx context.Context, b managedBox, now time.T
 			reason = b.RecoveryReason
 		}
 		if b.CloudID != "" && !b.TerminateAttemptedAt.IsZero() && b.TerminateAttemptCloudID == b.CloudID {
-			call, cancel := context.WithTimeout(ctx, managedCallTimeout)
-			exact, lookupErr := s.cfg.ManagedCompute.Lookup(call, b.Region, b.CloudID)
-			cancel()
+			var exact compute.Instance
+			var lookupErr error
+			if err = s.managedOutsideLock(ctx, b, func(c context.Context) { exact, lookupErr = s.cfg.ManagedCompute.Lookup(c, b.Region, b.CloudID) }); err != nil {
+				return err
+			}
 			absent := errors.Is(lookupErr, os.ErrNotExist)
 			if lookupErr != nil && !absent {
 				return s.managedRetry(ctx, b, "managed_find_failed", now, true)
@@ -548,12 +702,16 @@ func (s *Server) cleanupManagedBox(ctx context.Context, b managedBox, now time.T
 	if err != nil {
 		return err
 	}
-	call, cancel := context.WithTimeout(ctx, managedCallTimeout)
-	err = s.cfg.ManagedCompute.Terminate(call, b.Region, b.CloudID, b.Launch.Identity)
-	cancel()
-	if err != nil {
+	// The termination intent is durable; the call runs without the lock.
+	var terminateErr error
+	if err = s.managedOutsideLock(ctx, b, func(c context.Context) {
+		terminateErr = s.cfg.ManagedCompute.Terminate(c, b.Region, b.CloudID, b.Launch.Identity)
+	}); err != nil {
+		return err
+	}
+	if terminateErr != nil {
 		reason := "managed_terminate_uncertain"
-		if errors.Is(err, compute.ErrIdentityMismatch) {
+		if errors.Is(terminateErr, compute.ErrIdentityMismatch) {
 			reason = "managed_identity_mismatch"
 		}
 		return s.managedRetry(ctx, b, reason, now, true)
@@ -573,23 +731,48 @@ type managedReadyObject struct {
 	Op      string    `json:"op"`
 }
 
+// managedPublicationFreshFor is how long completed checks may authorize a
+// first ready-object PUT. Older or missing ReadinessCheckedAt needs a refresh.
+const managedPublicationFreshFor = time.Minute
+
+// verifyManagedPublication classifies the ready object first. A matching
+// object is authority already granted (C08) and completes ready whatever the
+// box looks like now; a mismatched or unreadable one is uncertainty. Only a
+// definitely absent object may be written, create-only, with the original
+// ReadyAt and operation, and only on six checks completed within the last
+// minute. The worker is the one publisher and no member path fails or
+// replaces a publishing box, so this I/O runs without the fleet lock.
 func (s *Server) verifyManagedPublication(ctx context.Context, b managedBox, now time.Time) error {
 	if s.cfg.Releases == nil {
 		return s.managedPublicationUncertain(ctx, b, now)
 	}
-	call, cancel := context.WithTimeout(ctx, managedCallTimeout)
-	defer cancel()
-	raw, _, err := s.cfg.Releases.Get(call, managedReadyKey(b))
-	if errors.Is(err, os.ErrNotExist) && !b.ReadyAt.IsZero() && b.ReadyAt.Before(b.LaunchStartedAt.Add(20*time.Minute)) {
-		body, marshalErr := json.Marshal(managedReadyObject{Fleet: b.Fleet, Label: b.Label, ReadyAt: b.ReadyAt, Op: b.OpID})
-		if marshalErr != nil {
-			return errManagedWorker
-		}
-		// A timeout may hide a successful write. Only the following GET decides
-		// whether publication is known, absent, or uncertain.
-		_, _ = s.cfg.Releases.Put(call, managedReadyKey(b), body, "")
-		raw, _, err = s.cfg.Releases.Get(call, managedReadyKey(b))
+	key := managedReadyKey(b)
+	var raw []byte
+	var err, getErr error
+	if err = s.managedOutsideLock(ctx, b, func(c context.Context) { raw, _, getErr = s.cfg.Releases.Get(c, key) }); err != nil {
+		return err
 	}
+	if errors.Is(getErr, os.ErrNotExist) && !b.ReadyAt.IsZero() && b.ReadyAt.Before(b.LaunchStartedAt.Add(20*time.Minute)) {
+		read, published, err := s.managedPublishFresh(ctx, b, now)
+		if err != nil {
+			return err
+		}
+		if !published {
+			var passed bool
+			if b, passed, err = s.refreshManagedPublication(ctx, b, now); err != nil {
+				return err
+			}
+			if passed {
+				if read, published, err = s.managedPublishFresh(ctx, b, now); err != nil {
+					return err
+				}
+			}
+		}
+		if published {
+			raw, getErr = read.raw, read.err
+		}
+	}
+	err = getErr
 	if errors.Is(err, os.ErrNotExist) {
 		if now.Before(b.LaunchStartedAt.Add(20 * time.Minute)) {
 			return nil
@@ -623,6 +806,37 @@ func (s *Server) verifyManagedPublication(ctx context.Context, b managedBox, now
 	}
 	s.bumpSerial(ctx)
 	return s.finishManagedDrain(ctx, b, now)
+}
+
+// managedReadyRead is the GET that follows a ready-object PUT.
+type managedReadyRead struct {
+	raw []byte
+	err error
+}
+
+// managedPublishFresh is the only create-only PUT of an absent ready object,
+// and the one place its freshness invariant is enforced. Inside the unlocked
+// call, immediately before the PUT, it takes a clock reading and requires
+// b's persisted six checks to all pass and to have completed less than
+// managedPublicationFreshFor before it; ReadinessCheckedAt is the completion
+// time read inside the observation. A timeout may hide a successful write, so
+// only the following GET decides. published false means no PUT was issued.
+func (s *Server) managedPublishFresh(ctx context.Context, b managedBox, now time.Time) (managedReadyRead, bool, error) {
+	body, err := json.Marshal(managedReadyObject{Fleet: b.Fleet, Label: b.Label, ReadyAt: b.ReadyAt, Op: b.OpID})
+	if err != nil {
+		return managedReadyRead{}, false, errManagedWorker
+	}
+	var read managedReadyRead
+	published := false
+	err = s.managedOutsideLock(ctx, b, func(c context.Context) {
+		if !managedChecksFresh(b, s.managedCurrentTime(ctx, now)) {
+			return
+		}
+		published = true
+		_, _ = s.cfg.Releases.Put(c, managedReadyKey(b), body, "")
+		read.raw, _, read.err = s.cfg.Releases.Get(c, managedReadyKey(b))
+	})
+	return read, published, err
 }
 func (s *Server) managedPublicationUncertain(ctx context.Context, b managedBox, now time.Time) error {
 	return s.managedRetry(ctx, b, "uncertain", now, !now.Before(b.LaunchStartedAt.Add(20*time.Minute)))

@@ -45,13 +45,18 @@ func (f *Fake) FleetCredentials(ctx context.Context, fleet string) (Credentials,
 	}
 	return Credentials{ID: f.latest[fleet]}, nil
 }
-func (f *Fake) RotateFleetCredentials(ctx context.Context, fleet, keep string) (Credentials, error) {
+func (f *Fake) RotateFleetCredentials(ctx context.Context, fleet, keep string, delivered []string) (Credentials, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return Credentials{}, err
 	}
 	keys := f.keys[fleet]
+	for _, id := range delivered {
+		if id != keep && keys[id] {
+			return Credentials{}, fmt.Errorf("%w: %s", ErrDeliveredKeyStillLive, id)
+		}
+	}
 	if keep != "" && !keys[keep] {
 		return Credentials{}, errors.New("fleet credential to keep not found")
 	}
@@ -69,4 +74,18 @@ func (f *Fake) RotateFleetCredentials(ctx context.Context, fleet, keep string) (
 	keys[id] = true
 	f.latest[fleet] = id
 	return Credentials{ID: id, Secret: []byte(fmt.Sprintf("fake-secret-%d", f.nextKey))}, nil
+}
+
+// DeleteKey removes one key, as an operator deleting it in IAM would.
+func (f *Fake) DeleteKey(fleet, id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.keys[fleet], id)
+}
+
+// KeyLive reports whether the fleet still holds key id.
+func (f *Fake) KeyLive(fleet, id string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.keys[fleet][id]
 }

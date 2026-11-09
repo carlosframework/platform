@@ -45,6 +45,10 @@ type apiFleetShowReply struct {
 	Managed   bool                   `json:"managed"`
 	Boxes     []apiFleetShowBox      `json:"boxes"`
 	Operation *apiFleetShowOperation `json:"operation,omitempty"`
+	// The fleet credential's state, such as needs-operator: codes only,
+	// never a key or secret. Absent on a fleet that needs nothing.
+	CredentialState  string `json:"credential_state,omitempty"`
+	CredentialReason string `json:"credential_reason,omitempty"`
 }
 
 func (s *apiSession) showFleet(ctx context.Context, a apiAcct, name string) (apiFleetShowReply, error) {

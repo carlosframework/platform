@@ -2,6 +2,7 @@ package registry
 
 import (
 	"context"
+	"encoding/gob"
 	"errors"
 	"io"
 	"os"
@@ -288,5 +289,158 @@ func TestStatelessServingProjectionRemote(t *testing.T) {
 	rows, err := r.ResidentInstances()
 	if err != nil || len(rows) != 1 {
 		t.Fatalf("residents=%v %v", rows, err)
+	}
+}
+
+func TestFleetContextRemote(t *testing.T) {
+	r, _ := remoteTestRegistry(t)
+	fleetContextFixture(t, r)
+	checkFleetContext(t, r)
+
+	// A worker that never answers: the context must cancel the real call (the
+	// pipe closes), not abandon a goroutine around an uncancellable one.
+	connect := r.remote.connect
+	if err := r.remote.disconnect(); err != nil {
+		t.Fatal(err)
+	}
+	for _, method := range []string{"GetFleet", "ListFleetBoxes"} {
+		t.Run(method, func(t *testing.T) {
+			requestR, requestW := io.Pipe()
+			responseR, responseW := io.Pipe()
+			received := make(chan remoteRequest, 1)
+			parked := make(chan struct{})
+			r.remote.connect = func() (io.WriteCloser, io.ReadCloser, func() error, error) {
+				go func() {
+					defer close(parked)
+					if gob.NewEncoder(responseW).Encode(remoteResponse{}) != nil {
+						return
+					}
+					var q remoteRequest
+					if gob.NewDecoder(requestR).Decode(&q) == nil {
+						received <- q
+					}
+					_, _ = io.Copy(io.Discard, requestR)
+				}()
+				return requestW, responseR, func() error { return nil }, nil
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				var err error
+				if method == "GetFleet" {
+					_, err = r.GetFleetContext(ctx, "production")
+				} else {
+					_, err = r.ListFleetBoxesContext(ctx, "production")
+				}
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("parked %s = %v", method, err)
+				}
+			case <-time.After(10 * time.Second):
+				requestR.Close()
+				responseW.Close()
+				t.Fatalf("parked %s ignored its context", method)
+			}
+			select {
+			case q := <-received:
+				if q.Method != method || q.Deadline == 0 {
+					t.Fatalf("request %+v carried no deadline", q)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("request never reached the worker")
+			}
+			select {
+			case <-parked:
+			case <-time.After(10 * time.Second):
+				t.Fatal("parked worker stayed blocked after cancellation")
+			}
+			requestR.Close()
+			responseW.Close()
+		})
+	}
+	r.remote.connect = connect
+	if f, err := r.GetFleet("production"); err != nil || f == nil || f.Bucket != "bucket" {
+		t.Fatalf("legacy read after cancellation = %+v, %v", f, err)
+	}
+}
+
+// A read queued behind another request on the same handle honours its own
+// context while it waits for the slot, and the parked request it waited
+// behind is neither disconnected nor disturbed.
+func TestFleetContextRemoteQueued(t *testing.T) {
+	r, _ := remoteTestRegistry(t)
+	if err := r.remote.disconnect(); err != nil {
+		t.Fatal(err)
+	}
+	requestR, requestW := io.Pipe()
+	responseR, responseW := io.Pipe()
+	defer requestR.Close()
+	defer responseW.Close()
+	release := make(chan struct{})
+	entered := make(chan struct{})
+	connects := 0
+	r.remote.connect = func() (io.WriteCloser, io.ReadCloser, func() error, error) {
+		connects++
+		go func() {
+			enc, dec := gob.NewEncoder(responseW), gob.NewDecoder(requestR)
+			if enc.Encode(remoteResponse{}) != nil {
+				return
+			}
+			for first := true; ; first = false {
+				var q remoteRequest
+				if dec.Decode(&q) != nil {
+					return
+				}
+				if first {
+					close(entered)
+					<-release
+				}
+				if enc.Encode(remoteResponse{Fleet: &Fleet{Name: q.Name}}) != nil {
+					return
+				}
+			}
+		}()
+		return requestW, responseR, func() error { return nil }, nil
+	}
+	parked := make(chan error, 1)
+	go func() {
+		f, err := r.GetFleet("production")
+		if err == nil && (f == nil || f.Name != "production") {
+			err = errors.New("parked request lost its answer")
+		}
+		parked <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("first request never reached the worker")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	queued := make(chan error, 1)
+	go func() {
+		_, err := r.GetFleetContext(ctx, "queued")
+		queued <- err
+	}()
+	select {
+	case err := <-queued:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("queued read = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		close(release)
+		<-queued
+		t.Fatal("queued read waited past its deadline behind another request")
+	}
+	close(release)
+	if err := <-parked; err != nil {
+		t.Fatalf("parked request: %v", err)
+	}
+	if f, err := r.GetFleet("after"); err != nil || f == nil || f.Name != "after" || connects != 1 {
+		t.Fatalf("after release: %+v %v, connects=%d", f, err, connects)
 	}
 }

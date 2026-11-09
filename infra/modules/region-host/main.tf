@@ -684,32 +684,56 @@ data "aws_caller_identity" "current" {}
 
 # The ceiling. Every store user is created under this boundary (objstore's
 # EnsureUser stamps it, and the role policy below REFUSES CreateUser without
-# it), so a store credential can never do more than S3 on this deployment's
-# own store buckets — no matter what inline policy the console writes.
+# it), so a store credential can never do more than this boundary's S3 grants,
+# whatever inline policy the console writes: on the store buckets, and, when
+# managed fleets are also on, the fleet data actions on the fleet buckets
+# too, because the ceiling is shared with managed fleet users. What a store
+# credential can actually do is its inline policy within that ceiling, which
+# objstore writes for its one bucket only.
 #
 # This is the answer to the escalation the grant would otherwise open: a role
 # that may CreateUser and PutUserPolicy can mint a principal wider than
 # itself, and scoping those calls to an IAM path does not help, because a path
 # says which user is made and nothing about what it may do.
+#
+# Managed fleet users (managed_fleets.tf) are made under this same boundary,
+# so it exists when either feature is on. Its statements are concatenated:
+# the object-storage pair only with a store prefix, the fleet statements only
+# with managed fleets, so an object-storage-only deployment renders it byte
+# for byte as before. The name stays fixed, and the description is set only
+# at creation: IAM cannot change a policy's description in place, so a change
+# would replace a policy every existing user is bound to. An existing store
+# boundary keeps its text; one first created for managed fleets says so.
+locals {
+  store_boundary_statements = [
+    {
+      Effect   = "Allow"
+      Action   = ["s3:ListBucket", "s3:GetBucketLocation"]
+      Resource = "arn:aws:s3:::${var.store_bucket_prefix}*"
+    },
+    {
+      Effect   = "Allow"
+      Action   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
+      Resource = "arn:aws:s3:::${var.store_bucket_prefix}*/*"
+    },
+  ]
+}
+
 resource "aws_iam_policy" "store_user_boundary" {
-  count       = var.store_bucket_prefix == "" ? 0 : 1
+  count       = var.store_bucket_prefix != "" || var.managed_fleets_enabled ? 1 : 0
   name        = "${var.iam_name}-store-boundary"
-  description = "Permissions ceiling for CARLOS object-store users. Intersected with each user's inline policy, which narrows it to that user's one bucket."
+  description = var.store_bucket_prefix != "" ? "Permissions ceiling for CARLOS object-store users. Intersected with each user's inline policy, which narrows it to that user's one bucket." : "Permissions ceiling for CARLOS managed fleet users, and for object-store users if object storage is switched on. Intersected with each user's inline policy, which narrows it to that user's one bucket."
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [
-      {
-        Effect   = "Allow"
-        Action   = ["s3:ListBucket", "s3:GetBucketLocation"]
-        Resource = "arn:aws:s3:::${var.store_bucket_prefix}*"
-      },
-      {
-        Effect   = "Allow"
-        Action   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
-        Resource = "arn:aws:s3:::${var.store_bucket_prefix}*/*"
-      },
-    ]
+    Statement = concat(
+      [for st in local.store_boundary_statements : st if var.store_bucket_prefix != ""],
+      [for st in local.managed_boundary_statements : st if var.managed_fleets_enabled],
+    )
   })
+  lifecycle {
+    # Switching the other feature on later must not replace the boundary.
+    ignore_changes = [description]
+  }
 }
 
 resource "aws_iam_role_policy" "host_store" {

@@ -227,7 +227,7 @@ func (r *Registry) dispatchRemote(ctx context.Context, q remoteRequest, callback
 	case "SetManagedFleetBucket":
 		out.Changed, err = r.SetManagedFleetBucket(q.F.Name, q.F.Account, q.F.Bucket)
 	case "GetFleet":
-		out.Fleet, err = r.GetFleet(q.Name)
+		out.Fleet, err = r.GetFleetContext(ctx, q.Name)
 	case "ListFleets":
 		out.Fleets, err = r.ListFleets()
 	case "SetFleetSecretsKey":
@@ -249,7 +249,7 @@ func (r *Registry) dispatchRemote(ctx context.Context, q remoteRequest, callback
 	case "MarkFleetBoxLabelled":
 		err = r.MarkFleetBoxLabelled(q.Fleet, q.Label, q.At)
 	case "ListFleetBoxes":
-		out.FleetBoxes, err = r.ListFleetBoxes(q.Fleet)
+		out.FleetBoxes, err = r.ListFleetBoxesContext(ctx, q.Fleet)
 	case "FleetChannelAuth":
 		out.StringMap, err = r.FleetChannelAuth()
 	case "PutAccount":

@@ -39,7 +39,7 @@ func (f *Fake) Launch(ctx context.Context, s LaunchSpec) (Instance, error) {
 	}
 	if cloudID, ok := f.tokens[s.ClientToken]; ok && s.ClientToken != "" {
 		if !reflect.DeepEqual(f.specs[cloudID], s) {
-			return Instance{}, fmt.Errorf("%w: client token reused with different launch spec", ErrLaunchRejected)
+			return Instance{}, fmt.Errorf("%w: client token reused with different launch spec", ErrLaunchConflict)
 		}
 		return f.instances[cloudID], nil
 	}

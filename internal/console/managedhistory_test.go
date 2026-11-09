@@ -32,6 +32,10 @@ func managedPreparationFixture(t *testing.T) (*Server, consoleRegistry) {
 	s.managed.watch = &managedTestWatch{ok: true}
 	s.managed.snapshot = managedConfigSnapshot{Config: validManagedConfig()}
 	s.managed.read = true
+	// A frozen clock: no wall time elapses inside a pass, so stamps equal
+	// the pass time. Clock-sensitive tests install a controlled one.
+	fixed := time.Now()
+	s.managedClock = func() time.Time { return fixed }
 	return s, reg
 }
 func setManagedHistory(t *testing.T, s *Server, st provision.HostsState) {
@@ -267,6 +271,7 @@ func TestManagedSealKeyLost(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	var delivered []string
 	for _, lost := range []bool{true, false} {
 		if lost {
 			if e = os.Remove(s.cfg.AlertSealKeyPath); e != nil {
@@ -277,11 +282,18 @@ func TestManagedSealKeyLost(t *testing.T) {
 			if e != nil {
 				t.Fatal(e)
 			}
+			// The first delivered key is still live beside the second: the
+			// second loss waits until an operator deletes it in IAM.
+			if _, e = s.managedFleetCredentials(ctx, op.Fleet, op.Account); !errors.Is(e, errManagedNeedsOperator) {
+				t.Fatal("second loss rotated past a live delivered key", e)
+			}
+			s.cfg.ManagedStorage.(*fleetstore.Fake).DeleteKey(op.Fleet, delivered[0])
 		}
 		next, e := s.managedFleetCredentials(ctx, op.Fleet, op.Account)
 		if e != nil || next.ID == first.ID {
 			t.Fatal("rotation", next.ID, e)
 		}
+		delivered = append(delivered, first.ID)
 		first = next
 	}
 	key, _, e := openManagedEnrolKey(s.cfg.AlertSealKeyPath)
@@ -373,6 +385,7 @@ type managedStorageSpy struct {
 	fail               bool
 	drift              bool
 	keeps              []string
+	delivered          [][]string
 }
 
 func (p *managedStorageSpy) EnsureFleetStorage(ctx context.Context, fleet, region string) (fleetstore.FleetStorage, error) {
@@ -386,10 +399,11 @@ func (p *managedStorageSpy) EnsureFleetStorage(ctx context.Context, fleet, regio
 	}
 	return v, e
 }
-func (p *managedStorageSpy) RotateFleetCredentials(ctx context.Context, fleet, keep string) (fleetstore.Credentials, error) {
+func (p *managedStorageSpy) RotateFleetCredentials(ctx context.Context, fleet, keep string, delivered []string) (fleetstore.Credentials, error) {
 	p.rotations++
 	p.keeps = append(p.keeps, keep)
-	return p.Fake.RotateFleetCredentials(ctx, fleet, keep)
+	p.delivered = append(p.delivered, slices.Clone(delivered))
+	return p.Fake.RotateFleetCredentials(ctx, fleet, keep, delivered)
 }
 func TestManagedFleetCredentialsLostSealWrite(t *testing.T) {
 	s, _ := managedPreparationFixture(t)

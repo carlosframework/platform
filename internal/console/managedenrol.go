@@ -3,6 +3,7 @@ package console
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -17,8 +18,26 @@ import (
 // COPY: these refusals await the controller's copy review.
 var errManagedEnrolForbidden = errors.New("enrolment token is invalid or unavailable")
 
+// errManagedEnrolRetryable is a refusal before the token claim: the token is
+// still unused, so the box may retry until it expires. writeManagedEnrolError
+// is its only HTTP mapping.
+var errManagedEnrolRetryable = errors.New("managed enrolment is temporarily unavailable")
+
 const managedEnrolInvalid = "invalid enrolment report"
 const managedEnrolRetry = "too many enrolment requests. try again later"
+const managedEnrolUnavailable = "enrolment is temporarily unavailable. try again shortly"
+
+// writeManagedEnrolError keeps every refusal body generic: no provider
+// error, token or registry path reaches the box.
+func writeManagedEnrolError(w http.ResponseWriter, err error) {
+	w.Header().Set("Cache-Control", "no-store")
+	if errors.Is(err, errManagedEnrolRetryable) {
+		w.Header().Set("Retry-After", "5")
+		jsonError(w, http.StatusServiceUnavailable, managedEnrolUnavailable)
+		return
+	}
+	jsonError(w, http.StatusForbidden, errManagedEnrolForbidden.Error())
+}
 
 type managedEnrolRequest struct {
 	Token          string `json:"token"`
@@ -60,26 +79,41 @@ func (s *Server) handleManagedEnrol(w http.ResponseWriter, r *http.Request) {
 	}
 	reply, err := s.enrolManagedBox(r.Context(), managedEnrolRequest{Token: wire.Token, DataDirEmpty: *wire.Empty, DataDirEntries: *wire.Entries}, now)
 	if err != nil {
-		jsonError(w, 403, errManagedEnrolForbidden.Error())
+		writeManagedEnrolError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, reply)
 }
 
+// Until the token claim, unavailable SQL, registry or history work returns
+// errManagedEnrolRetryable with the token unused. Invalid identity, a
+// nonempty data directory, used or expired tokens and permanent history
+// refusals stay errManagedEnrolForbidden, as does everything from the claim on.
 func (s *Server) enrolManagedBox(ctx context.Context, in managedEnrolRequest, now time.Time) (managedEnrolReply, error) {
 	refused := func() (managedEnrolReply, error) { return managedEnrolReply{}, errManagedEnrolForbidden }
+	retry := func() (managedEnrolReply, error) { return managedEnrolReply{}, errManagedEnrolRetryable }
 	if s.cfg.HostClaim || in.DataDirEntries < 0 || !managedHashRE.MatchString(in.Token) || now.UnixNano() <= 0 {
 		return refused()
 	}
 	digest := sha256.Sum256([]byte(in.Token))
 	hash := hex.EncodeToString(digest[:])
 	boxes, err := managedLoadBoxes(ctx, s.store.db, `WHERE json_extract(CAST(launch AS TEXT),'$.EnrolHash')=? AND json_extract(CAST(launch AS TEXT),'$.EnrolHash') != ''`, hash)
-	if err != nil || len(boxes) != 1 {
+	if err != nil {
+		return retry()
+	}
+	if len(boxes) != 1 {
 		return refused()
 	}
 	defer s.lockFleet(boxes[0].Fleet)()
-	b, err := s.loadManagedBox(ctx, boxes[0])
-	if err != nil || b.EnrolHash != hash || !b.EnrolUsedAt.IsZero() || (b.State != "launching" && b.State != "booting") || b.LaunchStartedAt.IsZero() || now.Before(b.LaunchStartedAt) || !now.Before(b.EnrolExpires) {
+	boxes, err = managedLoadBoxes(ctx, s.store.db, `WHERE fleet=? AND label=? AND op_id=?`, boxes[0].Fleet, boxes[0].Label, boxes[0].OpID)
+	if err != nil {
+		return retry()
+	}
+	if len(boxes) != 1 {
+		return refused()
+	}
+	b := boxes[0]
+	if b.EnrolHash != hash || !b.EnrolUsedAt.IsZero() || (b.State != "launching" && b.State != "booting") || b.LaunchStartedAt.IsZero() || now.Before(b.LaunchStartedAt) || !now.Before(b.EnrolExpires) {
 		return refused()
 	}
 	if !in.DataDirEmpty || in.DataDirEntries != 0 {
@@ -92,24 +126,38 @@ func (s *Server) enrolManagedBox(ctx context.Context, in managedEnrolRequest, no
 		s.wakeManagedFleets()
 		return refused()
 	}
+	// A fleet waiting for an operator delivers no credential. The token
+	// stays unused, so the box retries until the condition is resolved.
+	var credentialState string
+	if err = s.store.db.QueryRowContext(ctx, `SELECT credential_state FROM managed_fleet_storage WHERE fleet=? AND account=?`, b.Fleet, b.Account).Scan(&credentialState); err != nil && err != sql.ErrNoRows {
+		return retry()
+	}
+	if credentialState == managedNeedsOperator {
+		return retry()
+	}
 	if s.cfg.TunnelHost == "" {
-		return refused()
+		return retry()
 	}
 	reg, err := openRegistry(s.cfg.Registry)
 	if err != nil {
-		return refused()
+		return retry()
 	}
-	fleet, err := reg.GetFleet(b.Fleet)
-	if err != nil || fleet == nil || !fleet.Managed || fleet.Account != b.Account || fleet.Bucket != b.Storage.Bucket {
+	fleet, err := reg.GetFleetContext(ctx, b.Fleet)
+	if err != nil {
+		return retry()
+	}
+	if fleet == nil || !fleet.Managed || fleet.Account != b.Account || fleet.Bucket != b.Storage.Bucket {
 		return refused()
 	}
 	// History admission precedes both the durable claim and active authority.
-	if err = s.admitManagedHistory(ctx, *fleet, b.Label); err != nil {
+	if err = s.admitManagedHistory(ctx, *fleet, b.Label); errors.Is(err, errManagedHistoryUnavailable) {
+		return retry()
+	} else if err != nil {
 		return refused()
 	}
 	token, tokenHash, err := mintFleetToken()
 	if err != nil {
-		return refused()
+		return retry()
 	}
 	claimed := b
 	claimed.EnrolUsedAt = now

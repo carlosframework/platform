@@ -1,0 +1,229 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadManagedRegions",
+      "Effect": "Allow",
+      "Action": ["ec2:DescribeImages", "ec2:DescribeInstances"],
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestedRegion": ["eu-west-1", "us-east-1"]
+        }
+      }
+    },
+    {
+      "Sid": "LaunchApprovedImages",
+      "Effect": "Allow",
+      "Action": ["ec2:RunInstances"],
+      "Resource": [
+        "arn:aws:ec2:eu-west-1::image/ami-0123456789abcdef0",
+        "arn:aws:ec2:us-east-1::image/ami-0fedcba9876543210"
+      ]
+    },
+    {
+      "Sid": "LaunchApprovedNetwork",
+      "Effect": "Allow",
+      "Action": ["ec2:RunInstances"],
+      "Resource": [
+        "arn:aws:ec2:eu-west-1:123456789012:subnet/subnet-0123456789abcdef0",
+        "arn:aws:ec2:eu-west-1:123456789012:subnet/subnet-0123456789abcdef1",
+        "arn:aws:ec2:us-east-1:123456789012:subnet/subnet-0fedcba9876543210",
+        "arn:aws:ec2:eu-west-1:123456789012:security-group/sg-0123456789abcdef0",
+        "arn:aws:ec2:us-east-1:123456789012:security-group/sg-0fedcba9876543210"
+      ]
+    },
+    {
+      "Sid": "LaunchNetworkInterfaces",
+      "Effect": "Allow",
+      "Action": ["ec2:RunInstances"],
+      "Resource": [
+        "arn:aws:ec2:eu-west-1:123456789012:network-interface/*",
+        "arn:aws:ec2:us-east-1:123456789012:network-interface/*"
+      ],
+      "Condition": {
+        "ArnEquals": {
+          "ec2:Subnet": [
+            "arn:aws:ec2:eu-west-1:123456789012:subnet/subnet-0123456789abcdef0",
+            "arn:aws:ec2:eu-west-1:123456789012:subnet/subnet-0123456789abcdef1",
+            "arn:aws:ec2:us-east-1:123456789012:subnet/subnet-0fedcba9876543210"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "LaunchTaggedVolumes",
+      "Effect": "Allow",
+      "Action": ["ec2:RunInstances"],
+      "Resource": [
+        "arn:aws:ec2:eu-west-1:123456789012:volume/*",
+        "arn:aws:ec2:us-east-1:123456789012:volume/*"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestTag/carlos:deployment": "production"
+        },
+        "StringLike": {
+          "aws:RequestTag/carlos:fleet": "?*",
+          "aws:RequestTag/carlos:label": "?*",
+          "aws:RequestTag/carlos:operation": "?*"
+        },
+        "ForAllValues:StringEquals": {
+          "aws:TagKeys": ["carlos:deployment", "carlos:fleet", "carlos:label", "carlos:operation"]
+        }
+      }
+    },
+    {
+      "Sid": "LaunchInstancesEuWest1",
+      "Effect": "Allow",
+      "Action": ["ec2:RunInstances"],
+      "Resource": ["arn:aws:ec2:eu-west-1:123456789012:instance/*"],
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestTag/carlos:deployment": "production",
+          "ec2:InstanceType": ["t4g.medium", "t4g.small"],
+          "ec2:MetadataHttpTokens": "required"
+        },
+        "NumericEquals": {
+          "ec2:MetadataHttpPutResponseHopLimit": "1"
+        },
+        "StringLike": {
+          "aws:RequestTag/carlos:fleet": "?*",
+          "aws:RequestTag/carlos:label": "?*",
+          "aws:RequestTag/carlos:operation": "?*"
+        },
+        "ForAllValues:StringEquals": {
+          "aws:TagKeys": ["carlos:deployment", "carlos:fleet", "carlos:label", "carlos:operation"]
+        },
+        "Null": {
+          "ec2:InstanceProfile": "true"
+        }
+      }
+    },
+    {
+      "Sid": "LaunchInstancesUsEast1",
+      "Effect": "Allow",
+      "Action": ["ec2:RunInstances"],
+      "Resource": ["arn:aws:ec2:us-east-1:123456789012:instance/*"],
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestTag/carlos:deployment": "production",
+          "ec2:InstanceType": ["m7g.large"],
+          "ec2:MetadataHttpTokens": "required"
+        },
+        "NumericEquals": {
+          "ec2:MetadataHttpPutResponseHopLimit": "1"
+        },
+        "StringLike": {
+          "aws:RequestTag/carlos:fleet": "?*",
+          "aws:RequestTag/carlos:label": "?*",
+          "aws:RequestTag/carlos:operation": "?*"
+        },
+        "ForAllValues:StringEquals": {
+          "aws:TagKeys": ["carlos:deployment", "carlos:fleet", "carlos:label", "carlos:operation"]
+        },
+        "Null": {
+          "ec2:InstanceProfile": "true"
+        }
+      }
+    },
+    {
+      "Sid": "TagAtLaunchOnly",
+      "Effect": "Allow",
+      "Action": ["ec2:CreateTags"],
+      "Resource": [
+        "arn:aws:ec2:eu-west-1:123456789012:instance/*",
+        "arn:aws:ec2:eu-west-1:123456789012:volume/*",
+        "arn:aws:ec2:us-east-1:123456789012:instance/*",
+        "arn:aws:ec2:us-east-1:123456789012:volume/*"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "ec2:CreateAction": "RunInstances"
+        }
+      }
+    },
+    {
+      "Sid": "ManagedBoxesOnly",
+      "Effect": "Allow",
+      "Action": ["ec2:GetConsoleOutput", "ec2:TerminateInstances"],
+      "Resource": [
+        "arn:aws:ec2:eu-west-1:123456789012:instance/*",
+        "arn:aws:ec2:us-east-1:123456789012:instance/*"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/carlos:deployment": "production"
+        },
+        "Null": {
+          "aws:ResourceTag/carlos:deployment": "false",
+          "aws:ResourceTag/carlos:fleet": "false",
+          "aws:ResourceTag/carlos:label": "false",
+          "aws:ResourceTag/carlos:operation": "false"
+        }
+      }
+    },
+    {
+      "Sid": "FleetBuckets",
+      "Effect": "Allow",
+      "Action": [
+        "s3:CreateBucket",
+        "s3:TagResource",
+        "s3:GetBucketLocation",
+        "s3:GetBucketTagging",
+        "s3:GetBucketVersioning",
+        "s3:PutBucketVersioning",
+        "s3:GetEncryptionConfiguration",
+        "s3:PutEncryptionConfiguration",
+        "s3:GetBucketPublicAccessBlock",
+        "s3:PutBucketPublicAccessBlock",
+        "s3:GetLifecycleConfiguration",
+        "s3:PutLifecycleConfiguration"
+      ],
+      "Resource": ["arn:aws:s3:::carlos-fleet-*"]
+    },
+    {
+      "Sid": "NeverConfigureDeploymentBuckets",
+      "Effect": "Deny",
+      "Action": [
+        "s3:CreateBucket",
+        "s3:TagResource",
+        "s3:PutBucketVersioning",
+        "s3:PutEncryptionConfiguration",
+        "s3:PutBucketPublicAccessBlock",
+        "s3:PutLifecycleConfiguration"
+      ],
+      "Resource": [
+        "arn:aws:s3:::carlos-test-platform",
+        "arn:aws:s3:::carlos-test-ie"
+      ]
+    },
+    {
+      "Sid": "CreateBoundedFleetUsers",
+      "Effect": "Allow",
+      "Action": ["iam:CreateUser", "iam:PutUserPolicy"],
+      "Resource": ["arn:aws:iam::123456789012:user/carlos-managed-fleet/*"],
+      "Condition": {
+        "StringEquals": {
+          "iam:PermissionsBoundary": "arn:aws:iam::123456789012:policy/carlos-test-host-store-boundary"
+        }
+      }
+    },
+    {
+      "Sid": "ManageFleetUsers",
+      "Effect": "Allow",
+      "Action": [
+        "iam:GetUser",
+        "iam:GetUserPolicy",
+        "iam:ListUserPolicies",
+        "iam:ListAttachedUserPolicies",
+        "iam:ListGroupsForUser",
+        "iam:ListAccessKeys",
+        "iam:CreateAccessKey",
+        "iam:DeleteAccessKey",
+        "iam:DeleteUser"
+      ],
+      "Resource": ["arn:aws:iam::123456789012:user/carlos-managed-fleet/*"]
+    }
+  ]
+}

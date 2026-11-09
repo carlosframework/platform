@@ -8,6 +8,7 @@
 package registry
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -281,12 +282,22 @@ ON CONFLICT(name) DO NOTHING`,
 
 // GetFleet returns the fleet named name, or (nil, nil) if there is none.
 func (r *Registry) GetFleet(name string) (*Fleet, error) {
+	return r.GetFleetContext(context.Background(), name)
+}
+
+// GetFleetContext is GetFleet bounded by ctx: a cancelled or expired ctx
+// ends the SQL read, or closes the remote worker's pipe, and returns its
+// error.
+func (r *Registry) GetFleetContext(ctx context.Context, name string) (*Fleet, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "GetFleet", Name: name}, nil)
-		return out.Fleet, err
+		out, err := r.remote.call(ctx, remoteRequest{Method: "GetFleet", Name: name}, nil)
+		if err != nil {
+			return nil, err
+		}
+		return out.Fleet, nil
 	}
 
-	row := r.sql.QueryRow(`SELECT name, account, bucket, created_at, secrets_pubkey, secrets_key_fp, secrets_key_set_at, secrets_key_set_by, managed FROM fleets WHERE name = ?`, name)
+	row := r.sql.QueryRowContext(ctx, `SELECT name, account, bucket, created_at, secrets_pubkey, secrets_key_fp, secrets_key_set_at, secrets_key_set_by, managed FROM fleets WHERE name = ?`, name)
 	var f Fleet
 	err := row.Scan(&f.Name, &f.Account, &f.Bucket, &f.CreatedAt, &f.SecretsPub, &f.SecretsKeyFP, &f.SecretsKeySetAt, &f.SecretsKeySetBy, &f.Managed)
 	if err == sql.ErrNoRows {
@@ -674,9 +685,18 @@ WHERE fleet = ? AND label = ? AND status = 'active' AND labelled_at IS NULL`, at
 // ListFleetBoxes returns every box registered to fleet, ordered by label,
 // over a fresh connection (same rationale as ListFleets).
 func (r *Registry) ListFleetBoxes(fleet string) ([]FleetBox, error) {
+	return r.ListFleetBoxesContext(context.Background(), fleet)
+}
+
+// ListFleetBoxesContext is ListFleetBoxes bounded by ctx, on the same fresh
+// connection; cancellation behaves as in GetFleetContext.
+func (r *Registry) ListFleetBoxesContext(ctx context.Context, fleet string) ([]FleetBox, error) {
 	if r.remote != nil {
-		out, err := r.remote.call(nil, remoteRequest{Method: "ListFleetBoxes", Fleet: fleet}, nil)
-		return out.FleetBoxes, err
+		out, err := r.remote.call(ctx, remoteRequest{Method: "ListFleetBoxes", Fleet: fleet}, nil)
+		if err != nil {
+			return nil, err
+		}
+		return out.FleetBoxes, nil
 	}
 
 	db, err := r.freshFleetsConn()
@@ -684,7 +704,7 @@ func (r *Registry) ListFleetBoxes(fleet string) ([]FleetBox, error) {
 		return nil, err
 	}
 	defer db.Close()
-	rows, err := db.Query(`SELECT fleet, label, token_hash, status, added_at, tags,
+	rows, err := db.QueryContext(ctx, `SELECT fleet, label, token_hash, status, added_at, tags,
   COALESCE(draining_since, 0), COALESCE(labelled_at, 0)
 FROM fleet_boxes WHERE fleet = ? ORDER BY label`, fleet)
 	if err != nil {

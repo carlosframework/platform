@@ -47,6 +47,7 @@ type managedBox struct {
 	TerminateSentAt                                                                                               time.Time `json:"terminate_sent_at"`
 	NextCleanupAt                                                                                                 time.Time `json:"next_cleanup_at"`
 	LastHeartbeatAt                                                                                               time.Time `json:"last_heartbeat_at"`
+	ReadinessCheckedAt                                                                                            time.Time `json:"readiness_checked_at"`
 	EnrolDrainStart                                                                                               int64     `json:"enrol_drain_start"`
 	ConfigGeneration                                                                                              uint64    `json:"config_generation"`
 	Storage                                                                                                       fleetstore.FleetStorage
@@ -58,6 +59,8 @@ type managedRequest struct {
 }
 
 // COPY: store refusal messages await controller copy review.
+const msgManagedAliasLimit = "this operation has too many request IDs. retry with a request ID you already sent"
+
 type managedStoreError struct {
 	Status       int
 	OpID, Reason string
@@ -67,6 +70,10 @@ func (e *managedStoreError) Error() string { return e.Reason }
 func managedRefusal(status int, reason, op string) error {
 	return &managedStoreError{status, op, reason}
 }
+
+// managedAliasLimit bounds the request IDs one operation accepts, including
+// the request that opened it.
+const managedAliasLimit = 64
 
 var managedRequestID = regexp.MustCompile(`^[A-Za-z0-9_-]{22,64}$`)
 var managedHashRE = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -84,14 +91,28 @@ func (s *Store) migrateManaged() error {
 		`CREATE TABLE IF NOT EXISTS managed_ops (id TEXT PRIMARY KEY, request_id TEXT NOT NULL, account TEXT NOT NULL, fleet TEXT NOT NULL, kind TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('open','done','failed')), requested INTEGER NOT NULL, region TEXT NOT NULL, size TEXT NOT NULL, created_by TEXT NOT NULL, error TEXT NOT NULL, preparation_started_at TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(account,request_id))`,
 		`CREATE UNIQUE INDEX IF NOT EXISTS managed_open_fleet ON managed_ops(fleet) WHERE state='open'`,
 		`CREATE TABLE IF NOT EXISTS managed_request_aliases (account TEXT NOT NULL, request_id TEXT NOT NULL, op_id TEXT NOT NULL, payload BLOB NOT NULL, UNIQUE(account,request_id))`,
+		`CREATE INDEX IF NOT EXISTS managed_request_aliases_op ON managed_request_aliases(op_id)`,
 		`CREATE TABLE IF NOT EXISTS managed_boxes (fleet TEXT NOT NULL, label TEXT NOT NULL, op_id TEXT NOT NULL, account TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('reserved','launching','booting','enrolled','publishing','ready','failed','terminating','terminated')), client_token TEXT NOT NULL UNIQUE, cloud_id TEXT NOT NULL, launch BLOB NOT NULL, PRIMARY KEY(fleet,label))`,
 		`CREATE TABLE IF NOT EXISTS managed_fleet_storage (fleet TEXT PRIMARY KEY, account TEXT NOT NULL, bucket TEXT NOT NULL, region TEXT NOT NULL, prepared INTEGER NOT NULL DEFAULT 0, credential_id TEXT NOT NULL DEFAULT '', credential_sealed BLOB, delivered_key_id TEXT NOT NULL DEFAULT '')`,
+		// Every key ID ever delivered to a box. Rows are never removed: a
+		// box may still hold any of them.
+		`CREATE TABLE IF NOT EXISTS managed_fleet_delivered_keys (fleet TEXT NOT NULL, account TEXT NOT NULL, key_id TEXT NOT NULL, UNIQUE(fleet,account,key_id))`,
 	} {
 		if _, e := s.db.Exec(q); e != nil {
 			return e
 		}
 	}
-	if _, e := s.db.Exec(`ALTER TABLE managed_boxes ADD COLUMN enrol_used_at INTEGER NOT NULL DEFAULT 0`); e != nil && !strings.Contains(e.Error(), "duplicate column name") {
+	for _, q := range []string{
+		`ALTER TABLE managed_boxes ADD COLUMN enrol_used_at INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE managed_fleet_storage ADD COLUMN credential_state TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE managed_fleet_storage ADD COLUMN credential_reason TEXT NOT NULL DEFAULT ''`,
+	} {
+		if _, e := s.db.Exec(q); e != nil && !strings.Contains(e.Error(), "duplicate column name") {
+			return e
+		}
+	}
+	// A database written before the set kept only the last delivered ID.
+	if _, e := s.db.Exec(`INSERT OR IGNORE INTO managed_fleet_delivered_keys(fleet,account,key_id) SELECT fleet,account,delivered_key_id FROM managed_fleet_storage WHERE delivered_key_id!=''`); e != nil {
 		return e
 	}
 	_, e := s.db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS managed_enrol_hash ON managed_boxes(json_extract(CAST(launch AS TEXT),'$.EnrolHash')) WHERE json_extract(CAST(launch AS TEXT),'$.EnrolHash') != ''`)
@@ -186,8 +207,24 @@ func (s *Store) ReserveManaged(ctx context.Context, r managedRequest, snap manag
 	if !managedRequestID.MatchString(r.RequestID) || r.Boxes <= 0 || r.Account == "" || !registry.ValidTunnelName(r.Fleet) || (r.Kind != "create" && r.Kind != "add") || r.Region == "" || r.Size == "" {
 		return op, nil, false, managedRefusal(400, "invalid managed fleet request", "")
 	}
+	// Stored request IDs replay before the registry read and every gate.
+	if op, boxes, existing, err = s.lookupManagedRequest(ctx, r); err != nil || existing {
+		if err != nil {
+			return managedOp{}, nil, false, err
+		}
+		return op, boxes, true, nil
+	}
+	reg, err := s.managedRegistrySnapshot(ctx, r.Fleet, r.Account)
+	if errors.Is(err, errManagedRegistryOwner) {
+		return managedOp{}, nil, false, managedRefusal(409, "fleet name is unavailable", "")
+	}
+	if err != nil {
+		return managedOp{}, nil, false, err
+	}
 	err = s.managedTransaction(ctx, func(c *sql.Conn) error {
 		var e error
+		// A racing request may have opened or joined an operation since the
+		// lookup; resolve again inside the write transaction.
 		op, boxes, existing, e = managedResolveRequest(ctx, c, r)
 		if e != nil || existing {
 			return e
@@ -201,26 +238,7 @@ func (s *Store) ReserveManaged(ctx context.Context, r managedRequest, snap manag
 		if e == nil && owner != r.Account {
 			return managedRefusal(409, "fleet name is unavailable", "")
 		}
-		var labels []string
-		if s.managedRegistry == nil {
-			return errors.New("managed fleet registry is unavailable")
-		}
-		if s.managedRegistry != nil {
-			f, e := s.managedRegistry.GetFleet(r.Fleet)
-			if e != nil {
-				return e
-			}
-			if f == nil || f.Account != r.Account || !f.Managed {
-				return managedRefusal(409, "fleet name is unavailable", "")
-			}
-			bs, e := s.managedRegistry.ListFleetBoxes(r.Fleet)
-			if e != nil {
-				return e
-			}
-			for _, b := range bs {
-				labels = append(labels, b.Label)
-			}
-		}
+		labels := append([]string(nil), reg.Labels...)
 		var retained int
 		if e = c.QueryRowContext(ctx, `SELECT count(*) FROM managed_boxes WHERE fleet=?`, r.Fleet).Scan(&retained); e != nil {
 			return e
@@ -264,7 +282,18 @@ func (s *Store) ReserveManaged(ctx context.Context, r managedRequest, snap manag
 	}
 	return
 }
+
+// managedAlias stores a new request ID for an operation inside the caller's
+// BEGIN IMMEDIATE transaction, so concurrent joins count the same rows. A
+// database already past the limit keeps its rows and admits no more.
 func managedAlias(ctx context.Context, c *sql.Conn, r managedRequest, id string) error {
+	var n int
+	if e := c.QueryRowContext(ctx, `SELECT count(*) FROM managed_request_aliases WHERE op_id=?`, id).Scan(&n); e != nil {
+		return e
+	}
+	if n >= managedAliasLimit {
+		return managedRefusal(429, msgManagedAliasLimit, "")
+	}
 	_, e := c.ExecContext(ctx, `INSERT INTO managed_request_aliases(account,request_id,op_id,payload) VALUES (?,?,?,?)`, r.Account, r.RequestID, id, managedPayload(r))
 	return e
 }
@@ -444,6 +473,11 @@ func (s *Store) FinishManagedOp(ctx context.Context, id string, now time.Time) e
 		} else if ready < len(boxes) {
 			reason = "managed_partial_failure"
 		}
+		// A transient preparation error cannot outlive prepared storage.
+		_, e = c.ExecContext(ctx, `UPDATE managed_ops SET error='' WHERE id=? AND state='open' AND error=? AND EXISTS (SELECT 1 FROM managed_fleet_storage WHERE fleet=managed_ops.fleet AND account=managed_ops.account AND prepared=1)`, id, errManagedPreparation.Error())
+		if e != nil {
+			return e
+		}
 		_, e = c.ExecContext(ctx, `UPDATE managed_ops SET state=?,error=CASE WHEN error='' THEN ? ELSE error END,updated_at=? WHERE id=? AND state='open'`, state, reason, managedStamp(now), id)
 		return e
 	})
@@ -453,6 +487,22 @@ func (s *Store) FinishManagedOp(ctx context.Context, id string, now time.Time) e
 // preparation has been recorded. A failed allocation closes the operation
 // with its first error; it never leaves a partial batch.
 func (s *Store) AllocatePreparedManaged(ctx context.Context, id string, snap managedConfigSnapshot, deployment string, now time.Time, enrolHash func(string) (string, error)) (boxes []managedBox, err error) {
+	// Read the identity, fetch the registry snapshot outside any
+	// transaction, then re-check everything under BEGIN IMMEDIATE.
+	first, err := scanManagedOp(s.db.QueryRowContext(ctx, `SELECT `+managedOpCols+` FROM managed_ops WHERE id=?`, id))
+	if err != nil {
+		return nil, err
+	}
+	if boxes, err = managedLoadBoxes(ctx, s.db, `WHERE op_id=?`, id); err != nil || len(boxes) > 0 || first.State != "open" {
+		return boxes, err
+	}
+	reg, err := s.managedRegistrySnapshot(ctx, first.Fleet, first.Account)
+	if errors.Is(err, errManagedRegistryOwner) {
+		return nil, errors.New("managed fleet ownership changed")
+	}
+	if err != nil {
+		return nil, err
+	}
 	var allocationErr error
 	err = s.managedTransaction(ctx, func(c *sql.Conn) error {
 		op, e := scanManagedOp(c.QueryRowContext(ctx, `SELECT `+managedOpCols+` FROM managed_ops WHERE id=?`, id))
@@ -476,26 +526,14 @@ func (s *Store) AllocatePreparedManaged(ctx context.Context, id string, snap man
 		if deployment == "" || enrolHash == nil {
 			return errors.New("managed reservation needs deployment and enrolment key")
 		}
-		var labels []string
-		if s.managedRegistry == nil {
-			return errors.New("managed fleet registry is unavailable")
+		var foreign int
+		if e = c.QueryRowContext(ctx, `SELECT count(*) FROM managed_ops WHERE fleet=? AND account!=?`, op.Fleet, op.Account).Scan(&foreign); e != nil {
+			return e
 		}
-		if s.managedRegistry != nil {
-			f, e := s.managedRegistry.GetFleet(op.Fleet)
-			if e != nil {
-				return e
-			}
-			if f == nil || f.Account != op.Account || !f.Managed {
-				return errors.New("managed fleet ownership changed")
-			}
-			bs, e := s.managedRegistry.ListFleetBoxes(op.Fleet)
-			if e != nil {
-				return e
-			}
-			for _, b := range bs {
-				labels = append(labels, b.Label)
-			}
+		if foreign != 0 {
+			return errors.New("managed fleet ownership changed")
 		}
+		labels := append([]string(nil), reg.Labels...)
 		if _, e = c.ExecContext(ctx, "SAVEPOINT managed_batch"); e != nil {
 			return e
 		}
@@ -517,6 +555,43 @@ func (s *Store) AllocatePreparedManaged(ctx context.Context, id string, snap man
 		err = allocationErr
 	}
 	return
+}
+
+// managedRegistrySnapshot is the registry state allocation needs, read
+// outside any SQL transaction: the console database has one connection, and
+// BEGIN IMMEDIATE must never wait on registry I/O.
+type managedRegistrySnapshot struct {
+	Fleet  registry.Fleet
+	Labels []string
+}
+
+var errManagedRegistryOwner = errors.New("managed fleet is missing, foreign or not managed")
+
+// managedRegistrySnapshot reads the fleet and its box labels under one shared
+// managedCallTimeout. Callers re-check SQL state, ownership and quota in
+// their own transaction and combine Labels with retained managed boxes.
+func (s *Store) managedRegistrySnapshot(ctx context.Context, fleet, account string) (managedRegistrySnapshot, error) {
+	if s.managedRegistry == nil {
+		return managedRegistrySnapshot{}, errors.New("managed fleet registry is unavailable")
+	}
+	ctx, cancel := context.WithTimeout(ctx, managedCallTimeout)
+	defer cancel()
+	f, e := s.managedRegistry.GetFleetContext(ctx, fleet)
+	if e != nil {
+		return managedRegistrySnapshot{}, e
+	}
+	if f == nil || f.Account != account || !f.Managed {
+		return managedRegistrySnapshot{}, errManagedRegistryOwner
+	}
+	bs, e := s.managedRegistry.ListFleetBoxesContext(ctx, fleet)
+	if e != nil {
+		return managedRegistrySnapshot{}, e
+	}
+	out := managedRegistrySnapshot{Fleet: *f}
+	for _, b := range bs {
+		out.Labels = append(out.Labels, b.Label)
+	}
+	return out, nil
 }
 
 func (s *Store) lookupManagedRequest(ctx context.Context, r managedRequest) (op managedOp, boxes []managedBox, found bool, err error) {
@@ -588,7 +663,9 @@ func (s *Store) managedPreparationComplete(ctx context.Context, op managedOp) (c
 	return
 }
 
-func (s *Store) failManagedPreparation(ctx context.Context, op managedOp) error {
+// failManagedPreparation closes an operation that never got past
+// preparation, releasing only reservations that provably never launched.
+func (s *Store) failManagedPreparation(ctx context.Context, op managedOp, reason string) error {
 	return s.managedTransaction(ctx, func(c *sql.Conn) error {
 		bs, e := managedLoadBoxes(ctx, c, `WHERE op_id=?`, op.ID)
 		if e != nil {
@@ -600,7 +677,7 @@ func (s *Store) failManagedPreparation(ctx context.Context, op managedOp) error 
 				continue
 			}
 			b.State = "terminated"
-			b.LastError = "managed_preparation_timeout"
+			b.LastError = reason
 			b.UpdatedAt = time.Now().UTC()
 			data, e := json.Marshal(b)
 			if e != nil {
@@ -610,7 +687,42 @@ func (s *Store) failManagedPreparation(ctx context.Context, op managedOp) error 
 				return e
 			}
 		}
-		_, e = c.ExecContext(ctx, `UPDATE managed_ops SET state='failed',error=CASE WHEN error='' THEN 'managed_preparation_timeout' ELSE error END,updated_at=? WHERE id=? AND state='open'`, managedStamp(time.Now()), op.ID)
+		_, e = c.ExecContext(ctx, `UPDATE managed_ops SET state='failed',error=CASE WHEN error='' THEN ? ELSE error END,updated_at=? WHERE id=? AND state='open'`, reason, managedStamp(time.Now()), op.ID)
+		return e
+	})
+}
+
+// managedDeliveredKeys is every key ID the fleet ever delivered to a box.
+func (s *Store) managedDeliveredKeys(ctx context.Context, fleet, account string) ([]string, error) {
+	rows, e := s.db.QueryContext(ctx, `SELECT key_id FROM managed_fleet_delivered_keys WHERE fleet=? AND account=? ORDER BY rowid`, fleet, account)
+	if e != nil {
+		return nil, e
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if e = rows.Scan(&id); e != nil {
+			return nil, e
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// recordManagedDelivery adds id to the delivered set and makes it the keep
+// selector in one transaction. A box receives no credential unless both are
+// durable, and the set only grows.
+func (s *Store) recordManagedDelivery(ctx context.Context, fleet, account, id string) error {
+	return s.managedTransaction(ctx, func(c *sql.Conn) error {
+		res, e := c.ExecContext(ctx, `UPDATE managed_fleet_storage SET delivered_key_id=? WHERE fleet=? AND account=?`, id, fleet, account)
+		if e != nil {
+			return e
+		}
+		if n, e := res.RowsAffected(); e != nil || n != 1 {
+			return errors.New("managed fleet storage is missing")
+		}
+		_, e = c.ExecContext(ctx, `INSERT OR IGNORE INTO managed_fleet_delivered_keys(fleet,account,key_id) VALUES(?,?,?)`, fleet, account, id)
 		return e
 	})
 }

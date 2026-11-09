@@ -241,9 +241,17 @@ func TestManagedFailedEnrolledCleanup(t *testing.T) {
 
 type managedComputeScript struct {
 	*compute.Fake
+	launch    func(context.Context, compute.LaunchSpec) (compute.Instance, error)
 	find      func(context.Context, string, compute.Identity) ([]compute.Instance, error)
 	lookup    func(context.Context, string, string) (compute.Instance, error)
 	terminate func(context.Context, string, string, compute.Identity) error
+}
+
+func (p *managedComputeScript) Launch(ctx context.Context, spec compute.LaunchSpec) (compute.Instance, error) {
+	if p.launch != nil {
+		return p.launch(ctx, spec)
+	}
+	return p.Fake.Launch(ctx, spec)
 }
 
 func (p *managedComputeScript) Find(ctx context.Context, region string, id compute.Identity) ([]compute.Instance, error) {
@@ -633,7 +641,7 @@ func restartManagedWorker(t *testing.T, s *Server) *Server {
 	}
 	t.Cleanup(func() { db.Close() })
 	db.managedRegistry = managedRegistryPath(s.cfg.Registry)
-	return &Server{store: db, cfg: s.cfg}
+	return &Server{store: db, cfg: s.cfg, managedClock: s.managedClock}
 }
 
 func TestManagedPartialFailureSiblings(t *testing.T) {

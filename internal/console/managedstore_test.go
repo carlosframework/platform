@@ -382,10 +382,10 @@ type managedRegistryFixture struct {
 	labels  []string
 }
 
-func (f managedRegistryFixture) GetFleet(name string) (*registry.Fleet, error) {
+func (f managedRegistryFixture) GetFleetContext(ctx context.Context, name string) (*registry.Fleet, error) {
 	return &registry.Fleet{Name: name, Account: f.account, Managed: true}, nil
 }
-func (f managedRegistryFixture) ListFleetBoxes(name string) (out []registry.FleetBox, err error) {
+func (f managedRegistryFixture) ListFleetBoxesContext(ctx context.Context, name string) (out []registry.FleetBox, err error) {
 	for _, label := range f.labels {
 		out = append(out, registry.FleetBox{Fleet: name, Label: label})
 	}

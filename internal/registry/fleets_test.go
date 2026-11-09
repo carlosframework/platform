@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"path/filepath"
@@ -886,4 +887,84 @@ func TestManagedUpsertPreservesBYOOwnerUpdates(t *testing.T) {
 			}
 		})
 	}
+}
+
+// fleetContextFixture fills every Fleet and FleetBox field the console's
+// managed snapshot reads, so a context variant that dropped one shows here.
+func fleetContextFixture(t *testing.T, r *Registry) {
+	t.Helper()
+	if ok, err := r.CreateFleet(Fleet{Name: "production", Account: "owner", Managed: true, CreatedAt: 1700000000}); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if ok, err := r.SetManagedFleetBucket("production", "owner", "bucket"); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if err := r.SetFleetSecretsKey("production", secretsPubA, secretsFPA, "member@example.com", 1700000100); err != nil {
+		t.Fatal(err)
+	}
+	for i, label := range []string{"box-1", "box-2"} {
+		if err := r.AddFleetBox(FleetBox{Fleet: "production", Label: label, TokenHash: []string{tokenHashA, tokenHashB}[i], Status: "active", AddedAt: 1700000200}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.SetFleetBoxTags("production", "box-1", "gpu"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.SetFleetBoxDraining("production", "box-1", 1700000300); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.MarkFleetBoxLabelled("production", "box-2", 1700000400); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// checkFleetContext compares the context variants with the legacy methods
+// and proves a cancelled read returns an error without changing anything.
+func checkFleetContext(t *testing.T, r *Registry) {
+	t.Helper()
+	ctx := t.Context()
+	legacy, err := r.GetFleet("production")
+	if err != nil || legacy == nil {
+		t.Fatal(legacy, err)
+	}
+	got, err := r.GetFleetContext(ctx, "production")
+	if err != nil || got == nil || *got != *legacy || !got.Managed || got.Bucket != "bucket" || got.SecretsPub != secretsPubA || got.SecretsKeySetBy == "" || got.CreatedAt != 1700000000 {
+		t.Fatalf("GetFleetContext = %+v, %v; legacy %+v", got, err, legacy)
+	}
+	if missing, err := r.GetFleetContext(ctx, "missing"); missing != nil || err != nil {
+		t.Fatalf("missing fleet = %+v, %v", missing, err)
+	}
+	legacyBoxes, err := r.ListFleetBoxes("production")
+	if err != nil || len(legacyBoxes) != 2 {
+		t.Fatal(legacyBoxes, err)
+	}
+	boxes, err := r.ListFleetBoxesContext(ctx, "production")
+	if err != nil || !reflect.DeepEqual(boxes, legacyBoxes) || boxes[0].Tags != "gpu" || boxes[0].DrainingSince != 1700000300 || boxes[1].LabelledAt != 1700000400 || boxes[1].TokenHash != tokenHashB {
+		t.Fatalf("ListFleetBoxesContext = %+v, %v; legacy %+v", boxes, err, legacyBoxes)
+	}
+	before, err := r.Fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if f, err := r.GetFleetContext(cancelled, "production"); f != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled GetFleetContext = %+v, %v", f, err)
+	}
+	if bs, err := r.ListFleetBoxesContext(cancelled, "production"); bs != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled ListFleetBoxesContext = %+v, %v", bs, err)
+	}
+	after, err := r.Fingerprint()
+	if err != nil || after != before {
+		t.Fatalf("cancelled read changed the registry: %v", err)
+	}
+	if again, err := r.GetFleet("production"); err != nil || *again != *legacy {
+		t.Fatalf("after cancellation = %+v, %v", again, err)
+	}
+}
+
+func TestFleetContextLocal(t *testing.T) {
+	r := openTestRegistry(t)
+	fleetContextFixture(t, r)
+	checkFleetContext(t, r)
 }

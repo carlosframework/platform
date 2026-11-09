@@ -39,8 +39,18 @@ func runFleetsShow(args []string) {
 	}
 }
 
+// COPY: the credential state lines await controller copy review.
+const msgFleetNeedsOperator = "Credentials: needs-operator. an access key delivered to an earlier box, other than the key boxes use now, is still live. an operator must delete that key in IAM before boxes can be added"
+
 func printFleetShow(w io.Writer, out apiFleetShowReply) {
 	fmt.Fprintln(w, out.Name)
+	// Shown whether or not an operation is open: it blocks every later add.
+	switch {
+	case out.CredentialState == "needs-operator" && out.CredentialReason == "delivered_key_other_than_keep_still_live":
+		fmt.Fprintln(w, msgFleetNeedsOperator)
+	case out.CredentialState != "":
+		fmt.Fprintf(w, "Credentials: %s %s\n", out.CredentialState, out.CredentialReason) // COPY
+	}
 	if op := out.Operation; op != nil {
 		fmt.Fprintf(w, "Operation %s: %s %s %s\n", op.ID, op.State, op.Outcome, op.Error) // COPY
 		printManagedPlan(w, op.Plan)

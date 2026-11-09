@@ -2,6 +2,7 @@ package console
 
 import (
 	"context"
+	"database/sql"
 	"log"
 	"net/http"
 )
@@ -41,6 +42,10 @@ type fleetShowReply struct {
 	Managed   bool                `json:"managed"`
 	Boxes     []fleetShowBox      `json:"boxes"`
 	Operation *fleetShowOperation `json:"operation,omitempty"`
+	// The fleet credential's state from SQL, such as needs-operator. Never a
+	// key or secret; show makes no provider call.
+	CredentialState  string `json:"credential_state,omitempty"`
+	CredentialReason string `json:"credential_reason,omitempty"`
 }
 
 func (s *Server) handleAPIFleetShow(w http.ResponseWriter, r *http.Request) {
@@ -140,6 +145,10 @@ func (s *Server) managedFleetView(ctx context.Context, account, name string, sel
 	ops, boxes, err := s.store.ManagedFleet(ctx, account, name)
 	out := fleetShowReply{Name: name, Managed: true, Boxes: []fleetShowBox{}}
 	if err != nil {
+		return out, err
+	}
+	err = s.store.db.QueryRowContext(ctx, `SELECT credential_state,credential_reason FROM managed_fleet_storage WHERE fleet=? AND account=?`, name, account).Scan(&out.CredentialState, &out.CredentialReason)
+	if err != nil && err != sql.ErrNoRows {
 		return out, err
 	}
 	if selected == nil {

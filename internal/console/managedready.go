@@ -59,26 +59,49 @@ func (s *Server) managedReadiness(ctx context.Context, b managedBox, now time.Ti
 	return checks, err
 }
 
+// managedReadinessChecks are the six checks that authorize ready.json.
+var managedReadinessChecks = []string{"registered", "version", "rootfs_ready", "owner_record", "storage", "router_probe"}
+
+// managedChecksPass reports whether all six checks in checks pass. Other
+// entries, such as a recovery note, neither help nor block.
+func managedChecksPass(checks map[string]managedCheck) bool {
+	for _, key := range managedReadinessChecks {
+		if checks[key].State != "pass" {
+			return false
+		}
+	}
+	return true
+}
+
+// managedChecksFresh reports whether b's persisted checks all passed in an
+// observation completed within managedPublicationFreshFor of now. Only
+// managedPublishFresh may call it, with its pre-PUT clock reading.
+func managedChecksFresh(b managedBox, now time.Time) bool {
+	return !b.ReadinessCheckedAt.IsZero() && !now.Before(b.ReadinessCheckedAt) && now.Sub(b.ReadinessCheckedAt) < managedPublicationFreshFor && managedChecksPass(b.Checks)
+}
+
 // COPY: readiness explanations await controller copy review.
 func (s *Server) observeManagedReadiness(ctx context.Context, b managedBox, now time.Time) (map[string]managedCheck, string, error) {
 	checks := map[string]managedCheck{}
-	for _, key := range []string{"registered", "version", "rootfs_ready", "owner_record", "storage", "router_probe"} {
+	for _, key := range managedReadinessChecks {
 		checks[key] = managedCheck{State: "pending"}
 	}
 	ctx, cancel := context.WithTimeout(ctx, managedCallTimeout)
 	defer cancel()
-	reg, err := openRegistry(s.cfg.Registry)
-	if err != nil {
-		return checks, "", err
+	// The managed registry reads honour ctx: cancellation or the timeout
+	// ends a blocked call (production resolves it through openRegistry).
+	reg := s.store.managedRegistry
+	if reg == nil {
+		return checks, "", errManagedWorker
 	}
-	fleet, err := reg.GetFleet(b.Fleet)
+	fleet, err := reg.GetFleetContext(ctx, b.Fleet)
 	if err != nil {
 		return checks, "", err
 	}
 	if fleet == nil || fleet.Account != b.Account || !fleet.Managed {
 		return checks, "", nil
 	}
-	boxes, err := reg.ListFleetBoxes(b.Fleet)
+	boxes, err := reg.ListFleetBoxesContext(ctx, b.Fleet)
 	if err != nil {
 		return checks, "", err
 	}
@@ -131,29 +154,51 @@ func (s *Server) observeManagedReadiness(ctx context.Context, b managedBox, now 
 	return checks, observed, nil
 }
 
-func (s *Server) checkManagedReadiness(ctx context.Context, b managedBox, now time.Time) error {
-	// Persist the attempt before reading: restarts retain the per-box budget,
-	// even if the store call fails or the process dies during observation.
+// managedObservation is one completed readiness read. err is the
+// observation's own failure: nothing fresh was learned.
+type managedObservation struct {
+	checks      map[string]managedCheck
+	version     string
+	err         error
+	completedAt time.Time // clock reading right after the last check returned
+}
+
+// observeManagedAttempt persists the attempt before reading, so restarts
+// retain the per-box budget even if the read fails or the process dies
+// during it. It observes outside the fleet lock; the returned box is the
+// reloaded, unchanged envelope. An error ends the step.
+func (s *Server) observeManagedAttempt(ctx context.Context, b managedBox, now time.Time) (managedBox, managedObservation, error) {
 	next := b
 	next.LastHeartbeatAt = now
 	if err := s.saveManagedBox(ctx, b, next, now); err != nil {
-		return err
+		return b, managedObservation{}, err
 	}
 	b, err := s.loadManagedBox(ctx, b)
 	if err != nil {
-		return err
+		return b, managedObservation{}, err
 	}
-	checks, version, err := s.observeManagedReadiness(ctx, b, now)
+	var obs managedObservation
+	err = s.managedOutsideLock(ctx, b, func(c context.Context) {
+		obs.checks, obs.version, obs.err = s.observeManagedReadiness(c, b, now)
+		// Date the checks here, before relocking or persisting anything.
+		obs.completedAt = s.managedCurrentTime(ctx, now)
+	})
+	return b, obs, err
+}
+
+func (s *Server) checkManagedReadiness(ctx context.Context, b managedBox, now time.Time) error {
+	b, obs, err := s.observeManagedAttempt(ctx, b, now)
 	if err != nil {
 		return err
 	}
-	next = b
+	if obs.err != nil {
+		return obs.err
+	}
+	checks, version := obs.checks, obs.version
+	next := b
 	next.Checks = checks
 	next.ObservedVersion = version
-	all := true
-	for _, check := range checks {
-		all = all && check.State == "pass"
-	}
+	all := managedChecksPass(checks)
 	if all {
 		next.State = "publishing"
 		next.ReadyAt = now
@@ -161,6 +206,7 @@ func (s *Server) checkManagedReadiness(ctx context.Context, b managedBox, now ti
 	if !all && managedChecksEqual(b.Checks, checks) && b.ObservedVersion == version {
 		return nil
 	}
+	next.ReadinessCheckedAt = obs.completedAt
 	if err := s.saveManagedBox(ctx, b, next, now); err != nil {
 		return err
 	}
@@ -172,4 +218,37 @@ func (s *Server) checkManagedReadiness(ctx context.Context, b managedBox, now ti
 		return s.verifyManagedPublication(ctx, b, now)
 	}
 	return nil
+}
+
+// refreshManagedPublication re-runs the six checks for an absent ready
+// object whose checks are stale, within the LastHeartbeatAt attempt budget.
+// Checks, version and ReadinessCheckedAt are stored together, so a crash or
+// a failed read never dates older passes as fresh. ok means the six current
+// checks authorize a new create-only PUT; ReadyAt never changes.
+func (s *Server) refreshManagedPublication(ctx context.Context, b managedBox, now time.Time) (managedBox, bool, error) {
+	at := s.managedCurrentTime(ctx, now)
+	if !b.LastHeartbeatAt.IsZero() && at.Before(b.LastHeartbeatAt.Add(time.Minute)) {
+		return b, false, nil
+	}
+	b, obs, err := s.observeManagedAttempt(ctx, b, at)
+	if err != nil || obs.err != nil {
+		return b, false, err
+	}
+	next := b
+	next.Checks = obs.checks
+	for key, check := range b.Checks {
+		if _, readiness := obs.checks[key]; !readiness {
+			next.Checks[key] = check
+		}
+	}
+	next.ObservedVersion = obs.version
+	next.ReadinessCheckedAt = obs.completedAt
+	if err = s.saveManagedBox(ctx, b, next, now); err != nil {
+		return b, false, err
+	}
+	b, err = s.loadManagedBox(ctx, b)
+	if err != nil {
+		return b, false, err
+	}
+	return b, managedChecksPass(b.Checks), nil
 }

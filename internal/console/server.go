@@ -1020,6 +1020,7 @@ type Server struct {
 	managed            managedConfigState
 	managedWorker      managedWorkerState
 	managedExtra       managedExtraChecks
+	managedClock       func() time.Time // nil: time.Now; tests inject a controlled clock
 	pdfTimeout         time.Duration
 	pdfIdleTimeout     time.Duration
 	pdfLimiter         *pdfLimiter
