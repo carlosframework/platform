@@ -1,1 +1,1 @@
-416 after stateless replicas P7, 2026-11-03: the session's single promote reads the default config once under the app lock (415 before); all GET-page costs and timing budgets are unchanged
+418 after design-console-secrets, 2026-11-09: the settings Environments section reads the default bundle once per view (spec 2026-11-08-console-secrets-design.md, "Read budget (codex 9)"), and the session views it twice (6 S3 per view, 5 before; 416 before); all other GET-page costs and timing budgets are unchanged

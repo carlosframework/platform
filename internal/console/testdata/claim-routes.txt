@@ -200,6 +200,7 @@ route POST /a/{sqid}/apps/{app}/region
 route POST /a/{sqid}/apps/{app}/rename
 route POST /a/{sqid}/apps/{app}/restart
 route POST /a/{sqid}/apps/{app}/rollback
+route POST /a/{sqid}/apps/{app}/settings/environments
 route POST /a/{sqid}/apps/{app}/star
 route POST /a/{sqid}/apps/{app}/store/destroy
 route POST /a/{sqid}/apps/{app}/swap

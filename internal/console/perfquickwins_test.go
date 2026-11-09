@@ -423,7 +423,7 @@ func TestSettingsSectionReadsOnlyItsOwn(t *testing.T) {
 		{"general", "/apps/kass/settings", nil,
 			[]string{"<h2>Identity</h2>", "Renaming: ", "Deploys"}},
 		{"environments", "/apps/kass/settings/environments", []string{"environments", "stores"},
-			[]string{"<code>staging</code>", "<code>production</code>", "<code>APP_ORIGIN</code>", "<code>API_KEY</code>", "carlos-"}},
+			[]string{`<h3 class="envhead">staging</h3>`, `<h3 class="envhead">production</h3>`, `<code class="envvar-name">APP_ORIGIN</code>`, `<code class="envvar-name">API_KEY</code>`, "carlos-"}},
 		{"storage", "/apps/kass/settings/storage", []string{"stores"},
 			[]string{"Object storage &mdash; staging environment", "Object storage &mdash; production environment", "<code>CARLOS_STORE_*</code>"}},
 		{"email", "/apps/kass/settings/email", []string{"mail"},

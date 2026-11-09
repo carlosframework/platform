@@ -141,10 +141,7 @@ func SyncExecWithCallbacks(ctx context.Context, reg *registry.Registry, s releas
 	// x.config itself may never reach syncExecHost. Built once: the guard
 	// runs once per in-scope route in the materialization loop, and every
 	// route's Host is fixed for the pass.
-	hostSet := make(map[string]bool, len(routes))
-	for _, rt := range routes {
-		hostSet[rt.Host] = true
-	}
+	hostSet := routeHostSet(routes)
 	type groupKey struct{ acct, app, env string }
 	// The same three states Sync resolves to, with this path's own file
 	// semantics for the middle one: a manifest to converge to; "never
@@ -588,7 +585,7 @@ func SyncExecWithCallbacks(ctx context.Context, reg *registry.Registry, s releas
 		// would write here. Refuse loudly rather than clobber another
 		// owner's file; see reapConfigEnv's twin guard for the
 		// deletion-side half of the same hazard.
-		if hostSet[rt.Host+".config"] {
+		if configNameCollides(hostSet, rt.Host) {
 			fmt.Printf("  %s: not converging — route %q exists on this box and %s%s is its instance-env file (<host>.env); refusing to write into another owner's namespace\n", rt.Host, rt.Host+".config", rt.Host, configEnvSuffix)
 			continue
 		}
@@ -1161,176 +1158,10 @@ func BlockedStamps(routes []registry.Route, acct, app, envName string) []Blocked
 // shown, so its callers say what they looked at rather than letting a
 // short list read as a complete one.
 func AwaitingRestart(ctx context.Context, s release.Store, routes []registry.Route, acct, app, envName string, keys []string) RestartPending {
-	var out RestartPending
-	// The door-side rails over the full box list; a blocked host is
-	// reported only once the loop below has established that this write
-	// reaches it (environment narrowing, and an owned environment's
-	// standalone boundary; review round 1 P2-5).
-	blocked := map[string]string{}
-	for _, b := range BlockedStamps(routes, acct, app, envName) {
-		blocked[b.Host] = b.Reason
-	}
-	// The instance layer, through the same loader the sweeps use, so this
-	// notice and the pass that writes the files agree about what sits above
-	// a bundle. One listing for the app, then a Get per route that has an
-	// overlay; both live for one call, like the caches below.
-	overlayFor := instanceOverlayLoader(ctx, s)
-	// Both caches exist for the same reason SyncExec's do: a box with many
-	// TCP-addr routes on one bundle must not cost more than one read for
-	// it. Unlike SyncExec's, they live for one call.
-	var (
-		defM     *Manifest
-		defFound bool
-		defErr   error
-		defDone  bool
-	)
-	loadDefault := func() (*Manifest, bool, error) {
-		if !defDone {
-			defM, defFound, defErr = getIfExists(ctx, s, acct, app)
-			defDone = true
-		}
-		return defM, defFound, defErr
-	}
-	type envRes struct {
-		m     *Manifest
-		found bool
-		err   error
-	}
-	envBundles := map[string]envRes{}
-	loadEnv := func(env string) envRes {
-		if e, done := envBundles[env]; done {
-			return e
-		}
-		m, found, err := getIfExistsAt(ctx, s, EnvironmentKey(acct, app, env))
-		e := envRes{m: m, found: found, err: err}
-		envBundles[env] = e
-		return e
-	}
-	for _, rt := range routes {
-		stamped := stampedForDelivery(rt)
-		if (!execAddrCandidate(rt) && !stamped) || rt.App != app || release.RouteAccount(rt) != acct {
-			continue
-		}
-		// Which routes a write REACHES. A named bundle is read by the
-		// routes bound to it and by nothing else. The default bundle is
-		// read by every route of the app, bound or not, because a named
-		// bundle is an overlay ON it (environments.go, LoadMerged) rather
-		// than a replacement for it.
-		if envName != "" && rt.Environment != envName {
-			continue
-		}
-		eb := envRes{}
-		def := loadDefault
-		if rt.Environment != "" {
-			eb = loadEnv(rt.Environment)
-			// An OWNED environment is standalone (team-scoped credentials
-			// §3): a default-bundle write reaches none of its routes, and
-			// its opt-in never inherits the default bundle's. Decided
-			// before the blocked notice, which is about routes the write
-			// reaches; a bundle that cannot be read decides nothing here.
-			if eb.err == nil && eb.found && eb.m.Owned() {
-				if envName == "" {
-					continue
-				}
-				def = standaloneDefault
-			}
-		}
-		// Blocked is decided before bundle resolution (spec §3.4): a route
-		// the root pass will refuse is reported as blocked, not as healthy
-		// and not as unresolved.
-		if reason, bad := blocked[rt.Host]; bad {
-			out.Blocked = append(out.Blocked, BlockedHost{Host: rt.Host, Reason: reason})
-			continue
-		}
-		if rt.Environment != "" {
-			if eb.err != nil {
-				out.Unresolved = append(out.Unresolved, rt.Host)
-				continue
-			}
-			// A route bound to a bundle that does not exist resolves to an
-			// ERROR, not to the app default: LoadMerged refuses it, and
-			// SyncExec leaves the route's file exactly as it was. Nothing
-			// was delivered, so "delivered" would be a lie — but neither
-			// is this route fine, so it is not a skip either.
-			if !eb.found {
-				out.Unresolved = append(out.Unresolved, rt.Host)
-				continue
-			}
-		}
-		v, err := resolveExecDelivery(eb.m, eb.found, def)
-		if err != nil {
-			out.Unresolved = append(out.Unresolved, rt.Host)
-			continue
-		}
-		// A stamped route is delivered and restarted by the root pass within
-		// seconds of this write; it has nothing to be told about unless a
-		// layer it is rendered from would not resolve. The bundles were
-		// checked above; the instance overlay is checked here, because the
-		// root pass loads it for a stamped route and refuses delivery when
-		// it will not read (sync.go; review round 1 P2-6).
-		if stamped {
-			// The default bundle is required by delivery whatever the
-			// exec-delivery opt-in says (round 2 P2-5: resolveExecDelivery
-			// returns before reading it when the environment sets
-			// exec_delivery explicitly); only an owned environment stands
-			// alone without it.
-			if def != nil && !(eb.found && eb.m != nil && eb.m.Owned()) {
-				if _, _, defErr := loadDefault(); defErr != nil {
-					out.Unresolved = append(out.Unresolved, rt.Host)
-					continue
-				}
-			}
-			if _, _, instErr := overlayFor(acct, app, rt.Host); instErr != nil {
-				out.Unresolved = append(out.Unresolved, rt.Host)
-			}
-			continue
-		}
-		// Not opted in — including the Unknown case, which decides "off" —
-		// means no pass delivers a file to this route: this write reached
-		// nothing here. Say so (spec §3.4, codex R1-9: "this write", not
-		// "no file" — an opted-out route may hold a file from before).
-		if !v.On {
-			out.Undelivered = append(out.Undelivered, rt.Host)
-			continue
-		}
-		// The shadowing test, and the reason keys is a parameter: where every
-		// touched key is shadowed, the merged manifest is byte-identical,
-		// syncExecHost's bytes.Equal writes nothing, and naming the route
-		// would send someone to restart a process for a value it was never
-		// going to see. An empty keys disables this whole test (nothing to
-		// shadow — see keys' own doc comment), so the instance layer is
-		// consulted only when it could actually change the verdict: a route
-		// whose overlay is unreadable must not be downgraded to Unresolved
-		// over a call that was never going to ask it anything.
-		if len(keys) > 0 {
-			// Which layers sit ABOVE the bundle that was written, for this
-			// route. A write cannot change what a route resolves to for a
-			// key some higher layer states, and the third layer sits above
-			// both of the other two.
-			inst, _, instErr := overlayFor(acct, app, rt.Host)
-			if instErr != nil {
-				out.Unresolved = append(out.Unresolved, rt.Host)
-				continue
-			}
-			var above []*Manifest
-			if envName == "" && rt.Environment != "" {
-				above = append(above, eb.m)
-			}
-			above = append(above, inst)
-			if allShadowed(keys, above...) {
-				continue
-			}
-		}
-		out.Hosts = append(out.Hosts, RestartHost{Host: rt.Host, Unit: rt.Unit})
-	}
-	// Sorted so a caller's output — and any test pinning it — is stable
-	// across passes, where registry order is not. Same discipline as
-	// ExecConfigApps'.
-	sort.Slice(out.Hosts, func(i, j int) bool { return out.Hosts[i].Host < out.Hosts[j].Host })
-	sort.Slice(out.Blocked, func(i, j int) bool { return out.Blocked[i].Host < out.Blocked[j].Host })
-	sort.Strings(out.Unresolved)
-	sort.Strings(out.Undelivered)
-	return out
+	// A projection of the shared classifier (reach.go), so the CLI's notice
+	// and the console's Save outcome are one computation. No box facts: the
+	// notice has never claimed sleep or management.
+	return ClassifyWrite(ctx, s, routes, ReachFacts{}, acct, app, envName, keys).Pending()
 }
 
 // allShadowed reports whether every one of keys is STATED by at least one
@@ -1363,6 +1194,24 @@ func allShadowed(keys []string, above ...*Manifest) bool {
 		}
 	}
 	return true
+}
+
+// routeHostSet names every route's host, in or out of scope: the set the
+// config name collision guard is checked against.
+func routeHostSet(routes []registry.Route) map[string]bool {
+	hostSet := make(map[string]bool, len(routes))
+	for _, rt := range routes {
+		hostSet[rt.Host] = true
+	}
+	return hostSet
+}
+
+// configNameCollides reports whether converging host's exec config file
+// would write into another route's namespace: a route "<host>.config" has
+// an instance env named "<host>.config.env", the name host's own file
+// takes. SyncExec refuses such a route; ClassifyWrite reports it.
+func configNameCollides(hostSet map[string]bool, host string) bool {
+	return hostSet[host+".config"]
 }
 
 // execAddrConfigHeader is prepended to a TCP-addr (issue #18) route's

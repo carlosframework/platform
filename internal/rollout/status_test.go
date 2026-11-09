@@ -391,3 +391,18 @@ func TestStatusReportsConsoleUnreachableUntilRecovery(t *testing.T) {
 	h.pass()
 	waitFor(t, "recovery", func() bool { row := h.m.Status().Hosts["a"]; return row.Serving == "v2" && row.Reason == "" })
 }
+
+// Console secrets slice 2, Task 1: every host the scheduler holds in its
+// queue is one the rollout manager manages, and the report says so, so the
+// console can tell a managed instance from one root restarts.
+func TestStatusMarksManagedHosts(t *testing.T) {
+	h := newHarness(t, "a", "b")
+	h.pass()
+	r := h.m.Status()
+	for _, host := range []string{"a", "b"} {
+		got, ok := r.Hosts[host]
+		if !ok || !got.Managed {
+			t.Fatalf("%s = %+v (%v), want a managed entry", host, got, ok)
+		}
+	}
+}

@@ -3058,6 +3058,28 @@ type apiConfigRestart struct {
 	// sends neither and this binary prints nothing for them.
 	Undelivered []string               `json:"undelivered,omitempty"`
 	Blocked     []apiConfigBlockedHost `json:"blocked,omitempty"`
+	// Self, Yours, Starting and Unseen are the console's classifier
+	// buckets, additive: an older console sends none of them, and this
+	// binary then prints Hosts exactly as before. When any is present they
+	// are printed instead of Hosts (Hosts ⊆ Yours).
+	Self     []apiConfigReachHost `json:"self,omitempty"`
+	Yours    []apiConfigReachHost `json:"yours,omitempty"`
+	Starting []apiConfigReachHost `json:"starting,omitempty"`
+	Unseen   []string             `json:"unseen,omitempty"`
+	// UnresolvedRoutes is the classifier's whole Unresolved bucket,
+	// additive: routes whose settings the console could not work out. When
+	// present, a legacy Unresolved line for a host it names is not printed
+	// again.
+	UnresolvedRoutes []apiConfigReachHost `json:"unresolved_routes,omitempty"`
+}
+
+// apiConfigReachHost is one route in a bucket: How on Yours ("addr",
+// "sidecar"), Why on Starting ("asleep", "not-running"). A value this
+// binary does not know gets the bucket's general sentence.
+type apiConfigReachHost struct {
+	Host string `json:"host"`
+	How  string `json:"how,omitempty"`
+	Why  string `json:"why,omitempty"`
 }
 
 // apiConfigBlockedHost is a stamped route the root pass will refuse, with

@@ -136,10 +136,33 @@ func TestFleetSecretsCopyAppliedTextUnescapes(t *testing.T) {
 	}
 }
 
+// fleetSecretsCopyMoved is a built row whose text has moved out of the file
+// the deck names, keyed by id: the deck's file, then where the text lives
+// now. The deck is a plan record and is not edited after the fact. Console
+// secrets Task 4 moved the config PUT door's sealed_to refusals into the
+// shared config write check.
+var fleetSecretsCopyMoved = map[string][2]string{
+	"FSK-C39": {"internal/console/apiconfig.go", "internal/console/configwrite.go"},
+	"FSK-C40": {"internal/console/apiconfig.go", "internal/console/configwrite.go"},
+	"FSK-C41": {"internal/console/apiconfig.go", "internal/console/configwrite.go"},
+	"FSK-C42": {"internal/console/apiconfig.go", "internal/console/configwrite.go"},
+}
+
 func TestFleetSecretsCopyBuiltIsApplied(t *testing.T) {
 	rows := builtRows(mustParseFleetSecretsRecord(t), fleetSecretsCopyBuilt)
+	moved := 0
 	for i := range rows {
 		rows[i].Text = fleetSecretsAppliedText(rows[i].Text)
+		if m, ok := fleetSecretsCopyMoved[rows[i].ID]; ok {
+			if rows[i].Path() != m[0] {
+				t.Errorf("%s: the deck names %s, not %s; the move entry is stale", rows[i].ID, rows[i].Path(), m[0])
+			}
+			rows[i].File = m[1]
+			moved++
+		}
+	}
+	if moved != len(fleetSecretsCopyMoved) {
+		t.Errorf("%d of %d moved rows are built rows", moved, len(fleetSecretsCopyMoved))
 	}
 	reportAll(t, checkRunApplied(rows, "."))
 }

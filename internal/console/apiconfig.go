@@ -36,7 +36,6 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
-	"github.com/carlosframework/platform/internal/release"
 )
 
 // configStoreTimeout bounds every store round trip these handlers make — the
@@ -88,31 +87,12 @@ func configBundleName(envName string) string {
 
 // validAPIEnvironment refuses a bad environment name — from the GET door's
 // query parameter or the PUT door's body — before it can reach the store,
-// answering 400 itself and reporting whether the caller may proceed.
-//
-// "" is not a refusal: it is how both doors say "the default bundle". But
-// "default" IS refused, and with its own sentence, because it already NAMES
-// that bundle (config.json) — accepting it would either error confusingly
-// deep in appconfig or, worse, read and write a second bundle that merely
-// looks like the default one. Same rule the CLI enforces client-side
-// (checkEnvironmentFlag, appconfig_cli.go); enforced here too, because a
-// door must not depend on its client's manners.
-//
-// The name is NOT echoed back. There is exactly one of them per request, so
-// naming it buys a caller nothing they don't already know, and the shape
-// rule is the actionable half.
+// answering 400 itself and reporting whether the caller may proceed. The
+// rules are checkConfigEnvironment's (configwrite.go), shared with every
+// door that writes config.
 func validAPIEnvironment(w http.ResponseWriter, name string) bool {
-	if name == "" {
-		return true
-	}
-	if name == appconfig.DefaultBundle {
-		jsonError(w, http.StatusBadRequest,
-			`"default" already names the base bundle (config.json) that every route gets when no `+
-				`environment is bound — omit the environment to work on it directly, don't name it`)
-		return false
-	}
-	if !appconfig.ValidEnvironmentName(name) {
-		jsonError(w, http.StatusBadRequest, "invalid environment name — want [a-z0-9-]{1,32}")
+	if ref := checkConfigEnvironment(name); ref != nil {
+		jsonError(w, ref.Status, ref.Msg)
 		return false
 	}
 	return true
@@ -140,28 +120,11 @@ func configNothingToRemove(err error) bool {
 	return strings.Contains(msg, "nothing to unset") || strings.Contains(msg, "nothing to turn off")
 }
 
-// configStoreError answers a config write that failed, mapping the three
-// outcomes a caller can act on differently and describing none of them in
-// bucket terms — the store's own error text (bucket names, key paths, AWS
-// request ids) goes to the log, where the operator who can act on it will
-// see it, and never to the client.
+// configStoreError answers a config write that failed: configStoreRefusal's
+// mapping (configwrite.go), written as a JSON error.
 func (s *Server) configStoreError(w http.ResponseWriter, what string, err error) {
-	log.Printf("console: %s: %v", what, err)
-	if errors.Is(err, release.ErrCASConflict) {
-		// Someone else wrote this bundle between our read and our write.
-		// Retry-worthy, and the operator has to re-read first — appconfig
-		// deliberately has no automatic retry (see apply's doc comment).
-		jsonError(w, http.StatusConflict, "config changed concurrently — try again")
-		return
-	}
-	if configNothingToRemove(err) {
-		// appconfig's own sentence, verbatim: it names the app and the
-		// bundle, which is exactly what the operator needs and carries
-		// nothing they didn't send.
-		jsonError(w, http.StatusConflict, err.Error())
-		return
-	}
-	jsonError(w, http.StatusBadGateway, "could not store the config — try again")
+	ref := configStoreRefusal(what, err)
+	jsonError(w, ref.Status, ref.Msg)
 }
 
 // handleAPIConfigGet answers `carlos env list` / `carlos secrets list` /
@@ -391,63 +354,17 @@ func (s *Server) handleAPIConfigPut(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// Sorted, so a request with several defects always refuses on the same
-	// one — a map's own iteration order would make the error a caller sees
-	// depend on nothing they can reason about.
-	keys := make([]string, 0, len(req.Set))
-	for k := range req.Set {
-		keys = append(keys, k)
+	// The var rules are checkConfigSets' (configwrite.go), shared with
+	// every door that writes config: sorted names, each name before its
+	// kind, nothing written on a refusal.
+	in := make(map[string]configVarIn, len(req.Set))
+	for k, v := range req.Set {
+		in[k] = configVarIn{Kind: v.Kind, Value: v.Value, Envelope: v.Envelope, SealedTo: v.SealedTo}
 	}
-	sort.Strings(keys)
-	sets := make(map[string]appconfig.Var, len(req.Set))
-	for _, k := range keys {
-		v := req.Set[k]
-		if !appconfig.ValidVarName(k) {
-			jsonError(w, http.StatusBadRequest,
-				fmt.Sprintf("invalid var name %q — want a letter or underscore, then letters, digits or underscores", k))
-			return
-		}
-		switch v.Kind {
-		case "env":
-			// The same check applyAt makes, made earlier: here the operator
-			// can still see the plaintext and fix it.
-			if err := appconfig.ValidVarValue(v.Value); err != nil {
-				jsonError(w, http.StatusBadRequest, fmt.Sprintf("var %s: %v", k, err))
-				return
-			}
-			if v.Envelope != "" {
-				jsonError(w, http.StatusBadRequest,
-					fmt.Sprintf(`var %s is kind "env" but carries an envelope — send it as kind "secret", or drop the envelope`, k))
-				return
-			}
-			// Built field by field, never copied wholesale from the wire
-			// shape: an "env" var cannot smuggle an envelope into the bucket
-			// even if the check above were ever loosened.
-			sets[k] = appconfig.Var{Kind: "env", Value: v.Value}
-		case "secret":
-			if err := appconfig.CheckEnvelope(v.Envelope); err != nil {
-				// CheckEnvelope's errors name the defect and never echo the
-				// envelope — deliberately, because they end up here.
-				jsonError(w, http.StatusBadRequest, fmt.Sprintf("var %s: %v", k, err))
-				return
-			}
-			if v.Value != "" {
-				// Refused, not silently dropped: a caller who sent plaintext
-				// to a door that stores ciphertext has to LEARN that their
-				// secret crossed the wire in the clear, so they can rotate
-				// it. The refusal never echoes the value it is refusing.
-				jsonError(w, http.StatusBadRequest,
-					fmt.Sprintf(`var %s is kind "secret" but carries a plaintext value — seal it client-side and send only the envelope`, k))
-				return
-			}
-			// SealedTo is checked against the app's key below, under the
-			// account lock, before anything is written.
-			sets[k] = appconfig.Var{Kind: "secret", Envelope: v.Envelope, SealedTo: v.SealedTo}
-		default:
-			jsonError(w, http.StatusBadRequest,
-				fmt.Sprintf(`var %s: invalid kind %q — want "env" or "secret"`, k, v.Kind))
-			return
-		}
+	keys, sets, ref := checkConfigSets(in)
+	if ref != nil {
+		ref.writeJSONDoor(w, r)
+		return
 	}
 	// Unset keys are deliberately NOT name-checked: a name that could never
 	// be SET can never be present to remove, so refusing one would only turn
@@ -501,32 +418,17 @@ func (s *Server) handleAPIConfigPut(w http.ResponseWriter, r *http.Request) {
 	bundle := configBundleName(envName)
 	removed := 0
 	audit := ""
-	// A request carrying a sealed value holds the account lock from the
-	// key check through the write (fleet secrets key spec §5.2.1), so a key
-	// replacement cannot land between them: the key door takes the same
-	// lock and then sees this value. Taken here, at the door, before any
-	// app lock (teamApplyEnvironment's comes after: account, then app).
-	// Nothing below takes the account lock again: planLock is only on the
-	// create doors. A team write into an environment holds it too, sealed
-	// value or not: one that brings the environment into being mints its
-	// platform credentials (mintOwnedEnvironment) under it, sealed to the
-	// key chosen there (Task 6). Any other plain env write takes no lock.
-	unlockAcct := func() {}
-	if configSetsSecret(sets) || (team && envName != "") {
-		unlock := s.lockAccount(acct.Sqid)
-		held := true
-		unlockAcct = func() {
-			if held {
-				held = false
-				unlock()
-			}
-		}
-		defer unlockAcct()
-	}
-	if configSetsSecret(sets) {
-		if !s.configCheckSealedTo(w, r, ctx, acct, app, keys, sets) {
-			return
-		}
+	// The account lock and the seal check under it are configWriteBegin's
+	// (configwrite.go), the same first half writeConfig runs. A team write
+	// into an environment holds the lock sealed value or not (lockAlways):
+	// one that brings the environment into being mints its platform
+	// credentials (mintOwnedEnvironment) under it, sealed to the key chosen
+	// there (Task 6). Any other plain env write takes no lock.
+	unlockAcct, ref := s.configWriteBegin(ctx, acct, app, keys, sets, team && envName != "")
+	defer unlockAcct()
+	if ref != nil {
+		ref.writeJSONDoor(w, r)
+		return
 	}
 	if team {
 		managed, err := s.platformManagedKeys(ctx, acct.Sqid, app, envName)
@@ -546,27 +448,20 @@ func (s *Server) handleAPIConfigPut(w http.ResponseWriter, r *http.Request) {
 	// unset-only refusal (applyAt), and asking to set a flag is not asking
 	// to remove anything.
 	if len(sets) > 0 || len(req.Unset) > 0 {
-		if configPutBeforeApply != nil {
-			configPutBeforeApply()
+		// configWriteStore runs the test hook, the write, the unlock and
+		// the store error's mapping: writeConfig's second half. The team
+		// path is this door's alone.
+		if team {
+			removed, ref = s.configWriteStore(ctx, unlockAcct, acct, app, envName, func(ctx context.Context) (int, error) {
+				return s.teamApplyEnvironment(ctx, tv, envName, sets, req.Unset)
+			})
+		} else {
+			removed, ref = s.configWriteBundle(ctx, unlockAcct, acct, app, envName, nil, sets, req.Unset)
 		}
-		var err error
-		switch {
-		case envName == "":
-			removed, err = appconfig.Apply(ctx, s.cfg.Releases, acct.Sqid, app, sets, req.Unset)
-		case team:
-			removed, err = s.teamApplyEnvironment(ctx, tv, envName, sets, req.Unset)
-			if errors.Is(err, errTeamOutOfScope) {
-				http.NotFound(w, r)
-				return
-			}
-		default:
-			removed, err = appconfig.ApplyEnvironment(ctx, s.cfg.Releases, acct.Sqid, app, envName, sets, req.Unset)
-		}
-		if err != nil {
-			s.configStoreError(w, fmt.Sprintf("api config apply %s/%s (%s)", acct.Sqid, app, bundle), err)
+		if ref != nil {
+			ref.writeJSONDoor(w, r)
 			return
 		}
-		unlockAcct()
 		// Counts and the bundle, never keys and never values — an audit trail
 		// that recorded a secret's envelope would be a copy of the secret
 		// store in a database with different reach. The unset count is what
@@ -630,70 +525,6 @@ func configSetsSecret(sets map[string]appconfig.Var) bool {
 	return false
 }
 
-// configCheckSealedTo checks each sealed var of a PUT against the key the
-// app's boxes hold (fleet secrets key spec §5.3), answering the refusal
-// itself and reporting whether the PUT may go on. keys is the sorted var
-// names, so a request with several defects always refuses on the same one.
-// The caller holds the account lock.
-//
-// For an app on a fleet, each value must say it is sealed to the fleet's key
-// (an older CLI says nothing and is told to upgrade) and be v2. For an app
-// placed nowhere, an absent sealed_to is today's behaviour and accepted; a
-// present one must be the deployment key. A console without a usable
-// deployment key has nothing to compare, and accepts as it always has.
-//
-// It reads chooseSealKey, not sealKeyFor: the PUT never seals, and it needs
-// the fleet's name for its refusals. sealKeyFor is chooseSealKey plus the
-// sealer, so the key checked here is the key the GET served.
-func (s *Server) configCheckSealedTo(w http.ResponseWriter, r *http.Request, ctx context.Context, acct *Account, app string, keys []string, sets map[string]appconfig.Var) bool {
-	c, err := s.chooseSealKey(ctx, acct.Sqid, app)
-	var keyless errFleetNoSecretsKey
-	var unknown errUnknownApp
-	switch {
-	case err == nil:
-	case errors.As(err, &keyless):
-		jsonError(w, http.StatusConflict, keyless.Error())
-		return false
-	case errors.Is(err, errNoDeploymentKey), errors.Is(err, errDeploymentKeyUnreadable):
-		return true
-	case errors.As(err, &unknown):
-		// The gate saw the app a moment ago; it went since. The gate's own
-		// answer.
-		http.NotFound(w, r)
-		return false
-	default:
-		log.Printf("console: api config apply %s/%s: seal key: %v", acct.Sqid, app, err)
-		jsonError(w, http.StatusBadGateway, "could not read the config — try again")
-		return false
-	}
-	fp := appconfig.KeyFingerprint(c.pub)
-	for _, k := range keys {
-		v, ok := sets[k]
-		if !ok || v.Kind != "secret" {
-			continue
-		}
-		if c.fleet == "" {
-			if v.SealedTo != "" && v.SealedTo != fp {
-				jsonError(w, http.StatusBadRequest, fmt.Sprintf("%s was sealed to a key that this app's boxes do not hold. unset CARLOS_SECRETS_PUBKEY in your terminal and set %s again", k, k))
-				return false
-			}
-			continue
-		}
-		switch {
-		case v.SealedTo == "":
-			jsonError(w, http.StatusBadRequest, fmt.Sprintf("%s cannot be checked, because the carlos CLI that sealed it did not say which key it used, and %s is placed on %s. upgrade the carlos CLI and set %s again", k, app, c.fleet, k))
-			return false
-		case v.SealedTo != fp:
-			jsonError(w, http.StatusBadRequest, fmt.Sprintf("%s was sealed to a key that %s's boxes do not hold. unset CARLOS_SECRETS_PUBKEY in your terminal and set %s again", k, c.fleet, k))
-			return false
-		case !appconfig.EnvelopeBound(v.Envelope):
-			jsonError(w, http.StatusBadRequest, fmt.Sprintf("%s was sealed in an older format that %s's boxes do not accept. upgrade the carlos CLI and set %s again", k, c.fleet, k))
-			return false
-		}
-	}
-	return true
-}
-
 // apiConfigRestart is the config door's answer to "did that reach
 // anything?" — the wire half of appconfig.AwaitingRestart.
 //
@@ -720,6 +551,35 @@ type apiConfigRestart struct {
 	// Both omitted when empty so an older CLI sees exactly what it saw.
 	Undelivered []string               `json:"undelivered,omitempty"`
 	Blocked     []apiConfigBlockedHost `json:"blocked,omitempty"`
+
+	// The shared classifier's buckets (appconfig.ClassifyWrite), additive
+	// and omitted when empty, so an older CLI sees exactly what it saw and
+	// a newer one prints these in place of Hosts (Hosts ⊆ Yours). Self:
+	// delivery restarts it. Yours: the file lands, nothing here restarts
+	// it (How says how to). Starting: it picks the write up when it starts
+	// (Why says why it is not running). Unseen: a provision record with no
+	// route in this box's registry, so this box cannot say.
+	Self     []apiConfigReachHost `json:"self,omitempty"`
+	Yours    []apiConfigReachHost `json:"yours,omitempty"`
+	Starting []apiConfigReachHost `json:"starting,omitempty"`
+	Unseen   []string             `json:"unseen,omitempty"`
+	// UnresolvedRoutes is the classifier's whole Unresolved bucket: routes
+	// whose settings could not be worked out (a bound bundle that is
+	// missing or will not read, a config name another route owns, an
+	// overlay that will not read). Additive and omitted when empty; the
+	// legacy Unresolved above is unchanged for older CLIs, and names only
+	// the subset its old predicates reach, so a newer CLI prints this one
+	// and drops a legacy line for a host it names. Its JSON name is not
+	// "unresolved" because the legacy field already holds that name.
+	UnresolvedRoutes []apiConfigReachHost `json:"unresolved_routes,omitempty"`
+}
+
+// apiConfigReachHost is one route in a bucket. How is set on Yours ("addr",
+// "sidecar"), Why on Starting ("asleep", "not-running").
+type apiConfigReachHost struct {
+	Host string `json:"host"`
+	How  string `json:"how,omitempty"`
+	Why  string `json:"why,omitempty"`
 }
 
 type apiConfigRestartHost struct {
@@ -741,25 +601,35 @@ type apiConfigBlockedHost struct {
 // the other boxes' routes are not represented here — the same blind spot
 // handleAPIRoutes documents at the top of apiroutes.go, and internal/
 // fleetapi (#145) is the eventual fix. The CLI says what it looked at
-// rather than letting a short list read as a complete one.
+// rather than letting a short list read as a complete one. It classifies
+// over local facts only (classifyConfigWriteLocal): no records listing and
+// no box reports on a CLI write.
 func (s *Server) configRestartNotice(ctx context.Context, acct, app, envName string, keys []string) apiConfigRestart {
-	if s.cfg.Registry == "" {
-		// Opening "" would hand sqlite a throwaway temp DB and answer
-		// "no routes" having created a file to say it — handleAPIRoutes'
-		// twin guard, and the same reasoning.
+	r, ok := s.classifyConfigWriteLocal(ctx, acct, app, envName, keys)
+	if !ok {
 		return apiConfigRestart{}
 	}
-	reg, err := openRegistry(s.cfg.Registry)
-	if err != nil {
-		log.Printf("console: api config: registry %s: %v", s.cfg.Registry, err)
-		return apiConfigRestart{}
+	return reachWire(r)
+}
+
+// reachWire is the wire shape of one WriteReach: the legacy fields from its
+// Pending projection (restartWire, unchanged), then the buckets. Pure.
+func reachWire(r appconfig.WriteReach) apiConfigRestart {
+	out := restartWire(r.Pending())
+	out.Self = reachHostsWire(r.Self)
+	out.Yours = reachHostsWire(r.Yours)
+	out.Starting = reachHostsWire(r.Starting)
+	out.Unseen = r.Unseen
+	out.UnresolvedRoutes = reachHostsWire(r.Unresolved)
+	return out
+}
+
+func reachHostsWire(l []appconfig.ReachHost) []apiConfigReachHost {
+	var out []apiConfigReachHost
+	for _, h := range l {
+		out = append(out, apiConfigReachHost{Host: h.Host, How: string(h.How), Why: string(h.Why)})
 	}
-	routes, err := reg.List()
-	if err != nil {
-		log.Printf("console: api config: registry list: %v", err)
-		return apiConfigRestart{}
-	}
-	return restartWire(appconfig.AwaitingRestart(ctx, s.cfg.Releases, routes, acct, app, envName, keys))
+	return out
 }
 
 // restartWire is the wire shape of one RestartPending, Known: this box

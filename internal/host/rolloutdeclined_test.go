@@ -1285,3 +1285,25 @@ func TestDeclinedBoxRetryFromTheConsoleDoorToTheRestartLeg(t *testing.T) {
 		t.Fatal("the console's retry was not saved")
 	}
 }
+
+// Console secrets slice 2, Task 1: a declined box runs no scheduler, so no
+// entry its report publishes says the rollout manager manages the host.
+func TestDeclinedReportNotManaged(t *testing.T) {
+	t.Setenv("CARLOS_OPT_DIR", t.TempDir())
+	svc, reg, dd := rolloutFixture(t, false)
+	const host = "h.example.com"
+	rt := heldRouteIn(t, reg, host, "v2", "v1")
+	acct := release.RouteAccount(rt)
+	writeFailureBook(t, dd, []rollout.FailureRecord{{
+		Account: acct, App: "blog", Build: "v2", Host: "sib.example.com", Mode: "hold", Reason: "health", HeldDown: []string{host},
+	}}, nil)
+	declineWithBook(t, svc, reg, dd)
+	if _, ok := declinedHostReport(t, host); !ok {
+		t.Fatal("the declined box published no entry for its held host")
+	}
+	for h, hr := range heldHolds().report() {
+		if hr.Managed {
+			t.Errorf("%s = %+v: a declined box's entry says managed", h, hr)
+		}
+	}
+}

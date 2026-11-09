@@ -243,6 +243,10 @@ type hostReport struct {
 	account, app    string
 	awake           bool
 	down, transient bool
+	// managed is the entry's word that the box's rollout manager manages
+	// the host (status.HostRollout.Managed). False from a box that predates
+	// the field, so a reader takes false as unknown, never as unmanaged.
+	managed bool
 }
 
 // fleetReports is every fresh box's word about every host.
@@ -288,6 +292,7 @@ func foldFleetReports(boxes []status.Box, complete bool, now time.Time) fleetRep
 				r.awake = hr.Awake && !hr.Transient
 				r.down = hr.Attempt == status.AttemptDown
 				r.transient = hr.Transient
+				r.managed = hr.Managed
 			}
 		}
 		for name, reading := range m.Aliases {

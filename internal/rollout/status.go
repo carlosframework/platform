@@ -57,7 +57,7 @@ func (m *Manager) Status() status.RolloutReport {
 		s.mu.Lock()
 		for host, h := range s.q.hosts {
 			hr := status.HostRollout{Account: s.key.acct, App: s.key.app, Installed: h.wantBuild, Serving: h.serving,
-				Good: h.good, Awake: h.serving != ""}
+				Good: h.good, Awake: h.serving != "", Managed: true}
 			// A host the activator was not asked about joined between the name
 			// read and this loop: nothing says it is settled, so this report
 			// calls it transient and the next one asks.

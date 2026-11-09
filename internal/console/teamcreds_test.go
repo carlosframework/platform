@@ -377,7 +377,7 @@ func TestApplyCallersAreTheKnownWalks(t *testing.T) {
 				return true
 			}
 			switch sel.Sel.Name {
-			case "Apply", "ApplyEnvironment", "ApplyEnvironmentOwned", "SetEnv", "SetSecret", "SaveEnvironment", "SetEnvironmentOwner", "ForkEnvironment", "ApplyInstance":
+			case "Apply", "ApplyEnvironment", "ApplyAtVersion", "ApplyEnvironmentOwned", "SetEnv", "SetSecret", "SaveEnvironment", "SetEnvironmentOwner", "ForkEnvironment", "ApplyInstance":
 				if callers[rel] == nil {
 					callers[rel] = map[string]bool{}
 				}
@@ -418,6 +418,7 @@ func TestApplyCallersAreTheKnownWalks(t *testing.T) {
 		"internal/console/apienv.go",      // adopt, release and fork
 		"internal/console/apimail.go",     // CARLOS_MAIL_EVENTS_KEY, default bundle only
 		"internal/console/apiscan.go",     // the scan callback secret's removal, default bundle only
+		"internal/console/configwrite.go", // writeConfig, the config write every config door shares
 		"internal/console/relayenv.go",    // CARLOS_RELAY per owned environment
 		"internal/console/relayops.go",    // CARLOS_RELAY for the app
 		"internal/console/scankeysync.go", // the scan callback secret, default bundle only
@@ -432,11 +433,12 @@ func TestApplyCallersAreTheKnownWalks(t *testing.T) {
 	if strings.Join(consoleGot, "\n") != strings.Join(consoleWant, "\n") {
 		t.Errorf("console callers of appconfig writers =\n%s\nwant\n%s", strings.Join(consoleGot, "\n"), strings.Join(consoleWant, "\n"))
 	}
-	// The two default-bundle-only callers write through Apply and never
-	// ApplyEnvironment: the scan secret and the mail-events key are not
-	// delivered to an owned environment.
+	// The default-bundle-only callers write through Apply and never
+	// ApplyEnvironment, ApplyEnvironmentOwned or ApplyAtVersion (which
+	// takes an environment): the scan secret and the mail-events key are
+	// not delivered to an owned environment.
 	for _, file := range []string{"internal/console/apimail.go", "internal/console/scankeysync.go", "internal/console/apiscan.go"} {
-		if callers[file]["ApplyEnvironment"] || callers[file]["ApplyEnvironmentOwned"] {
+		if callers[file]["ApplyEnvironment"] || callers[file]["ApplyEnvironmentOwned"] || callers[file]["ApplyAtVersion"] {
 			t.Errorf("%s writes a named environment; §3a delivers its value to the default bundle only", file)
 		}
 	}

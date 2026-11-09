@@ -266,31 +266,27 @@ offers the final console-record step.</p>
 {{end}}
 {{if eq .SettingsSection "environments"}}
 {{if .Settings.NoBucket}}<p class="banner error">no deployment bucket on this host — this console cannot read config</p>{{end}}
-{{if .Settings.EnvsUnavailable}}<p class="banner error">Could not read this app's environments. Please try again.</p>{{end}}
-{{if .Settings}}
+{{if and .Settings.EnvsUnavailable (not .Settings.EnvCanEdit)}}<p class="banner error">Could not read this app's environments. Please try again.</p>{{end}}
+{{if .Settings}}{{if .Settings.EnvCanEdit}}{{template "app_settings_envs" .}}{{else}}
 <h2>Environments</h2>
 <p class="small">A named environment is a config bundle that overlays this
 app's default one, per key. An instance bound to it reads the app's config
 with these values on top — which is how two instances of one app serve
 different origins, and how one of them gets a bucket of its own.</p>
 {{if .Settings.Envs}}
-{{range .Settings.Envs}}
+{{range .Settings.Envs}}{{if .Name}}
 <h3><code>{{.Name}}</code></h3>
 <div class="tablewrap">
 <table>
   <tr><th>Sets</th><th>Read by</th><th>Object store</th></tr>
   <tr>
     <td>{{if .Vars}}{{range $i, $v := .Vars}}{{if $i}}, {{end}}<code>{{$v.Name}}</code>{{if $v.Secret}} <span class="small">sealed</span>{{end}}{{end}}{{else}}<span title="the bundle exists but sets nothing">&mdash;</span>{{end}}</td>
-    <td>{{if .Hosts}}{{range $i, $h := .Hosts}}{{if $i}}, {{end}}<a href="{{$.Nav}}/apps/{{$.Detail.App}}/instances/{{$h}}">{{$h}}</a>{{end}}{{else}}<span title="no instance is bound to this bundle">no instances</span>{{end}}</td>
+    <td>{{if .UsedBy}}{{range $i, $h := .UsedBy}}{{if $i}}, {{end}}<a href="{{$.Nav}}/apps/{{$.Detail.App}}/instances/{{$h}}">{{$h}}</a>{{end}}{{else}}<span title="no instance is bound to this bundle">no instances</span>{{end}}</td>
     <td>{{if .HasStore}}{{if .StoreBucket}}<code>{{.StoreBucket}}</code>{{else}}declared{{end}}{{else}}<span title="this environment has no store of its own">&mdash;</span>{{end}}</td>
   </tr>
 </table>
 </div>
-{{if and .HasStore (not .Hosts)}}<p class="small">This environment has an object
-store but no instance reads it. The bucket still exists and still costs —
-destroying a store is always deliberate, so nothing has removed it. Its card is
-under <a href="{{$.Nav}}/apps/{{$.Detail.App}}/settings/storage">Storage</a>.</p>{{end}}
-{{end}}
+{{end}}{{end}}
 <p class="small">Values are not shown here. Read them with <code>carlos env list
 --app {{.Detail.App}} --environment &lt;name&gt;</code>; secrets list by name only,
 wherever you ask.</p>
@@ -301,7 +297,7 @@ default config bundle. Add one with <code>carlos env set --app {{.Detail.App}}
 <code>carlos instances set-environment --app {{.Detail.App}} --host &lt;h&gt;
 --environment &lt;name&gt;</code>.</p>
 {{end}}{{end}}
-{{end}}
+{{end}}{{end}}
 {{end}}
 {{if eq .SettingsSection "storage"}}
 {{if .Settings.NoBucket}}<p class="banner error">no deployment bucket on this host — this console cannot serve object storage</p>{{end}}
@@ -630,3 +626,174 @@ blocks deletion. Turn the safety delay off on the <a href="{{.Nav}}/apps/{{.AppN
 </div>
 </div>
 {{template "bottom" .}}{{end}}
+
+{{/* The editable Environments section (envform.go has the form protocol).
+     Secret plaintext fields render disabled and carry no value; the
+     sealing script enables them, seals on submit and strips them, so with
+     scripts off no secret can be typed or sent. */}}
+{{define "app_settings_envs"}}{{$s := .Settings}}{{$c := $s.EnvCopy}}{{$d := $s.EnvDraft}}{{$seal := $s.EnvSeal}}
+<h2>Environments</h2>
+<p class="small">{{$c.Intro}}</p>
+{{if $s.EnvError}}<p class="banner error" role="alert">{{$s.EnvError}}</p>{{end}}
+{{- if $s.EnvsUnavailable}}
+{{/* A bundle, or the listing, did not read: no cards and no form, so no
+     post is drawn against a partial list and nothing posted is drawn
+     back. Try again is a plain reload. */}}
+<p class="banner error" role="alert">{{$c.CouldNotRead}} <a href="{{.Nav}}/apps/{{.Detail.App}}/settings/environments">{{$c.TryAgain}}</a></p>
+{{- else}}
+{{/* #after-save: the answer to a Save lands on its outcome, below the form. */}}
+<form method="post" action="{{.Nav}}/apps/{{.Detail.App}}/settings/environments#after-save" data-env-form{{with $seal}} data-seal-pub="{{.Pub}}" data-seal-version="{{.Version}}"{{if .Account}} data-account="{{.Account}}" data-app="{{.App}}"{{end}} data-msg-chars="{{$c.MsgChars}}" data-msg-empty="{{$c.MsgEmpty}}" data-msg-seal="{{$c.MsgSeal}}" data-msg-changed="{{$c.MsgChanged}}"{{end}}>
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  {{/* The form's default button: Enter in any field stages (an add row with a name adds). */}}
+  <button type="submit" name="op" value="stage" class="visually-hidden" tabindex="-1" aria-hidden="true">{{$c.Stage}}</button>
+  <input type="hidden" name="bundle" value="{{if $d}}{{if not $d.Empty}}{{$d.Bundle}}{{end}}{{end}}">
+  {{with $seal}}<input type="hidden" name="sealed_to" value="{{.SealedTo}}">{{end}}
+{{range $s.Envs}}{{$b := .Bundle}}
+  <input type="hidden" name="ver.{{$b}}" value="{{.Version}}">
+  <h3 class="envhead">{{.Title}}</h3>
+  <p class="small">{{$c.UsedByLine .UsedBy}}</p>
+  {{if .Vars}}<div class="tablewrap">
+  <ul class="envvars">
+  {{range .Vars}}<li>{{if eq .Staged "removed"}}<div class="envvar-row"><code class="envvar-name">{{.Name}}</code><span class="envvar-value"><span class="chip chip-canary">{{$c.Removed}}</span></span><button type="submit" class="linkish" name="op" value="undo:{{$b}}.{{.Name}}" data-seal-skip>{{$c.Undo}}</button></div>
+  {{- else if or (eq .Staged "new") (eq .Staged "replaced")}}<div class="envvar-row"><code class="envvar-name">{{.Name}}</code><span class="envvar-value">{{if not .Secret}}{{.Value}} {{end}}<span class="chip chip-canary">{{if eq .Staged "replaced"}}{{$c.Changed}}{{else if .Secret}}{{$c.NewSecret}}{{else}}{{$c.New}}{{end}}</span></span><button type="submit" class="linkish" name="op" value="undo:{{$b}}.{{.Name}}" data-seal-skip>{{$c.Undo}}</button></div>
+  {{- else if and .Secret .Staged}}<div class="envvar-row"><code class="envvar-name">{{.Name}}</code><span class="envvar-value"><span class="chip chip-canary">{{$c.Changed}}</span></span><button type="submit" class="linkish" name="op" value="undo:{{$b}}.{{.Name}}" data-seal-skip>{{$c.Undo}}</button></div>
+  {{- else}}<details class="envvar"{{if .Open}} open{{end}}><summary><code class="envvar-name">{{.Name}}</code><span class="envvar-value{{if .Secret}} small{{end}}">{{if .Secret}}{{$c.Sealed}}{{else}}{{.Value}}{{end}}{{if .Staged}} <span class="chip chip-canary">{{$c.Changed}}</span>{{end}}</span><span class="envvar-edit"><span class="envvar-when-closed">{{$c.Edit}}</span><span class="envvar-when-open">{{$c.Close}}</span></span></summary>
+    <div class="envvar-panel settings-row">
+    {{- if .Secret}}{{$id := printf "sec.%s.%s" $b .Name}}
+      <label class="visually-hidden" for="{{$id}}">{{$c.NewValueLabel .Name}}</label>
+      {{- if $seal}}
+      <input type="password" id="{{$id}}" name="{{$id}}" placeholder="{{$c.NewValue}}" autocomplete="off" data-secret-input data-secret-optional disabled>
+      <input type="hidden" name="env.{{$b}}.{{.Name}}" data-envelope-for="{{$id}}">
+      {{- else}}
+      <input type="password" id="{{$id}}" placeholder="{{$c.NewValue}}" autocomplete="off" disabled>
+      {{- end}}
+    {{- else}}{{$id := printf "val.%s.%s" $b .Name}}
+      <label class="visually-hidden" for="{{$id}}">{{$c.NewValueLabel .Name}}</label>
+      <input type="text" id="{{$id}}" name="{{$id}}" value="{{.Value}}" autocomplete="off">
+      <input type="hidden" name="orig.{{$b}}.{{.Name}}" value="{{.Orig}}">
+    {{- end}}
+      {{if .Staged}}<button type="submit" class="linkish" name="op" value="undo:{{$b}}.{{.Name}}" data-seal-skip>{{$c.Undo}}</button>{{end}}
+      <button type="submit" class="linkish danger" name="op" value="remove:{{$b}}.{{.Name}}" data-seal-skip>{{$c.Remove}}</button>
+      {{- if .Secret}}{{if $seal}}
+      <noscript><span class="small">{{$c.NeedsScript}}</span></noscript>
+      <span class="small error" data-seal-error="sec.{{$b}}.{{.Name}}" hidden></span>{{end}}{{end}}
+    </div>
+  </details>{{end}}</li>
+  {{end}}</ul>
+  </div>{{end}}
+  {{$addName := printf "add.%s.name" $b}}{{$addValue := printf "add.%s.value" $b}}{{$redraw := and $d (eq $d.AddBundle $b)}}
+  <div class="settings-row addvar">
+    <label class="visually-hidden" for="{{$addName}}">{{$c.NameLabel}}</label>
+    <input type="text" id="{{$addName}}" name="{{$addName}}" placeholder="{{$c.NamePlace}}" autocomplete="off" spellcheck="false"{{if $redraw}} value="{{$d.AddName}}"{{end}}>
+    <label class="visually-hidden" for="{{$addValue}}">{{$c.ValueLabel}}</label>
+    <input type="text" id="{{$addValue}}" name="{{$addValue}}" placeholder="{{$c.ValuePlace}}" autocomplete="off"{{if $redraw}} value="{{$d.AddValue}}"{{end}}>
+    <label class="small"><input type="checkbox" id="add.{{$b}}.secret" name="add.{{$b}}.secret" value="1"{{if $seal}} data-secret-toggle data-secret-for="{{$addValue}}" data-name-from="{{$addName}}"{{end}}{{if $redraw}}{{if $d.AddSecret}} checked{{end}}{{end}} disabled> {{$c.Secret}}</label>
+    {{- if $seal}}
+    <input type="hidden" name="addenv.{{$b}}" data-envelope-for="{{$addValue}}">{{end}}
+    <button type="submit" class="btn-sm btn-secondary" name="op" value="add:{{$b}}">{{$c.Add}}</button>
+    {{- if $seal}}
+    <span class="small error" data-seal-error="{{$addValue}}" hidden></span>{{end}}
+  </div>
+  {{if eq $b "default"}}{{if $seal}}<p class="small">{{$c.SealingNote}}</p>
+  <noscript><p class="small">{{$c.NeedsScript}}</p></noscript>
+  {{- else if eq $s.EnvSealOff "keyless"}}<p class="small">{{$c.KeylessLine $s.EnvSealFleet}}</p>
+  {{- else if eq $s.EnvSealOff "no-key"}}<p class="small">{{$c.NoKey}}</p>
+  {{- else}}<p class="small">{{$c.SealOff}}</p>{{end}}{{end}}
+  {{if and .HasStore (not .UsedBy)}}<p class="small">{{$c.StoreUnreadLine .StoreBucket}} <a href="{{$.Nav}}/apps/{{$.Detail.App}}/settings/storage">{{$c.StoreLink}}</a></p>{{end}}
+{{end}}
+{{- with $d}}{{$b := .Bundle}}
+  {{- range $k, $v := .New}}
+  <input type="hidden" name="new.{{$b}}.{{$k}}" value="{{$v}}">{{end}}
+  {{- range $k, $v := .Secrets}}
+  <input type="hidden" name="newenv.{{$b}}.{{$k}}" value="{{$v.Envelope}}">
+  <input type="hidden" name="fp.{{$b}}.{{$k}}" value="{{$v.FP}}">{{end}}
+  {{- range .Unset}}
+  <input type="hidden" name="rm.{{$b}}" value="{{.}}">{{end}}
+{{- end}}
+  {{/* The save bar is always in the form: shown while a draft is staged,
+       un-hidden by the script below on the first edit in a panel (Save
+       diffs val.* against the bundle shown), and always shown with scripts
+       off. */}}
+  <div class="savebar"{{if or (not $d) $d.Empty}} hidden{{end}}>
+    <p class="small">{{if $s.EnvSummary}}{{$s.EnvSummary}}{{else}}{{$c.Unsaved}}{{end}}</p>
+    <div class="actions">
+      <button type="submit" class="linkish" name="op" value="discard" data-seal-skip>{{$c.Discard}}</button>
+      <button type="submit" class="btn-sm" name="op" value="save">{{$c.Save}}</button>
+    </div>
+  </div>
+  <noscript><style>form[data-env-form] .savebar[hidden] { display: flex !important; }</style></noscript>
+</form>
+{{- end}}
+{{with $s.EnvOutcome}}{{template "app_settings_env_outcome" $}}{{end}}
+{{- if not $s.EnvsUnavailable}}
+<script>
+(function () {
+  var form = document.querySelector("form[data-env-form]");
+  var bar = form && form.querySelector(".savebar");
+  if (!bar) return;
+  function edited(e) {
+    if (e.target.closest && e.target.closest(".envvar-panel")) bar.hidden = false;
+  }
+  form.addEventListener("input", edited);
+  form.addEventListener("change", edited);
+})();
+</script>
+{{if $seal}}<script>{{$s.ConfigSealJS}}</script>{{end}}
+{{- end}}
+{{end}}
+
+{{/* "After you save" (envsave.go): where one write lands, from the shared
+     classifier. Expectations only; observed state is the Running page's,
+     linked. No restart control anywhere in it: Save requests none. */}}
+{{define "app_settings_env_outcome"}}{{$c := .Settings.EnvCopy}}{{$o := .Settings.EnvOutcome}}{{$run := printf "%s/apps/%s/instances" .Nav .Detail.App}}
+<section class="env-outcome" role="status" aria-labelledby="after-save">
+<h2 id="after-save">{{$c.OutcomeHead}}</h2>
+{{if $o.Count}}<p class="banner">{{$c.SavedLine $o}}</p>{{end}}
+{{if $o.Unknown}}<p class="small">{{$c.OutcomeUnknown}}</p>
+{{else if $o.Empty}}<p class="small">{{$c.OutcomeNone}}</p>
+{{else}}<div class="tablewrap">
+<ul class="envvars outcomes">
+{{range $o.Self}}  <li><div class="envvar-row"><span class="envvar-name">{{.Host}}</span><span class="envvar-value"><span class="chip chip-health-ok">{{.Chip}}</span></span></div></li>
+{{end}}{{range $o.Yours}}  <li data-outcome="yours"><div class="envvar-row"><span class="envvar-name">{{.Host}}</span><span class="envvar-value"><span class="chip chip-canary">{{.Chip}}</span></span></div></li>
+{{end}}{{range $o.Starting}}  <li><div class="envvar-row"><span class="envvar-name">{{.Host}}</span><span class="envvar-value"><span class="chip chip-env">{{.Chip}}</span></span></div></li>
+{{end}}{{range $o.Unseen}}  <li><div class="envvar-row"><span class="envvar-name">{{.}}</span><span class="envvar-value"><span class="chip chip-health-unknown">{{$c.OutcomeCantSee}}</span></span></div></li>
+{{end}}{{range $o.Blocked}}  <li><div class="envvar-row"><span class="envvar-name">{{.Host}}</span><span class="envvar-value"><span class="chip chip-health-attention">{{$c.OutcomeBlocked}}</span></span></div></li>
+{{end}}{{range $o.Unresolved}}  <li><div class="envvar-row"><span class="envvar-name">{{.}}</span><span class="envvar-value"><span class="chip chip-health-unknown">{{$c.OutcomeUnresolved}}</span></span></div></li>
+{{end}}{{range $o.Undelivered}}  <li><div class="envvar-row"><span class="envvar-name">{{.}}</span><span class="envvar-value"><span class="chip chip-health-notdeployed">{{$c.OutcomeUndeliv}}</span></span></div></li>
+{{end}}</ul>
+</div>
+<ul class="small">
+  {{- if $o.Self}}
+  <li><strong>{{$c.OutcomeSelf}}:</strong> {{$c.OutcomeSelfHelp}}</li>{{end}}
+  {{- if $o.Yours}}
+  <li><strong>{{$c.OutcomeYou}}:</strong> {{$c.OutcomeYouHelp}}
+    <ul>{{range $o.Yours}}
+      <li data-outcome="yours">{{.Line}}{{if .Link}} <a href="{{$run}}">{{.Link}}</a> {{.After}}{{end}}</li>{{end}}
+    </ul></li>{{end}}
+  {{- if $o.Asleep}}
+  <li><strong>{{$c.OutcomeAsleep}}:</strong> {{$c.OutcomeAsleepHlp}}</li>{{end}}
+  {{- if $o.NotRunning}}
+  <li><strong>{{$c.OutcomeNotRunning}}:</strong> {{$c.OutcomeNotRunHlp}}</li>{{end}}
+  {{- if $o.Unseen}}
+  <li><strong>{{$c.OutcomeCantSee}}:</strong> {{$c.OutcomeCantHelp}}</li>{{end}}
+  {{- if $o.Blocked}}
+  <li><strong>{{$c.OutcomeBlocked}}:</strong> {{$c.OutcomeBlockedHlp}}
+    <ul>{{range $o.Blocked}}
+      <li>{{.Host}}: {{.Reason}}</li>{{end}}
+    </ul></li>{{end}}
+  {{- if $o.Unresolved}}
+  <li><strong>{{$c.OutcomeUnresolved}}:</strong> {{$c.OutcomeUnresHlp}}</li>{{end}}
+  {{- if $o.Undelivered}}
+  <li><strong>{{$c.OutcomeUndeliv}}:</strong> {{$c.UndelivLine $.Detail.App}}</li>{{end}}
+</ul>
+{{end}}
+{{if or $o.Unknown $o.Unresolved}}<form method="post" action="{{.Nav}}/apps/{{.Detail.App}}/settings/environments#after-save" class="inline">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <input type="hidden" name="check_bundle" value="{{$o.CheckBundle}}">
+  {{- range $o.CheckKeys}}
+  <input type="hidden" name="check_key" value="{{.}}">{{end}}
+  <button type="submit" class="btn-sm btn-secondary" name="op" value="check">{{$c.OutcomeRetry}}</button>
+</form>{{end}}
+<p class="small">{{$c.OutcomePartial}} <a href="{{$run}}">{{$c.OutcomeSeeRun}}</a></p>
+</section>
+{{end}}

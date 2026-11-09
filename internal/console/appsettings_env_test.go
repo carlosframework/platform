@@ -46,30 +46,27 @@ func TestSettingsPageShowsEnvironments(t *testing.T) {
 		t.Fatalf("environments page = %d:\n%s", status, body)
 	}
 	for _, want := range []string{
-		"acme",                   // the bundle
-		"APP_ORIGIN",             // a name it sets
-		"ACME_API_KEY",           // including the sealed one, by name
-		"carlos-bab-sprout-acme", // the store that belongs to it
-		"no instances",           // nothing is bound to it
-		"no instance reads it",   // ...so the bucket is billing for nobody
+		"acme",                     // the bundle
+		"APP_ORIGIN",               // a name it sets
+		"https://acme.example.com", // and an ordinary setting's value (spec "What")
+		"ACME_API_KEY",             // including the sealed one, by name
+		"carlos-bab-sprout-acme",   // the store that belongs to it
+		"No host is listed for this environment.", // nothing is bound to it
+		"no instance reads it",                    // ...so the bucket is billing for nobody
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("the environments section is missing %q:\n%s", want, body)
 		}
 	}
-	// NAMES, never values. This page has never shown a config value, and an
-	// environment bundle is exactly where a per-tenant origin or credential
-	// sits — so this is the assertion that keeps it that way.
-	if strings.Contains(body, "https://acme.example.com") {
-		t.Fatalf("the environments section printed a config VALUE:\n%s", body)
-	}
+	// A secret is its name and "Sealed", never its envelope: no page
+	// renders a stored envelope.
 	if strings.Contains(body, "sealed-envelope-bytes") {
 		t.Fatalf("the environments section printed a sealed envelope:\n%s", body)
 	}
 }
 
-// An app with no named environments says so, and says how to make one —
-// rather than rendering an empty shell that reads like a failure.
+// An app with no config at all still gets its All environments card, with
+// the add row, so the first setting can be added here.
 func TestSettingsPageEnvironmentsEmptyState(t *testing.T) {
 	fx := newConsoleFixture(t)
 	freshApp(t, fx, "bare")
@@ -79,10 +76,9 @@ func TestSettingsPageEnvironmentsEmptyState(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("environments page = %d:\n%s", status, body)
 	}
-	if !strings.Contains(body, "No named environments") {
-		t.Fatalf("no empty-state line:\n%s", body)
-	}
-	if !strings.Contains(body, "carlos env set --app bare") {
-		t.Fatalf("the empty state does not say how to make one:\n%s", body)
+	for _, want := range []string{`<h3 class="envhead">All environments</h3>`, `name="add.default.name"`, `name="ver.default" value="absent"`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("empty state missing %q:\n%s", want, body)
+		}
 	}
 }

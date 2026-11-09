@@ -42,6 +42,17 @@ import (
 type restartAnswer struct {
 	known   bool
 	pending appconfig.RestartPending
+	// The console's classifier buckets, when it sent any (restartFromAPI).
+	// Direct mode leaves them empty and prints the legacy notice.
+	self, yours, starting []apiConfigReachHost
+	unseen                []string
+	unresolved            []apiConfigReachHost
+}
+
+// buckets reports whether the answer carries the classifier's buckets, in
+// which case they are printed in place of pending.Hosts.
+func (a *restartAnswer) buckets() bool {
+	return len(a.self) > 0 || len(a.yours) > 0 || len(a.starting) > 0 || len(a.unseen) > 0 || len(a.unresolved) > 0
 }
 
 // restartFromAPI converts the console's answer, preserving the nil case.
@@ -58,6 +69,8 @@ func restartFromAPI(r *apiConfigRestart) *restartAnswer {
 	for _, b := range r.Blocked {
 		out.pending.Blocked = append(out.pending.Blocked, appconfig.BlockedHost{Host: b.Host, Reason: b.Reason})
 	}
+	out.self, out.yours, out.starting, out.unseen = r.Self, r.Yours, r.Starting, r.Unseen
+	out.unresolved = r.UnresolvedRoutes
 	return out
 }
 
@@ -109,10 +122,53 @@ func printRestartNotice(w io.Writer, app string, a *restartAnswer) {
 		fmt.Fprintf(w, "%s %s\n", c.warn("note:"), restartCopyUnknown)
 		return
 	}
-	if a.pending.Empty() {
+	if a.pending.Empty() && !a.buckets() {
 		return
 	}
+	// A console that sent buckets has said everything Hosts says, and more
+	// precisely, so Hosts is not printed again. A legacy host no bucket
+	// names (a route the classifier sent elsewhere, such as an addr route
+	// whose config file name collides) is still printed the old way, so a
+	// newer console never makes a host vanish from the notice.
+	named, unresolved := map[string]bool{}, map[string]bool{}
+	if a.buckets() {
+		for _, h := range a.self {
+			named[h.Host] = true
+			fmt.Fprintf(w, "%s %s\n", c.warn("note:"), fmt.Sprintf(restartCopySelf, h.Host))
+		}
+		for _, h := range a.yours {
+			named[h.Host] = true
+			line := fmt.Sprintf(restartCopyPlain, h.Host)
+			if h.How == string(appconfig.ReachHowSidecar) {
+				line = fmt.Sprintf(restartCopyYoursSidecar, h.Host)
+			}
+			fmt.Fprintf(w, "%s %s\n", c.warn("note:"), line)
+		}
+		for _, h := range a.starting {
+			named[h.Host] = true
+			line := fmt.Sprintf(restartCopyStarting, h.Host)
+			if h.Why == string(appconfig.ReachWhyAsleep) {
+				line = fmt.Sprintf(restartCopyAsleep, h.Host)
+			}
+			fmt.Fprintf(w, "%s %s\n", c.warn("note:"), line)
+		}
+		for _, h := range a.unseen {
+			named[h] = true
+			fmt.Fprintf(w, "%s %s\n", c.warn("note:"), fmt.Sprintf(restartCopyUnseen, h))
+		}
+		// The classifier's whole Unresolved bucket. Its hosts are named,
+		// so neither a legacy Hosts line nor a legacy Unresolved line for
+		// the same host is printed below.
+		for _, h := range a.unresolved {
+			named[h.Host] = true
+			unresolved[h.Host] = true
+			fmt.Fprintf(w, "%s %s\n", c.warn("note:"), fmt.Sprintf(restartCopyCouldNotWorkOut, h.Host))
+		}
+	}
 	for _, h := range a.pending.Hosts {
+		if named[h.Host] {
+			continue
+		}
 		line := fmt.Sprintf(restartCopyPlain, h.Host)
 		if h.Unit != "" {
 			line = fmt.Sprintf(restartCopyUnit, h.Host, app, h.Unit)
@@ -120,6 +176,9 @@ func printRestartNotice(w io.Writer, app string, a *restartAnswer) {
 		fmt.Fprintf(w, "%s %s\n", c.warn("note:"), line)
 	}
 	for _, h := range a.pending.Unresolved {
+		if unresolved[h] {
+			continue
+		}
 		fmt.Fprintf(w, "%s %s\n", c.warn("note:"), fmt.Sprintf(restartCopyUnresolved, h))
 	}
 	for _, h := range a.pending.Undelivered {
@@ -171,6 +230,17 @@ const (
 	restartCopyScope       = "(this machine's routes only)"
 	restartCopyUndelivered = "this write did not reach %s. No pass delivers config to it. If a systemd unit runs its process, name it on the box (carlos route --unit); if the app's own supervisor reads a delivered file, opt the bundle in (carlos env exec-delivery --app %s file)."
 	restartCopyBlocked     = "delivery to %s is blocked: %s"
+	// The classifier's buckets, from a console that sends them. Not yet
+	// through a copy pass.
+	restartCopySelf         = "%s will get the new values. carlos expects it to restart by itself, or to pick them up when it next wakes."
+	restartCopyYoursSidecar = "%s is a background worker. carlos can't tell from here whether it has picked up the new values. check that it is running them, and restart the app if not."
+	restartCopyAsleep       = "%s is asleep. it will pick up the new values when it wakes."
+	restartCopyStarting     = "%s is not running. it will pick up the new values when it starts."
+	restartCopyUnseen       = "could not tell whether %s got the new values. it is not listed on this machine."
+	// The classifier's Unresolved bucket: a missing or unreadable bound
+	// bundle, a config name another route owns, an overlay that will not
+	// read. The page's "Couldn't check" in CLI words.
+	restartCopyCouldNotWorkOut = "could not tell whether %s will get the new values. carlos could not work out the settings it would get."
 )
 
 const envUsage = `usage: carlos env <command>

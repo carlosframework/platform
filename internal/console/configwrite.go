@@ -1,0 +1,363 @@
+// One config write check for every door (console secrets, Task 4). The
+// JSON door (handleAPIConfigPut, the CLI's) and the console's own settings
+// form both write an app's config bundle; if each carried its own copy of
+// the rules, the two would drift, and the door that drifted looser would
+// be the one an attacker used. So the rules live here, once, and each
+// door only renders what they decide.
+//
+// A refusal is a value, not a written response: configRefusal carries the
+// JSON door's exact status and sentence (byte-identical to what that door
+// has always answered) and a closed code another door can render in its
+// own words. Every refusal still comes back before the first store call;
+// the only store-shaped refusals (conflict, nothing-to-remove, store) are
+// the write's own outcome.
+//
+// NOTHING IN A REFUSAL OR A LOG LINE CARRIES CONTENT. Var names appear
+// (the caller has to learn which var was refused, and names are not
+// secret); values and envelopes never do.
+package console
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"sort"
+
+	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/release"
+)
+
+// configVarIn is one var a write asks to set, in the PUT's wire shape but
+// door-neutral: the JSON door decodes into it, a form door fills it in.
+type configVarIn struct{ Kind, Value, Envelope, SealedTo string }
+
+// configRefusalCode names why a config write was refused. The set is
+// closed: a door renders each one, and a new code is a new rule every door
+// has to learn.
+type configRefusalCode string
+
+const (
+	configRefusalEnvName         configRefusalCode = "env-name"
+	configRefusalEnvDefault      configRefusalCode = "env-default"
+	configRefusalVarName         configRefusalCode = "var-name"
+	configRefusalVarValue        configRefusalCode = "var-value"
+	configRefusalEnvEnvelope     configRefusalCode = "env-envelope"
+	configRefusalSecretEnvelope  configRefusalCode = "secret-envelope"
+	configRefusalSecretPlaintext configRefusalCode = "secret-plaintext"
+	configRefusalVarKind         configRefusalCode = "var-kind"
+	configRefusalKeylessFleet    configRefusalCode = "keyless-fleet"
+	configRefusalSealedWrongKey  configRefusalCode = "sealed-wrong-key"
+	configRefusalSealedUnchecked configRefusalCode = "sealed-unchecked"
+	configRefusalSealedOld       configRefusalCode = "sealed-old"
+	configRefusalNotFound        configRefusalCode = "not-found"
+	configRefusalConflict        configRefusalCode = "conflict"
+	configRefusalNothingToRemove configRefusalCode = "nothing-to-remove"
+	configRefusalStore           configRefusalCode = "store"
+	configRefusalSealKey         configRefusalCode = "seal-key"
+)
+
+// configRefusal is one refused config write: a code every door can render,
+// and the JSON door's own status and sentence for it.
+type configRefusal struct {
+	Code   configRefusalCode
+	Status int    // the JSON door's status
+	Msg    string // the JSON door's exact current text
+	Var    string // the offending name, "" if none
+}
+
+// writeJSONDoor answers ref the way the JSON door always has: not-found is
+// http.NotFound's own body (the gate's byte-identical 404), everything else
+// a JSON error.
+func (ref *configRefusal) writeJSONDoor(w http.ResponseWriter, r *http.Request) {
+	if ref.Code == configRefusalNotFound {
+		http.NotFound(w, r)
+		return
+	}
+	jsonError(w, ref.Status, ref.Msg)
+}
+
+func badConfig(code configRefusalCode, name, msg string) *configRefusal {
+	return &configRefusal{Code: code, Status: http.StatusBadRequest, Msg: msg, Var: name}
+}
+
+// checkConfigEnvironment refuses a bad environment name, or returns nil.
+//
+// "" is not a refusal: it is how every door says "the default bundle". But
+// "default" IS refused, and with its own sentence, because it already NAMES
+// that bundle (config.json) — accepting it would either error confusingly
+// deep in appconfig or, worse, read and write a second bundle that merely
+// looks like the default one. Same rule the CLI enforces client-side
+// (checkEnvironmentFlag, appconfig_cli.go); enforced here too, because a
+// door must not depend on its client's manners.
+//
+// The name is NOT echoed back. There is exactly one of them per request, so
+// naming it buys a caller nothing they don't already know, and the shape
+// rule is the actionable half.
+func checkConfigEnvironment(name string) *configRefusal {
+	if name == "" {
+		return nil
+	}
+	if name == appconfig.DefaultBundle {
+		return badConfig(configRefusalEnvDefault, "",
+			`"default" already names the base bundle (config.json) that every route gets when no `+
+				`environment is bound — omit the environment to work on it directly, don't name it`)
+	}
+	if !appconfig.ValidEnvironmentName(name) {
+		return badConfig(configRefusalEnvName, "", "invalid environment name — want [a-z0-9-]{1,32}")
+	}
+	return nil
+}
+
+// checkConfigSets checks every var a write asks to set and builds the vars
+// it will store, returning the names sorted.
+//
+// Sorted, so a request with several defects always refuses on the same
+// one — a map's own iteration order would make the error a caller sees
+// depend on nothing they can reason about. Each name is checked before its
+// kind, and each kind's rules in a fixed order.
+//
+// A garbage envelope is caught HERE, while the person who pasted it is
+// still looking at it — accepted now, it would stall the app's whole config
+// at render time, hours later, on every host, out of sight
+// (appconfig.CheckEnvelope's doc comment).
+func checkConfigSets(in map[string]configVarIn) ([]string, map[string]appconfig.Var, *configRefusal) {
+	keys := make([]string, 0, len(in))
+	for k := range in {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	sets := make(map[string]appconfig.Var, len(in))
+	for _, k := range keys {
+		v := in[k]
+		if !appconfig.ValidVarName(k) {
+			return nil, nil, badConfig(configRefusalVarName, k,
+				fmt.Sprintf("invalid var name %q — want a letter or underscore, then letters, digits or underscores", k))
+		}
+		switch v.Kind {
+		case "env":
+			// The same check applyAt makes, made earlier: here the operator
+			// can still see the plaintext and fix it.
+			if err := appconfig.ValidVarValue(v.Value); err != nil {
+				return nil, nil, badConfig(configRefusalVarValue, k, fmt.Sprintf("var %s: %v", k, err))
+			}
+			if v.Envelope != "" {
+				return nil, nil, badConfig(configRefusalEnvEnvelope, k,
+					fmt.Sprintf(`var %s is kind "env" but carries an envelope — send it as kind "secret", or drop the envelope`, k))
+			}
+			// Built field by field, never copied wholesale from the wire
+			// shape: an "env" var cannot smuggle an envelope into the bucket
+			// even if the check above were ever loosened.
+			sets[k] = appconfig.Var{Kind: "env", Value: v.Value}
+		case "secret":
+			if err := appconfig.CheckEnvelope(v.Envelope); err != nil {
+				// CheckEnvelope's errors name the defect and never echo the
+				// envelope — deliberately, because they end up here.
+				return nil, nil, badConfig(configRefusalSecretEnvelope, k, fmt.Sprintf("var %s: %v", k, err))
+			}
+			if v.Value != "" {
+				// Refused, not silently dropped: a caller who sent plaintext
+				// to a door that stores ciphertext has to LEARN that their
+				// secret crossed the wire in the clear, so they can rotate
+				// it. The refusal never echoes the value it is refusing.
+				return nil, nil, badConfig(configRefusalSecretPlaintext, k,
+					fmt.Sprintf(`var %s is kind "secret" but carries a plaintext value — seal it client-side and send only the envelope`, k))
+			}
+			// SealedTo is checked against the app's key by writeConfig,
+			// under the account lock, before anything is written.
+			sets[k] = appconfig.Var{Kind: "secret", Envelope: v.Envelope, SealedTo: v.SealedTo}
+		default:
+			return nil, nil, badConfig(configRefusalVarKind, k,
+				fmt.Sprintf(`var %s: invalid kind %q — want "env" or "secret"`, k, v.Kind))
+		}
+	}
+	return keys, sets, nil
+}
+
+// writeConfig writes one bundle's sets and unsets: the environment and var
+// checks (checkConfigEnvironment, checkConfigSets), the account lock when a
+// secret is set, the seal check under it, the store write (Apply or
+// ApplyEnvironment when want is nil, ApplyAtVersion at want otherwise), and
+// the unlock after it. Audit and bumpSerial are the door's: each names
+// itself in the trail.
+//
+// It takes the wire input, not built vars, and validates it itself: only
+// checkConfigSets' keys and vars ever reach the seal check and the store, so
+// no caller can skip validation, the sealed_to check or the field-by-field
+// construction by handing in vars of its own. A door that also checks early
+// (the JSON door, for its refusal order) passes the same map.
+//
+// A write with nothing to set or unset writes nothing and is not refused.
+func (s *Server) writeConfig(ctx context.Context, acct *Account, app, envName string, want *appconfig.BundleVersion, in map[string]configVarIn, unset []string) (removed int, ref *configRefusal) {
+	if ref := checkConfigEnvironment(envName); ref != nil {
+		return 0, ref
+	}
+	keys, sets, ref := checkConfigSets(in)
+	if ref != nil {
+		return 0, ref
+	}
+	unlock, ref := s.configWriteBegin(ctx, acct, app, keys, sets, false)
+	defer unlock()
+	if ref != nil {
+		return 0, ref
+	}
+	if len(sets) == 0 && len(unset) == 0 {
+		return 0, nil
+	}
+	return s.configWriteBundle(ctx, unlock, acct, app, envName, want, sets, unset)
+}
+
+// configWriteBundle is configWriteStore over the bundle's own write: Apply
+// or ApplyEnvironment when want is nil, ApplyAtVersion at want otherwise.
+// sets must be checkConfigSets' answer and the caller must hold
+// configWriteBegin's lock: writeConfig, and the JSON door after its own
+// checkConfigSets call, are its only callers.
+func (s *Server) configWriteBundle(ctx context.Context, unlock func(), acct *Account, app, envName string, want *appconfig.BundleVersion, sets map[string]appconfig.Var, unset []string) (int, *configRefusal) {
+	return s.configWriteStore(ctx, unlock, acct, app, envName, func(ctx context.Context) (int, error) {
+		switch {
+		case want != nil:
+			return appconfig.ApplyAtVersion(ctx, s.cfg.Releases, acct.Sqid, app, envName, *want, sets, unset)
+		case envName == "":
+			return appconfig.Apply(ctx, s.cfg.Releases, acct.Sqid, app, sets, unset)
+		default:
+			return appconfig.ApplyEnvironment(ctx, s.cfg.Releases, acct.Sqid, app, envName, sets, unset)
+		}
+	})
+}
+
+// configWriteBegin is a write's first half: the account lock, then the
+// seal check under it. It returns the unlock (idempotent; a no-op when no
+// lock was taken), which the caller must defer even on a refusal.
+//
+// A request carrying a sealed value holds the account lock from the key
+// check through the write (fleet secrets key spec §5.2.1), so a key
+// replacement cannot land between them: the key door takes the same lock
+// and then sees this value. Taken here, before any app lock
+// (teamApplyEnvironment's comes after: account, then app). Nothing in the
+// write takes the account lock again: planLock is only on the create
+// doors. lockAlways is the JSON door's team write into an environment,
+// which holds it sealed value or not: one that brings the environment into
+// being mints its platform credentials (mintOwnedEnvironment) under it.
+// Any other plain env write takes no lock.
+func (s *Server) configWriteBegin(ctx context.Context, acct *Account, app string, keys []string, sets map[string]appconfig.Var, lockAlways bool) (func(), *configRefusal) {
+	unlockAcct := func() {}
+	secret := configSetsSecret(sets)
+	if secret || lockAlways {
+		unlock := s.lockAccount(acct.Sqid)
+		held := true
+		unlockAcct = func() {
+			if held {
+				held = false
+				unlock()
+			}
+		}
+	}
+	if secret {
+		if ref := s.configCheckSealedTo(ctx, acct, app, keys, sets); ref != nil {
+			return unlockAcct, ref
+		}
+	}
+	return unlockAcct, nil
+}
+
+// configWriteStore is a write's second half: the test hook, the store write
+// apply makes, the unlock, and the store error's refusal.
+func (s *Server) configWriteStore(ctx context.Context, unlock func(), acct *Account, app, envName string, apply func(context.Context) (int, error)) (int, *configRefusal) {
+	if configPutBeforeApply != nil {
+		configPutBeforeApply()
+	}
+	removed, err := apply(ctx)
+	unlock()
+	if errors.Is(err, errTeamOutOfScope) {
+		// Only teamApplyEnvironment says this: the not-found an unknown
+		// environment gets (§3, §4), with no log line.
+		return 0, &configRefusal{Code: configRefusalNotFound, Status: http.StatusNotFound, Msg: notFoundBody}
+	}
+	if err != nil {
+		return 0, configStoreRefusal(fmt.Sprintf("api config apply %s/%s (%s)", acct.Sqid, app, configBundleName(envName)), err)
+	}
+	return removed, nil
+}
+
+// notFoundBody is http.NotFound's text, without its newline: the Msg of a
+// not-found refusal, which the JSON door renders with http.NotFound itself.
+const notFoundBody = "404 page not found"
+
+// configStoreRefusal is a config write that failed, mapping the three
+// outcomes a caller can act on differently and describing none of them in
+// bucket terms — the store's own error text (bucket names, key paths, AWS
+// request ids) goes to the log, where the operator who can act on it will
+// see it, and never to the client.
+func configStoreRefusal(what string, err error) *configRefusal {
+	log.Printf("console: %s: %v", what, err)
+	if errors.Is(err, release.ErrCASConflict) {
+		// Someone else wrote this bundle between our read and our write.
+		// Retry-worthy, and the operator has to re-read first — appconfig
+		// deliberately has no automatic retry (see apply's doc comment).
+		return &configRefusal{Code: configRefusalConflict, Status: http.StatusConflict, Msg: "config changed concurrently — try again"}
+	}
+	if configNothingToRemove(err) {
+		// appconfig's own sentence, verbatim: it names the app and the
+		// bundle, which is exactly what the operator needs and carries
+		// nothing they didn't send.
+		return &configRefusal{Code: configRefusalNothingToRemove, Status: http.StatusConflict, Msg: err.Error()}
+	}
+	return &configRefusal{Code: configRefusalStore, Status: http.StatusBadGateway, Msg: "could not store the config — try again"}
+}
+
+// configCheckSealedTo checks each sealed var of a write against the key the
+// app's boxes hold (fleet secrets key spec §5.3), returning the refusal or
+// nil. keys is the sorted var names, so a request with several defects
+// always refuses on the same one. The caller holds the account lock.
+//
+// For an app on a fleet, each value must say it is sealed to the fleet's key
+// (an older CLI says nothing and is told to upgrade) and be v2. For an app
+// placed nowhere, an absent sealed_to is today's behaviour and accepted; a
+// present one must be the deployment key. A console without a usable
+// deployment key has nothing to compare, and accepts as it always has.
+//
+// It reads chooseSealKey, not sealKeyFor: the write never seals, and it
+// needs the fleet's name for its refusals. sealKeyFor is chooseSealKey plus
+// the sealer, so the key checked here is the key the GET served.
+func (s *Server) configCheckSealedTo(ctx context.Context, acct *Account, app string, keys []string, sets map[string]appconfig.Var) *configRefusal {
+	c, err := s.chooseSealKey(ctx, acct.Sqid, app)
+	var keyless errFleetNoSecretsKey
+	var unknown errUnknownApp
+	switch {
+	case err == nil:
+	case errors.As(err, &keyless):
+		return &configRefusal{Code: configRefusalKeylessFleet, Status: http.StatusConflict, Msg: keyless.Error()}
+	case errors.Is(err, errNoDeploymentKey), errors.Is(err, errDeploymentKeyUnreadable):
+		return nil
+	case errors.As(err, &unknown):
+		// The gate saw the app a moment ago; it went since. The gate's own
+		// answer.
+		return &configRefusal{Code: configRefusalNotFound, Status: http.StatusNotFound, Msg: notFoundBody}
+	default:
+		log.Printf("console: api config apply %s/%s: seal key: %v", acct.Sqid, app, err)
+		return &configRefusal{Code: configRefusalSealKey, Status: http.StatusBadGateway, Msg: "could not read the config — try again"}
+	}
+	fp := appconfig.KeyFingerprint(c.pub)
+	for _, k := range keys {
+		v, ok := sets[k]
+		if !ok || v.Kind != "secret" {
+			continue
+		}
+		if c.fleet == "" {
+			if v.SealedTo != "" && v.SealedTo != fp {
+				return badConfig(configRefusalSealedWrongKey, k, fmt.Sprintf("%s was sealed to a key that this app's boxes do not hold. unset CARLOS_SECRETS_PUBKEY in your terminal and set %s again", k, k))
+			}
+			continue
+		}
+		switch {
+		case v.SealedTo == "":
+			return badConfig(configRefusalSealedUnchecked, k, fmt.Sprintf("%s cannot be checked, because the carlos CLI that sealed it did not say which key it used, and %s is placed on %s. upgrade the carlos CLI and set %s again", k, app, c.fleet, k))
+		case v.SealedTo != fp:
+			return badConfig(configRefusalSealedWrongKey, k, fmt.Sprintf("%s was sealed to a key that %s's boxes do not hold. unset CARLOS_SECRETS_PUBKEY in your terminal and set %s again", k, c.fleet, k))
+		case !appconfig.EnvelopeBound(v.Envelope):
+			return badConfig(configRefusalSealedOld, k, fmt.Sprintf("%s was sealed in an older format that %s's boxes do not accept. upgrade the carlos CLI and set %s again", k, c.fleet, k))
+		}
+	}
+	return nil
+}

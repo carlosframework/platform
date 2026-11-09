@@ -2110,6 +2110,9 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	s.registerRoute("GET /a/{sqid}/apps/{app}/settings", s.handleAppSettings)
 	s.registerRoute("GET /a/{sqid}/apps/{app}/settings/{section}", s.handleAppSettings)
 	s.registerRoute("GET /a/{sqid}/apps/{app}/settings/index", s.handleAppSettingsIndex)
+	// The Environments section's one form (envform.go): any member, CSRF;
+	// staging re-renders, Save writes one bundle.
+	s.registerRoute("POST /a/{sqid}/apps/{app}/settings/environments", s.handleEnvForm)
 	// The pipeline settings page (pipelinepage.go, release pipelines v2 §5)
 	// is the Settings tab's Release pipeline section; the old GET answers
 	// with a 303 to it, after accountApp's gates. POST goes through the same

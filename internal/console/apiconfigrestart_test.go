@@ -8,12 +8,18 @@ package console
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/carlosframework/platform/internal/appconfig"
+	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
+	"github.com/carlosframework/platform/internal/status"
 )
 
 // restartOf pulls the `restart` object out of a config PUT's response.
@@ -204,5 +210,150 @@ func TestAPIConfigPutAcceptsOneByteSecret(t *testing.T) {
 	}
 	if m.Vars["CLIENT_SECRET"].Envelope != envelope {
 		t.Fatal("stored envelope is not the one that was sent")
+	}
+}
+
+// TestConfigPutRestartBuckets: the door's answer carries the shared
+// classifier's buckets beside the legacy fields. A socket route is
+// restarted by delivery (self); an opted-in addr route and a sidecar no
+// report says is managed are the operator's to restart (yours). The CLI
+// door classifies over local facts only (classifyConfigWriteLocal): a host
+// with a provision record and no route on this box is NOT listed as unseen,
+// because this door reads no records (the page's Save does, and lists it:
+// TestEnvSaveOutcomeBuckets). The legacy hosts list says what it always
+// said: the addr route only.
+func TestConfigPutRestartBuckets(t *testing.T) {
+	fx, token := configFixture(t, "code-restart-buckets")
+	ctx := context.Background()
+	reg, err := registry.Open(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rt := range []registry.Route{
+		{Host: "sock.shop.example.com", Kind: "instance", Status: "ready", App: "titogo", Account: "bab", Socket: "/run/carlos/sock.sock"},
+		{Host: "addr.shop.example.com", Kind: "instance", Status: "ready", App: "titogo", Account: "bab", Addr: "127.0.0.1:9001"},
+		{Host: "worker.shop.example.com", Kind: "sidecar", Status: "ready", App: "titogo", Account: "bab"},
+	} {
+		if err := reg.Upsert(rt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := provision.CreateRecord(ctx, fx.rel, provision.Record{Schema: 1, Host: "remote.shop.example.com", Slug: "remote",
+		App: "titogo", Account: "bab", Channel: "stable", CreatedAt: time.Now().UTC(), CreatedBy: "paul@keymail.dev"}); err != nil {
+		t.Fatal(err)
+	}
+	optIn(t, fx, "titogo")
+
+	code, out := putJSON(t, configURL(fx, "titogo"), map[string]any{
+		"set": map[string]any{"LOG_LEVEL": map[string]any{"kind": "env", "value": "debug"}},
+	}, token)
+	if code != http.StatusOK {
+		t.Fatalf("PUT = %d %v", code, out)
+	}
+	r, ok := restartOf(t, out)
+	if !ok || r["known"] != true {
+		t.Fatalf("restart = %v, want a known answer", out["restart"])
+	}
+	bucket := func(name string) []string {
+		raw, _ := r[name].([]any)
+		var l []string
+		for _, e := range raw {
+			if s, ok := e.(string); ok {
+				l = append(l, s)
+				continue
+			}
+			m, _ := e.(map[string]any)
+			l = append(l, fmt.Sprintf("%v/%v%v", m["host"], m["how"], m["why"]))
+		}
+		return l
+	}
+	for name, want := range map[string][]string{
+		"self":  {"sock.shop.example.com/<nil><nil>"},
+		"yours": {"addr.shop.example.com/addr<nil>", "worker.shop.example.com/sidecar<nil>"},
+	} {
+		if got := bucket(name); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s = %v, want %v", name, got, want)
+		}
+	}
+	for _, name := range []string{"starting", "unseen"} {
+		if _, ok := r[name]; ok {
+			t.Errorf("%s = %v, want it omitted: the CLI door reads no records or reports", name, r[name])
+		}
+	}
+	if got := restartHosts(t, r); !reflect.DeepEqual(got, []string{"addr.shop.example.com"}) {
+		t.Errorf("legacy hosts = %v, want just the addr route", got)
+	}
+}
+
+// TestReachFactsFromRecordsAndReports: host facts come from a box report
+// joined to a record through remoteFacts. A managed entry that is not awake
+// is asleep; a managed awake one is not; a host no report names has no
+// fact at all (unknown), not a zero one asserted.
+func TestReachFactsFromRecordsAndReports(t *testing.T) {
+	fx, _ := configFixture(t, "code-reach-facts")
+	ctx := context.Background()
+	created := time.Now().UTC().Add(-time.Hour)
+	for _, h := range []string{"asleep.shop.example.com", "awake.shop.example.com", "silent.shop.example.com"} {
+		if err := provision.CreateRecord(ctx, fx.rel, provision.Record{Schema: 1, Host: h, Slug: strings.SplitN(h, ".", 2)[0],
+			App: "titogo", Account: "bab", Channel: "stable", Environment: "", CreatedAt: created, CreatedBy: "paul@keymail.dev"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	box := status.CollectBox(nil, status.Probes{MachineID: "box1"}, time.Now())
+	box.Metrics = &status.BoxMetrics{Rollout: &status.RolloutReport{Hosts: map[string]status.HostRollout{
+		"asleep.shop.example.com": {Account: "bab", App: "titogo", Managed: true},
+		"awake.shop.example.com":  {Account: "bab", App: "titogo", Managed: true, Awake: true},
+	}}}
+	if err := status.WriteBox(ctx, fx.rel, box); err != nil {
+		t.Fatal(err)
+	}
+
+	f := fx.srv.reachFacts(ctx, "bab", "titogo")
+	if !f.RecordsComplete || len(f.Records) != 3 {
+		t.Fatalf("records = %+v complete=%v, want all three, complete", f.Records, f.RecordsComplete)
+	}
+	want := map[string]appconfig.HostFact{
+		"asleep.shop.example.com": {Managed: true, Asleep: true},
+		"awake.shop.example.com":  {Managed: true},
+	}
+	if !reflect.DeepEqual(f.Hosts, want) {
+		t.Fatalf("hosts = %+v, want %+v", f.Hosts, want)
+	}
+}
+
+// TestReachFactsIncompleteReportsAreUnknown (branch review P2-2): a fresh,
+// qualifying managed-and-asleep report beside a box snapshot that will not
+// decode is an incomplete read, so no host fact is recorded at all (the
+// unreadable box could hold a newer word). The records are still listed.
+func TestReachFactsIncompleteReportsAreUnknown(t *testing.T) {
+	fx, _ := configFixture(t, "code-reach-partial")
+	ctx := context.Background()
+	created := time.Now().UTC().Add(-time.Hour)
+	if err := provision.CreateRecord(ctx, fx.rel, provision.Record{Schema: 1, Host: "asleep.shop.example.com", Slug: "asleep",
+		App: "titogo", Account: "bab", Channel: "stable", CreatedAt: created, CreatedBy: "paul@keymail.dev"}); err != nil {
+		t.Fatal(err)
+	}
+	box := status.CollectBox(nil, status.Probes{MachineID: "box1"}, time.Now())
+	box.Metrics = &status.BoxMetrics{Rollout: &status.RolloutReport{Hosts: map[string]status.HostRollout{
+		"asleep.shop.example.com": {Account: "bab", App: "titogo", Managed: true},
+	}}}
+	if err := status.WriteBox(ctx, fx.rel, box); err != nil {
+		t.Fatal(err)
+	}
+	// The qualifying report alone gives the fact: the guard below is the
+	// unreadable box, nothing else.
+	if f := fx.srv.reachFacts(ctx, "bab", "titogo"); !f.Hosts["asleep.shop.example.com"].Asleep {
+		t.Fatalf("hosts = %+v, want the readable report's asleep fact before the broken box", f.Hosts)
+	}
+	if _, err := fx.rel.Put(ctx, "status/boxes/broken.json", []byte("{not json"), ""); err != nil {
+		t.Fatal(err)
+	}
+	fx.srv.boxReports.invalidate()
+	f := fx.srv.reachFacts(ctx, "bab", "titogo")
+	if !f.RecordsComplete || len(f.Records) != 1 {
+		t.Fatalf("records = %+v complete=%v, want the one record, complete", f.Records, f.RecordsComplete)
+	}
+	if len(f.Hosts) != 0 {
+		t.Fatalf("hosts = %+v, want none: an incomplete read is unknown", f.Hosts)
 	}
 }

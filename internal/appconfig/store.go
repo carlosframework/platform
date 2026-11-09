@@ -160,9 +160,24 @@ func apply(ctx context.Context, s release.Store, acct, app, bundle string, sets 
 // existence rail. Sets still create, which is how a bundle is meant to come
 // into being.
 func applyAt(ctx context.Context, s release.Store, key, app, bundle string, sets map[string]Var, unsets []string) (int, string, error) {
+	removed, newETag, _, err := applyAtExpecting(ctx, s, key, app, bundle, nil, sets, unsets)
+	return removed, newETag, err
+}
+
+// applyAtExpecting is applyAt with an expectation: when want is not nil,
+// the object's state as read for the write (found, etag) must be *want, or
+// nothing is written and the call returns release.ErrCASConflict. The
+// check sits between the read and the write, and the write is at the read
+// etag, so a change made after the read surfaces as the store's own CAS
+// conflict. With an expectation, a call that sets nothing and finds none
+// of its unsets present writes nothing (the spec's "unsetting a variable
+// that is already gone is a no-op"), and wrote is false so the caller
+// skips the generation touch too. applyAt passes nil, which is applyAt's
+// behaviour unchanged.
+func applyAtExpecting(ctx context.Context, s release.Store, key, app, bundle string, want *BundleVersion, sets map[string]Var, unsets []string) (removed int, newETag string, wrote bool, err error) {
 	for k, v := range sets {
 		if !ValidVarName(k) {
-			return 0, "", fmt.Errorf("config: invalid var name %q", k)
+			return 0, "", false, fmt.Errorf("config: invalid var name %q", k)
 		}
 		// Env values are validated here, while the operator can still see
 		// the plaintext — a bad value that only failed at render time would
@@ -171,26 +186,31 @@ func applyAt(ctx context.Context, s release.Store, key, app, bundle string, sets
 		// CLI, before sealing; by this point they're opaque envelopes.
 		if v.Kind == "env" {
 			if err := ValidVarValue(v.Value); err != nil {
-				return 0, "", fmt.Errorf("config: var %s: %w", k, err)
+				return 0, "", false, fmt.Errorf("config: var %s: %w", k, err)
 			}
 		}
 	}
 	m, etag, found, err := getForWriteAt(ctx, s, key, app)
 	if err != nil {
-		return 0, "", err
+		return 0, "", false, err
+	}
+	if want != nil && (found != want.Found || (found && etag != want.ETag)) {
+		return 0, "", false, fmt.Errorf("config: %s %s bundle changed since it was read: %w", app, bundle, release.ErrCASConflict)
 	}
 	if !found && len(sets) == 0 {
-		return 0, "", fmt.Errorf("config: %s has no %s bundle — nothing to unset", app, bundle)
+		return 0, "", false, fmt.Errorf("config: %s has no %s bundle — nothing to unset", app, bundle)
 	}
 	if m.Vars == nil {
 		m.Vars = map[string]Var{}
 	}
-	removed := 0
 	for _, k := range unsets {
 		if _, ok := m.Vars[k]; ok {
 			removed++
 		}
 		delete(m.Vars, k)
+	}
+	if want != nil && len(sets) == 0 && removed == 0 {
+		return 0, etag, false, nil
 	}
 	for k, v := range sets {
 		m.Vars[k] = v
@@ -198,11 +218,11 @@ func applyAt(ctx context.Context, s release.Store, key, app, bundle string, sets
 	// The new etag is returned because the instance layer's writer (design
 	// §6.5) has to hand it to whoever will later compare it with an agent's
 	// delivery ack. The other two bundles' callers ignore it.
-	newETag, err := putManifestAt(ctx, s, key, app, &m, etag)
+	newETag, err = putManifestAt(ctx, s, key, app, &m, etag)
 	if err != nil {
-		return 0, "", err
+		return 0, "", false, err
 	}
-	return removed, newETag, nil
+	return removed, newETag, true, nil
 }
 
 // putManifestAt is the ONE write of a manifest object: it stamps the app

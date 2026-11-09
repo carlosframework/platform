@@ -1,0 +1,26 @@
+{
+  "about": "Shared value predicate cases for appconfig.ValidVarValue (plus the empty-secret rule) and configseal.js validValue. Optional fields: repeat (value repeated n times), value_b64 (raw bytes, for a value JSON cannot carry).",
+  "cases": [
+    {"name": "empty ordinary", "value": "", "secret": false, "go": "ok", "js": "ok"},
+    {"name": "empty secret", "value": "", "secret": true, "go": "refuse", "js": "refuse"},
+    {"name": "plain", "value": "hunter2", "secret": true, "go": "ok", "js": "ok"},
+    {"name": "plain ordinary", "value": "production", "secret": false, "go": "ok", "js": "ok"},
+    {"name": "space", "value": "two words", "secret": true, "go": "ok", "js": "ok"},
+    {"name": "single space", "value": " ", "secret": true, "go": "ok", "js": "ok"},
+    {"name": "single quote", "value": "it's", "secret": true, "go": "refuse", "js": "refuse"},
+    {"name": "single quote ordinary", "value": "it's", "secret": false, "go": "refuse", "js": "refuse"},
+    {"name": "double quote", "value": "say \"hi\"", "secret": true, "go": "refuse", "js": "refuse"},
+    {"name": "backslash", "value": "C:\\path", "secret": true, "go": "refuse", "js": "refuse"},
+    {"name": "newline", "value": "line1\nline2", "secret": true, "go": "refuse", "js": "refuse"},
+    {"name": "trailing newline ordinary", "value": "value\n", "secret": false, "go": "refuse", "js": "refuse"},
+    {"name": "carriage return", "value": "a\rb", "secret": true, "go": "ok", "js": "ok"},
+    {"name": "NUL", "value": "a\u0000b", "secret": true, "go": "refuse", "js": "refuse"},
+    {"name": "tab", "value": "a\tb", "secret": true, "go": "ok", "js": "ok"},
+    {"name": "emoji", "value": "key \ud83d\udd11 caf\u00e9 \u6f22\u5b57", "secret": true, "go": "ok", "js": "ok"},
+    {"name": "dollar and backtick", "value": "$HOME `id` %s", "secret": true, "go": "ok", "js": "ok"},
+    {"name": "64 KiB", "value": "a", "repeat": 65536, "secret": true, "go": "ok", "js": "ok"},
+    {"name": "200 KiB", "value": "b", "repeat": 204800, "secret": true, "go": "ok", "js": "ok"},
+    {"name": "200 KiB ending in a quote", "value": "c", "repeat": 204800, "suffix": "'", "secret": true, "go": "refuse", "js": "refuse"},
+    {"name": "non-UTF-8", "value_b64": "YWL/YQ==", "secret": true, "go": "ok", "js": "skip"}
+  ]
+}

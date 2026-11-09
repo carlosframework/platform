@@ -1367,6 +1367,22 @@ var claimFixtures = map[string]claimFixture{
 		},
 		do: claimForm("/a/bab/apps/kass/rollback", "channel", "canary/x", "confirmed", "1"),
 	}},
+	// The settings Environments form's Save (envform.go, envsave.go) is the
+	// config PUT's browser twin: the same writeConfig, through appconfig's
+	// ApplyAtVersion under the app mutation. It states the version it was
+	// drawn from, so the form is built from the bundle as it is now.
+	"route POST /a/{sqid}/apps/{app}/settings/environments": {door: &claimDoor{
+		apps: claimRefs("bab/titogo"),
+		do: func(t *testing.T, cx *claimCase) int {
+			_, ver, err := appconfig.GetBundle(context.Background(), cx.rel, "bab", "titogo", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			return claimForm("/a/bab/apps/titogo/settings/environments",
+				"op", "save", "bundle", appconfig.DefaultBundle, "ver."+appconfig.DefaultBundle, ver.String(),
+				"new."+appconfig.DefaultBundle+".PORT", "8080")(t, cx)
+		},
+	}},
 	"route POST /a/{sqid}/apps/{app}/store/destroy": {door: &claimDoor{
 		apps: claimRefs("bab/titogo"),
 		setup: func(t *testing.T, cx *claimCase) {

@@ -308,3 +308,194 @@ func TestNewerSchemaIsRefusedNotDowngraded(t *testing.T) {
 		t.Fatalf("schema-3 object was modified: %s", got)
 	}
 }
+
+// Console secrets slice 2, Task 2: the save handler writes a bundle only at
+// the version (found, etag) the page showed.
+
+func TestBundleVersionWireForm(t *testing.T) {
+	for _, v := range []BundleVersion{{}, {Found: true, ETag: "abc"}, {Found: true}} {
+		got, ok := ParseBundleVersion(v.String())
+		if !ok || got != v {
+			t.Fatalf("%+v -> %q -> %+v (%v)", v, v.String(), got, ok)
+		}
+	}
+	if s := (BundleVersion{}).String(); s != "absent" {
+		t.Fatalf("absent = %q", s)
+	}
+	if s := (BundleVersion{Found: true, ETag: "x"}).String(); s != "e:x" {
+		t.Fatalf("found = %q", s)
+	}
+	for _, bad := range []string{"", "e", "abc", "Absent", "x:abc"} {
+		if _, ok := ParseBundleVersion(bad); ok {
+			t.Fatalf("ParseBundleVersion(%q) accepted", bad)
+		}
+	}
+}
+
+func TestApplyAtVersionWritesAtDisplayedVersion(t *testing.T) {
+	for _, env := range []string{"", "staging"} {
+		t.Run("env="+env, func(t *testing.T) {
+			s := release.NewDirStore(t.TempDir())
+			ctx := context.Background()
+			m, v, err := GetBundle(ctx, s, "bab", "keymail", env)
+			if err != nil || v.Found || len(m.Vars) != 0 {
+				t.Fatalf("GetBundle on nothing = %+v %+v %v", m, v, err)
+			}
+			if _, err := ApplyAtVersion(ctx, s, "bab", "keymail", env, v, map[string]Var{"A": {Kind: "env", Value: "1"}}, nil); err != nil {
+				t.Fatalf("create at absent: %v", err)
+			}
+			m, v, err = GetBundle(ctx, s, "bab", "keymail", env)
+			if err != nil || !v.Found || m.Vars["A"].Value != "1" {
+				t.Fatalf("after create = %+v %+v %v", m, v, err)
+			}
+			removed, err := ApplyAtVersion(ctx, s, "bab", "keymail", env, v, map[string]Var{"B": {Kind: "env", Value: "2"}}, []string{"A"})
+			if err != nil || removed != 1 {
+				t.Fatalf("write at shown version = %d, %v", removed, err)
+			}
+			m, _, err = GetBundle(ctx, s, "bab", "keymail", env)
+			if err != nil || len(m.Vars) != 1 || m.Vars["B"].Value != "2" {
+				t.Fatalf("after write = %+v %v", m, err)
+			}
+			// The other bundle is untouched.
+			other := "staging"
+			if env != "" {
+				other = ""
+			}
+			if _, ov, err := GetBundle(ctx, s, "bab", "keymail", other); err != nil || ov.Found {
+				t.Fatalf("other bundle %q = %+v %v", other, ov, err)
+			}
+			if _, _, err := s.Get(ctx, GenKey("bab", "keymail")); err != nil {
+				t.Fatalf("generation not touched: %v", err)
+			}
+		})
+	}
+}
+
+func TestApplyAtVersionStaleETag(t *testing.T) {
+	for _, env := range []string{"", "staging"} {
+		t.Run("env="+env, func(t *testing.T) {
+			s := release.NewDirStore(t.TempDir())
+			ctx := context.Background()
+			if _, err := ApplyAtVersion(ctx, s, "bab", "keymail", env, BundleVersion{}, map[string]Var{"A": {Kind: "env", Value: "1"}}, nil); err != nil {
+				t.Fatal(err)
+			}
+			_, shown, err := GetBundle(ctx, s, "bab", "keymail", env)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Someone else saves after the page was shown.
+			if _, err := ApplyAtVersion(ctx, s, "bab", "keymail", env, shown, map[string]Var{"A": {Kind: "env", Value: "other"}}, nil); err != nil {
+				t.Fatal(err)
+			}
+			key := Key("bab", "keymail")
+			if env != "" {
+				key = EnvironmentKey("bab", "keymail", env)
+			}
+			before, _, err := s.Get(ctx, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = ApplyAtVersion(ctx, s, "bab", "keymail", env, shown, map[string]Var{"A": {Kind: "env", Value: "mine"}}, nil)
+			if !errors.Is(err, release.ErrCASConflict) {
+				t.Fatalf("stale write = %v, want ErrCASConflict", err)
+			}
+			after, _, err := s.Get(ctx, key)
+			if err != nil || string(after) != string(before) {
+				t.Fatalf("stale write changed the object:\nbefore %s\nafter  %s (%v)", before, after, err)
+			}
+		})
+	}
+}
+
+func TestApplyAtVersionAbsentThenCreated(t *testing.T) {
+	for _, env := range []string{"", "staging"} {
+		t.Run("env="+env, func(t *testing.T) {
+			s := release.NewDirStore(t.TempDir())
+			ctx := context.Background()
+			_, shown, err := GetBundle(ctx, s, "bab", "keymail", env)
+			if err != nil || shown.Found {
+				t.Fatalf("shown = %+v %v", shown, err)
+			}
+			if env == "" {
+				err = SetEnv(ctx, s, "bab", "keymail", map[string]string{"A": "first"})
+			} else {
+				err = SaveEnvironment(ctx, s, "bab", "keymail", env, map[string]Var{"A": {Kind: "env", Value: "first"}}, nil)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = ApplyAtVersion(ctx, s, "bab", "keymail", env, shown, map[string]Var{"A": {Kind: "env", Value: "mine"}}, nil)
+			if !errors.Is(err, release.ErrCASConflict) {
+				t.Fatalf("write at absent after a create = %v, want ErrCASConflict", err)
+			}
+			m, _, err := GetBundle(ctx, s, "bab", "keymail", env)
+			if err != nil || m.Vars["A"].Value != "first" {
+				t.Fatalf("bundle = %+v %v, want the first writer's", m, err)
+			}
+			// And the other way: shown as existing, absent now.
+			_, err = ApplyAtVersion(ctx, s, "bab", "fresh", env, BundleVersion{Found: true, ETag: "gone"}, map[string]Var{"A": {Kind: "env", Value: "x"}}, nil)
+			if !errors.Is(err, release.ErrCASConflict) {
+				t.Fatalf("write at a version of a bundle that is absent = %v, want ErrCASConflict", err)
+			}
+			if _, v, err := GetBundle(ctx, s, "bab", "fresh", env); err != nil || v.Found {
+				t.Fatalf("a refused write created the bundle: %+v %v", v, err)
+			}
+		})
+	}
+}
+
+func TestApplyAtVersionUnsetGoneIsNoop(t *testing.T) {
+	for _, env := range []string{"", "staging"} {
+		t.Run("env="+env, func(t *testing.T) {
+			s := release.NewDirStore(t.TempDir())
+			ctx := context.Background()
+			if _, err := ApplyAtVersion(ctx, s, "bab", "keymail", env, BundleVersion{}, map[string]Var{"A": {Kind: "env", Value: "1"}}, nil); err != nil {
+				t.Fatal(err)
+			}
+			_, shown, err := GetBundle(ctx, s, "bab", "keymail", env)
+			if err != nil {
+				t.Fatal(err)
+			}
+			key := Key("bab", "keymail")
+			if env != "" {
+				key = EnvironmentKey("bab", "keymail", env)
+			}
+			before, beforeETag, err := s.Get(ctx, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, genBefore, err := s.Get(ctx, GenKey("bab", "keymail"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			removed, err := ApplyAtVersion(ctx, s, "bab", "keymail", env, shown, nil, []string{"GONE"})
+			if err != nil || removed != 0 {
+				t.Fatalf("unset of a gone key = %d, %v, want 0, nil", removed, err)
+			}
+			after, afterETag, err := s.Get(ctx, key)
+			if err != nil || afterETag != beforeETag || string(after) != string(before) {
+				t.Fatalf("a no-op unset rewrote the bundle: etag %q -> %q (%v)", beforeETag, afterETag, err)
+			}
+			if _, genAfter, err := s.Get(ctx, GenKey("bab", "keymail")); err != nil || genAfter != genBefore {
+				t.Fatalf("a no-op unset touched the generation: %q -> %q (%v)", genBefore, genAfter, err)
+			}
+			m, _, err := GetBundle(ctx, s, "bab", "keymail", env)
+			if err != nil || len(m.Vars) != 1 || m.Vars["A"].Value != "1" {
+				t.Fatalf("bundle = %+v %v", m, err)
+			}
+		})
+	}
+}
+
+func TestApplyAtVersionRefusesInvalidNames(t *testing.T) {
+	s := release.NewDirStore(t.TempDir())
+	ctx := context.Background()
+	for _, tc := range []struct{ acct, app, env string }{{"BAD!", "keymail", ""}, {"bab", "BAD!", ""}, {"bab", "keymail", "default"}, {"bab", "keymail", "Bad"}} {
+		if _, _, err := GetBundle(ctx, s, tc.acct, tc.app, tc.env); err == nil {
+			t.Errorf("GetBundle%+v accepted", tc)
+		}
+		if _, err := ApplyAtVersion(ctx, s, tc.acct, tc.app, tc.env, BundleVersion{}, map[string]Var{"A": {Kind: "env", Value: "1"}}, nil); err == nil {
+			t.Errorf("ApplyAtVersion%+v accepted", tc)
+		}
+	}
+}

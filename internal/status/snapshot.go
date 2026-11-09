@@ -419,6 +419,12 @@ type HostRollout struct {
 	// activator reports them (Plan 3 Group W). Absent for a binary
 	// instance, an asleep one and one that declares none.
 	Workers []WorkerState `json:"workers,omitempty"`
+	// Managed is set when the box's armed rollout manager manages the host
+	// (rollout.Manager.Status): its scheduler queues the host's builds and
+	// config. A declined box's holds and root's retry status leave it
+	// false. Absent from an older box, which the console reads as unknown,
+	// not as unmanaged (console secrets slice 2).
+	Managed bool `json:"managed,omitempty"`
 }
 
 // WorkerState is one worker of a rootfs instance. State is the activator's

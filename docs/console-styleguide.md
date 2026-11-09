@@ -297,6 +297,72 @@ is confirmed in place: the reader types the name, presses the red
 button, then confirms with their passkey (the server checks
 `confirm=<name>`). It does not go through a confirm card.
 
+### Variable rows and the save bar
+
+A list of named values edited in place: one compact row per variable, an
+Edit that opens the change controls under it, an add row, and a save bar
+that appears only while something is staged. The app settings page's
+Environments section is built from it.
+
+```html
+<form method="post" action="/a/shop/apps/shop/settings/environments">
+  <input type="hidden" name="csrf" value="mockup">
+  <h3 class="envhead">All environments</h3>
+  <p class="small">Used by shop.example.com</p>
+  <div class="tablewrap">
+  <ul class="envvars">
+    <li><details class="envvar"><summary><code class="envvar-name">LOG_LEVEL</code><span class="envvar-value">info</span><span class="envvar-edit"><span class="envvar-when-closed">Edit</span><span class="envvar-when-open">Close</span></span></summary>
+      <div class="envvar-panel settings-row">
+        <label class="visually-hidden" for="val.default.LOG_LEVEL">New value for LOG_LEVEL</label>
+        <input type="text" id="val.default.LOG_LEVEL" name="val.default.LOG_LEVEL" value="info" autocomplete="off">
+        <button type="submit" class="linkish danger" name="op" value="remove:default.LOG_LEVEL">Remove</button>
+      </div>
+    </details></li>
+    <li><div class="envvar-row"><code class="envvar-name">WEBHOOK_SECRET</code><span class="envvar-value"><span class="chip chip-canary">New secret</span></span><button type="submit" class="linkish" name="op" value="undo:default.WEBHOOK_SECRET">Undo</button></div></li>
+  </ul>
+  </div>
+  <div class="settings-row addvar">
+    <label class="visually-hidden" for="add.default.name">Name</label>
+    <input type="text" id="add.default.name" name="add.default.name" placeholder="NAME" autocomplete="off">
+    <label class="visually-hidden" for="add.default.value">Value</label>
+    <input type="text" id="add.default.value" name="add.default.value" placeholder="Value" autocomplete="off">
+    <label class="small"><input type="checkbox" name="add.default.secret" value="1"> Secret</label>
+    <button type="submit" class="btn-sm btn-secondary" name="op" value="add:default">Add</button>
+  </div>
+  <p class="small">Secrets are sealed in your browser. Nobody can read them back, only replace them.</p>
+  <div class="savebar">
+    <p class="small">1 change: new secret WEBHOOK_SECRET in All environments.</p>
+    <div class="actions">
+      <button type="submit" class="linkish" name="op" value="discard">Discard</button>
+      <button type="submit" class="btn-sm" name="op" value="save">Save</button>
+    </div>
+  </div>
+</form>
+<div class="tablewrap">
+<ul class="envvars outcomes">
+  <li><div class="envvar-row"><span class="envvar-name">shop.example.com</span><span class="envvar-value"><span class="chip chip-health-ok">Updates itself</span></span></div></li>
+</ul>
+</div>
+```
+
+- `.envhead` is a group's plain heading; the `.small` line after it is its
+  muted subtitle. No table header.
+- A row is a `details.envvar` while it can be edited and a plain
+  `.envvar-row` once it is staged (a chip says how, and Undo takes it
+  back). `.envvar-value` is right-aligned and truncates; a secret shows a
+  quiet `small` "Sealed", never a value.
+- `.addvar` is one line on a desktop and wraps to two at 390 px with the
+  checkbox beside the value. Its inputs are matched by `name` ending in
+  `.name` and `.value`.
+- The summary's `.envvar-edit` holds two spans, `.envvar-when-closed`
+  (Edit) and `.envvar-when-open` (Close); CSS on `.envvar[open]` shows one.
+- `.savebar` sticks to the bottom of the screen. It is in the form always,
+  `hidden` until something is staged or a panel is edited (a small script
+  un-hides it); with scripts off a `<noscript>` rule shows it. Discard is a
+  `linkish` beside the Save button.
+- `.outcomes` turns the same rows into a host list with a chip each, for
+  what happened after a save.
+
 ## Confirm card
 
 The interstitial before a consequential change to what is serving

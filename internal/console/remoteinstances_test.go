@@ -11,6 +11,7 @@ package console
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -785,4 +786,28 @@ func factsOf(f fleetReports, acct, app string) appFacts {
 
 func pickFor(f fleetReports, host, acct, app string) *hostReport {
 	return factsOf(f, acct, app).host(provision.Record{Host: host, Account: acct, App: app})
+}
+
+// Console secrets slice 2, Task 1: the fold carries the box's word that the
+// rollout manager manages a host; a box report from before the field reads
+// as not managed.
+func TestFoldFleetReportsCarriesManaged(t *testing.T) {
+	now := time.Now()
+	boxes := []status.Box{{GeneratedAt: now, Label: "b", Metrics: &status.BoxMetrics{
+		RouteVersions: map[string]string{"h.example.com": "v7"},
+		Rollout: &status.RolloutReport{Hosts: map[string]status.HostRollout{
+			"h.example.com": {Account: "a", App: "shop", Managed: true},
+		}},
+	}}}
+	if rep := pickFor(foldFleetReports(boxes, true, now), "h.example.com", "a", "shop"); rep == nil || !rep.managed {
+		t.Fatalf("managed host folded as %+v", rep)
+	}
+	var old status.RolloutReport
+	if err := json.Unmarshal([]byte(`{"hosts":{"h.example.com":{"account":"a","app":"shop","installed":"v7","awake":true}}}`), &old); err != nil {
+		t.Fatal(err)
+	}
+	boxes[0].Metrics.Rollout = &old
+	if rep := pickFor(foldFleetReports(boxes, true, now), "h.example.com", "a", "shop"); rep == nil || rep.managed {
+		t.Fatalf("old-shape host folded as %+v, want not managed", rep)
+	}
 }

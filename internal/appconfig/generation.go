@@ -140,6 +140,13 @@ func ApplyEnvironment(ctx context.Context, s release.Store, acct, app, envName s
 	})
 	return
 }
+func ApplyAtVersion(ctx context.Context, s release.Store, acct, app, envName string, want BundleVersion, sets map[string]Var, unsets []string) (claimResult0 int, claimResult1 error) {
+	claimResult1 = release.WithAppMutation(ctx, s, acct, app, "appconfig.ApplyAtVersion", func(claimContext context.Context) error {
+		claimResult0, claimResult1 = claimRawApplyAtVersion(claimContext, s, acct, app, envName, want, sets, unsets)
+		return claimResult1
+	})
+	return
+}
 func TouchGeneration(ctx context.Context, s release.Store, acct, app string) (claimResult0 error) {
 	claimResult0 = release.WithAppMutation(ctx, s, acct, app, "appconfig.TouchGeneration", func(claimContext context.Context) error {
 		claimResult0 = claimRawTouchGeneration(claimContext, s, acct, app)

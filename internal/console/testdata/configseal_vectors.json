@@ -1,0 +1,31 @@
+{
+  "about": "Envelopes sealed by configseal.js under node WebCrypto, opened by Go in TestBrowserSealFixturesOpen. The key below is a throwaway TEST-ONLY key minted by the test; it protects nothing. Regenerate: go test ./internal/console -run TestBrowserSealOpensWithGo -update-seal-vectors",
+  "test_only_private_key_never_deploy": "xKbVxY32zPtWRkhfwugpfIdsamLLebvaWKnV9WLWQ48=",
+  "public_key": "BEAF0bE5Kiff6EDj3AgLX+pLWlu4oWEuws2vcIJ/gG5EoJUzamrBKqXN9ssGUbUzJDOWhsHvmAvEQvlRS8C8ibM=",
+  "vectors": [
+    {
+      "version": "1",
+      "plaintext": "hunter2",
+      "envelope": "BIwRVaFEc9mUZ74A07V+Pa1ZZYYhA7EBcOAd/dEA3bf39HyrfiJwdJyqMcTWzGSD+ZwPtGra/0YT105T4e8SOHZ8ujyxQKzWmTZd0lPGSH97IGLa9tRTgAoE55LI7165verckg=="
+    },
+    {
+      "version": "1",
+      "plaintext": "key 🔑 café 漢字 a\tb\rc",
+      "envelope": "BIooAQnpSd5ofrzARl1GU84aZncbZCUy/y3Se7z43bbWWvTP+p6u33S1CiF2pV1o/KapcvxB4rPEAeAA/nTXq9buCzIF7ATgMx/WW90FqnOh9cCd69pLJ/juM1EzPs3vNxUKzKr+vd/qVAKb8v0e4TcENIViaIXs"
+    },
+    {
+      "version": "2",
+      "account": "bab",
+      "app": "shop",
+      "plaintext": "hunter2",
+      "envelope": "Q1NCMgS3gjtSZ9lrUa6WeWZmvO2yTDZC79gd9Bvps48540fvimEVmAAwX+TCKPDFreAKokmP/z2D0NbTis9qoaIr1M36rGd7zy4ZYZ7y4fA89D3z+3UYz2t7X0u+YfZooci32Tsa8tY="
+    },
+    {
+      "version": "2",
+      "account": "bab",
+      "app": "shop",
+      "plaintext": "key 🔑 café 漢字 a\tb\rc",
+      "envelope": "Q1NCMgTcttPsW7GDX5o8Fpis0P0jRKgZqdoV779ucIbwKFLEkVkXLI8nQfllGdIH1MdgJmz+XsDKhNUs1MdSLLI9VrHA9tjB7Z1uQ3YojY3FF2IPMDU22YHIdGwubUsAnrsD2MO6SrbNMJBA/CsNCoDuTskKfugTriS1SA=="
+    }
+  ]
+}

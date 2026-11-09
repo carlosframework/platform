@@ -394,6 +394,39 @@
   .settings-content :is(.tile, .tablewrap, .rung) { background-color: var(--rst-surface-2); box-shadow: none; }
   .settings-content > h2:first-child { margin-top: 0; }
   .danger-head { color: var(--bad); }
+   
+  .envvars { list-style: none; margin: 0; padding: 0; }
+  .envvars > li { border-bottom: 1px solid var(--rule); }
+  .envvars > li:last-child { border-bottom: 0; }
+  .envvar > summary, .envvar-row { display: flex; align-items: baseline; gap: 0.75rem; padding: 0.55rem 0.9rem; list-style: none; }
+  .envvar > summary { cursor: pointer; }
+  .envvar > summary::-webkit-details-marker { display: none; }
+  .envvar-name { flex: none; }
+  .envvar-value { flex: 1; min-width: 0; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.9rem; }
+  .outcomes .envvar-row { flex-wrap: wrap; justify-content: space-between; row-gap: 0.3rem; }
+  .outcomes .envvar-value { flex: none; }
+  .envvar-edit { flex: none; color: var(--accent); font-size: 0.9rem; }
+  .envvar[open] .envvar-edit { color: var(--muted); }
+  .envvar-when-open, .envvar[open] .envvar-when-closed { display: none; }
+  .envvar[open] .envvar-when-open { display: inline; }
+  .envvar-panel { padding: 0 0.9rem 0.6rem; }
+  .envvar-panel .settings-row { margin: 0; }
+  .envvar-panel input[type=text], .envvar-panel input[type=password] { flex: 1; min-width: 8rem; }
+  .envhead { margin: 1.75rem 0 0.15rem; }
+  .envhead + .small { margin: 0 0 0.6rem; }
+  .addvar { margin: 0.6rem 0 0.25rem; }
+  .addvar input[name$=".name"] { flex: 0 1 9rem; min-width: 6rem; }
+  .addvar input[name$=".value"] { flex: 1 1 8rem; min-width: 6rem; }
+  .addvar + .small { margin: 0 0 0.5rem; }
+   
+  @media (max-width: 40rem) { .addvar input[name$=".name"] { flex-basis: 100%; } }
+  .savebar {
+    position: sticky; bottom: 0.75rem; display: flex; flex-wrap: wrap; gap: 0.5rem 0.9rem; align-items: center;
+    margin: 1.5rem 0 1rem; padding: 0.6rem 0.9rem; background: var(--accent-soft);
+    border: 1px solid var(--rule); border-radius: var(--rst-radius);
+  }
+  .savebar p { margin: 0; flex: 1 1 12rem; }
+  .savebar .actions { display: flex; gap: 0.9rem; align-items: center; }
   p { max-width: 40rem; margin: 0 0 1rem; }
   .lede { font-size: 1.15rem; color: var(--muted); }
   .small { font-size: 0.9rem; color: var(--muted); }

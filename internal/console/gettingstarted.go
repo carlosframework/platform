@@ -194,11 +194,18 @@ func gsDomainApp(apps []appRow, live map[string]bool) string {
 // gettingStartedCopyFor is c with {console} replaced by consoleName in
 // every string field, so no field can render the placeholder.
 func gettingStartedCopyFor(c gettingStartedCopy, consoleName string) gettingStartedCopy {
-	rv := reflect.ValueOf(&c).Elem()
+	fillConsoleName(&c, consoleName)
+	return c
+}
+
+// fillConsoleName replaces {console} with name in every string field of the
+// struct ptr points at, so no field of a copy struct can render the
+// placeholder.
+func fillConsoleName(ptr any, name string) {
+	rv := reflect.ValueOf(ptr).Elem()
 	for i := 0; i < rv.NumField(); i++ {
 		if f := rv.Field(i); f.Kind() == reflect.String {
-			f.SetString(strings.ReplaceAll(f.String(), "{console}", consoleName))
+			f.SetString(strings.ReplaceAll(f.String(), "{console}", name))
 		}
 	}
-	return c
 }
