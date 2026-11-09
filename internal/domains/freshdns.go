@@ -68,9 +68,11 @@ const (
 	// freshMaxServers bounds the nameserver addresses tried per zone, so a
 	// zone of silent servers leaves time for the next zone up.
 	freshMaxServers = 2
-	// freshMaxZones bounds the enclosing zones tried, nearest first. More
-	// than one, because a cached CNAME at the name can make the nearest NS
-	// set belong to the CNAME target's zone, which then refuses.
+	// freshMaxZones bounds the parent zones tried, nearest first; the name
+	// itself, tried last, is not counted. More than one, because a cached
+	// CNAME at a parent level can make its NS set belong to the CNAME
+	// target's zone, which then refuses, and a delegated sub-zone's parent
+	// only refers down.
 	freshMaxZones = 3
 	// freshMaxCNAMEs bounds a CNAME chain inside one reply.
 	freshMaxCNAMEs = 8
@@ -89,7 +91,7 @@ var freshSkipTLDs = map[string]bool{
 
 // freshPublicName reports whether name (lower case, no trailing dot) could
 // live in a public zone at all: more than one label, and not under a
-// special-use top-level name. Resolve refuses the rest, and freshUpgrade
+// special-use top-level name. Resolve refuses the rest, and dnsVerdicts
 // leaves them out before they can take a share of a pass's budget.
 func freshPublicName(name string) bool {
 	dot := strings.LastIndex(name, ".")
@@ -159,10 +161,25 @@ func isNotFound(err error) bool {
 	return errors.As(err, &dnsErr) && dnsErr.IsNotFound
 }
 
-// resolve walks the enclosing zones of name, nearest first, and asks each
-// zone's nameservers until one gives a definitive authoritative answer (the
+// resolve walks the zones ABOVE name, nearest first, and asks each zone's
+// nameservers until one gives a definitive authoritative answer (the
 // addresses, or "no such name"). It stops below the top level: a TLD's
-// servers only refer back down.
+// servers only refer back down. Only when no parent zone gave a definitive
+// answer is the name ITSELF tried as a zone, last.
+//
+// Why parents first: the cached resolver (systemd-resolved, then the VPC
+// resolver) caches a "no such name" for the NAME, whatever type was asked
+// (RFC 2308 section 5), for the zone's SOA minimum. A customer attaches a
+// hostname before adding its record, so a cached LookupCNAME or LookupNS on
+// the name itself would plant exactly that negative entry, and the cert
+// issuer reading the same caches would wait it out. Asking the parent
+// zone's servers directly needs no cached query for the name at all, and
+// the parent is where an ordinary customer hostname lives. The name-itself
+// attempt covers a name that is its own zone (an apex, or a delegated
+// sub-zone, whose parent only refers down); such a name exists before
+// anyone attaches it, so asking about it primes nothing. freshMaxZones
+// bounds the parents only; the name-itself attempt always gets its turn,
+// inside the same Timeout.
 //
 // A zone is only used once it is VERIFIED: the server about to be asked
 // answers, with authority, an SOA record owned by exactly that name. The
@@ -176,42 +193,62 @@ func isNotFound(err error) bool {
 // since a CNAME cannot sit at a zone apex.
 func (r *FreshResolver) resolve(ctx context.Context, name string) ([]string, error) {
 	last := fmt.Errorf("%w: no zone found for %s", errNoAuthority, name)
+	// try asks one level; stop is true at a definitive answer or once the
+	// deadline has passed.
+	try := func(zone string, zones *int) (stop bool, ips []string, err error) {
+		ips, err = r.tryZone(ctx, name, zone, zones)
+		if err == nil || isNotFound(err) {
+			return true, ips, err
+		}
+		if !errors.Is(err, errNotAZone) {
+			last = err
+		}
+		return ctx.Err() != nil, nil, last
+	}
 	zones := 0
-	for zone := name; strings.Contains(zone, "."); zone = zone[strings.Index(zone, ".")+1:] {
-		if r.aliased(ctx, zone) {
-			continue
+	for zone := name[strings.Index(name, ".")+1:]; strings.Contains(zone, ".") && zones < freshMaxZones; zone = zone[strings.Index(zone, ".")+1:] {
+		if stop, ips, err := try(zone, &zones); stop {
+			return ips, err
 		}
-		nss, err := r.LookupNS(ctx, zone)
-		if err != nil || len(nss) == 0 {
-			if ctx.Err() != nil {
-				return nil, last
-			}
-			continue
-		}
-		if zones++; zones > freshMaxZones {
-			break
-		}
-		servers := r.nameserverAddrs(ctx, nss)
-		if len(servers) == 0 {
-			last = fmt.Errorf("%w: no public address for any nameserver of %s", errNoAuthority, zone)
-			continue
-		}
-		for _, s := range servers {
-			if err := r.verifyZone(ctx, s, zone); err != nil {
-				last = err
-				if ctx.Err() != nil {
-					return nil, last
-				}
-				continue
-			}
+	}
+	// The parent walk is over with no definitive answer. Now the name
+	// itself, with its own allowance outside freshMaxZones.
+	_, ips, err := try(name, new(int))
+	return ips, err
+}
+
+// errNotAZone is a level tryZone skipped without asking anyone: a cached
+// alias, or no NS set.
+var errNotAZone = errors.New("fresh dns: not a zone")
+
+// tryZone asks zone's nameservers about name and returns the first
+// definitive answer (addresses, or an authoritative not-found), else the
+// last failure, or errNotAZone for a level that is not a zone. *zones
+// counts the levels that had an NS set.
+func (r *FreshResolver) tryZone(ctx context.Context, name, zone string, zones *int) ([]string, error) {
+	if r.aliased(ctx, zone) {
+		return nil, errNotAZone
+	}
+	nss, err := r.LookupNS(ctx, zone)
+	if err != nil || len(nss) == 0 {
+		return nil, errNotAZone
+	}
+	*zones++
+	servers := r.nameserverAddrs(ctx, nss)
+	if len(servers) == 0 {
+		return nil, fmt.Errorf("%w: no public address for any nameserver of %s", errNoAuthority, zone)
+	}
+	var last error
+	for _, s := range servers {
+		if last = r.verifyZone(ctx, s, zone); last == nil {
 			ips, err := r.ask(ctx, s, name, zone)
 			if err == nil || isNotFound(err) {
 				return ips, err
 			}
 			last = err
-			if ctx.Err() != nil {
-				return nil, last
-			}
+		}
+		if ctx.Err() != nil {
+			break
 		}
 	}
 	return nil, last

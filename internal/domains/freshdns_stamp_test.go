@@ -100,6 +100,9 @@ func TestStampHealthFreshLookupBeatsCachedElsewhere(t *testing.T) {
 	}
 }
 
+// A name that was "pointing" keeps the cached-first path: the fresh answer
+// may only raise the cached verdict back to "pointing", never lower it.
+// This is the invariant that stops the fresh path unpublishing a name.
 func TestStampHealthFreshLookupNeverDowngrades(t *testing.T) {
 	cases := map[string]func(string) ([]string, error){
 		"fresh NXDOMAIN":  nxdomain,
@@ -109,6 +112,7 @@ func TestStampHealthFreshLookupNeverDowngrades(t *testing.T) {
 	for name, fresh := range cases {
 		t.Run(name, func(t *testing.T) {
 			reg := regWithAlias(t, "shop.example.com")
+			stampAlias(t, reg, "shop.example.com", "pointing")
 			var calls []string
 			cfg := freshCfg(func(h string) ([]string, error) {
 				if h == "shop.example.com" {
@@ -136,6 +140,7 @@ func TestStampHealthFreshLookupOnlyWhereItCanHelp(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	stampAlias(t, reg, "live.example.com", "pointing")
 	var calls []string
 	cfg := freshCfg(func(h string) ([]string, error) {
 		switch h {
@@ -158,9 +163,10 @@ func TestStampHealthFreshLookupOnlyWhereItCanHelp(t *testing.T) {
 }
 
 func TestStampHealthFreshLookupLeavesResolverFailureAlone(t *testing.T) {
-	// Our resolver failing is not a customer verdict to second-guess: the
-	// existing hold-last-verdict rule applies untouched.
+	// Our resolver failing on a published name is not a customer verdict to
+	// second-guess: the existing hold-last-verdict rule applies untouched.
 	reg := regWithAlias(t, "shop.example.com")
+	stampAlias(t, reg, "shop.example.com", "pointing")
 	var calls []string
 	cfg := freshCfg(func(h string) ([]string, error) {
 		if h == "shop.example.com" {
@@ -174,8 +180,8 @@ func TestStampHealthFreshLookupLeavesResolverFailureAlone(t *testing.T) {
 	if len(calls) != 0 {
 		t.Fatalf("fresh lookups = %v, want none on a resolver failure", calls)
 	}
-	if got := aliasStatus(t, reg, "shop.example.com"); got != "unresolved" {
-		t.Fatalf("alias dns_status = %q, want unresolved", got)
+	if got := aliasStatus(t, reg, "shop.example.com"); got != "pointing" {
+		t.Fatalf("alias dns_status = %q, want pointing held", got)
 	}
 }
 
@@ -245,6 +251,222 @@ func TestStampHealthSpecialUseNamesTakeNoBudget(t *testing.T) {
 		}
 		if len(calls) != 1 || calls[0] != "shop.example.com" {
 			t.Fatalf("pass %d fresh lookups = %v, want [shop.example.com]", pass, calls)
+		}
+	}
+}
+
+func stampAlias(t *testing.T, reg *registry.Registry, alias, status string) {
+	t.Helper()
+	if err := reg.SetAliasDNSStatus(alias, status, 4000); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// counted wraps a cached resolver and records every name it is asked about.
+func counted(resolve func(string) ([]string, error), asked map[string]int) func(string) ([]string, error) {
+	return func(h string) ([]string, error) {
+		asked[h]++
+		return resolve(h)
+	}
+}
+
+// #724 follow-up: a name that was not "pointing" before this pass is looked
+// at fresh FIRST, so the box's cached resolver never hears about it while
+// the record may not exist yet. A cached query would plant a "no such name"
+// in systemd-resolved and the VPC resolver for the SOA minimum, and the
+// cert issuer reads those caches.
+func TestStampHealthNewNameIsLookedAtFreshFirst(t *testing.T) {
+	cases := []struct {
+		name  string
+		fresh func(string) ([]string, error)
+		want  string
+	}{
+		{"record absent", nxdomain, ""},
+		{"record pointing", pointingAt, "pointing"},
+		{"record elsewhere", func(string) ([]string, error) { return []string{"198.51.100.9"}, nil }, "elsewhere"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := regWithAlias(t, "shop.example.com")
+			asked := map[string]int{}
+			var calls []string
+			// The cached resolver would say not-found, the primed answer.
+			cfg := freshCfg(counted(func(h string) ([]string, error) {
+				if h == "shop.example.com" {
+					return nxdomain(h)
+				}
+				return pointingAt(h)
+			}, asked), tc.fresh, &calls)
+			if err := domains.StampHealth(context.Background(), reg, cfg, nil); err != nil {
+				t.Fatal(err)
+			}
+			if got := aliasStatus(t, reg, "shop.example.com"); got != tc.want {
+				t.Fatalf("alias dns_status = %q, want %q", got, tc.want)
+			}
+			if asked["shop.example.com"] != 0 {
+				t.Fatalf("cached resolver asked about shop.example.com %d times, want 0", asked["shop.example.com"])
+			}
+			if len(calls) != 1 || calls[0] != "shop.example.com" {
+				t.Fatalf("fresh lookups = %v, want [shop.example.com]", calls)
+			}
+		})
+	}
+}
+
+// Routes are stamped the same way as aliases: a custom-domain route that
+// was not pointing is looked at fresh first.
+func TestStampHealthNewRouteIsLookedAtFreshFirst(t *testing.T) {
+	reg := regWith(t, registry.Route{Host: "shop.example.com", Kind: "service", Addr: "10.0.0.1:1", Status: "ready"})
+	asked := map[string]int{}
+	var calls []string
+	cfg := freshCfg(counted(nxdomain, asked), pointingAt, &calls)
+	if err := domains.StampHealth(context.Background(), reg, cfg, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustGet(t, reg, "shop.example.com").DNSStatus; got != "pointing" {
+		t.Fatalf("route dns_status = %q, want pointing", got)
+	}
+	if asked["shop.example.com"] != 0 {
+		t.Fatalf("cached resolver asked about shop.example.com %d times, want 0", asked["shop.example.com"])
+	}
+}
+
+// A fresh lookup that FAILS (no authority, backoff, timeout) decides
+// nothing: the cached path stamps exactly as it did before #724.
+func TestStampHealthFreshErrorFallsBackToCached(t *testing.T) {
+	failing := func(string) ([]string, error) { return nil, errors.New("fresh dns: no authoritative answer") }
+	cases := []struct {
+		name   string
+		cached func(string) ([]string, error)
+		want   string
+	}{
+		{"cached pointing", pointingAt, "pointing"},
+		{"cached not-found", nxdomain, ""},
+		{"cached elsewhere", func(string) ([]string, error) { return []string{"198.51.100.9"}, nil }, "elsewhere"},
+		{"cached failure", func(string) ([]string, error) { return nil, errors.New("SERVFAIL") }, "unresolved"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := regWithAlias(t, "shop.example.com")
+			asked := map[string]int{}
+			var calls []string
+			cfg := freshCfg(counted(func(h string) ([]string, error) {
+				if h == "shop.example.com" {
+					return tc.cached(h)
+				}
+				return pointingAt(h)
+			}, asked), failing, &calls)
+			if err := domains.StampHealth(context.Background(), reg, cfg, nil); err != nil {
+				t.Fatal(err)
+			}
+			if asked["shop.example.com"] != 1 {
+				t.Fatalf("cached resolver asked about shop.example.com %d times, want 1", asked["shop.example.com"])
+			}
+			if len(calls) != 1 {
+				t.Fatalf("fresh lookups = %v, want exactly one (no second try in the upgrade)", calls)
+			}
+			if got := aliasStatus(t, reg, "shop.example.com"); got != tc.want {
+				t.Fatalf("alias dns_status = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// A name that was "pointing" is decided by the cached path, as before: a
+// positive cache entry is cheap and cannot be a primed miss. The upgrade
+// still re-raises a cached "" when the fresh look says pointing.
+func TestStampHealthPointingNameStaysCachedFirst(t *testing.T) {
+	t.Run("cached pointing", func(t *testing.T) {
+		reg := regWithAlias(t, "shop.example.com")
+		stampAlias(t, reg, "shop.example.com", "pointing")
+		asked := map[string]int{}
+		var calls []string
+		cfg := freshCfg(counted(pointingAt, asked), nxdomain, &calls)
+		if err := domains.StampHealth(context.Background(), reg, cfg, nil); err != nil {
+			t.Fatal(err)
+		}
+		if asked["shop.example.com"] != 1 || len(calls) != 0 {
+			t.Fatalf("cached asked %d, fresh %v; want cached once and no fresh look", asked["shop.example.com"], calls)
+		}
+		if got := aliasStatus(t, reg, "shop.example.com"); got != "pointing" {
+			t.Fatalf("alias dns_status = %q, want pointing", got)
+		}
+	})
+	t.Run("cached not-found, fresh pointing", func(t *testing.T) {
+		reg := regWithAlias(t, "shop.example.com")
+		stampAlias(t, reg, "shop.example.com", "pointing")
+		asked := map[string]int{}
+		var calls []string
+		cfg := freshCfg(counted(func(h string) ([]string, error) {
+			if h == "shop.example.com" {
+				return nxdomain(h)
+			}
+			return pointingAt(h)
+		}, asked), pointingAt, &calls)
+		if err := domains.StampHealth(context.Background(), reg, cfg, nil); err != nil {
+			t.Fatal(err)
+		}
+		if asked["shop.example.com"] != 1 {
+			t.Fatalf("cached resolver asked about shop.example.com %d times, want 1 (cached first)", asked["shop.example.com"])
+		}
+		if got := aliasStatus(t, reg, "shop.example.com"); got != "pointing" {
+			t.Fatalf("alias dns_status = %q, want pointing re-raised", got)
+		}
+	})
+}
+
+// Names past the per-pass fresh budget are stamped by the cached path, as
+// before.
+func TestStampHealthFreshFirstRespectsTheBudget(t *testing.T) {
+	defer domains.SetFreshPassMax(1)()
+	reg := regWithAlias(t, "a.example.com")
+	if err := reg.UpsertAlias(registry.RouteAlias{Alias: "b.example.com", Host: "app.acct.oncarlos.test", Account: "acct", App: "app"}); err != nil {
+		t.Fatal(err)
+	}
+	asked := map[string]int{}
+	var calls []string
+	cfg := freshCfg(counted(pointingAt, asked), func(string) ([]string, error) { return []string{"198.51.100.9"}, nil }, &calls)
+	if err := domains.StampHealth(context.Background(), reg, cfg, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("fresh lookups = %v, want 1 (the budget)", calls)
+	}
+	freshName := calls[0]
+	other := "a.example.com"
+	if freshName == other {
+		other = "b.example.com"
+	}
+	if asked[freshName] != 0 || asked[other] != 1 {
+		t.Fatalf("cached asked %v; want none for %s and once for %s", asked, freshName, other)
+	}
+	if got := aliasStatus(t, reg, freshName); got != "elsewhere" {
+		t.Fatalf("%s = %q, want elsewhere (fresh)", freshName, got)
+	}
+	if got := aliasStatus(t, reg, other); got != "pointing" {
+		t.Fatalf("%s = %q, want pointing (cached)", other, got)
+	}
+}
+
+// Apps-domain names (the platform's own zone) and names with no public
+// zone are never eligible: cached only, no fresh call.
+func TestStampHealthIneligibleNamesStayCached(t *testing.T) {
+	reg := regWith(t,
+		registry.Route{Host: "app.acct.oncarlos.test", Kind: "service", Addr: "10.0.0.1:1", Status: "ready"},
+		registry.Route{Host: "bot.app.acct.sidecar.internal", Kind: "service", Addr: "10.0.0.1:2", Status: "ready"},
+	)
+	asked := map[string]int{}
+	var calls []string
+	cfg := freshCfg(counted(pointingAt, asked), pointingAt, &calls)
+	if err := domains.StampHealth(context.Background(), reg, cfg, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("fresh lookups = %v, want none", calls)
+	}
+	for _, h := range []string{"app.acct.oncarlos.test", "bot.app.acct.sidecar.internal"} {
+		if asked[h] != 1 {
+			t.Fatalf("cached resolver asked about %s %d times, want 1", h, asked[h])
 		}
 	}
 }

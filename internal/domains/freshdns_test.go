@@ -125,11 +125,33 @@ type world struct {
 	cnames map[string]string         // name -> cached canonical name
 	mu     sync.Mutex
 	dialed []string
+	cached []string // every name the cached resolver was asked about, in order
+}
+
+// note records a cached-resolver query for name.
+func (w *world) note(name string) {
+	w.mu.Lock()
+	w.cached = append(w.cached, strings.TrimSuffix(name, "."))
+	w.mu.Unlock()
+}
+
+// cachedFor counts the cached-resolver queries sent for name.
+func (w *world) cachedFor(name string) int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	n := 0
+	for _, c := range w.cached {
+		if c == name {
+			n++
+		}
+	}
+	return n
 }
 
 func (w *world) resolver(now *time.Time) *domains.FreshResolver {
 	return &domains.FreshResolver{
 		LookupNS: func(_ context.Context, name string) ([]*net.NS, error) {
+			w.note(name)
 			hs, ok := w.ns[name]
 			if !ok {
 				return nil, errNotFound
@@ -141,12 +163,14 @@ func (w *world) resolver(now *time.Time) *domains.FreshResolver {
 			return out, nil
 		},
 		LookupHost: func(_ context.Context, host string) ([]string, error) {
+			w.note(host)
 			if a, ok := w.hosts[strings.TrimSuffix(host, ".")]; ok {
 				return a, nil
 			}
 			return nil, errNotFound
 		},
 		LookupCNAME: func(_ context.Context, host string) (string, error) {
+			w.note(host)
 			if c, ok := w.cnames[host]; ok {
 				return c, nil
 			}
@@ -526,5 +550,229 @@ func TestFreshResolverVerifiesTheSOAOwner(t *testing.T) {
 	w.hosts["www.example.com"] = []string{edgeIP} // stale cache
 	if ips, err := w.resolver(clock()).Resolve("shop.example.com"); err == nil {
 		t.Fatalf("Resolve = %v, want an error", ips)
+	}
+}
+
+// #724 follow-up: the box's own lookups must never plant a "no such name"
+// for a hostname that does not exist yet. A cached query for the name
+// itself (any type: RFC 2308 caches NXDOMAIN per name) through
+// systemd-resolved and the VPC resolver would sit there for the zone's SOA
+// minimum, and the cert issuer reads those same caches. So the walk asks
+// the parent zones first and the cached resolver hears nothing about the
+// name while they answer.
+func TestFreshResolverNeverPrimesTheCacheForAMissingName(t *testing.T) {
+	fa := startAuthority(t, "example.com", func(_ dnsmessage.Question, r *dnsmessage.Message) bool {
+		r.Authoritative = true
+		r.RCode = dnsmessage.RCodeNameError
+		return true
+	})
+	w := oneZone(fa)
+	_, err := w.resolver(clock()).Resolve("shop.example.com")
+	if !isNotFoundErr(err) {
+		t.Fatalf("Resolve error = %v, want the authoritative not-found", err)
+	}
+	if n := w.cachedFor("shop.example.com"); n != 0 {
+		t.Fatalf("cached resolver asked about shop.example.com %d times (%v), want 0", n, w.cached)
+	}
+}
+
+func TestFreshResolverNeverAsksTheCacheAboutAPresentName(t *testing.T) {
+	fa := startAuthority(t, "example.com", authoritative(cnameRecord("shop.example.com.", "edge.oncarlos.test.")))
+	w := oneZone(fa)
+	ips, err := w.resolver(clock()).Resolve("shop.example.com")
+	if err != nil || len(ips) != 1 || ips[0] != edgeIP {
+		t.Fatalf("Resolve = %v, %v; want [%s]", ips, err, edgeIP)
+	}
+	if n := w.cachedFor("shop.example.com"); n != 0 {
+		t.Fatalf("cached resolver asked about shop.example.com %d times (%v), want 0", n, w.cached)
+	}
+}
+
+// nameAfterParents fails unless every cached query for name came after the
+// last cached query for any other level of it: the parent walk is over
+// before the name itself is looked at.
+func nameAfterParents(t *testing.T, w *world, name string) {
+	t.Helper()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	firstName, lastParent := -1, -1
+	for i, c := range w.cached {
+		switch {
+		case c == name:
+			if firstName < 0 {
+				firstName = i
+			}
+		case strings.HasSuffix(name, "."+c):
+			lastParent = i
+		}
+	}
+	if firstName >= 0 && firstName < lastParent {
+		t.Fatalf("cached query for %s before the parent walk finished: %v", name, w.cached)
+	}
+}
+
+// The custom domain is a zone apex with its own A records. No enclosing
+// zone below the TLD exists to ask, so the name itself is tried as a zone.
+// An apex exists before anyone can attach it, so that query primes nothing.
+func TestFreshResolverResolvesAnApex(t *testing.T) {
+	fa := startAuthority(t, "example.com", authoritative(aRecord("example.com.", edgeIP)))
+	w := oneZone(fa)
+	ips, err := w.resolver(clock()).Resolve("example.com")
+	if err != nil || len(ips) != 1 || ips[0] != edgeIP {
+		t.Fatalf("Resolve = %v, %v; want [%s]", ips, err, edgeIP)
+	}
+}
+
+// shop.example.co.uk is its own zone. example.co.uk's servers only refer
+// down (no authority), so the walk falls through to the name itself, and
+// only after every parent level has been tried.
+func TestFreshResolverResolvesADelegatedSubZoneApex(t *testing.T) {
+	parent := startAuthority(t, "example.co.uk", func(_ dnsmessage.Question, r *dnsmessage.Message) bool {
+		// A referral: no authority, the child's NS in the authority section.
+		r.Authorities = []dnsmessage.Resource{{
+			Header: dnsmessage.ResourceHeader{Name: dnsmessage.MustNewName("shop.example.co.uk."), Type: dnsmessage.TypeNS, Class: dnsmessage.ClassINET, TTL: 300},
+			Body:   &dnsmessage.NSResource{NS: dnsmessage.MustNewName("ns.shop.example.co.uk.")},
+		}}
+		return true
+	})
+	child := startAuthority(t, "shop.example.co.uk", authoritative(aRecord("shop.example.co.uk.", edgeIP)))
+	w := &world{
+		ns: map[string][]string{
+			"example.co.uk":      {"ns.example.co.uk."},
+			"shop.example.co.uk": {"ns.shop.example.co.uk."},
+		},
+		hosts: map[string][]string{
+			"ns.example.co.uk":      {"192.0.2.20"},
+			"ns.shop.example.co.uk": {"192.0.2.21"},
+		},
+		routes: map[string]*fakeAuthority{"192.0.2.20:53": parent, "192.0.2.21:53": child},
+	}
+	ips, err := w.resolver(clock()).Resolve("shop.example.co.uk")
+	if err != nil || len(ips) != 1 || ips[0] != edgeIP {
+		t.Fatalf("Resolve = %v, %v; want the sub-zone's own answer", ips, err)
+	}
+	if parent.queries.Load() == 0 {
+		t.Fatal("the parent zone was never asked")
+	}
+	nameAfterParents(t, w, "shop.example.co.uk")
+}
+
+// The parent zone's servers are silent: the walk still reaches the name
+// itself, after the parents, and the whole lookup stays inside Timeout.
+func TestFreshResolverFallsToTheNameWhenParentsAreSilent(t *testing.T) {
+	silent := startAuthority(t, "example.com", nil)
+	child := startAuthority(t, "shop.example.com", authoritative(aRecord("shop.example.com.", edgeIP)))
+	w := &world{
+		ns: map[string][]string{
+			"example.com":      {"ns1.example.com."},
+			"shop.example.com": {"ns.shop.example.com."},
+		},
+		hosts: map[string][]string{
+			"ns1.example.com":     {"192.0.2.53"},
+			"ns.shop.example.com": {"192.0.2.54"},
+		},
+		routes: map[string]*fakeAuthority{"192.0.2.53:53": silent, "192.0.2.54:53": child},
+	}
+	r := w.resolver(clock())
+	start := time.Now()
+	ips, err := r.Resolve("shop.example.com")
+	if took := time.Since(start); took > r.Timeout+500*time.Millisecond {
+		t.Fatalf("Resolve took %s, past Timeout %s", took, r.Timeout)
+	}
+	if err != nil || len(ips) != 1 || ips[0] != edgeIP {
+		t.Fatalf("Resolve = %v, %v; want the name's own zone's answer", ips, err)
+	}
+	if silent.queries.Load() == 0 {
+		t.Fatal("the parent zone was never asked")
+	}
+	nameAfterParents(t, w, "shop.example.com")
+}
+
+// With every parent level silent and nothing at the name either, the walk
+// gives up within Timeout.
+func TestFreshResolverSilentEverywhereStaysInsideTimeout(t *testing.T) {
+	silent := startAuthority(t, "", nil)
+	w := &world{
+		ns: map[string][]string{
+			"a.b.example.com":   {"ns.a.b.example.com."},
+			"b.example.com":     {"ns.b.example.com."},
+			"example.com":       {"ns.example.com."},
+			"x.a.b.example.com": {"ns.x.example.com."},
+		},
+		hosts: map[string][]string{
+			"ns.a.b.example.com": {"192.0.2.1", "192.0.2.2"},
+			"ns.b.example.com":   {"192.0.2.3", "192.0.2.4"},
+			"ns.example.com":     {"192.0.2.5", "192.0.2.6"},
+			"ns.x.example.com":   {"192.0.2.7"},
+		},
+		routes: map[string]*fakeAuthority{},
+	}
+	for _, a := range []string{"192.0.2.1:53", "192.0.2.2:53", "192.0.2.3:53", "192.0.2.4:53", "192.0.2.5:53", "192.0.2.6:53", "192.0.2.7:53"} {
+		w.routes[a] = silent
+	}
+	r := w.resolver(clock())
+	start := time.Now()
+	if _, err := r.Resolve("x.a.b.example.com"); err == nil {
+		t.Fatal("Resolve against silent servers succeeded")
+	}
+	if took := time.Since(start); took > r.Timeout+500*time.Millisecond {
+		t.Fatalf("Resolve took %s, past Timeout %s", took, r.Timeout)
+	}
+}
+
+// The name-itself attempt has its own allowance: parents that use up
+// freshMaxZones (each with an NS set, none holding the name) do not stop
+// the walk from trying the name as its own zone.
+func TestFreshResolverTriesTheNameAfterTheZoneBudget(t *testing.T) {
+	refusing := startAuthority(t, "", func(_ dnsmessage.Question, r *dnsmessage.Message) bool {
+		r.RCode = dnsmessage.RCodeRefused
+		return true
+	})
+	child := startAuthority(t, "x.a.b.c.example.com", authoritative(aRecord("x.a.b.c.example.com.", edgeIP)))
+	w := &world{
+		ns: map[string][]string{
+			"a.b.c.example.com":   {"ns.p.example.net."},
+			"b.c.example.com":     {"ns.p.example.net."},
+			"c.example.com":       {"ns.p.example.net."},
+			"example.com":         {"ns.p.example.net."},
+			"x.a.b.c.example.com": {"ns.x.example.net."},
+		},
+		hosts: map[string][]string{
+			"ns.p.example.net": {"192.0.2.30"},
+			"ns.x.example.net": {"192.0.2.31"},
+		},
+		routes: map[string]*fakeAuthority{"192.0.2.30:53": refusing, "192.0.2.31:53": child},
+	}
+	ips, err := w.resolver(clock()).Resolve("x.a.b.c.example.com")
+	if err != nil || len(ips) != 1 || ips[0] != edgeIP {
+		t.Fatalf("Resolve = %v, %v; want the name's own zone's answer", ips, err)
+	}
+}
+
+// A parent level the cache knows to be an alias is still skipped: its
+// (silent) servers are never dialled.
+func TestFreshResolverSkipsAnAliasedParent(t *testing.T) {
+	silent := startAuthority(t, "oldprovider.net", nil)
+	right := startAuthority(t, "example.com", authoritative(aRecord("www.shop.example.com.", edgeIP)))
+	w := &world{
+		ns: map[string][]string{
+			"shop.example.com": {"ns.oldprovider.net."},
+			"example.com":      {"ns1.example.com."},
+		},
+		hosts: map[string][]string{
+			"ns.oldprovider.net": {"192.0.2.9", "192.0.2.10"},
+			"ns1.example.com":    {"192.0.2.53"},
+		},
+		routes: map[string]*fakeAuthority{"192.0.2.9:53": silent, "192.0.2.10:53": silent, "192.0.2.53:53": right},
+		cnames: map[string]string{"shop.example.com": "old-provider.net."},
+	}
+	ips, err := w.resolver(clock()).Resolve("www.shop.example.com")
+	if err != nil || len(ips) != 1 || ips[0] != edgeIP {
+		t.Fatalf("Resolve = %v, %v; want [%s]", ips, err, edgeIP)
+	}
+	for _, d := range w.dialed {
+		if d != "192.0.2.53:53" {
+			t.Fatalf("dialled %v, want only the real zone's server", w.dialed)
+		}
 	}
 }
