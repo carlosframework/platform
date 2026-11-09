@@ -607,6 +607,11 @@ resource "aws_eip" "host" {
 
 # HA ladder rung 0 (2026-08-12 spec): system-status failure recovers the
 # instance onto healthy hardware, keeping instance id, EIP and volumes.
+#
+# Both status alarms also tell someone (local.health_alerts_actions). On
+# 2026-11-09 a dev box sat impaired for about nine hours: the recover action
+# fired, failed, and nothing else happened, because these alarms had no
+# notification. An alarm with only an EC2 action fails silently.
 resource "aws_cloudwatch_metric_alarm" "host_auto_recover" {
   count               = var.mode == "fixed" && var.enable_auto_recovery ? 1 : 0
   alarm_name          = "${var.name}-auto-recover"
@@ -618,11 +623,39 @@ resource "aws_cloudwatch_metric_alarm" "host_auto_recover" {
   evaluation_periods  = 2
   threshold           = 1
   comparison_operator = "GreaterThanOrEqualToThreshold"
-  alarm_actions       = ["arn:aws:automate:${data.aws_region.current.region}:ec2:recover"]
+  alarm_actions       = concat(["arn:aws:automate:${data.aws_region.current.region}:ec2:recover"], local.health_alerts_actions)
+  ok_actions          = local.health_alerts_actions
   dimensions = {
     InstanceId = aws_instance.host[0].id
   }
   tags = { Name = "${var.name}-auto-recover" }
+}
+
+# The other half of the status checks: the hardware is fine but the guest has
+# stopped answering (kernel hang, exhausted memory, broken network config).
+# EC2's own remedy for that is a reboot; recover does not apply. A system
+# failure usually fails the instance check too, so this alarm waits three
+# minutes to the recover alarm's two: recover goes first, as AWS advises,
+# rather than racing a reboot on the same impaired box.
+resource "aws_cloudwatch_metric_alarm" "host_instance_check" {
+  count               = var.mode == "fixed" && var.enable_auto_recovery ? 1 : 0
+  alarm_name          = "${var.name}-instance-check"
+  alarm_description   = "EC2 instance-status-check failure on ${var.name} for 3 minutes: the box is rebooted. If it fails again after the reboot, read the instance's console output."
+  namespace           = "AWS/EC2"
+  metric_name         = "StatusCheckFailed_Instance"
+  statistic           = "Maximum"
+  period              = 60
+  evaluation_periods  = 3
+  datapoints_to_alarm = 3
+  threshold           = 1
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  treat_missing_data  = "missing"
+  alarm_actions       = concat(["arn:aws:automate:${data.aws_region.current.region}:ec2:reboot"], local.health_alerts_actions)
+  ok_actions          = local.health_alerts_actions
+  dimensions = {
+    InstanceId = aws_instance.host[0].id
+  }
+  tags = { Name = "${var.name}-instance-check" }
 }
 
 # Memory-pressure spec §2.4: the early warning the status checks can't give.

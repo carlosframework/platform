@@ -195,7 +195,7 @@ variable "steering_record_names" {
 }
 
 variable "enable_auto_recovery" {
-  description = "Arm an EC2 auto-recovery alarm on the host (HA ladder rung 0)."
+  description = "Arm the host's EC2 status-check alarms (HA ladder rung 0): a system-check failure recovers the instance, an instance-check failure reboots it."
   type        = bool
   default     = true
 }
@@ -227,6 +227,20 @@ variable "alerts_topic_arn" {
       try(split(":", var.alerts_topic_arn)[3] == data.aws_region.current.region, false)
     )
     error_message = "alerts_topic_arn must be a concrete SNS topic ARN in this module's AWS region, without wildcards or a subscription suffix."
+  }
+}
+
+variable "health_alerts_topic_arn" {
+  description = "SNS topic ARN told when a fixed host's EC2 status-check alarms fire or clear. Empty means the alerts topic from alerts_topic_arn or alerts_email, when one is set. Unlike alerts_topic_arn, this input arms no memory alarm and grants the host no publish right. The topic must be in this module's AWS region; its policy must let CloudWatch alarms publish, and the caller manages it."
+  type        = string
+  default     = ""
+  nullable    = false
+  validation {
+    condition = var.health_alerts_topic_arn == "" || (
+      can(regex("^arn:aws(-[a-z]+)*:sns:[a-z]{2}(-[a-z]+)+-[0-9]+:[0-9]{12}:([A-Za-z0-9_-]{1,256}|[A-Za-z0-9_-]{1,251}\\.fifo)$", var.health_alerts_topic_arn)) &&
+      try(split(":", var.health_alerts_topic_arn)[3] == data.aws_region.current.region, false)
+    )
+    error_message = "health_alerts_topic_arn must be a concrete SNS topic ARN in this module's AWS region, without wildcards or a subscription suffix."
   }
 }
 

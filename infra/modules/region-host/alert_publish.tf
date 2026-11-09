@@ -2,6 +2,7 @@ locals {
   alerts_enabled           = var.alerts_topic_arn != "" || var.alerts_email != ""
   alerts_topic_arn         = var.alerts_topic_arn != "" ? var.alerts_topic_arn : one(aws_sns_topic.alerts[*].arn)
   alerts_actions           = local.alerts_enabled ? [local.alerts_topic_arn] : []
+  health_alerts_actions    = var.health_alerts_topic_arn != "" ? [var.health_alerts_topic_arn] : local.alerts_actions
   alert_publish_topic_arns = setunion(var.alert_publish_topic_arns, toset(local.alerts_actions))
 }
 
