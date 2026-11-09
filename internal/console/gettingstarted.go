@@ -81,7 +81,10 @@ type gettingStartedView struct {
 	CanCreate bool
 	IsOwner   bool
 	DomainApp string
-	Copy      gettingStartedCopy
+	// SecretsURL is the Environments settings of the app the domain step
+	// names, set only when that app is live; "" shows no link.
+	SecretsURL string
+	Copy       gettingStartedCopy
 }
 
 // buildGettingStarted returns the card, or nil when the person hid it or it
@@ -155,7 +158,8 @@ func (s *Server) fillGettingStarted(p *page, acct *Account, addr, role string, l
 	// The Show link outside the card reads the same filled-in copy.
 	p.GettingStartedCopy = gettingStartedCopyFor(approvedGettingStartedCopy, s.consoleName())
 	anyLive := len(live) > 0
-	view, complete := buildGettingStarted(marks, connected, anyLive, role, gsDomainApp(p.Apps, live), s.consoleName())
+	app, appLive := gsPickApp(p.Apps, live)
+	view, complete := buildGettingStarted(marks, connected, anyLive, role, app, s.consoleName())
 	if complete {
 		if s.gsBeforeCompleteHook != nil {
 			s.gsBeforeCompleteHook()
@@ -169,26 +173,30 @@ func (s *Server) fillGettingStarted(p *page, acct *Account, addr, role string, l
 		p.ShowGettingStarted = true
 		return
 	}
+	if view != nil && appLive {
+		view.SecretsURL = appSettingsURL(acct.Sqid, app, "environments")
+	}
 	p.GettingStarted = view
 	p.ShowGettingStarted = view == nil
 }
 
-// gsDomainApp is the app the domain link names: the first live app in the
+// gsPickApp is the app the domain link names: the first live app in the
 // page's order (starred, regular, temporary), else the first app, else "".
-func gsDomainApp(apps []appRow, live map[string]bool) string {
+// isLive says the app picked is live; the secrets link needs that.
+func gsPickApp(apps []appRow, live map[string]bool) (app string, isLive bool) {
 	starred, regular, temporary := partitionApps(apps)
 	first := ""
 	for _, rows := range [][]appRow{starred, regular, temporary} {
 		for _, r := range rows {
 			if live[r.App] {
-				return r.App
+				return r.App, true
 			}
 			if first == "" {
 				first = r.App
 			}
 		}
 	}
-	return first
+	return first, false
 }
 
 // gettingStartedCopyFor is c with {console} replaced by consoleName in

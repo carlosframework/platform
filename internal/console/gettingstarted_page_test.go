@@ -326,6 +326,66 @@ func TestGettingStartedDomainLinkFirstLiveApp(t *testing.T) {
 	}
 }
 
+// The secrets step links to the Environments settings of the same app the
+// domain step names: the first live app, not kass, which comes first but
+// has failed.
+func TestGettingStartedSecretsLinkFirstLiveApp(t *testing.T) {
+	fx := newConsoleFixture(t)
+	reg, err := registry.Open(fx.regPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Upsert(registry.Route{Host: "kass.carlosapp.dev", Kind: "instance", Status: "failed",
+		Version: "v1", App: "kass", Channel: "stable", Addr: "127.0.0.1:9001"}); err != nil {
+		t.Fatal(err)
+	}
+	reg.Close()
+	gsStaticSite(t, fx, "site")
+	cliToken(t, fx, "paul@keymail.dev", "code-gs-live-sec-cli")
+	paul, _ := signInAs(t, fx, "paul@keymail.dev", "code-gs-live-sec")
+	body := gsHome(t, fx, paul, "")
+	if got := gsRenderedState(body, "secrets"); got != "open" {
+		t.Fatalf("secrets = %q, want open", got)
+	}
+	card := gsCard(t, body)
+	want := appSettingsURL(fx.sqid, "site", "environments")
+	if !strings.Contains(card, `href="`+want+`"`) || strings.Contains(card, "/apps/kass/settings/environments") {
+		t.Fatalf("secrets link does not name the first live app %s:\n%s", want, card)
+	}
+	if !strings.Contains(card, approvedGettingStartedCopy.SecretsLink) {
+		t.Errorf("no secrets link text:\n%s", card)
+	}
+}
+
+// With no live app on the page's list the secrets step has no settings
+// link, while the domain step still names the first app. On the page the
+// step is muted until an app is live, so this drives the fill directly; the
+// second case is a live app the list does not show (the deploy step is
+// done, the secrets step open) and still no link.
+func TestGettingStartedSecretsNoLinkWithoutLiveApp(t *testing.T) {
+	fx := newConsoleFixture(t)
+	acct := fixtureAccount(fx)
+	apps := []appRow{{App: "idle"}}
+	for _, live := range []map[string]bool{{}, {"elsewhere": true}} {
+		var p page
+		p.Apps = apps
+		fx.srv.fillGettingStarted(&p, acct, "paul@keymail.dev", RoleOwner, live)
+		v := p.GettingStarted
+		if v == nil {
+			t.Fatalf("live %v: no card", live)
+		}
+		if v.SecretsURL != "" || v.DomainApp != "idle" {
+			t.Errorf("live %v: secrets URL %q, domain app %q", live, v.SecretsURL, v.DomainApp)
+		}
+	}
+	var p page
+	p.Apps = apps
+	fx.srv.fillGettingStarted(&p, acct, "paul@keymail.dev", RoleOwner, map[string]bool{"idle": true})
+	if want := appSettingsURL(fx.sqid, "idle", "environments"); p.GettingStarted == nil || p.GettingStarted.SecretsURL != want {
+		t.Errorf("live idle: view %+v, want secrets URL %q", p.GettingStarted, want)
+	}
+}
+
 // The card reads only the console database: rendering it costs no S3
 // request beyond what the page already makes.
 func TestGettingStartedNoS3(t *testing.T) {

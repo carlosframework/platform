@@ -184,11 +184,12 @@ func TestGettingStartedDomainAppOrder(t *testing.T) {
 		{map[string]bool{"t": true}, "t"},
 		{map[string]bool{"a": true, "b": true}, "a"},
 	} {
-		if got := gsDomainApp(apps, c.live); got != c.want {
-			t.Errorf("live %v: got %q want %q", c.live, got, c.want)
+		got, isLive := gsPickApp(apps, c.live)
+		if got != c.want || isLive != (c.live[c.want]) {
+			t.Errorf("live %v: got %q (live %v) want %q", c.live, got, isLive, c.want)
 		}
 	}
-	if got := gsDomainApp(nil, nil); got != "" {
+	if got, isLive := gsPickApp(nil, nil); got != "" || isLive {
 		t.Errorf("no apps: %q", got)
 	}
 }

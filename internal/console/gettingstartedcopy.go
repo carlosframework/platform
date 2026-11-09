@@ -6,10 +6,10 @@ package console
 type gettingStartedCopy struct {
 	Title, Hide, Show, Done, Skipped, MarkDone, Skip, Copy, Copied string
 
-	ConnectTitle, ConnectBody, ConnectPrompt, ConnectCLI string
-	DeployTitle, DeployBody, DeployPrompt, DeployCreate  string
-	SecretsTitle, SecretsBody, SecretsPrompt             string
-	DomainTitle, DomainBody, DomainCLI, DomainLink       string
+	ConnectTitle, ConnectBody, ConnectPrompt, ConnectCLI  string
+	DeployTitle, DeployBody, DeployPrompt, DeployCreate   string
+	SecretsTitle, SecretsBody, SecretsPrompt, SecretsLink string
+	DomainTitle, DomainBody, DomainCLI, DomainLink        string
 
 	SaveFailed string
 }
@@ -38,6 +38,7 @@ var approvedGettingStartedCopy = gettingStartedCopy{
 	SecretsTitle:  "Add your app's secrets",
 	SecretsBody:   "If your app needs API keys or passwords, give them to your agent, or set them yourself with carlos secrets set.",
 	SecretsPrompt: "Set the secrets my app needs on {console}",
+	SecretsLink:   "Set secrets in settings",
 
 	DomainTitle: "Use your own domain",
 	DomainBody:  "Point a domain you own at your app. Your agent can attach it with the carlos CLI.",

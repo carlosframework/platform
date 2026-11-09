@@ -13,6 +13,7 @@
 {{if .CLI}}<div class="gs-paste"><code id="gs-cli-{{.Key}}">{{.CLI}}</code><button class="btn-sm btn-secondary" type="button" data-copy-target="gs-cli-{{.Key}}" data-copy="{{$c.Copy}}" data-copied="{{$c.Copied}}" aria-live="polite" hidden>{{$c.Copy}}</button></div>{{end}}
 {{if or (and (eq .Key "deploy") $.GettingStarted.CanCreate) (eq .Key "secrets") (eq .Key "domain")}}<div class="gs-actions">
 {{if and (eq .Key "deploy") $.GettingStarted.CanCreate}}<a class="btn btn-sm btn-secondary" href="{{$.Nav}}/apps/new">{{$c.DeployCreate}}</a>{{end}}
+{{if and (eq .Key "secrets") $.GettingStarted.SecretsURL}}<a class="btn btn-sm btn-secondary" href="{{$.GettingStarted.SecretsURL}}">{{$c.SecretsLink}}</a>{{end}}
 {{if and (eq .Key "domain") $.GettingStarted.IsOwner $.GettingStarted.DomainApp}}<a class="btn btn-sm btn-secondary" href="{{$.Base}}/apps/{{$.GettingStarted.DomainApp}}/settings/domains">{{$c.DomainLink}}</a>{{end}}
 {{if or (eq .Key "secrets") (eq .Key "domain")}}<form method="post" action="{{$.Base}}/getting-started/done"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="step" value="{{.Key}}"><button class="btn-sm" type="submit">{{$c.MarkDone}}</button></form>
 <form method="post" action="{{$.Base}}/getting-started/skip"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="step" value="{{.Key}}"><button class="btn-sm btn-secondary" type="submit">{{$c.Skip}}</button></form>{{end}}
