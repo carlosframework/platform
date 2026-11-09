@@ -593,8 +593,16 @@ resource "aws_instance" "host" {
   # plan in tito's deployment wanted to destroy the production box.
   # AMI updates are explicit-replace territory:
   # `tofu apply -replace=module.<host>.aws_instance.host` when intended.
+  #
+  # user_data likewise: it runs only at first boot, and with
+  # user_data_replace_on_change = false an edit to it on a live box only
+  # buys a stop/start (downtime) while changing nothing the box does. Seen
+  # 2026-11-09: a host-init edit in the flagship root made every targeted
+  # plan that touched the hosts stop and start all four boxes. A new box
+  # still boots with the current script; to rebuild a live box from it,
+  # replace the box explicitly as above.
   lifecycle {
-    ignore_changes = [ami]
+    ignore_changes = [ami, user_data]
   }
 }
 
