@@ -304,7 +304,7 @@ func leaseError(err error) error {
 		if retry < time.Second {
 			retry = time.Second
 		}
-		return &errLeaseHeld{holder: he.Owner, retryAfter: retry}
+		return &errLeaseHeld{holder: he.Owner, retryAfter: retry, gen: he.Generation}
 	}
 	var re *lease.RefusedError
 	if errors.As(err, &re) {

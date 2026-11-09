@@ -225,6 +225,8 @@ func (a *Service) dutyInput(ctx context.Context, rt registry.Route) (DutyInput, 
 	a.mu.Lock()
 	i.LocalDenied = a.shuttingDown || a.fences[rt.Host] != 0 || a.disabled(rt)
 	a.mu.Unlock()
+	// A draining box starts no duty and adopts nothing (§25.4 step 1).
+	i.LocalDenied = i.LocalDenied || a.IsDraining()
 	i.LocalDenied = i.LocalDenied || rt.Replica || rt.Tunnel != "" || rt.ImportGate != "" || (rt.Status != "" && rt.Status != "ready")
 	a.duties.mu.Lock()
 	view := a.duties.view

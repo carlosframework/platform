@@ -11,6 +11,16 @@ variable "group_operator_session_document_arn" {
   }
 }
 
+variable "group_operator_lock_prefix" {
+  description = "The region's CARLOS_HIBERNATE_PREFIX, under which each host's lock.json lives. The attended operator may list and read only those locks (region HA planned handovers)."
+  type        = string
+  default     = "instances"
+  validation {
+    condition     = can(regex("^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$", var.group_operator_lock_prefix)) && !contains(split("/", var.group_operator_lock_prefix), "..")
+    error_message = "group_operator_lock_prefix must be a non-empty relative S3 prefix without a leading or trailing slash or a .. segment."
+  }
+}
+
 locals {
   group_operator_ssm_arn = local.group_enabled ? "arn:${data.aws_partition.current[0].partition}:ssm:${data.aws_region.current.region}:" : ""
   group_operator_document = local.group_enabled ? coalesce(
@@ -39,9 +49,23 @@ output "group_operator_policy_json" {
         } }
       },
       {
+        # Planned handovers (region HA section 25.6): replace and remove
+        # terminate the drained Standby member in this group only. The tool's
+        # adapter never decrements desired here (H4).
+        Sid      = "GroupTerminateDrainedMember"
+        Effect   = "Allow"
+        Action   = ["autoscaling:TerminateInstanceInAutoScalingGroup"]
+        Resource = aws_autoscaling_group.group[0].arn
+        Condition = { StringEquals = {
+          "aws:ResourceTag/carlos:deployment" = var.group_config.deployment
+          "aws:ResourceTag/carlos:region"     = var.group_config.region
+        } }
+      },
+      {
         Sid    = "ObserveMaintenance"
         Effect = "Allow"
-        Action = ["autoscaling:DescribeAutoScalingGroups", "autoscaling:DescribeAutoScalingInstances", "autoscaling:DescribeLifecycleHooks", "autoscaling:DescribeScalingActivities", "elasticloadbalancing:DescribeTargetHealth", "ec2:DescribeInstances", "ssm:DescribeInstanceInformation"]
+        # DescribeLaunchTemplateVersions reads the pinned release for the floor.
+        Action = ["autoscaling:DescribeAutoScalingGroups", "autoscaling:DescribeAutoScalingInstances", "autoscaling:DescribeLifecycleHooks", "autoscaling:DescribeScalingActivities", "elasticloadbalancing:DescribeTargetHealth", "ec2:DescribeInstances", "ec2:DescribeLaunchTemplateVersions", "ssm:DescribeInstanceInformation"]
         # These describe actions do not support resource scoping. Only they
         # receive Resource "*"; requests still stay in the group's AWS region.
         Resource  = "*"
@@ -84,6 +108,37 @@ output "group_operator_policy_json" {
         Effect   = "Allow"
         Action   = ["s3:GetObject"]
         Resource = "${var.deployment_bucket_arn}/control/edges/*"
+      },
+      {
+        # The floor (section 25.9) lists every edges file. Only that prefix.
+        Sid       = "ListMemberEdges"
+        Effect    = "Allow"
+        Action    = ["s3:ListBucket"]
+        Resource  = var.deployment_bucket_arn
+        Condition = { StringEquals = { "s3:prefix" = "control/edges/" } }
+      },
+      {
+        # The H5 lock sweep, first: the hosts under the prefix, one level
+        # only (the delimiter), never every key beneath it.
+        Sid       = "ListRegionLockHosts"
+        Effect    = "Allow"
+        Action    = ["s3:ListBucket"]
+        Resource  = var.data_bucket_arn
+        Condition = { StringEquals = { "s3:prefix" = "${var.group_operator_lock_prefix}/", "s3:delimiter" = "/" } }
+      },
+      {
+        # Then each host's exact lock.json key; reads only lock.json objects.
+        Sid       = "ListRegionLocks"
+        Effect    = "Allow"
+        Action    = ["s3:ListBucket"]
+        Resource  = var.data_bucket_arn
+        Condition = { StringLike = { "s3:prefix" = "${var.group_operator_lock_prefix}/*/lock.json" } }
+      },
+      {
+        Sid      = "ReadRegionLocks"
+        Effect   = "Allow"
+        Action   = ["s3:GetObject"]
+        Resource = "${var.data_bucket_arn}/${var.group_operator_lock_prefix}/*/lock.json"
       },
       {
         # StartSession, gated by the group tag and approved document, creates

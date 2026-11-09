@@ -49,6 +49,13 @@ type holderCache struct {
 	order   list.List                // oldest set at the front
 	flights map[string]*holderFlight // host -> the lock read in flight
 	seq     uint64                   // the last generation handed out
+	// drained is every ref whose drained publication this cache has seen
+	// (dropRef) and no later publication has cleared (allowRef). No entry
+	// naming one is installed, from any path, and a read that names one is
+	// not used: §25.4 step 4's acknowledgement retires every hint naming
+	// the drained box, including those still in flight (branch review r1,
+	// Astra B1.2). Draining boxes are not in it: they stay reachable.
+	drained map[string]bool
 }
 
 type holderEntry struct {
@@ -190,10 +197,55 @@ func (c *holderCache) drop(host string) {
 	}
 }
 
-// putLocked sets host's entry under a new generation.
-func (c *holderCache) putLocked(host, ref string, suspect bool, ttl time.Duration) {
+// dropRef forgets every entry naming ref, suspect or not, and refuses ref
+// from now until allowRef (§25.4 step 4: ref published drained): no path
+// installs an entry naming it, and a lock read in flight, which may have
+// read ref's old lease before the drop (a discovery on an empty cache
+// included), is not cached or used if it names ref. Negative entries and
+// entries naming other boxes stand. A scan, run once per drained
+// publication, before the publication's acknowledgement.
+func (c *holderCache) dropRef(ref string) {
+	if ref == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.drained == nil {
+		c.drained = map[string]bool{}
+	}
+	c.drained[ref] = true
+	for _, el := range c.holders {
+		if el.Value.(*holderEntry).ref == ref {
+			c.removeLocked(el)
+		}
+	}
+	for _, f := range c.flights {
+		if f.suspect == ref {
+			f.stale = true
+		}
+	}
+}
+
+// allowRef ends dropRef's refusal of ref: a later publication of ref's
+// edges file no longer says drained.
+func (c *holderCache) allowRef(ref string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.drained, ref)
+}
+
+// putLocked sets host's entry under a new generation and returns it. An
+// entry naming a drained ref is not set: host's entry is removed instead,
+// and putLocked returns nil.
+func (c *holderCache) putLocked(host, ref string, suspect bool, ttl time.Duration) *holderEntry {
 	if f := c.flights[host]; f != nil {
 		f.stale = true
+	}
+	if ref != "" && c.drained[ref] {
+		if el := c.holders[host]; el != nil {
+			c.removeLocked(el)
+		}
+		return nil
 	}
 	if c.holders == nil {
 		c.holders = map[string]*list.Element{}
@@ -212,12 +264,14 @@ func (c *holderCache) putLocked(host, ref string, suspect bool, ttl time.Duratio
 		e.rechecked = false
 		e.kind = edge.Holder
 		c.order.MoveToBack(el)
-		return
+		return e
 	}
 	for len(c.holders) >= holderCacheMax {
 		c.removeLocked(c.order.Front())
 	}
-	c.holders[host] = c.order.PushBack(&holderEntry{host: host, ref: ref, suspect: suspect, expires: expires, gen: c.seq})
+	e := &holderEntry{host: host, ref: ref, suspect: suspect, expires: expires, gen: c.seq}
+	c.holders[host] = c.order.PushBack(e)
+	return e
 }
 
 func (c *holderCache) removeLocked(el *list.Element) {
@@ -346,35 +400,47 @@ func (c *holderCache) runRead(host string, f *holderFlight, read func() holderRe
 	delete(c.flights, host)
 	switch {
 	case f.stale:
+	case r.Err == nil && r.Ref != "" && c.drained[r.Ref]:
+		// The read began before ref's drained publication was folded here
+		// and read its old lease: neither cached nor used. Its callers
+		// look again (Astra B1.2).
+		f.stale = true
+		if el := c.holders[host]; el != nil && el.Value.(*holderEntry).ref == r.Ref {
+			c.removeLocked(el)
+		}
 	case f.silent && (r.Err != nil || r.View == nil):
 		// An unreadable lock supplies no new evidence about the holder.
 		if c.clock().Before(f.fallbackUntil) {
-			c.putLocked(host, f.suspect, false, f.fallbackUntil.Sub(c.clock()))
-			c.holders[host].Value.(*holderEntry).silentUntil = f.until
-			f.cached = true
+			if e := c.putLocked(host, f.suspect, false, f.fallbackUntil.Sub(c.clock())); e != nil {
+				e.silentUntil = f.until
+				f.cached = true
+			}
 		} else if el := c.holders[host]; el != nil {
 			c.removeLocked(el)
 		}
 	case !f.silent && !f.until.IsZero() && !(r.Err == nil && r.View != nil && (r.View.Absent || r.View.Lock.Release != nil)):
 		// N-HA15: only a release or absence ends backoff early. Keep the
 		// original deadline, including on read errors and live owners.
-		c.putLocked(host, f.suspect, true, f.until.Sub(c.clock()))
-		c.holders[host].Value.(*holderEntry).rechecked = true
+		if e := c.putLocked(host, f.suspect, true, f.until.Sub(c.clock())); e != nil {
+			e.rechecked = true
+		}
 		f.refuse = true
 	case r.Err == nil && r.View != nil:
 		ttl := holderNegativeTTL
 		if r.Ref != "" {
 			ttl = holderPositiveTTL
 		}
-		c.putLocked(host, r.Ref, false, ttl)
-		c.holders[host].Value.(*holderEntry).view = r.View
-		if f.silent && r.Ref == f.suspect {
-			c.holders[host].Value.(*holderEntry).silentUntil = f.until
+		if e := c.putLocked(host, r.Ref, false, ttl); e != nil {
+			e.view = r.View
+			if f.silent && r.Ref == f.suspect {
+				e.silentUntil = f.until
+			}
 		}
 		f.cached = true
 	case f.suspect != "":
-		c.putLocked(host, f.suspect, true, holderSuspectTTL)
-		c.holders[host].Value.(*holderEntry).rechecked = true
+		if e := c.putLocked(host, f.suspect, true, holderSuspectTTL); e != nil {
+			e.rechecked = true
+		}
 		f.refuse = true
 	}
 	f.ref, f.view = r.Ref, r.View

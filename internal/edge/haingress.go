@@ -123,6 +123,13 @@ func (e *Edge) routeHAIngress(w http.ResponseWriter, r *http.Request, host strin
 	if local && e.localPoolEligible(rt) && e.localPoolEligible(up.route) && up.route.Host == rt.Host && up.route.Account == rt.Account && up.route.App == rt.App && up.route.Pool == rt.Pool && up.route.Incarnation == rt.Incarnation && up.route.ServingSeq == rt.ServingSeq && up.route.HA {
 		return false
 	}
+	// The handover decision (handover.go), on the primary route chosen
+	// above. This path never serves here, so a ticket ends at once.
+	_, door := doorCallerFrom(r.Context())
+	r, answered := e.moveGate(w, r, host, rt, false, !door && !fromTunnel(r.Context()))
+	if answered {
+		return true
+	}
 	return e.frontForwardHAIngress(w, r, host, rt)
 }
 

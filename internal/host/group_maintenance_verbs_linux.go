@@ -174,9 +174,9 @@ func maintenanceEdgeProcess(ctx context.Context) (int, string, error) {
 	if err := cmd.Run(); err != nil {
 		return 0, "", err
 	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(out.body)))
-	if err != nil || pid <= 0 {
-		return 0, "", errors.New("edge MainPID unavailable")
+	pid, err := maintenanceMainPID(out.body)
+	if err != nil {
+		return 0, "", err
 	}
 	f, err := os.Open("/proc/" + strconv.Itoa(pid) + "/stat")
 	if err != nil {

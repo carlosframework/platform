@@ -89,8 +89,8 @@ var dbReadsNudge = make(chan struct{}, 1)
 // dbReadsDraining is the draining flag this box last published in its edges
 // file, which the edges loop stores on every pass. The agent reads the same
 // value the console's evidence rule reads, so the two never disagree (spec
-// §7.1). Nothing on main sets an edges file's Draining yet (region HA's
-// placer will); until then it is false.
+// §7.1). A planned handover's drain sets it (region HA §25.4 step 1,
+// hadrainstate.go); otherwise it is false.
 var dbReadsDraining atomic.Bool
 
 func nudgeDBReads() {

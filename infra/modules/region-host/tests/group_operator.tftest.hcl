@@ -132,9 +132,19 @@ run "operator_policy" {
           } }
         },
         {
+          Sid      = "GroupTerminateDrainedMember"
+          Effect   = "Allow"
+          Action   = ["autoscaling:TerminateInstanceInAutoScalingGroup"]
+          Resource = aws_autoscaling_group.group[0].arn
+          Condition = { StringEquals = {
+            "aws:ResourceTag/carlos:deployment" = "dev"
+            "aws:ResourceTag/carlos:region"     = "ie"
+          } }
+        },
+        {
           Sid       = "ObserveMaintenance"
           Effect    = "Allow"
-          Action    = ["autoscaling:DescribeAutoScalingGroups", "autoscaling:DescribeAutoScalingInstances", "autoscaling:DescribeLifecycleHooks", "autoscaling:DescribeScalingActivities", "elasticloadbalancing:DescribeTargetHealth", "ec2:DescribeInstances", "ssm:DescribeInstanceInformation"]
+          Action    = ["autoscaling:DescribeAutoScalingGroups", "autoscaling:DescribeAutoScalingInstances", "autoscaling:DescribeLifecycleHooks", "autoscaling:DescribeScalingActivities", "elasticloadbalancing:DescribeTargetHealth", "ec2:DescribeInstances", "ec2:DescribeLaunchTemplateVersions", "ssm:DescribeInstanceInformation"]
           Resource  = "*"
           Condition = { StringEquals = { "aws:RequestedRegion" = "eu-west-1" } }
         },
@@ -168,6 +178,33 @@ run "operator_policy" {
           Resource = "arn:aws:s3:::carlos-dev-platform/control/edges/*"
         },
         {
+          Sid       = "ListMemberEdges"
+          Effect    = "Allow"
+          Action    = ["s3:ListBucket"]
+          Resource  = "arn:aws:s3:::carlos-dev-platform"
+          Condition = { StringEquals = { "s3:prefix" = "control/edges/" } }
+        },
+        {
+          Sid       = "ListRegionLockHosts"
+          Effect    = "Allow"
+          Action    = ["s3:ListBucket"]
+          Resource  = "arn:aws:s3:::carlos-dev-ie"
+          Condition = { StringEquals = { "s3:prefix" = "instances/", "s3:delimiter" = "/" } }
+        },
+        {
+          Sid       = "ListRegionLocks"
+          Effect    = "Allow"
+          Action    = ["s3:ListBucket"]
+          Resource  = "arn:aws:s3:::carlos-dev-ie"
+          Condition = { StringLike = { "s3:prefix" = "instances/*/lock.json" } }
+        },
+        {
+          Sid      = "ReadRegionLocks"
+          Effect   = "Allow"
+          Action   = ["s3:GetObject"]
+          Resource = "arn:aws:s3:::carlos-dev-ie/instances/*/lock.json"
+        },
+        {
           Sid      = "OwnSessionDataChannel"
           Effect   = "Allow"
           Action   = ["ssmmessages:OpenDataChannel"]
@@ -179,17 +216,65 @@ run "operator_policy" {
   }
   assert {
     condition = !anytrue([for s in jsondecode(output.group_operator_policy_json).Statement :
-      anytrue([for a in s.Action : contains(["autoscaling:CompleteLifecycleAction", "ec2:TerminateInstances", "autoscaling:TerminateInstanceInAutoScalingGroup", "autoscaling:SetDesiredCapacity", "autoscaling:SetInstanceHealth", "ssm:SendCommand"], a) || startswith(a, "ssm:GetParameter")])
+      anytrue([for a in s.Action : contains(["autoscaling:CompleteLifecycleAction", "ec2:TerminateInstances", "autoscaling:SetDesiredCapacity", "autoscaling:SetInstanceHealth", "ssm:SendCommand", "s3:PutObject", "s3:DeleteObject"], a) || startswith(a, "ssm:GetParameter")])
     ])
-    error_message = "the roll policy must not grant lifecycle completion, termination, direct capacity or health changes, Run Command or parameter reads"
+    error_message = "the roll policy must not grant lifecycle completion, EC2 termination, direct capacity or health changes, Run Command, S3 writes or parameter reads"
   }
+  assert {
+    # Group termination is scoped to this group's ARN, with its tags, in one statement.
+    condition = alltrue([for s in jsondecode(output.group_operator_policy_json).Statement :
+      !contains(s.Action, "autoscaling:TerminateInstanceInAutoScalingGroup") || (
+        s.Action == ["autoscaling:TerminateInstanceInAutoScalingGroup"] &&
+        s.Resource == aws_autoscaling_group.group[0].arn && length(s.Condition.StringEquals) == 2)
+    ]) && length([for s in jsondecode(output.group_operator_policy_json).Statement : s if contains(s.Action, "autoscaling:TerminateInstanceInAutoScalingGroup")]) == 1
+    error_message = "termination in the group must be granted once, on this group's ARN only, with the deployment and region tag conditions"
+  }
+  assert {
+    # Every S3 grant names an exact prefix or lock.json keys; no bucket-wide list or read.
+    condition = alltrue([for s in jsondecode(output.group_operator_policy_json).Statement :
+      s.Action != ["s3:ListBucket"] || can(s.Condition.StringEquals["s3:prefix"]) || can(s.Condition.StringLike["s3:prefix"])
+    ]) && alltrue([for s in jsondecode(output.group_operator_policy_json).Statement :
+      s.Action != ["s3:GetObject"] || endswith(s.Resource, "/control/edges/*") || endswith(s.Resource, "/*/lock.json")
+    ])
+    error_message = "S3 list grants must carry a prefix condition and reads must be limited to edges files and lock.json keys"
+  }
+  assert {
+    # A list of the bare lock prefix needs the delimiter: one level of host
+    # names, never every key beneath the prefix (branch review r1, Fable B1.3).
+    condition = alltrue([for s in jsondecode(output.group_operator_policy_json).Statement :
+      s.Action != ["s3:ListBucket"] || !can(s.Condition.StringLike["s3:prefix"]) ||
+      alltrue([for p in flatten([s.Condition.StringLike["s3:prefix"]]) : endswith(p, "/lock.json")])
+    ])
+    error_message = "a lock prefix list without the delimiter must name lock.json keys only"
+  }
+}
+
+run "custom_lock_prefix" {
+  command = plan
+  variables { group_operator_lock_prefix = "shop/instances" }
+  assert {
+    condition     = [for s in jsondecode(output.group_operator_policy_json).Statement : s.Resource if s.Sid == "ReadRegionLocks"] == ["arn:aws:s3:::carlos-dev-ie/shop/instances/*/lock.json"]
+    error_message = "the lock read must follow the configured prefix"
+  }
+}
+
+run "invalid_lock_prefix" {
+  command = plan
+  variables { group_operator_lock_prefix = "instances/" }
+  expect_failures = [var.group_operator_lock_prefix]
+}
+
+run "invalid_lock_prefix_dotdot" {
+  command = plan
+  variables { group_operator_lock_prefix = "a/../b" }
+  expect_failures = [var.group_operator_lock_prefix]
 }
 
 run "custom_session_document" {
   command = plan
   variables { group_operator_session_document_arn = "arn:aws:ssm:eu-west-1:123456789012:document/shop-maintenance" }
   assert {
-    condition     = jsondecode(output.group_operator_policy_json).Statement[3].Resource == var.group_operator_session_document_arn
+    condition     = [for s in jsondecode(output.group_operator_policy_json).Statement : s.Resource if s.Sid == "ApprovedSessionDocument"] == [var.group_operator_session_document_arn]
     error_message = "only the configured session document may be authorized"
   }
 }

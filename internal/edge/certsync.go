@@ -591,6 +591,7 @@ func (e *Edge) newCertMirror(local autocert.Cache) *certMirror {
 		return nil
 	}
 	m := newCertMirror(e.staticStore, local)
+	e.certs.Store(m)
 	m.health = e.lbHealth
 	m.watch = e.changeWatch
 	m.gated = func() bool {

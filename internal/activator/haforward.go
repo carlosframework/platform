@@ -201,6 +201,10 @@ func (a *Service) decideForward(rt registry.Route, r holderLockReader, resolved 
 	if snapshot != nil {
 		s = snapshot()
 	}
+	// A draining box places nothing on itself (§25.4 step 1), from the
+	// moment it starts, before its own published file folds back here:
+	// the same local denial that file's draining field gives.
+	s.LocalDenied = s.LocalDenied || a.IsDraining()
 	now := a.holders.clock()
 	// Decide and reserve against the same peer state. A concurrent failure
 	// cannot turn a selected peer suspect between the rule and admission.
@@ -260,6 +264,13 @@ func otherHolder(v hafresh.View, self hafresh.Self, now time.Time) string {
 // entry: that box is the holder.
 func (a *Service) NoteForward(host string, res edge.ForwardResult) {
 	if res.Outcome == edge.ForwardCanceled {
+		return
+	}
+	// §25.5 "Silence": a held hop is silent by design, so silence from a
+	// box in the drain state costs no lock re-read and no placement
+	// suspicion. Every other outcome from it, and silence from any other
+	// box, goes on as before.
+	if res.Outcome == edge.ForwardSilent && a.peerDraining(res.Ref) {
 		return
 	}
 	self, _ := boxSelfRef(a.backend)

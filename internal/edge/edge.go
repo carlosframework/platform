@@ -373,6 +373,18 @@ type Edge struct {
 	// an inbound hop. Atomic because it is armed in RunWithActivatorReady after
 	// construction, and read on the request path while that is happening.
 	homes atomic.Pointer[homeMap]
+	// peerDrained is the hook a fold runs when it first sees a peer's file
+	// say ha_drained (hadrain.go, SetPeerDrainedHook).
+	peerDrained atomic.Pointer[func(string)]
+	// peerUndrained is the hook a fold runs when a peer it noted drained
+	// no longer says so (SetPeerUndrainedHook).
+	peerUndrained atomic.Pointer[func(string)]
+	// conns is the planned-handover connection drain (hadrainconns.go,
+	// region HA §25.4 step 4): every request ServeHTTP serves, counted.
+	conns connDrain
+	// certs is the certificate mirror newCertMirror built, which control
+	// requests choose their TLS name from (hadrain.go).
+	certs atomic.Pointer[certMirror]
 	// backhaulTransports caches the outbound TLS transport of each backhaul
 	// target, keyed by the home box's EIP — see backhaulTransport. Bounded by
 	// the number of BOXES in the deployment, never by hostnames: a catch-all
@@ -380,7 +392,10 @@ type Edge struct {
 	// backhaul target, and keying per host would let a stranger's stream of
 	// invented hostnames grow this map without limit.
 	backhaulTransports sync.Map
-	backhaulHolders    backhaulHolderCache
+	// takeTransports is the take requests' own transports, per dial
+	// address (hatake.go).
+	takeTransports  sync.Map
+	backhaulHolders backhaulHolderCache
 	// forwardTransports is the same for region HA forwards (forwardha.go),
 	// keyed by the holder's dial address: their own cache, with their own
 	// 2 s connect bound, so backhaulTo's transports never change.
@@ -1963,6 +1978,23 @@ func firstSegmentClean(p string) string {
 }
 
 func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// The planned-handover control paths (hadrain.go, region HA §25.7) are
+	// reserved on every ingress and answered first: a client's request for
+	// either is refused here and never forwarded or handed to an app.
+	if haControlPath(r.URL.Path) {
+		e.serveHAControl(w, r)
+		return
+	}
+	// Counted for the drain's connection drain (§25.4 step 4): a request in
+	// flight here is one the drain waits for, and ends at its bound.
+	// After the drain's final barrier a new request is refused at once
+	// through the bounded exit, with today's answer: never forwarded.
+	r, untrack, admitted := e.conns.track(w, r)
+	if !admitted {
+		handoverExit(w, r, answerHolderUnreachable)
+		return
+	}
+	defer untrack()
 	if e.handleDemoRequest(w, r, true) {
 		return
 	}
@@ -2072,6 +2104,15 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r.Header.Del(assetExpiresHeader)
 	if !hopped {
 		r.Header.Del(assetFillHeader)
+	}
+	// The replay mark (handover.go, region HA §25.5) is the platform's: read
+	// once, here, from a verified hop only, and removed from every request,
+	// so no client can set it and no app ever sees it.
+	if r.Header.Get(ReplayableHeader) != "" {
+		if hopped && r.Header.Get(ReplayableHeader) == "1" {
+			r = r.WithContext(context.WithValue(r.Context(), replayableKey{}, true))
+		}
+		r.Header.Del(ReplayableHeader)
 	}
 	// The tunnel's upgrade marker (tunnelclient.UpgradeHeader, #471 §4.4)
 	// is this hub's to send, and only on a stream its upgrade branch
@@ -2219,8 +2260,22 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// which a forward never needs, and before the login POST reads the body
 	// (the hop proxies it). A verified hop, a door call and a tunnel
 	// delivery are never forwarded; nor is a regional name.
+	// The handover decision (handover.go, region HA H1 as ruled): for an HA
+	// route this box serves, right before the front forward and every
+	// per-request step below. A host that is not moving here goes on as
+	// today, carrying its admission ticket while it is in this handler.
+	if up.route.HA && up.hibernating {
+		var answered bool
+		if r, answered = e.moveGate(w, r, host, up.route, true, up.regional == regionalNone && !isDoor && !fromTunnel(r.Context())); answered {
+			return
+		}
+		defer ReleaseMoveTicket(r)
+	}
 	if e.frontForwardHA(w, r, host, up, hopped, isDoor) {
 		return
+	}
+	if movePauseHook != nil && up.route.HA {
+		movePauseHook("local", up.route.Host)
 	}
 
 	// Edge-held streams: classification (spec 2026-10-28 §3.1, §3.8 step
@@ -2578,6 +2633,10 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			defer release()
 			w = &slotWriter{ResponseWriter: w, release: release}
 		}
+		// An open held stream is not in-flight work for the instance: its
+		// legs are admitted on their own (AdmitHeldLeg), so its admission
+		// ticket ends here.
+		ReleaseMoveTicket(r)
 		// The page diagnostics (pagerecord.go), as at the LRU point.
 		w = e.pageDiagnostics(r, host, up).wrap(w)
 		e.serveHeld(w, r, up.route, up.proxy)
@@ -4305,7 +4364,7 @@ func (e *Edge) backhaulTo(w http.ResponseWriter, r *http.Request, host, eip, box
 		return false
 	}
 	eip, box = e.backhaulTarget(host, eip, box, owner)
-	e.backhaulAttempt(w, r, host, eip, box, key, owner, true)
+	e.backhaulAttempt(w, withForwardAttempts(r), host, eip, box, key, owner, nil)
 	return true
 }
 
@@ -4900,6 +4959,7 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 	if err != nil {
 		log.Fatal(err)
 	}
+	e.conns.serve(httpsSrv, httpSrv)
 	log.Print(listenersLine(httpLn, *httpAddr, httpsLn, *httpsAddr))
 
 	// :80 serves the ACME HTTP-01 challenge and redirects everything else.

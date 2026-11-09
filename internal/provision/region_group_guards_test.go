@@ -210,3 +210,21 @@ func TestRegionGroupPythonGuards(t *testing.T) {
 	}
 	t.Logf("%s", output)
 }
+
+// TestRegionGroupHeldPythonGuards runs the planned-handover witnesses of
+// the roll tool (region HA §25: drain, replace, remove, return refusal,
+// cancel-drain) and the operator document's, a few minutes in all
+// (branch review r2, Fable B2.2).
+func TestRegionGroupHeldPythonGuards(t *testing.T) {
+	python := groupGuardBinary(t, "python3")
+	cmd := exec.Command(python, "-B", "-m", "unittest", "scripts.region_group_held_test", "scripts.region_group_document_test")
+	cmd.Dir = "../.."
+	// The witnesses keep their state under $TMPDIR (else ~/.cache, which a
+	// CI runner may mount read-only): give them the test's own directory.
+	cmd.Env = append(os.Environ(), "TMPDIR="+t.TempDir())
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("region group held Python guards: %v\n%s", err, output)
+	}
+	t.Logf("%s", output)
+}

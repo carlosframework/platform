@@ -125,14 +125,20 @@ const holderHeader = "X-Carlos-Holder"
 // which is when httputil.ReverseProxy has filled resp.Trailer and before it
 // copies it out (stripAssetTrailers' arrangement). A 101 keeps its body: it
 // is the raw connection, and carries no trailers.
+//
+// X-Carlos-Handover (HandoverHeader) is the platform's too, and is removed
+// beside it in the same places.
 func stripAppHolder(resp *http.Response) {
 	resp.Header.Del(holderHeader)
+	resp.Header.Del(HandoverHeader)
 	resp.Trailer.Del(holderHeader)
+	resp.Trailer.Del(HandoverHeader)
 	if resp.StatusCode == http.StatusSwitchingProtocols || resp.Body == nil {
 		return
 	}
 	resp.Body = &trailerCookieBody{ReadCloser: resp.Body, close: func() {
 		resp.Trailer.Del(holderHeader)
+		resp.Trailer.Del(HandoverHeader)
 	}}
 }
 
@@ -225,7 +231,12 @@ func (e *Edge) frontForwardHA(w http.ResponseWriter, r *http.Request, host strin
 	if d.Ref == "" {
 		return false
 	}
-	res := e.forwardHAAndNote(w, r, host, up.route, fw, d)
+	res, here := e.forwardHAFollow(w, r, host, up.route, fw, d)
+	if here && e.localPoolEligible(up.route) {
+		// A handover answer named this box: served here, through the
+		// ordinary local path, which spends no attempt.
+		return false
+	}
 	if res.Outcome == ForwardNotInView && !e.localPoolEligible(up.route) {
 		HAUnavailableResponse(w, r)
 		return true
@@ -237,7 +248,68 @@ func (e *Edge) frontForwardHA(w http.ResponseWriter, r *http.Request, host strin
 	return res.Outcome != ForwardNotInView
 }
 
+// forwardHAAndNote is forwardHAFollow for a caller that cannot serve here:
+// a handover answer naming this box is reported as ForwardNotInView, and
+// the caller gives today's answer for that.
 func (e *Edge) forwardHAAndNote(w http.ResponseWriter, r *http.Request, host string, rt registry.Route, fw HAForwarder, d ForwardDecision) ForwardResult {
+	res, _ := e.forwardHAFollow(w, r, host, rt, fw, d)
+	return res
+}
+
+// forwardHAStreaming is forwardHAAndNote with the body streamed as today,
+// never copied, marked or replayed: the draining box's release of a
+// client's request to the confirmed holder (§25.5 "Release"), whose
+// every exit must answer without waiting for a body (R3.3).
+func (e *Edge) forwardHAStreaming(w http.ResponseWriter, r *http.Request, host string, rt registry.Route, fw HAForwarder, d ForwardDecision) ForwardResult {
+	return e.forwardHANoted(w, withForwardAttempts(r), host, rt, fw, d, &forwardAttempt{rt: rt, stream: true})
+}
+
+// forwardAttempt is one forward's share of a request's attempts (replay.go):
+// the route its handover ref is checked against, the request whose body
+// is restored once copied (orig, for local service), the whole copy, and
+// the next attempt a handover answer asked for.
+type forwardAttempt struct {
+	rt    registry.Route
+	orig  *http.Request
+	whole *wholeBody
+	next  *handoverNext
+	// stream: the body is never copied (forwardHAStreaming).
+	stream bool
+}
+
+// handoverNext is where a first attempt's handover answer sends the
+// request: the box ref, dialled at dial, or this box (here).
+type handoverNext struct {
+	ref, dial string
+	here      bool
+}
+
+// forwardHAFollow forwards r to d.Ref and tells the activator how it went,
+// as forwardHAAndNote always has, and follows a handover answer to the
+// first attempt (region HA §25.5 "Release", H2, H3): the body was copied
+// whole before that attempt and the attempt was marked replayable, the
+// answer's ref is in view and passes name authority, and the copy goes
+// there as the second and last attempt, unmarked. here is true when the
+// ref named this box: nothing more was sent, r's body is the copy again,
+// and the result is ForwardNotInView, so the caller serves r here or gives
+// today's answer.
+func (e *Edge) forwardHAFollow(w http.ResponseWriter, r *http.Request, host string, rt registry.Route, fw HAForwarder, d ForwardDecision) (ForwardResult, bool) {
+	at := &forwardAttempt{rt: rt, orig: r}
+	r = withForwardAttempts(r)
+	res := e.forwardHANoted(w, r, host, rt, fw, d, at)
+	next := at.next
+	if next == nil {
+		return res, false
+	}
+	if next.here {
+		return ForwardResult{Outcome: ForwardNotInView, Ref: next.ref, Gen: d.Gen, Kind: d.Kind, PeerGen: d.PeerGen}, true
+	}
+	e.logThrottled("forward-handover "+next.ref, fmt.Sprintf("forward %s: %s handed the request over to %s; sending it there", host, d.Ref, next.ref))
+	second := &forwardAttempt{rt: rt, orig: at.orig, whole: at.whole}
+	return e.forwardHANoted(w, r, host, rt, fw, ForwardDecision{Ref: next.ref, Kind: Holder}, second), false
+}
+
+func (e *Edge) forwardHANoted(w http.ResponseWriter, r *http.Request, host string, rt registry.Route, fw HAForwarder, d ForwardDecision, at *forwardAttempt) ForwardResult {
 	var observation *forwardDialObservation
 	if d.Kind != Holder {
 		observation = &forwardDialObservation{report: func() {
@@ -247,7 +319,7 @@ func (e *Edge) forwardHAAndNote(w http.ResponseWriter, r *http.Request, host str
 	}
 	res := e.forwardHAObserved(w, r, host, d, func(res ForwardResult) {
 		fw.NoteForward(rt.Host, res)
-	})
+	}, at)
 	if d.Kind != Holder || res.Status == 0 {
 		fw.NoteForward(rt.Host, res)
 	}
@@ -267,10 +339,18 @@ func (e *Edge) forwardHAAndNote(w http.ResponseWriter, r *http.Request, host str
 // It repeats the arrived-hop guard: a verified hop is never forwarded, so a
 // forwarding loop needs this line and frontForwardHA's to be wrong at once.
 func (e *Edge) forwardHA(w http.ResponseWriter, r *http.Request, host string, d ForwardDecision) ForwardResult {
-	return e.forwardHAObserved(w, r, host, d, nil)
+	return e.forwardHAObserved(w, r, host, d, nil, nil)
 }
 
-func (e *Edge) forwardHAObserved(w http.ResponseWriter, r *http.Request, host string, d ForwardDecision, note func(ForwardResult)) ForwardResult {
+// forwardHAObserved is one attempt. With at, it spends one of r's attempts
+// (nextForwardAttempt): on the first it copies the body whole when it can
+// (copyWholeBody) and marks the hop replayable, on the second it sends the
+// copy unmarked, and it never makes a third. A handover answer to a marked
+// first attempt is consumed before the proxy writes anything and, when its
+// ref checks out (handoverInRegion), recorded in at.next for the caller to
+// follow. Every other answer, the handover answer to anything else
+// included, is relayed as today, without the handover header.
+func (e *Edge) forwardHAObserved(w http.ResponseWriter, r *http.Request, host string, d ForwardDecision, note func(ForwardResult), at *forwardAttempt) ForwardResult {
 	ref := d.Ref
 	res := ForwardResult{Outcome: ForwardNotInView, Ref: ref, Gen: d.Gen, Kind: d.Kind, PeerGen: d.PeerGen}
 	m := e.homes.Load()
@@ -287,6 +367,49 @@ func (e *Edge) forwardHAObserved(w http.ResponseWriter, r *http.Request, host st
 		return res
 	}
 	res.Outcome = ForwardDone
+	// Committed to the remote path: every return from here on answers the
+	// request there or refuses it, and none serves it here. Only now does
+	// its admission ticket end (handover.go); a ForwardNotInView above falls
+	// back to local service with the ticket still held.
+	ReleaseMoveTicket(r)
+	n, ok := nextForwardAttempt(r)
+	if !ok {
+		// I4: never a third attempt. Unreachable while one forward at a
+		// time spends the counter; today's answer if it ever is reached.
+		answerHolderUnreachable(w, r)
+		return res
+	}
+	marked := false
+	if at != nil && !at.stream {
+		if n == 1 && at.whole == nil {
+			whole, err := copyWholeBody(r)
+			if err != nil {
+				// The body broke off before it was all here, as it would
+				// have while being proxied: the same answer, before any dial.
+				if r.Context().Err() != nil {
+					res.Outcome = ForwardCanceled
+				}
+				e.logThrottled("forward-error "+ref, fmt.Sprintf("forward %s → %s: reading the request body: %v", host, ref, err))
+				w.WriteHeader(http.StatusBadGateway)
+				return res
+			}
+			if whole != nil {
+				at.whole = whole
+				if at.orig != nil {
+					// For local service, should a handover name this box:
+					// the body is the copy again, and its Expect is already
+					// met (net/http sent the 100 Continue when the copy was
+					// read), so no second interim answer reaches the client.
+					at.orig.Body = whole.reader()
+					at.orig.Header.Del("Expect")
+				}
+			}
+		}
+		if at.whole != nil {
+			marked = n == 1
+			r = at.whole.request(r, marked)
+		}
+	}
 	stopObservation := func() {}
 	if d.Kind == Holder && note != nil {
 		silent := res
@@ -297,6 +420,9 @@ func (e *Edge) forwardHAObserved(w http.ResponseWriter, r *http.Request, host st
 		defer stopObservation()
 	}
 	onError := func(w http.ResponseWriter, r *http.Request, err error) {
+		if errors.Is(err, errHandoverFollow) {
+			return // consumed for a second attempt; nothing is written
+		}
 		if res.Status == 0 && (r.Context().Err() != nil || errors.Is(err, errForwardDialQueued)) {
 			res.Outcome = ForwardCanceled
 		}
@@ -316,6 +442,12 @@ func (e *Edge) forwardHAObserved(w http.ResponseWriter, r *http.Request, host st
 		e.logThrottled("forward-error "+ref, fmt.Sprintf("forward %s → %s (%s): %v", host, ref, dial, err))
 		w.WriteHeader(http.StatusBadGateway)
 	}
+	// A body that is not copied streams as today, watched for its end
+	// (closeAfterEarlyAnswer).
+	var streamed *streamedBody
+	if at == nil || at.whole == nil {
+		r, streamed = watchBody(r)
+	}
 	onResponse := func(resp *http.Response) {
 		// ModifyResponse sees final headers, including 101; 100/103 bypass it.
 		stopObservation()
@@ -324,9 +456,54 @@ func (e *Edge) forwardHAObserved(w http.ResponseWriter, r *http.Request, host st
 		if d.Kind == Holder && note != nil {
 			note(res)
 		}
+		closeAfterEarlyAnswer(w, r, streamed, resp)
 	}
-	e.hopTo(w, r, host, dial, ref, key, "forward", e.forwardTransport(dial), onError, onResponse)
+	tr := backhaulHolderTransport{RoundTripper: e.forwardTransport(dial), response: func(resp *http.Response) error {
+		v := resp.Header.Get(HandoverHeader)
+		if v == "" {
+			return nil
+		}
+		resp.Header.Del(HandoverHeader)
+		if !marked || resp.StatusCode != http.StatusServiceUnavailable {
+			return nil
+		}
+		next, ok := e.handoverInRegion(v, at.rt)
+		if !ok {
+			return nil
+		}
+		at.next = &next
+		// The answer is noted as the holder's 503 naming the new holder,
+		// which is what it carries in X-Carlos-Holder: the activator's
+		// holder cache follows it (or drops itself, for this box).
+		stopObservation()
+		res.Status, res.Holder = resp.StatusCode, next.ref
+		if d.Kind == Holder && note != nil {
+			note(res)
+		}
+		return errHandoverFollow
+	}}
+	e.hopTo(w, r, host, dial, ref, key, "forward", tr, onError, onResponse)
+	finishEarlyAnswer(w, streamed)
 	return res
+}
+
+// handoverInRegion checks the ref of a handover answer (HandoverHeader's
+// value v) to a front forward for rt: this box, or a box in this box's
+// view that passes name authority for rt (handoverAuthority).
+func (e *Edge) handoverInRegion(v string, rt registry.Route) (handoverNext, bool) {
+	ref, _, ok := ParseHandover(v)
+	m := e.homes.Load()
+	if !ok || m == nil || m.self == "" {
+		return handoverNext{}, false
+	}
+	if ref == m.self {
+		return handoverNext{ref: ref, here: true}, true
+	}
+	dial, ok := m.boxInView(ref, time.Now())
+	if !ok || !m.handoverAuthority(rt, ref) {
+		return handoverNext{}, false
+	}
+	return handoverNext{ref: ref, dial: dial}, true
 }
 
 const holderHeaderSuspectAfter = 3 * time.Second

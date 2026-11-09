@@ -51,6 +51,25 @@ Verify interruption behavior with the approved document on the live card.
 The operator's AWS_CONFIG_FILE, AWS_SHARED_CREDENTIALS_FILE and AWS_CA_BUNDLE
 pass through for profile and trust configuration. Ambient access keys, profile
 selection and AWS_ENDPOINT_URL overrides are removed. --profile is explicit.
+
+Planned handovers (region HA spec section 25). Three optional config keys enable
+them: ha_floor, the first release with held requests; data_bucket, the region's
+data bucket (CARLOS_HIBERNATE_BUCKET); and data_prefix, the region's
+CARLOS_HIBERNATE_PREFIX ("" for none). The H5 lock sweep reads only these,
+never the member's own edges file. replace and remove share one
+shape: preflight and the floor, lower minimum, EnterStandby with decrement,
+verify deregistration, drain, re-read every lock that names the member, check
+the start fence and the agent's incarnation, stop carlos-edge.service and prove
+MainPID 0, terminate without decrement, then restore and watch. replace raises
+desired, then minimum, back to N and watches the replacement and the departure.
+remove leaves desired and minimum at N-1; set box_count in tofu afterwards.
+roll drains before apply when the floor holds; after ExitStandby it lifts the
+fence with fence-clear, then restores minimum. Without the floor, roll uses
+DR-4's lock-free rule and says so; replace and remove refuse. Desired capacity
+is lowered only by the member's EnterStandby with decrement (H4). A failed
+drain returns the member and restores the shape; the member stays fenced and
+draining until the operator runs cancel-drain with the member and transaction.
+A floor that cannot be read refuses the transaction; it never falls back to DR-4.
 """
 import argparse
 import base64
@@ -58,6 +77,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
 import getpass
+import gzip
 import hashlib
 import json
 import os
@@ -148,13 +168,73 @@ TEXT = {
     "rollback_digest": "The installed artifact does not match the recorded old or new digest",
     "unsupported": "Unsupported operation",
     "divergence": "The provider used a return hook. The member is held in Standby; further rolls are blocked.",
+    # Planned handovers (spec section 25). Pending the controller's copy pass.
+    "replace": "Drain one member, terminate it and let the group launch its replacement.",
+    "remove": "Drain one member and terminate it without a replacement (scale-in).",
+    "depart_transaction": "Transaction ID to use. It may not start with - or probe-.",
+    "rule_drain": "Floor met: drain before the provider action (section 25).",
+    "rule_dr4": "Floor not met: DR-4's lock-free rule applies. Replace only lock-free members.",
+    "floor_refused": "The held-requests floor is not met, so this member cannot be drained. DR-4's lock-free rule applies",
+    "floor_config": "The config has no ha_floor, data_bucket or data_prefix",
+    "floor_error": "The held-requests floor could not be read, so the rule cannot be chosen. Nothing was changed",
+    "lock_sweep_missed": "The lock sweep did not find the lock of moved host {host}",
+    "data_bucket_mismatch": "The member's edges file names data bucket {bucket}, not the configured one",
+    "cancel_drain": "End a failed drain of this member: drain --cancel on the box, which lifts the fence.",
+    "cancel_refused": "cancel-drain needs this member's transaction, closed after a failed drain",
+    "cancel_failed": "drain --cancel did not finish. The fence stays: {detail}",
+    "cancelled": "The drain was cancelled and the start fence removed.",
+    "floor_box": "Live box {box} does not publish ha_take: 1",
+    "floor_unreadable": "The edges file {key} cannot be read",
+    "floor_template": "The pinned launch template boots release {release}, below ha_floor",
+    "floor_version": "The roll's release {release} is below ha_floor",
+    "drain_failed": "The drain failed. The member was returned to service and the group shape restored",
+    "drain_cancel": "The member stays fenced and draining. To end it, run: region-group-roll.py cancel-drain --member {iid} --transaction {transaction}",
+    "drain_reason": "drain: {reason}",
+    "drain_report": "The drain printed no valid report for this transaction",
+    "drain_moving": "The member's agent still runs this transaction's drain, or did not say whether it does. The member stays in Standby. Run: region-group-roll.py cancel-drain --member {iid} --transaction {transaction}, then: region-group-roll.py return --transaction {transaction}",
+    "fence_missing": "The start fence of this transaction is not in place",
+    "drain_void": "The agent does not report a finished drain of this transaction",
+    "incarnation": "The agent's incarnation changed after the drain",
+    "lock_held": "A lock still names the member: {hosts}",
+    "data_bucket": "The member's edges file names no data bucket in this region",
+    "edge_running": "carlos-edge.service is still running after the stop. The member is held in Standby",
+    "h4": "Desired capacity may only be lowered by the member's EnterStandby with decrement",
+    "desired_changed": "Desired capacity or membership changed when the member was terminated",
+    "remove_minimum": "remove must leave at least 2 members",
+    "remove_pools": "The survivors would leave pool {pool} with no server",
+    "remove_pools_unknown": "The member's served_pools are unknown",
+    "watch_timeout": "The replacement or the departure did not finish in time",
+    "lock_held_after_stop": "A lock still names the member after its edge stopped. The member is held in Standby",
+    "terminate_failed": "The member's termination failed, was cancelled or never arrived, and was retried. It stays in Standby with its edge stopped and its fence in place. Resolve the provider error, then run resume to try again",
+    "terminate_left_standby": "The member left Standby without being terminated. Its edge is stopped and its fence is in place. Investigate before running resume or close-lost",
+    "terminate_unsettled": "The termination activity succeeded but the group still shows the member in Standby. Check the group, then run resume",
+    "terminate_stuck": "The termination activity is still running after 10 minutes. Check it in the console, then run resume",
+    "terminate_status": "The termination activity has an unknown status. Check it in the console, then run resume",
+    "fence_moot": "The member is gone, so its start fence went with it. No fence-clear is needed.",
+    "replaced": "Member replaced.",
+    "removed": "Member removed. Set box_count to {n} in the region's tofu and apply; the plan should show no instance change.",
 }
 
 SHA = re.compile(r"[0-9a-f]{64}\Z")
 IID = re.compile(r"i-(?:[0-9a-f]{8}|[0-9a-f]{17})\Z")
 TX = re.compile(r"[a-zA-Z0-9_-]{1,80}\Z")
 WAIT = 900
-SESSION_TIMEOUTS = {"prepare": 360, "apply": 990, "rollback": 990}
+DRAIN_TRIES = 3  # drain sessions per transaction; a rerun joins the move
+# The drain's own deadline is 15 min + 1 min per 20 awake hosts; this box bound
+# covers 900 awake hosts. The local bound adds the 30 s TERM grace and a margin.
+DRAIN_BOUND = 3600
+EDGE_STOP_BOUND = 120
+CANCEL_BOUND = 300
+SESSION_TIMEOUTS = {"prepare": 360, "apply": 990, "rollback": 990,
+                    "drain": DRAIN_BOUND + 90, "edge-stop": EDGE_STOP_BOUND + 90, "fence-clear": 60,
+                    "drain-cancel": CANCEL_BOUND + 90}
+DEPART_KINDS = ("replace", "remove")
+# boxchoice.MaxEdgesAge and maxEdgesSkew: an edges file is live while its
+# generation is at most 15 minutes old and at most 1 minute in the future.
+EDGES_MAX_AGE, EDGES_SKEW = 15 * 60, 60
+EDGES_KEY = re.compile(r"control/edges/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\.json\Z")
+BUCKET = re.compile(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]\Z")
+HOST_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,252}\Z")
 
 
 class Decision(NamedTuple):
@@ -183,7 +263,8 @@ def classify(facts) -> Decision:
     if context == "resume":
         if f.get("done"):
             return Decision("finish")
-        if f.get("exit_intent") or f.get("hook") or f.get("hold_started"):
+        # A failed drain stops the transaction: return the member and the shape.
+        if f.get("exit_intent") or f.get("hook") or f.get("hold_started") or f.get("drain_failed"):
             return Decision("return")
         if f.get("operation_error") or f.get("describe_error"):
             return Decision("resumable", f.get("error_reason", "api"))
@@ -238,6 +319,9 @@ def classify(facts) -> Decision:
                 return Decision("resumable", "shape")
             if not f.get("peers_checked"):
                 return Decision("check-peers")
+            # The floor decides the rule (drain or DR-4) before any group write.
+            if not f.get("floor_checked", True):
+                return Decision("floor")
             return Decision("lower-minimum" if minimum == n else "enter")
         if phase in {"Standby", "EnteringStandby"}:
             if minimum != n - 1 or desired != n - 1:
@@ -276,6 +360,66 @@ def classify(facts) -> Decision:
     return Decision("resumable", "return_phase")
 
 
+# The terminate recovery decision (replace and remove, after the intent).
+# AWS ScalingActivityStatusCode values (API_Activity.html): three terminal,
+# the rest still running.
+ACTIVITY_FAILED = {"Failed", "Cancelled"}
+ACTIVITY_PENDING = {"PendingSpotBidPlacement", "WaitingForSpotInstanceRequestId", "WaitingForSpotInstanceId",
+                    "WaitingForInstanceId", "PreInService", "InProgress", "WaitingForELBConnectionDraining",
+                    "MidLifecycleAction", "WaitingForInstanceWarmup", "WaitingForConnectionDraining",
+                    "WaitingForInPlaceUpdateToStart", "WaitingForInPlaceUpdateToFinalize",
+                    "InPlaceUpdateInProgress"}
+TERMINATE_RETRIES = 2      # resends per tool run; a later resume starts again
+TERMINATE_SETTLE = 120     # seconds for the group to show a received terminate
+TERMINATE_PENDING = 600    # seconds a running terminate activity may take
+
+
+def terminate_decision(f) -> Decision:
+    """The one decision for a terminate after its durable intent.
+
+    Facts: phase (A's lifecycle state in the group, None when absent);
+    answered (the latest intent got a response); activity_id (the activity
+    that response named, or None); previous_ids (activity IDs known from
+    earlier attempts); activities (A's terminate activities, each with id,
+    time and status); intent_at; now; retries (resends in this run). Returns
+    exactly one of done, wait, retry, or fail with the TEXT key of an
+    explicit, recoverable instruction.
+
+    Which activity decides: for an answered attempt that named its
+    activity, only that activity (until it is listed, the attempt gets its
+    settlement allowance). Otherwise an activity that started no earlier
+    than 5 s before the latest intent (clock skew) and whose ID no earlier
+    attempt owns. So an old attempt's failure never decides a new one. A
+    retry re-runs the stop, fence and lock checks before the provider call
+    (Operator.stop_and_terminate)."""
+    phase = f["phase"]
+    if phase is None or phase.startswith("Terminat"):
+        return Decision("done")
+    if phase != "Standby":
+        return Decision("fail", "terminate_left_standby")
+    age = f["now"] - f["intent_at"]
+    retry = Decision("retry") if f["retries"] < TERMINATE_RETRIES else Decision("fail", "terminate_failed")
+    previous = set(f.get("previous_ids") or ())
+    if f.get("activity_id"):
+        mine = [a for a in f["activities"] if a.get("id") == f["activity_id"]]
+    else:
+        mine = [a for a in f["activities"] if a.get("time", 0) >= f["intent_at"] - 5 and
+                a.get("id") not in previous]
+    current = sorted(mine, key=lambda a: a.get("time", 0))
+    if current:
+        status = current[-1].get("status")
+        if status in ACTIVITY_FAILED:
+            return retry
+        if status == "Successful":
+            return Decision("wait", delay=5) if age < TERMINATE_SETTLE else Decision("fail", "terminate_unsettled")
+        if status in ACTIVITY_PENDING:
+            return Decision("wait", delay=5) if age < TERMINATE_PENDING else Decision("fail", "terminate_stuck")
+        return Decision("fail", "terminate_status")
+    if f["answered"] and age < TERMINATE_SETTLE:
+        return Decision("wait", delay=5)
+    return retry
+
+
 class Refusal(Exception):
     pass
 
@@ -290,6 +434,15 @@ class ObservationExpired(Refusal):
 
 class DivergenceHeld(Refusal):
     pass
+
+
+class DrainFailed(Refusal):
+    """The drain or the pre-action check failed: return the member (no override)."""
+
+
+class DrainMoving(Refusal):
+    """A failed drain's member still moves hosts under this transaction: it
+    stays in Standby until the operator cancels the drain."""
 
 
 class Uncertain(Exception):
@@ -353,7 +506,18 @@ def below_floor(version, floor):
 def validate_config(c):
     keys = {"deployment", "account", "region", "group", "group_arn", "hook",
             "target_groups", "bucket", "document", "state_dir", "profile", "min_release"}
-    require(isinstance(c, dict) and set(c) == keys, "config_invalid")
+    # Optional: the held-requests floor release and the hibernate prefix.
+    optional = {"ha_floor", "data_prefix", "data_bucket"}
+    require(isinstance(c, dict) and keys <= set(c) <= keys | optional, "config_invalid")
+    if "ha_floor" in c:
+        require(release_version(c["ha_floor"]) is not None, "config_invalid")
+    if "data_bucket" in c:
+        require(isinstance(c["data_bucket"], str) and BUCKET.fullmatch(c["data_bucket"]), "config_invalid")
+    if "data_prefix" in c:
+        require(isinstance(c["data_prefix"], str) and len(c["data_prefix"]) <= 1024 and
+                (c["data_prefix"] == "" or
+                 re.fullmatch(r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*", c["data_prefix"])) and
+                ".." not in c["data_prefix"].split("/"), "config_invalid")
     for key in keys - {"target_groups"}:
         require(isinstance(c[key], str) and 0 < len(c[key]) <= 1024, "config_invalid")
     require(release_version(c["min_release"]) is not None, "config_invalid")
@@ -660,10 +824,32 @@ class AWS:
     @staticmethod
     def remote_command(a, nonce):
         verb = a["verb"]
-        require(verb in {"status", "prepare", "permit", "revoke", "apply", "rollback"}, "unsupported")
+        require(verb in {"status", "prepare", "permit", "revoke", "apply", "rollback",
+                         "drain", "drain-cancel", "fence-clear", "edge-stop"}, "unsupported")
         binary = "/opt/carlos/carlos"
         command = binary + " system group-maintenance " + verb
-        if verb == "prepare":
+        if verb in {"drain", "drain-cancel", "fence-clear"}:
+            # groupTransactionID, and never a leading "-" (the verb's own rule).
+            tx = a["transaction"]
+            require(isinstance(tx, str) and TX.fullmatch(tx) and not tx.startswith("-"), "record")
+            command += " " + tx
+            if verb == "drain-cancel":
+                # The root verb removes the fence whatever the agent says and
+                # fails unless the agent confirmed or the edge is stopped
+                # (internal/host/group_maintenance_drain.go); status shows it.
+                command = ("/usr/bin/timeout --signal=TERM --kill-after=30s %ds %s system group-maintenance "
+                           "drain --cancel %s && %s system group-maintenance status" % (CANCEL_BOUND, binary, tx, binary))
+            elif verb == "drain":
+                command = "/usr/bin/timeout --signal=TERM --kill-after=30s %ds %s" % (DRAIN_BOUND, command)
+            else:
+                command += " && " + binary + " system group-maintenance status"
+        elif verb == "edge-stop":
+            # Prove the process gone with systemd's own answer: MainPID 0.
+            command = ("/usr/bin/timeout --signal=TERM --kill-after=10s %ds "
+                       "/usr/bin/systemctl stop carlos-edge.service; "
+                       "/usr/bin/systemctl show --property=MainPID --property=ActiveState "
+                       "carlos-edge.service" % EDGE_STOP_BOUND)
+        elif verb == "prepare":
             require(SHA.fullmatch(a["sha256"]), "prepare")
             command += " --sha256 " + a["sha256"]
         elif verb == "permit":
@@ -748,10 +934,14 @@ class AWS:
                 description = row.get("Description", "")
                 # AWS documents "to Standby"; keep accepting "into Standby" too.
                 kind = "exit" if "out of Standby" in description else (
-                    "enter" if any(s in description for s in ("to Standby", "into Standby")) else None)
+                    "enter" if any(s in description for s in ("to Standby", "into Standby")) else
+                    "terminate" if description.startswith("Terminating EC2 instance") else None)
                 if re.search(r"\b" + re.escape(a["iid"]) + r"\b", description) and kind:
                     dt = datetime.fromisoformat(row["StartTime"].replace("Z", "+00:00"))
-                    result.append(dict(id=row["ActivityId"], iid=a["iid"], time=dt.timestamp(), kind=kind))
+                    # StatusCode tells an activity still running from a
+                    # terminal one (Successful, Failed, Cancelled).
+                    result.append(dict(id=row["ActivityId"], iid=a["iid"], time=dt.timestamp(), kind=kind,
+                                       status=row.get("StatusCode")))
             return result
         if op == "edges":
             require(re.fullmatch(r"g-[a-z0-9-]+", a["box_ref"]), "identity")
@@ -784,12 +974,165 @@ class AWS:
                     self.session_started(session_ids[0])
             match = re.findall(re.escape(nonce) + r":BEGIN\r?\n(.*?)\r?\n" +
                                re.escape(nonce) + r":END:([0-9]+)(?:\r?\n|$)", text, re.S)
-            require(len(match) == 1 and match[0][1] == "0", "remote")
-            if a["verb"] in {"status", "prepare", "permit"}:
+            require(len(match) == 1, "remote")
+            if a["verb"] == "drain":
+                return self.drain_output(*match[0])
+            if a["verb"] == "drain-cancel" and match[0][1] == "1":
+                # A refused cancel keeps the fence; carry the verb's reason.
+                return dict(exit=1, detail=match[0][0].strip()[-512:])
+            require(match[0][1] == "0", "remote")
+            if a["verb"] == "edge-stop":
+                return self.edge_stop_output(match[0][0])
+            if a["verb"] in {"status", "prepare", "permit", "fence-clear", "drain-cancel"}:
                 require(len(match[0][0].encode()) <= 8192, "remote")
                 return decode(match[0][0])
             return {}
+        if op == "edges_list":
+            keys, _ = self.list_objects(self.c["bucket"], "control/edges/")
+            return sorted(keys)
+        if op == "edges_key":
+            require(isinstance(a["key"], str) and EDGES_KEY.fullmatch(a["key"]), "api")
+            return self.invoke("s3api", "get-object", ["--bucket", self.c["bucket"], "--key", a["key"]],
+                               object_body=True)
+        if op == "lock_hosts":
+            prefix = self.data_prefix(a)
+            _, prefixes = self.list_objects(a["bucket"], prefix, delimiter=True)
+            hosts = []
+            for entry in prefixes:
+                require(entry.startswith(prefix) and entry.endswith("/"), "api")
+                hosts.append(entry[len(prefix):-1])
+            return sorted(hosts)
+        if op == "lock":
+            prefix = self.data_prefix(a)
+            require(isinstance(a["host"], str) and HOST_NAME.fullmatch(a["host"]), "api")
+            key = prefix + a["host"] + "/lock.json"
+            # An absent lock is only ever S3's listing answer, never a failed GET.
+            keys, _ = self.list_objects(a["bucket"], key)
+            if key not in keys:
+                return dict(absent=True)
+            return dict(absent=False, lock=self.invoke("s3api", "get-object", [
+                "--bucket", a["bucket"], "--key", key], object_body=True))
+        if op == "template_release":
+            return self.template_release(a["template"])
+        if op == "terminate":
+            # H4. Terminating a Standby member without decrement leaves desired
+            # unchanged. TerminateInstanceInAutoScalingGroup: "If you do not
+            # specify the option to decrement the desired capacity, Amazon EC2
+            # Auto Scaling launches instances to replace the ones that are
+            # terminated", and ShouldDecrementDesiredCapacity "indicates whether
+            # terminating the instance also decrements the size of the Auto
+            # Scaling group" (docs.aws.amazon.com/autoscaling/ec2/APIReference/
+            # API_TerminateInstanceInAutoScalingGroup.html). A Standby member
+            # entered with decrement is already outside desired ("If you choose
+            # to decrement the desired capacity ... this prevents the launch of
+            # an instance to replace the one on standby", userguide/
+            # as-enter-exit-standby.html), so with desired = N-1 and N-1 members
+            # in service nothing launches. The docs do not state the Standby case
+            # outright: the operator checks it on dev, and the tool FAILs if a
+            # later describe shows desired or membership moved.
+            require(a.get("decrement") is False and isinstance(a.get("iid"), str) and
+                    IID.fullmatch(a["iid"]), "h4")
+            g = self.request("group", {})
+            require(g["members"].get(a["iid"]) == "Standby" and g["desired"] == g["minimum"], "h4")
+            result = self.invoke("autoscaling", "terminate-instance-in-auto-scaling-group", [
+                "--instance-id", a["iid"], "--no-should-decrement-desired-capacity"])
+            activity = result.get("Activity") if isinstance(result, dict) else None
+            if isinstance(activity, dict) and activity.get("ActivityId"):
+                return {"activity": activity["ActivityId"]}
+            return {"outcome": "uncertain-success", "response": result}
+        if op == "desired":
+            # H4: this call only raises desired, for the transaction's restore.
+            g = self.request("group", {})
+            require(type(a.get("value")) is int and g["desired"] <= a["value"] <= g["maximum"], "h4")
+            return self.invoke("autoscaling", "update-auto-scaling-group",
+                               group + ["--desired-capacity", str(a["value"])])
         raise Refusal(TEXT["unsupported"])
+
+    @staticmethod
+    def data_prefix(a):
+        require(isinstance(a.get("bucket"), str) and BUCKET.fullmatch(a["bucket"]), "data_bucket")
+        prefix = a.get("prefix")
+        require(isinstance(prefix, str), "config_invalid")
+        return prefix + "/" if prefix else ""
+
+    def list_objects(self, bucket, prefix, delimiter=False):
+        keys, prefixes, token = [], [], None
+        for _ in range(1000):
+            args = ["--bucket", bucket, "--prefix", prefix]
+            if delimiter:
+                args += ["--delimiter", "/"]
+            if token:
+                args += ["--continuation-token", token]
+            r = self.invoke("s3api", "list-objects-v2", args)
+            require(isinstance(r, dict) and isinstance(r.get("Contents", []), list) and
+                    isinstance(r.get("CommonPrefixes", []), list), "api")
+            for row in r.get("Contents", []):
+                require(isinstance(row, dict) and isinstance(row.get("Key"), str), "api")
+                keys.append(row["Key"])
+            for row in r.get("CommonPrefixes", []):
+                require(isinstance(row, dict) and isinstance(row.get("Prefix"), str), "api")
+                prefixes.append(row["Prefix"])
+            if not r.get("IsTruncated"):
+                return keys, prefixes
+            token = r.get("NextContinuationToken")
+            require(isinstance(token, str) and token, "api")
+        raise Refusal(TEXT["api"])
+
+    def template_release(self, template):
+        # The pinned template's CARLOS_RELEASE (group_config.release), from the
+        # init script in its user data (infra/modules/region-host/group.tf).
+        require(isinstance(template, dict) and isinstance(template.get("Version"), str), "scope")
+        ref = (["--launch-template-id", template["LaunchTemplateId"]] if template.get("LaunchTemplateId")
+               else ["--launch-template-name", template.get("LaunchTemplateName", "")])
+        r = self.invoke("ec2", "describe-launch-template-versions", ref + ["--versions", template["Version"]])
+        rows = r.get("LaunchTemplateVersions") if isinstance(r, dict) else None
+        require(isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict) and
+                str(rows[0].get("VersionNumber")) == template["Version"], "api")
+        try:
+            raw = base64.b64decode(rows[0]["LaunchTemplateData"]["UserData"], validate=True)
+            if raw[:2] == b"\x1f\x8b":
+                raw = gzip.decompress(raw)
+            script = raw.decode()
+        except (KeyError, TypeError, ValueError, OSError, EOFError, UnicodeError) as exc:
+            raise Refusal(TEXT["api"]) from exc
+        found = re.findall(r"^CARLOS_RELEASE='([^']*)'$", script, re.M)
+        require(len(found) == 1, "api")
+        return found[0]
+
+    @staticmethod
+    def drain_output(body, code):
+        # The verb prints its report as one JSON line, and exits 0 only when
+        # the report's result is ok. A refusal prints no report. 124 is the
+        # remote timeout's: the verb was killed, the agent's drain goes on,
+        # so the outcome is unknown and a rerun joins it (Astra r2 B2.2).
+        if code == "124":
+            raise Uncertain(TEXT["remote"], timeout=True)
+        require(code in ("0", "1") and len(body.encode()) <= 1024 * 1024, "remote")
+        report = None
+        for line in body.splitlines():
+            line = line.strip()
+            if line.startswith("{"):
+                try:
+                    candidate = decode(line)
+                except Refusal:
+                    continue
+                if isinstance(candidate, dict) and candidate.get("v") == 1:
+                    report = candidate
+        return dict(exit=int(code), report=report)
+
+    @staticmethod
+    def edge_stop_output(body):
+        props = {}
+        for line in body.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            key, sep, value = line.partition("=")
+            require(sep and key in {"MainPID", "ActiveState"} and key not in props, "remote")
+            props[key] = value
+        require(set(props) == {"MainPID", "ActiveState"} and re.fullmatch(r"[0-9]{1,10}", props["MainPID"]),
+                "remote")
+        return dict(main_pid=int(props["MainPID"]), active_state=props["ActiveState"])
 
     @staticmethod
     def activity_response(result):
@@ -802,6 +1145,7 @@ class AWS:
 
 
 class Operator:
+    # The roll operator also owns the planned-handover kinds (DEPART_KINDS).
     journal_kind = "roll"
 
     def __init__(self, config, adapter, state, journal=None, clock=time.time,
@@ -824,6 +1168,10 @@ class Operator:
             return self.j.add(kind, at=self.clock(), **data)
 
     def call(self, op, freshness=None, **args):
+        # H4: only this transaction's member may enter Standby with decrement.
+        if op == "enter":
+            require(self.header is not None and args.get("iid") == self.header.get("iid") and
+                    args.get("decrement") is True, "h4")
         session = sum(r.get("op") == "session" and r["kind"] == "intent" for r in self.j.events) + 1 if self.j else 1
         intent = self.event("intent", op=op, args=args, session=session if op == "session" else None)
         dispatched = False
@@ -901,7 +1249,13 @@ class Operator:
                 e.get("admitted") is True and e.get("box_role") == "serve" and
                 instant(e.get("generation")) >= instant(s["edge"].get("started_at")) + 2 and
                 0 <= self.clock() - observed <= 60, "admission")
-        if maintenance:
+        if maintenance and self.unchanged():
+            # A failed drain returns the member with no action run: the same
+            # binary on the same boot (identity() checks it). The process may
+            # be a restarted agent, which is why the drain failed; the fence
+            # keeps it from starting anything until cancel-drain.
+            require(s["binary_sha256"] == self.header["old"], "process")
+        elif maintenance:
             action = self.action()
             restored = self.j.last("rollback-requested", already_restored=True)
             expected = self.header["old"] if action == "rollback" else self.header["new"]
@@ -912,10 +1266,10 @@ class Operator:
                     p.get("action") == ("apply" if restored else action) and p.get("consumed") is True, "permit")
         observation = dict(observed=observed, status=s, generation=e["generation"])
         self.event("readiness", iid=iid, **observation)
-        return observation
+        return dict(observation, edges=e)
 
-    def preflight(self, iid, digest):
-        require(IID.fullmatch(iid) and SHA.fullmatch(digest), "config_invalid")
+    def preflight(self, iid, digest=None):
+        require(IID.fullmatch(iid) and (digest is None or SHA.fullmatch(digest)), "config_invalid")
         require(not self.state.blocked.exists(), "blocked")
         g = self.snapshot()
         n = g["desired"]
@@ -930,15 +1284,16 @@ class Operator:
             raise Refusal(TEXT["observation"]) from None
         require(obs == dict(v=1, group_arn=self.c["group_arn"], hook=self.c["hook"],
                             template=g["template"], documented_no_hook=True), "observation")
+        self.member_edges = {}
         for member in sorted(g["members"]):
             require(self.call("online", iid=member) is True, "offline")
             require(g["members"][member] == "InService" and g["healthy"].get(member) is True and
                     all(t.get(member) == "healthy" for t in g["targets"]), "peer")
-            self.readiness(member)
+            self.member_edges[member] = self.readiness(member)["edges"]
         s = self.box(iid)
         self.identity(s, iid)
         require(s["permit"].get("state") == "absent", "permit")
-        require(s["binary_sha256"] != digest, "process")
+        require(digest is None or s["binary_sha256"] != digest, "process")
         return g, s
 
     def plan(self, iid, digest):
@@ -990,8 +1345,9 @@ class Operator:
 
     def roll(self, iid, digest, transaction=None):
         if transaction is not None:
+            # The drain and fence-clear verbs refuse a leading "-".
             require(isinstance(transaction, str) and TX.fullmatch(transaction) and
-                    not transaction.startswith("probe-"), "record")
+                    not transaction.startswith(("probe-", "-")), "record")
         require(self.state.held and self.state.active_id() is None, "active")
         # Journal even preflight sessions; a failed preflight has no AWS group
         # writes, but its session count and evidence must still survive.
@@ -1026,8 +1382,12 @@ class Operator:
                     last_event=self.j.events[-1], journal=str(self.j.path))
 
     def check_journal_kind(self):
-        require(self.j and self.j.events[0].get("header", {}).get("kind", "roll") ==
-                self.journal_kind, "journal_kind")
+        # A subclass with its own kind (the probe) owns only that kind.
+        kinds = (self.journal_kind,) + (DEPART_KINDS if self.journal_kind == "roll" else ())
+        require(self.j and self.kind() in kinds, "journal_kind")
+
+    def kind(self):
+        return self.j.events[0].get("header", {}).get("kind", "roll")
 
     def abandon(self):
         self.check_journal_kind()
@@ -1036,9 +1396,10 @@ class Operator:
         # or a running binary. Even an unsent group write intent blocks closure.
         for row in self.j.events:
             if row["kind"] == "intent":
-                require(row.get("op") not in {"minimum", "enter", "exit", "complete", "desired"} and
+                require(row.get("op") not in {"minimum", "enter", "exit", "complete", "desired", "terminate"} and
                         not (row.get("op") == "session" and row["args"].get("verb") in
-                             {"permit", "revoke", "apply", "rollback"}), "abandon_refused")
+                             {"permit", "revoke", "apply", "rollback", "drain", "edge-stop", "fence-clear"}),
+                        "abandon_refused")
         require(not self.j.last("exit-intent"), "abandon_refused")
         if not self.j.last("done"):
             self.event("abandoned", attended_by=self.attended)
@@ -1190,6 +1551,9 @@ class Operator:
                 p.get("transaction") == h["transaction"] and
                 p.get("expires") == permit["body"]["expires"], "permit")
         self.standby(self.snapshot())
+        if action == "apply" and self.rule() == "drain":
+            # H5, immediately before the action: locks, fence and incarnation.
+            self.pre_action()
         self.event("phase", phase="mutation", action=action)
         try:
             self.box(h["iid"], action)
@@ -1230,6 +1594,8 @@ class Operator:
                      minimum_intent=bool(self.j.last("intent", op="minimum")),
                      action_verified=bool(self.j.last("box-action-verified", action=self.action())),
                      already_restored=bool(self.j.last("rollback-requested", already_restored=True)),
+                     floor_checked=self.kind() != "roll" or bool(self.j.last("floor")),
+                     drain_failed=bool(self.j.last("drain-failed")),
                      observed=group is not None, n=h["n"])
         if group is not None:
             facts.update(phase=group["members"].get(h["iid"]),
@@ -1254,6 +1620,8 @@ class Operator:
 
     def resume(self):
         self.restore_header()
+        if self.kind() in DEPART_KINDS:
+            return self.depart()
         h = self.header
         end = self.clock() + WAIT
         group, error = None, None
@@ -1285,6 +1653,10 @@ class Operator:
                                 all(t.get(member) == "healthy" for t in group["targets"]), "peer")
                         self.readiness(member)
                     observed["peers_checked"] = True
+                elif action == "floor":
+                    prepared = self.j.last("prepared")
+                    self.floor("roll", version=prepared["result"].get("version") if prepared else None)
+                    group = None
                 elif action == "lower-minimum":
                     self.event("phase", phase="lower-minimum")
                     self.call("minimum", value=h["n"] - 1)
@@ -1299,6 +1671,8 @@ class Operator:
                     group = None
                     end = self.clock() + WAIT
                 elif action == "mutate":
+                    if self.rule() == "drain" and self.action() == "apply" and not self.j.last("drained"):
+                        self.drain()
                     self.mutation()
                     self.event("phase", phase="local-verification", action=self.action())
                     group = None
@@ -1316,13 +1690,17 @@ class Operator:
                     observed.pop("readiness", None)
                 else:
                     raise AssertionError(decision)
+            except DrainFailed:
+                # Recorded as drain-failed; classify() now chooses the return.
+                group = None
             except (Refusal, Uncertain) as exc:
                 error = exc
                 observed["operation_error"] = True
 
     def rollback(self, iid):
         self.restore_header()
-        require(iid == self.header["iid"] and not self.j.last("exit-intent"), "rollback_refused")
+        require(self.kind() == "roll" and iid == self.header["iid"] and not self.j.last("exit-intent") and
+                not self.j.last("drain-failed"), "rollback_refused")
         # Failed apply verification is a reason to roll back. Read installed
         # state first instead of demanding that the failed apply verify again.
         # The root status verb refuses while apply holds its lock. A cut
@@ -1360,6 +1738,8 @@ class Operator:
         """Execute classify() decisions. Sole owner of ExitStandby."""
         self.restore_header()
         h, iid = self.header, self.header["iid"]
+        # replace and remove return a member only after a failed drain.
+        require(self.kind() not in DEPART_KINDS or self.unchanged(), "journal_kind")
         self.event("phase", phase="return")
         end = self.clock() + WAIT
         group, ready, error = None, None, None
@@ -1389,9 +1769,12 @@ class Operator:
                         intent = self.j.last("exit-intent")
                         if intent and group["members"][iid] != "Standby":
                             require(ready["status"]["edge"]["identity"] == intent["process"], "admission")
-                        expected = h["old"] if self.action() == "rollback" else h["new"]
+                        expected = h["old"] if self.action() == "rollback" or self.unchanged() else h["new"]
                         require(ready["status"]["binary_sha256"] == expected, "process")
+                        self.refuse_while_moving(ready["status"])
                         observed["readiness"] = "ok"
+                    except DrainMoving:
+                        raise
                     except (Refusal, Uncertain):
                         observed["readiness"] = "dropped"
                 elif action == "exit":
@@ -1416,6 +1799,8 @@ class Operator:
                     self.sleep(max(0, min(decision.delay, end - self.clock())))
                     group, observed = None, {}
                 elif action == "restore-minimum":
+                    # Roll after a drain: ExitStandby, then lift the fence, then minimum.
+                    self.lift_fence()
                     self.event("returned", process=self.j.last("exit-intent")["process"])
                     self.event("phase", phase="restore-minimum")
                     self.call("minimum", value=h["n"])
@@ -1425,22 +1810,531 @@ class Operator:
                     return
                 else:
                     raise AssertionError(decision)
+            except DrainMoving:
+                raise
             except (Refusal, Uncertain) as exc:
                 error = exc
                 observed["describe_error" if action == "describe" else "operation_error"] = True
 
+    def refuse_while_moving(self, status):
+        """Never ExitStandby a failed drain's member unless its agent shows
+        that no move step of this drain runs: a running move would finish
+        InService, publish ha_drained and refuse its traffic. Unknown or
+        malformed drain status proves nothing, so it refuses too (Fable r1
+        B1.2 c; Astra r2 B2.1). The operator cancels the drain, then resumes
+        the return. A move known to have ended, ok or not, returns fenced
+        and draining as before (section 25.4 failures)."""
+        h = self.header
+        if not self.unchanged() or self.j.last("exit-intent"):
+            return
+        d = status.get("drain") if isinstance(status.get("drain"), dict) else {}
+        running = d.get("transaction") == h["transaction"] and d.get("step") == "move" and \
+            d.get("result") == "running"
+        if d.get("state") == "known" and not running:
+            return
+        self.event("return-refused-moving", drain=d)
+        message = TEXT["drain_moving"].format(iid=h["iid"], transaction=h["transaction"])
+        self.say("ALERT", message)
+        raise DrainMoving(message)
+
     def finish_return(self, ready):
         h, iid = self.header, self.header["iid"]
+        self.lift_fence()
         s = ready["status"]
         if s["permit"].get("state") != "absent":
             require(s["permit"].get("transaction") == h["transaction"], "permit")
             self.event("phase", phase="revocation")
             self.box(iid, "revoke")
             require(self.box(iid)["permit"].get("state") == "absent", "permit")
-        self.event("done", outcome="failed-probe-recovered" if self.j.last("failed-probe") else "returned",
+        failed_drain = self.unchanged()
+        if self.j.last("drained") and not failed_drain:
+            self.drain_summary()
+        self.event("done", outcome="drain-failed" if failed_drain else
+                   "failed-probe-recovered" if self.j.last("failed-probe") else "returned",
                    provider_divergence=self.state.blocked.exists())
         self.state.finish()
+        if failed_drain:
+            self.say("ALERT", TEXT["drain_cancel"].format(iid=iid, transaction=h["transaction"]))
+            raise Refusal(TEXT["drain_failed"])
         self.say("done", TEXT["done"])
+
+    # Planned handovers (region HA spec section 25).
+
+    def unchanged(self):
+        """A failed drain: the member returns as it was, with no action run."""
+        return bool(self.j and self.j.last("drain-failed"))
+
+    def rule(self):
+        floor = self.j.last("floor") if self.j else None
+        return floor["rule"] if floor else "dr4"
+
+    def floor(self, kind, version=None):
+        """Section 25.9. Drain only if every live box publishes ha_take: 1 and
+        the release the transaction leaves running is at or above ha_floor."""
+        # reasons are definite findings below the floor, so DR-4 applies.
+        # errors mean the floor could not be read: refuse, never fall back.
+        reasons, errors, live = [], [], []
+        floor = self.c.get("ha_floor")
+        if floor is None or "data_prefix" not in self.c or "data_bucket" not in self.c:
+            reasons.append(TEXT["floor_config"])
+        else:
+            try:
+                for key in self.call("edges_list"):
+                    match = EDGES_KEY.fullmatch(key)
+                    if not match:
+                        continue
+                    try:
+                        e = self.call("edges_key", key=key)
+                    except (Refusal, Uncertain):
+                        errors.append(TEXT["floor_unreadable"].format(key=key))
+                        continue
+                    try:
+                        age = self.clock() - instant(e.get("generation") if isinstance(e, dict) else None)
+                    except Refusal:
+                        continue
+                    # DrainAckPeers' liveness: a file outside it is not a live box.
+                    if not -EDGES_SKEW <= age <= EDGES_MAX_AGE:
+                        continue
+                    live.append(match[1])
+                    take = e.get("ha_take")
+                    if not (type(take) is int and take == 1):
+                        reasons.append(TEXT["floor_box"].format(box=match[1]))
+                if kind == "replace":
+                    release = self.call("template_release", template=self.header["template"])
+                    if release_version(release) is None:
+                        # A SHA or suffixed release cannot be compared.
+                        errors.append(TEXT["floor_template"].format(release=release))
+                    elif below_floor(release, floor):
+                        reasons.append(TEXT["floor_template"].format(release=release))
+                if kind == "roll":
+                    if release_version(version) is None:
+                        errors.append(TEXT["floor_version"].format(release=version))
+                    elif below_floor(version, floor):
+                        reasons.append(TEXT["floor_version"].format(release=version))
+            except (Refusal, Uncertain) as exc:
+                errors.append(str(exc))
+        if errors:
+            self.event("floor-error", errors=errors, reasons=reasons)
+            for reason in errors:
+                self.say("floor", reason)
+            raise Refusal(TEXT["floor_error"])
+        rule = "dr4" if reasons else "drain"
+        self.event("floor", rule=rule, reasons=reasons, live=live, ha_floor=floor)
+        self.say("rule", TEXT["rule_drain"] if rule == "drain" else TEXT["rule_dr4"])
+        for reason in reasons:
+            self.say("floor", reason)
+        return rule
+
+    def drain_failed(self, reasons, report=None):
+        self.event("drain-failed", reasons=reasons, report=report)
+        for reason in reasons:
+            self.say("ALERT", TEXT["drain_reason"].format(reason=reason))
+        raise DrainFailed(TEXT["drain_failed"])
+
+    def drain(self):
+        h = self.header
+        tx = h["transaction"]
+        self.event("phase", phase="drain")
+        # A dropped session leaves the agent's move step running; the verb
+        # run again joins it (Fable B1.2 b). Bounded: DRAIN_TRIES sessions.
+        for attempt in range(1, DRAIN_TRIES + 1):
+            try:
+                r = self.box(h["iid"], "drain", transaction=tx)
+                break
+            except Uncertain as exc:
+                self.event("drain-uncertain", attempt=attempt, reason=str(exc))
+                if attempt == DRAIN_TRIES:
+                    self.drain_failed([str(exc)])
+            except Refusal as exc:
+                self.drain_failed([str(exc)])
+        report = r.get("report") if isinstance(r, dict) else None
+        if not isinstance(report, dict):
+            self.drain_failed([TEXT["drain_report"]])
+        if not (r.get("exit") == 0 and report.get("transaction") == tx and report.get("step") == "move" and
+                report.get("result") == "ok" and report.get("fence") == tx and
+                isinstance(report.get("incarnation"), str) and
+                re.fullmatch(r"[0-9a-f]{32}", report["incarnation"])):
+            reasons = report.get("reasons")
+            if (report.get("transaction") != tx or not isinstance(reasons, list) or not reasons or
+                    not all(isinstance(x, str) for x in reasons)):
+                reasons = [TEXT["drain_report"]]
+            self.drain_failed(reasons[:32], report)
+        self.event("drained", incarnation=report["incarnation"], report=report)
+        return report
+
+    def locks_naming_member(self):
+        """Every lock in the region's data bucket that names the member and is
+        neither a release marker nor another box's (section 25.6 step 4).
+        The bucket and prefix are the tool's own config, never the member's
+        word. Each host the drain moved must be found with a lock, or the
+        sweep looked in the wrong place."""
+        ident = self.header["identity"]
+        ref, iid = ident["box_ref"], self.header["iid"]
+        bucket, prefix = self.c["data_bucket"], self.c["data_prefix"]
+        # A cross-check only: a member naming another bucket is misconfigured.
+        e = self.call("edges", box_ref=ref)
+        named = e.get("data_bucket") if isinstance(e, dict) else None
+        if named != bucket:
+            raise Refusal(TEXT["data_bucket_mismatch"].format(bucket=named))
+        report = (self.j.last("drained") or {}).get("report") or {}
+        moved = {m.get("host") for m in report.get("moved") or [] if isinstance(m, dict)}
+        held, seen = [], set()
+        for host in self.call("lock_hosts", bucket=bucket, prefix=prefix):
+            if not HOST_NAME.fullmatch(host):
+                continue
+            v = self.call("lock", bucket=bucket, prefix=prefix, host=host)
+            if v.get("absent") is True:
+                continue
+            seen.add(host)
+            lock = v.get("lock")
+            owner = lock.get("owner") if isinstance(lock, dict) else None
+            if isinstance(lock, dict) and (lock.get("carlos_release") is not None or
+                                           (isinstance(owner, str) and owner.startswith("released/v1;"))):
+                continue
+            if not isinstance(owner, str):
+                held.append(host)
+            elif owner.startswith("box/v1;"):
+                fields = owner[len("box/v1;"):].split(";")
+                if "ref=" + ref in fields or "iid=" + iid in fields:
+                    held.append(host)
+            elif ref in owner or iid in owner:
+                held.append(host)
+        for host in sorted(moved - seen):
+            raise Refusal(TEXT["lock_sweep_missed"].format(host=host))
+        return held
+
+    def pre_action(self):
+        """H5 and R3.1: the locks, then the fence, the drain and the
+        incarnation, read once more right before the provider action."""
+        h, tx = self.header, self.header["transaction"]
+        drained = self.j.last("drained")
+        try:
+            held = self.locks_naming_member()
+            s = self.box(h["iid"])
+            self.identity(s, h["iid"])
+        except (Refusal, Uncertain) as exc:
+            self.drain_failed([str(exc)])
+        if held:
+            self.drain_failed([TEXT["lock_held"].format(hosts=", ".join(held[:20]))])
+        fence, d = s.get("fence") or {}, s.get("drain") or {}
+        if not (fence.get("state") == "present" and fence.get("transaction") == tx):
+            self.drain_failed([TEXT["fence_missing"]])
+        if not (d.get("state") == "known" and d.get("transaction") == tx and d.get("step") == "move" and
+                d.get("result") == "ok"):
+            self.drain_failed([TEXT["drain_void"]])
+        if not drained or d.get("incarnation") != drained["incarnation"]:
+            self.drain_failed([TEXT["incarnation"]])
+        self.event("pre-action-checked", fence=fence, drain=d)
+
+    def stop_edge(self):
+        """R3.1: stop carlos-edge.service under the fence and prove it gone."""
+        h, tx = self.header, self.header["transaction"]
+        self.event("phase", phase="edge-stop")
+        r = self.box(h["iid"], "edge-stop")
+        if not (r.get("main_pid") == 0 and r.get("active_state") in {"inactive", "failed"}):
+            self.alert("edge_running")
+        s = self.box(h["iid"])
+        self.identity(s, h["iid"])
+        fence = s.get("fence") or {}
+        if not (fence.get("state") == "present" and fence.get("transaction") == tx):
+            self.alert("fence_missing")
+        self.event("edge-stopped", systemd=r, fence=fence)
+
+    def fence_clear(self):
+        h = self.header
+        s = self.box(h["iid"], "fence-clear", transaction=h["transaction"])
+        self.identity(s, h["iid"])
+        require((s.get("fence") or {}).get("state") == "absent", "fence_missing")
+        self.event("fence-cleared", fence=s["fence"])
+
+    def lift_fence(self):
+        if self.j.last("drained") and not self.unchanged() and not self.j.last("fence-cleared"):
+            self.fence_clear()
+
+    def start_depart(self, iid, kind, transaction=None):
+        require(kind in DEPART_KINDS, "unsupported")
+        require(transaction is None or (isinstance(transaction, str) and TX.fullmatch(transaction) and
+                                        not transaction.startswith(("probe-", "-"))), "record")
+        require(self.state.held and self.state.active_id() is None, "active")
+        tx = uuid.uuid4().hex if transaction is None else transaction
+        self.j = self.state.create(dict(kind=kind, transaction=tx, config=self.c, iid=iid,
+                                        attended_by=self.attended))
+        self.header = self.j.events[0]
+        self.say("journal", str(self.j.path))
+        try:
+            g, s = self.preflight(iid)
+            if kind == "remove":
+                self.check_remove(g, iid)
+        except Exception:
+            self.event("done", outcome="preflight-refused")
+            self.state.finish()
+            raise
+        details = dict(old=s["binary_sha256"], new=s["binary_sha256"], n=g["desired"],
+                       members=sorted(g["members"]),
+                       identity={k: s[k] for k in ("iid", "boot_id", "account", "region", "group",
+                                                   "config_digest", "box_ref")},
+                       original_process=s["edge"]["identity"], template=g["template"])
+        self.event("validated", **details)
+        self.header = dict(self.header, **details)
+        return self.depart()
+
+    def check_remove(self, g, iid):
+        require(g["desired"] - 1 >= 2, "remove_minimum")
+        pools = self.member_edges[iid].get("served_pools")
+        require(isinstance(pools, list) and all(isinstance(p, str) for p in pools), "remove_pools_unknown")
+        served = set()
+        for member, e in self.member_edges.items():
+            theirs = e.get("served_pools")
+            # Unknown served_pools prove nothing, so they serve nothing here.
+            if member != iid and isinstance(theirs, list) and all(isinstance(p, str) for p in theirs):
+                served.update(theirs)
+        for pool in pools:
+            if pool not in served:
+                raise Refusal(TEXT["remove_pools"].format(pool=pool))
+
+    def depart(self):
+        """replace and remove: the shared shape, then the action and the watch.
+        Each step is decided from the journal and a fresh group read, so
+        resume continues where a cut left off."""
+        self.restore_header()
+        h, iid, kind, n = self.header, self.header["iid"], self.kind(), self.header["n"]
+        if self.j.last("done"):
+            self.state.finish()
+            return
+        if self.unchanged():
+            return self.return_member()
+        if not self.j.last("floor"):
+            if self.floor(kind) != "drain":
+                self.event("done", outcome="floor-refused")
+                self.state.finish()
+                raise Refusal(TEXT["floor_refused"])
+        require(self.rule() == "drain", "record")
+        # The H5 check passed before the first edge-stop was sent. A stopped
+        # agent cannot answer it again, so after a cut re-prove the stop and
+        # read the locks again instead (stop_and_terminate).
+        end = self.clock() + WAIT
+        peers_checked = False
+        while not self.j.last("intent", op="terminate"):
+            if self.clock() >= end:
+                self.alert("timeout")
+            g = self.snapshot()
+            self.invariant(g)
+            phase = g["members"].get(iid)
+            if phase == "InService":
+                require(not self.j.last("drained"), "held")
+                if not peers_checked:
+                    for member in h["members"]:
+                        require(self.call("online", iid=member) is True, "offline")
+                        require(g["members"][member] == "InService" and g["healthy"].get(member) is True and
+                                all(t.get(member) == "healthy" for t in g["targets"]), "peer")
+                        self.readiness(member)
+                    peers_checked = True
+                if g["minimum"] == g["desired"] == n:
+                    self.event("phase", phase="lower-minimum")
+                    self.call("minimum", value=n - 1)
+                elif g["minimum"] == n - 1 and g["desired"] == n:
+                    self.event("phase", phase="enter-standby")
+                    if not self.j.last("enter-activity-baseline"):
+                        self.event("enter-activity-baseline", activities=self.call("activities", iid=iid))
+                    result = self.call("enter", iid=iid, decrement=True)
+                    if result.get("activity"):
+                        self.event("enter-activity", activity=result["activity"])
+                    end = self.clock() + WAIT
+                else:
+                    self.alert("members")
+                continue
+            if phase not in {"Standby", "EnteringStandby"}:
+                self.alert("members")
+            # EnterStandby is asynchronous: while entry is pending check the
+            # capacity only, then wait for the settled Standby state.
+            require(g["minimum"] == g["desired"] == n - 1, "held")
+            if phase != "Standby" or not all(t.get(iid, "unused") == "unused" for t in g["targets"]):
+                self.sleep(max(0, min(5, end - self.clock())))
+                continue
+            self.standby(g)
+            for member in h["members"]:
+                if member != iid:
+                    require(g["members"][member] == "InService" and g["healthy"].get(member) is True and
+                            all(t.get(member) == "healthy" for t in g["targets"]), "peer")
+            if not self.stop_sent():
+                try:
+                    if not self.j.last("drained"):
+                        self.drain()
+                    self.pre_action()
+                except DrainFailed:
+                    return self.return_member()
+            self.stop_and_terminate()
+        return self.depart_watch()
+
+    def stop_and_terminate(self):
+        """Prove the edge stopped, read the locks once more now that the
+        member can change nothing, then make the provider call."""
+        iid = self.header["iid"]
+        self.stop_edge()
+        if self.locks_naming_member():
+            self.alert("lock_held_after_stop")
+        self.event("phase", phase="terminate")
+        try:
+            result = self.call("terminate", iid=iid, decrement=False)
+            if result.get("activity"):
+                self.event("terminate-activity", activity=result["activity"])
+        except Uncertain:
+            pass
+
+    def previous_terminate_activities(self, seq):
+        """Activity IDs earlier terminate attempts own: those their responses
+        named, and those listed when an earlier attempt was decided."""
+        ids = set()
+        for r in self.j.events:
+            if r.get("seq", 0) >= seq:
+                break
+            if r["kind"] == "response" and r.get("op") == "terminate" and isinstance(r.get("result"), dict):
+                if r["result"].get("activity"):
+                    ids.add(r["result"]["activity"])
+            if r["kind"] == "terminate-decision":
+                ids.update(a.get("id") for a in r["facts"].get("activities", []) if a.get("id"))
+        return sorted(ids)
+
+    def stop_sent(self):
+        return any(r["kind"] == "intent" and r.get("op") == "session" and
+                   r["args"].get("verb") == "edge-stop" for r in self.j.events)
+
+    def depart_watch(self):
+        h, iid, kind, n = self.header, self.header["iid"], self.kind(), self.header["n"]
+        survivors = [m for m in h["members"] if m != iid]
+        start = self.j.last("intent", op="terminate")["at"]
+        end = self.clock() + WAIT
+        departed_at = replacement = None
+        retries = 0
+        while True:
+            if self.clock() >= end:
+                self.alert("watch_timeout")
+            g = self.snapshot()
+            require(g["maximum"] == n and g["template"] == h["template"], "members")
+            phase = g["members"].get(iid)
+            # Every pass, a fresh start or a resume, asks terminate_decision.
+            intent = self.j.last("intent", op="terminate")
+            settled = phase is None or phase.startswith("Terminat")
+            response = next((r for r in self.j.events if r["kind"] == "response" and
+                             r.get("intent") == intent["seq"]), None)
+            result = response.get("result") if response else None
+            facts = dict(phase=phase, intent_at=intent["at"], intent_seq=intent["seq"], now=self.clock(),
+                         retries=retries, answered=response is not None,
+                         activity_id=result.get("activity") if isinstance(result, dict) else None,
+                         previous_ids=self.previous_terminate_activities(intent["seq"]),
+                         activities=[] if settled or phase != "Standby" else
+                         [a for a in self.call("activities", iid=iid) if a.get("kind") == "terminate"])
+            decision = terminate_decision(facts)
+            if not settled:
+                self.event("terminate-decision", action=decision.action, reason=decision.reason, facts=facts)
+            if decision.action == "fail":
+                # An explicit, recoverable stop; the journal stays for resume.
+                self.alert(decision.reason or "terminate_status")
+            if decision.action == "retry":
+                retries += 1
+                self.stop_and_terminate()
+                continue
+            if decision.action == "wait":
+                self.sleep(max(0, min(decision.delay, end - self.clock())))
+                continue
+            require(decision.action == "done", "record")
+            others = sorted(m for m in g["members"] if m != iid)
+            if not self.j.last("terminate-checked"):
+                # The provider check behind H4: terminating the Standby member
+                # changed neither desired nor membership.
+                if not (g["desired"] == g["minimum"] == n - 1 and others == survivors):
+                    self.alert("desired_changed", failed=True)
+                self.event("terminate-checked", desired=g["desired"], members=sorted(g["members"]))
+            if kind == "replace" and g["desired"] < n:
+                self.event("phase", phase="restore-desired")
+                self.call("desired", value=n)
+                continue
+            if kind == "replace" and g["minimum"] < n:
+                self.event("phase", phase="restore-minimum")
+                self.call("minimum", value=n)
+                continue
+            if departed_at is None:
+                if h["identity"]["box_ref"] not in [EDGES_KEY.fullmatch(k)[1] for k in self.call("edges_list")
+                                                    if EDGES_KEY.fullmatch(k)]:
+                    departed_at = self.clock()
+                    self.event("departure-finished", seconds=departed_at - start)
+            healthy = lambda m: (g["members"].get(m) == "InService" and g["healthy"].get(m) is True and
+                                 all(t.get(m) == "healthy" for t in g["targets"]))
+            ready = all(healthy(m) for m in survivors)
+            if kind == "replace":
+                new = [m for m in others if m not in h["members"]]
+                require(len(new) <= 1 and g["desired"] == g["minimum"] == n, "members")
+                ready = ready and len(new) == 1 and healthy(new[0])
+                if ready and replacement is None:
+                    try:
+                        require(self.call("online", iid=new[0]) is True, "offline")
+                        e = self.readiness(new[0])["edges"]
+                        # Section 25.9: the replacement is at the floor too.
+                        require(type(e.get("ha_take")) is int and e["ha_take"] == 1, "admission")
+                        replacement = new[0]
+                        self.event("replacement-admitted", iid=replacement, seconds=self.clock() - start)
+                    except (Refusal, Uncertain):
+                        ready = False
+                ready = ready and replacement is not None
+            elif not (g["desired"] == g["minimum"] == n - 1 and others == survivors):
+                self.alert("desired_changed", failed=True)
+            if ready and departed_at is not None:
+                return self.finish_depart(start, departed_at, replacement)
+            self.sleep(max(0, min(5, end - self.clock())))
+
+    def drain_summary(self, **extra):
+        """The drain's outcome for the operator: one JSON line, journaled."""
+        h = self.header
+        report = (self.j.last("drained") or {}).get("report") or {}
+        holds = report.get("holds") if isinstance(report.get("holds"), dict) else {}
+        summary = dict(transaction=h["transaction"], transaction_kind=self.kind(), member=h["iid"],
+                       hosts_moved=len(report.get("moved") or []),
+                       hosts_released=len(report.get("released") or []),
+                       longest_hold_ms=holds.get("longest_ms"), todays_answer=holds.get("todays_answer"),
+                       connections_closed_at_bound=report.get("connections_closed_at_bound"), **extra)
+        self.event("report", **summary)
+        print(json.dumps(summary, sort_keys=True), file=self.output, flush=True)
+
+    def cancel_drain(self, iid, transaction):
+        """drain --cancel for a transaction closed after a failed drain. The
+        root verb removes the fence and fails unless the agent or systemd
+        confirmed the stop; status proves it."""
+        require(self.state.held and isinstance(transaction, str) and TX.fullmatch(transaction) and
+                not transaction.startswith("-"), "record")
+        self.j = self.state.load(transaction)
+        self.header = self.j.events[0]
+        done = self.j.last("done")
+        # A closed failed drain, or one whose return stopped because the
+        # agent still moved hosts (refuse_while_moving).
+        stopped = not done and self.j.last("return-refused-moving")
+        require(self.kind() in (self.journal_kind,) + DEPART_KINDS and self.header["iid"] == iid and
+                (stopped or done and done.get("outcome") == "drain-failed") and self.j.last("drain-failed"),
+                "cancel_refused")
+        self.header = dict(self.header, **{k: v for k, v in (self.j.last("validated") or {}).items()
+                                           if k not in {"seq", "previous", "hash", "kind", "at"}})
+        r = self.box(iid, "drain-cancel", transaction=transaction)
+        if r.get("exit") == 1:
+            self.event("drain-cancel-failed", detail=r.get("detail"))
+            raise Refusal(TEXT["cancel_failed"].format(detail=r.get("detail")))
+        self.identity(r, iid)
+        fence = r.get("fence") or {}
+        drain = r.get("drain") or {}
+        if fence.get("state") != "absent" or drain.get("transaction") == transaction:
+            self.event("drain-cancel-failed", fence=fence, drain=drain)
+            raise Refusal(TEXT["cancel_failed"].format(detail=json.dumps(dict(fence=fence, drain=drain))))
+        self.event("drain-cancelled", fence=fence, drain=drain, attended_by=self.attended)
+        self.say("cancel-drain", TEXT["cancelled"])
+
+    def finish_depart(self, start, departed_at, replacement):
+        h, kind, n = self.header, self.kind(), self.header["n"]
+        # R3.1: the fence lived on the member's disk, which went with it.
+        self.event("fence-moot", reason=TEXT["fence_moot"])
+        self.say("fence", TEXT["fence_moot"])
+        self.drain_summary(replacement=replacement, departure_seconds=departed_at - start)
+        self.event("done", outcome="replaced" if kind == "replace" else "removed")
+        self.state.finish()
+        self.say("done", TEXT["replaced"] if kind == "replace" else TEXT["removed"].format(n=n - 1))
+
 
 
 def main(argv=None):
@@ -1448,8 +2342,16 @@ def main(argv=None):
     parser.add_argument("--config", required=True, help=TEXT["config"])
     parser.add_argument("--attended-by", help=TEXT["attended"])
     sub = parser.add_subparsers(dest="command", required=True)
-    for verb in ("plan", "roll", "rollback", "resume", "status", "return", "abandon", "close-lost"):
-        p = sub.add_parser(verb, help=TEXT[verb])
+    for verb in ("plan", "roll", "replace", "remove", "rollback", "resume", "status", "return", "abandon",
+                 "close-lost", "cancel-drain"):
+        p = sub.add_parser(verb, help=TEXT["cancel_drain" if verb == "cancel-drain" else verb])
+        if verb == "cancel-drain":
+            p.add_argument("--member", required=True, help=TEXT["member"])
+            p.add_argument("--transaction", required=True, help=TEXT["transaction"])
+            continue
+        if verb in {"replace", "remove"}:
+            p.add_argument("--member", required=True, help=TEXT["member"])
+            p.add_argument("--transaction", help=TEXT["depart_transaction"])
         if verb in {"plan", "roll", "rollback"}:
             p.add_argument("--member", required=True, help=TEXT["member"])
         if verb in {"plan", "roll"}:
@@ -1461,9 +2363,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     journal = None
     try:
-        if args.command == "roll" and args.transaction is not None:
+        if args.command in {"roll", "replace", "remove"} and args.transaction is not None:
             require(TX.fullmatch(args.transaction) and
-                    not args.transaction.startswith("probe-"), "record")
+                    not args.transaction.startswith(("probe-", "-")), "record")
         require(os.geteuid() == 0, "root")
         require(sys.stdin.isatty() or bool(args.attended_by and args.attended_by.strip()), "attended_required")
         config = validate_config(decode(Path(args.config).read_bytes()))
@@ -1483,6 +2385,16 @@ def main(argv=None):
             elif args.command == "roll":
                 try:
                     op.roll(args.member, args.to_sha256, transaction=args.transaction)
+                finally:
+                    journal = op.j
+            elif args.command in {"replace", "remove"}:
+                try:
+                    op.start_depart(args.member, args.command, transaction=args.transaction)
+                finally:
+                    journal = op.j
+            elif args.command == "cancel-drain":
+                try:
+                    op.cancel_drain(args.member, args.transaction)
                 finally:
                     journal = op.j
             else:

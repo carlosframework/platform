@@ -1465,6 +1465,41 @@ func TestEdgesFileAdvertisesBurstNotices(t *testing.T) {
 	}
 }
 
+// An HA box says ha_take: 1 (region HA §25.7): its edge answers take
+// requests itself, and a draining box sends takes only to a file that says
+// so. Every other box's file is unchanged: no ha_take key at all.
+func TestEdgesFileAdvertisesHATake(t *testing.T) {
+	for name, tc := range map[string]struct {
+		caps []string
+		want string
+	}{
+		"an HA box":     {[]string{capRegionHA1}, "1"},
+		"a non-HA box":  {nil, ""},
+		"other ability": {[]string{"offline-1"}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, reg := release.NewDirStore(t.TempDir()), edgesTestRegistry(t)
+			seedRoute(t, reg, "app.example.com")
+			var last []byte
+			if err := edgesFilePass(context.Background(), s, reg, edgesFile{Box: "annie", Capabilities: tc.caps}, "1.2.3.4", &last); err != nil {
+				t.Fatal(err)
+			}
+			body, _, err := s.Get(context.Background(), "control/edges/annie.json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var raw map[string]json.RawMessage
+			if err := json.Unmarshal(body, &raw); err != nil {
+				t.Fatal(err)
+			}
+			got, ok := raw["ha_take"]
+			if tc.want == "" && ok || tc.want != "" && string(got) != tc.want {
+				t.Fatalf("ha_take = %q (present %v) in %s, want %q", got, ok, body, tc.want)
+			}
+		})
+	}
+}
+
 func TestEdgesFileHeadroomAloneDoesNotRewriteTheFile(t *testing.T) {
 	st := &putCountingStore{Store: release.NewDirStore(t.TempDir())}
 	reg := edgesTestRegistry(t)

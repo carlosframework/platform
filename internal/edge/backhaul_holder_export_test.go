@@ -245,3 +245,11 @@ func (s *BackhaulHolderScene) CancelHeldRequest(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 }
+
+// SenderFoldsDrained runs the sender's drained effects for ref, as its
+// fold does before a drained acknowledgement (§25.4 step 4).
+func (s *BackhaulHolderScene) SenderFoldsDrained(ref string) { s.sender.edge.runPeerDrained(ref) }
+
+// SenderFoldsUndrained runs the sender's effects of a later publication
+// of ref that no longer says drained.
+func (s *BackhaulHolderScene) SenderFoldsUndrained(ref string) { s.sender.edge.runPeerUndrained(ref) }

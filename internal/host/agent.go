@@ -276,6 +276,13 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 	if err = configureGroupAdmission(agentCtx, admission, groupBoot); err != nil {
 		log.Fatal(err)
 	}
+	// A group member's placement withdrawal follows its start fence from
+	// the first publication (region HA §25.15 R3.1): an agent restarted
+	// behind a fence publishes draining until fence-clear, so no peer
+	// places a wake it would refuse.
+	if admission != nil && admission.group {
+		boxDrain.setFenceSource(func() bool { return startFenced() })
+	}
 	admissionOption := wireAgentAdmission(admission, nil, nil, nil)
 	if admission != nil {
 		armedFixedAdmission.Store(admission)
@@ -1215,6 +1222,23 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		if act != nil {
 			act.SetHeldWakeHook(e.HeldWake)
 			if svc != nil {
+				// Planned-handover drain (region HA §25.4): this box's own
+				// state, peers' states from the edge's fold, and the
+				// holder-cache drop when a peer publishes drained.
+				svc.SetDrainingSource(boxDrain.IsDraining)
+				svc.SetPeerDrainView(e.PeerDraining)
+				e.SetPeerDrainedHook(svc.DropHoldersNaming)
+				e.SetPeerUndrainedHook(svc.AllowHoldersNaming)
+				// The drain driver and its agent-user-only socket (hadrain.go),
+				// on group members only: the drain verbs are theirs.
+				if admission != nil && admission.group {
+					driver := newDrainDriver(svc, e, boxDrain, groupStartFence.read)
+					healthWG.Add(1)
+					go func() {
+						defer healthWG.Done()
+						serveHADrainSocket(healthCtx, haDrainSocketPath, driver)
+					}()
+				}
 				svc.SetDutyView(func(rt registry.Route) boxchoice.WakeSnapshot {
 					if rt.IsSidecar() {
 						entry, ok := boxLifetimes.Lookup(rt.Host)

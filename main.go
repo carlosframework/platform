@@ -48,6 +48,11 @@ func main() {
 		}
 		return
 	}
+	// The drain verbs' agent call, run as the agent's user
+	// (internal/host/hadrain_call.go): plumbing, never typed.
+	if cmd == "__drain-call" {
+		os.Exit(host.RunDrainCall(args, os.Stdout))
+	}
 	if cmd == "__registry-child" {
 		if err := host.RunRegistryChild(args); err != nil {
 			log.Fatal(err)

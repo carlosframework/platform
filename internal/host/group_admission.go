@@ -113,8 +113,21 @@ func (a *fixedAdmission) applyRole(role boxroles.Role, known bool) error {
 func (a *fixedAdmission) startAllowed() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return !a.closed && a.refusal == "" && a.known && a.role == boxroles.Serve && a.TenantAdmitted()
+	return !a.closed && a.refusal == "" && a.known && a.role == boxroles.Serve && a.TenantAdmitted() && !(a.group && (startFenced() || drainStartsClosed()))
 }
+
+// drainStartsClosed is the agent's own start gate while it holds drain
+// state (hadrainstate.go): closed from an acknowledged withdrawal until
+// drain --cancel, so lifting the fence never opens a drain in progress. A
+// seam for tests.
+var drainStartsClosed = func() bool { return boxDrain.startClosed() }
+
+// startFenced reads the retained start fence (hadrainfence.go, region HA
+// §25.15 R3.1) at every start decision: a group member refuses every
+// tenant start while a fence is present, from any agent incarnation. A
+// seam for tests.
+var startFenced = func() bool { return groupStartFence.fenced() }
+
 func (a *fixedAdmission) EdgesRole() (boxroles.Role, bool, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()

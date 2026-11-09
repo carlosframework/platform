@@ -110,7 +110,7 @@ class Fake:
 
     def request(self, op, args):
         self.calls.append((op, copy.deepcopy(args)))
-        write = op in ("minimum", "enter", "exit", "complete", "desired") or (
+        write = op in ("minimum", "enter", "exit", "complete", "desired", "terminate") or (
             op == "session" and args["verb"] != "status")
         if write and self.fail_before and self.fault_at == len(self.writes) + 1:
             self.fault_at = None
@@ -1830,7 +1830,7 @@ class LiveFixtureTests(unittest.TestCase):
                     with patch.object(self.adapter, "invoke", return_value=raw):
                         result = self.adapter.request("activities", dict(iid=IID))
                     self.assertEqual(result, [dict(id=row["ActivityId"], iid=IID,
-                        time=1793891898.824, kind=kind)])
+                        time=1793891898.824, kind=kind, status=status)])
 
     def test_live_edges_and_root_frame(self):
         for box in (live.BOX, live.PEER_BOX):

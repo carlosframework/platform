@@ -81,6 +81,8 @@ func (a *Service) latchHALossLocked(e *actEntry) {
 	close(e.haRefused)
 	a.haLoss.hosts[e.host] = &haLeaseLoss{old: e, route: e.route, refused: e.haRefused}
 	a.holders.drop(e.host)
+	// A held request for a moving host gets F-A's answer now (handover.go).
+	a.pokeMoveLocked(e.host)
 }
 
 func haUnexpectedLoss(e *actEntry, err error) bool {

@@ -51,6 +51,48 @@ class DocumentPatternTests(unittest.TestCase):
                     self.assertAccepted(command)
                     self.assertAccepted(command, harness=True)
 
+    def test_planned_handover_forms(self):
+        # Region HA section 25: drain, fence-clear and the edge stop the roll
+        # tool sends for replace, remove and the drained roll.
+        for transaction in ("a", "t6_held-1", "A_9-" * 20):
+            for verb in ("drain", "drain-cancel", "fence-clear"):
+                command = frames.roll.AWS.remote_command(dict(verb=verb, transaction=transaction), NONCE)
+                with self.subTest(verb=verb, transaction=transaction):
+                    self.assertAccepted(command)
+                    self.assertAccepted(command, harness=True)
+        self.assertAccepted(frames.roll.AWS.remote_command({"verb": "edge-stop"}, NONCE))
+        drain = frames.roll.AWS.remote_command(dict(verb="drain", transaction="t6"), NONCE)
+        clear = frames.roll.AWS.remote_command(dict(verb="fence-clear", transaction="t6"), NONCE)
+        cancel = frames.roll.AWS.remote_command(dict(verb="drain-cancel", transaction="t6"), NONCE)
+        stop = frames.roll.AWS.remote_command({"verb": "edge-stop"}, NONCE)
+        bad = {
+            "leading dash": drain.replace("drain t6", "drain -t6"),
+            "cancel without bound": drain.replace(
+                "/usr/bin/timeout --signal=TERM --kill-after=30s 3600s /opt/carlos/carlos system group-maintenance drain t6",
+                "/opt/carlos/carlos system group-maintenance drain --cancel t6 && " + STATUS),
+            "cancel under the drain bound": drain.replace("drain t6", "drain --cancel t6 && " + STATUS),
+            "cancel without status": cancel.replace(" && " + STATUS, ""),
+            "cancel dash": cancel.replace("--cancel t6", "--cancel -t6"),
+            "cancel two transactions": cancel.replace("--cancel t6", "--cancel t6 t7"),
+            "two transactions": drain.replace("drain t6", "drain t6 t7"),
+            "long transaction": drain.replace("drain t6", "drain " + "a" * 81),
+            "drain without timeout": drain.replace("/usr/bin/timeout --signal=TERM --kill-after=30s 3600s ", ""),
+            "drain longer bound": drain.replace("3600s", "3601s"),
+            "fence-clear without status": clear.replace(" && " + STATUS, ""),
+            "fence-clear dash": clear.replace("fence-clear t6", "fence-clear -t6"),
+            "stop another unit": stop.replace("stop carlos-edge.service", "stop sshd.service"),
+            "start the edge": stop.replace("stop carlos-edge.service", "start carlos-edge.service"),
+            "stop without bound": stop.replace("/usr/bin/timeout --signal=TERM --kill-after=10s 120s ", ""),
+            "unescaped dot": stop.replace("carlos-edge.service;", "carlos-edgexservice;"),
+            "other property": stop.replace("--property=ActiveState", "--property=Environment"),
+        }
+        for addition in ("; id", " && id", " | sh"):
+            bad["drain " + repr(addition)] = drain.replace("drain t6", "drain t6" + addition)
+            bad["stop " + repr(addition)] = stop.replace("carlos-edge.service)", "carlos-edge.service" + addition + ")")
+        for label, command in bad.items():
+            with self.subTest(case=label):
+                self.assertRefused(command)
+
     def test_permit_payload_edges(self):
         payloads = [{}, {"x": ""}, {"x": "a"}, {"x": "ab"}, {"x": "abc"},
                     {"x": "'\" ; & | $ ` ( ) < > \n\r\\\x00"}, {"x": "\u2603"},
@@ -220,7 +262,7 @@ class DocumentPatternTests(unittest.TestCase):
                 elif char == "[":
                     end = source.index("]", index)
                     self.assertIn(source[index:end + 1], (
-                        "[0-9a-f]", "[A-Za-z0-9+/=]", "[A-Za-z0-9_-]", "[1-9]", "[1-5]", "[0-9]"))
+                        "[0-9a-f]", "[A-Za-z0-9+/=]", "[A-Za-z0-9_-]", "[A-Za-z0-9_]", "[1-9]", "[1-5]", "[0-9]"))
                     index = end
                 elif char == "{":
                     end = source.index("}", index)

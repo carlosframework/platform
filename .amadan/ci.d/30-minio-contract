@@ -480,4 +480,36 @@ if ! grep -q '^--- PASS: TestDBForwardMinio (' "$out4"; then
 	exit 1
 fi
 
+# The planned handover witnesses (region HA §25.10, held-requests Task 8):
+# two real activators and three real edges in one process, the HA lease,
+# litestream replication and the files store against this MinIO, as the
+# scoped user over the same bucket. Each run uses its own key prefix and
+# host names. TMPDIR is short because the instances' unix sockets live
+# beneath it. Same rule as above: both PASS lines must appear, because the
+# tests skip without CARLOS_MINIO_TEST.
+out5=$rundir/test-handover.log
+mkdir -p "$rundir/g"
+set +e
+CARLOS_MINIO_TEST=1 TMPDIR="$rundir/g" \
+	MINIO_ENDPOINT="http://127.0.0.1:$port" \
+	MINIO_SCOPED_KEY=scopeduser \
+	MINIO_SCOPED_SECRET=scopedsecret1 \
+	MINIO_BUCKET=contract-bucket \
+	go test ./internal/host/ -run 'TestHeldHandover.*Minio' -count=1 -v >"$out5" 2>&1
+test_status=$?
+set -e
+cat "$out5"
+if [ "$test_status" -ne 0 ]; then
+	exit "$test_status"
+fi
+for name in TestHeldHandoverTwoBoxMinio TestHeldHandoverLostLeaseMinio; do
+	if ! grep -q "^--- PASS: $name (" "$out5"; then
+		echo >&2
+		echo "the handover witness $name did not PASS: it was skipped, filtered out, or renamed." >&2
+		echo "It skips unless CARLOS_MINIO_TEST=1. Check the env block above and that" >&2
+		echo "$name still exists in internal/host." >&2
+		exit 1
+	fi
+done
+
 echo "minio contract: PASS"

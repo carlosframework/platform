@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/edgesfile"
+	"github.com/carlosframework/platform/internal/registry"
 )
 
 const backhaulSuspectTTL = 60 * time.Second
@@ -89,4 +90,61 @@ func (m *homeMap) backhaulAlternative(host, failed string, expected backhaulOwne
 		chosen = preferred
 	}
 	return chosen.Serving.Dial, chosen.Serving.Box, true
+}
+
+// handoverAlternative checks the ref a handover answer from destination
+// names, for a backhauled request for host with the checked owner (region
+// HA §25.5 "Cross-region first boxes"): not this box, a serving claim of
+// that owner for the name, and in destination's region view. It answers
+// the address to dial.
+func (m *homeMap) handoverAlternative(host, ref, destination string, owner backhaulOwner, now time.Time) (string, bool) {
+	if m == nil || m.self == "" || ref == "" || ref == m.self {
+		return "", false
+	}
+	snap := m.snapshot()
+	original := resolveHomeName(host, nil, false, snap.hosts)
+	if original.State != edgesfile.NameDialable || !owner.matches(backhaulOwnerOf(original.Authority)) {
+		return "", false
+	}
+	for _, c := range snap.hosts[original.Authority.Name].claims {
+		if c.Box == ref && c.Eligible && owner.matches(backhaulOwnerOf(c)) {
+			return m.boxInRegionSnapshot(snap, ref, destination, now)
+		}
+	}
+	return "", false
+}
+
+// handoverAuthority is name authority for the ref of a handover answer to
+// a front forward for rt, a box already in this box's view (§25.5
+// "Release"). When no peer publishes rt's name, the route itself is the
+// authority, and every box in view serves its pool. When the name is
+// published, its authority must be rt's own (host, account and app) and
+// ref must hold a serving claim of that authority. A held name refuses.
+func (m *homeMap) handoverAuthority(rt registry.Route, ref string) bool {
+	if m == nil || ref == "" {
+		return false
+	}
+	snap := m.snapshot()
+	res := resolveHomeName(rt.Host, nil, false, snap.hosts)
+	switch res.State {
+	case edgesfile.NameAbsent:
+		return true
+	case edgesfile.NameDialable:
+	default:
+		return false
+	}
+	a := res.Authority
+	target := a.Name
+	if a.Class == edgesfile.NameAlias {
+		target = a.TargetHost
+	}
+	if target != rt.Host || a.Account != registry.EffectiveAccount(rt.Account) || a.App != rt.App {
+		return false
+	}
+	for _, c := range snap.hosts[a.Name].claims {
+		if c.Box == ref && c.Eligible && c.Class == a.Class && c.Account == a.Account && c.App == a.App && c.TargetHost == a.TargetHost {
+			return true
+		}
+	}
+	return false
 }

@@ -43,6 +43,10 @@ type backhaulHolderCache struct {
 	mu      sync.Mutex
 	entries map[string]*list.Element
 	order   list.List
+	// drained is every ref whose drained publication this edge has folded
+	// (dropRef) and no later publication has cleared (allowRef): nothing
+	// naming it is remembered or followed (branch review r1, Astra B1.2).
+	drained map[string]bool
 }
 
 func (c *backhaulHolderCache) get(host string, owner backhaulOwner, now time.Time) string {
@@ -67,6 +71,9 @@ func (c *backhaulHolderCache) get(host string, owner backhaulOwner, now time.Tim
 func (c *backhaulHolderCache) remember(host, ref string, owner backhaulOwner, now time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.drained[ref] {
+		return false
+	}
 	if c.entries == nil {
 		c.entries = make(map[string]*list.Element)
 	}
@@ -96,6 +103,46 @@ func (c *backhaulHolderCache) drop(host, ref string, owner backhaulOwner) bool {
 		return true
 	}
 	return false
+}
+
+// isDrained is whether ref is refused as a holder: its drained
+// publication is folded here and not cleared since.
+func (c *backhaulHolderCache) isDrained(ref string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.drained[ref]
+}
+
+// allowRef ends dropRef's refusal of ref.
+func (c *backhaulHolderCache) allowRef(ref string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.drained, ref)
+}
+
+// dropRef forgets every entry naming ref (it published drained, §25.4
+// step 4), refuses ref from now until allowRef, so a delayed holder
+// answer naming ref neither installs nor is followed, and reports how many
+// entries went.
+func (c *backhaulHolderCache) dropRef(ref string) int {
+	if ref == "" {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.drained == nil {
+		c.drained = make(map[string]bool)
+	}
+	c.drained[ref] = true
+	n := 0
+	for host, el := range c.entries {
+		if el.Value.(backhaulHolderEntry).ref == ref {
+			delete(c.entries, host)
+			c.order.Remove(el)
+			n++
+		}
+	}
+	return n
 }
 
 func (e *Edge) dropBackhaulHolder(host, ref, reason string, owner backhaulOwner) {
@@ -145,12 +192,38 @@ func (t backhaulHolderTransport) RoundTrip(r *http.Request) (*http.Response, err
 	return resp, nil
 }
 
-func (e *Edge) backhaulAttempt(w http.ResponseWriter, r *http.Request, host, dial, box string, key []byte, owner backhaulOwner, retry bool) {
+// backhaulAttempt is one attempt of a backhauled request, and spends one
+// of r's attempts (nextForwardAttempt, replay.go): a §6.5 holder follow, a
+// connect fallback and a handover follow (§25.5) are the second and last.
+// On the first, a bodyless request is marked replayable: there is nothing
+// to copy, and a receiver honours the mark only for a host it is moving
+// (ruling 2026-11-09: no per-host HA mark crosses regions). A request
+// with a body is never copied here, never marked, and streams as it
+// always has; it gets today's answer from a draining box (§25.8). whole
+// is the (empty) copy on the second attempt.
+func (e *Edge) backhaulAttempt(w http.ResponseWriter, r *http.Request, host, dial, box string, key []byte, owner backhaulOwner, whole *wholeBody) {
+	n, ok := nextForwardAttempt(r)
+	if !ok {
+		// I4: never a third attempt.
+		e.logThrottled("backhaul-error "+box, fmt.Sprintf("backhaul %s to %s: no attempt left", host, box))
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	retry := n < maxForwardAttempts
+	if n == 1 && whole == nil && r.ContentLength == 0 && len(r.TransferEncoding) == 0 {
+		// HTTP/2 supplies a body object even when the request has none.
+		whole = &wholeBody{}
+	}
+	original := r
+	marked := false
+	if whole != nil {
+		marked = n == 1
+		r = whole.request(original, marked)
+	}
 	var nextDial, nextRef, nextReason string
 	// Only connection failures disprove a hint. A canceled client or an
 	// error after connecting says nothing about which box holds the lease.
 	var connectFailed, connected atomic.Bool
-	original := r
 	r = r.WithContext(httptrace.WithClientTrace(r.Context(), &httptrace.ClientTrace{
 		GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
 		ConnectDone: func(_, _ string, err error) {
@@ -165,6 +238,10 @@ func (e *Edge) backhaulAttempt(w http.ResponseWriter, r *http.Request, host, dia
 		},
 	}))
 	tr := backhaulHolderTransport{RoundTripper: e.backhaulTransport(dial), response: func(resp *http.Response) error {
+		// A handover answer is the platform's, to this hop only: never
+		// relayed to the client.
+		handover := resp.Header.Get(HandoverHeader)
+		resp.Header.Del(HandoverHeader)
 		if resp.StatusCode != http.StatusServiceUnavailable {
 			return nil
 		}
@@ -172,7 +249,30 @@ func (e *Edge) backhaulAttempt(w http.ResponseWriter, r *http.Request, host, dia
 		if ref != box {
 			e.dropBackhaulHolder(host, box, "holder refusal", owner)
 		}
-		if ref == "" || ref == "none" || ref == box {
+		if handover != "" {
+			// §25.5: followed only on a marked first attempt (H2, H3), to a
+			// ref in the destination's region view with the checked owner's
+			// name authority. Anything else is today's answer, with neither
+			// the §6.5 follow nor the holder learned from it.
+			if !marked || !retry {
+				return nil
+			}
+			hRef, _, ok := ParseHandover(handover)
+			if !ok || e.backhaulHolders.isDrained(hRef) {
+				return nil
+			}
+			now := time.Now()
+			addr, ok := e.homes.Load().handoverAlternative(host, hRef, box, owner, now)
+			if !ok {
+				return nil
+			}
+			if e.backhaulHolders.remember(host, hRef, owner, now) {
+				e.logThrottled("backhaul-holder-learn "+hRef, fmt.Sprintf("backhaul holder learned for %s: %s", host, hRef))
+			}
+			nextDial, nextRef, nextReason = addr, hRef, "handover"
+			return errBackhaulHolder
+		}
+		if ref == "" || ref == "none" || ref == box || e.backhaulHolders.isDrained(ref) {
 			return nil
 		}
 		now := time.Now()
@@ -211,14 +311,28 @@ func (e *Edge) backhaulAttempt(w http.ResponseWriter, r *http.Request, host, dia
 		e.logThrottled("backhaul-error "+box, fmt.Sprintf("backhaul %s to %s (%s): %v", host, box, dial, err))
 		w.WriteHeader(http.StatusBadGateway)
 	}
-	e.hopTo(w, r, host, dial, box, key, "backhaul", tr, onError, nil)
+	// A streamed body is watched for its end: an upstream that answers
+	// and closes before it has all gone (a draining box's at-once
+	// refusal) also closes the client connection (closeAfterEarlyAnswer).
+	var onResponse func(*http.Response)
+	var streamed *streamedBody
+	if whole == nil {
+		r, streamed = watchBody(r)
+		if streamed != nil {
+			onResponse = func(resp *http.Response) { closeAfterEarlyAnswer(w, r, streamed, resp) }
+		}
+	}
+	e.hopTo(w, r, host, dial, box, key, "backhaul", tr, onError, onResponse)
+	finishEarlyAnswer(w, streamed)
 	// The refused hop releases its capacity slot before the holder starts a
 	// response that may stream or remain upgraded indefinitely.
 	if nextRef != "" {
 		e.logThrottled("backhaul-retry "+nextRef, fmt.Sprintf("backhaul %s for %s: %s to %s", nextReason, host, box, nextRef))
 		// First attempt plus one retry, at most two attempts total. A connect
-		// fallback and a §6.5 holder follow spend the same retry budget.
-		// Start with the original context so trace callbacks cannot accumulate.
-		e.backhaulAttempt(w, original, host, nextDial, nextRef, key, owner, false)
+		// fallback, a §6.5 holder follow and a handover follow spend the
+		// same budget (nextForwardAttempt). Start with the original context
+		// so trace callbacks cannot accumulate; a marked bodyless request
+		// goes again unmarked.
+		e.backhaulAttempt(w, original, host, nextDial, nextRef, key, owner, whole)
 	}
 }

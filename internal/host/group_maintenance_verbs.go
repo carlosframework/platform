@@ -18,7 +18,7 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
-const groupMaintenanceHelp = `Usage: carlos system group-maintenance {status|permit|revoke|prepare|apply|rollback}
+const groupMaintenanceHelp = `Usage: carlos system group-maintenance {status|permit|revoke|prepare|apply|rollback|drain|fence-clear}
 Root only, on a group member. Use through the attended Session Manager operator.
   prepare --sha256 <digest>
           Verify the configured signed pointer, cache its artifact and write a request.
@@ -35,6 +35,16 @@ Root only, on a group member. Use through the attended Session Manager operator.
           Local only. A consumed rollback permit cannot be replayed.
   permit  Read at most 4096 bytes of permit JSON from stdin and install it.
   revoke  Remove the permit. Keep all consumed-action records.
+  drain <transaction>
+          Drain this member for a planned handover: withdraw it and wait for every
+          live box to acknowledge, install the start fence for the transaction,
+          then move every awake host away and drain the connections. Print the
+          agent's JSON report. Exit 0 only when the report's result is ok.
+  drain --cancel <transaction>
+          End the drain of the transaction and remove its start fence.
+  fence-clear <transaction>
+          Remove the start fence of the transaction. Another transaction's fence
+          is refused.
   status  Print one v1 JSON object, at most 8192 bytes. Make one local health GET.
 Status includes edge.started_at in UTC at second precision, derived from kernel boot time and clock ticks.
 It is a lower bound, up to two seconds early; compare with a generation at least two seconds later and check the edge identity has not changed.
@@ -58,15 +68,19 @@ func RunGroupMaintenance(args []string, in io.Reader, out, stderr io.Writer) int
 		}
 		return 0
 	}
-	verb, digest, err := maintenanceArguments(args)
+	verb, value, err := maintenanceArguments(args)
 	if err != nil {
 		fmt.Fprint(stderr, groupMaintenanceHelp)
 		return 2
 	}
+	digest, txn := value, ""
+	if drainVerb(verb) {
+		digest, txn = "", value
+	}
 	cmd := groupMaintenanceCommand{
 		a:    &systemApplier{etcDir: "/etc", optDir: release.OptDir(), dataDir: dataDir(), ops: productionSysOps()},
 		euid: os.Geteuid, root: "/", edge: maintenanceEdgeProcess,
-		client: maintenanceHealthClient(nil), sha256: digest,
+		client: maintenanceHealthClient(nil), sha256: digest, txn: txn,
 		startedAt: func(start string) (string, error) { return maintenanceProcessStartedAt("/proc", start) },
 		configure: configureMaintenanceApplier,
 	}
@@ -88,6 +102,33 @@ type groupMaintenanceCommand struct {
 	sha256    string
 	startedAt func(string) (string, error)
 	configure func(*systemApplier, map[string]string) error
+	// txn is the drain verbs' transaction.
+	txn string
+	// fence and drainCall are the start fence and the agent call; zero
+	// means production's (groupStartFence, execDrainCall: a child as the
+	// agent's user, hadrain_call.go).
+	fence     *fenceLocation
+	drainCall drainCaller
+}
+
+// drainVerb is whether verb is one of the drain verbs, whose argument is a
+// transaction.
+func drainVerb(verb string) bool {
+	return verb == "drain" || verb == "drain-cancel" || verb == "fence-clear"
+}
+
+func (cmd *groupMaintenanceCommand) fenceAt() fenceLocation {
+	if cmd.fence != nil {
+		return *cmd.fence
+	}
+	return groupStartFence
+}
+
+func (cmd *groupMaintenanceCommand) agent() drainCaller {
+	if cmd.drainCall != nil {
+		return cmd.drainCall
+	}
+	return execDrainCall
 }
 
 func (cmd *groupMaintenanceCommand) run(ctx context.Context, verb string, in io.Reader, out io.Writer) error {
@@ -101,7 +142,7 @@ func (cmd *groupMaintenanceCommand) run(ctx context.Context, verb string, in io.
 	if c == nil {
 		return errors.New("group marker required")
 	}
-	if verb != "permit" && verb != "revoke" && verb != "status" && verb != "prepare" && verb != "apply" && verb != "rollback" {
+	if verb != "permit" && verb != "revoke" && verb != "status" && verb != "prepare" && verb != "apply" && verb != "rollback" && !drainVerb(verb) {
 		return errors.New("unknown operation")
 	}
 	// Use the same lock and refusal behavior as system apply. Refuse before
@@ -144,6 +185,16 @@ func (cmd *groupMaintenanceCommand) run(ctx context.Context, verb string, in io.
 	}
 	if verb == "rollback" {
 		return cmd.rollback(ctx, c)
+	}
+	switch verb {
+	case "drain":
+		return cmd.runDrain(ctx, out)
+	case "drain-cancel":
+		return cmd.runDrainCancel(ctx)
+	case "fence-clear":
+		// Root's fence file only (hadrain_call.go): an agent still holding
+		// drain state keeps its own start gate closed until its cancel.
+		return cmd.fenceAt().remove(cmd.txn)
 	}
 	var body []byte
 	var permit groupMaintenancePermit
@@ -205,6 +256,24 @@ type groupMaintenanceStatus struct {
 	BinaryError  *string                  `json:"binary_error"`
 	Permit       maintenancePermitStatus  `json:"permit"`
 	Health       maintenanceHealthStatus  `json:"health"`
+	// Fence and Drain are the planned-handover state (region HA §25.4,
+	// §25.15 R3.1): the start fence on disk, and the agent's drain and
+	// incarnation, for the roll tool's pre-action check (H5).
+	Fence maintenanceFenceStatus `json:"fence"`
+	Drain maintenanceDrainStatus `json:"drain"`
+}
+type maintenanceFenceStatus struct {
+	State       string  `json:"state"`
+	Transaction *string `json:"transaction"`
+	Error       *string `json:"error"`
+}
+type maintenanceDrainStatus struct {
+	State       string  `json:"state"`
+	Incarnation *string `json:"incarnation"`
+	Transaction *string `json:"transaction"`
+	Step        *string `json:"step"`
+	Result      *string `json:"result"`
+	Error       *string `json:"error"`
 }
 type maintenanceProcessStatus struct {
 	State          string  `json:"state"`
@@ -297,6 +366,7 @@ func (cmd *groupMaintenanceCommand) permitStatus(c *hostenv.GroupConfig, hasDir 
 
 func (cmd *groupMaintenanceCommand) status(ctx context.Context, c *hostenv.GroupConfig, permit maintenancePermitStatus, out io.Writer) error {
 	s := groupMaintenanceStatus{V: 1, Instance: c.InstanceID, BootID: c.BootID, Account: c.Account, Region: c.AWSRegion, Group: c.Group, ConfigDigest: c.ConfigDigest, BoxRef: groupReferenceOf(c.Account, c.InstanceID), Permit: permit, Health: maintenanceHealthStatus{State: "unknown"}, Edge: maintenanceProcessStatus{State: "unknown"}}
+	s.Fence, s.Drain = cmd.handoverStatus(ctx)
 	digest, err := maintenanceBinaryDigest(systemBinaryPath(cmd.a.optDir))
 	if err == nil {
 		s.BinarySHA256 = &digest
@@ -372,6 +442,17 @@ func maintenanceArguments(args []string) (string, string, error) {
 	}
 	if len(args) == 1 && (args[0] == "permit" || args[0] == "revoke" || args[0] == "status" || args[0] == "apply" || args[0] == "rollback") {
 		return args[0], "", nil
+	}
+	// A transaction argument never starts with "-", so a flag is never
+	// read as one.
+	txn := func(s string) bool { return groupTransactionID.MatchString(s) && s[0] != '-' }
+	switch {
+	case len(args) == 2 && args[0] == "drain" && txn(args[1]):
+		return "drain", args[1], nil
+	case len(args) == 3 && args[0] == "drain" && args[1] == "--cancel" && txn(args[2]):
+		return "drain-cancel", args[2], nil
+	case len(args) == 2 && args[0] == "fence-clear" && txn(args[1]):
+		return "fence-clear", args[1], nil
 	}
 	return "", "", errGroupMaintenance
 }

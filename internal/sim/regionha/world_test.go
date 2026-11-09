@@ -724,6 +724,7 @@ func runSeed(seed int64, verbose bool) *world {
 		dutyLegacySidecarWitness(w, seed)
 	}
 	runGroupScenario(w, seed)
+	runHandoverScenario(w, seed)
 	return w
 }
 

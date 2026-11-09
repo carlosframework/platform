@@ -281,3 +281,30 @@ func TestBackhaulHolderUpgrade(t *testing.T) {
 		t.Fatalf("upgrade calls=%d/%d", a, b)
 	}
 }
+
+// Branch review r1, Astra B1.2: a holder answer that names a box arrives
+// after this edge folded that box's drained publication (a backhaul whose
+// 503 was delayed past the acknowledgement). It is neither followed nor
+// remembered: the 503 is relayed, today's answer. A later publication
+// that no longer says drained makes the box a holder again.
+func TestBackhaulHolderAnswerAfterDrainedIsIgnored(t *testing.T) {
+	svc, rt, bucket, _ := backhaulHeldService(t, "betty")
+	s := edge.NewBackhaulHolderScene(t, bucket, svc, rt)
+	s.SenderFoldsDrained("betty")
+	for i := 0; i < 2; i++ {
+		status, headers, body := s.Request(t, "GET", "/", "")
+		if status != 503 || headers.Get("X-Carlos-Holder") != "betty" || body != unreachableBody {
+			t.Fatalf("after drained: %d %v %q", status, headers, body)
+		}
+	}
+	if a, b := s.Counts(); a != 2 || b != 0 {
+		t.Fatalf("calls=%d/%d; the drained holder was followed or remembered", a, b)
+	}
+	s.SenderFoldsUndrained("betty")
+	if status, _, body := s.Request(t, "GET", "/", ""); status != 200 || !strings.HasPrefix(body, "holder|") {
+		t.Fatalf("after a later publication: %d %q", status, body)
+	}
+	if a, b := s.Counts(); a != 3 || b != 1 {
+		t.Fatalf("calls=%d/%d; want the holder followed again", a, b)
+	}
+}

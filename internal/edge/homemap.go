@@ -166,8 +166,20 @@ type edgesFileView struct {
 	Capabilities          json.RawMessage `json:"capabilities"`
 	HibernationConfigured json.RawMessage `json:"hibernation_configured"`
 	Draining              json.RawMessage `json:"draining"`
-	Role                  json.RawMessage `json:"role"`
-	Headroom              json.RawMessage `json:"headroom"`
+	// HADrained is a planned handover's last step (region HA §25.4 step
+	// 4): no lease names the box. Placement reads it as local-denied, and
+	// a fold that first sees it drops holder-cache entries naming the box
+	// (hadrain.go).
+	HADrained json.RawMessage `json:"ha_drained"`
+	// HADrain is the drain publication's identity (transaction and ID),
+	// which an acknowledgement names.
+	HADrain json.RawMessage `json:"ha_drain"`
+	// HATake is 1 when the box answers take requests itself (region HA
+	// §25.7, hatake.go). A take is sent only to a file that says so: on an
+	// older box the take path would reach a tenant's app.
+	HATake   json.RawMessage `json:"ha_take"`
+	Role     json.RawMessage `json:"role"`
+	Headroom json.RawMessage `json:"headroom"`
 	// placementNull is an explicit "placement": null. The holder decoder
 	// reads it as "" as before; cold-wake placement refuses it, because an
 	// omitted or empty placement is the home scope and null is neither.
@@ -376,6 +388,17 @@ type homeMap struct {
 	hostsAge  time.Duration
 	actedGen  uint64
 	actedOK   bool
+
+	// drainAcks remembers answered drain asks (hadrain.go). peerDrained is
+	// the edge's drained effects (nil: none), and drainedNoted, guarded by
+	// drainedMu, the publication ID of each drained file whose effects
+	// completed.
+	drainAcks   drainAcks
+	peerDrained func(ref string)
+	// peerUndrained runs when a box noted drained no longer is.
+	peerUndrained func(ref string)
+	drainedMu     sync.Mutex
+	drainedNoted  map[string]uint64
 }
 
 func newHomeMap(s release.Store, self string) *homeMap {
@@ -396,6 +419,8 @@ func (e *Edge) newHomeMap() *homeMap {
 	m.health = e.lbHealth
 	m.watch = e.changeWatch
 	m.departureTick = e.departureTick
+	m.peerDrained = e.runPeerDrained
+	m.peerUndrained = e.runPeerUndrained
 	return m
 }
 
@@ -620,6 +645,7 @@ func (m *homeMap) refreshHosts(ctx context.Context) error {
 	wake := m.hostsWake
 	served := m.servedWake
 	m.mu.Unlock()
+	m.notePeerDrained(next)
 	// A partial read reflects no generation: the file it could not read or
 	// parse is retried on the next poll, as it always was.
 	m.lastHosts, m.hostsAge = m.clock(), jitteredBackstop()

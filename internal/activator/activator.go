@@ -597,6 +597,10 @@ type actEntry struct {
 
 	sidecarUncertain bool
 
+	// haReleaseClean is the clean flag of the marker haReleased says was
+	// written (§5.2), for the drain report (§25.4). Under a.mu.
+	haReleaseClean bool
+
 	// Activity tracking: an instance is idle only when nothing is in flight
 	// AND the idle window has passed since the last request finished. In-flight
 	// counting (not just timestamps) is what keeps an instance with one open
@@ -1218,6 +1222,8 @@ var wakeBoundExtended func()
 type errLeaseHeld struct {
 	holder     string
 	retryAfter time.Duration
+	// gen is the held lock's generation, when the HA acquire read it.
+	gen int64
 }
 
 func (e *errLeaseHeld) Error() string {
@@ -1362,6 +1368,9 @@ type Service struct {
 	peers            placementPeers
 	placementLog     placementDiagnostics
 	OnHAOverCapacity func(region, host, ref string)
+	// drain is this box's and its peers' planned-handover drain state
+	// (hadrain.go).
+	drain drainSources
 
 	// lifeCtx is cancelled by Shutdown: the seam that lets an in-flight worker
 	// spawn be TORN DOWN rather than waited out. See Shutdown for why waiting
@@ -1372,6 +1381,11 @@ type Service struct {
 	// (retryOwedMarkers).
 	markers markerRetry
 	haLoss  haLossState
+	// moves is the planned handover's per-host state and admission
+	// tickets (handover.go), under mu.
+	moves moveTable
+	// drainLog is the drain transaction's release log (hadrainmove.go).
+	drainLog drainReleases
 
 	mu      sync.Mutex
 	entries map[string]*actEntry
@@ -4021,6 +4035,14 @@ func (a *Service) awaitWorkerSettle(ctx context.Context, e *actEntry, proc Proc)
 // Idempotent: concurrent and repeated calls coalesce on the ONE wake, exactly
 // as concurrent requests do — three calls produce one child.
 func (a *Service) WakeWorker(rt registry.Route) error {
+	return a.wakeWorker(context.Background(), rt)
+}
+
+// wakeWorker is WakeWorker whose waits also end with ctx: a take
+// (hatake.go) bounds its wait with it, and WakeWorker passes Background,
+// so its own waits are unchanged. ctx never reaches the wake, which runs
+// detached and cleans up on its own.
+func (a *Service) wakeWorker(ctx context.Context, rt registry.Route) error {
 	if !a.TenantAdmitted() && !a.TenantAdmissionExempt(rt) {
 		return ErrTenantAdmission
 	}
@@ -4105,7 +4127,7 @@ func (a *Service) WakeWorker(rt registry.Route) error {
 			// request does (Astra R3 flag triage T10): without it a
 			// fallback that succeeds after the ordinary bound was reported
 			// as a timeout.
-			if err := a.awaitWake(context.Background(), e, ready, deadline, arrival, &extended); err != nil {
+			if err := a.awaitWake(ctx, e, ready, deadline, arrival, &extended); err != nil {
 				return err
 			}
 			// A failed wake reports to every coalesced caller; retrying
@@ -4119,6 +4141,8 @@ func (a *Service) WakeWorker(rt registry.Route) error {
 			select {
 			case <-stopped:
 				continue // entry is gone; loop wakes it fresh
+			case <-ctx.Done():
+				return ctx.Err()
 			case <-deadline.C:
 				return errWakeTimeout
 			}
@@ -5286,6 +5310,7 @@ func (a *Service) finishStop(e *actEntry, outcome *stopObservation) {
 	outcome.uncertain = !outcome.complete()
 	e.stopOutcome = outcome
 	a.rememberStopLocked(e.host, outcome)
+	a.noteDrainReleaseLocked(e)
 	republish := e.worker || a.publishesLocked(e)
 	a.cancelHeldLegsLocked(e, 0)
 	delete(a.entries, e.host)
@@ -6513,6 +6538,8 @@ func (a *Service) serve(w http.ResponseWriter, r *http.Request, rt registry.Rout
 			http.Error(w, "instance is asleep; sidecar requests do not wake it", http.StatusServiceUnavailable)
 			return true
 		}
+		// Activity-invisible by design, so not held for a move either.
+		edge.ReleaseMoveTicket(r)
 		proxy.ServeHTTP(w, r)
 		return true
 	}
@@ -6525,6 +6552,9 @@ func (a *Service) serve(w http.ResponseWriter, r *http.Request, rt registry.Rout
 		return a.serveWakeError(w, r, rt, err)
 	}
 	defer release()
+	// Counted in flight now: the request's admission ticket ends
+	// (handover.go).
+	edge.ReleaseMoveTicket(r)
 	proxy.ServeHTTP(w, r)
 	return true
 }

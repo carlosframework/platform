@@ -15,6 +15,7 @@ package edge
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -158,6 +159,21 @@ func fwApp(t *testing.T, box string) *fwAppServer {
 			echo.ServeHTTP(w, r)
 		case r.URL.Path == "/missing":
 			http.NotFound(w, r)
+		case r.URL.Path == "/echo-body":
+			// The body as delivered: its length and a digest, so a replay
+			// can be checked byte for byte (replay_test.go).
+			b, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			sum := sha256.Sum256(b)
+			fmt.Fprintf(w, "%s|%d|%x", box, len(b), sum[:8])
+		case r.URL.Path == "/echo-replayable":
+			// What the app was handed of the replay mark, and an app's
+			// attempt at the platform's handover answer (handover.go).
+			w.Header().Set(HandoverHeader, "holder=app; gen=1")
+			fmt.Fprintf(w, "%s|replayable=%q", box, r.Header.Get(ReplayableHeader))
 		case r.URL.Path == "/holder":
 			if ref := r.URL.Query().Get("ref"); ref != "" {
 				w.Header().Set(holderHeader, ref)
@@ -222,10 +238,14 @@ type fwScene struct {
 type fwOpts struct {
 	// aAct replaces annie's forwarding fake (nil keeps it).
 	aAct Activator
+	// bAct replaces betty's (nil keeps it).
+	bAct Activator
 	// aTarget is the box annie's fake names ("" is betty).
 	aTarget string
 	// bettyLacks leaves betty without the HA hosts: in view, not serving.
 	bettyLacks bool
+	// certs are more names both boxes hold certificates for.
+	certs []string
 }
 
 func newFwScene(t *testing.T, o fwOpts) *fwScene {
@@ -265,15 +285,18 @@ func newFwScene(t *testing.T, o fwOpts) *fwScene {
 	if o.aTarget != "" {
 		x.aAct.target = o.aTarget
 	}
-	var aAct Activator = x.aAct
+	var aAct, bAct Activator = x.aAct, x.bAct
 	if o.aAct != nil {
 		aAct = o.aAct
+	}
+	if o.bAct != nil {
+		bAct = o.bAct
 	}
 	extra := backhaulSceneExtra{
 		homeRoutes: routes(x.aApp.srv.Listener.Addr().String()),
 		homeAct:    aAct,
-		farAct:     x.bAct,
-		certs:      fwHosts,
+		farAct:     bAct,
+		certs:      append(append([]string(nil), fwHosts...), o.certs...),
 	}
 	if !o.bettyLacks {
 		extra.farRoutes = routes(x.bApp.srv.Listener.Addr().String())

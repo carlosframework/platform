@@ -136,7 +136,7 @@ func acquireHARestricted(ctx context.Context, bucket, prefix, region string, bas
 		case hafresh.ActTake:
 			return nil
 		case hafresh.ActHeld:
-			return &HeldError{Owner: v.Lock.Owner, ExpiresAt: v.Lock.ExpiresAt}
+			return &HeldError{Owner: v.Lock.Owner, ExpiresAt: v.Lock.ExpiresAt, Generation: v.Lock.Generation}
 		default:
 			return &RefusedError{Reason: d.Reason}
 		}

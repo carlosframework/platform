@@ -284,6 +284,13 @@ type edgesFile struct {
 	Box                 string          `json:"box"`
 	EIP                 string          `json:"eip"`
 	Region              string          `json:"region,omitempty"`
+
+	// DrainSource receives each written file's drain state and generation
+	// (hadrainstate.go); DrainPublishRequired writes the file even when its
+	// body did not change, until the wanted drain state is reported.
+	DrainSource          haDrainSource `json:"-"`
+	DrainPublishRequired bool          `json:"-"`
+
 	// PrivateIP is the address an edge in this box's region dials (region
 	// HA spec 2 §6), and PrivateCIDR the region network that holds it,
 	// both validated by edgesfile.PrivateAddress before they are written.
@@ -359,6 +366,13 @@ type edgesFile struct {
 	// Absent is an older build, which would hand the notice path to a
 	// tenant's app, so senders skip it.
 	BurstNotices bool `json:"burst_notices,omitempty"`
+	// HATake is 1 on an HA box (capability region-ha-1): its edge answers
+	// take requests itself (region HA §25.7, internal/edge hatake.go), so a
+	// draining box may ask it to take a host. Additive (omitempty): every
+	// other box's file is unchanged, and a reader that does not know it
+	// ignores it. Absent is an older build or a box that is not HA, which a
+	// draining box never asks.
+	HATake int `json:"ha_take,omitempty"`
 
 	// SecretsKeyFP is the fingerprint of this box's CARLOS_SECRETS_KEY's
 	// public half (appconfig.KeyFingerprint), NEVER the key. Additive and
@@ -378,8 +392,20 @@ type edgesFile struct {
 	// Capabilities gates multi-box regions (spec §8): "region-ha-1" once
 	// CARLOS_REGION_HA is on.
 	Capabilities []string `json:"capabilities,omitempty"`
-	// Draining is set while the placer empties this box (spec 4).
+	// Draining is set while the placer empties this box (spec 4): a
+	// planned handover's drain state (region HA §25.4 step 1,
+	// hadrainstate.go). Every reader treats it as withdrawn from placement
+	// only; it is not admission's Drained above.
 	Draining bool `json:"draining,omitempty"`
+	// HADrained is the drain's last step (§25.4 step 4): no lease names this
+	// box. Published only while Draining. Additive: peers drop holder-cache
+	// entries naming the box when they fold it, and placement reads it as
+	// local-denied.
+	HADrained bool `json:"ha_drained,omitempty"`
+	// HADrain names the drain transaction and the identity of this
+	// drain-state publication (hadrainstate.go), which acknowledgements
+	// name. Present exactly while Draining.
+	HADrain *haDrainMark `json:"ha_drain,omitempty"`
 	// Headroom is what placement chooses by (spec 2). It is refreshed when
 	// the file is written for another reason and on the loop's own tick; a
 	// headroom change alone never forces a write (see edgesFileWrite).
@@ -988,6 +1014,9 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 		f.Capabilities = append(slices.Clone(f.Capabilities), edgesfile.NamesCapability)
 	}
 	f.BurstNotices = true
+	if slices.Contains(f.Capabilities, capRegionHA1) {
+		f.HATake = 1
+	}
 	f.PrivateIP, f.PrivateCIDR = private.Private, private.PrivateCIDR
 	// Before the gate copy, so an address change is a reason to write.
 	f.Addrs = boxAddrs(localAddrs)
@@ -1009,7 +1038,7 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 			return fmt.Errorf("edges: marshal: %w", err)
 		}
 	}
-	if bytes.Equal(cmp, *last) && !(refresh && f.Headroom != nil) && !f.RolePublishRequired {
+	if bytes.Equal(cmp, *last) && !(refresh && f.Headroom != nil) && !f.RolePublishRequired && !f.DrainPublishRequired {
 		if assets != nil {
 			assets.passDone(clocks, settled, false, nil)
 		}
@@ -1027,6 +1056,9 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 	*last = gate
 	if f.RoleSource != nil {
 		f.RoleSource.EdgesPublished(f.BoxRole, *f.Admitted, *f.Drained)
+	}
+	if f.DrainSource != nil {
+		f.DrainSource.EdgesDrainPublished(f.Draining, f.HADrained, f.HADrain, f.Generation)
 	}
 	if assets != nil {
 		assets.passDone(clocks, settled, true, f.Hosts)
@@ -1290,13 +1322,21 @@ func edgesFileLoop(reg *registry.Registry, lifetimes bool, assets *assetPolicy) 
 			key = edgesChangeKey(key, pub.servingDigest())
 		}
 		roleIdent := snapshotBoxRole(ident)
-		if !state.dueWithRole(now, key, err == nil, pub.rewriteDue(), roleIdent) {
+		// A wanted drain state not yet published is a pass on this tick
+		// (region HA §25.4), with the schedule's retry backoff.
+		// The start fence is re-read first: a fenced member publishes
+		// draining (hadrainstate.go), and a fence change is a reason to write.
+		boxDrain.refreshFence()
+		drainDue := boxDrain.needsPublish()
+		if !state.dueWithRole(now, key, err == nil, pub.rewriteDue() || drainDue, roleIdent) {
 			continue
 		}
 		if state.timed() {
 			eip = readPublicIP()
 		}
 		ident.Capabilities = withDemoMovedCapability(withDBReadCapability(withOfflineCapability(baseCaps, armedOfflineCapable()), dbReadsCapable()), os.Getenv)
+		ident.Draining, ident.HADrained, ident.HADrain = boxDrain.want()
+		ident.DrainSource, ident.DrainPublishRequired = boxDrain, drainDue
 		dbReadsDraining.Store(ident.Draining)
 		ident.Headroom = headroomFor(headroomCapabilities(ident.Capabilities), dataDir, reg)
 		ident = withMovesFields(ident, dataDir, optDir)

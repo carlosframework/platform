@@ -120,6 +120,9 @@ const l0RetentionCheckInterval = 1 * time.Hour
 type HeldError struct {
 	Owner     string
 	ExpiresAt time.Time
+	// Generation is the held lock's generation, when the HA acquire read
+	// it (0 otherwise). Diagnostic: the take request reports it.
+	Generation int64
 }
 
 func (e *HeldError) Error() string {

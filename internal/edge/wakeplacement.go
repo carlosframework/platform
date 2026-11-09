@@ -33,13 +33,16 @@ func placementField[T any](raw json.RawMessage, dst *T) bool {
 func decodeWakePlacement(f edgesFileView) wakePlacementFields {
 	p := wakePlacementFields{valid: true}
 	role := "serve"
-	var draining, drained bool
+	var draining, drained, haDrained bool
 	// Safety fields are read even when other evidence is invalid or stale.
+	// draining is the box-level drain state (region HA §25.4 step 1) and
+	// ha_drained its last step; drained is admission's.
 	roleOK := placementField(f.Role, &role)
 	drainingOK := placementField(f.Draining, &draining)
 	drainedOK := placementField(f.Drained, &drained)
-	p.localDenied = !roleOK || !drainingOK || !drainedOK || role != "serve" || draining || drained || !f.HomeEligible()
-	p.valid = roleOK && drainingOK && drainedOK
+	haDrainedOK := placementField(f.HADrained, &haDrained)
+	p.localDenied = !roleOK || !drainingOK || !drainedOK || !haDrainedOK || role != "serve" || draining || drained || haDrained || !f.HomeEligible()
+	p.valid = roleOK && drainingOK && drainedOK && haDrainedOK
 	p.valid = placementField(f.Generation, &p.generation) && p.valid
 	var capabilities []json.RawMessage
 	p.valid = placementField(f.Capabilities, &capabilities) && p.valid
