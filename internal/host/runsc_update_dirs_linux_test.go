@@ -313,6 +313,10 @@ func TestSandboxUpdateControlRestartForNewRootfs(t *testing.T) {
 			}
 			shows := 0
 			probe := func(args ...string) (string, error) {
+				if args[0] == "show" && args[1] == demoBuildsSlice {
+					// The adopt pass's loaded-budget check; no answer is no difference.
+					return "", nil
+				}
 				if args[0] == "show" {
 					if strings.Join(args, " ") != "show -p MainPID,InvocationID,ControlGroup "+claimControlUnit {
 						t.Errorf("probe %v", args)

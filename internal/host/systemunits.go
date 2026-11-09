@@ -34,7 +34,10 @@ var ensureSystemArmed = []string{systemUpdatePathUnit, systemRecoverUnit, instan
 // carlos-dbread.socket and its service template are the db-read worker's
 // (db region forward spec §8.3): installed and the socket armed here, the
 // template never started.
-var systemUnitFiles = []string{"carlos-runsc.service", instancectl.UnitPrefixGVisor + ".service", "carlos-instance-gvisor-probe.service", "carlos-demo-build-gvisor@.service", "carlos-system-update.path", "carlos-system-update.service", systemRecoverUnit, instanceControlSocket, "carlos-instance-control.service", dbReadSocketUnit, "carlos-dbread@.service", "carlos-demo-build@.service", "carlos-demo-builds.slice"}
+// demoBuildsSlice is the demo build budget, rendered per box by claimUnitContent.
+const demoBuildsSlice = "carlos-demo-builds.slice"
+
+var systemUnitFiles = []string{"carlos-runsc.service", instancectl.UnitPrefixGVisor + ".service", "carlos-instance-gvisor-probe.service", "carlos-demo-build-gvisor@.service", "carlos-system-update.path", "carlos-system-update.service", systemRecoverUnit, instanceControlSocket, "carlos-instance-control.service", dbReadSocketUnit, "carlos-dbread@.service", "carlos-demo-build@.service", demoBuildsSlice}
 
 // ensureSystemUnits is the second belt of spec §7: a box the roll script
 // forgot to arm is armed within the hour by the root adopt pass. It
@@ -200,6 +203,35 @@ func ensureSystemUnitsWithGuard(etcDir, lockPath string, systemctl, probe func(a
 		return
 	}
 	controlChanged := settingsErr == nil && (claimSettings.enabled || claimSettings.demo.BoxMode() || claimControlRendered(installed)) && (err != nil || !bytes.Equal(installed, claimUnitContent(claimControlUnit, control, claimSettings)))
+	// The demo build budget slice is rendered from host.env too: the build
+	// concurrency and the effective exec sandbox size it. A host.env change
+	// alone (a box switched to gVisor) touches no other unit, so without this
+	// comparison the pass would return as already armed and leave the slice
+	// sized for the old sandbox, and every build would refuse at its budget
+	// check. A missing slice is already a reinstall (missing).
+	sliceChanged := false
+	if settingsErr == nil {
+		sliceRaw, err := unitsFS.ReadFile("units/" + demoBuildsSlice)
+		if err != nil {
+			logf("adopt: system units: %v", err)
+			return
+		}
+		sliceInstalled, err := os.ReadFile(filepath.Join(unitDir, demoBuildsSlice))
+		if err != nil && !os.IsNotExist(err) {
+			logf("adopt: demo build slice: %v", err)
+			return
+		}
+		want := claimUnitContent(demoBuildsSlice, sliceRaw, claimSettings)
+		sliceChanged = err == nil && !bytes.Equal(sliceInstalled, want)
+		// Matching bytes are not enough: a pass that wrote the slice and then
+		// failed its daemon-reload (or lost its group permit before it) leaves
+		// systemd on the old budget with nothing left to compare. Ask systemd
+		// what it has loaded; only a definite mismatch counts.
+		if err == nil && !sliceChanged {
+			out, _ := probe("show", demoBuildsSlice, "-p", "MemoryMax,TasksMax")
+			sliceChanged = sliceLoadedDiffers(out, want)
+		}
+	}
 	dbrEnabled := parseIsEnabled(dbrEnabledOut)
 	// Dark: neither listening nor enabled for the next boot.
 	dbrDark := !*dbrActive && (dbrEnabled == nil || !*dbrEnabled)
@@ -212,7 +244,7 @@ func ensureSystemUnitsWithGuard(etcDir, lockPath string, systemctl, probe func(a
 			return
 		}
 	}
-	if !demoChanged && !missing && !controlChanged && *isActive && isEnabled != nil && *isEnabled && *ctlActive && dbrSettled {
+	if !demoChanged && !missing && !controlChanged && !sliceChanged && *isActive && isEnabled != nil && *isEnabled && *ctlActive && dbrSettled {
 		return
 	}
 	if err := os.MkdirAll(unitDir, 0o755); err != nil {
@@ -294,4 +326,28 @@ func parseIsEnabled(out string) *bool {
 func systemctlProbe(args ...string) (string, error) {
 	out, err := exec.Command("systemctl", args...).Output()
 	return string(out), err
+}
+
+// sliceLoadedDiffers reports a definite difference between the budget
+// systemd has loaded for the demo build slice (`systemctl show -p
+// MemoryMax,TasksMax`) and the rendered unit. Output missing either
+// property says nothing and is not a difference.
+func sliceLoadedDiffers(show string, rendered []byte) bool {
+	values := func(text string) map[string]string {
+		m := map[string]string{}
+		for _, line := range strings.Split(text, "\n") {
+			k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
+			if ok && (k == "MemoryMax" || k == "TasksMax") {
+				m[k] = v
+			}
+		}
+		return m
+	}
+	loaded, want := values(show), values(string(rendered))
+	for _, k := range []string{"MemoryMax", "TasksMax"} {
+		if loaded[k] == "" || want[k] == "" {
+			return false
+		}
+	}
+	return loaded["MemoryMax"] != want["MemoryMax"] || loaded["TasksMax"] != want["TasksMax"]
 }

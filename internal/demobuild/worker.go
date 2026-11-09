@@ -44,12 +44,16 @@ type Worker struct {
 	proof         func(context.Context) error
 	prepare       func(context.Context, string, Source) (func() error, error)
 	run           func(context.Context, string, Lock) (BuildOutput, error)
-	processLock   *os.File
-	mu            sync.Mutex
-	poisoned      bool
-	ready         bool
-	initMu        sync.Mutex
-	initDone      bool
+	// admit runs before a build is admitted; nil is reconcileBudget, the
+	// production check. Unit tests that stand in prepare and run stand this
+	// in too.
+	admit       func(context.Context) error
+	processLock *os.File
+	mu          sync.Mutex
+	poisoned    bool
+	ready       bool
+	initMu      sync.Mutex
+	initDone    bool
 
 	snapshotPoisoned bool
 }
@@ -209,10 +213,32 @@ func (w *Worker) Build(ctx context.Context, wire []byte, source io.Reader) (out 
 	if err != nil {
 		return out, err
 	}
-	w.buildPurge.RLock()
-	defer w.buildPurge.RUnlock()
+	// Before admission: a budget the kernel does not have yet reaches the
+	// slice only while nothing runs in it (budget.go).
 	ctx, cancel := context.WithDeadline(ctx, j.Deadline)
 	defer cancel()
+	admit := w.admit
+	if admit == nil {
+		admit = w.reconcileBudget
+	}
+	// A pending budget change waits for running work to finish; the job
+	// keeps its place until its own deadline rather than failing.
+	for {
+		err := admit(ctx)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, errBudgetPending) {
+			return out, err
+		}
+		select {
+		case <-ctx.Done():
+			return out, err
+		case <-time.After(budgetRetry):
+		}
+	}
+	w.buildPurge.RLock()
+	defer w.buildPurge.RUnlock()
 	select {
 	case w.slots <- struct{}{}:
 		defer func() { <-w.slots }()

@@ -69,7 +69,8 @@ func TestEnsureSystemUnitsInstallsAndArmsWhatIsMissing(t *testing.T) {
 		return "", nil
 	}
 	ensureSystemUnits(etc, lockPath, systemctl, probe2, t.Logf)
-	if len(calls) != 5 {
+	// Five arming questions plus the demo build slice's loaded budget.
+	if len(calls) != 6 || calls[5] != "show "+demoBuildsSlice+" -p MemoryMax,TasksMax" {
 		t.Fatalf("an armed box got %v", calls)
 	}
 }
@@ -260,10 +261,11 @@ func TestEnsureSystemUnitsRetiresUnitsNoLongerShipped(t *testing.T) {
 		}
 	}
 
-	// Nothing left to retire: the armed pass is back to its five questions.
+	// Nothing left to retire: the armed pass is back to its six questions
+	// (the sixth asks systemd for the demo build slice's loaded budget).
 	calls = nil
 	ensureSystemUnits(etc, lockPath, systemctl, armed, t.Logf)
-	if len(calls) != 5 {
+	if len(calls) != 6 {
 		t.Fatalf("an armed box with nothing to retire got %v", calls)
 	}
 }
