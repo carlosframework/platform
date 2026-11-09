@@ -749,34 +749,158 @@ func TestStampHealthDeepDelegation(t *testing.T) {
 	})
 }
 
-// Astra R3 P2-2: a new name with only an AAAA record pointing at an IPv6
-// edge. The fresh look says "exists, no A record"; the cached look, which
-// sees AAAA, decides, and the name is "pointing".
-func TestStampHealthAAAAOnlyName(t *testing.T) {
-	const edge6 = "2001:db8::7"
-	fa := startAuthority(t, "example.com", authoritative())
-	fresh := oneZone(fa).resolver(clock())
-	reg := regWithAlias(t, "shop.example.com")
-	cfg := domains.Config{
+// worldCfg is production wiring over w's resolver, with a cached resolver
+// that says NXDOMAIN for name and counts its queries in asked.
+func worldCfg(w *world, name string, asked map[string]int, edges ...string) (domains.Config, *domains.FreshResolver) {
+	fresh := w.resolver(clock())
+	return domains.Config{
 		AppsDomain: "oncarlos.test",
-		EdgeIPs:    func() []string { return []string{edgeIP, edge6} },
-		Resolve: func(h string) ([]string, error) {
-			if h == "shop.example.com" {
-				return []string{edge6}, nil
+		EdgeIPs:    func() []string { return append([]string{edgeIP}, edges...) },
+		Resolve: counted(func(h string) ([]string, error) {
+			if h == name {
+				return nxdomain(h)
 			}
 			return pointingAt(h)
-		},
+		}, asked),
 		ResolveFresh:   fresh.Resolve,
 		ResolveUpgrade: fresh.ResolveUpgrade,
 		FreshForget:    fresh.Forget,
 		FreshStrike:    fresh.Strike,
 		Now:            func() time.Time { return time.Unix(5000, 0) },
+	}, fresh
+}
+
+// INVARIANT GUARD (item 1 of the last round on #724): an authoritative
+// NODATA never sends a new name to the cache. A name with only an AAAA
+// record pointing at an IPv6 edge is "pointing" from the same server's AAAA
+// answer; a name that exists with no address record (a TXT there before
+// the CNAME, an _acme-challenge child) is stamped "". Zero cached queries
+// for the name either way: the cache would keep a per-type negative.
+func TestStampHealthNoDataNeverAsksTheCache(t *testing.T) {
+	const edge6 = "2001:db8::7"
+	for name, tc := range map[string]struct {
+		aaaa func(dnsmessage.Question, *dnsmessage.Message) bool
+		want string
+	}{
+		"AAAA only, pointing at an IPv6 edge": {authoritative(aaaaRecord("shop.example.com.", edge6)), "pointing"},
+		"AAAA only, elsewhere":                {authoritative(aaaaRecord("shop.example.com.", "2001:db8::99")), "elsewhere"},
+		"TXT only":                            {nodata("example.com"), ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := oneZone(startAuthority(t, "example.com", byType(nodata("example.com"), tc.aaaa)))
+			asked := map[string]int{}
+			cfg, _ := worldCfg(w, "shop.example.com", asked, edge6)
+			reg := regWithAlias(t, "shop.example.com")
+			if err := domains.StampHealth(context.Background(), reg, cfg, nil); err != nil {
+				t.Fatal(err)
+			}
+			if a := aliasRow(t, reg, "shop.example.com"); a.DNSStatus != tc.want || a.DNSCheckedAt == 0 {
+				t.Fatalf("alias stamp = %q at %d, want %q stamped this pass", a.DNSStatus, a.DNSCheckedAt, tc.want)
+			}
+			if asked["shop.example.com"] != 0 {
+				t.Fatalf("cached resolver asked about shop.example.com %d times, want 0", asked["shop.example.com"])
+			}
+			noCachedBelow(t, w, "shop.example.com", "example.com")
+		})
+	}
+}
+
+// INVARIANT GUARD (Astra P1 of the last round on #724): example.com's only
+// nameserver host is eu.example.com, on the path of shop.eu.example.com.
+// Published, the name stays "pointing" while the cache says NXDOMAIN: its
+// upgrade look may ask the cache for that host. As a NEW candidate the
+// same name still sends no cached query below the registrable domain.
+func TestStampHealthOnPathOnlyNameserver(t *testing.T) {
+	const name = "shop.eu.example.com"
+	t.Run("published", func(t *testing.T) {
+		cfg, _ := worldCfg(onPathWorld(t), name, map[string]int{})
+		reg := regWithAlias(t, name)
+		stampAlias(t, reg, name, "pointing")
+		if err := domains.StampHealth(context.Background(), reg, cfg, nil); err != nil {
+			t.Fatal(err)
+		}
+		if got := aliasStatus(t, reg, name); got != "pointing" {
+			t.Fatalf("published alias = %q, want pointing", got)
+		}
+	})
+	t.Run("new", func(t *testing.T) {
+		w := onPathWorld(t)
+		asked := map[string]int{}
+		cfg, _ := worldCfg(w, name, asked)
+		reg := regWithAlias(t, name)
+		if err := domains.StampHealth(context.Background(), reg, cfg, nil); err != nil {
+			t.Fatal(err)
+		}
+		noCachedBelow(t, w, name, "example.com")
+		if asked[name] != 0 {
+			t.Fatalf("cached resolver asked about %s %d times, want 0", name, asked[name])
+		}
+	})
+}
+
+// INVARIANT GUARD (strike map overflow, last round on #724): a new name's
+// first fresh failure is held; then the two-strike map overflows with
+// other names' failures; the name's second failure, on the next pass,
+// still takes the cached look instead of being held again.
+func TestStampHealthStrikeSurvivesAFullMap(t *testing.T) {
+	w := oneZone(startAuthority(t, "example.com", nil))
+	asked := map[string]int{}
+	cfg, fresh := worldCfg(w, "shop.example.com", asked)
+	reg := regWithAlias(t, "shop.example.com")
+	if err := domains.StampHealth(context.Background(), reg, cfg, nil); err != nil {
+		t.Fatal(err)
+	}
+	if asked["shop.example.com"] != 0 || aliasRow(t, reg, "shop.example.com").DNSCheckedAt != 0 {
+		t.Fatal("pass A: the first fresh failure was not held")
+	}
+	for i := 0; i < 2*domains.FreshMaxBackoff; i++ {
+		fresh.Strike(fmt.Sprintf("n%d.example.net", i))
 	}
 	if err := domains.StampHealth(context.Background(), reg, cfg, nil); err != nil {
 		t.Fatal(err)
 	}
-	if got := aliasStatus(t, reg, "shop.example.com"); got != "pointing" {
-		t.Fatalf("AAAA-only alias = %q, want pointing", got)
+	if asked["shop.example.com"] != 1 || aliasRow(t, reg, "shop.example.com").DNSCheckedAt == 0 {
+		t.Fatalf("pass B: cached asked %d times, want 1: the pending strike was forgotten and the name held again", asked["shop.example.com"])
+	}
+}
+
+// Fable P3 of the last round: a hostname carried by two rows (a route and
+// an alias) is decided once per pass. Decided twice, the second row's
+// fresh failure would be the second strike inside the same pass and take
+// the cached look the first had just held.
+func TestStampHealthDecidesAHostOncePerPass(t *testing.T) {
+	const name = "shop.example.com"
+	fa := startAuthority(t, "example.com", nil)
+	w := oneZone(fa)
+	asked := map[string]int{}
+	cfg, _ := worldCfg(w, name, asked)
+	reg := regWith(t,
+		registry.Route{Host: "app.acct.oncarlos.test", Kind: "service", Addr: "10.0.0.1:1", Status: "ready"},
+		registry.Route{Host: name, Kind: "service", Addr: "10.0.0.1:2", Status: "ready"},
+	)
+	if err := reg.UpsertAlias(registry.RouteAlias{Alias: name, Host: "app.acct.oncarlos.test", Account: "acct", App: "app"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := domains.StampHealth(context.Background(), reg, cfg, nil); err != nil {
+		t.Fatal(err)
+	}
+	if asked[name] != 0 {
+		t.Fatalf("pass A: cached asked about %s %d times, want 0 (one held first strike)", name, asked[name])
+	}
+	if rt, a := mustGet(t, reg, name), aliasRow(t, reg, name); rt.DNSCheckedAt != 0 || a.DNSCheckedAt != 0 {
+		t.Fatalf("pass A: route checked at %d, alias at %d; want both held", rt.DNSCheckedAt, a.DNSCheckedAt)
+	}
+	sent := fa.queries.Load()
+	// Pass B: the second strike. One fresh look, one cached look, and the
+	// verdict on both rows.
+	if err := domains.StampHealth(context.Background(), reg, cfg, nil); err != nil {
+		t.Fatal(err)
+	}
+	if fa.queries.Load() == sent || asked[name] != 1 {
+		t.Fatalf("pass B: %d more fresh queries and %d cached; want a fresh retry and exactly one cached look", fa.queries.Load()-sent, asked[name])
+	}
+	if rt, a := mustGet(t, reg, name), aliasRow(t, reg, name); rt.DNSCheckedAt == 0 || a.DNSCheckedAt == 0 {
+		t.Fatalf("pass B: route checked at %d, alias at %d; want both stamped", rt.DNSCheckedAt, a.DNSCheckedAt)
 	}
 }
 
@@ -800,6 +924,29 @@ func TestStampHealthFreshBudgetOrder(t *testing.T) {
 			}
 			if len(calls) != 1 || calls[0] != "new.example.com" {
 				t.Fatalf("fresh lookups = %v, want [new.example.com]", calls)
+			}
+		}
+	})
+	// Distinct from never-checked-first: both names have been checked, and
+	// the one checked longest ago gets the budget.
+	t.Run("oldest check first", func(t *testing.T) {
+		for trial := 0; trial < 10; trial++ {
+			reg := regWithAlias(t, "recent.example.com")
+			if err := reg.UpsertAlias(registry.RouteAlias{Alias: "stale.example.com", Host: "app.acct.oncarlos.test", Account: "acct", App: "app"}); err != nil {
+				t.Fatal(err)
+			}
+			for alias, at := range map[string]int64{"recent.example.com": 300, "stale.example.com": 200} {
+				if err := reg.SetAliasDNSStatus(alias, "elsewhere", at); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var calls []string
+			cfg := freshCfg(pointingAt, nxdomain, &calls)
+			if err := domains.StampHealth(context.Background(), reg, cfg, nil); err != nil {
+				t.Fatal(err)
+			}
+			if len(calls) != 1 || calls[0] != "stale.example.com" {
+				t.Fatalf("fresh lookups = %v, want [stale.example.com]", calls)
 			}
 		}
 	})

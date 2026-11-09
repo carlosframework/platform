@@ -36,3 +36,18 @@ func SetFreshPassTime(d time.Duration) (restore func()) {
 	freshPassTime = d
 	return func() { freshPassTime = old }
 }
+
+// FreshStrikeState is r's two-strike entry for name: 0 none, 1 a pending
+// first strike, 2 a second strike taken.
+func FreshStrikeState(r *FreshResolver, name string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.struck[name]
+}
+
+// FreshMaxBackoff and FreshMaxNSHosts are the resolver's map and
+// nameserver-host bounds.
+const (
+	FreshMaxBackoff = freshMaxBackoff
+	FreshMaxNSHosts = freshMaxNSHosts
+)

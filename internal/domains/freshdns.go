@@ -31,9 +31,10 @@ import (
 // The cached resolver is still used, only for names that exist whatever
 // the customer has done yet: the registrable domain's NS set (LookupNS),
 // nameserver host addresses and a CNAME target outside the zone (in
-// practice the deployment's own edge name) (LookupHost). It is never asked
-// about the name or any label between it and the registrable domain; see
-// resolve.
+// practice the deployment's own edge name) (LookupHost). For a new name
+// (Resolve) it is never asked about the name or any label between it and
+// the registrable domain; see resolve. A published name (ResolveUpgrade)
+// exists, so that look may ask it about those too.
 //
 // The nameservers are named by tenant DNS, so their addresses are tenant
 // input: every one passes publicNameserver before a socket is opened, and
@@ -65,8 +66,16 @@ type FreshResolver struct {
 
 	mu       sync.Mutex
 	failedAt map[string]time.Time
-	struck   map[string]bool // names whose last fresh-first look failed once; see Strike
+	struck   map[string]int // strikePending or strikeTaken, by name; see Strike
 }
+
+// A name's state in the two-strike map: its fresh-first look has failed
+// once and the second attempt is still owed (strikePending), or it has
+// failed twice in a row and taken the cached look (strikeTaken).
+const (
+	strikePending = 1
+	strikeTaken   = 2
+)
 
 // errNoAuthority is a fresh lookup that got no usable authoritative answer.
 var errNoAuthority = errors.New("fresh dns: no authoritative answer")
@@ -75,15 +84,19 @@ var errNoAuthority = errors.New("fresh dns: no authoritative answer")
 // sent, so section 4 does not count it against its per-pass budget.
 var errBackingOff = errors.New("fresh dns: backing off")
 
-// errNoData is an authoritative "the name exists but has no A record" (an
-// AAAA-only name, say). It is definitive, so it never enters the backoff,
-// but it is not "no such name": section 4 then gives the name the cached
-// look, which sees every address family and primes nothing for a name that
-// exists.
-var errNoData = errors.New("fresh dns: name exists with no A record")
+// errNoData is an authoritative "the name exists but has no address
+// record": NODATA for A and then for AAAA, each from the verified server
+// with the zone's SOA in the authority section (noData). A TXT record at
+// the name, a child such as _acme-challenge making it an empty
+// non-terminal, or a zone that denies with NODATA instead of "no such name"
+// all look like this before the customer adds the record. It is definitive,
+// so it never enters the backoff, and section 4 stamps it "" like "no such
+// name" without asking the cache: a cached query would plant a per-type
+// negative entry for the SOA minimum (RFC 2308), which is #724 again.
+var errNoData = errors.New("fresh dns: name exists with no address record")
 
 // definitive reports a fresh result that settles the question: addresses,
-// "no such name", or "exists with no A record".
+// "no such name", or "exists with no address record".
 func definitive(err error) bool {
 	return err == nil || isNotFound(err) || errors.Is(err, errNoData)
 }
@@ -94,13 +107,18 @@ const (
 	freshMaxServers = 2
 	// freshMaxZones bounds the referrals followed below the registrable
 	// domain: up to four zones in all. Deeper delegation fails the
-	// top-down walk; a published name's upgrade look then falls back to
-	// its nearest zone (ResolveUpgrade), a new name to the rules in
+	// top-down walk. A published name's upgrade look has asked its nearest
+	// zone before that (ResolveUpgrade); a new name falls to the rules in
 	// section 4.
 	freshMaxZones = 3
 	// freshMaxCNAMEs bounds a CNAME chain inside one reply.
 	freshMaxCNAMEs = 8
-	// freshMaxBackoff caps the failure map; past it the oldest go first.
+	// freshMaxNSHosts bounds the nameserver hosts looked up through the
+	// cache per zone, so a zone listing dozens of hosts cannot spend the
+	// Timeout on cached lookups.
+	freshMaxNSHosts = 4
+	// freshMaxBackoff caps the failure map (past it the oldest go first)
+	// and the strike map (see Strike for what goes first there).
 	freshMaxBackoff = 4096
 )
 
@@ -125,18 +143,23 @@ func freshPublicName(name string) bool {
 // Resolve returns host's addresses as its zone's nameservers give them now,
 // found top-down from the registrable domain (resolve). An authoritative
 // "no such name" is a *net.DNSError with IsNotFound, the same shape the
-// cached resolver gives, so callers classify both alike; a name with no A
-// record is errNoData.
+// cached resolver gives, so callers classify both alike; a name with no
+// address record of either family is errNoData.
 func (r *FreshResolver) Resolve(host string) ([]string, error) {
 	return r.lookup(host, false)
 }
 
-// ResolveUpgrade is Resolve for a name that is already published, so
-// exists: when the top-down walk gives no definitive answer (a delegation
-// deeper than freshMaxZones, say) it falls back to the name's nearest zone
-// through the cached NS set (nearest), as #724's first fix did. Section 4
-// uses it ONLY for names whose previous stamp is "pointing"; a new name
-// must never take it, since it asks the cache about the name's own levels.
+// ResolveUpgrade is the fresh look for a name that is already published,
+// so exists. It asks the name's nearest zone FIRST, through the cached NS
+// set (nearest), and walks top-down from the registrable domain only when
+// that gives no definitive answer. Nearest-first because it is the lookup
+// main did, so it succeeds wherever main's did, with the whole Timeout to
+// do it in: run second, a deep delegation with slow servers left it no time
+// and the name backed off for the whole Backoff. Priming is no concern for
+// a name that exists, so on this path the cache may also be asked for any
+// nameserver host's address (serverAddrs). Section 4 uses it ONLY for names
+// whose previous stamp is "pointing"; a new name must never take it, since
+// it asks the cache about the name's own levels.
 func (r *FreshResolver) ResolveUpgrade(host string) ([]string, error) {
 	return r.lookup(host, true)
 }
@@ -173,9 +196,15 @@ func (r *FreshResolver) lookup(host string, near bool) ([]string, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	ips, err := r.resolve(ctx, name)
-	if near && !definitive(err) && ctx.Err() == nil {
+	var ips []string
+	var err error
+	if near {
 		ips, err = r.nearest(ctx, name)
+		if !definitive(err) && ctx.Err() == nil {
+			ips, err = r.resolve(ctx, name, true)
+		}
+	} else {
+		ips, err = r.resolve(ctx, name, false)
 	}
 
 	if definitive(err) {
@@ -222,23 +251,39 @@ func (r *FreshResolver) Forget(host string) {
 // false (section 4 then asks nobody else). The second in a row reports true
 // and keeps the backoff (section 4 then takes the cached look). A
 // definitive fresh answer, or Forget, resets the count.
+//
+// The map holds at most freshMaxBackoff names. A pending first strike is
+// never evicted before its second attempt: forgetting it would hold the
+// name a second time and defer its cached look again. When the map is
+// full, a name that has already taken its second strike makes room (the
+// worst it loses is one held pass after its backoff); when every entry is
+// still pending, the new failure is not recorded and counts as the second
+// strike, so the name takes the cached look now instead of being held.
 func (r *FreshResolver) Strike(host string) (second bool) {
 	name := strings.ToLower(strings.TrimSuffix(host, "."))
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.struck[name] {
+	if r.struck[name] != 0 {
+		r.struck[name] = strikeTaken
 		return true
 	}
 	if r.struck == nil {
-		r.struck = map[string]bool{}
+		r.struck = map[string]int{}
 	}
 	if len(r.struck) >= freshMaxBackoff {
-		for n := range r.struck {
-			delete(r.struck, n)
-			break
+		taken := ""
+		for n, s := range r.struck {
+			if s == strikeTaken {
+				taken = n
+				break
+			}
 		}
+		if taken == "" {
+			return true
+		}
+		delete(r.struck, taken)
 	}
-	r.struck[name] = true
+	r.struck[name] = strikePending
 	delete(r.failedAt, name)
 	return false
 }
@@ -293,8 +338,9 @@ func registrableDomain(name string) (string, bool) {
 //  2. Each of up to freshMaxServers public addresses of the zone's servers
 //     is verified to hold zone (verifyZone: an authoritative SOA owned by
 //     exactly zone) and then asked for name (ask).
-//  3. A definitive answer (addresses, or an authoritative not-found) ends
-//     the lookup. A REFERRAL (no authority, NS records whose owner is
+//  3. A definitive answer (addresses, an authoritative not-found, or an
+//     authoritative NODATA for A and AAAA carrying zone's SOA) ends the
+//     lookup. A REFERRAL (no authority, NS records whose owner is
 //     strictly below zone and at or above name) is followed: the owner
 //     becomes zone, its servers come from the referral (glue only for
 //     nameservers inside the child zone, the cached LookupHost for the
@@ -312,22 +358,26 @@ func registrableDomain(name string) (string, bool) {
 // exactly that negative entry, and the cert issuer reading the same caches
 // would wait it out. Discovering the zone from authoritative servers
 // needs no such query. The remaining ways a name gets a cached query are
-// outside this function: section 4's cached fallback after a fresh failure
-// and for names past the per-pass budget.
+// outside this function: section 4's cached look after a second fresh
+// failure in a row and for names past the per-pass budget.
+//
+// upgrade is ResolveUpgrade's walk for a published name: the same walk,
+// except that serverAddrs may ask the cache for any nameserver host.
 //
 // Cost, worst case: 1 + freshMaxZones zones, each up to freshMaxServers
-// servers, each an SOA and an A exchange: 16 authoritative exchanges, all
-// inside Timeout (each also inside AttemptTimeout). Cached: one LookupNS,
-// LookupHost for nameserver hosts until freshMaxServers IPv4 addresses are
-// found per zone, and at most one LookupHost for an out-of-zone CNAME
-// target.
+// servers, each an SOA and an A exchange, plus one AAAA exchange after a
+// NODATA: 17 authoritative exchanges, all inside Timeout (each also inside
+// AttemptTimeout). Cached: one LookupNS, LookupHost for at most
+// freshMaxNSHosts nameserver hosts per zone (fewer once freshMaxServers
+// IPv4 addresses are found), and at most one LookupHost for an out-of-zone
+// CNAME target.
 //
 // Verification is what makes a referral or an NS set safe to follow: a
 // server only answers once it has shown, with authority, an SOA owned by
 // exactly the zone it was found for, so a lame or hostile server for some
 // other zone cannot supply the answer, and the in-zone test on a CNAME
 // target is tied to the zone that really holds the name.
-func (r *FreshResolver) resolve(ctx context.Context, name string) ([]string, error) {
+func (r *FreshResolver) resolve(ctx context.Context, name string, upgrade bool) ([]string, error) {
 	zone, ok := registrableDomain(name)
 	if !ok {
 		return nil, fmt.Errorf("%w: %s is a public suffix", errNoAuthority, name)
@@ -341,7 +391,7 @@ func (r *FreshResolver) resolve(ctx context.Context, name string) ([]string, err
 		hosts[i] = ns.Host
 	}
 	registrable := zone
-	servers := r.serverAddrs(ctx, name, registrable, zone, hosts, nil)
+	servers := r.serverAddrs(ctx, name, registrable, zone, hosts, nil, upgrade)
 	for referrals := 0; ; referrals++ {
 		ips, ref, err := r.askZone(ctx, servers, name, zone)
 		if ref == nil {
@@ -350,28 +400,38 @@ func (r *FreshResolver) resolve(ctx context.Context, name string) ([]string, err
 		if referrals >= freshMaxZones {
 			return nil, fmt.Errorf("%w: delegation to %s is more than %d levels below the registrable domain", errNoAuthority, name, freshMaxZones)
 		}
-		servers = r.serverAddrs(ctx, name, registrable, ref.zone, ref.hosts, ref.glue)
+		servers = r.serverAddrs(ctx, name, registrable, ref.zone, ref.hosts, ref.glue, upgrade)
 		zone = ref.zone
 	}
 }
 
-// nearest is ResolveUpgrade's fallback for a published name: the cached NS
-// set of the name's immediate parent, then of the name itself (an apex or
-// a delegated sub-zone, which the parent only refers to), each verified
-// and asked like any zone, inside the same Timeout. It may ask the cache
-// about the name's own levels, which is why only a name that already
-// exists ever comes here.
+// nearest is ResolveUpgrade's first look for a published name: the cached
+// NS set of the name's immediate parent, then of the name itself (a
+// delegated sub-zone, which the parent only refers to), each verified and
+// asked like any zone, inside the same Timeout. The registrable domain is
+// left to the top-down walk that follows, which starts there: so a name
+// directly under it tries only itself here, and an apex nothing at all
+// (its parent would be the TLD, whose servers are never asked). It may ask
+// the cache about the name's own levels, which is why only a name that
+// already exists ever comes here.
 func (r *FreshResolver) nearest(ctx context.Context, name string) ([]string, error) {
-	registrable, _ := registrableDomain(name)
+	registrable, ok := registrableDomain(name)
 	var last error = fmt.Errorf("%w: no zone near %s", errNoAuthority, name)
-	for _, zone := range []string{name[strings.Index(name, ".")+1:], name} {
+	if !ok || name == registrable {
+		return nil, last
+	}
+	zones := []string{name}
+	if parent := name[strings.Index(name, ".")+1:]; parent != registrable {
+		zones = []string{parent, name}
+	}
+	for _, zone := range zones {
 		nss, err := r.LookupNS(ctx, zone)
 		if err == nil && len(nss) > 0 {
 			hosts := make([]string, len(nss))
 			for i, ns := range nss {
 				hosts[i] = ns.Host
 			}
-			ips, ref, err := r.askZone(ctx, r.serverAddrs(ctx, name, registrable, zone, hosts, nil), name, zone)
+			ips, ref, err := r.askZone(ctx, r.serverAddrs(ctx, name, registrable, zone, hosts, nil, true), name, zone)
 			if ref == nil && definitive(err) {
 				return ips, err
 			}
@@ -417,27 +477,41 @@ type referral struct {
 // serverAddrs resolves zone's NS hosts (in random order) and keeps up to
 // freshMaxServers addresses that pass publicNameserver, IPv4 first: a box
 // without a working IPv6 route would otherwise spend its attempts on
-// silence. For a referred zone (glue non-nil) a host inside the zone is
-// taken from glue only, never the cache: the cache would be asked about a
-// name below the registrable domain. A host that is name itself or one of
-// its levels below registrable (a stale NS entry naming eu.example.com, or
-// the name) is never looked up through the cache at all, at the
-// registrable domain or on a referral: that label may not exist, and the
-// lookup would plant its negative (Astra R3 on #724). Other hosts go to the
-// cached LookupHost.
-func (r *FreshResolver) serverAddrs(ctx context.Context, name, registrable, zone string, hosts []string, glue map[string][]netip.Addr) []netip.AddrPort {
+// silence. At most freshMaxNSHosts hosts go to the cached LookupHost.
+//
+// For a NEW name (upgrade false) two kinds of host never reach the cache.
+// A host inside a referred zone (glue non-nil) is taken from glue only:
+// the cache would be asked about a name below the registrable domain. And
+// a host that is name itself or one of its levels below registrable (a
+// stale NS entry naming eu.example.com, or the name) is not looked up at
+// all, at the registrable domain or on a referral: that label may not
+// exist, and the lookup would plant its negative (Astra R3 on #724).
+//
+// For a published name (upgrade true) neither rule applies: the name
+// exists, so there is nothing to prime, and a zone whose only nameserver
+// host sits on the name's path (example.com served by eu.example.com, for
+// shop.eu.example.com) must still be reachable or the name would be
+// unpublished. Glue is used where the referral carries it, the cache for
+// every other host.
+func (r *FreshResolver) serverAddrs(ctx context.Context, name, registrable, zone string, hosts []string, glue map[string][]netip.Addr, upgrade bool) []netip.AddrPort {
 	onPath := func(host string) bool {
 		return host == name || (strings.HasSuffix(name, "."+host) && strings.HasSuffix(host, "."+registrable))
 	}
 	var v4, v6 []netip.AddrPort
+	lookups := 0
 	for _, i := range rand.Perm(len(hosts)) {
 		host := strings.ToLower(strings.TrimSuffix(hosts[i], "."))
 		var addrs []netip.Addr
-		if glue != nil && (host == zone || strings.HasSuffix(host, "."+zone)) {
+		inChild := glue != nil && (host == zone || strings.HasSuffix(host, "."+zone))
+		if inChild && (!upgrade || len(glue[host]) > 0) {
 			addrs = glue[host]
-		} else if onPath(host) {
+		} else if !upgrade && onPath(host) {
 			continue
 		} else {
+			if lookups >= freshMaxNSHosts {
+				continue
+			}
+			lookups++
 			found, err := r.LookupHost(ctx, host)
 			if err != nil {
 				continue
@@ -599,12 +673,14 @@ func (r *FreshResolver) verifyZone(ctx context.Context, server netip.AddrPort, z
 }
 
 // ask sends one non-recursive IN A query for name to server, which
-// verifyZone has shown holds zone, and reads the answer. A reply without
-// authority is only usable as a referral down the name's path (see
-// referralFrom). A CNAME chain in an authoritative reply is followed; if it
-// ends outside zone with no address in the reply, the target goes to the
-// cached LookupHost. A chain that loops, runs past freshMaxCNAMEs, or ends
-// inside zone with no address is not an answer.
+// verifyZone has shown holds zone, and reads the answer. A truncated reply
+// is a failure for this server. A reply without authority is only usable
+// as a referral down the name's path (see referralFrom). A CNAME chain in
+// an authoritative reply is followed; if it ends outside zone with no
+// address in the reply, the target goes to the cached LookupHost. A chain
+// that loops, runs past freshMaxCNAMEs, or ends inside zone with no address
+// is not an answer. A NODATA for the name itself sends one AAAA query to
+// the same server (see answer).
 func (r *FreshResolver) ask(ctx context.Context, server netip.AddrPort, name, zone string) ([]string, *referral, error) {
 	reply, err := r.query(ctx, server, name, dnsmessage.TypeA)
 	if err != nil {
@@ -671,6 +747,52 @@ func referralFrom(reply *dnsmessage.Message, name, zone string) (*referral, erro
 	return ref, nil
 }
 
+// noData reports whether reply, which the caller has checked carries
+// authority, is a NODATA from zone: success, no answer, and an IN SOA owned
+// by exactly zone in the authority section (RFC 2308 section 2.2). Without
+// that SOA an empty reply proves nothing about the name (a referral-shaped
+// reply, or a server answering for some other zone, looks the same), so it
+// is a failure, not a verdict.
+func noData(reply *dnsmessage.Message, zone string) bool {
+	if reply.RCode != dnsmessage.RCodeSuccess || len(reply.Answers) != 0 {
+		return false
+	}
+	for _, rr := range reply.Authorities {
+		if _, ok := rr.Body.(*dnsmessage.SOAResource); ok && rr.Header.Class == dnsmessage.ClassINET &&
+			strings.EqualFold(rr.Header.Name.String(), zone+".") {
+			return true
+		}
+	}
+	return false
+}
+
+// answerAAAA runs after server's NODATA for name's A record: one AAAA
+// query to the same verified server. Addresses owned by name are the
+// answer (section 4 classifies them with the usual any-edge rule); a
+// second NODATA is errNoData; anything else is a failure.
+func (r *FreshResolver) answerAAAA(ctx context.Context, server netip.AddrPort, name, zone string) ([]string, error) {
+	reply, err := r.exchange(ctx, server, name, dnsmessage.TypeAAAA)
+	if err != nil {
+		return nil, err
+	}
+	var ips []string
+	if reply.RCode == dnsmessage.RCodeSuccess {
+		for _, rr := range reply.Answers {
+			if a, ok := rr.Body.(*dnsmessage.AAAAResource); ok && rr.Header.Class == dnsmessage.ClassINET &&
+				strings.EqualFold(rr.Header.Name.String(), name+".") {
+				ips = append(ips, netip.AddrFrom16(a.AAAA).String())
+			}
+		}
+	}
+	if len(ips) > 0 {
+		return ips, nil
+	}
+	if noData(reply, zone) {
+		return nil, fmt.Errorf("%w: %s (from %s)", errNoData, name, server)
+	}
+	return nil, fmt.Errorf("%w: %s gave no usable AAAA answer for %s", errNoAuthority, server, name)
+}
+
 // answer reads an authoritative reply to name's A query from server.
 func (r *FreshResolver) answer(ctx context.Context, reply *dnsmessage.Message, server netip.AddrPort, name, zone string) ([]string, error) {
 	fqdn := name + "."
@@ -714,8 +836,13 @@ func (r *FreshResolver) answer(ctx context.Context, reply *dnsmessage.Message, s
 	}
 	target := strings.TrimSuffix(current, ".")
 	if target == name {
-		// Authoritative, the name exists, and it has no A record.
-		return nil, fmt.Errorf("%w: %s (from %s)", errNoData, name, server)
+		// No A record and no CNAME for the name. Only a NODATA carrying the
+		// verified zone's SOA says the name exists without one; then the
+		// same server is asked for AAAA.
+		if !noData(reply, zone) {
+			return nil, fmt.Errorf("%w: %s gave no answer and no SOA of %s for %s", errNoAuthority, server, zone, name)
+		}
+		return r.answerAAAA(ctx, server, name, zone)
 	}
 	if target == zone || strings.HasSuffix(target, "."+zone) {
 		// In-zone target this server gave no address for: no fallback to

@@ -46,8 +46,8 @@ type Config struct {
 	// ResolveFresh asks without any cache (#724); see dnsVerdicts. nil
 	// leaves every verdict to Resolve alone.
 	ResolveFresh func(host string) ([]string, error)
-	// ResolveUpgrade is ResolveFresh for a published name's upgrade look,
-	// with a fallback to the name's nearest zone (FreshResolver's
+	// ResolveUpgrade is the fresh look for a published name's upgrade: the
+	// name's nearest zone first, then ResolveFresh's walk (FreshResolver's
 	// ResolveUpgrade); nil uses ResolveFresh. Never used for a new name.
 	ResolveUpgrade func(host string) ([]string, error)
 	// FreshForget ends ResolveFresh's failure backoff for a host (the same
@@ -566,7 +566,7 @@ const unresolvedDNS = "unresolved"
 
 // heldDNS is not a stamp: it is dnsVerdicts saying "this pass decided
 // nothing about this name, leave its stamp and check time alone" (a new
-// name's first fresh failure, see dnsVerdicts). Section 4 never writes it.
+// name's first fresh failure, see hostVerdicts). Section 4 never writes it.
 const heldDNS = "\x00held"
 
 // dnsStatus resolves host and classifies the answer against edge. Three
@@ -628,22 +628,56 @@ var (
 // resolver (cfg.Resolve) and, for customer hostnames, an uncached look
 // (cfg.ResolveFresh, #724).
 //
+// Each hostname is decided ONCE per pass, and the verdict goes to every row
+// carrying it (a host can be both a route and an alias). Decided per row,
+// the second row's fresh failure would count as the second strike inside
+// the same pass and take the cached look the first had just held. A host is
+// treated as published if any of its rows was "pointing", and as checked
+// when its least recently checked row was.
+func dnsVerdicts(cfg Config, edge map[string]bool, candidates []freshCandidate) {
+	key := func(host string) string { return strings.ToLower(strings.TrimSuffix(host, ".")) }
+	var hosts []freshCandidate
+	at := map[string]int{}
+	for _, c := range candidates {
+		i, ok := at[key(c.host)]
+		if !ok {
+			at[key(c.host)] = len(hosts)
+			hosts = append(hosts, freshCandidate{c.host, c.prev, c.checked, new(string)})
+			continue
+		}
+		if c.prev == "pointing" {
+			hosts[i].prev = "pointing"
+		}
+		if c.checked < hosts[i].checked {
+			hosts[i].checked = c.checked
+		}
+	}
+	hostVerdicts(cfg, edge, hosts)
+	for _, c := range candidates {
+		*c.status = *hosts[at[key(c.host)]].status
+	}
+}
+
+// hostVerdicts is dnsVerdicts for candidates with distinct hostnames.
+//
 // A name that was NOT "pointing" before this pass is looked at fresh
 // FIRST, and the cached resolver is not asked about it at all unless the
-// fresh look fails twice in a row or the name is past the budget. The customer attaches a hostname and then adds the
-// record (the order attach prints), so such a name may not exist yet, and
-// a cached query for it would plant a "no such name" in systemd-resolved
-// and the VPC resolver behind it for the zone's SOA minimum. The cert
-// issuer gates its orders on those same caches; if nothing of ours asks
-// them about the name before it exists, its first lookup after the record
-// goes live is a clean miss. The fresh verdicts are the cached path's:
-// addresses including an edge are "pointing", other addresses
-// "elsewhere", an authoritative not-found "". An authoritative "exists,
-// no A record" takes the cached look (it sees every address family, and
-// the name exists). A fresh FAILURE (no authority, backoff, timeout)
-// follows the two-strike rule: the first in a row decides nothing (the
-// stamp is held and the next pass asks fresh again), the second takes the
-// cached look as before #724.
+// fresh look fails twice in a row or the name is past the budget. The
+// customer attaches a hostname and then adds the record (the order attach
+// prints), so such a name may not exist yet, and a cached query for it
+// would plant a negative entry in systemd-resolved and the VPC resolver
+// behind it for the zone's SOA minimum. The cert issuer gates its orders on
+// those same caches; if nothing of ours asks them about the name before it
+// exists, its first lookup after the record goes live is a clean miss. The
+// fresh verdicts are the cached path's: addresses including an edge are
+// "pointing", other addresses "elsewhere", an authoritative not-found "".
+// An authoritative "exists, no address record" (NODATA for A and for AAAA,
+// each with the zone's SOA; an AAAA record is read and classified like any
+// address) is "" too, with no cached query: the cache would keep a
+// per-type negative entry for it just as it keeps a "no such name". A
+// fresh FAILURE (no authority, backoff, timeout) follows the two-strike
+// rule: the first in a row decides nothing (the stamp is held and the next
+// pass asks fresh again), the second takes the cached look as before #724.
 //
 // A name that WAS "pointing" keeps the cached-first path: a positive cache
 // entry is cheap and cannot be a primed miss. Its fresh look may only
@@ -652,24 +686,24 @@ var (
 // verdict as it was. So the fresh path can never unpublish a name: it
 // decides the verdict only for names that were not "pointing" before this
 // pass, and a published name stays decided by the cached path plus that
-// upgrade, as before. The upgrade look is ResolveUpgrade: top-down like
-// any fresh look, then the name's nearest zone if that gives no answer,
-// so a published name under a deep delegation is still found. A cached
-// lookup that FAILED is not upgraded either:
-// that is our resolver's fault, handled by section 4's hold-last-verdict
-// rule.
+// upgrade, as before. The upgrade look is ResolveUpgrade: the name's
+// nearest zone first, as on main, then top-down from the registrable
+// domain if that gives no answer. A cached lookup that FAILED is not
+// upgraded either: that is our resolver's fault, handled by section 4's
+// hold-last-verdict rule.
 //
 // Names under the apps domain are the platform's own zone, and names with
 // no possible public zone (sidecar hosts under .internal) have nothing to
 // ask; neither is eligible, so neither takes a share of the budget, and
 // both are stamped by the cached path alone. Eligible names share one
-// budget, published names' upgrades first, each group in a random order
-// (Astra R1 on the #724 follow-up: new names must not starve a published
-// name's re-check and so unpublish it). The pass stops looking fresh after
+// budget, published names' upgrades first (Astra R1 on the #724 follow-up:
+// new names must not starve a published name's re-check and so unpublish
+// it), in a random order; then new names, never-checked first and the
+// longest since checked after them. The pass stops looking fresh after
 // freshPassMax lookups or freshPassTime, so a large backlog is worked
 // through across passes instead of stretching any one of them. A
 // not-pointing name past the budget gets the cached look, as before #724.
-func dnsVerdicts(cfg Config, edge map[string]bool, candidates []freshCandidate) {
+func hostVerdicts(cfg Config, edge map[string]bool, candidates []freshCandidate) {
 	apps := strings.ToLower(cfg.AppsDomain)
 	eligible := func(host string) bool {
 		h := strings.ToLower(strings.TrimSuffix(host, "."))
@@ -735,8 +769,8 @@ func dnsVerdicts(cfg Config, edge map[string]bool, candidates []freshCandidate) 
 		}
 		resolve := cfg.ResolveFresh
 		if c.prev == "pointing" && cfg.ResolveUpgrade != nil {
-			// Published, so it exists: the nearest-zone fallback cannot
-			// prime anything. A new name NEVER takes this path.
+			// Published, so it exists: the nearest-zone look cannot prime
+			// anything. A new name NEVER takes this path.
 			resolve = cfg.ResolveUpgrade
 		}
 		ips, err := resolve(c.host)
@@ -750,9 +784,9 @@ func dnsVerdicts(cfg Config, edge map[string]bool, candidates []freshCandidate) 
 				*c.status = "pointing"
 			}
 		case errors.Is(err, errNoData):
-			// The name exists with no A record (AAAA only, say): the
-			// cached look sees every family and primes nothing.
-			*c.status = dnsStatus(cfg.Resolve, c.host, edge)
+			// The name exists with no address record of either family. No
+			// cached look: it would plant the negative #724 is about.
+			*c.status = ""
 		case fresh == unresolvedDNS:
 			// Two strikes: the first failure in a row decides nothing and
 			// asks nobody else (the resolver forgives it, so the next pass

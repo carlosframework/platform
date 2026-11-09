@@ -4,7 +4,7 @@ Ruling `census-ruling-no-negative-prime-724`. The independent reviewer approves 
 
 | unit | change | read sites | what changed |
 |---|---|---|---|
-| `internal/host/agent.go` `domainsTickConfig` | body | unchanged (2) | builds the one FreshResolver per config as a local and wires four of its methods into domains.Config: Resolve (ResolveFresh), ResolveUpgrade (new: same lookup plus a nearest-zone fallback through the cached NS set, used only for names already "pointing"), Forget (FreshForget, clears that resolver's in-memory backoff and strike for a host) and Strike (new FreshStrike, the in-memory two-strike rule for a new name's fresh failure); drops LookupCNAME from the resolver; reads nothing new, no file, path, env var or command input added (#724) |
+| `internal/host/agent.go` `domainsTickConfig` | body | unchanged (2) | builds the one FreshResolver per config as a local and wires four of its methods into domains.Config: Resolve (ResolveFresh), ResolveUpgrade (new: for names already "pointing" only, asks the name's nearest zone through the cached NS set first and then the same top-down walk), Forget (FreshForget, clears that resolver's in-memory backoff and strike for a host) and Strike (new FreshStrike, the in-memory two-strike rule for a new name's fresh failure); drops LookupCNAME from the resolver; comment updated to say which cached lookups each path makes; reads nothing new, no file, path, env var or command input added (#724) |
 
 Envelopes re-pinned: `internal/domains`, `internal/host`.
 
@@ -20,6 +20,6 @@ New dispositions, which census-propose wrote and the reviewer checks against the
 - quiet `internal/domains/freshdns.go:FreshResolver.exchange`: reads nothing now; retired while it reads nothing (or its row keeps no sites)
 - reads `internal/domains/reconcile.go:StampHealth`: -registry:Alias, +registry:DNSCheckedAt ×2, +registry:DNSStatus ×2, -registry:Host, -whole:Route, -whole:RouteAlias; keeps legacy, task accepted-legacy
 
-Seal: `8924fafc5b6083858a72f45c764081abe3bcad6a6de71901470586c076c64bb6` → `70bb4d8af6dc72d82a629d1c079acf6716a32e3fef5d7ae2b1f2c761b99c614e`.
+Seal: `8924fafc5b6083858a72f45c764081abe3bcad6a6de71901470586c076c64bb6` → `9d87c4c63726a6f840f22fe624edd90e1071d06d0af7ab87d895ecf64bf6551e`.
 
 Overlay: `internal/provision/testdata/plan14-root-reads-no-negative-prime-724.tsv`, appended to `internal/provision/testdata/plan14-root-reads-chain.tsv`.

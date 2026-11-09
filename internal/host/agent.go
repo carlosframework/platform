@@ -3825,8 +3825,10 @@ func domainsTickConfig(getenv func(string) string, publicIP string) (domains.Con
 	}
 	// #724: the uncached look, first for a customer hostname that is not
 	// published yet and as a second look for one whose cached answer stops
-	// pointing here. The cached resolver only finds the registrable
-	// domain's nameservers, nameserver addresses and our own CNAME target.
+	// pointing here. For a name not yet published the cached resolver only
+	// finds the registrable domain's nameservers, nameserver addresses and
+	// our own CNAME target; a published name's look may also ask it for the
+	// name's nearest zone.
 	fresh := &domains.FreshResolver{
 		LookupNS:   net.DefaultResolver.LookupNS,
 		LookupHost: net.DefaultResolver.LookupHost,
