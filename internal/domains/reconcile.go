@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -45,10 +46,18 @@ type Config struct {
 	// ResolveFresh asks without any cache (#724); see dnsVerdicts. nil
 	// leaves every verdict to Resolve alone.
 	ResolveFresh func(host string) ([]string, error)
+	// ResolveUpgrade is ResolveFresh for a published name's upgrade look,
+	// with a fallback to the name's nearest zone (FreshResolver's
+	// ResolveUpgrade); nil uses ResolveFresh. Never used for a new name.
+	ResolveUpgrade func(host string) ([]string, error)
 	// FreshForget ends ResolveFresh's failure backoff for a host (the same
 	// resolver's Forget); dnsVerdicts calls it when a name it looked at
 	// fresh before publication is published. nil skips that.
 	FreshForget func(host string)
+	// FreshStrike is the same resolver's Strike: the two-strike rule for a
+	// new name whose fresh look failed (see dnsVerdicts). nil takes the
+	// cached look on the first failure.
+	FreshStrike func(host string) (second bool)
 	// AcmeDir is the edge's autocert DirCache directory; "" skips TLS
 	// stamping entirely.
 	AcmeDir string
@@ -505,15 +514,15 @@ func StampHealth(ctx context.Context, reg *registry.Registry, cfg Config, routes
 			aliasStatus := make([]string, len(aliases))
 			var candidates []freshCandidate
 			for i, rt := range routes {
-				candidates = append(candidates, freshCandidate{rt.Host, rt.DNSStatus, &routeStatus[i]})
+				candidates = append(candidates, freshCandidate{rt.Host, rt.DNSStatus, rt.DNSCheckedAt, &routeStatus[i]})
 			}
 			for i, a := range aliases {
-				candidates = append(candidates, freshCandidate{a.Alias, a.DNSStatus, &aliasStatus[i]})
+				candidates = append(candidates, freshCandidate{a.Alias, a.DNSStatus, a.DNSCheckedAt, &aliasStatus[i]})
 			}
 			dnsVerdicts(cfg, edge, candidates)
 			for i, rt := range routes {
 				status := routeStatus[i]
-				if status == unresolvedDNS && rt.DNSStatus != "" {
+				if status == heldDNS || status == unresolvedDNS && rt.DNSStatus != "" {
 					continue
 				}
 				if err := reg.SetDNSStatus(rt.Host, status, now); err != nil {
@@ -522,7 +531,7 @@ func StampHealth(ctx context.Context, reg *registry.Registry, cfg Config, routes
 			}
 			for i, a := range aliases {
 				status := aliasStatus[i]
-				if status == unresolvedDNS && a.DNSStatus != "" {
+				if status == heldDNS || status == unresolvedDNS && a.DNSStatus != "" {
 					continue
 				}
 				if err := reg.SetAliasDNSStatus(a.Alias, status, now); err != nil {
@@ -555,6 +564,11 @@ func StampHealth(ctx context.Context, reg *registry.Registry, cfg Config, routes
 // difference between blaming the customer and owning the outage.
 const unresolvedDNS = "unresolved"
 
+// heldDNS is not a stamp: it is dnsVerdicts saying "this pass decided
+// nothing about this name, leave its stamp and check time alone" (a new
+// name's first fresh failure, see dnsVerdicts). Section 4 never writes it.
+const heldDNS = "\x00held"
+
 // dnsStatus resolves host and classifies the answer against edge. Three
 // distinct unknowns, deliberately:
 //
@@ -570,6 +584,11 @@ const unresolvedDNS = "unresolved"
 // never drift apart.
 func dnsStatus(resolve func(host string) ([]string, error), host string, edge map[string]bool) string {
 	ips, err := resolve(host)
+	return classifyDNS(ips, err, edge)
+}
+
+// classifyDNS is dnsStatus's verdict for one lookup's result.
+func classifyDNS(ips []string, err error, edge map[string]bool) string {
 	if err != nil {
 		var dnsErr *net.DNSError
 		if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
@@ -586,11 +605,13 @@ func dnsStatus(resolve func(host string) ([]string, error), host string, edge ma
 }
 
 // freshCandidate is one name section 4 stamps: its stamp before this pass
-// (prev) and where dnsVerdicts writes this pass's verdict.
+// (prev) and when that was checked (0 = never), and where dnsVerdicts
+// writes this pass's verdict.
 type freshCandidate struct {
-	host   string
-	prev   string
-	status *string
+	host    string
+	prev    string
+	checked int64
+	status  *string
 }
 
 // The per-pass bound on fresh lookups (#724). Each costs at most the
@@ -609,7 +630,7 @@ var (
 //
 // A name that was NOT "pointing" before this pass is looked at fresh
 // FIRST, and the cached resolver is not asked about it at all unless the
-// fresh look fails. The customer attaches a hostname and then adds the
+// fresh look fails twice in a row or the name is past the budget. The customer attaches a hostname and then adds the
 // record (the order attach prints), so such a name may not exist yet, and
 // a cached query for it would plant a "no such name" in systemd-resolved
 // and the VPC resolver behind it for the zone's SOA minimum. The cert
@@ -617,9 +638,12 @@ var (
 // them about the name before it exists, its first lookup after the record
 // goes live is a clean miss. The fresh verdicts are the cached path's:
 // addresses including an edge are "pointing", other addresses
-// "elsewhere", an authoritative not-found "". A fresh FAILURE (no
-// authority, backoff, timeout) decides nothing and the cached path stamps
-// as it always has.
+// "elsewhere", an authoritative not-found "". An authoritative "exists,
+// no A record" takes the cached look (it sees every address family, and
+// the name exists). A fresh FAILURE (no authority, backoff, timeout)
+// follows the two-strike rule: the first in a row decides nothing (the
+// stamp is held and the next pass asks fresh again), the second takes the
+// cached look as before #724.
 //
 // A name that WAS "pointing" keeps the cached-first path: a positive cache
 // entry is cheap and cannot be a primed miss. Its fresh look may only
@@ -628,7 +652,10 @@ var (
 // verdict as it was. So the fresh path can never unpublish a name: it
 // decides the verdict only for names that were not "pointing" before this
 // pass, and a published name stays decided by the cached path plus that
-// upgrade, as before. A cached lookup that FAILED is not upgraded either:
+// upgrade, as before. The upgrade look is ResolveUpgrade: top-down like
+// any fresh look, then the name's nearest zone if that gives no answer,
+// so a published name under a deep delegation is still found. A cached
+// lookup that FAILED is not upgraded either:
 // that is our resolver's fault, handled by section 4's hold-last-verdict
 // rule.
 //
@@ -687,11 +714,16 @@ func dnsVerdicts(cfg Config, edge map[string]bool, candidates []freshCandidate) 
 		}
 	}()
 	rand.Shuffle(len(upgrades), func(i, j int) { upgrades[i], upgrades[j] = upgrades[j], upgrades[i] })
+	// New names: never-checked first (a fresh attach is the case #724 is
+	// for), then the longest since checked, so standing non-pointing names
+	// cannot crowd a new one out of the budget (Fable R3 on #724).
 	rand.Shuffle(len(firsts), func(i, j int) { firsts[i], firsts[j] = firsts[j], firsts[i] })
+	sort.SliceStable(firsts, func(i, j int) bool { return firsts[i].checked < firsts[j].checked })
 	pending := append(upgrades, firsts...)
 	start := time.Now()
+	spent := 0
 	for n, c := range pending {
-		if n >= freshPassMax || time.Since(start) >= freshPassTime {
+		if spent >= freshPassMax || time.Since(start) >= freshPassTime {
 			// Out of budget: a fresh-first name falls back to the cached
 			// look; an upgrade candidate keeps its cached verdict.
 			for _, rest := range pending[n:] {
@@ -701,14 +733,35 @@ func dnsVerdicts(cfg Config, edge map[string]bool, candidates []freshCandidate) 
 			}
 			return
 		}
-		fresh := dnsStatus(cfg.ResolveFresh, c.host, edge)
+		resolve := cfg.ResolveFresh
+		if c.prev == "pointing" && cfg.ResolveUpgrade != nil {
+			// Published, so it exists: the nearest-zone fallback cannot
+			// prime anything. A new name NEVER takes this path.
+			resolve = cfg.ResolveUpgrade
+		}
+		ips, err := resolve(c.host)
+		if !errors.Is(err, errBackingOff) {
+			spent++ // an answer from the backoff sent nothing
+		}
+		fresh := classifyDNS(ips, err, edge)
 		switch {
 		case c.prev == "pointing":
 			if fresh == "pointing" {
 				*c.status = "pointing"
 			}
-		case fresh == unresolvedDNS:
+		case errors.Is(err, errNoData):
+			// The name exists with no A record (AAAA only, say): the
+			// cached look sees every family and primes nothing.
 			*c.status = dnsStatus(cfg.Resolve, c.host, edge)
+		case fresh == unresolvedDNS:
+			// Two strikes: the first failure in a row decides nothing and
+			// asks nobody else (the resolver forgives it, so the next pass
+			// asks fresh again); only the second takes the cached look.
+			if cfg.FreshStrike != nil && !cfg.FreshStrike(c.host) {
+				*c.status = heldDNS
+			} else {
+				*c.status = dnsStatus(cfg.Resolve, c.host, edge)
+			}
 		default:
 			*c.status = fresh
 		}

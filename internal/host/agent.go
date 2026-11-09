@@ -3832,7 +3832,9 @@ func domainsTickConfig(getenv func(string) string, publicIP string) (domains.Con
 		LookupHost: net.DefaultResolver.LookupHost,
 	}
 	cfg.ResolveFresh = fresh.Resolve
+	cfg.ResolveUpgrade = fresh.ResolveUpgrade
 	cfg.FreshForget = fresh.Forget
+	cfg.FreshStrike = fresh.Strike
 	// EdgeIPs is deliberately left nil here — a Config out of this function
 	// alone stamps nothing. domainsLoop installs the fold once it has a
 	// store; see the doc comment.

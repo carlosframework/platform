@@ -20,7 +20,8 @@ import (
 // name by asking authoritative servers top-down from the name's registrable
 // domain, asks that zone's own nameservers, and trusts only an
 // authoritative reply to the exact question it sent. Config.ResolveFresh is
-// its Resolve and Config.FreshForget its Forget.
+// its Resolve, Config.ResolveUpgrade its ResolveUpgrade, Config.FreshForget
+// its Forget and Config.FreshStrike its Strike.
 //
 // Why not just skip the box's cache: systemd-resolved is not the only
 // cache between us and the customer's zone. The upstream (VPC) resolver
@@ -45,8 +46,11 @@ type FreshResolver struct {
 	// publicNameserver; nil is a net.Dialer. A seam for tests, which point
 	// a public test address at a loopback server.
 	Dial func(ctx context.Context, network, address string) (net.Conn, error)
-	// Timeout bounds one whole Resolve; 0 is 4 s: two silent servers at
-	// AttemptTimeout each, then a verified zone's two queries.
+	// Timeout bounds one whole Resolve, cached discovery included, and is
+	// the deadline every exchange runs under; 0 is 4 s. That is enough for
+	// a silent server at AttemptTimeout and a verified answer from the
+	// next, or for a few referrals at ordinary latency; a slow, deep
+	// delegation runs out of it and fails (closed, into the backoff).
 	Timeout time.Duration
 	// AttemptTimeout bounds one exchange with one nameserver inside it; 0
 	// is 1 s, so a silent server leaves time for the next.
@@ -61,21 +65,38 @@ type FreshResolver struct {
 
 	mu       sync.Mutex
 	failedAt map[string]time.Time
+	struck   map[string]bool // names whose last fresh-first look failed once; see Strike
 }
 
 // errNoAuthority is a fresh lookup that got no usable authoritative answer.
 var errNoAuthority = errors.New("fresh dns: no authoritative answer")
 
+// errBackingOff is a Resolve answered from the failure backoff: nothing was
+// sent, so section 4 does not count it against its per-pass budget.
+var errBackingOff = errors.New("fresh dns: backing off")
+
+// errNoData is an authoritative "the name exists but has no A record" (an
+// AAAA-only name, say). It is definitive, so it never enters the backoff,
+// but it is not "no such name": section 4 then gives the name the cached
+// look, which sees every address family and primes nothing for a name that
+// exists.
+var errNoData = errors.New("fresh dns: name exists with no A record")
+
+// definitive reports a fresh result that settles the question: addresses,
+// "no such name", or "exists with no A record".
+func definitive(err error) bool {
+	return err == nil || isNotFound(err) || errors.Is(err, errNoData)
+}
+
 const (
 	// freshMaxServers bounds the nameserver addresses tried per zone, so a
-	// zone of silent servers leaves time for the next zone up.
+	// zone of silent servers leaves time for the referral below it.
 	freshMaxServers = 2
-	// freshMaxZones bounds the parent zones tried, nearest first; the
-	// registrable domain tried before them and the name itself tried last
-	// are not counted. More than one, because a cached
-	// CNAME at a parent level can make its NS set belong to the CNAME
-	// target's zone, which then refuses, and a delegated sub-zone's parent
-	// only refers down.
+	// freshMaxZones bounds the referrals followed below the registrable
+	// domain: up to four zones in all. Deeper delegation fails the
+	// top-down walk; a published name's upgrade look then falls back to
+	// its nearest zone (ResolveUpgrade), a new name to the rules in
+	// section 4.
 	freshMaxZones = 3
 	// freshMaxCNAMEs bounds a CNAME chain inside one reply.
 	freshMaxCNAMEs = 8
@@ -101,10 +122,26 @@ func freshPublicName(name string) bool {
 	return dot > 0 && !freshSkipTLDs[name[dot+1:]]
 }
 
-// Resolve returns host's addresses as its zone's nameservers give them now.
-// An authoritative "no such name" is a *net.DNSError with IsNotFound, the
-// same shape the cached resolver gives, so callers classify both alike.
+// Resolve returns host's addresses as its zone's nameservers give them now,
+// found top-down from the registrable domain (resolve). An authoritative
+// "no such name" is a *net.DNSError with IsNotFound, the same shape the
+// cached resolver gives, so callers classify both alike; a name with no A
+// record is errNoData.
 func (r *FreshResolver) Resolve(host string) ([]string, error) {
+	return r.lookup(host, false)
+}
+
+// ResolveUpgrade is Resolve for a name that is already published, so
+// exists: when the top-down walk gives no definitive answer (a delegation
+// deeper than freshMaxZones, say) it falls back to the name's nearest zone
+// through the cached NS set (nearest), as #724's first fix did. Section 4
+// uses it ONLY for names whose previous stamp is "pointing"; a new name
+// must never take it, since it asks the cache about the name's own levels.
+func (r *FreshResolver) ResolveUpgrade(host string) ([]string, error) {
+	return r.lookup(host, true)
+}
+
+func (r *FreshResolver) lookup(host string, near bool) ([]string, error) {
 	name := strings.ToLower(strings.TrimSuffix(host, "."))
 	if !freshPublicName(name) {
 		return nil, fmt.Errorf("%w: %s has no public zone", errNoAuthority, name)
@@ -126,7 +163,7 @@ func (r *FreshResolver) Resolve(host string) ([]string, error) {
 	}
 	if at, ok := r.failedAt[name]; ok {
 		r.mu.Unlock()
-		return nil, fmt.Errorf("%w for %s (backing off since %s)", errNoAuthority, name, at.UTC().Format(time.RFC3339))
+		return nil, fmt.Errorf("%w: %w for %s since %s", errNoAuthority, errBackingOff, name, at.UTC().Format(time.RFC3339))
 	}
 	r.mu.Unlock()
 
@@ -137,8 +174,15 @@ func (r *FreshResolver) Resolve(host string) ([]string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	ips, err := r.resolve(ctx, name)
+	if near && !definitive(err) && ctx.Err() == nil {
+		ips, err = r.nearest(ctx, name)
+	}
 
-	if err != nil && !isNotFound(err) {
+	if definitive(err) {
+		r.mu.Lock()
+		delete(r.struck, name)
+		r.mu.Unlock()
+	} else {
 		r.mu.Lock()
 		if r.failedAt == nil {
 			r.failedAt = map[string]time.Time{}
@@ -159,15 +203,44 @@ func (r *FreshResolver) Resolve(host string) ([]string, error) {
 	return ips, err
 }
 
-// Forget ends host's failure backoff, so the next Resolve asks again.
-// Section 4 calls it when a name it looked at fresh before publication is
-// published by any path: a failure recorded while the name was unpublished
-// must never stop the look that keeps it published (Astra R2 on #724).
+// Forget ends host's failure backoff and its strike, so the next Resolve
+// asks again. Section 4 calls it when a name it looked at fresh before
+// publication is published by any path: a failure recorded while the name
+// was unpublished must never stop the look that keeps it published (Astra
+// R2 on #724).
 func (r *FreshResolver) Forget(host string) {
 	name := strings.ToLower(strings.TrimSuffix(host, "."))
 	r.mu.Lock()
 	delete(r.failedAt, name)
+	delete(r.struck, name)
 	r.mu.Unlock()
+}
+
+// Strike is section 4's two-strike rule for a NEW name whose fresh look
+// failed (Fable R3 on #724). The first failure in a row is forgiven: its
+// backoff is cleared so the next pass asks fresh again, and Strike reports
+// false (section 4 then asks nobody else). The second in a row reports true
+// and keeps the backoff (section 4 then takes the cached look). A
+// definitive fresh answer, or Forget, resets the count.
+func (r *FreshResolver) Strike(host string) (second bool) {
+	name := strings.ToLower(strings.TrimSuffix(host, "."))
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.struck[name] {
+		return true
+	}
+	if r.struck == nil {
+		r.struck = map[string]bool{}
+	}
+	if len(r.struck) >= freshMaxBackoff {
+		for n := range r.struck {
+			delete(r.struck, n)
+			break
+		}
+	}
+	r.struck[name] = true
+	delete(r.failedAt, name)
+	return false
 }
 
 func isNotFound(err error) bool {
@@ -267,7 +340,8 @@ func (r *FreshResolver) resolve(ctx context.Context, name string) ([]string, err
 	for i, ns := range nss {
 		hosts[i] = ns.Host
 	}
-	servers := r.serverAddrs(ctx, zone, hosts, nil)
+	registrable := zone
+	servers := r.serverAddrs(ctx, name, registrable, zone, hosts, nil)
 	for referrals := 0; ; referrals++ {
 		ips, ref, err := r.askZone(ctx, servers, name, zone)
 		if ref == nil {
@@ -276,9 +350,40 @@ func (r *FreshResolver) resolve(ctx context.Context, name string) ([]string, err
 		if referrals >= freshMaxZones {
 			return nil, fmt.Errorf("%w: delegation to %s is more than %d levels below the registrable domain", errNoAuthority, name, freshMaxZones)
 		}
+		servers = r.serverAddrs(ctx, name, registrable, ref.zone, ref.hosts, ref.glue)
 		zone = ref.zone
-		servers = r.serverAddrs(ctx, zone, ref.hosts, ref.glue)
 	}
+}
+
+// nearest is ResolveUpgrade's fallback for a published name: the cached NS
+// set of the name's immediate parent, then of the name itself (an apex or
+// a delegated sub-zone, which the parent only refers to), each verified
+// and asked like any zone, inside the same Timeout. It may ask the cache
+// about the name's own levels, which is why only a name that already
+// exists ever comes here.
+func (r *FreshResolver) nearest(ctx context.Context, name string) ([]string, error) {
+	registrable, _ := registrableDomain(name)
+	var last error = fmt.Errorf("%w: no zone near %s", errNoAuthority, name)
+	for _, zone := range []string{name[strings.Index(name, ".")+1:], name} {
+		nss, err := r.LookupNS(ctx, zone)
+		if err == nil && len(nss) > 0 {
+			hosts := make([]string, len(nss))
+			for i, ns := range nss {
+				hosts[i] = ns.Host
+			}
+			ips, ref, err := r.askZone(ctx, r.serverAddrs(ctx, name, registrable, zone, hosts, nil), name, zone)
+			if ref == nil && definitive(err) {
+				return ips, err
+			}
+			if err != nil {
+				last = err
+			}
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, last
 }
 
 // askZone asks servers, which the caller found for zone, about name, one
@@ -289,7 +394,7 @@ func (r *FreshResolver) askZone(ctx context.Context, servers []netip.AddrPort, n
 	for _, s := range servers {
 		if last = r.verifyZone(ctx, s, zone); last == nil {
 			ips, ref, err := r.ask(ctx, s, name, zone)
-			if ref != nil || err == nil || isNotFound(err) {
+			if ref != nil || definitive(err) {
 				return ips, ref, err
 			}
 			last = err
@@ -314,15 +419,24 @@ type referral struct {
 // without a working IPv6 route would otherwise spend its attempts on
 // silence. For a referred zone (glue non-nil) a host inside the zone is
 // taken from glue only, never the cache: the cache would be asked about a
-// name below the registrable domain. Other hosts go to the cached
-// LookupHost.
-func (r *FreshResolver) serverAddrs(ctx context.Context, zone string, hosts []string, glue map[string][]netip.Addr) []netip.AddrPort {
+// name below the registrable domain. A host that is name itself or one of
+// its levels below registrable (a stale NS entry naming eu.example.com, or
+// the name) is never looked up through the cache at all, at the
+// registrable domain or on a referral: that label may not exist, and the
+// lookup would plant its negative (Astra R3 on #724). Other hosts go to the
+// cached LookupHost.
+func (r *FreshResolver) serverAddrs(ctx context.Context, name, registrable, zone string, hosts []string, glue map[string][]netip.Addr) []netip.AddrPort {
+	onPath := func(host string) bool {
+		return host == name || (strings.HasSuffix(name, "."+host) && strings.HasSuffix(host, "."+registrable))
+	}
 	var v4, v6 []netip.AddrPort
 	for _, i := range rand.Perm(len(hosts)) {
 		host := strings.ToLower(strings.TrimSuffix(hosts[i], "."))
 		var addrs []netip.Addr
 		if glue != nil && (host == zone || strings.HasSuffix(host, "."+zone)) {
 			addrs = glue[host]
+		} else if onPath(host) {
+			continue
 		} else {
 			found, err := r.LookupHost(ctx, host)
 			if err != nil {
@@ -601,7 +715,7 @@ func (r *FreshResolver) answer(ctx context.Context, reply *dnsmessage.Message, s
 	target := strings.TrimSuffix(current, ".")
 	if target == name {
 		// Authoritative, the name exists, and it has no A record.
-		return nil, &net.DNSError{Err: "no A record", Name: name, Server: server.String(), IsNotFound: true}
+		return nil, fmt.Errorf("%w: %s (from %s)", errNoData, name, server)
 	}
 	if target == zone || strings.HasSuffix(target, "."+zone) {
 		// In-zone target this server gave no address for: no fallback to

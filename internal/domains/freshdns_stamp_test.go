@@ -534,6 +534,7 @@ type realFresh struct {
 	fa     *fakeAuthority
 	live   *atomic.Bool
 	cached *func(string) ([]string, error)
+	asked  map[string]int // cached-resolver queries by name
 	now    *time.Time
 	cfg    domains.Config
 }
@@ -549,7 +550,7 @@ func newRealFresh(t *testing.T) *realFresh {
 		r.Answers = []dnsmessage.Resource{aRecord("shop.example.com.", edgeIP)}
 		return true
 	})
-	rf := &realFresh{fa: fa, live: live, now: clock()}
+	rf := &realFresh{fa: fa, live: live, now: clock(), asked: map[string]int{}}
 	cached := nxdomain
 	rf.cached = &cached
 	fresh := oneZone(fa).resolver(rf.now)
@@ -557,14 +558,18 @@ func newRealFresh(t *testing.T) *realFresh {
 		AppsDomain: "oncarlos.test",
 		EdgeIPs:    func() []string { return []string{edgeIP} },
 		Resolve: func(h string) ([]string, error) {
+			rf.asked[h]++
 			if h == "shop.example.com" {
 				return (*rf.cached)(h)
 			}
 			return pointingAt(h)
 		},
-		ResolveFresh: fresh.Resolve,
-		FreshForget:  fresh.Forget,
-		Now:          func() time.Time { return *rf.now },
+		// Wired exactly as domainsTickConfig wires production.
+		ResolveFresh:   fresh.Resolve,
+		ResolveUpgrade: fresh.ResolveUpgrade,
+		FreshForget:    fresh.Forget,
+		FreshStrike:    fresh.Strike,
+		Now:            func() time.Time { return *rf.now },
 	}
 	return rf
 }
@@ -580,14 +585,15 @@ func (rf *realFresh) pass(t *testing.T, reg *registry.Registry, live bool, cache
 
 // INVARIANT GUARD (Astra R2 P1-1 on #724): a fresh failure recorded while
 // a name was unpublished never suppresses a look after it is published.
-// Pass A: the new name's fresh look fails (silent zone, backoff recorded)
-// and the cache says pointing, so it is published. Pass B, inside the
-// backoff: the cache has gone negative while the record still points
-// here. The upgrade look must really be sent, and the name stays
-// published.
+// Passes A1 and A2: the new name's fresh look fails twice (silent zone,
+// backoff recorded on the second) and the cache says pointing, so it is
+// published. Pass B, inside the backoff: the cache has gone negative while
+// the record still points here. The upgrade look must really be sent, and
+// the name stays published.
 func TestStampHealthPublicationClearsAnOnboardingBackoff(t *testing.T) {
 	rf := newRealFresh(t)
 	reg := regWithAlias(t, "shop.example.com")
+	rf.pass(t, reg, false, pointingAt)
 	rf.pass(t, reg, false, pointingAt)
 	if got := aliasStatus(t, reg, "shop.example.com"); got != "pointing" {
 		t.Fatalf("pass A: alias = %q, want pointing from the cached fallback", got)
@@ -624,4 +630,252 @@ func TestStampHealthPublishedFailureStillBacksOff(t *testing.T) {
 	if rf.fa.queries.Load() != sent {
 		t.Fatalf("pass B asked inside the backoff (%d -> %d)", sent, rf.fa.queries.Load())
 	}
+}
+
+// INVARIANT GUARD (Fable R3 P2-1 on #724): two strikes before the cache.
+// A new name's first fresh failure asks nobody else and leaves the stamp
+// alone; the next pass asks fresh again. Only a second failure in a row
+// takes the cached look, and then the backoff holds (no exchange on the
+// pass after, and no Forget for a name that stays "").
+func TestStampHealthNewNameTwoStrikes(t *testing.T) {
+	t.Run("fails, fails", func(t *testing.T) {
+		rf := newRealFresh(t)
+		reg := regWithAlias(t, "shop.example.com")
+		rf.pass(t, reg, false, nxdomain)
+		if rf.asked["shop.example.com"] != 0 {
+			t.Fatal("pass A: first fresh failure asked the cache")
+		}
+		if a := aliasRow(t, reg, "shop.example.com"); a.DNSStatus != "" || a.DNSCheckedAt != 0 {
+			t.Fatalf("pass A: stamp %q at %d, want untouched", a.DNSStatus, a.DNSCheckedAt)
+		}
+		sent := rf.fa.queries.Load()
+		rf.pass(t, reg, false, nxdomain)
+		if rf.fa.queries.Load() == sent {
+			t.Fatal("pass B: no fresh retry after the first failure")
+		}
+		if rf.asked["shop.example.com"] != 1 {
+			t.Fatalf("pass B: cached asked %d times, want 1 (second strike)", rf.asked["shop.example.com"])
+		}
+		if a := aliasRow(t, reg, "shop.example.com"); a.DNSStatus != "" || a.DNSCheckedAt == 0 {
+			t.Fatalf("pass B: stamp %q at %d, want the cached \"\" stamped", a.DNSStatus, a.DNSCheckedAt)
+		}
+		sent = rf.fa.queries.Load()
+		rf.pass(t, reg, true, nxdomain)
+		if rf.fa.queries.Load() != sent {
+			t.Fatal("pass C: asked inside the backoff (Forget called for a name that stayed \"\")")
+		}
+	})
+	t.Run("fails, then answers", func(t *testing.T) {
+		rf := newRealFresh(t)
+		reg := regWithAlias(t, "shop.example.com")
+		rf.pass(t, reg, false, nxdomain)
+		rf.pass(t, reg, true, nxdomain)
+		if got := aliasStatus(t, reg, "shop.example.com"); got != "pointing" {
+			t.Fatalf("pass B: alias = %q, want pointing", got)
+		}
+		if rf.asked["shop.example.com"] != 0 {
+			t.Fatalf("cached asked %d times, want 0", rf.asked["shop.example.com"])
+		}
+	})
+}
+
+func aliasRow(t *testing.T, reg *registry.Registry, alias string) registry.RouteAlias {
+	t.Helper()
+	aliases, err := reg.ListAliases()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range aliases {
+		if a.Alias == alias {
+			return a
+		}
+	}
+	t.Fatalf("alias %s not found", alias)
+	return registry.RouteAlias{}
+}
+
+// deepCfg is production wiring over deepWorld, with a cached resolver that
+// says NXDOMAIN for deepName and counts its queries.
+func deepCfg(t *testing.T, asked map[string]int) (domains.Config, *world) {
+	t.Helper()
+	w, _ := deepWorld(t)
+	fresh := w.resolver(clock())
+	return domains.Config{
+		AppsDomain: "oncarlos.test",
+		EdgeIPs:    func() []string { return []string{edgeIP} },
+		Resolve: counted(func(h string) ([]string, error) {
+			if h == deepName {
+				return nxdomain(h)
+			}
+			return pointingAt(h)
+		}, asked),
+		ResolveFresh:   fresh.Resolve,
+		ResolveUpgrade: fresh.ResolveUpgrade,
+		FreshForget:    fresh.Forget,
+		FreshStrike:    fresh.Strike,
+		Now:            func() time.Time { return time.Unix(5000, 0) },
+	}, w
+}
+
+// INVARIANT GUARD (Astra R3 P1 on #724): a published name under a
+// delegation deeper than the top-down walk follows stays published: its
+// upgrade look falls back to the nearest zone. The same name as a NEW
+// candidate never takes that fallback: nothing below the registrable
+// domain reaches the cache.
+func TestStampHealthDeepDelegation(t *testing.T) {
+	t.Run("published", func(t *testing.T) {
+		asked := map[string]int{}
+		cfg, _ := deepCfg(t, asked)
+		reg := regWithAlias(t, deepName)
+		stampAlias(t, reg, deepName, "pointing")
+		if err := domains.StampHealth(context.Background(), reg, cfg, nil); err != nil {
+			t.Fatal(err)
+		}
+		if got := aliasStatus(t, reg, deepName); got != "pointing" {
+			t.Fatalf("published alias = %q, want pointing", got)
+		}
+	})
+	t.Run("new", func(t *testing.T) {
+		asked := map[string]int{}
+		cfg, w := deepCfg(t, asked)
+		reg := regWithAlias(t, deepName)
+		if err := domains.StampHealth(context.Background(), reg, cfg, nil); err != nil {
+			t.Fatal(err)
+		}
+		noCachedBelow(t, w, deepName, "example.com")
+		if asked[deepName] != 0 {
+			t.Fatalf("cached resolver asked about %s on the first failure", deepName)
+		}
+	})
+}
+
+// Astra R3 P2-2: a new name with only an AAAA record pointing at an IPv6
+// edge. The fresh look says "exists, no A record"; the cached look, which
+// sees AAAA, decides, and the name is "pointing".
+func TestStampHealthAAAAOnlyName(t *testing.T) {
+	const edge6 = "2001:db8::7"
+	fa := startAuthority(t, "example.com", authoritative())
+	fresh := oneZone(fa).resolver(clock())
+	reg := regWithAlias(t, "shop.example.com")
+	cfg := domains.Config{
+		AppsDomain: "oncarlos.test",
+		EdgeIPs:    func() []string { return []string{edgeIP, edge6} },
+		Resolve: func(h string) ([]string, error) {
+			if h == "shop.example.com" {
+				return []string{edge6}, nil
+			}
+			return pointingAt(h)
+		},
+		ResolveFresh:   fresh.Resolve,
+		ResolveUpgrade: fresh.ResolveUpgrade,
+		FreshForget:    fresh.Forget,
+		FreshStrike:    fresh.Strike,
+		Now:            func() time.Time { return time.Unix(5000, 0) },
+	}
+	if err := domains.StampHealth(context.Background(), reg, cfg, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := aliasStatus(t, reg, "shop.example.com"); got != "pointing" {
+		t.Fatalf("AAAA-only alias = %q, want pointing", got)
+	}
+}
+
+// Fable R3 P2-2: never-checked names get the fresh budget before standing
+// non-pointing ones, and a lookup answered from the backoff costs none.
+func TestStampHealthFreshBudgetOrder(t *testing.T) {
+	defer domains.SetFreshPassMax(1)()
+	t.Run("never checked first", func(t *testing.T) {
+		for trial := 0; trial < 10; trial++ {
+			reg := regWithAlias(t, "old.example.com")
+			if err := reg.SetAliasDNSStatus("old.example.com", "elsewhere", 100); err != nil {
+				t.Fatal(err)
+			}
+			if err := reg.UpsertAlias(registry.RouteAlias{Alias: "new.example.com", Host: "app.acct.oncarlos.test", Account: "acct", App: "app"}); err != nil {
+				t.Fatal(err)
+			}
+			var calls []string
+			cfg := freshCfg(pointingAt, nxdomain, &calls)
+			if err := domains.StampHealth(context.Background(), reg, cfg, nil); err != nil {
+				t.Fatal(err)
+			}
+			if len(calls) != 1 || calls[0] != "new.example.com" {
+				t.Fatalf("fresh lookups = %v, want [new.example.com]", calls)
+			}
+		}
+	})
+	t.Run("backoff hits are free", func(t *testing.T) {
+		reg := regWithAlias(t, "a.example.com")
+		if err := reg.UpsertAlias(registry.RouteAlias{Alias: "b.example.com", Host: "app.acct.oncarlos.test", Account: "acct", App: "app"}); err != nil {
+			t.Fatal(err)
+		}
+		for alias, at := range map[string]int64{"a.example.com": 100, "b.example.com": 200} {
+			if err := reg.SetAliasDNSStatus(alias, "elsewhere", at); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var calls []string
+		cfg := freshCfg(pointingAt, func(h string) ([]string, error) {
+			if h == "a.example.com" {
+				return nil, fmt.Errorf("%w", domains.ErrFreshBackingOff)
+			}
+			return nxdomain(h)
+		}, &calls)
+		if err := domains.StampHealth(context.Background(), reg, cfg, nil); err != nil {
+			t.Fatal(err)
+		}
+		if len(calls) != 2 {
+			t.Fatalf("fresh lookups = %v, want both: the backoff hit cost nothing", calls)
+		}
+	})
+}
+
+// Fable R3 P2-3: past the budget, a published name keeps its cached
+// verdict (no upgrade look), by count and by time.
+func TestStampHealthPublishedNamePastTheBudget(t *testing.T) {
+	setup := func(t *testing.T) (*registry.Registry, domains.Config, *[]string) {
+		reg := regWithAlias(t, "a.example.com")
+		if err := reg.UpsertAlias(registry.RouteAlias{Alias: "b.example.com", Host: "app.acct.oncarlos.test", Account: "acct", App: "app"}); err != nil {
+			t.Fatal(err)
+		}
+		stampAlias(t, reg, "a.example.com", "pointing")
+		stampAlias(t, reg, "b.example.com", "pointing")
+		var calls []string
+		cfg := freshCfg(func(h string) ([]string, error) {
+			if h == "app.acct.oncarlos.test" {
+				return pointingAt(h)
+			}
+			return nxdomain(h)
+		}, pointingAt, &calls)
+		return reg, cfg, &calls
+	}
+	t.Run("count", func(t *testing.T) {
+		defer domains.SetFreshPassMax(1)()
+		reg, cfg, calls := setup(t)
+		if err := domains.StampHealth(context.Background(), reg, cfg, nil); err != nil {
+			t.Fatal(err)
+		}
+		if len(*calls) != 1 {
+			t.Fatalf("fresh lookups = %v, want 1", *calls)
+		}
+		other := "a.example.com"
+		if (*calls)[0] == other {
+			other = "b.example.com"
+		}
+		if aliasStatus(t, reg, (*calls)[0]) != "pointing" || aliasStatus(t, reg, other) != "" {
+			t.Fatalf("looked-at name raised and the other on its cached \"\" expected")
+		}
+	})
+	t.Run("time", func(t *testing.T) {
+		defer domains.SetFreshPassTime(0)()
+		reg, cfg, calls := setup(t)
+		if err := domains.StampHealth(context.Background(), reg, cfg, nil); err != nil {
+			t.Fatal(err)
+		}
+		if len(*calls) != 0 {
+			t.Fatalf("fresh lookups = %v, want none with no time budget", *calls)
+		}
+		if aliasStatus(t, reg, "a.example.com") != "" || aliasStatus(t, reg, "b.example.com") != "" {
+			t.Fatal("past the time budget a published name keeps its cached verdict")
+		}
+	})
 }
