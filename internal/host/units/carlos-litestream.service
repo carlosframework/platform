@@ -15,6 +15,12 @@ Wants=network-online.target
 [Service]
 ExecStart=/usr/local/bin/litestream replicate -config /etc/litestream.yml
 EnvironmentFile=/data/litestream.env
+# Warnings and errors only. At INFO litestream logs one "replica sync" line
+# per database per sync, about 220k lines an hour on a box with a few dozen
+# databases, which pushed everything else out of a 256M journal after two
+# hours (discussion #802). LogLevelMax= is no substitute: journald stamps
+# every stdout line of this unit as info, so it would drop the errors too.
+Environment=LOG_LEVEL=warn
 User=carlos
 Group=carlos
 CapabilityBoundingSet=

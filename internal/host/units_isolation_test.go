@@ -635,3 +635,17 @@ func TestGenerationTemplateKeysNothingByItsInstanceString(t *testing.T) {
 		}
 	}
 }
+
+// Litestream at INFO logs a line per database per sync and pushes everything
+// else out of a capped journal (#802). LOG_LEVEL holds it to warnings; a
+// LogLevelMax= would also drop its errors, since journald stamps every stdout
+// line of the unit as info.
+func TestLitestreamUnitLogsWarningsOnly(t *testing.T) {
+	l := readUnit(t, "carlos-litestream.service")
+	if !strings.Contains(l, "\nEnvironment=LOG_LEVEL=warn\n") {
+		t.Error("carlos-litestream.service does not set LOG_LEVEL=warn")
+	}
+	if strings.Contains(l, "\nLogLevelMax=") {
+		t.Error("carlos-litestream.service sets LogLevelMax=, which would drop litestream's errors")
+	}
+}

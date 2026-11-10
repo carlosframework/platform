@@ -457,6 +457,7 @@ func (h *Held) newStore(dbPath string, syncInterval time.Duration) (*litestream.
 		db.Replica.SyncInterval = syncInterval
 	}
 	store := litestream.NewStore([]*litestream.DB{db}, compactionLevels)
+	quietStoreLogs(store, db)
 	store.SnapshotInterval = SnapshotInterval
 	store.SnapshotRetention = SnapshotRetention
 	if h.generationPrefix != "" {
