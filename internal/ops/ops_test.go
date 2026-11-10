@@ -1105,3 +1105,16 @@ func TestWriteMemoryDropInSizesFromTheConfigUnderTheLock(t *testing.T) {
 		t.Fatal("a count that fails must fail the cap, not size it for zero databases")
 	}
 }
+
+// The generated config holds litestream to warnings (#802). It is the
+// config stanza, not the unit's LOG_LEVEL, that 0.3.13 reads, so it has to
+// be here, at the top level, for every box this verb writes.
+func TestLitestreamConfigLogsWarningsOnly(t *testing.T) {
+	cfg := LitestreamConfig([]string{"/data/registry.db"}, "b", "p", "eu-west-1")
+	if !strings.Contains(cfg, "\nlogging:\n  level: warn\n") {
+		t.Fatalf("generated config does not set logging.level to warn at the top level:\n%s", cfg)
+	}
+	if got := ParseLitestreamDBs(cfg); len(got) != 1 || got[0] != "/data/registry.db" {
+		t.Fatalf("the logging stanza confused ParseLitestreamDBs: %v", got)
+	}
+}

@@ -1,6 +1,7 @@
 package host
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
@@ -1517,6 +1518,10 @@ func (a *systemApplier) installUnits(ctx context.Context, stagedRoot string, rem
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	beforeLitestream, err := os.ReadFile(filepath.Join(unitDir, litestreamUnit))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	// A host.env this build cannot parse says nothing about the claim
 	// (6b-N2). A control unit already rendered for an enabled box stays as
 	// it is, unrestarted, as adopt leaves it; a flag-off one is rendered as
@@ -1611,11 +1616,40 @@ func (a *systemApplier) installUnits(ctx context.Context, stagedRoot string, rem
 	if _, err = a.ops.systemctl("daemon-reload"); err != nil {
 		return err
 	}
+	a.restartChangedLitestream(filepath.Join(unitDir, litestreamUnit), beforeLitestream)
 	afterControl, err := os.ReadFile(filepath.Join(unitDir, claimControlUnit))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return restartClaimControl(filepath.Join(unitDir, claimControlUnit), beforeControl, afterControl, a.ops.systemctl)
+}
+
+// litestreamUnit is the box-wide replicator. Nothing else in an apply
+// restarts it, so without restartChangedLitestream a new unit file is
+// loaded by daemon-reload and then ignored by the process that is already
+// running (#802: v0.34.40 shipped LOG_LEVEL=warn and the flagship kept
+// logging at INFO until somebody restarted the unit by hand).
+const litestreamUnit = "carlos-litestream.service"
+
+// restartChangedLitestream try-restarts the replicator when this apply
+// changed its unit file. try-restart, not restart: a box where the unit is
+// installed but not running (no generated /etc/litestream.yml, or stopped
+// on purpose) must stay that way. A failure is logged and the apply goes
+// on: the unit's own Restart=always keeps trying, its restarts alert
+// reports a loop, and rolling a good build back over a replicator restart
+// would cost more than it saves.
+func (a *systemApplier) restartChangedLitestream(path string, before []byte) {
+	after, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		a.ops.logf("system apply: %s: %v (not restarted)", litestreamUnit, err)
+		return
+	}
+	if after == nil || bytes.Equal(before, after) {
+		return
+	}
+	if _, err := a.ops.systemctl("try-restart", litestreamUnit); err != nil {
+		a.ops.logf("system apply: try-restart %s: %v (continuing; the running replicator keeps its old unit settings until it restarts)", litestreamUnit, err)
+	}
 }
 
 // restartEdge resets the failure counter FIRST — a unit that hit its start
