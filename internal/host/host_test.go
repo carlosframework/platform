@@ -772,8 +772,8 @@ func TestDomainsTickConfig(t *testing.T) {
 	}
 	// #724: the uncached second look for a customer's hostname is wired in
 	// production, not only in the domains tests.
-	if got.ResolveFresh == nil {
-		t.Error("ResolveFresh not populated on a configured deployment")
+	if got.ResolveFresh == nil || got.ResolveUpgrade == nil || got.FreshForget == nil || got.FreshStrike == nil || got.FreshRetain == nil {
+		t.Error("ResolveFresh/ResolveUpgrade/FreshForget/FreshStrike/FreshRetain not populated on a configured deployment")
 	}
 
 	// No explicit edge IPs: the box's own public IP (IMDS) is the default.

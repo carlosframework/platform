@@ -3822,15 +3822,23 @@ func domainsTickConfig(getenv func(string) string, publicIP string) (domains.Con
 		AcmeDir: filepath.Join(dd, "acme"),
 		Now:     time.Now,
 		Resolve: resolveHost,
-		// #724: the uncached second look, for a customer hostname the
-		// cached answer says does not point here yet. The cached resolver
-		// still finds the zone's nameservers and our own CNAME target.
-		ResolveFresh: (&domains.FreshResolver{
-			LookupNS:    net.DefaultResolver.LookupNS,
-			LookupHost:  net.DefaultResolver.LookupHost,
-			LookupCNAME: net.DefaultResolver.LookupCNAME,
-		}).Resolve,
 	}
+	// #724: the uncached look, first for a customer hostname that is not
+	// published yet and as a second look for one whose cached answer stops
+	// pointing here. For a name not yet published the cached resolver only
+	// finds the registrable domain's nameservers, nameserver addresses and
+	// our own CNAME target; a published name's look may also ask it for the
+	// name's nearest zones. Each pass tells the resolver which names are
+	// still carried (FreshRetain), so it forgets the rest.
+	fresh := &domains.FreshResolver{
+		LookupNS:   net.DefaultResolver.LookupNS,
+		LookupHost: net.DefaultResolver.LookupHost,
+	}
+	cfg.ResolveFresh = fresh.Resolve
+	cfg.ResolveUpgrade = fresh.ResolveUpgrade
+	cfg.FreshForget = fresh.Forget
+	cfg.FreshStrike = fresh.Strike
+	cfg.FreshRetain = fresh.Retain
 	// EdgeIPs is deliberately left nil here — a Config out of this function
 	// alone stamps nothing. domainsLoop installs the fold once it has a
 	// store; see the doc comment.
