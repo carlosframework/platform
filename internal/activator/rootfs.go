@@ -404,6 +404,9 @@ func (b *ExecBackend) spawnRootfs(ctx context.Context, rt registry.Route, sock s
 		if err == nil {
 			err = exitedUnobserved{unit: unit}
 		}
+		// The journal's only account of this kill (#861): systemd's own
+		// line says no more than "on client request".
+		log.Printf("activator: %s: start of %s failed, it may have begun: %v; killing it", rt.Host, unit, err)
 		if kerr := b.killFailedRootfsGen(ctx, rt, gen); kerr != nil {
 			// Nothing is released: the generation may still be running.
 			return nil, "", markStartUncertain(fmt.Errorf("%s: start unit: %w; %w: %v", rt.Host, err, errGenUnproven, kerr))

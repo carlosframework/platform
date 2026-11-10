@@ -1498,6 +1498,10 @@ type Service struct {
 	rootfsGateMu      sync.Mutex
 	rootfsGateRuns    map[string]*rootfsGateRun
 	rootfsRefusedSeen map[string]string
+	// wakeFailMu guards wakeFailLogged, the journal's rate limit on failed
+	// wakes per host (logWakeFailure). A leaf lock, like rootfsGateMu.
+	wakeFailMu     sync.Mutex
+	wakeFailLogged map[string]*wakeFailNote
 	// Residency (Plan 3 Task 8, rootfs_service.go). residentLister is the
 	// DueStore read as a ResidentLister at New (nil: no residents).
 	// residents is each listed resident's backoff and reservation, by host;
@@ -2160,7 +2164,11 @@ func (a *Service) wake(e *actEntry) {
 		} else if msg, ok := a.wakeFailureEvent(e, err); ok && !errors.Is(err, ErrDutyDeferred) {
 			emitEvent(a.Logs, e.route, "error", msg)
 		}
+		if journalledWakeFailure(err) {
+			a.logWakeFailure(e.host, err)
+		}
 	} else {
+		a.clearWakeFailure(e.host)
 		emitEvent(a.Logs, e.route, "info", wakeEventMessage(w, e.worker))
 		if steps := w.steps.String(); steps != "" {
 			log.Printf("activator: %s: woke in %s: %s", e.host, w.wakeTook.Round(time.Millisecond), steps)

@@ -1219,7 +1219,9 @@ func seedArgv(rt registry.Route, dbPath string) ([]string, error) {
 	if err := json.Unmarshal([]byte(rt.Seed), &seedArgs); err != nil {
 		// Never a silent skip: a mangled seed column must fail the wake
 		// loudly, not boot an empty instance that looks healthy.
-		return nil, fmt.Errorf("parse seed argv for %s (%q): %w", rt.Host, rt.Seed, err)
+		// The column's value stays out of the error: an argv can carry a
+		// credential, and this text reaches the journal (#861).
+		return nil, fmt.Errorf("parse seed argv for %s (%d bytes): %w", rt.Host, len(rt.Seed), err)
 	}
 	if len(seedArgs) == 0 {
 		return nil, nil
@@ -2956,6 +2958,8 @@ func (b *ExecBackend) spawnUnitFrom(ctx context.Context, rt registry.Route, sock
 			// crashed at its start (errStartedThenExited, ruling 206).
 			err = exitedUnobserved{unit: runUnitName(rt.Host, gen)}
 		}
+		// The journal's only account of this kill (#861).
+		log.Printf("activator: %s: start of %s failed, it may have begun: %v; killing it", rt.Host, runUnitName(rt.Host, gen), err)
 		if kerr := b.killFailedGen(ctx, rt, gen); kerr != nil {
 			// Nothing is released: the generation may still be running.
 			return nil, "", markStartUncertain(fmt.Errorf("%s: start unit: %w; %w: %v", rt.Host, err, errGenUnproven, kerr))
@@ -3669,7 +3673,8 @@ func (b *ExecBackend) StartWorkerStaged(ctx context.Context, rt registry.Route, 
 	}
 	var argv []string
 	if err := json.Unmarshal([]byte(rt.Args), &argv); err != nil || len(argv) == 0 {
-		return nil, release.StagedIdentity{}, fmt.Errorf("worker %s: no runnable argv in args %q", rt.Host, rt.Args)
+		// The value stays out of the error, as seedArgv's (#861).
+		return nil, release.StagedIdentity{}, fmt.Errorf("worker %s: no runnable argv in args (%d bytes)", rt.Host, len(rt.Args))
 	}
 	var id release.StagedIdentity
 	if onto == nil {
