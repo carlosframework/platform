@@ -76,6 +76,36 @@ func TestCheckProbeAnswersOnTheFirstHealthyStatus(t *testing.T) {
 	}
 }
 
+// A Rails app with force_ssl redirects plain http to https. The probe says
+// https, as the edge does, and a redirect is an answer under 500: following
+// it would start TLS on the plain socket and time out (discussion #845).
+func TestCheckProbeSaysHTTPSAndStopsAtARedirect(t *testing.T) {
+	sock := filepath.Join(probeSocketDir(t), "app.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var proto atomic.Value
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proto.Store(r.Header.Get("X-Forwarded-Proto"))
+		http.Redirect(w, r, "https://"+r.Host+"/", http.StatusMovedPermanently)
+	})}
+	go srv.Serve(ln)
+	t.Cleanup(func() { srv.Close() })
+
+	out := captureStdout(t)
+	if code := runRootfsCheckProbe([]string{"--socket", sock, "--timeout", "2s"}); code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil || got["status"] != float64(http.StatusMovedPermanently) {
+		t.Fatalf("probe said %q (%v), want status 301", out, err)
+	}
+	if p, _ := proto.Load().(string); p != "https" {
+		t.Errorf("X-Forwarded-Proto %q, want https", p)
+	}
+}
+
 const sampleProcNetTCP = `  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
    0: 00000000:0BB8 00000000:0000 0A 00000000:00000000 00:00000000 00000000 65534        0 12345 1 0000000000000000 100 0 0 10 0
    1: 0100007F:1F90 0100007F:D431 01 00000000:00000000 00:00000000 00000000 65534        0 12346 1 0000000000000000 20 4 30 10 -1

@@ -77,7 +77,12 @@ func runRootfsCheckProbe(args []string) int {
 			return d.DialContext(ctx, "unix", *socket)
 		},
 		DisableKeepAlives: true,
-	}}
+	},
+		// A redirect is an answer under 500. Following one from an app with
+		// force_ssl starts TLS on the plain socket and times out (#845), as
+		// the activator's own health check did.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 
 	start := time.Now()
 	last := 0
@@ -154,6 +159,9 @@ func checkProbeGet(ctx context.Context, client *http.Client) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	// Every real request reaches the app over TLS at the edge, which says
+	// so; the probe says the same, so the app takes its normal path (#845).
+	req.Header.Set("X-Forwarded-Proto", "https")
 	res, err := client.Do(req)
 	if err != nil {
 		return 0, err

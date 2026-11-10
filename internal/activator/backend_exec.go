@@ -3880,24 +3880,49 @@ func socketClient(socket string) *http.Client {
 // process) — and a broken binary that never becomes healthy fails the wake.
 func waitHealthy(socket string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
-	client := socketClient(socket)
+	client := healthClient(socketClient(socket))
 	var last error
 	var poll time.Duration
 	for time.Now().Before(deadline) {
-		resp, err := client.Get("http://carlos/")
-		if err == nil {
-			resp.Body.Close()
-			if resp.StatusCode < 500 {
-				return nil
-			}
-			last = fmt.Errorf("unhealthy: HTTP %d", resp.StatusCode)
-		} else {
-			last = err
+		if last = probeHealth(client, "http://carlos/"); last == nil {
+			return nil
 		}
 		poll = nextHealthPoll(poll)
 		time.Sleep(poll)
 	}
 	return fmt.Errorf("instance not healthy within %s: %v", timeout, last)
+}
+
+// healthClient is c made fit for a health probe: it never follows a
+// redirect. A redirect is an answer, and under 500, so the app is up.
+// Following one is worse than pointless: an app with Rails' force_ssl
+// redirects to https://carlos/, and the client then starts a TLS handshake
+// on a plain socket, so the probe fails until the deadline and the wake
+// with it (discussion #845).
+func healthClient(c *http.Client) *http.Client {
+	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return c
+}
+
+// probeHealth makes one health request: nil for any answer under 500. It
+// says X-Forwarded-Proto: https, as the edge does on every real request
+// (they all arrive over TLS), so an app that redirects plain http takes its
+// normal path rather than answering the probe with a redirect (#845).
+func probeHealth(client *http.Client, url string) error {
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("X-Forwarded-Proto", "https")
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	if resp.StatusCode >= 500 {
+		return fmt.Errorf("unhealthy: HTTP %d", resp.StatusCode)
+	}
+	return nil
 }
 
 // The wait between health probes. A request is held open for the whole of

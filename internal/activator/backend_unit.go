@@ -265,19 +265,12 @@ func (unitRep) Close(context.Context) error { return nil }
 // fallback note).
 func waitHealthyAddr(addr string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
-	client := &http.Client{Timeout: 3 * time.Second}
+	client := healthClient(&http.Client{Timeout: 3 * time.Second})
 	var last error
 	var poll time.Duration
 	for time.Now().Before(deadline) {
-		resp, err := client.Get("http://" + addr + "/")
-		if err == nil {
-			resp.Body.Close()
-			if resp.StatusCode < 500 {
-				return nil
-			}
-			last = fmt.Errorf("unhealthy: HTTP %d", resp.StatusCode)
-		} else {
-			last = err
+		if last = probeHealth(client, "http://"+addr+"/"); last == nil {
+			return nil
 		}
 		poll = nextHealthPoll(poll)
 		time.Sleep(poll)

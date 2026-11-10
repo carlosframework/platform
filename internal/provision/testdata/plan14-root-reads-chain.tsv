@@ -158,3 +158,4 @@ plan14-root-reads-litestream-quiet-802.tsv	6d3ea7fccce1a7f4bc507b6eb8d368ed0b62f
 plan14-root-reads-group-roll-dr4-lock-refusal.tsv	6d3ea7fccce1a7f4bc507b6eb8d368ed0b62f83022504aa04c7684c72c93aa9a
 plan14-root-reads-held-floor-capability.tsv	b60c83f8ba4311222174284420b5327e92002882b4a1c6f291e74e69234c6f59
 plan14-root-reads-litestream-unit-restart.tsv	e650a3ceb286df4457850d74ded9229d94ed9932057ae5b45b1d6c3d0d843ce2
+plan14-root-reads-health-check-no-redirects-845.tsv	e650a3ceb286df4457850d74ded9229d94ed9932057ae5b45b1d6c3d0d843ce2

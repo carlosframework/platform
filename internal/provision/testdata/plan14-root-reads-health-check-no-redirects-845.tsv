@@ -1,0 +1,5 @@
+# Census overlay health-check-no-redirects-845, written by census-propose (#369). census-ruling-health-check-no-redirects-845, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-health-check-no-redirects-845.md.
+# 0 body, 0 sites, 3 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+@coverage	.	48210208700473879c7c5bdec45b9c7f4b89131bf5b4679db5e70bd6611000bb
+@coverage	internal/activator	399131b944444ad542fb17aa55cd8edcc9fabb8cff1d4e363eeb419899f00107
+@coverage	internal/rollout	ca9e6f2913b0038adec1be5344a721206f762ae92fcc38b58917f7467cec12d0

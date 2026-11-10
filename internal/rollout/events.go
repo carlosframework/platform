@@ -2,6 +2,7 @@ package rollout
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -26,6 +27,18 @@ const (
 	EvStagingRefused EventCode = "staging.refused"
 )
 
+// reasonWord reads the platform's words, not the names between them: a
+// host is words its owner chose, and a health check failed by a host under
+// staging.example.com read as a staging failure (discussion #845). So it
+// drops every path first (a socket path carries the host:
+// /run/carlos/g/20/shop.staging.example.com.sock), then every dotted name
+// standing on its own (a host, an address, a version). A staging failure
+// still says so outside its paths ("staging:", "staged", "digest").
+var (
+	pathName   = regexp.MustCompile(`/[^\s"':,()]*`)
+	dottedName = regexp.MustCompile(`[a-z0-9_-]+(?:\.[a-z0-9_-]+)+`)
+)
+
 // reasonWord turns an attempt's diagnostic text (SwapResult.Reason, an error)
 // into one of status's reason words (status.Reason*, the one vocabulary the
 // events and the status report share), so no free text, which can name paths
@@ -35,6 +48,7 @@ const (
 // health check is the one a spawn or start error also fails.
 func reasonWord(text string) string {
 	t := strings.ToLower(text)
+	t = dottedName.ReplaceAllString(pathName.ReplaceAllString(t, " "), " ")
 	switch {
 	// A release command's failure (rootfs apps Plan 3, Group R) first:
 	// its text names the build's exit ("exited") and could name staging,
