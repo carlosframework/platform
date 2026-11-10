@@ -125,6 +125,12 @@ type certWarm struct {
 	// not under the apps domain and not covered by a wildcard. See
 	// Edge.warmSet.
 	hosts func() []string
+	// deployed, when set, lists the names still attached to this deployment
+	// whether or not they are warm candidates (Edge.warmDeployed). Only the
+	// record prune reads it: a failure record outlives its name leaving the
+	// warm set for as long as the name is still deployed. Nil means the warm
+	// set is all there is.
+	deployed func() []string
 	// getCert is autocert's per-host path (NOT the wildcard-wrapped one — a
 	// wrapped call would be answered by the wildcard and order nothing).
 	getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error)
@@ -582,7 +588,7 @@ func (c *certWarm) pass() time.Duration {
 			delete(records, h)
 		}
 	}
-	c.prune(ctx, records, inSet)
+	c.prune(ctx, records, c.stillDeployed(inSet))
 	c.retireDNSMisses(inSet)
 	owed, isOwed := c.owedWait(inSet)
 	// Housekeeping last: it is the least urgent thing this pass does, and
@@ -755,6 +761,22 @@ func warmHello(host string) *tls.ClientHelloInfo {
 //     test would warm every app of a new account per-host during exactly the
 //     window before their wildcard lands.
 func (e *Edge) warmSet(appsDomain string, parents func() []string) []string {
+	homes := e.homes.Load()
+	return e.warmNames(appsDomain, parents, homes.OwnServedHosts(), homes.ServedHosts())
+}
+
+// warmDeployed is the names still attached to this deployment that the warm
+// set's filters would admit, whether or not their home box has seen them
+// pointing: the same regional names, and every name some box publishes
+// (homeMap.DeployedHosts). The warm prunes failure records against it and
+// uses it for nothing else; it is never a source of candidates.
+func (e *Edge) warmDeployed(appsDomain string, parents func() []string) []string {
+	return e.warmNames(appsDomain, parents, e.homes.Load().DeployedHosts())
+}
+
+// warmNames applies warmSet's filters to the regional names in the route
+// table and to the published name lists given.
+func (e *Edge) warmNames(appsDomain string, parents func() []string, published ...[]string) []string {
 	appsDomain = strings.ToLower(strings.TrimSpace(appsDomain))
 	covered := wildcardCoverer(parents)
 	seen := map[string]bool{}
@@ -778,12 +800,10 @@ func (e *Edge) warmSet(appsDomain string, parents func() []string) []string {
 			consider(h)
 		}
 	}
-	homes := e.homes.Load()
-	for _, h := range homes.OwnServedHosts() {
-		consider(h)
-	}
-	for _, h := range homes.ServedHosts() {
-		consider(h)
+	for _, list := range published {
+		for _, h := range list {
+			consider(h)
+		}
 	}
 	sort.Strings(out)
 	return out
@@ -803,6 +823,7 @@ func (e *Edge) newIssuerWarm(appsDomain string, parents func() []string, getCert
 		e.issuerGate,
 		store,
 	)
+	warm.deployed = func() []string { return e.warmDeployed(appsDomain, parents) }
 	// Woken when its set may have grown (#386), so a custom domain is
 	// ordered seconds after it is published rather than at the next hourly
 	// pass: a change in the names this box or another publishes (#724), or a
@@ -1003,8 +1024,26 @@ func (c *certWarm) clearRecord(ctx context.Context, host, why string) {
 	log.Printf("edge: cert warm: cleared the outcome record for %s (%s)", host, why)
 }
 
-// prune drops records for hosts that are no longer in the warm set — a
-// detached custom domain, or one whose route went away.
+// stillDeployed is the set prune keeps records for: the warm set plus every
+// name still deployed (c.deployed). An in-memory read, like the set itself.
+func (c *certWarm) stillDeployed(inSet map[string]bool) map[string]bool {
+	if c.deployed == nil {
+		return inSet
+	}
+	keep := hostSet(c.deployed())
+	for h := range inSet {
+		keep[h] = true
+	}
+	return keep
+}
+
+// prune drops records for hosts that are no longer deployed: a detached
+// custom domain, or one whose route went away. keep is stillDeployed's
+// answer, not the warm set. A name its home box publishes not pointing has
+// left the warm set but is still attached, and its backoff (nextAttempt)
+// outlives its time out of the set; dropping the record there would leave
+// the wait in force with nothing to explain it, and lose the attempt count
+// (#724).
 //
 // This deliberately DOES delete on the strength of an inference ("not in the
 // set"), which §3f forbids for certificates. The distinction is ownership,
@@ -1014,12 +1053,12 @@ func (c *certWarm) clearRecord(ctx context.Context, host, why string) {
 // the next failure rebuilds. The prune is also fenced by pass()'s early
 // return on an empty set, so the one case that would delete EVERYTHING —
 // a warm set that briefly folds to nothing — never reaches here.
-func (c *certWarm) prune(ctx context.Context, records map[string]certwarm.Record, inSet map[string]bool) {
+func (c *certWarm) prune(ctx context.Context, records map[string]certwarm.Record, keep map[string]bool) {
 	if c.store == nil || len(records) == 0 {
 		return
 	}
 	for host := range records {
-		if inSet[host] {
+		if keep[host] {
 			continue
 		}
 		c.clearRecord(ctx, host, "detached")

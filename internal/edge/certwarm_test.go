@@ -150,17 +150,29 @@ type issuerWarmFixture struct {
 	// away is the hosts the fake resolver answers with an address outside
 	// the edge set, so the DNS gate stays shut for them.
 	away map[string]bool
+	// refuse is the hosts the fake getCert answers with the given error.
+	refuse map[string]error
 }
 
 func newIssuerWarmFixture(t *testing.T, ownHosts string) *issuerWarmFixture {
 	t.Helper()
-	f := &issuerWarmFixture{lookups: map[string]int{}, orders: map[string]int{}, away: map[string]bool{}}
+	return newRecordingIssuerWarmFixture(t, ownHosts, nil)
+}
+
+// newRecordingIssuerWarmFixture is newIssuerWarmFixture with a store for
+// the warm's failure records (nil records nothing).
+func newRecordingIssuerWarmFixture(t *testing.T, ownHosts string, records release.Store) *issuerWarmFixture {
+	t.Helper()
+	f := &issuerWarmFixture{lookups: map[string]int{}, orders: map[string]int{}, away: map[string]bool{}, refuse: map[string]error{}}
 	f.e, f.m, f.s = publishedEdge(t, ownHosts)
 	f.w = f.e.newIssuerWarm("oncarlos.test", nil,
 		func(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			f.orders[h.ServerName]++
+			if err := f.refuse[h.ServerName]; err != nil {
+				return nil, err
+			}
 			return &tls.Certificate{}, nil
 		},
 		func(host string) ([]string, error) {
@@ -173,7 +185,7 @@ func newIssuerWarmFixture(t *testing.T, ownHosts string) *issuerWarmFixture {
 			return []string{"203.0.113.7"}, nil
 		},
 		func() []string { return []string{"203.0.113.7"} },
-		nil,
+		records,
 	)
 	return f
 }
@@ -313,6 +325,56 @@ func TestIssuerWarmLeavesAWarmedNameAloneWhileItIsNotPointing(t *testing.T) {
 	}
 	if n := len(f.w.recentOrders); n != spent {
 		t.Fatalf("the re-arms spent order budget: %d stamp(s), was %d", n, spent)
+	}
+}
+
+// A failure record belongs to the attachment, not to the name's turn in the
+// warm set. A rate-limited name whose home box then publishes it not
+// pointing has left the set, but its twelve-hour backoff stays in force:
+// the record that explains the wait, and its attempt count, must stay too.
+// Only a name no box publishes any more is pruned as detached.
+func TestIssuerWarmKeepsAFailureRecordWhileTheNameIsStillDeployed(t *testing.T) {
+	const name, gone, other = "shop.example.com", "old.example.org", "store.example.net"
+	row := func(h, pointing string) string {
+		return `"` + h + `":{"role":"home","platform":false,"dns_pointing":` + pointing + `}`
+	}
+	records := release.NewDirStore(t.TempDir())
+	f := newRecordingIssuerWarmFixture(t, `{`+row(name, "true")+`,`+row(gone, "true")+`,`+row(other, "true")+`}`, records)
+	limited := &acme.Error{ProblemType: "urn:ietf:params:acme:error:rateLimited"}
+	f.refuse[name], f.refuse[gone] = limited, limited
+	f.w.pass()
+	for _, h := range []string{name, gone} {
+		if rec, ok := warmRecordIn(t, records, h); !ok || rec.Class != certwarm.ClassRateLimited || rec.Attempts != 1 {
+			t.Fatalf("setup: record for %s = %+v ok=%v, want one rate-limited attempt", h, rec, ok)
+		}
+	}
+	before, _ := warmRecordIn(t, records, name)
+	until := f.w.nextAttempt[name]
+	if left := time.Until(until); left < warmRateLimitBackoff-time.Minute {
+		t.Fatalf("setup: backoff of %s, want about %s", left, warmRateLimitBackoff)
+	}
+
+	// The name stops pointing and the other failing name is detached
+	// outright, while a third name keeps the set from being empty.
+	f.publish(t, "annie", `{`+row(name, "false")+`,`+row(other, "true")+`}`)
+	f.w.pass()
+	if rec, ok := warmRecordIn(t, records, name); !ok || rec != before {
+		t.Fatalf("not pointing but still published: record = %+v ok=%v, want %+v kept", rec, ok, before)
+	}
+	if got := f.w.nextAttempt[name]; !got.Equal(until) {
+		t.Fatalf("the backoff moved from %s to %s while the name was not pointing", until, got)
+	}
+	if rec, ok := warmRecordIn(t, records, gone); ok {
+		t.Fatalf("record %+v for a name no box publishes survived the prune", rec)
+	}
+
+	f.publish(t, "annie", `{`+row(name, "true")+`,`+row(other, "true")+`}`)
+	f.w.pass()
+	if lookups, asks := f.counts(name); lookups != 1 || asks != 1 {
+		t.Fatalf("pointing again inside the backoff: %d lookup(s), %d getCert call(s); want still 1 and 1", lookups, asks)
+	}
+	if rec, ok := warmRecordIn(t, records, name); !ok || rec != before {
+		t.Fatalf("pointing again: record = %+v ok=%v, want %+v intact", rec, ok, before)
 	}
 }
 

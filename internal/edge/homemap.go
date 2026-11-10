@@ -308,6 +308,10 @@ type homeSnapshot struct {
 	// home names whose DNS it has seen pointing. Sorted, never written after
 	// the snapshot is published.
 	ownServed []string
+	// deployed is DeployedHosts' answer: every exact home name any box's
+	// file publishes, this box's included, whatever its DNS mark. Sorted,
+	// never written after the snapshot is published.
+	deployed []string
 	// read is set once the snapshot comes from a successful hosts refresh:
 	// the empty snapshot a restart starts from is not an answer (AssetsFor).
 	read bool
@@ -652,7 +656,7 @@ func (m *homeMap) refreshHosts(ctx context.Context) error {
 		// deterministic; say so once a refresh.
 		log.Printf("edge: home map: %d host(s) published by two boxes at the same installation stamp, e.g. %s", len(tied), tied[0])
 	}
-	snap := &homeSnapshot{groupObserved: m.snapshot().groupObserved, files: next, hosts: hosts, ownServed: ownServedHosts(next, m.self), read: true, departureComplete: failed == 0, readerComplete: failed == 0 && !readerMissing}
+	snap := &homeSnapshot{groupObserved: m.snapshot().groupObserved, files: next, hosts: hosts, ownServed: ownServedHosts(next, m.self), deployed: deployedHosts(next, m.self), read: true, departureComplete: failed == 0, readerComplete: failed == 0 && !readerMissing}
 	m.mu.Lock()
 	m.snap = snap
 	wake := m.hostsWake
@@ -886,6 +890,47 @@ func (m *homeMap) OwnServedHosts() []string {
 		return nil
 	}
 	return slices.Clone(m.snapshot().ownServed)
+}
+
+// deployedHosts is DeployedHosts' answer for one poll's files: the exact
+// names any box's file publishes as home, this box's own included, with no
+// regard for the DNS mark. Sorted; nil for an unlabelled box.
+func deployedHosts(files map[string]edgesFileView, self string) []string {
+	if self == "" {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, f := range files {
+		for host, h := range f.Hosts {
+			if host == "" || seen[host] || strings.HasPrefix(host, "*.") || h.Role != edgeRoleHome {
+				continue
+			}
+			seen[host] = true
+			out = append(out, host)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// DeployedHosts lists every exact name some box in this deployment still
+// publishes as home, this box included, pointing or not. It answers a
+// different question from ServedHosts and OwnServedHosts: not "may the cert
+// warm order this name?" but "is this name still attached anywhere?". The
+// cert warm keeps a name's failure record for as long as the name is listed
+// here, so a name whose DNS is withdrawn for a while does not lose the
+// record that explains its retry backoff (#724). It is never a source of
+// warm candidates: nothing listed here is looked up or ordered for being
+// listed.
+//
+// The same snapshot as the two served sets, so no extra read. Sorted,
+// nil-safe, and nothing for an unlabelled box.
+func (m *homeMap) DeployedHosts() []string {
+	if m == nil || m.self == "" {
+		return nil
+	}
+	return slices.Clone(m.snapshot().deployed)
 }
 
 // setHostsWake installs the callback a changed host set fires (Refresh).
