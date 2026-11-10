@@ -69,7 +69,30 @@ type Host struct {
 	// testdata/assets-host.golden.json. Additive: nil on a file without it,
 	// which includes every file an unarmed box writes.
 	Assets *HostAssets `json:"assets,omitempty"`
+	// DNSPointing is the home box's own DNS verdict for a custom name (one
+	// outside the apps domain): true once its DNS sweep has stamped the name
+	// "pointing", false until then. A pointer because absent is not false:
+	// read it through Pointing, never directly (#724).
+	DNSPointing *bool `json:"dns_pointing,omitempty"`
 }
+
+// Pointing reports whether the publishing box has seen the name's DNS point
+// at this deployment. See DNSPointing.
+func (h Host) Pointing() bool { return DNSPointing(h.DNSPointing) }
+
+// DNSPointing reads a host entry's dns_pointing mark, and is the one place
+// the compatibility rule lives: an ABSENT mark reads as pointing.
+//
+// A publisher that predates the mark publishes an alias only once it is
+// pointing, and publishes a route whatever its DNS, which the issuer's cert
+// warm then looked up for itself. Reading absent as true keeps both exactly
+// as they were through a mixed-version roll. A current publisher also leaves
+// the mark off every name that has no DNS verdict to wait for (anything
+// under the apps domain, every "*." row), for the same reading. Only an
+// explicit false withholds a name from the warm set (#724): the record may
+// not exist yet, and a cached lookup of it would plant "no such name" in the
+// issuer's resolver for the zone's negative TTL.
+func DNSPointing(mark *bool) bool { return mark == nil || *mark }
 
 // HostAssets is the decoded assets block: the path prefixes the host's
 // serving builds declare, the instance's asset generation, the host's

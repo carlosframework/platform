@@ -255,7 +255,7 @@ func TestGroupNameClassCensus(t *testing.T) {
 	}{
 		{registry.Route{}, "DemoID DemoHost DemoLifetime DemoExpiresAt ClaimOwnership WakeIncarnation Host Slug Kind Socket Addr Addrs Health Status HoldOp Incarnation ServingSeq SeedSource ImportGate AssetsOff AssetGen PagesOff LastError Stateless FleetBoxes Copies ReplicaRevision ReplicaIncarnation DBPath Version PrevVersion GoodVersion GoodDigest GoodDemand ServingVersion App Pool Region Channel Environment Tunnel FleetBox FleetLabel Assigned Moved Caps Hibernate HA Runtime Gate RateLimit Canary Replication NextDue StatusNamed Backing Unit Platform Provisioned Seed Args IdleSeconds MaxRunSeconds DNSStatus DNSCheckedAt CertExpiresAt Account Steering UpdateSettings EgressAllow Size PolicyExpiresAt BuildState Replicas Replica CreatedAt"},
 		{provision.Record{}, "DemoClaim Demo ReplicaAssignment Coordinator ReplicaDeploy RecordSeq Acquisition Maintenance Schema Host Slug App Account Pool Region Channel CreatedAt CreatedBy FleetBox FleetBoxAt FleetBoxMoved HA Move LastMove ActiveRun Interactive RunKeys Seed Kind Addr Unit Hibernate Runtime Environment StatusNamed Addrs Health Steering Assets AssetGen Pages Gate Incarnation IncarnationMigrating MoveSeq Retired RateLimit Role Replicas Updates Major Pin InstallRequest"},
-		{edgeHost{}, "Role Platform Alias Replica Wildcard Account App Stamp Incarnation ServingSeq TargetHost Assets"},
+		{edgeHost{}, "Role Platform Alias Replica Wildcard Account App Stamp Incarnation ServingSeq TargetHost Assets DNSPointing"},
 		{domains.Claim{}, "Acquisition RecordIncarnation OwnershipState Schema Host Account App Route CreatedAt CreatedBy Wildcard Catchall Paths Instances Placements Pending PendingUntil"},
 		{registry.RouteAlias{}, "Alias Host Account App DNSStatus DNSCheckedAt CertExpiresAt CreatedAt"},
 		{registry.RoutePath{}, "Host Prefix Target Account App"},
@@ -459,7 +459,7 @@ var groupNameProducerInventory = map[string]string{
 	"claimunit_binding.go:claimUnitShape.route":                 "f38fd6e10aba680354ee908c255fd34e731fe2d1a22fffd41ac449e8b763dd2c",
 	"claimunit_policy.go:claimUnitShapeCheck":                   "45f16830e5ed834995ca573a710f1e390a504b7eb78c3c0465ac70e7f306e50c",
 	"claimunit_policy.go:rootClaimRestartShape":                 "1d0370516c32482b1784f4bd4ab0deb042c31120d81f4dc8c417f52b24ef76ac",
-	"edgesfile.go:edgesFileWriteClaims":                         "00876c0a071a68e58799e6097f7459e81fb0a9c0d200202bda257fe409db79e9", // held-requests: drain report and forced drain publish only; no name derivation
+	"edgesfile.go:edgesFileWriteClaims":                         "577e7cec14583485e02efe50f53160cd626322b2ff494fc0c86fbfbd1cfac24a", // #724: dns_pointing mark on custom names only; no name or class derivation
 	"movesheldenv.go:composeHeldEnv":                            "17ad3714758d1c07a71375734c125496855a16ca800eb814bde58283d3a5318b",
 	"movesheldrelease_root.go:heldReleaseRoute":                 "10bf824edc963319a38a47b91877b865977b1dc4a27c6e7680c46704289a7df7",
 	"movesstage.go:heldReleasePublished":                        "edad51c04a01657b77a9fc469404db5fde51cff1f2c61e243d6a717fb6224e85",

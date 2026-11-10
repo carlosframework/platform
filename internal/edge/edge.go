@@ -4900,19 +4900,9 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 			defer cancel()
 			return edgesfile.EdgeIPs(ctx, store, envIPs, time.Now())
 		}
-		warm := newCertWarm(
-			func() []string { return e.warmSet(appsDomain, parents) },
-			perHostCert,
-			dnsGate(warmResolver, edgeIPs),
-			e.issuerGate,
-			store,
-		)
-		// Woken when its set may have grown (#386), so a custom domain is
-		// ordered seconds after it reaches this box rather than at the next
-		// hourly pass: a local route reload, or a change in the names other
-		// boxes home. A wake with nothing new in the set is dropped.
-		e.OnReload(warm.nudge)
-		e.homes.Load().setServedWake(warm.nudge)
+		// The set, the DNS gate and the wakes are newIssuerWarm's
+		// (certwarm.go).
+		warm := e.newIssuerWarm(appsDomain, parents, perHostCert, warmResolver, edgeIPs, store)
 		go warm.run()
 		log.Printf("edge: cert warm on (%s pass) — custom domains are ordered and renewed proactively, not on first handshake", warmInterval)
 	}
