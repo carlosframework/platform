@@ -160,3 +160,4 @@ plan14-root-reads-held-floor-capability.tsv	b60c83f8ba4311222174284420b5327e9200
 plan14-root-reads-litestream-unit-restart.tsv	e650a3ceb286df4457850d74ded9229d94ed9932057ae5b45b1d6c3d0d843ce2
 plan14-root-reads-health-check-no-redirects-845.tsv	e650a3ceb286df4457850d74ded9229d94ed9932057ae5b45b1d6c3d0d843ce2
 plan14-root-reads-retry-after-503.tsv	eea13e9a0b04164ea3fc7f8258bd1ab0a613d1e23ffe0cd028bc85058576c248
+plan14-root-reads-fix-rootfs-jit-kill-854.tsv	eea13e9a0b04164ea3fc7f8258bd1ab0a613d1e23ffe0cd028bc85058576c248
