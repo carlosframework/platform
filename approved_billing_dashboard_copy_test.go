@@ -101,7 +101,7 @@ func TestApprovedBillingDashboardCopy(t *testing.T) {
 
 // The copy gate of the billing dashboard plan 2, the operator Billing pages.
 // The record is docs/superpowers/plans/2026-11-09-billing-dashboard-2-copy.md:
-// BDP-1 to BDP-150, whose files are relative to internal/console/, and the
+// BDP-1 to BDP-162, whose files are relative to internal/console/, and the
 // two Plan 1 rows it carried to review again (BDC-20, BDC-36).
 //
 //   - TestBillingPagesCopyInventory: the record names exactly
@@ -118,11 +118,11 @@ const billingPagesCopyRoot = "internal/console"
 
 var billingPagesCopyIDPattern = regexp.MustCompile(`^(BDP|BDC)-[0-9]+$`)
 
-// billingPagesCopyIDs is the record's inventory, pinned: BDP-1 to BDP-150,
+// billingPagesCopyIDs is the record's inventory, pinned: BDP-1 to BDP-162,
 // then BDC-20 and BDC-36.
 var billingPagesCopyIDs = func() []string {
-	ids := make([]string, 0, 152)
-	for i := 1; i <= 150; i++ {
+	ids := make([]string, 0, 164)
+	for i := 1; i <= 162; i++ {
 		ids = append(ids, "BDP-"+strconv.Itoa(i))
 	}
 	return append(ids, "BDC-20", "BDC-36")
@@ -132,8 +132,8 @@ var billingPagesCopyIDs = func() []string {
 // since Task 2 wrote each row's constant in opbilling_copy.go. Later tasks
 // only use the constants.
 var billingPagesCopyBuilt = func() []string {
-	ids := make([]string, 0, 150)
-	for i := 1; i <= 150; i++ {
+	ids := make([]string, 0, 162)
+	for i := 1; i <= 162; i++ {
 		ids = append(ids, "BDP-"+strconv.Itoa(i))
 	}
 	return ids

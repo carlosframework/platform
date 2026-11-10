@@ -99,12 +99,12 @@ func (s *Server) StartBillingSyncPass(ctx context.Context) {
 	}
 }
 
-// billingRound is one run of the billing worker: the subscription sync,
-// then the money pass, whose failures fail the job but never undo or stop
-// the sync.
+// billingRound is one run of the billing worker, as one billing sync
+// (opbilling_sync.go): the subscription sync, then the money pass, whose
+// failures fail the job but never undo or stop the sync, then the Billing
+// pages' cost inputs when they need it. It waits for a sync a page started.
 func (s *Server) billingRound(ctx context.Context, now time.Time) error {
-	s.billingSyncPass(ctx, now)
-	s.billingMoneyPass(ctx, now)
+	s.billingSyncHourly(ctx, now)
 	return nil
 }
 

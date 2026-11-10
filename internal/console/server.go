@@ -1301,6 +1301,10 @@ type Server struct {
 	// reads (usagedays.go), so a cold view reads only today and yesterday;
 	// the hourly economics pass fills it as it reads.
 	usageDays usageDayCache
+	// billingSync is the billing sync in flight and the cost inputs the
+	// last one gathered (opbilling_sync.go): the Billing pages read them
+	// and never the bucket.
+	billingSync billingSyncState
 	// trafficMemo holds the Overview traffic card's counts for a minute
 	// (analyticsview.go, analyticsMemo).
 	trafficMemo analyticsMemo
@@ -2480,6 +2484,9 @@ type page struct {
 	OpBilling         *opBillingView
 	OpBillingAccounts *opBillingAccountsView
 	OpBillingPayments *opBillingPaymentsView
+	// BillingSync is the Billing pages' sync line (opbilling_sync.go); nil
+	// on every other page.
+	BillingSync *billingSyncView
 
 	// App page, "Resources": this app's OWN instances' unit readings (Task
 	// 12), one row per route host. Nil renders no section at all — metrics

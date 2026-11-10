@@ -42,6 +42,8 @@ GET /static/{hash}/{file...} skip: static asset, not a screen; consolePerfSkip l
 /fleet/economics/bill skip: POST-only door; a GET answers 404 on its first line by design (economicspass.go)
 /fleet/economics/scenarios skip: POST-only door; a GET answers 404 on its first line by design (economicspass.go)
 /fleet/economics/tier skip: POST-only door; a GET answers 404 on its first line by design (economicspass.go)
+/fleet/billing/sync skip: POST-only door; a GET answers 404 on its first line by design (opbilling_sync.go)
+/fleet/billing/sync/status skip: the Billing pages' sync status JSON door, not a screen; it reads memory only (opbilling_sync.go)
 /fleet/alerts/connectors skip: POST-only door; a GET answers 404 on its first line by design (alertpages.go)
 /fleet/alerts/connectors/{id}/confirm-link skip: POST-only door; a GET answers 404 on its first line by design (alertpages.go)
 /fleet/alerts/connectors/{id}/delete skip: POST-only door; a GET answers 404 on its first line by design (alertpages.go)

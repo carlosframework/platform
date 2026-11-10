@@ -567,7 +567,7 @@ func TestOverviewARRChart(t *testing.T) {
 func renderOverview(t *testing.T, fx *consoleFixture, v *opBillingView) string {
 	t.Helper()
 	rec := httptest.NewRecorder()
-	p := fx.srv.billingPage("paul@keymail.dev", "", billCopyRail)
+	p := fx.srv.billingPage("paul@keymail.dev", "", billCopyRail, billingSyncNow{})
 	p.OpBilling = v
 	fx.srv.render(rec, http.StatusOK, "ops_billing", p)
 	if rec.Code != http.StatusOK {
@@ -1154,7 +1154,7 @@ func TestBillingAccountsRender(t *testing.T) {
 		t.Helper()
 		v.Header = opHeader{Title: billCopyAccounts, Sub: billCopyAccountsSub}
 		rec := httptest.NewRecorder()
-		p := fx.srv.billingPage("paul@keymail.dev", "", billCopyAccounts)
+		p := fx.srv.billingPage("paul@keymail.dev", "", billCopyAccounts, billingSyncNow{})
 		p.OpBillingAccounts = &v
 		fx.srv.render(rec, http.StatusOK, "ops_billing_accounts", p)
 		if rec.Code != http.StatusOK {
@@ -1469,7 +1469,7 @@ func renderPayments(t *testing.T, v opBillingPaymentsView) string {
 	enableBilling(t, fx.srv)
 	v.Header = opHeader{Title: billCopyPaymentsTitle, Sub: billCopyPaymentsSub}
 	rec := httptest.NewRecorder()
-	p := fx.srv.billingPage("paul@keymail.dev", "", billCopyPaymentsTitle)
+	p := fx.srv.billingPage("paul@keymail.dev", "", billCopyPaymentsTitle, billingSyncNow{})
 	p.OpBillingPayments = &v
 	fx.srv.render(rec, http.StatusOK, "ops_billing_payments", p)
 	if rec.Code != http.StatusOK {

@@ -533,9 +533,18 @@ func TestPlatformCostEUR(t *testing.T) {
 			if tc.bill != nil {
 				putStoreJSON(t, fx.rel, economics.BillKey(month), *tc.bill)
 			}
-			if got := fx.srv.platformCostEUR(context.Background(), month, tc.rates); got != tc.want {
+			fx.srv.gatherBillingCosts(context.Background(), time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC))
+			if got := fx.srv.platformCostEUR(fx.srv.billingSync.storedCosts(), month, tc.rates); got != tc.want {
 				t.Errorf("platformCostEUR = %+v, want %+v", got, tc.want)
 			}
 		})
+	}
+	// Before any sync gathered the cost inputs: pending, never shown,
+	// whatever the bucket holds.
+	fx := newConsoleFixture(t)
+	putStoreJSON(t, fx.rel, economics.BillKey(month), bill("account", economics.SourceCostExplorer, 110))
+	want := platformCost{Basis: costBasisPending, Label: costLabelOther, Hint: billCopyWhyNotSynced}
+	if got := fx.srv.platformCostEUR(nil, month, r); got != want {
+		t.Errorf("before a sync: platformCostEUR = %+v, want %+v", got, want)
 	}
 }

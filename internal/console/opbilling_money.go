@@ -1,7 +1,6 @@
 package console
 
 import (
-	"context"
 	"fmt"
 	"maps"
 	"math"
@@ -46,10 +45,19 @@ type platformCost struct {
 }
 
 // platformCostEUR is the month's ("2006-01") platform cost: Plan 3's
-// carlosPlatformCostUSD, converted with r (eurCents of round(usd × 100),
-// "usd"). Every page reads platform cost through this function only.
-func (s *Server) platformCostEUR(ctx context.Context, month string, r eurRates) platformCost {
-	usd, basis, ok := s.carlosPlatformCostUSD(ctx, month)
+// carlosPlatformCostUSD as the billing sync that gathered c read it,
+// converted with r (eurCents of round(usd × 100), "usd"). A month c does
+// not hold (or no sync yet, c nil) is costBasisPending, not shown. Every
+// page reads platform cost through this function only.
+func (s *Server) platformCostEUR(c *billingCosts, month string, r eurRates) platformCost {
+	p, read := platformUSD{}, false
+	if c != nil {
+		p, read = c.Platform[month]
+	}
+	usd, basis, ok := p.USD, p.Basis, p.OK
+	if !read {
+		basis = costBasisPending
+	}
 	pc := platformCost{Basis: basis, Label: costBasisLabel(basis, "")}
 	if !ok {
 		pc.Hint = costBasisHint(s.cfg.CostScope, basis, month)

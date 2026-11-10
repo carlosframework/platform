@@ -369,3 +369,32 @@ const (
 	// BDP-150: overview and accounts page, under the plan name, after BDP-149 joined by a comma.
 	billCopyPacks = "%s packs"
 )
+
+// The billing sync line (opbilling_sync.go), every billing page; approved
+// unchanged by Paul in copy review 7pxsdmchqyyn6haqatm7nx3o6a (2026-11-10).
+const (
+	// BDP-151: every billing page, under the subhead, beside a spinner while a sync runs, before its first step.
+	billCopySyncing = "Syncing billing…"
+	// BDP-152: every billing page, the same line once a step runs: the step name, then step n of total.
+	billCopySyncingStep = "Syncing billing… %s · %s of %s"
+	// BDP-153: the sync line's step name: re-reading every subscription (hourly sync only).
+	billCopySyncStepSubscriptions = "Subscriptions"
+	// BDP-154: the sync line's step name: recording payments, refunds and fees.
+	billCopySyncStepPayments = "Payments"
+	// BDP-155: the sync line's step name: fetching the ECB euro rates.
+	billCopySyncStepRates = "Exchange rates"
+	// BDP-156: the sync line's step name: writing today's daily record.
+	billCopySyncStepSnapshot = "Daily record"
+	// BDP-157: the sync line's step name: last month's usage costs and the AWS bills.
+	billCopySyncStepCosts = "Costs"
+	// BDP-158: the sync progress bar's accessible name, not shown.
+	billCopySyncBar = "Billing sync progress"
+	// BDP-159: every billing page, under the subhead when no sync runs; %s is the age, like 12m ago.
+	billCopySynced = "Synced %s"
+	// BDP-160: every billing page, under the subhead before the console's first sync.
+	billCopyNotSynced = "Not synced since the console started."
+	// BDP-161: every billing page, the button beside the Synced line.
+	billCopySyncNow = "Sync now"
+	// BDP-162: beside Not available yet on cost figures before the first sync.
+	billCopyWhyNotSynced = "Costs show after the first billing sync."
+)

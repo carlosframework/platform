@@ -177,11 +177,12 @@ func claimInvitePageProbe() claimProbe {
 var claimReadProbes = map[string]claimProbe{
 	"route GET /accounts": claimPageRead(nil, "/accounts", `id="index-title">Accounts</h1>`),
 	// ---- methodless ----
-	"route /api/economics/backhaul": claimAPIRead(nil, "/api/economics/backhaul", `"period"`, `"accounts"`),
-	"route /fleet/architecture":     claimPageRead(nil, "/fleet/architecture", "<h1>Architecture</h1>"),
-	"route /fleet/billing":          claimPageRead(claimBillingWorld, "/fleet/billing", "<h1>"+billCopyRail+"</h1>"),
-	"route /fleet/billing/accounts": claimPageRead(claimBillingWorld, "/fleet/billing/accounts", "<h1>"+billCopyAccounts+"</h1>"),
-	"route /fleet/billing/payments": claimPageRead(claimBillingWorld, "/fleet/billing/payments", "<h1>"+billCopyPaymentsTitle+"</h1>"),
+	"route /api/economics/backhaul":    claimAPIRead(nil, "/api/economics/backhaul", `"period"`, `"accounts"`),
+	"route /fleet/architecture":        claimPageRead(nil, "/fleet/architecture", "<h1>Architecture</h1>"),
+	"route /fleet/billing":             claimPageRead(claimBillingWorld, "/fleet/billing", "<h1>"+billCopyRail+"</h1>"),
+	"route /fleet/billing/accounts":    claimPageRead(claimBillingWorld, "/fleet/billing/accounts", "<h1>"+billCopyAccounts+"</h1>"),
+	"route /fleet/billing/payments":    claimPageRead(claimBillingWorld, "/fleet/billing/payments", "<h1>"+billCopyPaymentsTitle+"</h1>"),
+	"route /fleet/billing/sync/status": claimPageRead(claimBillingWorld, "/fleet/billing/sync/status", `"syncing":`),
 
 	// ---- browser pages ----
 	"route GET /a/{sqid}/apps/new":                    claimPageRead(nil, "/a/bab/apps/new", `action="/a/bab/apps/new"`),

@@ -313,3 +313,10 @@ a[rst-stat]:hover [co-statlink] { text-decoration: underline; }
   [co-cols="billaccounts"] > [rst-lrow] > :is(:nth-child(n+2):nth-child(-n+4), :nth-child(n+6)) { display: none; }
   [co-cols="billpaymentlist"] > [rst-lrow] > :is(:nth-child(1), :nth-child(3), :nth-child(4), :nth-child(n+6)) { display: none; }
 }
+
+/* The Billing pages' sync line (ops_billing.html op_billing_sync). */
+[co-billsync], [co-billsync-run], [co-billsync-idle] { align-items: center; display: flex; flex-wrap: wrap; gap: 0.75rem; }
+[co-billsync] { margin-block: 0.25rem 1rem; }
+[co-billsync] [co-note] { margin: 0; }
+[co-billsync] progress { inline-size: 12rem; }
+[co-billsync] [hidden] { display: none; }

@@ -244,6 +244,25 @@ BDP-80 to BDP-82 follow the plan's name and a comma (`Personal, first year`) and
 | BDP-149 | opbilling_copy.go (overview and accounts page, under the plan name) | %s seats | approved |
 | BDP-150 | opbilling_copy.go (overview and accounts page, under the plan name, after BDP-149 joined by a comma) | %s packs | approved |
 
+## Billing sync line
+
+Added on branch `billing-overview-speed` (2026-11-10): the Billing pages render from what the background billing sync stored and say when it ran. Approved unchanged by Paul in copy review `7pxsdmchqyyn6haqatm7nx3o6a`.
+
+| id | file | text | status |
+|---|---|---|---|
+| BDP-151 | opbilling_copy.go (every billing page, under the subhead, beside a spinner while a sync runs, before its first step) | Syncing billing… | approved |
+| BDP-152 | opbilling_copy.go (every billing page, the same line once a step runs: the step name, then step n of total) | Syncing billing… %s · %s of %s | approved |
+| BDP-153 | opbilling_copy.go (the sync line's step name: re-reading every subscription (hourly sync only)) | Subscriptions | approved |
+| BDP-154 | opbilling_copy.go (the sync line's step name: recording payments, refunds and fees) | Payments | approved |
+| BDP-155 | opbilling_copy.go (the sync line's step name: fetching the ECB euro rates) | Exchange rates | approved |
+| BDP-156 | opbilling_copy.go (the sync line's step name: writing today's daily record) | Daily record | approved |
+| BDP-157 | opbilling_copy.go (the sync line's step name: last month's usage costs and the AWS bills) | Costs | approved |
+| BDP-158 | opbilling_copy.go (the sync progress bar's accessible name, not shown) | Billing sync progress | approved |
+| BDP-159 | opbilling_copy.go (every billing page, under the subhead when no sync runs; %s is the age, like 12m ago) | Synced %s | approved |
+| BDP-160 | opbilling_copy.go (every billing page, under the subhead before the console's first sync) | Not synced since the console started. | approved |
+| BDP-161 | opbilling_copy.go (every billing page, the button beside the Synced line) | Sync now | approved |
+| BDP-162 | opbilling_copy.go (beside Not available yet on cost figures before the first sync) | Costs show after the first billing sync. | approved |
+
 ## Plan 1 follow-ups
 
 Two rows of Plan 1's record (`2026-11-09-billing-dashboard-1-copy.md`), parked by Plan 1's controller for this review. They keep their ids; files are from the repo root. When approved, the new text replaces the row in Plan 1's record.

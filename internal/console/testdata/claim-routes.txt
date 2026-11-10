@@ -10,6 +10,8 @@ route /fleet/architecture/refresh
 route /fleet/billing
 route /fleet/billing/accounts
 route /fleet/billing/payments
+route /fleet/billing/sync
+route /fleet/billing/sync/status
 route /fleet/economics/bill
 route /fleet/economics/scenarios
 route /fleet/economics/tier

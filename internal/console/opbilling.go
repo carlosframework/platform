@@ -471,9 +471,15 @@ func (s *Server) billingTestMode() bool { return !s.billing.cfg.LiveMode }
 
 // billingPage is the page a billing page renders with: under the Billing
 // rail item, titled title.
-func (s *Server) billingPage(addr, raw, title string) page {
+//
+// sync is the billing sync as the handler saw it BEFORE reading any of the
+// page's inputs, so the sync line (and its generation, which the page's
+// script compares) never claims a sync whose results the page missed.
+func (s *Server) billingPage(addr, raw, title string, sync billingSyncNow) page {
 	p := s.opPage(addr, raw, "billing")
 	p.Title = title
+	view := billingSyncViewOf(sync, time.Now())
+	p.BillingSync = &view
 	return p
 }
 
@@ -483,13 +489,14 @@ func (s *Server) handleOpBilling(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	sync := s.billingSync.now() // before any input: see billingPage
 	in, err := s.opBillingInputs(r.Context(), s.now())
 	if err != nil {
 		log.Printf("console: billing overview: %v", err)
 		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 		return
 	}
-	p := s.billingPage(addr, raw, billCopyRail)
+	p := s.billingPage(addr, raw, billCopyRail, sync)
 	v := buildOpBillingView(in)
 	v.Header = opHeader{Title: billCopyRail, Sub: fmt.Sprintf(billCopyOverviewSub, s.brandName())}
 	v.TestMode = s.billingTestMode()
@@ -502,7 +509,8 @@ func (s *Server) handleOpBilling(w http.ResponseWriter, r *http.Request) {
 // snapshots for the ARR chart), each month's platform cost, six months of
 // payments with fee rows (the money table and this month), the newest
 // payments and the funnel. The gate is Rev.Inputs with the cost inputs
-// filled in.
+// filled in. The cost inputs are the last billing sync's; nothing here
+// reads the bucket.
 func (s *Server) opBillingInputs(ctx context.Context, now time.Time) (opBillingInput, error) {
 	today := opMidnight(now)
 	in, err := s.opBillingAccountInputs(ctx, now, today.AddDate(0, 0, -(opBillingChartDays-1)))
@@ -510,14 +518,12 @@ func (s *Server) opBillingInputs(ctx context.Context, now time.Time) (opBillingI
 		return opBillingInput{}, err
 	}
 	monthStart := today.AddDate(0, 0, 1-today.Day())
-	months := make([]string, 6)
-	for i := range months {
-		months[i] = monthStart.AddDate(0, -i, 0).Format("2006-01")
-	}
+	months := billingCostMonthsAt(now)
+	costs := s.billingSync.storedCosts()
 	in.Gate.PlatformOK = map[string]bool{}
 	in.Platform = map[string]platformCost{}
 	for _, m := range months {
-		pc := s.platformCostEUR(ctx, m, in.Rates)
+		pc := s.platformCostEUR(costs, m, in.Rates)
 		in.Platform[m], in.Gate.PlatformOK[m] = pc, pc.OK
 	}
 	all, _, err := s.store.Payments(paymentFilter{From: monthStart.AddDate(0, -5, 0), To: now, Kind: "all"})
@@ -543,9 +549,9 @@ func (s *Server) opBillingInputs(ctx context.Context, now time.Time) (opBillingI
 // stored snapshots from snapsFrom to today, that month's payments (Kind
 // "": no fee rows, for once-offs) and account rows (Earned and Covered
 // through accountEarnings, which needs the month's snapshots: snapsFrom is
-// at or before its first day), its Economics read (an error is logged;
-// econComplete decides whether costs show, and only a view of
-// in.LastMonth can) and the nearest caps. The gate is Rev.Inputs with
+// at or before its first day), its Economics view as the last billing sync
+// gathered it (econComplete decides whether costs show, and only a view of
+// in.LastMonth can; before the first sync it refuses) and the nearest caps. The gate is Rev.Inputs with
 // EconomicsComplete.
 func (s *Server) opBillingAccountInputs(ctx context.Context, now, snapsFrom time.Time) (opBillingInput, error) {
 	rev, facts, err := s.billingRevenueNow(now)
@@ -571,9 +577,11 @@ func (s *Server) opBillingAccountInputs(ctx context.Context, now, snapsFrom time
 		return opBillingInput{}, err
 	}
 	in.Earned, in.Covered = accountEarnings(in.LastMonth, days, in.Snaps)
-	econ, econErr := s.LoadEconomics(ctx, "last")
-	if econErr != nil {
-		log.Printf("console: billing: economics: %v", econErr)
+	// Last month's Economics view as the last billing sync gathered it
+	// (opbilling_sync.go): a page view never reads the bucket.
+	econ, econErr := (*EconomicsView)(nil), errBillingNotSynced
+	if c := s.billingSync.storedCosts(); c != nil {
+		econ, econErr = c.Econ, c.EconErr
 	}
 	in.Gate.EconomicsComplete = econComplete(econ, econErr, in.LastMonth)
 	in.CostUSD = map[string]float64{}
@@ -594,6 +602,7 @@ func (s *Server) handleOpBillingAccounts(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
+	sync := s.billingSync.now() // before any input: see billingPage
 	now := s.now()
 	today := opMidnight(now)
 	in, err := s.opBillingAccountInputs(r.Context(), now, today.AddDate(0, -1, 1-today.Day()))
@@ -609,7 +618,8 @@ func (s *Server) handleOpBillingAccounts(w http.ResponseWriter, r *http.Request)
 	v.Header = opHeader{Title: billCopyAccounts, Sub: billCopyAccountsSub}
 	v.TestMode = s.billingTestMode()
 	v.HistoryNote = opBillingHistoryNote(in.FirstDay, in.LastMonth)
-	p := s.billingPage(addr, raw, billCopyAccounts)
+	p := s.billingPage(addr, raw, billCopyAccounts, sync)
+	p.BillingSync.Back = opBillingAccountsPath
 	p.OpBillingAccounts = &v
 	s.render(w, http.StatusOK, "ops_billing_accounts", p)
 }
@@ -620,6 +630,7 @@ func (s *Server) handleOpBillingPayments(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
+	sync := s.billingSync.now() // before any input: see billingPage
 	rev, facts, err := s.billingRevenueNow(s.now())
 	if err != nil {
 		log.Printf("console: billing payments: %v", err)
@@ -650,7 +661,8 @@ func (s *Server) handleOpBillingPayments(w http.ResponseWriter, r *http.Request)
 	v := buildOpBillingPayments(rows, facts, total, rev.Inputs, rev.Inputs.Rates, month, kind, page, q)
 	v.Header = opHeader{Title: billCopyPaymentsTitle, Sub: billCopyPaymentsSub}
 	v.TestMode = s.billingTestMode()
-	p := s.billingPage(addr, raw, billCopyPaymentsTitle)
+	p := s.billingPage(addr, raw, billCopyPaymentsTitle, sync)
+	p.BillingSync.Back = opBillingPaymentsPath
 	p.OpBillingPayments = &v
 	s.render(w, http.StatusOK, "ops_billing_payments", p)
 }

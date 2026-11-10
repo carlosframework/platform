@@ -5,6 +5,7 @@
      with a link is co-rowlink: its first rst-nm link covers the row. */}}
 {{define "ops_billing"}}{{template "op_top" .}}
 {{template "op_billing_head" .OpBilling}}
+{{template "op_billing_sync" .}}
 {{with .OpBilling}}{{$w := .W}}
 {{with .RateLine}}<p co-note>{{.}}</p>{{end}}
 <div rst-stats rst-card co-billstats>
@@ -146,3 +147,68 @@
 
 {{/* op_bill_whys is a section's refusal reasons, one line each. */}}
 {{define "op_bill_whys"}}{{range .}}<p co-note>{{.}}</p>{{end}}{{end}}
+
+{{/* op_billing_sync is every billing page's sync line (opbilling_sync.go):
+     while a sync runs, a spinner, its line and a progress bar; otherwise
+     when the last one ended and Sync now. Its data is the page (CSRF and
+     .BillingSync). Every word is chosen in Go. The script is enhancement
+     only: it starts a sync when the figures are stale (Auto), swaps in the
+     syncing line, polls the status and reloads once more syncs have ended
+     than when the page rendered (data-gen), even one it never saw run. It sets
+     textContent and two numbers, and composes no markup. Without it the
+     page and Sync now work as they are. */}}
+{{define "op_billing_sync"}}{{with .BillingSync}}<div co-billsync data-billing-sync data-gen="{{.Gen}}"{{if .Auto}} data-auto{{end}}{{if .Syncing}} data-syncing{{end}}>
+  <div co-billsync-run{{if not .Syncing}} hidden{{end}}>
+    <span class="rst-spin" aria-hidden="true"></span>
+    <p co-note role="status" data-billing-sync-label>{{.Label}}</p>
+    <progress data-billing-sync-bar max="{{if .Total}}{{.Total}}{{else}}1{{end}}" value="{{.Done}}" aria-label="{{.BarLabel}}"{{if not .Total}} hidden{{end}}></progress>
+  </div>
+  {{if not .Syncing}}<form co-billsync-idle method="post" action="/fleet/billing/sync">
+    <input type="hidden" name="csrf" value="{{$.CSRF}}">
+    {{with .Back}}<input type="hidden" name="back" value="{{.}}">{{end}}
+    <p co-note>{{.Synced}}</p>
+    <button type="submit" class="rst-btn rst-btn--ghost rst-btn--sm" data-busy>{{.Button}}</button>
+  </form>{{end}}
+</div>
+<script>
+(function () {
+  "use strict";
+  var root = document.querySelector("[data-billing-sync]");
+  if (!root) return;
+  var run = root.querySelector("[co-billsync-run]");
+  var idle = root.querySelector("[co-billsync-idle]");
+  var label = root.querySelector("[data-billing-sync-label]");
+  var bar = root.querySelector("[data-billing-sync-bar]");
+  var gen = Number(root.getAttribute("data-gen"));
+  var EVERY = 1500, deadline = Date.now() + 10 * 60 * 1000, timer = null;
+  function json(res) {
+    if (!res.ok || (res.headers.get("Content-Type") || "").indexOf("json") === -1) return null;
+    return res.json();
+  }
+  function apply(d) {
+    if (!d) return;
+    if (!d.syncing) {
+      if (typeof d.gen === "number" && d.gen > gen) window.location.reload();
+      return;
+    }
+    root.setAttribute("data-syncing", "");
+    if (idle) idle.hidden = true;
+    run.hidden = false;
+    if (typeof d.label === "string") label.textContent = d.label;
+    if (d.total > 0) { bar.max = d.total; bar.value = d.done; bar.hidden = false; }
+    if (Date.now() < deadline) timer = setTimeout(poll, EVERY);
+  }
+  function poll() {
+    fetch("/fleet/billing/sync/status", { headers: { "Accept": "application/json" }, credentials: "same-origin" })
+      .then(json).then(apply)
+      .catch(function () { if (Date.now() < deadline) timer = setTimeout(poll, EVERY); });
+  }
+  if (root.hasAttribute("data-syncing")) { timer = setTimeout(poll, EVERY); return; }
+  if (!root.hasAttribute("data-auto") || !idle) return;
+  var body = new URLSearchParams();
+  body.set("csrf", idle.querySelector("[name=csrf]").value);
+  body.set("auto", "1");
+  fetch("/fleet/billing/sync", { method: "POST", body: body, headers: { "Accept": "application/json" }, credentials: "same-origin" })
+    .then(json).then(apply).catch(function () {});
+})();
+</script>{{end}}{{end}}

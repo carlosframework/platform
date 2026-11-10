@@ -40,14 +40,17 @@ func (s *Server) billingMoneyPass(ctx context.Context, now time.Time) {
 		return
 	}
 	ctx = s.billingClock(ctx)
+	s.billingSync.enter(billingStepPayments)
 	if err := s.reconcilePayments(ctx, now); err != nil {
 		log.Printf("console: billing money pass: payments: %v", err)
 		jobFailed(ctx, fmt.Errorf("billing money pass: payments: %w", err))
 	}
+	s.billingSync.enter(billingStepRates)
 	if err := s.billingRatesPass(ctx, now); err != nil {
 		log.Printf("console: billing money pass: euro rates: %v", err)
 		jobFailed(ctx, fmt.Errorf("billing money pass: euro rates: %w", err))
 	}
+	s.billingSync.enter(billingStepSnapshot)
 	if err := s.billingSnapshotPass(ctx, now); err != nil {
 		log.Printf("console: billing money pass: daily snapshot: %v", err)
 		jobFailed(ctx, fmt.Errorf("billing money pass: daily snapshot: %w", err))

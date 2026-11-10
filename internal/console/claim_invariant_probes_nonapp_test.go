@@ -486,6 +486,24 @@ var claimNonAppProbes = map[string]claimProbe{
 			return ""
 		},
 	},
+	"route /fleet/billing/sync": {
+		setup:  claimBillingWorld,
+		do:     claimFormReply("/fleet/billing/sync"),
+		status: http.StatusSeeOther, loc: "/fleet/billing",
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			deadline := time.Now().Add(30 * time.Second)
+			for cx.srv.billingSync.now().Running && time.Now().Before(deadline) {
+				time.Sleep(5 * time.Millisecond)
+			}
+			if n := cx.srv.billingSync.now(); n.Running || n.Finished.IsZero() {
+				return "no billing sync ran"
+			}
+			if cx.srv.billingSync.storedCosts() == nil {
+				return "the sync stored no cost inputs"
+			}
+			return ""
+		},
+	},
 	"route /fleet/economics/tier": {
 		do:     claimFormReply("/fleet/economics/tier", "account", "bab", "tier", "pool"),
 		status: http.StatusSeeOther, loc: "/fleet/economics/accounts",

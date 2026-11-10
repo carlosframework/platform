@@ -165,6 +165,11 @@ var routeDecls = []routeDecl{
 	{Pattern: "/fleet/billing", Handler: (*Server).handleOpBilling},
 	{Pattern: "/fleet/billing/accounts", Handler: (*Server).handleOpBillingAccounts},
 	{Pattern: "/fleet/billing/payments", Handler: (*Server).handleOpBillingPayments},
+	// The billing sync (opbilling_sync.go): the pages' script and Sync now
+	// POST the start (CSRF); the script polls the status. Same bare
+	// registration: billingSyncGate answers the missing-route 404.
+	{Pattern: "/fleet/billing/sync", Handler: (*Server).handleOpBillingSync},
+	{Pattern: "/fleet/billing/sync/status", Handler: (*Server).handleOpBillingSyncStatus},
 	// Account-scoped and explicit: /a/<sqid>/apps/<app> rather than
 	// account-by-session, so a link a teammate opens lands where you meant.
 	{Pattern: "GET /a/{sqid}/{$}", Handler: (*Server).handleAccountHome},

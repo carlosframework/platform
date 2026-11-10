@@ -743,6 +743,8 @@ var claimFixtures = map[string]claimFixture{
 	"route /fleet/billing":              claimRead("operator billing view; reads billing records; names no app"),
 	"route /fleet/billing/accounts":     claimRead("operator billing view; reads billing records; names no app"),
 	"route /fleet/billing/payments":     claimRead("operator billing view; reads billing records; names no app"),
+	"route /fleet/billing/sync":         claimNonApp("starts the operator billing sync: Stripe money records and the cost inputs; names no app"),
+	"route /fleet/billing/sync/status":  claimRead("operator billing sync status from memory; writes nothing; names no app"),
 	"route /fleet/architecture/refresh": claimNonApp("rebuilds the deployment map snapshot from box and edge files; no app object or row"),
 	"route /fleet/economics/bill":       claimNonApp("operator bill form, stored under economics/"),
 	"route /fleet/economics/scenarios":  claimNonApp("operator pricing scenarios, stored under economics/"),

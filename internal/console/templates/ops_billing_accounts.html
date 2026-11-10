@@ -6,6 +6,7 @@
      link opens the account and covers the row. */}}
 {{define "ops_billing_accounts"}}{{template "op_top" .}}
 {{template "op_billing_head" .OpBillingAccounts}}
+{{template "op_billing_sync" .}}
 {{with .OpBillingAccounts}}{{$w := .W}}
 {{with .RateNote}}<p co-note>{{.}}</p>{{end}}
 <div co-billbar>

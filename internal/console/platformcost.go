@@ -84,6 +84,8 @@ func costBasisHint(scope CostScope, basis, month string) string {
 		return costHintUnstated
 	case costBasisMissing:
 		return fmt.Sprintf(costHintNoBillFmt, month)
+	case costBasisPending:
+		return billCopyWhyNotSynced
 	default:
 		return costHintWhole
 	}
