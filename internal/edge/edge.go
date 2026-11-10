@@ -1029,7 +1029,7 @@ func (e *Edge) Reload() error {
 		// Sets select only live assigned copies, before legacy fleet fallback.
 		case ArmReplica:
 			p := replicaProxy(t.Host, served.Fleet, e.replicaProberForRouting(), e.tunnels)
-			p.ModifyResponse = e.responseModifier(t)
+			p.ModifyResponse = classifyMoveStreams(e.responseModifier(t))
 			proxy, viaTunnel = p, true
 			ten = tenancy{Arm: ArmReplica, Account: served.Account, App: served.App, Fleet: served.Fleet}
 			replicaRoutes = append(replicaRoutes, t)
@@ -1047,7 +1047,7 @@ func (e *Edge) Reload() error {
 		case ArmForward:
 			box, authoritative := fleetBoxOf(t)
 			p := fleetProxy(served.Fleet, box, authoritative, e.tunnels)
-			p.ModifyResponse = e.responseModifier(t)
+			p.ModifyResponse = classifyMoveStreams(e.responseModifier(t))
 			proxy = p
 			viaTunnel = true
 			ten = tenancy{Arm: ArmForward, Account: served.Account, App: served.App, Fleet: served.Fleet}
@@ -1090,7 +1090,7 @@ func (e *Edge) Reload() error {
 		// wins outright rather than silently falling back to a stale Addr.
 		case ArmTunnel:
 			p := tunnelProxy(t.Tunnel, e.tunnels)
-			p.ModifyResponse = e.responseModifier(t)
+			p.ModifyResponse = classifyMoveStreams(e.responseModifier(t))
 			proxy = p
 			viaTunnel = true
 			ten = tenancy{Arm: ArmTunnel, Account: t.Account, App: t.App, Tunnel: t.Tunnel}
@@ -1120,7 +1120,7 @@ func (e *Edge) Reload() error {
 			}
 			box, authoritative := fleetBoxOf(t)
 			p := fleetProxy(served.Fleet, box, authoritative, e.tunnels)
-			p.ModifyResponse = e.responseModifier(t)
+			p.ModifyResponse = classifyMoveStreams(e.responseModifier(t))
 			proxy = p
 			viaTunnel = true
 			ten = tenancy{Arm: ArmFleet, Account: served.Account, App: served.App, Fleet: served.Fleet}
@@ -1136,7 +1136,7 @@ func (e *Edge) Reload() error {
 			} else {
 				p = unixProxy(t.Socket)
 			}
-			p.ModifyResponse = e.responseModifier(t)
+			p.ModifyResponse = classifyMoveStreams(e.responseModifier(t))
 			proxy = p
 		// TCP upstreams. The gate is AddrList (registry), not t.Addr, so a
 		// multi-upstream route — which writes the Addrs column and leaves the
@@ -1188,7 +1188,7 @@ func (e *Edge) Reload() error {
 				probeSpecs[t.Host] = probeSpec{Host: t.Host, Addrs: addrs, Health: h}
 				p = multiProxy(t.Host, e.probers, e.hold)
 			}
-			p.ModifyResponse = e.responseModifier(t)
+			p.ModifyResponse = classifyMoveStreams(e.responseModifier(t))
 			proxy = p
 		case ArmStatic:
 			proxy = e.staticHandlerFor(t)

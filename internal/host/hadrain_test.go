@@ -65,6 +65,11 @@ type fakeDrainAct struct {
 	logOn     bool
 	logEnds   int
 	notMoving map[string]bool
+	// streams are hosts with a stream open here: the in-flight wait
+	// holds to its bound until the move ends it (EndMoveStreams).
+	streams map[string]bool
+	// streamEnded is closed when EndMoveStreams ends a stream.
+	streamEnded chan struct{}
 
 	onBeginMove func(string)
 }
@@ -122,8 +127,34 @@ func (f *fakeDrainAct) BeginMove(host string) error {
 	}
 	return nil
 }
-func (f *fakeDrainAct) WaitMoveTickets(context.Context, string) error   { return nil }
-func (f *fakeDrainAct) WaitDrainInflight(context.Context, string) error { return nil }
+func (f *fakeDrainAct) WaitMoveTickets(context.Context, string) error { return nil }
+func (f *fakeDrainAct) EndMoveStreams(host string) int {
+	f.rec.add("end-streams " + host)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.streams[host] {
+		return 0
+	}
+	f.streams[host] = false
+	close(f.streamEnded)
+	f.streamEnded = make(chan struct{})
+	return 1
+}
+func (f *fakeDrainAct) WaitDrainInflight(ctx context.Context, host string) error {
+	for {
+		f.mu.Lock()
+		open, ended := f.streams[host], f.streamEnded
+		f.mu.Unlock()
+		if !open {
+			return nil
+		}
+		select {
+		case <-ended:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
 func (f *fakeDrainAct) SetMoveReleasing(host string) error {
 	f.rec.add("releasing " + host)
 	return nil
@@ -504,7 +535,7 @@ func TestDrainDriverWholeSequence(t *testing.T) {
 		t.Fatalf("report counts %+v", rep)
 	}
 	ev := act.rec.events()
-	order := []string{"draining", "ask draining b", "begin busy.example.com", "stop busy.example.com", "take busy.example.com b", "taken busy.example.com b", "close-held busy.example.com", "drained", "ask drained b", "end-moves", "connections"}
+	order := []string{"draining", "ask draining b", "begin busy.example.com", "end-streams busy.example.com", "close-held busy.example.com", "releasing busy.example.com", "stop busy.example.com", "take busy.example.com b", "taken busy.example.com b", "drained", "ask drained b", "end-moves", "connections"}
 	last := -1
 	for _, step := range order {
 		i := indexOf(ev, step)
@@ -531,6 +562,36 @@ func TestDrainDriverWholeSequence(t *testing.T) {
 	<-done
 	if again := d.snapshot(); again.StartedAt != rep.StartedAt {
 		t.Fatal("a finished move ran again")
+	}
+}
+
+// A host with a stream open at the move's start (an SSE stream or an
+// upgraded connection, which never ends on its own) is not held to the
+// in-flight bound: the move ends its streams and its edge-held streams
+// right after BeginMove, before the wait, and reaches the release at once
+// (§25.4 step 3.1, §25.8). The bound itself is unchanged.
+func TestMoveEndsStreamsBeforeTheInflightWait(t *testing.T) {
+	if drainInflightBound != 10*time.Second {
+		t.Fatalf("drainInflightBound = %v, want today's 10 s", drainInflightBound)
+	}
+	act, ed, marks := healthyDrain()
+	act.streams = map[string]bool{"busy.example.com": true, "quiet.example.com": true}
+	act.streamEnded = make(chan struct{})
+	d := newDrainDriver(act, ed, marks, fenceOf("t1"))
+	start := time.Now()
+	rep := runDrain(t, d, "t1")
+	if took := time.Since(start); took > time.Second {
+		t.Fatalf("the drain took %v: open streams held the moves to the in-flight bound", took)
+	}
+	if rep.Result != "ok" || len(rep.Moved) != 2 {
+		t.Fatalf("report %+v", rep)
+	}
+	ev := act.rec.events()
+	for _, host := range []string{"busy.example.com", "quiet.example.com"} {
+		begin, streams, held, releasing := indexOf(ev, "begin "+host), indexOf(ev, "end-streams "+host), indexOf(ev, "close-held "+host), indexOf(ev, "releasing "+host)
+		if begin < 0 || streams < begin || held < begin || releasing < streams || releasing < held {
+			t.Fatalf("%s: streams not ended between BeginMove and the release: %v", host, ev)
+		}
 	}
 }
 

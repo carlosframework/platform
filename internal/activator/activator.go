@@ -600,6 +600,10 @@ type actEntry struct {
 	// haReleaseClean is the clean flag of the marker haReleased says was
 	// written (§5.2), for the drain report (§25.4). Under a.mu.
 	haReleaseClean bool
+	// drainRelease is set when the drain's own stop began this entry's
+	// stop (DrainStop): its HA release writes a snapshot at the final
+	// position before the marker (releaseHAClean). Under a.mu.
+	drainRelease bool
 
 	// Activity tracking: an instance is idle only when nothing is in flight
 	// AND the idle window has passed since the last request finished. In-flight
@@ -1384,6 +1388,9 @@ type Service struct {
 	// moves is the planned handover's per-host state and admission
 	// tickets (handover.go), under mu.
 	moves moveTable
+	// moveStreams are the requests in flight per host that a move may end
+	// early, if they are streams (movestreams.go).
+	moveStreams moveStreams
 	// drainLog is the drain transaction's release log (hadrainmove.go).
 	drainLog drainReleases
 
@@ -6552,6 +6559,10 @@ func (a *Service) serve(w http.ResponseWriter, r *http.Request, rt registry.Rout
 		return a.serveWakeError(w, r, rt, err)
 	}
 	defer release()
+	// A move of the host ends it early if its response is a stream
+	// (movestreams.go).
+	r, untrack := a.moveStreams.track(rt.Host, r)
+	defer untrack()
 	// Counted in flight now: the request's admission ticket ends
 	// (handover.go).
 	edge.ReleaseMoveTicket(r)

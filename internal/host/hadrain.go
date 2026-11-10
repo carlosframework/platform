@@ -79,6 +79,7 @@ type drainActivator interface {
 	DrainHosts() []activator.DrainHost
 	DrainHeld() []string
 	BeginMove(host string) error
+	EndMoveStreams(host string) int
 	WaitMoveTickets(ctx context.Context, host string) error
 	WaitDrainInflight(ctx context.Context, host string) error
 	SetMoveReleasing(host string) error
@@ -716,8 +717,17 @@ func (d *drainDriver) moveOne(ctx context.Context, txn string, h activator.Drain
 		}
 		return leave("begin", err.Error(), activator.DrainRelease{})
 	}
-	// 3.2: tickets and the in-flight drain share today's 10 s bound. At the
-	// bound the stop ends what is left, as a shutdown stop does.
+	// 3.1: the host's long-lived responses here are cut now, at the
+	// move's start, not at the take: SSE streams and upgraded connections
+	// (their request contexts cancelled), and edge-held streams. None ends
+	// on its own, so each would hold the wait below to its bound. Their
+	// clients reconnect and are held like any other request until the take
+	// (§25.8), as at today's connection drain.
+	d.act.EndMoveStreams(host)
+	d.edge.CloseHeldHost(host)
+	// 3.2: tickets and the in-flight drain share today's 10 s bound for
+	// every other request. At the bound the stop ends what is left, as a
+	// shutdown stop does.
 	ictx, icancel := context.WithTimeout(ctx, drainInflightBound)
 	_ = d.act.WaitMoveTickets(ictx, host)
 	_ = d.act.WaitDrainInflight(ictx, host)
@@ -745,8 +755,9 @@ func (d *drainDriver) moveOne(ctx context.Context, txn string, h activator.Drain
 	if err := d.act.SetMoveTaken(host, holder, gen); err != nil {
 		return leave("take", err.Error(), rel)
 	}
-	// Its edge-held streams here reconnect to the holder now, at an event
-	// boundary, not at the end of the drain (R3.5).
+	// Its edge-held streams were closed at the move's start (3.1). Any
+	// opened here since then reconnect to the holder now, at an event
+	// boundary, not at the end of the drain (R3.5). Idempotent.
 	d.edge.CloseHeldHost(host)
 	d.note(func() {
 		rep.Moved = append(rep.Moved, drainMoved{Host: host, Holder: holder, Gen: gen, Confirmed: how})

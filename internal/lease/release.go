@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"time"
 
@@ -12,9 +13,38 @@ import (
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/benbjohnson/litestream"
 	lss3 "github.com/benbjohnson/litestream/s3"
+	"github.com/superfly/ltx"
 
 	"github.com/carlosframework/platform/internal/hafresh"
 )
+
+// snapshotWithin writes the release's snapshot within half of what is left
+// of ctx's budget, so a slow one never leaves the store's close (its own
+// final sync, which decides the release's clean flag) a spent context.
+//
+// It is litestream's DB.Snapshot (v0.5.14 db.go) with one difference: it
+// owns the snapshot reader and closes it on every outcome. The reader is
+// a pipe whose encoder holds the WAL open; DB.Snapshot leaves it open when
+// the upload fails without draining it, and the encoder, blocked on the
+// pipe, then keeps the WAL descriptor for good (generationClient's
+// WriteLTXFile closes it the same way, claimgeneration.go). Skipping
+// DB.Snapshot's update of the DB's cached level-9 info is harmless: the
+// store closes right after.
+func (r *Replicator) snapshotWithin(ctx context.Context) (*ltx.FileInfo, error) {
+	if d, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Until(d)/2)
+		defer cancel()
+	}
+	pos, rd, err := r.db.SnapshotReader(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if c, ok := rd.(io.Closer); ok {
+		defer c.Close()
+	}
+	return r.db.Replica.Client.WriteLTXFile(ctx, litestream.SnapshotLevel, 1, pos.TXID, rd)
+}
 
 // releaseWithMarker is the one HA release. lease never deletes an HA lock:
 // it rewrites it as a release marker, MarkerBody(cur.Generation, m), If-Match
@@ -150,8 +180,33 @@ func (r *Replicator) MonitorInterval() time.Duration { return r.db.MonitorInterv
 // (finalize), shared with Close and ReleaseMarker: it runs once, and
 // later calls return its answer without syncing again.
 func (r *Replicator) Finish(ctx context.Context) (txid uint64, err error) {
-	return r.finalize(ctx, true)
+	return r.finalize(ctx, true, false)
 }
+
+// FinishSnapshot is Finish for a planned handover's release (the drain,
+// region HA §25.4 step 3.3): after the forced full sync has succeeded,
+// and before the store's close, it writes a snapshot of the database at
+// the final position (litestream's level 9), so the successor's restore
+// reads that one file and no L0 tail. Nothing writes the database by
+// then (the app is proven stopped), so the snapshot's TXID is the final
+// TXID the marker records; snapErr says if it is not.
+//
+// snapErr is the snapshot's own failure, and changes nothing else: txid
+// and err are Finish's, the release is as clean as it would have been
+// without it, and the restore replays the L0 files as before. Like Finish
+// it is the replicator's one finalization: if a finalization already ran,
+// it returns that answer and writes no snapshot (snapErr ErrNoSnapshot).
+func (r *Replicator) FinishSnapshot(ctx context.Context) (txid uint64, snapErr, err error) {
+	txid, err = r.finalize(ctx, true, true)
+	r.finMu.Lock()
+	snapErr = r.snapErr
+	r.finMu.Unlock()
+	return txid, snapErr, err
+}
+
+// ErrNoSnapshot is FinishSnapshot's snapErr when no snapshot was written:
+// the final sync failed, or the finalization had already run without one.
+var ErrNoSnapshot = errors.New("lease: no snapshot written at the release")
 
 // errAbandoned is the finalization answer of a replicator Abandon tore
 // down: no final sync ran, so no marker it writes is clean.
@@ -167,7 +222,7 @@ var finalSyncHook = func() {}
 // for one already running, so no replica write can follow the marker.
 // Once it has run, nothing syncs again: later calls, SyncAndWait
 // included, get its answer or ErrSpent.
-func (r *Replicator) finalize(ctx context.Context, sync bool) (uint64, error) {
+func (r *Replicator) finalize(ctx context.Context, sync, snapshot bool) (uint64, error) {
 	r.finMu.Lock()
 	defer r.finMu.Unlock()
 	if r.finalized {
@@ -179,9 +234,29 @@ func (r *Replicator) finalize(ctx context.Context, sync bool) (uint64, error) {
 		finalSyncHook()
 		syncErr = r.db.SyncAndWait(ctx)
 	}
+	// The drain's snapshot (FinishSnapshot): only over a final sync that
+	// succeeded, and before the store's close, which closes the database
+	// the snapshot reads. Still inside the finalization, so it is never
+	// after the marker.
+	var snapTXID uint64
+	r.snapErr = ErrNoSnapshot
+	if snapshot && syncErr == nil {
+		info, err := r.snapshotWithin(ctx)
+		switch {
+		case err != nil:
+			r.snapErr = fmt.Errorf("lease: snapshot at the release: %w", err)
+		default:
+			r.snapErr, snapTXID = nil, uint64(info.MaxTXID)
+		}
+	}
 	r.closeErr = r.store.Close(ctx)
 	r.finishTXID = uint64(r.db.Replica.Pos().TXID)
 	r.finishErr = errors.Join(syncErr, r.closeErr, r.rn.Err())
+	if r.snapErr == nil && snapTXID != r.finishTXID {
+		// Harmless for a restore (the snapshot, then the L0 files after
+		// it), but not the one-file restore this was for.
+		r.snapErr = fmt.Errorf("lease: snapshot at txid %d, final txid %d", snapTXID, r.finishTXID)
+	}
 	return r.finishTXID, r.finishErr
 }
 
@@ -201,7 +276,7 @@ func (r *Replicator) ReleaseMarker(ctx context.Context, m hafresh.Marker) error 
 	}
 	r.released = true
 	r.mu.Unlock()
-	txid, err := r.finalize(ctx, true)
+	txid, err := r.finalize(ctx, true, false)
 	m = withBase(r.base, m)
 	m.TXID = txid
 	if err != nil {
@@ -222,7 +297,7 @@ func (r *Replicator) closeHA(ctx context.Context) error {
 	}
 	r.released = true
 	r.mu.Unlock()
-	txid, _ := r.finalize(ctx, true)
+	txid, _ := r.finalize(ctx, true, false)
 	lease := r.rn.stop()
 	relCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

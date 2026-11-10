@@ -161,7 +161,11 @@ func haEntryRep(e *actEntry) (haRep, bool) {
 //     written and errHostSliceUnproven is returned: the lease stays held
 //     and renewing, and the stop stays pending;
 //  3. stopFiles, then Final;
-//  4. Finish, then the local release record;
+//  4. Finish, then the local release record. The drain's release
+//     (DrainStop) finishes with FinishSnapshot instead: the same final
+//     sync, then a snapshot at the final position before the store's
+//     close, so the successor restores one file (§25.4 step 3.3). A
+//     snapshot that fails is logged and changes nothing else;
 //  5. ReleaseMarker, clean only when Final was complete, Finish succeeded
 //     and the record was written.
 //
@@ -170,7 +174,7 @@ func haEntryRep(e *actEntry) (haRep, bool) {
 // (*lease.ObligationError) and retries it.
 func (a *Service) releaseHAClean(ctx context.Context, e *actEntry) error {
 	a.mu.Lock()
-	rt, rep := e.route, e.rep
+	rt, rep, drain := e.route, e.rep, e.drainRelease
 	a.mu.Unlock()
 	hr, ok := rep.(haRep)
 	if !ok || !hr.HA() {
@@ -198,7 +202,17 @@ func (a *Service) releaseHAClean(ctx context.Context, e *actEntry) error {
 	// a long one must not leave it a spent context, and the database's
 	// last writes unsynced.
 	sctx, scancel := a.haReleaseContext(ctx, haFinalSyncBudget, haShutdownMarkerReserve)
-	txid, finErr := hr.Finish(sctx)
+	var txid uint64
+	var finErr error
+	if sr, ok := hr.(haSnapshotRep); ok && drain {
+		var snapErr error
+		txid, snapErr, finErr = sr.FinishSnapshot(sctx)
+		if snapErr != nil && finErr == nil {
+			log.Printf("activator: %s: no snapshot at the drain's release (%v); the successor's restore replays the replica's files instead", rt.Host, snapErr)
+		}
+	} else {
+		txid, finErr = hr.Finish(sctx)
+	}
 	scancel()
 	m := hb.haReleaseBase(rt)
 	m.TXID, m.FilesGen, m.At = txid, gen, time.Now().UTC()

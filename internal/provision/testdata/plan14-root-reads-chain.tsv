@@ -153,3 +153,4 @@ plan14-root-reads-group-roll-verb.tsv	9668105384b1abd5009d76a73e37eef7f5c358eb5b
 plan14-root-reads-warm-set-published-724.tsv	158a30344d45448de74c9d6fbcc46eeab1ef76980c17a6baef3bb36e38cac00c
 plan14-root-reads-gvisor-probe-diag.tsv	a9ae6b238b6b2e177be1f9c7ae06ea0f24477e4eb0e58abda63f4b7337dbe3ee
 plan14-root-reads-deploy-happy-path.tsv	a9ae6b238b6b2e177be1f9c7ae06ea0f24477e4eb0e58abda63f4b7337dbe3ee
+plan14-root-reads-held-move-speed.tsv	837f27a6b7b6ed272f8c68aca07650fa32cf3ec92ce28bf9d812a4282eeb0b58

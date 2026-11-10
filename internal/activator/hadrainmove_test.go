@@ -225,3 +225,102 @@ func TestDrainReleaseLogKeepsAPausedStopsUncleanOutcome(t *testing.T) {
 		t.Fatalf("log after End: %+v", got)
 	}
 }
+
+// snapshotSpyRep records which final sync the release asked for: Finish
+// (any release) or FinishSnapshot (the drain's, F2).
+type snapshotSpyRep struct {
+	Rep
+	haRep
+	real    *lease.Replicator
+	snapErr error
+	calls   chan string
+}
+
+func (r *snapshotSpyRep) Finish(ctx context.Context) (uint64, error) {
+	r.calls <- "finish"
+	return r.haRep.Finish(ctx)
+}
+
+func (r *snapshotSpyRep) FinishSnapshot(ctx context.Context) (uint64, error, error) {
+	r.calls <- "snapshot"
+	txid, snapErr, err := r.real.FinishSnapshot(ctx)
+	if r.snapErr != nil {
+		snapErr = r.snapErr
+	}
+	return txid, snapErr, err
+}
+
+func spyOnRelease(t *testing.T, s *haSvc, e *actEntry, snapErr error) chan string {
+	t.Helper()
+	s.a.mu.Lock()
+	defer s.a.mu.Unlock()
+	real, ok := e.rep.(*lease.Replicator)
+	if !ok {
+		t.Fatalf("the entry's replica is a %T", e.rep)
+	}
+	calls := make(chan string, 4)
+	e.rep = &snapshotSpyRep{Rep: real, haRep: real, real: real, snapErr: snapErr, calls: calls}
+	return calls
+}
+
+func onlyCall(t *testing.T, calls chan string) string {
+	t.Helper()
+	var got []string
+	for {
+		select {
+		case c := <-calls:
+			got = append(got, c)
+		default:
+			if len(got) != 1 {
+				t.Fatalf("the release's final syncs: %v, want one", got)
+			}
+			return got[0]
+		}
+	}
+}
+
+// The drain's release asks for the snapshot at the final position; an
+// idle sleep's does not (region HA §25.4 step 3.3, §25.10).
+func TestDrainStopReleasesWithASnapshot(t *testing.T) {
+	s, e := haServiceEntry(t, "shop.example.com")
+	calls := spyOnRelease(t, s, e, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	rel, err := s.a.DrainStop(ctx, s.rt.Host)
+	if err != nil || !rel.Marker || !rel.Clean {
+		t.Fatalf("drain stop: %+v %v", rel, err)
+	}
+	if c := onlyCall(t, calls); c != "snapshot" {
+		t.Fatalf("the drain's release called %s, want the snapshot", c)
+	}
+}
+
+func TestIdleStopReleasesWithoutASnapshot(t *testing.T) {
+	s, e := haServiceEntry(t, "shop.example.com")
+	calls := spyOnRelease(t, s, e, nil)
+	s.stopForTest(e)
+	if c := onlyCall(t, calls); c != "finish" {
+		t.Fatalf("an idle sleep's release called %s, want the plain final sync", c)
+	}
+	if v := s.lockView(t); v.Lock.Release == nil || !v.Lock.Release.Clean {
+		t.Fatalf("lock after the sleep: %+v", v.Lock.Release)
+	}
+}
+
+// A snapshot that fails is logged; the release is clean as before.
+func TestDrainStopSnapshotFailureStaysClean(t *testing.T) {
+	s, e := haServiceEntry(t, "shop.example.com")
+	calls := spyOnRelease(t, s, e, errors.New("the store refused the snapshot"))
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	rel, err := s.a.DrainStop(ctx, s.rt.Host)
+	if err != nil || !rel.Marker || !rel.Clean {
+		t.Fatalf("drain stop: %+v %v, want a clean release", rel, err)
+	}
+	if c := onlyCall(t, calls); c != "snapshot" {
+		t.Fatalf("the drain's release called %s", c)
+	}
+	if v := s.lockView(t); v.Lock.Release == nil || !v.Lock.Release.Clean {
+		t.Fatalf("lock: %+v, want a clean marker", v.Lock.Release)
+	}
+}

@@ -436,7 +436,10 @@ var groupNameProducerInventory = map[string]string{
 	// proxy is built over an existing exact console row and publishes no name.
 	// Edge page cache slice 1: Reload also keeps the rows it read
 	// (pageRoutes) for the page reload hook; no entry is added or renamed.
-	"../edge/edge.go:*Edge.Reload": "6c745d037af79adfccc1de8254c7f8fd2eba7e549287a4359d1ba0b3da55437d",
+	// Held requests move speed: the six tenant proxies' response hook is
+	// wrapped by classifyMoveStreams, which reads only the response head to
+	// mark a stream for a move's cut; no name is derived, published or routed.
+	"../edge/edge.go:*Edge.Reload": "9dc1db78179479c5d2d1ac25c5c696c09edf86e6a088f7a6145db11c6ac6f1a9",
 	// Edge page cache slice 1: routeScope builds an in-memory upstream only to
 	// read the route's page scope (account, app, primary host). It publishes,
 	// registers and routes no name; no name class.

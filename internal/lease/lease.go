@@ -494,7 +494,10 @@ type Replicator struct {
 	finalized  bool
 	finishTXID uint64
 	finishErr  error
-	closeErr   error
+	// snapErr is the finalization's snapshot outcome (FinishSnapshot):
+	// nil for a snapshot written at the final TXID.
+	snapErr  error
+	closeErr error
 }
 
 // ReplicateWithLease acquires the single-writer lease at
@@ -551,7 +554,7 @@ func (r *Replicator) Abandon(ctx context.Context) {
 	// would skip; it ships nothing as long as the caller killed the writer
 	// first, and reclaims the replication goroutines either way.
 	if r.ha {
-		_, _ = r.finalize(ctx, false) // the one teardown; a later release never syncs
+		_, _ = r.finalize(ctx, false, false) // the one teardown; a later release never syncs
 		return
 	}
 	_ = r.store.Close(ctx)

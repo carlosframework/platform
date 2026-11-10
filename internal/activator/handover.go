@@ -297,6 +297,7 @@ func (a *Service) BeginMove(host string) error {
 		a.moves.hosts = make(map[string]*hostMove)
 	}
 	a.moves.hosts[host] = &hostMove{route: e.route, phase: moveHolding, changed: make(chan struct{})}
+	a.moveStreams.reset(host)
 	return nil
 }
 
@@ -381,6 +382,7 @@ func (a *Service) SetMoveLeft(host, reason string) {
 	log.Printf("activator: handover of %s left: %s; its held requests get today's answer", host, reason)
 	m.gone = true
 	delete(a.moves.hosts, host)
+	a.moveStreams.reset(host)
 	m.notifyLocked()
 }
 
@@ -392,6 +394,7 @@ func (a *Service) EndDrainMoves() {
 	for host, m := range a.moves.hosts {
 		m.gone = true
 		delete(a.moves.hosts, host)
+		a.moveStreams.reset(host)
 		m.notifyLocked()
 	}
 }

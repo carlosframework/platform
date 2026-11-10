@@ -191,6 +191,10 @@ func (a *Service) DrainStop(ctx context.Context, host string) (DrainRelease, err
 	}
 	_, ha := haEntryRep(e)
 	if e.state == actAwake {
+		// The drain's release leaves a one-file restore for the successor
+		// (releaseHAClean). A stop already under way (an idle sleep) is
+		// not the drain's and releases as it would have.
+		e.drainRelease = true
 		a.beginStopLocked(e, StopDrain)
 	}
 	stopped := e.stopped

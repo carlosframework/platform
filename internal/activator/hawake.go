@@ -54,9 +54,16 @@ type haRep interface {
 	ReleaseMarker(ctx context.Context, m hafresh.Marker) error
 }
 
+// haSnapshotRep is an HA replica whose final sync can end with a
+// snapshot at the final position: the drain's release (releaseHAClean).
+type haSnapshotRep interface {
+	FinishSnapshot(ctx context.Context) (txid uint64, snapErr, err error)
+}
+
 var (
-	_ haLease = (*execLease)(nil)
-	_ haRep   = (*lease.Replicator)(nil)
+	_ haLease       = (*execLease)(nil)
+	_ haRep         = (*lease.Replicator)(nil)
+	_ haSnapshotRep = (*lease.Replicator)(nil)
 )
 
 func (l *execLease) HA() bool                           { return l.held.HA() }
