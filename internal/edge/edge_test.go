@@ -1662,24 +1662,6 @@ func countingBackend(t *testing.T, body string) (string, *atomic.Int64) {
 	return ts.Listener.Addr().String(), hits
 }
 
-// deadAddr reserves a real loopback port and closes the listener immediately,
-// yielding an address that is well-formed and guaranteed to REFUSE
-// connections. That refusal is instant, so a test asserting the dial-failure
-// path never waits out a timeout — and, unlike a made-up port, it cannot
-// collide with something else the machine is running.
-func deadAddr(t *testing.T) string {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	addr := ln.Addr().String()
-	if err := ln.Close(); err != nil {
-		t.Fatalf("close reserved listener: %v", err)
-	}
-	return addr
-}
-
 // healthJSON marshals a probe config the way provision does when it mints a
 // route, so the tests exercise the same column bytes Reload parses in
 // production.

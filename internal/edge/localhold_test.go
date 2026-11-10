@@ -180,8 +180,8 @@ func holdGet(t *testing.T, url string) (int, string) {
 	return resp.StatusCode, string(b)
 }
 
-// listenLater starts handler on addr after delay, reusing a port deadAddr
-// reserved. The server is closed with the test.
+// listenLater starts handler on addr after delay, on the socket deadAddr
+// holds for it (reviveDeadAddr). The server is closed with the test.
 func listenLater(t *testing.T, addr string, delay time.Duration, h http.Handler) {
 	t.Helper()
 	var (
@@ -192,7 +192,7 @@ func listenLater(t *testing.T, addr string, delay time.Duration, h http.Handler)
 	go func() {
 		defer close(done)
 		time.Sleep(delay)
-		ln, err := net.Listen("tcp", addr)
+		ln, err := reviveDeadAddr(addr)
 		if err != nil {
 			t.Errorf("listen %s: %v", addr, err)
 			return
@@ -318,9 +318,8 @@ func TestHeldDialPOSTBodyArrives(t *testing.T) {
 func TestHeldDialWebSocketUpgrade(t *testing.T) {
 	// The backend is owned for the whole test and the first dials are refused
 	// by an injected dialer, so the hold's retry path runs against this exact
-	// server. A closed-then-rebound port (deadAddr + listenLater) can be taken
-	// by another process in the gap, and the test would then upgrade against
-	// a stranger.
+	// server, which an injected dialer pins more tightly than a revived
+	// deadAddr port would.
 	backend := httptest.NewServer(upgradeEchoHandler("ws"))
 	t.Cleanup(backend.Close)
 	backendAddr := backend.Listener.Addr().String()

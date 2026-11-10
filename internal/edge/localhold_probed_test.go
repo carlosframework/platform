@@ -301,7 +301,7 @@ func TestProbedDelayedProbeServedWithinR(t *testing.T) {
 		case <-stop:
 			return
 		}
-		ln, err := net.Listen("tcp", a)
+		ln, err := reviveDeadAddr(a)
 		if err != nil {
 			listenErr <- fmt.Errorf("listen %s: %w", a, err)
 			close(back)
