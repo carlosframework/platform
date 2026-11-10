@@ -10,7 +10,7 @@ import (
 )
 
 // execDrainCall: the drain verbs are Linux group members' only.
-func execDrainCall(context.Context, string, string) (drainCallResult, error) {
+func execDrainCall(context.Context, string, string, []string) (drainCallResult, error) {
 	return drainCallResult{}, errSystemUnsupported
 }
 

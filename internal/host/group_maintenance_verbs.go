@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/hostenv"
@@ -35,11 +36,13 @@ Root only, on a group member. Use through the attended Session Manager operator.
           Local only. A consumed rollback permit cannot be replayed.
   permit  Read at most 4096 bytes of permit JSON from stdin and install it.
   revoke  Remove the permit. Keep all consumed-action records.
-  drain <transaction>
+  drain --peers=<box,...> <transaction>
           Drain this member for a planned handover: withdraw it and wait for every
-          live box to acknowledge, install the start fence for the transaction,
-          then move every awake host away and drain the connections. Print the
-          agent's JSON report. Exit 0 only when the report's result is ok.
+          listed box, and any other box with an edges file, to acknowledge, install
+          the start fence for the transaction, then move every awake host away and
+          drain the connections. --peers lists every other box the operator's
+          floor counted (empty when it counted none). Print the agent's JSON
+          report. Exit 0 only when the report's result is ok.
   drain --cancel <transaction>
           End the drain of the transaction and remove its start fence.
   fence-clear <transaction>
@@ -73,6 +76,10 @@ func RunGroupMaintenance(args []string, in io.Reader, out, stderr io.Writer) int
 		fmt.Fprint(stderr, groupMaintenanceHelp)
 		return 2
 	}
+	var peers []string
+	if verb == "drain" && len(args) == 3 {
+		peers, _ = parseDrainPeersFlag(args[1])
+	}
 	digest, txn := value, ""
 	if drainVerb(verb) {
 		digest, txn = "", value
@@ -80,7 +87,7 @@ func RunGroupMaintenance(args []string, in io.Reader, out, stderr io.Writer) int
 	cmd := groupMaintenanceCommand{
 		a:    &systemApplier{etcDir: "/etc", optDir: release.OptDir(), dataDir: dataDir(), ops: productionSysOps()},
 		euid: os.Geteuid, root: "/", edge: maintenanceEdgeProcess,
-		client: maintenanceHealthClient(nil), sha256: digest, txn: txn,
+		client: maintenanceHealthClient(nil), sha256: digest, txn: txn, peers: peers,
 		startedAt: func(start string) (string, error) { return maintenanceProcessStartedAt("/proc", start) },
 		configure: configureMaintenanceApplier,
 	}
@@ -104,6 +111,9 @@ type groupMaintenanceCommand struct {
 	configure func(*systemApplier, map[string]string) error
 	// txn is the drain verbs' transaction.
 	txn string
+	// peers is drain's --peers list, nil when the caller passed none (the
+	// agent then refuses the drain).
+	peers []string
 	// fence and drainCall are the start fence and the agent call; zero
 	// means production's (groupStartFence, execDrainCall: a child as the
 	// agent's user, hadrain_call.go).
@@ -448,7 +458,14 @@ func maintenanceArguments(args []string) (string, string, error) {
 	txn := func(s string) bool { return groupTransactionID.MatchString(s) && s[0] != '-' }
 	switch {
 	case len(args) == 2 && args[0] == "drain" && txn(args[1]):
+		// No --peers: an older verb. Accepted here so the agent's refusal
+		// is reported; the drain refuses before any move.
 		return "drain", args[1], nil
+	case len(args) == 3 && args[0] == "drain" && strings.HasPrefix(args[1], drainPeersFlag) && txn(args[2]):
+		if _, ok := parseDrainPeersFlag(args[1]); !ok {
+			return "", "", errGroupMaintenance
+		}
+		return "drain", args[2], nil
 	case len(args) == 3 && args[0] == "drain" && args[1] == "--cancel" && txn(args[2]):
 		return "drain-cancel", args[2], nil
 	case len(args) == 2 && args[0] == "fence-clear" && txn(args[1]):

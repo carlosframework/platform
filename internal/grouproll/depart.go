@@ -332,6 +332,48 @@ func (e *Engine) drainFailed(reasons []string, report any) error {
 	return stopped("drain-failed", "drain_failed")
 }
 
+// drainPeers is the drain's acknowledgement population (§25.4 step 1, held
+// floor capability ruling, 2026-11-10: one population, read once, by the
+// party that decides): the boxes this transaction's floor row counted from
+// its listing of control/edges/, the member itself excluded. The member
+// asks every one of them, plus any its own fold adds; its fold never
+// removes one. A transaction with no drain floor row is a damaged record.
+func (e *Engine) drainPeers() ([]string, error) {
+	row, ok := e.last("floor", nil)
+	if !ok || row["rule"] != "drain" {
+		return nil, refuse("record")
+	}
+	// A row without this build's marker is an older tool's (Astra r3
+	// F3.1): its live list skipped quiet boxes. It is never the population;
+	// the transaction is closed, not resumed into a drain.
+	if row["population"] != floorPopulation {
+		return nil, refuse("floor_legacy")
+	}
+	// live must be a present array of valid, distinct references (F3.2):
+	// missing evidence never means "no peers".
+	live, ok := row["live"].([]any)
+	if !ok {
+		return nil, refuse("floor_population")
+	}
+	self, _ := e.hIdentity()["box_ref"].(string)
+	peers := []string{}
+	seen := map[string]bool{}
+	for _, v := range live {
+		s, ok := v.(string)
+		if !ok || !boxRef.MatchString(s) || seen[s] {
+			return nil, refuse("floor_population")
+		}
+		seen[s] = true
+		if s != self {
+			peers = append(peers, s)
+		}
+	}
+	if len(peers) > MaxDrainPeers {
+		return nil, refuse("drain_peers_many", "count", strconv.Itoa(len(peers)), "max", strconv.Itoa(MaxDrainPeers))
+	}
+	return peers, nil
+}
+
 // drain is the script's Operator.drain: up to DrainTries drain sessions
 // (an uncertain one is run again and joins the move), then the report
 // must be this transaction's finished move, fenced, from a known agent
@@ -341,10 +383,14 @@ func (e *Engine) drain(ctx context.Context) error {
 	if _, err := e.event("phase", map[string]any{"phase": "drain"}); err != nil {
 		return err
 	}
+	peers, err := e.drainPeers()
+	if err != nil {
+		return err
+	}
 	var r BoxResult
 	for attempt := 1; ; attempt++ {
 		var err error
-		r, err = e.box(ctx, iid, "drain", BoxArgs{Transaction: tx})
+		r, err = e.box(ctx, iid, "drain", BoxArgs{Transaction: tx, Peers: peers})
 		if err == nil {
 			break
 		}
@@ -385,7 +431,7 @@ func (e *Engine) drain(ctx context.Context) error {
 		}
 		return e.drainFailed(reasons, report)
 	}
-	_, err := e.event("drained", map[string]any{"incarnation": incarnation, "report": report})
+	_, err = e.event("drained", map[string]any{"incarnation": incarnation, "report": report})
 	return err
 }
 

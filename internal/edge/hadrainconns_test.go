@@ -17,27 +17,54 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 )
 
-// The drain asks every other live box, whatever its region or kind, and
-// no box whose file is stale.
-func TestDrainAckPeersAreTheLiveBoxes(t *testing.T) {
+// ackMap is a home map read in full from files keyed by their box.
+func ackMap(t *testing.T, files ...map[string]any) *homeMap {
+	t.Helper()
+	m := newHomeMap(nil, "self")
+	snap := &homeSnapshot{files: map[string]edgesFileView{}, read: true, departureComplete: true}
+	for _, f := range files {
+		key := edgesPrefix + f["box"].(string) + ".json"
+		if k, ok := f["key"].(string); ok {
+			key = k
+			delete(f, "key")
+		}
+		parsed, err := parseEdgesFile(key, wakeBody(t, f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap.files[key] = parsed
+	}
+	snap.hosts, _ = foldHomes(snap.files, m.self, false)
+	m.snap = snap
+	return m
+}
+
+// The fold adds every other box with an edges file, whatever its region,
+// kind or the file's age, named by its key. It is never proof of a
+// complete population (held floor capability ruling, 2026-11-10): that is
+// the verb's list, so its flags are not read here.
+func TestDrainAckPeersAreEveryFiledBox(t *testing.T) {
 	now := time.Now().UTC()
-	fresh, stale := now.Format(time.RFC3339), now.Add(-time.Hour).Format(time.RFC3339)
-	m := wakeMap(t,
+	fresh, stale := now.Format(time.RFC3339), now.Add(-6*time.Hour).Format(time.RFC3339)
+	m := ackMap(t,
 		map[string]any{"v": 1, "box": "self", "generation": fresh, "region": "ie"},
 		map[string]any{"v": 1, "box": "b", "generation": fresh, "region": "ie"},
 		map[string]any{"v": 1, "box": "g-0123456789abcdef0123", "generation": fresh, "region": "ie"},
 		map[string]any{"v": 1, "box": "far", "generation": fresh, "region": "us-east-1"},
-		map[string]any{"v": 1, "box": "dead", "generation": stale, "region": "ie"},
+		map[string]any{"v": 1, "box": "dead", "generation": stale, "region": "ie", "ha_handover": 1},
 		map[string]any{"v": 1, "box": "nogen", "region": "ie"},
+		// A file whose box is not its key's is asked by its key, so the
+		// ask fails (controlTarget) and the drain names it.
+		map[string]any{"v": 1, "box": "other", "key": edgesPrefix + "misfiled.json", "generation": fresh},
 	)
+	m.snap.departureComplete = false // not read: the fold only adds
 	e := &Edge{}
 	e.homes.Store(m)
-	got := e.DrainAckPeers(now)
-	if want := []string{"b", "far", "g-0123456789abcdef0123"}; !slices.Equal(got, want) {
+	if got, want := e.DrainAckPeers(), []string{"b", "dead", "far", "g-0123456789abcdef0123", "misfiled", "nogen"}; !slices.Equal(got, want) {
 		t.Fatalf("peers %v, want %v", got, want)
 	}
-	if (&Edge{}).DrainAckPeers(now) != nil {
-		t.Fatal("peers without a fold")
+	if p := (&Edge{}).DrainAckPeers(); p != nil {
+		t.Fatalf("peers without a fold: %v", p)
 	}
 }
 

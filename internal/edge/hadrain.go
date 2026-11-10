@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -46,6 +47,11 @@ import (
 // carries its own mesh-key signature over the receiver, the method, the
 // path, the drain transaction, the timestamp and the body. The ordinary hop
 // signature binds only host and time (mesh.go), so it is not enough here.
+// A drain ask also carries a fresh nonce, and the answer is signed under
+// the mesh key over the receiver, the asker, the transaction, the phase,
+// the id, that nonce and the answer (haDrainAnswerMAC). The asker counts
+// nothing else as an acknowledgement: an older binary, or a tenant app
+// behind one, cannot sign, and an answer to another ask fails its nonce.
 //
 // This reader is member-blind (§24.3): it reads the asker's own file, by
 // its exact key, whatever its name shape, region or pool. A terminated
@@ -78,18 +84,25 @@ const (
 // hopDoorDomain makes.
 const haControlDomain = "carlos-ha-control\x00"
 
+// haDrainAnswerDomain separates the drain answer's MAC from the ask's and
+// every other mesh-key MAC.
+const haDrainAnswerDomain = "carlos-ha-drain-answer\x00"
+
 // The phases an ask names.
 const (
 	DrainPhaseDraining = "draining"
 	DrainPhaseDrained  = "drained"
 )
 
-// haDrainAsk is the ask's JSON body.
+// haDrainAsk is the ask's JSON body. Nonce is 16 fresh random bytes in
+// lower-case hex, chosen by the asker for this ask alone: the answer's MAC
+// covers it, so an answer to another ask cannot be replayed.
 type haDrainAsk struct {
 	From  string `json:"from"`
 	Txn   string `json:"txn"`
 	Phase string `json:"phase"`
 	ID    uint64 `json:"id"`
+	Nonce string `json:"nonce"`
 }
 
 // haDrainMarkView is a file's ha_drain object.
@@ -98,9 +111,54 @@ type haDrainMarkView struct {
 	ID  uint64 `json:"id"`
 }
 
-// haDrainAnswer is the receiver's answer.
+// haDrainAnswer is the receiver's answer: seen, and Sig, the hex MAC
+// (haDrainAnswerMAC) under the mesh key. Only a receiver that holds the
+// mesh key and runs this build can sign it, so an older binary, or a
+// tenant app behind one, cannot acknowledge (held floor capability
+// ruling, 2026-11-10). Seen is a pointer so an answer without it is
+// refused, never read as false or true.
 type haDrainAnswer struct {
-	Seen bool `json:"seen"`
+	Seen *bool  `json:"seen"`
+	Sig  string `json:"sig"`
+}
+
+// haDrainNonce is a valid ask nonce: 32 lower-case hex digits.
+func haDrainNonce(s string) bool {
+	if len(s) != 32 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// haDrainAnswerMAC is the answer's HMAC over the domain, the receiver
+// (answering) box, the asking box, the transaction, the phase, the
+// publication id, the ask's nonce and the answer.
+func haDrainAnswerMAC(key []byte, receiver string, ask haDrainAsk, seen bool) []byte {
+	mac := hmac.New(sha256.New, key)
+	for _, part := range []string{haDrainAnswerDomain, receiver, ask.From, ask.Txn, ask.Phase,
+		strconv.FormatUint(ask.ID, 10), ask.Nonce, strconv.FormatBool(seen)} {
+		mac.Write([]byte(part))
+		mac.Write([]byte("\n"))
+	}
+	return mac.Sum(nil)
+}
+
+// verifyHADrainAnswer checks an answer's MAC under either mirrored key, in
+// constant time.
+func verifyHADrainAnswer(current, next []byte, receiver string, ask haDrainAsk, seen bool, sig string) bool {
+	got, err := hex.DecodeString(sig)
+	if err != nil || len(got) != sha256.Size {
+		return false
+	}
+	if len(next) > 0 && hmac.Equal(got, haDrainAnswerMAC(next, receiver, ask, seen)) {
+		return true
+	}
+	return len(current) > 0 && hmac.Equal(got, haDrainAnswerMAC(current, receiver, ask, seen))
 }
 
 // haControlPath reports whether p, cleaned, is one of the reserved control
@@ -231,16 +289,17 @@ func (e *Edge) serveHAControl(w http.ResponseWriter, r *http.Request) {
 	}
 	var ask haDrainAsk
 	if json.Unmarshal(body, &ask) != nil || ask.Txn != txn || !haControlField(ask.From) || ask.From == e.box || ask.ID == 0 ||
-		(ask.Phase != DrainPhaseDraining && ask.Phase != DrainPhaseDrained) {
+		(ask.Phase != DrainPhaseDraining && ask.Phase != DrainPhaseDrained) || !haDrainNonce(ask.Nonce) {
 		refuseHAControl(w)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), haDrainRefreshTimeout)
 	defer cancel()
 	seen := m.drainSeen(ctx, ask)
+	sig := hex.EncodeToString(haDrainAnswerMAC(signingKey(current, next), e.box, ask, seen))
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-	json.NewEncoder(w).Encode(haDrainAnswer{Seen: seen})
+	json.NewEncoder(w).Encode(haDrainAnswer{Seen: &seen, Sig: sig})
 }
 
 // drainAcks is the receiver's memory of answered asks (R3.9). mu also
@@ -466,10 +525,28 @@ func (e *Edge) AskDrainSeen(ctx context.Context, peer, txn, phase string, id uin
 		return false, errors.New("ha-drain: no mesh key to sign with")
 	}
 	dial, host, err := m.controlTarget(peer, e.certs.Load())
+	if errors.Is(err, errNoControlFile) {
+		// A box on the verb's list that this fold has not read yet (it
+		// published after the last poll, or polls have failed): read the
+		// fold once now, as a receiver does for an ask, then try again.
+		// Still absent, or unreadable, the ask fails and names the box.
+		rctx, rcancel := context.WithTimeout(ctx, haDrainRefreshTimeout)
+		rerr := m.refreshHostsNow(rctx)
+		rcancel()
+		if rerr != nil {
+			return false, fmt.Errorf("%w (fold read: %v)", err, rerr)
+		}
+		dial, host, err = m.controlTarget(peer, e.certs.Load())
+	}
 	if err != nil {
 		return false, err
 	}
-	body, err := json.Marshal(haDrainAsk{From: e.box, Txn: txn, Phase: phase, ID: id})
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return false, fmt.Errorf("ha-drain: nonce: %w", err)
+	}
+	ask := haDrainAsk{From: e.box, Txn: txn, Phase: phase, ID: id, Nonce: hex.EncodeToString(nonce[:])}
+	body, err := json.Marshal(ask)
 	if err != nil {
 		return false, err
 	}
@@ -499,8 +576,17 @@ func (e *Edge) AskDrainSeen(ctx context.Context, peer, txn, phase string, id uin
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<10)).Decode(&ans); err != nil {
 		return false, fmt.Errorf("ha-drain: %s's answer: %w", peer, err)
 	}
-	return ans.Seen, nil
+	// An answer is an acknowledgement only when signed for this ask: an
+	// unsigned body, a bad MAC or another ask's answer fails closed.
+	current, next = m.meshKeys()
+	if ans.Seen == nil || !verifyHADrainAnswer(current, next, peer, ask, *ans.Seen, ans.Sig) {
+		return false, fmt.Errorf("ha-drain: %s's answer is not signed for this ask", peer)
+	}
+	return *ans.Seen, nil
 }
+
+// errNoControlFile is a peer with no edges file in this edge's fold.
+var errNoControlFile = errors.New("ha-drain: no edges file")
 
 // controlTarget is where a control request to peer goes: its dial address,
 // by the same rule a hop uses, and a name to ask for. Every edge serves
@@ -516,7 +602,7 @@ func (m *homeMap) controlTarget(peer string, certs *certMirror) (dial, host stri
 	snap := m.snapshot()
 	f, ok := snap.files[edgesPrefix+peer+".json"]
 	if !ok || f.Box != peer {
-		return "", "", fmt.Errorf("ha-drain: no edges file for %s", peer)
+		return "", "", fmt.Errorf("%w for %s", errNoControlFile, peer)
 	}
 	own, ownKnown := snap.files[edgesPrefix+m.self+".json"]
 	ownKnown = ownKnown && own.Box == m.self

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -36,14 +37,15 @@ func newHeldHarnessAt(t *testing.T, root string, members int, configure func(c *
 	h := newHarnessWith(t, root, members, func(c *Config) {
 		floor, prefix, bucket := "v0.35.0", "instances", "example-bucket"
 		c.HAFloor, c.DataPrefix, c.DataBucket = &floor, &prefix, &bucket
+		c.FixedBoxes = []string{"adi"}
 		if configure != nil {
 			configure(c)
 		}
 	})
 	f := h.f
 	f.version = "v0.35.0"
-	f.haTake = map[string]any{}
-	f.fixed = map[string]fixedEdges{"adi": {haTake: int64(1), age: 5 * time.Second}}
+	f.haTake, f.haHandover = map[string]any{}, map[string]any{}
+	f.fixed = map[string]fixedEdges{"adi": {haHandover: int64(1), age: 5 * time.Second}}
 	f.templateRelease = "v0.35.0"
 	f.pointers = map[string][]byte{"stable": floorFixture(t, "router-pointer-golden.json")}
 	f.held = newHeldFake(f)
@@ -1069,17 +1071,17 @@ func mustFloorRefused(t *testing.T, h *harness, reason string) {
 }
 
 func TestDepartFloorRefused(t *testing.T) {
-	t.Run("member without ha_take", func(t *testing.T) {
+	t.Run("member without ha_handover", func(t *testing.T) {
 		h := newHeldHarness(t, 2, nil)
-		h.f.haTake[ref(fakePeer)] = nil
+		h.f.haHandover[ref(fakePeer)] = nil
 		mustFloorRefused(t, h, Text("floor_box", "box", ref(fakePeer)))
 	})
-	t.Run("member with other ha_take", func(t *testing.T) {
+	t.Run("member with other ha_handover", func(t *testing.T) {
 		h := newHeldHarness(t, 2, nil)
-		h.f.haTake[ref(fakeIID)] = int64(2)
+		h.f.haHandover[ref(fakeIID)] = int64(2)
 		mustFloorRefused(t, h, Text("floor_box", "box", ref(fakeIID)))
 	})
-	t.Run("fixed forwarder without ha_take", func(t *testing.T) {
+	t.Run("fixed forwarder without ha_handover", func(t *testing.T) {
 		h := newHeldHarness(t, 2, nil)
 		h.f.fixed["adi"] = fixedEdges{age: 5 * time.Second}
 		mustFloorRefused(t, h, Text("floor_box", "box", "adi"))
@@ -1152,15 +1154,161 @@ func TestDepartFloorErrorRefusesWithoutDR4(t *testing.T) {
 }
 
 // test_stale_box_is_not_live, through a whole replace.
-func TestDepartStaleBoxIsNotLive(t *testing.T) {
+// The floor counts every present edges file whatever its age (held floor
+// capability ruling, 2026-11-10): an hours-old file that says
+// ha_handover: 1 is counted and met, and one without it is DR-4.
+func TestDepartCountsOldEdgesFiles(t *testing.T) {
 	h := newHeldHarness(t, 2, nil)
-	h.f.fixed["old"] = fixedEdges{age: 16 * time.Minute}
+	h.f.fixed["old"] = fixedEdges{haHandover: int64(1), age: 6 * time.Hour}
 	if err := h.depart("replace", heldTx); err != nil {
 		t.Fatal(err)
 	}
 	floor, _ := h.txJournal(heldTx).Last("floor", nil)
-	if h.f.states[fakeIID] != "Terminated" || containsValue(floor["live"], "old") {
+	if h.f.states[fakeIID] != "Terminated" || floor["rule"] != "drain" || !containsValue(floor["live"], "old") {
 		t.Fatalf("state %s floor %v", h.f.states[fakeIID], floor)
+	}
+	h = newHeldHarness(t, 2, nil)
+	h.f.fixed["old"] = fixedEdges{haTake: int64(1), age: 6 * time.Hour}
+	mustFloorRefused(t, h, Text("floor_box", "box", "old"))
+}
+
+// A declared fixed box whose first PUT failed has no file: the depart is
+// floor-refused, naming it, before any write.
+func TestDepartDeclaredFixedBoxWithoutAFile(t *testing.T) {
+	h := newHeldHarness(t, 2, nil)
+	delete(h.f.fixed, "adi")
+	mustFloorRefused(t, h, Text("floor_fixed_missing", "box", "adi"))
+}
+
+// The drain request names the floor's population, read once: every box
+// the floor row counted, the member excluded (held floor capability
+// ruling, 2026-11-10). An old file and a fixed box are on it like a peer.
+func TestDepartDrainNamesTheFloorPopulation(t *testing.T) {
+	h := newHeldHarness(t, 2, nil)
+	h.f.fixed["olden"] = fixedEdges{haHandover: int64(1), age: 6 * time.Hour}
+	if err := h.depart("replace", heldTx); err != nil {
+		t.Fatal(err)
+	}
+	j := h.txJournal(heldTx)
+	var peers any
+	for _, r := range j.Rows() {
+		if a, ok := r["args"].(map[string]any); ok && r["kind"] == "intent" && a["verb"] == "drain" {
+			peers = a["peers"]
+		}
+	}
+	if !sameValue(peers, []any{"adi", ref(fakePeer), "olden"}) {
+		t.Fatalf("drain peers %v, want the floor's live list without the member", peers)
+	}
+}
+
+// drainPeersFrom journals one floor row and builds the drain list from it,
+// as a resumed transaction would.
+func drainPeersFrom(t *testing.T, row map[string]any) ([]string, error) {
+	t.Helper()
+	h := newHeldHarness(t, 2, nil)
+	e := h.journaled()
+	e.header = Row{"iid": fakeIID, "identity": map[string]any{"box_ref": ref(fakeIID)}}
+	if _, err := e.event("floor", row); err != nil {
+		t.Fatal(err)
+	}
+	return e.drainPeers()
+}
+
+func markedFloor(live any, present bool) map[string]any {
+	row := map[string]any{"rule": "drain", "reasons": []any{}, "population": floorPopulation,
+		"ha_floor": "v0.35.0", "releases": map[string]any{}}
+	if present {
+		row["live"] = live
+	}
+	return row
+}
+
+// Astra r3 F3.2: the floor row's live list must be a present JSON array of
+// valid, distinct box references. Absent, null or another type, a bad
+// element and a duplicate each refuse; they never mean "no peers". The
+// empty list is an actual empty array, or one holding only the member.
+func TestDrainPeersNeedAStrictLiveList(t *testing.T) {
+	for name, c := range map[string]struct {
+		live    any
+		present bool
+	}{
+		"absent": {nil, false}, "null": {nil, true}, "string": {"adi", true}, "bool": {true, true},
+		"object": {map[string]any{"adi": true}, true}, "number": {int64(1), true},
+		"bad element": {[]any{"adi", "a b"}, true}, "non-string element": {[]any{"adi", int64(1)}, true},
+		"duplicate": {[]any{"adi", "adi"}, true}, "dash first": {[]any{"-adi"}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			peers, err := drainPeersFrom(t, markedFloor(c.live, c.present))
+			if refusalKey(err) != "floor_population" || peers != nil {
+				t.Fatalf("peers %v, %v; want floor_population", peers, err)
+			}
+		})
+	}
+	for name, live := range map[string][]any{"empty": {}, "only the member": {ref(fakeIID)}} {
+		if peers, err := drainPeersFrom(t, markedFloor(live, true)); err != nil || peers == nil || len(peers) != 0 {
+			t.Fatalf("%s: peers %#v, %v; want an empty list", name, peers, err)
+		}
+	}
+	peers, err := drainPeersFrom(t, markedFloor([]any{"adi", ref(fakeIID), ref(fakePeer)}, true))
+	if err != nil || !slices.Equal(peers, []string{"adi", ref(fakePeer)}) {
+		t.Fatalf("a marked row: %v, %v", peers, err)
+	}
+}
+
+// Astra r3 F3.1: a floor row without this build's population marker was
+// written by an older tool, whose live list kept only fresh files. It is
+// never the drain's population: drainPeers refuses it, whatever its live
+// list says.
+func TestDrainPeersRefuseALegacyFloor(t *testing.T) {
+	for name, pop := range map[string]any{"absent": nil, "other": "fresh-files", "number": int64(1)} {
+		row := markedFloor([]any{"adi", ref(fakePeer)}, true)
+		if pop == nil {
+			delete(row, "population")
+		} else {
+			row["population"] = pop
+		}
+		if peers, err := drainPeersFrom(t, row); refusalKey(err) != "floor_legacy" || peers != nil {
+			t.Fatalf("%s: peers %v, %v; want floor_legacy", name, peers, err)
+		}
+	}
+}
+
+// Astra r3 F3.1, end to end: the old verb writes its floor row (no
+// population marker, and a live list that skipped adi, whose file is six
+// hours old), then the process dies right after that durable row. The new
+// verb resumes the transaction: it refuses before any drain request, and
+// the journal holds no drain session intent.
+func TestDepartResumeOfALegacyFloorRefusesBeforeTheDrain(t *testing.T) {
+	h := newHeldHarness(t, 2, nil)
+	h.f.fixed["adi"] = fixedEdges{haTake: int64(1), haHandover: int64(1), age: 6 * time.Hour}
+	// The old Floor's row, exactly its keys: origin/main kept only files
+	// at most 15 minutes old, so adi is not in live.
+	h.beforeEvent = func(kind string, data map[string]any) {
+		if kind == "floor" {
+			delete(data, "population")
+			data["live"] = []any{ref(fakeIID), ref(fakePeer)}
+		}
+	}
+	h.afterEvent = func(kind string, _ Row) {
+		if kind == "floor" {
+			panic(fakeDeath{"after the floor"})
+		}
+	}
+	if !expectDeath(t, func() { h.depart("replace", heldTx) }) {
+		t.Fatal("no death after the floor row")
+	}
+	h.beforeEvent, h.afterEvent = nil, nil
+	err := h.resume()
+	if refusalKey(err) != "floor_legacy" {
+		t.Fatalf("resume: %v, want floor_legacy", err)
+	}
+	for _, r := range h.txJournal(heldTx).Rows() {
+		if a, ok := r["args"].(map[string]any); ok && r["kind"] == "intent" && a["verb"] == "drain" {
+			t.Fatalf("a drain session intent: %v", r)
+		}
+	}
+	if floor, _ := h.txJournal(heldTx).Last("floor", nil); floor["population"] != nil || containsValue(floor["live"], "adi") {
+		t.Fatalf("the legacy floor row was rewritten: %v", floor)
 	}
 }
 
@@ -1383,7 +1531,7 @@ func TestDrainedRollLockAfterPermitReturnsAndRevokes(t *testing.T) {
 // test_roll_below_floor_uses_dr4_and_says_so.
 func TestDrainedRollBelowFloorUsesDR4AndSaysSo(t *testing.T) {
 	h := newHeldHarness(t, 2, nil)
-	h.f.haTake[ref(fakePeer)] = nil
+	h.f.haHandover[ref(fakePeer)] = nil
 	if err := h.heldRoll(); err != nil {
 		t.Fatal(err)
 	}

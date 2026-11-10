@@ -12,8 +12,11 @@ var placeholderPattern = regexp.MustCompile(`\{([a-z_]+)\}`)
 // for every placeholder it names. A key whose text names a placeholder
 // Text cannot fill, or leaves a brace behind, fails here.
 func TestTextRendersEveryKey(t *testing.T) {
-	if len(text) != 139 {
-		t.Fatalf("text has %d keys, want the 139 approved", len(text))
+	// 139 approved, plus floor_fixed_missing, floor_fixed_boxes,
+	// floor_fixed_both, drain_peers_many, floor_legacy and floor_population
+	// (held floor capability, 2026-11-10), not yet copy-reviewed.
+	if len(text) != 145 {
+		t.Fatalf("text has %d keys, want the 139 approved plus 6", len(text))
 	}
 	for key, raw := range text {
 		var args []string

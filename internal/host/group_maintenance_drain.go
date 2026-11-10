@@ -118,7 +118,7 @@ func (cmd *groupMaintenanceCommand) runDrain(ctx context.Context, out io.Writer)
 func (cmd *groupMaintenanceCommand) moveUnderway(ctx context.Context, agent drainCaller) bool {
 	sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	r, err := agent(sctx, "status", "")
+	r, err := agent(sctx, "status", "", nil)
 	if err != nil || r.err() != nil || r.Status == nil {
 		return false
 	}
@@ -128,7 +128,7 @@ func (cmd *groupMaintenanceCommand) moveUnderway(ctx context.Context, agent drai
 
 // drainStep asks the agent for one step and returns its report.
 func (cmd *groupMaintenanceCommand) drainStep(ctx context.Context, agent drainCaller, step string) (*drainReport, error) {
-	r, err := agent(ctx, step, cmd.txn)
+	r, err := agent(ctx, step, cmd.txn, cmd.peers)
 	if err != nil {
 		return nil, err
 	}
@@ -158,7 +158,7 @@ func (cmd *groupMaintenanceCommand) runDrainCancel(ctx context.Context) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	r, callErr := cmd.agent()(ctx, "cancel", cmd.txn)
+	r, callErr := cmd.agent()(ctx, "cancel", cmd.txn, nil)
 	if callErr == nil {
 		callErr = r.err()
 	}
@@ -193,7 +193,7 @@ func (cmd *groupMaintenanceCommand) handoverStatus(ctx context.Context) (mainten
 	ds := maintenanceDrainStatus{State: "unknown"}
 	sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	r, err := cmd.agent()(sctx, "status", "")
+	r, err := cmd.agent()(sctx, "status", "", nil)
 	if err == nil {
 		err = r.err()
 	}

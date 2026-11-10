@@ -49,6 +49,32 @@ type BoxArgs struct {
 	SHA256      string
 	Transaction string
 	Permit      map[string]any
+	// Peers is drain's acknowledgement population (region HA §25.4 step
+	// 1): every box the floor counted, the member excluded, read once by
+	// the verb. drain refuses nil; an empty list is a floor that counted
+	// no other box.
+	Peers []string
+}
+
+// MaxDrainPeers bounds the boxes one drain request names (the member's
+// drain socket and the session command carry the list whole).
+const MaxDrainPeers = 256
+
+// drainPeersArg is drain's --peers argument for peers: references in the
+// edges-key grammar, comma separated, no duplicates, at most
+// MaxDrainPeers. Every character is shell-safe. ok is false otherwise.
+func drainPeersArg(peers []string) (string, bool) {
+	if peers == nil || len(peers) > MaxDrainPeers {
+		return "", false
+	}
+	seen := map[string]bool{}
+	for _, p := range peers {
+		if !boxRef.MatchString(p) || seen[p] {
+			return "", false
+		}
+		seen[p] = true
+	}
+	return "--peers=" + strings.Join(peers, ","), true
 }
 
 // Box runs one maintenance verb on a member. Run reports each Session
@@ -109,7 +135,11 @@ func RemoteCommand(verb string, a BoxArgs, nonce string) (string, error) {
 			command = fmt.Sprintf("/usr/bin/timeout --signal=TERM --kill-after=30s %ds %s system group-maintenance "+
 				"drain --cancel %s && %s system group-maintenance status", CancelBound, carlosBinary, tx, carlosBinary)
 		case "drain":
-			command = fmt.Sprintf("/usr/bin/timeout --signal=TERM --kill-after=30s %ds %s %s", DrainBound, command, tx)
+			peers, ok := drainPeersArg(a.Peers)
+			if !ok {
+				return "", Refusal{Key: "record"}
+			}
+			command = fmt.Sprintf("/usr/bin/timeout --signal=TERM --kill-after=30s %ds %s %s %s", DrainBound, command, peers, tx)
 		default:
 			command += " " + tx + status
 		}

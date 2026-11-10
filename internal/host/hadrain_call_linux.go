@@ -14,11 +14,11 @@ import (
 
 // execDrainCall is the production drainCaller: one child, run as the
 // agent's user, per call (hadrain_call.go).
-func execDrainCall(ctx context.Context, op, txn string) (drainCallResult, error) {
-	if !drainCallOp(op) {
+func execDrainCall(ctx context.Context, op, txn string, peers []string) (drainCallResult, error) {
+	if !drainCallOp(op) || (peers != nil && !validDrainPeers(peers)) {
 		return drainCallResult{}, errGroupMaintenance
 	}
-	cmd, err := drainCallExec(op, txn)
+	cmd, err := drainCallExec(op, txn, peers)
 	if err != nil {
 		return drainCallResult{}, err
 	}
@@ -28,11 +28,11 @@ func execDrainCall(ctx context.Context, op, txn string) (drainCallResult, error)
 // drainCallExec is the child's command: the pinned executable (fd 3, as
 // the registry child), the private command, op and transaction, an empty
 // environment, "/" as its directory, and no stdin.
-func drainCallExec(op, txn string) (*exec.Cmd, error) {
+func drainCallExec(op, txn string, peers []string) (*exec.Cmd, error) {
 	if registryExecutableError != nil {
 		return nil, registryExecutableError
 	}
-	cmd := exec.Command("/proc/self/fd/3", append([]string{drainCallCommand}, drainCallChildArgs(op, txn)...)...)
+	cmd := exec.Command("/proc/self/fd/3", append([]string{drainCallCommand}, drainCallChildArgs(op, txn, peers)...)...)
 	cmd.ExtraFiles = []*os.File{registryExecutable}
 	cmd.Env = []string{}
 	cmd.Dir = "/"

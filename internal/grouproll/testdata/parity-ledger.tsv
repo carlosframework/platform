@@ -199,10 +199,10 @@ held	CancelDrainTests.test_cancel_lifts_fence_after_failed_drain	ported	TestCanc
 held	CancelDrainTests.test_refused_cancel_keeps_fence	ported	TestCancelDrainRefusedKeepsFence	
 held	CancelDrainTests.test_cancel_proven_by_status	ported	TestCancelDrainProvenByStatus	
 held	CancelDrainTests.test_cancel_only_for_a_failed_drain_of_this_member	ported	TestCancelDrainOnlyForAFailedDrainOfThisMember	
-held	FloorTests.test_member_without_ha_take	ported	TestFloorMemberWithoutHATake TestDepartFloorRefused	
-held	FloorTests.test_member_with_other_ha_take	ported	TestFloorMemberWithOtherHATake TestDepartFloorRefused	
-held	FloorTests.test_fixed_forwarder_without_ha_take	ported	TestFloorFixedForwarderWithoutHATake TestDepartFloorRefused	
-held	FloorTests.test_stale_box_is_not_live	ported	TestFloorStaleEdgesFileIgnored TestDepartStaleBoxIsNotLive	
+held	FloorTests.test_member_without_ha_take	ported	TestFloorMemberWithoutHAHandover TestFloorIgnoresHATake TestDepartFloorRefused	ruling: ha_handover, not ha_take, is the floor's capability (held floor capability, agent manager 8a3d302, 2026-11-10)
+held	FloorTests.test_member_with_other_ha_take	ported	TestFloorMemberWithOtherHAHandover TestDepartFloorRefused	ruling: ha_handover, not ha_take, is the floor's capability (held floor capability, agent manager 8a3d302, 2026-11-10)
+held	FloorTests.test_fixed_forwarder_without_ha_take	ported	TestFloorFixedForwarderWithoutHAHandover TestDepartFloorRefused	ruling: ha_handover, not ha_take, is the floor's capability (held floor capability, agent manager 8a3d302, 2026-11-10)
+held	FloorTests.test_stale_box_is_not_live	does-not-apply		ruling: held floor capability (agent manager 8a3d302, 2026-11-10): the floor counts every present edges file whatever its age, so no file is skipped as stale (TestFloorCountsEveryEdgesFileWhateverItsAge, TestDepartCountsOldEdgesFiles)
 held	FloorTests.test_old_pinned_template	ported	TestFloorOldPinnedTemplate TestDepartFloorRefused	
 held	FloorTests.test_uncomparable_pinned_template_is_an_error	ported	TestFloorUncomparablePinnedTemplateIsAnError TestDepartFloorErrorRefusesWithoutDR4	
 held	FloorTests.test_no_floor_config	ported	TestFloorNoFloorConfig TestDepartFloorRefused	

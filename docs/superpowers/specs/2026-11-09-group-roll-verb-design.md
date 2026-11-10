@@ -109,7 +109,12 @@ flags-after-positionals trap of `cli-default-console-flagship` cannot arise.
 - **The config file is the script's config file.** The same JSON keys, the same
   validation (`validate_config`, `:506-545`, plus the `held-floor-sha-map`
   keys `release_public_key`, `release_channels`, `release_platform`), so one file
-  serves both tools during the overlap (§11). No key is added.
+  serves both tools during the overlap (§11). Two keys are added after the
+  overlap (held floor capability, 2026-11-10, region HA spec §25.9), which
+  the superseded script refuses: `fixed_boxes`, a list of the fixed box
+  references that may forward to a member, and `no_fixed_boxes`, a
+  boolean. The floor needs exactly one of a non-empty `fixed_boxes` and
+  `"no_fixed_boxes": true`; neither or both refuses the transaction.
 - **Exit codes and output** follow the script: 0 on success, 1 on a refusal with
   `Refused: <reason>` on stderr, phase lines `phase: detail` on stdout, the JSON
   drain summary line, and `status` printing the saved transaction as one JSON
@@ -192,7 +197,7 @@ with a `_other.go` sibling, per the cross-compile gate.
 | | Target health in each target group |
 | `Classify` (the script's `classify()`) and `TerminateDecision` (`terminate_decision()`) | Lower or raise minimum; raise desired (H4: never lower) |
 | Preflight shape rules, readiness, identity, permit and process checks over box status | Park a member: `EnterStandby` with decrement; unpark: `ExitStandby` |
-| The floor: edges files, `ha_take`, the pinned and the prepared release (§9) | Terminate a parked member without decrement |
+| The floor: every present edges file's `ha_handover` (no age test; region HA §25.9), the pinned and the prepared release (§9) | Terminate a parked member without decrement |
 | The drain, the H5 pre-action check, the lock sweep (S3-compatible reads of the data bucket) | Scaling activities for one member, classified enter, exit or terminate |
 | The depart watch and its reports | The lifecycle hook description; whether a member is online for sessions; whether an instance is gone |
 | The box-verb protocol: the framed remote command and parsing its output | Running one framed remote command on one member (Session Manager) |

@@ -156,3 +156,4 @@ plan14-root-reads-deploy-happy-path.tsv	a9ae6b238b6b2e177be1f9c7ae06ea0f24477e4e
 plan14-root-reads-held-move-speed.tsv	837f27a6b7b6ed272f8c68aca07650fa32cf3ec92ce28bf9d812a4282eeb0b58
 plan14-root-reads-litestream-quiet-802.tsv	6d3ea7fccce1a7f4bc507b6eb8d368ed0b62f83022504aa04c7684c72c93aa9a
 plan14-root-reads-group-roll-dr4-lock-refusal.tsv	6d3ea7fccce1a7f4bc507b6eb8d368ed0b62f83022504aa04c7684c72c93aa9a
+plan14-root-reads-held-floor-capability.tsv	b60c83f8ba4311222174284420b5327e92002882b4a1c6f291e74e69234c6f59

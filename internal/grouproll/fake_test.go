@@ -125,12 +125,14 @@ type fake struct {
 	// The floor's objects (held-floor-sha-map's HeldFake). haTake is
 	// each member box's ha_take by box ref when set (an absent ref
 	// publishes 1, a nil value publishes none); a nil map publishes no
-	// ha_take at all. fixed are boxes outside the group with an edges
-	// file; pointers are the router pointers' bytes by channel (an absent
-	// channel fails the GET).
-	haTake   map[string]any
-	fixed    map[string]fixedEdges
-	pointers map[string][]byte
+	// ha_take at all. haHandover is the same for ha_handover, the
+	// capability the floor counts. fixed are boxes outside the group with
+	// an edges file; pointers are the router pointers' bytes by channel (an
+	// absent channel fails the GET).
+	haTake     map[string]any
+	haHandover map[string]any
+	fixed      map[string]fixedEdges
+	pointers   map[string][]byte
 
 	// held is the planned handovers' provider and agent (the held
 	// branch's HeldFake); nil keeps the roll fake as it was.
@@ -144,11 +146,11 @@ type fake struct {
 	locks      map[string]any
 }
 
-// fixedEdges is a box outside the group: its ha_take (nil: none) and how
-// old its edges file's generation is.
+// fixedEdges is a box outside the group: its ha_take and ha_handover
+// (nil: none) and how old its edges file's generation is.
 type fixedEdges struct {
-	haTake any
-	age    time.Duration
+	haTake, haHandover any
+	age                time.Duration
 }
 
 // newFake is a group of n members (the script's Fake has two): the
@@ -660,6 +662,13 @@ func (f *fake) Run(ctx context.Context, iid, verb string, a BoxArgs, onSession f
 	if a.Permit != nil {
 		args["permit"] = a.Permit
 	}
+	if a.Peers != nil {
+		peers := make([]any, len(a.Peers))
+		for i, p := range a.Peers {
+			peers[i] = p
+		}
+		args["peers"] = peers
+	}
 	r, err := f.request("session", args, func() (any, error) {
 		if f.sessions != nil {
 			for _, id := range f.sessions(iid, verb) {
@@ -851,6 +860,9 @@ func (s fakeStore) Get(ctx context.Context, key string) ([]byte, string, error) 
 			if fx.haTake != nil {
 				e["ha_take"] = fx.haTake
 			}
+			if fx.haHandover != nil {
+				e["ha_handover"] = fx.haHandover
+			}
 			return e, nil
 		})
 		if err != nil {
@@ -902,6 +914,15 @@ func (s fakeStore) Get(ctx context.Context, key string) ([]byte, string, error) 
 			}
 			if take != nil {
 				e["ha_take"] = take
+			}
+		}
+		if f.haHandover != nil {
+			handover, set := f.haHandover[ref]
+			if !set {
+				handover = int64(1)
+			}
+			if handover != nil {
+				e["ha_handover"] = handover
 			}
 		}
 		if f.held != nil {

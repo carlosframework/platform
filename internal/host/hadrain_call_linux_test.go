@@ -43,19 +43,28 @@ func init() {
 // transaction; an empty environment, "/" and no stdin. It runs through the
 // registry child's start (no new privileges) and drops to carlos itself.
 func TestDrainCallCommand(t *testing.T) {
-	cmd, err := drainCallExec("move", "t1")
+	cmd, err := drainCallExec("move", "t1", []string{"adi", "g-0123456789abcdef0123"})
 	must(t, err)
-	if cmd.Path != "/proc/self/fd/3" || strings.Join(cmd.Args, " ") != "/proc/self/fd/3 __drain-call move t1" {
+	if cmd.Path != "/proc/self/fd/3" || strings.Join(cmd.Args, " ") != "/proc/self/fd/3 __drain-call move t1 --peers=adi,g-0123456789abcdef0123" {
 		t.Fatalf("command %q %q", cmd.Path, cmd.Args)
+	}
+	if cmd, _ = drainCallExec("withdraw", "t1", nil); strings.Join(cmd.Args[1:], " ") != "__drain-call withdraw t1" {
+		t.Fatalf("no list: %q", cmd.Args)
+	}
+	if cmd, _ = drainCallExec("withdraw", "t1", []string{}); strings.Join(cmd.Args[1:], " ") != "__drain-call withdraw t1 --peers=" {
+		t.Fatalf("empty list: %q", cmd.Args)
 	}
 	if cmd.Env == nil || len(cmd.Env) != 0 || cmd.Dir != "/" || cmd.Stdin != nil || len(cmd.ExtraFiles) != 1 || cmd.ExtraFiles[0] != registryExecutable {
 		t.Fatalf("env %q dir %q stdin %v extra %v", cmd.Env, cmd.Dir, cmd.Stdin, cmd.ExtraFiles)
 	}
-	if cmd, _ = drainCallExec("status", ""); strings.Join(cmd.Args[1:], " ") != "__drain-call status -" {
+	if cmd, _ = drainCallExec("status", "", nil); strings.Join(cmd.Args[1:], " ") != "__drain-call status -" {
 		t.Fatalf("status args %q", cmd.Args)
 	}
-	if _, err := execDrainCall(context.Background(), "stop", "t1"); err == nil {
+	if _, err := execDrainCall(context.Background(), "stop", "t1", nil); err == nil {
 		t.Fatal("an unknown op ran a child")
+	}
+	if _, err := execDrainCall(context.Background(), "withdraw", "t1", []string{"a", "a"}); err == nil {
+		t.Fatal("a duplicate peer ran a child")
 	}
 }
 
@@ -65,6 +74,13 @@ func TestDrainCallArgs(t *testing.T) {
 		op, txn string
 		bad     bool
 	}{
+		{[]string{"withdraw", "t1", "--peers=adi,g-0123456789abcdef0123"}, "withdraw", "t1", false},
+		{[]string{"move", "t1", "--peers="}, "move", "t1", false},
+		{[]string{"withdraw", "t1", "--peers=adi,adi"}, "", "", true},
+		{[]string{"withdraw", "t1", "--peers=a b"}, "", "", true},
+		{[]string{"withdraw", "t1", "--peers=,"}, "", "", true},
+		{[]string{"cancel", "t1", "--peers="}, "", "", true},
+		{[]string{"status", "-", "--peers="}, "", "", true},
 		{[]string{"withdraw", "t1"}, "withdraw", "t1", false},
 		{[]string{"move", "t1"}, "move", "t1", false},
 		{[]string{"cancel", "t1"}, "cancel", "t1", false},
@@ -76,7 +92,7 @@ func TestDrainCallArgs(t *testing.T) {
 		{[]string{"move"}, "", "", true},
 		{[]string{"move", "t1", "x"}, "", "", true},
 	} {
-		op, txn, err := drainCallArgs(tc.args)
+		op, txn, _, err := drainCallArgs(tc.args)
 		if (err != nil) != tc.bad || op != tc.op || txn != tc.txn {
 			t.Fatalf("%q: %q %q %v", tc.args, op, txn, err)
 		}
@@ -114,15 +130,15 @@ func TestDrainCallChildEndToEnd(t *testing.T) {
 	cmd, l := verbDrain(t, d)
 	d.fence = l.read
 	path := socketPathOf(t, cmd)
-	child := func(ctx context.Context, op, txn string) (drainCallResult, error) {
-		c, err := drainCallExec(op, txn)
+	child := func(ctx context.Context, op, txn string, peers []string) (drainCallResult, error) {
+		c, err := drainCallExec(op, txn, peers)
 		if err != nil {
 			return drainCallResult{}, err
 		}
 		c.Env = []string{"HADRAIN_CALL_TEST_SOCKET=" + path}
 		return runDrainCallChild(ctx, c)
 	}
-	r, err := child(context.Background(), "status", "")
+	r, err := child(context.Background(), "status", "", nil)
 	if err != nil || r.err() != nil || r.Status == nil || r.Status.Incarnation != agentIncarnation {
 		t.Fatalf("status through the child: %+v %v", r, err)
 	}
@@ -135,7 +151,7 @@ func TestDrainCallChildEndToEnd(t *testing.T) {
 		t.Fatal("the agent's own start gate is open after the withdrawal")
 	}
 	// A refusal comes back as the agent's answer, not a caller failure.
-	if r, err = child(context.Background(), "cancel", "t2"); err != nil || !strings.Contains(r.Error, errDrainOtherTxn.Error()) || r.AgentDown {
+	if r, err = child(context.Background(), "cancel", "t2", nil); err != nil || !strings.Contains(r.Error, errDrainOtherTxn.Error()) || r.AgentDown {
 		t.Fatalf("refused cancel: %+v %v", r, err)
 	}
 	if _, err = runDrainVerb(t, cmd, "drain-cancel", "t1"); err != nil || l.read().Present || marks.startsClosed() {
@@ -143,13 +159,13 @@ func TestDrainCallChildEndToEnd(t *testing.T) {
 	}
 	// No agent: agent_down.
 	other := filepath.Join(filepath.Dir(path), "none.sock")
-	c, _ := drainCallExec("status", "")
+	c, _ := drainCallExec("status", "", nil)
 	c.Env = []string{"HADRAIN_CALL_TEST_SOCKET=" + other}
 	if r, err = runDrainCallChild(context.Background(), c); err != nil || !r.AgentDown {
 		t.Fatalf("no agent: %+v %v", r, err)
 	}
 	// A child that fails or is killed is a caller error, not an answer.
-	c, _ = drainCallExec("status", "")
+	c, _ = drainCallExec("status", "", nil)
 	c.Env = []string{"HADRAIN_CALL_TEST_SOCKET=" + path}
 	c.Args = []string{c.Args[0], drainCallCommand, "status", "t1"}
 	if _, err = runDrainCallChild(context.Background(), c); err == nil {
@@ -157,7 +173,7 @@ func TestDrainCallChildEndToEnd(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	c, _ = drainCallExec("status", "")
+	c, _ = drainCallExec("status", "", nil)
 	c.Env = []string{"HADRAIN_CALL_TEST_SOCKET=" + path}
 	if _, err = runDrainCallChild(ctx, c); err == nil {
 		t.Fatal("a cancelled call answered")
@@ -170,7 +186,7 @@ func TestDrainCallChildRefusesWithoutDrop(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("as root the child would drop to carlos")
 	}
-	c, err := drainCallExec("status", "")
+	c, err := drainCallExec("status", "", nil)
 	must(t, err)
 	out := &cappedBuffer{max: 4096}
 	errOut := &cappedBuffer{max: 4096}

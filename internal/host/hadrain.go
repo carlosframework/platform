@@ -98,7 +98,7 @@ type drainActivator interface {
 // drainEdge is the edge's half (internal/edge hadrain.go, hatake.go,
 // hadrainconns.go).
 type drainEdge interface {
-	DrainAckPeers(now time.Time) []string
+	DrainAckPeers() []string
 	AskDrainSeen(ctx context.Context, peer, txn, phase string, id uint64) (bool, error)
 	PeerTakes(ref string) bool
 	PeerDraining(ref string) bool
@@ -202,7 +202,10 @@ type drainDriver struct {
 }
 
 type drainRun struct {
-	step   string
+	step string
+	// peers is the step's acknowledgement population as the verb passed
+	// it (§25.4 step 1).
+	peers  []string
 	cancel context.CancelFunc
 	done   chan struct{}
 }
@@ -212,6 +215,7 @@ var (
 	errDrainNoFence  = errors.New("the start fence for this transaction is not installed")
 	errDrainStep     = errors.New("withdraw must succeed before move")
 	errDrainUnknown  = errors.New("unknown drain step")
+	errDrainNoPeers  = errors.New("the drain request names no acknowledgement peers; the operator's tool is older than this agent")
 	errDrainCancel   = errors.New("the drain is being cancelled")
 )
 
@@ -222,12 +226,19 @@ func newDrainDriver(act drainActivator, e drainEdge, marks drainMarks, fence fun
 // start runs step for txn, or joins the same step already running, and
 // returns its completion and report. A finished move that succeeded is
 // answered again as it was.
-func (d *drainDriver) start(txn, step string) (<-chan struct{}, error) {
+func (d *drainDriver) start(txn, step string, peers []string) (<-chan struct{}, error) {
 	if !groupTransactionID.MatchString(txn) {
 		return nil, errGroupMaintenance
 	}
 	if step != "withdraw" && step != "move" {
 		return nil, errDrainUnknown
+	}
+	// The verb's list is the acknowledgement population, read once from
+	// its listing of control/edges/ (held floor capability ruling,
+	// 2026-11-10). Without it nothing runs: no move is made on this box's
+	// own fold alone.
+	if !validDrainPeers(peers) {
+		return nil, errDrainNoPeers
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -272,7 +283,7 @@ func (d *drainDriver) start(txn, step string) (<-chan struct{}, error) {
 	}
 	d.txn = txn
 	ctx, cancel := context.WithDeadline(context.Background(), d.deadline)
-	r := &drainRun{step: step, cancel: cancel, done: make(chan struct{})}
+	r := &drainRun{step: step, peers: append([]string{}, peers...), cancel: cancel, done: make(chan struct{})}
 	rep := &drainReport{V: 1, Transaction: txn, Incarnation: agentIncarnation, Step: step, Result: "running", StartedAt: now,
 		Reasons: []string{}, Acked: []string{}, Moved: []drainMoved{}, Released: []drainLeft{}, Unclean: []string{}, Left: []drainLeft{}}
 	d.run, d.report = r, rep
@@ -281,9 +292,9 @@ func (d *drainDriver) start(txn, step string) (<-chan struct{}, error) {
 		defer cancel()
 		var reasons []string
 		if step == "withdraw" {
-			reasons = d.withdraw(ctx, txn, rep)
+			reasons = d.withdraw(ctx, txn, rep, r.peers)
 		} else {
-			reasons = d.move(ctx, txn, rep)
+			reasons = d.move(ctx, txn, rep, r.peers)
 		}
 		if ctx.Err() == context.DeadlineExceeded {
 			reasons = append(reasons, "the drain deadline passed")
@@ -399,17 +410,23 @@ func (d *drainDriver) note(f func()) {
 }
 
 // withdraw is step 1: the drain state published and acknowledged.
-func (d *drainDriver) withdraw(ctx context.Context, txn string, rep *drainReport) []string {
+func (d *drainDriver) withdraw(ctx context.Context, txn string, rep *drainReport, listed []string) []string {
 	if err := d.marks.begin(txn); err != nil {
 		return []string{err.Error()}
 	}
-	return d.publishAndAck(ctx, txn, edge.DrainPhaseDraining, rep)
+	return d.publishAndAck(ctx, txn, edge.DrainPhaseDraining, rep, listed)
 }
 
 // publishAndAck waits for the wanted drain state to be published, then
-// asks every live box until each has seen it: every 5 s, failing after 2
-// minutes.
-func (d *drainDriver) publishAndAck(ctx context.Context, txn, phase string, rep *drainReport) []string {
+// asks every box on listed, the verb's population (§25.4 step 1), until
+// each has given a signed answer that it has seen it: every 5 s, failing
+// after 2 minutes, naming each box that did not. The edge's fold may only
+// add boxes, never remove one: a box in the fold that the list lacks (one
+// that published after the verb's listing) is asked too, re-read each
+// round. The fold's completeness is never evidence (held floor capability
+// ruling, 2026-11-10: one population, read once, by the party that
+// decides).
+func (d *drainDriver) publishAndAck(ctx context.Context, txn, phase string, rep *drainReport, listed []string) []string {
 	pctx, cancel := context.WithTimeout(ctx, drainPublishTimeout)
 	mark, err := d.marks.waitPublished(pctx)
 	cancel()
@@ -418,7 +435,13 @@ func (d *drainDriver) publishAndAck(ctx context.Context, txn, phase string, rep 
 	}
 	actx, acancel := context.WithTimeout(ctx, drainAckBound)
 	defer acancel()
-	peers := d.edge.DrainAckPeers(d.now())
+	tick := time.NewTicker(drainAckEvery)
+	defer tick.Stop()
+	peers := append([]string{}, listed...)
+	known := make(map[string]bool, len(peers))
+	for _, p := range peers {
+		known[p] = true
+	}
 	// Only this goroutine reads or writes seen and why; the askers send
 	// their answers back on a channel.
 	seen := map[string]bool{}
@@ -428,9 +451,13 @@ func (d *drainDriver) publishAndAck(ctx context.Context, txn, phase string, rep 
 		ok   bool
 		err  error
 	}
-	tick := time.NewTicker(drainAckEvery)
-	defer tick.Stop()
 	for {
+		for _, p := range d.edge.DrainAckPeers() {
+			if !known[p] {
+				known[p] = true
+				peers = append(peers, p)
+			}
+		}
 		var pending []string
 		for _, p := range peers {
 			if !seen[p] {
@@ -438,6 +465,7 @@ func (d *drainDriver) publishAndAck(ctx context.Context, txn, phase string, rep 
 			}
 		}
 		if len(pending) == 0 {
+			sort.Strings(peers)
 			d.note(func() { rep.Acked = append([]string(nil), peers...) })
 			return nil
 		}
@@ -490,8 +518,8 @@ func allSeen(peers []string, seen map[string]bool) bool {
 // move is steps 2 to 5, then the transaction's release audit and the
 // hold statistics, both read after the connection barrier has joined
 // every request (so every held request's outcome is counted).
-func (d *drainDriver) move(ctx context.Context, txn string, rep *drainReport) []string {
-	reasons := d.moveSteps(ctx, txn, rep)
+func (d *drainDriver) move(ctx context.Context, txn string, rep *drainReport, listed []string) []string {
+	reasons := d.moveSteps(ctx, txn, rep, listed)
 	reasons = append(reasons, d.auditReleases(rep)...)
 	d.note(func() {
 		st := d.act.DrainHoldStatsNow()
@@ -545,7 +573,7 @@ func (d *drainDriver) auditReleases(rep *drainReport) []string {
 }
 
 // moveSteps is steps 2 to 5.
-func (d *drainDriver) moveSteps(ctx context.Context, txn string, rep *drainReport) []string {
+func (d *drainDriver) moveSteps(ctx context.Context, txn string, rep *drainReport, listed []string) []string {
 	fence := func() bool {
 		f := d.fence()
 		return f.Present && f.Err == nil && f.Transaction == txn
@@ -607,7 +635,7 @@ func (d *drainDriver) moveSteps(ctx context.Context, txn string, rep *drainRepor
 	if err := d.marks.setDrained(); err != nil {
 		return []string{err.Error()}
 	}
-	if r := d.publishAndAck(ctx, txn, edge.DrainPhaseDrained, rep); len(r) > 0 {
+	if r := d.publishAndAck(ctx, txn, edge.DrainPhaseDrained, rep, listed); len(r) > 0 {
 		return r
 	}
 	d.act.EndDrainMoves()

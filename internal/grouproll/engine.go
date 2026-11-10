@@ -353,6 +353,13 @@ func (e *Engine) box(ctx context.Context, iid, verb string, a BoxArgs) (BoxResul
 	if a.Permit != nil {
 		args["permit"] = a.Permit
 	}
+	if a.Peers != nil {
+		peers := make([]any, len(a.Peers))
+		for i, p := range a.Peers {
+			peers[i] = p
+		}
+		args["peers"] = peers
+	}
 	var res BoxResult
 	_, err := e.call(ctx, "session", args, time.Time{}, func(ctx context.Context, onSession func(string)) (any, error) {
 		r, err := e.b.Run(ctx, iid, verb, a, onSession)

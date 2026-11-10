@@ -327,7 +327,7 @@ func TestEdgesFileRawWireBodyMatchesSchema(t *testing.T) {
 		t.Fatalf("generation %q is not RFC3339: %v", probe.Generation, err)
 	}
 
-	want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"named_pools":[],"burst_notices":true,"capabilities":["names-2"],"moves_protocol":0,"seeds_protocol":0,"addrs":null,"generation":"` +
+	want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"named_pools":[],"burst_notices":true,"ha_handover":1,"capabilities":["names-2"],"moves_protocol":0,"seeds_protocol":0,"addrs":null,"generation":"` +
 		probe.Generation + `","hosts":{"app.example.com":{"role":"home","platform":false}}}`
 	if string(got) != want {
 		t.Fatalf("raw wire body =\n%s\nwant\n%s", got, want)
@@ -370,7 +370,7 @@ func TestEdgesFileRawWireBodyRegionField(t *testing.T) {
 			t.Fatal(err)
 		}
 		gen := genOf(t, got)
-		want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"named_pools":[],"burst_notices":true,"capabilities":["names-2"],"moves_protocol":0,"seeds_protocol":0,"addrs":null,"generation":"` +
+		want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"named_pools":[],"burst_notices":true,"ha_handover":1,"capabilities":["names-2"],"moves_protocol":0,"seeds_protocol":0,"addrs":null,"generation":"` +
 			gen + `","hosts":{"app.example.com":{"role":"home","platform":false}}}`
 		if string(got) != want {
 			t.Fatalf("raw wire body (region unset) =\n%s\nwant\n%s", got, want)
@@ -389,7 +389,7 @@ func TestEdgesFileRawWireBodyRegionField(t *testing.T) {
 			t.Fatal(err)
 		}
 		gen := genOf(t, got)
-		want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","region":"eu-west-1","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"named_pools":[],"burst_notices":true,"capabilities":["names-2"],"moves_protocol":0,"seeds_protocol":0,"addrs":null,"generation":"` +
+		want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","region":"eu-west-1","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"named_pools":[],"burst_notices":true,"ha_handover":1,"capabilities":["names-2"],"moves_protocol":0,"seeds_protocol":0,"addrs":null,"generation":"` +
 			gen + `","hosts":{"app.example.com":{"role":"home","platform":false}}}`
 		if string(got) != want {
 			t.Fatalf("raw wire body (region set) =\n%s\nwant\n%s", got, want)
@@ -943,7 +943,7 @@ func TestEdgesFileRawWireBodyPlacementField(t *testing.T) {
 	if err := json.Unmarshal(got, &probe); err != nil {
 		t.Fatal(err)
 	}
-	want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","region":"eu-west-2","placement":"uk","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"named_pools":[],"burst_notices":true,"capabilities":["names-2"],"moves_protocol":0,"seeds_protocol":0,"addrs":null,"generation":"` +
+	want := `{"v":1,"box":"quiet-harbour","eip":"203.0.113.10","region":"eu-west-2","placement":"uk","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"named_pools":[],"burst_notices":true,"ha_handover":1,"capabilities":["names-2"],"moves_protocol":0,"seeds_protocol":0,"addrs":null,"generation":"` +
 		probe.Generation + `","hosts":{"app.example.com":{"role":"home","platform":false}}}`
 	if string(got) != want {
 		t.Fatalf("raw wire body (placement set) =\n%s\nwant\n%s", got, want)
@@ -1467,7 +1467,9 @@ func TestEdgesFileAdvertisesBurstNotices(t *testing.T) {
 
 // An HA box says ha_take: 1 (region HA §25.7): its edge answers take
 // requests itself, and a draining box sends takes only to a file that says
-// so. Every other box's file is unchanged: no ha_take key at all.
+// so. Every other box's file has no ha_take key at all. Every box, HA or
+// not, says ha_handover: 1 (§25.9): the binary understands held requests,
+// which is what the group roll's floor counts.
 func TestEdgesFileAdvertisesHATake(t *testing.T) {
 	for name, tc := range map[string]struct {
 		caps []string
@@ -1495,6 +1497,10 @@ func TestEdgesFileAdvertisesHATake(t *testing.T) {
 			got, ok := raw["ha_take"]
 			if tc.want == "" && ok || tc.want != "" && string(got) != tc.want {
 				t.Fatalf("ha_take = %q (present %v) in %s, want %q", got, ok, body, tc.want)
+			}
+			// ha_handover is the binary's, whatever the box's capabilities.
+			if got := string(raw["ha_handover"]); got != "1" {
+				t.Fatalf("ha_handover = %q in %s, want 1", got, body)
 			}
 		})
 	}
@@ -1820,7 +1826,7 @@ func TestEdgesFileAddrsEmptyAndUnreadable(t *testing.T) {
 		}
 		return strings.Replace(string(body), probe.Generation, "GEN", 1)
 	}
-	const head = `{"v":1,"box":"%s","eip":"203.0.113.10","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"named_pools":[],"burst_notices":true,"capabilities":["names-2"],"moves_protocol":0,"seeds_protocol":0,`
+	const head = `{"v":1,"box":"%s","eip":"203.0.113.10","hibernation_configured":false,"serves_shared_pool":false,"accepts_inbound":false,"named_pools":[],"burst_notices":true,"ha_handover":1,"capabilities":["names-2"],"moves_protocol":0,"seeds_protocol":0,`
 	const tail = `,"generation":"GEN","hosts":{"app.example.com":{"role":"home","platform":false}}}`
 
 	r := &addrsReader{}

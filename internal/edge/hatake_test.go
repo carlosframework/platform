@@ -209,15 +209,18 @@ func TestTakeAnswersWithoutAHolder(t *testing.T) {
 }
 
 // A peer whose file does not say ha_take: 1 is never sent a take: on an
-// older box the path would reach a tenant's app.
+// older box the path would reach a tenant's app. ha_handover: 1 alone (a
+// box that understands held requests but is not HA, §25.9) is not a take
+// capability either.
 func TestTakeOnlyToAPeerThatSaysSo(t *testing.T) {
-	for name, v := range map[string]any{"absent": nil, "0": 0, "2": 2, "a string": "1", "true": true} {
+	for name, fields := range map[string]map[string]any{"absent": nil, "0": {"ha_take": 0}, "2": {"ha_take": 2},
+		"a string": {"ha_take": "1"}, "true": {"ha_take": true}, "ha_handover alone": {"ha_handover": 1}} {
 		t.Run(name, func(t *testing.T) {
 			s := newTakeScene(t)
-			if v == nil {
+			if fields == nil {
 				delete(s.extra, "betty")
 			} else {
-				s.extra["betty"] = map[string]any{"ha_take": v}
+				s.extra["betty"] = fields
 			}
 			s.file(t, s.betty, drainGen0.Add(time.Second), notDrain)
 			s.sync(t)

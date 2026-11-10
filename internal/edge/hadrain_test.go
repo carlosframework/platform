@@ -3,11 +3,15 @@ package edge
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,6 +35,8 @@ type drainStore struct {
 	lists int
 	gets  int
 	fail  bool
+	// failList and failGet fail only that half.
+	failList, failGet bool
 }
 
 func (d *drainStore) List(ctx context.Context, prefix string) ([]string, error) {
@@ -38,7 +44,7 @@ func (d *drainStore) List(ctx context.Context, prefix string) ([]string, error) 
 	defer d.mu.Unlock()
 	if prefix == edgesPrefix {
 		d.lists++
-		if d.fail {
+		if d.fail || d.failList {
 			return nil, errors.New("SlowDown: please reduce your request rate")
 		}
 	}
@@ -49,7 +55,7 @@ func (d *drainStore) Get(ctx context.Context, key string) ([]byte, string, error
 	d.mu.Lock()
 	if strings.HasPrefix(key, edgesPrefix) {
 		d.gets++
-		if d.fail {
+		if d.fail || d.failGet {
 			d.mu.Unlock()
 			return nil, "", errors.New("SlowDown: please reduce your request rate")
 		}
@@ -78,8 +84,18 @@ type drainBox struct {
 	// door counts requests reaching this box's 443; app counts those its
 	// app saw, by path.
 	door atomic.Int64
-	mu   sync.Mutex
-	app  []string
+	// old makes the box run a binary from before held requests: nothing
+	// answers the control paths (404), whatever its stored file says.
+	old atomic.Bool
+	// tenant is what an old binary's tenant app answers on the control
+	// path (200, this body) instead of a 404, when set.
+	tenant string
+	// replay makes the box answer every control request with the first
+	// answer its edge gave.
+	replay   bool
+	replayed []byte
+	mu       sync.Mutex
+	app      []string
 }
 
 func (x *drainBox) edge() *Edge { return x.be.live.Load().edge }
@@ -137,6 +153,31 @@ func (s *drainScene) addWith(t *testing.T, box, ip, host, region string, act Act
 	x.be = be
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		x.door.Add(1)
+		if x.old.Load() && haControlPath(r.URL.Path) {
+			if x.tenant != "" {
+				w.Header().Set("Content-Type", "application/json")
+				io.WriteString(w, x.tenant)
+				return
+			}
+			http.NotFound(w, r)
+			return
+		}
+		if x.replay && haControlPath(r.URL.Path) {
+			x.mu.Lock()
+			saved := x.replayed
+			x.mu.Unlock()
+			if saved == nil {
+				rec := httptest.NewRecorder()
+				be.live.Load().edge.ServeHTTP(rec, r)
+				saved = rec.Body.Bytes()
+				x.mu.Lock()
+				x.replayed = saved
+				x.mu.Unlock()
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Write(saved)
+			return
+		}
 		be.live.Load().edge.ServeHTTP(w, r)
 	}))
 	srv.Listener.Close()
@@ -565,7 +606,7 @@ func TestHADrainRefusesForgery(t *testing.T) {
 	s.file(t, b, drainGen0, notDrain)
 	s.sync(t)
 	now := time.Now()
-	body := []byte(`{"from":"annie","txn":"txn-1","phase":"draining","id":101}`)
+	body := []byte(`{"from":"annie","txn":"txn-1","phase":"draining","id":101,"nonce":"00112233445566778899aabbccddeeff"}`)
 	good := func() (string, string, []byte) {
 		return signHAControl(s.key, "betty", http.MethodPost, HADrainPath, "txn-1", now, body), "txn-1", body
 	}
@@ -587,10 +628,14 @@ func TestHADrainRefusesForgery(t *testing.T) {
 	}
 	other := []byte("0123456789abcdef0123456789abcdef")
 	big := bytes.Repeat([]byte("x"), haControlMaxBody+1)
-	for name, tc := range map[string]struct {
+	type req = struct {
 		method, auth, txn string
 		body              []byte
-	}{
+	}
+	signed := func(b []byte) req {
+		return req{http.MethodPost, signHAControl(s.key, "betty", http.MethodPost, HADrainPath, "txn-1", now, b), "txn-1", b}
+	}
+	for name, tc := range map[string]req{
 		"no auth":        {http.MethodPost, "", txn, body},
 		"no txn":         {http.MethodPost, auth, "", body},
 		"other txn":      {http.MethodPost, auth, "txn-2", body},
@@ -602,6 +647,9 @@ func TestHADrainRefusesForgery(t *testing.T) {
 		"tampered body":  {http.MethodPost, auth, txn, bytes.Replace(body, []byte("annie"), []byte("betty"), 1)},
 		"hop signature":  {http.MethodPost, signHop(s.key, "blog.example.com", now), txn, body},
 		"oversized":      {http.MethodPost, signHAControl(s.key, "betty", http.MethodPost, HADrainPath, "txn-1", now, big), txn, big},
+		"no nonce":       signed(bytes.Replace(body, []byte(`,"nonce":"00112233445566778899aabbccddeeff"`), nil, 1)),
+		"short nonce":    signed(bytes.Replace(body, []byte(`"00112233445566778899aabbccddeeff"`), []byte(`"0011"`), 1)),
+		"upper nonce":    signed(bytes.Replace(body, []byte(`"00112233445566778899aabbccddeeff"`), []byte(`"00112233445566778899AABBCCDDEEFF"`), 1)),
 	} {
 		if w := post(tc.method, tc.auth, tc.txn, tc.body); w.Code != http.StatusNotFound || w.Body.Len() != 0 {
 			t.Errorf("%s: answered %d %q, want a bare 404", name, w.Code, w.Body.String())
@@ -701,5 +749,218 @@ func TestHAControlSignatureBindsEachPart(t *testing.T) {
 		if ok {
 			t.Errorf("a signature verified with another %s", name)
 		}
+	}
+}
+
+// oldSchemaFile is an edges file as a writer from before ha_handover
+// decodes it: the field is not in its struct.
+type oldSchemaFile struct {
+	V          int            `json:"v"`
+	Box        string         `json:"box"`
+	EIP        string         `json:"eip"`
+	Region     string         `json:"region"`
+	Generation string         `json:"generation"`
+	Hosts      map[string]any `json:"hosts"`
+}
+
+// oldWriterPass is an older writer's restart against x's stored file, the
+// shape of seedEdgesFileGate then the pass's write gate: it seeds its gate
+// by decoding the stored object into its own struct (dropping
+// ha_handover), builds the same file from its unchanged state, and skips
+// the PUT when the two match. It reports whether it wrote.
+func (s *drainScene) oldWriterPass(t *testing.T, x *drainBox) bool {
+	t.Helper()
+	stored, _, err := release.NewDirStore(s.bucket).Get(context.Background(), edgesPrefix+x.box+".json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seed oldSchemaFile
+	if err := json.Unmarshal(stored, &seed); err != nil {
+		t.Fatal(err)
+	}
+	seed.Generation = ""
+	gate, _ := json.Marshal(seed)
+	next, _ := json.Marshal(oldSchemaFile{V: 1, Box: x.box, EIP: x.ip, Region: x.region,
+		Hosts: map[string]any{x.host: map[string]any{"role": "home"}}})
+	if string(gate) == string(next) {
+		return false
+	}
+	putJSON(t, s.seed, edgesPrefix+x.box+".json", string(next))
+	return true
+}
+
+// The withdrawal's acknowledgement is the proof the floor's file cannot be
+// (held floor capability ruling, 2026-11-10). Every box with a file is
+// asked, whatever the file's age:
+//   - a box rolled back to a binary from before held requests keeps the
+//     newer binary's capable file (its writer drops the field it does not
+//     know and skips the PUT), but cannot answer: the ask fails, naming it;
+//   - a quiet live box whose file is hours old answers, so the drain can
+//     go on;
+//   - a dead box's capable leftover file is asked and cannot answer.
+func TestHADrainAckEveryFiledBox(t *testing.T) {
+	s := newDrainScene(t)
+	s.extra = map[string]map[string]any{"olden": {"ha_handover": 1}, "gone": {"ha_handover": 1}, "quiet": {"ha_handover": 1}}
+	a := s.add(t, "annie", "127.0.0.11", "shop.example.com", "eu-west-1")
+	olden := s.add(t, "olden", "127.0.0.12", "blog.example.com", "eu-west-1")
+	quiet := s.add(t, "quiet", "127.0.0.13", "news.example.com", "us-east-1")
+	old := time.Now().Add(-6 * time.Hour)
+	s.file(t, a, drainGen0, notDrain)
+	s.file(t, olden, old, notDrain)
+	s.file(t, quiet, old, notDrain)
+	// gone: a terminated box's leftover file, nothing listening.
+	gone := &drainBox{box: "gone", ip: "127.0.0.14", host: "gone.example.com", region: "eu-west-1"}
+	s.file(t, gone, old, notDrain)
+	s.sync(t)
+
+	olden.old.Store(true)
+	if s.oldWriterPass(t, olden) {
+		t.Fatal("the old writer wrote: an unchanged restart skips the PUT")
+	}
+	stored, _, err := release.NewDirStore(s.bucket).Get(context.Background(), edgesPrefix+"olden.json")
+	if err != nil || !strings.Contains(string(stored), `"ha_handover":1`) {
+		t.Fatalf("the rolled-back box's stored file lost the capability: %s %v", stored, err)
+	}
+
+	if peers, want := a.edge().DrainAckPeers(), []string{"gone", "olden", "quiet"}; !slices.Equal(peers, want) {
+		t.Fatalf("peers %v; want %v", peers, want)
+	}
+	s.file(t, a, drainGen0.Add(time.Minute), draining1)
+	if seen, err := askDrain1(a, "quiet"); err != nil || !seen {
+		t.Fatalf("the quiet live box: seen=%v err=%v, want seen", seen, err)
+	}
+	if seen, err := askDrain1(a, "olden"); err == nil || seen || !strings.Contains(err.Error(), "olden answered 404") {
+		t.Fatalf("the rolled-back box: seen=%v err=%v, want its 404 named", seen, err)
+	}
+	if seen, err := askDrain1(a, "gone"); err == nil || seen || !strings.Contains(err.Error(), "gone") {
+		t.Fatalf("the dead box: seen=%v err=%v, want a failed ask naming it", seen, err)
+	}
+}
+
+// The answer's wire shape, pinned: {"seen":<bool>,"sig":"<hex HMAC>"} with
+// the HMAC-SHA256 under the mesh key over the answer domain, the receiver,
+// the asker, the transaction, the phase, the id, the nonce and the answer,
+// each followed by a newline.
+func TestHADrainAnswerWireShape(t *testing.T) {
+	s := newDrainScene(t)
+	a := s.add(t, "annie", "127.0.0.11", "shop.example.com", "eu-west-1")
+	b := s.add(t, "betty", "127.0.0.12", "blog.example.com", "eu-west-1")
+	s.file(t, a, drainGen0, draining1)
+	s.file(t, b, drainGen0, notDrain)
+	s.sync(t)
+	nonce := "00112233445566778899aabbccddeeff"
+	body := []byte(`{"from":"annie","txn":"txn-1","phase":"draining","id":101,"nonce":"` + nonce + `"}`)
+	r := httptest.NewRequest(http.MethodPost, "http://blog.example.com"+HADrainPath, bytes.NewReader(body))
+	r.Header.Set(haControlAuthHeader, signHAControl(s.key, "betty", http.MethodPost, HADrainPath, "txn-1", time.Now(), body))
+	r.Header.Set(haControlTxnHeader, "txn-1")
+	w := httptest.NewRecorder()
+	b.edge().ServeHTTP(w, r)
+	mac := hmac.New(sha256.New, s.key)
+	io.WriteString(mac, "carlos-ha-drain-answer\x00\nbetty\nannie\ntxn-1\ndraining\n101\n"+nonce+"\ntrue\n")
+	want := `{"seen":true,"sig":"` + hex.EncodeToString(mac.Sum(nil)) + `"}` + "\n"
+	if w.Code != http.StatusOK || w.Body.String() != want {
+		t.Fatalf("answer %d %q, want %q", w.Code, w.Body.String(), want)
+	}
+}
+
+// The asker takes only an answer signed for its own ask (held floor
+// capability ruling, 2026-11-10). A tenant app behind an old binary that
+// answers {"seen":true}, an unsigned or wrongly signed body, and another
+// ask's answer replayed (its nonce differs) are each not acknowledged. A
+// correct signed answer is.
+func TestHADrainAnswerMustBeSignedForTheAsk(t *testing.T) {
+	s := newDrainScene(t)
+	a := s.add(t, "annie", "127.0.0.11", "shop.example.com", "eu-west-1")
+	s.add(t, "betty", "127.0.0.12", "blog.example.com", "eu-west-1")
+	old := s.add(t, "olden", "127.0.0.13", "news.example.com", "eu-west-1")
+	rep := s.add(t, "rerun", "127.0.0.14", "shop2.example.com", "eu-west-1")
+	for _, x := range s.boxes {
+		s.file(t, x, drainGen0, notDrain)
+	}
+	s.sync(t)
+	s.file(t, a, drainGen0.Add(time.Minute), draining1)
+	if seen, err := askDrain1(a, "betty"); err != nil || !seen {
+		t.Fatalf("a signed answer: seen=%v err=%v", seen, err)
+	}
+	old.old.Store(true)
+	for _, body := range []string{
+		`{"seen":true}`,
+		`{"seen":true,"sig":""}`,
+		`{"seen":true,"sig":"` + strings.Repeat("00", 32) + `"}`,
+		`{"sig":"` + strings.Repeat("00", 32) + `"}`,
+		`<!doctype html><html>an app</html>`,
+	} {
+		old.tenant = body
+		if seen, err := askDrain1(a, "olden"); err == nil || seen {
+			t.Fatalf("tenant answer %s: seen=%v err=%v, want refused", body, seen, err)
+		}
+	}
+	rep.replay = true
+	if seen, err := askDrain1(a, "rerun"); err != nil || !seen {
+		t.Fatalf("the first, recorded answer: seen=%v err=%v", seen, err)
+	}
+	if seen, err := askDrain1(a, "rerun"); err == nil || seen || !strings.Contains(err.Error(), "not signed for this ask") {
+		t.Fatalf("a replayed answer: seen=%v err=%v, want refused", seen, err)
+	}
+}
+
+// Astra r2 F2.1: the member's fold is a last-good map. After a failed
+// LIST, a LIST whose every GET fails, or with no poll since olden first
+// published, the fold does not hold olden. So the fold cannot be the
+// population: the verb's list is, and the member asks every box on it. An
+// ask for a box the fold lacks reads the fold once; if olden still cannot
+// be read, the ask fails naming it. Once the store answers again, within
+// the same bound, olden is read and answers (the recovery case).
+func TestHADrainAckListedBoxTheFoldLacks(t *testing.T) {
+	for _, tc := range []string{"failed LIST", "every GET fails", "no poll since"} {
+		t.Run(tc, func(t *testing.T) {
+			s := newDrainScene(t)
+			a := s.add(t, "annie", "127.0.0.11", "shop.example.com", "eu-west-1")
+			olden := s.add(t, "olden", "127.0.0.12", "blog.example.com", "eu-west-1")
+			s.file(t, a, drainGen0, notDrain)
+			// annie's fold is read before olden publishes.
+			if err := a.be.mirror.Refresh(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			refreshHomeMap(t, a.be.homes)
+			s.file(t, olden, drainGen0, notDrain)
+			if err := olden.be.mirror.Refresh(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			refreshHomeMap(t, olden.be.homes)
+			s.key, _ = a.be.homes.meshKeys()
+			s.file(t, a, drainGen0.Add(time.Minute), draining1)
+			switch tc {
+			case "failed LIST":
+				a.store.mu.Lock()
+				a.store.failList = true
+				a.store.mu.Unlock()
+			case "every GET fails":
+				a.store.mu.Lock()
+				a.store.failGet = true
+				a.store.mu.Unlock()
+			}
+			if tc != "no poll since" {
+				// A poll runs and fails: the fold keeps its last-good map.
+				if err := a.be.homes.Refresh(context.Background()); err == nil {
+					t.Fatal("the failing poll succeeded")
+				}
+			}
+			if slices.Contains(a.edge().DrainAckPeers(), "olden") {
+				t.Fatal("the fold already holds olden: the case is vacuous")
+			}
+			if tc != "no poll since" {
+				if seen, err := askDrain1(a, "olden"); err == nil || seen || !strings.Contains(err.Error(), "olden") {
+					t.Fatalf("a listed box the fold cannot read: seen=%v err=%v, want a failed ask naming it", seen, err)
+				}
+				a.store.mu.Lock()
+				a.store.failList, a.store.failGet = false, false
+				a.store.mu.Unlock()
+			}
+			// The ask reads the fold once and olden answers.
+			if seen, err := askDrain1(a, "olden"); err != nil || !seen {
+				t.Fatalf("recovery: seen=%v err=%v", seen, err)
+			}
+		})
 	}
 }

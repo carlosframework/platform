@@ -12,25 +12,41 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
-// DrainAckPeers' liveness for an edges file (script :258): a generation
-// at most 15 minutes old and at most 60 s ahead.
-const (
-	edgesMaxAge = 15 * time.Minute
-	edgesSkew   = 60 * time.Second
-)
-
 // The release mapping's defaults (script release_for_sha).
 var (
 	defaultReleaseChannels = []string{"stable"}
 	defaultReleasePlatform = "linux-arm64"
 )
 
+// floorPopulation marks a floor row whose live list is this build's
+// population: every edges file in the listing, whatever its age (Astra r3
+// F3.1). An older tool's row has no marker and kept only fresh files, so
+// drainPeers never builds a drain list from it.
+const floorPopulation = "all-files-v1"
+
 // Floor is the script's Operator.floor (held-floor-sha-map; region HA
 // spec §25.9, group roll verb spec §9): which rule a departure or a roll
-// takes. "drain" when every live box publishes ha_take: 1 and the release
-// the transaction leaves running is at or above ha_floor; "dr4" when a
+// takes. "drain" when every box with an edges file publishes
+// ha_handover: 1, every declared fixed box has one, and the release the
+// transaction leaves running is at or above ha_floor; "dr4" when a
 // definite finding says otherwise. kind is "replace", "remove" or "roll";
 // version is the release the member prepared (roll only).
+//
+// The floor counts every edges file in the deployment's control/edges/
+// listing, whatever its age (§25.9; held floor capability ruling,
+// 2026-11-10): an age test hid quiet live boxes, since a box that is not
+// HA publishes only on change, hours apart. The file is a hint, not proof:
+// a start does not always republish it (an older writer drops ha_handover
+// from its gate and skips the PUT), so a box rolled back below the floor
+// can keep a capable file. A present file without the capability is DR-4,
+// naming the box. Every present file, capable or not, must also be
+// acknowledged at drain time (§25.4 step 1, Edge.DrainAckPeers), or the
+// drain fails before any move. Every box in the config's fixed_boxes
+// must have a file, or it is DR-4 naming the box: a fixed box can serve
+// with no file. The config must declare a non-empty fixed_boxes or
+// no_fixed_boxes true, not both; anything else is a floor error. ha_take is
+// not read here: it says a box answers takes (region HA), which only take
+// candidates need. The journaled live list is the boxes counted.
 //
 // A floor that cannot be read (an unreadable edges file or listing, a
 // template release that cannot be compared, a SHA-256 that cannot be
@@ -52,15 +68,28 @@ func (e *Engine) Floor(ctx context.Context, kind, version string) (rule string, 
 	} else {
 		floor := *e.c.HAFloor
 		err := func() error {
+			// The fixed-box declaration is explicit: a non-empty list, or
+			// no_fixed_boxes true, never both and never neither. Silence
+			// is never read as "no fixed boxes": an unlisted forwarder
+			// with no file would be invisible.
+			none := e.c.NoFixedBoxes != nil && *e.c.NoFixedBoxes
+			switch {
+			case len(e.c.FixedBoxes) > 0 && none:
+				errs = append(errs, Text("floor_fixed_both"))
+			case len(e.c.FixedBoxes) == 0 && !none:
+				errs = append(errs, Text("floor_fixed_boxes"))
+			}
 			keys, err := e.edgesList(ctx)
 			if err != nil {
 				return err
 			}
+			filed := map[string]bool{}
 			for _, key := range keys {
 				m := EdgesKey.FindStringSubmatch(key)
 				if m == nil {
 					continue
 				}
+				filed[m[1]] = true
 				v, err := e.edgesKey(ctx, key)
 				if err != nil {
 					if !refusalOrUncertain(err) {
@@ -70,19 +99,19 @@ func (e *Engine) Floor(ctx context.Context, kind, version string) (rule string, 
 					continue
 				}
 				edges, _ := v.(map[string]any)
-				generation, err := instant(edges["generation"])
-				if err != nil {
-					continue
-				}
-				// DrainAckPeers' liveness: a file outside it is not a live box.
-				if age := e.clock().Sub(generation); age < -edgesSkew || age > edgesMaxAge {
-					continue
-				}
+				// Every present file counts, with no age test.
 				live = append(live, m[1])
-				// type(take) is int and take == 1: the decoder keeps 1.0 and 1e0
-				// as json.Number and true as bool, so only the integer 1 counts.
-				if take, ok := edges["ha_take"].(int64); !ok || take != 1 {
+				// Only the integer 1 counts: the decoder keeps 1.0 and 1e0 as
+				// json.Number and true as bool.
+				if handover, ok := edges["ha_handover"].(int64); !ok || handover != 1 {
 					reasons = append(reasons, Text("floor_box", "box", m[1]))
+				}
+			}
+			// A declared fixed box with no file may still serve and
+			// forward (its first PUT failed): DR-4, naming it.
+			for _, box := range e.c.FixedBoxes {
+				if !filed[box] {
+					reasons = append(reasons, Text("floor_fixed_missing", "box", box))
 				}
 			}
 			if kind == "replace" {
@@ -158,7 +187,7 @@ func (e *Engine) Floor(ctx context.Context, kind, version string) (rule string, 
 	if len(reasons) > 0 {
 		rule = "dr4"
 	}
-	if _, err := e.event("floor", map[string]any{"rule": rule, "reasons": reasons, "live": live,
+	if _, err := e.event("floor", map[string]any{"rule": rule, "reasons": reasons, "live": live, "population": floorPopulation,
 		"ha_floor": haFloor, "releases": releases}); err != nil {
 		return "", err
 	}

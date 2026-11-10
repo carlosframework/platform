@@ -32,7 +32,60 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"regexp"
+	"strings"
 )
+
+// maxDrainPeers bounds the boxes one drain request names (the verb's
+// grouproll.MaxDrainPeers).
+const maxDrainPeers = 256
+
+// drainPeerRef is a box reference as an edges key names it.
+var drainPeerRef = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+
+// validDrainPeers is whether peers is a drain request's acknowledgement
+// population (region HA §25.4 step 1): present (never nil), at most
+// maxDrainPeers references in the edges-key grammar, no duplicates. An
+// empty list is valid: the verb's floor counted no other box.
+func validDrainPeers(peers []string) bool {
+	if peers == nil || len(peers) > maxDrainPeers {
+		return false
+	}
+	seen := make(map[string]bool, len(peers))
+	for _, p := range peers {
+		if !drainPeerRef.MatchString(p) || seen[p] {
+			return false
+		}
+		seen[p] = true
+	}
+	return true
+}
+
+// drainPeersFlag is the --peers=<a,b,...> argument the verb passes to drain
+// and root passes to the child; "--peers=" is the empty list.
+const drainPeersFlag = "--peers="
+
+// parseDrainPeersFlag reads a --peers= argument; ok is false for anything
+// that is not one, or whose list is not valid.
+func parseDrainPeersFlag(arg string) ([]string, bool) {
+	list, ok := strings.CutPrefix(arg, drainPeersFlag)
+	if !ok {
+		return nil, false
+	}
+	peers := []string{}
+	if list != "" {
+		peers = strings.Split(list, ",")
+	}
+	if !validDrainPeers(peers) {
+		return nil, false
+	}
+	return peers, true
+}
+
+// drainPeersArg is peers as a --peers= argument.
+func drainPeersArg(peers []string) string {
+	return drainPeersFlag + strings.Join(peers, ",")
+}
 
 // drainCallCommand is the child's private entry point, before CLI dispatch.
 const drainCallCommand = "__drain-call"
@@ -65,10 +118,12 @@ func (r drainCallResult) err() error {
 }
 
 // drainCaller makes one call of the agent's drain socket: op is withdraw,
-// move, cancel or status. A transport failure of the caller itself (the
+// move, cancel or status. peers is withdraw's and move's acknowledgement
+// population as the verb passed it, nil when it passed none (the agent
+// then refuses the step). A transport failure of the caller itself (the
 // child did not run or answered nothing usable) is the error; the agent's
 // answer, a refusal included, is the result.
-type drainCaller func(ctx context.Context, op, txn string) (drainCallResult, error)
+type drainCaller func(ctx context.Context, op, txn string, peers []string) (drainCallResult, error)
 
 // drainCallOp is whether op is a call the child makes.
 func drainCallOp(op string) bool {
@@ -78,12 +133,12 @@ func drainCallOp(op string) bool {
 // socketDrainCall is the call itself over c: the child's body, and the
 // in-process caller tests use.
 func socketDrainCall(c *drainClient) drainCaller {
-	return func(ctx context.Context, op, txn string) (drainCallResult, error) {
+	return func(ctx context.Context, op, txn string, peers []string) (drainCallResult, error) {
 		r := drainCallResult{V: 1}
 		var err error
 		switch op {
 		case "withdraw", "move":
-			r.Report, err = c.step(ctx, op, txn)
+			r.Report, err = c.step(ctx, op, txn, peers)
 		case "cancel":
 			err = c.cancel(ctx, txn)
 		case "status":
@@ -103,34 +158,44 @@ func socketDrainCall(c *drainClient) drainCaller {
 }
 
 // drainCallArgs reads the child's arguments: an op and a transaction ("-"
-// for status).
-func drainCallArgs(args []string) (op, txn string, err error) {
-	if len(args) != 2 || !drainCallOp(args[0]) {
-		return "", "", errGroupMaintenance
+// for status), then for withdraw and move a --peers= list when root was
+// given one (peers nil when not).
+func drainCallArgs(args []string) (op, txn string, peers []string, err error) {
+	if (len(args) != 2 && len(args) != 3) || !drainCallOp(args[0]) {
+		return "", "", nil, errGroupMaintenance
 	}
 	op, txn = args[0], args[1]
+	if len(args) == 3 {
+		var ok bool
+		if op != "withdraw" && op != "move" {
+			return "", "", nil, errGroupMaintenance
+		}
+		if peers, ok = parseDrainPeersFlag(args[2]); !ok {
+			return "", "", nil, errGroupMaintenance
+		}
+	}
 	if op == "status" {
 		if txn != "-" {
-			return "", "", errGroupMaintenance
+			return "", "", nil, errGroupMaintenance
 		}
-		return op, "", nil
+		return op, "", nil, nil
 	}
 	if !groupTransactionID.MatchString(txn) || txn[0] == '-' {
-		return "", "", errGroupMaintenance
+		return "", "", nil, errGroupMaintenance
 	}
-	return op, txn, nil
+	return op, txn, peers, nil
 }
 
 // runDrainCallBody is the child after its privileges are dropped: one call
 // over the socket at path, its answer printed as one JSON line.
 func runDrainCallBody(ctx context.Context, args []string, path string, out io.Writer) error {
-	op, txn, err := drainCallArgs(args)
+	op, txn, peers, err := drainCallArgs(args)
 	if err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(ctx, haDrainCallBound)
 	defer cancel()
-	r, err := socketDrainCall(newDrainClient(path))(ctx, op, txn)
+	r, err := socketDrainCall(newDrainClient(path))(ctx, op, txn, peers)
 	if err != nil {
 		return err
 	}
@@ -138,10 +203,14 @@ func runDrainCallBody(ctx context.Context, args []string, path string, out io.Wr
 }
 
 // drainCallChildArgs is the child's argument list after the command: the
-// transaction is "-" for status.
-func drainCallChildArgs(op, txn string) []string {
+// transaction is "-" for status; withdraw and move add --peers= when root
+// was given a list.
+func drainCallChildArgs(op, txn string, peers []string) []string {
 	if op == "status" {
 		txn = "-"
+	}
+	if peers != nil && (op == "withdraw" || op == "move") {
+		return []string{op, txn, drainPeersArg(peers)}
 	}
 	return []string{op, txn}
 }

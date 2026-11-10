@@ -80,22 +80,24 @@ func floorPointer(current map[string]any, channel string, extra map[string]any) 
 }
 
 // newFloorHarness is HeldBase.setUp: ha_floor v0.35.0 with a data bucket
-// and prefix, every live box publishing ha_take 1 (the members and the
-// fixed box adi), the template pinned at v0.35.0, and the golden pointer
-// in the stable channel. withKey adds the golden release_public_key
+// and prefix, the fixed box adi declared in fixed_boxes, every box publishing ha_handover 1 (the members, which also
+// publish ha_take 1, and the fixed box adi, which is not HA and publishes
+// no ha_take), the template pinned at v0.35.0, and the golden pointer in
+// the stable channel. withKey adds the golden release_public_key
 // (ReleaseMapTests).
 func newFloorHarness(t *testing.T, withKey bool) *harness {
 	t.Helper()
 	h := newHarness(t, 2)
 	floor, prefix, bucket := "v0.35.0", "instances", "example-bucket"
 	h.c.HAFloor, h.c.DataPrefix, h.c.DataBucket = &floor, &prefix, &bucket
+	h.c.FixedBoxes = []string{"adi"}
 	if withKey {
 		pub := strings.TrimSpace(string(floorFixture(t, "router-pointer-golden.pub")))
 		h.c.ReleasePublicKey = &pub
 	}
 	h.f.c = h.c
-	h.f.haTake = map[string]any{}
-	h.f.fixed = map[string]fixedEdges{"adi": {haTake: int64(1), age: 5 * time.Second}}
+	h.f.haTake, h.f.haHandover = map[string]any{}, map[string]any{}
+	h.f.fixed = map[string]fixedEdges{"adi": {haHandover: int64(1), age: 5 * time.Second}}
 	h.f.templateRelease = "v0.35.0"
 	h.f.pointers = map[string][]byte{"stable": floorFixture(t, "router-pointer-golden.json")}
 	return h
@@ -247,18 +249,39 @@ func TestFloorMetDrains(t *testing.T) {
 	}
 }
 
-func TestFloorMemberWithoutHATake(t *testing.T) {
+func TestFloorMemberWithoutHAHandover(t *testing.T) {
 	h := newFloorHarness(t, false)
-	h.f.haTake[ref(fakePeer)] = nil
+	h.f.haHandover[ref(fakePeer)] = nil
 	h.refused(t, h.floor("replace", ""), Text("floor_box", "box", ref(fakePeer)))
+	// ha_take is not the floor's capability: a member that says ha_take: 1
+	// and no ha_handover is still below the floor.
+	if h.f.haTake[ref(fakePeer)] != nil {
+		t.Fatal("the peer's ha_take was overridden")
+	}
 }
 
-// The script's test is `type(take) is int and take == 1`: only the JSON
-// integer 1 is the floor value. 1.0 and 1e0 are floats to json.loads, and
-// True is a bool, so each is a DR-4 reason, never a refusal; the edges_key
-// row journals 1.0 and 1e0 as 1 (the journal's float ruling) while the
-// floor reads the raw token the decoder kept as a json.Number.
-func TestFloorMemberWithOtherHATake(t *testing.T) {
+// The floor counts ha_handover, not ha_take: no box needs ha_take for the
+// floor, so a floor met with no ha_take anywhere drains.
+func TestFloorIgnoresHATake(t *testing.T) {
+	h := newFloorHarness(t, false)
+	h.f.haTake = nil
+	row := h.drained(t, h.floor("replace", ""))
+	if !sameValue(row["live"], []any{"adi", ref(fakeIID), ref(fakePeer)}) {
+		t.Fatalf("live = %v", row["live"])
+	}
+	// A fixed box that is not HA publishes ha_handover and no ha_take.
+	h = newFloorHarness(t, false)
+	h.f.fixed["tito"] = fixedEdges{haHandover: int64(1), age: time.Minute}
+	h.drained(t, h.floor("replace", ""))
+}
+
+// Only the JSON integer 1 is the floor value (the script's `type(take) is
+// int and take == 1`, now read from ha_handover). 1.0 and 1e0 are floats
+// to json.loads, and True is a bool, so each is a DR-4 reason, never a
+// refusal; the edges_key row journals 1.0 and 1e0 as 1 (the journal's
+// float ruling) while the floor reads the raw token the decoder kept as a
+// json.Number.
+func TestFloorMemberWithOtherHAHandover(t *testing.T) {
 	for _, c := range []struct {
 		take any
 		raw  string
@@ -268,7 +291,7 @@ func TestFloorMemberWithOtherHATake(t *testing.T) {
 	} {
 		t.Run(c.raw, func(t *testing.T) {
 			h := newFloorHarness(t, false)
-			h.f.haTake[ref(fakeIID)] = c.take
+			h.f.haHandover[ref(fakeIID)] = c.take
 			r := h.floor("replace", "")
 			if c.raw == "1" {
 				h.drained(t, r)
@@ -278,8 +301,8 @@ func TestFloorMemberWithOtherHATake(t *testing.T) {
 			if c.raw == "1.0" || c.raw == "1e0" {
 				for _, row := range r.e.j.Rows() {
 					res, _ := row["result"].(map[string]any)
-					if row["kind"] == "response" && res["box"] == ref(fakeIID) && res["ha_take"] != int64(1) {
-						t.Fatalf("journaled ha_take = %#v, want 1", res["ha_take"])
+					if row["kind"] == "response" && res["box"] == ref(fakeIID) && res["ha_handover"] != int64(1) {
+						t.Fatalf("journaled ha_handover = %#v, want 1", res["ha_handover"])
 					}
 				}
 			}
@@ -287,45 +310,121 @@ func TestFloorMemberWithOtherHATake(t *testing.T) {
 	}
 }
 
-func TestFloorFixedForwarderWithoutHATake(t *testing.T) {
+func TestFloorFixedForwarderWithoutHAHandover(t *testing.T) {
 	h := newFloorHarness(t, false)
 	h.f.fixed["adi"] = fixedEdges{age: 5 * time.Second}
 	h.refused(t, h.floor("replace", ""), Text("floor_box", "box", "adi"))
+	// ha_take does not stand in for it.
+	h = newFloorHarness(t, false)
+	h.f.fixed["adi"] = fixedEdges{haTake: int64(1), age: 5 * time.Second}
+	h.refused(t, h.floor("replace", ""), Text("floor_box", "box", "adi"))
 }
 
-// test_stale_box_is_not_live: an edges file outside DrainAckPeers'
-// liveness (older than 15 minutes, more than 60 s ahead, or with no
-// readable generation) is not a live box, so its ha_take does not count.
-func TestFloorStaleEdgesFileIgnored(t *testing.T) {
-	for name, age := range map[string]time.Duration{"old": 16 * time.Minute, "ahead": -61 * time.Second} {
+// The floor counts every edges file present in the listing, whatever its
+// age (held floor capability ruling, 2026-11-10): a box that publishes
+// only on change may be hours quiet and still forward. An old file that
+// says ha_handover: 1 is counted and met; one without it, of any age, is
+// a DR-4 reason naming the box. A file ahead of the clock, or with no
+// readable generation, is counted the same way.
+func TestFloorCountsEveryEdgesFileWhateverItsAge(t *testing.T) {
+	ages := map[string]time.Duration{"old": 6 * time.Hour, "week": 7 * 24 * time.Hour,
+		"just-past": 16 * time.Minute, "ahead": -2 * time.Hour, "fresh": time.Second}
+	for name, age := range ages {
+		t.Run(name, func(t *testing.T) {
+			h := newFloorHarness(t, false)
+			h.f.fixed[name] = fixedEdges{haHandover: int64(1), age: age}
+			row := h.drained(t, h.floor("replace", ""))
+			if !containsValue(row["live"], name) {
+				t.Fatalf("%s is not counted: %v", name, row["live"])
+			}
+			h = newFloorHarness(t, false)
+			h.f.fixed[name] = fixedEdges{haTake: int64(1), age: age}
+			r := h.floor("replace", "")
+			h.refused(t, r, Text("floor_box", "box", name))
+			if !containsValue(r.row(t, "floor")["live"], name) {
+				t.Fatalf("%s is not counted: %v", name, r.row(t, "floor")["live"])
+			}
+		})
+	}
+	// No readable generation: counted by its capability, not an error.
+	for _, handover := range []any{int64(1), nil} {
 		h := newFloorHarness(t, false)
-		h.f.fixed[name] = fixedEdges{age: age}
-		row := h.drained(t, h.floor("replace", ""))
-		if containsValue(row["live"], name) {
-			t.Fatalf("%s is live: %v", name, row["live"])
+		h.f.fixed["nogen"] = fixedEdges{haHandover: handover}
+		h.f.wrap = func(op string, args map[string]any, r any, err error) (any, error) {
+			if op == "edges" && args["box_ref"] == "nogen" {
+				r.(map[string]any)["generation"] = "yesterday"
+			}
+			return r, err
+		}
+		r := h.floor("replace", "")
+		if handover == nil {
+			h.refused(t, r, Text("floor_box", "box", "nogen"))
+		} else {
+			h.drained(t, r)
+		}
+		if !containsValue(r.row(t, "floor")["live"], "nogen") {
+			t.Fatalf("nogen is not counted: %v", r.row(t, "floor")["live"])
 		}
 	}
-	// The bounds themselves are live.
+}
+
+// A declared fixed box with no edges file is DR-4, naming it (Astra r1
+// F1.2): a fixed box whose first PUT fails can serve and forward with no
+// file, so the listing alone cannot prove every forwarder was counted.
+func TestFloorDeclaredFixedBoxWithoutAFile(t *testing.T) {
 	h := newFloorHarness(t, false)
-	h.f.fixed["edge-old"] = fixedEdges{haTake: int64(1), age: 15 * time.Minute}
-	h.f.fixed["edge-ahead"] = fixedEdges{haTake: int64(1), age: -60 * time.Second}
-	row := h.drained(t, h.floor("replace", ""))
-	if !containsValue(row["live"], "edge-old") || !containsValue(row["live"], "edge-ahead") {
-		t.Fatalf("live = %v", row["live"])
+	h.c.FixedBoxes = []string{"adi", "tito"}
+	r := h.floor("replace", "")
+	h.refused(t, r, Text("floor_fixed_missing", "box", "tito"))
+	if containsValue(r.row(t, "floor")["live"], "tito") {
+		t.Fatalf("tito counted: %v", r.row(t, "floor")["live"])
 	}
-	// No readable generation: skipped, not an error.
+	// adi's first PUT failed: its file was never written.
 	h = newFloorHarness(t, false)
-	h.f.fixed["nogen"] = fixedEdges{}
-	h.f.wrap = func(op string, args map[string]any, r any, err error) (any, error) {
-		if op == "edges" && args["box_ref"] == "nogen" {
-			r.(map[string]any)["generation"] = "yesterday"
-		}
-		return r, err
+	delete(h.f.fixed, "adi")
+	h.refused(t, h.floor("replace", ""), Text("floor_fixed_missing", "box", "adi"))
+	// A file present for a box not declared still counts by its capability.
+	h = newFloorHarness(t, false)
+	h.f.fixed["other"] = fixedEdges{age: time.Minute}
+	h.refused(t, h.floor("replace", ""), Text("floor_box", "box", "other"))
+}
+
+// The fixed-box declaration must be explicit: a non-empty fixed_boxes, or
+// no_fixed_boxes true, never both and never neither. Anything else is a
+// floor error, never read as "no fixed boxes".
+func TestFloorFixedBoxesDeclaration(t *testing.T) {
+	yes, no := true, false
+	for _, c := range []struct {
+		name  string
+		boxes []string
+		none  *bool
+		err   string // "" drains
+	}{
+		{"list", []string{"adi"}, nil, ""},
+		{"list, none false", []string{"adi"}, &no, ""},
+		{"none true, list absent", nil, &yes, ""},
+		{"none true, list empty", []string{}, &yes, ""},
+		{"both", []string{"adi"}, &yes, "floor_fixed_both"},
+		{"neither", nil, nil, "floor_fixed_boxes"},
+		{"list empty", []string{}, nil, "floor_fixed_boxes"},
+		{"none false, list absent", nil, &no, "floor_fixed_boxes"},
+		{"none false, list empty", []string{}, &no, "floor_fixed_boxes"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newFloorHarness(t, false)
+			h.c.FixedBoxes, h.c.NoFixedBoxes = c.boxes, c.none
+			if c.err == "" {
+				h.drained(t, h.floor("replace", ""))
+				return
+			}
+			h.floorError(t, h.floor("replace", ""), Text(c.err))
+		})
 	}
-	row = h.drained(t, h.floor("replace", ""))
-	if containsValue(row["live"], "nogen") {
-		t.Fatalf("live = %v", row["live"])
-	}
+	// no_fixed_boxes true does not excuse a present file: adi still counts.
+	h := newFloorHarness(t, false)
+	h.c.FixedBoxes, h.c.NoFixedBoxes = nil, &yes
+	h.f.fixed["adi"] = fixedEdges{age: time.Minute}
+	h.refused(t, h.floor("replace", ""), Text("floor_box", "box", "adi"))
 }
 
 func TestFloorOldPinnedTemplate(t *testing.T) {

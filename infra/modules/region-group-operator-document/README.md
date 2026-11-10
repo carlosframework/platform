@@ -59,7 +59,7 @@ printf %s B64 | base64 -d | /opt/carlos/carlos system group-maintenance permit &
 /opt/carlos/carlos system group-maintenance revoke
 /usr/bin/timeout --signal=TERM --kill-after=30s 900s /opt/carlos/carlos system group-maintenance apply
 /usr/bin/timeout --signal=TERM --kill-after=30s 900s /opt/carlos/carlos system group-maintenance rollback
-/usr/bin/timeout --signal=TERM --kill-after=30s 3600s /opt/carlos/carlos system group-maintenance drain TX
+/usr/bin/timeout --signal=TERM --kill-after=30s 3600s /opt/carlos/carlos system group-maintenance drain --peers=PEERS TX
 /usr/bin/timeout --signal=TERM --kill-after=30s 300s /opt/carlos/carlos system group-maintenance drain --cancel TX && /opt/carlos/carlos system group-maintenance status
 /opt/carlos/carlos system group-maintenance fence-clear TX && /opt/carlos/carlos system group-maintenance status
 /usr/bin/timeout --signal=TERM --kill-after=10s 120s /usr/bin/systemctl stop carlos-edge.service; /usr/bin/systemctl show --property=MainPID --property=ActiveState carlos-edge.service

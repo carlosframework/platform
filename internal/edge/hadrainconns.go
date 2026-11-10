@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,29 +20,27 @@ import (
 	"github.com/carlosframework/platform/internal/registry"
 )
 
-// DrainAckPeers is every other box of the deployment whose edges file is
-// live now (its generation fresh, boxchoice.HeadroomFresh): fixed boxes,
-// group members and boxes of other regions alike, since every live box
-// folds the whole deployment and so views this box's region (§25.4 step
-// 1). Memory only. Sorted.
-func (e *Edge) DrainAckPeers(now time.Time) []string {
+// DrainAckPeers is every other box with an edges file in this edge's fold,
+// by its key, whatever the file's age. It only ADDS to a drain's
+// acknowledgement population: the population is the verb's list, read once
+// from its own listing of control/edges/ and carried in the drain request
+// (§25.4 step 1; held floor capability ruling, 2026-11-10). The fold is a
+// last-good routing map, so its completeness is never evidence: a failed
+// LIST, unreadable files or a poll not yet run leave it as it was. A box
+// the fold adds (one that published after the verb's listing) is asked
+// like any other. Memory only. Sorted.
+func (e *Edge) DrainAckPeers() []string {
 	m := e.homes.Load()
 	if m == nil {
 		return nil
 	}
-	snap := m.snapshot()
-	seen := map[string]bool{}
 	var out []string
-	for _, f := range snap.files {
-		if f.Box == "" || f.Box == m.self || seen[f.Box] {
+	for key := range m.snapshot().files {
+		box := strings.TrimSuffix(strings.TrimPrefix(key, edgesPrefix), ".json")
+		if box == "" || box == m.self {
 			continue
 		}
-		var gen string
-		if !placementField(f.Generation, &gen) || !boxchoice.HeadroomFresh(gen, now) {
-			continue
-		}
-		seen[f.Box] = true
-		out = append(out, f.Box)
+		out = append(out, box)
 	}
 	slices.Sort(out)
 	return out

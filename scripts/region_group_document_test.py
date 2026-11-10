@@ -61,6 +61,27 @@ def tearDownModule():
         _go_builder.stop()
 
 
+PEERS = "--peers=adi,g-0123456789abcdef0,box.b_1"
+
+
+def with_peers(command, peers=None):
+    """The group verb's drain: the plain drain command with its acknowledgement list."""
+    flag = PEERS if peers is None else "--peers=" + peers
+    out = command.replace("group-maintenance drain ", "group-maintenance drain " + flag + " ", 1)
+    assert out != command
+    return out
+
+
+def drain_command(transaction, peers=None):
+    """A drain with its acknowledgement list, from whichever builder is under test.
+    The Go builder takes the list itself; the script has none, so it is added."""
+    if GO_REMOTE_COMMAND:
+        listed = PEERS[len("--peers="):] if peers is None else peers
+        return go_remote_command(dict(verb="drain", transaction=transaction,
+                                      peers=listed.split(",") if listed else []), NONCE)
+    return with_peers(frames.roll.AWS.remote_command(dict(verb="drain", transaction=transaction), NONCE), peers)
+
+
 class DocumentPatternTests(unittest.TestCase):
     def setUp(self):
         self.tool = pattern()
@@ -86,30 +107,52 @@ class DocumentPatternTests(unittest.TestCase):
                     self.assertAccepted(command, harness=True)
 
     def test_planned_handover_forms(self):
-        # Region HA section 25: drain, fence-clear and the edge stop the roll
-        # tool sends for replace, remove and the drained roll.
+        # Region HA section 25: drain, fence-clear and the edge stop the group
+        # verb sends for replace, remove and the drained roll. The drain now
+        # carries the verb's acknowledgement list (--peers=, held-floor-capability);
+        # the superseded script's plain "drain <txn>" is refused by the document,
+        # as a member on this release would refuse it without a list.
         for transaction in ("a", "t6_held-1", "A_9-" * 20):
             for verb in ("drain", "drain-cancel", "fence-clear"):
-                command = frames.roll.AWS.remote_command(dict(verb=verb, transaction=transaction), NONCE)
                 with self.subTest(verb=verb, transaction=transaction):
+                    if verb == "drain":
+                        if GO_REMOTE_COMMAND:
+                            # The Go builder refuses a drain without its list.
+                            with self.assertRaises(frames.roll.Refusal):
+                                frames.roll.AWS.remote_command(dict(verb=verb, transaction=transaction), NONCE)
+                        else:
+                            plain = frames.roll.AWS.remote_command(dict(verb=verb, transaction=transaction), NONCE)
+                            self.assertRefused(plain)
+                            self.assertRefused(plain, harness=True)
+                        command = drain_command(transaction)
+                    else:
+                        command = frames.roll.AWS.remote_command(dict(verb=verb, transaction=transaction), NONCE)
                     self.assertAccepted(command)
                     self.assertAccepted(command, harness=True)
         self.assertAccepted(frames.roll.AWS.remote_command({"verb": "edge-stop"}, NONCE))
-        drain = frames.roll.AWS.remote_command(dict(verb="drain", transaction="t6"), NONCE)
+        drain = drain_command("t6")
+        self.assertAccepted(drain_command("t6", ""))
+        D = PEERS + " t6"
         clear = frames.roll.AWS.remote_command(dict(verb="fence-clear", transaction="t6"), NONCE)
         cancel = frames.roll.AWS.remote_command(dict(verb="drain-cancel", transaction="t6"), NONCE)
         stop = frames.roll.AWS.remote_command({"verb": "edge-stop"}, NONCE)
         bad = {
-            "leading dash": drain.replace("drain t6", "drain -t6"),
+            "leading dash": drain.replace(D, PEERS + " -t6"),
             "cancel without bound": drain.replace(
-                "/usr/bin/timeout --signal=TERM --kill-after=30s 3600s /opt/carlos/carlos system group-maintenance drain t6",
+                "/usr/bin/timeout --signal=TERM --kill-after=30s 3600s /opt/carlos/carlos system group-maintenance drain " + D,
                 "/opt/carlos/carlos system group-maintenance drain --cancel t6 && " + STATUS),
-            "cancel under the drain bound": drain.replace("drain t6", "drain --cancel t6 && " + STATUS),
+            "cancel under the drain bound": drain.replace(D, "--cancel t6 && " + STATUS),
             "cancel without status": cancel.replace(" && " + STATUS, ""),
             "cancel dash": cancel.replace("--cancel t6", "--cancel -t6"),
             "cancel two transactions": cancel.replace("--cancel t6", "--cancel t6 t7"),
-            "two transactions": drain.replace("drain t6", "drain t6 t7"),
-            "long transaction": drain.replace("drain t6", "drain " + "a" * 81),
+            "two transactions": drain.replace(D, D + " t7"),
+            "long transaction": drain.replace(D, PEERS + " " + "a" * 81),
+            "peers with a space": drain.replace(PEERS, "--peers=adi box-b"),
+            "peers with a quote": drain.replace(PEERS, "--peers=adi'b"),
+            "peers with a dollar": drain.replace(PEERS, "--peers=adi$(id)"),
+            "peers with a semicolon": drain.replace(PEERS, "--peers=adi;id"),
+            "peers flag after the transaction": drain.replace(D, "t6 " + PEERS),
+            "no peers flag": drain.replace(PEERS + " ", ""),
             "drain without timeout": drain.replace("/usr/bin/timeout --signal=TERM --kill-after=30s 3600s ", ""),
             "drain longer bound": drain.replace("3600s", "3601s"),
             "fence-clear without status": clear.replace(" && " + STATUS, ""),
@@ -121,7 +164,7 @@ class DocumentPatternTests(unittest.TestCase):
             "other property": stop.replace("--property=ActiveState", "--property=Environment"),
         }
         for addition in ("; id", " && id", " | sh"):
-            bad["drain " + repr(addition)] = drain.replace("drain t6", "drain t6" + addition)
+            bad["drain " + repr(addition)] = drain.replace(D, D + addition)
             bad["stop " + repr(addition)] = stop.replace("carlos-edge.service)", "carlos-edge.service" + addition + ")")
         for label, command in bad.items():
             with self.subTest(case=label):
@@ -296,7 +339,11 @@ class DocumentPatternTests(unittest.TestCase):
                 elif char == "[":
                     end = source.index("]", index)
                     self.assertIn(source[index:end + 1], (
-                        "[0-9a-f]", "[A-Za-z0-9+/=]", "[A-Za-z0-9_-]", "[A-Za-z0-9_]", "[1-9]", "[1-5]", "[0-9]"))
+                        "[0-9a-f]", "[A-Za-z0-9+/=]", "[A-Za-z0-9_-]", "[A-Za-z0-9_]", "[1-9]", "[1-5]", "[0-9]",
+                        # The drain's acknowledgement list (held-floor-capability):
+                        # ASCII ranges and literal . _ , with - last; no space,
+                        # quote, semicolon or dollar, so it stays one argument.
+                        "[A-Za-z0-9._,-]"))
                     index = end
                 elif char == "{":
                     end = source.index("}", index)

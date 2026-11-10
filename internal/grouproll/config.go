@@ -37,6 +37,17 @@ type Config struct {
 	ReleasePublicKey *string  `json:"release_public_key,omitempty"`
 	ReleaseChannels  []string `json:"release_channels,omitempty"`
 	ReleasePlatform  *string  `json:"release_platform,omitempty"`
+
+	// FixedBoxes is every fixed box of the deployment that may forward a
+	// request to a member, by reference, whatever its region (held floor
+	// capability ruling, 2026-11-10). The floor refuses a drain unless each
+	// has an edges file: a fixed box whose first publication failed can
+	// still serve and forward. nil is absent. NoFixedBoxes true says the
+	// deployment has none. The floor needs exactly one of a non-empty
+	// FixedBoxes and NoFixedBoxes true; anything else is a floor error.
+	// The Go verb's own keys: the superseded script refuses them.
+	FixedBoxes   []string `json:"fixed_boxes,omitempty"`
+	NoFixedBoxes *bool    `json:"no_fixed_boxes,omitempty"`
 }
 
 // The script's patterns (:242-266 and validate_config), anchored as
@@ -62,7 +73,10 @@ var requiredKeys = []string{"deployment", "account", "region", "group", "group_a
 	"target_groups", "bucket", "document", "state_dir", "profile", "min_release"}
 
 var optionalKeys = []string{"ha_floor", "data_prefix", "data_bucket",
-	"release_public_key", "release_channels", "release_platform"}
+	"release_public_key", "release_channels", "release_platform", "fixed_boxes", "no_fixed_boxes"}
+
+// boxRef is a box reference as an edges key names it (EdgesKey).
+var boxRef = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
 // LoadConfig reads and validates the config at path. A file that cannot be
 // read or decoded is "record" (the script's decode and main); a decoded
@@ -133,6 +147,29 @@ func ValidateConfig(v any) (Config, error) {
 			seen[s] = true
 			out.ReleaseChannels = append(out.ReleaseChannels, s)
 		}
+	}
+	if raw, present := c["fixed_boxes"]; present {
+		list, ok := raw.([]any)
+		if !ok || len(list) > 1024 {
+			return Config{}, invalid
+		}
+		out.FixedBoxes = []string{}
+		seen := map[string]bool{}
+		for _, e := range list {
+			s, ok := e.(string)
+			if !ok || !boxRef.MatchString(s) || strings.HasSuffix(s, ".json") || seen[s] {
+				return Config{}, invalid
+			}
+			seen[s] = true
+			out.FixedBoxes = append(out.FixedBoxes, s)
+		}
+	}
+	if raw, present := c["no_fixed_boxes"]; present {
+		b, ok := raw.(bool)
+		if !ok {
+			return Config{}, invalid
+		}
+		out.NoFixedBoxes = &b
 	}
 	if out.ReleasePlatform, ok = optional("release_platform", releasePlatform.MatchString); !ok {
 		return Config{}, invalid
@@ -250,6 +287,16 @@ func (c Config) Map() map[string]any {
 			chs[i] = s
 		}
 		m["release_channels"] = chs
+	}
+	if c.FixedBoxes != nil {
+		boxes := make([]any, len(c.FixedBoxes))
+		for i, s := range c.FixedBoxes {
+			boxes[i] = s
+		}
+		m["fixed_boxes"] = boxes
+	}
+	if c.NoFixedBoxes != nil {
+		m["no_fixed_boxes"] = *c.NoFixedBoxes
 	}
 	return m
 }

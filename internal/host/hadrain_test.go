@@ -274,7 +274,7 @@ type fakeDrainEdge struct {
 	heldShut []string
 }
 
-func (f *fakeDrainEdge) DrainAckPeers(time.Time) []string {
+func (f *fakeDrainEdge) DrainAckPeers() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), f.peers...)
@@ -456,7 +456,7 @@ func shorten(v *time.Duration, d time.Duration) func() {
 }
 
 func (d *drainDriver) startWithdrawForTest(txn string) error {
-	done, err := d.start(txn, "withdraw")
+	done, err := d.start(txn, "withdraw", []string{})
 	if err != nil {
 		return err
 	}
@@ -467,7 +467,13 @@ func (d *drainDriver) startWithdrawForTest(txn string) error {
 // runDrain runs both steps as the verb does, the fence installed between.
 func runDrain(t *testing.T, d *drainDriver, txn string) *drainReport {
 	t.Helper()
-	done, err := d.start(txn, "withdraw")
+	return runDrainListed(t, d, txn, []string{})
+}
+
+// runDrainListed is runDrain with the verb's population.
+func runDrainListed(t *testing.T, d *drainDriver, txn string, listed []string) *drainReport {
+	t.Helper()
+	done, err := d.start(txn, "withdraw", listed)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -475,7 +481,7 @@ func runDrain(t *testing.T, d *drainDriver, txn string) *drainReport {
 	if r := d.snapshot(); r.Result != "ok" {
 		return r
 	}
-	done, err = d.start(txn, "move")
+	done, err = d.start(txn, "move", listed)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -555,7 +561,7 @@ func TestDrainDriverWholeSequence(t *testing.T) {
 		t.Fatal("a successful drain cleared the drain state")
 	}
 	// The move step is answered again as it was.
-	done, err := d.start("t1", "move")
+	done, err := d.start("t1", "move", []string{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -612,7 +618,7 @@ func TestDrainWaitsForQuiescence(t *testing.T) {
 	if err := d.startWithdrawForTest("t1"); err != nil {
 		t.Fatal(err)
 	}
-	done, err := d.start("t1", "move")
+	done, err := d.start("t1", "move", []string{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -725,7 +731,7 @@ func TestDrainReleaseLogCatchesEveryUncleanStop(t *testing.T) {
 	if err := d.startWithdrawForTest("t1"); err != nil {
 		t.Fatal(err)
 	}
-	done, err := d.start("t1", "move")
+	done, err := d.start("t1", "move", []string{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -886,7 +892,7 @@ func TestDrainMissingAcknowledgement(t *testing.T) {
 	if ed.askCount("c draining") < 3 || ed.askCount("b draining") != 1 {
 		t.Fatalf("asks: c %d (want re-asked), b %d (want once)", ed.askCount("c draining"), ed.askCount("b draining"))
 	}
-	if _, err := d.start("t1", "move"); !errors.Is(err, errDrainStep) {
+	if _, err := d.start("t1", "move", []string{}); !errors.Is(err, errDrainStep) {
 		t.Fatalf("move after a failed withdraw: %v", err)
 	}
 	// A drained acknowledgement missing fails the move step too, with
@@ -899,6 +905,109 @@ func TestDrainMissingAcknowledgement(t *testing.T) {
 	rep = runDrain(t, newDrainDriver(act, ed, marks, fenceOf("t1")), "t1")
 	if rep.Result != "failed" || act.endedMoves() != 0 || indexOf(act.rec.events(), "connections") >= 0 {
 		t.Fatalf("report %+v ended %d", rep, act.endedMoves())
+	}
+}
+
+// The drain fails before any move when a filed box cannot answer: a box
+// rolled back to an older binary (its capable file left in place) and a
+// dead box's leftover file are named; a quiet box that answers is not.
+func TestDrainFailsNamingFiledBoxesThatCannotAnswer(t *testing.T) {
+	defer shorten(&drainAckBound, 120*time.Millisecond)()
+	defer shorten(&drainAckEvery, 20*time.Millisecond)()
+	act, ed, marks := healthyDrain()
+	ed.peers = []string{"gone", "olden", "quiet"}
+	ed.ack = func(peer string) (bool, error) {
+		switch peer {
+		case "olden":
+			return false, errors.New("ha-drain: olden answered 404")
+		case "gone":
+			return false, errors.New("ha-drain: ask gone (127.0.0.14:443): connection refused")
+		}
+		return true, nil
+	}
+	rep := runDrain(t, newDrainDriver(act, ed, marks, fenceOf("t1")), "t1")
+	why := strings.Join(rep.Reasons, ";")
+	if rep.Result != "failed" || rep.Step != "withdraw" || !strings.Contains(why, "olden (ha-drain: olden answered 404)") ||
+		!strings.Contains(why, "gone (") || strings.Contains(why, "quiet") {
+		t.Fatalf("report %+v", rep)
+	}
+	if len(rep.Moved) != 0 || act.endedMoves() != 0 {
+		t.Fatalf("moved before the acknowledgement: %+v", rep.Moved)
+	}
+}
+
+// Astra r2 F2.1: the verb's list is the population, whatever the fold
+// says. olden is on the list and not in the fold (a failed LIST, every GET
+// failing, or no poll since it published, as the edge witnesses show), so
+// it is asked, cannot answer, and the drain fails naming it before any
+// move. The fold's own boxes are asked too: a box the list omits but the
+// fold has is not dropped.
+func TestDrainAsksTheVerbsListWhateverTheFoldSays(t *testing.T) {
+	defer shorten(&drainAckBound, 120*time.Millisecond)()
+	defer shorten(&drainAckEvery, 20*time.Millisecond)()
+	act, ed, marks := healthyDrain()
+	ed.peers = []string{} // the stale fold holds no other box
+	ed.ack = func(peer string) (bool, error) {
+		if peer == "olden" {
+			return false, errors.New("ha-drain: no edges file for olden (fold read: list failed)")
+		}
+		return true, nil
+	}
+	rep := runDrainListed(t, newDrainDriver(act, ed, marks, fenceOf("t1")), "t1", []string{"olden"})
+	if rep.Result != "failed" || rep.Step != "withdraw" || !strings.Contains(strings.Join(rep.Reasons, ";"), "olden (") {
+		t.Fatalf("report %+v", rep)
+	}
+	if ed.askCount("olden draining") == 0 || len(rep.Moved) != 0 || act.endedMoves() != 0 {
+		t.Fatalf("olden asked %d times, moved %+v", ed.askCount("olden draining"), rep.Moved)
+	}
+	// The list omits b and c, which the fold has: both are asked, and both
+	// phases ask the listed box too.
+	act, ed, marks = healthyDrain()
+	rep = runDrainListed(t, newDrainDriver(act, ed, marks, fenceOf("t1")), "t1", []string{"adi"})
+	if rep.Result != "ok" || !slices.Equal(rep.Acked, []string{"adi", "b", "c"}) {
+		t.Fatalf("report %+v", rep)
+	}
+	for _, k := range []string{"adi draining", "b draining", "c draining", "adi drained", "b drained", "c drained"} {
+		if ed.askCount(k) == 0 {
+			t.Fatalf("%s was not asked", k)
+		}
+	}
+}
+
+// Recovery within the bound: olden cannot be asked for two rounds (its file
+// not yet readable), then answers; the drain goes on.
+func TestDrainListedBoxRecoversWithinTheBound(t *testing.T) {
+	defer shorten(&drainAckBound, 2*time.Second)()
+	defer shorten(&drainAckEvery, 20*time.Millisecond)()
+	act, ed, marks := healthyDrain()
+	ed.peers = []string{}
+	var n atomic.Int32
+	ed.ack = func(peer string) (bool, error) {
+		if peer == "olden" && n.Add(1) <= 2 {
+			return false, errors.New("ha-drain: no edges file for olden")
+		}
+		return true, nil
+	}
+	rep := runDrainListed(t, newDrainDriver(act, ed, marks, fenceOf("t1")), "t1", []string{"olden"})
+	if rep.Result != "ok" || !slices.Equal(rep.Acked, []string{"olden"}) {
+		t.Fatalf("report %+v", rep)
+	}
+}
+
+// No list from the verb (an older tool): nothing runs, no move, no state.
+func TestDrainWithoutTheVerbsListRefuses(t *testing.T) {
+	act, ed, marks := healthyDrain()
+	d := newDrainDriver(act, ed, marks, fenceOf("t1"))
+	for _, step := range []string{"withdraw", "move"} {
+		if _, err := d.start("t1", step, nil); !errors.Is(err, errDrainNoPeers) {
+			t.Fatalf("%s without a list: %v", step, err)
+		}
+	}
+	if _, err := d.start("t1", "withdraw", []string{"a", "a"}); !errors.Is(err, errDrainNoPeers) {
+		t.Fatalf("a duplicate: %v", err)
+	}
+	if begun, _, _ := marks.counts(); len(ed.rec.events()) != 0 || begun != 0 {
+		t.Fatalf("a refused drain did something: %v", ed.rec.events())
 	}
 }
 
@@ -956,13 +1065,13 @@ func TestDrainMoveNeedsTheFence(t *testing.T) {
 	if err := d.startWithdrawForTest("t1"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.start("t1", "move"); !errors.Is(err, errDrainNoFence) {
+	if _, err := d.start("t1", "move", []string{}); !errors.Is(err, errDrainNoFence) {
 		t.Fatalf("no fence: %v", err)
 	}
 	mu.Lock()
 	f = fenceState{Present: true, Transaction: "other"}
 	mu.Unlock()
-	if _, err := d.start("t1", "move"); !errors.Is(err, errDrainNoFence) {
+	if _, err := d.start("t1", "move", []string{}); !errors.Is(err, errDrainNoFence) {
 		t.Fatalf("another fence: %v", err)
 	}
 	mu.Lock()
@@ -970,7 +1079,7 @@ func TestDrainMoveNeedsTheFence(t *testing.T) {
 	mu.Unlock()
 	// The fence goes during the moves: the report fails.
 	act.onBeginMove = func(string) { mu.Lock(); f = fenceState{}; mu.Unlock() }
-	done, err := d.start("t1", "move")
+	done, err := d.start("t1", "move", []string{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -988,7 +1097,7 @@ func TestDrainOneTransaction(t *testing.T) {
 	if err := d.startWithdrawForTest("t1"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.start("t2", "withdraw"); !errors.Is(err, errDrainOtherTxn) {
+	if _, err := d.start("t2", "withdraw", []string{}); !errors.Is(err, errDrainOtherTxn) {
 		t.Fatalf("t2: %v", err)
 	}
 	if err := d.cancel(context.Background(), "t2"); !errors.Is(err, errDrainOtherTxn) {
@@ -997,7 +1106,7 @@ func TestDrainOneTransaction(t *testing.T) {
 	d.mu.Lock()
 	d.cancelling = true
 	d.mu.Unlock()
-	if _, err := d.start("t1", "withdraw"); !errors.Is(err, errDrainCancel) {
+	if _, err := d.start("t1", "withdraw", []string{}); !errors.Is(err, errDrainCancel) {
 		t.Fatalf("start during a cancel: %v", err)
 	}
 	d.mu.Lock()
@@ -1056,7 +1165,7 @@ func TestDrainAgentRestartVoidsTheReport(t *testing.T) {
 	if s.Incarnation == rep.Incarnation || s.Transaction != "" || s.Result != "none" || restarted.snapshot() != nil {
 		t.Fatalf("after a restart: %+v (report incarnation %s)", s, rep.Incarnation)
 	}
-	if _, err := restarted.start("t1", "move"); !errors.Is(err, errDrainStep) {
+	if _, err := restarted.start("t1", "move", []string{}); !errors.Is(err, errDrainStep) {
 		t.Fatalf("move on a restarted agent: %v", err)
 	}
 }

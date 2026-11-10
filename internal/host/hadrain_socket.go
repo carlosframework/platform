@@ -8,8 +8,12 @@ package host
 // (hadrain_call.go). Instances never see it: their namespaces replace
 // /run/carlos with an empty tmpfs.
 //
-//	POST /v1/drain/withdraw {"transaction":T}  step 1; answers the report
-//	POST /v1/drain/move     {"transaction":T}  steps 2-5; answers the report
+//	POST /v1/drain/withdraw {"transaction":T,"peers":[...]}  step 1; answers the report
+//	POST /v1/drain/move     {"transaction":T,"peers":[...]}  steps 2-5; answers the report
+//
+// peers is the verb's acknowledgement population (§25.4 step 1): the boxes
+// its floor counted, the member excluded. A step without it is refused
+// before anything runs.
 //	POST /v1/drain/cancel   {"transaction":T}  drain --cancel
 //	GET  /v1/drain/status                      incarnation and drain state
 //
@@ -31,14 +35,17 @@ import (
 const (
 	haDrainSocketDir  = "/run/carlos/.ha-drain"
 	haDrainSocketPath = haDrainSocketDir + "/drain.sock"
-	haDrainBodyMax    = 4096
+	// haDrainBodyMax bounds a request: a transaction and up to
+	// maxDrainPeers references of at most 128 bytes each.
+	haDrainBodyMax = 64 << 10
 	// haDrainCallBound is the verb's backstop on one step: the agent ends
 	// every step by the drain deadline itself.
 	haDrainCallBound = 3 * time.Hour
 )
 
 type drainAsk struct {
-	Transaction string `json:"transaction"`
+	Transaction string    `json:"transaction"`
+	Peers       *[]string `json:"peers,omitempty"`
 }
 
 type drainError struct {
@@ -78,7 +85,8 @@ func (d *drainDriver) handler() http.Handler {
 		var ask drainAsk
 		dec := json.NewDecoder(bytes.NewReader(b))
 		dec.DisallowUnknownFields()
-		if err != nil || len(b) > haDrainBodyMax || dec.Decode(&ask) != nil || !groupTransactionID.MatchString(ask.Transaction) {
+		if err != nil || len(b) > haDrainBodyMax || dec.Decode(&ask) != nil || !groupTransactionID.MatchString(ask.Transaction) ||
+			(ask.Peers != nil && (step == "cancel" || !validDrainPeers(*ask.Peers))) {
 			w.WriteHeader(http.StatusBadRequest)
 			_ = json.NewEncoder(w).Encode(drainError{Error: errGroupMaintenance.Error()})
 			return
@@ -94,7 +102,11 @@ func (d *drainDriver) handler() http.Handler {
 			_ = json.NewEncoder(w).Encode(struct{}{})
 			return
 		}
-		done, err := d.start(ask.Transaction, step)
+		var peers []string
+		if ask.Peers != nil {
+			peers = *ask.Peers
+		}
+		done, err := d.start(ask.Transaction, step, peers)
 		if err != nil {
 			w.WriteHeader(http.StatusConflict)
 			_ = json.NewEncoder(w).Encode(drainError{Error: err.Error()})
@@ -167,9 +179,13 @@ func (c *drainClient) call(ctx context.Context, method, path string, body any, o
 	return nil
 }
 
-func (c *drainClient) step(ctx context.Context, step, txn string) (*drainReport, error) {
+func (c *drainClient) step(ctx context.Context, step, txn string, peers []string) (*drainReport, error) {
 	var rep drainReport
-	if err := c.call(ctx, http.MethodPost, "/v1/drain/"+step, drainAsk{Transaction: txn}, &rep); err != nil {
+	ask := drainAsk{Transaction: txn}
+	if peers != nil {
+		ask.Peers = &peers
+	}
+	if err := c.call(ctx, http.MethodPost, "/v1/drain/"+step, ask, &rep); err != nil {
 		return nil, err
 	}
 	return &rep, nil

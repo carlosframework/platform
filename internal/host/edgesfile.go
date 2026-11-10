@@ -396,6 +396,14 @@ type edgesFile struct {
 	// ignores it. Absent is an older build or a box that is not HA, which a
 	// draining box never asks.
 	HATake int `json:"ha_take,omitempty"`
+	// HAHandover is 1 on every box this build writes, HA or not, set by the
+	// pass itself and never from config: the binary understands the held
+	// requests headers (X-Carlos-Handover, the replay mark) and the drain
+	// acknowledgement it may be asked for (region HA §25.4-§25.9). The
+	// group roll's floor (internal/grouproll Engine.Floor) counts every
+	// edges file by it. It says nothing about takes: ha_take alone does.
+	// Additive (omitempty): absent is an older build.
+	HAHandover int `json:"ha_handover,omitempty"`
 
 	// SecretsKeyFP is the fingerprint of this box's CARLOS_SECRETS_KEY's
 	// public half (appconfig.KeyFingerprint), NEVER the key. Additive and
@@ -1049,6 +1057,7 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 		f.Capabilities = append(slices.Clone(f.Capabilities), edgesfile.NamesCapability)
 	}
 	f.BurstNotices = true
+	f.HAHandover = 1
 	if slices.Contains(f.Capabilities, capRegionHA1) {
 		f.HATake = 1
 	}

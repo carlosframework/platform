@@ -8,6 +8,7 @@ import (
 	"os"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -89,17 +90,30 @@ func goldenArgs(t *testing.T, raw json.RawMessage) BoxArgs {
 	return a
 }
 
+// goldenDrain is the one deliberate divergence from the script's drain
+// command (held floor capability ruling, 2026-11-10): the verb always names
+// the acknowledgement population, so the script's drain rows run with an
+// empty list and gain "--peers= " before the transaction.
+func goldenDrain(verb string, a BoxArgs, command string) (BoxArgs, string) {
+	if verb != "drain" {
+		return a, command
+	}
+	a.Peers = []string{}
+	return a, strings.Replace(command, " drain "+a.Transaction+")", " drain --peers= "+a.Transaction+")", 1)
+}
+
 func TestRemoteCommandGolden(t *testing.T) {
 	g := loadBoxGolden(t)
 	verbs := map[string]bool{}
 	for _, c := range g.RemoteCommands {
 		t.Run(c.Name, func(t *testing.T) {
-			got, err := RemoteCommand(c.Verb, goldenArgs(t, c.Args), c.Nonce)
+			a, want := goldenDrain(c.Verb, goldenArgs(t, c.Args), c.Command)
+			got, err := RemoteCommand(c.Verb, a, c.Nonce)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got != c.Command {
-				t.Fatalf("command differs from the script's\n got: %s\nwant: %s", got, c.Command)
+			if got != want {
+				t.Fatalf("command differs from the script's\n got: %s\nwant: %s", got, want)
 			}
 		})
 		verbs[c.Verb] = true
@@ -181,7 +195,8 @@ func TestRemoteCommandMatchesDocumentPattern(t *testing.T) {
 	re := documentPattern(t)
 	g := loadBoxGolden(t)
 	for _, c := range g.RemoteCommands {
-		got, err := RemoteCommand(c.Verb, goldenArgs(t, c.Args), c.Nonce)
+		a, _ := goldenDrain(c.Verb, goldenArgs(t, c.Args), c.Command)
+		got, err := RemoteCommand(c.Verb, a, c.Nonce)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -204,7 +219,18 @@ func TestRemoteCommandMatchesDocumentPattern(t *testing.T) {
 		for n := rng.Intn(80); n > 0; n-- {
 			tx += string(txChars[rng.Intn(len(txChars))])
 		}
-		a := BoxArgs{SHA256: hex(64), Transaction: tx, Permit: map[string]any{
+		refChars := "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
+		peers := []string{}
+		for n := rng.Intn(6); n > 0; n-- {
+			p := string(refChars[rng.Intn(62)])
+			for m := rng.Intn(30); m > 0; m-- {
+				p += string(refChars[rng.Intn(len(refChars))])
+			}
+			if !slices.Contains(peers, p) {
+				peers = append(peers, p)
+			}
+		}
+		a := BoxArgs{SHA256: hex(64), Transaction: tx, Peers: peers, Permit: map[string]any{
 			"v": int64(1), "transaction": tx, "boot_id": hex(8) + "-\u00e9", "expires": rng.Int63(),
 			"allow_rollback": rng.Intn(2) == 0}}
 		for _, verb := range []string{"status", "prepare", "permit", "revoke", "apply", "rollback", "drain",
@@ -220,9 +246,11 @@ func TestRemoteCommandMatchesDocumentPattern(t *testing.T) {
 	}
 	// The pattern is not vacuous: a leading-dash transaction (which
 	// RemoteCommand refuses) and an altered frame both fail it.
-	drain, _ := RemoteCommand("drain", BoxArgs{Transaction: "t6"}, hex(32))
+	drain, _ := RemoteCommand("drain", BoxArgs{Transaction: "t6", Peers: []string{"adi", "g-0123456789abcdef0123"}}, hex(32))
 	for _, bad := range []string{
-		strings.Replace(drain, "drain t6", "drain -t6", 1),
+		strings.Replace(drain, "drain --peers=adi,g-0123456789abcdef0123 t6", "drain --peers=adi,g-0123456789abcdef0123 -t6", 1),
+		strings.Replace(drain, "--peers=adi,g-0123456789abcdef0123", "--peers=adi;g-0123456789abcdef0123", 1),
+		strings.Replace(drain, "--peers=adi,g-0123456789abcdef0123 ", "", 1),
 		strings.Replace(drain, "3600s", "3601s", 1),
 		strings.Replace(drain, "exit 77", "exit 78", 1),
 		drain + "\n",
@@ -452,5 +480,31 @@ func TestUncertainDetails(t *testing.T) {
 		if c.u.Error() != Text(c.u.Key) {
 			t.Errorf("%+v: message %q", c.u, c.u.Error())
 		}
+	}
+}
+
+// drain always names its acknowledgement population: the exact --peers
+// argument, and refusals for no list, a bad reference, a duplicate and too
+// many boxes (held floor capability ruling, 2026-11-10).
+func TestRemoteCommandDrainPeers(t *testing.T) {
+	nonce := "0123456789abcdef0123456789abcdef"
+	got, err := RemoteCommand("drain", BoxArgs{Transaction: "t6", Peers: []string{"adi", "g-0123456789abcdef0123", "edge.b_1"}}, nonce)
+	if err != nil || !strings.Contains(got, "(/usr/bin/timeout --signal=TERM --kill-after=30s 3600s /opt/carlos/carlos system group-maintenance drain --peers=adi,g-0123456789abcdef0123,edge.b_1 t6);") {
+		t.Fatalf("got %s, %v", got, err)
+	}
+	many := make([]string, MaxDrainPeers+1)
+	for i := range many {
+		many[i] = fmt.Sprintf("b%d", i)
+	}
+	for name, peers := range map[string][]string{
+		"no list": nil, "blank": {""}, "comma": {"a,b"}, "space": {"a b"}, "dash first": {"-a"},
+		"quote": {"a'b"}, "duplicate": {"adi", "adi"}, "too many": many,
+	} {
+		if _, err := RemoteCommand("drain", BoxArgs{Transaction: "t6", Peers: peers}, nonce); refusalKey(err) != "record" {
+			t.Errorf("%s: %v, want record", name, err)
+		}
+	}
+	if _, err := RemoteCommand("drain", BoxArgs{Transaction: "t6", Peers: many[:MaxDrainPeers]}, nonce); err != nil {
+		t.Errorf("%d peers: %v", MaxDrainPeers, err)
 	}
 }

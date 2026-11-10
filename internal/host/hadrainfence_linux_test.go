@@ -269,6 +269,9 @@ func verbDrain(t *testing.T, d *drainDriver) (*groupMaintenanceCommand, fenceLoc
 	drainSocketPaths.Store(cmd, path)
 	t.Cleanup(func() { drainSocketPaths.Delete(cmd) })
 	cmd.txn = ""
+	// The verb always names its population; these fixtures' boxes come
+	// from the fake fold.
+	cmd.peers = []string{}
 	return cmd, l
 }
 
@@ -405,6 +408,33 @@ func TestDrainVerbFailures(t *testing.T) {
 	}
 }
 
+// A drain verb run with no --peers (an older operator tool) refuses before
+// anything moves: the agent answers errDrainNoPeers, and no fence is
+// installed. A malformed list never reaches the agent's driver.
+func TestDrainVerbWithoutPeersRefuses(t *testing.T) {
+	act, ed, marks := healthyDrain()
+	d := newDrainDriver(act, ed, marks, nil)
+	cmd, l := verbDrain(t, d)
+	d.fence = l.read
+	cmd.peers = nil
+	_, err := runDrainVerb(t, cmd, "drain", "t1")
+	if err == nil || !strings.Contains(err.Error(), errDrainNoPeers.Error()) || l.read().Present {
+		t.Fatalf("no list: %v fence %+v", err, l.read())
+	}
+	if begun, _, _ := marks.counts(); begun != 0 || act.endedMoves() != 0 {
+		t.Fatalf("a refused drain began: %d", begun)
+	}
+	// The socket refuses a malformed list outright.
+	path := socketPathOf(t, cmd)
+	bad := []string{"a", "a"}
+	r, err := socketDrainCall(newDrainClient(path))(context.Background(), "withdraw", "t1", bad)
+	if err != nil || r.err() == nil || begunOf(marks) != 0 {
+		t.Fatalf("a duplicate list: %+v %v", r, err)
+	}
+}
+
+func begunOf(m *fakeMarks) int { b, _, _ := m.counts(); return b }
+
 func TestDrainVerbArguments(t *testing.T) {
 	for _, tc := range []struct {
 		args       []string
@@ -412,6 +442,11 @@ func TestDrainVerbArguments(t *testing.T) {
 		shouldFail bool
 	}{
 		{[]string{"drain", "t1"}, "drain", "t1", false},
+		{[]string{"drain", "--peers=adi,g-0123456789abcdef0123", "t1"}, "drain", "t1", false},
+		{[]string{"drain", "--peers=", "t1"}, "drain", "t1", false},
+		{[]string{"drain", "--peers=adi,adi", "t1"}, "", "", true},
+		{[]string{"drain", "--peers=a;b", "t1"}, "", "", true},
+		{[]string{"drain", "--peers=adi"}, "", "", true},
 		{[]string{"drain", "--cancel", "t1"}, "drain-cancel", "t1", false},
 		{[]string{"fence-clear", "t1"}, "fence-clear", "t1", false},
 		{[]string{"drain"}, "", "", true},

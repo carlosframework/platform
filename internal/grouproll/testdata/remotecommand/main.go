@@ -23,6 +23,9 @@ func main() {
 		Transaction string         `json:"transaction"`
 		Permit      map[string]any `json:"permit"`
 		Nonce       string         `json:"nonce"`
+		// Peers is drain's acknowledgement list; absent stays nil (the
+		// builder refuses a drain without one).
+		Peers []string `json:"peers"`
 	}
 	dec := json.NewDecoder(os.Stdin)
 	dec.UseNumber()
@@ -35,7 +38,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
-	args := grouproll.BoxArgs{SHA256: req.SHA256, Transaction: req.Transaction}
+	args := grouproll.BoxArgs{SHA256: req.SHA256, Transaction: req.Transaction, Peers: req.Peers}
 	if req.Permit != nil {
 		args.Permit = permit.(map[string]any)
 	}

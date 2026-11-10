@@ -6,6 +6,7 @@
 # replacement can later pass without its own readiness and ha_take check;
 # (2) after the terminate check, a desired or minimum below N is raised again,
 # so an outside capacity reduction after the restore launches capacity.
+# Its floor is also stale: the Go verb counts every edges file by ha_handover, no age test.
 """Attended, serialized maintenance of one Auto Scaling group member.
 
 Run as root on the shared operator host. All operators must use the same
