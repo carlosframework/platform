@@ -30,12 +30,14 @@ import (
 	"errors"
 	"log"
 	"net"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"golang.org/x/crypto/acme"
+	"golang.org/x/crypto/acme/autocert"
 
 	"github.com/carlosframework/platform/internal/certwarm"
 	"github.com/carlosframework/platform/internal/release"
@@ -125,6 +127,15 @@ type certWarm struct {
 	// not under the apps domain and not covered by a wildcard. See
 	// Edge.warmSet.
 	hosts func() []string
+	// unpointed lists the published names no home box has seen pointing
+	// (Edge.warmUnpointed, #724), and cached reports whether this box's
+	// cert cache holds a certificate for a host that autocert would serve
+	// and renew rather than mint anew. Together they are the renewal
+	// re-arm for a name that is not in hosts: see candidates. Either one
+	// nil (a warm built by newCertWarm alone) means there are no such
+	// names, and the set is hosts and nothing else.
+	unpointed func() []string
+	cached    func(host string) bool
 	// getCert is autocert's per-host path (NOT the wildcard-wrapped one — a
 	// wrapped call would be answered by the wildcard and order nothing).
 	getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error)
@@ -336,7 +347,7 @@ func (c *certWarm) hasNewHost() bool {
 		return false
 	}
 	now := c.now()
-	hosts := c.hosts()
+	hosts, _ := c.candidates()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, h := range hosts {
@@ -352,6 +363,50 @@ func (c *certWarm) hasNewHost() bool {
 		return true
 	}
 	return false
+}
+
+// candidates is the set one pass works over: every host in the warm set,
+// plus each published name that is not pointing but whose certificate this
+// box already holds (renewOnly).
+//
+// The two halves separate first issuance from renewal (#724). A FIRST order
+// needs the name's home box to have published it as pointing: before that
+// the name is not looked up at all, because a lookup made before the record
+// exists is remembered as "no such name" for the zone's negative TTL. A
+// name that is not pointing and has no certificate here is therefore simply
+// not a candidate: no gate lookup, no DNS-miss entry, no order.
+//
+// RENEWAL must not need that mark. A home box's verdict can be wrong while
+// the name still serves (a partial read of the edge set stamps "elsewhere"),
+// and this warm's memory of what it has warmed is lost on a restart. So a
+// not-pointing name with a cached certificate takes the renewal re-arm
+// path: ungated and uncapped, a cache read that re-arms autocert's renewal
+// timer. cached answers only for a certificate autocert would serve; an
+// expired or unreadable entry is not one, since asking for it would place a
+// new order with no DNS gate in front of it.
+func (c *certWarm) candidates() (hosts []string, renewOnly map[string]bool) {
+	hosts = c.hosts()
+	if c.unpointed == nil || c.cached == nil {
+		return hosts, nil
+	}
+	inSet := make(map[string]bool, len(hosts))
+	for _, h := range hosts {
+		inSet[h] = true
+	}
+	for _, h := range c.unpointed() {
+		if inSet[h] || !c.cached(h) {
+			continue
+		}
+		inSet[h] = true
+		if renewOnly == nil {
+			// hosts belongs to the caller of c.hosts; never append in place.
+			hosts = slices.Clone(hosts)
+			renewOnly = map[string]bool{}
+		}
+		renewOnly[h] = true
+		hosts = append(hosts, h)
+	}
+	return hosts, renewOnly
 }
 
 // dnsMissed puts host on the DNS-miss schedule, or moves it along: its first
@@ -438,7 +493,7 @@ func (c *certWarm) orderBudget(now time.Time) int {
 
 // pass warms every host in the set once and returns how long to wait.
 func (c *certWarm) pass() time.Duration {
-	hosts := c.hosts()
+	hosts, renewOnly := c.candidates()
 	// Stand down before ANY work: unlike the wildcard manager there is no
 	// cache to load first, so a non-issuer has nothing useful to do here.
 	// The gate comes BEFORE the empty-set check, not after, because the
@@ -474,7 +529,9 @@ func (c *certWarm) pass() time.Duration {
 		now := c.now()
 		c.mu.Lock()
 		until, backing := c.nextAttempt[h]
-		seen := c.warmed[h]
+		// A not-pointing name whose certificate is cached is a renewal
+		// re-arm whether or not this process has warmed it (candidates).
+		seen := c.warmed[h] || renewOnly[h]
 		c.mu.Unlock()
 		if backing && now.Before(until) {
 			continue
@@ -695,6 +752,10 @@ func warmHello(host string) *tls.ClientHelloInfo {
 // publication instead means the issuer's FIRST lookup of a new custom name
 // comes after its home box has seen the record.
 //
+// A published name that is NOT yet pointing is not in this set; it is in
+// warmUnpointed, which exists only so that a name whose certificate this
+// box already holds keeps being renewed (certWarm.candidates).
+//
 // The one thing still read from the route table is a regional name
 // (regional.go, #447): no box publishes those in its edges file, so the
 // table is the only place the regional apex exists. They are written by the
@@ -715,24 +776,7 @@ func warmHello(host string) *tls.ClientHelloInfo {
 //     test would warm every app of a new account per-host during exactly the
 //     window before their wildcard lands.
 func (e *Edge) warmSet(appsDomain string, parents func() []string) []string {
-	appsDomain = strings.ToLower(strings.TrimSpace(appsDomain))
-	covered := wildcardCoverer(parents)
-	seen := map[string]bool{}
-	var out []string
-	consider := func(h string) {
-		h = strings.ToLower(strings.TrimSpace(h))
-		if h == "" || seen[h] || strings.HasPrefix(h, "*.") {
-			return
-		}
-		if appsDomain != "" && (h == appsDomain || strings.HasSuffix(h, "."+appsDomain)) {
-			return
-		}
-		if covered(h) {
-			return
-		}
-		seen[h] = true
-		out = append(out, h)
-	}
+	consider, out := warmFilter(appsDomain, parents)
 	for h, up := range e.current() {
 		if up.regional != regionalNone {
 			consider(h)
@@ -745,17 +789,59 @@ func (e *Edge) warmSet(appsDomain string, parents func() []string) []string {
 	for _, h := range homes.ServedHosts() {
 		consider(h)
 	}
-	sort.Strings(out)
-	return out
+	return out()
+}
+
+// warmUnpointed is warmSet's complement over the same publication: the
+// custom names some box publishes that no box homing them has seen pointing
+// (homeMap.UnpointedHosts), through the same three exclusions. The warm
+// places no first order for these and never looks them up; it only keeps
+// renewing one whose certificate it already holds (certWarm.candidates).
+func (e *Edge) warmUnpointed(appsDomain string, parents func() []string) []string {
+	consider, out := warmFilter(appsDomain, parents)
+	for _, h := range e.homes.Load().UnpointedHosts() {
+		consider(h)
+	}
+	return out()
+}
+
+// warmFilter is the exclusions warmSet documents, as a collector: consider
+// offers a name, out returns the kept ones, sorted and without duplicates.
+func warmFilter(appsDomain string, parents func() []string) (consider func(string), out func() []string) {
+	appsDomain = strings.ToLower(strings.TrimSpace(appsDomain))
+	covered := wildcardCoverer(parents)
+	seen := map[string]bool{}
+	var kept []string
+	consider = func(h string) {
+		h = strings.ToLower(strings.TrimSpace(h))
+		if h == "" || seen[h] || strings.HasPrefix(h, "*.") {
+			return
+		}
+		if appsDomain != "" && (h == appsDomain || strings.HasSuffix(h, "."+appsDomain)) {
+			return
+		}
+		if covered(h) {
+			return
+		}
+		seen[h] = true
+		kept = append(kept, h)
+	}
+	return consider, func() []string {
+		sort.Strings(kept)
+		return kept
+	}
 }
 
 // newIssuerWarm builds this edge's cert warm and wires its two wakes. It is
 // the whole of the production wiring, so a test that calls it exercises the
 // same set, gate and wakes the edge runs with: the set is warmSet, the DNS
 // gate is dnsGate over resolve and edgeIPs, and the warm is nudged by a
-// local route reload and by a change in either half of the published name
-// set (homeMap.setServedWake). The caller starts the loop.
-func (e *Edge) newIssuerWarm(appsDomain string, parents func() []string, getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error), resolve func(string) ([]string, error), edgeIPs func() []string, store release.Store) *certWarm {
+// local route reload and by a change in the published name set
+// (homeMap.setServedWake). cached is the renewal re-arm's read of the cert
+// cache (certCached in production); nil means no name has a certificate,
+// so a published name that is not pointing is never touched. The caller
+// starts the loop.
+func (e *Edge) newIssuerWarm(appsDomain string, parents func() []string, getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error), resolve func(string) ([]string, error), edgeIPs func() []string, cached func(string) bool, store release.Store) *certWarm {
 	warm := newCertWarm(
 		func() []string { return e.warmSet(appsDomain, parents) },
 		getCert,
@@ -763,6 +849,8 @@ func (e *Edge) newIssuerWarm(appsDomain string, parents func() []string, getCert
 		e.issuerGate,
 		store,
 	)
+	warm.unpointed = func() []string { return e.warmUnpointed(appsDomain, parents) }
+	warm.cached = cached
 	// Woken when its set may have grown (#386), so a custom domain is
 	// ordered seconds after it is published rather than at the next hourly
 	// pass: a change in the names this box or another publishes (#724), or a
@@ -771,6 +859,34 @@ func (e *Edge) newIssuerWarm(appsDomain string, parents func() []string, getCert
 	e.OnReload(warm.nudge)
 	e.homes.Load().setServedWake(warm.nudge)
 	return warm
+}
+
+// certCacheReadTimeout budgets one cert cache read by certCached.
+const certCacheReadTimeout = 10 * time.Second
+
+// certCached is the production `cached` seam of newIssuerWarm: whether cache
+// holds, under the key autocert stores a host's ECDSA certificate at (the
+// bare host name, which is what warmHello asks for), a certificate autocert
+// would serve as it is: key and leaf match, the leaf names the host, and now
+// is inside its validity. That is the case where GetCertificate reads the
+// cache and arms the renewal timer. Anything else (no entry, an unreadable
+// one, an expired one) reads as not cached, because autocert would answer
+// it with a new order. Read-only: it never asks autocert for anything.
+func certCached(cache autocert.Cache, now func() time.Time) func(host string) bool {
+	return func(host string) bool {
+		ctx, cancel := context.WithTimeout(context.Background(), certCacheReadTimeout)
+		defer cancel()
+		raw, err := cache.Get(ctx, host)
+		if err != nil {
+			return false
+		}
+		cert, err := parseCertEntry(raw)
+		if err != nil {
+			return false
+		}
+		at := now()
+		return !at.Before(cert.Leaf.NotBefore) && !at.After(cert.Leaf.NotAfter) && cert.Leaf.VerifyHostname(host) == nil
+	}
 }
 
 // wildcardCoverer reports whether a host is exactly one label under a
