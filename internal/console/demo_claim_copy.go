@@ -96,6 +96,13 @@ const (
 	demoClaimAccountCap = "This account has reached its plan limit. Choose another account or free up capacity."
 )
 
+const (
+	// CLAIM-FOOTER-TERMS: link to the configured demo terms.
+	demoClaimFooterTerms = "Demo terms"
+	// CLAIM-FOOTER-ABUSE: precedes the abuse address, which is a mailto link.
+	demoClaimFooterAbuse = "Report abuse: "
+)
+
 // CLAIM-RESUME-SUBMITTING: the previously confirmed selection is being posted.
 const demoClaimResuming = "Keeping your demo in the account you chose…"
 

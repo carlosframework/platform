@@ -539,6 +539,10 @@ type Config struct {
 	DomainApex    zonehost.ApexSource
 	DomainCatalog *domainreg.Catalog
 
+	// The claim page footer. Each is optional, validated again where it is
+	// rendered, and invisible when unset or invalid (demo_claim_footer.go).
+	DemoTermsURL, DemoAbuseAddress string
+
 	HostClaimOps      *hostops.Controller
 	HostClaimRecovery *hostops.Recovery
 	ClaimMoveRecovery func(context.Context, *hostops.MoveRecoveryGrant) error

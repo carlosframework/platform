@@ -483,18 +483,21 @@ func serve() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	demoTermsURL, demoAbuseAddress := demoClaimFooterEnv(os.Getenv)
 	costScope, err := costScopeFromEnv(os.Getenv)
 	if err != nil {
 		log.Fatal(err)
 	}
 	cfg := console.Config{
-		DemoAlerts:    demoAlerts,
-		DemoAPIOrigin: os.Getenv("CONSOLE_DEMO_API_ORIGIN"),
-		Demo:          demoConfig,
-		Origin:        origin,
-		Keymail:       envOr("CONSOLE_KEYMAIL", "https://keymail.dev"),
-		Registry:      envOr("CARLOS_REGISTRY", "/data/registry.db"),
-		Releases:      rel,
+		DemoAlerts:       demoAlerts,
+		DemoAPIOrigin:    os.Getenv("CONSOLE_DEMO_API_ORIGIN"),
+		Demo:             demoConfig,
+		DemoTermsURL:     demoTermsURL,
+		DemoAbuseAddress: demoAbuseAddress,
+		Origin:           origin,
+		Keymail:          envOr("CONSOLE_KEYMAIL", "https://keymail.dev"),
+		Registry:         envOr("CARLOS_REGISTRY", "/data/registry.db"),
+		Releases:         rel,
 		// The deployment bucket's NAME, from the same variable openStore()
 		// opens it with — /fleet/architecture draws the box -> bucket edge
 		// from it. Empty on a CARLOS_DEPLOYMENT_DIR deployment, which
@@ -1809,6 +1812,21 @@ func firstLineCapped(err error) string {
 		s = s[:cut]
 	}
 	return s
+}
+
+// demoClaimFooterEnv reads the two optional claim page footer settings next
+// to the other CARLOS_DEMO_* variables. A value that fails the console's checks
+// is dropped, so the page renders without that item.
+func demoClaimFooterEnv(getenv func(string) string) (terms, abuse string) {
+	terms = getenv("CARLOS_DEMO_TERMS_URL")
+	if terms != "" && !console.ValidDemoTermsURL(terms) {
+		terms = ""
+	}
+	abuse = getenv("CARLOS_DEMO_ABUSE_ADDRESS")
+	if abuse != "" && !console.ValidDemoAbuseAddress(abuse) {
+		abuse = ""
+	}
+	return terms, abuse
 }
 
 func envOr(k, def string) string {

@@ -1,7 +1,7 @@
 package console
 
-// Draft operator copy, off by default. Paul reviews these strings before
-// demo alerts are switched on.
+// Operator copy for demo alert email. Paul approved these strings on
+// 2026-11-10 (copy review, no edits). Alerts stay off by default.
 const (
 	demoAlertPassLog       = "console: demo alerts: %v"
 	demoAlertConfigError   = "console: invalid demo alert setting %s"

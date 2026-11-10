@@ -128,6 +128,7 @@ type Edge struct {
 	demoTrafficOnce  sync.Once
 	demoBox          string
 	demoReportOrigin string
+	demoTermsURL     string
 	demoAPIAlias     demoAPIAliasConfig
 	demo             demo.Config
 	demoNames        atomic.Pointer[map[string]bool] // includes marked routes refused by reload
@@ -624,7 +625,7 @@ func newEdge(reg *registry.Registry, act Activator, hold localHold) (*Edge, erro
 	if err != nil {
 		return nil, err
 	}
-	e := &Edge{demoAPIAlias: demoAPI, demoReportOrigin: os.Getenv("CARLOS_DEMO_CONSOLE_URL"), demo: demoEdgeConfig(), reg: reg, act: act, hold: hold, gate: gate.New(), probers: newProberSet(hold), gzipOn: gzipEnabled(), guard: guardModeFromEnv(os.Getenv), steeringHost: steeringProbeHostFromEnv(), appsDomain: appsDomainFromEnv(),
+	e := &Edge{demoAPIAlias: demoAPI, demoReportOrigin: os.Getenv("CARLOS_DEMO_CONSOLE_URL"), demoTermsURL: demoTermsURLFromEnv(os.Getenv), demo: demoEdgeConfig(), reg: reg, act: act, hold: hold, gate: gate.New(), probers: newProberSet(hold), gzipOn: gzipEnabled(), guard: guardModeFromEnv(os.Getenv), steeringHost: steeringProbeHostFromEnv(), appsDomain: appsDomainFromEnv(),
 		lbHealth: lbHealthFromEnv(os.Getenv, act), rateMode: rateModeFromEnv(), rateLimiter: ratelimit.NewLimiter(time.Now, 100_000),
 		planLimiter: ratelimit.NewLimiter(time.Now, 100_000), burst: newBurstLimiter(time.Now), notices: newBurstNotices(),
 		held: newHeldSet(DefaultHeldConfig)}

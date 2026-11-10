@@ -20,6 +20,7 @@ var demoUXCopy = map[string]string{
 	"BANNER-UX-03": "Don’t enter real passwords or personal details.",
 	"BANNER-UX-04": "Report abuse",
 	"BANNER-UX-05": "This app was built by an AI. It is temporary. Do not enter real passwords or sensitive information.",
+	"BANNER-UX-07": "Demo terms",
 	"BANNER-UX-06": "Made by an AI. Temporary. Don’t enter real passwords. {time}",
 	"MOVED-UX-01":  "This app has moved",
 	"MOVED-UX-02":  "{old address}",

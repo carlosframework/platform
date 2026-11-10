@@ -31,8 +31,8 @@ func (s *Server) handleDemoClaimKeptPage(w http.ResponseWriter, r *http.Request)
 		setDemoClaimCookie(w, raw, time.Now().Add(15*time.Minute))
 	}
 	_, session, _ := s.session(r)
-	demoClaimPageHeaders(w, s.km.Origin())
-	_ = demoClaimPageTemplate.ExecuteTemplate(w, "demo_claim.html", demoClaimPageData{Chrome: page{Brand: s.brandName()}, Copy: demoClaimBrowserCopy(), State: "missing", Nonce: demoClaimNonce(raw, session), CSRF: session})
+	s.demoClaimPageHeaders(w, s.km.Origin())
+	_ = s.renderDemoClaimPage(w, demoClaimPageData{Chrome: page{Brand: s.brandName()}, Copy: demoClaimBrowserCopy(), State: "missing", Nonce: demoClaimNonce(raw, session), CSRF: session})
 }
 
 func (s *Server) handleDemoClaimKept(w http.ResponseWriter, r *http.Request) {

@@ -142,7 +142,10 @@
  #claim .claim-track i, #claim .claim-burst, #claim.is-celebrating .claim-address .claim-old { display: none; }
  #claim.is-celebrating #claim-finished { animation: claim-fade .2s ease both !important; }
 }
-</style>
+{{if .Footer.On}}#claim .claim-footer { display: flex; flex-wrap: wrap; gap: 0 1.5rem; margin-top: 3rem; padding-top: 1rem; border-top: 1px solid var(--rule); font-size: .85rem; color: var(--muted); }
+#claim .claim-footer p { min-width: 0; overflow-wrap: anywhere; margin: 0; color: var(--muted); }
+#claim .claim-footer a { display: inline-block; max-width: 100%; padding-block: .6rem; }
+{{end}}</style>
 </head>
 <body>
 {{template "console_header" .Chrome}}
@@ -233,7 +236,8 @@
 {{end}}
 {{end}}
 {{if eq .State "missing"}}<noscript><p>{{.Copy.noscript}}</p></noscript>{{end}}
-</main>
+{{if .Footer.On}}<footer class="claim-footer">{{with .Footer.TermsURL}}<p><a href="{{.}}" target="_blank" rel="noopener noreferrer">{{$.Copy.footerTerms}}</a></p>{{end}}{{with .Footer.Abuse}}<p>{{$.Copy.footerAbuse}}<a href="{{$.Footer.AbuseURL}}">{{.}}</a></p>{{end}}</footer>
+{{end}}</main>
 <script src="{{asset "demo_claim.js"}}"></script>
 </body>
 </html>

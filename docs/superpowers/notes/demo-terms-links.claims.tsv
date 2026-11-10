@@ -1,0 +1,3 @@
+internal/edge/demo_assets/banner.css:external	Add spacing and wrapping for the optional terms anchor in the compiled-in banner stylesheet; no URL, import, script or runtime read added.
+internal/edge/demo_banner.go:transformDemoHTMLResponse	Pass the configured terms URL through the existing bounded-prefix banner injector; no new reads, response policy and streaming behavior unchanged.
+internal/edge/demo_traffic.go:Edge.demoProxy	Pass the edge's optional terms URL into the resident demo banner transport; no new registry fields or reads, serving and forwarding authority unchanged.

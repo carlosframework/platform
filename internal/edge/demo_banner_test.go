@@ -28,10 +28,10 @@ func TestDemoBannerInsertion(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var out bytes.Buffer
-			if err := injectDemoBanner(&out, strings.NewReader(tt.input), "shop.example.com", "https://console.example.com", 0); err != nil {
+			if err := injectDemoBanner(&out, strings.NewReader(tt.input), "shop.example.com", "https://console.example.com", "", 0); err != nil {
 				t.Fatal(err)
 			}
-			markup, err := demoBannerMarkup("shop.example.com", "https://console.example.com", 0)
+			markup, err := demoBannerMarkup("shop.example.com", "https://console.example.com", "", 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -47,7 +47,7 @@ func TestDemoBannerInsertion(t *testing.T) {
 	t.Run("stream", func(t *testing.T) {
 		src := &demoRepeatingReader{left: 8 << 20}
 		dst := &demoStreamWitness{source: src}
-		if err := injectDemoBanner(dst, io.MultiReader(strings.NewReader("<body>"), src), "shop.example.com", "https://console.example.com", 0); err != nil {
+		if err := injectDemoBanner(dst, io.MultiReader(strings.NewReader("<body>"), src), "shop.example.com", "https://console.example.com", "", 0); err != nil {
 			t.Fatal(err)
 		}
 		if !dst.beforeEOF || src.left != 0 || dst.n < 8<<20 {
@@ -55,12 +55,12 @@ func TestDemoBannerInsertion(t *testing.T) {
 		}
 	})
 	t.Run("reader-error", func(t *testing.T) {
-		if err := injectDemoBanner(io.Discard, demoBrokenReader{}, "shop.example.com", "https://console.example.com", 0); err == nil {
+		if err := injectDemoBanner(io.Discard, demoBrokenReader{}, "shop.example.com", "https://console.example.com", "", 0); err == nil {
 			t.Fatal("read error lost")
 		}
 	})
 	t.Run("writer-error", func(t *testing.T) {
-		if err := injectDemoBanner(demoBrokenWriter{}, strings.NewReader("<body>x"), "shop.example.com", "https://console.example.com", 0); err == nil {
+		if err := injectDemoBanner(demoBrokenWriter{}, strings.NewReader("<body>x"), "shop.example.com", "https://console.example.com", "", 0); err == nil {
 			t.Fatal("write error lost")
 		}
 	})
@@ -232,7 +232,7 @@ func TestDemoBannerRepresentations(t *testing.T) {
 	t.Run("platform", func(t *testing.T) {
 		w := httptest.NewRecorder()
 		r := httptest.NewRequest("GET", "https://shop.example.com/", nil)
-		serveDemoHTML(w, r, 503, "DEMO-UNAVAILABLE", "shop.example.com", "https://console.example.com")
+		serveDemoHTML(w, r, 503, "DEMO-UNAVAILABLE", "shop.example.com", "https://console.example.com", "")
 		if w.Code != 503 || strings.Count(w.Body.String(), `id="carlos-demo-warning"`) != 1 || w.Header().Get("Content-Security-Policy") != demoCSP() {
 			t.Fatalf("platform response: %+v", w)
 		}
@@ -273,12 +273,12 @@ func TestDemoBannerAssets(t *testing.T) {
 }
 
 func TestDemoBannerReportURL(t *testing.T) {
-	markup, err := demoBannerMarkup(`shop.example.com\"><script>`, "https://console.example.com", 0)
+	markup, err := demoBannerMarkup(`shop.example.com\"><script>`, "https://console.example.com", "", 0)
 	if err != nil || strings.Contains(markup, "<script>") || !strings.Contains(markup, "/demo/report?host=") || !strings.Contains(markup, `target="_blank" rel="noopener noreferrer"`) {
 		t.Fatalf("escaping/link: %s %v", markup, err)
 	}
 	for _, origin := range []string{"", "http://console.example.com", "https://user@console.example.com", "https://console.example.com/path", "https://console.example.com?token=private"} {
-		if _, err := demoBannerMarkup("shop.example.com", origin, 0); err == nil {
+		if _, err := demoBannerMarkup("shop.example.com", origin, "", 0); err == nil {
 			t.Fatalf("bad origin accepted %q", origin)
 		}
 	}
@@ -396,7 +396,7 @@ func TestDemoBannerWireCompression(t *testing.T) {
 
 func TestDemoBannerPrefixBound(t *testing.T) {
 	src := &demoBoundWitness{left: 2 << 20}
-	if err := injectDemoBanner(src, src, "shop.example.com", "https://console.example.com", 0); err != nil {
+	if err := injectDemoBanner(src, src, "shop.example.com", "https://console.example.com", "", 0); err != nil {
 		t.Fatal(err)
 	}
 	if src.beforeWrite != demoBannerPrefixLimit || src.left != 0 {
@@ -492,7 +492,7 @@ type demoCloseWitness struct {
 func (b *demoCloseWitness) Close() error { b.closed = true; return nil }
 
 func TestDemoReportBannerDestination(t *testing.T) {
-	markup, err := demoBannerMarkup("shop.example.com", "https://console.example.com/", 0)
+	markup, err := demoBannerMarkup("shop.example.com", "https://console.example.com/", "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -500,7 +500,7 @@ func TestDemoReportBannerDestination(t *testing.T) {
 		t.Fatalf("link %s", markup)
 	}
 	for _, origin := range []string{"", "http://console.example.com", "https://console.example.com/?token=secret", "https://console.example.com/#secret", "https://user:secret@console.example.com", "https://console.example.com/foreign", "https://console.example.com\\@example.com"} {
-		if _, err := demoBannerMarkup("shop.example.com", origin, 0); err == nil {
+		if _, err := demoBannerMarkup("shop.example.com", origin, "", 0); err == nil {
 			t.Fatalf("unsafe origin %q", origin)
 		}
 	}

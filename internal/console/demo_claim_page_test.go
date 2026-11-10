@@ -176,6 +176,8 @@ func TestDemoClaimBrowserHeadless(t *testing.T) {
 		t.Skip("no installed node for browser protocol")
 	}
 	s, m, token := claimTestServer(t)
+	s.cfg.DemoTermsURL = "https://example.com/terms/demos/"
+	s.cfg.DemoAbuseAddress = strings.Repeat("a", 64) + "@" + strings.Repeat("b", 63) + ".example.com"
 	s.registerRoute(routeDecl{Pattern: "GET /static/{hash}/{file...}"}, s.handleStatic)
 	var mu sync.Mutex
 	var leaked bool

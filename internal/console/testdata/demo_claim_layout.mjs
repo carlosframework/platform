@@ -38,6 +38,15 @@ export async function captureClaim(call, evaluate, screenshots, state, widths = 
           const rect = link.getBoundingClientRect();
           if (rect.left < 0 || rect.right > innerWidth || link.scrollWidth > link.clientWidth) problems.push('result address overflows');
         }
+        const footer = document.querySelector('.claim-footer');
+        if (footer) {
+          const links = [...footer.querySelectorAll('a')];
+          if (links.length !== 2 || links[0].textContent !== 'Demo terms') problems.push('footer links missing');
+          for (const link of links) {
+            const rect = link.getBoundingClientRect();
+            if (rect.width <= 0 || rect.left < 0 || rect.right > innerWidth || link.scrollWidth > link.clientWidth) problems.push('footer link overflows');
+          }
+        }
         const command = document.getElementById('claim-cli-command');
         if (command) {
           const rect = command.parentElement.getBoundingClientRect();

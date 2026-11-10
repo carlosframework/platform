@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -20,18 +21,27 @@ const demoClaimBrowserCookie = "carlos_demo_claim_flow"
 
 var demoClaimPageTemplate = template.Must(template.New("demo_claim.html").Funcs(template.FuncMap{"asset": assetURL, "icon": icon}).ParseFS(tmplFS, "templates/demo_claim.html", "templates/console_chrome.html", "templates/fiesta.html"))
 
-var demoClaimStyleHash = func() string {
+// demoClaimStyleHashFor hashes the page's inline style as sent. The footer adds
+// CSS only when it renders, so the two states have two hashes and the CSP
+// carries the one that matches. With no footer the style (and its hash) is
+// exactly the pre-footer one.
+func demoClaimStyleHashFor(p demoClaimPageData) string {
 	// Hash the style in its HTML context: html/template removes CSS comments
 	// inside <style>, so the standalone template's bytes are not the sent bytes.
 	var rendered bytes.Buffer
-	if err := demoClaimPageTemplate.ExecuteTemplate(&rendered, "demo_claim.html", demoClaimPageData{}); err != nil {
+	if err := demoClaimPageTemplate.ExecuteTemplate(&rendered, "demo_claim.html", p); err != nil {
 		panic(err)
 	}
 	_, rest, _ := strings.Cut(rendered.String(), "<style>")
 	css, _, _ := strings.Cut(rest, "</style>")
 	sum := sha256.Sum256([]byte(css))
 	return "'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"
-}()
+}
+
+var (
+	demoClaimStyleHash       = demoClaimStyleHashFor(demoClaimPageData{})
+	demoClaimFooterStyleHash = demoClaimStyleHashFor(demoClaimPageData{Footer: demoClaimFooter{TermsURL: "https://example.com/"}})
+)
 
 type demoClaimPageData struct {
 	SourceSteps                                  []claimSourceStep
@@ -49,23 +59,35 @@ type demoClaimPageData struct {
 	TimeLeft, TimeLeftAccessible, EndTime        string
 	Step                                         int
 	CanClaim, HasIntent, EmailPending            bool
+	Footer                                       demoClaimFooter
 }
 
-func demoClaimPageHeaders(w http.ResponseWriter, keymailOrigin string) {
+func (s *Server) demoClaimPageHeaders(w http.ResponseWriter, keymailOrigin string) {
+	styleHash := demoClaimStyleHash
+	if s.demoClaimFooter().On() {
+		styleHash = demoClaimFooterStyleHash
+	}
 	formAction := "'self'"
 	if keymailOrigin != "" {
 		formAction += " " + keymailOrigin
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "origin")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; connect-src 'self'; style-src "+demoClaimStyleHash+"; form-action "+formAction+"; frame-ancestors 'none'; base-uri 'none'")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; connect-src 'self'; style-src "+styleHash+"; form-action "+formAction+"; frame-ancestors 'none'; base-uri 'none'")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 }
 
+// renderDemoClaimPage is the one way this flow writes the page, so the footer
+// follows the same configuration that picked the CSP style hash.
+func (s *Server) renderDemoClaimPage(w io.Writer, p demoClaimPageData) error {
+	p.Footer = s.demoClaimFooter()
+	return demoClaimPageTemplate.ExecuteTemplate(w, "demo_claim.html", p)
+}
+
 func (s *Server) demoClaimBrowserError(w http.ResponseWriter, status int, message string) {
-	demoClaimPageHeaders(w, "")
+	s.demoClaimPageHeaders(w, "")
 	w.WriteHeader(status)
-	_ = demoClaimPageTemplate.ExecuteTemplate(w, "demo_claim.html", demoClaimPageData{Chrome: page{Brand: s.brandName()}, Copy: demoClaimBrowserCopy(), Error: message})
+	_ = s.renderDemoClaimPage(w, demoClaimPageData{Chrome: page{Brand: s.brandName()}, Copy: demoClaimBrowserCopy(), Error: message})
 }
 
 func setDemoClaimCookie(w http.ResponseWriter, raw string, expiry time.Time) {
@@ -109,7 +131,7 @@ func (s *Server) attachDemoClaimBrowser(w http.ResponseWriter, r *http.Request, 
 // A render may read existing work with admission off. It never proves identity,
 // chooses an account, or starts a reservation, including on OAuth return.
 func (s *Server) handleDemoClaimPage(w http.ResponseWriter, r *http.Request) {
-	demoClaimPageHeaders(w, s.km.Origin())
+	s.demoClaimPageHeaders(w, s.km.Origin())
 	if s.cfg.HostClaim || s.store.claimGated() {
 		s.demoClaimBrowserError(w, 503, demoClaimUnavailable)
 		return
@@ -258,7 +280,7 @@ func (s *Server) handleDemoClaimPage(w http.ResponseWriter, r *http.Request) {
 
 	p.Copy["accountsIntro"] = strings.ReplaceAll(demoClaimUX25, "{used}", fmt.Sprint(len(p.Accounts)))
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if err = demoClaimPageTemplate.ExecuteTemplate(w, "demo_claim.html", p); err != nil {
+	if err = s.renderDemoClaimPage(w, p); err != nil {
 		return
 	}
 }
@@ -639,6 +661,8 @@ func demoClaimBrowserCopy() map[string]string {
 		"stopping":            demoClaimStopping,
 		"aborted":             demoClaimAborted,
 		"disabled":            demoClaimUnavailable,
+		"footerTerms":         demoClaimFooterTerms,
+		"footerAbuse":         demoClaimFooterAbuse,
 	}
 }
 

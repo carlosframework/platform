@@ -7,12 +7,14 @@ import (
 	"errors"
 	stdhtml "html"
 	"io"
+	"log"
 	"mime"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"golang.org/x/net/html"
 )
@@ -24,7 +26,7 @@ const demoAssetPrefix = "/.carlos/demo/"
 var demoBannerCSS string
 
 // reportOrigin comes from edge configuration, never the request or app.
-func demoBannerMarkup(host, reportOrigin string, expiresAt int64) (string, error) {
+func demoBannerMarkup(host, reportOrigin, termsURL string, expiresAt int64) (string, error) {
 	origin, err := url.Parse(reportOrigin)
 	if err != nil || origin.Scheme != "https" || origin.Hostname() == "" || origin.User != nil || origin.Opaque != "" || origin.RawQuery != "" || origin.ForceQuery || origin.Fragment != "" || (origin.Path != "" && origin.Path != "/") || strings.ContainsAny(reportOrigin, "\\\r\n\t ") {
 		return "", errors.New("DEMO-RESPONSE")
@@ -40,13 +42,17 @@ func demoBannerMarkup(host, reportOrigin string, expiresAt int64) (string, error
 		remaining = ` <span class="carlos-demo-left">` + stdhtml.EscapeString(demoBannerCountdown(seconds)) + `</span>`
 		details = strings.ReplaceAll(demoUXCopy["BANNER-UX-02"], "{date}", demoNoticeDate(expiresAt))
 	}
-	return `<link rel="stylesheet" href="/.carlos/demo/banner.css"><details id="carlos-demo-warning"><summary><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 4 2.8 19.5h18.4z M12 10v4 M12 17v.01"/></svg><span class="carlos-demo-line">` + stdhtml.EscapeString(summary) + `</span>` + remaining + `<span class="carlos-demo-chevron" aria-hidden="true"></span></summary><div class="carlos-demo-more"><p>` + stdhtml.EscapeString(details) + `</p><p>` + stdhtml.EscapeString(demoUXCopy["BANNER-UX-03"]) + ` <a href="` + stdhtml.EscapeString(origin.String()) + `" target="_blank" rel="noopener noreferrer">` + stdhtml.EscapeString(demoUXCopy["BANNER-UX-04"]) + `</a></p></div></details>`, nil
+	termsLink := ""
+	if validDemoTermsURL(termsURL) {
+		termsLink = ` <a class="carlos-demo-terms" href="` + stdhtml.EscapeString(termsURL) + `" target="_blank" rel="noopener noreferrer">` + stdhtml.EscapeString(demoUXCopy["BANNER-UX-07"]) + `</a>`
+	}
+	return `<link rel="stylesheet" href="/.carlos/demo/banner.css"><details id="carlos-demo-warning"><summary><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 4 2.8 19.5h18.4z M12 10v4 M12 17v.01"/></svg><span class="carlos-demo-line">` + stdhtml.EscapeString(summary) + `</span>` + remaining + `<span class="carlos-demo-chevron" aria-hidden="true"></span></summary><div class="carlos-demo-more"><p>` + stdhtml.EscapeString(details) + `</p><p>` + stdhtml.EscapeString(demoUXCopy["BANNER-UX-03"]) + ` <a href="` + stdhtml.EscapeString(origin.String()) + `" target="_blank" rel="noopener noreferrer">` + stdhtml.EscapeString(demoUXCopy["BANNER-UX-04"]) + `</a>` + termsLink + `</p></div></details>`, nil
 }
 
 // demoBannerReader buffers only the prefix. Tokenization finds real body tags
 // without reserializing app markup or mistaking script/comment text for tags.
-func demoBannerReader(src io.Reader, host, reportOrigin string, expiresAt int64) (io.Reader, error) {
-	markup, err := demoBannerMarkup(host, reportOrigin, expiresAt)
+func demoBannerReader(src io.Reader, host, reportOrigin, termsURL string, expiresAt int64) (io.Reader, error) {
+	markup, err := demoBannerMarkup(host, reportOrigin, termsURL, expiresAt)
 	if err != nil {
 		return nil, err
 	}
@@ -85,8 +91,8 @@ func demoBannerReader(src io.Reader, host, reportOrigin string, expiresAt int64)
 	return io.MultiReader(bytes.NewReader(b[:insert]), strings.NewReader(markup), bytes.NewReader(b[insert:]), src), nil
 }
 
-func injectDemoBanner(dst io.Writer, src io.Reader, host, reportOrigin string, expiresAt int64) error {
-	r, err := demoBannerReader(src, host, reportOrigin, expiresAt)
+func injectDemoBanner(dst io.Writer, src io.Reader, host, reportOrigin, termsURL string, expiresAt int64) error {
+	r, err := demoBannerReader(src, host, reportOrigin, termsURL, expiresAt)
 	if err != nil {
 		return err
 	}
@@ -125,8 +131,8 @@ func (e *Edge) serveDemoAsset(w http.ResponseWriter, r *http.Request) bool {
 
 // Platform pages use the markup directly, outside the app transport. They
 // must not pass through the app injector a second time.
-func serveDemoHTML(w http.ResponseWriter, r *http.Request, status int, copyID, host, reportOrigin string) {
-	markup, err := demoBannerMarkup(host, reportOrigin, 0)
+func serveDemoHTML(w http.ResponseWriter, r *http.Request, status int, copyID, host, reportOrigin, termsURL string) {
+	markup, err := demoBannerMarkup(host, reportOrigin, termsURL, 0)
 	message, ok := demoCopy[copyID]
 	if err != nil || !ok {
 		serveDemoPlain(w, r, 503, "DEMO-UNAVAILABLE")
@@ -150,9 +156,9 @@ func serveDemoHTML(w http.ResponseWriter, r *http.Request, status int, copyID, h
 // the final compressor negotiates the browser's encoding. It grants no
 // serving authority and is not installed until Tasks 3/4 supply admission.
 type demoBannerTransport struct {
-	base               http.RoundTripper
-	host, reportOrigin string
-	expiresAt          int64
+	base                         http.RoundTripper
+	host, reportOrigin, termsURL string
+	expiresAt                    int64
 }
 
 func (t demoBannerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -198,7 +204,7 @@ func (t demoBannerTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 			return demoBannerRefusal(resp), nil
 		}
 	}
-	if err := transformDemoHTMLResponse(resp, t.host, t.reportOrigin, t.expiresAt); err != nil {
+	if err := transformDemoHTMLResponse(resp, t.host, t.reportOrigin, t.termsURL, t.expiresAt); err != nil {
 		return demoBannerRefusal(resp), nil
 	}
 	return resp, nil
@@ -226,7 +232,7 @@ func demoBannerRefusal(resp *http.Response) *http.Response {
 	return resp
 }
 
-func transformDemoHTMLResponse(resp *http.Response, host, reportOrigin string, expiresAt int64) error {
+func transformDemoHTMLResponse(resp *http.Response, host, reportOrigin, termsURL string, expiresAt int64) error {
 	if resp.StatusCode == 204 || resp.StatusCode == 205 || resp.StatusCode == 304 {
 		return nil
 	}
@@ -277,7 +283,7 @@ func transformDemoHTMLResponse(resp *http.Response, host, reportOrigin string, e
 	default:
 		return errors.New("DEMO-RESPONSE")
 	}
-	reader, err = demoBannerReader(reader, host, reportOrigin, expiresAt)
+	reader, err = demoBannerReader(reader, host, reportOrigin, termsURL, expiresAt)
 	if err != nil {
 		return err
 	}
@@ -318,4 +324,18 @@ func demoPassiveMediaType(mt string) bool {
 
 func demoNoticeDate(expiresAt int64) string {
 	return time.Unix(expiresAt, 0).UTC().Format("Mon 2 Jan at 15:04 MST")
+}
+
+func validDemoTermsURL(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && u.Scheme == "https" && u.Hostname() != "" && u.User == nil && u.Opaque == "" && !strings.Contains(raw, "\\") && strings.IndexFunc(raw, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) < 0
+}
+
+func demoTermsURLFromEnv(getenv func(string) string) string {
+	raw := getenv("CARLOS_DEMO_TERMS_URL")
+	if raw == "" || validDemoTermsURL(raw) {
+		return raw
+	}
+	log.Print("edge: invalid CARLOS_DEMO_TERMS_URL; ignoring")
+	return ""
 }

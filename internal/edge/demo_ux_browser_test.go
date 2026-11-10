@@ -28,7 +28,7 @@ func TestDemoUXBrowser(t *testing.T) {
 		if r.URL.Path == "/plain" || r.URL.Path == "/hostile-css" {
 			w = e.beginDemoResponse(w, r)
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			markup, err := demoBannerMarkup("shop.demos.example.com", "https://console.example.com", time.Now().Add(21*time.Hour).Unix())
+			markup, err := demoBannerMarkup("shop.demos.example.com", "https://console.example.com", "https://example.com/terms/demos/", time.Now().Add(21*time.Hour).Unix())
 			if err != nil {
 				t.Error(err)
 				return
@@ -80,6 +80,7 @@ func TestDemoUXBrowser(t *testing.T) {
 						cdp.call("Input.dispatchKeyEvent", map[string]any{"type": "keyDown", "text": "\r", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
 						cdp.call("Input.dispatchKeyEvent", map[string]any{"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
 						cdp.wait(`document.querySelector('#carlos-demo-warning').open===true`)
+						cdp.check(`(()=>{const b=document.querySelector('#carlos-demo-warning'),r=b.getBoundingClientRect(),links=[...b.querySelectorAll('a')];return links.length===2 && links[1].textContent==='Demo terms' && links.every(a=>{const x=a.getBoundingClientRect();return x.width>0 && x.left>=r.left && x.right<=r.right && x.bottom<=r.bottom && a.target==='_blank' && a.rel==='noopener noreferrer'})})()`)
 						cdp.check(`(()=>{const b=document.querySelector('#carlos-demo-warning'),r=b.getBoundingClientRect(),a=b.querySelector('a').getBoundingClientRect();return a.width>0 && a.left>=r.left && a.right<=r.right && a.bottom<=r.bottom && document.querySelector('main').getBoundingClientRect().top>=r.bottom})()`)
 						if page == "plain" {
 							demoUXScreenshot(t, cdp, fmt.Sprintf("banner-open-%d-%s-%s", width, theme, motion))
