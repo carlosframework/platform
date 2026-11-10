@@ -160,7 +160,7 @@ func (s *Server) sandboxRunFilesPresent(host string) (bool, error) {
 // only a per-start drop-in fills, so `systemctl show` or `stop` of a name
 // that was never started makes systemd load it and log "Service has no
 // ExecStart=... Refusing" on every stop of a systemd-mode box. The proof
-// here: no cgroup directory, no drop-in directory a start could have used,
+// here: no cgroup directory, no drop-in file a start could have used,
 // and systemd does not list the name among the units it holds (a running
 // unit, or one with a queued job, is always loaded). The listing asks for
 // the family glob, never the escaped name: fnmatch would read the \x2d
@@ -172,13 +172,39 @@ func (s *Server) gvisorUnitNeverLoaded(ctx context.Context, host, unit string) b
 	}
 	for _, path := range []string{
 		filepath.Join(s.CgroupRoot, parentSlices, SliceName(host), unit),
-		filepath.Join(s.DropInDir, unit+".d"),
+		filepath.Join(s.DropInDir, unit+".d", gvisorDropInName),
 	} {
 		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 			return false
 		}
 	}
-	out, err := s.Systemctl(ctx, "list-units", "--all", "--plain", "--no-legend", "--no-pager", UnitPrefixGVisor+"*.service")
+	return s.gvisorUnloaded(ctx, UnitPrefixGVisor+"*.service", unit)
+}
+
+// gvisorProbeNeverLoaded is gvisorUnitNeverLoaded for the gVisor probe
+// unit, which has no instance slice: its cgroup sits directly under the
+// instances slice. Between probes it has no drop-in, and on a gVisor-mode
+// box its installed template has an empty ExecStart, so naming it to
+// systemctl only makes systemd load it and log "Refusing".
+func (s *Server) gvisorProbeNeverLoaded(ctx context.Context) bool {
+	if s.Systemctl == nil || s.CgroupRoot == "" || s.DropInDir == "" {
+		return false
+	}
+	for _, path := range []string{
+		filepath.Join(s.CgroupRoot, parentSlices, gvisorProbeUnit),
+		filepath.Join(s.DropInDir, gvisorProbeUnit+".d", gvisorDropInName),
+	} {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+	}
+	return s.gvisorUnloaded(ctx, gvisorProbeUnit, gvisorProbeUnit)
+}
+
+// gvisorUnloaded lists the loaded units matching pattern (a fixed glob, never
+// an escaped name) and reports whether unit is absent. Any error is false.
+func (s *Server) gvisorUnloaded(ctx context.Context, pattern, unit string) bool {
+	out, err := s.Systemctl(ctx, "list-units", "--all", "--plain", "--no-legend", "--no-pager", pattern)
 	if err != nil {
 		return false
 	}

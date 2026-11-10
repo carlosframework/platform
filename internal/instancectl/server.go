@@ -1540,14 +1540,33 @@ func (s *Server) probeLoop(ctx context.Context, firstProbe chan<- struct{}) {
 	go s.denyLoop(ctx)
 	s.RunProbe(ctx)
 	close(firstProbe)
-	t := time.NewTicker(s.ProbeEvery)
-	defer t.Stop()
+	probeSchedule(ctx, s.RunProbe, func() bool { _, ready := s.Ready(); return ready }, s.ProbeEvery, time.After)
+}
+
+// probeRetryFirst is the first wait after a failed probe.
+var probeRetryFirst = 10 * time.Second
+
+// probeSchedule re-runs the probe every `every` while it passes. After a
+// failure it retries sooner, from probeRetryFirst doubling up to `every`: a
+// probe that failed for a passing reason (an update's journal still on
+// disk when control started, a runtime set still installing) would
+// otherwise keep the box not ready, and refuse every demo build, for a whole
+// interval after the reason is gone.
+func probeSchedule(ctx context.Context, run func(context.Context), ready func() bool, every time.Duration, after func(time.Duration) <-chan time.Time) {
+	retry := probeRetryFirst
 	for {
+		wait := every
+		if ready() {
+			retry = probeRetryFirst
+		} else {
+			wait = min(retry, every)
+			retry = min(retry*2, every)
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
-			s.RunProbe(ctx)
+		case <-after(wait):
+			run(ctx)
 		}
 	}
 }

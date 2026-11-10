@@ -75,6 +75,9 @@ func (s *Server) gvisorReady(ctx context.Context) error {
 }
 
 func (s *Server) proveGVisorProbeGone(ctx context.Context) error {
+	if s.gvisorProbeNeverLoaded(ctx) {
+		return nil
+	}
 	out, err := s.Systemctl(ctx, "show", "-p", runProofProperties, gvisorProbeUnit)
 	if err != nil {
 		return err
@@ -95,18 +98,22 @@ func (s *Server) proveGVisorProbeGone(ctx context.Context) error {
 	return sandboxGroupEmpty(filepath.Join(s.CgroupRoot, want, "cgroup.events"))
 }
 func (s *Server) finishGVisorProbe(ctx context.Context) error {
-	out, err := s.Systemctl(ctx, "show", "-p", runProofProperties, gvisorProbeUnit)
-	if err != nil {
-		return err
-	}
-	m := parseShow(out)
-	if m["ActiveState"] != "inactive" || m["SubState"] != "dead" || !runInactive(m) {
-		if _, err := s.Systemctl(ctx, "stop", gvisorProbeUnit); err != nil {
+	// A probe unit systemd has not loaded, with no cgroup and no drop-in,
+	// is already stopped; only its files are left to remove.
+	if !s.gvisorProbeNeverLoaded(ctx) {
+		out, err := s.Systemctl(ctx, "show", "-p", runProofProperties, gvisorProbeUnit)
+		if err != nil {
 			return err
 		}
-	}
-	if err := s.proveGVisorProbeGone(ctx); err != nil {
-		return err
+		m := parseShow(out)
+		if m["ActiveState"] != "inactive" || m["SubState"] != "dead" || !runInactive(m) {
+			if _, err := s.Systemctl(ctx, "stop", gvisorProbeUnit); err != nil {
+				return err
+			}
+		}
+		if err := s.proveGVisorProbeGone(ctx); err != nil {
+			return err
+		}
 	}
 
 	if _, err := s.removeGenFiles(gvisorProbeUnit, gvisorRemoveBundle); err != nil {
