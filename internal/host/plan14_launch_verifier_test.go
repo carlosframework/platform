@@ -52,6 +52,15 @@ func TestPlan14LaunchVerifierToken(t *testing.T) {
 	}
 }
 
+// launchVerifierDeadlockBound is how long TestPlan14LaunchVerifierCallerOrder
+// waits for the holder, then the caller, after the release is let go. It
+// detects a deadlock, which never finishes, so it is far above any honest
+// latency: the guard-close and guard-rollback callers create and migrate a
+// SQLite registry in that window, about 16 ms on a RAM disk and 58 ms on an
+// NVMe disk, and past the old 2 s bound on a CI worker whose disk the
+// shard's parallel tests share (discussion #851).
+const launchVerifierDeadlockBound = 30 * time.Second
+
 func TestPlan14LaunchVerifierCallerOrder(t *testing.T) {
 	t.Parallel()
 	for _, name := range []string{"idle", "begin", "end", "recover", "activation", "floor-begin", "floor-end", "system-begin", "system-clear", "system-recovery", "guard-close", "guard-rollback"} {
@@ -152,7 +161,7 @@ func TestPlan14LaunchVerifierCallerOrder(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-			case <-time.After(2 * time.Second):
+			case <-time.After(launchVerifierDeadlockBound):
 				t.Fatal("release holder deadlocked")
 			}
 			select {
@@ -160,7 +169,7 @@ func TestPlan14LaunchVerifierCallerOrder(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-			case <-time.After(2 * time.Second):
+			case <-time.After(launchVerifierDeadlockBound):
 				t.Fatal("caller deadlocked")
 			}
 			if verified == 0 {
