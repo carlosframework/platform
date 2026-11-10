@@ -1,0 +1,1376 @@
+{
+  "action": "approve",
+  "guidance": null,
+  "strings": [
+    {
+      "id": "BDP-1",
+      "text": "Billing",
+      "original": "Billing",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-2",
+      "text": "Who pays, how much, and whether it covers what %s costs to run.",
+      "original": "Who pays, how much, and whether it covers what %s costs to run.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-3",
+      "text": "Test mode: these are Stripe test-mode figures, not real money.",
+      "original": "Test mode: these are Stripe test-mode figures, not real money.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-4",
+      "text": "estimated at ECB rates of %s",
+      "original": "estimated at ECB rates of %s",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-5",
+      "text": "Euro figures converted from another currency are estimated at ECB rates of %s.",
+      "original": "Euro figures converted from another currency are estimated at ECB rates of %s.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-6",
+      "text": "estimate",
+      "original": "estimate",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-7",
+      "text": "Not available yet",
+      "original": "Not available yet",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-8",
+      "text": "The hourly read of subscriptions from Stripe is more than two hours old.",
+      "original": "The hourly read of subscriptions from Stripe is more than two hours old.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-9",
+      "text": "The payment record has not caught up with Stripe in the last two hours.",
+      "original": "The payment record has not caught up with Stripe in the last two hours.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-10",
+      "text": "There is no current ECB rate for one of the currencies.",
+      "original": "There is no current ECB rate for one of the currencies.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-11",
+      "text": "A subscription's yearly amount is not known yet.",
+      "original": "A subscription's yearly amount is not known yet.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-12",
+      "text": "Economics does not have complete usage figures for last month.",
+      "original": "Economics does not have complete usage figures for last month.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-13",
+      "text": "Not every day of %s has a complete daily record.",
+      "original": "Not every day of %s has a complete daily record.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-14",
+      "text": "Earnings and margins for a past month show once every day of that month has been recorded.",
+      "original": "Earnings and margins for a past month show once every day of that month has been recorded.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-15",
+      "text": "Page %s of %s",
+      "original": "Page %s of %s",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-16",
+      "text": "Previous",
+      "original": "Previous",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-17",
+      "text": "Next",
+      "original": "Next",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-18",
+      "text": "ARR",
+      "original": "ARR",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-19",
+      "text": "%s before tax",
+      "original": "%s before tax",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-20",
+      "text": "+%s this month",
+      "original": "+%s this month",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-21",
+      "text": "−%s this month",
+      "original": "−%s this month",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-22",
+      "text": "no change this month",
+      "original": "no change this month",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-23",
+      "text": "MRR",
+      "original": "MRR",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-24",
+      "text": "ARR ÷ 12",
+      "original": "ARR ÷ 12",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-25",
+      "text": "Received this month",
+      "original": "Received this month",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-26",
+      "text": "after refunds and Stripe fees, before tax",
+      "original": "after refunds and Stripe fees, before tax",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-27",
+      "text": "Paying accounts",
+      "original": "Paying accounts",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-28",
+      "text": "%s of %s (%s)",
+      "original": "%s of %s (%s)",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-29",
+      "text": "Needs attention",
+      "original": "Needs attention",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-30",
+      "text": "failing renewals or pending cancellations",
+      "original": "failing renewals or pending cancellations",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-31",
+      "text": "ARR by day",
+      "original": "ARR by day",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-32",
+      "text": "Today",
+      "original": "Today",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-33",
+      "text": "ARR in euros at the end of each day",
+      "original": "ARR in euros at the end of each day",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-34",
+      "text": "Day",
+      "original": "Day",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-35",
+      "text": "ARR in euros",
+      "original": "ARR in euros",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-36",
+      "text": "1 day has no complete record and shows no bar.",
+      "original": "1 day has no complete record and shows no bar.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-37",
+      "text": "%s days have no complete record and show no bar.",
+      "original": "%s days have no complete record and show no bar.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-38",
+      "text": "No daily record yet. The first is written within a day.",
+      "original": "No daily record yet. The first is written within a day.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-39",
+      "text": "All paying accounts",
+      "original": "All paying accounts",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-40",
+      "text": "Account",
+      "original": "Account",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-41",
+      "text": "Plan",
+      "original": "Plan",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-42",
+      "text": "Earns a month",
+      "original": "Earns a month",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-43",
+      "text": "Costs a month",
+      "original": "Costs a month",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-44",
+      "text": "Margin",
+      "original": "Margin",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-45",
+      "text": "Renews",
+      "original": "Renews",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-46",
+      "text": "Status",
+      "original": "Status",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-47",
+      "text": "Paid",
+      "original": "Paid",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-48",
+      "text": "Cancels at renewal",
+      "original": "Cancels at renewal",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-49",
+      "text": "Payment failing",
+      "original": "Payment failing",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-50",
+      "text": "paying since %s",
+      "original": "paying since %s",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-51",
+      "text": "The 5 newest, with %s's figures. Earnings are the yearly price ÷ 12 plus once-off payments less refunds, before tax. Costs are estimates from Economics.",
+      "original": "The 5 newest, with %s's figures. Earnings are the yearly price ÷ 12 plus once-off payments less refunds, before tax. Costs are estimates from Economics.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-52",
+      "text": "No account pays yet.",
+      "original": "No account pays yet.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-53",
+      "text": "%s so far, earned",
+      "original": "%s so far, earned",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-54",
+      "text": "Recurring (MRR)",
+      "original": "Recurring (MRR)",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-55",
+      "text": "Once-off",
+      "original": "Once-off",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-56",
+      "text": "Refunds",
+      "original": "Refunds",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-57",
+      "text": "AWS bill (month to date)",
+      "original": "AWS bill (month to date)",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-58",
+      "text": "Profit",
+      "original": "Profit",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-59",
+      "text": "The steady view: yearly payments spread across the year and counted to today, before tax.",
+      "original": "The steady view: yearly payments spread across the year and counted to today, before tax.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-60",
+      "text": "From sign-up to paying",
+      "original": "From sign-up to paying",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-61",
+      "text": "Signed up",
+      "original": "Signed up",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-62",
+      "text": "Made an app",
+      "original": "Made an app",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-63",
+      "text": "Active, last 30 days",
+      "original": "Active, last 30 days",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-64",
+      "text": "Paying",
+      "original": "Paying",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-65",
+      "text": "Money received, by month",
+      "original": "Money received, by month",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-66",
+      "text": "Month",
+      "original": "Month",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-67",
+      "text": "Subscriptions",
+      "original": "Subscriptions",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-68",
+      "text": "Tax",
+      "original": "Tax",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-69",
+      "text": "Stripe fees",
+      "original": "Stripe fees",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-70",
+      "text": "Net received",
+      "original": "Net received",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-71",
+      "text": "AWS bill",
+      "original": "AWS bill",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-72",
+      "text": "Cash after costs",
+      "original": "Cash after costs",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-73",
+      "text": "%s so far",
+      "original": "%s so far",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-74",
+      "text": "Straight from Stripe: what customers paid before tax, what was refunded and what Stripe kept. Tax is shown on its own and never counts as revenue.",
+      "original": "Straight from Stripe: what customers paid before tax, what was refunded and what Stripe kept. Tax is shown on its own and never counts as revenue.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-75",
+      "text": "Recent payments",
+      "original": "Recent payments",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-76",
+      "text": "All payments",
+      "original": "All payments",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-77",
+      "text": "When",
+      "original": "When",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-78",
+      "text": "What",
+      "original": "What",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-79",
+      "text": "Amount",
+      "original": "Amount",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-80",
+      "text": "first year",
+      "original": "first year",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-81",
+      "text": "renewal",
+      "original": "renewal",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-82",
+      "text": "plan change",
+      "original": "plan change",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-83",
+      "text": "Domain",
+      "original": "Domain",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-84",
+      "text": "Once-off payment",
+      "original": "Once-off payment",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-85",
+      "text": "Refund",
+      "original": "Refund",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-86",
+      "text": "Refund reversed",
+      "original": "Refund reversed",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-87",
+      "text": "Payment returned",
+      "original": "Payment returned",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-88",
+      "text": "Refunded",
+      "original": "Refunded",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-89",
+      "text": "Unmatched",
+      "original": "Unmatched",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-90",
+      "text": "Deleted account",
+      "original": "Deleted account",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-91",
+      "text": "No payments yet.",
+      "original": "No payments yet.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-92",
+      "text": "New paying accounts, by week",
+      "original": "New paying accounts, by week",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-93",
+      "text": "This week",
+      "original": "This week",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-94",
+      "text": "New paying accounts each week, last 12 weeks",
+      "original": "New paying accounts each week, last 12 weeks",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-95",
+      "text": "Week starting",
+      "original": "Week starting",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-96",
+      "text": "New paying accounts",
+      "original": "New paying accounts",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-97",
+      "text": "Not paying, by reason",
+      "original": "Not paying, by reason",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-98",
+      "text": "All accounts",
+      "original": "All accounts",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-99",
+      "text": "Why",
+      "original": "Why",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-100",
+      "text": "Accounts",
+      "original": "Accounts",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-101",
+      "text": "Cost to run, %s",
+      "original": "Cost to run, %s",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-102",
+      "text": "Costliest",
+      "original": "Costliest",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-103",
+      "text": "Free plan",
+      "original": "Free plan",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-104",
+      "text": "Sponsored",
+      "original": "Sponsored",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-105",
+      "text": "House (free by arrangement)",
+      "original": "House (free by arrangement)",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-106",
+      "text": "Ours (ops)",
+      "original": "Ours (ops)",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-107",
+      "text": "Shared and idle",
+      "original": "Shared and idle",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-108",
+      "text": "Shared and idle is the AWS bill less every account's estimated cost: idle boxes and shared overhead.",
+      "original": "Shared and idle is the AWS bill less every account's estimated cost: idle boxes and shared overhead.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-109",
+      "text": "Free accounts closest to their limits",
+      "original": "Free accounts closest to their limits",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-110",
+      "text": "All free accounts",
+      "original": "All free accounts",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-111",
+      "text": "Nearest limit",
+      "original": "Nearest limit",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-112",
+      "text": "Used",
+      "original": "Used",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-113",
+      "text": "%s of %s",
+      "original": "%s of %s",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-114",
+      "text": "The accounts most likely to upgrade next.",
+      "original": "The accounts most likely to upgrade next.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-115",
+      "text": "No free account is close to a limit.",
+      "original": "No free account is close to a limit.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-116",
+      "text": "What each account earns and costs a month.",
+      "original": "What each account earns and costs a month.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-117",
+      "text": "Figures are for %s, the last complete month. Costs are estimates from Economics.",
+      "original": "Figures are for %s, the last complete month. Costs are estimates from Economics.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-118",
+      "text": "Group",
+      "original": "Group",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-119",
+      "text": "Free",
+      "original": "Free",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-120",
+      "text": "Sponsored",
+      "original": "Sponsored",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-121",
+      "text": "House",
+      "original": "House",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-122",
+      "text": "Ours",
+      "original": "Ours",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-123",
+      "text": "Apps",
+      "original": "Apps",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-124",
+      "text": "Joined",
+      "original": "Joined",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-125",
+      "text": "Sort by",
+      "original": "Sort by",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-126",
+      "text": "Earnings",
+      "original": "Earnings",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-127",
+      "text": "Costs",
+      "original": "Costs",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-128",
+      "text": "Margin",
+      "original": "Margin",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-129",
+      "text": "Newest",
+      "original": "Newest",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-130",
+      "text": "Closest to a limit",
+      "original": "Closest to a limit",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-131",
+      "text": "Sorted by newest instead. %s",
+      "original": "Sorted by newest instead. %s",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-132",
+      "text": "No account is on the free plan.",
+      "original": "No account is on the free plan.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-133",
+      "text": "No account is sponsored.",
+      "original": "No account is sponsored.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-134",
+      "text": "No account is free by arrangement.",
+      "original": "No account is free by arrangement.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-135",
+      "text": "There is no operations account.",
+      "original": "There is no operations account.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-136",
+      "text": "Payments",
+      "original": "Payments",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-137",
+      "text": "Every payment Stripe has taken or paid back, newest first.",
+      "original": "Every payment Stripe has taken or paid back, newest first.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-138",
+      "text": "All months",
+      "original": "All months",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-139",
+      "text": "Kind",
+      "original": "Kind",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-140",
+      "text": "All kinds",
+      "original": "All kinds",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-141",
+      "text": "Charged",
+      "original": "Charged",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-142",
+      "text": "Net in euros",
+      "original": "Net in euros",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-143",
+      "text": "Fee",
+      "original": "Fee",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-144",
+      "text": "No payments match these filters.",
+      "original": "No payments match these filters.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-145",
+      "text": "Paying accounts",
+      "original": "Paying accounts",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-146",
+      "text": "%s a year",
+      "original": "%s a year",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-147",
+      "text": "Billing",
+      "original": "Billing",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-148",
+      "text": "Stripe test mode",
+      "original": "Stripe test mode",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-149",
+      "text": "%s seats",
+      "original": "%s seats",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDP-150",
+      "text": "%s packs",
+      "original": "%s packs",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDC-20",
+      "text": "a subscription's yearly amount is not known yet",
+      "original": "a subscription's yearly amount is not known yet",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    },
+    {
+      "id": "BDC-36",
+      "text": "`payments` lists the money Stripe has taken and paid back, newest first, up to 500 lines: when it happened (UTC), the account, the kind, the amount charged, the tax, what settled in the currency Stripe pays out in, and Stripe's fee. `-month 2026-11` keeps one month. `-kind` keeps one of `subscription`, `once-off`, `refund`, `fee` or `unmatched`, a payment from a Stripe customer the console can't match to an account.",
+      "original": "`payments` lists the money Stripe has taken and paid back, newest first, up to 500 lines: when it happened (UTC), the account, the kind, the amount charged, the tax, what settled in the currency Stripe pays out in, and Stripe's fee. `-month 2026-11` keeps one month. `-kind` keeps one of `subscription`, `once-off`, `refund`, `fee` or `unmatched`, a payment from a Stripe customer the console can't match to an account.",
+      "edited": false,
+      "rerolled": false,
+      "rerolls": [],
+      "done": false
+    }
+  ],
+  "review": "qvntfzakoafxuulgbactxeeka4",
+  "generation": 1
+}

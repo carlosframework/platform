@@ -18,8 +18,10 @@
      text; the tone is a second signal, never the only one. */}}
 {{define "op_status"}}<span rst-status rst-tone="{{if .Tone}}{{.Tone}}{{else}}neutral{{end}}">{{.Label}}</span>{{end}}
 
-{{/* stat: one reading in an rst-stats band. Delta carries its own sign. */}}
-{{define "op_stat"}}<div rst-stat{{if .Lead}}="lead"{{end}}><span rst-stat-label>{{.Label}}</span><span rst-stat-num>{{.Value}}</span>{{with .Delta}}<span rst-stat-delta rst-tone="{{if $.Tone}}{{$.Tone}}{{else}}neutral{{end}}">{{.}}</span>{{end}}{{with .Note}}<span rst-stat-note>{{.}}</span>{{end}}</div>{{end}}
+{{/* stat: one reading in an rst-stats band. Delta carries its own sign.
+     With an Href the whole cell is one link (one focus stop), its Flag
+     and Link word after the note. */}}
+{{define "op_stat"}}{{if .Href}}<a rst-stat{{if .Lead}}="lead"{{end}} href="{{.Href}}">{{else}}<div rst-stat{{if .Lead}}="lead"{{end}}>{{end}}<span rst-stat-label>{{.Label}}</span><span rst-stat-num>{{.Value}}</span>{{with .Delta}}<span rst-stat-delta rst-tone="{{if $.Tone}}{{$.Tone}}{{else}}neutral{{end}}">{{.}}</span>{{end}}{{with .Note}}<span rst-stat-note>{{.}}</span>{{end}}{{with .Flag}}<span rst-status rst-tone="neutral" co-statflag>{{.}}</span>{{end}}{{if .Href}}{{with .Link}}<span co-statlink>{{.}}</span>{{end}}</a>{{else}}</div>{{end}}{{end}}
 
 {{/* empty-state: an optional <h2> and one sentence, with no call to
      action on the operator pages. */}}

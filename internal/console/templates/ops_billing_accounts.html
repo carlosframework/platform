@@ -1,0 +1,34 @@
+{{/* Accounts (/fleet/billing/accounts, opbilling.go): what each account
+     earns and costs, one group at a time, sorted, 50 to a page. Every word
+     comes from opbilling_copy.go through .OpBillingAccounts (its fixed
+     words as .W); every money cell is an opMoneyFigure, printed by
+     op_bill_fig (ops_billing.html). Each row is co-rowlink: its rst-nm
+     link opens the account and covers the row. */}}
+{{define "ops_billing_accounts"}}{{template "op_top" .}}
+{{template "op_billing_head" .OpBillingAccounts}}
+{{with .OpBillingAccounts}}{{$w := .W}}
+{{with .RateNote}}<p co-note>{{.}}</p>{{end}}
+<div co-billbar>
+  {{template "op_seg_tabs" .Tabs}}
+  <div co-billsort><span aria-hidden="true">{{$w.SortBy}}</span>{{template "op_seg_tabs" .Sort}}</div>
+</div>
+{{with .Fallback}}<p co-note>{{.}}</p>{{end}}
+{{if .Rows}}
+<div rst-card co-cols="billaccounts">
+  <div rst-lrow="head"><span>{{$w.ColAccount}}</span><span>{{$w.ColPlan}}</span><span co-num>{{$w.ColApps}}</span><span co-num>{{$w.ColEarns}}</span><span co-num>{{$w.ColCosts}} <small>{{$w.Estimate}}</small></span><span co-num>{{$w.ColMargin}}</span><span>{{$w.ColJoined}}</span></div>
+  {{- range .Rows}}
+  <div rst-lrow co-rowlink><a class="rst-nm" href="{{.Href}}">{{.Name}}</a><span>{{.Plan}}{{with .PlanNote}}<small co-sub>{{.}}</small>{{end}}</span><span co-num>{{opnum .Apps}}</span>{{template "op_bill_fig" .Earns}}{{template "op_bill_fig" .Costs}}{{template "op_bill_fig" .Margin}}<span class="rst-cell-mut">{{.Joined}}</span></div>
+  {{- end}}
+</div>
+<p co-note>{{.MonthNote}}</p>
+{{with .HistoryNote}}<p co-note>{{.}}</p>{{end}}
+{{template "op_bill_whys" .Whys}}
+{{if .PageLine}}<nav rst-pagination aria-label="{{.PageLine}}">
+  {{- if .Prev}}<a href="{{.Prev}}">{{$w.Prev}}</a>{{else}}<span rst-pagination-disabled>{{$w.Prev}}</span>{{end}}
+  <span aria-current="page">{{.PageLine}}</span>
+  {{- if .Next}}<a href="{{.Next}}">{{$w.Next}}</a>{{else}}<span rst-pagination-disabled>{{$w.Next}}</span>{{end}}
+</nav>{{end}}
+{{else}}{{template "op_empty" (opEmpty "" .Empty)}}
+{{template "op_bill_whys" .Whys}}{{end}}
+{{end}}
+{{template "op_bottom" .}}{{end}}

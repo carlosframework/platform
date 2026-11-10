@@ -339,6 +339,14 @@ type usageSweep struct {
 	// defaults to false for it, matching the honesty rule: a caller must
 	// show "unmetered", never a zero that reads as "confirmed no egress".
 	EgressMetered map[string]bool
+	// ReadFailures counts the metrics and edge day objects in [from, to]
+	// that exist but could not be used: a Get that failed with anything
+	// but os.ErrNotExist (an over-cap object included), or a body that
+	// does not parse. An absent object is not a failure. A day can be
+	// covered by one box's good object while another box's failed, so
+	// CoveredDays alone cannot say a sweep read everything; a sweep with
+	// ReadFailures above 0 is not a complete read.
+	ReadFailures int
 }
 
 // sweepUsage reads every UTC day in [from, to] (both truncated to midnight,
@@ -433,12 +441,18 @@ func (s *Server) sweepUsage(ctx context.Context, st release.Store, from, to time
 			box := strings.TrimSuffix(strings.TrimPrefix(boxPrefix, metricsBoxesPrefix), "/")
 			raw, _, gerr := st.Get(ctx, metrics.DayKey(box, date))
 			if gerr != nil {
-				continue // missing = skip, uncovered by this box
+				// Missing = skip, uncovered by this box. Any other
+				// failure skips it too, but is counted.
+				if !errors.Is(gerr, os.ErrNotExist) {
+					sweep.ReadFailures++
+				}
+				continue
 			}
 			var roll metrics.DayRollup
 			if jerr := json.Unmarshal(raw, &roll); jerr != nil {
 				log.Printf("console: sweep usage: parse %s: %v", metrics.DayKey(box, date), jerr)
 				jobFailed(ctx, fmt.Errorf("sweep usage: parse %s: %w", metrics.DayKey(box, date), jerr))
+				sweep.ReadFailures++
 				continue
 			}
 			covered = true
@@ -497,12 +511,18 @@ func (s *Server) sweepUsage(ctx context.Context, st release.Store, from, to time
 			box := strings.TrimSuffix(strings.TrimPrefix(boxPrefix, usage.EdgeBoxesPrefix), "/")
 			raw, _, gerr := st.Get(ctx, usage.EdgeDayKey(box, date))
 			if gerr != nil {
-				continue // missing = skip, uncovered by this box
+				// Missing = skip, uncovered by this box; any other
+				// failure is counted.
+				if !errors.Is(gerr, os.ErrNotExist) {
+					sweep.ReadFailures++
+				}
+				continue
 			}
 			var ed usage.EdgeDay
 			if jerr := json.Unmarshal(raw, &ed); jerr != nil {
 				log.Printf("console: sweep usage: parse %s: %v", usage.EdgeDayKey(box, date), jerr)
 				jobFailed(ctx, fmt.Errorf("sweep usage: parse %s: %w", usage.EdgeDayKey(box, date), jerr))
+				sweep.ReadFailures++
 				continue
 			}
 			covered = true

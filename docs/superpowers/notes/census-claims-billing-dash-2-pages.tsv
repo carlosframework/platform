@@ -1,0 +1,3 @@
+# billing_cli_copy.go: BDC-20 string constant reworded; no unit or read changed
+# billing_cli.go: formatMinor reads the zero-decimal list from internal/minorunits instead of a local map; same list, no read added
+# internal/minorunits/minorunits.go: new leaf package (strings only): ZeroDecimal(currency) over a fixed map; no I/O

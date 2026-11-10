@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/clireg"
+	"github.com/carlosframework/platform/internal/minorunits"
 )
 
 // billingProblemReply mirrors the console door's wire shape.
@@ -458,16 +459,9 @@ func printBillingPayments(w io.Writer, list []billingPaymentReply) {
 // currency; any other prints its code in capitals and a space.
 var currencySymbols = map[string]string{"eur": "€", "usd": "$", "gbp": "£"}
 
-// zeroDecimalCurrencies are the currencies whose minor unit is the whole
-// unit (Stripe's zero-decimal list): 1200 jpy is ¥1,200, not 12.00.
-var zeroDecimalCurrencies = map[string]bool{
-	"bif": true, "clp": true, "djf": true, "gnf": true, "jpy": true, "kmf": true, "krw": true, "mga": true,
-	"pyg": true, "rwf": true, "ugx": true, "vnd": true, "vuv": true, "xaf": true, "xof": true, "xpf": true,
-}
-
 // formatMinor formats minor units of currency, with a comma between
 // thousands: two decimals (€2,400.00, -$12.00), or none for a
-// zero-decimal currency (JPY 1,200).
+// zero-decimal currency (JPY 1,200; minorunits.ZeroDecimal).
 func formatMinor(minor int64, currency string) string {
 	sign := ""
 	u := uint64(minor)
@@ -476,7 +470,8 @@ func formatMinor(minor int64, currency string) string {
 	}
 	cur := strings.ToLower(currency)
 	whole, cents := u, uint64(0)
-	if !zeroDecimalCurrencies[cur] {
+	zero := minorunits.ZeroDecimal(cur)
+	if !zero {
 		whole, cents = u/100, u%100
 	}
 	digits := strconv.FormatUint(whole, 10)
@@ -491,7 +486,7 @@ func formatMinor(minor int64, currency string) string {
 	if !ok {
 		symbol = strings.ToUpper(currency) + " "
 	}
-	if zeroDecimalCurrencies[cur] {
+	if zero {
 		return sign + symbol + b.String()
 	}
 	return fmt.Sprintf("%s%s%s.%02d", sign, symbol, b.String(), cents)

@@ -55,7 +55,7 @@ const (
 	cliBillingCopyWhyFacts    = "the hourly read of subscriptions from stripe is more than two hours old"
 	cliBillingCopyWhyPayments = "the payment record has not caught up with stripe in the last two hours"
 	cliBillingCopyWhyRates    = "there is no current ecb rate for one of the currencies"
-	cliBillingCopyWhyAmounts  = "a paying account's yearly amount is not known yet"
+	cliBillingCopyWhyAmounts  = "a subscription's yearly amount is not known yet"
 
 	cliBillingCopyPaymentsHeader   = "when (utc)  account  kind  reason  charged  tax  settled  fee  detail"
 	cliBillingCopyNoPayments       = "no payments to show"

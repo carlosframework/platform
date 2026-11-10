@@ -2,8 +2,13 @@
 package main
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
+	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -92,4 +97,175 @@ func TestApprovedBillingDashboardCopy(t *testing.T) {
 		problems = append(problems, "every row of the record is built by Task 9, but billingDashboardCopyBuilt names "+strconv.Itoa(len(built)))
 	}
 	reportAll(t, append(problems, checkMovesApplied(whole, ".")...))
+}
+
+// The copy gate of the billing dashboard plan 2, the operator Billing pages.
+// The record is docs/superpowers/plans/2026-11-09-billing-dashboard-2-copy.md:
+// BDP-1 to BDP-150, whose files are relative to internal/console/, and the
+// two Plan 1 rows it carried to review again (BDC-20, BDC-36).
+//
+//   - TestBillingPagesCopyInventory: the record names exactly
+//     billingPagesCopyIDs, and no row holds an em dash;
+//   - TestApprovedBillingPagesCopy: every BDP row is in billingPagesCopyBuilt,
+//     is approved, and is one constant of internal/console/opbilling_copy.go
+//     (named by its "// BDP-n:" comment) whose value is the row's text byte
+//     for byte.
+//     The record's BDC rows are the same text as Plan 1's record, which
+//     TestApprovedBillingDashboardCopy checks in the code and docs.
+const billingPagesCopyRecordPath = "docs/superpowers/plans/2026-11-09-billing-dashboard-2-copy.md"
+
+const billingPagesCopyRoot = "internal/console"
+
+var billingPagesCopyIDPattern = regexp.MustCompile(`^(BDP|BDC)-[0-9]+$`)
+
+// billingPagesCopyIDs is the record's inventory, pinned: BDP-1 to BDP-150,
+// then BDC-20 and BDC-36.
+var billingPagesCopyIDs = func() []string {
+	ids := make([]string, 0, 152)
+	for i := 1; i <= 150; i++ {
+		ids = append(ids, "BDP-"+strconv.Itoa(i))
+	}
+	return append(ids, "BDC-20", "BDC-36")
+}()
+
+// billingPagesCopyBuilt is every BDP row the code carries: all of them,
+// since Task 2 wrote each row's constant in opbilling_copy.go. Later tasks
+// only use the constants.
+var billingPagesCopyBuilt = func() []string {
+	ids := make([]string, 0, 150)
+	for i := 1; i <= 150; i++ {
+		ids = append(ids, "BDP-"+strconv.Itoa(i))
+	}
+	return ids
+}()
+
+// billingPagesCopyFile is where every BDP row lives, under
+// billingPagesCopyRoot.
+const billingPagesCopyFile = "opbilling_copy.go"
+
+// billingPagesConstPattern is a row constant's id comment: "// BDP-n: ...".
+var billingPagesConstPattern = regexp.MustCompile(`^// (BDP-[0-9]+): `)
+
+// billingPagesConsts reads opbilling_copy.go: each constant's BDP id (from
+// the comment above it) and its string value. It refuses a constant with no
+// id, an id on two constants, and a value that is not one string literal.
+func billingPagesConsts(src []byte) (map[string]string, []string) {
+	f, err := parser.ParseFile(token.NewFileSet(), billingPagesCopyFile, src, parser.ParseComments)
+	if err != nil {
+		return nil, []string{err.Error()}
+	}
+	out := map[string]string{}
+	var problems []string
+	for _, d := range f.Decls {
+		g, ok := d.(*ast.GenDecl)
+		if !ok || g.Tok != token.CONST {
+			continue
+		}
+		for _, sp := range g.Specs {
+			vs := sp.(*ast.ValueSpec)
+			name := vs.Names[0].Name
+			var id string
+			if vs.Doc != nil {
+				for _, c := range vs.Doc.List {
+					if m := billingPagesConstPattern.FindStringSubmatch(c.Text); m != nil {
+						id = m[1]
+					}
+				}
+			}
+			if id == "" || len(vs.Names) != 1 || len(vs.Values) != 1 {
+				problems = append(problems, name+": not one constant under one \"// BDP-n: \" comment")
+				continue
+			}
+			lit, ok := vs.Values[0].(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				problems = append(problems, name+" ("+id+"): its value is not one string literal")
+				continue
+			}
+			v, err := strconv.Unquote(lit.Value)
+			if err != nil {
+				problems = append(problems, name+" ("+id+"): "+err.Error())
+				continue
+			}
+			if _, dup := out[id]; dup {
+				problems = append(problems, id+" is the comment of two constants")
+				continue
+			}
+			out[id] = v
+		}
+	}
+	return out, problems
+}
+
+func mustParseBillingPagesCopyRecord(t *testing.T) []copyRow {
+	t.Helper()
+	raw, err := os.ReadFile(billingPagesCopyRecordPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := parseCopyTable(string(raw), billingPagesCopyRecordPath, billingPagesCopyIDPattern, "a BDP-<n> or BDC-<n>")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rows
+}
+
+func TestBillingPagesCopyInventory(t *testing.T) {
+	rows := mustParseBillingPagesCopyRecord(t)
+	reportAll(t, checkMovesInventory(rows, billingPagesCopyIDs))
+	reportAll(t, checkMovesNoEmDash(rows))
+}
+
+func TestApprovedBillingPagesCopy(t *testing.T) {
+	rows := mustParseBillingPagesCopyRecord(t)
+	built, problems := entryBuiltRows(rows, billingPagesCopyBuilt, "billingPagesCopyBuilt")
+	src, err := os.ReadFile(filepath.Join(billingPagesCopyRoot, billingPagesCopyFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	consts, cp := billingPagesConsts(src)
+	problems = append(problems, cp...)
+	// Every built row is its own constant, equal to the record byte for
+	// byte, and the file holds no constant the record does not have.
+	seen := map[string]bool{}
+	for _, r := range built {
+		if !strings.HasPrefix(r.ID, "BDP-") {
+			problems = append(problems, "billingPagesCopyBuilt names "+r.ID+": the BDC rows are built through Plan 1's record")
+			continue
+		}
+		if r.Path() != billingPagesCopyFile {
+			problems = append(problems, r.ID+": the record's file is "+r.Path()+", not "+billingPagesCopyFile)
+		}
+		seen[r.ID] = true
+		got, ok := consts[r.ID]
+		switch {
+		case !ok:
+			problems = append(problems, r.ID+": "+billingPagesCopyFile+" has no constant for it")
+		case got != r.Text:
+			problems = append(problems, r.ID+": the constant is "+strconv.Quote(got)+", the approved text "+strconv.Quote(r.Text))
+		}
+	}
+	var extra []string
+	for id := range consts {
+		if !seen[id] {
+			extra = append(extra, id)
+		}
+	}
+	sort.Strings(extra)
+	for _, id := range extra {
+		problems = append(problems, billingPagesCopyFile+" has a constant for "+id+", which billingPagesCopyBuilt does not name")
+	}
+	// The follow-ups: the approved text replaced Plan 1's row.
+	plan1 := map[string]copyRow{}
+	for _, r := range mustParseBillingDashboardCopyRecord(t) {
+		plan1[r.ID] = r
+	}
+	for _, r := range rows {
+		if !strings.HasPrefix(r.ID, "BDC-") || r.Status != "approved" {
+			continue
+		}
+		if p, ok := plan1[r.ID]; !ok || p.Text != r.Text || p.Status != "approved" {
+			problems = append(problems, r.ID+": Plan 1's record does not carry the approved text "+strconv.Quote(r.Text))
+		}
+	}
+	reportAll(t, problems)
 }

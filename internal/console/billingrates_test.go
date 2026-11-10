@@ -44,6 +44,15 @@ func TestEURCents(t *testing.T) {
 	if got, ok := r.eurCents(2400, "eur"); !ok || got != 2400 {
 		t.Errorf("eurCents(2400, eur) = %d, %v; want 2400, true", got, ok)
 	}
+	// A zero-decimal currency's minor unit is its whole unit: ¥1,200 at
+	// 160 per euro is €7.50, and a refund converts the same way.
+	r.PerEUR["jpy"] = 160
+	if got, ok := r.eurCents(1200, "jpy"); !ok || got != 750 {
+		t.Errorf("eurCents(1200, jpy) = %d, %v; want 750, true", got, ok)
+	}
+	if got, ok := r.eurCents(-400, "jpy"); !ok || got != -250 {
+		t.Errorf("eurCents(-400, jpy) = %d, %v; want -250, true", got, ok)
+	}
 	if got, ok := r.eurCents(2400, "chf"); ok {
 		t.Errorf("eurCents(2400, chf) = %d, true; want false", got)
 	}

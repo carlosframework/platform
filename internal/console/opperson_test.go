@@ -62,7 +62,7 @@ func TestPersonPageIsOperatorOnly(t *testing.T) {
 	}
 	// The operator sees the page, in the shell, under People and accounts.
 	body := personGet(t, fx, w.c, "ann@example.com")
-	assertOpShell(t, "/fleet/people/ann@example.com", body)
+	assertOpShell(t, "/fleet/people/ann@example.com", body, false)
 }
 
 // TestPersonPageUnknownAddressWritesNothing: an address with no users row

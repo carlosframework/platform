@@ -743,3 +743,75 @@ func TestEconomicsTierDoor(t *testing.T) {
 		t.Fatalf("account tier after operator POST = %q, want %q", got, want)
 	}
 }
+
+// failDayStore fails one key's Get with an injected error; every other
+// read goes to the store below.
+type failDayStore struct {
+	release.Store
+	key string
+}
+
+func (f failDayStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if key == f.key {
+		return nil, "", errors.New("injected read failure")
+	}
+	return f.Store.Get(ctx, key)
+}
+
+// TestSweepUsageCountsReadFailures: a metrics day that exists but cannot
+// be read is counted, even though the same day's edge object covers the
+// day; an absent metrics day is not a failure. Through LoadEconomics the
+// view carries the count and econComplete refuses it.
+func TestSweepUsageCountsReadFailures(t *testing.T) {
+	now := time.Now().UTC()
+	today := now.Truncate(24 * time.Hour)
+	date := usage.DayOf(today)
+	failing := metrics.DayKey("box1", date)
+	fx := newConsoleFixtureWith(t, consoleFixtureOptions{WrapReleases: func(st release.Store) release.Store {
+		return failDayStore{Store: st, key: failing}
+	}})
+	ctx := context.Background()
+
+	roll := metrics.DayRollup{V: 1, Box: "box1", Date: date, Hours: map[string]metrics.HourAgg{}}
+	putStoreJSON(t, fx.rel, failing, roll)
+	putStoreJSON(t, fx.rel, usage.EdgeDayKey("box1", date), usage.EdgeDay{
+		V: 1, Box: "box1", Date: date,
+		Hours: map[string]map[string]usage.EdgeRow{"09": {
+			"a.bab.oncarlos.test": {Account: fixtureAcct, App: fixtureApp, Requests: 4000, BytesOut: 2e9},
+		}},
+	})
+	// box2 is listed (it wrote a day before the period) but has no day in
+	// the period: absent, not a failure.
+	before := usage.DayOf(today.AddDate(0, 0, -40))
+	putStoreJSON(t, fx.rel, metrics.DayKey("box2", before), metrics.DayRollup{V: 1, Box: "box2", Date: before, Hours: map[string]metrics.HourAgg{}})
+
+	attrib, _, err := fx.srv.loadAttributionForEconomics()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sweep, err := fx.srv.sweepUsage(ctx, fx.srv.cfg.Releases, today, today, attrib)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sweep.CoveredDays != sweep.PeriodDays || sweep.PeriodDays != 1 {
+		t.Errorf("covered %d of %d days, want 1 of 1 (the edge object covers the day)", sweep.CoveredDays, sweep.PeriodDays)
+	}
+	if sweep.ReadFailures != 1 {
+		t.Errorf("ReadFailures = %d, want 1 (box1's metrics day; box2's absent day is not a failure)", sweep.ReadFailures)
+	}
+
+	view, err := fx.srv.LoadEconomics(ctx, "mtd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.ReadFailures != 1 {
+		t.Errorf("view.ReadFailures = %d, want 1", view.ReadFailures)
+	}
+	// Read as the billing pages' "last" view of its month, so only the
+	// read failure can make it incomplete.
+	last := *view
+	last.Period = "last"
+	if econComplete(&last, nil, lastCompleteMonth(last.GeneratedAt)) {
+		t.Error("econComplete = true for a view with a read failure")
+	}
+}

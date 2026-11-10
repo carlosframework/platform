@@ -19,10 +19,14 @@ type opPill struct{ Label, Tone string }
 
 // opStat is op_stat's data: one reading in an rst-stats band. Value is
 // preformatted; Delta carries its own sign; Tone colours the delta and is
-// the caller's call, never derived from the sign.
+// the caller's call, never derived from the sign. Href, when set, makes
+// the whole cell one link there, with Link its word after the note; Flag
+// is a word shown as a status after the note (the Dashboard's billing
+// tile in test mode).
 type opStat struct {
 	Label, Value, Delta, Tone, Note string
 	Lead                            bool
+	Href, Link, Flag                string
 }
 
 // opEmpty is op_empty's data: an optional <h2> and one sentence. The

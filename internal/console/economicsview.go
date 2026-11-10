@@ -62,6 +62,10 @@ type EconomicsView struct {
 	Boxes                   []BoxEconomics
 	Bills                   []economics.Bill // this month + previous, if present
 	CoveredDays, PeriodDays int
+	// ReadFailures is the sweep's count of usage day objects that exist
+	// but could not be read or parsed (usageSweep.ReadFailures). A view
+	// with any is not a complete read, however many days it covers.
+	ReadFailures int
 	// DaysInMonth is the CURRENT real calendar month's length (statementsPass's
 	// own daysInMonth derivation: time.Date(y, mo+1, 0, ...).Day()) —
 	// deliberately NOT PeriodDays, which on "mtd" is only the number of days
@@ -703,6 +707,7 @@ func (s *Server) buildEconomicsView(ctx context.Context, period string) (*Econom
 		Bills:           bills,
 		CoveredDays:     sweep.CoveredDays,
 		PeriodDays:      sweep.PeriodDays,
+		ReadFailures:    sweep.ReadFailures,
 		DaysInMonth:     daysInMonth,
 		DataJSON:        template.JS(raw),
 		Tiers:           tiers,

@@ -19,10 +19,10 @@
     {{- end}}
   </div>
 </div>
-{{with .Stats}}
+{{$na := .NotAvailable}}{{with .Stats}}
 <div rst-stats rst-card>
   {{- range .}}
-  {{template "op_stat" .}}
+  {{if eq .Value $na}}<div co-statna>{{template "op_stat" .}}</div>{{else}}{{template "op_stat" .}}{{end}}
   {{- end}}
 </div>
 {{end}}
