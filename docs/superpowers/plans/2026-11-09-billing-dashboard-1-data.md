@@ -874,7 +874,8 @@ and §5; Plan 3 (written separately) covers §4.5.
 - `docs/site/cli.md` `### carlos billing`: one paragraph for the two verbs
   and their example lines.
 - `docs/site/plans.md`: one sentence after the variables table saying the
-  key also needs read access to balance, charges and refunds, and that
+  key also needs read access to Balance, Balance Transaction Sources,
+  Charges and Refunds, and Invoices (corrected 2026-11-10), and that
   Stripe's webhook also sends `charge.succeeded`, `charge.captured` and
   `charge.refunded`.
 - `scripts/stripe-setup.sh`: the `WEBHOOK_PROBLEM` line that says "the six".
@@ -977,8 +978,10 @@ and §5; Plan 3 (written separately) covers §4.5.
 
 ## After the plan
 
-- Before the first roll that carries this, Paul adds Balance, Charges and
-  Refunds read to the dev and flagship restricted keys, and the three
+- Before the first roll that carries this, Paul adds Balance, Balance
+  Transaction Sources (for `expand[]=data.source` on balance transactions),
+  Charges and Refunds, and Invoices read to the dev and flagship restricted
+  keys (Sources corrected 2026-11-10), and the three
   charge events to both webhook endpoints. Without them the money pass
   fails its job and nothing else changes; once added, the next hourly pass
   backfills everything.

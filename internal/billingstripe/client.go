@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/carlosframework/platform/internal/billing"
 )
@@ -42,10 +43,13 @@ const (
 	requestTimeout = 15 * time.Second
 )
 
-// Stable, sanitized error codes. Error never carries a response body,
-// a Stripe error "message" (which can echo request parameters back) or
-// any request secret — only these codes plus the HTTP status and, for a
-// parsed Stripe API error, Stripe's own "type" and "code" enum values.
+// Stable, sanitized error codes. Error never carries a response body or
+// any request secret: only these codes plus the HTTP status and, for a
+// parsed Stripe API error, Stripe's own "type", "code" and "param" values.
+// Stripe's "message" (which can echo request parameters back) travels only
+// on a 401 or 403, where it describes the key, not the request: it names
+// the permission a restricted key lacks. Any key-shaped token in it is
+// redacted.
 const (
 	CodeInvalidParams         = "invalid_params"
 	CodeInvalidID             = "invalid_id"
@@ -72,6 +76,10 @@ type Error struct {
 	// StripeParam is Stripe's error "param" field: the request parameter
 	// the refusal is about. Present only for CodeAPIError.
 	StripeParam string
+	// StripeMessage is Stripe's error "message", present only for a
+	// CodeAPIError on a 401 or 403 (see stripeKeyMessage): control
+	// characters dropped, key-shaped tokens redacted, length capped.
+	StripeMessage string
 	// Replayed reports that the provider answered from its memory of an
 	// earlier request under the same idempotency key (its
 	// Idempotent-Replayed header), and ran nothing now.
@@ -100,6 +108,12 @@ func (e *Error) Error() string {
 	}
 	if e.StripeCode != "" {
 		parts = append(parts, "stripe_code="+e.StripeCode)
+	}
+	if e.StripeParam != "" {
+		parts = append(parts, "stripe_param="+e.StripeParam)
+	}
+	if e.StripeMessage != "" {
+		parts = append(parts, "stripe_message="+strconv.Quote(e.StripeMessage))
 	}
 	if e.Cause != nil {
 		parts = append(parts, "cause="+e.Cause.Error())
@@ -201,11 +215,60 @@ type stripeErrorEnvelope struct {
 		Type  string `json:"type"`
 		Code  string `json:"code"`
 		Param string `json:"param"`
-		// message and param are deliberately not decoded: Stripe's message
-		// text can interpolate request parameters (card numbers' last four,
-		// email addresses, free-text fields), and this package promises
-		// never to surface response-body content in an error.
+		// Message is kept only for a 401 or 403 (stripeKeyMessage): on
+		// other statuses Stripe's text can interpolate request parameters
+		// (card numbers' last four, email addresses, free-text fields).
+		Message string `json:"message"`
 	} `json:"error"`
+}
+
+// maxStripeMessage caps the message an Error carries, in bytes.
+const maxStripeMessage = 400
+
+// keyToken matches a whole word holding anything shaped like a Stripe key
+// or signing secret, masked or not, wherever in the word it starts
+// ("x_rk_live_..." too): Stripe masks keys in its messages, but redact
+// anyway. A plain word that happens to hold "sk_" ("desk_top") is
+// redacted as well; over-redacting a log line is the safe side.
+var keyToken = regexp.MustCompile(`(?i)[A-Za-z0-9_*.\-]*(?:rk|sk|pk|whsec)_[A-Za-z0-9_*.\-]*`)
+
+// stripeKeyMessage is a 401 or 403 message made safe to log: control
+// characters dropped first, so dropping one cannot rejoin a key the
+// redaction already passed over, then key-shaped tokens redacted, then
+// capped at maxStripeMessage bytes on a rune boundary.
+func stripeKeyMessage(msg string) string {
+	msg = strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\t' {
+			return ' '
+		}
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) || r == '\u2028' || r == '\u2029' || r == utf8.RuneError {
+			return -1
+		}
+		return r
+	}, msg)
+	msg = keyToken.ReplaceAllString(msg, "[redacted]")
+	msg = strings.TrimSpace(msg)
+	if len(msg) > maxStripeMessage {
+		cut := maxStripeMessage
+		for cut > 0 && !utf8.RuneStart(msg[cut]) {
+			cut--
+		}
+		msg = msg[:cut] + "..."
+	}
+	return msg
+}
+
+// keyWord matches a Stripe error code or param name: a short word of
+// lowercase letters, digits, underscores, dots and brackets.
+var keyWord = regexp.MustCompile(`^[a-z0-9_.\[\]]{1,64}$`)
+
+// stripeKeyWord keeps a 401 or 403 error's code or param when it is
+// word-shaped and not key-shaped, and drops it otherwise.
+func stripeKeyWord(v string) string {
+	if !keyWord.MatchString(v) || keyToken.MatchString(v) {
+		return ""
+	}
+	return v
 }
 
 // response is what every answer carries besides its body.
@@ -308,7 +371,7 @@ func (c *Client) exchange(ctx context.Context, method, path, query string, body 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var env stripeErrorEnvelope
 		_ = json.Unmarshal(respBody, &env) // best-effort; body itself never leaves this function
-		return meta, &Error{
+		apiErr := &Error{
 			Code:        CodeAPIError,
 			HTTPStatus:  resp.StatusCode,
 			StripeType:  safeErrorEnum(env.Error.Type),
@@ -316,6 +379,16 @@ func (c *Client) exchange(ctx context.Context, method, path, query string, body 
 			StripeParam: safeErrorParam(env.Error.Param),
 			Replayed:    meta.Replayed,
 		}
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			apiErr.StripeMessage = stripeKeyMessage(env.Error.Message)
+			if apiErr.StripeCode == "" {
+				apiErr.StripeCode = stripeKeyWord(env.Error.Code)
+			}
+			if apiErr.StripeParam == "" {
+				apiErr.StripeParam = stripeKeyWord(env.Error.Param)
+			}
+		}
+		return meta, apiErr
 	}
 
 	if out == nil {

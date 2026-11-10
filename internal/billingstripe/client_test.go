@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func testClient(t *testing.T, base string) *Client {
@@ -444,6 +445,78 @@ func TestDo_APIErrorSanitized(t *testing.T) {
 	for _, secret := range []string{"4242", "Jane Roe", "jane@example.com", "customer[email]", "Sensitive"} {
 		if strings.Contains(msg, secret) {
 			t.Fatalf("Error() leaked response-body content %q: %s", secret, msg)
+		}
+	}
+}
+
+// A restricted key missing a permission gets a 403 whose message names
+// the permission. The error carries that message, so the log says what to
+// grant, with every key-shaped token redacted.
+func TestDo_PermissionErrorCarriesMessage(t *testing.T) {
+	const message = "The provided key 'rk_live_51AbCdEfGhIjKlMnOpQrStUv' does not have the required permissions for this endpoint on account 'acct_1'. Having the 'rak_balance_transaction_source_read' permission would allow this request to continue."
+	for _, status := range []int{http.StatusForbidden, http.StatusUnauthorized} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(status)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{
+					"type":    "invalid_request_error",
+					"code":    "secret_key_required",
+					"param":   "expand[0]",
+					"message": message,
+				},
+			})
+		}))
+		c := testClient(t, srv.URL)
+		_, err := c.GetSubscription(context.Background(), "sub_1")
+		srv.Close()
+		e, ok := err.(*Error)
+		if !ok || e.Code != CodeAPIError || e.HTTPStatus != status {
+			t.Fatalf("%d: err = %v, want CodeAPIError", status, err)
+		}
+		msg := e.Error()
+		for _, want := range []string{
+			"stripe_type=invalid_request_error",
+			"stripe_code=secret_key_required",
+			"stripe_param=expand[0]",
+			"does not have the required permissions",
+			"Having the 'rak_balance_transaction_source_read' permission would allow this request to continue.",
+			"'[redacted]'",
+		} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("%d: Error() lacks %q: %s", status, want, msg)
+			}
+		}
+		if strings.Contains(msg, "rk_live") || strings.Contains(msg, "51AbCdEf") {
+			t.Errorf("%d: Error() leaked the key: %s", status, msg)
+		}
+	}
+}
+
+func TestStripeKeyMessage(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"key rk_live_abc123 bad", "key [redacted] bad"},
+		{"key 'sk_test_****************4242' bad", "key '[redacted]' bad"},
+		{"pk_live_x, RK_TEST_Y and whsec_z", "[redacted], [redacted] and [redacted]"},
+		{"line one\nline two\x1b[31m\u2028end", "line one line two[31mend"},
+		{"  padded  ", "padded"},
+		{"chunk_size stays", "chunk_size stays"},
+		{"key x_rk_live_abc123 glued", "key [redacted] glued"},
+		{"key sk\u2028_live_abc123 split", "key [redacted] split"},
+		{"key sk_\x00live_abc123 split", "key [redacted] split"},
+		{"key r\u0085k_live_abc123 split", "key [redacted] split"},
+	} {
+		if got := stripeKeyMessage(tc.in); got != tc.want {
+			t.Errorf("stripeKeyMessage(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	long := strings.Repeat("é", maxStripeMessage)
+	got := stripeKeyMessage(long)
+	if len(got) > maxStripeMessage+len("...") || !strings.HasSuffix(got, "...") || !utf8.ValidString(got) {
+		t.Errorf("long message not capped on a rune boundary: %d bytes", len(got))
+	}
+	for in, want := range map[string]string{"secret_key_required": "secret_key_required", "expand[0]": "expand[0]", "rk_live_x": "", "x_sk_test_y": "", "has space": "", "": ""} {
+		if got := stripeKeyWord(in); got != want {
+			t.Errorf("stripeKeyWord(%q) = %q, want %q", in, got, want)
 		}
 	}
 }

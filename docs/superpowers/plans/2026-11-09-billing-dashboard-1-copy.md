@@ -80,7 +80,7 @@ BDC-32 to BDC-34 are new lines in the section's `sh` block, after `carlos billin
 
 | id | file | text | status |
 |---|---|---|---|
-| BDC-37 | docs/site/plans.md | The restricted key also needs read access to Balance, Charges and Refunds, and the webhook also needs `charge.succeeded`, `charge.captured` and `charge.refunded`, so the console can record the money it receives. | approved |
+| BDC-37 | docs/site/plans.md | So the console can record the money it receives, the restricted key also needs read access to Balance, Balance Transaction Sources, Charges and Refunds, and Invoices. The webhook also needs `charge.succeeded`, `charge.captured` and `charge.refunded`. | approved |
 
 BDC-37 goes straight after the paragraph that starts "If any of them is wrong", which follows the variables table.
 
