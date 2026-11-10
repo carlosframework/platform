@@ -269,8 +269,9 @@ If the box running the release command disappears, its result may be unknown. Th
 
 Publishes a release. The artifact is hashed, stored under its content
 address, and recorded in a manifest that never changes afterwards. Shipping
-does not change what anything serves — for that, see
-[carlos promote](/docs/cli#carlos-promote).
+does not change what anything serves. To put a build live in one step, use
+[carlos deploy](/docs/cli#carlos-deploy); to put an already shipped release
+live, use [carlos promote](/docs/cli#carlos-promote).
 
 ```sh
 carlos ship --app hello --label "fixing modals" ./hello

@@ -69,14 +69,16 @@ Your apps — ship and run software on a CARLOS deployment
                    fleet/<f> claims and places in one step, and "apps place"
                    repoints an app's routes and instances onto a customer
                    fleet or back to ""
-  ship            publish a release of an app — --label and --notes name it,
-                   and --version is optional once a version target is set
+  deploy          put a build live: ship it, promote it and wait until the
+                   URL serves it. Use this unless you need the steps apart
+  canary          the same, onto a host and channel of this branch's own, so
+                   nothing the app already serves changes: deploy | ls | rm
+  ship            upload a release without putting it live; --label and
+                   --notes name it, and --version is optional once a version
+                   target is set
   promote         move a shipped version onto one of the app's own channels —
                    the channel is optional when the app has only one
                    ("carlos channels" lists them; "carlos pipeline" orders them)
-  deploy          ship + promote + wait until the URL serves the new version
-  canary          the same, onto a host and channel of this branch's own, so
-                   nothing the app already serves changes: deploy | ls | rm
   devbox          publish a dev server or a folder as a link on this devbox
   restart         cycle an app's instances — no new version, no config change;
                    --host or --environment narrows it, --dry-run names the set

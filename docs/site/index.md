@@ -2,7 +2,7 @@
 
 CARLOS runs your apps on hardware you control. A deployment is one
 object-store bucket, one or more Linux hosts running the `carlos` binary,
-and a DNS zone; you publish a release with `carlos ship`, and the platform
+and a DNS zone; you put a release live with `carlos deploy`, and the platform
 places it on instances, routes to it through a shared edge, and keeps TLS,
 config, secrets and replication working underneath it.
 
