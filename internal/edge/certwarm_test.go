@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -152,6 +153,9 @@ type issuerWarmFixture struct {
 	away map[string]bool
 	// refuse is the hosts the fake getCert answers with the given error.
 	refuse map[string]error
+	// parents is the wildcard parents the edge has configured; set it
+	// through setParents.
+	parents []string
 }
 
 func newIssuerWarmFixture(t *testing.T, ownHosts string) *issuerWarmFixture {
@@ -165,7 +169,12 @@ func newRecordingIssuerWarmFixture(t *testing.T, ownHosts string, records releas
 	t.Helper()
 	f := &issuerWarmFixture{lookups: map[string]int{}, orders: map[string]int{}, away: map[string]bool{}, refuse: map[string]error{}}
 	f.e, f.m, f.s = publishedEdge(t, ownHosts)
-	f.w = f.e.newIssuerWarm("oncarlos.test", nil,
+	f.w = f.e.newIssuerWarm("oncarlos.test",
+		func() []string {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			return slices.Clone(f.parents)
+		},
 		func(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
 			f.mu.Lock()
 			defer f.mu.Unlock()
@@ -194,6 +203,12 @@ func (f *issuerWarmFixture) publish(t *testing.T, box, hosts string) {
 	t.Helper()
 	putJSON(t, f.s, "control/edges/"+box+".json", `{"v":1,"box":"`+box+`","eip":"1.1.1.1","hosts":`+hosts+`}`)
 	refreshHomeMap(t, f.m)
+}
+
+func (f *issuerWarmFixture) setParents(parents ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.parents = parents
 }
 
 func (f *issuerWarmFixture) counts(host string) (lookups, orders int) {
@@ -332,7 +347,9 @@ func TestIssuerWarmLeavesAWarmedNameAloneWhileItIsNotPointing(t *testing.T) {
 // warm set. A rate-limited name whose home box then publishes it not
 // pointing has left the set, but its twelve-hour backoff stays in force:
 // the record that explains the wait, and its attempt count, must stay too.
-// Only a name no box publishes any more is pruned as detached.
+// The same holds when a wildcard parent starts covering the name while it
+// is still published. Only a name no box publishes any more is pruned as
+// detached.
 func TestIssuerWarmKeepsAFailureRecordWhileTheNameIsStillDeployed(t *testing.T) {
 	const name, gone, other = "shop.example.com", "old.example.org", "store.example.net"
 	row := func(h, pointing string) string {
@@ -375,6 +392,39 @@ func TestIssuerWarmKeepsAFailureRecordWhileTheNameIsStillDeployed(t *testing.T) 
 	}
 	if rec, ok := warmRecordIn(t, records, name); !ok || rec != before {
 		t.Fatalf("pointing again: record = %+v ok=%v, want %+v intact", rec, ok, before)
+	}
+
+	// A wildcard parent starts covering the name while its home box still
+	// publishes it. It is no longer a warm candidate, but it is still
+	// attached: the record and the backoff stay.
+	f.setParents("example.com")
+	if slices.Contains(f.w.hosts(), name) {
+		t.Fatal("setup: the wildcard-covered name is still a warm candidate")
+	}
+	f.w.pass()
+	if rec, ok := warmRecordIn(t, records, name); !ok || rec != before {
+		t.Fatalf("wildcard-covered but still published: record = %+v ok=%v, want %+v kept", rec, ok, before)
+	}
+	if got := f.w.nextAttempt[name]; !got.Equal(until) {
+		t.Fatalf("the backoff moved from %s to %s while a wildcard covered the name", until, got)
+	}
+
+	// The cover goes away inside the backoff: the name waits it out, with
+	// the record still there to say why.
+	f.setParents()
+	f.w.pass()
+	if lookups, asks := f.counts(name); lookups != 1 || asks != 1 {
+		t.Fatalf("uncovered again inside the backoff: %d lookup(s), %d getCert call(s); want still 1 and 1", lookups, asks)
+	}
+	if rec, ok := warmRecordIn(t, records, name); !ok || rec != before {
+		t.Fatalf("uncovered again: record = %+v ok=%v, want %+v intact", rec, ok, before)
+	}
+
+	// The control: once no box publishes the name, its record is pruned.
+	f.publish(t, "annie", `{`+row(other, "true")+`}`)
+	f.w.pass()
+	if rec, ok := warmRecordIn(t, records, name); ok {
+		t.Fatalf("record %+v for a name no box publishes survived the prune", rec)
 	}
 }
 

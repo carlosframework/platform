@@ -126,7 +126,8 @@ type certWarm struct {
 	// Edge.warmSet.
 	hosts func() []string
 	// deployed, when set, lists the names still attached to this deployment
-	// whether or not they are warm candidates (Edge.warmDeployed). Only the
+	// whether or not they are warm candidates, with none of the warm set's
+	// filters applied (Edge.warmDeployed). Only the
 	// record prune reads it: a failure record outlives its name leaving the
 	// warm set for as long as the name is still deployed. Nil means the warm
 	// set is all there is.
@@ -765,13 +766,39 @@ func (e *Edge) warmSet(appsDomain string, parents func() []string) []string {
 	return e.warmNames(appsDomain, parents, homes.OwnServedHosts(), homes.ServedHosts())
 }
 
-// warmDeployed is the names still attached to this deployment that the warm
-// set's filters would admit, whether or not their home box has seen them
-// pointing: the same regional names, and every name some box publishes
-// (homeMap.DeployedHosts). The warm prunes failure records against it and
+// warmDeployed is the names still attached to this deployment, whether or
+// not they are warm candidates: every exact name some box publishes, this
+// box included, pointing or not (homeMap.DeployedHosts), and the regional
+// names in the route table. The warm prunes failure records against it and
 // uses it for nothing else; it is never a source of candidates.
-func (e *Edge) warmDeployed(appsDomain string, parents func() []string) []string {
-	return e.warmNames(appsDomain, parents, e.homes.Load().DeployedHosts())
+//
+// It deliberately applies NONE of warmSet's filters. Those decide whether a
+// name may be ordered; this decides whether a name is still attached. A
+// rate-limited name that a wildcard parent starts covering leaves the warm
+// set but keeps its backoff (nextAttempt), and if the cover is withdrawn
+// inside that backoff the name waits it out: the record that explains the
+// wait has to be there still (#724).
+func (e *Edge) warmDeployed() []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(h string) {
+		h = strings.ToLower(strings.TrimSpace(h))
+		if h == "" || seen[h] {
+			return
+		}
+		seen[h] = true
+		out = append(out, h)
+	}
+	for h, up := range e.current() {
+		if up.regional != regionalNone {
+			add(h)
+		}
+	}
+	for _, h := range e.homes.Load().DeployedHosts() {
+		add(h)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // warmNames applies warmSet's filters to the regional names in the route
@@ -823,7 +850,7 @@ func (e *Edge) newIssuerWarm(appsDomain string, parents func() []string, getCert
 		e.issuerGate,
 		store,
 	)
-	warm.deployed = func() []string { return e.warmDeployed(appsDomain, parents) }
+	warm.deployed = e.warmDeployed
 	// Woken when its set may have grown (#386), so a custom domain is
 	// ordered seconds after it is published rather than at the next hourly
 	// pass: a change in the names this box or another publishes (#724), or a
