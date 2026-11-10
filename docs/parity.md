@@ -394,6 +394,7 @@ Discussion #742.
 | op-accounts-plan | operator | `accounts plan` | `GET /fleet/economics/accounts`<br>`/fleet/economics/tier` | The console sets the pool tier only. |
 | op-accounts-migrate | operator | `accounts migrate` |  | A one-off migration of an app's objects. |
 | op-billing | operator | `billing problems`<br>`billing close`<br>`billing house` |  | Billing problems and house accounts. |
+| op-billing-pages | operator |  | `/fleet/billing`<br>`/fleet/billing/accounts`<br>`/fleet/billing/payments` | The operator Billing pages: the overview, paying accounts and payments. |
 | op-instance-policy | operator | `apps set [--egress-allow,--size]`<br>`instances set [--size]` |  | Instance policy is set by an operator. |
 | op-upstreams | operator | `instances set-upstreams`<br>`instances create [--addr]` |  | TCP backends are set by an operator. |
 | op-digests | operator | `channels digests [on, off]` |  | The digest signing switch. |
@@ -409,6 +410,7 @@ Discussion #742.
 | op-system-geoip | operator | `system geoip publish`<br>`system geoip status`<br>`system geoip off` |  | The platform GeoIP database. |
 | op-system-cutovers | operator | `system seeds-floor publish`<br>`system legacy-routes assign`<br>`system lifetimes cutover`<br>`system hosts-used status` |  | One-off cutovers and floors. |
 | op-system-roles | operator | `system box role`<br>`system group role` |  | Box and group roles. |
+| op-system-group-roll | operator | `system group plan`<br>`system group status`<br>`system group roll`<br>`system group resume`<br>`system group rollback`<br>`system group return`<br>`system group abandon`<br>`system group close-lost`<br>`system group replace`<br>`system group remove`<br>`system group cancel-drain`<br>`system group probe start`<br>`system group probe resume`<br>`system group probe status`<br>`system group probe abandon`<br>`system group probe close-lost` |  | Group maintenance from an operator machine. |
 | op-system-demos | operator | `system demos status`<br>`system demos serving`<br>`system demos takedown`<br>`system demos takedown-status`<br>`system demos reports`<br>`system demos reports resolve` |  | Demo serving, takedowns and reports. |
 | op-system-managed-fleets | operator | `system managed-fleets show`<br>`system managed-fleets set` |  | The managed-fleet catalog. |
 

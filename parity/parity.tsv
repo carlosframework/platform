@@ -195,6 +195,7 @@ op-economics	operator	operator	economics bill ; economics backhaul	GET /fleet/ec
 op-accounts-plan	operator	operator	accounts plan	GET /fleet/economics/accounts ; /fleet/economics/tier			The console sets the pool tier only.
 op-accounts-migrate	operator	operator	accounts migrate				A one-off migration of an app's objects.
 op-billing	operator	operator	billing problems ; billing close ; billing house				Billing problems and house accounts.
+op-billing-pages	operator	operator		/fleet/billing ; /fleet/billing/accounts ; /fleet/billing/payments			The operator Billing pages: the overview, paying accounts and payments.
 op-instance-policy	operator	operator	apps set [--egress-allow,--size] ; instances set [--size]				Instance policy is set by an operator.
 op-upstreams	operator	operator	instances set-upstreams ; instances create [--addr]				TCP backends are set by an operator.
 op-digests	operator	operator	channels digests [on, off]				The digest signing switch.
@@ -210,6 +211,7 @@ op-system-layout	operator	operator	system layout status ; system layout migrate 
 op-system-geoip	operator	operator	system geoip publish ; system geoip status ; system geoip off				The platform GeoIP database.
 op-system-cutovers	operator	operator	system seeds-floor publish ; system legacy-routes assign ; system lifetimes cutover ; system hosts-used status				One-off cutovers and floors.
 op-system-roles	operator	operator	system box role ; system group role				Box and group roles.
+op-system-group-roll	operator	operator	system group plan ; system group status ; system group roll ; system group resume ; system group rollback ; system group return ; system group abandon ; system group close-lost ; system group replace ; system group remove ; system group cancel-drain ; system group probe start ; system group probe resume ; system group probe status ; system group probe abandon ; system group probe close-lost				Group maintenance from an operator machine.
 op-system-demos	operator	operator	system demos status ; system demos serving ; system demos takedown ; system demos takedown-status ; system demos reports ; system demos reports resolve				Demo serving, takedowns and reports.
 op-system-managed-fleets	operator	operator	system managed-fleets show ; system managed-fleets set				The managed-fleet catalog.
 

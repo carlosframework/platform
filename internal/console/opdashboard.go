@@ -3,8 +3,10 @@ package console
 import (
 	"fmt"
 	"log"
+	"maps"
 	"math"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -214,6 +216,41 @@ func dashStats(c OperatorCounts) []opStat {
 	return []opStat{people, newPeople, newAccounts, apps, deploys}
 }
 
+// billingDashStat is the Dashboard's billing tile (billing dashboard plan 2,
+// Task 7): Paying accounts, the paying count, and under it ARR in euros a
+// year; when any of it converted, its amounts in their own currencies and
+// the rate day follow, as the overview's converted totals carry them. Both
+// figures go through opMoney: the count declares the facts and payments,
+// ARR those, the amounts and its currencies' rates. A refused count reads
+// Not available yet with ARR's reason under it; a refused ARR beside a
+// shown count reads Not available yet and its reason in place of the note.
+// The whole tile links to Billing, and says so in test mode.
+func billingDashStat(rev billingRevenue, in moneyInputs) (opStat, []opMoneyFigure) {
+	var figs []opMoneyFigure
+	st := opStat{Label: billCopyDashTile, Href: "/fleet/billing", Link: billCopyDashTileLink}
+	if rev.TestMode {
+		st.Flag = billCopyDashTileTestMode
+	}
+	paying := opMoney(&figs, "dash.paying", in, moneyUse{Inputs: inFacts | inPayments}, nil,
+		func() string { return opNumber(rev.Paying) })
+	st.Value = paying.Text
+	cur := slices.Sorted(maps.Keys(rev.ByCurrency))
+	arrUse := opBillingUse(inFacts|inPayments|inAmounts, cur, "")
+	arr := opBillingMoney(&figs, "dash.arr", in, arrUse, nil, rev.EUR, nativeAmounts(rev.ByCurrency))
+	switch {
+	case !arr.Shown && !paying.Shown:
+		st.Note = arr.Reason
+	case !arr.Shown:
+		st.Note = arr.Text + ". " + arr.Reason
+	case arr.Native != "":
+		st.Note = fmt.Sprintf(billCopyDashTileNote, arr.Text) + " (" + arr.Native + "), " +
+			fmt.Sprintf(billCopyRateNote, opBillingRateDay(in.Rates.Day))
+	default:
+		st.Note = fmt.Sprintf(billCopyDashTileNote, arr.Text)
+	}
+	return st, figs
+}
+
 // dashBox is one row of the dashboard's Boxes table. Meter is nil for a
 // silent box or one with no metrics block; LastSeen is zero for a box no
 // report was read for.
@@ -329,6 +366,11 @@ type dashView struct {
 	Jobs        []opJobRow
 }
 
+// NotAvailable is the billing tile's word for a figure it cannot stand
+// behind (BDP-7): the template mutes a tile showing it, as the Billing
+// overview does.
+func (d *dashView) NotAvailable() string { return billCopyNotAvailable }
+
 // ActorsHead is Latest activity's head row.
 func (d *dashView) ActorsHead() []string { return activityDashHead }
 
@@ -375,6 +417,16 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		log.Printf("console: dashboard counts: %v", err)
 	} else {
 		d.Stats = dashStats(c)
+	}
+	// The billing tile, only on a console with billing on; a failed read
+	// leaves it out.
+	if s.billing != nil {
+		if rev, _, err := s.billingRevenueNow(now); err != nil {
+			log.Printf("console: dashboard billing: %v", err)
+		} else {
+			st, _ := billingDashStat(rev, rev.Inputs)
+			d.Stats = append(d.Stats, st)
+		}
 	}
 	if days, err := s.store.NewPeoplePerDay(now, 30); err != nil {
 		log.Printf("console: dashboard new people per day: %v", err)

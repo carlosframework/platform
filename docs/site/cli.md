@@ -2321,7 +2321,7 @@ carlos billing house -account bac -off -note "now a customer"
 
 `revenue` prints what the paying accounts bring in, before tax: ARR and MRR in euros, with each currency's own total beside ARR. When a total converts another currency, it is an estimate at the ECB rates of the day it names, for example `arr  €2,425.00 a year before tax (€2,400.00 + $28.00), estimated at ecb rates of 2026-11-06`. Then it prints how many accounts pay, how many of those have a failing renewal or are cancelling, and how many accounts are paying, free, sponsored, house and ours. A figure the console can't stand behind yet, because a read from Stripe is behind or a rate is missing, says `not available yet` and why, instead of a wrong number. In test mode it says so.
 
-`payments` lists the money Stripe has taken and paid back, newest first, up to 500 lines: when it happened (UTC), the account, the kind, the amount charged, the tax, what settled in euros and Stripe's fee. `-month 2026-11` keeps one month. `-kind` keeps one of `subscription`, `once-off`, `refund`, `fee` or `unmatched`, a payment from a Stripe customer the console can't match to an account.
+`payments` lists the money Stripe has taken and paid back, newest first, up to 500 lines: when it happened (UTC), the account, the kind, the amount charged, the tax, what settled in the currency Stripe pays out in, and Stripe's fee. `-month 2026-11` keeps one month. `-kind` keeps one of `subscription`, `once-off`, `refund`, `fee` or `unmatched`, a payment from a Stripe customer the console can't match to an account.
 
 `house` marks an account as a house account, whose checkout carries the house coupon and so pays nothing, or clears the mark. It needs `-account` (the account's sqid), exactly one of `-on` and `-off`, and `-note` saying why. The mark applies when the account starts a checkout, and does not change a subscription it already has. It works only against a console. See [Plans](plans#house-accounts).
 
@@ -3174,6 +3174,50 @@ carlos system host-env seed --deployment prod --region ie --kms-key alias/carlos
 ```
 
 Seeding needs ssm:GetParametersByPath and ssm:PutParameter on the deployment's two parameter paths, and kms:Encrypt and kms:Decrypt on its configuration key.
+
+#### carlos system group: maintain one group member
+
+Attended maintenance of one member of a region's Auto Scaling group. It replaces
+`scripts/region-group-roll.py`. Run it from the deployment's operator account on
+the operator machine named in the card. Never run it as root or on a box. It
+needs the AWS profile named in the group config and the Session Manager plugin
+on PATH. Every command takes flags only. `--config` names the group config file.
+
+Before the first run, set up the operator account and switch the group from the script as the region HA runbook says (`docs/region-ha-runbook.md` in the platform repository).
+
+```sh
+carlos system group plan --config ie.json --member i-0abc --to-sha256 <sha>
+carlos system group roll --config ie.json --member i-0abc --to-sha256 <sha>
+carlos system group replace --config ie.json --member i-0abc
+carlos system group remove --config ie.json --member i-0abc
+carlos system group resume --config ie.json --transaction <id>
+carlos system group status --config ie.json --transaction <id>
+carlos system group cancel-drain --config ie.json --member i-0abc --transaction <id>
+carlos system group probe start --config ie.json --member i-0abc
+```
+
+One transaction runs per group at a time. A replace or remove drains the member
+first, so its hosts move to other members before the member stops. If a step
+cannot be proved, the command stops and keeps the transaction for `resume`. It
+never guesses. `plan` changes nothing. `status` reads the saved transaction
+without contacting AWS.
+
+- `carlos system group plan --config ie.json --member i-0abc --to-sha256 <sha> [--attended-by <name>]`: Read readiness and list refusals. It changes no group or box state.
+- `carlos system group roll --config ie.json --member i-0abc --to-sha256 <sha> [--transaction <id>] [--attended-by <name>]`: Roll one member to the named artifact.
+- `carlos system group replace --config ie.json --member i-0abc [--transaction <id>] [--attended-by <name>]`: Drain one member, terminate it and let the group launch its replacement.
+- `carlos system group remove --config ie.json --member i-0abc [--transaction <id>] [--attended-by <name>]`: Drain one member and terminate it without a replacement (scale-in).
+- `carlos system group rollback --config ie.json --member i-0abc --transaction <id> [--attended-by <name>]`: Restore this transaction's old artifact while in Standby.
+- `carlos system group resume --config ie.json --transaction <id> [--attended-by <name>]`: Resume from the durable journal and current provider state.
+- `carlos system group return --config ie.json --transaction <id> [--attended-by <name>]`: Return an already restarted and admitted member.
+- `carlos system group status --config ie.json --transaction <id> [--attended-by <name>]`: Read the saved journal without contacting AWS.
+- `carlos system group abandon --config ie.json --transaction <id> [--attended-by <name>]`: Close a transaction that has no group write intent.
+- `carlos system group close-lost --config ie.json --transaction <id> [--attended-by <name>]`: Close an active transaction after confirming that its member is gone. Record failure.
+- `carlos system group cancel-drain --config ie.json --member i-0abc --transaction <id> [--attended-by <name>]`: End a failed drain of this member: drain --cancel on the box, which lifts the fence.
+- `carlos system group probe start --config ie.json --member i-0abc [--attended-by <name>]`: Observe an unchanged member leaving and returning without a lifecycle hook.
+- `carlos system group probe resume --config ie.json --transaction <id> [--attended-by <name>]`: Resume from the durable journal and current provider state.
+- `carlos system group probe status --config ie.json --transaction <id> [--attended-by <name>]`: Read the saved journal without contacting AWS.
+- `carlos system group probe abandon --config ie.json --transaction <id> [--attended-by <name>]`: Close a transaction that has no group write intent.
+- `carlos system group probe close-lost --config ie.json --transaction <id> [--attended-by <name>]`: Close an active transaction after confirming that its member is gone. Record failure.
 
 ### carlos move
 

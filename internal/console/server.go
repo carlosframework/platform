@@ -226,6 +226,8 @@ var templates = template.Must(template.New("").Funcs(template.FuncMap{
 	// template.
 	"opRail": opRailFor,
 	"opnum":  opNumber,
+	// opBillingTestMode is the billing pages' test-mode line (opbilling.go).
+	"opBillingTestMode": opBillingTestModeText,
 	// opWhat is how an audit row's Detail shows on the operator pages, and
 	// auditText its words alone for the customer console (auditdetail.go).
 	"opWhat":    auditWhatOf,
@@ -2472,6 +2474,12 @@ type page struct {
 	// (opeconomics.go).
 	EconTabs opTabs
 	EconBar  opListBar
+
+	// The operator Billing pages (opbilling.go): the overview, the accounts
+	// list and the payments list. Each is nil on every other page.
+	OpBilling         *opBillingView
+	OpBillingAccounts *opBillingAccountsView
+	OpBillingPayments *opBillingPaymentsView
 
 	// App page, "Resources": this app's OWN instances' unit readings (Task
 	// 12), one row per route host. Nil renders no section at all — metrics

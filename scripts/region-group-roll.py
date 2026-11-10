@@ -1,4 +1,11 @@
 #!/usr/bin/env python3
+# SUPERSEDED: do not use this script for live rolls. Use `carlos system group`
+# (docs/superpowers/specs/2026-11-09-group-roll-verb-design.md). Agent manager
+# 8a3d302, 2026-11-10. Two known defects in its depart watch, fixed in the Go
+# verb (spec V10, V11): (1) once a replacement is admitted, a different
+# replacement can later pass without its own readiness and ha_take check;
+# (2) after the terminate check, a desired or minimum below N is raised again,
+# so an outside capacity reduction after the restore launches capacity.
 """Attended, serialized maintenance of one Auto Scaling group member.
 
 Run as root on the shared operator host. All operators must use the same

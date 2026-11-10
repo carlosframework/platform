@@ -1,0 +1,31 @@
+{{/* Payments (/fleet/billing/payments, opbilling.go): every payment, newest
+     first, by month and kind, 50 to a page. Every word comes from
+     opbilling_copy.go through .OpBillingPayments (its fixed words as .W);
+     every money cell is an opMoneyFigure, printed by op_bill_fig
+     (ops_billing.html). A row whose account is live is co-rowlink: its
+     rst-nm link opens the account and covers the row; an unmatched or
+     deleted account's row is plain. */}}
+{{define "ops_billing_payments"}}{{template "op_top" .}}
+{{template "op_billing_head" .OpBillingPayments}}
+{{with .OpBillingPayments}}{{$w := .W}}
+{{with .RateNote}}<p co-note>{{.}}</p>{{end}}
+<div co-billbar>
+  <div co-billsort><span>{{$w.Month}}</span>{{template "op_dropdown" .Months}}</div>
+  <div co-billsort><span aria-hidden="true">{{$w.Kind}}</span>{{template "op_seg_tabs" .Kinds}}</div>
+</div>
+{{if .Rows}}
+<div rst-card co-cols="billpaymentlist">
+  <div rst-lrow="head"><span>{{$w.ColWhen}}</span><span>{{$w.ColAccount}}</span><span>{{$w.ColWhat}}</span><span co-num>{{$w.ColCharged}}</span><span co-num>{{$w.ColNet}}</span><span co-num>{{$w.ColFee}}</span><span>{{$w.ColStatus}}</span></div>
+  {{- range .Rows}}
+  {{if .Href}}<div rst-lrow co-rowlink>{{else}}<div rst-lrow>{{end}}<span class="rst-cell-mut">{{.When}}</span>{{if .Href}}<a class="rst-nm" href="{{.Href}}">{{.Account}}</a>{{else}}<span class="rst-cell-mut">{{.Account}}</span>{{end}}<span co-clip title="{{.What}}">{{.What}}</span>{{template "op_bill_fig" .Charged}}{{template "op_bill_fig" .Net}}{{template "op_bill_fig" .Fee}}<span>{{template "op_status" .Status}}</span></div>
+  {{- end}}
+</div>
+{{template "op_bill_whys" .Whys}}
+{{if .PageLine}}<nav rst-pagination aria-label="{{.PageLine}}">
+  {{- if .Prev}}<a href="{{.Prev}}">{{$w.Prev}}</a>{{else}}<span rst-pagination-disabled>{{$w.Prev}}</span>{{end}}
+  <span aria-current="page">{{.PageLine}}</span>
+  {{- if .Next}}<a href="{{.Next}}">{{$w.Next}}</a>{{else}}<span rst-pagination-disabled>{{$w.Next}}</span>{{end}}
+</nav>{{end}}
+{{else}}{{template "op_empty" (opEmpty "" .Empty)}}{{end}}
+{{end}}
+{{template "op_bottom" .}}{{end}}

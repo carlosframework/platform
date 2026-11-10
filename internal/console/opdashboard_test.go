@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"html"
 	"net/http"
+	"net/http/httptest"
 	"regexp"
 	"slices"
 	"strconv"
@@ -966,5 +967,184 @@ func seedOperatorScale(t *testing.T, fx *consoleFixture) {
 	}
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// dashStatCell is one cell of the headline band: a <div rst-stat>, or an
+// <a rst-stat href> when the whole cell is a link (its Href captured).
+var dashStatCell = regexp.MustCompile(`<(?:div|a) rst-stat(?:="lead")?(?: href="([^"]*)")?>`)
+
+// dashBand is the headline band's cells' hrefs, in order ("" for a cell
+// that is not a link), and the band itself.
+func dashBand(t *testing.T, body string) ([]string, string) {
+	t.Helper()
+	band := dashCut(t, body, "<div rst-stats", "<div rst-box-head")
+	var hrefs []string
+	for _, m := range dashStatCell.FindAllStringSubmatch(band, -1) {
+		hrefs = append(hrefs, m[1])
+	}
+	return hrefs, band
+}
+
+// TestDashboardTileOnlyWithBilling: with billing off the band is the five
+// stats it always was and nothing links to Billing; with billing on a
+// sixth, Paying accounts, is one link to /fleet/billing carrying the count,
+// the ARR a year, the link word and, in test mode only, the test-mode word.
+func TestDashboardTileOnlyWithBilling(t *testing.T) {
+	t.Run("off", func(t *testing.T) {
+		fx := newConsoleFixture(t)
+		body := dashGet(t, fx, signInOperator(t, fx))
+		hrefs, _ := dashBand(t, body)
+		if want := []string{"", "", "", "", ""}; !slices.Equal(hrefs, want) {
+			t.Errorf("band cells = %q, want five plain stats", hrefs)
+		}
+		if strings.Contains(body, `"/fleet/billing`) {
+			t.Error("billing off: the dashboard links to /fleet/billing")
+		}
+		if strings.Contains(body, billCopyDashTile) {
+			t.Errorf("billing off: the dashboard says %q", billCopyDashTile)
+		}
+	})
+	fx, _ := overviewFixture(t)
+	c := signInOperator(t, fx)
+	for _, live := range []bool{false, true} {
+		fx.srv.billing.cfg.LiveMode = live
+		hrefs, band := dashBand(t, dashGet(t, fx, c))
+		if want := []string{"", "", "", "", "", "/fleet/billing"}; !slices.Equal(hrefs, want) {
+			t.Errorf("live %v: band cells = %q, want the sixth linking to Billing", live, hrefs)
+			continue
+		}
+		tile := html.UnescapeString(band[strings.Index(band, `<a rst-stat href="/fleet/billing">`):])
+		tile = tile[:strings.Index(tile, "</a>")]
+		for _, want := range []string{
+			"<span rst-stat-label>" + billCopyDashTile + "</span>",
+			"<span rst-stat-num>1</span>",
+			"<span rst-stat-note>" + fmt.Sprintf(billCopyDashTileNote, "€24.00") + "</span>",
+			">" + billCopyDashTileLink + "</span>",
+		} {
+			if !strings.Contains(tile, want) {
+				t.Errorf("live %v: tile lacks %s:\n%s", live, want, tile)
+			}
+		}
+		if got := strings.Contains(tile, billCopyDashTileTestMode); got == live {
+			t.Errorf("live %v: tile shows the test-mode word = %v:\n%s", live, got, tile)
+		}
+		if strings.Contains(tile, "ECB") {
+			t.Errorf("live %v: an all-eur ARR carries a rate note:\n%s", live, tile)
+		}
+	}
+}
+
+// dashStatFacts is the ops account and two paying accounts, one in eur
+// (2400 a year) and one in usd (2800 a year, 2500 at 1.12).
+func dashStatFacts() []billingFact {
+	return []billingFact{{AccountID: 1, Sqid: "ops", Name: "ops"}, payingFact(2, "eur", 2400), payingFact(3, "usd", 2800)}
+}
+
+// dashStatRev is billingRevenueNow's totals over facts at in's rates.
+func dashStatRev(facts []billingFact, in moneyInputs, test bool) billingRevenue {
+	return billingRevenue{arrTotals: arrOf(facts, 1, in.Rates), Accounts: len(facts), TestMode: test, Inputs: in}
+}
+
+func TestDashStatGateInvariant(t *testing.T) {
+	good := goodMoneyInputs(overviewNow)
+	_, figs := billingDashStat(dashStatRev(dashStatFacts(), good, false), good)
+	var names []string
+	for _, f := range figs {
+		names = append(names, f.Name)
+	}
+	if want := []string{"dash.paying", "dash.arr"}; !slices.Equal(names, want) {
+		t.Errorf("figures = %q, want %q", names, want)
+	}
+	checkGateInvariant(t, good, func(in moneyInputs) []moneyFigure {
+		_, figs := billingDashStat(dashStatRev(dashStatFacts(), in, false), in)
+		var out []moneyFigure
+		for _, f := range figs {
+			out = append(out, f.moneyFigure)
+		}
+		return out
+	})
+}
+
+// TestDashStatNotes: the tile's words in each case, in the view and as the
+// Dashboard renders them: an all-eur ARR with no breakdown or rate note, a
+// converted one with its amounts in their own currencies and the rate
+// day, test mode, a refused count (Not available yet with the reason,
+// never a partial number), and ARR alone refused by the rates or by an
+// unknown yearly amount (the count stays, the note says Not available yet
+// and why).
+func TestDashStatNotes(t *testing.T) {
+	fx := newConsoleFixture(t)
+	good := goodMoneyInputs(overviewNow)
+	base := opStat{Label: billCopyDashTile, Href: "/fleet/billing", Link: billCopyDashTileLink}
+	eurOnly := []billingFact{{AccountID: 1}, payingFact(2, "eur", 2400)}
+	stale := good
+	stale.Reconciled = time.Time{}
+	noRates := good
+	noRates.Rates.FetchedAt = time.Time{}
+	unknown := good
+	unknown.Unknown = 1
+	arrNA := billCopyNotAvailable + ". "
+	for _, tc := range []struct {
+		name  string
+		facts []billingFact
+		in    moneyInputs
+		test  bool
+		want  opStat
+	}{
+		{"eur", eurOnly, good, false, opStat{Value: "1", Note: fmt.Sprintf(billCopyDashTileNote, "€24.00")}},
+		{"converted", dashStatFacts(), good, false, opStat{Value: "2",
+			Note: fmt.Sprintf(billCopyDashTileNote, "€49.00") + " (€24.00, $28.00), " + fmt.Sprintf(billCopyRateNote, "6 Nov 2026")}},
+		{"test mode", eurOnly, good, true, opStat{Value: "1", Note: fmt.Sprintf(billCopyDashTileNote, "€24.00"), Flag: billCopyDashTileTestMode}},
+		{"refused", dashStatFacts(), stale, false, opStat{Value: billCopyNotAvailable, Note: billCopyWhyPayments}},
+		{"rates only", dashStatFacts(), noRates, false, opStat{Value: "2", Note: arrNA + billCopyWhyRates}},
+		{"amounts only", dashStatFacts(), unknown, false, opStat{Value: "2", Note: arrNA + billCopyWhyAmounts}},
+	} {
+		want := base
+		want.Value, want.Note, want.Flag = tc.want.Value, tc.want.Note, tc.want.Flag
+		got, _ := billingDashStat(dashStatRev(tc.facts, tc.in, tc.test), tc.in)
+		if got != want {
+			t.Errorf("%s: stat = %+v\nwant %+v", tc.name, got, want)
+			continue
+		}
+		p := fx.srv.opPage("paul@keymail.dev", "", "dashboard")
+		p.Dash = &dashView{Tone: "positive", Stats: []opStat{got}}
+		rec := httptest.NewRecorder()
+		fx.srv.render(rec, http.StatusOK, "ops_dashboard", p)
+		body := html.UnescapeString(rec.Body.String())
+		for _, part := range []string{
+			`<a rst-stat href="/fleet/billing">`,
+			"<span rst-stat-num>" + want.Value + "</span>",
+			"<span rst-stat-note>" + want.Note + "</span>",
+		} {
+			if !strings.Contains(body, part) {
+				t.Errorf("%s: rendered tile lacks %s", tc.name, part)
+			}
+		}
+	}
+}
+
+// TestOpStatLinks: an opStat with Href renders as one link holding the
+// whole cell, its flag and link word after the note; without, the markup
+// is what it always was.
+func TestOpStatLinks(t *testing.T) {
+	render := func(s opStat) string {
+		var out strings.Builder
+		if err := templates.ExecuteTemplate(&out, "op_stat", s); err != nil {
+			t.Fatal(err)
+		}
+		return out.String()
+	}
+	plain := opStat{Label: "People", Value: "9", Note: "4 active in the last 30 days", Lead: true}
+	if got, want := render(plain), `<div rst-stat="lead"><span rst-stat-label>People</span><span rst-stat-num>9</span><span rst-stat-note>4 active in the last 30 days</span></div>`; got != want {
+		t.Errorf("plain stat:\n got %s\nwant %s", got, want)
+	}
+	linked := opStat{Label: "Paying accounts", Value: "1", Note: "€24.00 a year", Href: "/fleet/billing", Link: "Billing", Flag: "Stripe test mode"}
+	got := render(linked)
+	if want := `<a rst-stat href="/fleet/billing"><span rst-stat-label>Paying accounts</span><span rst-stat-num>1</span><span rst-stat-note>€24.00 a year</span><span rst-status rst-tone="neutral" co-statflag>Stripe test mode</span><span co-statlink>Billing</span></a>`; got != want {
+		t.Errorf("linked stat:\n got %s\nwant %s", got, want)
+	}
+	if strings.Count(got, "<a ") != 1 || strings.Count(got, "href=") != 1 {
+		t.Errorf("linked stat is not exactly one link: %s", got)
 	}
 }

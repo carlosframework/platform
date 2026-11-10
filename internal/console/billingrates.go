@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/fxrate"
+	"github.com/carlosframework/platform/internal/minorunits"
 )
 
 // billingRatesEvery is how old the newest stored euro rates must be before
@@ -25,10 +26,11 @@ type eurRates struct {
 }
 
 // eurCents converts minor units of currency to euro cents: euros are
-// themselves, another currency is divided by its rate, rounded. Every
-// selling currency has two decimals, so minor units convert to cents
-// directly. False when the currency has no rate, or the result is not a
-// finite number within int64.
+// themselves, another currency is divided by its rate, rounded. A
+// two-decimal currency's minor units convert to cents directly; a
+// zero-decimal one's (minorunits.ZeroDecimal: 1200 jpy is ¥1,200) are whole
+// units, a hundred cents each. False when the currency has no rate, or the
+// result is not a finite number within int64.
 func (r eurRates) eurCents(minor int64, currency string) (int64, bool) {
 	if currency == "eur" {
 		return minor, true
@@ -38,7 +40,11 @@ func (r eurRates) eurCents(minor int64, currency string) (int64, bool) {
 		return 0, false
 	}
 	// float64(math.MaxInt64) is 2^63, itself out of range; -2^63 is in.
-	q := math.Round(float64(minor) / rate)
+	units := float64(minor)
+	if minorunits.ZeroDecimal(currency) {
+		units *= 100
+	}
+	q := math.Round(units / rate)
 	if math.IsNaN(q) || q >= float64(math.MaxInt64) || q < float64(math.MinInt64) {
 		return 0, false
 	}

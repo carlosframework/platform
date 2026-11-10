@@ -249,7 +249,23 @@ system floor-allows-prev	box-local	-	-	-	-	-
 system geoip off	operator	-	-	-	-	-
 system geoip publish	operator	-	-	-	-	-
 system geoip status	operator	-	-	-	-	-
+system group abandon	operator	-	-	-	-	-
+system group cancel-drain	operator	-	-	-	-	-
+system group close-lost	operator	-	-	-	-	-
+system group plan	operator	-	-	-	-	-
+system group probe abandon	operator	-	-	-	-	-
+system group probe close-lost	operator	-	-	-	-	-
+system group probe resume	operator	-	-	-	-	-
+system group probe start	operator	-	-	-	-	-
+system group probe status	operator	-	-	-	-	-
+system group remove	operator	-	-	-	-	-
+system group replace	operator	-	-	-	-	-
+system group resume	operator	-	-	-	-	-
+system group return	operator	-	-	-	-	-
 system group role	operator	-	-	-	-	-
+system group roll	operator	-	-	-	-	-
+system group rollback	operator	-	-	-	-	-
+system group status	operator	-	-	-	-	-
 system group-maintenance	box-local	-	-	-	-	-
 system guard-arm	box-local	-	-	-	-	-
 system guard-exec	box-local	-	-	-	-	-

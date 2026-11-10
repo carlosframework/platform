@@ -23,6 +23,11 @@ import (
 // usageCaps are the caps the page shows, in order.
 var usageCaps = []capID{capRunningThings, capStorage, capEmail, capBandwidth, capPDF}
 
+// usageCapLabels is each of usageCaps' label key in billingCopy: the usage
+// summary's rows and the billing overview's nearest limit.
+var usageCapLabels = map[capID]string{capRunningThings: "usage.label.running", capStorage: "usage.label.storage",
+	capEmail: "usage.label.email", capBandwidth: "usage.label.bandwidth", capPDF: "usage.label.pdf"}
+
 // billingUse is a use beside a limit as the page shows it. Level is ""
 // below 80% of the limit, "warn" from 80% up to it, "over" past it.
 type billingUse struct {
@@ -190,15 +195,13 @@ func addUsage(v *billingView, cat *plans.Catalog, rows []capState, members int, 
 	if !inPacks || v.limits.PDFRendersMonth > 0 {
 		// No pack row carries it (a member, or no packs to change): the
 		// summary lists it instead.
-		labels := map[capID]string{capRunningThings: "usage.label.running", capStorage: "usage.label.storage",
-			capEmail: "usage.label.email", capBandwidth: "usage.label.bandwidth", capPDF: "usage.label.pdf"}
 		for _, c := range usageCaps {
 			// PDFs have no pack row, so their usage always belongs in the summary.
 			if inPacks && c != capPDF {
 				continue
 			}
 			if use := useOfLimit(used, c, capLimit(*v.limits, c)); use != nil {
-				u.Rows = append(u.Rows, billingUsageRow{Label: billingCopy[labels[c]], Use: use})
+				u.Rows = append(u.Rows, billingUsageRow{Label: billingCopy[usageCapLabels[c]], Use: use})
 			}
 		}
 		if len(u.Rows) == 0 {

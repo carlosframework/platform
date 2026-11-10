@@ -95,8 +95,9 @@ func opNavLinks(t *testing.T, body string) []opNavLinkSeen {
 }
 
 // assertOpShell holds for every operator page in the shell, seen by a store
-// operator.
-func assertOpShell(t *testing.T, path, body string) {
+// operator on a console with billing on or off: the rail is opRailFor with
+// those flags.
+func assertOpShell(t *testing.T, path, body string, billing bool) {
 	t.Helper()
 	view := "page"
 	if path == "/fleet/index" {
@@ -123,7 +124,7 @@ func assertOpShell(t *testing.T, path, body string) {
 			}
 		}
 	}
-	for _, it := range opRail {
+	for _, it := range opRailFor(&opShell{StoreOperator: true, Billing: billing}) {
 		want = append(want, it.Href)
 	}
 	if !slices.Equal(hrefs, want) {
@@ -168,15 +169,101 @@ func TestEveryOperatorPageRendersInTheShell(t *testing.T) {
 		}
 		seen++
 		status, _, body := get(t, c, fx.ts.URL+path)
+		// The fixture has billing off, so the billing pages answer the
+		// missing-route 404 (TestBillingRoutesHiddenWhenOff holds the body).
+		if opBillingPath(path) {
+			if status != http.StatusNotFound {
+				t.Errorf("%s = %d with billing off, want 404", path, status)
+			}
+			continue
+		}
 		if status != http.StatusOK {
 			t.Errorf("%s = %d, want 200", path, status)
 			continue
 		}
-		assertOpShell(t, path, body)
+		assertOpShell(t, path, body, false)
 	}
 	if seen < 2 {
 		t.Fatalf("checked %d operator pages; /fleet/index and /fleet/store at least", seen)
 	}
+}
+
+// opBillingPath reports whether path is one of the billing pages, which a
+// console has only with billing on.
+func opBillingPath(path string) bool {
+	return path == "/fleet/billing" || strings.HasPrefix(path, "/fleet/billing/")
+}
+
+// With billing on, every billing page renders in the shell, its rail
+// carrying the Billing item, current.
+func TestEveryBillingPageRendersInTheShell(t *testing.T) {
+	fx := newConsoleFixture(t)
+	enableBilling(t, fx.srv)
+	c := signInOperator(t, fx)
+	seen := 0
+	for _, path := range operatorScreens(fx) {
+		if !opBillingPath(path) {
+			continue
+		}
+		seen++
+		status, _, body := get(t, c, fx.ts.URL+path)
+		if status != http.StatusOK {
+			t.Errorf("%s = %d, want 200", path, status)
+			continue
+		}
+		assertOpShell(t, path, body, true)
+		if want := `<a id="nav-billing" href="/fleet/billing" aria-current="page">` + billCopyRail + `</a>`; !strings.Contains(body, want) {
+			t.Errorf("%s: the rail lacks %s", path, want)
+		}
+	}
+	if seen != 3 {
+		t.Fatalf("checked %d billing pages, want 3", seen)
+	}
+}
+
+// The rail's Billing item: second, directly under Dashboard, when the page's
+// shell says billing is on; absent otherwise. /fleet/index's rail likewise.
+func TestOpRailBillingGate(t *testing.T) {
+	keys := func(items []opRailItem) []string {
+		var out []string
+		for _, it := range items {
+			out = append(out, it.Key)
+		}
+		return out
+	}
+	on := keys(opRailFor(&opShell{Billing: true}))
+	if len(on) < 2 || on[0] != "dashboard" || on[1] != "billing" {
+		t.Errorf("billing on: rail %q, want billing second", on)
+	}
+	for _, op := range []*opShell{nil, {}, {StoreOperator: true}} {
+		if got := keys(opRailFor(op)); slices.Contains(got, "billing") {
+			t.Errorf("billing off (%+v): rail %q holds billing", op, got)
+		}
+	}
+	if got := opRailLabel("billing"); got != billCopyRail {
+		t.Errorf("opRailLabel(billing) = %q, want %q", got, billCopyRail)
+	}
+
+	fx := newConsoleFixture(t)
+	c := signInOperator(t, fx)
+	_, _, body := get(t, c, fx.ts.URL+"/fleet/index")
+	if links := opNavKeys(opNavLinks(t, body)); slices.Contains(links, "billing") {
+		t.Errorf("/fleet/index with billing off: rail %q holds billing", links)
+	}
+	enableBilling(t, fx.srv)
+	_, _, body = get(t, c, fx.ts.URL+"/fleet/index")
+	if links := opNavKeys(opNavLinks(t, body)); len(links) < 2 || links[1] != "billing" {
+		t.Errorf("/fleet/index with billing on: rail %q, want billing second", links)
+	}
+}
+
+// opNavKeys is the keys of the rail links seen on a page.
+func opNavKeys(links []opNavLinkSeen) []string {
+	var out []string
+	for _, l := range links {
+		out = append(out, l.Key)
+	}
+	return out
 }
 
 func TestOperatorShellPendingShrinks(t *testing.T) {

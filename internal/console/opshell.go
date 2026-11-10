@@ -13,22 +13,28 @@ import "net/http"
 
 // opShell is what the shell needs to know about the page it frames. Rail is
 // the current rail item's key ("" on the index); View is "page" or "index";
-// Up is the back control's target on a phone.
+// Up is the back control's target on a phone. Billing is whether this
+// console has billing on.
 type opShell struct {
 	Rail, View, Up string
 	StoreOperator  bool
+	Billing        bool
 }
 
 // opRailItem is one link in the rail. StoreOnly items show only to a store
 // operator (Config.StoreOperators), since their page refuses everyone else.
+// BillingOnly items show only on a console with billing on: without it
+// their pages answer as a missing route does (opbilling.go).
 type opRailItem struct {
 	Key, Href, Label string
 	StoreOnly        bool
+	BillingOnly      bool
 }
 
 // opRail is the rail, top to bottom. Each label is also its page's <h1>.
 var opRail = []opRailItem{
 	{Key: "dashboard", Href: "/fleet", Label: "Dashboard"},
+	{Key: "billing", Href: "/fleet/billing", Label: billCopyRail, BillingOnly: true},
 	{Key: "people", Href: "/fleet/people", Label: "People and accounts"},
 	{Key: "activity", Href: "/fleet/activity", Label: "Activity"},
 	{Key: "boxes", Href: "/fleet/boxes", Label: "Boxes"},
@@ -44,11 +50,15 @@ var opRail = []opRailItem{
 const opIndexTitle = "Operator pages"
 
 // opRailFor is the rail op's viewer sees: StoreOnly items only for a store
-// operator. It is the template func opRail.
+// operator, BillingOnly items only with billing on. It is the template func
+// opRail.
 func opRailFor(op *opShell) []opRailItem {
 	out := make([]opRailItem, 0, len(opRail))
 	for _, it := range opRail {
 		if it.StoreOnly && (op == nil || !op.StoreOperator) {
+			continue
+		}
+		if it.BillingOnly && (op == nil || !op.Billing) {
 			continue
 		}
 		out = append(out, it)
@@ -78,6 +88,7 @@ func (s *Server) opPage(addr, raw, rail string) page {
 			View:          "page",
 			Up:            "/fleet/index#nav-" + rail,
 			StoreOperator: s.storeOperator(addr),
+			Billing:       s.billing != nil,
 		},
 	}
 }

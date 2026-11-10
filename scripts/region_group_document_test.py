@@ -1,12 +1,16 @@
 """Offline acceptance and refusal witnesses for the approved session grammar."""
 
 import base64
+import json
+import os
 from pathlib import Path
 import random
 import re
 import shlex
 import string
+import subprocess
 import unittest
+from unittest.mock import patch
 
 from scripts import region_group_frames as frames
 
@@ -25,6 +29,36 @@ def pattern(sha256=None):
         return re.compile("^" + tool + "$")
     harness = (MODULE / "harness-pattern.txt").read_text().strip().replace("HARNESS_SHA256", sha256)
     return re.compile("^(" + tool + "|" + harness + ")$")
+
+
+# With GROUPROLL_GO_REMOTE_COMMAND naming the Go builder's shim
+# (internal/grouproll/testdata/remotecommand), every command these witnesses
+# frame comes from `carlos system group`'s builder instead of the script's
+# (internal/provision TestRegionGroupDocumentGoBuilder).
+GO_REMOTE_COMMAND = os.environ.get("GROUPROLL_GO_REMOTE_COMMAND")
+_go_builder = None
+
+
+def go_remote_command(args, nonce):
+    request = json.dumps(dict(args, nonce=nonce)).encode()
+    done = subprocess.run([GO_REMOTE_COMMAND], input=request, capture_output=True, timeout=30)
+    if done.returncode == 3:
+        raise frames.roll.Refusal(done.stderr.decode().strip())
+    if done.returncode != 0:
+        raise RuntimeError(done.stderr.decode())
+    return done.stdout.decode()
+
+
+def setUpModule():
+    global _go_builder
+    if GO_REMOTE_COMMAND:
+        _go_builder = patch.object(frames.roll.AWS, "remote_command", staticmethod(go_remote_command))
+        _go_builder.start()
+
+
+def tearDownModule():
+    if _go_builder is not None:
+        _go_builder.stop()
 
 
 class DocumentPatternTests(unittest.TestCase):

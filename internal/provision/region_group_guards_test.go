@@ -228,3 +228,28 @@ func TestRegionGroupHeldPythonGuards(t *testing.T) {
 	}
 	t.Logf("%s", output)
 }
+
+// TestRegionGroupDocumentGoBuilder runs the operator document's witnesses
+// (scripts/region_group_document_test.py) against `carlos system group`'s
+// command builder: a shim over grouproll.RemoteCommand
+// (internal/grouproll/testdata/remotecommand) stands in for the script's
+// remote_command, so every command the witnesses frame must match the
+// document's pattern as the script's do (group roll verb spec §10.3).
+func TestRegionGroupDocumentGoBuilder(t *testing.T) {
+	python := groupGuardBinary(t, "python3")
+	dir := t.TempDir()
+	shim := filepath.Join(dir, "remotecommand")
+	build := exec.Command("go", "build", "-o", shim, "./internal/grouproll/testdata/remotecommand")
+	build.Dir = "../.."
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("building the Go builder's shim: %v\n%s", err, output)
+	}
+	cmd := exec.Command(python, "-B", "-m", "unittest", "-v", "scripts.region_group_document_test")
+	cmd.Dir = "../.."
+	cmd.Env = append(os.Environ(), "TMPDIR="+dir, "GROUPROLL_GO_REMOTE_COMMAND="+shim)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("the document witnesses against the Go builder: %v\n%s", err, output)
+	}
+	t.Logf("%s", output)
+}

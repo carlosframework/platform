@@ -7,6 +7,9 @@ route /fleet/alerts/connectors/{id}/test
 route /fleet/alerts/rules/{rule}
 route /fleet/architecture
 route /fleet/architecture/refresh
+route /fleet/billing
+route /fleet/billing/accounts
+route /fleet/billing/payments
 route /fleet/economics/bill
 route /fleet/economics/scenarios
 route /fleet/economics/tier

@@ -158,6 +158,13 @@ var routeDecls = []routeDecl{
 	// Account tier (economics-v2, Task 4): same bare-registration/method-
 	// first reasoning as the two doors above.
 	{Pattern: "/fleet/economics/tier", Handler: (*Server).handleEconomicsTierSave},
+	// The operator Billing pages (opbilling.go). Registered on every console
+	// and WITHOUT a method prefix, for the reason above: with billing off, a
+	// wrong method, or anyone but an operator, billingPageGate answers the
+	// missing-route 404 itself.
+	{Pattern: "/fleet/billing", Handler: (*Server).handleOpBilling},
+	{Pattern: "/fleet/billing/accounts", Handler: (*Server).handleOpBillingAccounts},
+	{Pattern: "/fleet/billing/payments", Handler: (*Server).handleOpBillingPayments},
 	// Account-scoped and explicit: /a/<sqid>/apps/<app> rather than
 	// account-by-session, so a link a teammate opens lands where you meant.
 	{Pattern: "GET /a/{sqid}/{$}", Handler: (*Server).handleAccountHome},

@@ -517,6 +517,11 @@ func perfTargets(fx *consoleFixture) map[string][]perfTarget {
 	}
 	// GET /upgrade has no parameter but is gated the same way (billingpage.go).
 	m["GET /upgrade"] = []perfTarget{{Path: "/upgrade", Expect: http.StatusNotFound}}
+	// The operator billing pages answer the missing-route 404 with billing
+	// off, after operatorOnly and before any read (opbilling.go).
+	for _, p := range []string{"/fleet/billing", "/fleet/billing/accounts", "/fleet/billing/payments"} {
+		m[p] = []perfTarget{{Path: p, Expect: http.StatusNotFound}}
+	}
 	// The walk also leaves domain buying unconfigured. All three pages
 	// answer domainBuyBrowserGate's 404 before any purchase or provider read.
 	for _, p := range []string{"buy", "purchases/{id}", "purchases/{id}/status"} {

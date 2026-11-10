@@ -1,0 +1,148 @@
+{{/* Billing (/fleet/billing, opbilling.go, opbilling_overview.go): the
+     overview, in the approved mockup's order. Every word comes from
+     opbilling_copy.go through .OpBilling (its fixed words as .W); every
+     money cell is an opMoneyFigure, printed by op_bill_fig. Each list row
+     with a link is co-rowlink: its first rst-nm link covers the row. */}}
+{{define "ops_billing"}}{{template "op_top" .}}
+{{template "op_billing_head" .OpBilling}}
+{{with .OpBilling}}{{$w := .W}}
+{{with .RateLine}}<p co-note>{{.}}</p>{{end}}
+<div rst-stats rst-card co-billstats>
+  {{- range .Tiles}}
+  {{if eq .Value $w.NotAvailable}}<div co-statna>{{template "op_stat" .}}</div>{{else}}{{template "op_stat" .}}{{end}}
+  {{- end}}
+</div>
+
+<div rst-box-head><h2>{{$w.ARRChart}}</h2></div>
+{{if .ARR}}
+<div rst-card>
+  <div co-bars="dense" aria-hidden="true">
+    {{- range .ARR}}<span co-bar co-h="{{.H}}"></span>{{end}}
+  </div>
+  <div co-bars-axis aria-hidden="true"><span>{{.ARRFrom}}</span><span>{{$w.Today}}</span></div>
+  <table class="rst-sr-only">
+    <caption>{{$w.ARRCaption}}</caption>
+    <tr><th scope="col">{{$w.ARRDay}}</th><th scope="col">{{$w.ARREUR}}</th></tr>
+    {{- range .ARR}}
+    <tr><td>{{.Day.Format "2 Jan"}}</td><td>{{.Value.Text}}{{with .Value.Native}} ({{.}}){{end}}{{with .RateNote}}, {{.}}{{end}}</td></tr>
+    {{- end}}
+  </table>
+</div>
+{{with .ARRGaps}}<p co-note>{{.}}</p>{{end}}
+{{else}}{{template "op_empty" (opEmpty "" $w.ARREmpty)}}{{end}}
+
+<div rst-box-head><h2>{{$w.PayingHeading}}</h2><a rst-btn="ghost" href="/fleet/billing/accounts?tab=paying">{{$w.AllPaying}}</a></div>
+{{if not .PayingList.Shown}}{{template "op_empty" (opEmpty "" .PayingList.Reason)}}
+{{else if .Paying}}
+<div rst-card co-cols="billpaying">
+  <div rst-lrow="head"><span>{{$w.ColAccount}}</span><span>{{$w.ColPlan}}</span><span co-num>{{$w.ColEarns}}</span><span co-num>{{$w.ColCosts}} <small>{{$w.Estimate}}</small></span><span co-num>{{$w.ColMargin}}</span><span>{{$w.ColRenews}}</span><span>{{$w.ColStatus}}</span></div>
+  {{- range .Paying}}
+  <div rst-lrow co-rowlink><a class="rst-nm" href="{{.Href}}">{{.Name}}{{with .Since}}<small>{{.}}</small>{{end}}</a><span>{{.Plan}}{{with .PlanNote}}<small co-sub>{{.}}</small>{{end}}</span>{{template "op_bill_fig" .Earns}}{{template "op_bill_fig" .Costs}}{{template "op_bill_fig" .Margin}}<span class="rst-cell-mut">{{.Renews}}</span><span>{{template "op_status" .Status}}</span></div>
+  {{- end}}
+</div>
+<p co-note>{{.PayingNote}}</p>
+{{with .HistoryNote}}<p co-note>{{.}}</p>{{end}}
+{{template "op_bill_whys" .PayingWhys}}
+{{else}}{{template "op_empty" (opEmpty "" $w.PayingEmpty)}}{{end}}
+
+<div co-billtwo>
+  <section>
+    <div rst-box-head><h2>{{.EarnedHeading}}</h2></div>
+    <div rst-card co-cols="billearned">
+      {{- range .Earned}}
+      <div rst-lrow{{if .Total}} co-total{{end}}><span>{{.Label}}{{with .Note}}<small co-sub>{{.}}</small>{{end}}</span>{{template "op_bill_fig" .Value}}</div>
+      {{- end}}
+    </div>
+    <p co-note>{{$w.EarnedNote}}</p>
+    {{template "op_bill_whys" .EarnedWhys}}
+  </section>
+  <section>
+    <div rst-box-head><h2>{{$w.FunnelHeading}}</h2></div>
+    <div rst-card co-cols="billfunnel">
+      {{- range .Funnel}}
+      <div rst-lrow><span>{{.Label}}</span>{{if .Shown}}{{template "op_meter" .Meter}}{{else}}<span class="rst-cell-mut" title="{{.Reason}}">{{.Meter.Text}}</span>{{end}}</div>
+      {{- end}}
+    </div>
+    {{range .Funnel}}{{if not .Shown}}<p co-note>{{.Reason}}</p>{{end}}{{end}}
+  </section>
+</div>
+
+<div rst-box-head><h2>{{$w.MoneyHeading}}</h2></div>
+<div rst-card co-cols="billmonths">
+  <div rst-lrow="head"><span>{{$w.ColMonth}}</span><span co-num>{{$w.ColSubscriptions}}</span><span co-num>{{$w.OnceOff}}</span><span co-num>{{$w.Refunds}}</span><span co-num>{{$w.ColTax}}</span><span co-num>{{$w.ColFees}}</span><span co-num>{{$w.ColNet}}</span><span co-num>{{$w.ColAWS}}</span><span co-num>{{$w.ColCash}}</span></div>
+  {{- range .Months}}
+  <div rst-lrow co-rowlink><a class="rst-nm" href="{{.Href}}">{{.Label}}</a>{{template "op_bill_fig" .Subscriptions}}{{template "op_bill_fig" .OnceOff}}{{template "op_bill_fig" .Refunds}}{{template "op_bill_fig" .Tax}}{{template "op_bill_fig" .Fees}}{{template "op_bill_fig" .Net}}{{template "op_bill_fig" .AWS}}{{template "op_bill_fig" .Cash}}</div>
+  {{- end}}
+</div>
+<p co-note>{{$w.MoneyNote}}</p>
+{{range .MonthNotes}}<p co-note>{{.}}</p>{{end}}
+{{template "op_bill_whys" .MonthWhys}}
+
+<div rst-box-head><h2>{{$w.RecentHeading}}</h2><a rst-btn="ghost" href="/fleet/billing/payments">{{$w.AllPayments}}</a></div>
+{{if .Recent}}
+<div rst-card co-cols="billpayments">
+  <div rst-lrow="head"><span>{{$w.ColWhen}}</span><span>{{$w.ColAccount}}</span><span>{{$w.ColWhat}}</span><span co-num>{{$w.ColAmount}}</span><span>{{$w.ColStatus}}</span></div>
+  {{- range .Recent}}
+  {{if .Href}}<div rst-lrow co-rowlink>{{else}}<div rst-lrow>{{end}}<span class="rst-cell-mut">{{.When}}</span>{{if .Href}}<a class="rst-nm" href="{{.Href}}">{{.Account}}</a>{{else}}<span class="rst-cell-mut">{{.Account}}</span>{{end}}<span co-clip title="{{.What}}">{{.What}}</span>{{template "op_bill_fig" .Charged}}<span>{{template "op_status" .Status}}</span></div>
+  {{- end}}
+</div>
+{{template "op_bill_whys" .RecentWhys}}
+{{else}}{{template "op_empty" (opEmpty "" $w.PaymentsEmpty)}}{{end}}
+
+<div rst-box-head><h2>{{$w.WeeklyHeading}}</h2></div>
+{{if not .WeeksFig.Shown}}{{template "op_empty" (opEmpty "" .WeeksFig.Reason)}}
+{{else}}
+<div rst-card>
+  <div co-bars aria-hidden="true">
+    {{- range .Weeks}}<span co-bar co-h="{{.H}}"></span>{{end}}
+  </div>
+  <div co-bars-axis aria-hidden="true"><span>{{(index .Weeks 0).Day.Format "2 Jan"}}</span><span>{{$w.ThisWeek}}</span></div>
+  <table class="rst-sr-only">
+    <caption>{{$w.WeeklyCaption}}</caption>
+    <tr><th scope="col">{{$w.WeeklyWeek}}</th><th scope="col">{{$w.WeeklyCount}}</th></tr>
+    {{- range .Weeks}}
+    <tr><td>{{.Day.Format "2 Jan"}}</td><td>{{.N}}</td></tr>
+    {{- end}}
+  </table>
+</div>
+{{end}}
+
+<div rst-box-head><h2>{{$w.ReasonsHeading}}</h2><a rst-btn="ghost" href="/fleet/billing/accounts">{{$w.AllAccounts}}</a></div>
+<div rst-card co-cols="billreasons">
+  <div rst-lrow="head"><span>{{$w.ColWhy}}</span><span co-num>{{$w.Accounts}}</span><span co-num>{{.CostHeading}} <small>{{$w.Estimate}}</small></span><span>{{$w.ColCostliest}}</span></div>
+  {{- range .Reasons}}
+  {{if .Href}}<div rst-lrow co-rowlink><a class="rst-nm" href="{{.Href}}">{{.Label}}</a>{{template "op_bill_fig" .Count}}{{else}}<div rst-lrow><span>{{.Label}}</span><span></span>{{end}}{{template "op_bill_fig" .Cost}}<span class="rst-cell-mut">{{.Biggest}}</span></div>
+  {{- end}}
+</div>
+<p co-note>{{$w.ReasonNote}}</p>
+{{template "op_bill_whys" .ReasonWhys}}
+
+<div rst-box-head><h2>{{$w.LimitsHeading}}</h2><a rst-btn="ghost" href="/fleet/billing/accounts?tab=free&amp;sort=limit">{{$w.AllFree}}</a></div>
+{{if .NearLimits}}
+<div rst-card co-cols="billlimits">
+  <div rst-lrow="head"><span>{{$w.ColAccount}}</span><span>{{$w.ColNearest}}</span><span co-num>{{$w.ColUsed}}</span><span co-num>{{.CostHeading}} <small>{{$w.Estimate}}</small></span></div>
+  {{- range .NearLimits}}
+  <div rst-lrow co-rowlink><a class="rst-nm" href="{{.Href}}">{{.Name}}</a><span>{{.Limit}}</span><span co-num>{{.Used}}</span>{{template "op_bill_fig" .Cost}}</div>
+  {{- end}}
+</div>
+<p co-note>{{$w.LimitsNote}}</p>
+{{template "op_bill_whys" .LimitWhys}}
+{{else}}{{template "op_empty" (opEmpty "" $w.LimitsEmpty)}}{{end}}
+{{end}}
+{{template "op_bottom" .}}{{end}}
+
+{{/* op_billing_head is every billing page's header: the page header and,
+     on a console on Stripe's test mode, the line saying so. Its data is a
+     billing view (.Header, .TestMode). */}}
+{{define "op_billing_head"}}{{template "op_page_header" .Header}}
+{{if .TestMode}}<div rst-callout rst-tone="info"><span rst-callout-ic aria-hidden="true">{{icon "info"}}</span><div rst-callout-body><p>{{opBillingTestMode}}</p></div></div>
+{{end}}{{end}}
+
+{{/* op_bill_fig is one money cell: the figure (with its amounts in their
+     own currencies under it when it converted any), or Not available yet with
+     its reason as the cell's title (the reasons are also listed under
+     the section, op_bill_whys). Its data is an opMoneyFigure. */}}
+{{define "op_bill_fig"}}{{if .Shown}}<span co-num>{{.Text}}{{with .Native}}<small co-sub>{{.}}</small>{{end}}</span>{{else}}<span co-num co-na title="{{.Reason}}">{{.Text}}</span>{{end}}{{end}}
+
+{{/* op_bill_whys is a section's refusal reasons, one line each. */}}
+{{define "op_bill_whys"}}{{range .}}<p co-note>{{.}}</p>{{end}}{{end}}

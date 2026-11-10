@@ -244,3 +244,72 @@
 [co-archbox] h4 { font-size: var(--rst-fs-base); }
 [co-archbox] p { margin-block: var(--rst-sp-1) 0; }
 [co-fact] + [co-fact]::before { color: var(--rst-text-faint); content: " · "; }
+
+/* The billing overview (ops_billing.html). Its lists are Rastrillo rows,
+   one column set each; money cells line up on the right in tabular
+   figures. A refused figure (co-na) reads quieter, its reason in its
+   title and listed under the section. */
+[co-cols="billpaying"]   { --rst-cols: minmax(10rem, 2fr) minmax(6rem, 1fr) 6.5rem 7.5rem 6.5rem 6.5rem 9.5rem; }
+[co-cols="billmonths"]   { --rst-cols: minmax(6.5rem, 1.3fr) repeat(8, minmax(0, 1fr)); }
+[co-cols="billpayments"] { --rst-cols: 6.5rem minmax(8rem, 1.3fr) minmax(9rem, 2fr) 6.5rem 6.5rem; }
+[co-cols="billreasons"]  { --rst-cols: minmax(10rem, 2fr) 5.5rem 10rem minmax(8rem, 1.5fr); }
+[co-cols="billlimits"]   { --rst-cols: minmax(10rem, 2fr) minmax(8rem, 1.2fr) minmax(7rem, 1fr) 10rem; }
+[co-cols="billearned"]   { --rst-cols: minmax(0, 1fr) auto; }
+[co-cols="billfunnel"]   { --rst-cols: 10rem minmax(0, 1fr); }
+[co-cols="billaccounts"] { --rst-cols: minmax(10rem, 2fr) minmax(6rem, 1fr) 3.5rem 6.5rem 7.5rem 6.5rem 6.5rem; }
+[co-cols="billpaymentlist"] { --rst-cols: 6.5rem minmax(8rem, 1.3fr) minmax(9rem, 2fr) 6.5rem 6.5rem 5.5rem 6.5rem; }
+[co-num] { font-variant-numeric: tabular-nums; text-align: end; white-space: nowrap; }
+[co-na] { color: var(--rst-text-muted); font-size: var(--rst-fs-xs); white-space: normal; }
+[co-sub] { color: var(--rst-text-muted); display: block; font-size: var(--rst-fs-xs); }
+[co-total] { font-weight: 650; }
+[co-statna] { display: contents; }
+[co-statna] [rst-stat-num] { color: var(--rst-text-muted); font-size: var(--rst-fs-lg); }
+/* The wrapper makes its stat a first child; only the band's first cell
+   goes without the dividing line. */
+[rst-stats] > [co-statna]:not(:first-child) > [rst-stat] { border-inline-start: 1px solid var(--rst-line); }
+[co-cols^="bill"] > [rst-lrow="head"] > * { min-inline-size: 0; white-space: normal; }
+
+/* A billing row that opens a page: the whole row is the link. Its first
+   rst-nm link stretches over the row, so the row has one focus stop. */
+[co-rowlink] { position: relative; }
+[co-rowlink] > a.rst-nm::after { content: ""; inset: 0; position: absolute; }
+[co-rowlink]:hover { background-color: var(--rst-accent-soft); }
+
+/* A stat cell that is a link (the Dashboard's billing tile): the whole
+   cell, in the text colour, lit on hover like a billing row; its link
+   word after the note in the accent, its test-mode flag sized to its
+   text rather than stretched across the cell. */
+a[rst-stat] { color: inherit; text-decoration: none; }
+a[rst-stat]:hover { background-color: var(--rst-accent-soft); }
+a[rst-stat]:focus-visible { outline: 2px solid var(--rst-accent); outline-offset: -2px; }
+[rst-stat] > [co-statflag] { align-self: flex-start; margin-block-start: var(--rst-sp-1); }
+[co-statlink] { color: var(--rst-accent); font-size: var(--rst-fs-sm); font-weight: 600; margin-block-start: var(--rst-sp-1); }
+a[rst-stat]:hover [co-statlink] { text-decoration: underline; }
+/* With that tile the Dashboard's band holds six cells: narrower bases
+   keep them on one row at desktop widths instead of leaving the sixth
+   alone on a second. A band without a linked cell is untouched. */
+[rst-stats]:has(a[rst-stat]) [rst-stat] { flex-basis: 7rem; }
+[rst-stats]:has(a[rst-stat]) [rst-stat~="lead"] { flex-basis: 12rem; }
+
+/* Earned this month beside the funnel; one above the other on a phone.
+   The ARR chart has up to 90 bars, so they sit closer. */
+[co-billtwo] { display: grid; gap: 1.5rem var(--rst-sp-5); grid-template-columns: repeat(2, minmax(0, 1fr)); margin-block-start: 1.5rem; }
+[co-bars="dense"] { gap: 1px; }
+
+/* The accounts list's group tabs, then its sort choices after Sort by, on
+   one line when they fit; each wraps under the last on a phone. */
+[co-billbar] { align-items: start; column-gap: var(--rst-sp-5); display: flex; flex-wrap: wrap; justify-content: space-between; }
+[co-billsort] { align-items: baseline; color: var(--rst-text-muted); display: flex; flex-wrap: wrap; font-size: var(--rst-fs-sm); gap: var(--rst-sp-2); max-inline-size: 100%; min-inline-size: 0; }
+[co-billsort] > [rst-seg-tabs] { min-inline-size: 0; }
+
+@media (max-width: 800px) {
+  [co-billtwo] { grid-template-columns: minmax(0, 1fr); }
+  [co-cols="billfunnel"] > [rst-lrow] { grid-template-columns: 8.5rem minmax(0, 1fr); }
+  [co-cols="billpaying"] > [rst-lrow] > :is(:nth-child(2), :nth-child(n+4)),
+  [co-cols="billmonths"] > [rst-lrow] > :is(:nth-child(n+2):nth-child(-n+6), :nth-child(n+8)),
+  [co-cols="billpayments"] > [rst-lrow] > :is(:nth-child(1), :nth-child(3), :nth-child(5)),
+  [co-cols="billreasons"] > [rst-lrow] > :is(:nth-child(2), :nth-child(4)),
+  [co-cols="billlimits"] > [rst-lrow] > :is(:nth-child(2), :nth-child(4)),
+  [co-cols="billaccounts"] > [rst-lrow] > :is(:nth-child(n+2):nth-child(-n+4), :nth-child(n+6)) { display: none; }
+  [co-cols="billpaymentlist"] > [rst-lrow] > :is(:nth-child(1), :nth-child(3), :nth-child(4), :nth-child(n+6)) { display: none; }
+}
