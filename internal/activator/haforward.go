@@ -326,10 +326,9 @@ func (a *Service) answerForwarded(w http.ResponseWriter, r *http.Request, rt reg
 	var held *errLeaseHeld
 	if errors.As(err, &held) {
 		if o, ok := hafresh.ParseOwner(held.holder); ok && o.Ref != "" {
-			w.Header().Set("Retry-After", "1")
 			w.Header().Set(holderHeader, o.Ref)
 			edge.MarkAnswered(r)
-			http.Error(w, "instance is waking elsewhere; retry shortly", http.StatusServiceUnavailable)
+			edge.Unavailable(w, "forwarded-waking-elsewhere", "instance is waking elsewhere; retry shortly", 1)
 			return true
 		}
 	}

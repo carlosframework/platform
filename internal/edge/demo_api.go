@@ -198,15 +198,20 @@ func demoAPIFilterRequest(r *http.Request, hopped bool) {
 }
 
 func demoAPIUnavailable(w http.ResponseWriter) {
-	w.Header().Set("Retry-After", "2")
-	w.WriteHeader(http.StatusServiceUnavailable)
+	UnavailableHeader(w, "demo-api-unavailable", 2)
 }
 func demoAPIProxyError(w http.ResponseWriter, _ *http.Request, _ error) { demoAPIUnavailable(w) }
 
 func demoAPIPrivateHeader(name string) bool {
 	name = strings.ToLower(name)
 	if strings.HasPrefix(name, "x-carlos-") {
-		return name != "x-carlos-version"
+		// The version, and the 503 helper's answer and box tag
+		// (unavailable.go), are meant for the client.
+		switch name {
+		case "x-carlos-version", "x-carlos-answer", "x-carlos-box":
+			return false
+		}
+		return true
 	}
 	if strings.HasPrefix(name, "carlos-") {
 		return true

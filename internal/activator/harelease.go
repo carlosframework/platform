@@ -184,6 +184,9 @@ func (a *Service) releaseHAClean(ctx context.Context, e *actEntry) error {
 		return err
 	}
 	hb := a.backend.(haReleaser) // haHostEmpty has checked it is one
+	// Phase times for the marker's log line: a slow T1 marker (#421, the
+	// v0.34.40 flagship roll) names the phase that took the time.
+	start := time.Now()
 	a.stopFiles(e)
 	a.mu.Lock()
 	f := e.files
@@ -201,6 +204,7 @@ func (a *Service) releaseHAClean(ctx context.Context, e *actEntry) error {
 	// The final sync's budget starts now, never before the files publish:
 	// a long one must not leave it a spent context, and the database's
 	// last writes unsynced.
+	filesDone := time.Now()
 	sctx, scancel := a.haReleaseContext(ctx, haFinalSyncBudget, haShutdownMarkerReserve)
 	var txid uint64
 	var finErr error
@@ -214,6 +218,7 @@ func (a *Service) releaseHAClean(ctx context.Context, e *actEntry) error {
 		txid, finErr = hr.Finish(sctx)
 	}
 	scancel()
+	syncDone := time.Now()
 	m := hb.haReleaseBase(rt)
 	m.TXID, m.FilesGen, m.At = txid, gen, time.Now().UTC()
 	m.Clean = complete && ferr == nil && finErr == nil
@@ -226,6 +231,7 @@ func (a *Service) releaseHAClean(ctx context.Context, e *actEntry) error {
 	}
 	// The marker's PUT gets its own budget too, as Close's release does:
 	// a final sync that ran long must not leave it a dead context.
+	recordDone := time.Now()
 	mctx, mcancel := a.haReleaseContext(ctx, haMarkerBudget, 0)
 	a.mu.Lock()
 	if haUnexpectedLoss(e, servingError(e)) {
@@ -241,7 +247,10 @@ func (a *Service) releaseHAClean(ctx context.Context, e *actEntry) error {
 		e.haReleased, e.haReleaseClean = true, m.Clean
 		a.mu.Unlock()
 		a.rememberDutyRelease(ctx, rt, m)
-		log.Printf("activator: %s: released with a marker (clean %v, txid %d, files %s)", rt.Host, m.Clean, txid, gen)
+		now := time.Now()
+		log.Printf("activator: %s: released with a marker (clean %v, txid %d, files %s) in %s: files %s, sync %s, record %s, marker %s",
+			rt.Host, m.Clean, txid, gen, releaseMS(now.Sub(start)), releaseMS(filesDone.Sub(start)), releaseMS(syncDone.Sub(filesDone)),
+			releaseMS(recordDone.Sub(syncDone)), releaseMS(now.Sub(recordDone)))
 	}
 	if ferr != nil {
 		ferr = fmt.Errorf("files: %w", ferr)
@@ -306,3 +315,7 @@ func (a *Service) retryOwedMarkers() {
 		}
 	}()
 }
+
+// releaseMS is a release phase's duration for its log line, to the
+// millisecond.
+func releaseMS(d time.Duration) time.Duration { return d.Round(time.Millisecond) }

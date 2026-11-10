@@ -3,6 +3,7 @@ package edge
 import (
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -46,8 +47,8 @@ func TestPendingHostUnderAPlatformDomainIs503(t *testing.T) {
 		if rec.Code != http.StatusServiceUnavailable {
 			t.Fatalf("%s: status %d, want 503", url, rec.Code)
 		}
-		if got := rec.Header().Get("Retry-After"); got != pendingRetryAfter {
-			t.Fatalf("%s: Retry-After %q, want %q", url, got, pendingRetryAfter)
+		if got := rec.Header().Get("Retry-After"); got != strconv.Itoa(pendingRetryAfter) {
+			t.Fatalf("%s: Retry-After %q, want %d", url, got, pendingRetryAfter)
 		}
 		if got := rec.Header().Get("Cache-Control"); got != "no-store" {
 			t.Fatalf("%s: Cache-Control %q, want no-store", url, got)

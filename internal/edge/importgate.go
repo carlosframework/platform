@@ -49,8 +49,7 @@ func (e *Edge) importGateAdmit(w http.ResponseWriter, r *http.Request, host stri
 	if claimExact && front.Host == rt.Host && r.Method == http.MethodGet && seeds.TokenMatches(rt.ImportGate, token) {
 		return true
 	}
-	w.Header().Set("Retry-After", "5")
 	w.Header().Set("Cache-Control", "no-store")
-	http.Error(w, "this instance is being imported. Try again in a few seconds.", http.StatusServiceUnavailable)
+	Unavailable(w, "importing", "this instance is being imported. Try again in a few seconds.", 5)
 	return false
 }

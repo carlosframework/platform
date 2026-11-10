@@ -50,7 +50,7 @@ func newDisabledScene(t *testing.T, listed ...string) *disabledScene {
 func wantDisabledPage(t *testing.T, rec *httptest.ResponseRecorder, what string) {
 	t.Helper()
 	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Cache-Control") != "no-store" ||
-		rec.Header().Get("Retry-After") != "" || rec.Header().Get("Content-Type") != "text/html; charset=utf-8" {
+		rec.Header().Get("Retry-After") != "" || rec.Header().Get(answerHeader) != "plan-disabled" || rec.Header().Get("Content-Type") != "text/html; charset=utf-8" {
 		t.Fatalf("%s: %d cache %q retry %q type %q, want the disabled page's 503", what, rec.Code,
 			rec.Header().Get("Cache-Control"), rec.Header().Get("Retry-After"), rec.Header().Get("Content-Type"))
 	}

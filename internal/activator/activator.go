@@ -64,7 +64,6 @@ import (
 	"os"
 	"path"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -6442,8 +6441,7 @@ func (a *Service) ServeScheduled(w http.ResponseWriter, r *http.Request, rt regi
 		if err := a.fillScheduledToken(r, rt); err != nil {
 			log.Printf("activator: %s: scheduled tick: %v", rt.Host, err)
 			edge.MarkAnswered(r)
-			w.Header().Set("Retry-After", "5")
-			w.WriteHeader(http.StatusServiceUnavailable)
+			edge.UnavailableHeader(w, "scheduled-token", 5)
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -6538,11 +6536,10 @@ func (a *Service) serve(w http.ResponseWriter, r *http.Request, rt registry.Rout
 			if errors.Is(err, context.Canceled) {
 				return true // the sidecar hung up while queued on a wake
 			}
-			w.Header().Set("Retry-After", "5")
 			// Ours, not the app's: the edge must not file this 503 as an
 			// edge error (edge/answered.go; spec 2026-09-07 §3.2).
 			edge.MarkAnswered(r)
-			http.Error(w, "instance is asleep; sidecar requests do not wake it", http.StatusServiceUnavailable)
+			edge.Unavailable(w, "sidecar-asleep", "instance is asleep; sidecar requests do not wake it", 5)
 			return true
 		}
 		// Activity-invisible by design, so not held for a move either.
@@ -6612,9 +6609,8 @@ func (a *Service) serveWakeError(w http.ResponseWriter, r *http.Request, rt regi
 	case errors.As(err, &backoff):
 		// A resident inside its backoff (Plan 3 Task 8): the tick starts it
 		// when the backoff has passed, so the answer names that time.
-		w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds(backoff.retryAfter)))
 		edge.MarkAnswered(r)
-		http.Error(w, "instance is restarting; retry shortly", http.StatusServiceUnavailable) // RFS-3-C16
+		edge.Unavailable(w, "resident-backoff", "instance is restarting; retry shortly", retryAfterSeconds(backoff.retryAfter)) // RFS-3-C16
 	case errors.As(err, &leaseRefused):
 		// The refusal outlives a request (region HA P1a: a born-HA host
 		// outside the nested layout, or an HA acquire's refusal): logged
@@ -6622,25 +6618,21 @@ func (a *Service) serveWakeError(w http.ResponseWriter, r *http.Request, rt regi
 		if a.allowFilesDiagnostic(rt.Host, err, "http") {
 			log.Printf("activator: wake %s: %v", rt.Host, err)
 		}
-		w.Header().Set("Retry-After", strconv.Itoa(leaseRefusedRetryAfter))
 		edge.MarkAnswered(r)
-		http.Error(w, "instance failed to wake", http.StatusServiceUnavailable)
+		edge.Unavailable(w, "lease-refused", "instance failed to wake", leaseRefusedRetryAfter)
 	case errors.As(err, &refused):
 		// Quiet by design: the config guard logs once per host and
 		// publishes the refusal in the box's status snapshot. A line per
 		// request here would bury that one.
-		w.Header().Set("Retry-After", strconv.Itoa(configRefusedRetryAfter))
 		edge.MarkAnswered(r)
-		http.Error(w, "instance failed to wake", http.StatusServiceUnavailable)
+		edge.Unavailable(w, "config-refused", "instance failed to wake", configRefusedRetryAfter)
 	case errors.As(err, &held):
 		retry := int(held.retryAfter/time.Second) + 1
-		w.Header().Set("Retry-After", strconv.Itoa(retry))
 		edge.MarkAnswered(r)
-		http.Error(w, "instance is waking elsewhere; retry shortly", http.StatusServiceUnavailable)
+		edge.Unavailable(w, "waking-elsewhere", "instance is waking elsewhere; retry shortly", retry)
 	case errors.Is(err, errWakeTimeout):
-		w.Header().Set("Retry-After", "5")
 		edge.MarkAnswered(r)
-		http.Error(w, "instance is waking; retry shortly", http.StatusServiceUnavailable)
+		edge.Unavailable(w, "wake-timeout", "instance is waking; retry shortly", 5)
 	case errors.Is(err, context.Canceled):
 		// The client hung up while queued; nothing to write.
 	case errors.Is(err, errRootfsNotAdmitted):
@@ -6649,7 +6641,7 @@ func (a *Service) serveWakeError(w http.ResponseWriter, r *http.Request, rt regi
 		// logged, and for unarmed sent as the member's event, once per
 		// change (noteRootfsRefusal), not once per request.
 		edge.MarkAnswered(r)
-		http.Error(w, "instance failed to wake", http.StatusServiceUnavailable)
+		edge.Unavailable(w, "rootfs-not-admitted", "instance failed to wake", 5)
 	default:
 		// The wake failure is already the member's platform log error
 		// (this log line, shipped by logsink.go); marking it keeps the
@@ -6658,7 +6650,7 @@ func (a *Service) serveWakeError(w http.ResponseWriter, r *http.Request, rt regi
 			log.Printf("activator: wake %s: %v", rt.Host, err)
 		}
 		edge.MarkAnswered(r)
-		http.Error(w, "instance failed to wake", http.StatusServiceUnavailable)
+		edge.Unavailable(w, "wake-failed", "instance failed to wake", 5)
 	}
 	return true
 }

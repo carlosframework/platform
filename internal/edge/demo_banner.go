@@ -135,7 +135,11 @@ func serveDemoHTML(w http.ResponseWriter, r *http.Request, status int, copyID, h
 	w = new(Edge).beginDemoResponse(w, r)
 	clear(w.Header())
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(status)
+	if status == http.StatusServiceUnavailable {
+		UnavailableHeader(w, "demo-unavailable-page", 2)
+	} else {
+		w.WriteHeader(status)
+	}
 	if r.Method != http.MethodHead && status != 204 && status != 205 && status != 304 {
 		_, _ = io.WriteString(w, `<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"></head><body>`+markup+`<main><p>`+stdhtml.EscapeString(message)+`</p></main></body></html>`)
 	}

@@ -26,13 +26,13 @@ func (e *Edge) serveReplicaConsole(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if console != nil {
-			w.WriteHeader(http.StatusServiceUnavailable)
+			UnavailableHeader(w, "replica-console-ambiguous", 2)
 			return
 		}
 		console = up.proxy
 	}
 	if console == nil {
-		w.WriteHeader(http.StatusServiceUnavailable)
+		UnavailableHeader(w, "replica-console-missing", 2)
 		return
 	}
 	console.ServeHTTP(w, e.withForwardKey(r))

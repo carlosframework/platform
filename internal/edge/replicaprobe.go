@@ -34,14 +34,14 @@ func (e *Edge) serveReplicaProbe(w http.ResponseWriter, r *http.Request, host st
 	}
 	source, ok := e.act.(copyProbeSource)
 	if !ok || rt.Host != host || rt.Kind != "instance" || rt.FleetBoxes == "" || !rt.ReplicaContains(e.box) || rt.Hibernate || rt.HA {
-		w.WriteHeader(http.StatusServiceUnavailable)
+		UnavailableHeader(w, "replica-probe-route", 2)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), replicaProbeTimeout)
 	defer cancel()
 	initial, err := source.ProbeCopy(ctx, host)
 	if err != nil || !e.replicaCopyMatches(initial, rt) {
-		w.WriteHeader(http.StatusServiceUnavailable)
+		UnavailableHeader(w, "replica-probe-copy", 2)
 		return
 	}
 	// A held leg is cancelled on stop or generation switch, without keeping
@@ -49,13 +49,13 @@ func (e *Edge) serveReplicaProbe(w http.ResponseWriter, r *http.Request, host st
 	// so a sleeping or waking copy never enters the held-leg wait loop.
 	leg, err := e.act.AdmitHeldLeg(ctx, rt)
 	if err != nil {
-		w.WriteHeader(http.StatusServiceUnavailable)
+		UnavailableHeader(w, "replica-probe-leg", 2)
 		return
 	}
 	defer leg.Done()
 	c, err := source.ProbeCopy(leg.Context(), host)
 	if err != nil || !e.replicaCopyMatches(c, rt) || c.Generation != initial.Generation || c.Socket != initial.Socket {
-		w.WriteHeader(http.StatusServiceUnavailable)
+		UnavailableHeader(w, "replica-probe-changed", 2)
 		return
 	}
 	transport := &http.Transport{DisableKeepAlives: true, DisableCompression: true,
@@ -65,7 +65,7 @@ func (e *Edge) serveReplicaProbe(w http.ResponseWriter, r *http.Request, host st
 	defer transport.CloseIdleConnections()
 	probe, err := http.NewRequestWithContext(leg.Context(), http.MethodGet, "http://"+host+"/", nil)
 	if err != nil {
-		w.WriteHeader(http.StatusServiceUnavailable)
+		UnavailableHeader(w, "replica-probe-request", 2)
 		return
 	}
 	// RoundTrip never follows redirects. A fresh request carries no visitor
@@ -78,7 +78,7 @@ func (e *Edge) serveReplicaProbe(w http.ResponseWriter, r *http.Request, host st
 	}
 	after, err := source.ProbeCopy(leg.Context(), host)
 	if err != nil || leg.Context().Err() != nil || !e.replicaCopyMatches(after, rt) || after.Generation != c.Generation || after.Socket != c.Socket || after.BootID != c.BootID || after.Version != c.Version || after.Digest != c.Digest {
-		w.WriteHeader(http.StatusServiceUnavailable)
+		UnavailableHeader(w, "replica-probe-after", 2)
 		return
 	}
 	if !c.Healthy {

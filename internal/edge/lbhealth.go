@@ -36,10 +36,9 @@ func (e *Edge) lbHealthAnswer(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	if a := e.tenantAdmission(); a != nil && !a.TenantAdmitted() && r.URL.Path == lbhealth.Path && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
-		w.Header().Set("Retry-After", "10")
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.WriteHeader(http.StatusServiceUnavailable)
+		UnavailableHeader(w, "lb-health-not-ready", 10)
 		if r.Method == http.MethodGet {
 			_, _ = w.Write([]byte("Not ready to receive traffic.\n"))
 		}

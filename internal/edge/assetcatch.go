@@ -1356,8 +1356,7 @@ func assetAcknowledged(h http.Header, key []byte, assertion string) (expires int
 // (scrubBackhaulResponse, assetInformationalScrub).
 func (e *Edge) farForward(w http.ResponseWriter, r *http.Request, host string) {
 	if !e.backhaul(&assetResultWriter{ResponseWriter: w, result: "bypass"}, r, host) {
-		w.Header().Set("Retry-After", "2")
-		http.Error(w, "temporarily busy", http.StatusServiceUnavailable)
+		Unavailable(w, "far-forward-busy", "temporarily busy", 2)
 	}
 }
 

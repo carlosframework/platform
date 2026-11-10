@@ -1609,8 +1609,7 @@ func stripForwardedHeaders(r *http.Request) {
 // answers the refusal; it just cannot count or log one, the same "answer
 // first, degrade the bookkeeping" shape Home and meshKeys already have.
 func (m *homeMap) staleHopRefusal(w http.ResponseWriter, host string) {
-	w.Header().Set("Retry-After", "2")
-	http.Error(w, "not served here", http.StatusServiceUnavailable)
+	Unavailable(w, "stale-hop", "not served here", 2)
 	if m == nil {
 		return
 	}

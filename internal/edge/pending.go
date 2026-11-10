@@ -58,7 +58,7 @@ import (
 const (
 	// pendingRetryAfter is the Retry-After an API client gets, and the
 	// page's own retry interval, in seconds.
-	pendingRetryAfter = "5"
+	pendingRetryAfter = 5
 	// pendingRetryWindow is how long the page keeps retrying, in
 	// milliseconds, measured from the visitor's first sight of it in this
 	// tab. Propagation is at most about half a minute once the home box
@@ -214,8 +214,7 @@ func (e *Edge) pendingHost(w http.ResponseWriter, r *http.Request) {
 	// no-store: this answer is about a moment, and a cache holding it would
 	// keep a visitor on it after the host became servable.
 	h.Set("Cache-Control", "no-store")
-	h.Set("Retry-After", pendingRetryAfter)
-	w.WriteHeader(http.StatusServiceUnavailable)
+	UnavailableHeader(w, "pending-host", pendingRetryAfter)
 	if r.Method != http.MethodHead {
 		w.Write(e.pendingBody) //nolint:errcheck
 	}

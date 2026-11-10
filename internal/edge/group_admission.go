@@ -23,17 +23,16 @@ func (e *Edge) admissionRefuses(w http.ResponseWriter, r *http.Request, rt regis
 	return true
 }
 func AdmissionResponse(w http.ResponseWriter, r *http.Request) {
-	admissionResponse(w, r, "This service is starting. Try again later.")
+	admissionResponse(w, r, "admission-starting", "This service is starting. Try again later.")
 }
 func AdmissionUnavailableResponse(w http.ResponseWriter, r *http.Request) {
-	admissionResponse(w, r, "This service is unavailable. Try again later.")
+	admissionResponse(w, r, "admission-closed", "This service is unavailable. Try again later.")
 }
-func admissionResponse(w http.ResponseWriter, r *http.Request, body string) {
+func admissionResponse(w http.ResponseWriter, r *http.Request, site, body string) {
 	w.Header().Del(holderHeader)
-	w.Header().Set("Retry-After", "10")
 	w.Header().Set("Cache-Control", "no-store")
 	MarkAnswered(r)
-	http.Error(w, body, http.StatusServiceUnavailable)
+	Unavailable(w, site, body, 10)
 }
 func (e *Edge) closeTenantAdmission() {
 	a := e.tenantAdmission()

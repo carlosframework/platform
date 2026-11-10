@@ -92,8 +92,7 @@ func (e *Edge) regionalGate(w http.ResponseWriter, r *http.Request, host string,
 
 // regionalRefuse writes the gate's 503 and logs it, throttled per row.
 func (e *Edge) regionalRefuse(w http.ResponseWriter, up upstream, why string) {
-	w.Header().Set("Retry-After", "2")
-	http.Error(w, "not served here", http.StatusServiceUnavailable)
+	Unavailable(w, "regional-not-served", "not served here", 2)
 	e.logThrottled("regional "+up.regionalKey, fmt.Sprintf(
 		"regional name %s refused (%s): it is served only from its own region's instance on its own box", up.regionalKey, why))
 }

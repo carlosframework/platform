@@ -173,7 +173,7 @@ func (h *statusHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	body, ctype, err := h.get(r.Context(), rt.key, rt.ctype)
 	if err != nil {
 		log.Printf("edge: status %s: %v", rt.key, err)
-		http.Error(w, "status page unavailable", http.StatusServiceUnavailable)
+		Unavailable(w, "status-page", "status page unavailable", 5)
 		return
 	}
 	w.Header().Set("Content-Type", ctype)

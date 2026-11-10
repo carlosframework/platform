@@ -81,7 +81,7 @@ func (e *Edge) planDisabledAdmit(w http.ResponseWriter, r *http.Request, host st
 	h := w.Header()
 	h.Set("Content-Type", "text/html; charset=utf-8")
 	h.Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusServiceUnavailable)
+	UnavailableNoRetry(w, "plan-disabled")
 	if r.Method != http.MethodHead {
 		w.Write(disabledPage)
 	}

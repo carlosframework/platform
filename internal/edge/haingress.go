@@ -13,10 +13,9 @@ import (
 const HAUnavailableMessage = "This instance cannot wake right now. Please try again shortly."
 
 func HAUnavailableResponse(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Retry-After", "10")
 	w.Header().Set(holderHeader, "none")
 	MarkAnswered(r)
-	http.Error(w, HAUnavailableMessage, http.StatusServiceUnavailable)
+	Unavailable(w, "ha-unavailable", HAUnavailableMessage, 10)
 }
 
 type haIngressLookup func(string) (registry.Route, bool)

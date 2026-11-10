@@ -551,9 +551,8 @@ func observeHolderHeaders(ctx context.Context, report func()) (context.Context, 
 // answerHolderUnreachable is the answer to a request whose holder could not
 // be connected to, now or moments ago: 503, Retry-After: 10.
 func answerHolderUnreachable(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Retry-After", "10")
 	MarkAnswered(r)
-	http.Error(w, "instance is waking elsewhere; retry shortly", http.StatusServiceUnavailable)
+	Unavailable(w, "holder-unreachable", "instance is waking elsewhere; retry shortly", 10)
 }
 
 // forwardTransport is the cached transport to the holder at dial, as

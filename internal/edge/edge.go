@@ -517,7 +517,9 @@ func WithIssuerContender(c func() bool) RunOption { return func(e *Edge) { e.con
 // Without it the home map excludes nothing and therefore offers nothing: an
 // edge that cannot recognise its own hosts must not hand out dial targets.
 // See homemap.go.
-func WithBoxLabel(label string) RunOption { return func(e *Edge) { e.box = label } }
+func WithBoxLabel(label string) RunOption {
+	return func(e *Edge) { e.box = label; setAnswerBox(label) }
+}
 
 // WithChangeWatch hands the edge the agent's change-index watch (#336) as a
 // function, called on every cert-mirror and home-map poll. A function and
@@ -3887,8 +3889,7 @@ func multiProxy(host string, p *proberSet, hold localHold) *httputil.ReverseProx
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if errors.Is(err, errNoLiveUpstream) {
 				noteCause(r, apperr.CauseNoUpstream)
-				w.Header().Set("Retry-After", "2")
-				http.Error(w, "no healthy upstream", http.StatusServiceUnavailable)
+				Unavailable(w, "no-healthy-upstream", "no healthy upstream", 2)
 				return
 			}
 			// Anything else is a real proxy failure (upstream hung up
@@ -3958,8 +3959,7 @@ func tunnelUpgradeError(w http.ResponseWriter, r *http.Request, err error, hub *
 	switch {
 	case errors.Is(err, errTunnelBusy):
 		noteCause(r, apperr.CauseTunnelBusy)
-		w.Header().Set("Retry-After", "5")
-		http.Error(w, tunnelBusyBody, http.StatusServiceUnavailable)
+		Unavailable(w, "tunnel-busy", tunnelBusyBody, 5)
 	case errors.Is(err, errTunnelNoUpgrade):
 		noteCause(r, apperr.CauseTunnelUpgradeUnsupported)
 		var cr *channelRefusal
@@ -4067,8 +4067,7 @@ func fleetProxy(fleet, boxLabel string, authoritative bool, hub *TunnelHub) *htt
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if errors.Is(err, errFleetDark) {
 				noteCause(r, apperr.CauseFleetDark)
-				w.Header().Set("Retry-After", "2")
-				http.Error(w, "fleet unreachable: no connected box", http.StatusServiceUnavailable)
+				Unavailable(w, "fleet-unreachable", "fleet unreachable: no connected box", 2)
 				return
 			}
 			if tunnelUpgradeError(w, r, err, hub) {
@@ -4444,8 +4443,7 @@ func (e *Edge) backhaulAdmit(w http.ResponseWriter, r *http.Request, eip, box st
 	if !ok {
 		e.logThrottled("backhaul-saturated "+box,
 			fmt.Sprintf("backhaul to %s (%s) is at its in-flight cap (%d) — answering 503 + Retry-After: 2", box, eip, backhaulMaxInflight.Load()))
-		w.Header().Set("Retry-After", "2")
-		http.Error(w, "temporarily busy", http.StatusServiceUnavailable)
+		Unavailable(w, "backhaul-busy", "temporarily busy", 2)
 		return nil, false
 	}
 	return releaseSlot, true

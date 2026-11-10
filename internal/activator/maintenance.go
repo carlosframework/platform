@@ -358,8 +358,7 @@ func (a *Service) rememberStopLocked(host string, observation *stopObservation) 
 func maintenanceResponse(w http.ResponseWriter, r *http.Request) {
 	edge.MarkAnswered(r)
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Retry-After", "5")
-	http.Error(w, "instance failed to wake", http.StatusServiceUnavailable)
+	edge.Unavailable(w, "maintenance", "instance failed to wake", 5)
 }
 
 // cleanupFailedWake stops a failed wake's process and gives its lease back,

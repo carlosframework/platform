@@ -264,7 +264,11 @@ func serveDemoPlain(w http.ResponseWriter, r *http.Request, status int, copyID s
 	}
 	w = new(Edge).beginDemoResponse(w, r)
 	demoPlainHeaders(w.Header(), copyID)
-	w.WriteHeader(status)
+	if status == http.StatusServiceUnavailable {
+		UnavailableHeader(w, "demo-unavailable", 2)
+	} else {
+		w.WriteHeader(status)
+	}
 	if r.Method != http.MethodHead {
 		_, _ = io.WriteString(w, demoCopy[copyID]+"\n")
 	}

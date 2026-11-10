@@ -46,8 +46,7 @@ func replicaProxy(host, fleet string, p *replicaProber, hub *TunnelHub) *httputi
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if errors.Is(err, errReplicaUnavailable) {
 				noteCause(r, apperr.CauseFleetDark)
-				w.Header().Set("Retry-After", "2")
-				http.Error(w, replicaUnavailable, http.StatusServiceUnavailable)
+				Unavailable(w, "replica-unavailable", replicaUnavailable, 2)
 				return
 			}
 			if tunnelUpgradeError(w, r, err, hub) {
