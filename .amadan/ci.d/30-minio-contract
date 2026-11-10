@@ -430,6 +430,36 @@ if ! grep -q '^--- PASS: TestS3StoreMinioContract (' "$out3"; then
 	exit 1
 fi
 
+# carlos system group end to end (group roll verb spec §10.5): plan, roll,
+# replace and remove in-process with the fake group and box, every edges
+# file, host lock and router pointer the engine reads served by this
+# server, under a run prefix the test deletes. Same rule: it skips without
+# CARLOS_MINIO_TEST, so its PASS line has to appear.
+out4=$rundir/test-grouproll.log
+set +e
+CARLOS_MINIO_TEST=1 \
+	MINIO_ENDPOINT="http://127.0.0.1:$port" \
+	MINIO_SCOPED_KEY=scopeduser \
+	MINIO_SCOPED_SECRET=scopedsecret1 \
+	MINIO_BUCKET=contract-bucket \
+	go test ./internal/grouproll/ -run TestEndToEndMinio -count=1 -v >"$out4" 2>&1
+test_status=$?
+set -e
+
+cat "$out4"
+
+if [ "$test_status" -ne 0 ]; then
+	exit "$test_status"
+fi
+
+if ! grep -q '^--- PASS: TestEndToEndMinio (' "$out4"; then
+	echo >&2
+	echo "the group verbs' MinIO test did not PASS: it was skipped, filtered out, or renamed." >&2
+	echo "It skips unless CARLOS_MINIO_TEST=1. Check the env block above and that" >&2
+	echo "TestEndToEndMinio still exists in internal/grouproll." >&2
+	exit 1
+fi
+
 # The forwarded db read (db region forward plan 2: T1 and T16): one
 # deployment bucket, versioned, and a data bucket per region, on the one
 # server. The console user cannot read uk's data bucket; the uk box user

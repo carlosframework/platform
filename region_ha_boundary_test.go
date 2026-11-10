@@ -41,6 +41,25 @@ var regionHACoreFiles = []string{
 	"internal/host/boxreference.go",
 	"internal/status/fleet.go",
 	"internal/host/agententry.go",
+	"internal/grouproll/config.go",
+	"internal/grouproll/journal.go",
+	"internal/grouproll/state.go",
+	"internal/grouproll/state_unix.go",
+	"internal/grouproll/state_other.go",
+	"internal/grouproll/text.go",
+	"internal/grouproll/box.go",
+	"internal/grouproll/provider.go",
+	"internal/grouproll/engine.go",
+	"internal/grouproll/plan.go",
+	"internal/grouproll/status.go",
+	"internal/grouproll/classify.go",
+	"internal/grouproll/terminate.go",
+	"internal/grouproll/floor.go",
+	"internal/grouproll/roll.go",
+	"internal/grouproll/depart.go",
+	"internal/grouproll/probe.go",
+	"internal/grouproll/testdata/remotecommand/main.go",
+	"internal/release/systemlookup.go",
 }
 
 // regionHAAdapterFiles are spec 2's AWS adapters. Each is named for AWS so
@@ -49,6 +68,16 @@ var regionHAAdapterFiles = []string{
 	"internal/host/awsaddr.go",
 	"internal/console/awsregionmetric.go",
 	"internal/hostenv/awsssm.go",
+	"internal/grouprollaws/config.go",
+	"internal/grouprollaws/group.go",
+	"internal/grouprollaws/phase.go",
+	"internal/grouprollaws/transport.go",
+	"internal/grouprollaws/session.go",
+	"internal/grouprollaws/pty_unix.go",
+	"internal/grouprollaws/pty_linux.go",
+	"internal/grouprollaws/pty_darwin.go",
+	"internal/grouprollaws/pty_other.go",
+	"internal/grouprollaws/objects.go",
 }
 
 // regionHAPackages are the packages spec 2 touches. Every S3 client built

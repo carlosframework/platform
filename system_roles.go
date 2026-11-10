@@ -119,14 +119,52 @@ func systemBoxCommand() *clireg.Node {
 	}
 }
 
-// systemGroupCommand is `carlos system group role`.
+// groupVerbGolden is why the golden corpus skips the group roll verbs:
+// they refuse root and carlos boxes before they read their arguments.
+const groupVerbGolden = "refuses root and carlos boxes before it reads its arguments, -h included"
+
+// systemGroupCommand is `carlos system group role`, and the group roll
+// verbs (system_group.go), which run on an operator machine from the
+// group config alone and never through a console.
 func systemGroupCommand() *clireg.Node {
 	return &clireg.Node{
 		Name:     "group",
 		Audience: clireg.Operator,
-		Children: []*clireg.Node{raw("role", clireg.Operator, runSystemGroupRole)},
+		Children: []*clireg.Node{
+			raw("role", clireg.Operator, runSystemGroupRole),
+			noHint(skipGolden(raw("plan", clireg.Operator, runSystemGroupPlan), groupVerbGolden)),
+			noHint(skipGolden(raw("status", clireg.Operator, runSystemGroupStatus), groupVerbGolden)),
+			noHint(skipGolden(raw("roll", clireg.Operator, runSystemGroupRoll), groupVerbGolden)),
+			noHint(skipGolden(raw("resume", clireg.Operator, runSystemGroupResume), groupVerbGolden)),
+			noHint(skipGolden(raw("rollback", clireg.Operator, runSystemGroupRollback), groupVerbGolden)),
+			noHint(skipGolden(raw("return", clireg.Operator, runSystemGroupReturn), groupVerbGolden)),
+			noHint(skipGolden(raw("abandon", clireg.Operator, runSystemGroupAbandon), groupVerbGolden)),
+			noHint(skipGolden(raw("close-lost", clireg.Operator, runSystemGroupCloseLost), groupVerbGolden)),
+			noHint(skipGolden(raw("replace", clireg.Operator, runSystemGroupReplace), groupVerbGolden)),
+			noHint(skipGolden(raw("remove", clireg.Operator, runSystemGroupRemove), groupVerbGolden)),
+			noHint(skipGolden(raw("cancel-drain", clireg.Operator, runSystemGroupCancelDrain), groupVerbGolden)),
+			systemGroupProbeCommand(),
+		},
 		Fallback: systemRolesFallback,
 	}
+}
+
+// systemGroupProbeCommand is `carlos system group probe`, the Standby
+// observation probe (system_group.go). Its branch alone refuses root and
+// carlos boxes first too, then prints the probe's help.
+func systemGroupProbeCommand() *clireg.Node {
+	return noHint(skipGolden(&clireg.Node{
+		Name:     "probe",
+		Audience: clireg.Operator,
+		Children: []*clireg.Node{
+			noHint(skipGolden(raw("start", clireg.Operator, runSystemGroupProbeStart), groupVerbGolden)),
+			noHint(skipGolden(raw("resume", clireg.Operator, runSystemGroupProbeResume), groupVerbGolden)),
+			noHint(skipGolden(raw("status", clireg.Operator, runSystemGroupProbeStatus), groupVerbGolden)),
+			noHint(skipGolden(raw("abandon", clireg.Operator, runSystemGroupProbeAbandon), groupVerbGolden)),
+			noHint(skipGolden(raw("close-lost", clireg.Operator, runSystemGroupProbeCloseLost), groupVerbGolden)),
+		},
+		Fallback: systemGroupProbeFallback,
+	}, groupVerbGolden))
 }
 
 func runSystemBoxRole(rest []string) {

@@ -1,0 +1,118 @@
+{
+  "accept-base": {
+    "go": "accept",
+    "tool": "accept"
+  },
+  "accept-full": {
+    "go": "accept",
+    "tool": "accept"
+  },
+  "conservative-audit-null": {
+    "go": "accept",
+    "tool": "refuse"
+  },
+  "conservative-duplicate-key": {
+    "go": "accept",
+    "tool": "refuse"
+  },
+  "conservative-history-capital-ambiguous": {
+    "go": "accept",
+    "tool": "refuse"
+  },
+  "conservative-unknown-field": {
+    "go": "accept",
+    "tool": "refuse"
+  },
+  "conservative-wrapper-duplicate-key": {
+    "go": "accept",
+    "tool": "refuse"
+  },
+  "reject-activation-id-capital-number": {
+    "go": "reject",
+    "tool": "refuse"
+  },
+  "reject-activation-id-number": {
+    "go": "reject",
+    "tool": "refuse"
+  },
+  "reject-audit-21": {
+    "go": "reject",
+    "tool": "refuse"
+  },
+  "reject-audit-actor-number": {
+    "go": "reject",
+    "tool": "refuse"
+  },
+  "reject-audit-at-capital-bad": {
+    "go": "reject",
+    "tool": "refuse"
+  },
+  "reject-audit-capital-21": {
+    "go": "reject",
+    "tool": "refuse"
+  },
+  "reject-audit-fast-track-string": {
+    "go": "reject",
+    "tool": "refuse"
+  },
+  "reject-audit-hotfix-string": {
+    "go": "reject",
+    "tool": "refuse"
+  },
+  "reject-audit-retry-number": {
+    "go": "reject",
+    "tool": "refuse"
+  },
+  "reject-audit-version-number": {
+    "go": "reject",
+    "tool": "refuse"
+  },
+  "reject-console-artifacts-capital-invalid": {
+    "go": "reject",
+    "tool": "refuse"
+  },
+  "reject-history-11": {
+    "go": "reject",
+    "tool": "refuse"
+  },
+  "reject-history-capital-empty": {
+    "go": "reject",
+    "tool": "refuse"
+  },
+  "reject-history-released-at-bad": {
+    "go": "reject",
+    "tool": "refuse"
+  },
+  "reject-payload-bom": {
+    "go": "reject",
+    "tool": "refuse"
+  },
+  "reject-payload-nan": {
+    "go": "reject",
+    "tool": "refuse"
+  },
+  "reject-payload-not-object": {
+    "go": "reject",
+    "tool": "refuse"
+  },
+  "reject-payload-utf16": {
+    "go": "reject",
+    "tool": "refuse"
+  },
+  "reject-promoted-at-hour-24": {
+    "go": "reject",
+    "tool": "refuse"
+  },
+  "reject-promoted-at-offset-99": {
+    "go": "reject",
+    "tool": "refuse"
+  },
+  "reject-wrapper-bom": {
+    "go": "reject",
+    "tool": "refuse"
+  },
+  "reject-wrapper-utf16": {
+    "go": "reject",
+    "tool": "refuse"
+  }
+}

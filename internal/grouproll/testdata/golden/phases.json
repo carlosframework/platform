@@ -1,0 +1,17 @@
+{
+  "comment": "Test-only copy of spec §5.2's phase table. The core's golden tests map raw states with it; internal/grouprollaws asserts MapPhase agrees with it.",
+  "states": {
+    "InService": "Serving",
+    "EnteringStandby": "Parking",
+    "Standby": "Parked",
+    "Pending": "Returning",
+    "PreInService": "Returning",
+    "Pending:Proceed": "Returning",
+    "Pending:Wait": "ReturnHeld"
+  },
+  "prefixes": {
+    "Terminat": "Leaving"
+  },
+  "absent": "Absent",
+  "otherwise": "Unknown"
+}
