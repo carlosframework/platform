@@ -238,6 +238,10 @@ type edgesHostView struct {
 	// by edgesfile/testdata/assets-host.golden.json. Absent on a file from an
 	// unarmed box or a publisher that predates it, which reads as no block.
 	Assets *edgesAssetsView `json:"assets,omitempty"`
+	// DNSPointing is the publisher's own DNS verdict for a custom name
+	// (#724). Absent reads as pointing: edgesfile.DNSPointing is its only
+	// reader, and holds the compatibility rule.
+	DNSPointing *bool `json:"dns_pointing,omitempty"`
 }
 
 // edgesAssetsView is the wire shape of the assets block: path prefixes, the
@@ -266,6 +270,10 @@ type homeEntry struct {
 	// dial reports whether the entry is a backhaul target (role home). A
 	// cert-only wildcard entry folds with dial false and Home skips it.
 	dial bool
+	// pointing reports whether any box homing the name has seen its DNS
+	// point at this deployment (edgesfile.DNSPointing, unioned across home
+	// rows like the classes). ServedHosts lists only such names (#724).
+	pointing bool
 	// account and app are the owner the dial target's box published. They
 	// travel with eip and box and are never merged across entries.
 	account, app string
@@ -296,6 +304,10 @@ type homeSnapshot struct {
 	files map[string]edgesFileView
 	// hosts is the fold: host → home, own box already excluded.
 	hosts map[string]homeEntry
+	// ownServed is OwnServedHosts' answer: this box's own published exact
+	// home names whose DNS it has seen pointing. Sorted, never written after
+	// the snapshot is published.
+	ownServed []string
 	// read is set once the snapshot comes from a successful hosts refresh:
 	// the empty snapshot a restart starts from is not an answer (AssetsFor).
 	read bool
@@ -321,11 +333,12 @@ type homeMap struct {
 	snap *homeSnapshot
 	// hostsWake fires after a Refresh that changed the NAME set (setHostsWake).
 	hostsWake func()
-	// servedWake fires after a Refresh that changed the ServedHosts set
-	// (setServedWake): the cert warm's cue that a custom domain was attached
-	// on another box (#386). Separate from hostsWake because their filters
-	// are opposites: hostsWake ignores exactly the unclassed rows a custom
-	// domain arrives as.
+	// servedWake fires after a Refresh that changed the ServedHosts set or
+	// the OwnServedHosts set (setServedWake): the cert warm's cue that a
+	// custom domain was attached on another box (#386), or that this box or
+	// another published one as pointing (#724). Separate from hostsWake
+	// because their filters are opposites: hostsWake ignores exactly the
+	// unclassed rows a custom domain arrives as.
 	servedWake func()
 	// partialPolls counts polls that could not read (or parse) every object,
 	// for the first-and-every-tenth log cadence.
@@ -639,7 +652,7 @@ func (m *homeMap) refreshHosts(ctx context.Context) error {
 		// deterministic; say so once a refresh.
 		log.Printf("edge: home map: %d host(s) published by two boxes at the same installation stamp, e.g. %s", len(tied), tied[0])
 	}
-	snap := &homeSnapshot{groupObserved: m.snapshot().groupObserved, files: next, hosts: hosts, read: true, departureComplete: failed == 0, readerComplete: failed == 0 && !readerMissing}
+	snap := &homeSnapshot{groupObserved: m.snapshot().groupObserved, files: next, hosts: hosts, ownServed: ownServedHosts(next, m.self), read: true, departureComplete: failed == 0, readerComplete: failed == 0 && !readerMissing}
 	m.mu.Lock()
 	m.snap = snap
 	wake := m.hostsWake
@@ -658,7 +671,10 @@ func (m *homeMap) refreshHosts(ctx context.Context) error {
 		// that.
 		go wake()
 	}
-	if served != nil && !sameServedSet(prev.hosts, snap.hosts) {
+	if served != nil && (!sameServedSet(prev.hosts, snap.hosts) || !slices.Equal(prev.ownServed, snap.ownServed)) {
+		// Either half of the warm set moved: another box's names, or this
+		// box's own publication (a custom name it has just stamped
+		// "pointing", #724).
 		go served()
 	}
 	return nil
@@ -666,7 +682,8 @@ func (m *homeMap) refreshHosts(ctx context.Context) error {
 
 // sameServedSet reports whether two folds serve the same exact names, by
 // ServedHosts' filter. Addresses and owners moving change nothing here: the
-// warm's question is only which names exist.
+// warm's question is only which names exist. A name whose publisher flips
+// it to pointing joins the set, so the flip is a change (#724).
 func sameServedSet(a, b map[string]homeEntry) bool {
 	n := 0
 	for h, e := range a {
@@ -686,9 +703,36 @@ func sameServedSet(a, b map[string]homeEntry) bool {
 	return n == 0
 }
 
-// servedInput is ServedHosts' filter: a dialable, exact name.
+// servedInput is ServedHosts' filter: a dialable, exact name that a box
+// homing it has seen pointing here (every name but a custom one a current
+// publisher has not stamped yet: edgesfile.DNSPointing).
 func servedInput(host string, e homeEntry) bool {
-	return e.dial && !strings.HasPrefix(host, "*.")
+	return e.dial && e.pointing && !strings.HasPrefix(host, "*.")
+}
+
+// ownServedHosts is OwnServedHosts' answer for one poll's files: the exact
+// names this box's own file publishes as home, DNS pointing. The own file is
+// the one foldHomes leaves out of the fold (Box == self), so the two sets
+// never overlap and never miss a file between them. Sorted; nil for an
+// unlabelled box.
+func ownServedHosts(files map[string]edgesFileView, self string) []string {
+	if self == "" {
+		return nil
+	}
+	var out []string
+	for _, f := range files {
+		if f.Box != self {
+			continue
+		}
+		for host, h := range f.Hosts {
+			if host == "" || strings.HasPrefix(host, "*.") || h.Role != edgeRoleHome || !edgesfile.DNSPointing(h.DNSPointing) {
+				continue
+			}
+			out = append(out, host)
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 // samePlatformSet reports whether two folds name the same PLATFORM hosts —
@@ -799,6 +843,11 @@ func (m *homeMap) Hosts() []string {
 // autocert refuses the wildcard label anyway (Allowed). Only dial-able
 // entries count — a cert-only wildcard row homes nothing.
 //
+// A custom name its publisher has not seen pointing yet is left out (#724,
+// edgesfile.DNSPointing): the cert warm looks up every name listed here
+// through this box's caching resolver, and a lookup made before the record
+// exists is remembered as "no such name" for the zone's negative TTL.
+//
 // An unlabelled box (self == "") reports nothing, as Home does: an edge that
 // cannot tell its own rows from another box's must not answer at all.
 func (m *homeMap) ServedHosts() []string {
@@ -817,6 +866,27 @@ func (m *homeMap) ServedHosts() []string {
 	return out
 }
 
+// OwnServedHosts is ServedHosts' other half: the exact names THIS box homes,
+// read from its own published edges file as the home map last polled it and
+// not from its route table. The fold leaves the own file out, so
+// ServedHosts never lists these.
+//
+// The published file is the source on purpose (#724). The route table gains
+// a custom domain the moment it is attached, before its DNS record need
+// exist; the file gains an alias only once this box's DNS sweep has stamped
+// it "pointing", and marks a custom route dns_pointing false until the same
+// stamp. So a name listed here is one whose record this box has already
+// seen, and the cert warm's first cached lookup of it cannot be the one that
+// plants "no such name".
+//
+// Sorted, nil-safe, and nothing for an unlabelled box, as ServedHosts.
+func (m *homeMap) OwnServedHosts() []string {
+	if m == nil || m.self == "" {
+		return nil
+	}
+	return slices.Clone(m.snapshot().ownServed)
+}
+
 // setHostsWake installs the callback a changed host set fires (Refresh).
 // Under the map's own lock: run() is already polling when the wildcard
 // manager is wired in after it.
@@ -829,8 +899,8 @@ func (m *homeMap) setHostsWake(fn func()) {
 	m.mu.Unlock()
 }
 
-// setServedWake installs the callback a changed ServedHosts set fires
-// (Refresh), on the same terms as setHostsWake.
+// setServedWake installs the callback a changed ServedHosts or
+// OwnServedHosts set fires (Refresh), on the same terms as setHostsWake.
 func (m *homeMap) setServedWake(fn func()) {
 	if m == nil {
 		return
@@ -935,6 +1005,7 @@ func foldHomes(files map[string]edgesFileView, self string, privateDial bool) (m
 			merged := hosts[host]
 			merged.platform = merged.platform || (h.Platform && !h.Alias && !h.Wildcard)
 			merged.wildcard = merged.wildcard || h.Wildcard
+			merged.pointing = merged.pointing || (h.Role == edgeRoleHome && edgesfile.DNSPointing(h.DNSPointing))
 			hosts[host] = merged
 		}
 	}
@@ -951,7 +1022,7 @@ func foldHomes(files map[string]edgesFileView, self string, privateDial bool) (m
 		}
 		h.claims = cs
 		h.routeExists = r.RouteExists
-		h.platform, h.wildcard = classes.platform, classes.wildcard
+		h.platform, h.wildcard, h.pointing = classes.platform, classes.wildcard, classes.pointing
 		hosts[name] = h
 	}
 

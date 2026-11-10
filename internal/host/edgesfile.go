@@ -114,6 +114,29 @@ type edgeHost struct {
 	// box (CARLOS_ASSET_CACHE=1) for a host assetPolicy says catches.
 	// Additive (omitempty): a file without it parses byte-identically.
 	Assets *edgeAssets `json:"assets,omitempty"`
+	// DNSPointing is this box's own DNS verdict for a custom name, one
+	// outside the apps domain (#724): true once the box's DNS sweep has
+	// stamped the name "pointing", false until then. The issuer's cert warm
+	// leaves a false name out of its set, so its caching resolver is first
+	// asked about the name after the record exists. Set by dnsPointingMark:
+	// nil, and so absent, on every name with no verdict to wait for. A
+	// reader takes absent as pointing (edgesfile.DNSPointing). Additive
+	// (omitempty on the pointer, so false is written and nil is not).
+	DNSPointing *bool `json:"dns_pointing,omitempty"`
+}
+
+// dnsPointingMark is a published name's dns_pointing mark. A name under the
+// apps domain, a "*." row, and every name on a box with no apps domain (its
+// DNS sweep never runs, so nothing would ever stamp "pointing") get no mark:
+// their publication is exactly what it was. A custom name gets pointing as
+// given: an alias is published only once it is pointing, and a route says
+// whether its dns_status is "pointing".
+func dnsPointingMark(appsDomain, host string, pointing bool) *bool {
+	host = strings.ToLower(host)
+	if appsDomain == "" || strings.HasPrefix(host, "*.") || host == appsDomain || strings.HasSuffix(host, "."+appsDomain) {
+		return nil
+	}
+	return &pointing
 }
 
 // hostOwner folds the owners of every route served under one hostname. Any
@@ -630,6 +653,9 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 	}
 	forwards := map[string]bool{}
 	pools := provisionTickConfig(os.Getenv).ServedPools()
+	// The apps domain as the DNS sweep reads it (domainsLoop): a name outside
+	// it is a custom name and carries a dns_pointing mark (#724).
+	appsDomain := strings.ToLower(strings.TrimSpace(os.Getenv("PLATFORM_APPS_DOMAIN")))
 	for _, r := range routes {
 		// edge.Reload (internal/edge/edge.go) is the deployment's own
 		// definition of "serves": it skips any row whose Status != "ready"
@@ -690,6 +716,13 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 		// homes from its checkout replicas. See the replica loop below for
 		// the account apex that rides along.
 		h := edgeHost{Role: "home", Platform: r.Platform || r.Provisioned, Replica: r.Replica}
+		// A route with a custom hostname (a first-route claim) is published
+		// whatever its DNS, as it always was, and now says whether this box
+		// has seen it pointing. dns_status is outside the registry
+		// fingerprint, so the flip to "pointing" reaches the file on the
+		// timer's pass, as an alias's does: the body differs from the last
+		// one written, and the gate below writes it.
+		h.DNSPointing = dnsPointingMark(appsDomain, r.Host, r.DNSStatus == "pointing")
 		if lifetimes {
 			// The row's lifetime pair (self-serve moves plan 1, design
 			// §6.4): the edge orders two unstamped entries by it.
@@ -812,8 +845,10 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 		// off), and names the primary as its target: the edge compares two
 		// aliases' pairs only for one target.
 		p := hosts[primary]
+		// Only a pointing alias reaches here, so its mark is always true.
 		hosts[a.Alias] = edgeHost{Role: "home", Alias: true, Account: acct, App: app, Stamp: p.Stamp,
-			Incarnation: p.Incarnation, ServingSeq: p.ServingSeq, TargetHost: primary}
+			Incarnation: p.Incarnation, ServingSeq: p.ServingSeq, TargetHost: primary,
+			DNSPointing: dnsPointingMark(appsDomain, a.Alias, true)}
 	}
 
 	// Replica placements (#162): a row minted from a role=replica record —

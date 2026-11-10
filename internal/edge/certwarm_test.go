@@ -42,20 +42,36 @@ func TestWarmHelloCarriesTheServerName(t *testing.T) {
 	}
 }
 
+// publishedEdge is an edge labelled annie whose home map has read annie's
+// own published edges file, with the given hosts object. The warm set is
+// read from publication, not from the route table (#724), so this is how a
+// test gives the issuer names of its own.
+func publishedEdge(t *testing.T, ownHosts string) (*Edge, *homeMap, release.Store) {
+	t.Helper()
+	s := meshTestStore(t)
+	putJSON(t, s, "control/edges/annie.json", `{"v":1,"box":"annie","eip":"1.1.1.1","hosts":`+ownHosts+`}`)
+	m := newHomeMap(s, "annie")
+	refreshHomeMap(t, m)
+	e := &Edge{}
+	e.homes.Store(m)
+	return e, m, s
+}
+
 // The warm set is "exact hosts we serve that are not under the apps domain
 // and not wildcard-covered". Each exclusion below is a separate bug if it
 // regresses.
 func TestWarmSetSelectsCustomDomainsOnly(t *testing.T) {
-	e := &Edge{}
-	e.upstreams.Store(&map[string]upstream{
-		"www.customer.test":         {},
-		"shop.customer.test":        {},
-		"app.acct.oncarlos.test":    {}, // platform host — apps domain
-		"c1.app.acct.oncarlos.test": {}, // canary — apps domain, 3 labels
-		"*.catchall.test":           {}, // catch-all — wildcard covers it
-		"one.go.tito.test":          {}, // one label under a configured parent
-		"deep.one.go.tito.test":     {}, // TWO labels under it: NOT covered
-	})
+	e, _, _ := publishedEdge(t, `{
+		"www.customer.test":         {"role":"home"},
+		"shop.customer.test":        {"role":"home"},
+		"app.acct.oncarlos.test":    {"role":"home","platform":true},
+		"c1.app.acct.oncarlos.test": {"role":"home"},
+		"*.catchall.test":           {"role":"home"},
+		"one.go.tito.test":          {"role":"home"},
+		"deep.one.go.tito.test":     {"role":"home"}}`)
+	// platform host and canary: apps domain. Catch-all: a wildcard covers
+	// it. one.go.tito.test: one label under a configured parent.
+	// deep.one.go.tito.test: TWO labels under it, NOT covered.
 	parents := func() []string { return []string{"go.tito.test"} }
 
 	got := e.warmSet("oncarlos.test", parents)
@@ -71,8 +87,7 @@ func TestWarmSetSelectsCustomDomainsOnly(t *testing.T) {
 // exactly the window before their wildcard arrives — the burst the shape
 // test exists to prevent.
 func TestWarmSetExcludesChildrenOfAnUnobtainedParent(t *testing.T) {
-	e := &Edge{}
-	e.upstreams.Store(&map[string]upstream{"new.acct.test": {}})
+	e, _, _ := publishedEdge(t, `{"new.acct.test":{"role":"home"}}`)
 	// currentParents lists the parent; no cert exists for it anywhere.
 	if got := e.warmSet("oncarlos.test", func() []string { return []string{"acct.test"} }); len(got) != 0 {
 		t.Fatalf("warm set = %v; a configured parent covers its children whether or not its cert exists yet", got)
@@ -80,10 +95,179 @@ func TestWarmSetExcludesChildrenOfAnUnobtainedParent(t *testing.T) {
 }
 
 func TestWarmSetWithNoWildcardManagerCoversNothing(t *testing.T) {
-	e := &Edge{}
-	e.upstreams.Store(&map[string]upstream{"www.customer.test": {}})
+	e, _, _ := publishedEdge(t, `{"www.customer.test":{"role":"home"}}`)
 	if got := e.warmSet("oncarlos.test", nil); len(got) != 1 || got[0] != "www.customer.test" {
 		t.Fatalf("warm set = %v, want the custom domain", got)
+	}
+}
+
+// The warm set is this box's published names and every other box's, and
+// nothing from the route table: a name this box serves but has not published
+// (an alias attached a moment ago, its DNS record not yet made) is not in
+// it. An edge with no home map at all, or no box label, has no publication
+// to read and warms nothing.
+func TestWarmSetReadsPublicationNotTheRouteTable(t *testing.T) {
+	e, m, s := publishedEdge(t, `{"published.customer.test":{"role":"home","alias":true,"dns_pointing":true}}`)
+	putJSON(t, s, "control/edges/betty.json", `{"v":1,"box":"betty","eip":"2.2.2.2","hosts":{"elsewhere.customer.test":{"role":"home","alias":true,"dns_pointing":true}}}`)
+	refreshHomeMap(t, m)
+	e.upstreams.Store(&map[string]upstream{
+		"published.customer.test":  {},
+		"fresh.customer.test":      {alias: true}, // attached, not yet published
+		"firstroute.customer.test": {},            // a custom route, likewise
+	})
+	got := e.warmSet("oncarlos.test", nil)
+	if want := "elsewhere.customer.test,published.customer.test"; strings.Join(got, ",") != want {
+		t.Fatalf("warm set = %v, want %s: only published names", got, want)
+	}
+
+	bare := &Edge{}
+	bare.upstreams.Store(&map[string]upstream{"www.customer.test": {}})
+	if got := bare.warmSet("oncarlos.test", nil); len(got) != 0 {
+		t.Fatalf("an edge with no home map warmed %v from its route table", got)
+	}
+	unlabelled := &Edge{}
+	unlabelled.upstreams.Store(&map[string]upstream{"www.customer.test": {}})
+	um := newHomeMap(s, "")
+	refreshHomeMap(t, um)
+	unlabelled.homes.Store(um)
+	if got := unlabelled.warmSet("oncarlos.test", nil); len(got) != 0 {
+		t.Fatalf("an unlabelled edge warmed %v", got)
+	}
+}
+
+// issuerWarmFixture is an issuer edge (annie) built through newIssuerWarm,
+// the production wiring: the real warmSet, the real dnsGate over a counting
+// fake resolver and a fixed edge set, and the real wakes. publish rewrites
+// annie's own edges file and has the home map read it.
+type issuerWarmFixture struct {
+	e       *Edge
+	m       *homeMap
+	s       release.Store
+	w       *certWarm
+	mu      sync.Mutex
+	lookups map[string]int
+	orders  map[string]int
+}
+
+func newIssuerWarmFixture(t *testing.T, ownHosts string) *issuerWarmFixture {
+	t.Helper()
+	f := &issuerWarmFixture{lookups: map[string]int{}, orders: map[string]int{}}
+	f.e, f.m, f.s = publishedEdge(t, ownHosts)
+	f.w = f.e.newIssuerWarm("oncarlos.test", nil,
+		func(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.orders[h.ServerName]++
+			return &tls.Certificate{}, nil
+		},
+		func(host string) ([]string, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.lookups[host]++
+			return []string{"203.0.113.7"}, nil
+		},
+		func() []string { return []string{"203.0.113.7"} },
+		nil,
+	)
+	return f
+}
+
+func (f *issuerWarmFixture) publish(t *testing.T, box, hosts string) {
+	t.Helper()
+	putJSON(t, f.s, "control/edges/"+box+".json", `{"v":1,"box":"`+box+`","eip":"1.1.1.1","hosts":`+hosts+`}`)
+	refreshHomeMap(t, f.m)
+}
+
+func (f *issuerWarmFixture) counts(host string) (lookups, orders int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lookups[host], f.orders[host]
+}
+
+func (f *issuerWarmFixture) totalLookups() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, c := range f.lookups {
+		n += c
+	}
+	return n
+}
+
+// THE assertion for #724. An alias attached on the issuer's own box is in
+// its route table at once, before the customer has made the DNS record. The
+// warm must not ask the resolver about it then: the box's resolver caches
+// "no such name" for the zone's negative TTL, and the certificate then waits
+// that long after the record appears. So until the box's own edges file
+// publishes the name as pointing: zero lookups, zero orders, however many
+// passes and reload wakes go by. After it does: one lookup, one order.
+func TestIssuerWarmDoesNotLookUpAnUnpublishedAlias(t *testing.T) {
+	const alias = "shop.example.com"
+	f := newIssuerWarmFixture(t, `{"app.acct.oncarlos.test":{"role":"home","platform":true}}`)
+	f.e.upstreams.Store(&map[string]upstream{
+		"app.acct.oncarlos.test": {},
+		alias:                    {alias: true},
+	})
+	f.w.pass()
+	f.e.runReloadHooks() // the reload that brought the alias nudges the warm
+	if f.w.hasNewHost() {
+		t.Fatal("the warm counts an unpublished alias as a new host: its wake would run a pass that looks the name up")
+	}
+	f.w.pass()
+	if n := f.totalLookups(); n != 0 {
+		t.Fatalf("%d resolver lookup(s) before the alias was published (%v): the first one plants the negative cache entry", n, f.lookups)
+	}
+
+	f.publish(t, "annie", `{"app.acct.oncarlos.test":{"role":"home","platform":true},"`+alias+`":{"role":"home","alias":true,"dns_pointing":true}}`)
+	if !f.w.hasNewHost() {
+		t.Fatal("the published alias is not a new host to the warm")
+	}
+	f.w.pass()
+	if lookups, orders := f.counts(alias); lookups != 1 || orders != 1 {
+		t.Fatalf("after publication: %d lookup(s), %d order(s), want 1 and 1", lookups, orders)
+	}
+}
+
+// A first-route claim is a ROUTE with a custom hostname, published at once
+// with dns_pointing false. The warm leaves it alone on the same terms, on
+// its own box and on another, until the home box flips the mark.
+func TestIssuerWarmWaitsForACustomRouteToPoint(t *testing.T) {
+	const own, remote = "shop.example.com", "store.example.net"
+	f := newIssuerWarmFixture(t, `{"`+own+`":{"role":"home","platform":false,"dns_pointing":false}}`)
+	f.e.upstreams.Store(&map[string]upstream{own: {}})
+	f.publish(t, "betty", `{"`+remote+`":{"role":"home","platform":false,"dns_pointing":false}}`)
+	f.w.pass()
+	f.w.pass()
+	if n := f.totalLookups(); n != 0 {
+		t.Fatalf("%d resolver lookup(s) for routes not yet pointing (%v)", n, f.lookups)
+	}
+
+	f.publish(t, "annie", `{"`+own+`":{"role":"home","platform":false,"dns_pointing":true}}`)
+	f.w.pass()
+	if lookups, orders := f.counts(own); lookups != 1 || orders != 1 {
+		t.Fatalf("own route after the flip: %d lookup(s), %d order(s), want 1 and 1", lookups, orders)
+	}
+	if lookups, _ := f.counts(remote); lookups != 0 {
+		t.Fatalf("betty's route was looked up %d time(s) before betty saw it pointing", lookups)
+	}
+	f.publish(t, "betty", `{"`+remote+`":{"role":"home","platform":false,"dns_pointing":true}}`)
+	f.w.pass()
+	if lookups, orders := f.counts(remote); lookups != 1 || orders != 1 {
+		t.Fatalf("betty's route after the flip: %d lookup(s), %d order(s), want 1 and 1", lookups, orders)
+	}
+}
+
+// Publication wakes the warm. newIssuerWarm hands the home map its nudge, so
+// the refresh that reads the flipped mark starts a pass by itself, and the
+// certificate does not wait for the hourly one.
+func TestIssuerWarmIsWokenByItsOwnPublication(t *testing.T) {
+	const alias = "shop.example.com"
+	f := newIssuerWarmFixture(t, `{}`)
+	passes := loopWarm(t, f.w)
+	f.publish(t, "annie", `{"`+alias+`":{"role":"home","alias":true,"dns_pointing":true}}`)
+	waitCount(t, passes, 2, "passes")
+	if lookups, orders := f.counts(alias); lookups != 1 || orders != 1 {
+		t.Fatalf("after the wake: %d lookup(s), %d order(s), want 1 and 1", lookups, orders)
 	}
 }
 

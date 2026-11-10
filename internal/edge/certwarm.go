@@ -682,6 +682,24 @@ func warmHello(host string) *tls.ClientHelloInfo {
 // alias, so an alias-only rule would silently never warm the shipped headline
 // flow.
 //
+// Where the names come from, and where they deliberately do not (#724): the
+// PUBLISHED edges files, through the home map. OwnServedHosts is this box's
+// own file and ServedHosts is every other box's, and both leave out a custom
+// name its home box has not yet stamped "pointing". This box's route table
+// (e.current()) is no longer the source for its own names. It gains an
+// alias the moment the alias is attached, before the customer's DNS record
+// need exist, and every name in this set is looked up through the box's
+// caching resolver (dnsGate): a lookup made that early plants "no such name"
+// in the cache for the zone's negative TTL, and the certificate then waits
+// that long after the record appears instead of about a minute. Reading the
+// publication instead means the issuer's FIRST lookup of a new custom name
+// comes after its home box has seen the record.
+//
+// The one thing still read from the route table is a regional name
+// (regional.go, #447): no box publishes those in its edges file, so the
+// table is the only place the regional apex exists. They are written by the
+// platform from a regional claim, not attached by a tenant ahead of DNS.
+//
 // What it excludes, and why each one:
 //
 //   - "*." rows — covered by a wildcard PEM, and autocert refuses the
@@ -715,14 +733,44 @@ func (e *Edge) warmSet(appsDomain string, parents func() []string) []string {
 		seen[h] = true
 		out = append(out, h)
 	}
-	for h := range e.current() {
+	for h, up := range e.current() {
+		if up.regional != regionalNone {
+			consider(h)
+		}
+	}
+	homes := e.homes.Load()
+	for _, h := range homes.OwnServedHosts() {
 		consider(h)
 	}
-	for _, h := range e.homes.Load().ServedHosts() {
+	for _, h := range homes.ServedHosts() {
 		consider(h)
 	}
 	sort.Strings(out)
 	return out
+}
+
+// newIssuerWarm builds this edge's cert warm and wires its two wakes. It is
+// the whole of the production wiring, so a test that calls it exercises the
+// same set, gate and wakes the edge runs with: the set is warmSet, the DNS
+// gate is dnsGate over resolve and edgeIPs, and the warm is nudged by a
+// local route reload and by a change in either half of the published name
+// set (homeMap.setServedWake). The caller starts the loop.
+func (e *Edge) newIssuerWarm(appsDomain string, parents func() []string, getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error), resolve func(string) ([]string, error), edgeIPs func() []string, store release.Store) *certWarm {
+	warm := newCertWarm(
+		func() []string { return e.warmSet(appsDomain, parents) },
+		getCert,
+		dnsGate(resolve, edgeIPs),
+		e.issuerGate,
+		store,
+	)
+	// Woken when its set may have grown (#386), so a custom domain is
+	// ordered seconds after it is published rather than at the next hourly
+	// pass: a change in the names this box or another publishes (#724), or a
+	// local route reload (a regional name). A wake with nothing new in the
+	// set is dropped.
+	e.OnReload(warm.nudge)
+	e.homes.Load().setServedWake(warm.nudge)
+	return warm
 }
 
 // wildcardCoverer reports whether a host is exactly one label under a
