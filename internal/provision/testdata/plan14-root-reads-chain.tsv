@@ -151,3 +151,4 @@ plan14-root-reads-gvisor-probe-retry.tsv	499c08fd29787c5de2aa0197c05f82f6db0ab77
 plan14-root-reads-billing-dash-2-pages.tsv	499c08fd29787c5de2aa0197c05f82f6db0ab7760eb7d980bb24211e289e4c24
 plan14-root-reads-group-roll-verb.tsv	9668105384b1abd5009d76a73e37eef7f5c358eb5b08a3d1fe35f7c411e4d200
 plan14-root-reads-warm-set-published-724.tsv	158a30344d45448de74c9d6fbcc46eeab1ef76980c17a6baef3bb36e38cac00c
+plan14-root-reads-gvisor-probe-diag.tsv	a9ae6b238b6b2e177be1f9c7ae06ea0f24477e4eb0e58abda63f4b7337dbe3ee

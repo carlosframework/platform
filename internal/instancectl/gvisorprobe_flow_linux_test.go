@@ -14,6 +14,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -35,6 +37,7 @@ type probeFlow struct {
 	nonces, events, logs    []string
 	active                  bool
 	runs, reloads, journals int
+	callStart               time.Time
 	listener                *net.UnixListener
 	conn                    *net.UnixConn
 	peer                    sync.WaitGroup
@@ -168,8 +171,13 @@ func newProbeFlow(t *testing.T) *probeFlow {
 		return nil
 	}
 	s.Run = func(ctx context.Context, args ...string) (string, error) {
-		if strings.Join(args, " ") != "journalctl --no-pager --output=cat --lines=20 --unit="+gvisorProbeUnit {
+		// Only this attempt's lines: a --since bound no earlier than the
+		// probe's start, so a failure never replays older probes' journal.
+		if len(args) != 6 || strings.Join(args[:4], " ") != "journalctl --no-pager --output=cat --lines=20" || args[5] != "--unit="+gvisorProbeUnit || !strings.HasPrefix(args[4], "--since=@") {
 			t.Error(args)
+		} else if since, err := strconv.ParseInt(strings.TrimPrefix(args[4], "--since=@"), 10, 64); err != nil || since > time.Now().Unix() || (!f.callStart.IsZero() && since < f.callStart.Unix()) {
+			// Within this probe call, allowing whole-second truncation.
+			t.Error("journal window not bounded to this attempt", args[4], f.callStart)
 		}
 		deadline, ok := ctx.Deadline()
 		if !ok || time.Until(deadline) > 5*time.Second {
@@ -491,6 +499,10 @@ func TestGVisorFix1ProbeFailures(t *testing.T) {
 				ctx, cancel = context.WithTimeout(ctx, time.Second)
 				defer cancel()
 			}
+			// A passing start-up mount line is prepended to every report in
+			// production; the pre-start log must still name this failure.
+			f.s.startLines = []VerdictLine{{Check: "mountpoint-data-instances", Verdict: "pass"}}
+			f.callStart = time.Now()
 			rep := f.s.runGVisorProbe(ctx)
 			if rep.Ready {
 				t.Fatal("failed proof accepted")
@@ -500,7 +512,13 @@ func TestGVisorFix1ProbeFailures(t *testing.T) {
 			if strings.HasPrefix(fault, "guest/") {
 				expected = "probe-checks"
 			}
-			if len(rep.Lines) != 1 || rep.Lines[0].Check != expected {
+			var fails []VerdictLine
+			for _, line := range rep.Lines {
+				if line.Verdict == "fail" {
+					fails = append(fails, line)
+				}
+			}
+			if len(rep.Lines) != 2 || len(fails) != 1 || fails[0].Check != expected {
 				t.Fatalf("wrong failure: %+v, want %s", rep, expected)
 			}
 			w := httptest.NewRecorder()
@@ -508,8 +526,19 @@ func TestGVisorFix1ProbeFailures(t *testing.T) {
 			if w.Code != http.StatusServiceUnavailable {
 				t.Fatal(w.Code, w.Body)
 			}
-			if f.journals != 1 || len(f.logs) != 1 || len(f.logs[0]) > 4200 || !strings.Contains(f.logs[0], "journal-tail") {
-				t.Fatal("diagnostic not bounded", f.journals, len(f.logs), f.logs)
+			// The unit's journal is read only once its start was asked for;
+			// an earlier failure logs its verdict line alone.
+			wantJournal := 0
+			f.mu.Lock()
+			if slices.Contains(f.events, "start") {
+				wantJournal = 1
+			}
+			f.mu.Unlock()
+			if f.journals != wantJournal || len(f.logs) != 1 || len(f.logs[0]) > 4200 || strings.Contains(f.logs[0], "journal-tail") != (wantJournal == 1) {
+				t.Fatal("diagnostic not bounded", fault, f.journals, f.runs, len(f.logs), f.logs)
+			}
+			if wantJournal == 0 && !strings.Contains(f.logs[0], "not started: "+expected+" ") {
+				t.Fatalf("pre-start log does not name the failure %s: %s", expected, f.logs[0])
 			}
 			f.s.mu.Lock()
 			token := f.s.gvisorProbeIdentity

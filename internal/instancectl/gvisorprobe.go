@@ -155,11 +155,20 @@ func (s *Server) runGVisorProbe(ctx context.Context) (report ProbeReport) {
 	s.gvisorProbeMu.Lock()
 	defer s.gvisorProbeMu.Unlock()
 	var identity string
+	// The diagnostic below reads only this attempt's journal, and only once
+	// it has asked systemd to start the unit: the unit's journal tail holds
+	// earlier attempts too, and replaying it at every failure (each update's
+	// first probe on a gVisor box) re-logged old lines as if new.
+	started := time.Now()
+	attempted := false
 	ops := s.gvisorProbeOperations()
 	fail := func(check string, err error) ProbeReport {
 		return ProbeReport{Lines: []VerdictLine{{Check: check, Verdict: "fail", Detail: err.Error()}}}
 	}
 	defer func() {
+		// This attempt's own verdict, before the start-up mount lines are
+		// prepended: the pre-start log line below names what failed here.
+		own := report
 		report = s.withStartLines(report)
 		s.mu.Lock()
 		if report.Ready {
@@ -169,14 +178,21 @@ func (s *Server) runGVisorProbe(ctx context.Context) (report ProbeReport) {
 		}
 		s.report, s.probed = report, true
 		s.mu.Unlock()
-		if !report.Ready && s.Run != nil {
+		if !report.Ready && s.Run != nil && attempted {
 			diag, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
-			out, err := s.Run(diag, "journalctl", "--no-pager", "--output=cat", "--lines=20", "--unit="+gvisorProbeUnit)
+			out, err := s.Run(diag, "journalctl", "--no-pager", "--output=cat", "--lines=20", "--since=@"+strconv.FormatInt(started.Unix(), 10), "--unit="+gvisorProbeUnit)
 			if len(out) > 4096 {
 				out = out[len(out)-4096:]
 			}
 			s.logf("instance-control: gvisor probe: %s (%v)", strings.TrimSpace(out), err)
+		} else if !report.Ready {
+			for _, line := range own.Lines {
+				if line.Verdict == "fail" {
+					s.logf("instance-control: gvisor probe: not started: %s %s", line.Check, line.Detail)
+					break
+				}
+			}
 		}
 	}()
 	if _, err := s.unitFamily(s.effectiveSandbox(), roleProbe, nil); err != nil {
@@ -251,6 +267,7 @@ func (s *Server) runGVisorProbe(ctx context.Context) (report ProbeReport) {
 	if err = ctx.Err(); err != nil {
 		return fail("start", err)
 	}
+	attempted = true
 	if _, err = s.Systemctl(ctx, "start", gvisorProbeUnit); err != nil {
 		return fail("start", err)
 	}
