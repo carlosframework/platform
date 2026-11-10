@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"golang.org/x/crypto/acme"
-	"golang.org/x/crypto/acme/autocert"
 
 	"github.com/carlosframework/platform/internal/certwarm"
 	"github.com/carlosframework/platform/internal/release"
@@ -148,14 +147,14 @@ type issuerWarmFixture struct {
 	mu      sync.Mutex
 	lookups map[string]int
 	orders  map[string]int
-	// certs is the fixture's cert cache: the hosts the `cached` seam
-	// answers yes for.
-	certs map[string]bool
+	// away is the hosts the fake resolver answers with an address outside
+	// the edge set, so the DNS gate stays shut for them.
+	away map[string]bool
 }
 
 func newIssuerWarmFixture(t *testing.T, ownHosts string) *issuerWarmFixture {
 	t.Helper()
-	f := &issuerWarmFixture{lookups: map[string]int{}, orders: map[string]int{}, certs: map[string]bool{}}
+	f := &issuerWarmFixture{lookups: map[string]int{}, orders: map[string]int{}, away: map[string]bool{}}
 	f.e, f.m, f.s = publishedEdge(t, ownHosts)
 	f.w = f.e.newIssuerWarm("oncarlos.test", nil,
 		func(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
@@ -168,29 +167,15 @@ func newIssuerWarmFixture(t *testing.T, ownHosts string) *issuerWarmFixture {
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			f.lookups[host]++
+			if f.away[host] {
+				return []string{"192.0.2.1"}, nil
+			}
 			return []string{"203.0.113.7"}, nil
 		},
 		func() []string { return []string{"203.0.113.7"} },
-		func(host string) bool {
-			f.mu.Lock()
-			defer f.mu.Unlock()
-			return f.certs[host]
-		},
 		nil,
 	)
 	return f
-}
-
-// restart replaces the warm with a fresh one over the same edge, as an
-// issuer restart does: nothing remembered of what was warmed.
-func (f *issuerWarmFixture) restart() {
-	old := f.w
-	f.w = f.e.newIssuerWarm("oncarlos.test", nil, old.getCert, func(host string) ([]string, error) {
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		f.lookups[host]++
-		return []string{"203.0.113.7"}, nil
-	}, func() []string { return []string{"203.0.113.7"} }, old.cached, nil)
 }
 
 func (f *issuerWarmFixture) publish(t *testing.T, box, hosts string) {
@@ -278,137 +263,194 @@ func TestIssuerWarmWaitsForACustomRouteToPoint(t *testing.T) {
 	}
 }
 
-// Renewal does not wait on the pointing mark (#724, Astra's P1). A route
-// homed on betty still serves, but betty's DNS verdict is wrong (a partial
-// edge-set read stamped it "elsewhere"), so it is published dns_pointing
-// false. The issuer holds its valid certificate and restarts, which empties
-// the warm's memory. The fresh warm must still ask autocert for it, because
-// that cache read is what re-arms the renewal timer; and it does so without
-// a DNS lookup, as every renewal re-arm does. A second false-marked name
-// with NO certificate, in the same set, is the #724 case and stays
-// untouched: no lookup, no order.
-func TestIssuerWarmReArmsACachedCertItsHomeBoxSaysIsNotPointing(t *testing.T) {
-	const held, fresh, ownHeld = "store.example.net", "new.example.net", "shop.example.com"
-	f := newIssuerWarmFixture(t, `{"`+ownHeld+`":{"role":"home","platform":false,"dns_pointing":false}}`)
-	f.publish(t, "betty", `{
-		"`+held+`":{"role":"home","platform":false,"dns_pointing":false},
-		"`+fresh+`":{"role":"home","alias":true,"dns_pointing":false}}`)
-	f.certs[held], f.certs[ownHeld] = true, true
-	f.restart()
-
-	if !f.w.hasNewHost() {
-		t.Fatal("a cached certificate waiting for its renewal re-arm does not count as work for a wake")
+// A name published not pointing is not a warm candidate at all, certificate
+// or no certificate (#724). One the warm has already warmed, whose home box
+// then stamps it not pointing, is left alone: not looked up, not asked of
+// autocert, pass after pass. Its cached certificate keeps serving and a
+// handshake at the issuer re-arms it; the warm does not. When the name
+// points again it is re-armed as the warmed name it is: one getCert, no
+// lookup, nothing spent from the order budget.
+func TestIssuerWarmLeavesAWarmedNameAloneWhileItIsNotPointing(t *testing.T) {
+	const own, remote = "shop.example.com", "store.example.net"
+	pub := func(f *issuerWarmFixture, pointing string) {
+		f.publish(t, "annie", `{"`+own+`":{"role":"home","platform":false,"dns_pointing":`+pointing+`}}`)
+		f.publish(t, "betty", `{"`+remote+`":{"role":"home","alias":true,"dns_pointing":`+pointing+`}}`)
 	}
+	f := newIssuerWarmFixture(t, `{}`)
+	pub(f, "true")
 	f.w.pass()
-	for _, h := range []string{held, ownHeld} {
-		if lookups, asks := f.counts(h); asks != 1 || lookups != 0 {
-			t.Fatalf("%s after the restart: %d getCert call(s), %d lookup(s); want the ungated re-arm, 1 and 0", h, asks, lookups)
+	for _, h := range []string{own, remote} {
+		if lookups, asks := f.counts(h); lookups != 1 || asks != 1 {
+			t.Fatalf("%s, first order: %d lookup(s), %d getCert call(s), want 1 and 1", h, lookups, asks)
 		}
 	}
-	if lookups, asks := f.counts(fresh); lookups != 0 || asks != 0 {
-		t.Fatalf("the uncached, not-pointing alias got %d lookup(s) and %d order(s), want none", lookups, asks)
-	}
-	if n := len(f.w.dnsMisses); n != 0 {
-		t.Fatalf("%d name(s) on the DNS-miss schedule, want none: its probes look names up", n)
-	}
-	if f.w.hasNewHost() {
-		t.Fatal("after the re-arm the uncached, not-pointing alias counts as a new host")
-	}
+	spent := len(f.w.recentOrders)
 
-	// Every later pass re-arms again, and still asks the resolver nothing.
-	f.w.pass()
-	if _, asks := f.counts(held); asks != 2 {
-		t.Fatalf("second pass: %d getCert call(s) for the held name, want 2", asks)
-	}
-	if n := f.totalLookups(); n != 0 {
-		t.Fatalf("%d resolver lookup(s) over two passes of not-pointing names (%v)", n, f.lookups)
-	}
-
-	// Betty's verdict comes right. The name is now an ordinary member of
-	// the set, already warmed: a re-arm, not a new gated order.
-	f.publish(t, "betty", `{
-		"`+held+`":{"role":"home","platform":false,"dns_pointing":true},
-		"`+fresh+`":{"role":"home","alias":true,"dns_pointing":false}}`)
+	pub(f, "false")
 	if f.w.hasNewHost() {
-		t.Fatal("a held name that flipped to pointing counts as a new host")
+		t.Fatal("a warmed name that stopped pointing counts as a new host")
 	}
 	f.w.pass()
-	if lookups, asks := f.counts(held); asks != 3 || lookups != 0 {
-		t.Fatalf("held name after it flipped to pointing: %d getCert call(s), %d lookup(s); want 3 and 0 (re-armed, not re-ordered)", asks, lookups)
+	f.w.pass()
+	for _, h := range []string{own, remote} {
+		if lookups, asks := f.counts(h); lookups != 1 || asks != 1 {
+			t.Fatalf("%s while not pointing: %d lookup(s), %d getCert call(s); want still 1 and 1, the warm leaves it alone", h, lookups, asks)
+		}
+		if !f.w.warmed[h] {
+			t.Fatalf("%s was forgotten as warmed while it was not pointing: pointing again would cost a new gated order", h)
+		}
 	}
-	if n := len(f.w.recentOrders); n != 0 {
-		t.Fatalf("%d new order(s) counted against the cap for re-arms", n)
+
+	pub(f, "true")
+	if f.w.hasNewHost() {
+		t.Fatal("a warmed name that points again counts as a new host")
+	}
+	f.w.pass()
+	for _, h := range []string{own, remote} {
+		if lookups, asks := f.counts(h); lookups != 1 || asks != 2 {
+			t.Fatalf("%s pointing again: %d lookup(s), %d getCert call(s); want 1 and 2 (re-armed once, ungated)", h, lookups, asks)
+		}
+	}
+	if n := len(f.w.recentOrders); n != spent {
+		t.Fatalf("the re-arms spent order budget: %d stamp(s), was %d", n, spent)
 	}
 }
 
-// The other half of the same rule. A not-pointing name with no certificate
-// is not a new host, so no wake runs a pass for it; once its home box sees
-// it pointing, it is. And a not-pointing name whose cached certificate has
-// gone (expired, or removed) drops back out rather than being ordered with
-// no gate in front of it.
-func TestIssuerWarmNewHostFollowsPointingOrACachedCert(t *testing.T) {
+// The wake agrees with the pass: a name is a new host only once its home
+// box publishes it pointing, and stops being one when that is withdrawn.
+func TestIssuerWarmNewHostFollowsPointing(t *testing.T) {
 	const name = "shop.example.com"
 	f := newIssuerWarmFixture(t, `{"`+name+`":{"role":"home","platform":false,"dns_pointing":false}}`)
 	if f.w.hasNewHost() {
-		t.Fatal("a not-pointing name with no certificate counts as a new host")
+		t.Fatal("a not-pointing name counts as a new host")
 	}
-	f.certs[name] = true
+	f.publish(t, "annie", `{"`+name+`":{"role":"home","platform":false,"dns_pointing":true}}`)
 	if !f.w.hasNewHost() {
-		t.Fatal("a not-pointing name with a cached certificate is not picked up")
-	}
-	f.w.pass()
-	delete(f.certs, name)
-	f.w.pass()
-	if lookups, asks := f.counts(name); asks != 1 || lookups != 0 {
-		t.Fatalf("after its cached certificate went: %d getCert call(s), %d lookup(s); want 1 and 0", asks, lookups)
-	}
-
-	g := newIssuerWarmFixture(t, `{"`+name+`":{"role":"home","platform":false,"dns_pointing":false}}`)
-	if g.w.hasNewHost() {
-		t.Fatal("a not-pointing name with no certificate counts as a new host")
-	}
-	g.publish(t, "annie", `{"`+name+`":{"role":"home","platform":false,"dns_pointing":true}}`)
-	if !g.w.hasNewHost() {
 		t.Fatal("the name is not a new host once its home box sees it pointing")
+	}
+	f.publish(t, "annie", `{"`+name+`":{"role":"home","platform":false,"dns_pointing":false}}`)
+	if f.w.hasNewHost() {
+		t.Fatal("the name is still a new host after its home box withdrew the mark")
+	}
+	if n := f.totalLookups(); n != 0 {
+		t.Fatalf("hasNewHost looked %d name(s) up", n)
 	}
 }
 
-// certCached is the production seam: yes only for a cache entry autocert
-// would serve as it stands. An expired entry, an entry for another name, an
-// unreadable one and a missing one all read as not cached, because asking
-// autocert for any of them places a new order.
-func TestCertCachedOnlyForACertAutocertWouldServe(t *testing.T) {
-	now := time.Now()
-	cache := autocert.DirCache(t.TempDir())
-	// An entry in autocert's shape: the private key, then the chain.
-	put := func(key, name string, notAfter time.Time) {
+// A pointing name the issuer's own gate refuses goes on the DNS-miss
+// schedule, whose probes look it up. When its home box then publishes it
+// not pointing it has left the set, and the schedule must let go of it
+// before the next lookup: at the probe (the next full pass can be an hour
+// away) and at the full pass.
+func TestIssuerWarmRetiresADNSMissWhenTheNameStopsPointing(t *testing.T) {
+	const name, other = "shop.example.com", "store.example.net"
+	hosts := func(pointing string) string {
+		return `{"` + name + `":{"role":"home","platform":false,"dns_pointing":` + pointing + `},"` + other + `":{"role":"home","platform":false,"dns_pointing":true}}`
+	}
+	missed := func(t *testing.T) *issuerWarmFixture {
 		t.Helper()
-		cert, priv := selfSignedLeaf(t, name, notAfter)
-		raw, err := encodeWildcardPEM(cert, priv)
-		if err != nil {
-			t.Fatal(err)
+		f := newIssuerWarmFixture(t, hosts("true"))
+		f.away[name] = true
+		f.w.pass()
+		if _, ok := f.w.dnsMisses[name]; !ok {
+			t.Fatal("setup: the name the gate refused is not on the DNS-miss schedule")
 		}
-		if err := cache.Put(context.Background(), key, raw); err != nil {
-			t.Fatal(err)
+		if lookups, asks := f.counts(name); lookups != 1 || asks != 0 {
+			t.Fatalf("setup: %d lookup(s), %d order(s), want 1 and 0", lookups, asks)
 		}
+		f.publish(t, "annie", hosts("false"))
+		return f
 	}
-	put("valid.example.com", "valid.example.com", now.Add(time.Hour))
-	put("expired.example.com", "expired.example.com", now.Add(-time.Minute))
-	put("wrong.example.com", "other.example.com", now.Add(time.Hour))
-	if err := cache.Put(context.Background(), "junk.example.com", []byte("not a certificate")); err != nil {
-		t.Fatal(err)
-	}
-	cached := certCached(cache, func() time.Time { return now })
-	for host, want := range map[string]bool{
-		"valid.example.com":   true,
-		"expired.example.com": false,
-		"wrong.example.com":   false,
-		"junk.example.com":    false,
-		"absent.example.com":  false,
-	} {
-		if got := cached(host); got != want {
-			t.Errorf("certCached(%s) = %v, want %v", host, got, want)
+
+	t.Run("probe", func(t *testing.T) {
+		f := missed(t)
+		// Well past the entry's next check: the probe would look it up.
+		f.w.now = func() time.Time { return time.Now().Add(warmDNSRetrySlow + time.Minute) }
+		if f.w.probeDNS() {
+			t.Fatal("the probe reported a name that points here")
 		}
+		if lookups, _ := f.counts(name); lookups != 1 {
+			t.Fatalf("the probe looked a not-pointing name up: %d lookup(s), want still 1", lookups)
+		}
+		if _, ok := f.w.dnsMisses[name]; ok {
+			t.Fatal("the name is still on the DNS-miss schedule after it left the set")
+		}
+		if _, wait := f.w.dnsWait(); wait {
+			t.Fatal("a DNS re-check is still scheduled")
+		}
+	})
+	t.Run("pass", func(t *testing.T) {
+		f := missed(t)
+		f.w.pass()
+		if _, ok := f.w.dnsMisses[name]; ok {
+			t.Fatal("the name is still on the DNS-miss schedule after a full pass without it")
+		}
+		if lookups, _ := f.counts(name); lookups != 1 {
+			t.Fatalf("the pass looked a not-pointing name up: %d lookup(s), want still 1", lookups)
+		}
+	})
+}
+
+// A name re-armed as already warmed has no first order left to wait for DNS
+// on, so a DNS-miss entry for it is retired on that path. It stays in the
+// set, so the prune would keep it and its probes would go on.
+func TestIssuerWarmRetiresADNSMissOnTheReArmPath(t *testing.T) {
+	const name = "shop.example.com"
+	f := newIssuerWarmFixture(t, `{"`+name+`":{"role":"home","platform":false,"dns_pointing":true}}`)
+	f.w.pass()
+	if !f.w.warmed[name] {
+		t.Fatal("setup: the name was not warmed")
+	}
+	f.w.dnsMissed(name, f.w.now())
+	f.w.pass()
+	if _, ok := f.w.dnsMisses[name]; ok {
+		t.Fatal("a re-armed name is still on the DNS-miss schedule")
+	}
+	if lookups, asks := f.counts(name); lookups != 1 || asks != 2 {
+		t.Fatalf("%d lookup(s), %d getCert call(s), want 1 and 2", lookups, asks)
+	}
+}
+
+// Authority before work. A box that is not the issuer reads no set, looks
+// nothing up and asks autocert for nothing: not in a pass, not on a wake,
+// not at a DNS re-check that is due.
+func TestIssuerWarmDoesNoCandidateWorkWithoutTheLease(t *testing.T) {
+	const name, missing = "shop.example.com", "store.example.net"
+	f := newIssuerWarmFixture(t, `{
+		"`+name+`":{"role":"home","platform":false,"dns_pointing":true},
+		"`+missing+`":{"role":"home","platform":false,"dns_pointing":true}}`)
+	f.away[missing] = true
+	f.w.pass()
+	if _, ok := f.w.dnsMisses[missing]; !ok {
+		t.Fatal("setup: no DNS-miss entry to probe")
+	}
+	lookups, setReads := f.totalLookups(), 0
+	_, asks := f.counts(name)
+	set := f.w.hosts
+	f.w.hosts = func() []string { setReads++; return set() }
+	f.w.issuer = func() (context.Context, bool) { return context.Background(), false }
+	f.w.now = func() time.Time { return time.Now().Add(warmDNSRetrySlow + time.Minute) }
+
+	if d := f.w.pass(); d != warmInterval {
+		t.Fatalf("a non-issuer's pass asked to come back in %s, want %s", d, warmInterval)
+	}
+	if f.w.hasNewHost() {
+		t.Fatal("a non-issuer reported a new host")
+	}
+	if f.w.probeDNS() {
+		t.Fatal("a non-issuer's probe reported a name that points here")
+	}
+	if setReads != 0 {
+		t.Fatalf("a non-issuer read the warm set %d time(s)", setReads)
+	}
+	if n := f.totalLookups(); n != lookups {
+		t.Fatalf("a non-issuer made %d resolver lookup(s)", n-lookups)
+	}
+	if _, n := f.counts(name); n != asks {
+		t.Fatalf("a non-issuer made %d getCert call(s)", n-asks)
+	}
+	if _, ok := f.w.dnsMisses[missing]; !ok {
+		t.Fatal("a non-issuer changed the DNS-miss schedule")
 	}
 }
 

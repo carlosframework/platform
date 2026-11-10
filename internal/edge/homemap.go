@@ -308,10 +308,6 @@ type homeSnapshot struct {
 	// home names whose DNS it has seen pointing. Sorted, never written after
 	// the snapshot is published.
 	ownServed []string
-	// unpointed is UnpointedHosts' answer: the exact home names some box
-	// publishes that no box homing them has seen pointing. Sorted, never
-	// written after the snapshot is published.
-	unpointed []string
 	// read is set once the snapshot comes from a successful hosts refresh:
 	// the empty snapshot a restart starts from is not an answer (AssetsFor).
 	read bool
@@ -337,11 +333,10 @@ type homeMap struct {
 	snap *homeSnapshot
 	// hostsWake fires after a Refresh that changed the NAME set (setHostsWake).
 	hostsWake func()
-	// servedWake fires after a Refresh that changed the ServedHosts set, the
-	// OwnServedHosts set or the UnpointedHosts set (setServedWake): the cert
-	// warm's cue that a custom domain was attached on another box (#386), or
-	// that this box or another published one, pointing or not (#724).
-	// Separate from hostsWake
+	// servedWake fires after a Refresh that changed the ServedHosts set or
+	// the OwnServedHosts set (setServedWake): the cert warm's cue that a
+	// custom domain was attached on another box (#386), or that this box or
+	// another published one as pointing (#724). Separate from hostsWake
 	// because their filters are opposites: hostsWake ignores exactly the
 	// unclassed rows a custom domain arrives as.
 	servedWake func()
@@ -657,8 +652,7 @@ func (m *homeMap) refreshHosts(ctx context.Context) error {
 		// deterministic; say so once a refresh.
 		log.Printf("edge: home map: %d host(s) published by two boxes at the same installation stamp, e.g. %s", len(tied), tied[0])
 	}
-	ownServed := ownServedHosts(next, m.self)
-	snap := &homeSnapshot{groupObserved: m.snapshot().groupObserved, files: next, hosts: hosts, ownServed: ownServed, unpointed: unpointedHosts(hosts, next, m.self, ownServed), read: true, departureComplete: failed == 0, readerComplete: failed == 0 && !readerMissing}
+	snap := &homeSnapshot{groupObserved: m.snapshot().groupObserved, files: next, hosts: hosts, ownServed: ownServedHosts(next, m.self), read: true, departureComplete: failed == 0, readerComplete: failed == 0 && !readerMissing}
 	m.mu.Lock()
 	m.snap = snap
 	wake := m.hostsWake
@@ -677,11 +671,10 @@ func (m *homeMap) refreshHosts(ctx context.Context) error {
 		// that.
 		go wake()
 	}
-	if served != nil && (!sameServedSet(prev.hosts, snap.hosts) || !slices.Equal(prev.ownServed, snap.ownServed) || !slices.Equal(prev.unpointed, snap.unpointed)) {
-		// A part of the warm set moved: another box's names, this box's
-		// own publication (a custom name it has just stamped "pointing",
-		// #724), or the names published without that stamp, which the warm
-		// keeps renewing when it already holds their certificate.
+	if served != nil && (!sameServedSet(prev.hosts, snap.hosts) || !slices.Equal(prev.ownServed, snap.ownServed)) {
+		// Either half of the warm set moved: another box's names, or this
+		// box's own publication (a custom name it has just stamped
+		// "pointing", #724).
 		go served()
 	}
 	return nil
@@ -734,43 +727,6 @@ func ownServedHosts(files map[string]edgesFileView, self string) []string {
 		}
 		for host, h := range f.Hosts {
 			if host == "" || strings.HasPrefix(host, "*.") || h.Role != edgeRoleHome || !edgesfile.DNSPointing(h.DNSPointing) {
-				continue
-			}
-			out = append(out, host)
-		}
-	}
-	slices.Sort(out)
-	return slices.Compact(out)
-}
-
-// unpointedHosts is UnpointedHosts' answer for one poll: every exact home
-// name published, in this box's own file or another's, that neither
-// ServedHosts nor OwnServedHosts lists because no box homing it has seen
-// its DNS pointing. ownServed is ownServedHosts over the same files. Sorted;
-// nil for an unlabelled box.
-func unpointedHosts(hosts map[string]homeEntry, files map[string]edgesFileView, self string, ownServed []string) []string {
-	if self == "" {
-		return nil
-	}
-	pointing := func(host string) bool {
-		if _, ok := slices.BinarySearch(ownServed, host); ok {
-			return true
-		}
-		e, ok := hosts[host]
-		return ok && servedInput(host, e)
-	}
-	var out []string
-	for host, e := range hosts {
-		if e.dial && !strings.HasPrefix(host, "*.") && !pointing(host) {
-			out = append(out, host)
-		}
-	}
-	for _, f := range files {
-		if f.Box != self {
-			continue
-		}
-		for host, h := range f.Hosts {
-			if host == "" || strings.HasPrefix(host, "*.") || h.Role != edgeRoleHome || pointing(host) {
 				continue
 			}
 			out = append(out, host)
@@ -932,22 +888,6 @@ func (m *homeMap) OwnServedHosts() []string {
 	return slices.Clone(m.snapshot().ownServed)
 }
 
-// UnpointedHosts is the rest of what the boxes publish: the exact home
-// names, this box's own and every other's, that no box homing them has seen
-// pointing, so neither ServedHosts nor OwnServedHosts lists them (#724).
-// The cert warm never looks these up and never places a first order for
-// one; it reads them only to keep renewing a name whose certificate it
-// already holds, so that a home box's "not pointing" verdict cannot by
-// itself end the renewal of a certificate that is still serving.
-//
-// Sorted, nil-safe, and nothing for an unlabelled box, as ServedHosts.
-func (m *homeMap) UnpointedHosts() []string {
-	if m == nil || m.self == "" {
-		return nil
-	}
-	return slices.Clone(m.snapshot().unpointed)
-}
-
 // setHostsWake installs the callback a changed host set fires (Refresh).
 // Under the map's own lock: run() is already polling when the wildcard
 // manager is wired in after it.
@@ -960,8 +900,8 @@ func (m *homeMap) setHostsWake(fn func()) {
 	m.mu.Unlock()
 }
 
-// setServedWake installs the callback a changed ServedHosts, OwnServedHosts
-// or UnpointedHosts set fires (Refresh), on the same terms as setHostsWake.
+// setServedWake installs the callback a changed ServedHosts or
+// OwnServedHosts set fires (Refresh), on the same terms as setHostsWake.
 func (m *homeMap) setServedWake(fn func()) {
 	if m == nil {
 		return

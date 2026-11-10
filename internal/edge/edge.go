@@ -4901,8 +4901,8 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 			return edgesfile.EdgeIPs(ctx, store, envIPs, time.Now())
 		}
 		// The set, the DNS gate and the wakes are newIssuerWarm's
-		// (certwarm.go). certCached reads the cache autocert itself reads.
-		warm := e.newIssuerWarm(appsDomain, parents, perHostCert, warmResolver, edgeIPs, certCached(certCache, time.Now), store)
+		// (certwarm.go).
+		warm := e.newIssuerWarm(appsDomain, parents, perHostCert, warmResolver, edgeIPs, store)
 		go warm.run()
 		log.Printf("edge: cert warm on (%s pass) — custom domains are ordered and renewed proactively, not on first handshake", warmInterval)
 	}
