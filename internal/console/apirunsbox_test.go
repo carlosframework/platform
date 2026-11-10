@@ -830,7 +830,7 @@ func TestCutoverWitnessControlsAreTagged(t *testing.T) {
 		t.Fatal(err)
 	}
 	gate, err := os.ReadFile(filepath.Join(root, ".amadan", "test-gate.sh"))
-	if err != nil || !bytes.Contains(gate, []byte("start cutover-witness go test -count=1 -timeout 30m -tags "+tag+" -run '^TestQueuedFleetRunAtACutoverExpires' .")) {
+	if err != nil || !bytes.Contains(gate, []byte("start cutover-witness go test -count=1 -timeout 15m -tags "+tag+" -run '^TestQueuedFleetRunAtACutoverExpires' .")) {
 		t.Fatalf("the gate has no cutover-witness job: %v", err)
 	}
 }

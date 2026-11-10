@@ -260,8 +260,12 @@ anything.
   (`.amadan/test-gate.sh`, `TEST_SPLIT`). Each shard is its own process,
   so a test must not depend on another top-level test having run first
   in the same process. Shards are dealt by `.amadan/test-weights.tsv`;
-  refresh it when the gate's shard times in the CI log drift far apart
-  (its header says how). A test missing from it still runs.
+  refresh it when the gate's shard times in the CI log drift far apart.
+  The easy way is one push with `GATE_WEIGHTS=1` set in
+  `.amadan/ci.d/10-gate`: the gate then prints a new file measured on CI
+  itself (`.amadan/test-gate.sh` header). A test missing from it still
+  runs. The gate's last line says how many cores it kept busy, which
+  tells you whether more shards would help.
 - **CI is triggered by a push to amadan, not by GitHub.** Nothing on
   GitHub runs a build. A branch that exists only on GitHub has been gated
   by exactly nothing. Read a branch's verdict with

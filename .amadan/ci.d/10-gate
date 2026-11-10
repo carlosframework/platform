@@ -41,7 +41,7 @@
 #
 # `go build ./...` stays spelled out because `make test` does not do it.
 #
-# -count=1 and -timeout 30m live in .amadan/test-gate.sh, on each go test
+# -count=1 and -timeout 15m live in .amadan/test-gate.sh, on each go test
 # line, with the Makefile's note on why; they are still in force here,
 # just not written down twice.
 set -eu

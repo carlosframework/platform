@@ -7,7 +7,9 @@
 #   .amadan/test-weights.sh console.json root.json
 #
 # Measure on a quiet machine with the temp root on tmpfs, as CI has it, or
-# the fsync-heavy tests weigh several times what they do there.
+# the fsync-heavy tests weigh several times what they do there. Simpler
+# still, measure on CI: GATE_WEIGHTS=1 makes .amadan/test-gate.sh run this
+# over its shards and print the result.
 #
 # Only the packages in the given files are rewritten; rows for other
 # packages are kept. A top-level test of a quarter-second or more gets a
