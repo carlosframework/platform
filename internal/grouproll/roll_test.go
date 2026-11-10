@@ -267,9 +267,14 @@ func TestRollStandbyResume(t *testing.T) {
 // finishes once it clears.
 func scenarioStandbySharedOutage(h *harness) error {
 	f := h.f
+	// The script started the outage at the permit. Under DR-4 the verb
+	// reads the member's edges file again right before apply (V13), and an
+	// unreadable sweep fails closed, so the outage starts at the apply it
+	// follows: the member drops its admission as the script's did.
 	f.after = func(name string) {
-		if name == "permit" {
-			f.outage = true
+		if name == "apply" {
+			f.outage, f.admitted = true, false
+			f.boxes[fakeIID]["health"] = map[string]any{"state": "unhealthy", "code": int64(503)}
 		}
 	}
 	start := f.now
@@ -1727,8 +1732,13 @@ func TestRollFsyncPrecedesProviderWrite(t *testing.T) {
 	h := newHarness(t, 2)
 	var trace []string
 	h.state.fsync = func(*os.File) error { trace = append(trace, "sync"); return nil }
+	previous := ""
 	h.f.before = func(op string, _ map[string]any) error {
-		if op != "caller" && (len(trace) == 0 || trace[len(trace)-1] != "sync") {
+		// One journaled lock call is an exact-key listing, then its GET
+		// (the DR-4 sweep, V13).
+		within := op == "lock_get" && previous == "lock_list"
+		previous = op
+		if op != "caller" && !within && (len(trace) == 0 || trace[len(trace)-1] != "sync") {
 			t.Errorf("%s without a preceding fsync", op)
 		}
 		trace = append(trace, "api")

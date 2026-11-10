@@ -59,6 +59,11 @@ type simulation struct {
 	// last journaled row of each kind, kept as rows become durable.
 	rows      map[string]Row
 	forbidden []string // complete, desired or terminate calls seen
+	// lock is the seed's DR-4 lock (V13): "" none, "before" a lock names
+	// the member from the start, "minimum" one appears once the minimum
+	// write is sent (after the first sweep, before Standby), "standby" one
+	// appears once it enters Standby (between the two sweeps).
+	lock string
 }
 
 // runSeed runs one seed and returns its coverage, or the first failed
@@ -66,6 +71,12 @@ type simulation struct {
 // (nil is Classify); the audited wrapper always runs around it. Each seed
 // gets its own state directory under base, removed afterwards.
 func runSeed(t *testing.T, base string, seed int64, classify func(Facts) Decision) (coverage map[string]int, err error) {
+	return runSeedWith(t, base, seed, classify, nil)
+}
+
+// runSeedWith is runSeed with mutate applied to the seed's harness before
+// it runs (the executor mutants).
+func runSeedWith(t *testing.T, base string, seed int64, classify func(Facts) Decision, mutate func(h *harness)) (coverage map[string]int, err error) {
 	if classify == nil {
 		classify = Classify
 	}
@@ -86,6 +97,23 @@ func runSeed(t *testing.T, base string, seed int64, classify func(Facts) Decisio
 	s.h.classify = s.decide
 	s.h.beforeEvent = func(kind string, _ map[string]any) { s.journalStep("before", kind, nil) }
 	s.h.afterEvent = func(kind string, row Row) { s.journalStep("after", kind, row) }
+	// The lock draws from its own source, so each seed's chaos draws are
+	// not shifted by it.
+	switch rand.New(rand.NewSource(seed ^ 0x5eedd4)).Intn(8) {
+	case 0:
+		s.lock = "before"
+		s.f.locks["shop"] = heldLock(ref(fakeIID), fakeIID)
+	case 1:
+		s.lock = "standby"
+	case 2:
+		s.lock = "minimum"
+	}
+	if s.lock != "" {
+		s.coverage["lock:"+s.lock]++
+	}
+	if mutate != nil {
+		mutate(s.h)
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			f, ok := r.(simFailure)
@@ -134,8 +162,14 @@ func (s *simulation) journalStep(when, kind string, row Row) {
 			s.chaos = true
 		}
 		switch kind {
-		case "failed-probe", "return-hook", "divergence-held", "done":
+		case "failed-probe", "return-hook", "divergence-held", "done", "lock-refused":
 			s.trace = append(s.trace, "journal:"+kind)
+		}
+		switch kind {
+		case "lock-refused":
+			s.coverage["lock-refused"]++
+		case "done":
+			s.coverage[fmt.Sprintf("outcome:%v", row["outcome"])]++
 		}
 	}
 	s.audit(when + ":journal:" + kind)
@@ -227,7 +261,10 @@ func (s *simulation) request(op string, args map[string]any, write bool, perform
 	}
 	if v := pyNumber(args["value"]); op == "minimum" && v != nil && *v == 2 {
 		s.check(!s.last("return-hook") && !s.last("divergence-hold"), "minimum restored in hold")
-		s.check(f.states[fakeIID] == "InService" && f.tg[fakeIID] == "healthy" && f.admitted,
+		// A DR-4 refusal before Standby restores the minimum of a member
+		// that never left service (V13): only its state is required.
+		neverLeft := countOf(f.writes, "enter") == 0 && f.states[fakeIID] == "InService"
+		s.check(f.states[fakeIID] == "InService" && (neverLeft || f.tg[fakeIID] == "healthy" && f.admitted),
 			"minimum restored before readiness")
 		s.check(f.desired == 2, "minimum raised desired")
 	}
@@ -239,10 +276,18 @@ func (s *simulation) request(op string, args map[string]any, write bool, perform
 		s.forbidden = append(s.forbidden, op)
 		s.fail("forbidden provider write")
 	}
+	if op == "session" && args["verb"] == "apply" {
+		// V13: DR-4 restarts the edge with no drain.
+		s.check(f.locks["shop"] == nil, "apply while a lock names the member under DR-4")
+	}
 	oldDesired := f.desired
 	result, err := perform()
 	if err != nil {
 		return nil, err
+	}
+	if (op == "enter" && s.lock == "standby") || (op == "minimum" && s.lock == "minimum") {
+		// The member takes a lease after the first sweep.
+		f.locks["shop"] = heldLock(ref(fakeIID), fakeIID)
 	}
 	if op == "minimum" {
 		s.check(f.desired == oldDesired, "minimum raised desired")
@@ -415,6 +460,33 @@ func (s *simulation) run() map[string]int {
 	}
 	s.check(converged, "did not converge after fault injection stopped")
 	s.audit("end")
+	outcome := s.rows["done"]["outcome"]
+	if s.lock == "before" {
+		// Refused up front: no group write, nothing to return.
+		s.check(!s.active() && outcome == "floor-refused", "lock holder not refused up front")
+		s.check(countOf(f.writes, "minimum") == 0 && countOf(f.writes, "enter") == 0,
+			"group write before the DR-4 sweep")
+		s.check(f.minimum == 2 && f.desired == 2 && f.maximum == 2 && f.states[fakeIID] == "InService",
+			"DR-4 refusal changed the group")
+		return s.coverage
+	}
+	if s.lock == "standby" || s.lock == "minimum" {
+		s.check(countOf(f.writes, "apply") == 0 && f.boxes[fakeIID]["binary_sha256"] == oldSHA,
+			"lease holder not returned unchanged")
+		// Refused by the sweep before the action (a lock-refused row), or,
+		// after a death before Standby, by a resumed process's sweep.
+		s.check(s.last("lock-refused") || outcome == "lock-refused", "lease after the first sweep not refused")
+		if !f.hook {
+			s.check(outcome == "lock-refused", "lease after the first sweep not closed lock-refused")
+		}
+		if outcome == "lock-refused" && countOf(f.writes, "enter") == 0 {
+			// Refused before Standby: the member never left, so no
+			// return (and no hook) follows; the minimum is restored.
+			s.check(!s.active() && f.minimum == 2 && f.desired == 2 && f.states[fakeIID] == "InService",
+				"DR-4 refusal before Standby left the group changed")
+			return s.coverage
+		}
+	}
 	if f.hook {
 		if s.providerReturns {
 			s.check(s.last("divergence-held") && f.states[fakeIID] == "Standby", "hook return did not hold")
@@ -481,7 +553,8 @@ func TestSeededSimulation(t *testing.T) {
 	if count >= 50 {
 		for _, event := range []string{"describe-error", "diverged", "failed", "provider-return", "death", "resume",
 			"admission-drop", "admission-recovery", "loss:exit", "phase:ReturnHeld", "phase:Returning",
-			"phase:Serving", "death:before-api", "death:after-api"} {
+			"phase:Serving", "death:before-api", "death:after-api", "lock:before", "lock:standby", "lock:minimum",
+			"lock-refused", "outcome:floor-refused", "outcome:lock-refused"} {
 			if coverage[event] == 0 {
 				t.Errorf("coverage %s = 0", event)
 			}

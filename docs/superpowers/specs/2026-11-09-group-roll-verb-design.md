@@ -308,8 +308,9 @@ The Go verb does what the script does, decision for decision. In particular:
   `carlos-edge.service`, prove `MainPID=0`, sweep the locks again, and terminate
   (`stop_and_terminate`, `:2169-2182`).
 - **The floor and DR-4.** `roll` drains only when the floor holds and says which
-  rule applied; `replace` and `remove` refuse below the floor; a floor that cannot
-  be read refuses and never falls back to DR-4 (§9).
+  rule applied; under DR-4 it rolls only a member no lock names (V13); `replace`
+  and `remove` refuse below the floor; a floor that cannot be read refuses and
+  never falls back to DR-4 (§9).
 - **The same bounds:** `WAIT` 900 s, `DRAIN_TRIES` 3, `DRAIN_BOUND` 3600 s, edge stop
   120 s, cancel 300 s, `TERMINATE_RETRIES` 2, settle 120 s, pending 600 s, the 5 s
   freshness window on `ExitStandby`, the 60 s readiness age, the 2 s publication
@@ -367,6 +368,7 @@ build to it.
 | V10 | The depart watch keeps the first replacement it admitted; a different replacement later passes without its own readiness check (`depart_watch`, `:2264-2278`) | The admitted replacement's iid is journaled; any later change to the set of new members is a failed probe (`members`) | Found in the build's Task 9 review (Astra, 2026-11-10); completion must describe the replacement actually admitted |
 | V11 | After the terminate check, any `desired` or `minimum` below N is raised again (`:2248-2255`), so an outside reduction after the restore launches capacity | Once a fresh read shows a restore reached N, a later value below N is a failed probe (`desired_changed`); only an unanswered restore is retried | Same review; H4 forbids the tool from raising capacity it already restored |
 | V12 | `refuse_while_moving` is skipped once any `exit-intent` exists (`:1828`), though that row is written before dispatch and dispatch can be refused or cut | Before every ExitStandby of a failed drain's member the drain check runs on the status the request acts on, whatever earlier intents exist | Branch review round 1 (Astra P1, 2026-11-10): the r2 cut must hold on resume |
+| V13 | Under DR-4, `roll` prints the rule ("Replace only lock-free members") and goes on: Standby, then apply, which restarts the edge with no drain | Under DR-4, `roll` refuses up front when a lock names the member: it runs the lock sweep (`locks_naming_member`) immediately before the first group write and closes `floor-refused` with no group write (`floor_refused`, then `lock_held`; `floor_config` without `data_bucket` or `data_prefix`; a sweep that cannot read refuses too). A resumed process sweeps again before the next write that leads to Standby, whatever intents the journal holds (an intent is written before dispatch); a finding then restores a lowered minimum and closes `lock-refused`. It re-checks immediately before the mutation, after Standby and the permit: a lock or a failed sweep returns the member unchanged, revokes the permit and closes `lock-refused` | Dev W2 2026-11-10 restarted a lease-holding member without a drain (8a3d302 P1) |
 
 Not deviations, recorded so nobody "fixes" them in the port: the drain-rerun
 backoff and the TakeHost `wake_timeout` follow-ups from the held build stay

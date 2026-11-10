@@ -57,6 +57,7 @@ var regionHACoreFiles = []string{
 	"internal/grouproll/floor.go",
 	"internal/grouproll/roll.go",
 	"internal/grouproll/depart.go",
+	"internal/grouproll/dr4.go",
 	"internal/grouproll/probe.go",
 	"internal/grouproll/testdata/remotecommand/main.go",
 	"internal/release/systemlookup.go",

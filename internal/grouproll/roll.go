@@ -30,7 +30,7 @@ var departKinds = map[string]bool{"replace": true, "remove": true}
 // stop is one of the script's Refusal subclasses: a refusal that also
 // says how the transaction stopped. The operator sees the refusal's text.
 type stop struct {
-	kind string // failed-probe, divergence-held, drain-failed, drain-moving
+	kind string // failed-probe, divergence-held, drain-failed, drain-moving, lock-refused
 	r    Refusal
 }
 
@@ -65,6 +65,7 @@ type seams struct {
 	unparkUnknownDrain  bool                                                       // unknown drain status passes the return
 	restoreDesiredEarly bool                                                       // desired restored before the terminate check
 	acceptDrainResult   bool                                                       // a drain whose result is not ok passes
+	skipDR4Locks        bool                                                       // a DR-4 roll never sweeps the locks (V13)
 
 	// The probe's mutants (probe.go).
 	skipFreshness  bool // ExitStandby on an observation of any age
@@ -389,9 +390,9 @@ func (e *Engine) beforeProcess() any {
 	return e.header["original_process"]
 }
 
-// unchanged is a failed drain: the member returns as it was, with no
-// action run.
-func (e *Engine) unchanged() bool { return e.has("drain-failed", nil) }
+// unchanged is a failed drain, or a DR-4 roll's lock refusal before the
+// action (dr4.go): the member returns as it was, with no action run.
+func (e *Engine) unchanged() bool { return e.has("drain-failed", nil) || e.has("lock-refused", nil) }
 
 // rule is the floor's rule for this transaction; dr4 until one is read.
 func (e *Engine) rule() string {
@@ -664,7 +665,7 @@ func (e *Engine) decisionFacts(context string, group *snapshotView, timedOut boo
 		ActionVerified:     e.has("box-action-verified", map[string]any{"action": e.action()}),
 		AlreadyRestored:    e.has("rollback-requested", map[string]any{"already_restored": true}),
 		FloorChecked:       e.kind() != "roll" || floorRead,
-		DrainFailed:        e.has("drain-failed", nil),
+		DrainFailed:        e.unchanged(),
 		Observed:           group != nil,
 		N:                  n,
 		TimedOut:           timedOut,
@@ -726,6 +727,17 @@ func (e *Engine) resume(ctx context.Context) error {
 			return e.s.Finish()
 		case "return":
 			return e.returnMember(ctx)
+		case "lower-minimum", "enter":
+			// V13: under DR-4 only a lock-free member rolls. Swept
+			// immediately before the first group write, and again by a
+			// resumed process before any write that leads to Standby:
+			// an intent row is journaled before dispatch, so it proves
+			// nothing about the member's locks.
+			if e.dr4Applies() && !e.dr4Clear {
+				if err := e.dr4BeforeStandby(ctx, *group); err != nil {
+					return err
+				}
+			}
 		}
 		err = func() error {
 			switch d.Action {
@@ -839,8 +851,9 @@ func (e *Engine) resume(ctx context.Context) error {
 		}()
 		switch {
 		case err == nil:
-		case isStop(err, "drain-failed"):
-			// Recorded as drain-failed; classify now chooses the return.
+		case isStop(err, "drain-failed"), isStop(err, "lock-refused"):
+			// Recorded as drain-failed or lock-refused; classify now
+			// chooses the return of the unchanged member.
 			group = nil
 		case refusalOrUncertain(err):
 			opErr = err
@@ -1044,6 +1057,12 @@ func (e *Engine) mutation(ctx context.Context) error {
 			return err
 		}
 	}
+	if action == "apply" && e.dr4Applies() {
+		// V13, immediately before the action: no lock names the member.
+		if err := e.dr4PreAction(ctx); err != nil {
+			return err
+		}
+	}
 	if _, err := e.event("phase", map[string]any{"phase": "mutation", "action": action}); err != nil {
 		return err
 	}
@@ -1109,7 +1128,7 @@ func (e *Engine) rollback(ctx context.Context, iid string) error {
 	if err := e.restoreHeader(); err != nil {
 		return err
 	}
-	if e.kind() != "roll" || iid != e.hStr("iid") || e.has("exit-intent", nil) || e.has("drain-failed", nil) {
+	if e.kind() != "roll" || iid != e.hStr("iid") || e.has("exit-intent", nil) || e.unchanged() {
 		return refuse("rollback_refused")
 	}
 	end := e.clock().Add(standbyWait)
@@ -1399,7 +1418,8 @@ func (e *Engine) refuseWhileMoving(status map[string]any) error {
 // earlier exit-intent: the gate in front of every ExitStandby (spec r2
 // cut; the script skipped it once any exit-intent existed).
 func (e *Engine) checkDrainBeforeExit(status map[string]any) error {
-	if !e.unchanged() {
+	// A DR-4 lock refusal ran no drain, so no move can be running.
+	if !e.has("drain-failed", nil) {
 		return nil
 	}
 	d, ok := status["drain"].(map[string]any)
@@ -1422,7 +1442,8 @@ func (e *Engine) checkDrainBeforeExit(status map[string]any) error {
 // finishReturn is the script's finish_return: lift the fence, revoke a
 // remaining permit, record the outcome and close the transaction. A
 // failed drain closes drain-failed and refuses with the cancel-drain
-// instruction.
+// instruction; a DR-4 lock refusal closes lock-refused and refuses with
+// what the second sweep found (V13).
 func (e *Engine) finishReturn(ctx context.Context, ready *readiness) error {
 	if ready == nil {
 		return refuse("record")
@@ -1449,7 +1470,8 @@ func (e *Engine) finishReturn(ctx context.Context, ready *readiness) error {
 			return refuse("permit")
 		}
 	}
-	failedDrain := e.unchanged()
+	failedDrain := e.has("drain-failed", nil)
+	lockRefused := e.has("lock-refused", nil)
 	if e.has("drained", nil) && !failedDrain {
 		if err := e.drainSummary(nil); err != nil {
 			return err
@@ -1459,6 +1481,8 @@ func (e *Engine) finishReturn(ctx context.Context, ready *readiness) error {
 	switch {
 	case failedDrain:
 		outcome = "drain-failed"
+	case lockRefused:
+		outcome = "lock-refused"
 	case e.has("failed-probe", nil):
 		outcome = "failed-probe-recovered"
 	}
@@ -1475,6 +1499,10 @@ func (e *Engine) finishReturn(ctx context.Context, ready *readiness) error {
 	if failedDrain {
 		e.say("ALERT", Text("drain_cancel", "config", e.ConfigPath, "iid", iid, "transaction", tx))
 		return refuse("drain_failed")
+	}
+	if lockRefused {
+		e.say("floor", Text("floor_refused"))
+		return e.lockRefusal()
 	}
 	e.say("done", Text("done"))
 	return nil

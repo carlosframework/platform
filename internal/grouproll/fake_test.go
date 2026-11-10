@@ -135,6 +135,13 @@ type fake struct {
 	// held is the planned handovers' provider and agent (the held
 	// branch's HeldFake); nil keeps the roll fake as it was.
 	held *heldFake
+
+	// dataBucket and locks are the region's data bucket and its host
+	// locks (host: its lock.json body; nil is no lock), which a DR-4
+	// roll's lock sweep reads (spec V13). The held fake's own pair
+	// replaces them when it is set.
+	dataBucket string
+	locks      map[string]any
 }
 
 // fixedEdges is a box outside the group: its ha_take (nil: none) and how
@@ -159,7 +166,9 @@ func newFake(t *testing.T, n int) *fake {
 		used: map[[2]string]bool{}, permitBodies: map[string]map[string]any{},
 		publicationLag: 2 * time.Second, published: map[string]time.Time{},
 		version: "v0.34.0", targetWarmup: 30 * time.Second, templateRelease: "v0.34.0",
-		userID: "AIDAEXAMPLEOPERATOR",
+		userID:     "AIDAEXAMPLEOPERATOR",
+		dataBucket: "example-bucket",
+		locks:      map[string]any{"blog": heldLock(ref(fakePeer), fakePeer)},
 	}
 	f.order = []string{fakeIID, fakePeer}
 	for i := 2; i < n; i++ {
@@ -770,6 +779,14 @@ func (f *fake) session(iid, verb string, a BoxArgs) (any, error) {
 
 func (f *fake) Bucket(name string) release.Store { return fakeStore{f: f, bucket: name} }
 
+// lockStore is the data bucket and its locks: the held fake's when set.
+func (f *fake) lockStore() (string, map[string]any) {
+	if f.held != nil {
+		return f.held.dataBucket, f.held.locks
+	}
+	return f.dataBucket, f.locks
+}
+
 type fakeStore struct {
 	release.Store // nil: only Get is modelled
 	f             *fake
@@ -781,7 +798,7 @@ type fakeStore struct {
 // floor must skip.
 func (s fakeStore) List(ctx context.Context, prefix string) ([]string, error) {
 	f := s.f
-	if f.held != nil && s.bucket == f.held.dataBucket {
+	if bucket, _ := f.lockStore(); s.bucket == bucket {
 		return s.lockList(prefix)
 	}
 	r, err := f.request("edges_list", map[string]any{"prefix": prefix}, func() (any, error) {
@@ -809,7 +826,7 @@ func (s fakeStore) List(ctx context.Context, prefix string) ([]string, error) {
 
 func (s fakeStore) Get(ctx context.Context, key string) ([]byte, string, error) {
 	f := s.f
-	if f.held != nil && s.bucket == f.held.dataBucket {
+	if bucket, _ := f.lockStore(); s.bucket == bucket {
 		return s.lockGet(key)
 	}
 	if channel, ok := strings.CutPrefix(key, "control/system/router/"); ok {
@@ -965,6 +982,10 @@ func newHarnessAt(t *testing.T, root string, n int) *harness {
 func newHarnessWith(t *testing.T, root string, n int, configure func(c *Config)) *harness {
 	t.Helper()
 	f := newFake(t, n)
+	// A deployment's data bucket and prefix, so a DR-4 roll can sweep the
+	// locks (V13); configure may take them away again.
+	prefix, bucket := "instances", f.dataBucket
+	f.c.DataPrefix, f.c.DataBucket = &prefix, &bucket
 	if configure != nil {
 		configure(&f.c)
 	}
@@ -1407,12 +1428,13 @@ func (f *fake) heldSession(iid, verb string, a BoxArgs) (r any, err error, ok bo
 func (s fakeStore) ListDirs(ctx context.Context, prefix string) ([]string, error) {
 	f := s.f
 	r, err := f.request("lock_hosts", map[string]any{"bucket": s.bucket, "prefix": prefix}, func() (any, error) {
-		if f.held == nil || s.bucket != f.held.dataBucket || prefix != "instances/" {
+		bucket, locks := f.lockStore()
+		if s.bucket != bucket || prefix != "instances/" {
 			f.violate("lock listing of %s/%s", s.bucket, prefix)
 			return nil, Uncertain{Key: "api"}
 		}
 		var out []string
-		for _, host := range sortedKeys(f.held.locks) {
+		for _, host := range sortedKeys(locks) {
 			out = append(out, "instances/"+host+"/")
 		}
 		return out, nil
@@ -1439,7 +1461,7 @@ func (s fakeStore) lockList(prefix string) ([]string, error) {
 			f.violate("lock key listing of %s", prefix)
 			return nil, Uncertain{Key: "api"}
 		}
-		if f.held.locks[host] == nil {
+		if _, locks := f.lockStore(); locks[host] == nil {
 			return []string{}, nil
 		}
 		return []string{prefix}, nil
@@ -1453,11 +1475,12 @@ func (s fakeStore) lockList(prefix string) ([]string, error) {
 func (s fakeStore) lockGet(key string) ([]byte, string, error) {
 	f := s.f
 	r, err := f.request("lock_get", map[string]any{"key": key}, func() (any, error) {
+		_, locks := f.lockStore()
 		host, ok := lockHost(key)
-		if !ok || f.held.locks[host] == nil {
+		if !ok || locks[host] == nil {
 			return nil, os.ErrNotExist
 		}
-		return json.Marshal(f.held.locks[host])
+		return json.Marshal(locks[host])
 	})
 	if err != nil {
 		return nil, "", err

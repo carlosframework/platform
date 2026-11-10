@@ -67,6 +67,10 @@ type Engine struct {
 	// reconciled with the member's own membership row, the probe's
 	// identity checks, and only probe journals.
 	probe bool
+
+	// dr4Clear: this process's DR-4 sweep before Standby found the member
+	// lock free (dr4.go). In memory only, so every resume sweeps again.
+	dr4Clear bool
 }
 
 // Caller is the provider's "who am I": the user id the provider's own

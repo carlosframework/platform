@@ -112,6 +112,26 @@ func TestRequiredMutations(t *testing.T) {
 	}
 }
 
+// TestDR4LockMutation: a DR-4 roll that never sweeps the locks (the
+// script's behaviour, V13) restarts a lease-holding member, and the roll
+// simulation's apply audit catches it within 100 seeds.
+func TestDR4LockMutation(t *testing.T) {
+	base := stateRoot(t)
+	for seed := int64(0); seed < 100; seed++ {
+		_, err := runSeedWith(t, base, seed, nil, func(h *harness) { h.seams.skipDR4Locks = true })
+		if err == nil {
+			continue
+		}
+		first := strings.SplitN(strings.TrimPrefix(err.Error(), fmt.Sprintf("seed=%d: ", seed)), "\n", 2)[0]
+		if first != "apply while a lock names the member under DR-4" {
+			t.Fatalf("mutant failed on another audit: %v", err)
+		}
+		t.Logf("DR-4 lock mutation caught: seed %d: %s", seed, first)
+		return
+	}
+	t.Fatal("skipping the DR-4 lock sweeps survived the simulation")
+}
+
 // TestDepartMutations: the planned handovers' required mutants, each an
 // executor seam, must fail the depart simulation's audits within 100
 // seeds, on the audit that names it.
