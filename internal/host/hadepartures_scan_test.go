@@ -79,7 +79,12 @@ func (l *scanLog) dumpOnFailure(t *testing.T) {
 		}
 		l.mu.Lock()
 		defer l.mu.Unlock()
-		t.Logf("controller log (%d lines):\n%s", len(l.lines), strings.Join(l.lines, "\n"))
+		// One t.Logf per line: the CI gate's summary keeps only lines
+		// carrying the test file's prefix.
+		t.Logf("controller log (%d lines):", len(l.lines))
+		for _, line := range l.lines {
+			t.Logf("  %s", line)
+		}
 	})
 }
 
