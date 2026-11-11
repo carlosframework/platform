@@ -59,15 +59,16 @@ With neither provider nor token configured, `%s` is `CARLOS_DNSIMPLE_TOKEN missi
 
 ### Before you start
 
-Every box that can send the member a request must run a release with held requests. The tool checks this before each transaction: every live box in the region, fixed forwarders included, must publish `ha_take: 1`, and for `replace` the release the launch template boots must be at or above `ha_floor`. If any box falls short, the tool prints "DR-4's lock-free rule applies" and does not drain. Replace only lock-free members then, as before.
+Every box that can send the member a request must run a release with held requests. Before each transaction the tool reads every edges file in the deployment, whatever its age, and each one must publish `ha_handover: 1`. Every box listed in the config's `fixed_boxes` must have an edges file. For `replace`, the release the launch template boots must be at or above `ha_floor`; for `roll`, so must the release you roll to. If anything falls short, the tool prints "DR-4's lock-free rule applies", names the box, and does not drain. Then change only members that hold no host's lease, as before.
 
-A fixed box that forwards into the region needs `CARLOS_REGION_HA=1` in its host.env. Without it, the box publishes no `ha_take`, and the region stays on DR-4.
+`ha_take`, which a fixed box publishes when its host.env sets `CARLOS_REGION_HA=1`, is not part of this check. It matters only for boxes that take hosts over from a member.
 
-Add three keys to the tool's JSON config:
+Add four keys to the tool's JSON config:
 
 - `ha_floor`: the first release with held requests, for example `v0.35.0`.
 - `data_bucket`: the region's data bucket, the same as the members' `CARLOS_HIBERNATE_BUCKET`.
 - `data_prefix`: the prefix the hosts' `lock.json` files sit under, usually `instances`.
+- `fixed_boxes`: every fixed box in the deployment, by its box reference (`box-one`, `box-two`). A deployment with no fixed boxes sets `no_fixed_boxes: true` instead. Set one or the other, not both.
 
 The operator's credentials need the grants in the region-host module's `group_operator_policy_json` output, and the region's session document must be at the release that adds the drain commands.
 
@@ -135,6 +136,8 @@ Each one lowers the group's minimum, puts the member in Standby, drains it, chec
 In that line, `hosts_moved` and `hosts_released` count the hosts that left the member, `longest_hold_ms` is the longest pause a request saw, `todays_answer` counts requests that still got a 503 (aim for 0), `connections_closed_at_bound` counts connections cut at the 60-second limit, and `departure_seconds` is how long the departure took.
 
 The region runs one member short from Standby until the replacement is healthy, usually a few minutes. With two members, the survivor carries every host meanwhile.
+
+An app enabled with `carlos instances enable --pool <pool>` gets its own default host (`<app>.<domain>`), and that host is born HA in the pool too. Deploying the app wakes it, so it holds a lease on a member even if nobody uses it. Under DR-4's lock-free rule the tool then refuses to roll or replace that member ("A lock still names the member: <host>") until the host goes idle and gives up its lease, about 15 minutes after its last request. Wait by reading the host's lock: it is free once it reads `released/v1;…` or names another box. A `released/v1` marker still carries the old member's instance ID, so judge by the prefix, not by the ID.
 
 ### Resizing every member
 

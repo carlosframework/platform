@@ -16,7 +16,9 @@ func TestTextRendersEveryKey(t *testing.T) {
 	// floor_fixed_both, drain_peers_many, floor_legacy and floor_population
 	// (held floor capability, 2026-11-10), and bucket_region (a bucket in
 	// another region than the group, 2026-11-10), and remote_said (the
-	// member's own refusal, 2026-11-11), not yet copy-reviewed.
+	// member's own refusal, 2026-11-11); bucket_region, remote_said and the
+	// fixed remove_minimum approved in copy review 2026-11-11 (Paul,
+	// unchanged).
 	if len(text) != 147 {
 		t.Fatalf("text has %d keys, want the 139 approved plus 8", len(text))
 	}
