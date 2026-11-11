@@ -272,6 +272,9 @@ The admitted check refuses startup/shutdown; the start callback additionally pro
 | Local set-aside / files / migration | Reason counts; oldest continuous unpublished >300s, snapshot >2 configured intervals, partial/backfill failure and migration refusal; existing runtime producers, migration slice owns its signal; **I2**. |
 | Wake without eligible capacity | Existing per-region/hour notification from placement, not a new per-box alarm sender; **A20/H4**. |
 
+> **Superseded 2026-11-11 (branch group-capacity-damping, Paul via 8a3d302):** the group-capacity alarm is now 5 of 5 one-minute periods, not 1 of 1, because planned member launches (1-2 min short) fired it on every launch. See the comment on `group_capacity` in `infra/modules/region-host/group_alarms.tf`.
+
+
 - [ ] **Step 4 — verify sources and routing.** PASS local/mock tests; exercise every threshold/recovery/missing-data case with fake time. At integration, each non-P3 row must cite the actual merged producer or remain a named G2 blocker; writing an alarm with no stream does not complete §20. Migration/backfill signals are conditional on that later feature, not a requirement to build migration before G2. Add no migration feature just to produce its alarm. Verify subscriptions before live faults; alarm lag is recorded separately from failover time.
 - [ ] **Step 5 — commit**, bundled with its visible slice; deferred producers are not implemented against branch previews.
 

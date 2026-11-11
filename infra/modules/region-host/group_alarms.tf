@@ -31,14 +31,28 @@ locals {
   group_alarm_actions = local.alerts_actions
 }
 
+# Five of five minutes, not one. A planned member launch (roll, Standby
+# return, replacement) leaves the group one short for one to two minutes:
+# 76 such ALARM/OK pairs on the dev IE and flagship US groups between
+# 2026-11-04 and 11-11, none longer than two minutes, which taught people
+# to ignore this alarm. It now needs five consecutive breaching periods
+# instead of one, about four periods later for the same data. A period
+# breaches when the group is short OR an ASG input is missing (FILL makes
+# a late sample breach), so five periods mixing the two also alarm, and a
+# late sample can delay the clear. A member that never comes back still
+# pages. An observed non-breaching period (full membership reported)
+# breaks the sequence, so a dip that reports recovered within five
+# periods does not page here; a recovery whose sample is missing still
+# counts as breaching. Launch failures notify separately through the
+# EventBridge rule below (best effort, no added window).
 resource "aws_cloudwatch_metric_alarm" "group_capacity" {
   count               = var.mode == "group" ? 1 : 0
   alarm_name          = "${var.name}-group-capacity"
   alarm_description   = "Fewer group members are in service than the current desired capacity. Check launch failures and member health."
   comparison_operator = "LessThanThreshold"
   threshold           = 0
-  evaluation_periods  = 1
-  datapoints_to_alarm = 1
+  evaluation_periods  = 5
+  datapoints_to_alarm = 5
   treat_missing_data  = "breaching"
   alarm_actions       = local.group_alarm_actions
   ok_actions          = local.group_alarm_actions
