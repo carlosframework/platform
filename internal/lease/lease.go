@@ -163,6 +163,10 @@ type Held struct {
 	// monitor is the DB monitor interval Replicate's store runs at; 0
 	// keeps dbMonitorInterval. Guarded by mu.
 	monitor time.Duration
+	// oneShot is a replicator that only syncs and closes (ReplicateWithLease,
+	// the moves checkpoint): its store starts no compaction, snapshot or L0
+	// retention monitor. Guarded by mu.
+	oneShot bool
 }
 
 // Acquire claims the single-writer lease at s3://bucket/prefix/lock.json
@@ -466,6 +470,22 @@ func (h *Held) newStore(dbPath string, syncInterval time.Duration) (*litestream.
 		store.SetRetentionEnabled(false)
 	}
 	store.L0RetentionCheckInterval = l0RetentionCheckInterval
+	h.mu.Lock()
+	oneShot := h.oneShot
+	h.mu.Unlock()
+	if oneShot {
+		// A checkpoint writes its L0 sync and nothing else. Each monitor
+		// runs one pass at store.Open, concurrently with the sync, and
+		// Close cancels a pass still in flight; S3 can apply that request
+		// after Close returns, so a late compaction or snapshot lands
+		// while the moves pass mirrors the prefix ("final mirror round:
+		// changed at the source"), after the lease is released. The next
+		// wake's replicator compacts at its own Open. Held.Checkpoint
+		// builds its store the same way.
+		store.CompactionMonitorEnabled = false
+		store.L0RetentionCheckInterval = 0
+		store.SetRetentionEnabled(false)
+	}
 	return store, db, nil
 }
 
@@ -504,7 +524,8 @@ type Replicator struct {
 // ReplicateWithLease acquires the single-writer lease at
 // s3://bucket/prefix/lock.json and, only if that succeeds, starts litestream
 // replication of dbPath to s3://bucket/prefix at the default (stream-class)
-// sync interval. If another process holds the lease it fails LOUDLY with a
+// sync interval, for a one-shot checkpoint: sync, then Close. Its store
+// runs no compaction, snapshot or retention monitor (Held.oneShot). If another process holds the lease it fails LOUDLY with a
 // *HeldError (check with errors.As) — this is the signal
 // the activator reacts to.
 func ReplicateWithLease(ctx context.Context, dbPath, bucket, prefix, region string) (*Replicator, error) {
@@ -512,6 +533,9 @@ func ReplicateWithLease(ctx context.Context, dbPath, bucket, prefix, region stri
 	if err != nil {
 		return nil, err
 	}
+	held.mu.Lock()
+	held.oneShot = true
+	held.mu.Unlock()
 	r, err := held.Replicate(ctx, dbPath, 0)
 	if err != nil {
 		_ = held.Release(ctx)

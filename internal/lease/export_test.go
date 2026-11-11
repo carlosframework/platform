@@ -51,3 +51,10 @@ func SetFinalSyncHookForTest(hook func()) func() {
 	finalSyncHook = hook
 	return func() { finalSyncHook = prev }
 }
+
+// StoreMonitorsForTest reports whether r's litestream store starts the
+// compaction and snapshot monitors, and its L0 retention check interval
+// (0: no L0 retention monitor).
+func StoreMonitorsForTest(r *Replicator) (compaction bool, l0RetentionCheck time.Duration) {
+	return r.store.CompactionMonitorEnabled, r.store.L0RetentionCheckInterval
+}
