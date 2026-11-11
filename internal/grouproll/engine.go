@@ -856,6 +856,72 @@ func (e *Engine) observationOK(obs any, template map[string]any) bool {
 		"template": normalTemplate(template), "documented_no_hook": true})
 }
 
+// observationAccepted is preflight's and plan's observation rule (spec
+// §7.1, V19): the record names the pinned template exactly, or it carries
+// across a re-pin that changed only user data. Carrying needs every other
+// field of the record to match, the same template id and name with another
+// version number, and the two versions' launch template data, read now and
+// journaled, identical once their user data is removed. Nothing is
+// written; the acceptance is re-derived on every run.
+func (e *Engine) observationAccepted(ctx context.Context, obs any, tpl map[string]any) (bool, error) {
+	if e.observationOK(obs, tpl) {
+		return true, nil
+	}
+	rec, ok := obs.(map[string]any)
+	if !ok || tpl == nil {
+		return false, nil
+	}
+	old, ok := rec["template"].(map[string]any)
+	if !ok || len(old) != 3 || len(tpl) != 3 {
+		return false, nil
+	}
+	for _, k := range []string{"LaunchTemplateId", "LaunchTemplateName"} {
+		a, aok := old[k].(string)
+		b, bok := tpl[k].(string)
+		if !aok || !bok || a == "" || a != b {
+			return false, nil
+		}
+	}
+	ov, _ := old["Version"].(string)
+	nv, _ := tpl["Version"].(string)
+	if !templateVersion.MatchString(ov) || !templateVersion.MatchString(nv) || ov == nv {
+		return false, nil
+	}
+	swapped := make(map[string]any, len(rec))
+	for k, v := range rec {
+		swapped[k] = v
+	}
+	swapped["template"] = tpl
+	if !e.observationOK(swapped, tpl) {
+		return false, nil
+	}
+	was, err := e.templateData(ctx, old)
+	if err != nil {
+		return false, err
+	}
+	now, err := e.templateData(ctx, tpl)
+	if err != nil {
+		return false, err
+	}
+	return was != nil && now != nil && pyEqual(was, now), nil
+}
+
+// templateData is one journaled read of a template version's data without
+// its user data (op template_data, a read like template_release).
+func (e *Engine) templateData(ctx context.Context, tpl map[string]any) (map[string]any, error) {
+	var data map[string]any
+	_, err := e.call(ctx, "template_data", map[string]any{"template": tpl}, time.Time{},
+		func(ctx context.Context, _ func(string)) (any, error) {
+			d, err := e.g.TemplateData(ctx, tpl)
+			if err != nil {
+				return nil, err
+			}
+			data = d
+			return d, nil
+		})
+	return data, err
+}
+
 func normalTemplate(t map[string]any) any {
 	if t == nil {
 		return nil
@@ -928,7 +994,11 @@ func (e *Engine) preflight(ctx context.Context, iid, digest string) (snapshotVie
 	if err != nil {
 		return snapshotView{}, nil, refuse("observation")
 	}
-	if !e.observationOK(obs, snap.View.Template) {
+	accepted, err := e.observationAccepted(ctx, obs, snap.View.Template)
+	if err != nil {
+		return snapshotView{}, nil, err
+	}
+	if !accepted {
 		return snapshotView{}, nil, refuse("observation")
 	}
 	e.memberEdges = map[string]map[string]any{}

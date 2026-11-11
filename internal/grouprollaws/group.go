@@ -5,6 +5,8 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/base64"
+	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"io"
 	"math"
@@ -638,6 +640,156 @@ func (a *Adapter) TemplateRelease(ctx context.Context, tpl map[string]any) (stri
 		return "", api
 	}
 	return found[0][1], nil
+}
+
+// TemplateData is one launch template version's data as the provider
+// describes it, with UserData removed (spec §7.1): the evidence that two
+// versions differ only in the release they boot. The SDK's decoder skips
+// XML elements it does not know (Astra r1), so beside the decoded fields
+// the map carries the answer's own launchTemplateData element, byte for
+// byte with only its userData element cut ("LaunchTemplateDataXML"): any
+// other difference, a field this SDK does not know included, shows.
+func (a *Adapter) TemplateData(ctx context.Context, tpl map[string]any) (map[string]any, error) {
+	version, ok := tpl["Version"].(string)
+	if tpl == nil || !ok {
+		return nil, grouproll.Refusal{Key: "scope"}
+	}
+	in := &ec2.DescribeLaunchTemplateVersionsInput{Versions: []string{version}}
+	if id, _ := tpl["LaunchTemplateId"].(string); id != "" {
+		in.LaunchTemplateId = aws.String(id)
+	} else {
+		name, _ := tpl["LaunchTemplateName"].(string)
+		in.LaunchTemplateName = aws.String(name)
+	}
+	var body []byte
+	out, err := readCall(ctx, func(ctx context.Context) (*ec2.DescribeLaunchTemplateVersionsOutput, error) {
+		body = nil
+		return a.ec2.DescribeLaunchTemplateVersions(ctx, in, func(o *ec2.Options) {
+			o.APIOptions = append(o.APIOptions, func(st *middleware.Stack) error {
+				// Just outside boundBody, which has read the whole answer.
+				return st.Deserialize.Insert(captureBody(&body), boundBodyID, middleware.Before)
+			})
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	rows := out.LaunchTemplateVersions
+	if len(rows) != 1 || rows[0].VersionNumber == nil || strconv.FormatInt(*rows[0].VersionNumber, 10) != version ||
+		rows[0].LaunchTemplateData == nil {
+		return nil, malformed()
+	}
+	exact, ok := launchDataXML(body)
+	if !ok {
+		return nil, malformed()
+	}
+	if id, _ := tpl["LaunchTemplateId"].(string); id != "" && aws.ToString(rows[0].LaunchTemplateId) != id {
+		return nil, malformed()
+	}
+	data := *rows[0].LaunchTemplateData
+	data.UserData = nil
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return nil, malformed()
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var m map[string]any
+	if err := dec.Decode(&m); err != nil || m == nil {
+		return nil, malformed()
+	}
+	delete(m, "UserData")
+	m["LaunchTemplateDataXML"] = exact
+	return m, nil
+}
+
+// captureBody keeps the answer boundBody read (its bufferedBody's bytes)
+// for the caller. An answer that is not a bufferedBody is left alone, and
+// TemplateData then finds no launchTemplateData and refuses as malformed.
+func captureBody(dst *[]byte) middleware.DeserializeMiddleware {
+	return middleware.DeserializeMiddlewareFunc("CarlosCaptureBody", func(ctx context.Context,
+		in middleware.DeserializeInput, next middleware.DeserializeHandler) (middleware.DeserializeOutput, middleware.Metadata, error) {
+		out, md, err := next.HandleDeserialize(ctx, in)
+		if err != nil {
+			return out, md, err
+		}
+		if r, ok := out.RawResponse.(*smithyhttp.Response); ok && r != nil && r.Response != nil {
+			if b, ok := r.Body.(*bufferedBody); ok {
+				*dst = b.data
+			}
+		}
+		return out, md, nil
+	})
+}
+
+// launchDataXML is the single answered version's launchTemplateData
+// element exactly as the provider sent it, byte for byte, with only its
+// direct userData child element cut out by its byte span (8a3d302,
+// 2026-11-11, after Astra r2): no canonical form, so any other difference
+// (a field this SDK does not know, its whitespace, CDATA, namespaces)
+// refuses. A second launchTemplateData, a second direct userData, or an
+// answer that is not well formed is not one ("", false).
+func launchDataXML(body []byte) (string, bool) {
+	dec := xml.NewDecoder(bytes.NewReader(body))
+	var path []string
+	found, depth := 0, 0
+	var start, end, udStart int64 = -1, -1, -1
+	var cuts [][2]int64
+	for {
+		before := dec.InputOffset()
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return "", false
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			path = append(path, t.Name.Local)
+			if depth == 0 && strings.Join(path, "/") == "DescribeLaunchTemplateVersionsResponse/launchTemplateVersionSet/item/launchTemplateData" {
+				found++
+				// From the start tag itself, so its attributes count too
+				// (Fable P3-2).
+				depth, start = 1, before
+				continue
+			}
+			if depth > 0 {
+				depth++
+				if depth == 2 && t.Name.Local == "userData" {
+					if len(cuts) > 0 || udStart >= 0 {
+						return "", false
+					}
+					udStart = before
+				}
+			}
+		case xml.EndElement:
+			if len(path) > 0 {
+				path = path[:len(path)-1]
+			}
+			if depth > 0 {
+				depth--
+				if depth == 1 && udStart >= 0 {
+					cuts = append(cuts, [2]int64{udStart, dec.InputOffset()})
+					udStart = -1
+				}
+				if depth == 0 {
+					end = dec.InputOffset()
+				}
+			}
+		}
+	}
+	if found != 1 || start < 0 || end < start || end > int64(len(body)) {
+		return "", false
+	}
+	var b strings.Builder
+	at := start
+	for _, c := range cuts {
+		b.Write(body[at:c[0]])
+		at = c[1]
+	}
+	b.Write(body[at:end])
+	return b.String(), true
 }
 
 func int32Of(n int) (int32, bool) {

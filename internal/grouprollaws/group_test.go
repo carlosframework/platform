@@ -516,10 +516,11 @@ func TestWriteShapes(t *testing.T) {
 		sort.Strings(names)
 		// Run, CancelSession and CheckPlugin (session.go) are the Session
 		// Manager transport: none touches the group's capacity.
-		// Bucket (objects.go) is a read-only object store.
+		// Bucket (objects.go) is a read-only object store. TemplateData is a
+		// DescribeLaunchTemplateVersions read (spec §7.1).
 		want := []string{"Activities", "Bucket", "CallerIdentity", "CancelSession", "CheckPlugin", "Describe", "Hook",
 			"Instance", "Membership", "Online", "Park", "RaiseDesired", "Run", "SetMinimum", "Targets",
-			"TemplateRelease", "Terminate", "Unpark"}
+			"TemplateData", "TemplateRelease", "Terminate", "Unpark"}
 		if !reflect.DeepEqual(names, want) {
 			t.Fatalf("Adapter methods = %v\nwant %v", names, want)
 		}
@@ -543,5 +544,127 @@ func TestCallerIdentity(t *testing.T) {
 	noUser := strings.Replace(body, "<UserId>AROAEXAMPLE:roll</UserId>", "", 1)
 	if _, _, err := testAdapter(t, newRecorder().on("GetCallerIdentity", noUser)).CallerIdentity(ctx); uncertainKey(t, err).Key != "api" {
 		t.Fatalf("no UserId: %v", err)
+	}
+}
+
+// TemplateData is the version's launch template data without UserData,
+// every other field kept (spec §7.1): two versions that differ only in user
+// data compare equal, any other field shows.
+func TestTemplateData(t *testing.T) {
+	xml := func(version, extra string) string {
+		return `<DescribeLaunchTemplateVersionsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><requestId>r</requestId><launchTemplateVersionSet><item><launchTemplateId>lt-0abc</launchTemplateId><versionNumber>` +
+			version + `</versionNumber><launchTemplateData><imageId>ami-0123</imageId><instanceType>t4g.small</instanceType>` + extra +
+			`<userData>` + base64.StdEncoding.EncodeToString([]byte("CARLOS_RELEASE='v"+version+"'")) + `</userData></launchTemplateData></item></launchTemplateVersionSet></DescribeLaunchTemplateVersionsResponse>`
+	}
+	tpl := func(v string) map[string]any {
+		return map[string]any{"LaunchTemplateId": "lt-0abc", "LaunchTemplateName": "carlos-dev", "Version": v}
+	}
+	rec := newRecorder().on("DescribeLaunchTemplateVersions", xml("7", "")).on("DescribeLaunchTemplateVersions", xml("8", ""))
+	a := testAdapter(t, rec)
+	d7, err := a.TemplateData(ctx, tpl("7"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d8, err := a.TemplateData(ctx, tpl("8"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := d7["UserData"]; ok || d7["ImageId"] != "ami-0123" || d7["InstanceType"] != "t4g.small" {
+		t.Fatalf("data %v", d7)
+	}
+	if !reflect.DeepEqual(d7, d8) {
+		t.Fatalf("user data only differs, yet %v != %v", d7, d8)
+	}
+	q := rec.requests()
+	if q[0].Form.Get("LaunchTemplateId") != "lt-0abc" || q[0].Form.Get("LaunchTemplateVersion.1") != "7" {
+		t.Fatalf("request %+v", q[0].Form)
+	}
+	// Another field differs: the maps differ.
+	d9, err := testAdapter(t, newRecorder().on("DescribeLaunchTemplateVersions", xml("9", "<keyName>k</keyName>"))).TemplateData(ctx, tpl("9"))
+	if err != nil || reflect.DeepEqual(d7, d9) || d9["KeyName"] != "k" {
+		t.Fatalf("key name: %v, %v", d9, err)
+	}
+	// The wrong version, or another template's answer, is malformed.
+	if _, err := testAdapter(t, newRecorder().on("DescribeLaunchTemplateVersions", xml("8", ""))).TemplateData(ctx, tpl("7")); uncertainKey(t, err).Key != "api" {
+		t.Fatalf("wrong version: %v", err)
+	}
+	other := strings.Replace(xml("7", ""), "lt-0abc", "lt-0def", 1)
+	if _, err := testAdapter(t, newRecorder().on("DescribeLaunchTemplateVersions", other)).TemplateData(ctx, tpl("7")); uncertainKey(t, err).Key != "api" {
+		t.Fatalf("other template: %v", err)
+	}
+}
+
+// TemplateData's LaunchTemplateDataXML is the answer's launchTemplateData
+// exactly, only its direct userData element cut (Astra r1/r2): a field the
+// SDK does not know, its whitespace, CDATA or a layout difference all
+// show; the user data never does. A nested userData is kept. Two
+// answered versions, two userData elements or broken XML are malformed.
+func TestTemplateDataUnknownField(t *testing.T) {
+	resp := func(version, data string) string {
+		return `<DescribeLaunchTemplateVersionsResponse xmlns="http://ec2.amazonaws.com/doc/2016-11-15/"><requestId>r</requestId><launchTemplateVersionSet><item><launchTemplateId>lt-0abc</launchTemplateId><versionNumber>` +
+			version + `</versionNumber><launchTemplateData>` + data + `</launchTemplateData></item></launchTemplateVersionSet></DescribeLaunchTemplateVersionsResponse>`
+	}
+	tpl := func(v string) map[string]any {
+		return map[string]any{"LaunchTemplateId": "lt-0abc", "LaunchTemplateName": "carlos-dev", "Version": v}
+	}
+	get := func(version, data string) (map[string]any, error) {
+		return testAdapter(t, newRecorder().on("DescribeLaunchTemplateVersions", resp(version, data))).TemplateData(ctx, tpl(version))
+	}
+	must := func(version, data string) map[string]any {
+		t.Helper()
+		d, err := get(version, data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	base := must("7", `<imageId>ami-0123</imageId><userData>QQ==</userData><futureSetting></futureSetting>`)
+	if got := base["LaunchTemplateDataXML"]; got != `<launchTemplateData><imageId>ami-0123</imageId><futureSetting></futureSetting></launchTemplateData>` {
+		t.Fatalf("exact bytes %q", got)
+	}
+	if same := must("8", `<imageId>ami-0123</imageId><userData>Qg==</userData><futureSetting></futureSetting>`); !reflect.DeepEqual(base, same) {
+		t.Fatalf("user data only, yet %v != %v", base, same)
+	}
+	for name, data := range map[string]string{
+		"unknown field":         `<imageId>ami-0123</imageId><userData>QQ==</userData><futureSetting></futureSetting><other>x</other>`,
+		"whitespace in a value": `<imageId>ami-0123</imageId><userData>QQ==</userData><futureSetting> </futureSetting>`,
+		"cdata":                 `<imageId>ami-0123</imageId><userData>QQ==</userData><futureSetting><![CDATA[]]></futureSetting>`,
+		"layout":                "<imageId>ami-0123</imageId>\n<userData>QQ==</userData><futureSetting></futureSetting>",
+		"nested userData":       `<imageId>ami-0123</imageId><userData>QQ==</userData><futureSetting><userData>Q</userData></futureSetting>`,
+	} {
+		if d := must("9", data); reflect.DeepEqual(base, d) {
+			t.Errorf("%s: no difference seen: %v", name, d["LaunchTemplateDataXML"])
+		}
+	}
+	// A self-closing userData, or one with attributes, is cut like any
+	// other; a version whose user data is absent equals one that has it.
+	for name, data := range map[string]string{
+		"self-closing":    `<imageId>ami-0123</imageId><userData/><futureSetting></futureSetting>`,
+		"with attributes": `<imageId>ami-0123</imageId><userData kind="x">QQ==</userData><futureSetting></futureSetting>`,
+		"absent":          `<imageId>ami-0123</imageId><futureSetting></futureSetting>`,
+	} {
+		if d := must("9", data); !reflect.DeepEqual(base["LaunchTemplateDataXML"], d["LaunchTemplateDataXML"]) {
+			t.Errorf("%s: %q", name, d["LaunchTemplateDataXML"])
+		}
+	}
+	// The real answer starts with an XML prolog; the element is the same.
+	withProlog := `<?xml version="1.0" encoding="UTF-8"?>` + "\n" + resp("7", `<imageId>ami-0123</imageId><userData>QQ==</userData><futureSetting></futureSetting>`)
+	if got, ok := launchDataXML([]byte(withProlog)); !ok || got != base["LaunchTemplateDataXML"] {
+		t.Errorf("prolog: %q, %v", got, ok)
+	}
+	for name, data := range map[string]string{
+		"two userData": `<imageId>ami-0123</imageId><userData>QQ==</userData><userData>QQ==</userData>`,
+	} {
+		if _, err := get("9", data); uncertainKey(t, err).Key != "api" {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	two := strings.Replace(resp("7", `<imageId>a</imageId>`), "</launchTemplateVersionSet>",
+		`<item><launchTemplateData><imageId>b</imageId></launchTemplateData></item></launchTemplateVersionSet>`, 1)
+	if _, err := testAdapter(t, newRecorder().on("DescribeLaunchTemplateVersions", two)).TemplateData(ctx, tpl("7")); uncertainKey(t, err).Key != "api" {
+		t.Fatalf("two items: %v", err)
+	}
+	if _, ok := launchDataXML([]byte(resp("7", `<imageId>a</imageId>`) + "<broken")); ok {
+		t.Fatal("broken XML accepted")
 	}
 }

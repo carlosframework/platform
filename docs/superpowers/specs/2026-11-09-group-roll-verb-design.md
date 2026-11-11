@@ -379,6 +379,7 @@ build to it.
 | V16 | `plan` reports a missing provider observation as `record` (FileNotFoundError reached check()) | `plan` says `observation`, as preflight does | REPORT follow-up 3; flagship step 4 2026-11-11 |
 | V17 | Every provider call is made once (`--cli-read-timeout`, retries 1) | Reads (the describes, caller identity, HeadBucket, S3 GET and list) are retried while AWS throttles them: four calls at most, about 1, 2 and 4 s apart, jittered; any other failure and the last throttle fail closed as before. Writes and box sessions are never retried. Bare `carlos system group`, its -h and an unknown verb print the group's help | Step-3 dev W4 2026-11-10: the group describe refused under ASG throttling (8a3d302) |
 | V18 | A request that gets no response is one failed call | A read whose request got no response at all (the SDK's RequestSendError: a reset or EOF on a reused connection, no call in CloudTrail) is retried as a throttle is (V17's budget); a timeout is not, and stays one bound. A failure to get credentials (AssumeRole, SSO), throttled or unanswered, is never retried, so no credential call repeats. Writes and sessions are never retried | G5 release 1, dev, 2026-11-11: the post-prepare group describe failed in 14 ms with no CloudTrail call; resume closed it (8a3d302) |
+| V19 | The provider observation names one launch template version; any other pinned version refuses `observation` | The observation carries across a re-pin that changes only user data (§7.1). A launch template version other than the observation's, with the same template id and name, is accepted when the two versions' launch template data are identical once UserData is removed; anything else refuses `observation` as before | G5 release 1, 2026-11-11: every release's re-pin left the next roll needing a pin-back (Paul approved option b, 11-11) |
 
 Not deviations, recorded so nobody "fixes" them in the port: the drain-rerun
 backoff and the TakeHost `wake_timeout` follow-ups from the held build stay
@@ -386,6 +387,45 @@ follow-ups; `check-region-group-plan.py` (the tofu plan gate), the fault harness
 (`scripts/region-group-fault/`) and the boot witnesses stay Python; the
 observation file `provider-observation.json` is still placed by the controller,
 not written by `probe`.
+
+### 7.1 The observation across a user-data-only re-pin (V19)
+
+The probe observes one thing: that this group, with this hook, launching
+from this template, returns a member from Standby without a lifecycle hook.
+A release's re-pin makes a new launch template version that differs from
+the old one only in user data (the CARLOS release it boots), so the
+observation still describes the group. Rule:
+
+1. The observation is accepted as before when it names the pinned template
+   exactly.
+2. Otherwise it is accepted only if every other field of the record matches
+   (v 1, this group's ARN, this hook, documented_no_hook true), the
+   observation's template and the pinned template have the same
+   LaunchTemplateId and LaunchTemplateName, and their Versions are
+   different version numbers; and
+3. both versions are read from the provider (`template_data`, journaled as
+   reads like `template_release`) and their launch template data are
+   identical once `UserData` is removed: the AMI, the instance type, the
+   network interfaces and security groups, the IAM instance profile, the
+   metadata options, the block devices, tags and every other field. The
+   comparison covers both the SDK's decoded fields and the answer's own
+   `launchTemplateData` XML byte for byte, with only its direct `userData`
+   child element cut out by its byte span: no canonical form, so a field
+   the SDK does not know (and its decoder skips), its whitespace or any
+   layout difference refuses. A malformed answer, a second item or a
+   second `userData` refuses too; the cost of a false refusal is the
+   pin-back, as before. The group's lifecycle hook is checked as before (`hook`),
+   and the group ARN ties the record to this group. ASG-level settings
+   outside the launch template are not compared, as they never were for
+   the exact-template record.
+4. Anything else (a different template, a field that differs, a version
+   that cannot be read) refuses `observation`, or is the read's own
+   Uncertain, as today. Nothing is written: the controller still places
+   the record by hand, and the carried acceptance is re-derived on every
+   run from the two journaled reads.
+
+`probe start` is unchanged: it still needs a member running the pinned
+template, and its record names that version.
 
 ## 8. Serialization: one machine and account per deployment (D6)
 

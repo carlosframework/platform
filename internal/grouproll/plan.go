@@ -117,7 +117,11 @@ func (e *Engine) Plan(ctx context.Context, iid, sha string) (ok bool, err error)
 			if err != nil {
 				return refuse("observation")
 			}
-			return require(e.observationOK(obs, snap.View.Template), "observation")()
+			accepted, err := e.observationAccepted(ctx, obs, snap.View.Template)
+			if err != nil {
+				return err
+			}
+			return require(accepted, "observation")()
 		})
 		for _, m := range sortedMembers(snap.View) {
 			var on bool

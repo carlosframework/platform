@@ -100,10 +100,21 @@ func (boundBody) HandleDeserialize(ctx context.Context, in middleware.Deserializ
 	if err != nil {
 		return out, md, err
 	}
-	resp.Body = io.NopCloser(bytes.NewReader(data))
+	resp.Body = &bufferedBody{Reader: bytes.NewReader(data), data: data}
 	resp.ContentLength = int64(len(data))
 	return out, md, nil
 }
+
+// bufferedBody is the whole bounded answer (a pointer, so bodies stay
+// comparable; Fable P3-3): the operation's deserializer
+// reads it, and a middleware outside boundBody can take its bytes without
+// another read (TemplateData's captureBody).
+type bufferedBody struct {
+	*bytes.Reader
+	data []byte
+}
+
+func (*bufferedBody) Close() error { return nil }
 
 type boundedBody struct {
 	rc       io.ReadCloser

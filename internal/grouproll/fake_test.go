@@ -93,6 +93,8 @@ type fake struct {
 	targetWarmup              time.Duration
 	targetReadyAt             *time.Time
 	templateRelease           string
+	templateData              map[string]map[string]any // by version; default the same data for every version
+	pinned                    map[string]any            // the group's pinned template; nil is fakeTemplate
 	userID                    string
 
 	writes []string
@@ -412,6 +414,9 @@ func (f *fake) view() GroupView {
 		Template:     copyArgs(fakeTemplate),
 		TargetGroups: append([]string(nil), f.c.TargetGroups...),
 	}
+	if f.pinned != nil {
+		g.Template = copyArgs(f.pinned)
+	}
 	for _, iid := range f.order {
 		if raw, ok := f.states[iid]; ok && raw != "Terminated" {
 			g.Members[iid] = Member{Phase: f.phaseOf(raw), Raw: raw, Healthy: true}
@@ -526,6 +531,20 @@ func (f *fake) TemplateRelease(ctx context.Context, tpl map[string]any) (string,
 		return "", err
 	}
 	return r.(string), nil
+}
+
+func (f *fake) TemplateData(ctx context.Context, tpl map[string]any) (map[string]any, error) {
+	r, err := f.request("template_data", map[string]any{"template": tpl}, func() (any, error) {
+		v, _ := tpl["Version"].(string)
+		if d, ok := f.templateData[v]; ok {
+			return d, nil
+		}
+		return map[string]any{"ImageId": "ami-0123", "InstanceType": "t4g.small"}, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return r.(map[string]any), nil
 }
 
 func (f *fake) SetMinimum(ctx context.Context, n int) (WriteResult, error) {

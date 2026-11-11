@@ -100,6 +100,10 @@ type Group interface {
 	Membership(ctx context.Context, iid string) (row MemberRow, found bool, err error)
 	Instance(ctx context.Context, iid string) (InstanceState, error)
 	TemplateRelease(ctx context.Context, tpl map[string]any) (string, error)
+	// TemplateData is the launch template version's data with its user data
+	// removed (spec §7.1): what must be identical for the provider
+	// observation to carry across a re-pin.
+	TemplateData(ctx context.Context, tpl map[string]any) (map[string]any, error)
 	SetMinimum(ctx context.Context, n int) (WriteResult, error)
 	RaiseDesired(ctx context.Context, n int) (WriteResult, error)
 	Park(ctx context.Context, iid string) (WriteResult, error)
