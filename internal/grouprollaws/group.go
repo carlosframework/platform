@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -53,8 +54,14 @@ type Adapter struct {
 	ec2         ec2Ops
 	ssm         ssmOps
 	sts         *sts.Client
-	s3          *s3.Client  // objects.go: edges files, locks, release pointers
+	s3          *s3.Client  // objects.go: the config region's client; it resolves bucket regions
 	plugin      pluginCheck // session.go: the plugin's path and version, once
+
+	// objects.go: each bucket's resolved region, and a client per other
+	// region (edges files, locks, release pointers).
+	bucketsMu    sync.Mutex
+	bucketRegion map[string]string
+	regionS3     map[string]*s3.Client
 }
 
 func newAdapter(cfg aws.Config, c grouproll.Config) *Adapter {
@@ -153,6 +160,11 @@ func call[T any](parent context.Context, fn func(context.Context) (T, error)) (T
 	var zero T
 	if parent.Err() != nil {
 		return zero, parent.Err()
+	}
+	// The adapter's own answer (objects.go's bucket_region) stands.
+	var own grouproll.Uncertain
+	if errors.As(err, &own) {
+		return zero, own
 	}
 	if errors.Is(err, errOutputTooLarge) {
 		return zero, grouproll.Uncertain{Key: "api", OutputTooLarge: true}

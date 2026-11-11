@@ -93,11 +93,17 @@ type Box interface {
 type Uncertain struct {
 	Key            string
 	Timeout        bool
-	ExitCode       *int // set for a failed provider process (the script's api case)
-	OutputTooLarge bool // the provider's answer exceeded the 4 MiB output cap
+	ExitCode       *int   // set for a failed provider process (the script's api case)
+	OutputTooLarge bool   // the provider's answer exceeded the 4 MiB output cap
+	Bucket         string // bucket_region: the bucket whose region is unknown
 }
 
-func (u Uncertain) Error() string { return Text(u.Key) }
+func (u Uncertain) Error() string {
+	if u.Key == "bucket_region" {
+		return Text(u.Key, "bucket", u.Bucket)
+	}
+	return Text(u.Key)
+}
 
 // Details is the script's exc.details, as the error row records it.
 func (u Uncertain) Details() map[string]any {
@@ -111,6 +117,9 @@ func (u Uncertain) Details() map[string]any {
 	} else if u.OutputTooLarge {
 		// An SDK adapter has no process exit code, only the cap.
 		d["output_too_large"] = true
+	}
+	if u.Bucket != "" {
+		d["bucket"] = u.Bucket
 	}
 	return d
 }

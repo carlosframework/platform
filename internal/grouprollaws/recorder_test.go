@@ -148,8 +148,14 @@ func testAdapter(t *testing.T, rec *recorder) *Adapter {
 
 func testAdapterWith(t *testing.T, h aws.HTTPClient) *Adapter {
 	t.Helper()
+	return testAdapterIn(t, h, "eu-west-1")
+}
+
+// testAdapterIn is testAdapterWith with the config's region.
+func testAdapterIn(t *testing.T, h aws.HTTPClient, region string) *Adapter {
+	t.Helper()
 	cfg := aws.Config{
-		Region:           "eu-west-1",
+		Region:           region,
 		Credentials:      credentials.NewStaticCredentialsProvider("AKIATEST", "secret", ""),
 		HTTPClient:       h,
 		RetryMaxAttempts: 1,

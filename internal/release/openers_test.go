@@ -54,7 +54,7 @@ var otherBucketOpeners = map[string]openerEntry{
 	"internal/lease/execution_store.go:ExecutionStore":                {"execution/build state: the hibernate and claim data bucket, keyed by host prefix", 1},
 	"internal/lease/endpoint.go:NewFilesStore":                        {"per-instance files store: the data/hibernate bucket, a host's published files under its hibernate prefix (files/0/), not the deployment bucket", 1},
 	"internal/status/dryrun.go:DryRun":                                {"status dry run: a throwaway scratch directory, not a deployment", 1},
-	"internal/grouprollaws/objects.go:Bucket":                         {"carlos system group's read-only operator store (edges files, locks, router pointers in the deployment and data buckets) over the region's own endpoint, never a configured one; its Put and Delete refuse, so no change-index bump is needed", 1},
+	"internal/grouprollaws/objects.go:read":                           {"carlos system group's read-only operator store (edges files, locks, router pointers in the deployment and data buckets) over each bucket's own region endpoint, never a configured one; its Put and Delete refuse, so no change-index bump is needed", 1},
 }
 
 // deploymentManualSites are stores over the deployment (CARLOS_DEPLOYMENT_DIR

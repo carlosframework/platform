@@ -73,6 +73,7 @@ var text = map[string]string{
 	"hook":                   "The immutable launch hook must have a 900-second ABANDON default",
 	"remote":                 "The command on the member returned no complete result",
 	"api":                    "An AWS response is unavailable or invalid",
+	"bucket_region":          "The AWS region of bucket {bucket} is unknown or has changed",
 	"rollback_refused":       "Rollback requires this transaction's consumed apply in Standby",
 	"rollback_digest":        "The installed artifact does not match the recorded old or new digest",
 	"unsupported":            "Unsupported operation",

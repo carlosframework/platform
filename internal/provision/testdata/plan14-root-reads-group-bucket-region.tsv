@@ -1,0 +1,5 @@
+# Census overlay group-bucket-region, written by census-propose (#369). census-ruling-group-bucket-region, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-group-bucket-region.md.
+# 0 body, 0 sites, 3 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+@coverage	.	180b6b00ad6c25822a2474b30fc97e21116c88afa138d3af95ee4ff431f29889
+@coverage	internal/grouproll	5dd9fe9aa86128357a02395a03d8e700e0b75f2edf1bacf55095531da1964cb0
+@coverage	internal/grouprollaws	48da80615cbb5b2116dc5e85c31023c9c8a295a45e5e40643fb5daeed92406ef

@@ -189,6 +189,18 @@ func parseGroupFlags(verb string, args []string) (f groupFlags, rc int, ok bool)
 	if fs.NArg() > 0 {
 		return f, groupRefused(grouproll.Refusal{Key: "usage_positional", Args: map[string]string{"arg": fs.Arg(0)}}), false
 	}
+	// A required flag left out is argparse's usage error: the verb's usage
+	// on stderr, status 2. A required flag given empty is refused below, as
+	// the script refused it.
+	given := map[string]bool{}
+	fs.Visit(func(fl *flag.Flag) { given[fl.Name] = true })
+	for _, name := range append([]string{"config"}, requiredGroupFlags(verb)...) {
+		if !given[name] {
+			fs.Usage()
+			groupEnv.stderr.Write(out.Bytes())
+			return f, 2, false
+		}
+	}
 	if f.config == "" {
 		return f, groupRefused(grouproll.Refusal{Key: "config_required"}), false
 	}
@@ -197,6 +209,24 @@ func parseGroupFlags(verb string, args []string) (f groupFlags, rc int, ok bool)
 		return f, groupRefused(err), false
 	}
 	return f, 0, true
+}
+
+// requiredGroupFlags are verb's flags the script's argparse declared
+// required=True besides --config, which every verb requires (the probe
+// verbs follow their checkGroupArgs needs).
+func requiredGroupFlags(verb string) []string {
+	switch verb {
+	case "plan", "roll":
+		return []string{"member", "to-sha256"}
+	case "replace", "remove", "probe start":
+		return []string{"member"}
+	case "rollback", "cancel-drain":
+		return []string{"member", "transaction"}
+	case "resume", "status", "return", "abandon", "close-lost",
+		"probe resume", "probe status", "probe abandon", "probe close-lost":
+		return []string{"transaction"}
+	}
+	return nil
 }
 
 // checkGroupArgs refuses a verb's missing or malformed arguments before

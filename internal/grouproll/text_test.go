@@ -14,9 +14,10 @@ var placeholderPattern = regexp.MustCompile(`\{([a-z_]+)\}`)
 func TestTextRendersEveryKey(t *testing.T) {
 	// 139 approved, plus floor_fixed_missing, floor_fixed_boxes,
 	// floor_fixed_both, drain_peers_many, floor_legacy and floor_population
-	// (held floor capability, 2026-11-10), not yet copy-reviewed.
-	if len(text) != 145 {
-		t.Fatalf("text has %d keys, want the 139 approved plus 6", len(text))
+	// (held floor capability, 2026-11-10), and bucket_region (a bucket in
+	// another region than the group, 2026-11-10), not yet copy-reviewed.
+	if len(text) != 146 {
+		t.Fatalf("text has %d keys, want the 139 approved plus 7", len(text))
 	}
 	for key, raw := range text {
 		var args []string

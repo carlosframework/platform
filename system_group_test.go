@@ -117,9 +117,17 @@ func TestCLIRefusesRootBoxWindows(t *testing.T) {
 		}
 	})
 	t.Run("no config", func(t *testing.T) {
+		// Left out: argparse's usage error (Astra r1 P3).
 		h := newGroupHarness(t)
-		if rc := h.run("plan", plan[2:]...); rc != 1 || h.stderr.String() != h.refused("config_required") || len(h.steps) != 0 {
+		if rc := h.run("plan", plan[2:]...); rc != 2 || !strings.Contains(h.stderr.String(), "-config") ||
+			strings.Contains(h.stderr.String(), grouproll.Text("refused", "reason", "")) || len(h.steps) != 0 {
 			t.Fatalf("rc %d stderr %q", rc, h.stderr.String())
+		}
+		// Given empty: refused, as before.
+		h = newGroupHarness(t)
+		if rc := h.run("plan", append([]string{"--config", ""}, plan[2:]...)...); rc != 1 ||
+			h.stderr.String() != h.refused("config_required") || len(h.steps) != 0 {
+			t.Fatalf("empty: rc %d stderr %q", rc, h.stderr.String())
 		}
 	})
 	t.Run("attended", func(t *testing.T) {
@@ -303,34 +311,63 @@ func TestCLIGroupLeaves(t *testing.T) {
 		args []string
 		key  string
 	}{
-		{"roll", sha, "config_invalid"},
-		{"roll", member, "config_invalid"},
-		{"plan", member, "config_invalid"},
-		{"rollback", tx, "config_invalid"},
-		{"rollback", member, "record"},
-		{"resume", nil, "record"},
-		{"return", nil, "record"},
-		{"abandon", nil, "record"},
-		{"close-lost", nil, "record"},
+		{"roll", sha, "usage"},
+		{"roll", member, "usage"},
+		{"plan", member, "usage"},
+		{"rollback", tx, "usage"},
+		{"rollback", member, "usage"},
+		{"resume", nil, "usage"},
+		{"return", nil, "usage"},
+		{"abandon", nil, "usage"},
+		{"close-lost", nil, "usage"},
 		{"roll", join(member, sha, []string{"--transaction", ""}), "record"},
 		{"roll", join(member, sha, []string{"--transaction", "probe-x"}), "record"},
 		{"roll", join(member, sha, []string{"--transaction", "../escape"}), "record"},
 		{"roll", join(member, sha, []string{"--transaction", strings.Repeat("x", 81)}), "record"},
 		// replace, remove and cancel-drain (DepartArgvTests.test_transaction_ids).
-		{"replace", nil, "config_invalid"},
-		{"remove", tx, "config_invalid"},
+		{"replace", nil, "usage"},
+		{"remove", tx, "usage"},
 		{"replace", join(member, []string{"--transaction", "-leading"}), "record"},
 		{"replace", join(member, []string{"--transaction=probe-x"}), "record"},
 		{"remove", join(member, []string{"--transaction", ""}), "record"},
-		{"cancel-drain", tx, "config_invalid"},
-		{"cancel-drain", member, "record"},
+		{"cancel-drain", tx, "usage"},
+		{"cancel-drain", member, "usage"},
 	}
 	for _, c := range refusals {
+		h := newGroupHarness(t)
+		args := append([]string{"--config", h.config, "--attended-by", "op"}, c.args...)
+		rc := h.run(c.verb, args...)
+		if c.key == "usage" {
+			// A required flag left out: the verb's usage, status 2.
+			if rc != 2 || !strings.Contains(h.stderr.String(), "-member") && !strings.Contains(h.stderr.String(), "-transaction") ||
+				strings.Contains(h.stderr.String(), grouproll.Text("refused", "reason", "")) || len(h.steps) != 0 {
+				t.Errorf("%s %v: rc %d stderr %q steps %v", c.verb, c.args, rc, h.stderr.String(), h.steps)
+			}
+			continue
+		}
+		if rc != 1 || h.stderr.String() != h.refused(c.key) || len(h.steps) != 0 {
+			t.Errorf("%s %v: rc %d stderr %q steps %v", c.verb, c.args, rc, h.stderr.String(), h.steps)
+		}
+	}
+	// A required flag given empty is still refused, as the script refused it.
+	for _, c := range []struct {
+		verb string
+		args []string
+		key  string
+	}{
+		{"plan", join([]string{"--member", ""}, sha), "config_invalid"},
+		{"plan", join(member, []string{"--to-sha256", ""}), "config_invalid"},
+		{"resume", []string{"--transaction", ""}, "record"},
+	} {
 		h := newGroupHarness(t)
 		args := append([]string{"--config", h.config, "--attended-by", "op"}, c.args...)
 		if rc := h.run(c.verb, args...); rc != 1 || h.stderr.String() != h.refused(c.key) || len(h.steps) != 0 {
 			t.Errorf("%s %v: rc %d stderr %q steps %v", c.verb, c.args, rc, h.stderr.String(), h.steps)
 		}
+	}
+	// The bare verb (the operator's first try) prints its usage.
+	if h := newGroupHarness(t); h.run("plan") != 2 || !strings.Contains(h.stderr.String(), grouproll.Text("plan")) {
+		t.Errorf("bare plan: stderr %q", h.stderr.String())
 	}
 	state := func(h *groupHarness) {
 		if err := os.MkdirAll(filepath.Join(groupEnv.getenv("HOME"), ".local", "state", "carlos", "group"), 0o700); err != nil {
@@ -420,20 +457,20 @@ func TestCLIProbeLeaves(t *testing.T) {
 		args []string
 		key  string
 	}{
-		{"probe start", nil, "config_invalid"},
+		{"probe start", nil, "usage"},
 		{"probe start", []string{"--transaction", "t"}, ""},
-		{"probe resume", nil, "record"},
-		{"probe status", nil, "record"},
-		{"probe abandon", nil, "record"},
-		{"probe close-lost", nil, "record"},
+		{"probe resume", nil, "usage"},
+		{"probe status", nil, "usage"},
+		{"probe abandon", nil, "usage"},
+		{"probe close-lost", nil, "usage"},
 		{"probe resume", []string{"--member", "i-0123456789abcdef0"}, ""},
 	}
 	for _, c := range refusals {
 		h := newGroupHarness(t)
 		args := append([]string{"--config", h.config, "--attended-by", "op"}, c.args...)
 		rc := h.run(c.verb, args...)
-		if c.key == "" {
-			// A flag the leaf does not take is a usage error.
+		if c.key == "" || c.key == "usage" {
+			// A flag the leaf does not take, or a required one left out, is a usage error.
 			if rc != 2 || len(h.steps) != 0 {
 				t.Errorf("%s %v: rc %d stderr %q", c.verb, c.args, rc, h.stderr.String())
 			}
