@@ -1281,6 +1281,9 @@ type Service struct {
 	TenantAdmissionStartingFunc func() bool
 	TenantExempt                func(registry.Route) bool
 	TenantAdmissionClose        func()
+	// TenantStartsClosed, when it answers true, refuses every start,
+	// exempt routes included (the fixed box's ingress drain, W6).
+	TenantStartsClosed func() bool
 
 	DutyStore          DutyStore
 	AdoptionIdentity   func(context.Context, string, string) (bool, error)

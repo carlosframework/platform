@@ -32,7 +32,10 @@
 # account: it must write /opt/carlos and /etc/systemd/system, which only
 # root can do. StartLimitIntervalSec=0 because the path unit can fire in
 # bursts. TimeoutStartSec bounds a hung apply; OnFailure= makes a killed or
-# timed-out apply recover without waiting for a touch.
+# timed-out apply recover without waiting for a touch. It was 15min; the
+# ingress drain added 300 s (W6 spec §5.2-5.3): an apply whose gate fails
+# asks twice, once before its install and once before its rollback, and
+# each ask holds up to 150 s.
 [Unit]
 Description=carlos platform self-update (root apply)
 After=network-online.target
@@ -42,7 +45,7 @@ OnFailure=carlos-system-recover.service
 
 [Service]
 Type=oneshot
-TimeoutStartSec=15min
+TimeoutStartSec=20min
 EnvironmentFile=-/etc/carlos/host.env
 ExecStart=/bin/sh -c 'if [ -x /opt/carlos/system/guard/carlos ] && { [ -e /var/lib/carlos-claims/authority/exec/census.json ] || [ -L /var/lib/carlos-claims/authority/exec/census.json ] || [ -e /opt/carlos/system/guard/moves ] || [ -L /opt/carlos/system/guard/moves ]; }; then exec /opt/carlos/system/guard/carlos system guard-exec apply; fi; if [ -f /opt/carlos/system/router/journal.json ] && [ -x /opt/carlos/carlos.prev ] && [ ! -L /data/.moves/floor.min-release ] && { [ ! -e /data/.moves/floor.min-release ] || [ -f /data/.moves/floor.min-release ]; } && { ! [ -s /data/.moves/floor.min-release ] || /opt/carlos/carlos.prev system floor-allows-prev /data/.moves/floor.min-release /opt/carlos/carlos.prev.allowed; } && [ ! -L /data/.moves/seeds-floor.min-release ] && { [ ! -e /data/.moves/seeds-floor.min-release ] || [ -f /data/.moves/seeds-floor.min-release ]; } && { ! [ -s /data/.moves/seeds-floor.min-release ] || /opt/carlos/carlos.prev system floor-allows-prev /data/.moves/seeds-floor.min-release /opt/carlos/carlos.prev.seeds-allowed; }; then exec /opt/carlos/carlos.prev system apply; fi; exec /opt/carlos/carlos system apply'
 

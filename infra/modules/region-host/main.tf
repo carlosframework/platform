@@ -150,6 +150,7 @@ resource "aws_iam_role" "host" {
         var.console_mail_from == "" && var.console_mail_region == "" &&
         var.store_bucket_prefix == "" && !var.store_scanning &&
         var.scope_ssm_parameter_reads && var.deny_release_key_reads &&
+        length(var.ingress_target_group_arns) == 0 &&
         (length(var.steering_zone_ids) == 0 || length(var.steering_record_names) > 0) &&
         can(regex("^[a-zA-Z][a-zA-Z0-9-]{0,22}$", var.name)) &&
         can(regex("^[a-zA-Z][a-zA-Z0-9-]{0,63}$", var.iam_name))
@@ -309,6 +310,28 @@ resource "aws_iam_role_policy" "host_route53" {
         Resource = "*"
       }
     ]
+  })
+}
+
+# W6 ingress drain (fixed-edge ingress drain spec §4.1, §8), fixed boxes
+# attached to an NLB only: the agent reads its own target health, with no
+# target filter so one answer also counts the other healthy targets, and
+# reads each target group's unhealthy-connection attributes once before it
+# trusts a withdrawal. Read-only; no ELB write right (region HA §12.2).
+# Resource is "*" because the service authorization reference lists no
+# resource type for either action: neither takes a target group ARN.
+# Group mode never gets it (the role's precondition refuses the input).
+resource "aws_iam_role_policy" "host_ingress_drain" {
+  count = var.mode == "fixed" && length(var.ingress_target_group_arns) > 0 ? 1 : 0
+  name  = "${var.iam_name}-ingress-drain"
+  role  = aws_iam_role.host.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["elasticloadbalancing:DescribeTargetGroupAttributes", "elasticloadbalancing:DescribeTargetHealth"]
+      Resource = "*"
+    }]
   })
 }
 

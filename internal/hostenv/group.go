@@ -135,6 +135,9 @@ func AssembleGroup(shared, regional map[string]string, c GroupConfig, queue stri
 	if err := validateDemoAPIOrigins(env); err != nil {
 		return nil, err
 	}
+	if err := validateIngressTargetGroups(env, c.Account, c.AWSRegion); err != nil {
+		return nil, err
+	}
 	if _, err := Render(env); err != nil {
 		return nil, err
 	}

@@ -68,7 +68,7 @@ func (f *gvisorFixture) start(kind string) string {
 	}
 	var lines []string
 	for _, line := range strings.Split(skeleton, "\n") {
-		if strings.HasPrefix(line, "BindsTo=") || strings.HasPrefix(line, "Requires=") || strings.HasPrefix(line, "After=") {
+		if strings.HasPrefix(line, "BindsTo=") || strings.HasPrefix(line, "Requires=") || strings.HasPrefix(line, "After=") || strings.HasPrefix(line, "Before=") {
 			continue
 		}
 		if strings.HasPrefix(line, "Slice=") {

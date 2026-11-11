@@ -1,0 +1,60 @@
+# The ingress drain on every systemd stop of the edge (W6 spec §5.2): a
+# manual stop or restart, a reboot, a poweroff. Its stop asks the agent to
+# take the box out of the load balancer and waits for the answer, and it
+# runs before anything else in the edge's stop:
+#   - every tenant unit bound to the edge is ordered Before= this one, so
+#     systemd begins their stops only once this stop has finished;
+#   - this unit is After= the edge, so its stop finishes before the edge's.
+# The edge's Upholds= starts it whenever the edge is active, after a boot,
+# a restart and an automatic restart alike.
+[Unit]
+Description=carlos edge ingress drain (load balancer health, W6)
+BindsTo=carlos-edge.service
+After=carlos-edge.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+# "-": nothing here ever holds up the stop. __ingress-drain exits 0 in every
+# case, and at once when the agent's socket does not answer (the edge has
+# crashed, or a binary from before W6 is on disk during a rollback).
+ExecStop=-/opt/carlos/carlos __ingress-drain
+# The agent's report is final 140 s after the ask (the 90 s cap, the 10 s
+# settle, the 30 s connection wait and the 10 s join), its route answers by
+# 150 s and the helper gives up at 155 s; this outlasts all of them. The
+# edge's own TimeoutStopSec=120 is separate.
+TimeoutStopSec=170
+
+# --- the edge's hardening (carlos-edge.service), with no capabilities ---
+# It runs as the agent's user: the drain socket serves only that user.
+User=carlos
+Group=carlos
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectProc=invisible
+# It dials one unix socket and nothing else.
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+Slice=carlos.slice
+
+[Install]
+# Enabled with the others, so the edge's start also pulls this unit in on
+# a systemd too old for Upholds= (249). Upholds= is what keeps it started
+# whenever the edge is active.
+WantedBy=carlos-edge.service

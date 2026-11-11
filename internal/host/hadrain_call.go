@@ -25,15 +25,23 @@ package host
 // the agent because a running agent that holds drain state keeps its own
 // start gate closed (haDrainState.startClosed) until its own cancel, and an
 // agent that restarts holds none.
+//
+// The same child carries the fixed box's ingress drain for apply and
+// rollback (W6 spec §5.3): op ingress, transaction "-", answered with the
+// agent's ingress report. The drain unit's ExecStop reaches the same route
+// without root, already as the agent's user (__ingress-drain,
+// ingressDrainEntry below).
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // maxDrainPeers bounds the boxes one drain request names (the verb's
@@ -100,10 +108,14 @@ type drainCallResult struct {
 	// AgentDown: the socket did not accept the child's dial (no agent, or
 	// one whose socket is not serving).
 	AgentDown bool `json:"agent_down,omitempty"`
+	// NoRoute: the socket answered 404, from an agent older than the route
+	// asked for.
+	NoRoute bool `json:"no_route,omitempty"`
 	// Error is the call's failure, agent text included.
-	Error  string       `json:"error,omitempty"`
-	Report *drainReport `json:"report,omitempty"`
-	Status *drainStatus `json:"status,omitempty"`
+	Error   string         `json:"error,omitempty"`
+	Report  *drainReport   `json:"report,omitempty"`
+	Status  *drainStatus   `json:"status,omitempty"`
+	Ingress *ingressReport `json:"ingress,omitempty"`
 }
 
 // err is the call's failure as an error.
@@ -118,7 +130,7 @@ func (r drainCallResult) err() error {
 }
 
 // drainCaller makes one call of the agent's drain socket: op is withdraw,
-// move, cancel or status. peers is withdraw's and move's acknowledgement
+// move, cancel, status or ingress. peers is withdraw's and move's acknowledgement
 // population as the verb passed it, nil when it passed none (the agent
 // then refuses the step). A transport failure of the caller itself (the
 // child did not run or answered nothing usable) is the error; the agent's
@@ -127,7 +139,13 @@ type drainCaller func(ctx context.Context, op, txn string, peers []string) (drai
 
 // drainCallOp is whether op is a call the child makes.
 func drainCallOp(op string) bool {
-	return op == "withdraw" || op == "move" || op == "cancel" || op == "status"
+	return op == "withdraw" || op == "move" || op == "cancel" || op == "status" || op == "ingress"
+}
+
+// drainCallTxnless is whether op takes no transaction ("-" on the child's
+// command line).
+func drainCallTxnless(op string) bool {
+	return op == "status" || op == "ingress"
 }
 
 // socketDrainCall is the call itself over c: the child's body, and the
@@ -146,11 +164,14 @@ func socketDrainCall(c *drainClient) drainCaller {
 			if s, err = c.status(ctx); err == nil {
 				r.Status = &s
 			}
+		case "ingress":
+			r.Ingress, err = c.ingressDrain(ctx)
 		default:
 			return r, errGroupMaintenance
 		}
 		if err != nil {
 			r.AgentDown = errors.Is(err, errDrainAgentDown)
+			r.NoRoute = errors.Is(err, errDrainNoRoute)
 			r.Error = err.Error()
 		}
 		return r, nil
@@ -158,7 +179,7 @@ func socketDrainCall(c *drainClient) drainCaller {
 }
 
 // drainCallArgs reads the child's arguments: an op and a transaction ("-"
-// for status), then for withdraw and move a --peers= list when root was
+// for status and ingress), then for withdraw and move a --peers= list when root was
 // given one (peers nil when not).
 func drainCallArgs(args []string) (op, txn string, peers []string, err error) {
 	if (len(args) != 2 && len(args) != 3) || !drainCallOp(args[0]) {
@@ -174,7 +195,7 @@ func drainCallArgs(args []string) (op, txn string, peers []string, err error) {
 			return "", "", nil, errGroupMaintenance
 		}
 	}
-	if op == "status" {
+	if drainCallTxnless(op) {
 		if txn != "-" {
 			return "", "", nil, errGroupMaintenance
 		}
@@ -193,7 +214,11 @@ func runDrainCallBody(ctx context.Context, args []string, path string, out io.Wr
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, haDrainCallBound)
+	bound := haDrainCallBound
+	if op == "ingress" {
+		bound = ingressAskBound
+	}
+	ctx, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
 	r, err := socketDrainCall(newDrainClient(path))(ctx, op, txn, peers)
 	if err != nil {
@@ -203,10 +228,10 @@ func runDrainCallBody(ctx context.Context, args []string, path string, out io.Wr
 }
 
 // drainCallChildArgs is the child's argument list after the command: the
-// transaction is "-" for status; withdraw and move add --peers= when root
-// was given a list.
+// transaction is "-" for status and ingress; withdraw and move add
+// --peers= when root was given a list.
 func drainCallChildArgs(op, txn string, peers []string) []string {
-	if op == "status" {
+	if drainCallTxnless(op) {
 		txn = "-"
 	}
 	if peers != nil && (op == "withdraw" || op == "move") {
@@ -250,4 +275,90 @@ func (c *cappedBuffer) Write(p []byte) (int, error) {
 		return len(p), nil
 	}
 	return c.buf.Write(p)
+}
+
+// ingressAskBound bounds one ask for the ingress drain, by the drain unit
+// and by the verbs' child: the agent answers within its own 150 s
+// (ingressCallBound), and the unit's TimeoutStopSec=170 outlasts this.
+var ingressAskBound = ingressCallBound + 5*time.Second
+
+// ingressDrainEntry is __ingress-drain's body (the drain unit's ExecStop,
+// spec §5.2, run as the agent's user; dispatched beside __drain-call): ask
+// the agent at path for the ingress drain and print ingressCallLines, the
+// report or one line saying why there is none. It has no failure: the stop it runs in goes on whatever happens here,
+// and the entry exits 0. Root never dials the socket, so as root it asks
+// nothing.
+func ingressDrainEntry(args []string, euid int, path string, out io.Writer) {
+	switch {
+	case len(args) != 0:
+		fmt.Fprintln(out, "ingress drain: takes no arguments; nothing asked")
+		return
+	case euid == 0:
+		fmt.Fprintln(out, "ingress drain: runs as the agent's user, not as root; nothing asked")
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), ingressAskBound)
+	defer cancel()
+	r, err := socketDrainCall(newDrainClient(path))(ctx, "ingress", "", nil)
+	if err != nil {
+		r = drainCallResult{Error: err.Error()}
+	}
+	for _, l := range ingressCallLines(r) {
+		fmt.Fprintln(out, l)
+	}
+}
+
+// ingressCallLines is one ask's answer for the journal (spec §4.2 step 4):
+// with a report, a summary line and then the whole report (target states
+// over time, step times, counts, close error) as one compact JSON line,
+// which the dev witness (§10) reads after the agent has stopped; without
+// one, a single line saying why.
+func ingressCallLines(r drainCallResult) []string {
+	lines := []string{ingressCallLine(r)}
+	if r.Ingress != nil {
+		b, err := json.Marshal(r.Ingress)
+		if err != nil {
+			b = []byte(fmt.Sprintf("%q", "unprintable: "+err.Error()))
+		}
+		lines = append(lines, "ingress drain report: "+string(b))
+	}
+	return lines
+}
+
+// ingressCallLine is one ask's answer as one line: the report's result,
+// verdict and reasons, or why there is no report.
+func ingressCallLine(r drainCallResult) string {
+	switch {
+	case r.Ingress != nil:
+		return ingressReportLine(r.Ingress)
+	case r.AgentDown:
+		return "ingress drain: the agent's drain socket is not answering; nothing to drain"
+	case r.NoRoute:
+		return "ingress drain: the agent has no ingress drain (an older release); nothing to drain"
+	case r.Error != "":
+		return "ingress drain: no report: " + oneLine(r.Error)
+	}
+	return "ingress drain: no report: the agent answered nothing"
+}
+
+// ingressReportLine is a report as one line: result and its reason, then
+// the verdict and its reasons.
+func ingressReportLine(rep *ingressReport) string {
+	var b strings.Builder
+	b.WriteString("ingress drain: result " + oneLine(rep.Result))
+	if rep.Reason != "" {
+		b.WriteString(" (" + oneLine(rep.Reason) + ")")
+	}
+	if rep.Verdict != "" {
+		b.WriteString(", verdict " + oneLine(rep.Verdict))
+	}
+	if len(rep.Reasons) > 0 {
+		b.WriteString(": " + oneLine(strings.Join(rep.Reasons, "; ")))
+	}
+	return b.String()
+}
+
+// oneLine keeps an answer's text on the one line it is printed on.
+func oneLine(s string) string {
+	return strings.Join(strings.Fields(s), " ")
 }

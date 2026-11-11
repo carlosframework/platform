@@ -162,6 +162,8 @@ run "group_iam_exact_scope" {
       length(aws_iam_role_policy.host_store_scan) == 0 &&
       length(aws_iam_role_policy.host_steering) == 0 &&
       length(aws_iam_role_policy.host_route53) == 0 &&
+      length(aws_iam_role_policy.host_ingress_drain) == 0 &&
+      output.ingress_target_groups == null &&
       jsondecode(aws_iam_role_policy.host_terminations.policy).Statement[0].Resource == aws_sqs_queue.terminations.arn &&
       toset(jsondecode(aws_iam_role_policy.host_terminations.policy).Statement[0].Action) == toset(["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"]) &&
       jsondecode(aws_sqs_queue_policy.terminations.policy).Statement[1].Effect == "Deny" &&
@@ -184,6 +186,17 @@ run "group_no_control_writes" {
     condition     = alltrue([for s in jsondecode(aws_iam_role_policy.host_buckets.policy).Statement : !contains(s.Action, "ec2:DescribeInstances") && (!contains(s.Action, "s3:DeleteObjectVersion") || !contains(s.Resource, "${var.data_bucket_arn}/*")) && (!contains(s.Action, "s3:ListBucketVersions") || try(length(s.Condition.StringLike["s3:prefix"]) == 3, false))])
     error_message = "group bucket policy must not inherit broad version writes or console inventory"
   }
+}
+
+# Group members leave the load balancer through the region HA drain only
+# (fixed-edge ingress drain spec §4.1): the ingress drain's read right and
+# its host.env value are for fixed boxes, so group mode refuses the input.
+run "group_refuses_ingress_target_groups" {
+  command = plan
+  variables {
+    ingress_target_group_arns = ["arn:aws:elasticloadbalancing:eu-west-1:123456789012:targetgroup/test-80/0123456789abcdef"]
+  }
+  expect_failures = [aws_iam_role.host]
 }
 
 run "group_dns_duties_enabled" {

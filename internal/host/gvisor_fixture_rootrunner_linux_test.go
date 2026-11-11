@@ -835,7 +835,7 @@ func (f *gvisorFixture) bisectVariant(v gvisorBisectVariant, number int) (result
 	}
 	var lines []string
 	for _, line := range strings.Split(gvisorRunSkeleton, "\n") {
-		if strings.HasPrefix(line, "BindsTo=") || strings.HasPrefix(line, "Requires=") || strings.HasPrefix(line, "After=") {
+		if strings.HasPrefix(line, "BindsTo=") || strings.HasPrefix(line, "Requires=") || strings.HasPrefix(line, "After=") || strings.HasPrefix(line, "Before=") {
 			continue
 		}
 		if strings.HasPrefix(line, "Slice=") {

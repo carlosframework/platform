@@ -40,7 +40,7 @@ func TestGroupMaintenanceRestartGuard(t *testing.T) {
 			case "rollback":
 				err = f.a.rollback(t.Context(), systemRequest{}, "test", &systemJournal{})
 			case "restore":
-				_, err = f.a.restoreFiles(t.Context(), &systemJournal{})
+				_, err = f.a.restoreFiles(t.Context(), &systemJournal{}, false)
 			case "recovery":
 				_, err = f.a.recoverIfNeeded(t.Context())
 			case "install-channel":

@@ -5,6 +5,7 @@ __cgexec	internal	-	-	-	-	-
 __cgprobe	internal	-	-	-	-	-
 __demo-snapshot	internal	-	-	-	-	-
 __drain-call	internal	-	-	-	-	-
+__ingress-drain	internal	-	-	-	-	-
 __registry-child	internal	-	-	-	-	-
 __rootfs-check-prepare	internal	-	-	-	-	-
 __rootfs-check-probe	internal	-	-	-	-	-

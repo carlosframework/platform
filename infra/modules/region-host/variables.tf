@@ -539,3 +539,35 @@ variable "managed_fleet_user_path" {
     error_message = "managed_fleet_user_path overlaps store_user_path. Neither may contain the other, so object storage users and fleet users never share a grant."
   }
 }
+
+variable "ingress_target_group_arns" {
+  description = <<-EOT
+    Fixed mode only: the target groups this box is registered in, when an
+    operator's tofu attaches it to a network load balancer
+    (aws_lb_target_group_attachment). Set, the host role gains
+    elasticloadbalancing:DescribeTargetHealth and
+    DescribeTargetGroupAttributes, the reads the W6 ingress drain makes when
+    the box is stopped on purpose (fixed-edge ingress drain spec §4.1, §8),
+    and output ingress_target_groups gives the value for the box's
+    CARLOS_INGRESS_TARGET_GROUPS.
+
+    The host.env key is a separate step, on purpose. Apply the target group
+    attributes and this role first, check them with
+    `aws elbv2 describe-target-group-attributes`, and only then add the key.
+    Until the key is there the drain is not_armed; with the key and the
+    wrong attributes the drain reports unverified, never withdrawn.
+
+    Empty (the default): no load balancer read and no value, which is every
+    fixed box not behind an NLB. Group mode refuses it: group members leave
+    the load balancer through the region HA drain.
+  EOT
+  type        = list(string)
+  default     = []
+  nullable    = false
+  validation {
+    condition = alltrue([for arn in var.ingress_target_group_arns :
+      can(regex("^arn:aws(-[a-z]+)*:elasticloadbalancing:[a-z0-9-]+:[0-9]{12}:targetgroup/[A-Za-z0-9-]{1,32}/[0-9a-f]{16}$", arn))
+    ]) && length(distinct(var.ingress_target_group_arns)) == length(var.ingress_target_group_arns)
+    error_message = "ingress_target_group_arns must be distinct Elastic Load Balancing target group ARNs (arn:aws:elasticloadbalancing:<region>:<account>:targetgroup/<name>/<id>)."
+  }
+}

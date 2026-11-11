@@ -136,3 +136,26 @@ func TestAdmissionClosesBeforeAcquire(t *testing.T) {
 		t.Fatalf("err=%v checks=%d acquires=%d wake=%+v", err, checks, b.acquires, w)
 	}
 }
+
+// TenantStartsClosed refuses every start, exempt routes included: the
+// fixed box's ingress drain closes starts from its step 1, because a start
+// job for a unit bound to the edge would queue behind the drain unit's
+// stop and could cancel the edge's pending stop (W6 final review F4).
+func TestTenantStartsClosedRefusesExemptRoutesToo(t *testing.T) {
+	a := New(Config{}, &fakeBackend{}, nil)
+	a.TenantExempt = func(rt registry.Route) bool { return rt.Platform }
+	platform, tenant := registry.Route{Host: "console.example.com", Platform: true}, testRoute("shop.example.com")
+	if a.tenantStartRefusal(platform) != nil || a.tenantStartRefusal(tenant) != nil {
+		t.Fatal("refused before the drain")
+	}
+	closed := true
+	a.TenantStartsClosed = func() bool { return closed }
+	for _, rt := range []registry.Route{platform, tenant} {
+		if err := a.tenantStartRefusal(rt); !errors.Is(err, ErrTenantAdmission) {
+			t.Fatalf("%s during the drain: %v", rt.Host, err)
+		}
+	}
+	if _, err := a.doWakeOnce(t.Context(), &actEntry{route: platform}); !errors.Is(err, ErrTenantAdmission) {
+		t.Fatalf("platform wake during the drain: %v", err)
+	}
+}

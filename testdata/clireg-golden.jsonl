@@ -12,6 +12,7 @@
 {"case":"__cgprobe | skipped","skipped":"the cgroup shim, dispatched before main"}
 {"case":"__demo-snapshot | skipped","skipped":"plumbing"}
 {"case":"__drain-call | skipped","skipped":"plumbing"}
+{"case":"__ingress-drain | skipped","skipped":"plumbing"}
 {"case":"__registry-child | skipped","skipped":"plumbing"}
 {"case":"__rootfs-check-prepare | skipped","skipped":"plumbing"}
 {"case":"__rootfs-check-probe | skipped","skipped":"plumbing"}

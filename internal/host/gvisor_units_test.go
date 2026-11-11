@@ -80,6 +80,7 @@ Description=carlos gVisor demo instance %I
 BindsTo=carlos-edge.service
 Requires=data-instances.mount run-carlos-instances.mount run-carlos-logs.mount
 After=carlos-edge.service data-instances.mount run-carlos-instances.mount run-carlos-logs.mount
+Before=carlos-edge-drain.service
 [Service]
 Type=exec
 User=root

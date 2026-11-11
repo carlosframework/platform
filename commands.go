@@ -80,6 +80,9 @@ func buildCommandRoot() *clireg.Node {
 		// The drain verbs' agent call, run as the agent's user
 		// (internal/host/hadrain_call.go): plumbing, never typed.
 		plumbing("__drain-call", runDrainCallTop),
+		// The ingress drain unit's ExecStop, run as the agent's user
+		// (internal/host/hadrain_call.go, W6 spec §5.2): exits 0 always.
+		plumbing("__ingress-drain", runIngressDrainTop),
 		noHint(plumbing("__registry-child", runRegistryChildTop)),
 		// carlos ship --check's health probe, run inside the web container
 		// (ship_check_probe.go): plumbing, not a command anyone types.
@@ -231,6 +234,10 @@ func runDemoSnapshot(args []string) {
 
 func runDrainCallTop(args []string) {
 	os.Exit(host.RunDrainCall(args, os.Stdout))
+}
+
+func runIngressDrainTop(args []string) {
+	os.Exit(host.RunIngressDrain(args, os.Stdout))
 }
 
 func runRegistryChildTop(args []string) {

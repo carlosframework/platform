@@ -45,6 +45,7 @@ var expectedUnits = []string{
 	"carlos-demo-build@.service",
 	"carlos-demo-builds.slice",
 	"carlos-demo-snapshot@.service",
+	"carlos-edge-drain.service",
 	"carlos-edge.service",
 	"carlos-hibernate-verify.service",
 	"carlos-hibernate-verify.timer",
@@ -1380,7 +1381,7 @@ func TestSystemUnitsAreShapedLikeTheStageRelay(t *testing.T) {
 		}
 	}
 	u := read("carlos-system-update.service")
-	for _, want := range []string{"Type=oneshot", "StartLimitIntervalSec=0", "TimeoutStartSec=15min", "OnFailure=carlos-system-recover.service",
+	for _, want := range []string{"Type=oneshot", "StartLimitIntervalSec=0", "TimeoutStartSec=20min", "OnFailure=carlos-system-recover.service",
 		"EnvironmentFile=-/etc/carlos/host.env", "system apply", "carlos.prev", "MemoryMax=256M",
 		"floor.min-release", "carlos.prev.allowed", floorGateCall, "seeds-floor.min-release", "carlos.prev.seeds-allowed", seedsFloorGateCall} {
 		if !strings.Contains(u, want) {
@@ -1396,7 +1397,7 @@ func TestSystemUnitsAreShapedLikeTheStageRelay(t *testing.T) {
 		}
 	}
 	r := read("carlos-system-recover.service")
-	for _, want := range []string{"Type=oneshot", "Before=carlos-edge.service", "WantedBy=multi-user.target", "TimeoutStartSec=10min", "system apply --recover", "carlos.prev",
+	for _, want := range []string{"Type=oneshot", "Before=carlos-edge.service", "WantedBy=multi-user.target", "TimeoutStartSec=13min", "system apply --recover", "carlos.prev",
 		"floor.min-release", "carlos.prev.allowed", floorGateCall, "seeds-floor.min-release", "carlos.prev.seeds-allowed", seedsFloorGateCall} {
 		if !strings.Contains(r, want) {
 			t.Errorf("recover unit lacks %q", want)

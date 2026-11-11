@@ -43,6 +43,10 @@ const (
 	CondEdge       = "edge"
 	CondActivator  = "activator"
 	CondRefresh    = "refresh"
+	// CondIngressDrain is the W6 ingress drain (fixed-edge ingress drain
+	// spec §4.2 step 1): the box fails its health check on purpose so the
+	// load balancer stops sending it new flows, while it keeps serving.
+	CondIngressDrain = "ingress-drain"
 )
 
 // State is one box's liveness facts. The zero value is a box that has
@@ -54,6 +58,7 @@ type State struct {
 	certs     atomic.Bool
 	edgeBeat  atomic.Int64 // unix nanoseconds; 0 is never
 	refreshed atomic.Int64 // unix nanoseconds; 0 is never
+	draining  atomic.Bool  // the ingress drain is on; false in the zero value
 
 	mu        sync.RWMutex
 	activator func() time.Time
@@ -114,6 +119,16 @@ func (s *State) RefreshAttempted(t time.Time) {
 	}
 }
 
+// SetIngressDrain turns the ingress drain's condition on or off. While it
+// is on the health check answers 503 and nothing else about the box
+// changes: the drain wants the load balancer to withdraw the box, not the
+// box to stop serving.
+func (s *State) SetIngressDrain(on bool) {
+	if s != nil {
+		s.draining.Store(on)
+	}
+}
+
 // SetActivator gives the state the activator's own beat: the time its
 // sweeper last finished a sweep. nil means there is no activator, which
 // fails the activator condition.
@@ -150,7 +165,7 @@ func stamp(n int64) time.Time {
 
 // Failing lists the conditions that do not hold at now, in the order of
 // the Cond names. An empty list is a healthy box. A nil *State fails
-// every condition.
+// every condition except the ingress drain, which only a drain turns on.
 func (s *State) Failing(now time.Time) []string {
 	if s == nil {
 		return []string{CondHosting, CondForwarding, CondCerts, CondEdge, CondActivator, CondRefresh}
@@ -173,6 +188,9 @@ func (s *State) Failing(now time.Time) []string {
 	}
 	if !within(stamp(s.refreshed.Load()), now, RefreshWindow) {
 		out = append(out, CondRefresh)
+	}
+	if s.draining.Load() {
+		out = append(out, CondIngressDrain)
 	}
 	return out
 }

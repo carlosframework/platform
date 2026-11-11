@@ -523,3 +523,116 @@ func TestDemoAPIOriginPair(t *testing.T) {
 		}
 	}
 }
+
+// The W6 ingress drain's target groups (fixed-edge ingress drain spec
+// §4.1): a fixed box attached to an NLB names them in
+// CARLOS_INGRESS_TARGET_GROUPS. Seed and Fetch carry the value through;
+// a value that is not a list of target group ARNs is refused by write and
+// by seed alike, never carried to a box.
+const (
+	ingressTG80  = "arn:aws:elasticloadbalancing:eu-west-1:123456789012:targetgroup/shop-80/0123456789abcdef"
+	ingressTG443 = "arn:aws:elasticloadbalancing:eu-west-1:123456789012:targetgroup/shop-443/fedcba9876543210"
+)
+
+func TestIngressTargetGroupsHostEnv(t *testing.T) {
+	const key = "CARLOS_INGRESS_TARGET_GROUPS"
+	if !Allowed(key) {
+		t.Fatalf("%s is not in the host.env allowlist", key)
+	}
+	for _, value := range []string{"", ingressTG80, ingressTG80 + "," + ingressTG443} {
+		env := today()
+		if value != "" {
+			env[key] = value
+		}
+		p := &fakeParams{vals: map[string]string{}}
+		if _, err := Seed(t.Context(), p, "shop", "ie", env); err != nil {
+			t.Fatalf("seed %q: %v", value, err)
+		}
+		if value != "" && p.vals["/carlos/shop/ie/"+key] != value {
+			t.Fatalf("seed %q put it %v", value, p.vals)
+		}
+		body, err := Fetch(t.Context(), p, "shop", "ie")
+		if err != nil {
+			t.Fatalf("fetch %q: %v", value, err)
+		}
+		got, err := Parse(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got[key] != value {
+			t.Errorf("round trip of %q gave %q", value, got[key])
+		}
+	}
+}
+
+func TestIngressTargetGroupsRefusedWhenNotTargetGroupARNs(t *testing.T) {
+	const key = "CARLOS_INGRESS_TARGET_GROUPS"
+	otherAccount := strings.Replace(ingressTG443, "123456789012", "210987654321", 1)
+	otherRegion := strings.Replace(ingressTG443, "eu-west-1", "eu-west-2", 1)
+	for name, value := range map[string]string{
+		"notAnARN":       "shop-80",
+		"notELB":         "arn:aws:sns:eu-west-1:123456789012:carlos-alerts",
+		"loadBalancer":   "arn:aws:elasticloadbalancing:eu-west-1:123456789012:loadbalancer/net/shop/0123456789abcdef",
+		"emptyEntry":     ingressTG80 + ",",
+		"repeated":       ingressTG80 + "," + ingressTG80,
+		"twoAccounts":    ingressTG80 + "," + otherAccount,
+		"twoRegions":     ingressTG80 + "," + otherRegion,
+		"onlyASeparator": ",",
+		// A malformed account or region agrees with itself, so it must be
+		// refused on its own form, not only by comparing entries.
+		"accountNotDigits":  strings.Replace(ingressTG80, "123456789012", "abc", 1),
+		"accountTooShort":   strings.Replace(ingressTG80, "123456789012", "12345678901", 1),
+		"regionMalformed":   strings.Replace(ingressTG80, "eu-west-1", "EU_WEST", 1),
+		"regionEmpty":       strings.Replace(ingressTG80, "eu-west-1", "", 1),
+		"bothMalformedPair": strings.Replace(strings.Replace(ingressTG80, "123456789012", "x", 1), "eu-west-1", "y", 1) + "," + strings.Replace(strings.Replace(ingressTG443, "123456789012", "x", 1), "eu-west-1", "y", 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := today()
+			env[key] = value
+			p := &fakeParams{vals: map[string]string{}}
+			if _, err := Seed(t.Context(), p, "shop", "ie", env); !errors.Is(err, ErrValue) {
+				t.Fatalf("seed: %v, want ErrValue", err)
+			}
+			if len(p.sets) != 0 {
+				t.Fatalf("seed wrote %v before refusing", p.sets)
+			}
+			shared, regional := Split(env)
+			if got, err := Assemble(shared, regional); !errors.Is(err, ErrValue) || got != nil {
+				t.Fatalf("assemble: %v, want ErrValue", err)
+			}
+		})
+	}
+}
+
+// A group box's host.env knows its account and AWS region (GroupConfig),
+// so the names are checked against them as the drain would. Group members
+// never arm the ingress drain (spec §4.1), but a value seeded from a fixed
+// box's file must still be one the drain could read.
+func TestIngressTargetGroupsInAGroupBoxHostEnv(t *testing.T) {
+	const key = "CARLOS_INGRESS_TARGET_GROUPS"
+	for name, c := range map[string]struct {
+		value string
+		valid bool
+	}{
+		"absent":        {"", true},
+		"own":           {ingressTG80 + "," + ingressTG443, true},
+		"otherAccount":  {strings.Replace(ingressTG80, "123456789012", "210987654321", 1), false},
+		"otherRegion":   {strings.Replace(ingressTG80, "eu-west-1", "eu-west-2", 1), false},
+		"notTargetGrps": {"shop-80", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			gc, env := groupEnvFixture()
+			if c.value != "" {
+				env[key] = c.value
+			}
+			got, err := AssembleGroup(nil, env, gc, "queue")
+			if c.valid {
+				if err != nil || got[key] != c.value {
+					t.Fatalf("valid %q: %v", c.value, err)
+				}
+			} else if !errors.Is(err, ErrValue) || got != nil {
+				t.Fatalf("invalid %q: %v, want ErrValue", c.value, err)
+			}
+		})
+	}
+}

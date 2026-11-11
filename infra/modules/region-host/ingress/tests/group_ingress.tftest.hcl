@@ -102,6 +102,24 @@ run "nlb_contract" {
   }
 }
 
+# W6 ingress drain (fixed-edge ingress drain spec §8): a target that turns
+# unhealthy keeps its open connections for 180 s instead of being reset, so
+# a box draining itself out of the load balancer finishes the requests it
+# has. The interval outlasts the whole drain (90 s cap, 10 s settle, 30 s
+# connection wait), and the drain reads both attributes back before it
+# trusts a withdrawal.
+run "unhealthy_targets_keep_their_connections" {
+  command = plan
+  assert {
+    condition = alltrue([for key, tg in aws_lb_target_group.target :
+      length(tg.target_health_state) == 1 &&
+      tg.target_health_state[0].enable_unhealthy_connection_termination == false &&
+      tg.target_health_state[0].unhealthy_draining_interval == 180
+    ]) && toset(keys(aws_lb_target_group.target)) == toset(["80", "443"])
+    error_message = "both target groups must keep an unhealthy target's connections for 180 s"
+  }
+}
+
 run "target_security" {
   command = plan
   assert {

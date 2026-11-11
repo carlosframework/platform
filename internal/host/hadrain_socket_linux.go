@@ -35,7 +35,7 @@ type drainPeerKey struct{}
 
 // serveHADrainSocket serves d on path until ctx ends. Errors are logged:
 // a box without the socket cannot be drained, and the verb says so.
-func serveHADrainSocket(ctx context.Context, path string, d *drainDriver) {
+func serveHADrainSocket(ctx context.Context, path string, d drainSocketServer) {
 	if err := serveHADrain(ctx, path, d.handler()); err != nil && ctx.Err() == nil {
 		log.Printf("agent: drain socket %s: %v", path, err)
 	}

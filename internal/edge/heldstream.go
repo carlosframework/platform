@@ -239,13 +239,18 @@ func (s *heldSet) wake(host string) {
 }
 
 // closeHost closes every stream held for host: this edge no longer manages
-// it (reload).
-func (s *heldSet) closeHost(host string) {
+// it (reload). It returns how many it closed that were not closing yet.
+func (s *heldSet) closeHost(host string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	n := 0
 	for st := range s.byHost[host] {
-		st.closeOnce.Do(func() { close(st.closeC) })
+		st.closeOnce.Do(func() {
+			close(st.closeC)
+			n++
+		})
 	}
+	return n
 }
 
 // hosts lists the hosts with at least one held stream.

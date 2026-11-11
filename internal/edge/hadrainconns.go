@@ -79,10 +79,16 @@ type connDrain struct {
 	draining atomic.Bool
 	mu       sync.Mutex
 	// barrier: closed under mu by DrainConnections; a request arriving
-	// after it is refused, never counted or forwarded.
+	// after it is refused, never counted or forwarded. It also marks
+	// §25's drain as on until EndConnectionDrain, for the guard.
 	barrier bool
+	// ingress: the fixed box's ingress drain is on (W6, ingressdrain.go).
+	// Set once under mu and never cleared: the stop it is for follows.
+	ingress bool
 	next    uint64
-	active  map[uint64]trackedRequest
+	// ended counts the requests that have finished, for step 3's report.
+	ended  uint64
+	active map[uint64]trackedRequest
 	// changed is closed and replaced whenever a request ends.
 	changed chan struct{}
 	servers []*http.Server
@@ -130,6 +136,7 @@ func (d *connDrain) track(w http.ResponseWriter, r *http.Request) (*http.Request
 	return r.WithContext(ctx), func() {
 		d.mu.Lock()
 		delete(d.active, id)
+		d.ended++
 		if d.changed != nil {
 			close(d.changed)
 			d.changed = nil
@@ -178,6 +185,20 @@ func (d *connDrain) waitIdle(done <-chan struct{}) bool {
 	}
 }
 
+// cut ends every request still in flight: its context is cancelled and
+// its connection closed (a hijacked one included). It returns how many.
+func (d *connDrain) cut() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, t := range d.active {
+		t.cancel()
+		if t.conn != nil {
+			_ = t.conn.Close()
+		}
+	}
+	return len(d.active)
+}
+
 // ErrDrainNotIdle is a connection drain that could not establish zero
 // requests in flight: handlers still running after their contexts were
 // cancelled and their connections closed.
@@ -199,32 +220,30 @@ var ErrDrainNotIdle = errors.New("connection drain: requests are still in flight
 //     the drain fails with ErrDrainNotIdle.
 //
 // On success nothing is in flight and nothing new is admitted until
-// EndConnectionDrain.
+// EndConnectionDrain. It refuses with ErrIngressDrainOn, changing nothing,
+// while the ingress drain is on (W6 §4.3).
 func (e *Edge) DrainConnections(ctx context.Context, bound time.Duration) (int, error) {
 	d := &e.conns
 	d.mu.Lock()
+	if d.ingress {
+		d.mu.Unlock()
+		return 0, ErrIngressDrainOn
+	}
+	// Under mu, as EndConnectionDrain's transition is: a cancellation
+	// cannot interleave with it.
 	d.barrier = true
-	srvs := append([]*http.Server(nil), d.servers...)
-	d.mu.Unlock()
 	d.draining.Store(true)
-	for _, s := range srvs {
+	for _, s := range d.servers {
 		s.SetKeepAlivesEnabled(false)
 	}
+	d.mu.Unlock()
 	e.closeAllHeld()
 	wctx, wcancel := context.WithTimeout(ctx, bound)
 	defer wcancel()
 	if d.waitIdle(wctx.Done()) {
 		return 0, nil
 	}
-	d.mu.Lock()
-	n := len(d.active)
-	for _, t := range d.active {
-		t.cancel()
-		if t.conn != nil {
-			_ = t.conn.Close()
-		}
-	}
-	d.mu.Unlock()
+	n := d.cut()
 	jctx, jcancel := context.WithTimeout(context.Background(), drainJoinBound)
 	defer jcancel()
 	if !d.waitIdle(jctx.Done()) {
@@ -235,18 +254,33 @@ func (e *Edge) DrainConnections(ctx context.Context, bound time.Duration) (int, 
 
 // EndConnectionDrain undoes DrainConnections (drain --cancel): the barrier
 // opens, keep-alives come back and responses no longer close their
-// connections.
+// connections. While the ingress drain is on it does nothing: the
+// guard refused DrainConnections, so there is nothing of §25's to undo,
+// and Connection: close and the servers belong to the ingress drain.
 func (e *Edge) EndConnectionDrain() {
 	d := &e.conns
 	d.mu.Lock()
+	if d.ingress {
+		d.mu.Unlock()
+		return
+	}
+	// The whole transition happens under mu, so an ingress drain cannot
+	// start between the barrier opening and Connection: close turning
+	// off, and then have its Connection: close undone.
 	d.barrier = false
-	srvs := append([]*http.Server(nil), d.servers...)
-	d.mu.Unlock()
+	if endConnectionDrainGap != nil {
+		endConnectionDrainGap()
+	}
 	d.draining.Store(false)
-	for _, s := range srvs {
+	for _, s := range d.servers {
 		s.SetKeepAlivesEnabled(true)
 	}
+	d.mu.Unlock()
 }
+
+// endConnectionDrainGap is a test seam inside EndConnectionDrain's
+// transition.
+var endConnectionDrainGap func()
 
 // InFlight is the requests ServeHTTP is serving now.
 func (e *Edge) InFlight() int {
@@ -266,12 +300,14 @@ func (e *Edge) CloseHeldHost(host string) {
 }
 
 // closeAllHeld closes every edge-held stream on this edge the same way
-// (§25.4 step 4).
-func (e *Edge) closeAllHeld() {
+// (§25.4 step 4), and returns how many it closed.
+func (e *Edge) closeAllHeld() int {
 	if e.held == nil {
-		return
+		return 0
 	}
+	n := 0
 	for _, h := range e.held.hosts() {
-		e.held.closeHost(h)
+		n += e.held.closeHost(h)
 	}
+	return n
 }

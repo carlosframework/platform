@@ -71,6 +71,11 @@ func init() {
 // This payload uses the agent entry and shutdown code, including its generation
 // arming checks. The cold placement payload normally composes a smaller service.
 func terminateRootAgent(t *testing.T) {
+	// The W6 ingress drain witness runs this same agent with a fake target
+	// health reader in place of the AWS adapter (the runner has no NLB).
+	if os.Getenv(ingressRootFakeEnv) == "1" {
+		ingressRootArmFake()
+	}
 	store := release.NewDirStore(os.Getenv("CARLOS_DEPLOYMENT_DIR"))
 	t.Setenv("CARLOS_DEPLOYMENT_BUCKET", "")
 	t.Setenv("CARLOS_S3_ENDPOINT", os.Getenv("COLD_ROOT_DATA_ENDPOINT"))

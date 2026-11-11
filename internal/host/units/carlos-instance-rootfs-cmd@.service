@@ -14,6 +14,8 @@ Description=carlos rootfs instance %I (cmd)
 BindsTo=carlos-edge.service
 Requires=data-instances.mount run-carlos-instances.mount run-carlos-logs.mount
 After=carlos-edge.service data-instances.mount run-carlos-instances.mount run-carlos-logs.mount
+# Stops only after the ingress drain's stop has finished (W6 spec §5.2).
+Before=carlos-edge-drain.service
 
 [Service]
 Type=oneshot

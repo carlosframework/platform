@@ -583,6 +583,7 @@ Keep `internal/lbhealth`, with its six conditions (`internal/lbhealth/lbhealth.g
   - the hook's timeout is the measured boot time plus a margin, starting at 15 minutes, and abandons a box that never completes it;
   - the health-check grace is 60 s, which covers the target group's first two checks.
 - **Not added:** S3 reachability (S2 §6).
+- **Fixed boxes leaving on purpose:** a seventh condition, `ingress-drain`, fails the answer while a fixed box drains itself out of its target groups before a planned stop. See the W6 spec, `docs/superpowers/specs/2026-11-10-fixed-edge-ingress-drain-design.md`.
 
 ## 11. Placement inputs, capacity and create refusals
 
@@ -604,7 +605,7 @@ Today the module makes one `aws_instance` and one `aws_eip` (`main.tf:536-587`).
 - **A Network Load Balancer, with its own security group** (astra-2.6), admitting 80 and 443 from anywhere.
   - One subnet mapping per group zone. Zone A carries the region's existing EIP, as a standalone `aws_eip` with `prevent_destroy`; other zones get new, unpublished EIPs.
   - Cross-zone on; TCP 80 and 443; instance targets, so the client IP is kept.
-  - Deregistration delay 30 s. Health checks are HTTP on 80 at `/.carlos/lb-health`, every 10 s, 2 healthy and 2 unhealthy.
+  - Deregistration delay 30 s. Health checks are HTTP on 80 at `/.carlos/lb-health`, every 10 s, 2 healthy and 2 unhealthy. Unhealthy targets keep their open connections: `target_health_state` has `enable_unhealthy_connection_termination = false` and `unhealthy_draining_interval = 180` (W6 spec §8).
 - **The target security group** admits:
   - 80 and 443 from the NLB's security group, for both traffic and health checks;
   - 443 from anywhere, as today (`main.tf:97-107`), because cross-region backhaul dials each box's public address on 443 (`internal/edge/edge.go:3056`) from changing addresses. That path is hop-signed;
@@ -617,7 +618,7 @@ Today the module makes one `aws_instance` and one `aws_eip` (`main.tf:536-587`).
 
 ### 12.2 IAM
 
-- **Box role:** SSM reads on `/carlos/<deployment>/<region>/*` and `/shared/*`, with `kms:Decrypt` under the `ViaService` and `PARAMETER_ARN` conditions; the existing SSM Deny; an explicit HA statement for `ec2:DescribeInstances`; and `autoscaling:CompleteLifecycleAction` on its own group's ARN only. No other Auto Scaling, ELB or EC2 write right.
+- **Box role:** SSM reads on `/carlos/<deployment>/<region>/*` and `/shared/*`, with `kms:Decrypt` under the `ViaService` and `PARAMETER_ARN` conditions; the existing SSM Deny; an explicit HA statement for `ec2:DescribeInstances`; and `autoscaling:CompleteLifecycleAction` on its own group's ARN only. A fixed box attached to target groups (`ingress_target_group_arns` set) also gets the read-only `elasticloadbalancing:DescribeTargetHealth` and `elasticloadbalancing:DescribeTargetGroupAttributes` on `*` for its ingress drain (W6 spec §8). No other Auto Scaling, ELB or EC2 write right.
 - **Console:** nothing new. **Operator seeding:** `ssm:PutParameter` and the KMS actions (S2 §5 step 2).
 
 ### 12.3 Boot
@@ -1070,7 +1071,7 @@ Nothing on main drains a member: role `drain` is a value that group boxes treat 
 ### 25.2 The model
 
 A planned replacement of member A is one operator transaction, in this order:
-1. **Out of the load balancer.** A enters Standby, so the NLB sends it no new client flows (§25.6).
+1. **Out of the load balancer.** A enters Standby, so the NLB sends it no new client flows (§25.6). A fixed box cannot enter Standby; its counterpart is the W6 ingress drain (`docs/superpowers/specs/2026-11-10-fixed-edge-ingress-drain-design.md`).
 2. **Withdraw and quiesce.** A stops being a placement choice, every live box acknowledges that, and A settles every acquire already under way (§25.4 steps 1-2).
 3. **Move the leases.** A moves each awake host to a successor, and holds the requests that reach it for that host while it moves (§25.4 step 3, §25.5).
 4. **Drain the connections.** A finishes the requests it is still forwarding, and closes keep-alive connections and long streams in an orderly way (§25.4 step 4).

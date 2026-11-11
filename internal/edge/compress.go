@@ -208,10 +208,20 @@ func (g *gzipWriter) Header() http.Header { return g.hdr }
 // Wholesale, not a merge: a handler that DELETED a header between blocks (the
 // shape the purge-on-103 test exercises) must see that deletion reach the
 // client, which a merge would silently undo.
+//
+// The one exception is Connection, which the edge itself sets on the real
+// writer before the handler runs (conns.track: the ingress drain's and
+// §25's Connection: close) and which no handler above ever saw in hdr. It
+// survives unless the private map sets its own; wiping it would serve a
+// drain's responses on a kept-alive connection.
 func (g *gzipWriter) syncHeader() {
 	down := g.ResponseWriter.Header()
+	conn, keep := down["Connection"]
 	for k := range down {
 		delete(down, k)
+	}
+	if _, own := g.hdr["Connection"]; keep && !own {
+		down["Connection"] = conn
 	}
 	for k, v := range g.hdr {
 		down[k] = v

@@ -43,6 +43,11 @@ output "vpc_cidr" {
   value       = data.aws_vpc.host.cidr_block
 }
 
+output "ingress_target_groups" {
+  description = "The value for a fixed box's CARLOS_INGRESS_TARGET_GROUPS: ingress_target_group_arns, comma-separated. Add it to the box's host-env only after this module's role and the target group attributes are applied and checked with aws elbv2 describe-target-group-attributes. Null when ingress_target_group_arns is empty, and in group mode."
+  value       = var.mode == "fixed" && length(var.ingress_target_group_arns) > 0 ? join(",", var.ingress_target_group_arns) : null
+}
+
 output "termination_queue_url" {
   description = "The queue that receives this region's EC2 terminated events."
   value       = aws_sqs_queue.terminations.id

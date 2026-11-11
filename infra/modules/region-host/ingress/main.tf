@@ -113,6 +113,16 @@ resource "aws_lb_target_group" "target" {
     unhealthy_threshold = 2
     matcher             = "200"
   }
+  # W6 ingress drain (fixed-edge ingress drain spec §8): an unhealthy target
+  # keeps its open connections, refusing new ones, for 180 s instead of
+  # being reset at the unhealthy mark. A box draining itself out fails its
+  # health check on purpose and still has requests in flight; 180 s covers
+  # the drain's 90 s cap, 10 s settle and 30 s connection wait with 50 s to
+  # spare. The interval can be set only with termination off.
+  target_health_state {
+    enable_unhealthy_connection_termination = false
+    unhealthy_draining_interval             = 180
+  }
 }
 
 resource "aws_lb_listener" "tcp" {

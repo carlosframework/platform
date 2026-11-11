@@ -123,7 +123,7 @@ func TestExecSandboxFloorNoMutation(t *testing.T) {
 			}
 			before, _ := os.ReadFile(systemBinaryPath(f.a.optDir))
 			calls := len(f.calls)
-			if _, err := f.a.restoreFiles(context.Background(), &systemJournal{}); err == nil {
+			if _, err := f.a.restoreFiles(context.Background(), &systemJournal{}, false); err == nil {
 				t.Fatal("restore allowed")
 			}
 			after, _ := os.ReadFile(systemBinaryPath(f.a.optDir))

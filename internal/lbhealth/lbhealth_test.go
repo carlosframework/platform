@@ -131,3 +131,36 @@ func TestNilStateIgnoresUpdates(t *testing.T) {
 		t.Fatal("nil state hosting")
 	}
 }
+
+// The ingress drain (W6 §4.2 step 1) fails the answer on its own, is
+// listed after the six earlier conditions, and is off in the zero value.
+// A nil state still lists exactly the six: a nil state is not draining.
+func TestIngressDrainCondition(t *testing.T) {
+	s := healthy()
+	s.SetIngressDrain(true)
+	if got := s.Failing(t0); !reflect.DeepEqual(got, []string{CondIngressDrain}) {
+		t.Fatalf("draining healthy box fails %v", got)
+	}
+	w := httptest.NewRecorder()
+	Serve(w, httptest.NewRequest(http.MethodGet, Path, nil), s, t0)
+	if w.Code != http.StatusServiceUnavailable || w.Body.String() != "unavailable: ingress-drain\n" {
+		t.Fatalf("draining GET: %d %q", w.Code, w.Body.String())
+	}
+	s.SetIngressDrain(false)
+	if got := s.Failing(t0); len(got) != 0 {
+		t.Fatalf("drain cleared, still fails %v", got)
+	}
+
+	z := &State{}
+	z.SetIngressDrain(true)
+	want := []string{CondHosting, CondForwarding, CondCerts, CondEdge, CondActivator, CondRefresh, CondIngressDrain}
+	if got := z.Failing(t0); !reflect.DeepEqual(got, want) {
+		t.Fatalf("zero state draining fails %v, want %v", got, want)
+	}
+
+	var nilState *State
+	nilState.SetIngressDrain(true)
+	if got := nilState.Failing(t0); !reflect.DeepEqual(got, want[:6]) {
+		t.Fatalf("nil state fails %v", got)
+	}
+}

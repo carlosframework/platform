@@ -171,7 +171,14 @@ var enabledUnits = []string{"carlos-edge.service", relayUnitName, "carlos-adopt.
 	"data-instances.mount", "run-carlos-instances.mount", "run-carlos-logs.mount",
 	// The root instance-control channel (design §5.2); socket-activated, so
 	// only the socket is enabled and started.
-	"carlos-instance-control.socket"}
+	"carlos-instance-control.socket",
+	// The ingress drain (W6 spec §5.2). Enabled, never started here: its
+	// BindsTo= would start the edge with it. The edge starts it (Upholds=).
+	ingressDrainUnit}
+
+// ingressDrainUnit runs the ingress drain in its stop, before every tenant
+// unit's stop and the edge's (W6 spec §5.2).
+const ingressDrainUnit = "carlos-edge-drain.service"
 
 // inertUnits are installed everywhere and deliberately never armed by
 // bootstrap or by a self-update apply: restore-verify until an operator

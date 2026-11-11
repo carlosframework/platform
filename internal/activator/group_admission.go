@@ -13,6 +13,9 @@ func (a *Service) TenantAdmissionExempt(rt registry.Route) bool {
 	return a.TenantExempt != nil && a.TenantExempt(rt)
 }
 func (a *Service) tenantStartRefusal(rt registry.Route) error {
+	if a.TenantStartsClosed != nil && a.TenantStartsClosed() {
+		return ErrTenantAdmission
+	}
 	if a.TenantAdmissionExempt(rt) {
 		return nil
 	}

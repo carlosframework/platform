@@ -1959,7 +1959,7 @@ func TestHeldParticipantRefusesEveryDowngrade(t *testing.T) {
 				f.holdRow("app.example.com")
 			}
 			j = f.brokenBox("v0.32.0", "v0.31.0", "v0.31.0")
-			_, err := f.a.restoreFiles(context.Background(), &j)
+			_, err := f.a.restoreFiles(context.Background(), &j, false)
 			if held && (err == nil || !strings.Contains(err.Error(), downgrade) || f.onDisk() != "v0.32.0") {
 				t.Fatalf("held restore: err %v, on disk %q", err, f.onDisk())
 			}
@@ -2022,7 +2022,7 @@ func TestFloorIsDormantWithoutTheObject(t *testing.T) {
 	f.holdRow("app.example.com")
 	opened = counting(f)
 	j = f.brokenBox("v0.32.0", "v0.31.0", "")
-	if _, err := f.a.restoreFiles(context.Background(), &j); err != nil || f.onDisk() != "v0.31.0" {
+	if _, err := f.a.restoreFiles(context.Background(), &j, false); err != nil || f.onDisk() != "v0.31.0" {
 		t.Fatalf("restore: err %v, on disk %q", err, f.onDisk())
 	}
 	if *opened != 0 {
@@ -2033,7 +2033,7 @@ func TestFloorIsDormantWithoutTheObject(t *testing.T) {
 	f, _ = floorFixture(t, "v0.32.0", "v0.33.0")
 	armLocalFloor(t, f.a.dataDir, "v0.30.0")
 	j = f.brokenBox("v0.32.0", "v0.29.0", "v0.29.0")
-	if _, err := f.a.restoreFiles(context.Background(), &j); err == nil || !strings.Contains(err.Error(), "moves protocol floor: v0.29.0 is below v0.30.0") {
+	if _, err := f.a.restoreFiles(context.Background(), &j, false); err == nil || !strings.Contains(err.Error(), "moves protocol floor: v0.29.0 is below v0.30.0") {
 		t.Fatalf("armed restore with the switch off: err %v", err)
 	}
 	if f.onDisk() != "v0.32.0" {
@@ -2148,7 +2148,7 @@ func TestRestoreWaitsForTheFloorLock(t *testing.T) {
 	})
 	<-held
 	done := make(chan error, 1)
-	go func() { _, err := f.a.restoreFiles(context.Background(), &j); done <- err }()
+	go func() { _, err := f.a.restoreFiles(context.Background(), &j, false); done <- err }()
 	time.Sleep(300 * time.Millisecond)
 	// The bytes, not f.onDisk: the fake ops are the restore's while it runs.
 	if b, _ := os.ReadFile(systemBinaryPath(f.a.optDir)); !strings.Contains(string(b), "v0.32.0") {
@@ -2338,7 +2338,7 @@ func TestRefusedRestoreLeavesTheRootPassesAsTheyWere(t *testing.T) {
 		}
 		return out, err
 	}
-	_, err := f.a.restoreFiles(context.Background(), &j)
+	_, err := f.a.restoreFiles(context.Background(), &j, false)
 	if err == nil || !strings.Contains(err.Error(), "moves protocol floor: v0.31.0 is below v0.33.0") {
 		t.Fatalf("err = %v", err)
 	}
@@ -2590,7 +2590,7 @@ func TestRefusedRestoreWhoseRearmFailsIsRetriedFirst(t *testing.T) {
 		}
 		return out, err
 	}
-	if _, err := f.a.restoreFiles(context.Background(), &j); err == nil || !strings.Contains(err.Error(), "could not be started again") {
+	if _, err := f.a.restoreFiles(context.Background(), &j, false); err == nil || !strings.Contains(err.Error(), "could not be started again") {
 		t.Fatalf("err = %v", err)
 	}
 	var p rearmPending

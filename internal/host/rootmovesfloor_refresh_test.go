@@ -108,7 +108,7 @@ func TestPlan14RootFloorRecoveryOffline(t *testing.T) {
 			if entry == "recover" {
 				_, err = f.a.recoverIfNeeded(t.Context())
 			} else {
-				_, err = f.a.restoreFiles(t.Context(), &j)
+				_, err = f.a.restoreFiles(t.Context(), &j, false)
 			}
 			if err == nil || reads != 0 {
 				t.Fatalf("recovery used network or accepted missing signed identity: reads=%d err=%v", reads, err)

@@ -15,7 +15,7 @@ import (
 // execDrainCall is the production drainCaller: one child, run as the
 // agent's user, per call (hadrain_call.go).
 func execDrainCall(ctx context.Context, op, txn string, peers []string) (drainCallResult, error) {
-	if !drainCallOp(op) || (peers != nil && !validDrainPeers(peers)) {
+	if !drainCallOp(op) || (peers != nil && (!validDrainPeers(peers) || (op != "withdraw" && op != "move"))) {
 		return drainCallResult{}, errGroupMaintenance
 	}
 	cmd, err := drainCallExec(op, txn, peers)
@@ -97,5 +97,20 @@ func RunDrainCall(args []string, out io.Writer) int {
 		fmt.Fprintf(os.Stderr, "drain call: %v\n", err)
 		return 1
 	}
+	return 0
+}
+
+// execIngressDrain is the verbs' ask for the ingress drain (spec §5.3):
+// the drain-call child's ingress op, as the agent's user.
+func execIngressDrain(ctx context.Context) (drainCallResult, error) {
+	return execDrainCall(ctx, "ingress", "", nil)
+}
+
+// RunIngressDrain is __ingress-drain, the drain unit's ExecStop (spec
+// §5.2), before CLI dispatch. systemd runs it as the agent's user already,
+// so unlike RunDrainCall it drops nothing. It prints one line and exits 0
+// in every case.
+func RunIngressDrain(args []string, out io.Writer) int {
+	ingressDrainEntry(args, os.Geteuid(), haDrainSocketPath, out)
 	return 0
 }

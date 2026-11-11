@@ -383,6 +383,9 @@ type Edge struct {
 	// conns is the planned-handover connection drain (hadrainconns.go,
 	// region HA §25.4 step 4): every request ServeHTTP serves, counted.
 	conns connDrain
+	// plain tracks :80's requests for the fixed box's ingress drain only
+	// (ingressdrain.go); §25's connection drain never touches it.
+	plain connDrain
 	// certs is the certificate mirror newCertMirror built, which control
 	// requests choose their TLS name from (hadrain.go).
 	certs atomic.Pointer[certMirror]
@@ -4923,11 +4926,8 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 		acmeAndFallback = mirror.challengeHandler(acmeAndFallback)
 	}
 
-	// ReadHeaderTimeout guards the public front door against Slowloris-style
-	// slow-header connection exhaustion. No ReadTimeout/WriteTimeout — those
-	// would break long-lived proxied WebSockets.
-	httpSrv := &http.Server{Addr: *httpAddr, Handler: acmeAndFallback, ReadHeaderTimeout: 10 * time.Second}
-	httpsSrv := &http.Server{Addr: *httpsAddr, Handler: e, TLSConfig: tlsCfg, ReadHeaderTimeout: 10 * time.Second}
+	// :80 is tracked for the ingress drain (publicServers, ingressdrain.go).
+	httpsSrv, httpSrv := e.publicServers(e, acmeAndFallback, tlsCfg, *httpAddr, *httpsAddr)
 
 	// Bind both before serving either, on this goroutine, as ListenAndServe
 	// and ListenAndServeTLS do internally (empty flags become :http and
@@ -4953,14 +4953,14 @@ func RunWithActivatorReady(args []string, act Activator, cache *Cache, ready fun
 
 	// :80 serves the ACME HTTP-01 challenge and redirects everything else.
 	go func() {
-		if err := httpSrv.Serve(httpLn); err != nil && err != http.ErrServerClosed {
+		if err := httpSrv.Serve(httpLn); listenerFailed(err) {
 			log.Fatalf("edge: http listener %s: %v", *httpAddr, err)
 		}
 	}()
 	go func() {
 		log.Printf("edge: serving %d route(s) on %s (registry %s, acme cache %s)",
 			len(e.current()), *httpsAddr, *registryPath, *acmeCache)
-		if err := httpsSrv.ServeTLS(httpsLn, "", ""); err != nil && err != http.ErrServerClosed {
+		if err := httpsSrv.ServeTLS(httpsLn, "", ""); listenerFailed(err) {
 			log.Fatalf("edge: https listener %s: %v", *httpsAddr, err)
 		}
 	}()

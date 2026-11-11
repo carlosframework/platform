@@ -671,8 +671,12 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 			Unit: &activator.UnitBackend{OptDir: release.OptDir(), SandboxEffective: sandboxEffective, SandboxConfigErr: sandboxErr},
 		}, reg) // the registry satisfies activator.DueStore directly
 		svc.DutyStore = reg
+		// MakeQueue is nil and Getenv is os.Getenv in a production build
+		// (the queue comes from CARLOS_TERMINATION_QUEUE_URL); a rootrunner
+		// build's fixture may supply a queue and a stand-in deployment
+		// bucket name (departure_queue_rootrunner.go).
 		admissionOption = wireAgentAdmission(admission, svc, eb, func() hadeparture.Lifecycle {
-			departures, departureLife, err = armHADepartures(agentCtx, departureArm{Admitted: admission.departureAllowed, BeginWork: admission.beginDepartureWork, Getenv: os.Getenv, Registry: reg, Service: svc, Backend: eb, Confirmer: confirmer, Inventory: boxDepartureInventory, OpenStore: openDeployStore})
+			departures, departureLife, err = armHADepartures(agentCtx, departureArm{Admitted: admission.departureAllowed, BeginWork: admission.beginDepartureWork, Getenv: fixtureDepartureGetenv(), Registry: reg, Service: svc, Backend: eb, Confirmer: confirmer, Inventory: boxDepartureInventory, OpenStore: openDeployStore, MakeQueue: fixtureDepartureQueue()})
 			if err != nil {
 				log.Printf("ha_departure_init code=unavailable")
 			}
@@ -1146,8 +1150,26 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 	// tunnelLoop is handed off to its own goroutine rather than called here —
 	// calling it directly would block the front door forever.
 	var shutdownDeadline time.Time
+	// The fixed box's ingress drain (W6, ingressdrain.go). Its arming is
+	// read when a drain is asked for, so an identity IMDS answers late
+	// still arms it. The agent's own shutdown disarms its 3-minute exit.
+	ingress := newIngressDrain(func() ingressArming {
+		return ingressDrainArming(os.Getenv, admission, lease.CurrentSelf())
+	}, lbhealth.Default)
+	// Step 1 closes this box's tenant starts for good (spec §3).
+	ingress.closeStarts = admission.closeStartsForIngressDrain
+	if ingressDrainServed(os.Getenv, admission) {
+		if a := ingress.arm(); a.Answer == ingressArmed {
+			log.Printf("agent: ingress drain armed for %d target group(s)", len(a.Groups))
+		} else {
+			log.Printf("agent: ingress drain not armed yet: %s", a.Reason)
+		}
+	}
 	edgeOpts := append([]edge.RunOption{
-		edge.WithShutdownStarted(func(at time.Time) { shutdownDeadline = at.Add(agentShutdownBudget) }),
+		edge.WithShutdownStarted(func(at time.Time) {
+			shutdownDeadline = at.Add(agentShutdownBudget)
+			ingress.shutdownStarted()
+		}),
 		// Certificate issuance is a deployment-global duty, so it runs where
 		// the housekeeper runs (housekeeper.go). The gate goes DOWN into the
 		// edge as a func — this package imports internal/edge and never the
@@ -1208,6 +1230,11 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 			return w != nil && w.demoServingAllowed(rt, now)
 		}, &demoGate)
 		demoEdge.Store(e)
+		ingress.setEdge(e)
+		// The agent-user-only drain socket's routes (hadrain_socket.go):
+		// the group drain's, set below on a group member, and the ingress
+		// drain's.
+		driver := &haDrainSocket{ingress: ingress}
 		e.SetHAIngressLookup(boxHAIngress.lookup)
 		armedGroupReaders.Store(&groupReaderSource{snapshot: e.GroupReaderSnapshot})
 		// Read the current hub view on each private socket request.
@@ -1232,15 +1259,10 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 				svc.SetPeerDrainView(e.PeerDraining)
 				e.SetPeerDrainedHook(svc.DropHoldersNaming)
 				e.SetPeerUndrainedHook(svc.AllowHoldersNaming)
-				// The drain driver and its agent-user-only socket (hadrain.go),
-				// on group members only: the drain verbs are theirs.
+				// The group drain driver (hadrain.go), on group members
+				// only: the drain verbs are theirs.
 				if admission != nil && admission.group {
-					driver := newDrainDriver(svc, e, boxDrain, groupStartFence.read)
-					healthWG.Add(1)
-					go func() {
-						defer healthWG.Done()
-						serveHADrainSocket(healthCtx, haDrainSocketPath, driver)
-					}()
+					driver.group = newDrainDriver(svc, e, boxDrain, groupStartFence.read)
 				}
 				svc.SetDutyView(func(rt registry.Route) boxchoice.WakeSnapshot {
 					if rt.IsSidecar() {
@@ -1253,6 +1275,16 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 					return e.DutySnapshot(rt)
 				})
 			}
+		}
+		// The drain socket: on a group member for its drain verbs, and on a
+		// fixed box whose ingress drain is configured, for the drain unit
+		// and the root verbs (W6 §5.2).
+		if driver.group != nil || ingressDrainServed(os.Getenv, admission) {
+			healthWG.Add(1)
+			go func() {
+				defer healthWG.Done()
+				serveHADrainSocket(healthCtx, haDrainSocketPath, driver)
+			}()
 		}
 		go tunnelLoop(e)
 		// The edge owns the health probers, so its state table is only

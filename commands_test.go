@@ -17,13 +17,13 @@ func TestCommandTreeIsValid(t *testing.T) {
 }
 
 // TestTopLevelWordsUnchanged pins the words main dispatched on before the
-// tree (the switch's cases, the five __ words checked before it, and the
+// tree (the switch's cases, the six __ words checked before it, and the
 // cgroup shim's two words), written out so a word cannot appear or vanish
 // without this list changing too.
 func TestTopLevelWordsUnchanged(t *testing.T) {
 	want := []string{
 		// The __ plumbing words main.go checked before its switch.
-		"__demo-snapshot", "__drain-call", "__registry-child",
+		"__demo-snapshot", "__drain-call", "__ingress-drain", "__registry-child",
 		"__rootfs-check-probe", "__rootfs-check-prepare",
 		// cgroup.RunShimIfRequested's words.
 		"__cgexec", "__cgprobe",

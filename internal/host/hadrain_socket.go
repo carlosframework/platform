@@ -19,6 +19,16 @@ package host
 //
 // A step runs on the agent, not on the request: a caller that goes away
 // leaves it running, and asking again with the same transaction joins it.
+//
+// Those routes are a group member's only. The same socket also serves the
+// fixed box's ingress drain (W6, ingressdrain.go), on a fixed box whose
+// ingress drain is configured and on group members (which answer
+// group_member):
+//
+//	POST /v1/ingress/drain   start or join; the report
+//	GET  /v1/ingress/status  arming and the report so far
+//
+// On a fixed box the /v1/drain/* routes answer 404.
 
 import (
 	"bytes"
@@ -29,6 +39,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -52,7 +63,38 @@ type drainError struct {
 	Error string `json:"error"`
 }
 
-// handler is the socket's HTTP surface over d.
+// drainSocketServer is what serveHADrainSocket serves.
+type drainSocketServer interface {
+	handler() http.Handler
+}
+
+// haDrainSocket is the socket's whole surface: the group drain's routes
+// when group is set (a group member), 404 otherwise, and the ingress
+// drain's routes when ingress is set.
+type haDrainSocket struct {
+	group   *drainDriver
+	ingress *ingressDrain
+}
+
+func (s *haDrainSocket) handler() http.Handler {
+	group := http.NotFoundHandler()
+	if s.group != nil {
+		group = s.group.handler()
+	}
+	var ingress http.Handler
+	if s.ingress != nil {
+		ingress = s.ingress.handler()
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if ingress != nil && strings.HasPrefix(r.URL.Path, "/v1/ingress/") {
+			ingress.ServeHTTP(w, r)
+			return
+		}
+		group.ServeHTTP(w, r)
+	})
+}
+
+// handler is the socket's group drain surface over d.
 func (d *drainDriver) handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -140,6 +182,10 @@ func newDrainClient(path string) *drainClient {
 // agent holds drain state.
 var errDrainAgentDown = errors.New("the agent's drain socket is not answering")
 
+// errDrainNoRoute is a 404: an agent without the route asked for, such as
+// an older release's agent asked for the ingress drain.
+var errDrainNoRoute = errors.New("drain socket answered 404")
+
 func (c *drainClient) call(ctx context.Context, method, path string, body any, out any) error {
 	var rd io.Reader
 	if body != nil {
@@ -171,6 +217,9 @@ func (c *drainClient) call(ctx context.Context, method, path string, body any, o
 		if json.Unmarshal(b, &e) == nil && e.Error != "" {
 			return errors.New(e.Error)
 		}
+		if resp.StatusCode == http.StatusNotFound {
+			return errDrainNoRoute
+		}
 		return fmt.Errorf("drain socket answered %d", resp.StatusCode)
 	}
 	if out != nil {
@@ -193,6 +242,16 @@ func (c *drainClient) step(ctx context.Context, step, txn string, peers []string
 
 func (c *drainClient) cancel(ctx context.Context, txn string) error {
 	return c.call(ctx, http.MethodPost, "/v1/drain/cancel", drainAsk{Transaction: txn}, nil)
+}
+
+// ingressDrain asks for the fixed box's ingress drain (start or join) and
+// returns its report.
+func (c *drainClient) ingressDrain(ctx context.Context) (*ingressReport, error) {
+	var rep ingressReport
+	if err := c.call(ctx, http.MethodPost, "/v1/ingress/drain", nil, &rep); err != nil {
+		return nil, err
+	}
+	return &rep, nil
 }
 
 func (c *drainClient) status(ctx context.Context) (drainStatus, error) {

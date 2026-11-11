@@ -360,3 +360,44 @@ func TestAdmissionFlagshipMetricBytes(t *testing.T) {
 		}
 	}
 }
+
+// From step 1 of an ingress drain until the process exits, the box starts
+// no tenant unit, platform and unit routes included: their units are bound
+// to the edge, and a start job would wait behind the drain unit's stop and
+// could cancel the edge's stop (W6 final review F4). Requests that need a
+// wake get 503 with Retry-After.
+func TestIngressDrainClosesEveryStart(t *testing.T) {
+	a := newFixedAdmission(admissionEnv, admissionHealth())
+	_ = a.applyRole(boxroles.Serve, true)
+	a.observe(groupadmission.Facts{EnvLoaded: true, Reconciled: true, RolePublished: true, TerminationStarted: true})
+	a.tick(t.Context())
+	s, b := &activator.Service{}, &activator.ExecBackend{}
+	a.bind(s, b)
+	routes := []registry.Route{{Host: "shop.example.com"}, {Platform: true}, {Unit: "console.service"}, {Backing: registry.BackingUnit}}
+	if !a.startAllowed() {
+		t.Fatal("admission is not open")
+	}
+	for _, rt := range routes {
+		if !b.TenantStartAllowed(rt) {
+			t.Fatalf("%+v refused before the drain", rt)
+		}
+	}
+	if s.TenantStartsClosed == nil || s.TenantStartsClosed() {
+		t.Fatal("the service's starts are closed before the drain")
+	}
+	a.closeStartsForIngressDrain()
+	if a.startAllowed() || !s.TenantStartsClosed() {
+		t.Fatal("starts open during the drain")
+	}
+	for _, rt := range routes {
+		if b.TenantStartAllowed(rt) {
+			t.Fatalf("%+v allowed during the drain", rt)
+		}
+	}
+	// Admission itself stays open: running instances are served.
+	if !a.TenantAdmitted() {
+		t.Fatal("the drain closed admission")
+	}
+	var none *fixedAdmission
+	none.closeStartsForIngressDrain()
+}

@@ -144,7 +144,9 @@ func productionSystemApplier(channel string) *systemApplier {
 		rootMoves: rootMovesFloorIdentity, ops: productionSysOps(), openStore: openSystemStore, channel: channel,
 		optDir: release.OptDir(), dataDir: dataDir(), etcDir: "/etc", build: version.Build,
 		platform: runtime.GOOS + "-" + runtime.GOARCH, soak: systemGateSoak,
-		handRun: systemApplyHandRun(os.Getenv),
+		handRun:         systemApplyHandRun(os.Getenv),
+		askIngressDrain: execIngressDrain,
+		ingressArmed:    func() bool { return ingressDrainConfigured(os.Getenv) },
 	}
 	a.readEnvironment(os.Getenv)
 	a.floorHook = installFloorHook // decided under the apply lock, in Run
@@ -293,6 +295,67 @@ type systemApplier struct {
 	// allowed and just before the step it guards: a test's schedule hook.
 	// Nil in production.
 	beforeSwap func()
+	// askIngressDrain asks the running agent for the fixed box's ingress
+	// drain (W6 spec §5.3) through the drain-call child: execIngressDrain
+	// in production. Nil asks nothing, as a binary from before W6.
+	askIngressDrain func(ctx context.Context) (drainCallResult, error)
+	// ingressArmed is whether host.env sets this box up for the ingress
+	// drain (region HA on, target groups named): only then does the verb
+	// dry-check the guard before its ask (refusalsBeforeDrain). Nil is a
+	// box with no drain, whose refusals stay where they were.
+	ingressArmed func() bool
+}
+
+// ingressDrainConfigured is host.env's half of the drain's arming (spec
+// §4.1), as the root verb can read it: region HA on and target groups
+// named. The agent decides the rest when asked.
+func ingressDrainConfigured(getenv func(string) string) bool {
+	return regionHAEnabled(getenv) && strings.TrimSpace(getenv(ingressTargetGroupsKey)) != ""
+}
+
+// ingressDrainBeforeSwap is apply's and rollback's ask for the ingress
+// drain (W6 spec §5.3), made after the verb's refusals and preflight and
+// before its quiesce and binary swap, on a path that will restart the edge.
+// The drain unit cannot do it for them: by the time it stops, its ExecStop
+// would run the binary the verb has put in place, which may have no
+// __ingress-drain. The report is logged; nothing it says stops the verb.
+// An agent with no drain (an older release, a group member, no
+// configuration) answers at once. If the verb fails after this and never
+// restarts the edge, the agent's own 3-minute exit brings it back.
+func (a *systemApplier) ingressDrainBeforeSwap(ctx context.Context) {
+	if a.askIngressDrain == nil {
+		return
+	}
+	// The child's own bound ends the call first; this one is for a child
+	// that never answers.
+	ctx, cancel := context.WithTimeout(ctx, ingressAskBound+10*time.Second)
+	defer cancel()
+	r, err := a.askIngressDrain(ctx)
+	if err != nil {
+		a.ops.logf("system apply: ingress drain: no report: %s (continuing)", oneLine(err.Error()))
+		return
+	}
+	for _, l := range ingressCallLines(r) {
+		a.ops.logf("system apply: %s", l)
+	}
+}
+
+// refusalsBeforeDrain runs, as a dry check just before the ingress drain
+// ask, the refusals the quiesce and the activation guard can still make
+// after it: the group maintenance permit (quiesce), the root protocol
+// check on the binary to be put in place, and the activation rule (moves
+// floor and hold rule) read again now. The guard applies them again under
+// its locks; this only makes a refusal there unlikely to follow a drain.
+// rootFloorDowngradeIdle, which the guard runs only inside its ledger
+// transaction, is not repeated here.
+func (a *systemApplier) refusalsBeforeDrain(version, running, binary string) error {
+	if err := a.requireGroupMaintenance("apply", "rollback"); err != nil {
+		return err
+	}
+	if err := a.rootProtocolAllowsBinary(binary); err != nil {
+		return err
+	}
+	return a.activationRule(version, func() string { return running })
 }
 
 func (a *systemApplier) rootDir() string         { return systemRootDir(a.optDir) }
@@ -666,6 +729,19 @@ func (a *systemApplier) install(ctx context.Context, req systemRequest, p *relea
 	// The release on disk, for the activation guard at the rename: read now,
 	// because reading it runs the binary and the guard holds locks.
 	running := a.onDiskBuild(ctx)
+	// On a box set up for the drain, the activation guard's refusals as a
+	// dry check, so the drain below does not precede one of them (W6 spec
+	// §5.3). A box without it keeps its refusals at the rename.
+	if a.ingressArmed != nil && a.ingressArmed() {
+		if err := a.refusalsBeforeDrain(target, running, staged); err != nil {
+			return a.record(req, fmt.Errorf("%w: %v", errSystemRefused, err))
+		}
+	}
+	// Every refusal is behind us and this install restarts the edge: out of
+	// the load balancer first (W6 spec §5.3). Before the journal, so an
+	// apply killed during the drain leaves nothing to recover; the agent's
+	// 3-minute exit restores service.
+	a.ingressDrainBeforeSwap(ctx)
 	// PromotedAt rides along for the whole transaction: it is half of the
 	// tuple a recovery has to answer for.
 	j := systemJournal{Phase: systemPhaseInstalling, Target: target, PromotedAt: req.PromotedAt, PrevBuild: a.prevBuild(ctx),
@@ -1972,7 +2048,9 @@ func (a *systemApplier) rollback(ctx context.Context, req systemRequest, reason 
 		_ = a.writeResult(req, systemOutcomeRollbackFailed, reason+"; "+what+": "+err.Error())
 		return fmt.Errorf("system apply: rollback of %s failed: %s: %v", j.Target, what, err)
 	}
-	plan, err := a.restoreFiles(ctx, j)
+	// The rollback restarts the edge, so it asks for the ingress drain,
+	// after the restore's refusals and before its quiesce (W6 spec §5.3).
+	plan, err := a.restoreFiles(ctx, j, true)
 	if err != nil {
 		return failed("restore", err) // journal kept: the restore is half done
 	}
@@ -2039,7 +2117,11 @@ func (a *systemApplier) rollback(ctx context.Context, req systemRequest, reason 
 // sysusers, tmpfiles, daemon-reload, and `enable` of the previous plan so
 // it comes up at the next boot. No restart, no start: what to do about the
 // running edge is the caller's, and at boot the answer is nothing.
-func (a *systemApplier) restoreFiles(ctx context.Context, j *systemJournal) (bootstrapPlan, error) {
+//
+// drain is rollback's: it restarts the edge after this, so the restore asks
+// for the ingress drain (ingressDrainBeforeSwap) once its own refusals have
+// passed, just before its quiesce. Recovery does not.
+func (a *systemApplier) restoreFiles(ctx context.Context, j *systemJournal, drain bool) (bootstrapPlan, error) {
 	if err := a.sandboxAllows(systemPrevPath(a.optDir)); err != nil {
 		return bootstrapPlan{}, err
 	}
@@ -2071,6 +2153,16 @@ func (a *systemApplier) restoreFiles(ctx context.Context, j *systemJournal) (boo
 	}
 	if err := a.activationRule(prevVersion, func() string { return running }); err != nil {
 		return bootstrapPlan{}, err
+	}
+	if drain {
+		// On a box set up for the drain, the guard's binary check and the
+		// quiesce's refusal too, before the ask (W6 spec §5.3).
+		if a.ingressArmed != nil && a.ingressArmed() {
+			if err := a.refusalsBeforeDrain(prevVersion, running, prev); err != nil {
+				return bootstrapPlan{}, err
+			}
+		}
+		a.ingressDrainBeforeSwap(ctx)
 	}
 	// The same quiesce the install did: a root pass that is mid-flight
 	// against the failed build must not run on across the swap back.
@@ -2273,7 +2365,7 @@ func (a *systemApplier) recoverIfNeeded(ctx context.Context) (bool, error) {
 			a.ops.logf("system apply: recovery: %s passed its gate but %v; rolling back instead", j.Target, err)
 		}
 	}
-	plan, err := a.restoreFiles(ctx, j)
+	plan, err := a.restoreFiles(ctx, j, false)
 	if err != nil {
 		return false, fmt.Errorf("system apply: recovery: %w", err) // journal kept: the next run recovers again
 	}

@@ -37,6 +37,9 @@ type fixedAdmission struct {
 	launch        *groupadmission.Launch
 	completer     groupadmission.Completer
 	allowed       atomic.Bool
+	// startsClosed is set by the ingress drain's step 1 and never cleared:
+	// the process exits after the drain (closeStartsForIngressDrain).
+	startsClosed  atomic.Bool
 	openOnce      sync.Once
 	knownReaders  []string
 	readers       func() edgesfile.ReaderSnapshot
@@ -76,7 +79,23 @@ func (a *fixedAdmission) bind(s *activator.Service, b *activator.ExecBackend) {
 	s.TenantStartAllowed = a.startAllowed
 	s.TenantExempt = a.exempt
 	s.TenantAdmissionClose = a.Close
-	b.TenantStartAllowed = func(rt registry.Route) bool { return a.exempt(rt) || a.startAllowed() }
+	s.TenantStartsClosed = a.startsClosed.Load
+	b.TenantStartAllowed = func(rt registry.Route) bool { return !a.startsClosed.Load() && (a.exempt(rt) || a.startAllowed()) }
+}
+
+// closeStartsForIngressDrain is the fixed box's ingress drain, from its
+// step 1 until the process exits (W6 spec §3): no tenant unit starts on
+// this box, platform and unit routes included. Every one of those units
+// is bound to the edge and ordered before the drain unit, so a start job
+// would wait behind the drain unit's stop job, and in replace mode could
+// cancel the edge's pending stop. A request that needs a wake here gets
+// today's 503 with Retry-After; admission stays open, so running
+// instances are served.
+func (a *fixedAdmission) closeStartsForIngressDrain() {
+	if a == nil {
+		return
+	}
+	a.startsClosed.Store(true)
 }
 func (a *fixedAdmission) exempt(rt registry.Route) bool {
 	return !a.group && (rt.Platform || rt.Unit != "" || rt.Backing == registry.BackingUnit)
@@ -113,7 +132,7 @@ func (a *fixedAdmission) applyRole(role boxroles.Role, known bool) error {
 func (a *fixedAdmission) startAllowed() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return !a.closed && a.refusal == "" && a.known && a.role == boxroles.Serve && a.TenantAdmitted() && !(a.group && (startFenced() || drainStartsClosed()))
+	return !a.closed && !a.startsClosed.Load() && a.refusal == "" && a.known && a.role == boxroles.Serve && a.TenantAdmitted() && !(a.group && (startFenced() || drainStartsClosed()))
 }
 
 // drainStartsClosed is the agent's own start gate while it holds drain

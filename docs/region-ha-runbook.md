@@ -22,7 +22,7 @@ Named-pool creates need a serving box that reports membership of the requested p
 
 ## Settings in host.env
 
-A fixed box is one you created by hand, not through Auto Scaling. It reads its region HA settings from root-owned `/etc/carlos/host.env`, mode 0600. The region-host module does not write that file. Write the lines, then restart `carlos-edge.service` on one box at a time. A restart costs about 1 to 11 seconds of held or refused requests on that box.
+A fixed box is one you created by hand, not through Auto Scaling. It reads its region HA settings from root-owned `/etc/carlos/host.env`, mode 0600. The region-host module does not write that file. Write the lines, then restart `carlos-edge.service` on one box at a time. A restart costs about 1 to 11 seconds of held or refused requests on that box. On a box attached to a load balancer with its ingress drain set up, a restart takes longer and aims to cost no failed requests through the load balancer, apart from the cases listed in [Restarting a fixed box](#restarting-a-fixed-box). That target is measured, not proven.
 
 ```
 CARLOS_REGION_HA=1
@@ -166,6 +166,118 @@ If the member's agent is still moving hosts, or the tool cannot tell, the member
 During a successful roll the restarted member is fenced too, from its restart until the tool returns it to service. Other members place nothing on it in that time. That is expected.
 
 Keep DR-4's lock-free rule in every window card until the dev witnesses for replace, roll, resize and scale-in have passed.
+
+## Restarting a fixed box
+
+A fixed box that is a target of a region's load balancer takes itself out of the load balancer before its edge stops. This is the ingress drain. Its design is in `docs/superpowers/specs/2026-11-10-fixed-edge-ingress-drain-design.md`. Group members do not use it; `carlos system group` takes them out through Standby instead.
+
+### What the drain does
+
+1. The box fails its load balancer health check on purpose, and keeps serving requests to apps that are already running. From here until the agent exits it starts no app on this box: a request that would wake one gets 503 with `Retry-After: 10`.
+2. Every 2 seconds it reads its target groups until each one reports it `unhealthy` (or `unhealthy.draining`) and at least one other target `healthy`. That must hold for another 10 seconds. A confirmation must start within 90 seconds and this step ends by 100 seconds whatever the reads do.
+3. It closes its public listeners gracefully: it stops accepting connections, lets requests already under way finish for up to 30 seconds, and then cuts anything still open. The whole drain has finished within 140 seconds of the request.
+4. systemd then stops the tenants and the edge as before.
+
+### You do not need to do anything
+
+Every planned stop of the edge drains on its own:
+
+- `carlos system apply` and `carlos system rollback` ask for the drain after their own checks pass and before they change anything. An apply of the release already installed, or a refusal, restarts nothing and asks for no drain. One case can still drain and then refuse: on a box with root moves required and an armed floor, a rollback below the running release can be refused after its drain by a check that runs only at the binary swap. The box then stays out of the load balancer until the agent's 3-minute exit, a clean shutdown and restart. Clients see no errors, because the load balancer had already withdrawn the box.
+- `systemctl restart carlos-edge`, `systemctl stop carlos-edge`, a reboot and a poweroff run the drain through `carlos-edge-drain.service`. That unit is started with the edge, and its stop runs the drain before any tenant or the edge stops.
+
+Expect a planned stop to take 30 to 60 seconds longer than before, and up to about 2 minutes 20 seconds at worst. The box's own hosts (fixed, non-HA hosts it serves) are unreachable for that extra time. After the restart, the load balancer sends the box new traffic only after two passing health checks, about 20 seconds after tenant admission opens. The other targets carry the traffic in the meantime.
+
+These stops are **not** drained, and behave as before:
+
+- The first roll onto a release with the drain. The agent being stopped is the old one, which has no drain. The verb logs that the agent has no ingress drain and carries on. So does any automatic rollback during that first roll.
+- Recovery of an interrupted or failed self-update (`carlos-system-recover.service`). The recovery verb itself does not ask for the drain, because the edge has usually already stopped by then. It restarts the edge with systemctl, so if the edge is still running and `carlos-edge-drain.service` is active, that unit's stop runs the drain as for any restart, using the binary then on disk. If that binary has no drain, nothing is drained.
+- Crashes, `systemctl kill`, and an instance that dies. The load balancer notices only after two failed health checks, about 20 seconds.
+
+While the drain runs, the box itself also behaves differently:
+
+- Requests that need an app woken on this box get 503 with `Retry-After: 10`, and the client retries through the load balancer.
+- An app on this box that is due to hibernate stops only after the drain has finished.
+
+### Reading the result
+
+The drain unit writes two lines to the journal. Read them with:
+
+```sh
+journalctl -u carlos-edge-drain
+```
+
+`carlos system apply` and `rollback` print the same two lines, after `system apply: `.
+
+The first line is the summary:
+
+```text
+ingress drain: result done, verdict withdrawn
+```
+
+The second line is the whole report as one line of JSON, after `ingress drain report: `. It has the time each step ended (`started_at`, `health_failed_at`, `wait_ended_at`, `listeners_closed_at`, `finished_at`), the target groups' states over time (`polls`), and from step 3 the requests that finished (`finished`), the requests cut at the 30-second limit (`closed`) and the edge-held event streams closed (`held_closed`).
+
+The agent also logs one line in `journalctl -u carlos-edge`, starting `agent: ingress drain done:`, with the same verdict and counts.
+
+The `result` can be:
+
+- `done`: the drain ran. Read the verdict.
+- `not_armed`: this box has the drain set up but could not run it, and the stop went ahead as before. The reason says why, for example a target group it names is not in the box's own account and region, the box's instance ID is not known, or the edge is not running.
+- `group_member`: the box is a group member. Expected; members leave through `carlos system group`.
+- `refused`: the drain did not start, usually because a region HA connection drain was already running. The stop went ahead as before.
+
+Other summary lines, with no report, mean nothing was drained:
+
+- `the agent's drain socket is not answering`: no agent answered. The edge may already have stopped, or the box is not set up for the drain at all: a fixed box with region HA off, or with no `CARLOS_INGRESS_TARGET_GROUPS`, does not serve the drain socket, so it gives this line rather than `not_armed`. Check host.env and `journalctl -u carlos-edge` before concluding which.
+- `the agent has no ingress drain (an older release)`.
+
+### The verdict
+
+`withdrawn` is the good case. The box read every target group reporting it `unhealthy` or `unhealthy.draining`, with another target `healthy`, and that held for a further 10 seconds before the listeners closed. That is what the target groups reported, not proof that no load balancer node sent a new connection afterwards: AWS documents no bound on how long its nodes take to act on that state. The aim is no failed requests through the load balancer, and it is measured, not proven. Even with `withdrawn`, these can still fail, as they did before the drain:
+
+- requests for any host the restarting box holds, fixed or HA. Its fixed hosts are down for the restart, and peers answer 503 `Retry-After: 10` for its HA hosts until they move;
+- a connection the box had accepted whose request headers had not all arrived when the listeners closed. It is closed without an answer;
+- requests still running at the end of the 30-second wait, such as slow uploads or downloads;
+- long-lived streams (server-sent events, WebSockets) still open at the end of the wait. They are closed and reconnect through the load balancer to another box.
+
+`unverified` means the drain could not confirm that. It still closed the listeners and let the stop go ahead, because a stop is never held up. Clients may see a few errors, as before the drain existed. The reasons after the colon in the summary line say why:
+
+- `target group retention: ...`: the drain could not confirm that the target groups keep open connections long enough. Two different causes share this prefix, so read the rest of the line before changing any infrastructure:
+  - `target group retention: target group <arn>: unhealthy connection termination is on` or `... draining interval ... is below 3m0s`: the attributes are not applied. Apply them (next section).
+  - `target group retention: target health reader: ...` or another error after the prefix: the box could not build its reader or read the attributes, for example missing read rights or an AWS error. The attributes may be fine; fix what the error names.
+- `not healthy at start: target group <arn> reports <state>`: the box was already not healthy when the drain began, so the drain cannot tell how long it has been that way. It is judged on the first read that succeeds, so it can also appear when the first reads failed for more than about 20 seconds: by then the drain's own failing health check has made the box unhealthy. Either way the drain errs toward `unverified`.
+- `ingress drain: no public listener is registered ...`: the edge runs in dev mode with plain HTTP, which the drain does not close. Only seen on a dev box run by hand.
+- `the settle did not end within 1m40s of the request`: the target groups had marked the box unhealthy, but the 10-second check was not finished 100 seconds after the drain began, usually because reads were slow.
+- `target group <arn> reports healthy` (or `initial`): after 90 seconds the target group still had not marked the box unhealthy.
+- `no other healthy target: target group <arn>`: the box was the last healthy target. When every target is unhealthy the load balancer fails open and keeps sending traffic to all of them, so draining this box protected nobody. Bring another target into service before you restart this one.
+- `read failed: ...`: the box could not read its target groups (for example, the role lacks the read rights). The error is in the line.
+- `the target groups withdrew the box only after the cap`: the target groups marked it unhealthy, but only after 90 seconds.
+
+### If the edge does not stop
+
+After the listeners close, the box serves nothing on its public ports. If the agent is still running 3 minutes later (someone stopped only `carlos-edge-drain`, or a verb failed after the drain and never restarted the edge), it logs `ingress drain ended without a stop; exiting` and shuts itself down as for a normal stop, so a fixed HA box still releases its hosts cleanly. If it is still running 90 seconds after that, it exits at once. systemd restarts it, and the box comes back into the load balancer after tenant admission opens and two health checks pass. You do not need to step in.
+
+### Setting it up on a deployment
+
+Do these steps in this order, on the deployment's card. Until step 3, the box has no drain and every stop behaves as before; the drain unit logs `the agent's drain socket is not answering`.
+
+1. Apply the region-host module with the target group attributes (unhealthy connection termination off, a 180-second draining interval) and, for the fixed box, `ingress_target_group_arns` set to the target groups it is attached to. This gives the box's role the read-only `elasticloadbalancing:DescribeTargetHealth` and `DescribeTargetGroupAttributes`. No target is re-registered.
+2. Check every target group:
+
+   ```sh
+   aws elbv2 describe-target-group-attributes --target-group-arn <arn>
+   ```
+
+   `target_health_state.unhealthy.connection_termination.enabled` must be `false`, and `target_health_state.unhealthy.draining_interval_seconds` must be `180`.
+3. Take the module's `ingress_target_groups` output and write it into the fixed box's host.env as `CARLOS_INGRESS_TARGET_GROUPS`, through the stack that owns the box's host-env parameters. The module does not write it. For example:
+
+   ```
+   CARLOS_INGRESS_TARGET_GROUPS=arn:aws:elasticloadbalancing:eu-west-1:123456789012:targetgroup/example-80/0123456789abcdef,arn:aws:elasticloadbalancing:eu-west-1:123456789012:targetgroup/example-443/fedcba9876543210
+   ```
+
+   `carlos system host-env write` and `seed` refuse a malformed value. A value naming another account or region is caught when the drain is asked for, and the drain answers `not_armed`.
+4. Restart `carlos-edge.service` on the box. The agent logs `agent: ingress drain armed for 2 target group(s)`. The next planned stop drains.
+
+If the key arrives before the attributes anyway, the drain reports `unverified: target group retention`, never `withdrawn`.
 
 ## A fixed box has been terminated: remove its edges file
 

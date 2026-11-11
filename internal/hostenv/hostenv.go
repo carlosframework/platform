@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"github.com/carlosframework/platform/internal/controlname"
 	"github.com/carlosframework/platform/internal/demo"
+	"github.com/carlosframework/platform/internal/ingresshealth"
 	"regexp"
 	"slices"
 	"sort"
@@ -93,6 +94,7 @@ var Optional = []string{
 	"CARLOS_HIBERNATE_PREFIX",
 	"CARLOS_HOST_CLAIM_RETIRED_LOCATIONS",
 	"CARLOS_HOST_METRICS",
+	"CARLOS_INGRESS_TARGET_GROUPS",
 	"CARLOS_LAYOUT_DEFAULT",
 	"CARLOS_MOVES_PHASE1",
 	"CARLOS_MOVE_READY_DELTA_BYTES",
@@ -229,6 +231,9 @@ func Assemble(shared, regional map[string]string) (map[string]string, error) {
 	if err := validateDemoAPIOrigins(env); err != nil {
 		return nil, err
 	}
+	if err := validateIngressTargetGroups(env, "", ""); err != nil {
+		return nil, err
+	}
 	return env, nil
 }
 
@@ -239,6 +244,41 @@ func validateDemoAPIOrigins(env map[string]string) error {
 	}
 	if site == console || !demo.ValidAPIOrigin(site) || !demo.ValidAPIOrigin(console) {
 		return ErrValue
+	}
+	return nil
+}
+
+// ingressTargetGroups is the W6 ingress drain's list of the target groups
+// a fixed box is attached to (fixed-edge ingress drain spec §4.1).
+const ingressTargetGroups = "CARLOS_INGRESS_TARGET_GROUPS"
+
+// validateIngressTargetGroups refuses a CARLOS_INGRESS_TARGET_GROUPS the
+// drain could not read, with the drain's own parser, so a bad value fails
+// here at write or seed rather than as not_armed at a box's next stop. An
+// empty or absent value is no drain and passes. account and region are
+// the box's when the caller knows them (a group box's config); when it
+// does not (Assemble and Seed run without the box's identity), the first
+// entry's account and region stand in. ParseTargetGroups checks their own
+// form (12 digits, a region code) before comparing, so the check is the
+// value's shape, well-formed account and region fields, and that every
+// entry names the same account and region. The drain
+// checks them against the box itself when it is asked to run. The error
+// is ErrValue and names the variable only, like every refusal here.
+func validateIngressTargetGroups(env map[string]string, account, region string) error {
+	value := strings.TrimSpace(env[ingressTargetGroups])
+	if value == "" {
+		return nil
+	}
+	if account == "" || region == "" {
+		first, _, _ := strings.Cut(value, ",")
+		parts := strings.Split(strings.TrimSpace(first), ":")
+		if len(parts) != 6 {
+			return fmt.Errorf("%w: %s", ErrValue, ingressTargetGroups)
+		}
+		region, account = parts[3], parts[4]
+	}
+	if _, err := ingresshealth.ParseTargetGroups(value, account, region); err != nil {
+		return fmt.Errorf("%w: %s", ErrValue, ingressTargetGroups)
 	}
 	return nil
 }
@@ -420,6 +460,9 @@ func Seed(ctx context.Context, p Params, deployment, region string, env map[stri
 		return Seeded{}, fmt.Errorf("%w: %s", ErrValue, strings.Join(bad, ", "))
 	}
 	if _, err := Render(env); err != nil {
+		return Seeded{}, err
+	}
+	if err := validateIngressTargetGroups(env, "", ""); err != nil {
 		return Seeded{}, err
 	}
 	shared, regional := Split(env)
