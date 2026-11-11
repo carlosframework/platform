@@ -1113,20 +1113,27 @@ func TestAHeldWakeReadsTheCopyAsRootsTargetDoes(t *testing.T) {
 	}
 }
 
-// budgetEater records which host's build state each read asks for and
-// holds the read until the caller's context ends: the host it is reading
-// spends the whole refresh budget.
+// budgetEater records which host's build state each read asks for, ends
+// the pass (spend) and holds the read until the caller's context ends: the
+// host it is reading spends the whole refresh budget. Ending the pass from
+// the read, not from a short wall-clock budget, keeps a slow registry list
+// on a loaded runner from spending the budget before any host is reached.
 type budgetEater struct {
 	release.Store
 	mu    sync.Mutex
 	hosts []string
+	spend context.CancelFunc
 }
 
 func (e *budgetEater) Get(ctx context.Context, key string) ([]byte, string, error) {
 	if host, ok := strings.CutSuffix(strings.TrimPrefix(key, "inst/"), "/build-state.json"); ok {
 		e.mu.Lock()
 		e.hosts = append(e.hosts, host)
+		spend := e.spend
 		e.mu.Unlock()
+		if spend != nil {
+			spend()
+		}
 		<-ctx.Done()
 		return nil, "", ctx.Err()
 	}
@@ -1146,9 +1153,15 @@ func TestRefreshAllRotatesPastWhereTheLastOneStopped(t *testing.T) {
 	}
 	eater := &budgetEater{Store: s}
 	b.storeFor = storesOf(map[string]release.Store{"hib": eater})
-	b.budget = 200 * time.Millisecond
+	b.budget = time.Minute
 	for i := 0; i < 4; i++ {
-		if skipped := b.refreshAll(context.Background()); skipped != 2 {
+		ctx, spend := context.WithCancel(context.Background())
+		eater.mu.Lock()
+		eater.spend = spend
+		eater.mu.Unlock()
+		skipped := b.refreshAll(ctx)
+		spend()
+		if skipped != 2 {
 			t.Fatalf("pass %d skipped %d, want 2 (one host eats the budget)", i, skipped)
 		}
 	}
