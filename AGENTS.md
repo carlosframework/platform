@@ -300,6 +300,38 @@ review. `TestConsoleStyleguideClassesExist` fails when the guide names a
 class the console CSS no longer defines; regenerate the shell with
 `make console-mockup-kit` when the console's CSS or header changes.
 
+## Every UI change gets a UX pass (Paul, 2026-11-11)
+
+Anything that adds to or changes what a person sees (a console page or
+section, a CLI's human-readable output, an email) gets a UX pass before
+it is reviewed or built. The bar: it looks presentable, and a person
+understands what the screen is showing at a glance, without having to
+think hard or read much.
+
+- **Lead with the state.** The first thing on screen answers the
+  person's question ("is this OK?", "how much?", "when?") as a status,
+  a number or a time, using the styleguide's tiles, stat tiles and
+  chips. Explanation comes after it, short, or behind a disclosure.
+- **Show, don't narrate.** Prefer label and value pairs, tiles and
+  tables to sentences. If a fact needs a full sentence to be understood,
+  the layout is probably wrong.
+- **Little reading.** Someone should know what the screen shows after
+  reading about a dozen words. One idea per element, plain words, no
+  internal terms.
+- **Problems are visible at a glance.** A gap, failure or warning shows
+  as a state (a chip, a tile colour, a banner), not buried in a
+  paragraph.
+- **Group by the person's question**, not by how the system is built.
+- **Do the pass in the kit.** Mock the screen in the mockup kit (above),
+  look at it at 390 px and desktop width, light and dark, and fix what
+  reads badly before anyone else sees it. The `impeccable` skill's
+  critique and distill passes are the tool for this.
+- **Before the copy review.** Copy is reviewed in the layout it will
+  ship in, so the UX pass comes first.
+- **In plans.** A plan with UI work has a UX-pass step before its copy
+  review and build tasks. A review that finds a wall of text sends the
+  screen back for another pass.
+
 ## The census: the reviewer decides (Paul, #369 2026-10-24; #280 2026-10-25 and 2026-10-26)
 
 `TestPlan14RootReadCensus` (`internal/provision`) fails when a branch
