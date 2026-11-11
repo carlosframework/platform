@@ -79,6 +79,13 @@ func main() {
 			})
 			mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == "POST" {
+					// Like the /start starter's same-origin check, refuse
+					// Origin "null". A browser sends that on a same-origin
+					// form post when the edge says no-referrer.
+					if r.Header.Get("Origin") == "null" {
+						http.Error(w, "shop", 403)
+						return
+					}
 					if _, err := db.ExecContext(r.Context(), `INSERT INTO shop DEFAULT VALUES`); err != nil {
 						http.Error(w, "shop", 500)
 						return

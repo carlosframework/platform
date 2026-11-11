@@ -27,7 +27,7 @@ func assertDemoPolicy(t *testing.T, h http.Header) {
 		"Content-Security-Policy": testDemoCSP,
 		"X-Frame-Options":         "DENY",
 		"X-Content-Type-Options":  "nosniff",
-		"Referrer-Policy":         "no-referrer",
+		"Referrer-Policy":         "same-origin",
 		"Cache-Control":           "no-store",
 		"X-DNS-Prefetch-Control":  "off",
 		"Permissions-Policy":      "camera=(), microphone=(), geolocation=(), payment=(), fullscreen=(), document-domain=()",

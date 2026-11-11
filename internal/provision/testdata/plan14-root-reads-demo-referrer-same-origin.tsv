@@ -1,0 +1,3 @@
+# Census overlay demo-referrer-same-origin, written by census-propose (#369). census-ruling-demo-referrer-same-origin, approved on #280 before the merge; the approval card is docs/superpowers/notes/census-proposal-demo-referrer-same-origin.md.
+# 0 body, 0 sites, 1 envelope: each changed unit re-frozen at its existing disposition with its claim appended.
+@coverage	internal/edge	90c08695bec6e2580594f137238312e3887a9253c6dc1e7c13e77a564e97abf2

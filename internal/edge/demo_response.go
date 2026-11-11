@@ -77,6 +77,14 @@ func demoCookieASCII(s string) bool {
 	return true
 }
 
+// demoReferrerPolicy sends no referrer to any other origin, but keeps the
+// app's own. It must not be no-referrer: under that policy browsers send
+// "Origin: null" on a same-origin form POST (Fetch, "append a request
+// Origin header"), and an app's same-origin check, the /start starter's
+// included, then refuses every form. TestDemoReferrerPolicyKeepsFormOrigin
+// holds this.
+const demoReferrerPolicy = "same-origin"
+
 // sanitizeDemoHeaders also handles noncanonical map keys. Neither a policy
 // override nor a second Location can hide behind a different spelling.
 func sanitizeDemoHeaders(h http.Header, host string) error {
@@ -105,7 +113,7 @@ func sanitizeDemoHeaders(h http.Header, host string) error {
 	h.Set("Content-Security-Policy", demoCSP())
 	h.Set("X-Frame-Options", "DENY")
 	h.Set("X-Content-Type-Options", "nosniff")
-	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("Referrer-Policy", demoReferrerPolicy)
 	h.Set("Cache-Control", "no-store")
 	h.Set("X-DNS-Prefetch-Control", "off")
 	h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), fullscreen=(), document-domain=()")
