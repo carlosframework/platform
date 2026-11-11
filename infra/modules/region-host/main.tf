@@ -146,7 +146,7 @@ resource "aws_iam_role" "host" {
         var.root_volume_size >= 1 && floor(var.root_volume_size) == var.root_volume_size &&
         var.user_data == "" && var.ssm_parameter_arn == "" &&
         (var.group_ingress == null || alltrue([for zone in var.group_zones : zone.allocation_id != null])) &&
-        !var.relay && length(var.extra_ingress) == 0 && !var.enable_cost_explorer &&
+        !var.relay && length(var.extra_ingress) == 0 && !var.enable_cost_explorer && !var.enable_analytics_version_prune &&
         var.console_mail_from == "" && var.console_mail_region == "" &&
         var.store_bucket_prefix == "" && !var.store_scanning &&
         var.scope_ssm_parameter_reads && var.deny_release_key_reads &&
@@ -441,6 +441,43 @@ resource "aws_iam_role_policy" "host_costexplorer" {
         Effect   = "Allow"
         Action   = ["ce:GetCostAndUsage"]
         Resource = "*"
+      },
+    ]
+  })
+}
+
+# Analytics version prune (the console's daily statistics prune,
+# internal/analytics): the deployment bucket is versioned and every day file
+# is rewritten on each usage flush, so deleting an expired day file for good
+# means deleting each of its versions and delete markers. Off by default:
+# only the box that runs the console needs it. Version listing is held to
+# the apps/ prefix. The version-delete resource pattern
+# apps/*/*/analytics/*/days/* is not an exact day-file boundary: IAM's `*`
+# also matches `/`, so it can match keys with `/analytics/` followed by
+# `/days/` at arbitrary depth. The prune code re-checks the expected prefix
+# and exact date-file leaf immediately before deleting each version. The data
+# bucket grants above are untouched. The deployment bucket's own box-evidence Deny
+# (deployment-buckets/main.tf, BoxRecordsAreNeverDeleted) covers control/
+# only and still wins over any Allow.
+resource "aws_iam_role_policy" "host_analytics_prune" {
+  count = var.enable_analytics_version_prune ? 1 : 0
+  name  = "${var.iam_name}-analytics-prune"
+  role  = aws_iam_role.host.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid       = "AnalyticsDayVersionList"
+        Effect    = "Allow"
+        Action    = ["s3:ListBucketVersions"]
+        Resource  = [var.deployment_bucket_arn]
+        Condition = { StringLike = { "s3:prefix" = "apps/*" } }
+      },
+      {
+        Sid      = "AnalyticsDayVersionDelete"
+        Effect   = "Allow"
+        Action   = ["s3:DeleteObjectVersion"]
+        Resource = ["${var.deployment_bucket_arn}/apps/*/*/analytics/*/days/*"]
       },
     ]
   })

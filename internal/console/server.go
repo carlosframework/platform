@@ -532,6 +532,11 @@ const (
 
 // Config is everything the server reads its world through.
 type Config struct {
+	// AnalyticsRetentionDays is empty to keep forever, or a positive day count.
+	// Raw settings are validated by NewServer before startup.
+	AnalyticsRetentionDays   string
+	AnalyticsRetentionDryRun string
+
 	Demo          demo.Config
 	DemoAlerts    DemoAlertConfig
 	Registrar     registrar.Registrar
@@ -1825,6 +1830,13 @@ func normalizeDelegationZone(raw string) string {
 // NewServer wires a server over an opened Store, loading (or minting) the
 // console's Keymail signing key.
 func NewServer(cfg Config, st *Store) (*Server, error) {
+	retentionDays, _, pruneErr := parseAnalyticsRetention(cfg.AnalyticsRetentionDays, cfg.AnalyticsRetentionDryRun)
+	if pruneErr != nil {
+		return nil, pruneErr
+	}
+	if cfg.HostClaim && retentionDays > 0 {
+		return nil, fmt.Errorf("analytics prune: unavailable on a host-claim console")
+	}
 	demoAPIOrigin, err := validateDemoAPIOrigin(cfg.DemoAPIOrigin)
 	if err != nil {
 		return nil, err

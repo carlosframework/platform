@@ -295,6 +295,8 @@ var claimSQLTables = map[string]claimSQLTable{
 
 	"managed_fleet_delivered_keys": {NonApp: "fleet access key IDs ever delivered to boxes; no app identity"},
 
+	"analytics_prune_state": {NonApp: "the console retention sweep clock and resume position; no app lifecycle authority"},
+
 	// The alert engine's tables (alertstore.go). A scope is "fleet" or an
 	// account; subjects name boxes, services and apps as message text only.
 	"alert_connectors":    {NonApp: "alert destinations, keyed by id and owned by a scope (fleet or an account); names no app"},

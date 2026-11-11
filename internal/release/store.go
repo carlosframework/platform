@@ -369,6 +369,13 @@ func OpenObject(ctx context.Context, s Store, key string) (io.ReadCloser, string
 	return io.NopCloser(bytes.NewReader(b)), etag, nil
 }
 
+// CountedDirLister reports the number of delimiter LIST requests as well as
+// the directories. Retention jobs use it to account for paginated ListDirs.
+// Counts are API calls, excluding SDK transport retries.
+type CountedDirLister interface {
+	ListDirsWithCount(ctx context.Context, prefix string) ([]string, int, error)
+}
+
 // PageLister is the optional BOUNDED listing. List, ListMod and ListSizes all
 // return every key under a prefix, which is right for a sweep that wants the
 // whole picture and wrong for a queue drain that wants the oldest few.
@@ -1222,6 +1229,12 @@ func (s *S3Store) BucketShapedListDirs() bool { return true }
 // prefixes rather than by the total object count beneath them. Objects AT
 // this level come back in Contents, which this deliberately ignores.
 func (s *S3Store) ListDirs(ctx context.Context, prefix string) ([]string, error) {
+	dirs, _, err := s.ListDirsWithCount(ctx, prefix)
+	return dirs, err
+}
+
+func (s *S3Store) ListDirsWithCount(ctx context.Context, prefix string) ([]string, int, error) {
+	requests := 0
 	if prefix != "" && !strings.HasSuffix(prefix, "/") {
 		prefix += "/"
 	}
@@ -1232,16 +1245,17 @@ func (s *S3Store) ListDirs(ctx context.Context, prefix string) ([]string, error)
 		Delimiter: aws.String("/"),
 	})
 	for p.HasMorePages() {
+		requests++
 		page, err := p.NextPage(ctx)
 		if err != nil {
-			return nil, err
+			return nil, requests, err
 		}
 		for _, cp := range page.CommonPrefixes {
 			out = append(out, aws.ToString(cp.Prefix))
 		}
 	}
 	sort.Strings(out)
-	return out, nil
+	return out, requests, nil
 }
 
 func (s *S3Store) Delete(ctx context.Context, key string) error {

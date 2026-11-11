@@ -241,6 +241,11 @@ run "invalid_group_console" {
   variables { enable_cost_explorer = true }
   expect_failures = [aws_iam_role.host]
 }
+run "invalid_group_analytics_prune" {
+  command = plan
+  variables { enable_analytics_version_prune = true }
+  expect_failures = [aws_iam_role.host]
+}
 run "invalid_group_relay" {
   command = plan
   variables { relay = true }

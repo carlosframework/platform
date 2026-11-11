@@ -57,6 +57,10 @@ func (s *Server) StartEconomicsPass(ctx context.Context) {
 // a failed stage logs and the next still runs, because a missing census day
 // must not cost the month's statements (spec: error handling).
 func (s *Server) economicsPass(ctx context.Context, now time.Time) error {
+	if err := s.analyticsPrunePass(ctx, now); err != nil {
+		log.Printf("console: analytics prune: %v", err)
+		jobFailed(ctx, err)
+	}
 	date := usage.DayOf(now)
 	if err := s.censusPass(ctx, date); err != nil {
 		log.Printf("console: census pass %s: %v", date, err)

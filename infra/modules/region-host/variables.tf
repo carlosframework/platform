@@ -206,6 +206,12 @@ variable "enable_cost_explorer" {
   default     = false
 }
 
+variable "enable_analytics_version_prune" {
+  description = "Let this host's role list object versions under apps/ in the deployment bucket and delete versions matching apps/*/*/analytics/*/days/*. In IAM, * also matches /, so this pattern can match keys with /analytics/ then /days/ at arbitrary depth; the prune code enforces the expected prefix and exact date-file leaf before deleting. Off by default. Set it only on the box that runs the console, in fixed mode."
+  type        = bool
+  default     = false
+}
+
 variable "alerts_email" {
   description = "Email address for a regional alerts topic created by this module. Leave empty when using alerts_topic_arn. If both inputs are empty, alarm notifications are disabled."
   type        = string

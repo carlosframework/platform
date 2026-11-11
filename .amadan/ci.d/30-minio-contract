@@ -431,6 +431,39 @@ if ! grep -q '^--- PASS: TestS3StoreMinioContract (' "$out3"; then
 	exit 1
 fi
 
+# Analytics retention must remove noncurrent versions and delete markers.
+# Use a separate versioned bucket so the existing unversioned contracts keep
+# their semantics. The same ephemeral server and cleanup trap own it.
+"$mc" --quiet mb local/analytics-versions
+"$mc" --quiet version enable local/analytics-versions
+cat >"$rundir/analytics-versions.json" <<'EOF'
+{"Version": "2012-10-17", "Statement": [
+  {"Effect": "Allow", "Action": ["s3:ListBucket", "s3:ListBucketVersions"], "Resource": ["arn:aws:s3:::analytics-versions"]},
+  {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:DeleteObjectVersion"], "Resource": ["arn:aws:s3:::analytics-versions/*"]}
+]}
+EOF
+"$mc" --quiet admin policy create local analytics-versions "$rundir/analytics-versions.json"
+"$mc" --quiet admin user add local analyticsversions analyticsversionssecret1
+"$mc" --quiet admin policy attach local analytics-versions --user analyticsversions
+out_versions=$rundir/test-s3versions.log
+set +e
+CARLOS_MINIO_TEST=1 \
+	MINIO_ENDPOINT="http://127.0.0.1:$port" \
+	MINIO_VERSIONED_BUCKET=analytics-versions \
+	MINIO_VERSIONED_KEY=analyticsversions \
+	MINIO_VERSIONED_SECRET=analyticsversionssecret1 \
+	go test ./internal/release/ -run '^TestS3StoreMinioVersions$' -count=1 -v >"$out_versions" 2>&1
+test_status=$?
+set -e
+cat "$out_versions"
+if [ "$test_status" -ne 0 ]; then
+	exit "$test_status"
+fi
+if ! grep -q '^--- PASS: TestS3StoreMinioVersions (' "$out_versions"; then
+	echo "the versioned S3Store test did not PASS: skipped, filtered out, or renamed" >&2
+	exit 1
+fi
+
 # carlos system group end to end (group roll verb spec §10.5): plan, roll,
 # replace and remove in-process with the fake group and box, every edges
 # file, host lock and router pointer the engine reads served by this

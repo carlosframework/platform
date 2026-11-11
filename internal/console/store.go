@@ -166,6 +166,12 @@ func (s *Store) Close() error {
 // stays idempotent.
 func (s *Store) migrate() error {
 	for _, stmt := range []string{
+		`CREATE TABLE IF NOT EXISTS analytics_prune_state (
+ id INTEGER PRIMARY KEY CHECK(id = 1),
+ last_started INTEGER,
+ next_box TEXT NOT NULL DEFAULT ''
+ );`,
+		`INSERT INTO analytics_prune_state(id) VALUES(1) ON CONFLICT(id) DO NOTHING;`,
 		`CREATE TABLE IF NOT EXISTS owners (
   address    TEXT NOT NULL,
   app        TEXT NOT NULL,
