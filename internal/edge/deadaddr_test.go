@@ -3,6 +3,7 @@
 package edge
 
 import (
+	"context"
 	"errors"
 	"net"
 	"os"
@@ -10,6 +11,8 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 // deadSockets maps each address deadAddr handed out to the socket holding
@@ -106,6 +109,40 @@ func reviveDeadAddr(addr string) (net.Listener, error) {
 // CI gate runs many test processes at once, and a port that was merely
 // closed went to another test's server, whose 404 the edge then proxied
 // (TestAllUpstreamsDownAnswers503WithRetryAfter, discussion 867).
+func TestHeldTCPPortRestartsWithoutLettingGo(t *testing.T) {
+	addr, listen := heldTCPPort(t)
+	refused := func(when string) {
+		t.Helper()
+		if c, err := net.Dial("tcp", addr); err == nil {
+			c.Close()
+			t.Fatalf("%s: dial %s connected, want refused", when, addr)
+		}
+		if ln, err := net.Listen("tcp", addr); err == nil {
+			ln.Close()
+			t.Fatalf("%s: another listener took %s", when, addr)
+		}
+	}
+	refused("before any listener")
+	for round := 1; round <= 3; round++ {
+		ln, err := listen()
+		if err != nil {
+			t.Fatalf("round %d: listen: %v", round, err)
+		}
+		go func() {
+			if c, err := ln.Accept(); err == nil {
+				c.Close()
+			}
+		}()
+		c, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatalf("round %d: dial while listening: %v", round, err)
+		}
+		c.Close()
+		ln.Close()
+		refused("after round " + strconv.Itoa(round))
+	}
+}
+
 func TestDeadAddrStaysDeadForTheTest(t *testing.T) {
 	addr := deadAddr(t)
 	if ln, err := net.Listen("tcp", addr); err == nil {
@@ -137,4 +174,49 @@ func TestDeadAddrStaysDeadForTheTest(t *testing.T) {
 	if _, err := reviveDeadAddr(addr); err == nil {
 		t.Fatal("revived the same address twice")
 	}
+}
+
+// heldTCPPort is a loopback address whose upstream a test can start, stop
+// and start again, with the port kept from everyone else the whole time.
+// A socket bound with SO_REUSEPORT and never listening holds it; each call
+// to listen binds a listener beside it with SO_REUSEPORT, which only this
+// process can do (the kernel matches the user, and a listener without the
+// option is refused). While no listener is open, connections are refused
+// at once, as for deadAddr. Reserving a port and closing it, as the restart
+// witness did until 2026-11-11, let another test process take it between
+// restarts ("bind: address already in use" on CI).
+func heldTCPPort(t *testing.T) (addr string, listen func() (net.Listener, error)) {
+	t.Helper()
+	syscall.ForkLock.RLock()
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0)
+	if err == nil {
+		syscall.CloseOnExec(fd)
+	}
+	syscall.ForkLock.RUnlock()
+	if err != nil {
+		t.Fatalf("socket: %v", err)
+	}
+	t.Cleanup(func() { syscall.Close(fd) })
+	if err := syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, unix.SO_REUSEPORT, 1); err != nil {
+		t.Fatalf("SO_REUSEPORT: %v", err)
+	}
+	if err := syscall.Bind(fd, &syscall.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}); err != nil {
+		t.Fatalf("bind 127.0.0.1:0: %v", err)
+	}
+	sa, err := syscall.Getsockname(fd)
+	in4, ok := sa.(*syscall.SockaddrInet4)
+	if err != nil || !ok {
+		t.Fatalf("getsockname: %T, %v; want an IPv4 address", sa, err)
+	}
+	addr = net.JoinHostPort("127.0.0.1", strconv.Itoa(in4.Port))
+	lc := net.ListenConfig{Control: func(_, _ string, c syscall.RawConn) error {
+		var serr error
+		if err := c.Control(func(fd uintptr) {
+			serr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, unix.SO_REUSEPORT, 1)
+		}); err != nil {
+			return err
+		}
+		return serr
+	}}
+	return addr, func() (net.Listener, error) { return lc.Listen(context.Background(), "tcp", addr) }
 }

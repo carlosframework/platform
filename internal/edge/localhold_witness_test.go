@@ -277,44 +277,14 @@ func witnessEdge(t *testing.T, reg *registry.Registry, hold localHold) *Edge {
 	return e
 }
 
-// reserveLoopbackAddr picks a free 127.0.0.1 port and releases it, so the
-// route can name an address the upstream binds later.
-func reserveLoopbackAddr(t *testing.T) string {
-	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve port: %v", err)
-	}
-	addr := l.Addr().String()
-	l.Close()
-	return addr
-}
-
-// listenTCPFixed binds addr, retrying briefly in case the kernel has not yet
-// released it.
-func listenTCPFixed(addr string) func() (net.Listener, error) {
-	return func() (net.Listener, error) {
-		var lastErr error
-		for i := 0; i < 50; i++ {
-			l, err := net.Listen("tcp", addr)
-			if err == nil {
-				return l, nil
-			}
-			lastErr = err
-			time.Sleep(20 * time.Millisecond)
-		}
-		return nil, lastErr
-	}
-}
-
 func witnessTCPEdge(t *testing.T, hold localHold) (*Edge, func() (net.Listener, error)) {
 	t.Helper()
-	addr := reserveLoopbackAddr(t)
+	addr, listen := heldTCPPort(t)
 	reg := openReg(t)
 	if err := reg.Upsert(registry.Route{Host: witnessHost, Kind: "service", Addr: addr, Status: "ready"}); err != nil {
 		t.Fatalf("upsert: %v", err)
 	}
-	return witnessEdge(t, reg, hold), listenTCPFixed(addr)
+	return witnessEdge(t, reg, hold), listen
 }
 
 // TestLocalUpstreamRestartWitness restarts a local upstream under load and
@@ -353,7 +323,7 @@ func TestLocalUpstreamRestartWitness(t *testing.T) {
 	// requests wait for its readmission, and readmission takes up to R.
 	t.Run("probed", func(t *testing.T) {
 		t.Parallel()
-		addr := reserveLoopbackAddr(t)
+		addr, listen := heldTCPPort(t)
 		h := provision.Health{Path: "/healthz", IntervalMS: 100, FailAfter: 1, RiseAfter: 2}
 		reg := openReg(t)
 		if err := reg.Upsert(registry.Route{Host: witnessHost, Kind: "service", Addrs: addr, Health: healthJSON(t, h), Status: "ready"}); err != nil {
@@ -365,7 +335,7 @@ func TestLocalUpstreamRestartWitness(t *testing.T) {
 		if got, ok := e.probers.Hold(witnessHost); !ok || got != min(hold.dial+r, hold.cap) {
 			t.Fatalf("Hold = (%v, %v), want (%v, true)", got, ok, min(hold.dial+r, hold.cap))
 		}
-		st := runRestartWitness(t, e, listenTCPFixed(addr))
+		st := runRestartWitness(t, e, listen)
 		logWitness(t, "probed", st)
 		checkWitness(t, st, r)
 	})

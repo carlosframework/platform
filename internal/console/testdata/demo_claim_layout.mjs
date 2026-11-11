@@ -77,12 +77,19 @@ export const watchClaimCSP = `
     const record = () => {
       const stage = claim.dataset.state === 'claimed' ? 4 : Number(progress.dataset.stage);
       if (stage === last) return;
-      // The server-rendered stage is on screen from the first contentful
-      // paint, which a cold or busy browser can reach before this event
-      // fires. The page counts its 650 ms from its own paint, so timing the
-      // first stage from here would short it (644.9 ms on CI, 2026-11-10).
+      // The first stage is timed from when the document finished parsing
+      // (domInteractive), which is always before the page's script starts
+      // its own 650 ms clock. This event can fire after the page has
+      // already painted and started that clock, and the first-paint entry
+      // may not be posted yet, so timing from here, or from first paint
+      // when it is missing, shorted the stage (644.9 ms and 648.4 ms on CI,
+      // 2026-11-10/11).
       let time = performance.now();
-      if (last === undefined) time = Math.min(time, performance.getEntriesByName('first-contentful-paint')[0]?.startTime ?? time);
+      if (last === undefined) {
+        const nav = performance.getEntriesByType('navigation')[0];
+        const paint = performance.getEntriesByName('first-contentful-paint')[0];
+        time = Math.min(time, nav?.domInteractive || time, paint?.startTime ?? time);
+      }
       window.claimStageTimes.push({stage,time});
       last = stage;
     };
