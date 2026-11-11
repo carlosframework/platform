@@ -401,7 +401,12 @@ func installScanSuccessorValidator(t *testing.T, x *scanRig, boxes ...hadepartur
 	t.Helper()
 	a, _, _ := departureArmFixtureBucket(t, x.d.Box.Scope.DataBucket)
 	signer := boxidtest.NewSigner(t)
-	a.Registry = x.r
+	// The armed controller keeps the fixture's own registry. Its work loop
+	// steps as soon as the journal is ready, with the real clock; on the
+	// rig's registry that step reserved the rig's departure until wall time
+	// plus 30 s, so the rig's next pass at its fixed clock found nothing due
+	// (CI flake "0 0" in TestDeparturePoolCoverage). The validator only reads
+	// identities the loop below records, so it needs no shared journal.
 	a.Self = x.c.cfg.Self
 	a.Verifier = boxid.Verifier{Account: x.d.Box.Account, Certs: signer.Certs()}
 	a.OpenStore = x.c.cfg.OpenStore
