@@ -890,13 +890,12 @@ func TestOperatorCountsAtScale(t *testing.T) {
 // 102.5 ms against 100), so one run measures the worker, not the query.
 const scaleTimingRuns = 5
 
-// bestOfScaleRuns runs run scaleTimingRuns times and returns the fastest.
+// bestOfScaleRuns runs run scaleTimingRuns times and returns the fastest,
+// each timed by scaleCost.
 func bestOfScaleRuns(run func()) time.Duration {
 	var best time.Duration
 	for i := 0; i < scaleTimingRuns; i++ {
-		start := time.Now()
-		run()
-		if took := time.Since(start); i == 0 || took < best {
+		if took := scaleCost(run); i == 0 || took < best {
 			best = took
 		}
 	}

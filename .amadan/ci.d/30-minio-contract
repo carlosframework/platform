@@ -32,6 +32,7 @@
 # loopback only, its data directory is the job's private /tmp tmpfs, and
 # it dies with the job's PID namespace. Nothing persists on the box.
 set -eu
+. .amadan/go-toolchain.sh
 
 # Fail on a missing tool by name rather than by a confusing error forty
 # lines down. Both are present on the runner; this is here so that a

@@ -45,6 +45,7 @@
 # line, with the Makefile's note on why; they are still in force here,
 # just not written down twice.
 set -eu
+. .amadan/go-toolchain.sh
 
 # The build runs beside the tests rather than before them: neither needs
 # the other, and the gate's wall clock is whichever finishes last.

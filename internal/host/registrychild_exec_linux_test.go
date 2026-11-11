@@ -137,11 +137,30 @@ func TestRegistryChildFDHelper(t *testing.T) {
 		if err != nil {
 			os.Exit(21)
 		}
-		if target != "anon_inode:[eventpoll]" && target != "anon_inode:[eventfd]" {
+		if target != "anon_inode:[eventpoll]" && target != "anon_inode:[eventfd]" && !goRuntimeCgroupFD(target) {
+			// Name the descriptor, so a failure says what leaked.
+			fmt.Fprintf(os.Stderr, "unexpected fd %d -> %s\n", fd, target)
 			os.Exit(22)
 		}
 	}
 	os.Exit(0)
+}
+
+// goRuntimeCgroupFD reports whether target is the CPU limit file the
+// child's own Go runtime holds open (internal/runtime/cgroup's quotaFD,
+// since Go 1.25) to follow its cgroup's limit for GOMAXPROCS. The child
+// opens it itself, close-on-exec, at startup, so it says nothing about
+// what the parent let through. It exists only where the cgroup sets a
+// CPU limit: every CI job's does, a desktop session's usually not.
+func goRuntimeCgroupFD(target string) bool {
+	if !strings.HasPrefix(target, "/sys/fs/cgroup/") {
+		return false
+	}
+	switch filepath.Base(target) {
+	case "cpu.max", "cpu.cfs_quota_us", "cpu.cfs_period_us":
+		return true
+	}
+	return false
 }
 
 func TestRegistryChildPinnedExecutableAndMinimalFDs(t *testing.T) {

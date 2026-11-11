@@ -445,6 +445,27 @@ type harness struct {
 	// policyHook, when set, runs at the start of every policy load, with no
 	// lock held: a test's window into the planner's policy read.
 	policyHook func()
+	// logMu guards logs, the manager's log lines, in order.
+	logMu sync.Mutex
+	logs  []string
+}
+
+func (h *harness) logf(f string, args ...any) {
+	h.logMu.Lock()
+	defer h.logMu.Unlock()
+	h.logs = append(h.logs, fmt.Sprintf(f, args...))
+}
+
+// logged reports whether the manager has logged a line containing s.
+func (h *harness) logged(s string) bool {
+	h.logMu.Lock()
+	defer h.logMu.Unlock()
+	for _, l := range h.logs {
+		if strings.Contains(l, s) {
+			return true
+		}
+	}
+	return false
 }
 
 func newHarness(t *testing.T, hosts ...string) *harness {
@@ -467,7 +488,7 @@ func newHarness(t *testing.T, hosts ...string) *harness {
 	h.m = NewManager(ctx, Deps{
 		Act: h.probe, Routes: h.rows, Book: h.book, OptDir: h.opt, DataDir: h.data, Box: "box-1",
 		Demand: h.demand, Policy: h.policy, Pointer: h.pointerFor, Events: h.events,
-		Touch: func() { h.touched.Add(1) }, Now: h.clock, Logf: func(string, ...any) {},
+		Touch: func() { h.touched.Add(1) }, Now: h.clock, Logf: h.logf,
 	})
 	return h
 }

@@ -7,10 +7,12 @@ import {checkClaimMotion} from './demo_claim_motion.mjs';
 // The page holds each stage, and a working button, for 650 ms by its own
 // timers. Chromium runs timers in whole milliseconds and coarsens
 // performance.now() (about 0.1 ms, with jitter), so a hold the page kept
-// can measure a fraction under 650 here: 649.8 ms on CI, 2026-11-11. One
-// millisecond of slack absorbs that; a page that skipped its hold would
-// still come up hundreds of milliseconds short.
-const heldAtLeast = 649;
+// can measure a little under 650 here: 649.8 ms on CI, and 648.5 ms on a
+// loaded CI worker later the same day (2026-11-11, #897). Ten milliseconds
+// of slack absorbs that. A page that skipped its hold would still come up
+// hundreds of milliseconds short, and one that shortened it noticeably
+// still fails.
+const heldAtLeast = 640;
 
 const [binary, profile, target, screenshots, expectedError] = process.argv.slice(2);
 const chrome = spawn(binary, ['--headless', '--no-sandbox', '--disable-gpu',

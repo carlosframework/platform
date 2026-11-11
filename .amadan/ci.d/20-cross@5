@@ -23,6 +23,7 @@
 # itself in the shard that failed, instead of being the first line of a
 # combined log.
 set -eu
+. .amadan/go-toolchain.sh
 
 shard=${AMADAN_SHARD:?this step must be run by amadan CI, which sets AMADAN_SHARD}
 shards=${AMADAN_SHARD_COUNT:?this step must be run by amadan CI, which sets AMADAN_SHARD_COUNT}

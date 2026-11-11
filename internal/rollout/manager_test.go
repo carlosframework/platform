@@ -1168,10 +1168,9 @@ func TestAPointerClearRequeuesBeforeTheNextChannelIsRead(t *testing.T) {
 		if reads.Add(1) != 2 {
 			return
 		}
-		h.m.mu.Lock()
-		n := len(h.m.retried)
-		h.m.mu.Unlock()
-		if n == 0 {
+		// Not len(m.retried): retryBuild pokes the scheduler, which may
+		// attempt the build and clear its entry before this second read.
+		if !h.logged("build v2 retried") {
 			requeuedLate.Store(true)
 		}
 	}
