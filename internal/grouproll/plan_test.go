@@ -150,13 +150,13 @@ func TestPlanRefusals(t *testing.T) {
 				}
 			})
 		}, []string{"blocked"}},
-		// The script's plan reads the observation without catching a
-		// missing file: FileNotFoundError reaches check() as record.
+		// The script's plan reported a missing observation as record; the
+		// verb says observation, as its preflight does.
 		{"no observation", fakeIID, newSHA, func(h *harness) {
 			if err := os.Remove(h.state.ObservationPath()); err != nil {
 				h.t.Fatal(err)
 			}
-		}, []string{"record"}},
+		}, []string{"observation"}},
 		{"other observation", fakeIID, newSHA, func(h *harness) {
 			h.withLock(func() {
 				if err := h.state.Write(h.state.ObservationPath(), map[string]any{"v": 1, "group_arn": h.c.GroupARN,

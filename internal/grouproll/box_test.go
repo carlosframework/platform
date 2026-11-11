@@ -298,9 +298,21 @@ func TestParseFramed(t *testing.T) {
 					t.Fatal("an uncertain outcome is also a refusal")
 				}
 			case c.Refusal != "":
+				// V15: where the script said "remote" for a verb that exited
+				// non-zero (drain keeps its own report parsing), the verb's last
+				// printable line is carried
+				// (remote_said), when there is one.
+				want, detail := c.Refusal, ""
+				if want == "remote" && c.Verb != "drain" {
+					if m := framedBody(c.Text, c.Nonce); m != nil && m[2] != "0" {
+						if detail = remoteDetail(m[1]); detail != "" {
+							want = "remote_said"
+						}
+					}
+				}
 				var r Refusal
-				if !errors.As(err, &r) || r.Key != c.Refusal {
-					t.Fatalf("got %+v, %v; want refusal %s", got, err, c.Refusal)
+				if !errors.As(err, &r) || r.Key != want || (want == "remote_said" && r.Args["detail"] != detail) {
+					t.Fatalf("got %+v, %v; want refusal %s %q", got, err, want, detail)
 				}
 			default:
 				if err != nil {
@@ -506,5 +518,46 @@ func TestRemoteCommandDrainPeers(t *testing.T) {
 	}
 	if _, err := RemoteCommand("drain", BoxArgs{Transaction: "t6", Peers: many[:MaxDrainPeers]}, nonce); err != nil {
 		t.Errorf("%d peers: %v", MaxDrainPeers, err)
+	}
+}
+
+// framedBody is ParseFramed's single frame match (body, exit code), or nil.
+func framedBody(text, nonce string) []string {
+	frame := regexp.MustCompile(`(?s)` + regexp.QuoteMeta(nonce) + `:BEGIN\r?\n(.*?)\r?\n` +
+		regexp.QuoteMeta(nonce) + `:END:([0-9]+)(?:\r?\n|$)`)
+	m := frame.FindAllStringSubmatch(text, -1)
+	if len(m) != 1 {
+		return nil
+	}
+	return m[0]
+}
+
+// The member's own refusal reaches the operator: the last non-empty line,
+// non-printable characters (an escape sequence, a bell) made
+// spaces, cut to cancelDetail characters; nothing printable keeps "remote".
+func TestRemoteDetail(t *testing.T) {
+	nonce := strings.Repeat("a", 32)
+	frame := func(body, code string) string {
+		return "noise\n" + nonce + ":BEGIN\n" + body + "\n" + nonce + ":END:" + code + "\n"
+	}
+	_, err := ParseFramed(frame("staging\nprepare: pointer artifact does not match requested digest", "1"), nonce, "prepare")
+	var r Refusal
+	if !errors.As(err, &r) || r.Key != "remote_said" || r.Args["detail"] != "prepare: pointer artifact does not match requested digest" {
+		t.Fatalf("prepare refusal: %v", err)
+	}
+	if got := r.Error(); got != "The command on the member failed: prepare: pointer artifact does not match requested digest" {
+		t.Fatalf("text %q", got)
+	}
+	_, err = ParseFramed(frame("\x1b[31mred\x1b[0m\x07 bad", "1"), nonce, "apply")
+	if !errors.As(err, &r) || r.Args["detail"] != "[31mred [0m bad" {
+		t.Fatalf("escapes: %q", r.Args["detail"])
+	}
+	_, err = ParseFramed(frame(strings.Repeat("x", cancelDetail+10)+"END", "1"), nonce, "apply")
+	if !errors.As(err, &r) || len([]rune(r.Args["detail"])) != cancelDetail || !strings.HasSuffix(r.Args["detail"], "END") {
+		t.Fatalf("long: %d", len(r.Args["detail"]))
+	}
+	_, err = ParseFramed(frame(" \t\x00", "1"), nonce, "apply")
+	if !errors.As(err, &r) || r.Key != "remote" {
+		t.Fatalf("blank: %v", err)
 	}
 }

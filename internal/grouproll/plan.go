@@ -111,9 +111,11 @@ func (e *Engine) Plan(ctx context.Context, iid, sha string) (ok bool, err error)
 	if snapped {
 		check(require(shapeOK(snap.View, iid), "shape"))
 		check(func() error {
+			// A missing or unreadable observation is the observation's
+			// refusal, as preflight says it (the script said "record").
 			obs, err := e.s.Read(e.s.ObservationPath())
 			if err != nil {
-				return err
+				return refuse("observation")
 			}
 			return require(e.observationOK(obs, snap.View.Template), "observation")()
 		})

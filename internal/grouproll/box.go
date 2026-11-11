@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -521,6 +522,12 @@ func ParseFramed(text, nonce, verb string) (BoxResult, error) {
 		return BoxResult{Verb: verb, Value: map[string]any{"exit": int64(1), "detail": d}, Exit: 1, Detail: d}, nil
 	}
 	if code != "0" {
+		// The verb's own refusal (prepare's "pointer artifact does not
+		// match requested digest", say) is the operator's best clue: carry
+		// its last line, printable characters only.
+		if d := remoteDetail(body); d != "" {
+			return BoxResult{}, Refusal{Key: "remote_said", Args: map[string]string{"detail": d}}
+		}
 		return BoxResult{}, Refusal{Key: "remote"}
 	}
 	switch verb {
@@ -537,6 +544,32 @@ func ParseFramed(text, nonce, verb string) (BoxResult, error) {
 		return BoxResult{Verb: verb, Value: v}, nil
 	}
 	return BoxResult{Verb: verb, Value: map[string]any{}}, nil
+}
+
+// remoteDetail is the tail of a failed verb's output for the operator: its
+// last non-empty line, with every non-printable character replaced by a
+// space and cut to its last cancelDetail characters. Empty when the
+// output has no printable text.
+func remoteDetail(body string) string {
+	lines := pythonSplitLines(body)
+	for i := len(lines) - 1; i >= 0; i-- {
+		clean := strings.Map(func(r rune) rune {
+			if unicode.IsPrint(r) {
+				return r
+			}
+			return ' '
+		}, lines[i])
+		clean = strings.Join(strings.Fields(clean), " ")
+		if clean == "" {
+			continue
+		}
+		detail := []rune(clean)
+		if len(detail) > cancelDetail {
+			detail = detail[len(detail)-cancelDetail:]
+		}
+		return string(detail)
+	}
+	return ""
 }
 
 // drainOutput is AWS.drain_output. The verb prints its report as one JSON

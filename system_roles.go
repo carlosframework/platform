@@ -145,7 +145,7 @@ func systemGroupCommand() *clireg.Node {
 			noHint(skipGolden(raw("cancel-drain", clireg.Operator, runSystemGroupCancelDrain), groupVerbGolden)),
 			systemGroupProbeCommand(),
 		},
-		Fallback: systemRolesFallback,
+		Fallback: systemGroupFallback,
 	}
 }
 

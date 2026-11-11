@@ -110,6 +110,38 @@ func groupProbeHelp(args []string) int {
 	return 2
 }
 
+// systemGroupFallback is bare `carlos system group`, its -h, and a verb it
+// does not have: the group's own help.
+func systemGroupFallback(args, _ []string) { os.Exit(runSystemGroup("", args)) }
+
+// groupVerbsHelp is the verb list groupHelp prints, in the order an
+// operator meets them.
+var groupVerbsHelp = []struct{ verb, key string }{
+	{"plan", "plan"}, {"roll", "roll"}, {"replace", "replace"}, {"remove", "remove"},
+	{"rollback", "rollback"}, {"resume", "resume"}, {"return", "return"}, {"status", "status"},
+	{"abandon", "abandon"}, {"close-lost", "close-lost"}, {"cancel-drain", "cancel_drain"},
+	{"probe", "probe_help"},
+}
+
+// groupHelp is the group's help: on stdout for -h, else on stderr with the
+// usage status, as groupProbeHelp.
+func groupHelp(args []string) int {
+	var b strings.Builder
+	b.WriteString(grouproll.Text("help_group") + "\n\n")
+	for _, v := range groupVerbsHelp {
+		fmt.Fprintf(&b, "  %-13s %s\n", v.verb, grouproll.Text(v.key))
+	}
+	// role goes through the console, not the group config; its line is
+	// the one carlos system's own help prints.
+	b.WriteString("  role <region> <default|legacy>\n")
+	if len(args) == 1 && (args[0] == "-h" || args[0] == "-help" || args[0] == "--help") {
+		fmt.Fprint(groupEnv.stdout, b.String())
+		return 0
+	}
+	fmt.Fprint(groupEnv.stderr, b.String())
+	return 2
+}
+
 // groupFlags are one verb's flags, as the script's argparse declares them.
 type groupFlags struct {
 	config, attendedBy, member, sha, transaction string
@@ -281,6 +313,12 @@ func attendedBy(flagValue string) string {
 // files from the environment; load the config; isolate the environment
 // for its profile (before any goroutine starts); then the verb.
 func runSystemGroup(verb string, args []string) int {
+	// The group's help reads nothing and changes nothing, so it prints
+	// anywhere, as root and on a box too: the CLI golden must not depend
+	// on the machine it runs on (Astra r1 P1).
+	if verb == "" {
+		return groupHelp(args)
+	}
 	if !groupSupported {
 		return groupRefused(grouproll.Refusal{Key: "windows"})
 	}

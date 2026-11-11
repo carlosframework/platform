@@ -538,6 +538,46 @@ func TestCLIProbeLeaves(t *testing.T) {
 	}
 }
 
+// Bare carlos system group, its -h and an unknown verb print the group's
+// help (every verb with its line), on any machine.
+func TestCLIGroupHelp(t *testing.T) {
+	h := newGroupHarness(t)
+	if rc := h.run("", "-h"); rc != 0 || h.stderr.Len() != 0 {
+		t.Fatalf("-h: rc %d stderr %q", rc, h.stderr.String())
+	}
+	out := h.stdout.String()
+	if !strings.HasPrefix(out, grouproll.Text("help_group")+"\n\n") {
+		t.Fatalf("-h: %q", out)
+	}
+	for _, v := range groupVerbsHelp {
+		if !strings.Contains(out, "  "+v.verb+" ") || !strings.Contains(out, grouproll.Text(v.key)+"\n") {
+			t.Errorf("-h lacks %s: %q", v.verb, out)
+		}
+	}
+	for _, args := range [][]string{nil, {"zz-unknown"}} {
+		h = newGroupHarness(t)
+		if rc := h.run("", args...); rc != 2 || h.stdout.Len() != 0 || h.stderr.String() != out || len(h.steps) != 0 {
+			t.Errorf("%v: rc %d stderr %q", args, rc, h.stderr.String())
+		}
+	}
+	if !strings.Contains(out, "  role <region> <default|legacy>\n") {
+		t.Errorf("-h lacks role: %q", out)
+	}
+	// Every registered child is in the help.
+	for _, c := range systemGroupCommand().Children {
+		if !strings.Contains(out, "  "+c.Name+" ") {
+			t.Errorf("-h lacks registered %s", c.Name)
+		}
+	}
+	// Help reads and changes nothing, so it prints as root too: the CLI
+	// golden does not depend on the machine.
+	h = newGroupHarness(t)
+	groupEnv.geteuid = func() int { return 0 }
+	if rc := h.run("", "-h"); rc != 0 || h.stdout.String() != out {
+		t.Fatalf("as root: rc %d stdout %q stderr %q", rc, h.stdout.String(), h.stderr.String())
+	}
+}
+
 // The registry routes system group probe's five leaves.
 func TestCLIProbeRegistry(t *testing.T) {
 	var probe *clireg.Node

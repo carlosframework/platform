@@ -60,7 +60,7 @@ func (a *Adapter) bucketClient(ctx context.Context, bucket string) (*s3.Client, 
 	defer a.bucketsMu.Unlock()
 	region, ok := a.bucketRegion[bucket]
 	if !ok {
-		got, err := call(ctx, func(ctx context.Context) (string, error) { return headBucketRegion(ctx, a.s3, bucket) })
+		got, err := readCall(ctx, func(ctx context.Context) (string, error) { return headBucketRegion(ctx, a.s3, bucket) })
 		if err != nil {
 			var u grouproll.Uncertain
 			if ctx.Err() != nil || (errors.As(err, &u) && (u.Timeout || u.OutputTooLarge)) {
@@ -140,7 +140,8 @@ type object struct {
 	etag string
 }
 
-// read runs fn on bucket's regional store, as one bounded provider call.
+// read runs fn on bucket's regional store, as one bounded provider read
+// (retried while S3 throttles it, readCall).
 func read[T any](ctx context.Context, r readStore, fn func(context.Context, *release.S3Store) (T, error)) (T, error) {
 	var zero T
 	c, err := r.a.bucketClient(ctx, r.bucket)
@@ -148,7 +149,7 @@ func read[T any](ctx context.Context, r readStore, fn func(context.Context, *rel
 		return zero, err
 	}
 	store := &release.S3Store{Client: c, Bucket: r.bucket}
-	return call(ctx, func(ctx context.Context) (T, error) {
+	return readCall(ctx, func(ctx context.Context) (T, error) {
 		out, err := fn(ctx, store)
 		// A 301 whose body stalled or overran the cap keeps call's
 		// timeout or cap answer: only a whole 301 is a wrong region.

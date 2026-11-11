@@ -331,12 +331,13 @@ func TestSessionPluginExitNonzero(t *testing.T) {
 }
 
 func TestSessionFrameParsed(t *testing.T) {
-	// The verb's own refusal (frame code 3) is ParseFramed's remote.
+	// The verb's own refusal (frame code 3) is ParseFramed's remote_said,
+	// carrying the verb's last line (V15).
 	withFakePlugin(t, fakeControl{Body: statusBody, Code: "3"})
 	a, _ := sessionAdapter(t, "eu-west-1")
 	_, err := a.Run(ctx, testIID, "status", grouproll.BoxArgs{}, func(string) {})
-	if k := refusalKey(t, err); k != "remote" {
-		t.Fatalf("refusal %q, want remote", k)
+	if k := refusalKey(t, err); k != "remote_said" {
+		t.Fatalf("refusal %q, want remote_said", k)
 	}
 }
 

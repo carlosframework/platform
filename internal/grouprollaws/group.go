@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"math/rand/v2"
 	"net"
 	"regexp"
 	"strconv"
@@ -17,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	"github.com/aws/aws-sdk-go-v2/service/autoscaling"
 	astypes "github.com/aws/aws-sdk-go-v2/service/autoscaling/types"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
@@ -176,6 +178,57 @@ func call[T any](parent context.Context, fn func(context.Context) (T, error)) (T
 	return zero, grouproll.Uncertain{Key: "api"}
 }
 
+// readCall is call for a read, retried while AWS throttles it: up to
+// throttleAttempts calls, each under call's own bound, with a jittered
+// backoff of about 1, 2 and 4 seconds between them (capped by the caller's
+// context). Only a throttling answer is retried; any other failure, and a
+// throttle on the last attempt, is call's answer as before, so the verb
+// still fails closed. Writes and box sessions never come through here: a
+// write's outcome after a failure is unknown, and retrying it is the
+// engine's decision, not the adapter's.
+func readCall[T any](parent context.Context, fn func(context.Context) (T, error)) (T, error) {
+	for attempt := 1; ; attempt++ {
+		var raw error
+		out, err := call(parent, func(ctx context.Context) (T, error) {
+			o, e := fn(ctx)
+			raw = e
+			return o, e
+		})
+		if err == nil || attempt >= throttleAttempts || parent.Err() != nil || !throttled(raw) {
+			return out, err
+		}
+		if werr := throttleWait(parent, attempt); werr != nil {
+			var zero T
+			return zero, werr
+		}
+	}
+}
+
+// throttleAttempts bounds readCall: the first call and three retries.
+const throttleAttempts = 4
+
+// throttled is the SDK's own throttle classification (error codes such as
+// Throttling, ThrottlingException, RequestLimitExceeded, SlowDown, and an
+// HTTP 429), the errors its standard retryer backs off on.
+func throttled(err error) bool {
+	return err != nil && retry.IsErrorThrottles(retry.DefaultThrottles).IsErrorThrottle(err) == aws.TrueTernary
+}
+
+// throttleWait sleeps before retry number attempt (1-based): 2^(attempt-1)
+// seconds, jittered to between half and all of it. A test replaces it.
+var throttleWait = func(ctx context.Context, attempt int) error {
+	base := time.Second << (attempt - 1)
+	d := base/2 + time.Duration(rand.Int64N(int64(base/2)+1))
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
 // malformed is a response missing a field the script read with [] (a
 // KeyError there): the call's answer is unusable, as a failed call is.
 func malformed() error { return grouproll.Uncertain{Key: "api"} }
@@ -214,7 +267,7 @@ func intOf(p *int32) (int, bool) {
 // Describe is the script's "group": DescribeAutoScalingGroups for the
 // configured group, exactly one group or scope.
 func (a *Adapter) Describe(ctx context.Context) (grouproll.GroupView, error) {
-	out, err := call(ctx, func(ctx context.Context) (*autoscaling.DescribeAutoScalingGroupsOutput, error) {
+	out, err := readCall(ctx, func(ctx context.Context) (*autoscaling.DescribeAutoScalingGroupsOutput, error) {
 		return a.autoscaling.DescribeAutoScalingGroups(ctx, &autoscaling.DescribeAutoScalingGroupsInput{
 			AutoScalingGroupNames: []string{a.c.Group},
 		})
@@ -269,7 +322,7 @@ func (a *Adapter) Describe(ctx context.Context) (grouproll.GroupView, error) {
 // registered twice (another port) with different states is "unknown", so a
 // duplicate registration cannot hide draining.
 func (a *Adapter) Targets(ctx context.Context, arn string) (map[string]string, error) {
-	out, err := call(ctx, func(ctx context.Context) (*elbv2.DescribeTargetHealthOutput, error) {
+	out, err := readCall(ctx, func(ctx context.Context) (*elbv2.DescribeTargetHealthOutput, error) {
 		return a.elb.DescribeTargetHealth(ctx, &elbv2.DescribeTargetHealthInput{TargetGroupArn: aws.String(arn)})
 	})
 	if err != nil {
@@ -294,7 +347,7 @@ func (a *Adapter) Targets(ctx context.Context, arn string) (map[string]string, e
 
 // Hook is the script's "hooks": exactly one configured hook, else hook.
 func (a *Adapter) Hook(ctx context.Context) (grouproll.Hook, error) {
-	out, err := call(ctx, func(ctx context.Context) (*autoscaling.DescribeLifecycleHooksOutput, error) {
+	out, err := readCall(ctx, func(ctx context.Context) (*autoscaling.DescribeLifecycleHooksOutput, error) {
 		return a.autoscaling.DescribeLifecycleHooks(ctx, &autoscaling.DescribeLifecycleHooksInput{
 			AutoScalingGroupName: aws.String(a.c.Group),
 			LifecycleHookNames:   []string{a.c.Hook},
@@ -321,7 +374,7 @@ func (a *Adapter) Hook(ctx context.Context) (grouproll.Hook, error) {
 // Online is the script's "online": the member is the one Session Manager
 // instance listed for its id, and its ping status is Online.
 func (a *Adapter) Online(ctx context.Context, iid string) (bool, error) {
-	out, err := call(ctx, func(ctx context.Context) (*ssm.DescribeInstanceInformationOutput, error) {
+	out, err := readCall(ctx, func(ctx context.Context) (*ssm.DescribeInstanceInformationOutput, error) {
 		return a.ssm.DescribeInstanceInformation(ctx, &ssm.DescribeInstanceInformationInput{
 			Filters: []ssmtypes.InstanceInformationStringFilter{{Key: aws.String("InstanceIds"), Values: []string{iid}}},
 		})
@@ -360,7 +413,7 @@ func activityKind(description string) string {
 // whose description names iid as a whole word, classified enter, exit or
 // terminate; the rest are ignored.
 func (a *Adapter) Activities(ctx context.Context, iid string) ([]grouproll.Activity, error) {
-	out, err := call(ctx, func(ctx context.Context) (*autoscaling.DescribeScalingActivitiesOutput, error) {
+	out, err := readCall(ctx, func(ctx context.Context) (*autoscaling.DescribeScalingActivitiesOutput, error) {
 		return a.autoscaling.DescribeScalingActivities(ctx, &autoscaling.DescribeScalingActivitiesInput{
 			AutoScalingGroupName: aws.String(a.c.Group),
 		})
@@ -391,7 +444,7 @@ func (a *Adapter) Activities(ctx context.Context, iid string) ([]grouproll.Activ
 // Membership is the script's "instance" as the probe reads it: the
 // member's own DescribeAutoScalingInstances row. More than one row is api.
 func (a *Adapter) Membership(ctx context.Context, iid string) (grouproll.MemberRow, bool, error) {
-	out, err := call(ctx, func(ctx context.Context) (*autoscaling.DescribeAutoScalingInstancesOutput, error) {
+	out, err := readCall(ctx, func(ctx context.Context) (*autoscaling.DescribeAutoScalingInstancesOutput, error) {
 		return a.autoscaling.DescribeAutoScalingInstances(ctx, &autoscaling.DescribeAutoScalingInstancesInput{
 			InstanceIds: []string{iid},
 		})
@@ -430,7 +483,7 @@ func (a *Adapter) Instance(ctx context.Context, iid string) (grouproll.InstanceS
 	if err := requireIID(iid, "record"); err != nil {
 		return grouproll.InstanceState{}, err
 	}
-	out, err := call(ctx, func(ctx context.Context) (*ec2.DescribeInstancesOutput, error) {
+	out, err := readCall(ctx, func(ctx context.Context) (*ec2.DescribeInstancesOutput, error) {
 		return a.ec2.DescribeInstances(ctx, &ec2.DescribeInstancesInput{
 			Filters: []ec2types.Filter{{Name: aws.String("instance-id"), Values: []string{iid}}},
 		})
@@ -492,7 +545,7 @@ func (a *Adapter) TemplateRelease(ctx context.Context, tpl map[string]any) (stri
 		name, _ := tpl["LaunchTemplateName"].(string)
 		in.LaunchTemplateName = aws.String(name)
 	}
-	out, err := call(ctx, func(ctx context.Context) (*ec2.DescribeLaunchTemplateVersionsOutput, error) {
+	out, err := readCall(ctx, func(ctx context.Context) (*ec2.DescribeLaunchTemplateVersionsOutput, error) {
 		return a.ec2.DescribeLaunchTemplateVersions(ctx, in)
 	})
 	if err != nil {
@@ -695,7 +748,7 @@ func (a *Adapter) Terminate(ctx context.Context, iid string) (grouproll.WriteRes
 
 // CallerIdentity is sts:GetCallerIdentity; the engine journals the UserId.
 func (a *Adapter) CallerIdentity(ctx context.Context) (userID, arn string, err error) {
-	out, err := call(ctx, func(ctx context.Context) (*sts.GetCallerIdentityOutput, error) {
+	out, err := readCall(ctx, func(ctx context.Context) (*sts.GetCallerIdentityOutput, error) {
 		return a.sts.GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
 	})
 	if err != nil {
