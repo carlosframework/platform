@@ -369,13 +369,23 @@ func TestDemoAPIAliasStreaming(t *testing.T) {
 					defer cancel()
 					req, _ := http.NewRequestWithContext(ctx, "POST", origin+"/api/demo/apps", pr)
 					req.Header.Set("X-Carlos-Client", "cancel")
-					done := make(chan error, 1)
+					// A cancelled upload never succeeds. Do returns the
+					// cancellation, or the edge's refusal of the broken upload
+					// when that response reached the client first: Transport
+					// may return a response already in flight instead (#897).
+					type answer struct {
+						status int
+						err    error
+					}
+					done := make(chan answer, 1)
 					go func() {
 						resp, err := client.Do(req)
+						a := answer{err: err}
 						if resp != nil {
+							a.status = resp.StatusCode
 							resp.Body.Close()
 						}
-						done <- err
+						done <- a
 					}()
 					if _, err := pw.Write([]byte("x")); err != nil {
 						t.Fatal(err)
@@ -388,9 +398,9 @@ func TestDemoAPIAliasStreaming(t *testing.T) {
 					cancel()
 					pw.CloseWithError(context.Canceled)
 					select {
-					case err := <-done:
-						if err == nil {
-							t.Fatal("cancel succeeded")
+					case a := <-done:
+						if a.err == nil && a.status != http.StatusServiceUnavailable {
+							t.Fatalf("cancel succeeded: %d", a.status)
 						}
 					case <-time.After(3 * time.Second):
 						t.Fatal("client ignored cancellation")
