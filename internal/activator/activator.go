@@ -1617,6 +1617,14 @@ type Service struct {
 	// OnWake.
 	GenerationsFile string
 
+	// background counts work that can still write the box's files after
+	// its caller has its answer: wake goroutines (a wake closes e.ready and
+	// then records the outcome and the generations file), command settle
+	// attempts with their proof's callbacks (cmdHold.settle), and failed
+	// wakes' reapers (reapUnprovenWake). Nothing in the agent waits on it;
+	// tests do, before their files go (#897).
+	background atomic.Int64
+
 	// schedMu guards schedFences, each host's schedule write fence
 	// (schedfence.go). It is never held with a.mu or a fence's own lock.
 	schedMu     sync.Mutex
@@ -2083,6 +2091,8 @@ func (a *Service) refuseWakeLocked(e *actEntry, cancel context.CancelFunc) {
 // requests still need the wake to finish even if the requester who started it
 // hangs up.
 func (a *Service) wake(e *actEntry) {
+	a.background.Add(1)
+	defer a.background.Add(-1)
 	if a.wakeEnded != nil {
 		defer a.wakeEnded(e.host)
 	}

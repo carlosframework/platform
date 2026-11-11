@@ -869,7 +869,13 @@ func (a *Service) reapUnprovenWakesLocked() {
 			continue
 		}
 		u.busy = true
-		go a.reapUnprovenWake(host, u)
+		// Counted from before launch through its last write (Service.background):
+		// it forgets the obligation, then writes the generations file.
+		a.background.Add(1)
+		go func(host string, u *unprovenWake) {
+			defer a.background.Add(-1)
+			a.reapUnprovenWake(host, u)
+		}(host, u)
 	}
 }
 

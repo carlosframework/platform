@@ -296,6 +296,7 @@ func (r *wakeRelRig) service(t *testing.T) *Service {
 		r.b.setStuck(false)
 		r.clk.advance(actStopTimeout + time.Second)
 		a.Shutdown(context.Background())
+		waitBackground(t, a)
 	})
 	return a
 }

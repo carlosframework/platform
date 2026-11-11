@@ -425,6 +425,7 @@ func (a *Service) runReleaseAdmitted(ctx context.Context, e *actEntry, rt regist
 	defer cancel(nil)
 	op := &releaseOp{host: host, build: id, cancel: cancel, owner: e, state: releaseRunning, done: make(chan struct{})}
 	op.hold = newCmdHold("release", instancectl.RoleCmd, func() { cancel(context.Canceled) }, a.now)
+	op.hold.settles = &a.background
 	op.hold.starting = true
 	op.hold.onProven = func() { a.releaseProven(op) }
 	startedClosed := false

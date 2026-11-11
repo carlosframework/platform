@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/carlosframework/platform/internal/instancectl"
@@ -130,12 +131,15 @@ type cmdHold struct {
 	// it, under a.mu, so a stop interrupts a download.
 	cancelPrepare context.CancelFunc
 	started       chan struct{} // closed once StartCmd returned, either way
-	unit          CmdUnit       // written before started is closed; nil when no unit can be running
-	now           func() time.Time
-	mu            sync.Mutex
-	asked         bool // a stop has been asked for; under mu
-	reason        string
-	askedAt       time.Time // when the first stop was asked for; under mu
+	// settles is its Service's background count (Service.background): each
+	// settle attempt counts until its proof's callbacks have run.
+	settles *atomic.Int64
+	unit    CmdUnit // written before started is closed; nil when no unit can be running
+	now     func() time.Time
+	mu      sync.Mutex
+	asked   bool // a stop has been asked for; under mu
+	reason  string
+	askedAt time.Time // when the first stop was asked for; under mu
 	// settling is the settle attempt in flight, nil when none is. A stop
 	// joins it rather than starting a second one. Under mu.
 	settling *cmdSettle
@@ -174,6 +178,13 @@ type cmdHold struct {
 func (h *cmdHold) settled() {
 	if h.afterSettled != nil {
 		h.settledOnce.Do(h.afterSettled)
+	}
+}
+
+// settleStarted counts a settle attempt about to start (see settles).
+func (h *cmdHold) settleStarted() {
+	if h.settles != nil {
+		h.settles.Add(1)
 	}
 }
 
@@ -227,6 +238,7 @@ func (h *cmdHold) stop(ctx context.Context, reason string) error {
 	if at == nil {
 		at = &cmdSettle{done: make(chan struct{})}
 		h.settling = at
+		h.settleStarted()
 		go h.settle(at)
 	}
 	h.mu.Unlock()
@@ -245,6 +257,9 @@ func (h *cmdHold) stop(ctx context.Context, reason string) error {
 // goroutine, and no stop waits for them (fix round 2: proof and the
 // callback's completion are different states, CmdSpec.AfterSettled).
 func (h *cmdHold) settle(at *cmdSettle) {
+	if h.settles != nil {
+		defer h.settles.Add(-1)
+	}
 	err := h.unit.StopAndSettle(context.Background())
 	h.mu.Lock()
 	at.err = err
@@ -286,6 +301,7 @@ func (h *cmdHold) retrySettle(released bool, every time.Duration) {
 	}
 	at := &cmdSettle{done: make(chan struct{})}
 	h.settling = at
+	h.settleStarted()
 	go h.settle(at)
 }
 
@@ -768,6 +784,7 @@ func (a *Service) RunCmd(ctx context.Context, rt registry.Route, spec CmdSpec) (
 	pctx, pcancel := context.WithCancel(ctx)
 	defer pcancel()
 	h := newCmdHold(spec.RunID, role, pcancel, a.now)
+	h.settles = &a.background
 	h.afterSettled = spec.AfterSettled
 	a.mu.Lock()
 	e := a.entries[rt.Host]

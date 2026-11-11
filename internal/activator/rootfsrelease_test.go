@@ -626,6 +626,7 @@ func newReleaseRig(t *testing.T) *releaseRig {
 	a.entries[rt.Host] = e
 	a.mu.Unlock()
 	id := release.StagedIdentity{Version: "v2", StagedPath: filepath.Join(t.TempDir(), "v2", "rootfs.squashfs"), Digest: "bb22"}
+	t.Cleanup(func() { waitBackground(t, a) })
 	return &releaseRig{a: a, b: b, clk: clk, e: e, rt: rt, id: id, sink: sink, held: newOwnedLease(time.Now().Add(time.Hour), false)}
 }
 
