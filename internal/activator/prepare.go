@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/edge"
+	"github.com/carlosframework/platform/internal/execsandbox"
 	"github.com/carlosframework/platform/internal/instancectl"
 	"github.com/carlosframework/platform/internal/instancefs"
 	"github.com/carlosframework/platform/internal/instancekey"
@@ -188,7 +189,14 @@ func (b *ExecBackend) prepareKeyedAt(rt registry.Route, role instancectl.Role, s
 		if rt.Rootfs() && role == instancectl.RoleRun {
 			process = release.ProcessWeb
 		}
-		logs, err = listenLogs(b.logSocketFor(rt.Host, role, gen), b.logEmitter(rt, process))
+		listen := listenLogs
+		if b.SandboxEffective == execsandbox.EffectiveGVisor && role == instancectl.RoleRun {
+			// The gVisor run unit's ExecStartPre connects before its
+			// ExecStart does (logListener): tee every connection, or the
+			// guest's stdout is a closed socket.
+			listen = listenLogsEach
+		}
+		logs, err = listen(b.logSocketFor(rt.Host, role, gen), b.logEmitter(rt, process))
 		if err != nil {
 			if ctl != nil {
 				ctl.Close()
