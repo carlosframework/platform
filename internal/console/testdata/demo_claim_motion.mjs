@@ -45,14 +45,16 @@ const motionState = `(() => {
   };
 })()`;
 
-export async function checkClaimMotion(call, evaluate, until, screenshots, url) {
+// only.Widths and only.Themes narrow the run to some of the variants, so the
+// Go side can split them across tests; absent, every variant runs.
+export async function checkClaimMotion(call, evaluate, until, screenshots, url, only = {}) {
   // Change the fixture's operation, then let the real status endpoint and page
   // script advance the UI. Never manufacture the state attributes in the test.
   const phase = async value => {
     const response = await fetch(new URL('/__test_claim_phase?phase='+value, url), {method:'POST'});
     assert.equal(response.status, 204);
   };
-  for (const width of [390,1280]) for (const theme of ['light','dark']) for (const motion of ['no-preference','reduce']) {
+  for (const width of only.Widths ?? [390,1280]) for (const theme of only.Themes ?? ['light','dark']) for (const motion of ['no-preference','reduce']) {
     await call('Page.navigate', {url:'about:blank'});
     await phase('future-phase');
     await call('Emulation.setDeviceMetricsOverride', {width,height:900,deviceScaleFactor:1,mobile:false});

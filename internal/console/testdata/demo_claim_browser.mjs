@@ -139,8 +139,8 @@ async function runUX(scenes) {
     await until('document.readyState === "complete" && !!document.getElementById("claim")');
     assert.equal(await evaluate('document.getElementById("claim").dataset.state'),scene.State,scene.Name);
     if (scene.Name === 'motion') {
-      await checkClaimMotion(call, evaluate, until, screenshots, scene.URL);
-      process.stdout.write('live progress: centred rings/dots/ticks, spin, flowing path, calm breathe, zero CSP violations; 390/1280 light/dark passed\n');
+      await checkClaimMotion(call, evaluate, until, screenshots, scene.URL, scene);
+      process.stdout.write('live progress: centred rings/dots/ticks, spin, flowing path, calm breathe, zero CSP violations; '+(scene.Widths ?? [390,1280]).join('/')+' '+(scene.Themes ?? ['light','dark']).join('/')+' passed\n');
       continue;
     }
     if (scene.Text) {
@@ -205,7 +205,7 @@ async function runUX(scenes) {
 }
 
 async function liveMotion(scene) {
-  for (const width of [390,1280]) for (const theme of ['light','dark']) for (const motion of ['no-preference','reduce']) {
+  for (const width of scene.Widths ?? [390,1280]) for (const theme of scene.Themes ?? ['light','dark']) for (const motion of ['no-preference','reduce']) {
     await call('Emulation.setDeviceMetricsOverride',{width,height:900,deviceScaleFactor:1,mobile:false});
     await call('Emulation.setEmulatedMedia',{features:[{name:'prefers-color-scheme',value:theme},{name:'prefers-reduced-motion',value:motion}]});
     await call('Page.navigate',{url:scene.URL+'?replay=1'});

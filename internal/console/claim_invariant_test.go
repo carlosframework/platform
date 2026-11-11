@@ -50,6 +50,7 @@ import (
 	"html"
 	"net/http"
 	"reflect"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -235,7 +236,12 @@ var claimCoordinators = map[string]string{
 // behind by waiting for quiet windows (quiesce). Too many at once starve the
 // CPU, and a handler goroutine that misses its window is measured with the
 // wrong request; the bound keeps that contention down.
-const claimCaseParallelism = 8
+//
+// The bound is half the cores, between 8 and 32. A case spends most of its
+// time asleep in those windows: 8 at once kept about one core busy
+// (2026-11-10: 115 s of CPU in 106 s). So CI's 64 cores run 32 at once,
+// while a laptop or a shared dev box keeps the 8 this always was.
+var claimCaseParallelism = max(8, min(32, runtime.GOMAXPROCS(0)/2))
 
 // claimParallelCases counts the claim cases running under t.Parallel. A
 // fixture that swaps process-wide state (a package variable, the log
@@ -385,14 +391,7 @@ func TestClaimConsoleMutationInvariant(t *testing.T) {
 	// (claim_invariant_wakereset_test.go).
 	runClaimLifecycleVariants(t)
 
-	// Reads and nonApp entries are probed with their own valid request on
-	// their own console (claim_invariant_probes_test.go): a request the
-	// handler turned away is not coverage, and a mutator proves its effect
-	// from the world. They run in parallel too, after every door, except the
-	// probes marked serial (claimProbe.serial), which run alone first.
-	t.Run("probes", func(t *testing.T) {
-		runClaimProbes(t, claimFixtures, claimProbes, claimCaseParallelism)
-	})
+	// The probes run in TestClaimConsoleMutationInvariantProbes, below.
 
 	var unreached []string
 	for w := range inventory {
@@ -409,6 +408,22 @@ func TestClaimConsoleMutationInvariant(t *testing.T) {
 	for _, w := range unreached {
 		t.Errorf("app-scoped writer %s is reached by no door's open run and has no reason in claimWriterReasons", w)
 	}
+}
+
+// TestClaimConsoleMutationInvariantProbes probes reads and nonApp entries,
+// each with its own valid request on its own console
+// (claim_invariant_probes_test.go): a request the handler turned away is not
+// coverage, and a mutator proves its effect from the world. They run in
+// parallel, except the probes marked serial (claimProbe.serial), which run
+// alone first.
+//
+// They are their own top-level test, not a step of
+// TestClaimConsoleMutationInvariant, so the CI gate can deal them to another
+// shard: the two took about a minute each. Nothing a probe finds feeds the
+// doors' writer check, and claimProbeCensus, which pairs every probe with
+// its fixture, still runs in TestClaimConsoleMutationInvariant.
+func TestClaimConsoleMutationInvariantProbes(t *testing.T) {
+	runClaimProbes(t, claimFixtures, claimProbes, claimCaseParallelism)
 }
 
 // claimFixtureCensus compares the registered entries with the fixture table,

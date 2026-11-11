@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -23,12 +22,12 @@ func TestStartupGateFailsWhenHandlerSetupFails(t *testing.T) {
 		})
 		os.Exit(0)
 	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := listener.Addr().String()
-	listener.Close()
+	// The port stays held, never listening, for the whole test: a port that
+	// was only reserved and closed went to another test process's server,
+	// whose 404 then read as this edge serving before setup. Setup fails
+	// before this edge listens, so it never needs the port; one that bound
+	// early would fail to, and the stderr check below says so.
+	addr := deadAddr(t)
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -78,6 +77,9 @@ func TestStartupGateFailsWhenHandlerSetupFails(t *testing.T) {
 	stdin.Close()
 	if err := cmd.Wait(); err == nil {
 		t.Fatal("invalid tunnel configuration did not fail setup")
+	}
+	if strings.Contains(stderr.String(), "address already in use") {
+		t.Fatalf("the edge bound its HTTP address before handler setup: %s", stderr.String())
 	}
 	if !strings.Contains(stderr.String(), "edge: tunnels:") {
 		t.Fatalf("did not reach handler setup failure: %s", stderr.String())

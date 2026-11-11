@@ -109,7 +109,56 @@ func TestDemoClaimUXRetryRemainsClosed(t *testing.T) {
 	}
 }
 
+// demoClaimUXScenes are the headless claim UX scenes, in the order one browser
+// runs them.
+var demoClaimUXScenes = []string{"email", "code", "one", "many", "no-accounts", "new-account", "missing", "missing-link", "disabled", "copying", "starting", "unknown", "stopping", "aborted", "done", "fast", "motion", "expired", "kept", "taken-down", "invalid"}
+
+// The headless claim UX is split across top-level tests so the CI gate can
+// deal them to different shards. The "fast" and "motion" scenes replay the
+// claim's real timing (the page's 3 s status poll, 650 ms a stage) at two
+// widths, two themes and both motion settings, and took 80 s of the 106 s
+// one browser run needed. Each test below runs its own browser over its own
+// fixtures; between them they run every scene and every variant once.
+
 func TestDemoClaimUXHeadless(t *testing.T) {
+	var quick []string
+	for _, name := range demoClaimUXScenes {
+		if name != "fast" && name != "motion" {
+			quick = append(quick, name)
+		}
+	}
+	runDemoClaimUXHeadless(t, quick, nil, nil)
+}
+
+func TestDemoClaimUXHeadlessFast390(t *testing.T) {
+	runDemoClaimUXHeadless(t, []string{"fast"}, []int{390}, nil)
+}
+
+func TestDemoClaimUXHeadlessFast1280(t *testing.T) {
+	runDemoClaimUXHeadless(t, []string{"fast"}, []int{1280}, nil)
+}
+
+func TestDemoClaimUXHeadlessMotion390Light(t *testing.T) {
+	runDemoClaimUXHeadless(t, []string{"motion"}, []int{390}, []string{"light"})
+}
+
+func TestDemoClaimUXHeadlessMotion390Dark(t *testing.T) {
+	runDemoClaimUXHeadless(t, []string{"motion"}, []int{390}, []string{"dark"})
+}
+
+func TestDemoClaimUXHeadlessMotion1280Light(t *testing.T) {
+	runDemoClaimUXHeadless(t, []string{"motion"}, []int{1280}, []string{"light"})
+}
+
+func TestDemoClaimUXHeadlessMotion1280Dark(t *testing.T) {
+	runDemoClaimUXHeadless(t, []string{"motion"}, []int{1280}, []string{"dark"})
+}
+
+// runDemoClaimUXHeadless drives the named scenes in one headless Chromium.
+// widths and themes, when set, narrow the fast and motion scenes' variants
+// (testdata/demo_claim_browser.mjs); nil means all of them.
+func runDemoClaimUXHeadless(t *testing.T, names []string, widths []int, themes []string) {
+	t.Helper()
 	chromium, err := exec.LookPath("chromium")
 	if err != nil {
 		t.Skip("no Chromium")
@@ -118,9 +167,13 @@ func TestDemoClaimUXHeadless(t *testing.T) {
 	if err != nil {
 		t.Skip("no node")
 	}
-	type scene struct{ Name, URL, Cookie, Session, State, Text string }
+	type scene struct {
+		Name, URL, Cookie, Session, State, Text string
+		Widths                                  []int    `json:",omitempty"`
+		Themes                                  []string `json:",omitempty"`
+	}
 	var scenes []scene
-	for _, name := range []string{"email", "code", "one", "many", "no-accounts", "new-account", "missing", "missing-link", "disabled", "copying", "starting", "unknown", "stopping", "aborted", "done", "fast", "motion", "expired", "kept", "taken-down", "invalid"} {
+	for _, name := range names {
 		s, _, b := claimSigninFixture(t)
 		s.consoleMail = &fakeConsoleMail{ready: true}
 		state := "proof"
@@ -221,7 +274,7 @@ func TestDemoClaimUXHeadless(t *testing.T) {
 		}))
 		t.Cleanup(ts.Close)
 		s.cfg.Origin = ts.URL
-		scenes = append(scenes, scene{name, ts.URL + "/demo/claim" + suffix, b.cookie, b.session, state, message})
+		scenes = append(scenes, scene{name, ts.URL + "/demo/claim" + suffix, b.cookie, b.session, state, message, widths, themes})
 	}
 	encoded, err := json.Marshal(scenes)
 	if err != nil {

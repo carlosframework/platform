@@ -76,7 +76,15 @@ export const watchClaimCSP = `
     let last;
     const record = () => {
       const stage = claim.dataset.state === 'claimed' ? 4 : Number(progress.dataset.stage);
-      if (stage !== last) { window.claimStageTimes.push({stage,time:performance.now()}); last=stage; }
+      if (stage === last) return;
+      // The server-rendered stage is on screen from the first contentful
+      // paint, which a cold or busy browser can reach before this event
+      // fires. The page counts its 650 ms from its own paint, so timing the
+      // first stage from here would short it (644.9 ms on CI, 2026-11-10).
+      let time = performance.now();
+      if (last === undefined) time = Math.min(time, performance.getEntriesByName('first-contentful-paint')[0]?.startTime ?? time);
+      window.claimStageTimes.push({stage,time});
+      last = stage;
     };
     record();
     new MutationObserver(record).observe(claim,{attributes:true,subtree:true,attributeFilter:['data-stage','data-state']});
