@@ -19,6 +19,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/aws/retry"
+	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/aws/aws-sdk-go-v2/service/autoscaling"
 	astypes "github.com/aws/aws-sdk-go-v2/service/autoscaling/types"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
@@ -29,6 +30,7 @@ import (
 	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/aws/smithy-go/middleware"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 
 	"github.com/carlosframework/platform/internal/grouproll"
 )
@@ -72,6 +74,9 @@ func newAdapter(cfg aws.Config, c grouproll.Config) *Adapter {
 	}
 	cfg.HTTPClient = freeze(cfg.HTTPClient)
 	cfg.APIOptions = append(append([]func(*middleware.Stack) error{}, cfg.APIOptions...), boundBodyOption)
+	if cfg.Credentials != nil {
+		cfg.Credentials = taggedCredentials{cfg.Credentials}
+	}
 	// Applied after the SDK's own endpoint resolution, so neither a profile
 	// nor the environment can redirect a client (spec §4).
 	return &Adapter{
@@ -178,12 +183,12 @@ func call[T any](parent context.Context, fn func(context.Context) (T, error)) (T
 	return zero, grouproll.Uncertain{Key: "api"}
 }
 
-// readCall is call for a read, retried while AWS throttles it: up to
-// throttleAttempts calls, each under call's own bound, with a jittered
-// backoff of about 1, 2 and 4 seconds between them (capped by the caller's
-// context). Only a throttling answer is retried; any other failure, and a
-// throttle on the last attempt, is call's answer as before, so the verb
-// still fails closed. Writes and box sessions never come through here: a
+// readCall is call for a read, retried while AWS throttles it or while
+// the request gets no answer at all: up to throttleAttempts calls, each
+// under call's own bound, with a jittered backoff of about 1, 2 and 4
+// seconds between them (capped by the caller's context). Any other
+// failure, and either kind on the last attempt, is call's answer as
+// before, so the verb still fails closed. Writes and box sessions never come through here: a
 // write's outcome after a failure is unknown, and retrying it is the
 // engine's decision, not the adapter's.
 func readCall[T any](parent context.Context, fn func(context.Context) (T, error)) (T, error) {
@@ -194,7 +199,8 @@ func readCall[T any](parent context.Context, fn func(context.Context) (T, error)
 			raw = e
 			return o, e
 		})
-		if err == nil || attempt >= throttleAttempts || parent.Err() != nil || !throttled(raw) {
+		if err == nil || attempt >= throttleAttempts || parent.Err() != nil || signing(raw) ||
+			!(throttled(raw) || unanswered(raw)) {
 			return out, err
 		}
 		if werr := throttleWait(parent, attempt); werr != nil {
@@ -212,6 +218,51 @@ const throttleAttempts = 4
 // HTTP 429), the errors its standard retryer backs off on.
 func throttled(err error) bool {
 	return err != nil && retry.IsErrorThrottles(retry.DefaultThrottles).IsErrorThrottle(err) == aws.TrueTernary
+}
+
+// signing is a failure to get credentials for the request: an AssumeRole
+// or SSO token call that failed, which this SDK reports as "get identity"
+// (and older signers as v4.SigningError). Its nested error can be a
+// throttle or a RequestSendError, but retrying it would repeat the
+// credential issuance, not the read (Astra r1), so readCall never does.
+// newAdapter tags every provider failure as credentialError for this.
+func signing(err error) bool {
+	var c *credentialError
+	var s *v4.SigningError
+	return errors.As(err, &c) || errors.As(err, &s)
+}
+
+// credentialError is a credential provider's failure, tagged.
+type credentialError struct{ err error }
+
+func (e *credentialError) Error() string { return e.err.Error() }
+func (e *credentialError) Unwrap() error { return e.err }
+
+// taggedCredentials tags its provider's failures as credentialError and is
+// otherwise the provider itself (the SDK's cache stays in front of it).
+type taggedCredentials struct{ p aws.CredentialsProvider }
+
+func (t taggedCredentials) Retrieve(ctx context.Context) (aws.Credentials, error) {
+	c, err := t.p.Retrieve(ctx)
+	if err != nil {
+		return c, &credentialError{err}
+	}
+	return c, nil
+}
+
+// unanswered is a read that got no response: the SDK's RequestSendError,
+// the request could not be sent or its connection failed before an
+// answer (a reused keep-alive connection the far end had closed: reset or
+// EOF in milliseconds, with no call in CloudTrail; G5 release 1, dev,
+// 2026-11-11). A timeout is not retried here: it stays one call's bound,
+// as before, so a silent endpoint never costs four.
+func unanswered(err error) bool {
+	var send *smithyhttp.RequestSendError
+	if !errors.As(err, &send) {
+		return false
+	}
+	var netErr net.Error
+	return !errors.Is(err, context.DeadlineExceeded) && !(errors.As(err, &netErr) && netErr.Timeout())
 }
 
 // throttleWait sleeps before retry number attempt (1-based): 2^(attempt-1)
