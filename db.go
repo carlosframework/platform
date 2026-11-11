@@ -101,12 +101,16 @@ type dbTarget struct {
 	at time.Time
 }
 
+// dbInstanceUsage is --instance's help, shared by db pull, db query and
+// instances backups, so the one flag reads one way.
+const dbInstanceUsage = "the instance whose database to read (may be left out when the app has one)"
+
 // dbFlags registers the flags both verbs share and returns the resolver.
 // Status lines go to stderr: query's stdout is its rows, and must pipe
 // cleanly into whatever reads them.
 func dbFlags(fs *flag.FlagSet, verb string) func() dbTarget {
 	app := appFlag(fs, "app whose database to read")
-	instance := fs.String("instance", "", "the instance whose database to read (may be left out when the app has one)")
+	instance := fs.String("instance", "", dbInstanceUsage)
 	acctRaw, acctIDRaw, _ := accountFlags(fs)
 	consoleFlag := consoleOption(fs, "console to read through (default: the only logged-in one)")
 	atRaw := fs.String("at", "", "read the database as it was at this time (RFC 3339, for example 2026-10-07T14:00:00Z)")

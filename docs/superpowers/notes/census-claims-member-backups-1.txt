@@ -1,0 +1,26 @@
+# CLAIMS for census-ruling-member-backups-1 (member backups slice 1, #898).
+# Class of every change: read-only display and a shared listing rule. No
+# root read is added anywhere, and no unit the census tracks changed: the
+# card shows only the envelopes of ., internal/backupswords and
+# internal/dbdoor. census-propose refuses a claim for a unit it does not
+# see, so the changes are listed here as comments for the reviewer to check
+# against the diff.
+#
+# internal/dbdoor (envelope re-pinned):
+# internal/dbdoor/plan_from.go:listLevel (new)	ListLevel's former body with a file cap: stops with the new ErrTooManyFiles once a level holds more than limit files; a negative limit is no cap, and ListLevel passes -1, so ListLevel is unchanged for its callers (the console's db door, apidb.go). Lists through the caller's ReplicaReader only (the replica in the bucket); no file, env or registry read
+# internal/dbdoor/plan_from.go:listing.files (new), listing.LTXFiles	the listing keeps each level as first listed for the one call it serves (map in memory), so a plan and a history scan in that call see the same listing; past maxFiles it is ErrTooManyFiles. LTXFiles reads through files instead of listing again; the as-of rule is unchanged (ErrNoTimes on a file with no time; the oldest start now decided by isHistoryStart, the same predicate). Fewer bucket lists, never more; nothing else read
+# internal/dbdoor/plan_from.go:PlanFrom, planFrom (new)	PlanFrom is now planFrom over a listing with no cap (maxFiles -1): the same plan, the same errors; the BeforeHistoryError boundary comes from historyBoundary, the same expression it inlined. PlanFrom's production caller is dbreads.Agent.serve in the box agent (internal/host/dbreads.go armDBReads, from runAgent), not a root pass
+# internal/dbdoor/plan_from.go:PositionAndHistory (new)	plans the newest copy as PlanFrom(ctx, rd, zero) does and, from the same cached listing, the earliest --at (isHistoryStart, historyBoundary); capped at maxFiles listed files (ErrTooManyFiles). Its only production caller is the console (internal/console/backups.go readBackups), outside the root binary's runtime; nothing on a box calls it
+# internal/dbdoor/restore.go:isHistoryStart, historyBoundary (new)	pure functions over an LTXFile and a time: the snapshot-or-first-transaction rule and the first whole second after the oldest start, each the expression PlanFrom and the CLI recorder already inlined
+# internal/dbdoor/restore.go:restoreAt, recorder.LTXFiles	the inline boundary and start rules replaced by historyBoundary and isHistoryStart, the same results; restoreAt is reached through Restore, RestoreTo and RestoreAsOf (the CLI's db pull and query over the console's door client, the console's seed path); the changed lines only build the BeforeHistoryError of an --at restore; no read added
+#
+# internal/backupswords (new package, envelope pinned):
+# internal/backupswords/words.go, display.go	approved copy constants (final fix wave: one more, CLINeedInstance) and Show, Date, AtExample: pure functions over an Input struct and a time (stdlib fmt, strings, time only); no file, env, network or registry access. Imported by the CLI command below and the console
+#
+# . (root package, envelope re-pinned):
+# cli.go:instancesCommand	one more child, raw("backups", cust, runInstancesBackups); a subcommand registration for a signed-in user, no read
+# instances_backups.go (new): runInstancesBackups, instancesBackups, backupsShow, printBackups, backupsJSON	`carlos instances backups`: parses flags, signs in through the existing CLI session, resolves the instance (resolveDBInstance, as db pull does), GETs the console's /instances/{host}/backups door and prints the JSON or the backupswords layout; a user's CLI, never run by the agent or a root pass; no local file read beyond the CLI's existing session config
+# db.go:dbFlags	the --instance flag's help string moved into the constant dbInstanceUsage, shared with instances backups; same text, same flag
+# apimode.go:apiInstancesRefused (new), apiSession.instanceList	(final fix wave) instanceList's non-200 error is wrapped as apiInstancesRefused on a 403, as it already was as apiInstancesMissing on a 404; the same text, the same GET, nothing more read; callers that don't look for the type see the error they saw before
+# instances_backups.go:backupsShow	(final fix wave) when listing the instances is refused (apiInstancesRefused) it prints the approved backups.cli.needinstance line on stderr and exits 1 instead of the console's role refusal; no request added
+# internal/console/routedecls.go:var routeDecls, internal/console/apibackups.go	(final fix wave) comment only: `carlos instances backups`, not `carlos backups`

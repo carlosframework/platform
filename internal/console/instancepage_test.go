@@ -1,14 +1,28 @@
 package console
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"html/template"
+	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/superfly/ltx"
+
+	"github.com/carlosframework/platform/internal/demo"
+	"github.com/carlosframework/platform/internal/provision"
+	"github.com/carlosframework/platform/internal/regionlabel"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
 )
 
@@ -272,3 +286,454 @@ func TestInstanceDetailShowsLayoutUnknownWithNoReport(t *testing.T) {
 // pre-existing gap in Assemble (R10: "do not touch"), not one this task
 // introduces. The `s.cfg.Releases != nil` guard above is still correct
 // defensive code for the day Assemble stops assuming a bucket.
+
+// backupsPageFixture is a console whose replica reader serves the fakes in
+// replicas by prefix (instances/<host>) and fails for every other host,
+// signed in as the owner of kass.
+func backupsPageFixture(t *testing.T, replicas map[string]replicaReader) (*consoleFixture, *http.Client) {
+	t.Helper()
+	return backupsPageFixtureWith(t, consoleFixtureOptions{}, replicas)
+}
+
+// backupsPageFixtureWith is backupsPageFixture on newConsoleFixtureWith(o).
+func backupsPageFixtureWith(t *testing.T, o consoleFixtureOptions, replicas map[string]replicaReader) (*consoleFixture, *http.Client) {
+	t.Helper()
+	fx := newConsoleFixtureWith(t, o)
+	c := signInPaul(t, fx)
+	fx.srv.cfg.HibernateBucket = "data-test"
+	fx.srv.cfg.HibernatePrefix = "instances"
+	fx.srv.dbReplica = func(_ context.Context, prefix string) (replicaReader, error) {
+		if rd, ok := replicas[prefix]; ok {
+			return rd, nil
+		}
+		return nil, errors.New("no such replica")
+	}
+	return fx, c
+}
+
+// putBackupsHost writes kass's instance record for rec.Host (hibernating
+// unless rec says otherwise) and the registry route the page lists.
+func putBackupsHost(t *testing.T, fx *consoleFixture, rec provision.Record) {
+	t.Helper()
+	rec.App, rec.Account = "kass", fx.sqid
+	if rec.Hibernate == nil {
+		yes := true
+		rec.Hibernate = &yes
+	}
+	body, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.rel.Put(context.Background(), provision.RecordKey(rec.Account, rec.App, rec.Host), body, ""); err != nil {
+		t.Fatal(err)
+	}
+	kind := rec.Kind
+	if kind == "" {
+		kind = "instance"
+	}
+	fx.addRoute(t, registry.Route{Host: rec.Host, App: "kass", Account: fx.sqid, Kind: kind})
+}
+
+// spanReplica is a replica of two level-0 files: the first transaction
+// written at from, the second at to. Its history starts just after from.
+type spanReplica struct{ from, to time.Time }
+
+func (r spanReplica) LTXFiles(_ context.Context, level int, _ ltx.TXID, _ bool) (ltx.FileIterator, error) {
+	if level != 0 {
+		return ltx.NewFileInfoSliceIterator(nil), nil
+	}
+	return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{
+		{Level: 0, MinTXID: 1, MaxTXID: 1, Size: 100, CreatedAt: r.from},
+		{Level: 0, MinTXID: 2, MaxTXID: 2, Size: 100, CreatedAt: r.to},
+	}), nil
+}
+
+func (r spanReplica) OpenLTXFile(_ context.Context, _ int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
+	at := r.from
+	if maxTXID == 2 {
+		at = r.to
+	}
+	h := ltx.Header{Version: ltx.Version, PageSize: 4096, Commit: 2, MinTXID: minTXID, MaxTXID: maxTXID, Timestamp: at.UnixMilli()}
+	b, err := h.MarshalBinary()
+	if err != nil {
+		return nil, err
+	}
+	end := offset + size
+	if size <= 0 || end > int64(len(b)) {
+		end = int64(len(b))
+	}
+	return io.NopCloser(bytes.NewReader(b[offset:end])), nil
+}
+
+// backupsFailReplica fails every listing with err.
+type backupsFailReplica struct{ err error }
+
+func (r backupsFailReplica) LTXFiles(context.Context, int, ltx.TXID, bool) (ltx.FileIterator, error) {
+	return nil, r.err
+}
+
+func (r backupsFailReplica) OpenLTXFile(context.Context, int, ltx.TXID, ltx.TXID, int64, int64) (io.ReadCloser, error) {
+	return nil, r.err
+}
+
+// backupsSectionOf is the page's Backups section, from its opening tag to
+// the tag that closes it (the tiles are a section inside it); "" without
+// one.
+func backupsSectionOf(t *testing.T, body string) string {
+	t.Helper()
+	start := strings.Index(body, `<section class="backups">`)
+	if start < 0 {
+		return ""
+	}
+	depth, i := 0, start
+	for {
+		open := strings.Index(body[i:], "<section")
+		end := strings.Index(body[i:], "</section>")
+		if end < 0 {
+			t.Fatalf("the backups section never closes: %s", body[start:])
+		}
+		if open >= 0 && open < end {
+			depth++
+			i += open + len("<section")
+			continue
+		}
+		depth--
+		i += end + len("</section>")
+		if depth == 0 {
+			return body[start:i]
+		}
+	}
+}
+
+// backupsPage is the Backups section of host's instance page.
+func backupsPage(t *testing.T, fx *consoleFixture, c *http.Client, host string) string {
+	t.Helper()
+	status, _, body := get(t, c, fx.u("/apps/kass/instances/"+host))
+	if status != http.StatusOK {
+		t.Fatalf("%s = %d: %s", host, status, body)
+	}
+	return backupsSectionOf(t, body)
+}
+
+// pageText is s as html/template prints it in a text node.
+func pageText(s string) string { return template.HTMLEscapeString(s) }
+
+var backupsAtRE = regexp.MustCompile(`--at ([0-9TZ:-]+)`)
+
+func TestInstancePageBackupsReplicated(t *testing.T) {
+	now := time.Now()
+	from, to := now.Add(-6*24*time.Hour), now.Add(-2*time.Minute)
+	fx, c := backupsPageFixture(t, map[string]replicaReader{
+		"instances/keep.carlosapp.dev": spanReplica{from: from, to: to},
+		"instances/ha.carlosapp.dev":   spanReplica{from: from, to: to},
+	})
+	putBackupsHost(t, fx, provision.Record{Host: "keep.carlosapp.dev"})
+	putBackupsHost(t, fx, provision.Record{Host: "ha.carlosapp.dev", HA: true})
+
+	sec := backupsPage(t, fx, c, "keep.carlosapp.dev")
+	if sec == "" {
+		t.Fatal("no backups section")
+	}
+	v := fx.srv.backupsFor(t.Context(), provision.Record{Host: "keep.carlosapp.dev", Hibernate: backupsYes()})
+	if v.CopiedTo == nil || v.HistoryFrom == nil {
+		t.Fatalf("view = %+v, want a position and a history", v)
+	}
+	saved := v.CopiedTo.WrittenAt.UTC()
+	historyDay := v.HistoryFrom.UTC().Format("2 Jan")
+	if v.HistoryFrom.UTC().Year() != time.Now().UTC().Year() {
+		historyDay = v.HistoryFrom.UTC().Format("2 Jan 2006")
+	}
+	for _, want := range []string{
+		`<h2 id="backups-heading">Backups</h2>`,
+		`<section class="tiles stat-tiles" aria-labelledby="backups-heading">`,
+		"<h2>Last change saved</h2>",
+		`<p class="tile-value"><time datetime="` + saved.Format(time.RFC3339) + `">` + saved.Format("15:04") + " UTC</time></p>",
+		"<h2>Go back as far as</h2>",
+		`<p class="tile-value"><time datetime="` + v.HistoryFrom.UTC().Format(time.RFC3339) + `">` + historyDay + "</time></p>",
+		`<p class="tile-detail">about 7 days of history</p>`,
+		"<h2>Restore test</h2>",
+		`<p class="tile-detail">not shown yet</p>`,
+		`<h3 class="small">What we keep</h3>`,
+		`<tr><td>Database</td><td><span class="chip chip-env">Copied</span></td></tr>`,
+		`<tr><td>Files on disk</td><td><span class="chip chip-stale">Not copied</span></td></tr>`,
+		`<details class="reveal">`,
+		"<summary>Use the command line</summary>",
+		`<p class="small">The latest copy:</p>`,
+		"<pre><code>carlos db pull --app kass --instance keep.carlosapp.dev --out keep.db</code></pre>",
+		`<p class="small">As it was at a given time:</p>`,
+	} {
+		if !strings.Contains(sec, want) {
+			t.Errorf("missing %q in %s", want, sec)
+		}
+	}
+	m := backupsAtRE.FindStringSubmatch(sec)
+	if m == nil {
+		t.Fatalf("no --at example in %s", sec)
+	}
+	at, err := time.Parse(time.RFC3339, m[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if at.Before(*v.HistoryFrom) || at.After(time.Now()) {
+		t.Errorf("--at %s is outside the history %s .. now", at, v.HistoryFrom)
+	}
+	if !strings.Contains(sec, "--at "+m[1]+" --out keep-"+at.Format("20060102T1504Z")+".db</code></pre>") {
+		t.Errorf("the --at command does not name its own file: %s", sec)
+	}
+	// No reason line: no row needs one. The two small lines label the
+	// commands.
+	if n := strings.Count(sec, `<p class="small">`); n != 2 {
+		t.Errorf("%d small lines, want the two command labels: %s", n, sec)
+	}
+
+	ha := backupsPage(t, fx, c, "ha.carlosapp.dev")
+	if !strings.Contains(ha, `<tr><td>Files on disk</td><td><span class="chip chip-env">Not shown here</span></td></tr>`) {
+		t.Errorf("born HA: files row is not Not shown here: %s", ha)
+	}
+}
+
+// TestBackupsSectionTimes pins the tiles' clock: UTC, the time and today
+// for a change saved today, the weekday and date otherwise, and the year
+// only when it isn't this one.
+func TestBackupsSectionTimes(t *testing.T) {
+	now := time.Date(2026, 11, 11, 15, 30, 0, 0, time.UTC)
+	from := time.Date(2026, 11, 4, 9, 0, 1, 0, time.UTC)
+	view := func(saved time.Time) backupsView {
+		return backupsView{Class: backupReplicated, CopiedTo: &backupsPosition{Transaction: 9, WrittenAt: saved}, HistoryFrom: &from, Files: backupFilesNotCopied}
+	}
+	for _, c := range []struct {
+		saved      time.Time
+		time, day  string
+		historyDay string
+	}{
+		{time.Date(2026, 11, 11, 14, 2, 0, 0, time.FixedZone("CET", 3600)), "13:02 UTC", "today", "4 Nov"},
+		{time.Date(2026, 11, 10, 23, 59, 0, 0, time.UTC), "23:59 UTC", "Tue 10 Nov", "4 Nov"},
+		{time.Date(2025, 12, 31, 8, 0, 0, 0, time.UTC), "08:00 UTC", "Wed 31 Dec 2025", "4 Nov"},
+	} {
+		s := backupsSectionFor(view(c.saved), "kass", "keep.carlosapp.dev", now)
+		if s.SavedTime != c.time || s.SavedDay != c.day || s.HistoryDay != c.historyDay {
+			t.Errorf("saved %s: tiles %q %q %q, want %q %q %q", c.saved, s.SavedTime, s.SavedDay, s.HistoryDay, c.time, c.day, c.historyDay)
+		}
+	}
+	// A history shorter than a day: the example is inside it, not a day ago.
+	short := time.Date(2026, 11, 11, 10, 0, 1, 0, time.UTC)
+	s := backupsSectionFor(backupsView{Class: backupReplicated, CopiedTo: &backupsPosition{WrittenAt: now.Add(-time.Minute)}, HistoryFrom: &short}, "kass", "h.example.com", now)
+	if !strings.Contains(s.PullAt, "--at 2026-11-11T10:01:00Z ") {
+		t.Errorf("short history: %q", s.PullAt)
+	}
+	// No history known: a day ago, on the hour.
+	s = backupsSectionFor(backupsView{Class: backupReplicated, CopiedTo: &backupsPosition{WrittenAt: now.Add(-time.Minute)}}, "kass", "h.example.com", now)
+	if !strings.Contains(s.PullAt, "--at 2026-11-10T15:00:00Z ") || s.HistoryDay != "" {
+		t.Errorf("unknown history: %q, history %q", s.PullAt, s.HistoryDay)
+	}
+}
+
+// TestInstancePageBackupsKnownGaps: every instance the platform keeps no
+// copy of, or doesn't show here, shows the same shape (the table, its
+// chip and one reason line) and no tiles; only those db pull can serve
+// show the command.
+func TestInstancePageBackupsKnownGaps(t *testing.T) {
+	no := false
+	fx, c := backupsPageFixture(t, nil)
+	fx.srv.dbReplica = func(_ context.Context, prefix string) (replicaReader, error) {
+		switch prefix {
+		case "instances/empty.carlosapp.dev":
+			return emptyReplica{}, nil
+		case "instances/large.carlosapp.dev":
+			return backupsFailReplica{err: context.DeadlineExceeded}, nil
+		}
+		return backupsFailReplica{err: errors.New("listing failed")}, nil
+	}
+	for _, rec := range []provision.Record{
+		{Host: "awake.carlosapp.dev", Hibernate: &no},
+		{Host: "addr.carlosapp.dev", Addr: "127.0.0.1:9000"},
+		{Host: "site.carlosapp.dev", Kind: "static"},
+		{Host: "demo.carlosapp.dev", Demo: &demo.Descriptor{ID: "d1", Host: "demo.carlosapp.dev"}},
+		{Host: "pool.carlosapp.dev", Pool: "shared"},
+		{Host: "fleet.carlosapp.dev", Region: "fleet/acme"},
+		{Host: "empty.carlosapp.dev"},
+		{Host: "large.carlosapp.dev"},
+		{Host: "broken.carlosapp.dev"},
+	} {
+		putBackupsHost(t, fx, rec)
+	}
+	for _, c2 := range []struct {
+		host, chip, why string
+		command         bool
+	}{
+		{"awake.carlosapp.dev", `<span class="chip chip-stale">Not copied</span>`, "This instance never sleeps, so we don't copy it yet.", false},
+		{"addr.carlosapp.dev", `<span class="chip chip-stale">Not copied</span>`, "It runs outside the platform, so we can't copy it.", false},
+		{"site.carlosapp.dev", `<span class="chip chip-stale">Not copied</span>`, "site.carlosapp.dev is a redirect or site, with no database.", false},
+		{"demo.carlosapp.dev", `<span class="chip chip-stale">Not copied</span>`, "Demo data isn't kept.", false},
+		{"pool.carlosapp.dev", `<span class="chip chip-env">Not shown here</span>`, "Copies of pooled instances aren't shown here yet.", false},
+		{"fleet.carlosapp.dev", `<span class="chip chip-env">Not shown here</span>`, "Copies on your own servers aren't shown here yet.", false},
+		{"empty.carlosapp.dev", `<span class="chip chip-env">Nothing yet</span>`, "Check back in a minute.", false},
+		{"large.carlosapp.dev", `<span class="chip chip-env">Can&#39;t read now</span>`, "", true},
+		{"broken.carlosapp.dev", `<span class="chip chip-env">Can&#39;t read now</span>`, "", false},
+	} {
+		t.Run(c2.host, func(t *testing.T) {
+			sec := backupsPage(t, fx, c, c2.host)
+			if sec == "" {
+				t.Fatal("no backups section")
+			}
+			if want := `<tr><td>Database</td><td>` + c2.chip + `</td></tr>`; !strings.Contains(sec, want) {
+				t.Errorf("missing %q in %s", want, sec)
+			}
+			if !strings.Contains(sec, `<tr><td>Files on disk</td><td><span class="chip chip-stale">Not copied</span></td></tr>`) {
+				t.Errorf("files row: %s", sec)
+			}
+			if c2.why != "" && !strings.Contains(sec, `<p class="small">`+pageText(c2.why)+`</p>`) {
+				t.Errorf("missing the reason %q in %s", c2.why, sec)
+			}
+			// One small line per command label, and one for the reason.
+			lines := 0
+			if c2.command {
+				lines += 2
+			}
+			if c2.why != "" {
+				lines++
+			}
+			if n := strings.Count(sec, `<p class="small">`); n != lines {
+				t.Errorf("%d small lines, want %d: %s", n, lines, sec)
+			}
+			if strings.Contains(sec, "Last change saved") || strings.Contains(sec, "stat-tiles") {
+				t.Errorf("tiles without a position: %s", sec)
+			}
+			if got := strings.Contains(sec, "carlos db pull"); got != c2.command {
+				t.Errorf("command shown = %v, want %v: %s", got, c2.command, sec)
+			}
+		})
+	}
+}
+
+// emptyReplica lists nothing at any level: nothing replicated yet.
+type emptyReplica struct{}
+
+func (emptyReplica) LTXFiles(context.Context, int, ltx.TXID, bool) (ltx.FileIterator, error) {
+	return ltx.NewFileInfoSliceIterator(nil), nil
+}
+
+func (emptyReplica) OpenLTXFile(context.Context, int, ltx.TXID, ltx.TXID, int64, int64) (io.ReadCloser, error) {
+	return nil, os.ErrNotExist
+}
+
+// TestInstancePageBackupsOtherRegion: an instance kept in another region
+// says so, names the region, and still shows the command, since db pull
+// forwards to that region.
+func TestInstancePageBackupsOtherRegion(t *testing.T) {
+	fx, c := backupsPageFixture(t, nil)
+	putBackupsHost(t, fx, provision.Record{Host: "far.carlosapp.dev", Region: "uk"})
+	far := regionlabel.ForCode("uk", fx.srv.regionHome(), fx.srv.regionNames()).Text
+	if far == "" {
+		t.Fatal("no label for uk")
+	}
+	sec := backupsPage(t, fx, c, "far.carlosapp.dev")
+	for _, want := range []string{
+		`<tr><td>Database</td><td><span class="chip chip-env">Not shown here</span></td></tr>`,
+		`<p class="small">` + pageText("Copies in "+far+" aren't shown here yet. Use the command line below to get one.") + `</p>`,
+		"<pre><code>carlos db pull --app kass --instance far.carlosapp.dev --out far.db</code></pre>",
+		"--at ",
+	} {
+		if !strings.Contains(sec, want) {
+			t.Errorf("missing %q in %s", want, sec)
+		}
+	}
+	if strings.Contains(sec, "stat-tiles") {
+		t.Errorf("tiles for another region's instance: %s", sec)
+	}
+}
+
+// TestInstancePageBackupsNoForbiddenWords: across every class the section
+// says none of the words that would overclaim the copy.
+func TestInstancePageBackupsNoForbiddenWords(t *testing.T) {
+	no := false
+	now := time.Now()
+	fx, c := backupsPageFixture(t, map[string]replicaReader{
+		"instances/keep.carlosapp.dev":  spanReplica{from: now.Add(-24 * time.Hour), to: now.Add(-time.Minute)},
+		"instances/empty.carlosapp.dev": emptyReplica{},
+	})
+	recs := []provision.Record{
+		{Host: "keep.carlosapp.dev"},
+		{Host: "ha.carlosapp.dev", HA: true},
+		{Host: "awake.carlosapp.dev", Hibernate: &no},
+		{Host: "addr.carlosapp.dev", Addr: "127.0.0.1:9000"},
+		{Host: "site.carlosapp.dev", Kind: "static"},
+		{Host: "demo.carlosapp.dev", Demo: &demo.Descriptor{ID: "d1", Host: "demo.carlosapp.dev"}},
+		{Host: "pool.carlosapp.dev", Pool: "shared"},
+		{Host: "fleet.carlosapp.dev", Region: "fleet/acme"},
+		{Host: "far.carlosapp.dev", Region: "uk"},
+		{Host: "empty.carlosapp.dev"},
+		{Host: "broken.carlosapp.dev"},
+	}
+	for _, rec := range recs {
+		putBackupsHost(t, fx, rec)
+	}
+	for _, rec := range recs {
+		sec := strings.ToLower(backupsPage(t, fx, c, rec.Host))
+		if sec == "" {
+			t.Errorf("%s: no backups section", rec.Host)
+			continue
+		}
+		for _, bad := range []string{"backed up", "up to date", "current", "✓", "&#10003;", "&#x2713;"} {
+			if strings.Contains(sec, bad) {
+				t.Errorf("%s: the section says %q: %s", rec.Host, bad, sec)
+			}
+		}
+	}
+}
+
+// TestInstancePageBackupsWithoutRecord: a route with no instance record
+// gets no section when it's an instance (nothing says what its copy is),
+// and its line when it's a site.
+func TestInstancePageBackupsWithoutRecord(t *testing.T) {
+	fx, c := backupsPageFixture(t, nil)
+	fx.addRoute(t, registry.Route{Host: "bare-site.carlosapp.dev", App: "kass", Account: fx.sqid, Kind: "static"})
+	if sec := backupsPage(t, fx, c, "kass.carlosapp.dev"); sec != "" {
+		t.Errorf("a section for an instance with no record: %s", sec)
+	}
+	sec := backupsPage(t, fx, c, "bare-site.carlosapp.dev")
+	if want := `<p class="small">bare-site.carlosapp.dev is a redirect or site, with no database.</p>`; !strings.Contains(sec, want) {
+		t.Errorf("missing %q in %q", want, sec)
+	}
+}
+
+// backupsUnreadStore fails every read of one key, as a bucket that can't be
+// reached right now does.
+type backupsUnreadStore struct {
+	release.Store
+	key string
+}
+
+func (s backupsUnreadStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if key == s.key {
+		return nil, "", errors.New("the bucket did not answer")
+	}
+	return s.Store.Get(ctx, key)
+}
+
+// TestInstancePageBackupsRecordUnread: when the instance's record can't be
+// read, nothing is known about either row (born HA or not, copied or not),
+// so both say "Can't read now", with no reason line, no tiles and no
+// command. Distinct from a replica listing that fails, where the record
+// was read and the files row is known.
+func TestInstancePageBackupsRecordUnread(t *testing.T) {
+	key := provision.RecordKey(release.OpsAccount, "kass", "unread.carlosapp.dev")
+	fx, c := backupsPageFixtureWith(t, consoleFixtureOptions{WrapReleases: func(s release.Store) release.Store {
+		return backupsUnreadStore{Store: s, key: key}
+	}}, nil)
+	putBackupsHost(t, fx, provision.Record{Host: "unread.carlosapp.dev", HA: true})
+	sec := backupsPage(t, fx, c, "unread.carlosapp.dev")
+	for _, want := range []string{
+		`<tr><td>Database</td><td><span class="chip chip-env">Can&#39;t read now</span></td></tr>`,
+		`<tr><td>Files on disk</td><td><span class="chip chip-env">Can&#39;t read now</span></td></tr>`,
+	} {
+		if !strings.Contains(sec, want) {
+			t.Errorf("missing %q in %s", want, sec)
+		}
+	}
+	for _, bad := range []string{`<p class="small">`, "stat-tiles", "carlos db pull", "Not copied", "Not shown here"} {
+		if strings.Contains(sec, bad) {
+			t.Errorf("the section says %q without the record: %s", bad, sec)
+		}
+	}
+}

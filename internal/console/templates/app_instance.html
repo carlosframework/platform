@@ -59,5 +59,28 @@
   {{end}}
 </section>
 {{end}}
+{{with .Backups}}{{$c := $.BackupsCopy}}
+<section class="backups">
+  <div class="sectionhead"><h2 id="backups-heading">{{$c.Heading}}</h2></div>
+  {{if .Tiles}}<section class="tiles stat-tiles" aria-labelledby="backups-heading">
+    <div class="tile"><h2>{{$c.SavedLabel}}</h2><p class="tile-value"><time datetime="{{.SavedAt}}">{{.SavedTime}}</time></p><p class="tile-detail">{{.SavedDay}}</p></div>
+    <div class="tile"><h2>{{$c.HistoryLabel}}</h2>{{if .HistoryDay}}<p class="tile-value"><time datetime="{{.HistoryAt}}">{{.HistoryDay}}</time></p><p class="tile-detail">{{$c.HistoryDetail}}</p>{{else}}<p class="tile-value">—</p>{{end}}</div>
+    <div class="tile"><h2>{{$c.TestLabel}}</h2><p class="tile-value">—</p><p class="tile-detail">{{$c.TestNone}}</p></div>
+  </section>{{end}}
+  <h3 class="small">{{$c.KeepHeading}}</h3>
+  <div class="tablewrap"><table>
+    <tr><td>{{$c.KeepDB}}</td><td><span class="chip {{.DBTone}}">{{.DBChip}}</span></td></tr>
+    <tr><td>{{$c.KeepFiles}}</td><td><span class="chip {{.FilesTone}}">{{.FilesChip}}</span></td></tr>
+  </table></div>
+  {{with .Why}}<p class="small">{{.}}</p>{{end}}
+  {{if .PullLatest}}<details class="reveal">
+    <summary>{{$c.CLISummary}}</summary>
+    <p class="small">{{$c.CLILatest}}</p>
+    <pre><code>{{.PullLatest}}</code></pre>
+    <p class="small">{{$c.CLIAt}}</p>
+    <pre><code>{{.PullAt}}</code></pre>
+  </details>{{end}}
+</section>
+{{end}}
 {{end}}
 {{template "bottom" .}}{{end}}

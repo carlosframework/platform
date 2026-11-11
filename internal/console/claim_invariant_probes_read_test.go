@@ -305,6 +305,8 @@ var claimReadProbes = map[string]claimProbe{
 	"route GET /api/cli/apps/{account}/{app}/instances": claimAPIRead(claimWorldInstance, "/api/cli/apps/bab/titogo/instances", "acme.go.tito.io"),
 	"route GET /api/cli/apps/{account}/{app}/instances/{host}": claimAPIRead(claimWorldInstance,
 		"/api/cli/apps/bab/titogo/instances/acme.go.tito.io", "acme.go.tito.io"),
+	"route GET /api/cli/apps/{account}/{app}/instances/{host}/backups": claimAPIRead(claimWorldInstance,
+		"/api/cli/apps/bab/titogo/instances/acme.go.tito.io/backups", `"class":"not_shown","reason":"pooled"`),
 	"route GET /api/cli/apps/{account}/{app}/instances/{host}/move": claimAPIRead(claimWorldMove,
 		"/api/cli/apps/bab/titogo/instances/acme.go.tito.io/move", `"state":"none"`),
 	"route GET /api/cli/apps/{account}/{app}/instances/{host}/rate-limit": claimAPIRead(claimWorldInstance,

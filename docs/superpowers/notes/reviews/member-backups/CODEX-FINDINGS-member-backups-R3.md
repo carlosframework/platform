@@ -1,0 +1,14 @@
+| Open finding | Disposition | Assessment of revision 3 |
+|---|---|---|
+| **R1-1 — Export immutability** | **FIXED** | Refusal 1 removes the versioning guarantee and makes protection conditional on retention the uploader cannot bypass. This matches the explicit version-deletion capability in [versioned.go:261](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/member-backups/internal/lease/versioned.go:261). |
+| **R1-5 — Verdict invalidation** | **FIXED** | §3 binds verdicts to incarnation and replica identity, requires matching checks around the read, and compares the bracket’s opening time with `copy_since`. This closes the late-completion case. The existing identity checks are at [agent.go:209](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/member-backups/internal/dbreads/agent.go:209). |
+| **R1-12 — Change discovery** | **PARTLY** | The operational fix is sound: forced conditional reads recover overwritten records despite missed notifications, and listing reconciles additions and deletions. [changewatch.go:233](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/member-backups/internal/release/changewatch.go:233) confirms age independently makes a read due. However, **§9 still omits those backstop GETs**. Add up to **N conditional GETs per six-hour backstop per console reader**, alongside the LIST, where N is the number of known box records. No additional mechanism is needed. |
+| **R2-1 — Export identity across the complete read** | **FIXED** | §5 requires the second identity check after the last replica byte and before any destination upload, with discard on mismatch. This matches [read.go:249](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/member-backups/internal/dbreads/read.go:249). §12 requires adversarial tests during planning and download. |
+| **R2-2 — Preserving remote-region pulls** | **FIXED** | §1 separates intrinsic classification from operation-specific region availability. Existing forwarding remains intact, including both query and pull advertised at [apidbforward.go:145](/home/paulca/amadan.net/carlos/platform/.claude/worktrees/member-backups/internal/console/apidbforward.go:145). |
+| **R2-3 — Duplicate drill/export restores** | **FIXED** | §3 explicitly excludes exporting hosts from ordinary drills; §5 uses the export restore as their drill. Deferred exports explicitly receive no new verdict. This removes the previously specified duplicate work. |
+
+No new findings. The remaining correction is confined to §9’s request accounting; it does not require another review round.
+
+Reviewed `8849088141968497f3a1fdc5e67d07e413fe2eb9` on `design-member-backups`. No files changed by this review; no test suites run.
+
+READY AFTER FIXES

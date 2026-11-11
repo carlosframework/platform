@@ -33,6 +33,9 @@ var deployDoors = []string{
 	// #164: carlos deploy's watch through a password gate, refused per host
 	// outside the credential's rungs (TestAPIInstanceGatePassDeployScope).
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/gate-pass",
+	// Member backups §1 (#898): a pipeline reads where its app's copies
+	// stand. Metadata only (TestAPIInstanceBackupsRoles).
+	"GET /api/cli/apps/{account}/{app}/instances/{host}/backups",
 }
 
 func TestDeployReachesExactlyItsDoors(t *testing.T) {

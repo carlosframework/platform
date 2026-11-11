@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -216,5 +217,196 @@ func TestRestoreLocalStopsReadingOnceCancelled(t *testing.T) {
 	}
 	if _, err := os.Stat(db); !os.IsNotExist(err) {
 		t.Fatalf("something is at out: %v", err)
+	}
+}
+
+// countingLists counts every listing of each level a ReplicaReader is asked
+// for.
+type countingLists struct {
+	ReplicaReader
+	mu    sync.Mutex
+	lists map[int]int
+}
+
+func (c *countingLists) LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+	c.mu.Lock()
+	c.lists[level]++
+	c.mu.Unlock()
+	return c.ReplicaReader.LTXFiles(ctx, level, seek, useMetadata)
+}
+
+// timeless lists every file with no time, as the claim-mode door does.
+type timeless struct{ ReplicaReader }
+
+func (z timeless) LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMetadata bool) (ltx.FileIterator, error) {
+	itr, err := z.ReplicaReader.LTXFiles(ctx, level, seek, useMetadata)
+	if err != nil {
+		return nil, err
+	}
+	defer itr.Close()
+	var out []*ltx.FileInfo
+	for itr.Next() {
+		f := *itr.Item()
+		f.CreatedAt = time.Time{}
+		out = append(out, &f)
+	}
+	return ltx.NewFileInfoSliceIterator(out), itr.Err()
+}
+
+// beforeHistoryAt asks the CLI's own restore for a copy as of at and
+// returns the oldest point its refusal names.
+func beforeHistoryAt(t *testing.T, dir string, at time.Time) time.Time {
+	t.Helper()
+	_, err := restoreAt(context.Background(), NewClient(newTestDoor(t, dir).do), t.TempDir(), 0, at)
+	var bh *BeforeHistoryError
+	if !errors.As(err, &bh) {
+		t.Fatalf("the CLI restore as of %v = %v, want a *BeforeHistoryError", at, err)
+	}
+	return bh.Oldest
+}
+
+// The history start PositionAndHistory reports is exactly the boundary the
+// CLI restore names: the earliest --at that restores. One second earlier
+// is before the history, and the plan is the newest copy PlanFrom makes
+// (spec §1 history_from, R1-7).
+func TestPositionAndHistoryMatchesRestoreBoundary(t *testing.T) {
+	t.Parallel()
+	before := time.Now().Add(-time.Hour)
+	dir := t.TempDir()
+	src := dbdoortest.Replicate(t, dir, 2)
+	pause()
+	addBatch(t, src, dir, 2)
+	files := collect(t, NewClient(newTestDoor(t, dir).do), 0, 0)
+	if len(files) < 3 {
+		t.Fatalf("want one L0 file per batch, got %d", len(files))
+	}
+	snap := snapshotThrough(t, dir, files[:2])
+	for _, f := range files[:2] {
+		if err := os.Remove(litestream.LTXFilePath(dir, 0, f.MinTXID, f.MaxTXID)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rd := lsfile.NewReplicaClient(dir)
+
+	plan, from, known, err := PositionAndHistory(context.Background(), rd, 1000)
+	if err != nil || !known {
+		t.Fatalf("PositionAndHistory = %v, known %v", err, known)
+	}
+	if want := snap.CreatedAt.Truncate(time.Second).Add(time.Second); !from.Equal(want) {
+		t.Fatalf("history from %v, want the second after the snapshot, %v", from, want)
+	}
+	if oldest := beforeHistoryAt(t, dir, before); !from.Equal(oldest) {
+		t.Fatalf("history from %v, the CLI restore names %v", from, oldest)
+	}
+	if _, err := PlanFrom(context.Background(), rd, from); err != nil {
+		t.Fatalf("PlanFrom at the history start %v = %v", from, err)
+	}
+	var bh *BeforeHistoryError
+	if _, err := PlanFrom(context.Background(), rd, from.Add(-time.Second)); !errors.As(err, &bh) || !bh.Oldest.Equal(from) {
+		t.Fatalf("PlanFrom a second before the history start = %v, want before history at %v", err, from)
+	}
+	newest, err := PlanFrom(context.Background(), rd, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(plan, newest) {
+		t.Fatalf("plan %+v, PlanFrom's newest %+v", plan, newest)
+	}
+}
+
+// A file beginning at transaction 1 that is older than every snapshot is
+// where the history starts, as the CLI restore admits it.
+func TestPositionAndHistoryTxidOneFileBeforeSnapshot(t *testing.T) {
+	t.Parallel()
+	before := time.Now().Add(-time.Hour)
+	dir := t.TempDir()
+	src := dbdoortest.Replicate(t, dir, 1)
+	pause()
+	addBatch(t, src, dir, 1)
+	addBatch(t, src, dir, 2)
+	files := collect(t, NewClient(newTestDoor(t, dir).do), 0, 0)
+	if len(files) < 3 || files[0].MinTXID != 1 {
+		t.Fatalf("want one L0 file per batch from transaction 1, got %d", len(files))
+	}
+	snap := snapshotThrough(t, dir, files[:2])
+	first := files[0].CreatedAt.Truncate(time.Second)
+	if !snap.CreatedAt.Truncate(time.Second).After(first) {
+		t.Fatalf("the snapshot (%v) must list in a later second than the first file (%v)", snap.CreatedAt, files[0].CreatedAt)
+	}
+	rd := lsfile.NewReplicaClient(dir)
+
+	_, from, known, err := PositionAndHistory(context.Background(), rd, 1000)
+	if err != nil || !known {
+		t.Fatalf("PositionAndHistory = %v, known %v", err, known)
+	}
+	if want := first.Add(time.Second); !from.Equal(want) {
+		t.Fatalf("history from %v, want the second after the transaction-1 file, %v", from, want)
+	}
+	if oldest := beforeHistoryAt(t, dir, before); !from.Equal(oldest) {
+		t.Fatalf("history from %v, the CLI restore names %v", from, oldest)
+	}
+	if _, err := PlanFrom(context.Background(), rd, from); err != nil {
+		t.Fatalf("PlanFrom at the history start %v = %v", from, err)
+	}
+}
+
+func TestPositionAndHistoryEmpty(t *testing.T) {
+	t.Parallel()
+	_, _, known, err := PositionAndHistory(context.Background(), lsfile.NewReplicaClient(t.TempDir()), 1000)
+	if !errors.Is(err, ErrNothingReplicated) || known {
+		t.Fatalf("PositionAndHistory on nothing = %v, known %v; want ErrNothingReplicated", err, known)
+	}
+}
+
+// A listing without times still plans the newest copy; the history start
+// is then not known, never guessed.
+func TestPositionAndHistoryWithoutTimes(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	dbdoortest.Replicate(t, dir, 2)
+	plan, from, known, err := PositionAndHistory(context.Background(), timeless{lsfile.NewReplicaClient(dir)}, 1000)
+	if err != nil || known || !from.IsZero() || plan.Files == 0 {
+		t.Fatalf("PositionAndHistory without times = %+v, %v, known %v, %v; want the plan and no history start", plan, from, known, err)
+	}
+}
+
+// One call lists each level once: the plan and the history start read the
+// same listing (R1-13).
+func TestPositionAndHistoryListsEachLevelOnce(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	dbdoortest.Replicate(t, dir, 3)
+	files := collect(t, NewClient(newTestDoor(t, dir).do), 0, 0)
+	snapshotThrough(t, dir, files[:2])
+	rd := &countingLists{ReplicaReader: lsfile.NewReplicaClient(dir), lists: map[int]int{}}
+	if _, _, known, err := PositionAndHistory(context.Background(), rd, 1000); err != nil || !known {
+		t.Fatalf("PositionAndHistory = %v, known %v", err, known)
+	}
+	for level := 0; level <= litestream.SnapshotLevel; level++ {
+		if n := rd.lists[level]; n != 1 {
+			t.Errorf("level %d listed %d times, want once", level, n)
+		}
+	}
+	if len(rd.lists) != litestream.SnapshotLevel+1 {
+		t.Errorf("listed levels %v, want 0 to %d", rd.lists, litestream.SnapshotLevel)
+	}
+}
+
+// Past maxFiles listed files the planner stops: exactly maxFiles is
+// planned, one more is ErrTooManyFiles.
+func TestPositionAndHistoryFileCap(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	dbdoortest.Replicate(t, dir, 3)
+	files := collect(t, NewClient(newTestDoor(t, dir).do), 0, 0)
+	snapshotThrough(t, dir, files[:2])
+	n := len(files) + 1 // the L0 files and the snapshot
+	rd := lsfile.NewReplicaClient(dir)
+	if _, _, _, err := PositionAndHistory(context.Background(), rd, n); err != nil {
+		t.Fatalf("PositionAndHistory over exactly %d files = %v", n, err)
+	}
+	_, _, known, err := PositionAndHistory(context.Background(), rd, n-1)
+	if !errors.Is(err, ErrTooManyFiles) || known {
+		t.Fatalf("PositionAndHistory over %d files capped at %d = %v, known %v; want ErrTooManyFiles", n, n-1, err, known)
 	}
 }

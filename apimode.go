@@ -3913,6 +3913,12 @@ func (s *apiSession) instanceSetRateLimit(ctx context.Context, a apiAcct, app, h
 // non-empty recs slice from the same response proves it isn't really zero.
 type apiInstancesMissing struct{ error }
 
+// apiInstancesRefused is instanceList's 403: the console won't list this
+// app's instances to this credential (a role the list route's gate does
+// not admit). Its text is the console's own; a verb that can say what to
+// do instead recognises it with errors.As.
+type apiInstancesRefused struct{ error }
+
 func (s *apiSession) instanceList(ctx context.Context, a apiAcct, app, match, health string) ([]apiInstanceRecord, bool, int, error) {
 	tail := "/instances"
 	v := url.Values{}
@@ -3931,8 +3937,11 @@ func (s *apiSession) instanceList(ctx context.Context, a apiAcct, app, match, he
 	}
 	if status != http.StatusOK {
 		err := apiErrorFromBody(status, body)
-		if status == http.StatusNotFound {
+		switch status {
+		case http.StatusNotFound:
 			err = &apiInstancesMissing{err}
+		case http.StatusForbidden:
+			err = &apiInstancesRefused{err}
 		}
 		return nil, false, 0, err
 	}

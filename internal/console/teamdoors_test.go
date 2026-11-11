@@ -77,6 +77,7 @@ var teamClosed = []string{
 	"PUT /api/cli/apps/{account}/{app}/domains/{host}/paths",
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/gate-pass",
 	"GET /api/cli/apps/{account}/{app}/instances/{host}/rate-limit",
+	"GET /api/cli/apps/{account}/{app}/instances/{host}/backups",
 	"GET /api/cli/apps/{account}/{app}/logs",
 	"GET /api/cli/apps/{account}/{app}/errors",
 	"GET /api/cli/apps/{account}/{app}/analytics",

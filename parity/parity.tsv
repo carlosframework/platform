@@ -71,6 +71,7 @@ instances-set-pages	instances	gap	instances set-pages		wp-instances		Page cachin
 instances-updates	instances	both	instances set [--updates,--major,--pin]	POST /a/{sqid}/apps/{app}/instances/{host}/updates			
 instances-update	instances	both	instances update	POST /a/{sqid}/apps/{app}/instances/{host}/updates/install			
 instances-retry	instances	both	instances retry	POST /a/{sqid}/apps/{app}/instances/{host}/retry			
+instances-backups	instances	both	instances backups	GET /a/{sqid}/apps/{app}/instances/{host}			
 steering	instances	gap	steering		wp-instances		
 routes	instances	partial	routes	GET /a/{sqid}/apps/{app}/instances ; GET /a/{sqid}/apps/{app}/settings/{section}			The console shows host and channel but no environment or replication column.
 restart	instances	partial	restart	POST /a/{sqid}/apps/{app}/restart ; POST /a/{sqid}/apps/{app}/instances/{host}/restart			The console has no environment scope and no dry-run list.

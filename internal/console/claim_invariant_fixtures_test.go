@@ -858,6 +858,9 @@ var claimFixtures = map[string]claimFixture{
 	// The placements read (#447).
 	"route GET /api/cli/apps/{account}/{app}/domains/{host}/placements": claimRead("reads one domain claim, the edges files and the box heartbeats"),
 
+	// The backups door (member backups §1, #898).
+	"route GET /api/cli/apps/{account}/{app}/instances/{host}/backups": claimRead("reads the instance record and, off a host-claim console, lists its copy's files; writes nothing"),
+
 	"route GET /api/cli/apps/{account}/{app}/door-keys":             claimRead("lists door keys"),
 	"route GET /api/cli/apps/{account}/{app}/edge-refs/{code}":      claimRead("reads one edge record and the mesh key to verify the code"),
 	"route GET /api/cli/apps/{account}/{app}/email":                 claimRead("reads the email record"),

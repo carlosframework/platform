@@ -588,6 +588,7 @@ func instancesCommand() *clireg.Node {
 			raw("create", cust, runInstancesCreate),
 			instancesImportCommand(),
 			raw("list", cust, runInstancesList),
+			raw("backups", cust, runInstancesBackups),
 			raw("delete", cust, runInstancesDelete),
 			instancesDoorKeyCommand(),
 			raw("set", cust, runInstancesSet),

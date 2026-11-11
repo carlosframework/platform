@@ -1,14 +1,19 @@
 package console
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
+	"os"
 	"sort"
 	"time"
 
+	"github.com/carlosframework/platform/internal/backupswords"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/replicas"
 	"github.com/carlosframework/platform/internal/rolloutwords"
@@ -33,6 +38,9 @@ type instanceDetail struct {
 	// Updates is the instance's update settings section (settings spec §5);
 	// nil when the host has no instance record or it could not be read.
 	Updates *updatesPageView
+	// Backups is the instance's Backups section (member backups spec §2);
+	// nil when the page has nothing to say about the host's copy.
+	Backups *backupsSection
 }
 
 // retryable is whether the box's report holds this host back in a way a
@@ -314,8 +322,108 @@ func (s *Server) handleAppInstance(w http.ResponseWriter, r *http.Request) {
 			sort.Strings(detail.Aliases)
 		}
 	}
+	// The record's own account and app key the read, so a remote row
+	// (another box, often another region) is answered from its record too.
+	detail.Backups = s.instanceBackups(r.Context(), acct.Sqid, p.AppName, selected)
 	p.InstanceDetail = detail
 	p.InstanceQuery = parseInstanceQuery(r.URL.Query())
 	p.InstanceListURL = p.Nav + "/apps/" + p.AppName + "/instances" + instanceQuerySuffix(p.InstanceQuery)
 	s.render(w, http.StatusOK, "app_instance", p)
+}
+
+// backupsSection is the instance page's Backups section (member backups
+// spec §2, layout rev 5): the three tiles when the copy's position is
+// known, the "What we keep" table with a chip per row, one reason line
+// when a row needs one, and the db pull commands when db pull can serve
+// the instance. Every time is UTC, as the page's other times are.
+type backupsSection struct {
+	// Tiles is whether the tiles show: the copy is read and its newest
+	// point is known. SavedTime and SavedDay are the first tile's value
+	// and detail ("today" or the weekday and date); SavedAt and HistoryAt
+	// are RFC 3339 for <time datetime>. HistoryDay is "" when the
+	// listing carries no times, and the tile shows the unknown dash.
+	Tiles                bool
+	SavedTime, SavedDay  string
+	SavedAt, HistoryDay  string
+	HistoryAt            string
+	DBChip, DBTone       string
+	FilesChip, FilesTone string
+	// Why is the one reason line under the table, "" for none.
+	Why string
+	// PullLatest and PullAt are the two db pull commands, "" when db pull
+	// can't serve the instance.
+	PullLatest, PullAt string
+}
+
+// The chips' tones: chip-env is the neutral label, chip-stale the warning
+// outline a known gap wears.
+const (
+	backupsToneNeutral = "chip-env"
+	backupsToneGap     = "chip-stale"
+)
+
+// backupsSectionFor turns the door's view of host's copy into the section,
+// at now. The decisions are backupswords.Show's, the ones `carlos instances
+// backups` prints too; this keeps only the page's own rendering: RFC 3339
+// times for <time datetime> and the chips' tones.
+func backupsSectionFor(v backupsView, app, host string, now time.Time) *backupsSection {
+	in := backupswords.Input{Class: string(v.Class), Reason: v.Reason, RegionLabel: v.Region,
+		HistoryFrom: v.HistoryFrom, Files: v.Files, HABorn: v.HABorn, Host: host, App: app, Now: now}
+	if v.CopiedTo != nil {
+		in.SavedAt = &v.CopiedTo.WrittenAt
+	}
+	d := backupswords.Show(in)
+	tone := func(gap bool) string {
+		if gap {
+			return backupsToneGap
+		}
+		return backupsToneNeutral
+	}
+	s := &backupsSection{
+		Tiles:      d.Tiles,
+		SavedTime:  d.SavedTime,
+		SavedDay:   d.SavedDay,
+		HistoryDay: d.HistoryDay,
+		DBChip:     d.DBChip, DBTone: tone(d.DBGap),
+		FilesChip: d.FilesChip, FilesTone: tone(d.FilesGap),
+		Why:        d.Why,
+		PullLatest: d.PullLatest, PullAt: d.PullAt,
+	}
+	if d.Tiles {
+		s.SavedAt = d.SavedAt.Format(time.RFC3339)
+	}
+	if d.HistoryAt != nil {
+		s.HistoryAt = d.HistoryAt.Format(time.RFC3339)
+	}
+	return s
+}
+
+// instanceBackups is the Backups section for rt, read in-process through
+// backupsFor from the instance's record. A host with no record is a route
+// the page lists without one: a site or redirect gets its line, and an
+// instance gets no section, since nothing says what its copy is.
+func (s *Server) instanceBackups(ctx context.Context, acct, app string, rt *RouteView) *backupsSection {
+	if s.cfg.Releases == nil {
+		return nil
+	}
+	rctx, cancel := context.WithTimeout(ctx, instanceStoreTimeout)
+	rec, _, err := s.readRecord(rctx, acct, app, rt.Host)
+	cancel()
+	var v backupsView
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		if rt.Kind == "" || rt.Kind == "instance" {
+			return nil
+		}
+		v = s.backupsFor(ctx, provision.Record{Host: rt.Host, Kind: rt.Kind})
+	case err != nil:
+		// Without the record nothing is known about either row, born HA
+		// included, so neither row claims anything.
+		log.Printf("console: instance page backups %s/%s/%s: %v", acct, app, rt.Host, err)
+		c := backupsCopy
+		return &backupsSection{DBChip: c.ChipUnavailable, DBTone: backupsToneNeutral, FilesChip: c.ChipUnavailable, FilesTone: backupsToneNeutral}
+	default:
+		v = s.backupsFor(ctx, *rec)
+	}
+	return backupsSectionFor(v, app, rt.Host, time.Now())
 }

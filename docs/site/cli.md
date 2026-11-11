@@ -1345,6 +1345,12 @@ Turns page caching on or off for one instance. `off` throws away the pages it ke
 carlos instances set-pages --app shop a.shop.example.com off
 ```
 
+### carlos instances backups
+
+```sh
+carlos instances backups --app shop --instance a.shop.example.com
+```
+
 ### carlos sidecars
 
 A sidecar is a member that nothing can dial: a process the platform runs for

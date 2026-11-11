@@ -1317,6 +1317,9 @@ type Server struct {
 	// trafficMemo holds the Overview traffic card's counts for a minute
 	// (analyticsview.go, analyticsMemo).
 	trafficMemo analyticsMemo
+	// backups holds each host's backups read for five minutes, one read
+	// in flight per host (backups.go, backupsMemo).
+	backups backupsMemo
 	// storeSizer is the storage pass's test seam for sizing a provisioned
 	// tenant object store: nil means "use the real S3 sizer"
 	// (sizeProvisionedStore, economicspass.go); tests inject a fake so a

@@ -542,3 +542,32 @@ func TestDownloadTempFileFailure(t *testing.T) {
 		})
 	}
 }
+
+// The one history-boundary rule PlanFrom, PositionAndHistory and the CLI
+// restore share: a restore can start from any snapshot or from a file
+// beginning at transaction 1, and the earliest --at is the first whole
+// second after the oldest such file was listed.
+func TestHistoryBoundaryRule(t *testing.T) {
+	for _, c := range []struct {
+		f    LTXFile
+		want bool
+	}{
+		{LTXFile{Level: 9, MinTXID: 40}, true},
+		{LTXFile{Level: 0, MinTXID: 1}, true},
+		{LTXFile{Level: 3, MinTXID: 1}, true},
+		{LTXFile{Level: 0, MinTXID: 2}, false},
+		{LTXFile{Level: 8, MinTXID: 40}, false},
+	} {
+		if got := isHistoryStart(c.f); got != c.want {
+			t.Errorf("isHistoryStart(level %d, min %d) = %v, want %v", c.f.Level, c.f.MinTXID, got, c.want)
+		}
+	}
+	oldest := time.Date(2026, 11, 4, 9, 10, 0, 700_000_000, time.UTC)
+	if got, want := historyBoundary(oldest), time.Date(2026, 11, 4, 9, 10, 1, 0, time.UTC); !got.Equal(want) {
+		t.Errorf("historyBoundary(%v) = %v, want %v", oldest, got, want)
+	}
+	whole := time.Date(2026, 11, 4, 9, 10, 0, 0, time.UTC)
+	if got, want := historyBoundary(whole), whole.Add(time.Second); !got.Equal(want) {
+		t.Errorf("historyBoundary(%v) = %v, want %v", whole, got, want)
+	}
+}

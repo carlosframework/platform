@@ -97,6 +97,7 @@ route GET /api/cli/apps/{account}/{app}/features
 route GET /api/cli/apps/{account}/{app}/geo
 route GET /api/cli/apps/{account}/{app}/instances
 route GET /api/cli/apps/{account}/{app}/instances/{host}
+route GET /api/cli/apps/{account}/{app}/instances/{host}/backups
 route GET /api/cli/apps/{account}/{app}/instances/{host}/interactive
 route GET /api/cli/apps/{account}/{app}/instances/{host}/move
 route GET /api/cli/apps/{account}/{app}/instances/{host}/move/offline

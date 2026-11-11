@@ -188,6 +188,7 @@ var linkedPolicies = map[string]linkedPolicy{
 	"POST /api/cli/apps/{account}/{app}/assets/purge":                         linkedRefuse,
 	"GET /api/cli/apps/{account}/{app}/assets":                                linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/gate-pass":           linkedRefuse,
+	"GET /api/cli/apps/{account}/{app}/instances/{host}/backups":              linkedRefuse,
 	"GET /api/cli/apps/{account}/{app}/instances/{host}/move":                 linkedRefuse,
 	"GET /api/cli/apps/{account}/{app}/instances/{host}/rate-limit":           linkedRefuse,
 	"POST /api/cli/apps/{account}/{app}/instances/{host}/move":                linkedRefuse,

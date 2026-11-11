@@ -688,6 +688,11 @@ var routeDecls = []routeDecl{
 	// (a passkey or approval rung turns its promote into a proposal), and it
 	// cannot list instances, so `carlos deploy` never reaches this with one.
 	{Pattern: "POST /api/cli/apps/{account}/{app}/instances/{host}/gate-pass", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Instance, svcrole.Deploy), Handler: (*Server).handleAPIInstanceGatePass},
+	// The backups door (member backups spec 2026-11-11 §1, #898): what the
+	// console knows about one instance's copy, for `carlos instances
+	// backups`. Read only, and no data: a member, and the deploy and operate
+	// credentials a pipeline or an operator holds (admin by Allow).
+	{Pattern: "GET /api/cli/apps/{account}/{app}/instances/{host}/backups", Kind: kindCLI, Allow: svcrole.Allow(svcrole.Deploy, svcrole.Operate), Handler: (*Server).handleAPIInstanceBackups},
 	// The residence-move doors (issue #331): requested by the tenant's
 	// ROUTER with the app-held instance token (titogo's residence design —
 	// never by an instance about itself... which the role system cannot yet

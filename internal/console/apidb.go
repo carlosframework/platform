@@ -55,13 +55,15 @@ func (s *Server) resolveReplica(rec provision.Record, host string) (string, erro
 	if !provision.ValidHostShape(host) || rec.Host != host {
 		return "", fmt.Errorf("%w: %q", ErrBadHost, host)
 	}
-	if rec.Pool != "" {
-		return "", fmt.Errorf("%w: %s is in pool %q", ErrPooled, host, rec.Pool)
-	}
-	// A fleet placement is checked on its own, not left to the region
-	// compare: the data is on the customer's box whatever this console's
+	// The pool and fleet rule is replicaIntrinsic's placement half (P-6),
+	// applied whatever the record's class, as it always was. A fleet
+	// placement is checked on its own, not left to the region compare:
+	// the data is on the customer's box whatever this console's
 	// CARLOS_REGION says.
-	if _, fleet := registry.FleetPlacement(rec.Region); fleet {
+	switch _, reason := replicaPlacement(rec); reason {
+	case backupReasonPooled:
+		return "", fmt.Errorf("%w: %s is in pool %q", ErrPooled, host, rec.Pool)
+	case backupReasonFleet:
 		return "", fmt.Errorf("%w: %s is placed on fleet %q", ErrResidency, host, rec.Region)
 	}
 	if rec.Region != s.cfg.Region {
@@ -237,9 +239,13 @@ func (s *Server) resolveDBSource(ctx context.Context, acct *Account, actor, app,
 // dbClassRefusal is the class rail as a sentence, or "" for an
 // activator-managed exec instance: the only class whose database the
 // platform replicates (spec §1 scope). Same three facts the move doors
-// refuse on; the fleet and pool cases are resolveReplica's. The rule lives
-// in dbreads.ClassRefusal (db region forward spec §8.2).
+// refuse on; the fleet and pool cases are resolveReplica's. Whether to
+// refuse is replicaIntrinsic's no_copy class (P-6); the sentence is a
+// demo's, else dbreads.ClassRefusal's (db region forward spec §8.2).
 func dbClassRefusal(rec provision.Record) string {
+	if class, _ := replicaIntrinsic(rec); class != backupNoCopy {
+		return ""
+	}
 	if rec.Demo != nil {
 		return demoCopy["DEMO-DATA"]
 	}

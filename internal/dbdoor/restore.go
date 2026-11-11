@@ -57,6 +57,21 @@ func (e *BeforeHistoryError) Error() string {
 
 func (e *BeforeHistoryError) Is(target error) bool { return target == ErrBeforeHistory }
 
+// isHistoryStart reports whether a restore can start from f: any snapshot,
+// or a file beginning at the first transaction. The earliest such file
+// listed is where the kept history starts. PlanFrom, PositionAndHistory and
+// the CLI restore all decide it here, so they cannot drift (spec R1-7).
+func isHistoryStart(f LTXFile) bool {
+	return f.Level == litestream.SnapshotLevel || f.MinTXID == 1
+}
+
+// historyBoundary is the earliest --at that includes the oldest file a
+// restore can start from, listed at oldest: the first whole second after
+// it, since an --at is rounded down to its second before it is compared.
+func historyBoundary(oldest time.Time) time.Time {
+	return oldest.Truncate(time.Second).Add(time.Second)
+}
+
 // Restored is a private copy of a replica on this machine.
 type Restored struct {
 	// Path is the restored database. It lives inside Dir.
@@ -182,9 +197,7 @@ func restoreAt(ctx context.Context, c *Client, parent string, target uint64, at 
 			}
 			if oldest := rec.oldestStart(); !at.IsZero() && !oldest.IsZero() {
 				if !oldest.Before(at.Truncate(time.Second)) {
-					// The first whole second after the oldest file: the
-					// earliest --at that, rounded down, still includes it.
-					return nil, &BeforeHistoryError{Oldest: oldest.Truncate(time.Second).Add(time.Second)}
+					return nil, &BeforeHistoryError{Oldest: historyBoundary(oldest)}
 				}
 				return nil, err
 			}
@@ -278,7 +291,7 @@ func (r *recorder) LTXFiles(ctx context.Context, level int, seek ltx.TXID, useMe
 		if f.CreatedAt.IsZero() {
 			return nil, ErrNoTimes
 		}
-		if level == litestream.SnapshotLevel || f.MinTXID == 1 {
+		if isHistoryStart(LTXFile{Level: level, MinTXID: uint64(f.MinTXID)}) {
 			if r.oldest.IsZero() || f.CreatedAt.Before(r.oldest) {
 				r.oldest = f.CreatedAt
 			}

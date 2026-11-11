@@ -118,6 +118,7 @@ instance-exit	box-local	-	-	-	-	-
 instance-probe	box-local	-	-	-	-	-
 instance-stop	box-local	-	-	-	-	-
 instances	box-local	-	-	-	-	-
+instances backups	customer	-	-	-	-	-
 instances create	customer	-	-	-	-	-
 instances delete	customer	-	-	-	-	-
 instances door-key create	customer	-	-	-	-	-
