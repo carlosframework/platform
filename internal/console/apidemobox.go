@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/carlosframework/platform/internal/demo"
@@ -205,6 +206,12 @@ func (s *Server) handleDemoBuildStream(w http.ResponseWriter, r *http.Request) {
 		}
 	}).ServeHTTP(w, r)
 }
+
+// demoBeforeDispatch, when a test sets it, runs before each queued job is
+// dispatched: the window in which serving can be turned off between
+// sendDemoPending's check and withDemoLocked's.
+var demoBeforeDispatch atomic.Pointer[func(jobID string)]
+
 func (s *Server) sendDemoPending(ctx context.Context, p *demoPeer, replayRetirements bool) error {
 	s.demoJobs.mu.Lock()
 	ok := s.demoPeerOK(p)
@@ -301,13 +308,20 @@ func (s *Server) sendDemoPending(ctx context.Context, p *demoPeer, replayRetirem
 		if r.Job.BundleSHA256 != ready.BundleSHA256 || !time.Now().Before(r.Job.Deadline) {
 			continue
 		}
+		if hook := demoBeforeDispatch.Load(); hook != nil {
+			(*hook)(r.Job.ID)
+		}
 		err = s.withDemoLocked(ctx, r.Job.DemoID, func(d DemoRow, life AppLife) error {
 			if !demoJobMatches(d, life, r.Job) {
 				return errDemoJob
 			}
 			return send(demobuild.StreamMessage{Job: r.Wire})
 		})
-		if err != nil && !errors.Is(err, ErrDemoToken) && !errors.Is(err, errDemoJob) {
+		// Serving turned off after the check above leaves the job queued,
+		// as one queued with serving already off: the wake setDemoServing
+		// sends delivers "off" on this stream, and the job fails at its
+		// deadline. Returning would close the stream instead.
+		if err != nil && !errors.Is(err, ErrDemoToken) && !errors.Is(err, errDemoJob) && !errors.Is(err, demo.ErrTrafficUnavailable) {
 			return err
 		}
 	}
