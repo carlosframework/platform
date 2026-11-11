@@ -659,7 +659,7 @@ func TestFleetAppServesThroughTheHub(t *testing.T) {
 		rep := domains.AliasReport{DeploymentRoutesPartial: deploymentRoutes != nil && !whole,
 			Region: host.BoxProvisionConfig(reg, env, nil, nil).Region,
 			FleetRefused: func(routes []registry.Route) map[string]string {
-				return edge.FleetArmVerdict(routes, owners, hubSide, hubSide).Refused
+				return edge.FleetArmVerdict(routes, edge.ForwardOwners{Fleets: owners}, hubSide, hubSide).Refused
 			}}
 		if err := domains.ReconcileAliasesReport(ctx, s, reg, time.Now, deploymentRoutes, nil, &rep); err != nil {
 			t.Fatalf("alias pass: %v", err)

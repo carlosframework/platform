@@ -204,7 +204,7 @@ func (s *Server) handleAPICreateTemporaryApp(w http.ResponseWriter, r *http.Requ
 			"a temporary app's name is tmp- followed by lowercase letters, digits and dashes, 32 characters in all, ending in a letter or digit")
 		return
 	case claimReserved:
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "that name is reserved", "code": "name_taken"})
+		writeJSON(w, http.StatusConflict, map[string]any{"error": appCreateReservedMsg, "code": "name_taken"})
 		return
 	case claimTaken:
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "that name is taken", "code": "name_taken"})

@@ -49,6 +49,9 @@ func (s *Server) handleInstanceRetry(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if s.refuseLinkedPage(w, r, acct, app) {
+		return
+	}
 	if s.cfg.Key == nil {
 		// A retry is a grant the root key signs (spec §11): a read-only
 		// console asks nothing, not even the confirmation.

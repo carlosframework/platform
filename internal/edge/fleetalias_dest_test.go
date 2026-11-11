@@ -35,7 +35,7 @@ func TestPlatformAliasGoesTowardItsSourcesFleet(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	v := FleetArmVerdict(routes, map[string]string{"home": fwdOwner, "away": fwdOwner}, true, true)
+	v := FleetArmVerdict(routes, ForwardOwners{Fleets: map[string]string{"home": fwdOwner, "away": fwdOwner}}, true, true)
 	for host, want := range map[string]struct{ fleet, box string }{
 		"alias.home.example.com": {"away", "box-2"},
 		"alias.none.example.com": {"home", "box-1"},

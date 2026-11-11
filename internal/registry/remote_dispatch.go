@@ -3,6 +3,8 @@ package registry
 import (
 	"context"
 	"encoding/json"
+	"time"
+
 	"github.com/carlosframework/platform/internal/replicas"
 )
 
@@ -120,6 +122,16 @@ type remoteRequest struct {
 	// SetFleetAssignment's two columns (managed fleets 1b).
 	Assigned string
 	Moved    bool
+
+	// The link doors (linked deployments §6.2).
+	Link   LinkChannel
+	LinkID string
+	Seq    uint64
+	SeenAt time.Time
+
+	// The home side of a link (homelink.go).
+	HomeLink    HomeLink
+	HomeLinkApp HomeLinkApp
 }
 
 type remoteResponse struct {
@@ -152,6 +164,12 @@ type remoteResponse struct {
 	Number     int
 	Times      map[string]int64
 	Hosts      []string
+	LinkSeen   map[string]LinkSeen
+
+	// The home side of a link (homelink.go).
+	HomeLink     *HomeLink
+	HomeLinkApp  *HomeLinkApp
+	HomeLinkApps []HomeLinkApp
 }
 
 func (r *Registry) dispatchRemote(ctx context.Context, q remoteRequest, callback func(remoteResponse) error) (out remoteResponse, err error) {
@@ -253,6 +271,48 @@ func (r *Registry) dispatchRemote(ctx context.Context, q remoteRequest, callback
 		out.FleetBoxes, err = r.ListFleetBoxesContext(ctx, q.Fleet)
 	case "FleetChannelAuth":
 		out.StringMap, err = r.FleetChannelAuth()
+	case "PutLinkChannel":
+		out.Changed, err = r.PutLinkChannel(q.Link)
+	case "RevokeLinkChannel":
+		out.Changed, err = r.RevokeLinkChannel(q.LinkID)
+	case "LinkChannelAuth":
+		out.StringMap, err = r.LinkChannelAuth()
+	case "LinkOwners":
+		out.StringMap, err = r.LinkOwners()
+	case "SetLinkSeen":
+		err = r.SetLinkSeen(q.LinkID, q.Seq, q.On, q.SeenAt)
+	case "ResetLinkSeen":
+		err = r.ResetLinkSeen()
+	case "LinkSeen":
+		out.LinkSeen, err = r.LinkSeen()
+	case "LinkForwards":
+		out.Routes, err = r.LinkForwards(q.LinkID)
+	case "DeleteLinkForward":
+		out.Changed, err = r.DeleteLinkForward(q.Host, q.LinkID)
+	case "HomeLink":
+		out.HomeLink, err = r.HomeLink()
+	case "PutHomeLink":
+		err = r.PutHomeLink(q.HomeLink)
+	case "DeleteHomeLink":
+		err = r.DeleteHomeLink()
+	case "ClaimHomeLink":
+		out.Changed, err = r.ClaimHomeLink(q.Label)
+	case "SetHomeLinkState":
+		err = r.SetHomeLinkState(q.Status)
+	case "SetHomeLinkUnlinkPending":
+		err = r.SetHomeLinkUnlinkPending(q.LinkID, q.On)
+	case "RotateHomeLinkKey":
+		err = r.RotateHomeLinkKey(q.HomeLink.ID, q.HomeLink.Token, q.HomeLink.RotatePending)
+	case "ClearHomeLinkRotatePending":
+		out.Changed, err = r.ClearHomeLinkRotatePending(q.LinkID, q.Seq)
+	case "HomeLinkApps":
+		out.HomeLinkApps, err = r.HomeLinkApps()
+	case "HomeLinkAppByName":
+		out.HomeLinkApp, err = r.HomeLinkAppByName(q.LinkID, q.Name)
+	case "PutHomeLinkApp":
+		err = r.PutHomeLinkApp(q.HomeLinkApp)
+	case "DeleteHomeLinkApp":
+		out.Changed, err = r.DeleteHomeLinkApp(q.Name)
 	case "PutAccount":
 		err = r.PutAccount(q.IdValue, q.Sqid, q.Name)
 	case "DeleteAccount":

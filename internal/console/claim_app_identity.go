@@ -102,7 +102,7 @@ func (s *Store) TrashClaimAppRow(accountID int64, app, appID string, at time.Tim
 	return s.changed(`UPDATE apps SET deleted_at = ?,
   purge_for   = CASE WHEN expires_at > 0 THEN ? ELSE 0 END,
   purge_after = CASE WHEN expires_at > 0 THEN ? ELSE 0 END
-WHERE account_id = ? AND app = ? AND app_id = ? AND deleted_at = 0`,
+WHERE account_id = ? AND app = ? AND app_id = ? AND deleted_at = 0 AND linked_link_id = ''`,
 		sec, sec, sec+temporaryCooloffSeconds, accountID, app, appID)
 }
 
@@ -140,7 +140,7 @@ WHERE account_id = ? AND app = ? AND app_id = ? AND deleted_at = ?`,
 // retired, so PurgeClaimAppRow's deleted_at != 0 guard holds on a console
 // that never saw the marker.
 func (s *Store) MarkClaimAppRetired(accountID int64, app, appID string, now time.Time) error {
-	_, err := s.db.Exec(`UPDATE apps SET deleted_at=? WHERE account_id=? AND app=? AND app_id=? AND deleted_at=0`, now.Unix(), accountID, app, appID)
+	_, err := s.db.Exec(`UPDATE apps SET deleted_at=? WHERE account_id=? AND app=? AND app_id=? AND deleted_at=0 AND linked_link_id=''`, now.Unix(), accountID, app, appID)
 	return err
 }
 
@@ -161,7 +161,7 @@ func (s *Store) PurgeClaimAppRow(ctx context.Context, accountID int64, app, appI
 	if current != appID {
 		return hostops.ErrIdentity
 	}
-	res, err := tx.ExecContext(ctx, `DELETE FROM apps WHERE account_id=? AND app=? AND app_id=? AND claim_op=? AND deleted_at!=0`, accountID, app, appID, op)
+	res, err := tx.ExecContext(ctx, `DELETE FROM apps WHERE account_id=? AND app=? AND app_id=? AND claim_op=? AND deleted_at!=0 AND linked_link_id=''`, accountID, app, appID, op)
 	if err != nil {
 		return err
 	}

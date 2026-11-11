@@ -63,6 +63,25 @@ func TestLabelTableInOrder(t *testing.T) {
 	}
 }
 
+// TestForRouteLinkRowIsLinked: a forward row placed on a linked deployment
+// ("link/<id>") is served from that deployment, not from a region: the
+// label names the link and carries no region text, place or code of the
+// home's (linked deployments spec §5.4).
+func TestForRouteLinkRowIsLinked(t *testing.T) {
+	t.Parallel()
+	n := names()
+	for _, kind := range []string{registry.KindForward, "instance", "static"} {
+		l := ForRoute(registry.Route{Host: "shop.bab.apps.example.com", Kind: kind, Region: "link/0123456789ab"}, "ie", n)
+		if l.Link != "0123456789ab" || l.Code != "link/0123456789ab" || l.Text != "" || l.Place != "" || l.Everywhere || l.Fleet != "" {
+			t.Errorf("ForRoute(a %s link row) = %+v, want the link and no region", kind, l)
+		}
+	}
+	// A malformed link ID is not a link: it falls through to the code.
+	if l := ForRoute(registry.Route{Kind: "instance", Region: "link/nope"}, "ie", n); l.Link != "" {
+		t.Errorf("ForRoute(link/nope) = %+v, want no link", l)
+	}
+}
+
 // TestForCodeWithoutAPlaceIsTheCode: Review Focus 1. Before the map is
 // read, or for a code no box publishes, the label is the code, never empty.
 func TestForCodeWithoutAPlaceIsTheCode(t *testing.T) {

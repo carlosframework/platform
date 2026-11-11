@@ -22,7 +22,12 @@ route DELETE /api/cli/apps/{account}/{app}/email/events/push
 route DELETE /api/cli/apps/{account}/{app}/instances/{host}
 route DELETE /api/cli/apps/{account}/{app}/instances/{host}/move
 route DELETE /api/cli/apps/{account}/{app}/sidecars/{name}
+route DELETE /api/cli/link
+route DELETE /api/cli/link/publications/{name}
+route DELETE /api/cli/links/{account}/{id}
 route DELETE /api/cli/system/geoip
+route DELETE /api/link
+route DELETE /api/link/publications/{app}
 route GET /a/{sqid}/apps/new
 route GET /a/{sqid}/apps/{app}
 route GET /a/{sqid}/apps/{app}/account-review
@@ -128,6 +133,8 @@ route GET /api/cli/billing/problems
 route GET /api/cli/billing/revenue
 route GET /api/cli/fleets/{account}
 route GET /api/cli/fleets/{account}/{fleet}
+route GET /api/cli/link
+route GET /api/cli/links/{account}
 route GET /api/cli/services/{account}
 route GET /api/cli/status/instances
 route GET /api/cli/status/layout
@@ -141,6 +148,7 @@ route GET /api/cli/system/managed-fleets
 route GET /api/cli/system/pdf
 route GET /api/cli/system/pointer-digests
 route GET /api/cli/system/status
+route GET /api/link
 route GET /apps
 route GET /apps/{app}
 route GET /auth/callback
@@ -230,6 +238,7 @@ route POST /a/{sqid}/getting-started/show
 route POST /a/{sqid}/getting-started/skip
 route POST /a/{sqid}/invite
 route POST /a/{sqid}/invite/revoke
+route POST /a/{sqid}/links/{id}/unlink
 route POST /a/{sqid}/members/remove
 route POST /a/{sqid}/members/transfer
 route POST /a/{sqid}/plan/keep
@@ -339,6 +348,9 @@ route POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/drain
 route POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/rotate
 route POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/tags
 route POST /api/cli/fleets/{account}/{fleet}/managed-boxes
+route POST /api/cli/link/publications
+route POST /api/cli/link/rotate
+route POST /api/cli/link/start
 route POST /api/cli/ops/hosts/{host}/resolve
 route POST /api/cli/ops/hosts/{host}/resolve/inspect
 route POST /api/cli/relay/rotate
@@ -358,6 +370,8 @@ route POST /api/cli/system/update
 route POST /api/fleet/enrol
 route POST /api/fleet/replicas/{account}/{app}/{host}/coordinator
 route POST /api/fleet/replicas/{account}/{app}/{host}/release
+route POST /api/link/publications
+route POST /api/link/rotate
 route POST /api/ses/events
 route POST /auth/cli/accounts
 route POST /auth/cli/approve
@@ -395,6 +409,7 @@ route PUT /api/cli/system/geoip
 route PUT /api/cli/system/managed-fleets
 route PUT /api/cli/system/upload
 worker FleetRelabel
+worker LinkSync
 worker LogPlacementDiscrepancies
 worker ManagedFleets
 worker PublishMovesConsole

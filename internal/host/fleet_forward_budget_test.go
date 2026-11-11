@@ -69,8 +69,8 @@ func TestBoxProvisionConfigArmsForwardingOnTheHubOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := map[string]string{"home": fpOwner, "away": fpOther}; !reflect.DeepEqual(got, want) || !reflect.DeepEqual(edgeOwners, want) {
-		t.Fatalf("after a fleet is added: FleetOwners() = %v, the edge's owners %v, want both %v", got, edgeOwners, want)
+	if want := map[string]string{"home": fpOwner, "away": fpOther}; !reflect.DeepEqual(got, want) || !reflect.DeepEqual(edgeOwners.Fleets, want) {
+		t.Fatalf("after a fleet is added: FleetOwners() = %v, the edge's fleet owners %v, want both %v", got, edgeOwners.Fleets, want)
 	}
 	if !edgeHub || !tunnels {
 		t.Fatalf("fleetArmInputs on the hub's environment: hub %v, tunnels %v", edgeHub, tunnels)

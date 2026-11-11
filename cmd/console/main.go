@@ -861,6 +861,10 @@ func serve() {
 	// the label floor. Off on a host-claim console.
 	go srv.RunClaimWorker(context.Background(), "FleetRelabel")
 	go srv.RunClaimWorker(context.Background(), "ManagedFleets")
+	// The link sync (internal/console/links_sync.go): every 10 seconds,
+	// and once at start, writes the hub registry's channel for each linked
+	// deployment whose last write failed. Reads only the console database.
+	go srv.RunClaimWorker(context.Background(), "LinkSync")
 	addr := envOr("CONSOLE_ADDR", "127.0.0.1:8090")
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {

@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"fmt"
 	"go/ast"
 	"go/constant"
 	"go/importer"
@@ -23,11 +24,69 @@ var forwardRowWriters = map[string]bool{
 	"PutForward": true, "DeleteForward": true, "SetFleetBoxIf": true, "SetDNSStatus": true, "SetCertExpiresAt": true,
 }
 
+// linkRowWriters are linked deployments' writers of link-placed forward
+// rows (Region "link/<id>"), beside the five exceptions: they delete forward
+// rows by design, so the writer table (which asks a writer to leave a forward
+// row alone) cannot hold them. Each routes statement in one of them must be a
+// constant (so the scan reads it), one statement with no OR, carrying
+// kind = 'forward' and a WHERE or AND term region = 'link/' || ? bound to
+// the writer's link ID expression (id), or region = ? bound to
+// LinkPlacementPrefix + id: so it never touches an ordinary row nor a row
+// placed anywhere but its own link. links_writers_test.go holds the rest by
+// behaviour: run against one link, each writer leaves every other link's
+// rows, fleet rows and ordinary rows byte-identical.
+var linkRowWriters = map[string]linkRowWriter{
+	"PutLinkChannel":    {"c.LinkID", "prunes the link's forward rows whose account no longer holds the active channel, in the transaction that applied a newer generation (pruneLinkForwardsSQL)"},
+	"RevokeLinkChannel": {"linkID", "deletes every forward row placed on the link, in the transaction that marks its channel revoked"},
+	"DeleteLinkForward": {"linkID", "deletes one host's row while it is a forward row placed exactly on the link (unpublish); DeleteForward refuses link rows"},
+}
+
+type linkRowWriter struct {
+	id  string // the writer's link ID, as source (types.ExprString)
+	why string
+}
+
+// linkRegionTerm is a link-row writer's region constraint: a WHERE or AND
+// term region = 'link/' || ? (group 2 set) or region = ? on the outer table.
+var linkRegionTerm = regexp.MustCompile(`(?i)\b(where|and)\s+region\s*=\s*('link/'\s*\|\|\s*)?\?`)
+
+// checkLinkRowWrite is "" when s, a link-row writer's routes statement,
+// carries kind = 'forward' and a region term bound to w.id, and otherwise
+// says what it lacks.
+func checkLinkRowWrite(s routeSQLSite, w linkRowWriter) string {
+	text := strings.TrimSpace(s.text)
+	switch {
+	case !regexp.MustCompile(`(?i)\bkind\s*=\s*'forward'`).MatchString(text):
+		return "does not carry kind = 'forward'"
+	case regexp.MustCompile(`(?i)\bor\b`).MatchString(text):
+		return "holds an OR, so its kind and region terms may not bind every row it writes"
+	case strings.Contains(strings.TrimSuffix(text, ";"), ";"):
+		return "holds more than one statement"
+	}
+	m := linkRegionTerm.FindStringSubmatchIndex(text)
+	if m == nil {
+		return "carries no WHERE or AND term region = 'link/' || ? or region = ?"
+	}
+	arg := strings.Count(text[:m[1]], "?") - 1
+	if arg >= len(s.args) {
+		return fmt.Sprintf("binds region to placeholder %d of %d arguments", arg+1, len(s.args))
+	}
+	want := "LinkPlacementPrefix + " + w.id
+	if m[4] >= 0 {
+		want = w.id
+	}
+	if s.args[arg] != want {
+		return fmt.Sprintf("binds region to %s; want %s, the writer's own link", s.args[arg], want)
+	}
+	return ""
+}
+
 // unresolvedSQL classifies one SQL argument with no constant value.
 // writesRoutes marks a call that executes a routes write the scan cannot
 // read (a statement built at run time, a prepared statement's Exec, a
 // package variable): its enclosing function must be reached by the writer
-// table, or be one of the five exceptions, exactly as a resolved write's.
+// table, or be one of the five exceptions or a link-row writer, exactly as
+// a resolved write's.
 type unresolvedSQL struct {
 	writesRoutes bool
 	why          string
@@ -58,6 +117,8 @@ var unresolvedRouteSQL = map[string]unresolvedSQL{
 	"timers.go:PruneTimers":                  {false, "DELETE FROM timers built at run time; timers only"},
 	"timers.go:DeleteTimersExcept":           {false, "DELETE FROM timers built at run time; timers only"},
 	"forward.go:PutForward":                  {true, "putForwardSQL, the forward row's own writer (an exception), built once from ForwardForbidden"},
+	"homelink.go:migrateHomeLink":            {false, "ALTER TABLE home_link ADD COLUMN unlink_pending|rotate_pending: a schema migration of the home_link table, writes no row"},
+	"links.go:activeLinkMap":                 {false, "SELECT link_id, token_hash|account FROM link_channels WHERE status = 'active', from LinkChannelAuth and LinkOwners: a read of link_channels"},
 }
 
 // sqlMethods are the database calls whose argument at the index is SQL.
@@ -68,6 +129,7 @@ var sqlMethods = map[string]int{
 
 type routeSQLSite struct {
 	file, fn, text string
+	args           []string // the SQL's bound arguments, as source
 	pos            token.Position
 }
 
@@ -152,7 +214,11 @@ func routeSQLSites(t *testing.T) (sites []routeSQLSite, unresolved map[string][]
 				pos := fset.Position(arg.Pos())
 				switch {
 				case routeWriteSQL.MatchString(text):
-					sites = append(sites, routeSQLSite{file: file, fn: fn, text: text, pos: pos})
+					var args []string
+					for _, a := range call.Args[idx+1:] {
+						args = append(args, types.ExprString(a))
+					}
+					sites = append(sites, routeSQLSite{file: file, fn: fn, text: text, args: args, pos: pos})
 				case !whole:
 					key := file + ":" + fn
 					unresolved[key] = append(unresolved[key], pos)
@@ -167,9 +233,10 @@ func routeSQLSites(t *testing.T) (sites []routeSQLSite, unresolved map[string][]
 // TestRouteWriterInventoryIsComplete keeps TestEveryRouteWriterRefusesAForwardRow's
 // table whole: every statement in internal/registry that writes routes sits in
 // a function that some entry of the table reaches (its encloses list), or in
-// one of the five exceptions. Every non-exception UPDATE, DELETE and upsert on
-// routes carries kind <> 'forward' in its text. A SQL argument with no constant
-// value is classified in unresolvedRouteSQL.
+// one of the five exceptions, or in a link-row writer whose statements carry
+// kind = 'forward' and a region term bound to its own link (checkLinkRowWrite). Every other UPDATE, DELETE and upsert on routes carries
+// kind <> 'forward' in its text. A SQL argument with no constant value is
+// classified in unresolvedRouteSQL.
 func TestRouteWriterInventoryIsComplete(t *testing.T) {
 	sites, unresolved := routeSQLSites(t)
 	if len(sites) < 60 {
@@ -195,6 +262,10 @@ func TestRouteWriterInventoryIsComplete(t *testing.T) {
 		}
 		fn := k[strings.Index(k, ":")+1:]
 		seen[fn] = true
+		if _, ok := linkRowWriters[fn]; ok {
+			t.Errorf("%s (%v): link-row writer %s holds a routes write the scan cannot read; it must be a constant so its region term is checked", k, unresolved[k], fn)
+			continue
+		}
 		if !forwardRowWriters[fn] && len(reached[fn]) == 0 {
 			t.Errorf("%s (%v): a routes write classified in unresolvedRouteSQL, and no entry of the writer table reaches %s (nor is it one of the five exceptions)", k, unresolved[k], fn)
 		}
@@ -203,6 +274,12 @@ func TestRouteWriterInventoryIsComplete(t *testing.T) {
 	for _, s := range sites {
 		seen[s.fn] = true
 		if forwardRowWriters[s.fn] {
+			continue
+		}
+		if w, ok := linkRowWriters[s.fn]; ok {
+			if why := checkLinkRowWrite(s, w); why != "" {
+				t.Errorf("%s: %s is a link-row writer and its routes statement %s:\n   %q", s.pos, s.fn, why, s.text)
+			}
 			continue
 		}
 		if len(reached[s.fn]) == 0 {
@@ -223,6 +300,11 @@ func TestRouteWriterInventoryIsComplete(t *testing.T) {
 	for fn := range forwardRowWriters {
 		if !seen[fn] {
 			t.Errorf("exception %s holds no routes write", fn)
+		}
+	}
+	for fn := range linkRowWriters {
+		if !seen[fn] {
+			t.Errorf("link-row writer %s holds no routes write", fn)
 		}
 	}
 

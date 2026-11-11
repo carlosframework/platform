@@ -148,7 +148,7 @@ func TestAccountFleetSharedCardFromFleetJSON(t *testing.T) {
 	fx := newConsoleFixture(t)
 	seedSharedBoxes(t, fx, "UK · London", "EU · Ireland")
 
-	card, _, _, warn := fx.srv.assembleAccountFleet(context.Background(), fixtureAccount(fx))
+	card, _, _, _, warn := fx.srv.assembleAccountFleet(context.Background(), fixtureAccount(fx))
 	if warn != "" {
 		t.Fatalf("warn = %q, want none on a healthy read", warn)
 	}
@@ -214,7 +214,7 @@ func TestAccountFleetActiveFlipsWithPlacement(t *testing.T) {
 	}
 
 	acct := fixtureAccount(fx)
-	card, _, _, _ := fx.srv.assembleAccountFleet(ctx, acct)
+	card, _, _, _, _ := fx.srv.assembleAccountFleet(ctx, acct)
 	if !card.Active || card.PlatformApps != 1 {
 		t.Fatalf("unplaced route: Active=%v PlatformApps=%d, want true/1", card.Active, card.PlatformApps)
 	}
@@ -244,7 +244,7 @@ func TestAccountFleetActiveFlipsWithPlacement(t *testing.T) {
 		t.Fatalf("after pass 2: row = %+v %v, want the forward row on fleet/acme", rt, err)
 	}
 
-	card, own, _, _ := fx.srv.assembleAccountFleet(ctx, acct)
+	card, own, _, _, _ := fx.srv.assembleAccountFleet(ctx, acct)
 	if card.Active || card.PlatformApps != 0 {
 		t.Fatalf("every route placed: Active=%v PlatformApps=%d, want false/0", card.Active, card.PlatformApps)
 	}
@@ -275,7 +275,7 @@ func TestAccountFleetListsOnlyOwnFleets(t *testing.T) {
 	}
 	writeFleetHeartbeat(t, fx, "acme", status.Box{GeneratedAt: time.Now(), Label: "pi-1"})
 
-	_, own, ownKnown, warn := fx.srv.assembleAccountFleet(context.Background(), fixtureAccount(fx))
+	_, own, ownKnown, _, warn := fx.srv.assembleAccountFleet(context.Background(), fixtureAccount(fx))
 	if warn != "" {
 		t.Fatalf("warn = %q, want none", warn)
 	}

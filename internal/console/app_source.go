@@ -175,9 +175,11 @@ func (s *Server) sourceAdmission(next http.HandlerFunc, cli bool) http.HandlerFu
 			// No usable credential is the gate's own question: it answers
 			// 401 "not signed in" exactly as at every other CLI door. A real
 			// principal that is not a person (a service or app credential)
-			// gets the same 404 as a stranger, before any storage read.
+			// gets the same 404 as a stranger, before any storage read. A
+			// link credential is no credential here: it falls through to
+			// the gate's 401, exactly as no bearer does.
 			p, ok := s.store.CLIPrincipal(bearer(r), time.Now())
-			if ok && p.Kind != PrincipalUser {
+			if ok && p.Kind == PrincipalService {
 				http.NotFound(w, r)
 				return
 			}

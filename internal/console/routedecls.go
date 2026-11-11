@@ -24,10 +24,23 @@ const (
 	// kindCLIScoped is cliScopedRoute: the team role admitted, with the
 	// scope step for Target before the handler.
 	kindCLIScoped
+	// kindLink is linkRoute: a linked deployment's own doors under
+	// /api/link (linked deployments spec §6.1). Only a link credential is
+	// admitted, its channel is synced, and the principal is handed down;
+	// every other bearer gets the no-bearer 401. Machine-to-machine doors
+	// with no browser twin, so not parity members.
+	kindLink
 )
 
 // isCLI reports whether the kind is one of the /api/cli/ door kinds.
-func (k routeKind) isCLI() bool { return k != kindPlain }
+func (k routeKind) isCLI() bool {
+	return k == kindCLI || k == kindCLIJournaled || k == kindCLIScoped
+}
+
+// parityMember reports whether a declaration of this kind is a console
+// parity member: the browser's and the plain doors, not the /api/cli/ doors
+// nor the link doors.
+func (k routeKind) parityMember() bool { return k == kindPlain }
 
 // routeGate is a named predicate over Config. A declaration with a gate is
 // registered only when the gate holds for the console's configuration at
@@ -328,6 +341,9 @@ var routeDecls = []routeDecl{
 	{Pattern: "POST /a/{sqid}/fleets/{fleet}/detach", Handler: (*Server).handleFleetDetachBoxPage},
 	{Pattern: "POST /a/{sqid}/fleets/{fleet}/tags", Handler: (*Server).handleFleetTagBoxPage},
 	{Pattern: "POST /a/{sqid}/fleets/{fleet}/place", Handler: (*Server).handleFleetPlacePage},
+	// Linked deployments (accountlinks.go): the Fleet tab card's Unlink,
+	// owner-gated with CSRF like a fleet box's detach.
+	{Pattern: "POST /a/{sqid}/links/{id}/unlink", Handler: (*Server).handleLinkUnlinkPage},
 	// The object store's destroy door (appsettings.go, issue #55): the account
 	// owner, the bucket name typed out, and a passkey. It is the only console
 	// route that destroys a customer's objects outside the app trash, and
@@ -434,6 +450,14 @@ var routeDecls = []routeDecl{
 	{Pattern: "GET /auth/cli/whoami", Handler: (*Server).handleCLIWhoami},
 	{Pattern: "POST /auth/cli/revoke", Handler: (*Server).handleCLIRevoke},
 	{Pattern: "POST /auth/cli/accounts", Handler: (*Server).handleCLINewAccount},
+	// A linked deployment's doors (apilinks.go, linked deployments spec
+	// §5.2, §5.3, §6.1): the link credential's whole reach. linkRoute is
+	// their one gate and their one resolver.
+	{Pattern: "GET /api/link", Kind: kindLink, Handler: (*Server).handleLinkGet},
+	{Pattern: "DELETE /api/link", Kind: kindLink, Handler: (*Server).handleLinkUnlink},
+	{Pattern: "POST /api/link/publications", Kind: kindLink, Handler: (*Server).handleLinkPublish},
+	{Pattern: "DELETE /api/link/publications/{app}", Kind: kindLink, Handler: (*Server).handleLinkUnpublish},
+	{Pattern: "POST /api/link/rotate", Kind: kindLink, Handler: (*Server).handleLinkRotate},
 	// The CLI's read-only API (apicli.go) — deliberately a different prefix
 	// (/api/cli/) from the identity routes above (/auth/cli/), which must not
 	// move now that CLIs depend on them.
@@ -867,6 +891,19 @@ var routeDecls = []routeDecl{
 	{Pattern: "POST /api/cli/fleets/{account}/managed-plan", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIManagedFleetPlan},
 	{Pattern: "POST /api/cli/fleets/{account}/{fleet}/managed-boxes", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIManagedFleetAdd},
 	{Pattern: "GET /api/cli/fleets/{account}", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIFleetList},
+	// Linked deployments for a person (accountlinks.go): the Fleet tab's
+	// list (any member) and its Unlink (the owner).
+	{Pattern: "GET /api/cli/links/{account}", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPILinksList},
+	{Pattern: "DELETE /api/cli/links/{account}/{id}", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPILinkUnlinkPerson},
+	// The home side of a link (homelink.go): this deployment's own link to
+	// a serving console, behind apiSystemRoller (the gate carlos system
+	// uses). No account segment: the link speaks for the deployment.
+	{Pattern: "POST /api/cli/link/start", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIHomeLinkStart},
+	{Pattern: "GET /api/cli/link", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIHomeLinkStatus},
+	{Pattern: "POST /api/cli/link/publications", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIHomeLinkPublish},
+	{Pattern: "DELETE /api/cli/link/publications/{name}", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIHomeLinkUnpublish},
+	{Pattern: "POST /api/cli/link/rotate", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIHomeLinkRotate},
+	{Pattern: "DELETE /api/cli/link", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIHomeLinkRemove},
 	{Pattern: "GET /api/cli/fleets/{account}/{fleet}", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIFleetShow},
 	{Pattern: "POST /api/cli/fleets/{account}/{fleet}/boxes", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIFleetAddBox},
 	{Pattern: "POST /api/cli/fleets/{account}/{fleet}/boxes/{label}/rotate", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIFleetRotateBox},
@@ -1208,6 +1245,8 @@ func (s *Server) registerDecls(match func(routeDecl) bool) {
 			s.cliRouteJournaled(d, h)
 		case kindCLIScoped:
 			s.cliScopedRoute(d, h)
+		case kindLink:
+			s.registerRoute(d, s.linkRoute(h))
 		default:
 			panic(fmt.Sprintf("console: route %s has unknown kind %d", d.Pattern, d.Kind))
 		}

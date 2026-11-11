@@ -384,6 +384,15 @@ var claimReadProbes = map[string]claimProbe{
 	"route GET /api/cli/system/status": claimAPIRead(func(t *testing.T, cx *claimCase) { cx.systemRelease(t, "canary", "66587fa") },
 		"/api/cli/system/status", `"pointers"`, `"version":"66587fa"`),
 	"route GET /auth/cli/whoami": claimAPIRead(nil, "/auth/cli/whoami", `"address":"`+claimFxOwner+`"`),
+	"route GET /api/cli/links/{account}": claimAPIRead(func(t *testing.T, cx *claimCase) { cx.vars["linktoken"], cx.vars["linkid"] = claimMintLink(t, cx) },
+		"/api/cli/links/bab", `"id":"<linkid>"`, `"name":"shop-home"`),
+	"route GET /api/link": {
+		setup: func(t *testing.T, cx *claimCase) { cx.vars["linktoken"], cx.vars["linkid"] = claimMintLink(t, cx) },
+		do: func(t *testing.T, cx *claimCase) claimReply {
+			return cx.apiReplyAs(t, cx.vars["linktoken"], http.MethodGet, "/api/link", "")
+		},
+		body: []string{`"link_id":"<linkid>"`, `"name":"shop-home"`},
+	},
 
 	// ---- POSTs that only read ----
 	"route POST /a/{sqid}/apps/new/region": {

@@ -82,6 +82,15 @@ func (s *Server) apiAccountAppSaying(w http.ResponseWriter, r *http.Request, has
 		http.NotFound(w, r)
 		return "", nil, "", false
 	}
+	// A linked app (spec §6.0) is managed at home: every method, reads
+	// included, by the door's own policy (linkedpolicy.go). Before the
+	// door's own existence lookup, so a door whose subject is not a live
+	// app (restore's trashed one) refuses a linked name too; the caller is
+	// already a member of the account, so this tells it nothing new.
+	if ref := s.linkedAppRefusal(r, acct, app); ref != nil {
+		jsonError(w, ref.Status, ref.Msg)
+		return "", nil, "", false
+	}
 	found, err := has(acct.ID, app)
 	if err != nil {
 		log.Printf("console: api has-app %s/%s: %v", acct.Sqid, app, err)
@@ -108,6 +117,10 @@ func (s *Server) apiAccountAppSaying(w http.ResponseWriter, r *http.Request, has
 func auditActor(p Principal, acct *Account) string {
 	if p.Kind == PrincipalUser {
 		return p.Address
+	}
+	if p.Kind == PrincipalLink {
+		// A linked deployment, never the person who approved the link.
+		return "link:" + acct.Sqid + "/" + p.LinkID
 	}
 	if p.Name == "" {
 		// A legacy kind='app' row has no name; keep the string the audit
@@ -136,7 +149,14 @@ func auditActor(p Principal, acct *Account) string {
 // The third is an account deleted out from under a live binding, which is a
 // 404 rather than an error for the same reason every other missing account
 // is.
+//
+// Only a SERVICE principal has a binding here. A link principal is bound to
+// an account too, but to the link doors alone: it is refused here by kind,
+// so no service door can ever read it as a binding.
 func (s *Server) serviceBinding(p Principal) (*Account, bool) {
+	if p.Kind != PrincipalService {
+		return nil, false
+	}
 	if p.AccountID == 0 || (p.Name == "" && p.App == "") {
 		return nil, false
 	}
@@ -355,6 +375,16 @@ func (s *Server) apiPerson(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
+// The app-create door's refusals, shared with the doors that create apps by
+// its rules (the link's publish door, /new-temporary): one sentence each.
+const (
+	appCreateInvalidNameMsg       = "invalid app name — lowercase letters, digits, and dashes, starting with a letter"
+	appCreateReservedMsg          = "that name is reserved"
+	appCreateTemporaryReservedMsg = "names starting with tmp- are kept for temporary sites. Use carlos deploy --temporary, or choose another name"
+	appCreateFailedMsg            = "could not create the app — try again"
+	appCreateStoreFailedMsg       = "could not check the release store — try again"
+)
+
 // handleAPICreateApp answers `carlos apps create`: the CLI door onto the
 // same claim the browser's New app form posts to. claimApp holds the checks
 // for both doors — including the ops account's legacy claim-proofing — so
@@ -517,7 +547,7 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		log.Printf("console: api create %s/%s: plan cap: %v", acct.Sqid, name, err)
-		jsonError(w, http.StatusInternalServerError, "could not create the app — try again")
+		jsonError(w, http.StatusInternalServerError, appCreateFailedMsg)
 		return
 	}
 	// The answer's region lines read the live edges snapshot, which nothing
@@ -528,22 +558,22 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 	switch outcome {
 	case claimInvalid:
 		jsonError(w, http.StatusBadRequest,
-			"invalid app name — lowercase letters, digits, and dashes, starting with a letter")
+			appCreateInvalidNameMsg)
 	case claimReserved:
-		jsonError(w, http.StatusConflict, "that name is reserved")
+		jsonError(w, http.StatusConflict, appCreateReservedMsg)
 	case claimTemporaryReserved:
 		jsonError(w, http.StatusConflict,
-			"names starting with tmp- are kept for temporary sites. Use carlos deploy --temporary, or choose another name")
+			appCreateTemporaryReservedMsg)
 	case claimTaken:
 		jsonError(w, http.StatusConflict, "that name is taken")
 	case claimApexHeld:
 		jsonError(w, http.StatusConflict, "that name is not free: "+apexHeldSentence(s.apexHost(acct.Sqid, name), held))
 	case claimCheckFailed, claimCreateFailed:
-		jsonError(w, http.StatusInternalServerError, "could not create the app — try again")
+		jsonError(w, http.StatusInternalServerError, appCreateFailedMsg)
 	case claimStoreFailed:
 		// A bucket error, like handleCLINewAccount's: the detail stays on
 		// the box (key names and endpoints don't belong in API bodies).
-		jsonError(w, http.StatusBadGateway, "could not check the release store — try again")
+		jsonError(w, http.StatusBadGateway, appCreateStoreFailedMsg)
 	case claimPolicyClearFailed:
 		jsonError(w, http.StatusServiceUnavailable, fmt.Sprintf(appCreatePolicyClearMsg, apppolicy.Key(acct.Sqid, name)))
 	case claimPolicyWriterRefused:
@@ -619,7 +649,7 @@ func (s *Server) handleAPICreateApp(w http.ResponseWriter, r *http.Request) {
 	default:
 		// Any future claimOutcome lands here rather than silently 200ing
 		// with an empty body — see the reserved-name finding this guards.
-		jsonError(w, http.StatusInternalServerError, "could not create the app — try again")
+		jsonError(w, http.StatusInternalServerError, appCreateFailedMsg)
 	}
 }
 

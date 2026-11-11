@@ -71,13 +71,15 @@ func (t Route) IsForward() bool { return t.Kind == KindForward }
 var ErrForwardRow = errors.New("registry: the host is a forward row")
 
 // ErrNotForward is PutForward's answer when the row it is handed is not a
-// forward row it may write: another kind, no host, or a Region that is not
-// a fleet placement. Nothing is read or written. One of remoteErrors.
+// forward row it may write: another kind, no host, a Region that is neither
+// a fleet placement nor a link placement, or a link-placed row carrying a
+// fleet label. Nothing is read or written. One of remoteErrors.
 var ErrNotForward = errors.New("registry: not a forward row")
 
 // ErrHostHeld is PutForward's answer when a row that is not a forward row
-// already holds the host: that row is another writer's, and PutForward
-// writes nothing. One of remoteErrors.
+// already holds the host, or a forward row of another placement class does
+// (fleet against link, or another link's): that row is another writer's,
+// and PutForward writes nothing. One of remoteErrors.
 var ErrHostHeld = errors.New("registry: another row holds the host")
 
 // forwardShape classes every persisted field of Route, the embedded
@@ -348,9 +350,16 @@ WHERE routes.kind = 'forward' AND ((routes.demo_id = '' AND routes.demo_host = '
 
 // PutForward writes rt as a forward row (spec §4.2), in one transaction. It
 // refuses, with ErrNotForward and before any read, an rt that is not a
-// forward row, has no Host, or whose Region is not a fleet placement
-// (FleetPlacement). A row at the host that is not a
-// forward row is another writer's: ErrHostHeld, nothing written. Otherwise
+// forward row, has no Host, or whose Region is neither a fleet placement
+// (FleetPlacement) nor a link placement (LinkPlacement, linked deployments
+// §6.2), and a link-placed rt that carries a FleetLabel. A row at the host
+// that is not a forward row is another writer's: ErrHostHeld, nothing
+// written. Placement classes are disjoint (forwardClass): a forward row of
+// the fleet class never replaces a link's row, nor a link's row a fleet
+// row or another link's, so those are ErrHostHeld too. A link-placed rt is
+// written only while its link has an active channel owned by rt.Account,
+// read in the same transaction, else ErrLinkInactive: a publication racing
+// an unlink (RevokeLinkChannel) cannot leave a row behind. Otherwise
 // it writes the declared columns from rt (Host, Kind, Slug, App, Account,
 // Region, Channel, RateLimit, FleetLabel; Status "ready" and Provisioned
 // true whatever rt says), keeps CreatedAt (now on a new row) and the
@@ -361,13 +370,17 @@ WHERE routes.kind = 'forward' AND ((routes.demo_id = '' AND routes.demo_host = '
 // is unchanged (empty on a new row). Never Upsert, which keeps non-empty
 // stored values.
 func (r *Registry) PutForward(rt Route) error {
-	switch _, placed := FleetPlacement(rt.Region); {
+	_, fleetPlaced := FleetPlacement(rt.Region)
+	linkID, linkPlaced := LinkPlacement(rt.Region)
+	switch {
 	case !rt.IsForward():
 		return fmt.Errorf("%w: PutForward(%q): kind %q is not %q", ErrNotForward, rt.Host, rt.Kind, KindForward)
 	case rt.Host == "":
 		return fmt.Errorf("%w: PutForward: no host", ErrNotForward)
-	case !placed:
-		return fmt.Errorf("%w: PutForward(%q): region %q is not a fleet placement", ErrNotForward, rt.Host, rt.Region)
+	case !fleetPlaced && !linkPlaced:
+		return fmt.Errorf("%w: PutForward(%q): region %q is not a fleet or link placement", ErrNotForward, rt.Host, rt.Region)
+	case linkPlaced && rt.FleetLabel != "":
+		return fmt.Errorf("%w: PutForward(%q): a link-placed row carries no fleet label", ErrNotForward, rt.Host)
 	}
 	if !rt.ValidReplicaProjection() {
 		return ErrNotForward
@@ -399,14 +412,21 @@ func (r *Registry) PutForward(rt Route) error {
 		w.FleetBox, w.FleetLabel = "", ""
 	}
 	return r.inImmediateTx(func(tx txer) error {
-		var kind string
-		err := tx.QueryRow(`SELECT kind FROM routes WHERE host = ?`, w.Host).Scan(&kind)
+		var kind, region string
+		err := tx.QueryRow(`SELECT kind, region FROM routes WHERE host = ?`, w.Host).Scan(&kind, &region)
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
 		case err != nil:
 			return err
 		case kind != KindForward:
 			return ErrHostHeld
+		case forwardClass(region) != forwardClass(w.Region):
+			return ErrHostHeld
+		}
+		if linkPlaced {
+			if err := linkAdmits(tx, linkID, w.Account); err != nil {
+				return err
+			}
 		}
 		res, err := tx.Exec(putForwardSQL, routeArgs(w)...)
 		if err != nil {
@@ -423,16 +443,18 @@ func (r *Registry) PutForward(rt Route) error {
 	})
 }
 
-// DeleteForward deletes host's row only while it is a forward row, in the
-// same statement, and reports whether it deleted one. Any other row at the
-// host, or none, is false with no error.
+// DeleteForward deletes host's row only while it is a forward row that is
+// not link-placed, in the same statement, and reports whether it deleted
+// one. Any other row at the host, a link's row included (only its link's
+// own doors remove it: DeleteLinkForward, RevokeLinkChannel), or none, is
+// false with no error.
 func (r *Registry) DeleteForward(host string) (bool, error) {
 	if r.remote != nil {
 		out, err := r.remote.call(nil, remoteRequest{Method: "DeleteForward", Host: host}, nil)
 		return out.Changed, err
 	}
 
-	res, err := r.sql.Exec(`DELETE FROM routes WHERE host = ? AND kind = 'forward'`, host)
+	res, err := r.sql.Exec(`DELETE FROM routes WHERE host = ? AND kind = 'forward' AND substr(region, 1, 5) <> 'link/'`, host)
 	if err != nil {
 		return false, err
 	}

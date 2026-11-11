@@ -39,6 +39,16 @@ import (
 // unreachable bucket must never be what stops an operator removing a
 // membership, which is the emergency this whole verb family exists for.
 func MaterializeAccounts(ctx context.Context, s release.Store, st *Store) (int, error) {
+	return materializeAccounts(ctx, s, st, nil)
+}
+
+// materializeAccounts is MaterializeAccounts with unlinkFirst, when not nil,
+// run for an account before it is reaped: its links are unlinked (the
+// console's Server.unlinkAccountLinks), so its linked apps leave by the
+// unlink path. Without it (the box-side member verb) ReapAccount still
+// revokes the links' rows, and the running console's linkSyncPass finishes
+// them.
+func materializeAccounts(ctx context.Context, s release.Store, st *Store, unlinkFirst func(context.Context, int64)) (int, error) {
 	if s == nil {
 		return 0, nil
 	}
@@ -117,6 +127,9 @@ func MaterializeAccounts(ctx context.Context, s release.Store, st *Store) (int, 
 			// deletion performed anywhere — another box, `carlos accounts
 			// delete`, an operator with only bucket access — become real here
 			// without hand-run SQL (the Kass gap).
+			if unlinkFirst != nil {
+				unlinkFirst(ctx, a.ID)
+			}
 			if err := st.ReapAccount(a.ID, time.Now()); err != nil {
 				log.Printf("console: reap deleted account %s: %v", sqid, err)
 			} else {
@@ -360,6 +373,11 @@ func MaterializeApps(ctx context.Context, s release.Store, st *Store, claimEnabl
 		}
 	}
 	for _, r := range rows {
+		if r.LinkID != "" {
+			// A linked app (spec §6.0) leaves only by unpublish or unlink:
+			// no marker or absence in the bucket speaks for it.
+			continue
+		}
 		if len(claimEnabled) > 0 && claimEnabled[0] {
 			handled, claimErr := materializeClaimApp(ctx, s, st, r.AccountID, r.Sqid, r.App, time.Now())
 			if claimErr != nil {
@@ -443,8 +461,8 @@ func MaterializeApps(ctx context.Context, s release.Store, st *Store, claimEnabl
 // up if we can, log and carry on if we cannot. Separated from
 // MaterializeAccounts so the failure policy lives in ONE place rather than
 // being re-decided by the server, the member verb and whatever comes next.
-func materializeQuietly(ctx context.Context, s release.Store, st *Store, claimEnabled ...bool) {
-	if _, err := MaterializeAccounts(ctx, s, st); err != nil {
+func materializeQuietly(ctx context.Context, s release.Store, st *Store, unlinkFirst func(context.Context, int64), claimEnabled ...bool) {
+	if _, err := materializeAccounts(ctx, s, st, unlinkFirst); err != nil {
 		log.Printf("console: could not materialize accounts from the bucket: %v", err)
 	}
 	// After accounts, always: a reaped account's app rows are gone with it, so

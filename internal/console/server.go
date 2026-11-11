@@ -1397,6 +1397,33 @@ type Server struct {
 	// its gate runs. Tests only: the write measurements stamp the moment
 	// the console has read a body's last byte (console-slow-writes).
 	cliBodyWrap func(*http.Request) io.ReadCloser
+	// linkRegistry, when non-nil, is the registry syncLinkChannel writes
+	// instead of openRegistry(cfg.Registry), and linkSyncHook, when
+	// non-nil, is called at each stage of a link sync (links_sync.go).
+	// Tests only: a registry that fails a write, and the barrier that
+	// pauses a sync between its steps.
+	linkRegistry func() (consoleRegistry, error)
+	linkSyncHook func(linkID, stage string)
+	// linkFirstSyncs counts the poll's background first syncs
+	// (firstLinkSync), so a test can wait for them.
+	linkFirstSyncs sync.WaitGroup
+	// linkPublishHook, when non-nil, is called at each stage of a publish
+	// (apilinks.go). Tests only: the barrier between the apps row and the
+	// forward row.
+	linkPublishHook func(linkID, stage string)
+	// appSettingHook, when non-nil, is called by appSettingWrite after it
+	// has read the app it was admitted for and before it takes the app
+	// lock. Tests only: the barrier that delays a setting write past an
+	// unpublish.
+	appSettingHook func(sqid, app string)
+	// homeLink is the home side's link state (homelink.go): the link
+	// request in flight, a pending unlink, and the lock that serializes the
+	// home link doors.
+	homeLink homeLinkState
+	// linkedAppsRead, when non-nil, is the read the Linked deployments
+	// view (accountLinks) lists a link's apps with, in place of
+	// store.LinkedApps. Tests only: a read that fails.
+	linkedAppsRead func(linkID string) ([]linkedApp, error)
 	// delegationZone and lookupCNAME are the wildcard-capability door's two
 	// seams (apidomains.go). delegationZone is cfg.DelegationZone, shape-
 	// validated and normalized once here (normalizeDelegationZone);
@@ -1975,9 +2002,9 @@ func NewServer(cfg Config, st *Store) (*Server, error) {
 	// first admitted iteration of the lifetimes cutover watch, so no listing
 	// runs before the admission gate has a state (lifetimes_cutover.go).
 	if cfg.HostClaim {
-		materializeQuietly(context.Background(), cfg.Releases, st, cfg.HostClaim)
+		materializeQuietly(context.Background(), cfg.Releases, st, s.unlinkAccountLinks, cfg.HostClaim)
 	} else {
-		if _, err := MaterializeAccounts(context.Background(), cfg.Releases, st); err != nil {
+		if _, err := materializeAccounts(context.Background(), cfg.Releases, st, s.unlinkAccountLinks); err != nil {
 			log.Printf("console: could not materialize accounts from the bucket: %v", err)
 		}
 		s.judge = provision.NewLifetimeJudge()
@@ -2643,6 +2670,17 @@ type page struct {
 	SharedFleet   *sharedFleetCard
 	AccountFleets []accountFleetCard
 	FleetsKnown   bool
+	// The Fleet tab's Linked deployments section (accountlinks.go):
+	// LinkedDeploymentsKnown says the links read SUCCEEDED, the same rule
+	// as FleetsKnown; LinkSection is its fixed text. (Not "AccountLinks":
+	// that is the account nav, mobilenav.go.)
+	// LinkedApp is set on a linked app's own pages (appPage): its nav
+	// offers only the views Carloku keeps for it, and its overview is the
+	// linked one (spec §5.4).
+	LinkedApp              *linkedAppView
+	LinkedDeployments      []accountLinkCard
+	LinkedDeploymentsKnown bool
+	LinkSection            linkSectionCopy
 	// RotatedLabel/RotatedToken are set only on the response to a rotate
 	// POST, to show the fresh bearer token exactly once — never stored,
 	// never re-derivable from a later view of this same page.
@@ -2704,6 +2742,9 @@ type appRow struct {
 	// Elsewhere RC-15's counts of its instances in other regions.
 	Region    appRegionFacts
 	Elsewhere []regionCount
+	// ServedFrom labels a linked app (LD-C31, "Served from <home>") in
+	// place of its region: it runs at its home deployment, not in one.
+	ServedFrom string
 	// Starred is the viewer's own star (applist.go). ExpiresAt is a
 	// temporary app's expiry, zero for a permanent app.
 	Starred   bool
@@ -4019,11 +4060,20 @@ func (s *Server) handleAccountHome(w http.ResponseWriter, r *http.Request) {
 			s.renderMessage(w, r, http.StatusInternalServerError, "Error", "Could not read platform state. Please try again.")
 			return
 		}
+		// Linked apps are labelled by their home. Best-effort: a failed read
+		// costs the label, never the page.
+		homes, err := s.store.linkedAppHomes(acct.ID)
+		if err != nil {
+			log.Printf("console: app list %s: linked apps: %v", acct.Sqid, err)
+		}
 		for _, v := range views {
 			row := summarize(v, acct.Sqid)
 			// Assemble listed the registry: its rows give the legacy fleet.
 			row.Region = s.regionFactsFor(acct, v.App, v.routeFleet, true)
 			row.Elsewhere = elsewhereCounts(v.Routes, acct.Sqid, row.Region)
+			if home, ok := homes[v.App]; ok {
+				row.ServedFrom = linkCopy(copyLD31, "home", home)
+			}
 			p.Apps = append(p.Apps, row)
 			// Over every app, before the q filter narrows the lists.
 			if appIsLive(row, v, acct.Sqid) {
@@ -4184,6 +4234,12 @@ func (s *Server) accountApp(w http.ResponseWriter, r *http.Request) (addr, raw s
 		s.renderMessage(w, r, http.StatusNotFound, "Not found", "No such app here.")
 		return "", "", nil, "", "", false
 	}
+	// A linked app (spec §6.0) is managed at home: every method, reads
+	// included, by the door's own policy (linkedpolicy.go).
+	if ref := s.linkedAppRefusal(r, acct, app); ref != nil {
+		s.renderMessage(w, r, ref.Status, "Refused", ref.Msg)
+		return "", "", nil, "", "", false
+	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		if ref := s.demoMutationRefusal(acct, app); ref != nil {
 			s.renderMessage(w, r, ref.Status, "Demo", ref.Msg)
@@ -4232,6 +4288,7 @@ func (s *Server) appPage(w http.ResponseWriter, r *http.Request, tab string) (pa
 	p := s.accountPage(w, r, addr, raw, acct, role)
 	p.Title = app
 	p.AppName = app
+	p.LinkedApp = s.linkedAppPage(acct, app)
 	if role == RoleOwner || role == RoleMember {
 		p.HasClaimedSource, _ = s.store.hasClaimedSource(acct.ID, app)
 	}
@@ -4395,6 +4452,10 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	app := p.Detail.App
+	if p.LinkedApp != nil {
+		s.handleLinkedAppOverview(w, r, p, acct)
+		return
+	}
 	// The traffic card reads beside everything else this page reads. The
 	// page waits for it only until overviewTrafficBudget after the request
 	// started (trafficWait), then renders the card as still loading: a slow

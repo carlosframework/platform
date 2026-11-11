@@ -530,8 +530,12 @@ func (ps *pageServe) end() {
 // or the row while the response was written is seen.
 func (ps *pageServe) stillCurrent() bool {
 	e := ps.e
-	cur, ok := e.lookupUpstreamPath(ps.host, ps.r.URL.Path)
-	if !ok || cur.route.Host != ps.up.route.Host || pageScopeOf(cur) != ps.scope {
+	sel, ok := e.selectUpstream(ps.r, ps.host, ps.r.URL.Path)
+	if !ok {
+		return false
+	}
+	cur := *sel
+	if cur.route.Host != ps.up.route.Host || pageScopeOf(cur) != ps.scope {
 		return false
 	}
 	in, ok := e.pageRouteEligible(ps.host, ps.r.URL.Path, cur)

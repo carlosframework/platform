@@ -38,7 +38,7 @@ import (
 // tables is a mistake the first run reports.
 var claimProbes = func() map[string]claimProbe {
 	out := map[string]claimProbe{}
-	for _, table := range []map[string]claimProbe{claimNonAppProbes, claimReadProbes, claimWorkerProbes} {
+	for _, table := range []map[string]claimProbe{claimNonAppProbes, claimReadProbes, claimWorkerProbes, claimHomeLinkReadProbes, claimHomeLinkNonAppProbes} {
 		for key, p := range table {
 			if _, dup := out[key]; dup {
 				panic("duplicate claim probe: " + key)
@@ -621,6 +621,48 @@ var claimNonAppProbes = map[string]claimProbe{
 				return "the token the poll handed out does not act as " + claimFxOwner
 			}
 			return ""
+		},
+	},
+	"route POST /api/link/rotate": {
+		setup: func(t *testing.T, cx *claimCase) { cx.vars["linktoken"], cx.vars["linkid"] = claimMintLink(t, cx) },
+		do: func(t *testing.T, cx *claimCase) claimReply {
+			return cx.apiReplyAs(t, cx.vars["linktoken"], http.MethodPost, "/api/link/rotate", "")
+		},
+		body: []string{`"token"`},
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			var out struct{ Token string }
+			if err := json.Unmarshal([]byte(r.Body), &out); err != nil || out.Token == "" {
+				return "no token in the answer"
+			}
+			if _, ok := cx.st.CLIPrincipal(cx.vars["linktoken"], time.Now()); ok {
+				return "the old link token still resolves"
+			}
+			return claimLinkChannelIs(t, cx, hashToken(out.Token))
+		},
+	},
+	"route DELETE /api/cli/links/{account}/{id}": {
+		setup:  func(t *testing.T, cx *claimCase) { cx.vars["linktoken"], cx.vars["linkid"] = claimMintLink(t, cx) },
+		do:     claimAPIReply(http.MethodDelete, "/api/cli/links/bab/<linkid>", ""),
+		status: http.StatusNoContent,
+		effect: claimLinkUnlinked,
+	},
+	"route POST /a/{sqid}/links/{id}/unlink": {
+		setup:  func(t *testing.T, cx *claimCase) { cx.vars["linktoken"], cx.vars["linkid"] = claimMintLink(t, cx) },
+		do:     claimFormReply("/a/bab/links/<linkid>/unlink", "confirmed", "1"),
+		status: http.StatusSeeOther, loc: "/a/bab/fleet",
+		effect: claimLinkUnlinked,
+	},
+	"route DELETE /api/link": {
+		setup: func(t *testing.T, cx *claimCase) { cx.vars["linktoken"], cx.vars["linkid"] = claimMintLink(t, cx) },
+		do: func(t *testing.T, cx *claimCase) claimReply {
+			return cx.apiReplyAs(t, cx.vars["linktoken"], http.MethodDelete, "/api/link", "")
+		},
+		status: http.StatusNoContent,
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			if _, ok := cx.st.CLIPrincipal(cx.vars["linktoken"], time.Now()); ok {
+				return "the link token still resolves after unlink"
+			}
+			return claimLinkChannelIs(t, cx, "")
 		},
 	},
 	"route POST /auth/cli/revoke": {

@@ -239,6 +239,9 @@ func (s *Server) updatesFormGate(w http.ResponseWriter, r *http.Request, ctx con
 		http.NotFound(w, r)
 		return updatesFormTarget{}, false
 	}
+	if s.refuseLinkedPage(w, r, acct, app) {
+		return updatesFormTarget{}, false
+	}
 	t := updatesFormTarget{addr: addr, raw: raw, role: role, app: app, host: host, acct: acct,
 		back: "/a/" + url.PathEscape(acct.Sqid) + "/apps/" + url.PathEscape(app) + "/instances/" + url.PathEscape(host)}
 	rec, etag, policy, st, msg := s.readUpdatesTarget(ctx, acct, app, host)

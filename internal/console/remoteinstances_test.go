@@ -319,7 +319,7 @@ func TestRemoteInstancePages(t *testing.T) {
 	}
 
 	// Fleet tab: one app on the shared fleet.
-	card, _, _, warn := tb.fx.srv.assembleAccountFleet(context.Background(), tb.account(t))
+	card, _, _, _, warn := tb.fx.srv.assembleAccountFleet(context.Background(), tb.account(t))
 	if card.PlatformApps != 1 || !card.PlacementKnown || warn != "" {
 		t.Fatalf("fleet card = %+v warn %q, want 1 app on the shared fleet", card, warn)
 	}

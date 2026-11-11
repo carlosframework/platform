@@ -153,6 +153,12 @@ func (s *Server) startDomainPurchase(ctx context.Context, acct *Account, app, na
 	if !exists {
 		return nil, "", nil, &doorRefusal{Status: http.StatusNotFound}
 	}
+	// The app comes from the request body, so no route policy saw it: a
+	// linked app takes no custom domain (LD-C12), refused before any
+	// billing.
+	if ref := s.linkedRefusalFor(acct, app, linkedRefuseDomains); ref != nil {
+		return nil, "", nil, ref
+	}
 	if err := c.Validate(); err != nil {
 		return nil, "", nil, &doorRefusal{Status: http.StatusUnprocessableEntity, Msg: domainBuyCopy["contactError"]}
 	}

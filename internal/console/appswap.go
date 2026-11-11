@@ -36,6 +36,9 @@ func (s *Server) handleAppSwap(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if s.refuseLinkedPage(w, r, acct, app) {
+		return
+	}
 	s.captureCopiesAdmission(r, acct, app)
 	back := func(kind, msg string) {
 		s.setFlash(w, kind, msg)

@@ -1856,8 +1856,14 @@ func Reconcile(ctx context.Context, s release.Store, reg *registry.Registry, cfg
 		// routes spec §4.3): the record moved here from a fleet, and the
 		// phase retires the row on a whole pass, after which this loop
 		// mints. Until then nothing here writes over it, and the record is
-		// not applied.
+		// not applied. A link's forward row is never retired by any pass
+		// here (only the link's own doors remove it), so the record waits
+		// for the link to let the host go.
 		if ok && existing.IsForward() {
+			if linkID, link := registry.LinkPlacement(existing.Region); link {
+				log.Printf("provision: %s: link %s's forward row holds the host; no pass here retires a link's row, so the record is not applied", rec.Host, linkID)
+				continue
+			}
 			log.Printf("provision: %s: a forward row holds the host; the forward phase retires it on a whole pass", rec.Host)
 			continue
 		}

@@ -174,7 +174,8 @@ func (s *Server) expireOne(ctx context.Context, r AppRow, now time.Time, ev evid
 		return
 	}
 	// A keep that ran after the listing set expires_at = 0, which fails > 0.
-	if life == nil || life.DemoID != "" || life.ExpiresAt <= 0 || life.ExpiresAt > now.Unix() || life.Trashed() || life.Restoring {
+	// A linked app (spec §6.0) leaves only by unpublish or unlink.
+	if life == nil || life.DemoID != "" || life.LinkID != "" || life.ExpiresAt <= 0 || life.ExpiresAt > now.Unix() || life.Trashed() || life.Restoring {
 		return
 	}
 	acct := &Account{ID: r.AccountID, Sqid: r.Sqid}
@@ -221,7 +222,7 @@ func (s *Server) purgeOne(ctx context.Context, r AppRow, now time.Time, ev evide
 		jobFailed(ctx, fmt.Errorf("expiry pass: read %s/%s: %w", r.Sqid, r.App, err))
 		return
 	}
-	if life == nil || life.DemoID != "" || !life.Trashed() || life.PurgeAfter <= 0 || life.PurgeAfter > now.Unix() || life.PurgeFor <= 0 {
+	if life == nil || life.DemoID != "" || life.LinkID != "" || !life.Trashed() || life.PurgeAfter <= 0 || life.PurgeAfter > now.Unix() || life.PurgeFor <= 0 {
 		return // restored, purged, or never due: settling answered it
 	}
 	acct := &Account{ID: r.AccountID, Sqid: r.Sqid}

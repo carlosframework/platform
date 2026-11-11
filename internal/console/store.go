@@ -64,6 +64,10 @@ type Store struct {
 	gate  *claimGate
 	bound *claimBinding
 
+	// linkIDs, when set (tests only), mints link IDs in place of
+	// newLinkID, so a seeded test replays the same link identities.
+	linkIDs func() (string, error)
+
 	// planExemptID is the account plans never govern: always OpsAccountID
 	// (planexempt.go). A field only so a test whose fixture account is ops
 	// can put that account under a plan.
@@ -676,6 +680,10 @@ func (s *Store) migrate() error {
 	// CLI identity's own tables (authstore.go), kept out of the list above so
 	// the feature is one file to read and one file to remove.
 	if err := s.migrateCLIAuth(); err != nil {
+		return err
+	}
+	// Linked deployments' own table (links_store.go), for the same reason.
+	if err := s.migrateLinks(); err != nil {
 		return err
 	}
 	// Passkey step-up's own tables (stepup.go), for the same reason.
@@ -1826,7 +1834,9 @@ func (s *Store) ReapAccount(accountID int64, now time.Time) error {
 		`DELETE FROM getting_started_marks WHERE account_id = ?`,
 		`DELETE FROM memberships WHERE account_id = ?`,
 		`DELETE FROM invites WHERE account_id = ?`,
-		`DELETE FROM apps WHERE account_id = ?`,
+		// A linked app's row goes only by unlink (deleteLinkedAppRow): the
+		// caller unlinks first, and linkSyncPass finishes any it could not.
+		`DELETE FROM apps WHERE account_id = ? AND linked_link_id = ''`,
 	} {
 		if _, err := tx.Exec(stmt, accountID); err != nil {
 			return err
@@ -1843,6 +1853,11 @@ func (s *Store) ReapAccount(accountID int64, now time.Time) error {
 		return err
 	}
 	if _, err := tx.Exec(`UPDATE users SET last_account = 0 WHERE last_account = ?`, accountID); err != nil {
+		return err
+	}
+	// The account's linked deployments end with it: their rows revoked here,
+	// their channels revoked by the link sync (the one writer) after commit.
+	if err := revokeAccountLinksTx(tx, accountID, now); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`UPDATE accounts SET deleted_at = ? WHERE id = ? AND deleted_at = 0`,
@@ -2105,7 +2120,7 @@ func (s *Store) claimRawTrashAppRow(accountID int64, app string, now time.Time) 
 	_, err := s.db.Exec(`UPDATE apps SET deleted_at = ?,
   purge_for   = CASE WHEN expires_at > 0 THEN ? ELSE 0 END,
   purge_after = CASE WHEN demo_id != '' THEN ? WHEN expires_at > 0 THEN ? ELSE 0 END
-WHERE account_id = ? AND app = ? AND deleted_at = 0`,
+WHERE account_id = ? AND app = ? AND deleted_at = 0 AND linked_link_id = ''`,
 		at, at, at, at+temporaryCooloffSeconds, accountID, app)
 	return err
 }
@@ -2141,43 +2156,16 @@ func (s *Store) PurgeAppRow(accountID int64, app string) error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `DELETE FROM app_stars WHERE account_id = ? AND lifetime IN (SELECT lifetime FROM apps WHERE account_id = ? AND app = ? AND deleted_at != 0)`, accountID, accountID, app); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM app_stars WHERE account_id = ? AND lifetime IN (SELECT lifetime FROM apps WHERE account_id = ? AND app = ? AND deleted_at != 0 AND linked_link_id = '')`, accountID, accountID, app); err != nil {
 		return err
 	}
-	res, err := tx.ExecContext(ctx, `DELETE FROM apps WHERE account_id = ? AND app = ? AND deleted_at != 0`, accountID, app)
+	res, err := tx.ExecContext(ctx, `DELETE FROM apps WHERE account_id = ? AND app = ? AND deleted_at != 0 AND linked_link_id = ''`, accountID, app)
 	if err != nil {
 		return err
 	}
 	n, _ := res.RowsAffected()
 	if n > 0 {
-		// The name is free from here, so nothing keyed by it may outlive the
-		// row (mailevents.go): a later app of the same name starts clean.
-		var sqid string
-		if err := tx.QueryRowContext(ctx, `SELECT sqid FROM accounts WHERE id = ?`, accountID).Scan(&sqid); err == nil {
-			if err := forgetMailApp(ctx, tx, sqid, app); err != nil {
-				return err
-			}
-		} else if err != sql.ErrNoRows {
-			return err
-		}
-		// The same for the app's credentials (discussion #219, item 1). App
-		// tokens of both kinds are bound (account, name), so a later app of
-		// this name would inherit them unminted; they are DELETED rather than
-		// revoked, because RenameAppIn and MoveApp refuse a name that still
-		// carries any such row, revoked or not. Door keys are revoked rather
-		// than deleted: the revision has to keep climbing past what boxes
-		// already admitted, and the re-sign pass publishes the now-empty
-		// record (apidoorkeys.go).
-		if _, err := tx.ExecContext(ctx, `DELETE FROM cli_tokens WHERE kind IN (?, ?) AND account_id = ? AND app = ?`,
-			cliKindApp, cliKindService, accountID, app); err != nil {
-			return err
-		}
-		if err := revokeAllDoorKeys(tx, accountID, app); err != nil {
-			return err
-		}
-		// Plans 4d: the app's lapse bookkeeping goes with its identity
-		// (Astra finding 6); nothing could admit a delete of it later.
-		if _, err := tx.ExecContext(ctx, `DELETE FROM plan_lapse_items WHERE account_id = ? AND app = ?`, accountID, app); err != nil {
+		if err := forgetAppTx(ctx, tx, accountID, app); err != nil {
 			return err
 		}
 	}
@@ -2186,6 +2174,44 @@ func (s *Store) PurgeAppRow(accountID int64, app string) error {
 	}
 	if n > 0 {
 		s.appNameFreed(accountID, app)
+	}
+	return nil
+}
+
+// forgetAppTx removes, inside tx, everything keyed by app's name in
+// accountID that must not outlive its row: the mail state, the app's
+// credentials, its door keys and its lapse items. PurgeAppRow and
+// deleteLinkedAppRow call it once their DELETE of the row took effect.
+func forgetAppTx(ctx context.Context, tx *sql.Tx, accountID int64, app string) error {
+	// The name is free from here, so nothing keyed by it may outlive the
+	// row (mailevents.go): a later app of the same name starts clean.
+	var sqid string
+	if err := tx.QueryRowContext(ctx, `SELECT sqid FROM accounts WHERE id = ?`, accountID).Scan(&sqid); err == nil {
+		if err := forgetMailApp(ctx, tx, sqid, app); err != nil {
+			return err
+		}
+	} else if err != sql.ErrNoRows {
+		return err
+	}
+	// The same for the app's credentials (discussion #219, item 1). App
+	// tokens of both kinds are bound (account, name), so a later app of
+	// this name would inherit them unminted; they are DELETED rather than
+	// revoked, because RenameAppIn and MoveApp refuse a name that still
+	// carries any such row, revoked or not. Door keys are revoked rather
+	// than deleted: the revision has to keep climbing past what boxes
+	// already admitted, and the re-sign pass publishes the now-empty
+	// record (apidoorkeys.go).
+	if _, err := tx.ExecContext(ctx, `DELETE FROM cli_tokens WHERE kind IN (?, ?) AND account_id = ? AND app = ?`,
+		cliKindApp, cliKindService, accountID, app); err != nil {
+		return err
+	}
+	if err := revokeAllDoorKeys(tx, accountID, app); err != nil {
+		return err
+	}
+	// Plans 4d: the app's lapse bookkeeping goes with its identity
+	// (Astra finding 6); nothing could admit a delete of it later.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM plan_lapse_items WHERE account_id = ? AND app = ?`, accountID, app); err != nil {
+		return err
 	}
 	return nil
 }
@@ -2263,18 +2289,21 @@ type AppRow struct {
 	Restoring  bool
 	PurgeAfter int64 // 0 = no early purge
 	PurgeFor   int64
+	// LinkID is a linked app's link (spec §6.0), "" for any other app. The
+	// convergence passes leave a linked row alone.
+	LinkID string
 }
 
 // appRowCols is the SELECT list every AppRow query uses, in scanAppRows'
 // order: p is apps, a is accounts.
-const appRowCols = `p.account_id, a.sqid, p.app, p.deleted_at, p.expires_at, p.restoring, p.purge_after, p.purge_for`
+const appRowCols = `p.account_id, a.sqid, p.app, p.deleted_at, p.expires_at, p.restoring, p.purge_after, p.purge_for, p.linked_link_id`
 
 func scanAppRows(rows *sql.Rows) ([]AppRow, error) {
 	defer rows.Close()
 	var out []AppRow
 	for rows.Next() {
 		var r AppRow
-		if err := rows.Scan(&r.AccountID, &r.Sqid, &r.App, &r.DeletedAt, &r.ExpiresAt, &r.Restoring, &r.PurgeAfter, &r.PurgeFor); err != nil {
+		if err := rows.Scan(&r.AccountID, &r.Sqid, &r.App, &r.DeletedAt, &r.ExpiresAt, &r.Restoring, &r.PurgeAfter, &r.PurgeFor, &r.LinkID); err != nil {
 			return nil, err
 		}
 		r.Deleted = r.DeletedAt != 0

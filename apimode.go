@@ -5908,3 +5908,219 @@ func (s *apiSession) setCopies(ctx context.Context, a apiAcct, app string, n int
 	}
 	return out.Copies, nil
 }
+
+// The home console's link doors (internal/console/homelink.go) and the
+// serving console's links read (internal/console/accountlinks.go), for
+// `carlos link` and `carlos links` (link_cli.go). The wire shapes mirror
+// homeLinkWire, homeLinkAppWire, homeLinkStartWire and linkWire; none of
+// them carries the link credential.
+
+// apiHomeLink is GET /api/cli/link.
+type apiHomeLink struct {
+	Linked     bool             `json:"linked"`
+	Console    string           `json:"console"`
+	Account    string           `json:"account"`
+	Name       string           `json:"name"` // "" when the serving console could not be asked
+	Box        string           `json:"box"`
+	State      string           `json:"state"`
+	Apps       []apiHomeLinkApp `json:"apps"`
+	Revocation string           `json:"revocation"`
+	// KeyRevocation is "pending" while the last rotation waits for the
+	// serving console's hub to stop accepting the old key.
+	KeyRevocation string            `json:"key_revocation"`
+	ServingError  string            `json:"serving_error"`
+	Start         *apiHomeLinkStart `json:"start"`
+}
+
+type apiHomeLinkApp struct {
+	App         string `json:"app"`
+	HomeAccount string `json:"home_account"`
+	HomeApp     string `json:"home_app"`
+	URL         string `json:"url"`
+}
+
+// apiHomeLinkStart is a link request the home console has not saved yet:
+// "pending", or "failed" with the refusal it ended with.
+type apiHomeLinkStart struct {
+	Status string `json:"status"`
+	Error  string `json:"error"`
+}
+
+// apiLinkStarted is POST /api/cli/link/start's answer.
+type apiLinkStarted struct {
+	VerificationURI string `json:"verification_uri"`
+	UserCode        string `json:"user_code"`
+}
+
+// apiLinkPublication is the publish and unpublish answers.
+type apiLinkPublication struct {
+	App string `json:"app"`
+	URL string `json:"url"`
+}
+
+// apiLinkRemoved is DELETE /api/cli/link's answer: 200 {account, console,
+// local}, or 202 {revocation: "pending", message} while the serving console
+// has not cut the connection yet (Pending).
+type apiLinkRemoved struct {
+	Account string `json:"account"`
+	Console string `json:"console"`
+	Local   bool   `json:"local"`
+	Message string `json:"message"`
+	Pending bool   `json:"-"`
+}
+
+// apiLinkView and apiLinkViewApp are GET /api/cli/links/{account}.
+type apiLinkView struct {
+	ID         string           `json:"id"`
+	Name       string           `json:"name"`
+	CreatedBy  string           `json:"created_by"`
+	CreatedAt  time.Time        `json:"created_at"`
+	Reachable  *bool            `json:"reachable"` // nil: not known
+	LastSeen   *time.Time       `json:"last_seen"` // nil: never seen
+	Removing   bool             `json:"removing"`
+	Revocation string           `json:"revocation"`
+	Apps       []apiLinkViewApp `json:"apps"`
+}
+
+type apiLinkViewApp struct {
+	App string `json:"app"`
+	URL string `json:"url"`
+}
+
+// linkDecodeError is a complete 2xx answer this CLI could not decode: a
+// console speaking another shape, which waiting will not change.
+type linkDecodeError struct{ err error }
+
+func (e *linkDecodeError) Error() string { return copyLinkUnreadable + ": " + e.err.Error() }
+func (e *linkDecodeError) Unwrap() error { return e.err }
+
+// decodeLinkAnswer reads a 2xx answer into out.
+func decodeLinkAnswer(body []byte, out any) error {
+	if err := json.Unmarshal(body, out); err != nil {
+		return &linkDecodeError{err}
+	}
+	return nil
+}
+
+// homeLinkStart is POST /api/cli/link/start {"to", "name"}.
+func (s *apiSession) homeLinkStart(ctx context.Context, to, name string) (apiLinkStarted, error) {
+	var out apiLinkStarted
+	status, body, err := s.postJSON(ctx, "/api/cli/link/start", map[string]string{"to": to, "name": name})
+	if err != nil {
+		return out, err
+	}
+	if status != http.StatusOK {
+		return out, apiErrorFromBody(status, body)
+	}
+	return out, decodeLinkAnswer(body, &out)
+}
+
+// homeLinkStatus is GET /api/cli/link. It hands back the status as
+// getJSON gave it (0 when there was no answer; set beside an error for a
+// console-moved redirect or a body that could not be read), so the
+// create's wait can tell a hiccup from a refusal.
+func (s *apiSession) homeLinkStatus(ctx context.Context) (apiHomeLink, int, error) {
+	var out apiHomeLink
+	status, body, err := s.getJSON(ctx, "/api/cli/link")
+	if err != nil {
+		return out, status, err
+	}
+	if status != http.StatusOK {
+		return out, status, apiErrorFromBody(status, body)
+	}
+	return out, status, decodeLinkAnswer(body, &out)
+}
+
+// homeLinkPublish is POST /api/cli/link/publications {"account", "app",
+// "name"}: 201 when published, 200 when it already was.
+func (s *apiSession) homeLinkPublish(ctx context.Context, account, app, name string) (apiLinkPublication, error) {
+	var out apiLinkPublication
+	status, body, err := s.postJSON(ctx, "/api/cli/link/publications",
+		map[string]string{"account": account, "app": app, "name": name})
+	if err != nil {
+		return out, err
+	}
+	if status != http.StatusOK && status != http.StatusCreated {
+		return out, apiErrorFromBody(status, body)
+	}
+	return out, decodeLinkAnswer(body, &out)
+}
+
+// homeLinkUnpublish is DELETE /api/cli/link/publications/{name}.
+func (s *apiSession) homeLinkUnpublish(ctx context.Context, name string) (apiLinkPublication, error) {
+	var out apiLinkPublication
+	status, body, err := s.deleteJSON(ctx, "/api/cli/link/publications/"+url.PathEscape(name))
+	if err != nil {
+		return out, err
+	}
+	if status != http.StatusOK {
+		return out, apiErrorFromBody(status, body)
+	}
+	return out, decodeLinkAnswer(body, &out)
+}
+
+// apiLinkRotated is POST /api/cli/link/rotate's answer: {"rotated": true},
+// with "revocation": "pending" and the serving console's address while that
+// console's hub may still accept the old key.
+type apiLinkRotated struct {
+	Rotated    bool   `json:"rotated"`
+	Revocation string `json:"revocation"`
+	Console    string `json:"console"`
+}
+
+// homeLinkRotate is POST /api/cli/link/rotate.
+func (s *apiSession) homeLinkRotate(ctx context.Context) (apiLinkRotated, error) {
+	var out apiLinkRotated
+	status, body, err := s.postJSON(ctx, "/api/cli/link/rotate", struct{}{})
+	if err != nil {
+		return out, err
+	}
+	if status != http.StatusOK {
+		return out, apiErrorFromBody(status, body)
+	}
+	return out, decodeLinkAnswer(body, &out)
+}
+
+// homeLinkRemove is DELETE /api/cli/link, with ?local=1 to forget the link
+// here without asking the serving console.
+func (s *apiSession) homeLinkRemove(ctx context.Context, local bool) (apiLinkRemoved, error) {
+	var out apiLinkRemoved
+	path := "/api/cli/link"
+	if local {
+		path += "?local=1"
+	}
+	status, body, err := s.deleteJSON(ctx, path)
+	if err != nil {
+		return out, err
+	}
+	switch status {
+	case http.StatusOK:
+	case http.StatusAccepted:
+		out.Pending = true
+	default:
+		return out, apiErrorFromBody(status, body)
+	}
+	return out, decodeLinkAnswer(body, &out)
+}
+
+// listLinks is GET /api/cli/links/{account} on the serving console.
+func (s *apiSession) listLinks(ctx context.Context, a apiAcct) ([]apiLinkView, error) {
+	p := "/api/cli/links/" + url.PathEscape(a.Seg)
+	if a.Exact {
+		p += "?exact=sqid"
+	}
+	status, body, err := s.getJSON(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, apiErrorFromBody(status, body)
+	}
+	var out struct {
+		Links []apiLinkView `json:"links"`
+	}
+	if err := decodeLinkAnswer(body, &out); err != nil {
+		return nil, err
+	}
+	return out.Links, nil
+}

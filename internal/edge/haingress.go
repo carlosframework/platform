@@ -125,7 +125,7 @@ func (e *Edge) routeHAIngress(w http.ResponseWriter, r *http.Request, host strin
 	// The handover decision (handover.go), on the primary route chosen
 	// above. This path never serves here, so a ticket ends at once.
 	_, door := doorCallerFrom(r.Context())
-	r, answered := e.moveGate(w, r, host, rt, false, !door && !fromTunnel(r.Context()))
+	r, answered := e.moveGate(w, r, host, rt, false, !door && !fromTunnel(r.Context()) && !linkedRequest(r.Context()))
 	if answered {
 		return true
 	}
@@ -134,7 +134,7 @@ func (e *Edge) routeHAIngress(w http.ResponseWriter, r *http.Request, host strin
 
 // frontForwardHAIngress is terminal: routing metadata can only forward or refuse.
 func (e *Edge) frontForwardHAIngress(w http.ResponseWriter, r *http.Request, host string, rt registry.Route) bool {
-	if hopVerified(r.Context()) || fromTunnel(r.Context()) {
+	if hopVerified(r.Context()) || fromTunnel(r.Context()) || linkedRequest(r.Context()) {
 		HAUnavailableResponse(w, r)
 		return true
 	}

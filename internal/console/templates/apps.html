@@ -23,7 +23,7 @@
       <button class="linkish" type="submit" aria-label="{{if .Starred}}{{$.AppListCopy.Unstar}}{{else}}{{$.AppListCopy.Star}}{{end}}" aria-pressed="{{.Starred}}"> {{icon "star"}}</button>
     </form><a href="{{$.Nav}}/apps/{{.App}}">{{template "app_mark" .App}}<span class="app-label">{{.App}}</span></a></td>
     <td role="cell" class="app-host">{{if .URL}}<a href="https://{{.URL}}">{{.URL}}</a>{{else}}—{{end}}</td>
-    <td role="cell" class="app-region">{{if .Region.Known}}{{.Region.Text}}{{range .Elsewhere}}<br><span class="small">{{.Line}}</span>{{end}}{{else}}—{{end}}</td>
+    <td role="cell" class="app-region">{{if .ServedFrom}}{{.ServedFrom}}{{else if .Region.Known}}{{.Region.Text}}{{range .Elsewhere}}<br><span class="small">{{.Line}}</span>{{end}}{{else}}—{{end}}</td>
     <td role="cell" class="app-health"><span class="chip chip-health-{{.Verdict}}">{{.VerdictLabel}}</span></td>
     <td role="cell" class="app-observed{{if not (or .Deployment.Mixed .Deployment.UniformVersion .CanaryN)}} app-empty{{end}}"><span class="app-meta-label">{{$.StatusCopy.ObservedLabel}}</span>{{if .Deployment.Mixed}}{{$.StatusCopy.Mixed}}{{else if .Deployment.UniformVersion}}<code>{{.Deployment.UniformVersion}}</code>{{else}}—{{end}}{{if .CanaryN}} <span class="chip chip-canary">{{.CanaryN}} test version{{if ne .CanaryN 1}}s{{end}}</span>{{end}}</td>
     <td role="cell" class="app-expiry{{if .ExpiresAt.IsZero}} app-empty{{end}}"><span class="app-meta-label">{{$.AppListCopy.Expires}}</span>{{if not .ExpiresAt.IsZero}}<time datetime="{{.ExpiresAt.Format "2006-01-02T15:04:05Z07:00"}}">{{fmtTime .ExpiresAt}}</time>
@@ -40,7 +40,7 @@
       <button class="linkish" type="submit" aria-label="{{if .Starred}}{{$.AppListCopy.Unstar}}{{else}}{{$.AppListCopy.Star}}{{end}}" aria-pressed="{{.Starred}}"> {{icon "star"}}</button>
     </form><a href="{{$.Nav}}/apps/{{.App}}">{{template "app_mark" .App}}<span class="app-label">{{.App}}</span></a></td>
     <td role="cell" class="app-host">{{if .URL}}<a href="https://{{.URL}}">{{.URL}}</a>{{else}}—{{end}}</td>
-    <td role="cell" class="app-region">{{if .Region.Known}}{{.Region.Text}}{{range .Elsewhere}}<br><span class="small">{{.Line}}</span>{{end}}{{else}}—{{end}}</td>
+    <td role="cell" class="app-region">{{if .ServedFrom}}{{.ServedFrom}}{{else if .Region.Known}}{{.Region.Text}}{{range .Elsewhere}}<br><span class="small">{{.Line}}</span>{{end}}{{else}}—{{end}}</td>
     <td role="cell" class="app-health"><span class="chip chip-health-{{.Verdict}}">{{.VerdictLabel}}</span></td>
     <td role="cell" class="app-observed{{if not (or .Deployment.Mixed .Deployment.UniformVersion .CanaryN)}} app-empty{{end}}"><span class="app-meta-label">{{$.StatusCopy.ObservedLabel}}</span>{{if .Deployment.Mixed}}{{$.StatusCopy.Mixed}}{{else if .Deployment.UniformVersion}}<code>{{.Deployment.UniformVersion}}</code>{{else}}—{{end}}{{if .CanaryN}} <span class="chip chip-canary">{{.CanaryN}} test version{{if ne .CanaryN 1}}s{{end}}</span>{{end}}</td>
     <td role="cell" class="app-expiry{{if .ExpiresAt.IsZero}} app-empty{{end}}"><span class="app-meta-label">{{$.AppListCopy.Expires}}</span>{{if not .ExpiresAt.IsZero}}<time datetime="{{.ExpiresAt.Format "2006-01-02T15:04:05Z07:00"}}">{{fmtTime .ExpiresAt}}</time>
@@ -57,7 +57,7 @@
       <button class="linkish" type="submit" aria-label="{{if .Starred}}{{$.AppListCopy.Unstar}}{{else}}{{$.AppListCopy.Star}}{{end}}" aria-pressed="{{.Starred}}"> {{icon "star"}}</button>
     </form><a href="{{$.Nav}}/apps/{{.App}}">{{template "app_mark" .App}}<span class="app-label">{{.App}}</span></a></td>
     <td role="cell" class="app-host">{{if .URL}}<a href="https://{{.URL}}">{{.URL}}</a>{{else}}—{{end}}</td>
-    <td role="cell" class="app-region">{{if .Region.Known}}{{.Region.Text}}{{range .Elsewhere}}<br><span class="small">{{.Line}}</span>{{end}}{{else}}—{{end}}</td>
+    <td role="cell" class="app-region">{{if .ServedFrom}}{{.ServedFrom}}{{else if .Region.Known}}{{.Region.Text}}{{range .Elsewhere}}<br><span class="small">{{.Line}}</span>{{end}}{{else}}—{{end}}</td>
     <td role="cell" class="app-health"><span class="chip chip-health-{{.Verdict}}">{{.VerdictLabel}}</span></td>
     <td role="cell" class="app-observed{{if not (or .Deployment.Mixed .Deployment.UniformVersion .CanaryN)}} app-empty{{end}}"><span class="app-meta-label">{{$.StatusCopy.ObservedLabel}}</span>{{if .Deployment.Mixed}}{{$.StatusCopy.Mixed}}{{else if .Deployment.UniformVersion}}<code>{{.Deployment.UniformVersion}}</code>{{else}}—{{end}}{{if .CanaryN}} <span class="chip chip-canary">{{.CanaryN}} test version{{if ne .CanaryN 1}}s{{end}}</span>{{end}}</td>
     <td role="cell" class="app-expiry{{if .ExpiresAt.IsZero}} app-empty{{end}}"><span class="app-meta-label">{{$.AppListCopy.Expires}}</span>{{if not .ExpiresAt.IsZero}}<time datetime="{{.ExpiresAt.Format "2006-01-02T15:04:05Z07:00"}}">{{fmtTime .ExpiresAt}}</time>

@@ -167,6 +167,9 @@ func (s *Server) appRegionApp(w http.ResponseWriter, r *http.Request, acct *Acco
 		return "", AppIncarnation{}, false
 	}
 	if live {
+		if s.refuseLinkedJSON(w, r, acct, app) {
+			return "", AppIncarnation{}, false
+		}
 		return app, inc, true
 	}
 	trashed, err := s.store.HasTrashedAppIn(acct.ID, app)
@@ -466,6 +469,9 @@ func (s *Server) accountAppIncarnation(w http.ResponseWriter, r *http.Request) (
 	}
 	if !live {
 		s.renderMessage(w, r, http.StatusNotFound, "Not found", "No such app here.")
+		return "", "", nil, "", "", AppIncarnation{}, false
+	}
+	if s.refuseLinkedPage(w, r, acct, app) {
 		return "", "", nil, "", "", AppIncarnation{}, false
 	}
 	return addr, raw, acct, role, app, inc, true

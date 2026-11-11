@@ -543,6 +543,29 @@ type consoleRegistry interface {
 	SetFleetBoxDraining(fleet, label string, since int64) (int64, error)
 	ClearFleetBoxDraining(fleet, label string, since int64) (bool, error)
 	MarkFleetBoxLabelled(fleet, label string, at int64) error
+	PutForward(registry.Route) error
+
+	// Linked deployments (§6.2): only the console's channel sync calls
+	// PutLinkChannel (one writer).
+	PutLinkChannel(registry.LinkChannel) (bool, error)
+	RevokeLinkChannel(linkID string) (bool, error)
+	LinkChannelAuth() (map[string]string, error)
+	LinkOwners() (map[string]string, error)
+	LinkSeen() (map[string]registry.LinkSeen, error)
+	LinkForwards(linkID string) ([]registry.Route, error)
+	DeleteLinkForward(host, linkID string) (bool, error)
+
+	// The home side of a link (homelink.go): the link this deployment
+	// holds and the apps it publishes through it.
+	HomeLink() (*registry.HomeLink, error)
+	PutHomeLink(registry.HomeLink) error
+	SetHomeLinkUnlinkPending(id string, pending bool) error
+	RotateHomeLinkKey(id, token string, pending bool) error
+	ClearHomeLinkRotatePending(id string, gen uint64) (bool, error)
+	DeleteHomeLink() error
+	HomeLinkApps() ([]registry.HomeLinkApp, error)
+	PutHomeLinkApp(registry.HomeLinkApp) error
+	DeleteHomeLinkApp(name string) (bool, error)
 }
 
 var (

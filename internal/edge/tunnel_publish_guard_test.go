@@ -2,8 +2,9 @@ package edge
 
 // Tunnel WebSockets (#471) Task 4: a dynamic channel's registration checks
 // its credential again as it publishes the connection, and the check and
-// the publish sit inside one TunnelHub.mu hold; SetDynamicAuth replaces the
-// credential map under that same mutex. Between them, a publish and a
+// the publish sit inside one TunnelHub.mu hold; SetDynamicAuth (and
+// SetLinkAuth, through swapAuth) replaces the credential map under that
+// same mutex. Between them, a publish and a
 // replacement exclude each other, so a detach can never leave a revoked box
 // with a live channel. A source check over tunnel.go, in the manner of
 // reload_guard_test.go, so moving the re-check out of the lock, unlocking
@@ -156,16 +157,34 @@ func TestTunnelRegistrationRecheckAndPublishShareOneLock(t *testing.T) {
 		unlocksOnlyToLeave(t, fset, "ServeHTTP", s)
 	}
 
-	// SetDynamicAuth: the map is replaced, and the old one read, inside
-	// one h.mu hold; nothing else in tunnel.go assigns h.dynamicAuth.
-	set := fns["(*TunnelHub).SetDynamicAuth"]
+	// swapAuth: the map is replaced, and the old one read, inside one h.mu
+	// hold; nothing else in tunnel.go assigns h.dynamicAuth. SetDynamicAuth
+	// and SetLinkAuth (Task 11: Reload applies the link half first) replace
+	// it only through swapAuth.
+	for _, via := range []string{"(*TunnelHub).SetDynamicAuth", "(*TunnelHub).SetLinkAuth"} {
+		fd := fns[via]
+		if fd == nil {
+			t.Fatalf("no %s in tunnel.go", via)
+		}
+		calls := false
+		ast.Inspect(fd.Body, func(n ast.Node) bool {
+			if c, ok := n.(*ast.CallExpr); ok && selChain(c.Fun) == "h.swapAuth" {
+				calls = true
+			}
+			return true
+		})
+		if !calls {
+			t.Errorf("%s does not replace the credential set through h.swapAuth", via)
+		}
+	}
+	set := fns["(*TunnelHub).swapAuth"]
 	if set == nil {
-		t.Fatal("no (*TunnelHub).SetDynamicAuth in tunnel.go")
+		t.Fatal("no (*TunnelHub).swapAuth in tunnel.go")
 	}
 	sb := set.Body.List
 	slock, sunlock := lockedSpan(sb)
 	if slock < 0 {
-		t.Fatal("SetDynamicAuth does not call h.mu.Lock() as a statement of its body")
+		t.Fatal("swapAuth does not call h.mu.Lock() as a statement of its body")
 	}
 	replace, readOld := -1, -1
 	for i, s := range sb {
@@ -181,13 +200,13 @@ func TestTunnelRegistrationRecheckAndPublishShareOneLock(t *testing.T) {
 		}
 	}
 	if replace < 0 {
-		t.Fatal("SetDynamicAuth does not assign h.dynamicAuth as a statement of its body")
+		t.Fatal("swapAuth does not assign h.dynamicAuth as a statement of its body")
 	}
 	if !(slock < replace && replace < sunlock) {
-		t.Fatalf("SetDynamicAuth replaces h.dynamicAuth (statement %d) outside its h.mu hold (Lock at %d, Unlock at %d)", replace, slock, sunlock)
+		t.Fatalf("swapAuth replaces h.dynamicAuth (statement %d) outside its h.mu hold (Lock at %d, Unlock at %d)", replace, slock, sunlock)
 	}
 	if !(slock < readOld && readOld < sunlock) {
-		t.Fatalf("SetDynamicAuth reads the old h.dynamicAuth (statement %d) outside the hold that replaces it (Lock at %d, Unlock at %d)", readOld, slock, sunlock)
+		t.Fatalf("swapAuth reads the old h.dynamicAuth (statement %d) outside the hold that replaces it (Lock at %d, Unlock at %d)", readOld, slock, sunlock)
 	}
 	for name, fd := range fns {
 		ast.Inspect(fd.Body, func(n ast.Node) bool {
@@ -196,8 +215,8 @@ func TestTunnelRegistrationRecheckAndPublishShareOneLock(t *testing.T) {
 				return true
 			}
 			for _, l := range as.Lhs {
-				if sel, ok := l.(*ast.SelectorExpr); ok && sel.Sel.Name == "dynamicAuth" && name != "(*TunnelHub).SetDynamicAuth" {
-					t.Errorf("%s assigns %s at %s; only SetDynamicAuth may, under h.mu", name, selChain(sel), fset.Position(l.Pos()))
+				if sel, ok := l.(*ast.SelectorExpr); ok && sel.Sel.Name == "dynamicAuth" && name != "(*TunnelHub).swapAuth" {
+					t.Errorf("%s assigns %s at %s; only swapAuth may, under h.mu", name, selChain(sel), fset.Position(l.Pos()))
 				}
 			}
 			return true

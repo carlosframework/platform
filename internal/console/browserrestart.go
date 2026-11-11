@@ -62,6 +62,9 @@ func (s *Server) handleBrowserRestart(w http.ResponseWriter, r *http.Request, ho
 		http.NotFound(w, r)
 		return
 	}
+	if s.refuseLinkedPage(w, r, acct, app) {
+		return
+	}
 	if scoped && host == "" {
 		http.NotFound(w, r)
 		return

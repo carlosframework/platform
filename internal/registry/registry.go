@@ -922,7 +922,13 @@ CREATE INDEX IF NOT EXISTS timers_due ON timers (next_at) WHERE next_at > 0;`); 
 	if err := r.migrateFleets(); err != nil {
 		return err
 	}
-	return r.migrateHADuties()
+	if err := r.migrateHADuties(); err != nil {
+		return err
+	}
+	if err := r.migrateLinks(); err != nil {
+		return err
+	}
+	return r.migrateHomeLink()
 }
 
 // migrateAccounts brings the accounts table to its multi-account shape:
@@ -3879,7 +3885,10 @@ func (r *Registry) DeletePath(host, prefix string) error {
 }
 
 // Fingerprint summarizes the routes, fleets, fleet_boxes, route_aliases,
-// wildcard_domains, route_paths and regional_domains tables over a fresh
+// wildcard_domains, route_paths, regional_domains, link_channels, home_link
+// and home_link_apps tables (link_channels without its connection columns,
+// home_link without its state column and with only its token's sha256) over
+// a fresh
 // connection, for the
 // edge's cheap
 // change poll. It is content-accurate: it hashes the actual VALUES of the
@@ -4267,6 +4276,44 @@ FROM route_paths ORDER BY host, prefix`)
 		fmt.Fprintf(h, "%s\x1f%s\x1f%s\x1f%s\x1f%s\x1e", host, target, account, app, region)
 	}
 	if err := rdrows.Err(); err != nil {
+		return "", err
+	}
+
+	// link_channels (linked deployments §6.2): a link's token hash and
+	// status decide whether the hub admits its channel, and its owner
+	// decides whether the hub serves its forward rows, so a channel write or
+	// a revocation must reload the edge. generation hashes too. connected,
+	// seen_at and seq do NOT: the hub writes them on every connect and
+	// disconnect, and hashing them would reload every edge each time a link
+	// dials. created_at is not read at reload. Same marker rule as
+	// regional_domains: written only when a row exists, so a registry with no
+	// links digests as it did before the table existed.
+	lrows, err := db.Query(`SELECT link_id, account, token_hash, status, generation FROM link_channels ORDER BY link_id`)
+	if err != nil {
+		return "", err
+	}
+	defer lrows.Close()
+	marked = false
+	for lrows.Next() {
+		var linkID, account, tokenHash, status string
+		var generation int64
+		if err := lrows.Scan(&linkID, &account, &tokenHash, &status, &generation); err != nil {
+			return "", err
+		}
+		if !marked {
+			fmt.Fprint(h, "\x1dlink_channels\x1e")
+			marked = true
+		}
+		fmt.Fprintf(h, "%q\x1f%q\x1f%q\x1f%q\x1f%d\x1e", linkID, account, tokenHash, status, generation)
+	}
+	if err := lrows.Err(); err != nil {
+		return "", err
+	}
+
+	// home_link and home_link_apps (linked deployments, the home side):
+	// the agent's link loop reloads on them (homelink.go,
+	// fingerprintHomeLink). The agent's own state column is not hashed.
+	if err := fingerprintHomeLink(db, h); err != nil {
 		return "", err
 	}
 

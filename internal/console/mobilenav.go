@@ -63,6 +63,20 @@ func (p page) AppLinks() []navLink {
 		return nil
 	}
 	base := p.appBase()
+	if p.LinkedApp != nil {
+		// A linked app's other views live at home (spec §5.4): the nav
+		// offers only what Carloku keeps for it, so no tab leads to a
+		// refusal.
+		links := []navLink{
+			{Key: "overview", Label: "Overview", Href: base},
+			{Key: "analytics", Label: "Analytics", Href: base + "/analytics"},
+			{Key: "protection", Label: "Protection", Href: base + "/protection"},
+		}
+		for i := range links {
+			links[i].Current = links[i].Key == p.ActiveTab
+		}
+		return links
+	}
 	links := []navLink{
 		{Key: "overview", Label: "Overview", Href: base},
 		{Key: "instances", Label: "Running", Href: base + "/instances"},
@@ -221,6 +235,7 @@ func (s *Server) handleAppIndex(w http.ResponseWriter, r *http.Request) {
 	p := s.accountPage(w, r, addr, raw, acct, role)
 	p.Title = app
 	p.AppName = app
+	p.LinkedApp = s.linkedAppPage(acct, app)
 	p.ActiveNav = "apps"
 	p.IndexOf = indexApp
 	s.render(w, http.StatusOK, "nav_index", p)

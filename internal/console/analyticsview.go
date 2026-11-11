@@ -10,6 +10,7 @@ package console
 import (
 	"context"
 	"crypto/subtle"
+	"errors"
 	"log"
 	"math"
 	"net/http"
@@ -135,9 +136,12 @@ func (s *Server) handleAppAnalyticsSetting(w http.ResponseWriter, r *http.Reques
 		http.Redirect(w, r, back, http.StatusSeeOther)
 		return
 	}
-	if err := s.updateAppTelemetry(r.Context(), acct, app, "analytics-setting", func(st *telemetry.Settings) {
+	if err := s.appSettingWrite(r.Context(), acct, app, "analytics-setting", func(st *telemetry.Settings) {
 		mergeAnalytics(st, count, door)
-	}); err != nil {
+	}); errors.Is(err, errSettingAppGone) {
+		http.NotFound(w, r)
+		return
+	} else if err != nil {
 		log.Printf("console: analytics setting %s/%s: %v", acct.Sqid, app, err)
 		s.setFlash(w, "err", "The setting could not be saved — try again in a moment.")
 		http.Redirect(w, r, back, http.StatusSeeOther)

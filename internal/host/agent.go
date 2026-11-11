@@ -1287,6 +1287,10 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 			}()
 		}
 		go tunnelLoop(e)
+		// The home side of a linked deployment (linked deployments spec
+		// §6.2): a second, registry-driven loop that dials the link's hub
+		// while this box holds the link, serving only published apps.
+		go linkLoop(e, reg, linkBoxLabel(os.Getenv, readMachineID(), os.Hostname))
 		// The edge owns the health probers, so its state table is only
 		// reachable once it exists — statusLoop (already running above) reads
 		// it through this published source on its next tick. Method value, so

@@ -10,6 +10,7 @@ package console
 import (
 	"context"
 	"crypto/subtle"
+	"errors"
 	"log"
 	"net/http"
 	"net/url"
@@ -76,9 +77,12 @@ func (s *Server) handleAppProtectionSetting(w http.ResponseWriter, r *http.Reque
 		http.Redirect(w, r, back, http.StatusSeeOther)
 		return
 	}
-	if err := s.updateAppTelemetry(r.Context(), acct, app, "protection-setting", func(st *telemetry.Settings) {
+	if err := s.appSettingWrite(r.Context(), acct, app, "protection-setting", func(st *telemetry.Settings) {
 		setProtectionMode(st, mode)
-	}); err != nil {
+	}); errors.Is(err, errSettingAppGone) {
+		http.NotFound(w, r)
+		return
+	} else if err != nil {
 		log.Printf("console: protection setting %s/%s: %v", acct.Sqid, app, err)
 		s.setFlash(w, "err", "The setting could not be saved — try again in a moment.")
 		http.Redirect(w, r, back, http.StatusSeeOther)

@@ -315,11 +315,18 @@ func scrubInboundPurgeHeader(pr *httputil.ProxyRequest) {
 // this hook needs no lock and cannot tear against a concurrent Reload.
 func (e *Edge) purgeModifier(rt registry.Route) func(*http.Response) error {
 	return func(resp *http.Response) error {
-		asked := ""
+		asked, public := "", ""
 		if resp.Request != nil {
 			asked = resp.Request.Host
+			// A linked request (ServeLinked) was sent to the app under its
+			// public host, so the app may name that host as its own: it is
+			// the route's own host for this declaration, and the host the
+			// request was asked on is the pinned home host.
+			if want, pinned := linkPinFrom(resp.Request.Context()); pinned {
+				asked, public = want.Host, want.PublicHost
+			}
 		}
-		e.applyPurgeHeader(rt, asked, resp.Header)
+		e.applyPurgeHeader(rt, asked, public, resp.Header)
 		return nil
 	}
 }
@@ -336,8 +343,10 @@ func (e *Edge) purgeModifier(rt registry.Route) func(*http.Response) error {
 //
 // asked is the Host the request was sent to, port and all (resp.Request: every
 // tenant proxy's Rewrite sets Out.Host = In.Host). It widens the PAGE half of
-// a declaration with no Carlos-Purge-Host: see pageHostsFor.
-func (e *Edge) applyPurgeHeader(rt registry.Route, asked string, h http.Header) {
+// a declaration with no Carlos-Purge-Host: see pageHostsFor. public, when not
+// empty, is a linked request's public host, which a Carlos-Purge-Host may
+// name as rt's own (resolvePurgeOwnersIn).
+func (e *Edge) applyPurgeHeader(rt registry.Route, asked, public string, h http.Header) {
 	// joinHeader, never h.Get: Carlos-Purge is legitimately list-valued and
 	// may arrive on several lines (RFC 9110 §5.3 — one comma-joined line and
 	// several lines mean the same thing, and http.Header.Add produces the
@@ -360,7 +369,7 @@ func (e *Edge) applyPurgeHeader(rt registry.Route, asked string, h http.Header) 
 	// it reaches, the instance each acts for, and the hosts "all" expands to
 	// are all judged against the same table.
 	cur := e.current()
-	owned, ok := e.resolvePurgeOwnersIn(cur, rt, declared)
+	owned, ok := e.resolvePurgeOwnersIn(cur, rt, public, declared)
 	if !ok {
 		return
 	}
@@ -421,7 +430,7 @@ func pageHostsFor(m map[string]upstream, rt registry.Route, asked string) []purg
 //
 // declared is every Carlos-Purge-Host LINE, already removed from the response.
 func (e *Edge) resolvePurgeHosts(rt registry.Route, declared []string) ([]string, bool) {
-	owned, ok := e.resolvePurgeOwnersIn(e.current(), rt, declared)
+	owned, ok := e.resolvePurgeOwnersIn(e.current(), rt, "", declared)
 	if !ok {
 		return nil, false
 	}
@@ -433,8 +442,10 @@ func (e *Edge) resolvePurgeHosts(rt registry.Route, declared []string) ([]string
 }
 
 // resolvePurgeOwnersIn is resolvePurgeHosts against the snapshot cur, with
-// the instance each accepted host acts for (purgeHost).
-func (e *Edge) resolvePurgeOwnersIn(cur map[string]upstream, rt registry.Route, declared []string) ([]purgeHost, bool) {
+// the instance each accepted host acts for (purgeHost). public, when not
+// empty, is the public host a linked request was served under
+// (ServeLinked): naming it is naming rt's own host.
+func (e *Edge) resolvePurgeOwnersIn(cur map[string]upstream, rt registry.Route, public string, declared []string) ([]purgeHost, bool) {
 	if len(declared) == 0 {
 		return []purgeHost{{rt.Host, rt}}, true
 	}
@@ -498,6 +509,14 @@ func (e *Edge) resolvePurgeOwnersIn(cur map[string]upstream, rt registry.Route, 
 			// so an app can emit the header unconditionally from shared code
 			// even on the route whose pages it is already allowed to purge.
 			hosts = append(hosts, purgeHost{host, rt})
+			continue
+		}
+		if public != "" && host == public {
+			// A linked app sees its public host as its Host and may name it
+			// for the same reason; the entries it purges are its own route's.
+			if !slices.ContainsFunc(hosts, func(p purgeHost) bool { return p.host == rt.Host }) {
+				hosts = append(hosts, purgeHost{rt.Host, rt})
+			}
 			continue
 		}
 		// lookupIn, not cur[host]: a host served through a wildcard key

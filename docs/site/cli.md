@@ -2439,6 +2439,42 @@ and reasons, and the command exits with a failure status. With no operation in p
 If a box has not reported its version, you see `unknown`. Bring-your-own fleets
 have no managed readiness checks. Use `--account-id` to select an exact account ID.
 
+<!-- COPY: linked deployments slice 1, carlos link and carlos links: drafts awaiting copy review (Task 9 copy addendum). -->
+### carlos link
+
+Publish apps from a deployment you run yourself through an account on
+Carloku. Run these on the home deployment, against its own console. Only
+the deployment's operator can run them.
+
+```sh
+carlos link create --to https://console.carloku.com
+carlos link publish shop --name blog
+carlos link status
+```
+
+`create` prints a link and a code. Open the link, sign in to Carloku and
+choose the account; the command waits until you approve, then says which
+account it linked to. `--name` sets the name the deployment goes by there.
+
+`publish` prints the app's public address. `--account` names the account
+here that holds the app, when more than one does. `unpublish <name>` takes
+it off Carloku. `rotate` replaces the link's key. `remove` unlinks; with
+`--local` it only forgets the link here, for when Carloku no longer accepts
+it, and you then unlink it on the account's Fleet tab.
+
+```text
+usage: carlos link create --to <console URL> [--name <name>] | status | publish <app> [--account <account>] [--name <name>] | unpublish <name> | rotate | remove [--local]
+```
+
+### carlos links
+
+List the deployments linked to an account, with whether each is reachable,
+when it was last seen, and the apps it publishes. Run it against Carloku.
+
+```sh
+carlos links ls --account shop
+```
+
 ### carlos services
 
 Credentials a server holds rather than a person: a CI job that ships, a

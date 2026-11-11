@@ -35,7 +35,7 @@ import (
 const upHost = "shop.example.com"
 
 // upTenancy is the forward row's tenancy as Reload must record it.
-var upTenancy = tenancy{ArmForward, fwdOwner, "shop", "home", ""}
+var upTenancy = tenancy{ArmForward, fwdOwner, "shop", "home", "", ""}
 
 // upgradeScene is forwardHubAndBox with the forward row for upHost and a
 // local instance row (the zero tenancy) on the hub, and the hub's channel
@@ -93,11 +93,11 @@ func TestTenancyComesFromReloadsArm(t *testing.T) {
 	if err := hub.Reload(); err != nil {
 		t.Fatal(err)
 	}
-	fleetTen := tenancy{ArmFleet, fwdOwner, "shop", "home", ""}
+	fleetTen := tenancy{ArmFleet, fwdOwner, "shop", "home", "", ""}
 	for host, want := range map[string]tenancy{
 		upHost:              upTenancy,
 		"www.example.com":   upTenancy,
-		"t.example.com":     {ArmTunnel, fwdOther, "blog", "", "t1"},
+		"t.example.com":     {ArmTunnel, fwdOther, "blog", "", "t1", ""},
 		"src.example.com":   fleetTen,
 		"alias.example.com": fleetTen,
 		"local.example.com": {},

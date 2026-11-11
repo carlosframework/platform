@@ -274,7 +274,7 @@ func TestFleetServeEligible(t *testing.T) {
 		}(), true, owners, true, false},
 	}
 	for _, c := range cases {
-		ok, why := FleetServeEligible(c.rt, c.hub, c.owners)
+		ok, why := FleetServeEligible(c.rt, c.hub, ForwardOwners{Fleets: c.owners})
 		if ok != c.want || (why != "") != c.wantWhy {
 			t.Errorf("%s: FleetServeEligible = (%v, %q), want ok=%v, why non-empty=%v", c.name, ok, why, c.want, c.wantWhy)
 		}
@@ -283,7 +283,7 @@ func TestFleetServeEligible(t *testing.T) {
 	for _, f := range registry.ForwardForbidden {
 		rt := fwd(nil)
 		setStray(t, &rt, f.Field)
-		if ok, why := FleetServeEligible(rt, true, owners); ok || why == "" {
+		if ok, why := FleetServeEligible(rt, true, ForwardOwners{Fleets: owners}); ok || why == "" {
 			t.Errorf("forward with stray %s: FleetServeEligible = (%v, %q), want refused", f.Field, ok, why)
 		}
 	}

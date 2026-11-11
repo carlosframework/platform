@@ -650,11 +650,11 @@ func edgesFileWriteClaims(ctx context.Context, s release.Store, reg *registry.Re
 	// is published, and after every fold below each name is taken out
 	// again, so no alias, instance catch-all or catch-all of another row
 	// names it, and no claim on it publishes a certificate entry.
-	fleetOwners, hub, tunnels, err := fleetArmInputs(reg, os.Getenv)
+	armOwners, hub, tunnels, err := fleetArmInputs(reg, os.Getenv)
 	if err != nil {
 		return fmt.Errorf("edges: %w", err)
 	}
-	verdict := edge.FleetArmVerdict(routes, fleetOwners, hub, tunnels)
+	verdict := edge.FleetArmVerdict(routes, armOwners, hub, tunnels)
 	withheld := make(map[string]bool, len(verdict.Refused))
 	for host := range verdict.Refused {
 		withheld[host] = true

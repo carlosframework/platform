@@ -33,6 +33,7 @@ func (s *Server) registerClaimWorkers() {
 		"PublishMovesConsole":           s.publishMovesConsoleWorker,
 		"FleetRelabel":                  s.StartFleetRelabel,
 		"ManagedFleets":                 s.StartManagedFleets,
+		"LinkSync":                      s.linkSyncLoop,
 	} {
 		s.jobs.declare(name)
 		e := claimEntry{Kind: "worker", Pattern: name, Handler: claimHandlerName(h)}

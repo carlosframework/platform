@@ -113,8 +113,13 @@ func (s *Server) handleBoxInteractive(w http.ResponseWriter, r *http.Request) {
 // wantFleet belongs to wantAccount (FleetOwners, the hub's rule from fleet
 // public routes; an error reading it refuses); the box is registered and
 // active; and the sha256 hex of token is its TokenHash (mintFleetToken's
-// convention), compared in constant time.
+// convention), compared in constant time. A link's channel name
+// (registry.LinkOfChannel, linked deployments spec §6.2) is refused first,
+// before anything is read: a link credential is never a fleet identity.
 func fleetIdentityOK(reg consoleRegistry, name, token, wantFleet, wantAccount string) bool {
+	if _, isLink := registry.LinkOfChannel(name); isLink {
+		return false
+	}
 	fleet, label, ok := strings.Cut(name, "/")
 	if !ok || fleet != wantFleet || !registry.ValidTunnelName(label) || token == "" || wantAccount == "" {
 		return false

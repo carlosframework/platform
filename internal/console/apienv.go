@@ -41,6 +41,9 @@ func (s *Server) environmentOwnerGate(w http.ResponseWriter, r *http.Request, pu
 		http.NotFound(w, r)
 		return Principal{}, nil, "", false
 	}
+	if s.refuseLinkedJSON(w, r, acct, app) {
+		return Principal{}, nil, "", false
+	}
 	if !s.allowWrite(p, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many requests — wait a minute and try again")
 		return Principal{}, nil, "", false

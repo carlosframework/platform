@@ -88,7 +88,16 @@ type CLIAuthRequest struct {
 	RemoteAddr string
 	CreatedAt  time.Time
 	ExpiresAt  time.Time
+	// Purpose is "" for a person's login and cliPurposeLink for a home
+	// deployment asking to link (linked deployments spec §5.1). LinkName is
+	// the name that deployment gave itself, a link request's only.
+	Purpose  string
+	LinkName string
 }
+
+// IsLink reports whether this request asks for a link credential rather
+// than a person's login. A template cannot see cliPurposeLink.
+func (r CLIAuthRequest) IsLink() bool { return r.Purpose == cliPurposeLink }
 
 // CLIToken is one issued credential as its owner sees it on the console. ID
 // is the token's sha256, which is safe to put in a page and in a form: it
@@ -275,6 +284,13 @@ func (s *Store) migrateCLIAuth() error {
 		// scope is a team credential's scope name (team-scoped credentials
 		// §3); '' for every other row, a person's token included.
 		`ALTER TABLE cli_tokens ADD COLUMN scope TEXT NOT NULL DEFAULT ''`,
+		// A login request's purpose: '' is a person's login, the only kind
+		// before linked deployments; 'link' is a home deployment asking for
+		// a link credential, with the name it gave itself and, once
+		// approved, the account the approver chose (spec §5.1).
+		`ALTER TABLE cli_auth_requests ADD COLUMN purpose TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE cli_auth_requests ADD COLUMN link_name TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE cli_auth_requests ADD COLUMN account_id INTEGER NOT NULL DEFAULT 0`,
 	} {
 		if _, err := s.db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return err
@@ -364,15 +380,23 @@ func newCredentialID() (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-// The three token kinds cli_tokens holds. The user kind is the empty string
-// on purpose: it is what every row written before the app kind existed
-// already says, so the default IS the safe answer. cliKindService is the
-// principal that is not an address (see svcprincipal.go).
+// The token kinds cli_tokens holds. The user kind is the empty string on
+// purpose: it is what every row written before the app kind existed already
+// says, so the default IS the safe answer. cliKindService is the principal
+// that is not an address (see svcprincipal.go). cliKindLink is a linked
+// deployment's credential (links_store.go): bound to one account and one
+// link (its name column is the link ID), minted only by link approval,
+// never expiring, ended only by rotate and unlink.
 const (
 	cliKindUser    = ""
 	cliKindApp     = "app"
 	cliKindService = "service"
+	cliKindLink    = "link"
 )
+
+// cliPurposeLink is a login request's purpose when a home deployment asks
+// for a link credential (POST /auth/cli/start {"purpose":"link"}).
+const cliPurposeLink = "link"
 
 // newUserCode mints the typed code, grouped XXXX-XXXX so it can be read out
 // and typed back without losing your place.
@@ -420,6 +444,20 @@ func NormalizeUserCode(in string) string {
 // Housekeeping on the write path, the same idiom handleContinue uses: expired
 // requests and tokens are dropped here rather than by a sweeper nobody runs.
 func (s *Store) NewCLIAuth(label, remoteAddr string, now time.Time) (userCode, deviceCode string, err error) {
+	return s.newCLIAuth(label, remoteAddr, "", "", now)
+}
+
+// NewLinkAuth opens a link request: NewCLIAuth for a home deployment that
+// calls itself name. Approving it needs an account (ApproveLinkAuth), and
+// collecting it mints a link credential, never a person's token.
+func (s *Store) NewLinkAuth(name, label, remoteAddr string, now time.Time) (userCode, deviceCode string, err error) {
+	if name == "" {
+		return "", "", errors.New("console: a link request needs a name")
+	}
+	return s.newCLIAuth(label, remoteAddr, cliPurposeLink, name, now)
+}
+
+func (s *Store) newCLIAuth(label, remoteAddr, purpose, linkName string, now time.Time) (userCode, deviceCode string, err error) {
 	s.PurgeCLIAuth(now)
 	deviceCode, err = randomToken()
 	if err != nil {
@@ -433,10 +471,10 @@ func (s *Store) NewCLIAuth(label, remoteAddr string, now time.Time) (userCode, d
 			return "", "", err
 		}
 		_, err = s.db.Exec(`INSERT INTO cli_auth_requests
-(code_hash, user_code, label, remote_addr, state, created_at, expires_at)
-VALUES (?, ?, ?, ?, ?, ?, ?)`,
+(code_hash, user_code, label, remote_addr, state, created_at, expires_at, purpose, link_name)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			hashToken(deviceCode), userCode, label, remoteAddr, CLIAuthPending,
-			now.Unix(), now.Add(CLIAuthTTL).Unix())
+			now.Unix(), now.Add(CLIAuthTTL).Unix(), purpose, linkName)
 		if err == nil {
 			return userCode, deviceCode, nil
 		}
@@ -474,8 +512,10 @@ func (s *Store) PurgeCLIAuth(now time.Time) {
 	// expires_at = 0 means "never" (app tokens, see NewAppToken) and must be
 	// excluded from a sweep that compares against the clock — 0 is less than
 	// every now, so an unguarded sweep would delete exactly the credentials
-	// that are supposed to outlive it.
-	s.db.Exec(`DELETE FROM cli_tokens WHERE expires_at != 0 AND expires_at < ?`, now.Unix())
+	// that are supposed to outlive it. A link credential is excluded by kind
+	// as well as by its 0: only rotate and unlink end one, because only they
+	// also end its channel.
+	s.db.Exec(`DELETE FROM cli_tokens WHERE expires_at != 0 AND expires_at < ? AND kind != ?`, now.Unix(), cliKindLink)
 }
 
 // CLIAuthByUserCode resolves a typed code to the request it names, for the
@@ -485,9 +525,9 @@ func (s *Store) CLIAuthByUserCode(userCode string, now time.Time) (*CLIAuthReque
 	var r CLIAuthRequest
 	var created, expires int64
 	var state string
-	err := s.db.QueryRow(`SELECT user_code, label, remote_addr, state, created_at, expires_at
+	err := s.db.QueryRow(`SELECT user_code, label, remote_addr, state, created_at, expires_at, purpose, link_name
 FROM cli_auth_requests WHERE user_code = ?`, NormalizeUserCode(userCode)).
-		Scan(&r.UserCode, &r.Label, &r.RemoteAddr, &state, &created, &expires)
+		Scan(&r.UserCode, &r.Label, &r.RemoteAddr, &state, &created, &expires, &r.Purpose, &r.LinkName)
 	if err == sql.ErrNoRows {
 		return nil, errors.New("console: no such login code")
 	}
@@ -502,24 +542,59 @@ FROM cli_auth_requests WHERE user_code = ?`, NormalizeUserCode(userCode)).
 	return &r, nil
 }
 
+// cliAuthPurpose is a request's purpose by its user code, whatever its state
+// or expiry ("" when there is no row): what a failed decision needs to say
+// which flow to start again.
+func (s *Store) cliAuthPurpose(userCode string) string {
+	var purpose string
+	if err := s.db.QueryRow(`SELECT purpose FROM cli_auth_requests WHERE user_code = ?`,
+		NormalizeUserCode(userCode)).Scan(&purpose); err != nil {
+		return ""
+	}
+	return purpose
+}
+
 // ApproveCLIAuth records that address approved the request. The token is NOT
 // minted here: it is minted when the CLI collects it (PollCLIAuth), so no
-// bearer credential is ever at rest waiting to be picked up.
+// bearer credential is ever at rest waiting to be picked up. It approves a
+// person's login only: a link request is approved by ApproveLinkAuth, with
+// an account, and is "no such code" here.
 func (s *Store) ApproveCLIAuth(userCode, address string, now time.Time) error {
-	return s.decideCLIAuth(userCode, address, CLIAuthApproved, now)
+	res, err := s.db.Exec(`UPDATE cli_auth_requests SET state = ?, address = ?
+WHERE user_code = ? AND state = ? AND expires_at >= ? AND purpose = ''`,
+		CLIAuthApproved, address, NormalizeUserCode(userCode), CLIAuthPending, now.Unix())
+	return decidedOne(res, err)
+}
+
+// ApproveLinkAuth records that address approved a LINK request for the
+// account accountID. The caller has checked that address may create apps in
+// that account (linkableAccounts); PollCLIAuth checks it again when it
+// mints. Like ApproveCLIAuth it mints nothing. A person's login request, an
+// account id of 0 and a decided or expired request are all "no such code".
+func (s *Store) ApproveLinkAuth(userCode, address string, accountID int64, now time.Time) error {
+	if accountID == 0 {
+		return errors.New("console: a link approval needs an account")
+	}
+	res, err := s.db.Exec(`UPDATE cli_auth_requests SET state = ?, address = ?, account_id = ?
+WHERE user_code = ? AND state = ? AND expires_at >= ? AND purpose = ?`,
+		CLIAuthApproved, address, accountID, NormalizeUserCode(userCode), CLIAuthPending, now.Unix(), cliPurposeLink)
+	return decidedOne(res, err)
 }
 
 // DenyCLIAuth is the "that wasn't me" button. A denied request is final:
 // approving it afterwards is refused, so a mis-click cannot be walked back
-// into a credential by whoever is holding the terminal.
+// into a credential by whoever is holding the terminal. It denies a link
+// request exactly as a person's login.
 func (s *Store) DenyCLIAuth(userCode string, now time.Time) error {
-	return s.decideCLIAuth(userCode, "", CLIAuthDenied, now)
+	res, err := s.db.Exec(`UPDATE cli_auth_requests SET state = ?, address = ''
+WHERE user_code = ? AND state = ? AND expires_at >= ?`,
+		CLIAuthDenied, NormalizeUserCode(userCode), CLIAuthPending, now.Unix())
+	return decidedOne(res, err)
 }
 
-func (s *Store) decideCLIAuth(userCode, address, state string, now time.Time) error {
-	res, err := s.db.Exec(`UPDATE cli_auth_requests SET state = ?, address = ?
-WHERE user_code = ? AND state = ? AND expires_at >= ?`,
-		state, address, NormalizeUserCode(userCode), CLIAuthPending, now.Unix())
+// decidedOne is a decision's outcome: one row moved, or the code had expired
+// or was already used.
+func decidedOne(res sql.Result, err error) error {
 	if err != nil {
 		return err
 	}
@@ -543,63 +618,115 @@ WHERE user_code = ? AND state = ? AND expires_at >= ?`,
 // used since it was issued" is exactly the thing the tokens page exists to
 // show.
 func (s *Store) PollCLIAuth(deviceCode string, now time.Time) (status, rawToken, address string, err error) {
+	res, err := s.pollCLIAuth(deviceCode, now)
+	return res.Status, res.Token, res.Address, err
+}
+
+// cliPollResult is one poll's outcome. Token, Address and the link fields
+// are set only when Status is CLIAuthApproved; LinkID, AccountID and
+// AccountSqid only for a link request (Purpose cliPurposeLink).
+type cliPollResult struct {
+	Status, Token, Address string
+	Purpose                string
+	LinkID                 string
+	AccountID              int64
+	AccountSqid            string
+}
+
+// pollCLIAuth is PollCLIAuth with the link half. For an approved person's
+// login it mints a user token as it always has. For an approved LINK
+// request it mints, in the same transaction that burns the request, the
+// link credential (cli_tokens kind 'link', bound to the account, name = the
+// link ID, never expiring) and its links row (the token's hash, generation
+// 1). The caller then writes the channel from that row (syncLinkChannel).
+//
+// The approver's role is checked again here, at the mint: an approver who
+// lost the role, or an account deleted, between the approval and the
+// collection mints nothing, and the request answers denied and is burnt.
+func (s *Store) pollCLIAuth(deviceCode string, now time.Time) (cliPollResult, error) {
 	if deviceCode == "" {
-		return CLIAuthUnknown, "", "", nil
+		return cliPollResult{Status: CLIAuthUnknown}, nil
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
-		return "", "", "", err
+		return cliPollResult{}, err
 	}
 	defer tx.Rollback()
 	hash := hashToken(deviceCode)
-	var storedHash, state, label, remote string
-	var expires int64
-	err = tx.QueryRow(`SELECT code_hash, state, address, label, remote_addr, expires_at
+	var storedHash, state, address, label, remote, purpose, linkName string
+	var expires, accountID int64
+	err = tx.QueryRow(`SELECT code_hash, state, address, label, remote_addr, expires_at, purpose, link_name, account_id
 FROM cli_auth_requests WHERE code_hash = ?`, hash).
-		Scan(&storedHash, &state, &address, &label, &remote, &expires)
+		Scan(&storedHash, &state, &address, &label, &remote, &expires, &purpose, &linkName, &accountID)
 	if err == sql.ErrNoRows {
-		return CLIAuthUnknown, "", "", nil
+		return cliPollResult{Status: CLIAuthUnknown}, nil
 	}
 	if err != nil {
-		return "", "", "", err
+		return cliPollResult{}, err
 	}
 	// Belt and braces over the indexed lookup: the comparison that decides
 	// whether this caller holds the secret is constant time.
 	if subtle.ConstantTimeCompare([]byte(storedHash), []byte(hash)) != 1 {
-		return CLIAuthUnknown, "", "", nil
+		return cliPollResult{Status: CLIAuthUnknown}, nil
 	}
 	if now.Unix() > expires {
-		return CLIAuthExpired, "", "", nil
+		return cliPollResult{Status: CLIAuthExpired}, nil
 	}
 	switch state {
 	case CLIAuthPending:
-		return CLIAuthPending, "", "", nil
+		return cliPollResult{Status: CLIAuthPending}, nil
 	case CLIAuthDenied:
-		return CLIAuthDenied, "", "", nil
+		return cliPollResult{Status: CLIAuthDenied}, nil
 	case CLIAuthApproved:
 	default:
-		return CLIAuthUnknown, "", "", nil
+		return cliPollResult{Status: CLIAuthUnknown}, nil
 	}
 	raw, err := randomToken()
 	if err != nil {
-		return "", "", "", err
+		return cliPollResult{}, err
 	}
-	if _, err := tx.Exec(`INSERT INTO cli_tokens
+	out := cliPollResult{Status: CLIAuthApproved, Token: raw, Address: address, Purpose: purpose}
+	switch purpose {
+	case "":
+		if _, err := tx.Exec(`INSERT INTO cli_tokens
 (token_hash, address, label, remote_addr, created_at, expires_at)
 VALUES (?, ?, ?, ?, ?, ?)`,
-		hashToken(raw), address, label, remote, now.Unix(), now.Add(CLITokenTTL).Unix()); err != nil {
-		return "", "", "", err
+			hashToken(raw), address, label, remote, now.Unix(), now.Add(CLITokenTTL).Unix()); err != nil {
+			return cliPollResult{}, err
+		}
+	case cliPurposeLink:
+		sqid, ok, err := linkApproverHolds(tx, accountID, address)
+		if err != nil {
+			return cliPollResult{}, err
+		}
+		if !ok {
+			if _, err := tx.Exec(`DELETE FROM cli_auth_requests WHERE code_hash = ?`, hash); err != nil {
+				return cliPollResult{}, err
+			}
+			if err := tx.Commit(); err != nil {
+				return cliPollResult{}, err
+			}
+			return cliPollResult{Status: CLIAuthDenied}, nil
+		}
+		linkID, err := mintLinkTx(tx, s.linkIDSource(), accountID, linkName, address, remote, raw, now)
+		if err != nil {
+			return cliPollResult{}, err
+		}
+		out.LinkID, out.AccountID, out.AccountSqid = linkID, accountID, sqid
+	default:
+		// A purpose this binary did not write mints nothing.
+		return cliPollResult{Status: CLIAuthUnknown}, nil
 	}
 	// Burn the request in the same transaction that mints the token: the two
 	// must never be separable, or a crash could hand out two tokens for one
 	// approval.
 	if _, err := tx.Exec(`DELETE FROM cli_auth_requests WHERE code_hash = ?`, hash); err != nil {
-		return "", "", "", err
+		return cliPollResult{}, err
 	}
 	if err := tx.Commit(); err != nil {
-		return "", "", "", err
+		return cliPollResult{}, err
 	}
-	return CLIAuthApproved, raw, address, nil
+	return out, nil
 }
 
 // NewAppToken mints a credential an APP holds, bound to one account and one
@@ -714,10 +841,14 @@ func scanCLITokenRows(rows *sql.Rows) ([]CLIToken, error) {
 // render here as an unbadged, still-live, still-revocable row — the comment
 // above already promised "live", and until this filter the query did not
 // keep that promise.
+//
+// A link credential is not listed: its address is the person who approved
+// the link, but it does not speak as them, and it is managed (rotated,
+// unlinked) on the account, never revoked from a person's settings.
 func (s *Store) CLITokens(address string) ([]CLIToken, error) {
 	rows, err := s.db.Query(`SELECT token_hash, address, label, remote_addr, kind, account_id, app,
 role, name, created_at, expires_at, last_used, revoked_at, rotated_at, rungs, commands, scope
-FROM cli_tokens WHERE address = ? AND revoked_at = 0 ORDER BY created_at DESC, token_hash`, address)
+FROM cli_tokens WHERE address = ? AND revoked_at = 0 AND kind != ? ORDER BY created_at DESC, token_hash`, address, cliKindLink)
 	if err != nil {
 		return nil, err
 	}
@@ -725,7 +856,9 @@ FROM cli_tokens WHERE address = ? AND revoked_at = 0 ORDER BY created_at DESC, t
 }
 
 // RevokeCLIToken kills one token by its listing id, scoped to its owner: an
-// id is not a secret, so the address is what makes this safe.
+// id is not a secret, so the address is what makes this safe. A link
+// credential is "no such token" here: only rotate and unlink end one,
+// because only they also end its channel in the hub.
 func (s *Store) RevokeCLIToken(address, id string) error {
 	return s.RevokeCLITokenContext(context.Background(), address, id)
 }
@@ -746,8 +879,8 @@ func (s *Store) RevokeCLITokenContext(ctx context.Context, address, id string) e
 	}
 	var accountID int64
 	var app string
-	err := s.db.QueryRowContext(ctx, `SELECT account_id, app FROM cli_tokens WHERE token_hash = ? AND address = ?`,
-		id, address).Scan(&accountID, &app)
+	err := s.db.QueryRowContext(ctx, `SELECT account_id, app FROM cli_tokens WHERE token_hash = ? AND address = ? AND kind != ?`,
+		id, address, cliKindLink).Scan(&accountID, &app)
 	if errors.Is(err, sql.ErrNoRows) {
 		return errNoSuchCLIToken
 	}
@@ -760,7 +893,7 @@ func (s *Store) RevokeCLITokenContext(ctx context.Context, address, id string) e
 }
 
 func (s *Store) claimRawRevokeCLIToken(address, id string) error {
-	res, err := s.db.Exec(`DELETE FROM cli_tokens WHERE token_hash = ? AND address = ?`, id, address)
+	res, err := s.db.Exec(`DELETE FROM cli_tokens WHERE token_hash = ? AND address = ? AND kind != ?`, id, address, cliKindLink)
 	if err != nil {
 		return err
 	}
@@ -785,7 +918,8 @@ func (s *Store) RevokeCLITokenValue(rawToken string) error {
 // DELETE matches on the hash alone, so it removes a legacy kind='app' or a
 // service row exactly as it removes a person's: the only route that calls it
 // sits behind cliUser, which admits person tokens (app ”) alone, but the method
-// does not rely on that. A row naming an app incarnation is admitted for that
+// does not rely on that. A link credential is never removed here (only rotate
+// and unlink end one). A row naming an app incarnation is admitted for that
 // app first, as RevokeCLITokenContext and NewAppToken are; a token that matches
 // nothing is not an error, as before.
 func (s *Store) RevokeCLITokenValueContext(ctx context.Context, rawToken string) error {
@@ -795,7 +929,7 @@ func (s *Store) RevokeCLITokenValueContext(ctx context.Context, rawToken string)
 	}
 	var accountID int64
 	var app string
-	err := s.db.QueryRowContext(ctx, `SELECT account_id, app FROM cli_tokens WHERE token_hash = ?`, hash).Scan(&accountID, &app)
+	err := s.db.QueryRowContext(ctx, `SELECT account_id, app FROM cli_tokens WHERE token_hash = ? AND kind != ?`, hash, cliKindLink).Scan(&accountID, &app)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -808,7 +942,7 @@ func (s *Store) RevokeCLITokenValueContext(ctx context.Context, rawToken string)
 }
 
 func (s *Store) claimRawRevokeCLITokenValue(hash string) error {
-	_, err := s.db.Exec(`DELETE FROM cli_tokens WHERE token_hash = ?`, hash)
+	_, err := s.db.Exec(`DELETE FROM cli_tokens WHERE token_hash = ? AND kind != ?`, hash, cliKindLink)
 	return err
 }
 func (s *Store) NewAppToken(accountID int64, app, mintedBy, label string, now time.Time) (claimResult0 string, claimResult1 error) {

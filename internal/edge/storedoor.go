@@ -40,6 +40,7 @@ import (
 
 	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/plans"
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -175,6 +176,13 @@ func (d *storeDoor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	name := r.Header.Get("Carlos-Tunnel-Name")
 	token, hasBearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if name == "" || !hasBearer {
+		http.NotFound(w, r)
+		return
+	}
+	// A link's channel (linked deployments spec §6.2) is never a fleet box:
+	// refused here by name, before any credential or tenancy is read, as
+	// well as by VerifyDynamic. Same 404 as every other refusal.
+	if _, isLink := registry.LinkOfChannel(name); isLink {
 		http.NotFound(w, r)
 		return
 	}

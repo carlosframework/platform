@@ -142,6 +142,13 @@ ledger head	customer	-	-	-	-	-
 ledger list	customer	-	-	-	-	-
 ledger publish	customer	-	-	-	-	-
 ledger verify	customer	-	-	-	-	-
+link create	operator	-	-	-	-	-
+link publish	operator	-	-	-	-	-
+link remove	operator	-	-	-	-	-
+link rotate	operator	-	-	-	-	-
+link status	operator	-	-	-	-	-
+link unpublish	operator	-	-	-	-	-
+links ls	customer	-	-	-	-	-
 logs	customer	-	-	-	-	-
 move	customer	-	-	-	-	-
 move abort	customer	-	-	-	-	-

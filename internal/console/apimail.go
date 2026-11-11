@@ -226,6 +226,9 @@ func (s *Server) mailPauseTarget(w http.ResponseWriter, r *http.Request) (*Accou
 		http.NotFound(w, r)
 		return nil, "", false
 	}
+	if s.refuseLinkedJSON(w, r, acct, app) {
+		return nil, "", false
+	}
 	return acct, app, true
 }
 

@@ -147,6 +147,8 @@ func buildCommandRoot() *clireg.Node {
 		billingCommand(),
 		appsCommand(),
 		fleetsCommand(),
+		linkCommand(),
+		linksCommand(),
 		servicesCommand(),
 		envCommand(),
 		secretsCommand(),

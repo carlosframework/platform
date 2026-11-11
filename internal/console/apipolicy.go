@@ -366,6 +366,9 @@ func (s *Server) policyAccountApp(w http.ResponseWriter, r *http.Request) (*Acco
 		http.NotFound(w, r)
 		return nil, "", AppIncarnation{}, false
 	}
+	if s.refuseLinkedJSON(w, r, acct, app) {
+		return nil, "", AppIncarnation{}, false
+	}
 	return acct, app, inc, true
 }
 

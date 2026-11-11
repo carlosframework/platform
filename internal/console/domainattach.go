@@ -122,6 +122,12 @@ func (s *Server) attachDomainAs(ctx context.Context, acct *Account, app, host, k
 	if ref := s.bucketRefusal(); ref != nil {
 		return attachResult{}, ref
 	}
+	// Every attach, whichever door or pass asks (a purchase's completion
+	// names its app from the stored purchase): a linked app takes no custom
+	// domain (LD-C12).
+	if ref := s.linkedRefusalFor(acct, app, linkedRefuseDomains); ref != nil {
+		return attachResult{}, ref
+	}
 	if msg, status := s.temporaryRefusal(acct, app, "attach a domain to it"); msg != "" {
 		return attachResult{}, &doorRefusal{Status: status, Msg: msg}
 	}

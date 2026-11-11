@@ -13,7 +13,7 @@ import (
 
 var errRemoteMethod = errors.New("registry: unsupported remote operation")
 
-var remoteErrors = []error{os.ErrNotExist, os.ErrPermission, sql.ErrNoRows, ErrClaimOwnership, ErrTimerChanged, ErrTimerKind, ErrPathsChanged, ErrFleetBoxActive, context.Canceled, context.DeadlineExceeded, ErrGoodBuildChanged, ErrRuntimeFixed, ErrRootfsRow, ErrRuntimePlacement, ErrFleetKeyInUse, ErrForwardRow, ErrHostHeld, ErrNotForward, ErrHAChanged, ErrHAWake, ErrHAJournal, ErrReplicaAssignment}
+var remoteErrors = []error{os.ErrNotExist, os.ErrPermission, sql.ErrNoRows, ErrClaimOwnership, ErrTimerChanged, ErrTimerKind, ErrPathsChanged, ErrFleetBoxActive, context.Canceled, context.DeadlineExceeded, ErrGoodBuildChanged, ErrRuntimeFixed, ErrRootfsRow, ErrRuntimePlacement, ErrFleetKeyInUse, ErrForwardRow, ErrHostHeld, ErrNotForward, ErrHAChanged, ErrHAWake, ErrHAJournal, ErrReplicaAssignment, ErrLinkInactive, ErrHomeNotLinked, ErrCredentialFileReadable}
 
 func responseError(out remoteResponse) error {
 	if !out.Failed {

@@ -265,6 +265,7 @@ var claimSQLTables = map[string]claimSQLTable{
 	"move_log_outbox":     {NonApp: "a moves audit outbox that stores no app name: rows are keyed by host, move and entry and bound to an instance incarnation, verified against the host's claim and record at every write, written only by the moves recovery and log passes, and purged with the incarnation"},
 	"edge_proof_seen":     {NonApp: "single-row edge proof marker"},
 	"cli_auth_requests":   {NonApp: "device-code logins in flight, keyed by code hash"},
+	"links":               {NonApp: "linked deployments, keyed by link id and bound to an account; names no app"},
 	"step_ups":            {NonApp: "passkey step-up marks, keyed by session hash"},
 	"claim_sql_identity":  {NonApp: "private receipt database identity"},
 	"claim_sql_receipts":  {NonApp: "private SQL effect receipts and fences"},

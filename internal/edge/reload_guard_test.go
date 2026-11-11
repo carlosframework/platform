@@ -125,7 +125,7 @@ func TestReloadIsTheOnlyPublisher(t *testing.T) {
 					switch {
 					case sel.Sel.Name == "Store" && strings.HasSuffix(selChain(sel.X), ".upstreams"):
 						stores = append(stores, at)
-					case sel.Sel.Name == "SetDynamicAuth":
+					case sel.Sel.Name == "SetDynamicAuth" || sel.Sel.Name == "SetLinkAuth":
 						dynAuth = append(dynAuth, at)
 					case sel.Sel.Name == "sweepUpgrades":
 						sweeps = append(sweeps, at)
@@ -154,7 +154,7 @@ func TestReloadIsTheOnlyPublisher(t *testing.T) {
 		}
 	}
 	only("e.upstreams.Store", stores, 1)
-	only("SetDynamicAuth", dynAuth, 0)
+	only("SetDynamicAuth or SetLinkAuth", dynAuth, 0)
 	only("sweepUpgrades", sweeps, 1)
 	only("reloadMu", reloadMu, 0)
 	if t.Failed() {
@@ -231,6 +231,68 @@ func TestReloadIsTheOnlyPublisher(t *testing.T) {
 	for _, s := range body[store+1 : sweep] {
 		if !isHookIf(s) {
 			t.Fatalf("Reload runs something other than a test hook between its Store and its sweep, at %s", fset.Position(s.Pos()))
+		}
+	}
+}
+
+// TestReloadAppliesLinkAuthFirst pins the order linked deployments Task 11
+// needs: Reload reads the link credentials (LinkChannelAuth) and applies
+// them (TunnelHub.SetLinkAuth) before every other registry read, List and
+// ListPaths included, so a reload that fails at any later read or hook
+// has already closed a revoked or rotated-away link's connection. Each
+// call appears once in Reload.
+func TestReloadAppliesLinkAuthFirst(t *testing.T) {
+	fset := token.NewFileSet()
+	af, err := parser.ParseFile(fset, "edge.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reload *ast.FuncDecl
+	for _, d := range af.Decls {
+		if fd, ok := d.(*ast.FuncDecl); ok && fd.Body != nil && funcName(fd) == "(*Edge).Reload" {
+			reload = fd
+		}
+	}
+	if reload == nil {
+		t.Fatal("no (*Edge).Reload in edge.go")
+	}
+	var linkRead, linkApply []token.Pos
+	type read struct {
+		call string
+		pos  token.Pos
+	}
+	var reads []read
+	ast.Inspect(reload.Body, func(n ast.Node) bool {
+		c, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		switch call := selChain(c.Fun); {
+		case call == "e.reg.LinkChannelAuth":
+			linkRead = append(linkRead, c.Pos())
+		case call == "e.tunnels.SetLinkAuth":
+			linkApply = append(linkApply, c.Pos())
+		case strings.HasPrefix(call, "e.reg."):
+			reads = append(reads, read{call, c.Pos()})
+		}
+		return true
+	})
+	if len(linkRead) != 1 || len(linkApply) != 1 {
+		t.Fatalf("Reload calls e.reg.LinkChannelAuth %d times and e.tunnels.SetLinkAuth %d times, want once each", len(linkRead), len(linkApply))
+	}
+	if linkApply[0] < linkRead[0] {
+		t.Fatalf("SetLinkAuth (%s) comes before the LinkChannelAuth read (%s)", fset.Position(linkApply[0]), fset.Position(linkRead[0]))
+	}
+	saw := map[string]bool{}
+	for _, r := range reads {
+		saw[r.call] = true
+		if r.pos < linkApply[0] {
+			t.Errorf("Reload reads %s (%s) before it applies the link credentials (%s)", r.call, fset.Position(r.pos), fset.Position(linkApply[0]))
+		}
+	}
+	for _, want := range []string{"e.reg.List", "e.reg.ListPaths"} {
+		if !saw[want] {
+			t.Errorf("Reload no longer calls %s; this check would pass vacuously", want)
 		}
 	}
 }

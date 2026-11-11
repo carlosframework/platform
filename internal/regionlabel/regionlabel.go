@@ -102,7 +102,11 @@ type Label struct {
 	Fleet      string // the customer fleet's name
 	Pool       string // the record's or row's pool
 	Everywhere bool   // served by every platform box (the everywhere class)
-	Text       string
+	// Link is the linked deployment's ID for a row served from one
+	// ("link/<id>"): no region of the platform's, so Text is "" and the
+	// console names the deployment itself (linked deployments spec §5.4).
+	Link string
+	Text string
 }
 
 // City is a C23 place after its last " · ": "UK · London" is "London",
@@ -152,8 +156,12 @@ func ForRecord(rec provision.Record, home string, n Names) Label {
 }
 
 // ForRoute labels a registry row that has no record in hand, by the same
-// table, with the row's half of the class rule.
+// table, with the row's half of the class rule. A row placed on a linked
+// deployment is labelled as linked (Link), never as a region code.
 func ForRoute(rt registry.Route, home string, n Names) Label {
+	if id, ok := registry.LinkPlacement(rt.Region); ok {
+		return Label{Code: rt.Region, Link: id}
+	}
 	if _, ok := registry.FleetPlacement(rt.Region); ok {
 		return ForCode(rt.Region, home, n)
 	}

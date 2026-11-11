@@ -810,6 +810,12 @@ func (s *Server) placeAppTarget(ctx context.Context, acct *Account, app, target 
 	if ref := s.demoMutationRefusal(acct, app); ref != nil {
 		return ref.Status, ref.Msg
 	}
+	// A linked app is served from its home deployment: nothing here places
+	// it (LD-C11). The fleet page's Place form names its app in the form,
+	// where no route policy sees it.
+	if ref := s.linkedRefusalFor(acct, app, linkedRefuse); ref != nil {
+		return ref.Status, ref.Msg
+	}
 	if s.cfg.Demo.Fleet != "" && target == "fleet/"+s.cfg.Demo.Fleet {
 		return http.StatusConflict, demoCopy["DEMO-POLICY"]
 	}

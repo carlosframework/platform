@@ -5,7 +5,8 @@ package provision
 // On the hub it mints a forward row for each fleet-placed record whose
 // account owns its fleet, keeps one it cannot judge, and retires one the
 // bucket or the owner rule no longer vouches for. On any other box it
-// retires every forward row it holds. It writes and deletes forward rows
+// retires every forward row it holds. A row placed on a link is never
+// minted over or retired, on any box. It writes and deletes forward rows
 // only, through registry.PutForward and registry.DeleteForward; every other
 // row at a host is left exactly as it is and the host is reported.
 
@@ -150,11 +151,17 @@ func (v forwardView) decide(rec Record, owners map[string]string) (forwardDecisi
 // its reason. On a box that is not the hub, every one. On the hub, a row
 // whose host no kept record names (the record is gone, or no longer fleet
 // placed), and a row whose record's decision is retire or refuse; never a
-// disputed host's row, nor one whose decision is keep or mint.
+// disputed host's row, nor one whose decision is keep or mint. A row placed
+// on a link (registry.LinkPlacement) is never listed, on the hub or off it:
+// it is the serving console's, and only the link's own doors remove it
+// (linked deployments spec §6.2).
 func (v forwardView) retirements(rows []registry.Route, hub bool, owners map[string]string) map[string]string {
 	out := map[string]string{}
 	for _, rt := range rows {
 		if !rt.IsForward() {
+			continue
+		}
+		if _, link := registry.LinkPlacement(rt.Region); link {
 			continue
 		}
 		if !hub {
@@ -284,13 +291,19 @@ func (p *forwardPhase) run() {
 // current. A row of another kind at the host (a hand row, a legacy placed
 // row, another app's row) is never converted, overwritten or deleted: it
 // stays exactly as it is and the host is logged, once per host per pass
-// (spec §4.3 step 4, §4.7; preflight 4.4: a plain line, no throttle).
+// (spec §4.3 step 4, §4.7; preflight 4.4: a plain line, no throttle). A
+// forward row placed on a link is held the same way: the link's, never this
+// pass's (PutForward's disjoint placement classes are the backstop).
 func (p *forwardPhase) mint(rec Record, byHost map[string]registry.Route) {
 	want := forwardRowFor(rec)
 	existing, ok := byHost[rec.Host]
+	linkID, linkHeld := registry.LinkPlacement(existing.Region)
 	switch {
 	case ok && !existing.IsForward():
 		p.held(rec.Host, fmt.Sprintf("kind %q, app %q, account %q", existing.Kind, existing.App, existing.Account))
+		return
+	case ok && linkHeld:
+		p.held(rec.Host, fmt.Sprintf("the forward row of link %s, app %q, account %q", linkID, existing.App, existing.Account))
 		return
 	case ok && forwardCurrent(existing, want):
 		return

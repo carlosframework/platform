@@ -26,6 +26,7 @@ import (
 	"golang.org/x/net/http/httpguts"
 	"golang.org/x/net/http2"
 
+	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/tunnelclient"
 )
 
@@ -113,7 +114,12 @@ type TunnelHub struct {
 	nextGeneration uint64
 	conns          map[string]*tunnelConn
 	// dynamicAuth is the second, registry-backed credential source: channel
-	// "<fleet>/<label>" -> sha256 hex of its bearer token. Guarded by mu
+	// "<fleet>/<label>" -> sha256 hex of its bearer token, and a link's
+	// channel "link:<id>/home" (registry.LinkChannelName) -> the sha256 hex
+	// of its link credential. A name is a link's or a fleet's by
+	// registry.LinkOfChannel, never both: a link name's ':' is outside the
+	// fleet name alphabet. verifyLink answers for link names only and
+	// VerifyDynamic for fleet names only. Guarded by mu
 	// alongside conns since SetDynamicAuth's rotation path (below) touches
 	// both. Static clients keep authenticating by plaintext compare,
 	// unchanged; this is consulted only when a name misses h.clients, which
@@ -129,6 +135,18 @@ type TunnelHub struct {
 	// tunnel's h2 connection is built, just before it publishes the
 	// connection.
 	afterAuth func(name string)
+	// beforeLinkClose is a test seam, nil in production: SetDynamicAuth
+	// calls it with a link channel's name after it has replaced the set
+	// and captured the connection a changed hash closes, just before it
+	// closes that connection.
+	beforeLinkClose func(name string)
+	// linkSeenWritten is a test seam, nil in production: recordLinkSeen
+	// calls it after each connection record it writes.
+	linkSeenWritten func(linkID string, seq uint64, connected bool)
+	// linkSeenMu orders the link connection records (recordLinkSeen): a
+	// connect is written only while its connection is still the live one,
+	// and under this lock no later connection's record can land first.
+	linkSeenMu sync.Mutex
 	// edge is the Edge this hub serves for, set by Edge.EnableTunnels: its
 	// registry of open upgrades is where transportFor reserves (#471 spec
 	// §4.6.2). nil on a hub used without EnableTunnels, which then refuses
@@ -173,6 +191,10 @@ func (h *TunnelHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// that never claimed to be a bearer token compare equal to a configured
 	// one. No "Bearer " prefix is an outright 401, not a token of "".
 	token, hasBearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	// A link's channel name (registry.LinkOfChannel) authenticates only
+	// through verifyLink, against the link's own hash: never as a static
+	// client, and never through VerifyDynamic, the fleet answer.
+	linkID, isLink := registry.LinkOfChannel(name)
 	want, ok := h.clients[name]
 	// Constant-time compare; the name lookup happening first is fine — the
 	// name is not the secret, the token is. A token is bound to exactly one
@@ -180,7 +202,7 @@ func (h *TunnelHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// An empty configured token never authenticates anything: parseTunnelClients
 	// rejects one, and a hub built some other way must not turn a blank config
 	// value into a channel that answers to "Authorization: Bearer ".
-	authOK := name != "" && ok && want != "" && hasBearer &&
+	authOK := name != "" && !isLink && ok && want != "" && hasBearer &&
 		subtle.ConstantTimeCompare([]byte(token), []byte(want)) == 1
 	// Second credential source: a name that misses the static map (every
 	// "<fleet>/<label>" dynamic channel does, since ValidTunnelName-checked
@@ -195,8 +217,13 @@ func (h *TunnelHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// viaDynamic is that branch's other output: which source admitted this
 	// conn decides its ping cadence (pingCadence), and this is the only place
 	// that fact is known.
-	viaDynamic := false
-	if !authOK && name != "" && hasBearer {
+	viaDynamic, viaLink := false, false
+	switch {
+	case authOK || name == "" || !hasBearer:
+	case isLink:
+		_, viaLink = h.verifyLink(name, token)
+		authOK = viaLink
+	default:
 		_, viaDynamic = h.VerifyDynamic(name, token)
 		authOK = viaDynamic
 	}
@@ -266,22 +293,87 @@ func (h *TunnelHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// replacement is closed by SetDynamicAuth's detach pass (or kept on a
 	// rotation, as an already-live channel is), and one after it is
 	// refused here. The refused connection is closed outside the lock.
-	if viaDynamic {
-		if _, still := h.verifyDynamicLocked(name, token); !still {
-			h.mu.Unlock()
-			log.Printf("edge: tunnel %s: credential revoked during registration — closing", name)
-			conn.Close()
-			return
-		}
+	// A link channel's the same way, against its own hash (verifyLinkLocked):
+	// a home that authenticated on a hash a rotation replaced since never
+	// publishes on it.
+	still := true
+	switch {
+	case viaDynamic:
+		_, still = h.verifyDynamicLocked(name, token)
+	case viaLink:
+		_, still = h.verifyLinkLocked(name, token)
+	}
+	if !still {
+		h.mu.Unlock()
+		log.Printf("edge: tunnel %s: credential revoked during registration — closing", name)
+		conn.Close()
+		return
 	}
 	if old := h.conns[name]; old != nil {
 		old.raw.Close() // a re-register replaces the previous channel
 	}
 	h.nextGeneration++
-	h.conns[name] = &tunnelConn{generation: h.nextGeneration, closed: wire.closed, cc: cc, raw: conn, dynamic: viaDynamic, caps: r.Header.Get(tunnelclient.CapsHeader)}
+	tc := &tunnelConn{generation: h.nextGeneration, closed: wire.closed, cc: cc, raw: conn, dynamic: viaDynamic || viaLink, caps: r.Header.Get(tunnelclient.CapsHeader)}
+	h.conns[name] = tc
 	h.mu.Unlock()
 	log.Printf("edge: tunnel %s: connected from %s", name, conn.RemoteAddr())
-	go h.pingLoop(name, cc, conn, viaDynamic)
+	if viaLink {
+		go h.watchLink(name, linkID, tc)
+	}
+	go h.pingLoop(name, cc, conn, viaDynamic || viaLink)
+}
+
+// watchLink keeps the hub's connection record for one link connection tc
+// (registry SetLinkSeen, linked deployments spec §5.4): connected once it
+// is published, and, when it ends however it ends (replaced, closed by a
+// rotation or revocation, its home gone, a failed ping), unregistered if it
+// is still the live one and recorded disconnected. The record's seq is the
+// connection's generation, the hub's per-registration sequence, so the
+// registry ignores the close of a connection a re-register has already
+// replaced. Twice per connection, never per request.
+func (h *TunnelHub) watchLink(name, linkID string, tc *tunnelConn) {
+	h.recordLinkSeen(name, linkID, tc, true)
+	<-tc.closed
+	h.mu.Lock()
+	if h.conns[name] == tc {
+		delete(h.conns, name)
+	}
+	h.mu.Unlock()
+	h.recordLinkSeen(name, linkID, tc, false)
+}
+
+// recordLinkSeen writes tc's connection record through the edge's registry,
+// under linkSeenMu. A connect is written only while tc is still name's live,
+// open connection: a connect that lost the lock to a later registration's
+// would otherwise land after it and store the older seq. A hub with no edge
+// records nothing.
+func (h *TunnelHub) recordLinkSeen(name, linkID string, tc *tunnelConn, connected bool) {
+	e := h.edge
+	if e == nil || e.reg == nil {
+		return
+	}
+	h.linkSeenMu.Lock()
+	defer h.linkSeenMu.Unlock()
+	if connected {
+		h.mu.Lock()
+		live := h.conns[name] == tc
+		h.mu.Unlock()
+		select {
+		case <-tc.closed:
+			live = false
+		default:
+		}
+		if !live {
+			return
+		}
+	}
+	if err := e.reg.SetLinkSeen(linkID, tc.generation, connected, time.Now()); err != nil {
+		log.Printf("edge: tunnel %s: connection record: %v", name, err)
+		return
+	}
+	if h.linkSeenWritten != nil {
+		h.linkSeenWritten(linkID, tc.generation, connected)
+	}
 }
 
 // pingLoop is the edge-side liveness check: a dead ping closes the raw conn
@@ -319,6 +411,12 @@ func (h *TunnelHub) pingLoop(name string, cc *http2.ClientConn, raw net.Conn, dy
 // answer to that question: ServeHTTP's dynamic branch is one caller, and
 // surfaces with no ResponseWriter to 401 with are the others.
 //
+// A link's channel name is never a fleet channel, whatever the set holds for
+// it: VerifyDynamic refuses every name registry.LinkOfChannel accepts, and
+// every name whose first segment holds a ':', which no fleet name can (so a
+// link-shaped name that is not a well-formed one is refused too). A link
+// authenticates through verifyLink only.
+//
 // The "/" requirement is a gate, not a parse convenience: static channel names
 // are ValidTunnelName-checked and never contain "/", so refusing slash-less
 // names here means a static client's plaintext token can never be admitted by
@@ -342,19 +440,51 @@ func (h *TunnelHub) VerifyDynamic(name, token string) (fleet string, ok bool) {
 // as it publishes a dynamic channel's connection.
 func (h *TunnelHub) verifyDynamicLocked(name, token string) (fleet string, ok bool) {
 	fleet, _, hasSlash := strings.Cut(name, "/")
-	if !hasSlash || fleet == "" {
+	if !hasSlash || fleet == "" || strings.Contains(fleet, ":") {
 		return "", false
 	}
-	wantHash, known := h.dynamicAuth[name]
-	if !known || wantHash == "" {
+	if _, isLink := registry.LinkOfChannel(name); isLink {
 		return "", false
 	}
-	sum := sha256.Sum256([]byte(token))
-	gotHash := hex.EncodeToString(sum[:])
-	if subtle.ConstantTimeCompare([]byte(gotHash), []byte(wantHash)) != 1 {
+	if !h.tokenMatchesLocked(name, token) {
 		return "", false
 	}
 	return fleet, true
+}
+
+// tokenMatchesLocked reports whether the sha256 hex of token is name's hash
+// in dynamicAuth, compared in constant time; a name with no hash, or an
+// empty one, matches nothing. h.mu must be held.
+func (h *TunnelHub) tokenMatchesLocked(name, token string) bool {
+	wantHash, known := h.dynamicAuth[name]
+	if !known || wantHash == "" {
+		return false
+	}
+	sum := sha256.Sum256([]byte(token))
+	gotHash := hex.EncodeToString(sum[:])
+	return subtle.ConstantTimeCompare([]byte(gotHash), []byte(wantHash)) == 1
+}
+
+// verifyLink reports whether (name, token) authenticates as a link's channel
+// (linked deployments spec §6.2), and which link: name must be a well-formed
+// link channel name (registry.LinkOfChannel) and the sha256 hex of token its
+// hash in the set SetDynamicAuth maintains (the registry's LinkChannelAuth,
+// merged by Reload). Every fleet name is refused. ServeHTTP is its caller.
+func (h *TunnelHub) verifyLink(name, token string) (linkID string, ok bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.verifyLinkLocked(name, token)
+}
+
+// verifyLinkLocked is verifyLink's answer against the current dynamicAuth.
+// h.mu must be held: ServeHTTP calls it again, under the lock, as it
+// publishes a link channel's connection.
+func (h *TunnelHub) verifyLinkLocked(name, token string) (linkID string, ok bool) {
+	linkID, isLink := registry.LinkOfChannel(name)
+	if !isLink || !h.tokenMatchesLocked(name, token) {
+		return "", false
+	}
+	return linkID, true
 }
 
 // SetDynamicAuth replaces the entire registry-backed credential set —
@@ -388,15 +518,84 @@ func (h *TunnelHub) verifyDynamicLocked(name, token string) (fleet string, ok bo
 //     off now" — it is "this box's credential changed." A caller that wants
 //     rotation to also force an immediate reconnect must close explicitly
 //     (CloseChannel) rather than relying on SetDynamicAuth to do it.
+//
+// A link's channel (registry.LinkOfChannel) is the exception to the second
+// rule (linked deployments spec §5.3, `carlos link rotate`: "the old key no
+// longer works"): when its hash changes, the connection live at the moment
+// of the swap, the one that authenticated on the old hash, is closed. It is
+// captured under the same lock as the swap and closed as that connection,
+// not by name, so a home that redials with the new token in the gap keeps
+// its fresh connection. A link that leaves the set is closed the same way.
 func (h *TunnelHub) SetDynamicAuth(auth map[string]string) {
+	h.swapAuth(func(map[string]string) map[string]string { return auth })
+}
+
+// SetLinkAuth replaces only the link half of the credential set with links
+// (link channel name -> sha256 hex, the registry's LinkChannelAuth) and
+// keeps every fleet entry as it is. Link connections whose hash changed or
+// went are closed as SetDynamicAuth closes them; no fleet channel is
+// touched. Reload calls it as soon as it has read the link credentials,
+// ahead of every other read, so a link's revocation or rotation does not
+// wait on the rest of the reload succeeding (Task 11's hub simulation: a
+// reload that failed after that read used to leave a revoked home
+// connected, and served, until the next reload that completed). A name in
+// links that is not a well-formed link channel name is ignored.
+func (h *TunnelHub) SetLinkAuth(links map[string]string) {
+	h.swapAuth(func(old map[string]string) map[string]string {
+		next := make(map[string]string, len(old)+len(links))
+		for name, hash := range old {
+			if _, isLink := registry.LinkOfChannel(name); !isLink {
+				next[name] = hash
+			}
+		}
+		for name, hash := range links {
+			if _, isLink := registry.LinkOfChannel(name); isLink {
+				next[name] = hash
+			}
+		}
+		return next
+	})
+}
+
+// swapAuth replaces the credential set with next(old), under h.mu, and
+// then closes what the replacement revoked: each fleet name that left the
+// set (CloseChannel), and each link connection live at the swap whose hash
+// changed or went (closeConn on that connection).
+func (h *TunnelHub) swapAuth(next func(old map[string]string) map[string]string) {
+	type captured struct {
+		name string
+		tc   *tunnelConn
+	}
+	var links []captured
 	h.mu.Lock()
 	old := h.dynamicAuth
+	auth := next(old)
 	h.dynamicAuth = auth
+	for name, oldHash := range old {
+		if _, isLink := registry.LinkOfChannel(name); !isLink {
+			continue
+		}
+		if newHash, kept := auth[name]; kept && newHash == oldHash {
+			continue
+		}
+		if tc := h.conns[name]; tc != nil {
+			links = append(links, captured{name, tc})
+		}
+	}
 	h.mu.Unlock()
 	for name := range old {
+		if _, isLink := registry.LinkOfChannel(name); isLink {
+			continue
+		}
 		if _, stillAuthorized := auth[name]; !stillAuthorized {
 			h.CloseChannel(name)
 		}
+	}
+	for _, c := range links {
+		if h.beforeLinkClose != nil {
+			h.beforeLinkClose(c.name)
+		}
+		h.closeConn(c.name, c.tc)
 	}
 }
 
@@ -414,9 +613,15 @@ func (h *TunnelHub) CloseChannel(name string) {
 	if cur == nil {
 		return
 	}
-	cur.raw.Close()
+	h.closeConn(name, cur)
+}
+
+// closeConn closes the connection tc and unregisters it from name only if it
+// is still the one registered there.
+func (h *TunnelHub) closeConn(name string, tc *tunnelConn) {
+	tc.raw.Close()
 	h.mu.Lock()
-	if c := h.conns[name]; c != nil && c.raw == cur.raw {
+	if c := h.conns[name]; c != nil && c.raw == tc.raw {
 		delete(h.conns, name)
 	}
 	h.mu.Unlock()
@@ -432,6 +637,22 @@ func (h *TunnelHub) channel(name string) *tunnelConn {
 	return h.conns[name]
 }
 
+// linkLive reports whether name has a live connection whose wire has not
+// ended: linkProxy's test for a dark link, so a home that has just gone
+// away gets the offline page rather than a failed dial.
+func (h *TunnelHub) linkLive(name string) bool {
+	tc := h.channel(name)
+	if tc == nil {
+		return false
+	}
+	select {
+	case <-tc.closed:
+		return false
+	default:
+		return true
+	}
+}
+
 // State reports "connected" or "". The heartbeat's tunnel-state field comes
 // from the host-side dial loop, not from here; today this is test-consumed
 // only — no production caller reads it.
@@ -443,17 +664,25 @@ func (h *TunnelHub) State(name string) string {
 }
 
 // ConnectedOfFleet returns every currently-connected channel name belonging
-// to fleet — the "<fleet>/<label>" names whose prefix matches — sorted. This
+// to fleet — the "<fleet>/<label>" names whose prefix matches — sorted. A
+// link's channel belongs to no fleet: it is never returned, and a fleet
+// argument holding a ':' (no fleet name can) returns nothing. This
 // is what makes the edge's fleet-route fallback (edge.go's fleetProxy)
 // deterministic: "any connected box of this fleet" always picks the same one
 // for a given live set, first entry, rather than whatever order Go's map
 // iteration happens to produce.
 func (h *TunnelHub) ConnectedOfFleet(fleet string) []string {
+	if fleet == "" || strings.Contains(fleet, ":") {
+		return nil
+	}
 	prefix := fleet + "/"
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	var out []string
 	for name := range h.conns {
+		if _, isLink := registry.LinkOfChannel(name); isLink {
+			continue
+		}
 		if strings.HasPrefix(name, prefix) {
 			out = append(out, name)
 		}

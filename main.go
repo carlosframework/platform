@@ -144,6 +144,8 @@ Your deployment — stand up and administer boxes, routes and accounts
                    detach-box | ls — box tokens print exactly once, at mint
                    or rotate, and a compromised box needs detach-box, not
                    rotate-token
+  link            `+linkUsageWrapped()+`
+  links           `+copyLinksUsageLine+`
   services        credentials a SERVER holds, not a person: create | ls |
                    rotate | revoke, owner-only and closed to service
                    credentials themselves — secrets print exactly once, and

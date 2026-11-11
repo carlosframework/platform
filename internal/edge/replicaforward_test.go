@@ -187,7 +187,7 @@ func TestReplicaAliasesPreserveSetAuthority(t *testing.T) {
 	}
 	// The same verdict also controls edges-file and alias-parent consumers.
 	rows, _ := e.reg.List()
-	verdict := FleetArmVerdict(rows, map[string]string{"pi": source.Account}, true, true)
+	verdict := FleetArmVerdict(rows, ForwardOwners{Fleets: map[string]string{"pi": source.Account}}, true, true)
 	for _, host := range []string{source.Host, platform.Host, forward.Host} {
 		if verdict.Served[host].Account != source.Account {
 			t.Fatalf("verdict lost %s", host)
@@ -331,7 +331,7 @@ func TestReplicaStructuralRefusal(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			bad := rt
 			tc.mutate(&bad)
-			verdict := FleetArmVerdict([]registry.Route{bad}, map[string]string{"pi": rt.Account}, true, true)
+			verdict := FleetArmVerdict([]registry.Route{bad}, ForwardOwners{Fleets: map[string]string{"pi": rt.Account}}, true, true)
 			reason, refused := verdict.Refused[bad.Host]
 			if !refused || reason == "" || reason == replicaUnavailable || len(verdict.Arm) != 0 || len(verdict.Served) != 0 {
 				t.Fatalf("structural refusal misreported as health: %+v", verdict)

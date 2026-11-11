@@ -92,6 +92,11 @@ func (s *Server) settleApp(ctx context.Context, accountID int64, sqid, app strin
 	if life.DemoID != "" {
 		return nil
 	} // Demo retirement never infers restoration from absence.
+	if life.LinkID != "" {
+		// A linked app (spec §6.0) has no bucket life to settle: it leaves
+		// only by unpublish or unlink, whatever a marker says.
+		return nil
+	}
 	tomb, err := release.ReadAppTombstone(ctx, s.cfg.Releases, sqid, app)
 	if err != nil {
 		return err

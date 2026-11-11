@@ -68,10 +68,11 @@ type accountFleetCard struct {
 	Apps      int
 }
 
-// assembleAccountFleet builds the tab's two halves: the shared platform
-// fleet from status/fleet.json, and the account's own fleets from the
-// registry. warn carries the FIRST read that failed, for a flash banner —
-// every failure degrades its own section to empty and nothing else.
+// assembleAccountFleet builds the tab's sections: the shared platform
+// fleet from status/fleet.json, the account's own fleets from the
+// registry, and its linked deployments (accountLinks). warn carries the
+// FIRST read that failed, for a flash banner — every failure degrades its
+// own section to empty and nothing else.
 //
 // fleetsKnown is the fleets index's twin of sharedFleetCard.PlacementKnown,
 // and exists for the identical reason: a nil slice is the SAME value for
@@ -79,8 +80,17 @@ type accountFleetCard struct {
 // failed", and the first of those is a positive claim ("No fleets of your
 // own yet") that a failed registry read has not earned. False means the
 // section renders "unknown", never "none".
-func (s *Server) assembleAccountFleet(ctx context.Context, acct *Account) (card *sharedFleetCard, fleets []accountFleetCard, fleetsKnown bool, warn string) {
+func (s *Server) assembleAccountFleet(ctx context.Context, acct *Account) (card *sharedFleetCard, fleets []accountFleetCard, fleetsKnown bool, links accountLinksView, warn string) {
 	card = &sharedFleetCard{Title: "Shared fleet"}
+
+	// Linked deployments first: their apps are served from a home, not
+	// from the shared fleet, so the placement split below leaves them out.
+	links = s.accountLinks(acct)
+	defer func() {
+		if warn == "" {
+			warn = links.Warn
+		}
+	}()
 
 	// A console with no deployment bucket configured has no aggregate to
 	// read at all — that is the empty card, not an error.
@@ -116,15 +126,17 @@ func (s *Server) assembleAccountFleet(ctx context.Context, acct *Account) (card 
 		if warn == "" {
 			warn = "Could not reach the fleet registry."
 		}
-		return card, nil, false, warn
+		return card, nil, false, links, warn
 	}
 
 	// The placement split. A route whose Region parses as a fleet placement
 	// runs on that fleet; everything else — "" and any future residency code
 	// FleetPlacement declines — runs on the shared fleet, which is exactly
-	// the fallback the platform itself applies. Counted by distinct APP, not
-	// by route, because "3 of your apps run here" is the sentence a tenant
-	// can act on; a host count is noise on this page.
+	// the fallback the platform itself applies. A row placed on a linked
+	// deployment ("link/<id>") runs at its home, so it is neither: it is not
+	// counted here. Counted by distinct APP, not by route, because "3 of
+	// your apps run here" is the sentence a tenant can act on; a host count
+	// is noise on this page.
 	//
 	// rt.Account is compared strictly, the same test loadFleetPage and
 	// overview.go make: an unstamped row is not this account's to claim on a
@@ -139,6 +151,9 @@ func (s *Server) assembleAccountFleet(ctx context.Context, acct *Account) (card 
 		platformApps := map[string]bool{}
 		for _, rt := range routes {
 			if rt.Account != acct.Sqid {
+				continue
+			}
+			if _, linked := registry.LinkPlacement(rt.Region); linked {
 				continue
 			}
 			if _, placed := registry.FleetPlacement(rt.Region); !placed {
@@ -157,7 +172,7 @@ func (s *Server) assembleAccountFleet(ctx context.Context, acct *Account) (card 
 			known = false
 		} else {
 			for _, app := range apps {
-				if platformApps[app] {
+				if platformApps[app] || links.linkedApps[app] {
 					continue
 				}
 				recs, err := s.pageRecords(ctx, acct.Sqid, app)
@@ -191,7 +206,7 @@ func (s *Server) assembleAccountFleet(ctx context.Context, acct *Account) (card 
 		if warn == "" {
 			warn = "Could not list your fleets."
 		}
-		return card, nil, false, warn
+		return card, nil, false, links, warn
 	}
 	for i := range rows {
 		// Fleet names are one flat, cross-account namespace (fleets.go's
@@ -218,7 +233,7 @@ func (s *Server) assembleAccountFleet(ctx context.Context, acct *Account) (card 
 		}
 		fleets = append(fleets, c)
 	}
-	return card, fleets, true, warn
+	return card, fleets, true, links, warn
 }
 
 // handleAccountFleetTab serves GET /a/{sqid}/fleet. Membership in the
@@ -232,10 +247,13 @@ func (s *Server) handleAccountFleetTab(w http.ResponseWriter, r *http.Request) {
 	p := s.accountPage(w, r, addr, raw, acct, role)
 	p.Title = "Fleet"
 	p.ActiveNav = "fleet"
-	shared, own, ownKnown, warn := s.assembleAccountFleet(r.Context(), acct)
+	shared, own, ownKnown, links, warn := s.assembleAccountFleet(r.Context(), acct)
 	p.SharedFleet = shared
 	p.AccountFleets = own
 	p.FleetsKnown = ownKnown
+	p.LinkedDeployments = links.Cards
+	p.LinkedDeploymentsKnown = links.Known
+	p.LinkSection = s.linkSection()
 	if warn != "" && p.FlashErr == "" {
 		p.FlashErr = warn
 	}

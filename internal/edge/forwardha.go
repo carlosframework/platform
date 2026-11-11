@@ -179,7 +179,7 @@ var errForwardDialQueued = errors.New("waited out the deadline behind another di
 // dialled or noted. Otherwise the request is forwarded, the activator is told
 // how it went, and it is answered unless the box was not in view.
 func (e *Edge) frontForwardHA(w http.ResponseWriter, r *http.Request, host string, up upstream, hopped, isDoor bool) bool {
-	if hopped || isDoor || hopVerified(r.Context()) || fromTunnel(r.Context()) {
+	if hopped || isDoor || hopVerified(r.Context()) || fromTunnel(r.Context()) || linkedRequest(r.Context()) {
 		return false
 	}
 	if !up.route.HA || !up.hibernating || up.regional != regionalNone {

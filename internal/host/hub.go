@@ -21,16 +21,22 @@ func hubArmed(getenv func(string) string) bool { return edge.HubArmed(getenv) }
 
 // fleetArmInputs reads what edge.FleetArmVerdict judges a listing by,
 // besides the listing: this box's fleets table (fleet name to owning
-// account), read only where the edge reads it (tunnels on), and the hub and
-// tunnels tests from the environment the edge reads. It decides nothing.
-func fleetArmInputs(reg *registry.Registry, getenv func(string) string) (owners map[string]string, hub, tunnels bool, err error) {
+// account) and its active links (link ID to owning account, linked
+// deployments spec §6.2), read only where the edge reads them (tunnels on),
+// and the hub and tunnels tests from the environment the edge reads. It
+// decides nothing.
+func fleetArmInputs(reg *registry.Registry, getenv func(string) string) (owners edge.ForwardOwners, hub, tunnels bool, err error) {
 	tunnels, hub = edge.TunnelsArmed(getenv), edge.HubArmed(getenv)
 	if !tunnels {
-		return nil, false, false, nil
+		return edge.ForwardOwners{}, false, false, nil
 	}
-	owners, err = hubFleetOwners(reg)()
+	owners.Fleets, err = hubFleetOwners(reg)()
 	if err != nil {
-		return nil, false, false, err
+		return edge.ForwardOwners{}, false, false, err
+	}
+	owners.Links, err = reg.LinkOwners()
+	if err != nil {
+		return edge.ForwardOwners{}, false, false, fmt.Errorf("list links: %w", err)
 	}
 	return owners, hub, true, nil
 }

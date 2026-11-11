@@ -325,6 +325,7 @@ var jobLabels = map[string]string{
 	"StartEgressReport":             "Outbound transfer report",
 	"FleetRelabel":                  "Fleet box placement",
 	"ManagedFleets":                 "Managed fleet provisioning", // COPY
+	"LinkSync":                      copyLinkJobLabel,
 }
 
 // The job status words (OPS-80 to OPS-82).

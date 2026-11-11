@@ -18,6 +18,7 @@
 package gate
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/http"
@@ -176,7 +177,8 @@ func (g *Gate) login(w http.ResponseWriter, r *http.Request, host, hash string) 
 // present one must match, and "null" (a sandboxed frame, a file:// page)
 // never does. The comparison is against r.Host, not the route's host: an
 // alias posts from its own name, and the route's primary is a different
-// string.
+// string. A request carrying a public host (WithPublicHost) is compared
+// against that instead.
 func sameOrigin(r *http.Request) bool {
 	o := r.Header.Get("Origin")
 	if o == "" {
@@ -186,7 +188,34 @@ func sameOrigin(r *http.Request) bool {
 	if err != nil || u.Host == "" {
 		return false
 	}
-	return strings.EqualFold(hostOnly(u.Host), hostOnly(r.Host))
+	host := r.Host
+	if public, ok := r.Context().Value(publicHostKey{}).(string); ok && public != "" {
+		host = public
+	}
+	return strings.EqualFold(hostOnly(u.Host), hostOnly(host))
+}
+
+type publicHostKey struct{}
+
+// WithPublicHost marks ctx's request as one the visitor sent to host, not
+// to the request's own Host. The edge sets it for a request a linked
+// deployment's hub delivered (linked deployments spec §6.3): the edge
+// routes it under the home's hostname, while the visitor's browser posts
+// the login form from the public one, so the Origin check compares against
+// host.
+func WithPublicHost(ctx context.Context, host string) context.Context {
+	return context.WithValue(ctx, publicHostKey{}, host)
+}
+
+type clientAddrKey struct{}
+
+// WithClientAddr marks ctx's request as one from the visitor at addr,
+// whatever its RemoteAddr says, for the attempt limiter. The edge sets it
+// only for a request a linked deployment's hub delivered (linked
+// deployments spec §6.2), whose RemoteAddr is the tunnel's, shared by every
+// visitor: addr is the client address the hub observed.
+func WithClientAddr(ctx context.Context, addr string) context.Context {
+	return context.WithValue(ctx, clientAddrKey{}, addr)
 }
 
 // hostOnly drops the port, if there is one, so :443 and an implicit 443
@@ -226,8 +255,12 @@ func SafeNext(next string) string {
 
 // clientKey is the remote address without its port. A backhauled request's
 // address is the sibling edge's, which folds every hop from that edge into
-// one bucket — stricter, never looser, and named in the spec (§4.2).
+// one bucket — stricter, never looser, and named in the spec (§4.2). A
+// request carrying a visitor address (WithClientAddr) is keyed on that.
 func clientKey(r *http.Request) string {
+	if addr, ok := r.Context().Value(clientAddrKey{}).(string); ok && addr != "" {
+		return addr
+	}
 	if h, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
 		return h
 	}

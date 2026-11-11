@@ -33,14 +33,20 @@ import (
 	"github.com/carlosframework/platform/internal/svcrole"
 )
 
-// PrincipalKind separates the two things a bearer token can be. It is a typed
+// PrincipalKind separates the things a bearer token can be. It is a typed
 // constant rather than a string compare at each call site so that "is this a
 // person?" cannot be written two subtly different ways in two files.
+//
+// PrincipalLink is a linked deployment's credential (links_store.go). It
+// carries no person's authority and no role: every existing gate refuses it
+// as if no bearer had been sent (cliGateRefused, serviceBinding,
+// sourceAdmission), and only the link doors admit it.
 type PrincipalKind int
 
 const (
 	PrincipalUser PrincipalKind = iota
 	PrincipalService
+	PrincipalLink
 )
 
 // Principal is one resolved caller.
@@ -75,6 +81,9 @@ type Principal struct {
 	// and never empty for a team principal: CLIPrincipal refuses a team
 	// row whose scope is empty or not canonical.
 	Scope string
+	// LinkID is a link principal's link (AccountID is its account). ""
+	// for every other kind.
+	LinkID string
 }
 
 // ErrServiceNameTaken is returned by NewServicePrincipal when the account
@@ -194,6 +203,17 @@ FROM cli_tokens WHERE token_hash = ?`, hash).
 		}
 		p = Principal{Kind: PrincipalService, Address: addr, AccountID: accountID, App: app, Role: r, Name: name, Rungs: scope,
 			CredentialID: credID, Commands: granted, Scope: teamScope}
+	case cliKindLink:
+		// A link credential is its link's current credential or nothing:
+		// the links row must be live, in the same account, and hold this
+		// hash (a rotated-away token is revoked as well, belt and braces).
+		// A row carrying an app, a role or any scope column is not one
+		// this console wrote. No Address: it speaks for no person.
+		if accountID == 0 || app != "" || role != "" || rungs != "" || commands != "" || teamScope != "" ||
+			!s.linkPrincipalLive(hash, accountID, name) {
+			return Principal{}, false
+		}
+		p = Principal{Kind: PrincipalLink, AccountID: accountID, LinkID: name}
 	default:
 		return Principal{}, false
 	}
@@ -531,8 +551,10 @@ func (s *Store) RevokeAccountToken(accountID int64, id string, now time.Time) er
 	if accountID == 0 {
 		return ErrNoServicePrincipal
 	}
+	// A link credential is bound to an account too, and is excluded: only
+	// rotate and unlink end one, because only they also end its channel.
 	res, err := s.db.Exec(`UPDATE cli_tokens SET revoked_at = ?
-WHERE token_hash = ? AND account_id = ? AND revoked_at = 0`, now.Unix(), id, accountID)
+WHERE token_hash = ? AND account_id = ? AND revoked_at = 0 AND kind != ?`, now.Unix(), id, accountID, cliKindLink)
 	if err != nil {
 		return err
 	}
@@ -570,7 +592,13 @@ WHERE token_hash = ? AND account_id = ? AND revoked_at = 0`, now.Unix(), id, acc
 // The account id rather than the sqid because this string is never shown to
 // anyone — it is a map key, and the id is what the resolver already has on
 // the Principal without a further lookup.
+//
+// A LINK keys on its link ID: one budget per linked deployment, kept across
+// a rotation, and never the account's or its approver's.
 func principalKey(p Principal) string {
+	if p.Kind == PrincipalLink {
+		return "link:" + p.LinkID
+	}
 	if p.Kind == PrincipalUser {
 		return p.Address
 	}

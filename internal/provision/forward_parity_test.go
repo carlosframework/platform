@@ -82,7 +82,7 @@ func TestForwardPhaseMintsOnlyRowsTheHubEdgeServes(t *testing.T) {
 			minted[rt.Host] = rt
 		}
 	}
-	verdict := edge.FleetArmVerdict(rows, owners, true, true)
+	verdict := edge.FleetArmVerdict(rows, edge.ForwardOwners{Fleets: owners}, true, true)
 	for host, why := range verdict.Refused {
 		if _, ok := minted[host]; ok {
 			t.Errorf("the phase minted %s and the hub's edge refuses it: %s", host, why)
@@ -106,7 +106,7 @@ func TestForwardPhaseMintsOnlyRowsTheHubEdgeServes(t *testing.T) {
 		// What the edge says of the row this record would give.
 		would := registry.Route{Host: host, Kind: registry.KindForward, App: "shop", Account: c.acct,
 			Region: c.region, Channel: "stable", Status: "ready", Provisioned: true}
-		ok, why := edge.FleetServeEligible(would, true, owners)
+		ok, why := edge.FleetServeEligible(would, true, edge.ForwardOwners{Fleets: owners})
 		if ok != isMinted {
 			t.Errorf("%s (account %s, %s): minted %v, the edge eligible %v (%s)", host, c.acct, c.region, isMinted, ok, why)
 		}

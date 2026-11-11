@@ -34,17 +34,19 @@ type AppLife struct {
 	PurgeFor     int64 // the marker deleted_at purge_after was computed from
 	ControlPlane bool
 	Lifetime     string // the row's lifetime id; equal values mean the same app lifetime
+	// LinkID is a linked app's link (spec §6.0), "" for any other app.
+	LinkID string
 }
 
 func (l *AppLife) Temporary() bool { return l.ExpiresAt > 0 }
 func (l *AppLife) Trashed() bool   { return l.DeletedAt != 0 }
 
-const appLifeCols = `account_id, app, created_at, deleted_at, expires_at, restoring, purge_after, purge_for, control_plane, lifetime, demo_id`
+const appLifeCols = `account_id, app, created_at, deleted_at, expires_at, restoring, purge_after, purge_for, control_plane, lifetime, demo_id, linked_link_id`
 
 func scanAppLife(sc interface{ Scan(...any) error }) (AppLife, error) {
 	var l AppLife
 	err := sc.Scan(&l.AccountID, &l.App, &l.CreatedAt, &l.DeletedAt, &l.ExpiresAt, &l.Restoring,
-		&l.PurgeAfter, &l.PurgeFor, &l.ControlPlane, &l.Lifetime, &l.DemoID)
+		&l.PurgeAfter, &l.PurgeFor, &l.ControlPlane, &l.Lifetime, &l.DemoID, &l.LinkID)
 	return l, err
 }
 
@@ -130,7 +132,7 @@ func (s *Store) changed(query string, args ...any) (bool, error) {
 func (s *Store) claimRawExpireAppRow(accountID int64, app string, deletedAt time.Time) (bool, error) {
 	at := deletedAt.Unix()
 	return s.changed(`UPDATE apps SET deleted_at = ?, purge_for = ?, purge_after = CASE WHEN demo_id != '' THEN ? ELSE ? END
-WHERE account_id = ? AND app = ? AND expires_at > 0 AND deleted_at = 0`,
+WHERE account_id = ? AND app = ? AND expires_at > 0 AND deleted_at = 0 AND linked_link_id = ''`,
 		at, at, at, at+temporaryCooloffSeconds, accountID, app)
 }
 

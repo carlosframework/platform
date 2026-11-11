@@ -35,7 +35,7 @@ func TestTopLevelWordsUnchanged(t *testing.T) {
 		"relay", "email", "logs", "errors", "availability", "geo", "explain",
 		"analytics", "protection", "channels", "pipeline", "skills",
 		"releases", "rollback", "ledger", "auth", "config", "accounts",
-		"billing", "apps", "fleets", "services", "env", "secrets",
+		"billing", "apps", "link", "links", "fleets", "services", "env", "secrets",
 		"release-keygen", "proof", "ops", "system", "move", "status", "agent",
 		"bootstrap", "adopt", "instance-control", "instance-exec",
 		"instance-exit", "instance-stop", "instance-probe", "vet", "update",

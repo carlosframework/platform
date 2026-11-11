@@ -39,6 +39,11 @@
           "blurb": "Configure the registrar, branded nameservers and prices for domain purchases."
         },
         {
+          "slug": "linked-deployments",
+          "label": "Linked deployments",
+          "blurb": "Publish an app from your home deployment through your Carloku account, and what Carloku can and can't reach."
+        },
+        {
           "slug": "rate-limits",
           "label": "Rate limits",
           "blurb": "Stop one visitor taking over an instance, set limits per instance, and roll them out safely."

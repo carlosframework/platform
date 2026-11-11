@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/carlosframework/platform/internal/demo"
@@ -133,10 +134,24 @@ func TestRouteDeclsMatchRegistrations(t *testing.T) {
 			t.Fatalf("%s: %v", tc.name, err)
 		}
 		var got []string
+		linkDoors := 0
 		for _, e := range s.claimEntries.snapshot() {
 			if e.Kind == "route" {
 				got = append(got, e.Pattern)
+				// A kindLink door is registered behind linkRoute, its one
+				// gate, and no other route is.
+				behindLinkRoute := strings.Contains(e.Handler, ".linkRoute.")
+				if linkDoorPatterns()[e.Pattern] != behindLinkRoute {
+					t.Errorf("%s: %s is registered with handler %s; kindLink doors, and only they, go through linkRoute",
+						tc.name, e.Pattern, e.Handler)
+				}
+				if behindLinkRoute {
+					linkDoors++
+				}
 			}
+		}
+		if linkDoors != len(linkDoorPatterns()) {
+			t.Errorf("%s: %d routes registered behind linkRoute, want the %d kindLink doors", tc.name, linkDoors, len(linkDoorPatterns()))
 		}
 		cfgs = append(cfgs, s.cfg)
 		registered = append(registered, got)

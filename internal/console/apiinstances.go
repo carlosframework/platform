@@ -421,12 +421,14 @@ func (s *Server) instanceHealth(ctx context.Context, recs []provision.Record) (h
 	}
 	if fleets, err := reg.ListFleets(); err != nil {
 		log.Printf("console: api instances health: registry fleets: %v", err)
+	} else if links, err := reg.LinkOwners(); err != nil {
+		log.Printf("console: api instances health: registry links: %v", err)
 	} else {
 		owners := make(map[string]string, len(fleets))
 		for _, f := range fleets {
 			owners[f.Name] = f.Account
 		}
-		held = &hubRouting{rows: byHost, served: edge.FleetArmVerdict(routes, owners, true, true).Served}
+		held = &hubRouting{rows: byHost, served: edge.FleetArmVerdict(routes, edge.ForwardOwners{Fleets: owners, Links: links}, true, true).Served}
 	}
 	// routeFor is the join reduced to the routes that ANSWER for these
 	// records, built once and used by both loops so the two can never drift.

@@ -278,7 +278,9 @@ type Edge struct {
 	// ACL is derived from, refreshed on the SAME pass that feeds the hub's
 	// dynamic auth table (Reload, below) so a box's credentials and its
 	// tenancy can never come from two different reads of the registry.
-	// Atomic: written by Reload while requests are being served.
+	// Atomic: written by Reload while requests are being served. Fleet
+	// owners only: a link's ID is never a fleet here, so no link credential
+	// can resolve to a tenancy at the door.
 	fleetAccounts atomic.Pointer[map[string]string]
 	// cache, when non-nil, answers cacheable GET/HEAD requests without ever
 	// invoking the hibernation activator or the backend — the mitigation
@@ -458,7 +460,9 @@ type Edge struct {
 	open openUpgrades
 	// reloadMu makes Reloads run one at a time (#471 spec §4.6.1): Reload
 	// takes it first and holds it to return, through its registry reads,
-	// the build, SetDynamicAuth, the swap and the sweep of open upgrades.
+	// SetLinkAuth (the link credentials, applied as soon as they are read,
+	// before every other read), the build, SetDynamicAuth, the swap and the
+	// sweep of open upgrades.
 	// So maps are published in the order their registry reads were made.
 	// It is the outermost lock: request serving and upgrade admission never
 	// take it, and nothing holding openUpgrades.mu or TunnelHub.mu waits
@@ -481,8 +485,11 @@ type Edge struct {
 // 18). Edge.hooks is nil in production, so none runs. Each Reload numbers
 // itself and passes its id. enter runs before Reload takes reloadMu;
 // afterRead after its last registry read, and an error from it is returned
-// as the Reload's, before anything is applied; beforePublish just before
-// the swap, and an error from it is returned before the swap; afterPublish
+// as the Reload's, before anything else is applied (the link credentials
+// already are: SetLinkAuth runs at the top of Reload, before every other
+// read, so a revocation never waits on the rest); beforePublish just
+// before the swap, and an error from it is returned before the swap (by
+// then SetDynamicAuth has run too); afterPublish
 // after the swap and afterSweep after the sweep. Errors from enter,
 // afterPublish and afterSweep are ignored: nothing may come between a
 // swap and its sweep. Watch calls beforeRecord and afterRecord around
@@ -607,9 +614,14 @@ type upstream struct {
 	// key the gate logs under.
 	regional    regionalMode
 	regionalKey string
+	// localBackend marks an entry whose backend is on this box: a Unix
+	// socket (ArmSocket) or an instance the activator starts here. Set by
+	// Reload; never set on an entry served through a tunnel. The only entries
+	// a link pin may select (selectUpstream).
+	localBackend bool
 	// tenancy is what this host is served under when it goes through a
 	// tunnel (upgrades.go): set by Reload for ArmForward, ArmFleet,
-	// ArmReplica and ArmTunnel, zero for every other arm, copied by the alias folds with
+	// ArmReplica, ArmLink and ArmTunnel, zero for every other arm, copied by the alias folds with
 	// the rest of the entry. An open upgrade stays only while the current
 	// map still serves its host with the tenancy it was admitted under.
 	tenancy tenancy
@@ -700,10 +712,20 @@ func (e *Edge) EnableCache(cache *Cache) {
 // It also gives the hub this edge (hub.edge), whose registry of open
 // upgrades the hub's transport reserves in (#471 spec §4.6.2): a hub never
 // passed to EnableTunnels refuses every upgrade.
+//
+// Enabling a hub also marks every link disconnected in the registry
+// (ResetLinkSeen, linked deployments spec §5.4): no link connection
+// outlives the process that held it, and this hub records its own from here
+// (TunnelHub.watchLink).
 func (e *Edge) EnableTunnels(hub *TunnelHub) {
 	e.tunnels = hub
 	if hub != nil {
 		hub.edge = e
+		if e.reg != nil {
+			if err := e.reg.ResetLinkSeen(); err != nil {
+				log.Printf("edge: reset link connection records: %v", err)
+			}
+		}
 	}
 	e.armStoreDoor()
 }
@@ -919,6 +941,22 @@ func (e *Edge) Reload() error {
 	e.reloadMu.Lock()
 	defer e.reloadMu.Unlock()
 	e.loadDemoMoved()
+	// Link credentials first, and applied at once (SetLinkAuth): a link's
+	// revocation or rotation (linked deployments spec §5.3, §6.2) closes
+	// the home connection on the old hash and refuses it as soon as this
+	// read succeeds, never behind the rest of the reload, whose later
+	// failure would otherwise keep it connected and served until a reload
+	// completes. Admitting a new hash early is harmless: a connection
+	// carries only what the map, published below, routes to it. The same
+	// read is merged into the whole set further down.
+	var linkAuth map[string]string
+	if e.tunnels != nil {
+		var err error
+		if linkAuth, err = e.reg.LinkChannelAuth(); err != nil {
+			return err
+		}
+		e.tunnels.SetLinkAuth(linkAuth)
+	}
 	routes, err := e.reg.List()
 	if err != nil {
 		return err
@@ -959,8 +997,15 @@ func (e *Edge) Reload() error {
 	//
 	// hub is the one hub test (HubArmed, shared with the agent's bindings
 	// pass and the edges-file writer) on a box whose tunnels are enabled.
-	var fleetAuth map[string]string
-	var owners map[string]string
+	//
+	// Links (linked deployments spec §6.2) ride the same pass: each active
+	// link's channel hash (LinkChannelAuth, read and applied at the top of
+	// the reload) is merged into the set the hub authenticates by, so the
+	// swap below keeps it, and its owner (LinkOwners) is what the verdict
+	// judges a link-placed forward row by. Link owners never enter the door's
+	// fleet snapshot.
+	var channelAuth map[string]string
+	var owners ForwardOwners
 	hub := false
 	// verdict is FleetArmVerdict over this listing, the one decision the
 	// edges-file writer and the alias pass also make: every host the fleet
@@ -972,11 +1017,24 @@ func (e *Edge) Reload() error {
 	// catch-all, so no attached hostname, regional row or "*.<parent>"
 	// fallback of another route serves the refused name.
 	if e.tunnels != nil {
-		fleetAuth, err = e.reg.FleetChannelAuth()
+		fleetAuth, err := e.reg.FleetChannelAuth()
 		if err != nil {
 			return err
 		}
-		owners, err = e.reg.FleetOwners()
+		channelAuth = make(map[string]string, len(fleetAuth)+len(linkAuth))
+		maps.Copy(channelAuth, fleetAuth)
+		for name, hash := range linkAuth {
+			// Only a well-formed link channel name, which no fleet name
+			// can collide with (its ':' is outside the fleet alphabet).
+			if _, ok := registry.LinkOfChannel(name); ok {
+				channelAuth[name] = hash
+			}
+		}
+		owners.Fleets, err = e.reg.FleetOwners()
+		if err != nil {
+			return err
+		}
+		owners.Links, err = e.reg.LinkOwners()
 		if err != nil {
 			return err
 		}
@@ -1057,6 +1115,20 @@ func (e *Edge) Reload() error {
 			proxy = p
 			viaTunnel = true
 			ten = tenancy{Arm: ArmForward, Account: served.Account, App: served.App, Fleet: served.Fleet}
+		// A link-placed forward row (linked deployments spec §6.2) is the
+		// hub's row for an app published from a home deployment: like a
+		// fleet forward row it runs nothing here and is served only down
+		// its link's own channel, "link:<id>/home", whose home is told which
+		// publication the request is for (Carlos-Link-App, the app's name
+		// here). Eligibility is the same verdict: the hub only, inert, the
+		// row's raw account the link's owner. The link comes from Arm, the
+		// verdict's answer, and nothing else reaches a link's channel.
+		case ArmLink:
+			p := linkProxy(served.Link, served.App, e.tunnels)
+			p.ModifyResponse = classifyMoveStreams(e.responseModifier(t))
+			proxy = p
+			viaTunnel = true
+			ten = tenancy{Arm: ArmLink, Account: served.Account, App: served.App, Link: served.Link}
 		// Both reverse proxies get the Carlos-Purge response hook
 		// (purge_header.go): the app declares its own cache invalidations on
 		// the response it is already returning, and the edge applies them and
@@ -1323,7 +1395,7 @@ func (e *Edge) Reload() error {
 				t.Host, t.Socket))
 		}
 		m[t.Host] = upstream{demoAPIProxy: demoAPIProxy, proxy: proxy, route: t, hibernating: hib, viaTunnel: viaTunnel, genManaged: genManaged,
-			rate: e.parseRateSettings(t), tenancy: ten}
+			rate: e.parseRateSettings(t), tenancy: ten, localBackend: !viaTunnel && (arm == ArmSocket || hib)}
 	}
 	// Path routes, folded BEFORE aliases so an alias of a prefix-routed
 	// hostname inherits its map along with everything else it copies — an
@@ -1423,7 +1495,8 @@ func (e *Edge) Reload() error {
 	if err != nil {
 		return err
 	}
-	// The last registry read: nothing has been applied yet.
+	// The last registry read: nothing has been applied yet but the link
+	// credentials (SetLinkAuth, at the top).
 	if h := e.hooks; h != nil && h.afterRead != nil {
 		if err := h.afterRead(id); err != nil {
 			return err
@@ -1435,10 +1508,12 @@ func (e *Edge) Reload() error {
 	// Refusals hold through every fold above: last, so nothing re-adds them.
 	refusedHosts(m, verdict.Refused)
 	// Fleet channel auth and the door's tenancy map, read before the routes
-	// loop (above), applied here as they always were.
+	// loop (above), applied here as they always were. The link half of the
+	// set is the map SetLinkAuth already applied at the top, so for links
+	// this swap changes and closes nothing.
 	if e.tunnels != nil {
-		e.tunnels.SetDynamicAuth(fleetAuth)
-		e.fleetAccounts.Store(&owners)
+		e.tunnels.SetDynamicAuth(channelAuth)
+		e.fleetAccounts.Store(&owners.Fleets)
 	}
 	// Probers BEFORE the map swap — the opposite order to RetireExcept below,
 	// and deliberately so. multiProxy answers 503 + Retry-After when the
@@ -1941,6 +2016,172 @@ func (e *Edge) lookupUpstreamPath(host, urlPath string) (upstream, bool) {
 	return tu, true
 }
 
+// LinkedTarget is what a home deployment's link handler (internal/host,
+// linked deployments spec §6.3) pins a request to: the published app's
+// home route Host, its home Account and App, and PublicHost, the name the
+// visitor asked for on the serving side (the hub's X-Forwarded-Host).
+type LinkedTarget struct {
+	Host, Account, App, PublicHost string
+}
+
+type linkPinKey struct{}
+
+// withLinkPin puts want on ctx: the request is a linked one, pinned to it.
+func withLinkPin(ctx context.Context, want LinkedTarget) context.Context {
+	return context.WithValue(ctx, linkPinKey{}, want)
+}
+
+// linkPinFrom reads the pin withLinkPin put on ctx. Nothing but ServeLinked
+// sets it.
+func linkPinFrom(ctx context.Context) (LinkedTarget, bool) {
+	want, ok := ctx.Value(linkPinKey{}).(LinkedTarget)
+	return want, ok
+}
+
+// linkedRequest reports whether ctx's request is a linked one. The HA front
+// forwards never send one to another box, as they never send a request a
+// tunnel delivered (which, from the link loop, it also is).
+func linkedRequest(ctx context.Context) bool {
+	_, ok := linkPinFrom(ctx)
+	return ok
+}
+
+// ServeLinked serves a request a link channel delivered for a published
+// app (linked deployments spec §6.3, Paul's ruling 2 on the slice 1 plan):
+// the edge's NORMAL pipeline, ServeHTTP, with r.Host set to want.Host and
+// want pinned on the request. Every stage a tailnet request to that host
+// passes runs unchanged: admission, the import gate and its header strip,
+// plan-disabled, the password gate, upgrade tracking, the activator. The
+// pin changes only this:
+//
+//   - Selection (selectUpstream): only the exact map entry for want.Host,
+//     and only when it is want.Account's want.App, an instance, served from
+//     this box. No wildcard, alias, regional or path-map target. Anything
+//     else is a 502 (serveLinkNotHere), never another app.
+//   - The edge's own handlers in ServeHTTP are skipped: HA control, demo
+//     handling, the steering probe, the tunnel hub, hop acceptance, the
+//     burst notice, the demo API alias and the replica probe. The request
+//     reaches a stage's refusal or the pinned app, nothing else.
+//   - The public origin: the password gate's Origin check compares against
+//     want.PublicHost (gate.WithPublicHost), and the app is sent
+//     Host and X-Forwarded-Host want.PublicHost with X-Forwarded-Proto
+//     https (linkedBackend, setForwarded).
+//   - The visitor: when the hub's X-Forwarded-For is well formed
+//     (linkVisitor: every entry an IP), the chain goes to the app
+//     (setForwarded) and the gate's attempt limiter keys on its last entry,
+//     the client the hub observed (gate.WithClientAddr), not on the
+//     tunnel's address every visitor shares. A malformed or missing header
+//     changes nothing: the app and the limiter see the connection peer.
+//   - No caching at home in either direction: the response LRU, the page
+//     cache and the asset catch are skipped, so an answer made for one
+//     origin is never replayed to the other. A Carlos-Purge-Host naming
+//     want.PublicHost is the route's own (resolvePurgeOwnersIn).
+//   - Never another box: no backhaul and no HA front forward
+//     (linkedRequest). One box serves a link (spec §6.2).
+//
+// want comes from the home's own registry (the published set), never from
+// the request.
+func (e *Edge) ServeLinked(w http.ResponseWriter, r *http.Request, want LinkedTarget) {
+	ctx := gate.WithPublicHost(withLinkPin(r.Context(), want), want.PublicHost)
+	if visitor, _, ok := linkVisitor(r.Header); ok {
+		ctx = gate.WithClientAddr(ctx, visitor)
+	}
+	r = r.WithContext(ctx)
+	r.Host = want.Host
+	e.ServeHTTP(w, r)
+}
+
+// linkVisitor is a linked request's visitor: the last X-Forwarded-For entry,
+// the client address the hub observed and appended (the hub never passes a
+// client's own X-Forwarded-For on), and the whole chain, normalized. Only a
+// linked request is read this way (ServeLinked, setForwarded): on every
+// other ingress the header is the client's to forge. It accepts the header
+// only when every entry, on every line, is an IP address; anything else
+// (no header, an empty one, an empty or malformed entry anywhere) is false,
+// and the request keeps the connection peer as its client, as any request
+// does.
+func linkVisitor(h http.Header) (visitor, chain string, ok bool) {
+	lines := h.Values("X-Forwarded-For")
+	if len(lines) == 0 {
+		return "", "", false
+	}
+	var ips []string
+	for _, line := range lines {
+		for _, entry := range strings.Split(line, ",") {
+			ip := net.ParseIP(strings.TrimSpace(entry))
+			if ip == nil {
+				return "", "", false
+			}
+			ips = append(ips, ip.String())
+		}
+	}
+	return ips[len(ips)-1], strings.Join(ips, ", "), true
+}
+
+// selectUpstream is where a request's upstream is chosen: the only
+// request-path caller of lookupUpstream and lookupUpstreamPath
+// (TestSelectUpstreamIsTheOnlySite). Without a link pin it is
+// lookupUpstreamPath(host, path). With one, host and path are not read:
+// the answer is the pinned upstream (pinnedUpstream) or nothing.
+func (e *Edge) selectUpstream(r *http.Request, host, path string) (*upstream, bool) {
+	if want, pinned := linkPinFrom(r.Context()); pinned {
+		return e.pinnedUpstream(want)
+	}
+	up, ok := e.lookupUpstreamPath(host, path)
+	if !ok {
+		return nil, false
+	}
+	return &up, true
+}
+
+// pinnedUpstream is a linked request's upstream: the exact entry for
+// want.Host, admitted only while its own route is that host's row (no
+// alias, platform alias or regional entry, which carry another row) for
+// want.Account's want.App, an instance, not a forward or demo row, and
+// served from this box (a local socket or an instance the activator runs
+// here). Its path map is dropped, so no prefix can select another app, and
+// its proxy is wrapped so the app sees the public host (linkedBackend).
+// A miss is false: the caller answers 502.
+func (e *Edge) pinnedUpstream(want LinkedTarget) (*upstream, bool) {
+	up, ok := e.current()[want.Host]
+	if !ok {
+		return nil, false
+	}
+	rt := up.route
+	if rt.Host != want.Host || up.alias || up.platformAlias || up.regional != regionalNone ||
+		up.viaTunnel || up.tenancy.Arm != ArmNone || !up.localBackend || up.proxy == nil ||
+		rt.Kind != "instance" || rt.IsForward() || rt.IsDemo() || rt.IsSidecar() ||
+		registry.EffectiveAccount(rt.Account) != want.Account || rt.App != want.App {
+		return nil, false
+	}
+	up.paths = nil
+	up.proxy = linkedBackend{next: up.proxy, publicHost: want.PublicHost}
+	return &up, true
+}
+
+// linkedBackend is a pinned upstream's proxy: it hands the backend the
+// request with Host set to the public host, so the reverse proxy's Rewrite
+// sends Host and X-Forwarded-Host as the visitor asked and signs the
+// forwarded chain for that host (setForwarded). The request the edge's
+// stages saw keeps the home host.
+type linkedBackend struct {
+	next       http.Handler
+	publicHost string
+}
+
+func (b linkedBackend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	r = r.WithContext(r.Context())
+	r.Host = b.publicHost
+	b.next.ServeHTTP(w, r)
+}
+
+// serveLinkNotHere is a linked request's answer when its pin selects
+// nothing on this box (LD-C51).
+func serveLinkNotHere(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	http.Error(w, copyLD51, http.StatusBadGateway)
+}
+
 // firstSegment returns the first path segment of an absolute URL path,
 // without slashes, splitting the path EXACTLY as it arrived:
 // "/paulca/awesomeconf" -> "paulca". "" for "/", for the empty string, and
@@ -1984,10 +2225,15 @@ func firstSegmentClean(p string) string {
 }
 
 func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// A linked request (ServeLinked) is pinned to one published app: every
+	// handler below that is the edge's own, rather than a stage on the way
+	// to an app, is skipped for it, and its upstream is the pin's
+	// (selectUpstream) or a 502.
+	_, pinned := linkPinFrom(r.Context())
 	// The planned-handover control paths (hadrain.go, region HA §25.7) are
 	// reserved on every ingress and answered first: a client's request for
 	// either is refused here and never forwarded or handed to an app.
-	if haControlPath(r.URL.Path) {
+	if !pinned && haControlPath(r.URL.Path) {
 		e.serveHAControl(w, r)
 		return
 	}
@@ -2001,7 +2247,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer untrack()
-	if e.handleDemoRequest(w, r, true) {
+	if !pinned && e.handleDemoRequest(w, r, true) {
 		return
 	}
 	host := r.Host
@@ -2042,7 +2288,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// mechanism that withdraws a dead edge would report every edge alive
 	// forever. Inert (one comparison against "") unless this deployment
 	// steers.
-	if !isDoor && e.steeringProbe(w, r, host) {
+	if !isDoor && !pinned && e.steeringProbe(w, r, host) {
 		return
 	}
 	// The reserved tunnel hostname is answered by the hub itself — before the
@@ -2055,7 +2301,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Being ahead of the cache path is load-bearing too, not just tidy: the
 	// hub ends its handshake in a hijack, so it must be handed the REAL
 	// ResponseWriter, never a recordingResponseWriter wrapping it.
-	if !isDoor && e.tunnels != nil && host == e.tunnels.Host() {
+	if !isDoor && !pinned && e.tunnels != nil && host == e.tunnels.Host() {
 		// The fleet store door (storedoor.go) shares this hostname, under
 		// /store/ — the same host gate as registration, which is the whole
 		// reason it is reachable at all: it is not a registry route, so no
@@ -2091,13 +2337,20 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		demoHopPresent = len(markers) != 0 || len(proofs) != 0
 		demoHopWellFormed = !demoHopPresent || (len(markers) == 1 && markers[0] == "1" && len(proofs) == 1 && proofs[0] != "")
 	}
-	r, hopped := e.acceptHop(r, host)
+	// A linked request is never a hop: its hop vocabulary is dropped
+	// unread, as acceptHop drops a client's.
+	hopped := false
+	if pinned {
+		dropHopHeaders(r)
+	} else {
+		r, hopped = e.acceptHop(r, host)
+	}
 	// A probe-burst notice from another edge (burst_notice.go) is answered
 	// here, ahead of every route, so it never reaches a tenant's app. Only a
 	// POST to its path carrying its header is one: anything else, that path
 	// included, goes on as before. A door caller is an app on this box, not
 	// an edge, and is never one.
-	if !isDoor && e.serveBurstNotice(w, r) {
+	if !isDoor && !pinned && e.serveBurstNotice(w, r) {
 		return
 	}
 	// The asset cache's fill vocabulary (assetcatch.go, design §5.3) is this
@@ -2122,14 +2375,27 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// The tunnel's upgrade marker (tunnelclient.UpgradeHeader, #471 §4.4)
 	// is this hub's to send, and only on a stream its upgrade branch
-	// admitted: never a client's, on any arm.
+	// admitted: never a client's, on any arm. The link publication header
+	// (tunnelclient.LinkAppHeader, linked deployments spec §6.3) is this
+	// hub's too, set only by linkProxy: never a client's, on any arm.
 	r.Header.Del(tunnelclient.UpgradeHeader)
+	r.Header.Del(tunnelclient.LinkAppHeader)
 	replicaProbe := replicaProbeAuthenticated(r) && !isDoor && !hopPresent
 	r.Header.Del(tunnelclient.ReplicaProbeHeader)
-	if e.serveDemoAPIAlias(w, r, host, hopped && demoHopWellFormed, demoHopPresent) {
+	if !pinned && e.serveDemoAPIAlias(w, r, host, hopped && demoHopWellFormed, demoHopPresent) {
 		return
 	}
-	up, ok := e.lookupUpstreamPath(host, r.URL.Path)
+	sel, ok := e.selectUpstream(r, host, r.URL.Path)
+	var up upstream
+	if ok {
+		up = *sel
+	}
+	// A pin that selects nothing here is answered here: never the backhaul,
+	// the far asset catch or the unknown-host fallback below.
+	if pinned && !ok {
+		serveLinkNotHere(w, r)
+		return
+	}
 	// Recheck the selected row: reload may have published since entry, and
 	// no marked route may enter ordinary dispatch even outside the demo zone.
 	if ok && up.route.IsDemo() {
@@ -2140,7 +2406,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if ok && e.admissionRefuses(w, r, up.route) {
 		return
 	}
-	if r.URL.Path == replicaProbePath {
+	if !pinned && r.URL.Path == replicaProbePath {
 		e.serveReplicaProbe(w, r, host, up.route, replicaProbe)
 		return
 	}
@@ -2169,8 +2435,11 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// Resolve local aliases and catch-alls against peer ownership before
 	// serving. A held exact name refuses even a signed hop; a hop or door
-	// request can never start another backhaul here.
-	if ok && (!e.servesExactly(host) || (up.alias && !up.platformAlias)) {
+	// request can never start another backhaul here. A linked request's
+	// upstream is never an alias or a catch-all (pinnedUpstream), and it is
+	// never backhauled: skipped outright, so a reload between the selection
+	// and servesExactly cannot send it to another box.
+	if ok && !pinned && (!e.servesExactly(host) || (up.alias && !up.platformAlias)) {
 		name := host
 		if !e.servesExactly(host) {
 			if i := strings.IndexByte(host, '.'); i > 0 {
@@ -2272,7 +2541,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// today, carrying its admission ticket while it is in this handler.
 	if up.route.HA && up.hibernating {
 		var answered bool
-		if r, answered = e.moveGate(w, r, host, up.route, true, up.regional == regionalNone && !isDoor && !fromTunnel(r.Context())); answered {
+		if r, answered = e.moveGate(w, r, host, up.route, true, up.regional == regionalNone && !isDoor && !fromTunnel(r.Context()) && !pinned); answered {
 			return
 		}
 		defer ReleaseMoveTicket(r)
@@ -2408,8 +2677,8 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if u, err := url.ParseRequestURI(next); err == nil && u.Path != "" {
 			lookupPath = u.Path
 		}
-		if target, hit := e.lookupUpstreamPath(host, lookupPath); hit {
-			up = target
+		if target, hit := e.selectUpstream(r, host, lookupPath); hit {
+			up = *target
 			if e.admissionRefuses(w, r, up.route) {
 				return
 			}
@@ -2710,7 +2979,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// cache, which caught requests never read or fill. It passes the plan
 	// throttle itself (a hit still spends bandwidth) and the rate limit for
 	// what reaches the app.
-	if e.serveAssetLocal(w, r, host, up) {
+	if !pinned && e.serveAssetLocal(w, r, host, up) {
 		return
 	}
 
@@ -2773,9 +3042,17 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// throttle and before the LRU, the rate limit and the activator, so it
 	// never wakes an instance. page is the request's page state (nil when
 	// the route is not an instance); its writer goes on below.
-	page, pageHit := e.servePage(w, r, host, up)
-	if pageHit {
-		return
+	//
+	// A linked request skips it in both directions: no lookup and no
+	// recording (ServeLinked), so a page made for one origin is never
+	// replayed to the other.
+	var page *pageServe
+	if !pinned {
+		var pageHit bool
+		page, pageHit = e.servePage(w, r, host, up)
+		if pageHit {
+			return
+		}
 	}
 	// A forward row is never cached here (fleet public routes spec §4.8): the
 	// hub cannot see the fleet edge's gate, so a gated page stored here would
@@ -2791,9 +3068,12 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// An instance opted into the page cache never uses the LRU, in either
 	// direction, whatever this request, the route's eligibility or its inputs
 	// (page cache design §5.3). This is the one place that rule is checked.
+	//
+	// A linked request is never cached, looked up or stored (ServeLinked),
+	// as a forward row is not on the hub.
 	cacheable := e.cache != nil && (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
 		up.route.Kind != "status" && up.route.Kind != "static" && up.route.ImportGate == "" &&
-		!up.route.IsForward() && !markedRequest(r) && !e.pagesOptedIn(up)
+		!up.route.IsForward() && !markedRequest(r) && !e.pagesOptedIn(up) && !pinned
 	var key CacheKey
 	if cacheable {
 		key = CacheKey{Host: host, Method: r.Method, Path: r.URL.Path, RawQuery: r.URL.RawQuery}
@@ -3986,9 +4266,11 @@ func tunnelUpgradeError(w http.ResponseWriter, r *http.Request, err error, hub *
 // request bound for a tunnel (#471 spec §4.4): a stream carries
 // Carlos-Tunnel-Upgrade only when the hub's upgrade branch admitted it, and
 // the transport sets it after this Rewrite; Carlos-Tunnel-Upgraded is the
-// box's answer, never part of a request.
+// box's answer, never part of a request. The link publication header goes
+// too: linkProxy sets it after this, and no other arm sends one.
 func scrubTunnelMarkers(pr *httputil.ProxyRequest) {
 	pr.Out.Header.Del(tunnelclient.UpgradeHeader)
+	pr.Out.Header.Del(tunnelclient.LinkAppHeader)
 	pr.Out.Header.Del(tunnelclient.UpgradedHeader)
 	pr.Out.Header.Del(tunnelclient.ReplicaProbeHeader)
 }

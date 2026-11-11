@@ -36,6 +36,44 @@ func (s *Server) updateAppTelemetry(ctx context.Context, acct *Account, app, act
 	})
 }
 
+// errSettingAppGone is appSettingWrite's refusal: the app the request was
+// admitted for is gone, or its name now belongs to another app lifetime.
+var errSettingAppGone = errors.New("console: the app is gone or replaced since this request was admitted")
+
+// appSettingWrite is updateAppTelemetry for the protection and analytics
+// switches (Astra final review, Important 4). It takes the app lock that
+// unpublish, unlink and every lifecycle transition take, and writes only if
+// the app is still the one the request was admitted for: the same lifetime
+// and the same link. So a switch admitted just before an unpublish either
+// lands before the removal (which then deletes its telemetry.json with the
+// app's other objects) or finds the app gone and writes nothing: no setting
+// outlives its app, strands the name (a republish refuses an occupied
+// prefix) or lands on a replacement app of the same name. The caller has
+// resolved the app (accountApp); a gone app is errSettingAppGone.
+func (s *Server) appSettingWrite(ctx context.Context, acct *Account, app, action string, fn func(*telemetry.Settings)) error {
+	life, link, live, err := s.store.appIdentity(acct.ID, app)
+	if err != nil {
+		return err
+	}
+	if !live {
+		return errSettingAppGone
+	}
+	if s.appSettingHook != nil {
+		s.appSettingHook(acct.Sqid, app)
+	}
+	// LOCK ORDER (applocks.go): the app lock, then the app mutation inside
+	// updateAppTelemetry, as unpublish takes them.
+	defer s.lockApp(acct.Sqid, app)()
+	nowLife, nowLink, live, err := s.store.appIdentity(acct.ID, app)
+	if err != nil {
+		return err
+	}
+	if !live || nowLife != life || nowLink != link {
+		return errSettingAppGone
+	}
+	return s.updateAppTelemetry(ctx, acct, app, action, fn)
+}
+
 // ConfirmChangeContext is ConfirmChange as a write of the change's own app.
 // The caller has already proved the change belongs to accountID/app
 // (pendingScoped); the armed gate refuses the write if it does not.

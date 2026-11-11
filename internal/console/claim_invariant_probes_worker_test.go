@@ -91,6 +91,46 @@ var claimWorkerProbes = map[string]claimProbe{
 		msgPlacementDiscrepancy("drift.go.tito.io", "blog", "uk")),
 
 	// ---- nonApp: they write deployment state ----
+	"worker LinkSync": {
+		// A link minted with no channel written (the poll's first sync
+		// skipped, as when it fails): the worker's first pass writes the
+		// channel from the links row and records the sync on it.
+		setup: func(t *testing.T, cx *claimCase) {
+			now := time.Now()
+			userCode, deviceCode, err := cx.st.NewLinkAuth("shop-home", "operator@home", "192.0.2.9", now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cx.st.ApproveLinkAuth(userCode, claimFxOwner, OpsAccountID, now); err != nil {
+				t.Fatal(err)
+			}
+			if res, err := cx.st.pollCLIAuth(deviceCode, now); err != nil || res.LinkID == "" {
+				t.Fatalf("mint the link: %+v %v", res, err)
+			}
+		},
+		do: claimWorkerReply("LinkSync"),
+		effect: func(t *testing.T, cx *claimCase, r claimReply) string {
+			var id, hash string
+			if err := cx.st.db.QueryRow(`SELECT id, token_hash FROM links`).Scan(&id, &hash); err != nil {
+				return "no links row: " + err.Error()
+			}
+			if ids, err := cx.st.linksNeedingSync(); err != nil || len(ids) != 0 {
+				return fmt.Sprintf("links still unsynced after the worker: %v %v", ids, err)
+			}
+			reg, err := cx.srv.linkReg()
+			if err != nil {
+				return err.Error()
+			}
+			auth, err := reg.LinkChannelAuth()
+			if err != nil {
+				return err.Error()
+			}
+			if auth[registry.LinkChannelName(id)] != hash {
+				return "the worker did not write the link's channel"
+			}
+			return ""
+		},
+	},
 	"worker PublishMovesConsole": {
 		setup: func(t *testing.T, cx *claimCase) { cx.srv.cfg.MovesEnabled = true },
 		do:    claimWorkerReply("PublishMovesConsole"),

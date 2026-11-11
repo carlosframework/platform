@@ -91,7 +91,11 @@ func (e *Edge) redirectDemoRequest(w http.ResponseWriter, r *http.Request) bool 
 	if valid && e.demoMovedPage(w, r, host) {
 		return true
 	}
-	up, ok := e.lookupUpstreamPath(host, r.URL.Path)
+	sel, ok := e.selectUpstream(r, host, r.URL.Path)
+	var up upstream
+	if ok {
+		up = *sel
+	}
 	if !valid || !ok || !up.route.IsDemo() || !e.demoRouteOK(host, up.route) || up.alias || up.platformAlias || !e.demo.EdgeProtections || !e.demoTrafficAllowed(up.route) {
 		return e.refuseDemoRequest(w, r)
 	}
@@ -113,7 +117,11 @@ func (e *Edge) handleDemoRequest(w http.ResponseWriter, r *http.Request, serve b
 	if names := e.demoNames.Load(); names != nil {
 		marked = (*names)[host]
 	}
-	up, ok := e.lookupUpstreamPath(host, r.URL.Path)
+	sel, ok := e.selectUpstream(r, host, r.URL.Path)
+	var up upstream
+	if ok {
+		up = *sel
+	}
 	if !e.demoReserved(host) && !marked && !(ok && up.route.IsDemo()) {
 		return false
 	}

@@ -845,6 +845,11 @@ func (s *Store) DeleteAccount(accountID int64, now time.Time) error {
 	if _, err := tx.Exec(`UPDATE accounts SET deleted_at = ? WHERE id = ?`, now.Unix(), accountID); err != nil {
 		return err
 	}
+	// The account's linked deployments end with it: their rows revoked here,
+	// their channels revoked by the link sync (the one writer) after commit.
+	if err := revokeAccountLinksTx(tx, accountID, now); err != nil {
+		return err
+	}
 	// Anyone whose landing spot was this account gets sent back to the picker
 	// rather than to a 404 they cannot explain.
 	if _, err := tx.Exec(`UPDATE users SET last_account = 0 WHERE last_account = ?`, accountID); err != nil {

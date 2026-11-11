@@ -72,6 +72,7 @@ var jobPassFuncs = map[string][]string{
 	"LogPlacementDiscrepancies":     {"logPlacementDiscrepancies"},
 	"FleetRelabel":                  {"fleetRelabelPass", "relabelFleet", "planFirstLabelling", "writeRelabels"},
 	"ManagedFleets":                 {"managedFleetsPass", "stepManagedBox", "cleanupManagedBox"},
+	"LinkSync":                      {"linkSyncPass", "syncLinkChannel"},
 }
 
 // TestJobRegistryRecordsRuns pins the registry's bookkeeping (not

@@ -27,15 +27,18 @@ import (
 const tunnelUpgradeCap = 128
 
 // tenancy is what a served host was admitted under (spec §4.6.1): the
-// dispatch arm, and the account, app and fleet or tunnel the arm sends it
-// to. Reload sets it on the upstreams it builds for ArmForward, ArmFleet
-// and ArmReplica (from FleetArmVerdict's Arm, which picks the fleet), and
-// for ArmTunnel (from the row); every other entry has the zero tenancy. An
+// dispatch arm, and the account, app and fleet, link or tunnel the arm
+// sends it to. Reload sets it on the upstreams it builds for ArmForward,
+// ArmFleet and ArmReplica (from FleetArmVerdict's Arm, which picks the
+// fleet), for ArmLink (the same, which picks the link), and for ArmTunnel
+// (from the row); every other entry has the zero tenancy. An upgrade is
+// matched against it whole (reserveUpgrade), so a link's upgrade is held to
+// its link exactly as a fleet's is to its fleet. An
 // alias copies its source's entry, and so its tenancy. Nothing else
 // computes it.
 type tenancy struct {
-	Arm                         Arm
-	Account, App, Fleet, Tunnel string
+	Arm                               Arm
+	Account, App, Fleet, Tunnel, Link string
 }
 
 // upgradeAdmission is what the hub's upgrade branch admitted a request

@@ -2,6 +2,21 @@
 {{if .Flash}}<p class="banner">{{.Flash}}</p>{{end}}
 {{if .FlashErr}}<p class="banner error">{{.FlashErr}}</p>{{end}}
 {{template "appnav" .}}
+{{/* A linked app (spec §5.4): served from its home deployment, so none of
+     the deploy, instance, domain, region or safety-delay cards below. What
+     it is, where it answers, whether its home is reachable, its traffic. */}}
+{{if .LinkedApp}}{{with .LinkedApp}}
+<section class="card" aria-label="{{.Heading}}">
+  <h2>{{.Heading}}</h2>
+  <p>{{.Managed}}</p>
+  {{if .URL}}<p>{{.AddressLabel}}: <a href="{{.URL}}">{{.URL}}</a></p>{{end}}
+  {{if .SeenKnown}}<p>{{if .Reachable}}<span class="chip chip-health-ok">{{.ReachableText}}</span>{{else}}<span class="chip chip-stale">{{.NotReachableText}}</span>{{end}}
+  {{if .StateText}}<span class="small">{{.StateText}}</span>{{end}}</p>{{end}}
+  {{if .UsageHref}}<p class="small"><a href="{{.UsageHref}}">{{.UsageText}}</a></p>{{end}}
+</section>
+{{end}}
+{{template "overviewtraffic" .}}
+{{else}}
 {{if .HasClaimedSource}}<section class="card"><p><a class="btn btn-secondary" href="/a/{{.Account.Sqid}}/apps/{{.AppName}}/source">Download source</a></p><p>Download the source saved when you kept this app. Later deployments do not update it.</p></section>{{end}}
 
 {{template "accountreviewbanner" .}}
@@ -65,17 +80,7 @@
   </a>
 </section>
 {{end}}
-{{/* Traffic: the Analytics tab's 7-day window, read beside the rest of this
-     page under its own deadline (handleApp). Off shows where to turn it on;
-     a failed read says so rather than showing zeros. */}}
-<section class="an-overview" aria-labelledby="an-overview-head">
-  <div class="an-overview-head">
-    <h2 id="an-overview-head">Traffic, last 7 days</h2>
-    <a href="{{.Nav}}/apps/{{.AppName}}/analytics?range=7d">View analytics</a>
-  </div>
-  {{with .TrafficLive}}<div class="an-live" data-live="{{.Src}}">{{template "trafficcard" .}}</div>
-  {{template "analyticsscript"}}{{end}}
-</section>
+{{template "overviewtraffic" .}}
 {{/* The legacy safety-delay flag: legacy-path-only, exactly as ladder.html
      skips this same block in pipeline mode. A pipelined app's bake story is
      its own per-channel windows (spec §3) — this global on/off line would
@@ -105,4 +110,19 @@
 <p class="small"><a href="{{.Nav}}/apps/{{.AppName}}/activity">All activity</a></p>
 {{end}}
 {{if not .CanPromote}}<p class="small">Deploys are unavailable on this console — it has no signing key.</p>{{end}}
+{{end}}
 {{template "bottom" .}}{{end}}
+
+{{define "overviewtraffic"}}
+{{/* Traffic: the Analytics tab's 7-day window, read beside the rest of this
+     page under its own deadline (handleApp). Off shows where to turn it on;
+     a failed read says so rather than showing zeros. */}}
+<section class="an-overview" aria-labelledby="an-overview-head">
+  <div class="an-overview-head">
+    <h2 id="an-overview-head">Traffic, last 7 days</h2>
+    <a href="{{.Nav}}/apps/{{.AppName}}/analytics?range=7d">View analytics</a>
+  </div>
+  {{with .TrafficLive}}<div class="an-live" data-live="{{.Src}}">{{template "trafficcard" .}}</div>
+  {{template "analyticsscript"}}{{end}}
+</section>
+{{end}}

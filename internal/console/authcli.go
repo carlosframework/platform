@@ -509,8 +509,17 @@ func (s *Server) cliGateRefused(allow svcrole.Set, h http.HandlerFunc, refused f
 			s.cliNotSignedIn(w)
 			return
 		}
-		if p.Kind == PrincipalUser {
+		// A closed switch: a kind added later fails shut. A link
+		// credential is no credential at any door this gate guards, and
+		// gets the same 401 as no bearer at all; only the link doors
+		// (their own gate) admit it.
+		switch p.Kind {
+		case PrincipalUser:
 			s.noteSeen(p.Address, now)
+		case PrincipalService:
+		default:
+			s.cliNotSignedIn(w)
+			return
 		}
 		if p.Kind == PrincipalService && !allow.Permits(p.Role) {
 			if demoOperatorPath(r.URL.Path) {
@@ -759,32 +768,75 @@ func cleanLabel(in string) string {
 // terminal has no credential yet — which is why it is rate-limited per IP,
 // mints nothing but a ten-minute row, and grants nothing until a signed-in
 // human approves it.
+//
+// {"purpose":"link","name":"<home name>"} opens a LINK request instead: a
+// home deployment asking for a link credential (linked deployments spec
+// §5.1). Its answer echoes "purpose":"link", because a console that predates
+// links ignores the field and would start a person's login; the home side
+// refuses to go on without the echo. Any other purpose is a 400, and a
+// request without one is exactly the person's login it always was.
 func (s *Server) handleCLIStart(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Label string `json:"label"`
+		// Raw, so presence is told from absence: "purpose": null is a
+		// purpose that is not "link" (400), never a person's login.
+		Purpose json.RawMessage `json:"purpose"`
+		Name    string          `json:"name"`
 	}
 	if !readJSON(w, r, &req) {
 		return
+	}
+	link := req.Purpose != nil
+	var linkName string
+	if link {
+		var purpose string
+		// null unmarshals to "", which is not "link".
+		if err := json.Unmarshal(req.Purpose, &purpose); err != nil || purpose != cliPurposeLink {
+			jsonError(w, http.StatusBadRequest, copyLinkStartBadPurpose)
+			return
+		}
+		// The name is shown on the approval page as the deployment's own
+		// claim, so it gets the label's printable-ASCII cleaning.
+		if linkName = cleanLabel(req.Name); linkName == "" {
+			jsonError(w, http.StatusBadRequest, copyLinkStartNoName)
+			return
+		}
+		// A link's answer carries the tunnel address the home dials; a
+		// console with no hub has none to give, so it takes no links.
+		if s.cfg.TunnelHost == "" {
+			jsonError(w, http.StatusBadRequest, copyLinkStartNoTunnel)
+			return
+		}
 	}
 	ip := s.clientIP(r)
 	if !s.cli.start.allow(ip, time.Now()) {
 		jsonError(w, http.StatusTooManyRequests, "too many login attempts from here — wait a minute and try again")
 		return
 	}
-	userCode, deviceCode, err := s.store.NewCLIAuth(cleanLabel(req.Label), ip, time.Now())
+	var userCode, deviceCode string
+	var err error
+	if link {
+		userCode, deviceCode, err = s.store.NewLinkAuth(linkName, cleanLabel(req.Label), ip, time.Now())
+	} else {
+		userCode, deviceCode, err = s.store.NewCLIAuth(cleanLabel(req.Label), ip, time.Now())
+	}
 	if err != nil {
 		log.Printf("console: cli auth start: %v", err)
 		jsonError(w, http.StatusInternalServerError, "could not start the login — try again")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	out := map[string]any{
 		"user_code":                 userCode,
 		"device_code":               deviceCode,
 		"verification_uri":          s.cfg.Origin + "/auth/cli",
 		"verification_uri_complete": s.cfg.Origin + "/auth/cli?code=" + url.QueryEscape(userCode),
 		"interval":                  cliPollInterval,
 		"expires_in":                int(CLIAuthTTL.Seconds()),
-	})
+	}
+	if link {
+		out["purpose"] = cliPurposeLink
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // handleCLIPoll is the CLI's waiting room. Every answer is 200 with a status
@@ -807,19 +859,35 @@ func (s *Server) handleCLIPoll(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusTooManyRequests, "polling too fast")
 		return
 	}
-	status, token, addr, err := s.store.PollCLIAuth(req.DeviceCode, time.Now())
+	res, err := s.store.pollCLIAuth(req.DeviceCode, time.Now())
 	if err != nil {
 		log.Printf("console: cli auth poll: %v", err)
 		jsonError(w, http.StatusInternalServerError, "could not check the login — try again")
 		return
 	}
-	out := map[string]any{"status": status, "interval": cliPollInterval}
-	if status == CLIAuthApproved {
-		out["token"] = token
-		out["address"] = addr
+	out := map[string]any{"status": res.Status, "interval": cliPollInterval}
+	switch {
+	case res.Status != CLIAuthApproved:
+	case res.Purpose == cliPurposeLink:
+		// The credential and its links row are committed and the request
+		// is burnt, so the token goes out now, never behind the registry.
+		// The channel is derived from that row: the first sync runs in the
+		// background, and linkSyncLoop (and the link doors' own sync)
+		// write it from the same row if that one fails or hangs.
+		s.firstLinkSync(res.LinkID)
+		out["token"] = res.Token
+		out["purpose"] = cliPurposeLink
+		out["link_id"] = res.LinkID
+		out["account"] = res.AccountSqid
+		out["tunnel_url"] = "https://" + s.cfg.TunnelHost + "/register"
+		out["apps_domain"] = s.cfg.AppsDomain
+		out["console"] = s.cfg.Origin
+	default:
+		out["token"] = res.Token
+		out["address"] = res.Address
 		out["expires_at"] = time.Now().Add(CLITokenTTL).UTC().Format(time.RFC3339)
 		out["console"] = s.cfg.Origin
-		go s.notifyCLIIssued(addr, token)
+		go s.notifyCLIIssued(res.Address, res.Token)
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -914,6 +982,11 @@ type cliPage struct {
 	Tokens  []CLIToken
 	Methods []methodRow
 	Days    int
+	// LinkAccounts are the accounts the approver may link a deployment to
+	// (linkableAccounts), for a link request's picker. LinkHome and
+	// LinkAccount name the link on the approved page.
+	LinkAccounts          []Account
+	LinkHome, LinkAccount string
 	// ServiceAccounts maps a service credential's account id to that
 	// account's sqid, so the read-only mirror can say WHERE a row is managed
 	// and link there. Built here rather than hung on CLIToken because the
@@ -944,8 +1017,43 @@ func (p cliPage) Lede() string {
 	return copyText("cli.lede", "label", label, "console", p.Brand)
 }
 
-// ApprovedText sends the person back to the agent that asked.
+// LinkCheck is the link request's check question above the code.
+func (p cliPage) LinkCheck() string { return copyLinkCheck }
+
+// LinkOption is one account in the link picker.
+func (p cliPage) LinkOption(a Account) string {
+	return linkCopy(copyLinkPickerOption, "name", a.Name, "sqid", a.Sqid)
+}
+
+// Heading is the approval page's title: LD-C01 for a link request.
+func (p cliPage) Heading() string {
+	if p.Request != nil && p.Request.IsLink() {
+		return copyLD01
+	}
+	return copyText("cli.title")
+}
+
+// The link request's lines (linked deployments deck, LD-C02 to LD-C08).
+func (p cliPage) LinkLede() string  { return linkCopy(copyLD02, "home", p.linkName()) }
+func (p cliPage) LinkNote() string  { return copyLD03 }
+func (p cliPage) LinkPick() string  { return copyLD04 }
+func (p cliPage) LinkGrant() string { return linkCopy(copyLD05, "home", p.linkName()) }
+func (p cliPage) LinkNone() string  { return copyLD06 }
+func (p cliPage) LinkNotMe() string { return copyLD08 }
+
+func (p cliPage) linkName() string {
+	if p.Request == nil {
+		return ""
+	}
+	return p.Request.LinkName
+}
+
+// ApprovedText sends the person back to the agent that asked, or for a
+// link, says what the deployment can now do (LD-C09).
 func (p cliPage) ApprovedText() string {
+	if p.LinkHome != "" {
+		return linkCopy(copyLD09, "home", p.LinkHome, "account", p.LinkAccount)
+	}
 	label := p.Label
 	if label == "" {
 		label = copyText("cli.unnamed")
@@ -1037,10 +1145,51 @@ func (s *Server) handleCLIApprovePage(w http.ResponseWriter, r *http.Request) {
 // describeCLI fills everything the approval page says about a live login,
 // for both ways of reaching it (the link's GET and the typed code's POST
 // continue), so neither can describe a login less truthfully than the other.
+//
+// A link request is described with the accounts the approver may link to,
+// and the page takes its title.
 func (s *Server) describeCLI(p *cliPage, req *CLIAuthRequest, now time.Time) {
 	p.Request = req
 	p.Place = s.cliPlaceFor(req.RemoteAddr)
 	p.Started = now.Sub(req.CreatedAt)
+	if req.IsLink() {
+		p.Title = copyLD01
+		p.LinkAccounts = s.linkableAccounts(p.Address)
+	}
+}
+
+// linkableAccounts are the accounts address may link a deployment to: those
+// where it holds a role that creates apps (linkRoleCreates), the role
+// handleAPICreateApp admits. A failed read is no account.
+func (s *Server) linkableAccounts(address string) []Account {
+	accts, err := s.store.AccountsFor(address)
+	if err != nil {
+		log.Printf("console: link approval: accounts for %s: %v", address, err)
+		return nil
+	}
+	var out []Account
+	for _, a := range accts {
+		if linkRoleCreates(a.Role) {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// linkApprovalAccount resolves the account a link approval names (its sqid)
+// among the approver's linkable accounts. Anything else, a forged sqid, an
+// account the approver is not in, a role that does not create apps, is not
+// found.
+func (s *Server) linkApprovalAccount(address, sqid string) (*Account, bool) {
+	if sqid == "" {
+		return nil, false
+	}
+	for _, a := range s.linkableAccounts(address) {
+		if a.Sqid == sqid {
+			return &a, true
+		}
+	}
+	return nil, false
 }
 
 // cliBudgetOpen reports whether neither key is over its guess budget. It is
@@ -1121,18 +1270,39 @@ func (s *Server) handleCLIApprove(w http.ResponseWriter, r *http.Request) {
 		// Read the label first so the decided page can name the agent. A
 		// failed read changes nothing: the decision below reports the error
 		// and spends the budget exactly as before.
-		if req, lerr := s.store.CLIAuthByUserCode(code, now); lerr == nil {
+		req, lerr := s.store.CLIAuthByUserCode(code, now)
+		if lerr == nil {
 			p.Label = req.Label
 		}
 		var err error
-		if action == "deny" {
+		switch {
+		case action == "deny":
 			err = s.store.DenyCLIAuth(code, now)
-		} else {
+		case lerr == nil && req.IsLink():
+			// A link is approved FOR an account, which must be one the
+			// approver may create apps in. A posted sqid outside that set
+			// (forged, or the role lost since the page) is LD-C07, the
+			// request untouched. ApproveCLIAuth never approves a link
+			// request, so no other branch can either.
+			acct, ok := s.linkApprovalAccount(addr, r.FormValue("account"))
+			if !ok {
+				p.Error = copyLD07
+				s.describeCLI(&p, req, now)
+				s.renderCLI(w, http.StatusForbidden, "cli_approve", p)
+				return
+			}
+			if err = s.store.ApproveLinkAuth(code, addr, acct.ID, now); err == nil {
+				p.LinkHome, p.LinkAccount = req.LinkName, acct.Name
+			}
+		default:
 			err = s.store.ApproveCLIAuth(code, addr, now)
 		}
 		if err != nil {
 			s.cliBudgetSpend(s.cli.guessAddr, s.cli.guessIP, addr, ip, now)
 			p.Error = "That code has expired or was already used. Run carlos auth login again for a fresh one."
+			if (lerr == nil && req.IsLink()) || (lerr != nil && s.store.cliAuthPurpose(code) == cliPurposeLink) {
+				p.Error = copyLinkApproveExpired
+			}
 			s.renderCLI(w, http.StatusOK, "cli_approve", p)
 			return
 		}

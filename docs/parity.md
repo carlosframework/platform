@@ -10,12 +10,12 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 
 | Status | Rows |
 |---|---:|
-| both | 42 |
+| both | 43 |
 | partial | 9 |
-| gap | 62 |
+| gap | 63 |
 | cli-only | 15 |
 | console-only | 17 |
-| Total | 145 |
+| Total | 147 |
 
 ## account
 
@@ -137,6 +137,8 @@ CLI rows are checked against the command registry (`parity/cli.tsv`).
 | fleets-detach-box | both | `fleets detach-box` | `POST /a/{sqid}/fleets/{fleet}/detach` |  |  |
 | fleets-drain | gap | `fleets drain` |  | [wp-fleets-relay](#wp-fleets-relay) |  |
 | fleets-secrets-key | gap | `fleets secrets-key` |  | [wp-fleets-relay](#wp-fleets-relay) | The fleet page shows the fingerprint and prints the CLI command. |
+| links-unlink | gap |  | `POST /a/{sqid}/links/{id}/unlink` | [wp-cli-verbs](#wp-cli-verbs) |  |
+| links-ls | both | `links ls` | `GET /a/{sqid}/fleet` |  |  |
 
 ## instances
 
@@ -327,6 +329,7 @@ Discussion #738.
 - `activity` (observe), console has `GET /a/{sqid}/apps/{app}/activity`
 - `account-error-level` (observe), console has `POST /a/{sqid}/errors/level`
 - `account-analytics` (observe), console has `POST /a/{sqid}/analytics/setting`
+- `links-unlink` (fleets), console has `POST /a/{sqid}/links/{id}/unlink`
 - `team-list` (team), console has `GET /a/{sqid}/team`
 - `team-invite` (team), console has `POST /a/{sqid}/invite`, `POST /a/{sqid}/invite/revoke`
 - `team-remove` (team), console has `POST /a/{sqid}/members/remove`
@@ -413,6 +416,7 @@ Discussion #742.
 | op-system-group-roll | operator | `system group plan`<br>`system group status`<br>`system group roll`<br>`system group resume`<br>`system group rollback`<br>`system group return`<br>`system group abandon`<br>`system group close-lost`<br>`system group replace`<br>`system group remove`<br>`system group cancel-drain`<br>`system group probe start`<br>`system group probe resume`<br>`system group probe status`<br>`system group probe abandon`<br>`system group probe close-lost` |  | Group maintenance from an operator machine. |
 | op-system-demos | operator | `system demos status`<br>`system demos serving`<br>`system demos takedown`<br>`system demos takedown-status`<br>`system demos reports`<br>`system demos reports resolve` |  | Demo serving, takedowns and reports. |
 | op-system-managed-fleets | operator | `system managed-fleets show`<br>`system managed-fleets set` |  | The managed-fleet catalog. |
+| op-link | operator | `link create`<br>`link status`<br>`link publish`<br>`link unpublish`<br>`link rotate`<br>`link remove` |  | Operator only: a link speaks for the whole deployment, so its doors need a system operator (apiSystemRoller). |
 
 ### box-local
 

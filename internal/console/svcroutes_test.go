@@ -181,6 +181,20 @@ var closedDoors = []string{
 	// Setting a fleet's secrets key decides who can read the fleet's future
 	// secrets. Same cut, and owner-gated inside.
 	"PUT /api/cli/fleets/{account}/{fleet}/secrets-key",
+	// A linked deployment's card, listed and unlinked by a person: the
+	// Fleet tab's section for the CLI (linked deployments spec §5.3, §5.4).
+	// Same cut as the fleet doors; the unlink is owner-gated inside.
+	"GET /api/cli/links/{account}",
+	"DELETE /api/cli/links/{account}/{id}",
+	// The home side of a link: this deployment's own link to a serving
+	// console (linked deployments spec §5.1-§5.3). Deployment-wide like
+	// the system doors, and gated inside the same way (apiSystemRoller).
+	"POST /api/cli/link/start",
+	"GET /api/cli/link",
+	"POST /api/cli/link/publications",
+	"DELETE /api/cli/link/publications/{name}",
+	"POST /api/cli/link/rotate",
+	"DELETE /api/cli/link",
 	// Minting, rotating and revoking a SERVICE credential is the same cut
 	// seen from the other side: these are the doors that hand out authority,
 	// so a credential must never reach them — not even the admin one, and
@@ -457,7 +471,9 @@ func TestEveryCLIDoorNamesItsRoles(t *testing.T) {
 	}
 	cliGate := map[string]string{}
 	for _, d := range src.decls {
-		if d.Kind == "kindPlain" {
+		// The link doors name no roles: linkRoute admits a link
+		// credential alone (TestLinkDoorsRefuseEveryOtherBearer).
+		if d.Kind == "kindPlain" || d.Kind == "kindLink" {
 			continue
 		}
 		if d.Gate != "" && gateNamed[d.Gate] == nil {
@@ -874,11 +890,12 @@ type cliSource struct {
 	funcs map[string]*ast.FuncDecl // by bare name
 	gated []string                 // patterns of cli-kind declarations
 	plain []muxDoor                // plain declarations
+	link  []muxDoor                // kindLink declarations
 	decls []scannedDecl            // every declaration, in order
 }
 
 // routeKindNames are the kinds a declaration may name.
-var routeKindNames = map[string]bool{"kindPlain": true, "kindCLI": true, "kindCLIJournaled": true, "kindCLIScoped": true}
+var routeKindNames = map[string]bool{"kindPlain": true, "kindCLI": true, "kindCLIJournaled": true, "kindCLIScoped": true, "kindLink": true}
 
 // scanCLISource parses the package and classifies every route declaration
 // in it. Anything it cannot classify is an error rather than a silent skip:
@@ -1072,11 +1089,21 @@ func (src *cliSource) readDecl(t *testing.T, el ast.Expr) {
 	if hasBuild && !hasHandler {
 		handler = buildLiteral(b)
 	}
-	cli := d.Kind != "kindPlain"
+	cli := d.Kind != "kindPlain" && d.Kind != "kindLink"
 	_, hasAllow := fields["Allow"]
 	_, hasTarget := fields["Target"]
 	_, hasRefused := fields["Refused"]
-	if cli {
+	if d.Kind == "kindLink" {
+		// A linked deployment's door: under /api/link, behind linkRoute
+		// alone, which admits no role (a link principal holds none).
+		if !strings.HasPrefix(strings.TrimPrefix(pattern[strings.Index(pattern, " ")+1:], " "), "/api/link") {
+			t.Errorf("%s: declared kindLink but is not under /api/link", pattern)
+		}
+		if hasAllow || hasTarget || hasRefused {
+			t.Errorf("%s at %s: a kindLink declaration with Allow, Target or Refused, which only cli kinds read", pattern, at)
+		}
+		src.link = append(src.link, muxDoor{pattern: pattern, handler: handler})
+	} else if cli {
 		src.gated = append(src.gated, pattern)
 		if !strings.Contains(pattern, "/api/cli/") {
 			t.Errorf("%s: declared %s but is not under /api/cli/", pattern, d.Kind)
@@ -1095,6 +1122,9 @@ func (src *cliSource) readDecl(t *testing.T, el ast.Expr) {
 		// and is therefore gated by nothing at all.
 		if strings.Contains(pattern, "/api/cli/") {
 			t.Errorf("%s at %s: declared kindPlain, bypassing the role gate", pattern, at)
+		}
+		if strings.Contains(pattern, "/api/link") {
+			t.Errorf("%s at %s: declared kindPlain, bypassing linkRoute", pattern, at)
 		}
 		if hasAllow || hasTarget || hasRefused {
 			t.Errorf("%s at %s: a plain declaration with Allow, Target or Refused, which only cli kinds read", pattern, at)
@@ -1459,6 +1489,30 @@ func TestAuthCLIFamilyResolvesOnlyPersons(t *testing.T) {
 		}
 	}
 
+	// The link doors: linkRoute is the one resolver site for kindLink. A
+	// link handler reads the principal linkRoute put on the context
+	// (linkPrincipalFrom) and resolves no bearer itself, nor reads the CLI
+	// gate's principal; linkRoute itself resolves through CLIPrincipal.
+	if len(src.link) == 0 {
+		t.Error("no kindLink declarations found; the link doors moved or the walker is broken")
+	}
+	for _, d := range src.link {
+		sel, ok := d.handler.(*ast.SelectorExpr)
+		if !ok {
+			t.Errorf("%s: a kindLink handler must be a (*Server) method expression", d.pattern)
+			continue
+		}
+		fd := src.funcs[sel.Sel.Name]
+		if fd == nil {
+			t.Errorf("%s: handler %s not found", d.pattern, sel.Sel.Name)
+			continue
+		}
+		assertNoLinkResolver(t, src, d.pattern, fd.Body, map[string]bool{})
+	}
+	if lr := src.funcs["linkRoute"]; lr == nil || !callsSelector(lr.Body, "CLIPrincipal") {
+		t.Error("linkRoute does not resolve the bearer through CLIPrincipal")
+	}
+
 	// The positive half: the three doors of the family that DO read a
 	// bearer must read it through cliUser. Without this the test above
 	// would still pass if a handler stopped authenticating altogether.
@@ -1506,6 +1560,41 @@ func assertBodyResolvesOnlyPersons(t *testing.T, src *cliSource, what string, bo
 		case "CLIPrincipal", "CLITokenAddress", "principalFrom":
 			t.Errorf("%s: resolves a bearer through %s at %s — the /auth/cli/ family must go through cliUser, which answers only for a person",
 				what, id.Name, src.fset.Position(id.Pos()))
+		}
+		return true
+	})
+}
+
+// assertNoLinkResolver fails if body, or a (*Server) method or package
+// function it calls (transitively, within the package), resolves a bearer:
+// CLIPrincipal, CLITokenAddress, cliUser or bearer, or reads the CLI gate's
+// principal (principalFrom). seen stops the descent at a function already
+// read.
+func assertNoLinkResolver(t *testing.T, src *cliSource, what string, body *ast.BlockStmt, seen map[string]bool) {
+	t.Helper()
+	if body == nil {
+		return
+	}
+	ast.Inspect(body, func(n ast.Node) bool {
+		var name string
+		switch n := n.(type) {
+		case *ast.SelectorExpr:
+			name = n.Sel.Name
+		case *ast.Ident:
+			name = n.Name
+		default:
+			return true
+		}
+		switch name {
+		case "CLIPrincipal", "CLITokenAddress", "cliUser", "bearer", "principalFrom":
+			t.Errorf("%s: resolves a bearer through %s at %s; a link door reads linkRoute's principal (linkPrincipalFrom)",
+				what, name, src.fset.Position(n.Pos()))
+		case "linkRoute":
+		default:
+			if fd, ok := src.funcs[name]; ok && !seen[name] {
+				seen[name] = true
+				assertNoLinkResolver(t, src, what, fd.Body, seen)
+			}
 		}
 		return true
 	})
@@ -1649,8 +1738,8 @@ func TestEveryClosedDoorRefusesAServiceCredential(t *testing.T) {
 		}
 		seen++
 	}
-	if seen != len(closedDoors) || seen != 89 {
-		t.Errorf("walked %d closed doors, want all %d (and 89 today: three domain purchase doors, two managed admission doors, the fleet show door, two managed configuration doors, three environment ownership doors, instance-token, three door-key doors, the routes door, the regional placements write, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, the forwarded db read, seven fleets, the fleet secrets key door, four services, two email credentials, email pause, the build probe, the swap policy, the copy count, the interactive setting, the interactive session door, two app policy doors, two app region doors, the live tenancy read, the layout read, the activation-cancel door, ten system doors, three deployment-wide antivirus, the PDF status door, three platform geoip doors, two pointer digest doors, the hostname history status, the channel resign, two release authorize doors, four store-entitlement doors, two account plan doors, two billing problem doors, the billing revenue and payments doors, the billing house door, and the claimed source door)",
+	if seen != len(closedDoors) || seen != 97 {
+		t.Errorf("walked %d closed doors, want all %d (and 97 today: three domain purchase doors, two managed admission doors, the fleet show door, two managed configuration doors, three environment ownership doors, instance-token, three door-key doors, the routes door, the regional placements write, instances-manifest, the app update policy, sidecars-manifest, the route-channel move, three instance update settings doors, two db replica doors, the forwarded db read, seven fleets, the fleet secrets key door, the two person link doors (list and unlink), the six home link doors, four services, two email credentials, email pause, the build probe, the swap policy, the copy count, the interactive setting, the interactive session door, two app policy doors, two app region doors, the live tenancy read, the layout read, the activation-cancel door, ten system doors, three deployment-wide antivirus, the PDF status door, three platform geoip doors, two pointer digest doors, the hostname history status, the channel resign, two release authorize doors, four store-entitlement doors, two account plan doors, two billing problem doors, the billing revenue and payments doors, the billing house door, and the claimed source door)",
 			seen, len(closedDoors))
 	}
 }

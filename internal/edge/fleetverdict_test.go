@@ -156,7 +156,7 @@ func TestFleetArmVerdictIsWhatReloadRefuses(t *testing.T) {
 			hub := tunnels && HubArmed(func(k string) string {
 				return map[string]string{"CARLOS_TUNNEL_HOST": c.tunnelHost, "CARLOS_FLEET": c.fleet}[k]
 			})
-			v := FleetArmVerdict(routes, owners, hub, tunnels)
+			v := FleetArmVerdict(routes, ForwardOwners{Fleets: owners}, hub, tunnels)
 			got := slices.Sorted(maps.Keys(v.Refused))
 			want := slices.Sorted(slices.Values(c.refused))
 			if !slices.Equal(got, want) {

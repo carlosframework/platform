@@ -360,7 +360,7 @@ func (s *Server) finishDemoPurge(ctx context.Context, d DemoRow, now time.Time) 
 		args []any
 	}{
 		{`INSERT INTO demo_host_tombstones(host,demo_id,purged_at) VALUES(?,?,?) ON CONFLICT(host) DO NOTHING`, []any{d.Host, d.ID, now.Unix()}},
-		{`DELETE FROM apps WHERE account_id=? AND app=? AND demo_id=? AND deleted_at!=0`, []any{d.AccountID, d.App, d.ID}},
+		{`DELETE FROM apps WHERE account_id=? AND app=? AND demo_id=? AND deleted_at!=0 AND linked_link_id=''`, []any{d.AccountID, d.App, d.ID}},
 		{`UPDATE demo_apps SET state='retired',purged_at=? WHERE demo_id=?`, []any{now.Unix(), d.ID}},
 		{`DELETE FROM demo_retirements WHERE demo_id=?`, []any{d.ID}},
 	} {

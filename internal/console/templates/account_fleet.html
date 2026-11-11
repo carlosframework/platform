@@ -39,6 +39,31 @@
 {{else if .FleetsKnown}}<p class="small">No fleets of your own yet.</p>
 {{else}}<p class="small">Your fleets could not be read just now.</p>{{end}}
 
+<h2>{{.LinkSection.Heading}}</h2>
+<p class="small">{{.LinkSection.Intro}}</p>
+{{if .LinkedDeployments}}
+{{range .LinkedDeployments}}
+<div class="sectionhead">
+  <h3>{{.Name}}</h3>
+  {{if $.IsOwner}}<form method="post" action="{{$.Base}}/links/{{.ID}}/unlink" class="inline">
+    <input type="hidden" name="csrf" value="{{$.CSRF}}">
+    <button type="submit" class="btn-sm btn-secondary">{{$.LinkSection.Unlink}}</button>
+  </form>{{end}}
+</div>
+<p class="small">{{.LinkedText}}</p>
+{{if .Removing}}<p><span class="chip chip-canary">{{.StateText}}</span></p>
+{{else if .SeenKnown}}<p>{{if .Reachable}}<span class="chip chip-health-ok">{{$.LinkSection.Reachable}}</span>{{else}}<span class="chip chip-stale">{{$.LinkSection.NotReachable}}</span>{{end}}
+  {{if .StateText}}<span class="small">{{.StateText}}</span>{{end}}</p>{{end}}
+{{if or .Apps (not .Removing) (not .AppsKnown)}}<h4>{{$.LinkSection.AppsHeading}}</h4>
+{{if .Apps}}<ul>
+  {{range .Apps}}<li><a href="{{$.Nav}}/apps/{{.Name}}">{{.Name}}</a>{{if .URL}} <a href="{{.URL}}">{{.URL}}</a>{{end}} <span class="chip chip-env">{{$.LinkSection.Kind}}</span></li>
+  {{end}}
+</ul>{{else if not .AppsKnown}}<p class="small">{{$.LinkSection.Unreadable}}</p>
+{{else}}<p class="small">{{$.LinkSection.NoApps}}</p>{{end}}{{end}}
+{{end}}
+{{else if .LinkedDeploymentsKnown}}<p class="small">{{.LinkSection.Empty}}</p>
+{{else}}<p class="small">{{.LinkSection.Unreadable}}</p>{{end}}
+
 <h2>Bring your own fleet</h2>
 <p>Run your apps on hardware you own — an office box, a Raspberry Pi, your own cloud account.
 Your boxes dial out to the platform; nothing connects in.</p>

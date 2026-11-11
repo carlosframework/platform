@@ -40,6 +40,12 @@ const (
 	// The shim deletes an app-set copy from every response it did not
 	// hijack, so an app cannot make the hub read its body as a 101.
 	UpgradedHeader = "Carlos-Tunnel-Upgraded"
+	// LinkAppHeader names the published app a request on a link channel is
+	// for (linked deployments spec §6.3): the serving side's app name. Only
+	// the hub sets it, on requests it sends down a link channel; it strips a
+	// client's copy from every request. The home side maps it to its own
+	// app, and refuses a request that names no published app.
+	LinkAppHeader = "Carlos-Link-App"
 	// CapsHeader is sent on /register; CapUpgrade says this box runs the
 	// shim. Additive: an old hub ignores it (§4.9).
 	CapsHeader = "Carlos-Tunnel-Caps"

@@ -1,7 +1,42 @@
 {{define "cli_approve"}}{{template "top" .}}
-<h1>{{.CLIText "cli.title"}}</h1>
+<h1>{{.Heading}}</h1>
 {{if .Error}}<p class="error">{{.Error}}</p>{{end}}
-{{if .Request}}
+{{if and .Request .Request.IsLink}}
+<p class="lede">{{.LinkLede}}</p>
+<p class="tile-value"><code>{{.Request.UserCode}}</code></p>
+<p><strong>{{.LinkCheck}}</strong></p>
+<div class="banner">
+  <p><strong>{{.Request.LinkName}}</strong>.
+     <span class="small">{{.LinkNote}}</span></p>
+  <p><strong>From</strong> {{emptyOrDash .Request.RemoteAddr}}{{if .Place.Text}}, {{.Place.Text}}{{end}}
+     {{- if .Place.Attribution}} <span class="small">(<a href="{{.Place.AttributionURL}}">{{.Place.Attribution}}</a>)</span>{{end}}</p>
+  <p class="small">{{.StartedText}} Expires {{fmtTime .Request.ExpiresAt}}</p>
+</div>
+{{if .LinkAccounts}}
+<p>{{.LinkGrant}}</p>
+<p>{{.LinkNotMe}}</p>
+<form class="signin" method="post" action="/auth/cli/approve">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <input type="hidden" name="code" value="{{.Request.UserCode}}">
+  <label for="link-account">{{.LinkPick}}</label>
+  <select id="link-account" name="account">
+    {{- range .LinkAccounts}}
+    <option value="{{.Sqid}}">{{$.LinkOption .}}</option>
+    {{- end}}
+  </select>
+  <button type="submit" name="action" value="approve">Approve</button>
+  <button class="linkish" type="submit" name="action" value="deny">That wasn't me</button>
+</form>
+{{else}}
+<p>{{.LinkNone}}</p>
+<p>{{.LinkNotMe}}</p>
+<form class="signin" method="post" action="/auth/cli/approve">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <input type="hidden" name="code" value="{{.Request.UserCode}}">
+  <button class="linkish" type="submit" name="action" value="deny">That wasn't me</button>
+</form>
+{{end}}
+{{else if .Request}}
 <p class="lede">{{.Lede}}</p>
 <p class="tile-value"><code>{{.Request.UserCode}}</code></p>
 <p><strong>{{.CLIText "cli.check"}}</strong></p>

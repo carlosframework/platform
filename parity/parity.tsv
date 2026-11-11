@@ -150,6 +150,8 @@ fleets-tag-box	fleets	both	fleets tag-box	POST /a/{sqid}/fleets/{fleet}/tags
 fleets-detach-box	fleets	both	fleets detach-box	POST /a/{sqid}/fleets/{fleet}/detach			
 fleets-drain	fleets	gap	fleets drain		wp-fleets-relay		
 fleets-secrets-key	fleets	gap	fleets secrets-key		wp-fleets-relay		The fleet page shows the fingerprint and prints the CLI command.
+links-unlink	fleets	gap		POST /a/{sqid}/links/{id}/unlink	wp-cli-verbs		
+links-ls	fleets	both	links ls	GET /a/{sqid}/fleet			
 
 # team
 team-list	team	gap		GET /a/{sqid}/team	wp-cli-verbs		The CLI cannot list members.
@@ -214,6 +216,7 @@ op-system-roles	operator	operator	system box role ; system group role				Box and
 op-system-group-roll	operator	operator	system group plan ; system group status ; system group roll ; system group resume ; system group rollback ; system group return ; system group abandon ; system group close-lost ; system group replace ; system group remove ; system group cancel-drain ; system group probe start ; system group probe resume ; system group probe status ; system group probe abandon ; system group probe close-lost				Group maintenance from an operator machine.
 op-system-demos	operator	operator	system demos status ; system demos serving ; system demos takedown ; system demos takedown-status ; system demos reports ; system demos reports resolve				Demo serving, takedowns and reports.
 op-system-managed-fleets	operator	operator	system managed-fleets show ; system managed-fleets set				The managed-fleet catalog.
+op-link	operator	operator	link create ; link status ; link publish ; link unpublish ; link rotate ; link remove				Operator only: a link speaks for the whole deployment, so its doors need a system operator (apiSystemRoller).
 
 # box
 bootstrap	box	box-local	bootstrap				Prepares a host, as root.
