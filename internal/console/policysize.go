@@ -66,14 +66,24 @@ type sizeCommittedBox struct {
 // sizeBoxes is the boxes recs can be placed on, sorted by label, with each
 // one's memory total.
 //
-// Eligible are the platform boxes of status.LoadBoxesComplete and the
-// active roster rows of every fleet the account owns. With records, a
+// A record placed on a fleet (registry.FleetPlacement of its Region) runs
+// on that fleet's boxes and nowhere else (#875): it makes no platform box
+// eligible. With no records, appFleet is the fleet the app is placed on
+// ("" for none) and stands in for them. When every record, or the app, is
+// placed on a fleet, the eligible boxes are the active roster rows of those
+// fleets alone, and no platform listing is read.
+//
+// Otherwise eligible are the platform boxes of status.LoadBoxesComplete and
+// the active roster rows of every fleet the account owns. With records, a
 // platform box counts when it is not stale and in the region of one of
 // them (homeRegionIn on both sides) and its known served_pools do not
 // exclude that record, or when its edges file lists one of their hosts.
 // Both paths require fresh status. With no records, defaultPool applies
 // across regions; nil means the pool is unknown and excludes no box.
 // Every active fleet box of the account counts.
+//
+// A placed fleet the account does not own, or that is gone, leaves the
+// read incomplete.
 //
 // A box's total is, in order: its edges file's box_mem_total_mib; region
 // HA's headroom mem_total_mib (ruling C3); its own status report's
@@ -83,10 +93,103 @@ type sizeCommittedBox struct {
 // or a fleet's roster could not be read, or an edges file could not be read
 // or parsed. A failed listing of the status reports or of control/edges/ is
 // the error, and no boxes.
-func (s *Server) sizeBoxes(ctx context.Context, acct *Account, recs []provision.Record, defaultPool *string) (boxes []sizeBox, complete bool, err error) {
+func (s *Server) sizeBoxes(ctx context.Context, acct *Account, recs []provision.Record, defaultPool *string, appFleet string) (boxes []sizeBox, complete bool, err error) {
 	if s.cfg.Releases == nil {
 		return nil, false, errors.New("no deployment bucket")
 	}
+	placed := map[string]bool{}
+	var platformRecs []provision.Record
+	for _, r := range recs {
+		if f, ok := registry.FleetPlacement(r.Region); ok {
+			placed[f] = true
+		} else {
+			platformRecs = append(platformRecs, r)
+		}
+	}
+	if len(recs) == 0 && appFleet != "" {
+		placed[appFleet] = true
+	}
+	fleetOnly := len(placed) > 0 && len(platformRecs) == 0
+	complete = true
+	if !fleetOnly {
+		boxes, complete, err = s.sizePlatformBoxes(ctx, platformRecs, defaultPool)
+		if err != nil {
+			return nil, false, err
+		}
+	}
+
+	reg, fleets, err := s.systemFleets()
+	if err != nil {
+		s.policyLogf("console: size check: fleets: %v", err)
+		complete = false
+	}
+	found := map[string]bool{}
+	for _, f := range fleets {
+		if f.Account != acct.Sqid || (fleetOnly && !placed[f.Name]) {
+			continue
+		}
+		found[f.Name] = true
+		roster, err := reg.ListFleetBoxes(f.Name)
+		if err != nil {
+			s.policyLogf("console: size check: fleet %s roster: %v", f.Name, err)
+			complete = false
+			continue
+		}
+		// The fleet's own status reports, the prefix systemBoxes reads.
+		// Read only when the fleet has an active box.
+		active := slices.IndexFunc(roster, func(fb registry.FleetBox) bool { return fb.Status == "active" }) >= 0
+		var fleetReports map[string]*status.Box
+		if active {
+			fr, frComplete, err := status.LoadBoxesComplete(ctx, release.NewPrefixStore(s.cfg.Releases, "fleets/"+f.Name+"/"))
+			if err != nil || !frComplete {
+				s.policyLogf("console: size check: fleet %s status reports (complete %t): %v", f.Name, frComplete, err)
+				complete = false
+			}
+			fleetReports = make(map[string]*status.Box, len(fr))
+			for i := range fr {
+				if _, dup := fleetReports[fr[i].Label]; !dup {
+					fleetReports[fr[i].Label] = &fr[i]
+				}
+			}
+		}
+		for _, fb := range roster {
+			if fb.Status != "active" {
+				continue
+			}
+			sb := sizeBox{Box: fb.Label, fleet: f.Name, report: fleetReports[fb.Label]}
+			if sb.report != nil {
+				sb.Region = sb.report.Region
+			}
+			boxes = append(boxes, sb)
+		}
+	}
+	for f := range placed {
+		if !found[f] && err == nil {
+			s.policyLogf("console: size check: placed fleet %s is not one of the account's fleets", f)
+			complete = false
+		}
+	}
+	// A box with no total in an edges file falls back to its own status
+	// report's memory total, when the report is fresh (ruling, Task 9
+	// review): fleet boxes publish no edges file, so this is their total.
+	now := time.Now()
+	for i := range boxes {
+		b := &boxes[i]
+		if b.TotalMiB > 0 || b.report == nil || status.BoxStale(*b.report, now, status.SnapshotPeriod) {
+			continue
+		}
+		if m := b.report.Metrics; m != nil && m.MemTotalBytes != nil && *m.MemTotalBytes > 0 {
+			b.TotalMiB = *m.MemTotalBytes >> 20
+		}
+	}
+	slices.SortStableFunc(boxes, func(a, b sizeBox) int { return strings.Compare(a.Box, b.Box) })
+	return boxes, complete, nil
+}
+
+// sizePlatformBoxes is sizeBoxes's platform half: the eligible platform
+// boxes for recs (none of them fleet-placed), or for defaultPool with no
+// records, each with its edges file total.
+func (s *Server) sizePlatformBoxes(ctx context.Context, recs []provision.Record, defaultPool *string) (boxes []sizeBox, complete bool, err error) {
 	reports, complete, err := status.LoadBoxesComplete(ctx, s.cfg.Releases)
 	if err != nil {
 		return nil, false, fmt.Errorf("status reports: %w", err)
@@ -135,63 +238,6 @@ func (s *Server) sizeBoxes(ctx context.Context, acct *Account, recs []provision.
 		seen[b.Label] = true
 		boxes = append(boxes, sizeBox{Box: b.Label, Region: b.Region, TotalMiB: f.total, report: &reports[i]})
 	}
-
-	reg, fleets, err := s.systemFleets()
-	if err != nil {
-		s.policyLogf("console: size check: fleets: %v", err)
-		complete = false
-	}
-	for _, f := range fleets {
-		if f.Account != acct.Sqid {
-			continue
-		}
-		roster, err := reg.ListFleetBoxes(f.Name)
-		if err != nil {
-			s.policyLogf("console: size check: fleet %s roster: %v", f.Name, err)
-			complete = false
-			continue
-		}
-		// The fleet's own status reports, the prefix systemBoxes reads.
-		// Read only when the fleet has an active box.
-		active := slices.IndexFunc(roster, func(fb registry.FleetBox) bool { return fb.Status == "active" }) >= 0
-		var fleetReports map[string]*status.Box
-		if active {
-			fr, frComplete, err := status.LoadBoxesComplete(ctx, release.NewPrefixStore(s.cfg.Releases, "fleets/"+f.Name+"/"))
-			if err != nil || !frComplete {
-				s.policyLogf("console: size check: fleet %s status reports (complete %t): %v", f.Name, frComplete, err)
-				complete = false
-			}
-			fleetReports = make(map[string]*status.Box, len(fr))
-			for i := range fr {
-				if _, dup := fleetReports[fr[i].Label]; !dup {
-					fleetReports[fr[i].Label] = &fr[i]
-				}
-			}
-		}
-		for _, fb := range roster {
-			if fb.Status != "active" {
-				continue
-			}
-			sb := sizeBox{Box: fb.Label, fleet: f.Name, report: fleetReports[fb.Label]}
-			if sb.report != nil {
-				sb.Region = sb.report.Region
-			}
-			boxes = append(boxes, sb)
-		}
-	}
-	// A box with no total in an edges file falls back to its own status
-	// report's memory total, when the report is fresh (ruling, Task 9
-	// review): fleet boxes publish no edges file, so this is their total.
-	for i := range boxes {
-		b := &boxes[i]
-		if b.TotalMiB > 0 || b.report == nil || status.BoxStale(*b.report, now, status.SnapshotPeriod) {
-			continue
-		}
-		if m := b.report.Metrics; m != nil && m.MemTotalBytes != nil && *m.MemTotalBytes > 0 {
-			b.TotalMiB = *m.MemTotalBytes >> 20
-		}
-	}
-	slices.SortStableFunc(boxes, func(a, b sizeBox) int { return strings.Compare(a.Box, b.Box) })
 	return boxes, complete, nil
 }
 
@@ -262,8 +308,8 @@ func (e sizeEdges) servesAny(hosts map[string]bool) bool {
 // any size: 409 (string 1) when the size's MemoryMax is more than a quarter
 // of the smallest known total, naming that box. small and standard are
 // never refused for an unknown total or an incomplete read.
-func (s *Server) sizeCapacityCheck(ctx context.Context, acct *Account, recs []provision.Record, size cgroup.Size, defaultPool *string) ([]sizeBox, *doorRefusal) {
-	boxes, complete, err := s.sizeBoxes(ctx, acct, recs, defaultPool)
+func (s *Server) sizeCapacityCheck(ctx context.Context, acct *Account, recs []provision.Record, size cgroup.Size, defaultPool *string, appFleet string) ([]sizeBox, *doorRefusal) {
+	boxes, complete, err := s.sizeBoxes(ctx, acct, recs, defaultPool, appFleet)
 	if err != nil {
 		s.policyLogf("console: size check: %v", err)
 		complete = false
@@ -363,7 +409,20 @@ func (s *Server) policySizeCheck(ctx context.Context, acct *Account, app string,
 		// Only a complete empty record set may use the app's default pool.
 		// Unread records or manifests retain the conservative all-box check.
 		var defaultPool *string
+		appFleet := ""
 		if ok && len(recs) == 0 {
+			// An app placed on a fleet is sized against that fleet's boxes
+			// alone (#875), whatever its default pool.
+			placement, err := s.sizeAppPlacement(acct, app)
+			switch {
+			case err == nil:
+				appFleet, _ = registry.FleetPlacement(placement)
+			case sizeAboveStandard(c.size):
+				s.policyLogf("console: size check %s/%s: placement: %v", acct.Sqid, app, err)
+				return nil, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: sizeUnreadMsg}
+			}
+		}
+		if ok && len(recs) == 0 && appFleet == "" {
 			manifest, err := provision.GetManifest(ctx, s.cfg.Releases, acct.Sqid, app)
 			switch {
 			case err == nil:
@@ -375,7 +434,7 @@ func (s *Server) policySizeCheck(ctx context.Context, acct *Account, app string,
 				return nil, &doorRefusal{Status: http.StatusServiceUnavailable, Msg: sizeUnreadMsg}
 			}
 		}
-		boxes, ref := s.sizeCapacityCheck(ctx, acct, recs, c.size, defaultPool)
+		boxes, ref := s.sizeCapacityCheck(ctx, acct, recs, c.size, defaultPool, appFleet)
 		if ref != nil {
 			return nil, ref
 		}
@@ -408,4 +467,17 @@ func (s *Server) policySizeRecords(ctx context.Context, acct *Account, app, host
 		return nil, false
 	}
 	return recs, true
+}
+
+// sizeAppPlacement is the app's placement as the change door reads it
+// (appPlacement); with no registry, the stored column alone.
+func (s *Server) sizeAppPlacement(acct *Account, app string) (string, error) {
+	if s.cfg.Registry == "" {
+		return s.store.AppPlacement(acct.ID, app)
+	}
+	reg, err := openRegistry(s.cfg.Registry)
+	if err != nil {
+		return "", err
+	}
+	return s.appPlacement(reg, acct, app)
 }

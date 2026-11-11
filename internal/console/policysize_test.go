@@ -87,7 +87,7 @@ func checkSizes(t *testing.T, s *Server, acct *Account, recs []provision.Record,
 	t.Helper()
 	out := map[string]*doorRefusal{}
 	for _, n := range names {
-		_, ref := s.sizeCapacityCheck(context.Background(), acct, recs, mustSize(t, n), nil)
+		_, ref := s.sizeCapacityCheck(context.Background(), acct, recs, mustSize(t, n), nil, "")
 		out[n] = ref
 	}
 	return out
@@ -167,7 +167,7 @@ func TestSizeCapacityRefusesAboveStandardWhenATotalIsMissing(t *testing.T) {
 	}
 
 	putSizeEdges(t, fx.rel, "betty", 0, 16384) // region HA's headroom only
-	boxes, complete, err := fx.srv.sizeBoxes(context.Background(), acct, recs, nil)
+	boxes, complete, err := fx.srv.sizeBoxes(context.Background(), acct, recs, nil, "")
 	if err != nil || !complete {
 		t.Fatalf("sizeBoxes = %v, %v", complete, err)
 	}
@@ -245,7 +245,7 @@ func TestSizeCapacityReadsATotalFromTheBoxsStatusReport(t *testing.T) {
 		t.Fatalf("large with no report from bx-1 = %+v, want 409 naming bx-1", r)
 	}
 	putSizeReport(t, fleet, "bx-1", "", time.Now(), fresh)
-	boxes, complete, err := fx.srv.sizeBoxes(context.Background(), acct, recs, nil)
+	boxes, complete, err := fx.srv.sizeBoxes(context.Background(), acct, recs, nil, "")
 	if err != nil || !complete {
 		t.Fatalf("sizeBoxes = %v, %v", complete, err)
 	}
@@ -295,7 +295,7 @@ func TestSizeBoxesComeFromTheListingsNotTheEdgesFiles(t *testing.T) {
 	reg.Close()
 	recs := []provision.Record{sizeRecord(t, fx.rel, fx.sqid, "shop", shopHost, "")}
 
-	boxes, complete, err := fx.srv.sizeBoxes(context.Background(), acct, recs, nil)
+	boxes, complete, err := fx.srv.sizeBoxes(context.Background(), acct, recs, nil, "")
 	if err != nil || !complete {
 		t.Fatalf("sizeBoxes = %v, %v", complete, err)
 	}
@@ -306,7 +306,7 @@ func TestSizeBoxesComeFromTheListingsNotTheEdgesFiles(t *testing.T) {
 
 	// With no records (an app default before any instance), every
 	// non-stale platform box and the account's active fleet boxes.
-	boxes, complete, err = fx.srv.sizeBoxes(context.Background(), acct, nil, nil)
+	boxes, complete, err = fx.srv.sizeBoxes(context.Background(), acct, nil, nil, "")
 	if err != nil || !complete {
 		t.Fatalf("sizeBoxes with no records = %v, %v", complete, err)
 	}
@@ -324,7 +324,7 @@ func TestSizeCapacityRefusesAboveStandardWhenTheBoxListingIsIncomplete(t *testin
 	putFixtureObject(t, fx.rel, "status/boxes/zed.json", []byte("{not json"))
 	recs := []provision.Record{sizeRecord(t, fx.rel, fx.sqid, "shop", shopHost, "")}
 
-	if _, complete, _ := fx.srv.sizeBoxes(context.Background(), acct, recs, nil); complete {
+	if _, complete, _ := fx.srv.sizeBoxes(context.Background(), acct, recs, nil, ""); complete {
 		t.Fatal("sizeBoxes says complete with an unreadable status report")
 	}
 	got := checkSizes(t, fx.srv, acct, recs, "large", "standard")
@@ -348,7 +348,7 @@ func TestSizeCommittedReportsEachBox(t *testing.T) {
 	putSizeReport(t, release.NewPrefixStore(fx.rel, "fleets/fx/"), "bx-1", "", time.Now(),
 		&status.BoxMetrics{SizeCommittedMiB: &fc, MemTotalBytes: &ft, MemAvailBytes: &fa})
 
-	boxes, complete, err := fx.srv.sizeBoxes(context.Background(), acct, nil, nil)
+	boxes, complete, err := fx.srv.sizeBoxes(context.Background(), acct, nil, nil, "")
 	if err != nil || !complete {
 		t.Fatalf("sizeBoxes = %v, %v", complete, err)
 	}
@@ -435,5 +435,128 @@ func TestPolicySizeCheckReadsOnlyOnASizeChange(t *testing.T) {
 		if l, le, g := cs.requests(); l+le+g != 0 {
 			t.Fatalf("%s made %d lists, %d ETag lists and %d gets of edges or status, want none", body, l, le, g)
 		}
+	}
+}
+
+// #875: an app placed on a fleet runs on that fleet's boxes and nowhere
+// else, so its size is judged against them alone. A small platform box and
+// another of the account's fleets do not cap it, and the platform listings
+// are not read (an unreadable platform report leaves the read complete).
+func TestSizeChecksAFleetPlacedAppAgainstItsFleetOnly(t *testing.T) {
+	t.Parallel()
+	fx, acct := sizeFx(t)
+	now := time.Now()
+	putSizeReport(t, fx.rel, "annie", "", now, nil)
+	putSizeEdges(t, fx.rel, "annie", 3847, 0, shopHost)
+	putFixtureObject(t, fx.rel, "status/boxes/zed.json", []byte("{not json"))
+	sizeFleet(t, fx, "classic", fx.sqid, "box-1")
+	sizeFleet(t, fx, "other", fx.sqid, "bo-1")
+	big, small := int64(7990)<<20, int64(2048)<<20
+	putSizeReport(t, release.NewPrefixStore(fx.rel, "fleets/classic/"), "box-1", "", now, &status.BoxMetrics{MemTotalBytes: &big})
+	putSizeReport(t, release.NewPrefixStore(fx.rel, "fleets/other/"), "bo-1", "", now, &status.BoxMetrics{MemTotalBytes: &small})
+	placed := []provision.Record{sizeRecord(t, fx.rel, fx.sqid, "shop", shopHost, registry.PlacementTarget("classic"))}
+
+	want := []sizeBox{{Box: "box-1", TotalMiB: 7990, fleet: "classic"}}
+	boxes, complete, err := fx.srv.sizeBoxes(context.Background(), acct, placed, nil, "")
+	if err != nil || !complete || !reflect.DeepEqual(noReports(boxes), want) {
+		t.Fatalf("sizeBoxes for a fleet-placed record = %+v, %v, %v, want %+v complete", boxes, complete, err, want)
+	}
+	// No records yet: the app's own placement stands in for them.
+	boxes, complete, err = fx.srv.sizeBoxes(context.Background(), acct, nil, nil, "classic")
+	if err != nil || !complete || !reflect.DeepEqual(noReports(boxes), want) {
+		t.Fatalf("sizeBoxes for a fleet-placed app = %+v, %v, %v, want %+v complete", boxes, complete, err, want)
+	}
+	// The quarter rule still holds on the fleet's own box: 7990 MiB (a
+	// t4g.large) allows 1997 MiB, short of xlarge's 2048.
+	if r := checkSizes(t, fx.srv, acct, placed, "xlarge")["xlarge"]; r == nil || r.Status != http.StatusConflict ||
+		!strings.Contains(r.Msg, "the memory on box-1 (7990 MiB)") {
+		t.Fatalf("xlarge on box-1 (7990 MiB) = %+v, want 409 naming box-1", r)
+	}
+	if r := checkSizes(t, fx.srv, acct, placed, "large")["large"]; r != nil {
+		t.Fatalf("large on box-1 (7990 MiB) = %+v, want it to pass", r)
+	}
+	sixteen := int64(16384) << 20
+	putSizeReport(t, release.NewPrefixStore(fx.rel, "fleets/classic/"), "box-1", "", now, &status.BoxMetrics{MemTotalBytes: &sixteen})
+	if r := checkSizes(t, fx.srv, acct, placed, "xlarge")["xlarge"]; r != nil {
+		t.Fatalf("xlarge on box-1 (16384 MiB) = %+v, want it to pass", r)
+	}
+
+	// The same app unplaced is still judged against every box it may land
+	// on, and the unreadable platform report counts again.
+	unplaced := []provision.Record{placed[0]}
+	unplaced[0].Region = ""
+	if _, complete, _ := fx.srv.sizeBoxes(context.Background(), acct, unplaced, nil, ""); complete {
+		t.Fatal("sizeBoxes for a platform record says complete with an unreadable status report")
+	}
+	if r := checkSizes(t, fx.srv, acct, unplaced, "xlarge")["xlarge"]; r == nil {
+		t.Fatal("xlarge for a platform record passed, want a refusal")
+	}
+}
+
+// A record naming a fleet the account does not own (or no longer has) is
+// not a fleet with no boxes: the read is incomplete, so above standard is
+// refused.
+func TestSizeRefusesAboveStandardForAnUnknownPlacedFleet(t *testing.T) {
+	t.Parallel()
+	fx, acct := sizeFx(t)
+	sizeFleet(t, fx, "fy", "zzz", "by-1")
+	recs := []provision.Record{sizeRecord(t, fx.rel, fx.sqid, "shop", shopHost, registry.PlacementTarget("fy"))}
+
+	boxes, complete, err := fx.srv.sizeBoxes(context.Background(), acct, recs, nil, "")
+	if err != nil || complete || len(boxes) != 0 {
+		t.Fatalf("sizeBoxes = %+v, %v, %v, want no boxes and incomplete", boxes, complete, err)
+	}
+	got := checkSizes(t, fx.srv, acct, recs, "xlarge", "standard")
+	if r := got["xlarge"]; r == nil || r.Status != http.StatusServiceUnavailable {
+		t.Fatalf("xlarge = %+v, want 503 (string 3)", r)
+	}
+	if got["standard"] != nil {
+		t.Fatalf("standard = %+v, want it to pass", got["standard"])
+	}
+}
+
+// The door, end to end: an app with no instances yet, placed on a fleet,
+// sets a default size its fleet's box can hold even though a platform box
+// could not.
+func TestPolicyDoorSizesAFleetPlacedAppAgainstItsFleet(t *testing.T) {
+	t.Parallel()
+	fx := newPolicyFx(t, "code-policy-fleet-size")
+	now := time.Now()
+	putSizeReport(t, fx.rel, "annie", "", now, nil)
+	putSizeEdges(t, fx.rel, "annie", 3847, 0)
+	sizeFleet(t, fx.consoleFixture, "classic", fx.sqid, "box-1")
+	big := int64(16384) << 20
+	putSizeReport(t, release.NewPrefixStore(fx.rel, "fleets/classic/"), "box-1", "", now, &status.BoxMetrics{MemTotalBytes: &big})
+
+	st, _, out := fx.put(t, "shop", `{"default_size":"xlarge"}`, policyCreate)
+	if st != http.StatusConflict || !strings.Contains(errorOf(t, out), "the memory on annie (3847 MiB)") {
+		t.Fatalf("xlarge unplaced = %d %s, want 409 naming annie", st, out)
+	}
+	if err := fx.st.SetAppPlacement(OpsAccountID, "shop", registry.PlacementTarget("classic")); err != nil {
+		t.Fatal(err)
+	}
+	if st, _, out := fx.put(t, "shop", `{"default_size":"xlarge"}`, policyCreate); st != http.StatusOK {
+		t.Fatalf("xlarge placed on classic = %d %s, want 200", st, out)
+	}
+}
+
+// One platform record among fleet-placed ones keeps the platform boxes it
+// may land on and every fleet of the account in the check.
+func TestSizeChecksMixedRecordsAgainstBothPlatformAndFleets(t *testing.T) {
+	t.Parallel()
+	fx, acct := sizeFx(t)
+	putSizeReport(t, fx.rel, "annie", "", time.Now(), nil)
+	putSizeEdges(t, fx.rel, "annie", 3847, 0, shopHost)
+	sizeFleet(t, fx, "classic", fx.sqid, "box-1")
+	sizeFleet(t, fx, "other", fx.sqid, "bo-1")
+	recs := []provision.Record{
+		sizeRecord(t, fx.rel, fx.sqid, "shop", shopHost, ""),
+		sizeRecord(t, fx.rel, fx.sqid, "shop", "shop-b.example.com", registry.PlacementTarget("classic")),
+	}
+
+	boxes, complete, err := fx.srv.sizeBoxes(context.Background(), acct, recs, nil, "")
+	want := []sizeBox{{Box: "annie", TotalMiB: 3847}, {Box: "bo-1", fleet: "other"}, {Box: "box-1", fleet: "classic"}}
+	if err != nil || !complete || !reflect.DeepEqual(noReports(boxes), want) {
+		t.Fatalf("sizeBoxes = %+v, %v, %v, want %+v complete", boxes, complete, err, want)
 	}
 }
