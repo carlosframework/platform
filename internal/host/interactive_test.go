@@ -492,6 +492,23 @@ func (d *ixDoor) wantStatus(t *testing.T, state string) {
 	}
 }
 
+// wantEndAfterStatus is wantEnd where another connection's Status frames
+// may come first on the shared channel; it skips those, nothing else.
+func (d *ixDoor) wantEndAfterStatus(t *testing.T) interactive.End {
+	t.Helper()
+	for {
+		f := d.next(t)
+		if f.kind == interactive.KindStatus {
+			continue
+		}
+		var e interactive.End
+		if f.kind != interactive.KindEnd || json.Unmarshal(f.payload, &e) != nil {
+			t.Fatalf("frame %q %s, want an End", f.kind, f.payload)
+		}
+		return e
+	}
+}
+
 func (d *ixDoor) wantEnd(t *testing.T) interactive.End {
 	t.Helper()
 	f := d.next(t)
@@ -2099,7 +2116,11 @@ func TestInteractiveWorkerReaderGivesUpWhenReplacedDuringOpen(t *testing.T) {
 		waitFor(t, "the replacement", func() bool { return s.ctx.Err() != nil })
 	}
 	wd.session()
-	if e := wd.door.wantEnd(t); e.Reason != interactive.EndReplaced {
+	// The door's frames come from both connections on one channel. The old
+	// session sends its End before the new one dials, but each connection
+	// is read on its own goroutine, so the new session's Status can be
+	// queued first (#897: frame 's' {"state":"starting"}, want an End).
+	if e := wd.door.wantEndAfterStatus(t); e.Reason != interactive.EndReplaced {
 		t.Fatalf("the old session's end %+v, want replaced", e)
 	}
 	waitFor(t, "the new session to start", func() bool { return len(wd.launch.calls()) == 1 })
