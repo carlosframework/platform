@@ -128,3 +128,58 @@ func TestAlertRestartsRuleRowStatesItsThreshold(t *testing.T) {
 		t.Fatalf("restarts when = %q", v.When)
 	}
 }
+
+// TestAlertVerifyRulesWords: the restore drill's per-host rules name the
+// host in their title and the box in their what line. verify_unverified's
+// what line ends with its reason's label after a colon, read from the rule's
+// value, and the metrics page shows the label too. An unknown reason leaves
+// the approved what line as it is. verify_coverage is one per box.
+func TestAlertVerifyRulesWords(t *testing.T) {
+	now := alertT0
+	note := func(rule string, value float64) alertNote {
+		sig := newAlertSignals()
+		sig.add(alertSignal{Key: alertKey{alertScopeFleet, rule, "box-a"}, Level: alertRuleLevel(rule), Firing: true, Value: value, At: now})
+		in := alertIncident{Scope: alertScopeFleet, Rule: rule, Level: alertRuleLevel(rule), Members: []string{"box-a"}, OpenedAt: now}
+		return alertEmitNote(alertEmit{Incident: in, Kind: alertKindFire}, sig, now)
+	}
+
+	n := note("verify_failed@shop", 1)
+	if h := alertHeadline(n); h != "Restore test failed (shop) on box-a" {
+		t.Errorf("failed headline = %q", h)
+	}
+	if n.What != "A restore test of an instance's copy failed on box-a." {
+		t.Errorf("failed what = %q", n.What)
+	}
+	if n.HowLong != alerting.BoxRuleText["verify_failed"].HowLong || n.WhatToDo != alerting.BoxRuleText["verify_failed"].WhatToDo {
+		t.Errorf("failed lines = %q / %q", n.HowLong, n.WhatToDo)
+	}
+
+	moving := alerting.VerifyReasonValue("moving")
+	n = note("verify_unverified@blog", moving)
+	if h := alertHeadline(n); h != "Restore test not running (blog) on box-a" {
+		t.Errorf("unverified headline = %q", h)
+	}
+	if n.What != "box-a couldn't test an instance's copy three nights in a row: the instance was moving to another box." {
+		t.Errorf("unverified what = %q", n.What)
+	}
+	if n.WhatToDo != "Check the reason above. If the instance is moving or was just recreated, it clears on its own." {
+		t.Errorf("unverified what to do = %q", n.WhatToDo)
+	}
+	if _, body := renderEmail(n); !strings.Contains(body, ": box-a couldn't test an instance's copy three nights in a row: the instance was moving to another box.\n") {
+		t.Errorf("email body does not carry the reason in the what line:\n%s", body)
+	}
+	if got := alertValueText("verify_unverified@blog", moving); got != "the instance was moving to another box" {
+		t.Errorf("metrics page value = %q", got)
+	}
+	if n = note("verify_unverified@blog", 0); n.What != "box-a couldn't test an instance's copy three nights in a row." {
+		t.Errorf("unknown reason what = %q", n.What)
+	}
+
+	n = note("verify_coverage", 2)
+	if h := alertHeadline(n); h != "Restore tests behind on box-a" {
+		t.Errorf("coverage headline = %q", h)
+	}
+	if n.What != "Some instances on box-a haven't had a restore test for more than 7 days." {
+		t.Errorf("coverage what = %q", n.What)
+	}
+}

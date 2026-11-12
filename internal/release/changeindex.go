@@ -50,7 +50,8 @@ var dataPrefixes = map[string]bool{
 // ChangeScope maps a bucket key to the scope whose generation a write to it
 // bumps. The scopes are apps/<a>/<b> (except the data prefixes, and also
 // bumped by that app's policy, control/app-policy/<a>/<b>.json), accounts/<a>,
-// control/certs, control/edges and the exact system/managed-fleets.json key;
+// control/certs, control/edges, control/verify/<ref> (one per box's
+// control/verify/<ref>.json) and the exact system/managed-fleets.json key;
 // every other key reports ok=false.
 func ChangeScope(key string) (scope string, ok bool) {
 	if key == "system/managed-fleets.json" || key == "control/demo-moved.json" {
@@ -83,6 +84,14 @@ func ChangeScope(key string) (scope string, ok bool) {
 		if parts[1] == "app-policy" && len(parts) == 4 && parts[2] != "" {
 			if b, ok := strings.CutSuffix(parts[3], ".json"); ok && b != "" {
 				return "apps/" + parts[2] + "/" + b, true
+			}
+		}
+		// control/verify/<ref>.json is one box's restore-drill record
+		// (member backups spec §3): each record is its own scope, so a
+		// reader re-reads only the box whose record moved.
+		if parts[1] == "verify" && len(parts) == 3 {
+			if ref, ok := strings.CutSuffix(parts[2], ".json"); ok && ref != "" {
+				return "control/verify/" + ref, true
 			}
 		}
 	}

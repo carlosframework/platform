@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"testing"
 	"time"
@@ -39,7 +40,9 @@ func TestAGroupBoxResolvesItsReferenceBeforeTheAgentStarts(t *testing.T) {
 				}
 				return "123456789012", "i-0a61f580df1acfa65", nil
 			}
-			getenv := groupEnv(tc.env)
+			env := map[string]string{"CARLOS_DATA_DIR": t.TempDir()}
+			maps.Copy(env, tc.env)
+			getenv := groupEnv(env)
 			var lines []string
 			logf := func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
 			ranAt, label := -1, ""

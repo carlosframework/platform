@@ -9,16 +9,24 @@ import (
 	"github.com/carlosframework/platform/internal/clireg"
 
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"io/fs"
 	"log"
 	"os"
 	"os/exec"
+	"os/signal"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/carlosframework/platform/internal/activator"
+	"github.com/carlosframework/platform/internal/boxself"
+	"github.com/carlosframework/platform/internal/dbreads"
 	"github.com/carlosframework/platform/internal/dbverify"
 	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
@@ -263,30 +271,86 @@ func firstLine(s string) string {
 	return line
 }
 
-// defaultHibernateMax caps one drill run. Each verification is a full restore
-// from S3, so an uncapped nightly pass over a growing fleet is a bill that
-// grows with it (the request-cost discipline internal/lease's LeaseTTL comment
-// records). 25 covers today's fleets in a single run and keeps a large one
-// fully covered within days, oldest-first.
-const defaultHibernateMax = 25
+// The nightly drill's defaults. The budget is the run's deadline: a box
+// whose fleet takes longer works through it over several nights, oldest
+// first, rather than restoring into the working day. There is no count cap
+// by default; the budget bounds the run.
+const (
+	defaultHibernateBudget  = 45 * time.Minute
+	defaultHibernateMax     = 0
+	defaultHibernatePublish = 10 * time.Minute
+	// selfMaxAge is how old the agent's self record may be: it rewrites it
+	// every few minutes, so an older one names a box whose agent stopped.
+	selfMaxAge = 15 * time.Minute
+	// publishTimeout bounds each publish, on a context of its own: the
+	// run's may already have ended (P-10).
+	publishTimeout = 30 * time.Second
+	// selfWait is how long a run waits for a fresh self record before it
+	// gives up, asking every selfPoll: the unit starts after carlos-edge
+	// (the agent), but the agent writes self.json only once it knows the
+	// box's reference, so a boot catch-up run can start first (Fable P3-6).
+	selfWait = 5 * time.Minute
+	selfPoll = 15 * time.Second
+	// staleScratchAge is how old a carlos-hibernate-verify* scratch
+	// directory must be before a run removes it as a killed run's: longer
+	// than any run the unit starts (the 45-minute budget, then the final
+	// publish), so a run never removes another's that is still going.
+	staleScratchAge = 2 * time.Hour
+	// scratchPrefix names each run's scratch directory under TmpDir.
+	scratchPrefix = "carlos-hibernate-verify"
+)
+
+// hibernateVerifyOpts are the verb's flags.
+type hibernateVerifyOpts struct {
+	regPath, data string
+	max           int
+	budget        time.Duration
+	publishEvery  time.Duration
+}
+
+func parseHibernateVerifyFlags(args []string) (hibernateVerifyOpts, error) {
+	return parseHibernateVerifyFlagsTo(os.Stderr, args)
+}
+
+// parseHibernateVerifyFlagsTo parses the flags, writing usage and errors to
+// w. -publish-every is for tests and drills of the drill, so the usage text
+// leaves it out.
+func parseHibernateVerifyFlagsTo(w io.Writer, args []string) (hibernateVerifyOpts, error) {
+	var o hibernateVerifyOpts
+	fs := flag.NewFlagSet("ops hibernate-verify", flag.ContinueOnError)
+	fs.SetOutput(w)
+	fs.StringVar(&o.regPath, "registry", "", "registry database (default <data>/registry.db)")
+	fs.StringVar(&o.data, "data", "", "data directory (default $CARLOS_DATA_DIR or "+defaultDataDir+")")
+	fs.DurationVar(&o.budget, "budget", defaultHibernateBudget, "how long one run may take; hosts it does not reach keep their previous verdict")
+	fs.IntVar(&o.max, "max", defaultHibernateMax, "most replicas to restore in one run (0 = no cap)")
+	visible := flag.NewFlagSet(fs.Name(), flag.ContinueOnError)
+	visible.SetOutput(w)
+	fs.VisitAll(func(f *flag.Flag) { visible.Var(f.Value, f.Name, f.Usage) })
+	fs.DurationVar(&o.publishEvery, "publish-every", defaultHibernatePublish, "how often a run publishes what it has finished")
+	fs.Usage = cliflag.Usage(visible, "")
+	if err := fs.Parse(args); err != nil {
+		return hibernateVerifyOpts{}, err
+	}
+	return o, nil
+}
 
 // runHibernateVerify — restore-drill the hibernating instances' replicas, the
-// set /etc/litestream.yml deliberately omits, and publish the verdicts.
+// set /etc/litestream.yml deliberately omits, and publish the verdicts to
+// this box's own record, control/verify/<ref>.json.
 //
-// Exit status carries corruption only: a damaged replica fails the run (the
-// oneshot unit lands in 'failed' where fleet sweeps see it), while replicas
-// the pass could not decide are recorded as unverified and do NOT fail it.
-// Conflating the two would either cry wolf on every S3 blip or — worse —
-// train an operator to ignore a red run.
+// Exit status carries corruption, and a run that could not start: a damaged
+// replica fails the run (the oneshot unit lands in 'failed' where fleet
+// sweeps see it), while replicas the pass could not decide are recorded as
+// unverified and do NOT fail it. Conflating the two would either cry wolf on
+// every S3 blip or — worse — train an operator to ignore a red run.
 func runHibernateVerify(args []string) {
-	fs := flag.NewFlagSet("ops hibernate-verify", flag.ExitOnError)
-	regPath := fs.String("registry", "", "registry database (default <data>/registry.db)")
-	data := fs.String("data", "", "data directory (default $CARLOS_DATA_DIR or "+defaultDataDir+")")
-	max := fs.Int("max", defaultHibernateMax, "most replicas to restore in one run (0 = no cap)")
-	fs.Usage = cliflag.Usage(fs, "")
-	_ = fs.Parse(args)
-
-	ctx := context.Background()
+	opts, err := parseHibernateVerifyFlags(args)
+	if errors.Is(err, flag.ErrHelp) {
+		return
+	}
+	if err != nil {
+		os.Exit(2)
+	}
 	cfg, err := activator.ConfigFromEnv()
 	if err != nil {
 		log.Fatalf("hibernate-verify: %v", err)
@@ -297,92 +361,333 @@ func runHibernateVerify(args []string) {
 		fmt.Println("hibernate-verify: CARLOS_HIBERNATE_BUCKET unset — no hibernating replicas on this box")
 		return
 	}
-
-	dir := dataDir(*data)
-	rp := *regPath
+	// A stop (systemd's SIGTERM) abandons the host in progress and still
+	// publishes what the run finished.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	dir := dataDir(opts.data)
+	rp := opts.regPath
 	if rp == "" {
 		rp = dir + "/registry.db"
 	}
-	reg, err := registry.Open(rp)
+	r := hibernateRun{
+		Root:         os.Geteuid() == 0,
+		Cfg:          cfg,
+		OpenStore:    openDeployStore,
+		Region:       strings.TrimSpace(os.Getenv("CARLOS_REGION")),
+		DataDir:      dir,
+		RegPath:      rp,
+		TmpDir:       os.TempDir(), // the unit points TMPDIR at disk
+		Now:          time.Now,
+		Budget:       opts.budget,
+		Max:          opts.max,
+		PublishEvery: opts.publishEvery,
+		SelfWait:     selfWait,
+		Sleep:        sleepCtx,
+		Logf:         log.Printf,
+	}
+	if code := r.run(ctx); code != 0 {
+		stop()
+		os.Exit(code)
+	}
+}
+
+// readBoxSelf and readDrillAssignment are the drill's two monitor-file
+// readers (boxself.ReadFresh, boxself.ReadAssignment); a test counts their
+// calls.
+var (
+	readBoxSelf         = boxself.ReadFresh
+	readDrillAssignment = boxself.ReadAssignment
+)
+
+// hibernateRun is one run of the verb with everything it reads from the
+// box named, so a test can run it whole.
+type hibernateRun struct {
+	// Root is a run as effective uid 0, which run refuses first of all.
+	Root         bool
+	Cfg          *activator.Config
+	OpenStore    func(context.Context) (release.Store, error)
+	Region       string // CARLOS_REGION: the region an instance's record must name
+	DataDir      string
+	RegPath      string
+	TmpDir       string
+	Now          func() time.Time
+	Budget       time.Duration
+	Max          int
+	PublishEvery time.Duration
+	// SelfWait is how long to wait for a fresh self record, asking every
+	// selfPoll through Sleep (false: stopped while waiting).
+	SelfWait time.Duration
+	Sleep    func(ctx context.Context, d time.Duration) bool
+	Logf     func(format string, args ...any)
+}
+
+// sleepCtx waits d, or until ctx ends (false).
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+// run is the verb's body; it returns the exit code.
+//
+// It refuses to run (non-zero, nothing published) without a fresh self
+// record from the agent: the record's key is this box's reference, and a
+// run that guessed one (the hostname) would publish under a name no reader
+// looks for, or another box's.
+func (r hibernateRun) run(ctx context.Context) int {
+	// Root is refused before any monitor file is read or the deployment
+	// store is touched (census ruling ls284, #280): self.json, which names
+	// the record this run would replace, is written by the agent as the
+	// carlos user, so root would be taking its authority from a file an
+	// agent-user process controls. The unit runs as carlos.
+	if r.Root {
+		r.Logf("hibernate-verify: NOT RUN: refusing to run as root; the drill trusts records the carlos user writes, so run it as carlos (carlos-hibernate-verify.service does)")
+		return 1
+	}
+	if r.Cfg == nil {
+		fmt.Println("hibernate-verify: CARLOS_HIBERNATE_BUCKET unset — no hibernating replicas on this box")
+		return 0
+	}
+	// A killed run's restored databases are reclaimed whatever this run
+	// goes on to do: before the self record, the store and both
+	// empty-fleet returns, so a box whose last host has left still clears
+	// them (re-review item 9).
+	r.clearCrashedScratch()
+	self, err := readBoxSelf(r.DataDir, r.Now(), selfMaxAge)
+	for waited := time.Duration(0); err != nil && waited < r.SelfWait; waited += selfPoll {
+		if waited == 0 {
+			r.Logf("hibernate-verify: no fresh self record at %s yet (%v); waiting up to %s for the agent to write one", boxself.SelfPath(r.DataDir), err, r.SelfWait)
+		}
+		if !r.Sleep(ctx, selfPoll) {
+			break
+		}
+		self, err = readBoxSelf(r.DataDir, r.Now(), selfMaxAge)
+	}
 	if err != nil {
-		log.Fatalf("hibernate-verify: open registry %s: %v", rp, err)
+		r.Logf("hibernate-verify: NOT RUN: no fresh self record at %s (%v); publishing nothing rather than under a name that may not be this box's", boxself.SelfPath(r.DataDir), err)
+		return 1
+	}
+	// A fleet box's region is its placement (fleet/<name>), which its
+	// records name too.
+	if _, fleet := registry.FleetPlacement(r.Region); !dbreads.ValidRegion(r.Region) && !fleet {
+		r.Logf("hibernate-verify: NOT RUN: CARLOS_REGION %q is not a region, so no verdict could be bound to an instance", r.Region)
+		return 1
+	}
+	store, err := r.OpenStore(ctx)
+	if err != nil {
+		r.Logf("hibernate-verify: NOT RUN: the deployment bucket, which holds the instances' records and this box's verdicts: %v", err)
+		return 1
+	}
+	reg, err := registry.Open(r.RegPath)
+	if err != nil {
+		r.Logf("hibernate-verify: NOT RUN: open registry %s: %v", r.RegPath, err)
+		return 1
 	}
 	hosts, err := HibernatingHosts(reg)
+	reg.Close()
 	if err != nil {
-		log.Fatalf("hibernate-verify: %v", err)
-	}
-	if len(hosts) == 0 {
-		fmt.Println("hibernate-verify: no hibernating instances registered on this box")
-		return
+		r.Logf("hibernate-verify: NOT RUN: %v", err)
+		return 1
 	}
 
-	// The prior record does two jobs: it orders this run (stalest first) and
-	// it carries the verdicts this run's cap will not revisit.
-	store, storeErr := openDeployStore(ctx)
-	var prior *dbverify.Record
-	if storeErr == nil {
-		if prior, err = dbverify.Load(ctx, store); err != nil {
-			log.Printf("hibernate-verify: reading %s: %v (continuing; this run starts the record over)", dbverify.Key, err)
-			prior = nil
+	// The record loaded at the start is every publish's prior in this run,
+	// never the run's own last publish, so a streak moves once per run
+	// (P2-16). It also orders the run, stalest first.
+	ref := self.Ref
+	prior, err := dbverify.Load(ctx, store, ref)
+	if err != nil {
+		if len(hosts) == 0 {
+			r.Logf("hibernate-verify: reading %s: %v; no hosts here, and whether a record needs clearing is unknown, so nothing is published", dbverify.KeyFor(ref), err)
+			return 1
 		}
+		r.Logf("hibernate-verify: reading %s: %v (continuing; this run starts the record over)", dbverify.KeyFor(ref), err)
+		prior = nil
 	}
 
-	tmp, err := os.MkdirTemp("", "carlos-hibernate-verify")
+	set, why := selectHosts(self, r.DataDir, r.Now(), hosts, r.Cfg.Prefix)
+	if why != "" {
+		r.Logf("hibernate-verify: %s; this box drills none of its %d HA hosts and records each as no_assignment", why, len(set.NoAssignment))
+	}
+	pub := newVerifyPublisher(ctx, store, ref, prior, set.Fleet, set.NoAssignment, r.DataDir, r.Now, r.Logf)
+
+	if len(set.Fleet) == 0 {
+		// Nothing for this box to vouch for (P-13). A record left from
+		// earlier runs would keep vouching, or alarming, for hosts long
+		// gone, so an existing one is replaced by an empty one; with none,
+		// there is nothing to say.
+		if prior == nil {
+			fmt.Println("hibernate-verify: no hibernating instances for this box to drill")
+			return 0
+		}
+		pub.publish(nil)
+		fmt.Println("hibernate-verify: no hibernating instances for this box to drill; its record is cleared")
+		return 0
+	}
+
+	tmp, err := os.MkdirTemp(r.TmpDir, scratchPrefix)
 	if err != nil {
-		log.Fatalf("hibernate-verify: %v", err)
+		r.Logf("hibernate-verify: NOT RUN: scratch: %v", err)
+		return 1
 	}
 	defer os.RemoveAll(tmp)
 
-	now := time.Now()
-	results := VerifyHibernating(ctx, cfg, OldestFirst(hosts, prior), *max, now, tmp)
-	fleet := make([]string, 0, len(hosts))
-	for _, h := range hosts {
-		fleet = append(fleet, h.Host)
-	}
-	rec := dbverify.Merge(prior, boxLabel(), now, fleet, results)
-
-	// Publication is best-effort and LOUD when it fails: the drill's value is
-	// that someone can read the result without a session on this box, so a
-	// silent failure to publish would leave exactly the blind spot this verb
-	// exists to remove.
-	switch {
-	case storeErr != nil:
-		log.Printf("hibernate-verify: NOT PUBLISHED (%v) — the verdicts below exist only in this log", storeErr)
-	default:
-		if err := dbverify.Publish(ctx, store, rec); err != nil {
-			log.Printf("hibernate-verify: NOT PUBLISHED: %v — the verdicts below exist only in this log", err)
-		} else {
-			fmt.Printf("hibernate-verify: published %s (%d hosts, %d unverified)\n", dbverify.Key, len(rec.Hosts), rec.Unverified())
-		}
-	}
+	d := Drill{Cfg: r.Cfg, Store: store, Region: r.Region, SelfRef: ref, TmpDir: tmp,
+		Budget: r.Budget, Max: r.Max, PublishEvery: r.PublishEvery}
+	results := VerifyHibernating(ctx, d, OldestFirst(set.Drill, prior), r.Now, pub.publish)
+	rec := pub.last
 
 	if n := rec.Failures(); n > 0 {
-		os.RemoveAll(tmp) // log.Fatal skips the defer
-		log.Fatalf("hibernate-verify: %d replica(s) did not restore clean", n)
+		r.Logf("hibernate-verify: %d replica(s) did not restore clean", n)
+		return 1
 	}
 	// Count what was PROVEN, not what was visited: an unverified host is not
 	// coverage, and a summary that said otherwise would be the same comfortable
 	// lie this verb exists to remove.
 	proven := 0
 	for _, v := range results {
-		if v.OK {
+		if v.OK() {
 			proven++
 		}
 	}
-	fmt.Printf("hibernate-verify: %d of %d hibernating replicas proven this run (%d visited, %d in the fleet)\n",
-		proven, len(hosts), len(results), len(hosts))
+	fmt.Printf("hibernate-verify: %d of %d replicas this box drills proven this run (%d visited, %d in its record)\n",
+		proven, len(set.Drill), len(results), len(set.Fleet))
+	return 0
 }
 
-// boxLabel names the writing box in the published record. The hostname is
-// enough — the record is informational, unlike the cold-standby snapshot
-// sidecar, whose Box field guards against a standby clobbering the dead box's
-// registry.
-func boxLabel() string {
-	h, err := os.Hostname()
-	if err != nil || h == "" {
-		return "unknown"
+// clearCrashedScratch removes what a killed run left in the drill's own
+// scratch root (TmpDir, the unit's %C/carlos-verify): each directory whose
+// name starts with scratchPrefix and that is older than staleScratchAge,
+// which holds restored tenant databases a deferred removal never reached
+// (SIGKILL, an OOM kill, a power cut). Only TmpDir's own entries are
+// considered, no pattern is expanded, a symlink or anything that is not a
+// directory is left alone, and a failure is logged and does not stop the
+// run (Fable P2-4).
+func (r hibernateRun) clearCrashedScratch() {
+	ents, err := os.ReadDir(r.TmpDir)
+	if err != nil {
+		r.Logf("hibernate-verify: clearing crashed runs' scratch in %s: %v", r.TmpDir, err)
+		return
 	}
-	return h
+	for _, e := range ents {
+		if !strings.HasPrefix(e.Name(), scratchPrefix) || e.Type()&fs.ModeType != fs.ModeDir {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || r.Now().Sub(info.ModTime()) <= staleScratchAge {
+			continue
+		}
+		p := filepath.Join(r.TmpDir, e.Name())
+		if err := os.RemoveAll(p); err != nil {
+			r.Logf("hibernate-verify: clearing a crashed run's scratch %s: %v", p, err)
+			continue
+		}
+		r.Logf("hibernate-verify: removed a crashed run's scratch %s (last changed %s)", p, info.ModTime().UTC().Format(time.RFC3339))
+	}
+}
+
+// verifyPublisher publishes a run's results: each call merges everything
+// the run has finished so far, plus the hosts with no assignment, into the
+// record loaded at the run's start, publishes it to this box's key and
+// writes the local alert copy.
+//
+// Streaks come from the run-start record, but what is published respects
+// what a landing move removed meanwhile (Astra P2-4): known is the hosts
+// of the last record this run saw in the bucket (the run-start one, then
+// each it published), and a host in known that the bucket's record has
+// lost was removed by the landing. It is dropped from this publish and
+// every later one in the run, in the bucket and in the local copy.
+type verifyPublisher struct {
+	ctx     context.Context
+	store   release.Store
+	ref     string
+	prior   *dbverify.Record
+	fleet   []string
+	extra   map[string]dbverify.Verdict
+	dataDir string
+	now     func() time.Time
+	logf    func(string, ...any)
+	last    *dbverify.Record
+	known   map[string]bool
+	dropped map[string]bool
+}
+
+func newVerifyPublisher(ctx context.Context, store release.Store, ref string, prior *dbverify.Record, fleet []string,
+	extra map[string]dbverify.Verdict, dataDir string, now func() time.Time, logf func(string, ...any)) *verifyPublisher {
+	p := &verifyPublisher{ctx: ctx, store: store, ref: ref, prior: prior, fleet: fleet, extra: extra,
+		dataDir: dataDir, now: now, logf: logf, known: map[string]bool{}, dropped: map[string]bool{}}
+	if prior != nil {
+		for h := range prior.Hosts {
+			p.known[h] = true
+		}
+	}
+	return p
+}
+
+// publish is best-effort and LOUD when it fails: the drill's value is that
+// someone can read the result without a session on this box. Its context
+// is its own, 30 seconds, and survives the run's: a run out of time, or
+// stopped, still publishes what it finished. The local copy is written
+// whether or not the publish succeeded, so the box's own alerts see it.
+// It reports whether the bucket took the record.
+func (p *verifyPublisher) publish(results map[string]dbverify.Verdict) bool {
+	all := make(map[string]dbverify.Verdict, len(results)+len(p.extra))
+	for h, v := range p.extra {
+		all[h] = v
+	}
+	for h, v := range results {
+		all[h] = v
+	}
+	rec := dbverify.Merge(p.prior, p.ref, p.now(), p.fleet, all)
+	for h := range p.dropped {
+		delete(rec.Hosts, h)
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(p.ctx), publishTimeout)
+	defer cancel()
+	gone, err := dbverify.PublishOver(ctx, p.store, rec, p.known)
+	for _, h := range gone {
+		p.dropped[h] = true
+		fmt.Printf("hibernate-verify: %s left this box's record while the run went on (a move landed); not publishing it again\n", h)
+	}
+	p.last = rec
+	ok := err == nil
+	if ok {
+		p.known = map[string]bool{}
+		for h := range rec.Hosts {
+			p.known[h] = true
+		}
+		fmt.Printf("hibernate-verify: published %s (%d hosts, %d unverified)\n", dbverify.KeyFor(p.ref), len(rec.Hosts), rec.Unverified())
+	} else {
+		p.logf("hibernate-verify: NOT PUBLISHED: %v; the verdicts exist only in this log and %s", err, localVerifyPath(p.dataDir))
+	}
+	if err := writeLocalVerify(p.dataDir, rec); err != nil {
+		p.logf("hibernate-verify: local copy %s: %v", localVerifyPath(p.dataDir), err)
+	}
+	return ok
+}
+
+// localVerifyPath is the local alert copy, beside the agent's self record:
+// <data>/monitor/verify.json.
+func localVerifyPath(dataDir string) string {
+	return dbverify.LocalPath(dataDir)
+}
+
+// writeLocalVerify writes rec to the local alert copy whole through
+// boxself.WriteFile (no symlink followed, a random staging name, synced,
+// mode 0644, renamed into place, never over anything but a regular file),
+// so the agent reads one version or the other and never half of one. A
+// record over dbverify.LocalMax is refused.
+func writeLocalVerify(dataDir string, rec *dbverify.Record) error {
+	body, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	return boxself.WriteFile(localVerifyPath(dataDir), body, dbverify.LocalMax)
 }
 
 // openDeployStore resolves the deployment bucket the same way the agent's

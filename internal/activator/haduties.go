@@ -1,9 +1,7 @@
 package activator
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
 	"slices"
 	"strconv"
 	"strings"
@@ -398,22 +396,9 @@ func (a *Service) rememberDutyRelease(ctx context.Context, rt registry.Route, m 
 	_ = a.saveDuty(ctx, rt.Host, m.Lifetime, st, DutyState{Basis: DutyLocalRelease})
 }
 
-func dutyHRW(host string, refs []string) (string, bool) {
-	best := ""
-	var score [32]byte
-	for _, ref := range refs {
-		if ref == "" {
-			continue
-		}
-		h := sha256.Sum256([]byte(host + "\x00" + ref))
-		cmp := bytes.Compare(h[:], score[:])
-		if best == "" || cmp > 0 || (cmp == 0 && ref < best) {
-			best = ref
-			score = h
-		}
-	}
-	return best, best != ""
-}
+// dutyHRW is boxchoice.HRW, kept by this name for the duties' tests and
+// the two-box drain witness's linkname.
+func dutyHRW(host string, refs []string) (string, bool) { return boxchoice.HRW(host, refs) }
 
 func (a *Service) dutyEpoch(ref, iid string) uint64 {
 	a.duties.mu.Lock()

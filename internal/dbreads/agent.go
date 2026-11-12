@@ -18,7 +18,6 @@ import (
 
 	"github.com/carlosframework/platform/internal/dbdoor"
 	"github.com/carlosframework/platform/internal/provision"
-	"github.com/carlosframework/platform/internal/registry"
 	"github.com/carlosframework/platform/internal/release"
 )
 
@@ -205,26 +204,10 @@ func (a *Agent) dial(ctx context.Context) (net.Conn, error) {
 // fresh, and refused unless it is the instance the envelope named, still a
 // replicated instance, still in this box's region and not moving. A class,
 // pool or fleet change after the console admitted the read is a record
-// change.
+// change. ConfirmIdentity is the check; the restore drill shares it.
 func (a *Agent) check(ctx context.Context, req Request) (provision.Record, string, error) {
-	rec, err := provision.GetRecord(ctx, a.cfg.Store, req.Account, req.App, req.Host)
-	if errors.Is(err, os.ErrNotExist) {
-		return provision.Record{}, CodeRecordChanged, nil
-	}
-	if err != nil {
-		return provision.Record{}, "", err
-	}
-	inc, ierr := provision.Incarnation(rec.Account, rec.App, rec.Host, rec.CreatedAt)
-	_, fleet := registry.FleetPlacement(rec.Region)
-	switch {
-	case ierr != nil, inc != req.Incarnation, rec.Account != req.Account, rec.App != req.App,
-		rec.Host != req.Host, !provision.ValidHostShape(rec.Host), ClassRefusal(*rec) != "",
-		rec.Pool != "", fleet, rec.Region != a.cfg.Region:
-		return *rec, CodeRecordChanged, nil
-	case rec.Move != nil:
-		return *rec, CodeMoving, nil
-	}
-	return *rec, "", nil
+	return ConfirmIdentity(ctx, a.cfg.Store, Identity{Account: req.Account, App: req.App, Host: req.Host,
+		Region: a.cfg.Region, Incarnation: req.Incarnation})
 }
 
 func nonce() string {

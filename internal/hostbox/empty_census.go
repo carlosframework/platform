@@ -6,14 +6,17 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/carlosframework/platform/internal/hostguard"
+	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/carlosframework/platform/internal/hostclaim"
 	"github.com/carlosframework/platform/internal/registry"
+	"github.com/carlosframework/platform/internal/safefile"
 )
 
 type EmptyInstallationCensus struct {
@@ -221,6 +224,9 @@ func (c EmptyInstallationCensus) checkLocal(ctx context.Context, obs hostclaim.O
 			if rule, ok := rules[rel]; ok {
 				return rule.check(path, d)
 			}
+			if censusIsStage(rules, rel) {
+				return censusStageCheck(path, d)
+			}
 			if name == "units" && censusVendorUnitLink(root, path) {
 				return nil
 			}
@@ -252,9 +258,10 @@ func (c EmptyInstallationCensus) checkLocal(ctx context.Context, obs hostclaim.O
 // claim journals check their own records). The tagged forms are the precise
 // classes. None of them assigns anything to an installation.
 const (
-	censusFileTag = "file:"
-	censusTreeTag = "tree:"
-	censusLinkTag = "link:"
+	censusFileTag  = "file:"
+	censusTreeTag  = "tree:"
+	censusLinkTag  = "link:"
+	censusStageTag = "stage:"
 )
 
 // CensusFile classifies rel as one shared regular file.
@@ -263,6 +270,14 @@ func CensusFile(rel string) string { return censusFileTag + rel }
 // CensusTree classifies rel as a shared directory whose whole subtree may
 // hold only directories and regular files, still checked for the host name.
 func CensusTree(rel string) string { return censusTreeTag + rel }
+
+// CensusStages classifies rel as a directory whose direct entries may also
+// include a safefile writer's staging directories (safefile.IsStageName):
+// a crash between staging and rename leaves one, and the writer removes it
+// later (safefile.ReapStages). Each must be a real directory holding at
+// most one regular file named data. Every other entry of rel is censused
+// as before; rel itself must be a real directory.
+func CensusStages(rel string) string { return censusStageTag + rel }
 
 // CensusLink classifies rel as a symlink whose raw target is exactly target.
 func CensusLink(rel, target string) string { return censusLinkTag + rel + "\x00" + target }
@@ -277,7 +292,7 @@ func censusRules(entries []string, host string) (map[string]censusRule, error) {
 	for _, entry := range entries {
 		rule := censusRule{}
 		rel := entry
-		for _, tag := range []string{censusFileTag, censusTreeTag, censusLinkTag} {
+		for _, tag := range []string{censusFileTag, censusTreeTag, censusLinkTag, censusStageTag} {
 			if rest, ok := strings.CutPrefix(entry, tag); ok {
 				rule.kind, rel = tag, rest
 				break
@@ -317,7 +332,7 @@ func (r censusRule) check(path string, d fs.DirEntry) error {
 			return ErrTypedInventory
 		}
 		return nil
-	case censusTreeTag:
+	case censusTreeTag, censusStageTag:
 		if symlink || !d.IsDir() {
 			return ErrTypedInventory
 		}
@@ -336,6 +351,38 @@ func (r censusRule) check(path string, d fs.DirEntry) error {
 		return nil
 	}
 	return ErrTypedInventory
+}
+
+// censusIsStage reports whether rel is a staging directory's name directly
+// in a directory classified CensusStages.
+func censusIsStage(rules map[string]censusRule, rel string) bool {
+	rule, ok := rules[path.Dir(rel)]
+	return ok && rule.kind == censusStageTag && safefile.IsStageName(path.Base(rel))
+}
+
+// censusStageCheck accepts a writer's staging directory: a real directory
+// (not a symlink) holding nothing, or one regular file named data. It is
+// listed through safefile.OpenDir (on Linux no component followed, so a
+// stage swapped for a symlink after the walk's lstat is refused, never
+// listed), names and types only, no file opened. Its contents are not
+// walked further.
+func censusStageCheck(p string, d fs.DirEntry) error {
+	if d.Type()&os.ModeSymlink != 0 || !d.IsDir() {
+		return ErrTypedInventory
+	}
+	dir, err := safefile.OpenDir(p)
+	if err != nil {
+		return ErrTypedInventory
+	}
+	defer dir.Close()
+	entries, err := dir.ReadDir(3)
+	if err != nil && err != io.EOF {
+		return err
+	}
+	if len(entries) > 1 || len(entries) == 1 && (entries[0].Name() != "data" || !entries[0].Type().IsRegular()) {
+		return ErrTypedInventory
+	}
+	return filepath.SkipDir
 }
 
 // censusInTree reports whether the nearest classified ancestor of rel is a

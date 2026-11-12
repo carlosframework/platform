@@ -62,8 +62,14 @@ func TestEmptyCensusClassifiesSharedEntriesExactly(t *testing.T) {
 	write(at("opt", "store/v1/app"))
 	write(at("units", "a.service"))
 	link(at("units", "a.service"), at("units", "multi-user.target.wants/a.service"))
+	// A crashed safefile write's leftover beside the monitor files.
+	stage := "monitor/.carlos-write-0123456789abcdef0123456789abcdef"
+	write(at("data", stage+"/data"))
+	if err = os.Mkdir(at("data", "monitor/.carlos-write-fedcba9876543210fedcba9876543210"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	shared := map[string][]string{
-		"data":  {"opaque"},
+		"data":  {"opaque", CensusStages("monitor")},
 		"opt":   {CensusFile("bin"), CensusTree("store")},
 		"units": {CensusFile("a.service"), CensusLink("multi-user.target.wants/a.service", at("units", "a.service"))},
 	}
@@ -119,6 +125,16 @@ func TestEmptyCensusClassifiesSharedEntriesExactly(t *testing.T) {
 		}
 	}))
 	refuse("host-named foreign unit", created(at("units", "x@shop.example.service"), write))
+	refuse("a stage with a second file", created(at("data", stage+"/more"), write))
+	refuse("a stage's data as a symlink", func() func() {
+		path := at("data", stage+"/data")
+		remove(path)()
+		link(at("opt", "bin"), path)
+		return func() { remove(path)(); write(path) }
+	})
+	refuse("a stage-named symlink", created(at("data", "monitor/.carlos-write-00000000000000000000000000000000"), func(p string) { link(at("opt", "store"), p) }))
+	refuse("a near-miss stage name", created(at("data", "monitor/.carlos-write-abc/data"), write))
+	refuse("a stage below the stages directory", created(at("data", "monitor/sub/.carlos-write-11111111111111111111111111111111/data"), write))
 	refuse("file where a link is classified", func() func() {
 		path := at("units", "multi-user.target.wants/a.service")
 		remove(path)()

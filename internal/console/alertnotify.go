@@ -202,6 +202,28 @@ var alertCopy = map[string]string{
 	"rule.restarts.how_long":   alerting.BoxRuleText["restarts"].HowLong,
 	"rule.restarts.what_to_do": alerting.BoxRuleText["restarts"].WhatToDo,
 
+	// The restore drill's rules (member backups slice 2a). verify_failed
+	// and verify_unverified are per host: the title names the host, the
+	// what names the box. verify_unverified's what line ends with its
+	// reason's label after a colon (alertEmitNote).
+	"rule.verify_failed.title":      alerting.BoxRuleText["verify_failed"].Title,
+	"rule.verify_failed.what":       "A restore test of an instance's copy failed on %s.",
+	"rule.verify_failed.what.none":  "A restore test of an instance's copy failed.",
+	"rule.verify_failed.how_long":   alerting.BoxRuleText["verify_failed"].HowLong,
+	"rule.verify_failed.what_to_do": alerting.BoxRuleText["verify_failed"].WhatToDo,
+
+	"rule.verify_unverified.title":      alerting.BoxRuleText["verify_unverified"].Title,
+	"rule.verify_unverified.what":       "%s couldn't test an instance's copy three nights in a row.",
+	"rule.verify_unverified.what.none":  "An instance's copy couldn't be tested three nights in a row.",
+	"rule.verify_unverified.how_long":   alerting.BoxRuleText["verify_unverified"].HowLong,
+	"rule.verify_unverified.what_to_do": alerting.BoxRuleText["verify_unverified"].WhatToDo,
+
+	"rule.verify_coverage.title":      alerting.BoxRuleText["verify_coverage"].Title,
+	"rule.verify_coverage.what":       "Some instances on %s haven't had a restore test for more than 7 days.",
+	"rule.verify_coverage.what.none":  "Some instances haven't had a restore test for more than 7 days.",
+	"rule.verify_coverage.how_long":   alerting.BoxRuleText["verify_coverage"].HowLong,
+	"rule.verify_coverage.what_to_do": alerting.BoxRuleText["verify_coverage"].WhatToDo,
+
 	"rule.box_silent.title":      "Box silent",
 	"rule.box_silent.what":       "%s has stopped reporting.",
 	"rule.box_silent.what.none":  "A box has stopped reporting.",

@@ -93,6 +93,13 @@ func CheckMigrationRoots(ctx context.Context, roots map[string]string, shared ma
 				}
 				return err
 			}
+			if censusIsStage(rules, rel) {
+				err := censusStageCheck(path, d)
+				if err != nil && err != filepath.SkipDir {
+					return migrationRefusal(err, name, rel)
+				}
+				return err
+			}
 			if name == "units" && censusVendorUnitLink(root, path) {
 				return nil
 			}

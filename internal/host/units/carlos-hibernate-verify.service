@@ -7,16 +7,29 @@
 # drilled — the first thing to learn whether a hibernating tenant's replica
 # restores clean was a real user's wake.
 #
-# This restores each of those replicas into a private tmp, integrity-checks
-# it, and publishes a per-host verdict to the deployment bucket
-# (control/restore-verify.json) so the result is readable WITHOUT a session on
-# this box. A damaged replica leaves the unit 'failed'; a replica the pass
-# could not reach is recorded 'unverified' and does not fail the run.
+# This restores each of those replicas into an on-disk scratch dir,
+# integrity-checks it, and publishes a per-host verdict to this box's own
+# record in the deployment bucket (control/verify/<ref>.json) so the result
+# is readable WITHOUT a session on this box. A damaged replica leaves the
+# unit 'failed'; a replica the pass could not reach is recorded 'unverified'
+# and does not fail the run.
 #
-# Inert until /etc/carlos/host.env carries CARLOS_HIBERNATE_BUCKET — a box
-# with no hibernating instances prints that and exits 0.
+# <ref> is this box's reference, which only the agent knows: the drill reads
+# it from <data>/monitor/self.json, which the agent rewrites every few
+# minutes, and refuses to run on a stale or missing one. On a group box it
+# also reads <data>/monitor/verify-assign.json: of its HA hosts it drills
+# only those assigned to this box; its non-HA hosts it drills itself.
+#
+# Armed on every box by bootstrap (the timer). A box whose host.env carries
+# no CARLOS_HIBERNATE_BUCKET exits 0 at once; one with no hibernating
+# instances to drill exits 0 too, publishing nothing, or an empty record in
+# place of one it published before.
 [Unit]
 Description=carlos hibernate-verify (restore-drill the activator-owned replicas)
+# carlos-edge.service is the agent, which writes self.json. Ordering after
+# it is not enough on its own at boot (Persistent= catch-up): the edge is
+# Type=simple and the agent writes self.json only once it knows the box's
+# reference, so the drill also waits up to five minutes for a fresh one.
 After=network-online.target carlos-edge.service
 Wants=network-online.target
 

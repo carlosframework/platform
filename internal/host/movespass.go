@@ -573,7 +573,9 @@ func armPhase1(cfg *moveCfg, w *movesWorker, hib activator.Config, dataDir strin
 	cfg.Local = park.Local{DataDir: dataDir, Box: cfg.Box}
 	cfg.OwnLease = hostbox.RenewingLeases{Region: hib.Region}.Acquire
 	cfg.RenderHeld = heldRenderer(writes, cfg.SecretsPriv, dataDir, cfg.Box)
-	cfg.RemoveVerifyEntry = dbverify.RemoveHost
+	cfg.RemoveVerifyEntry = func(ctx context.Context, s release.Store, h string) error {
+		return dbverify.RemoveHost(ctx, s, cfg.Box, h)
+	}
 	cfg.WriteGen = hostbox.WriteGenerationMarker
 	if reg != nil {
 		cfg.ReplaceTimers = heldTimersReplacer(writes, reg)
@@ -877,7 +879,7 @@ type moveCfg struct {
 	// registry's through schedule.SelectedTimers with a held-timers Work
 	// (heldTimersReplacer); SetReplication and SetNextDue are the
 	// registry's; RemoveVerifyEntry is
-	// dbverify.RemoveHost; WriteGen is hostbox.WriteGenerationMarker, the
+	// dbverify.RemoveHost on this box's own record; WriteGen is hostbox.WriteGenerationMarker, the
 	// one <dbPath>.gen writer (ruling G2).
 	Guard          hostguard.Guard
 	Local          park.Local

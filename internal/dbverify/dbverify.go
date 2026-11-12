@@ -1,14 +1,15 @@
 // Package dbverify is the fleet's restore-drill record: which databases have
-// been PROVEN restorable, when, and which could not be decided.
+// been PROVEN restorable, when, and which could not be decided. Each box
+// keeps its own record, control/verify/<ref>.json, written only by that box.
 //
-// It exists as its own package for the reason internal/usage does — the
-// writer (the box-side `carlos ops restore-verify` pass) and any future
+// It exists as its own package for the reason internal/usage does: the
+// writer (the box-side `carlos ops hibernate-verify` pass) and any future
 // reader (the console) must agree on one shape and one key without either
 // importing the other's machinery.
 //
 // The vocabulary is deliberately three-valued, following
-// usage.AppStorage.StoreUnswept: a replica is `ok`, `failed`, or
-// `unverified` — never a silent absence and never a 0/false that reads as
+// usage.AppStorage.StoreUnswept: a replica is `passed`, `failed`, or
+// `unverified`, never a silent absence and never a 0/false that reads as
 // "fine". A pass that could not reach S3 has learned NOTHING about the
 // replica, and saying so is the whole point of keeping this record.
 package dbverify
@@ -19,79 +20,262 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"sort"
 	"time"
 
+	"github.com/carlosframework/platform/internal/boxself"
 	"github.com/carlosframework/platform/internal/release"
 )
 
-// Key is where the record lives in the deployment bucket, beside
-// control/serial and control/registry-snapshot.json.
-const Key = "control/restore-verify.json"
+// keyPrefix is where every box's record lives in the deployment bucket,
+// beside control/serial and control/registry-snapshot.json.
+const keyPrefix = "control/verify/"
+
+// ErrInvalidRef refuses a box reference that cannot be one segment of a
+// bucket key.
+var ErrInvalidRef = errors.New("dbverify: not a valid box reference")
+
+// KeyFor is the key of ref's record, control/verify/<ref>.json. Each box
+// writes only its own, so two boxes publishing at once never erase each
+// other's verdicts. A ref boxself.ValidRef refuses gets "", which Load,
+// Publish and RemoveHost refuse with ErrInvalidRef.
+func KeyFor(ref string) string {
+	if !boxself.ValidRef(ref) {
+		return ""
+	}
+	return keyPrefix + ref + ".json"
+}
+
+// LocalPath is the box's local copy of its own record,
+// <data>/monitor/verify.json, beside the agent's self record. The drill
+// writes it whole after each publish; the agent's alert rules read it
+// (metrics.ReadVerify).
+func LocalPath(dataDir string) string {
+	return filepath.Join(filepath.Dir(boxself.SelfPath(dataDir)), "verify.json")
+}
+
+// LocalMax caps the local copy: the drill refuses to write one over it and
+// the agent refuses to read one (both through boxself's no-follow I/O). A
+// verdict is a few hundred bytes, so it holds a few thousand hosts.
+const LocalMax = 1 << 20
+
+// The three results.
+const (
+	ResultPassed     = "passed"
+	ResultFailed     = "failed"
+	ResultUnverified = "unverified"
+)
+
+// The freshness a restore found. Never "current": stale only when proved,
+// not_stale only when the comparison ran and found the copy keeping up,
+// unknown otherwise.
+const (
+	FreshnessStale    = "stale"
+	FreshnessUnknown  = "unknown"
+	FreshnessNotStale = "not_stale"
+)
+
+// ReasonNotReached is an unverified verdict for a host the run did not
+// get to, or abandoned when it ran out of time; ReasonNoRecord is one for a
+// host with no record of any family when the test began, so there was no
+// instance to bind a test to. Neither learned anything about the replica,
+// so neither moves UnverifiedRuns.
+//
+// ReasonNoAssignment is one for a group box's host that no usable
+// assignment gave this box. It is an operational fault (a stopped agent or
+// a broken serving view), not budget exhaustion, so it counts toward
+// UnverifiedRuns like the drill's own reasons.
+const (
+	ReasonNotReached   = "not_reached"
+	ReasonNoAssignment = "no_assignment"
+	ReasonNoRecord     = "no_record"
+)
+
+// Identity is the instance a verdict is about. It mirrors dbreads.Identity
+// field for field (the drill converts one to the other), so a host deleted and
+// recreated under the same name is a different instance: its incarnation
+// differs.
+type Identity struct {
+	Account     string `json:"account,omitempty"`
+	App         string `json:"app,omitempty"`
+	Host        string `json:"host,omitempty"`
+	Region      string `json:"region,omitempty"`
+	Incarnation string `json:"incarnation,omitempty"`
+}
 
 // Verdict is one database's standing.
 type Verdict struct {
-	// OK is true only when the replica was actually restored and passed its
-	// integrity check on this box, at VerifiedAt.
-	OK bool `json:"ok"`
-	// Unverified marks "we could not tell" — an S3 error, a prefix that has
-	// never been replicated to, or a host the run's cap did not reach. It is
-	// never a failure and never a pass.
-	Unverified bool `json:"unverified,omitempty"`
-	// VerifiedAt is when this verdict was reached — NOT when the replica was
-	// written. An old timestamp on an ok verdict is itself a finding.
-	VerifiedAt time.Time `json:"verified_at"`
-	// Detail carries the failure or the reason it could not be decided.
+	// Result is passed, failed or unverified. Passed only when the replica
+	// was actually restored and passed its integrity check on this box.
+	// Unverified is "we could not tell" and is never a failure and never
+	// a pass.
+	Result string `json:"result"`
+	// Reason says why a verdict is failed or unverified, as a code
+	// (ReasonNotReached and the drill's own).
+	Reason string `json:"reason,omitempty"`
+	// Identity is the instance the bracket captured. When the capture
+	// could not decide one, Merge keeps the last known identity.
+	Identity Identity `json:"identity"`
+	// Prefix is the replica prefix restored from.
+	Prefix string `json:"prefix,omitempty"`
+	// BracketOpenedAt is when the identity was captured, before planning.
+	BracketOpenedAt time.Time `json:"bracket_opened_at,omitzero"`
+	// VerifiedAt is when this verdict was reached, NOT when the replica
+	// was written. An old timestamp on a pass is itself a finding.
+	VerifiedAt time.Time `json:"verified_at,omitzero"`
+	// AttemptedAt is when a run last started this host and abandoned it
+	// (cut by the deadline or stopped) without a verdict. Merge keeps the
+	// verdict the host had and stamps the attempt on it; the next decided
+	// verdict clears it. The drill orders by the later of the two times,
+	// so a host that cannot finish goes to the back of the next run rather
+	// than taking every run's whole budget.
+	AttemptedAt time.Time `json:"attempted_at,omitzero"`
+	// TXID and WrittenAt are the restored transaction and its header
+	// time; RestoredBytes is the restored database's size.
+	TXID          uint64    `json:"txid,omitempty"`
+	WrittenAt     time.Time `json:"written_at,omitzero"`
+	RestoredBytes int64     `json:"restored_bytes,omitempty"`
+	// Freshness is stale, unknown or not_stale.
+	Freshness string `json:"freshness,omitempty"`
+	// Detail is free text for an operator reading the record: the error a
+	// failure or an unverified verdict came from. Not copy; Reason is
+	// what readers key on.
 	Detail string `json:"detail,omitempty"`
+
+	// The bookkeeping Merge keeps, whatever the caller set.
+	//
+	// UnverifiedRuns is how many runs in a row ended unverified, not
+	// counting not_reached or no_record runs, which leave it as it was;
+	// passed or failed sets it to 0.
+	UnverifiedRuns int `json:"unverified_runs"`
+	// FirstSeen is the first run that counted this host, for this
+	// identity.
+	FirstSeen time.Time `json:"first_seen"`
+	// LastDecidedAt is the VerifiedAt of the last passed or failed
+	// verdict for this identity; unverified runs leave it where it was.
+	LastDecidedAt time.Time `json:"last_decided_at,omitzero"`
 }
 
-// Record is the whole box's standing at CheckedAt.
+// OK reports a pass.
+func (v Verdict) OK() bool { return v.Result == ResultPassed }
+
+// Unverified reports a verdict the run could not decide.
+func (v Verdict) Unverified() bool { return v.Result == ResultUnverified }
+
+// Record is one box's standing at CheckedAt, at KeyFor(Box).
 type Record struct {
-	V         int                `json:"v"` // 1
+	V         int                `json:"v"` // 2
 	Box       string             `json:"box"`
 	CheckedAt time.Time          `json:"checked_at"`
 	Hosts     map[string]Verdict `json:"hosts"`
 }
 
-// Merge folds this run's verdicts into the prior record. prior may be nil.
+// Merge folds a run's verdicts into the prior record of box ref. prior may
+// be nil. Every publish within one run passes the record loaded at the run's
+// start as prior, never the run's own last publish, so a host's streak moves
+// at most once per run.
 //
-// Two rules, both about not overstating coverage:
+// Coverage is never overstated:
 //
-//   - A capped run visits only some hosts, so untouched hosts KEEP their
-//     previous verdict — with its old timestamp, which is what makes staleness
+//   - A run visits only some hosts, so untouched hosts KEEP their previous
+//     verdict, with its old timestamp, which is what makes staleness
 //     visible rather than hidden behind a fresh CheckedAt.
-//   - A host no longer in `fleet` is DROPPED. A retired instance's last "ok"
-//     would otherwise sit in the record forever, padding the coverage of a
-//     database that no longer exists.
-func Merge(prior *Record, box string, now time.Time, fleet []string, results map[string]Verdict) *Record {
-	rec := &Record{V: 1, Box: box, CheckedAt: now.UTC(), Hosts: map[string]Verdict{}}
-	inFleet := map[string]bool{}
-	for _, h := range fleet {
-		inFleet[h] = true
-	}
-	if prior != nil {
-		for host, v := range prior.Hosts {
-			if inFleet[host] {
-				rec.Hosts[host] = v
+//   - A host no longer in fleet is DROPPED. A retired instance's last pass
+//     would otherwise sit in the record forever.
+//   - A fleet host with no verdict at all is added unverified, not_reached,
+//     first seen now, so it is counted rather than absent.
+//
+// For each result, Merge keeps the host's bookkeeping: FirstSeen carries
+// over, LastDecidedAt advances only on passed or failed, and
+// UnverifiedRuns counts unverified runs in a row: passed or failed resets
+// it, not_reached and no_record hold it, any other reason (no_assignment
+// included) adds one.
+//
+// A not_reached result is an attempt, not a verdict: the run started the
+// host and abandoned it. The host keeps the verdict it had (or is added
+// not_reached, first seen now) with the result's AttemptedAt stamped on
+// it, now when the result has none.
+// A result about a different identity than the prior verdict starts all
+// three over. A result with no identity (zero) keeps the prior verdict's
+// last known one; a prior with none is never "different".
+func Merge(prior *Record, ref string, now time.Time, fleet []string, results map[string]Verdict) *Record {
+	now = now.UTC()
+	rec := &Record{V: 2, Box: ref, CheckedAt: now, Hosts: map[string]Verdict{}}
+	for _, host := range fleet {
+		var p Verdict
+		had := false
+		if prior != nil {
+			p, had = prior.Hosts[host]
+		}
+		r, visited := results[host]
+		switch {
+		case visited && r.Result == ResultUnverified && r.Reason == ReasonNotReached:
+			v := p
+			if !had {
+				v = Verdict{Result: ResultUnverified, Reason: ReasonNotReached, FirstSeen: now}
 			}
+			v.AttemptedAt = r.AttemptedAt.UTC()
+			if r.AttemptedAt.IsZero() {
+				v.AttemptedAt = now
+			}
+			rec.Hosts[host] = v
+		case visited:
+			rec.Hosts[host] = mergeOne(p, had, r, now)
+		case had:
+			rec.Hosts[host] = p
+		default:
+			rec.Hosts[host] = Verdict{Result: ResultUnverified, Reason: ReasonNotReached, FirstSeen: now}
 		}
-	}
-	for host, v := range results {
-		if !inFleet[host] {
-			continue
-		}
-		rec.Hosts[host] = v
 	}
 	return rec
 }
 
-// Failures counts the verdicts that are an alarm — restored and damaged.
+func mergeOne(p Verdict, had bool, r Verdict, now time.Time) Verdict {
+	// An unknown identity is not evidence of another instance: it keeps
+	// the last known one, so a later known identity is still compared
+	// against it.
+	if r.Identity == (Identity{}) && had {
+		r.Identity = p.Identity
+	}
+	if had && p.Identity != (Identity{}) && r.Identity != p.Identity {
+		had = false
+	}
+	if !had {
+		p = Verdict{FirstSeen: now}
+	}
+	r.FirstSeen = p.FirstSeen
+	if r.FirstSeen.IsZero() {
+		r.FirstSeen = now
+	}
+	r.LastDecidedAt = p.LastDecidedAt
+	r.UnverifiedRuns = 0
+	r.AttemptedAt = time.Time{}
+	switch r.Result {
+	case ResultPassed, ResultFailed:
+		r.LastDecidedAt = r.VerifiedAt
+		if r.LastDecidedAt.IsZero() {
+			r.LastDecidedAt = now
+		}
+	case ResultUnverified:
+		if r.Reason == ReasonNotReached || r.Reason == ReasonNoRecord {
+			r.UnverifiedRuns = p.UnverifiedRuns // held: nothing was tried
+		} else {
+			r.UnverifiedRuns = p.UnverifiedRuns + 1
+		}
+	}
+	return r
+}
+
+// Failures counts the verdicts that are an alarm: restored and damaged, or
+// a result this version does not know, which is never read as fine.
 // Unverified rows are deliberately not counted here: they are a coverage
 // problem, not a corruption one, and conflating them would either cry wolf or
 // train operators to ignore a red run.
 func (r *Record) Failures() int {
 	n := 0
 	for _, v := range r.Hosts {
-		if !v.OK && !v.Unverified {
+		if !v.OK() && !v.Unverified() {
 			n++
 		}
 	}
@@ -102,17 +286,21 @@ func (r *Record) Failures() int {
 func (r *Record) Unverified() int {
 	n := 0
 	for _, v := range r.Hosts {
-		if v.Unverified {
+		if v.Unverified() {
 			n++
 		}
 	}
 	return n
 }
 
-// Load reads the current record. A missing key is (nil, nil) — a deployment
-// that has never run the drill, not an error.
-func Load(ctx context.Context, s release.Store) (*Record, error) {
-	body, _, err := s.Get(ctx, Key)
+// Load reads box ref's record. A missing key is (nil, nil): a box that has
+// never published, not an error.
+func Load(ctx context.Context, s release.Store, ref string) (*Record, error) {
+	key := KeyFor(ref)
+	if key == "" {
+		return nil, fmt.Errorf("%w: %q", ErrInvalidRef, ref)
+	}
+	body, _, err := s.Get(ctx, key)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -121,29 +309,35 @@ func Load(ctx context.Context, s release.Store) (*Record, error) {
 	}
 	var rec Record
 	if err := json.Unmarshal(body, &rec); err != nil {
-		return nil, fmt.Errorf("parse %s: %w", Key, err)
+		return nil, fmt.Errorf("parse %s: %w", key, err)
 	}
 	return &rec, nil
 }
 
-// RemoveHost drops host's verdict from the record: a moved instance's
-// replica is no longer this fleet's to verify where it was (moves spec
-// §6.3, §7.6 local). The load, the delete and the put run inside each CAS
-// attempt (moves Plan 2 ruling G31), so a record another writer changed
-// between the read and the write is re-read, never overwritten with a stale
-// body. No record, or no entry for the host, is nothing to do.
-func RemoveHost(ctx context.Context, s release.Store, host string) error {
+// RemoveHost drops host's verdict from box ref's own record: a moved
+// instance's replica is no longer this box's to verify (moves spec §6.3,
+// §7.6 local). Other boxes' records are never touched; their verdicts for
+// the host leave at their next run, when Merge drops hosts no longer in
+// their fleet. The load, the delete and the put run inside each CAS
+// attempt (moves Plan 2 ruling G31), so a record changed between the read
+// and the write is re-read, never overwritten with a stale body. No
+// record, or no entry for the host, is nothing to do.
+func RemoveHost(ctx context.Context, s release.Store, ref, host string) error {
+	key := KeyFor(ref)
+	if key == "" {
+		return fmt.Errorf("%w: %q", ErrInvalidRef, ref)
+	}
 	for attempt := 0; attempt < 3; attempt++ {
-		body, etag, err := s.Get(ctx, Key)
+		body, etag, err := s.Get(ctx, key)
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
 		if err != nil {
-			return fmt.Errorf("get %s: %w", Key, err)
+			return fmt.Errorf("get %s: %w", key, err)
 		}
 		var rec Record
 		if err := json.Unmarshal(body, &rec); err != nil {
-			return fmt.Errorf("parse %s: %w", Key, err)
+			return fmt.Errorf("parse %s: %w", key, err)
 		}
 		if _, ok := rec.Hosts[host]; !ok {
 			return nil
@@ -153,35 +347,76 @@ func RemoveHost(ctx context.Context, s release.Store, host string) error {
 		if err != nil {
 			return err
 		}
-		if _, err := s.Put(ctx, Key, next, etag); err == nil {
+		if _, err := s.Put(ctx, key, next, etag); err == nil {
 			return nil
 		} else if !errors.Is(err, release.ErrCASConflict) {
-			return fmt.Errorf("put %s: %w", Key, err)
+			return fmt.Errorf("put %s: %w", key, err)
 		}
 	}
-	return fmt.Errorf("put %s: lost three CAS races", Key)
+	return fmt.Errorf("put %s: lost three CAS races", key)
 }
 
-// Publish writes rec, replacing whatever is there. Three attempts on a lost
-// CAS race, the recipe usage.UpsertEdgeDay and host.putReplacing both use.
+// Publish writes rec at KeyFor(rec.Box), replacing that box's whole
+// record and nothing else. Three attempts on a lost CAS race, the recipe
+// usage.UpsertEdgeDay and host.putReplacing both use.
 func Publish(ctx context.Context, s release.Store, rec *Record) error {
-	body, err := json.Marshal(rec)
-	if err != nil {
-		return err
+	_, err := PublishOver(ctx, s, rec, nil)
+	return err
+}
+
+// PublishOver is Publish for a writer whose rec was built from an earlier
+// read of the record: known is the hosts that read held. Inside each CAS
+// attempt it reads the record now in the bucket, and every host in known
+// that the record no longer has was removed by someone else since (a
+// landing move's RemoveHost, the record's only other writer): it is
+// deleted from rec, so the publish does not put it back, and returned in
+// dropped. Hosts not in known are rec's own news and are kept. A record
+// that is missing or does not parse tells nothing about removals: rec is
+// published as it is, as Publish always did.
+func PublishOver(ctx context.Context, s release.Store, rec *Record, known map[string]bool) (dropped []string, err error) {
+	key := KeyFor(rec.Box)
+	if key == "" {
+		return nil, fmt.Errorf("%w: %q", ErrInvalidRef, rec.Box)
 	}
 	for attempt := 0; attempt < 3; attempt++ {
-		_, etag, err := s.Get(ctx, Key)
+		cur, etag, err := s.Get(ctx, key)
 		switch {
 		case errors.Is(err, os.ErrNotExist):
 			etag = ""
 		case err != nil:
-			return fmt.Errorf("get %s: %w", Key, err)
+			return dropped, fmt.Errorf("get %s: %w", key, err)
+		case len(known) > 0:
+			var now Record
+			if json.Unmarshal(cur, &now) == nil {
+				for _, h := range sortedHosts(known) {
+					if _, still := now.Hosts[h]; still {
+						continue
+					}
+					if _, ok := rec.Hosts[h]; ok {
+						delete(rec.Hosts, h)
+						dropped = append(dropped, h)
+					}
+				}
+			}
 		}
-		if _, err := s.Put(ctx, Key, body, etag); err == nil {
-			return nil
+		body, err := json.Marshal(rec)
+		if err != nil {
+			return dropped, err
+		}
+		if _, err := s.Put(ctx, key, body, etag); err == nil {
+			return dropped, nil
 		} else if !errors.Is(err, release.ErrCASConflict) {
-			return fmt.Errorf("put %s: %w", Key, err)
+			return dropped, fmt.Errorf("put %s: %w", key, err)
 		}
 	}
-	return fmt.Errorf("put %s: lost three CAS races", Key)
+	return dropped, fmt.Errorf("put %s: lost three CAS races", key)
+}
+
+func sortedHosts(set map[string]bool) []string {
+	out := make([]string, 0, len(set))
+	for h := range set {
+		out = append(out, h)
+	}
+	sort.Strings(out)
+	return out
 }

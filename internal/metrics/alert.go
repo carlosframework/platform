@@ -124,6 +124,10 @@ type Observation struct {
 	// "the reporter could not ask this tick" and leaves every restarts rule
 	// as it was. A unit missing from a non-nil map is no longer loaded.
 	Restarts map[string]UnitRestarts
+	// Verify is the box's restore drill standing, read from its local copy
+	// of its record (ReadVerify). nil is "no reading" and leaves every
+	// verify rule as it was.
+	Verify *VerifyReading
 }
 
 // UnitRestarts is one unit's restart reading.
@@ -181,7 +185,7 @@ type AlertState struct {
 	V         int                  `json:"v"` // 1
 	Box       string               `json:"box"`
 	UpdatedAt time.Time            `json:"updated_at"`
-	Rules     map[string]RuleState `json:"rules"` // "disk","mem","cpu","lag","geoip","disk_eta","engine_silent", and "restarts@<unit>" per unit
+	Rules     map[string]RuleState `json:"rules"` // "disk","mem","cpu","lag","geoip","disk_eta","engine_silent","verify_coverage"; "restarts@<unit>" per unit; "verify_failed@<host>", "verify_unverified@<host>" per host
 }
 
 // Event is emitted on a firing or clearing transition — never on every
@@ -455,6 +459,10 @@ func Evaluate(r Rules, st AlertState, obs Observation) (AlertState, []Event) {
 		// Map order is random; the events of one tick are not.
 		sort.Slice(changed, func(i, j int) bool { return changed[i].Rule < changed[j].Rule })
 		events = append(events, changed...)
+	}
+
+	if obs.Verify != nil {
+		events = append(events, evalVerify(out.Rules, obs.Verify, obs.At, st.Box)...)
 	}
 
 	return out, events

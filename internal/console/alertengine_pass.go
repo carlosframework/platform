@@ -16,6 +16,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/carlosframework/platform/internal/alerting"
 )
 
 // The alert engine (fleet alerts spec §4, §6): one pass a minute, as the
@@ -432,6 +434,14 @@ func alertEmitNote(em alertEmit, sig *alertSignals, now time.Time) alertNote {
 	if v, ok := sig.value(alertKey{in.Scope, in.Rule, n.Subject}); ok && alertValued[alertRuleKind(in.Rule)] && named {
 		n.What += " " + fmt.Sprintf(alertCopy["what.value"], alertValueText(in.Rule, v))
 	}
+	// verify_unverified's value is its reason: the what line ends with the
+	// reason's label after a colon, in place of its full stop. A reason this
+	// console has no label for (a newer box's) leaves the line as it is.
+	if v, ok := sig.value(alertKey{in.Scope, in.Rule, n.Subject}); ok && alertRuleKind(in.Rule) == "verify_unverified" && named {
+		if label, ok := alerting.VerifyReasonLabel(v); ok {
+			n.What = strings.TrimSuffix(n.What, ".") + ": " + label + "."
+		}
+	}
 	switch {
 	case em.Kind == alertKindUpdate && len(em.Joined) > 0:
 		n.What = fmt.Sprintf(alertCopy["update.what"], strings.Join(em.Joined, ", ")) + " " + n.What
@@ -751,6 +761,12 @@ func alertValueText(rule string, value float64) string {
 		return fmt.Sprintf("%.0f days left", value)
 	case "restarts":
 		return fmt.Sprintf("%d restarts in 10 minutes", int(value))
+	case "verify_unverified":
+		// A reason, not a measurement (alerting.VerifyReasons).
+		if label, ok := alerting.VerifyReasonLabel(value); ok {
+			return label
+		}
+		return strconv.FormatFloat(value, 'g', -1, 64)
 	default:
 		return strconv.FormatFloat(value, 'g', -1, 64)
 	}

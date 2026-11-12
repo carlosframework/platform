@@ -401,3 +401,39 @@ func TestPostJSONErrorsCarryNoURL(t *testing.T) {
 		t.Fatalf("page: %v", err)
 	}
 }
+
+// Every restore-test reason has a label and a value that maps back to it;
+// an unknown code, or a value no reason has, has neither.
+func TestVerifyReasonValuesRoundTrip(t *testing.T) {
+	seen := map[float64]bool{}
+	for _, r := range VerifyReasons {
+		v := VerifyReasonValue(r.Code)
+		if v < 1 || seen[v] {
+			t.Errorf("%s: value %v", r.Code, v)
+		}
+		seen[v] = true
+		if l, ok := VerifyReasonLabel(v); !ok || l != r.Label || l == "" {
+			t.Errorf("%s: label %q %v", r.Code, l, ok)
+		}
+	}
+	if len(VerifyReasons) != 11 {
+		t.Errorf("%d reasons, want the 11 in the copy record", len(VerifyReasons))
+	}
+	// Append only: a console reads the number a box of any version wrote.
+	if v := VerifyReasonValue("storage_unavailable"); v != 11 {
+		t.Errorf("storage_unavailable = %v, want 11, after every earlier reason", v)
+	}
+	if v := VerifyReasonValue("no_such_reason"); v != 0 {
+		t.Errorf("unknown code = %v, want 0", v)
+	}
+	for _, v := range []float64{0, -1, 1.5, float64(len(VerifyReasons) + 1)} {
+		if l, ok := VerifyReasonLabel(v); ok {
+			t.Errorf("value %v has label %q", v, l)
+		}
+	}
+	for _, rule := range []string{"verify_failed", "verify_unverified", "verify_coverage"} {
+		if tx := BoxRuleText[rule]; tx.Title == "" || tx.HowLong == "" || tx.WhatToDo == "" {
+			t.Errorf("%s has no rule text: %+v", rule, tx)
+		}
+	}
+}

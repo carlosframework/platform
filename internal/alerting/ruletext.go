@@ -67,4 +67,70 @@ var BoxRuleText = map[string]RuleText{
 		HowLong:  "The service may be down or unreliable after repeated restarts.",
 		WhatToDo: "Read the service's journal on that box to find out why it restarted repeatedly.",
 	},
+	// The nightly restore drill's three rules (member backups slice 2a,
+	// approved 2026-11-11, docs/superpowers/plans/member-backups-slice2a-copy.json).
+	// verify_failed and verify_unverified are per host, reported as
+	// "verify_failed@<host>"; verify_coverage is one per box.
+	"verify_failed": {
+		Title:    "Restore test failed",
+		HowLong:  "The live instance is not affected, but its copy may not restore if it's needed.",
+		WhatToDo: "Read the drill's journal on that box, then restore the copy by hand with carlos db pull to see what fails.",
+	},
+	"verify_unverified": {
+		Title:    "Restore test not running",
+		HowLong:  "Nothing is down, but nobody knows whether this copy would restore.",
+		WhatToDo: "Check the reason above. If the instance is moving or was just recreated, it clears on its own.",
+	},
+	"verify_coverage": {
+		Title:    "Restore tests behind",
+		HowLong:  "Nothing is down. Owners see an old test date until it catches up.",
+		WhatToDo: "Give the nightly run more time on that box, or spread its instances over more boxes.",
+	},
+}
+
+// VerifyReason is one reason code a restore test's verdict carries
+// (dbverify.Verdict.Reason) and the words for it.
+type VerifyReason struct {
+	Code  string
+	Label string
+}
+
+// VerifyReasons are the restore drill's reason codes and their labels, in
+// the order that numbers them: a verify_unverified alert carries its reason
+// as its value, the reason's place here counted from 1, because a box rule's
+// value is a number. Append only: a console reads the number a box of any
+// version wrote.
+var VerifyReasons = []VerifyReason{
+	{"record_changed", "the instance was deleted or recreated during the test"},
+	{"moving", "the instance was moving to another box"},
+	{"not_reached", "the night's run ran out of time before reaching it"},
+	{"nothing_replicated", "nothing has been copied yet"},
+	{"no_assignment", "no box was given this instance to test"},
+	{"restore_error", "the copy couldn't be restored"},
+	{"stale", "the copy is behind the live database"},
+	{"plan_moved", "the copy was tidied up while the test was starting, on both tries"},
+	{"record_unreadable", "the instance's details couldn't be read"},
+	{"no_record", "there's no instance record for it"},
+	{"storage_unavailable", "the copy's storage couldn't be reached"},
+}
+
+// VerifyReasonValue is code's alert value, 0 for a code VerifyReasons does
+// not have.
+func VerifyReasonValue(code string) float64 {
+	for i, r := range VerifyReasons {
+		if r.Code == code {
+			return float64(i + 1)
+		}
+	}
+	return 0
+}
+
+// VerifyReasonLabel is the label of the reason whose alert value is v;
+// false for a value no reason has (0, or a newer box's reason).
+func VerifyReasonLabel(v float64) (string, bool) {
+	i := int(v)
+	if float64(i) != v || i < 1 || i > len(VerifyReasons) {
+		return "", false
+	}
+	return VerifyReasons[i-1].Label, true
 }

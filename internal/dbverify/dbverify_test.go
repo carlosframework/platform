@@ -1,7 +1,11 @@
 package dbverify
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,18 +20,47 @@ func at(s string) time.Time {
 	return t
 }
 
-// A capped run must not erase the hosts it did not reach — and must not
+var (
+	idA = Identity{Account: "bab", App: "shop", Host: "a.example.com", Region: "eu-west-1", Incarnation: "1"}
+	idB = Identity{Account: "bab", App: "shop", Host: "a.example.com", Region: "eu-west-1", Incarnation: "2"}
+)
+
+func passed(id Identity, when time.Time) Verdict {
+	return Verdict{Result: ResultPassed, Identity: id, VerifiedAt: when}
+}
+
+func failed(id Identity, when time.Time) Verdict {
+	return Verdict{Result: ResultFailed, Reason: "restore_error", Identity: id, VerifiedAt: when}
+}
+
+func unverified(id Identity, reason string, when time.Time) Verdict {
+	return Verdict{Result: ResultUnverified, Reason: reason, Identity: id, VerifiedAt: when}
+}
+
+// One record per box, at a key only that box writes.
+func TestKeyFor(t *testing.T) {
+	if got := KeyFor("box-a"); got != "control/verify/box-a.json" {
+		t.Fatalf("KeyFor(box-a) = %q", got)
+	}
+	for _, ref := range []string{"", ".", "..", "a/b", `a\b`, "a b", "a\tb", "a\x00b", strings.Repeat("x", 129)} {
+		if got := KeyFor(ref); got != "" {
+			t.Errorf("KeyFor(%q) = %q, want a refusal", ref, got)
+		}
+	}
+}
+
+// A capped run must not erase the hosts it did not reach, and must not
 // restamp them either. The old timestamp is what makes thin coverage visible.
 func TestMergeKeepsUnvisitedHostsWithTheirOldTimestamp(t *testing.T) {
 	old := at("2026-08-01T00:00:00Z")
-	prior := &Record{V: 1, Box: "box-a", CheckedAt: old, Hosts: map[string]Verdict{
-		"a.example.com": {OK: true, VerifiedAt: old},
-		"b.example.com": {OK: true, VerifiedAt: old},
-	}}
+	prior := Merge(nil, "box-a", old, []string{"a.example.com", "b.example.com"}, map[string]Verdict{
+		"a.example.com": passed(idA, old),
+		"b.example.com": passed(Identity{Host: "b.example.com", Incarnation: "1"}, old),
+	})
 	now := at("2026-08-15T09:00:00Z")
 
 	rec := Merge(prior, "box-a", now, []string{"a.example.com", "b.example.com"},
-		map[string]Verdict{"a.example.com": {OK: true, VerifiedAt: now}})
+		map[string]Verdict{"a.example.com": passed(idA, now)})
 
 	if got := rec.Hosts["a.example.com"].VerifiedAt; !got.Equal(now) {
 		t.Fatalf("visited host kept the old stamp: %v", got)
@@ -36,25 +69,269 @@ func TestMergeKeepsUnvisitedHostsWithTheirOldTimestamp(t *testing.T) {
 	if !ok {
 		t.Fatal("a host the capped run never reached was dropped from the record")
 	}
-	if !b.VerifiedAt.Equal(old) {
-		t.Fatalf("an unvisited host was restamped %v — its coverage would read as fresh", b.VerifiedAt)
+	if b != prior.Hosts["b.example.com"] {
+		t.Fatalf("an unvisited host was changed: %+v, was %+v", b, prior.Hosts["b.example.com"])
 	}
 }
 
-// A retired instance's last "ok" must not linger and pad the coverage of a
+// A retired instance's last pass must not linger and pad the coverage of a
 // database that no longer exists.
 func TestMergeDropsHostsNoLongerInTheFleet(t *testing.T) {
 	old := at("2026-08-01T00:00:00Z")
-	prior := &Record{V: 1, Hosts: map[string]Verdict{
-		"gone.example.com": {OK: true, VerifiedAt: old},
-		"live.example.com": {OK: true, VerifiedAt: old},
+	prior := &Record{V: 2, Hosts: map[string]Verdict{
+		"gone.example.com": passed(Identity{}, old),
+		"live.example.com": passed(Identity{}, old),
 	}}
-	rec := Merge(prior, "box-a", at("2026-08-15T09:00:00Z"), []string{"live.example.com"}, nil)
+	rec := Merge(prior, "box-a", at("2026-08-15T09:00:00Z"), []string{"live.example.com"},
+		map[string]Verdict{"other.example.com": passed(Identity{}, old)})
 	if _, ok := rec.Hosts["gone.example.com"]; ok {
 		t.Fatal("a retired host kept its verdict")
 	}
+	if _, ok := rec.Hosts["other.example.com"]; ok {
+		t.Fatal("a result for a host outside the fleet was recorded")
+	}
 	if _, ok := rec.Hosts["live.example.com"]; !ok {
 		t.Fatal("a live host lost its verdict")
+	}
+	if rec.V != 2 || rec.Box != "box-a" {
+		t.Fatalf("record header: v %d box %q", rec.V, rec.Box)
+	}
+}
+
+// A fleet host this box has never verdicted is counted, not absent: it is
+// unverified, not reached, first seen now, so coverage can be measured
+// from the day it appeared.
+func TestMergeAddsNeverSeenFleetHostsAsNotReached(t *testing.T) {
+	now := at("2026-08-15T09:00:00Z")
+	rec := Merge(nil, "box-a", now, []string{"new.example.com"}, nil)
+	v, ok := rec.Hosts["new.example.com"]
+	if !ok {
+		t.Fatal("a never-seen fleet host is missing from the record")
+	}
+	if v.Result != ResultUnverified || v.Reason != ReasonNotReached || !v.FirstSeen.Equal(now) || v.UnverifiedRuns != 0 || !v.LastDecidedAt.IsZero() {
+		t.Fatalf("never-seen host: %+v", v)
+	}
+	if rec.Unverified() != 1 || rec.Failures() != 0 {
+		t.Fatalf("Unverified %d Failures %d", rec.Unverified(), rec.Failures())
+	}
+
+	// A later run keeps its first sighting, whatever it finds.
+	later := now.Add(24 * time.Hour)
+	rec = Merge(rec, "box-a", later, []string{"new.example.com"},
+		map[string]Verdict{"new.example.com": unverified(idA, "nothing_replicated", later)})
+	if got := rec.Hosts["new.example.com"].FirstSeen; !got.Equal(now) {
+		t.Fatalf("FirstSeen = %v, want the first sighting %v", got, now)
+	}
+	rec = Merge(rec, "box-a", later.Add(24*time.Hour), []string{"new.example.com"},
+		map[string]Verdict{"new.example.com": passed(idA, later.Add(24*time.Hour))})
+	if got := rec.Hosts["new.example.com"].FirstSeen; !got.Equal(now) {
+		t.Fatalf("FirstSeen after a pass = %v, want %v", got, now)
+	}
+}
+
+// The streak counts runs that tried and could not decide; a decision ends
+// it, and a run that never tried (not_reached, no_record) holds it, as
+// TestMergeNotReachedHoldsTheStreak shows.
+func TestMergeUnverifiedRuns(t *testing.T) {
+	fleet := []string{"a.example.com"}
+	day := at("2026-08-01T03:00:00Z")
+	var rec *Record
+	run := func(v Verdict) Verdict {
+		rec = Merge(rec, "box-a", day, fleet, map[string]Verdict{"a.example.com": v})
+		day = day.Add(24 * time.Hour)
+		return rec.Hosts["a.example.com"]
+	}
+	for i := 1; i <= 3; i++ {
+		if got := run(unverified(idA, "record_changed", day)).UnverifiedRuns; got != i {
+			t.Fatalf("after %d unverified runs UnverifiedRuns = %d", i, got)
+		}
+	}
+	if got := run(passed(idA, day)).UnverifiedRuns; got != 0 {
+		t.Fatalf("a pass left UnverifiedRuns = %d", got)
+	}
+	run(unverified(idA, "moving", day))
+	if got := run(failed(idA, day)).UnverifiedRuns; got != 0 {
+		t.Fatalf("a failure left UnverifiedRuns = %d", got)
+	}
+}
+
+// A run that never reached the host (not_reached, or no_record for a host
+// with no record of any family to bind a test to) learned nothing: it
+// neither adds to the streak nor ends it.
+func TestMergeNotReachedHoldsTheStreak(t *testing.T) {
+	for _, reason := range []string{ReasonNotReached, ReasonNoRecord} {
+		fleet := []string{"a.example.com"}
+		day := at("2026-08-01T03:00:00Z")
+		var rec *Record
+		run := func(v Verdict) int {
+			rec = Merge(rec, "box-a", day, fleet, map[string]Verdict{"a.example.com": v})
+			day = day.Add(24 * time.Hour)
+			return rec.Hosts["a.example.com"].UnverifiedRuns
+		}
+		run(unverified(idA, "record_changed", day))
+		run(unverified(idA, "record_changed", day))
+		if got := run(unverified(idA, reason, day)); got != 2 {
+			t.Fatalf("%s: UnverifiedRuns = %d, want the streak held at 2", reason, got)
+		}
+		if got := run(unverified(idA, "record_changed", day)); got != 3 {
+			t.Fatalf("%s: unverified, unverified, %s, unverified gave %d, want 3", reason, reason, got)
+		}
+		if got := run(unverified(idA, reason, day)); got != 3 {
+			t.Fatalf("%s: a second hold gave %d, want 3", reason, got)
+		}
+		if got := run(passed(idA, day)); got != 0 {
+			t.Fatalf("%s: a pass left %d", reason, got)
+		}
+		if got := run(unverified(idA, reason, day)); got != 0 {
+			t.Fatalf("%s: a hold after a pass gave %d, want 0", reason, got)
+		}
+	}
+}
+
+// A group box's host that no usable assignment gave a box is an
+// operational fault, not budget exhaustion: three such nights in a row
+// raise the unverified alert like any other reason (controller ruling on
+// Astra's P2-5).
+func TestMergeNoAssignmentCounts(t *testing.T) {
+	fleet := []string{"a.example.com"}
+	day := at("2026-08-01T03:00:00Z")
+	var rec *Record
+	for i := 1; i <= 3; i++ {
+		rec = Merge(rec, "box-a", day, fleet, map[string]Verdict{"a.example.com": unverified(Identity{}, ReasonNoAssignment, day)})
+		day = day.Add(24 * time.Hour)
+		if got := rec.Hosts["a.example.com"].UnverifiedRuns; got != i {
+			t.Fatalf("after %d no_assignment nights UnverifiedRuns = %d, want %d", i, got, i)
+		}
+	}
+}
+
+// A host the run started and abandoned (cut by the deadline, or stopped)
+// learned nothing, so it keeps the verdict it had, streak and all; but it
+// carries the attempt's time, so the next run does not start with it
+// again (Fable P2-3). A host with no verdict yet is not_reached, attempted.
+// The next decided verdict carries no attempt of its own.
+func TestMergeAttemptKeepsTheVerdictAndStampsIt(t *testing.T) {
+	fleet := []string{"a.example.com", "new.example.com"}
+	first := at("2026-08-01T03:00:00Z")
+	rec := Merge(nil, "box-a", first, fleet[:1], map[string]Verdict{"a.example.com": passed(idA, first)})
+	was := rec.Hosts["a.example.com"]
+	night := first.Add(24 * time.Hour)
+	tried := night.Add(20 * time.Minute)
+	attempt := Verdict{Result: ResultUnverified, Reason: ReasonNotReached, AttemptedAt: tried}
+	rec = Merge(rec, "box-a", night, fleet, map[string]Verdict{"a.example.com": attempt, "new.example.com": attempt})
+	got := rec.Hosts["a.example.com"]
+	want := was
+	want.AttemptedAt = tried
+	if got != want {
+		t.Fatalf("an attempted host\n got %+v\nwant %+v", got, want)
+	}
+	if v := rec.Hosts["new.example.com"]; v.Result != ResultUnverified || v.Reason != ReasonNotReached ||
+		!v.AttemptedAt.Equal(tried) || !v.FirstSeen.Equal(night) || v.UnverifiedRuns != 0 {
+		t.Fatalf("an attempted host with no verdict: %+v", v)
+	}
+	next := night.Add(24 * time.Hour)
+	rec = Merge(rec, "box-a", next, fleet, map[string]Verdict{"a.example.com": passed(idA, next)})
+	if v := rec.Hosts["a.example.com"]; !v.AttemptedAt.IsZero() || !v.VerifiedAt.Equal(next) {
+		t.Fatalf("a decided verdict after an attempt: %+v", v)
+	}
+	if v := rec.Hosts["new.example.com"]; !v.AttemptedAt.Equal(tried) {
+		t.Fatalf("an untouched host lost its attempt: %+v", v)
+	}
+}
+
+// LastDecidedAt is the last time a restore was decided, passed or failed.
+// Undecided nights leave it where it was, which is what lets coverage
+// alert on a host that has been unverified for a week.
+func TestMergeLastDecidedAt(t *testing.T) {
+	fleet := []string{"a.example.com"}
+	pass := at("2026-08-01T03:00:00Z")
+	rec := Merge(nil, "box-a", pass, fleet, map[string]Verdict{"a.example.com": passed(idA, pass)})
+	if got := rec.Hosts["a.example.com"].LastDecidedAt; !got.Equal(pass) {
+		t.Fatalf("a pass set LastDecidedAt = %v, want %v", got, pass)
+	}
+	night5 := pass.Add(5 * 24 * time.Hour)
+	night6 := pass.Add(6 * 24 * time.Hour)
+	rec = Merge(rec, "box-a", night5, fleet, map[string]Verdict{"a.example.com": unverified(idA, "nothing_replicated", night5)})
+	rec = Merge(rec, "box-a", night6, fleet, map[string]Verdict{"a.example.com": unverified(idA, "restore_unreachable", night6)})
+	v := rec.Hosts["a.example.com"]
+	if !v.LastDecidedAt.Equal(pass) {
+		t.Fatalf("unverified nights moved LastDecidedAt to %v, want the pass's %v", v.LastDecidedAt, pass)
+	}
+	if !v.VerifiedAt.Equal(night6) || v.Result != ResultUnverified {
+		t.Fatalf("the latest verdict was not recorded: %+v", v)
+	}
+
+	// A failure is a decision too.
+	night7 := pass.Add(7 * 24 * time.Hour)
+	rec = Merge(rec, "box-a", night7, fleet, map[string]Verdict{"a.example.com": failed(idA, night7)})
+	if got := rec.Hosts["a.example.com"].LastDecidedAt; !got.Equal(night7) {
+		t.Fatalf("a failure set LastDecidedAt = %v, want %v", got, night7)
+	}
+}
+
+// A verdict about another incarnation says nothing about this one: the
+// first sighting, the last decision and the streak all start over.
+func TestMergeIdentityChangeResets(t *testing.T) {
+	fleet := []string{"a.example.com"}
+	first := at("2026-08-01T03:00:00Z")
+	rec := Merge(nil, "box-a", first, fleet, map[string]Verdict{"a.example.com": passed(idA, first)})
+	for i := 1; i <= 2; i++ {
+		n := first.Add(time.Duration(i) * 24 * time.Hour)
+		rec = Merge(rec, "box-a", n, fleet, map[string]Verdict{"a.example.com": unverified(idA, "record_changed", n)})
+	}
+	if v := rec.Hosts["a.example.com"]; v.UnverifiedRuns != 2 || !v.LastDecidedAt.Equal(first) || !v.FirstSeen.Equal(first) {
+		t.Fatalf("setup: %+v", v)
+	}
+
+	now := first.Add(3 * 24 * time.Hour)
+	got := Merge(rec, "box-a", now, fleet, map[string]Verdict{"a.example.com": unverified(idB, "nothing_replicated", now)}).Hosts["a.example.com"]
+	if !got.FirstSeen.Equal(now) || !got.LastDecidedAt.IsZero() || got.UnverifiedRuns != 1 || got.Identity != idB {
+		t.Fatalf("a new incarnation's unverified verdict: %+v", got)
+	}
+
+	got = Merge(rec, "box-a", now, fleet, map[string]Verdict{"a.example.com": passed(idB, now)}).Hosts["a.example.com"]
+	if !got.FirstSeen.Equal(now) || !got.LastDecidedAt.Equal(now) || got.UnverifiedRuns != 0 || got.Identity != idB {
+		t.Fatalf("a new incarnation's pass: %+v", got)
+	}
+}
+
+// A verdict with no identity (the capture itself could not decide one) is
+// not evidence of a different instance, and neither is a prior that never
+// had one (a not_reached placeholder): nothing resets, so a host that
+// cannot be captured for a week still trips coverage on time.
+func TestMergeUnknownIdentityIsNotAChange(t *testing.T) {
+	fleet := []string{"a.example.com"}
+	first := at("2026-08-01T03:00:00Z")
+	rec := Merge(nil, "box-a", first, fleet, map[string]Verdict{"a.example.com": passed(idA, first)})
+	n1 := first.Add(24 * time.Hour)
+	rec = Merge(rec, "box-a", n1, fleet, map[string]Verdict{"a.example.com": unverified(Identity{}, "moving", n1)})
+	n2 := first.Add(48 * time.Hour)
+	rec = Merge(rec, "box-a", n2, fleet, map[string]Verdict{"a.example.com": unverified(idA, "nothing_replicated", n2)})
+	v := rec.Hosts["a.example.com"]
+	if !v.FirstSeen.Equal(first) || !v.LastDecidedAt.Equal(first) || v.UnverifiedRuns != 2 {
+		t.Fatalf("an unknown identity reset the host: %+v", v)
+	}
+
+	if v.Identity != idA {
+		t.Fatalf("identity after A, unknown, A: %+v", v.Identity)
+	}
+
+	placeholder := Merge(nil, "box-a", first, fleet, nil)
+	v = Merge(placeholder, "box-a", n1, fleet, map[string]Verdict{"a.example.com": unverified(idA, "nothing_replicated", n1)}).Hosts["a.example.com"]
+	if !v.FirstSeen.Equal(first) || v.UnverifiedRuns != 1 {
+		t.Fatalf("the first real verdict after a not_reached placeholder: %+v", v)
+	}
+}
+
+// Merge owns the bookkeeping: whatever the caller put in FirstSeen,
+// LastDecidedAt or UnverifiedRuns is replaced.
+func TestMergeOwnsTheBookkeeping(t *testing.T) {
+	now := at("2026-08-15T09:00:00Z")
+	in := unverified(idA, "moving", now)
+	in.FirstSeen, in.LastDecidedAt, in.UnverifiedRuns = at("2020-01-01T00:00:00Z"), at("2020-01-01T00:00:00Z"), 40
+	v := Merge(nil, "box-a", now, []string{"a.example.com"}, map[string]Verdict{"a.example.com": in}).Hosts["a.example.com"]
+	if !v.FirstSeen.Equal(now) || !v.LastDecidedAt.IsZero() || v.UnverifiedRuns != 1 {
+		t.Fatalf("Merge kept the caller's bookkeeping: %+v", v)
 	}
 }
 
@@ -62,18 +339,26 @@ func TestMergeDropsHostsNoLongerInTheFleet(t *testing.T) {
 // an alarm.
 func TestUnverifiedIsNeitherPassNorFailure(t *testing.T) {
 	rec := &Record{Hosts: map[string]Verdict{
-		"ok.example.com":      {OK: true},
-		"bad.example.com":     {OK: false, Detail: "integrity_check: page 4 corrupt"},
-		"unknown.example.com": {Unverified: true, Detail: "s3: connection refused"},
+		"ok.example.com":      {Result: ResultPassed},
+		"bad.example.com":     {Result: ResultFailed, Reason: "restore_error"},
+		"unknown.example.com": {Result: ResultUnverified, Reason: "nothing_replicated"},
 	}}
 	if got := rec.Failures(); got != 1 {
-		t.Fatalf("Failures() = %d, want 1 — only the damaged replica is an alarm", got)
+		t.Fatalf("Failures() = %d, want 1: only the damaged replica is an alarm", got)
 	}
 	if got := rec.Unverified(); got != 1 {
 		t.Fatalf("Unverified() = %d, want 1", got)
 	}
-	if rec.Hosts["unknown.example.com"].OK {
+	if v := rec.Hosts["unknown.example.com"]; v.OK() || !v.Unverified() {
 		t.Fatal("an undecided verdict reported OK")
+	}
+	if v := rec.Hosts["ok.example.com"]; !v.OK() || v.Unverified() {
+		t.Fatal("a pass did not report OK")
+	}
+	// A result this version does not know is never read as fine.
+	odd := &Record{Hosts: map[string]Verdict{"x.example.com": {Result: "current"}}}
+	if odd.Failures() != 1 || odd.Hosts["x.example.com"].OK() {
+		t.Fatal("an unknown result read as a pass")
 	}
 }
 
@@ -82,7 +367,7 @@ func TestLoadPublishRoundTrip(t *testing.T) {
 	store := release.NewDirStore(t.TempDir())
 
 	// Never run: absent is not an error.
-	got, err := Load(ctx, store)
+	got, err := Load(ctx, store, "box-a")
 	if err != nil {
 		t.Fatalf("Load on a fresh deployment: %v", err)
 	}
@@ -91,35 +376,111 @@ func TestLoadPublishRoundTrip(t *testing.T) {
 	}
 
 	now := at("2026-08-15T09:00:00Z")
-	rec := Merge(nil, "box-a", now, []string{"a.example.com"},
-		map[string]Verdict{"a.example.com": {OK: true, VerifiedAt: now}})
+	full := Verdict{
+		Result: ResultPassed, Identity: idA, Prefix: "hib/a.example.com",
+		BracketOpenedAt: now.Add(-time.Minute), VerifiedAt: now, TXID: 0x2a,
+		WrittenAt: now.Add(-time.Hour), RestoredBytes: 4096, Freshness: FreshnessUnknown,
+		Detail: "restored clean",
+	}
+	rec := Merge(nil, "box-a", now, []string{"a.example.com"}, map[string]Verdict{"a.example.com": full})
 	if err := Publish(ctx, store, rec); err != nil {
 		t.Fatalf("Publish: %v", err)
 	}
 
-	got, err = Load(ctx, store)
+	got, err = Load(ctx, store, "box-a")
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if got == nil || !got.Hosts["a.example.com"].OK {
-		t.Fatalf("round-trip lost the verdict: %+v", got)
+	if got == nil || got.Hosts["a.example.com"] != rec.Hosts["a.example.com"] {
+		t.Fatalf("round-trip lost the verdict: %+v, want %+v", got, rec.Hosts["a.example.com"])
 	}
-	if got.Box != "box-a" || !got.CheckedAt.Equal(now) {
+	if got.V != 2 || got.Box != "box-a" || !got.CheckedAt.Equal(now) {
 		t.Fatalf("round-trip lost the provenance: %+v", got)
+	}
+	body, _, err := store.Get(ctx, "control/verify/box-a.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{`"result":"passed"`, `"incarnation":"1"`, `"txid":42`, `"restored_bytes":4096`, `"freshness":"unknown"`, `"first_seen"`, `"last_decided_at"`, `"bracket_opened_at"`, `"written_at"`} {
+		if !bytes.Contains(body, []byte(field)) {
+			t.Errorf("the published record has no %s: %s", field, body)
+		}
 	}
 
 	// And a second publish replaces rather than conflicting.
 	rec2 := Merge(got, "box-a", now.Add(time.Hour), []string{"a.example.com"},
-		map[string]Verdict{"a.example.com": {OK: false, Detail: "integrity_check: bad"}})
+		map[string]Verdict{"a.example.com": failed(idA, now.Add(time.Hour))})
 	if err := Publish(ctx, store, rec2); err != nil {
 		t.Fatalf("second Publish: %v", err)
 	}
-	got, err = Load(ctx, store)
+	got, err = Load(ctx, store, "box-a")
 	if err != nil {
 		t.Fatalf("Load after replace: %v", err)
 	}
 	if got.Failures() != 1 {
 		t.Fatalf("replace did not land: %+v", got)
+	}
+}
+
+func TestInvalidRefIsRefused(t *testing.T) {
+	ctx := context.Background()
+	store := release.NewDirStore(t.TempDir())
+	if _, err := Load(ctx, store, "a/b"); !errors.Is(err, ErrInvalidRef) {
+		t.Fatalf("Load: %v", err)
+	}
+	if err := Publish(ctx, store, &Record{V: 2, Box: ".."}); !errors.Is(err, ErrInvalidRef) {
+		t.Fatalf("Publish: %v", err)
+	}
+	if err := RemoveHost(ctx, store, "", "a.example.com"); !errors.Is(err, ErrInvalidRef) {
+		t.Fatalf("RemoveHost: %v", err)
+	}
+	if keys, _ := store.List(ctx, ""); len(keys) != 0 {
+		t.Fatalf("a refused call wrote %v", keys)
+	}
+}
+
+// Two boxes publishing at once never touch each other's record: each
+// writes only its own key, so neither can erase the other's verdicts.
+func TestPublishWritesOnlyItsOwnKey(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	fleetA, fleetB := []string{"a.example.com"}, []string{"b.example.com"}
+	var recA, recB *Record
+	for i := 0; i < 3; i++ {
+		now := at("2026-08-15T09:00:00Z").Add(time.Duration(i) * 10 * time.Minute)
+		recA = Merge(recA, "box-a", now, fleetA, map[string]Verdict{"a.example.com": passed(idA, now)})
+		recB = Merge(recB, "box-b", now, fleetB, map[string]Verdict{"b.example.com": unverified(Identity{}, "moving", now)})
+		// box-b publishes between box-a's read and box-a's write.
+		racing := releaseStoreFunc{Store: s, beforePut: func() {
+			if err := Publish(ctx, s, recB); err != nil {
+				t.Fatal(err)
+			}
+		}}
+		if err := Publish(ctx, racing, recA); err != nil {
+			t.Fatalf("box-a publish %d: %v", i, err)
+		}
+	}
+	gotA, err := Load(ctx, s, "box-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotB, err := Load(ctx, s, "box-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotA.Box != "box-a" || len(gotA.Hosts) != 1 || !gotA.Hosts["a.example.com"].OK() {
+		t.Fatalf("box-a's record: %+v", gotA)
+	}
+	if gotB.Box != "box-b" || len(gotB.Hosts) != 1 || !gotB.Hosts["b.example.com"].Unverified() || gotB.Hosts["b.example.com"].UnverifiedRuns != 3 {
+		t.Fatalf("box-b's record: %+v", gotB)
+	}
+	keys, err := s.List(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(keys)
+	if want := []string{"control/verify/box-a.json", "control/verify/box-b.json"}; !slices.Equal(keys, want) {
+		t.Fatalf("keys written: %v, want %v", keys, want)
 	}
 }
 
@@ -131,17 +492,18 @@ func TestLoadPublishRoundTrip(t *testing.T) {
 func TestRemoveHostDeletesInsideTheCAS(t *testing.T) {
 	ctx := context.Background()
 	s := release.NewDirStore(t.TempDir())
-	if err := RemoveHost(ctx, s, "a.example"); err != nil {
+	if err := RemoveHost(ctx, s, "b", "a.example"); err != nil {
 		t.Fatalf("no record: %v", err)
 	}
-	rec := &Record{V: 1, Box: "b", CheckedAt: at("2026-10-07T09:00:00Z"), Hosts: map[string]Verdict{
-		"a.example": {OK: true, VerifiedAt: at("2026-10-07T08:00:00Z")},
-		"b.example": {OK: true, VerifiedAt: at("2026-10-07T08:00:00Z")},
+	v := passed(Identity{}, at("2026-10-07T08:00:00Z"))
+	rec := &Record{V: 2, Box: "b", CheckedAt: at("2026-10-07T09:00:00Z"), Hosts: map[string]Verdict{
+		"a.example": v,
+		"b.example": v,
 	}}
 	if err := Publish(ctx, s, rec); err != nil {
 		t.Fatal(err)
 	}
-	if err := RemoveHost(ctx, s, "c.example"); err != nil {
+	if err := RemoveHost(ctx, s, "b", "c.example"); err != nil {
 		t.Fatalf("no entry: %v", err)
 	}
 	// Another writer adds a host between this remove's read and its put: the
@@ -152,25 +514,136 @@ func TestRemoveHostDeletesInsideTheCAS(t *testing.T) {
 			return
 		}
 		raced = true
-		cur, _ := Load(ctx, s)
-		cur.Hosts["d.example"] = Verdict{Unverified: true, VerifiedAt: at("2026-10-07T09:30:00Z")}
+		cur, _ := Load(ctx, s, "b")
+		cur.Hosts["d.example"] = unverified(Identity{}, "moving", at("2026-10-07T09:30:00Z"))
 		if err := Publish(ctx, s, cur); err != nil {
 			t.Fatal(err)
 		}
 	}}
-	if err := RemoveHost(ctx, racing, "a.example"); err != nil {
+	if err := RemoveHost(ctx, racing, "b", "a.example"); err != nil {
 		t.Fatal(err)
 	}
-	got, err := Load(ctx, s)
+	got, err := Load(ctx, s, "b")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := got.Hosts["a.example"]; ok || len(got.Hosts) != 2 || !got.Hosts["d.example"].Unverified || !got.Hosts["b.example"].OK {
+	if _, ok := got.Hosts["a.example"]; ok || len(got.Hosts) != 2 || !got.Hosts["d.example"].Unverified() || !got.Hosts["b.example"].OK() {
 		t.Fatalf("after the remove: %+v", got.Hosts)
 	}
 	if !raced {
 		t.Fatal("the race was never run")
 	}
+}
+
+// RemoveHost edits only the named box's record: another box's verdict for
+// the same host stays, byte for byte.
+func TestRemoveHostOwnRecordOnly(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	now := at("2026-10-07T09:00:00Z")
+	for _, ref := range []string{"box-a", "box-b"} {
+		rec := Merge(nil, ref, now, []string{"a.example.com", "other.example.com"}, map[string]Verdict{
+			"a.example.com":     passed(idA, now),
+			"other.example.com": passed(Identity{}, now),
+		})
+		if err := Publish(ctx, s, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	beforeB, _, err := s.Get(ctx, KeyFor("box-b"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveHost(ctx, s, "box-a", "a.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	gotA, err := Load(ctx, s, "box-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := gotA.Hosts["a.example.com"]; ok || len(gotA.Hosts) != 1 {
+		t.Fatalf("box-a's record after the remove: %+v", gotA.Hosts)
+	}
+	afterB, _, err := s.Get(ctx, KeyFor("box-b"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(beforeB, afterB) {
+		t.Fatalf("box-b's record changed:\n%s\n%s", beforeB, afterB)
+	}
+}
+
+// PublishOver drops what someone else removed since the caller last saw
+// the record: a host in known that the record in the bucket no longer has
+// was removed by a landing move (RemoveHost), and a publish built from an
+// older record must not put it back (Astra P2-4). The check runs inside
+// each CAS attempt, so a removal between the read and the write is seen on
+// the retry. Hosts the caller did not know about are kept: they are its
+// own news.
+func TestPublishOverKeepsRemovals(t *testing.T) {
+	ctx := context.Background()
+	s := release.NewDirStore(t.TempDir())
+	now := at("2026-10-07T09:00:00Z")
+	start := Merge(nil, "box-a", now, []string{"a.example.com", "b.example.com"}, map[string]Verdict{
+		"a.example.com": passed(idA, now), "b.example.com": passed(Identity{}, now),
+	})
+	if err := Publish(ctx, s, start); err != nil {
+		t.Fatal(err)
+	}
+	known := map[string]bool{"a.example.com": true, "b.example.com": true}
+
+	// The landing removes a.example.com between this publish's read and
+	// its write: the put loses the CAS, rereads, and leaves a out.
+	raced := false
+	racing := releaseStoreFunc{Store: s, beforePut: func() {
+		if raced {
+			return
+		}
+		raced = true
+		if err := RemoveHost(ctx, s, "box-a", "a.example.com"); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	later := now.Add(10 * time.Minute)
+	rec := Merge(start, "box-a", later, []string{"a.example.com", "b.example.com", "c.example.com"}, map[string]Verdict{
+		"a.example.com": passed(idA, later), "c.example.com": passed(Identity{}, later),
+	})
+	dropped, err := PublishOver(ctx, racing, rec, known)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !raced {
+		t.Fatal("the race was never run")
+	}
+	if !slices.Equal(dropped, []string{"a.example.com"}) {
+		t.Fatalf("dropped %v, want the removed host", dropped)
+	}
+	got, err := Load(ctx, s, "box-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"b.example.com", "c.example.com"}; !slices.Equal(sortedKeys(got.Hosts), want) {
+		t.Fatalf("published %v, want %v", sortedKeys(got.Hosts), want)
+	}
+	if _, ok := rec.Hosts["a.example.com"]; ok {
+		t.Fatal("the caller's record still carries the removed host")
+	}
+
+	// With no record at all there is nothing anyone removed.
+	empty := release.NewDirStore(t.TempDir())
+	dropped, err = PublishOver(ctx, empty, Merge(nil, "box-a", now, []string{"a.example.com"}, nil), known)
+	if err != nil || len(dropped) != 0 {
+		t.Fatalf("over no record: dropped %v, %v", dropped, err)
+	}
+}
+
+func sortedKeys(m map[string]Verdict) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
 }
 
 // releaseStoreFunc is a release.Store whose Put first runs beforePut.
@@ -184,4 +657,23 @@ func (r releaseStoreFunc) Put(ctx context.Context, key string, body []byte, ifMa
 		r.beforePut()
 	}
 	return r.Store.Put(ctx, key, body, ifMatch)
+}
+
+// An unknown identity carries the last known one forward, so a later
+// verdict about a different incarnation is still recognised as one: A
+// passes, a night cannot capture, then B appears. B starts over.
+func TestMergeUnknownIdentityKeepsTheLastKnown(t *testing.T) {
+	fleet := []string{"a.example.com"}
+	first := at("2026-08-01T03:00:00Z")
+	rec := Merge(nil, "box-a", first, fleet, map[string]Verdict{"a.example.com": passed(idA, first)})
+	n1 := first.Add(24 * time.Hour)
+	rec = Merge(rec, "box-a", n1, fleet, map[string]Verdict{"a.example.com": unverified(Identity{}, "moving", n1)})
+	if v := rec.Hosts["a.example.com"]; v.Identity != idA || v.UnverifiedRuns != 1 || !v.LastDecidedAt.Equal(first) {
+		t.Fatalf("the unknown night lost A: %+v", v)
+	}
+	n2 := first.Add(48 * time.Hour)
+	v := Merge(rec, "box-a", n2, fleet, map[string]Verdict{"a.example.com": unverified(idB, "nothing_replicated", n2)}).Hosts["a.example.com"]
+	if v.Identity != idB || !v.FirstSeen.Equal(n2) || !v.LastDecidedAt.IsZero() || v.UnverifiedRuns != 1 {
+		t.Fatalf("A, unknown, B kept A's history for B: %+v", v)
+	}
 }

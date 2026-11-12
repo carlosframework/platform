@@ -228,3 +228,55 @@ func TestReapContinuesPastUnreadableDirectory(t *testing.T) {
 		t.Fatalf("unreadable sibling prevented cleanup: %v", err)
 	}
 }
+
+// TestReapStagesTopLevelOnly: ReapStages removes stale stages directly in
+// dir with Reap's checks and its own age, and descends into nothing.
+func TestReapStagesTopLevelOnly(t *testing.T) {
+	root := t.TempDir()
+	stale := reapTestStage(t, root, ".carlos-write-"+strings.Repeat("1", 32), true)
+	empty := reapTestStage(t, root, ".carlos-write-"+strings.Repeat("2", 32), false)
+	nested := reapTestStage(t, filepath.Join(root, "sub"), ".carlos-write-"+strings.Repeat("3", 32), true)
+	extra := reapTestStage(t, root, ".carlos-write-"+strings.Repeat("4", 32), true)
+	if err := os.WriteFile(filepath.Join(extra, "more"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reapTestAge(t, extra)
+	young := reapTestStage(t, root, ".carlos-write-"+strings.Repeat("5", 32), true)
+	recent := time.Now().Add(-5 * time.Minute)
+	for _, p := range []string{filepath.Join(young, "data"), young} {
+		if err := os.Chtimes(p, recent, recent); err != nil {
+			t.Fatal(err)
+		}
+	}
+	victim := filepath.Join(t.TempDir(), "victim")
+	if err := os.Mkdir(victim, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(victim, "data"), []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, ".carlos-write-"+strings.Repeat("6", 32))
+	if err := os.Symlink(victim, link); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ReapStages(root, 10*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{stale, empty} {
+		if _, err := os.Lstat(p); !os.IsNotExist(err) {
+			t.Errorf("stale stage remains: %s: %v", p, err)
+		}
+	}
+	for _, p := range []string{nested, extra, young} {
+		if _, err := os.Stat(filepath.Join(p, "data")); err != nil {
+			t.Errorf("retained stage changed: %s: %v", p, err)
+		}
+	}
+	if body, err := os.ReadFile(filepath.Join(victim, "data")); err != nil || string(body) != "keep" {
+		t.Errorf("a stage-named symlink was followed: %q, %v", body, err)
+	}
+	if err := ReapStages(filepath.Join(root, "missing"), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -109,6 +110,9 @@ type landingHarness struct {
 	releaseNoop bool
 	// releaseErr makes ReleaseHeld fail.
 	releaseErr error
+	// removeVerify, when set, is the target's RemoveVerifyEntry in place of
+	// the harness's (slice 2a Task 7 passes production's, from armPhase1).
+	removeVerify func(ctx context.Context, s release.Store, host string) error
 	// ownAuthorize drops the park authorizer the target would inherit from
 	// the source's configuration (the finalization harness sets one), so
 	// the target's parks use the allowing fake behind their own checks
@@ -345,8 +349,8 @@ func newLandingHarness(t *testing.T, opts ...p1Option) *landingHarness {
 		return appconfig.HeldRender{Path: filepath.Join(h.tdir, p1Host+".json"), SHA256: "x", BundleETags: in.BundleETags, OverlayETag: in.OverlayETag}, nil
 	}
 	// The restore-verification record names the host: local removes it.
-	if err := dbverify.Publish(context.Background(), h.s, &dbverify.Record{V: 1, Box: h.dstBox, CheckedAt: h.clock.Now(),
-		Hosts: map[string]dbverify.Verdict{p1Host: {OK: true, VerifiedAt: h.clock.Now()}, "other.example": {OK: true, VerifiedAt: h.clock.Now()}}}); err != nil {
+	if err := dbverify.Publish(context.Background(), h.s, &dbverify.Record{V: 2, Box: h.dstBox, CheckedAt: h.clock.Now(),
+		Hosts: map[string]dbverify.Verdict{p1Host: {Result: dbverify.ResultPassed, VerifiedAt: h.clock.Now()}, "other.example": {Result: dbverify.ResultPassed, VerifiedAt: h.clock.Now()}}}); err != nil {
 		t.Fatal(err)
 	}
 	h.lcfg = h.landingCfg(t)
@@ -417,7 +421,12 @@ func (h *landingHarness) landingCfg(t *testing.T) moveCfg {
 	}
 	c.SetReplication = func(host, class string) error { h.repl = append(h.repl, class); return nil }
 	c.SetNextDue = func(host string, due int64) error { h.nextDue = append(h.nextDue, due); return nil }
-	c.RemoveVerifyEntry = dbverify.RemoveHost
+	c.RemoveVerifyEntry = func(ctx context.Context, s release.Store, host string) error {
+		return dbverify.RemoveHost(ctx, s, h.dstBox, host)
+	}
+	if h.removeVerify != nil {
+		c.RemoveVerifyEntry = h.removeVerify
+	}
 	c.WriteGen = hostbox.WriteGenerationMarker
 	if h.probe != nil {
 		c.Probe = h.probe
@@ -652,7 +661,7 @@ func TestLandingBuildsInstallsAndRestores(t *testing.T) {
 	if len(h.repl) != 1 || h.repl[0] != src.Replication || len(h.nextDue) != 1 || h.nextDue[0] != src.NextDue {
 		t.Fatalf("columns: replication %v next_due %v, source %+v", h.repl, h.nextDue, src)
 	}
-	dv, err := dbverify.Load(ctx, h.s)
+	dv, err := dbverify.Load(ctx, h.s, h.dstBox)
 	if err != nil || dv == nil {
 		t.Fatal(err)
 	}
@@ -1695,6 +1704,81 @@ func TestLocalWritesNoFilesManifestBeforeItsStep(t *testing.T) {
 		if strings.HasPrefix(k, cutRoot+"/files/") {
 			t.Fatalf("a files manifest was written before the files_manifest step: %s", k)
 		}
+	}
+}
+
+// Slice 2a Task 7: the landing clears the host's verdict from this box's
+// own restore-drill record, control/verify/<box>.json, through production's
+// RemoveVerifyEntry (armPhase1, under the box label the drill publishes
+// under), and writes no other control/verify/ key: the source's verdict
+// for the host leaves at the source's next run, when Merge drops it.
+func TestLandingRemovesHostFromOwnVerifyRecord(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	h := newLandingHarness(t)
+	// The harness seeded this box's record with the host and other.example;
+	// the source box's record names the host too.
+	now := h.clock.Now()
+	if err := dbverify.Publish(ctx, h.s, &dbverify.Record{V: 2, Box: h.srcBox, CheckedAt: now,
+		Hosts: map[string]dbverify.Verdict{p1Host: {Result: dbverify.ResultPassed, VerifiedAt: now}}}); err != nil {
+		t.Fatal(err)
+	}
+	h.flip(t)
+	// Production's wiring, with this box's label from its fleet identity.
+	env := map[string]string{"CARLOS_FLEET": "kass", "CARLOS_FLEET_BOX": h.dstBox}
+	var prod moveCfg
+	hib := activator.Config{Bucket: h.dstBucket, Region: h.dstAWS, Prefix: "instances"}
+	armPhase1(&prod, &movesWorker{mirrors: map[string]lease.MirrorStore{}}, hib, h.tdir, nil, nil, nil, hostwrite.Config{}, func(k string) string { return env[k] })
+	if prod.Box != h.dstBox || prod.RemoveVerifyEntry == nil {
+		t.Fatalf("production wiring: box %q, RemoveVerifyEntry set %v", prod.Box, prod.RemoveVerifyEntry != nil)
+	}
+	h.removeVerify = prod.RemoveVerifyEntry
+	own := dbverify.KeyFor(h.dstBox)
+	verifyObjects := func() map[string]string {
+		keys, err := h.s.List(ctx, "control/verify/")
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]string{}
+		for _, k := range keys {
+			body, _, err := h.s.Get(ctx, k)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out[k] = string(body)
+		}
+		return out
+	}
+	before := verifyObjects()
+	if _, ok := before[dbverify.KeyFor(h.srcBox)]; !ok || len(before) != 2 {
+		t.Fatalf("the seeded records: %v", slices.Sorted(maps.Keys(before)))
+	}
+	h.landAt = "after-verify"
+	h.crashLand(t)
+	if !h.landJournal(t).Done(landStepVerify) {
+		t.Fatal("the landing did not record its verify step")
+	}
+	after := verifyObjects()
+	for k, body := range after {
+		if k == own {
+			continue
+		}
+		if was, ok := before[k]; !ok || was != body {
+			t.Fatalf("the landing wrote %s: before %q, after %q", k, was, body)
+		}
+	}
+	if len(after) != len(before) {
+		t.Fatalf("control/verify/ keys before %v, after %v", slices.Sorted(maps.Keys(before)), slices.Sorted(maps.Keys(after)))
+	}
+	dv, err := dbverify.Load(ctx, h.s, h.dstBox)
+	if err != nil || dv == nil {
+		t.Fatalf("this box's record: %+v %v", dv, err)
+	}
+	if _, ok := dv.Hosts[p1Host]; ok {
+		t.Fatalf("the landed host is still in %s: %+v", own, dv.Hosts)
+	}
+	if _, ok := dv.Hosts["other.example"]; !ok || len(dv.Hosts) != 1 {
+		t.Fatalf("this box's other verdicts: %+v", dv.Hosts)
 	}
 }
 

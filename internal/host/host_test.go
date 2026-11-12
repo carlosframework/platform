@@ -1332,7 +1332,10 @@ func TestBootstrapPlanJSONNamesWhatALiveRunArms(t *testing.T) {
 	p := currentBootstrapPlan()
 	want := map[string]bool{"carlos-edge.service": true, "carlos-adopt.timer": true, "carlos-adopt.path": true,
 		"carlos-stage.path": true, "carlos-restart.path": true, "carlos-system-update.path": true, "carlos-system-recover.service": true,
-		"data-instances.mount": true, "run-carlos-instances.mount": true, "run-carlos-logs.mount": true}
+		"data-instances.mount": true, "run-carlos-instances.mount": true, "run-carlos-logs.mount": true,
+		// The nightly restore drill is armed by default (member backups
+		// slice 2a, D4): a box with nothing to drill runs and exits 0.
+		"carlos-hibernate-verify.timer": true}
 	got := map[string]bool{}
 	for _, u := range p.Enabled {
 		got[u] = true
@@ -1345,12 +1348,17 @@ func TestBootstrapPlanJSONNamesWhatALiveRunArms(t *testing.T) {
 	if got["carlos-system-update.service"] {
 		t.Error("the path-triggered oneshot must not be enabled: it is started by its .path")
 	}
-	inert := map[string]bool{}
-	for _, u := range p.Inert {
-		inert[u] = true
+	// Only restore-verify stays inert: it waits on an operator staging
+	// litestream.
+	if !slices.Equal(p.Inert, []string{"carlos-restore-verify.timer"}) {
+		t.Errorf("inert = %v, want only carlos-restore-verify.timer", p.Inert)
 	}
-	if !inert["carlos-restore-verify.timer"] || !inert["carlos-hibernate-verify.timer"] {
-		t.Errorf("inert = %v", p.Inert)
+	// Enabling a timer arms it at the next boot; a live run must start it.
+	if !slices.Contains(p.Armed, "carlos-hibernate-verify.timer") {
+		t.Errorf("armed = %v, lacks carlos-hibernate-verify.timer", p.Armed)
+	}
+	if slices.Contains(p.Enabled, "carlos-hibernate-verify.service") {
+		t.Error("the drill's oneshot must not be enabled: its timer starts it")
 	}
 	// And systemctlPlan starts no service but the relay, whatever is
 	// enabled — the relay is safe because its ConditionPathExists gates it
@@ -1698,6 +1706,32 @@ func TestAppTemplateDeniesIMDS(t *testing.T) {
 	}
 	if !strings.Contains(string(body), "IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128") {
 		t.Errorf("carlos-app@.service does not deny IMDS — app code on an ungated box can take the instance role's credentials (issue #351)")
+	}
+}
+
+// The drill reads the self.json the agent (carlos-edge.service) writes, so
+// it starts after the agent; a boot catch-up run then waits briefly for a
+// fresh record (ops hibernateRun.SelfWait) rather than giving up the night.
+func TestHibernateVerifyStartsAfterTheAgent(t *testing.T) {
+	body, err := unitsFS.ReadFile("units/carlos-hibernate-verify.service")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var after string
+	for _, line := range strings.Split(string(body), "\n") {
+		if v, ok := strings.CutPrefix(line, "After="); ok {
+			after += " " + v
+		}
+	}
+	if !slices.Contains(strings.Fields(after), "carlos-edge.service") {
+		t.Fatalf("carlos-hibernate-verify.service is not ordered after the agent's unit: After=%s", after)
+	}
+	agent, err := unitsFS.ReadFile("units/carlos-edge.service")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(agent), "ExecStart=/opt/carlos/carlos agent") {
+		t.Fatal("carlos-edge.service no longer runs the agent; order the drill after the unit that does")
 	}
 }
 

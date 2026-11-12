@@ -9,15 +9,129 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/benbjohnson/litestream"
 	"github.com/superfly/ltx"
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
-// restoreForVerify is Restore behind a package var so the drill's three
-// outcomes (clean, damaged, never-replicated) are testable without S3.
-var restoreForVerify = Restore
+// restoreForVerify is the verify restore behind a package var so the
+// drill's three outcomes (clean, damaged, never-replicated) are testable
+// without S3.
+var restoreForVerify = func(ctx context.Context, out, bucket, prefix, region string, txid ltx.TXID) (bool, error) {
+	client, err := verifyReplicaClient(ctx, bucket, prefix, region)
+	if err != nil {
+		return false, err
+	}
+	return restoreRecorded(ctx, client, out, txid)
+}
+
+// verifyReplicaClient is the replica client a verify restore reads, behind
+// a package var so tests can hand it a litestream file replica and still
+// run the real pinned restore, check and sweep. Built as Restore builds its
+// own: the same region resolution, the same endpoint override.
+var verifyReplicaClient = func(ctx context.Context, bucket, prefix, region string) (litestream.ReplicaClient, error) {
+	region, err := resolveRegion(ctx, region)
+	if err != nil {
+		return nil, err
+	}
+	return newReplicaClient(bucket, prefix, region)
+}
+
+// restoreRecorded is restoreFrom for a verify restore, which must tell the
+// replica's storage failing from the replica's bytes failing: a pinned
+// restore (txid not zero) reads through a readRecorder, and a restore error
+// carries the last error the replica gave an open or a read as well,
+// wrapped, so errors.Is and errors.As reach it. litestream can lose that
+// error on its own: ltx's Compactor drops the error of an input whose
+// header it cannot read (ltx v0.5.1, Compactor.Compact returns nil), and
+// the restore then fails as "decode header: EOF", the same words a
+// truncated file gives. An unpinned restore is not wrapped: it may take
+// litestream's v0.3 path, which needs the client's own type.
+func restoreRecorded(ctx context.Context, client litestream.ReplicaClient, out string, txid ltx.TXID) (bool, error) {
+	if txid == 0 {
+		return restoreFrom(ctx, client, out, txid)
+	}
+	rec := &readRecorder{ReplicaClient: client}
+	ok, err := restoreFrom(ctx, rec, out, txid)
+	if err != nil {
+		if last := rec.last(); last != nil && !errors.Is(err, last) {
+			err = fmt.Errorf("%w (the replica's last read error: %w)", err, last)
+		}
+	}
+	return ok, err
+}
+
+// readRecorder is a replica client that remembers the last error an open
+// or a read of an LTX file returned (io.EOF is a read's normal end, not an
+// error).
+type readRecorder struct {
+	litestream.ReplicaClient
+	mu  sync.Mutex
+	err error
+}
+
+func (r *readRecorder) OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
+	rc, err := r.ReplicaClient.OpenLTXFile(ctx, level, minTXID, maxTXID, offset, size)
+	if err != nil {
+		r.note(err)
+		return nil, err
+	}
+	return &recordedRead{ReadCloser: rc, r: r}, nil
+}
+
+func (r *readRecorder) note(err error) {
+	r.mu.Lock()
+	r.err = err
+	r.mu.Unlock()
+}
+
+func (r *readRecorder) last() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.err
+}
+
+type recordedRead struct {
+	io.ReadCloser
+	r *readRecorder
+}
+
+func (rr *recordedRead) Read(p []byte) (int, error) {
+	n, err := rr.ReadCloser.Read(p)
+	if err != nil && err != io.EOF {
+		rr.r.note(err)
+	}
+	return n, err
+}
+
+// restoreFrom restores client's replica into out through transaction txid,
+// with litestream's own restore (RestoreOptions.TXID); zero is the newest
+// copy. With txid zero, a replica with nothing to restore is restored=false
+// and a nil error, Restore's "boot fresh". A pinned txid the replica cannot
+// reach is an error wrapping litestream.ErrTxNotAvailable instead: the
+// caller planned that transaction from a listing, so its absence is
+// something that changed, never "nothing replicated yet".
+func restoreFrom(ctx context.Context, client litestream.ReplicaClient, out string, txid ltx.TXID) (bool, error) {
+	// A nil *DB is litestream's own pattern for URL restores (the CLI does
+	// the same): Restore only needs the replica client and the output path.
+	r := litestream.NewReplicaWithClient(nil, client)
+	opt := litestream.NewRestoreOptions()
+	opt.OutputPath = out
+	opt.TXID = txid
+	if err := r.Restore(ctx, opt); err != nil {
+		if txid == 0 && (errors.Is(err, litestream.ErrTxNotAvailable) || errors.Is(err, litestream.ErrNoSnapshots)) {
+			return false, nil
+		}
+		if txid != 0 && errors.Is(err, litestream.ErrTxNotAvailable) {
+			return false, fmt.Errorf("transaction %s is not restorable: %w", txid, err)
+		}
+		return false, err
+	}
+	return true, nil
+}
 
 // ErrNoReplica reports that a prefix holds no backup at all — a brand-new
 // instance that has never replicated, not a damaged one. Verification callers
@@ -55,25 +169,59 @@ func CheckDBContext(ctx context.Context, path string) error {
 	}
 	var res string
 	if err := db.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&res); err != nil {
-		return fmt.Errorf("integrity_check: %w", err)
+		return damagedIf(sqliteSaysDamaged(err), fmt.Errorf("integrity_check: %w", err))
 	}
 	if res != "ok" {
-		return fmt.Errorf("integrity_check: %s", res)
+		return checkError{fmt.Errorf("integrity_check: %s", res)}
 	}
 	var tables int
 	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE type='table'").Scan(&tables); err != nil {
-		return fmt.Errorf("schema count: %w", err)
+		return damagedIf(sqliteSaysDamaged(err), fmt.Errorf("schema count: %w", err))
 	}
 	if tables == 0 {
-		return errors.New("restored database has no tables")
+		return checkError{errors.New("restored database has no tables")}
 	}
 	return nil
 }
 
-// VerifyReplica restores s3://bucket/prefix into a throwaway file under dir
-// and proves it opens clean, then deletes it. It returns ErrNoReplica when
-// the prefix has never been replicated to, and a describing error when the
-// restore or the check fails.
+// sqliteSaysDamaged reports whether err is SQLite's own verdict that the
+// file is damaged: SQLITE_CORRUPT, or SQLITE_NOTADB (the bytes are not a
+// database). An open, I/O, full-disk or permission error is not: it says
+// nothing about the file's contents.
+func sqliteSaysDamaged(err error) bool {
+	var se *sqlite.Error
+	if !errors.As(err, &se) {
+		return false
+	}
+	switch se.Code() & 0xff {
+	case sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB:
+		return true
+	}
+	return false
+}
+
+// damagedIf marks err as damage (ErrCheckFailed) when damaged is true.
+func damagedIf(damaged bool, err error) error {
+	if damaged {
+		return checkError{err}
+	}
+	return err
+}
+
+// VerifyReplica restores the newest copy of s3://bucket/prefix into a
+// throwaway file under dir and proves it opens clean, then deletes it: it is
+// VerifyReplicaAt with no target.
+func VerifyReplica(ctx context.Context, bucket, prefix, region, dir string) (uint32, error) {
+	return VerifyReplicaAt(ctx, bucket, prefix, region, dir, 0)
+}
+
+// VerifyReplicaAt restores s3://bucket/prefix exactly through transaction
+// txid (zero is the newest copy) into a throwaway file under dir and proves
+// it opens clean, then deletes it. Pinning is what lets a drill that planned
+// a restore record the position it actually tested. With no target it
+// returns ErrNoReplica when the prefix has never been replicated to (a
+// pinned target the replica cannot reach is an error, see restoreFrom); it
+// returns a describing error when the restore or the check fails.
 //
 // IT DELIBERATELY DOES NOT TAKE THE LEASE, and that is safe in a way Restore
 // itself is not. Restore's contract requires the lease because it materializes
@@ -85,7 +233,49 @@ func CheckDBContext(ctx context.Context, path string) error {
 // `carlos ops restore-verify` has always restored databases that its own
 // replicator was actively streaming, and litestream restores a committed
 // position rather than a live tail.
-func VerifyReplica(ctx context.Context, bucket, prefix, region, dir string) (uint32, error) {
+//
+// ctx bounds all of it: the restore and the integrity scan
+// (CheckDBContext). When ctx ends first, the error wraps ctx's own
+// (context.Canceled or context.DeadlineExceeded), not a restore or check
+// failure, so a caller out of time can abandon the database instead of
+// recording it as damaged.
+//
+// A copy that restored and that CheckDB proved damaged is an error
+// wrapping ErrCheckFailed, with the check's own message. A check that
+// could not open or read the copy, and a failed restore, keep their own
+// error unmarked.
+func VerifyReplicaAt(ctx context.Context, bucket, prefix, region, dir string, txid uint64) (uint32, error) {
+	return verifyRestored(ctx, prefix, dir, func(out string) (bool, error) {
+		return restoreForVerify(ctx, out, bucket, prefix, region, ltx.TXID(txid))
+	})
+}
+
+// VerifyClientAt is VerifyReplicaAt over a replica client the caller has
+// built (prefix names the copy in dir only): the same pinned restore,
+// check, change counter and sweep.
+func VerifyClientAt(ctx context.Context, client litestream.ReplicaClient, prefix, dir string, txid uint64) (uint32, error) {
+	return verifyRestored(ctx, prefix, dir, func(out string) (bool, error) {
+		return restoreRecorded(ctx, client, out, ltx.TXID(txid))
+	})
+}
+
+// ErrCheckFailed marks a CheckDB error (and so a VerifyReplicaAt error)
+// that proves the copy damaged: integrity_check answered something other
+// than "ok", SQLite itself reported the file corrupt or not a database, or
+// the database has no tables. An error opening or reading the copy is
+// never marked: it may be this box's disk, not the replica.
+var ErrCheckFailed = errors.New("lease: the restored copy failed its check")
+
+// checkError is a CheckDB damage verdict carrying ErrCheckFailed and
+// keeping the check's own message.
+type checkError struct{ err error }
+
+func (e checkError) Error() string   { return e.err.Error() }
+func (e checkError) Unwrap() []error { return []error{ErrCheckFailed, e.err} }
+
+// verifyRestored is VerifyReplicaAt's body: restore writes the copy at the
+// path it is given.
+func verifyRestored(ctx context.Context, prefix, dir string, restore func(out string) (bool, error)) (uint32, error) {
 	out := filepath.Join(dir, "verify-"+filepath.Base(prefix)+".db")
 	// A retry must not trip over a previous attempt's file: litestream refuses
 	// to restore over an existing output path.
@@ -93,21 +283,33 @@ func VerifyReplica(ctx context.Context, bucket, prefix, region, dir string) (uin
 	// Sweep on EVERY path, including a failed check. The sidecars are swept
 	// too: CheckDB's "mode=ro" does not stop the driver attaching a WAL, and a
 	// drill that left a copy of every tenant's database on the box would be
-	// both a disk bug and a data-exposure one.
+	// both a disk bug and a data-exposure one. litestream's ".tmp" goes
+	// too: litestream removes its own on return, and this costs nothing if
+	// it did.
 	defer func() {
 		_ = os.Remove(out)
+		_ = os.Remove(out + ".tmp")
 		_ = os.Remove(out + "-wal")
 		_ = os.Remove(out + "-shm")
 	}()
 
-	restored, err := restoreForVerify(ctx, out, bucket, prefix, region)
+	restored, err := restore(out)
 	if err != nil {
+		// A download cut off by ctx surfaces from litestream as whatever
+		// its decoder made of the short stream ("decode header: EOF");
+		// ctx's own error is the true one.
+		if cerr := ctx.Err(); cerr != nil {
+			return 0, fmt.Errorf("restore stopped: %w", cerr)
+		}
 		return 0, fmt.Errorf("restore: %w", err)
 	}
 	if !restored {
 		return 0, ErrNoReplica
 	}
-	if err := CheckDB(out); err != nil {
+	if err := CheckDBContext(ctx, out); err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return 0, fmt.Errorf("check stopped: %w", cerr)
+		}
 		return 0, err
 	}
 	// The counter is read BEFORE the deferred sweep removes the copy: it is

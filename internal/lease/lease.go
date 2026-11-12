@@ -649,16 +649,5 @@ func Restore(ctx context.Context, dbPath, bucket, prefix, region string) (bool, 
 		return false, fmt.Errorf("create %s: %w", filepath.Dir(dbPath), err)
 	}
 
-	// A nil *DB is litestream's own pattern for URL restores (the CLI does the
-	// same): Restore only needs the replica client and the output path.
-	r := litestream.NewReplicaWithClient(nil, client)
-	opt := litestream.NewRestoreOptions()
-	opt.OutputPath = dbPath
-	if err := r.Restore(ctx, opt); err != nil {
-		if errors.Is(err, litestream.ErrTxNotAvailable) || errors.Is(err, litestream.ErrNoSnapshots) {
-			return false, nil
-		}
-		return false, err
-	}
-	return true, nil
+	return restoreFrom(ctx, client, dbPath, 0)
 }

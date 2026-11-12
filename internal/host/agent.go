@@ -181,7 +181,6 @@ import (
 	"github.com/carlosframework/platform/internal/apperr"
 	"github.com/carlosframework/platform/internal/applog"
 	"github.com/carlosframework/platform/internal/assetcache"
-	"github.com/carlosframework/platform/internal/boxchoice"
 	"github.com/carlosframework/platform/internal/caps"
 	"github.com/carlosframework/platform/internal/cgroup"
 	"github.com/carlosframework/platform/internal/cliflag"
@@ -215,8 +214,11 @@ import (
 )
 
 // dataDir resolves the fleet data directory (CARLOS_DATA_DIR, default /data).
-func dataDir() string {
-	if d := os.Getenv("CARLOS_DATA_DIR"); d != "" {
+func dataDir() string { return dataDirFrom(os.Getenv) }
+
+// dataDirFrom is dataDir read through getenv.
+func dataDirFrom(getenv func(string) string) string {
+	if d := getenv("CARLOS_DATA_DIR"); d != "" {
 		return d
 	}
 	return "/data"
@@ -1249,6 +1251,7 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 		// signals the edge's held streams when a host may have become
 		// admissible. act is nil when hibernation is not armed; no route
 		// is held then.
+		var setDutyView func(dutyViewFunc)
 		if act != nil {
 			act.SetHeldWakeHook(e.HeldWake)
 			if svc != nil {
@@ -1264,18 +1267,14 @@ func runAgent(args []string, buildClaims ClaimFactory) {
 				if admission != nil && admission.group {
 					driver.group = newDrainDriver(svc, e, boxDrain, groupStartFence.read)
 				}
-				svc.SetDutyView(func(rt registry.Route) boxchoice.WakeSnapshot {
-					if rt.IsSidecar() {
-						entry, ok := boxLifetimes.Lookup(rt.Host)
-						if !ok {
-							return boxchoice.WakeSnapshot{LocalDenied: true}
-						}
-						return e.SidecarDutySnapshot(rt, entry.SidecarPlacement)
-					}
-					return e.DutySnapshot(rt)
-				})
+				setDutyView = svc.SetDutyView
 			}
 		}
+		// One view of each host's serving boxes for the HA duties and, on
+		// a group box, the nightly drill's assignment (verifyassign.go).
+		armDutyView(dutyView(e, boxLifetimes), setDutyView, groupReferenced(os.Getenv), func(view dutyViewFunc) {
+			go verifyAssignLoop(agentCtx, reg.List, view, dd, log.Printf)
+		})
 		// The drain socket: on a group member for its drain verbs, and on a
 		// fixed box whose ingress drain is configured, for the drain unit
 		// and the root verbs (W6 §5.2).

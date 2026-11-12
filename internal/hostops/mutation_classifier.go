@@ -61,7 +61,7 @@ var nonAppFamilies = []nonAppFamily{
 	{prefix: "control/config-ack/", deletes: true, reason: "per-box config acknowledgements"},
 	{prefix: "control/relay-ack/", deletes: true, reason: "per-box relay heartbeats"},
 	{exact: "control/layout.json", reason: "deployment layout intent"},
-	{exact: "control/restore-verify.json", reason: "console database restore verification marker"},
+	{prefix: "control/verify/", reason: "per-box restore drill records keyed by box"},
 	{prefix: "control/registry-snapshot", deletes: true, reason: "console registry snapshots"},
 	{prefix: "control/housekeeper-lease", deletes: true, reason: "deployment housekeeper lease"},
 }

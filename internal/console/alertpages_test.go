@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/carlosframework/platform/internal/alerting"
 )
 
 // alertsPageFixture is an operator signed in to a console whose alert
@@ -905,5 +907,40 @@ func TestFleetAlertsHistoryLimitOnlyWhenHidden(t *testing.T) {
 	if !strings.Contains(body, alertPageCopy["hist.limit"]) || strings.Count(body, `id="incident-`) != alertHistoryLimit ||
 		strings.Contains(body, `id="incident-1"`) {
 		t.Fatalf("%d incidents: want the note, %d rows, the oldest hidden", alertHistoryLimit+1, alertHistoryLimit)
+	}
+}
+
+// The restore drill's three box rules have a place in the Rules section,
+// after restarts, and their levels: a failed restore test is an incident,
+// like restarts; a test that is not running or is behind is a warning,
+// like disk_eta and geoip.
+func TestAlertRuleOrderCoversVerify(t *testing.T) {
+	i := slices.Index(alertRuleOrder, "restarts")
+	want := []string{"verify_failed", "verify_unverified", "verify_coverage"}
+	if i < 0 || len(alertRuleOrder) < i+4 || !slices.Equal(alertRuleOrder[i+1:i+4], want) {
+		t.Fatalf("alertRuleOrder = %v, want %v after restarts", alertRuleOrder, want)
+	}
+	for rule, level := range map[string]string{
+		"verify_failed": alerting.LevelIncident, "verify_unverified": alerting.LevelWarning, "verify_coverage": alerting.LevelWarning,
+	} {
+		if alertRuleLevels[rule] != level {
+			t.Errorf("%s level = %q, want %q", rule, alertRuleLevels[rule], level)
+		}
+		if alertRuleLevel(rule+"@shop") != level {
+			t.Errorf("%s@shop level = %q, want the kind's", rule, alertRuleLevel(rule+"@shop"))
+		}
+	}
+	for rule, want := range map[string][2]string{
+		"verify_failed": {"A nightly restore test of an instance's copy fails. Each instance is its own alert.",
+			"Fixed at one failed test. Not configurable."},
+		"verify_unverified": {"A restore test can't run for an instance three nights in a row. Each instance is its own alert.",
+			"Fixed at 3 nights in a row. Not configurable."},
+		"verify_coverage": {"An instance on a box hasn't had a restore test for more than 7 days.",
+			"Fixed at 7 days. Not configurable."},
+	} {
+		v := alertRuleRow(rule, nil, nil, alertNoise{})
+		if v.When != want[0] || v.Threshold != want[1] || v.Editable || v.BoxEnv {
+			t.Errorf("%s row: when %q, threshold %q (editable %v, box env %v), want %q, %q", rule, v.When, v.Threshold, v.Editable, v.BoxEnv, want[0], want[1])
+		}
 	}
 }

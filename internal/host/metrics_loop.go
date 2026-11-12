@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/carlosframework/platform/internal/alerting"
+	"github.com/carlosframework/platform/internal/dbverify"
 	"github.com/carlosframework/platform/internal/metrics"
 	"github.com/carlosframework/platform/internal/release"
 	"github.com/carlosframework/platform/internal/status"
@@ -543,6 +544,7 @@ func alertTick(ctx context.Context, s release.Store, box string, rules metrics.R
 		LagSecs:  nil, // v1: no lag reading feeds the agent loop yet
 		GeoIP:    geoIPAlertReading(latest.At),
 		Restarts: extra.restarts,
+		Verify:   extra.verify,
 	}
 	if trend != nil {
 		v, eta := trend.verdict(latest.At)
@@ -608,6 +610,47 @@ type alertReadings struct {
 	// (diskAlertFrac). Zero total leaves the configured line.
 	diskTotal  uint64
 	staticTree int64
+	// verify is the restore drill's standing, read from its local copy
+	// each tick (verifyWatch); nil leaves the verify rules as they were.
+	verify *metrics.VerifyReading
+}
+
+// verifyWatch reads the restore drill's local copy of this box's record
+// (dbverify.LocalPath) for the alert rules. A read that fails is logged
+// once, not every minute, until it reads again. With no path (a root-run
+// agent, newVerifyWatch) it reads nothing and the verify rules hold.
+type verifyWatch struct {
+	path    string
+	lastErr string
+}
+
+// readVerify is metrics.ReadVerify; a test counts its calls.
+var readVerify = metrics.ReadVerify
+
+// newVerifyWatch is the watch for an agent running as euid. A root-run
+// agent reads no verify.json, a file the carlos user can write (ls284,
+// drillRecordsArmed): the decision is made before path is called, as
+// newRestartWatchFile makes it.
+func newVerifyWatch(euid int, path func() string) *verifyWatch {
+	if !drillRecordsArmed(euid) {
+		return &verifyWatch{}
+	}
+	return &verifyWatch{path: path()}
+}
+
+func (w *verifyWatch) read(at time.Time) *metrics.VerifyReading {
+	if w.path == "" {
+		return nil
+	}
+	v, err := readVerify(w.path, at)
+	switch {
+	case err == nil:
+		w.lastErr = ""
+	case err.Error() != w.lastErr:
+		w.lastErr = err.Error()
+		log.Printf("agent: restore test record: %v; its alerts hold until it reads", err)
+	}
+	return v
 }
 
 // diskAlertFrac is the disk rule's line on a disk of total bytes: the
@@ -955,8 +998,12 @@ func metricsLoop(execRoot string, src unitSources, owners func() map[string]metr
 		log.Printf("agent: restart watch: agent runs as root, so the watch is kept in memory only")
 	}
 	restarts := watchFile.load()
+	verify := newVerifyWatch(euid, func() string { return dbverify.LocalPath(dataDir()) })
+	if verify.path == "" {
+		log.Printf("agent: restore test record: agent runs as root, so its alerts are off")
+	}
 	restartTick := func(at time.Time) alertReadings {
-		extra := alertReadings{restarts: restarts.tick(at, probes.restarts())}
+		extra := alertReadings{restarts: restarts.tick(at, probes.restarts()), verify: verify.read(at)}
 		if _, total, ok := probes.diskBytes(); ok {
 			extra.diskTotal, extra.staticTree = total, largestStaticTree()
 		}

@@ -22,7 +22,7 @@ func TestAgentEntrySetsOwnerBeforeRun(t *testing.T) {
 	fx := locktest.NewLockFixture(t)
 	lease.SetSelf(hafresh.Self{Ref: "stale"})
 	var owner string
-	agentEntry(envOf(nil), nil, groupReferenceBackoff, t.Logf, func() hafresh.Self { return hafresh.Self{Ref: "ie-box", IID: "i-0abc"} }, func() {
+	agentEntry(envOf(map[string]string{"CARLOS_DATA_DIR": t.TempDir()}), nil, groupReferenceBackoff, t.Logf, func() hafresh.Self { return hafresh.Self{Ref: "ie-box", IID: "i-0abc"} }, func() {
 		h, err := lease.Acquire(ctx, fx.Bucket, "instances/h", "")
 		if err != nil {
 			t.Fatal(err)

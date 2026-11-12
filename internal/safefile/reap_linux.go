@@ -30,17 +30,58 @@ func Reap(dir string) error {
 	return nil
 }
 
-func reapStageName(name string) bool {
-	const prefix = ".carlos-write-"
-	if !strings.HasPrefix(name, prefix) || len(name) != len(prefix)+32 {
-		return false
+func reapStageName(name string) bool { return IsStageName(name) }
+
+// ReapStages removes abandoned writer staging directories directly in dir,
+// with Reap's checks (the exact stage name, owned by this euid, mode 0700,
+// at most the writer's single regular data file, nothing followed, nothing
+// crossed), older than olderThan. Unlike Reap it looks at dir's own entries
+// only and descends into nothing else. A missing dir is harmless.
+func ReapStages(dir string, olderThan time.Duration) error {
+	fd, err := openDir(dir, false, 0)
+	if errors.Is(err, unix.ENOENT) {
+		return nil
 	}
-	for _, c := range name[len(prefix):] {
-		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
-			return false
+	if err != nil {
+		return err
+	}
+	d := os.NewFile(uintptr(fd), dir)
+	defer d.Close()
+	cutoff := time.Now().Add(-olderThan)
+	var failures error
+	for seen := 0; ; {
+		entries, err := d.ReadDir(128)
+		if err != nil && err != io.EOF {
+			return &os.PathError{Op: "reap staging", Path: dir, Err: errors.Join(failures, err)}
+		}
+		for _, entry := range entries {
+			if seen++; seen > 100000 {
+				return &os.PathError{Op: "reap staging", Path: dir, Err: errors.Join(failures, fmt.Errorf("more than 100000 entries"))}
+			}
+			name := entry.Name()
+			if !reapStageName(name) || entry.Type() != 0 && !entry.IsDir() {
+				continue
+			}
+			cfd, e := reapOpenAt(int(d.Fd()), name, unix.O_RDONLY|unix.O_DIRECTORY)
+			if reapSkip(e) {
+				continue
+			}
+			if e != nil {
+				failures = errors.Join(failures, e)
+				continue
+			}
+			child := os.NewFile(uintptr(cfd), name)
+			e = reapStage(int(d.Fd()), name, child, cutoff)
+			child.Close()
+			failures = errors.Join(failures, e)
+		}
+		if err == io.EOF {
+			if failures != nil {
+				return &os.PathError{Op: "reap staging", Path: dir, Err: failures}
+			}
+			return nil
 		}
 	}
-	return true
 }
 
 func reapOpenAt(dir int, name string, flags uint64) (int, error) {

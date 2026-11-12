@@ -156,7 +156,11 @@ const journaldConf = "# Written by carlos bootstrap (discussion #111). Do not ed
 // on a marker file surviving a crash. The litestream + restore-verify units install
 // everywhere but stay inert until an operator stages /data/litestream.env and
 // generates /etc/litestream.yml (`carlos ops litestream`) — a box with no
-// replication bucket is unaffected. carlos-relay.service (relay spec §3) is
+// replication bucket is unaffected. carlos-hibernate-verify.timer, the
+// nightly restore drill of the activator-owned replicas, is armed
+// everywhere (member backups slice 2a, D4): a box with nothing to drill
+// runs and exits 0, publishing at most an empty record in place of an old
+// one. carlos-relay.service (relay spec §3) is
 // enabled AND started fleet-wide, unlike the edge: its
 // ConditionPathExists=/etc/carlos/relay-masters makes the start a no-op on
 // every box the operator has not armed with a region master.
@@ -174,7 +178,10 @@ var enabledUnits = []string{"carlos-edge.service", relayUnitName, "carlos-adopt.
 	"carlos-instance-control.socket",
 	// The ingress drain (W6 spec §5.2). Enabled, never started here: its
 	// BindsTo= would start the edge with it. The edge starts it (Upholds=).
-	ingressDrainUnit}
+	ingressDrainUnit,
+	// The nightly restore drill (member backups slice 2a, D4). The timer,
+	// not the oneshot: armedUnits starts it, and it starts the service.
+	"carlos-hibernate-verify.timer"}
 
 // ingressDrainUnit runs the ingress drain in its stop, before every tenant
 // unit's stop and the edge's (W6 spec §5.2).
@@ -182,8 +189,8 @@ const ingressDrainUnit = "carlos-edge-drain.service"
 
 // inertUnits are installed everywhere and deliberately never armed by
 // bootstrap or by a self-update apply: restore-verify until an operator
-// stages litestream, hibernate-verify by long-standing choice.
-var inertUnits = []string{"carlos-restore-verify.timer", "carlos-hibernate-verify.timer"}
+// stages litestream.
+var inertUnits = []string{"carlos-restore-verify.timer"}
 
 // bootstrapPlan is what `bootstrap -root <dir> -plan-json` prints: the
 // arming list of THIS binary, so a self-update apply arms what the new

@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/carlosframework/platform/internal/boxself"
+	"github.com/carlosframework/platform/internal/dbverify"
 	"github.com/carlosframework/platform/internal/hostbox"
 	"github.com/carlosframework/platform/internal/hostwrite"
 	"github.com/carlosframework/platform/internal/release"
@@ -113,10 +115,21 @@ func claimBoxDataCensus(dataDir string) []string {
 		// geoipmirror.go's "current") and the metrics loop's alert state.
 		filepath.Join(dataDir, "carlos", "geoip", "current"),
 		filepath.Join(dataDir, "monitor", "alerts.json"),
+		// The agent's records for the nightly restore drill (boxself) and
+		// the drill's local copy of its record (dbverify.LocalPath). All
+		// three are written through boxself.WriteFile, whose staging
+		// directory is removed after the rename; a crash between the two
+		// leaves a .carlos-write-<hex> directory holding the staged file,
+		// which CensusStages below accepts until the next write (or the
+		// agent's start) removes it.
+		boxself.SelfPath(dataDir), boxself.AssignmentPath(dataDir), dbverify.LocalPath(dataDir),
 	} {
 		files = append(files, hostbox.CensusFile(rel(path)))
 	}
-	return files
+	// <data>/monitor may also hold those writes' crash leftovers: staging
+	// directories by safefile's exact name, each empty or holding one
+	// regular file (boxself.ReapStaging removes them).
+	return append(files, hostbox.CensusStages(rel(filepath.Dir(boxself.SelfPath(dataDir)))))
 }
 
 func claimOptCensus(optDir string) []string {

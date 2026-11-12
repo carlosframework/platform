@@ -183,6 +183,15 @@ var alertPageCopy = map[string]string{
 	"door.err.gone":     "The connector for this link no longer exists.",
 	// derived (Task 10): an unsubscribe or snooze that failed on our side.
 	"door.err.failed": "That did not work. Try the link again in a few minutes.",
+
+	// The restore drill's rules (member backups slice 2a, second copy
+	// review, approved 2026-11-11).
+	"rules.when.verify_failed":     "A nightly restore test of an instance's copy fails. Each instance is its own alert.",
+	"rules.th.verify_failed":       "Fixed at one failed test. Not configurable.",
+	"rules.when.verify_unverified": "A restore test can't run for an instance three nights in a row. Each instance is its own alert.",
+	"rules.th.verify_unverified":   "Fixed at 3 nights in a row. Not configurable.",
+	"rules.when.verify_coverage":   "An instance on a box hasn't had a restore test for more than 7 days.",
+	"rules.th.verify_coverage":     "Fixed at 7 days. Not configurable.",
 }
 
 // The operator Alerts pages (fleet alerts spec §5, plan 1 Task 10):
@@ -213,6 +222,7 @@ const (
 // the console's. It names every rule in alertRuleLevels
 // (TestAlertRuleOrderCoversEveryRule).
 var alertRuleOrder = []string{"disk_eta", "disk", "mem", "cpu", "lag", "geoip", "engine_silent", "restarts",
+	"verify_failed", "verify_unverified", "verify_coverage",
 	"box_silent", "service_down", "cert_expiring", "alert_delivery_broken", "seal_key"}
 
 // alertThresholdBounds are the editable thresholds' whole-number bounds:
