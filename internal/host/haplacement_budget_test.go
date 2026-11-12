@@ -330,10 +330,10 @@ func testColdPlacementExpiryEquality(t *testing.T) {
 	now := time.Now()
 	self := hafresh.Self{Ref: "leo", IID: "i-leo", Account: "111122223333", Region: "eu-west-1"}
 	view := hafresh.View{Lock: hafresh.Lock{Generation: 1, Owner: hafresh.OwnerFor(self, 123, true), ExpiresAt: now}}
-	if d := hafresh.DecideAcquire(view, self, now, hafresh.Proofs{LocalEligible: func() bool { return true }, SameBoxEmpty: func() (bool, error) { t.Error("equality requested proof"); return true, nil }}); d.Action != hafresh.ActHeld {
+	if d := hafresh.DecideAcquire(view, self, now, 15*time.Minute, hafresh.Proofs{LocalEligible: func() bool { return true }, SameBoxEmpty: func() (bool, error) { t.Error("equality requested proof"); return true, nil }}); d.Action != hafresh.ActHeld {
 		t.Fatal("equality was not held", d)
 	}
-	if d := hafresh.DecideAcquire(view, self, now.Add(time.Nanosecond), hafresh.Proofs{LocalEligible: func() bool { return true }}); d.Action != hafresh.ActRefuse {
+	if d := hafresh.DecideAcquire(view, self, now.Add(time.Nanosecond), 15*time.Minute, hafresh.Proofs{LocalEligible: func() bool { return true }}); d.Action != hafresh.ActRefuse {
 		t.Fatal("missing proof did not refuse", d)
 	}
 }

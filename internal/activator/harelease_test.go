@@ -559,11 +559,17 @@ func TestReapedWakeObligationSurvivesRestart(t *testing.T) {
 	if n := len(lease.PendingObligations()); n != 1 {
 		t.Fatalf("the reaper's obligation was dropped: %d pending", n)
 	}
-	if _, err := s2.b.Acquire(context.Background(), s2.rt); err != nil {
-		t.Fatal(err)
+	// The acquire settles the owed marker first. The reaped wake had
+	// replicated, so its unclean marker is not settled and holds every box
+	// for a lease term (region HA rev 6.7): the acquire is held, naming the
+	// marker, and writes nothing more.
+	_, err := s2.b.Acquire(context.Background(), s2.rt)
+	var held *errLeaseHeld
+	if !errors.As(err, &held) || !strings.HasPrefix(held.holder, hafresh.MarkerOwnerPrefix) || held.retryAfter < lease.LeaseTTL-time.Minute {
+		t.Fatalf("acquire after the owed unclean marker: %v", err)
 	}
 	w := lockWriteLogOf(s)
-	if len(w) < 2 || !isMarker(w[len(w)-2]) || !isHAHeld(w[len(w)-1], s2.b.self()) || len(lease.PendingObligations()) != 0 {
+	if len(w) < 1 || !isMarker(w[len(w)-1]) || len(lease.PendingObligations()) != 0 {
 		t.Fatalf("writes %d, pending %d", len(w), len(lease.PendingObligations()))
 	}
 }

@@ -118,7 +118,7 @@ func acquireHARestricted(ctx context.Context, bucket, prefix, region string, bas
 			}
 		}
 		proofs := bindTerminationProof(ctx, client, bucket, loc, region, base, me, v, p)
-		d := hafresh.DecideAcquire(v, me, time.Now(), proofs)
+		d := hafresh.DecideAcquire(v, me, time.Now(), ttl, proofs)
 		won = d
 		if p.ObserveRefusal != nil && (d.Action == hafresh.ActRefuse || d.Action == hafresh.ActHeld) {
 			p.ObserveRefusal(v, d)
@@ -136,7 +136,8 @@ func acquireHARestricted(ctx context.Context, bucket, prefix, region string, bas
 		case hafresh.ActTake:
 			return nil
 		case hafresh.ActHeld:
-			return &HeldError{Owner: v.Lock.Owner, ExpiresAt: v.Lock.ExpiresAt, Generation: v.Lock.Generation}
+			// Until: the owner's expiry, or an unsettled marker's opening.
+			return &HeldError{Owner: v.Lock.Owner, ExpiresAt: d.Until, Generation: v.Lock.Generation}
 		default:
 			return &RefusedError{Reason: d.Reason}
 		}
@@ -158,7 +159,8 @@ func acquireHARestricted(ctx context.Context, bucket, prefix, region string, bas
 		cur := rn.stop()
 		relCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		return nil, errors.Join(fmt.Errorf("acquire HA lease: %w", err), releaseWithMarker(relCtx, leaser, region, cur, uncleanMarker(base, 0)))
+		// Nothing replicated under it: the marker is settled.
+		return nil, errors.Join(fmt.Errorf("acquire HA lease: %w", err), releaseWithMarker(relCtx, leaser, region, cur, uncleanMarker(base, 0, true)))
 	}
 	log.Printf("lease: %s: HA lease acquired in %s (%s)", prefix, time.Since(began).Round(time.Millisecond), takeWord(won, view))
 	return &Held{leaser: leaser, region: region, rn: rn, ha: true, view: view, base: base}, nil

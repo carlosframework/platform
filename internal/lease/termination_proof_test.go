@@ -154,7 +154,7 @@ func TestTerminationProofAcquireOnly(t *testing.T) {
 					t.Fatal(err)
 				}
 				bound := bindTerminationProof(ctx, client, fx.Bucket, "instances/shop", region, hafresh.Marker{Lifetime: "life"}, me, v, p)
-				if d := hafresh.DecideAcquire(v, me, at, bound); d.Action != hafresh.ActHeld {
+				if d := hafresh.DecideAcquire(v, me, at, LeaseTTL, bound); d.Action != hafresh.ActHeld {
 					t.Fatal(d)
 				}
 			} else {

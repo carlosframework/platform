@@ -13,6 +13,19 @@ import (
 // generation, and whether that release was clean (the final sync
 // succeeded and the files tree was complete). Only a clean marker can let
 // a box keep its local copy; every other release writes Clean false.
+//
+// Settled says the releasing holder never replicated under the lease (a
+// failed wake before replication, an acquire's late-acknowledgement
+// cleanup, an adoption): no replica request of its can be in flight. A
+// holder that did replicate never writes it, even after a final sync
+// that succeeded: litestream's store close cancels its monitors' requests
+// (compaction, snapshot, retention) without proof that S3 did not get
+// them. An unclean marker that is not settled may therefore have a write
+// in flight into the prefix the successor writes, so DecideAcquire holds
+// it for a lease term from At (MarkerOpensAt). A clean marker opens at
+// once whatever it says (Paul, 2026-11-12: the drain's fast handover
+// stays); storage generations close that exposure. Markers written before
+// the field read as not settled.
 type Marker struct {
 	V        int       `json:"v"`
 	Box      string    `json:"box"`
@@ -22,6 +35,21 @@ type Marker struct {
 	FilesGen string    `json:"files_gen"`
 	At       time.Time `json:"at"`
 	Clean    bool      `json:"clean"`
+	Settled  bool      `json:"settled,omitempty"`
+}
+
+// MarkerOpensAt is when m lets another holder take the lock, for a lease
+// term of term: at once (the zero time) when m is clean or settled;
+// otherwise At plus term, the same margin an expired lock gives a write
+// its dead owner already sent (N-HA9). At is written after the holder's
+// finalization, so every replica request it sent was sent before At.
+// Every marker the lease package writes carries an At (releaseWithMarker
+// stamps it); one without reads as written at the zero time, long open.
+func MarkerOpensAt(m Marker, term time.Duration) time.Time {
+	if m.Clean || m.Settled || m.At.IsZero() {
+		return time.Time{}
+	}
+	return m.At.Add(term)
 }
 
 // Lock is lock.json as region HA reads it: litestream's lease fields, plus

@@ -114,10 +114,19 @@ func conditionFailed(err error) bool {
 
 // uncleanMarker is the marker every release but the clean one writes: the
 // handle's base (box, instance id, lifetime), Clean false, at txid.
-func uncleanMarker(base hafresh.Marker, txid uint64) hafresh.Marker {
+// settled says the handle never replicated (hafresh.Marker.Settled).
+func uncleanMarker(base hafresh.Marker, txid uint64, settled bool) hafresh.Marker {
 	m := base
-	m.V, m.TXID, m.FilesGen, m.Clean, m.At = 1, txid, "", false, time.Now().UTC()
+	m.V, m.TXID, m.FilesGen, m.Clean, m.Settled, m.At = 1, txid, "", false, settled, time.Now().UTC()
 	return m
+}
+
+// wroteReplica reports whether h has built a litestream store, so that a
+// replica write it sent may still be in flight (Held.stored).
+func (h *Held) wroteReplica() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.stored
 }
 
 // ErrNotHA refuses a marker release on a legacy handle.
@@ -149,7 +158,9 @@ func (h *Held) SetMonitorInterval(d time.Duration) {
 
 // ReleaseMarker releases an HA lease that never replicated, through the
 // marker, and spends the handle. Nothing was synced under this handle, so
-// the marker is never clean, whatever m says.
+// the marker is never clean, whatever m says. It is settled unless the
+// handle built a store (a failed Replicate, a Checkpoint): only then can a
+// replica write of its own still be in flight.
 func (h *Held) ReleaseMarker(ctx context.Context, m hafresh.Marker) error {
 	if !h.ha {
 		return ErrNotHA
@@ -161,6 +172,7 @@ func (h *Held) ReleaseMarker(ctx context.Context, m hafresh.Marker) error {
 	lease := h.rn.stop()
 	m = withBase(h.base, m)
 	m.Clean = false
+	m.Settled = !h.wroteReplica()
 	return releaseWithMarker(ctx, h.leaser, h.region, lease, m)
 }
 
@@ -219,9 +231,18 @@ var finalSyncHook = func() {}
 // finalize is the HA replicator's one finalization, serialized and
 // cached: the forced sync (when sync is set) and the store's close, under
 // finMu. Every release calls it before it writes the marker, and waits
-// for one already running, so no replica write can follow the marker.
-// Once it has run, nothing syncs again: later calls, SyncAndWait
-// included, get its answer or ErrSpent.
+// for one already running, so no replica request is *sent* after the
+// marker. That is not a completion barrier: a request the close cancelled
+// (a timed-out final sync's upload, a compaction, snapshot or retention
+// pass of the store's monitors) got no answer, and S3 can still apply it
+// after the marker. A finalization that fails therefore leaves the marker
+// unclean, and one that succeeds can still have cancelled a monitor
+// pass: no marker of a replicator is ever settled
+// (hafresh.Marker.Settled), so after an unclean one the successor waits a
+// lease term (hafresh.DecideAcquire). A clean marker carries the monitor
+// exposure too, until storage generations close it (N-HA9). Once it has
+// run, nothing syncs again: later calls, SyncAndWait included, get its
+// answer or ErrSpent.
 func (r *Replicator) finalize(ctx context.Context, sync, snapshot bool) (uint64, error) {
 	r.finMu.Lock()
 	defer r.finMu.Unlock()
@@ -263,8 +284,10 @@ func (r *Replicator) finalize(ctx context.Context, sync, snapshot bool) (uint64,
 // ReleaseMarker writes m as the release marker and spends the replicator.
 // It finalizes first (waiting for a Finish already running) if Finish has
 // not run. The TXID is always the finalization's, and a marker is clean
-// only if m says so and the finalization succeeded. A failure is a
-// persisted *ObligationError.
+// only if m says so and the finalization succeeded. It is never settled,
+// whatever m says (hafresh.Marker.Settled). Otherwise the marker written
+// is m: pool withdrawal compares it with the local release record built
+// from the same m. A failure is a persisted *ObligationError.
 func (r *Replicator) ReleaseMarker(ctx context.Context, m hafresh.Marker) error {
 	if !r.ha {
 		return ErrNotHA
@@ -279,6 +302,7 @@ func (r *Replicator) ReleaseMarker(ctx context.Context, m hafresh.Marker) error 
 	txid, err := r.finalize(ctx, true, false)
 	m = withBase(r.base, m)
 	m.TXID = txid
+	m.Settled = false
 	if err != nil {
 		m.Clean = false
 	}
@@ -288,7 +312,8 @@ func (r *Replicator) ReleaseMarker(ctx context.Context, m hafresh.Marker) error 
 // closeHA is Close for an HA replicator: the shared finalization (as
 // Close syncs: the forced sync initializes the DB, the store's close is
 // the sync that counts), then the unclean marker at the replica's
-// position, on its own budget. A second release is a no-op.
+// position, on its own budget, never settled. A second release is a
+// no-op.
 func (r *Replicator) closeHA(ctx context.Context) error {
 	r.mu.Lock()
 	if r.released {
@@ -301,7 +326,7 @@ func (r *Replicator) closeHA(ctx context.Context) error {
 	lease := r.rn.stop()
 	relCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	return errors.Join(r.storeCloseErr(), releaseWithMarker(relCtx, r.leaser, r.region, lease, uncleanMarker(r.base, txid)))
+	return errors.Join(r.storeCloseErr(), releaseWithMarker(relCtx, r.leaser, r.region, lease, uncleanMarker(r.base, txid, false)))
 }
 
 func (r *Replicator) storeCloseErr() error {

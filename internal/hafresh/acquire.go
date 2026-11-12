@@ -27,10 +27,13 @@ func (a Action) String() string {
 }
 
 // Decision is DecideAcquire's answer. Reason is "absent", "release
-// marker", the holder's owner for ActHeld, or the refusal.
+// marker", the holder's owner for ActHeld, or the refusal. Until is, for
+// ActHeld only, when the lock frees: the owner's expiry, or an unsettled
+// marker's opening (MarkerOpensAt).
 type Decision struct {
 	Action Action
 	Reason string
+	Until  time.Time
 }
 
 // Proofs are the facts DecideAcquire cannot read from the lock.
@@ -61,11 +64,18 @@ const (
 	ReasonTerminated     = "holder terminated"
 )
 
-// DecideAcquire is the HA acquire's one table (I1), for HA hosts only:
+// DecideAcquire is the HA acquire's one table (I1), for HA hosts only.
+// term is the lease term (lease.LeaseTTL in production):
 //
 //   - absent: create (the caller still proves the prefix empty);
 //   - present, not HA-format: refuse, a leftover lock;
-//   - a release marker, clean or not: take;
+//   - a clean or settled release marker: take;
+//   - an unsettled release marker: held until its At plus term, then take
+//     (MarkerOpensAt). Its holder may have an upload in flight, and the
+//     successor writes the same prefix: the wait is the margin N-HA9
+//     gives a dead owner's writes. No termination proof applies: the
+//     releaser is usually alive, and a proof would not stop a request S3
+//     already has;
 //   - an unexpired HA owner: held, by that owner;
 //   - expired, owned by this box's non-empty instance id: take only with
 //     the same-box emptiness proof, else refuse;
@@ -74,58 +84,61 @@ const (
 //     Expiry alone never hands an HA lock to another box, and a
 //     terminated owner's lock is not taken before it expires (N-HA9);
 //   - expired, owned by a box with no instance id: refuse.
-func DecideAcquire(v View, self Self, now time.Time, p Proofs) Decision {
+func DecideAcquire(v View, self Self, now time.Time, term time.Duration, p Proofs) Decision {
 	if p.LocalEligible == nil || !p.LocalEligible() {
-		return Decision{ActRefuse, ReasonPoolIneligible}
+		return Decision{Action: ActRefuse, Reason: ReasonPoolIneligible}
 	}
 	if v.Absent {
-		return Decision{ActCreate, ReasonAbsent}
+		return Decision{Action: ActCreate, Reason: ReasonAbsent}
 	}
 	if !v.HAOn() {
-		return Decision{ActRefuse, ReasonLeftoverLock}
+		return Decision{Action: ActRefuse, Reason: ReasonLeftoverLock}
 	}
-	if v.Lock.Release != nil {
-		return Decision{ActTake, ReasonMarker}
+	if m := v.Lock.Release; m != nil {
+		if opens := MarkerOpensAt(*m, term); !opens.IsZero() && !now.After(opens) {
+			return Decision{Action: ActHeld, Reason: v.Lock.Owner, Until: opens}
+		}
+		return Decision{Action: ActTake, Reason: ReasonMarker}
 	}
 	o, ok := ParseOwner(v.Lock.Owner)
 	if !ok {
 		// HA-format by its marker owner, but without the marker record.
-		return Decision{ActRefuse, ReasonBadMarker}
+		return Decision{Action: ActRefuse, Reason: ReasonBadMarker}
 	}
 	if !now.After(v.Lock.ExpiresAt) {
-		return Decision{ActHeld, v.Lock.Owner}
+		return Decision{Action: ActHeld, Reason: v.Lock.Owner, Until: v.Lock.ExpiresAt}
 	}
 	if o.IID == "" {
-		return Decision{ActRefuse, ReasonOtherExpired}
+		return Decision{Action: ActRefuse, Reason: ReasonOtherExpired}
 	}
 	if o.IID != self.IID {
 		return decideOtherExpired(o, p)
 	}
 	if p.SameBoxEmpty == nil {
-		return Decision{ActRefuse, ReasonSameBoxUnsure}
+		return Decision{Action: ActRefuse, Reason: ReasonSameBoxUnsure}
 	}
 	empty, err := p.SameBoxEmpty()
 	if err != nil {
-		return Decision{ActRefuse, ReasonSameBoxUnsure + ": " + err.Error()}
+		return Decision{Action: ActRefuse, Reason: ReasonSameBoxUnsure + ": " + err.Error()}
 	}
 	if !empty {
-		return Decision{ActRefuse, ReasonSameBoxUnsure}
+		return Decision{Action: ActRefuse, Reason: ReasonSameBoxUnsure}
 	}
-	return Decision{ActTake, ReasonSameBox}
+	return Decision{Action: ActTake, Reason: ReasonSameBox}
 }
 
 // decideOtherExpired is the row for an expired lock of another box's
 // non-empty instance id.
 func decideOtherExpired(o Owner, p Proofs) Decision {
 	if p.OwnerTerminated == nil {
-		return Decision{ActRefuse, ReasonOtherExpired}
+		return Decision{Action: ActRefuse, Reason: ReasonOtherExpired}
 	}
 	gone, err := p.OwnerTerminated(o.IID)
 	if err != nil {
-		return Decision{ActRefuse, ReasonOtherExpired + ": " + err.Error()}
+		return Decision{Action: ActRefuse, Reason: ReasonOtherExpired + ": " + err.Error()}
 	}
 	if !gone {
-		return Decision{ActRefuse, ReasonOtherExpired}
+		return Decision{Action: ActRefuse, Reason: ReasonOtherExpired}
 	}
-	return Decision{ActTake, ReasonTerminated}
+	return Decision{Action: ActTake, Reason: ReasonTerminated}
 }

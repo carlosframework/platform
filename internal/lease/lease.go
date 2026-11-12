@@ -167,6 +167,11 @@ type Held struct {
 	// the moves checkpoint): its store starts no compaction, snapshot or L0
 	// retention monitor. Guarded by mu.
 	oneShot bool
+	// stored is set once this handle has built a litestream store
+	// (Replicate, Checkpoint), successful or not: from then on a replica
+	// write it sent may still be in flight, so its own releases write
+	// markers that are not settled. Guarded by mu.
+	stored bool
 }
 
 // Acquire claims the single-writer lease at s3://bucket/prefix/lock.json
@@ -328,7 +333,7 @@ func (h *Held) Release(ctx context.Context) error {
 		return nil
 	}
 	if h.ha {
-		return releaseWithMarker(ctx, h.leaser, h.region, lease, uncleanMarker(h.base, 0))
+		return releaseWithMarker(ctx, h.leaser, h.region, lease, uncleanMarker(h.base, 0, !h.wroteReplica()))
 	}
 	err := h.leaser.ReleaseLease(ctx, lease)
 	if err != nil && !releaseSettled(err) {
@@ -444,6 +449,7 @@ func (h *Held) newStore(dbPath string, syncInterval time.Duration) (*litestream.
 	db.SetMetaPath(filepath.Join(filepath.Dir(dbPath), ".activator-"+filepath.Base(dbPath)+"-litestream"))
 	db.MonitorInterval = dbMonitorInterval
 	h.mu.Lock()
+	h.stored = true
 	if h.monitor > 0 {
 		db.MonitorInterval = h.monitor
 	}

@@ -50,7 +50,7 @@ func publishAdoptWake(t *testing.T, s *haSvc, ws hostfiles.WakeState) {
 	}
 }
 func TestHAAdoptAuthority(t *testing.T) {
-	for _, kind := range []string{"unclean", "clean", "held", "expiry equality", "expired", "marker failure", "marker 412"} {
+	for _, kind := range []string{"unclean", "clean", "held", "expiry equality", "expired", "marker failure", "marker 412", "unsettled", "unsettled, a term past"} {
 		t.Run(kind, func(t *testing.T) {
 			s, req := haAdoptionFixture(t)
 			ctx := context.Background()
@@ -68,6 +68,18 @@ func TestHAAdoptAuthority(t *testing.T) {
 				body, _ := json.Marshal(hafresh.Lock{Generation: 5, Owner: heldByB, ExpiresAt: expiry})
 				putLockFor(t, s.b, s.rt, body)
 				s.b.OwnerTerminated = func(context.Context, string) (bool, error) { return true, nil }
+			case "unsettled", "unsettled, a term past":
+				// The departed box's finalization failed: a write of its
+				// may still land, so adoption waits a lease term from At.
+				at := time.Now().UTC()
+				if kind != "unsettled" {
+					at = at.Add(-lease.LeaseTTL - time.Minute)
+				}
+				body, err := hafresh.MarkerBody(5, hafresh.Marker{V: 1, Box: "b", IID: "i-b", Lifetime: req.Lifetime, At: at})
+				if err != nil {
+					t.Fatal(err)
+				}
+				putLockFor(t, s.b, s.rt, body)
 			case "marker failure":
 				s.fx.FailNextMatching("PUT", 503, func(k string, b []byte) bool { return strings.Contains(string(b), "carlos_release") })
 			case "marker 412":
@@ -80,7 +92,7 @@ func TestHAAdoptAuthority(t *testing.T) {
 			}
 			start := len(s.fx.Requests())
 			got, err := s.a.AdoptHost(ctx, s.rt, req)
-			denied := kind == "held" || kind == "expiry equality" || strings.HasPrefix(kind, "marker ")
+			denied := kind == "held" || kind == "expiry equality" || kind == "unsettled" || strings.HasPrefix(kind, "marker ")
 			if denied {
 				if got != Deferred {
 					t.Fatalf("refusal %v %v", got, err)
@@ -105,7 +117,8 @@ func TestHAAdoptAuthority(t *testing.T) {
 					t.Fatalf("adopt %v %v", got, err)
 				}
 				v, e := lease.ReadLock(ctx, s.b.Cfg.Bucket, s.b.Cfg.hibernatePrefix(s.rt.Host), s.b.Cfg.Region)
-				if e != nil || v.Lock.Release == nil || v.Lock.Release.Box != "a" || v.Lock.Release.Clean || v.Lock.Release.Lifetime != req.Lifetime {
+				// The adopter replicated nothing: its own marker is settled.
+				if e != nil || v.Lock.Release == nil || v.Lock.Release.Box != "a" || v.Lock.Release.Clean || !v.Lock.Release.Settled || v.Lock.Release.Lifetime != req.Lifetime {
 					t.Fatalf("marker %+v %v", v, e)
 				}
 				d, ok, e := s.b.Registry.HADuty(s.rt.Host, req.Lifetime)
@@ -387,7 +400,7 @@ func TestHAAdoptSuperseded(t *testing.T) {
 
 func haAdoptMarker(t *testing.T, ref, iid, life string, generation int64, clean bool) []byte {
 	t.Helper()
-	body, err := hafresh.MarkerBody(generation, hafresh.Marker{V: 1, Box: ref, IID: iid, Lifetime: life, At: time.Now().UTC(), Clean: clean})
+	body, err := hafresh.MarkerBody(generation, hafresh.Marker{V: 1, Box: ref, IID: iid, Lifetime: life, At: time.Now().UTC(), Clean: clean, Settled: true})
 	if err != nil {
 		t.Fatal(err)
 	}

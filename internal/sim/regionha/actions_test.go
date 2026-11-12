@@ -49,7 +49,7 @@ func (w *world) decideAcquire(b *box, h string, v hafresh.View) hafresh.Decision
 			}
 		}
 	}
-	d := hafresh.DecideAcquire(v, b.Self, w.now(), hafresh.Proofs{LocalEligible: func() bool { return true }, SameBoxEmpty: proof, OwnerTerminated: w.ownerTerminated})
+	d := hafresh.DecideAcquire(v, b.Self, w.now(), ttlTicks*tick, hafresh.Proofs{LocalEligible: func() bool { return true }, SameBoxEmpty: proof, OwnerTerminated: w.ownerTerminated})
 	if !on("expiry-authorizes") && d.Action == hafresh.ActRefuse && d.Reason == hafresh.ReasonOtherExpired {
 		d = hafresh.Decision{Action: hafresh.ActTake, Reason: "expired"}
 	}
@@ -219,7 +219,7 @@ func (w *world) wake(b *box, h string, o wakeOpts, pre *pending) string {
 	if o.LateAck {
 		// The acquire's own cleanup: the lock is ours, the deadline is not.
 		w.event("late-ack")
-		w.releaseUnclean(b, h, e, 0, o.MarkerFails)
+		w.releaseUnclean(b, h, e, 0, true, o.MarkerFails)
 		return "late ack"
 	}
 	l := w.local(b, h)
@@ -236,7 +236,7 @@ func (w *world) wake(b *box, h string, o wakeOpts, pre *pending) string {
 			w.setAside(l)
 			if o.RestoreFails {
 				w.event("failed-restore")
-				w.releaseUnclean(b, h, e, 0, o.MarkerFails)
+				w.releaseUnclean(b, h, e, 0, true, o.MarkerFails)
 				return "failed restore"
 			}
 			w.restore(l, h)
@@ -558,7 +558,7 @@ func (w *world) tryRelease(b *box, h string) {
 			return
 		}
 		w.sync(b, h, false)
-		w.releaseUnclean(b, h, e, e.Uploaded, o.MarkerFails)
+		w.releaseUnclean(b, h, e, e.Uploaded, false, o.MarkerFails)
 		return
 	}
 	if on("marker-before-slice-empty") && !w.sliceEmpty(b, h) {
@@ -669,15 +669,16 @@ func (w *world) putMarker(b *box, h string, e *entry, m hafresh.Marker, fails bo
 
 // releaseUnclean is every release but the clean one: the acquire's cleanup
 // after a late acknowledgement, a failed restore, and Close. The marker is
-// unclean, at txid.
-func (w *world) releaseUnclean(b *box, h string, e *entry, txid uint64, markerFails bool) {
+// unclean, at txid; settled only when nothing replicated under the lease
+// (hafresh.Marker.Settled): the late-ack and failed-restore cleanups.
+func (w *world) releaseUnclean(b *box, h string, e *entry, txid uint64, settled, markerFails bool) {
 	delete(b.Entries, h)
 	if !on("cleanup-deletes-lock") {
 		w.deleteLock(h, e.ETag)
 		w.logf("box%d: %s: released by deleting the lock", b.ID, h)
 		return
 	}
-	m := hafresh.Marker{V: 1, Box: b.Self.Ref, IID: b.Self.IID, Lifetime: w.lifetime(h), TXID: txid, At: w.now()}
+	m := hafresh.Marker{V: 1, Box: b.Self.Ref, IID: b.Self.IID, Lifetime: w.lifetime(h), TXID: txid, At: w.now(), Settled: settled}
 	w.putMarker(b, h, e, m, markerFails)
 }
 
@@ -701,7 +702,7 @@ func (w *world) closeHA(b *box, h string, markerFails bool, straggler int) {
 		return
 	}
 	w.sync(b, h, false)
-	w.releaseUnclean(b, h, e, e.Uploaded, markerFails)
+	w.releaseUnclean(b, h, e, e.Uploaded, false, markerFails)
 }
 
 // legacySleep is the legacy Close: the final sync, then a DELETE of the

@@ -21,7 +21,7 @@ func TestAcquireHAPoolEligibility(t *testing.T) {
 			p := Proofs{SameBoxEmpty: func() (bool, error) { t.Error("emptiness proof called"); return true, nil }, OwnerTerminated: func(string) (bool, error) { t.Error("termination proof called"); return true, nil }}
 			for _, eligible := range []func() bool{nil, func() bool { return false }} {
 				p.LocalEligible = eligible
-				d := DecideAcquire(v, me, now, p)
+				d := DecideAcquire(v, me, now, 15*time.Minute, p)
 				if d.Action != ActRefuse || d.Reason != "ha_pool_ineligible" {
 					t.Fatalf("decision %+v", d)
 				}

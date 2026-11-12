@@ -398,6 +398,7 @@ func wUncleanMarkerRestores(t *testing.T, w *world) {
 	w.sleepNow(A, sleepOpts{FinalIncomplete: true})
 	v := w.view(sh)
 	expect(t, "keep-unclean", v.Lock.Release != nil && !v.Lock.Release.Clean, "the release left %s, not an unclean marker", w.lockString(sh))
+	w.advance(ttlTicks + 1) // a replicated unclean marker opens a lease term after its release (rev 6.7)
 	restored := w.events["restored"]
 	w.req(A, wakeOpts{})
 	expect(t, "keep-unclean", w.events["restored"] == restored+1, "A, under its own unclean marker, did not restore")
@@ -552,15 +553,19 @@ func wStragglerHoldsRelease(t *testing.T, w *world) {
 
 func wFailedWakeStragglerHoldsRelease(t *testing.T, w *world) {
 	A, B, _ := w.abc()
-	r := w.req(A, wakeOpts{FailAfterRepl: true, Straggler: 5})
+	// The straggler outlives a lease term, so the unsettled marker's own
+	// wait (rev 6.7) is not what keeps B out: the held release is.
+	r := w.req(A, wakeOpts{FailAfterRepl: true, Straggler: ttlTicks + 5})
 	if r != "failed after replication" {
 		t.Errorf("setup: %s", r)
 	}
+	w.advance(ttlTicks + 2)
 	r = w.req(B, wakeOpts{})
 	expect(t, "failed-wake-before-slice-empty", strings.HasPrefix(r, "refused: held"), "B while A's replacement runs: %s", r)
-	w.advance(6)
+	w.advance(4)
 	v := w.view(sh)
 	expect(t, "failed-wake-before-slice-empty", v.Lock.Release != nil && !v.Lock.Release.Clean, "the held release never finished: %s", w.lockString(sh))
+	w.advance(ttlTicks + 1)
 	w.checkLiveness()
 }
 

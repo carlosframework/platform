@@ -25,7 +25,7 @@ func TestAcquireHAObserveRefusal(t *testing.T) {
 				want.Reason = hafresh.ReasonSameBoxUnsure
 			case "held":
 				expiry = time.Now().Add(time.Hour).Truncate(time.Second)
-				want = hafresh.Decision{Action: hafresh.ActHeld, Reason: owner}
+				want = hafresh.Decision{Action: hafresh.ActHeld, Reason: owner, Until: expiry.UTC()}
 			case "legacy":
 				owner = "old:123"
 				want.Reason = hafresh.ReasonLeftoverLock

@@ -345,7 +345,7 @@ func (d *dutyWorld) adopt(b *dutyBox, s *dutyScan, hi int) bool {
 		}
 		return valid && b.proofs[s.dead], nil
 	}}
-	a := hafresh.DecideAcquire(v, b.self, now, p)
+	a := hafresh.DecideAcquire(v, b.self, now, lease.LeaseTTL, p)
 	if a.Action != hafresh.ActTake {
 		return false
 	}

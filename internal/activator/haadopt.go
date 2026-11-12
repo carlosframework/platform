@@ -269,6 +269,13 @@ func (a *Service) AdoptHost(ctx context.Context, rt registry.Route, req Adoption
 	if view.Lock.Release == nil && !a.now().After(view.Lock.ExpiresAt) {
 		return Deferred, nil
 	}
+	// An unsettled marker opens a lease term after its write (the acquire
+	// would answer held until then).
+	if m := view.Lock.Release; m != nil {
+		if opens := hafresh.MarkerOpensAt(*m, lease.LeaseTTL); !opens.IsZero() && !a.now().After(opens) {
+			return Deferred, nil
+		}
+	}
 	var staged []registry.HAWakeImport
 	if !exists {
 		s, err := b.adoptionWake(ctx, rt.Host)
