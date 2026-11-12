@@ -256,7 +256,7 @@ func TestFirstRouteAttachOnARegionalHostWritesNoRecord(t *testing.T) {
 		if err != nil || acct == nil {
 			t.Fatalf("account bab: %v", err)
 		}
-		_, ref := fx.srv.attachClaimFirstRoute(context.Background(), acct, ltApp, ltDomain, "stable", "paul@keymail.dev")
+		_, ref := fx.srv.attachClaimFirstRoute(context.Background(), namespaceView{}, acct, ltApp, ltDomain, "stable", "paul@keymail.dev")
 		if ref == nil || ref.Status != http.StatusConflict || ref.Msg != domains.ErrRegionalClaim.Error() {
 			t.Fatalf("host-claim first-route attach = %+v, want 409 RD-26", ref)
 		}

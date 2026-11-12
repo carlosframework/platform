@@ -98,7 +98,10 @@ func (s *Server) linkSection() linkSectionCopy {
 // channels and (for a revoked link) forward rows. Soft-fail like the rest
 // of the Fleet tab: a failed read costs what it would have shown, and Warn
 // says so.
-func (s *Server) accountLinks(acct *Account) accountLinksView {
+func (s *Server) accountLinks(ctx context.Context, acct *Account) accountLinksView {
+	// Every linked app's address, as the platform shows it (canonical.go),
+	// from one namespace listing for the whole tab.
+	canon := s.canon(ctx)
 	v := accountLinksView{linkedApps: map[string]bool{}}
 	warn := func(format string, args ...any) {
 		log.Printf("console: linked deployments %s: "+format, append([]any{acct.Sqid}, args...)...)
@@ -172,7 +175,7 @@ func (s *Server) accountLinks(acct *Account) accountLinksView {
 		}
 		c.AppsKnown = appsErr == nil
 		for _, a := range apps {
-			c.Apps = append(c.Apps, accountLinkApp{Name: a.App, URL: s.linkAppURL(acct, a.App)})
+			c.Apps = append(c.Apps, accountLinkApp{Name: a.App, URL: s.linkAppURL(canon, acct, a.App)})
 		}
 		if seenOK {
 			c.SeenKnown = true
@@ -200,11 +203,11 @@ func (s *Server) accountLinks(acct *Account) accountLinksView {
 
 // linkAppURL is a linked app's public address, "" on a console with no
 // apps domain.
-func (s *Server) linkAppURL(acct *Account, app string) string {
+func (s *Server) linkAppURL(c *hostCanon, acct *Account, app string) string {
 	if s.apexHost(acct.Sqid, app) == "" {
 		return ""
 	}
-	return s.linkPublicationURL(acct, app)
+	return s.linkPublicationURL(c, acct, app)
 }
 
 // linkedAppView is a linked app's own page on Carloku (spec §5.4): what it
@@ -256,7 +259,7 @@ func (s *Server) handleLinkedAppOverview(w http.ResponseWriter, r *http.Request,
 	v.Heading = linkCopy(copyLD31, "home", v.Home)
 	v.Managed = linkCopy(copyLinkedOverviewManaged, "app", p.AppName, "home", v.Home)
 	v.AddressLabel = copyLinkedOverviewAddress
-	v.URL = s.linkAppURL(acct, p.AppName)
+	v.URL = s.linkAppURL(s.canon(r.Context()), acct, p.AppName)
 	v.ReachableText, v.NotReachableText = copyLD18, copyLD19
 	if p.BillingNav {
 		v.UsageText, v.UsageHref = copyLinkedOverviewUsage, p.Nav+"/billing"
@@ -411,7 +414,7 @@ func (s *Server) handleAPILinksList(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	v := s.accountLinks(acct)
+	v := s.accountLinks(r.Context(), acct)
 	if !v.Known {
 		jsonError(w, http.StatusServiceUnavailable, copyLinksReadFailed)
 		return

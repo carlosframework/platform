@@ -225,10 +225,10 @@ func TestDemoAPIProofRequired(t *testing.T) {
 func TestDemoAPIHostOwnership(t *testing.T) {
 	t.Run("catchall parent", func(t *testing.T) {
 		s := &Server{cfg: Config{Origin: "https://console.example.net", DemoAPIOrigin: "https://www.example.com"}}
-		if !s.catchallParentRefused("example.com", "shop") {
+		if !s.catchallParentRefused(namespaceView{}, "example.com", "shop") {
 			t.Error("catch-all could cover configured public API host")
 		}
-		if s.catchallParentRefused("other.example.net", "shop") {
+		if s.catchallParentRefused(namespaceView{}, "other.example.net", "shop") {
 			t.Error("configured public API host reserved unrelated catch-all")
 		}
 	})
@@ -277,12 +277,12 @@ func TestDemoAPIHostOwnership(t *testing.T) {
 		s.cfg.Origin = "https://console.example.com"
 		s.cfg.TunnelHost = "hub.example.com"
 		s.cfg.DemoAPIOrigin = "https://" + host
-		if s.domainHostPolicy(host, "shop") != hostReserved {
+		if s.domainHostPolicy(namespaceView{}, host, "shop") != hostReserved {
 			t.Error("public origin overrode reserved host")
 		}
 	}
 	s.cfg.DemoAPIOrigin = "https://example.com"
-	if s.domainHostPolicy("child.example.com", "shop") != hostOpen {
+	if s.domainHostPolicy(namespaceView{}, "child.example.com", "shop") != hostOpen {
 		t.Error("public host reserved unrelated child")
 	}
 	if code, _, _ := rawReq(t, "POST", base, outsider, platformAttachBody("example.com", "shop.example.net")); code != 404 {
@@ -324,7 +324,7 @@ func TestDemoAPIHostOwnership(t *testing.T) {
 		}
 	}
 	s.cfg.DemoAPIOrigin = ""
-	if s.domainHostPolicy("example.com", "shop") != hostOpen {
+	if s.domainHostPolicy(namespaceView{}, "example.com", "shop") != hostOpen {
 		t.Error("unset retained reservation")
 	}
 }

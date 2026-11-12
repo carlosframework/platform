@@ -477,6 +477,33 @@ func StampHealth(ctx context.Context, reg *registry.Registry, cfg Config, routes
 			return fmt.Errorf("domains: list aliases: %w", err)
 		}
 	}
+	// The account namespaces' derived rows (spec §4.4, §4.7) are not
+	// DNS-stamped here: the alias pass keeps each "pointing"
+	// (namespaceDNSStatus), since the apps wildcard answers the derived name
+	// as it answers its sqid twin, whose route is published whatever its
+	// stamp. Stamping them would unpublish them whenever an authoritative
+	// not-found came back, which is what "_acme-challenge.<name>.<apps>"
+	// causes while a wildcard order validates. TLS expiry is still stamped
+	// below. If the held names cannot be read, every alias two or more labels
+	// under the apps domain (where a derived row could be) is left unstamped
+	// this pass, and everything else is stamped as usual.
+	var dnsAliases []registry.RouteAlias
+	if cfg.Resolve != nil && cfg.EdgeIPs != nil && len(aliases) > 0 {
+		held, err := reg.ListAccountNamespaces()
+		if err != nil {
+			log.Printf("domains: list account namespaces: %v — aliases under %s are not DNS-stamped this pass", err, cfg.AppsDomain)
+		}
+		for _, a := range aliases {
+			if err != nil {
+				if _, _, under := splitUnderApps(a.Alias, cfg.AppsDomain); under {
+					continue
+				}
+			} else if isNamespaceDerived(a, held, cfg.AppsDomain) {
+				continue
+			}
+			dnsAliases = append(dnsAliases, a)
+		}
+	}
 
 	// --- 4. DNS health --------------------------------------------------------
 	// The edge set is asked for ONCE PER PASS, not once per box start: under
@@ -515,12 +542,12 @@ func StampHealth(ctx context.Context, reg *registry.Registry, cfg Config, routes
 			// "pointing" — refusing that news would be the same lie in the
 			// opposite direction.
 			routeStatus := make([]string, len(routes))
-			aliasStatus := make([]string, len(aliases))
+			aliasStatus := make([]string, len(dnsAliases))
 			var candidates []freshCandidate
 			for i, rt := range routes {
 				candidates = append(candidates, freshCandidate{rt.Host, rt.DNSStatus, rt.DNSCheckedAt, &routeStatus[i]})
 			}
-			for i, a := range aliases {
+			for i, a := range dnsAliases {
 				candidates = append(candidates, freshCandidate{a.Alias, a.DNSStatus, a.DNSCheckedAt, &aliasStatus[i]})
 			}
 			dnsVerdicts(cfg, edge, candidates)
@@ -533,7 +560,7 @@ func StampHealth(ctx context.Context, reg *registry.Registry, cfg Config, routes
 					log.Printf("domains: stamp dns on %s: %v", rt.Host, err)
 				}
 			}
-			for i, a := range aliases {
+			for i, a := range dnsAliases {
 				status := aliasStatus[i]
 				if status == heldDNS || status == unresolvedDNS && a.DNSStatus != "" {
 					continue

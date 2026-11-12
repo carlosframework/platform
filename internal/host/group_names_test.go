@@ -36,6 +36,7 @@ func groupNameCases(acct string) []groupNameCase {
 		{class: "platform alias", name: "shop." + acct + ".apps.test", route: true},
 		{class: "plain alias", name: "alias.customer.test", alias: true},
 		{class: "instance catchall", name: "shop.instances.test", alias: true},
+		{class: "account namespace", name: "shop.harbour.apps.test", alias: true},
 		{class: "delegated catchall", name: "*.customer.test", alias: true, wildcard: true},
 		{class: "certificate parent", name: "*.cert.test", wildcard: true},
 		{class: "replica", name: "replica.example.com", route: true, replica: true},
@@ -113,10 +114,14 @@ func TestGroupNamesBeforeAdmission(t *testing.T) {
 		{Schema: 1, Host: "cert.test", Account: acct, App: "shop", Route: "shop.example.com", Wildcard: true},
 		{Schema: 1, Host: "instances.test", Account: acct, App: "shop"},
 		{Schema: 1, Host: "*.instances.test", Account: acct, App: "shop", Instances: true},
+		{Schema: 1, Host: domains.NamespaceHost("harbour", "apps.test"), Account: acct, AccountNamespace: true},
 	} {
 		put(domains.ClaimKey(c.Host), c)
 	}
-	if err := domains.ReconcileAliases(ctx, s, reg, func() time.Time { return now }, nil, nil); err != nil {
+	// With the apps domain, as the agent's alias pass runs it: the account
+	// namespace derives shop.harbour.apps.test beside the minted
+	// shop.<acct>.apps.test (account subdomains spec §4.4).
+	if err := domains.ReconcileAliasesReport(ctx, s, reg, func() time.Time { return now }, nil, nil, &domains.AliasReport{AppsDomain: "apps.test"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := domains.Reconcile(ctx, s, reg, cfg); err != nil {
@@ -204,7 +209,7 @@ func TestGroupNamesBeforeAdmission(t *testing.T) {
 // Every producer is pinned as well as its schema: a new derivation must add
 // a behavioral row above before the producer's inventory can be renewed.
 func TestGroupNameClassCensus(t *testing.T) {
-	required := []string{"exact route", "platform alias", "plain alias", "instance catchall", "delegated catchall", "certificate parent", "replica", "path ambiguity", "sidecar"}
+	required := []string{"exact route", "platform alias", "plain alias", "instance catchall", "account namespace", "delegated catchall", "certificate parent", "replica", "path ambiguity", "sidecar"}
 	got := map[string]bool{}
 	for _, c := range groupNameCases(domains.Sqid(2)) {
 		if got[c.class] {
@@ -256,7 +261,7 @@ func TestGroupNameClassCensus(t *testing.T) {
 		{registry.Route{}, "DemoID DemoHost DemoLifetime DemoExpiresAt ClaimOwnership WakeIncarnation Host Slug Kind Socket Addr Addrs Health Status HoldOp Incarnation ServingSeq SeedSource ImportGate AssetsOff AssetGen PagesOff LastError Stateless FleetBoxes Copies ReplicaRevision ReplicaIncarnation DBPath Version PrevVersion GoodVersion GoodDigest GoodDemand ServingVersion App Pool Region Channel Environment Tunnel FleetBox FleetLabel Assigned Moved Caps Hibernate HA Runtime Gate RateLimit Canary Replication NextDue StatusNamed Backing Unit Platform Provisioned Seed Args IdleSeconds MaxRunSeconds DNSStatus DNSCheckedAt CertExpiresAt Account Steering UpdateSettings EgressAllow Size PolicyExpiresAt BuildState Replicas Replica CreatedAt"},
 		{provision.Record{}, "DemoClaim Demo ReplicaAssignment Coordinator ReplicaDeploy RecordSeq Acquisition Maintenance Schema Host Slug App Account Pool Region Channel CreatedAt CreatedBy FleetBox FleetBoxAt FleetBoxMoved HA Move LastMove ActiveRun Interactive RunKeys Seed Kind Addr Unit Hibernate Runtime Environment StatusNamed Addrs Health Steering Assets AssetGen Pages Gate Incarnation IncarnationMigrating MoveSeq Retired RateLimit Role Replicas Updates Major Pin InstallRequest"},
 		{edgeHost{}, "Role Platform Alias Replica Wildcard Account App Stamp Incarnation ServingSeq TargetHost Assets DNSPointing"},
-		{domains.Claim{}, "Acquisition RecordIncarnation OwnershipState Schema Host Account App Route CreatedAt CreatedBy Wildcard Catchall Paths Instances Placements Pending PendingUntil"},
+		{domains.Claim{}, "Acquisition RecordIncarnation OwnershipState Schema Host Account App Route CreatedAt CreatedBy Wildcard Catchall Paths Instances AccountNamespace RetiredAt Revision Placements Pending PendingUntil"},
 		{registry.RouteAlias{}, "Alias Host Account App DNSStatus DNSCheckedAt CertExpiresAt CreatedAt"},
 		{registry.RoutePath{}, "Host Prefix Target Account App"},
 		{registry.WildcardDomain{}, "Host Account App CreatedAt"},
@@ -428,6 +433,25 @@ func (p *haIngressProjection) publishAliases(names map[string]Route) { p.aliases
 //     one is served under its exact host down its link's channel (ArmLink),
 //     like a fleet forward row. No name is derived or published anew.
 //
+// Account subdomains (Task 3) add one alias class, "account namespace":
+//   - deriveNamespaceAliases derives <prefix>.<name>.<apps> -> the account's
+//     own <prefix>.<sqid>.<apps> route, an ordinary route_aliases row of the
+//     account's, published and admitted exactly as a plain alias is (the
+//     class row above). Exact claims and real routes win; the rows share the
+//     instance catch-all's per-box cap. HA names go to AliasIngress only, as
+//     deriveHAIngressAliases' do; no local route is created.
+//   - deriveInstanceAliases takes that shared budget, and names it keeps on
+//     a failed instance listing take it too; its names and classes are
+//     unchanged.
+//   - repairNamespaceStatus mints no name: it stamps "pointing" on rows of
+//     the derived shape (an exact claim's, or one kept for an unread
+//     namespace, judged against held and kept names alike) so they publish
+//     as the class row above does. Derived rows
+//     are written "pointing" whatever the twin's stamp (fix round 1).
+//   - ReconcileAliasesReport runs the namespace pass with AliasReport's
+//     AppsDomain, writes account_namespaces, keeps an unread namespace's
+//     recorded rows and treats a not-found namespace body as a decision.
+//
 // TestHAIngressNamesWithoutLocalRow, TestHAIngressAliasBinding and
 // TestHAIngressStartupNames exercise these existing name classes end to end.
 var groupNameProducerInventory = map[string]string{
@@ -437,14 +461,16 @@ var groupNameProducerInventory = map[string]string{
 	"haingress.go:*haIngressProjection.publish":         "060b22fd87d0a20f7d3c4b58838139f9b2b86d9da19d7d31dc29152eb31e9132",
 	"haingress.go:*haIngressProjection.publishAliases":  "c577688de88de5f13faf189eff94e291075bafb52ca653c70c7b897749ca3482",
 
-	"../provision/haingress.go:HAIngressRoutesFromRecords": "731822d67daf83884aa037e2a42e0dd3358edc9a31cecba45a609672a88dc7c3",
-	"../provision/demo_claim_seed.go:abortDemoClaimSeed":   "e010b4e6b026a0744b7eacf6ffdb09647de6e1541e33ce73e71e7c99964a9f7a",
-	"../domains/aliases.go:ReconcileAliasesReport":         "7e8b5d72f23f5e540fc9504666b05098c78fbd3b1c77a84654898f8a121df459",
-	"../domains/aliases.go:deriveInstanceAliases":          "47b40b392927d9c50cab6c350083af24565e4e148cd1b5ddc257e9803153c0c2",
-	"../domains/aliases.go:deriveRegional":                 "79fd7c432e6b0a9ffd945312851e52af2c450769416ef44ff9a4bea681b44cde",
-	"../domains/reconcile.go:Reconcile":                    "8b2848535d0a15117d578ac28c7486997c6ad8960b58b6dca5d4b35cde14eed0",
-	"../domains/reconcile.go:mintedRoute":                  "dbd2211f62fc606661c6d8258ecfbf18f0b3c865e775522c5b363d01c442fca9",
-	"../edge/assetcatch.go:*Edge.AssetOwners":              "2b9ce5620a6defa16f12cb38d389ac59aa594049d37d84746f0a76419ab05b5f",
+	"../provision/haingress.go:HAIngressRoutesFromRecords":  "731822d67daf83884aa037e2a42e0dd3358edc9a31cecba45a609672a88dc7c3",
+	"../provision/demo_claim_seed.go:abortDemoClaimSeed":    "e010b4e6b026a0744b7eacf6ffdb09647de6e1541e33ce73e71e7c99964a9f7a",
+	"../domains/aliases.go:ReconcileAliasesReport":          "2c195eb766d74ad44a53f360eb54348bd2ffaa8aaf0199c143450c711745f0e0",
+	"../domains/aliases.go:deriveInstanceAliases":           "8393d746112286a43f77877067c1d4eaf8035e588c02acad71364b58e93f9a9c",
+	"../domains/namespacealiases.go:deriveNamespaceAliases": "b4066d58cc5618c1323dadfc885d940143ba3abbcee0287df9639578e45fb67d",
+	"../domains/namespacealiases.go:repairNamespaceStatus":  "1b9bae5baa6aeb724e484f17edaaafecc1df9d249f7c8723e9581be83b0536c0",
+	"../domains/aliases.go:deriveRegional":                  "79fd7c432e6b0a9ffd945312851e52af2c450769416ef44ff9a4bea681b44cde",
+	"../domains/reconcile.go:Reconcile":                     "8b2848535d0a15117d578ac28c7486997c6ad8960b58b6dca5d4b35cde14eed0",
+	"../domains/reconcile.go:mintedRoute":                   "dbd2211f62fc606661c6d8258ecfbf18f0b3c865e775522c5b363d01c442fca9",
+	"../edge/assetcatch.go:*Edge.AssetOwners":               "2b9ce5620a6defa16f12cb38d389ac59aa594049d37d84746f0a76419ab05b5f",
 	// Name resolution and owner binding unchanged in class; farForward now resolves owner and destination from one snapshot via backhaul; no new name class produced.
 	"../edge/assetcatch.go:*Edge.serveAssetFar": "775ee62d683e07fbcee8a9ea21e03b0b364a5d07aadef8f333da37985c2eaa9b",
 	// Demo protections wrap existing proxies and retain refusal-only names.

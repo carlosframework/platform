@@ -450,11 +450,14 @@ func runDeploy(args []string) {
 	// channel there is nothing to mint onto, so the refusal stands and names
 	// --host, which is the step that makes --channel askable next.
 	if errors.Is(err, errNoStaticHost) && channel != "" {
-		host, mintErr := mintPlatformHost(ctx, sess, acct, *app, channel, message)
+		minted, mintErr := mintPlatformHost(ctx, sess, acct, *app, channel, message)
 		switch {
 		case mintErr == nil:
-			hosts, err = []string{host}, nil
-			recs = append(recs, apiInstanceRecord{Host: host, Channel: channel, Kind: "static"})
+			// The create door's public_host rides along, so the
+			// announcement and the watch print the name host where the
+			// account has a subdomain; host stays what is dialed.
+			hosts, err = []string{minted.Host}, nil
+			recs = append(recs, apiInstanceRecord{Host: minted.Host, PublicHost: minted.PublicHost, Channel: channel, Kind: "static"})
 		case enableUnavailable(mintErr):
 			// This deployment has no platform host to give — no apps domain,
 			// or an operator-pinned instance domain. The original refusal is
@@ -468,7 +471,7 @@ func runDeploy(args []string) {
 	if err != nil {
 		log.Fatalf("deploy: %v", err)
 	}
-	if line := deployingLine(hosts, channel); line != "" {
+	if line := deployingLine(hosts, channel, publicHosts(recs)); line != "" {
 		fmt.Fprintln(stdout, line)
 	}
 	if staticDeploy && *hostFlag != "" {
@@ -581,11 +584,7 @@ func runDeploy(args []string) {
 		// scheduler), so it keeps the URL watch and its DNS guidance
 		// exactly as before.
 		printWatchNote(probe, true, *app)
-		targets := make([]watchTarget, 0, len(hosts))
-		places := hostPlaces(recs)
-		for _, h := range hosts {
-			targets = append(targets, watchTarget{Host: h, Origin: watchOrigin(h), Probe: probe, Place: places[h]})
-		}
+		targets := watchTargetsFor(hosts, recs, probe)
 		targets = passGatedTargets(stdout, targets, gatedHosts(recs), *ver, channel,
 			func(host string) (string, error) { return sess.instanceGatePass(ctx, acct, *app, host) })
 		if err := watchVersion(stdout, targets, *ver, *timeout, 2*time.Second, deployDiagnostics(ctx, sess, acct, *app)); err != nil {
@@ -598,7 +597,7 @@ func runDeploy(args []string) {
 	}
 	// An instance deploy follows each box's rollout of the build (spec §9.1,
 	// deploywatch.go), and is today's URL watch when no box reports one.
-	if err := watchDeployed(ctx, sess, acct, *app, *ver, channel, hosts, gatedHosts(recs), hostPlaces(recs), probe, *timeout); err != nil {
+	if err := watchDeployed(ctx, sess, acct, *app, *ver, channel, watchTargetsFor(hosts, recs, probe), gatedHosts(recs), probe, *timeout); err != nil {
 		log.Fatalf("deploy: %v", err)
 	}
 }
@@ -639,12 +638,12 @@ const staticRecheckWindow = 60 * time.Second
 // resolve), and the no-instance path gets nothing: there is no URL to
 // name, and its own "promoted, nothing to watch" message stays the
 // honest report.
-func deployingLine(hosts []string, channel string) string {
+func deployingLine(hosts []string, channel string, public map[string]string) string {
 	switch len(hosts) {
 	case 0:
 		return ""
 	case 1:
-		return "deploying https://" + hosts[0]
+		return "deploying https://" + shownHost(public, hosts[0])
 	}
 	return fmt.Sprintf("deploying %d instances on %s", len(hosts), channel)
 }
@@ -1078,21 +1077,21 @@ var errNoStaticHost = errors.New("no static host")
 // stays right regardless: this caller has already resolved the channel it is
 // about to promote to, and a record minted on a different one would serve
 // something else.
-func mintPlatformHost(ctx context.Context, sess *apiSession, acct apiAcct, app, channel string, messages ...string) (string, error) {
+func mintPlatformHost(ctx context.Context, sess *apiSession, acct apiAcct, app, channel string, messages ...string) (apiInstanceRecord, error) {
 	m, err := sess.instancesEnable(ctx, acct, app, nil, nil, nil)
 	if err != nil {
-		return "", err
+		return apiInstanceRecord{}, err
 	}
 	// No environment: the app's apex serves its default config bundle, which
 	// is exactly right — this is the app's primary host, the one every other
 	// bundle's origin values are written to name.
 	rec, err := sess.instanceCreate(ctx, acct, app, app+"."+m.Domain, "", channel, "static", "", nil, nil, nil, firstMutationMessage(messages))
 	if err != nil {
-		return "", err
+		return apiInstanceRecord{}, err
 	}
 	fmt.Fprintf(stdout, "%s %s (static, channel %s)\n",
 		colorFor(stdout).ok("minted"), rec.Host, rec.Channel)
-	return rec.Host, nil
+	return rec, nil
 }
 
 // attachUnclaimedHost auto-attaches --host before shipping, when this deploy
@@ -1585,7 +1584,12 @@ func filterChannelHosts(recs []apiInstanceRecord, channel, hostFlag string) ([]s
 // no pass, when the console would not or could not give one. All three are
 // empty for an open host.
 type watchTarget struct {
+	// Host is the instance's host, the identity: the watch dials Origin
+	// (watchOrigin(Host)) and reads box reports by it. Display is the host
+	// as printed, its public host where the console sent one (account
+	// subdomains spec §4.8), "" for Host itself (shown).
 	Host, Origin string
+	Display      string
 	Probe        string
 	Cookie       string
 	Gated        bool
@@ -1593,6 +1597,14 @@ type watchTarget struct {
 	// Place is the host's label as the console's instance list named it
 	// (region labels §5 row 20), "" when it sent none.
 	Place string
+}
+
+// shown is the host the watch prints for t: Display, or Host.
+func (t watchTarget) shown() string {
+	if t.Display != "" {
+		return t.Display
+	}
+	return t.Host
 }
 
 // tail is RC-17's " in <place>", or nothing.
@@ -1611,6 +1623,37 @@ func hostPlaces(recs []apiInstanceRecord) map[string]string {
 		out[r.Host] = cleanPlace(r.RegionName)
 	}
 	return out
+}
+
+// publicHosts maps each record's host to its public host, for the records
+// the console sent one for.
+func publicHosts(recs []apiInstanceRecord) map[string]string {
+	out := map[string]string{}
+	for _, r := range recs {
+		if r.PublicHost != "" {
+			out[r.Host] = r.PublicHost
+		}
+	}
+	return out
+}
+
+// shownHost is host as printed: its public host from public, or host.
+func shownHost(public map[string]string, host string) string {
+	if p := public[host]; p != "" {
+		return p
+	}
+	return host
+}
+
+// watchTargetsFor is the watch's targets for hosts: each dials and is
+// matched by its host, and prints its public host and place from recs.
+func watchTargetsFor(hosts []string, recs []apiInstanceRecord, probe string) []watchTarget {
+	places, public := hostPlaces(recs), publicHosts(recs)
+	targets := make([]watchTarget, 0, len(hosts))
+	for _, h := range hosts {
+		targets = append(targets, watchTarget{Host: h, Origin: watchOrigin(h), Display: public[h], Probe: probe, Place: places[h]})
+	}
+	return targets
 }
 
 // gatedHosts is the set of instance hosts the console says carry a password
@@ -1654,15 +1697,15 @@ func passGatedTargets(w io.Writer, targets []watchTarget, gated map[string]bool,
 			continue
 		case errors.As(err, &refused):
 			mutedf(w, "%s has a password gate and the console could not give the watch a pass: %v\n  %s is on %s. its version can't be checked from outside, so this host is not watched\n",
-				t.Host, err, ver, channel)
+				t.shown(), err, ver, channel)
 			continue
 		case err != nil:
 			mutedf(w, "%s has a password gate and the console could not give the watch a pass: %v\n  watching it anyway. the gate will answer until the pass comes through, so this is likely to time out\n",
-				t.Host, err)
+				t.shown(), err)
 			out = append(out, t)
 			continue
 		}
-		mutedf(w, "%s has a password gate. the watch checks the version with a 15-minute pass from the console\n", t.Host)
+		mutedf(w, "%s has a password gate. the watch checks the version with a 15-minute pass from the console\n", t.shown())
 		t.Cookie, t.Gated = cookie, true
 		out = append(out, t)
 	}
@@ -1749,7 +1792,7 @@ func watchVersion(w io.Writer, targets []watchTarget, ver string, timeout, inter
 		for i, r := range results {
 			host := pending[i].Host
 			if r.live {
-				fmt.Fprintf(w, "%s https://%s%s\n", colorFor(w).ok("live"), host, pending[i].tail())
+				fmt.Fprintf(w, "%s https://%s%s\n", colorFor(w).ok("live"), pending[i].shown(), pending[i].tail())
 				continue
 			}
 			last[host] = r.diag
@@ -1760,15 +1803,18 @@ func watchVersion(w io.Writer, targets []watchTarget, ver string, timeout, inter
 			return nil
 		}
 		if time.Now().After(deadline) {
-			hosts := make([]string, 0, len(pending))
+			// Sorted by host, printed as shown; the diagnostics are the
+			// probed host's.
+			sort.Slice(pending, func(i, j int) bool { return pending[i].Host < pending[j].Host })
+			shown := make([]string, 0, len(pending))
 			for _, t := range pending {
-				hosts = append(hosts, t.Host)
+				shown = append(shown, t.shown())
 			}
-			sort.Strings(hosts)
 			var b strings.Builder
-			fmt.Fprintf(&b, "timed out waiting for %s to serve %s:", strings.Join(hosts, ", "), ver)
-			for _, h := range hosts {
-				fmt.Fprintf(&b, "\n  %s: %s", h, last[h])
+			fmt.Fprintf(&b, "timed out waiting for %s to serve %s:", strings.Join(shown, ", "), ver)
+			for i, t := range pending {
+				h := t.Host
+				fmt.Fprintf(&b, "\n  %s: %s", shown[i], last[h])
 				// The reason a wake failed used to be journal-only (#131);
 				// now the platform log stream carries it member-safe, so a
 				// timeout report can SAY it instead of guessing at causes.

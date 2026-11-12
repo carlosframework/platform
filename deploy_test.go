@@ -488,7 +488,7 @@ func TestDeployingLine(t *testing.T) {
 			"deploying 3 instances on stable"},
 	}
 	for _, c := range cases {
-		if got := deployingLine(c.hosts, c.channel); got != c.want {
+		if got := deployingLine(c.hosts, c.channel, nil); got != c.want {
 			t.Errorf("%s: deployingLine = %q, want %q", c.name, got, c.want)
 		}
 	}
@@ -691,6 +691,12 @@ type deployFakeConsole struct {
 	// guarded channel's proposal shape, release pipelines v2 §4) instead of
 	// the normal 200 — the RIDER case, Task 11.
 	promoteProposed bool
+
+	// mintDomain and mintPublicDomain answer a first static deploy's mint:
+	// the manifest door pins mintDomain, and the create door answers the
+	// record at <app>.<mintDomain> with public_host <app>.<mintPublicDomain>
+	// when that is set (an account with a subdomain).
+	mintDomain, mintPublicDomain string
 }
 
 func newDeployFakeConsole(t *testing.T, shipVersion string) *deployFakeConsole {
@@ -799,6 +805,31 @@ func newDeployFakeConsole(t *testing.T, shipVersion string) *deployFakeConsole {
 			return
 		}
 		json.NewEncoder(w).Encode(map[string]any{"result": "promoted", "held": false})
+	})
+	mux.HandleFunc("PUT /api/cli/apps/{account}/{app}/instances-manifest", func(w http.ResponseWriter, r *http.Request) {
+		fc.record(r)
+		fc.mu.Lock()
+		domain := fc.mintDomain
+		fc.mu.Unlock()
+		json.NewEncoder(w).Encode(map[string]any{"app": r.PathValue("app"), "domain": domain})
+	})
+	mux.HandleFunc("POST /api/cli/apps/{account}/{app}/instances", func(w http.ResponseWriter, r *http.Request) {
+		fc.record(r)
+		var in struct {
+			Host    string `json:"host"`
+			Channel string `json:"channel"`
+			Kind    string `json:"kind"`
+		}
+		json.NewDecoder(r.Body).Decode(&in)
+		fc.mu.Lock()
+		public := fc.mintPublicDomain
+		fc.mu.Unlock()
+		rec := map[string]any{"host": in.Host, "channel": in.Channel, "kind": in.Kind}
+		if public != "" {
+			rec["public_host"] = r.PathValue("app") + "." + public
+		}
+		w.WriteHeader(http.StatusCreated)
+		json.NewEncoder(w).Encode(rec)
 	})
 	fc.ts = httptest.NewServer(mux)
 	t.Cleanup(fc.ts.Close)
@@ -1738,7 +1769,8 @@ func TestMintPlatformHostSendsKindAndChannel(t *testing.T) {
 	defer ts.Close()
 
 	out := captureStdout(t)
-	host, err := mintPlatformHost(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bab"}, "mysite", "edge", "publish the new site")
+	rec, err := mintPlatformHost(context.Background(), newTestSession(ts.URL), apiAcct{Seg: "bab"}, "mysite", "edge", "publish the new site")
+	host := rec.Host
 	if err != nil {
 		t.Fatalf("mintPlatformHost: %v", err)
 	}

@@ -45,7 +45,7 @@ func (s *Server) handleDemoClaimBrowserStatus(w http.ResponseWriter, r *http.Req
 		body["committed"] = op.Phase == "committed"
 	}
 	if state == "claimed" {
-		body["url"] = "https://" + op.Target.Host
+		body["url"] = "https://" + s.canon(r.Context()).host(op.Target.Host) // as the platform shows it (canonical.go)
 	}
 	demoClaimReply(w, http.StatusOK, body)
 }

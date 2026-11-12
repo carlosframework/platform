@@ -13,6 +13,10 @@ accounts create	customer	-	-	-	-	-
 accounts list	customer	-	-	-	-	-
 accounts migrate	operator	-	-	-	-	-
 accounts plan	operator	-	-	-	-	-
+accounts subdomain inventory	operator	-	-	-	-	-
+accounts subdomain remove	operator	-	-	-	-	-
+accounts subdomain set	operator	-	-	-	-	-
+accounts subdomain show	operator	-	-	-	-	-
 add	box-local	-	-	-	-	-
 adopt	box-local	-	-	-	-	-
 agent	box-local	-	-	-	-	-

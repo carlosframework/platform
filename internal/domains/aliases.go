@@ -45,14 +45,16 @@ const maxWildcardDomains = 32
 // primary, not a Kind=="sidecar" row at all.
 const sidecarSuffix = ".sidecar.internal"
 
-// maxInstanceAliases caps the alias rows instance catch-alls derive on one
-// box. Every alias row costs a serial DNS lookup in the box's health stamp
+// maxInstanceAliases caps the alias rows instance catch-alls and account
+// namespaces derive on one box, together (one budget per pass). Every alias
+// row costs a serial DNS lookup in the box's health stamp
 // and about 140 bytes in its status snapshot, which readers skip whole
 // above 1 MiB — and a skipped box drops out of the deployment's route and
 // edge-address folds. The cap keeps a large app from carrying a box past
 // that. Deterministic (claims in list order, routes in host order), so a
-// rerun keeps the same names; the overflow is logged, never silent.
-const maxInstanceAliases = 1000
+// rerun keeps the same names; the overflow is logged, never silent. A var
+// only so a test can lower it.
+var maxInstanceAliases = 1000
 
 // instanceCatchallSaid holds the instance catch-alls whose refusal has
 // already been logged by this process, keyed by claim host and reason. The
@@ -123,15 +125,18 @@ func sayInstanceCatchallOnce(host, reason string) {
 // could not be judged (unknown) keeps its existing row as it is and derives
 // no new one, unless the judged records alone already share it.
 //
+// budget is the per-box allowance of derived names (maxInstanceAliases),
+// shared with the account namespaces' names (deriveNamespaceAliases, which
+// runs after this): each name kept or derived here takes one.
+//
 // The result is true when the pass was INCOMPLETE here: the label count
 // failed (the names were kept, not decided), a label's count was unknown,
 // or an alias write failed. The caller folds it into the pass's report.
-func deriveInstanceAliases(claims []Claim, listed map[string]bool, routes []registry.Route, byHost map[string]registry.Route, existing []registry.RouteAlias, deploymentRoutes map[string]bool, desired map[string]bool, labelHosts func(account, app string) (map[string]int, map[string]bool, error), reg *registry.Registry, now func() time.Time) (incomplete bool) {
+func deriveInstanceAliases(claims []Claim, listed map[string]bool, routes []registry.Route, byHost map[string]registry.Route, existing []registry.RouteAlias, deploymentRoutes map[string]bool, desired map[string]bool, labelHosts func(account, app string) (map[string]int, map[string]bool, error), budget *int, reg *registry.Registry, now func() time.Time) (incomplete bool) {
 	claimed := make(map[string]Claim, len(claims))
 	for _, c := range claims {
 		claimed[c.Host] = c
 	}
-	derived := 0
 	have := make(map[string]registry.RouteAlias, len(existing))
 	for _, a := range existing {
 		have[a.Alias] = a
@@ -180,9 +185,17 @@ func deriveInstanceAliases(claims []Claim, listed map[string]bool, routes []regi
 				if err != nil {
 					log.Printf("domains: instance catch-all %s: list the app's instances: %v — keeping its names as they are this pass", c.Host, err)
 					incomplete = true
+					// Kept names take the shared budget like derived ones
+					// (each once), so a listing blip cannot let the namespace
+					// pass that follows carry the box past the cap.
 					for _, a := range existing {
 						if a.Account == c.Account && a.App == c.App && strings.HasSuffix(a.Alias, "."+parent) &&
-							!strings.Contains(strings.TrimSuffix(a.Alias, "."+parent), ".") {
+							!strings.Contains(strings.TrimSuffix(a.Alias, "."+parent), ".") && !desired[a.Alias] {
+							if *budget <= 0 {
+								sayInstanceCatchallOnce(c.Host, "this box is at its cap of "+strconv.Itoa(maxInstanceAliases)+" derived names; the rest of the app's instances here serve on their own hosts only")
+								break
+							}
+							*budget--
 							desired[a.Alias] = true
 						}
 					}
@@ -213,22 +226,22 @@ func deriveInstanceAliases(claims []Claim, listed map[string]bool, routes []regi
 				// the count is uncertain: the name, an exact claim and the
 				// routes above outrank it as they outrank any derived name.
 				if a, ok := have[name]; ok && a.Account == c.Account && a.App == c.App {
-					if derived >= maxInstanceAliases {
+					if *budget <= 0 {
 						sayInstanceCatchallOnce(c.Host, "this box is at its cap of "+strconv.Itoa(maxInstanceAliases)+" derived names; the rest of the app's instances here serve on their own hosts only")
 						break
 					}
-					derived++
+					*budget--
 					desired[name] = true
 				}
 				sayInstanceCatchallOnce(c.Host, "a record of label "+label+" could not be judged; its name is kept as it is until it can be")
 				incomplete = true
 				continue
 			}
-			if derived >= maxInstanceAliases {
+			if *budget <= 0 {
 				sayInstanceCatchallOnce(c.Host, "this box is at its cap of "+strconv.Itoa(maxInstanceAliases)+" derived names; the rest of the app's instances here serve on their own hosts only")
 				break
 			}
-			derived++
+			*budget--
 			desired[name] = true
 			if a, ok := have[name]; ok && a.Host == rt.Host && a.Account == c.Account && a.App == c.App {
 				continue // already the row we want: no write, so no reload
@@ -336,6 +349,13 @@ type AliasReport struct {
 	// existed (v0.34.4) a restarted box made no removal until its first
 	// ordinary pass, which is the behaviour this restores.
 	StartupNoRemoval bool
+	// AppsDomain is an INPUT, set by the caller before the pass: the
+	// deployment's apps domain, from the same PLATFORM_APPS_DOMAIN the
+	// domains tick reads (account subdomains spec §4.4). An account
+	// namespace claim under it derives <prefix>.<name>.<AppsDomain> beside
+	// each of the account's <prefix>.<sqid>.<AppsDomain> routes. "" derives
+	// no namespace names and writes no account_namespaces row.
+	AppsDomain string
 }
 
 // relevantDropped returns the hosts of the listed-but-unread claims that the
@@ -403,7 +423,10 @@ func relevantDropped(dropped []droppedClaim, routes []registry.Route, aliases []
 //     because its claim was listed but not read this pass
 //   - a listed claim yielded no claim and the pass cannot rule it out
 //     (relevantDropped: any read error, unparseable body or newer schema; a
-//     not-found body only when its account owns a route on this box)
+//     not-found body only when its account owns a route on this box; a
+//     not-found account namespace body, never: that is a decision)
+//   - an account namespace derived-alias write or account_namespaces write
+//     failed, or the startup pass left a recorded name it would drop
 //   - deploymentRoutes is nil (its read failed, so the "another box serves
 //     this as a route" guard was off for the pass) or rep.DeploymentRoutesPartial
 //     says the read skipped an unusable edges file
@@ -445,7 +468,36 @@ func ReconcileAliasesReport(ctx context.Context, s release.Store, reg *registry.
 	if err != nil {
 		return err
 	}
-	if h := relevantDropped(dropped, routes, existing); len(h) > 0 {
+	// Account namespaces (spec §4.4) need the apps domain; without one the
+	// pass derives none and writes no account_namespaces row. A namespace
+	// claim the listing shows but whose body did not read is sorted here:
+	// not-found is a decision (the fleet store door 404s only a foreign or
+	// pending body; a store error is not a 404), so it keeps nothing and
+	// does not make the pass incomplete; any other failure keeps the name's
+	// recorded rows below, and relevantDropped counts it as unread.
+	appsDomain := ""
+	if rep != nil {
+		appsDomain = rep.AppsDomain
+	}
+	var existingNS map[string]string
+	var nsUnread []string
+	reportDropped := dropped
+	if appsDomain != "" {
+		if existingNS, err = reg.ListAccountNamespaces(); err != nil {
+			return err
+		}
+		reportDropped = nil
+		for _, d := range dropped {
+			if name, ok := ParseNamespaceHost(d.host, appsDomain); ok {
+				if d.notFound {
+					continue
+				}
+				nsUnread = append(nsUnread, name)
+			}
+			reportDropped = append(reportDropped, d)
+		}
+	}
+	if h := relevantDropped(reportDropped, routes, existing); len(h) > 0 {
 		log.Printf("domains: %d claim(s) listed but unreadable this pass (e.g. %s) — the pass is incomplete", len(h), h[0])
 		incomplete = true
 	}
@@ -779,15 +831,37 @@ func ReconcileAliasesReport(ctx context.Context, s release.Store, reg *registry.
 			}
 		}
 	}
+	budget := maxInstanceAliases
 	if deriveInstanceAliases(claims, listed, routes, byHost, existing, deploymentRoutes, desired,
 		func(account, app string) (map[string]int, map[string]bool, error) {
 			// The judge rides in the pass's context (provision.WithLifetimes
 			// records it here too); none is today's key count.
 			return InstanceLabelCountsJudged(ctx, s, InstanceObserverFrom(ctx), account, app, 2)
-		}, reg, now) {
+		}, &budget, reg, now) {
 		incomplete = true
 	}
 	noRemoval := rep != nil && rep.StartupNoRemoval
+	if appsDomain != "" {
+		held, _ := AccountNamespaces(claims, appsDomain)
+		kept := map[string]string{}
+		for _, name := range nsUnread {
+			if sqid, ok := existingNS[name]; ok {
+				kept[name] = sqid
+			}
+		}
+		// Kept rows first, so at the cap a name whose body did not read keeps
+		// what it had rather than losing it to newly derived names.
+		keepNamespaceAliases(kept, appsDomain, existing, listed, byHost, deploymentRoutes, desired, &budget)
+		if deriveNamespaceAliases(held, appsDomain, routes, byHost, existing, listed, deploymentRoutes, desired, &budget, reg, now, rep) {
+			incomplete = true
+		}
+		if repairNamespaceStatus(claims, held, kept, appsDomain, existing, listed, desired, reg, now) {
+			incomplete = true
+		}
+		if writeAccountNamespaces(reg, existingNS, held, kept, noRemoval) {
+			incomplete = true
+		}
+	}
 	for _, a := range existing {
 		if !desired[a.Alias] {
 			if noRemoval {

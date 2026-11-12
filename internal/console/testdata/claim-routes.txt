@@ -15,6 +15,7 @@ route /fleet/billing/sync/status
 route /fleet/economics/bill
 route /fleet/economics/scenarios
 route /fleet/economics/tier
+route DELETE /api/cli/accounts/{account}/subdomain
 route DELETE /api/cli/apps/{account}/{app}/domains/{host}
 route DELETE /api/cli/apps/{account}/{app}/email/credentials/{name}
 route DELETE /api/cli/apps/{account}/{app}/email/domains/{domain}
@@ -75,6 +76,7 @@ route GET /api/box/interactive/{id}
 route GET /api/box/runs/{id}
 route GET /api/cli/accounts/{account}/domains/purchases/{id}
 route GET /api/cli/accounts/{account}/plan
+route GET /api/cli/accounts/{account}/subdomain
 route GET /api/cli/apps
 route GET /api/cli/apps/{account}/list
 route GET /api/cli/apps/{account}/{app}/analytics
@@ -149,6 +151,7 @@ route GET /api/cli/system/managed-fleets
 route GET /api/cli/system/pdf
 route GET /api/cli/system/pointer-digests
 route GET /api/cli/system/status
+route GET /api/cli/system/subdomain-inventory
 route GET /api/link
 route GET /apps
 route GET /apps/{app}
@@ -259,6 +262,7 @@ route POST /api/cli/accounts/{account}/plan
 route POST /api/cli/accounts/{account}/store/apply
 route POST /api/cli/accounts/{account}/store/approve
 route POST /api/cli/accounts/{account}/store/decline
+route POST /api/cli/accounts/{account}/subdomain
 route POST /api/cli/apps/{account}/new
 route POST /api/cli/apps/{account}/new-temporary
 route POST /api/cli/apps/{account}/{app}/assets/purge

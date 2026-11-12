@@ -3,6 +3,8 @@
   <p class="eyebrow">App · {{.Account.Name}}</p>
   <h1>{{.AppName}}</h1>
   {{with .MobileTitle}}<h1 class="mobile-title">{{.}}</h1>{{end}}
+  {{with .AppNameURL}}<p><a href="https://{{.}}">{{.}}</a></p>
+  <p class="small">{{$.SqidURLLabel}}: <a href="https://{{$.AppPermanentURL}}">{{$.AppPermanentURL}}</a></p>{{end}}
   {{if not .ExpiresAt.IsZero}}
   <p class="small">Temporary. It moves to the Trash on {{fmtTime .ExpiresAt}}, and is deleted 3 days after that.</p>
   <form method="post" action="{{.Base}}/apps/{{.AppName}}/keep">

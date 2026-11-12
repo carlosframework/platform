@@ -464,12 +464,14 @@ func (s *Server) handleAPIHomeLinkStatus(w http.ResponseWriter, r *http.Request)
 	urls := map[string]string{}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
+	served := false
 	if st, err := newLinkClient(l.ServingURL, l.Token).Status(ctx); err != nil {
 		out.ServingError = homeLinkServingSentence(l.ServingURL, err)
 		if l.RotatePending {
 			out.KeyRevocation = "pending"
 		}
 	} else {
+		served = true
 		out.Name = st.Name
 		for _, p := range st.Publications {
 			urls[p.App] = p.URL
@@ -485,9 +487,14 @@ func (s *Server) handleAPIHomeLinkStatus(w http.ResponseWriter, r *http.Request)
 			s.homeLinkConfirmRotation(reg, l)
 		}
 	}
+	// The serving console's URL is the app's URL: it applies its own
+	// deployment's rules (an account subdomain makes it the name URL, which
+	// this console cannot see). When the status call failed there is none
+	// to show, and the serving error above says why; deriving a sqid URL
+	// here would show an address the serving console no longer gives.
 	for _, a := range apps {
 		u := urls[a.Name]
-		if u == "" {
+		if u == "" && served {
 			u = homeLinkPublicURL(l, a.Name)
 		}
 		out.Apps = append(out.Apps, homeLinkAppWire{App: a.Name, HomeAccount: a.HomeAccount, HomeApp: a.HomeApp, URL: u})

@@ -34,7 +34,7 @@
   <ul class="flow-addrs">
     {{range .Addresses}}
     <li class="flow-addr flow-tone-{{.Tone}}">
-      <a href="https://{{.Host}}">{{.Host}}</a>
+      <a href="https://{{.ShownHost}}">{{.ShownHost}}</a>
       {{if .Region}}<span class="flow-region">{{.Region}}</span>{{end}}
       <span class="flow-health">{{if eq .Tone "bad"}}{{icon "triangle-alert"}}{{end}}{{.Health}}</span>
     </li>
@@ -46,7 +46,7 @@
   <ul class="flow-addrs">
     {{range .Addresses}}
     <li class="flow-addr flow-tone-{{.Tone}}">
-      <a href="https://{{.Host}}">{{.Host}}</a>
+      <a href="https://{{.ShownHost}}">{{.ShownHost}}</a>
       {{if .Region}}<span class="flow-region">{{.Region}}</span>{{end}}
       <span class="flow-health">{{if eq .Tone "bad"}}{{icon "triangle-alert"}}{{end}}{{.Health}}</span>
     </li>

@@ -145,7 +145,9 @@ func pageInstanceRows(rows []InstanceRow, q instanceQuery, limit int) instancePa
 	var matched []InstanceRow
 	for _, r := range rows {
 		p.Counts[r.HealthWord]++
-		if q.Q != "" && !strings.Contains(r.Host, q.Q) {
+		// The row shows its name host where the account has one, so the
+		// filter finds what the reader sees as well as the sqid host.
+		if q.Q != "" && !strings.Contains(r.Host, q.Q) && !strings.Contains(r.ShownHost(), q.Q) {
 			continue
 		}
 		if q.Channel != "" && r.Channel != q.Channel {

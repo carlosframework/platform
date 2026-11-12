@@ -73,6 +73,9 @@ type LadderChannel struct {
 // LadderRoute is one host under the channel it follows.
 type LadderRoute struct {
 	Host string
+	// PublicHost is Host as the platform shows it (canonical.go); "" when
+	// the ladder was built from routes without one.
+	PublicHost string
 	// Environment is the named config bundle this route is wired to — ""
 	// (rendered "default" in ladder.html) means the app's default bundle
 	// alone. Independent of the channel it is listed under (spec §4a).
@@ -98,6 +101,9 @@ type LadderRoute struct {
 	// render — read-only, no new route, no gate touched).
 	Caps string
 }
+
+// ShownHost is the host the ladder shows and links to.
+func (r LadderRoute) ShownHost() string { return shownHost(r.Host, r.PublicHost) }
 
 // LadderStep is the move from one rung to the one above it.
 type LadderStep struct {
@@ -152,6 +158,7 @@ func assembleLadder(channels []ChannelView, routes []RouteView, pipeline *releas
 		age := expiredFor[rt.Channel]
 		byChannel[rt.Channel] = append(byChannel[rt.Channel], LadderRoute{
 			Host:        rt.Host,
+			PublicHost:  rt.PublicHost,
 			Environment: rt.Environment,
 			Canary:      ok && rung == release.RungCanary,
 			ProdWired:   prod[rt.Host],
@@ -249,7 +256,7 @@ func assemblePipelineLadder(p *release.Pipeline, channels []ChannelView, routes 
 	byRoute := map[string][]LadderRoute{}
 	for _, rt := range routes {
 		byRoute[rt.Channel] = append(byRoute[rt.Channel], LadderRoute{
-			Host: rt.Host, Environment: rt.Environment,
+			Host: rt.Host, PublicHost: rt.PublicHost, Environment: rt.Environment,
 			ProdWired: prod[rt.Host], Caps: rt.Caps,
 		})
 	}

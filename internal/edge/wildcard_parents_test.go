@@ -463,3 +463,253 @@ func TestUnionDelegatedCapsAndWarns(t *testing.T) {
 		t.Fatalf("local-only case logged or changed: %v / %s", got, buf.String())
 	}
 }
+
+// ---- account subdomains (spec §4.6) -----------------------------------------
+
+// A held name is a wildcard parent beside its account's sqid parent: one
+// *.harbour.<apps> certificate covers every derived <app>.harbour.<apps>.
+func TestParentsForAddsHeldName(t *testing.T) {
+	got := parentsFor(nil, "apps.test", []string{"shop.bdq.apps.test"}, map[string]string{"bdq": "harbour"})
+	if want := []string{"bdq.apps.test", "harbour.apps.test"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("parents = %v; want %v", got, want)
+	}
+	// Case and a static parent change nothing about the rule.
+	got = parentsFor([]string{"static.test"}, "Apps.Test", []string{"SHOP.BDQ.apps.test", "blog.bdq.apps.test"}, map[string]string{"bdq": "harbour"})
+	if want := []string{"bdq.apps.test", "harbour.apps.test", "static.test"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("parents = %v; want %v", got, want)
+	}
+}
+
+// No name, another account's name, a name in no name shape, or no apps
+// domain: the sqid parents only.
+func TestParentsForNoNameNoExtraParent(t *testing.T) {
+	hosts := []string{"shop.bdq.apps.test"}
+	for _, names := range []map[string]string{
+		nil,
+		{},
+		{"bcd": "harbour"},
+		{"bdq": ""},
+		{"bdq": "bad.name"},
+		{"bdq": "-harbour"},
+		{"bdq": "xn--harbour"},
+		{"bdq": "Harbour"},
+	} {
+		if got, want := parentsFor(nil, "apps.test", hosts, names), []string{"bdq.apps.test"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("names %v: parents = %v; want %v", names, got, want)
+		}
+	}
+	// A box with no apps domain derives no name parent (a table Task 3 left
+	// as it was there may be stale).
+	if got := parentsFor([]string{"static.test"}, "", hosts, map[string]string{"bdq": "harbour"}); !reflect.DeepEqual(got, []string{"static.test"}) {
+		t.Fatalf("no apps domain: parents = %v", got)
+	}
+}
+
+// A name follows its account's routes: an account with no app host here
+// (or only a canary host, one label too deep) has no sqid parent, so its
+// name has none either.
+func TestParentsForNameWithoutRoutes(t *testing.T) {
+	names := map[string]string{"bdq": "harbour"}
+	for _, hosts := range [][]string{
+		nil,
+		{"shop.bcd.apps.test"},
+		{"canary.shop.bdq.apps.test"},
+		{"bdq.apps.test"},
+		{"shop.bdq.example.com"},
+	} {
+		got := parentsFor(nil, "apps.test", hosts, names)
+		for _, p := range got {
+			if p == "harbour.apps.test" {
+				t.Errorf("hosts %v: parents %v include the name with no route under bdq", hosts, got)
+			}
+		}
+	}
+}
+
+// namesEdge is a two-box edge whose only bdq route is homed on betty, over
+// a real registry, with the wildcard manager built from the environment.
+func namesEdge(t *testing.T, appsDomain string) (*Edge, *registry.Registry, *wildcardManager) {
+	t.Helper()
+	e, _, _ := remoteHomedEdge(t, nil)
+	platformHomedOn(t, e.homes.Load(), "betty", "2.2.2.2", "shop.bdq.apps.test")
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { reg.Close() })
+	e.reg = reg
+	t.Setenv("CARLOS_WILDCARD_DOMAINS", "static.test")
+	t.Setenv("PLATFORM_APPS_DOMAIN", appsDomain)
+	t.Setenv("CARLOS_DNS_PROVIDER", "route53")
+	t.Setenv("CARLOS_ACME_DELEGATION_ZONE", "")
+	w := newWildcardFromEnv(e, autocert.DirCache(t.TempDir()))
+	if w == nil {
+		t.Fatal("want a manager")
+	}
+	return e, reg, w
+}
+
+// A failed read of the names keeps the last names read, as the delegated
+// reader does: a transient registry error must not drop a parent whose
+// certificate is loaded and serving.
+func TestRefreshKeepsLastGoodNamesOnReadError(t *testing.T) {
+	_, reg, w := namesEdge(t, "apps.test")
+	if err := reg.SetAccountNamespaces(map[string]string{"harbour": "bdq"}); err != nil {
+		t.Fatal(err)
+	}
+	w.refresh()
+	want := []string{"bdq.apps.test", "harbour.apps.test", "static.test"}
+	if got := w.currentParents(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("parents = %v; want %v", got, want)
+	}
+	// The failed reads below log by design: capture them, so they do not
+	// escape into test output, and check the names reader said so.
+	var buf strings.Builder
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+	reg.Close() // every read fails from here
+	if _, err := reg.ListAccountNamespaces(); err == nil {
+		t.Fatal("test bug: the read was supposed to fail")
+	}
+	w.refresh()
+	if got := w.currentParents(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("after a failed read: parents = %v; want %v (last good names kept)", got, want)
+	}
+	if !strings.Contains(buf.String(), "edge: account subdomains read failed:") || !strings.Contains(buf.String(), "subdomain parents unchanged this pass") {
+		t.Fatalf("no names-read diagnostic logged:\n%s", buf.String())
+	}
+}
+
+// A box without an apps domain derives no name parent, even with a table
+// in its registry, and never reads it.
+func TestWildcardNamesNeedAppsDomain(t *testing.T) {
+	_, reg, w := namesEdge(t, "")
+	if err := reg.SetAccountNamespaces(map[string]string{"harbour": "bdq"}); err != nil {
+		t.Fatal(err)
+	}
+	if w.names != nil {
+		t.Fatal("a manager with no apps domain has a names reader")
+	}
+	w.refresh()
+	if got := w.currentParents(); !reflect.DeepEqual(got, []string{"static.test"}) {
+		t.Fatalf("parents = %v; want the static parent only", got)
+	}
+}
+
+// Two names left on one account (a store-mode write the door would have
+// refused) resolve as domains.AccountNamespaces does: the lexically first.
+func TestNamesBySqidPicksLexicallyFirst(t *testing.T) {
+	got := namesBySqid(map[string]string{"quay": "bdq", "harbour": "bdq", "bad.name": "bcd", "marina": "bcd", "": "bdq", "dock": ""})
+	if want := map[string]string{"bdq": "harbour", "bcd": "marina"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("namesBySqid = %v; want %v", got, want)
+	}
+}
+
+// The production path, end to end, on an edge whose only bdq route is homed
+// on another box: the alias pass writing the name moves the registry
+// fingerprint, the watcher reloads, the reload hook re-derives, and the
+// name's parent arrives; removing the name takes it away again.
+func TestNamespaceChangeRefreshesParentsOnRemoteOnlyEdge(t *testing.T) {
+	reg, err := registry.Open(filepath.Join(t.TempDir(), "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { reg.Close() })
+	e, err := New(reg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hm := newHomeMap(meshTestStore(t), "annie")
+	platformHomedOn(t, hm, "betty", "2.2.2.2", "shop.bdq.apps.test")
+	e.homes.Store(hm)
+	if e.Allowed("shop.bdq.apps.test") {
+		t.Fatal("test bug: the bdq route is supposed to be remote only")
+	}
+	t.Setenv("CARLOS_WILDCARD_DOMAINS", "")
+	t.Setenv("PLATFORM_APPS_DOMAIN", "apps.test")
+	t.Setenv("CARLOS_DNS_PROVIDER", "route53")
+	t.Setenv("CARLOS_ACME_DELEGATION_ZONE", "")
+	w := newWildcardFromEnv(e, autocert.DirCache(t.TempDir()))
+	if w == nil {
+		t.Fatal("want a manager")
+	}
+	e.OnReload(w.refresh)
+	w.refresh()
+	if got := w.currentParents(); !reflect.DeepEqual(got, []string{"bdq.apps.test"}) {
+		t.Fatalf("seed parents = %v", got)
+	}
+
+	// Watch records a fingerprint only after a successful Reload, and
+	// Reload runs the hooks (w.refresh) before it returns, so a recorded
+	// fingerprint means the parents for that registry state are in place.
+	// The test ticks until the fingerprint of the state it just wrote is
+	// recorded: no wall-clock wait on the refresh, and a reload that fails
+	// once is retried on the next tick, as in production.
+	recorded := make(chan string, 64)
+	e.hooks = &reloadHooks{afterRecord: func(fp string) {
+		select {
+		case recorded <- fp:
+		default:
+		}
+	}}
+	tick := make(chan time.Time)
+	e.watchTick = tick
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		e.Watch(stop)
+		close(done)
+	}()
+	t.Cleanup(func() {
+		close(stop)
+		<-done
+	})
+	settle := func(what string) {
+		t.Helper()
+		want, err := reg.Fingerprint()
+		if err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(30 * time.Second)
+		for {
+			// The tick channel is unbuffered: a second send returns only
+			// once the first tick is wholly handled, Reload included.
+			sendTick(t, tick)
+			sendTick(t, tick)
+			for drained := false; !drained; {
+				select {
+				case fp := <-recorded:
+					if fp == want {
+						return
+					}
+				default:
+					drained = true
+				}
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: the watcher never recorded fingerprint %s", what, want)
+			}
+		}
+	}
+	settle("baseline")
+
+	if err := reg.SetAccountNamespaces(map[string]string{"harbour": "bdq"}); err != nil {
+		t.Fatal(err)
+	}
+	settle("name held")
+	if got, want := w.currentParents(), []string{"bdq.apps.test", "harbour.apps.test"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("after the name was held: parents = %v; want %v", got, want)
+	}
+
+	// The emptied table fingerprints as the baseline did. The baseline's
+	// one record of it was consumed above, and Watch records a fingerprint
+	// only when it differs from the last, so a match now is a reload that
+	// read the registry after the removal.
+	if err := reg.SetAccountNamespaces(map[string]string{}); err != nil {
+		t.Fatal(err)
+	}
+	settle("name released")
+	if got, want := w.currentParents(), []string{"bdq.apps.test"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("after the name was released: parents = %v; want %v", got, want)
+	}
+}

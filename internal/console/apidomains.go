@@ -151,13 +151,23 @@ func (s *Server) platformDomains(exemptAppsDomain bool) []string {
 
 // reservedDomains: see platformDomains.
 func (s *Server) reservedDomains(exemptAppsDomain bool) []string {
+	return s.reservedDomainsWith(exemptAppsDomain, true)
+}
+
+// reservedDomainsWith is reservedDomains, with ReservePlatformDomains' one
+// synthetic entry (the whole apps domain) left out when withAppsDomain is
+// false. Account subdomains' infrastructure rule (subdomainInfrastructure,
+// spec §4.2 rule 4) asks for that: the entry would refuse every name, and
+// denyEntries' exemption cannot stand in for it because that drops every
+// entry covering the apps domain, an operator's included.
+func (s *Server) reservedDomainsWith(exemptAppsDomain, withAppsDomain bool) []string {
 	domain := strings.ToLower(strings.TrimSpace(s.cfg.AppsDomain))
 	steeringHost := strings.TrimSuffix(normalizeHost(strings.TrimSpace(s.cfg.SteeringHost)), ".")
 	if steeringHost == "" && domain != "" {
 		steeringHost = "edge." + domain
 	}
 	entries := []string{strings.TrimSuffix(s.cfg.TunnelHost, ".")}
-	if s.cfg.ReservePlatformDomains {
+	if s.cfg.ReservePlatformDomains && withAppsDomain {
 		entries = append(entries, domain)
 	}
 	// The steering host is never exempt: it is edge.<apps-domain>, under
@@ -421,10 +431,36 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 			"invalid hostname — attach a full hostname like tickets.example.com")
 		return
 	}
-	if policy := s.domainHostPolicy(host, acct.Sqid); policy == hostReserved || (policy == hostPlatform && !in.Platform) || (s.directAppsDomainHost(host) && ((in.Wildcard != nil && *in.Wildcard) || (in.Catchall != nil && *in.Catchall))) {
+	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
+	defer cancel()
+	// The namespace view (account subdomains §4.5), read once for this
+	// request and only for a host under the apps domain; the static branch
+	// hands it to the attach core. A listing that fails, or a label whose
+	// namespace claim did not read, refuses here, retryably.
+	v, ref := s.doorNamespaces(ctx, host)
+	if ref != nil {
+		jsonError(w, ref.Status, ref.Msg)
+		return
+	}
+	if policy := s.domainHostPolicy(v, host, acct.Sqid); policy == hostReserved || (policy == hostPlatform && !in.Platform) || (s.directAppsDomainHost(host) && ((in.Wildcard != nil && *in.Wildcard) || (in.Catchall != nil && *in.Catchall))) {
 		jsonError(w, http.StatusBadRequest, "that hostname is platform-managed")
 		return
 	}
+	// Choice B (account subdomains §4.2): a new host under a label that is
+	// not this account's, or a catch-all that would serve names below
+	// one, is refused, the platform door included. The account's own
+	// claim at host is a re-attach and passes, as does a catch-all it
+	// already has on. setDomainCapabilities asks again under regionalMu,
+	// on the claim it reads there; this earlier answer keeps an attach that
+	// asks for a catch-all from writing its claim first.
+	pin, ref := s.attachCreateRefusal(ctx, v, host, acct.Sqid, in.Catchall != nil && *in.Catchall)
+	if ref != nil {
+		jsonError(w, ref.Status, ref.Msg)
+		return
+	}
+	// The alias write below is pinned to the claim that decision read; the
+	// static branch's core decides (and pins) again on its own read.
+	ctx = withClaimPin(ctx, pin)
 	if in.Kind != "" && in.Route != "" {
 		jsonError(w, http.StatusBadRequest,
 			"route and kind are two different instructions — name a route to alias, or a kind to mint, not both")
@@ -434,8 +470,6 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, "kind must be \"static\"")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
-	defer cancel()
 	// The caller's own PENDING first-route claim (#215): a plain re-attach
 	// is how it gets verified, and only the first-route core knows how —
 	// look for the proof, and declare the record once it is there. Without
@@ -462,7 +496,7 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 		// from the core's result: on the first-route branch the host IS the
 		// route the record just declared; on the alias branch it is the
 		// route the claim names.
-		res, ref := s.attachDomainAs(ctx, acct, app, host, in.Kind, in.Channel, principal, in.Platform, message)
+		res, ref := s.attachDomainAs(ctx, &v, acct, app, host, in.Kind, in.Channel, principal, in.Platform, message)
 		if ref != nil {
 			setNoCapacityRetryAfter(w, ref)
 			// The app gone under the lifetime create's lock is the
@@ -502,7 +536,7 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 		if cur, err := domains.GetClaim(ctx, s.cfg.Releases, host); err == nil &&
 			cur.Account == acct.Sqid && cur.App == app && cur.Route == "" {
 			if in.Wildcard != nil || in.Catchall != nil {
-				if !s.setDomainCapabilities(w, r, ctx, acct, app, p, host, in.Wildcard, in.Catchall) {
+				if !s.setDomainCapabilities(w, r, ctx, v, acct, app, p, host, in.Wildcard, in.Catchall) {
 					return
 				}
 			}
@@ -580,8 +614,12 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 		// below, AFTER this write has already established ownership (a
 		// review finding on Task 1 — an attach body smuggling
 		// "wildcard":true alongside host/route must not reach this literal).
-	}, time.Now(), s.domainProver(ctx, host, acct.Sqid))
-	if errors.Is(err, domains.ErrHostUnavailable) {
+	}, time.Now(), s.domainProver(ctx, v, host, acct.Sqid))
+	if pe := (*claimPinError)(nil); errors.As(err, &pe) {
+		// The claim the namespace decision admitted has gone or changed.
+		jsonError(w, pe.ref.Status, pe.ref.Msg)
+		return
+	} else if errors.Is(err, domains.ErrHostUnavailable) {
 		// Exactly these bytes, whoever holds it: naming the holder — or even
 		// distinguishing "held by another app of yours" from "held by a
 		// stranger" — would make this door a hostname-ownership oracle.
@@ -632,7 +670,7 @@ func (s *Server) handleAPIDomainAttach(w http.ResponseWriter, r *http.Request) {
 	// the same "absent means unchanged" contract the CLI's fs.Visit-gated
 	// flags rely on.
 	if in.Wildcard != nil || in.Catchall != nil {
-		if !s.setDomainCapabilities(w, r, ctx, acct, app, p, host, in.Wildcard, in.Catchall) {
+		if !s.setDomainCapabilities(w, r, ctx, v, acct, app, p, host, in.Wildcard, in.Catchall) {
 			return
 		}
 	}
@@ -687,7 +725,12 @@ const wildFailMsg = "too many wildcard attempts with no _acme-challenge CNAME in
 // the answer a lost CAS on such a claim gets. Every
 // request takes the mutex, the disabling ones too: one path, and whether a
 // request leaves Catchall on can depend on the claim it reads.
-func (s *Server) setDomainCapabilities(w http.ResponseWriter, r *http.Request, ctx context.Context, acct *Account, app string, p Principal, host string, wantWildcard, wantCatchall *bool) (ok bool) {
+//
+// v is the request's namespace view: a false-to-true Catchall serves new
+// names below host, so it is a create under host's label (account
+// subdomains §4.2, choice B), judged here on the claim read under the
+// mutex.
+func (s *Server) setDomainCapabilities(w http.ResponseWriter, r *http.Request, ctx context.Context, v namespaceView, acct *Account, app string, p Principal, host string, wantWildcard, wantCatchall *bool) (ok bool) {
 	if s.cfg.HostClaim {
 		jsonError(w, http.StatusConflict, claimRefusalText(errClaimAliasCapabilitiesUnsupported))
 		return false
@@ -738,6 +781,18 @@ func (s *Server) setDomainCapabilities(w http.ResponseWriter, r *http.Request, c
 	// shows but could not read) answer RD-28, so the answer never says which
 	// name sits under host. A claim whose Catchall is already on needs no
 	// scan: the PUT refuses a regional name under it while it is on.
+	// Account subdomains §4.2: names below host that would serve after
+	// this change and do not before it are a create under host's label,
+	// which must be this account's. Judged on serving coverage, not one
+	// bit: Catchall turned on beside a Wildcard, and Wildcard turned on
+	// beside a Catchall a legacy claim already carries, both count. The
+	// pending state is left out of "after": a pending claim given both
+	// serves them the moment a re-attach verifies it.
+	if wildcard && catchall && !servesBelow(cur) && s.createRefusal(v, host, acct.Sqid, createExpandsCoverage) {
+		ref := s.createDoorRefusal(v, host, acct.Sqid)
+		jsonError(w, ref.Status, ref.Msg)
+		return false
+	}
 	if catchall && !cur.Catchall {
 		if ref := s.regionalDescendantRefusal(ctx, host); ref != nil {
 			if ref.Status == http.StatusConflict {
@@ -962,8 +1017,10 @@ func (s *Server) handleAPIDomainPaths(w http.ResponseWriter, r *http.Request) {
 	}
 	// A prefix map on a platform hostname routes slices of the operator's
 	// own site, so it is the operator's to publish (#209). From the name
-	// alone, before the body or the claim is read: no neutrality cost.
-	if s.domainHostPolicy(host, acct.Sqid) == hostPlatform && !s.principalPlatformOperator(p) {
+	// alone, before the body or the claim is read: no neutrality cost. The
+	// zero namespace view (sqids and config only): a paths change creates
+	// no host, so it keeps the answer it gave before names existed.
+	if s.domainHostPolicy(namespaceView{}, host, acct.Sqid) == hostPlatform && !s.principalPlatformOperator(p) {
 		jsonError(w, http.StatusForbidden, platformOperatorMsg)
 		return
 	}
@@ -1141,8 +1198,9 @@ func (s *Server) handleAPIDomainDetach(w http.ResponseWriter, r *http.Request) {
 	// detachDomain's rule (#209): a platform hostname's claim is the
 	// operator's to release. From the name alone, before the claim is read,
 	// so the door's quiet-in-both-directions answer is untouched for every
-	// hostname a member could hold.
-	if s.domainHostPolicy(host, acct.Sqid) == hostPlatform && !s.principalPlatformOperator(p) {
+	// hostname a member could hold. The zero namespace view, as in
+	// detachDomain: a detach creates nothing.
+	if s.domainHostPolicy(namespaceView{}, host, acct.Sqid) == hostPlatform && !s.principalPlatformOperator(p) {
 		jsonError(w, http.StatusForbidden, platformOperatorMsg)
 		return
 	}

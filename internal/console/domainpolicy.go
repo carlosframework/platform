@@ -63,7 +63,14 @@ func (p hostPolicy) String() string {
 // (consoleHosts); reservedDomains and platformDomains cover whole subtrees,
 // and reserved wins where the two overlap (a tunnel host under a
 // CONSOLE_DENY_DOMAINS entry stays reserved).
-func (s *Server) domainHostPolicy(host, account string) hostPolicy {
+//
+// v is the request's namespace view (account subdomains §4.5): a host under
+// another account's held name is reserved exactly as one under its sqid. A
+// door that creates nothing (detach, paths) passes the zero view, which
+// knows sqids only, and so keeps the answer it gave before names existed
+// whatever the namespace listing does; the plan cap's custom-domain test
+// passes it too, as no host under the apps domain is a custom domain.
+func (s *Server) domainHostPolicy(v namespaceView, host, account string) hostPolicy {
 	if s.demoDomainReserved(host) || slices.Contains(s.consoleHosts(), host) {
 		return hostReserved
 	}
@@ -75,10 +82,11 @@ func (s *Server) domainHostPolicy(host, account string) hostPolicy {
 	if strings.HasSuffix(host, provision.SidecarSuffix) {
 		return hostReserved
 	}
-	// Another live account's <sqid>.<apps-domain> namespace (#215): reserved
-	// to everyone, the operator's door included, and whatever
+	// Another live account's <sqid>.<apps-domain> namespace (#215), or a
+	// name another account holds (account subdomains §4.5): reserved to
+	// everyone, the operator's door included, and whatever
 	// ReservePlatformDomains says.
-	if s.otherAccountsNamespace(host, account) {
+	if s.otherAccountsNamespace(v, host, account) {
 		return hostReserved
 	}
 	allowed := domains.ValidSqid(account) && slices.Contains(s.cfg.AppsDomainAliasAccounts, account) && s.directAppsDomainHost(host)
@@ -102,9 +110,12 @@ func (s *Server) domainHostPolicy(host, account string) hostPolicy {
 }
 
 // domainHostDenied reports whether a MEMBER's attach of host by account is
-// refused as platform-managed.
+// refused as platform-managed. It knows sqids, not held names (the zero
+// namespaceView): its one door, the domain purchase, asks about registrable
+// domains, never names under the apps domain. Every door that creates under
+// the apps domain asks domainHostPolicy with the request's view.
 func (s *Server) domainHostDenied(host, account string) bool {
-	return s.domainHostPolicy(host, account) != hostOpen
+	return s.domainHostPolicy(namespaceView{}, host, account) != hostOpen
 }
 
 // platformOperator reports whether addr may use the platform door (#209):
@@ -142,25 +153,21 @@ func (s *Server) principalPlatformOperator(p Principal) bool {
 // door, or writes to a platform hostname's claim, without being an operator.
 const platformOperatorMsg = "that hostname is platform-managed. only a platform operator (an ops account owner, or an address on CARLOS_SYSTEM_OPERATORS) can attach or change it"
 
-// appsNamespace returns the label of the account namespace host falls in —
-// "bes" for bes.<apps-domain> and for anything under it, such as
-// web.bes.<apps-domain> — or "" when host is not under the apps domain or the
-// label could not be an account (domains.ValidSqid). Shape only: whether an
+// appsNamespace returns the account whose namespace host falls in, from the
+// label directly under the apps domain: "bes" for bes.<apps-domain> and for
+// anything under it, such as web.bes.<apps-domain>, and, for a name an
+// account holds (account subdomains §4.5), that account's sqid for
+// harbour.<apps-domain> and web.harbour.<apps-domain>. "" when host is not
+// under the apps domain or the label is neither sqid-shaped nor a held name.
+// known is false when the label's namespace claim did not read: held, by an
+// account nobody can name. For a sqid label this is shape only: whether an
 // account with that sqid exists is the caller's question.
-func (s *Server) appsNamespace(host string) string {
-	domain := strings.ToLower(strings.TrimSpace(s.cfg.AppsDomain))
-	if domain == "" {
-		return ""
+func (s *Server) appsNamespace(v namespaceView, host string) (owner string, known bool) {
+	label, _ := s.appsLabel(host)
+	if label == "" {
+		return "", true
 	}
-	rest, ok := strings.CutSuffix(host, "."+domain)
-	if !ok || rest == "" {
-		return ""
-	}
-	label := rest[strings.LastIndex(rest, ".")+1:]
-	if !domains.ValidSqid(label) {
-		return ""
-	}
-	return label
+	return v.labelOwner(label)
 }
 
 // otherAccountsNamespace reports whether host is in ANOTHER account's
@@ -183,11 +190,25 @@ func (s *Server) appsNamespace(host string) string {
 //
 // A lookup failure refuses: the cost of a false refusal is a retry, and the
 // cost of a false admission is another tenant's address.
-func (s *Server) otherAccountsNamespace(host, account string) bool {
-	label := s.appsNamespace(host)
-	if label == "" || label == account {
+//
+// A name another account holds (account subdomains §4.5) is that account's
+// namespace exactly as its sqid is, and needs no lookup: the view says whose
+// it is. A name whose claim did not read is held by an account nobody can
+// name, so it is refused to everyone. A removed name stops protecting at
+// once, on the next request's view.
+func (s *Server) otherAccountsNamespace(v namespaceView, host, account string) bool {
+	owner, known := s.appsNamespace(v, host)
+	if !known {
+		return true
+	}
+	if owner == "" || owner == account {
 		return false
 	}
+	label, _ := s.appsLabel(host)
+	if v.byName[label] != "" {
+		return true // another account's held name
+	}
+	// Otherwise owner is the sqid-shaped label itself.
 	if s.store == nil {
 		return true // no account table to ask: refuse, as on a lookup failure
 	}
@@ -215,34 +236,35 @@ func (s *Server) otherAccountsNamespace(host, account string) bool {
 //
 // Labels that could never be a sqid are left alone here: parentsFor derives
 // no parent from them, so a first route under one costs one ordinary
-// per-host certificate, as any custom domain does.
-func (s *Server) firstRouteOutsideNamespace(host, account string) bool {
-	domain := strings.ToLower(strings.TrimSpace(s.cfg.AppsDomain))
-	if domain == "" {
+// per-host certificate, as any custom domain does. (Under account
+// subdomains' choice B, createRefusal refuses every new host under a label
+// that is not the account's before this is asked; this keeps its own rule.)
+//
+// A held name is a namespace like a sqid (account subdomains §4.5): another
+// account's name refuses, and so does one whose claim did not read.
+func (s *Server) firstRouteOutsideNamespace(v namespaceView, host, account string) bool {
+	if _, depth := s.appsLabel(host); depth < 2 {
 		return false
 	}
-	rest, ok := strings.CutSuffix(host, "."+domain)
-	if !ok || !strings.Contains(rest, ".") {
-		return false
-	}
-	label := s.appsNamespace(host)
-	return label != "" && label != account
+	owner, known := s.appsNamespace(v, host)
+	return !known || (owner != "" && owner != account)
 }
 
 // domainProofExempt reports whether account's claim on host needs no TXT
 // proof, because the platform, not a customer zone, answers for the name:
-// the account's own namespace under the apps domain, and the one-label names
-// an operator delegated to it (CONSOLE_APPS_DOMAIN_ALIAS_ACCOUNTS). Neither
-// has a zone the member could publish a record in, and both were already
-// settled as this account's by the deployment's own config.
-func (s *Server) domainProofExempt(host, account string) bool {
-	if s.appsNamespace(host) == account && account != "" {
+// the account's own namespace under the apps domain (its sqid, or a name it
+// holds, account subdomains §4.5), and the one-label names an operator
+// delegated to it (CONSOLE_APPS_DOMAIN_ALIAS_ACCOUNTS). None has a zone the
+// member could publish a record in, and all were already settled as this
+// account's by the deployment's own config or its operator.
+func (s *Server) domainProofExempt(v namespaceView, host, account string) bool {
+	if owner, known := s.appsNamespace(v, host); known && owner == account && account != "" {
 		return true
 	}
 	// A platform hostname (#209) is in the deployment's own zones: only a
 	// platform operator gets past the door to attach one, and its zone is
 	// the operator's, so the operator's say-so is the proof.
-	if s.domainHostPolicy(host, account) == hostPlatform {
+	if s.domainHostPolicy(v, host, account) == hostPlatform {
 		return true
 	}
 	return domains.ValidSqid(account) && slices.Contains(s.cfg.AppsDomainAliasAccounts, account) && s.directAppsDomainHost(host)
@@ -275,9 +297,9 @@ func (s *Server) domainChallenge(host, account string) dnsRecord {
 // With DomainProof off (the default) every attach is proven by definition,
 // so claims are written verified and the resolver is never asked: the
 // behaviour this door had before #215.
-func (s *Server) domainProver(ctx context.Context, host, account string) func() bool {
+func (s *Server) domainProver(ctx context.Context, v namespaceView, host, account string) func() bool {
 	return func() bool {
-		if !s.cfg.DomainProof || s.domainProofExempt(host, account) {
+		if !s.cfg.DomainProof || s.domainProofExempt(v, host, account) {
 			return true
 		}
 		want := domains.ChallengeToken(s.challengeDeployment(), account, host)

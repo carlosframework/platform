@@ -3,6 +3,8 @@ package provision
 import (
 	"context"
 	"errors"
+	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -114,4 +116,87 @@ func TestRecordHostDeclared(t *testing.T) {
 	if got, err := RecordHostDeclared(ctx, release.Store(d), "taken.example.com"); err != nil || !got {
 		t.Errorf("on a plain store = %v, %v; want true, nil", got, err)
 	}
+}
+
+// TestRecordHostDeclaredUnder: the subtree walk (account subdomains §4.2)
+// finds every record key at or under the suffix, across accounts, with the
+// account and app each key names, keeps two records at one host, skips a
+// host that only ends in the suffix's letters, and is strict like
+// RecordHostDeclared.
+func TestRecordHostDeclaredUnder(t *testing.T) {
+	d := dirStore(t)
+	bdq := writeAccountManifest(t, d, 82, "Mine")
+	bcd := writeAccountManifest(t, d, 49, "Theirs")
+	if bdq != "bdq" || bcd != "bcd" {
+		t.Fatalf("sqids %s %s, want bdq bcd", bdq, bcd)
+	}
+	for _, k := range []string{
+		"apps/bdq/shop/instances/harbour.oncarlos.com.json",
+		"apps/bdq/shop/instances/shop.harbour.oncarlos.com.json",
+		"apps/bcd/blog/instances/shop.harbour.oncarlos.com.json",
+		"apps/bcd/blog/instances/a.b.harbour.oncarlos.com.json",
+		"apps/bcd/blog/instances/xharbour.oncarlos.com.json",
+		"apps/bcd/blog/instances/shop.bcd.oncarlos.com.json",
+		"apps/bcd/blog/logs/2026/10/29/x.harbour.oncarlos.com.json",
+		"apps/zzzz/ghost/instances/ghost.harbour.oncarlos.com.json",
+	} {
+		if _, err := d.Put(ctx, k, []byte(`{}`), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := &recordHostStore{bucketShaped: &bucketShaped{Store: d}}
+
+	got, err := RecordHostDeclaredUnder(ctx, s, "harbour.oncarlos.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sort.Slice(got, func(i, j int) bool {
+		if got[i].Host != got[j].Host {
+			return got[i].Host < got[j].Host
+		}
+		return got[i].Account < got[j].Account
+	})
+	want := []DeclaredHost{
+		{Host: "a.b.harbour.oncarlos.com", Account: "bcd", App: "blog"},
+		{Host: "harbour.oncarlos.com", Account: "bdq", App: "shop"},
+		{Host: "shop.harbour.oncarlos.com", Account: "bcd", App: "blog"},
+		{Host: "shop.harbour.oncarlos.com", Account: "bdq", App: "shop"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("RecordHostDeclaredUnder = %+v\nwant %+v", got, want)
+	}
+	for _, k := range s.gets {
+		if strings.Contains(k, "/instances/") {
+			t.Errorf("the walk read %s; it reads keys only", k)
+		}
+	}
+	if got, err := RecordHostDeclaredUnder(ctx, s, "team.oncarlos.com"); err != nil || len(got) != 0 {
+		t.Errorf("an empty subtree = %+v, %v; want none, nil", got, err)
+	}
+	if got, err := RecordHostDeclaredUnder(ctx, s, ""); err == nil {
+		t.Errorf("an empty suffix = %+v, nil; want an error", got)
+	}
+
+	// Strict: a manifest that does not read, a failed app listing, a failed
+	// account listing.
+	s.failGet = "accounts/bcd/account.json"
+	if got, err := RecordHostDeclaredUnder(ctx, s, "harbour.oncarlos.com"); err == nil {
+		t.Errorf("a manifest that does not read = %+v, nil; want an error", got)
+	}
+	s.failGet = ""
+	s.failList = "apps/bcd/blog/instances/"
+	if got, err := RecordHostDeclaredUnder(ctx, s, "harbour.oncarlos.com"); err == nil {
+		t.Errorf("a failed app listing = %+v, nil; want an error", got)
+	}
+	s.failList = ""
+	s.bucketShaped.failDirs = "apps/bcd/"
+	if got, err := RecordHostDeclaredUnder(ctx, s, "harbour.oncarlos.com"); err == nil {
+		t.Errorf("a failed account listing = %+v, nil; want an error", got)
+	}
+	s.bucketShaped.failDirs = ""
+	s.failList = "accounts/"
+	if got, err := RecordHostDeclaredUnder(ctx, s, "harbour.oncarlos.com"); err == nil {
+		t.Errorf("a failed accounts listing = %+v, nil; want an error", got)
+	}
+	s.failList = ""
 }

@@ -62,7 +62,7 @@ func TestDomainHostPolicyMatrix(t *testing.T) {
 		{"web.sidecar.internal", hostReserved},
 	}
 	for _, c := range cases {
-		if got := s.domainHostPolicy(c.host, "bab"); got != c.want {
+		if got := s.domainHostPolicy(namespaceView{}, c.host, "bab"); got != c.want {
 			t.Errorf("domainHostPolicy(%q) = %v, want %v", c.host, got, c.want)
 		}
 		if got := s.domainHostDenied(c.host, "bab"); got != (c.want != hostOpen) {
@@ -79,7 +79,7 @@ func TestDomainHostPolicyMatrix(t *testing.T) {
 		"carloku.test":           hostPlatform,
 		"hub.carloku.test":       hostReserved,
 	} {
-		if got := s.domainHostPolicy(host, "bab"); got != want {
+		if got := s.domainHostPolicy(namespaceView{}, host, "bab"); got != want {
 			t.Errorf("without reserve: domainHostPolicy(%q) = %v, want %v", host, got, want)
 		}
 	}
@@ -219,7 +219,7 @@ func TestPlatformAttachReservedStaysRefused(t *testing.T) {
 		t.Fatalf("account: %v", err)
 	}
 	for _, host := range []string{"console.carloku.test", "hub.carloku.test", "edge.oncarlos.test", "titogo.bab.oncarlos.test"} {
-		if _, ref := fx.srv.attachDomainAs(context.Background(), acct, "titogo", host, "static", "", "paul@keymail.dev", true); ref == nil || ref.Status != http.StatusUnprocessableEntity {
+		if _, ref := fx.srv.attachDomainAs(context.Background(), nil, acct, "titogo", host, "static", "", "paul@keymail.dev", true); ref == nil || ref.Status != http.StatusUnprocessableEntity {
 			t.Errorf("core attach of reserved %s with the door granted = %+v, want 422", host, ref)
 		}
 		claimAbsent(t, fx, host)

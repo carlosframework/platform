@@ -477,7 +477,17 @@ func (s *Server) handleAPIDomainPlacementsPut(w http.ResponseWriter, r *http.Req
 			"invalid hostname — attach a full hostname like tickets.example.com")
 		return
 	}
-	if s.domainHostPolicy(host, acct.Sqid) != hostOpen || s.directAppsDomainHost(host) {
+	// The namespace view (account subdomains §4.5), read once and only for
+	// a host under the apps domain; a listing that fails, or a label whose
+	// namespace claim did not read, refuses here, retryably.
+	nsCtx, nsCancel := context.WithTimeout(r.Context(), instanceStoreTimeout)
+	v, ref := s.doorNamespaces(nsCtx, host)
+	nsCancel()
+	if ref != nil {
+		jsonError(w, ref.Status, ref.Msg)
+		return
+	}
+	if s.domainHostPolicy(v, host, acct.Sqid) != hostOpen || s.directAppsDomainHost(host) {
 		jsonError(w, http.StatusBadRequest, "that hostname is platform-managed")
 		return
 	}
@@ -509,7 +519,7 @@ func (s *Server) handleAPIDomainPlacementsPut(w http.ResponseWriter, r *http.Req
 	s.regionalMu.Lock()
 	defer s.regionalMu.Unlock()
 	now := time.Now()
-	prove := onceProver(s.domainProver(ctx, host, acct.Sqid))
+	prove := onceProver(s.domainProver(ctx, v, host, acct.Sqid))
 	cur, etag, err := domains.GetClaimETag(ctx, s.cfg.Releases, host)
 	if errors.Is(err, os.ErrNotExist) {
 		cur, etag, err = nil, "", nil
@@ -517,6 +527,23 @@ func (s *Server) handleAPIDomainPlacementsPut(w http.ResponseWriter, r *http.Req
 	if err != nil {
 		log.Printf("console: api domain placements put %s/%s %s: read claim: %v", acct.Sqid, app, host, err)
 		jsonError(w, http.StatusBadGateway, "could not read the hostname")
+		return
+	}
+	// Choice B (account subdomains §4.2), on the claim just read under the
+	// locks: a new claim under a label that is not this account's, or a
+	// catch-all that would serve names below one, is refused. A claim the
+	// account already holds at host is not a new host. Decided from the
+	// label and the account's own claim only, so it says nothing about
+	// anyone else's.
+	// Serving coverage after the write: the caller's own regional claim
+	// keeps its fixed capabilities; anything else is replaced by the
+	// body's.
+	coverageAfter := wantWildcard && wantCatchall
+	if cur != nil && cur.Account == acct.Sqid && cur.Regional() {
+		coverageAfter = cur.Wildcard && cur.Catchall
+	}
+	if ref := s.namespaceCreateRefusal(v, host, acct.Sqid, cur, coverageAfter); ref != nil {
+		jsonError(w, ref.Status, ref.Msg)
 		return
 	}
 	// The plan cap on custom domains (customDomainRefusal: the console's own
@@ -602,7 +629,7 @@ func (s *Server) handleAPIDomainPlacementsPut(w http.ResponseWriter, r *http.Req
 		jsonError(w, ref.Status, ref.Msg)
 		return
 	}
-	if ref := s.regionalOverlapRefusal(ctx, host, snap, boxes, now); ref != nil {
+	if ref := s.regionalOverlapRefusal(ctx, host, acct.Sqid, snap, boxes, now); ref != nil {
 		jsonError(w, ref.Status, ref.Msg)
 		return
 	}
@@ -826,13 +853,18 @@ func (s *Server) regionalEvidenceRefusal(ctx context.Context, host string, snap 
 //     body, refuses;
 //   - when P has an interior dot (so a claim can exist there):
 //     domains/P.json with Catchall, of any schema (a body that does not
-//     parse refuses), and domains/*.P.json, any object;
+//     parse refuses), and domains/*.P.json, any object but one: the
+//     account namespace claim (account subdomains §4.4) that account holds
+//     on P, in force (ownNamespaceClaim). It is not a catch-all: it serves
+//     nothing at X, and a box derives no name over an exact claim, so it
+//     does not stop the name's own holder from placing hosts under it. A
+//     foreign, retired, malformed or unreadable one refuses as before;
 //   - a fresh edges file publishing *.P under role home;
 //   - a fresh heartbeat listing *.P.
 //
 // A not-found GET passes; any other GET error is 503 RD-22. Every refusal
 // is the neutral 409.
-func (s *Server) regionalOverlapRefusal(ctx context.Context, host string, snap edgesfile.Snapshot, boxes []status.Box, now time.Time) *doorRefusal {
+func (s *Server) regionalOverlapRefusal(ctx context.Context, host, account string, snap edgesfile.Snapshot, boxes []status.Box, now time.Time) *doorRefusal {
 	taken := &doorRefusal{Status: http.StatusConflict, Msg: hostUnavailableMsg}
 	unreadable := &doorRefusal{Status: http.StatusServiceUnavailable, Msg: placementsUnreadableMsg}
 	parent := parentOf(host)
@@ -872,12 +904,32 @@ func (s *Server) regionalOverlapRefusal(ctx context.Context, host string, snap e
 			return taken
 		}
 	}
-	if _, found, ref := get("*." + parent); ref != nil {
+	if raw, found, ref := get("*." + parent); ref != nil {
 		return ref
-	} else if found {
+	} else if found && !s.ownNamespaceClaim(raw, "*."+parent, account) {
 		return taken
 	}
 	return nil
+}
+
+// ownNamespaceClaim reports whether raw, the object at claim host
+// "*.<parent>", is account's namespace claim for parent's label, in force:
+// it parses, sits at that host, and domains.AccountNamespaces trusts it
+// (verified, nothing but the namespace, a nameable label under this
+// deployment's apps domain) and gives the name to account. A retired one is
+// not in force. Anything else is not.
+func (s *Server) ownNamespaceClaim(raw []byte, claimHost, account string) bool {
+	domain := s.appsDomain()
+	name, ok := domains.ParseNamespaceHost(claimHost, domain)
+	if !ok || account == "" {
+		return false
+	}
+	var c domains.Claim
+	if err := json.Unmarshal(raw, &c); err != nil || c.Schema != 1 || c.Host != claimHost {
+		return false
+	}
+	byName, _ := domains.AccountNamespaces([]domains.Claim{c}, domain)
+	return byName[name] == account
 }
 
 // regionalDescendantRefusal is the descendant scan (spec §6.7): a claim on

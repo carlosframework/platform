@@ -293,16 +293,35 @@ type CanaryView struct {
 	Version    string
 	PromotedAt time.Time
 	Hosts      []string
+	// PublicHosts are Hosts as the platform shows them (canonical.go), index
+	// for index; nil when the view was built without a hostCanon.
+	PublicHosts []string
 	// Err mirrors ChannelView.Err: an unreadable pointer is one bad row.
 	Err string
+}
+
+// ShownHosts are the hosts the Canaries table shows and links to: the
+// name hosts where the account has a subdomain (canonical.go).
+func (c CanaryView) ShownHosts() []string {
+	if len(c.PublicHosts) == len(c.Hosts) {
+		return c.PublicHosts
+	}
+	return c.Hosts
 }
 
 // RouteView is one row of the routes table.
 type RouteView struct {
 	Host, Kind, Status, Version, Channel string
-	Hibernate                            bool
-	Platform                             bool
-	Restartable                          bool
+	// PublicHost is Host as the platform shows it (canonical.go): the name
+	// host where the account has a subdomain. "" when the view was built
+	// without a hostCanon. Display only; Host is the identity.
+	PublicHost string
+	// Replica mirrors registry.Route.Replica (a remote row: the record's
+	// role): an edge-checkout shard, for which no box derives a name.
+	Replica     bool
+	Hibernate   bool
+	Platform    bool
+	Restartable bool
 	// Account is what the ROUTE says its account is (release.RouteAccount:
 	// the stamped account, or the ops account when unstamped). Routes are
 	// grouped by app NAME here, and app names are unique per account rather
@@ -661,7 +680,7 @@ func assembleViews(ctx context.Context, regPath, acct string, apps []string, dns
 			Account:     rtAcct,
 			Environment: rt.Environment,
 			Caps:        capsFor,
-			Unit:        rt.Unit, Backing: rt.Backing, Provisioned: rt.Provisioned,
+			Unit:        rt.Unit, Backing: rt.Backing, Provisioned: rt.Provisioned, Replica: rt.Replica,
 			Restartable: release.Adoptable(rt),
 		}
 		if remote != nil && remote.labels {

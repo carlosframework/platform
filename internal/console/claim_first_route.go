@@ -13,7 +13,7 @@ import (
 	"github.com/carlosframework/platform/internal/provision"
 )
 
-func (s *Server) attachClaimFirstRoute(ctx context.Context, acct *Account, app, host, channel, principal string) (attachResult, *doorRefusal) {
+func (s *Server) attachClaimFirstRoute(ctx context.Context, v namespaceView, acct *Account, app, host, channel, principal string) (attachResult, *doorRefusal) {
 	// A regional claim of this app (#447, spec §6.3) never gains a
 	// first-route record: read the claim before anything else, as the
 	// claims-off paths do through AttachClaimProven. Only the caller's own
@@ -25,7 +25,7 @@ func (s *Server) attachClaimFirstRoute(ctx context.Context, acct *Account, app, 
 	case c.Account == acct.Sqid && c.App == app && c.Regional():
 		return attachResult{}, claimRefusal(host, domains.ErrRegionalClaim)
 	}
-	if !s.domainProver(ctx, host, acct.Sqid)() {
+	if !s.domainProver(ctx, v, host, acct.Sqid)() {
 		return attachResult{}, &doorRefusal{Status: http.StatusConflict, Msg: verifyGuidance(s.domainChallenge(host, acct.Sqid))}
 	}
 	request, err := s.beginClaimCreate(ctx, acct, app, host, principal, func(now time.Time, acquisition string) (hostops.Record, error) {

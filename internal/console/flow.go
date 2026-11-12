@@ -99,9 +99,11 @@ type FlowStage struct {
 
 // FlowAddress is one address hanging off a stage, with its health.
 type FlowAddress struct {
-	Host    string
-	Health  string // healthWord's plain word, as the Running tab shows it
-	Version string // what this address reports it is running, "" unknown
+	Host string
+	// PublicHost is Host as the platform shows it (canonical.go).
+	PublicHost string
+	Health     string // healthWord's plain word, as the Running tab shows it
+	Version    string // what this address reports it is running, "" unknown
 	// Tone is how the health word should read: ok, idle, wait or bad.
 	// Asleep is idle rather than bad on purpose — hibernating is the system
 	// working, and colouring it as a problem trains owners to ignore the
@@ -110,6 +112,9 @@ type FlowAddress struct {
 	// Region is the address's region label text, "" when unlabelled.
 	Region string
 }
+
+// ShownHost is the host the flow card shows and links to.
+func (a FlowAddress) ShownHost() string { return shownHost(a.Host, a.PublicHost) }
 
 // addressTone maps healthWord's vocabulary onto the four tones. An
 // unrecognised word falls to idle: a health word nobody taught this function
@@ -200,11 +205,12 @@ func assembleFlow(view *AppView, rows []InstanceRow, latest, latestAt, instances
 	byChannel := map[string][]FlowAddress{}
 	for _, r := range rows {
 		byChannel[r.Channel] = append(byChannel[r.Channel], FlowAddress{
-			Host:    r.Host,
-			Health:  r.HealthWord,
-			Version: r.Version,
-			Tone:    addressTone(r.HealthWord),
-			Region:  r.Region,
+			Host:       r.Host,
+			PublicHost: r.PublicHost,
+			Health:     r.HealthWord,
+			Version:    r.Version,
+			Tone:       addressTone(r.HealthWord),
+			Region:     r.Region,
 		})
 	}
 	chans := make(map[string]ChannelView, len(view.Channels))

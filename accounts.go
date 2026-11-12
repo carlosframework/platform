@@ -30,7 +30,7 @@ import (
 	"github.com/carlosframework/platform/internal/release"
 )
 
-const accountsUsage = `usage: carlos accounts <create|list|migrate|plan>
+const accountsUsage = `usage: carlos accounts <create|list|migrate|plan|subdomain>
 
   create --name <name>            mint an account: the next free id, its
                                  frozen sqid, and the bucket manifest every
@@ -60,6 +60,8 @@ const accountsUsage = `usage: carlos accounts <create|list|migrate|plan>
                                  they are more generous than the plan's
        [--reason <text>]          why the plan is changing
        [--console <url>]          which logged-in console to use
+  subdomain <set|remove|show|inventory>
+                                 ` + cliSubdomainCopyShort + `
 
 plan only works where the console has a plan catalog (CARLOS_PLAN_CATALOG).
 
@@ -86,6 +88,7 @@ func accountsCommand() *clireg.Node {
 			raw("list", cust, runAccountsList),
 			raw("migrate", op, runAccountsMigrate),
 			raw("plan", op, runAccountsPlan),
+			accountsSubdomainCommand(),
 		},
 		Fallback: func(args, consumed []string) {
 			fmt.Fprint(os.Stderr, accountsUsage)

@@ -180,6 +180,8 @@ func (s *Server) instanceManifest(ctx context.Context, w http.ResponseWriter, ac
 // stored record that this join was never meant to touch.
 type instanceListRecord struct {
 	provision.Record
+	// PublicHost is as apiRecordView's: the host as the platform shows it.
+	PublicHost string `json:"public_host,omitempty"`
 	// StagedVersion is registry.Route.Version as last reported by whichever
 	// box's adopt pass claimed this host, read from that box's own
 	// status/boxes/<label>.json (internal/status's bucket-private Metrics
@@ -1313,13 +1315,18 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 	}
 	health, held := s.instanceHealth(ctx, recs)
 	fleetHealth(health, recs, join, acct.Sqid, app)
+	canon := s.canon(ctx) // one namespace listing for every row
 	counts := map[string]int{}
 	matched := make([]instanceListRecord, 0, len(recs))
 	home, names := s.regionHome(), s.regionNames()
 	for _, rec := range recs {
 		h := health[rec.Host]
 		counts[h]++
-		if q.Q != "" && !strings.Contains(rec.Host, q.Q) {
+		// q matches the host the list shows as well as the identity host,
+		// as the page's filter does: a search for the name URL a row
+		// prints finds that row.
+		public := recordPublicHost(canon, rec)
+		if q.Q != "" && !strings.Contains(rec.Host, q.Q) && (public == "" || !strings.Contains(public, q.Q)) {
 			continue
 		}
 		if q.Channel != "" && rec.Channel != q.Channel {
@@ -1330,7 +1337,7 @@ func (s *Server) handleAPIInstanceList(w http.ResponseWriter, r *http.Request) {
 		}
 		ro := join.rollout(rec.Host, acct.Sqid, app)
 		refusal, refusalsCapped := join.refusalFor(rec, ro)
-		matched = append(matched, instanceListRecord{Record: rec,
+		matched = append(matched, instanceListRecord{Record: rec, PublicHost: public,
 			ConfigRefusal: refusal, RefusalsCapped: refusalsCapped,
 			StagedVersion: join.versions[rec.Host], Health: h, Upstreams: join.upstreams[rec.Host],
 			ServedBy: served[rec.Host], Gated: rec.Gate != "", DBBytes: join.dbSize(rec.Host),
@@ -1417,7 +1424,7 @@ func (s *Server) handleAPIInstanceGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	home, names := s.regionHome(), s.regionNames()
-	writeJSON(w, http.StatusOK, instanceGetRecord{Record: *rec,
+	writeJSON(w, http.StatusOK, instanceGetRecord{Record: *rec, PublicHost: recordPublicHost(s.canon(ctx), *rec),
 		ServedBy: loadEdgesJoin(ctx, s.cfg.Releases)[host], Gated: rec.Gate != "",
 		RegionName: regionlabel.ForRecord(*rec, home, names).Text, MovePhrase: regionlabel.MovePhrase(*rec, home, names)})
 }
@@ -1429,7 +1436,9 @@ func (s *Server) handleAPIInstanceGet(w http.ResponseWriter, r *http.Request) {
 // instance lives.
 type instanceGetRecord struct {
 	provision.Record
-	ServedBy []servedBy `json:"served_by,omitempty"`
+	// PublicHost is as apiRecordView's.
+	PublicHost string     `json:"public_host,omitempty"`
+	ServedBy   []servedBy `json:"served_by,omitempty"`
 	// HiddenGate shadows Record.Gate for encoding/json (a shallower field of
 	// the same name wins), so the bcrypt hash never leaves the console; it
 	// is always "" and omitted. Gated is what a member may know.
@@ -1449,6 +1458,11 @@ type apiRecordView struct {
 	provision.Record
 	HiddenGate string `json:"gate,omitempty"`
 	Gated      bool   `json:"gated"`
+	// PublicHost is the record's host as the platform shows it: the name
+	// host where the account has a subdomain (account subdomains spec §4.8,
+	// canonical.go). Host stays the identity; a client prints this one when
+	// it is present. Omitted when it would be Host itself.
+	PublicHost string `json:"public_host,omitempty"`
 	// PrivateStoreBucket is the bucket the create door provisioned for this
 	// instance under the app's private-storage policy (issue #412), empty on
 	// every other record and every other door. Not part of the record: it is
@@ -1471,6 +1485,14 @@ type apiRecordView struct {
 
 func recordView(rec provision.Record) apiRecordView {
 	return apiRecordView{Record: rec, Gated: rec.Gate != ""}
+}
+
+// publicRecordView is recordView with PublicHost, the record's host as the
+// platform shows it (canonical.go).
+func (s *Server) publicRecordView(ctx context.Context, rec provision.Record) apiRecordView {
+	v := recordView(rec)
+	v.PublicHost = recordPublicHost(s.canon(ctx), rec)
+	return v
 }
 
 // replicaFields is the #162 slice of the instance-create body. Role and
@@ -1730,6 +1752,22 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 		}
 		restore, restoreRegion = &ask, v.Region
 		instanceCreateStage(instanceCreateAfterRestoreProof, host)
+	}
+	// Choice B (account subdomains §4.2): an instance record is a new host,
+	// so under the apps domain its own label (not the manifest domain's
+	// standing) must be this account's sqid or a name it holds. Every
+	// create through this door asks, the seed, import and restore forms
+	// included; a restore has already had its ownership answer above. A
+	// one-label host (harbour.<apps>, bdq.<apps>, from a manifest pinned to
+	// the apps domain itself) is refused when it is another account's
+	// namespace, as the attach doors refuse it.
+	if nv, ref := s.doorNamespaces(ctx, host); ref != nil {
+		jsonError(w, ref.Status, ref.Msg)
+		return
+	} else if s.createRefusal(nv, host, acct.Sqid, createNewHost) || s.otherAccountsNamespace(nv, host, acct.Sqid) {
+		ref := s.createDoorRefusal(nv, host, acct.Sqid)
+		jsonError(w, ref.Status, ref.Msg)
+		return
 	}
 	if err := s.demoRecordReservation(r.Context(), provision.Record{Host: host}); err != nil {
 		jsonError(w, http.StatusConflict, demoCopy["DEMO-POLICY"])
@@ -2671,7 +2709,7 @@ func (s *Server) handleAPIInstanceCreate(w http.ResponseWriter, r *http.Request)
 	// a box-consumed write (carlos-deploy §3): announce it, and the instance
 	// is serving seconds after signup instead of on the hour.
 	s.bumpSerial(ctx)
-	out := recordView(rec)
+	out := s.publicRecordView(ctx, rec)
 	out.PrivateStoreBucket = privateBucket
 	out.RegionFrom = regionFrom
 	out.Restore = restore != nil
@@ -3269,7 +3307,7 @@ func (s *Server) handleAPIInstanceUpdate(w http.ResponseWriter, r *http.Request)
 	// so this announcement is what makes the new set live in seconds instead
 	// of on the hour.
 	s.bumpSerial(ctx)
-	writeJSON(w, http.StatusOK, recordView(*rec))
+	writeJSON(w, http.StatusOK, s.publicRecordView(ctx, *rec))
 }
 
 // handleAPIInstanceDelete retires an instance's route authorization. The

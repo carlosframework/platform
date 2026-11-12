@@ -1,0 +1,8 @@
+| id | final text | why |
+|---|---|---|
+| 1 | `carlos accounts subdomain works through a console, and this shell is in direct bucket mode`<br>`(CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR is set). subdomains are kept by the console.`<br>`unset the store env and run: carlos auth login --console <url>` | Keeps the approved structure, env names, line breaks, and lower-case continuation. |
+| 2 | `no account %s. check the sqid with carlos accounts list` | `carlos accounts list` exists. Short, direct, and preserves `%s`. |
+| 3 | Assigns a readable name to an account's app addresses, so `shop.bdq.oncarlos.com` also works as `shop.harbour.oncarlos.com`. Only platform operators can use it.<br><br>The `set` command gives the account the subdomain, then checks for up to two minutes that addresses under it work over HTTPS. The `remove` command takes it away. The `show` command prints the subdomain and any hosts under it that belong to other accounts. The `inventory` command lists labels under the apps domain that are neither an account sqid nor an assigned subdomain, with the hosts under each. | Uses plain words, makes the audience clear, and explains each command without changing its behavior. |
+| 4 | `Platform operators only. The account settings page shows the subdomain, read-only.` | Clear, neutral, and already concise. |
+
+FLAGS: 1 keeps “store env” singular to match the approved sibling wording, although two variables are named.

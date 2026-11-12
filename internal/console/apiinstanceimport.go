@@ -246,7 +246,7 @@ func (s *Server) beginImport(w http.ResponseWriter, r *http.Request, c seedCreat
 	out := struct {
 		apiRecordView
 		VerifyToken string `json:"verify_token"`
-	}{recordView(rec), token}
+	}{s.publicRecordView(ctx, rec), token}
 	out.PrivateStoreBucket = privateBucket
 	out.RegionFrom = c.regionFrom
 	out.RegionName = s.placeOf(rec.Region, s.candsOrHome(viewCtx)) // never fleet-placed: refused above

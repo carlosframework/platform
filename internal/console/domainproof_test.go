@@ -423,3 +423,45 @@ func TestDeletedAccountsNamespaceStaysReserved(t *testing.T) {
 		t.Error("a deleted account's namespace is attachable")
 	}
 }
+
+// An account's own subdomain is its namespace as its sqid is (account
+// subdomains §4.5): proof-exempt for it, another account's namespace for
+// everyone else.
+func TestOwnSubdomainNeedsNoProof(t *testing.T) {
+	fx, acct := attachFixture(t)
+	fx.srv.cfg.DomainProof = true
+	shipVersion(t, fx, "story", "v1")
+	seedChannel(t, fx, "story", "canary/live", "v1")
+	lookups := 0
+	fx.srv.lookupTXT = noTXT(&lookups)
+	if _, _, err := domains.AttachAccountNamespace(context.Background(), fx.rel, "harbour", "oncarlos.com", fx.sqid, "2026-11-11T00:00:00Z", "ops@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	v, err := fx.srv.loadNamespaces(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := "blog.harbour.oncarlos.com"
+	if !fx.srv.domainProofExempt(v, host, fx.sqid) {
+		t.Error("the account's own name is not proof-exempt")
+	}
+	if fx.srv.domainProofExempt(v, host, "bdq") {
+		t.Error("another account's name is proof-exempt for bdq")
+	}
+	if !fx.srv.otherAccountsNamespace(v, host, "bdq") || fx.srv.otherAccountsNamespace(v, host, fx.sqid) {
+		t.Error("otherAccountsNamespace does not treat harbour as the fixture account's namespace")
+	}
+	if !fx.srv.firstRouteOutsideNamespace(v, host, "bdq") || fx.srv.firstRouteOutsideNamespace(v, host, fx.sqid) {
+		t.Error("firstRouteOutsideNamespace does not treat harbour as a namespace")
+	}
+	res, ref := fx.srv.attachDomain(context.Background(), acct, "story", host, "", "", "owner@example.com")
+	if ref != nil {
+		t.Fatalf("attach under the account's own name refused %+v", ref)
+	}
+	if res.Pending || !res.FirstRoute {
+		t.Errorf("attach under the account's own name = %+v, want a verified first route", res)
+	}
+	if lookups != 0 {
+		t.Errorf("TXT lookups = %d, want none: the account's own name needs no proof", lookups)
+	}
+}

@@ -435,6 +435,7 @@ func remoteRoute(rec provision.Record, rep *hostReport, f appFacts, acct string,
 		Account:     acct,
 		Environment: rec.Environment,
 		Provisioned: true,
+		Replica:     rec.Role == "replica",
 		remote:      true,
 		tenant:      metrics.Owner{Account: rec.Account, App: rec.App},
 		since:       rec.CreatedAt,
@@ -579,6 +580,9 @@ func (s *Server) assembleApps(ctx context.Context, acct string, apps []string) (
 // assembleAppsNamed is assembleApps for a caller that knows the account's
 // name, which the frame cache keeps so a write addressed by name clears it.
 //
+// Each view's hosts carry their shown host (RouteView.PublicHost and its
+// kin, canonical.go), from one namespace listing.
+//
 // Each app's frame and instance records, and the box reports, are read
 // before Assemble runs, all at once (readConcurrency at a time), and
 // Assemble is handed what they read: the same reads, through the same
@@ -632,12 +636,19 @@ func (s *Server) assembleAppsNamed(ctx context.Context, acct, acctName string, a
 		}
 		remote = &read
 	}
-	return assembleViews(ctx, s.cfg.Registry, acct, apps, dns, remote, func(app string) appFrame {
+	views, err := assembleViews(ctx, s.cfg.Registry, acct, apps, dns, remote, func(app string) appFrame {
 		if i := index(app); i >= 0 {
 			return frames[i]
 		}
 		return s.appFrame(ctx, acct, acctName, app)
 	})
+	if err != nil {
+		return nil, err
+	}
+	// Every host the pages show from these views, as the platform shows it
+	// (canonical.go): one namespace listing for the whole page.
+	s.canon(ctx).canonicalViews(views)
+	return views, nil
 }
 
 // errRetireUnsettled is channelHosts' answer when no record names the

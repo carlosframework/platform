@@ -2606,3 +2606,152 @@ func TestDemoClaimSeedCapabilityRequiresConfiguration(t *testing.T) {
 		}
 	}
 }
+
+// TestEdgesFilePublishesDerivedRowAtOnce (account subdomains spec §4.4): the
+// alias pass, as the agent runs it, derives shop.harbour.<apps> from an
+// account namespace claim with the apps domain the box is configured with,
+// and writes the row with its twin's DNS status, so the very next edges file
+// publishes the name as an alias of its twin. No DNS sweep runs in between.
+func TestEdgesFilePublishesDerivedRowAtOnce(t *testing.T) {
+	aliasClaimCache.Reset()
+	oldAuthority := boxAssetAuthority
+	boxAssetAuthority = newAssetAuthority(nil)
+	t.Cleanup(func() {
+		aliasClaimCache.Reset()
+		boxAssetAuthority = oldAuthority
+	})
+	t.Setenv("CARLOS_REGION_HA", "")
+	t.Setenv("PLATFORM_APPS_DOMAIN", "apps.test")
+	ctx := context.Background()
+	store := release.NewDirStore(t.TempDir())
+	reg := edgesTestRegistry(t)
+	if err := reg.Upsert(registry.Route{Host: "shop.bdq.apps.test", Account: "bdq", App: "shop", Kind: "service",
+		Addr: "10.0.0.1:3000", Status: "ready", Platform: true}); err != nil {
+		t.Fatal(err)
+	}
+	// A twin the DNS sweep stamped "elsewhere" is still published (routes
+	// under the apps domain publish whatever their stamp), so its derived
+	// name must be too (fix round 1, Fable I-1).
+	if err := reg.Upsert(registry.Route{Host: "mail.bdq.apps.test", Account: "bdq", App: "mail", Kind: "service",
+		Addr: "10.0.0.1:3001", Status: "ready", Platform: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetDNSStatus("mail.bdq.apps.test", "elsewhere", time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	// An exact claim in the derived shape wins the name and is published like
+	// a derived row (fix round 1, Astra I-1).
+	if err := reg.Upsert(registry.Route{Host: "blog.bdq.apps.test", Account: "bdq", App: "blog", Kind: "service",
+		Addr: "10.0.0.1:3002", Status: "ready", Platform: true}); err != nil {
+		t.Fatal(err)
+	}
+	putStartupClaim(t, store, domains.Claim{Host: "blog.harbour.apps.test", Account: "bdq", App: "blog", Route: "blog.bdq.apps.test"})
+	if _, created, err := domains.AttachAccountNamespace(ctx, store, "harbour", "apps.test", "bdq", "2026-11-11T00:00:00Z", "ops@example.com"); err != nil || !created {
+		t.Fatalf("hold: %v %v", created, err)
+	}
+	if ok, err := aliasPassReportingComplete(ctx, store, reg, &aliasClaimCache, boxAssetAuthority, "", false); err != nil || !ok {
+		t.Fatalf("alias pass: complete=%v err=%v", ok, err)
+	}
+	var lastBody []byte
+	if err := edgesFilePass(ctx, store, reg, edgesFile{Box: "annie"}, "1.2.3.4", &lastBody); err != nil {
+		t.Fatal(err)
+	}
+	body, _, err := store.Get(ctx, "control/edges/annie.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f struct {
+		Hosts map[string]struct {
+			Role       string `json:"role"`
+			Alias      bool   `json:"alias"`
+			Account    string `json:"account"`
+			TargetHost string `json:"target_host"`
+		} `json:"hosts"`
+	}
+	if err := json.Unmarshal(body, &f); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"shop", "mail", "blog"} {
+		name, twin := p+".harbour.apps.test", p+".bdq.apps.test"
+		h, ok := f.Hosts[name]
+		if !ok || h.Role != "home" || !h.Alias || h.TargetHost != twin || h.Account != "bdq" {
+			t.Errorf("%s = %+v (published %v); want a home alias of %s owned by bdq", name, h, ok, twin)
+		}
+	}
+}
+
+// nsGetFailStore fails the GET of one claim key, the way a transient bucket
+// error reads.
+type nsGetFailStore struct {
+	*release.DirStore
+	key string
+}
+
+func (f nsGetFailStore) Get(ctx context.Context, key string) ([]byte, string, error) {
+	if key == f.key {
+		return nil, "", errors.New("synthetic read failure")
+	}
+	return f.DirStore.Get(ctx, key)
+}
+
+// TestEdgesFilePublishesExactClaimUnderKeptName (Astra re-review, fix round
+// 2): with the namespace body unread and the name kept from the table, an
+// exact claim in the derived shape made meanwhile is published at once.
+func TestEdgesFilePublishesExactClaimUnderKeptName(t *testing.T) {
+	aliasClaimCache.Reset()
+	oldAuthority := boxAssetAuthority
+	boxAssetAuthority = newAssetAuthority(nil)
+	t.Cleanup(func() {
+		aliasClaimCache.Reset()
+		boxAssetAuthority = oldAuthority
+	})
+	t.Setenv("CARLOS_REGION_HA", "")
+	t.Setenv("PLATFORM_APPS_DOMAIN", "apps.test")
+	ctx := context.Background()
+	store := release.NewDirStore(t.TempDir())
+	reg := edgesTestRegistry(t)
+	route := func(p string) {
+		t.Helper()
+		if err := reg.Upsert(registry.Route{Host: p + ".bdq.apps.test", Account: "bdq", App: p, Kind: "service",
+			Addr: "10.0.0.1:3000", Status: "ready", Platform: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	route("shop")
+	if _, created, err := domains.AttachAccountNamespace(ctx, store, "harbour", "apps.test", "bdq", "2026-11-11T00:00:00Z", "ops@example.com"); err != nil || !created {
+		t.Fatalf("hold: %v %v", created, err)
+	}
+	if ok, err := aliasPassReportingComplete(ctx, store, reg, &aliasClaimCache, boxAssetAuthority, "", false); err != nil || !ok {
+		t.Fatalf("setup pass: complete=%v err=%v", ok, err)
+	}
+	// blog's route and bdq's exact claim on its derived-shape name arrive
+	// after the setup pass, so no derived row of it exists yet.
+	route("blog")
+	putStartupClaim(t, store, domains.Claim{Host: "blog.harbour.apps.test", Account: "bdq", App: "blog", Route: "blog.bdq.apps.test"})
+	unread := nsGetFailStore{store, domains.ClaimKey(domains.NamespaceHost("harbour", "apps.test"))}
+	if ok, err := aliasPassReportingComplete(ctx, unread, reg, &aliasClaimCache, boxAssetAuthority, "", false); err != nil || ok {
+		t.Fatalf("unread pass: complete=%v err=%v; want incomplete, no error", ok, err)
+	}
+	var lastBody []byte
+	if err := edgesFilePass(ctx, store, reg, edgesFile{Box: "annie"}, "1.2.3.4", &lastBody); err != nil {
+		t.Fatal(err)
+	}
+	body, _, err := store.Get(ctx, "control/edges/annie.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f struct {
+		Hosts map[string]struct {
+			Alias      bool   `json:"alias"`
+			TargetHost string `json:"target_host"`
+		} `json:"hosts"`
+	}
+	if err := json.Unmarshal(body, &f); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"shop", "blog"} {
+		if h, ok := f.Hosts[p+".harbour.apps.test"]; !ok || !h.Alias || h.TargetHost != p+".bdq.apps.test" {
+			t.Errorf("%s.harbour.apps.test = %+v (published %v); want an alias of %s.bdq.apps.test", p, h, ok, p)
+		}
+	}
+}

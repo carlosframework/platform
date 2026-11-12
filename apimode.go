@@ -3387,14 +3387,20 @@ func (s *apiSession) instancesEnable(ctx context.Context, a apiAcct, app string,
 type apiInstanceRecord struct {
 	// Restore is true when the create door accepted the request as a restore
 	// (#658); false from an older console that ignored the field.
-	Restore   bool   `json:"restore"`
-	Host      string `json:"host"`
-	Slug      string `json:"slug"`
-	Pool      string `json:"pool"`
-	Region    string `json:"region"`
-	Channel   string `json:"channel"`
-	CreatedAt string `json:"created_at"`
-	CreatedBy string `json:"created_by"`
+	Restore bool   `json:"restore"`
+	Host    string `json:"host"`
+	// PublicHost is the host as the platform shows it: the name host
+	// (<app>.<name>.<apps-domain>) where the account has a subdomain
+	// (account subdomains spec §4.8). The console omits it when it would be
+	// Host. Host stays the identity every match, door and probe uses;
+	// PublicHost is only ever printed (shown).
+	PublicHost string `json:"public_host,omitempty"`
+	Slug       string `json:"slug"`
+	Pool       string `json:"pool"`
+	Region     string `json:"region"`
+	Channel    string `json:"channel"`
+	CreatedAt  string `json:"created_at"`
+	CreatedBy  string `json:"created_by"`
 	// Kind is the record's route class ("instance" | "service" | "static";
 	// empty means instance — provision.Record's own contract). The wire has
 	// carried it since the route-records design (the list embeds the whole
@@ -4002,13 +4008,31 @@ func (s *apiSession) instanceGatePass(ctx context.Context, a apiAcct, app, host 
 	return (&http.Cookie{Name: pass.Name, Value: pass.Value}).String(), nil
 }
 
+// shown is the record's host as printed: PublicHost, or Host.
+func (r apiInstanceRecord) shown() string {
+	if r.PublicHost != "" {
+		return r.PublicHost
+	}
+	return r.Host
+}
+
+// shown is the route's host as printed: PublicHost, or Host.
+func (r apiRouteRow) shown() string {
+	if r.PublicHost != "" {
+		return r.PublicHost
+	}
+	return r.Host
+}
+
 // apiRouteRow is one row of the console's routes answer
 // (internal/console/apiroutes.go). Every field is additive on the wire: a
 // console that predates one sends nothing and it decodes as the zero
 // value, which is why an empty Environment must be printed as "takes the
 // app default" rather than as a binding this client failed to read.
 type apiRouteRow struct {
-	Host        string `json:"host"`
+	Host string `json:"host"`
+	// PublicHost is as apiInstanceRecord's: printed, never matched.
+	PublicHost  string `json:"public_host,omitempty"`
 	Kind        string `json:"kind"`
 	Upstream    string `json:"upstream"`
 	App         string `json:"app"`

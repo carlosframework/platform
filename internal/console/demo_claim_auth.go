@@ -499,7 +499,8 @@ func (s *Server) demoClaimLink(w http.ResponseWriter, r *http.Request, link stri
 func (s *Server) demoClaimStatusReply(w http.ResponseWriter, r *http.Request, op claimOp) {
 	switch op.Phase {
 	case "done":
-		demoClaimReply(w, 200, map[string]any{"state": "claimed", "accountId": op.Target.Sqid, "app": op.Target.App, "url": "https://" + op.Target.Host, "next": "cli_login"})
+		// The URL as the platform shows it (canonical.go).
+		demoClaimReply(w, 200, map[string]any{"state": "claimed", "accountId": op.Target.Sqid, "app": op.Target.App, "url": "https://" + s.canon(r.Context()).host(op.Target.Host), "next": "cli_login"})
 	case "aborted":
 		demoClaimReply(w, 200, map[string]any{"state": "aborted"})
 	default:

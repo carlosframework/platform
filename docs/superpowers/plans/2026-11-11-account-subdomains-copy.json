@@ -1,0 +1,199 @@
+{
+  "approved_by": "Luna copy pass (gpt-5.6-luna), delegated under Paul's standing rule of 2026-10-25 for plan UI/CLI copy; Opus applied it, declining the subdomain-to-name renames and the host-claims rename",
+  "approved_on": "2026-11-11",
+  "brief": "copy-review/LUNA-BRIEF.md",
+  "result": "copy-review/LUNA-RESULT.md",
+  "note": "File is where Task 6/7 put each string; the implementer may move a string and must update File with it.",
+  "Entries": [
+    {
+      "ID": "cli.subdomain.short",
+      "File": "accounts_subdomain_copy.go",
+      "Text": "give an account a readable name in its app addresses"
+    },
+    {
+      "ID": "cli.subdomain.set.short",
+      "File": "accounts_subdomain_copy.go",
+      "Text": "give the account a subdomain"
+    },
+    {
+      "ID": "cli.subdomain.remove.short",
+      "File": "accounts_subdomain_copy.go",
+      "Text": "take the account's subdomain away"
+    },
+    {
+      "ID": "cli.subdomain.show.short",
+      "File": "accounts_subdomain_copy.go",
+      "Text": "show the account's subdomain"
+    },
+    {
+      "ID": "cli.subdomain.inventory.short",
+      "File": "accounts_subdomain_copy.go",
+      "Text": "list unused labels under the apps domain"
+    },
+    {
+      "ID": "cli.subdomain.flag.account",
+      "File": "accounts_subdomain_copy.go",
+      "Text": "account sqid to change or show"
+    },
+    {
+      "ID": "cli.subdomain.set.done",
+      "File": "accounts_subdomain_copy.go",
+      "Text": "account %s has the subdomain %s. its apps answer at <app>.%s, and at their old addresses too"
+    },
+    {
+      "ID": "cli.subdomain.set.serving",
+      "File": "accounts_subdomain_copy.go",
+      "Text": "checked: %s answers over https"
+    },
+    {
+      "ID": "cli.subdomain.set.issuing",
+      "File": "accounts_subdomain_copy.go",
+      "Text": "the certificate for *.%s is still being issued. addresses under it should work in a minute or two"
+    },
+    {
+      "ID": "cli.subdomain.remove.done",
+      "File": "accounts_subdomain_copy.go",
+      "Text": "account %s no longer has a subdomain. its apps answer only at their %s addresses"
+    },
+    {
+      "ID": "cli.subdomain.show.none",
+      "File": "accounts_subdomain_copy.go",
+      "Text": "account %s has no subdomain"
+    },
+    {
+      "ID": "cli.subdomain.show.name",
+      "File": "accounts_subdomain_copy.go",
+      "Text": "account %s has the subdomain %s"
+    },
+    {
+      "ID": "cli.subdomain.show.foreign",
+      "File": "accounts_subdomain_copy.go",
+      "Text": "these hosts under it belong to other accounts:"
+    },
+    {
+      "ID": "cli.subdomain.inventory.heading",
+      "File": "accounts_subdomain_copy.go",
+      "Text": "unused labels under %s. give one to an account to add hosts under it:"
+    },
+    {
+      "ID": "cli.subdomain.inventory.empty",
+      "File": "accounts_subdomain_copy.go",
+      "Text": "every label under %s is an account sqid or an assigned subdomain"
+    },
+    {
+      "ID": "refuse.shape",
+      "File": "internal/console/subdomain_copy.go",
+      "Text": "%q cannot be a subdomain. use lowercase letters, digits and hyphens, up to 63 characters, and do not start or end with a hyphen"
+    },
+    {
+      "ID": "refuse.sqid_shaped",
+      "File": "internal/console/subdomain_copy.go",
+      "Text": "%q could be another account's own label later. pick a name with 7 or more letters, or with i, l, o, a digit or a hyphen in it"
+    },
+    {
+      "ID": "refuse.reserved",
+      "File": "internal/console/subdomain_copy.go",
+      "Text": "%q is kept for the platform. pick another name"
+    },
+    {
+      "ID": "refuse.held",
+      "File": "internal/console/subdomain_copy.go",
+      "Text": "%q is taken. pick another name"
+    },
+    {
+      "ID": "refuse.infrastructure",
+      "File": "internal/console/subdomain_copy.go",
+      "Text": "%q would conflict with an address this deployment uses. pick another name"
+    },
+    {
+      "ID": "refuse.occupied",
+      "File": "internal/console/subdomain_copy.go",
+      "Text": "other accounts already have hosts under %s:"
+    },
+    {
+      "ID": "refuse.has_one",
+      "File": "internal/console/subdomain_copy.go",
+      "Text": "account %s already has the subdomain %s. remove it first to change it"
+    },
+    {
+      "ID": "refuse.unreadable",
+      "File": "internal/console/subdomain_copy.go",
+      "Text": "could not check which accounts hold names under %s. nothing changed. try again"
+    },
+    {
+      "ID": "refuse.rolled_back",
+      "File": "internal/console/subdomain_copy.go",
+      "Text": "something else appeared under %s while it was being set. the subdomain was not set:"
+    },
+    {
+      "ID": "refuse.rollback_failed",
+      "File": "internal/console/subdomain_copy.go",
+      "Text": "could not undo the change, so %s is still held by account %s. run `carlos accounts subdomain remove --account %s`"
+    },
+    {
+      "ID": "refuse.remove_blocked",
+      "File": "internal/console/subdomain_copy.go",
+      "Text": "account %s still has hosts under %s. detach them first:"
+    },
+    {
+      "ID": "refuse.not_operator",
+      "File": "internal/console/subdomain_copy.go",
+      "Text": "only a platform operator can change subdomains"
+    },
+    {
+      "ID": "refuse.host_claims",
+      "File": "internal/console/subdomain_copy.go",
+      "Text": "subdomains cannot be changed while host claims are on"
+    },
+    {
+      "ID": "refuse.create.unassigned",
+      "File": "internal/console/subdomain_copy.go",
+      "Text": "nothing can be added under %s until an account has that subdomain. ask a platform operator to assign it to this account"
+    },
+    {
+      "ID": "refuse.create.other_account",
+      "File": "internal/console/subdomain_copy.go",
+      "Text": "%s belongs to another account"
+    },
+    {
+      "ID": "refuse.create.unreadable",
+      "File": "internal/console/subdomain_copy.go",
+      "Text": "could not check which account holds %s. try again"
+    },
+    {
+      "ID": "console.settings.subdomain.label",
+      "File": "internal/console/templates/account_settings.html",
+      "Text": "Subdomain"
+    },
+    {
+      "ID": "console.settings.subdomain.none",
+      "File": "internal/console/templates/account_settings.html",
+      "Text": "None"
+    },
+    {
+      "ID": "console.app.sqid_url.label",
+      "File": "internal/console/subdomain_copy.go",
+      "Text": "Permanent address"
+    },
+    {
+      "ID": "refuse.create.unassignable",
+      "File": "internal/console/subdomain_copy.go",
+      "Text": "nothing can be added under %s. use an address under the account's own label, or a custom domain"
+    },
+    {
+      "ID": "cli.subdomain.needs_console",
+      "File": "accounts_subdomain_copy.go",
+      "Text": "carlos accounts subdomain works through a console, and this shell is in direct bucket mode\n(CARLOS_DEPLOYMENT_BUCKET/CARLOS_DEPLOYMENT_DIR is set). subdomains are kept by the console.\nunset the store env and run: carlos auth login --console <url>"
+    },
+    {
+      "ID": "cli.subdomain.not_found",
+      "File": "accounts_subdomain_copy.go",
+      "Text": "no account %s. check the sqid with carlos accounts list"
+    },
+    {
+      "ID": "refuse.retired_cooldown",
+      "File": "internal/console/subdomain_copy.go",
+      "Text": "%q was removed from another account less than an hour ago. it becomes available to another account at %s"
+    }
+  ]
+}

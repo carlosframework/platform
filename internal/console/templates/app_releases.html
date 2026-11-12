@@ -162,7 +162,7 @@ add more.</p>
     {{else}}
     <td><code>{{.Version}}</code></td>
     <td><span title="{{fmtTime .PromotedAt}}">{{ago .PromotedAt}}</span></td>
-    <td>{{if .Hosts}}{{range .Hosts}}<a href="https://{{.}}">{{.}}</a> {{end}}{{else}}no host yet{{end}}</td>
+    <td>{{if .Hosts}}{{range .ShownHosts}}<a href="https://{{.}}">{{.}}</a> {{end}}{{else}}no host yet{{end}}</td>
     {{end}}
     <td>{{if $.CanPromote}}
       <form method="post" action="{{$.Base}}/apps/{{$.Detail.App}}/canary/retire">

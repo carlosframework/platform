@@ -94,7 +94,7 @@ func TestFlaggedDomainCapabilitiesRefuseBeforeBucketRead(t *testing.T) {
 	s := &Server{cfg: Config{HostClaim: true}}
 	w := httptest.NewRecorder()
 	yes := true
-	if s.setDomainCapabilities(w, httptest.NewRequest("POST", "/", nil), context.Background(), nil, "site", Principal{}, "alias.example.com", &yes, nil) {
+	if s.setDomainCapabilities(w, httptest.NewRequest("POST", "/", nil), context.Background(), namespaceView{}, nil, "site", Principal{}, "alias.example.com", &yes, nil) {
 		t.Fatal("capability mutation admitted")
 	}
 	if w.Code != http.StatusConflict {

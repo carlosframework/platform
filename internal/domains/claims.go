@@ -93,6 +93,38 @@ type Claim struct {
 	// a hostname (NormalizeAliasHost), so an older console cannot rewrite or
 	// detach it either. Declared here for the round-trip reason above.
 	Instances bool `json:"instances,omitempty"`
+	// AccountNamespace marks an account namespace claim (account subdomains,
+	// spec 2026-11-11 §4.1): Host is "*.<name>.<apps-domain>"
+	// (NamespaceHost), Account is the sqid the name stands for, and nothing
+	// else is set (no App, Route, Wildcard, Catchall, Paths, Instances or
+	// Placements). The bucket key is the uniqueness gate, as for the
+	// instance catch-all: one account per name, and a namespace and an
+	// instance catch-all on the same parent cannot coexist.
+	//
+	// Additive and inert on a binary that predates it: such a binary decodes
+	// a claim with no Route, no Instances and no Wildcard, the shape every
+	// pass already skips. No attach door accepts a "*" (NormalizeAliasHost),
+	// so no ordinary door can write, rewrite or detach one. Declared here for
+	// the round-trip reason above.
+	AccountNamespace bool `json:"account_namespace,omitempty"`
+	// RetiredAt marks a retired account namespace claim (spec 2026-11-11
+	// §4.3, rev 4): when its account removed the name (RFC 3339, UTC). The
+	// claim stays at its key so the name cannot pass to another account
+	// before NamespaceCooldown has run; no box derives anything from it
+	// (AccountNamespaces skips it). Only the namespace writers in
+	// namespace.go set or clear it, and only on an AccountNamespace claim.
+	// Declared here for the round-trip reason above.
+	RetiredAt string `json:"retired_at,omitempty"`
+	// Revision is a namespace write's own identity: 128 random bits, hex,
+	// fresh on every write of an AccountNamespace claim (namespace.go:
+	// AttachAccountNamespace and putNamespace, the only two). A store's
+	// ETag is a hash of the body, so without it two writes of the same
+	// account, operator and second would have the same bytes and the same
+	// ETag, and an undo conditioned on the earlier write's ETag would land
+	// on the later one. Nothing reads it. Additive: an older binary drops
+	// it on decode and never writes a namespace claim. Declared here for
+	// the round-trip reason above.
+	Revision string `json:"revision,omitempty"`
 	// Placements makes this a regional claim (#447): the hostname is served
 	// in each listed region by that region's bound host, never backhauled.
 	// Only SetClaimPlacements writes it, and only on a schema-2 claim, which

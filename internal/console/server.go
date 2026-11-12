@@ -1556,6 +1556,20 @@ type Server struct {
 	// regionalFloorHooks are test seams around regionalFloorPublish's
 	// critical section; nil in production.
 	regionalFloorHooks regionalFloorHooks
+	// subdomainMu serializes this console's subdomain door writes
+	// (apisubdomain.go), each from its first read to its re-read and any
+	// rollback, so two operators' sets on one console do not interleave.
+	// It is not the guard against another writer (the bucket key is, and
+	// the re-read): consoles do not share it. The zero value is ready.
+	subdomainMu sync.Mutex
+	// subdomainNow is the subdomain door's clock (subdomainClock): when a
+	// remove retires a name and when its cooldown ends. nil means
+	// time.Now; tests set it, nothing in production does.
+	subdomainNow func() time.Time
+	// displayNamespaces is the short memo of the namespace view that
+	// display reads share (displayNamespaceView, canonical.go). Doors and
+	// the assignment walk never read it.
+	displayNamespaces displayNamespaceMemo
 	// fleetFloorMu is the fleet forward floor's mutex (fleet public routes
 	// spec §9): every system pointer publication holds it from its last
 	// fleet floor judgment to its pointer write (fleetFloorPublish). It is
@@ -2342,10 +2356,16 @@ type page struct {
 	TemporaryApps []appRow
 	AppFilter     string
 	AppListCopy   appListCopy
-	Detail        *AppView      // /a/{sqid}/apps/{app}
-	Versions      []VersionView // app page: shipped releases, newest first
-	Tags          []release.Tag // releases tab: every tag this app has cut, changelog and all
-	RetentionKeep int           // releases tab: >0 when an ambient retention policy is set (spec 2026-08-10-releases-retention-design.md §7)
+	// AccountSubdomain is the account's subdomain on the settings page
+	// ("" for none), read-only (account subdomains spec §4.8);
+	// AccountSubdomainKnown is false when that could not be told, and the
+	// page then leaves the cell out rather than say "None".
+	AccountSubdomain      string
+	AccountSubdomainKnown bool
+	Detail                *AppView      // /a/{sqid}/apps/{app}
+	Versions              []VersionView // app page: shipped releases, newest first
+	Tags                  []release.Tag // releases tab: every tag this app has cut, changelog and all
+	RetentionKeep         int           // releases tab: >0 when an ambient retention policy is set (spec 2026-08-10-releases-retention-design.md §7)
 	// VersionsPageNum is the Releases tab's page of Versions (1-based), and
 	// VersionsMore reports an older page after it.
 	VersionsPageNum int
@@ -4181,6 +4201,7 @@ func (s *Server) handleAccountSettings(w http.ResponseWriter, r *http.Request) {
 	// The analytics switch is the OTHER half of that same resolved object —
 	// one settings file, one read — under the name its own section uses.
 	p.AnalyticsSetting, p.AnalyticsUnread = p.ErrLevelSetting, p.ErrLevelUnread
+	s.accountSubdomainPane(r.Context(), &p, acct)
 	s.render(w, http.StatusOK, "account_settings", p)
 }
 
@@ -6597,7 +6618,9 @@ func (s *Server) handleNewCanary(w http.ResponseWriter, r *http.Request) {
 	// so a registry hiccup just falls back to the generic "attach one" copy
 	// rather than failing the create that already succeeded.
 	if hosts, _ := s.channelHosts(ctx, acct.Sqid, app, channel); len(hosts) > 0 {
-		back("ok", "Created canary "+name+" — live at https://"+hosts[0]+" serving "+version+" (test versions have no safety delay).")
+		// Shown as the platform shows it: the name host where the account
+		// has a subdomain and a box derives it for this route (canonical.go).
+		back("ok", "Created canary "+name+" — live at https://"+s.channelFlashHost(ctx, s.canon(ctx), acct.Sqid, app, hosts[0])+" serving "+version+" (test versions have no safety delay).")
 		return
 	}
 	domain, absent := s.instanceDomainFor(ctx, acct.Sqid, app)
@@ -6860,7 +6883,9 @@ func summarize(v AppView, acct string) appRow {
 		}
 	}
 	deployment := observedDeployment(v.Routes, acct)
-	row := appRow{App: v.App, URL: apexHost(mine), Deployment: deployment}
+	// The apex is picked among the hosts as they are (a custom domain keeps
+	// its precedence) and then shown as the platform shows it (canonical.go).
+	row := appRow{App: v.App, URL: shownRouteHost(mine, apexHost(mine)), Deployment: deployment}
 	attention, unknown := false, false
 	for _, rt := range mine {
 		if !rt.Platform && rt.Status == "failed" {

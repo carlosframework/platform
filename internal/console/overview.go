@@ -278,13 +278,17 @@ func domainNeedsAttention(d DomainView) bool {
 // its readings from the shared sweep. The join key is the host — the one name
 // owners have for an instance.
 type InstanceRow struct {
-	Host      string
-	Channel   string
-	Version   string // what the route reports it is running, "" unknown
-	Kind      string
-	Status    string // registry status; "" means ready
-	Hibernate bool
-	Metrics   InstanceMetrics // zero-valued (Reporting false) when unswept
+	Host string
+	// PublicHost is Host as the platform shows it (canonical.go): the name
+	// host where the account has a subdomain. Links to the app use it; the
+	// detail path, logs and form actions keep Host.
+	PublicHost string
+	Channel    string
+	Version    string // what the route reports it is running, "" unknown
+	Kind       string
+	Status     string // registry status; "" means ready
+	Hibernate  bool
+	Metrics    InstanceMetrics // zero-valued (Reporting false) when unswept
 
 	// HealthWord is the Status enum + hibernate + reporting folded into one
 	// plain word — the column's whole job.
@@ -294,6 +298,19 @@ type InstanceRow struct {
 	// "" with none (region labels spec §3).
 	Region string
 	Moving string
+}
+
+// ShownHost is the host the Running tab and the instance page show and
+// link to.
+func (r InstanceRow) ShownHost() string { return shownHost(r.Host, r.PublicHost) }
+
+// Permanent is the sqid host when the page shows a name host in its place,
+// else "": the instance page's permanent address.
+func (r InstanceRow) Permanent() string {
+	if r.ShownHost() != r.Host {
+		return r.Host
+	}
+	return ""
 }
 
 // assembleInstanceRows joins the app's routes with the sweep's readings, in
@@ -321,6 +338,7 @@ func assembleInstanceRows(view *AppView, acct *Account, metrics []InstanceMetric
 		}
 		rows = append(rows, InstanceRow{
 			Host:        rt.Host,
+			PublicHost:  rt.PublicHost,
 			Channel:     rt.Channel,
 			Version:     rt.Version,
 			Kind:        rt.Kind,

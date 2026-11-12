@@ -246,8 +246,12 @@ func (s *Server) planLock(acct *Account) func() {
 // free plan may not attach: an open host outside the deployment's apps
 // domain. The account's own <sqid>.<apps-domain> addresses and the
 // operator's platform zones are not custom domains.
+//
+// The zero namespace view (sqids and config only): every host under the
+// apps domain is not a custom domain whatever its label, so held names
+// cannot change the answer.
 func (s *Server) customDomain(host, account string) bool {
-	if s.domainHostPolicy(host, account) != hostOpen {
+	if s.domainHostPolicy(namespaceView{}, host, account) != hostOpen {
 		return false
 	}
 	if domain := strings.ToLower(strings.TrimSpace(s.cfg.AppsDomain)); domain != "" && strings.HasSuffix(host, "."+domain) {

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"sort"
 	"time"
 
@@ -321,6 +322,14 @@ func (s *Server) handleAppInstance(w http.ResponseWriter, r *http.Request) {
 			}
 			sort.Strings(detail.Aliases)
 		}
+	}
+	// The aliases are listed as they are, not through canonicalHostIn: a
+	// box derives name hosts for routes, never for alias rows, so a name
+	// form of an alias would be an address nothing serves. The one alias
+	// left out is this host's own derived name alias, when the account has
+	// a subdomain: it is the page's heading already (canonical.go).
+	if shown := detail.Row.ShownHost(); shown != host {
+		detail.Aliases = slices.DeleteFunc(detail.Aliases, func(a string) bool { return a == shown })
 	}
 	// The record's own account and app key the read, so a remote row
 	// (another box, often another region) is answered from its record too.

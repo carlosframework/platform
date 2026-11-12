@@ -106,7 +106,7 @@ type attachResult struct {
 // a route, static otherwise) and the channel is the one the host's own
 // existing route follows, or failing that the app's sole shipped channel.
 func (s *Server) attachDomain(ctx context.Context, acct *Account, app, host, kindFlag, channelFlag, principal string, messages ...string) (attachResult, *doorRefusal) {
-	return s.attachDomainAs(ctx, acct, app, host, kindFlag, channelFlag, principal, false, messages...)
+	return s.attachDomainAs(ctx, nil, acct, app, host, kindFlag, channelFlag, principal, false, messages...)
 }
 
 // attachDomainAs is attachDomain with the platform door (#209) named.
@@ -114,7 +114,12 @@ func (s *Server) attachDomain(ctx context.Context, acct *Account, app, host, kin
 // CALLER has already established that principal is a platform operator
 // (handleAPIDomainAttach refuses the flag otherwise). The browser form never
 // passes it.
-func (s *Server) attachDomainAs(ctx context.Context, acct *Account, app, host, kindFlag, channelFlag, principal string, platform bool, messages ...string) (attachResult, *doorRefusal) {
+//
+// view is the request's namespace view (account subdomains §4.5) when the
+// calling door has already loaded it for this host (the CLI API door, which
+// refused a failed load itself), or nil to load it here, once, after the
+// hostname is normalized.
+func (s *Server) attachDomainAs(ctx context.Context, view *namespaceView, acct *Account, app, host, kindFlag, channelFlag, principal string, platform bool, messages ...string) (attachResult, *doorRefusal) {
 	message := ""
 	if len(messages) != 0 {
 		message = messages[0]
@@ -143,10 +148,36 @@ func (s *Server) attachDomainAs(ctx context.Context, acct *Account, app, host, k
 	if err := s.demoRecordReservation(ctx, provision.Record{Host: host}); err != nil {
 		return attachResult{}, &doorRefusal{Status: http.StatusConflict, Msg: demoCopy["DEMO-POLICY"]}
 	}
-	if policy := s.domainHostPolicy(host, acct.Sqid); policy == hostReserved || (policy == hostPlatform && !platform) {
+	// The namespace view (account subdomains §4.5): read once, and only for
+	// a host under the apps domain. A listing that fails, or a label whose
+	// namespace claim did not read, refuses here, retryably.
+	var v namespaceView
+	if view != nil {
+		v = *view
+	} else {
+		var ref *doorRefusal
+		if v, ref = s.doorNamespaces(ctx, host); ref != nil {
+			return attachResult{}, ref
+		}
+	}
+	if policy := s.domainHostPolicy(v, host, acct.Sqid); policy == hostReserved || (policy == hostPlatform && !platform) {
 		return attachResult{}, &doorRefusal{Status: http.StatusUnprocessableEntity,
 			Msg: "that hostname is platform-managed"}
 	}
+	// Choice B (account subdomains §4.2): a new host under a label that is
+	// not this account's sqid or name is refused, the platform door
+	// included. A claim the account already holds at host is a re-attach,
+	// not a create, and passes, unless the attach would verify a pending
+	// claim that serves names below host. Decided from the label and the
+	// account's own claim only, so the answer is the same whoever else
+	// holds host. When the decision read that claim, the claim write below
+	// is pinned to it (withClaimPin): it refuses if the claim has gone or
+	// changed, and never creates in its place.
+	pin, ref := s.attachCreateRefusal(ctx, v, host, acct.Sqid, false)
+	if ref != nil {
+		return attachResult{}, ref
+	}
+	ctx = withClaimPin(ctx, pin)
 	// Plans 3a: custom domains need a plan that includes them.
 	if ref := s.customDomainRefusal(acct, host); ref != nil {
 		return attachResult{}, ref
@@ -176,7 +207,7 @@ func (s *Server) attachDomainAs(ctx context.Context, acct *Account, app, host, k
 	// lookup, made only when the answer can change what is written (see
 	// domains.AttachClaimProven), so a re-attach of a verified claim costs no
 	// DNS round trip.
-	prove := s.domainProver(ctx, host, acct.Sqid)
+	prove := s.domainProver(ctx, v, host, acct.Sqid)
 	verify := s.domainChallenge(host, acct.Sqid)
 
 	// --- alias attach: the app already has a route to serve from ---------
@@ -205,7 +236,7 @@ func (s *Server) attachDomainAs(ctx context.Context, acct *Account, app, host, k
 	if s.directAppsDomainHost(host) {
 		return attachResult{}, &doorRefusal{Status: http.StatusUnprocessableEntity, Msg: hostUnavailableMsg}
 	}
-	if s.firstRouteOutsideNamespace(host, acct.Sqid) {
+	if s.firstRouteOutsideNamespace(v, host, acct.Sqid) {
 		return attachResult{}, &doorRefusal{Status: http.StatusUnprocessableEntity,
 			Msg: "that hostname is platform-managed"}
 	}
@@ -244,7 +275,14 @@ func (s *Server) attachDomainAs(ctx context.Context, acct *Account, app, host, k
 		}
 	}
 	if s.cfg.HostClaim {
-		return s.attachClaimFirstRoute(ctx, acct, app, host, channel, principal)
+		// The host-claim first route writes through the claim mutation
+		// boundary, which cannot carry the revision a namespace exemption
+		// was decided on, so a first route that rests on one is refused
+		// as the create it would be. (Host claims are shelved.)
+		if pin != nil && pin.present {
+			return attachResult{}, pin.gone
+		}
+		return s.attachClaimFirstRoute(ctx, v, acct, app, host, channel, principal)
 	}
 	if lifetimesUnit(ctx) {
 		return s.attachFirstRouteWithLifetime(ctx, acct, app, host, channel, principal, message, claim, prove, verify)
@@ -372,7 +410,10 @@ func (s *Server) detachDomain(ctx context.Context, acct *Account, app, host, pri
 	// nothing about who holds it. Reserved names are left alone: nobody can
 	// claim one now, and a member holding one from before it was reserved
 	// must still be able to let it go.
-	if s.domainHostPolicy(host, acct.Sqid) == hostPlatform && !s.platformOperator(principal) {
+	// The zero namespace view (sqids and config only): detach creates
+	// nothing, and must work whatever the namespace listing does, so it
+	// keeps the answer it gave before names existed.
+	if s.domainHostPolicy(namespaceView{}, host, acct.Sqid) == hostPlatform && !s.platformOperator(principal) {
 		return &doorRefusal{Status: http.StatusForbidden, Msg: platformOperatorMsg}
 	}
 	if lifetimesUnit(ctx) {
@@ -774,6 +815,11 @@ func (s *Server) rollbackAttachLocked(ctx context.Context, acct *Account, app, h
 // the same bytes the CLI API door answers, so the two doors cannot be
 // diffed against each other to learn anything either one refuses to say.
 func claimRefusal(host string, err error) *doorRefusal {
+	// A claim write pinned to the revision a namespace decision read
+	// (withClaimPin), refused because the claim has gone or changed since.
+	if pe := (*claimPinError)(nil); errors.As(err, &pe) {
+		return pe.ref
+	}
 	if msg, ok := claimAliasRefusal(err); ok {
 		return &doorRefusal{Status: http.StatusConflict, Msg: msg}
 	}

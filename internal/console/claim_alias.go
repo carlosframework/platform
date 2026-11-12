@@ -34,11 +34,17 @@ import (
 // a catch-all on for this write to race, and taking regionalMu inside the
 // alias registration's lifecycle would order an app mutation before it,
 // the reverse of the catch-all doors.
+//
+// The claim key is read and written through claimStoreFor: pinned, when the
+// request's namespace decision rested on the claim it read (account
+// subdomains §4.2), to that revision, so the write refuses rather than
+// creates or converges over a claim that has gone or changed since.
 func (s *Server) attachDomainClaim(ctx context.Context, acct *Account, app string, incoming domains.Claim, now time.Time, prove func() bool) (bool, bool, bool, error) {
+	store := s.claimStoreFor(ctx, incoming.Host)
 	if !s.cfg.HostClaim {
 		s.regionalMu.Lock()
 		defer s.regionalMu.Unlock()
-		return domains.AttachClaimProven(ctx, s.cfg.Releases, incoming, now, prove)
+		return domains.AttachClaimProven(ctx, store, incoming, now, prove)
 	}
 	a := s.cfg.ClaimAuthority
 	if a == nil || a.Control == nil || incoming.Route == "" {
@@ -94,7 +100,7 @@ func (s *Server) attachDomainClaim(ctx context.Context, acct *Account, app strin
 		return false, false, false, err
 	}
 	key := domains.ClaimKey(incoming.Host)
-	raw, etag, err := s.cfg.Releases.Get(ctx, key)
+	raw, etag, err := store.Get(ctx, key)
 	absent := errors.Is(err, os.ErrNotExist)
 	if err != nil && !absent {
 		return false, false, false, err
@@ -137,7 +143,7 @@ func (s *Server) attachDomainClaim(ctx context.Context, acct *Account, app strin
 	incoming.RecordIncarnation = target.Claim.Holder.Incarnation
 	incoming.OwnershipState = "owned"
 	effects := claimStoreEffects{Runner: start.Runner(time.Now), OperationID: id}
-	guarded := claimAliasStore{data: s.cfg.Releases, key: key, etag: etag, acquisition: acquisition, incarnation: incoming.RecordIncarnation, account: acct.Sqid, app: app, effects: effects}
+	guarded := claimAliasStore{data: store, key: key, etag: etag, acquisition: acquisition, incarnation: incoming.RecordIncarnation, account: acct.Sqid, app: app, effects: effects}
 	return domains.AttachClaimProven(ctx, guarded, incoming, now, prove)
 }
 

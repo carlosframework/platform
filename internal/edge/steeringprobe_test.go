@@ -163,7 +163,7 @@ func TestSteeringArmsTheAppsDomainWildcardParent(t *testing.T) {
 	if len(w.staticDomains) != 0 {
 		t.Fatalf("unsteered staticDomains = %v, want none (the apps domain must not become a parent)", w.staticDomains)
 	}
-	if got := parentsFor(w.staticDomains, w.appsDomain, nil); len(got) != 0 {
+	if got := parentsFor(w.staticDomains, w.appsDomain, nil, nil); len(got) != 0 {
 		t.Fatalf("unsteered parents = %v, want none", got)
 	}
 
@@ -179,7 +179,7 @@ func TestSteeringArmsTheAppsDomainWildcardParent(t *testing.T) {
 		t.Fatalf("steered staticDomains = %v, want [oncarlos.com]", w.staticDomains)
 	}
 	// The parent has to cover the probe name exactly.
-	w.parents = parentsFor(w.staticDomains, w.appsDomain, nil)
+	w.parents = parentsFor(w.staticDomains, w.appsDomain, nil, nil)
 	cert, _ := selfSignedWildcard(t, "oncarlos.com", time.Now().Add(time.Hour))
 	w.certs["oncarlos.com"] = cert
 	if w.certFor("edge.oncarlos.com") == nil {

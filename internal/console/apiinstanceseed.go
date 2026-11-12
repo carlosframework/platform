@@ -388,7 +388,7 @@ func (s *Server) beginFrom(w http.ResponseWriter, r *http.Request, c seedCreate,
 		jsonError(w, http.StatusBadGateway, failed)
 		return nil
 	}
-	out := recordView(rec)
+	out := s.publicRecordView(ctx, rec)
 	out.RegionFrom = c.regionFrom
 	out.RegionName = s.placeOf(rec.Region, s.candsOrHome(writeCtx)) // never fleet-placed: refused above
 	// The region's label (region labels §4), as every create answer has.

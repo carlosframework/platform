@@ -4,7 +4,7 @@
 {{template "appnav" .}}
 <p><a href="{{.InstanceListURL}}">Running</a></p>
 {{with .InstanceDetail}}
-<h2 class="instance-address">{{.Row.Host}} <a class="instance-open" href="https://{{.Row.Host}}" aria-label="{{$.InstanceCopy.Open}} {{.Row.Host}}">{{icon "external-link"}}</a></h2>
+<h2 class="instance-address">{{.Row.ShownHost}} <a class="instance-open" href="https://{{.Row.ShownHost}}" aria-label="{{$.InstanceCopy.Open}} {{.Row.ShownHost}}">{{icon "external-link"}}</a></h2>
 <p><a href="{{$.Nav}}/apps/{{$.AppName}}/logs?host={{.Row.Host}}">Logs</a></p>
 {{if .Row.Restartable}}<form method="post" action="{{$.Base}}/apps/{{$.AppName}}/instances/{{.Row.Host}}/restart">
   <input type="hidden" name="csrf" value="{{$.CSRF}}">
@@ -23,6 +23,7 @@
   <dt>{{$.InstanceCopy.Target}}</dt><dd>{{if .TargetErr}}Can't tell right now{{else if .TargetVersion}}<code>{{.TargetVersion}}</code>{{else}}—{{end}}</dd>
   <dt>CPU</dt><dd>{{pct .Row.Metrics.CPUFrac}}{{if .Row.Metrics.SparkCPU}}<svg class="cellspark" aria-hidden="true" viewBox="0 0 240 40" preserveAspectRatio="none"><polyline fill="none" stroke="currentColor" points="{{.Row.Metrics.SparkCPU}}"/></svg>{{end}}</dd>
   <dt>Memory</dt><dd>{{bytesOrDash .Row.Metrics.MemBytes}}{{if .Row.Metrics.SparkMem}}<svg class="cellspark" aria-hidden="true" viewBox="0 0 240 40" preserveAspectRatio="none"><polyline fill="none" stroke="currentColor" points="{{.Row.Metrics.SparkMem}}"/></svg>{{end}}</dd>
+  {{with .Row.Permanent}}<dt>{{$.SqidURLLabel}}</dt><dd><a href="https://{{.}}">{{.}}</a></dd>{{end}}
   {{if .Aliases}}<dt>Web addresses</dt><dd>{{range .Aliases}}<div><a href="https://{{.}}">{{.}}</a></div>{{end}}</dd>{{end}}
 </dl>
 {{with .PromoteRetryText}}<p class="small">{{.}}</p>{{end}}

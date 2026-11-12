@@ -397,6 +397,7 @@ Discussion #742.
 | op-economics | operator | `economics bill`<br>`economics backhaul` | `GET /fleet/economics`<br>`/fleet/economics/bill`<br>`/api/economics/bill`<br>`/api/economics/backhaul`<br>`/fleet/economics/scenarios` | The bill and backhaul inputs; the CLI posts to the /api/economics doors. |
 | op-accounts-plan | operator | `accounts plan` | `GET /fleet/economics/accounts`<br>`/fleet/economics/tier` | The console sets the pool tier only. |
 | op-accounts-migrate | operator | `accounts migrate` |  | A one-off migration of an app's objects. |
+| op-accounts-subdomain | operator | `accounts subdomain set`<br>`accounts subdomain remove`<br>`accounts subdomain show`<br>`accounts subdomain inventory` |  | Platform operators only. The account settings page shows the subdomain, read-only. |
 | op-billing | operator | `billing problems`<br>`billing close`<br>`billing house` |  | Billing problems and house accounts. |
 | op-billing-pages | operator |  | `/fleet/billing`<br>`/fleet/billing/accounts`<br>`/fleet/billing/payments`<br>`/fleet/billing/sync`<br>`/fleet/billing/sync/status` | The operator Billing pages: the overview, paying accounts and payments, and their background sync. |
 | op-instance-policy | operator | `apps set [--egress-allow,--size]`<br>`instances set [--size]` |  | Instance policy is set by an operator. |

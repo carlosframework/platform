@@ -46,6 +46,13 @@ import (
 
 // ---- table helpers ----------------------------------------------------------
 
+// claimEnrollShop is a setup that enrolls bab/shop, for a refusal whose door
+// names no app and watches a neutral one.
+func claimEnrollShop(t *testing.T, cx *claimCase) {
+	t.Helper()
+	cx.enroll(t, "bab", "shop")
+}
+
 func claimRead(reason string) claimFixture   { return claimFixture{read: reason} }
 func claimNonApp(reason string) claimFixture { return claimFixture{nonApp: reason} }
 
@@ -1438,6 +1445,26 @@ var claimFixtures = map[string]claimFixture{
 
 	// ---- POST: unauthenticated, signed ----
 	// SES delivery events count against the sending app (mail_sender_counts).
+	// Account subdomains (apisubdomain.go): every method of the door and
+	// the inventory refuses on a host-claim console, after the operator
+	// gate and before any read. The doors name no app; the setup enrolls
+	// bab/shop as the app the refusal must leave alone.
+	"route GET /api/cli/accounts/{account}/subdomain": {refused: &claimRefusalFixture{
+		apps: claimRefs("bab/shop"), setup: claimEnrollShop, do: claimRefusedAPI(http.MethodGet, "/api/cli/accounts/bab/subdomain", ""),
+		status: http.StatusConflict, msg: subdomainRefuseHostClaimsCopy,
+	}},
+	"route POST /api/cli/accounts/{account}/subdomain": {refused: &claimRefusalFixture{
+		apps: claimRefs("bab/shop"), setup: claimEnrollShop, do: claimRefusedAPI(http.MethodPost, "/api/cli/accounts/bab/subdomain", `{"name":"harbour"}`),
+		status: http.StatusConflict, msg: subdomainRefuseHostClaimsCopy,
+	}},
+	"route DELETE /api/cli/accounts/{account}/subdomain": {refused: &claimRefusalFixture{
+		apps: claimRefs("bab/shop"), setup: claimEnrollShop, do: claimRefusedAPI(http.MethodDelete, "/api/cli/accounts/bab/subdomain", ""),
+		status: http.StatusConflict, msg: subdomainRefuseHostClaimsCopy,
+	}},
+	"route GET /api/cli/system/subdomain-inventory": {refused: &claimRefusalFixture{
+		apps: claimRefs("bab/shop"), setup: claimEnrollShop, do: claimRefusedAPI(http.MethodGet, "/api/cli/system/subdomain-inventory", ""),
+		status: http.StatusConflict, msg: subdomainRefuseHostClaimsCopy,
+	}},
 	"route POST /api/cli/fleets/{account}/managed-plan": {refused: &claimRefusalFixture{
 		apps: claimRefs("bab/titogo"), do: claimRefusedAPI(http.MethodPost, "/api/cli/fleets/bab/managed-plan", `{"name":"production","kind":"create","region":"eu-west-1","size":"large","boxes":1}`), status: http.StatusConflict, msg: errManagedHostClaim.Error(),
 	}},

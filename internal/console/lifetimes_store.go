@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/carlosframework/platform/internal/provision"
@@ -195,6 +196,30 @@ func (s *Store) allocationsOrdered(order, where string, args ...any) ([]Allocati
 // PendingAllocations lists the allocations still pending, oldest first.
 func (s *Store) PendingAllocations() ([]Allocation, error) {
 	return s.allocations(`state = ?`, lifetimePending)
+}
+
+// PendingAllocationsUnder lists the pending allocations whose host is
+// suffix or ends in "."+suffix, oldest first (account subdomains §4.2: a
+// console create persists its allocation before its record, and recovery
+// writes the record later without a door, so the walk of what lives under
+// a name must see allocations too). Filtered here rather than with LIKE,
+// whose wildcards a hostname could carry. An empty suffix is refused
+// rather than read as "every host".
+func (s *Store) PendingAllocationsUnder(suffix string) ([]Allocation, error) {
+	if suffix == "" {
+		return nil, errors.New("console: pending allocations under no suffix")
+	}
+	all, err := s.PendingAllocations()
+	if err != nil {
+		return nil, err
+	}
+	var out []Allocation
+	for _, a := range all {
+		if a.Host == suffix || strings.HasSuffix(a.Host, "."+suffix) {
+			out = append(out, a)
+		}
+	}
+	return out, nil
 }
 
 // PendingLifetimesForApp lists the pending allocations of one app.

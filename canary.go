@@ -584,6 +584,10 @@ func runCanaryDeploy(args []string) {
 	// One decision, used twice below: with --region it comes from the
 	// direct read of the canary's own record (codex plan-R5 1).
 	plan := canaryPlanFor(pre, recs, host, channel)
+	// shown is the canary's host as printed: its public host where the
+	// console sent one (account subdomains spec §4.8). host stays what the
+	// watch dials and every door is asked about.
+	public := publicHosts(recs)
 	switch plan {
 	case canaryPlanTaken:
 		log.Fatalf("canary: %s", canaryHostTaken(host, canaryHostChannel(pre, recs, host)))
@@ -593,6 +597,9 @@ func runCanaryDeploy(args []string) {
 			log.Fatalf("canary: create %s: %v", host, cerr)
 		}
 		fmt.Fprintf(stdout, "%s %s\n", pal.ok("canary host"), instanceCreatedLine(rec, environmentSuffix(rec.Environment)))
+		if rec.PublicHost != "" {
+			public[rec.Host] = rec.PublicHost
+		}
 	case canaryPlanRechannel:
 		// set-channel, not `carlos route --channel`: the record is where a
 		// provisioned route's channel lives, and the reconciler reverts the
@@ -602,6 +609,9 @@ func runCanaryDeploy(args []string) {
 			log.Fatalf("canary: move %s onto %s: %v", host, channel, serr)
 		}
 		fmt.Fprintf(stdout, "%s %s (now on %s)\n", pal.ok("canary host"), rec.Host, rec.Channel)
+		if rec.PublicHost != "" {
+			public[rec.Host] = rec.PublicHost
+		}
 	case canaryPlanReady:
 		mutedf(stdout, "canary host %s already follows %s\n", host, channel)
 	}
@@ -649,7 +659,8 @@ func runCanaryDeploy(args []string) {
 	}
 	fmt.Fprintf(stdout, "%s %s to %s\n", pal.ok("promoted"), *ver, channel)
 
-	targets := passGatedTargets(stdout, []watchTarget{{Host: host, Origin: watchOrigin(host)}}, gatedHosts(recs), *ver, channel,
+	shown := shownHost(public, host)
+	targets := passGatedTargets(stdout, []watchTarget{{Host: host, Origin: watchOrigin(host), Display: public[host]}}, gatedHosts(recs), *ver, channel,
 		func(h string) (string, error) { return sess.instanceGatePass(ctx, acct, app2, h) })
 	// Empty only when the host is gated and the console gave no pass, which
 	// passGatedTargets has already said. "canary live at" would be a claim
@@ -658,7 +669,7 @@ func runCanaryDeploy(args []string) {
 		if err = watchVersion(stdout, targets, *ver, *timeout, canaryWatchEvery, nil); err != nil {
 			log.Fatalf("canary: %v", err)
 		}
-		fmt.Fprintf(stdout, "\n%s https://%s\n", pal.ok("canary live at"), host)
+		fmt.Fprintf(stdout, "\n%s https://%s\n", pal.ok("canary live at"), shown)
 	}
 	mutedf(stdout, "promote it onward when you're happy — it costs no rung: carlos promote --app %s %s <channel>\n", app2, *ver)
 }

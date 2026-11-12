@@ -1435,3 +1435,54 @@ func TestStoreDoorManagedReadyKeyMatchesConsole(t *testing.T) {
 		t.Fatal("the door's matcher does not recognise the console's key")
 	}
 }
+
+// TestStoreDoorReturnsOwnNamespaceClaim (account subdomains spec §4.4): a
+// box on a customer fleet reads its own account's namespace claim through
+// the store door, which is all it needs to derive the account's names. The
+// key carries a "*"; the door serves it like any other claim key. Another
+// account's fleet sees the name in the listing and gets the door's 404 for
+// the body, which its alias pass reads as a decision, not a failure.
+func TestStoreDoorReturnsOwnNamespaceClaim(t *testing.T) {
+	const apps = "oncarlos.com"
+	doorFor := func(account string) (*storeDoor, *release.DirStore) {
+		d, store := newTestDoor(t)
+		d.fleetAccount = func(fleet string) (string, bool) {
+			if fleet == testFleet {
+				return account, true
+			}
+			return "", false
+		}
+		return d, store
+	}
+	own, store := doorFor("bdq")
+	if _, created, err := domains.AttachAccountNamespace(context.Background(), store, "harbour", apps, "bdq", "2026-11-11T00:00:00Z", "ops@example.com"); err != nil || !created {
+		t.Fatalf("hold: %v %v", created, err)
+	}
+	key := domains.ClaimKey(domains.NamespaceHost("harbour", apps))
+	w := doorDo(own, "GET", "/store/list?prefix=domains/", "", nil)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"`+key+`"`) {
+		t.Fatalf("listing = %d %s; want %s in it", w.Code, w.Body.String(), key)
+	}
+	w = doorDo(own, "GET", "/store/o/"+key, "", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("own namespace claim = %d %s", w.Code, w.Body.String())
+	}
+	var c domains.Claim
+	if err := json.Unmarshal(w.Body.Bytes(), &c); err != nil {
+		t.Fatal(err)
+	}
+	if !c.AccountNamespace || c.Account != "bdq" || c.Host != domains.NamespaceHost("harbour", apps) || c.CreatedBy != "" {
+		t.Fatalf("own namespace claim body = %s; want bdq's namespace claim without created_by", w.Body.String())
+	}
+	if byName, _ := domains.AccountNamespaces([]domains.Claim{c}, apps); byName["harbour"] != "bdq" {
+		t.Fatalf("the body the door served is not a namespace in force: %v", byName)
+	}
+
+	foreign, _ := doorFor("bcd")
+	foreign.store = store
+	want := doorDo(foreign, "GET", "/store/o/domains/absent.example.com.json", "", nil)
+	got := doorDo(foreign, "GET", "/store/o/"+key, "", nil)
+	if got.Code != http.StatusNotFound || got.Body.String() != want.Body.String() || fmt.Sprint(got.Header()) != fmt.Sprint(want.Header()) {
+		t.Fatalf("bcd's fleet reading bdq's namespace claim = %d %q; want the same 404 an absent claim gets", got.Code, got.Body.String())
+	}
+}

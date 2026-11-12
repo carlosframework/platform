@@ -39,6 +39,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net"
 	"os"
 	"sort"
@@ -84,6 +85,12 @@ type wildcardManager struct {
 	// delegatedSet is refresh()'s snapshot of delegated(), read by
 	// challengeFQDN under mu (issuance runs on run()'s goroutine).
 	delegatedSet map[string]bool
+
+	// names reads the held account subdomains (account subdomains spec
+	// §4.6) as the registry keeps them: name to account sqid. nil = none,
+	// which is every box without an apps domain (newWildcardFromEnv). Like
+	// delegated, a failed read answers the last good set.
+	names func() map[string]string
 
 	// refreshMu serializes refresh() (see there); mu guards the fields.
 	refreshMu sync.Mutex
@@ -200,7 +207,16 @@ var (
 // shared ACME budget (#215). The console refuses such first routes for
 // sqid-shaped labels that are not the attaching account's own; this is the
 // edge's half, for the labels no account could hold.
-func parentsFor(staticAndDelegated []string, appsDomain string, hosts []string) []string {
+//
+// names maps an account sqid to the subdomain it holds (account subdomains
+// spec §4.6). Every sqid parent this derives from a route host also brings
+// <name>.<appsDomain> when names has one for it, so the account gets one
+// *.<name>.<appsDomain> certificate for its derived <app>.<name> hosts. The
+// name rides on the sqid's routes: an account with no app host here has no
+// name parent either, and a name not in the subdomain shape
+// (domains.NormalizeSubdomain) is never a parent. No apps domain, no name
+// parents.
+func parentsFor(staticAndDelegated []string, appsDomain string, hosts []string, names map[string]string) []string {
 	seen := map[string]bool{}
 	var out []string
 	add := func(p string) {
@@ -221,10 +237,31 @@ func parentsFor(staticAndDelegated []string, appsDomain string, hosts []string) 
 			}
 			if labels := strings.Split(rest, "."); len(labels) == 2 && domains.ValidSqid(labels[1]) {
 				add(labels[1] + suffix)
+				if name, ok := domains.NormalizeSubdomain(names[labels[1]]); ok && name == names[labels[1]] {
+					add(name + suffix)
+				}
 			}
 		}
 	}
 	sort.Strings(out)
+	return out
+}
+
+// namesBySqid inverts the registry's held names (name to sqid) into the
+// sqid-to-name map parentsFor takes, skipping a name not in the subdomain
+// shape or an empty sqid. The door leaves an account at most one name;
+// should the table still give one account two, the lexically first wins,
+// as in domains.AccountNamespaces, so every box picks the same one.
+func namesBySqid(byName map[string]string) map[string]string {
+	out := make(map[string]string, len(byName))
+	for name, sqid := range byName {
+		if n, ok := domains.NormalizeSubdomain(name); !ok || n != name || sqid == "" {
+			continue
+		}
+		if cur, ok := out[sqid]; !ok || name < cur {
+			out[sqid] = name
+		}
+	}
 	return out
 }
 
@@ -273,7 +310,14 @@ func (w *wildcardManager) refresh() {
 			delegated = append(delegated, d)
 		}
 	}
-	parents := parentsFor(append(append([]string(nil), w.staticDomains...), delegated...), w.appsDomain, w.hosts())
+	// Held names (account subdomains spec §4.6), read here on every pass
+	// like delegated() above. A box with no apps domain derives none, even
+	// from a table left in its registry.
+	var names map[string]string
+	if w.names != nil && w.appsDomain != "" {
+		names = namesBySqid(w.names())
+	}
+	parents := parentsFor(append(append([]string(nil), w.staticDomains...), delegated...), w.appsDomain, w.hosts(), names)
 	now := time.Now()
 	w.mu.Lock()
 	w.parents = parents
@@ -962,6 +1006,30 @@ func newWildcardFromEnv(e *Edge, cache autocert.Cache) *wildcardManager {
 	// box homes, #300), so a region edge derives the account parents of apps
 	// it only ever backhauls to — and loads their mirrored wildcards.
 	w := newWildcardManager(static, appsDomain, e.deploymentHosts, delegated, zone, cache, dns)
+	// Held account subdomains (account subdomains spec §4.6): the alias pass
+	// writes account_namespaces, its contents move the registry fingerprint,
+	// so the reload hook re-derives the moment a name is held or let go.
+	// Read straight from this edge's own registry handle, as
+	// ListWildcardDomains above. A read error answers the last good names,
+	// for the reason the delegated reader gives. Only under an apps domain:
+	// without one the table may be stale and no name is a parent.
+	if appsDomain != "" {
+		var (
+			namesMu   sync.Mutex
+			lastNames map[string]string
+		)
+		w.names = func() map[string]string {
+			byName, err := e.reg.ListAccountNamespaces()
+			namesMu.Lock()
+			defer namesMu.Unlock()
+			if err != nil {
+				log.Printf("edge: account subdomains read failed: %v; subdomain parents unchanged this pass", err)
+				return maps.Clone(lastNames)
+			}
+			lastNames = byName
+			return maps.Clone(byName)
+		}
+	}
 	// DNS-01 orders are gated on the same election per-host HTTP-01 orders
 	// are (certsync.go): one issuer per deployment, whichever protocol the
 	// name needs. The cache handle is already the publishing one, so the

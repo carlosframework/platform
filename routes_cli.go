@@ -64,8 +64,11 @@ func runRoutes(args []string) {
 			continue
 		}
 		shown++
+		// HOST is the public host where the console sent one (account
+		// subdomains spec §4.8); --match and the path rows below stay on
+		// Host, the identity.
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			r.Host, routeRegionCell(r), dashIfEmpty(r.Kind), dashIfEmpty(r.Upstream), dashIfEmpty(r.Channel),
+			r.shown(), routeRegionCell(r), dashIfEmpty(r.Kind), dashIfEmpty(r.Upstream), dashIfEmpty(r.Channel),
 			// An empty ENVIRONMENT is a real answer — the route takes the
 			// app's default bundle — so it prints as a dash rather than a
 			// blank cell a reader would take for missing data.

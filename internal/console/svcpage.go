@@ -220,6 +220,7 @@ func (s *Server) serviceSettingsPage(w http.ResponseWriter, r *http.Request, add
 		p.HasApps = n > 0
 	}
 	s.servicePane(&p, acct)
+	s.accountSubdomainPane(r.Context(), &p, acct)
 	return p
 }
 

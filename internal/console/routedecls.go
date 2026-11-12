@@ -985,6 +985,14 @@ var routeDecls = []routeDecl{
 	{Pattern: "POST /api/cli/accounts/{account}/store/approve", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIStoreApprove},
 	{Pattern: "GET /api/cli/accounts/{account}/plan", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIAccountPlanGet},
 	{Pattern: "POST /api/cli/accounts/{account}/plan", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIAccountPlanSet},
+	// Account subdomains (apisubdomain.go, spec §4.3): a platform operator,
+	// as a person, sets, shows and removes an account's subdomain, and
+	// lists the hosts under labels no account holds. Closed to every
+	// service credential; the handler admits platformOperator only.
+	{Pattern: "GET /api/cli/accounts/{account}/subdomain", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISubdomainGet},
+	{Pattern: "POST /api/cli/accounts/{account}/subdomain", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISubdomainSet},
+	{Pattern: "DELETE /api/cli/accounts/{account}/subdomain", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISubdomainDelete},
+	{Pattern: "GET /api/cli/system/subdomain-inventory", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPISubdomainInventory},
 	{Pattern: "GET /api/cli/billing/problems", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIBillingProblems},
 	{Pattern: "GET /api/cli/billing/revenue", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIBillingRevenue},
 	{Pattern: "GET /api/cli/billing/payments", Kind: kindCLI, Allow: svcrole.Set{}, Handler: (*Server).handleAPIBillingPayments},

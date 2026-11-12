@@ -85,7 +85,7 @@ func (s *Server) assembleAccountFleet(ctx context.Context, acct *Account) (card 
 
 	// Linked deployments first: their apps are served from a home, not
 	// from the shared fleet, so the placement split below leaves them out.
-	links = s.accountLinks(acct)
+	links = s.accountLinks(ctx, acct)
 	defer func() {
 		if warn == "" {
 			warn = links.Warn

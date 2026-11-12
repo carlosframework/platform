@@ -68,17 +68,17 @@ func TestParentsFor(t *testing.T) {
 		"x.acct3.oncarlos.com",         // nor one with a digit in it
 		"x.ops.oncarlos.com",           // nor "o": not in the sqid alphabet
 	}
-	got := parentsFor([]string{"go.tito.io"}, "oncarlos.com", hosts)
+	got := parentsFor([]string{"go.tito.io"}, "oncarlos.com", hosts, nil)
 	want := []string{"abs.oncarlos.com", "bab.oncarlos.com", "case.oncarlos.com", "go.tito.io"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("parentsFor = %v, want %v", got, want)
 	}
 	// No apps domain → static only.
-	if got := parentsFor([]string{"go.tito.io"}, "", hosts); !reflect.DeepEqual(got, []string{"go.tito.io"}) {
+	if got := parentsFor([]string{"go.tito.io"}, "", hosts, nil); !reflect.DeepEqual(got, []string{"go.tito.io"}) {
 		t.Fatalf("static only = %v", got)
 	}
 	// Nothing at all.
-	if got := parentsFor(nil, "", nil); got != nil {
+	if got := parentsFor(nil, "", nil, nil); got != nil {
 		t.Fatalf("empty = %v, want nil", got)
 	}
 }
@@ -438,7 +438,7 @@ func TestCurrentHostsPlatformOnly(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("currentHosts = %v, want %v", got, want)
 	}
-	parents := parentsFor(nil, "oncarlos.com", got)
+	parents := parentsFor(nil, "oncarlos.com", got, nil)
 	wantParents := []string{"acct.oncarlos.com", "bcd.oncarlos.com"}
 	if !reflect.DeepEqual(parents, wantParents) {
 		t.Fatalf("parents = %v, want %v (a provisioned custom domain mints no parent; the unowned evil row never reaches here)", parents, wantParents)

@@ -201,7 +201,7 @@ func (s *Server) handleDemoClaimPage(w http.ResponseWriter, r *http.Request) {
 			if op.Phase == "done" {
 				p.State = "claimed"
 				p.App = op.Target.App
-				p.URL = "https://" + op.Target.Host
+				p.URL = "https://" + s.canon(r.Context()).host(op.Target.Host) // shown as the platform shows it (canonical.go)
 				canContinue := keptErr != nil && err == nil && hash == op.FlowHash && op.Person != ""
 				if !canContinue && address != "" {
 					role, roleErr := s.store.Role(op.Target.AccountID, address)

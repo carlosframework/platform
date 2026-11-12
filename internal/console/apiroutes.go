@@ -50,7 +50,11 @@ const routeListTimeout = 15 * time.Second
 // registry row EXCEPT Health, which is the same word instanceHealth and
 // the Running tab compute (healthByHost).
 type apiRoute struct {
-	Host        string `json:"host"`
+	Host string `json:"host"`
+	// PublicHost is Host as the platform shows it: the name host where the
+	// account has a subdomain (account subdomains spec §4.8, canonical.go).
+	// Host stays what a route is matched by. Omitted when it would be Host.
+	PublicHost  string `json:"public_host,omitempty"`
 	Kind        string `json:"kind"`
 	Upstream    string `json:"upstream"`
 	App         string `json:"app"`
@@ -163,9 +167,10 @@ func (s *Server) handleAPIRoutes(w http.ResponseWriter, r *http.Request) {
 	join := loadBoxJoin(ctx, s.cfg.Releases, time.Now())
 	rows := make([]apiRoute, 0, len(routeFor))
 	home, names := s.regionHome(), s.regionNames()
+	canon := s.canon(ctx) // one namespace listing for every row
 	for _, rt := range routeFor {
 		rows = append(rows, apiRoute{
-			Host: rt.Host, Kind: rt.Kind, Upstream: routeUpstream(rt), App: rt.App,
+			Host: rt.Host, PublicHost: routePublicHost(canon, rt), Kind: rt.Kind, Upstream: routeUpstream(rt), App: rt.App,
 			Channel: rt.Channel, Environment: rt.Environment, Status: rt.Status,
 			Health: health[rt.Host], Hibernate: rt.Hibernate, Unit: rt.Unit,
 			Backing: rt.Backing, Provisioned: rt.Provisioned,

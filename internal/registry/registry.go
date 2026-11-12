@@ -859,6 +859,18 @@ CREATE TABLE IF NOT EXISTS regional_domains (
 );`); err != nil {
 		return err
 	}
+	// account_namespaces is a derived table (account subdomains spec §4.4,
+	// §4.6): the alias pass writes the account subdomains in force, name to
+	// account sqid, so the edge can tell a held name from any other label
+	// under the apps domain. Wholly pass-owned, additive, same shape as the
+	// tables above.
+	if _, err := r.sql.Exec(`
+CREATE TABLE IF NOT EXISTS account_namespaces (
+  name    TEXT PRIMARY KEY,
+  account TEXT NOT NULL
+);`); err != nil {
+		return err
+	}
 	// route_paths is a derived table (the domains reconcile pass owns every
 	// row, materializing a claim's Paths map into it) — a plain CREATE TABLE
 	// IF NOT EXISTS, the same additive shape as route_aliases and
@@ -3712,6 +3724,65 @@ func (r *Registry) DeleteWildcardDomain(host string) error {
 	return err
 }
 
+// ListAccountNamespaces returns the account_namespaces table (account
+// subdomains spec §4.4): each held name mapped to its account's sqid. An
+// empty table is an empty, non-nil map.
+func (r *Registry) ListAccountNamespaces() (map[string]string, error) {
+	if r.remote != nil {
+		out, err := r.remote.call(nil, remoteRequest{Method: "ListAccountNamespaces"}, nil)
+		if err == nil && out.StringMap == nil {
+			out.StringMap = map[string]string{}
+		}
+		return out.StringMap, err
+	}
+
+	rows, err := r.sql.Query(`SELECT name, account FROM account_namespaces ORDER BY name`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var name, account string
+		if err := rows.Scan(&name, &account); err != nil {
+			return nil, err
+		}
+		out[name] = account
+	}
+	return out, rows.Err()
+}
+
+// SetAccountNamespaces makes the account_namespaces table exactly m (name to
+// account sqid), in one SQLite transaction: a name m leaves out is deleted,
+// and a failed write leaves the table as it was. The alias pass is its only
+// writer. An empty name or account is refused before anything is written.
+func (r *Registry) SetAccountNamespaces(m map[string]string) error {
+	for name, account := range m {
+		if name == "" || account == "" {
+			return fmt.Errorf("account namespaces: empty name or account (%q: %q)", name, account)
+		}
+	}
+	if r.remote != nil {
+		_, err := r.remote.call(nil, remoteRequest{Method: "SetAccountNamespaces", Names: m}, nil)
+		return err
+	}
+
+	tx, err := r.sql.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM account_namespaces`); err != nil {
+		return err
+	}
+	for name, account := range m {
+		if _, err := tx.Exec(`INSERT INTO account_namespaces (name, account) VALUES (?, ?)`, name, account); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 // RegionalDomain is one derived row of the regional_domains table (#447,
 // spec §7.2): a regional claim's key (its apex, or "*.<apex>" for a
 // catch-all) and the target this box may serve it with. Every box writes a
@@ -3885,7 +3956,8 @@ func (r *Registry) DeletePath(host, prefix string) error {
 }
 
 // Fingerprint summarizes the routes, fleets, fleet_boxes, route_aliases,
-// wildcard_domains, route_paths, regional_domains, link_channels, home_link
+// wildcard_domains, route_paths, regional_domains, account_namespaces,
+// link_channels, home_link
 // and home_link_apps tables (link_channels without its connection columns,
 // home_link without its state column and with only its token's sha256) over
 // a fresh
@@ -4276,6 +4348,32 @@ FROM route_paths ORDER BY host, prefix`)
 		fmt.Fprintf(h, "%s\x1f%s\x1f%s\x1f%s\x1f%s\x1e", host, target, account, app, region)
 	}
 	if err := rdrows.Err(); err != nil {
+		return "", err
+	}
+
+	// account_namespaces (account subdomains spec §4.6): a held name makes
+	// "*.<name>.<apps-domain>" a wildcard parent on the edge, so a change
+	// must reload it. Both columns hash. Same marker rule as
+	// regional_domains: written only when a row exists, so a registry with
+	// no held names digests as it did before the table existed.
+	nsrows, err := db.Query(`SELECT name, account FROM account_namespaces ORDER BY name`)
+	if err != nil {
+		return "", err
+	}
+	defer nsrows.Close()
+	marked = false
+	for nsrows.Next() {
+		var name, account string
+		if err := nsrows.Scan(&name, &account); err != nil {
+			return "", err
+		}
+		if !marked {
+			fmt.Fprint(h, "\x1daccount_namespaces\x1e")
+			marked = true
+		}
+		fmt.Fprintf(h, "%s\x1f%s\x1e", name, account)
+	}
+	if err := nsrows.Err(); err != nil {
 		return "", err
 	}
 

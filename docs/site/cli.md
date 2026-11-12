@@ -2309,6 +2309,19 @@ carlos accounts plan --account bac --set free --sponsored limits.json --reason "
 
 Without `--set` it prints the plan, who set it and why, and every limit the account has. With `--set` it changes the plan and prints the result. `--reason` is required for a change. `--pack` can be repeated. `--sponsored` names a JSON file of limits; each one replaces the plan's limit where it is more generous.
 
+### carlos accounts subdomain
+
+Assigns a readable name to an account's app addresses, so `shop.bdq.oncarlos.com` also works as `shop.harbour.oncarlos.com`. Only platform operators can use it.
+
+```sh
+carlos accounts subdomain set --account bdq harbour
+carlos accounts subdomain show --account bdq
+carlos accounts subdomain remove --account bdq
+carlos accounts subdomain inventory
+```
+
+The `set` command gives the account the subdomain, then checks for up to two minutes that addresses under it work over HTTPS. The `remove` command takes it away, and refuses while the account still has hosts attached under the name, listing them. The `show` command prints the subdomain and any hosts under it that belong to other accounts. The `inventory` command lists labels under the apps domain that are neither an account sqid nor an assigned subdomain, with the hosts under each.
+
 ### carlos billing
 
 Lists the billing problems the console could not settle on its own, and closes one once you have dealt with it in the Stripe Dashboard. It is a deployment-operator command, and it only works where the console has billing turned on (see [Plans](plans#billing-operators)).

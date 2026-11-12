@@ -9,8 +9,8 @@
 <h2>Identity</h2>
 <div class="tablewrap">
 <table>
-  <tr><th>Name</th><th>ID</th><th>Your role</th></tr>
-  <tr><td>{{.Account.Name}}</td><td><code>{{.Account.Sqid}}</code></td><td>{{.Role}}</td></tr>
+  <tr><th>Name</th><th>ID</th>{{if .AccountSubdomainKnown}}<th>Subdomain</th>{{end}}<th>Your role</th></tr>
+  <tr><td>{{.Account.Name}}</td><td><code>{{.Account.Sqid}}</code></td>{{if .AccountSubdomainKnown}}<td>{{with .AccountSubdomain}}<code>{{.}}</code>{{else}}None{{end}}</td>{{end}}<td>{{.Role}}</td></tr>
 </table>
 </div>
 {{with .AccountStore}}

@@ -579,7 +579,7 @@ func stayedOn(r *apiRollout) string {
 func (rw rolloutWatch) printHost(c colors, h *watchedHost) {
 	// tail is RC-17's " in <place>" (region labels §5 row 20), "" when the
 	// console sent no label.
-	host, tail := h.t.Host, h.t.tail()
+	host, tail := h.t.shown(), h.t.tail()
 	if h.mode == modeURL {
 		fmt.Fprintf(rw.w, "%s https://%s%s\n", c.ok("live"), host, tail)
 		return
@@ -665,7 +665,7 @@ func (rw rolloutWatch) timedOut(hosts []*watchedHost, boxes map[string][]*watche
 	}
 	sort.Slice(pending, func(i, j int) bool { return pending[i].t.Host < pending[j].t.Host })
 	for _, h := range pending {
-		fmt.Fprintf(&b, "\n  %s: %s", h.t.Host, rw.pendingDetail(h))
+		fmt.Fprintf(&b, "\n  %s: %s", h.t.shown(), rw.pendingDetail(h))
 		// The reason a wake failed, from the platform log stream, as
 		// watchVersion gives it: only for a host polled by URL, whose poll
 		// is what woke it.
@@ -692,11 +692,7 @@ func (rw rolloutWatch) timedOut(hosts []*watchedHost, boxes map[string][]*watche
 
 // watchDeployed is the watch for an instance (non-static) deploy of ver onto
 // channel.
-func watchDeployed(ctx context.Context, sess *apiSession, acct apiAcct, app, ver, channel string, hosts []string, gated map[string]bool, places map[string]string, probe string, timeout time.Duration) error {
-	targets := make([]watchTarget, 0, len(hosts))
-	for _, h := range hosts {
-		targets = append(targets, watchTarget{Host: h, Origin: watchOrigin(h), Probe: probe, Place: places[h]})
-	}
+func watchDeployed(ctx context.Context, sess *apiSession, acct apiAcct, app, ver, channel string, targets []watchTarget, gated map[string]bool, probe string, timeout time.Duration) error {
 	return newDeployWatch(ctx, sess, acct, app, ver, channel, probe, timeout, gated).run(targets)
 }
 

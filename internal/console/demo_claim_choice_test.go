@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/carlosframework/platform/internal/domains"
 	"github.com/carlosframework/platform/internal/provision"
 	"github.com/carlosframework/platform/internal/release"
 )
@@ -163,6 +164,17 @@ func TestDemoClaimStatusDoor(t *testing.T) {
 
 // Any accidental remote operation panics, including a newly added Store method.
 type claimNoRemoteStore struct{ release.Store }
+
+// List allows one read, on purpose: the claim listing a claimed app's URL is
+// shown through (canonical.go, account subdomains spec §4.8: the name URL
+// where the account has a subdomain), answered as a deployment with no
+// claims. Every other listing still panics.
+func (claimNoRemoteStore) List(_ context.Context, prefix string) ([]string, error) {
+	if prefix == domains.ClaimsPrefix {
+		return nil, nil
+	}
+	panic("claimNoRemoteStore: List " + prefix)
+}
 
 type claimRoomStore struct {
 	release.Store

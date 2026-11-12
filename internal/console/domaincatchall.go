@@ -56,8 +56,11 @@ const instanceCatchallOverRegionalMsg = "an instance catch-all cannot cover a re
 //     under its parent to one account at the attach door, and that must
 //     never cover a registry's whole namespace;
 //   - the reserved sidecar suffix.
-func (s *Server) catchallParentRefused(parent, account string) bool {
-	if s.domainHostPolicy(parent, account) != hostOpen {
+//
+// v is the request's namespace view: a parent under another account's held
+// name is refused as one under its sqid is.
+func (s *Server) catchallParentRefused(v namespaceView, parent, account string) bool {
+	if s.domainHostPolicy(v, parent, account) != hostOpen {
 		return true
 	}
 	if strings.HasSuffix(parent, provision.SidecarSuffix) {
@@ -94,7 +97,24 @@ func (s *Server) attachInstanceCatchall(ctx context.Context, acct *Account, app,
 	if msg, status := s.temporaryRefusal(acct, app, "attach a domain to it"); msg != "" {
 		return false, &doorRefusal{Status: status, Msg: msg}
 	}
-	if s.catchallParentRefused(parent, acct.Sqid) {
+	host := domains.InstanceCatchallHost(parent)
+	v, ref := s.doorNamespaces(ctx, host)
+	if ref != nil {
+		return false, ref
+	}
+	// Another account's sqid or name keeps the answer it had (the first
+	// check of catchallParentRefused). Then choice B (account subdomains
+	// §4.2): a catch-all serves every name below parent, so it is a create
+	// under parent's label, refused with the answer naming the fix when
+	// that label is not this account's. The rest of catchallParentRefused
+	// still refuses every parent under the apps domain after that.
+	if s.domainHostPolicy(v, parent, acct.Sqid) != hostOpen {
+		return false, &doorRefusal{Status: http.StatusBadRequest, Msg: "that hostname is platform-managed"}
+	}
+	if s.createRefusal(v, host, acct.Sqid, createNewHost) {
+		return false, s.createDoorRefusal(v, host, acct.Sqid)
+	}
+	if s.catchallParentRefused(v, parent, acct.Sqid) {
 		return false, &doorRefusal{Status: http.StatusBadRequest, Msg: "that hostname is platform-managed"}
 	}
 	// Plans 3a: a catch-all is a custom domain too.

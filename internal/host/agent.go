@@ -1492,6 +1492,9 @@ func aliasPassReportingComplete(ctx context.Context, store release.Store, reg *r
 	defer auth.passEnd()
 	deploymentRoutes, routesWhole := edgesfile.DeploymentRoutesComplete(ctx, store, time.Now())
 	rep := domains.AliasReport{DeploymentRoutesPartial: deploymentRoutes != nil && !routesWhole, Region: region, StartupNoRemoval: startup}
+	// The apps domain as domainsTickConfig reads it: account subdomains
+	// (spec §4.4) derive <prefix>.<name>.<apps> from it, and none without it.
+	rep.AppsDomain = strings.TrimSpace(os.Getenv("PLATFORM_APPS_DOMAIN"))
 	if routes := boxHAIngress.routes.Load(); routes != nil {
 		rep.HAIngressRoutes = *routes
 	}

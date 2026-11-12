@@ -121,9 +121,14 @@ func (s *Server) refuseLinkedHostClaim(w http.ResponseWriter) bool {
 	return true
 }
 
-// linkPublicationURL is a published app's public address.
-func (s *Server) linkPublicationURL(acct *Account, app string) string {
-	return "https://" + s.apexHost(acct.Sqid, app)
+// linkPublicationURL is a published app's public address, as the platform
+// shows it (canonical.go): its name URL where the account has a subdomain.
+// The linking console shows the URL this console gives it (homelink.go), so
+// the rule is applied here, where the claims are. The forward row keeps the
+// sqid host (linkForward): that is the identity, and the name host reaches
+// it through the box's derived alias.
+func (s *Server) linkPublicationURL(c *hostCanon, acct *Account, app string) string {
+	return "https://" + c.host(s.apexHost(acct.Sqid, app))
 }
 
 // linkForward is the forward row that serves a linked app: the app's
@@ -151,8 +156,9 @@ func (s *Server) handleLinkGet(w http.ResponseWriter, r *http.Request) {
 		CreatedAt time.Time `json:"created_at"`
 	}
 	pubs := []publication{}
+	canon := s.canon(r.Context())
 	for _, a := range apps {
-		pubs = append(pubs, publication{App: a.App, URL: s.linkPublicationURL(acct, a.App), CreatedAt: a.CreatedAt})
+		pubs = append(pubs, publication{App: a.App, URL: s.linkPublicationURL(canon, acct, a.App), CreatedAt: a.CreatedAt})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"link_id": l.ID, "account": acct.Sqid, "name": l.Name, "publications": pubs,
@@ -220,7 +226,7 @@ func (s *Server) handleLinkPublish(w http.ResponseWriter, r *http.Request) {
 	taken := func() {
 		jsonError(w, http.StatusConflict, linkCopy(copyLD10, "app", name, "account", acct.Name))
 	}
-	body := map[string]string{"app": name, "url": s.linkPublicationURL(acct, name)}
+	body := map[string]string{"app": name, "url": s.linkPublicationURL(s.canon(r.Context()), acct, name)}
 	// LOCK ORDER (applocks.go): the account lock (planLock), then the app's.
 	defer s.planLock(acct)()
 	defer s.lockApp(acct.Sqid, name)()

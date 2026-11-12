@@ -98,6 +98,7 @@ type remoteRequest struct {
 	Alias             string
 	W                 WildcardDomain
 	RDs               []RegionalDomain
+	Names             map[string]string // SetAccountNamespaces
 	P                 RoutePath
 	Prefix            string
 	Path              string
@@ -483,6 +484,10 @@ func (r *Registry) dispatchRemote(ctx context.Context, q remoteRequest, callback
 		out.Regional, err = r.ListRegional()
 	case "ReplaceRegionalSet":
 		err = r.ReplaceRegionalSet(q.Host, q.RDs)
+	case "ListAccountNamespaces":
+		out.StringMap, err = r.ListAccountNamespaces()
+	case "SetAccountNamespaces":
+		err = r.SetAccountNamespaces(q.Names)
 	case "ListPaths":
 		out.Paths, err = r.ListPaths()
 	case "UpsertPath":

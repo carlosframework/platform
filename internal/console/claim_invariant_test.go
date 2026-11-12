@@ -126,6 +126,9 @@ var claimUnsupported = map[string]string{
 		"both doors refuse after their caller gates and before they read or write anything",
 	placementsHostClaimMsg: "a regional claim is written by SetClaimPlacements, which no host-claim operation gates (#447 plan note 9); " +
 		"the placements PUT refuses after its caller gates and before it reads or writes anything",
+	subdomainRefuseHostClaimsCopy: "an account subdomain is an account-level namespace claim, and the claim mutation boundary has no " +
+		"account-level writes (account subdomains spec §4.3); every method of the door and the inventory refuses after the operator gate " +
+		"and before it reads or writes anything",
 	errManagedHostClaim.Error(): "managed enrolment refuses host-claim consoles before reading reservations or granting authority; claim-bound reservation transactions remain unavailable",
 	copyLinkedHostClaim: "a linked app is an apps row that no claim operation gates (linked deployments slice 1); " +
 		"the publish and unpublish doors refuse after linkRoute's gate and before they read or write any app",

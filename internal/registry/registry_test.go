@@ -3756,3 +3756,109 @@ func TestUpsertKeepsPagesOffUnlessTheTenantChanges(t *testing.T) {
 		t.Fatal("replacement tenant inherited PagesOff")
 	}
 }
+
+// TestAccountNamespacesRoundTrip pins the account_namespaces table (account
+// subdomains spec §4.4, §4.6): the alias pass records the held names, name
+// to account sqid, and SetAccountNamespaces replaces the whole set.
+func TestAccountNamespacesRoundTrip(t *testing.T) {
+	r := openTestRegistry(t)
+	got, err := r.ListAccountNamespaces()
+	if err != nil || len(got) != 0 {
+		t.Fatalf("fresh table = %v, %v; want empty", got, err)
+	}
+	if got == nil {
+		t.Fatal("fresh table = nil map; want an empty one a caller can read")
+	}
+	want := map[string]string{"harbour": "bdq", "cove": "bcd"}
+	if err := r.SetAccountNamespaces(want); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := r.ListAccountNamespaces(); err != nil || fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("after set = %v, %v; want %v", got, err, want)
+	}
+	// Replace, not merge: a name left out goes, a changed account moves.
+	if err := r.SetAccountNamespaces(map[string]string{"harbour": "bcd"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := r.ListAccountNamespaces(); err != nil || fmt.Sprint(got) != fmt.Sprint(map[string]string{"harbour": "bcd"}) {
+		t.Fatalf("after replace = %v, %v; want harbour:bcd alone", got, err)
+	}
+	if err := r.SetAccountNamespaces(nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := r.ListAccountNamespaces(); err != nil || len(got) != 0 {
+		t.Fatalf("after clearing = %v, %v; want empty", got, err)
+	}
+	for _, bad := range []map[string]string{{"": "bdq"}, {"harbour": ""}} {
+		if err := r.SetAccountNamespaces(bad); err == nil {
+			t.Errorf("SetAccountNamespaces(%v) = nil; want a refusal", bad)
+		}
+	}
+}
+
+// TestAccountNamespacesChangeFingerprint: the held names decide the edge's
+// wildcard parents (spec §4.6), so a change reloads the edge. Writing the
+// same set again does not, and an empty table digests as it did before the
+// table existed.
+func TestAccountNamespacesChangeFingerprint(t *testing.T) {
+	r := openTestRegistry(t)
+	fp := func() string {
+		t.Helper()
+		s, err := r.Fingerprint()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	empty := fp()
+	if err := r.SetAccountNamespaces(map[string]string{"harbour": "bdq"}); err != nil {
+		t.Fatal(err)
+	}
+	one := fp()
+	if one == empty {
+		t.Fatal("Fingerprint blind to a new held name")
+	}
+	if err := r.SetAccountNamespaces(map[string]string{"harbour": "bdq"}); err != nil {
+		t.Fatal(err)
+	}
+	if fp() != one {
+		t.Fatal("the same set written again moved the Fingerprint")
+	}
+	if err := r.SetAccountNamespaces(map[string]string{"harbour": "bcd"}); err != nil {
+		t.Fatal(err)
+	}
+	if fp() == one {
+		t.Fatal("Fingerprint blind to a name changing account")
+	}
+	if err := r.SetAccountNamespaces(nil); err != nil {
+		t.Fatal(err)
+	}
+	if fp() != empty {
+		t.Fatal("an emptied table does not digest as a registry that never had one")
+	}
+}
+
+// TestRemoteAccountNamespacesRoundTrip: a root pass writes the table through
+// the service-user child like every other registry write; without the remote
+// branch it would reach a nil *sql.DB.
+func TestRemoteAccountNamespacesRoundTrip(t *testing.T) {
+	r, path := remoteTestRegistry(t)
+	want := map[string]string{"harbour": "bdq", "cove": "bcd"}
+	if err := r.SetAccountNamespaces(want); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := r.ListAccountNamespaces(); err != nil || fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("remote list = %v, %v; want %v", got, err, want)
+	}
+	local, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer local.Close()
+	if got, err := local.ListAccountNamespaces(); err != nil || fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("the child's write, read directly = %v, %v; want %v", got, err, want)
+	}
+	if err := r.SetAccountNamespaces(map[string]string{"": "bdq"}); err == nil {
+		t.Fatal("a refused set came back nil over the transport")
+	}
+}

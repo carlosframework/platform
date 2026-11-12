@@ -203,11 +203,11 @@ func TestDemoCapabilities(t *testing.T) {
 func TestDemoDomainRouting(t *testing.T) {
 	s, _, _, _ := demoPublishFixture(t)
 	for _, host := range []string{s.cfg.Demo.Domain, "unknown." + s.cfg.Demo.Domain, "*." + s.cfg.Demo.Domain, "deep.unknown." + s.cfg.Demo.Domain} {
-		if s.domainHostPolicy(host, "other") != hostReserved {
+		if s.domainHostPolicy(namespaceView{}, host, "other") != hostReserved {
 			t.Errorf("reserved demo zone accepted: %s", host)
 		}
 	}
-	if s.domainHostPolicy("shop.example.com", "other") != hostOpen {
+	if s.domainHostPolicy(namespaceView{}, "shop.example.com", "other") != hostOpen {
 		t.Error("ordinary domain changed")
 	}
 }
